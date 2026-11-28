@@ -868,9 +868,12 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                 finishCatalogPreview(emptyList(), pkg, label, protocolsUnreadable = true)
                 return@launch
             }
-            runCatching { restClient.getSupportedHubProtocolNames(endpoint) }
-                .onSuccess { names -> finishCatalogPreview(names, pkg, label, protocolsUnreadable = false) }
-                .onFailure { finishCatalogPreview(emptyList(), pkg, label, protocolsUnreadable = true) }
+            // What this hub's import adds by itself: an app newer than its hub must not
+            // count protocols the hub would refuse (#289).
+            val support = restClient.getHubCatalogSupport(endpoint)
+            runCatching { restClient.getSupportedHubProtocolNames(endpoint, support.builtin) }
+                .onSuccess { names -> finishCatalogPreview(names, pkg, label, protocolsUnreadable = false, bundled = support.bundled) }
+                .onFailure { finishCatalogPreview(emptyList(), pkg, label, protocolsUnreadable = true, bundled = support.bundled) }
         }
     }
 
@@ -879,8 +882,9 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         pkg: kotlinx.serialization.json.JsonElement,
         label: String,
         protocolsUnreadable: Boolean,
+        bundled: Boolean = false,
     ) {
-        val converted = app.melodious.protocol.catalog.catalogRows(pkg, protocols)
+        val converted = app.melodious.protocol.catalog.catalogRows(pkg, protocols, bundled)
         val summary = app.melodious.protocol.catalog.describeCatalogRows(converted)
         _uiState.update { s ->
             s.copy(

@@ -42,6 +42,7 @@ const {
   parseOperations,
   isValidProtocolRecord,
   selectNeededProtocols,
+  fetchNeededProtocols,
   checkDeviceModel,
   redact,
   buildPackage,
@@ -880,6 +881,9 @@ test("ProtocolList fetch bundles matching IrProtocol records, preserves cookie i
   });
   const pkg = await service.download({ id: 167856, manufacturer: "Sony", model: "STR-DG720" });
   assert.deepEqual(pkg.resources.protocols, [fixtureCustomProto]);
+  assert.equal(pkg.resources.protocol_fetch.status, "ok");
+  assert.deepEqual(pkg.resources.protocol_fetch.found, ["RC6 Mode 0"]);
+  assert.deepEqual(pkg.resources.protocol_fetch.operations, [PROTOCOL_LIST_OPERATION]);
   assert.equal(JSON.stringify(pkg).includes("acct-42"), false);
 
   const protoReq = seen.find((r) => r.url.endsWith("/Account/acct-42/ProtocolList"));
@@ -892,4 +896,22 @@ test("ProtocolList fetch bundles matching IrProtocol records, preserves cookie i
   const searchReq = seen.find((r) => r.url.startsWith(`${SEARCH_DEVICE_BASE_URL}/manf/`));
   assert.equal(searchReq.headers.Cookie, undefined);
   assert.equal(searchReq.headers.Authorization, undefined);
+});
+
+test("fetchNeededProtocols says why a protocol is missing instead of carrying nothing silently (#285)", async () => {
+  const commands = [{ Name: "Power", KeyCode: "G:Philips RC5 13 Bit Toggle:(0x10C)()():3", ProtocolId: 41 }];
+  const op = { [PROTOCOL_LIST_OPERATION]: {} };
+  const ok = await fetchNeededProtocols({ operations: async () => op, protocolList: async () => [] }, commands);
+  assert.deepEqual(ok.protocols, []);
+  assert.equal(ok.note.status, "ok");
+  assert.deepEqual(ok.note.missing, ["Philips RC5 13 Bit Toggle"]);
+  const absent = await fetchNeededProtocols({ operations: async () => ({}), protocolList: async () => assert.fail("not offered") }, commands);
+  assert.equal(absent.note.status, "not-offered");
+  const failed = await fetchNeededProtocols({ operations: async () => op, protocolList: async () => { throw new Error("ProtocolList failed with HTTP 500"); } }, commands);
+  assert.equal(failed.note.status, "failed");
+  assert.match(failed.note.detail, /HTTP 500/);
+  const denied = Object.assign(new Error("Logitech refused the catalog session; sign in again"), { accessDenied: true });
+  await assert.rejects(() => fetchNeededProtocols({ operations: async () => op, protocolList: async () => { throw denied; } }, commands), /refused/);
+  const none = await fetchNeededProtocols({ operations: async () => assert.fail("no fetch") }, [{ Name: "A", Raw: "x" }]);
+  assert.equal(none.note.status, "not-needed");
 });

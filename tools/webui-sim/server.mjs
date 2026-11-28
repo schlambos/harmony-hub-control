@@ -2430,6 +2430,7 @@ function handleCatalogImport(res, params) {
   const taken = new Set(deviceCommands(entry).map((c) => c.Name));
   let rejected = 0;
   let skipped = 0;
+  const missing = new Set();
   for (const row of params.commands) {
     if (!row || typeof row.name !== "string" || !safeLabel(row.name)) { rejected++; continue; }
     if (taken.has(row.name)) { skipped++; continue; }
@@ -2453,12 +2454,19 @@ function handleCatalogImport(res, params) {
         usedBundled.add(extra);
       }
     }
+    if (!raw && name && !protocolId) { rejected++; missing.add(name); continue; }
     if ((raw ? raw.length > 2047 || /[\u0000-\u001f\u007f]/.test(raw) : !protocolId || code.length > 511) ||
         deviceCommands(entry).length + staged.length >= LIMITS.storedCommands) { rejected++; continue; }
     staged.push(irCommand(nextCommandId() + staged.length, row.name, { mode: raw ? "raw" : "keycode", raw, code, protocolId }));
     taken.add(row.name);
   }
-  const message = `Submitted: ${params.commands.length}  Imported: ${staged.length}  Skipped existing: ${skipped}  Rejected: ${rejected}`;
+  // Same wording as format_catalog_missing_protocol_result in codex_webui.c.
+  const counts = `Submitted: ${params.commands.length}  Imported: ${staged.length}  Skipped existing: ${skipped}  Rejected: ${rejected}`;
+  const names = [...missing].join(", ");
+  const message = !missing.size ? counts
+    : staged.length ? `${counts}. Not imported: commands for ${names}, an IR protocol this hub doesn't have.`
+    : `This hub doesn't have the IR protocol ${names} that these commands need, so nothing was imported. ` +
+      `Learn the buttons from the original remote, or import the device from IRDB or a Flipper .ir file in Find codes. ${counts}`;
   if (!staged.length) { sendError(res, 400, message); return; }
   for (const b of usedBuiltins) {
     if (!CATALOG_PROTOCOLS.some((p) => (p["Id-"] ?? p.Id) === b["Id-"])) CATALOG_PROTOCOLS.push(b);
@@ -3017,7 +3025,8 @@ async function handleApi(req, res, pathname, url) {
           "activity-save", "activity-sync", "catalog-import", "device-commands",
           "androidtv-devices", "androidtv-inputs", "device-screen", "device-settings", "ha-devices", "ha-devices-v2",
           "ha-state", "irdb-import", "remote-background", "remote-pair", "switch2-wake"
-        ]
+        ],
+        catalogProtocols: { bundled: true, builtin: BUILTIN_SIM_PROTOCOLS.map((p) => p.Name) }
       });
       return;
     case "GET /api/update-status":

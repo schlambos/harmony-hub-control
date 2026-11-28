@@ -162,6 +162,29 @@ class ProtocolFetchTests(unittest.TestCase):
         self.assertEqual(pkg["resources"]["protocols"], [])
         self.assertEqual(len(pkg["resources"]["global_language_commands"]), 2)
 
+    def test_fetch_package_notes_why_a_protocol_is_missing(self):
+        # Issue #285: the account's ProtocolList answered but lacked the
+        # protocol; the package says so instead of carrying nothing silently.
+        client, _ = self._fake_client(protocol_payload={"Protocols": [FIXTURE_PROTOCOL_OTHER]})
+        pkg = fetch_package(client, HarmonySession("acct-1", LipTokens("tok", "id")), "Samsung", "HW-Q990D")
+        note = pkg["resources"]["protocol_fetch"]
+        self.assertEqual(note["status"], "ok")
+        self.assertEqual(note["needed"], ["Samsung 16 and 20 Bit"])
+        self.assertEqual(note["found"], [])
+        self.assertEqual(note["missing"], ["Samsung 16 and 20 Bit"])
+        self.assertEqual(note["operations"], ["UserAccountDirector/ProtocolList"])
+        self.assertEqual(pkg["resources"]["protocols"], [])
+
+    def test_fetch_package_notes_failed_and_not_offered_fetches(self):
+        client, _ = self._fake_client(protocol_status=500, protocol_payload={"Message": "boom"})
+        note = fetch_package(client, HarmonySession("acct-1", LipTokens("tok", "id")), "Samsung", "HW-Q990D")["resources"]["protocol_fetch"]
+        self.assertEqual(note["status"], "failed")
+        self.assertIn("HTTP 500", note["detail"])
+        client, calls = self._fake_client(include_op=False)
+        note = fetch_package(client, HarmonySession("acct-1", LipTokens("tok", "id")), "Samsung", "HW-Q990D")["resources"]["protocol_fetch"]
+        self.assertEqual(note["status"], "not-offered")
+        self.assertEqual([c for c in calls if c[0] == "GET"], [])
+
     def test_fetch_package_propagates_access_denied_on_protocol_list(self):
         client, _ = self._fake_client(protocol_status=400, protocol_payload={"Message": "Access is denied."})
         session = HarmonySession("acct-1", LipTokens("tok", "id"))

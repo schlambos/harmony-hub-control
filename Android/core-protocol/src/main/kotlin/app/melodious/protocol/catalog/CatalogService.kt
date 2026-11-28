@@ -219,21 +219,7 @@ class CatalogService(
                 if (commands !is JsonArray) {
                     throw CatalogError("The catalog returned no command list")
                 }
-                val (needIds, needNames) = neededProtocolRefs(commands)
-                val bundledProtocols = if (needIds.isNotEmpty() || needNames.isNotEmpty()) {
-                    try {
-                        selectNeededProtocols(catalog.protocolList(), commands)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: CatalogError) {
-                        if (e.accessDenied) throw e
-                        emptyList()
-                    } catch (_: Exception) {
-                        emptyList()
-                    }
-                } else {
-                    emptyList()
-                }
+                val (bundledProtocols, protocolFetch) = fetchNeededProtocols(catalog, commands)
                 val matched = lastSearch?.matches?.firstOrNull { candidate ->
                     ((candidate["Id-"] ?: candidate["Id"]) as? JsonPrimitive)
                         ?.let { parseIntegerElement(it) } == validId
@@ -255,6 +241,7 @@ class CatalogService(
                     languageCommands = commands,
                     generatedAt = Instant.now().toString(),
                     protocols = JsonArray(bundledProtocols),
+                    protocolFetch = protocolFetch,
                 )
             }
         }
@@ -293,4 +280,57 @@ class CatalogService(
             }
         }
     }
+}
+
+/**
+ * The protocol records [commands] need from the account's ProtocolList, plus a note
+ * saying what happened (`resources.protocol_fetch`, as harmony_catalog.py
+ * fetch_needed_protocols writes it), so a missing protocol is explained instead of
+ * silently absent (#285). Only an access-denied session throws.
+ */
+internal suspend fun fetchNeededProtocols(
+    catalog: GlobalCatalogClient,
+    commands: JsonElement?,
+): Pair<List<JsonObject>, JsonObject> =
+    fetchNeededProtocols(commands, { catalog.operations().keys }, { catalog.protocolList() })
+
+internal suspend fun fetchNeededProtocols(
+    commands: JsonElement?,
+    operations: suspend () -> Set<String>,
+    protocolList: suspend () -> List<JsonObject>,
+): Pair<List<JsonObject>, JsonObject> {
+    val (needIds, needNames) = neededProtocolRefs(commands)
+    val needed = needNames.sorted()
+    fun note(status: String, detail: String, found: List<String>, ops: List<String>) = buildJsonObject {
+        put("status", status)
+        put("detail", detail)
+        put("needed", buildJsonArray { needed.forEach { add(JsonPrimitive(it)) } })
+        put("found", buildJsonArray { found.forEach { add(JsonPrimitive(it)) } })
+        put("missing", buildJsonArray { needed.filter { it !in found }.forEach { add(JsonPrimitive(it)) } })
+        put("operations", buildJsonArray { ops.forEach { add(JsonPrimitive(it)) } })
+    }
+    if (needIds.isEmpty() && needNames.isEmpty()) return emptyList<JsonObject>() to note("not-needed", "", emptyList(), emptyList())
+    var ops = emptyList<String>()
+    val accountProtocols = try {
+        ops = operations().filter { it.contains("protocol", ignoreCase = true) }.sorted()
+        if (PROTOCOL_LIST_OPERATION !in ops) {
+            return emptyList<JsonObject>() to note(
+                "not-offered",
+                "Logitech's service list has no $PROTOCOL_LIST_OPERATION for this sign-in",
+                emptyList(),
+                ops,
+            )
+        }
+        protocolList()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: CatalogError) {
+        if (e.accessDenied) throw e
+        return emptyList<JsonObject>() to note("failed", e.message ?: "unknown error", emptyList(), ops)
+    } catch (e: Exception) {
+        return emptyList<JsonObject>() to note("failed", e.message ?: e.javaClass.simpleName, emptyList(), ops)
+    }
+    val protocols = selectNeededProtocols(accountProtocols, commands)
+    val found = protocols.mapNotNull { (it["Name"] as? JsonPrimitive)?.content }.sorted()
+    return protocols to note("ok", "${accountProtocols.size} protocol records on the account", found, ops)
 }

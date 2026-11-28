@@ -706,9 +706,12 @@ Saitek 11 Bit, MemorexO1 32 Bit, Samsung 16 and 20 Bit) are written to
 ProtocolList automatically when a row names one, so imports also work on
 a blank hub. Each KeyCode is stored with the protocol named in its
 `G:<name>:` prefix, looked up in the hub's ProtocolList; a KeyCode for a
-protocol the hub still lacks is refused. A row whose name already exists on
-the device is skipped. The response `message` counts submitted, imported,
-skipped-existing and rejected rows. An empty body, an invalid device, a
+protocol the hub still lacks is refused, and the `message` names that
+protocol and suggests learning or an IRDB/Flipper import. A row whose name
+already exists on the device is skipped. The response `message` counts
+submitted, imported, skipped-existing and rejected rows. Apps read
+`catalogProtocols` from `/api/version` to know which protocols a hub adds by
+itself before they preview. An empty body, an invalid device, a
 missing commands list or an empty list gives `400`; an oversized body
 gives `413`.
 
@@ -1630,7 +1633,9 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/version"
 {"ok":true,"product":"melodious","version":"1.3.0","api":1,"update":{"protocol":0},
  "features":["activity-save","activity-sync","androidtv-devices","androidtv-inputs","catalog-import","device-commands",
              "device-screen","device-settings","ha-devices","ha-devices-v2",
-             "ha-state","irdb-import","remote-background","remote-pair"]}
+             "ha-state","irdb-import","remote-background","remote-pair"],
+ "catalogProtocols":{"bundled":true,"builtin":["Toshiba 32 Bit","Sony 15 Bit","Sony 20 Bit",
+             "Saitek 11 Bit","MemorexO1 32 Bit","Samsung 16 and 20 Bit"]}}
 ```
 
 - `version` is the release the hub software belongs to (`MELODIOUS_VERSION`).
@@ -1638,6 +1643,10 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/version"
 - `features` names routes an app may need, so it can say "update the hub"
   before trying one.
 - `update.protocol` is `0`: the hub installs no software over HTTP.
+- `catalogProtocols` lists the protocols `/api/catalog-import` writes to
+  ProtocolList by itself (`builtin`) and says it accepts bundled records
+  (`bundled`). A hub without it is 2.5.0 (six built-ins, bundling) or older
+  (Toshiba 32 Bit and MemorexO1 32 Bit only, no bundling).
 - Hubs older than 1.3.0 answer `404`; treat them as 1.2.x or older.
 
 Read the installed control binaries and their checksums

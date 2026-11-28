@@ -15,6 +15,14 @@ even on a hub that does not have its protocol yet — including a blank
 hub, which also has several common protocols built in. Anything still
 skipped is listed in the sheet with its reason, not dropped silently.
 
+Logitech's ProtocolList is per account (it is what a hub's cloud sync
+downloads for the devices on that account), so a device that isn't on your
+account may need a protocol the package can't carry. The helper prints a
+`Protocols:` line saying what it needed, what Logitech sent and why, and
+records the same in the package (`resources.protocol_fetch`), so the sheet
+can explain a missing protocol. For those commands, learn them from the
+original remote, or import the device from IRDB or a Flipper `.ir` file.
+
 ## Signing in (no APK, no password in the terminal)
 
 The first run opens Logitech's own login page in your browser — the same

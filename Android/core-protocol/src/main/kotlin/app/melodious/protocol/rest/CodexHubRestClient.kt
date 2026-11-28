@@ -11,7 +11,10 @@ import app.melodious.protocol.model.HubEndpoint
 import app.melodious.protocol.model.IrCaptureAnalysis
 import app.melodious.protocol.model.SavedBtDevice
 import app.melodious.protocol.model.SavedBtScript
+import app.melodious.protocol.catalog.BUILTIN_HUB_PROTOCOLS
 import app.melodious.protocol.catalog.CatalogCommandRow
+import app.melodious.protocol.catalog.HubCatalogSupport
+import app.melodious.protocol.catalog.hubCatalogSupport
 import app.melodious.protocol.catalog.hubProtocolNames
 import app.melodious.protocol.catalog.supportedHubProtocolNames
 import app.melodious.protocol.model.SystemStatusSnapshot
@@ -562,12 +565,31 @@ class CodexHubRestClient(
         hubProtocolNames(parsed)
     }
 
-    /** `GET /export/protocols` → protocol names the hub has plus its built-in protocols. */
-    suspend fun getSupportedHubProtocolNames(endpoint: HubEndpoint): List<String> = withContext(Dispatchers.IO) {
+    /**
+     * `GET /api/version` → what this hub's catalog import adds by itself. A hub that
+     * can't say (older than 1.3.0, or unreachable here) is assumed to have only the
+     * legacy built-ins, so the preview never promises commands it would refuse (#289).
+     */
+    suspend fun getHubCatalogSupport(endpoint: HubEndpoint): HubCatalogSupport = withContext(Dispatchers.IO) {
+        val version = try {
+            getJson(endpoint, "/api/version")
+        } catch (e: HubApiException) {
+            null
+        } catch (e: IOException) {
+            null
+        }
+        hubCatalogSupport(version)
+    }
+
+    /** `GET /export/protocols` → protocol names the hub has plus [builtin] (see [getHubCatalogSupport]). */
+    suspend fun getSupportedHubProtocolNames(
+        endpoint: HubEndpoint,
+        builtin: List<String> = BUILTIN_HUB_PROTOCOLS,
+    ): List<String> = withContext(Dispatchers.IO) {
         val raw = getRawText(endpoint, "/export/protocols")
         val parsed = runCatching { jsonParser.parseToJsonElement(raw) }
             .getOrElse { throw HubApiException("couldn't be read") }
-        supportedHubProtocolNames(parsed) ?: throw HubApiException("couldn't be read")
+        supportedHubProtocolNames(parsed, builtin) ?: throw HubApiException("couldn't be read")
     }
 
     /** `POST /api/catalog-import` with hub rows (and optional bundled protocols) from a catalog package. */

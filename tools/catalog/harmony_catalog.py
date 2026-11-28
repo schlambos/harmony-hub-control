@@ -800,18 +800,40 @@ def fetch_package(client: JsonClient, session: HarmonySession, manufacturer: str
         if not isinstance(version_id, (int, str)) or isinstance(version_id, bool):
             raise CatalogError("the device carries no language version id")
         commands = catalog.global_language_commands(version_id)
-        protocols: list[dict] = []
-        need_ids, need_names = needed_protocol_refs(commands)
-        if need_ids or need_names:
-            try:
-                protocols = select_needed_protocols(catalog.protocol_list(), commands)
-            except CatalogError as error:
-                if "refused the catalog session" in str(error):
-                    raise
-                protocols = []
-    return build_package(manufacturer=manufacturer, model=model, search_result=raw,
-                         selected_match=selected, global_device=global_device,
-                         language_commands=commands, protocols=protocols)
+        protocols, fetch_note = fetch_needed_protocols(catalog, commands)
+    package = build_package(manufacturer=manufacturer, model=model, search_result=raw,
+                            selected_match=selected, global_device=global_device,
+                            language_commands=commands, protocols=protocols)
+    package["resources"]["protocol_fetch"] = fetch_note
+    return package
+
+
+def fetch_needed_protocols(catalog: "GlobalCatalogClient", commands: object) -> tuple[list[dict], dict]:
+    """The protocol records `commands` need from the account's ProtocolList,
+    plus a note saying what happened, so a missing protocol is explained
+    instead of silently absent. Only an access-denied session raises."""
+    need_ids, need_names = needed_protocol_refs(commands)
+    note: dict = {"status": "not-needed", "detail": "", "needed": sorted(need_names),
+                  "found": [], "missing": sorted(need_names), "operations": []}
+    if not need_ids and not need_names:
+        return [], note
+    try:
+        note["operations"] = sorted(i for i in catalog.operations() if "protocol" in i.lower())
+        if PROTOCOL_LIST_OPERATION not in note["operations"]:
+            note.update(status="not-offered",
+                        detail=f"Logitech's service list has no {PROTOCOL_LIST_OPERATION} for this sign-in")
+            return [], note
+        account_protocols = catalog.protocol_list()
+    except CatalogError as error:
+        if "refused the catalog session" in str(error):
+            raise
+        note.update(status="failed", detail=str(error))
+        return [], note
+    protocols = select_needed_protocols(account_protocols, commands)
+    found = sorted(p["Name"] for p in protocols)
+    note.update(status="ok", detail=f"{len(account_protocols)} protocol records on the account",
+                found=found, missing=sorted(need_names - set(found)))
+    return protocols, note
 
 
 def _slug(text: str) -> str:
@@ -853,6 +875,12 @@ def main(argv: list[str] | None = None) -> int:
     proto_note = f", {len(bundled)} protocol{'s' if len(bundled) != 1 else ''}" if isinstance(bundled, list) and bundled else ""
     match = package["resources"]["selected_match"]
     print(f"Wrote {output} ({count} commands{proto_note} for {match.get('Manufacturer', '')} {match.get('DeviceModel', '')}).")
+    note = package["resources"].get("protocol_fetch") or {}
+    if note.get("status") != "not-needed":
+        print(f"Protocols: needed {', '.join(note.get('needed') or []) or 'none'}; "
+              f"Logitech sent {', '.join(note.get('found') or []) or 'none'} "
+              f"[{note.get('status')}: {note.get('detail') or 'no detail'}; "
+              f"protocol operations offered: {', '.join(note.get('operations') or []) or 'none'}].")
     print("Now open it in the web UI: device page -> Import codes -> Logitech catalog.")
     return 0
 

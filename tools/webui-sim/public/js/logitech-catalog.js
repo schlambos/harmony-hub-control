@@ -74,7 +74,7 @@ export function packageProtocols(packageJson) {
  * their KeyCodes importable and are returned in `protocolsToAdd`.
  * @returns {{ rows: Array, skipped: Array, protocolsUsed: string[], missingProtocols: string[], protocolsToAdd: Array }}
  */
-export function catalogRows(packageJson, hubProtocolNames) {
+export function catalogRows(packageJson, hubProtocolNames, { bundled: hubTakesBundled = true } = {}) {
   const resources = packageJson?.resources ?? {};
   const commands = Array.isArray(resources.global_language_commands)
     ? resources.global_language_commands
@@ -88,6 +88,7 @@ export function catalogRows(packageJson, hubProtocolNames) {
   const skipped = [];
   const used = new Set();
   const missing = new Set();
+  const updateHub = new Set();
   const toAddByName = new Map();
   for (const command of commands) {
     const name = String(command?.Name ?? "").trim();
@@ -105,8 +106,10 @@ export function catalogRows(packageJson, hubProtocolNames) {
       }
       if (!have.has(protocol)) {
         const bundled = bundledByName.get(protocol);
-        if (!bundled) {
+        if (!bundled || !hubTakesBundled) {
           missing.add(protocol);
+          // A newer hub could add it (built in, or from the package): say so.
+          if (bundled || BUILTIN_HUB_PROTOCOLS.includes(protocol)) updateHub.add(protocol);
           skipped.push({ name, reason: `protocol “${protocol}” is not on this hub` });
           continue;
         }
@@ -128,7 +131,16 @@ export function catalogRows(packageJson, hubProtocolNames) {
     protocolsUsed: [...used].sort(),
     missingProtocols: [...missing].sort(),
     protocolsToAdd: [...toAddByName.values()],
+    updateHubProtocols: [...updateHub].sort(),
+    protocolFetch: packageProtocolFetch(packageJson),
   };
+}
+
+/** The exporter's note on fetching protocol records from Logitech, or null (older packages). */
+export function packageProtocolFetch(packageJson) {
+  const note = packageJson?.resources?.protocol_fetch;
+  if (!note || typeof note !== "object" || Array.isArray(note) || typeof note.status !== "string") return null;
+  return { status: note.status, detail: typeof note.detail === "string" ? note.detail : "" };
 }
 
 /**
@@ -146,6 +158,40 @@ export const BUILTIN_HUB_PROTOCOLS = Object.freeze([
   "Samsung 16 and 20 Bit",
 ]);
 
+/** What a hub older than 2.5.0 adds by itself, and it takes no bundled protocols. */
+export const LEGACY_BUILTIN_HUB_PROTOCOLS = Object.freeze(["Toshiba 32 Bit", "MemorexO1 32 Bit"]);
+
+function releaseAtLeast(version, [major, minor, patch]) {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(typeof version === "string" ? version : "");
+  if (!m) return false;
+  const v = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const want = [major, minor, patch];
+  for (let i = 0; i < 3; i++) if (v[i] !== want[i]) return v[i] > want[i];
+  return true;
+}
+
+/**
+ * What this hub's /api/catalog-import adds by itself, from its parsed
+ * GET /api/version reply (null when the hub has no such route or can't be
+ * asked): `builtin` protocol names and whether it takes `bundled` protocol
+ * records. The hub's own `catalogProtocols` wins; a 2.5.0 hub predates that
+ * field but has the six built-ins; anything older has two and no bundling,
+ * so an app newer than its hub never promises commands the hub will refuse.
+ */
+export function hubCatalogSupport(versionJson) {
+  const declared = versionJson?.catalogProtocols;
+  if (declared && typeof declared === "object" && Array.isArray(declared.builtin)) {
+    return {
+      builtin: declared.builtin.filter((n) => typeof n === "string" && n),
+      bundled: declared.bundled === true,
+    };
+  }
+  if (releaseAtLeast(versionJson?.version, [2, 5, 0])) {
+    return { builtin: [...BUILTIN_HUB_PROTOCOLS], bundled: true };
+  }
+  return { builtin: [...LEGACY_BUILTIN_HUB_PROTOCOLS], bundled: false };
+}
+
 /** Protocol names the hub has, read from an exported ProtocolList. */
 export function hubProtocolNames(protocolList) {
   const protocols = Array.isArray(protocolList?.Protocols) ? protocolList.Protocols : [];
@@ -155,16 +201,16 @@ export function hubProtocolNames(protocolList) {
 /**
  * Protocol names the hub can accept for catalog KeyCodes, given a parsed
  * `/export/protocols` ProtocolList export: every name already in ProtocolList
- * plus the hub's built-in protocols. Returns null if `protocolList` is not a
- * valid ProtocolList object.
+ * plus the hub's built-in protocols (`builtin`, from hubCatalogSupport).
+ * Returns null if `protocolList` is not a valid ProtocolList object.
  */
-export function supportedHubProtocolNames(protocolList) {
+export function supportedHubProtocolNames(protocolList, builtin = BUILTIN_HUB_PROTOCOLS) {
   if (!protocolList || typeof protocolList !== "object" || !Array.isArray(protocolList.Protocols)) {
     return null;
   }
   const merged = [...hubProtocolNames(protocolList)];
   const seen = new Set(merged);
-  for (const name of BUILTIN_HUB_PROTOCOLS) {
+  for (const name of builtin) {
     if (!seen.has(name)) {
       seen.add(name);
       merged.push(name);
@@ -173,15 +219,40 @@ export function supportedHubProtocolNames(protocolList) {
   return merged;
 }
 
-/** Human explanation and workaround when a catalog package needs missing IR protocols. */
-export function missingProtocolsHint(missingProtocols) {
-  const list = Array.isArray(missingProtocols) ? missingProtocols.filter(Boolean) : [];
+/**
+ * Human explanation and workaround when a catalog package needs missing IR
+ * protocols. Pass the whole catalogRows result to also say when updating the
+ * hub would fix it, and why Logitech sent no definition.
+ */
+export function missingProtocolsHint(missingOrResult) {
+  const result = Array.isArray(missingOrResult) ? { missingProtocols: missingOrResult } : (missingOrResult ?? {});
+  const list = Array.isArray(result.missingProtocols) ? result.missingProtocols.filter(Boolean) : [];
   if (!list.length) return "";
-  return (
-    `This hub does not have the IR timing definition for ${list.join(", ")}, ` +
-    "so it cannot play those KeyCodes. Learn the buttons from your original remote, " +
-    "or import the device from IRDB or a Flipper .ir file in Find codes."
-  );
+  const updatable = new Set(Array.isArray(result.updateHubProtocols) ? result.updateHubProtocols : []);
+  const update = list.filter((p) => updatable.has(p));
+  const absent = list.filter((p) => !updatable.has(p));
+  const parts = [];
+  if (update.length) {
+    parts.push(
+      `This hub's Melodious software is too old to add ${update.join(", ")}. ` +
+        "Update the hub's software, then open this package again.",
+    );
+  }
+  if (absent.length) {
+    const fetch = result.protocolFetch;
+    let why = "";
+    if (fetch?.status === "ok") {
+      why = " Logitech didn't send that definition with this device (it only shares the ones your Logitech account already uses).";
+    } else if (fetch && fetch.status !== "not-needed") {
+      why = ` Logitech's protocol list couldn't be fetched${fetch.detail ? ` (${fetch.detail})` : ""}.`;
+    }
+    parts.push(
+      `This hub does not have the IR timing definition for ${absent.join(", ")}, ` +
+        `so it cannot play those KeyCodes.${why} Learn the buttons from your original remote, ` +
+        "or import the device from IRDB or a Flipper .ir file in Find codes.",
+    );
+  }
+  return parts.join(" ");
 }
 
 /** Human summary of a conversion, for the sheet's status line. */

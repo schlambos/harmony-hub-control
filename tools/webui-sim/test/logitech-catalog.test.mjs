@@ -2,7 +2,9 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   BUILTIN_HUB_PROTOCOLS,
+  LEGACY_BUILTIN_HUB_PROTOCOLS,
   catalogRows,
+  hubCatalogSupport,
   hubProtocolNames,
   supportedHubProtocolNames,
   describeCatalogRows,
@@ -209,5 +211,80 @@ describe("supportedHubProtocolNames", () => {
     );
     assert.equal(supportedHubProtocolNames(null), null);
     assert.equal(supportedHubProtocolNames({}), null);
+  });
+});
+
+describe("hubCatalogSupport (#289: an app newer than its hub)", () => {
+  it("reads the hub's own catalogProtocols, else assumes by version", () => {
+    assert.deepEqual(hubCatalogSupport(null), { builtin: [...LEGACY_BUILTIN_HUB_PROTOCOLS], bundled: false });
+    assert.deepEqual(hubCatalogSupport({ version: "2.1.0" }), { builtin: ["Toshiba 32 Bit", "MemorexO1 32 Bit"], bundled: false });
+    assert.deepEqual(hubCatalogSupport({ version: "2.5.0" }), { builtin: [...BUILTIN_HUB_PROTOCOLS], bundled: true });
+    assert.deepEqual(hubCatalogSupport({ version: "10.0.1" }), { builtin: [...BUILTIN_HUB_PROTOCOLS], bundled: true });
+    assert.deepEqual(
+      hubCatalogSupport({ version: "2.6.0", catalogProtocols: { bundled: true, builtin: ["Toshiba 32 Bit", "New 12 Bit", 7] } }),
+      { builtin: ["Toshiba 32 Bit", "New 12 Bit"], bundled: true },
+    );
+  });
+
+  it("does not promise his 17 Samsung KeyCodes to a hub that can't add the protocol", () => {
+    const oldHub = hubCatalogSupport({ version: "2.1.0" });
+    const result = catalogRows(ISSUE_243_SAMSUNG_PKG, supportedHubProtocolNames({ Protocols: [] }, oldHub.builtin), { bundled: oldHub.bundled });
+    assert.equal(result.rows.length, 0);
+    assert.deepEqual(result.missingProtocols, ["Samsung 16 and 20 Bit"]);
+    assert.deepEqual(result.updateHubProtocols, ["Samsung 16 and 20 Bit"]);
+    assert.match(describeCatalogRows(result), /^0 importable · 17 skipped · missing on hub: Samsung 16 and 20 Bit$/);
+    const hint = missingProtocolsHint(result);
+    assert.match(hint, /too old to add Samsung 16 and 20 Bit\. Update the hub's software/);
+    assert.doesNotMatch(hint, /malformed|raw/i);
+
+    const newHub = hubCatalogSupport({ version: "2.5.0" });
+    const ok = catalogRows(ISSUE_243_SAMSUNG_PKG, supportedHubProtocolNames({ Protocols: [] }, newHub.builtin), { bundled: newHub.bundled });
+    assert.equal(ok.rows.length, 17);
+    assert.deepEqual(ok.updateHubProtocols, []);
+  });
+
+  it("keeps bundled protocols away from a hub that takes none", () => {
+    const pkg = {
+      schema_version: "0.2.0",
+      resources: {
+        global_language_commands: [{ Name: "Power", KeyCode: "G:Fixture Custom 24 Bit:()(0x123456)():3", ProtocolId: 777 }],
+        protocols: [VALID_BUNDLED_PROTOCOL],
+      },
+    };
+    const old = catalogRows(pkg, [...LEGACY_BUILTIN_HUB_PROTOCOLS], { bundled: false });
+    assert.equal(old.rows.length, 0);
+    assert.deepEqual(old.protocolsToAdd, []);
+    assert.deepEqual(old.updateHubProtocols, ["Fixture Custom 24 Bit"]);
+    assert.equal(catalogRows(pkg, [...LEGACY_BUILTIN_HUB_PROTOCOLS]).rows.length, 1);
+  });
+});
+
+describe("missingProtocolsHint with the exporter's protocol_fetch note (#285)", () => {
+  const arcam = (note) => catalogRows({
+    schema_version: "0.2.0",
+    resources: {
+      global_language_commands: [{ Name: "Power", KeyCode: "G:Philips RC5 13 Bit Toggle:(0x10C)()():3", ProtocolId: 41 }],
+      protocols: [],
+      ...(note ? { protocol_fetch: note } : {}),
+    },
+  }, [...BUILTIN_HUB_PROTOCOLS]);
+
+  it("explains a protocol Logitech didn't send, and points to IRDB, Flipper or learning", () => {
+    const hint = missingProtocolsHint(arcam({ status: "ok", detail: "3 protocol records on the account" }));
+    assert.match(hint, /timing definition for Philips RC5 13 Bit Toggle/);
+    assert.match(hint, /Logitech didn't send that definition with this device/);
+    assert.match(hint, /Learn the buttons from your original remote, or import the device from IRDB or a Flipper \.ir file/);
+    assert.doesNotMatch(hint, /too old/);
+  });
+
+  it("says when the fetch itself failed, and stays plain for older packages", () => {
+    assert.match(
+      missingProtocolsHint(arcam({ status: "not-offered", detail: "Logitech's service list has no UserAccountDirector/ProtocolList for this sign-in" })),
+      /protocol list couldn't be fetched \(Logitech's service list has no UserAccountDirector\/ProtocolList/,
+    );
+    assert.match(missingProtocolsHint(arcam({ status: "failed", detail: "HTTP 500" })), /couldn't be fetched \(HTTP 500\)/);
+    const plain = missingProtocolsHint(arcam(null));
+    assert.doesNotMatch(plain, /Logitech/);
+    assert.equal(plain, missingProtocolsHint(["Philips RC5 13 Bit Toggle"]));
   });
 });

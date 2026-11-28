@@ -643,6 +643,44 @@ function selectNeededProtocols(protocolList, commands) {
   return selected;
 }
 
+/**
+ * The protocol records `commands` need from the account's ProtocolList, plus
+ * a note saying what happened (tools/catalog/harmony_catalog.py
+ * fetch_needed_protocols), so a missing protocol is explained instead of
+ * silently absent. Only an access-denied session throws.
+ */
+async function fetchNeededProtocols(catalog, commands) {
+  const { ids, names } = neededProtocolRefs(commands);
+  const needed = [...names].sort();
+  const note = { status: "not-needed", detail: "", needed, found: [], missing: needed, operations: [] };
+  if (ids.size === 0 && names.size === 0) return { protocols: [], note };
+  let accountProtocols;
+  try {
+    note.operations = Object.keys(await catalog.operations()).filter((i) => /protocol/i.test(i)).sort();
+    if (!note.operations.includes(PROTOCOL_LIST_OPERATION)) {
+      Object.assign(note, {
+        status: "not-offered",
+        detail: `Logitech's service list has no ${PROTOCOL_LIST_OPERATION} for this sign-in`,
+      });
+      return { protocols: [], note };
+    }
+    accountProtocols = await catalog.protocolList();
+  } catch (err) {
+    if (err?.accessDenied) throw err;
+    Object.assign(note, { status: "failed", detail: String(err?.message ?? err) });
+    return { protocols: [], note };
+  }
+  const protocols = selectNeededProtocols(accountProtocols, commands);
+  const found = protocols.map((p) => p.Name).sort();
+  Object.assign(note, {
+    status: "ok",
+    detail: `${accountProtocols.length} protocol records on the account`,
+    found,
+    missing: needed.filter((n) => !found.includes(n)),
+  });
+  return { protocols, note };
+}
+
 async function checkDeviceModel(client, { manufacturer, model } = {}) {
   const mfr = String(manufacturer ?? "").trim();
   const mdl = String(model ?? "").trim();
@@ -702,6 +740,7 @@ function buildPackage({
   globalDevice,
   languageCommands,
   protocols = undefined,
+  protocolFetch = undefined,
   generatedAt = new Date().toISOString(),
   source = PACKAGE_SOURCE,
 } = {}) {
@@ -714,6 +753,7 @@ function buildPackage({
   if (protocols !== undefined && protocols !== null) {
     resources.protocols = redact(protocols);
   }
+  if (protocolFetch) resources.protocol_fetch = protocolFetch;
   return {
     schema_version: PACKAGE_SCHEMA,
     generated_at: generatedAt,
@@ -955,16 +995,7 @@ function createCatalogService({
         }
         const commands = await catalog.globalLanguageCommands(versionId);
         if (!Array.isArray(commands)) throw new CatalogError("The catalog returned no command list");
-        let protocols = [];
-        const refs = neededProtocolRefs(commands);
-        if (refs.ids.size > 0 || refs.names.size > 0) {
-          try {
-            protocols = selectNeededProtocols(await catalog.protocolList(), commands);
-          } catch (err) {
-            if (err?.accessDenied) throw err;
-            protocols = [];
-          }
-        }
+        const { protocols, note: protocolFetch } = await fetchNeededProtocols(catalog, commands);
         const matched =
           lastSearchContext?.matches?.find(
             (m) => Number(m["Id-"] ?? m.Id) === Number(id)
@@ -985,6 +1016,7 @@ function createCatalogService({
           globalDevice,
           languageCommands: commands,
           protocols,
+          protocolFetch,
         });
       });
     });
@@ -1026,6 +1058,7 @@ module.exports = {
   isValidProtocolRecord,
   neededProtocolRefs,
   selectNeededProtocols,
+  fetchNeededProtocols,
   checkDeviceModel,
   redact,
   buildPackage,

@@ -196,7 +196,7 @@ fun CatalogImportTab(
         val preview = tab.preview
         if (preview != null) {
             Text(tab.previewSummary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-            val missingHint = app.melodious.protocol.catalog.missingProtocolsHint(preview.missingProtocols)
+            val missingHint = app.melodious.protocol.catalog.missingProtocolsHint(preview)
             if (missingHint.isNotEmpty()) {
                 Text(
                     missingHint,
