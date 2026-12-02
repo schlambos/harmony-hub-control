@@ -10,18 +10,25 @@ python3 tools/catalog/harmony_catalog.py Sony STR-DG720
 
 Then, in the web UI: open the device → **Import codes → Logitech catalog** →
 open the package. The package also bundles the IR protocol definitions
-its commands need (from your account's ProtocolList), so a set imports
-even on a hub that does not have its protocol yet — including a blank
-hub, which also has several common protocols built in. Anything still
-skipped is listed in the sheet with its reason, not dropped silently.
+its commands need, so the device arrives complete even on a hub that does
+not have its protocol yet, including a blank hub. Anything still skipped
+is listed in the sheet with its reason, not dropped silently.
 
-Logitech's ProtocolList is per account (it is what a hub's cloud sync
-downloads for the devices on that account), so a device that isn't on your
-account may need a protocol the package can't carry. The helper prints a
-`Protocols:` line saying what it needed, what Logitech sent and why, and
-records the same in the package (`resources.protocol_fetch`), so the sheet
-can explain a missing protocol. For those commands, learn them from the
-original remote, or import the device from IRDB or a Flipper `.ir` file.
+Logitech only hands out IR protocol definitions through an account's
+ProtocolList, which lists the protocols of the devices on that account
+(it is what a hub's cloud sync downloads). Logitech offers no way to fetch
+a protocol by itself. So when the device needs a protocol your account
+doesn't have, the helper does what the Harmony app did when you added a
+device: it adds the device to your Logitech account (named
+`Melodious temp <maker> <model>`), reads the ProtocolList, and removes the
+device again. Devices already on your account are never touched.
+
+The helper prints one line per protocol: where it came from, or that
+Logitech didn't provide it and why. It also says whether the temporary
+device was removed, and warns you if it couldn't be, so you can remove it
+in the Harmony app or at myharmony.com. The same details go into the
+package (`resources.protocol_fetch`), so the sheet can name a missing
+protocol.
 
 ## Signing in (no APK, no password in the terminal)
 
@@ -76,8 +83,9 @@ run the helper for that maker and model instead.
 
 ## How it behaves
 
-- Read-only, one device at a time, at the pace of the official app. Nothing
-  is created, changed or deleted in your Logitech account.
+- One device at a time, at the pace of the official app. The only change to
+  your Logitech account is the temporary device described above, added and
+  removed within seconds, and only when a protocol is missing.
 - Credentials never leave your computer. The hub stays offline and never
   sees the sign-in; only the finished package (which carries no tokens)
   reaches it, through your browser.

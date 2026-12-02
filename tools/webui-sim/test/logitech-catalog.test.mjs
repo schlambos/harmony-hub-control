@@ -140,13 +140,12 @@ describe("catalogRows", () => {
     assert.deepEqual(packageProtocols({ resources: { protocols: [VALID_BUNDLED_PROTOCOL, VALID_BUNDLED_PROTOCOL] } }), [VALID_BUNDLED_PROTOCOL]);
   });
 
-  it("explains missing protocols and gives concrete next steps", () => {
+  it("names missing protocols and how to get them from Logitech", () => {
     assert.equal(missingProtocolsHint([]), "");
-    const hint = missingProtocolsHint(["RC6 Mode 0"]);
-    assert.match(hint, /RC6 Mode 0/);
-    assert.match(hint, /original remote/i);
-    assert.match(hint, /IRDB/i);
-    assert.match(hint, /Flipper/i);
+    const hint = missingProtocolsHint(["RC6 Mode 0", "Sharp 15 Bit 2"]);
+    assert.match(hint, /IR protocol RC6 Mode 0, Sharp 15 Bit 2/);
+    assert.match(hint, /Download the device from the Logitech catalog again and the protocols come with it\.$/);
+    assert.doesNotMatch(hint, /IRDB|Flipper|original remote/i);
   });
 });
 
@@ -269,22 +268,31 @@ describe("missingProtocolsHint with the exporter's protocol_fetch note (#285)", 
     },
   }, [...BUILTIN_HUB_PROTOCOLS]);
 
-  it("explains a protocol Logitech didn't send, and points to IRDB, Flipper or learning", () => {
-    const hint = missingProtocolsHint(arcam({ status: "ok", detail: "3 protocol records on the account" }));
-    assert.match(hint, /timing definition for Philips RC5 13 Bit Toggle/);
-    assert.match(hint, /Logitech didn't send that definition with this device/);
-    assert.match(hint, /Learn the buttons from your original remote, or import the device from IRDB or a Flipper \.ir file/);
-    assert.doesNotMatch(hint, /too old/);
+  it("names the protocol and says Logitech didn't provide it, never pointing elsewhere", () => {
+    const hint = missingProtocolsHint(arcam({
+      status: "ok",
+      detail: "4 protocol records on the account",
+      account_add: { status: "ok", detail: "3 ProtocolList read(s) with the device on the account" },
+    }));
+    assert.equal(hint, "This hub doesn't have the IR protocol Philips RC5 13 Bit Toggle, so it can't send those commands. " +
+      "Logitech didn't provide it for this device, even with the device added to your Logitech account.");
+    assert.doesNotMatch(hint, /IRDB|Flipper|[Ll]earn/);
   });
 
-  it("says when the fetch itself failed, and stays plain for older packages", () => {
+  it("says why when the add or the fetch failed", () => {
     assert.match(
-      missingProtocolsHint(arcam({ status: "not-offered", detail: "Logitech's service list has no UserAccountDirector/ProtocolList for this sign-in" })),
-      /protocol list couldn't be fetched \(Logitech's service list has no UserAccountDirector\/ProtocolList/,
+      missingProtocolsHint(arcam({ status: "ok", detail: "", account_add: { status: "failed", detail: "Logitech didn't add the device to the account: HTTP 400" } })),
+      /Logitech didn't provide it \(Logitech didn't add the device to the account: HTTP 400\)\.$/,
     );
-    assert.match(missingProtocolsHint(arcam({ status: "failed", detail: "HTTP 500" })), /couldn't be fetched \(HTTP 500\)/);
-    const plain = missingProtocolsHint(arcam(null));
-    assert.doesNotMatch(plain, /Logitech/);
-    assert.equal(plain, missingProtocolsHint(["Philips RC5 13 Bit Toggle"]));
+    assert.match(missingProtocolsHint(arcam({ status: "failed", detail: "HTTP 500" })), /Logitech didn't provide it \(HTTP 500\)\.$/);
+  });
+
+  it("asks for a fresh download when the package predates fetching protocols with the device", () => {
+    for (const note of [null, { status: "ok", detail: "3 protocol records on the account" }]) {
+      const hint = missingProtocolsHint(arcam(note));
+      assert.match(hint, /downloaded before Melodious fetched IR protocols along with the device\. Download the device from the Logitech catalog again and the protocol comes with it\.$/);
+      assert.doesNotMatch(hint, /IRDB|Flipper|[Ll]earn/);
+    }
+    assert.equal(missingProtocolsHint(arcam(null)), missingProtocolsHint(["Philips RC5 13 Bit Toggle"]));
   });
 });

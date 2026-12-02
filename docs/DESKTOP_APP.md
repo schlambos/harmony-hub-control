@@ -194,7 +194,9 @@ then one silent refresh, and only then asks the user to sign in. A refused
 catalog call ("Access is denied") gets one refresh-and-retry, never a loop.
 
 Etiquette, as for the helper:
-- Read-only. Nothing is created or changed in the Logitech account.
+- The Logitech account is changed only when the device needs an IR protocol
+  the account lacks: the device is added, the protocol list read, and the
+  device removed again (see `tools/catalog/README.md`).
 - One request at a time, one device per download, and nothing runs in the
   background or on a timer.
 - Search and download run only when the user clicks.

@@ -20,9 +20,12 @@ Harmony desktop app, read out of Logitech's publicly served desktop web
 bundle; override it with MELODIOUS_CLIENT_ID if Logitech ever rotates it.
 
 Etiquette: the catalog is queried like the official app queries it, for one
-device at a time, read-only. Nothing is created or changed in your account.
-Run it only for devices you own. Last verified against the live service
-2026-10-22.
+device at a time. When the device needs an IR protocol your Logitech account
+doesn't already have, the helper does what the Harmony app did: it adds the
+device to your account (named "Melodious temp ..."), reads the account's
+protocol list, and removes the device again. Nothing else in your account is
+changed. Run it only for devices you own. Last verified against the live
+service 2026-10-22.
 """
 
 from __future__ import annotations
@@ -64,6 +67,18 @@ GLOBAL_DEVICES_OPERATION = "DeviceManager/GetGlobalDevices"
 GLOBAL_LANGUAGE_COMMANDS_OPERATION = "DeviceManager/GetGlobalLanguageCommands"
 COMMANDS_OPERATION = "DeviceManager/GetCommands"
 PROTOCOL_LIST_OPERATION = "UserAccountDirector/ProtocolList"
+# How stock Harmony got a new device's IR protocols: its desktop app saved the
+# device to the account (en.desktop-app-main.js `saveDevices`), and Logitech
+# then listed the device's protocols in the account's ProtocolList, which the
+# hub synced (sync.lua:431). Logitech offers no protocol read by id or by
+# device, so a protocol the account lacks comes the same way: add the device,
+# read the list, remove the device (`device.delete` -> DeleteDevices).
+DEVICE_LIST_OPERATION = "UserAccountDirector/SimpleRestGetDeviceList"
+SAVE_DEVICE_OPERATION = "UserAccountDirector/SimpleRestSaveDeviceAndFeatures"
+DELETE_DEVICES_OPERATION = "DeletionManager/DeleteDevices"
+TEMP_DEVICE_PREFIX = "Melodious temp"
+PROTOCOL_LIST_TRIES = 3
+PROTOCOL_LIST_RETRY_S = 2.0
 TIMEOUT = 30.0
 PACKAGE_SCHEMA = "0.2.0"
 DEFAULT_TOKEN_FILE = Path.home() / ".melodious" / "harmony_token.json"
@@ -499,7 +514,7 @@ def ensure_session(client: JsonClient, token_file: Path, cid: str, *, signin=Non
 
 
 # --------------------------------------------------------------------------
-# catalog reads (read-only, one device)
+# catalog calls (one device; account writes only to fetch a missing protocol)
 # --------------------------------------------------------------------------
 def _swap_host(address: str, hosts: set[str], new_host: str) -> str:
     parts = urllib.parse.urlsplit(address)
@@ -610,32 +625,57 @@ class GlobalCatalogClient:
                           {"globalLanguageVersionId": {"Value": version_id}},
                           fallback_name="GetGlobalLanguageCommands")
 
-    def protocol_list(self) -> list[dict]:
-        """Fetch the account's ProtocolList from Logitech's sync service
-        (UserAccountDirector/ProtocolList, matching stock sync.lua:431-461).
-        Returns [] when the operation is absent from discovery."""
-        table = self.operations()
-        operation = table.get(PROTOCOL_LIST_OPERATION)
-        if operation is None:
-            return []
+    def _account_id(self) -> str:
         account_id = (self._session.account_id or "").strip()
         if not account_id or not re.fullmatch(r"[A-Za-z0-9._-]+", account_id):
             raise CatalogError("the Harmony session carries an invalid AccountId")
+        return account_id
+
+    def _account_call(self, identifier: str, *, body: object = None, json2: bool = True) -> object:
+        """One call to an account-scoped operation: GET without a body, POST with one."""
+        operation = self.operations().get(identifier)
+        if operation is None:
+            raise CatalogError(f"Logitech's service list has no {identifier} for this sign-in")
         endpoint = load_balancer_address(
-            re.sub(r"\{accountId\}|%7BaccountId%7D", urllib.parse.quote(account_id, safe=""),
-                   operation.endpoint(json2=True), flags=re.IGNORECASE)
-        )
-        status, payload = self._client.get(
-            endpoint,
-            token=self._bearer,
-            headers={"x-logitech-api-version": "1"},
-        )
+            re.sub(r"\{accountId\}|%7BaccountId%7D", urllib.parse.quote(self._account_id(), safe=""),
+                   operation.endpoint(json2=json2), flags=re.IGNORECASE))
+        headers = {"x-logitech-api-version": "1"}
+        if body is None:
+            status, payload = self._client.get(endpoint, token=self._bearer, headers=headers)
+        else:
+            status, payload = self._client.post(endpoint, body, token=self._bearer, headers=headers)
         message = payload.get("Message") if isinstance(payload, dict) else None
         if status == 400 and isinstance(message, str) and "Access is denied" in message:
             raise CatalogError("Logitech refused the catalog session; sign in again")
         if status != 200:
-            raise CatalogError(f"{PROTOCOL_LIST_OPERATION} failed with HTTP {status}" + (f": {message}" if message else ""))
-        return extract_protocol_list(payload)
+            raise CatalogError(f"{identifier} failed with HTTP {status}" + (f": {message}" if message else ""))
+        return payload
+
+    def protocol_list(self) -> list[dict]:
+        """Fetch the account's ProtocolList from Logitech's sync service
+        (UserAccountDirector/ProtocolList, matching stock sync.lua:431-461).
+        Returns [] when the operation is absent from discovery."""
+        if PROTOCOL_LIST_OPERATION not in self.operations():
+            return []
+        return extract_protocol_list(self._account_call(PROTOCOL_LIST_OPERATION))
+
+    def account_devices(self) -> list[dict]:
+        """The devices on the account (stock `getDeviceList`)."""
+        return extract_account_devices(self._account_call(DEVICE_LIST_OPERATION))
+
+    def save_device(self, device: dict) -> object:
+        """Add one device to the account, as stock `device.add` does."""
+        return self._account_call(SAVE_DEVICE_OPERATION, body={
+            "deviceList": [{"Device": device, "DeviceFeatures": None}],
+            "accountId": self._account_id(),
+        })
+
+    def delete_devices(self, device_ids: list[int]) -> object:
+        """Remove devices from the account, as stock `device.delete` does."""
+        return self._post(DELETE_DEVICES_OPERATION, {
+            "accountId": {"Value": self._account_id()},
+            "deviceIds": [{"Value": int(i)} for i in device_ids],
+        })
 
 
 def extract_protocol_list(payload: object) -> list[dict]:
@@ -654,6 +694,80 @@ def extract_protocol_list(payload: object) -> list[dict]:
     if isinstance(protocols, list):
         return [item for item in protocols if isinstance(item, dict)]
     return []
+
+
+def extract_account_devices(payload: object) -> list[dict]:
+    """The Device objects in a DevicesWithFeatures answer (device list or save)."""
+    if isinstance(payload, dict):
+        for key in ("SimpleRestGetDeviceListResult", "SimpleRestSaveDeviceAndFeaturesResult", "Data"):
+            if isinstance(payload.get(key), dict):
+                payload = payload[key]
+                break
+    entries = payload.get("DevicesWithFeatures") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        raise CatalogError("Logitech's device list answer carried no DevicesWithFeatures")
+    return [e["Device"] for e in entries if isinstance(e, dict) and isinstance(e.get("Device"), dict)]
+
+
+def _device_id(device: dict) -> int | None:
+    value = device.get("Id-")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+# DeviceCapability -> TransportType bits, from the stock bundle's enums
+# (BluetoothHid 17 -> 32, BluetoothAvrcp 20 -> 8, Infrared 30 -> 1).
+_CAPABILITY_TRANSPORT = {17: 32, 20: 8, 30: 1}
+
+
+def temp_device(match: dict, global_device: dict) -> dict:
+    """The Device object stock `getBackendDeviceModel` builds for a catalog
+    match (no auto-detected IP device, a hub remote), named so it is
+    recognisable if it ever had to be removed by hand."""
+    manufacturer = global_device.get("Manufacturer") or match.get("Manufacturer") or global_device.get("PrimaryManufacturerAlias") or ""
+    model = global_device.get("Model") or match.get("DeviceModel") or global_device.get("PrimaryModelAlias") or ""
+    capabilities = global_device.get("DeviceCapabilitiesWithPriority")
+    if not isinstance(capabilities, list):
+        capabilities = match.get("PrioritizedDeviceCapabilityList") if isinstance(match.get("PrioritizedDeviceCapabilityList"), list) else []
+    transport = 0
+    for item in capabilities:
+        if isinstance(item, dict):
+            transport |= _CAPABILITY_TRANSPORT.get(item.get("DeviceCapability"), 0)
+    transport = transport or 1
+    global_id = match.get("Id-", global_device.get("Id"))
+    return {
+        "IsScartCableSupported": False,
+        "GlobalLanguageVersionId-": match.get("GlobalLanguageVersionId-", global_device.get("DefaultGlobalLanguageVersionId")),
+        "GlobalDeviceSearchType": match.get("GlobalDeviceSearchType", 2),
+        "ParentDevice-": global_id,
+        "ActivityIds": None,
+        "AutoDetectedDevice": None,
+        "BTAddress": None,
+        "Characterization": -1,
+        "ControlPort": 1 if transport & 1 else None,
+        "DeviceCapabilitiesWithPriority": capabilities,
+        "DeviceClassification": 0,
+        "DeviceOrder": 0,
+        "DeviceSearchType": 2,
+        "DeviceType": match.get("DeviceType", global_device.get("DeviceType")),
+        "DongleIndex": 0,
+        "DongleRFID": 0,
+        "EncodedEdid": None,
+        "GlobalDeviceVersionId-": global_id,
+        "IsKeyboardAssociated": False,
+        "IsMultiCode": bool(match.get("IsMultiCode", global_device.get("IsMultiCode", False))),
+        "Manufacturer": manufacturer,
+        "Model": model,
+        "Name": f"{TEMP_DEVICE_PREFIX} {manufacturer} {model}".strip(),
+        "ParentDeviceManufacturer": manufacturer,
+        "ParentDeviceModel": model,
+        "PictureId": None,
+        "PrivateAddType": 0,
+        "RegionalCharset": None,
+        "SetupState": 1,
+        "State": 1,
+        "SuggestedDisplay": "DEFAULT",
+        "Transport": transport,
+    }
 
 
 def is_valid_protocol_record(record: object) -> bool:
@@ -800,7 +914,7 @@ def fetch_package(client: JsonClient, session: HarmonySession, manufacturer: str
         if not isinstance(version_id, (int, str)) or isinstance(version_id, bool):
             raise CatalogError("the device carries no language version id")
         commands = catalog.global_language_commands(version_id)
-        protocols, fetch_note = fetch_needed_protocols(catalog, commands)
+        protocols, fetch_note = fetch_needed_protocols(catalog, commands, match=selected, global_device=global_device)
     package = build_package(manufacturer=manufacturer, model=model, search_result=raw,
                             selected_match=selected, global_device=global_device,
                             language_commands=commands, protocols=protocols)
@@ -808,13 +922,96 @@ def fetch_package(client: JsonClient, session: HarmonySession, manufacturer: str
     return package
 
 
-def fetch_needed_protocols(catalog: "GlobalCatalogClient", commands: object) -> tuple[list[dict], dict]:
-    """The protocol records `commands` need from the account's ProtocolList,
-    plus a note saying what happened, so a missing protocol is explained
-    instead of silently absent. Only an access-denied session raises."""
+def protocol_ids_by_name(commands: object) -> dict[str, int]:
+    """Protocol name -> ProtocolId as the commands name them."""
+    result: dict[str, int] = {}
+    for cmd in commands if isinstance(commands, list) else []:
+        if isinstance(cmd, dict) and isinstance(cmd.get("KeyCode"), str) and cmd["KeyCode"].startswith("G:"):
+            pid = cmd.get("ProtocolId")
+            name = cmd["KeyCode"][2:].split(":", 1)[0]
+            if name and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                result.setdefault(name, pid)
+    return result
+
+
+def _refused(error: CatalogError) -> bool:
+    return "refused the catalog session" in str(error)
+
+
+def fetch_protocols_by_adding_device(catalog: "GlobalCatalogClient", commands: object, match: dict,
+                                     global_device: dict, missing: set[str], *, sleep=None) -> tuple[list[dict], dict]:
+    """Get protocols the account lacks the way stock Harmony did: add the
+    device to the account, read the account's ProtocolList, then remove the
+    device again. Only devices that were not on the account before are ever
+    removed. Returns the protocols found and a note for the package."""
+    import time
+    sleep = sleep or time.sleep
+    device = temp_device(match, global_device)
+    note: dict = {"status": "failed", "device_name": device["Name"], "added_ids": [], "removed": False,
+                  "detail": "", "operations": [DEVICE_LIST_OPERATION, SAVE_DEVICE_OPERATION,
+                                               PROTOCOL_LIST_OPERATION, DELETE_DEVICES_OPERATION]}
+    offered = catalog.operations()
+    absent = [op for op in note["operations"] if op not in offered]
+    if absent:
+        note.update(status="not-offered", detail=f"Logitech's service list has no {', '.join(absent)} for this sign-in")
+        return [], note
+    try:
+        before = {_device_id(d) for d in catalog.account_devices()}
+    except CatalogError as error:
+        if _refused(error):
+            raise
+        note["detail"] = f"could not read the account's devices before adding: {error}"
+        return [], note
+    global_id = device["ParentDevice-"]
+    protocols: list[dict] = []
+    try:
+        save_error = None
+        try:
+            catalog.save_device(device)
+        except CatalogError as error:
+            save_error = error
+        after = catalog.account_devices()
+        note["added_ids"] = sorted(
+            i for d in after if (i := _device_id(d)) is not None and i not in before
+            and (d.get("ParentDevice-") == global_id or d.get("GlobalDeviceVersionId-") == global_id
+                 or d.get("Name") == device["Name"]))
+        if save_error is not None and not note["added_ids"]:
+            note["detail"] = f"Logitech didn't add the device to the account: {save_error}"
+            return [], note
+        reads = 0
+        while True:
+            reads += 1
+            protocols = [p for p in select_needed_protocols(catalog.protocol_list(), commands) if p["Name"] in missing]
+            if {p["Name"] for p in protocols} >= missing or reads >= PROTOCOL_LIST_TRIES:
+                break
+            sleep(PROTOCOL_LIST_RETRY_S)
+        note.update(status="ok", detail=f"{reads} ProtocolList read(s) with the device on the account")
+    except CatalogError as error:
+        note["detail"] = str(error)
+    finally:
+        if note["added_ids"]:
+            try:
+                catalog.delete_devices(note["added_ids"])
+                left = {_device_id(d) for d in catalog.account_devices()} & set(note["added_ids"])
+                note["removed"] = not left
+                if left:
+                    note["remove_error"] = "the device was still on the account after removal"
+            except CatalogError as error:
+                note["remove_error"] = str(error)
+    return protocols, note
+
+
+def fetch_needed_protocols(catalog: "GlobalCatalogClient", commands: object, *, match: dict | None = None,
+                           global_device: dict | None = None, sleep=None) -> tuple[list[dict], dict]:
+    """The protocol records `commands` need, plus a note saying where each
+    came from (or that Logitech didn't provide it). The account's
+    ProtocolList comes first; protocols it lacks come by briefly adding the
+    device to the account (fetch_protocols_by_adding_device) when the
+    catalog match is known. Only an access-denied session raises."""
     need_ids, need_names = needed_protocol_refs(commands)
     note: dict = {"status": "not-needed", "detail": "", "needed": sorted(need_names),
-                  "found": [], "missing": sorted(need_names), "operations": []}
+                  "found": [], "missing": sorted(need_names), "operations": [],
+                  "ids": protocol_ids_by_name(commands), "sources": {}}
     if not need_ids and not need_names:
         return [], note
     try:
@@ -825,15 +1022,56 @@ def fetch_needed_protocols(catalog: "GlobalCatalogClient", commands: object) -> 
             return [], note
         account_protocols = catalog.protocol_list()
     except CatalogError as error:
-        if "refused the catalog session" in str(error):
+        if _refused(error):
             raise
         note.update(status="failed", detail=str(error))
         return [], note
     protocols = select_needed_protocols(account_protocols, commands)
+    for p in protocols:
+        note["sources"][p["Name"]] = f"{PROTOCOL_LIST_OPERATION} (already on your Logitech account)"
+    missing = need_names - {p["Name"] for p in protocols}
+    if missing and isinstance(match, dict) and isinstance(global_device, dict):
+        extra, add_note = fetch_protocols_by_adding_device(catalog, commands, match, global_device, missing, sleep=sleep)
+        note["account_add"] = add_note
+        have = {p["Id-"] for p in protocols}
+        for p in extra:
+            if p["Id-"] not in have:
+                protocols.append(p)
+                note["sources"][p["Name"]] = (f"{SAVE_DEVICE_OPERATION} then {PROTOCOL_LIST_OPERATION} "
+                                              "(device added to your Logitech account, then removed)")
     found = sorted(p["Name"] for p in protocols)
     note.update(status="ok", detail=f"{len(account_protocols)} protocol records on the account",
                 found=found, missing=sorted(need_names - set(found)))
     return protocols, note
+
+
+def protocol_report_lines(note: dict) -> list[str]:
+    """One line per needed protocol: fetched from where, or not provided."""
+    if not note or note.get("status") == "not-needed":
+        return []
+    ids = note.get("ids") or {}
+    sources = note.get("sources") or {}
+    add = note.get("account_add") or {}
+    lines = []
+    for name in note.get("needed") or []:
+        label = f"{name} ({ids[name]})" if name in ids else name
+        if name in sources:
+            lines.append(f"Protocol {label}: fetched via {sources[name]}.")
+        elif add.get("status") in ("failed", "not-offered") and add.get("detail"):
+            lines.append(f"Protocol {label}: NOT fetched. Logitech didn't provide it: {add['detail']}.")
+        elif note.get("status") in ("failed", "not-offered"):
+            lines.append(f"Protocol {label}: NOT fetched. Logitech didn't provide it: {note.get('detail')}.")
+        else:
+            lines.append(f"Protocol {label}: NOT fetched. Logitech didn't list it for this device, "
+                         f"even with the device added to the account.")
+    if add.get("added_ids"):
+        if add.get("removed"):
+            lines.append(f"Logitech account: \"{add.get('device_name')}\" was added to read its protocols and has been removed.")
+        else:
+            lines.append(f"WARNING: \"{add.get('device_name')}\" was added to your Logitech account to read its protocols "
+                         f"and could not be removed ({add.get('remove_error') or 'unknown error'}). "
+                         "Remove it in the Harmony app or at myharmony.com.")
+    return lines
 
 
 def _slug(text: str) -> str:
@@ -875,12 +1113,8 @@ def main(argv: list[str] | None = None) -> int:
     proto_note = f", {len(bundled)} protocol{'s' if len(bundled) != 1 else ''}" if isinstance(bundled, list) and bundled else ""
     match = package["resources"]["selected_match"]
     print(f"Wrote {output} ({count} commands{proto_note} for {match.get('Manufacturer', '')} {match.get('DeviceModel', '')}).")
-    note = package["resources"].get("protocol_fetch") or {}
-    if note.get("status") != "not-needed":
-        print(f"Protocols: needed {', '.join(note.get('needed') or []) or 'none'}; "
-              f"Logitech sent {', '.join(note.get('found') or []) or 'none'} "
-              f"[{note.get('status')}: {note.get('detail') or 'no detail'}; "
-              f"protocol operations offered: {', '.join(note.get('operations') or []) or 'none'}].")
+    for line in protocol_report_lines(package["resources"].get("protocol_fetch") or {}):
+        print(line)
     print("Now open it in the web UI: device page -> Import codes -> Logitech catalog.")
     return 0
 

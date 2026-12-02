@@ -103,7 +103,7 @@ describe("Import codes catalog tab", () => {
     await file.emit("change"); await flush();
     assert.match(s.panel.textContent, /4 importable/);
     assert.match(s.panel.textContent, /missing on hub: RC6 Mode 0/);
-    assert.match(s.panel.textContent, /original remote.*IRDB.*Flipper/i);
+    assert.match(s.panel.textContent, /doesn't have the IR protocol RC6 Mode 0.*Download the device from the Logitech catalog again/);
     assert.doesNotMatch(s.panel.textContent, /missing on hub: protocol/);
     await s.button("Import 4 commands to Fixture receiver").emit("click");
     const sent = s.requests.find((r) => r.url === "/api/catalog-import");

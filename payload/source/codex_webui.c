@@ -6300,7 +6300,8 @@ static void add_missing_protocol_name(char *list, size_t listlen, const char *na
 
 /* A catalog import where some KeyCodes name a protocol this hub has no
  * record for (not on the hub, not built in, not validly bundled): say
- * which, and what to do instead, rather than "malformed/raw". */
+ * which, rather than "malformed/raw". Current exporters bundle the
+ * protocol with the device, so the fix is a fresh download. */
 static void format_catalog_missing_protocol_result(char *msg, size_t msglen, const char *names,
                                                    int submitted, int imported, int skipped_existing, int rejected) {
     if (imported > 0) {
@@ -6309,7 +6310,7 @@ static void format_catalog_missing_protocol_result(char *msg, size_t msglen, con
             submitted, imported, skipped_existing, rejected, names[0] ? names : "an unknown protocol");
     } else {
         snprintf(msg, msglen, "This hub doesn't have the IR protocol %s that these commands need, so nothing was imported. "
-            "Learn the buttons from the original remote, or import the device from IRDB or a Flipper .ir file in Find codes. "
+            "Download the device from the Logitech catalog again with the current Melodious app; the protocol comes with it. "
             "Submitted: %d  Imported: 0  Skipped existing: %d  Rejected: %d",
             names[0] ? names : "(unnamed)", submitted, skipped_existing, rejected);
     }

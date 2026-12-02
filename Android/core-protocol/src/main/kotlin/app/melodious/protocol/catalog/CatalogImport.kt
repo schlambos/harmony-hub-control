@@ -28,7 +28,14 @@ data class CatalogRowsResult(
 )
 
 /** The exporter's note on fetching protocol records from Logitech (`resources.protocol_fetch`). */
-data class CatalogProtocolFetch(val status: String, val detail: String)
+data class CatalogProtocolFetch(
+    val status: String,
+    val detail: String,
+    /** `account_add`: briefly adding the device to the Logitech account, when tried. */
+    val accountAdd: CatalogAccountAddNote? = null,
+)
+
+data class CatalogAccountAddNote(val status: String, val detail: String)
 
 /** What a hub's `/api/catalog-import` adds by itself. */
 data class HubCatalogSupport(val builtin: List<String>, val bundled: Boolean)
@@ -234,7 +241,31 @@ fun packageProtocolFetch(pkg: JsonElement?): CatalogProtocolFetch? {
     val note = resources["protocol_fetch"] as? JsonObject ?: return null
     val status = (note["status"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
     val detail = (note["detail"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: ""
-    return CatalogProtocolFetch(status, detail)
+    val add = note["account_add"] as? JsonObject
+    val addStatus = (add?.get("status") as? JsonPrimitive)?.takeIf { it.isString }?.content
+    val accountAdd = addStatus?.let {
+        CatalogAccountAddNote(it, (add["detail"] as? JsonPrimitive)?.takeIf { p -> p.isString }?.content ?: "")
+    }
+    return CatalogProtocolFetch(status, detail, accountAdd)
+}
+
+/**
+ * Why Logitech sent no definition, from the exporter's note: a package made before
+ * Melodious fetched protocols with the device, Logitech listing nothing even with the
+ * device added to the account, or a failed fetch. Mirrors logitech-catalog.js.
+ */
+private fun missingProtocolReason(fetch: CatalogProtocolFetch?, names: List<String>): String {
+    val these = if (names.size > 1) "them" else "it"
+    if (fetch == null || fetch.status == "not-needed" || (fetch.status == "ok" && fetch.accountAdd == null)) {
+        return " This package was downloaded before Melodious fetched IR protocols along with the device. " +
+            "Download the device from the Logitech catalog again and " +
+            (if (names.size > 1) "the protocols come" else "the protocol comes") + " with it."
+    }
+    if (fetch.accountAdd?.status == "ok") {
+        return " Logitech didn't provide $these for this device, even with the device added to your Logitech account."
+    }
+    val detail = fetch.accountAdd?.detail?.takeIf { it.isNotEmpty() } ?: fetch.detail
+    return " Logitech didn't provide $these${if (detail.isNotEmpty()) " ($detail)" else ""}."
 }
 
 fun hubProtocolNames(protocolList: JsonElement?): List<String> {
@@ -263,7 +294,7 @@ fun supportedHubProtocolNames(protocolList: JsonElement?, builtin: List<String> 
     return merged
 }
 
-/** Human explanation and workaround when a catalog package needs missing IR protocols. */
+/** Human explanation when a catalog package needs missing IR protocols: which ones, and why. */
 fun missingProtocolsHint(missingProtocols: List<String>): String =
     missingProtocolsHint(CatalogRowsResult(emptyList(), emptyList(), emptyList(), missingProtocols))
 
@@ -285,17 +316,9 @@ fun missingProtocolsHint(result: CatalogRowsResult): String {
         )
     }
     if (absent.isNotEmpty()) {
-        val fetch = result.protocolFetch
-        val why = when {
-            fetch == null || fetch.status == "not-needed" -> ""
-            fetch.status == "ok" ->
-                " Logitech didn't send that definition with this device (it only shares the ones your Logitech account already uses)."
-            else -> " Logitech's protocol list couldn't be fetched${if (fetch.detail.isNotEmpty()) " (${fetch.detail})" else ""}."
-        }
         parts.add(
-            "This hub does not have the IR timing definition for ${absent.joinToString(", ")}, " +
-                "so it cannot play those KeyCodes.$why Learn the buttons from your original remote, " +
-                "or import the device from IRDB or a Flipper .ir file in Find codes."
+            "This hub doesn't have the IR protocol ${absent.joinToString(", ")}, so it can't send those commands." +
+                missingProtocolReason(result.protocolFetch, absent)
         )
     }
     return parts.joinToString(" ")

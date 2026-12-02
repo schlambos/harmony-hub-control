@@ -1,0 +1,191 @@
+{
+ "_note": "Synthetic, Logitech-shaped. Arcam AVR390 (catalog id 337037) needs ProtocolId 674 'Philips RC5 13 Bit Toggle' (owner's live probe 2026-12-02). The record and KeyCodes here are project-authored from public RC5 timing (36 kHz, 889 us Manchester, 113.778 ms frame); the real record comes from Logitech.",
+ "commands": [
+  {
+   "KeyCode": "G:Philips RC5 13 Bit Toggle:()(0x140C)():3",
+   "Name": "PowerToggle",
+   "ProtocolId": 674,
+   "Raw": null,
+   "_rc5": {
+    "D": 16,
+    "F": 12
+   }
+  },
+  {
+   "KeyCode": "G:Philips RC5 13 Bit Toggle:()(0x140D)():3",
+   "Name": "Mute",
+   "ProtocolId": 674,
+   "Raw": null,
+   "_rc5": {
+    "D": 16,
+    "F": 13
+   }
+  },
+  {
+   "KeyCode": "G:Philips RC5 13 Bit Toggle:()(0x1410)():3",
+   "Name": "VolumeUp",
+   "ProtocolId": 674,
+   "Raw": null,
+   "_rc5": {
+    "D": 16,
+    "F": 16
+   }
+  },
+  {
+   "KeyCode": "G:Philips RC5 13 Bit Toggle:()(0x1411)():3",
+   "Name": "VolumeDown",
+   "ProtocolId": 674,
+   "Raw": null,
+   "_rc5": {
+    "D": 16,
+    "F": 17
+   }
+  },
+  {
+   "KeyCode": "G:Philips RC5 13 Bit Toggle:()(0x0436)():3",
+   "Name": "InputCD",
+   "ProtocolId": 674,
+   "Raw": null,
+   "_rc5": {
+    "D": 16,
+    "F": 118
+   }
+  }
+ ],
+ "global_device": {
+  "DefaultGlobalLanguageVersionId": 75811,
+  "DeviceCapabilitiesWithPriority": [
+   {
+    "Capability": null,
+    "DeviceCapability": 1,
+    "HasCapability": false,
+    "Priority": 10
+   },
+   {
+    "Capability": null,
+    "DeviceCapability": 5,
+    "HasCapability": false,
+    "Priority": 90
+   },
+   {
+    "Capability": null,
+    "DeviceCapability": 8,
+    "HasCapability": false,
+    "Priority": 10
+   },
+   {
+    "Capability": null,
+    "DeviceCapability": 62,
+    "HasCapability": false,
+    "Priority": 20
+   }
+  ],
+  "DeviceType": 5,
+  "Id": 337037,
+  "IsMultiCode": false,
+  "PrimaryManufacturerAlias": "Arcam",
+  "PrimaryModelAlias": "AVR390"
+ },
+ "match": {
+  "DeviceModel": "AVR390",
+  "DeviceType": 5,
+  "GlobalDeviceSearchType": 2,
+  "GlobalLanguageVersionId-": 75811,
+  "Id-": 337037,
+  "IsMultiCode": false,
+  "Manufacturer": "Arcam"
+ },
+ "protocol": {
+  "Attributes": [],
+  "CarrierFrequency": 36000,
+  "CodeSegments": [],
+  "ControlSection": null,
+  "Flags": [],
+  "HoldDelay": null,
+  "HoldMinimumRepeats": null,
+  "IRSegments": [
+   {
+    "Header": [
+     {
+      "MaxValue": null,
+      "MinValue": null,
+      "Type": 0,
+      "Value": 889
+     },
+     {
+      "MaxValue": null,
+      "MinValue": null,
+      "Type": 1,
+      "Value": 889
+     }
+    ],
+    "Name": "Philips RC5 13 Bit Toggle",
+    "Payload": {
+     "EncodingType": 0,
+     "Encodings": [
+      {
+       "Atoms": [
+        {
+         "MaxValue": null,
+         "MinValue": null,
+         "Type": 1,
+         "Value": 889
+        },
+        {
+         "MaxValue": null,
+         "MinValue": null,
+         "Type": 0,
+         "Value": 889
+        }
+       ],
+       "BitType": 0
+      },
+      {
+       "Atoms": [
+        {
+         "MaxValue": null,
+         "MinValue": null,
+         "Type": 0,
+         "Value": 889
+        },
+        {
+         "MaxValue": null,
+         "MinValue": null,
+         "Type": 1,
+         "Value": 889
+        }
+       ],
+       "BitType": 1
+      }
+     ],
+     "NumberOfBits": 13,
+     "ToggleBit": 1
+    },
+    "TotalLength": 113778,
+    "Trailer": []
+   }
+  ],
+  "Id-": 674,
+  "IsFullSequence": null,
+  "IsPadded": null,
+  "IsPublic": true,
+  "KeyCode": {
+   "Finish": null,
+   "Repeat": [
+    {
+     "SegmentName": "Philips RC5 13 Bit Toggle",
+     "SegmentType": 1
+    }
+   ],
+   "Start": null
+  },
+  "Name": "Philips RC5 13 Bit Toggle",
+  "NumberOfLinkedLanguage": 0,
+  "PressMinimumRepeats": null,
+  "Rating": null,
+  "RelatedProtocols": [],
+  "SendingType": 0,
+  "Status": null,
+  "__type": "IrProtocol"
+ }
+}

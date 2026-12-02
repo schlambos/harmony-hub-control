@@ -19,8 +19,23 @@ const GLOBAL_LANGUAGE_COMMANDS_OPERATION =
   "DeviceManager/GetGlobalLanguageCommands";
 const COMMANDS_OPERATION = "DeviceManager/GetCommands";
 const PROTOCOL_LIST_OPERATION = "UserAccountDirector/ProtocolList";
+// How stock Harmony got a new device's IR protocols (harmony_catalog.py has
+// the evidence): save the device to the account, read the account's
+// ProtocolList, then remove the device again.
+const DEVICE_LIST_OPERATION = "UserAccountDirector/SimpleRestGetDeviceList";
+const SAVE_DEVICE_OPERATION = "UserAccountDirector/SimpleRestSaveDeviceAndFeatures";
+const DELETE_DEVICES_OPERATION = "DeletionManager/DeleteDevices";
+const TEMP_DEVICE_PREFIX = "Melodious temp";
+const PROTOCOL_LIST_TRIES = 3;
+const PROTOCOL_LIST_RETRY_MS = 2000;
 const PROTOCOL_LIST_URL_RE =
   /^https:\/\/lb-svcs\.myharmony\.com\/UserAccountDirectorPlatform\/UserAccountDirector\.svc\/json2\/Account\/[A-Za-z0-9._-]+\/ProtocolList$/;
+const DEVICE_LIST_URL_RE =
+  /^https:\/\/lb-svcs\.myharmony\.com\/UserAccountDirectorPlatform\/UserAccountDirector\.svc\/json2\/Account\/[A-Za-z0-9._-]+\/SimpleRestGetDeviceList$/;
+const SAVE_DEVICE_URL_RE =
+  /^https:\/\/lb-svcs\.myharmony\.com\/UserAccountDirectorPlatform\/UserAccountDirector\.svc\/json2\/Account\/[A-Za-z0-9._-]+\/SimpleRestSaveDeviceAndFeatures$/;
+const DELETE_DEVICES_URL =
+  "https://lb-svcs.myharmony.com/SyncPlatform/DeletionManager.svc/json/DeleteDevices";
 const ACCOUNT_ID_RE = /^[A-Za-z0-9._-]+$/;
 const PACKAGE_SCHEMA = "0.2.0";
 const PACKAGE_SOURCE = "logitech-catalog-via-melodious-desktop";
@@ -154,11 +169,13 @@ class JsonClient {
             "json2/SearchGlobalDevices",
             "json2/GetGlobalDevices",
             "json/GetGlobalLanguageCommands",
-          ].some((p) => url === deviceManager + p))) ||
+          ].some((p) => url === deviceManager + p) ||
+          SAVE_DEVICE_URL_RE.test(url) ||
+          url === DELETE_DEVICES_URL)) ||
       (method === "GET" &&
         !authenticated &&
         url.startsWith(`${SEARCH_DEVICE_BASE_URL}/manf/`)) ||
-      (method === "GET" && authenticated && PROTOCOL_LIST_URL_RE.test(url));
+      (method === "GET" && authenticated && (PROTOCOL_LIST_URL_RE.test(url) || DEVICE_LIST_URL_RE.test(url)));
     if (!allowed || u.protocol !== "https:" || u.username || u.password || u.hash) {
       throw new CatalogError("Refusing an unexpected catalog endpoint");
     }
@@ -518,26 +535,31 @@ class GlobalCatalogClient {
     );
   }
 
-  async protocolList() {
-    const table = await this.operations();
-    const operation = table[PROTOCOL_LIST_OPERATION];
-    if (!operation) {
-      return [];
-    }
+  _accountId() {
     const accountId = String(this._session?.accountId ?? "").trim();
     if (!accountId || !ACCOUNT_ID_RE.test(accountId)) {
       throw new CatalogError("the Harmony session carries an invalid AccountId");
     }
+    return accountId;
+  }
+
+  /** One account-scoped call: GET without a body, POST with one. */
+  async _accountCall(identifier, body = undefined) {
+    const table = await this.operations();
+    const operation = table[identifier];
+    if (!operation) {
+      throw new CatalogError(`Logitech's service list has no ${identifier} for this sign-in`);
+    }
     const endpoint = loadBalancerAddress(
       operation
         .endpoint({ json2: true })
-        .replace(/\{accountId\}|%7BaccountId%7D/gi, encodeURIComponent(accountId))
+        .replace(/\{accountId\}|%7BaccountId%7D/gi, encodeURIComponent(this._accountId()))
     );
-    const { status, payload } = await this._client.get(endpoint, {
-      token: this._bearer,
-      headers: { "x-logitech-api-version": "1" },
-      authenticated: true,
-    });
+    const headers = { "x-logitech-api-version": "1" };
+    const { status, payload } =
+      body === undefined
+        ? await this._client.get(endpoint, { token: this._bearer, headers, authenticated: true })
+        : await this._client.post(endpoint, body, { token: this._bearer, headers });
     const message =
       payload && typeof payload === "object" ? payload.Message : null;
     if (
@@ -552,10 +574,126 @@ class GlobalCatalogClient {
       throw err;
     }
     if (status !== 200) {
-      throw new CatalogError(`${PROTOCOL_LIST_OPERATION} failed with HTTP ${status}`);
+      throw new CatalogError(
+        `${identifier} failed with HTTP ${status}` + (typeof message === "string" && message ? `: ${message}` : "")
+      );
     }
-    return extractProtocolList(payload);
+    return payload;
   }
+
+  async protocolList() {
+    const table = await this.operations();
+    if (!table[PROTOCOL_LIST_OPERATION]) {
+      return [];
+    }
+    return extractProtocolList(await this._accountCall(PROTOCOL_LIST_OPERATION));
+  }
+
+  /** The devices on the account (stock `getDeviceList`). */
+  async accountDevices() {
+    return extractAccountDevices(await this._accountCall(DEVICE_LIST_OPERATION));
+  }
+
+  /** Add one device to the account, as stock `device.add` does. */
+  async saveDevice(device) {
+    return this._accountCall(SAVE_DEVICE_OPERATION, {
+      deviceList: [{ Device: device, DeviceFeatures: null }],
+      accountId: this._accountId(),
+    });
+  }
+
+  /** Remove devices from the account, as stock `device.delete` does. */
+  async deleteDevices(deviceIds) {
+    return this._post(DELETE_DEVICES_OPERATION, {
+      accountId: { Value: this._accountId() },
+      deviceIds: deviceIds.map((id) => ({ Value: Number(id) })),
+    });
+  }
+}
+
+function extractAccountDevices(payload) {
+  let body = payload;
+  if (body && typeof body === "object" && !Array.isArray(body)) {
+    for (const key of ["SimpleRestGetDeviceListResult", "SimpleRestSaveDeviceAndFeaturesResult", "Data"]) {
+      if (body[key] && typeof body[key] === "object" && !Array.isArray(body[key])) {
+        body = body[key];
+        break;
+      }
+    }
+  }
+  const entries = body && typeof body === "object" ? body.DevicesWithFeatures : null;
+  if (!Array.isArray(entries)) {
+    throw new CatalogError("Logitech's device list answer carried no DevicesWithFeatures");
+  }
+  return entries
+    .filter((e) => e && typeof e === "object" && e.Device && typeof e.Device === "object" && !Array.isArray(e.Device))
+    .map((e) => e.Device);
+}
+
+function deviceId(device) {
+  const id = device?.["Id-"];
+  return Number.isInteger(id) ? id : null;
+}
+
+// DeviceCapability -> TransportType bits (stock enums: BluetoothHid 17 -> 32,
+// BluetoothAvrcp 20 -> 8, Infrared 30 -> 1).
+const CAPABILITY_TRANSPORT = Object.freeze({ 17: 32, 20: 8, 30: 1 });
+
+/**
+ * The Device object stock `getBackendDeviceModel` builds for a catalog match
+ * (no auto-detected IP device, a hub remote), named so it is recognisable if
+ * it ever had to be removed by hand. Mirrors harmony_catalog.py temp_device.
+ */
+function tempDevice(match, globalDevice) {
+  const m = match || {};
+  const g = globalDevice || {};
+  const manufacturer = g.Manufacturer || m.Manufacturer || g.PrimaryManufacturerAlias || "";
+  const model = g.Model || m.DeviceModel || g.PrimaryModelAlias || "";
+  const capabilities = Array.isArray(g.DeviceCapabilitiesWithPriority)
+    ? g.DeviceCapabilitiesWithPriority
+    : Array.isArray(m.PrioritizedDeviceCapabilityList)
+      ? m.PrioritizedDeviceCapabilityList
+      : [];
+  let transport = 0;
+  for (const item of capabilities) {
+    if (item && typeof item === "object") transport |= CAPABILITY_TRANSPORT[item.DeviceCapability] || 0;
+  }
+  transport = transport || 1;
+  const globalId = m["Id-"] ?? g.Id;
+  return {
+    IsScartCableSupported: false,
+    "GlobalLanguageVersionId-": m["GlobalLanguageVersionId-"] ?? g.DefaultGlobalLanguageVersionId,
+    GlobalDeviceSearchType: m.GlobalDeviceSearchType ?? 2,
+    "ParentDevice-": globalId,
+    ActivityIds: null,
+    AutoDetectedDevice: null,
+    BTAddress: null,
+    Characterization: -1,
+    ControlPort: transport & 1 ? 1 : null,
+    DeviceCapabilitiesWithPriority: capabilities,
+    DeviceClassification: 0,
+    DeviceOrder: 0,
+    DeviceSearchType: 2,
+    DeviceType: m.DeviceType ?? g.DeviceType,
+    DongleIndex: 0,
+    DongleRFID: 0,
+    EncodedEdid: null,
+    "GlobalDeviceVersionId-": globalId,
+    IsKeyboardAssociated: false,
+    IsMultiCode: Boolean(m.IsMultiCode ?? g.IsMultiCode ?? false),
+    Manufacturer: manufacturer,
+    Model: model,
+    Name: `${TEMP_DEVICE_PREFIX} ${manufacturer} ${model}`.trim(),
+    ParentDeviceManufacturer: manufacturer,
+    ParentDeviceModel: model,
+    PictureId: null,
+    PrivateAddType: 0,
+    RegionalCharset: null,
+    SetupState: 1,
+    State: 1,
+    SuggestedDisplay: "DEFAULT",
+    Transport: transport,
+  };
 }
 
 function extractProtocolList(payload) {
@@ -643,16 +781,117 @@ function selectNeededProtocols(protocolList, commands) {
   return selected;
 }
 
+function protocolIdsByName(commands) {
+  const result = {};
+  for (const cmd of Array.isArray(commands) ? commands : []) {
+    if (!cmd || typeof cmd.KeyCode !== "string" || !cmd.KeyCode.startsWith("G:")) continue;
+    const name = cmd.KeyCode.slice(2).split(":", 1)[0];
+    if (name && Number.isInteger(cmd.ProtocolId) && cmd.ProtocolId > 0 && !(name in result)) {
+      result[name] = cmd.ProtocolId;
+    }
+  }
+  return result;
+}
+
+const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
- * The protocol records `commands` need from the account's ProtocolList, plus
- * a note saying what happened (tools/catalog/harmony_catalog.py
- * fetch_needed_protocols), so a missing protocol is explained instead of
- * silently absent. Only an access-denied session throws.
+ * Get protocols the account lacks the way stock Harmony did: add the device
+ * to the account, read the account's ProtocolList, then remove the device.
+ * Only devices that were not on the account before are ever removed.
+ * Mirrors harmony_catalog.py fetch_protocols_by_adding_device.
  */
-async function fetchNeededProtocols(catalog, commands) {
+async function fetchProtocolsByAddingDevice(catalog, commands, match, globalDevice, missing, { sleep = realSleep } = {}) {
+  const device = tempDevice(match, globalDevice);
+  const note = {
+    status: "failed",
+    device_name: device.Name,
+    added_ids: [],
+    removed: false,
+    detail: "",
+    operations: [DEVICE_LIST_OPERATION, SAVE_DEVICE_OPERATION, PROTOCOL_LIST_OPERATION, DELETE_DEVICES_OPERATION],
+  };
+  const offered = await catalog.operations();
+  const absent = note.operations.filter((op) => !offered[op]);
+  if (absent.length) {
+    Object.assign(note, { status: "not-offered", detail: `Logitech's service list has no ${absent.join(", ")} for this sign-in` });
+    return { protocols: [], note };
+  }
+  let before;
+  try {
+    before = new Set((await catalog.accountDevices()).map(deviceId));
+  } catch (err) {
+    if (err?.accessDenied) throw err;
+    note.detail = `could not read the account's devices before adding: ${err?.message ?? err}`;
+    return { protocols: [], note };
+  }
+  const globalId = device["ParentDevice-"];
+  let protocols = [];
+  try {
+    let saveError = null;
+    try {
+      await catalog.saveDevice(device);
+    } catch (err) {
+      saveError = err;
+    }
+    const after = await catalog.accountDevices();
+    note.added_ids = after
+      .filter((d) => {
+        const id = deviceId(d);
+        return id !== null && !before.has(id) &&
+          (d["ParentDevice-"] === globalId || d["GlobalDeviceVersionId-"] === globalId || d.Name === device.Name);
+      })
+      .map(deviceId)
+      .sort((a, b) => a - b);
+    if (saveError && note.added_ids.length === 0) {
+      note.detail = `Logitech didn't add the device to the account: ${saveError?.message ?? saveError}`;
+      return { protocols: [], note };
+    }
+    let reads = 0;
+    for (;;) {
+      reads += 1;
+      protocols = selectNeededProtocols(await catalog.protocolList(), commands).filter((p) => missing.has(p.Name));
+      if (protocols.length >= missing.size || reads >= PROTOCOL_LIST_TRIES) break;
+      await sleep(PROTOCOL_LIST_RETRY_MS);
+    }
+    Object.assign(note, { status: "ok", detail: `${reads} ProtocolList read(s) with the device on the account` });
+  } catch (err) {
+    note.detail = String(err?.message ?? err);
+  } finally {
+    if (note.added_ids.length) {
+      try {
+        await catalog.deleteDevices(note.added_ids);
+        const left = (await catalog.accountDevices()).map(deviceId).filter((id) => note.added_ids.includes(id));
+        note.removed = left.length === 0;
+        if (left.length) note.remove_error = "the device was still on the account after removal";
+      } catch (err) {
+        note.remove_error = String(err?.message ?? err);
+      }
+    }
+  }
+  return { protocols, note };
+}
+
+/**
+ * The protocol records `commands` need, plus a note saying where each came
+ * from or that Logitech didn't provide it (harmony_catalog.py
+ * fetch_needed_protocols). The account's ProtocolList comes first; protocols
+ * it lacks come by briefly adding the device when the catalog match is known.
+ * Only an access-denied session throws.
+ */
+async function fetchNeededProtocols(catalog, commands, { match = null, globalDevice = null, sleep = realSleep } = {}) {
   const { ids, names } = neededProtocolRefs(commands);
   const needed = [...names].sort();
-  const note = { status: "not-needed", detail: "", needed, found: [], missing: needed, operations: [] };
+  const note = {
+    status: "not-needed",
+    detail: "",
+    needed,
+    found: [],
+    missing: needed,
+    operations: [],
+    ids: protocolIdsByName(commands),
+    sources: {},
+  };
   if (ids.size === 0 && names.size === 0) return { protocols: [], note };
   let accountProtocols;
   try {
@@ -671,6 +910,20 @@ async function fetchNeededProtocols(catalog, commands) {
     return { protocols: [], note };
   }
   const protocols = selectNeededProtocols(accountProtocols, commands);
+  for (const p of protocols) {
+    note.sources[p.Name] = `${PROTOCOL_LIST_OPERATION} (already on your Logitech account)`;
+  }
+  const missing = new Set(needed.filter((n) => !protocols.some((p) => p.Name === n)));
+  if (missing.size && match && typeof match === "object" && globalDevice && typeof globalDevice === "object") {
+    const added = await fetchProtocolsByAddingDevice(catalog, commands, match, globalDevice, missing, { sleep });
+    note.account_add = added.note;
+    for (const p of added.protocols) {
+      if (protocols.some((q) => q["Id-"] === p["Id-"])) continue;
+      protocols.push(p);
+      note.sources[p.Name] =
+        `${SAVE_DEVICE_OPERATION} then ${PROTOCOL_LIST_OPERATION} (device added to your Logitech account, then removed)`;
+    }
+  }
   const found = protocols.map((p) => p.Name).sort();
   Object.assign(note, {
     status: "ok",
@@ -812,6 +1065,7 @@ function createCatalogService({
   settingsStore = null,
   getClientId = null,
   openSignInWindow = null,
+  sleep = realSleep,
 } = {}) {
   let inMemoryTokens = null;
   let currentSession = null;
@@ -995,7 +1249,6 @@ function createCatalogService({
         }
         const commands = await catalog.globalLanguageCommands(versionId);
         if (!Array.isArray(commands)) throw new CatalogError("The catalog returned no command list");
-        const { protocols, note: protocolFetch } = await fetchNeededProtocols(catalog, commands);
         const matched =
           lastSearchContext?.matches?.find(
             (m) => Number(m["Id-"] ?? m.Id) === Number(id)
@@ -1004,6 +1257,11 @@ function createCatalogService({
             Manufacturer: manufacturer,
             DeviceModel: model,
           };
+        const { protocols, note: protocolFetch } = await fetchNeededProtocols(catalog, commands, {
+          match: matched,
+          globalDevice,
+          sleep,
+        });
         const searchResult = lastSearchContext?.raw || {
           Matches: [matched],
           Status: 0,
@@ -1043,6 +1301,11 @@ module.exports = {
   GLOBAL_LANGUAGE_COMMANDS_OPERATION,
   COMMANDS_OPERATION,
   PROTOCOL_LIST_OPERATION,
+  DEVICE_LIST_OPERATION,
+  SAVE_DEVICE_OPERATION,
+  DELETE_DEVICES_OPERATION,
+  PROTOCOL_LIST_TRIES,
+  PROTOCOL_LIST_RETRY_MS,
   PACKAGE_SCHEMA,
   PACKAGE_SOURCE,
   CatalogError,
@@ -1059,6 +1322,10 @@ module.exports = {
   neededProtocolRefs,
   selectNeededProtocols,
   fetchNeededProtocols,
+  fetchProtocolsByAddingDevice,
+  extractAccountDevices,
+  tempDevice,
+  protocolIdsByName,
   checkDeviceModel,
   redact,
   buildPackage,

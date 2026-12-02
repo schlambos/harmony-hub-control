@@ -140,7 +140,30 @@ export function catalogRows(packageJson, hubProtocolNames, { bundled: hubTakesBu
 export function packageProtocolFetch(packageJson) {
   const note = packageJson?.resources?.protocol_fetch;
   if (!note || typeof note !== "object" || Array.isArray(note) || typeof note.status !== "string") return null;
-  return { status: note.status, detail: typeof note.detail === "string" ? note.detail : "" };
+  const add = note.account_add;
+  const accountAdd =
+    add && typeof add === "object" && !Array.isArray(add) && typeof add.status === "string"
+      ? { status: add.status, detail: typeof add.detail === "string" ? add.detail : "" }
+      : null;
+  return { status: note.status, detail: typeof note.detail === "string" ? note.detail : "", accountAdd };
+}
+
+/**
+ * Why Logitech sent no definition, from the exporter's note: a package made
+ * before Melodious fetched protocols with the device, Logitech listing
+ * nothing even with the device added to the account, or a failed fetch.
+ */
+function missingProtocolReason(fetch, names) {
+  const these = names.length > 1 ? "them" : "it";
+  if (!fetch || fetch.status === "not-needed" || (fetch.status === "ok" && !fetch.accountAdd)) {
+    return ` This package was downloaded before Melodious fetched IR protocols along with the device. ` +
+      `Download the device from the Logitech catalog again and ${names.length > 1 ? "the protocols come" : "the protocol comes"} with it.`;
+  }
+  if (fetch.accountAdd?.status === "ok") {
+    return ` Logitech didn't provide ${these} for this device, even with the device added to your Logitech account.`;
+  }
+  const detail = fetch.accountAdd?.detail || fetch.detail;
+  return ` Logitech didn't provide ${these}${detail ? ` (${detail})` : ""}.`;
 }
 
 /**
@@ -220,9 +243,9 @@ export function supportedHubProtocolNames(protocolList, builtin = BUILTIN_HUB_PR
 }
 
 /**
- * Human explanation and workaround when a catalog package needs missing IR
- * protocols. Pass the whole catalogRows result to also say when updating the
- * hub would fix it, and why Logitech sent no definition.
+ * Human explanation when a catalog package needs missing IR protocols: which
+ * ones, and why. Pass the whole catalogRows result to also say when updating
+ * the hub would fix it, and why Logitech sent no definition.
  */
 export function missingProtocolsHint(missingOrResult) {
   const result = Array.isArray(missingOrResult) ? { missingProtocols: missingOrResult } : (missingOrResult ?? {});
@@ -239,17 +262,9 @@ export function missingProtocolsHint(missingOrResult) {
     );
   }
   if (absent.length) {
-    const fetch = result.protocolFetch;
-    let why = "";
-    if (fetch?.status === "ok") {
-      why = " Logitech didn't send that definition with this device (it only shares the ones your Logitech account already uses).";
-    } else if (fetch && fetch.status !== "not-needed") {
-      why = ` Logitech's protocol list couldn't be fetched${fetch.detail ? ` (${fetch.detail})` : ""}.`;
-    }
     parts.push(
-      `This hub does not have the IR timing definition for ${absent.join(", ")}, ` +
-        `so it cannot play those KeyCodes.${why} Learn the buttons from your original remote, ` +
-        "or import the device from IRDB or a Flipper .ir file in Find codes.",
+      `This hub doesn't have the IR protocol ${absent.join(", ")}, so it can't send those commands.` +
+        missingProtocolReason(result.protocolFetch, absent),
     );
   }
   return parts.join(" ");

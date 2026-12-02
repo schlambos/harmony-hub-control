@@ -31,6 +31,14 @@ private const val DEVICE_MANAGER_BASE =
 private val PROTOCOL_LIST_URL_RE = Regex(
     "^https://lb-svcs\\.myharmony\\.com/UserAccountDirectorPlatform/UserAccountDirector\\.svc/json2/Account/[A-Za-z0-9._-]+/ProtocolList$"
 )
+private val DEVICE_LIST_URL_RE = Regex(
+    "^https://lb-svcs\\.myharmony\\.com/UserAccountDirectorPlatform/UserAccountDirector\\.svc/json2/Account/[A-Za-z0-9._-]+/SimpleRestGetDeviceList$"
+)
+private val SAVE_DEVICE_URL_RE = Regex(
+    "^https://lb-svcs\\.myharmony\\.com/UserAccountDirectorPlatform/UserAccountDirector\\.svc/json2/Account/[A-Za-z0-9._-]+/SimpleRestSaveDeviceAndFeatures$"
+)
+private const val DELETE_DEVICES_URL =
+    "https://lb-svcs.myharmony.com/SyncPlatform/DeletionManager.svc/json/DeleteDevices"
 private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
 data class CatalogHttpResponse(val status: Int, val payload: JsonElement?)
@@ -128,7 +136,9 @@ class OkHttpCatalogHttp(
         val allowed = (method == "POST" &&
             (url == DISCOVERY_URL || url == HARMONY_SIGNIN_URL || url == OAUTH_TOKEN_URL)) ||
             (method == "GET" && !authenticated && url.startsWith("$SEARCH_DEVICE_BASE_URL/manf/")) ||
-            (method == "GET" && authenticated && PROTOCOL_LIST_URL_RE.matches(url)) ||
+            (method == "GET" && authenticated &&
+                (PROTOCOL_LIST_URL_RE.matches(url) || DEVICE_LIST_URL_RE.matches(url))) ||
+            (method == "POST" && (SAVE_DEVICE_URL_RE.matches(url) || url == DELETE_DEVICES_URL)) ||
             (method == "POST" && listOf(
                 "json2/SearchGlobalDevices",
                 "json2/GetGlobalDevices",

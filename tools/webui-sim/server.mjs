@@ -2466,7 +2466,7 @@ function handleCatalogImport(res, params) {
   const message = !missing.size ? counts
     : staged.length ? `${counts}. Not imported: commands for ${names}, an IR protocol this hub doesn't have.`
     : `This hub doesn't have the IR protocol ${names} that these commands need, so nothing was imported. ` +
-      `Learn the buttons from the original remote, or import the device from IRDB or a Flipper .ir file in Find codes. ${counts}`;
+      `Download the device from the Logitech catalog again with the current Melodious app; the protocol comes with it. ${counts}`;
   if (!staged.length) { sendError(res, 400, message); return; }
   for (const b of usedBuiltins) {
     if (!CATALOG_PROTOCOLS.some((p) => (p["Id-"] ?? p.Id) === b["Id-"])) CATALOG_PROTOCOLS.push(b);

@@ -72,12 +72,19 @@ class CatalogHubSupportTest {
 
     @Test
     fun `missing protocol hint explains the exporter's protocol fetch`() {
-        val ok = missingProtocolsHint(catalogRows(arcam("""{"status":"ok","detail":"3 protocol records on the account"}"""), BUILTIN_HUB_PROTOCOLS))
-        assertTrue(ok, ok.contains("timing definition for Philips RC5 13 Bit Toggle"))
-        assertTrue(ok, ok.contains("Logitech didn't send that definition with this device"))
-        assertTrue(ok, ok.contains("IRDB or a Flipper .ir file"))
+        val listed = missingProtocolsHint(catalogRows(arcam(
+            """{"status":"ok","detail":"4 protocol records on the account","account_add":{"status":"ok","detail":"3 reads"}}"""
+        ), BUILTIN_HUB_PROTOCOLS))
+        assertEquals(
+            "This hub doesn't have the IR protocol Philips RC5 13 Bit Toggle, so it can't send those commands. " +
+                "Logitech didn't provide it for this device, even with the device added to your Logitech account.",
+            listed,
+        )
         val failed = missingProtocolsHint(catalogRows(arcam("""{"status":"failed","detail":"HTTP 500"}"""), BUILTIN_HUB_PROTOCOLS))
-        assertTrue(failed, failed.contains("couldn't be fetched (HTTP 500)"))
+        assertTrue(failed, failed.endsWith("Logitech didn't provide it (HTTP 500)."))
+        val stale = missingProtocolsHint(catalogRows(arcam("""{"status":"ok","detail":"3 protocol records on the account"}"""), BUILTIN_HUB_PROTOCOLS))
+        assertTrue(stale, stale.contains("Download the device from the Logitech catalog again"))
+        for (hint in listOf(listed, failed, stale)) assertFalse(hint, Regex("IRDB|Flipper|[Ll]earn").containsMatchIn(hint))
         assertEquals(
             missingProtocolsHint(listOf("Philips RC5 13 Bit Toggle")),
             missingProtocolsHint(catalogRows(arcam(null), BUILTIN_HUB_PROTOCOLS)),
