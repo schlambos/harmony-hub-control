@@ -554,10 +554,13 @@ builds the screen from the device's commands:
   0, 1, 2…, `FunctionGroupType` 0, `MenuName` `Device.<id>`), so no two
   buttons share a slot. Digits are on-screen buttons too, not a number
   pad.
-- The map copies its surface and remote IDs from a Touch map the hub
-  already has; a hub with none is refused. New map and button IDs come
-  from above Logitech's floors, and a rebuild keeps the IDs of the
-  buttons it keeps.
+- The map copies its surface and remote IDs from a screen remote (16417)
+  map the hub already has. When that remote was set up offline, its maps
+  have null surface and remote IDs, and so does the new screen. The hub
+  and the remote match a screen by `ButtonMapIdentifier` alone, and
+  another remote's IDs are never used. A hub with no 16417 map is
+  refused. New map and button IDs come from above Logitech's floors, and
+  a rebuild keeps the IDs of the buttons it keeps.
 - A screen Logitech made (map ID at or below 52944089) is never rebuilt
   or removed.
 

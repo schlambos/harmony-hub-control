@@ -299,6 +299,20 @@ local function touchMaps()
   } }
 end
 
+-- A screen remote set up on an offline hub (#226, #230, #297): its only
+-- 16417 map is an activity map the wizard made, with null surface ids.
+local function offlineScreenRemoteMaps()
+  return { ButtonMaps = {
+    touchMaps().ButtonMaps[1],
+    { __type = "ActivityButtonMap", ButtonMapIdentifier = "16417Activity1", ["ButtonMapId-"] = 52944093,
+      ["ActivityId-"] = 1, ["SurfaceId-"] = NULL, ["ButtonMapSurfaceId-"] = NULL,
+      ["RemoteId-"] = NULL, Buttons = {
+        { __type = "HardRemoteButton", ButtonId = 1878029700, ButtonKey = "VolumeUp",
+          ButtonAction = { __type = "ButtonCommandAction", ["DeviceId-"] = 100, CommandName = "VolumeUp" } },
+      } },
+  } }
+end
+
 local function ampCommands()
   local names = { "1", "PowerToggle", "VolumeUp", "VolumeDown", "Mute", "Return", "Display", "DmRewind", "InputTv" }
   local commands = {}
@@ -348,6 +362,23 @@ resetHub(seedState({ ButtonMaps = { touchMaps().ButtonMaps[1] } }))
 local noTouch = screen({ deviceId = "100" })
 check("refuses on a hub with no Touch screens",
   noTouch.ok == false and noTouch.error:find("no Harmony Touch", 1, true) and #hub.saves == 0, noTouch.error)
+
+-- A screen remote with null surface ids (#297) ---------------------------------
+resetHub(seedState(offlineScreenRemoteMaps()))
+local offline = screen({ deviceId = "100" })
+local offlineMap = screenOf(100)
+check("makes a screen on a hub whose screen remote has null surface ids",
+  offline.ok and offline.changed and table.concat(hub.saves, ",") == "MapList" and offlineMap ~= nil,
+  offline.error or encodeJson(offline))
+check("that screen gets null surface ids and never borrows the Smart Control's",
+  offlineMap and offlineMap["SurfaceId-"] == NULL and offlineMap["ButtonMapSurfaceId-"] == NULL and
+    offlineMap["RemoteId-"] == NULL, offlineMap and encodeJson(offlineMap))
+check("that screen has its buttons and a new map ID",
+  offlineMap and #offlineMap.Buttons > 0 and offlineMap["ButtonMapId-"] == 52944094,
+  offlineMap and offlineMap["ButtonMapId-"])
+local offlineAgain = screen({ deviceId = "100" })
+check("rebuilding it unchanged saves nothing",
+  offlineAgain.ok and offlineAgain.changed == false and #hub.saves == 1, encodeJson(offlineAgain))
 
 -- A dry run plans without writing ---------------------------------------------
 resetHub(seedState())
@@ -539,6 +570,14 @@ local noTouchHa = ha({ lamp() })
 check("a hub without a Touch gets the device and no screen",
   noTouchHa.ok and noTouchHa.screensChanged == false and table.concat(hub.saves, ",") == "ProtocolList,DeviceList" and
     hub.messages[1] == "DeviceList,ProtocolList", encodeJson(noTouchHa))
+
+resetHub(seedState(offlineScreenRemoteMaps()))
+local offlineHa = ha({ lamp() })
+local offlineLampId = offlineHa.devices and offlineHa.devices[1].deviceId
+local offlineLamp = offlineLampId and screenOf(offlineLampId)
+check("a Home Assistant device gets a screen with null surface ids when the screen remote has them (#297)",
+  offlineHa.ok and offlineHa.screensChanged and offlineLamp ~= nil and offlineLamp["SurfaceId-"] == NULL and
+    offlineLamp["RemoteId-"] == NULL, offlineHa.error or encodeJson(offlineHa))
 
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

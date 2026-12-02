@@ -1703,20 +1703,33 @@ local function isLocalTouchScreen(map)
   return id ~= nil and id > MAP_ID_FLOOR
 end
 
--- A new screen copies its surface and remote from one the Touch already has.
+-- A new screen copies its surface and remote from one the screen remote
+-- already has. A screen remote set up on an offline hub (#226, #230, #297)
+-- has only maps with null surface ids: the hub engine and the remote match
+-- presses by ButtonMapIdentifier alone and never read them, so its device
+-- screens get null ids too. Another remote's ids are never borrowed. A hub
+-- with no 16417 map at all gets nil.
+local NULL_TOUCH_SURFACE = {
+  ["ButtonMapSurfaceId-"] = json.null,
+  ["RemoteId-"] = json.null,
+  ["SurfaceId-"] = json.null
+}
+
 local function touchScreenTemplate(buttonMaps)
-  local found
+  local found, any
   for _, map in ipairs(buttonMaps) do
     if type(map) == "table" and type(map.ButtonMapIdentifier) == "string" and
-        string.sub(map.ButtonMapIdentifier, 1, 5) == "16417" and
-        tonumber(map["SurfaceId-"]) and tonumber(map["RemoteId-"]) then
-      if isTouchScreenId(map.ButtonMapIdentifier) then
-        return map
+        string.sub(map.ButtonMapIdentifier, 1, 5) == "16417" then
+      any = true
+      if tonumber(map["SurfaceId-"]) and tonumber(map["RemoteId-"]) then
+        if isTouchScreenId(map.ButtonMapIdentifier) then
+          return map
+        end
+        found = found or map
       end
-      found = found or map
     end
   end
-  return found
+  return found or (any and NULL_TOUCH_SURFACE or nil)
 end
 
 -- Build a device's screen from its commands: the hard keys the wizard's

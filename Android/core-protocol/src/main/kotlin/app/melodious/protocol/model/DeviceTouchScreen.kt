@@ -1,7 +1,6 @@
 package app.melodious.protocol.model
 
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -17,7 +16,7 @@ enum class DeviceTouchScreen {
     LOGITECH,
     /** A Home Assistant device: its screen follows the device set. */
     MANAGED,
-    /** The hub has no Touch screens to copy. */
+    /** The hub has no map for a remote with a screen (16417). */
     NO_TOUCH,
 }
 
@@ -30,7 +29,6 @@ object DeviceTouchScreens {
     private const val MAP_ID_FLOOR = 52944089L
 
     private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
-    private fun JsonObject.present(key: String): Boolean = this[key] != null && this[key] !is JsonNull
 
     fun state(snapshot: HubConfigSnapshot, deviceId: String): DeviceTouchScreen {
         val maps = (snapshot.mapList["ButtonMaps"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
@@ -48,9 +46,9 @@ object DeviceTouchScreens {
             detected?.startsWith("melodious-switch2-") == true ||
             detected?.startsWith("melodious-bt-") == true) return DeviceTouchScreen.MANAGED
         if (screen != null) return DeviceTouchScreen.MADE
-        val hasTouch = maps.any {
-            it.text("ButtonMapIdentifier")?.startsWith("16417") == true && it.present("SurfaceId-") && it.present("RemoteId-")
-        }
+        // A screen remote set up offline has only maps with null surface ids;
+        // its device screens get null ids too (#297).
+        val hasTouch = maps.any { it.text("ButtonMapIdentifier")?.startsWith("16417") == true }
         return if (hasTouch) DeviceTouchScreen.NONE else DeviceTouchScreen.NO_TOUCH
     }
 

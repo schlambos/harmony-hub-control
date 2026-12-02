@@ -394,8 +394,10 @@ export function deviceUsage(config, deviceId) {
      "logitech" Logitech's own, never touched
      "managed"  a Home Assistant, network TV or hub Bluetooth keyboard
                 device; its screen follows the device set
-     "no-touch" the hub has no Touch screens to copy
-   Logitech issued every map ID at or below the floor (codexactivity.lua). */
+     "no-touch" the hub has no map for a remote with a screen (16417)
+   A screen remote set up offline has only maps with null surface ids; its
+   device screens get null ids too (#297). Logitech issued every map ID at or
+   below the floor (codexactivity.lua). */
 const TOUCH_SCREEN_MAP_FLOOR = 52944089;
 
 export function touchScreenState(config, deviceId) {
@@ -406,8 +408,7 @@ export function touchScreenState(config, deviceId) {
   if (screen && !(Number(screen["ButtonMapId-"]) > TOUCH_SCREEN_MAP_FLOOR)) return "logitech";
   if (/^melodious-(ha|androidtv|switch2|webos|bt)-/.test(String(entry?.Device?.AutoDetectedDevice?.Id ?? ""))) return "managed";
   if (screen) return "made";
-  const hasTouch = maps.some((m) => /^16417/.test(String(m?.ButtonMapIdentifier ?? "")) &&
-    m?.["SurfaceId-"] != null && m?.["RemoteId-"] != null);
+  const hasTouch = maps.some((m) => /^16417/.test(String(m?.ButtonMapIdentifier ?? "")));
   return hasTouch ? "none" : "no-touch";
 }
 

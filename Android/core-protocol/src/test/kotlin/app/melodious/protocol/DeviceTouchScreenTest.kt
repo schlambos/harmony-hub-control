@@ -52,11 +52,18 @@ class DeviceTouchScreenTest {
     }
 
     @Test
-    fun `offers nothing on a hub without a Touch screen to copy`() {
+    fun `offers nothing on a hub without a screen remote's map`() {
         assertEquals(DeviceTouchScreen.NO_TOUCH, DeviceTouchScreens.state(snapshot(listOf(touchMap("16414Root", 40550459))), "3"))
+    }
+
+    @Test
+    fun `offers a screen when the screen remote's maps have null surface ids (#297)`() {
         assertEquals(
-            DeviceTouchScreen.NO_TOUCH,
-            DeviceTouchScreens.state(snapshot(listOf(touchMap("16417Activity9", 52944093, surface = "null"))), "3"),
+            DeviceTouchScreen.NONE,
+            DeviceTouchScreens.state(
+                snapshot(listOf(touchMap("16414Root", 40550459), touchMap("16417Activity9", 52944093, surface = "null"))),
+                "3",
+            ),
         )
     }
 

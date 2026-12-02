@@ -562,8 +562,15 @@ describe("touchScreenState", () => {
     assert.equal(touchScreenState(config(maps, devices), "4"), "managed");
   });
 
-  it("offers nothing on a hub without a Touch screen to copy", () => {
+  it("offers nothing on a hub without a screen remote's map", () => {
     assert.equal(touchScreenState(config([touchMap("16414Root", 40550459)], devices), "3"), "no-touch");
-    assert.equal(touchScreenState(config([touchMap("16417Activity9", 52944093, { "SurfaceId-": null })], devices), "3"), "no-touch");
+  });
+
+  it("offers a screen when the screen remote's maps have null surface ids (#297)", () => {
+    const offline = [
+      touchMap("16414Root", 40550459),
+      touchMap("16417Activity9", 52944093, { "SurfaceId-": null, "ButtonMapSurfaceId-": null, "RemoteId-": null }),
+    ];
+    assert.equal(touchScreenState(config(offline, devices), "3"), "none");
   });
 });
