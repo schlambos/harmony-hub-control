@@ -264,6 +264,15 @@ private fun missingProtocolReason(fetch: CatalogProtocolFetch?, names: List<Stri
     if (fetch.accountAdd?.status == "ok") {
         return " Logitech didn't provide $these for this device, even with the device added to your Logitech account."
     }
+    if (fetch.accountAdd?.status == "declined") {
+        return " ${if (names.size > 1) "They aren't" else "It isn't"} on your Logitech account. Download the device again and " +
+            "allow Melodious to briefly add it to your Logitech account; " +
+            (if (names.size > 1) "the protocols come" else "the protocol comes") + " with it."
+    }
+    if (fetch.accountAdd?.status == "no-hub") {
+        return " Your Logitech account has no Harmony hub or remote registered, and Logitech only adds devices to an " +
+            "account that has one, so it can't provide $these. Nothing was added to your account."
+    }
     val detail = fetch.accountAdd?.detail?.takeIf { it.isNotEmpty() } ?: fetch.detail
     return " Logitech didn't provide $these${if (detail.isNotEmpty()) " ($detail)" else ""}."
 }

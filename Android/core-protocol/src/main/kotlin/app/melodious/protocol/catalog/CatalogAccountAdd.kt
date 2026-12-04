@@ -15,6 +15,14 @@ const val TEMP_DEVICE_PREFIX = "Melodious temp"
 const val PROTOCOL_LIST_TRIES = 3
 const val PROTOCOL_LIST_RETRY_MS = 2000L
 
+/** Protocols a Melodious hub adds by itself (BUILTIN_PROTOCOLS in codex_webui.c): never worth an account write. */
+val BUILTIN_HUB_PROTOCOL_NAMES: Set<String> = setOf(
+    "Toshiba 32 Bit", "Sony 15 Bit", "Sony 20 Bit", "Saitek 11 Bit", "MemorexO1 32 Bit", "Samsung 16 and 20 Bit",
+)
+
+/** Asked before anything is written to the Logitech account: (device name, protocol names) -> allowed. */
+typealias AccountWriteConsent = suspend (deviceName: String, protocols: List<String>) -> Boolean
+
 // DeviceCapability -> TransportType bits (stock enums: BluetoothHid 17 -> 32,
 // BluetoothAvrcp 20 -> 8, Infrared 30 -> 1).
 private val CAPABILITY_TRANSPORT = mapOf(17L to 32L, 20L to 8L, 30L to 1L)
@@ -29,6 +37,30 @@ private fun JsonObject.textField(name: String): String? =
     (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotEmpty() }
 
 internal fun accountDeviceId(device: JsonObject): Long? = device.longField("Id-")
+
+/**
+ * Whether the signed-in account has a Harmony hub or remote registered, from a
+ * GetMyHousehold answer (Accounts[].Remotes[]); null when it doesn't say.
+ */
+fun accountHasHub(household: JsonElement?, accountId: String): Boolean? {
+    var body = household as? JsonObject
+    if (body != null && body["Accounts"] !is JsonArray) body = (body["Household"] ?: body["Data"]) as? JsonObject
+    val accounts = body?.get("Accounts") as? JsonArray ?: return null
+    for (el in accounts) {
+        val account = el as? JsonObject ?: continue
+        val id = ((account["Id-"] ?: account["Id"]) as? JsonPrimitive)?.content
+        if (id != accountId) continue
+        if ((account["IsRemoved"] as? JsonPrimitive)?.booleanOrNull == true) return false
+        val remotes = account["Remotes"] as? JsonArray ?: return false
+        return remotes.any { r ->
+            r is JsonObject && (r["IsActiveRemote"] as? JsonPrimitive)?.booleanOrNull != false
+        }
+    }
+    return false
+}
+
+private fun describeDevices(devices: List<JsonObject>): String =
+    devices.joinToString(", ") { "${accountDeviceId(it)} \"${it.textField("Name").orEmpty()}\"" }.ifEmpty { "none" }
 
 /** Protocol name -> ProtocolId as the commands name them. */
 fun protocolIdsByName(commands: JsonElement?): Map<String, Long> {
@@ -103,9 +135,10 @@ fun tempDevice(match: JsonObject, globalDevice: JsonObject): JsonObject {
 
 /**
  * Get protocols the account lacks the way stock Harmony did: add the device to the
- * account, read the account's ProtocolList, then remove the device. Only devices that
- * were not on the account before are ever removed. Mirrors harmony_catalog.py
- * fetch_protocols_by_adding_device.
+ * account, read the account's ProtocolList, then remove the device. Nothing is written
+ * unless the account has a hub or remote registered and [confirm] says yes. Only
+ * devices that were not on the account before are ever removed. Mirrors
+ * harmony_catalog.py fetch_protocols_by_adding_device.
  */
 internal suspend fun fetchProtocolsByAddingDevice(
     catalog: CatalogAccountApi,
@@ -114,10 +147,14 @@ internal suspend fun fetchProtocolsByAddingDevice(
     globalDevice: JsonObject,
     missing: Set<String>,
     sleep: suspend (Long) -> Unit,
+    confirm: AccountWriteConsent? = null,
+    log: (String) -> Unit = {},
 ): Pair<List<JsonObject>, JsonObject> {
     val device = tempDevice(match, globalDevice)
     val deviceName = (device["Name"] as JsonPrimitive).content
-    val operations = listOf(DEVICE_LIST_OPERATION, SAVE_DEVICE_OPERATION, PROTOCOL_LIST_OPERATION, DELETE_DEVICES_OPERATION)
+    val operations = listOf(
+        HOUSEHOLD_OPERATION, DEVICE_LIST_OPERATION, SAVE_DEVICE_OPERATION, PROTOCOL_LIST_OPERATION, DELETE_DEVICES_OPERATION,
+    )
     var status = "failed"
     var detail = ""
     var added = emptyList<Long>()
@@ -139,8 +176,28 @@ internal suspend fun fetchProtocolsByAddingDevice(
         detail = "Logitech's service list has no ${absent.joinToString(", ")} for this sign-in"
         return emptyList<JsonObject>() to note()
     }
+    val hasHub = try {
+        accountHasHub(catalog.household(), catalog.accountId)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: CatalogError) {
+        if (e.accessDenied) throw e
+        detail = "could not check the Logitech account for a Harmony hub: ${e.message}"
+        return emptyList<JsonObject>() to note()
+    }
+    if (hasHub != true) {
+        status = "no-hub"
+        detail = "this Logitech account has no Harmony hub or remote registered, and Logitech only adds devices to an account that has one"
+        return emptyList<JsonObject>() to note()
+    }
+    if (confirm == null || !confirm(deviceName, missing.sorted())) {
+        status = "declined"
+        detail = "adding the device to your Logitech account wasn't allowed"
+        return emptyList<JsonObject>() to note()
+    }
     val before = try {
-        catalog.accountDevices().map { accountDeviceId(it) }.toSet()
+        catalog.accountDevices().also { log("Logitech account devices before: ${describeDevices(it)}") }
+            .map { accountDeviceId(it) }.toSet()
     } catch (e: CancellationException) {
         throw e
     } catch (e: CatalogError) {
@@ -168,6 +225,7 @@ internal suspend fun fetchProtocolsByAddingDevice(
             detail = "Logitech didn't add the device to the account: ${saveError.message}"
             return emptyList<JsonObject>() to note()
         }
+        added.forEach { log("ADDED $it \"$deviceName\"") }
         var reads = 0
         while (true) {
             reads += 1
@@ -175,6 +233,7 @@ internal suspend fun fetchProtocolsByAddingDevice(
             if (protocols.size >= missing.size || reads >= PROTOCOL_LIST_TRIES) break
             sleep(PROTOCOL_LIST_RETRY_MS)
         }
+        protocols.forEach { log("FETCHED ${it["Id-"]} ${protocolName(it)}") }
         status = "ok"
         detail = "$reads ProtocolList read(s) with the device on the account"
     } catch (e: CancellationException) {
@@ -185,9 +244,14 @@ internal suspend fun fetchProtocolsByAddingDevice(
         if (added.isNotEmpty()) {
             try {
                 catalog.deleteDevices(added)
-                val left = catalog.accountDevices().mapNotNull { accountDeviceId(it) }.filter { it in added }
+                val afterDevices = catalog.accountDevices()
+                val ids = afterDevices.mapNotNull { accountDeviceId(it) }
+                val left = ids.filter { it in added }
                 removed = left.isEmpty()
                 if (left.isNotEmpty()) removeError = "the device was still on the account after removal"
+                else log("REMOVED ${added.joinToString(", ")}")
+                val same = ids.toSet() == before
+                log("Logitech account devices after: ${describeDevices(afterDevices)} (${if (same) "same as before" else "NOT the same as before"})")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

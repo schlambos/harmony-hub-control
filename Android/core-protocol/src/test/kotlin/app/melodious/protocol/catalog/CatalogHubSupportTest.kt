@@ -84,7 +84,20 @@ class CatalogHubSupportTest {
         assertTrue(failed, failed.endsWith("Logitech didn't provide it (HTTP 500)."))
         val stale = missingProtocolsHint(catalogRows(arcam("""{"status":"ok","detail":"3 protocol records on the account"}"""), BUILTIN_HUB_PROTOCOLS))
         assertTrue(stale, stale.contains("Download the device from the Logitech catalog again"))
-        for (hint in listOf(listed, failed, stale)) assertFalse(hint, Regex("IRDB|Flipper|[Ll]earn").containsMatchIn(hint))
+        val declined = missingProtocolsHint(catalogRows(arcam(
+            """{"status":"ok","detail":"","account_add":{"status":"declined","detail":""}}"""
+        ), BUILTIN_HUB_PROTOCOLS))
+        assertTrue(declined, declined.endsWith(
+            "It isn't on your Logitech account. Download the device again and allow Melodious to briefly add it to " +
+                "your Logitech account; the protocol comes with it."
+        ))
+        val noHub = missingProtocolsHint(catalogRows(arcam(
+            """{"status":"ok","detail":"","account_add":{"status":"no-hub","detail":""}}"""
+        ), BUILTIN_HUB_PROTOCOLS))
+        assertTrue(noHub, noHub.contains("no Harmony hub or remote registered") && noHub.endsWith("Nothing was added to your account."))
+        for (hint in listOf(listed, failed, stale, declined, noHub)) {
+            assertFalse(hint, Regex("IRDB|Flipper|[Ll]earn").containsMatchIn(hint))
+        }
         assertEquals(
             missingProtocolsHint(listOf("Philips RC5 13 Bit Toggle")),
             missingProtocolsHint(catalogRows(arcam(null), BUILTIN_HUB_PROTOCOLS)),

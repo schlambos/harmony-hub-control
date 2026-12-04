@@ -26,6 +26,15 @@ const DEVICE_LIST_OPERATION = "UserAccountDirector/SimpleRestGetDeviceList";
 const SAVE_DEVICE_OPERATION = "UserAccountDirector/SimpleRestSaveDeviceAndFeatures";
 const DELETE_DEVICES_OPERATION = "DeletionManager/DeleteDevices";
 const TEMP_DEVICE_PREFIX = "Melodious temp";
+// Logitech's app only adds devices for the account of the hub it is set up
+// with, and sends a household with no active remote to "remote not found";
+// GetMyHousehold lists each account's Remotes (harmony_catalog.py).
+const HOUSEHOLD_OPERATION = "AccountManager/GetMyHousehold";
+const HOUSEHOLD_URL = "https://lb-svcs.myharmony.com/HarmonyPlatform/AccountManager.svc/json2/GetMyHousehold";
+// Protocols a Melodious hub adds by itself (BUILTIN_PROTOCOLS in codex_webui.c).
+const BUILTIN_HUB_PROTOCOLS = new Set([
+  "Toshiba 32 Bit", "Sony 15 Bit", "Sony 20 Bit", "Saitek 11 Bit", "MemorexO1 32 Bit", "Samsung 16 and 20 Bit",
+]);
 const PROTOCOL_LIST_TRIES = 3;
 const PROTOCOL_LIST_RETRY_MS = 2000;
 const PROTOCOL_LIST_URL_RE =
@@ -171,7 +180,8 @@ class JsonClient {
             "json/GetGlobalLanguageCommands",
           ].some((p) => url === deviceManager + p) ||
           SAVE_DEVICE_URL_RE.test(url) ||
-          url === DELETE_DEVICES_URL)) ||
+          url === DELETE_DEVICES_URL ||
+          url === HOUSEHOLD_URL)) ||
       (method === "GET" &&
         !authenticated &&
         url.startsWith(`${SEARCH_DEVICE_BASE_URL}/manf/`)) ||
@@ -236,7 +246,8 @@ class JsonClient {
     return this._request(url, {
       method: "POST",
       headers: reqHeaders,
-      body: JSON.stringify(payload),
+      // No payload posts an empty body, as Logitech's app does for GetMyHousehold.
+      body: payload === undefined ? "" : JSON.stringify(payload),
     });
   }
 
@@ -602,6 +613,11 @@ class GlobalCatalogClient {
     });
   }
 
+  /** The signed-in household (stock `getMyHousehold`: a POST with no body). */
+  async household() {
+    return this._post(HOUSEHOLD_OPERATION, undefined, { json2: true });
+  }
+
   /** Remove devices from the account, as stock `device.delete` does. */
   async deleteDevices(deviceIds) {
     return this._post(DELETE_DEVICES_OPERATION, {
@@ -628,6 +644,28 @@ function extractAccountDevices(payload) {
   return entries
     .filter((e) => e && typeof e === "object" && e.Device && typeof e.Device === "object" && !Array.isArray(e.Device))
     .map((e) => e.Device);
+}
+
+/**
+ * Whether the signed-in account has a Harmony hub or remote registered, from a
+ * GetMyHousehold answer (Accounts[].Remotes[]); null when it doesn't say.
+ */
+function accountHasHub(household, accountId) {
+  let body = household;
+  if (body && typeof body === "object" && !Array.isArray(body.Accounts)) body = body.Household || body.Data;
+  const accounts = body && typeof body === "object" ? body.Accounts : null;
+  if (!Array.isArray(accounts)) return null;
+  for (const account of accounts) {
+    if (!account || typeof account !== "object" || String(account["Id-"] ?? account.Id) !== String(accountId)) continue;
+    if (account.IsRemoved === true) return false;
+    return Array.isArray(account.Remotes) &&
+      account.Remotes.some((r) => r && typeof r === "object" && r.IsActiveRemote !== false);
+  }
+  return false;
+}
+
+function describeDevices(devices) {
+  return devices.map((d) => `${deviceId(d)} "${d?.Name ?? ""}"`).join(", ") || "none";
 }
 
 function deviceId(device) {
@@ -798,10 +836,15 @@ const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
  * Get protocols the account lacks the way stock Harmony did: add the device
  * to the account, read the account's ProtocolList, then remove the device.
- * Only devices that were not on the account before are ever removed.
- * Mirrors harmony_catalog.py fetch_protocols_by_adding_device.
+ * Nothing is written unless the account has a hub or remote registered and
+ * `confirm({ deviceName, protocols })` resolves true. Only devices that were
+ * not on the account before are ever removed. Mirrors harmony_catalog.py
+ * fetch_protocols_by_adding_device.
  */
-async function fetchProtocolsByAddingDevice(catalog, commands, match, globalDevice, missing, { sleep = realSleep } = {}) {
+async function fetchProtocolsByAddingDevice(
+  catalog, commands, match, globalDevice, missing,
+  { sleep = realSleep, confirm = null, log = () => {} } = {}
+) {
   const device = tempDevice(match, globalDevice);
   const note = {
     status: "failed",
@@ -809,7 +852,7 @@ async function fetchProtocolsByAddingDevice(catalog, commands, match, globalDevi
     added_ids: [],
     removed: false,
     detail: "",
-    operations: [DEVICE_LIST_OPERATION, SAVE_DEVICE_OPERATION, PROTOCOL_LIST_OPERATION, DELETE_DEVICES_OPERATION],
+    operations: [HOUSEHOLD_OPERATION, DEVICE_LIST_OPERATION, SAVE_DEVICE_OPERATION, PROTOCOL_LIST_OPERATION, DELETE_DEVICES_OPERATION],
   };
   const offered = await catalog.operations();
   const absent = note.operations.filter((op) => !offered[op]);
@@ -817,9 +860,30 @@ async function fetchProtocolsByAddingDevice(catalog, commands, match, globalDevi
     Object.assign(note, { status: "not-offered", detail: `Logitech's service list has no ${absent.join(", ")} for this sign-in` });
     return { protocols: [], note };
   }
+  let hasHub;
+  try {
+    hasHub = accountHasHub(await catalog.household(), catalog._accountId());
+  } catch (err) {
+    if (err?.accessDenied) throw err;
+    note.detail = `could not check the Logitech account for a Harmony hub: ${err?.message ?? err}`;
+    return { protocols: [], note };
+  }
+  if (!hasHub) {
+    Object.assign(note, {
+      status: "no-hub",
+      detail: "this Logitech account has no Harmony hub or remote registered, and Logitech only adds devices to an account that has one",
+    });
+    return { protocols: [], note };
+  }
+  if (!(typeof confirm === "function" && (await confirm({ deviceName: device.Name, protocols: [...missing].sort() })) === true)) {
+    Object.assign(note, { status: "declined", detail: "adding the device to your Logitech account wasn't allowed" });
+    return { protocols: [], note };
+  }
   let before;
   try {
-    before = new Set((await catalog.accountDevices()).map(deviceId));
+    const beforeDevices = await catalog.accountDevices();
+    before = new Set(beforeDevices.map(deviceId));
+    log(`Logitech account devices before: ${describeDevices(beforeDevices)}`);
   } catch (err) {
     if (err?.accessDenied) throw err;
     note.detail = `could not read the account's devices before adding: ${err?.message ?? err}`;
@@ -847,6 +911,7 @@ async function fetchProtocolsByAddingDevice(catalog, commands, match, globalDevi
       note.detail = `Logitech didn't add the device to the account: ${saveError?.message ?? saveError}`;
       return { protocols: [], note };
     }
+    for (const id of note.added_ids) log(`ADDED ${id} "${device.Name}"`);
     let reads = 0;
     for (;;) {
       reads += 1;
@@ -854,6 +919,7 @@ async function fetchProtocolsByAddingDevice(catalog, commands, match, globalDevi
       if (protocols.length >= missing.size || reads >= PROTOCOL_LIST_TRIES) break;
       await sleep(PROTOCOL_LIST_RETRY_MS);
     }
+    for (const p of protocols) log(`FETCHED ${p["Id-"]} ${p.Name}`);
     Object.assign(note, { status: "ok", detail: `${reads} ProtocolList read(s) with the device on the account` });
   } catch (err) {
     note.detail = String(err?.message ?? err);
@@ -861,9 +927,14 @@ async function fetchProtocolsByAddingDevice(catalog, commands, match, globalDevi
     if (note.added_ids.length) {
       try {
         await catalog.deleteDevices(note.added_ids);
-        const left = (await catalog.accountDevices()).map(deviceId).filter((id) => note.added_ids.includes(id));
+        const afterDevices = await catalog.accountDevices();
+        const ids = afterDevices.map(deviceId);
+        const left = ids.filter((id) => note.added_ids.includes(id));
         note.removed = left.length === 0;
         if (left.length) note.remove_error = "the device was still on the account after removal";
+        else log(`REMOVED ${note.added_ids.join(", ")}`);
+        const same = ids.length === before.size && ids.every((id) => before.has(id));
+        log(`Logitech account devices after: ${describeDevices(afterDevices)} (${same ? "same as before" : "NOT the same as before"})`);
       } catch (err) {
         note.remove_error = String(err?.message ?? err);
       }
@@ -879,7 +950,10 @@ async function fetchProtocolsByAddingDevice(catalog, commands, match, globalDevi
  * it lacks come by briefly adding the device when the catalog match is known.
  * Only an access-denied session throws.
  */
-async function fetchNeededProtocols(catalog, commands, { match = null, globalDevice = null, sleep = realSleep } = {}) {
+async function fetchNeededProtocols(
+  catalog, commands,
+  { match = null, globalDevice = null, sleep = realSleep, confirm = null, log = () => {} } = {}
+) {
   const { ids, names } = neededProtocolRefs(commands);
   const needed = [...names].sort();
   const note = {
@@ -914,8 +988,13 @@ async function fetchNeededProtocols(catalog, commands, { match = null, globalDev
     note.sources[p.Name] = `${PROTOCOL_LIST_OPERATION} (already on your Logitech account)`;
   }
   const missing = new Set(needed.filter((n) => !protocols.some((p) => p.Name === n)));
+  for (const name of [...missing].sort()) {
+    if (!BUILTIN_HUB_PROTOCOLS.has(name)) continue;
+    note.sources[name] = "built into the Melodious hub, nothing to fetch";
+    missing.delete(name);
+  }
   if (missing.size && match && typeof match === "object" && globalDevice && typeof globalDevice === "object") {
-    const added = await fetchProtocolsByAddingDevice(catalog, commands, match, globalDevice, missing, { sleep });
+    const added = await fetchProtocolsByAddingDevice(catalog, commands, match, globalDevice, missing, { sleep, confirm, log });
     note.account_add = added.note;
     for (const p of added.protocols) {
       if (protocols.some((q) => q["Id-"] === p["Id-"])) continue;
@@ -929,7 +1008,7 @@ async function fetchNeededProtocols(catalog, commands, { match = null, globalDev
     status: "ok",
     detail: `${accountProtocols.length} protocol records on the account`,
     found,
-    missing: needed.filter((n) => !found.includes(n)),
+    missing: [...missing].sort().filter((n) => !found.includes(n)),
   });
   return { protocols, note };
 }
@@ -1066,6 +1145,9 @@ function createCatalogService({
   getClientId = null,
   openSignInWindow = null,
   sleep = realSleep,
+  // Asked before anything is written to the Logitech account:
+  // ({ deviceName, protocols }) => Promise<boolean>. Without it, nothing is.
+  confirmAccountWrite = null,
 } = {}) {
   let inMemoryTokens = null;
   let currentSession = null;
@@ -1261,6 +1343,7 @@ function createCatalogService({
           match: matched,
           globalDevice,
           sleep,
+          confirm: confirmAccountWrite,
         });
         const searchResult = lastSearchContext?.raw || {
           Matches: [matched],
@@ -1326,6 +1409,9 @@ module.exports = {
   extractAccountDevices,
   tempDevice,
   protocolIdsByName,
+  accountHasHub,
+  BUILTIN_HUB_PROTOCOLS,
+  HOUSEHOLD_OPERATION,
   checkDeviceModel,
   redact,
   buildPackage,

@@ -195,8 +195,10 @@ catalog call ("Access is denied") gets one refresh-and-retry, never a loop.
 
 Etiquette, as for the helper:
 - The Logitech account is changed only when the device needs an IR protocol
-  the account lacks: the device is added, the protocol list read, and the
-  device removed again (see `tools/catalog/README.md`).
+  the account lacks, and only after you click Continue: the device is added,
+  the protocol list read, and the device removed again. An account with no
+  Harmony hub or remote registered is never written to (see
+  `tools/catalog/README.md`).
 - One request at a time, one device per download, and nothing runs in the
   background or on a timer.
 - Search and download run only when the user clicks.

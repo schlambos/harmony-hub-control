@@ -23,6 +23,10 @@ const val PROTOCOL_LIST_OPERATION = "UserAccountDirector/ProtocolList"
 const val DEVICE_LIST_OPERATION = "UserAccountDirector/SimpleRestGetDeviceList"
 const val SAVE_DEVICE_OPERATION = "UserAccountDirector/SimpleRestSaveDeviceAndFeatures"
 const val DELETE_DEVICES_OPERATION = "DeletionManager/DeleteDevices"
+// Logitech's app only adds devices for the account of the hub it is set up with,
+// and sends a household with no active remote to "remote not found";
+// GetMyHousehold lists each account's Remotes (harmony_catalog.py).
+const val HOUSEHOLD_OPERATION = "AccountManager/GetMyHousehold"
 private val ACCOUNT_ID_RE = Regex("^[A-Za-z0-9._-]+$")
 
 val DEVICE_TYPE_LABELS: Map<Long, String> = mapOf(
@@ -124,6 +128,10 @@ interface CatalogAccountApi {
     suspend fun operations(): Map<String, CatalogOperation>
     suspend fun protocolList(): List<JsonObject>
     suspend fun accountDevices(): List<JsonObject>
+    /** The signed-in household (`AccountManager/GetMyHousehold`). */
+    suspend fun household(): JsonElement?
+    /** The signed-in account's id, to find it in [household]. */
+    val accountId: String
     suspend fun saveDevice(device: JsonObject): JsonElement?
     suspend fun deleteDevices(ids: List<Long>): JsonElement
 }
@@ -224,6 +232,8 @@ class GlobalCatalogClient(
         )
     }
 
+    override val accountId: String get() = session.accountId
+
     private fun accountId(): String {
         val accountId = session.accountId.trim()
         if (accountId.isEmpty() || !ACCOUNT_ID_RE.matches(accountId)) {
@@ -280,6 +290,10 @@ class GlobalCatalogClient(
             })
             put("accountId", JsonPrimitive(accountId()))
         })
+
+    /** The signed-in household (stock `getMyHousehold`: a POST with no body). */
+    override suspend fun household(): JsonElement? =
+        postOperation(HOUSEHOLD_OPERATION, JsonNull, json2 = true)
 
     /** Remove devices from the account, as stock `device.delete` does. */
     override suspend fun deleteDevices(ids: List<Long>): JsonElement =

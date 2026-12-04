@@ -35,7 +35,11 @@ private val SAMSUNG_686 = Json.parseToJsonElement(
       "IRSegments":[{"Header":[],"Payload":{"NumberOfBits":16,"Encodings":[]},"Trailer":[],"TotalLength":0,"Name":"Samsung 16 and 20 Bit"}],
       "CodeSegments":[],"KeyCode":{"Start":null,"Repeat":[{"SegmentType":1,"SegmentName":"Samsung 16 and 20 Bit"}],"Finish":null}}"""
 ).jsonObject
-private val ALL_OPS = listOf(PROTOCOL_LIST_OPERATION, DEVICE_LIST_OPERATION, SAVE_DEVICE_OPERATION, DELETE_DEVICES_OPERATION)
+private val ALL_OPS = listOf(
+    PROTOCOL_LIST_OPERATION, DEVICE_LIST_OPERATION, SAVE_DEVICE_OPERATION, DELETE_DEVICES_OPERATION, HOUSEHOLD_OPERATION,
+)
+private const val ACCOUNT = "acct-42"
+private val HUB_REMOTE = Json.parseToJsonElement("""{"Id-":15390924,"SkinId":106,"IsActiveRemote":true}""")
 
 /** Logitech as the live probe showed it: the account's ProtocolList holds the protocols of the account's devices. */
 private class FakeLogitech(
@@ -45,7 +49,18 @@ private class FakeLogitech(
     val deleteFails: Boolean = false,
     val lagReads: Int = 0,
     val ops: List<String> = ALL_OPS,
+    val remotes: List<JsonElement> = listOf(HUB_REMOTE),
 ) : CatalogAccountApi {
+    override val accountId = ACCOUNT
+    var householdReads = 0
+
+    override suspend fun household(): JsonElement {
+        householdReads += 1
+        return Json.parseToJsonElement(
+            """{"Accounts":[{"Id-":"$ACCOUNT","IsRemoved":false,"ProductIdentifier":"97","Remotes":${JsonArray(remotes)}}]}"""
+        )
+    }
+
     val devices = LinkedHashMap<Long, JsonObject>().apply { devices.forEach { put(it["Id-"]!!.jsonPrimitive.long, it) } }
     val newIds = HashSet<Long>()
     val saved = mutableListOf<JsonObject>()
@@ -90,8 +105,19 @@ private fun device(id: Long, parent: Long, name: String = "Device $id") = buildJ
 }
 
 class CatalogAccountAddTest {
-    private fun fetch(fake: FakeLogitech, commands: JsonArray = ARCAM_COMMANDS, sleeps: MutableList<Long> = mutableListOf()) =
-        runBlocking { fetchNeededProtocols(fake, commands, match = MATCH, globalDevice = GLOBAL_DEVICE, sleep = { sleeps.add(it) }) }
+    private fun fetch(
+        fake: FakeLogitech,
+        commands: JsonArray = ARCAM_COMMANDS,
+        sleeps: MutableList<Long> = mutableListOf(),
+        allow: Boolean = true,
+        asked: MutableList<Pair<String, List<String>>> = mutableListOf(),
+        log: MutableList<String> = mutableListOf(),
+    ) = runBlocking {
+        fetchNeededProtocols(
+            fake, commands, match = MATCH, globalDevice = GLOBAL_DEVICE, sleep = { sleeps.add(it) },
+            confirm = { name, protocols -> asked.add(name to protocols); allow }, log = { log.add(it) },
+        )
+    }
 
     private fun ids(protocols: List<JsonObject>) = protocols.map { it["Id-"]!!.jsonPrimitive.long }
 
@@ -99,7 +125,20 @@ class CatalogAccountAddTest {
     fun `Arcam RC5 arrives by adding the device and the account is left as it was`() {
         val fake = FakeLogitech(devices = listOf(device(111, 523365, "Living Room TV")))
         val sleeps = mutableListOf<Long>()
-        val (protocols, note) = fetch(fake, sleeps = sleeps)
+        val asked = mutableListOf<Pair<String, List<String>>>()
+        val log = mutableListOf<String>()
+        val (protocols, note) = fetch(fake, sleeps = sleeps, asked = asked, log = log)
+        assertEquals(listOf("Melodious temp Arcam AVR390" to listOf("Philips RC5 13 Bit Toggle")), asked)
+        assertEquals(
+            listOf(
+                "Logitech account devices before: 111 \"Living Room TV\"",
+                "ADDED 90000001 \"Melodious temp Arcam AVR390\"",
+                "FETCHED 674 Philips RC5 13 Bit Toggle",
+                "REMOVED 90000001",
+                "Logitech account devices after: 111 \"Living Room TV\" (same as before)",
+            ),
+            log,
+        )
         assertEquals(listOf(674L), ids(protocols))
         assertEquals(JsonArray(emptyList()), note["missing"])
         assertEquals(JsonPrimitive(674), note["ids"]!!.jsonObject["Philips RC5 13 Bit Toggle"])
@@ -173,16 +212,48 @@ class CatalogAccountAddTest {
     }
 
     @Test
-    fun `Samsung 686 on a blank account arrives the same way`() {
+    fun `a protocol built into the hub needs no question and no write`() {
         val commands = Json.parseToJsonElement(
             """[{"Name":"PowerToggle","KeyCode":"G:Samsung 16 and 20 Bit:()(0x0CF0_1x00EF1)():3","ProtocolId":686}]"""
         ).jsonArray
-        val match = buildJsonObject { put("Id-", 523365); put("Manufacturer", "Samsung"); put("DeviceModel", "HW-Q990D") }
         val fake = FakeLogitech()
-        val (protocols, _) = runBlocking {
-            fetchNeededProtocols(fake, commands, match = match, globalDevice = buildJsonObject { put("Id", 523365) }, sleep = {})
+        val asked = mutableListOf<Pair<String, List<String>>>()
+        val (protocols, note) = fetch(fake, commands = commands, asked = asked)
+        assertTrue(protocols.isEmpty())
+        assertTrue(asked.isEmpty())
+        assertTrue(fake.saved.isEmpty())
+        assertEquals(JsonArray(emptyList()), note["missing"])
+        assertEquals(
+            "built into the Melodious hub, nothing to fetch",
+            note["sources"]!!.jsonObject["Samsung 16 and 20 Bit"]!!.jsonPrimitive.content,
+        )
+    }
+
+    @Test
+    fun `without consent nothing is written`() {
+        val fake = FakeLogitech()
+        val asked = mutableListOf<Pair<String, List<String>>>()
+        val (protocols, note) = fetch(fake, allow = false, asked = asked)
+        assertEquals(1, asked.size)
+        assertTrue(protocols.isEmpty())
+        assertTrue(fake.saved.isEmpty())
+        assertTrue(fake.deleted.isEmpty())
+        assertEquals("declined", note["account_add"]!!.jsonObject["status"]!!.jsonPrimitive.content)
+        assertEquals(JsonArray(listOf(JsonPrimitive("Philips RC5 13 Bit Toggle"))), note["missing"])
+    }
+
+    @Test
+    fun `an account with no hub or remote is never asked or written to`() {
+        val inactive = Json.parseToJsonElement("""{"Id-":1,"IsActiveRemote":false}""")
+        for (remotes in listOf(emptyList(), listOf(inactive))) {
+            val fake = FakeLogitech(remotes = remotes)
+            val asked = mutableListOf<Pair<String, List<String>>>()
+            val add = fetch(fake, asked = asked).second["account_add"]!!.jsonObject
+            assertEquals("no-hub", add["status"]!!.jsonPrimitive.content)
+            assertTrue(add["detail"]!!.jsonPrimitive.content.contains("no Harmony hub or remote registered"))
+            assertTrue(asked.isEmpty())
+            assertTrue(fake.saved.isEmpty())
+            assertTrue(fake.devices.isEmpty())
         }
-        assertEquals(listOf(686L), ids(protocols))
-        assertTrue(fake.devices.isEmpty())
     }
 }

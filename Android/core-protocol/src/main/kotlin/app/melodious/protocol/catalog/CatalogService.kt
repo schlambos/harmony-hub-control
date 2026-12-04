@@ -51,6 +51,8 @@ class CatalogService(
     private val signInLauncher: SignInLauncher? = null,
     private val clientIdProvider: () -> String = { DEFAULT_CLIENT_ID },
     private val sleep: suspend (Long) -> Unit = { delay(it) },
+    /** Asked before anything is written to the Logitech account; without it, nothing is. */
+    private val confirmAccountWrite: AccountWriteConsent? = null,
 ) {
     private val mutex = Mutex()
     private var inMemoryTokens: CatalogTokens? = null
@@ -230,7 +232,10 @@ class CatalogService(
                     put("DeviceModel", n)
                 }
                 val (bundledProtocols, protocolFetch) =
-                    fetchNeededProtocols(catalog, commands, match = matched, globalDevice = device, sleep = sleep)
+                    fetchNeededProtocols(
+                        catalog, commands, match = matched, globalDevice = device, sleep = sleep,
+                        confirm = confirmAccountWrite,
+                    )
                 val searchResult: JsonElement = lastSearch?.raw ?: buildJsonObject {
                     put("Matches", buildJsonArray { add(matched) })
                     put("Status", JsonPrimitive(0))
@@ -298,18 +303,20 @@ internal suspend fun fetchNeededProtocols(
     match: JsonObject? = null,
     globalDevice: JsonObject? = null,
     sleep: suspend (Long) -> Unit = { delay(it) },
+    confirm: AccountWriteConsent? = null,
+    log: (String) -> Unit = {},
 ): Pair<List<JsonObject>, JsonObject> {
     val (needIds, needNames) = neededProtocolRefs(commands)
     val needed = needNames.sorted()
     val ids = protocolIdsByName(commands)
     val sources = LinkedHashMap<String, String>()
     var accountAdd: JsonObject? = null
-    fun note(status: String, detail: String, found: List<String>, ops: List<String>) = buildJsonObject {
+    fun note(status: String, detail: String, found: List<String>, ops: List<String>, stillNeeded: Set<String> = needNames) = buildJsonObject {
         put("status", status)
         put("detail", detail)
         put("needed", buildJsonArray { needed.forEach { add(JsonPrimitive(it)) } })
         put("found", buildJsonArray { found.forEach { add(JsonPrimitive(it)) } })
-        put("missing", buildJsonArray { needed.filter { it !in found }.forEach { add(JsonPrimitive(it)) } })
+        put("missing", buildJsonArray { needed.filter { it in stillNeeded && it !in found }.forEach { add(JsonPrimitive(it)) } })
         put("operations", buildJsonArray { ops.forEach { add(JsonPrimitive(it)) } })
         put("ids", buildJsonObject { ids.forEach { (name, id) -> put(name, JsonPrimitive(id)) } })
         put("sources", buildJsonObject { sources.forEach { (name, from) -> put(name, from) } })
@@ -338,9 +345,12 @@ internal suspend fun fetchNeededProtocols(
     }
     val protocols = selectNeededProtocols(accountProtocols, commands).toMutableList()
     protocols.forEach { sources[protocolName(it)] = "$PROTOCOL_LIST_OPERATION (already on your Logitech account)" }
-    val missing = needNames - protocols.map { protocolName(it) }.toSet()
+    val notOnAccount = needNames - protocols.map { protocolName(it) }.toSet()
+    notOnAccount.filter { it in BUILTIN_HUB_PROTOCOL_NAMES }.sorted()
+        .forEach { sources[it] = "built into the Melodious hub, nothing to fetch" }
+    val missing = notOnAccount - BUILTIN_HUB_PROTOCOL_NAMES
     if (missing.isNotEmpty() && match != null && globalDevice != null) {
-        val (extra, addNote) = fetchProtocolsByAddingDevice(catalog, commands, match, globalDevice, missing, sleep)
+        val (extra, addNote) = fetchProtocolsByAddingDevice(catalog, commands, match, globalDevice, missing, sleep, confirm, log)
         accountAdd = addNote
         val have = protocols.map { it["Id-"] }.toSet()
         for (p in extra) {
@@ -351,7 +361,7 @@ internal suspend fun fetchNeededProtocols(
         }
     }
     val found = protocols.map { protocolName(it) }.sorted()
-    return protocols to note("ok", "${accountProtocols.size} protocol records on the account", found, ops)
+    return protocols to note("ok", "${accountProtocols.size} protocol records on the account", found, ops, missing)
 }
 
 /** The account-list-only fetch, for callers that only have the two calls. Never adds a device. */
@@ -363,6 +373,8 @@ internal suspend fun fetchNeededProtocols(
     override suspend fun operations() = offered().associateWith { CatalogOperation(it, "", "") }
     override suspend fun protocolList() = accountList()
     override suspend fun accountDevices(): List<JsonObject> = throw CatalogError("not available")
+    override suspend fun household(): JsonElement? = throw CatalogError("not available")
+    override val accountId = ""
     override suspend fun saveDevice(device: JsonObject): JsonElement? = throw CatalogError("not available")
     override suspend fun deleteDevices(ids: List<Long>): JsonElement = throw CatalogError("not available")
 }, commands)

@@ -279,6 +279,21 @@ describe("missingProtocolsHint with the exporter's protocol_fetch note (#285)", 
     assert.doesNotMatch(hint, /IRDB|Flipper|[Ll]earn/);
   });
 
+  it("names the account step when it wasn't allowed, and a missing hub plainly", () => {
+    assert.equal(
+      missingProtocolsHint(arcam({ status: "ok", detail: "", account_add: { status: "declined", detail: "" } })),
+      "This hub doesn't have the IR protocol Philips RC5 13 Bit Toggle, so it can't send those commands. " +
+        "It isn't on your Logitech account. Download the device again and allow Melodious to briefly add it to your " +
+        "Logitech account; the protocol comes with it.",
+    );
+    assert.equal(
+      missingProtocolsHint(arcam({ status: "ok", detail: "", account_add: { status: "no-hub", detail: "" } })),
+      "This hub doesn't have the IR protocol Philips RC5 13 Bit Toggle, so it can't send those commands. " +
+        "Your Logitech account has no Harmony hub or remote registered, and Logitech only adds devices to an account " +
+        "that has one, so it can't provide it. Nothing was added to your account.",
+    );
+  });
+
   it("says why when the add or the fetch failed", () => {
     assert.match(
       missingProtocolsHint(arcam({ status: "ok", detail: "", account_add: { status: "failed", detail: "Logitech didn't add the device to the account: HTTP 400" } })),

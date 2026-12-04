@@ -165,13 +165,15 @@ class ProtocolFetchTests(unittest.TestCase):
     def test_fetch_package_notes_why_a_protocol_is_missing(self):
         # Issue #285: the account's ProtocolList answered but lacked the
         # protocol; the package says so instead of carrying nothing silently.
+        # Samsung 16 and 20 Bit is built into the hub, so it isn't missing.
         client, _ = self._fake_client(protocol_payload={"Protocols": [FIXTURE_PROTOCOL_OTHER]})
         pkg = fetch_package(client, HarmonySession("acct-1", LipTokens("tok", "id")), "Samsung", "HW-Q990D")
         note = pkg["resources"]["protocol_fetch"]
         self.assertEqual(note["status"], "ok")
         self.assertEqual(note["needed"], ["Samsung 16 and 20 Bit"])
         self.assertEqual(note["found"], [])
-        self.assertEqual(note["missing"], ["Samsung 16 and 20 Bit"])
+        self.assertEqual(note["missing"], [])
+        self.assertEqual(note["sources"], {"Samsung 16 and 20 Bit": "built into the Melodious hub, nothing to fetch"})
         self.assertEqual(note["operations"], ["UserAccountDirector/ProtocolList"])
         self.assertEqual(pkg["resources"]["protocols"], [])
 

@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.sp
 import app.melodious.CatalogTabState
 import app.melodious.MelodiousUiState
 import app.melodious.MelodiousViewModel
+import app.melodious.ui.components.ConfirmDialog
 import app.melodious.ui.theme.MelodiousColors
 import app.melodious.protocol.model.HubDevice
 import kotlinx.coroutines.delay
@@ -76,6 +77,18 @@ fun CatalogImportTab(
                 viewModel.openCatalogFile(name, text)
             }
         }
+    }
+
+    state.catalogAccountWrite?.let { ask ->
+        ConfirmDialog(
+            title = "Add this device to your Logitech account for a moment?",
+            text = "To get this device's IR codes (${ask.protocols.joinToString(", ")}), Melodious will briefly " +
+                "add it to your Logitech account as \"${ask.deviceName}\" and then remove it. " +
+                "Nothing else in your account changes.",
+            confirmLabel = "Continue",
+            onConfirm = { viewModel.answerCatalogAccountWrite(true) },
+            onDismiss = { viewModel.answerCatalogAccountWrite(false) },
+        )
     }
 
     // The model check: debounced 600 ms, never for pre-filled or blank values.
