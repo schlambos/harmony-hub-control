@@ -138,6 +138,32 @@ local realIoOpen = io.open
 local realOsRemove = os.remove
 local realOsRename = os.rename
 local pluginSrc = assert(realIoOpen(repoRoot .. "/payload/activity/codexactivity.lua", "r")):read("*a")
+local pairFlag = "/var/volatile/codex-repair-paired-device-maps"
+local reloadFlag = "/data/codex/reload_resources"
+
+local function screenRemote(skin)
+  return { EquadID = "16417", DeviceIndex = "1", RFID = "111", SkinId = tostring(skin) }
+end
+
+local function freshResources()
+  return {
+    ActivityList = '{"Activities":[]}',
+    MapList = '{"ButtonMaps":[]}',
+    FunctionList = '{"FunctionMaps":[]}',
+    DeviceList = '{"DevicesWithFeatures":[]}',
+    ProtocolList = '{"Protocols":[]}',
+  }
+end
+
+local function addReceiver()
+  return encodeJson({ DevicesWithFeatures = {
+    { Device = { ["Id-"] = 10, Name = "Receiver", ParentDeviceModel = "" }, Commands = {
+      { Name = "Vol_Up", FunctionId = NULL },
+      { Name = "Dvr", FunctionId = 14 },
+      { Name = "InputHDMI1", FunctionId = 23 },
+    } },
+  } })
+end
 
 local function brokenResources()
   return {
@@ -250,7 +276,9 @@ local function makeHarness(opts)
     halReadyAtPass = opts.halReadyAtPass or 0,
     failSaveOnce = opts.failSaveOnce or false,
     failReloadOnce = opts.failReloadOnce or false,
-    rfDevices = opts.rfDevices or { { EquadID = "16417", DeviceIndex = "1", RFID = "111", SkinId = "111" } },
+    rfDevices = opts.rfDevices or { screenRemote(111) },
+    watchdog = 0,
+    yields = 0,
     passes = 0,
     limit = opts.limit or 2,
     pendingOp = opts.pendingOp,
@@ -270,7 +298,11 @@ local function makeHarness(opts)
         local buf = {}
         return {
           write = function(_, ...) for i = 1, select("#", ...) do buf[#buf + 1] = tostring(select(i, ...)) end return true end,
-          close = function() fs[p] = table.concat(buf) end,
+          close = function()
+            fs[p] = table.concat(buf)
+            if opts.onWrite then opts.onWrite(state, p) end
+            return true
+          end,
         }
       elseif m:sub(1, 1) == "a" then
         local buf = {}
@@ -297,7 +329,11 @@ local function makeHarness(opts)
 
   package.preload["lfs"] = function()
     return {
-      mkdir = function(d) dirs[d] = true return true end,
+      mkdir = function(d)
+        if dirs[d] or opts.failBackup and d:match("/%d+_%d+$") then return nil end
+        dirs[d] = true
+        return true
+      end,
       rmdir = function(d) dirs[d] = nil return true end,
       dir = function(d)
         local items, seen = {}, {}
@@ -326,11 +362,12 @@ local function makeHarness(opts)
     return {
       uuid = function() uuidN = uuidN + 1 return string.format("00000000-0000-4000-8000-%012d", uuidN) end,
       jiffies = function() return { tomillis = function() return 1000 end } end,
-      tiggleWatchDog = function() end,
-      yield = function() end,
+      tiggleWatchDog = function() state.watchdog = state.watchdog + 1 end,
+      yield = function() state.yields = state.yields + 1 end,
       blockingSleep = function() end,
       sleep = function()
         state.passes = state.passes + 1
+        if opts.onPass then opts.onPass(state) end
         if state.pendingOp and state.passes == 1 then
           fs["/var/volatile/codex-activity-request.json"] = encodeJson(state.pendingOp)
           state.pendingOp = nil
@@ -389,6 +426,9 @@ local function makeHarness(opts)
         return "200", entry.etag, decodeJson(raw)
       end,
       getHubEtag = function(name) return index[name] and index[name].hetag end,
+      updateIndexInfo = function(name, params)
+        for key, value in pairs(params) do index[name][key] = value end
+      end,
       saveResource = function(_, etag, value, name, _, hetag)
         if state.failSaveOnce then
           state.failSaveOnce = false
@@ -414,7 +454,7 @@ local function makeHarness(opts)
   assert(loadstring(pluginSrc))("codexactivity")
   pluginObj = _G.codexactivity:instance()
   pluginObj:discover()
-  if workerFn then workerFn() end
+  if workerFn then assert(coroutine.resume(coroutine.create(workerFn))) end
   return state
 end
 
@@ -452,8 +492,9 @@ do
     pendingOp = { id = "dry-1", op = "RepairRemoteActivityMaps", remotes = { "16417" }, dryRun = true },
   })
   local resp = decodeJson(s.fs["/var/volatile/codex-activity-response.json"])
-  check(resp.ok == true and resp.dryRun == true and resp.repaired == 1, "dryRun reports 1 repairable map")
+  check(resp.ok == true and resp.dryRun == true and resp.repaired == 2, "dryRun reports activity and device maps")
   check(resp.created[1] == "16417Activity102", "dryRun names 16417Activity102")
+  check(resp.created[2] == "16417Device10", "dryRun names 16417Device10")
   check(#s.saves == 0, "dryRun writes nothing")
 end
 
@@ -483,8 +524,245 @@ do
   check(#s2.saves == 0 and s2.fs["/data/resources/MapList.json"] == before, "melodious-off skips repair")
 end
 
+local function deviceMap(state)
+  for _, map in ipairs(decodeJson(state.fs["/data/resources/MapList.json"]).ButtonMaps) do
+    if map.ButtonMapIdentifier == "16417Device10" then return map end
+  end
+end
+
+local stockCases = {}
+local function recordStockCase(state, label)
+  stockCases[#stockCases + 1] = {
+    label = label,
+    maps = state.fs["/data/resources/MapList.json"],
+    devices = state.fs["/data/resources/DeviceList.json"],
+  }
+end
+
+-- Real map shape; every skin sends the same EquadID. No Logitech surface or
+-- activity is available on a fresh hub, and the remote starts with no maps.
+for _, skin in ipairs({100, 102, 105, 108, 99, 111, 112}) do
+  local res = freshResources()
+  res.DeviceList = addReceiver()
+  local s = makeHarness({ resources = res, rfDevices = {screenRemote(skin)}, flag = skin == 102 })
+  local map = deviceMap(s)
+  check(map and map["DeviceId-"] == 10 and map.__type == "DeviceButtonMap", "boot repairs skin " .. skin)
+  local soft, dvr, vol = unpack(map.Buttons)
+  check(soft.TextOnRemote == "InputHDMI1" and soft.MenuItem.MenuName == "Device.10" and
+    soft.MenuItem.IndexInMenu == 0 and soft.ButtonAction["FunctionId-"] == 23, "real soft button shape")
+  check(dvr.ButtonKey == "DVR" and vol.ButtonKey == "VolumeUp" and
+    vol.ButtonAction.CommandName == "Vol_Up", "hard keys match exact command aliases")
+  check(#s.saves == 1 and s.reloads[1] == "MapList" and s.broadcasts == 1 and s.yields > 0 and
+    s.watchdog > 0 and not s.fs["/data/codex/repair_remote_maps"], "one backed-up reload, revision and watchdog")
+  local backedUp = false
+  for path, text in pairs(s.fs) do
+    if path:match("^/data/codex/resource%-backups/[^/]+/MapList%.json$") and text == res.MapList then
+      backedUp = true
+    end
+  end
+  check(backedUp, "backed up original MapList bytes")
+  recordStockCase(s, "boot, skin " .. skin)
+end
+
+do
+  local res = freshResources()
+  res.DeviceList = addReceiver()
+  local s = makeHarness({ resources = res, rfDevices = {}, onPass = function(state)
+    if state.passes == 1 then
+      check(not deviceMap(state) and #state.saves == 0, "no maps before pairing")
+      state.rfDevices = {screenRemote(105), { EquadID = "16417", DeviceIndex = "2", RFID = "222", SkinId = "111" }}
+      state.fs[pairFlag] = ""
+    end
+  end })
+  check(deviceMap(s) and #s.saves == 1 and #decodeJson(s.fs["/data/resources/MapList.json"]).ButtonMaps == 1,
+    "pairing creates one shared map for both screen remotes")
+  recordStockCase(s, "pairing")
+end
+
+do
+  local s = makeHarness({ resources = freshResources(), rfDevices = {screenRemote(102)}, limit = 5, onPass = function(state)
+    if state.passes == 1 then
+      -- DeviceList is written by codex_webui, without an index change.
+      state.initialDeviceEtag = state.index.DeviceList.etag
+      state.fs["/data/resources/DeviceList.json"] = '{"DevicesWithFeatures":[{"Device":{"Id-":10,"Name":"Receiver"},"Commands":[]}]}'
+      state.fs[reloadFlag] = "DeviceList\nFunctionList\nProtocolList\nRefreshDeviceMaps\n"
+    elseif state.passes == 2 then
+      check(deviceMap(state) and #deviceMap(state).Buttons == 0 and state.broadcasts == 1,
+        "creating an empty IR device creates its map before publishing")
+      check(state.index.DeviceList.etag ~= state.initialDeviceEtag, "C device write gets a fresh DeviceList etag")
+      state.emptyMapId = deviceMap(state)["ButtonMapId-"]
+      state.fs["/data/resources/DeviceList.json"] = addReceiver()
+      state.fs[reloadFlag] = "DeviceList\nFunctionList\nProtocolList\nRefreshDeviceMaps\n"
+    elseif state.passes == 3 then
+      check(#deviceMap(state).Buttons == 3 and state.broadcasts == 2 and
+        deviceMap(state)["ButtonMapId-"] == state.emptyMapId, "first import fills the same map")
+      recordStockCase(state, "create and import")
+      local devices = decodeJson(state.fs["/data/resources/DeviceList.json"])
+      table.insert(devices.DevicesWithFeatures[1].Commands, { Name = "Play" })
+      state.fs["/data/resources/DeviceList.json"] = encodeJson(devices)
+      state.fs[reloadFlag] = "DeviceList\nFunctionList\nProtocolList\nRefreshDeviceMaps\n"
+    end
+  end })
+  local map = deviceMap(s)
+  check(map and map.Buttons[2].ButtonKey == "Play" and #map.Buttons == 4 and #s.saves == 3 and s.broadcasts == 3,
+    "later imports keep the generated device screen up to date")
+end
+
+do
+  local s = makeHarness({ resources = freshResources(), pendingOp = {
+    id = "fresh-ha", op = "CommitHaDevices", set = {
+      webhook = "http://ha.example.invalid/api/webhook/local", devices = {{
+        entity = "light.kitchen", name = "Kitchen", commands = {{name = "BrightnessUp", value = "up"}},
+      }},
+    },
+  } })
+  local response = decodeJson(s.fs["/var/volatile/codex-activity-response.json"])
+  local map = decodeJson(s.fs["/data/resources/MapList.json"]).ButtonMaps[1]
+  check(response.ok and response.screensChanged and map.ButtonMapIdentifier == "16417Device" .. response.devices[1].deviceId,
+    "the hub's managed-device writer creates a screen with no cloud template")
+  check(map.Buttons[1].TextOnRemote == "BrightnessUp" and map.Buttons[2].ButtonKey == "VolumeUp",
+    "a single command can be used on both the screen and the physical key")
+end
+
+do
+  local s = makeHarness({ resources = freshResources(), onPass = function(state)
+    if state.passes == 1 then
+      state.fs["/data/resources/DeviceList.json"] = addReceiver()
+      state.fs["/data/codex/repair_remote_maps"] = ""
+    end
+  end })
+  check(deviceMap(s) and not s.fs["/data/codex/repair_remote_maps"], "install flag runs repair after boot")
+end
+
+do
+  local res = freshResources()
+  res.DeviceList = addReceiver()
+  local old = {
+    ["DeviceId-"] = 10, ["ButtonMapId-"] = 123, ButtonMapIdentifier = "16417Device10",
+    __type = "DeviceButtonMap", Buttons = {},
+  }
+  res.MapList = encodeJson({ ButtonMaps = {old} })
+  local s = makeHarness({ resources = res, onPass = function(state)
+    if state.passes == 1 then state.fs[reloadFlag] = "DeviceList\nRefreshDeviceMaps\n" end
+  end })
+  check(s.fs["/data/resources/MapList.json"] == res.MapList and #s.saves == 0,
+    "new commands leave an existing Logitech map byte-identical")
+
+  old.ButtonMapIdentifier = "Device10"
+  res.MapList = encodeJson({ ButtonMaps = {old} })
+  s = makeHarness({ resources = res })
+  local maps = decodeJson(s.fs["/data/resources/MapList.json"]).ButtonMaps
+  check(#maps == 2 and maps[1].ButtonMapIdentifier == "16417Device10" and encodeJson(maps[2]) == encodeJson(old),
+    "prefixed map is served before an untouched unprefixed legacy map")
+end
+
+do
+  local res = freshResources()
+  res.DeviceList = addReceiver()
+  local s = makeHarness({ resources = res, rfDevices = {{ EquadID = "16422", DeviceIndex = "1" }} })
+  check(s.fs["/data/resources/MapList.json"] == res.MapList and #s.saves == 0 and s.broadcasts == 0,
+    "screenless-only hub stays byte-identical")
+  s = makeHarness({ resources = res, failBackup = true })
+  check(s.fs["/data/resources/MapList.json"] == res.MapList and #s.saves == 0,
+    "backup failure prevents a repair")
+end
+
+do
+  local res = freshResources()
+  res.DeviceList = addReceiver()
+  local replaced = false
+  local s = makeHarness({ resources = res, limit = 30, onWrite = function(state, path)
+    if not replaced and path:match("/resource%-backups/[^/]+/MapList%.json$") then
+      replaced = true
+      -- An out-of-process DeviceList writer raced the snapshot.
+      state.fs["/data/resources/DeviceList.json"] = addReceiver():gsub('"Vol_Up"', '"VolumeUp"')
+    end
+  end })
+  local map = deviceMap(s)
+  check(replaced and #s.saves == 1 and s.broadcasts == 1 and map.Buttons[3].ButtonAction.CommandName == "VolumeUp",
+    "a stale scan is retried against the new DeviceList without saving superseded commands")
+end
+
+-- Opt-in local proof with the owner's original resource bytes (not shipped).
+if os.getenv("HUB1_RESOURCES") then
+  local res = {}
+  for name in pairs(freshResources()) do
+    local f = assert(realIoOpen(os.getenv("HUB1_RESOURCES") .. "/" .. name .. ".json", "rb"))
+    res[name] = f:read("*a")
+    f:close()
+  end
+  local s = makeHarness({ resources = res, rfDevices = {
+    screenRemote(99), { EquadID = "16414", DeviceIndex = "2" }
+  } })
+  for name, raw in pairs(res) do
+    check(s.fs["/data/resources/" .. name .. ".json"] == raw, "Hub 1 stays byte-identical: " .. name)
+  end
+  check(#s.saves == 0 and #s.reloads == 0 and s.broadcasts == 0, "Hub 1 is a complete no-op")
+end
+
 io.open = realIoOpen
 os.remove = realOsRemove
 os.rename = realOsRename
+
+-- Optional stock engine harness. Read the owner's decompiled Lua in place;
+-- only the hardware dispatch at the end of buttonPress is stubbed.
+if os.getenv("HARMONY_STOCK_LUA") then
+  package.path = os.getenv("HARMONY_STOCK_LUA") .. "/?.lua;" .. package.path
+  _G.json = require("json")
+  local function instanceStub() return { instance = function() return {} end } end
+  for _, name in ipairs({
+    "tasks.harmonyengine.core.bthidmanager", "tasks.harmonyengine.core.kbdhidmanager",
+    "tasks.eventqueue.core.actionqueue", "tasks.eventqueue.model.event",
+    "tasks.eventqueue.core.haactionqueue", "tasks.automation.core.hamanager",
+    "tasks.harmonyengine.apihandler.sleeptimer", "tasks.connectserver.core.engine",
+    "tasks.harmonyengine.core.ipmanager", "tasks.harmonyengine.core.irmanager",
+    "tasks.harmonywebservices.core.common", "tasks.harmonywebservices.core.preferencemanager",
+    "common.preferences",
+  }) do
+    package.preload[name] = instanceStub
+  end
+  local account = {currentActivityId = "-1", devices = {}, protocols = {}}
+  package.preload["tasks.harmonywebservices.core.session"] = function()
+    return { getAccount = function() return account end }
+  end
+  package.loaded["tasks.harmonywebservices.core.statedigest"] = {
+    instance = function() return { isDummyActivitySet = function() return false end } end,
+  }
+  local reader = require("tasks.harmonyengine.loader.userconfigreader")
+  local activity = require("tasks.harmonyengine.apihandler.activity")
+  local Device = require("tasks.harmonyengine.model.device")
+  local dispatched
+  activity.fireCommandsList = function(commands)
+    dispatched = commands[1]
+    return true, 200, "OK"
+  end
+  local function press(key)
+    dispatched = nil
+    activity.buttonPress({
+      equadId = "16417", deviceId = "10", buttonName = key, buttonStatus = "press",
+      cmd = "control.button?press",
+    }, "remote", function() end)
+    return dispatched
+  end
+  local receiver = Device()
+  receiver.id = "10"
+  account.devices["10"] = receiver
+  for _, fixture in ipairs(stockCases) do
+    local entry = decodeJson(fixture.devices).DevicesWithFeatures[1]
+    for _, command in ipairs(entry.Commands) do
+      command.Raw, command.KeyCode, command.ProtocolId, command.TransportType = NULL, "fixture", 1, 1
+    end
+    receiver.commands = reader.getCommandsAndToggleBytes(entry.Commands, "10")
+    account.buttonMaps = reader.getButtonMaps({ButtonMaps = {}})
+    check(not press("VolumeUp"), "stock engine drops key without the map: " .. fixture.label)
+    account.buttonMaps = reader.getButtonMaps(decodeJson(fixture.maps))
+    local hard = press("VolumeUp")
+    local soft = press(0)
+    check(hard and hard.name == "vol_up" and hard.deviceId == "10",
+      "stock engine dispatches the device hard key: " .. fixture.label)
+    check(soft and soft.name == "inputhdmi1" and soft.deviceId == "10",
+      "stock engine dispatches the device soft key: " .. fixture.label)
+  end
+end
 
 print(string.format("%d/%d checks passed", passed, passed))

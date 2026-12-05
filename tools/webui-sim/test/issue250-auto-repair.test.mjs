@@ -441,6 +441,7 @@ function runHubRepairProbe({
               if p:find("^/data/codex/resource%-backups/") then
                 events[#events + 1] = "backup:" .. p
               end
+              return true
             end
           }
         elseif m:sub(1, 1) == "a" then
@@ -896,7 +897,13 @@ function cleanHealthySeedResources() {
   const FunctionList = readFileSync(`${seedDir}FunctionList.json`, "utf8").replaceAll("41467671", "1594209107");
   const DeviceList = readFileSync(`${seedDir}DeviceList.json`, "utf8");
   const ProtocolList = readFileSync(`${seedDir}ProtocolList.json`, "utf8");
-  return { ActivityList, MapList, FunctionList, DeviceList, ProtocolList };
+  // The seed also has a local Android device that predates automatic device
+  // maps. Repair the seed once before using it as the healthy no-op fixture.
+  const resources = { ActivityList, MapList, FunctionList, DeviceList, ProtocolList };
+  const ready = runHubRepairProbe({ resources, mode: "boot", passes: 2 });
+  assert.deepEqual(ready.warnings, []);
+  assert.equal(ready.saveCalls, 1);
+  return { ...resources, MapList: ready.mapListRaw };
 }
 
   it("no-op on healthy hub (seed + real Hub 1 backup when present) and no-screen-only hub stays byte-identical", (t) => {
