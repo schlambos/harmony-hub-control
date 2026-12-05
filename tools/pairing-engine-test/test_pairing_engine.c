@@ -8,7 +8,9 @@
  * nothing touches a hub or the network.
  */
 #include <unistd.h>
-#include <sys/prctl.h>
+#ifdef __linux__
+#include <sys/prctl.h> /* macOS has no prctl; the fake TV is killed at the end */
+#endif
 /* write_file_atomic syncs every filesystem; on a big host that can take
  * minutes, and the test checks the files, not the disk. */
 #define sync() ((void)0)
@@ -108,7 +110,9 @@ static void start_tv(void) {
     tv_port = ntohs(a.sin_port);
     tv_pid = fork();
     if (tv_pid == 0) {
+#ifdef __linux__
         prctl(PR_SET_PDEATHSIG, SIGKILL); /* never outlive the test */
+#endif
         fake_tv(ls);
     }
     close(ls);
