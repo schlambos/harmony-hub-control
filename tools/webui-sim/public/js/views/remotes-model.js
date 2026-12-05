@@ -53,17 +53,40 @@ const KINDS = {
   34830: { name: "Harmony USB dongle", short: "dongle", role: "other" },
 };
 /* `tested`: the screen-remote editor has been proven on this model. The
-   Elite and the 950 are the Touch with six home control buttons more. */
+   Elite and the 950 are the Touch with six home control buttons more.
+   Skins 100/102/105/108 are the Ultimate family (stock Description.xml of
+   the shared screen-remote firmware lists 99, 100, 102, 105, 108, 111,
+   112); they run the Touch's UI tree, so the editor behaves like a Touch. */
 const SKINS = {
   99: { name: "Harmony Touch", short: "Touch", tested: true },
+  100: { name: "Harmony Ultimate", short: "Ultimate" },
+  102: { name: "Harmony Ultimate One", short: "Ultimate One" },
+  105: { name: "Harmony Ultimate Home", short: "Ultimate Home" },
+  108: { name: "Harmony Ultimate Home (Pro)", short: "Ultimate Home" },
   111: { name: "Harmony Elite", short: "Elite" },
   112: { name: "Harmony 950", short: "950" },
 };
 
-/* How to put a remote in pairing mode, for the kinds proven on hardware. */
+/* How to put a remote in pairing mode, for the kinds proven on hardware.
+   Menu + Mute opens the pairing screen on every remote with a screen too
+   (button combo 384 in the remote's own UI, both the Touch/Ultimate and the
+   Elite/950 families). */
 export const PAIRING_STEPS = {
   16414: "hold Menu and Mute together for about 5 seconds",
+  16417: "hold Menu and Mute together for about 5 seconds",
 };
+
+/* What a remote with a screen needs after it pairs, with no cloud: it shows
+   the myharmony.com screen while it is not provisioned, and it only asks the
+   hub for its setup once it goes onto its charger while paired (about five
+   seconds after power arrives). A remote that keeps the setup of another
+   hub, or of other firmware, must be reset first. */
+export const SCREEN_PROVISIONING_STEPS = [
+  "It shows Set up remote using Harmony app. Without Logitech's cloud that screen is normal after pairing: the remote takes its setup from this hub.",
+  "Put it on its charging cradle or wall charger, close to the hub, and leave it awake. About five seconds after it goes on power it asks the hub for its setup and syncs. Pairing while it is already on the charger is not enough: lift it off, then set it back so it sees power arrive.",
+  "If nothing happens after a few minutes, hold Off for about 15 seconds to restart the remote, then set it back on the charger. Power-cycling the hub first also helps the radio link settle.",
+  "If it still stays on the setup screen, typically a remote set up with another hub or flashed with other firmware and reverted, factory-reset it: hold Off and Menu together for about 20 seconds until the reset screen, restart it with the 15-second Off hold, pair again, then put it on the charger.",
+];
 
 function remoteKind(equadId, skinId = "") {
   const id = String(equadId ?? "");

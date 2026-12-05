@@ -1600,6 +1600,8 @@ test("wizard/flow.js renders jargon-free 4-screen consumer flow, optional sub-sc
   assert.match(step4DoneHtml, /Add your TV and devices/);
   assert.match(step4DoneHtml, /Create an activity/);
   assert.match(step4DoneHtml, /Pair your remote in Settings → Remotes/);
+  assert.match(step4DoneHtml, /cradle or charger/);
+  assert.match(step4DoneHtml, /Off \+ Menu/);
   assert.match(step4DoneHtml, /Open Melodious →/);
   assertCleanConsumerHtml(step4DoneHtml, "Screen 4 Done");
 
