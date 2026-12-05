@@ -125,7 +125,8 @@ test("the web app's Turn off reaches the hub while ordinary commands wait for an
   assert.equal(again.code, "busy");
   // (Frames kept back by the test don't show as sent at the gateway end.)
   assert.equal(rec.heldBack.length, 4, "refused taps were never sent");
-  assert.equal(rec.sent.filter((f) => f.op === "command.send").length, 0);
+  // The only command.send that reached the gateway is the held key's own tap, before the hold.
+  assert.deepEqual(rec.sent.filter((f) => f.op === "command.send").map((f) => f.command), ["VolumeUp"]);
   assert.equal((await hubFrames((f) => holdFrames([f]).includes("pressrelease:Mute"))).length, 0);
   assert.equal((await hubFrames((f) => f.cmd === "harmony.engine?startactivity")).length, 1, "PowerOff sent once");
   assert.deepEqual(pageErrors(rec), []);

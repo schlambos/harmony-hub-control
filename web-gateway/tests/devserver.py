@@ -10,7 +10,7 @@ The gateway uses its production timings and limits. The control API (on
 --control-port, development only, never part of the gateway) drives the
 fake hub the way a physical remote or another app would:
 
-    GET  /control/frames            what the fake hub received (cmd, params)
+    GET  /control/frames            what the fake hub received (cmd, params, atMs: its loop clock)
     GET  /control/stats             config fetches, hub connections, frames
     POST /control/state             {"activityId", "activityStatus"[, "configVersion"]}: a hub notification
     POST /control/config            {"config": {...}} or {"fixture": "path"}: replace the hub's setup and
@@ -99,7 +99,8 @@ class Dev:
         hub = self.hub
 
         async def frames(request: Request) -> JSONResponse:
-            return JSONResponse([{"cmd": f["cmd"], "params": f["params"], "conn": f["conn"]} for f in hub.received])
+            return JSONResponse([{"cmd": f["cmd"], "params": f["params"], "conn": f["conn"],
+                                 "atMs": round(f["at"] * 1000, 1)} for f in hub.received])
 
         async def stats(request: Request) -> JSONResponse:
             gateway = getattr(self.gateway_app.state, "gateway", None)

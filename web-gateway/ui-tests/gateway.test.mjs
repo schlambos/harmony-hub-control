@@ -331,7 +331,7 @@ test("the gateway being away shows in the web app's banner and refuses keys with
   await context.close();
 });
 
-test("holds: one press per gesture, release on let-go, view change, background and before the start answer", async () => {
+test("holds: a tap first, one hold press per held gesture, release on let-go, view change, background and before the start answer", async () => {
   const { context, page, rec } = await openGateway(browser, { hash: `#devices/${LG_TV}` });
   await page.waitForSelector(".pad");
   const key = async (name) => {
@@ -347,44 +347,52 @@ test("holds: one press per gesture, release on let-go, view change, background a
   assert.deepEqual(holdFrames(await hubFrames()), ["pressrelease:OK"]);
   await control("reset", {});
 
-  // Holding volume up: press, gateway heartbeats, one release; no tap besides.
+  // Holding volume up: its one tap, then (past the repeat threshold) the hold's
+  // press, gateway heartbeats and one release; no tap at the promotion.
   p = await key("VolumeUp");
   await page.mouse.move(p.x, p.y);
   await page.mouse.down();
-  await sleep(900);
+  await sleep(1100);
   await page.mouse.up();
   await waitFor(async () => holdFrames(await hubFrames()).includes("release:VolumeUp"));
   let frames = holdFrames(await hubFrames());
-  assert.equal(frames[0], "press:VolumeUp");
-  assert.ok(frames.filter((f) => f === "hold:VolumeUp").length >= 2);
-  assert.equal(frames.filter((f) => f.startsWith("press")).length, 1);
+  assert.deepEqual(frames.slice(0, 2), ["pressrelease:VolumeUp", "press:VolumeUp"]);
+  assert.ok(frames.filter((f) => f === "hold:VolumeUp").length >= 2, JSON.stringify(frames));
+  assert.equal(frames.filter((f) => f === "press:VolumeUp").length, 1);
+  assert.equal(frames.filter((f) => f === "pressrelease:VolumeUp").length, 1);
   assert.equal(frames.at(-1), "release:VolumeUp");
-  assert.ok(!frames.some((f) => f.startsWith("pressrelease")));
   const renewals = rec.sent.filter((f) => f.op === "hold.renew").length;
   assert.ok(renewals >= 3, `renewals ${renewals}`);
   await sleep(400);
   assert.equal(rec.sent.filter((f) => f.op === "hold.renew").length, renewals, "renewals stop on release");
   await control("reset", {});
 
-  // A quick tap on a repeat key: one press and its release, nothing more.
+  // A quick tap on a repeat key: one discrete command, no hold.
   p = await key("VolumeDown");
   await page.mouse.move(p.x, p.y);
   await page.mouse.down();
   await sleep(40);
   await page.mouse.up();
-  await waitFor(async () => holdFrames(await hubFrames()).some((f) => f.startsWith("release")), { what: "quick tap release" });
-  await sleep(300);
-  assert.deepEqual(holdFrames(await hubFrames()), ["press:VolumeDown", "release:VolumeDown"]);
+  await waitFor(async () => holdFrames(await hubFrames()).length === 1, { what: "quick tap" });
+  await sleep(600);
+  assert.deepEqual(holdFrames(await hubFrames()), ["pressrelease:VolumeDown"]);
   await control("reset", {});
 
   // Leaving the view while the hold.start isn't answered yet (the engine is slow):
   // the release goes out at once with the same holdId and the destination draws without waiting.
-  await control("delay", { cmd: "harmony.engine?holdaction", ms: 1500 });
+  const startsBefore = rec.sent.filter((f) => f.op === "hold.start").length;
+  const tapsBefore = rec.sent.filter((f) => f.op === "command.send").length;
   p = await key("ChannelUp");
   await page.mouse.move(p.x, p.y);
   await page.mouse.down();
-  await waitFor(() => rec.sent.filter((f) => f.op === "hold.start").length === 3);
-  const start = rec.sent.filter((f) => f.op === "hold.start")[2];
+  // The tap is answered at the normal pace; the engine slows down for the hold's press.
+  await waitFor(() => {
+    const tap = rec.sent.filter((f) => f.op === "command.send")[tapsBefore];
+    return tap && rec.received.some((f) => f.type === "ack" && f.id === tap.id);
+  }, { what: "tap answered" });
+  await control("delay", { cmd: "harmony.engine?holdaction", ms: 1500 });
+  await waitFor(() => rec.sent.filter((f) => f.op === "hold.start").length === startsBefore + 1, { what: "promotion" });
+  const start = rec.sent.filter((f) => f.op === "hold.start")[startsBefore];
   const t0 = Date.now();
   await page.evaluate(() => { location.hash = "#activities"; });
   await page.waitForFunction(() => document.body.dataset.route === "activities" && document.querySelector(".act-row"));
@@ -397,7 +405,8 @@ test("holds: one press per gesture, release on let-go, view change, background a
   await page.mouse.up();
   await sleep(1800);
   frames = holdFrames(await hubFrames());
-  assert.equal(frames.filter((f) => f.startsWith("press")).length, 1);
+  assert.equal(frames.filter((f) => f === "pressrelease:ChannelUp").length, 1);
+  assert.equal(frames.filter((f) => f === "press:ChannelUp").length, 1);
   assert.equal(frames.filter((f) => f.startsWith("release")).length, 1);
   await control("reset", {});
 
@@ -412,8 +421,9 @@ test("holds: one press per gesture, release on let-go, view change, background a
   await waitFor(async () => holdFrames(await hubFrames()).includes("release:DirectionUp"), { what: "release on background" });
   await page.mouse.up();
   await setHidden(page, false);
-  await sleep(300);
+  await sleep(600);
   frames = holdFrames(await hubFrames());
+  assert.equal(frames.filter((f) => f === "pressrelease:DirectionUp").length, 1, "one tap");
   assert.equal(frames.filter((f) => f === "press:DirectionUp").length, 1, "no replay after resume");
   await context.close();
 });

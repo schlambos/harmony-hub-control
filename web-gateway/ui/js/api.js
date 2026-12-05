@@ -7,10 +7,15 @@
    (web-gateway/ARCHITECTURE.md, "Browser contract"):
 
      irSend (no status)         -> command.send       one press and release
-     irSend status "press"      -> hold.start         holdable commands only
-     irSend status "hold"       -> hold.renew
-     irSend status "release"    -> hold.release       same holdId, even before
-                                                      the start was answered
+     irSend status "press"      -> command.send       a repeat key's gesture starts
+                                                      with one discrete tap
+     irSend status "hold"       -> hold.start         the first one of a gesture (still
+                                                      held past the repeat threshold;
+                                                      holdable commands only)
+                                -> hold.renew         every later one
+     irSend status "release"    -> hold.release       only if hold.start was issued (same
+                                                      holdId, even before it was answered);
+                                                      letting go of a tap sends nothing
      runActivity / powerOff     -> activity.start     ("-1" turns everything off)
      getState                   -> state.get          answered from the gateway's memory
 
@@ -181,30 +186,85 @@ function lookup(deviceId, command) {
 
 /* -- control -------------------------------------------------------------------- */
 
-// Holds whose command can't be held: sent once as a tap; renew and release stay local.
-const tapOnly = new Set();
+/* Hold-to-repeat gestures (views/key-repeat.js), by holdId. The key's
+   statuses map onto gateway operations by the gesture's phase:
+
+     "tap"    after "press": the one discrete command.send went out. A
+              "release" now sends nothing. The first "hold" (the key is
+              still held past the repeat threshold) issues hold.start
+              and moves to "held".
+     "held"   hold.start was issued: "hold" renews it (hold.renew) and
+              "release" sends hold.release, also before hold.start's answer.
+     "local"  nothing to hold or release on the gateway: a command the
+              catalog marks not holdable (it is only ever sent once), or a
+              tap or hold.start that was refused. "hold" and "release" stay
+              in the page.
+
+   "release" retires the entry, so a late "hold" for a gesture that has
+   been let go is answered here and can't start a hold. */
+const gestures = new Map(); // holdId -> "tap" | "held" | "local"
+/** Gestures remembered at once; each is retired by its release, so this is a backstop only. */
+const MAX_GESTURES = 64;
+
+function remember(holdId, phase) {
+  if (gestures.size >= MAX_GESTURES) {
+    const oldest = [...gestures].find(([, p]) => p !== "held") ?? [...gestures][0];
+    gestures.delete(oldest[0]);
+  }
+  gestures.set(holdId, phase);
+}
+
+function gesture(status, holdId, id, name) {
+  const phase = gestures.get(holdId);
+  if (status === "release") {
+    gestures.delete(holdId);
+    return phase === "held" ? call("hold.release", { holdId }) : Promise.resolve({ released: false });
+  }
+  if (status === "hold") {
+    if (phase === "held") return call("hold.renew", { holdId });
+    // Not holdable, refused, already let go or never pressed: nothing to start.
+    if (phase !== "tap") return Promise.resolve({ ok: true });
+    const { info, refusal } = lookup(id, name);
+    if (refusal || !info.holdable) {
+      gestures.set(holdId, "local");
+      return refusal ? Promise.reject(refusal) : Promise.resolve({ ok: true });
+    }
+    gestures.set(holdId, "held");
+    return call("hold.start", { holdId, deviceId: id, command: name }).catch((error) => {
+      // Refused outright: no hold exists, so its release stays local. With an
+      // unknown outcome the hold may run, and the release still goes out.
+      const unknown = error?.data?.outcome === "unknown" || error?.data?.code === "timeout";
+      if (!unknown && gestures.get(holdId) === "held") gestures.set(holdId, "local");
+      throw error;
+    });
+  }
+  // "press": the gesture's one discrete command.
+  if (phase !== undefined) {
+    return Promise.reject(new ApiError("this key press is already running", 409, { code: "hold_id_reused" }));
+  }
+  const { info, refusal } = lookup(id, name);
+  if (refusal) return Promise.reject(refusal);
+  remember(holdId, info.holdable ? "tap" : "local");
+  return call("command.send", { deviceId: id, command: name }).catch((error) => {
+    // A refused or unknown tap is never promoted.
+    if (gestures.get(holdId) === "tap") gestures.set(holdId, "local");
+    throw error;
+  });
+}
+
+/** Gestures api.js still tracks (for tests: every gesture is retired by its release). */
+export function trackedGestureCount() {
+  return gestures.size;
+}
 
 // `status` and `holdId` are for hold-to-repeat only (views/key-repeat.js).
 export function irSend({ deviceId, command, status, holdId }) {
   const id = String(deviceId ?? "");
   const name = String(command ?? "");
-  if (status === "hold" || status === "release") {
-    if (tapOnly.has(holdId)) {
-      if (status === "release") tapOnly.delete(holdId);
-      return Promise.resolve({ ok: true });
-    }
-    return call(status === "hold" ? "hold.renew" : "hold.release", { holdId: String(holdId) });
-  }
-  const { info, refusal } = lookup(id, name);
+  if (status === "press" || status === "hold" || status === "release") return gesture(status, String(holdId), id, name);
+  const { refusal } = lookup(id, name);
   if (refusal) return Promise.reject(refusal);
-  if (status === "press" && info.holdable) {
-    return call("hold.start", { holdId: String(holdId), deviceId: id, command: name });
-  }
-  if (status === "press") tapOnly.add(holdId);
-  return call("command.send", { deviceId: id, command: name }).catch((error) => {
-    tapOnly.delete(holdId);
-    throw error;
-  });
+  return call("command.send", { deviceId: id, command: name });
 }
 
 export function runActivity(activityId) {

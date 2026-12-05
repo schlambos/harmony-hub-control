@@ -210,17 +210,31 @@ test("refusals come back with the gateway's reason in words", async () => {
 });
 
 /* -- holds --------------------------------------------------------------------------------- */
+// A repeat key's gesture starts with one discrete command.send; only a key
+// still held past the repeat threshold (380 ms) becomes a hold.start
+// (model-gesture.test.mjs covers the phases on a manual clock).
 
 function holdSend(command) {
   return (status, holdId) => api.irSend({ deviceId: "74521691", command, status, holdId });
 }
 
+/** Start a gesture, answer its tap and wait (real time) for its promotion to hold.start. */
+async function promoted(socket, command, onEnd) {
+  const taps = socket.ops("command.send").length;
+  const starts = socket.ops("hold.start").length;
+  const stop = repeat.startRepeat(holdSend(command), { onEnd });
+  await waitUntil(() => socket.ops("command.send").length === taps + 1);
+  const tap = socket.ops("command.send")[taps];
+  assert.equal(tap.command, command);
+  socket.deliver({ type: "ack", id: tap.id, ok: true, result: {} });
+  await waitUntil(() => socket.ops("hold.start").length === starts + 1);
+  return { stop, start: socket.ops("hold.start")[starts] };
+}
+
 test("letting go before the hold.start answer releases at once with the same holdId", async () => {
   const socket = latest();
   const ended = [];
-  const stop = repeat.startRepeat(holdSend("VolumeUp"), { onEnd: (e, r) => ended.push(r) });
-  await waitUntil(() => socket.ops("hold.start").length === 1);
-  const start = socket.ops("hold.start")[0];
+  const { stop, start } = await promoted(socket, "VolumeUp", (e, r) => ended.push(r));
   stop();
   await waitUntil(() => socket.ops("hold.release").length === 1);
   assert.equal(socket.ops("hold.release")[0].holdId, start.holdId);
@@ -234,9 +248,7 @@ test("letting go before the hold.start answer releases at once with the same hol
 test("a running hold renews at the negotiated pace, one at a time, and ends with the gateway's hold.ended", async () => {
   const socket = latest();
   const ended = [];
-  const stop = repeat.startRepeat(holdSend("VolumeDown"), { onEnd: (e, r) => ended.push(r) });
-  await waitUntil(() => socket.ops("hold.start").length === 2);
-  const start = socket.ops("hold.start")[1];
+  const { stop, start } = await promoted(socket, "VolumeDown", (e, r) => ended.push(r));
   socket.deliver({ type: "ack", id: start.id, ok: true, result: { holdId: start.holdId, confirmed: true } });
   // Renewals are answered promptly here; one never waits behind another.
   const answer = setInterval(() => {
@@ -266,7 +278,8 @@ test("a command that can't be held is sent once, and nothing renews or releases 
   const frame = socket.sent.at(-1);
   assert.equal(frame.op, "command.send");
   socket.deliver({ type: "ack", id: frame.id, ok: true, result: {} });
-  await sleep(150);
+  // Held well past the repeat threshold: still that one tap.
+  await sleep(600);
   stop();
   await sleep(20);
   assert.equal(socket.sent.length, before + 1);
@@ -274,9 +287,7 @@ test("a command that can't be held is sent once, and nothing renews or releases 
 
 test("releaseAllHolds lets go of a running hold", async () => {
   const socket = latest();
-  repeat.startRepeat(holdSend("ChannelUp"), {});
-  await waitUntil(() => socket.ops("hold.start").length === 3);
-  const start = socket.ops("hold.start")[2];
+  const { start } = await promoted(socket, "ChannelUp");
   socket.deliver({ type: "ack", id: start.id, ok: true, result: {} });
   await sleep(10);
   assert.equal(repeat.activeHoldCount(), 1);

@@ -354,7 +354,8 @@ test("an icon change during a held key doesn't interrupt the hold", async () => 
   await page.mouse.up();
   await waitFor(async () => holdFrames(await hubFrames()).some((f) => f.startsWith("release:")), { what: "release" });
   const frames = holdFrames(await hubFrames());
-  assert.equal(frames.filter((f) => f.startsWith("press")).length, 1);
+  assert.equal(frames.filter((f) => f.startsWith("press:")).length, 1, "one hold press");
+  assert.equal(frames.filter((f) => f.startsWith("pressrelease:")).length, 1, "and the one tap before it");
   assert.equal(frames.filter((f) => f.startsWith("release")).length, 1);
   await context.close();
 });

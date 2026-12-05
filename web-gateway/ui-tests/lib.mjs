@@ -161,10 +161,11 @@ export function pageErrors(rec) {
  * a frame the page sends for which it returns true is kept back (the
  * gateway never sees it, so its answer never comes), as for a gateway that
  * is slow to answer; every other frame passes both ways unchanged. The
- * kept frames are in rec.heldBack.
+ * kept frames are in rec.heldBack. contextOptions are added to the browser
+ * context's (for example hasTouch for touch input).
  */
-export async function openGateway(browser, { hash = "#remote", viewport = { width: 390, height: 844 }, init, holdBack } = {}) {
-  const context = await browser.newContext({ viewport, deviceScaleFactor: 1 });
+export async function openGateway(browser, { hash = "#remote", viewport = { width: 390, height: 844 }, init, holdBack, contextOptions = {} } = {}) {
+  const context = await browser.newContext({ viewport, deviceScaleFactor: 1, ...contextOptions });
   const page = await context.newPage();
   const rec = { requests: [], sockets: [], sent: [], received: [], loads: 0, errors: [], failed: [], heldBack: [] };
   if (holdBack) {

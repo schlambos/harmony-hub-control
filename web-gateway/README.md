@@ -111,7 +111,12 @@ Browser tests (development only, Playwright in its container, against
 `tests/devserver.py`, the gateway with a fake hub on 127.0.0.1) are in
 `ui-tests/`: `model.test.mjs` and `model-resync.test.mjs` (the browser
 model and transport, no browser; the latter: PowerOff and release
-admission, hub state freshness, catalog retirement), `gateway.test.mjs`
+admission, hub state freshness, catalog retirement),
+`model-gesture.test.mjs` (a repeat key's tap and hold phases over the
+real transport on a manual clock, no browser), `gesture.test.mjs` (the
+same in a browser down to the fake hub's engine frames: short taps,
+quick tap series, holds, the 380 ms threshold, slow, refused and
+unanswered taps, cancellation, click, keyboard and touch), `gateway.test.mjs`
 (navigation timing, warm and right after the page opens, live hidden
 views, reconnects, holds, refusals),
 `resync.test.mjs` (the same three cases in a browser: PowerOff while

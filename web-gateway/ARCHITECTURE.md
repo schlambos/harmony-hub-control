@@ -494,6 +494,34 @@ If the hub connection itself dropped, there is nothing to release on: the
 hold ends with `hub_disconnected` and is **not** resumed after the
 reconnect; a renewal of it gets `hold_not_active`.
 
+**Tap or hold in the browser** (`js/views/key-repeat.js`, `js/api.js`).
+The web app starts a repeat key's gesture (volume, channel, D-pad) on its
+pointerdown, before it can know whether the key will be tapped or held.
+The gateway UI therefore never starts a hold for a tap:
+
+1. At the pointerdown, the gesture sends **one discrete `command.send`**
+   (one `pressrelease`, `count` 1), at once.
+2. 380 ms after the pointerdown (measured from the gesture, not from the
+   tap's answer), a key that is still held and whose tap succeeded is
+   **promoted once** with `hold.start`. That hold's press is the first
+   intentional repeat; no further tap is sent. If the tap is still
+   unanswered then, nothing more is sent; its later success promotes the
+   gesture only if the same key is still held at that moment.
+3. After the promotion the hold runs as above (renewals, gateway-paced
+   heartbeats). Letting go sends `hold.release` at once, also while
+   `hold.start` is unanswered.
+
+Letting go before the promotion sends nothing more. A refused tap or one
+with an unknown outcome, letting go, sliding off, a view change, a hidden
+or closed page, a catalog change or a lost connection end the gesture,
+stop its timers and keep it from being promoted later; nothing is
+replayed. Commands the catalog marks not holdable, and keys with a
+long-press action of their own, stay one-shot. Quick taps are never
+merged: each is its own `command.send`. The 380 ms tells a tap from a
+hold in the page; it is not `hold_min_press` (170 ms), which only keeps a
+real hold's release from following its press too closely, and is
+unchanged.
+
 Arbitration is global: at most one hold runs at a time, across all
 browsers. A hold belongs to one browser and one `holdId`; another
 browser's `hold.release` or `hold.renew` with that ID gets

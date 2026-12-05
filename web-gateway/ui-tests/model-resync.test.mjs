@@ -202,12 +202,20 @@ function holdSend(command) {
   return (status, holdId) => api.irSend({ deviceId: LG_TV, command, status, holdId });
 }
 
+/** A held repeat key: its one tap answered, then (380 ms on) its promotion to hold.start. */
+async function holdKey(ws, command) {
+  const taps = ws.ops("command.send").length;
+  const stop = repeat.startRepeat(holdSend(command), {});
+  await waitUntil(() => ws.ops("command.send").length === taps + 1);
+  ack(ws, ws.ops("command.send")[taps]);
+  await waitUntil(() => ws.ops("hold.start").length === 1);
+  return { stop, start: ws.ops("hold.start")[0] };
+}
+
 test("while the hub's state is synchronizing, PowerOff and a release still go out past full ordinary room; nothing is replayed", async () => {
   const ws = latest();
   // A running hold, then the hub reconnects without a fresh report yet.
-  const stop = repeat.startRepeat(holdSend("VolumeUp"), {});
-  await waitUntil(() => ws.ops("hold.start").length === 1);
-  const start = ws.ops("hold.start")[0];
+  const { stop, start } = await holdKey(ws, "VolumeUp");
   ack(ws, start, { holdId: start.holdId, confirmed: true });
   await sleep(10);
   ws.deliver({ type: "state", state: gatewayState({ id: MUSIC, status: "on", fresh: false, catalogVersion: OLD_VERSION }) });
@@ -215,8 +223,9 @@ test("while the hub's state is synchronizing, PowerOff and a release still go ou
 
   // Ordinary taps fill maxInflight and reads fill the other room (an unanswered renewal shares it;
   // the reads over the bound are refused as not sent).
+  const tapsBefore = ws.ops("command.send").length;
   const taps = Array.from({ length: 4 }, () => api.irSend({ deviceId: LG_TV, command: "Mute" }));
-  await waitUntil(() => ws.ops("command.send").length === 4);
+  await waitUntil(() => ws.ops("command.send").length === tapsBefore + 4);
   const reads = Array.from({ length: 32 }, () => api.getState().catch((e) => e));
   await assert.rejects(api.getState(), (e) => e.data.code === "busy" && e.data.outcome === "not_sent");
   await assert.rejects(api.irSend({ deviceId: LG_TV, command: "Mute" }), (e) => e.data.code === "busy" && e.data.outcome === "not_sent");
@@ -270,9 +279,8 @@ test("a restarted gateway's hello without a catalog retires the old one; its own
   assert.equal(hub.activityImageName(SMART_TV), "old_smart_tv");
   assert.ok(hub.deviceById(AMP));
   // A running hold on the old gateway ends with its socket.
-  repeat.startRepeat(holdSend("VolumeDown"), {});
-  await waitUntil(() => old.ops("hold.start").length === 1);
-  ack(old, old.ops("hold.start")[0]);
+  const { start } = await holdKey(old, "VolumeDown");
+  ack(old, start);
   await sleep(10);
   assert.equal(repeat.activeHoldCount(), 1);
   old.drop();
