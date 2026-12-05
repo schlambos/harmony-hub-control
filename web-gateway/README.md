@@ -1,19 +1,104 @@
 # Melodious Web Gateway (optional)
 
-A small service that sits between browsers and a Harmony Hub running
-Melodious. It keeps **one** HBus connection to the hub, loads the hub's
+An optional browser remote for phones, tablets, laptops, desktop computers
+and other devices with a compatible modern browser. It sits between those
+browsers and a Harmony Hub running Melodious. It keeps **one** HBus connection to the hub, loads the hub's
 configuration **once**, and shares state and control with every connected
 browser, instead of each tab talking to the hub on its own.
 
 It is optional. Nothing in the existing installation, the hub payload or
 the root Docker container depends on it or changes because of it.
 
-Status: **browser UI stage.** This directory holds the control service, the
-browser UI (the original Melodious web app from `tools/webui-sim/public/`,
-served unchanged with the gateway's own transport and state modules) and
-their tests. A Docker image and the Caddy site come in later stages.
-[ARCHITECTURE.md](ARCHITECTURE.md) describes the design and the
-HTTP/WebSocket contract.
+Status: **evaluation release**. The Docker image includes the original
+Melodious browser UI from `tools/webui-sim/public/`, with gateway transport
+and state adapters and targeted control overlays. Canonical styling and
+layout are retained. [ARCHITECTURE.md](ARCHITECTURE.md) describes the design
+and HTTP/WebSocket contract.
+
+## Who it is for
+
+Use the gateway wherever a native Melodious app is unavailable or where
+browser access is more convenient: smartphones, iPads and other tablets,
+laptops, desktop computers and other devices with a compatible modern
+browser. It provides access through a URL without a native app installation.
+For iPhone users waiting for an officially available native app, it offers
+a practical browser-based remote that can also be added to the Home Screen.
+Native apps and the gateway can coexist; its purpose extends beyond iOS.
+
+## Why this gateway exists
+
+This started with an iPhone setup that had no usable native app. Opening
+the hub's web UI from Safari or a Home Screen shortcut worked, but view
+changes felt slow and some sessions ended in hangs and HTTP 502 errors,
+requiring a hub power cycle. The physical Harmony remote remained fast
+during normal operation. The repository also contains an experimental iOS
+project; this gateway provides a browser-based option without installing
+or building a native app.
+
+Overloading the memory-constrained hub with web serving and multiple
+browser connections was a **suspected contributor**, not a proven root
+cause. No RAM leak has been established. The gateway moves static asset
+serving and browser connection handling to another machine, shares a
+cached catalog and live state, and uses one persistent HBus connection to
+the hub. Configuration changes are refreshed and shared; the cache is not
+a permanently frozen copy. Rendering still happens on the phone, so this
+architecture alone cannot guarantee that every browser-side delay is gone.
+
+Initial owner testing on an iPhone reports much faster navigation and
+smoother control. The `0.1.0-test.2` follow-up also corrected quick arrow
+taps that previously entered the hold path and could overshoot on Apple
+TV; the owner confirms the fix works. Extended stability testing continues.
+These are observations from one setup, not a universal performance claim.
+
+## Try the container image
+
+Owner-built evaluation image (separate from upstream releases):
+
+```text
+ghcr.io/donpablo1010/melodious-web-gateway:0.1.0-test.2
+```
+
+The image index contains **linux/amd64** and **linux/arm64**. Both builds
+completed; AMD64 deployment and iPhone control have been tested by the
+owner. Native ARM64 hardware operation has not been verified.
+
+```sh
+docker pull ghcr.io/donpablo1010/melodious-web-gateway:0.1.0-test.2
+```
+
+Package access depends on its GHCR visibility and permissions. A public
+source fork does not make its container package public. If this pull is
+denied, package access must be resolved before external testing; public
+anonymous access has not yet been verified.
+
+Example Compose service; set `HUB_HOST` and `PUBLIC_ORIGIN` in your local
+`.env` file to your hub address and the HTTPS origin of your reverse proxy:
+
+```yaml
+services:
+  web-gateway:
+    image: ghcr.io/donpablo1010/melodious-web-gateway:0.1.0-test.2
+    restart: unless-stopped
+    init: true
+    ports:
+      - "8090:8090"
+    environment:
+      HUB_HOST: "${HUB_HOST:?Set HUB_HOST to your hub address}"
+      PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN to your HTTPS origin}"
+      HUB_HTTP_PORT: "8080"
+      HUB_HBUS_PORT: "8088"
+      LISTEN_HOST: "0.0.0.0"
+      LISTEN_PORT: "8090"
+```
+
+The container must be able to reach the hub on ports 8080 and 8088. Proxy
+the whole site root to port 8090, including WebSocket upgrades; the proxy
+should preserve the public Host header. The gateway has no built-in login:
+keep it on a trusted network or protect access at the reverse proxy.
+Origin validation is not authentication. Check `/readyz`, then open the
+proxy's HTTPS address on the iPhone and optionally add it to the Home Screen.
+See [Configuration](#configuration) for hub authentication and other settings,
+and [PROVENANCE.md](PROVENANCE.md) for existing licensing open points.
 
 It also follows three open upstream pull requests without merging them:
 activity icons from the hub (#237), the `Device.Transport` bitmask (#286)
