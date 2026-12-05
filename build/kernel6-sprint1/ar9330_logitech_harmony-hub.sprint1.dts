@@ -2,10 +2,8 @@
 /*
  * Logitech Harmony Hub (Atheros AR9330 "Hornet", 64 MB DDR, 16 MB SPI NOR).
  *
- * Harmony-NG v4.0.0 DTS with the sprint1b changes (marked "Sprint1b"/"Sprint1"): the stock
- * partition table exactly (/proc/mtd of the stock 2.6.31 kernel); only "kernel" (mtd1), "data"
- * and "cache" are writable; u-boot, kernel2 (the stock fallback), root (stock squashfs) and mfg
- * (calibration) are read-only.
+ * Harmony-NG v4.0.0 DTS with the stock 2.6.31 partition table. Only "kernel" and
+ * "kernel2" are writable, for restoring stock. The test image spans both.
  * GPIO users (LEDs, buttons, CC2544 IRQ, BT reset) are added once their numbers are read
  * from the stock kernel.
  *
@@ -30,12 +28,12 @@
 
 	chosen {
 		/*
-		 * Sprint1b: the whole command line (CONFIG_MIPS_CMDLINE_FROM_DTB; U-Boot's ends with
-		 * console=none). Stock root mounted as it is, stock /sbin/init, no initramfs. Console
+		 * The whole command line (CONFIG_MIPS_CMDLINE_FROM_DTB; U-Boot's ends with
+		 * console=none). The built-in /init assembles root and runs stock /sbin/init. Console
 		 * on the USB serial gadget (ttyGS0), not on the UART: the UART is the CSR8811 BCSP
 		 * link (the stock U-Boot passes console=none for that reason).
 		 */
-		bootargs = "console=ttyGS0,115200 root=/dev/mtdblock3 rootfstype=squashfs init=/sbin/init mem=64M";
+		bootargs = "console=ttyGS0,115200 rdinit=/init mem=64M";
 	};
 
 	memory@0 {
@@ -56,7 +54,7 @@
 	 * - before that U-Boot runs at 0x80010000-0x80032630 with its stack under 4 KB; the DDR tap
 	 *   tuning writes four words at 5 MB (0x80500000) and a 4 KB test pattern at 8 KB (0x80002000);
 	 * - bootm unpacks the kernel to 0x80060000: the image is at most 1.875 MB compressed (the
-	 *   kernel + kernel2 slot; sprint1b: 960 KB, mtd1 only), so kernel and bss end far below
+	 *   kernel + kernel2 slots), so kernel and bss end far below
 	 *   30 MB; a serial RAM boot loads the image at 16 MB (0x81000000, at most 17.9 MB).
 	 */
 	reserved-memory {
@@ -251,11 +249,9 @@
 				reg = <0x010000 0x0f0000>;
 			};
 
-			/* Sprint1b: read-only, the stock fallback kernel (U-Boot bootm 0x9f100000) */
 			partition@100000 {
 				label = "kernel2";
 				reg = <0x100000 0x0f0000>;
-				read-only;
 			};
 
 			/* Sprint1b: read-only, the stock root (squashfs LZMA), never rewritten */
@@ -272,11 +268,13 @@
 			partition@5f0000 {
 				label = "data";
 				reg = <0x5f0000 0x500000>;
+				read-only;
 			};
 
 			partition@af0000 {
 				label = "cache";
 				reg = <0xaf0000 0x500000>;
+				read-only;
 			};
 
 			partition@ff0000 {

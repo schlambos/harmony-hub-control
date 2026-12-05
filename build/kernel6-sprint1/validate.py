@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Sprint1b Gate 2 checks, offline, before any flash write.
+"""Sprint 1c Gate 2 checks, offline, before any flash write.
 
     validate.py --out out --backup ~/Repos/harmony/hub2-flash-backup-2026-12-05
 
 Reads (all from build.sh / qemu/qemu_test.sh output in --out):
-  harmony-hub-k6s1b.uImage, harmony-hub-k6s1b.config, harmony-hub-k6s1b.System.map,
+  harmony-hub-k6s1c.uImage, harmony-hub-k6s1c.config, harmony-hub-k6s1c.System.map,
   config-diff.txt, qemu/fs-test.log, qemu/boot-test.log, qemu/stock-fs.tar
 and from --backup: mtd1.bin (the stock kernel U-Boot accepted), hub-info.txt (/proc/mtd).
 
@@ -20,12 +20,10 @@ import sys
 import tarfile
 import zlib
 
-SLOT = 0xF0000
+SLOT = 0x1E0000
 UIMAGE_MAGIC = 0x27051956
 IH_OS_LINUX, IH_ARCH_MIPS, IH_TYPE_KERNEL, IH_COMP_LZMA = 5, 5, 2, 3
-# partitions that nothing on the new kernel may write (mtd0, mtd2, mtd3, mtd6) and the writable ones
-MUST_BE_RO = {'u-boot', 'kernel2', 'root', 'mfg'}
-WRITABLE = {'kernel', 'data', 'cache'}
+WRITABLE = {'kernel', 'kernel2'}
 
 results = {}
 
@@ -101,14 +99,14 @@ def main():
     out = a.out
     imgdir = a.image_dir or out
 
-    print('== 1. Image (uImage for mtd1, header vs the stock image U-Boot boots)')
-    img = open(os.path.join(imgdir, 'harmony-hub-k6s1b.uImage'), 'rb').read()
+    print('== 1. Image (uImage for mtd1+mtd2, header vs the stock image U-Boot boots)')
+    img = open(os.path.join(imgdir, 'harmony-hub-k6s1c.uImage'), 'rb').read()
     stock = parse_uimage(open(os.path.join(a.backup, 'mtd1.bin'), 'rb').read())
     cand = parse_uimage(img)
     check(1, stock['magic'] == UIMAGE_MAGIC and stock['hcrc_ok'] and stock['dcrc_ok'],
           f"stock mtd1: magic/CRCs valid, '{stock['name']}' load {stock['load']:#x} entry {stock['entry']:#x}")
     check(1, len(img) <= SLOT and 64 + cand['size'] == len(img),
-          f"size {len(img)} bytes (header included) <= {SLOT} (mtd1), {SLOT - len(img)} free")
+           f"size {len(img)} bytes (header included) <= {SLOT} (mtd1+mtd2), {SLOT - len(img)} free")
     check(1, cand['magic'] == UIMAGE_MAGIC, f"magic {cand['magic']:#010x}")
     check(1, cand['hcrc_ok'], 'header CRC')
     check(1, cand['dcrc_ok'], 'data CRC')
@@ -122,7 +120,7 @@ def main():
     raw = lzma.decompress(p, format=lzma.FORMAT_ALONE)
     check(1, len(raw) == usize, f"payload decompresses to {len(raw)} bytes")
     smap = {}
-    for line in open(os.path.join(imgdir, 'harmony-hub-k6s1b.System.map')):
+    for line in open(os.path.join(imgdir, 'harmony-hub-k6s1c.System.map')):
         addr, _, sym = line.split()[:3]
         smap[sym] = int(addr, 16) & 0xffffffff
     check(1, cand['load'] == smap['_text'], f"load {cand['load']:#x} == _text (vmlinux.bin link address)")
@@ -140,7 +138,7 @@ def main():
     check(2, len(pnode) == 1, f"one fixed-partitions node: {pnode}")
     dt_parts = []
     for k, v in fdt.items():
-        if k.startswith(pnode[0] + '/partition@'):
+        if k.rsplit('/', 1)[0] == pnode[0] and k.rsplit('/', 1)[1].startswith('partition@'):
             off, size = struct.unpack('>II', v['reg'])
             dt_parts.append((off, size, v['label'].rstrip(b'\0').decode(), 'read-only' in v))
     dt_parts.sort()
@@ -149,10 +147,8 @@ def main():
     for (n, name, soff, ssize, _), (off, size, label, ro) in zip(stock_parts, dt_parts):
         check(2, (soff, ssize, name) == (off, size, label),
               f"mtd{n} {label:8s} {off:#09x}+{size:#09x} == stock {name} {soff:#09x}+{ssize:#09x}")
-        if name in MUST_BE_RO:
-            check(2, ro, f"mtd{n} {label} read-only")
-        elif name in WRITABLE:
-            check(2, not ro, f"mtd{n} {label} writable ({'kernel restore' if name == 'kernel' else 'stock JFFS2'})")
+        want_ro = name not in WRITABLE
+        check(2, ro == want_ro, f"mtd{n} {label} should be {'read-only' if want_ro else 'writable'}")
     check(2, dt_parts[-1][0] + dt_parts[-1][1] == 0x1000000, 'partitions end at 16 MB')
 
     print('== 3. Root (stock mtd3, squashfs 4.0 LZMA, unchanged) in QEMU')
@@ -187,52 +183,66 @@ def main():
     cache_err = re.search(r'RESULT cache_files=(\d+) read_errors=(\d+)', fs_log)
     check(4, res.get('cache_mount') == 'OK' and cache_err and cache_err.group(2) == '0',
           f"cache (mtd5) mounts too: {res.get('cache_mount')}, files {cache_err.group(1) if cache_err else '?'}")
-    check(4, not re.search(r'jffs2.*(error|failed|Magic bitmask 0x1985 not found|CRC failed)', fs_log, re.I),
+    check(4, not re.search(r'^jffs2:.*(error|failed|Magic bitmask 0x1985 not found)', fs_log, re.I | re.M),
           'no JFFS2 errors or CRC failures in the kernel log')
-    # who mounts data: not rcS (mount -a: proc, devpts, tmpfs only); the stock kernel's own
-    # initramfs /init (in mtd1, replaced by this image) mounts cache, root, data and the unionfs,
-    # and holds the factory-reset and OTA paths that erase flash. With root=/dev/mtdblock3 nothing
-    # mounts or erases data/cache.
-    names_all = set()
     with tarfile.open(os.path.join(out, 'qemu', 'stock-fs.tar')) as t:
         rcs = t.extractfile('root/etc/init.d/rcS').read().decode()
         fstab = t.extractfile('root/etc/fstab').read().decode()
     check(4, not re.search(r'mtdblock|jffs2|flash_erase|mkfs|/dev/mtd', rcs), 'stock rcS mounts and erases no flash partition')
     check(4, not re.search(r'mtdblock|jffs2', fstab), 'stock fstab (mount -a) has no flash partition')
+    print('  Unionfs whiteouts in backed-up mtd4 (relative to the merged /):')
+    for marker in sorted(n for n in names if n.startswith('data/') and n.rsplit('/', 1)[-1].startswith('.wh.')):
+        parent, base = marker.rsplit('/', 1)
+        lower = 'root' + parent[4:] + '/'
+        if base == '.wh.__dir_opaque':
+            hidden = sorted(n[4:] for n in names if n.startswith(lower) and 'data/' + n[5:] not in names)
+            meaning = 'opaque directory'
+        else:
+            target = lower + base[4:]
+            hidden = [target[4:]] if target in names else []
+            meaning = f'whiteout of {target[4:]}'
+        print(f"    {marker[4:]}: {meaning}; {'hides ' + ', '.join(hidden) if hidden else 'no stock entry hidden'}")
 
     print('== 5/6. Boot path and console (config, device tree command line)')
     cfg = {}
-    for line in open(os.path.join(imgdir, 'harmony-hub-k6s1b.config')):
+    for line in open(os.path.join(imgdir, 'harmony-hub-k6s1c.config')):
         m = re.match(r'^(CONFIG_\w+)=(.*)$', line)
         if m:
             cfg[m.group(1)] = m.group(2)
+    check(2, cfg.get('CONFIG_MTD_PARTITIONED_MASTER') != 'y', 'no raw device for the whole NOR')
+    check(2, cfg.get('CONFIG_MTD_SPI_NOR_SWP_KEEP') == 'y', 'NOR probe preserves chip write protection')
     bootargs = fdt['/chosen']['bootargs'].rstrip(b'\0').decode()
     print(f"  bootargs: {bootargs}")
     args = bootargs.split()
-    for want in ('root=/dev/mtdblock3', 'rootfstype=squashfs', 'init=/sbin/init'):
-        check(5, want in args, f"bootargs has {want}")
-    check(5, not any(x.startswith(('rdinit=', 'initrd=')) for x in args), 'no initrd/rdinit in bootargs')
-    check(5, cfg.get('CONFIG_INITRAMFS_SOURCE', '""') == '""', f"no initramfs built in (INITRAMFS_SOURCE={cfg.get('CONFIG_INITRAMFS_SOURCE', 'unset')})")
+    check(5, 'rdinit=/init' in args and not any(x.startswith(('init=', 'initrd=', 'root=')) for x in args),
+          'device tree selects the built-in /init')
+    check(5, cfg.get('CONFIG_INITRAMFS_SOURCE') == '"sprint1c-initramfs.list"' and
+          b'sprint1c-init: ' in raw, 'initramfs /init is built into the uImage')
     check(5, cfg.get('CONFIG_MIPS_CMDLINE_FROM_DTB') == 'y', 'command line from the DTB only (U-Boot console=none ignored)')
     for opt in ('CONFIG_SQUASHFS', 'CONFIG_SQUASHFS_LZMA', 'CONFIG_MTD_BLOCK', 'CONFIG_MTD_OF_PARTS',
-                'CONFIG_JFFS2_FS', 'CONFIG_JFFS2_ZLIB', 'CONFIG_JFFS2_RTIME', 'CONFIG_DEVTMPFS'):
+                'CONFIG_JFFS2_FS', 'CONFIG_JFFS2_ZLIB', 'CONFIG_JFFS2_RTIME', 'CONFIG_DEVTMPFS',
+                'CONFIG_OVERLAY_FS', 'CONFIG_TMPFS_XATTR', 'CONFIG_BLK_DEV_INITRD'):
         check(5, cfg.get(opt) == 'y', f"{opt}=y")
     boot_log = open(os.path.join(out, 'qemu', 'boot-test.log'), errors='replace').read()
-    check(5, re.search(r'VFS: Mounted root \(squashfs filesystem\) readonly on device 31:3', boot_log),
-          'QEMU: kernel mounted the stock root from mtdblock3 (31:3)')
-    check(5, 'Run /sbin/init as init process' in boot_log, 'QEMU: kernel ran /sbin/init')
-    check(5, re.search(r'Loading module|ERROR no bluetooth', boot_log), 'QEMU: stock /etc/init.d/rcS ran (its messages on the console)')
+    check(5, 'mounted stock squashfs and JFFS2 read-only with a tmpfs upper' in boot_log and
+          re.search(r'^overlay on / type overlay \(rw', boot_log, re.M), 'QEMU: booted the overlay with a tmpfs upper')
+    check(5, 'handing over to stock /sbin/init' in boot_log and 'BusyBox v1.13.4' in boot_log,
+          'QEMU: stock /sbin/init ran')
+    check(5, 'Loading module ath_hal' in boot_log, 'QEMU: stock /etc/init.d/rcS.local ran')
+    check(5, re.search(r'^RESULT overlay_files=OK$', boot_log, re.M),
+          'QEMU: /data, Dropbear, root authorized keys, rcS.local and Wi-Fi config visible')
+    check(5, re.search(r'^RESULT dropbear_listens=OK$', boot_log, re.M), 'QEMU: Melodious Dropbear listens on TCP 22')
     check(5, 'Kernel panic' not in boot_log, 'QEMU: no kernel panic during the stock boot')
     check(5, 'RESULT boot_partitions_unchanged=YES' in boot_log, 'QEMU: all 7 partitions unchanged after the stock boot')
+    check(5, cfg.get('CONFIG_MTD_HARMONY_ONESHOT') != 'y', 'one-shot flash writes disabled')
     console = [x for x in args if x.startswith('console=')]
     check(6, console == ['console=ttyGS0,115200'], f"only console: {console}")
     for opt in ('CONFIG_USB_GADGET', 'CONFIG_USB_G_SERIAL', 'CONFIG_U_SERIAL_CONSOLE', 'CONFIG_USB_U_SERIAL',
                 'CONFIG_USB_F_ACM', 'CONFIG_USB_CHIPIDEA', 'CONFIG_USB_CHIPIDEA_UDC',
                 'CONFIG_USB_CHIPIDEA_GENERIC', 'CONFIG_PHY_ATH79_USB'):
         check(6, cfg.get(opt) == 'y', f"{opt}=y (built in, no module needed)")
-    check(6, cfg.get('CONFIG_HARMONY_GETTY') == 'y', 'CONFIG_HARMONY_GETTY=y: the kernel starts getty on ttyGS0 (stock inittab has none)')
-    check(6, 'SHELL-ON-CONSOLE' in boot_log.replace('echo SHELL-ON-CONSOLE', ''),
-          'QEMU: the kernel-started getty gave a shell on the console (harmony_getty.tty=ttyS0 there)')
+    check(6, re.search(r'^RESULT serial_shell=OK$', boot_log, re.M),
+          'QEMU: the initramfs starts a serial shell (ttyS1 there)')
     usb = [v for k, v in fdt.items() if b'chipidea,usb2' in v.get('compatible', b'')]
     check(6, usb and usb[0].get('dr_mode', b'').rstrip(b'\0') == b'peripheral', 'USB controller dr_mode = peripheral')
 
@@ -240,20 +250,28 @@ def main():
     diff = open(os.path.join(imgdir, 'config-diff.txt')).read().strip().splitlines()
     for line in diff:
         print(f"    {line}")
-    check(7, len(diff) > 0, f"{len(diff)} lines in config-diff.txt (each explained in sprint1b.config / README)")
+    check(7, len(diff) > 0, f"{len(diff)} lines in config-diff.txt (see config fragments and README)")
 
-    print('== 8. One-shot (owner-approved): the image clears only its own mtd1 magic')
-    one = open(os.path.join(out, 'qemu', 'oneshot-test.log'), errors='replace').read()
-    check(8, cfg.get('CONFIG_MTD_HARMONY_ONESHOT') == 'y' and
-          cfg.get('CONFIG_MTD_HARMONY_ONESHOT_NAME') == f'"{cand["name"]}"',
-          f"CONFIG_MTD_HARMONY_ONESHOT_NAME == uImage name '{cand['name']}'")
-    check(8, 'RESULT oneshot=OK' in one, 'QEMU: with this uImage in mtd1, exactly bytes 0x10000-0x10003 became 0')
-    check(8, '"Pimento Kernel Image" is not this test image, left alone' in fs_log,
-          'QEMU: the stock image in mtd1 is left alone')
+    print('== 8. Wi-Fi (built-in ath9k and nl80211 with stock configuration)')
+    wifi = [v for v in fdt.values() if b'qca,ar933' in v.get('compatible', b'')
+            and v.get('nvmem-cell-names') == b'calibration\0']
+    art = fdt.get(pnode[0] + '/partition@ff0000/nvmem-layout/calibration@1000', {})
+    check(8, len(wifi) == 1 and wifi[0].get('status') == b'okay\0'
+          and art.get('reg') == struct.pack('>II', 0x1000, 0x440) and 'phandle' in art
+          and wifi[0].get('nvmem-cells') == art['phandle'],
+          'AR933x WMAC enabled with calibration from ART')
+    check(8, b'/wpa_supplicant\0' in raw and b'wpa_supplicant v2.11' in raw,
+          'the replacement WPA2 supplicant is embedded in the uImage')
+    for opt in ('CONFIG_NET', 'CONFIG_INET', 'CONFIG_PACKET', 'CONFIG_CFG80211',
+                'CONFIG_MAC80211', 'CONFIG_ATH9K', 'CONFIG_ATH9K_AHB'):
+        check(8, cfg.get(opt) == 'y', f"{opt}=y")
+    check(8, 'Wi-Fi appears as ath0' in boot_log and re.search(r'^wpa_supplicant v2\.11', boot_log, re.M)
+          and re.search(r'^wpa_state=', boot_log, re.M),
+          'QEMU: replacement nl80211 supplicant responds on ath0 (virtual radio, no physical AP)')
 
     print('== Gate 2')
     names = {1: 'Image', 2: 'Partition map', 3: 'Root', 4: 'Data', 5: 'Boot path', 6: 'Console', 7: 'Config diff',
-             8: 'One-shot'}
+             8: 'Wi-Fi'}
     ok = True
     for i in sorted(names):
         r = all(results.get(i, [False]))

@@ -1,124 +1,96 @@
-# Kernel6 Sprint1b: Linux 6.18 for Hub 2's stock "kernel" slot (mtd1 only)
+# Sprint 1c: Linux 6.18 for Hub 2 with stock userland
 
-Branch `feat/kernel6-sprint1` (PR #319). Linux 6.18.65 with Harmony-NG v4.0.0's config, device
-tree and patches, changed only where this boot needs it. The image goes in `mtd1` (960 KB) and
-must boot Logitech's stock root partition (`mtd3`, squashfs 4.0 LZMA) **unchanged**. Rules:
-only `mtd1` is ever written; `mtd0`, `mtd2` (the stock fallback), `mtd3`, `mtd4`, `mtd5` and
-`mtd6` never are.
+The uImage spans `mtd1` (`kernel`) and `mtd2` (`kernel2`): 1,966,080 bytes
+including the header. It uses the stock flash map and only those two MTD
+partitions are writable under 6.18. U-Boot's second `bootm` points into the
+image tail, so the stock slot-2 fallback is no longer available once installed.
+The Sprint 1b one-shot header erase is disabled.
 
-**Status (2026-12-05): Gate 2 fails on item 1 (size) and stops there; nothing was flashed.**
-Every other item passes off-hub. See "Size" below and `~/Repos/harmony/KERNEL_SWAP_SPRINT1B_REPORT.md`.
+## Build and validate offline
 
-## Files
-| File | What |
-|---|---|
-| `build.sh` | Linux build: `hub` (uImage for mtd1), `malta` (QEMU test kernel), `busybox` (test initramfs). Pins Linux 6.18.65 (SHA-256), BusyBox 1.36.1 (SHA-256), GCC 13.3.0; fails if the image is over 0xF0000 bytes |
-| `Dockerfile`, `docker.sh` | the pinned Linux host (Ubuntu 24.04 by digest, apt versions pinned) for macOS or Linux; the flash backup is mounted read-only |
-| `harmony_hub.harmony-ng-v4.config` | Harmony-NG v4.0.0 `build/kernel6/harmony_hub.config`, unchanged |
-| `sprint1b.config` | functional changes against it, one reason per line |
-| `sprint1b-size.config` | size cuts against it, one reason per line |
-| `size-trials/*.config` | further size trials (`EXPERIMENT=size-trials/<x>.config build.sh hub`) |
-| `ar9330_logitech_harmony-hub.sprint1.dts` | Harmony-NG v4.0.0 DTS with the stock partition table and the sprint1b changes |
-| `patches/0001-0004` | Harmony-NG v4.0.0 kernel patches, unchanged (GPL-2.0) |
-| `patches/0005-squashfs-legacy-lzma.patch` | read support for the stock root's squashfs LZMA format |
-| `patches/0006-mtd-harmony-oneshot-test-boot.patch` | one-shot test boot (clears its own mtd1 magic) |
-| `patches/0007-tty-harmony-getty-test-boot.patch` | getty on the USB serial console, started by the kernel |
-| `qemu/` | off-hub tests: `qemu_test.sh fs|boot|oneshot`, `malta-test.config`, `fs_test_init.sh`, `qemu_run.py` |
-| `validate.py` | Gate 2 checks on the built image (header, DTB inside the image, config) and the QEMU logs |
-| `tools/mtdflash.c` | Gate 3 writer for the stock 2.6.31 Hub (mtd1 only, erase + write + verify; refuses any other partition) |
-| `tools/gadget_console.py` | Gate 3 observer on the Mac (logs `/dev/cu.usbmodem*`, sends read-only commands) |
-
-## Build and test (macOS with Docker Desktop, or Linux)
-```
-./docker.sh build.sh all                     # out/harmony-hub-k6s1b.uImage, out/vmlinux-malta, busybox
-./docker.sh qemu/qemu_test.sh all            # out/qemu/*.log, out/qemu/stock-fs.tar
+```sh
+./docker.sh build.sh all
+./docker.sh qemu/qemu_test.sh all
 python3 validate.py --out out --backup ~/Repos/harmony/hub2-flash-backup-2026-12-05
 ```
-`build.sh hub` exits 2 when the image does not fit `mtd1`; the other outputs are still written.
 
-## The stock root: squashfs 4.0, LZMA in the OpenWrt/LSDK layout
-`unsquashfs -s mtd3.bin`: squashfs 4.0, compression id 2 (lzma), 128 KB blocks. The stock kernel
-(`release-inputs/Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip`: `fs/squashfs/*`,
-`crypto/unlzma.c`) is OpenWrt's 2009 "pcomp" squashfs: each block is a 5-byte header (properties
-`0x6d` = lc 1, lp 2, pb 2; dictionary size) and a raw LZMA1 stream with an end marker; no
-uncompressed size. Mainline never had it, and the kernel's MicroLZMA decoder rejects the end
-marker. `patches/0005` adds `CONFIG_SQUASHFS_LZMA`: `fs/squashfs/lzma_wrapper.c`, a bounded,
-re-entrant LZMA1 decoder (after `lib/decompress_unlzma.c`; every input read, output write and
-match distance checked). Checked in userspace against Python's `lzma` on the stock metadata and
-data blocks, 300 random corruptions under ASan/UBSan (all rejected, no fault), then in QEMU (below).
+`build.sh` pins Linux 6.18.65, BusyBox 1.36.1 (QEMU's filesystem probe only),
+GCC 13.3.0, wpa_supplicant 2.11, musl 1.2.5 and Harmony-NG's libnl-tiny
+revision. `Dockerfile` pins the
+Linux host; `docker.sh` mounts the backup
+read-only. `out/harmony-hub-k6s1c.uImage` uses the stock MIPS+LZMA header format
+and Harmony-NG's load address. The validator checks the CRCs, addresses,
+decompressed size, and the device tree embedded in the image. Build output and
+the QEMU logs and tar are local and ignored. The tar contains data from the
+backup and should stay local.
 
-## Off-hub tests (QEMU malta, big endian, 24Kc, 4 KB pages like the Hub)
-The 16 MB flash backup is loaded into guest RAM (`-device loader`) and `phram` makes it an MTD
-device that the stock `mtdparts` split: `/proc/mtd`, `mtd0`-`mtd6` and `mtdblock3` are the Hub's.
-- `fs`: `mount -t squashfs -o ro /dev/mtdblock3`: OK, 314 files read, 0 errors, MD5 of
-  `/bin/busybox`, `/lib/*`, `/usr/bin/hal`, `/opt/lib/luaworks.so` equal to the live Hub's.
-  `mount -t jffs2 -o ro` of `mtd4` (data): OK, 1,167 files, 0 errors; `mtd5` (cache) too. No
-  squashfs/JFFS2 errors. MD5 of all seven partitions read in the guest before and after equal the
-  backup's.
-- `boot`: `root=/dev/mtdblock3 rootfstype=squashfs init=/sbin/init`, no initramfs. See the report.
-- `oneshot`: with this uImage in `mtd1` exactly bytes 0x10000-0x10003 become 0; the stock image
-  in `mtd1` is left alone.
+Malta QEMU (big-endian MIPS 24Kc, 4 KiB pages) maps the complete 16 MiB backup
+into RAM with `phram` and the stock partition map. The `fs` test reads every
+regular file on the original root, data and cache partitions and inventories
+the Unionfs `.wh.*` files. `boot` uses the same built-in `/init` as the hub
+image, an emulated 802.11 radio, and a serial shell on `ttyS1`. It checks the
+stock boot, overlay contents, Dropbear listener, and the supplicant control socket, then
+compares all 16 MiB of the emulated flash byte for byte. QEMU does not emulate
+the Hub's AR9330 radio, SPI NOR controller, or USB gadget.
 
-Test-rig notes: `block2mtd` (MTD on a disk) hangs squashfs-on-mtdblock in blk-mq, hence `phram`;
-malta_defconfig's 16 KB pages break the stock uClibc 0.9.30.1 loader (`MAP_FIXED` at 4 KB
-addresses), hence 4 KB pages; QEMU malta passes at most 255 characters of command line.
+## Boot and config delta from Harmony-NG v4
 
-## How the stock Hub really boots (found this sprint)
-The stock kernel in `mtd1` carries an initramfs whose static `/init` mounts `mtd5` (cache) on
-`/mnt/cache`, runs an OTA update (`/mnt/cache/ota-update.zip`) or a factory reset
-(`/mnt/cache/factoryreset`) when asked (both erase flash), then mounts `mtd3` (squashfs), `mtd4`
-(JFFS2) and a unionfs `dirs=/mnt/data=rw:/mnt/root=ro` as `/`, and runs `/sbin/init`. The stock
-`/etc/init.d/rcS` mounts no flash partition (`mount -a`: proc, devpts, tmpfs). So:
-- with `root=/dev/mtdblock3` nothing mounts or erases `data` or `cache` (Gate 2 item 4);
-- userland then sees the factory root: no `/data`, no `/etc` changes from the data layer
-  (Wi-Fi config, `tdeenable`, the root-SSH install). 6.18 has no unionfs; a later boot that wants
-  `data` needs an initramfs (a read-only overlayfs of both layers, or a unionfs port).
-- `/etc/inittab` is only `::sysinit:/etc/init.d/rcS`: no console shell (the stock kernel passes
-  `console=none`), hence `patches/0007`.
+- `patches/0005` adds a bounded decoder for stock squashfs 4.0 LZMA in the
+  OpenWrt/Atheros pcomp layout (five-byte header, raw LZMA1 with an end
+  marker). The factory root does not need repacking.
+- The built-in `initramfs/init.c` uses kernel nolibc. It mounts stock `mtd3`
+  (squashfs) and `mtd4` (JFFS2) read-only and overlays `mtd4:mtd3` with a
+  tmpfs upper/work pair. It hands PID 1 to stock `/sbin/init` and does not
+  mount cache or implement any stock initramfs OTA/factory-reset logic.
+  Unionfs `.wh.*` files are ordinary names to overlayfs; the validator
+  lists each marker and the stock paths it would suppress.
+- The stock `rcS.local` expects `ath0` and the vendor MadWifi driver (its
+  `wlanconfig … wifi0` can fail harmlessly). The stock supplicant rejects
+  `-Dwext`; built-in Harmony-NG ath9k, cfg80211 and mac80211 replace the
+  2.6.31 wireless modules. `/init` renames `wlan0` to `ath0` and bind-mounts
+  a static WPA2-PSK supplicant using nl80211 at the path called by
+  `rcS.local`. It reads `/etc/wpa_supplicant.conf` from `mtd4`; stock
+  `ifup -a` runs DHCP on `ath0`. Dropbear uses the existing Melodious
+  key-only wrapper and account. Wi-Fi is the SSH path; the USB ACM gadget
+  exposes an independent local console.
+- The device tree owns the command line (`MIPS_CMDLINE_FROM_DTB`) and starts
+  ChipIdea in peripheral mode. Built-in serial gadget and PHY expose
+  `ttyGS0`; the initramfs starts a test-only root getty independently of
+  stock inittab and scripts. Stock 2.6.31 modules cannot load on 6.18.
+- `out/config-diff.txt` compares the built config with Harmony-NG v4 in the
+  same source tree. The reasons for direct changes are in `sprint1b.config`,
+  `sprint1b-size.config` and `sprint1c.config`. In the diff, the built-in
+  console pulls in ChipIdea, libcomposite, configfs and the ACM/serial
+  functions; built-in Wi-Fi pulls in RF and crypto dependencies. Overlayfs,
+  tmpfs xattrs and initramfs are needed for the stock boot. Swap/zram,
+  pstore support, extra partition types, host USB and the Bluetooth UART
+  driver are outside this boot. `size-trials/` and patches 0006–0007 record
+  Sprint 1b experiments and are not used by the Sprint 1c config.
 
-## Device tree changes against Harmony-NG v4
-| Change | Reason |
-|---|---|
-| `data` 10 MB + `state` 64 KB → `data` 5 MB @0x5f0000 + `cache` 5 MB @0xaf0000 | the stock map exactly (Gate 2 item 2) |
-| `kernel2`, `root` `read-only` (with `u-boot`, `mfg`) | nothing on 6.18 may write mtd0, mtd2, mtd3, mtd6 |
-| `bootargs = "console=ttyGS0,115200 root=/dev/mtdblock3 rootfstype=squashfs init=/sbin/init mem=64M"` | the whole command line (`MIPS_CMDLINE_FROM_DTB`): stock root, stock init, no initramfs, console on the USB gadget, not the UART (Bluetooth's) |
-| USB `dr_mode = "peripheral"` (was `otg` + role set by Harmony-NG's rc.sh) | the gadget comes up from the kernel alone |
+## Hardware gate
 
-## Config diff against Harmony-NG v4 (`out/config-diff.txt`, from `scripts/diffconfig`)
-Each option set in `sprint1b.config` / `sprint1b-size.config` carries its reason there. The other
-lines of the diff follow from them:
-- `USB_GADGET`, `USB_G_SERIAL`, `U_SERIAL_CONSOLE`, `USB_CHIPIDEA(_GENERIC)`, `PHY_ATH79_USB` → y
-  pull in `USB_LIBCOMPOSITE`, `USB_F_ACM/SERIAL/OBEX`, `USB_U_SERIAL`, `CONFIGFS_FS`, `USB_COMMON`,
-  `USB_ROLE_SWITCH`, `USB_ULPI_BUS`, `EXTCON` (m → y); `USB_CHIPIDEA_HOST`, `USB_EHCI_HCD` off take
-  the EHCI sub-options away.
-- `BLK_DEV_INITRD` off removes `INITRAMFS_*`, `RD_*`, `DECOMPRESS_XZ`; `OVERLAY_FS` off removes
-  `OVERLAY_FS_*`, `FS_STACK`, `EXPORTFS`; `ZRAM`/`SWAP` off remove `ZRAM_*`, `ZSMALLOC*`, `LZ4_*`,
-  `ZSWAP`, `MTD_SWAP`; `PSTORE` off removes `PSTORE_*`, `REED_SOLOMON*`; `JFFS2_FS_XATTR` off
-  removes `JFFS2_FS_POSIX_ACL/SECURITY`, `FS_POSIX_ACL`; `SERIAL_AR933X` off removes
-  `SERIAL_CORE*`, `SERIAL_MCTRL_GPIO`; `MAGIC_SYSRQ` off removes `MAGIC_SYSRQ_*`; partition
-  options off remove the sub-partition types; `BLK_DEV_BSG` off removes `BLK_DEV_BSG_COMMON`.
-- The ciphers Harmony-NG builds in for mac80211 become modules like mac80211 (`CRYPTO_*`,
-  `CRYPTO_LIB_AES/GF128MUL` y → m).
+Proceed only on Hub 2 after the offline gate and explicit owner approval.
+The pre-Sprint-1 `mtd2.bin` and the `mtd1.bin` copied to slot 2 in Gate 1 are
+different stock images; record both the planned restore hashes and the
+current live hashes before the write. Copy the stock `mtd1.bin` to `/data`
+if space permits. `tools/mtdflash.c` (build command in its header) only
+opens `kernel` and `kernel2`, verifies each block and the full slot, and
+pads a short tail with `0xff`.
 
-## Size: Gate 2 item 1 fails
-`mtd1` holds 983,040 bytes. Harmony-NG v4's build fills `kernel` + `kernel2` as one 1.875 MB
-slot (`build_kernel6.sh` `SLOT_SIZE=0x1E0000`): its kernel was never meant for 960 KB.
+Split the uImage at byte 983,040. Verify the whole upload and both fragments
+in `/tmp`; install and verify the tail in `kernel2` before the head in
+`kernel`. Read both slots back and compare the concatenated prefix over the
+image length before the owner's power cycle. Restore stock before ending
+the test unless the owner chooses otherwise. `tools/gadget_console.py`
+logs the USB console from the Mac.
 
-| Build | uImage bytes | unpacked |
-|---|---|---|
-| Harmony-NG v4 + sprint1b.config | 1,648,716 | 5,058,984 |
-| + sprint1b-size.config (committed) | 1,522,605 | 4,679,240 |
-| + size-trials/trial-core (IPv4 kept) | 1,397,001 | 4,211,272 |
-| + size-trials/trial-noinet (Unix sockets only) | 1,226,250 | 3,737,608 |
-| + size-trials/trial-nonet (no networking) | 1,033,254 | 3,165,544 |
-| + size-trials/trial-fit (no networking, no JFFS2, ...) | 947,168 (fits) | 2,896,424 |
+## Licence and credit
 
-Only a kernel without networking fits; the stock syslogd, dbus, hal and luaworks need sockets.
-The owner chose to stop at Gate 2.
-
-## Licence / credit
-GPL-2.0: Linux 6.18.65; Harmony-NG (`iranl/harmony-ng`) DTS, `harmony_hub.config` and patches
-0001-0004, kept with their headers; patches 0005-0007 are GPL-2.0 (0005 follows
-`lib/decompress_unlzma.c`, Alain Knaff / Aurelien Jacobs / Igor Pavlov's LZMA SDK, and the stock
-Logitech 2.6.31 source's OpenWrt `crypto/unlzma.c`, Felix Fietkau). Credit Harmony-NG in any kernel
-source release. Not used: `hub_btstack` (non-commercial), Harmony-NG userland.
+Linux 6.18.65 and Harmony-NG (`iranl/harmony-ng` v4.0.0) device tree, config
+and patches 0001–0004 are reused with their headers and GPL-2.0 licensing.
+Patch 0005 follows Linux `lib/decompress_unlzma.c` (Alain Knaff, Aurelien
+Jacobs, Igor Pavlov) and OpenWrt's `crypto/unlzma.c` (Felix Fietkau).
+The embedded supplicant is built from BSD-licensed wpa_supplicant,
+MIT-licensed musl, and OpenWrt's LGPL-licensed libnl-tiny.
+The image uses Logitech's stock userspace on the hub; it does not ship
+Harmony-NG's userspace or the non-commercial `hub_btstack`.

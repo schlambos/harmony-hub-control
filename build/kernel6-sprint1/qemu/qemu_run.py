@@ -14,6 +14,7 @@ import select
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -29,9 +30,10 @@ def main():
     cmd = a.qemu[1:] if a.qemu and a.qemu[0] == '--' else a.qemu
     mon = None
     if a.pmemsave:
-        mon = os.path.join(os.path.dirname(os.path.abspath(a.log)), 'qemu-monitor.sock')
-        if os.path.exists(mon):
-            os.unlink(mon)
+        # The output log can be on a macOS Docker bind mount, which cannot host
+        # QEMU's UNIX socket. Keep it on the actual Linux filesystem.
+        monitor_dir = tempfile.TemporaryDirectory(prefix='k6-qemu-')
+        mon = os.path.join(monitor_dir.name, 'monitor.sock')
         cmd += ['-monitor', f'unix:{mon},server,nowait']
     sends = []
     for s in a.send:
@@ -84,6 +86,11 @@ def main():
         rest = p.stdout.read() or b''
         log.write(rest)
     print(f'qemu_run: {time.time() - start:.0f} s, expect {"seen" if seen_at else "not seen"}')
+    if mon:
+        monitor_dir.cleanup()
+        if not os.path.isfile(a.pmemsave.split(':', 2)[2]):
+            return 1
+    return int(bool(a.expect and seen_at is None))
 
 
 if __name__ == '__main__':
