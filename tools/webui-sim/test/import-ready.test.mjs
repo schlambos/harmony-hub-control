@@ -202,7 +202,7 @@ ${defines}
 int main(void) {
     static char line[65536], req[70000];
     int sv[2];
-    char resp[65536];
+    static char resp[1 << 20]; /* a page answer is ~250 KB: read it all, or the child blocks writing the rest (small unix-socket buffers, macOS) */
     ssize_t got;
     size_t n = 0;
     pid_t pid;
