@@ -282,6 +282,8 @@ data class SavedBtDevice(
     val type: String = "btkeyboard",
     val bdaddr: String = "",
     val scripts: List<SavedBtScript> = emptyList(),
+    /** Published on the hub as an IP device (POST /api/bt-harmony-device). */
+    val harmony: Boolean = false,
 )
 
 @Serializable
