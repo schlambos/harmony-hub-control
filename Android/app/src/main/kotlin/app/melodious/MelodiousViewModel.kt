@@ -66,6 +66,7 @@ import app.melodious.protocol.update.ReleaseFetch
 import app.melodious.system.AppUpdater
 import app.melodious.protocol.update.ReleaseVersion
 import app.melodious.ssh.HubSshProvisioner
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -125,6 +126,9 @@ data class CatalogTabState(
     val modelCheckKey: String = "",
 )
 
+/** The question shown before anything is written to the user's Logitech account. */
+data class CatalogAccountWriteRequest(val deviceName: String, val protocols: List<String>)
+
 data class MelodiousUiState(
     val connection: HubConnection = HubConnection.SEARCHING,
     val connectionError: String? = null,
@@ -180,6 +184,8 @@ data class MelodiousUiState(
     val logitechClientId: String = "",
     /** In-tab catalog state: null while the Import sheet is closed. */
     val catalogTab: CatalogTabState? = null,
+    /** A download waiting for the user's OK to briefly add the device to their Logitech account. */
+    val catalogAccountWrite: CatalogAccountWriteRequest? = null,
 
     // Bluetooth & admin
     val btAdapterStatus: BtAdapterStatus = BtAdapterStatus(),
@@ -323,7 +329,27 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         tokenStore = LogitechTokenStore(application),
         signInLauncher = AuthTabSignIn,
         clientIdProvider = { effectiveClientId(prefs.logitechClientId) },
+        confirmAccountWrite = { deviceName, protocols -> askCatalogAccountWrite(deviceName, protocols) },
     )
+    private var catalogAccountWriteAnswer: CompletableDeferred<Boolean>? = null
+
+    /** Show the account-write question and wait for [answerCatalogAccountWrite]. */
+    private suspend fun askCatalogAccountWrite(deviceName: String, protocols: List<String>): Boolean {
+        val answer = CompletableDeferred<Boolean>()
+        catalogAccountWriteAnswer = answer
+        _uiState.update { it.copy(catalogAccountWrite = CatalogAccountWriteRequest(deviceName, protocols)) }
+        return try {
+            answer.await()
+        } finally {
+            catalogAccountWriteAnswer = null
+            _uiState.update { it.copy(catalogAccountWrite = null) }
+        }
+    }
+
+    /** The user's answer to the account-write question; only the first answer counts. */
+    fun answerCatalogAccountWrite(allow: Boolean) {
+        catalogAccountWriteAnswer?.complete(allow)
+    }
 
     private val _uiState = MutableStateFlow(
         MelodiousUiState(
@@ -868,9 +894,12 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                 finishCatalogPreview(emptyList(), pkg, label, protocolsUnreadable = true)
                 return@launch
             }
-            runCatching { restClient.getSupportedHubProtocolNames(endpoint) }
-                .onSuccess { names -> finishCatalogPreview(names, pkg, label, protocolsUnreadable = false) }
-                .onFailure { finishCatalogPreview(emptyList(), pkg, label, protocolsUnreadable = true) }
+            // What this hub's import adds by itself: an app newer than its hub must not
+            // count protocols the hub would refuse (#289).
+            val support = restClient.getHubCatalogSupport(endpoint)
+            runCatching { restClient.getSupportedHubProtocolNames(endpoint, support.builtin) }
+                .onSuccess { names -> finishCatalogPreview(names, pkg, label, protocolsUnreadable = false, bundled = support.bundled) }
+                .onFailure { finishCatalogPreview(emptyList(), pkg, label, protocolsUnreadable = true, bundled = support.bundled) }
         }
     }
 
@@ -879,8 +908,9 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         pkg: kotlinx.serialization.json.JsonElement,
         label: String,
         protocolsUnreadable: Boolean,
+        bundled: Boolean = false,
     ) {
-        val converted = app.melodious.protocol.catalog.catalogRows(pkg, protocols)
+        val converted = app.melodious.protocol.catalog.catalogRows(pkg, protocols, bundled)
         val summary = app.melodious.protocol.catalog.describeCatalogRows(converted)
         _uiState.update { s ->
             s.copy(

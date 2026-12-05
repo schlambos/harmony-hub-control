@@ -91,4 +91,11 @@ assert.equal(afterProtocols.filter((p) => p["Id-"] === 777).length, 1);
 const refused = await request("/api/catalog-import", { deviceId: lab.body.deviceId, commands: [{ name: "UnsupportedFixture", keycode: commands[4].KeyCode, raw: "" }] });
 assert.equal(refused.status, 400);
 assert.match(refused.body.message, /Rejected: 1/);
+// Issues #289/#285: the hub says which protocol it lacks, never "malformed/raw",
+// and reports what its catalog import adds by itself.
+assert.match(refused.body.message, /doesn't have the IR protocol .+ that these commands need/);
+assert.doesNotMatch(refused.body.message, /malformed/);
+const version = (await request("/api/version")).body;
+assert.equal(version.catalogProtocols.bundled, true);
+assert.ok(version.catalogProtocols.builtin.includes("Samsung 16 and 20 Bit"));
 console.log("hub-emu: blank ProtocolList -> built-ins (17/18/686) + bundled (777) appended; overwrite/missing refused: OK");

@@ -1,6 +1,7 @@
 package app.melodious.protocol.catalog
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
@@ -49,6 +50,9 @@ class CatalogService(
     private val tokenStore: TokenStore,
     private val signInLauncher: SignInLauncher? = null,
     private val clientIdProvider: () -> String = { DEFAULT_CLIENT_ID },
+    private val sleep: suspend (Long) -> Unit = { delay(it) },
+    /** Asked before anything is written to the Logitech account; without it, nothing is. */
+    private val confirmAccountWrite: AccountWriteConsent? = null,
 ) {
     private val mutex = Mutex()
     private var inMemoryTokens: CatalogTokens? = null
@@ -219,21 +223,6 @@ class CatalogService(
                 if (commands !is JsonArray) {
                     throw CatalogError("The catalog returned no command list")
                 }
-                val (needIds, needNames) = neededProtocolRefs(commands)
-                val bundledProtocols = if (needIds.isNotEmpty() || needNames.isNotEmpty()) {
-                    try {
-                        selectNeededProtocols(catalog.protocolList(), commands)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: CatalogError) {
-                        if (e.accessDenied) throw e
-                        emptyList()
-                    } catch (_: Exception) {
-                        emptyList()
-                    }
-                } else {
-                    emptyList()
-                }
                 val matched = lastSearch?.matches?.firstOrNull { candidate ->
                     ((candidate["Id-"] ?: candidate["Id"]) as? JsonPrimitive)
                         ?.let { parseIntegerElement(it) } == validId
@@ -242,6 +231,11 @@ class CatalogService(
                     put("Manufacturer", m)
                     put("DeviceModel", n)
                 }
+                val (bundledProtocols, protocolFetch) =
+                    fetchNeededProtocols(
+                        catalog, commands, match = matched, globalDevice = device, sleep = sleep,
+                        confirm = confirmAccountWrite,
+                    )
                 val searchResult: JsonElement = lastSearch?.raw ?: buildJsonObject {
                     put("Matches", buildJsonArray { add(matched) })
                     put("Status", JsonPrimitive(0))
@@ -255,6 +249,7 @@ class CatalogService(
                     languageCommands = commands,
                     generatedAt = Instant.now().toString(),
                     protocols = JsonArray(bundledProtocols),
+                    protocolFetch = protocolFetch,
                 )
             }
         }
@@ -294,3 +289,92 @@ class CatalogService(
         }
     }
 }
+
+/**
+ * The protocol records [commands] need, plus a note saying where each came from or that
+ * Logitech didn't provide it (`resources.protocol_fetch`, as harmony_catalog.py
+ * fetch_needed_protocols writes it). The account's ProtocolList comes first; protocols it
+ * lacks come by briefly adding the device to the account when the catalog [match] is known
+ * ([fetchProtocolsByAddingDevice]). Only an access-denied session throws.
+ */
+internal suspend fun fetchNeededProtocols(
+    catalog: CatalogAccountApi,
+    commands: JsonElement?,
+    match: JsonObject? = null,
+    globalDevice: JsonObject? = null,
+    sleep: suspend (Long) -> Unit = { delay(it) },
+    confirm: AccountWriteConsent? = null,
+    log: (String) -> Unit = {},
+): Pair<List<JsonObject>, JsonObject> {
+    val (needIds, needNames) = neededProtocolRefs(commands)
+    val needed = needNames.sorted()
+    val ids = protocolIdsByName(commands)
+    val sources = LinkedHashMap<String, String>()
+    var accountAdd: JsonObject? = null
+    fun note(status: String, detail: String, found: List<String>, ops: List<String>, stillNeeded: Set<String> = needNames) = buildJsonObject {
+        put("status", status)
+        put("detail", detail)
+        put("needed", buildJsonArray { needed.forEach { add(JsonPrimitive(it)) } })
+        put("found", buildJsonArray { found.forEach { add(JsonPrimitive(it)) } })
+        put("missing", buildJsonArray { needed.filter { it in stillNeeded && it !in found }.forEach { add(JsonPrimitive(it)) } })
+        put("operations", buildJsonArray { ops.forEach { add(JsonPrimitive(it)) } })
+        put("ids", buildJsonObject { ids.forEach { (name, id) -> put(name, JsonPrimitive(id)) } })
+        put("sources", buildJsonObject { sources.forEach { (name, from) -> put(name, from) } })
+        accountAdd?.let { put("account_add", it) }
+    }
+    if (needIds.isEmpty() && needNames.isEmpty()) return emptyList<JsonObject>() to note("not-needed", "", emptyList(), emptyList())
+    var ops = emptyList<String>()
+    val accountProtocols = try {
+        ops = catalog.operations().keys.filter { it.contains("protocol", ignoreCase = true) }.sorted()
+        if (PROTOCOL_LIST_OPERATION !in ops) {
+            return emptyList<JsonObject>() to note(
+                "not-offered",
+                "Logitech's service list has no $PROTOCOL_LIST_OPERATION for this sign-in",
+                emptyList(),
+                ops,
+            )
+        }
+        catalog.protocolList()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: CatalogError) {
+        if (e.accessDenied) throw e
+        return emptyList<JsonObject>() to note("failed", e.message ?: "unknown error", emptyList(), ops)
+    } catch (e: Exception) {
+        return emptyList<JsonObject>() to note("failed", e.message ?: e.javaClass.simpleName, emptyList(), ops)
+    }
+    val protocols = selectNeededProtocols(accountProtocols, commands).toMutableList()
+    protocols.forEach { sources[protocolName(it)] = "$PROTOCOL_LIST_OPERATION (already on your Logitech account)" }
+    val notOnAccount = needNames - protocols.map { protocolName(it) }.toSet()
+    notOnAccount.filter { it in BUILTIN_HUB_PROTOCOL_NAMES }.sorted()
+        .forEach { sources[it] = "built into the Melodious hub, nothing to fetch" }
+    val missing = notOnAccount - BUILTIN_HUB_PROTOCOL_NAMES
+    if (missing.isNotEmpty() && match != null && globalDevice != null) {
+        val (extra, addNote) = fetchProtocolsByAddingDevice(catalog, commands, match, globalDevice, missing, sleep, confirm, log)
+        accountAdd = addNote
+        val have = protocols.map { it["Id-"] }.toSet()
+        for (p in extra) {
+            if (p["Id-"] in have) continue
+            protocols.add(p)
+            sources[protocolName(p)] =
+                "$SAVE_DEVICE_OPERATION then $PROTOCOL_LIST_OPERATION (device added to your Logitech account, then removed)"
+        }
+    }
+    val found = protocols.map { protocolName(it) }.sorted()
+    return protocols to note("ok", "${accountProtocols.size} protocol records on the account", found, ops, missing)
+}
+
+/** The account-list-only fetch, for callers that only have the two calls. Never adds a device. */
+internal suspend fun fetchNeededProtocols(
+    commands: JsonElement?,
+    offered: suspend () -> Set<String>,
+    accountList: suspend () -> List<JsonObject>,
+): Pair<List<JsonObject>, JsonObject> = fetchNeededProtocols(object : CatalogAccountApi {
+    override suspend fun operations() = offered().associateWith { CatalogOperation(it, "", "") }
+    override suspend fun protocolList() = accountList()
+    override suspend fun accountDevices(): List<JsonObject> = throw CatalogError("not available")
+    override suspend fun household(): JsonElement? = throw CatalogError("not available")
+    override val accountId = ""
+    override suspend fun saveDevice(device: JsonObject): JsonElement? = throw CatalogError("not available")
+    override suspend fun deleteDevices(ids: List<Long>): JsonElement = throw CatalogError("not available")
+}, commands)

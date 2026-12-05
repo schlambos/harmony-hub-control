@@ -6283,6 +6283,39 @@ static void format_irdb_import_result(char *msg, size_t msglen, int submitted, i
     }
 }
 
+/* Add `name` to a ", "-separated list once; a name that doesn't fit is
+ * dropped rather than cut in half. */
+static void add_missing_protocol_name(char *list, size_t listlen, const char *name) {
+    size_t have = strlen(list), n = strlen(name);
+    const char *p = list;
+    while ((p = strstr(p, name)) != NULL) {
+        if ((p == list || (p >= list + 2 && p[-2] == ',' && p[-1] == ' ')) &&
+            (p[n] == 0 || p[n] == ',')) return;
+        p += n;
+    }
+    if (have + (have ? 2 : 0) + n + 1 > listlen) return;
+    if (have) { memcpy(list + have, ", ", 2); have += 2; }
+    memcpy(list + have, name, n + 1);
+}
+
+/* A catalog import where some KeyCodes name a protocol this hub has no
+ * record for (not on the hub, not built in, not validly bundled): say
+ * which, rather than "malformed/raw". Current exporters bundle the
+ * protocol with the device, so the fix is a fresh download. */
+static void format_catalog_missing_protocol_result(char *msg, size_t msglen, const char *names,
+                                                   int submitted, int imported, int skipped_existing, int rejected) {
+    if (imported > 0) {
+        snprintf(msg, msglen, "Submitted: %d  Imported: %d  Skipped existing: %d  Rejected: %d. "
+            "Not imported: commands for %s, an IR protocol this hub doesn't have.",
+            submitted, imported, skipped_existing, rejected, names[0] ? names : "an unknown protocol");
+    } else {
+        snprintf(msg, msglen, "This hub doesn't have the IR protocol %s that these commands need, so nothing was imported. "
+            "Download the device from the Logitech catalog again with the current Melodious app; the protocol comes with it. "
+            "Submitted: %d  Imported: 0  Skipped existing: %d  Rejected: %d",
+            names[0] ? names : "(unnamed)", submitted, skipped_existing, rejected);
+    }
+}
+
 static int bulk_import_irdb_commands(const char *device_id, char *payload, char *msg, size_t msglen) {
     char *line, *save, *joined = NULL, *raw, *out;
     const char *arr, *arr_end, *scan;
@@ -6757,8 +6790,11 @@ static int bulk_import_catalog_commands(const char *device_id, struct catalog_co
     long next_id, max_command_id = 0;
     int imported = 0, skipped_existing = 0, rejected = 0, submitted = 0;
     int empty = 1;
+    int no_protocol = 0;
+    char missing_names[256];
     int used_builtin[BUILTIN_PROTOCOL_COUNT];
     memset(used_builtin, 0, sizeof(used_builtin));
+    missing_names[0] = 0;
 
     raw = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &raw_len);
     if (!raw || find_device_command_array(raw, device_id, &arr, &arr_end) != 0) {
@@ -6817,6 +6853,8 @@ static int bulk_import_catalog_commands(const char *device_id, struct catalog_co
                 }
                 if (protocol_id <= 0) {
                     rejected++;
+                    no_protocol++;
+                    add_missing_protocol_name(missing_names, sizeof(missing_names), pname);
                     continue;
                 }
             } else {
@@ -6843,7 +6881,8 @@ static int bulk_import_catalog_commands(const char *device_id, struct catalog_co
     protocol_list_cache = NULL;
     if (imported == 0) {
         free(joined); free(raw);
-        format_irdb_import_result(msg, msglen, submitted, 0, skipped_existing, rejected);
+        if (no_protocol > 0) format_catalog_missing_protocol_result(msg, msglen, missing_names, submitted, 0, skipped_existing, rejected);
+        else format_irdb_import_result(msg, msglen, submitted, 0, skipped_existing, rejected);
         return -1;
     }
     for (scan = arr + 1; scan < arr_end; scan++) {
@@ -6885,7 +6924,8 @@ static int bulk_import_catalog_commands(const char *device_id, struct catalog_co
     }
     free(raw); free(joined); free(out);
     request_resource_reload();
-    format_irdb_import_result(msg, msglen, submitted, imported, skipped_existing, rejected);
+    if (no_protocol > 0) format_catalog_missing_protocol_result(msg, msglen, missing_names, submitted, imported, skipped_existing, rejected);
+    else format_irdb_import_result(msg, msglen, submitted, imported, skipped_existing, rejected);
     return 0;
 }
 
@@ -13349,7 +13389,15 @@ static void render_version_json(int fd) {
         if (i) fputc(',', f);
         json_write_string(f, features[i]);
     }
-    fputs("]}\n", f);
+    /* The protocols a catalog import can add by itself, so an app's preview
+     * counts exactly what this hub accepts (apps assume older hubs only have
+     * Toshiba 32 Bit and MemorexO1 32 Bit, without bundled protocols). */
+    fputs("],\"catalogProtocols\":{\"bundled\":true,\"builtin\":[", f);
+    for (i = 0; i < (size_t)BUILTIN_PROTOCOL_COUNT; i++) {
+        if (i) fputc(',', f);
+        json_write_string(f, BUILTIN_PROTOCOLS[i].name);
+    }
+    fputs("]}}\n", f);
     fclose(f);
 }
 

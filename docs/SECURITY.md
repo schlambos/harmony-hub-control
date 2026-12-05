@@ -49,7 +49,8 @@ trusted-LAN equipment.
   changes/reboots/restores interrupt the room (confirmed in-app).
 - **Small hub:** back up before big imports. Limits: 32 devices · 2,048 commands/device ·
   1,024/import. Offline is the supported mode — Logitech app/cloud use can overwrite local edits.
-- **Catalog lookup** uses your Logitech account under their terms (one device, read-only);
+- **Catalog lookup** uses your Logitech account under their terms (one device at a time; a
+  device that needs a protocol your account lacks is added briefly with your OK, then removed);
   IRDB/files/learning still work if that path closes. App/hub self-updates are opt-in and
   checksum-checked.
 - **Locked out?** Android SSH recovery, or delete `/data/codex/webui_auth.conf` via SSH and restart

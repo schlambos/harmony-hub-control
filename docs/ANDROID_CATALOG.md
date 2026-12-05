@@ -19,7 +19,13 @@ Limits:
 - Logitech tokens stay in the app, encrypted with the Android Keystore.
   The hub only receives the same `/api/catalog-import` rows the web UI and
   the macOS app send.
-- Nothing is created or changed in the Logitech account.
+- The Logitech account is changed only when the device needs an IR protocol
+  the account lacks and the hub doesn't have built in, and only after the
+  user taps Continue: the device is added (named `Melodious temp <maker>
+  <model>`), the account's ProtocolList is read, and the device is removed
+  again, as the Harmony app did when a device was added. An account with no
+  Harmony hub or remote registered is never written to. See
+  `tools/catalog/README.md`.
 - No WebView. Google blocks its sign-in in embedded WebViews
   (`disallowed_useragent`), and spoofing the user agent is not an option.
 - No system URL handler. The app declares **no intent filter** for
@@ -127,7 +133,7 @@ A Kotlin port of `desktop/src/catalog/{oauth,client}.js`, which ports
 | Operation table | `POST cf-svcs…/Discovery/Discovery.svc/json/GetJsonOperations` `{"clientTypeId":"Redbull 1.0"}`, header `x-logitech-api-version: 1`; cached for the session; `svcs`/`cf-svcs` addresses moved to `lb-svcs`, `json` → `json2` where the Mac does it; `GetGlobalLanguageCommands` falls back to the `GetCommands` sibling's address |
 | Model check (anonymous) | `GET svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchDevice/manf/<m>/model/<n>/iface/IR` → found or not, and the canonical spelling. No bearer, no cookies. |
 | Search | `SearchGlobalDevices` (json2) `{manufacturer, modelNumber, deviceType:0, searchType:2, maxResults:50}`. Each match becomes `{id (Id-), manufacturer, model (DeviceModel or Model), displayText (DisplayText or SelectedText), deviceType (the Mac's label table), description}`. |
-| Download | `GetGlobalDevices([id])` (exactly one device, with that id), then `GetGlobalLanguageCommands({globalLanguageVersionId:{Value: DefaultGlobalLanguageVersionId}})`, then the account's `UserAccountDirector/ProtocolList` filtered to the valid `IrProtocol` records the device's KeyCodes need |
+| Download | `GetGlobalDevices([id])` (exactly one device, with that id), then `GetGlobalLanguageCommands({globalLanguageVersionId:{Value: DefaultGlobalLanguageVersionId}})`, then the account's `UserAccountDirector/ProtocolList` filtered to the valid `IrProtocol` records the device's KeyCodes need; for any the account lacks that the hub doesn't have built in: `AccountManager/GetMyHousehold` (stop if the account has no hub or remote), the user's OK, `SimpleRestGetDeviceList`, `SimpleRestSaveDeviceAndFeatures` (the device, named `Melodious temp <maker> <model>`), up to three ProtocolList reads, then `DeletionManager/DeleteDevices` for only the devices that save added |
 | Package | `schema_version` `0.2.0`, `source` `logitech-catalog-via-melodious-android`, `query`, and `resources` (`search_result`, `selected_match`, `global_device`, `global_language_commands`, `protocols`), each passed through the helper's `redact` rule (keys matching authorization, cookie, password, secret, access/refresh/id/auth token or account id) |
 
 Transport, as on the Mac:
@@ -159,7 +165,8 @@ Session handling follows the Mac's `createCatalogService`:
   Logitech first" or "No catalog device matches Sony STR-DG7".
 
 Etiquette, unchanged from the Mac and the helper:
-- Read-only. One request at a time, one device per download.
+- One request at a time, one device per download. The only account change
+  is the temporary device that fetches a missing protocol, with the user's OK.
 - Search and Download run only when the user taps.
 - The model check runs only after a 600 ms pause in typing, at most one
   request in flight, and never for the values pre-filled when the tab
