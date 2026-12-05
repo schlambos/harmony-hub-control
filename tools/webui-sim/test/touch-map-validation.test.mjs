@@ -140,7 +140,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
 });
 
 describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
-  it("answers the time offline, leaves the firmware check to stock, serves missing device and user content and saved remote backgrounds, defers otherwise, and boots a blank hub (string remoteId, missing AutomationConfig)", (t) => {
+  it("answers the time offline, leaves the firmware check to stock, serves missing device, user and service content (an Elite's favorites, #300) and an absent InstallerInfo, serves saved remote backgrounds, defers otherwise, and boots a blank hub (string remoteId, missing AutomationConfig)", (t) => {
     const probe = spawnSync("luajit", ["-v"], { encoding: "utf8" });
     if (probe.error || probe.status !== 0) {
       t.skip("luajit is not available");
@@ -150,7 +150,7 @@ describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /57\/57 checks passed/);
+    assert.match(out, /68\/68 checks passed/);
   });
 
   it("unblocks a never-activated Harmony Ultimate (skin 100) offline without changing Touch (99) or Elite/950 (111/112) (#219)", (t) => {
