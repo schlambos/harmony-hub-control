@@ -226,12 +226,29 @@ local result = reader.getAutomationConfiguration({ bound = { Ha3 = logitechPlug 
 local root = account.buttonMaps["16422Root"].buttons
 check("the MapList's own home keys come back after the AutomationConfig pass",
   result == true and root.Ha1 == light1 and root.Ha2 == nil and root.Ha4 == nil and root.Menu ~= nil)
-check("a key AutomationConfig binds keeps that binding", root.Ha3 == logitechPlug)
+-- #301: where MapList assigns the key, the assignment wins over a leftover
+-- AutomationConfig binding (a Hue gateway), so the press does what the user set.
+check("a Melodious assignment wins over a leftover AutomationConfig binding", root.Ha3 == plug1)
 check("the engine's rocker buttons stay", root.RockerUp ~= nil and root.RockerDown ~= nil)
+
+-- A key with no MapList assignment keeps its AutomationConfig binding, so
+-- buttons set up elsewhere keep working as they are.
+local onlyBinding = { Ha4 = logitechPlug }
+account = { buttonMaps = { ["16422Root"] = { buttons = { Ha1 = light1 } } } }
+reader.getAutomationConfiguration({ bound = onlyBinding }, account)
+root = account.buttonMaps["16422Root"].buttons
+check("a key only AutomationConfig binds keeps that binding",
+  root.Ha4 == logitechPlug and root.Ha1 == light1)
 
 reader.getAutomationConfiguration({}, account)
 check("a binding AutomationConfig no longer has doesn't come back",
-  root.Ha3 == nil and root.Ha1 == light1, tostring(root.Ha3))
+  root.Ha4 == nil and root.Ha1 == light1, tostring(root.Ha4))
+
+-- After a Melodious assignment was restored, dropping the binding on the
+-- AutomationConfig side keeps the assignment, not the cleared binding.
+reader.getAutomationConfiguration({}, account)
+check("a restored Melodious assignment survives the binding being cleared",
+  root.Ha1 == light1, tostring(root.Ha1))
 
 account = { buttonMaps = {} }
 local ranOk = pcall(reader.getAutomationConfiguration, {}, account)

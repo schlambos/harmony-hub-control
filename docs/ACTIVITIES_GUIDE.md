@@ -402,6 +402,26 @@ Open the activity's editor and go to **Start and end** (`Step 4 of 5`, reached v
 
 ![Advanced device roles showing power on/off order and delays in milliseconds](screenshots/guides/advanced-power-order-1280.png)
 
+### When a start step sometimes does not run
+
+Extra start (/end) steps run in order after the devices are on. On the hub,
+`logread` records each step of an activity start as `codexactivity: activity
+step started: step <n>/<m> ...`, with `sleeping <ms> ms` for a wait step and
+the step's `sent` line afterwards. Two warnings name silent skips:
+
+- `activity step failed` (with its `err=` and `continuing`): a step returned
+  503/500/507. The remaining steps still run; in stock code the first such
+  failure would have dropped them.
+- `activity step skipped` / `activity delay step zeroed by dummy activity`:
+  the step's device or command was not found, or a configured wait was
+  skipped because the hub booted with a previous activity in error status
+  (all waits fire immediately in that window).
+
+If a Home Assistant command (for example an HK script) did not run, the hub
+queues it over HTTP and the engine logs any webhook failure in its own
+ipmanager lines; there is no retry, so restart Home Assistant before
+retrying a start that was missed there.
+
 ## Time restrictions and paired remotes
 
 ### Prevent accidental late-night starts

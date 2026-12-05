@@ -136,6 +136,43 @@ describe("reading the Companion's buttons", () => {
     assert.equal(isChanged(cfg, reverted), false);
     assert.equal(keysChanged(cfg, reverted, ["Ha2"]), false);
   });
+
+  it("reads a leftover AutomationConfig binding as set up elsewhere, until replaced", () => {
+    const cfg = config();
+    cfg.automationConfig = {
+      maps: {
+        "hue-gateway": {
+          buttons: {
+            HOME_CONTROL_2: { press: { targetId: "hue-light-1", targetType: "device" } },
+            HOME_CONTROL_0: { press: { targetId: "hue-light-0", targetType: "device" } },
+          },
+        },
+      },
+    };
+    // Ha3 has no MapList entry but AutomationConfig binds it: set up elsewhere.
+    const draft = readHomeButtons(cfg);
+    assert.equal(effectiveAssignment(draft, "Ha3").source, "other");
+    // The MapList assignment for Ha1 still wins in the reading: the key is set, not other.
+    assert.equal(effectiveAssignment(draft, "Ha1").source, "global");
+    assert.equal(isChanged(cfg, draft), false);
+    // Untouched on unrelated saves, and reversible once replaced or cleared.
+    const map = mapOf(built(cfg, setAction(draft, "Ha4", "press", MUTE)), ROOT_MAP);
+    assert.equal(keyOf(map, "Ha3"), undefined, "no MapList entry is invented for the binding");
+    assert.equal(keysChanged(cfg, draft, ["Ha3"]), false);
+    assert.equal(effectiveAssignment(revertKeys(cfg, setAction(draft, "Ha3", "press", MUTE), ["Ha3"]), "Ha3").source, "other");
+  });
+
+  it("does not let AutomationConfig change a screen remote's keys", () => {
+    const cfg = config();
+    cfg.automationConfig = {
+      maps: { gw: { buttons: { HOME_CONTROL_0: { press: { targetId: "hue-light-0", targetType: "device" } } } } },
+    };
+    const draft = readHomeButtons(cfg, undefined, SCREEN_EQUAD);
+    assert.equal(
+      effectiveAssignment(draft, "HomeControl1").source,
+      effectiveAssignment(readHomeButtons(config(), undefined, SCREEN_EQUAD), "HomeControl1").source,
+    );
+  });
 });
 
 describe("editing", () => {
