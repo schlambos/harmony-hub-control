@@ -4894,7 +4894,17 @@ local EMPTY_BASE_RESOURCES = {
   {name = "FunctionList", key = "FunctionMaps", text = '{"FunctionMaps":[]}'},
   {name = "MapList", key = "ButtonMaps", text = '{"ButtonMaps":[]}'}
 }
-local blankHubChecked = false
+-- The blank-hub check's state and the import-readiness report's (see
+-- configReady below) share this one table: the chunk is at Lua's 200-local
+-- limit, so a new top-level local has to make room.
+local configReady = {
+  file = "/var/volatile/codex-config-ready.json",
+  refreshPasses = 20, -- rewritten about every 2 s at one pass per 100 ms
+  written = nil,
+  passes = 0,
+  blankHubChecked = false, -- the blank-hub check has started this boot
+  seedFailed = false, -- the blank-hub check ran and could not finish
+}
 
 -- "absent": no file and no index entry. "empty": the list with nothing in
 -- it. "kept": anything else, which marks a hub that has been set up.
@@ -4920,13 +4930,13 @@ end
 -- a resource that exists is never rewritten. Only in local mode, like every
 -- other write here; it waits out a stock sync and runs once per boot.
 local function seedBlankHub()
-  if blankHubChecked then
+  if configReady.blankHubChecked then
     return
   end
   if not blockerActive() or resources.isAnySyncInProgress() then
     return
   end
-  blankHubChecked = true
+  configReady.blankHubChecked = true
   local absent = {}
   for _, entry in ipairs(EMPTY_BASE_RESOURCES) do
     local state = baseResourceState(entry)
@@ -4977,15 +4987,6 @@ end
 -- imports instead of letting them land unloaded. localMode says whether the
 -- check applies at all: a bundle that turns cloud blocking on waits for it
 -- (codex_webui.c: handle_import_bundle).
--- One table, not seven locals: this chunk is at Lua's 200-local limit.
-local configReady = {
-  file = "/var/volatile/codex-config-ready.json",
-  refreshPasses = 20, -- rewritten about every 2 s at one pass per 100 ms
-  written = nil,
-  passes = 0,
-  seedFailed = false, -- the blank-hub check ran and could not finish
-}
-
 function configReady.state()
   if not system.isMessageRegistered("config_new") then
     return false, "engine-starting"
@@ -4996,7 +4997,7 @@ function configReady.state()
   if configReady.seedFailed then
     return false, "store-setup-failed"
   end
-  if blockerActive() and not blankHubChecked then
+  if blockerActive() and not configReady.blankHubChecked then
     return false, "blank-hub-check"
   end
   if needFullEngineLoad or readFile(RESOURCE_RELOAD_FLAG) then
@@ -5049,7 +5050,7 @@ local function workerLoop()
     end
     -- Once the check has started it never runs again this boot, so a failure
     -- keeps imports refused instead of reporting a half-made store as ready.
-    if seedError == "failed" or (not seeded and blankHubChecked) then
+    if seedError == "failed" or (not seeded and configReady.blankHubChecked) then
       configReady.seedFailed = true
     end
     local published, publishError = pcall(configReady.publish)
