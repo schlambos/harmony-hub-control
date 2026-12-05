@@ -1,0 +1,18 @@
+/* Styles the web gateway adds to the web app (web-gateway/ui). */
+
+/* An activity's own icon over its tile (js/gateway/images.js): the tile keeps
+   its size, rounding and symbol; the image covers it once it has loaded, so
+   nothing moves and the symbol stays when there is no image. The same
+   presentation as the remote-images feature of upstream PR #237. */
+.m-tile--image {
+  position: relative;
+  overflow: hidden;
+}
+
+.m-tile-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}

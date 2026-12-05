@@ -88,3 +88,24 @@ jobs:
       # runs with a real 3.10 so 3.12-only syntax can't ship (docs/CI.md).
       - name: Every user-run Python file compiles on 3.10
         run: python3 tools/ci/check_python_floor.py
+
+  web-gateway:
+    name: Web gateway (Python 3.15)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      # The optional web gateway alone needs Python 3.15; the python-floor
+      # job above keeps the rest of the repository on 3.10 (docs/CI.md).
+      # Its tests use a local fake hub, never a real one.
+      - name: Install the pinned test dependencies
+        working-directory: web-gateway
+        run: |
+          python -m venv "$RUNNER_TEMP/gateway-venv"
+          "$RUNNER_TEMP/gateway-venv/bin/pip" install --disable-pip-version-check --only-binary=:all: -r requirements-test.txt
+      - name: Run the gateway tests
+        working-directory: web-gateway
+        run: '"$RUNNER_TEMP/gateway-venv/bin/python" -m pytest -v'
