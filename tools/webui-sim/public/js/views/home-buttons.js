@@ -87,6 +87,7 @@ export function createHomeButtonsView(section) {
   let remote = homeRemote(COMPANION_EQUAD);
   let buttons = buttonsOf(remote);
   let draft = null;
+  let automationConfig = null;
   let dirty = false;
   let saving = false;
   let blocked = ""; // "error" | "missing"
@@ -101,6 +102,22 @@ export function createHomeButtonsView(section) {
 
   const deviceName = (id) => hub.deviceById(id)?.name ?? "Missing device";
   const sequenceName = (action) => action.name || `Sequence ${action.sequenceId}`;
+
+  /* Keys AutomationConfig.json still binds (leftover Logitech/Hue home
+     control bindings) read as "set up elsewhere" from the hub copy of the
+     file the Backup page downloads. Best effort: absence means nothing
+     bound, so an unreachable file keeps the previous behaviour. */
+  const currentConfig = () => ({ ...hub.state.config, automationConfig });
+
+  async function loadAutomationConfig() {
+    try {
+      const response = await fetch("/export/automation");
+      if (!response.ok) return null;
+      return await response.json();
+    } catch (_) {
+      return null;
+    }
+  }
 
   function actionSummary(action) {
     if (action.kind === "command") return `${deviceName(action.deviceId)} · ${action.command}`;
@@ -266,7 +283,7 @@ export function createHomeButtonsView(section) {
       snackbar(error.message, { error: true });
       return;
     }
-    dirty = isChanged(hub.state.config, draft);
+    dirty = isChanged(currentConfig(), draft);
   }
 
   function closeSheet() {
@@ -372,7 +389,7 @@ export function createHomeButtonsView(section) {
           return effectiveAssignment(draft, button.key).source === "other" ? "Replace the press first" : "Set a press first";
         },
         canClear: () => keys.some((key) => Boolean(draft.entries[key])),
-        canUndo: () => keysChanged(hub.state.config, draft, keys),
+        canUndo: () => keysChanged(currentConfig(), draft, keys),
         startChip: (tab) => {
           const want = chipOf(effectiveAssignment(draft, slotOf(tab).key)[slotOf(tab).which])
             || chipOf(effectiveAssignment(draft, button.key).press);
@@ -384,7 +401,7 @@ export function createHomeButtonsView(section) {
         onClear: () => edit((d) => keys
           .filter((key) => d.entries[key])
           .reduce((next, key) => clearAction(next, key, "press"), d)),
-        onUndo: () => edit((d) => revertKeys(hub.state.config, d, keys)),
+        onUndo: () => edit((d) => revertKeys(currentConfig(), d, keys)),
         onDone: () => {
           done = true;
         },
@@ -409,7 +426,7 @@ export function createHomeButtonsView(section) {
     if (saving || !dirty) return;
     let mapList;
     try {
-      mapList = buildHomeButtonsMapList(hub.state.config, draft);
+      mapList = buildHomeButtonsMapList(currentConfig(), draft);
     } catch (error) {
       snackbar(`Not saved — ${error.message}`, { error: true });
       return;
@@ -419,20 +436,20 @@ export function createHomeButtonsView(section) {
     render();
     const result = await saveMapList(mapList, {
       done: "Saved. The remote's buttons work this way now.",
-      check: (config) => saveOutcome(config, sent),
-      rebuild: (config) => buildHomeButtonsMapList(config, sent),
+      check: (config) => saveOutcome({ ...config, automationConfig }, sent),
+      rebuild: (config) => buildHomeButtonsMapList({ ...config, automationConfig }, sent),
     });
     saving = false;
     if (result !== "kept") {
       dirty = false;
-      draft = readHomeButtons(hub.state.config, activityId, remote.equad);
+      draft = readHomeButtons(currentConfig(), activityId, remote.equad);
     }
     if (!section.hidden) render();
   }
 
 
   function undo() {
-    draft = readHomeButtons(hub.state.config, activityId, remote.equad);
+    draft = readHomeButtons(currentConfig(), activityId, remote.equad);
     dirty = false;
     render();
   }
@@ -498,6 +515,7 @@ export function createHomeButtonsView(section) {
       root.innerHTML = `<div class="m-center">${spinner("Loading")}</div>`;
       updateBar();
       await hub.ensureFreshConfig();
+      automationConfig = await loadAutomationConfig();
       if (token !== showToken || section.hidden) return;
       if (hub.state.configError) {
         renderBlocked("error");
@@ -507,7 +525,7 @@ export function createHomeButtonsView(section) {
         renderBlocked("missing");
         return;
       }
-      draft = readHomeButtons(hub.state.config, activityId, remote.equad);
+      draft = readHomeButtons(currentConfig(), activityId, remote.equad);
       render();
       root.querySelector(".wiz-intro h2")?.focus({ preventScroll: true });
     },

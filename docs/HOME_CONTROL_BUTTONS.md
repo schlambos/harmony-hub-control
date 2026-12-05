@@ -127,17 +127,19 @@ Every other key, map, sequence and field is carried through untouched.
 
 ### The hook (`payload/activity/codexactivity.lua`)
 
-`start()` installs two wrappers, once per engine run, and asks for one
+`start()` installs the wrappers, once per engine run, and asks for one
 MapList reload so the root keys come back after boot. It asks only when
 MapList has Companion home keys.
 
 - **Root keys**, around `getAutomationConfiguration`:
   - It puts back the `Ha1`–`Ha4` the MapList had and the pass removed.
-  - A key `AutomationConfig.json` binds (a Logitech home control device) keeps
-    that binding.
-  - It remembers the account the engine hands it, which is where the key
-    wrapper reads the maps: the plugin may not require the session module
-    (`tools/activity_offline_guard.sh`).
+  - A key with a Melodious assignment in MapList wins over the pass's
+    rebuild for that key, because a leftover AutomationConfig binding
+    (e.g. an old Hue gateway entry, #301) is otherwise what the press
+    would silently do.
+  - A key with no MapList assignment keeps its AutomationConfig binding,
+    which keeps working. The account it gets is remembered for the key
+    hook below.
 - **Keys**, around `processButtonCommand`, for `equadId` 16422 only:
   - A home key press is remembered as the last home key.
   - A home key that does nothing in the running activity (all its actions are
@@ -151,6 +153,20 @@ MapList has Companion home keys.
     they are. The name chosen at the press is kept for its holds and release,
     which repeat, so holding + dims.
   - If the wrapper fails, the key goes to the engine unchanged.
+- **Leftover AutomationConfig bindings** (`remoteMapRepair.homeControlAutomation`,
+  same safety rules as the remote-map repair: backup first, only the
+  conflicting button's entries, watchdog-fed, engine reload with rollback):
+  - On boot, after install, and after the next save of the home buttons,
+    any `AutomationConfig.json` "maps" entry that binds a key the hub's
+    `16422Root` MapList assigns to Melodious is deleted, and `AutomationConfig`
+    is reloaded. A clear in Melodious cannot resurrect the old binding,
+    because the entry is already gone.
+  - A key with only an AutomationConfig binding (no Melodious assignment,
+    including a legacy Logitech `ButtonHomeControlAction` shown as **Set up
+    elsewhere**) is never touched and keeps working. Deleting one is only
+    done for keys Melodious assigns: those keep the Melodious command.
+  - The repair is a no-op on a healthy hub (nothing written, not even a
+    backup) and is reported in the hub log and the init log.
 
 ## Harmony Elite and 950
 
@@ -265,6 +281,9 @@ Not yet run on a 950:
   installed`, then `codexactivity: kept home-control keys Ha1 …` for the keys
   it put back.
 - **Hub tests**: `luajit tools/touch-validator/codexactivity-home-buttons-test.lua`
-  (the Elite and 950 keys included).
+  (the Elite and 950 keys included) and
+  `luajit tools/touch-validator/codexactivity-home-automation-test.lua` for the
+  AutomationConfig repair (conflict, binding-only, set-up-elsewhere, healthy
+  hub freshness, rollback).
 - **Web tests**: `tools/webui-sim/test/home-buttons-model.test.mjs` and
   `tools/webui-sim/test/button-picker.test.mjs`.

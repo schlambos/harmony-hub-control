@@ -195,13 +195,46 @@ function readEntry(map, key) {
   };
 }
 
-function readEntries(map, remote) {
+function readEntries(map, remote, bound = null) {
   const entries = {};
+  const homeKeys = homeKeysOf(remote);
   for (const key of ownedKeysOf(remote)) {
     const entry = readEntry(map, key);
     if (entry) entries[key] = entry;
+    // A key AutomationConfig.json binds (a leftover Logitech/Hue home-control
+    // binding) with no MapList entry still fires that binding, so it reads as
+    // set up elsewhere. Only the root map's read carries the bound set.
+    else if (bound && bound.has(key) && homeKeys.has(key)) entries[key] = { state: "other" };
   }
   return entries;
+}
+
+/* The keys AutomationConfig.json binds (its "maps" section), by home-control
+   key on the Companion. Leftover Logitech/Hue bindings live only there; they
+   are read as "set up elsewhere" until the user replaces or clears them. A
+   screen remote's maps are never bound this way, so only the Companion reads
+   automationConfig. */
+export const AUTOMATION_KEY_MAP = Object.freeze({
+  HOME_CONTROL_0: "Ha1",
+  HOME_CONTROL_1: "Ha2",
+  HOME_CONTROL_2: "Ha3",
+  HOME_CONTROL_3: "Ha4",
+});
+
+export function automationBoundKeys(automationConfig, equad = COMPANION_EQUAD) {
+  const bound = new Set();
+  if (String(equad) !== COMPANION_EQUAD) return bound;
+  const maps = automationConfig?.maps;
+  if (!maps || typeof maps !== "object") return bound;
+  for (const gateway of Object.values(maps)) {
+    const buttons = gateway && typeof gateway === "object" ? gateway.buttons : null;
+    if (!buttons || typeof buttons !== "object") continue;
+    for (const [bmapKey, entry] of Object.entries(buttons)) {
+      const key = AUTOMATION_KEY_MAP[bmapKey];
+      if (key && entry && typeof entry === "object") bound.add(key);
+    }
+  }
+  return bound;
 }
 
 /**
@@ -215,13 +248,14 @@ export function readHomeButtons(config, activityId = "", equad = COMPANION_EQUAD
   const map = mapById(config, targetIdentifier(id, remote.equad));
   const root = mapById(config, rootMapId(remote.equad));
   const sibling = siblingMap(config, remote.equad);
+  const bound = automationBoundKeys(config?.automationConfig, remote.equad);
   return {
     remote: remote.equad,
     activityId: id,
     exists: Boolean(map),
     canEdit: id || remote.makesRoot ? Boolean(map || sibling) : Boolean(root),
-    entries: readEntries(map, remote),
-    globalEntries: id ? readEntries(root, remote) : {},
+    entries: readEntries(map, remote, id ? null : bound),
+    globalEntries: id ? readEntries(root, remote, bound) : {},
     sequences: sequencesOf(map)
       .filter((s) => !isNothingSequence(s))
       .map((s) => ({ sequenceId: String(s.SequenceId), name: String(s.Name ?? "") })),
