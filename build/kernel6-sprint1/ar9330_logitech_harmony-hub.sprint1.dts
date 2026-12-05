@@ -2,10 +2,10 @@
 /*
  * Logitech Harmony Hub (Atheros AR9330 "Hornet", 64 MB DDR, 16 MB SPI NOR).
  *
- * Stock partition table up to root; the stock data and cache partitions are one (data + state,
- * below). u-boot and mfg (calibration) are read-only. kernel/kernel2 and root are writable: the
- * system writes its kernel and its root file system (build/kernel6/init.c, hub_util
- * flash-image), or the stock ones to go back (hub_util restore).
+ * Harmony-NG v4.0.0 DTS with the sprint1b changes (marked "Sprint1b"/"Sprint1"): the stock
+ * partition table exactly (/proc/mtd of the stock 2.6.31 kernel); only "kernel" (mtd1), "data"
+ * and "cache" are writable; u-boot, kernel2 (the stock fallback), root (stock squashfs) and mfg
+ * (calibration) are read-only.
  * GPIO users (LEDs, buttons, CC2544 IRQ, BT reset) are added once their numbers are read
  * from the stock kernel.
  *
@@ -29,8 +29,13 @@
 	};
 
 	chosen {
-		/* the stock U-Boot passes console=none: its UART is also the CSR8811 BCSP link */
-		bootargs = "console=ttyATH0,115200";
+		/*
+		 * Sprint1b: the whole command line (CONFIG_MIPS_CMDLINE_FROM_DTB; U-Boot's ends with
+		 * console=none). Stock root mounted as it is, stock /sbin/init, no initramfs. Console
+		 * on the USB serial gadget (ttyGS0), not on the UART: the UART is the CSR8811 BCSP
+		 * link (the stock U-Boot passes console=none for that reason).
+		 */
+		bootargs = "console=ttyGS0,115200 root=/dev/mtdblock3 rootfstype=squashfs init=/sbin/init mem=64M";
 	};
 
 	memory@0 {
@@ -51,8 +56,8 @@
 	 * - before that U-Boot runs at 0x80010000-0x80032630 with its stack under 4 KB; the DDR tap
 	 *   tuning writes four words at 5 MB (0x80500000) and a 4 KB test pattern at 8 KB (0x80002000);
 	 * - bootm unpacks the kernel to 0x80060000: the image is at most 1.875 MB compressed (the
-	 *   kernel + kernel2 slot), so kernel and bss end far below 30 MB; a serial RAM boot loads the
-	 *   image at 16 MB (0x81000000, at most 17.9 MB).
+	 *   kernel + kernel2 slot; sprint1b: 960 KB, mtd1 only), so kernel and bss end far below
+	 *   30 MB; a serial RAM boot loads the image at 16 MB (0x81000000, at most 17.9 MB).
 	 */
 	reserved-memory {
 		#address-cells = <1>;
@@ -131,7 +136,9 @@
 	/* ci_hdrc_usb2 with device-mode streaming (patches/0002): without it, transfers to the
 	 * PC over 1024 bytes never start and the Hub hangs */
 	compatible = "qca,ar933x-usb", "chipidea,usb2";
-	dr_mode = "otg";
+	/* Sprint1b: peripheral from probe (Harmony-NG: otg, then "gadget" written to the role
+	 * file by rc.sh), so the built-in serial gadget console needs no userland */
+	dr_mode = "peripheral";
 	status = "okay";
 };
 
@@ -244,14 +251,18 @@
 				reg = <0x010000 0x0f0000>;
 			};
 
+			/* Sprint1b: read-only, the stock fallback kernel (U-Boot bootm 0x9f100000) */
 			partition@100000 {
 				label = "kernel2";
 				reg = <0x100000 0x0f0000>;
+				read-only;
 			};
 
+			/* Sprint1b: read-only, the stock root (squashfs LZMA), never rewritten */
 			partition@1f0000 {
 				label = "root";
 				reg = <0x1f0000 0x400000>;
+				read-only;
 			};
 
 			/* Sprint1: stock-exact split (do NOT merge like upstream Harmony-NG).
