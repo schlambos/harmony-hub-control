@@ -6264,6 +6264,57 @@ static int find_ir_command_span(const char *raw, const char *device_id, const ch
     return -1;
 }
 
+/* Home Assistant devices: the hub's melodious-ha- tag (codexactivity
+ * CommitHaDevices), or a Home Assistant manufacturer on a device the other
+ * melodious writers don't own. Must match isHaDevice() in the web app
+ * (remote-model.js) and HubDevice.isHomeAssistant on Android. Transport
+ * says nothing: every IP device has 64. */
+static int device_is_home_assistant_in_raw(const char *raw, const char *device_id) {
+    const char *p = raw;
+    char *end = NULL;
+    long want_id;
+    if (!raw || !device_id || !device_id[0]) return 0;
+    want_id = strtol(device_id, &end, 10);
+    if (want_id <= 0 || !end || *end) return 0;
+    while ((p = strstr(p, "\"Device\":{")) != NULL) {
+        const char *dev_obj = strchr(p, '{');
+        const char *dev_end = dev_obj ? find_matching_json(dev_obj, '{', '}') : NULL;
+        long id;
+        if (!dev_obj || !dev_end) break;
+        id = json_long_range(dev_obj, dev_end, "Id-", 0);
+        if (id == want_id) {
+            char auto_id[128] = "";
+            char manufacturer[256] = "";
+            const char *auto_key, *colon;
+            int other_owner;
+            (void)json_string_range(dev_obj, dev_end, "Manufacturer", manufacturer, sizeof(manufacturer));
+            auto_key = find_key_range(dev_obj, dev_end, "AutoDetectedDevice");
+            if (auto_key) {
+                colon = strchr(auto_key + strlen("AutoDetectedDevice") + 2, ':');
+                if (colon && colon < dev_end) {
+                    const char *v = colon + 1;
+                    while (v < dev_end && isspace((unsigned char)*v)) v++;
+                    if (v < dev_end && *v == '{') {
+                        const char *auto_end = find_matching_json(v, '{', '}');
+                        if (auto_end && auto_end <= dev_end) {
+                            (void)json_string_range(v, auto_end, "Id", auto_id, sizeof(auto_id));
+                        }
+                    }
+                }
+            }
+            other_owner = strncmp(auto_id, "melodious-androidtv-", sizeof("melodious-androidtv-") - 1) == 0 ||
+                strncmp(auto_id, "melodious-switch2-", sizeof("melodious-switch2-") - 1) == 0 ||
+                strncmp(auto_id, "melodious-webos-", sizeof("melodious-webos-") - 1) == 0 ||
+                strncmp(auto_id, "melodious-bt-", sizeof("melodious-bt-") - 1) == 0;
+            if (strncmp(auto_id, "melodious-ha-", sizeof("melodious-ha-") - 1) == 0) return 1;
+            if (!other_owner && contains_ci(manufacturer, "home assistant")) return 1;
+            return 0;
+        }
+        p = dev_end + 1;
+    }
+    return 0;
+}
+
 static int update_ir_command(const char *device_id, const char *old_name, const char *new_name, const char *mode, const char *protocol_text, const char *nec, const char *keycode, const char *raw_code, char *msg, size_t msglen) {
     char *raw;
     const char *arr, *arr_end, *obj, *obj_end;
@@ -6279,6 +6330,11 @@ static int update_ir_command(const char *device_id, const char *old_name, const 
     }
     if (protocol_id <= 0) protocol_id = 2;
     raw = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &len);
+    if (raw && device_is_home_assistant_in_raw(raw, device_id)) {
+        free(raw);
+        snprintf(msg, msglen, "Commands for this device come from Home Assistant. Rename them there.");
+        return -2;
+    }
     if (!raw || find_device_command_array(raw, device_id, &arr, &arr_end) != 0 ||
         find_ir_command_span(raw, device_id, old_name, &obj, &obj_end) != 0) {
         free(raw);
@@ -16062,8 +16118,13 @@ static void handle_ir_update_command(int fd, const struct request *req) {
     form_value(req->body, "keycode", keycode, sizeof(keycode));
     form_value(req->body, "raw", raw, sizeof(raw));
     if (!mode[0]) strcpy(mode, "keycode");
-    update_ir_command(device_id, old_name, name, mode, protocol, nec, keycode, raw, msg, sizeof(msg));
-    render_page(fd, msg);
+    if (update_ir_command(device_id, old_name, name, mode, protocol, nec, keycode, raw, msg, sizeof(msg)) == -2) {
+        /* Home Assistant commands are owned by the integration: refuse so no
+         * client can rewrite one as IR (the web app shows no editor). */
+        render_message(fd, "400 Bad Request", msg);
+    } else {
+        render_page(fd, msg);
+    }
 }
 
 static void handle_irdb_import(int fd, const struct request *req) {

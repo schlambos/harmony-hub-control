@@ -97,10 +97,10 @@ data class HubDevice(
     /** A saved Bluetooth keyboard target the hub publishes as an IP device (its keys go out over Bluetooth). */
     val isHubBluetooth: Boolean get() = autoDetectedId.startsWith("melodious-bt-")
 
-    /** Transport 64 or a Home Assistant manufacturer, as the web app decides it. */
+    /** The hub's melodious-ha- tag, or a Home Assistant manufacturer, as the web app decides it (isHaDevice). Not Transport: every IP device has 64. */
     val isHomeAssistant: Boolean
         get() = !isNetworkTv && !isWebOsTv && !isSwitch2Wake && !isHubBluetooth &&
-            (transport == 64 || manufacturer.contains("home assistant", ignoreCase = true))
+            (autoDetectedId.startsWith("melodious-ha-") || manufacturer.contains("home assistant", ignoreCase = true))
 }
 
 @Serializable
