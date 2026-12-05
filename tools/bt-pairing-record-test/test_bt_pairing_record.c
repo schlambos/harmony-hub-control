@@ -92,6 +92,7 @@ static void reset_fixtures(const char *settings) {
     if (settings) put(path, settings);
     else unlink(path);
     write_linkkeys("AA:BB:CC:DD:EE:01 00112233445566778899AABBCCDDEEFF 0 16\n");
+    unlink(BT_ROUTE_LOG);
 }
 
 #define ENGINE_SETTINGS (TEST_DIR "/engine/settings")
@@ -186,6 +187,123 @@ static void test_backup_written(void) {
     check("the settings file is copied aside before it is changed", found, "no backup");
 }
 
+/* ---- #308: pairing again in Settings -----------------------------------
+ * bluetoothUnpairing removes the engine's btAddresses entry but not the
+ * device's properties.btAddress, so bluetoothpairing connects to the same
+ * address, compares equal, and writes nothing (device.lua:492-500). The pair
+ * routes must put the record back themselves. */
+
+static void pair_target_201(struct pair_target *t) {
+    memset(t, 0, sizeof(*t));
+    snprintf(t->device_id, sizeof(t->device_id), "201");
+    snprintf(t->bt_address, sizeof(t->bt_address), "AA:BB:CC:DD:EE:01");
+    t->kind = "bluetooth";
+}
+
+/* Runs the success path a pairing route takes, and returns its HTTP reply. */
+static long long bt_paired_reply(const char *engine_reply, char *out, size_t outlen) {
+    struct pair_target t;
+    int sv[2];
+    ssize_t got, n = 0;
+    long long started, took;
+
+    pair_target_201(&t);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) exit(1);
+    started = now_unix_ms();
+    bt_paired(sv[0], &t, engine_reply);
+    took = now_unix_ms() - started;
+    close(sv[0]);
+    while ((got = read(sv[1], out + n, outlen - 1 - (size_t)n)) > 0) n += got;
+    close(sv[1]);
+    out[n] = 0;
+    return took;
+}
+
+static void test_repair_after_pair_again(void) {
+    char out[8192];
+    long long took;
+    const char *paired = "{\"code\":200,\"bdaddr\":\"AA:BB:CC:DD:EE:01\"}";
+
+    reset_fixtures("{\"btAddresses\":{\"201\":\"AA:BB:CC:DD:EE:01\"},\"other\":1}\n");
+    check("the device starts paired", strstr(get(ENGINE_SETTINGS), "\"201\"") != NULL,
+        get(ENGINE_SETTINGS));
+
+    /* What the engine's bluetoothUnpairing saves: its btAddresses entry is
+       gone, its other settings survive, and DeviceList still has BTAddress. */
+    put(ENGINE_SETTINGS, "{\"other\":1}\n");
+    check("fail-before: bluetoothUnpairing removed the record",
+        strstr(get(ENGINE_SETTINGS), "btAddresses") == NULL, get(ENGINE_SETTINGS));
+
+    /* bluetoothpairing answers 200 with the address the device already had,
+       so the engine itself writes nothing. Our success path must. */
+    took = bt_paired_reply(paired, out, sizeof(out));
+    check("the pair reply is a success", strstr(out, "HTTP/1.1 200 OK") != NULL, out);
+    check("the pair reply says done", strstr(out, "\"step\":\"done\"") != NULL, out);
+    check("the pair path does not wait on the radio", took < 2000, out);
+    check("pass-after: pairing the same address leaves the btAddresses entry present",
+        strstr(get(ENGINE_SETTINGS), "\"btAddresses\":{\"201\":\"AA:BB:CC:DD:EE:01\"}") != NULL,
+        get(ENGINE_SETTINGS));
+    check("pairing the same address keeps the engine's other settings",
+        strstr(get(ENGINE_SETTINGS), "\"other\":1") != NULL, get(ENGINE_SETTINGS));
+}
+
+/* bluetoothd can save linkkeys a moment after bluetoothpairing answers. The
+   reply must not wait for it, and the record must still be rebuilt. */
+static void test_pair_repair_waits_for_link_key(void) {
+    char out[8192];
+    long long took;
+    int i, found = 0;
+    const char *paired = "{\"code\":200,\"bdaddr\":\"AA:BB:CC:DD:EE:01\"}";
+
+    reset_fixtures("{\"other\":1}\n");
+    write_linkkeys(""); /* BlueZ has not saved the key yet. */
+    took = bt_paired_reply(paired, out, sizeof(out));
+    check("a slow linkkeys write does not hold the pairing reply", took < 2000, out);
+    check("no record is invented before the key exists",
+        strstr(get(ENGINE_SETTINGS), "btAddresses") == NULL, get(ENGINE_SETTINGS));
+
+    write_linkkeys("AA:BB:CC:DD:EE:01 00112233445566778899AABBCCDDEEFF 0 16\n");
+    for (i = 0; i < 80 && !found; i++) {
+        usleep(100000);
+        found = strstr(get(ENGINE_SETTINGS), "\"201\":\"AA:BB:CC:DD:EE:01\"") != NULL;
+    }
+    check("the record is rebuilt once bluetoothd writes linkkeys", found,
+        get(ENGINE_SETTINGS));
+    check("the late rebuild keeps the engine's other settings",
+        strstr(get(ENGINE_SETTINGS), "\"other\":1") != NULL, get(ENGINE_SETTINGS));
+    check("the late rebuild is logged",
+        strstr(get(TEST_DIR "/bt-route.log"), "pairing_record_rebuilt") != NULL,
+        get(TEST_DIR "/bt-route.log"));
+}
+
+/* ---- #308 minor: malformed btAddresses --------------------------------- */
+
+static void test_malformed_bt_addresses_is_left_alone(void) {
+    static const char *cases[] = {
+        /* The outer object ends before btAddresses' map does. */
+        "{\"btAddresses\":{\"201\":\"AA:BB:CC:DD:EE:01\"}\n",
+        /* A settings file cut off mid-write. */
+        "{\"other\":1,\"btAddresses\":{\"201\":\"AA:BBCC:DD:EE:01\""
+    };
+    size_t c;
+
+    for (c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        char *after;
+        int added;
+        reset_fixtures(cases[c]);
+        unlink(BT_ROUTE_LOG);
+        added = repair_engine_bt_pairing_records();
+        after = get(ENGINE_SETTINGS);
+        check("a btAddresses whose closing brace cannot be found is not repaired",
+            added == 0, after);
+        check("the malformed file is left byte for byte alone",
+            strcmp(after, cases[c]) == 0, after);
+        check("the malformed file is logged",
+            strstr(get(BT_ROUTE_LOG), "pairing_record_unreadable") != NULL,
+            get(BT_ROUTE_LOG));
+    }
+}
+
 /* ---- #288 ------------------------------------------------------------- */
 
 /* The bug: run_cmd waits for a child that never finishes. Proved in a child
@@ -277,6 +395,10 @@ int main(void) {
     test_adds_into_existing_map();
     test_missing_file_starts_one();
     test_backup_written();
+    printf("== #308: pairing again in Settings ==\n");
+    test_repair_after_pair_again();
+    test_pair_repair_waits_for_link_key();
+    test_malformed_bt_addresses_is_left_alone();
     printf("== #288: a wedged radio must not stop the hub ==\n");
     test_unbounded_runner_blocks();
     test_timed_runner_returns();

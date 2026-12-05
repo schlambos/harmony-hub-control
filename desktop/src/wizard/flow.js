@@ -1223,7 +1223,7 @@
             <span class="setup-stage-num" style="background:var(--primary-container);color:var(--on-primary-container)">3</span>
             <span class="m-row-text">
               <span class="m-row-title">Pair your remote in Settings → Remotes</span>
-              <span class="m-row-sub">Start pairing and hold <strong>Menu + Mute</strong> on your Harmony remote for about 5 seconds.</span>
+              <span class="m-row-sub">Start pairing and hold <strong>Menu + Mute</strong> on your Harmony remote for about 5 seconds. A remote with a screen (Touch, Ultimate, Elite, 950) shows its setup screen until you set it on its cradle or charger; it then takes the hub's setup on its own. If it still waits, restart it with a 15-second Off hold, or factory-reset it (Off + Menu for 20 seconds) and pair again.</span>
             </span>
           </div>
         </div>

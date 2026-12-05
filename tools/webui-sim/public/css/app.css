@@ -1923,6 +1923,27 @@ details > summary {
   margin: var(--space-2) 0;
 }
 
+/* After a remote with a screen pairs: the per-model provisioning steps
+   (views/remotes.js), collapsed until someone needs them. */
+.remotes-provisioning {
+  margin: var(--space-2) 0 0;
+  font-size: var(--fs-body-sm);
+  color: var(--on-surface-variant);
+}
+
+.remotes-provisioning summary {
+  cursor: pointer;
+  color: var(--primary);
+  font-weight: 500;
+}
+
+.remotes-provisioning ol {
+  margin: var(--space-2) 0 0;
+  padding-left: 20px;
+  display: grid;
+  gap: var(--space-2);
+}
+
 .remotes-window {
   display: flex;
   align-items: center;

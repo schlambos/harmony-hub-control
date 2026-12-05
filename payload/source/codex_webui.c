@@ -8632,13 +8632,65 @@ static void ip_register_done(int fd, const struct pair_target *t, const char *co
 
 /* The engine paired the device (bluetoothpairing answered 200 with its
  * address): DeviceList gets the address for the pre-connect, and the hub
- * stops being discoverable. */
+ * stops being discoverable.
+ *
+ * #308: pairing again from Settings goes through bluetoothunpairing first.
+ * That removes the engine's btAddresses entry but leaves properties.btAddress,
+ * so bluetoothpairing connects to the same address, compares equal, and writes
+ * nothing (device.lua:492-500). The entry the screen remotes need would stay
+ * gone until the next reboot. Put it back now, after every successful pair. */
+static int bt_link_key_present(const char *address);
+
+/* bluetoothd can write linkkeys just after bluetoothpairing answers, and
+ * repair_engine_bt_pairing_records() only records a device BlueZ has a key
+ * for. Retry for a short, bounded time when the key is not there yet. The
+ * child is detached: the pairing reply must not wait on the radio. */
+static void bt_pairing_record_retry(const char *address) {
+    static const unsigned char delays_s[] = {1, 2, 4};
+    char peer[32];
+    pid_t pid;
+    size_t i;
+
+    if (!bt_address_ok(address)) return;
+    snprintf(peer, sizeof(peer), "%s", address);
+    pid = fork();
+    if (pid != 0) return;
+    /* No request descriptors: the reply must end without this child. */
+    setsid();
+    for (i = 0; i < 256; i++) close((int)i);
+    for (i = 0; i < sizeof(delays_s); i++) {
+        sleep(delays_s[i]);
+        if (bt_link_key_present(peer)) {
+            repair_engine_bt_pairing_records();
+            break;
+        }
+    }
+    _exit(0);
+}
+
+/* Rebuild the record right after a successful engine pair. The reply carries
+ * the address the engine connected to; the DeviceList address is the fallback
+ * for a reply that leaves it out. */
+static void bt_pairing_record_after_pair(const struct pair_target *t, const char *reply) {
+    char address[32];
+    const char *paired = t->bt_address;
+
+    if (json_string_range(reply, NULL, "bdaddr", address, sizeof(address)) && bt_address_ok(address)) {
+        paired = address;
+    }
+    repair_engine_bt_pairing_records();
+    /* The engine wrote it, or it is already there, when BlueZ has the key.
+     * Otherwise bluetoothd may not have saved linkkeys yet: retry. */
+    if (bt_address_ok(paired) && !bt_link_key_present(paired)) bt_pairing_record_retry(paired);
+}
+
 static void bt_paired(int fd, const struct pair_target *t, const char *reply) {
     char address[32];
     if (json_string_range(reply, NULL, "bdaddr", address, sizeof(address)) && bt_address_ok(address) &&
         strcasecmp(address, t->bt_address) != 0) {
         device_bt_address_set(t->device_id, address);
     }
+    bt_pairing_record_after_pair(t, reply);
     bt_discoverable_off();
     pairing_marker_remove(t->device_id);
     send_pairing_reply(fd, "200 OK", "done", NULL, NULL);
@@ -14529,7 +14581,8 @@ static int repair_engine_bt_pairing_records(void) {
     char *devices, *settings = NULL, *out = NULL;
     size_t devices_len = 0, settings_len = 0, out_cap, out_len = 0, entries_len = 0;
     char entries[1024];
-    const char *p, *s_obj = NULL, *s_end = NULL, *b_open = NULL, *b_close = NULL;
+    const char *p, *s_obj = NULL, *s_end = NULL;
+    const char *b_open = NULL, *b_close = NULL, *b_value = NULL;
 
     devices = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &devices_len);
     if (!devices) return 0;
@@ -14549,12 +14602,29 @@ static int repair_engine_bt_pairing_records(void) {
             if (v && v < s_end) {
                 v++;
                 while (v < s_end && isspace((unsigned char)*v)) v++;
-                if (*v == '{') {
-                    b_open = v;
-                    b_close = find_matching_json(b_open, '{', '}');
+                if (v < s_end) {
+                    b_value = v;
+                    if (*v == '{') {
+                        b_open = v;
+                        b_close = find_matching_json(b_open, '{', '}');
+                    }
                 }
             }
         }
+    }
+
+    /* The key is there but its value isn't an object with its closing brace:
+     * malformed JSON. Adding a second key would leave the engine with two
+     * and hide the problem. Leave the file exactly as it is and say so.
+     * Same when the outer object has no closing brace: the file cannot be
+     * read, so do not guess at it (and never truncate it). */
+    if ((s_obj && !s_end) ||
+        (b_value && !(b_open && b_close && b_close < s_end))) {
+        log_bt_route("pairing_record_unreadable", "repair", "engine", "",
+            "engine settings has btAddresses without a closing brace; file left untouched");
+        free(devices);
+        free(settings);
+        return 0;
     }
 
     for (p = devices; p && (p = strstr(p, "\"Device\":{")) != NULL;) {

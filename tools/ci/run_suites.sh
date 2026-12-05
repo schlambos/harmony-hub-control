@@ -56,6 +56,7 @@ python-floor|python3 tools/ci/check_python_floor.py
 activity-ui-model|node tools/activity_ui_model_smoke.mjs
 installer-contract|python3 tools/ci/unittest_except.py tools/installer_contract_smoke.py $INSTALLER_SKIP
 busybox-links|python3 tools/busybox_links_smoke.py
+restore-backup|python3 tools/restore_backup_smoke.py
 release|python3 -m unittest discover -s tools/releases -p 'test_*.py'
 docker-manager|python3 -m unittest discover -s docker/tests
 ha-inventory|python3 tools/test_ha_device_inventory.py

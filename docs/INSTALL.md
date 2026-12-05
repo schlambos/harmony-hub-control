@@ -364,6 +364,11 @@ go back to the Harmony app, use `--turn-off` above instead:
 - the Hub ID;
 - the MQTT settings.
 
+When the boot script and `netservicestarter.lua` it puts back are
+Logitech's own, it also removes the old Touch sync line
+(`ping.myharmony.com`) from the hub's `/etc/hosts`. It leaves
+`cloud_blocker.conf` as it is.
+
 ```powershell
 .\restore_backup.ps1 -HubHost <hub-ip> -KeyPath "$env:USERPROFILE\.ssh\<key-file>"
 ```
