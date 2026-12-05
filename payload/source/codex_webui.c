@@ -78,6 +78,7 @@
 #define AUTOMATION_CONFIG "/data/resources/AutomationConfig.json"
 #define OFFLINE_EGRESS_GUARD "/data/codex/offline_egress_guard.sh"
 #define RESOURCE_RELOAD_FLAG "/data/codex/reload_resources"
+#define PAIRED_DEVICE_MAP_FLAG "/var/volatile/codex-repair-paired-device-maps"
 #ifndef RESOURCE_BACKUP_DIR
 #define RESOURCE_BACKUP_DIR "/data/codex/resource-backups"
 #endif
@@ -2314,24 +2315,19 @@ static void render_remotecentral_fetch_json(int fd, const struct request *req) {
     free(remote);
 }
 
-static void request_resource_reload(void) {
-    FILE *f = fopen(RESOURCE_RELOAD_FLAG, "w");
-    if (f) {
-        fputs("DeviceList\nFunctionList\nProtocolList\n", f);
-        fclose(f);
-    }
-    sync();
+static void request_resource_reload_names(const char *names) {
+    char pending[256];
+    if (!names || !names[0]) names = "all\n";
+    /* Updated DeviceList must reach the activity writer, even while the
+       legacy MQTT reload reader is running. */
+    snprintf(pending, sizeof(pending), "%s%s", names,
+        strstr(names, "DeviceList\n") ? "RefreshDeviceMaps\n" : "");
+    write_file_atomic(RESOURCE_RELOAD_FLAG, pending, strlen(pending));
     trigger_mqtt_discover();
 }
 
-static void request_resource_reload_names(const char *names) {
-    FILE *f = fopen(RESOURCE_RELOAD_FLAG, "w");
-    if (f) {
-        fputs(names && names[0] ? names : "all\n", f);
-        fclose(f);
-    }
-    sync();
-    trigger_mqtt_discover();
+static void request_resource_reload(void) {
+    request_resource_reload_names("DeviceList\nFunctionList\nProtocolList\n");
 }
 
 static void backup_resources(void) {
@@ -5381,11 +5377,13 @@ static int append_command_to_device(const char *device_id, const char *command_j
 
 static int remove_json_span(char **pdata, size_t *plen, size_t start, size_t end) {
     char *raw = *pdata, *out;
-    size_t newlen;
-    if (start > 0 && raw[start - 1] == ',') {
-        start--;
-    } else if (end < *plen && raw[end] == ',') {
-        end++;
+    size_t newlen, before = start, after = end;
+    while (before > 0 && isspace((unsigned char)raw[before - 1])) before--;
+    while (after < *plen && isspace((unsigned char)raw[after])) after++;
+    if (before > 0 && raw[before - 1] == ',') {
+        start = before - 1;
+    } else if (after < *plen && raw[after] == ',') {
+        end = after + 1;
     }
     newlen = *plen - (end - start);
     out = (char *)malloc(newlen + 1);
@@ -5421,11 +5419,43 @@ static int resource_references_device(const char *raw, long id) {
     return 0;
 }
 
+/* The screen generated for this device should go with it. Never bypass a
+ * reference from an activity or from a map the user or Logitech manages. */
+static int stage_auto_device_map_removal(const char *maps, size_t len, long id,
+                                         char **updated, size_t *updated_len) {
+    const char *pos = json_top_member(maps, "ButtonMaps");
+    char expected[48];
+    if (!pos || *pos++ != '[') return 0;
+    snprintf(expected, sizeof(expected), "16417Device%ld", id);
+    while (*pos) {
+        const char *end;
+        char identifier[48], type[32];
+        while (isspace((unsigned char)*pos) || *pos == ',') pos++;
+        if (*pos != '{') break;
+        end = find_matching_json(pos, '{', '}');
+        if (!end) break;
+        if (json_top_bool(pos, "MelodiousAutoDeviceMap", 0) &&
+            json_top_int(pos, "DeviceId-", 0) == id &&
+            json_top_string(pos, "__type", type, sizeof(type)) == 1 && strcmp(type, "DeviceButtonMap") == 0 &&
+            json_top_string(pos, "ButtonMapIdentifier", identifier, sizeof(identifier)) == 1 &&
+            strcmp(identifier, expected) == 0) {
+            *updated = strdup(maps);
+            *updated_len = len;
+            if (!*updated || remove_json_span(updated, updated_len, (size_t)(pos - maps),
+                    (size_t)(end + 1 - maps)) != 0) return -1;
+            return 1;
+        }
+        pos = end + 1;
+    }
+    return 0;
+}
+
 static int delete_ir_device(const char *device_id, char *msg, size_t msglen) {
     static const char *const referencing[] = { ACTIVITY_LIST, MAP_LIST, FUNCTION_LIST };
-    char *raw, *end;
+    char *raw = NULL, *old_maps = NULL, *new_maps = NULL, *end;
     const char *p;
-    size_t len, i;
+    size_t len, i, old_maps_len = 0, new_maps_len = 0;
+    int result = -1;
     long id;
     errno = 0;
     id = strtol(device_id, &end, 10);
@@ -5438,21 +5468,36 @@ static int delete_ir_device(const char *device_id, char *msg, size_t msglen) {
         raw = read_file_alloc(referencing[i], MAX_RESOURCE_FILE, &len);
         if (!raw) {
             snprintf(msg, msglen, "Could not check where device %s is used.", device_id);
-            return -1;
+            goto done;
         }
         used = resource_references_device(raw, id);
+        if (used && strcmp(referencing[i], MAP_LIST) == 0) {
+            int staged = stage_auto_device_map_removal(raw, len, id, &new_maps, &new_maps_len);
+            if (staged < 0) {
+                snprintf(msg, msglen, "Could not prepare the device screen removal.");
+                goto done;
+            }
+            if (staged) {
+                old_maps = raw;
+                old_maps_len = len;
+                raw = NULL;
+                used = resource_references_device(new_maps, id);
+            }
+        }
         free(raw);
+        raw = NULL;
         if (used) {
             snprintf(msg, msglen,
                 "Device %s is still used by an activity or a remote button map. "
                 "Remove it from those first, then delete it.", device_id);
-            return DELETE_DEVICE_IN_USE;
+            result = DELETE_DEVICE_IN_USE;
+            goto done;
         }
     }
     raw = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &len);
     if (!raw) {
         snprintf(msg, msglen, "Failed to read DeviceList.");
-        return -1;
+        goto done;
     }
     p = raw;
     while ((p = strstr(p, "\"Device\":{")) != NULL) {
@@ -5464,23 +5509,38 @@ static int delete_ir_device(const char *device_id, char *msg, size_t msglen) {
         item_end = find_matching_json(item_start, '{', '}');
         if (!item_end || !dev_end) break;
         if (json_long_range(dev_obj, dev_end, "Id-", 0) == id) {
-            backup_resources();
-            if (remove_json_span(&raw, &len, (size_t)(item_start - raw), (size_t)(item_end + 1 - raw)) != 0 ||
-                write_file_atomic(DEVICE_LIST, raw, len) != 0) {
-                free(raw);
-                snprintf(msg, msglen, "Failed to delete device %s.", device_id);
-                return -1;
+            if (remove_json_span(&raw, &len, (size_t)(item_start - raw),
+                    (size_t)(item_end + 1 - raw)) != 0) {
+                snprintf(msg, msglen, "Failed to prepare device %s for deletion.", device_id);
+                goto done;
             }
-            free(raw);
-            request_resource_reload();
+            backup_resources();
+            if (new_maps && (!written_resource_matches(MAP_LIST, old_maps, old_maps_len) ||
+                    write_file_atomic(MAP_LIST, new_maps, new_maps_len) != 0)) {
+                snprintf(msg, msglen, "Could not remove the device screen. Try again.");
+                goto done;
+            }
+            if (write_file_atomic(DEVICE_LIST, raw, len) != 0) {
+                if (new_maps && written_resource_matches(MAP_LIST, new_maps, new_maps_len))
+                    write_file_atomic(MAP_LIST, old_maps, old_maps_len);
+                snprintf(msg, msglen, "Failed to delete device %s.", device_id);
+                goto done;
+            }
+            if (new_maps) request_resource_reload_names("DeviceList\nFunctionList\nProtocolList\nMapList\n");
+            else request_resource_reload();
             snprintf(msg, msglen, "Deleted device %s.", device_id);
-            return 0;
+            result = 0;
+            goto done;
         }
         p = item_end + 1;
     }
-    free(raw);
     snprintf(msg, msglen, "Device %s not found.", device_id);
-    return DELETE_DEVICE_NOT_FOUND;
+    result = DELETE_DEVICE_NOT_FOUND;
+done:
+    free(raw);
+    free(old_maps);
+    free(new_maps);
+    return result;
 }
 
 static int delete_ir_command(const char *device_id, const char *command_name, char *msg, size_t msglen) {
@@ -10349,6 +10409,10 @@ static void render_remote_pair_json(int fd, const struct request *req) {
         read_rf_info(after, sizeof(after));
     }
     close(lock);
+    /* Query and fill missing device maps in the Lua writer, after the RF
+       window has closed. This also works when the caller disconnects. */
+    int repair_fd = open(PAIRED_DEVICE_MAP_FLAG, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (repair_fd >= 0) close(repair_fd);
     f = send_json_start(fd, "200 OK");
     if (!f) return;
     fprintf(f, "{\"ok\":true,\"seconds\":%d,\"elapsedMs\":%lld,\"pairCode\":%d,\"multiRemote\":%s,\"pair\":",

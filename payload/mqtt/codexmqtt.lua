@@ -54,7 +54,9 @@ end
 
 local function checkResourceReload()
   local data = readFile(RESOURCE_RELOAD_FLAG)
-  if not data then
+  if not data or string.find(data, "RefreshDeviceMaps", 1, true) then
+    -- The activity writer must also build screen maps before publishing
+    -- these DeviceList changes. Leave its request intact.
     return
   end
   os.remove(RESOURCE_RELOAD_FLAG)

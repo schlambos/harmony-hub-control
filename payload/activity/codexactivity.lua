@@ -35,6 +35,7 @@ local ACTIVITY_ENGINE_BARRIER_STEPS = 250
 -- while its broker is unreachable, so the reload lives here, with the other
 -- local config writes.
 local RESOURCE_RELOAD_FLAG = "/data/codex/reload_resources"
+local PAIRED_DEVICE_MAP_FLAG = "/var/volatile/codex-repair-paired-device-maps"
 local RELOADABLE_RESOURCES = {
   ActivityList = true,
   AutomationConfig = true,
@@ -220,10 +221,13 @@ local function resourceSnapshot(name)
   }
 end
 
-local function saveResource(name, value, etag, hetag)
+local function saveResource(name, value, etag, hetag, text, stillCurrent)
   keepAlive()
+  if stillCurrent and not stillCurrent() then
+    return nil, "local resources changed during remote map repair", true
+  end
   local ok, detail = resources.saveResource(
-    "application/json", etag, value, name, nil, hetag
+    "application/json", etag, text or value, name, nil, hetag
   )
   keepAlive()
   if not ok then
@@ -1669,18 +1673,15 @@ end
 -- The first command named exactly as one of the aliases. Unlike the
 -- wizard, no substring matches: "right" is in "BrightnessUp" and "clear" in
 -- "ClearVoice", and a command no key takes is still on screen.
-local function screenCommandFor(commands, aliases)
-  local keys = {}
+local function screenCommandFor(commandsByKey, key, aliases)
+  local first = commandsByKey[screenCommandKey(key)]
   for alias in string.gmatch(aliases, "[^|]+") do
-    keys[screenCommandKey(alias)] = true
-  end
-  for _, command in ipairs(commands) do
-    local name = screenCommandKey(command.Name)
-    if name ~= "" and keys[name] then
-      return command
+    local candidate = commandsByKey[screenCommandKey(alias)]
+    if candidate and (not first or candidate.order < first.order) then
+      first = candidate
     end
   end
-  return nil
+  return first and first.command
 end
 
 local function isTouchScreenId(identifier)
@@ -1706,7 +1707,8 @@ end
 -- A new screen copies its surface and remote from one the Touch already has.
 local function touchScreenTemplate(buttonMaps)
   local found
-  for _, map in ipairs(buttonMaps) do
+  for i, map in ipairs(buttonMaps) do
+    if i % 16 == 0 then keepAlive() end
     if type(map) == "table" and type(map.ButtonMapIdentifier) == "string" and
         string.sub(map.ButtonMapIdentifier, 1, 5) == "16417" and
         tonumber(map["SurfaceId-"]) and tonumber(map["RemoteId-"]) then
@@ -1723,19 +1725,27 @@ end
 -- aliases find, and every other command on screen in the device's order,
 -- one to a slot, so no two buttons share an IndexInMenu. Buttons that keep
 -- their key or command keep their ButtonId.
-local function touchScreenMap(entry, old, template, alloc)
+local function touchScreenMap(entry, old, template, alloc, ensureSoft)
   local deviceId = normalizedId(entry.Device["Id-"])
-  local commands = {}
-  for _, command in ipairs(type(entry.Commands) == "table" and entry.Commands or {}) do
+  local commands, commandsByKey, seenNames = {}, {}, {}
+  for i, command in ipairs(type(entry.Commands) == "table" and entry.Commands or {}) do
+    if i % 64 == 0 then keepAlive() end
     if type(command) == "table" and type(command.Name) == "string" and command.Name ~= "" then
-      commands[#commands + 1] = command
+      local name = string.lower(command.Name)
+      if not seenNames[name] then
+        seenNames[name] = true
+        commands[#commands + 1] = command
+        local key = screenCommandKey(name)
+        commandsByKey[key] = commandsByKey[key] or {command = command, order = i}
+      end
     end
   end
-  if not deviceId or #commands == 0 then
+  if not deviceId or (#commands == 0 and not ensureSoft) then
     return nil, "the device has no commands to put on its screen"
   end
   local oldIds = {}
-  for _, button in ipairs(old and type(old.Buttons) == "table" and old.Buttons or {}) do
+  for i, button in ipairs(old and type(old.Buttons) == "table" and old.Buttons or {}) do
+    if i % 64 == 0 then keepAlive() end
     local kind = type(button) == "table" and tostring(button.__type or "") or ""
     local action = type(button) == "table" and button.ButtonAction or nil
     local id = type(button) == "table" and tonumber(button.ButtonId) or nil
@@ -1755,7 +1765,7 @@ local function touchScreenMap(entry, old, template, alloc)
     return {
       ["DeviceId-"] = tonumber(deviceId),
       __type = "ButtonCommandAction",
-      ["FunctionId-"] = tonumber(command.FunctionId) or 0,
+      ["FunctionId-"] = tonumber(command.FunctionId) or tonumber(command["FunctionId-"]) or 0,
       Order = 0,
       CommandName = command.Name,
       EventType = eventType,
@@ -1764,7 +1774,7 @@ local function touchScreenMap(entry, old, template, alloc)
   end
   local hard, onKey = {}, {}
   for _, key in ipairs(TOUCH_SCREEN_KEYS) do
-    local command = screenCommandFor(commands, key[2])
+    local command = screenCommandFor(commandsByKey, key[1], key[2])
     if command then
       onKey[command] = true
       -- P11 Option B: one-shot commands get a self-long so the hub fires
@@ -1786,8 +1796,11 @@ local function touchScreenMap(entry, old, template, alloc)
     end
   end
   local buttons = {}
-  for _, command in ipairs(commands) do
-    if not onKey[command] then
+  for i, command in ipairs(commands) do
+    if i % 64 == 0 then keepAlive() end
+    -- A device whose commands all matched physical keys still needs a row
+    -- on the screen. Keep one hard-key command as a touch target too.
+    if not onKey[command] or (ensureSoft and i == #commands and #buttons == 0) then
       local longPress = json.null
       if isOneShotCommand(command.Name) then
         longPress = commandAction(command, 2)
@@ -1811,17 +1824,17 @@ local function touchScreenMap(entry, old, template, alloc)
   for _, button in ipairs(hard) do
     buttons[#buttons + 1] = button
   end
-  local surface = old or template
+  local surface = old or template or {}
   local map = {
     ["ButtonMapId-"] = old and tonumber(old["ButtonMapId-"]) or alloc.mapId(),
-    ["ButtonMapSurfaceId-"] = surface["ButtonMapSurfaceId-"],
+    ["ButtonMapSurfaceId-"] = surface["ButtonMapSurfaceId-"] or json.null,
     ["DeviceId-"] = tonumber(deviceId),
     __type = "DeviceButtonMap",
-    ["RemoteId-"] = surface["RemoteId-"],
+    ["RemoteId-"] = surface["RemoteId-"] or json.null,
     ButtonMapIdentifier = TOUCH_SCREEN_PREFIX .. deviceId,
     DateModified = json.null,
     Sequences = json.null,
-    ["SurfaceId-"] = surface["SurfaceId-"],
+    ["SurfaceId-"] = surface["SurfaceId-"] or json.null,
     Buttons = buttons
   }
   for _, button in ipairs(buttons) do
@@ -1833,6 +1846,36 @@ local function touchScreenMap(entry, old, template, alloc)
     return nil, "no free map IDs are left"
   end
   return map
+end
+
+local function pairedRfDevices()
+  if not system.isMessageRegistered("hal_transaction") then
+    return nil, "HAL transaction handler is unavailable"
+  end
+  local okReq, hbusMod = pcall(require, "tasks.hal.core.hbus")
+  if not okReq or type(hbusMod) ~= "table" or type(hbusMod.instance) ~= "function" then
+    return nil, "HAL hbus module is unavailable"
+  end
+  keepAlive()
+  local okCmd, resp = pcall(function()
+    return hbusMod:instance():command("rf.info")
+  end)
+  keepAlive()
+  if not okCmd or type(resp) ~= "table" or tonumber(resp.code) ~= 200 or
+      type(resp.data) ~= "table" or type(resp.data.Devices) ~= "table" then
+    return nil, "could not read paired remotes from HAL rf.info"
+  end
+  return resp.data.Devices
+end
+
+local function hasPairedScreen(devices)
+  for _, item in ipairs(devices or {}) do
+    if type(item) == "table" and tostring(item.EquadID) == "16417" and
+        (tonumber(item.DeviceIndex) or 0) > 0 then
+      return true
+    end
+  end
+  return false
 end
 
 -- The map list with a device's screen put in place of its old one, or
@@ -2052,18 +2095,19 @@ local function commitDeviceScreen(request)
     if not entry then
       return {ok = false, localOnly = true, error = "DeviceList has no device " .. deviceId}
     end
-    local template = touchScreenTemplate(oldMaps.resource.ButtonMaps)
-    if not template then
+    local template = old or touchScreenTemplate(oldMaps.resource.ButtonMaps)
+    if not template and not hasPairedScreen(pairedRfDevices()) then
       return {ok = false, localOnly = true, error = "this hub has no Harmony Touch screens to copy"}
     end
     local mapError
     map, mapError = touchScreenMap(entry, old, template, identityAllocator(
       snapshots.ActivityList.resource, oldMaps.resource,
       snapshots.FunctionList.resource, snapshots.DeviceList.resource
-    ))
+    ), old and old.MelodiousAutoDeviceMap == true)
     if not map then
       return {ok = false, localOnly = true, error = mapError}
     end
+    if old then map.MelodiousAutoDeviceMap = old.MelodiousAutoDeviceMap end
   end
   local mapList = {}
   for key, value in pairs(oldMaps.resource) do
@@ -3737,8 +3781,8 @@ local function commitHaDevices(request, family)
   end
   deviceList.DevicesWithFeatures = kept
 
-  -- Each device gets a Touch screen built from its commands, on a hub with
-  -- a Touch, and a removed device's screen goes with it.
+  -- Create or update the managed device's screen from its commands. A
+  -- removed device's own screen goes with it.
   local buttonMaps = oldMaps.resource.ButtonMaps
   for _, deviceId in ipairs(gone) do
     local old = touchScreenOf(buttonMaps, deviceId)
@@ -3747,16 +3791,21 @@ local function commitHaDevices(request, family)
     end
   end
   local template = touchScreenTemplate(buttonMaps)
+  local paired = #screens > 0 and pairedRfDevices() or nil
+  -- All screen skins share 16417. On a fresh hub there is no Logitech
+  -- surface to copy; the remote and engine both look the map up by name.
+  local hasScreen = paired and hasPairedScreen(paired) or (not paired and template ~= nil)
   local alloc = identityAllocator(
     activities.resource, oldMaps.resource, functions.resource, deviceList
   )
-  for _, screen in ipairs(template and screens or {}) do
+  for _, screen in ipairs(screens) do
     local old = touchScreenOf(buttonMaps, screen.deviceId)
-    if not old or isLocalTouchScreen(old) then
-      local map, mapError = touchScreenMap(screen.entry, old, template, alloc)
+    if (not old and hasScreen) or (old and isLocalTouchScreen(old)) then
+      local map, mapError = touchScreenMap(screen.entry, old, template, alloc, true)
       if not map then
         return {ok = false, localOnly = true, error = mapError}
       end
+      if old then map.MelodiousAutoDeviceMap = old.MelodiousAutoDeviceMap end
       buttonMaps = withTouchScreen(buttonMaps, screen.deviceId, map)
     end
   end
@@ -3841,10 +3890,14 @@ local function commitHaDevices(request, family)
   result.reloaded = true
   result.activityEngineReady = publishLocalRevision()
   result.configVersion = digest.configVersion
+  if #result.added > 0 and not paired and not hasScreen then
+    local flag = io.open(PAIRED_DEVICE_MAP_FLAG, "a")
+    if flag then flag:close() end
+  end
   return result
 end
 
--- Automatic repair for missing paired-remote activity maps (issues #250, #86).
+-- Automatic repair for missing paired-remote maps (activity issues #250, #86).
 -- On 2.1.0 and older, creating an activity on a screen-remote-only hub (e.g.
 -- Harmony Elite) wrote only 16414Activity<id> and omitted 16417Activity<id>.
 -- Because harmonyengine silently drops button presses when <EquadID>Activity<id>
@@ -3852,7 +3905,7 @@ end
 -- This runs automatically once at boot and after every install/update (via
 -- FLAG_FILE) using the same surface selection (#146) and hard-button mirroring
 -- (#146 / #149) rules as the web/desktop editors. On a healthy hub it writes
--- nothing; existing maps are never overwritten or edited.
+-- nothing; boot/install/pairing never overwrite or edit existing maps.
 local remoteMapRepair = {
   TOUCH_EQUAD = "16417",
   NO_SCREEN_REMOTES = {"16414", "16422", "16423"},
@@ -3897,7 +3950,8 @@ local remoteMapRepair = {
   bootChecked = false,
   flagExhausted = false,
   retryCount = 0,
-  cooldownTicks = 0
+  cooldownTicks = 0,
+  reloadCooldown = 0
 }
 
 function remoteMapRepair.isPresent(v)
@@ -4110,23 +4164,8 @@ function remoteMapRepair.normalizeRemotes(rawRemotes)
 end
 
 function remoteMapRepair.queryPairedRemotes()
-  if not system.isMessageRegistered("hal_transaction") then
-    return nil, "HAL transaction handler is unavailable"
-  end
-  local okReq, hbusMod = pcall(require, "tasks.hal.core.hbus")
-  if not okReq or type(hbusMod) ~= "table" or type(hbusMod.instance) ~= "function" then
-    return nil, "HAL hbus module is unavailable"
-  end
-  keepAlive()
-  local okCmd, resp = pcall(function()
-    return hbusMod:instance():command("rf.info")
-  end)
-  keepAlive()
-  if not okCmd or type(resp) ~= "table" or tonumber(resp.code) ~= 200 or
-      type(resp.data) ~= "table" or type(resp.data.Devices) ~= "table" then
-    return nil, "could not read paired remotes from HAL rf.info"
-  end
-  return remoteMapRepair.normalizeRemotes(resp.data.Devices)
+  local devices, err = pairedRfDevices()
+  return devices and remoteMapRepair.normalizeRemotes(devices), err
 end
 
 function remoteMapRepair.sortedActivities(activityList)
@@ -4155,8 +4194,8 @@ function remoteMapRepair.sortedActivities(activityList)
   return list
 end
 
-function remoteMapRepair.findMissing(activityList, mapList, pairedRemotes)
-  local mapsById = {}
+function remoteMapRepair.planMaps(activityList, mapList, deviceList, pairedRemotes, options)
+  local mapsById, indexById = {}, {}
   local buttonMaps = type(mapList) == "table" and
     type(mapList.ButtonMaps) == "table" and mapList.ButtonMaps or {}
   for i, map in ipairs(buttonMaps) do
@@ -4166,23 +4205,45 @@ function remoteMapRepair.findMissing(activityList, mapList, pairedRemotes)
     if type(map) == "table" and type(map.ButtonMapIdentifier) == "string" and
         map.ButtonMapIdentifier ~= "" then
       mapsById[map.ButtonMapIdentifier] = map
+      indexById[map.ButtonMapIdentifier] = indexById[map.ButtonMapIdentifier] or i
     end
   end
-  local activities = remoteMapRepair.sortedActivities(activityList)
-  local missing = {}
+  local activities = not options.deviceOnly and remoteMapRepair.sortedActivities(activityList) or {}
+  local planned = {}
+  local seenDevices = {}
   for _, remote in ipairs(pairedRemotes) do
     for _, entry in ipairs(activities) do
       local identifier = remote .. "Activity" .. entry.id
       if not mapsById[identifier] then
-        missing[#missing + 1] = {
+        planned[#planned + 1] = {
           remote = remote,
           activityId = entry.id,
           identifier = identifier
         }
       end
     end
+    if remote == remoteMapRepair.TOUCH_EQUAD then
+      for i, entry in ipairs(deviceList.DevicesWithFeatures) do
+        if i % 16 == 0 then keepAlive() end
+        local device = type(entry) == "table" and entry.Device
+        local id = type(device) == "table" and normalizedId(device["Id-"])
+        if id and not seenDevices[id] then
+          seenDevices[id] = true
+          local identifier = TOUCH_SCREEN_PREFIX .. id
+          local old = mapsById[identifier]
+          if not old or (options.refreshDevices and isLocalTouchScreen(old) and old.MelodiousAutoDeviceMap == true) then
+            planned[#planned + 1] = {
+              identifier = identifier, device = entry, old = old, index = indexById[identifier],
+              -- The remote takes the first match, including an unprefixed
+              -- legacy map; the hub only accepts the prefixed one.
+              before = not old and indexById["Device" .. id]
+            }
+          end
+        end
+      end
+    end
   end
-  return missing, mapsById
+  return planned, mapsById
 end
 
 function remoteMapRepair.buildRepairedMapList(
@@ -4190,8 +4251,7 @@ function remoteMapRepair.buildRepairedMapList(
   mapList,
   functionList,
   deviceList,
-  pairedRemotes,
-  missing,
+  planned,
   mapsById
 )
   local oldButtonMaps = type(mapList) == "table" and
@@ -4214,50 +4274,67 @@ function remoteMapRepair.buildRepairedMapList(
 
   local surfaces = {}
   local created = {}
-  local createdMaps = {}
+  local changedMaps, replaced, insertions = {}, {}, {}
   local budget = {n = 0}
   local modified = remoteMapRepair.harmonyDate()
-  for _, item in ipairs(missing) do
+  local deviceSurface = touchScreenTemplate(oldButtonMaps)
+  for _, item in ipairs(planned) do
     keepAlive()
-    local mapId = alloc.mapId()
-    if not mapId then
-      return nil, nil, nil, "no free map IDs are left"
+    local made, err
+    if item.device then
+      made, err = touchScreenMap(item.device, item.old, deviceSurface, alloc, true)
+      if made then made.MelodiousAutoDeviceMap = true end
+    else
+      local mapId = alloc.mapId()
+      if not mapId then return nil, nil, nil, nil, "no free map IDs are left" end
+      local buttons
+      buttons, err = remoteMapRepair.borrowedKeys(
+        mapsById, item.remote, item.activityId, alloc, budget, deviceIds
+      )
+      if buttons then
+        local surf = surfaces[item.remote] or remoteMapRepair.surfaceTemplate(oldButtonMaps, item.remote)
+        surfaces[item.remote] = surf
+        made = {
+          ["ButtonMapId-"] = mapId,
+          ["ActivityId-"] = tonumber(item.activityId),
+          Buttons = buttons,
+          ["ButtonMapSurfaceId-"] = surf["ButtonMapSurfaceId-"],
+          __type = "ActivityButtonMap",
+          ["RemoteId-"] = surf["RemoteId-"],
+          ButtonMapIdentifier = item.identifier,
+          DateModified = modified,
+          Sequences = {},
+          ["SurfaceId-"] = surf["SurfaceId-"]
+        }
+      end
     end
-    local buttons, err = remoteMapRepair.borrowedKeys(
-      mapsById, item.remote, item.activityId, alloc, budget, deviceIds
-    )
-    if not buttons then
-      return nil, nil, nil, err
+    if not made then return nil, nil, nil, nil, err end
+    if not sameValue(item.old, made) then
+      if item.before then
+        insertions[#insertions + 1] = {index = item.before, map = made}
+      else
+        nextButtonMaps[item.index or #nextButtonMaps + 1] = made
+      end
+      changedMaps[#changedMaps + 1] = made
+      if item.old then
+        replaced[item.old] = true
+      else
+        created[#created + 1] = item.identifier
+      end
     end
-    local surf = surfaces[item.remote]
-    if not surf then
-      surf = remoteMapRepair.surfaceTemplate(oldButtonMaps, item.remote)
-      surfaces[item.remote] = surf
-    end
-    local made = {
-      ["ButtonMapId-"] = mapId,
-      ["ActivityId-"] = tonumber(item.activityId),
-      Buttons = buttons,
-      ["ButtonMapSurfaceId-"] = surf["ButtonMapSurfaceId-"],
-      __type = "ActivityButtonMap",
-      ["RemoteId-"] = surf["RemoteId-"],
-      ButtonMapIdentifier = item.identifier,
-      DateModified = modified,
-      Sequences = {},
-      ["SurfaceId-"] = surf["SurfaceId-"]
-    }
-    nextButtonMaps[#nextButtonMaps + 1] = made
-    created[#created + 1] = item.identifier
-    createdMaps[#createdMaps + 1] = made
+  end
+  table.sort(insertions, function(a, b) return a.index > b.index end)
+  for _, insertion in ipairs(insertions) do
+    table.insert(nextButtonMaps, insertion.index, insertion.map)
   end
   keepAlive()
-  return nextMapList, created, createdMaps
+  return nextMapList, created, changedMaps, replaced
 end
 
 -- Validate every newly created map against the same invariants validateGraph
 -- enforces, without letting unrelated pre-existing Logitech quirks in
 -- untouched activities/maps block automatic repair.
-function remoteMapRepair.validateCreatedMaps(createdMaps, activityList, deviceList, oldMapList)
+function remoteMapRepair.validateChangedMaps(changedMaps, activityList, deviceList, oldMapList, replaced)
   local deviceIds = deviceIdsFrom(deviceList)
   if not deviceIds then
     return nil, "DeviceList.DevicesWithFeatures must be an array"
@@ -4274,7 +4351,7 @@ function remoteMapRepair.validateCreatedMaps(createdMaps, activityList, deviceLi
     if i % 16 == 0 then
       keepAlive()
     end
-    if type(m) == "table" then
+    if type(m) == "table" and not replaced[m] then
       if type(m.ButtonMapIdentifier) == "string" and m.ButtonMapIdentifier ~= "" then
         usedIds[m.ButtonMapIdentifier] = true
       end
@@ -4292,7 +4369,8 @@ function remoteMapRepair.validateCreatedMaps(createdMaps, activityList, deviceLi
       end
     end
   end
-  for _, m in ipairs(createdMaps) do
+  local budget = 0
+  for _, m in ipairs(changedMaps) do
     keepAlive()
     local label = tostring(m.ButtonMapIdentifier or "unknown")
     if type(m.ButtonMapIdentifier) ~= "string" or m.ButtonMapIdentifier == "" or usedIds[m.ButtonMapIdentifier] then
@@ -4304,20 +4382,36 @@ function remoteMapRepair.validateCreatedMaps(createdMaps, activityList, deviceLi
       return nil, "created map " .. label .. " has an invalid or duplicate ButtonMapId-"
     end
     usedMapIds[mid] = true
-    local actOk, actErr = validateActivityReference(activityIds, m["ActivityId-"], "MapList")
-    if not actOk then
-      return nil, actErr
+    local deviceMap = m.__type == "DeviceButtonMap"
+    local refOk, refErr
+    if deviceMap then
+      refOk, refErr = validateDeviceReference(deviceIds, m["DeviceId-"], "MapList")
+    else
+      refOk, refErr = validateActivityReference(activityIds, m["ActivityId-"], "MapList")
     end
-    if m.__type ~= "ActivityButtonMap" or type(m.Buttons) ~= "table" or type(m.Sequences) ~= "table" then
+    if not refOk then return nil, refErr end
+    if type(m.Buttons) ~= "table" or (not deviceMap and
+        (m.__type ~= "ActivityButtonMap" or type(m.Sequences) ~= "table")) then
       return nil, "created map " .. label .. " has an invalid shape"
     end
+    local slots = {}
     for _, b in ipairs(m.Buttons) do
-      if type(b) ~= "table" or b.__type ~= "HardRemoteButton" or type(b.ButtonKey) ~= "string" or b.ButtonKey == "" then
-        return nil, "created map " .. label .. " has an invalid HardRemoteButton"
+      budget = budget + 1
+      if budget % 64 == 0 then keepAlive() end
+      if type(b) ~= "table" then return nil, "invalid button in " .. label end
+      if deviceMap and b.__type == "SoftRemoteButton" then
+        local menu = b.MenuItem
+        local slot = type(menu) == "table" and wholeNumber(menu.IndexInMenu, 0, #m.Buttons - 1)
+        if not slot or slots[slot] or menu.MenuName ~= "Device." .. tostring(m["DeviceId-"]) then
+          return nil, "invalid soft button slot in " .. label
+        end
+        slots[slot] = true
+      elseif b.__type ~= "HardRemoteButton" or type(b.ButtonKey) ~= "string" or b.ButtonKey == "" then
+        return nil, "invalid hard button in " .. label
       end
       local bid = tonumber(b.ButtonId)
       if not bid or bid <= 0 or usedButtonIds[bid] or b.ButtonState ~= 1 then
-        return nil, "created map " .. label .. " button " .. b.ButtonKey .. " has an invalid ButtonId or ButtonState"
+        return nil, "created map " .. label .. " has an invalid ButtonId or ButtonState"
       end
       usedButtonIds[bid] = true
       for _, field in ipairs({"ButtonAction", "ButtonLongPressAction", "ButtonDoublePressAction"}) do
@@ -4335,56 +4429,65 @@ function remoteMapRepair.validateCreatedMaps(createdMaps, activityList, deviceLi
   return true
 end
 
-function remoteMapRepair.backupResources()
-  local stamp = os.date and os.date("%Y%m%d_%H%M%S") or tostring(os.time() or 0)
-  local backupPath = remoteMapRepair.BACKUP_DIR .. "/" .. stamp
+function remoteMapRepair.backupResources(mapText)
   local lfsOk, lfs = pcall(require, "lfs")
-  if lfsOk and type(lfs) == "table" then
-    pcall(lfs.mkdir, "/data/codex")
-    pcall(lfs.mkdir, remoteMapRepair.BACKUP_DIR)
-    -- Prune older YYYYMMDD_HHMMSS backups past 4 so at most 5 remain,
-    -- matching codex_webui.c backup_resources().
-    local dirs = {}
-    local okDir, iter, state = pcall(lfs.dir, remoteMapRepair.BACKUP_DIR)
-    if okDir and iter then
-      for entry in iter, state do
-        if string.match(entry, "^%d%d%d%d%d%d%d%d_%d%d%d%d%d%d$") and entry ~= stamp then
-          dirs[#dirs + 1] = entry
-        end
-      end
-      table.sort(dirs)
-      local drop = #dirs - 4
-      for i = 1, drop do
-        keepAlive()
-        local oldDir = remoteMapRepair.BACKUP_DIR .. "/" .. dirs[i]
-        local okSub, subIter, subState = pcall(lfs.dir, oldDir)
-        if okSub and subIter then
-          for name in subIter, subState do
-            if name ~= "." and name ~= ".." then
-              os.remove(oldDir .. "/" .. name)
-            end
-          end
-        end
-        pcall(lfs.rmdir, oldDir)
-      end
+  if not lfsOk then return nil end
+  lfs.mkdir(remoteMapRepair.BACKUP_DIR)
+  local stamp, backupPath
+  local now = os.time()
+  -- A C writer may have just made a backup in this same second. Keep both.
+  for offset = 0, 5 do
+    stamp = os.date("%Y%m%d_%H%M%S", now + offset)
+    local path = remoteMapRepair.BACKUP_DIR .. "/" .. stamp
+    if lfs.mkdir(path) then
+      backupPath = path
+      break
     end
-    pcall(lfs.mkdir, backupPath)
   end
-  local copied = 0
-  for _, fileName in ipairs(remoteMapRepair.BACKUP_FILES) do
+  if not backupPath then return nil end
+  local copied = {}
+  for _, name in ipairs(remoteMapRepair.BACKUP_FILES) do
     keepAlive()
-    local data = readFile(remoteMapRepair.RESOURCE_DIR .. fileName)
+    local data = name == "MapList.json" and mapText or readFile(remoteMapRepair.RESOURCE_DIR .. name)
     if data ~= nil then
-      local out = io.open(backupPath .. "/" .. fileName, "wb")
+      local path = backupPath .. "/" .. name
+      local out = io.open(path, "wb")
+      local written, closed
       if out then
-        out:write(data)
-        out:close()
-        copied = copied + 1
+        copied[#copied + 1] = path
+        written = out:write(data)
+        closed = out:close()
+      end
+      if not written or not closed then
+        for _, file in ipairs(copied) do os.remove(file) end
+        lfs.rmdir(backupPath)
+        return nil
       end
     end
   end
-  keepAlive()
-  return copied > 0 and backupPath or nil
+  -- Match the C writer's retention, after the new backup is complete.
+  local dirs = {}
+  local okDir, iter, state = pcall(lfs.dir, remoteMapRepair.BACKUP_DIR)
+  if okDir and iter then
+    for entry in iter, state do
+      if string.match(entry, "^%d%d%d%d%d%d%d%d_%d%d%d%d%d%d$") and entry ~= stamp then
+        dirs[#dirs + 1] = entry
+      end
+    end
+  end
+  table.sort(dirs)
+  for i = 1, #dirs - 4 do
+    keepAlive()
+    local oldDir = remoteMapRepair.BACKUP_DIR .. "/" .. dirs[i]
+    local okSub, subIter, subState = pcall(lfs.dir, oldDir)
+    if okSub and subIter then
+      for name in subIter, subState do
+        if name ~= "." and name ~= ".." then os.remove(oldDir .. "/" .. name) end
+      end
+    end
+    pcall(lfs.rmdir, oldDir)
+  end
+  return backupPath
 end
 
 function remoteMapRepair.appendInitLog(message)
@@ -4399,13 +4502,14 @@ function remoteMapRepair.appendInitLog(message)
   end)
 end
 
-function remoteMapRepair.run(request)
+function remoteMapRepair.run(request, options)
+  options = options or {}
   if not blockerActive() then
     return {
       ok = false,
       localOnly = true,
       deferred = true,
-      error = "remote activity map repair refused to run because the cloud blocker is not active"
+      error = "remote map repair refused to run because the cloud blocker is not active"
     }
   end
   if resources.isAnySyncInProgress() then
@@ -4413,7 +4517,7 @@ function remoteMapRepair.run(request)
       ok = false,
       localOnly = true,
       deferred = true,
-      error = "a Harmony sync is in progress; deferring remote activity map repair"
+      error = "a Harmony sync is in progress; deferring remote map repair"
     }
   end
   local pairedRemotes, rfErr
@@ -4430,56 +4534,52 @@ function remoteMapRepair.run(request)
       }
     end
   end
-  if #pairedRemotes == 0 then
+  local screenPaired = false
+  for _, remote in ipairs(pairedRemotes) do
+    if remote == remoteMapRepair.TOUCH_EQUAD then screenPaired = true end
+  end
+  if #pairedRemotes == 0 or (options.deviceOnly and not screenPaired) then
     return {ok = true, localOnly = true, repaired = 0, created = {}, noOp = true}
   end
 
+  local mapPath = remoteMapRepair.RESOURCE_DIR .. "MapList.json"
+  local mapText, deviceText = readFile(mapPath), readFile(DEVICE_LIST_FILE)
   local oldActivities, actErr = resourceSnapshot("ActivityList")
   if not oldActivities then
     return {ok = false, localOnly = true, error = actErr}
   end
   local oldMaps, mapErr = resourceSnapshot("MapList")
-  if not oldMaps then
-    return {ok = false, localOnly = true, error = mapErr}
+  if not oldMaps or type(oldMaps.resource.ButtonMaps) ~= "table" then
+    return {ok = false, localOnly = true, error = mapErr or "invalid MapList"}
   end
-  local missing, mapsById = remoteMapRepair.findMissing(
-    oldActivities.resource, oldMaps.resource, pairedRemotes
+  local oldDevices, devErr = resourceSnapshot("DeviceList")
+  if not oldDevices or type(oldDevices.resource.DevicesWithFeatures) ~= "table" then
+    return {ok = false, localOnly = true, error = devErr or "invalid DeviceList"}
+  end
+
+  local planned, mapsById = remoteMapRepair.planMaps(
+    oldActivities.resource, oldMaps.resource, oldDevices.resource, pairedRemotes, options
   )
-  if #missing == 0 then
+  local nextMapList, created, changedMaps, replaced, buildErr
+  if #planned > 0 then
+    local oldFunctions = resourceSnapshot("FunctionList")
+    nextMapList, created, changedMaps, replaced, buildErr = remoteMapRepair.buildRepairedMapList(
+      oldActivities.resource, oldMaps.resource, oldFunctions and oldFunctions.resource,
+      oldDevices.resource, planned, mapsById
+    )
+    if not nextMapList then
+      return {ok = false, localOnly = true, error = buildErr}
+    end
+  end
+  if not changedMaps or #changedMaps == 0 then
     return {
-      ok = true,
-      localOnly = true,
-      repaired = 0,
-      created = {},
-      noOp = true,
-      checkedRemotes = pairedRemotes
+      ok = true, localOnly = true, repaired = 0, created = {}, noOp = true,
+      checkedRemotes = pairedRemotes, screenPaired = screenPaired
     }
   end
 
-  local oldFunctions = resourceSnapshot("FunctionList")
-  local oldDevices, devErr = resourceSnapshot("DeviceList")
-  if not oldDevices then
-    return {ok = false, localOnly = true, error = devErr}
-  end
-
-  local nextMapList, created, createdMaps, buildErr = remoteMapRepair.buildRepairedMapList(
-    oldActivities.resource,
-    oldMaps.resource,
-    oldFunctions and oldFunctions.resource or nil,
-    oldDevices.resource,
-    pairedRemotes,
-    missing,
-    mapsById
-  )
-  if not nextMapList then
-    return {ok = false, localOnly = true, error = buildErr}
-  end
-
-  local valid, validationError = remoteMapRepair.validateCreatedMaps(
-    createdMaps,
-    oldActivities.resource,
-    oldDevices.resource,
-    oldMaps.resource
+  local valid, validationError = remoteMapRepair.validateChangedMaps(
+    changedMaps, oldActivities.resource, oldDevices.resource, oldMaps.resource, replaced
   )
   keepAlive()
   if not valid then
@@ -4506,12 +4606,23 @@ function remoteMapRepair.run(request)
     }
   end
 
-  local backupDir = remoteMapRepair.backupResources()
+  local function stillCurrent()
+    return not resources.isAnySyncInProgress() and blockerActive() and
+      readFile(mapPath) == mapText and readFile(DEVICE_LIST_FILE) == deviceText
+  end
+  local backupDir = mapText and stillCurrent() and remoteMapRepair.backupResources(mapText)
+  if not backupDir then
+    return {
+      ok = false, localOnly = true, deferred = not stillCurrent(),
+      error = "could not back up current resources before repairing remote maps"
+    }
+  end
   local mapEtag = localEtag()
   local mapHetag = localHetag()
-  local saved, saveErr = saveResource("MapList", nextMapList, mapEtag, mapHetag)
+  local saved, saveErr, stale = saveResource("MapList", nextMapList, mapEtag, mapHetag, nil, stillCurrent)
   if not saved then
-    local restored = saveResource("MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag)
+    if stale then return {ok = false, localOnly = true, deferred = true, error = saveErr} end
+    local restored = saveResource("MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag, mapText)
     return {
       ok = false,
       localOnly = true,
@@ -4523,23 +4634,23 @@ function remoteMapRepair.run(request)
   local reloadArg = needFullEngineLoad and "all" or {"MapList"}
   local sent, reloaded = pcall(system.sendMessage, "config_new", reloadArg)
   if not sent or reloaded ~= true then
-    local restored = saveResource("MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag)
+    local restored = saveResource("MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag, mapText)
     pcall(system.sendMessage, "config_new", {"MapList"})
     return {
       ok = false,
       localOnly = true,
       rolledBack = restored and true or false,
-      error = "Harmony engine rejected the remote activity map reload"
+      error = "Harmony engine rejected the remote map reload"
     }
   end
   if reloadArg == "all" then
     needFullEngineLoad = false
   end
 
-  local engineReady = publishLocalRevision()
-  local summary = "codexactivity: repaired missing remote activity maps (" ..
-    table.concat(created, ", ") .. ")" ..
-    (backupDir and (" [backup: " .. backupDir .. "]") or "")
+  local engineReady = not options.refreshDevices and publishLocalRevision()
+  local summary = "codexactivity: saved " .. #changedMaps .. " remote maps (" ..
+    #created .. " created) [backup: " .. backupDir .. "]"
+  if #created > 0 then summary = summary .. ": " .. table.concat(created, ", ") end
   log.notice(summary)
   remoteMapRepair.appendInitLog(summary)
   return {
@@ -4548,6 +4659,7 @@ function remoteMapRepair.run(request)
     repaired = #created,
     created = created,
     checkedRemotes = pairedRemotes,
+    screenPaired = screenPaired,
     backupDir = backupDir,
     reloaded = true,
     activityEngineReady = engineReady,
@@ -4580,7 +4692,7 @@ function remoteMapRepair.checkAuto()
     remoteMapRepair.cooldownTicks = remoteMapRepair.RETRY_COOLDOWN_TICKS
     if remoteMapRepair.retryCount >= remoteMapRepair.MAX_BOOT_RETRIES then
       log.warning(
-        "codexactivity: deferred remote activity map repair exhausted retries:",
+        "codexactivity: deferred remote map repair exhausted retries:",
         tostring(res.error or "unknown")
       )
       remoteMapRepair.bootChecked = true
@@ -4599,10 +4711,60 @@ function remoteMapRepair.checkAuto()
   remoteMapRepair.cooldownTicks = 0
   if not (res and res.ok) then
     log.warning(
-      "codexactivity: automatic remote activity map repair failed:",
+      "codexactivity: automatic remote map repair failed:",
       tostring(res and res.error or "unknown")
     )
   end
+end
+
+-- Both the pairing endpoint and a remote pulling its MapList can signal a
+-- pairing. IR writes reach the same builder via the resource reload flag.
+-- Keep these live checks separate from the boot/install activity repair.
+function remoteMapRepair.checkDeviceMaps(refreshDevices)
+  if readFile(PAIRED_DEVICE_MAP_FLAG) ~= nil then
+    os.remove(PAIRED_DEVICE_MAP_FLAG)
+    remoteMapRepair.deviceCheckPending = true
+  end
+  if refreshDevices then
+    remoteMapRepair.deviceCheckPending = true
+    remoteMapRepair.deviceRefreshPending = true
+    remoteMapRepair.deviceCheckAttempts = 0
+    remoteMapRepair.deviceCheckCooldown = 0
+  end
+  if not remoteMapRepair.deviceCheckPending or not blockerActive() or
+      resources.isAnySyncInProgress() or not system.isMessageRegistered("config_new") then
+    return false
+  end
+  local ticks = remoteMapRepair.deviceCheckCooldown or 0
+  if ticks > 0 then
+    remoteMapRepair.deviceCheckCooldown = ticks - 1
+    return false
+  end
+  local refresh = remoteMapRepair.deviceRefreshPending
+  local res = remoteMapRepair.run(nil, {deviceOnly = true, refreshDevices = refresh})
+  if not res.ok then
+    local attempts = (remoteMapRepair.deviceCheckAttempts or 0) + 1
+    remoteMapRepair.deviceCheckAttempts = attempts
+    if attempts < remoteMapRepair.MAX_BOOT_RETRIES then
+      remoteMapRepair.deviceCheckCooldown = remoteMapRepair.RETRY_COOLDOWN_TICKS
+      return false
+    end
+    log.warning("codexactivity: device map repair failed:", tostring(res.error))
+  end
+  remoteMapRepair.deviceCheckPending = false
+  remoteMapRepair.deviceRefreshPending = false
+  remoteMapRepair.deviceCheckAttempts = 0
+  if res.ok and refresh and res.screenPaired then
+    -- The C writer replaces DeviceList on disk without changing its index.
+    -- Publish both resource revisions together, after the map is loaded.
+    if type(resources.updateIndexInfo) == "function" then
+      local ok, err = pcall(resources.updateIndexInfo, "DeviceList", {etag = localEtag(), hetag = localHetag()})
+      if not ok then log.warning("codexactivity: could not refresh DeviceList etag:", tostring(err)) end
+    end
+    publishLocalRevision()
+    return true
+  end
+  return false
 end
 
 local function processRequest(raw)
@@ -4659,7 +4821,8 @@ end
 -- picks it up.
 local function reloadRequestedResources()
   local data = readFile(RESOURCE_RELOAD_FLAG)
-  if not data and not needFullEngineLoad then
+  local pending = remoteMapRepair.reloadPending
+  if not data and not pending and not needFullEngineLoad then
     return
   end
   if not system.isMessageRegistered("config_new") or
@@ -4668,33 +4831,50 @@ local function reloadRequestedResources()
   end
   if data then
     os.remove(RESOURCE_RELOAD_FLAG)
+    pending = (pending or "") .. "\n" .. data
+    remoteMapRepair.reloadPending = pending
   end
-  local names = {}
-  if data then
-    for name in string.gmatch(data, "[%w]+") do
+  if remoteMapRepair.reloadCooldown > 0 then
+    remoteMapRepair.reloadCooldown = remoteMapRepair.reloadCooldown - 1
+    return
+  end
+  local names, seen = {}, {}
+  local reloadAll = needFullEngineLoad
+  if pending then
+    for name in string.gmatch(pending, "[%w]+") do
       if name == "all" then
-        names = "all"
-        break
+        reloadAll = true
       end
-      if RELOADABLE_RESOURCES[name] then
+      if RELOADABLE_RESOURCES[name] and not seen[name] then
         table.insert(names, name)
+        seen[name] = true
       end
     end
   end
-  if needFullEngineLoad then
+  if reloadAll then
     names = "all"
-  elseif type(names) == "table" and #names == 0 then
+  elseif #names == 0 then
     names = {"DeviceList", "ProtocolList"}
   end
   local ok, result = pcall(system.sendMessage, "config_new", names)
   if not ok or result ~= true then
     log.warning("codexactivity: requested resource reload failed:", tostring(result))
+    -- Retry rather than consuming a device-write notification on a transient
+    -- engine failure. Compact the queue to at most one entry per resource.
+    remoteMapRepair.reloadPending = nil
+    if seen.DeviceList then
+      remoteMapRepair.reloadPending = reloadAll and "DeviceList\nall" or table.concat(names, "\n")
+      remoteMapRepair.reloadCooldown = remoteMapRepair.RETRY_COOLDOWN_TICKS
+    end
     return
   end
+  remoteMapRepair.reloadPending = nil
   if names == "all" then
     needFullEngineLoad = false
   end
-  publishLocalRevision()
+  if not seen.DeviceList or not remoteMapRepair.checkDeviceMaps(true) then
+    publishLocalRevision()
+  end
   log.notice("codexactivity: reloaded resources requested by codex_webui")
 end
 
@@ -4818,6 +4998,10 @@ local function workerLoop()
     local reloaded, reloadError = pcall(reloadRequestedResources)
     if not reloaded then
       log.error("codexactivity resource reload failed:", tostring(reloadError))
+    end
+    local checked, checkError = pcall(remoteMapRepair.checkDeviceMaps)
+    if not checked then
+      log.error("codexactivity device map check failed:", tostring(checkError))
     end
     system.sleep(100)
   end

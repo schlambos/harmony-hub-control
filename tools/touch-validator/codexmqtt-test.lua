@@ -542,6 +542,12 @@ check("disabled loop still processes reload_resources and removes flag",
     hub.broadcasts[1].payload[1] == "DeviceList" and
     hub.broadcasts[1].payload[2] == "ActivityList")
 
+local activityReload = "DeviceList\nFunctionList\nProtocolList\nRefreshDeviceMaps\n"
+hub.files["/data/codex/reload_resources"] = activityReload
+stepTask()
+check("DeviceList writes that need a device map are left for the activity writer",
+  hub.files["/data/codex/reload_resources"] == activityReload and #hub.broadcasts == 1)
+
 -- Enabled without broker.host: still disabled, zero sockets.
 resetState()
 hub.files["/data/codexmqtt/config.json"] = encodeJson({

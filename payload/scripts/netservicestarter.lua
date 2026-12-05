@@ -1139,6 +1139,14 @@ local function offlineResourceGet(cmd, verb, params)
   if params.encode then
     resource = json.encode(resource)
   end
+  -- A remote paired with the physical hub button did not pass through the
+  -- web pairing endpoint. Its first pull still asks for the screen MapList.
+  -- The activity worker checks HAL and publishes a new revision if needed.
+  if resourceName == "MapList" and (not params.etag or params.etag == "" or params.etag == json.null) and
+      string.find(uri, "excludeFunctionMaps", 1, true) and io and io.open then
+    local flag = io.open("/var/volatile/codex-repair-paired-device-maps", "a")
+    if flag then flag:close() end
+  end
   log.notice("codex offline guard served local resource", resourceName)
   return connectUtils.createResponse(cmd, "200", "OK", {
     code = "200",

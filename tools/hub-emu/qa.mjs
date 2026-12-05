@@ -929,6 +929,52 @@ check(
       commands.every((c) => stored.some((s) => s.Name === c.Name && s.KeyCode === c.KeyCode && s.ProtocolId === 674)),
     imported.text.slice(0, 300),
   );
+
+  // The real Lua writer is tested separately. Install the map it would make
+  // so the real MIPS delete handler can prove it removes only its own map.
+  const beforeDelete = (await req(API, "/api/activity-config")).json;
+  const deviceId = Number(lab.json?.deviceId);
+  const identifier = `16417Device${deviceId}`;
+  const automatic = {
+    __type: "DeviceButtonMap", ButtonMapIdentifier: identifier,
+    "ButtonMapId-": 52999999, "DeviceId-": deviceId, MelodiousAutoDeviceMap: true,
+    Buttons: [], Sequences: null,
+  };
+  const activityId = beforeDelete.activityList.Activities[0]["Id-"];
+  const other = {
+    __type: "ActivityButtonMap", ButtonMapIdentifier: `16423Activity${activityId}`,
+    "ButtonMapId-": 52999998, "ActivityId-": activityId,
+    Buttons: [{
+      __type: "HardRemoteButton", ButtonId: 1878899999, ButtonKey: "VolumeUp", ButtonState: 1,
+      FunctionGroupType: 0, ButtonAction: { __type: "ButtonCommandAction", "DeviceId-": deviceId, CommandName: stored[0].Name },
+    }], Sequences: [],
+  };
+  async function saveMaps(config, maps) {
+    return req(API, "/api/activity-save", jsonBody({
+      baseRevision: config.revision, activityList: config.activityList,
+      functionList: config.functionList, mapList: { ...config.mapList, ButtonMaps: maps },
+    }));
+  }
+  const originalMaps = beforeDelete.mapList.ButtonMaps;
+  const installed = await saveMaps(beforeDelete, [...originalMaps, automatic, other]);
+  const refused = await req(API, "/ir/delete-device", form({ deviceId }));
+  const stillThere = (await req(API, "/api/activity-config")).json;
+  check(
+    "a device referenced by an activity cannot be deleted even with an automatic device map",
+    installed.json?.saved === true && refused.status === 409 &&
+      stillThere?.mapList?.ButtonMaps.some((map) => map.ButtonMapIdentifier === identifier),
+    refused.text.slice(0, 200),
+  );
+  const unbound = await saveMaps(stillThere, [...originalMaps, automatic]);
+  const deleted = await req(API, "/ir/delete-device", form({ deviceId }));
+  const afterDelete = (await req(API, "/api/activity-config")).json;
+  check(
+    "deleting an unused IR device also deletes its automatic map and keeps the other maps",
+    unbound.json?.saved === true && deleted.status === 200 &&
+      !afterDelete?.deviceList?.DevicesWithFeatures.some((entry) => entry.Device["Id-"] === deviceId) &&
+      JSON.stringify(afterDelete?.mapList?.ButtonMaps) === JSON.stringify(originalMaps),
+    deleted.text.slice(0, 200),
+  );
 }
 
 const finalReset = await req(CTRL, "/reset", { method: "POST" });
