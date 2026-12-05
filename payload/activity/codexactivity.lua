@@ -1180,8 +1180,11 @@ local function deviceSettingsFrom(entry, settings)
   -- left alone when absent.
   if settings.irOutput ~= nil and settings.irOutput ~= json.null then
     local device = type(entry) == "table" and entry.Device or nil
-    -- A missing Transport means IR, as the editors read it.
-    if type(device) ~= "table" or (device.Transport ~= nil and device.Transport ~= json.null and device.Transport ~= 1) then
+    -- Transport is a bitmask (1 IR, 32 Bluetooth, 64 IP): any device with the
+    -- IR bit has an output, a Sony TV's 65 too. Missing means IR, as the
+    -- editors read it.
+    if type(device) ~= "table" or (device.Transport ~= nil and device.Transport ~= json.null and
+        not (type(device.Transport) == "number" and device.Transport >= 1 and device.Transport % 2 == 1)) then
       return nil, "irOutput applies only to IR devices"
     end
     if not IR_OUTPUTS[settings.irOutput] then
@@ -4891,7 +4894,17 @@ local EMPTY_BASE_RESOURCES = {
   {name = "FunctionList", key = "FunctionMaps", text = '{"FunctionMaps":[]}'},
   {name = "MapList", key = "ButtonMaps", text = '{"ButtonMaps":[]}'}
 }
-local blankHubChecked = false
+-- The blank-hub check's state and the import-readiness report's (see
+-- configReady below) share this one table: the chunk is at Lua's 200-local
+-- limit, so a new top-level local has to make room.
+local configReady = {
+  file = "/var/volatile/codex-config-ready.json",
+  refreshPasses = 20, -- rewritten about every 2 s at one pass per 100 ms
+  written = nil,
+  passes = 0,
+  blankHubChecked = false, -- the blank-hub check has started this boot
+  seedFailed = false, -- the blank-hub check ran and could not finish
+}
 
 -- "absent": no file and no index entry. "empty": the list with nothing in
 -- it. "kept": anything else, which marks a hub that has been set up.
@@ -4917,13 +4930,13 @@ end
 -- a resource that exists is never rewritten. Only in local mode, like every
 -- other write here; it waits out a stock sync and runs once per boot.
 local function seedBlankHub()
-  if blankHubChecked then
+  if configReady.blankHubChecked then
     return
   end
   if not blockerActive() or resources.isAnySyncInProgress() then
     return
   end
-  blankHubChecked = true
+  configReady.blankHubChecked = true
   local absent = {}
   for _, entry in ipairs(EMPTY_BASE_RESOURCES) do
     local state = baseResourceState(entry)
@@ -4948,7 +4961,7 @@ local function seedBlankHub()
     if not ok or baseResourceState(entry) ~= "empty" then
       log.warning("codexactivity: could not create an empty", entry.name,
         tostring(detail or "verification failed"))
-      return
+      return "failed"
     end
     table.insert(names, entry.name)
   end
@@ -4962,6 +4975,71 @@ local function seedBlankHub()
   log.notice("codexactivity: blank hub; created empty", table.concat(names, ", "))
 end
 
+-- Whether codex_webui may write resource files directly (its /import route).
+-- A file it writes before this hub's blank-hub check has run has no index
+-- entry, so the check takes the hub for one that was set up, never creates
+-- the entries, and harmonyengine boots without an account: every command then
+-- fails with "Account config data is not available". So imports wait until
+-- the engine listens, no stock sync owns the resources, the blank-hub check
+-- has run (in local mode, the only mode it runs in) and no reload is pending.
+-- The answer goes to a RAM file with this boot's uptime as a heartbeat; a
+-- missing or stale file reads as not ready, so a stopped worker blocks
+-- imports instead of letting them land unloaded. localMode says whether the
+-- check applies at all: a bundle that turns cloud blocking on waits for it
+-- (codex_webui.c: handle_import_bundle).
+function configReady.state()
+  if not system.isMessageRegistered("config_new") then
+    return false, "engine-starting"
+  end
+  if resources.isAnySyncInProgress() then
+    return false, "resource-sync"
+  end
+  if configReady.seedFailed then
+    return false, "store-setup-failed"
+  end
+  if blockerActive() and not configReady.blankHubChecked then
+    return false, "blank-hub-check"
+  end
+  if needFullEngineLoad or readFile(RESOURCE_RELOAD_FLAG) then
+    return false, "reload-pending"
+  end
+  return true, "ready"
+end
+
+-- Replaced with a rename alone, never removed first: codex_webui reads a
+-- missing file as a stopped plugin.
+function configReady.publish()
+  local ready, reason = configReady.state()
+  local localMode = blockerActive()
+  local state = (ready and "1:" or "0:") .. reason .. (localMode and ":local" or ":cloud")
+  configReady.passes = configReady.passes + 1
+  if state == configReady.written and configReady.passes < configReady.refreshPasses then
+    return
+  end
+  configReady.passes = 0
+  local uptime = (readFile("/proc/uptime") or ""):match("^(%d+)")
+  local encoded = json.encode({
+    ready = ready, reason = reason, localMode = localMode, uptime = tonumber(uptime) or 0
+  })
+  local temporary = configReady.file .. ".new"
+  local f = io.open(temporary, "wb")
+  if not f then
+    return
+  end
+  local wrote = f:write(encoded, "\n")
+  f:close()
+  if wrote and os.rename(temporary, configReady.file) then
+    configReady.written = state
+  else
+    os.remove(temporary)
+  end
+end
+
+function configReady.clear()
+  os.remove(configReady.file)
+  configReady.written = nil
+end
+
 local function workerLoop()
   os.remove(REQUEST_FILE)
   os.remove(RESPONSE_FILE)
@@ -4969,6 +5047,23 @@ local function workerLoop()
     local seeded, seedError = pcall(seedBlankHub)
     if not seeded then
       log.error("codexactivity blank hub setup failed:", tostring(seedError))
+    end
+    -- Once the check has started it never runs again this boot, so a failure
+    -- keeps imports refused instead of reporting a half-made store as ready.
+    if seedError == "failed" or (not seeded and configReady.blankHubChecked) then
+      configReady.seedFailed = true
+    end
+    local published, publishError = pcall(configReady.publish)
+    if not published then
+      log.error("codexactivity readiness report failed:", tostring(publishError))
+    end
+    -- Assigning or clearing a home-control button rewrites MapList. The next
+    -- pass cleans the leftover AutomationConfig binding for that button
+    -- (checkAuto keys off the new config revision), so the save's new
+    -- assignment wins and a clear cannot resurrect an old binding.
+    local cleaned, cleanError = pcall(remoteMapRepair.homeControlAutomation.checkAuto)
+    if not cleaned then
+      log.error("codexactivity home-control AutomationConfig repair failed:", tostring(cleanError))
     end
     local repaired, repairError = pcall(remoteMapRepair.checkAuto)
     if not repaired then
@@ -5005,6 +5100,8 @@ local function workerLoop()
     end
     system.sleep(100)
   end
+  -- A stopped worker answers no reloads: imports must not read it as ready.
+  configReady.clear()
   workerTask = nil
 end
 
@@ -5076,9 +5173,12 @@ end
 
 -- After every MapList load the engine's reader removes Ha1-Ha4 from the
 -- Companion's root map and rebuilds them from AutomationConfig only. Put
--- back the MapList's own keys it removed; a key AutomationConfig binds (a
--- Logitech home-control device) keeps that binding. The account it gets
--- is remembered for the key hook below.
+-- back the MapList's own keys it removed. When a key has a Melodious
+-- assignment in MapList, that wins over an AutomationConfig rebuild for the
+-- same key (leftover Logitech/Hue bindings, #301): the press must do what
+-- the user set. A key with no MapList assignment keeps its AutomationConfig
+-- binding, which keeps working. The account it gets is remembered for the
+-- key hook below.
 local function keepRootHomeKeys(original)
   return function(jsonData, account)
     if type(account) == "table" then
@@ -5098,7 +5198,13 @@ local function keepRootHomeKeys(original)
     if after then
       local restored = {}
       for _, key in ipairs(HOME_KEYS) do
-        if kept[key] and after[key] == nil then
+        -- `before` was captured pre-wipe, so `kept[key]` is the MapList
+        -- button (nil unless MapList has that key, because on a first load
+        -- the map came from MapList and on later loads from the previous
+        -- pass, which only holds restored or automation buttons). When the
+        -- pass rebuilt the key from AutomationConfig, replace that binding
+        -- with the user's assignment.
+        if kept[key] and after[key] ~= kept[key] then
           after[key] = kept[key]
           restored[#restored + 1] = key
         end
@@ -5305,12 +5411,456 @@ local function installHomeControlHooks()
   end
 end
 
+-- Leftover Logitech/Hue bindings (#301). The engine's AutomationConfig pass
+-- rebuilds Ha1-Ha4 from AutomationConfig.json's "maps" section alone, so an
+-- old Hue entry there silently overrides the assignment in MapList (the press
+-- goes to the Hue gateway and never reaches Melodious). The hook above makes
+-- the assignment win at runtime; this repair makes it durable by deleting the
+-- conflicting AutomationConfig entries: backup first, only that button's
+-- entries, then a targeted engine reload. A key with only an AutomationConfig
+-- binding is never touched, so those keep working as they are.
+remoteMapRepair.homeControlAutomation = {
+  RESOURCE_DIR = "/data/resources/",
+  MAP_LIST_FILE = "MapList.json",
+  AUTOMATION_FILE = "AutomationConfig.json",
+  MAX_BOOT_RETRIES = 30,
+  RETRY_COOLDOWN_TICKS = 20,
+  bootChecked = false,
+  flagExhausted = false,
+  retryCount = 0,
+  cooldownTicks = 0,
+  -- The "maps" keys and the home-control key they bind
+  -- (tasks/automation/core/hacodes.lua haKeys).
+  KEY_MAP = {
+    HOME_CONTROL_0 = "Ha1",
+    HOME_CONTROL_1 = "Ha2",
+    HOME_CONTROL_2 = "Ha3",
+    HOME_CONTROL_3 = "Ha4",
+  },
+  OWNED_TYPES = {
+    ButtonCommandAction = true,
+    ButtonActivityAction = true,
+    ButtonSequenceAction = true,
+  },
+}
+
+function remoteMapRepair.homeControlAutomation.cloneJson(value, seen)
+  if type(value) ~= "table" then
+    return value
+  end
+  seen = seen or {}
+  if seen[value] then
+    return seen[value]
+  end
+  local copy = {}
+  seen[value] = copy
+  setmetatable(copy, getmetatable(value))
+  for key, item in pairs(value) do
+    copy[key] = remoteMapRepair.homeControlAutomation.cloneJson(item, seen)
+  end
+  return copy
+end
+
+function remoteMapRepair.homeControlAutomation.actionType(action)
+  if type(action) == "table" and type(action.__type) == "string" then
+    for owned in pairs(remoteMapRepair.homeControlAutomation.OWNED_TYPES) do
+      if string.find(action.__type, owned, 1, true) then
+        return owned
+      end
+    end
+  end
+  return ""
+end
+
+function remoteMapRepair.homeControlAutomation.nothingSequence(sequence)
+  if type(sequence) ~= "table" or sequence.Name ~= "Nothing" then
+    return false
+  end
+  local steps = sequence.Actions
+  if type(steps) ~= "table" or #steps ~= 1 then
+    return false
+  end
+  local step = steps[1]
+  return type(step) == "table" and type(step.__type) == "string" and
+    string.find(step.__type, "ButtonDelayAction", 1, true) ~= nil and
+    step.Duration == 0 and step.Order == 1
+end
+
+-- The Ha keys with a Melodious assignment in 16422Root, in the web editor's
+-- terms (tools/webui-sim home-buttons-model readEntry): the press is a
+-- Melodious-owned action and the long press is absent or owned. A
+-- ButtonHomeControlAction (legacy Logitech, "set up elsewhere") or any other
+-- unowned action means no Melodious assignment, so nothing is repaired for
+-- that key.
+function remoteMapRepair.homeControlAutomation.melodiousKeys(mapList)
+  local assigned = {}
+  if type(mapList) ~= "table" or type(mapList.ButtonMaps) ~= "table" then
+    return assigned
+  end
+  for _, map in ipairs(mapList.ButtonMaps) do
+    if type(map) == "table" and map.ButtonMapIdentifier == HOME_ROOT_MAP and
+        type(map.Buttons) == "table" then
+      local sequences = type(map.Sequences) == "table" and map.Sequences or {}
+      for _, button in ipairs(map.Buttons) do
+        if type(button) == "table" and button.__type == "HardRemoteButton" then
+          local key = button.ButtonKey
+          local home = false
+          for _, homeKey in ipairs(HOME_KEYS) do
+            if key == homeKey then home = true break end
+          end
+          if home and assigned[key] == nil then
+            local press, long = button.ButtonAction, button.ButtonLongPressAction
+            local pressOwned = press ~= nil and remoteMapRepair.homeControlAutomation.actionType(press) ~= ""
+            local longOwned = long == nil or long == json.null or remoteMapRepair.homeControlAutomation.actionType(long) ~= ""
+            if pressOwned and longOwned then
+              local nothing = false
+              if remoteMapRepair.homeControlAutomation.actionType(press) == "ButtonSequenceAction" and
+                  press.SequenceId ~= nil and press.SequenceId ~= json.null then
+                for _, sequence in ipairs(sequences) do
+                  if type(sequence) == "table" and
+                      tostring(sequence.SequenceId) == tostring(press.SequenceId) and
+                      remoteMapRepair.homeControlAutomation.nothingSequence(sequence) then
+                    nothing = true
+                    break
+                  end
+                end
+              end
+              if not nothing then
+                assigned[key] = true
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return assigned
+end
+
+-- The conflicting AutomationConfig "maps" entries: for each home-control key
+-- Melodious assigns, every gateway entry binding that same key, as a list of
+-- {gatewayId, bmapKey, key}. AutomationConfig maps are shaped like the stock
+-- reader reads them (userconfigreader.lua getAutomationConfiguration):
+-- maps = { [gatewayId] = { buttons = { [HOME_CONTROL_n] = { press = {...} } } } }.
+function remoteMapRepair.homeControlAutomation.conflicts(automationConfig, assigned)
+  local conflicts = {}
+  if type(automationConfig) ~= "table" or type(automationConfig.maps) ~= "table" then
+    return conflicts
+  end
+  for gatewayId, gateway in pairs(automationConfig.maps) do
+    local buttons = type(gateway) == "table" and gateway.buttons or nil
+    if type(buttons) == "table" then
+      for bmapKey in pairs(buttons) do
+        local key = remoteMapRepair.homeControlAutomation.KEY_MAP[bmapKey]
+        if key and assigned[key] then
+          conflicts[#conflicts + 1] = {gatewayId = gatewayId, bmapKey = bmapKey, key = key}
+        end
+        keepAlive()
+      end
+    end
+  end
+  return conflicts
+end
+
+function remoteMapRepair.homeControlAutomation.run()
+  if not blockerActive() then
+    return {ok = false, localOnly = true, deferred = true,
+      error = "home-control AutomationConfig repair refused to run because the cloud blocker is not active"}
+  end
+  if resources.isAnySyncInProgress() then
+    return {ok = false, localOnly = true, deferred = true,
+      error = "a Harmony sync is in progress; deferring home-control AutomationConfig repair"}
+  end
+  local mapPath = remoteMapRepair.homeControlAutomation.RESOURCE_DIR .. remoteMapRepair.homeControlAutomation.MAP_LIST_FILE
+  local acPath = remoteMapRepair.homeControlAutomation.RESOURCE_DIR .. remoteMapRepair.homeControlAutomation.AUTOMATION_FILE
+  local mapText, acText = readFile(mapPath), readFile(acPath)
+  local oldMaps, mapErr = resourceSnapshot("MapList")
+  if not oldMaps then return {ok = false, localOnly = true, error = mapErr} end
+  local oldConfig, configErr = resourceSnapshot("AutomationConfig")
+  if not oldConfig then
+    -- A hub without AutomationConfig cannot hold a leftover binding, so there
+    -- is nothing to conflict with (a blank hub seeds one later). Stay silent
+    -- rather than warn on every boot.
+    if readFile(acPath) == nil then
+      return {ok = true, localOnly = true, removed = {}, noOp = true}
+    end
+    return {ok = false, localOnly = true, error = configErr}
+  end
+  local assigned = remoteMapRepair.homeControlAutomation.melodiousKeys(oldMaps.resource)
+  local conflicts = remoteMapRepair.homeControlAutomation.conflicts(oldConfig.resource, assigned)
+  if #conflicts == 0 then
+    return {ok = true, localOnly = true, removed = {}, noOp = true}
+  end
+  if not system.isMessageRegistered("config_new") then
+    return {ok = false, localOnly = true, deferred = true,
+      error = "Harmony activity engine reload handler is unavailable"}
+  end
+  local function stillCurrent()
+    return not resources.isAnySyncInProgress() and blockerActive() and
+      readFile(mapPath) == mapText and readFile(acPath) == acText
+  end
+  local backupDir = mapText and stillCurrent() and
+    remoteMapRepair.backupResources(mapText)
+  if not backupDir then
+    return {ok = false, localOnly = true, deferred = not stillCurrent(),
+      error = "could not back up current resources before clearing leftover home-control bindings"}
+  end
+  local nextConfig = remoteMapRepair.homeControlAutomation.cloneJson(oldConfig.resource)
+  local removed = {}
+  for _, conflict in ipairs(conflicts) do
+    local gateway = nextConfig.maps and nextConfig.maps[conflict.gatewayId] or nil
+    local buttons = gateway and gateway.buttons or nil
+    if type(buttons) == "table" and buttons[conflict.bmapKey] ~= nil then
+      buttons[conflict.bmapKey] = nil
+      removed[#removed + 1] = conflict.key
+    end
+    keepAlive()
+  end
+  local conflictsRemoved = {}
+  local seenConflict = {}
+  for _, key in ipairs(removed) do
+    if not seenConflict[key] then
+      seenConflict[key] = true
+      conflictsRemoved[#conflictsRemoved + 1] = key
+    end
+  end
+  local configEtag, configHetag = localEtag(), localHetag()
+  local saved, saveErr, stale = saveResource(
+    "AutomationConfig", nextConfig, configEtag, configHetag, nil, stillCurrent)
+  if not saved then
+    if stale then return {ok = false, localOnly = true, deferred = true, error = saveErr} end
+    local restored = saveResource("AutomationConfig", oldConfig.resource,
+      oldConfig.etag, oldConfig.hetag, acText)
+    return {ok = false, localOnly = true, rolledBack = restored and true or false, error = saveErr}
+  end
+  local sent, reloaded = pcall(system.sendMessage, "config_new", {"AutomationConfig"})
+  if not sent or reloaded ~= true then
+    local restored = saveResource("AutomationConfig", oldConfig.resource,
+      oldConfig.etag, oldConfig.hetag, acText)
+    pcall(system.sendMessage, "config_new", {"AutomationConfig"})
+    return {ok = false, localOnly = true, rolledBack = restored and true or false,
+      error = "Harmony engine rejected the AutomationConfig reload"}
+  end
+  local summary = "codexactivity: removed leftover AutomationConfig home-control binding(s) " ..
+    table.concat(conflictsRemoved, ", ") .. " [backup: " .. backupDir .. "]"
+  log.notice(summary)
+  remoteMapRepair.appendInitLog(summary)
+  return {ok = true, localOnly = true, removed = conflictsRemoved, backupDir = backupDir,
+    reloaded = true, configEtag = configEtag}
+end
+
+function remoteMapRepair.homeControlAutomation.checkAuto()
+  local flagPresent = readFile(remoteMapRepair.FLAG_FILE) ~= nil
+  if not flagPresent then
+    remoteMapRepair.homeControlAutomation.flagExhausted = false
+  end
+  -- Every Melodious save of home-control buttons lands as a new config
+  -- revision, so an assignment or clear is cleaned up from the very next
+  -- worker pass after its save (the runtime hook already resolves presses
+  -- between the save and this cleanup).
+  local version = digest.configVersion
+  local harness = remoteMapRepair.homeControlAutomation
+  local needRun = (not harness.bootChecked) or
+    (flagPresent and not harness.flagExhausted) or
+    (harness.lastConfigVersion ~= version)
+  if not needRun then
+    return
+  end
+  if harness.cooldownTicks > 0 then
+    harness.cooldownTicks = harness.cooldownTicks - 1
+    return
+  end
+  if not blockerActive() or resources.isAnySyncInProgress() or
+      not system.isMessageRegistered("config_new") then
+    return
+  end
+  local res = harness.run()
+  if res and res.deferred then
+    harness.retryCount = harness.retryCount + 1
+    harness.cooldownTicks = harness.RETRY_COOLDOWN_TICKS
+    if harness.retryCount >= harness.MAX_BOOT_RETRIES then
+      log.warning(
+        "codexactivity: deferred home-control AutomationConfig repair exhausted retries:",
+        tostring(res.error or "unknown")
+      )
+      harness.bootChecked = true
+      harness.lastConfigVersion = version
+      if flagPresent then
+        harness.flagExhausted = true
+      end
+    end
+    return
+  end
+  harness.bootChecked = true
+  harness.lastConfigVersion = version
+  harness.flagExhausted = false
+  harness.retryCount = 0
+  harness.cooldownTicks = 0
+  if not (res and res.ok) then
+    log.warning(
+      "codexactivity: automatic home-control AutomationConfig repair failed:",
+      tostring(res and res.error or "unknown")
+    )
+  end
+end
+
+-- Activity start steps (#294): what the engine does with an activity's
+-- EnterActions (and leave/power steps) and where a step can vanish silently.
+-- Both patches below are installed once per engine run and are no-ops when
+-- the engine modules are missing; a failure anywhere falls back to the stock
+-- behaviour.
+--
+-- fireCommandsList: stock aborts the whole list when one step returns
+-- 503/500/507, so every later step is dropped and no log names it. The wrap
+-- runs the original once per remaining step, logs each step (started,
+-- delayed, sent, failed), and returns the first 503/500/507 after all steps
+-- ran, so callers see the same outcome but no step is skipped. The params
+-- button-press path calls through untouched (stock fires one command).
+--
+-- getCommands: stock queues nothing when the step's device or command is
+-- missing (log.notice only). The wrap promotes the skip to a warning naming
+-- the step, and warns when a configured activity delay is zeroed by the
+-- dummy-activity flag (set on boot after a previous activity ended in error
+-- status, which fires the next step before the device is ready). A failed
+-- Home Assistant webhook POST itself stays visible in the engine's own
+-- ipmanager logs; stock queues the send without awaiting it.
+remoteMapRepair.activitySteps = {}
+
+function remoteMapRepair.activitySteps.stepLabel(command)
+  local kind = "command"
+  local name, deviceId
+  if type(command) == "table" then
+    if command.delay ~= nil and (command.deviceId == nil or command.deviceId == "") then
+      kind = "delay"
+    end
+    name = command.name
+    deviceId = command.deviceId
+  end
+  if type(name) ~= "string" or name == "" then
+    name = kind
+  end
+  return kind, tostring(name), tostring(deviceId or "-")
+end
+
+function remoteMapRepair.activitySteps.fireCommands(original)
+  return function(commandsList, devices, params, protocols, args)
+    if type(original) ~= "function" or type(commandsList) ~= "table" then
+      return original(commandsList, devices, params, protocols, args)
+    end
+    if params ~= nil then
+      -- Button-press path: stock fires one command and returns. Pass the
+      -- whole list through untouched, logging only the outcome.
+      local kind, name, deviceId = remoteMapRepair.activitySteps.stepLabel(commandsList[1])
+      log.notice("codexactivity: activity step started: step 1/" ..
+        tostring(#commandsList) .. " " .. kind .. " name=" .. name .. " device=" .. deviceId)
+      local result, err, errStr, failingDeviceId = original(commandsList, devices, params, protocols, args)
+      if err ~= nil and err ~= 200 and err ~= "200" then
+        log.warning("codexactivity: activity step failed: " .. kind .. " name=" .. name ..
+          " device=" .. deviceId .. " err=" .. tostring(err) .. " (" .. tostring(errStr) .. ")")
+      else
+        log.notice("codexactivity: activity step sent: " .. kind .. " name=" .. name .. " device=" .. deviceId)
+      end
+      return result, err, errStr, failingDeviceId
+    end
+    -- Activity path: run the original once per step so a 503/500/507 from
+    -- one step cannot silently drop the remaining ones.
+    local steps = {}
+    for i = 1, #commandsList do
+      steps[i] = commandsList[i]
+    end
+    local firstResult, firstErr, firstErrStr, firstDeviceId
+    local total = #steps
+    for i = 1, total do
+      local command = steps[i]
+      local kind, name, deviceId = remoteMapRepair.activitySteps.stepLabel(command)
+      log.notice("codexactivity: activity step started: step " ..
+        tostring(i) .. "/" .. tostring(total) .. " " .. kind .. " name=" .. name .. " device=" .. deviceId)
+      if kind == "delay" and type(command) == "table" and command.delay ~= nil then
+        log.notice("codexactivity: activity step sleeping " .. tostring(command.delay) .. " ms")
+      end
+      -- Re-raise like stock if the call itself errors: the caller sees what it
+      -- would have seen without Melodious, and the log above names the step.
+      local called, result, err, errStr, failingDeviceId = pcall(
+        original, {command}, devices, nil, protocols, args)
+      if not called then
+        error(result)
+      end
+      if err == 503 or err == 500 or err == 507 then
+        log.warning("codexactivity: activity step failed: step " .. tostring(i) .. "/" ..
+          tostring(total) .. " " .. kind .. " name=" .. name .. " device=" .. deviceId ..
+          " err=" .. tostring(err) .. " (" .. tostring(errStr) .. "); continuing")
+        if firstErr == nil then
+          firstResult, firstErr, firstErrStr, firstDeviceId = result, err, errStr, failingDeviceId
+        end
+      elseif err ~= nil and err ~= 200 and err ~= "200" then
+        log.warning("codexactivity: activity step failed: step " .. tostring(i) .. "/" ..
+          tostring(total) .. " " .. kind .. " name=" .. name .. " device=" .. deviceId ..
+          " err=" .. tostring(err) .. " (" .. tostring(errStr) .. ")")
+      else
+        log.notice("codexactivity: activity step sent: step " .. tostring(i) .. "/" ..
+          tostring(total) .. " " .. kind .. " name=" .. name .. " device=" .. deviceId)
+      end
+    end
+    if firstErr ~= nil then
+      return firstResult, firstErr, firstErrStr, firstDeviceId
+    end
+    return true, 200, "OK"
+  end
+end
+
+function remoteMapRepair.activitySteps.getCommands(originalGetCommands)
+  return function(self, device, list, stateDelay, helpStage)
+    local name = type(self) == "table" and self.name or nil
+    if name == "SendDelay" and type(self) == "table" and type(self.parameters) == "table" then
+      local configured = tonumber(self.parameters.DelayValue)
+      if configured ~= nil and configured > 0 then
+        local ok, dummy = pcall(function() return digest.isDummyActivitySet() end)
+        if ok and dummy == true then
+          log.warning("codexactivity: activity delay step zeroed by dummy activity: " ..
+            tostring(configured) .. " ms")
+        end
+      end
+    end
+    local before = type(list) == "table" and #list or nil
+    local result = originalGetCommands(self, device, list, stateDelay, helpStage)
+    if type(list) == "table" and before ~= nil and #list == before and name ~= nil and name ~= "SendDelay" then
+      local deviceId = type(self.parameters) == "table" and self.parameters.DeviceId or nil
+      log.warning("codexactivity: activity step skipped: " .. tostring(name) ..
+        " device=" .. tostring(deviceId) .. " (device or command not found)")
+    end
+    return result
+  end
+end
+
+function remoteMapRepair.activitySteps.install()
+  local handlerOk, handler = pcall(require, "tasks.harmonyengine.apihandler.activity")
+  if handlerOk and type(handler) == "table" and not handler.codexStepHook and
+      type(handler.fireCommandsList) == "function" then
+    handler.fireCommandsList = remoteMapRepair.activitySteps.fireCommands(handler.fireCommandsList)
+    handler.codexStepHook = true
+  end
+  local actionOk, actionClass = pcall(require, "tasks.harmonyengine.model.action")
+  if actionOk and type(actionClass) == "table" and not actionClass.codexStepHook and
+      type(actionClass.getCommands) == "function" then
+    actionClass.getCommands = remoteMapRepair.activitySteps.getCommands(actionClass.getCommands)
+    actionClass.codexStepHook = true
+  end
+  return (handlerOk and handler.codexStepHook == true) or
+    (actionOk and actionClass.codexStepHook == true)
+end
+
 local function start()
   if melodiousOff() then
     return false
   end
   stopRequested = false
   installHomeControlHooks()
+  local stepsOk, stepsInstalled = pcall(remoteMapRepair.activitySteps.install)
+  if not stepsOk then
+    log.error("codexactivity: activity step logging failed:", tostring(stepsInstalled))
+  elseif stepsInstalled then
+    log.notice("codexactivity: activity step logging installed")
+  end
   if not workerTask then
     workerTask = system.addTask("codexactivity", workerLoop)
   end
