@@ -1,0 +1,137 @@
+{
+  "ok": true,
+  "revision": "synthetic-rev-1",
+  "haStateVersion": 0,
+  "haState": {"version": 0, "stale": true, "states": []},
+  "activityList": {
+    "Activities": [
+      {
+        "Id-": 2001, "Name": "Watch TV", "Type": 1, "ActivityOrder": 1, "AccountId-": 777000777,
+        "Roles": [
+          {"__type": "DisplayActivityRole", "DeviceId-": 101, "PowerOnOrder": 1, "SelectedInput": {"Name": "HDMI 1"}},
+          {"__type": "VolumeActivityRole", "DeviceId-": 102, "PowerOnOrder": 2, "SelectedInput": null}
+        ]
+      },
+      {
+        "Id-": "2002", "Name": "Music", "Type": 4, "ActivityOrder": 2,
+        "Roles": [{"__type": "VolumeActivityRole", "DeviceId-": 102, "PowerOnOrder": 1}]
+      },
+      {"Id-": 2003, "Name": "Lights only", "Type": 5, "ActivityOrder": 3, "Roles": []},
+      {"Id-": -1, "Name": "PowerOff", "Type": 0, "Roles": []}
+    ]
+  },
+  "deviceList": {
+    "DevicesWithFeatures": [
+      {
+        "Device": {
+          "Id-": 101, "Name": "Test TV", "Manufacturer": "Example", "Model": "TV-1", "Transport": 1,
+          "DeviceTypeDisplayName": "Television", "AutoDetectedDevice": null, "BTAddress": "",
+          "Tokens": {"Parameters": [{"Key": "{secret}", "Value": "fixture-token-must-not-leak"}]}
+        },
+        "Commands": [
+          {"Name": "PowerOn", "KeyCode": "G:Example 32 Bit:(0x0000FFFF)(Repeat)():3"},
+          {"Name": "PowerOff", "KeyCode": "G:Example 32 Bit:(0x0001FFFE)(Repeat)():3"},
+          {"Name": "PowerToggle"}, {"Name": "VolumeUp"}, {"Name": "VolumeDown"}, {"Name": "Mute"},
+          {"Name": "InputHdmi1"}, {"Name": "DirectionUp"}, {"Name": "Select"}, {"Name": "Home"},
+          {"Name": "Netflix"}, {"Name": "1"}, {"Name": "2"}, {"Name": "3"}, {"Name": "4"}, {"Name": "5"}
+        ],
+        "DeviceFeatures": []
+      },
+      {
+        "Device": {"Id-": "102", "Name": "Test AVR", "Manufacturer": "Example", "Model": "AVR-2", "Transport": 1},
+        "Commands": [{"Name": "VolumeUp"}, {"Name": "VolumeDown"}, {"Name": "Mute"}, {"Name": "PowerToggle"}]
+      },
+      {
+        "Device": {"Id-": 103, "Name": "Bluetooth Box", "Transport": 32, "BTAddress": "00:11:22:33:44:55"},
+        "Commands": [{"Name": "DirectionUp"}, {"Name": "Select"}]
+      },
+      {
+        "Device": {"Id-": 104, "Name": "Hall Light", "Manufacturer": "Home Assistant", "Transport": 64,
+                   "AutoDetectedDevice": {"Id": "melodious-ha-hall"}},
+        "Commands": [{"Name": "On"}, {"Name": "Off"}, {"Name": "BrightnessUp"}, {"Name": "Brightness 40"}]
+      },
+      {
+        "Device": {"Id-": 105, "Name": "Odd Device", "Transport": 7},
+        "Commands": [{"Name": "Foo"}]
+      }
+    ]
+  },
+  "mapList": {
+    "ButtonMaps": [
+      {
+        "__type": "ActivityButtonMap", "ButtonMapIdentifier": "16417Activity2001", "ActivityId-": 2001,
+        "Sequences": [{"SequenceId": 9001, "Name": "Start streaming", "Actions": [
+          {"__type": "ButtonCommandAction", "DeviceId-": 101, "CommandName": "Home", "Order": 0},
+          {"__type": "ButtonDelayAction", "Duration": 1.5, "Order": 1}
+        ]}],
+        "Buttons": [
+          {"__type": "HardRemoteButton", "ButtonKey": "VolumeUp",
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 102, "CommandName": "VolumeUp", "EventType": 1}},
+          {"__type": "HardRemoteButton", "ButtonKey": "VolumeMute",
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 102, "CommandName": "Mute", "EventType": 1},
+           "ButtonLongPressAction": {"__type": "ButtonCommandAction", "DeviceId-": 101, "CommandName": "Mute", "EventType": 2}},
+          {"__type": "HardRemoteButton", "ButtonKey": "Menu",
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 101, "CommandName": "Home", "EventType": 1},
+           "ButtonLongPressAction": {"__type": "ButtonCommandAction", "DeviceId-": 101, "CommandName": "Netflix", "EventType": 2}},
+          {"__type": "HardRemoteButton", "ButtonKey": "DVR",
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 101, "CommandName": "Home"}},
+          {"__type": "HardRemoteButton", "ButtonKey": "ChannelUp",
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 103, "CommandName": "DirectionUp"}},
+          {"__type": "HardRemoteButton", "ButtonKey": "Red",
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 999, "CommandName": "Red"}},
+          {"__type": "HardRemoteButton", "ButtonKey": "Info",
+           "ButtonAction": {"__type": "ButtonClientAction", "Id": 5}},
+          {"__type": "HardRemoteButton", "ButtonKey": "Exit",
+           "ButtonAction": null, "ButtonLongPressAction": null, "ButtonDoublePressAction": null},
+          {"__type": "HardRemoteButton", "ButtonKey": "VolumeUp",
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 101, "CommandName": "VolumeUp"}},
+          {"__type": "SoftRemoteButton", "FunctionGroupType": 0, "TextOnRemote": "Netflix",
+           "MenuItem": {"IndexInMenu": 1},
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 101, "CommandName": "Netflix"}},
+          {"__type": "SoftRemoteButton", "FunctionGroupType": 0, "TextOnRemote": "Start streaming",
+           "MenuItem": {"IndexInMenu": 0},
+           "ButtonAction": {"__type": "ButtonSequenceAction", "SequenceId": 9001}},
+          {"__type": "SoftRemoteButton", "FunctionGroupType": 0, "TextOnRemote": "Music",
+           "MenuItem": {"IndexInMenu": 2},
+           "ButtonAction": {"__type": "ButtonActivityAction", "ActivityId-": 2002}},
+          {"__type": "SoftRemoteButton", "FunctionGroupType": 2, "TextOnRemote": "2",
+           "MenuItem": {"IndexInMenu": 1},
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 101, "CommandName": "2"}},
+          {"__type": "SoftRemoteButton", "FunctionGroupType": 2, "TextOnRemote": "1",
+           "MenuItem": {"IndexInMenu": 0},
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 101, "CommandName": "1"}},
+          {"__type": "GestureRemoteButton", "ButtonKey": "SwipeUp",
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 102, "CommandName": "VolumeUp"}}
+        ]
+      },
+      {
+        "__type": "ActivityButtonMap", "ButtonMapIdentifier": "16414Activity2001", "ActivityId-": 2001,
+        "Buttons": [
+          {"__type": "HardRemoteButton", "ButtonKey": "VolumeUp",
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 101, "CommandName": "VolumeUp"}},
+          {"__type": "HardRemoteButton", "ButtonKey": "Guide",
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 101, "CommandName": "Home"}}
+        ]
+      },
+      {
+        "__type": "ActivityButtonMap", "ButtonMapIdentifier": "16414Activity2002", "ActivityId-": 2002,
+        "Buttons": [
+          {"__type": "HardRemoteButton", "ButtonKey": "VolumeDown",
+           "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 102, "CommandName": "VolumeDown"}}
+        ]
+      },
+      {
+        "__type": "DeviceButtonMap", "ButtonMapIdentifier": "16417Device101",
+        "Buttons": [{"__type": "HardRemoteButton", "ButtonKey": "Select",
+                     "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 101, "CommandName": "Select"}}]
+      },
+      {
+        "__type": "RootButtonMap", "ButtonMapIdentifier": "16414Root",
+        "Buttons": [{"__type": "HardRemoteButton", "ButtonKey": "WatchTVActivity",
+                     "ButtonAction": {"__type": "ButtonActivityAction", "ActivityId-": 2001}}]
+      }
+    ],
+    "FunctionMaps": null
+  },
+  "functionList": {"FunctionMaps": []}
+}

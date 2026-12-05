@@ -1,0 +1,14 @@
+{
+  "name": "Melodious",
+  "short_name": "Melodious",
+  "description": "Control your Harmony hub from your browser: activities, remote and devices.",
+  "start_url": "/#remote",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0e1014",
+  "theme_color": "#0e1014",
+  "icons": [
+    { "src": "icons/apple-touch-icon.png", "sizes": "180x180", "type": "image/png" },
+    { "src": "icons/icon-64.png", "sizes": "64x64", "type": "image/png" }
+  ]
+}

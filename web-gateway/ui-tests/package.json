@@ -1,0 +1,12 @@
+{
+  "name": "melodious-web-gateway-ui-tests",
+  "private": true,
+  "description": "Browser tests and screenshots for the web gateway's UI (development only; not part of the gateway).",
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 *.test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.64.1"
+  }
+}
