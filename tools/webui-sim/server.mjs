@@ -2174,6 +2174,16 @@ function hasCommand(entry, name) {
   return deviceCommands(entry).some((c) => String(c?.Name ?? "") === name);
 }
 
+// isHaDevice() in the web app (remote-model.js): the melodious-ha- tag, or a
+// Home Assistant manufacturer on a device the other melodious writers don't own.
+function isHaDeviceEntry(entry) {
+  const autoId = String(entry?.Device?.AutoDetectedDevice?.Id ?? "");
+  if (autoId.startsWith("melodious-androidtv-") || autoId.startsWith("melodious-switch2-") ||
+      autoId.startsWith("melodious-webos-") || autoId.startsWith("melodious-bt-")) return false;
+  if (autoId.startsWith("melodious-ha-")) return true;
+  return String(entry?.Device?.Manufacturer ?? "").toLowerCase().includes("home assistant");
+}
+
 // New ids continue after the largest one in use, from the hub's floor.
 function nextId(values, floor) {
   const max = values.reduce((m, v) => Math.max(m, Number(v) || 0), 0);
@@ -2365,6 +2375,10 @@ function handleIrForm(res, pathname, body) {
       const oldName = String(params.oldName ?? "");
       const name = String(params.name ?? "");
       const entry = findDeviceEntry(deviceId);
+      if (entry && isHaDeviceEntry(entry)) {
+        sendMsgPage(res, 400, "Commands for this device come from Home Assistant. Rename them there.");
+        return;
+      }
       const list = entry ? deviceCommands(entry) : [];
       const index = list.findIndex((c) => String(c?.Name ?? "") === oldName);
       const signal = irSignal(params, "keycode");
