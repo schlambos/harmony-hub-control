@@ -8,6 +8,7 @@
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -140,6 +141,13 @@
  * before the agent ever runs, which left Bluetooth HID control down. */
 #define BT_PAIR_AGENT_LOG "/var/volatile/codex-bt-pair-agent.log"
 #define BT_HID_CONTROL_LOG "/var/volatile/codex-bt-hid-control.log"
+/* What the app path asked for and what the radio did about it (#288). In RAM
+ * for the same reason, and small enough that a fill cannot lose the lines
+ * that matter. */
+#ifndef BT_ROUTE_LOG
+#define BT_ROUTE_LOG "/var/volatile/codex-bt-route.log"
+#endif
+#define BT_ROUTE_LOG_MAX_BYTES 32768
 #define CODEX_BIN_DIR "/data/codex/bin"
 #define BT_PAIR_AGENT_BIN CODEX_BIN_DIR "/codex_bt_pair_agent"
 #ifndef CODEX_HAL_LTCP_BIN
@@ -342,6 +350,9 @@ static void ensure_bt_hid_control_runtime(void);
 static int load_bt_link_key(const char *bdaddr);
 static int bt_native_code(const char *reply);
 static int run_hal_json(const char *cmd_name, const char *params_json, int timeout, char *out, size_t outlen);
+static long long now_unix_ms(void);
+static int run_cmd_timed(const char *cmd, char *out, size_t outlen, int timeout_ms);
+static int repair_engine_bt_pairing_records(void);
 static int file_md5(const char *path, char *out, size_t outlen);
 static int multi_remote_off_pending(void);
 static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, char *out, size_t outlen);
@@ -787,6 +798,116 @@ static int run_cmd(const char *cmd, char *out, size_t outlen) {
     if (outlen) out[n] = 0;
     status = pclose(p);
     if (restore_chld) sigaction(SIGCHLD, &old_chld, NULL);
+    return status;
+}
+
+/* run_cmd with a deadline (#288). run_cmd reads the child's stdout until EOF
+   and then waits for it, so a child that never finishes holds the request
+   child forever: a wedged HCI adapter (hcitool, hciconfig), a bluetoothd that
+   stopped answering (dbus-send), or a hal that never replies (codex_hal_ltcp).
+   Every Bluetooth path call goes through run_cmd, so one stuck radio stopped
+   the hub answering anything at all.
+   This reads with poll() until timeout_ms, then kills the child's whole
+   process group and returns -2. A timeout is never a success. */
+#define RUN_CMD_TIMED_OUT (-2)
+
+/* How long one Bluetooth path command may take before it is killed (#288).
+   hcitool and hciconfig answer in milliseconds on a healthy radio. A hal call
+   is allowed the timeout its caller asked for, plus BT_HAL_SLACK_MS for the
+   child's own connect and teardown, so a hal that never answers cannot
+   outlast the bound either. */
+#define BT_CMD_TIMEOUT_MS 6000
+#define BT_HAL_SLACK_MS 5000
+#define BT_SCAN_TIMEOUT_MS 20000
+
+static int run_cmd_timed(const char *cmd, char *out, size_t outlen, int timeout_ms) {
+    struct sigaction old_chld, default_chld;
+    int restore_chld = 0;
+    int pipefd[2];
+    pid_t pid;
+    int status = 0, timed_out = 0;
+    size_t used = 0;
+    long long deadline, started;
+
+    if (outlen) out[0] = 0;
+    if (timeout_ms < 1) timeout_ms = 1;
+    if (pipe(pipefd) < 0) return -1;
+
+    memset(&default_chld, 0, sizeof(default_chld));
+    default_chld.sa_handler = SIG_DFL;
+    sigemptyset(&default_chld.sa_mask);
+    if (sigaction(SIGCHLD, NULL, &old_chld) == 0 &&
+        sigaction(SIGCHLD, &default_chld, NULL) == 0) {
+        restore_chld = 1;
+    }
+
+    started = now_unix_ms();
+    pid = fork();
+    if (pid < 0) {
+        if (restore_chld) sigaction(SIGCHLD, &old_chld, NULL);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        /* Its own process group, so the timeout takes the shell and
+           everything the shell started with it. */
+        setpgid(0, 0);
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        if (pipefd[1] > STDERR_FILENO) close(pipefd[1]);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    setpgid(pid, pid); /* both sides set it, so there is no race */
+    close(pipefd[1]);
+
+    deadline = started + timeout_ms;
+    for (;;) {
+        struct pollfd pfd;
+        long long remaining = deadline - now_unix_ms();
+        char buf[2048];
+        ssize_t got;
+        int rc;
+
+        if (remaining <= 0) {
+            timed_out = 1;
+            break;
+        }
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        rc = poll(&pfd, 1, (int)(remaining > 1000 ? 1000 : remaining));
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) continue;
+        got = read(pipefd[0], buf, sizeof(buf));
+        if (got < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            break;
+        }
+        if (got == 0) break; /* the child closed stdout */
+        if (outlen && used + 1 < outlen) {
+            size_t avail = outlen - 1 - used;
+            size_t take = (size_t)got < avail ? (size_t)got : avail;
+            memcpy(out + used, buf, take);
+            used += take;
+            out[used] = 0;
+        }
+    }
+    if (outlen) out[used] = 0;
+    close(pipefd[0]);
+
+    if (timed_out) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+    }
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (restore_chld) sigaction(SIGCHLD, &old_chld, NULL);
+    if (timed_out) return RUN_CMD_TIMED_OUT;
     return status;
 }
 
@@ -7126,6 +7247,31 @@ static void log_ir_note_event(const char *event, const char *source, const char 
     fclose(f);
 }
 
+/* One line per Bluetooth route call: what was asked for, whether a HID
+   control daemon was already running (the app path starts one; a screen
+   remote's own path does not), what hal answered, and what the link looked
+   like before and after. #288 reports a Fire TV that drops the keyboard and a
+   hub that then stops answering; these lines say which half happened. */
+static void log_bt_route(const char *event, const char *action, const char *type,
+                         const char *bdaddr, const char *detail) {
+    struct stat st;
+    FILE *f;
+    if (stat(BT_ROUTE_LOG, &st) == 0 && st.st_size > BT_ROUTE_LOG_MAX_BYTES) {
+        unlink(BT_ROUTE_LOG ".1");
+        rename(BT_ROUTE_LOG, BT_ROUTE_LOG ".1");
+    }
+    f = fopen(BT_ROUTE_LOG, "a");
+    if (!f) return;
+    fputs("{\"ts\":", f); fprintf(f, "%ld", (long)time(NULL));
+    fputs(",\"event\":", f); json_write_string(f, event ? event : "");
+    fputs(",\"action\":", f); json_write_string(f, action ? action : "");
+    fputs(",\"type\":", f); json_write_string(f, type ? type : "");
+    fputs(",\"bdaddr\":", f); json_write_string(f, bdaddr ? bdaddr : "");
+    fputs(",\"detail\":", f); json_write_string(f, detail ? detail : "");
+    fputs("}\n", f);
+    fclose(f);
+}
+
 static int find_ir_bluetooth_target(const char *device_id, char *address, size_t address_len) {
     char *raw, *id_end;
     const char *p;
@@ -8352,7 +8498,7 @@ static int engine_bt_call(const char *cmd, const char *device_id, char *reply, s
 static void bt_discoverable_off(void) {
     char out[1024];
     unlink(BT_PAIRING_SESSION);
-    run_cmd(BT_DISCOVERABLE_OFF_CMD, out, sizeof(out));
+    run_cmd_timed(BT_DISCOVERABLE_OFF_CMD, out, sizeof(out), BT_CMD_TIMEOUT_MS);
 }
 
 static int spawn_detached(const char *cmd); /* no inherited descriptors */
@@ -11607,6 +11753,10 @@ static void handle_import_bundle(int fd, const char *payload, int force) {
         goto done;
     }
     request_resource_reload_names("DeviceList\nFunctionList\nProtocolList\nActivityList\nMapList\nAutomationConfig\n");
+    /* #308: an imported config brings BTAddress but not the engine's pairing
+       record, so every remote with a screen refuses the device. Rebuild what
+       is missing now rather than at the next restart. */
+    repair_engine_bt_pairing_records();
     snprintf(msg, sizeof(msg), "Backup bundle imported. Reboot when ready if Wi-Fi settings changed.%s",
         forced ? CONFIG_READY_FORCED_NOTE : "");
 
@@ -14104,7 +14254,7 @@ static int detect_connected_bt_addr(char *out, size_t outlen, char *raw, size_t 
     if (!out || outlen < 18) return 0;
     out[0] = 0;
     reply[0] = 0;
-    run_cmd("hcitool con 2>&1", reply, sizeof(reply));
+    run_cmd_timed("hcitool con 2>&1", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
     if (raw && rawlen) {
         snprintf(raw, rawlen, "%s", reply);
     }
@@ -14131,7 +14281,7 @@ static int bt_text_has_addr(const char *text, const char *wanted) {
 static int bt_connection_active(const char *wanted, char *raw, size_t rawlen) {
     char reply[2048], detected[32];
     reply[0] = 0;
-    run_cmd("hcitool con 2>&1", reply, sizeof(reply));
+    run_cmd_timed("hcitool con 2>&1", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
     if (raw && rawlen) snprintf(raw, rawlen, "%s", reply);
     if (wanted && safe_bt_addr(wanted) && strcmp(wanted, "00:00:00:00:00:00") != 0) {
         return bt_text_has_addr(reply, wanted);
@@ -14148,7 +14298,7 @@ static int bt_connection_authenticated(const char *wanted, char *raw, size_t raw
         return 0;
     }
     reply[0] = 0;
-    run_cmd("hcitool con 2>&1", reply, sizeof(reply));
+    run_cmd_timed("hcitool con 2>&1", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
     if (raw && rawlen) snprintf(raw, rawlen, "%s", reply);
     line = reply;
     while (*line) {
@@ -14168,12 +14318,18 @@ static int bt_connection_authenticated(const char *wanted, char *raw, size_t raw
     return 0;
 }
 
+/* Five consecutive authenticated samples, 250 ms apart, count as a stable
+   link. The bound is wall clock: each sample runs hcitool, which is itself
+   bounded, so counting only the 250 ms sleeps let a slow radio stretch an
+   8 second wait into minutes (#288). */
 static int wait_for_bt_connection(const char *bdaddr, int timeout_seconds, char *raw, size_t rawlen) {
-    int elapsed_ms = 0, stable_samples = 0;
+    int stable_samples = 0;
     char sample[2048];
+    long long deadline;
     if (timeout_seconds < 1) timeout_seconds = 1;
     if (timeout_seconds > 30) timeout_seconds = 30;
-    while (elapsed_ms <= timeout_seconds * 1000) {
+    deadline = now_unix_ms() + (long long)timeout_seconds * 1000LL;
+    while (now_unix_ms() < deadline) {
         int active = bt_connection_authenticated(bdaddr, sample, sizeof(sample));
         if (raw && rawlen) snprintf(raw, rawlen, "%s", sample);
         if (active) {
@@ -14182,15 +14338,15 @@ static int wait_for_bt_connection(const char *bdaddr, int timeout_seconds, char 
         } else {
             stable_samples = 0;
         }
+        if (now_unix_ms() + 250 >= deadline) break;
         usleep(250000);
-        elapsed_ms += 250;
     }
     return 0;
 }
 
 static void ensure_bt_hid_control_runtime(void) {
     char reply[512];
-    run_cmd(
+    run_cmd_timed(
         "if [ -x " BT_PAIR_AGENT_BIN " ]; then "
         "running=0; pid=$(cat " BT_HID_CONTROL_PID " 2>/dev/null); "
         "if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then "
@@ -14204,7 +14360,7 @@ static void ensure_bt_hid_control_runtime(void) {
         "echo $! > " BT_HID_CONTROL_PID "; "
         "fi; "
         "fi",
-        reply, sizeof(reply));
+        reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
 }
 
 static int load_bt_link_key(const char *bdaddr) {
@@ -14215,7 +14371,280 @@ static int load_bt_link_key(const char *bdaddr) {
     }
     snprintf(cmd, sizeof(cmd),
         "hciconfig hci0 putkey '%s' 2>&1", bdaddr);
-    return run_cmd(cmd, reply, sizeof(reply));
+    return run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
+}
+
+/* ---- #308: the engine's stock Bluetooth pairing record ------------------
+ * A remote with a screen asks setup.content?getbtsettings before every press
+ * on a Bluetooth device and refuses ("You have to use the Harmony App to pair
+ * this device") unless the engine's own settings file carries a btAddresses
+ * entry for that device. The engine writes that entry in bluetoothPairing
+ * only when the connect answers with an address different from the one the
+ * device already had, and a device imported from a Logitech account already
+ * has one (DeviceList's BTAddress). So an imported or offline-set-up device
+ * never gets the record, even with the BlueZ link key in place and the web
+ * app driving the device fine.
+ *
+ * This rebuilds only the missing records from what the hub knows: a device
+ * with a BTAddress on a Bluetooth transport, a BlueZ link key for that
+ * address, and no entry yet. No entry is removed or changed, nothing else in
+ * the file is touched, and the file is copied aside first.
+ */
+#ifndef ENGINE_BT_SETTINGS
+#define ENGINE_BT_SETTINGS "/data/luaworks/harmonyengine/settings"
+#endif
+#ifndef BT_LINKKEYS_ROOT
+#define BT_LINKKEYS_ROOT "/var/lib/bluetooth"
+#endif
+/* Transport is a bitmask (#312). 8 is the classic Bluetooth profile (PS3,
+ * Wii), 32 the HID one (btkeyboard, Fire TV); 40 is the mask the engine's own
+ * Bluetooth command lookup tests. */
+#define BT_TRANSPORT_MASK 40
+#define MAX_BT_PAIRING_REPAIRS 32
+#define ENGINE_BT_BACKUP_PREFIX "engine-bt-settings-"
+#define ENGINE_BT_BACKUP_KEEP 4
+
+struct bt_pairing_repair {
+    char id[24];
+    char address[24];
+};
+
+/* BlueZ keeps a link key per adapter in <root>/<adapter>/linkkeys, one peer
+ * address per line. Any adapter's file counts: the hub has one radio. */
+static int bt_link_key_present(const char *address) {
+    DIR *dir;
+    struct dirent *entry;
+    int found = 0;
+    if (!safe_bt_addr(address)) return 0;
+    dir = opendir(BT_LINKKEYS_ROOT);
+    if (!dir) return 0;
+    while (!found && (entry = readdir(dir)) != NULL) {
+        char path[320], line[256], peer[32];
+        FILE *f;
+        if (entry->d_name[0] == '.') continue;
+        snprintf(path, sizeof(path), "%s/%s/linkkeys", BT_LINKKEYS_ROOT, entry->d_name);
+        f = fopen(path, "r");
+        if (!f) continue;
+        while (fgets(line, sizeof(line), f)) {
+            peer[0] = 0;
+            if (sscanf(line, "%31s", peer) != 1) continue;
+            if (safe_bt_addr(peer) && strcasecmp(peer, address) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    closedir(dir);
+    return found;
+}
+
+/* Is "key" a member name of the JSON object spanning [open, close]? A value
+   that merely contains the text does not count: the name has to be followed
+   by a colon. */
+static int json_object_has_key(const char *open, const char *close, const char *key) {
+    char needle[64];
+    const char *p = open;
+    if (!open || !close || open >= close) return 0;
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    while (p && p < close) {
+        p = strstr(p, needle);
+        if (!p || p >= close) return 0;
+        p += strlen(needle);
+        while (p < close && isspace((unsigned char)*p)) p++;
+        if (p < close && *p == ':') return 1;
+    }
+    return 0;
+}
+
+static int json_object_has_members(const char *open, const char *close) {
+    const char *p;
+    if (!open || !close || open >= close) return 0;
+    p = open + 1;
+    while (p < close && isspace((unsigned char)*p)) p++;
+    return p < close && *p != '}';
+}
+
+/* The newest few backups of the engine's settings file, so a repair can be
+   undone. Timestamped names sort, so the oldest go first. */
+static void prune_engine_bt_backups(void) {
+    char names[ENGINE_BT_BACKUP_KEEP + 8][64];
+    int count = 0, i, j;
+    DIR *d = opendir(RESOURCE_BACKUP_DIR);
+    struct dirent *de;
+    if (!d) return;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, ENGINE_BT_BACKUP_PREFIX, strlen(ENGINE_BT_BACKUP_PREFIX)) != 0) continue;
+        if (count < (int)(sizeof(names) / sizeof(names[0]))) {
+            snprintf(names[count], sizeof(names[count]), "%s", de->d_name);
+            count++;
+        }
+    }
+    closedir(d);
+    for (i = 0; i < count; i++) {
+        for (j = i + 1; j < count; j++) {
+            if (strcmp(names[j], names[i]) < 0) {
+                char tmp[64];
+                snprintf(tmp, sizeof(tmp), "%s", names[i]);
+                snprintf(names[i], sizeof(names[i]), "%s", names[j]);
+                snprintf(names[j], sizeof(names[j]), "%s", tmp);
+            }
+        }
+    }
+    for (i = 0; i < count - ENGINE_BT_BACKUP_KEEP; i++) {
+        char path[320];
+        snprintf(path, sizeof(path), "%s/%s", RESOURCE_BACKUP_DIR, names[i]);
+        unlink(path);
+    }
+}
+
+static int backup_engine_bt_settings(const char *data, size_t len) {
+    char path[320];
+    time_t now = time(NULL);
+    struct tm tm;
+    FILE *f;
+    if (!localtime_r(&now, &tm)) return -1;
+    mkdir(RESOURCE_BACKUP_DIR, 0755);
+    snprintf(path, sizeof(path), "%s/%s%04d%02d%02d_%02d%02d%02d.json",
+        RESOURCE_BACKUP_DIR, ENGINE_BT_BACKUP_PREFIX,
+        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+        tm.tm_hour, tm.tm_min, tm.tm_sec);
+    f = fopen(path, "wb");
+    if (!f) return -1;
+    if (len && fwrite(data, 1, len, f) != len) {
+        fclose(f);
+        unlink(path);
+        return -1;
+    }
+    fclose(f);
+    prune_engine_bt_backups();
+    return 0;
+}
+
+/* Adds the records the engine is missing. Returns how many it added, or -1
+   when it could not write the file (the hub is then left exactly as it was). */
+static int repair_engine_bt_pairing_records(void) {
+    struct bt_pairing_repair want[MAX_BT_PAIRING_REPAIRS];
+    int want_count = 0, i, added = 0;
+    char *devices, *settings = NULL, *out = NULL;
+    size_t devices_len = 0, settings_len = 0, out_cap, out_len = 0, entries_len = 0;
+    char entries[1024];
+    const char *p, *s_obj = NULL, *s_end = NULL, *b_open = NULL, *b_close = NULL;
+
+    devices = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &devices_len);
+    if (!devices) return 0;
+    settings = read_file_alloc(ENGINE_BT_SETTINGS, MAX_RESOURCE_FILE, &settings_len);
+
+    /* Where the engine's btAddresses map is, when the file already has one. */
+    if (settings) {
+        p = settings;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '{') {
+            s_obj = p;
+            s_end = find_matching_json(s_obj, '{', '}');
+        }
+        if (s_obj && s_end) {
+            const char *k = find_key_range(s_obj, s_end, "btAddresses");
+            const char *v = k ? strchr(k + strlen("\"btAddresses\""), ':') : NULL;
+            if (v && v < s_end) {
+                v++;
+                while (v < s_end && isspace((unsigned char)*v)) v++;
+                if (*v == '{') {
+                    b_open = v;
+                    b_close = find_matching_json(b_open, '{', '}');
+                }
+            }
+        }
+    }
+
+    for (p = devices; p && (p = strstr(p, "\"Device\":{")) != NULL;) {
+        const char *obj = strchr(p, '{');
+        const char *end = obj ? find_matching_json(obj, '{', '}') : NULL;
+        char address[32], id[24];
+        long device_id, transport;
+        if (!obj || !end) break;
+        p = end + 1;
+        device_id = json_long_range(obj, end, "Id-", 0);
+        if (device_id <= 0) continue;
+        transport = json_long_range(obj, end, "Transport", 0);
+        if ((transport & BT_TRANSPORT_MASK) == 0) continue;
+        if (!json_string_range(obj, end, "BTAddress", address, sizeof(address))) continue;
+        if (!safe_bt_addr(address) || strcmp(address, "00:00:00:00:00:00") == 0) continue;
+        snprintf(id, sizeof(id), "%ld", device_id);
+        if (b_open && b_close && json_object_has_key(b_open, b_close, id)) continue;
+        if (!bt_link_key_present(address)) continue;
+        if (want_count >= MAX_BT_PAIRING_REPAIRS) break;
+        snprintf(want[want_count].id, sizeof(want[want_count].id), "%s", id);
+        snprintf(want[want_count].address, sizeof(want[want_count].address), "%s", address);
+        want_count++;
+    }
+    free(devices);
+    if (want_count == 0) {
+        free(settings);
+        return 0;
+    }
+
+    entries[0] = 0;
+    for (i = 0; i < want_count; i++) {
+        int n = snprintf(entries + entries_len, sizeof(entries) - entries_len,
+            "%s\"%s\":\"%s\"", i ? "," : "", want[i].id, want[i].address);
+        if (n < 0 || (size_t)n >= sizeof(entries) - entries_len) {
+            free(settings);
+            return 0; /* too many to stage; leave the hub alone */
+        }
+        entries_len += (size_t)n;
+    }
+
+    out_cap = (settings ? settings_len : 0) + entries_len + 64;
+    out = (char *)malloc(out_cap);
+    if (!out) {
+        free(settings);
+        return -1;
+    }
+
+    if (!s_obj || !s_end) {
+        /* No file, or not an object: start one. */
+        out_len = (size_t)snprintf(out, out_cap, "{\"btAddresses\":{%s}}", entries);
+        added = want_count;
+    } else if (b_open && b_close) {
+        /* Put the entries just inside the map the engine already keeps. */
+        size_t head = (size_t)(b_close - settings);
+        int comma = json_object_has_members(b_open, b_close);
+        memcpy(out, settings, head);
+        out_len = head;
+        if (comma) out[out_len++] = ',';
+        memcpy(out + out_len, entries, entries_len);
+        out_len += entries_len;
+        memcpy(out + out_len, b_close, settings_len - head);
+        out_len += settings_len - head;
+        added = want_count;
+    } else {
+        /* An object without the map: add it as the first member. */
+        size_t head = (size_t)(s_obj + 1 - settings);
+        int comma = json_object_has_members(s_obj, s_end);
+        memcpy(out, settings, head);
+        out_len = head;
+        out_len += (size_t)snprintf(out + out_len, out_cap - out_len,
+            "\"btAddresses\":{%s}%s", entries, comma ? "," : "");
+        memcpy(out + out_len, settings + head, settings_len - head);
+        out_len += settings_len - head;
+        added = want_count;
+    }
+
+    if (backup_engine_bt_settings(settings ? settings : "", settings_len) != 0 ||
+        write_file_atomic(ENGINE_BT_SETTINGS, out, out_len) != 0) {
+        free(out);
+        free(settings);
+        return -1;
+    }
+    free(out);
+    free(settings);
+    for (i = 0; i < want_count; i++) {
+        char note[96];
+        snprintf(note, sizeof(note), "device %s -> %s", want[i].id, want[i].address);
+        log_bt_route("pairing_record_rebuilt", "repair", "engine", want[i].address, note);
+    }
+    return added;
 }
 
 static int start_bt_pair_agent(const char *type, char *reply, size_t replylen) {
@@ -14237,16 +14666,16 @@ static int start_bt_pair_agent(const char *type, char *reply, size_t replylen) {
         "newpid=$!; echo $newpid > " BT_PAIR_AGENT_PID "; "
         "sleep 1; kill -0 \"$newpid\" 2>/dev/null",
         type);
-    return run_cmd(cmd, reply, replylen);
+    return run_cmd_timed(cmd, reply, replylen, BT_CMD_TIMEOUT_MS);
 }
 
 static void stop_bt_pair_agent(void) {
     char reply[256];
-    run_cmd(
+    run_cmd_timed(
         "oldpid=$(cat " BT_PAIR_AGENT_PID " 2>/dev/null); "
         "if [ -n \"$oldpid\" ]; then kill \"$oldpid\" 2>/dev/null; fi; "
         "rm -f " BT_PAIR_AGENT_PID,
-        reply, sizeof(reply));
+        reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
 }
 
 static int bt_type_allowed(const char *type) {
@@ -14306,7 +14735,7 @@ static int run_hal_json(const char *cmd_name, const char *params_json, int timeo
     shell_escape_single(cmd_name, esc_cmd, sizeof(esc_cmd));
     shell_escape_single(params_json, esc_params, sizeof(esc_params));
     snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d 2>&1", esc_cmd, esc_params, timeout);
-    return run_cmd(cmd, out, outlen);
+    return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
 }
 
 static int run_hal_json_binary_hex(const char *cmd_name, const char *params_json, const char *payload_hex, int timeout, char *out, size_t outlen) {
@@ -14317,7 +14746,7 @@ static int run_hal_json_binary_hex(const char *cmd_name, const char *params_json
     shell_escape_single(params_json, esc_params, sizeof(esc_params));
     shell_escape_single(payload_hex, esc_payload, sizeof(esc_payload));
     snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d '%s' 2>&1", esc_cmd, esc_params, timeout, esc_payload);
-    return run_cmd(cmd, out, outlen);
+    return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
 }
 
 static int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen) {
@@ -14337,7 +14766,7 @@ static int run_hal_json_binary_sequence(const char *cmd_name, const char *params
     shell_escape_single(path, esc_path, sizeof(esc_path));
     snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d --gap-ms=%d --seq-file='%s' 2>&1; rc=$?; rm -f '%s'; exit $rc",
         esc_cmd, esc_params, timeout, gap_ms, esc_path, esc_path);
-    return run_cmd(cmd, out, outlen);
+    return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
 }
 
 static int bt_hex_payload_from_input(const char *s, char *out, size_t outlen) {
@@ -15060,6 +15489,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
     chomp(name);
     if (!type[0]) strcpy(type, "btkeyboard");
     if (!name[0]) strcpy(name, "Harmony Keyboard");
+    log_bt_route("request", action, type, bdaddr, NULL);
     timeout = atoi(timeout_text);
     if (timeout < 1) timeout = 2;
     if (timeout > 20) timeout = 20;
@@ -15074,7 +15504,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
 
     if (strcmp(action, "adapter_status") == 0) {
         reply[0] = 0;
-        run_cmd("echo '--- adapter ---'; hciconfig hci0 -a 2>&1; echo; echo '--- connections ---'; hcitool con 2>&1; echo; echo '--- bluez ---'; adapter=$(dbus-send --system --print-reply --dest=org.bluez / org.bluez.Manager.DefaultAdapter 2>/dev/null | sed -n 's/.*object path \"\\(.*\\)\".*/\\1/p'); if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; else echo 'BlueZ adapter not found'; fi", reply, sizeof(reply));
+        run_cmd_timed("echo '--- adapter ---'; hciconfig hci0 -a 2>&1; echo; echo '--- connections ---'; hcitool con 2>&1; echo; echo '--- bluez ---'; adapter=$(dbus-send --system --print-reply --dest=org.bluez / org.bluez.Manager.DefaultAdapter 2>/dev/null | sed -n 's/.*object path \"\\(.*\\)\".*/\\1/p'); if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; else echo 'BlueZ adapter not found'; fi", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
         connected = detect_connected_bt_addr(detected_addr, sizeof(detected_addr),
             connection_raw, sizeof(connection_raw));
         if (connected) {
@@ -15138,7 +15568,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
         pair_agent_reply[0] = 0;
         if (start_bt_pair_agent(type, pair_agent_reply,
                 sizeof(pair_agent_reply)) != 0) {
-            run_cmd("hciconfig hci0 pscan 2>&1", reply, sizeof(reply));
+            run_cmd_timed("hciconfig hci0 pscan 2>&1", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
             f = send_json_start(fd, "502 Bad Gateway");
             if (!f) return;
             fputs("{\"ok\":false,\"error\":\"Local Bluetooth pairing helper could not start\",\"profile\":", f);
@@ -15154,7 +15584,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
         usleep(750000);
         profile_settle_ms = 1750;
         profile_probe_raw[0] = 0;
-        run_cmd("hcitool con 2>&1", profile_probe_raw, sizeof(profile_probe_raw));
+        run_cmd_timed("hcitool con 2>&1", profile_probe_raw, sizeof(profile_probe_raw), BT_CMD_TIMEOUT_MS);
         save_bthid_profile(type);
         snprintf(cmd, sizeof(cmd),
             "echo '--- enabling keyboard pairing mode ---'; "
@@ -15169,11 +15599,11 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
             "echo; echo '--- bluez ---'; if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; fi",
             esc_name);
         reply[0] = 0;
-        command_rc = run_cmd(cmd, reply, sizeof(reply));
+        command_rc = run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
         if (command_rc != 0) {
             stop_bt_pair_agent();
-            run_cmd("hciconfig hci0 pscan 2>&1", profile_probe_raw,
-                sizeof(profile_probe_raw));
+            run_cmd_timed("hciconfig hci0 pscan 2>&1", profile_probe_raw,
+                sizeof(profile_probe_raw), BT_CMD_TIMEOUT_MS);
             f = send_json_start(fd, "502 Bad Gateway");
             if (!f) return;
             fputs("{\"ok\":false,\"error\":\"Bluetooth adapter could not enter pairing mode\",\"responseRaw\":", f);
@@ -15202,7 +15632,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
     } else if (strcmp(action, "pairing_off") == 0) {
         stop_bt_pair_agent();
         reply[0] = 0;
-        run_cmd("echo '--- disabling discoverable mode ---'; adapter=$(dbus-send --system --print-reply --dest=org.bluez / org.bluez.Manager.DefaultAdapter 2>/dev/null | sed -n 's/.*object path \"\\(.*\\)\".*/\\1/p'); if [ -n \"$adapter\" ]; then dbus-send --system --dest=org.bluez \"$adapter\" org.bluez.Adapter.SetProperty string:Discoverable variant:boolean:false 2>&1; fi; hciconfig hci0 pscan 2>&1; echo; echo '--- adapter ---'; hciconfig hci0 -a 2>&1; echo; echo '--- bluez ---'; if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; fi", reply, sizeof(reply));
+        run_cmd_timed("echo '--- disabling discoverable mode ---'; adapter=$(dbus-send --system --print-reply --dest=org.bluez / org.bluez.Manager.DefaultAdapter 2>/dev/null | sed -n 's/.*object path \"\\(.*\\)\".*/\\1/p'); if [ -n \"$adapter\" ]; then dbus-send --system --dest=org.bluez \"$adapter\" org.bluez.Adapter.SetProperty string:Discoverable variant:boolean:false 2>&1; fi; hciconfig hci0 pscan 2>&1; echo; echo '--- adapter ---'; hciconfig hci0 -a 2>&1; echo; echo '--- bluez ---'; if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; fi", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
         f = send_json_start(fd, "200 OK");
         if (!f) return;
         fputs("{\"ok\":true,\"action\":", f); json_write_string(f, action);
@@ -15217,7 +15647,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
         call_timeout = timeout + 3;
     } else if (strcmp(action, "classic_scan") == 0) {
         reply[0] = 0;
-        run_cmd("hcitool scan 2>&1", reply, sizeof(reply));
+        run_cmd_timed("hcitool scan 2>&1", reply, sizeof(reply), BT_SCAN_TIMEOUT_MS);
         f = send_json_start(fd, "200 OK");
         if (!f) return;
         fputs("{\"ok\":true,\"action\":", f); json_write_string(f, action);
@@ -15305,7 +15735,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
                 !bt_connection_authenticated(bdaddr, connection_raw,
                     sizeof(connection_raw))) {
                 snprintf(cmd, sizeof(cmd), "hcitool dc '%s' 2>&1", bdaddr);
-                run_cmd(cmd, reply, sizeof(reply));
+                run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
                 usleep(500000);
             }
         }
@@ -15392,10 +15822,19 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
         command_rc = run_hal_json(cmd_name, params, call_timeout, reply, sizeof(reply));
     }
     native_code = bt_native_code(reply);
-    if (command_rc == 0 && native_code != 200) {
+    if (command_rc == RUN_CMD_TIMED_OUT) {
+        /* The radio or hal never answered. Say so instead of reporting a
+           generic failure, and never let the wait run on (#288). */
+        command_rc = -1;
+        snprintf(error, sizeof(error),
+            "%s did not answer within its time limit; the Bluetooth command was abandoned", cmd_name);
+        append_reply_note(reply, sizeof(reply), "timed out: the command was killed, the hub is still serving");
+        log_bt_route("timeout", action, type, bdaddr, cmd_name);
+    } else if (command_rc == 0 && native_code != 200) {
         command_rc = -1;
         snprintf(error, sizeof(error), "Harmony HAL rejected %s (native code %d)", cmd_name, native_code);
     }
+    log_bt_route("hal_reply", action, type, bdaddr, reply);
     if (command_rc == 0 && strcmp(action, "connect") == 0) {
         connected = wait_for_bt_connection(bdaddr, call_timeout, connection_raw, sizeof(connection_raw));
         if (!connected) {
@@ -15426,6 +15865,9 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
     if (command_rc != 0 && !error[0]) {
         snprintf(error, sizeof(error), "%s failed before Harmony returned a valid success response", cmd_name);
     }
+    /* The link state after the call, so a report that went out and then lost
+       the link (the Fire TV's "disconnecting the keyboard") is visible. */
+    log_bt_route(connected ? "link_up" : "link_down", action, type, bdaddr, connection_raw);
     f = send_json_start(fd, command_rc == 0 ? "200 OK" :
         (strcmp(action, "connect") == 0 ? "409 Conflict" : "502 Bad Gateway"));
     if (!f) return;
@@ -17075,6 +17517,9 @@ int main(int argc, char **argv) {
     sigaction(SIGCHLD, &sa, NULL);
     ensure_bt_hid_control_runtime();
     start_bthid_keyboard_runtime();
+    /* #308: a device whose pairing the engine never recorded is refused by
+       every remote with a screen. Rebuild the records that are missing. */
+    repair_engine_bt_pairing_records();
     sync_touch_probe_hosts(load_cloud_blocker());
     start_touch_probe_sink();
     fd = socket(AF_INET, SOCK_STREAM, 0);
