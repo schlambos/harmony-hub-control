@@ -376,7 +376,9 @@ if type(fwCheck) == "function" then
     simulateRemoteFirmwareCallback(ultSus, ultFw) == "resync_auto",
     simulateRemoteFirmwareCallback(ultSus, ultFw))
 
-  -- Verify all 9 resources pulled by syncJuniperWithHub succeed (InstallerInfo 404 is stock-optional).
+  -- Verify all 9 resources pulled by syncJuniperWithHub succeed (a missing
+  -- InstallerInfo answers 304 "nothing here"; the remote's engine treats any
+  -- non-200 as no installer info, #300).
   local pullUris = {
     { uri = "harmony://Account/hub2-local-20261111/ActivityList", expect = "200" },
     { uri = "harmony://Account/hub2-local-20261111/DeviceList", expect = "200" },
@@ -385,7 +387,7 @@ if type(fwCheck) == "function" then
     { uri = "harmony://Account/hub2-local-20261111/Remote/20264150/Settings", expect = "200" },
     { uri = "dynamite://HomeAutomationService/Config/harmony://Account/hub2-local-20261111", expect = "200" },
     { uri = "harmony://Account/hub2-local-20261111/ProtocolList", expect = "200" },
-    { uri = "harmony://Account/hub2-local-20261111/InstallerInfo", expect = "404" },
+    { uri = "harmony://Account/hub2-local-20261111/InstallerInfo", expect = "304" },
     { uri = "harmony://Account/hub2-local-20261111/CapabilityList", expect = "200" },
   }
   local allPullOk = true

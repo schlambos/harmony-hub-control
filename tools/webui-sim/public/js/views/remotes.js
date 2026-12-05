@@ -33,6 +33,7 @@ import {
   ACTIVITY_BUTTONS,
   PAIRING_STEPS,
   RF_SLOTS,
+  SCREEN_PROVISIONING_STEPS,
   SMART_CONTROL_EQUAD,
   buildRemoteActivityMapsMapList,
   keyComparison,
@@ -59,6 +60,20 @@ import { hasRemoteMaps } from "./touch-model.js";
 import { COMPANION_EQUAD, SCREEN_EQUAD, hasHomeButtons, homeRemote } from "./home-buttons-model.js";
 
 const SMART_CONTROL_STEPS = `On a Harmony Smart Control, ${PAIRING_STEPS[SMART_CONTROL_EQUAD]}.`;
+
+/* Pairing steps per family, for the pair card: every kind the hub accepts
+   with steps proven somewhere (hardware, or the remote's own UI code). */
+const PAIR_STEPS_SENTENCE = `On a Harmony Smart Control or a remote with a screen (Touch, Ultimate, Ultimate One, Ultimate Home, Elite, 950), ${PAIRING_STEPS[SMART_CONTROL_EQUAD]}.`;
+
+/* What a screen remote needs after pairing, numbered. Kept next to the
+   pairing window because that is where people are when the remote stays on
+   the myharmony.com screen (#278, #296, HA#33). */
+function screenProvisioningCard() {
+  return `<details class="remotes-provisioning">
+      <summary>After a remote with a screen pairs</summary>
+      <ol class="m-list-note">${SCREEN_PROVISIONING_STEPS.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ol>
+    </details>`;
+}
 
 /* The hub allows up to 120 s, but the request lasts the whole window plus
    hal's clean-up, and the macOS app gives up on a request after 120 s. */
@@ -175,18 +190,20 @@ export function createRemotesView(section) {
           <div class="m-card-head"><span>Pairing window open</span>${spinner("Pairing")}</div>
           <p><strong>Put the remote in pairing mode now.</strong> ${escapeHtml(SMART_CONTROL_STEPS)}</p>
           <p class="list-note">${left > 0 ? `${left} s left.` : "Closing the window…"} Don't press the button on the hub while it's open.</p>
+          ${screenProvisioningCard()}
         </div>`;
     }
     const full = paired().length >= RF_SLOTS;
     const options = WINDOWS.map((s) => `<option value="${s}"${s === windowSeconds ? " selected" : ""}>${s} seconds</option>`).join("");
     return `${sectionLabel("Pair a remote")}
       <div class="m-card">
-        <p>The hub opens its pairing window. While it's open, put the remote in pairing mode. ${escapeHtml(SMART_CONTROL_STEPS)} Other remotes use their own pairing steps.</p>
+        <p>The hub opens its pairing window. While it's open, put the remote in pairing mode. ${escapeHtml(PAIR_STEPS_SENTENCE)} Other remotes use their own pairing steps.</p>
         <p class="list-note">${multiRemote
           ? "Remotes without a screen can be paired more than once: a second remote of the same model joins the first, and the two share their buttons. A remote with a screen (or a Harmony keyboard) still replaces an older one."
           : "The hub keeps one remote of each kind: a new remote replaces an older one of the same kind, and remotes of other kinds stay paired."} The radio has ${RF_SLOTS} slots. Nothing goes through Logitech's servers.</p>
         ${multiRemote ? "" : `<p class="list-note">To pair two remotes of the same model, turn on <a href="#settings">Multiple remotes of one model</a> in Settings (experimental).</p>`}
         ${outcomeNotice()}
+        ${screenProvisioningCard()}
         <div class="actions">
           <label class="remotes-window">Window <select data-window${busy() ? " disabled" : ""}>${options}</select></label>
           <button type="button" class="btn btn-filled" data-act="pair"${busy() || remotesBusy || full ? " disabled" : ""}>Open pairing window</button>
@@ -445,7 +462,7 @@ export function createRemotesView(section) {
   function remoteSection(remote) {
     let body;
     if (remote.role === "no-screen") body = `${missingKeysNotice(remote)}${activityButtonsCard(remote)}${activitiesCard(remote)}`;
-    else if (remote.role === "screen") body = `${missingKeysNotice(remote)}${activitiesCard(remote)}<div data-bg-slot></div>`;
+    else if (remote.role === "screen") body = `${screenProvisioningCard()}${missingKeysNotice(remote)}${activitiesCard(remote)}<div data-bg-slot></div>`;
     else body = `<div class="m-card"><p class="list-note">Nothing to set for this remote here yet.</p></div>`;
     if (hasHomeButtons(remote)) body += homeButtonsCard(remote);
     const count = remote.slots.length;
