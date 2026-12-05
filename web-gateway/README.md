@@ -66,10 +66,11 @@ owner. Native ARM64 hardware operation has not been verified.
 docker pull ghcr.io/donpablo1010/melodious-web-gateway:0.1.0-test.2
 ```
 
-Package access depends on its GHCR visibility and permissions. A public
-source fork does not make its container package public. If this pull is
-denied, package access must be resolved before external testing; public
-anonymous access has not yet been verified.
+The [container package](https://github.com/users/DonPablo1010/packages/container/package/melodious-web-gateway)
+is public. Its package page and `0.1.0-test.2` tag were verified without a
+GitHub login on 2026-12-05. Public GHCR images can be pulled without a
+registry login; an anonymous Docker pull has not been independently run
+as part of this documentation check.
 
 Example Compose service; set `HUB_HOST` and `PUBLIC_ORIGIN` in your local
 `.env` file to your hub address and the HTTPS origin of your reverse proxy:
