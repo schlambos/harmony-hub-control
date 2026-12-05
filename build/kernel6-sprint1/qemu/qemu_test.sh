@@ -109,7 +109,7 @@ test_boot() {
     python3 "$HERE/qemu_run.py" --log "$R/boot-test.log" --seconds "$secs" \
         --expect "handing over to stock /sbin/init" \
         --send '+20:\r' --send '+22:echo RESULT serial_shell=OK; uname -a; cat /proc/mtd; mount\r' \
-        --send "+25:$files\r" --send "+45:$daemons\r" --send '+48:ps; logread | tail -60\r' \
+        --send "+25:$files\r" --send "+45:$daemons\r" --send '+48:ps\r' \
         --pmemsave "$FLASH_ADDR:0x1000000:$T/flash-boot.after" -- \
         "${QEMU[@]}" -serial null -serial stdio \
         -device loader,file="$T/flash-boot.bin",addr=$FLASH_ADDR,force-raw=on \
