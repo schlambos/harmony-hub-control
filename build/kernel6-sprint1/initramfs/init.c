@@ -134,6 +134,79 @@ static int load_modules(void)
 	return loaded;
 }
 
+/* Stock rcS.local asks the CSR8811 for its build name once (bccmd -t bcsp buildname) and gives
+ * up on Bluetooth if that fails; stock hal opens hci0 only at start. Under 6.18 on Hub 2 the
+ * first attempts after boot time out while later ones answer, so wait here (console already
+ * quiet) until the chip answers, at most ~90 s, logging each try. Runs in the stock root. */
+static void wake_bluetooth(void)
+{
+	char *const args[] = { "/usr/sbin/bccmd", "-t", "bcsp", "buildname", NULL };
+	char message[96], up[32] = {0};
+	int tries, status = -1;
+
+	if (access(args[0], X_OK) || access("/dev/ttyS0", F_OK))
+		return;
+	for (tries = 1; tries <= 18; tries++) {
+		pid_t child = fork();
+
+		if (!child) {
+			int null = open("/dev/null", O_RDWR);
+
+			dup2(null, 1);
+			dup2(null, 2);
+			execve(args[0], args, env);
+			_exit(127);
+		}
+		status = -1;
+		if (child > 0)
+			while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+				;
+		{
+			int fd = open("/proc/uptime", O_RDONLY);
+
+			if (fd >= 0) {
+				read(fd, up, sizeof(up) - 1);
+				close(fd);
+				char *space = strchr(up, ' ');
+
+				if (space)
+					*space = 0;
+			}
+		}
+		snprintf(message, sizeof(message), "Bluetooth bccmd try %d at %ss: %s", tries, up,
+			 status == 0 ? "answered" : "no answer");
+		log_message(message);
+		if (status == 0)
+			return;
+		sleep(5);
+	}
+}
+
+/* Copy src to a new executable dst (RAM): the file mode on /data does not matter. 0 on success. */
+static int copy_executable(const char *src, const char *dst)
+{
+	static char buf[16384];
+	int in = open(src, O_RDONLY), out, n, ok = 1;
+
+	if (in < 0)
+		return -1;
+	out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	if (out < 0) {
+		close(in);
+		return -1;
+	}
+	while ((n = read(in, buf, sizeof(buf))) > 0)
+		if (write(out, buf, n) != n)
+			ok = 0;
+	if (n < 0)
+		ok = 0;
+	close(in);
+	close(out);
+	if (!ok)
+		unlink(dst);
+	return ok ? 0 : -1;
+}
+
 /* Stock rcS.local runs "hciattach ttyS0 bcsp" (the CSR8811 Bluetooth chip on the SoC UART);
  * Linux 6.18's ar933x_uart calls that port ttyATH0. Same device, stock name. */
 static void name_bt_uart(void)
@@ -250,7 +323,8 @@ int main(void)
 	/* rcS.local invokes this absolute path. Keep its arguments and the
 	 * stock config file; serve a supplicant that speaks nl80211 from RAM.
 	 */
-	if (mount(MODDIR "/wpa_supplicant", "/newroot/usr/sbin/wpa_supplicant", NULL, MS_BIND, NULL))
+	if (copy_executable(MODDIR "/wpa_supplicant", "/ram/wpa_supplicant") ||
+	    mount("/ram/wpa_supplicant", "/newroot/usr/sbin/wpa_supplicant", NULL, MS_BIND, NULL))
 		log_message("no nl80211 supplicant on /data: Wi-Fi will not associate");
 	mount_required("/dev", "/newroot/dev", NULL, MS_MOVE, NULL);
 	require(mkdir("/newroot/dev/pts", 0755), "mkdir devpts mountpoint");
@@ -264,6 +338,13 @@ int main(void)
 	start_heartbeat();
 	start_getty(malta ? "ttyS1" : "ttyGS0");
 	log_message("handing over to stock /sbin/init");
+	/* The UART is the CSR8811 Bluetooth link (stock U-Boot passes console=none). The kernel's
+	 * early console still prints there, and its messages break bccmd/hciattach's BCSP: from
+	 * here on only emergencies reach the console (dmesg -n 1). dmesg/logread keep everything. */
+	if (!malta) {
+		my_syscall3(__NR_syslog, 8 /* SYSLOG_ACTION_CONSOLE_LEVEL */, 0, 1);
+		wake_bluetooth();
+	}
 	require(execve(init_argv[0], init_argv, env), "exec stock init");
 	return 1;
 }
