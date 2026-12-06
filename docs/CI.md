@@ -1,7 +1,7 @@
 # Continuous integration
 
 Every pull request and every push to `main` runs `.github/workflows/ci.yml`.
-It has three jobs. None touches a hub or uses a secret, so pull requests
+It has four jobs. None touches a hub or uses a secret, so pull requests
 from forks run it too.
 
 | Job | What it proves | Runs |
@@ -9,6 +9,12 @@ from forks run it too.
 | Test suites | the suites that need no hub and no network pass | `sh tools/ci/run_suites.sh` on an Ubuntu runner |
 | Pins and reproducible builds | every pin matches its committed file, and every committed binary is what its source builds | `python3 tools/ci/verify_pins.py`, then `sh tools/ci/rebuild_check.sh`, in a Debian container |
 | Python 3.10 floor | the Python a user runs (installer, hub-root, catalog, Docker manager, hardware regression) compiles on the documented minimum, Python 3.10 | `python3 tools/ci/check_python_floor.py` under a real Python 3.10 |
+| Web gateway (Python 3.15) | the optional web gateway's tests pass against a local fake hub | `python -m pytest` in `web-gateway/` under Python 3.15, with the pinned `requirements-test.txt` |
+
+The optional web gateway (`web-gateway/`) is the one part that needs
+Python 3.15; it is deliberately not in the 3.10 floor check, and nothing
+else in the repository moves to 3.15. Run its tests locally with
+`sh web-gateway/scripts/test-in-docker.sh` (see `web-gateway/README.md`).
 
 The design behind it, and what comes next, is in
 [CI_BUILD_RELEASE_DESIGN.md](CI_BUILD_RELEASE_DESIGN.md).
