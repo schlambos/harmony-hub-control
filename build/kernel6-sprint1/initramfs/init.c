@@ -2,6 +2,24 @@
 #include "nolibc.h"
 #include <linux/sockios.h>
 
+/* The toolchain headers' O_* values do not match this MIPS kernel
+ * (asm-generic/fcntl.h): e.g. their O_CREAT is 0x100, the kernel's is
+ * 0100 (octal) = 64. open() with the wrong flags silently never creates
+ * files (the sprint-1d heartbeat created nothing at boot for exactly
+ * this reason). Pin the kernel's octal spellings. */
+#undef O_CREAT
+#undef O_EXCL
+#undef O_TRUNC
+#undef O_APPEND
+#undef O_NONBLOCK
+#undef O_CLOEXEC
+#define O_CREAT 0100
+#define O_EXCL 0200
+#define O_TRUNC 01000
+#define O_APPEND 02000
+#define O_NONBLOCK 04000
+#define O_CLOEXEC 02000000
+
 static char *const env[] = {
 	"PATH=/sbin:/bin:/usr/sbin:/usr/bin", "HOME=/home/root",
 	"TERM=vt100", NULL
