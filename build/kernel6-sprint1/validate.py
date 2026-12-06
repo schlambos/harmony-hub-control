@@ -4,7 +4,7 @@
     validate.py --out out --backup ~/Repos/harmony/hub2-flash-backup-2026-12-05
 
 Reads (all from build.sh / qemu/qemu_test.sh output in --out):
-  harmony-hub-k6s1c.uImage, harmony-hub-k6s1c.config, harmony-hub-k6s1c.System.map,
+  harmony-hub-k6s1e.uImage, harmony-hub-k6s1e.config, harmony-hub-k6s1e.System.map,
   config-diff.txt, qemu/fs-test.log, qemu/boot-test.log, qemu/stock-fs.tar
 and from --backup: mtd1.bin (the stock kernel U-Boot accepted), hub-info.txt (/proc/mtd).
 
@@ -21,6 +21,8 @@ import tarfile
 import zlib
 
 SLOT = 0x1E0000
+ONE_SLOT = 0xF0000
+TAG = 'k6s1e'
 UIMAGE_MAGIC = 0x27051956
 IH_OS_LINUX, IH_ARCH_MIPS, IH_TYPE_KERNEL, IH_COMP_LZMA = 5, 5, 2, 3
 WRITABLE = {'kernel', 'kernel2'}
@@ -99,8 +101,8 @@ def main():
     out = a.out
     imgdir = a.image_dir or out
 
-    print('== 1. Image (uImage for mtd1+mtd2, header vs the stock image U-Boot boots)')
-    img = open(os.path.join(imgdir, 'harmony-hub-k6s1c.uImage'), 'rb').read()
+    print('== 1. Image (uImage for mtd1(+mtd2), header vs the stock image U-Boot boots)')
+    img = open(os.path.join(imgdir, f'harmony-hub-{TAG}.uImage'), 'rb').read()
     stock = parse_uimage(open(os.path.join(a.backup, 'mtd1.bin'), 'rb').read())
     cand = parse_uimage(img)
     check(1, stock['magic'] == UIMAGE_MAGIC and stock['hcrc_ok'] and stock['dcrc_ok'],
@@ -120,7 +122,7 @@ def main():
     raw = lzma.decompress(p, format=lzma.FORMAT_ALONE)
     check(1, len(raw) == usize, f"payload decompresses to {len(raw)} bytes")
     smap = {}
-    for line in open(os.path.join(imgdir, 'harmony-hub-k6s1c.System.map')):
+    for line in open(os.path.join(imgdir, f'harmony-hub-{TAG}.System.map')):
         addr, _, sym = line.split()[:3]
         smap[sym] = int(addr, 16) & 0xffffffff
     check(1, cand['load'] == smap['_text'], f"load {cand['load']:#x} == _text (vmlinux.bin link address)")
@@ -205,10 +207,19 @@ def main():
 
     print('== 5/6. Boot path and console (config, device tree command line)')
     cfg = {}
-    for line in open(os.path.join(imgdir, 'harmony-hub-k6s1c.config')):
+    for line in open(os.path.join(imgdir, f'harmony-hub-{TAG}.config')):
         m = re.match(r'^(CONFIG_\w+)=(.*)$', line)
         if m:
             cfg[m.group(1)] = m.group(2)
+    # Sprint 1e: modules and the supplicant live in k6s1e-data.tar (/data/kernel6/<release>/)
+    rel = f'6.18.65-harmony-{TAG}'
+    with tarfile.open(os.path.join(imgdir, f'{TAG}-data.tar')) as t:
+        data = {os.path.basename(m.name): t.extractfile(m).read() for m in t if m.isfile()}
+    load = data.get('load.list', b'').decode().split()
+
+    def mod_ok(opt, ko):
+        return cfg.get(opt) == 'y' or (cfg.get(opt) == 'm' and ko in data and ko in load)
+
     check(2, cfg.get('CONFIG_MTD_PARTITIONED_MASTER') != 'y', 'no raw device for the whole NOR')
     check(2, cfg.get('CONFIG_MTD_SPI_NOR_SWP_KEEP') == 'y', 'NOR probe preserves chip write protection')
     bootargs = fdt['/chosen']['bootargs'].rstrip(b'\0').decode()
@@ -221,8 +232,9 @@ def main():
     check(5, cfg.get('CONFIG_MIPS_CMDLINE_FROM_DTB') == 'y', 'command line from the DTB only (U-Boot console=none ignored)')
     for opt in ('CONFIG_SQUASHFS', 'CONFIG_SQUASHFS_LZMA', 'CONFIG_MTD_BLOCK', 'CONFIG_MTD_OF_PARTS',
                 'CONFIG_JFFS2_FS', 'CONFIG_JFFS2_ZLIB', 'CONFIG_JFFS2_RTIME', 'CONFIG_DEVTMPFS',
-                'CONFIG_OVERLAY_FS', 'CONFIG_TMPFS_XATTR', 'CONFIG_BLK_DEV_INITRD'):
+                'CONFIG_TMPFS_XATTR', 'CONFIG_BLK_DEV_INITRD'):
         check(5, cfg.get(opt) == 'y', f"{opt}=y")
+    check(5, mod_ok('CONFIG_OVERLAY_FS', 'overlay.ko'), 'overlayfs built in or overlay.ko in load.list')
     boot_log = open(os.path.join(out, 'qemu', 'boot-test.log'), errors='replace').read()
     check(5, 'mounted stock squashfs and JFFS2 read-only with a tmpfs upper' in boot_log and
           re.search(r'^overlay on / type overlay \(rw', boot_log, re.M), 'QEMU: booted the overlay with a tmpfs upper')
@@ -237,10 +249,12 @@ def main():
     check(5, cfg.get('CONFIG_MTD_HARMONY_ONESHOT') != 'y', 'one-shot flash writes disabled')
     console = [x for x in args if x.startswith('console=')]
     check(6, console == ['console=ttyGS0,115200'], f"only console: {console}")
-    for opt in ('CONFIG_USB_GADGET', 'CONFIG_USB_G_SERIAL', 'CONFIG_U_SERIAL_CONSOLE', 'CONFIG_USB_U_SERIAL',
-                'CONFIG_USB_F_ACM', 'CONFIG_USB_CHIPIDEA', 'CONFIG_USB_CHIPIDEA_UDC',
-                'CONFIG_USB_CHIPIDEA_GENERIC', 'CONFIG_PHY_ATH79_USB'):
-        check(6, cfg.get(opt) == 'y', f"{opt}=y (built in, no module needed)")
+    for opt, ko in (('CONFIG_USB_GADGET', 'udc-core.ko'), ('CONFIG_USB_G_SERIAL', 'g_serial.ko'),
+                    ('CONFIG_USB_U_SERIAL', 'u_serial.ko'), ('CONFIG_USB_F_ACM', 'usb_f_acm.ko'),
+                    ('CONFIG_USB_CHIPIDEA', 'ci_hdrc.ko'), ('CONFIG_USB_CHIPIDEA_GENERIC', 'ci_hdrc_usb2.ko'),
+                    ('CONFIG_PHY_ATH79_USB', 'phy-ath79-usb.ko')):
+        check(6, mod_ok(opt, ko), f"{opt} built in or {ko} in load.list")
+    check(6, cfg.get('CONFIG_USB_CHIPIDEA_UDC') == 'y', 'CONFIG_USB_CHIPIDEA_UDC=y')
     check(6, re.search(r'^RESULT serial_shell=OK$', boot_log, re.M),
           'QEMU: the initramfs starts a serial shell (ttyS1 there)')
     usb = [v for k, v in fdt.items() if b'chipidea,usb2' in v.get('compatible', b'')]
@@ -252,7 +266,7 @@ def main():
         print(f"    {line}")
     check(7, len(diff) > 0, f"{len(diff)} lines in config-diff.txt (see config fragments and README)")
 
-    print('== 8. Wi-Fi (built-in ath9k and nl80211 with stock configuration)')
+    print('== 8. Wi-Fi (ath9k and nl80211 with stock configuration; modules on /data)')
     wifi = [v for v in fdt.values() if b'qca,ar933' in v.get('compatible', b'')
             and v.get('nvmem-cell-names') == b'calibration\0']
     art = fdt.get(pnode[0] + '/partition@ff0000/nvmem-layout/calibration@1000', {})
@@ -260,18 +274,37 @@ def main():
           and art.get('reg') == struct.pack('>II', 0x1000, 0x440) and 'phandle' in art
           and wifi[0].get('nvmem-cells') == art['phandle'],
           'AR933x WMAC enabled with calibration from ART')
-    check(8, b'/wpa_supplicant\0' in raw and b'wpa_supplicant v2.11' in raw,
-          'the replacement WPA2 supplicant is embedded in the uImage')
-    for opt in ('CONFIG_NET', 'CONFIG_INET', 'CONFIG_PACKET', 'CONFIG_CFG80211',
-                'CONFIG_MAC80211', 'CONFIG_ATH9K', 'CONFIG_ATH9K_AHB'):
+    check(8, b'wpa_supplicant v2.11' in data.get('wpa_supplicant', b'') and
+          (MODDIR_INIT := f'/data/data/kernel6/{rel}'.encode()) in raw,
+          f'the WPA2 supplicant is in {TAG}-data.tar and /init looks in /data/kernel6/{rel}')
+    for opt in ('CONFIG_NET', 'CONFIG_INET', 'CONFIG_PACKET', 'CONFIG_ATH9K_AHB'):
         check(8, cfg.get(opt) == 'y', f"{opt}=y")
-    check(8, 'Wi-Fi appears as ath0' in boot_log and re.search(r'^wpa_supplicant v2\.11', boot_log, re.M)
-          and re.search(r'^wpa_state=', boot_log, re.M),
-          'QEMU: replacement nl80211 supplicant responds on ath0 (virtual radio, no physical AP)')
+    for opt, ko in (('CONFIG_CFG80211', 'cfg80211.ko'), ('CONFIG_MAC80211', 'mac80211.ko'),
+                    ('CONFIG_ATH9K', 'ath9k.ko')):
+        check(8, mod_ok(opt, ko), f"{opt} built in or {ko} in load.list")
+    print('  [info] QEMU has no copy of the /data modules: Wi-Fi association is proven on the Hub only')
+
+    print('== 9. Data partition payload (/data/kernel6/<release>/, sprint 1e)')
+    check(9, load and load[:2] == ['exportfs.ko', 'overlay.ko'] or 'overlay.ko' in load,
+          f"load.list: {len(load)} modules")
+    check(9, load.index('input-core.ko') < load.index('harmony_pimento.ko') < load.index('evdev.ko'),
+          'harmony_pimento loads before evdev and any other input device (input0)')
+    for ko in load:
+        check(9, ko in data and f'vermagic={rel} '.encode() in data[ko],
+              f"{ko}: present, vermagic {rel}")
+    for ko in ('harmony_pimento.ko', 'harmony_cc2544.ko', 'harmony_i2s.ko', 'bluetooth.ko', 'hci_uart.ko',
+               'rfcomm.ko'):
+        check(9, ko in load, f"{ko} in load.list")
+    total = sum(len(v) for v in data.values())
+    print(f"  data payload: {total} bytes uncompressed, {len(data)} files")
+    print('== One slot')
+    print(f"  {len(img)} bytes vs mtd1 alone {ONE_SLOT}: " +
+          ('FITS, mtd2 keeps the stock kernel' if len(img) <= ONE_SLOT else
+           f'{len(img) - ONE_SLOT} bytes over: two-slot image, NO stock fallback'))
 
     print('== Gate 2')
     names = {1: 'Image', 2: 'Partition map', 3: 'Root', 4: 'Data', 5: 'Boot path', 6: 'Console', 7: 'Config diff',
-             8: 'Wi-Fi'}
+             8: 'Wi-Fi', 9: 'Data payload'}
     ok = True
     for i in sorted(names):
         r = all(results.get(i, [False]))

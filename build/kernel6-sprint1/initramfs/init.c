@@ -219,6 +219,17 @@ int main(void)
 	int malta;
 
 	mount_required("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+	/* No console device until g_serial is loaded (and the kernel console is not
+	 * on it): before anything else takes fds 0-2, give stock init and its
+	 * children a valid stdin/stdout/stderr. */
+	{
+		int null = open("/dev/null", O_RDWR);
+
+		while (null >= 0 && null < 3)
+			null = dup(null);
+		if (null > 2)
+			close(null);
+	}
 	kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
 	mount_required("proc", "/proc", "proc", 0, NULL);
 	mount_required("sysfs", "/sys", "sysfs", 0, NULL);

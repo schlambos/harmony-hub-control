@@ -44,8 +44,11 @@ the loader sets it with `ioctl(fd, IOSSIOSPEED 0x80085402, 121200)` after
 
 ## U-Boot facts (U-Boot 1.1.4, prompt `ar7240> `)
 
-- `bootdelay=0`, `bootargs=console=none init=/sbin/init`. Press Enter or Ctrl-C
-  repeatedly while powering on to get the prompt.
+- `bootdelay=0`, `bootargs=console=none init=/sbin/init`. It still prints
+  `Hit any key to stop autoboot:  0` and checks once for a received byte. Start the
+  loader first (it sends Ctrl-C every half second while it waits), then power the hub:
+  a byte already waiting in the UART stops autoboot and gives the prompt
+  (`mon1.raw`, 2026-12-06: `Hit any key ... 0` then `ar7240> <INTERRUPT>`).
 - No `loadb`, `loady`, Ethernet or USB: the only way in is typing.
 - Enter is answered with `\r\r\n` and the prompt; Ctrl-C prints `<INTERRUPT>` and
   discards the line.
