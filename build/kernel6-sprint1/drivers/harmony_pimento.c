@@ -2,7 +2,7 @@
 /*
  * From Harmony-NG (iranl/harmony-ng, feat/kernel6-remote fc6320b, GPL-2.0),
  * build/kernel6/drivers/harmony_pimento.c. Sprint 1e changes for the stock hal: input0 under
- * /sys/devices/virtual, usbdcp attribute, tde read from GPIO 23.
+ * /sys/devices/virtual, usbdcp attribute, tde in the stock format (constant 0).
  *
  * Pair button and front light of the Logitech Harmony Hub on Linux 6.x, with the interface of
  * the stock 2.6.31 kernel's built-in "Pimento" driver that Harmony-NG uses:
@@ -11,8 +11,10 @@
  *   /sys/class/input/input0/led: red mode in bits 0-1, green in bits 2-3 (payload/source/hub_led.h)
  *       mode 0 off, 1 solid, 2 fast flash, 3 slow flash. Both flashing at one rate: out of phase
  *       (red and green alternate). Two different modes, neither off: fast is off, slow is solid.
- *   /sys/class/input/input0/tde: "<0|1> Reg: 0x<GPIO_IN>", 1 while GPIO 23 is low (the stock
- *       factory test mode flag; tde-gpios, else a constant 0)
+ *   /sys/class/input/input0/tde: "0 Reg: 0x<GPIO_OE>", always 0. Stock tde_show read GPIO 23,
+ *       but a 1 sends stock rcS.local into factory test mode, which on a hub without /sbin/nart
+ *       (and /etc in RAM) reboots forever; the pin's setup under 6.18 is unverified, so the flag
+ *       is a constant 0 as in Harmony-NG (the device tree's tde-gpios is ignored)
  *   /sys/class/input/input0/usbdcp: 1 when the boot-time probe found a USB dedicated charging
  *       port (stock ar7240_platform_init: drive GPIO 21 low then high, wait 100 us, GPIO 7 low
  *       means DCP; dcp-drive-gpios and dcp-sense-gpios)
@@ -52,7 +54,6 @@ struct pimento {
 	spinlock_t lock;
 	int value;		/* last written led value */
 	int red_mode, green_mode;
-	struct gpio_desc *tde;	/* optional */
 	void __iomem *gpio_in;	/* 0x18040000, printed in the tde "Reg:" field as stock did */
 	int usbdcp;
 	int irq;
@@ -137,9 +138,8 @@ static DEVICE_ATTR_RW(led);
 static ssize_t tde_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct pimento *p = input_get_drvdata(to_input_dev(dev));
-	int on = p->tde ? gpiod_get_value_cansleep(p->tde) : 0;
 
-	return sysfs_emit(buf, "%d Reg: 0x%x\n", on > 0, p->gpio_in ? readl(p->gpio_in) : 0);
+	return sysfs_emit(buf, "0 Reg: 0x%x\n", p->gpio_in ? readl(p->gpio_in) : 0);
 }
 static DEVICE_ATTR_RO(tde);
 
@@ -234,9 +234,6 @@ static int pimento_probe(struct platform_device *pdev)
 	if (IS_ERR(p->green))
 		return dev_err_probe(dev, PTR_ERR(p->green), "green-gpios\n");
 
-	p->tde = devm_gpiod_get_optional(dev, "tde", GPIOD_IN);
-	if (IS_ERR(p->tde))
-		p->tde = NULL;
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
 	if (res)
 		p->gpio_in = devm_ioremap(dev, res->start, resource_size(res));

@@ -171,9 +171,15 @@ def check(fd):
     if not sync(fd, 3, 0.5):
         print("prompt  : no answer yet; waiting for contact (TXD -> pad 2, RXD -> pad 4, hub powered from the Mac)", flush=True)
         waited = time.monotonic()
-        while not sync(fd, 1, 0.5):
+        # A booting hub checks for a key only once ("Hit any key to stop autoboot:  0"), and
+        # U-Boot resets its UART just before: send Ctrl-C every 20 ms so one lands in that gap.
+        buf = b""
+        while not buf.endswith(PROMPT):
             if time.monotonic() - waited > WAIT_FIRST:
                 sys.exit("no 'ar7240> ' prompt in %d s. Nothing was sent except Ctrl-C." % WAIT_FIRST)
+            write_all(fd, b"\x03")
+            buf = (buf + read_until(fd, PROMPT, 0.02))[-256:]
+        sync(fd, 3, 0.5)
     say("connected")
     print("prompt  : ar7240> reached", flush=True)
     for cmd in ("version", "printenv bootargs", "md.b 9f010000 40", "md.b 9f100000 40"):

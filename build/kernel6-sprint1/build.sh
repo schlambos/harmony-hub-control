@@ -281,8 +281,9 @@ PY
     echo "$TAG-data.tar: $(du -sb "$d" | cut -f1) bytes in kernel6/$rel ($(wc -l < "$d/load.list") modules)"
 }
 
-# load order roots, then every other module; dependencies first. harmony_pimento first: input0.
-HUB_MODULES="overlay phy-ath79-usb ci_hdrc_usb2 g_serial harmony_pimento evdev harmony_cc2544 harmony_i2s"
+# load order roots, then every other module; dependencies first. g_serial looks its functions up
+# by name (usb_f_acm, usb_f_obex, usb_f_serial: no symbol dependency), so they go before it.
+HUB_MODULES="overlay phy-ath79-usb ci_hdrc_usb2 u_serial usb_f_acm usb_f_obex usb_f_serial g_serial harmony_pimento evdev harmony_cc2544 harmony_i2s"
 
 build_malta() {
     prepare_source
