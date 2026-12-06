@@ -92,10 +92,21 @@ export function hbusDataIsEmpty(text) {
   return false;
 }
 
-/* Mirror of the shell's captureLooksEmpty() plus the empty-envelope case. */
+/* Mirror of the shell's captureLooksEmpty() plus the empty-envelope case.
+   A bare {"cmd":"ir.cap",...} status envelope carries no timing data: the
+   websocket path drops hal's binary tail, so that envelope is all it ever
+   delivers. It must read as empty, never as a raw signal. */
 export function captureLooksEmpty(text) {
   const t = String(text ?? "").trim();
-  return !t || /no payload|returned no|timeout/i.test(t) || hbusDataIsEmpty(t);
+  if (!t || /no payload|returned no|timeout/i.test(t) || hbusDataIsEmpty(t)) return true;
+  if (
+    /"cmd"\s*:\s*"ir\.cap"/i.test(t) &&
+    !/^F[0-9A-F]+(?:[PS][0-9A-F]+)+$/i.test(t) &&
+    !t.includes("G:")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /* Normalise a /api/capture reply into the signal the learn forms consume.

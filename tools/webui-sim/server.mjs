@@ -2214,8 +2214,21 @@ function irSignal(params, defaultMode) {
   const keycode = String(params.keycode ?? "").trim();
   const nec = String(params.nec ?? "").trim();
   const raw = String(params.raw ?? "").trim();
-  if (mode === "auto") mode = keycode ? "keycode" : nec ? "nec" : "raw";
-  if (mode === "raw") return raw ? { mode, protocolId, code: "", raw } : { error: "Raw command data is required." };
+  if (mode === "auto") {
+    if (keycode) mode = "keycode";
+    else if (nec) mode = "nec";
+    else if (raw) mode = "raw";
+    else return { error: "No IR signal was captured; hold the remote closer and try again." };
+  }
+  if (mode === "raw") {
+    if (!raw) return { error: "Raw command data is required." };
+    // The hub refuses anything that is not Harmony timing text: a
+    // timing-less ir.cap status envelope can never fire.
+    if (!/^F[0-9A-F]+(?:[PS][0-9A-F]+)+$/.test(raw)) {
+      return { error: "That is not IR timing data, so it was not stored." };
+    }
+    return { mode, protocolId, code: "", raw };
+  }
   if (mode === "nec") {
     const code = necKeycode(nec, protocolId);
     return code ? { mode: "keycode", protocolId, code, raw: "" } : { error: "NEC value must be 1-8 hex digits." };

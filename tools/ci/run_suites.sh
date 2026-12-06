@@ -69,6 +69,7 @@ catalog-probe|python3 tools/catalog/test_probe.py
 catalog-protocol-fetch|python3 tools/catalog/test_protocol_fetch.py
 hal-remotes|python3 -m unittest discover -s tools/hal_remotes
 send-problem|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/test_send_problem tools/send-problem-test/test_send_problem.c && $LOGS/test_send_problem
+ir-capture|sh tools/ir-capture-test/run.sh
 pairing-status|sh tools/pairing-status-test/run.sh
 pairing-engine|sh tools/pairing-engine-test/run.sh
 bt-pairing-record|sh tools/bt-pairing-record-test/run.sh

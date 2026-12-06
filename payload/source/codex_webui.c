@@ -337,6 +337,11 @@ struct bt_inventory {
 };
 
 static void analyze_capture_storage(const char *raw_code, const char *keycode_in, const char *nec_in, const char *protocol_text, char *mode_out, size_t mode_len, char *keycode_out, size_t keycode_len, char *nec_out, size_t nec_len, int *protocol_id_out, char *summary, size_t summary_len);
+static int is_harmony_raw(const char *s);
+static int capture_reply_is_empty(const char *s);
+static int hal_timings_to_raw(const unsigned char *bytes, size_t len, char *out, size_t outlen);
+static int split_bin_hex_reply(const char *reply, char *json, size_t jsonlen, char *hex, size_t hexlen);
+static int capture_ir_via_hal(char *raw, size_t rawlen);
 static int repair_known_protocols_for_current_commands(void);
 static int safe_bt_addr(const char *s);
 static int bt_type_allowed(const char *type);
@@ -6173,6 +6178,12 @@ static void analyze_capture_storage(const char *raw_code, const char *keycode_in
         } else {
             copy_text(summary, summary_len, "Decoded a hex value, but it was not valid for compact storage.");
         }
+    } else if (capture_reply_is_empty(raw_code)) {
+        /* No usable signal: blank, the hub's no-payload wording, or the
+         * timing-less {"cmd":"ir.cap",...} status envelope the websocket
+         * path leaves behind (it drops hal's binary timing tail). */
+        copy_text(mode_out, mode_len, "");
+        copy_text(summary, summary_len, "No IR signal was captured; nothing was stored.");
     } else {
         copy_text(mode_out, mode_len, "raw");
         copy_text(summary, summary_len, "No supported protocol signature found; storing raw timing data.");
@@ -6356,6 +6367,11 @@ static int update_ir_command(const char *device_id, const char *old_name, const 
             snprintf(msg, msglen, "Raw command data is required.");
             return -1;
         }
+        if (!is_harmony_raw(raw_code)) {
+            free(raw);
+            snprintf(msg, msglen, "That is not IR timing data, so it was not stored.");
+            return -1;
+        }
     } else if (strcmp(effective_mode, "nec") == 0) {
         if (build_nec_keycode(nec, protocol_id, code, sizeof(code)) != 0) {
             free(raw);
@@ -6427,11 +6443,19 @@ static int add_ir_command(const char *device_id, const char *name, const char *m
     auto_mode = strcmp(effective_mode, "auto") == 0;
     if (auto_mode) {
         analyze_capture_storage(raw_code, keycode, nec, protocol_text, effective_mode, sizeof(effective_mode), effective_keycode, sizeof(effective_keycode), effective_nec, sizeof(effective_nec), &protocol_id, storage_note, sizeof(storage_note));
+        if (!effective_mode[0]) {
+            snprintf(msg, msglen, "No IR signal was captured; hold the remote closer and try again.");
+            return -1;
+        }
     }
     code[0] = 0;
     if (strcmp(effective_mode, "raw") == 0) {
         if (!raw_code[0]) {
             snprintf(msg, msglen, "Raw command data is required.");
+            return -1;
+        }
+        if (!is_harmony_raw(raw_code)) {
+            snprintf(msg, msglen, "That is not IR timing data, so it was not stored.");
             return -1;
         }
     } else if (strcmp(effective_mode, "keycode") == 0) {
@@ -9497,9 +9521,174 @@ static void hold_release(const char *hold_id) {
     if (hold_file_exists(hold_id, "lease")) hold_write_file(hold_id, "release", "1");
 }
 
+/* A stored Raw command is Harmony timing text: F<freqHex> then P/S<hex>
+ * mark/space pairs, what harmonyRawFromTimings builds. Anything else –
+ * notably an ir.cap status envelope {"cmd":"ir.cap",...} – can never fire,
+ * so the store paths refuse it instead of saving a dead command. */
+static int is_harmony_raw(const char *s) {
+    size_t n, i;
+    if (!s || s[0] != 'F') return 0;
+    n = strlen(s);
+    if (n < 4 || n > 4096) return 0;
+    i = 1;
+    while (i < n && isxdigit((unsigned char)s[i])) i++;
+    if (i <= 1 || i >= n) return 0;
+    while (i < n) {
+        size_t start;
+        char c = s[i];
+        if (c != 'P' && c != 'S' && c != 'p' && c != 's') return 0;
+        i++;
+        start = i;
+        while (i < n && isxdigit((unsigned char)s[i])) i++;
+        if (i == start) return 0;
+    }
+    return 1;
+}
+
+/* True when an ir.cap reply carries no timing data: blank, the hub's
+ * no-payload wording, an empty data envelope, or a status-only
+ * {"cmd":"ir.cap","code":...} envelope. The websocket path drops hal's
+ * binary timing tail, so a bare status envelope is all that path ever
+ * delivers; it must never be stored as a Raw command. */
+static int capture_reply_is_empty(const char *s) {
+    if (!s) return 1;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (!*s) return 1;
+    if (contains_ci(s, "no payload") || contains_ci(s, "returned no") ||
+        contains_ci(s, "timeout") || contains_ci(s, "timed out")) return 1;
+    if (is_harmony_raw(s)) return 0;
+    if (strstr(s, "G:")) return 0;
+    return 1;
+}
+
+/* Split a codex_hal_ltcp --bin-hex reply ("<json>\nBINHEX:<hex>\n", or plain
+ * JSON when no binary arrived) into its parts. Returns 1 with binary hex,
+ * 0 without, -1 on no reply. */
+static int split_bin_hex_reply(const char *reply, char *json, size_t jsonlen, char *hex, size_t hexlen) {
+    const char *marker, *h;
+    size_t n;
+    if (json && jsonlen) json[0] = 0;
+    if (hex && hexlen) hex[0] = 0;
+    if (!reply) return -1;
+    while (*reply && isspace((unsigned char)*reply)) reply++;
+    if (!*reply) return -1;
+    marker = strstr(reply, "BINHEX:");
+    if (!marker) {
+        if (json && jsonlen) copy_text(json, jsonlen, reply);
+        return 0;
+    }
+    if (json && jsonlen) {
+        n = (size_t)(marker - reply);
+        while (n && isspace((unsigned char)reply[n - 1])) n--;
+        if (n >= jsonlen) n = jsonlen - 1;
+        memcpy(json, reply, n);
+        json[n] = 0;
+    }
+    h = marker + 7;
+    if (hex && hexlen) {
+        size_t w = 0;
+        while (*h && w + 1 < hexlen) {
+            if (!isspace((unsigned char)*h)) hex[w++] = *h;
+            h++;
+        }
+        hex[w] = 0;
+    }
+    return 1;
+}
+
+/* Decode hal's ir.cap u16 timing array (big-endian bytes: header
+ * [pulse_us, mark_us, pulses] then alternating space/mark durations, with a
+ * duration above 0x8000 split into 0x8000 continuation chunks each followed
+ * by a 0/0x8000 flag word) into Harmony F...P/S... timing text. The first
+ * mark lives in the header; the array that follows starts with a space and
+ * ends with the closing gap. Returns 0 on success. */
+static int hal_timings_to_raw(const unsigned char *bytes, size_t len, char *out, size_t outlen) {
+    unsigned long vals[2100];
+    size_t nvals = 0, wi, nwords, i, pos = 0;
+    unsigned long pulse_w, mark0, pulses, acc = 0, freq = 38000UL;
+    int n;
+    if (!bytes || !out || outlen < 8 || (len % 2) != 0) return -1;
+    nwords = len / 2;
+    if (nwords < 4 || nwords > 2050) return -1;
+    pulse_w = ((unsigned long)bytes[0] << 8) | bytes[1];
+    mark0 = ((unsigned long)bytes[2] << 8) | bytes[3];
+    pulses = ((unsigned long)bytes[4] << 8) | bytes[5];
+    if (mark0 == 0 || mark0 > 0xFFFFFUL) return -1;
+    if (pulses > 1 && mark0 > pulse_w) {
+        unsigned long period = (mark0 - pulse_w) / (pulses - 1);
+        if (period >= 16 && period <= 100) freq = 1000000UL / period;
+    }
+    vals[nvals++] = mark0;
+    for (wi = 3; wi < nwords; wi++) {
+        unsigned long w = ((unsigned long)bytes[wi * 2] << 8) | bytes[wi * 2 + 1];
+        if (w == 0x8000UL && wi + 1 < nwords) {
+            unsigned long flag = ((unsigned long)bytes[wi * 2 + 2] << 8) | bytes[wi * 2 + 3];
+            if (flag == 0 || flag == 0x8000UL) {
+                acc += 0x8000UL;
+                wi++;
+                continue;
+            }
+        }
+        {
+            unsigned long dur = acc + w;
+            acc = 0;
+            if (dur < 1) dur = 1;
+            if (dur > 0xFFFFFUL) dur = 0xFFFFFUL;
+            if (nvals >= sizeof(vals) / sizeof(vals[0])) return -1;
+            vals[nvals++] = dur;
+        }
+    }
+    if (acc != 0 || (nvals % 2) != 0) return -1;
+    if (7 + nvals * 6 >= outlen || 7 + nvals * 6 > 4096) return -1;
+    n = snprintf(out, outlen, "F%lX", freq);
+    if (n < 0 || (size_t)n >= outlen) return -1;
+    pos = (size_t)n;
+    for (i = 0; i < nvals; i++) {
+        n = snprintf(out + pos, outlen - pos, "%c%lX", (i % 2 == 0) ? 'P' : 'S', vals[i]);
+        if (n < 0 || (size_t)n >= outlen - pos) return -1;
+        pos += (size_t)n;
+    }
+    return 0;
+}
+
+/* Capture through hal directly: hal's binary timing tail never survives the
+ * websocket path (its sendResponse drops response.data.binary), so ir.cap
+ * over codex_hbus only ever returns the status envelope. Returns 0 with the
+ * Harmony timing text in raw, or -1 when nothing usable arrived. */
+static int capture_ir_via_hal(char *raw, size_t rawlen) {
+    char reply[16384], json[512], hex[9000];
+    unsigned char bytes[4100];
+    size_t nbytes = 0, i;
+    char cmd[256];
+    int split;
+    if (!raw || rawlen < 8) return -1;
+    raw[0] = 0;
+    snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " 'ir.cap' '{\"timeout\":15000}' 20 --bin-hex 2>&1");
+    run_cmd(cmd, reply, sizeof(reply));
+    split = split_bin_hex_reply(reply, json, sizeof(json), hex, sizeof(hex));
+    if (split < 0 || !hex[0] || (strlen(hex) & 1) != 0) return -1;
+    if (strstr(json, "\"code\"") && json_int(json, "code", -1) != 200) return -1;
+    for (i = 0; i < strlen(hex); i += 2) {
+        int hi = hexval(hex[i]), lo = hexval(hex[i + 1]);
+        if (hi < 0 || lo < 0 || nbytes >= sizeof(bytes)) return -1;
+        bytes[nbytes++] = (unsigned char)((hi << 4) | lo);
+    }
+    if (hal_timings_to_raw(bytes, nbytes, raw, rawlen) != 0) return -1;
+    return 0;
+}
+
 static void capture_ir_command_action(char *out, size_t outlen) {
     char hub_id[64];
     char esc_id[128], cmd[512];
+    char hal_raw[4096];
+    /* hal's binary timing tail never survives the websocket path (its
+     * sendResponse drops response.data.binary), so ask hal directly first.
+     * Only a real timing string counts: anything else falls through to the
+     * old path for its diagnostic text, which the store path refuses. */
+    if (capture_ir_via_hal(hal_raw, sizeof(hal_raw)) == 0 && hal_raw[0]) {
+        copy_text(out, outlen, hal_raw);
+        return;
+    }
     if (!load_hub_id(hub_id, sizeof(hub_id))) {
         snprintf(out, outlen, "Hub ID is missing. Re-run the root tool or reinstall with the numeric Hub ID printed as hub_id=...");
         return;
@@ -9560,7 +9749,7 @@ static void page_end(FILE *f) {
         "document.querySelectorAll('[data-view-target]').forEach(b=>b.addEventListener('click',()=>showView(b.dataset.viewTarget)));"
         "showView((location.hash||'#overview').slice(1));"
         "const importFile=$('importFile');if(importFile){importFile.addEventListener('change',()=>{const file=importFile.files&&importFile.files[0];if(!file)return;const reader=new FileReader();reader.onload=()=>{const box=document.querySelector('textarea[name=payload]');if(box)box.value=reader.result||''};reader.readAsText(file);});}"
-        "const cap=$('captureNow');if(cap){cap.addEventListener('click',async()=>{const s=$('captureStatus'),raw=$('captureRaw');try{s.textContent='capturing...';const r=await fetch('/api/capture',{method:'POST'});const j=await r.json();raw.value=j.raw||'';s.textContent=j.raw?'capture received':'no capture payload';}catch(e){s.textContent='capture failed';}});}"
+        "const cap=$('captureNow');if(cap){cap.addEventListener('click',async()=>{const s=$('captureStatus'),raw=$('captureRaw');try{s.textContent='capturing...';const r=await fetch('/api/capture',{method:'POST'});const j=await r.json();raw.value=j.mode?(j.raw||''):'';s.textContent=j.mode?'capture received':'no capture payload';}catch(e){s.textContent='capture failed';}});}"
         "let wizardInventory=null;"
         "function plainText(html){return String(html||'').replace(/<script[\\s\\S]*?<\\/script>/gi,'').replace(/<style[\\s\\S]*?<\\/style>/gi,'').replace(/<[^>]+>/g,' ').replace(/\\s+/g,' ').trim();}"
         "function escHtml(s){return String(s||'').replace(/[&<>\"']/g,c=>c==='&'?'&amp;':c==='<'?'&lt;':c==='>'?'&gt;':c==='\"'?'&quot;':'&#39;');}"
@@ -9572,7 +9761,7 @@ static void page_end(FILE *f) {
         "function keyProtocol(k){return /MemorexO1/i.test(k||'')?'679':'2';}"
         "function extractKeycode(t){const m=String(t||'').match(/G:[^\\r\\n\"'<>]+?:\\d+/);return m?m[0].replace(/,$/,'').trim():'';}"
         "function extractNecHex(t){t=String(t||'').trim();let m=t.match(/^0x([0-9a-f]{1,8})$/i)||t.match(/^([0-9a-f]{1,8})$/i);if(m)return m[1].toUpperCase();m=t.match(/0x([0-9a-f]{8})(?![0-9a-f])/i);if(m)return m[1].toUpperCase();if(/nec|samsung|toshiba|memorex|protocol|keycode/i.test(t)){m=t.match(/(^|[^0-9a-f])([0-9a-f]{8})(?![0-9a-f])/i);if(m)return m[2].toUpperCase();}return '';}"
-        "function captureLooksEmpty(t){return !String(t||'').trim()||/no payload|returned no|timeout/i.test(t);}"
+        "function captureLooksEmpty(t){t=String(t||'').trim();if(!t||/no payload|returned no|timeout/i.test(t))return true;if(/\"cmd\"\\s*:\\s*\"ir\\.cap\"/i.test(t)&&!/^F[0-9A-F]+(?:[PS][0-9A-F]+)+$/i.test(t)&&t.indexOf('G:')<0)return true;try{const j=JSON.parse(t);if(j&&typeof j==='object'&&'data' in j){const d=j.data;return d==null||(typeof d==='object'&&Object.keys(d).length===0);}}catch(e){}return false;}"
         "function applyCaptureAnalysis(j,text){text=String(text||j?.raw||'').trim();if(captureLooksEmpty(text))return false;const mode=$('wizardMode'),proto=$('wizardProtocol'),raw=$('wizardRaw'),key=$('wizardKeycode'),nec=$('wizardNec');if(raw)raw.value=text;let bestMode=j?.mode||'',bestKey=j?.keycode||'',bestNec=j?.nec||'',note=j?.analysis||'';if(!bestKey)bestKey=extractKeycode(text);if(!bestNec)bestNec=extractNecHex(text);if(bestKey){if(key)key.value=bestKey;if(proto)proto.value=String(j?.protocolId||keyProtocol(bestKey));if(mode)mode.value='keycode';wizStatus('wizardLearnStatus',note||'decoded a compact Harmony code');return true;}if(bestNec){if(nec)nec.value=bestNec;if(key)key.value='';if(proto)proto.value=String(j?.protocolId||keyProtocol(text));if(mode)mode.value='nec';wizStatus('wizardLearnStatus',note||'decoded an NEC-style code');return true;}if(mode)mode.value='raw';wizStatus('wizardLearnStatus',note||'captured timing data; storing as raw replay');return true;}"
         "async function loadWizardInventory(){try{const r=await fetch('/api/inventory');wizardInventory=await r.json();}catch(e){wizardInventory=null;}populateVerifyCommands();}"
         "function selectedDeviceId(id){const el=$(id);return el?el.value:'';}"
