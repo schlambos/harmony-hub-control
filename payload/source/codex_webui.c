@@ -9596,16 +9596,26 @@ static int split_bin_hex_reply(const char *reply, char *json, size_t jsonlen, ch
     return 1;
 }
 
-/* Decode hal's ir.cap u16 timing array (big-endian bytes: header
- * [pulse_us, mark_us, pulses] then alternating space/mark durations, with a
- * duration above 0x8000 split into 0x8000 continuation chunks each followed
- * by a 0/0x8000 flag word) into Harmony F...P/S... timing text. The first
- * mark lives in the header; the array that follows starts with a space and
- * ends with the closing gap. Returns 0 on success. */
+/* Decode hal's ir.cap u16 timing array into Harmony F...P/S... timing text.
+ * Layout, from hal's ir_read (0x423fa4), its edge sampler (0x423250) and
+ * update_symbol (0x423108); hal samples at 1500 ns per bit and scales every
+ * duration to microseconds:
+ *   word 0  first carrier pulse width (us)
+ *   word 1  first mark (us)
+ *   word 2  carrier pulses in the first mark (a count, not scaled)
+ *   then    S0 M1 S1 M2 ... Mn Tail
+ * Each Sk is mark k PLUS the gap after it (the sampler adds the gap run to
+ * the mark's total), so the space is Sk - Mk. Tail is the bare trailing
+ * silence. A value above 0x8000 goes out as 0x8000 chunks, each followed by
+ * a flag word (0x0000 inside a space, 0x8000 inside a mark), then the
+ * remainder. hal reports no carrier frequency; it is derived the way hal's
+ * own loopback test does: pulses-1 periods span mark0 minus one pulse.
+ * Returns 0 on success. */
 static int hal_timings_to_raw(const unsigned char *bytes, size_t len, char *out, size_t outlen) {
     unsigned long vals[2100];
-    size_t nvals = 0, wi, nwords, i, pos = 0;
-    unsigned long pulse_w, mark0, pulses, acc = 0, freq = 38000UL;
+    size_t nvals = 0, wi, nwords, i, pos = 0, nraw = 0;
+    unsigned long pulse_w, mark0, pulses, freq = 38000UL;
+    unsigned long last_mark, pending = 0;
     int n;
     if (!bytes || !out || outlen < 8 || (len % 2) != 0) return -1;
     nwords = len / 2;
@@ -9615,30 +9625,51 @@ static int hal_timings_to_raw(const unsigned char *bytes, size_t len, char *out,
     pulses = ((unsigned long)bytes[4] << 8) | bytes[5];
     if (mark0 == 0 || mark0 > 0xFFFFFUL) return -1;
     if (pulses > 1 && mark0 > pulse_w) {
-        unsigned long period = (mark0 - pulse_w) / (pulses - 1);
-        if (period >= 16 && period <= 100) freq = 1000000UL / period;
+        unsigned long long span = (unsigned long long)(mark0 - pulse_w);
+        unsigned long long f = ((unsigned long long)(pulses - 1) * 1000000ULL + span / 2) / span;
+        if (f >= 10000ULL && f <= 62500ULL) freq = (unsigned long)f;
     }
     vals[nvals++] = mark0;
+    last_mark = mark0;
+    /* Undo the 0x8000 chunking; after the header, durations alternate
+     * space, mark, ..., ending on the tail (a space). A space is held until
+     * the next mark proves it was an Sk, not the tail. */
     for (wi = 3; wi < nwords; wi++) {
-        unsigned long w = ((unsigned long)bytes[wi * 2] << 8) | bytes[wi * 2 + 1];
-        if (w == 0x8000UL && wi + 1 < nwords) {
-            unsigned long flag = ((unsigned long)bytes[wi * 2 + 2] << 8) | bytes[wi * 2 + 3];
-            if (flag == 0 || flag == 0x8000UL) {
-                acc += 0x8000UL;
-                wi++;
-                continue;
+        unsigned long acc = 0, w, dur;
+        int is_mark = (nraw % 2) != 0;
+        for (;;) {
+            w = ((unsigned long)bytes[wi * 2] << 8) | bytes[wi * 2 + 1];
+            if (w == 0x8000UL && wi + 2 < nwords) {
+                unsigned long flag = ((unsigned long)bytes[wi * 2 + 2] << 8) | bytes[wi * 2 + 3];
+                if (flag == (is_mark ? 0x8000UL : 0x0000UL)) {
+                    acc += 0x8000UL;
+                    wi += 2;
+                    continue;
+                }
             }
+            break;
         }
-        {
-            unsigned long dur = acc + w;
-            acc = 0;
-            if (dur < 1) dur = 1;
-            if (dur > 0xFFFFFUL) dur = 0xFFFFFUL;
-            if (nvals >= sizeof(vals) / sizeof(vals[0])) return -1;
-            vals[nvals++] = dur;
+        dur = acc + w;
+        nraw++;
+        if (!is_mark) {
+            pending = dur;
+            continue;
         }
+        /* pending was S(k) = mark k + gap k. */
+        if (pending <= last_mark) return -1;
+        if (nvals + 2 > sizeof(vals) / sizeof(vals[0])) return -1;
+        vals[nvals++] = pending - last_mark;
+        vals[nvals++] = dur ? dur : 1;
+        last_mark = dur;
     }
-    if (acc != 0 || (nvals % 2) != 0) return -1;
+    /* S0 M1 ... Mn Tail: an odd count; the held space is the bare tail. */
+    if ((nraw % 2) == 0) return -1;
+    if (nvals >= sizeof(vals) / sizeof(vals[0])) return -1;
+    vals[nvals++] = pending ? pending : 1;
+    for (i = 0; i < nvals; i++) {
+        if (vals[i] > 0xFFFFFUL) vals[i] = 0xFFFFFUL;
+    }
+    if ((nvals % 2) != 0) return -1;
     if (7 + nvals * 6 >= outlen || 7 + nvals * 6 > 4096) return -1;
     n = snprintf(out, outlen, "F%lX", freq);
     if (n < 0 || (size_t)n >= outlen) return -1;
