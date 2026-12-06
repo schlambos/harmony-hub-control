@@ -164,6 +164,12 @@ describe("hbusDataIsEmpty / captureLooksEmpty", () => {
     assert.equal(captureLooksEmpty('{"data":{}}'), true);
     assert.equal(captureLooksEmpty("F38000 P100 S200"), false);
   });
+
+  it("a timing-less ir.cap status envelope reads empty (ha-melodious#30)", () => {
+    const status = '{"cmd":"ir.cap","code":200,"id":"codex-1796457197-763667-3157"}';
+    assert.equal(captureLooksEmpty(status), true);
+    assert.equal(captureLooksEmpty("F61A8P384S1C2P384S1C2"), false);
+  });
 });
 
 describe("analyzeCapture", () => {
@@ -193,6 +199,16 @@ describe("analyzeCapture", () => {
     assert.equal(r.empty, false);
     assert.equal(r.mode, "raw");
     assert.equal(r.raw, "F38000 P100 S200");
+  });
+
+  it("a timing-less ir.cap status envelope is empty, never raw", () => {
+    const r = analyzeCapture({
+      raw: '{"cmd":"ir.cap","code":200,"id":"codex-1796457197-763667-3157"}',
+      keycode: "",
+      nec: "",
+    });
+    assert.equal(r.empty, true);
+    assert.equal(r.mode, "");
   });
 
   it("defaults protocolId to 2 when missing or invalid", () => {

@@ -176,7 +176,10 @@ object IrProtocolTools {
         val nec = jsonObj["nec"]?.jsonPrimitive?.content?.trim().orEmpty()
         val looksEmpty = raw.isEmpty() ||
             Regex("no payload|returned no|timeout", RegexOption.IGNORE_CASE).containsMatchIn(raw) ||
-            hbusDataIsEmpty(raw)
+            hbusDataIsEmpty(raw) ||
+            (Regex("\"cmd\"\\s*:\\s*\"ir\\.cap\"", RegexOption.IGNORE_CASE).containsMatchIn(raw) &&
+                !Regex("^F[0-9A-F]+(?:[PS][0-9A-F]+)+$", RegexOption.IGNORE_CASE).matches(raw) &&
+                !raw.contains("G:"))
         val mode = when {
             keycode.isNotEmpty() -> "keycode"
             nec.isNotEmpty() -> "nec"
