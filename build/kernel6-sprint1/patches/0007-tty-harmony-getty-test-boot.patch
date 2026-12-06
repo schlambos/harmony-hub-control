@@ -1,0 +1,87 @@
+diff -ruN a/drivers/tty/harmony_getty.c b/drivers/tty/harmony_getty.c
+--- a/drivers/tty/harmony_getty.c
++++ b/drivers/tty/harmony_getty.c
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Logitech Harmony Hub test boot: a getty started by the kernel.
++ *
++ * The stock Hub root file system boots with an inittab that has no console entry (the stock
++ * kernel passes console=none). A test kernel that boots it unchanged still needs a shell on its
++ * console, the USB serial gadget (ttyGS0): once init runs, this starts
++ * "<path> -n -l /bin/sh 115200 <tty>" as a usermode helper, and again whenever it exits.
++ * Parameters: harmony_getty.tty= (default ttyGS0, empty: off), harmony_getty.path= (default
++ * /sbin/getty, the stock BusyBox getty). No login: test kernels only.
++ */
++#include <linux/delay.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/kthread.h>
++#include <linux/moduleparam.h>
++#include <linux/umh.h>
++
++static char *tty = "ttyGS0";
++module_param(tty, charp, 0444);
++static char *path = "/sbin/getty";
++module_param(path, charp, 0444);
++
++static int harmony_getty_thread(void *unused)
++{
++	char *envp[] = { "HOME=/", "TERM=vt100", "PATH=/sbin:/bin:/usr/sbin:/usr/bin", NULL };
++	char *argv[] = { path, "-n", "-l", "/bin/sh", "115200", tty, NULL };
++	unsigned int runs = 0;
++	int ret;
++
++	/* the root file system is mounted and init runs from SYSTEM_RUNNING on */
++	while (system_state != SYSTEM_RUNNING)
++		msleep(500);
++
++	for (;;) {
++		ret = call_usermodehelper(path, argv, envp, UMH_WAIT_PROC);
++		if (runs++ < 10)
++			pr_info("harmony-getty: %s on %s exited (%d)\n", path, tty, ret);
++		msleep(ret ? 10000 : 1000);
++	}
++	return 0;
++}
++
++static int __init harmony_getty_init(void)
++{
++	if (tty && tty[0])
++		kthread_run(harmony_getty_thread, NULL, "harmony-getty");
++	return 0;
++}
++late_initcall(harmony_getty_init);
+diff -ruN a/drivers/tty/Kconfig b/drivers/tty/Kconfig
+--- a/drivers/tty/Kconfig
++++ b/drivers/tty/Kconfig
+@@ -424,6 +424,18 @@
+ 	  To compile this driver as a module, choose M here: the module will be
+ 	  called rpmsg_tty.
+ 
++config HARMONY_GETTY
++	bool "Harmony Hub test boot: getty spawned by the kernel"
++	help
++	  Starts "getty -n -l /bin/sh 115200 <tty>" from the kernel (usermode
++	  helper) once init runs, and again whenever it exits, so a test kernel
++	  booting a root file system whose inittab has no console entry still
++	  gives a shell on that tty (harmony_getty.tty=, default ttyGS0: the
++	  USB serial gadget; harmony_getty.path=, default /sbin/getty).
++	  No login: for test kernels only.
++
++	  If unsure, say N.
++
+ endif # TTY
+ 
+ source "drivers/tty/serdev/Kconfig"
+diff -ruN a/drivers/tty/Makefile b/drivers/tty/Makefile
+--- a/drivers/tty/Makefile
++++ b/drivers/tty/Makefile
+@@ -21,6 +21,7 @@
+ obj-$(CONFIG_MOXA_SMARTIO)	+= mxser.o
+ obj-$(CONFIG_NOZOMI)		+= nozomi.o
+ obj-$(CONFIG_NULL_TTY)	        += ttynull.o
++obj-$(CONFIG_HARMONY_GETTY)	+= harmony_getty.o
+ obj-$(CONFIG_SYNCLINK_GT)	+= synclink_gt.o
+ obj-$(CONFIG_PPC_EPAPR_HV_BYTECHAN) += ehv_bytechan.o
+ obj-$(CONFIG_GOLDFISH_TTY)	+= goldfish.o

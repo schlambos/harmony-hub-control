@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Sprint 1c Gate 2 checks, offline, before any flash write.
+
+    validate.py --out out --backup ~/Repos/harmony/hub2-flash-backup-2026-12-05
+
+Reads (all from build.sh / qemu/qemu_test.sh output in --out):
+  harmony-hub-k6s1c.uImage, harmony-hub-k6s1c.config, harmony-hub-k6s1c.System.map,
+  config-diff.txt, qemu/fs-test.log, qemu/boot-test.log, qemu/stock-fs.tar
+and from --backup: mtd1.bin (the stock kernel U-Boot accepted), hub-info.txt (/proc/mtd).
+
+The device tree checked is the one inside the image (LZMA payload, appended DTB), not a side file.
+Prints one line per check and a PASS/FAIL per Gate 2 item; exit status 1 if any item fails.
+"""
+import argparse
+import lzma
+import os
+import re
+import struct
+import sys
+import tarfile
+import zlib
+
+SLOT = 0x1E0000
+UIMAGE_MAGIC = 0x27051956
+IH_OS_LINUX, IH_ARCH_MIPS, IH_TYPE_KERNEL, IH_COMP_LZMA = 5, 5, 2, 3
+WRITABLE = {'kernel', 'kernel2'}
+
+results = {}
+
+
+def check(item, ok, msg):
+    print(f"  [{'ok' if ok else 'FAIL'}] {msg}")
+    results.setdefault(item, []).append(bool(ok))
+    return ok
+
+
+def parse_uimage(data):
+    hdr = data[:64]
+    magic, hcrc, ts, size, load, entry, dcrc, os_, arch, typ, comp = struct.unpack('>7I4B', hdr[:32])
+    name = hdr[32:64].split(b'\0')[0].decode('latin-1')
+    h = bytearray(hdr)
+    h[4:8] = b'\0\0\0\0'
+    return {
+        'magic': magic, 'hcrc_ok': zlib.crc32(h) & 0xffffffff == hcrc, 'size': size, 'load': load,
+        'entry': entry, 'dcrc_ok': zlib.crc32(data[64:64 + size]) & 0xffffffff == dcrc,
+        'os': os_, 'arch': arch, 'type': typ, 'comp': comp, 'name': name, 'time': ts,
+        'payload': data[64:64 + size],
+    }
+
+
+def parse_fdt(blob):
+    """Minimal flattened device tree parser: {path: {prop: bytes}}."""
+    magic, total, off_struct, off_strings = struct.unpack('>4I', blob[:16])
+    assert magic == 0xd00dfeed
+    strings = blob[off_strings:]
+    nodes, path, pos = {}, [], off_struct
+    while True:
+        tok = struct.unpack('>I', blob[pos:pos + 4])[0]
+        pos += 4
+        if tok == 1:
+            end = blob.index(b'\0', pos)
+            path.append(blob[pos:end].decode())
+            pos = (end + 4) & ~3
+            nodes['/' + '/'.join(p for p in path if p)] = {}
+        elif tok == 2:
+            path.pop()
+        elif tok == 3:
+            ln, nameoff = struct.unpack('>II', blob[pos:pos + 8])
+            pos += 8
+            name = strings[nameoff:strings.index(b'\0', nameoff)].decode()
+            nodes['/' + '/'.join(p for p in path if p)][name] = blob[pos:pos + ln]
+            pos = (pos + ln + 3) & ~3
+        elif tok == 4:
+            continue
+        elif tok == 9:
+            return nodes
+        else:
+            raise ValueError(f'bad FDT token {tok}')
+
+
+def stock_mtd(hub_info):
+    parts, off = [], 0
+    for line in open(hub_info):
+        m = re.match(r'^mtd(\d+): ([0-9a-f]+) ([0-9a-f]+) "(.+)"', line)
+        if m:
+            size = int(m.group(2), 16)
+            parts.append((int(m.group(1)), m.group(4), off, size, int(m.group(3), 16)))
+            off += size
+    return parts
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--out', required=True, help='build.sh/qemu_test.sh output (qemu/ logs)')
+    ap.add_argument('--image-dir', help='image, .config, System.map, config-diff.txt (default: --out; '
+                    'out/<trial> for a size trial)')
+    ap.add_argument('--backup', required=True)
+    a = ap.parse_args()
+    out = a.out
+    imgdir = a.image_dir or out
+
+    print('== 1. Image (uImage for mtd1+mtd2, header vs the stock image U-Boot boots)')
+    img = open(os.path.join(imgdir, 'harmony-hub-k6s1c.uImage'), 'rb').read()
+    stock = parse_uimage(open(os.path.join(a.backup, 'mtd1.bin'), 'rb').read())
+    cand = parse_uimage(img)
+    check(1, stock['magic'] == UIMAGE_MAGIC and stock['hcrc_ok'] and stock['dcrc_ok'],
+          f"stock mtd1: magic/CRCs valid, '{stock['name']}' load {stock['load']:#x} entry {stock['entry']:#x}")
+    check(1, len(img) <= SLOT and 64 + cand['size'] == len(img),
+           f"size {len(img)} bytes (header included) <= {SLOT} (mtd1+mtd2), {SLOT - len(img)} free")
+    check(1, cand['magic'] == UIMAGE_MAGIC, f"magic {cand['magic']:#010x}")
+    check(1, cand['hcrc_ok'], 'header CRC')
+    check(1, cand['dcrc_ok'], 'data CRC')
+    for f, want in (('arch', IH_ARCH_MIPS), ('os', IH_OS_LINUX), ('type', IH_TYPE_KERNEL), ('comp', IH_COMP_LZMA)):
+        check(1, cand[f] == stock[f] == want, f"{f} {cand[f]} == stock {stock[f]}")
+    p, sp = cand['payload'], stock['payload']
+    check(1, p[0] == sp[0] == 0x5d and p[1:5] == sp[1:5],
+          f"LZMA header like stock: props {p[0]:#x}, dict {struct.unpack('<I', p[1:5])[0]}")
+    usize = struct.unpack('<Q', p[5:13])[0]
+    check(1, usize != 2**64 - 1, f"LZMA uncompressed size in header: {usize} (stock {struct.unpack('<Q', sp[5:13])[0]})")
+    raw = lzma.decompress(p, format=lzma.FORMAT_ALONE)
+    check(1, len(raw) == usize, f"payload decompresses to {len(raw)} bytes")
+    smap = {}
+    for line in open(os.path.join(imgdir, 'harmony-hub-k6s1c.System.map')):
+        addr, _, sym = line.split()[:3]
+        smap[sym] = int(addr, 16) & 0xffffffff
+    check(1, cand['load'] == smap['_text'], f"load {cand['load']:#x} == _text (vmlinux.bin link address)")
+    check(1, cand['entry'] == smap['kernel_entry'] and cand['load'] <= cand['entry'] < cand['load'] + usize,
+          f"entry {cand['entry']:#x} == kernel_entry, inside the unpacked image")
+    check(1, 0x80000000 <= cand['load'] and cand['load'] + usize < 0x81e00000,
+          f"unpacked image {cand['load']:#x}-{cand['load'] + usize:#x}: KSEG0 RAM, below ramoops (30 MB)")
+
+    print('== 2. Partition map (device tree inside the image vs stock /proc/mtd)')
+    dtb_off = max(m.start() for m in re.finditer(b'\xd0\x0d\xfe\xed', raw))
+    total = struct.unpack('>I', raw[dtb_off + 4:dtb_off + 8])[0]
+    check(2, dtb_off + total == len(raw), f"DTB appended at the end of the image ({total} bytes at {dtb_off:#x})")
+    fdt = parse_fdt(raw[dtb_off:dtb_off + total])
+    pnode = [k for k, v in fdt.items() if v.get('compatible', b'').startswith(b'fixed-partitions')]
+    check(2, len(pnode) == 1, f"one fixed-partitions node: {pnode}")
+    dt_parts = []
+    for k, v in fdt.items():
+        if k.rsplit('/', 1)[0] == pnode[0] and k.rsplit('/', 1)[1].startswith('partition@'):
+            off, size = struct.unpack('>II', v['reg'])
+            dt_parts.append((off, size, v['label'].rstrip(b'\0').decode(), 'read-only' in v))
+    dt_parts.sort()
+    stock_parts = stock_mtd(os.path.join(a.backup, 'hub-info.txt'))
+    check(2, len(dt_parts) == len(stock_parts) == 7, f"{len(dt_parts)} partitions in DTS, {len(stock_parts)} in /proc/mtd")
+    for (n, name, soff, ssize, _), (off, size, label, ro) in zip(stock_parts, dt_parts):
+        check(2, (soff, ssize, name) == (off, size, label),
+              f"mtd{n} {label:8s} {off:#09x}+{size:#09x} == stock {name} {soff:#09x}+{ssize:#09x}")
+        want_ro = name not in WRITABLE
+        check(2, ro == want_ro, f"mtd{n} {label} should be {'read-only' if want_ro else 'writable'}")
+    check(2, dt_parts[-1][0] + dt_parts[-1][1] == 0x1000000, 'partitions end at 16 MB')
+
+    print('== 3. Root (stock mtd3, squashfs 4.0 LZMA, unchanged) in QEMU')
+    fs_log = open(os.path.join(out, 'qemu', 'fs-test.log'), errors='replace').read()
+    res = dict(re.findall(r'^RESULT (\S+?)=(\S+)', fs_log, re.M))
+    res.update(re.findall(r'(\w+)=(\d+)', ' '.join(l for l in fs_log.splitlines() if l.startswith('RESULT'))))
+    mtd3 = open(os.path.join(a.backup, 'mtd3.bin'), 'rb').read(32)
+    check(3, mtd3[:4] == b'hsqs' and struct.unpack('<H', mtd3[20:22])[0] == 2 and struct.unpack('<HH', mtd3[28:32]) == (4, 0),
+          'backup mtd3.bin: squashfs 4.0, compression id 2 (lzma)')
+    check(3, 'squashfs: version 4.0' in fs_log or 'squashfs' in fs_log.lower(), 'QEMU kernel log mentions squashfs')
+    check(3, res.get('root_mount') == 'OK', f"mount -t squashfs -o ro /dev/mtdblock3: {res.get('root_mount')}")
+    check(3, int(res.get('root_files', 0)) > 100 and res.get('read_errors') is not None,
+          f"files read: {res.get('root_files')}")
+    root_err = re.search(r'RESULT root_files=\d+ read_errors=(\d+)', fs_log)
+    check(3, root_err and root_err.group(1) == '0', f"root read errors: {root_err.group(1) if root_err else '?'}")
+    check(3, res.get('dmesg_squashfs_jffs2_errors') == '0', f"squashfs/jffs2 errors in dmesg: {res.get('dmesg_squashfs_jffs2_errors')}")
+    check(3, res.get('partitions_unchanged') == 'YES',
+          'MD5 of mtd0-mtd6 read in the guest before and after the mounts == backup')
+    names = set()
+    with tarfile.open(os.path.join(out, 'qemu', 'stock-fs.tar')) as t:
+        for m in t:
+            names.add(m.name.lstrip('./'))
+    for want in ('root/sbin/init', 'root/etc/init.d'):
+        check(3, want in names, f"exported tree has /{want.split('/', 1)[1]}")
+    hal = sorted(n for n in names if n.startswith('root/') and os.path.basename(n) == 'hal')
+    check(3, bool(hal), f"hal: {', '.join('/' + h.split('/', 1)[1] for h in hal)}")
+
+    print('== 4. Data (mtd4 JFFS2, big endian, read only) in QEMU')
+    data_err = re.search(r'RESULT data_files=(\d+) read_errors=(\d+)', fs_log)
+    check(4, res.get('data_mount') == 'OK', f"mount -t jffs2 -o ro /dev/mtdblock4: {res.get('data_mount')}")
+    check(4, data_err and data_err.group(2) == '0', f"data files read: {data_err.group(1) if data_err else '?'}, errors {data_err.group(2) if data_err else '?'}")
+    cache_err = re.search(r'RESULT cache_files=(\d+) read_errors=(\d+)', fs_log)
+    check(4, res.get('cache_mount') == 'OK' and cache_err and cache_err.group(2) == '0',
+          f"cache (mtd5) mounts too: {res.get('cache_mount')}, files {cache_err.group(1) if cache_err else '?'}")
+    check(4, not re.search(r'^jffs2:.*(error|failed|Magic bitmask 0x1985 not found)', fs_log, re.I | re.M),
+          'no JFFS2 errors or CRC failures in the kernel log')
+    with tarfile.open(os.path.join(out, 'qemu', 'stock-fs.tar')) as t:
+        rcs = t.extractfile('root/etc/init.d/rcS').read().decode()
+        fstab = t.extractfile('root/etc/fstab').read().decode()
+    check(4, not re.search(r'mtdblock|jffs2|flash_erase|mkfs|/dev/mtd', rcs), 'stock rcS mounts and erases no flash partition')
+    check(4, not re.search(r'mtdblock|jffs2', fstab), 'stock fstab (mount -a) has no flash partition')
+    print('  Unionfs whiteouts in backed-up mtd4 (relative to the merged /):')
+    for marker in sorted(n for n in names if n.startswith('data/') and n.rsplit('/', 1)[-1].startswith('.wh.')):
+        parent, base = marker.rsplit('/', 1)
+        lower = 'root' + parent[4:] + '/'
+        if base == '.wh.__dir_opaque':
+            hidden = sorted(n[4:] for n in names if n.startswith(lower) and 'data/' + n[5:] not in names)
+            meaning = 'opaque directory'
+        else:
+            target = lower + base[4:]
+            hidden = [target[4:]] if target in names else []
+            meaning = f'whiteout of {target[4:]}'
+        print(f"    {marker[4:]}: {meaning}; {'hides ' + ', '.join(hidden) if hidden else 'no stock entry hidden'}")
+
+    print('== 5/6. Boot path and console (config, device tree command line)')
+    cfg = {}
+    for line in open(os.path.join(imgdir, 'harmony-hub-k6s1c.config')):
+        m = re.match(r'^(CONFIG_\w+)=(.*)$', line)
+        if m:
+            cfg[m.group(1)] = m.group(2)
+    check(2, cfg.get('CONFIG_MTD_PARTITIONED_MASTER') != 'y', 'no raw device for the whole NOR')
+    check(2, cfg.get('CONFIG_MTD_SPI_NOR_SWP_KEEP') == 'y', 'NOR probe preserves chip write protection')
+    bootargs = fdt['/chosen']['bootargs'].rstrip(b'\0').decode()
+    print(f"  bootargs: {bootargs}")
+    args = bootargs.split()
+    check(5, 'rdinit=/init' in args and not any(x.startswith(('init=', 'initrd=', 'root=')) for x in args),
+          'device tree selects the built-in /init')
+    check(5, cfg.get('CONFIG_INITRAMFS_SOURCE') == '"sprint1c-initramfs.list"' and
+          b'sprint1c-init: ' in raw, 'initramfs /init is built into the uImage')
+    check(5, cfg.get('CONFIG_MIPS_CMDLINE_FROM_DTB') == 'y', 'command line from the DTB only (U-Boot console=none ignored)')
+    for opt in ('CONFIG_SQUASHFS', 'CONFIG_SQUASHFS_LZMA', 'CONFIG_MTD_BLOCK', 'CONFIG_MTD_OF_PARTS',
+                'CONFIG_JFFS2_FS', 'CONFIG_JFFS2_ZLIB', 'CONFIG_JFFS2_RTIME', 'CONFIG_DEVTMPFS',
+                'CONFIG_OVERLAY_FS', 'CONFIG_TMPFS_XATTR', 'CONFIG_BLK_DEV_INITRD'):
+        check(5, cfg.get(opt) == 'y', f"{opt}=y")
+    boot_log = open(os.path.join(out, 'qemu', 'boot-test.log'), errors='replace').read()
+    check(5, 'mounted stock squashfs and JFFS2 read-only with a tmpfs upper' in boot_log and
+          re.search(r'^overlay on / type overlay \(rw', boot_log, re.M), 'QEMU: booted the overlay with a tmpfs upper')
+    check(5, 'handing over to stock /sbin/init' in boot_log and 'BusyBox v1.13.4' in boot_log,
+          'QEMU: stock /sbin/init ran')
+    check(5, 'Loading module ath_hal' in boot_log, 'QEMU: stock /etc/init.d/rcS.local ran')
+    check(5, re.search(r'^RESULT overlay_files=OK$', boot_log, re.M),
+          'QEMU: /data, Dropbear, root authorized keys, rcS.local and Wi-Fi config visible')
+    check(5, re.search(r'^RESULT dropbear_listens=OK$', boot_log, re.M), 'QEMU: Melodious Dropbear listens on TCP 22')
+    check(5, 'Kernel panic' not in boot_log, 'QEMU: no kernel panic during the stock boot')
+    check(5, 'RESULT boot_partitions_unchanged=YES' in boot_log, 'QEMU: all 7 partitions unchanged after the stock boot')
+    check(5, cfg.get('CONFIG_MTD_HARMONY_ONESHOT') != 'y', 'one-shot flash writes disabled')
+    console = [x for x in args if x.startswith('console=')]
+    check(6, console == ['console=ttyGS0,115200'], f"only console: {console}")
+    for opt in ('CONFIG_USB_GADGET', 'CONFIG_USB_G_SERIAL', 'CONFIG_U_SERIAL_CONSOLE', 'CONFIG_USB_U_SERIAL',
+                'CONFIG_USB_F_ACM', 'CONFIG_USB_CHIPIDEA', 'CONFIG_USB_CHIPIDEA_UDC',
+                'CONFIG_USB_CHIPIDEA_GENERIC', 'CONFIG_PHY_ATH79_USB'):
+        check(6, cfg.get(opt) == 'y', f"{opt}=y (built in, no module needed)")
+    check(6, re.search(r'^RESULT serial_shell=OK$', boot_log, re.M),
+          'QEMU: the initramfs starts a serial shell (ttyS1 there)')
+    usb = [v for k, v in fdt.items() if b'chipidea,usb2' in v.get('compatible', b'')]
+    check(6, usb and usb[0].get('dr_mode', b'').rstrip(b'\0') == b'peripheral', 'USB controller dr_mode = peripheral')
+
+    print('== 7. Config diff against Harmony-NG v4')
+    diff = open(os.path.join(imgdir, 'config-diff.txt')).read().strip().splitlines()
+    for line in diff:
+        print(f"    {line}")
+    check(7, len(diff) > 0, f"{len(diff)} lines in config-diff.txt (see config fragments and README)")
+
+    print('== 8. Wi-Fi (built-in ath9k and nl80211 with stock configuration)')
+    wifi = [v for v in fdt.values() if b'qca,ar933' in v.get('compatible', b'')
+            and v.get('nvmem-cell-names') == b'calibration\0']
+    art = fdt.get(pnode[0] + '/partition@ff0000/nvmem-layout/calibration@1000', {})
+    check(8, len(wifi) == 1 and wifi[0].get('status') == b'okay\0'
+          and art.get('reg') == struct.pack('>II', 0x1000, 0x440) and 'phandle' in art
+          and wifi[0].get('nvmem-cells') == art['phandle'],
+          'AR933x WMAC enabled with calibration from ART')
+    check(8, b'/wpa_supplicant\0' in raw and b'wpa_supplicant v2.11' in raw,
+          'the replacement WPA2 supplicant is embedded in the uImage')
+    for opt in ('CONFIG_NET', 'CONFIG_INET', 'CONFIG_PACKET', 'CONFIG_CFG80211',
+                'CONFIG_MAC80211', 'CONFIG_ATH9K', 'CONFIG_ATH9K_AHB'):
+        check(8, cfg.get(opt) == 'y', f"{opt}=y")
+    check(8, 'Wi-Fi appears as ath0' in boot_log and re.search(r'^wpa_supplicant v2\.11', boot_log, re.M)
+          and re.search(r'^wpa_state=', boot_log, re.M),
+          'QEMU: replacement nl80211 supplicant responds on ath0 (virtual radio, no physical AP)')
+
+    print('== Gate 2')
+    names = {1: 'Image', 2: 'Partition map', 3: 'Root', 4: 'Data', 5: 'Boot path', 6: 'Console', 7: 'Config diff',
+             8: 'Wi-Fi'}
+    ok = True
+    for i in sorted(names):
+        r = all(results.get(i, [False]))
+        ok &= r
+        print(f"  {i}. {names[i]:14s} {'PASS' if r else 'FAIL'}")
+    print('Gate 2: ' + ('PASS' if ok else 'FAIL'))
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == '__main__':
+    main()
