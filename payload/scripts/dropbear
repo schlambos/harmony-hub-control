@@ -1,2 +1,4 @@
 #!/bin/sh
+# Key-only SSH (no password logins, root included) while ssh_key_only.conf says 1.
+[ "$(cat /data/codex/ssh_key_only.conf 2>/dev/null)" = "1" ] && set -- -s -g "$@"
 exec /data/codex/bin/dropbear -K 300 "$@"

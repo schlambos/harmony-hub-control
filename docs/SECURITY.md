@@ -15,12 +15,11 @@ trusted-LAN equipment.
   authenticated, and exports include the real passwords for full backups.
   Restoring a redacted export keeps the password already stored on the hub
   instead of overwriting it with the placeholder.
-- **SSH password login stays enabled on purpose.** The payload's Dropbear
-  runs without `-s -g`, so root accepts password logins alongside key auth.
-  That is a deliberate lockout-recovery path: with key-only SSH, a dead
-  laptop or lost SSH key would brick administrative access to the hub. If
-  your hub sits on an IoT VLAN you don't fully trust, set a strong root
-  password over SSH (`passwd`) after install.
+- **SSH password login is on by default.** The payload's Dropbear runs
+  without `-s -g`, so root can log in with a password as well as a key. That
+  is the way back in if the SSH key is lost. Key-only SSH is a setting
+  ([SSH logins](#ssh-logins)). The hub has no `passwd` command; to set a root
+  password, see [Root password](#root-password).
 - **The Wi-Fi recovery portal needs physical access.** `recovery_ap.sh` only
   starts `codex_portal` after the hub's reset button is held for 5 seconds
   (station mode is torn down first); join the `Harmony-Recovery-xxxxxx`
@@ -42,7 +41,7 @@ trusted-LAN equipment.
   expose the hub to the internet.
 - **Secret-safe exports:** with sign-in off, MQTT/Wi-Fi passwords export as `__REDACTED__` (restores
   keep the hub's); with it on, treat exports as secrets. SSH keeps password login as lockout
-  recovery — set a strong `passwd`.
+  recovery unless you turn on [key-only SSH](#ssh-logins); set a strong [root password](#root-password).
 - **MQTT/HA webhooks are control channels** over plain HTTP (webhook ID = only secret): use an
   authenticated broker and keep HA on the LAN.
 - **Unsigned updates:** install only from a repo copy or release you trust. Wi-Fi
@@ -58,6 +57,86 @@ trusted-LAN equipment.
 - **Hand-edited JSON** must follow the remote's rules ([API.md](API.md)) — an action-less
   button can freeze the remote. Audit with `node tools/activity_graph_repair.mjs --base-url
   http://<hub-ip>:8080` (read-only without `--apply`).
+
+## SSH logins
+
+By default the hub's SSH server, Dropbear, accepts keys and passwords, so a
+lost key isn't a lockout as long as root has a password. Key-only SSH starts
+Dropbear with `-s -g`, which refuses password logins for every account, root
+included.
+
+Turn it on from the installer:
+
+```bash
+python3 install_webui.py --hub-host <hub-ip> --ssh-key-only on
+```
+
+```powershell
+.\install_webui.ps1 -HubHost <hub-ip> -SshKeyOnly on
+```
+
+`--ssh-key-only off` (`-SshKeyOnly off`) allows password logins again. The
+installer writes the setting to `/data/codex/ssh_key_only.conf` (`1` on, `0`
+off) and reboots the hub so Dropbear starts with it. Reboots and updates keep
+the file; the SSH start script (`/usr/sbin/dropbear`) reads it each time
+Dropbear starts. Without the option, the installer leaves the setting as it
+is. There is no web app switch for it.
+
+**With key-only SSH on, keep your SSH key safe.** If you lose it, a password
+won't get you in, and the only way back is the root tool
+([tools/hub-root/README.md](../tools/hub-root/README.md)), which roots the hub
+again and installs a new key.
+
+## Root password
+
+The hub has no `passwd` command. Its own BusyBox (1.13.4) has no password
+commands, and Melodious's extra BusyBox is built without them
+(`third_party/busybox-1.37.0/busybox.config`).
+
+**An empty root password doesn't log you in over SSH.** Harmony-NG's root
+tool empties it, so a hub that ran Harmony-NG may have `root::` in
+`/etc/passwd`. The bundled Dropbear refuses that:
+
+- with a password, a blank password is rejected
+  (`src/svr-authpasswd.c`, lines 100 to 106, in Dropbear 2025.89);
+- without one, a blank password is accepted only when Dropbear is started
+  with `-B` (`src/svr-auth.c`, lines 126 to 138; `allowblankpass` is off by
+  default, `src/svr-runopts.c` line 171). Melodious never passes `-B`.
+
+**To set a root password,** make the hash on your computer and write it into
+`/etc/passwd` on the hub. Dropbear checks passwords against that file; the
+hub has no `/etc/shadow`.
+
+1. On your computer, make a SHA-512 crypt hash. It asks for the password
+   twice and prints a line that starts with `$6$`:
+
+   ```bash
+   openssl passwd -6
+   ```
+
+   On Windows, `openssl` comes with Git for Windows (Git Bash). The bundled
+   Dropbear also checks `$5$` and `$1$` hashes; Logitech's own root entry is
+   a `$1$` hash.
+2. Over SSH on the hub, keep a copy of the file, replace root's password
+   field with your hash, and check the result:
+
+   ```sh
+   cp /etc/passwd /etc/passwd.before-password
+   sed -i 's|^root:[^:]*:|root:<your-hash>:|' /etc/passwd
+   grep '^root:' /etc/passwd
+   ```
+
+   Paste the whole hash in place of `<your-hash>`, inside the single quotes
+   as shown. The line should read `root:$6$...:0:0:root:/home/root:/bin/sh`.
+3. Before you close that session, open a new one and log in with the
+   password. If it doesn't work, put the copy back:
+   `cp /etc/passwd.before-password /etc/passwd`.
+
+## Antivirus detections
+
+Some antivirus products flag the bundled Dropbear and the Windows installer
+that contains it. What is known, how the file is built and checked, and how
+to install without the Windows installer: [ANTIVIRUS.md](ANTIVIRUS.md).
 
 ## Checking a download
 

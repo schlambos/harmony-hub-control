@@ -403,6 +403,7 @@ node tools/harmony_shell_smoke.mjs                # rebuilds the embedded web ap
 node tools/shipped_copy_hygiene.mjs               # no personal names or IDs in shipped files
 python3 tools/installer_contract_smoke.py         # the installers' contract, with a fake hub; rcS.local's hal blocks under sh
 python3 tools/busybox_links_smoke.py              # init.sh's BusyBox applet links, under /bin/sh with a fake busybox
+python3 tools/ssh_key_only_smoke.py               # key-only SSH: the Dropbear wrapper and init.sh's Dropbear block, under /bin/sh
 python3 tools/build_hal_remotes.py --check        # the hal edits for two remotes with screens are what their source builds (needs Zig 0.16.0)
 HAL_STOCK=<stock hal> python3 tools/hal_remotes/test_hal_remotes.py   # hal's own HOT code, patched, under Unicorn (needs unicorn, pyelftools)
 python3 -m unittest discover -s docker/tests      # the Docker manager
