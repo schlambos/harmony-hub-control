@@ -11,6 +11,6 @@ BACKUP="${BACKUP:-$HOME/Repos/harmony/hub2-flash-backup-2026-12-05}"
 docker image inspect "$IMAGE" > /dev/null 2>&1 || docker build -t "$IMAGE" "$HERE"
 mkdir -p "$DL" "$HERE/out"
 args=(--rm -v "$HERE:/k6s1b" -v "$DL:/dl" -v k6s1b-work:/work -e DL=/dl -e WORK=/work
-      -e OUT_DIR=/k6s1b/out -e BACKUP=/backup -w /k6s1b)
+      -e OUT_DIR=/k6s1b/out -e BACKUP=/backup -e EXTRA_CONFIG="${EXTRA_CONFIG:-}" -e LZMA_EXTRA="${LZMA_EXTRA:-}" -w /k6s1b)
 [ -d "$BACKUP" ] && args+=(-v "$BACKUP:/backup:ro")
 exec docker run "${args[@]}" "$IMAGE" bash "$@"

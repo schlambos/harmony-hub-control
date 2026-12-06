@@ -76,10 +76,14 @@
 	 */
 	pimento {
 		compatible = "logitech,harmony-hub-pimento";
-		reg = <0x18040028 0x4>;
+		reg = <0x18040028 0x4>, <0x18040000 0x4>;
 		button-gpios = <&gpio 11 GPIO_ACTIVE_LOW>;
 		red-gpios = <&gpio 1 GPIO_ACTIVE_LOW>;
 		green-gpios = <&gpio 17 GPIO_ACTIVE_LOW>;
+		/* stock tde_show and ar7240_platform_init (sprint 1e, read from the stock kernel) */
+		tde-gpios = <&gpio 23 GPIO_ACTIVE_LOW>;
+		dcp-sense-gpios = <&gpio 7 GPIO_ACTIVE_LOW>;
+		dcp-drive-gpios = <&gpio 21 GPIO_ACTIVE_HIGH>;
 	};
 
 	ahb {

@@ -128,7 +128,18 @@ test_boot() {
     grep -aq '^wpa_state=' "$R/boot-test.log"
 }
 
+test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs legacy mmap layout
+    initramfs "$T/initramfs-hal" "$HERE/hal_test_init.sh" "$T/hal-initrd.cpio" \
+        sh mount umount ls cat grep wc head tail dmesg uname sleep kill chroot mkdir pidof poweroff
+    flash_image "$T/flash-hal.bin"
+    timeout 600 "${QEMU[@]}" -serial stdio -initrd "$T/hal-initrd.cpio" \
+        -device loader,file="$T/flash-hal.bin",addr=$FLASH_ADDR,force-raw=on \
+        -append "$KARGS rdinit=/init" < /dev/null | tee "$R/hal-test.log"
+    grep -a '^RESULT' "$R/hal-test.log"
+}
+
 case "${1:-all}" in
+    hal) test_hal ;;
     fs) test_fs ;;
     boot) test_boot ;;
     all) test_fs; test_boot ;;

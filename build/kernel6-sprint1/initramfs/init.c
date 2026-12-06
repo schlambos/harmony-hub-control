@@ -82,173 +82,90 @@ static int test_console(void)
 	return strstr(command_line, "console=ttyS1 ") != NULL;
 }
 
-/* Sprint 1d HAL shims, all RAM-only so nothing derived from the stock
- * `hal` binary is ever written to flash or the repo.
- *
- * Stock hal expects sysfs files that only exist with the 2.6.31 input
- * driver, and it crashes (read from NULL+0x48 in fread, exit 139) when they
- * are missing: /sys/class/input/input0/led is opened O_RDWR and its
- * failure is fatal, while fopen("/sys/{devices/virtual,class}/input/input0/
- * {usbdcp,tde}","r") is used unchecked. The kernel cannot create sysfs
- * entries from userspace, so patch_hal rewrites those four path strings to
- * /var/volatile/hal_* files (created by start_heartbeat) in a RAM copy of
- * the binary, bind-mounted over /usr/bin/hal before stock init runs.
- * Contents: hal reads one byte and compares it with '1'; "0" keeps us in
- * the normal (non-TDE, non-nart) boot path.
- *
- * Stock rcS also exports LD_PRELOAD=/lib/libcrashlog.so globally, under
- * which stock hal crashes inside ld-uClibc's symbol lookup (wild symbol
- * name 0x7a..0x7b..; sh, busybox and watchdog are fine with the preload, so
- * the crash needs crashlog+hal together). Run hal without the preload
- * (patch_rcs); the crash logger stays enabled for every other process.
+/* Sprint 1e: the modules (Wi-Fi, Bluetooth, the Hub drivers) and the nl80211 supplicant live
+ * on the data partition, staged from the stock kernel: /data/kernel6/<release>/ on the Hub,
+ * /data/data/... here (the JFFS2 root is the overlay's top layer). load.list names the
+ * modules in dependency order. A missing or bad module is logged and skipped, so the boot
+ * still reaches SSH-less stock init and the USB console.
  */
-#define HAL_PATCH_BUF 524288
-static char patch_buf[HAL_PATCH_BUF];
+#define MODDIR "/data/data/kernel6/" KRELEASE
+#ifndef __NR_finit_module
+#define __NR_finit_module 4348	/* MIPS O32 */
+#endif
 
-/* Binary-safe search for needle[0..nlen) in buf[..total], starting at
- * `from`; returns the index or -1. */
-static int find_sub(const char *buf, int total, int from,
-		    const char *needle, int nlen)
+static int load_modules(void)
 {
-	int i, j;
+	static char list[2048];
+	char path[160], message[160];
+	int fd, n, loaded = 0;
+	char *line, *next;
 
-	if (nlen < 1)
-		return -1;
-	for (i = from; i + nlen <= total; i++) {
-		for (j = 0; j < nlen; j++)
-			if (buf[i + j] != needle[j])
-				break;
-		if (j == nlen)
-			return i;
+	fd = open(MODDIR "/load.list", O_RDONLY);
+	if (fd < 0) {
+		log_message("no " MODDIR "/load.list: no modules, no Wi-Fi");
+		return 0;
 	}
-	return -1;
+	n = read(fd, list, sizeof(list) - 1);
+	close(fd);
+	if (n <= 0)
+		return 0;
+	list[n] = 0;
+	for (line = list; *line; line = next) {
+		next = strchr(line, '\n');
+		if (next)
+			*next++ = 0;
+		else
+			next = line + strlen(line);
+		if (!*line)
+			continue;
+		snprintf(path, sizeof(path), MODDIR "/%s", line);
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0 || my_syscall3(__NR_finit_module, fd, "", 0) < 0) {
+			snprintf(message, sizeof(message), "module %s failed", line);
+			log_message(message);
+		} else {
+			loaded++;
+		}
+		if (fd >= 0)
+			close(fd);
+	}
+	snprintf(message, sizeof(message), "%d modules loaded from " MODDIR, loaded);
+	log_message(message);
+	return loaded;
 }
 
-/* Copy src to dst, replacing every occurrence of each old string found in
- * `olds` with the matching `news` entry (counts must match). Binary-safe
- * (the stock hal contains NUL bytes). A replacement is never rescanned, so
- * a new string containing an old one cannot loop. Patching only happens in
- * RAM; on any anomaly dst is left unpatched (the caller logs and boots
- * stock), never a partial or oversized file. */
-static void patch_file(const char *src, const char *dst, int mode,
-		       const char *const *olds, const char *const *news, int count)
+/* Stock rcS.local runs "hciattach ttyS0 bcsp" (the CSR8811 Bluetooth chip on the SoC UART);
+ * Linux 6.18's ar933x_uart calls that port ttyATH0. Same device, stock name. */
+static void name_bt_uart(void)
 {
-	int infd, outfd, i;
-	int total = 0;
+	char dev[16] = {0};
+	unsigned int major = 0, minor = 0;
+	int fd = open("/sys/class/tty/ttyATH0/dev", O_RDONLY);
+	char *p;
 
-	infd = open(src, O_RDONLY);
-	if (infd < 0)
-		return;
-	for (;;) {
-		int n = read(infd, patch_buf + total, sizeof(patch_buf) - 1 - total);
-
-		if (n <= 0)
-			break;
-		total += n;
-	}
-	close(infd);
-	for (i = 0; i < count; i++) {
-		int old_len = strlen(olds[i]);
-		int new_len = strlen(news[i]);
-		int hits = 0;
-		int scan = 0;
-
-		for (;;) {
-			int pos = find_sub(patch_buf, total, scan, olds[i], old_len);
-
-			if (pos < 0)
-				break;
-			hits++;
-			if (total + new_len - old_len >= (int)sizeof(patch_buf))
-				break;
-			memmove(patch_buf + pos + new_len,
-				patch_buf + pos + old_len, total - (pos + old_len));
-			memcpy(patch_buf + pos, news[i], new_len);
-			total += new_len - old_len;
-			scan = pos + new_len;
-		}
-		if (hits < 1)
-			log_message("hal shim: expected string not found");
-	}
-	if (total < 1 || total >= (int)sizeof(patch_buf)) {
-		log_message("hal shim: patched size out of range, stock kept");
+	if (fd < 0) {
+		log_message("no ttyATH0: Bluetooth UART missing");
 		return;
 	}
-	outfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode);
-	if (outfd < 0)
-		return;
-	{
-		int done = 0;
-
-		while (done < total) {
-			int n = write(outfd, patch_buf + done, total - done);
-
-			if (n <= 0)
-				break;
-			done += n;
-		}
-		if (done != total) {
-			log_message("hal shim: short write, stock kept");
-			unlink(dst);
-			close(outfd);
-			return;
-		}
-	}
-	close(outfd);
+	read(fd, dev, sizeof(dev) - 1);
+	close(fd);
+	for (p = dev; *p >= '0' && *p <= '9'; p++)
+		major = major * 10 + (*p - '0');
+	if (*p == ':')
+		for (p++; *p >= '0' && *p <= '9'; p++)
+			minor = minor * 10 + (*p - '0');
+	if (mknod("/dev/ttyS0", S_IFCHR | 0660, makedev(major, minor)) == 0)
+		log_message("Bluetooth UART ttyATH0 also at /dev/ttyS0");
 }
 
-static void prepare_hal_shims(void)
-{
-	static const char *const hal_old[] = {
-		"/sys/class/input/input0/led",
-		"/sys/devices/virtual/input/input0/usbdcp",
-		"/sys/class/input/input0/usbdcp",
-		"/sys/devices/virtual/input/input0/tde",
-	};
-	static const char *const hal_new[] = {
-		"/var/volatile/hal_led",
-		"/var/volatile/hal_usbdcp",
-		"/var/volatile/hal_usbdcp",
-		"/var/volatile/hal_tde",
-	};
-	static const char *const rcs_old[] = {
-		"/usr/bin/hal -f -s",
-	};
-	static const char *const rcs_new[] = {
-		"LD_PRELOAD= /usr/bin/hal -f -s",
-	};
-
-	patch_file("/root/usr/bin/hal", "/ram/hal.patched", 0755,
-		   hal_old, hal_new, 4);
-	patch_file("/root/etc/init.d/rcS", "/ram/rcS.patched", 0755,
-		   rcs_old, rcs_new, 1);
-	if (!mount("/ram/hal.patched", "/newroot/usr/bin/hal", NULL, MS_BIND, NULL))
-		log_message("hal shim: patched hal bound over /usr/bin/hal");
-	else
-		log_message("hal shim: hal bind failed; stock hal will run");
-	if (!mount("/ram/rcS.patched", "/newroot/etc/init.d/rcS", NULL, MS_BIND, NULL))
-		log_message("hal shim: patched rcS bound (hal without preload)");
-	else
-		log_message("hal shim: rcS bind failed; preload stays for hal");
-}
-
-/* Test-only: keep the stock watchdog daemon from rebooting the hub while
- * hal is down. Stock /usr/bin/watchdog checks every file in /var/watchdog
+/* Keep the stock watchdog daemon from rebooting the hub if hal is down
+ * (sprint 1e: hal is expected to run and touch the file itself; this stays as
+ * the safety net so a 6.18 boot can never reboot-loop). Stock /usr/bin/watchdog checks every file in /var/watchdog
  * (symlink to volatile/watchdog, tmpfs) and reboots when one has not been
  * touched within 15 s (WDIOC_SETTIMEOUT 15, polled every 7 s; hal and
  * luaworks touch their own files on stock). This fork touches hal's file
  * every 4 s, memory-only, so it comes back after a power cut with no manual
- * step. Remove once hal runs and touches the file itself. */
-static void make_file_once(const char *path, const char *content)
-{
-	int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
-
-	if (fd >= 0) {
-		write(fd, content, strlen(content));
-		close(fd);
-	}
-}
-
+ * step. */
 static void start_heartbeat(void)
 {
 	static int touched;
@@ -261,15 +178,6 @@ static void start_heartbeat(void)
 	for (;;) {
 		int fd;
 
-		if (!access("/var/volatile", F_OK)) {
-			int before = access("/var/volatile/hal_led", F_OK);
-
-			make_file_once("/var/volatile/hal_led", "0\n");
-			make_file_once("/var/volatile/hal_usbdcp", "0\n");
-			make_file_once("/var/volatile/hal_tde", "0\n");
-			if (before)
-				log_message("hal shim: backing files created");
-		}
 		fd = open("/var/watchdog/hal", O_WRONLY | O_CREAT, 0644);
 		if (fd >= 0) {
 			if (!touched)
@@ -318,6 +226,8 @@ int main(void)
 
 	mount_required("/dev/mtdblock3", "/root", "squashfs", MS_RDONLY, NULL);
 	mount_required("/dev/mtdblock4", "/data", "jffs2", MS_RDONLY, NULL);
+	load_modules();
+	name_bt_uart();
 	mount_required("tmpfs", "/ram", "tmpfs", 0, "mode=0700,size=12m");
 	require(mkdir("/ram/upper", 0755), "mkdir overlay upper");
 	require(mkdir("/ram/work", 0700), "mkdir overlay work");
@@ -329,8 +239,8 @@ int main(void)
 	/* rcS.local invokes this absolute path. Keep its arguments and the
 	 * stock config file; serve a supplicant that speaks nl80211 from RAM.
 	 */
-	mount_required("/wpa_supplicant", "/newroot/usr/sbin/wpa_supplicant", NULL, MS_BIND, NULL);
-	prepare_hal_shims();
+	if (mount(MODDIR "/wpa_supplicant", "/newroot/usr/sbin/wpa_supplicant", NULL, MS_BIND, NULL))
+		log_message("no nl80211 supplicant on /data: Wi-Fi will not associate");
 	mount_required("/dev", "/newroot/dev", NULL, MS_MOVE, NULL);
 	require(mkdir("/newroot/dev/pts", 0755), "mkdir devpts mountpoint");
 	mount_required("/sys", "/newroot/sys", NULL, MS_MOVE, NULL);

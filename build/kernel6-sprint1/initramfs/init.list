@@ -7,4 +7,3 @@ dir /data 0755 0 0
 dir /ram 0755 0 0
 dir /newroot 0755 0 0
 file /init sprint1c-init 0755 0 0
-file /wpa_supplicant sprint1c-wpa_supplicant 0755 0 0

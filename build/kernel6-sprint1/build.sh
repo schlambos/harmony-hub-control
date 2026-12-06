@@ -1,9 +1,13 @@
 #!/bin/bash
-# Sprint 1c: Linux 6.18.65 for both Hub 2 kernel slots, booting stock root and
-# data read-only under a RAM-backed overlay. Linux host only: run it through
+# Sprint 1e: Linux 6.18.65 for ONE Hub 2 kernel slot (mtd1; mtd2 keeps the stock kernel as
+# U-Boot's fallback), booting stock root and data read-only under a RAM-backed overlay. The
+# Wi-Fi stack, Bluetooth, the Hub drivers (Harmony-NG's harmony_pimento/cc2544/i2s) and the
+# nl80211 supplicant live on the data partition (/data/kernel6/<release>/, out/k6s1e-data.tar),
+# loaded by the initramfs. Linux host only: run it through
 # docker.sh (pinned Ubuntu 24.04 image, Dockerfile) or on an ubuntu-latest CI runner.
 #
-#   build.sh hub      harmony-hub-k6s1c.uImage (+ .config, System.map, DTB, config-diff.txt)
+#   build.sh hub      harmony-hub-k6s1e.uImage (+ .config, System.map, DTB, config-diff.txt) and
+#                     k6s1e-data.tar (modules + supplicant for /data/kernel6/<release>/)
 #   build.sh malta    vmlinux-malta: QEMU malta big-endian kernel, same source/patches/fs options,
 #                     for the off-hub file system and boot-path tests (qemu/qemu_test.sh)
 #   build.sh busybox  static MIPS BusyBox for the QEMU test initramfs
@@ -11,7 +15,8 @@
 #
 # Pinned inputs (checked below): Linux 6.18.65 tarball, BusyBox 1.36.1 tarball, GCC 13.3.0
 # (mips-linux-gnu, Ubuntu 24.04 cross), Harmony-NG v4.0.0 config/DTS/patches (vendored here).
-# The build fails if the uImage (with header) exceeds 0x1e0000 bytes.
+# The build fails if the uImage (with header) exceeds 0x1e0000 bytes (both slots) and reports
+# whether it fits mtd1 alone (0xf0000).
 set -euo pipefail
 
 KVER=6.18.65
@@ -29,8 +34,10 @@ NLCOMMIT=40493a655d8caa2ccf5206dde1e733abe2920432
 NLSHA256=a3f0456006b72352f0ccc9a653eb2428a03bc3ff3c6987a858b0c060ac19b181
 GCC_VERSION=13.3.0
 SLOT_SIZE=$((0x1E0000))  # mtd1 "kernel" + mtd2 "kernel2", stock /proc/mtd
+ONE_SLOT=$((0xF0000))    # mtd1 "kernel" alone
 LOADADDR=0x80060000      # Harmony-NG v4: bootm unpacks the kernel here on this U-Boot
-IMAGE_NAME="Linux-$KVER-k6s1c"
+TAG=k6s1e
+IMAGE_NAME="Linux-$KVER-$TAG"
 DTS=ar9330_logitech_harmony-hub
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -163,9 +170,9 @@ build_initramfs() {
     "${CROSS}gcc" -Os -Wall -Wextra -Werror -ffreestanding -fno-pic \
         -fno-stack-protector -static -nostdlib -fno-ident -no-pie -s \
         -march=mips32r2 -mabi=32 -G0 -mno-abicalls -Wl,--build-id=none \
-        -I "$SRC/tools/include/nolibc" "$HERE/initramfs/init.c" -o "$b/sprint1c-init"
+        -I "$SRC/tools/include/nolibc" -DKRELEASE="\"$KVER-harmony-$TAG\"" \
+        "$HERE/initramfs/init.c" -o "$b/sprint1c-init"
     cp "$HERE/initramfs/init.list" "$b/sprint1c-initramfs.list"
-    cp "$WORK/sprint1c-wpa_supplicant" "$b/sprint1c-wpa_supplicant"
 }
 
 build_hub() {
@@ -178,17 +185,23 @@ build_hub() {
     mkdir -p "$b"
     sed -n -E 's/^(CONFIG_[A-Z0-9_]+)=m$/# \1 is not set/p' \
         "$ref/.config" > "$b/no-modules.config"
+    # Exported symbols nothing uses are dropped (and then their code, by dead-code elimination);
+    # ksyms-extmod.txt keeps those the out-of-tree Hub drivers need (nm -u of drivers/*.ko).
+    printf 'CONFIG_TRIM_UNUSED_KSYMS=y\nCONFIG_UNUSED_KSYMS_WHITELIST="%s"\n' "$HERE/ksyms-extmod.txt" \
+        > "$b/trim.config"
     configure "$b" ath79_defconfig "$HERE/harmony_hub.harmony-ng-v4.config" "$b/no-modules.config" -- \
-        "$HERE/sprint1b.config" "$HERE/sprint1b-size.config" "$HERE/sprint1c.config"
+        "$HERE/sprint1b.config" "$HERE/sprint1b-size.config" "$HERE/sprint1c.config" \
+        "$HERE/sprint1e.config" "$b/trim.config" ${EXTRA_CONFIG:-}
     build_initramfs "$b"
-    make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS" vmlinux.bin dtbs \
+    make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS" vmlinux.bin dtbs modules \
         > "$b/build.log" 2>&1 || { grep -n -m 30 -iE "error|warning: .*lzma" "$b/build.log" >&2; exit 1; }
+    build_data "$b"
     grep -n "lzma_wrapper" "$b/build.log" | grep -i warn && { echo "Error: warnings in lzma_wrapper.c" >&2; exit 1; }
 
     # vmlinux.bin + DTB, LZMA like the stock image and Harmony-NG (props 0x5d, 8 MB dictionary,
     # the size in the header: the Atheros U-Boot 1.1.4 decoder reads it), then the uImage
     cat "$b/arch/mips/boot/vmlinux.bin" "$b/arch/mips/boot/dts/qca/$DTS.dtb" > "$b/kernel-dtb.bin"
-    xz --format=lzma --lzma1=preset=9e,dict=8MiB -c "$b/kernel-dtb.bin" > "$b/kernel-dtb.lzma"
+    xz --format=lzma --lzma1=preset=9e,dict=8MiB${LZMA_EXTRA:-} -c "$b/kernel-dtb.bin" > "$b/kernel-dtb.lzma"
     python3 - "$b/kernel-dtb.bin" "$b/kernel-dtb.lzma" <<'EOF'
 import os, struct, sys
 with open(sys.argv[2], 'r+b') as f:
@@ -198,22 +211,78 @@ EOF
     local entry
     entry="0x$(awk '$3 == "kernel_entry" { print $1 }' "$b/System.map")"
     mkimage -A mips -O linux -T kernel -C lzma -a "$LOADADDR" -e "$entry" -n "$IMAGE_NAME" \
-        -d "$b/kernel-dtb.lzma" "$OUT_DIR/harmony-hub-k6s1c.uImage" > /dev/null
+        -d "$b/kernel-dtb.lzma" "$OUT_DIR/harmony-hub-$TAG.uImage" > /dev/null
 
-    cp "$b/.config" "$OUT_DIR/harmony-hub-k6s1c.config"
-    cp "$b/System.map" "$OUT_DIR/harmony-hub-k6s1c.System.map"
-    cp "$b/arch/mips/boot/dts/qca/$DTS.dtb" "$OUT_DIR/$DTS.k6s1c.dtb"
-    dtc -I dtb -O dts -o "$OUT_DIR/$DTS.k6s1c.decompiled.dts" "$OUT_DIR/$DTS.k6s1c.dtb" 2>/dev/null
+    cp "$b/.config" "$OUT_DIR/harmony-hub-$TAG.config"
+    cp "$b/System.map" "$OUT_DIR/harmony-hub-$TAG.System.map"
+    cp "$b/arch/mips/boot/dts/qca/$DTS.dtb" "$OUT_DIR/$DTS.$TAG.dtb"
+    dtc -I dtb -O dts -o "$OUT_DIR/$DTS.$TAG.decompiled.dts" "$OUT_DIR/$DTS.$TAG.dtb" 2>/dev/null
     "$SRC/scripts/diffconfig" "$ref/.config" "$b/.config" > "$OUT_DIR/config-diff.txt" || true
     local size vm
-    size=$(stat -c %s "$OUT_DIR/harmony-hub-k6s1c.uImage")
+    size=$(stat -c %s "$OUT_DIR/harmony-hub-$TAG.uImage")
     vm=$(stat -c %s "$b/kernel-dtb.bin")
-    echo "harmony-hub-k6s1c.uImage: $size bytes (both slots hold $SLOT_SIZE, $((SLOT_SIZE - size)) free); vmlinux+dtb $vm bytes, entry $entry"
+    echo "harmony-hub-$TAG.uImage: $size bytes; mtd1 alone holds $ONE_SLOT ($((ONE_SLOT - size)) free), both slots $SLOT_SIZE; vmlinux+dtb $vm bytes, entry $entry"
+    if [ "$size" -le "$ONE_SLOT" ]; then echo "FITS ONE SLOT (mtd1); mtd2 keeps stock"; else echo "DOES NOT FIT mtd1 alone: two-slot image, no fallback"; fi
     if [ "$size" -gt "$SLOT_SIZE" ]; then
         echo "Error: the image does not fit mtd1+mtd2 ($size > $SLOT_SIZE)" >&2
         exit 2
     fi
 }
+
+# Modules (kernel + Harmony-NG's out-of-tree Hub drivers) and the nl80211 supplicant, staged as
+# /data/kernel6/<release>/ for the data partition: *.ko, load.list (dependency order, one file
+# per line, read by the initramfs), wpa_supplicant, MD5SUMS.
+build_data() {
+    local b="$1" st="$1/data-stage" rel="$KVER-harmony-$TAG"
+    local mk=(make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS")
+    "${mk[@]}" -j"$JOBS" M="$HERE/drivers" MO="$b/extmod" modules > "$b/extmod.log" 2>&1 ||
+        { tail -n 30 "$b/extmod.log" >&2; exit 1; }
+    rm -rf "$st" && mkdir -p "$st"
+    "${mk[@]}" INSTALL_MOD_PATH="$st" INSTALL_MOD_STRIP=1 DEPMOD=true modules_install > /dev/null
+    "${mk[@]}" INSTALL_MOD_PATH="$st" INSTALL_MOD_STRIP=1 DEPMOD=true M="$HERE/drivers" MO="$b/extmod" \
+        modules_install > /dev/null
+    depmod -b "$st" "$rel"
+    local d="$st/kernel6/$rel"
+    mkdir -p "$d"
+    python3 - "$st/lib/modules/$rel" "$d" "${HUB_MODULES}" <<'PY'
+import os, re, shutil, sys
+root, out, wanted = sys.argv[1], sys.argv[2], sys.argv[3].split()
+deps = {}
+for line in open(os.path.join(root, 'modules.dep')):
+    mod, _, rest = line.partition(':')
+    deps[mod] = rest.split()
+byname = {os.path.basename(m)[:-3]: m for m in deps}
+order, seen = [], set()
+def visit(m):
+    if m in seen:
+        return
+    seen.add(m)
+    for d in deps[m]:
+        visit(d)
+    order.append(m)
+# every built module is loaded (request_module cannot work: stock modprobe is 2.6.31's);
+# the named ones first, in that order
+wanted += sorted(n for n in byname if n not in wanted)
+for w in wanted:
+    if w not in byname:
+        sys.exit(f"Error: module {w} was not built")
+    visit(byname[w])
+with open(os.path.join(out, 'load.list'), 'w') as f:
+    for m in order:
+        name = os.path.basename(m)
+        shutil.copy(os.path.join(root, m), os.path.join(out, name))
+        f.write(name + '\n')
+print('modules: ' + ' '.join(os.path.basename(m) for m in order))
+PY
+    cp "$WORK/sprint1c-wpa_supplicant" "$d/wpa_supplicant"
+    (cd "$d" && md5sum * > MD5SUMS)
+    tar -C "$st" --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --sort=name \
+        -cf "$OUT_DIR/$TAG-data.tar" "kernel6/$rel"
+    echo "$TAG-data.tar: $(du -sb "$d" | cut -f1) bytes in kernel6/$rel ($(wc -l < "$d/load.list") modules)"
+}
+
+# load order roots, then every other module; dependencies first. harmony_pimento first: input0.
+HUB_MODULES="overlay phy-ath79-usb ci_hdrc_usb2 g_serial harmony_pimento evdev harmony_cc2544 harmony_i2s"
 
 build_malta() {
     prepare_source
