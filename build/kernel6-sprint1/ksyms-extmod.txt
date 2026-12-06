@@ -39,9 +39,12 @@ gpiod_set_value
 gpiod_set_value_cansleep
 gpiod_to_irq
 init_wait_entry
+input_allocate_device
 input_event
+input_free_device
 input_register_device
 input_set_capability
+input_unregister_device
 jiffies
 kstrtoint
 memcpy

@@ -55,6 +55,7 @@ struct pimento {
 	struct gpio_desc *tde;	/* optional */
 	void __iomem *gpio_in;	/* 0x18040000, printed in the tde "Reg:" field as stock did */
 	int usbdcp;
+	int irq;
 	unsigned int tick;	/* FAST_MS steps since the pattern started */
 };
 
@@ -242,27 +243,34 @@ static int pimento_probe(struct platform_device *pdev)
 	p->usbdcp = pimento_probe_dcp(dev);
 	dev_info(dev, "USBDCP %d\n", p->usbdcp);
 
-	p->input = devm_input_allocate_device(dev);
+	/*
+	 * No parent: /sys/devices/virtual/input/input0, the stock path hal opens. Not
+	 * devm_input_allocate_device(): a devres-managed input device registers its devres on
+	 * dev.parent (input_register_device), which would be NULL here. remove() frees the
+	 * IRQ, then unregisters it.
+	 */
+	p->input = input_allocate_device();
 	if (!p->input)
 		return -ENOMEM;
-	/* no parent: /sys/devices/virtual/input/input0, the stock path hal opens */
-	p->input->dev.parent = NULL;
 	p->input->name = "Pimento";
 	p->input->dev.groups = pimento_groups;
 	input_set_capability(p->input, EV_KEY, PIMENTO_KEY);
 	input_set_drvdata(p->input, p);
 	ret = input_register_device(p->input);
-	if (ret)
+	if (ret) {
+		input_free_device(p->input);
 		return ret;
+	}
 
 	irq = gpiod_to_irq(p->button);
-	if (irq < 0)
-		return irq;
-	ret = devm_request_threaded_irq(dev, irq, NULL, pimento_button_irq,
-					IRQF_ONESHOT | IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
-					"button", p);
-	if (ret)
+	ret = irq < 0 ? irq : request_threaded_irq(irq, NULL, pimento_button_irq,
+						   IRQF_ONESHOT | IRQF_TRIGGER_RISING |
+						   IRQF_TRIGGER_FALLING, "button", p);
+	if (ret) {
+		input_unregister_device(p->input);
 		return ret;
+	}
+	p->irq = irq;
 	platform_set_drvdata(pdev, p);
 	return 0;
 }
@@ -271,6 +279,8 @@ static void pimento_remove(struct platform_device *pdev)
 {
 	struct pimento *p = platform_get_drvdata(pdev);
 
+	free_irq(p->irq, p);
+	input_unregister_device(p->input);
 	timer_shutdown_sync(&p->timer);
 }
 
