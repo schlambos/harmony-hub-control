@@ -2,6 +2,20 @@
 #include "nolibc.h"
 #include <linux/sockios.h>
 
+/* nolibc's sleep()/msleep() pass select() a struct timeval with a 64-bit tv_sec; MIPS O32's
+ * _newselect reads a 32-bit one, so on this big-endian CPU sleep(4) waited 4 us and every
+ * "every 4 s" loop here spun at full CPU. Sleep with O32 nanosleep and its 32-bit timespec. */
+#define NR_NANOSLEEP_O32 4166
+static void k_msleep(unsigned int ms)
+{
+	struct { int sec; int nsec; } ts = { (int)(ms / 1000), (int)(ms % 1000) * 1000000 };
+
+	while (my_syscall2(NR_NANOSLEEP_O32, &ts, &ts) == -EINTR)
+		;
+}
+#define msleep(ms) k_msleep(ms)
+#define sleep(s) k_msleep((s) * 1000u)
+
 /* The O_* flags must be the MIPS arch values (arch/mips/include/uapi/asm/
  * fcntl.h: O_CREAT 0x0100, O_EXCL 0x0400, O_TRUNC 0x0200, ...). The
  * toolchain headers used for this build carry those values; do not replace
@@ -182,6 +196,17 @@ static void bccmd_guard(void)
 		read(fd, comm, sizeof(comm) - 1);
 		close(fd);
 		if (!strncmp(comm, "bccmd", 5)) {
+			char stat[64] = {0}, *state;
+
+			snprintf(path, sizeof(path), "/proc/%s/stat", entry.d_name);
+			fd = open(path, O_RDONLY);
+			if (fd >= 0) {
+				read(fd, stat, sizeof(stat) - 1);
+				close(fd);
+			}
+			state = strchr(stat, ')');
+			if (state && state[1] == ' ' && state[2] == 'Z')
+				continue;	/* already dead, waiting to be reaped */
 			found = atoi(entry.d_name);
 			break;
 		}
