@@ -60,6 +60,12 @@
   Do not replace netservicestarter.lua (with -CleanInstall, also write the
   cloud blocker as off). This does not undo an existing install; use -TurnOff
   for that.
+.PARAMETER SshKeyOnly
+  'on' starts the hub's SSH server for key logins only (Dropbear -s -g, root
+  included), kept in /data/codex/ssh_key_only.conf across reboots and updates;
+  'off' allows password logins again. Omitted: unchanged (password logins
+  allowed on a new install). With 'on', a lost key leaves only the root tool to
+  get back in. See docs/SECURITY.md.
 .PARAMETER MultiRemote
   Let the hub keep several remotes without a screen of the same model (they
   share one button setup); 'off' restores the stock one-remote-per-model rule;
@@ -103,6 +109,9 @@ param(
     [switch]$RemoveRootToolLeftovers,
     # -SkipFlashCheck: install even when the measured free flash looks too small; phase 1 still stops safely if flash fills up
     [switch]$SkipFlashCheck,
+    # -SshKeyOnly on|off: key logins only for SSH (Dropbear -s -g), kept in /data/codex/ssh_key_only.conf; off allows password logins again; omitted leaves it unchanged (docs/SECURITY.md)
+    [ValidateSet("on", "off")]
+    [string]$SshKeyOnly,
     # -MultiRemote on|off|force-off: let the hub keep several remotes without a screen of the same model (they share one button setup); off restores the stock rule; force-off does that without asking the radio first (for a radio that stopped answering); omitted leaves it unchanged (docs/MULTI_REMOTE.md)
     [ValidateSet("on", "off", "force-off")]
     [string]$MultiRemote,
@@ -192,6 +201,18 @@ $RootToolDropbearRemove = @'
 if [ -x /data/codex/bin/dropbear ] && grep /data/codex/bin/dropbear /usr/sbin/dropbear >/dev/null; then rm -f /data/rootssh/bin/dropbearmulti /data/rootssh/bin/dropbear /data/rootssh/bin/dropbearkey && echo removed; fi
 '@
 
+# What Harmony-NG can leave on a hub (#303, #299): same lists and scan as
+# HARMONY_NG_* in install_webui.py, which explains where each comes from.
+# Only a link at /usr/sbin/dropbearkey blocks this install; it is backed up,
+# then removed. The rest is reported, or stops the install with what to do.
+$HarmonyNgRemovableLinks = @("/usr/sbin/dropbearkey")
+$HarmonyNgChmodFix = "chmod +x /opt/luaworks/luaworks /usr/bin/hal /usr/bin/dbus-daemon /usr/sbin/bluetoothd /usr/bin/watchdog"
+$HarmonyNgBackupPrefix = "/data/codex-backups/harmony-ng-"
+$HarmonyNgScan = @'
+for p in /usr/sbin/dropbear /usr/sbin/dropbearkey /usr/sbin/scp /usr/sbin/dropbearmulti; do if [ -L "$p" ]; then t=$(ls -l "$p" | sed 's/.* -> //'); echo "ng_link path=$p target=$t"; fi; done; for p in /data/dropbearmulti /etc/nowatchdog /etc/profile.d/00-harmony.sh /etc/dropbear/authorized_keys; do [ -f "$p" ] && [ ! -L "$p" ] && echo "ng_file path=$p"; done; for p in /data/harmony /data/harmony-backups /data/stock_backup /data/preserved_config; do [ -d "$p" ] && [ ! -L "$p" ] && echo "ng_dir path=$p"; done; for p in /opt/luaworks/luaworks /usr/bin/hal /usr/bin/dbus-daemon /usr/sbin/bluetoothd /usr/bin/watchdog; do [ -f "$p" ] && [ ! -x "$p" ] && echo "ng_noexec path=$p"; done; [ -f /usr/sbin/dropbear ] && [ ! -L /usr/sbin/dropbear ] && grep -E '/data/dropbearmulti|/data/harmony/' /usr/sbin/dropbear >/dev/null 2>&1 && echo 'ng_wrapper path=/usr/sbin/dropbear'; [ -x /data/harmony/init.sh ] && grep /data/harmony/ /etc/init.d/rcS.local >/dev/null 2>&1 && echo 'ng_running path=/etc/init.d/rcS.local'; grep '^root::' /etc/passwd >/dev/null 2>&1 && echo 'ng_blank_password path=/etc/passwd'; :
+'@
+$script:HarmonyNgRemove = [ordered]@{}
+
 # Dead legacy data cleanup, same constants and hub commands as install_webui.py.
 $BackupKeep = 3
 $ResourceBackupRoot = "/data/codex/resource-backups"
@@ -236,6 +257,8 @@ class InstallFailure : System.Exception { InstallFailure([string]$m) : base($m) 
 $HalPath = "/usr/bin/hal"
 $HalMultiDest = "/data/codex/bin/hal_multiremote"
 $MultiRemoteConf = "/data/codex/multi_remote.conf"
+# Same as SSH_KEY_ONLY_CONF in install_webui.py: 1 starts Dropbear with -s -g.
+$SshKeyOnlyConf = "/data/codex/ssh_key_only.conf"
 $HalPatchFile = "helpers/hal_multiremote_patch.json"
 # Turning it off reboots into the stock hal, which hangs its radio on two
 # remotes of one model. So -MultiRemote off first checks the slot table on the
@@ -301,6 +324,7 @@ $UpgradeProtectedPaths = @(
     "/data/codex/cloud_blocker.conf",
     "/data/codex/multi_remote.conf",
     "/data/codex/two_screen.conf",
+    "/data/codex/ssh_key_only.conf",
     "/data/codexmqtt/config.json",
     "/data/codex/resource-backups",
     "/data/codex-backups",
@@ -1669,6 +1693,12 @@ function Build-Inventory() {
         # The copy itself goes after a successful install (rcS.local at the next boot).
         Add-Candidate (New-Candidate $MultiRemoteConf "644" "config" -Text "0`n")
     }
+    # Key-only SSH: only when asked, either way.
+    if ($SshKeyOnly -eq "on") {
+        Add-Candidate (New-Candidate $SshKeyOnlyConf "644" "config" -Text "1`n")
+    } elseif ($SshKeyOnly -eq "off") {
+        Add-Candidate (New-Candidate $SshKeyOnlyConf "644" "config" -Text "0`n")
+    }
     # Two remotes with a screen: only when asked, either way.
     if ($TwoScreen -and $TwoScreenSettings.Contains($TwoScreen)) {
         $remotesHal = Get-RemotesHal $halRead
@@ -1885,12 +1915,111 @@ function Get-FileStatus([string[]]$Paths) {
     return $states
 }
 
+function Get-HarmonyNgLeftovers() {
+    # Read-only. Stops, changing nothing, when Harmony-NG still runs, has the
+    # hub's own programs switched off, or /usr/sbin/dropbear is a link.
+    $out = Invoke-Remote $HarmonyNgScan $null 60000
+    $script:HarmonyNgRemove = [ordered]@{}
+    $found = @()
+    foreach ($line in ($out -split "`n")) {
+        $m = [regex]::Match($line.Trim(), '^(ng_[a-z_]+) path=(\S+)(?: target=(.*))?$')
+        if ($m.Success) { $found += ,@($m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[3].Value.Trim()) }
+    }
+    if ($found.Count -eq 0) { return }
+    Step "Checking for Harmony-NG leftovers"
+    Info "This hub has files Harmony-NG leaves behind:"
+    $notes = @{
+        "ng_file" = "a Harmony-NG file; harmless, left as it is"
+        "ng_dir" = "a Harmony-NG folder; harmless, left as it is"
+        "ng_wrapper" = "Harmony-NG's SSH start script; this install replaces it with Melodious's (backed up first)"
+        "ng_blank_password" = "root has an empty password (Harmony-NG's root tool clears it). Dropbear refuses empty passwords; see docs/SECURITY.md"
+    }
+    $stop = @()
+    foreach ($item in $found) {
+        $kind = $item[0]; $path = $item[1]; $target = $item[2]
+        $text = "harmony_ng kind=$($kind.Substring(3)) path=$path"
+        if ($target) { $text += " target=$target" }
+        KV $text
+        if ($kind -eq "ng_link" -and ($HarmonyNgRemovableLinks -ccontains $path)) {
+            if ($target -cnotmatch '^[A-Za-z0-9._/+-]+$') {
+                $stop += "$path is a link this installer can't read. Remove it yourself (rm $path), then run this again."
+                continue
+            }
+            $script:HarmonyNgRemove[$path] = $target
+            Info "  ${path}: a link to $target. It blocks this install, so it is backed up, then removed."
+        } elseif ($kind -eq "ng_link" -and $path -ceq "/usr/sbin/dropbear") {
+            $to = if ($target) { $target } else { "another file" }
+            $stop += "/usr/sbin/dropbear is a link to $to, not a file. The hub starts SSH through it at boot, so this installer won't remove it. Run the Melodious root tool again (it writes that path as a file), then run this again."
+        } elseif ($kind -eq "ng_link") {
+            Info "  ${path}: a link to $target; harmless, left as it is"
+        } elseif ($kind -eq "ng_noexec") {
+            $stop += "$path can't run: Harmony-NG switches the hub's own programs off, and Melodious needs them. Use Harmony-NG's revert to stock, or run this on the hub: $HarmonyNgChmodFix"
+        } elseif ($kind -eq "ng_running") {
+            $stop += "Harmony-NG is still installed: /etc/init.d/rcS.local starts /data/harmony/init.sh. Use Harmony-NG's revert to stock first, then run this again."
+        } else {
+            $note = if ($notes.ContainsKey($kind)) { $notes[$kind] } else { "harmless, left as it is" }
+            Info "  ${path}: $note"
+        }
+    }
+    if ($stop.Count -gt 0) {
+        foreach ($reason in $stop) { Info "  STOP: $reason" }
+        Stop-WithValidation ("Harmony-NG leftovers need a manual step first (nothing was changed): " + ($stop -join " "))
+    }
+    if ($script:HarmonyNgRemove.Count -gt 0 -and $PreflightOnly) {
+        Info "Preflight only: nothing is removed now; a real run backs the link up and removes it first."
+    }
+}
+
+# Same command as harmony_ng_remove_command() in install_webui.py: back up
+# (ls -l record and a restore script), then remove; kept= names any left.
+function Get-HarmonyNgRemoveCommand($Links) {
+    $sorted = @($Links.Keys | Sort-Object)
+    $paths = (@($sorted | ForEach-Object { Remote-Quote $_ })) -join " "
+    $restore = @("#!/bin/sh", "# Puts back the Harmony-NG links install_webui.py removed.")
+    foreach ($p in $sorted) { $restore += ("ln -sf " + (Remote-Quote $Links[$p]) + " " + (Remote-Quote $p)) }
+    $restoreArgs = (@($restore | ForEach-Object { Remote-Quote $_ })) -join " "
+    return 'B=' + $HarmonyNgBackupPrefix + '$(date +%Y%m%d-%H%M%S); ' +
+        'mkdir -p "$B" && ls -l ' + $paths + ' > "$B/links.txt" && ' +
+        "printf '%s\n' " + $restoreArgs + ' > "$B/restore.sh" && chmod 755 "$B/restore.sh" && ' +
+        'for p in ' + $paths + '; do [ -L "$p" ] && rm -f "$p"; done; ' +
+        '[ -s "$B/links.txt" ] && echo "backup=$B"; ' +
+        'for p in ' + $paths + '; do if [ -L "$p" ] || [ -e "$p" ]; then echo "kept=$p"; fi; done; :'
+}
+
+function Remove-HarmonyNgLinks() {
+    if ($script:HarmonyNgRemove.Count -eq 0) { return }
+    Step "Backing up and removing Harmony-NG leftovers that block the install"
+    $r = Invoke-RemoteRc (Get-HarmonyNgRemoveCommand $script:HarmonyNgRemove) $null 60000
+    $lines = @(($r.Out -split "`n") | ForEach-Object { $_.Trim() })
+    $backup = @($lines | Where-Object { $_.StartsWith("backup=") } | ForEach-Object { $_.Substring(7) }) | Select-Object -First 1
+    $kept = @($lines | Where-Object { $_.StartsWith("kept=") } | ForEach-Object { $_.Substring(5) })
+    $names = (@($script:HarmonyNgRemove.Keys | Sort-Object)) -join " "
+    if ($r.Code -ne 0 -or -not $backup -or -not $backup.StartsWith($HarmonyNgBackupPrefix) -or $kept.Count -gt 0) {
+        $why = $r.Err.Trim()
+        if (-not $why) { if ($kept.Count -gt 0) { $why = "still there: " + ($kept -join ", ") } else { $why = "no backup was written" } }
+        Stop-WithValidation "couldn't back up and remove the Harmony-NG link(s) $names ($why). Remove them yourself (rm $names), then run this again."
+    }
+    foreach ($path in @($script:HarmonyNgRemove.Keys | Sort-Object)) {
+        $target = $script:HarmonyNgRemove[$path]
+        KV "harmony_ng_removed path=$path target=$target backup=$backup"
+        Info "removed $path (a link to $target); backup and restore.sh in $backup"
+    }
+}
+
 function Invoke-DestinationProbe() {
     Step "Probing destination state (BusyBox ls -l / md5sum)"
     $dests = @($Candidates | ForEach-Object { $_.Dest })
     foreach ($p in ($HandoffRequiredPaths + @($RootToolDropbear, $HalMultiDest))) { if ($dests -notcontains $p) { $dests += $p } }
     $script:TempProbePaths = @($dests | ForEach-Object { "$_$NewSuffix"; "$_$RestoreSuffix" })
     $script:Probe = Get-FileStatus ($dests + $TempProbePaths)
+    if ($PreflightOnly) {
+        # A real run removes these first: plan them as the absent paths they will be.
+        foreach ($path in @($script:HarmonyNgRemove.Keys)) {
+            if ($Probe.Contains($path) -and $Probe[$path]["kind"] -eq "symlink") {
+                $script:Probe[$path] = @{ kind = "absent"; size = "0"; mode = ""; md5 = "" }
+            }
+        }
+    }
     foreach ($cand in $Candidates) {
         $kind = $Probe[$cand.Dest]["kind"]
         if ($kind -in @("symlink", "other")) {
@@ -2793,6 +2922,11 @@ function Test-CloudBlockerChanged() {
 # hal starts once at boot (rcS), so only a reboot swaps it.
 # hal starts once at boot (rcS), so only a reboot swaps it: needed when the
 # files change, or when the running hal isn't the one asked for.
+function Test-SshKeyOnlyChanged() {
+    # Dropbear reads its flags when it starts: the hub's boot applies them.
+    return [bool](Get-ActiveCandidates | Where-Object { $_.Dest -ceq $SshKeyOnlyConf })
+}
+
 function Test-MultiRemoteChanged() {
     $files = [bool](Get-ActiveCandidates | Where-Object { @($HalMultiDest, $MultiRemoteConf) -contains $_.Dest })
     if (($MultiRemote -ne "on" -and $MultiRemote -ne "off") -or $null -eq $script:HalBound) { return $files }
@@ -3257,11 +3391,13 @@ trap {
     throw $_
 }
 
+Get-HarmonyNgLeftovers
 New-StagingTree
 Send-CandidatesToStage
 Send-FlashHelper
 Test-StagedMd5
 
+if (-not $PreflightOnly) { Remove-HarmonyNgLinks }
 Invoke-DestinationProbe
 Set-UpgradeGates
 Set-DropbearLink
@@ -3386,7 +3522,8 @@ $pluginsChanged = Test-PluginsChanged
 $multiRemoteChanged = Test-MultiRemoteChanged
 $twoScreenChanged = Test-TwoScreenChanged
 $usbNetChanged = (-not $NoApplyCloudRestart) -and (Test-UsbNetModulesChanged)
-if (($cloudChanged -or $pluginsChanged -or $twoScreenChanged -or $multiRemoteChanged -or $usbNetChanged) -and -not $NoApplyCloudRestart) {
+$sshKeyOnlyChanged = Test-SshKeyOnlyChanged
+if (($sshKeyOnlyChanged -or $cloudChanged -or $pluginsChanged -or $twoScreenChanged -or $multiRemoteChanged -or $usbNetChanged) -and -not $NoApplyCloudRestart) {
     Step "Restarting the hub"
     if ($cloudChanged) {
         Info "Rebooting the hub so Logitech cloud services restart in blocked mode."
@@ -3394,6 +3531,8 @@ if (($cloudChanged -or $pluginsChanged -or $twoScreenChanged -or $multiRemoteCha
         Info "Rebooting the hub so its engine loads the updated plugins."
     } elseif ($usbNetChanged) {
         Info "Rebooting the hub so it loads the updated USB Ethernet driver."
+    } elseif ($sshKeyOnlyChanged -and -not ($twoScreenChanged -or $multiRemoteChanged)) {
+        Info "Rebooting the hub so SSH starts with the new key-only setting."
     } else {
         Info "Rebooting the hub so it starts the $(Get-WantedHal) hal."
     }
@@ -3416,6 +3555,13 @@ Info "Web UI: http://$HubHost`:8080/"
 Info "Web UI authentication: disabled"
 if (-not $SkipCloudSuppression) {
     if ($cloudChanged) { Info "Cloud blocker: enabled and applied" } else { Info "Cloud blocker: enabled (unchanged)" }
+}
+if ($SshKeyOnly) {
+    $sshState = if ($SshKeyOnly -eq "on") { "on (password logins refused, root included)" } else { "off (password logins allowed)" }
+    if (-not $sshKeyOnlyChanged) { Info "Key-only SSH: $sshState (unchanged)" }
+    elseif ($NoApplyCloudRestart) { Info "Key-only SSH: $sshState; it applies when the hub restarts" }
+    else { Info "Key-only SSH: $sshState and applied" }
+    if ($SshKeyOnly -eq "on") { Info "Keep your SSH key safe: with key-only SSH, a lost key leaves only the root tool to get back in (docs/SECURITY.md)." }
 }
 if ($MultiRemote) {
     $state = if ($MultiRemote -eq "on") { "on (remotes without a screen)" } else { "off" }
