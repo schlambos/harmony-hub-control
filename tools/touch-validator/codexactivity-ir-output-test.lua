@@ -274,6 +274,17 @@ local function resetStore()
         Device = { ["Id-"] = 39000080, Name = "Text", Transport = "65", ControlPort = 7 },
         Commands = {{ Name = "PowerOn", ["Id-"] = 39000081, TransportType = 1 }},
         DeviceFeatures = {}
+      },
+      -- #324: a Roku over TCP/IP, its commands sent over the network.
+      {
+        Device = { ["Id-"] = 39000090, Name = "Roku 4", Manufacturer = "Roku", Transport = 64, ControlPort = 7 },
+        Commands = {
+          { Name = "Home", ["Id-"] = 39000091, TransportType = 64, ProtocolId = 77,
+            Parameters = {{ Key = "{c}", Value = "Home" }} },
+          { Name = "Select", ["Id-"] = 39000092, TransportType = 64, ProtocolId = 77,
+            Parameters = {{ Key = "{c}", Value = "Select" }} }
+        },
+        DeviceFeatures = {}
       }
     }
   })
@@ -359,6 +370,28 @@ for index, id in pairs({ [7] = 39000070, [8] = 39000080 }) do
   local res = commit(id, 2, nil)
   check("rejects irOutput on Transport " .. tostring(getResource("DeviceList").DevicesWithFeatures[index].Device.Transport), res.ok == false)
   check("ControlPort untouched " .. index, controlPort(index) == 7, controlPort(index))
+end
+
+-- #324: saving a network device's settings keeps it a network device, and a
+-- reload reads back the same Transport and the same network commands.
+do
+  local before = getResource("DeviceList").DevicesWithFeatures[9]
+  local res = commit(39000090, nil, nil)
+  check("a Roku's settings save", res.ok == true, res.error)
+  local after = getResource("DeviceList").DevicesWithFeatures[9]
+  check("the Roku keeps Transport 64 through save and reload", after.Device.Transport == 64, after.Device.Transport)
+  check("the Roku keeps its commands", #after.Commands == #before.Commands, #after.Commands)
+  for i, command in ipairs(before.Commands) do
+    check("command " .. command.Name .. " keeps TransportType 64",
+      after.Commands[i].TransportType == 64, after.Commands[i].TransportType)
+    check("command " .. command.Name .. " keeps its network parameters",
+      encodeJson(after.Commands[i].Parameters) == encodeJson(command.Parameters) and
+      after.Commands[i].ProtocolId == command.ProtocolId, encodeJson(after.Commands[i]))
+  end
+  local rejected = commit(39000090, 2, nil)
+  check("a Roku without the IR bit still takes no IR output", rejected.ok == false)
+  check("the refused save leaves it a network device",
+    getResource("DeviceList").DevicesWithFeatures[9].Device.Transport == 64)
 end
 
 print(string.format("PASS codexactivity-ir-output-test (%d checks)", passed))

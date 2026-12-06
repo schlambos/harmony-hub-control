@@ -5718,13 +5718,29 @@ end
 -- button-press path calls through untouched (stock fires one command).
 --
 -- getCommands: stock queues nothing when the step's device or command is
--- missing (log.notice only). The wrap promotes the skip to a warning naming
--- the step, and warns when a configured activity delay is zeroed by the
--- dummy-activity flag (set on boot after a previous activity ended in error
--- status, which fires the next step before the device is ready). A failed
--- Home Assistant webhook POST itself stays visible in the engine's own
--- ipmanager logs; stock queues the send without awaiting it.
+-- missing (log.notice only). The wrap logs the skip naming the step, and
+-- notes when a configured activity delay is zeroed by the dummy-activity flag
+-- (set on boot after a previous activity ended in error status, which fires
+-- the next step before the device is ready). A state step (SetValue,
+-- ForceValue, SetChannel) that queues nothing is normal, not a skip: on stop
+-- the engine asks every device for Power=Off a second time after the leave
+-- pass already turned it off (apihandler/activity.lua startActivity, the
+-- activityId "-1" powerActions loop), so it is logged as "no change".
+--
+-- startActivity: the engine's own outcome lines (he.* "Error in handling
+-- callback", "Error in firing leave commands") never match the Logs panel's
+-- codex/mqtt filter, so the wrap logs each error callback and the finished
+-- result, for a stop as well as a start.
+--
+-- Every line here is log.notice on purpose: on this engine log.warning and
+-- log.error also send SIGUSR2, which writes a crash log to flash and blocks
+-- the engine (works/log.lua dolog), so a warning per step stalled the stop
+-- sequence by about half a second per device (#294).
 remoteMapRepair.activitySteps = {}
+
+function remoteMapRepair.activitySteps.isStateStep(name)
+  return name == "SetValue" or name == "ForceValue" or name == "SetChannel"
+end
 
 function remoteMapRepair.activitySteps.stepLabel(command)
   local kind = "command"
@@ -5755,7 +5771,7 @@ function remoteMapRepair.activitySteps.fireCommands(original)
         tostring(#commandsList) .. " " .. kind .. " name=" .. name .. " device=" .. deviceId)
       local result, err, errStr, failingDeviceId = original(commandsList, devices, params, protocols, args)
       if err ~= nil and err ~= 200 and err ~= "200" then
-        log.warning("codexactivity: activity step failed: " .. kind .. " name=" .. name ..
+        log.notice("codexactivity: activity step failed: " .. kind .. " name=" .. name ..
           " device=" .. deviceId .. " err=" .. tostring(err) .. " (" .. tostring(errStr) .. ")")
       else
         log.notice("codexactivity: activity step sent: " .. kind .. " name=" .. name .. " device=" .. deviceId)
@@ -5786,20 +5802,28 @@ function remoteMapRepair.activitySteps.fireCommands(original)
         error(result)
       end
       if err == 503 or err == 500 or err == 507 then
-        log.warning("codexactivity: activity step failed: step " .. tostring(i) .. "/" ..
+        log.notice("codexactivity: activity step failed: step " .. tostring(i) .. "/" ..
           tostring(total) .. " " .. kind .. " name=" .. name .. " device=" .. deviceId ..
           " err=" .. tostring(err) .. " (" .. tostring(errStr) .. "); continuing")
         if firstErr == nil then
           firstResult, firstErr, firstErrStr, firstDeviceId = result, err, errStr, failingDeviceId
         end
       elseif err ~= nil and err ~= 200 and err ~= "200" then
-        log.warning("codexactivity: activity step failed: step " .. tostring(i) .. "/" ..
+        log.notice("codexactivity: activity step failed: step " .. tostring(i) .. "/" ..
           tostring(total) .. " " .. kind .. " name=" .. name .. " device=" .. deviceId ..
           " err=" .. tostring(err) .. " (" .. tostring(errStr) .. ")")
       else
         log.notice("codexactivity: activity step sent: step " .. tostring(i) .. "/" ..
           tostring(total) .. " " .. kind .. " name=" .. name .. " device=" .. deviceId)
       end
+    end
+    local stop = remoteMapRepair.activitySteps.stopping
+    if firstErr ~= nil and stop ~= nil then
+      -- A stop's leave steps (Bluetooth power-offs, disconnects): stock
+      -- abandons the whole stop on 503/500 ("Error in firing leave
+      -- commands"); the failure is logged above and the stop carries on.
+      stop.failed = (stop.failed or 0) + 1
+      return true, 200, "OK"
     end
     if firstErr ~= nil then
       return firstResult, firstErr, firstErrStr, firstDeviceId
@@ -5816,19 +5840,120 @@ function remoteMapRepair.activitySteps.getCommands(originalGetCommands)
       if configured ~= nil and configured > 0 then
         local ok, dummy = pcall(function() return digest.isDummyActivitySet() end)
         if ok and dummy == true then
-          log.warning("codexactivity: activity delay step zeroed by dummy activity: " ..
+          log.notice("codexactivity: activity delay step zeroed by dummy activity: " ..
             tostring(configured) .. " ms")
         end
       end
     end
+    local parameters = type(self) == "table" and type(self.parameters) == "table" and self.parameters or {}
+    local priorState
+    if name == "SetValue" and type(device) == "table" and type(device.states) == "table" and
+        parameters.State ~= nil and type(device.states[parameters.State]) == "table" then
+      priorState = device.states[parameters.State].currentDiscreteState
+    end
     local before = type(list) == "table" and #list or nil
     local result = originalGetCommands(self, device, list, stateDelay, helpStage)
     if type(list) == "table" and before ~= nil and #list == before and name ~= nil and name ~= "SendDelay" then
-      local deviceId = type(self.parameters) == "table" and self.parameters.DeviceId or nil
-      log.warning("codexactivity: activity step skipped: " .. tostring(name) ..
-        " device=" .. tostring(deviceId) .. " (device or command not found)")
+      local deviceId = parameters.DeviceId
+      if device ~= nil and remoteMapRepair.activitySteps.isStateStep(name) then
+        local why = "nothing to send"
+        if name == "SetValue" and priorState ~= nil and priorState == parameters.Value then
+          why = "already " .. tostring(parameters.Value)
+        end
+        log.notice("codexactivity: activity step no change: " .. tostring(name) ..
+          " " .. tostring(parameters.State or "-") .. "=" .. tostring(parameters.Value or "-") ..
+          " device=" .. tostring(deviceId) .. " (" .. why .. ")")
+      else
+        log.notice("codexactivity: activity step skipped: " .. tostring(name) ..
+          " device=" .. tostring(deviceId) .. " (device or command not found)")
+      end
     end
     return result
+  end
+end
+
+-- Parse "activityId=..:errorCode=..:errorString=..:deviceId=.." (the engine's
+-- startActivity callback bodies) into a table.
+function remoteMapRepair.activitySteps.parseBody(body)
+  local fields = {}
+  if type(body) ~= "string" then
+    return fields
+  end
+  for key, value in body:gmatch("(%a+)=([^:]*)") do
+    fields[key] = value
+  end
+  return fields
+end
+
+function remoteMapRepair.activitySteps.startActivity(original)
+  return function(params, clientId, callback)
+    if type(params) ~= "table" then
+      return original(params, clientId, callback)
+    end
+    local requested = params.activityId
+    local what = requested == "-1" and "stop" or "start"
+    if params.verb == "helpdiscretes" then
+      what = "help"
+    end
+    local passThrough = type(callback) == "function" and params.noResponse ~= true
+    local function logged(cbClientId, cmd, errorCode, errorString, body, ...)
+      local fields = remoteMapRepair.activitySteps.parseBody(body)
+      local code = errorCode or fields.errorCode
+      local text = errorString or fields.errorString
+      if type(cmd) == "string" and cmd:find("Finished", 1, true) then
+        local stop = remoteMapRepair.activitySteps.stopping
+        log.notice("codexactivity: activity " .. what .. " finished: activity=" .. tostring(requested) ..
+          " now=" .. tostring(fields.activityId or "-") .. " errorCode=" .. tostring(code or "-") ..
+          " (" .. tostring(text or "-") .. ")" ..
+          (fields.deviceId and (" device=" .. fields.deviceId) or "") ..
+          ((stop and (stop.failed or 0) > 0) and (" failedSteps=" .. tostring(stop.failed)) or ""))
+      elseif code ~= nil and tostring(code) ~= "200" and tostring(code) ~= "100" then
+        log.notice("codexactivity: activity " .. what .. " step error: activity=" .. tostring(requested) ..
+          " errorCode=" .. tostring(code) .. " (" .. tostring(text or "-") .. ")" ..
+          (fields.deviceId and (" device=" .. fields.deviceId) or ""))
+      end
+      if passThrough then
+        return callback(cbClientId, cmd, errorCode, errorString, body, ...)
+      end
+    end
+    if requested ~= nil and params.verb ~= "helpdiscretes" then
+      log.notice("codexactivity: activity " .. what .. " requested: activity=" .. tostring(requested))
+    end
+    -- Reset on every call, so a stop that raised cannot leave the flag set.
+    remoteMapRepair.activitySteps.stopping = nil
+    if what == "stop" then
+      remoteMapRepair.activitySteps.stopping = { failed = 0 }
+    end
+    local a, b, c, d = original(params, clientId, logged)
+    remoteMapRepair.activitySteps.stopping = nil
+    return a, b, c, d
+  end
+end
+
+-- During a stop the engine sends each power-off from its own loop in
+-- startActivity (not fireCommandsList) and returns at the first 503/500
+-- ("Error in handling callback 1"), so the later devices stay on and the
+-- hub keeps the old activity in error status. Like the start fix, a failed
+-- power-off is logged and the stop carries on; every stop send is named.
+-- Only the startActivity send loop passes args with a deviceId and modifier
+-- "fire" with no key latency; button presses and fireCommandsList do not.
+function remoteMapRepair.activitySteps.sendCommand(original)
+  return function(self, command, modifier, keyLatency, ipProtocol, args)
+    local stop = remoteMapRepair.activitySteps.stopping
+    if stop == nil or modifier ~= "fire" or keyLatency ~= nil or type(args) ~= "table" or args.deviceId == nil then
+      return original(self, command, modifier, keyLatency, ipProtocol, args)
+    end
+    local name = type(command) == "table" and tostring(command.name or "-") or "-"
+    local deviceId = tostring(type(self) == "table" and self.id or args.deviceId)
+    local result, err, errStr, failingDeviceId = original(self, command, modifier, keyLatency, ipProtocol, args)
+    if err == 503 or err == 500 or err == "503" or err == "500" then
+      stop.failed = (stop.failed or 0) + 1
+      log.notice("codexactivity: activity stop step failed: command name=" .. name .. " device=" .. deviceId ..
+        " err=" .. tostring(err) .. " (" .. tostring(errStr) .. "); continuing")
+      return true, 200, "OK", failingDeviceId
+    end
+    log.notice("codexactivity: activity stop step sent: command name=" .. name .. " device=" .. deviceId)
+    return result, err, errStr, failingDeviceId
   end
 end
 
@@ -5838,6 +5963,17 @@ function remoteMapRepair.activitySteps.install()
       type(handler.fireCommandsList) == "function" then
     handler.fireCommandsList = remoteMapRepair.activitySteps.fireCommands(handler.fireCommandsList)
     handler.codexStepHook = true
+  end
+  if handlerOk and type(handler) == "table" and not handler.codexOutcomeHook and
+      type(handler.startActivity) == "function" then
+    handler.startActivity = remoteMapRepair.activitySteps.startActivity(handler.startActivity)
+    handler.codexOutcomeHook = true
+  end
+  local deviceOk, deviceClass = pcall(require, "tasks.harmonyengine.model.device")
+  if deviceOk and type(deviceClass) == "table" and not deviceClass.codexStopHook and
+      type(deviceClass.sendCommand) == "function" then
+    deviceClass.sendCommand = remoteMapRepair.activitySteps.sendCommand(deviceClass.sendCommand)
+    deviceClass.codexStopHook = true
   end
   local actionOk, actionClass = pcall(require, "tasks.harmonyengine.model.action")
   if actionOk and type(actionClass) == "table" and not actionClass.codexStepHook and
