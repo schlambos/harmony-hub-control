@@ -2098,9 +2098,22 @@ local function commitDeviceScreen(request)
     if not entry then
       return {ok = false, localOnly = true, error = "DeviceList has no device " .. deviceId}
     end
+    -- With no screen to copy the surface from (a hub set up offline, where
+    -- no cloud sync ever wrote a Logitech 16417 map, #297), a paired screen
+    -- remote still gets one built from nothing: its surface IDs stay null,
+    -- as on the activity maps the wizard makes for it (#219/#226) and the
+    -- device maps the boot repair makes. The remote and the engine look the
+    -- map up by name.
     local template = old or touchScreenTemplate(oldMaps.resource.ButtonMaps)
-    if not template and not hasPairedScreen(pairedRfDevices()) then
-      return {ok = false, localOnly = true, error = "this hub has no Harmony Touch screens to copy"}
+    if not template then
+      local paired, pairedError = pairedRfDevices()
+      if not paired then
+        return {ok = false, localOnly = true,
+          error = "couldn't check which remotes are paired (" .. tostring(pairedError) .. "); try again"}
+      end
+      if not hasPairedScreen(paired) then
+        return {ok = false, localOnly = true, error = "no remote with a screen is paired to this hub"}
+      end
     end
     local mapError
     map, mapError = touchScreenMap(entry, old, template, identityAllocator(

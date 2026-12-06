@@ -563,9 +563,15 @@ builds the screen from the device's commands:
   buttons share a slot. Digits are on-screen buttons too, not a number
   pad.
 - The map copies its surface and remote IDs from a Touch map the hub
-  already has; a hub with none is refused. New map and button IDs come
-  from above Logitech's floors, and a rebuild keeps the IDs of the
-  buttons it keeps.
+  already has. A hub with none, such as one set up offline where no
+  cloud sync ever wrote a Logitech 16417 map, still gets the screen when
+  hal's `rf.info` lists a paired remote with a screen (EquadID 16417, any
+  skin): the map is built from nothing with null surface and remote IDs,
+  like the activity maps the wizard makes for that remote. Without a
+  paired screen remote the request is refused (`no remote with a screen
+  is paired to this hub`), and so is one where `rf.info` doesn't answer.
+  New map and button IDs come from above Logitech's floors, and a
+  rebuild keeps the IDs of the buttons it keeps.
 - A screen Logitech made (map ID at or below 52944089) is never rebuilt
   or removed.
 
