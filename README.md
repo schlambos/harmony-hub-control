@@ -21,6 +21,19 @@ The desktop Setup Wizard takes a new, reset or second-hand hub all the way from 
 Melodious, fully offline, without ever touching Logitech. Then run it from the hub's web app, the
 Android app, or the desktop app.
 
+### Optional browser remote through a container gateway
+
+This fork's `feat/companion-container` branch adds an optional gateway for
+using the original remote UI on smartphones, tablets, laptops, desktop
+computers and other devices with a compatible modern browser, especially
+where a native app is unavailable. It also offers a browser-based option
+for iPhone users waiting for an officially available app. It was built
+after slow navigation and intermittent hangs/502 errors when accessing the
+hub directly; hub overload is a hypothesis, not an established diagnosis.
+The gateway serves browsers from a separate host and shares one HBus link
+to the hub. See the [gateway guide](web-gateway/README.md) for the motivation,
+owner-built multiarch test image, setup, access requirements and test status.
+
 **Installing Melodious keeps your setup.** Your existing devices, activities and remote button
 bindings stay as they are, including any made with the Logitech app. Melodious runs beside
 Logitech's firmware without reflashing it, the hub backs up its setup before every later save, and
