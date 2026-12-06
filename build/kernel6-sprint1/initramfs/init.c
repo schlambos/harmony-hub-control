@@ -77,6 +77,30 @@ static int test_console(void)
 	return strstr(command_line, "console=ttyS1 ") != NULL;
 }
 
+/* Test-only: keep the stock watchdog daemon from rebooting the hub while
+ * hal is down. Stock /usr/bin/watchdog checks every file in /var/watchdog
+ * (symlink to volatile/watchdog, tmpfs) and reboots when one has not been
+ * touched within 15 s (WDIOC_SETTIMEOUT 15, polled every 7 s; hal and
+ * luaworks touch their own files on stock). This fork touches hal's file
+ * every 4 s, memory-only, so it comes back after a power cut with no manual
+ * step. Remove once hal runs and touches the file itself. */
+static void start_heartbeat(void)
+{
+	pid_t child = fork();
+
+	if (child < 0)
+		return;
+	if (child)
+		return;
+	for (;;) {
+		int fd = open("/var/watchdog/hal", O_WRONLY | O_CREAT, 0644);
+
+		if (fd >= 0)
+			close(fd);
+		sleep(4);
+	}
+}
+
 static void start_getty(char *tty)
 {
 	char *const args[] = { "/sbin/getty", "-n", "-l", "/bin/sh",
@@ -135,6 +159,7 @@ int main(void)
 	require(chroot("."), "chroot to overlay");
 	require(chdir("/"), "chdir to new root");
 
+	start_heartbeat();
 	start_getty(malta ? "ttyS1" : "ttyGS0");
 	log_message("handing over to stock /sbin/init");
 	require(execve(init_argv[0], init_argv, env), "exec stock init");
