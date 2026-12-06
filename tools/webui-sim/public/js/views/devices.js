@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getPairing, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, saveActivity, saveAndroidTvDevices, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, saveActivity, saveAndroidTvDevices, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -43,7 +43,7 @@ import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdO
 import { openWebOsSheet } from "./webos-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
 import { hubBtIdOf, isHubBtEntry } from "./bluetooth-model.js";
-import { LIMITS, deviceUsage, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
+import { LIMITS, deviceUsage, hasPairedScreenRemote, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
 import { describeHaDeviceState, describeTheaterLink, deviceIconName, deviceKeys, isHaCommandRedundant, isHaDevice } from "./remote-model.js";
 import {
   describe,
@@ -790,8 +790,21 @@ export function createDevicesView(section) {
     }
   }
 
+  /* A hub set up offline has no Touch map to copy, but the hub builds the
+     screen from nothing for a paired screen remote (#297). Ask the radio
+     only when the maps can't tell; once one is seen, keep it. */
+  let screenRemotePaired = false;
+  async function checkScreenRemote(d) {
+    if (screenRemotePaired || touchScreenState(hub.state.config, d.id) !== "no-touch") return;
+    try {
+      screenRemotePaired = hasPairedScreenRemote((await getRemotes())?.reply);
+    } catch (_) {
+      // No answer: the menu stays as the maps say.
+    }
+  }
+
   function touchScreenItems(d) {
-    const screen = touchScreenState(hub.state.config, d.id);
+    const screen = touchScreenState(hub.state.config, d.id, { screenRemotePaired });
     if (screen === "none") return [{ id: "screen-make", label: "Make remote screen", icon: "settings_remote_outlined" }];
     if (screen === "made") {
       return [
@@ -802,8 +815,10 @@ export function createDevicesView(section) {
     return [];
   }
 
-  function openDeviceMenu(anchor) {
+  async function openDeviceMenu(anchor) {
     const d = device;
+    await checkScreenRemote(d);
+    if (device !== d || page !== "device" || section.hidden) return;
     openMenu({
       anchor,
       label: `${d.name} options`,

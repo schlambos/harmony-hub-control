@@ -25,6 +25,7 @@ import {
   normalizeRemoteCentralPath,
   describeInventory,
   deviceUsage,
+  hasPairedScreenRemote,
   touchScreenState,
   withoutDeviceMaps,
 } from "../public/js/views/ir-model.js";
@@ -578,8 +579,46 @@ describe("touchScreenState", () => {
     assert.equal(touchScreenState(config(maps, devices), "4"), "managed");
   });
 
-  it("offers nothing on a hub without a Touch screen to copy", () => {
+  it("offers nothing without a Touch screen to copy or a paired screen remote", () => {
     assert.equal(touchScreenState(config([touchMap("16414Root", 40550459)], devices), "3"), "no-touch");
     assert.equal(touchScreenState(config([touchMap("16417Activity9", 52944093, { "SurfaceId-": null })], devices), "3"), "no-touch");
+    assert.equal(touchScreenState(config([touchMap("16414Root", 40550459)], devices), "3", { screenRemotePaired: false }), "no-touch");
+  });
+
+  // #297: a hub set up offline has no Logitech 16417 map, only the wizard's
+  // null-surface activity maps, or none; the hub builds the screen anyway.
+  it("offers a screen with no map to copy when a screen remote is paired (#297)", () => {
+    const paired = { screenRemotePaired: true };
+    assert.equal(touchScreenState(config([touchMap("16414Root", 40550459)], devices), "3", paired), "none");
+    const nullSurface = { "SurfaceId-": null, "ButtonMapSurfaceId-": null, "RemoteId-": null };
+    assert.equal(touchScreenState(config([touchMap("16417Activity9", 52944093, nullSurface)], devices), "3", paired), "none");
+    assert.equal(touchScreenState(config([], devices), "3", paired), "none");
+  });
+
+  it("a paired screen remote changes nothing for a device that has its screen or a managed one", () => {
+    const paired = { screenRemotePaired: true };
+    assert.equal(touchScreenState(config(maps, devices), "1", paired), "logitech");
+    assert.equal(touchScreenState(config(maps, devices), "2", paired), "made");
+    assert.equal(touchScreenState(config(maps, devices), "3", paired), "none");
+    assert.equal(touchScreenState(config(maps, devices), "4", paired), "managed");
+  });
+});
+
+describe("hasPairedScreenRemote", () => {
+  const rf = (devices, code = 200) => ({ code, data: { EquadID: "13", Devices: devices } });
+  const ultimate = { EquadID: 16417, DeviceIndex: 1, RFID: "0xab", SkinId: 102 };
+
+  it("finds a paired screen remote of any skin in rf.info", () => {
+    assert.equal(hasPairedScreenRemote(rf([ultimate])), true);
+    assert.equal(hasPairedScreenRemote(rf([{ ...ultimate, SkinId: 111, DeviceIndex: "2" }])), true);
+    assert.equal(hasPairedScreenRemote(`rf.info\n${JSON.stringify(rf([{ EquadID: "16414", DeviceIndex: 1 }, ultimate]))}`), true);
+  });
+
+  it("is false for remotes without a screen, the hub's own slot, or no rf.info answer", () => {
+    assert.equal(hasPairedScreenRemote(rf([{ EquadID: "16414", DeviceIndex: 1 }, { EquadID: "16422", DeviceIndex: 2 }])), false);
+    assert.equal(hasPairedScreenRemote(rf([{ ...ultimate, DeviceIndex: 0 }])), false);
+    assert.equal(hasPairedScreenRemote(rf([ultimate], 500)), false);
+    assert.equal(hasPairedScreenRemote(undefined), false);
+    assert.equal(hasPairedScreenRemote("not json"), false);
   });
 });
