@@ -66,43 +66,111 @@ static void test_analyze_marks_status_empty(void) {
     expect_str("status envelope analyzes to no mode", mode, "");
 }
 
-static void test_hal_decoder(void) {
-    /* Header: pulse 0x14=20us, mark 0x384=900us, 23 pulses;
-     * then space 0x1C2=450us, mark 0x384, closing space 0x1C2. */
-    unsigned char cap[] = {
-        0x00, 0x14, 0x03, 0x84, 0x00, 0x17,
-        0x01, 0xC2, 0x03, 0x84, 0x01, 0xC2
-    };
-    char out[4096];
-    int rc = hal_timings_to_raw(cap, sizeof(cap), out, sizeof(out));
-    checks++;
-    if (rc != 0) {
-        printf("FAIL hal decoder rc=%d\n", rc);
-        failures++;
-        return;
-    }
-    /* (900-20)/22 = 40us -> 1000000/40 = 25000 = 0x61A8. */
-    expect_str("hal decoder timing text", out, "F61A8P384S1C2P384S1C2");
+/* Mirror of hal's capture encoder, so the decoder is tested against the
+ * layout hal really emits. hal's edge sampler (0x423250) counts 1500 ns
+ * samples: M[k] is a mark's length, S[k] = M[k] + the gap after it (it adds
+ * the gap run to the mark's total), and df4 is the bare trailing silence.
+ * ir_read (0x423fa4) scales each by 1500/1000 to microseconds and writes
+ * [pulse_w, M0, pulses] then S0 M1 S1 ... Mn tail through update_symbol
+ * (0x423108): above 0x8000, 0x8000 chunks each followed by a flag word
+ * (0 for spaces, 0x8000 for marks), then the remainder. Big-endian, as the
+ * MIPS hub stores u16s. */
+#define HAL_NS_PER_SAMPLE 1500L
 
-    /* A long gap split by update_symbol: 70000us = 0x11170 ->
-     * [0x8000,0x0000, 0x8000,0x0000, 0x1170], then a mark and closing gap. */
+static void hal_put(unsigned char *buf, size_t *n, unsigned v) {
+    buf[(*n)++] = (unsigned char)(v >> 8);
+    buf[(*n)++] = (unsigned char)v;
+}
+
+static void hal_update_symbol(unsigned char *buf, size_t *n, long samples, unsigned flag) {
+    long v = (HAL_NS_PER_SAMPLE * samples) / 1000;
+    if (v > 0x8000) {
+        long left = v;
+        unsigned long k;
+        do {
+            left -= 0x8000;
+            hal_put(buf, n, 0x8000);
+            hal_put(buf, n, flag);
+        } while (left > 0x8000);
+        k = (unsigned long)(v - 0x8001) >> 15;
+        v = v - 0x8000 - (long)k * 0x8000;
+    }
+    hal_put(buf, n, (unsigned)v);
+}
+
+/* marks[0..nmarks-1] and gaps[0..nmarks-2] in samples, then the tail. */
+static size_t hal_encode(unsigned char *buf, long pulse_w, long pulses,
+                         const long *marks, const long *gaps, int nmarks, long tail) {
+    size_t n = 0;
+    int k;
+    hal_put(buf, &n, (unsigned)((HAL_NS_PER_SAMPLE * pulse_w) / 1000));
+    hal_put(buf, &n, (unsigned)((HAL_NS_PER_SAMPLE * marks[0]) / 1000));
+    hal_put(buf, &n, (unsigned)pulses);
+    for (k = 0; k + 1 < nmarks; k++) {
+        hal_update_symbol(buf, &n, marks[k] + gaps[k], 0);
+        hal_update_symbol(buf, &n, marks[k + 1], 0x8000);
+    }
+    hal_update_symbol(buf, &n, tail, 0);
+    return n;
+}
+
+static void test_hal_decoder(void) {
+    unsigned char cap[256];
+    char out[4096];
+    size_t n;
+    int rc;
+
+    /* An NEC-style frame in 1.5 us samples: 9000 us lead mark (6000
+     * samples, 342 pulses of a 38 kHz carrier, first pulse 9 us), 4500 us
+     * space, 561 us mark, 1689 us space, 561 us mark, 45000 us tail. hal
+     * writes the spaces as 13500 and 2250 (mark included) and splits the
+     * tail as [0x8000,0x0000, 0x2FC8]. Carrier: 341 periods over
+     * 9000-9 us = 37927 Hz = 0x9427. */
     {
-        unsigned char split[] = {
-            0x00, 0x14, 0x03, 0x84, 0x00, 0x17,
-            0x80, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x11, 0x70,
-            0x03, 0x84, 0x01, 0xC2
-        };
-        rc = hal_timings_to_raw(split, sizeof(split), out, sizeof(out));
+        static const long marks[] = { 6000, 374, 374 };
+        static const long gaps[] = { 3000, 1126 };
+        n = hal_encode(cap, 6, 342, marks, gaps, 3, 30000);
+        rc = hal_timings_to_raw(cap, n, out, sizeof(out));
+        checks++;
+        if (rc != 0) {
+            printf("FAIL hal decoder rc=%d\n", rc);
+            failures++;
+        } else {
+            expect_str("hal NEC-style frame decodes", out,
+                "F9427P2328S1194P231S699P231SAFC8");
+        }
+    }
+
+    /* A long mark and a long space, both split by update_symbol: mark1
+     * 40002 us (0x8000,0x8000 then 0x1C42), space1 70002 us, carried as
+     * S1 = 110004 us (three 0x8000,0x0000 chunks then 0x2DB4). */
+    {
+        static const long marks[] = { 600, 26668, 400 };
+        static const long gaps[] = { 300, 46668 };
+        n = hal_encode(cap, 14, 23, marks, gaps, 3, 3000);
+        rc = hal_timings_to_raw(cap, n, out, sizeof(out));
         checks++;
         if (rc != 0) {
             printf("FAIL hal split decoder rc=%d\n", rc);
             failures++;
-            return;
+        } else {
+            /* (900-21) us over 22 periods = 25028 Hz = 0x61C4. */
+            expect_str("hal split mark and gap decode", out,
+                "F61C4P384S1C2P9C42S11172P258S1194");
         }
-        expect_str("hal split gap decodes", out, "F61A8P384S11170P384S1C2");
     }
-    expect_true("odd tail rejected",
-        hal_timings_to_raw(cap, sizeof(cap) - 2, out, sizeof(out)) != 0);
+
+    /* A space that is not longer than its mark cannot come from hal. */
+    {
+        unsigned char bad[] = {
+            0x00, 0x14, 0x03, 0x84, 0x00, 0x17,
+            0x01, 0xC2, 0x03, 0x84, 0x01, 0xC2
+        };
+        expect_true("space shorter than its mark rejected",
+            hal_timings_to_raw(bad, sizeof(bad), out, sizeof(out)) != 0);
+        expect_true("even duration count rejected",
+            hal_timings_to_raw(bad, sizeof(bad) - 2, out, sizeof(out)) != 0);
+    }
 }
 
 static void test_bin_hex_split(void) {
