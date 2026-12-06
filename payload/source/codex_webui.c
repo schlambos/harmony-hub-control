@@ -6326,6 +6326,24 @@ static int device_is_home_assistant_in_raw(const char *raw, const char *device_i
     return 0;
 }
 
+/* Whether the engine sends this command as IR: Command.TransportType is the
+ * Device.Transport bitmask (1 IR, 32 Bluetooth, 64 IP). Missing or null is IR,
+ * as for the devices the hub creates; anything without the IR bit is not. */
+static int command_sent_as_ir(const char *obj, const char *obj_end) {
+    const char *p = find_key_range(obj, obj_end, "TransportType");
+    char *end;
+    long v;
+    if (!p) return 1;
+    p = strchr(p + strlen("\"TransportType\""), ':');
+    if (!p || p >= obj_end) return 1;
+    p++;
+    while (p < obj_end && isspace((unsigned char)*p)) p++;
+    if (strncmp(p, "null", 4) == 0) return 1;
+    if (!isdigit((unsigned char)*p)) return 1;
+    v = strtol(p, &end, 10);
+    return v <= 0 || (v & 1) != 0;
+}
+
 static int update_ir_command(const char *device_id, const char *old_name, const char *new_name, const char *mode, const char *protocol_text, const char *nec, const char *keycode, const char *raw_code, char *msg, size_t msglen) {
     char *raw;
     const char *arr, *arr_end, *obj, *obj_end;
@@ -6355,6 +6373,16 @@ static int update_ir_command(const char *device_id, const char *old_name, const 
     if (strcmp(old_name, new_name) != 0 && command_array_has_name(arr, arr_end, new_name)) {
         free(raw);
         snprintf(msg, msglen, "Command %s already exists on device %s.", new_name, device_id);
+        return -1;
+    }
+    /* A command the engine sends over the network or Bluetooth (a Roku's,
+     * TransportType 64) has no IR code: rebuilding it here would store it as
+     * an IR command and drop its network parameters (#324). Deleting it and
+     * adding an IR code stays possible, on purpose. */
+    if (!command_sent_as_ir(obj, obj_end)) {
+        free(raw);
+        snprintf(msg, msglen, "Command %s is sent over the network, not as IR, so it has no IR code to edit. "
+                 "Delete it and learn or import an IR code to replace it.", old_name);
         return -1;
     }
     id = json_long_range(obj, obj_end, "Id-", 0);

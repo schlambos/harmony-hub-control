@@ -333,6 +333,7 @@ export function createDevicesView(section) {
         const redundant = isHaCommandRedundant(c.name, haInfo);
         const tag = redundant
           ? `<span class="cmd-tag">Current</span>`
+          : c.network ? `<span class="cmd-tag">Network</span>`
           : c.learned ? `<span class="cmd-tag">Learned</span>` : "";
         return `<div class="cmd-item${redundant ? " is-redundant" : ""}">
           <button type="button" class="cmd-row" data-cmd-device="${escapeHtml(device.id)}" data-cmd="${i}">
@@ -834,8 +835,11 @@ export function createDevicesView(section) {
     openMenu({
       anchor,
       label: command.name,
+      // A command sent over the network (a Roku's, say) has no IR code to
+      // edit: saving one would turn it into an IR command (#324). Delete it
+      // and learn or import an IR code to replace it on purpose.
       items: [
-        { id: "edit", label: "Edit", icon: "edit_outlined" },
+        ...(command.network ? [] : [{ id: "edit", label: "Edit", icon: "edit_outlined" }]),
         { id: "delete", label: "Delete", icon: "delete_outlined", destructive: true },
       ],
       onSelect: (choice) => {

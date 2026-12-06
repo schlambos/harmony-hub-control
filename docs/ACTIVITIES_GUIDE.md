@@ -407,7 +407,7 @@ Open the activity's editor and go to **Start and end** (`Step 4 of 5`, reached v
 Extra start (/end) steps run in order after the devices are on. On the hub,
 `logread` records each step of an activity start as `codexactivity: activity
 step started: step <n>/<m> ...`, with `sleeping <ms> ms` for a wait step and
-the step's `sent` line afterwards. Two warnings name silent skips:
+the step's `sent` line afterwards. These lines name silent skips:
 
 - `activity step failed` (with its `err=` and `continuing`): a step returned
   503/500/507. The remaining steps still run; in stock code the first such
@@ -416,6 +416,19 @@ the step's `sent` line afterwards. Two warnings name silent skips:
   the step's device or command was not found, or a configured wait was
   skipped because the hub booted with a previous activity in error status
   (all waits fire immediately in that window).
+- `activity step no change: SetValue Power=Off ... (already Off)`: normal.
+  When an activity ends, the hub asks every device for Power=Off a second
+  time after it has already turned it off.
+
+Ending an activity logs `activity stop requested`, one `activity stop step
+sent` per power-off, and `activity stop finished` with the error code. If a
+power-off fails, `activity stop step failed ... continuing` names the device
+and the other devices are still turned off (stock code stopped at the first
+failure and left the old activity showing an error). Every start and stop
+also ends with an `activity start finished` / `activity stop finished` line.
+
+All of these are notice lines: on the hub a warning also writes a crash log,
+which stalls the engine for about half a second each time.
 
 If a Home Assistant command (for example an HK script) did not run, the hub
 queues it over HTTP and the engine logs any webhook failure in its own

@@ -566,6 +566,37 @@ class ActivityGraphAndLayoutTest {
         assertEquals(null, sent(pc.copy(irOutput = app.melodious.protocol.model.IrOutput.HUB)))
     }
 
+    @Test
+    fun `stock IP devices read as network, and IR fallback keeps an IR output (#324)`() {
+        val list = Json.parseToJsonElement(
+            """
+            {"DevicesWithFeatures":[
+              {"Device":{"Id-":1,"Name":"Roku 4","Transport":64},
+               "Commands":[{"Name":"Home","FunctionId-":1,"TransportType":64}]},
+              {"Device":{"Id-":2,"Name":"Sony TV","Transport":65,"ControlPort":1},
+               "Commands":[{"Name":"PowerOn","FunctionId-":2,"TransportType":64}]},
+              {"Device":{"Id-":3,"Name":"Roku 4","Transport":1},
+               "Commands":[{"Name":"Home","FunctionId-":3,"TransportType":64},{"Name":"Back","FunctionId-":4,"TransportType":64}]},
+              {"Device":{"Id-":4,"Name":"Receiver","Transport":1},
+               "Commands":[{"Name":"PowerOn","FunctionId-":5,"TransportType":1},{"Name":"Mute","FunctionId-":6}]}
+            ]}
+            """.trimIndent()
+        ).jsonObject
+        val (roku, sony, rokuCommands, receiver) = ActivityGraphBuilder.parseDevices(list)
+        assertTrue(roku.isNetwork)
+        assertTrue(sony.isNetwork)
+        assertTrue(rokuCommands.isNetwork)
+        assertTrue(rokuCommands.commands.all { it.isNetwork })
+        assertFalse(receiver.isNetwork)
+        assertFalse(receiver.commands.any { it.isNetwork })
+        val model = app.melodious.protocol.model.DeviceSettingsModel
+        val entries = list["DevicesWithFeatures"]!!.jsonArray.map { model.read(it.jsonObject) }
+        assertFalse(entries[0].isIrDevice)
+        assertTrue(entries[1].isIrDevice)
+        assertEquals(app.melodious.protocol.model.IrOutput.HUB, entries[1].irOutput)
+        assertTrue(entries[3].isIrDevice)
+    }
+
     private fun seededFixtureJson(): JsonObject {
         val digits = (0..9).joinToString(",") { """{ "Name": "$it", "FunctionId-": ${20 + it} }""" }
         return Json.parseToJsonElement("""
