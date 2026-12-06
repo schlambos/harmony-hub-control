@@ -134,6 +134,72 @@ static int load_modules(void)
 	return loaded;
 }
 
+/* Wait up to `seconds` for child; kill it if it is still running. Returns its wait status
+ * (0 = exited 0), -1 if it had to be killed. */
+static int wait_or_kill(pid_t child, int seconds)
+{
+	int status = -1, i;
+
+	for (i = 0; i < seconds * 10; i++) {
+		pid_t r = waitpid(child, &status, 1 /* WNOHANG */);
+
+		if (r == child)
+			return status;
+		if (r < 0 && errno != EINTR)
+			return -1;
+		msleep(100);
+	}
+	kill(child, 9);
+	while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+		;
+	return -1;
+}
+
+/* Stock rcS.local's "bccmd -t bcsp psload -r" can hang under 6.18 (seen on Hub 2: stuck for
+ * minutes, and boot never reaches hciattach, hal or luaworks). Called from the heartbeat loop
+ * every 4 s: a bccmd that is still running 40 s after it was first seen is killed, so stock
+ * rcS.local carries on to hciattach (the chip keeps the PSKEYs it already took). */
+static void bccmd_guard(void)
+{
+	static pid_t seen;
+	static int ticks;
+	pid_t found = 0;
+	DIR *proc = opendir("/proc");
+	struct dirent entry, *result;
+
+	if (!proc)
+		return;
+	while (!readdir_r(proc, &entry, &result) && result) {
+		char path[48], comm[32] = {0};
+		int fd;
+
+		if (entry.d_name[0] < '1' || entry.d_name[0] > '9')
+			continue;
+		snprintf(path, sizeof(path), "/proc/%s/comm", entry.d_name);
+		fd = open(path, O_RDONLY);
+		if (fd < 0)
+			continue;
+		read(fd, comm, sizeof(comm) - 1);
+		close(fd);
+		if (!strncmp(comm, "bccmd", 5)) {
+			found = atoi(entry.d_name);
+			break;
+		}
+	}
+	closedir(proc);
+	if (!found || found != seen) {
+		seen = found;
+		ticks = 0;
+		return;
+	}
+	if (++ticks >= 10) {
+		kill(found, 9);
+		log_message("Bluetooth: killed a bccmd stuck for 40 s (stock rcS.local continues)");
+		seen = 0;
+		ticks = 0;
+	}
+}
+
 /* Stock rcS.local asks the CSR8811 for its build name once (bccmd -t bcsp buildname) and gives
  * up on Bluetooth if that fails; stock hal opens hci0 only at start. Under 6.18 on Hub 2 the
  * first attempts after boot time out while later ones answer, so wait here (console already
@@ -159,8 +225,7 @@ static void wake_bluetooth(void)
 		}
 		status = -1;
 		if (child > 0)
-			while (waitpid(child, &status, 0) < 0 && errno == EINTR)
-				;
+			status = wait_or_kill(child, 15);
 		{
 			int fd = open("/proc/uptime", O_RDONLY);
 
@@ -251,6 +316,7 @@ static void start_heartbeat(void)
 	for (;;) {
 		int fd;
 
+		bccmd_guard();
 		fd = open("/var/watchdog/hal", O_WRONLY | O_CREAT, 0644);
 		if (fd >= 0) {
 			if (!touched)
