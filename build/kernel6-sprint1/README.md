@@ -1,4 +1,33 @@
-# Sprint 1c: Linux 6.18 for Hub 2 with stock userland
+# Sprint 1c/1e: Linux 6.18 for Hub 2 with stock userland
+
+## Sprint 1e (2026-12-06): what changed, and the state on Hub 2
+
+- One slot does not fit: the networked image is 1,196,876 bytes against mtd1's 983,040 even
+  with Wi-Fi, Bluetooth, overlayfs and the USB gadget as modules, TRIM_UNUSED_KSYMS and the
+  trims in `sprint1e.config` (`size-trials/trial-1e-drastic.config`, no printk/BUG: 1,087,419).
+  The image still spans mtd1+mtd2: **no stock fallback**; recovery is `tools/hub2-recovery/`.
+- Modules and the nl80211 supplicant live on the data partition, `/data/kernel6/<release>/`
+  (`out/k6s1e-data.tar`, `load.list` in load order). Stage them from the stock kernel, then
+  compare every file's MD5 on the hub (BusyBox md5sum has no -c). `/init` loads them before the
+  overlay and copies the supplicant to RAM as executable.
+- Hub drivers are Harmony-NG's (`drivers/`, GPL-2.0). `harmony_pimento` is changed for stock
+  hal: input0 under /sys/devices/virtual (hal opens it unchecked), `usbdcp` from the stock GPIO
+  21/7 probe, `tde` always 0 (a 1 sends stock rcS.local into a TDE reboot loop).
+- `/init` quiets the console before stock init (the UART is the CSR8811 BCSP link), waits up
+  to ~90 s for the chip to answer stock `bccmd` (on Hub 2 it answers ~60 s after power-on),
+  and kills a `bccmd` stuck for 40 s. nolibc's sleep() is replaced: on MIPS O32 it slept
+  microseconds (64-bit timeval to `_newselect`), so the 1d heartbeat spun at full CPU.
+- **Nothing may touch J2 pad 2 while the hub runs**: an attached serial adapter (even unplugged
+  from the Mac) blocks the Bluetooth chip's replies (UART rx:0).
+- The libcrashlog crash is not a 6.18 problem: its exit() resolves libpthread's undefined-exit
+  stub with its own gp; stock 2.6.31 does the same (`LD_PRELOAD=/lib/libcrashlog.so
+  dbus-daemon --version` exits 139). Only hal's forking parent hits it; the preload stays.
+- On Hub 2 (kernel 62b5f331): stock hal runs with RF (`/dev/rfspi`, CC2544 fw 39.0.10),
+  Bluetooth (hci0 via stock bccmd/hciattach, RFCOMM), the Pimento LED/sysfs files, Wi-Fi/SSH,
+  luaworks and the stock watchdog. Open: `/proc/net/wireless` (hal's signal strength,
+  needs CFG80211_WEXT), IR/RF/BT not exercised with a remote yet, Melodious (codex_webui) is
+  not installed on Hub 2 so nothing listens on 8080.
+
 
 The uImage spans `mtd1` (`kernel`) and `mtd2` (`kernel2`): 1,966,080 bytes
 including the header. It uses the stock flash map and only those two MTD
