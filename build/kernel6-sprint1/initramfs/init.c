@@ -2,24 +2,11 @@
 #include "nolibc.h"
 #include <linux/sockios.h>
 
-/* The toolchain headers' O_* values do not match this MIPS kernel
- * (asm-generic/fcntl.h): e.g. their O_CREAT is 0x100, the kernel's is
- * 0100 (octal) = 64. open() with the wrong flags silently never creates
- * files (the sprint-1d heartbeat created nothing at boot for exactly
- * this reason). Pin the kernel's octal spellings. */
-#undef O_CREAT
-#undef O_EXCL
-#undef O_TRUNC
-#undef O_APPEND
-#undef O_NONBLOCK
-#undef O_CLOEXEC
-#define O_CREAT 0100
-#define O_EXCL 0200
-#define O_TRUNC 01000
-#define O_APPEND 02000
-#define O_NONBLOCK 04000
-#define O_CLOEXEC 02000000
-
+/* The O_* flags must be the MIPS arch values (arch/mips/include/uapi/asm/
+ * fcntl.h: O_CREAT 0x0100, O_EXCL 0x0400, O_TRUNC 0x0200, ...). The
+ * toolchain headers used for this build carry those values; do not replace
+ * them with asm-generic ones (O_CREAT 0100 octal = 64) or file creation
+ * silently breaks. */
 static char *const env[] = {
 	"PATH=/sbin:/bin:/usr/sbin:/usr/bin", "HOME=/home/root",
 	"TERM=vt100", NULL
@@ -264,6 +251,7 @@ static void make_file_once(const char *path, const char *content)
 
 static void start_heartbeat(void)
 {
+	static int touched;
 	pid_t child = fork();
 
 	if (child < 0)
@@ -274,13 +262,21 @@ static void start_heartbeat(void)
 		int fd;
 
 		if (!access("/var/volatile", F_OK)) {
+			int before = access("/var/volatile/hal_led", F_OK);
+
 			make_file_once("/var/volatile/hal_led", "0\n");
 			make_file_once("/var/volatile/hal_usbdcp", "0\n");
 			make_file_once("/var/volatile/hal_tde", "0\n");
+			if (before)
+				log_message("hal shim: backing files created");
 		}
 		fd = open("/var/watchdog/hal", O_WRONLY | O_CREAT, 0644);
-		if (fd >= 0)
+		if (fd >= 0) {
+			if (!touched)
+				log_message("heartbeat: touching /var/watchdog/hal");
+			touched = 1;
 			close(fd);
+		}
 		sleep(4);
 	}
 }
