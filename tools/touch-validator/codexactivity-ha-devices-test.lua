@@ -183,9 +183,27 @@ end
 package.preload["json"] = function()
   return { null = NULL, encode = encodeJson, decode = decodeJson }
 end
+local capturedLogs = {}
 package.preload["log"] = function()
-  local logger = { notice = noop, error = noop, warning = noop, debug = noop, info = noop }
+  local function record(...)
+    local parts = {}
+    for i = 1, select("#", ...) do parts[#parts + 1] = tostring(select(i, ...)) end
+    capturedLogs[#capturedLogs + 1] = table.concat(parts, " ")
+  end
+  local logger = { notice = record, error = record, warning = record, debug = noop, info = noop }
   return { logger = function() return logger end }
+end
+-- The stock ipmanager the call-logging hook wraps; tests drive its answers.
+local ipBehavior = { send = { true, 200, "OK" }, process = { true, 200, "OK" } }
+package.preload["tasks.harmonyengine.core.ipmanager"] = function()
+  return {
+    sendDeviceCommand = function(params, fallback)
+      return ipBehavior.send[1], ipBehavior.send[2], ipBehavior.send[3]
+    end,
+    ipProcessCommand = function(params)
+      return ipBehavior.process[1], ipBehavior.process[2], ipBehavior.process[3]
+    end,
+  }
 end
 package.preload["tasks.harmonywebservices.core.resourcemanager"] = function()
   return {
@@ -272,7 +290,9 @@ local function check(name, ok, detail)
   end
 end
 
-local WEBHOOK = "http://ha.example:8123/api/webhook/melodious-test"
+local WEBHOOK_ORIGIN = "http://ha.example:8123"
+local WEBHOOK_ID = "melodious-test"
+local WEBHOOK = WEBHOOK_ORIGIN .. "/api/webhook/" .. WEBHOOK_ID
 
 local function seedState()
   return {
@@ -781,6 +801,56 @@ check("issue #162: once MapList reference is cleared, Salon and protocol are rem
   cleanupSalon.ok == true and cleanupSalon.removed[1] == "Salon" and
     #cleanupSalon.retained == 0 and haEntry() == nil and haProtocol() == nil,
   encodeJson(cleanupSalon))
+
+-- #36: the commit answers with the full webhook URL. Hub logs show only
+-- its origin, including when a failed or discarded call is reported.
+resetHub(seedState())
+capturedLogs = {}
+local echoCommit = commit({ webhook = WEBHOOK, devices = { lamp() } })
+check("#36: commit answers with the stored webhook target",
+  echoCommit.ok == true and echoCommit.webhook == WEBHOOK,
+  encodeJson(echoCommit))
+local function logContains(needle)
+  for _, line in ipairs(capturedLogs) do
+    if line:find(needle, 1, true) then return true end
+  end
+  return false
+end
+check("#36: commit logs the webhook origin",
+  logContains("Home Assistant webhook target is " .. WEBHOOK_ORIGIN .. " ("))
+
+local haFamily = findUpvalue(plugin.discover, "HA_FAMILY")
+check("#36: call logging installs on the stock ipmanager",
+  type(haFamily) == "table" and haFamily.callLog.install() == true)
+local ipManager = require("tasks.harmonyengine.core.ipmanager")
+local haParams = {
+  name = "PowerOn",
+  device = { label = "Sony-FS-JanWZ", id = 39000001 },
+  protocol = { name = "Melodious Home Assistant", controlSection = { Url = WEBHOOK } },
+}
+local sendError = "Failed to send Command / Code for IP device: " .. WEBHOOK
+ipBehavior.send = { false, 593, sendError }
+local sendOk, sendCode, sendMessage = ipManager.sendDeviceCommand(haParams, false)
+check("#36: a failed Home Assistant call logs the origin and status code",
+  sendOk == false and sendCode == 593 and sendMessage == sendError and
+    logContains("Home Assistant call failed: Sony-FS-JanWZ command PowerOn to " .. WEBHOOK_ORIGIN .. ": 593"),
+  table.concat(capturedLogs, "\n"))
+local logCount = #capturedLogs
+ipManager.sendDeviceCommand({
+  name = "PowerOn", device = { label = "TV" },
+  protocol = { name = "Melodious Android TV", controlSection = { Url = "http://127.0.0.1:8095/cmd" } },
+}, false)
+check("#36: other IP families are not logged as Home Assistant calls",
+  #capturedLogs == logCount, table.concat(capturedLogs, "\n"))
+ipBehavior.process = { false, 595, "IP command discarded" }
+local processOk, processCode = ipManager.ipProcessCommand(haParams)
+check("#36: a discarded Home Assistant call logs the origin and why it was never sent",
+  processOk == false and processCode == 595 and
+    logContains("Home Assistant call discarded: Sony-FS-JanWZ command PowerOn to " ..
+      WEBHOOK_ORIGIN .. ": queued too long on the hub, never sent"),
+  table.concat(capturedLogs, "\n"))
+check("#36: captured logs contain neither the webhook path nor the ID",
+  not logContains("/api/webhook/") and not logContains(WEBHOOK_ID))
 
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

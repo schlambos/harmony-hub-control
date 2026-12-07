@@ -174,6 +174,14 @@ class FakeHub:
         self.guard_fail = False
         # Short md5sum responses: these paths emit no output line.
         self.md5sum_drop_paths: set[str] = set()
+        # Harmony-NG leftovers: link targets (the links are also in
+        # self.symlinks), stock programs without their execute bit, and
+        # what HARMONY_NG_SCAN finds beyond those (kind -> paths).
+        self.link_targets: dict[str, str] = {}
+        self.noexec: set[str] = set()
+        self.ng_extra: list[tuple[str, str]] = []
+        # The backup+remove command fails before removing anything.
+        self.fail_ng_backup = False
 
     # ------------------------------------------------------------- fs model
 
@@ -272,6 +280,35 @@ class FakeHub:
             if self.proc_modules_fail:
                 return 1, "", "cat: can't open '/proc/modules'"
             return 0, "".join(f"{m} 12345 0 - Live 0xc0000000\n" for m in sorted(self.loaded_modules)), ""
+
+        if c == getattr(INST, "HARMONY_NG_SCAN", None):
+            self.events.append(("harmony_ng_scan",))
+            lines = []
+            for path in INST.HARMONY_NG_LINKS:
+                if path in self.symlinks:
+                    lines.append(f"ng_link path={path} target={self.link_targets.get(path, '/nowhere')}")
+            for path in INST.HARMONY_NG_STOCK_PROGRAMS:
+                if path in self.noexec:
+                    lines.append(f"ng_noexec path={path}")
+            lines += [f"{kind} path={path}" for kind, path in self.ng_extra]
+            return 0, "".join(line + "\n" for line in lines), ""
+
+        if c.startswith("B=" + getattr(INST, "HARMONY_NG_BACKUP_PREFIX", "\0")):
+            links = {p: self.link_targets.get(p, "/nowhere") for p in sorted(self.symlinks) if p in INST.HARMONY_NG_REMOVABLE_LINKS}
+            if c != INST.harmony_ng_remove_command(links):
+                raise AssertionError(f"unexpected Harmony-NG remove command: {c!r}")
+            if self.fail_ng_backup:
+                return 1, "", "mkdir: can't create directory: No space left on device"
+            backup = INST.HARMONY_NG_BACKUP_PREFIX + "20260101-000000"
+            listing = "".join(f"lrwxrwxrwx 1 root root 18 Jan  1 00:00 {p} -> {t}\n" for p, t in links.items())
+            self.set_file(backup + "/links.txt", listing.encode(), "644")
+            restore = "#!/bin/sh\n" + "".join(f"ln -sf '{t}' '{p}'\n" for p, t in links.items())
+            self.set_file(backup + "/restore.sh", restore.encode(), "755")
+            for path in links:
+                self.symlinks.discard(path)
+                self.fs.pop(path, None)
+                self.events.append(("rm", path))
+            return 0, f"backup={backup}\n", ""
 
         if c == INST.ROOT_TOOL_SCAN:
             lines = [
@@ -2272,6 +2309,227 @@ class PythonInstallerFileStatus(unittest.TestCase):
         self.assertEqual(INST.perm_to_mode("-rwxr-xr-t"), "1755")
         with self.assertRaises(ValueError):
             INST.perm_to_mode("drwxr-xr-x")
+
+
+class PythonInstallerHarmonyNg(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] #303/#299: a hub coming from Harmony-NG. Its USB
+    root tool (also run by its restore_stock.py) links /usr/sbin/dropbearkey
+    to /data/dropbearmulti; the installer refused that symlink and stopped."""
+
+    NG_KEY_LINK = "/usr/sbin/dropbearkey"
+    NG_TARGET = "/data/dropbearmulti"
+
+    def setUp(self):
+        self.hub = FakeHub()
+        self.harness = InstallerHarness(self.hub)
+        self.addCleanup(self.harness.close)
+
+    def give_ng_leftovers(self):
+        """What Harmony-NG's restore_stock.py (without --pure-stock) leaves."""
+        for path in (self.NG_KEY_LINK, "/usr/sbin/scp"):
+            self.hub.symlinks.add(path)
+            self.hub.link_targets[path] = self.NG_TARGET
+        self.hub.ng_extra = [
+            ("ng_file", self.NG_TARGET),
+            ("ng_file", "/etc/nowatchdog"),
+            ("ng_wrapper", "/usr/sbin/dropbear"),
+            ("ng_blank_password", "/etc/passwd"),
+        ]
+
+    def persistent_writes(self):
+        return [e[1] for e in self.hub.events if e[0] == "persistent_write"]
+
+    def test_dropbearkey_link_is_backed_up_then_removed_and_install_finishes(self):
+        """[PYTHON BEHAVIORAL] the blocking link is backed up (ls -l record and
+        a restore script), removed, and the install completes with our wrapper
+        at /usr/sbin/dropbearkey; the harmless leftovers are reported and kept."""
+        self.give_ng_leftovers()
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        backup = INST.HARMONY_NG_BACKUP_PREFIX + "20260101-000000"
+        self.assertIn(f"{self.NG_KEY_LINK} -> {self.NG_TARGET}", self.hub.fs[backup + "/links.txt"]["data"].decode())
+        self.assertIn(f"ln -sf '{self.NG_TARGET}' '{self.NG_KEY_LINK}'", self.hub.fs[backup + "/restore.sh"]["data"].decode())
+        self.assertIn(f"harmony_ng_removed path={self.NG_KEY_LINK} target={self.NG_TARGET} backup={backup}", stdout)
+        self.assertNotIn(self.NG_KEY_LINK, self.hub.symlinks)
+        self.assertEqual(
+            self.hub.fs[self.NG_KEY_LINK]["data"], (INST.PAYLOAD / "scripts" / "dropbearkey").read_bytes()
+        )
+        # Backed up first, removed second, probed third.
+        backup_at = self.hub.first_index(lambda e: e == ("persistent_write", backup + "/restore.sh"))
+        removed_at = self.hub.first_index(lambda e: e == ("rm", self.NG_KEY_LINK))
+        probe_at = self.hub.first_index(lambda e: e[0] == "probe")
+        self.assertLess(backup_at, removed_at)
+        self.assertLess(removed_at, probe_at)
+        # Harmless ones: reported, never touched.
+        self.assertIn("/usr/sbin/scp", self.hub.symlinks)
+        for path in ("/usr/sbin/scp", self.NG_TARGET, "/etc/nowatchdog", "/etc/passwd"):
+            self.assertIn(f"path={path}", stdout)
+        self.assertNotIn(("rm", "/usr/sbin/scp"), self.hub.events)
+        self.assertNotIn(("rm", self.NG_TARGET), self.hub.events)
+
+    def test_preflight_reports_the_link_and_changes_nothing(self):
+        """[PYTHON BEHAVIORAL] --preflight-only names the leftovers, plans the
+        link as removed (ALLOWED), and writes or removes nothing."""
+        self.give_ng_leftovers()
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID, "--preflight-only"))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        self.assertIn(f"harmony_ng kind=link path={self.NG_KEY_LINK} target={self.NG_TARGET}", stdout)
+        self.assertIn("backed up, then removed", stdout)
+        self.assertIn(self.NG_KEY_LINK, self.hub.symlinks)
+        self.assertEqual(self.persistent_writes(), [])
+        self.assertFalse([e for e in self.hub.events if e[0] == "rm"])
+
+    def test_a_hub_without_harmony_ng_shows_nothing(self):
+        """[PYTHON BEHAVIORAL] no leftovers, no Harmony-NG step or backup."""
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertNotIn("Harmony-NG", stdout)
+        self.assertFalse([p for p in self.hub.fs if p.startswith(INST.HARMONY_NG_BACKUP_PREFIX)])
+
+    def assert_stopped_unchanged(self, code, stdout, stderr, *needles):
+        self.assertNotEqual(code, 0, stdout)
+        for needle in needles:
+            self.assertIn(needle, stderr)
+        self.assertIn("nothing was changed", stderr)
+        self.assertEqual(self.persistent_writes(), [])
+        self.assertFalse([e for e in self.hub.events if e[0] in ("rm", "staging_create")])
+
+    def test_harmony_ng_still_installed_stops(self):
+        """[PYTHON BEHAVIORAL] Harmony-NG still running: stop, change nothing."""
+        self.give_ng_leftovers()
+        self.hub.ng_extra.append(("ng_running", "/etc/init.d/rcS.local"))
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assert_stopped_unchanged(code, stdout, stderr, "Harmony-NG is still installed", "revert to stock")
+        self.assertIn(self.NG_KEY_LINK, self.hub.symlinks)
+
+    def test_stock_program_switched_off_stops_with_the_fix(self):
+        """[PYTHON BEHAVIORAL] luaworks without its execute bit: stop and print
+        the exact command that switches the stock programs back on."""
+        self.hub.noexec.add("/opt/luaworks/luaworks")
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assert_stopped_unchanged(code, stdout, stderr, "/opt/luaworks/luaworks", INST.HARMONY_NG_CHMOD_FIX)
+
+    def test_dropbear_link_is_never_removed(self):
+        """[PYTHON BEHAVIORAL] /usr/sbin/dropbear as a link: SSH starts through
+        it, so stop and say what to do instead of removing it."""
+        self.hub.symlinks.add("/usr/sbin/dropbear")
+        self.hub.link_targets["/usr/sbin/dropbear"] = self.NG_TARGET
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assert_stopped_unchanged(code, stdout, stderr, "/usr/sbin/dropbear is a link", "root tool again")
+        self.assertIn("/usr/sbin/dropbear", self.hub.symlinks)
+
+    def test_failed_backup_keeps_the_link_and_says_what_to_remove(self):
+        """[PYTHON BEHAVIORAL] no backup, no removal: the link stays and the
+        message names the command to run."""
+        self.give_ng_leftovers()
+        self.hub.fail_ng_backup = True
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn(f"rm {self.NG_KEY_LINK}", stderr)
+        self.assertIn(self.NG_KEY_LINK, self.hub.symlinks)
+        self.assertNotIn(("rm", self.NG_KEY_LINK), self.hub.events)
+
+
+class PythonInstallerSshKeyOnly(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] #299: --ssh-key-only writes the setting the
+    Dropbear wrapper reads; without the flag an upgrade keeps it as it is."""
+
+    def setUp(self):
+        self.hub = FakeHub()
+        prime_upgrade_hub(self.hub)
+        self.harness = InstallerHarness(self.hub)
+        self.addCleanup(self.harness.close)
+
+    def test_on_and_off_write_the_setting(self):
+        for flag, value, words in (("on", b"1\n", "Key-only SSH: on"), ("off", b"0\n", "Key-only SSH: off")):
+            code, stdout, stderr = self.harness.run(self.harness.base_argv("--ssh-key-only", flag))
+            self.assertEqual(code, 0, stderr or stdout)
+            self.assertEqual(self.hub.fs[INST.SSH_KEY_ONLY_CONF]["data"], value)
+            self.assertIn(words, stdout)
+            if flag == "on":
+                self.assertIn("a lost key leaves only the root tool", stdout)
+
+    def test_upgrade_without_the_flag_keeps_the_setting(self):
+        self.hub.fs[INST.SSH_KEY_ONLY_CONF] = {"data": b"1\n", "mode": "644"}
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.hub.fs[INST.SSH_KEY_ONLY_CONF]["data"], b"1\n")
+        self.assertNotIn(("persistent_write", INST.SSH_KEY_ONLY_CONF),
+                         [e for e in self.hub.events if e[0] == "persistent_write"])
+        self.assertIn(INST.SSH_KEY_ONLY_CONF, INST.UPGRADE_PROTECTED_PATHS)
+        # The wrapper an update installs reads the setting.
+        wrapper = self.hub.fs["/usr/sbin/dropbear"]["data"].decode()
+        self.assertIn(INST.SSH_KEY_ONLY_CONF, wrapper)
+        self.assertIn("set -- -s -g", wrapper)
+
+    def test_default_install_leaves_password_logins_on(self):
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertNotIn(INST.SSH_KEY_ONLY_CONF, self.hub.fs)
+
+
+class HarmonyNgShellCommands(unittest.TestCase):
+    """[SHELL] the scan and the backup+remove command, run by a real sh in a
+    scratch root (hub paths relocated)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="harmony-ng-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for d in ("usr/sbin", "data", "etc/init.d", "opt/luaworks", "data/codex-backups"):
+            (self.tmp / d).mkdir(parents=True, exist_ok=True)
+        (self.tmp / "data/dropbearmulti").write_bytes(b"fake dropbear")
+        os.symlink(str(self.tmp / "data/dropbearmulti"), self.tmp / "usr/sbin/dropbearkey")
+        os.symlink(str(self.tmp / "data/dropbearmulti"), self.tmp / "usr/sbin/scp")
+        # Relocated like the scan's grep pattern.
+        (self.tmp / "usr/sbin/dropbear").write_text(f'#!/bin/sh\nexec {self.tmp}/data/dropbearmulti dropbear -s -g "$@"\n')
+        (self.tmp / "etc/passwd").write_text("root::0:0:root:/home/root:/bin/sh\n")
+        (self.tmp / "etc/init.d/rcS.local").write_text("#!/bin/sh\n")
+        luaworks = self.tmp / "opt/luaworks/luaworks"
+        luaworks.write_text("#!/bin/sh\n")
+        luaworks.chmod(0o644)
+
+    def sh(self, command: str) -> str:
+        script = relocate_hub_script(command, self.tmp)
+        return subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True).stdout
+
+    def test_scan_finds_the_leftovers(self):
+        out = self.sh(INST.HARMONY_NG_SCAN)
+        self.assertIn(f"ng_link path={self.tmp}/usr/sbin/dropbearkey target={self.tmp}/data/dropbearmulti", out)
+        self.assertIn(f"ng_link path={self.tmp}/usr/sbin/scp", out)
+        self.assertIn(f"ng_file path={self.tmp}/data/dropbearmulti", out)
+        self.assertIn(f"ng_noexec path={self.tmp}/opt/luaworks/luaworks", out)
+        self.assertIn(f"ng_wrapper path={self.tmp}/usr/sbin/dropbear", out)
+        self.assertIn("ng_blank_password", out)
+        self.assertNotIn("ng_running", out)
+
+    def test_backup_then_remove_then_restore(self):
+        link = str(self.tmp / "usr/sbin/dropbearkey")
+        target = str(self.tmp / "data/dropbearmulti")
+        prefix = str(self.tmp / "data/codex-backups/harmony-ng-")
+        with mock.patch.object(INST, "HARMONY_NG_BACKUP_PREFIX", prefix):
+            command = INST.harmony_ng_remove_command({link: target})
+        out = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=True).stdout
+        backup = kv_value(out, "backup")
+        self.assertTrue(backup and backup.startswith(prefix), out)
+        self.assertNotIn("kept=", out)
+        self.assertFalse(os.path.lexists(link))
+        self.assertTrue(os.path.exists(target), "the link's target is never touched")
+        self.assertIn(f"{link} -> {target}", Path(backup, "links.txt").read_text())
+        subprocess.run(["sh", Path(backup, "restore.sh")], check=True)
+        self.assertEqual(os.readlink(link), target)
+
+    def test_unwritable_backup_removes_nothing(self):
+        link = str(self.tmp / "usr/sbin/dropbearkey")
+        blocker = self.tmp / "not-a-dir"
+        blocker.write_text("file")
+        with mock.patch.object(INST, "HARMONY_NG_BACKUP_PREFIX", str(blocker) + "/harmony-ng-"):
+            command = INST.harmony_ng_remove_command({link: "/data/dropbearmulti"})
+        out = subprocess.run(["sh", "-c", command], capture_output=True, text=True).stdout
+        self.assertIsNone(kv_value(out, "backup"))
+        self.assertEqual(kv_value(out, "kept"), link)
+        self.assertTrue(os.path.islink(link))
 
 
 RF_INFO_ONE_SMART = '{"id":1,"data":{"EquadID":"34827","Devices":[{"EquadID":"16414","SkinId":"","DeviceIndex":"1","RFID":"1"}],"DeviceCount":1},"code":200}'
@@ -4691,6 +4949,34 @@ class PowerShellStaticContract(unittest.TestCase):
         self.assertEqual(self.ps_scalar("RootToolDropbear"), INST.ROOT_TOOL_DROPBEAR)
         pattern = re.search(r"\$RootToolStagePattern = '([^']*)'", self.text).group(1)
         self.assertEqual(pattern, INST.ROOT_TOOL_STAGE_RE.pattern)
+
+    def test_harmony_ng_handling_matches_python(self):
+        """[PS1 STATIC] #303: the Harmony-NG scan, lists and fix command match
+        Python byte for byte; the scan runs before staging, the backup+remove
+        only outside -PreflightOnly and before the destination probe, and the
+        remove command backs up before it removes."""
+        self.assertEqual(self.ps_here_string("HarmonyNgScan"), INST.HARMONY_NG_SCAN)
+        self.assertEqual(self.ps_scalar("HarmonyNgChmodFix"), INST.HARMONY_NG_CHMOD_FIX)
+        self.assertEqual(self.ps_scalar("HarmonyNgBackupPrefix"), INST.HARMONY_NG_BACKUP_PREFIX)
+        self.assertEqual(self.ps_array("HarmonyNgRemovableLinks"), sorted(INST.HARMONY_NG_REMOVABLE_LINKS))
+        main = self.main
+        self.assertLess(main.index("Get-HarmonyNgLeftovers"), main.index("New-StagingTree"))
+        self.assertIn("if (-not $PreflightOnly) { Remove-HarmonyNgLinks }", main)
+        self.assertLess(main.index("Remove-HarmonyNgLinks"), main.index("Invoke-DestinationProbe"))
+        func = re.search(r"function Get-HarmonyNgRemoveCommand\(.*?\n}\n", self.text, re.S).group(0)
+        self.assertLess(func.index('> "$B/restore.sh"'), func.index('rm -f "$p"'))
+        self.assertIn("echo \"kept=$p\"", func)
+        probe = re.search(r"function Invoke-DestinationProbe\(\) \{.*?\n}\n", self.text, re.S).group(0)
+        self.assertIn("$script:HarmonyNgRemove.Keys", probe)
+
+    def test_ssh_key_only_matches_python(self):
+        """[PS1 STATIC] #299: -SshKeyOnly writes the same file with the same
+        values, and its change reboots like Python's."""
+        self.assertEqual(self.ps_scalar("SshKeyOnlyConf"), INST.SSH_KEY_ONLY_CONF)
+        self.assertIn('[ValidateSet("on", "off")]\n    [string]$SshKeyOnly,', self.text)
+        self.assertIn('New-Candidate $SshKeyOnlyConf "644" "config" -Text "1`n"', self.text)
+        self.assertIn('New-Candidate $SshKeyOnlyConf "644" "config" -Text "0`n"', self.text)
+        self.assertIn("if (($sshKeyOnlyChanged -or $cloudChanged", self.main)
 
     def test_root_tool_commands_match_python(self):
         """[PS1 STATIC] the leftover scan and the Dropbear removal run the

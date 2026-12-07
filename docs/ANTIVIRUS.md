@@ -1,0 +1,90 @@
+# Antivirus detections on the bundled Dropbear
+
+Some antivirus products flag Melodious downloads. In
+[#299](https://github.com/schlambos/harmony-hub-control/issues/299),
+Microsoft Defender removed `Melodious-2.5.0-win-x64-setup.exe` as
+`Trojan:Win32/Wacatac.H!ml`, and VirusTotal showed the detections centred on
+the bundled MIPS Dropbear, the hub's SSH server:
+
+| File | Detections reported in #299 |
+| --- | ---: |
+| `Melodious-2.5.0-win-x64-setup.exe` | 10/65 |
+| `app-64.7z` inside it | 8/58 |
+| Melodious's `dropbearmulti` | 6/63 |
+| Harmony-NG's Dropbear | 5/63 |
+
+Names reported include `ELF:Specter-C [Bot]` (Avast, AVG),
+`TR/LINUX.Specter.C` (Avira, WithSecure) and `Trojan:Script/Wacatac.C!ml`
+(Microsoft). The `!ml` suffix marks Microsoft's machine-learning detections.
+
+## The file
+
+| | SHA-256 |
+| --- | --- |
+| Melodious `dropbearmulti` (535,652 bytes), as reported in #299 | `3403183654a48993dcf66d7180954c88664b7044747276b617640aebe7a43ff2` |
+| The same file pinned in the repository: [`build/pins/dropbearmulti`](../build/pins/dropbearmulti), `payload/bin/dropbearmulti`, `tools/hub-root/dropbearmulti` and [`tools/hub-root/SHA256SUMS.txt`](../tools/hub-root/SHA256SUMS.txt) | `3403183654a48993dcf66d7180954c88664b7044747276b617640aebe7a43ff2` |
+| Upstream Dropbear 2025.89 source tarball it is built from, pinned in [`build/build_harmony_tools_kali.sh`](../build/build_harmony_tools_kali.sh) | `0d1f7ca711cfc336dc8a85e672cab9cfd8223a02fe2da0a4a7aeb58c9e113634` |
+| `melodious-hub-2.5.0.zip`, as reported in #299 and listed in the release's `SHA256SUMS.txt` | `fbfdec63bf359a8e40393ebe952333ffac1dc2bee707b70764a5851b4888ab20` |
+| Harmony-NG's Dropbear, as reported in #299 (a different build, not ours) | `65c53c9534be562c0335138489ddd5712782898f1c93e85608f393dc4f54604f` |
+
+The same `dropbearmulti` is in every route that installs Melodious: the
+Windows installer and zip, the macOS app, and the hub release zip. The hub
+needs it for SSH.
+
+## Questions from #299
+
+**Are the detections known?** They weren't recorded in the repository before
+#299. The docs only noted that the Windows app is unsigned and that
+SmartScreen warns about it. This page is the record now.
+
+**Has the bundled Dropbear been reproduced or audited?**
+
+- It is upstream Dropbear 2025.89, built from the release tarball with the
+  checksum above, with the pinned Bootlin MIPS toolchain and the options in
+  `build/build_harmony_tools_kali.sh`, then stripped (`strip -R .pdr`). The
+  output is pinned by SHA-256 and size in `build/pins/dropbearmulti`.
+- CI rebuilds it from source on every pull request
+  ([`tools/ci/rebuild_check.sh`](../tools/ci/rebuild_check.sh), in a pinned
+  Debian container) and fails unless the result matches the committed file
+  byte for byte ([CI.md](CI.md)).
+- Outside the project, @apnar reported in
+  [#302](https://github.com/schlambos/harmony-hub-control/issues/302) that
+  they rebuilt the 2.5.0 binaries before installing and that they matched
+  the published release.
+- There is no third-party security audit of the Dropbear build or of
+  Melodious.
+
+**Have false-positive reports been sent to the vendors?** No. None have been
+submitted to Microsoft or the other vendors.
+
+**Are releases signed?** No.
+
+- The Windows installer and zip are unsigned
+  ([`desktop/electron-builder.yml`](../desktop/electron-builder.yml)), so
+  SmartScreen warns before the first launch.
+- The macOS app is ad-hoc signed, with no Developer ID and no notarisation.
+- The Android APK is signed with the project key
+  ([SECURITY.md](SECURITY.md#checking-a-download)).
+- Each release's `SHA256SUMS.txt` proves a download is intact, but not who
+  published it.
+
+**How do I install if my antivirus blocks the Windows installer?** These
+routes don't use the Windows installer. All of them still contain the same
+`dropbearmulti`, so an antivirus that quarantines that file can act on them
+too.
+
+1. **The Windows zip,** `Melodious-<version>-win-x64.zip`: the same app
+   without an installer. Extract it and open `Melodious.exe`
+   ([SETUP_GUIDE.md](SETUP_GUIDE.md)).
+2. **The hub release zip and the command-line installer,** on Windows,
+   macOS or Linux, for a hub that is already rooted. Download
+   `melodious-hub-<version>.zip` and run `Install_Harmony_Control.cmd`,
+   `install_webui.ps1` or `python3 install_webui.py`
+   ([INSTALL.md](INSTALL.md)). The root tool is in the repository, in
+   `tools/hub-root/` ([FRESH_HUB_ACTIVATION.md](FRESH_HUB_ACTIVATION.md)).
+3. **Another computer.** The installers and the root tool also run on macOS
+   and Linux, where these Windows detections don't apply.
+
+Before you allow a flagged file, compare its SHA-256 with the values above
+(`Get-FileHash <file>` in PowerShell, `shasum -a 256 <file>` on macOS and
+Linux). Whether to allow it is your call.

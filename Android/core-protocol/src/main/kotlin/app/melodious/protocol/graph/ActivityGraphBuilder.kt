@@ -191,6 +191,7 @@ object ActivityGraphBuilder {
                     name = cName,
                     functionId = cObj["FunctionId-"]?.jsonPrimitive?.intOrNull ?: 0,
                     keyCode = cObj["KeyCode"]?.jsonPrimitive?.content.orEmpty(),
+                    transportType = (cObj["TransportType"] as? JsonPrimitive)?.intOrNull ?: 1,
                 )
             }
             // Real input names ("HDMI 2") and the command that selects each live in DeviceFeatures.
@@ -842,6 +843,7 @@ object ActivityGraphBuilder {
                     name = cName,
                     functionId = cObj["FunctionId-"]?.jsonPrimitive?.intOrNull ?: 0,
                     keyCode = cObj.text("KeyCode").orEmpty(),
+                    transportType = (cObj["TransportType"] as? JsonPrimitive)?.intOrNull ?: 1,
                 )
             }
         }

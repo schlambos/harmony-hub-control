@@ -302,7 +302,9 @@ such as `#devices/<id>`, so you can bookmark it.
   command to send it; Learn a button, Import codes and Send all are
   there too.
 - The ⋮ menu has Edit details, Delete device and the device screen
-  actions (Make, Rebuild or Remove Touch screen). A device that is
+  actions (Make, Rebuild or Remove Touch screen). Make shows when the
+  hub has a Touch map or a paired remote with a screen, so a hub set up
+  offline gets it too. A device that is
   still in use can't be deleted, and the page says where it's used.
 
 <table>

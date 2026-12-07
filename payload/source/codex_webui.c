@@ -6326,6 +6326,24 @@ static int device_is_home_assistant_in_raw(const char *raw, const char *device_i
     return 0;
 }
 
+/* Whether the engine sends this command as IR: Command.TransportType is the
+ * Device.Transport bitmask (1 IR, 32 Bluetooth, 64 IP). Missing or null is IR,
+ * as for the devices the hub creates; anything without the IR bit is not. */
+static int command_sent_as_ir(const char *obj, const char *obj_end) {
+    const char *p = find_key_range(obj, obj_end, "TransportType");
+    char *end;
+    long v;
+    if (!p) return 1;
+    p = strchr(p + strlen("\"TransportType\""), ':');
+    if (!p || p >= obj_end) return 1;
+    p++;
+    while (p < obj_end && isspace((unsigned char)*p)) p++;
+    if (strncmp(p, "null", 4) == 0) return 1;
+    if (!isdigit((unsigned char)*p)) return 1;
+    v = strtol(p, &end, 10);
+    return v <= 0 || (v & 1) != 0;
+}
+
 static int update_ir_command(const char *device_id, const char *old_name, const char *new_name, const char *mode, const char *protocol_text, const char *nec, const char *keycode, const char *raw_code, char *msg, size_t msglen) {
     char *raw;
     const char *arr, *arr_end, *obj, *obj_end;
@@ -6355,6 +6373,16 @@ static int update_ir_command(const char *device_id, const char *old_name, const 
     if (strcmp(old_name, new_name) != 0 && command_array_has_name(arr, arr_end, new_name)) {
         free(raw);
         snprintf(msg, msglen, "Command %s already exists on device %s.", new_name, device_id);
+        return -1;
+    }
+    /* A command the engine sends over the network or Bluetooth (a Roku's,
+     * TransportType 64) has no IR code: rebuilding it here would store it as
+     * an IR command and drop its network parameters (#324). Deleting it and
+     * adding an IR code stays possible, on purpose. */
+    if (!command_sent_as_ir(obj, obj_end)) {
+        free(raw);
+        snprintf(msg, msglen, "Command %s is sent over the network, not as IR, so it has no IR code to edit. "
+                 "Delete it and learn or import an IR code to replace it.", old_name);
         return -1;
     }
     id = json_long_range(obj, obj_end, "Id-", 0);
@@ -9596,16 +9624,26 @@ static int split_bin_hex_reply(const char *reply, char *json, size_t jsonlen, ch
     return 1;
 }
 
-/* Decode hal's ir.cap u16 timing array (big-endian bytes: header
- * [pulse_us, mark_us, pulses] then alternating space/mark durations, with a
- * duration above 0x8000 split into 0x8000 continuation chunks each followed
- * by a 0/0x8000 flag word) into Harmony F...P/S... timing text. The first
- * mark lives in the header; the array that follows starts with a space and
- * ends with the closing gap. Returns 0 on success. */
+/* Decode hal's ir.cap u16 timing array into Harmony F...P/S... timing text.
+ * Layout, from hal's ir_read (0x423fa4), its edge sampler (0x423250) and
+ * update_symbol (0x423108); hal samples at 1500 ns per bit and scales every
+ * duration to microseconds:
+ *   word 0  first carrier pulse width (us)
+ *   word 1  first mark (us)
+ *   word 2  carrier pulses in the first mark (a count, not scaled)
+ *   then    S0 M1 S1 M2 ... Mn Tail
+ * Each Sk is mark k PLUS the gap after it (the sampler adds the gap run to
+ * the mark's total), so the space is Sk - Mk. Tail is the bare trailing
+ * silence. A value above 0x8000 goes out as 0x8000 chunks, each followed by
+ * a flag word (0x0000 inside a space, 0x8000 inside a mark), then the
+ * remainder. hal reports no carrier frequency; it is derived the way hal's
+ * own loopback test does: pulses-1 periods span mark0 minus one pulse.
+ * Returns 0 on success. */
 static int hal_timings_to_raw(const unsigned char *bytes, size_t len, char *out, size_t outlen) {
     unsigned long vals[2100];
-    size_t nvals = 0, wi, nwords, i, pos = 0;
-    unsigned long pulse_w, mark0, pulses, acc = 0, freq = 38000UL;
+    size_t nvals = 0, wi, nwords, i, pos = 0, nraw = 0;
+    unsigned long pulse_w, mark0, pulses, freq = 38000UL;
+    unsigned long last_mark, pending = 0;
     int n;
     if (!bytes || !out || outlen < 8 || (len % 2) != 0) return -1;
     nwords = len / 2;
@@ -9615,30 +9653,51 @@ static int hal_timings_to_raw(const unsigned char *bytes, size_t len, char *out,
     pulses = ((unsigned long)bytes[4] << 8) | bytes[5];
     if (mark0 == 0 || mark0 > 0xFFFFFUL) return -1;
     if (pulses > 1 && mark0 > pulse_w) {
-        unsigned long period = (mark0 - pulse_w) / (pulses - 1);
-        if (period >= 16 && period <= 100) freq = 1000000UL / period;
+        unsigned long long span = (unsigned long long)(mark0 - pulse_w);
+        unsigned long long f = ((unsigned long long)(pulses - 1) * 1000000ULL + span / 2) / span;
+        if (f >= 10000ULL && f <= 62500ULL) freq = (unsigned long)f;
     }
     vals[nvals++] = mark0;
+    last_mark = mark0;
+    /* Undo the 0x8000 chunking; after the header, durations alternate
+     * space, mark, ..., ending on the tail (a space). A space is held until
+     * the next mark proves it was an Sk, not the tail. */
     for (wi = 3; wi < nwords; wi++) {
-        unsigned long w = ((unsigned long)bytes[wi * 2] << 8) | bytes[wi * 2 + 1];
-        if (w == 0x8000UL && wi + 1 < nwords) {
-            unsigned long flag = ((unsigned long)bytes[wi * 2 + 2] << 8) | bytes[wi * 2 + 3];
-            if (flag == 0 || flag == 0x8000UL) {
-                acc += 0x8000UL;
-                wi++;
-                continue;
+        unsigned long acc = 0, w, dur;
+        int is_mark = (nraw % 2) != 0;
+        for (;;) {
+            w = ((unsigned long)bytes[wi * 2] << 8) | bytes[wi * 2 + 1];
+            if (w == 0x8000UL && wi + 2 < nwords) {
+                unsigned long flag = ((unsigned long)bytes[wi * 2 + 2] << 8) | bytes[wi * 2 + 3];
+                if (flag == (is_mark ? 0x8000UL : 0x0000UL)) {
+                    acc += 0x8000UL;
+                    wi += 2;
+                    continue;
+                }
             }
+            break;
         }
-        {
-            unsigned long dur = acc + w;
-            acc = 0;
-            if (dur < 1) dur = 1;
-            if (dur > 0xFFFFFUL) dur = 0xFFFFFUL;
-            if (nvals >= sizeof(vals) / sizeof(vals[0])) return -1;
-            vals[nvals++] = dur;
+        dur = acc + w;
+        nraw++;
+        if (!is_mark) {
+            pending = dur;
+            continue;
         }
+        /* pending was S(k) = mark k + gap k. */
+        if (pending <= last_mark) return -1;
+        if (nvals + 2 > sizeof(vals) / sizeof(vals[0])) return -1;
+        vals[nvals++] = pending - last_mark;
+        vals[nvals++] = dur ? dur : 1;
+        last_mark = dur;
     }
-    if (acc != 0 || (nvals % 2) != 0) return -1;
+    /* S0 M1 ... Mn Tail: an odd count; the held space is the bare tail. */
+    if ((nraw % 2) == 0) return -1;
+    if (nvals >= sizeof(vals) / sizeof(vals[0])) return -1;
+    vals[nvals++] = pending ? pending : 1;
+    for (i = 0; i < nvals; i++) {
+        if (vals[i] > 0xFFFFFUL) vals[i] = 0xFFFFFUL;
+    }
+    if ((nvals % 2) != 0) return -1;
     if (7 + nvals * 6 >= outlen || 7 + nvals * 6 > 4096) return -1;
     n = snprintf(out, outlen, "F%lX", freq);
     if (n < 0 || (size_t)n >= outlen) return -1;

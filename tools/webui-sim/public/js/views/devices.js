@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getPairing, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, saveActivity, saveAndroidTvDevices, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, saveActivity, saveAndroidTvDevices, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -43,7 +43,7 @@ import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdO
 import { openWebOsSheet } from "./webos-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
 import { hubBtIdOf, isHubBtEntry } from "./bluetooth-model.js";
-import { LIMITS, deviceUsage, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
+import { LIMITS, deviceUsage, hasPairedScreenRemote, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
 import { describeHaDeviceState, describeTheaterLink, deviceIconName, deviceKeys, isHaCommandRedundant, isHaDevice } from "./remote-model.js";
 import {
   describe,
@@ -333,6 +333,7 @@ export function createDevicesView(section) {
         const redundant = isHaCommandRedundant(c.name, haInfo);
         const tag = redundant
           ? `<span class="cmd-tag">Current</span>`
+          : c.network ? `<span class="cmd-tag">Network</span>`
           : c.learned ? `<span class="cmd-tag">Learned</span>` : "";
         return `<div class="cmd-item${redundant ? " is-redundant" : ""}">
           <button type="button" class="cmd-row" data-cmd-device="${escapeHtml(device.id)}" data-cmd="${i}">
@@ -789,8 +790,21 @@ export function createDevicesView(section) {
     }
   }
 
+  /* A hub set up offline has no Touch map to copy, but the hub builds the
+     screen from nothing for a paired screen remote (#297). Ask the radio
+     only when the maps can't tell; once one is seen, keep it. */
+  let screenRemotePaired = false;
+  async function checkScreenRemote(d) {
+    if (screenRemotePaired || touchScreenState(hub.state.config, d.id) !== "no-touch") return;
+    try {
+      screenRemotePaired = hasPairedScreenRemote((await getRemotes())?.reply);
+    } catch (_) {
+      // No answer: the menu stays as the maps say.
+    }
+  }
+
   function touchScreenItems(d) {
-    const screen = touchScreenState(hub.state.config, d.id);
+    const screen = touchScreenState(hub.state.config, d.id, { screenRemotePaired });
     if (screen === "none") return [{ id: "screen-make", label: "Make remote screen", icon: "settings_remote_outlined" }];
     if (screen === "made") {
       return [
@@ -801,8 +815,10 @@ export function createDevicesView(section) {
     return [];
   }
 
-  function openDeviceMenu(anchor) {
+  async function openDeviceMenu(anchor) {
     const d = device;
+    await checkScreenRemote(d);
+    if (device !== d || page !== "device" || section.hidden) return;
     openMenu({
       anchor,
       label: `${d.name} options`,
@@ -834,8 +850,11 @@ export function createDevicesView(section) {
     openMenu({
       anchor,
       label: command.name,
+      // A command sent over the network (a Roku's, say) has no IR code to
+      // edit: saving one would turn it into an IR command (#324). Delete it
+      // and learn or import an IR code to replace it on purpose.
       items: [
-        { id: "edit", label: "Edit", icon: "edit_outlined" },
+        ...(command.network ? [] : [{ id: "edit", label: "Edit", icon: "edit_outlined" }]),
         { id: "delete", label: "Delete", icon: "delete_outlined", destructive: true },
       ],
       onSelect: (choice) => {

@@ -1,5 +1,6 @@
 package app.melodious.ui.devices
 
+import app.melodious.protocol.model.DeviceCommand
 import app.melodious.protocol.model.HubDevice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -60,6 +61,37 @@ class TransportBadgeTest {
         assertEquals(
             "IR",
             transportBadgeLabel(HubDevice(id = "7", name = "Receiver", transport = 1)),
+        )
+    }
+
+    @Test
+    fun `stock IP devices get the Network badge, not IR (#324)`() {
+        // A Roku over TCP/IP: Transport 64, or 65 with an IR fallback like a Sony TV.
+        assertEquals("Network", transportBadgeLabel(HubDevice(id = "8", name = "Roku 4", transport = 64)))
+        assertEquals("Network", transportBadgeLabel(HubDevice(id = "9", name = "Roku 4", transport = 65)))
+        // Network control carried on the commands alone.
+        val ipCommands = HubDevice(
+            id = "10",
+            name = "Roku 4",
+            transport = 1,
+            commands = listOf(DeviceCommand(name = "Home", transportType = 64)),
+        )
+        assertTrue(ipCommands.isNetwork)
+        assertEquals("Network", transportBadgeLabel(ipCommands))
+        // IR commands keep an IR device IR; Bluetooth stays Bluetooth.
+        val irCommands = HubDevice(
+            id = "11",
+            name = "Receiver",
+            transport = 1,
+            commands = listOf(DeviceCommand(name = "PowerOn"), DeviceCommand(name = "Mute", transportType = 1)),
+        )
+        assertFalse(irCommands.isNetwork)
+        assertEquals("IR", transportBadgeLabel(irCommands))
+        assertEquals("Bluetooth", transportBadgeLabel(HubDevice(id = "12", name = "Console", transport = 33)))
+        // Home Assistant stays Home Assistant though it is IP.
+        assertEquals(
+            "Home Assistant",
+            transportBadgeLabel(HubDevice(id = "13", name = "Lamp", transport = 64, manufacturer = "Home Assistant")),
         )
     }
 }

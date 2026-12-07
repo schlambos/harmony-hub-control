@@ -400,16 +400,19 @@ export function deviceUsage(config, deviceId) {
 
 /* The device's Touch screen (16417Device<id>), which the hub builds from its
    commands (POST /api/device-screen):
-     "none"     the hub has a Touch and the device has no screen yet
+     "none"     the hub has a screen remote and the device has no screen yet
      "made"     made on this hub, so it can be rebuilt or removed
      "logitech" Logitech's own, never touched
      "managed"  a Home Assistant, network TV or hub Bluetooth keyboard
                 device; its screen follows the device set
-     "no-touch" the hub has no Touch screens to copy
+     "no-touch" no Touch map to copy and no screen remote known to be paired
+   A hub set up offline has no Logitech 16417 map to copy, yet the hub
+   builds the screen from nothing for a paired screen remote (#297), so
+   `screenRemotePaired` (from rf.info, see hasPairedScreenRemote) counts too.
    Logitech issued every map ID at or below the floor (codexactivity.lua). */
 const TOUCH_SCREEN_MAP_FLOOR = 52944089;
 
-export function touchScreenState(config, deviceId) {
+export function touchScreenState(config, deviceId, { screenRemotePaired = false } = {}) {
   const id = String(deviceId);
   const maps = config?.mapList?.ButtonMaps ?? [];
   const entry = (config?.deviceList?.DevicesWithFeatures ?? []).find((d) => String(d?.Device?.["Id-"]) === id);
@@ -419,7 +422,28 @@ export function touchScreenState(config, deviceId) {
   if (screen) return "made";
   const hasTouch = maps.some((m) => /^16417/.test(String(m?.ButtonMapIdentifier ?? "")) &&
     m?.["SurfaceId-"] != null && m?.["RemoteId-"] != null);
-  return hasTouch ? "none" : "no-touch";
+  return hasTouch || screenRemotePaired ? "none" : "no-touch";
+}
+
+/* Whether hal's rf.info reply (GET /api/remotes `reply`: the raw text
+   codex_hal_ltcp printed, or an object) lists a paired remote with a screen.
+   Every screen skin sends EquadID 16417; slot 0 is the hub itself. False when
+   it isn't an rf.info answer, e.g. while a pairing window is open. Same rule
+   as hasPairedScreen in codexactivity.lua; kept here rather than importing
+   remotes-model.js so the gateway's module list stays as it is. */
+export function hasPairedScreenRemote(reply) {
+  let json = reply && typeof reply === "object" ? reply : null;
+  if (!json) {
+    const text = String(reply ?? "");
+    const start = text.indexOf("{");
+    try {
+      json = start === -1 ? null : JSON.parse(text.slice(start));
+    } catch (_) {
+      json = null;
+    }
+  }
+  if (!json || Number(json.code) !== 200 || !Array.isArray(json.data?.Devices)) return false;
+  return json.data.Devices.some((d) => String(d?.EquadID ?? "") === "16417" && Number(d?.DeviceIndex) > 0);
 }
 
 /* The map and function lists without the device's own device-mode maps, for

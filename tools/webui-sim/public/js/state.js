@@ -1,6 +1,6 @@
 import * as api from "./api.js";
 import { notePairingProblem } from "./pairing-problems.js";
-import { TRANSPORT_BLUETOOTH, TRANSPORT_IP, hasTransport, inputNames } from "./views/device-settings-model.js";
+import { TRANSPORT_BLUETOOTH, TRANSPORT_IP, TRANSPORT_IR, hasTransport, inputNames } from "./views/device-settings-model.js";
 import { describeHaDeviceState, haDeviceKey } from "./views/remote-model.js";
 
 export const state = {
@@ -399,6 +399,22 @@ export function devices() {
     // Transport says nothing about it, since every IP device has 64.
     const isHa = autoId.startsWith("melodious-ha-") ||
       (!melodiousIp && String(device.Manufacturer ?? "").toLowerCase().includes("home assistant"));
+    // Each command says how the engine sends it (Command.TransportType, the
+    // same bitmask; missing is IR). A stock IP device such as a Roku can
+    // carry its network control on its commands alone (#324).
+    const commands = (entry.Commands ?? []).map((c) => ({
+      name: c.Name,
+      functionId: c["FunctionId-"],
+      keyCode: c.KeyCode,
+      // The hub marks every command added on it as learned; a raw one
+      // keeps its timings in Raw and has no KeyCode.
+      learned: Boolean(c.IsLearned),
+      raw: c.Raw != null && !c.KeyCode,
+      rawData: typeof c.Raw === "string" ? c.Raw : "",
+      protocolId: Number(c.ProtocolId) || 0,
+      // Sent over the network, not as IR: not editable as an IR code.
+      network: hasTransport(c.TransportType, TRANSPORT_IP) && !hasTransport(c.TransportType, TRANSPORT_IR),
+    }));
     return {
       id: String(device["Id-"]),
       name: device.Name || device.FriendlyName || `Device ${device["Id-"]}`,
@@ -418,21 +434,12 @@ export function devices() {
       isWebOs: autoId.startsWith("melodious-webos-"),
       isHa,
       // Any other IP device: stock network control (a Sony TV, a Roku …).
-      isNetwork: !isHa && !melodiousIp && hasTransport(device.Transport, TRANSPORT_IP),
+      isNetwork: !isHa && !melodiousIp &&
+        (hasTransport(device.Transport, TRANSPORT_IP) || commands.some((c) => c.network)),
       haKey: haDeviceKey(entry),
       entry,
       inputs: inputNames(entry),
-      commands: (entry.Commands ?? []).map((c) => ({
-        name: c.Name,
-        functionId: c["FunctionId-"],
-        keyCode: c.KeyCode,
-        // The hub marks every command added on it as learned; a raw one
-        // keeps its timings in Raw and has no KeyCode.
-        learned: Boolean(c.IsLearned),
-        raw: c.Raw != null && !c.KeyCode,
-        rawData: typeof c.Raw === "string" ? c.Raw : "",
-        protocolId: Number(c.ProtocolId) || 0,
-      })),
+      commands,
     };
   });
 }

@@ -159,7 +159,7 @@ internal fun transportBadgeLabel(device: HubDevice): String = when {
     device.isBluetoothHid || device.isHubBluetooth -> "Bluetooth"
     device.isWebOsTv -> "LG webOS"
     device.isHomeAssistant -> "Home Assistant"
-    device.isNetworkTv -> "Network"
+    device.isNetworkTv || device.isNetwork -> "Network"
     else -> "IR"
 }
 

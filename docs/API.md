@@ -526,7 +526,7 @@ and same-origin JSON (`Origin`/`Host` + `application/json`). Pairing
 | POST | `/api/webos/pair-start` | `{"id":"webos1a2b3c4d","host":"192.168.1.40","name":"Living Room LG","mac":"..."}` | Starts SSAP `register` pairing (`wss:3001`, fallback `ws:3000`); TV shows Accept/Deny prompt |
 | GET | `/api/webos/pair-status` | | `state`: `idle`, `connecting`, `prompt`, `paired`, `denied`, `failed` (+ `tvId`, `paired`, `error`) |
 | POST | `/api/webos/pair-cancel` | `{}` | Cancels an in-flight pairing |
-| POST | `/api/webos/refresh` | `{"id":"webos1a2b3c4d"}` | Re-queries `getExternalInputList`, `listApps`, and `getVolume` on a connected TV |
+| POST | `/api/webos/refresh` | `{"id":"webos1a2b3c4d"}` | Re-queries `getExternalInputList`, `listLaunchPoints`, and `getVolume` on a connected TV |
 | POST | `/api/webos/forget` | `{"id":"webos1a2b3c4d"}` | Removes a TV and erases its stored `client-key` |
 | POST | `/api/webos/cmd` | `{"device":"webos1a2b3c4d","command":"VolumeUp"}` | Sends a command (loopback allowed without Web UI auth; non-loopback requires auth + same-origin JSON) |
 | POST | `/api/webos/devices` | `{"devices":[{"entity":"webos1a2b3c4d","name":"Living Room LG","host":"192.168.1.40","mac":"AA:BB:CC:11:22:33","paired":true}],"dryRun":false}` | Replaces the hub's native LG webOS TV device set (`CommitWebOsDevices`); refuses plaintext `clientKey`/`client-key` |
@@ -563,9 +563,15 @@ builds the screen from the device's commands:
   buttons share a slot. Digits are on-screen buttons too, not a number
   pad.
 - The map copies its surface and remote IDs from a Touch map the hub
-  already has; a hub with none is refused. New map and button IDs come
-  from above Logitech's floors, and a rebuild keeps the IDs of the
-  buttons it keeps.
+  already has. A hub with none, such as one set up offline where no
+  cloud sync ever wrote a Logitech 16417 map, still gets the screen when
+  hal's `rf.info` lists a paired remote with a screen (EquadID 16417, any
+  skin): the map is built from nothing with null surface and remote IDs,
+  like the activity maps the wizard makes for that remote. Without a
+  paired screen remote the request is refused (`no remote with a screen
+  is paired to this hub`), and so is one where `rf.info` doesn't answer.
+  New map and button IDs come from above Logitech's floors, and a
+  rebuild keeps the IDs of the buttons it keeps.
 - A screen Logitech made (map ID at or below 52944089) is never rebuilt
   or removed.
 
