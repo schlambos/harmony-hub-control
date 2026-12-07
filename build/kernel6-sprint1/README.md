@@ -71,6 +71,24 @@ boot re-verifies it read-only; only `mtd5` changed. Stage, reboot, verify
 the set read-only, then flash. Keep the old `mtd4` module directory until
 the new image has booted normally and passed the hardware checks.
 
+### Hub 2 (2026-12-07): staged, flashed, verified
+
+- `mtd-rw` on `ce123215`: code matched, `mtd5` flags `0x800` → `0xc00`, no
+  other partition changed. Set `e6a9f1d1…` staged (63 files verified); after
+  a reboot (flags `0x800` again) all 63 matched from a read-only mount.
+- Flashed `a663884e…` (1,943,145 bytes): tail to `kernel2`, head to `kernel`,
+  every block verified; readback prefix equals the image, rest `0xFF`
+  (`mtd1 de45b982…`, `mtd2 282e4281…`; U-Boot and `mtd5` unchanged).
+- After the owner's power cycle: `module store e6a9f1d1… verified on mtd5
+  (61 modules)`; `/proc/net/wireless` present and no hal Wi-Fi errors; hal's
+  `pairing_on` turned on `ISCAN` (no raw HCI); three 1 s `ir.test` runs,
+  1,338 I2S interrupts each, no DRAIN timeout; `hw-regression` safe tier
+  passes services, web app, engine, hal and Bluetooth. `jitterentropy_rng.ko`
+  fails to load, as it did on `ce123215`.
+- The old `/data/kernel6` set was removed after a verified `mtd4` backup:
+  `mtd4` free went from 368 to 2,460 KiB; `mtd5` has 1,620 KiB free (was
+  3,788 before staging).
+
 ### Space and stock behavior
 
 The cache backup contains the 960 KiB stock kernel copy and five crash
