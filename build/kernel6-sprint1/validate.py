@@ -25,7 +25,7 @@ ONE_SLOT = 0xF0000
 TAG = 'k6s1e'
 UIMAGE_MAGIC = 0x27051956
 IH_OS_LINUX, IH_ARCH_MIPS, IH_TYPE_KERNEL, IH_COMP_LZMA = 5, 5, 2, 3
-WRITABLE = {'kernel', 'kernel2'}
+WRITABLE = ('kernel', 'kernel2', 'data')  # data: the overlay's upper layer (initramfs/init.c)
 
 results = {}
 

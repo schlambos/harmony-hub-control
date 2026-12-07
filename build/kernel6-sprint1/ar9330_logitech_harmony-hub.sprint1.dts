@@ -270,9 +270,9 @@
 			 * Gate 2 requires the MTD map to match stock exactly so later writes land
 			 * in the right place and the data partition is never reformatted. */
 			partition@5f0000 {
+				/* writable: the overlay's upper layer (initramfs/init.c) */
 				label = "data";
 				reg = <0x5f0000 0x500000>;
-				read-only;
 			};
 
 			partition@af0000 {

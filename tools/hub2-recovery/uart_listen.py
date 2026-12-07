@@ -7,7 +7,7 @@ powering the hub off the same Mac) is needed.
   uart_listen.py [PORT|auto] [--seconds N] [--out FILE] [--say]
 
 --say speaks "connected" when clean text from the hub arrives (a known U-Boot/kernel marker or
-a run of printable characters) and "lost contact" after --quiet seconds (default 30, longer
+a run of printable characters) and "lost connection" after --quiet seconds (default 30, longer
 than one restart cycle) without clean text; also when the adapter is unplugged or back.
 
 Prints what arrives (non-printable bytes escaped) and appends the raw bytes to FILE.
@@ -74,7 +74,7 @@ def main():
                         ub.say("connected")
             if clean and now - last_clean > a.quiet:
                 clean = False
-                ub.say("lost contact")
+                ub.say("lost connection")
 
 
 if __name__ == "__main__":

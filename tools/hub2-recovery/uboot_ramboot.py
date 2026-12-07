@@ -219,7 +219,7 @@ def marker_ok(fd, token):
 
 
 def wait_contact(fd, i):
-    say("lost contact")
+    say("lost connection")
     print("load    : waiting at word %d" % i, flush=True)
     waited = time.monotonic()
     while not sync(fd, 1, 0.5):
