@@ -39,8 +39,11 @@ RAM-only: the 6.18 data layer keeps no write (next point).
   management interface (`MGMT ver 1.23` in dmesg), which 2.6.31 does not have.
 - **`/proc/net/wireless` is missing** (`CONFIG_CFG80211_WEXT` is not set). hal logs two errors
   every 5 s (`wifi_signal_strength_status: Can't open /proc/net/wireless`, about 35,000 lines a
-  day into a 256 KB syslog ring) and the web app shows no Wi-Fi signal. Fix: `CFG80211_WEXT=y`,
-  which needs a new image.
+  day into a 256 KB syslog ring) and the web app shows no Wi-Fi signal. Fix in `sprint1e.config`:
+  `CFG80211_WEXT=y`. Built, **not flashed**: `f7debe2f…`, 1,198,644 bytes (+1,768; still both
+  slots, no fallback); `validate.py` header, CRC and partition checks pass, QEMU stages not run.
+  It goes with its own `k6s1e-data.tar` (`cfg80211.ko` changes, and the trimmed exports may move),
+  so the image and the modules on `mtd4` have to be installed together.
 - **The web app** answers on 8080; all 17 views load with no console error or failed request. The
   LED (`/api/led`) works. Wired Ethernet reports itself unavailable (built for 2.6.31).
 
