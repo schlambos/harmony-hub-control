@@ -30,13 +30,21 @@ RAM-only: the 6.18 data layer keeps no write (next point).
   on a TV was not watched with the fixed driver.
 - **RF works.** A Smart Control (16414) paired through the web app in 8 s; button presses reach
   hal (`rf_button_press_thread`) and the engine (`control.button?press/release`, code 200).
-- **Bluetooth works once discoverable, but hal cannot make it discoverable.** `hci0` comes up
-  about 66 s after power-on (`bccmd` answered on try 5). The web app's keyboard pairing left the
-  controller's Scan Enable at 0 (and Class 0x000100), so phones never saw "Harmony Keyboard";
-  `hciconfig hci0 piscan` also reverted to 0. With Scan Enable 3 and Class 0x002540 written by raw
-  HCI command, a phone paired (AUTH+ENCRYPT) and received "k6 test 123" exactly. Likely cause, not
-  yet proven: on 6.18 the stock BlueZ 4.101 `bluetoothd` drives the adapter through the kernel's
-  management interface (`MGMT ver 1.23` in dmesg), which 2.6.31 does not have.
+- **Bluetooth works once discoverable; a kernel bug stopped hal making it discoverable.** `hci0`
+  comes up about 66 s after power-on (`bccmd` answered on try 5). The web app's keyboard pairing
+  left the controller's Scan Enable at 0, so phones never saw "Harmony Keyboard". Cause (proven on
+  Hub 2): 6.18's `hci_dev_cmd()` sends `&dr.dev_opt`, a `__u32`, as the one-byte parameter of
+  `HCISETSCAN` (and `HCISETAUTH`, `HCISETENCRYPT`); on this big-endian CPU that byte is always 0.
+  An HCI monitor (`tools/hcimon.c`) showed hal's request go out as `Write Scan Enable 00`;
+  `HCISETSCAN` with `dev_opt` 3 left the chip at 0, with `0x03000000` it turned on page and
+  inquiry scan. Upstream master has the same code. Fix: `patches/0008`. It changes only
+  `bluetooth.ko` (`de843f7f…`; flashed `74b35f50…`): the kernel image is unchanged, so on its own
+  this fix is an update of the modules on `mtd4`, not a kernel-slot write. With Scan Enable and Class
+  written by raw HCI command, a phone paired (AUTH+ENCRYPT) and received "k6 test 123" exactly.
+  Separately, the stock BlueZ 4.101 `bluetoothd` uses the kernel's management interface on 6.18
+  (`MGMT ver 1.23`); with it, hal's Write Class did not stick (0x000100); with `-P mgmtops` (the
+  2.6.31 behaviour) it did (0x002540). The phone still paired with the class written by hand, so
+  this one is open, not a blocker.
 - **`/proc/net/wireless` is missing** (`CONFIG_CFG80211_WEXT` is not set). hal logs two errors
   every 5 s (`wifi_signal_strength_status: Can't open /proc/net/wireless`, about 35,000 lines a
   day into a 256 KB syslog ring) and the web app shows no Wi-Fi signal. Fix in `sprint1e.config`:

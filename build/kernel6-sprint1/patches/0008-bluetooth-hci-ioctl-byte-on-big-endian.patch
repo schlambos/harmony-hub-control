@@ -1,0 +1,66 @@
+Bluetooth: HCISETAUTH/HCISETENCRYPT/HCISETSCAN send the wrong byte on big-endian
+
+hci_dev_cmd() passes &dr.dev_opt (a __u32) as the one-byte parameter of
+Write Authentication Enable, Write Encryption Mode and Write Scan Enable.
+On a big-endian CPU that is the most significant byte, always 0. Linux
+6.1's request helpers converted the value to a u8 first; the move to
+hci_cmd_sync_status() lost that, and master still has it.
+
+Found on the Harmony Hub (AR9330, MIPS big-endian), 2026-12-06: Logitech's
+hal makes the hub discoverable with HCISETSCAN(SCAN_PAGE | SCAN_INQUIRY);
+an HCI monitor showed "Write Scan Enable 00", so phones never saw the
+Bluetooth keyboard. `hciconfig hci0 piscan` did the same.
+
+--- a/net/bluetooth/hci_core.c
++++ b/net/bluetooth/hci_core.c
+@@ -681,11 +681,18 @@
+ 	struct hci_dev *hdev;
+ 	struct hci_dev_req dr;
+ 	__le16 policy;
++	u8 opt;
+ 	int err = 0;
+ 
+ 	if (copy_from_user(&dr, arg, sizeof(dr)))
+ 		return -EFAULT;
+ 
++	/* The one-byte HCI parameter of HCISETAUTH, HCISETENCRYPT and HCISETSCAN.
++	 * dev_opt is a __u32: passing &dr.dev_opt sends its first byte, which is
++	 * the most significant one on big-endian CPUs (always 0).
++	 */
++	opt = dr.dev_opt;
++
+ 	hdev = hci_dev_get(dr.dev_id);
+ 	if (!hdev)
+ 		return -ENODEV;
+@@ -708,7 +715,7 @@
+ 	switch (cmd) {
+ 	case HCISETAUTH:
+ 		err = hci_cmd_sync_status(hdev, HCI_OP_WRITE_AUTH_ENABLE,
+-					  1, &dr.dev_opt, HCI_CMD_TIMEOUT);
++					  1, &opt, HCI_CMD_TIMEOUT);
+ 		break;
+ 
+ 	case HCISETENCRYPT:
+@@ -721,19 +728,19 @@
+ 			/* Auth must be enabled first */
+ 			err = hci_cmd_sync_status(hdev,
+ 						  HCI_OP_WRITE_AUTH_ENABLE,
+-						  1, &dr.dev_opt,
++						  1, &opt,
+ 						  HCI_CMD_TIMEOUT);
+ 			if (err)
+ 				break;
+ 		}
+ 
+ 		err = hci_cmd_sync_status(hdev, HCI_OP_WRITE_ENCRYPT_MODE,
+-					  1, &dr.dev_opt, HCI_CMD_TIMEOUT);
++					  1, &opt, HCI_CMD_TIMEOUT);
+ 		break;
+ 
+ 	case HCISETSCAN:
+ 		err = hci_cmd_sync_status(hdev, HCI_OP_WRITE_SCAN_ENABLE,
+-					  1, &dr.dev_opt, HCI_CMD_TIMEOUT);
++					  1, &opt, HCI_CMD_TIMEOUT);
+ 
+ 		/* Ensure that the connectable and discoverable states
+ 		 * get correctly modified as this was a non-mgmt change.
