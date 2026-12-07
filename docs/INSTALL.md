@@ -3,9 +3,7 @@
 The full reference for installing Melodious on a rooted Harmony Hub,
 updating it, turning it off and back on, and rolling back an update.
 The [README](../README.md#install-update-and-roll-back) has the short version;
-the guided desktop Setup Wizard is in [SETUP_GUIDE.md](SETUP_GUIDE.md)
-(Linux Desktop app and Setup Wizard: **Not fully tested, needs
-confirmation**).
+for the desktop Setup Wizard, see [SETUP_GUIDE.md](SETUP_GUIDE.md).
 
 ## Before you start
 
@@ -212,8 +210,7 @@ app only tells you a hub update is out; it never holds the hub's SSH
 key.
 
 **Reinstall / repair hub software…** (Settings → Updates, and the
-Melodious menu on a Mac or the File menu on Windows and Linux — Desktop app
-on Linux: **Not fully tested, needs confirmation**) puts hub
+Melodious menu on a Mac or the File menu on Windows and Linux) puts hub
 software back on the hub whatever version it runs:
 
 - You pick the source: the latest GitHub release, or a
