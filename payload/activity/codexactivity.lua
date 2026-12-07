@@ -2471,6 +2471,64 @@ local HA_FAMILY = {
   retainReferenced = true,
   idPattern = "^[a-z0-9_]+%.[a-z0-9_]+$", idHint = "an entity ID such as light.kitchen"
 }
+-- Logging for calls the hub makes to Home Assistant, kept on the family
+-- table: the chunk is at Lua's 200-local limit, so this adds no local.
+-- The engine answers an IP command 200 as soon as it is queued; the HTTP
+-- POST to the webhook happens later in ipmanager, and a failure there was
+-- visible nowhere on the hub (sendDeviceCommand only calls back and posts
+-- a cloud usage event). These wraps put a failed or discarded Home
+-- Assistant call in the hub log with the device, command, target and
+-- reason, so a hub that never reaches Home Assistant says why.
+HA_FAMILY.callLog = {}
+function HA_FAMILY.callLog.isHaCall(params)
+  return type(params) == "table" and type(params.protocol) == "table" and
+    params.protocol.name == HA_PROTOCOL_NAME
+end
+function HA_FAMILY.callLog.describe(params)
+  local device = type(params.device) == "table" and params.device or {}
+  local name = device.label or device.id or "unknown device"
+  local section = type(params.protocol) == "table" and params.protocol.controlSection
+  local url = type(section) == "table" and section.Url or ""
+  return tostring(name), tostring(params.name or ""), tostring(url)
+end
+function HA_FAMILY.callLog.wrapSend(original)
+  return function(params, fallback)
+    local ok, code, msg = original(params, fallback)
+    if ok ~= true and HA_FAMILY.callLog.isHaCall(params) then
+      local device, command, url = HA_FAMILY.callLog.describe(params)
+      log.notice("codexactivity: Home Assistant call failed: " .. device ..
+        " command " .. command .. " to " .. url .. ": " ..
+        tostring(code) .. " " .. tostring(msg))
+    end
+    return ok, code, msg
+  end
+end
+function HA_FAMILY.callLog.wrapProcess(original)
+  return function(params)
+    local ok, code, msg = original(params)
+    if ok ~= true and code == 595 and HA_FAMILY.callLog.isHaCall(params) then
+      local device, command, url = HA_FAMILY.callLog.describe(params)
+      log.notice("codexactivity: Home Assistant call discarded: " .. device ..
+        " command " .. command .. " to " .. url ..
+        ": queued too long on the hub, never sent")
+    end
+    return ok, code, msg
+  end
+end
+function HA_FAMILY.callLog.install()
+  local ok, ip = pcall(require, "tasks.harmonyengine.core.ipmanager")
+  if not ok or type(ip) ~= "table" or ip.codexHaCallLog then
+    return false
+  end
+  if type(ip.sendDeviceCommand) == "function" then
+    ip.sendDeviceCommand = HA_FAMILY.callLog.wrapSend(ip.sendDeviceCommand)
+  end
+  if type(ip.ipProcessCommand) == "function" then
+    ip.ipProcessCommand = HA_FAMILY.callLog.wrapProcess(ip.ipProcessCommand)
+  end
+  ip.codexHaCallLog = true
+  return true
+end
 local ANDROIDTV_FAMILY = {
   label = "Android TV", tag = "melodious-androidtv-", protocolName = "Melodious Android TV",
   defaultManufacturer = "Android TV", defaultModel = "Android TV",
@@ -3437,6 +3495,10 @@ local function commitHaDevices(request, family)
   if not set then
     return {ok = false, localOnly = true, error = setError}
   end
+  if family == HA_FAMILY and #set.devices > 0 then
+    log.notice("codexactivity: Home Assistant webhook target is " ..
+      tostring(set.webhook) .. " (hub commands for Home Assistant devices post there)")
+  end
   if resources.isAnySyncInProgress() then
     return {
       ok = false,
@@ -3836,6 +3898,7 @@ local function commitHaDevices(request, family)
   local mapsChanged = not sameValue(oldMaps.resource.ButtonMaps, buttonMaps)
   result.ok = true
   result.localOnly = true
+  if family == HA_FAMILY then result.webhook = set.webhook end
   result.screensChanged = mapsChanged
   result.changed = devicesChanged or protocolsChanged or mapsChanged
   if mapsChanged then
@@ -6004,6 +6067,12 @@ local function start()
   end
   stopRequested = false
   installHomeControlHooks()
+  local haLogOk, haLogInstalled = pcall(HA_FAMILY.callLog.install)
+  if not haLogOk then
+    log.error("codexactivity: Home Assistant call logging failed:", tostring(haLogInstalled))
+  elseif haLogInstalled then
+    log.notice("codexactivity: Home Assistant call logging installed")
+  end
   local stepsOk, stepsInstalled = pcall(remoteMapRepair.activitySteps.install)
   if not stepsOk then
     log.error("codexactivity: activity step logging failed:", tostring(stepsInstalled))
