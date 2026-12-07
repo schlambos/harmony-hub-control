@@ -143,6 +143,12 @@ class HitlReportAndCliTests(unittest.TestCase):
         for path in SUITE_ROOT.rglob("*"):
             if not path.is_file() or "__pycache__" in path.parts:
                 continue
+            # The contributor's own hub config and reports are gitignored and never ship
+            # (.gitignore: config.local.*, reports/); the README tells every contributor to
+            # create config.local.json with their hub's address, which must not fail this test.
+            rel_parts = path.relative_to(SUITE_ROOT).parts
+            if rel_parts[0] == "reports" or path.name.startswith("config.local."):
+                continue
             text = path.read_text(encoding="utf-8")
             rel = path.relative_to(SUITE_ROOT)
             m = private_host_ip_re.search(text)

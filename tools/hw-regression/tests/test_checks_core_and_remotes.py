@@ -29,6 +29,21 @@ class CoreAndRemoteCheckTests(unittest.TestCase):
         self.assertIn("melodious-off", " ".join(res.details))
         self.assertIn("dmesg", " ".join(res.details))
 
+    def test_boot_and_ssh_ignores_ramoops_region_but_not_a_real_oops(self) -> None:
+        # Linux 6.18 on Hub 2 prints this at every boot; "oops" in "ramoops" is not an error.
+        st = FakeHubState()
+        st.dmesg_lines.append(
+            "[    0.000000] OF: reserved mem: 0x01e00000..0x01e1ffff (128 KiB) map non-reusable ramoops@1e00000"
+        )
+        res, _ = self._run_only("core.boot_and_ssh", st)
+        self.assertEqual(res.outcome, CheckOutcome.PASS, res.details)
+        self.assertEqual(res.evidence["dmesg_error_lines"], [])
+
+        st.dmesg_lines.append("[   12.345678] Oops[#1]:")
+        res, _ = self._run_only("core.boot_and_ssh", st)
+        self.assertEqual(res.outcome, CheckOutcome.FAIL)
+        self.assertEqual(res.evidence["dmesg_error_lines"], ["[   12.345678] Oops[#1]:"])
+
     def test_services_catches_proc_exe_md5_mismatch(self) -> None:
         st = FakeHubState()
         # Real-hub ps line uses lowercase `/usr/bin/lua main.lua ... tasks/` (truncated before harmonyengine)
