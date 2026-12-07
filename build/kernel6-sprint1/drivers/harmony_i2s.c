@@ -1,15 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * From Harmony-NG (iranl/harmony-ng, feat/kernel6-remote fc6320b, GPL-2.0), unchanged.
+ * From Harmony-NG (iranl/harmony-ng, feat/kernel6-remote fc6320b, GPL-2.0). Changed here so
+ * Logitech's stock hal works on it as it does on ath_i2s.ko (found on Hub 2, 2026-12-06):
+ *   - read follows the stock module: hal asks for 192 bytes into a 768-byte buffer, and this
+ *     driver refused any read shorter than 768 (hal: "hornet_i2s_read: Invalid argument",
+ *     so ir.cap returned nothing);
+ *   - I2S_START's loop bit replays the last write until I2S_DRAIN (held keys): it was ignored;
+ *   - I2S_DRAIN restarts transmit before it waits: without that the finish frame hal writes
+ *     at the end of a hold never played, DRAIN timed out after 10 s ("can't complete ir") and
+ *     the next IR command waited behind it.
  *
  * /dev/i2s for the Logitech Harmony Hub (AR9330) on Linux 6.x: the IR blaster (transmit) and
  * the IR receiver (read), through the SoC stereo (I2S) block and its MBOX DMA. It keeps the
  * interface of the stock 2.6.31 module ath_i2s.ko, which payload/source/ir_i2s.c uses:
  *
  *   ioctl _IOW('N', 0x20) VOLUME, 0x21 FREQ (stereo clock divider), 0x22 DSIZE (8/16/24/32),
- *         0x23 MODE (2 = receive), 0x30 START (bits 16-18: IR outputs to enable), 0x31 DRAIN
+ *         0x23 MODE (2 = receive), 0x30 START (bits 16-18: IR outputs to enable; bits 0-15
+ *         non-zero: replay the last write until DRAIN), 0x31 DRAIN (stop replay, play what is
+ *         queued, wait for it)
  *   write  16-bit samples, queued in 768-byte DMA buffers; START sends them
- *   read   whole 768-byte receive buffers
+ *   read   the first call starts receive and returns 0. Later calls wait for a buffer, then
+ *          for each finished buffer copy all 768 bytes, WHATEVER length was asked for, and
+ *          return 768 times the number of buffers. The length asked for only sets how many
+ *          bytes the receiver puts in that buffer next time round (at most 768). The caller's
+ *          buffer must therefore hold 768 bytes per buffer returned: stock hal's does.
  *
  * Register use and values follow ath_i2s.ko (build/kernel6/drivers/ATH_I2S.md).
  */
@@ -81,6 +95,7 @@ struct ring {
 	dma_addr_t buf_dma;
 	int n;
 	int head;	/* next descriptor to fill (tx) or to read (rx) */
+	int replay;	/* tx: first descriptor of the last write; == head when replay is off */
 	bool open;
 	bool started;	/* descriptor base programmed and DMA started */
 };
@@ -115,6 +130,7 @@ static int ring_alloc(struct hi2s *s, struct ring *r, int n, bool rx)
 
 	r->n = n;
 	r->head = 0;
+	r->replay = 0;
 	r->started = false;
 	r->desc = dma_alloc_coherent(s->dev, n * sizeof(*r->desc), &r->desc_dma, GFP_KERNEL);
 	r->buf = dma_alloc_coherent(s->dev, n * BUF_SIZE, &r->buf_dma, GFP_KERNEL);
@@ -162,9 +178,24 @@ static irqreturn_t hi2s_irq(int irq, void *data)
 
 	writel(st, s->mbox + MBOX_INT_STATUS);
 	if (st & INT_TX) {
-		wake_up_interruptible(&s->tx_wait);
-		if (s->tx.open && !tx_idle(s))
+		spin_lock(&s->irq_lock);
+		if (s->tx.open && !tx_idle(s)) {
 			writel(DMA_RESUME, s->mbox + MBOX_TX_CTRL);
+		} else if (s->tx.open && s->tx.started && s->tx.replay != s->tx.head) {
+			/* Held key (ath_i2s.ko's interrupt does the same): everything written
+			 * has played and replay is on, so hand the last write's buffers back
+			 * to the DMA and start it again at the first of them. */
+			struct ring *r = &s->tx;
+			int i;
+
+			for (i = r->replay; i != r->head; i = (i + 1) % r->n)
+				WRITE_ONCE(r->desc[i].ctrl, READ_ONCE(r->desc[i].ctrl) | DESC_OWN);
+			wmb();
+			writel(r->desc_dma + r->replay * sizeof(*r->desc), s->mbox + MBOX_TX_DESC);
+			writel(DMA_START, s->mbox + MBOX_TX_CTRL);
+		}
+		spin_unlock(&s->irq_lock);
+		wake_up_interruptible(&s->tx_wait);
 	}
 	if (st & INT_RX) {
 		wake_up_interruptible(&s->rx_wait);
@@ -239,7 +270,9 @@ static ssize_t hi2s_write(struct file *f, const char __user *ubuf, size_t len, l
 {
 	struct hi2s *s = to_hi2s(f);
 	struct ring *r = &s->tx;
+	unsigned long flags;
 	size_t done = 0;
+	int first = r->head;
 	long ret;
 
 	/* TX DMA starts only on I2S_START, after the write: a stream must fit the ring */
@@ -259,8 +292,14 @@ static ssize_t hi2s_write(struct file *f, const char __user *ubuf, size_t len, l
 		if (copy_from_user(r->buf + r->head * BUF_SIZE, ubuf + done, n))
 			return done ? done : -EFAULT;
 		wmb();
+		/* The buffer, its owner bit, the new head and the replay start change together
+		 * for the interrupt: this write is what a held key replays (I2S_START with the
+		 * loop bit), as in ath_i2s.ko. */
+		spin_lock_irqsave(&s->irq_lock, flags);
 		WRITE_ONCE(d->ctrl, n | (BUF_SIZE << 12) | DESC_EOM | DESC_OWN);
 		r->head = (r->head + 1) % r->n;
+		r->replay = first;
+		spin_unlock_irqrestore(&s->irq_lock, flags);
 		done += n;
 	}
 	return done;
@@ -270,28 +309,39 @@ static ssize_t hi2s_read(struct file *f, char __user *ubuf, size_t len, loff_t *
 {
 	struct hi2s *s = to_hi2s(f);
 	struct ring *r = &s->rx;
-	struct mbox_desc *d;
-	int ret;
+	size_t done = 0;
 
-	if (len < BUF_SIZE)
-		return -EINVAL;
 	writel(readl(s->mbox + MBOX_INT_ENABLE) | INT_RX, s->mbox + MBOX_INT_ENABLE);
 	if (!r->started) {
-		writel(r->desc_dma, s->mbox + MBOX_RX_DESC);
+		/* ath_i2s.ko: the first read only starts receive; nothing is ready, it returns 0 */
+		writel(r->desc_dma + r->head * sizeof(*r->desc), s->mbox + MBOX_RX_DESC);
 		writel(DMA_START, s->mbox + MBOX_RX_CTRL);
 		r->started = true;
+		return 0;
 	}
-	d = &r->desc[r->head];
-	ret = wait_event_interruptible(s->rx_wait, !(READ_ONCE(d->ctrl) & DESC_OWN));
-	if (ret)
-		return ret;
-	rmb();
-	if (copy_to_user(ubuf, r->buf + r->head * BUF_SIZE, BUF_SIZE))
-		return -EFAULT;
-	WRITE_ONCE(d->ctrl, BUF_SIZE | (BUF_SIZE << 12) | DESC_OWN);
-	r->head = (r->head + 1) % r->n;
 	writel(DMA_RESUME, s->mbox + MBOX_RX_CTRL);
-	return BUF_SIZE;
+	/* a signal ends the wait with nothing copied (0), as the stock module does */
+	wait_event_interruptible(s->rx_wait, !(READ_ONCE(r->desc[r->head].ctrl) & DESC_OWN));
+	while (len) {
+		struct mbox_desc *d = &r->desc[r->head];
+		u32 ctrl = READ_ONCE(d->ctrl);
+		size_t next = min_t(size_t, len, BUF_SIZE);
+
+		if (ctrl & DESC_OWN)
+			break;
+		rmb();
+		/* The stock interface (see the top of this file): all 768 bytes of the buffer go
+		 * to the caller whatever length it asked for, and that length becomes the size
+		 * of this buffer's next fill. hal asks for 192 with a 768-byte buffer. */
+		if (copy_to_user(ubuf + done, r->buf + r->head * BUF_SIZE, BUF_SIZE))
+			return done ? done : -EFAULT;
+		WRITE_ONCE(d->ctrl, (ctrl & ~0xfffu) | next | DESC_OWN);
+		r->head = (r->head + 1) % r->n;
+		done += BUF_SIZE;
+		len -= next;
+	}
+	writel(DMA_RESUME, s->mbox + MBOX_RX_CTRL);
+	return done;
 }
 
 static u32 dsize_config(int bits)
@@ -308,7 +358,7 @@ static u32 dsize_config(int bits)
 static long hi2s_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	struct hi2s *s = to_hi2s(f);
-	unsigned long ports;
+	unsigned long ports, flags;
 	u32 v;
 	int i;
 
@@ -332,7 +382,11 @@ static long hi2s_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			writel(DMA_PAUSE, s->mbox + MBOX_RX_CTRL);
 		writel((u32)arg, s->stereo + ST_CLK_DIV);
 		stereo_reset(s);
-		if (s->tx.started)
+		/* Transmit stays paused unless something is queued, as in ath_i2s.ko (which never
+		 * resumes it here): I2S_START and I2S_DRAIN resume it. Resuming an empty transmit
+		 * DMA after this reset left the receiver reading only idle samples (Hub 2: hal
+		 * sets the clock before every learn, so ir.cap never saw a signal). */
+		if (s->tx.started && !tx_idle(s))
 			writel(DMA_RESUME, s->mbox + MBOX_TX_CTRL);
 		if (s->rx.started)
 			writel(DMA_RESUME, s->mbox + MBOX_RX_CTRL);
@@ -357,6 +411,11 @@ static long hi2s_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		gpiod_set_array_value(s->ports->ndescs, s->ports->desc, s->ports->info, &ports);
 		if (!s->tx.open)
 			return 0;
+		spin_lock_irqsave(&s->irq_lock, flags);
+		/* bits 0-15 clear: play once. Set: the interrupt replays the last write until
+		 * I2S_DRAIN (hal's hold mode: write the repeat frame, start with loop = 1) */
+		if (!(arg & 0xffff))
+			s->tx.replay = s->tx.head;
 		if (!s->tx.started) {
 			writel(s->tx.desc_dma, s->mbox + MBOX_TX_DESC);
 			writel(DMA_START, s->mbox + MBOX_TX_CTRL);
@@ -364,10 +423,23 @@ static long hi2s_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		} else {
 			writel(DMA_RESUME, s->mbox + MBOX_TX_CTRL);
 		}
+		spin_unlock_irqrestore(&s->irq_lock, flags);
 		return 0;
 	case I2S_DRAIN:
 		if (!s->tx.open)
 			return 0;
+		/* Stop replay and play whatever is queued: at the end of a hold hal writes the
+		 * finish frame and calls only this, with the DMA stopped or mid-replay. */
+		spin_lock_irqsave(&s->irq_lock, flags);
+		s->tx.replay = s->tx.head;
+		if (s->tx.started) {
+			writel(DMA_RESUME, s->mbox + MBOX_TX_CTRL);
+		} else if (!tx_idle(s)) {
+			writel(s->tx.desc_dma, s->mbox + MBOX_TX_DESC);
+			writel(DMA_START, s->mbox + MBOX_TX_CTRL);
+			s->tx.started = true;
+		}
+		spin_unlock_irqrestore(&s->irq_lock, flags);
 		return wait_event_interruptible_timeout(s->tx_wait, tx_idle(s), 10 * HZ) > 0 ? 0 : -ETIMEDOUT;
 	}
 	return -ENOTTY;

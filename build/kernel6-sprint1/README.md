@@ -1,5 +1,49 @@
 # Sprint 1c/1e: Linux 6.18 for Hub 2 with stock userland
 
+## Hub 2 validation (2026-12-06): Melodious on 6.18, radios, findings
+
+Kernel `62b5f331` in flash (unchanged by this run). Everything below that touched the hub was
+RAM-only: the 6.18 data layer keeps no write (next point).
+
+- **Data layer.** `/` is overlayfs, `lowerdir=/data:/root`, `upperdir=/ram/upper` (tmpfs, 12 MiB);
+  `mtd4` is mounted read-only. `install_webui.py` installs without complaint, but into RAM: its
+  flash probe measures the 12 MiB tmpfs as "flash" (`flash_total_bytes=12582912`), and its
+  default reboot (to load the engine plugins and the cloud blocker) would erase the install. Run
+  with `--no-apply-cloud-restart`, the engine keeps the old plugins (`/api/config-ready`:
+  `resource-sync` for good) until luaworks is restarted by hand. Nothing survives a power cycle.
+- **IR learning does not work on 6.18 (not fixed; parked by the owner).** Stock
+  `drivers/harmony_i2s.c` refused hal's 192-byte reads (`hornet_i2s_read: Invalid argument`), so
+  `ir.cap` returned at once with no data. With the read fixed (below), `ir.loopback` passed 3 of 3
+  (62,468 Hz) right after the module loaded, then returned 0 Hz after the first IR transmit.
+  Through hal (`/api/capture`) no real remote press was ever captured. A standalone reader
+  (`tools/i2s_rx_probe.c`) saw a remote once, aimed at the TOP of the hub with the clock left at
+  the 1334 ns default, and saw nothing aimed at the front or back, or at hal's 1500 ns learn clock
+  (`0x258000`). The last change (the clock ioctl no longer resumes an idle transmit DMA) is
+  untested. Open: whether the receive DMA or the stereo block's receive side has to be set up the
+  way `ath_i2s.ko` does after a transmit; where the sensor actually faces.
+- **IR send works; hold needed driver fixes.** Single sends moved an LG TV's volume, on both the
+  Harmony-NG driver and the fixed one. On the Harmony-NG driver a hold ended with `I2S_DRAIN`
+  timing out after 10 s (`hornet_i2s_write_complete: can't complete ir`, the next command waited
+  behind it). Fixed here: `I2S_START`'s loop bit replays the last write in the interrupt (as
+  `ath_i2s.ko` does), `I2S_DRAIN` stops replay and restarts transmit before it waits. With those,
+  a 1 s `ir.test` replayed in hardware 664 times and 18 drains finished, none timed out. A held key
+  on a TV was not watched with the fixed driver.
+- **RF works.** A Smart Control (16414) paired through the web app in 8 s; button presses reach
+  hal (`rf_button_press_thread`) and the engine (`control.button?press/release`, code 200).
+- **Bluetooth works once discoverable, but hal cannot make it discoverable.** `hci0` comes up
+  about 66 s after power-on (`bccmd` answered on try 5). The web app's keyboard pairing left the
+  controller's Scan Enable at 0 (and Class 0x000100), so phones never saw "Harmony Keyboard";
+  `hciconfig hci0 piscan` also reverted to 0. With Scan Enable 3 and Class 0x002540 written by raw
+  HCI command, a phone paired (AUTH+ENCRYPT) and received "k6 test 123" exactly. Likely cause, not
+  yet proven: on 6.18 the stock BlueZ 4.101 `bluetoothd` drives the adapter through the kernel's
+  management interface (`MGMT ver 1.23` in dmesg), which 2.6.31 does not have.
+- **`/proc/net/wireless` is missing** (`CONFIG_CFG80211_WEXT` is not set). hal logs two errors
+  every 5 s (`wifi_signal_strength_status: Can't open /proc/net/wireless`, about 35,000 lines a
+  day into a 256 KB syslog ring) and the web app shows no Wi-Fi signal. Fix: `CFG80211_WEXT=y`,
+  which needs a new image.
+- **The web app** answers on 8080; all 17 views load with no console error or failed request. The
+  LED (`/api/led`) works. Wired Ethernet reports itself unavailable (built for 2.6.31).
+
 ## Sprint 1e (2026-12-06): what changed, and the state on Hub 2
 
 - One slot does not fit: the networked image is 1,196,876 bytes against mtd1's 983,040 even
