@@ -104,71 +104,10 @@ static int boot_option(const char *option)
 	return 0;
 }
 
-/* Sprint 1e: the modules (Wi-Fi, Bluetooth, the Hub drivers) and the nl80211 supplicant live
- * on the data partition, staged from the stock kernel: /data/kernel6/<release>/ on the Hub,
- * /data/data/... here (the JFFS2 root is the overlay's top layer). load.list names the
- * modules in dependency order. A missing or bad module is logged and skipped, so the boot
- * still reaches SSH-less stock init and the USB console.
- */
-/* mtd4 is mounted at /data here. Its contents move into /data/upper (the overlay's upper
- * layer, below) at the first read-write boot, so the modules are at /data/upper/data/kernel6;
- * the old place is read when the partition has not been moved. */
-#define MODDIR_UPPER "/data/upper/data/kernel6/" KRELEASE
-#define MODDIR_FLAT "/data/data/kernel6/" KRELEASE
 #define RESTORE_REQUEST ".restore-stock-data"
 #define RAW_DATA "/mnt/mtd4"
 #define DATA_UNAVAILABLE "/var/k6-data-unavailable"
 #define RESTORE_READY "/var/k6-restore-ready"
-#ifndef __NR_finit_module
-#define __NR_finit_module 4348	/* MIPS O32 */
-#endif
-
-static const char *moddir = MODDIR_UPPER;
-
-static int load_modules(void)
-{
-	static char list[2048];
-	char path[160], message[160];
-	int fd, n, loaded = 0;
-	char *line, *next;
-
-	fd = open(MODDIR_UPPER "/load.list", O_RDONLY);
-	if (fd < 0) {
-		moddir = MODDIR_FLAT;
-		fd = open(MODDIR_FLAT "/load.list", O_RDONLY);
-	}
-	if (fd < 0) {
-		log_message("no load.list in " MODDIR_UPPER " or " MODDIR_FLAT ": no modules, no Wi-Fi");
-		return 0;
-	}
-	n = read(fd, list, sizeof(list) - 1);
-	close(fd);
-	if (n <= 0)
-		return 0;
-	list[n] = 0;
-	for (line = list; *line; line = next) {
-		next = strchr(line, '\n');
-		if (next)
-			*next++ = 0;
-		else
-			next = line + strlen(line);
-		if (!*line)
-			continue;
-		snprintf(path, sizeof(path), "%s/%s", moddir, line);
-		fd = open(path, O_RDONLY | O_CLOEXEC);
-		if (fd < 0 || my_syscall3(__NR_finit_module, fd, "", 0) < 0) {
-			snprintf(message, sizeof(message), "module %s failed", line);
-			log_message(message);
-		} else {
-			loaded++;
-		}
-		if (fd >= 0)
-			close(fd);
-	}
-	snprintf(message, sizeof(message), "%d modules loaded from %s", loaded, moddir);
-	log_message(message);
-	return loaded;
-}
 
 /* nolibc has neither rename() nor readlink(): MIPS O32 system calls */
 #ifndef __NR_rename
@@ -382,6 +321,8 @@ static int copy_resource(const char *src, const char *dst, mode_t mode)
 	return ok ? 0 : -1;
 }
 
+#include "module-store.h"
+
 /* Stock rcS.local runs "hciattach ttyS0 bcsp" (the CSR8811 Bluetooth chip on the SoC UART);
  * Linux 6.18's ar933x_uart calls that port ttyATH0. Same device, stock name. */
 static void name_bt_uart(void)
@@ -496,7 +437,8 @@ static int mount_data_rw(void)
 	       mount("/dev/mtdblock4", "/data", "jffs2", 0, NULL) == 0;
 }
 
-static void recovery_root(int data_mounted, int restore, int serial_only, int malta)
+static void recovery_root(int data_mounted, int restore, int serial_only, int malta,
+			  int cache_failed)
 {
 	static const char *const dirs[] = { "/bin", "/lib", "/sbin", "/usr" };
 	static const char *const etc[] = { "passwd", "group", "shells" };
@@ -504,8 +446,11 @@ static void recovery_root(int data_mounted, int restore, int serial_only, int ma
 	char *const args[] = { "/bin/sh", "/recovery.sh", NULL };
 	unsigned int i;
 
-	write_marker(DATA_UNAVAILABLE, restore ?
-		     "Stock data recovery is active. Melodious cannot be installed.\n" :
+	if (cache_failed)
+		write_marker("/var/k6-module-store-unavailable", MODULE_SET_ID "\n");
+	write_marker(DATA_UNAVAILABLE,
+		     restore ? "Stock data recovery is active. Melodious cannot be installed.\n" :
+		     cache_failed ? "The matching module set is unavailable. Melodious cannot be installed.\n" :
 		     "Persistent data is not writable. Melodious cannot be installed.\n");
 	for (i = 0; i < sizeof(dirs) / sizeof(*dirs); i++) {
 		snprintf(path, sizeof(path), "/root%s", dirs[i]);
@@ -521,8 +466,6 @@ static void recovery_root(int data_mounted, int restore, int serial_only, int ma
 
 	if (data_mounted) {
 		if (!serial_only) {
-			snprintf(path, sizeof(path), "%s/wpa_supplicant", moddir);
-			copy_resource(path, "/ram/wpa_supplicant", 0755);
 			copy_data_resource("etc/wpa_supplicant.conf", "/etc/wpa_supplicant.conf", 0600);
 			copy_data_resource("home/root/.ssh/authorized_keys",
 					   "/home/root/.ssh/authorized_keys", 0600);
@@ -561,8 +504,7 @@ static void recovery_root(int data_mounted, int restore, int serial_only, int ma
 int main(int argc, char **argv)
 {
 	char *const init_argv[] = { "/sbin/init", NULL };
-	char supplicant[200];
-	int malta, data_rw, data_mounted, serial_restore, restore;
+	int malta, data_rw, data_mounted, serial_restore, restore, cache_failed = 0;
 
 	if (argc == 2 && !strcmp(argv[1], "restore-stock-data"))
 		return restore_stock_data();
@@ -595,20 +537,22 @@ int main(int argc, char **argv)
 		data_mounted = mount("/dev/mtdblock4", "/data", "jffs2", MS_RDONLY, NULL) == 0;
 	}
 	restore = serial_restore || (data_rw && exists("/data/" RESTORE_REQUEST));
-	if (data_rw && !restore)
-		move_data_into_upper();
-	if (data_mounted && !serial_restore)
-		load_modules();
 	mount_required("tmpfs", "/ram", "tmpfs", 0, "mode=0700,size=12m");
+	if (!serial_restore && load_module_store() < 0) {
+		cache_failed = 1;
+		load_embedded_recovery();
+	}
 	if (restore) {
 		log_message("stock data restore requested; entering recovery");
-		recovery_root(data_mounted, data_rw, serial_restore, malta);
+		recovery_root(data_mounted, data_rw, serial_restore, malta, cache_failed);
 	}
-	if (!data_rw || mount("overlay", "/newroot", "overlay", 0,
-			      "lowerdir=/root,upperdir=/data/upper,workdir=/data/work,index=off") < 0) {
-		if (data_rw)
-			log_message("ERROR: cannot mount persistent overlay; entering recovery");
-		recovery_root(data_mounted, 0, 0, malta);
+	if (!data_rw || cache_failed)
+		recovery_root(data_mounted, 0, 0, malta, cache_failed);
+	move_data_into_upper();
+	if (mount("overlay", "/newroot", "overlay", 0,
+		  "lowerdir=/root,upperdir=/data/upper,workdir=/data/work,index=off") < 0) {
+		log_message("ERROR: cannot mount persistent overlay; entering recovery");
+		recovery_root(data_mounted, 0, 0, malta, 0);
 	}
 	log_message("mounted stock squashfs with the data partition (mtd4) as the writable upper layer");
 	name_bt_uart();
@@ -617,10 +561,8 @@ int main(int argc, char **argv)
 	/* rcS.local invokes this absolute path. Keep its arguments and the
 	 * stock config file; serve a supplicant that speaks nl80211 from RAM.
 	 */
-	snprintf(supplicant, sizeof(supplicant), "%s/wpa_supplicant", moddir);
-	if (copy_resource(supplicant, "/ram/wpa_supplicant", 0755) ||
-	    mount("/ram/wpa_supplicant", "/newroot/usr/sbin/wpa_supplicant", NULL, MS_BIND, NULL))
-		log_message("no nl80211 supplicant on /data: Wi-Fi will not associate");
+	if (mount("/ram/wpa_supplicant", "/newroot/usr/sbin/wpa_supplicant", NULL, MS_BIND, NULL))
+		log_message("failed to bind the nl80211 supplicant: Wi-Fi will not associate");
 	mount_required("/dev", "/newroot/dev", NULL, MS_MOVE, NULL);
 	require(mkdir("/newroot/dev/pts", 0755), "mkdir devpts mountpoint");
 	mount_required("/sys", "/newroot/sys", NULL, MS_MOVE, NULL);

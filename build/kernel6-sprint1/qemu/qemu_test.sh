@@ -15,6 +15,9 @@
 #                         and only mtd4 changes
 #   qemu_test.sh recovery reject a real read-only mtd4, test recovery Wi-Fi/SSH, and flatten
 #                         copies of mtd4 in planned and serial recovery boots
+#   qemu_test.sh store    clean and second-set boots, corrupted and mislabeled stores
+#   qemu_test.sh capacity stage both Hub sets on a copy of live mtd5 and reclaim space on mtd4
+#   qemu_test.sh mtd-rw   tools/mtd-rw on read-only partitions: refusal, mtd5 only, stage, re-verify
 #   qemu_test.sh all      fs and rw; the recovery mode also needs the test-only binaries below
 #
 # BACKUP (read-only mount in docker.sh) holds mtd0.bin..mtd6.bin and SHA256SUMS.txt.
@@ -31,12 +34,19 @@ FLASH_ADDR=0x8000000
 # QEMU malta passes at most 255 characters of command line: a short MTD name (the partition
 # names, offsets and sizes are the stock mtdparts)
 MTD="phram.phram=nor,$FLASH_ADDR,16Mi,64ki mtdparts=nor:64k(u-boot)ro,960k(kernel),960k(kernel2),4096k(root)ro,5120k(data)ro,5120k(cache)ro,64k(mfg)ro"
+MEMORY="mem=128M@0 mem=112M@144M console=ttyS1"
+MTD_DATA_RW="${MTD/5120k(data)ro/5120k(data)}"
+MTD_BOTH_RW="${MTD_DATA_RW/5120k(cache)ro/5120k(cache)}"
 # RAM for the kernel: 0-128 MB, and 144-256 MB when QEMU puts an initrd near 256 MB; the flash
 # dump sits at 128-144 MB
 KARGS="mem=128M@0 mem=112M@144M console=ttyS0 $MTD"
 QEMU=(qemu-system-mips -M malta -cpu 24Kc -m 256 -display none -monitor none
       -no-reboot -nic none -vga none -kernel "$KERNEL")
 mkdir -p "$T" "$R"
+
+guest_result() {
+    grep -aE "^RESULT $1=OK[[:space:]]*$" "$2"
+}
 
 flash_image() {  # $1 output: mtd0..mtd6 of the backup, checked against SHA256SUMS.txt
     (cd "$BACKUP" && sha256sum -c --quiet SHA256SUMS.txt) || { echo "Error: backup SHA256 mismatch" >&2; exit 1; }
@@ -64,6 +74,60 @@ initramfs() {  # $1 staging dir, $2 init script, $3 output cpio, applets...
     for a in "$@"; do ln -sf busybox "$st/bin/$a"; done
     cp "$init" "$st/init" && chmod 755 "$st/init"
     (cd "$st" && find . | cpio -o -H newc --quiet) > "$out"
+}
+
+cache_fixture() {  # name, input flash, output flash, action, then any module-set tarballs
+    local name="$1" in="$2" out="$3" action="$4"
+    local fixture="$T/$name" initrd="$T/$name.cpio" archive
+    shift 4
+    initramfs "$fixture" "$HERE/cache_fixture.sh" "$initrd" \
+        sh mount umount mkdir mv rm ln cp cat grep awk df sync sleep
+    mkdir -p "$fixture"/fixture/sets
+    cp "$OUT_DIR/k6-stage" "$fixture/fixture/"
+    cp "$HERE/../tools/stage-module-set.sh" "$fixture/fixture/"
+    printf '%s\n' "$action" > "$fixture/fixture/mode"
+    cp "$OUT_DIR/qemu-module-id" "$fixture/fixture/expected-id"
+    if [ "$action" = credentials ]; then
+        cp "$HERE/recovery_fixture.sh" "$fixture/fixture/"
+        cp "$OUT_DIR/qemu-dropbearmulti" "$fixture/fixture/dropbearmulti"
+    fi
+    for archive in "$@"; do tar -C "$fixture/fixture/sets" -xf "$archive"; done
+    (cd "$fixture" && find . | cpio -o -H newc --quiet) > "$initrd"
+    rm -f "$out"
+    python3 "$HERE/qemu_run.py" --log "$R/$name.log" --seconds "${BOOT_SECONDS:-30}" \
+        --expect "RESULT cache_fixture=OK" --pmemsave "$FLASH_ADDR:0x1000000:$out" -- \
+        "${QEMU[@]}" -serial null -serial stdio -initrd "$initrd" \
+        -device loader,file="$in",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_BOTH_RW"
+    grep -aE '^(RESULT |mtd[45] |/dev/mtdblock[45] |Module set )' "$R/$name.log"
+}
+
+recovery_initrd() {
+    local fixture="$1" initrd="$2"
+    mkdir -p "$fixture/fixture"
+    cp "$HERE/recovery_check.sh" "$fixture/fixture/check.sh"
+    cp "$OUT_DIR/qemu-wpa-ap" "$fixture/fixture/wpa-ap"
+    cp "$OUT_DIR/qemu-dropbearmulti" "$fixture/fixture/dropbearmulti"
+    cp "$BUSYBOX" "$fixture/fixture/busybox"
+    cat > "$fixture/fixture/ap.conf" <<'EOF'
+network={
+    ssid="Sprint1f-QEMU"
+    psk="sprint1f-fixture-only"
+    proto=RSN
+    pairwise=CCMP
+    group=CCMP
+    mode=2
+    frequency=2412
+}
+EOF
+    cat > "$fixture/fixture/udhcpd.conf" <<'EOF'
+start 192.0.2.10
+end 192.0.2.10
+interface wlan1
+option subnet 255.255.255.0
+pidfile /var/run/udhcpd.pid
+lease_file /tmp/udhcpd.leases
+EOF
+    (cd "$fixture" && find fixture | cpio -o -H newc --quiet) > "$initrd"
 }
 
 test_fs() {
@@ -108,11 +172,12 @@ EOF
 # checks print O""K so that a wrapped echo of the command can never pass for the result. (The stock
 # BusyBox has no sync applet; JFFS2 on NOR writes through.)
 test_rw() {
-    local secs="${BOOT_SECONDS:-100}" mtd_rw="${MTD/5120k(data)ro/5120k(data)}"
-    local kargs="mem=64M console=ttyS1 $mtd_rw rdinit=/init"
+    local secs="${BOOT_SECONDS:-100}"
+    local kargs="mem=64M console=ttyS1 $MTD_DATA_RW rdinit=/init"
     local files='test -x /data/rootssh/bin/dropbear && test -x /usr/sbin/dropbear && test -x /etc/init.d/rcS.local && test -s /home/root/.ssh/authorized_keys && grep -q "^[[:space:]]*psk=" /etc/wpa_supplicant.conf && echo RESULT overlay_files=O""K'
     local layer='grep -q "^overlay / overlay .*upperdir=/data/upper,workdir=/data/work" /proc/mounts && echo RESULT data_is_upper=O""K'
-    flash_image "$T/flash-rw1.bin"
+    flash_image "$T/flash-rw-base.bin"
+    cache_fixture rw-cache "$T/flash-rw-base.bin" "$T/flash-rw1.bin" stage "$OUT_DIR/qemu-modules.tar"
     rm -f "$T/flash-rw1.after" "$T/flash-rw2.after"
     python3 "$HERE/qemu_run.py" --log "$R/rw-boot1.log" --seconds "$secs" \
         --expect "handing over to stock /sbin/init" \
@@ -151,10 +216,9 @@ EOF
 test_recovery() {
     local fixture="$T/recovery-fixture" base="$T/recovery-base.bin"
     local data="$T/recovery-data.bin" after="$T/recovery-ro.after"
-    local memory="mem=128M@0 mem=112M@144M console=ttyS1"
-    local ro="$memory $MTD"
-    local rw="$memory ${MTD/5120k(data)ro/5120k(data)}"
-    local secs="${BOOT_SECONDS:-50}" mode kargs
+    local ro="$MEMORY $MTD"
+    local rw="$MEMORY $MTD_DATA_RW"
+    local secs="${BOOT_SECONDS:-85}" mode kargs
     local ap="$OUT_DIR/qemu-wpa-ap" db="$OUT_DIR/qemu-dropbearmulti"
     if [ ! -x "$ap" ] || [ ! -x "$db" ]; then
         echo "Run build.sh qemu-ap and copy the repository's payload/bin/dropbearmulti to $db" >&2
@@ -165,7 +229,6 @@ test_recovery() {
     initramfs "$fixture" "$HERE/recovery_fixture.sh" "$T/recovery-prep.cpio" \
         sh mount umount mv rm ln cp mkdir cat grep sync sleep
     mkdir -p "$fixture/fixture"
-    cp "$WORK/sprint1c-wpa_supplicant" "$fixture/fixture/supplicant"
     cp "$db" "$fixture/fixture/dropbearmulti"
     (cd "$fixture" && find . | cpio -o -H newc --quiet) > "$T/recovery-prep.cpio"
     rm -f "$data" "$after"
@@ -174,19 +237,7 @@ test_recovery() {
         "${QEMU[@]}" -serial null -serial stdio -initrd "$T/recovery-prep.cpio" \
         -device loader,file="$base",addr=$FLASH_ADDR,force-raw=on -append "$rw"
 
-    cp "$HERE/recovery_check.sh" "$fixture/fixture/check.sh"
-    cp "$ap" "$fixture/fixture/wpa-ap"
-    rm "$fixture/fixture/supplicant"
-    cat > "$fixture/fixture/ap.conf" <<'EOF'
-network={
-    ssid="Sprint1f-QEMU"
-    psk="sprint1f-fixture-only"
-    proto=RSN
-    mode=2
-    frequency=2412
-}
-EOF
-    (cd "$fixture" && find fixture | cpio -o -H newc --quiet) > "$T/recovery-tests.cpio"
+    recovery_initrd "$fixture" "$T/recovery-tests.cpio"
 
     for mode in network planned serial; do
         local save=()
@@ -203,12 +254,121 @@ EOF
     done
     cmp "$data" "$after"
     grep -aq 'cannot mount mtd4 read-write; entering recovery' "$R/recovery-network.log"
-    for result in no_data_layer recovery_wifi recovery_ssh; do
+    for result in no_data_layer recovery_wifi recovery_dhcp recovery_ssh; do
         grep -aq "^RESULT $result=OK" "$R/recovery-network.log" || return 1
     done
     grep -a '^RESULT restore_planned=OK' "$R/recovery-planned.log"
     grep -a '^RESULT restore_serial=OK' "$R/recovery-serial.log"
-    echo 'RESULT recovery_flash_unchanged=OK' | tee -a "$R/recovery-network.log"
+    # The guest log ends at a shell prompt without a newline; start a new line for ^RESULT.
+    printf '\nRESULT recovery_flash_unchanged=OK\n' | tee -a "$R/recovery-network.log"
+}
+
+test_store() {
+    local base="$T/store-base.bin" one="$T/store-one.bin" two="$T/store-two.bin"
+    local id next fixture="$T/store-bundle" mode flash log modules
+    local secs="${BOOT_SECONDS:-85}"
+    id=$(cat "$OUT_DIR/qemu-module-id")
+    modules=$(tar -xOf "$OUT_DIR/qemu-modules.tar" "$id/load.list" | wc -l)
+    flash_image "$base"
+    cache_fixture store-stage-first "$base" "$one" credentials "$OUT_DIR/qemu-modules.tar"
+
+    # A second internally consistent set, with the same module inode but a
+    # different supplicant. The old image must continue to select its own ID.
+    rm -rf "$fixture"
+    mkdir -p "$fixture"
+    tar -xf "$OUT_DIR/qemu-modules.tar" -C "$fixture"
+    (
+        cd "$fixture/$id"
+        printf 'next set\n' >> wpa_supplicant
+        { xargs sha256sum < load.list; sha256sum load.list wpa_supplicant; } > SHA256SUMS
+    )
+    next=$(sha256sum "$fixture/$id/SHA256SUMS" | cut -d ' ' -f1)
+    test "$next" != "$id"
+    mv "$fixture/$id" "$fixture/$next"
+    tar -C "$fixture" -cf "$T/qemu-next-modules.tar" "$next"
+
+    for mode in clean previous; do
+        flash="$one"
+        if [ "$mode" = previous ]; then
+            cache_fixture store-stage-next "$one" "$two" stage "$T/qemu-next-modules.tar"
+            flash="$two"
+        fi
+        log="$R/store-$mode.log"
+        python3 "$HERE/qemu_run.py" --log "$log" --seconds "$secs" \
+            --expect "handing over to stock /sbin/init" --send '+20:\r' \
+            --send '+22:test -d /sys/module/cfg80211 && test -d /sys/module/mac80211 && test -d /sys/module/mac80211_hwsim && ! grep -q "mtdblock5 " /proc/mounts && echo RESULT cache_boot=O""K\r' -- \
+            "${QEMU[@]}" -serial null -serial stdio \
+            -device loader,file="$flash",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_BOTH_RW"
+        grep -aF "module store $id verified on mtd5 ($modules modules)" "$log"
+        guest_result cache_boot "$log"
+    done
+
+    recovery_initrd "$fixture" "$T/cache-tests.cpio"
+    # No valid store: corrupted file, mislabeled set, and no store at all on mtd5.
+    for mode in damage mismatch missing; do
+        flash="$T/store-$mode.bin"
+        cache_fixture "store-make-$mode" "$two" "$flash" "$mode"
+        log="$R/store-$mode.log"
+        python3 "$HERE/qemu_run.py" --log "$log" --seconds "$secs" \
+            --expect "recovery root ready" --send '+1:\r' \
+            --send '+3:/bin/sh /fixture/check.sh cache\r' -- \
+            "${QEMU[@]}" -serial null -serial stdio -initrd "$T/cache-tests.cpio" \
+            -device loader,file="$flash",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_BOTH_RW"
+        grep -aF "refused module store: missing, damaged or mismatched set $id" "$log"
+        grep -aF 'using embedded Wi-Fi recovery' "$log"
+        grep -aE "embedded recovery: ($modules) of \1 modules loaded from /rescue" "$log"
+        ! grep -aq 'module .* failed' "$log" || return 1
+        ! grep -aq 'verified on mtd5\|handing over to stock' "$log" || return 1
+        for result in no_data_layer rescue_modules recovery_wifi recovery_dhcp recovery_ssh; do
+            guest_result "$result" "$log"
+        done
+    done
+    ! grep -aq 'invalid module store file' "$R/store-missing.log"
+    grep -aF 'invalid module store file: wpa_supplicant' "$R/store-damage.log"
+    ! grep -aq 'invalid module store file' "$R/store-mismatch.log"
+}
+
+test_capacity() {
+    flash_image "$T/capacity-base.bin"
+    cache_fixture store-capacity "$T/capacity-base.bin" "$T/capacity-after.bin" capacity \
+        "$BACKUP/legacy-modules.tar" "$OUT_DIR/k6s1e-modules.tar"
+    guest_result unchanged_modules_share_inodes "$R/store-capacity.log"
+    guest_result data_has_1536_KiB_free "$R/store-capacity.log"
+}
+
+test_mtd_rw() {  # tools/mtd-rw (malta build, tools/mtd-rw/build.sh malta) on read-only data/cache
+    local base="$T/mtdrw-base.bin" staged="$T/mtdrw-staged.bin" verified="$T/mtdrw-verified.bin"
+    local mode fixture initrd in out m="$OUT_DIR/sprint1g/mtd-rw"
+    flash_image "$base"
+    for mode in stage verify; do
+        fixture="$T/mtdrw-$mode" initrd="$T/mtdrw-$mode.cpio"
+        initramfs "$fixture" "$HERE/mtd_rw_fixture.sh" "$initrd" \
+            sh mount umount mkdir rm ln cp cat grep sed dmesg df sync sleep printf cut
+        mkdir -p "$fixture/fixture/sets"
+        printf '%s\n' "$mode" > "$fixture/fixture/mode"
+        cp "$OUT_DIR/qemu-module-id" "$fixture/fixture/expected-id"
+        cp "$OUT_DIR/k6-stage" "$OUT_DIR/k6-insmod" "$HERE/../tools/stage-module-set.sh" "$fixture/fixture/"
+        cp "$m/mtd-rw-malta.ko" "$fixture/fixture/mtd-rw.ko"
+        cp "$m/mtd-rw-malta-corrupt.ko" "$fixture/fixture/mtd-rw-corrupt.ko"
+        tar -C "$fixture/fixture/sets" -xf "$OUT_DIR/qemu-modules.tar"
+        (cd "$fixture" && find . | cpio -o -H newc --quiet) > "$initrd"
+        in="$base" out="$staged"
+        [ "$mode" = verify ] && in="$staged" out="$verified"
+        rm -f "$out"
+        python3 "$HERE/qemu_run.py" --log "$R/mtdrw-$mode.log" --seconds "${BOOT_SECONDS:-40}" \
+            --expect "RESULT mtd_rw_fixture=OK" --pmemsave "$FLASH_ADDR:0x1000000:$out" -- \
+            "${QEMU[@]}" -serial null -serial stdio -initrd "$initrd" \
+            -device loader,file="$in",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD"
+    done
+    for result in mismatch_refused only_mtd5_unlocked staged_under_mtd_rw; do
+        guest_result "$result" "$R/mtdrw-stage.log"
+    done
+    guest_result readonly_reverify "$R/mtdrw-verify.log"
+    cmp "$staged" "$verified"
+    paste <(part_sums "$base") <(part_sums "$staged") | awk '{ print $1, ($3 == $7 ? "unchanged" : "CHANGED") }' |
+        tee "$R/mtdrw-partitions.txt"
+    [ "$(grep -c CHANGED "$R/mtdrw-partitions.txt")" = 1 ] && grep -q '^mtd5 CHANGED' "$R/mtdrw-partitions.txt"
+    echo 'RESULT mtd_rw_only_mtd5_changed=OK'
 }
 
 test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs legacy mmap layout
@@ -223,9 +383,12 @@ test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs lega
 
 case "${1:-all}" in
     hal) test_hal ;;
+    mtd-rw) test_mtd_rw ;;
     fs) test_fs ;;
     boot|rw) test_rw ;;
     recovery) test_recovery ;;
+    store) test_store ;;
+    capacity) test_capacity ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|recovery|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|recovery|store|capacity|all" >&2; exit 1 ;;
 esac

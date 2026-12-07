@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Sprint 1c Gate 2 checks, offline, before any flash write.
+"""Kernel Gate 2 checks, offline, before any flash write.
 
     validate.py --out out --backup ~/Repos/harmony/hub2-flash-backup-2026-12-05
 
 Reads (all from build.sh / qemu/qemu_test.sh output in --out):
   harmony-hub-k6s1e.uImage, harmony-hub-k6s1e.config, harmony-hub-k6s1e.System.map,
-  config-diff.txt, qemu/stock-fs.tar and the fs, rw and recovery QEMU logs
+  config-diff.txt, k6s1e-modules.tar, qemu/stock-fs.tar and the QEMU logs
 and from --backup: mtd1.bin (the stock kernel U-Boot accepted), hub-info.txt (/proc/mtd).
 
 The device tree checked is the one inside the image (LZMA payload, appended DTB), not a side file.
 Prints one line per check and a PASS/FAIL per Gate 2 item; exit status 1 if any item fails.
 """
 import argparse
+import hashlib
 import lzma
 import os
 import re
@@ -25,7 +26,7 @@ ONE_SLOT = 0xF0000
 TAG = 'k6s1e'
 UIMAGE_MAGIC = 0x27051956
 IH_OS_LINUX, IH_ARCH_MIPS, IH_TYPE_KERNEL, IH_COMP_LZMA = 5, 5, 2, 3
-WRITABLE = ('kernel', 'kernel2', 'data')  # data: the overlay's upper layer (initramfs/init.c)
+WRITABLE = ('kernel', 'kernel2', 'data', 'cache')
 
 results = {}
 
@@ -97,6 +98,8 @@ def main():
     ap.add_argument('--image-dir', help='image, .config, System.map, config-diff.txt (default: --out; '
                     'out/<trial> for a size trial)')
     ap.add_argument('--backup', required=True)
+    ap.add_argument('--require-capacity', action='store_true',
+                    help='require QEMU capacity proof with both Hub 2 sets on a copy of live flash')
     a = ap.parse_args()
     out = a.out
     imgdir = a.image_dir or out
@@ -211,11 +214,22 @@ def main():
         m = re.match(r'^(CONFIG_\w+)=(.*)$', line)
         if m:
             cfg[m.group(1)] = m.group(2)
-    # Sprint 1e: modules and the supplicant live in k6s1e-data.tar (/data/kernel6/<release>/)
     rel = f'6.18.65-harmony-{TAG}'
-    with tarfile.open(os.path.join(imgdir, f'{TAG}-data.tar')) as t:
-        data = {os.path.basename(m.name): t.extractfile(m).read() for m in t if m.isfile()}
+    with tarfile.open(os.path.join(imgdir, f'{TAG}-modules.tar')) as t:
+        files = [m for m in t if m.isfile()]
+        data = {os.path.basename(m.name): t.extractfile(m).read() for m in files}
     load = data.get('load.list', b'').decode().split()
+    manifest = data.get('SHA256SUMS', b'')
+    set_id = hashlib.sha256(manifest).hexdigest()
+    check(5, len(files) == len(data) and all(m.name == f'{set_id}/{os.path.basename(m.name)}' for m in files),
+          f'module archive is a single set named {set_id}')
+    check(5, f'/mnt/k6-store/kernel6/sets/{set_id}'.encode() in raw,
+          'the image embeds this module set ID and dedicated mount path')
+    expected_files = load + ['load.list', 'wpa_supplicant']
+    check(5, set(expected_files) | {'SHA256SUMS'} == set(data) and all(n in data for n in expected_files)
+          and manifest == ''.join(f'{hashlib.sha256(data[n]).hexdigest()}  {n}\n'
+                                  for n in expected_files).encode(),
+          'SHA256SUMS matches every boot file in load order')
 
     def mod_ok(opt, ko):
         return cfg.get(opt) == 'y' or (cfg.get(opt) == 'm' and ko in data and ko in load)
@@ -250,7 +264,7 @@ def main():
         check(5, re.search(rf'^RESULT {result}=OK$', reboot_log, re.M), f'QEMU: {result}')
     check(5, 'cannot mount mtd4 read-write; entering recovery' in recovery_log,
            'QEMU: mtd4 is read-only and /init explicitly enters recovery')
-    for result in ('no_data_layer', 'recovery_ssh', 'recovery_flash_unchanged'):
+    for result in ('no_data_layer', 'recovery_dhcp', 'recovery_ssh', 'recovery_flash_unchanged'):
         check(5, re.search(rf'^RESULT {result}=OK$', recovery_log, re.M), f'QEMU: {result}')
     for mode in ('planned', 'serial'):
         log = open(os.path.join(out, 'qemu', f'recovery-{mode}.log'), errors='replace').read()
@@ -275,7 +289,7 @@ def main():
         print(f"    {line}")
     check(7, len(diff) > 0, f"{len(diff)} lines in config-diff.txt (see config fragments and README)")
 
-    print('== 8. Wi-Fi (ath9k and nl80211 with stock configuration; modules on /data)')
+    print('== 8. Wi-Fi (ath9k and nl80211 with stock configuration; modules on mtd5)')
     wifi = [v for v in fdt.values() if b'qca,ar933' in v.get('compatible', b'')
             and v.get('nvmem-cell-names') == b'calibration\0']
     art = fdt.get(pnode[0] + '/partition@ff0000/nvmem-layout/calibration@1000', {})
@@ -284,8 +298,8 @@ def main():
           and wifi[0].get('nvmem-cells') == art['phandle'],
           'AR933x WMAC enabled with calibration from ART')
     check(8, b'wpa_supplicant v2.11' in data.get('wpa_supplicant', b'') and
-          (MODDIR_INIT := f'/data/data/kernel6/{rel}'.encode()) in raw,
-          f'the WPA2 supplicant is in {TAG}-data.tar and /init looks in /data/kernel6/{rel}')
+           b'rescue/wpa_supplicant' in raw and b'rescue/ath9k.ko' in raw,
+           'normal WPA2 supplicant in the cache set; WPA2 and ath9k in the embedded recovery')
     for opt in ('CONFIG_NET', 'CONFIG_INET', 'CONFIG_PACKET', 'CONFIG_ATH9K_AHB', 'CONFIG_CFG80211_WEXT'):
         check(8, cfg.get(opt) == 'y', f"{opt}=y")
     for opt, ko in (('CONFIG_CFG80211', 'cfg80211.ko'), ('CONFIG_MAC80211', 'mac80211.ko'),
@@ -294,7 +308,7 @@ def main():
     check(8, re.search(r'^RESULT recovery_wifi=OK$', recovery_log, re.M),
            'QEMU: recovery WPA2 association and /proc/net/wireless')
 
-    print('== 9. Data partition payload (/data/kernel6/<release>/, sprint 1e)')
+    print('== 9. Cache module store')
     check(9, load and load[:2] == ['exportfs.ko', 'overlay.ko'] or 'overlay.ko' in load,
           f"load.list: {len(load)} modules")
     check(9, load.index('input-core.ko') < load.index('harmony_pimento.ko') < load.index('evdev.ko'),
@@ -305,8 +319,26 @@ def main():
     for ko in ('harmony_pimento.ko', 'harmony_cc2544.ko', 'harmony_i2s.ko', 'bluetooth.ko', 'hci_uart.ko',
                'rfcomm.ko'):
         check(9, ko in load, f"{ko} in load.list")
-    total = sum(len(v) for v in data.values())
-    print(f"  data payload: {total} bytes uncompressed, {len(data)} files")
+    for mode in ('clean', 'previous', 'damage', 'mismatch', 'missing'):
+        log = open(os.path.join(out, 'qemu', f'store-{mode}.log'), errors='replace').read()
+        if mode in ('clean', 'previous'):
+            check(9, 'verified on mtd5' in log and re.search(r'^RESULT cache_boot=OK$', log, re.M),
+                  f'QEMU {mode}: booted from the matching set (modular cfg80211/mac80211); '
+                  'no cache mount in stock userspace')
+        else:
+            embedded = re.search(r'embedded recovery: (\d+) of (\d+) modules loaded from /rescue', log)
+            check(9, 'refused module store' in log and 'verified on mtd5' not in log
+                  and 'handing over to stock' not in log
+                  and embedded and embedded[1] == embedded[2] and int(embedded[1]) >= 3
+                  and all(re.search(rf'^RESULT {name}=OK$', log, re.M)
+                          for name in ('rescue_modules', 'recovery_wifi', 'recovery_dhcp',
+                                       'recovery_ssh')),
+                  f'QEMU {mode}: store refused; Wi-Fi modules from /rescue in the image, '
+                  'WPA2, DHCP and key-only SSH')
+    if a.require_capacity:
+        log = open(os.path.join(out, 'qemu', 'store-capacity.log'), errors='replace').read()
+        for name in ('unchanged_modules_share_inodes', 'data_has_1536_KiB_free'):
+            check(9, re.search(rf'^RESULT {name}=OK$', log, re.M), f'QEMU capacity: {name}')
     print('== One slot')
     print(f"  {len(img)} bytes vs mtd1 alone {ONE_SLOT}: " +
           ('FITS, mtd2 keeps the stock kernel' if len(img) <= ONE_SLOT else
@@ -314,7 +346,7 @@ def main():
 
     print('== Gate 2')
     names = {1: 'Image', 2: 'Partition map', 3: 'Root', 4: 'Data', 5: 'Boot path', 6: 'Console', 7: 'Config diff',
-             8: 'Wi-Fi', 9: 'Data payload'}
+             8: 'Wi-Fi', 9: 'Cache store'}
     ok = True
     for i in sorted(names):
         r = all(results.get(i, [False]))

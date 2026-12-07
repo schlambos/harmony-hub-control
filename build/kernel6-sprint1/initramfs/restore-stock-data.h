@@ -89,5 +89,6 @@ static int restore_stock_data(void)
 	}
 	my_syscall0(__NR_sync);
 	puts("Stock data layout ready: mtd4 is flat.");
+	puts("mtd5 was preserved. Stock mounts it as /cache and erases it on factory reset.");
 	return 0;
 }

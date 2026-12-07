@@ -1,12 +1,12 @@
 #!/bin/bash
 # Linux 6.18.65 for Hub 2's two kernel slots, booting the stock root with a writable mtd4 upper. The
-# Wi-Fi stack, Bluetooth, the Hub drivers (Harmony-NG's harmony_pimento/cc2544/i2s) and the
-# nl80211 supplicant live on the data partition (/data/kernel6/<release>/, out/k6s1e-data.tar),
-# loaded by the initramfs. Linux host only: run it through
+# Wi-Fi, Bluetooth, the Hub drivers and the nl80211 supplicant boot from a versioned
+# module set on mtd5. A small WPA2 recovery stack is also built into the image.
+# Linux host only: run it through
 # docker.sh (pinned Ubuntu 24.04 image, Dockerfile) or on an ubuntu-latest CI runner.
 #
 #   build.sh hub      harmony-hub-k6s1e.uImage (+ .config, System.map, DTB, config-diff.txt) and
-#                     k6s1e-data.tar (modules + supplicant for /data/kernel6/<release>/)
+#                     k6s1e-modules.tar (modules + supplicant for mtd5), k6-stage
 #   build.sh malta    vmlinux-malta: QEMU malta big-endian kernel, same source/patches/fs options,
 #                     for the off-hub file system and boot-path tests (qemu/qemu_test.sh)
 #   build.sh busybox  static MIPS BusyBox for the QEMU test initramfs
@@ -134,6 +134,7 @@ build_supplicant() {
     # Use the pinned compiler's O32 FP ABI for both libc and libgcc. The
     # Hub's 24Kc executes floating-point instructions through MIPS FP emulation.
     local flags="-Os -ffunction-sections -fdata-sections"
+    local variant="${1:-normal}"
     local m_tar="$DL/musl-$MUSLVER.tar.gz" w_tar="$DL/wpa_supplicant-$WPAVER.tar.gz"
     local nl_tar="$DL/libnl-tiny-${NLCOMMIT:0:7}.tar.gz"
 
@@ -156,9 +157,14 @@ build_supplicant() {
     )
     tar -xzf "$w_tar" -C "$WORK"
     cp "$HERE/initramfs/wpa.config" "$w/wpa_supplicant/.config"
-    if [ "${1:-}" = ap ]; then
+    if [ "$variant" = ap ]; then
         echo 'CONFIG_AP=y' >> "$w/wpa_supplicant/.config"
         output="$OUT_DIR/qemu-wpa-ap"
+    elif [ "$variant" = recovery ]; then
+        sed -i '/^CONFIG_DEBUG_SYSLOG=/d' "$w/wpa_supplicant/.config"
+        cat "$HERE/initramfs/wpa-recovery.config" >> "$w/wpa_supplicant/.config"
+        flags="$flags -Oz"
+        output="$WORK/recovery-wpa_supplicant"
     fi
     make -C "$w/wpa_supplicant" PKG_CONFIG=false clean > /dev/null
     make -C "$w/wpa_supplicant" -j"$JOBS" CC="$cc" PKG_CONFIG=false \
@@ -169,15 +175,45 @@ build_supplicant() {
     "${CROSS}strip" -o "$output" "$w/wpa_supplicant/wpa_supplicant"
 }
 
+init_flags=(-Os -ffreestanding -fno-pic -fno-stack-protector -fno-ident
+            -march=mips32r2 -mabi=32 -G0 -mno-abicalls)
+
 build_initramfs() {
-    local b="$1"
-    "${CROSS}gcc" -Os -Wall -Wextra -Werror -ffreestanding -fno-pic \
-        -fno-stack-protector -static -nostdlib -fno-ident -no-pie -s \
-        -march=mips32r2 -mabi=32 -G0 -mno-abicalls -Wl,--build-id=none \
-        -I "$SRC/tools/include/nolibc" -DKRELEASE="\"$KVER-harmony-$TAG\"" \
-        "$HERE/initramfs/init.c" -o "$b/sprint1c-init"
+    local b="$1" set_dir="${2:-}" id="" wpa_src="$WORK/wpa_supplicant-$WPAVER/src"
+    local list="$b/sprint1c-initramfs.list" module
     cp "$HERE/initramfs/init.list" "$b/sprint1c-initramfs.list"
     cp "$HERE/initramfs/recovery.sh" "$b/sprint1f-recovery.sh"
+    if [ -n "$set_dir" ]; then
+        id="$(sha256sum "$set_dir/SHA256SUMS" | cut -d ' ' -f1)"
+        # All of these modules come from the same build as the cache set. Keep
+        # the fallback in the uImage so neither flash filesystem supplies its code.
+        echo "dir /rescue 0700 0 0" >> "$list"
+        echo "file /rescue/load.list rescue.list 0400 0 0" >> "$list"
+        cp "$WORK/recovery-wpa_supplicant" "$b/rescue-wpa_supplicant"
+        echo "file /rescue/wpa_supplicant rescue-wpa_supplicant 0500 0 0" >> "$list"
+        mkdir -p "$b/rescue-modules"
+        while IFS= read -r module; do
+            cp "$set_dir/$module" "$b/rescue-modules/$module"
+            echo "file /rescue/$module rescue-modules/$module 0400 0 0" >> "$list"
+        done < "$b/rescue.list"
+    fi
+    "${CROSS}gcc" "${init_flags[@]}" -ffunction-sections -I "$wpa_src/utils" \
+        -c "$wpa_src/crypto/sha256-internal.c" -o "$b/init-sha256.o"
+    "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
+        -Wl,--build-id=none,--gc-sections -I "$SRC/tools/include/nolibc" -I "$wpa_src/crypto" \
+        -DMODULE_SET_ID="\"$id\"" "$HERE/initramfs/init.c" "$b/init-sha256.o" -o "$b/sprint1c-init"
+}
+
+package_modules() {
+    local dir="$1" name="$2" id
+    # Hash files in load order. The hash of the manifest names the entire set
+    # and is what /init checks before loading any of its modules.
+    (cd "$dir" && { xargs -r sha256sum < load.list; sha256sum load.list wpa_supplicant; } > SHA256SUMS)
+    id="$(sha256sum "$dir/SHA256SUMS" | cut -d ' ' -f1)"
+    tar -C "$dir" --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --sort=name \
+        --transform "s/^\./$id/" -cf "$OUT_DIR/$name-modules.tar" .
+    echo "$id" > "$OUT_DIR/$name-module-id"
+    echo "$name-modules.tar: $id ($(wc -l < "$dir/load.list") modules)"
 }
 
 build_hub() {
@@ -197,11 +233,30 @@ build_hub() {
     configure "$b" ath79_defconfig "$HERE/harmony_hub.harmony-ng-v4.config" "$b/no-modules.config" -- \
         "$HERE/sprint1b.config" "$HERE/sprint1b-size.config" "$HERE/sprint1c.config" \
         "$HERE/sprint1e.config" "$b/trim.config" ${EXTRA_CONFIG:-}
+    local set_dir="$b/data-stage/kernel6/$KVER-harmony-$TAG"
+    local mk=(make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS")
+    # Kbuild needs vmlinux for modpost (TRIM_UNUSED_KSYMS). Link once without
+    # the finished initramfs, then relink it with the set ID and rescue files.
     build_initramfs "$b"
-    make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS" vmlinux.bin dtbs modules \
+    "${mk[@]}" vmlinux.bin dtbs modules \
         > "$b/build.log" 2>&1 || { grep -n -m 30 -iE "error|warning: .*lzma" "$b/build.log" >&2; exit 1; }
     build_data "$b"
     grep -n "lzma_wrapper" "$b/build.log" | grep -i warn && { echo "Error: warnings in lzma_wrapper.c" >&2; exit 1; }
+    package_modules "$set_dir" "$TAG"
+    build_initramfs "$b" "$set_dir"
+    "${mk[@]}" vmlinux.bin dtbs modules > "$b/final-link.log" 2>&1 ||
+        { tail -n 30 "$b/final-link.log" >&2; exit 1; }
+    # Initramfs contents cannot change the module payload. Compare the final
+    # build, including the out-of-tree drivers, with what the image names.
+    cp "$set_dir/SHA256SUMS" "$b/expected-module-sha256"
+    build_data "$b"
+    (cd "$set_dir" && sha256sum --quiet -c "$b/expected-module-sha256")
+    "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
+        -Wl,--build-id=none -I "$SRC/tools/include/nolibc" "$HERE/tools/k6-stage.c" \
+        -o "$OUT_DIR/k6-stage"
+    "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
+        -Wl,--build-id=none -I "$SRC/tools/include/nolibc" "$HERE/tools/k6-insmod.c" \
+        -o "$OUT_DIR/k6-insmod"
 
     # vmlinux.bin + DTB, LZMA like the stock image and Harmony-NG (props 0x5d, 8 MB dictionary,
     # the size in the header: the Atheros U-Boot 1.1.4 decoder reads it), then the uImage
@@ -234,9 +289,8 @@ EOF
     fi
 }
 
-# Modules (kernel + Harmony-NG's out-of-tree Hub drivers) and the nl80211 supplicant, staged as
-# /data/kernel6/<release>/ for the data partition: *.ko, load.list (dependency order, one file
-# per line, read by the initramfs), wpa_supplicant, MD5SUMS.
+# Collect stripped modules and the normal supplicant, and identify the
+# dependency closure for the smaller recovery stack.
 build_data() {
     local b="$1" st="$1/data-stage" rel="$KVER-harmony-$TAG"
     local mk=(make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS")
@@ -249,41 +303,44 @@ build_data() {
     depmod -b "$st" "$rel"
     local d="$st/kernel6/$rel"
     mkdir -p "$d"
-    python3 - "$st/lib/modules/$rel" "$d" "${HUB_MODULES}" <<'PY'
-import os, re, shutil, sys
-root, out, wanted = sys.argv[1], sys.argv[2], sys.argv[3].split()
+    python3 - "$st/lib/modules/$rel" "$d" "$b/rescue.list" "$HUB_MODULES" <<'PY'
+import os, shutil, sys
+root, out, rescue_list, wanted = sys.argv[1:]
 deps = {}
 for line in open(os.path.join(root, 'modules.dep')):
     mod, _, rest = line.partition(':')
     deps[mod] = rest.split()
 byname = {os.path.basename(m)[:-3]: m for m in deps}
 order, seen = [], set()
-def visit(m):
-    if m in seen:
-        return
-    seen.add(m)
-    for d in deps[m]:
-        visit(d)
-    order.append(m)
+def visit(module, order, seen):
+    if module not in seen:
+        seen.add(module)
+        for dependency in deps[module]:
+            visit(dependency, order, seen)
+        order.append(module)
 # every built module is loaded (request_module cannot work: stock modprobe is 2.6.31's);
 # the named ones first, in that order
-wanted += sorted(n for n in byname if n not in wanted)
+wanted = wanted.split()
+wanted += sorted(set(byname) - set(wanted))
 for w in wanted:
     if w not in byname:
         sys.exit(f"Error: module {w} was not built")
-    visit(byname[w])
+    visit(byname[w], order, seen)
 with open(os.path.join(out, 'load.list'), 'w') as f:
     for m in order:
         name = os.path.basename(m)
         shutil.copy(os.path.join(root, m), os.path.join(out, name))
         f.write(name + '\n')
 print('modules: ' + ' '.join(os.path.basename(m) for m in order))
+recovery, seen = [], set()
+# ath9k's symbol dependencies do not include the crypto templates requested
+# by name at association time. Include AES/CCMP and management frame CMAC.
+for module in ('cryptomgr', 'aes_generic', 'ctr', 'ccm', 'cmac', 'ath9k'):
+    visit(byname[module], recovery, seen)
+with open(rescue_list, 'w') as file:
+    file.writelines(os.path.basename(module) + '\n' for module in recovery)
 PY
     cp "$WORK/sprint1c-wpa_supplicant" "$d/wpa_supplicant"
-    (cd "$d" && md5sum * > MD5SUMS)
-    tar -C "$st" --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --sort=name \
-        -cf "$OUT_DIR/$TAG-data.tar" "kernel6/$rel"
-    echo "$TAG-data.tar: $(du -sb "$d" | cut -f1) bytes in kernel6/$rel ($(wc -l < "$d/load.list") modules)"
 }
 
 # load order roots, then every other module; dependencies first. g_serial looks its functions up
@@ -292,10 +349,52 @@ HUB_MODULES="overlay phy-ath79-usb ci_hdrc_usb2 u_serial usb_f_acm usb_f_obex us
 
 build_malta() {
     prepare_source
-    local b="$WORK/build-malta"
+    local b="$WORK/build-malta" dir="$WORK/build-malta/module-set"
+    local mk=(make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS")
     configure "$b" malta_defconfig "$HERE/qemu/malta-test.config"
     build_initramfs "$b"
-    make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS" vmlinux \
+    "${mk[@]}" vmlinux modules \
+        > "$b/build.log" 2>&1 || { grep -n -m 30 -i "error" "$b/build.log" >&2; exit 1; }
+    # Same selection as the Hub's recovery set: the Wi-Fi driver (hwsim for ath9k) with its
+    # dependency closure, plus the CCMP crypto templates requested by name at association.
+    local st="$b/module-stage" rel
+    rel="$(cat "$b/include/config/kernel.release")"
+    rm -rf "$st" "$dir" && mkdir -p "$dir"
+    "${mk[@]}" INSTALL_MOD_PATH="$st" INSTALL_MOD_STRIP=1 DEPMOD=true modules_install > /dev/null
+    depmod -b "$st" "$rel"
+    python3 - "$st/lib/modules/$rel" "$dir" <<'EOF'
+import os, shutil, sys
+root, out = sys.argv[1:]
+deps = {}
+for line in open(os.path.join(root, 'modules.dep')):
+    mod, _, rest = line.partition(':')
+    deps[mod] = rest.split()
+byname = {os.path.basename(m)[:-3]: m for m in deps}
+order, seen = [], set()
+def visit(module):
+    if module not in seen:
+        seen.add(module)
+        for dependency in deps[module]:
+            visit(dependency)
+        order.append(module)
+for module in ('cryptomgr', 'aes_generic', 'ctr', 'ccm', 'cmac', 'mac80211_hwsim'):
+    if module in byname:
+        visit(byname[module])
+names = [os.path.basename(m) for m in order]
+for required in ('cfg80211.ko', 'mac80211.ko', 'mac80211_hwsim.ko'):
+    if required not in names:
+        sys.exit(f'Error: {required} is not a module in the QEMU kernel')
+for m in order:
+    shutil.copy(os.path.join(root, m), out)
+with open(os.path.join(out, 'load.list'), 'w') as f:
+    f.writelines(n + '\n' for n in names)
+print('qemu modules: ' + ' '.join(names))
+EOF
+    cp "$WORK/sprint1c-wpa_supplicant" "$dir/wpa_supplicant"
+    cp "$dir/load.list" "$b/rescue.list"
+    package_modules "$dir" qemu
+    build_initramfs "$b" "$dir"
+    "${mk[@]}" vmlinux \
         > "$b/build.log" 2>&1 || { grep -n -m 30 -i "error" "$b/build.log" >&2; exit 1; }
     cp "$b/vmlinux" "$OUT_DIR/vmlinux-malta"
     echo "vmlinux-malta: $(stat -c %s "$OUT_DIR/vmlinux-malta") bytes"
@@ -317,11 +416,11 @@ build_busybox() {
 }
 
 case "${1:-all}" in
-    hub) build_supplicant; build_hub ;;
-    malta) build_supplicant; build_malta ;;
+    hub) build_supplicant; build_supplicant recovery; build_hub ;;
+    malta) build_supplicant; build_supplicant recovery; build_malta ;;
     busybox) build_busybox ;;
     supplicant) build_supplicant ;;
     qemu-ap) build_supplicant ap ;;
-    all) build_supplicant; build_hub; build_malta; build_busybox ;;
+    all) build_supplicant; build_supplicant recovery; build_hub; build_malta; build_busybox ;;
     *) echo "usage: $0 hub|malta|busybox|supplicant|qemu-ap|all" >&2; exit 1 ;;
 esac

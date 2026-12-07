@@ -1,5 +1,101 @@
 # Linux 6.18 for Hub 2 with stock userland
 
+## Sprint 1g: versioned modules on `mtd5`
+
+`build.sh hub` produces `out/k6s1e-modules.tar` alongside the uImage. The
+archive becomes `/kernel6/sets/<id>` on the cache filesystem: all 61
+modules, the nl80211 supplicant, `load.list`, and `SHA256SUMS` in load order.
+The ID is the SHA-256 of that manifest and is embedded in `/init`. The
+kernel release string is unchanged; it does not identify an ABI on its own.
+
+`/init` mounts `mtd5` read-only at its private `/mnt/k6-store`, checks the
+manifest and every file before loading any cache module, copies the supplicant
+to RAM, then unmounts it before stock init. Logitech's `/cache` is a different
+path. Staging uses an exclusive lock and a short-lived, private mount
+namespace. It reuses unchanged files by hard link and publishes the manifest
+after verifying and syncing the files. A cut or a full cache leaves the new
+set unpublished and the old set bootable. A retry verifies an already
+published set, or rebuilds only the requested set if incomplete or damaged.
+
+If the cache is missing, damaged or contains a different set, `/init`
+loads the image's embedded ath9k/crypto modules and WPA2-PSK supplicant
+and goes to the recovery root. With readable `mtd4` and the existing
+credentials, it associates as `ath0`, gets a DHCP lease, and starts
+key-only Dropbear. `/var/k6-module-store-unavailable` names the expected
+set. Stock services and installs are disabled in this mode; `mtd4` is
+available at `/mnt/mtd4`. If its Wi-Fi configuration or SSH keys cannot be
+read, use serial recovery. No modules from another build are loaded.
+
+### Stage a set
+
+Copy the uImage, `out/k6-stage`, `tools/stage-module-set.sh` and the
+archive to a RAM-backed directory on the hub. Verify the uploaded image and
+archive against the Mac. Set `id` to the contents of `out/k6s1e-module-id`.
+In recovery, set `bb` to the existing
+`/mnt/mtd4/upper/data/codex/bin/busybox-extra` (or bring it into RAM).
+
+```sh
+: "${bb:=/data/codex/bin/busybox-extra}"
+"$bb" tar -xf k6s1e-modules.tar
+BUSYBOX="$bb" ./k6-stage ./stage-module-set.sh "./$id"
+```
+
+Keep the current and previous sets. These are separate directories even
+when files share an inode; restage through the tool rather than editing
+files in place. If a future update needs space, export and verify any set
+older than both before removing it from a private maintenance mount.
+`ce123215` predates the cache reader. To boot it after the move, restore its
+saved legacy modules to `/data/kernel6/<release>/` before booting it.
+
+**Hub 2 migration gate:** the installed `ce123215` device tree marks `mtd5`
+read-only (`/sys/class/mtd/mtd5/flags` is `0x800`, without `MTD_WRITEABLE`),
+and that kernel (`CONFIG_TRIM_UNUSED_KSYMS=y`) exports no MTD symbols, so
+stock `mtd-rw` cannot load. `tools/mtd-rw/` is a modified `mtd-rw` for that
+one kernel (owner-approved): it calls `get_mtd_device`/`put_mtd_device` at
+their `ce123215` addresses, refuses to load unless the code there (and
+`linux_banner`) matches the image's own bytes, and sets `MTD_WRITEABLE` on
+`mtd5` only, if it is labelled `cache` and is `0x500000` bytes. The change is
+in RAM; `ce123215` has no module unloading, so a reboot clears it.
+
+```sh
+# on the Mac: the expected bytes come from the installed uImage itself
+./docker.sh tools/mtd-rw/build.sh hub UIMAGE CONFIG SYSTEM_MAP /k6s1b/out/sprint1g/mtd-rw
+# on the hub, before staging
+./k6-insmod ./mtd-rw-ce123215.ko
+```
+
+`qemu_test.sh mtd-rw` proves it on the malta kernel with read-only data and
+cache: a build with one flipped byte is refused with every flag unchanged;
+the matching build sets the flag on `mtd5` only; a set is staged; a fresh
+boot re-verifies it read-only; only `mtd5` changed. Stage, reboot, verify
+the set read-only, then flash. Keep the old `mtd4` module directory until
+the new image has booted normally and passed the hardware checks.
+
+### Space and stock behavior
+
+The cache backup contains the 960 KiB stock kernel copy and five crash
+logs. The existing files account for 1,071,506 bytes of compressed JFFS2
+inode payload; the legacy modules/supplicant on `mtd4` account for
+2,123,229 bytes. With the verified live partitions in QEMU (`capacity`),
+`mtd5` went from 3,788 to 624 KiB available after storing both full Hub sets
+and retaining the previous cache files. `mtd4` went from 372 to 2,516 KiB
+available after removing the old module directory. The floor is 1,536
+KiB: budget 512 KiB for a larger configuration (for example 15 devices,
+20 activities and learned IR, versus Hub 2's 7 KiB of resource files)
+and 1 MiB for updates and filesystem churn. The measurements are from JFFS2
+on the flash copies, rather than the sizes of unpacked archives.
+
+Stock 2.6.31 mounts `mtd5` at `/cache` via its own initramfs. That init
+consumes `ota-update.zip` and `factoryreset`; the latter or holding the
+reset button at boot erases **both** `mtd4` and `mtd5`. See
+`re/reports/kernel.md` §5 and `re/ghidra/c/initramfs_init_annotated.c`
+in the analysis workspace. Stock hal stages OTA files under `/cache`
+(`re/reports/hal.md` §11); `re/luaworks/tasks/connectserver/transport/packagemgr.lua`
+can run `rm -rf /cache/*`. Stock `rcS` removes the completed OTA zip, and
+`rcS.local` and `libcrashlog` also write to `/cache`. `/etc/fstab` does not
+mount any MTD partition. The 6.18 image does not run the stock initramfs's
+OTA or reset logic. See the [stock restore notes](../../tools/hub2-recovery/README.md#cache-on-a-return-to-stock).
+
 ## Hub 2 validation (2026-12-06): Melodious on 6.18, radios, findings
 
 Hub 2 finished validation on `ce123215`, a two-slot image with persistent
@@ -11,7 +107,7 @@ Melodious 2.5.0. The earlier `62b5f331` image used a RAM upper.
   does: at the first such boot its top level moves into `upper/` (a rename per entry, no copy;
   any entry left at the top by a cut-short boot moves next time), `work/` sits beside it, and
   `lowerdir` is the stock squashfs. JFFS2 xattrs are back on (overlayfs keeps its marks in
-  them). Modules load from `upper/data/kernel6/<release>/`. Tested in QEMU from Hub 2's backup
+  them). In that image modules loaded from `upper/data/kernel6/<release>/`. Tested in QEMU from Hub 2's backup
   (`qemu_test.sh rw`): a write survived the next boot and only `mtd4` changed.
   The first writable image, `42f807e6`, enabled JFFS2 POSIX ACLs and changed `struct inode`;
   matching exported symbols did not prevent the old `overlay.ko` from crashing. `ce123215`
@@ -66,10 +162,10 @@ Melodious 2.5.0. The earlier `62b5f331` image used a RAM upper.
 If `mtd4` cannot be mounted read-write or the persistent overlay cannot start,
 `/init` logs the failure and stays in a dedicated recovery root. It never
 starts stock init or mounts an alternative data layer. If `mtd4` can still
-be read, recovery uses its existing Wi-Fi modules, configuration and key-only
+be read, recovery uses its existing Wi-Fi configuration and key-only
 Dropbear credentials. The raw partition is exposed separately at `/mnt/mtd4`.
 The marker `/var/k6-data-unavailable` tells both installers to refuse the
-install. If `mtd4` is unreadable, Wi-Fi modules and credentials may be
+install. If `mtd4` is unreadable, Wi-Fi and SSH credentials may be
 unavailable; use the serial recovery console.
 
 For a return to stock, run `/init restore-stock-data` from the offline recovery
@@ -121,8 +217,17 @@ The Sprint 1b one-shot header erase is disabled.
 ./docker.sh build.sh qemu-ap
 cp ../../payload/bin/dropbearmulti out/qemu-dropbearmulti
 ./docker.sh qemu/qemu_test.sh recovery
+./docker.sh qemu/qemu_test.sh store
 python3 validate.py --out out --backup ~/Repos/harmony/hub2-flash-backup-2026-12-05
 ```
+
+For `capacity`, point `BACKUP` at a private directory with the verified live
+`mtd4.bin` and `mtd5.bin`, copies of the other five partitions, a
+`SHA256SUMS.txt`, and `legacy-modules.tar` holding the previous image's
+verified module payload in the same hash-named format. Run
+`BACKUP=… ./docker.sh qemu/qemu_test.sh capacity` and add
+`--require-capacity` to `validate.py`. The validator still uses `mtd1.bin`
+and `hub-info.txt` from the stock backup.
 
 `build.sh` pins Linux 6.18.65, BusyBox 1.36.1 (QEMU's filesystem probe only),
 GCC 13.3.0, wpa_supplicant 2.11, musl 1.2.5 and Harmony-NG's libnl-tiny
@@ -138,11 +243,12 @@ Malta QEMU (big-endian MIPS 24Kc, 4 KiB pages) maps the complete 16 MiB backup
 into RAM with `phram` and the stock partition map. The `fs` test reads every
 regular file on the original root, data and cache partitions and inventories
 the Unionfs `.wh.*` files. `rw` boots the same built-in `/init` as the hub
-image and checks persistence through `ttyS1`. `recovery` presents an actual
-read-only mtd4 to `/init`, checks the marker and the absence of an overlay,
-associates `ath0` with an emulated WPA2 AP and authenticates to recovery
-Dropbear from inside the guest. It compares the flash copy byte for byte
-after that boot and tests both restore entry points on separate copies.
+image and checks persistence through `ttyS1`. `store` loads a real Malta
+module from the cache, stages a second set and reboots the original image.
+It checks both a damaged file and a mislabeled, internally valid set, with
+WPA2 association, DHCP and key-only SSH in embedded recovery. `recovery`
+presents an actual read-only `mtd4`, checks that stock init does not start,
+and tests both stock restore entry points on copies.
 QEMU does not emulate the Hub's AR9330 radio, SPI NOR controller, or USB gadget.
 
 ## Boot and config delta from the pinned Harmony-NG kernel
@@ -153,7 +259,7 @@ QEMU does not emulate the Hub's AR9330 radio, SPI NOR controller, or USB gadget.
 - The built-in `initramfs/init.c` uses kernel nolibc. It mounts stock `mtd3`
   (squashfs) read-only and `mtd4` (JFFS2) read-write, and overlays the squashfs with
   `mtd4:upper` (work in `mtd4:work`; see the Hub 2 validation section). It hands PID 1 to stock `/sbin/init` and does not
-  mount cache or implement any stock initramfs OTA/factory-reset logic.
+  hand cache to stock userspace or implement the stock initramfs OTA/factory-reset logic.
   Unionfs `.wh.*` files are ordinary names to overlayfs; the validator
   lists each marker and the stock paths it would suppress.
 - The stock `rcS.local` expects `ath0` and the vendor MadWifi driver (its
@@ -183,10 +289,10 @@ QEMU does not emulate the Hub's AR9330 radio, SPI NOR controller, or USB gadget.
 
 Proceed only on Hub 2 after the offline gate and explicit owner approval.
 Rebuild all modules from the image's exact config and tree. Compare every module
-against the running set; stage only the changed modules with verified rollback
-copies. `CFG80211_WEXT=y` changes the wireless module ABI. Do not reboot with the
-new module set and the old image, or flash when space is too tight to verify and
-retain both sets.
+against the running set (unchanged files must match by MD5); compare vermagic
+and the applicable struct layouts. `CFG80211_WEXT=y` changes the wireless ABI.
+Stage and verify the new image's entire set, retaining the previous set,
+before any flash write. On a read-only migration source, see the gate above.
 
 The pre-Sprint-1 `mtd2.bin` and the `mtd1.bin` copied to slot 2 in Gate 1 are
 different stock images; record both the planned restore hashes and the
@@ -211,7 +317,12 @@ driver Makefile, and document the changes to the device tree and drivers.
 Patch 0005 follows Linux `lib/decompress_unlzma.c` (Alain Knaff, Aurelien
 Jacobs, Igor Pavlov) and OpenWrt's `crypto/unlzma.c` (Felix Fietkau).
 The embedded supplicant is built from BSD-licensed wpa_supplicant,
-MIT-licensed musl, and OpenWrt's LGPL-licensed libnl-tiny.
+MIT-licensed musl, and OpenWrt's LGPL-licensed libnl-tiny. `/init` also uses
+the SHA-256 implementation from that pinned wpa_supplicant source.
+`tools/mtd-rw/mtd-rw.c` is modified from Joseph C. Lehner's
+[`jclehner/mtd-rw@e87767395a6d27380196702f5f7bf98e92774f3f`](https://github.com/jclehner/mtd-rw/tree/e87767395a6d27380196702f5f7bf98e92774f3f)
+(GPL-2.0), the commit OpenWrt's packages feed pins; its origin header lists the
+changes. It is a one-time migration tool for the `ce123215` kernel, not part of the image.
 The image uses Logitech's stock userspace on the hub; it does not ship
 Harmony-NG's userspace or the non-commercial `hub_btstack`.
 

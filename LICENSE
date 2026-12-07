@@ -93,6 +93,12 @@ These keep their own licences:
   at `fc6320b015cc2d452a1531294585236bf6cbf584`. See
   `build/kernel6-sprint1/README.md` for the upstream Linux source and the
   corresponding configuration, patches and build files for this kernel.
+- mtd-rw by Joseph C. Lehner (https://github.com/jclehner/mtd-rw), at commit
+  `e87767395a6d27380196702f5f7bf98e92774f3f` (the commit OpenWrt's packages
+  feed pins): GNU General Public License version 2 (GPL-2.0), Copyright (C)
+  2016 Joseph C. Lehner. `build/kernel6-sprint1/tools/mtd-rw/mtd-rw.c` is a
+  modified version; its origin header lists the changes. The GPL applies to
+  that module only.
 - harmony-ng (https://github.com/iranl/harmony-ng), by iranl and
   contributors: MIT License, Copyright (c) 2026 iranl and contributors.
   The EHCI-registration mechanism, the AR9344 USB host-mode PHY finding,

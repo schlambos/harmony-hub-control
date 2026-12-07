@@ -128,6 +128,17 @@ reports a torn directory rename with two parents, preserve the partition
 and resolve the JFFS2 error before continuing. The command moves existing
 entries as-is; it does not translate overlayfs metadata into Unionfs whiteouts.
 
+### Cache on a return to stock
+
+`/init restore-stock-data` leaves `mtd5` alone. On ordinary stock boot the
+2.6.31 initramfs mounts it as `/cache` and looks for `ota-update.zip` and
+`factoryreset` at the top level. The module sets need no clear or format for
+stock to boot. Keep a copy off the hub before using stock firmware updates
+or package installation: stock software can clear the cache directory, and
+a stock factory reset erases all of `mtd4` and `mtd5`. If the sets leave too
+little space for a stock update, remove just `/cache/kernel6/sets` after
+backing it up. The stock kernel copy and crash logs can stay.
+
 ### Planned from a running Sprint 1f or later kernel
 
 Before starting, have the stock kernel image and `mtdflash` ready. Back up

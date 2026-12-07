@@ -278,7 +278,6 @@
 			partition@af0000 {
 				label = "cache";
 				reg = <0xaf0000 0x500000>;
-				read-only;
 			};
 
 			partition@ff0000 {

@@ -16,6 +16,7 @@ dir /home/root 0700 0 0
 dir /home/root/.ssh 0700 0 0
 dir /mnt 0755 0 0
 dir /mnt/mtd4 0700 0 0
+dir /mnt/k6-store 0700 0 0
 dir /tmp 1777 0 0
 dir /var 0755 0 0
 dir /var/run 0755 0 0

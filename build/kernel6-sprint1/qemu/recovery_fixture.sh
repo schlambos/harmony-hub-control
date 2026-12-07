@@ -2,8 +2,10 @@
 # Prepare a private mtd4 copy with the recovery services' real inputs and test-only keys.
 set -eu
 export PATH=/bin
-mount -t proc proc /proc
-mount -t devtmpfs dev /dev
+if [ "${1:-restore}" != network-only ]; then
+    mount -t proc proc /proc
+    mount -t devtmpfs dev /dev
+fi
 mount -t jffs2 /dev/mtdblock4 /mnt/data
 cd /mnt/data
 if [ ! -d upper ]; then
@@ -15,10 +17,7 @@ if [ ! -d upper ]; then
     done
 fi
 
-mkdir -p upper/data/kernel6/6.18.65-harmony-k6s1e upper/home/root/.ssh upper/etc/dropbear
-cp /fixture/supplicant upper/data/kernel6/6.18.65-harmony-k6s1e/wpa_supplicant
-# Malta has the Wi-Fi stack built in. An empty load.list selects the same module/supplicant path.
-: > upper/data/kernel6/6.18.65-harmony-k6s1e/load.list
+mkdir -p upper/home/root/.ssh upper/etc/dropbear
 cat > upper/etc/wpa_supplicant.conf <<'EOF'
 ctrl_interface=/var/run/wpa_supplicant
 network={
@@ -35,6 +34,13 @@ rm -f upper/etc/dropbear/dropbear_ed25519_host_key
 mkdir -p upper/data/rootssh/bin
 rm -f upper/data/rootssh/bin/dropbearmulti
 cp "$db" upper/data/rootssh/bin/dropbearmulti
+
+if [ "${1:-restore}" = network-only ]; then
+    sync
+    cd /
+    umount /mnt/data
+    exit 0
+fi
 
 # One entry fully moved and one rename with both links surviving, as after an interrupted move.
 echo completed > .qemu-already-flat
