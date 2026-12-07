@@ -343,13 +343,15 @@ test_mtd_rw() {  # tools/mtd-rw (malta build, tools/mtd-rw/build.sh malta) on re
     for mode in stage verify; do
         fixture="$T/mtdrw-$mode" initrd="$T/mtdrw-$mode.cpio"
         initramfs "$fixture" "$HERE/mtd_rw_fixture.sh" "$initrd" \
-            sh mount umount mkdir rm ln cp cat grep sed dmesg df sync sleep printf cut
+            sh mount umount mkdir rm ln cp cat grep sed dmesg df sync sleep printf cut chroot dd md5sum
         mkdir -p "$fixture/fixture/sets"
         printf '%s\n' "$mode" > "$fixture/fixture/mode"
         cp "$OUT_DIR/qemu-module-id" "$fixture/fixture/expected-id"
         cp "$OUT_DIR/k6-stage" "$OUT_DIR/k6-insmod" "$HERE/../tools/stage-module-set.sh" "$fixture/fixture/"
         cp "$m/mtd-rw-malta.ko" "$fixture/fixture/mtd-rw.ko"
         cp "$m/mtd-rw-malta-corrupt.ko" "$fixture/fixture/mtd-rw-corrupt.ko"
+        # Hub 2's busybox-extra (payload/bin/busybox-extra, copied to out/ by the caller)
+        cp "$OUT_DIR/hub-busybox-extra" "$fixture/fixture/busybox-extra"
         tar -C "$fixture/fixture/sets" -xf "$OUT_DIR/qemu-modules.tar"
         (cd "$fixture" && find . | cpio -o -H newc --quiet) > "$initrd"
         in="$base" out="$staged"
@@ -360,7 +362,7 @@ test_mtd_rw() {  # tools/mtd-rw (malta build, tools/mtd-rw/build.sh malta) on re
             "${QEMU[@]}" -serial null -serial stdio -initrd "$initrd" \
             -device loader,file="$in",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD"
     done
-    for result in mismatch_refused only_mtd5_unlocked staged_under_mtd_rw; do
+    for result in mismatch_refused only_mtd5_unlocked corrupt_input_refused staged_under_mtd_rw; do
         guest_result "$result" "$R/mtdrw-stage.log"
     done
     guest_result readonly_reverify "$R/mtdrw-verify.log"

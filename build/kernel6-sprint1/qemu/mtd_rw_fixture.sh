@@ -32,7 +32,29 @@ case "$(cat /fixture/mode)" in
         done
         writable 5
         echo 'RESULT only_mtd5_unlocked=OK'
-        BUSYBOX=/bin/busybox /fixture/k6-stage /fixture/stage-module-set.sh "/fixture/sets/$id"
+        # Stage as on Hub 2: the stock root's BusyBox 1.13 ash runs the stager, with the
+        # hub's busybox-extra (no sha256sum -c).
+        r=/mnt/root
+        mount -t squashfs -o ro /dev/mtdblock3 "$r"
+        mount -t tmpfs tmpfs "$r/var/volatile"
+        mkdir "$r/var/volatile/tmp"
+        mount -t proc proc "$r/proc"
+        mount -t sysfs sysfs "$r/sys"
+        mount -t devtmpfs dev "$r/dev"
+        mount -t tmpfs tmpfs "$r/mnt"
+        cp -a /fixture/. "$r/mnt/"
+        mkdir -p "$r/mnt/bad"
+        cp -a "/fixture/sets/$id" "$r/mnt/bad/$id"
+        printf 'X' | dd of="$r/mnt/bad/$id/mac80211.ko" bs=1 seek=100 conv=notrunc 2>/dev/null
+        stage() {
+            chroot "$r" /bin/sh -c "BUSYBOX=/mnt/busybox-extra exec /mnt/k6-stage /mnt/stage-module-set.sh $1"
+        }
+        chroot "$r" /bin/sh -c 'echo "stager shell: $(/bin/busybox 2>&1 | sed -n 1p)"'
+        cache=$(md5sum /dev/mtd5 | cut -d ' ' -f1)
+        if stage "/mnt/bad/$id"; then exit 1; fi
+        test "$(md5sum /dev/mtd5 | cut -d ' ' -f1)" = "$cache"
+        echo 'RESULT corrupt_input_refused=OK'
+        stage "/mnt/sets/$id"
         echo 'RESULT staged_under_mtd_rw=OK'
         ;;
     verify)

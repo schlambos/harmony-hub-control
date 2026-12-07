@@ -1,6 +1,9 @@
 #!/bin/sh
 # Run with k6-stage, in a private mount namespace. The input is an unpacked
 # build.sh module set, named after its SHA256SUMS. Only mtd5 is changed on flash.
+# Runs under Hub 2's stock BusyBox 1.13 ash, which does not stop on a failed
+# subshell under set -e, and with busybox-extra, whose sha256sum has no -c:
+# every step that matters checks its own result.
 set -eu
 umask 077
 export LC_ALL=C
@@ -17,10 +20,16 @@ checksum() {
     echo "${result%% *}"
 }
 
-check_files() (
-    cd "$1"
-    "$bb" sha256sum -c SHA256SUMS
-)
+# verify_set DIR MANIFEST: every file named in MANIFEST has its hash in DIR.
+verify_set() {
+    verified=0
+    while read -r hash name extra; do
+        [ -z "$extra" ] && [ -f "$1/$name" ] && [ ! -L "$1/$name" ] || return 1
+        [ "$(checksum "$1/$name")" = "$hash" ] || return 1
+        verified=$((verified + 1))
+    done < "$2"
+    [ "$verified" -gt 0 ]
+}
 
 [ "$#" -eq 1 ] || fail "expected the directory of an unpacked set"
 source=$("$bb" realpath "$1")
@@ -38,7 +47,7 @@ while read -r hash name extra; do
     [ -z "$extra" ] && [ -f "$source/$name" ] && [ ! -L "$source/$name" ] ||
         fail "invalid manifest entry for $name"
 done < "$source/SHA256SUMS"
-check_files "$source" >/dev/null
+verify_set "$source" "$source/SHA256SUMS" || fail "input files do not match SHA256SUMS"
 
 self_ns=$("$bb" readlink /proc/self/ns/mnt)
 init_ns=$("$bb" readlink /proc/1/ns/mnt)
@@ -55,7 +64,7 @@ exec 9</tmp
 if "$bb" grep -q "^$device " /proc/mounts; then
     fail "the cache is already mounted outside the staging tool"
 fi
-store=$("$bb" mktemp -d /tmp/k6-store.XXXXXX)
+store=$("$bb" mktemp -d /tmp/k6-store.XXXXXX) || fail "cannot create a mount point"
 mounted=0
 cleanup() {
     status=$?
@@ -68,17 +77,19 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-mount -t jffs2 -o rw,nodev,nosuid,noexec "$device" "$store"
+# Stock /tmp is a symlink to /var/volatile/tmp; /proc/mounts lists the real path.
+store=$("$bb" realpath "$store") || fail "cannot resolve the mount point"
+mount -t jffs2 -o rw,nodev,nosuid,noexec "$device" "$store" || fail "cannot mount $device"
 mounted=1
 "$bb" grep -q "^$device $store jffs2 rw," /proc/mounts || fail "cache mount is not writable"
 
 sets="$store/kernel6/sets"
 [ ! -L "$store/kernel6" ] && [ ! -L "$sets" ] || fail "unexpected symlink in the cache store"
-mkdir -p "$sets"
+mkdir -p "$sets" || fail "cannot create $sets"
 dest="$sets/$id"
 [ ! -L "$dest" ] || fail "unexpected symlink at $id"
 if [ -f "$dest/SHA256SUMS" ] && [ "$id" = "$(checksum "$dest/SHA256SUMS")" ] &&
-    check_files "$dest" >/dev/null; then
+    verify_set "$dest" "$dest/SHA256SUMS"; then
     echo "Module set $id already verified"
     "$bb" df -k "$store"
     exit 0
@@ -87,9 +98,9 @@ fi
 # A cut may leave an unpublished set with this ID. Rebuild only that set
 # from the checked input; other versions, even a damaged older one, stay put.
 if [ -d "$dest" ]; then
-    rm -rf "$dest"
+    rm -rf "$dest" || fail "cannot remove the incomplete set $id"
 fi
-mkdir "$dest"
+mkdir "$dest" || fail "cannot create $dest"
 while read -r hash name; do
     for file in "$sets"/*/"$name"; do
         [ -f "$file" ] && [ ! -L "$file" ] || continue
@@ -97,14 +108,15 @@ while read -r hash name; do
         ln "$file" "$dest/$name"
         break
     done
-    [ -f "$dest/$name" ] || cp "$source/$name" "$dest/$name"
+    [ -f "$dest/$name" ] || cp "$source/$name" "$dest/$name" || fail "cannot copy $name"
 done < "$source/SHA256SUMS"
 # The manifest is the commit record. It is written only after the files
 # have been checked against the input and synced, and checked again on boot.
-(cd "$dest" && "$bb" sha256sum -c "$source/SHA256SUMS")
-"$bb" sync
-cp "$source/SHA256SUMS" "$dest/SHA256SUMS"
-"$bb" sync
+verify_set "$dest" "$source/SHA256SUMS" || fail "staged files differ from the input"
+echo "$verified files verified on the cache"
+"$bb" sync || fail "sync failed"
+cp "$source/SHA256SUMS" "$dest/SHA256SUMS" || fail "cannot write the manifest"
+"$bb" sync || fail "sync failed"
 [ "$(checksum "$dest/SHA256SUMS")" = "$id" ] || fail "manifest readback differs"
 "$bb" df -k "$store"
 echo "Module set $id staged and verified"
