@@ -1528,6 +1528,111 @@ local function ensureMinimalOfflineSetup()
   end
 end
 
+local function setupCompleteLabel()
+  local value = require("tasks.harmonywebservices.core.statedigest"):instance().isSetupComplete
+  return type(value) == "boolean" and tostring(value) or "unset"
+end
+
+local function provisionModeLabel(mode)
+  if mode == nil or mode == json.null then
+    return "unset"
+  end
+  -- A string "3" isn't the numeric 3 that a remote expects. Keep the
+  -- distinction, but never print arbitrary values from provision preferences.
+  if type(mode) == "number" or type(mode) == "string" then
+    local text = tostring(mode)
+    if text:match("^[0-4]$") then
+      return type(mode) == "string" and string.format("%q", text) or text
+    end
+  end
+  return "invalid"
+end
+
+local function logProvisionReply(reply)
+  local data = type(reply) == "table" and reply.data or nil
+  local body = type(data) == "table" and data.body or nil
+  local mode = type(body) == "table" and body.mode or nil
+  local code = type(data) == "table" and data.errorCode or nil
+  local codeText = (type(code) == "number" or type(code) == "string") and tostring(code) or ""
+  if not codeText:match("^%d%d%d$") and not codeText:match("^%d%d%d%.%d$") then
+    codeText = "none"
+  end
+  -- getProvisionInfo sends mode; the remote checks isSetupComplete in the
+  -- statedigest before syncing. Log the current flag without adding it to the reply.
+  log.notice("codexactivity: getProvisionInfo ltcp mode=" .. provisionModeLabel(mode) ..
+    " isSetupComplete=" .. setupCompleteLabel() .. " replyCode=" .. codeText)
+end
+
+local function setupSessionReason()
+  -- The HAL form checks the index without loading the JSON. Read Context
+  -- separately for diagnostics, without the stock reader's crash-log state.
+  local indexed = resMgr.getResource("Context", true)
+  if tonumber(indexed) ~= 200 then
+    return "Context not listed in the index"
+  end
+  local folder = (resMgr.syncInProgress or resMgr.syncConflictInProgress) and "tmp" or "resources"
+  if not system.fileExists("Context.json", folder) then
+    return "Context missing on disk while listed in the index"
+  end
+  local text = system.loadDataFile("Context.json", folder)
+  if not text then return "Context unreadable" end
+  local ok, context = pcall(json.decode, text)
+  if not ok or type(context) ~= "table" or context == json.null then
+    return "Context unreadable"
+  end
+  local setup = context.SetupSession
+  if type(setup) ~= "table" or setup == json.null then
+    return "no SetupSession"
+  end
+  if setup.Type ~= 0 then
+    return "SetupSession.Type is not 0"
+  end
+end
+
+local function logSetupSession()
+  local complete = setupCompleteLabel()
+  local line = "codexactivity: updateSetUpSession isSetupComplete=" .. complete
+  if complete ~= "true" then
+    local ok, reason = pcall(setupSessionReason)
+    if not ok then reason = "Context status unavailable" end
+    if reason then line = line .. "; " .. reason end
+  end
+  log.notice(line)
+end
+
+-- Like the codexactivity hooks, call stock first and preserve its full return.
+-- Install here: harmonyengine's boot setup check can run before the activity
+-- plugin is discovered. Use notice only; warning/error write crash logs.
+local function installProvisionLogging()
+  if type(engine.processMessage) == "function" and not engine.__codexProvisionLog then
+    local original = engine.processMessage
+    local function observeReply(...)
+      local _, reply = ...
+      pcall(logProvisionReply, reply)
+      return ...
+    end
+    engine.processMessage = function(message, ...)
+      if type(message) == "table" and message.transport == "ltcp" and
+          type(message.cmd) == "string" and message.cmd:lower() == "setup.account?getprovisioninfo" then
+        return observeReply(original(message, ...))
+      end
+      return original(message, ...)
+    end
+    engine.__codexProvisionLog = true
+  end
+  if type(resMgr.updateSetUpSession) == "function" and not resMgr.__codexSetupSessionLog then
+    local original = resMgr.updateSetUpSession
+    local function observeSetup(...)
+      pcall(logSetupSession)
+      return ...
+    end
+    resMgr.updateSetUpSession = function(...)
+      return observeSetup(original(...))
+    end
+    resMgr.__codexSetupSessionLog = true
+  end
+end
+
 local function offlineResourcePut(cmd, verb, params)
   if not cloudBlockerEnabled() then
     return nativeResourceHandler.processPutResource(cmd, verb, params)
@@ -2137,6 +2242,7 @@ local function noteAddrEvents(events)
 end
 
 if not melodiousOff() then
+  installProvisionLogging()
   -- Blank-hub boot fixes (#172): normalize a string remoteId before
   -- hbushttpserverconnector loads below (either branch), and seed a
   -- minimal AutomationConfig before automation discover can block on it.

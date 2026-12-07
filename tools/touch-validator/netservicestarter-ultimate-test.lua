@@ -4,6 +4,7 @@
 --
 -- Exercises payload/scripts/netservicestarter.lua directly against fixture
 -- stubs modelled on re/luaworks (hub 4.15.600) and re/touch-fw (remote 4.15.330).
+-- Also checks the #278 provisioning notices without changing stock replies or setup.
 --
 -- Run from the repo root:
 --   luajit tools/touch-validator/netservicestarter-ultimate-test.lua
@@ -138,8 +139,10 @@ local function loadEnv(opts)
     stored = opts.stored or {},
     handlers = {},
     nativeFwCalls = {},
+    logs = {},
     resSaves = {},
     digestSaves = 0,
+    setupUpdates = 0,
     digest = {
       tz = "EST5EDT,M3.2.0,M11.1.0",
       stateVersion = opts.stateVersion or 55,
@@ -205,11 +208,21 @@ local function loadEnv(opts)
     })
     rawset(s, "getFirmwareVersion", function() return "4.15.600" end)
     rawset(s, "uuid", function() return "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" end)
+    rawset(s, "loadDataFile", function(name, folder) return env.files["/data/" .. folder .. "/" .. name] end)
+    rawset(s, "fileExists", function(name, folder) return env.files["/data/" .. folder .. "/" .. name] ~= nil end)
     return s
   end
   package.preload["json"] = function() return { encode = encode, decode = decodeJson, null = {} } end
   package.preload["log"] = function()
-    local logger = { notice = noop, error = noop, warning = noop, debug = noop, info = noop }
+    local function capture(level)
+      return function(text)
+        env.logs[#env.logs + 1] = level .. ": " .. text
+      end
+    end
+    local logger = {
+      notice = capture("notice"), warning = capture("warning"), error = capture("error"),
+      debug = noop, info = noop,
+    }
     return { logger = function() return logger end }
   end
   package.preload["socket.http"] = function() return { request = noop } end
@@ -224,7 +237,11 @@ local function loadEnv(opts)
     }
   end
   package.preload["tasks.connectserver.core.engine"] = function()
-    return { registerMessage = function(mime, _, fn) env.handlers[mime] = fn end }
+    env.engine = {
+      registerMessage = function(mime, _, fn) env.handlers[mime] = fn end,
+      processMessage = opts.stockProcessMessage,
+    }
+    return env.engine
   end
   package.preload["tasks.mfg.core.mfgdata"] = function() return { hasNetwork = false } end
   package.preload["tasks.harmonywebservices.core.preferencemanager"] = function() return env.pref end
@@ -232,10 +249,12 @@ local function loadEnv(opts)
     return { instance = function() return env.digest end }
   end
   package.preload["tasks.harmonywebservices.core.resourcemanager"] = function()
-    return {
-      getResource = function(name)
+    local manager = {
+      getResource = function(name, fromhal)
         local entry = env.stored[name]
         if not entry then return nil, "indexInfo not available for the resource " .. name end
+        if fromhal then return "200", entry.etag end
+        if entry.resource == nil then return nil, "could not read " .. name end
         return "200", entry.etag, entry.resource
       end,
       getHubEtag = function(name) return env.stored[name] and env.stored[name].hetag end,
@@ -257,6 +276,18 @@ local function loadEnv(opts)
         return true
       end,
     }
+    if opts.stockUpdateSetUpSession then
+      -- Stock makes this call during the engine's boot compatibility check and
+      -- after a successful sync. It doesn't persist the digest in this function.
+      manager.updateSetUpSession = function()
+        env.setupUpdates = env.setupUpdates + 1
+        local _, _, context = manager.getResource("Context")
+        env.digest.isSetupComplete = context ~= nil
+          and context.SetupSession ~= nil and context.SetupSession.Type == 0
+      end
+    end
+    env.resources = manager
+    return manager
   end
   package.preload["tasks.setup.apihandler.firmware"] = function()
     return {
@@ -593,8 +624,82 @@ local noDiskCopy = loadEnv({
   },
 })
 check("indexed CapabilityList missing disk copy: preserved, isSetupComplete stays false",
-  noDiskCopy.digest.isSetupComplete == false and noDiskCopy.digestSaves == 0,
-  "isSetupComplete=" .. tostring(noDiskCopy.digest.isSetupComplete))
+   noDiskCopy.digest.isSetupComplete == false and noDiskCopy.digestSaves == 0,
+   "isSetupComplete=" .. tostring(noDiskCopy.digest.isSetupComplete))
+
+-- The captured notice is an allowlist: no request or reply metadata is printed.
+local provisionRequest = { id = "request-id", cmd = "setup.account?getProvisionInfo" }
+local provisionReply
+local dispatches = 0
+local function stockProcessMessage(message)
+  assert(message == provisionRequest)
+  dispatches = dispatches + 1
+  return message.id, provisionReply
+end
+local provision = loadEnv({ stockProcessMessage = stockProcessMessage, blocker = "0" })
+
+local function checkProvision(transport, mode, code, complete, expected)
+  provisionRequest.transport = transport
+  provisionReply = { data = { errorCode = code, body = {
+    mode = mode, accountId = "1234567", email = "test@example.invalid",
+    authToken = "secret", discoveryServer = "https://example.invalid/",
+  } } }
+  local original = encode(provisionReply)
+  provision.digest.isSetupComplete = complete
+  provision.logs = {}
+  local before = dispatches
+  local id, reply = provision.engine.processMessage(provisionRequest)
+  check(transport .. " provisioning reply unchanged",
+    dispatches == before + 1 and id == provisionRequest.id and reply == provisionReply and encode(reply) == original
+    and provision.digest.isSetupComplete == complete and provision.digestSaves == 0)
+  check(transport .. " provisioning notices",
+    table.concat(provision.logs, "\n") == expected, table.concat(provision.logs, "\n"))
+end
+
+checkProvision("ltcp", 3, "200", true,
+  "notice: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200")
+checkProvision("ltcp", "3", "200", false,
+  'notice: codexactivity: getProvisionInfo ltcp mode="3" isSetupComplete=false replyCode=200')
+checkProvision("ltcp", nil, "200", false,
+  "notice: codexactivity: getProvisionInfo ltcp mode=unset isSetupComplete=false replyCode=200")
+checkProvision("ltcp", "test@example.invalid", "501", false,
+  "notice: codexactivity: getProvisionInfo ltcp mode=invalid isSetupComplete=false replyCode=501")
+checkProvision("websocket", 3, "200", true, "")
+checkProvision("hbus_http", 3, "200", true, "")
+provisionRequest.cmd = "connect.statedigest?get"
+checkProvision("ltcp", 3, "200", true, "")
+
+for _, case in ipairs({
+  { name = "valid SetupSession", indexed = true, context = { SetupSession = { Type = 0 } }, complete = true },
+  { name = "indexed Context missing on disk", indexed = true, reason = "Context missing on disk while listed in the index" },
+  { name = "no SetupSession", indexed = true, context = { Email = "test@example.invalid" }, reason = "no SetupSession" },
+  { name = "nonzero SetupSession Type", indexed = true, context = { SetupSession = { Type = 1 } }, reason = "SetupSession.Type is not 0" },
+  { name = "string SetupSession Type", indexed = true, context = { SetupSession = { Type = "0" } }, reason = "SetupSession.Type is not 0" },
+  { name = "no index entry", reason = "Context not listed in the index" },
+}) do
+  local path = "/data/resources/Context.json"
+  local text = case.context and encode(case.context)
+  local entry = case.indexed and { etag = '"ctx"', resource = case.context } or nil
+  local boot = loadEnv({
+    stockUpdateSetUpSession = true,
+    blocker = "0",
+    isSetupComplete = not case.complete,
+    files = { [path] = text },
+    stored = { Context = entry },
+  })
+  boot.logs = {}
+  local resultCount = select("#", boot.resources:updateSetUpSession())
+  check(case.name .. ": stock updates the flag without writing any files",
+    resultCount == 0 and boot.setupUpdates == 1 and boot.digest.isSetupComplete == (case.complete == true)
+    and boot.digest.stateVersion == 55 and boot.digestSaves == 0 and #boot.resSaves == 0
+    and boot.stored.Context == entry and boot.files[path] == text)
+  local expected = "notice: codexactivity: updateSetUpSession isSetupComplete=" .. tostring(case.complete == true)
+  if case.reason then expected = expected .. "; " .. case.reason end
+  check(case.name .. ": setup session notice", table.concat(boot.logs, "\n") == expected, table.concat(boot.logs, "\n"))
+end
+
+check("missing stock functions: no hook is installed",
+  fresh.engine.processMessage == nil and fresh.resources.updateSetUpSession == nil)
 
 print(string.format("%d/%d checks passed", count - failures, count))
 if failures > 0 then os.exit(1) end
