@@ -365,6 +365,51 @@ def main() -> int:
             assert "dropped an oversized WebSocket frame" in f.read()
         set_mode("accept")
 
+        # 10c. Worst case past the C4: the listLaunchPoints reply itself is
+        # oversized (a C6 with a bigger home screen). That one reply is
+        # dropped, apps stay undiscovered for now, but the session survives
+        # and commands still work; a later refresh with a normal reply
+        # discovers the apps without reconnecting.
+        set_mode("big-launchpoints")
+        daemon.terminate()
+        daemon.wait(timeout=3)
+        m = fake.mark()
+        daemon = start_daemon()
+        # wait_tv would insist on apps; here the point is there are none yet.
+        end = time.time() + 10
+        tv = {}
+        while time.time() < end:
+            try:
+                tv = call(daemon_port, "/status")["tvs"][0]
+            except OSError:
+                time.sleep(0.05)
+                continue
+            if tv.get("connected") and tv.get("pointerReady"):
+                break
+            time.sleep(0.05)
+        assert tv.get("connected") and tv.get("pointerReady"), tv
+        fake.wait_for("list_launch_points", since=m, oversized=True)
+        time.sleep(1.5)
+        tv = call(daemon_port, "/status")["tvs"][0]
+        assert tv["connected"] and tv["connects"] == 1, tv
+        assert tv["apps"] == [], tv["apps"]
+        m = fake.mark()
+        assert call(daemon_port, "/cmd", {"device": tv_id, "command": "VolumeUp"})["ok"]
+        fake.wait_for("volume", since=m, action="up")
+        set_mode("accept")
+        ref = call(daemon_port, "/refresh", {"id": tv_id})
+        assert ref["ok"], ref
+        # /refresh only asks; the reply lands asynchronously.
+        end = time.time() + 10
+        tv = {}
+        while time.time() < end:
+            tv = call(daemon_port, "/status")["tvs"][0]
+            if len(tv.get("apps") or []) >= 5:
+                break
+            time.sleep(0.05)
+        assert tv["connected"] and tv["connects"] == 1, tv
+        assert len(tv["apps"]) >= 5, tv["apps"]
+
         # 11. Security check: client-key NEVER in any API response or log
         api_text = (
             json.dumps(call(daemon_port, "/status"))

@@ -110,6 +110,21 @@ LAUNCH_POINTS = [
     if a.get("visible")
 ]
 OVERSIZED_PUSH_BYTES = 200 * 1024
+# Worst case beyond the C4: a TV whose listLaunchPoints reply itself is past
+# the frame cap (more home-screen tiles, each with full metadata). The daemon
+# must drop that one reply and keep the session; apps just stay undiscovered
+# until a smaller reply arrives. Used by the "big-launchpoints" mode.
+BIG_LAUNCH_POINTS = LAUNCH_POINTS + [
+    {
+        "id": f"com.webos.app.tile{i:03d}",
+        "launchPointId": f"com.webos.app.tile{i:03d}_default",
+        "title": f"Tile {i}",
+        "systemApp": False,
+        "params": {},
+        "description": "x" * 1200,
+    }
+    for i in range(130)
+]
 
 
 def log(event: str, **kw) -> None:
@@ -492,8 +507,12 @@ class FakeWebOSTV:
             "ssap://com.webos.applicationManager/listLaunchPoints",
         ):
             if uri.endswith("listLaunchPoints"):
-                log("list_launch_points", count=len(LAUNCH_POINTS))
-                ok({"launchPoints": LAUNCH_POINTS})
+                if self.current_mode() == "big-launchpoints":
+                    log("list_launch_points", count=len(BIG_LAUNCH_POINTS), oversized=True)
+                    ok({"launchPoints": BIG_LAUNCH_POINTS})
+                else:
+                    log("list_launch_points", count=len(LAUNCH_POINTS))
+                    ok({"launchPoints": LAUNCH_POINTS})
             else:
                 log("list_apps", count=len(LIST_APPS_REPLY))
                 ok({"apps": LIST_APPS_REPLY})
@@ -763,7 +782,7 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--ws-port", type=int, default=3000, help="ws port (0=ephemeral, -1=disabled)")
     ap.add_argument("--wss-port", type=int, default=3001, help="wss port (0=ephemeral, -1=disabled)")
-    ap.add_argument("--mode-file", default=None, help="file containing mode: accept|deny|offline|drop|no-pointer|oversized|quickstart|wake")
+    ap.add_argument("--mode-file", default=None, help="file containing mode: accept|deny|offline|drop|no-pointer|oversized|big-launchpoints|quickstart|wake")
     ap.add_argument("--prompt-delay", type=float, default=0.05)
     args = ap.parse_args()
 

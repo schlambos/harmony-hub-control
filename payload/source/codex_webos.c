@@ -775,7 +775,7 @@ static int ws_process_rx(struct ws_conn *c, ws_up_cb on_up, ws_text_cb on_text, 
 			/* Too big to buffer: discard it as it streams in and keep the
 			 * session (one large reply must not cause a reconnect loop). A
 			 * fragmented message it belongs to is dropped as a whole. */
-			logmsg("dropped an oversized WebSocket frame (%llu bytes)", (unsigned long long)plen);
+			logmsg("dropped an oversized WebSocket frame (%llu bytes, opcode %d)", (unsigned long long)plen, opcode);
 			if (opcode == 0x0 || (opcode == 0x1 && !fin)) { c->fragn = 0; c->frag_op = 0; }
 			c->skip = (uint64_t)hlen + plen;
 			continue;
