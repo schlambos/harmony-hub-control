@@ -12,7 +12,9 @@
 #                         partition before and after must equal the backup's
 #   qemu_test.sh boot     boot the same built-in /init and stock /sbin/init; verify
 #                         the overlay, SSH and virtual Wi-Fi through the serial shell
-#   qemu_test.sh all      both tests
+#   qemu_test.sh rw       two boots: the data partition is the writable layer, a write persists,
+#                         only mtd4 changes (boot is the read-only-era test: it expects no change)
+#   qemu_test.sh all      fs and rw
 #
 # BACKUP (read-only mount in docker.sh) holds mtd0.bin..mtd6.bin and SHA256SUMS.txt.
 set -euo pipefail
@@ -128,6 +130,53 @@ test_boot() {
     grep -aq '^wpa_state=' "$R/boot-test.log"
 }
 
+# The data partition is the writable layer (init.c: overlay upper and work on mtd4). Boot 1 starts
+# from the backup: /init moves mtd4's top level into upper/, the stock files must still be seen,
+# and a file written in the root must reach the flash. Boot 2 starts from boot 1's flash: the
+# file must still be there and nothing may be moved twice. Only mtd4 may change. The typed
+# checks print O""K so that a wrapped echo of the command can never pass for the result. (The stock
+# BusyBox has no sync applet; JFFS2 on NOR writes through.)
+test_rw() {
+    local secs="${BOOT_SECONDS:-100}" mtd_rw="${MTD/5120k(data)ro/5120k(data)}"
+    local kargs="mem=64M console=ttyS1 $mtd_rw rdinit=/init"
+    local files='test -x /data/rootssh/bin/dropbear && test -x /usr/sbin/dropbear && test -x /etc/init.d/rcS.local && test -s /home/root/.ssh/authorized_keys && grep -q "^[[:space:]]*psk=" /etc/wpa_supplicant.conf && echo RESULT overlay_files=O""K'
+    local layer='grep -q "^overlay / overlay .*upperdir=/data/upper,workdir=/data/work" /proc/mounts && echo RESULT data_is_upper=O""K'
+    flash_image "$T/flash-rw1.bin"
+    rm -f "$T/flash-rw1.after" "$T/flash-rw2.after"
+    python3 "$HERE/qemu_run.py" --log "$R/rw-boot1.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" \
+        --send '+20:\r' --send "+22:$files\r" --send "+25:$layer\r" \
+        --send '+28:echo k6-rw-test > /etc/k6-rw-test && mkdir -p /data/k6-rw-dir && echo ok > /data/k6-rw-dir/f && echo RESULT wrote=O""K\r' \
+        --pmemsave "$FLASH_ADDR:0x1000000:$T/flash-rw1.after" -- \
+        "${QEMU[@]}" -serial null -serial stdio \
+        -device loader,file="$T/flash-rw1.bin",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+    python3 "$HERE/qemu_run.py" --log "$R/rw-boot2.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" \
+        --send '+20:\r' --send "+22:$files\r" --send "+25:$layer\r" \
+        --send '+28:test "$(cat /etc/k6-rw-test)" = k6-rw-test && test "$(cat /data/k6-rw-dir/f)" = ok && echo RESULT persisted=O""K\r' \
+        --pmemsave "$FLASH_ADDR:0x1000000:$T/flash-rw2.after" -- \
+        "${QEMU[@]}" -serial null -serial stdio \
+        -device loader,file="$T/flash-rw1.after",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+    python3 - "$T/flash-rw1.bin" "$T/flash-rw1.after" <<'EOF' | tee -a "$R/rw-boot2.log"
+import sys
+a, b = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
+parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0xf0000), (0x1f0000, 0x400000),
+         (0x5f0000, 0x500000), (0xaf0000, 0x500000), (0xff0000, 0x10000)]
+changed = [i for i, (o, s) in enumerate(parts) if a[o:o + s] != b[o:o + s]]
+print(f"RESULT changed_partitions={','.join(f'mtd{i}' for i in changed) or 'none'}")
+print(f"RESULT only_data_changed={'OK' if changed == [4] else 'NO'}")
+EOF
+    grep -aE '^RESULT |sprint1c-init: (data|mounted|moved|no load)' "$R/rw-boot1.log" "$R/rw-boot2.log"
+    for result in overlay_files data_is_upper wrote; do
+        grep -aq "^RESULT $result=OK" "$R/rw-boot1.log" || return 1
+    done
+    for result in overlay_files data_is_upper persisted only_data_changed; do
+        grep -aq "^RESULT $result=OK" "$R/rw-boot2.log" || return 1
+    done
+    grep -aq 'moved [0-9]* top-level' "$R/rw-boot2.log" && return 1
+    return 0
+}
+
 test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs legacy mmap layout
     initramfs "$T/initramfs-hal" "$HERE/hal_test_init.sh" "$T/hal-initrd.cpio" \
         sh mount umount ls cat grep wc head tail dmesg uname sleep kill chroot mkdir pidof poweroff
@@ -142,6 +191,7 @@ case "${1:-all}" in
     hal) test_hal ;;
     fs) test_fs ;;
     boot) test_boot ;;
-    all) test_fs; test_boot ;;
-    *) echo "usage: $0 fs|boot|all" >&2; exit 1 ;;
+    rw) test_rw ;;
+    all) test_fs; test_rw ;;
+    *) echo "usage: $0 fs|boot|rw|all" >&2; exit 1 ;;
 esac

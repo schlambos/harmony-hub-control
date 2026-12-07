@@ -102,10 +102,16 @@ static int test_console(void)
  * modules in dependency order. A missing or bad module is logged and skipped, so the boot
  * still reaches SSH-less stock init and the USB console.
  */
-#define MODDIR "/data/data/kernel6/" KRELEASE
+/* mtd4 is mounted at /data here. Its contents move into /data/upper (the overlay's upper
+ * layer, below) at the first read-write boot, so the modules are at /data/upper/data/kernel6;
+ * the old place is read when the partition has not been moved (read-only fallback). */
+#define MODDIR_UPPER "/data/upper/data/kernel6/" KRELEASE
+#define MODDIR_FLAT "/data/data/kernel6/" KRELEASE
 #ifndef __NR_finit_module
 #define __NR_finit_module 4348	/* MIPS O32 */
 #endif
+
+static const char *moddir = MODDIR_UPPER;
 
 static int load_modules(void)
 {
@@ -114,9 +120,13 @@ static int load_modules(void)
 	int fd, n, loaded = 0;
 	char *line, *next;
 
-	fd = open(MODDIR "/load.list", O_RDONLY);
+	fd = open(MODDIR_UPPER "/load.list", O_RDONLY);
 	if (fd < 0) {
-		log_message("no " MODDIR "/load.list: no modules, no Wi-Fi");
+		moddir = MODDIR_FLAT;
+		fd = open(MODDIR_FLAT "/load.list", O_RDONLY);
+	}
+	if (fd < 0) {
+		log_message("no load.list in " MODDIR_UPPER " or " MODDIR_FLAT ": no modules, no Wi-Fi");
 		return 0;
 	}
 	n = read(fd, list, sizeof(list) - 1);
@@ -132,7 +142,7 @@ static int load_modules(void)
 			next = line + strlen(line);
 		if (!*line)
 			continue;
-		snprintf(path, sizeof(path), MODDIR "/%s", line);
+		snprintf(path, sizeof(path), "%s/%s", moddir, line);
 		fd = open(path, O_RDONLY | O_CLOEXEC);
 		if (fd < 0 || my_syscall3(__NR_finit_module, fd, "", 0) < 0) {
 			snprintf(message, sizeof(message), "module %s failed", line);
@@ -143,9 +153,72 @@ static int load_modules(void)
 		if (fd >= 0)
 			close(fd);
 	}
-	snprintf(message, sizeof(message), "%d modules loaded from " MODDIR, loaded);
+	snprintf(message, sizeof(message), "%d modules loaded from %s", loaded, moddir);
 	log_message(message);
 	return loaded;
+}
+
+/* nolibc has neither rename() nor readlink(): MIPS O32 system calls */
+#ifndef __NR_rename
+#define __NR_rename 4038
+#endif
+#ifndef __NR_readlink
+#define __NR_readlink 4085
+#endif
+
+static int exists(const char *path)
+{
+	char target[8];
+
+	/* access() follows links: a link that points nowhere still exists */
+	return !access(path, F_OK) || my_syscall3(__NR_readlink, path, target, sizeof(target)) >= 0;
+}
+
+/* The stock kernel's initramfs unions mtd4's root over the squashfs (unionfs). Overlayfs needs
+ * its upper and work directories side by side on the same file system, so on 6.18 the
+ * partition's top level moves into /data/upper (as Harmony-NG's 6.18 /init does). Every boot
+ * moves any top-level entry left outside upper/ and work/ (a move cut short by a power loss),
+ * and never over one already in upper/. A rename inside JFFS2 writes no file data. */
+static void move_data_into_upper(void)
+{
+	DIR *dir = opendir("/data");
+	struct dirent entry, *result;
+	char from[300], to[300], message[340];
+	int moved = 0;
+
+	if (!dir) {
+		log_message("cannot read /data: no data partition move");
+		return;
+	}
+	if (mkdir("/data/upper", 0755) < 0 && errno != EEXIST)
+		log_message("cannot create /data/upper");
+	if (mkdir("/data/work", 0700) < 0 && errno != EEXIST)
+		log_message("cannot create /data/work");
+	while (!readdir_r(dir, &entry, &result) && result) {
+		const char *name = entry.d_name;
+
+		if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, "upper") ||
+		    !strcmp(name, "work"))
+			continue;
+		snprintf(from, sizeof(from), "/data/%s", name);
+		snprintf(to, sizeof(to), "/data/upper/%s", name);
+		if (exists(to)) {
+			snprintf(message, sizeof(message), "data: %s is already in upper/, left at the top", name);
+			log_message(message);
+			continue;
+		}
+		if (my_syscall2(__NR_rename, from, to) < 0) {
+			snprintf(message, sizeof(message), "data: cannot move %s into upper/", name);
+			log_message(message);
+			continue;
+		}
+		moved++;
+	}
+	closedir(dir);
+	if (moved) {
+		snprintf(message, sizeof(message), "data: moved %d top-level entries into upper/", moved);
+		log_message(message);
+	}
 }
 
 /* Wait up to `seconds` for child; kill it if it is still running. Returns its wait status
@@ -380,7 +453,8 @@ static void start_getty(char *tty)
 int main(void)
 {
 	char *const init_argv[] = { "/sbin/init", NULL };
-	int malta;
+	char supplicant[200];
+	int malta, data_rw;
 
 	mount_required("devtmpfs", "/dev", "devtmpfs", 0, NULL);
 	/* No console device until g_serial is loaded (and the kernel console is not
@@ -400,21 +474,37 @@ int main(void)
 	malta = test_console();
 
 	mount_required("/dev/mtdblock3", "/root", "squashfs", MS_RDONLY, NULL);
-	mount_required("/dev/mtdblock4", "/data", "jffs2", MS_RDONLY, NULL);
+	/* The data partition is the writable layer, as on the stock kernel: the overlay's upper
+	 * directory is on it, so every write goes to flash. */
+	data_rw = mount("/dev/mtdblock4", "/data", "jffs2", 0, NULL) == 0;
+	if (data_rw)
+		move_data_into_upper();
+	else
+		mount_required("/dev/mtdblock4", "/data", "jffs2", MS_RDONLY, NULL);
 	load_modules();
 	name_bt_uart();
 	mount_required("tmpfs", "/ram", "tmpfs", 0, "mode=0700,size=12m");
-	require(mkdir("/ram/upper", 0755), "mkdir overlay upper");
-	require(mkdir("/ram/work", 0700), "mkdir overlay work");
-	mount_required("overlay", "/newroot", "overlay", 0,
-		       "lowerdir=/data:/root,upperdir=/ram/upper,workdir=/ram/work,index=off");
-	log_message("mounted stock squashfs and JFFS2 read-only with a tmpfs upper");
+	if (data_rw && mount("overlay", "/newroot", "overlay", 0,
+			     "lowerdir=/root,upperdir=/data/upper,workdir=/data/work,index=off") == 0) {
+		log_message("mounted stock squashfs with the data partition (mtd4) as the writable upper layer");
+	} else {
+		/* Last resort so the hub still boots (Wi-Fi, SSH): the data partition read-only
+		 * with a RAM upper. Nothing written survives a reboot in this mode. */
+		log_message("data partition not writable: read-only data with a RAM upper (writes do not persist)");
+		require(mkdir("/ram/upper", 0755), "mkdir overlay upper");
+		require(mkdir("/ram/work", 0700), "mkdir overlay work");
+		mount_required("overlay", "/newroot", "overlay", 0,
+			       !access("/data/upper", F_OK) ?
+			       "lowerdir=/data/upper:/root,upperdir=/ram/upper,workdir=/ram/work,index=off" :
+			       "lowerdir=/data:/root,upperdir=/ram/upper,workdir=/ram/work,index=off");
+	}
 
 	prepare_wifi();
 	/* rcS.local invokes this absolute path. Keep its arguments and the
 	 * stock config file; serve a supplicant that speaks nl80211 from RAM.
 	 */
-	if (copy_executable(MODDIR "/wpa_supplicant", "/ram/wpa_supplicant") ||
+	snprintf(supplicant, sizeof(supplicant), "%s/wpa_supplicant", moddir);
+	if (copy_executable(supplicant, "/ram/wpa_supplicant") ||
 	    mount("/ram/wpa_supplicant", "/newroot/usr/sbin/wpa_supplicant", NULL, MS_BIND, NULL))
 		log_message("no nl80211 supplicant on /data: Wi-Fi will not associate");
 	mount_required("/dev", "/newroot/dev", NULL, MS_MOVE, NULL);

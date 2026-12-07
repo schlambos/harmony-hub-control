@@ -5,12 +5,19 @@
 Kernel `62b5f331` in flash (unchanged by this run). Everything below that touched the hub was
 RAM-only: the 6.18 data layer keeps no write (next point).
 
-- **Data layer.** `/` is overlayfs, `lowerdir=/data:/root`, `upperdir=/ram/upper` (tmpfs, 12 MiB);
-  `mtd4` is mounted read-only. `install_webui.py` installs without complaint, but into RAM: its
-  flash probe measures the 12 MiB tmpfs as "flash" (`flash_total_bytes=12582912`), and its
-  default reboot (to load the engine plugins and the cloud blocker) would erase the install. Run
-  with `--no-apply-cloud-restart`, the engine keeps the old plugins (`/api/config-ready`:
-  `resource-sync` for good) until luaworks is restarted by hand. Nothing survives a power cycle.
+- **Data layer: now read-write (`initramfs/init.c`).** It was read-only: `mtd4` mounted read-only
+  under a 12 MiB tmpfs upper, so every write (a Melodious install included) was lost at reboot.
+  Now `mtd4` is mounted read-write and is the overlay's upper layer, as Harmony-NG's 6.18 `/init`
+  does: at the first such boot its top level moves into `upper/` (a rename per entry, no copy;
+  any entry left at the top by a cut-short boot moves next time), `work/` sits beside it, and
+  `lowerdir` is the stock squashfs. JFFS2 xattrs are back on (overlayfs keeps its marks in
+  them). Modules load from `upper/data/kernel6/<release>/`. If the read-write mount fails, `/init`
+  falls back to the read-only stack so the hub still boots. Tested in QEMU from Hub 2's backup
+  (`qemu_test.sh rw`): two boots, a write in boot 1 is there in boot 2, only `mtd4` changes.
+  Hub 2 image `42f807e6…`: the flashed config plus JFFS2 xattrs, all 809 exports of the flashed
+  kernel kept, so the modules on `mtd4` load unchanged.
+  Note: a stock 2.6.31 kernel (serial restore) unions `mtd4`'s top level, which is now `upper/`
+  and `work/`: it would see none of the data until the entries are moved back.
 - **IR learning does not work on 6.18 (not fixed; parked by the owner).** Stock
   `drivers/harmony_i2s.c` refused hal's 192-byte reads (`hornet_i2s_read: Invalid argument`), so
   `ir.cap` returned at once with no data. With the read fixed (below), `ir.loopback` passed 3 of 3
