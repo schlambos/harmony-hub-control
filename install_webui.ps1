@@ -33,9 +33,8 @@
   default upgrade, which preserves existing configuration unless a candidate
   explicitly replaces it.
 .PARAMETER RemoveRootToolLeftovers
-  Delete harmony-hub-root's leftover /data/codexssh_*_stage folders, and its
-  spare /data/rootssh/bin/dropbearmulti once SSH runs the installed Dropbear,
-  before installing.
+  Accepted for compatibility; no longer needed. Dead legacy data is removed
+  automatically before the capacity check.
 .PARAMETER SkipFlashCheck
   Install even when the measured free flash looks too small; the install
   still stops with no live changes if flash fills up.
@@ -61,6 +60,12 @@
   Do not replace netservicestarter.lua (with -CleanInstall, also write the
   cloud blocker as off). This does not undo an existing install; use -TurnOff
   for that.
+.PARAMETER SshKeyOnly
+  'on' starts the hub's SSH server for key logins only (Dropbear -s -g, root
+  included), kept in /data/codex/ssh_key_only.conf across reboots and updates;
+  'off' allows password logins again. Omitted: unchanged (password logins
+  allowed on a new install). With 'on', a lost key leaves only the root tool to
+  get back in. See docs/SECURITY.md.
 .PARAMETER MultiRemote
   Let the hub keep several remotes without a screen of the same model (they
   share one button setup); 'off' restores the stock one-remote-per-model rule;
@@ -100,10 +105,13 @@ param(
     [switch]$PreflightOnly,
     # -CleanInstall: explicit clean install regenerating configuration; default without this switch is upgrade preserving existing configuration
     [switch]$CleanInstall,
-    # -RemoveRootToolLeftovers: delete harmony-hub-root's leftover staging folders (and its spare Dropbear once SSH runs ours) before installing
+    # -RemoveRootToolLeftovers: accepted for compatibility; dead legacy data is removed automatically
     [switch]$RemoveRootToolLeftovers,
     # -SkipFlashCheck: install even when the measured free flash looks too small; phase 1 still stops safely if flash fills up
     [switch]$SkipFlashCheck,
+    # -SshKeyOnly on|off: key logins only for SSH (Dropbear -s -g), kept in /data/codex/ssh_key_only.conf; off allows password logins again; omitted leaves it unchanged (docs/SECURITY.md)
+    [ValidateSet("on", "off")]
+    [string]$SshKeyOnly,
     # -MultiRemote on|off|force-off: let the hub keep several remotes without a screen of the same model (they share one button setup); off restores the stock rule; force-off does that without asking the radio first (for a radio that stopped answering); omitted leaves it unchanged (docs/MULTI_REMOTE.md)
     [ValidateSet("on", "off", "force-off")]
     [string]$MultiRemote,
@@ -193,6 +201,46 @@ $RootToolDropbearRemove = @'
 if [ -x /data/codex/bin/dropbear ] && grep /data/codex/bin/dropbear /usr/sbin/dropbear >/dev/null; then rm -f /data/rootssh/bin/dropbearmulti /data/rootssh/bin/dropbear /data/rootssh/bin/dropbearkey && echo removed; fi
 '@
 
+# What Harmony-NG can leave on a hub (#303, #299): same lists and scan as
+# HARMONY_NG_* in install_webui.py, which explains where each comes from.
+# Only a link at /usr/sbin/dropbearkey blocks this install; it is backed up,
+# then removed. The rest is reported, or stops the install with what to do.
+$HarmonyNgRemovableLinks = @("/usr/sbin/dropbearkey")
+$HarmonyNgChmodFix = "chmod +x /opt/luaworks/luaworks /usr/bin/hal /usr/bin/dbus-daemon /usr/sbin/bluetoothd /usr/bin/watchdog"
+$HarmonyNgBackupPrefix = "/data/codex-backups/harmony-ng-"
+$HarmonyNgScan = @'
+for p in /usr/sbin/dropbear /usr/sbin/dropbearkey /usr/sbin/scp /usr/sbin/dropbearmulti; do if [ -L "$p" ]; then t=$(ls -l "$p" | sed 's/.* -> //'); echo "ng_link path=$p target=$t"; fi; done; for p in /data/dropbearmulti /etc/nowatchdog /etc/profile.d/00-harmony.sh /etc/dropbear/authorized_keys; do [ -f "$p" ] && [ ! -L "$p" ] && echo "ng_file path=$p"; done; for p in /data/harmony /data/harmony-backups /data/stock_backup /data/preserved_config; do [ -d "$p" ] && [ ! -L "$p" ] && echo "ng_dir path=$p"; done; for p in /opt/luaworks/luaworks /usr/bin/hal /usr/bin/dbus-daemon /usr/sbin/bluetoothd /usr/bin/watchdog; do [ -f "$p" ] && [ ! -x "$p" ] && echo "ng_noexec path=$p"; done; [ -f /usr/sbin/dropbear ] && [ ! -L /usr/sbin/dropbear ] && grep -E '/data/dropbearmulti|/data/harmony/' /usr/sbin/dropbear >/dev/null 2>&1 && echo 'ng_wrapper path=/usr/sbin/dropbear'; [ -x /data/harmony/init.sh ] && grep /data/harmony/ /etc/init.d/rcS.local >/dev/null 2>&1 && echo 'ng_running path=/etc/init.d/rcS.local'; grep '^root::' /etc/passwd >/dev/null 2>&1 && echo 'ng_blank_password path=/etc/passwd'; :
+'@
+$script:HarmonyNgRemove = [ordered]@{}
+
+# Dead legacy data cleanup, same constants and hub commands as install_webui.py.
+$BackupKeep = 3
+$ResourceBackupRoot = "/data/codex/resource-backups"
+$RepairRemoteMapsFlag = "/data/codex/repair_remote_maps"
+$BinDir = "/data/codex/bin"
+$ManagedBinFiles = @("dropbear", "dropbearkey", "hal_multiremote", "hal_remotes", "MANIFEST.txt")
+$BinDirScan = @'
+ls -l /data/codex/bin 2>/dev/null | awk '/^-/ {print "bin_file bytes="$5" name="$NF}'; awk '$1 ~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]/ && length($1) == 32 {print "old_manifest md5="$1" name="$2}' /data/codex/bin/MANIFEST.txt 2>/dev/null; for f in /data/codex/bin/*; do [ -f "$f" ] && [ ! -L "$f" ] && md5sum "$f"; done; :
+'@
+$BackupScan = @'
+for r in /data/codex/resource-backups /data/codex-backups /data/codex/update-backups; do [ -d "$r" ] && [ ! -L "$r" ] || continue; set -- "$r"; while [ $# -gt 0 ]; do d=$1; shift; for e in "$d"/* "$d"/.[!.]*; do if [ -d "$e" ] && [ ! -L "$e" ]; then set -- "$@" "$e"; elif [ -f "$e" ]; then sz=$(ls -l "$e" | awk '{print $5}'); echo "backup_file bytes=$sz path=$e"; fi; done; done; done
+'@
+$NeverRemovePrefixes = @("/data/resources", "/pkg/moosehead", "/usr", "/opt", "/etc", "/pkg", "/cache", "/home")
+
+function Assert-Removable([string]$Path, [string]$Kind) {
+    foreach ($prefix in $NeverRemovePrefixes) {
+        if ($Path -eq $prefix -or $Path.StartsWith("$prefix/")) { throw "refusing to remove protected path '$Path'" }
+    }
+    $name = $Path.Split('/')[-1]
+    $ok = $false
+    if ($Kind -eq "root_tool_stage") { $ok = $Path -cmatch $RootToolStagePattern }
+    elseif ($Kind -eq "root_tool_dropbear") { $ok = $Path -in @("/data/rootssh/bin/dropbearmulti", "/data/rootssh/bin/dropbear", "/data/rootssh/bin/dropbearkey") }
+    elseif ($Kind -eq "stale_binary") { $ok = $Path.StartsWith("$BinDir/") }
+    elseif ($Kind -eq "old_backup") { $ok = ($Path -cmatch ('^' + [regex]::Escape($HandoffRoot) + '/webui-handoff-\d{8}-\d{6}$')) -or ($Path.StartsWith("$ResourceBackupRoot/") -and ($name -cmatch '^\d{8}_\d{6}$' -or $name -cmatch '^settings_\d{8}_\d{6}$')) }
+    elseif ($Kind -eq "install_temp") { $ok = ($Path -cmatch ('^' + [regex]::Escape($HandoffRoot) + '/\.incomplete-webui-handoff-\d{8}-\d{6}$')) -or $Path.EndsWith($NewSuffix) -or $Path.EndsWith($RestoreSuffix) }
+    if (-not $ok) { throw "refusing to remove unclassified path '$Path' as $Kind" }
+}
+
 # Phase 1 could not write a new copy; every copy was removed, nothing live changed.
 class CapacityAbort : System.Exception { CapacityAbort([string]$m) : base($m) {} }
 # Failure after persistent changes began; requires rollback.
@@ -209,6 +257,8 @@ class InstallFailure : System.Exception { InstallFailure([string]$m) : base($m) 
 $HalPath = "/usr/bin/hal"
 $HalMultiDest = "/data/codex/bin/hal_multiremote"
 $MultiRemoteConf = "/data/codex/multi_remote.conf"
+# Same as SSH_KEY_ONLY_CONF in install_webui.py: 1 starts Dropbear with -s -g.
+$SshKeyOnlyConf = "/data/codex/ssh_key_only.conf"
 $HalPatchFile = "helpers/hal_multiremote_patch.json"
 # Turning it off reboots into the stock hal, which hangs its radio on two
 # remotes of one model. So -MultiRemote off first checks the slot table on the
@@ -274,6 +324,7 @@ $UpgradeProtectedPaths = @(
     "/data/codex/cloud_blocker.conf",
     "/data/codex/multi_remote.conf",
     "/data/codex/two_screen.conf",
+    "/data/codex/ssh_key_only.conf",
     "/data/codexmqtt/config.json",
     "/data/codex/resource-backups",
     "/data/codex-backups",
@@ -283,6 +334,9 @@ $UpgradeProtectedPaths = @(
 $VerdictAllowed = "ALLOWED"
 $VerdictCapacity = "BLOCKED_CAPACITY"
 $VerdictRollbackCapacity = "BLOCKED_ROLLBACK_CAPACITY"
+
+# Appended when ssh answers "Permission denied" (see install_webui.py).
+$SshKeyHint = "hint: the hub refused this SSH key. If the hub was rooted with a different tool (harmony-hub-root, harmony-ng), its authorized_keys holds that tool's key, not this one - pass it with --key-path (PowerShell: -KeyPath)."
 $VerdictConfigUncertain = "BLOCKED_CONFIGURATION_UNCERTAINTY"
 $VerdictValidation = "BLOCKED_VALIDATION_FAILURE"
 
@@ -1040,6 +1094,24 @@ function Get-SshArgs() {
     return $args
 }
 
+# .NET Framework wraps a child's redirected stdin in a StreamWriter over
+# [Console]::InputEncoding and flushes it as the child starts, which emits
+# the encoding's preamble ahead of our bytes. On a UTF-8 console (chcp
+# 65001, the Windows Terminal default) that prepends EF BB BF to every file
+# streamed to the hub, so each staged candidate fails its MD5 check (#257).
+# Switch to the BOM-less form before starting ssh; the caller restores the
+# returned encoding (assigning InputEncoding also sets the console code
+# page, which outlives this window if left changed). Returns $null when the
+# current encoding has no preamble or the console cannot be queried.
+function Set-BomlessStdinEncoding() {
+    try {
+        $current = [Console]::InputEncoding
+        if ($current.GetPreamble().Length -eq 0) { return $null }
+        [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+        return $current
+    } catch { return $null }
+}
+
 function Invoke-RemoteRc([string]$Command, [byte[]]$InputBytes = $null, [int]$TimeoutMs = 90000) {
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = "ssh"
@@ -1051,12 +1123,19 @@ function Invoke-RemoteRc([string]$Command, [byte[]]$InputBytes = $null, [int]$Ti
     $psi.UseShellExecute = $false
     $proc = [System.Diagnostics.Process]::new()
     $proc.StartInfo = $psi
-    $proc.Start() | Out-Null
-    if ($null -ne $InputBytes) {
-        $stdin = $proc.StandardInput.BaseStream
-        $stdin.Write($InputBytes, 0, $InputBytes.Length)
+    $restoreInputEncoding = Set-BomlessStdinEncoding
+    try {
+        $proc.Start() | Out-Null
+        if ($null -ne $InputBytes) {
+            $stdin = $proc.StandardInput.BaseStream
+            $stdin.Write($InputBytes, 0, $InputBytes.Length)
+        }
+        $proc.StandardInput.Close()
+    } finally {
+        if ($null -ne $restoreInputEncoding) {
+            try { [Console]::InputEncoding = $restoreInputEncoding } catch {}
+        }
     }
-    $proc.StandardInput.Close()
     $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
     $stderrTask = $proc.StandardError.ReadToEndAsync()
     if (-not $proc.WaitForExit($TimeoutMs)) {
@@ -1071,7 +1150,9 @@ function Invoke-RemoteRc([string]$Command, [byte[]]$InputBytes = $null, [int]$Ti
 function Invoke-Remote([string]$Command, [byte[]]$InputBytes = $null, [int]$TimeoutMs = 90000) {
     $r = Invoke-RemoteRc $Command $InputBytes $TimeoutMs
     if ($r.Code -ne 0) {
-        throw "ssh failed with exit $($r.Code)`ncommand=$Command`nstdout=$($r.Out)`nstderr=$($r.Err)"
+        $message = "ssh failed with exit $($r.Code)`ncommand=$Command`nstdout=$($r.Out)`nstderr=$($r.Err)"
+        if ($r.Err -like "*Permission denied*") { $message += "`n$SshKeyHint" }
+        throw $message
     }
     return $r.Out
 }
@@ -1088,8 +1169,15 @@ function Get-RemoteBytes([string]$Path, [int]$TimeoutMs = 120000) {
     $psi.UseShellExecute = $false
     $proc = [System.Diagnostics.Process]::new()
     $proc.StartInfo = $psi
-    $proc.Start() | Out-Null
-    $proc.StandardInput.Close()
+    $restoreInputEncoding = Set-BomlessStdinEncoding
+    try {
+        $proc.Start() | Out-Null
+        $proc.StandardInput.Close()
+    } finally {
+        if ($null -ne $restoreInputEncoding) {
+            try { [Console]::InputEncoding = $restoreInputEncoding } catch {}
+        }
+    }
     $buffer = [IO.MemoryStream]::new()
     $copyTask = $proc.StandardOutput.BaseStream.CopyToAsync($buffer)
     $stderrTask = $proc.StandardError.ReadToEndAsync()
@@ -1292,6 +1380,9 @@ $MooseheadFiles = [long]0
 $DropbearCopies = @{}
 # Hard-link count of each, by path.
 $DropbearLinks = @{}
+# Dead legacy data items (@{Class; Path; Bytes; Files}) and temp probe paths.
+$LegacyItems = [System.Collections.ArrayList]::new()
+$TempProbePaths = @()
 # USB Ethernet driver modules (usb_eth_service.sh loads them from here), and
 # the module names in the hub's /proc/modules, read once when needed.
 $UsbNetModulesDir = "/data/codex/modules/usb-net/"
@@ -1602,6 +1693,12 @@ function Build-Inventory() {
         # The copy itself goes after a successful install (rcS.local at the next boot).
         Add-Candidate (New-Candidate $MultiRemoteConf "644" "config" -Text "0`n")
     }
+    # Key-only SSH: only when asked, either way.
+    if ($SshKeyOnly -eq "on") {
+        Add-Candidate (New-Candidate $SshKeyOnlyConf "644" "config" -Text "1`n")
+    } elseif ($SshKeyOnly -eq "off") {
+        Add-Candidate (New-Candidate $SshKeyOnlyConf "644" "config" -Text "0`n")
+    }
     # Two remotes with a screen: only when asked, either way.
     if ($TwoScreen -and $TwoScreenSettings.Contains($TwoScreen)) {
         $remotesHal = Get-RemotesHal $halRead
@@ -1818,11 +1915,111 @@ function Get-FileStatus([string[]]$Paths) {
     return $states
 }
 
+function Get-HarmonyNgLeftovers() {
+    # Read-only. Stops, changing nothing, when Harmony-NG still runs, has the
+    # hub's own programs switched off, or /usr/sbin/dropbear is a link.
+    $out = Invoke-Remote $HarmonyNgScan $null 60000
+    $script:HarmonyNgRemove = [ordered]@{}
+    $found = @()
+    foreach ($line in ($out -split "`n")) {
+        $m = [regex]::Match($line.Trim(), '^(ng_[a-z_]+) path=(\S+)(?: target=(.*))?$')
+        if ($m.Success) { $found += ,@($m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[3].Value.Trim()) }
+    }
+    if ($found.Count -eq 0) { return }
+    Step "Checking for Harmony-NG leftovers"
+    Info "This hub has files Harmony-NG leaves behind:"
+    $notes = @{
+        "ng_file" = "a Harmony-NG file; harmless, left as it is"
+        "ng_dir" = "a Harmony-NG folder; harmless, left as it is"
+        "ng_wrapper" = "Harmony-NG's SSH start script; this install replaces it with Melodious's (backed up first)"
+        "ng_blank_password" = "root has an empty password (Harmony-NG's root tool clears it). Dropbear refuses empty passwords; see docs/SECURITY.md"
+    }
+    $stop = @()
+    foreach ($item in $found) {
+        $kind = $item[0]; $path = $item[1]; $target = $item[2]
+        $text = "harmony_ng kind=$($kind.Substring(3)) path=$path"
+        if ($target) { $text += " target=$target" }
+        KV $text
+        if ($kind -eq "ng_link" -and ($HarmonyNgRemovableLinks -ccontains $path)) {
+            if ($target -cnotmatch '^[A-Za-z0-9._/+-]+$') {
+                $stop += "$path is a link this installer can't read. Remove it yourself (rm $path), then run this again."
+                continue
+            }
+            $script:HarmonyNgRemove[$path] = $target
+            Info "  ${path}: a link to $target. It blocks this install, so it is backed up, then removed."
+        } elseif ($kind -eq "ng_link" -and $path -ceq "/usr/sbin/dropbear") {
+            $to = if ($target) { $target } else { "another file" }
+            $stop += "/usr/sbin/dropbear is a link to $to, not a file. The hub starts SSH through it at boot, so this installer won't remove it. Run the Melodious root tool again (it writes that path as a file), then run this again."
+        } elseif ($kind -eq "ng_link") {
+            Info "  ${path}: a link to $target; harmless, left as it is"
+        } elseif ($kind -eq "ng_noexec") {
+            $stop += "$path can't run: Harmony-NG switches the hub's own programs off, and Melodious needs them. Use Harmony-NG's revert to stock, or run this on the hub: $HarmonyNgChmodFix"
+        } elseif ($kind -eq "ng_running") {
+            $stop += "Harmony-NG is still installed: /etc/init.d/rcS.local starts /data/harmony/init.sh. Use Harmony-NG's revert to stock first, then run this again."
+        } else {
+            $note = if ($notes.ContainsKey($kind)) { $notes[$kind] } else { "harmless, left as it is" }
+            Info "  ${path}: $note"
+        }
+    }
+    if ($stop.Count -gt 0) {
+        foreach ($reason in $stop) { Info "  STOP: $reason" }
+        Stop-WithValidation ("Harmony-NG leftovers need a manual step first (nothing was changed): " + ($stop -join " "))
+    }
+    if ($script:HarmonyNgRemove.Count -gt 0 -and $PreflightOnly) {
+        Info "Preflight only: nothing is removed now; a real run backs the link up and removes it first."
+    }
+}
+
+# Same command as harmony_ng_remove_command() in install_webui.py: back up
+# (ls -l record and a restore script), then remove; kept= names any left.
+function Get-HarmonyNgRemoveCommand($Links) {
+    $sorted = @($Links.Keys | Sort-Object)
+    $paths = (@($sorted | ForEach-Object { Remote-Quote $_ })) -join " "
+    $restore = @("#!/bin/sh", "# Puts back the Harmony-NG links install_webui.py removed.")
+    foreach ($p in $sorted) { $restore += ("ln -sf " + (Remote-Quote $Links[$p]) + " " + (Remote-Quote $p)) }
+    $restoreArgs = (@($restore | ForEach-Object { Remote-Quote $_ })) -join " "
+    return 'B=' + $HarmonyNgBackupPrefix + '$(date +%Y%m%d-%H%M%S); ' +
+        'mkdir -p "$B" && ls -l ' + $paths + ' > "$B/links.txt" && ' +
+        "printf '%s\n' " + $restoreArgs + ' > "$B/restore.sh" && chmod 755 "$B/restore.sh" && ' +
+        'for p in ' + $paths + '; do [ -L "$p" ] && rm -f "$p"; done; ' +
+        '[ -s "$B/links.txt" ] && echo "backup=$B"; ' +
+        'for p in ' + $paths + '; do if [ -L "$p" ] || [ -e "$p" ]; then echo "kept=$p"; fi; done; :'
+}
+
+function Remove-HarmonyNgLinks() {
+    if ($script:HarmonyNgRemove.Count -eq 0) { return }
+    Step "Backing up and removing Harmony-NG leftovers that block the install"
+    $r = Invoke-RemoteRc (Get-HarmonyNgRemoveCommand $script:HarmonyNgRemove) $null 60000
+    $lines = @(($r.Out -split "`n") | ForEach-Object { $_.Trim() })
+    $backup = @($lines | Where-Object { $_.StartsWith("backup=") } | ForEach-Object { $_.Substring(7) }) | Select-Object -First 1
+    $kept = @($lines | Where-Object { $_.StartsWith("kept=") } | ForEach-Object { $_.Substring(5) })
+    $names = (@($script:HarmonyNgRemove.Keys | Sort-Object)) -join " "
+    if ($r.Code -ne 0 -or -not $backup -or -not $backup.StartsWith($HarmonyNgBackupPrefix) -or $kept.Count -gt 0) {
+        $why = $r.Err.Trim()
+        if (-not $why) { if ($kept.Count -gt 0) { $why = "still there: " + ($kept -join ", ") } else { $why = "no backup was written" } }
+        Stop-WithValidation "couldn't back up and remove the Harmony-NG link(s) $names ($why). Remove them yourself (rm $names), then run this again."
+    }
+    foreach ($path in @($script:HarmonyNgRemove.Keys | Sort-Object)) {
+        $target = $script:HarmonyNgRemove[$path]
+        KV "harmony_ng_removed path=$path target=$target backup=$backup"
+        Info "removed $path (a link to $target); backup and restore.sh in $backup"
+    }
+}
+
 function Invoke-DestinationProbe() {
     Step "Probing destination state (BusyBox ls -l / md5sum)"
     $dests = @($Candidates | ForEach-Object { $_.Dest })
     foreach ($p in ($HandoffRequiredPaths + @($RootToolDropbear, $HalMultiDest))) { if ($dests -notcontains $p) { $dests += $p } }
-    $script:Probe = Get-FileStatus $dests
+    $script:TempProbePaths = @($dests | ForEach-Object { "$_$NewSuffix"; "$_$RestoreSuffix" })
+    $script:Probe = Get-FileStatus ($dests + $TempProbePaths)
+    if ($PreflightOnly) {
+        # A real run removes these first: plan them as the absent paths they will be.
+        foreach ($path in @($script:HarmonyNgRemove.Keys)) {
+            if ($Probe.Contains($path) -and $Probe[$path]["kind"] -eq "symlink") {
+                $script:Probe[$path] = @{ kind = "absent"; size = "0"; mode = ""; md5 = "" }
+            }
+        }
+    }
     foreach ($cand in $Candidates) {
         $kind = $Probe[$cand.Dest]["kind"]
         if ($kind -in @("symlink", "other")) {
@@ -1936,6 +2133,134 @@ function Get-RootToolLeftovers() {
     }
 }
 
+function Get-LegacyCleanup() {
+    # Positively identify every dead-data class. Read-only.
+    $LegacyItems.Clear()
+    foreach ($s in $RootToolStages) {
+        $LegacyItems.Add(@{ Class = "root_tool_stage"; Path = [string]$s.Path; Bytes = [long]$s.Bytes; Files = [long]$s.Files }) | Out-Null
+    }
+    if (Test-RootToolDropbearRemovable) {
+        $LegacyItems.Add(@{ Class = "root_tool_dropbear"; Path = $RootToolDropbear; Bytes = [long]$Probe[$RootToolDropbear]["size"]; Files = [long]1 }) | Out-Null
+    }
+    $out = Invoke-Remote $BinDirScan $null 60000
+    $binFiles = @{}
+    $oldManifest = @{}
+    $binMd5 = @{}
+    foreach ($line in ($out -split "`n")) {
+        $line = $line.Trim()
+        if ($line -cmatch '^bin_file bytes=(\d+) name=(\S+)$') { $binFiles[$Matches[2]] = [long]$Matches[1]; continue }
+        if ($line -cmatch '^old_manifest md5=([0-9a-f]{32}) name=(\S+)$') { $oldManifest[$Matches[2]] = $Matches[1]; continue }
+        if ($line -cmatch '^([0-9a-f]{32})  (/data/codex/bin/\S+)$') { $binMd5[$Matches[2].Substring($BinDir.Length + 1)] = $Matches[1] }
+    }
+    $current = @(Get-BinManifestNames)
+    $dests = @($Candidates | ForEach-Object { $_.Dest })
+    foreach ($name in ($binFiles.Keys | Sort-Object)) {
+        $path = "$BinDir/$name"
+        if ($oldManifest.Contains($name) -and $current -notcontains $name -and $ManagedBinFiles -notcontains $name -and $dests -notcontains $path -and $binMd5[$name] -eq $oldManifest[$name]) {
+            $LegacyItems.Add(@{ Class = "stale_binary"; Path = $path; Bytes = [long]$binFiles[$name]; Files = [long]1 }) | Out-Null
+        }
+    }
+    $out = Invoke-Remote $BackupScan $null 60000
+    $gens = @{}
+    foreach ($line in ($out -split "`n")) {
+        if ($line.Trim() -cnotmatch '^backup_file bytes=(\d+) path=(\S+)$') { continue }
+        $size = [long]$Matches[1]
+        $path = $Matches[2]
+        $root = @("/data/codex/resource-backups", "/data/codex-backups", "/data/codex/update-backups") | Where-Object { $path.StartsWith("$_/") } | Select-Object -First 1
+        if (-not $root) { continue }
+        $gen = "$root/" + $path.Substring($root.Length + 1).Split('/')[0]
+        if (-not $gens.Contains($gen)) { $gens[$gen] = @{ Bytes = [long]0; Files = [long]0 } }
+        $gens[$gen].Bytes += $size
+        $gens[$gen].Files += 1
+    }
+    $byKind = @{}
+    foreach ($gen in ($gens.Keys | Sort-Object)) {
+        $name = $gen.Split('/')[-1]
+        if ($gen -cmatch ('^' + [regex]::Escape($HandoffRoot) + '/\.incomplete-webui-handoff-\d{8}-\d{6}$')) {
+            $LegacyItems.Add(@{ Class = "install_temp"; Path = $gen; Bytes = [long]$gens[$gen].Bytes; Files = [long]$gens[$gen].Files }) | Out-Null
+        } elseif ($gen -cmatch ('^' + [regex]::Escape($HandoffRoot) + '/webui-handoff-\d{8}-\d{6}$')) {
+            if (-not $byKind.Contains("handoff")) { $byKind["handoff"] = @() }
+            $byKind["handoff"] += $gen
+        } elseif ($gen.StartsWith("$ResourceBackupRoot/") -and $name -cmatch '^\d{8}_\d{6}$') {
+            if (-not $byKind.Contains("resource")) { $byKind["resource"] = @() }
+            $byKind["resource"] += $gen
+        } elseif ($gen.StartsWith("$ResourceBackupRoot/") -and $name -cmatch '^settings_\d{8}_\d{6}$') {
+            if (-not $byKind.Contains("settings")) { $byKind["settings"] = @() }
+            $byKind["settings"] += $gen
+        }
+        # update-backups generations are counted only, never removed.
+    }
+    foreach ($kind in $byKind.Keys) {
+        $group = @($byKind[$kind] | Sort-Object)
+        for ($i = 0; $i -lt [Math]::Max(0, $group.Count - $BackupKeep); $i++) {
+            $gen = $group[$i]
+            $LegacyItems.Add(@{ Class = "old_backup"; Path = $gen; Bytes = [long]$gens[$gen].Bytes; Files = [long]$gens[$gen].Files }) | Out-Null
+        }
+    }
+    foreach ($path in $TempProbePaths) {
+        if ($Probe.Contains($path) -and $Probe[$path]["kind"] -eq "regular") {
+            $LegacyItems.Add(@{ Class = "install_temp"; Path = $path; Bytes = [long]$Probe[$path]["size"]; Files = [long]1 }) | Out-Null
+        }
+    }
+}
+
+function Get-LegacyCredit() {
+    $credit = [long]0
+    foreach ($item in @($LegacyItems)) {
+        if ($item.Class -eq "root_tool_dropbear") {
+            $stages = [long]0
+            foreach ($s in $RootToolStages) { $stages += [long][Math]::Floor($s.Bytes * 3 / 5) }
+            $credit += (Get-LeftoverCredit) - $stages
+        } else {
+            $credit += [long][Math]::Floor([long]$item.Bytes * 3 / 5)
+        }
+    }
+    return $credit
+}
+
+function Remove-LegacyData() {
+    # Remove every positively identified dead-data item; log each one.
+    Step "Removing dead legacy data (automatic cleanup)"
+    $removedBytes = [long]0
+    foreach ($item in @($LegacyItems)) {
+        $path = [string]$item.Path
+        $kind = [string]$item.Class
+        Assert-Removable $path $kind
+        if ($kind -eq "root_tool_dropbear") {
+            $r = Invoke-RemoteRc $RootToolDropbearRemove $null 30000
+            if ($r.Code -eq 0 -and $r.Out.Trim() -eq "removed") {
+                KV "removed_legacy class=root_tool_dropbear bytes=$($item.Bytes) files=1 path=$path"
+                KV "removed_leftover=$path"
+                $removedBytes += [long]$item.Bytes
+            } else {
+                Info "kept ${path}: SSH doesn't run the installed Dropbear yet"
+            }
+            continue
+        }
+        $cmd = "rm -f " + (Remote-Quote $path)
+        if ($kind -in @("root_tool_stage", "old_backup") -or $path -cmatch '\.incomplete-webui-handoff-') { $cmd = "rm -rf " + (Remote-Quote $path) }
+        $r = Invoke-RemoteRc $cmd $null 120000
+        if ($r.Code -ne 0) { Info "warning: could not remove ${path}: $($r.Err.Trim())"; continue }
+        KV "removed_legacy class=$kind bytes=$($item.Bytes) files=$($item.Files) path=$path"
+        if ($kind -eq "root_tool_stage") { KV "removed_leftover=$path" }
+        Info "removed $path ($kind, $(Format-KB ([long]$item.Bytes)))"
+        $removedBytes += [long]$item.Bytes
+    }
+    if ($removedBytes -gt 0) {
+        KV "legacy_cleanup_removed_bytes=$removedBytes"
+        Info "Dead legacy data removed: $(Format-KB $removedBytes) in $($LegacyItems.Count) item(s)."
+    } else {
+        Info "No dead legacy data to remove."
+    }
+    Get-RootToolLeftovers
+    Get-LegacyCleanup
+    Measure-Flash
+    if ($null -ne $FlashAvail) {
+        KV "flash_free_after_cleanup_bytes=$FlashAvail"
+        Info "Flash free after cleanup: $(Format-KB $FlashAvail)."
+    }
+}
+
 # Measures /pkg/moosehead. Read-only: nothing here or later removes it.
 function Get-ExtenderPackage() {
     $script:MooseheadBytes = $null
@@ -2046,8 +2371,7 @@ function Build-Plans() {
 
 function Get-FlashAfter() {
     # Estimated free flash once the install (and any opted-in cleanup) is done.
-    $credit = [long]0
-    if ($RemoveRootToolLeftovers) { $credit = Get-LeftoverCredit }
+    $credit = Get-LegacyCredit
     $avail = [long]0
     if ($null -ne $FlashAvail) { $avail = $FlashAvail }
     return [long][Math]::Max(0, $avail + $credit - $FlashWritten + $FlashReleased)
@@ -2094,8 +2418,7 @@ function Get-HandoffEstimate() {
 
 function Set-Verdict() {
     if ($Verdict -eq $VerdictConfigUncertain) { return }
-    $credit = [long]0
-    if ($RemoveRootToolLeftovers) { $credit = Get-LeftoverCredit }
+    $credit = Get-LegacyCredit
     if ($RamFreeBytes -lt $RamRequiredBytes) {
         $script:Verdict = $VerdictRollbackCapacity
         $VerdictReasons.Add("free RAM $RamFreeBytes < rollback copies + margin $RamRequiredBytes") | Out-Null
@@ -2103,7 +2426,7 @@ function Set-Verdict() {
         $script:Verdict = $VerdictCapacity
         $script:CapacityStage = "preflight"
         $reason = "free flash $FlashAvail < estimated need $FlashRequired"
-        if ($credit -gt 0) { $reason += " (after about $credit freed from root-tool leftovers)" }
+        if ($credit -gt 0) { $reason += " (after about $credit freed by automatic legacy cleanup)" }
         $VerdictReasons.Add($reason) | Out-Null
     } else {
         $script:Verdict = $VerdictAllowed
@@ -2117,7 +2440,11 @@ function Show-PreflightReport() {
     # owned by InstallerCliUX; the KV key=value lines are the stable contract.
     Step "Preflight report"
     Info "Status so far uses private volatile staging under /var/volatile/codex-install-* only."
-    Info "No persistent hub paths have been written, pruned, handed off, installed, or restarted yet."
+    if ($PreflightOnly) {
+        Info "No persistent hub paths have been written, pruned, handed off, installed, or restarted yet."
+    } else {
+        Info "So far only dead legacy data (see removed_legacy lines) may have been removed; nothing has been handed off, installed, or restarted yet."
+    }
     if ($PreflightOnly) {
         Info "Mode: -PreflightOnly - stages, verifies, compares, and prints a terminal verdict; performs no persistent writes and no service actions."
     }
@@ -2204,20 +2531,18 @@ function Show-FlashReport() {
             Info "$($cand.Dest): harmony-hub-root's copy of the same Dropbear at $($cand.LinkSource) is reused as a hard link, so it takes no extra flash."
         }
     }
-    $leftovers = @()
-    foreach ($s in $RootToolStages) { $leftovers += ,@($s.Path, [long]$s.Bytes, [long]$s.Files) }
-    if (Test-RootToolDropbearRemovable) { $leftovers += ,@($RootToolDropbear, [long]$Probe[$RootToolDropbear]["size"], [long]1) }
-    foreach ($l in $leftovers) {
-        KV "root_tool_leftover bytes=$($l[1]) files=$($l[2]) path=$($l[0])"
-        $what = "staging files"
-        if ($l[0] -eq $RootToolDropbear) { $what = "a second copy of Dropbear that SSH no longer uses" }
-        Info "harmony-hub-root left $($l[0]) behind: $what, $(Format-KB $l[1]) in $($l[2]) file(s)."
+    foreach ($item in @($LegacyItems)) {
+        KV "legacy_cleanup class=$($item.Class) bytes=$($item.Bytes) files=$($item.Files) path=$($item.Path)"
+        if ($item.Class -in @("root_tool_stage", "root_tool_dropbear")) {
+            KV "root_tool_leftover bytes=$($item.Bytes) files=$($item.Files) path=$($item.Path)"
+        }
+        Info "Dead legacy data: $($item.Path) ($($item.Class), $(Format-KB ([long]$item.Bytes)) in $($item.Files) file(s))."
     }
-    if ($leftovers.Count -gt 0) {
-        if ($RemoveRootToolLeftovers -and -not $PreflightOnly) {
-            Info "They are removed before the install (-RemoveRootToolLeftovers)."
+    if ($LegacyItems.Count -gt 0) {
+        if ($PreflightOnly) {
+            Info "Dead legacy data is removed automatically when the install runs; preflight-only removes nothing."
         } else {
-            Info "Run the installer with -RemoveRootToolLeftovers to remove them and free that flash."
+            Info "Dead legacy data was removed automatically before the capacity check (see removed_legacy lines)."
         }
     }
     if ($null -ne $MooseheadBytes) {
@@ -2242,8 +2567,8 @@ function Show-Verdict() {
         $free = [long]0
         if ($null -ne $FlashAvail) { $free = $FlashAvail }
         Info "BLOCKED_CAPACITY - not enough free flash: about $(Format-KB $FlashRequired) needed, $(Format-KB $free) free. Nothing was installed."
-        if (($RootToolStages.Count -gt 0 -or (Test-RootToolDropbearRemovable)) -and -not $RemoveRootToolLeftovers) {
-            Info "Removing harmony-hub-root's leftovers (-RemoveRootToolLeftovers) frees about $(Format-KB (Get-LeftoverCredit))."
+        if ($LegacyItems.Count -gt 0) {
+            Info "Automatic cleanup removed $(Format-KB (Get-LegacyCredit)) of dead legacy data and it still does not fit."
         }
         if ($null -ne $MooseheadBytes) {
             Info "The Harmony Hub Extender package at $ExtenderPackage ($(Format-KB $MooseheadBytes)) is a likely cause of the shortfall. See ""If the hub's flash is full"" in docs/INSTALL.md; don't delete it if you still use an Extender."
@@ -2348,30 +2673,8 @@ function New-HandoffBackup() {
 }
 
 function Remove-RootToolLeftovers() {
-    # Delete harmony-hub-root's staging folders and, while SSH runs ours, its
-    # spare Dropbear. Opted in with -RemoveRootToolLeftovers; not rolled back,
-    # since nothing reads them.
-    Step "Removing harmony-hub-root leftovers"
-    foreach ($s in @($RootToolStages)) {
-        $path = [string]$s.Path
-        if ($path -cnotmatch $RootToolStagePattern) { throw "refusing to remove unexpected path '$path'" }
-        $r = Invoke-RemoteRc ("rm -rf " + (Remote-Quote $path)) $null 120000
-        if ($r.Code -ne 0) { Info "warning: could not remove ${path}: $($r.Err.Trim())" } else { KV "removed_leftover=$path" }
-    }
-    if (Test-RootToolDropbearRemovable) {
-        $r = Invoke-RemoteRc $RootToolDropbearRemove $null 30000
-        if ($r.Code -eq 0 -and $r.Out.Trim() -eq "removed") {
-            KV "removed_leftover=$RootToolDropbear"
-        } else {
-            Info "kept ${RootToolDropbear}: SSH doesn't run the installed Dropbear yet"
-        }
-    }
-    Get-RootToolLeftovers
-    Measure-Flash
-    if ($null -ne $FlashAvail) {
-        KV "flash_free_after_cleanup_bytes=$FlashAvail"
-        Info "Flash free after removing them: $(Format-KB $FlashAvail)."
-    }
+    # Compatibility alias: cleanup is automatic (Remove-LegacyData).
+    Remove-LegacyData
 }
 
 function Show-FlashAfterInstall() {
@@ -2567,6 +2870,7 @@ function Invoke-PostWiring() {
         "/usr/sbin/dropbearkey /etc/init.d/rcS.local; " +
         "chmod 644 /data/codex/modules/usb-net/r8152.ko /data/codex/modules/usb-net/usbnet.ko /data/codex/modules/usb-net/asix.ko /data/codex/modules/usb-net/cdc_ether.ko /data/codex/modules/usb-net/cdc_ncm.ko /data/codex/modules/usb-net/ax88179_178a.ko /data/codex/modules/usb-net/README.md 2>/dev/null || true; " +
         "chmod 600 /data/codexmqtt/config.json 2>/dev/null || true; " +
+        ": > $RepairRemoteMapsFlag; " +
         "/bin/busybox sync 2>/dev/null || true"
     Invoke-Remote $post $null 60000 | Out-Null
 }
@@ -2618,6 +2922,11 @@ function Test-CloudBlockerChanged() {
 # hal starts once at boot (rcS), so only a reboot swaps it.
 # hal starts once at boot (rcS), so only a reboot swaps it: needed when the
 # files change, or when the running hal isn't the one asked for.
+function Test-SshKeyOnlyChanged() {
+    # Dropbear reads its flags when it starts: the hub's boot applies them.
+    return [bool](Get-ActiveCandidates | Where-Object { $_.Dest -ceq $SshKeyOnlyConf })
+}
+
 function Test-MultiRemoteChanged() {
     $files = [bool](Get-ActiveCandidates | Where-Object { @($HalMultiDest, $MultiRemoteConf) -contains $_.Dest })
     if (($MultiRemote -ne "on" -and $MultiRemote -ne "off") -or $null -eq $script:HalBound) { return $files }
@@ -3082,11 +3391,13 @@ trap {
     throw $_
 }
 
+Get-HarmonyNgLeftovers
 New-StagingTree
 Send-CandidatesToStage
 Send-FlashHelper
 Test-StagedMd5
 
+if (-not $PreflightOnly) { Remove-HarmonyNgLinks }
 Invoke-DestinationProbe
 Set-UpgradeGates
 Set-DropbearLink
@@ -3097,6 +3408,7 @@ Get-ExtenderPackage
 
 Count-BackupGenerations
 Get-HandoffEstimate
+Get-LegacyCleanup
 if ($Verdict -eq $VerdictConfigUncertain) {
     Show-PreflightReport
     Remove-StagingTree
@@ -3104,6 +3416,12 @@ if ($Verdict -eq $VerdictConfigUncertain) {
 }
 
 Build-Plans
+if (-not $PreflightOnly -and $LegacyItems.Count -gt 0) {
+    # Dead legacy data goes first, automatically; capacity is judged only
+    # on what is free afterwards.
+    Remove-LegacyData
+    Build-Plans
+}
 Set-Verdict
 Show-PreflightReport
 
@@ -3114,22 +3432,8 @@ if ($PreflightOnly) {
 
 if ($Verdict -ne $VerdictAllowed) {
     Remove-StagingTree
-    Info "normal mode aborted before any persistent mutation"
+    Info "normal mode aborted before installing (dead legacy data, if any, was already removed)"
     exit 2
-}
-
-if ($RemoveRootToolLeftovers -and ($RootToolStages.Count -gt 0 -or (Test-RootToolDropbearRemovable))) {
-    Remove-RootToolLeftovers
-    if ((Get-ActiveCandidates).Count -gt 0 -and (Get-FlashShortfall) -gt 0 -and -not $SkipFlashCheck) {
-        $script:Verdict = $VerdictCapacity
-        $script:CapacityStage = "preflight"
-        $reason = "free flash $FlashAvail < estimated need $FlashRequired after removing the leftovers"
-        $VerdictReasons.Add($reason) | Out-Null
-        KV "verdict_reason=$reason"
-        Show-Verdict
-        Remove-StagingTree
-        exit 2
-    }
 }
 
 if ((Get-ActiveCandidates).Count -eq 0) {
@@ -3218,7 +3522,8 @@ $pluginsChanged = Test-PluginsChanged
 $multiRemoteChanged = Test-MultiRemoteChanged
 $twoScreenChanged = Test-TwoScreenChanged
 $usbNetChanged = (-not $NoApplyCloudRestart) -and (Test-UsbNetModulesChanged)
-if (($cloudChanged -or $pluginsChanged -or $twoScreenChanged -or $multiRemoteChanged -or $usbNetChanged) -and -not $NoApplyCloudRestart) {
+$sshKeyOnlyChanged = Test-SshKeyOnlyChanged
+if (($sshKeyOnlyChanged -or $cloudChanged -or $pluginsChanged -or $twoScreenChanged -or $multiRemoteChanged -or $usbNetChanged) -and -not $NoApplyCloudRestart) {
     Step "Restarting the hub"
     if ($cloudChanged) {
         Info "Rebooting the hub so Logitech cloud services restart in blocked mode."
@@ -3226,6 +3531,8 @@ if (($cloudChanged -or $pluginsChanged -or $twoScreenChanged -or $multiRemoteCha
         Info "Rebooting the hub so its engine loads the updated plugins."
     } elseif ($usbNetChanged) {
         Info "Rebooting the hub so it loads the updated USB Ethernet driver."
+    } elseif ($sshKeyOnlyChanged -and -not ($twoScreenChanged -or $multiRemoteChanged)) {
+        Info "Rebooting the hub so SSH starts with the new key-only setting."
     } else {
         Info "Rebooting the hub so it starts the $(Get-WantedHal) hal."
     }
@@ -3248,6 +3555,13 @@ Info "Web UI: http://$HubHost`:8080/"
 Info "Web UI authentication: disabled"
 if (-not $SkipCloudSuppression) {
     if ($cloudChanged) { Info "Cloud blocker: enabled and applied" } else { Info "Cloud blocker: enabled (unchanged)" }
+}
+if ($SshKeyOnly) {
+    $sshState = if ($SshKeyOnly -eq "on") { "on (password logins refused, root included)" } else { "off (password logins allowed)" }
+    if (-not $sshKeyOnlyChanged) { Info "Key-only SSH: $sshState (unchanged)" }
+    elseif ($NoApplyCloudRestart) { Info "Key-only SSH: $sshState; it applies when the hub restarts" }
+    else { Info "Key-only SSH: $sshState and applied" }
+    if ($SshKeyOnly -eq "on") { Info "Keep your SSH key safe: with key-only SSH, a lost key leaves only the root tool to get back in (docs/SECURITY.md)." }
 }
 if ($MultiRemote) {
     $state = if ($MultiRemote -eq "on") { "on (remotes without a screen)" } else { "off" }

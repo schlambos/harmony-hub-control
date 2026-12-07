@@ -175,7 +175,7 @@ class CatalogImportTest {
     }
 
     @Test
-    fun `catalogRows accepts validly bundled protocols and missingProtocolsHint explains workarounds`() {
+    fun `catalogRows accepts validly bundled protocols and missingProtocolsHint names what is missing`() {
         val bundledPkg = Json.parseToJsonElement(
             """
             {
@@ -208,10 +208,9 @@ class CatalogImportTest {
         assertEquals(listOf("Unknown Proto"), result.missingProtocols)
         assertTrue(describeCatalogRows(result).contains("adds protocols: Fixture Custom 24 Bit"))
         val hint = missingProtocolsHint(result.missingProtocols)
-        assertTrue(hint.contains("Unknown Proto"))
-        assertTrue(hint.contains("original remote"))
-        assertTrue(hint.contains("IRDB"))
-        assertTrue(hint.contains("Flipper"))
+        assertTrue(hint, hint.contains("doesn't have the IR protocol Unknown Proto"))
+        assertTrue(hint, hint.contains("Download the device from the Logitech catalog again"))
+        assertFalse(hint, Regex("IRDB|Flipper|original remote").containsMatchIn(hint))
         assertEquals("", missingProtocolsHint(emptyList()))
     }
 }

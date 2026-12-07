@@ -64,7 +64,9 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/activity-run" -Method Post -Body @{
 
 `/api/activity-run` takes the form field `activityId`. Use `-1` as the
 activity ID to run `PowerOff`. An invalid ID gives `400`; an engine failure
-gives `502`. A start the hub refuses because of the activity's
+gives `502`, with the engine's code and, when pairing a device again is the
+fix, the device (see [Send failures](#send-failures)). A start the hub
+refuses because of the activity's
 [time restrictions](#activity-time-restrictions) gives `409` with
 `"ok": false, "restricted": true`, an `error` text, and the engine's own
 answer (code `568`) in `reply`.
@@ -306,8 +308,9 @@ device's commands, stored as the stock `Device.ControlPort`:
 | `2` | External mini-blaster 1 |
 | `4` | External mini-blaster 2 |
 
-Any other value, or `irOutput` on a device that is not IR (`Transport` other
-than 1), is refused. When it is absent the stored value is left unchanged.
+Any other value, or `irOutput` on a device without the IR bit (1) in its
+`Transport` bitmask, is refused. A missing `Transport` counts as IR; a Sony
+TV's 65 (IP with an IR fallback) has the bit, a Roku's 64 does not. When it is absent the stored value is left unchanged.
 
 Writer requests from every route take turns. Each connection is served
 by its own `codex_webui` child, and all of them share one request file
@@ -484,6 +487,11 @@ it unchanged (`render_androidtv_proxy()`). Every answer is HTTP 200 with JSON, a
 refusal as `{"ok":false,"error":...}`; `503` means codex_androidtv isn't running.
 See [ANDROID_TV.md](ANDROID_TV.md).
 
+Every POST takes only a JSON request (`Content-Type: application/json`) whose
+`Origin`, when the browser sends one, is the hub itself; anything else gets
+`403`, so another web page can't start a pairing, forget a TV or replace the
+devices. `/api/switch2/devices` follows the same rule.
+
 | Method | Path | Body | Answer |
 | --- | --- | --- | --- |
 | GET | `/api/androidtv/status` | | `identity` (`ready`, `preparing` or `none`) and `tvs`: each `id`, `name`, `vendor`, `model` (as the TV reports them once connected; empty before), `host`, `mac`, `connected`, `on`, `volume`, `volumeMax`, `muted`, `keysSent`, `connects`, `appLinks` (the TV takes app links, so input links can work), `inputs` (how it switches inputs: `keys`, `link`, `menu`, `none`, or `builtin` when nothing has been saved), `error` |
@@ -555,9 +563,15 @@ builds the screen from the device's commands:
   buttons share a slot. Digits are on-screen buttons too, not a number
   pad.
 - The map copies its surface and remote IDs from a Touch map the hub
-  already has; a hub with none is refused. New map and button IDs come
-  from above Logitech's floors, and a rebuild keeps the IDs of the
-  buttons it keeps.
+  already has. A hub with none, such as one set up offline where no
+  cloud sync ever wrote a Logitech 16417 map, still gets the screen when
+  hal's `rf.info` lists a paired remote with a screen (EquadID 16417, any
+  skin): the map is built from nothing with null surface and remote IDs,
+  like the activity maps the wizard makes for that remote. Without a
+  paired screen remote the request is refused (`no remote with a screen
+  is paired to this hub`), and so is one where `rf.info` doesn't answer.
+  New map and button IDs come from above Logitech's floors, and a
+  rebuild keeps the IDs of the buttons it keeps.
 - A screen Logitech made (map ID at or below 52944089) is never rebuilt
   or removed.
 
@@ -616,6 +630,137 @@ and a `holdId` you choose (8 to 40 letters and digits, new for each hold):
 
 The hub runs one hold at a time; a new `press` releases the previous one.
 An invalid device, command, status or `holdId` gives `400`.
+
+### Send failures
+
+A plain send always answers `200` with `"ok": true`, whatever happened,
+because the apps rely on it. `"sent"` says whether the command went out
+(the engine answered with code 200), and `reply` holds the engine's own
+answer:
+
+```json
+{"ok":true,"deviceId":"<device-id>","command":"VolumeUp","sent":false,
+ "engineCode":403,
+ "needsPairing":{"deviceId":"<device-id>","kind":"ip-register","reason":"ip-reauth"},
+ "reply":"{\"cmd\":\"harmony.engine?holdaction\",\"code\":403,...,\"msg\":\"Request Forbidden Reauthentication Required\"}\n"}
+```
+
+A failed hold `press` or `hold` (`502`) and a failed `/api/activity-run`
+(`502`) keep their `error` and add the same two members:
+
+- `engineCode`: the engine's code, when the engine answered. `560` means the
+  engine hasn't loaded its configuration yet; `566` means the device has no
+  such command.
+- `needsPairing`: present when pairing the device with the hub again is the
+  likely fix (for `bt-not-connected`, the device may also just be off or out
+  of range). `deviceId` is the device (for an activity start, the member device the
+  engine names, when it names one). `kind` and `reason` are one of:
+
+| `kind` | `reason` | When |
+| --- | --- | --- |
+| `ip-register` | `ip-reauth` | An IP device registered with a PIN (a Sony TV) answers `403` "Reauthentication Required": the hub was replaced, or the device refused to renew the hub's registration. |
+| `bluetooth` | `bt-not-connected` | The hub couldn't connect to a Bluetooth (`Transport` 32) device before sending, or the engine answered `506` "Bluetooth connection timeout". For one of the hub's Bluetooth keyboard targets, `kind` is `bt-keyboard`. |
+
+Older hubs send neither member and no `sent`; treat a missing `sent` as
+unknown, not as a failure.
+
+### Pairing status
+
+`GET /api/pairing` lists the devices that pair with the hub, and what the
+hub's files say about each. It reads files only and probes nothing, so a page
+can ask whenever it draws:
+
+```json
+{"ok":true,"devices":[
+  {"deviceId":"<device-id>","kind":"ip-register","state":"not-paired","name":"Sony TV"},
+  {"deviceId":"<device-id>","kind":"bluetooth","state":"needs-attention","reason":"bt-not-connected","name":"Shield"},
+  {"deviceId":"<device-id>","kind":"androidtv","state":"unknown","name":"Den TV"}]}
+```
+
+| `kind` | Which devices | `state` from files |
+| --- | --- | --- |
+| `androidtv`, `webos` | the hub's network TVs (`AutoDetectedDevice.Id` `melodious-androidtv-…`, `melodious-webos-…`) | `unknown`: ask `/api/androidtv/status` or `/api/webos/status` |
+| `bt-keyboard` | the hub's Bluetooth keyboard targets (`melodious-bt-…`) | `unknown` |
+| `ip-register` | an IP device with a registration template (`Transport` has 64 and `RegisterSection` is an object: a Sony TV) | `paired` when the engine holds a registration for it, else `not-paired` (after a hub swap, or a renewal the device refused). Only presence is reported, never the registration itself |
+| `bluetooth` | a stock Bluetooth device (`Transport` has 32) | `not-paired` without a `BTAddress`; `paired` when the engine's own record (`harmonyengine/settings` `btAddresses`, not in a backup) has the device at that address; otherwise `unknown`, since it may be another hub's |
+
+Any of them is `needs-attention`, with the `reason` from
+[Send failures](#send-failures), after a send from this web app failed with
+`needsPairing`; it goes back once the command that failed works again (a
+hold, once it has run its course). One an activity start left names no
+command, and a Bluetooth connect failure says nothing about one command (the
+device may only have been off), so for those any send to the device that
+works clears it. Dismissing the web
+app's banner doesn't. That note lives in RAM
+(`/var/volatile/codex-pairing/<deviceId>`) and doesn't see the paired remote's
+presses. Other devices (IR, Home Assistant, Switch 2) aren't listed.
+
+### Pairing
+
+The stock engine keeps the pairing for two kinds, and these routes pair them
+the way the Harmony app did, writing the engine's own files. Network TVs and
+LG TVs pair through their own routes (`/api/androidtv/pair-*`,
+`/api/webos/pair-*`); a Bluetooth keyboard target through `/api/bt-call`.
+
+| Route | Body | Answers |
+| --- | --- | --- |
+| `GET /api/pairing/find?deviceId=` | | `{"ok":true,"searched":true,"found":[{"host":"<tv-ip>","match":true}]}`: an SSDP search (2.5 s) for the device's search target, from its `AutoDetectedDevice.USN`; only answers that name that search target count (some devices answer every search); `match` is true for the address whose USN carries the device's UDN. `searched` is false when the device has no USN, so there's nothing to search for |
+| `POST /api/pairing/start` | `{"deviceId", "host"}` (`host` for `ip-register` only) | `{"ok":true,"step":"code"}` (the TV shows a code), `{"ok":true,"step":"select"}` (the hub offers itself as "Harmony Keyboard"), or `{"ok":true,"step":"done"}` when it paired at once (a TV that knows the hub already, below; a Bluetooth device that connected straight away) |
+| `POST /api/pairing/finish` | `{"deviceId", "host", "code"}` (`host` and `code` for `ip-register` only) | `{"ok":true,"step":"done"}`; for `bluetooth`, `{"ok":true,"step":"select","waiting":true}` until the device picks the hub |
+| `POST /api/pairing/cancel` | `{"deviceId"}` | `{"ok":true}`; for `bluetooth`, the hub stops being discoverable. Start's `bluetoothunpairing` made the engine forget the device, but the device keeps its bond, so cancel asks `bluetoothpairing` once more (first connecting to the DeviceList address, as before a send, when the link has dropped): when that answers 200, the engine saves the address again and cancel answers `{"ok":true,"step":"done"}`; otherwise the device stays unpaired until it is paired again |
+
+All three POSTs take a same-origin JSON request only. Errors are
+`{"ok":false,"error"}` with 400 (a bad body), 404 (no such device), 409 (a
+kind these routes don't pair, a template the hub won't send or that is too
+long, a wrong code, or a TV that knows the hub already but there's no code to
+keep), 502 (the TV or the engine didn't answer as it should; a Bluetooth
+failure adds the engine's `engineCode`) or 500. Each call stands alone: no
+process lives between start and finish, so finish takes `host` again and
+checks it again.
+
+**`ip-register` (a Sony TV).** The hub sends the device's own
+`RegisterSection` request, filling `{IP}` with `host`, `{clientId}` with the
+hub's Wi-Fi MAC and `{clientName}` with `Logitech Harmony`, as the engine
+does: the TV binds the registration to that client id, and the engine renews
+with it. Without a code the TV answers 401 and shows one; with
+`Authorization: Basic base64(":" + code)` it answers 200 and
+`Set-Cookie: auth=…`. The hub then stores the cookie and the code in the
+engine's `/data/luaworks/harmonyengine/cookies` (keeping every other
+device's entry; the engine renews the cookie with the code) and asks for a
+full engine reload, so `finish` answers `"reloading":true`: the paired remote
+resyncs, as after any full reload. A wrong code is 409 with
+`"wrongCode":true`; a Sony shows a new code after one, so start again. A TV
+that knows this hub already answers the first request with 200 and a cookie,
+and shows no code: the hub keeps the code the engine already holds for the
+device and answers `done`, or, with none, answers 409 with
+`"alreadyRegistered":true` (remove "Logitech Harmony" from the TV's remote
+devices, then start again). Only a cookie named `auth`, first in its
+`Set-Cookie` header and made of cookie characters, is taken.
+- `host` must be a private (RFC 1918) dotted-quad address, and the template's
+  `Url` must begin `http://{IP}` (an optional `:port`, then the path): the
+  request goes to the address the person chose and nowhere else.
+- No answer carries the cookie, the code or the `Authorization` header, and
+  nothing logs them: the code is a long-lived credential. The cookies file
+  isn't in exports or bundles, which is why a restored or replaced hub has to
+  pair again.
+- A 403 from the TV says its IP control (or its authentication) is off.
+- The engine's own `harmony.engine?startippair`/`finishippair` aren't used:
+  `finishippair` never finished (607; the TV answered 401).
+
+**`bluetooth` (a stock Bluetooth device, such as a Shield).** `start` asks
+the engine for `harmony.engine?bluetoothunpairing`, which clears the old
+target, then `bluetoothpairing`: the hub advertises "Harmony Keyboard" and the
+engine answers 401, meaning waiting. The person picks it on the device; then
+`finish` asks `bluetoothpairing` again, which answers 200 with the address
+once the device has paired, and the engine saves it. The hub also writes that
+address to the device's `BTAddress` in DeviceList, which the Bluetooth
+pre-connect uses (and reloads DeviceList, as other device edits do), and
+stops being discoverable; a failed finish stops it too, and so does a time
+limit of 3 minutes after `start` (for a tab that closed without cancelling;
+the web app also cancels as the page goes away). `finish` doesn't run by
+itself (each call makes the engine advertise again), so the web app asks once
+the person says they picked the hub. A paired device's `needs-attention` note
+goes on `done`, for either kind.
 
 Send a cancellable batch (`render_ir_batch_send_json()`):
 
@@ -696,12 +841,22 @@ POST /api/catalog-import
 Content-Type: application/json
 ```
 
-The body carries `deviceId` and a `commands` list of rows with `name` and
-either `keycode` or `raw`. Each KeyCode is stored with the protocol named
-in its `G:<name>:` prefix, looked up in the hub's ProtocolList; a KeyCode
-for a protocol the hub lacks is refused. A row whose name already exists on
-the device is skipped. The response `message` counts submitted, imported,
-skipped-existing and rejected rows. An empty body, an invalid device, a
+The body carries `deviceId`, a `commands` list of rows with `name` and
+either `keycode` or `raw`, and optionally `protocols`: `IrProtocol`
+records bundled with the set. Bundled records are validated and appended
+to the hub's ProtocolList before the rows are stored (append-only: an
+existing `Id-` is never replaced; ProtocolList is backed up first). The
+hub's six built-in protocols (Toshiba 32 Bit, Sony 15 Bit, Sony 20 Bit,
+Saitek 11 Bit, MemorexO1 32 Bit, Samsung 16 and 20 Bit) are written to
+ProtocolList automatically when a row names one, so imports also work on
+a blank hub. Each KeyCode is stored with the protocol named in its
+`G:<name>:` prefix, looked up in the hub's ProtocolList; a KeyCode for a
+protocol the hub still lacks is refused, and the `message` names that
+protocol and suggests learning or an IRDB/Flipper import. A row whose name
+already exists on the device is skipped. The response `message` counts
+submitted, imported, skipped-existing and rejected rows. Apps read
+`catalogProtocols` from `/api/version` to know which protocols a hub adds by
+itself before they preview. An empty body, an invalid device, a
 missing commands list or an empty list gives `400`; an oversized body
 gives `413`.
 
@@ -811,6 +966,57 @@ which can leave Android bonded but unable to accept keys. The persistent
 zero-valued report through the local HCI control channel. It also reloads
 saved link keys at startup, so this compatibility path survives a Hub
 reboot without cloud access.
+
+That reply can still lose the race, because HAL answers first on its own
+L2CAP socket. Some hosts then time the request out and retry forever
+without creating the keyboard: an Amlogic Android 14 box (Homatics Box R
+4K Plus) did. Report `0xAC` exists only because the `btkeyboard` HID
+descriptor has a top-level collection whose sole input is Battery
+Strength. So the agent removes that collection from the HID record in the
+Hub's local SDP database (`/var/run/sdp`, BlueZ `SDP_SVC_UPDATE_REQ`), and
+the host never sees a battery to ask about. It only cuts a collection when
+the rest of the descriptor parses the same without it. Hosts cache the
+descriptor when they bond, so a host that bonded earlier must forget the
+keyboard and pair again.
+
+The same box then froze its whole Bluetooth stack: a Google service on
+it connects GATT over BR/EDR to the new keyboard, the box reads the Hub's
+ATT records from SDP, and its Bluetooth thread spins until it reboots.
+bluetoothd registers three such records at adapter init: GAP `0x1800`,
+GATT `0x1801` and the Harmony BLE setup service. The agent removes exactly
+those (ATT on L2CAP PSM `0x1F`) from SDP. LE GATT, the Harmony app's BLE
+setup and bluetoothd's ATT listener are untouched.
+
+Both edits run only for a `btkeyboard` target: a saved Bluetooth device of
+that type, `/data/codex/bthid_target` saying so, or the pairing helper in
+that mode. On a Hub without one the agent never opens `/var/run/sdp`. There
+is no timer; they run on events:
+
+- The battery strip runs at start, after HAL registers its HID record
+  again (it then sends HCI Write Class Of Device `0x0C24` and Write Current
+  IAC LAP `0x0C3A`), and on every incoming or completed connection.
+- The GATT records go once per bluetoothd start. The daemon keeps an idle
+  connection to bluetoothd's SDP socket. A new connection, made at start,
+  when that socket closes, or on HCI LE Set Advertising Data `0x2008`, is a
+  new bluetoothd, and the records are removed within a 5 s settle. A
+  daemon that started before any `btkeyboard` target existed makes that
+  connection when it first sees one.
+
+To inspect or apply them by hand:
+
+```sh
+/data/codex/bin/codex_bt_pair_agent btkeyboard 10 --sdp-hid-check
+/data/codex/bin/codex_bt_pair_agent btkeyboard 10 --sdp-hid-strip-battery
+/data/codex/bin/codex_bt_pair_agent btkeyboard 10 --sdp-att-check
+/data/codex/bin/codex_bt_pair_agent btkeyboard 10 --sdp-att-hide
+```
+
+The `check` modes change nothing. They print each record as hex, each HID
+collection with whether it would be cut, and each record an ATT search
+returns, with its service, PSM and handle range. The daemon logs to
+`/var/volatile/codex-bt-hid-control.log`: `sdp-hid active`/`idle`,
+`sdp-hid battery-report-removed …`, `sdp-att record … removed` and
+`sdp-hid bluetoothd-sdp-closed` lines.
 
 The WebGUI remote-control endpoint also recognizes DeviceList entries
 whose transport is Bluetooth HID (`Transport: 32`). When one of those
@@ -1046,6 +1252,65 @@ carries its refusal. It refuses to remove a device that an activity or
 button still uses. The saved device records `"harmony": true`. Deleting
 it, or changing its keyboard type, is refused until it is removed from
 Harmony. Renaming it renames the Harmony device.
+
+## Restore readiness
+
+Whether the hub may take a restore of a bundle or a resource list yet
+(`render_config_ready_json()`). The Backup view polls it and keeps those
+restores locked until it answers `ready: true`.
+
+```text
+GET /api/config-ready
+```
+
+```json
+{"ok": true, "ready": false, "reason": "starting", "message": "The hub is still starting up. ..."}
+```
+
+`POST /import` writes resource files straight to `/data/resources` and then
+asks the codexactivity plugin to reload them. A file written before the
+plugin's first-boot check of a never-set-up hub has no resource-index entry,
+so the check takes the hub for one that was set up, never creates the
+entries, and the engine boots without an account: every command then fails
+with `560 "Account config data is not available"`. So `POST /import` of
+`bundle`, `devices`, `functions`, `protocols`, `activities`, `maps` or
+`automation` answers `503` with `message` until the hub is ready. The
+settings targets (`mqtt`, `wifi`, `cloud`, `bluetooth`, `restrictions`) are
+accepted at any time.
+
+The form field `force=1` restores anyway. It is the way out when the hub can
+never become ready (its engine or plugin won't start): the Backup view offers
+it as "Restore without waiting", behind its usual confirmation, and the result
+then says the hub was not ready. On a hub that is still preparing its first
+start, a forced restore leaves the files without index entries; to recover,
+move the restored files out of `/data/resources`, reboot, wait for `ready` and
+restore again.
+
+The blank-hub check only runs in local mode (cloud blocker on). A bundle that
+turns the blocker on for a hub in cloud mode saves the blocker first and waits
+up to 30 s for the plugin to report local mode and `ready`, then writes the
+rest; if that takes longer it answers `503` with the blocker saved and nothing
+else written, and the restore can simply be repeated. Restoring lists one at a
+time onto a fresh hub in cloud mode has no such ordering: restore `cloud`
+first.
+
+The plugin's worker writes `/var/volatile/codex-config-ready.json` (RAM)
+about every 2 s, replacing it with a rename: `ready` once the engine listens
+for `config_new`, no stock sync owns the resources, its blank-hub check has
+run (local mode) and no reload is pending; `localMode` says whether the
+blocker is on. `reason` is one of:
+
+| `reason` | Meaning |
+|---|---|
+| `ready` | Restores are accepted. |
+| `starting` | No report yet in the first 10 minutes after boot (the plugin starts about a minute after the hub). |
+| `engine-starting` | The Harmony engine is not listening yet. |
+| `resource-sync` | A stock resource sync is running. |
+| `blank-hub-check` | The plugin has not checked a possibly never-set-up hub yet. |
+| `store-setup-failed` | The blank-hub check could not create the empty resources; it runs again at the next boot. |
+| `reload-pending` | A reload codex_webui asked for has not run yet. |
+| `plugin-not-running` | No report 10 minutes after boot: the plugin is not running, so a restore would not be loaded. |
+| `plugin-not-responding` | The report is over 150 s old (a large save holds the worker; or it stopped). |
 
 ## System status
 
@@ -1351,18 +1616,20 @@ buttons (`#activitybuttons/<EquadID>`) and keys per activity
 writes every remote's map in one save unless the owner sets that key for
 one remote only.
 
-Pairing writes nothing to `MapList`, and Logitech's setup made activity
-maps only for the remotes the account had. So a remote without a screen
-paired here has no `<EquadID>Activity<id>` map for the activities that
-already exist: its activity button starts one from the root map, and then
-every key on it, Off included, is dropped while that activity runs (issue
-#86). The Remotes page closes that gap: after a pairing window in which a
-remote joined, it saves a map for every activity each paired remote without
-a screen lacks, with the command keys another remote already has in that
-activity (an empty map when none has any, which still lets Off and the
-activity buttons reach the root map). A remote found without such maps
-later shows a notice with an "Add its keys" button that does the same.
-Existing maps are never changed, and remotes with a screen are left alone.
+Pairing writes nothing to `MapList`, Logitech's setup made activity maps
+only for the remotes the account had, and Melodious 2.1.0 and older
+omitted `16417Activity<id>` on hubs that only ever had a remote with a
+screen (issues #86, #250). When a paired remote lacks
+`<EquadID>Activity<id>`, the engine silently drops presses while that
+activity runs. `codexactivity.lua` repairs missing maps automatically
+after every install/update and at hub boot (backing up resources first,
+reloading the engine and publishing a new revision so screen remotes
+resync on their own), without touching existing maps. As a manual
+fallback, the Remotes page also repairs missing maps after a pairing
+window or via its "Add its keys" button for both screen remotes and
+remotes without a screen, copying command keys another remote already
+has in that activity (or an empty map when none has any). Existing maps
+are never changed.
 
 ### USB Ethernet (experimental)
 
@@ -1570,7 +1837,9 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/version"
 {"ok":true,"product":"melodious","version":"1.3.0","api":1,"update":{"protocol":0},
  "features":["activity-save","activity-sync","androidtv-devices","androidtv-inputs","catalog-import","device-commands",
              "device-screen","device-settings","ha-devices","ha-devices-v2",
-             "ha-state","irdb-import","remote-background","remote-pair"]}
+             "ha-state","irdb-import","remote-background","remote-pair"],
+ "catalogProtocols":{"bundled":true,"builtin":["Toshiba 32 Bit","Sony 15 Bit","Sony 20 Bit",
+             "Saitek 11 Bit","MemorexO1 32 Bit","Samsung 16 and 20 Bit"]}}
 ```
 
 - `version` is the release the hub software belongs to (`MELODIOUS_VERSION`).
@@ -1578,6 +1847,10 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/version"
 - `features` names routes an app may need, so it can say "update the hub"
   before trying one.
 - `update.protocol` is `0`: the hub installs no software over HTTP.
+- `catalogProtocols` lists the protocols `/api/catalog-import` writes to
+  ProtocolList by itself (`builtin`) and says it accepts bundled records
+  (`bundled`). A hub without it is 2.5.0 (six built-ins, bundling) or older
+  (Toshiba 32 Bit and MemorexO1 32 Bit only, no bundling).
 - Hubs older than 1.3.0 answer `404`; treat them as 1.2.x or older.
 
 Read the installed control binaries and their checksums
@@ -1629,7 +1902,7 @@ carries.
 | POST | `/mqtt` | `handle_mqtt()` | `enabled`, `haDiscovery`, `host`, `port`, `username`, `password`, `keep_password`, `baseTopic`, `discoveryPrefix`, `clientId`, `name`, `pollSeconds`, `keepAlive` | Saves the MQTT bridge configuration and requests discovery. |
 | POST | `/wifi` | `handle_wifi()` | `ssid`, `password`, `keep_password`, `hidden`, `open`, `apply` | Saves the Wi-Fi configuration; `apply=reboot` reboots. An empty SSID, or a secured network with no password, is refused in the page message. |
 | POST | `/system` | `handle_system()` | `action` plus the fields for that action | `reboot`; `cloud`/`cloud_reboot` with `cloudBlocker`; `auth` with `authEnabled`, `authUsername`, `authPassword`; `timezone` with `timezone`, `tzPosix`; `ntp` with `ntpServers` (custom NTP servers: up to 3 host names or IPv4 addresses, comma, space or newline separated; empty clears); `rediscover`. |
-| POST | `/import` | `handle_import()` | `target`, `payload` | Imports one target: `bundle`, `devices`, `functions`, `protocols`, `activities`, `maps`, `automation`, `mqtt`, `wifi`, `cloud`, `bluetooth`, `restrictions`. The payload is validated for its target before anything is written. |
+| POST | `/import` | `handle_import()` | `target`, `payload` | Imports one target: `bundle`, `devices`, `functions`, `protocols`, `activities`, `maps`, `automation`, `mqtt`, `wifi`, `cloud`, `bluetooth`, `restrictions`. The payload is validated for its target before anything is written. `bundle` and the resource lists answer `503` until `GET /api/config-ready` is ready, unless `force=1` ([Restore readiness](#restore-readiness)). |
 | POST | `/ir/send` | `handle_ir_send()` | `deviceId`, `command` | Sends one saved IR command. |
 | POST | `/ir/device` | `handle_ir_device()` | `deviceId`, `name`, `manufacturer`, `model`, `type` | Updates a device's details. |
 | POST | `/ir/new-device` | `handle_ir_new_device()` | `name`, `manufacturer`, `model`, `type` | Creates a device. |
@@ -1666,11 +1939,17 @@ carries.
 | POST | `/api/activity-sync` | `render_activity_sync_json()` |
 | GET | `/api/inventory` | `render_inventory_json()` |
 | GET | `/api/state` | `render_state_json()` |
+| GET | `/api/config-ready` | `render_config_ready_json()` |
 | GET | `/api/system-status` | `render_system_status_json()` |
 | GET, POST | `/api/device-commands` | `render_device_commands_json()` |
 | GET, POST | `/api/remotecentral-fetch` | `render_remotecentral_fetch_json()` |
 | GET, POST | `/api/capture` | `render_capture_json()` |
 | POST | `/api/ir-send` | `render_ir_send_json()` |
+| GET | `/api/pairing` | `render_pairing_json()` |
+| GET | `/api/pairing/find?deviceId=` | `render_pairing_find()` |
+| POST | `/api/pairing/start` | `render_pairing_start()` |
+| POST | `/api/pairing/finish` | `render_pairing_finish()` |
+| POST | `/api/pairing/cancel` | `render_pairing_cancel()` |
 | POST | `/api/led` | `render_led_json()` |
 | GET | `/api/remotes` | `render_remotes_json()` |
 | POST | `/api/remote-pair` | `render_remote_pair_json()` |

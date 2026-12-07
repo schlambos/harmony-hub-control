@@ -37,6 +37,7 @@ fun buildPackage(
     generatedAt: String,
     source: String = PACKAGE_SOURCE,
     protocols: JsonArray? = null,
+    protocolFetch: JsonObject? = null,
 ): JsonObject = buildJsonObject {
     put("schema_version", PACKAGE_SCHEMA)
     put("generated_at", generatedAt)
@@ -52,6 +53,9 @@ fun buildPackage(
         put("global_language_commands", redactNullable(languageCommands))
         if (protocols != null) {
             put("protocols", redact(protocols))
+        }
+        if (protocolFetch != null) {
+            put("protocol_fetch", protocolFetch)
         }
     })
 }

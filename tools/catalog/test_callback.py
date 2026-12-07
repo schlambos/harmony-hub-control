@@ -49,6 +49,32 @@ class CallbackTests(unittest.TestCase):
         for prefix in ("com.logitech.harmony://lidsoauth?", "?", ""):
             self.assertEqual(parse_callback(prefix + "code=fixture&state=expected", expected_state="expected"), "fixture")
 
+    def test_embedded_in_browser_console_text(self):
+        # Chrome/Edge with no Harmony app installed: Logitech's
+        # "Launch Application" page does nothing, and the only place the
+        # callback appears is this console message, pasted whole.
+        message = (
+            "Failed to launch 'com.logitech.harmony://lidsoauth?code=fixture&state=expected' "
+            "because the scheme does not have a registered handler."
+        )
+        self.assertEqual(parse_callback(message, expected_state="expected"), "fixture")
+        # The same address twice (message plus a repeated log line) is one callback.
+        self.assertEqual(parse_callback(message + "\n" + message, expected_state="expected"), "fixture")
+
+    def test_embedded_refusals(self):
+        # Two different callbacks in one paste: never guess which to exchange.
+        two = (
+            "com.logitech.harmony://lidsoauth?code=one&state=expected "
+            "com.logitech.harmony://lidsoauth?code=two&state=expected"
+        )
+        with self.assertRaises(CatalogError):
+            parse_callback(two, expected_state="expected")
+        # An embedded callback from another sign-in attempt is still refused.
+        with self.assertRaises(CatalogError):
+            parse_callback(
+                "Failed to launch 'com.logitech.harmony://lidsoauth?code=fixture&state=wrong'",
+                expected_state="expected")
+
     def test_refusals(self):
         for value in (
             "", "bare-nonce", "code=fixture", "state=expected", "code=&state=expected",
@@ -135,6 +161,31 @@ class ProtocolFetchTests(unittest.TestCase):
         pkg = fetch_package(client, session, "Samsung", "HW-Q990D")
         self.assertEqual(pkg["resources"]["protocols"], [])
         self.assertEqual(len(pkg["resources"]["global_language_commands"]), 2)
+
+    def test_fetch_package_notes_why_a_protocol_is_missing(self):
+        # Issue #285: the account's ProtocolList answered but lacked the
+        # protocol; the package says so instead of carrying nothing silently.
+        # Samsung 16 and 20 Bit is built into the hub, so it isn't missing.
+        client, _ = self._fake_client(protocol_payload={"Protocols": [FIXTURE_PROTOCOL_OTHER]})
+        pkg = fetch_package(client, HarmonySession("acct-1", LipTokens("tok", "id")), "Samsung", "HW-Q990D")
+        note = pkg["resources"]["protocol_fetch"]
+        self.assertEqual(note["status"], "ok")
+        self.assertEqual(note["needed"], ["Samsung 16 and 20 Bit"])
+        self.assertEqual(note["found"], [])
+        self.assertEqual(note["missing"], [])
+        self.assertEqual(note["sources"], {"Samsung 16 and 20 Bit": "built into the Melodious hub, nothing to fetch"})
+        self.assertEqual(note["operations"], ["UserAccountDirector/ProtocolList"])
+        self.assertEqual(pkg["resources"]["protocols"], [])
+
+    def test_fetch_package_notes_failed_and_not_offered_fetches(self):
+        client, _ = self._fake_client(protocol_status=500, protocol_payload={"Message": "boom"})
+        note = fetch_package(client, HarmonySession("acct-1", LipTokens("tok", "id")), "Samsung", "HW-Q990D")["resources"]["protocol_fetch"]
+        self.assertEqual(note["status"], "failed")
+        self.assertIn("HTTP 500", note["detail"])
+        client, calls = self._fake_client(include_op=False)
+        note = fetch_package(client, HarmonySession("acct-1", LipTokens("tok", "id")), "Samsung", "HW-Q990D")["resources"]["protocol_fetch"]
+        self.assertEqual(note["status"], "not-offered")
+        self.assertEqual([c for c in calls if c[0] == "GET"], [])
 
     def test_fetch_package_propagates_access_denied_on_protocol_list(self):
         client, _ = self._fake_client(protocol_status=400, protocol_payload={"Message": "Access is denied."})

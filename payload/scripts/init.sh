@@ -28,10 +28,24 @@ if [ -x /data/codex/offline_egress_guard.sh ]; then
 fi
 
 if [ -x /data/codex/bin/dropbear ]; then
-  echo '#!/bin/sh' > /usr/sbin/dropbear
-  echo 'exec /data/codex/bin/dropbear -K 300 "$@"' >> /usr/sbin/dropbear
+  # The same wrapper as payload/scripts/dropbear. Password logins stay on by
+  # default (the way back in if the SSH key is lost); /data/codex/ssh_key_only.conf
+  # set to 1 starts Dropbear with -s -g, key logins only (docs/SECURITY.md).
+  printf '%s\n' '#!/bin/sh' \
+    '# Key-only SSH (no password logins, root included) while ssh_key_only.conf says 1.' \
+    '[ "$(cat /data/codex/ssh_key_only.conf 2>/dev/null)" = "1" ] && set -- -s -g "$@"' \
+    'exec /data/codex/bin/dropbear -K 300 "$@"' > /usr/sbin/dropbear
   chmod 755 /usr/sbin/dropbear
-  if ps | grep '[d]ropbear -s -g' >/dev/null 2>&1; then
+  # A Dropbear started with the other setting (the root tool's runs with
+  # -s -g) is restarted with this one.
+  if [ "$(cat /data/codex/ssh_key_only.conf 2>/dev/null)" = "1" ]; then
+    if ps | grep '[d]ropbear' >/dev/null 2>&1 && ! ps | grep '[d]ropbear.* -s -g' >/dev/null 2>&1; then
+      killall dropbear 2>/dev/null || true
+      /usr/sbin/dropbear
+    elif ! ps | grep '[d]ropbear' >/dev/null 2>&1; then
+      /usr/sbin/dropbear
+    fi
+  elif ps | grep '[d]ropbear.* -s -g' >/dev/null 2>&1; then
     killall dropbear 2>/dev/null || true
     /usr/sbin/dropbear
   elif ! ps | grep '[d]ropbear' >/dev/null 2>&1; then

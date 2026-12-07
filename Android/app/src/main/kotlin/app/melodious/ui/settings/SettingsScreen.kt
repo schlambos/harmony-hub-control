@@ -16,13 +16,20 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import app.melodious.MelodiousUiState
 import app.melodious.MelodiousViewModel
+import app.melodious.ScreenRemotePairingHelp
 import app.melodious.ui.components.GroupDivider
 import app.melodious.ui.components.IconTile
 import app.melodious.ui.components.ListGroup
@@ -46,6 +53,7 @@ fun SettingsTab(
     onAddWidget: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
 ) {
+    var pairingHelp by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         ScreenTitle("Settings")
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
@@ -68,6 +76,29 @@ fun SettingsTab(
                     },
                     trailing = { OutlinedButton(onClick = onOpenHub) { Text("Change") } },
                     onClick = onOpenHub,
+                )
+                GroupDivider()
+                ListRow(
+                    title = "Pairing a remote",
+                    subtitle = ScreenRemotePairingHelp.SUMMARY,
+                    showChevron = true,
+                    onClick = { pairingHelp = true },
+                )
+            }
+            if (pairingHelp) {
+                AlertDialog(
+                    onDismissRequest = { pairingHelp = false },
+                    title = { Text("Pairing a remote with a screen") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ScreenRemotePairingHelp.steps.forEachIndexed { i, step ->
+                                Text("${i + 1}. $step", fontSize = MaterialTheme.typography.bodySmall.fontSize)
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { pairingHelp = false }) { Text("Close") }
+                    },
                 )
             }
 

@@ -23,6 +23,7 @@ import app.melodious.protocol.graph.ActivityGraphBuilder
 import app.melodious.protocol.hbus.HBusWebSocketClient
 import app.melodious.protocol.ir.IrProtocolTools
 import app.melodious.protocol.model.ActivityWizardDraft
+import app.melodious.protocol.model.BluetoothSetup
 import app.melodious.protocol.model.BtAdapterStatus
 import app.melodious.protocol.model.BtTextHelperStatus
 import app.melodious.protocol.model.ButtonMappingSource
@@ -66,6 +67,7 @@ import app.melodious.protocol.update.ReleaseFetch
 import app.melodious.system.AppUpdater
 import app.melodious.protocol.update.ReleaseVersion
 import app.melodious.ssh.HubSshProvisioner
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -125,6 +127,9 @@ data class CatalogTabState(
     val modelCheckKey: String = "",
 )
 
+/** The question shown before anything is written to the user's Logitech account. */
+data class CatalogAccountWriteRequest(val deviceName: String, val protocols: List<String>)
+
 data class MelodiousUiState(
     val connection: HubConnection = HubConnection.SEARCHING,
     val connectionError: String? = null,
@@ -180,11 +185,19 @@ data class MelodiousUiState(
     val logitechClientId: String = "",
     /** In-tab catalog state: null while the Import sheet is closed. */
     val catalogTab: CatalogTabState? = null,
+    /** A download waiting for the user's OK to briefly add the device to their Logitech account. */
+    val catalogAccountWrite: CatalogAccountWriteRequest? = null,
 
     // Bluetooth & admin
     val btAdapterStatus: BtAdapterStatus = BtAdapterStatus(),
     val btTextHelperStatus: BtTextHelperStatus = BtTextHelperStatus(),
     val savedBtDevices: List<SavedBtDevice> = emptyList(),
+    /** One Bluetooth setup action at a time (pair, scan, save, send). */
+    val btBusy: Boolean = false,
+    val btStatusMessage: String = "",
+    val btStatusError: Boolean = false,
+    /** Raw hub output for scan/adapter/status, like the web's readout. */
+    val btRawOutput: String = "",
     val systemStatus: SystemStatusSnapshot = SystemStatusSnapshot(),
     val sshConsoleOutput: String = "",
     val sshBusy: Boolean = false,
@@ -256,23 +269,8 @@ data class MelodiousUiState(
         val snapshot = configSnapshot ?: return emptyMap()
         return when (target) {
             null -> emptyMap()
-            is RemoteTarget.Activity -> {
-                val hard = ActivityGraphBuilder.resolveActivityButtons(snapshot, target.id)
-                // Many activities only have digits as on-screen buttons; let them drive the number pad.
-                val digits = softButtons(target.id).mapNotNull { b -> b.digit?.let { "Number$it" to b } }
-                    .filter { (key, _) -> key !in hard }
-                    .associate { (key, b) ->
-                        key to ResolvedButtonAction(
-                            buttonKey = key,
-                            buttonLabel = b.label,
-                            pressDeviceId = b.deviceId,
-                            pressDeviceName = b.deviceName,
-                            pressCommand = b.command,
-                            pressFunctionId = b.functionId,
-                        )
-                    }
-                hard + digits
-            }
+            is RemoteTarget.Activity ->
+                ActivityGraphBuilder.resolveActivityRemoteKeyMap(snapshot, target.id)
             is RemoteTarget.Device -> {
                 val device = device(target.id) ?: return emptyMap()
                 val out = LinkedHashMap<String, ResolvedButtonAction>()
@@ -323,7 +321,27 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         tokenStore = LogitechTokenStore(application),
         signInLauncher = AuthTabSignIn,
         clientIdProvider = { effectiveClientId(prefs.logitechClientId) },
+        confirmAccountWrite = { deviceName, protocols -> askCatalogAccountWrite(deviceName, protocols) },
     )
+    private var catalogAccountWriteAnswer: CompletableDeferred<Boolean>? = null
+
+    /** Show the account-write question and wait for [answerCatalogAccountWrite]. */
+    private suspend fun askCatalogAccountWrite(deviceName: String, protocols: List<String>): Boolean {
+        val answer = CompletableDeferred<Boolean>()
+        catalogAccountWriteAnswer = answer
+        _uiState.update { it.copy(catalogAccountWrite = CatalogAccountWriteRequest(deviceName, protocols)) }
+        return try {
+            answer.await()
+        } finally {
+            catalogAccountWriteAnswer = null
+            _uiState.update { it.copy(catalogAccountWrite = null) }
+        }
+    }
+
+    /** The user's answer to the account-write question; only the first answer counts. */
+    fun answerCatalogAccountWrite(allow: Boolean) {
+        catalogAccountWriteAnswer?.complete(allow)
+    }
 
     private val _uiState = MutableStateFlow(
         MelodiousUiState(
@@ -868,9 +886,12 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                 finishCatalogPreview(emptyList(), pkg, label, protocolsUnreadable = true)
                 return@launch
             }
-            runCatching { restClient.getSupportedHubProtocolNames(endpoint) }
-                .onSuccess { names -> finishCatalogPreview(names, pkg, label, protocolsUnreadable = false) }
-                .onFailure { finishCatalogPreview(emptyList(), pkg, label, protocolsUnreadable = true) }
+            // What this hub's import adds by itself: an app newer than its hub must not
+            // count protocols the hub would refuse (#289).
+            val support = restClient.getHubCatalogSupport(endpoint)
+            runCatching { restClient.getSupportedHubProtocolNames(endpoint, support.builtin) }
+                .onSuccess { names -> finishCatalogPreview(names, pkg, label, protocolsUnreadable = false, bundled = support.bundled) }
+                .onFailure { finishCatalogPreview(emptyList(), pkg, label, protocolsUnreadable = true, bundled = support.bundled) }
         }
     }
 
@@ -879,8 +900,9 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         pkg: kotlinx.serialization.json.JsonElement,
         label: String,
         protocolsUnreadable: Boolean,
+        bundled: Boolean = false,
     ) {
-        val converted = app.melodious.protocol.catalog.catalogRows(pkg, protocols)
+        val converted = app.melodious.protocol.catalog.catalogRows(pkg, protocols, bundled)
         val summary = app.melodious.protocol.catalog.describeCatalogRows(converted)
         _uiState.update { s ->
             s.copy(
@@ -1870,21 +1892,261 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     fun sendBluetoothHidKey(keyCode: String) {
         val endpoint = _uiState.value.activeEndpoint ?: return
         viewModelScope.launch {
-            runCatching { restClient.btCall(endpoint, action = "report", type = "btkeyboard", code = keyCode) }
+            runCatching { restClient.btCall(endpoint, action = "report", type = BluetoothSetup.DEFAULT_PROFILE, code = keyCode) }
                 .onFailure { showMessage("Couldn't send key — ${friendlyError(it)}", isError = true) }
         }
     }
 
     fun triggerBtPairing(profileType: String, displayName: String) {
         val endpoint = _uiState.value.activeEndpoint ?: return
+        val name = displayName.trim().ifEmpty { BluetoothSetup.DEFAULT_PAIRING_NAME }
         viewModelScope.launch {
-            runCatching { restClient.btCall(endpoint, action = "pairing_on", type = profileType, name = displayName) }
+            runCatching {
+                restClient.btCall(
+                    endpoint,
+                    action = "pairing_on",
+                    type = profileType,
+                    name = name,
+                )
+            }
                 .onSuccess { status ->
                     _uiState.update { it.copy(btAdapterStatus = status) }
                     if (status.error.isNotBlank()) showMessage(status.error, isError = true)
-                    else showMessage("Pairing is on. Pick “$displayName” in your TV's Bluetooth settings.")
+                    else showMessage("Pairing is on. Pick “$name” in your TV's Bluetooth settings.")
                 }
                 .onFailure { showMessage("Couldn't start pairing — ${friendlyError(it)}", isError = true) }
+        }
+    }
+
+    fun stopBtPairing() {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't stop pairing") {
+            val status = restClient.btCall(endpoint, action = "pairing_off")
+            _uiState.update { it.copy(btAdapterStatus = status, btStatusMessage = "Pairing mode stopped") }
+        }
+    }
+
+    fun checkBtLink() {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't check the Bluetooth link") {
+            val status = restClient.btCall(endpoint, action = "status")
+            _uiState.update {
+                it.copy(
+                    btAdapterStatus = status,
+                    btRawOutput = status.rawOutput,
+                    btStatusMessage = if (status.connected) {
+                        "Authenticated HID link to ${status.detectedAddress}"
+                    } else {
+                        "No authenticated HID link detected"
+                    },
+                )
+            }
+        }
+    }
+
+    fun btAdapterStatus() {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't read the adapter") {
+            val status = restClient.btCall(endpoint, action = "adapter_status")
+            _uiState.update {
+                it.copy(
+                    btAdapterStatus = status,
+                    btRawOutput = status.rawOutput,
+                    btStatusMessage = "Adapter status refreshed",
+                )
+            }
+        }
+    }
+
+    fun btScan(ble: Boolean, timeoutSeconds: Int) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't scan for devices") {
+            val status = restClient.btCall(
+                endpoint,
+                action = if (ble) "scan" else "classic_scan",
+                timeoutSeconds = if (ble) timeoutSeconds else null,
+            )
+            _uiState.update {
+                it.copy(
+                    btRawOutput = status.rawOutput,
+                    btStatusMessage = "${if (ble) "BLE" else "Classic"} scan complete",
+                )
+            }
+        }
+    }
+
+    fun btConnect(profileType: String, address: String, pin: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (!BluetoothSetup.isValidAddress(address)) {
+            showMessage("Enter a valid target address (AA:BB:CC:DD:EE:FF)", isError = true)
+            return
+        }
+        if (!BluetoothSetup.isValidPin(pin)) {
+            showMessage("PIN must be up to 16 digits", isError = true)
+            return
+        }
+        launchBt("Couldn't connect") {
+            val status = restClient.btCall(
+                endpoint,
+                action = "connect",
+                type = profileType,
+                bdaddr = address,
+                pin = pin,
+            )
+            _uiState.update {
+                it.copy(
+                    btAdapterStatus = status,
+                    btRawOutput = status.rawOutput,
+                    btStatusMessage = if (status.connected) {
+                        "Connected to ${BluetoothSetup.normalizeAddress(address)}"
+                    } else {
+                        "Connect accepted, but no stable authenticated link formed"
+                    },
+                )
+            }
+        }
+    }
+
+    fun btDisconnect(profileType: String, address: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (!BluetoothSetup.isValidAddressOrBlank(address)) {
+            showMessage("Fix the target address or clear it to use the connected target", isError = true)
+            return
+        }
+        launchBt("Couldn't disconnect") {
+            val status = restClient.btCall(
+                endpoint,
+                action = "disconnect",
+                type = profileType,
+                bdaddr = address,
+            )
+            _uiState.update {
+                it.copy(
+                    btAdapterStatus = status,
+                    btRawOutput = status.rawOutput,
+                    btStatusMessage = "Disconnect requested",
+                )
+            }
+        }
+    }
+
+    fun sendBtKey(profileType: String, code: String, address: String, gapMs: Int) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (code.isBlank()) {
+            showMessage("Enter a key or combo to send", isError = true)
+            return
+        }
+        launchBt("Couldn't send key") {
+            val status = restClient.btCall(
+                endpoint,
+                action = "report",
+                type = profileType,
+                bdaddr = address,
+                code = code.trim(),
+                gapMs = gapMs,
+            )
+            _uiState.update {
+                it.copy(
+                    btAdapterStatus = status,
+                    btStatusMessage = "Sent “${code.trim()}”",
+                )
+            }
+        }
+    }
+
+    fun saveBtDevice(name: String, profileType: String, address: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (!BluetoothSetup.isValidLabel(name)) {
+            showMessage("Device name is required (no quotes, backslashes or control characters)", isError = true)
+            return
+        }
+        if (!BluetoothSetup.isSupported(profileType)) {
+            showMessage("Choose a supported keyboard profile", isError = true)
+            return
+        }
+        if (!BluetoothSetup.isValidAddress(address)) {
+            showMessage("Enter a valid Bluetooth address (AA:BB:CC:DD:EE:FF)", isError = true)
+            return
+        }
+        launchBt("Couldn't save the device") {
+            val msg = restClient.saveBtDevice(endpoint, name.trim(), profileType, address)
+            _uiState.update { it.copy(btStatusMessage = msg) }
+            refreshHubDetails()
+        }
+    }
+
+    fun deleteBtDevice(deviceId: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't delete the device") {
+            val msg = restClient.deleteBtDevice(endpoint, deviceId)
+            _uiState.update { it.copy(btStatusMessage = msg) }
+            refreshHubDetails()
+        }
+    }
+
+    fun saveBtCommand(deviceId: String, name: String, script: String, delayMs: Int, oldName: String = "") {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (!BluetoothSetup.isValidLabel(name)) {
+            showMessage("Command name is required (no quotes, backslashes or control characters)", isError = true)
+            return
+        }
+        if (!BluetoothSetup.isValidScript(script)) {
+            showMessage("Script must be non-empty and under 2048 characters, without control characters", isError = true)
+            return
+        }
+        launchBt("Couldn't save the command") {
+            val msg = restClient.saveBtCommand(endpoint, deviceId, name.trim(), script, delayMs, oldName)
+            _uiState.update { it.copy(btStatusMessage = msg) }
+            refreshHubDetails()
+        }
+    }
+
+    fun deleteBtCommand(deviceId: String, command: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't delete the command") {
+            val msg = restClient.deleteBtCommand(endpoint, deviceId, command)
+            _uiState.update { it.copy(btStatusMessage = msg) }
+            refreshHubDetails()
+        }
+    }
+
+    fun sendSavedBtCommand(deviceId: String, command: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't send the command") {
+            val msg = restClient.sendSavedBtCommand(endpoint, deviceId, command)
+            _uiState.update { it.copy(btStatusMessage = msg) }
+        }
+    }
+
+    fun setBtHarmonyDevice(deviceId: String, publish: Boolean) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't update the Harmony device") {
+            restClient.setBtHarmonyDevice(endpoint, deviceId, publish)
+            _uiState.update {
+                it.copy(
+                    btStatusMessage = if (publish) "Bluetooth target published as a Harmony device" else "Removed from Harmony",
+                )
+            }
+            refreshHubDetails()
+        }
+    }
+
+    private fun launchBt(errorPrefix: String, block: suspend () -> Unit) {
+        if (_uiState.value.btBusy) return
+        _uiState.update { it.copy(btBusy = true, btStatusError = false) }
+        viewModelScope.launch {
+            try {
+                block()
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        btStatusMessage = "$errorPrefix — ${friendlyError(t)}",
+                        btStatusError = true,
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(btBusy = false) }
+            }
         }
     }
 

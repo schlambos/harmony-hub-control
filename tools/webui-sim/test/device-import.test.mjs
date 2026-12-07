@@ -66,7 +66,7 @@ const wire = JSON.parse(readFileSync(new URL("../../../desktop/test/fixtures/cat
 const pkg = { schema_version: "0.2.0", resources: { global_language_commands: wire.getGlobalLanguageCommands.GetGlobalLanguageCommandsResult } };
 const flush = async () => { for (let n = 0; n < 30; n++) await Promise.resolve(); };
 
-function setup(catalog) {
+function setup(catalog, { hubVersion = { ok: true, product: "melodious", version: "2.5.0" } } = {}) {
   const body = new Node("body");
   globalThis.document = { body, createElement: (tag) => new Node(tag), getElementById: () => null };
   globalThis.window = catalog ? { melodiousDesktop: { catalog } } : {};
@@ -76,7 +76,10 @@ function setup(catalog) {
   const requests = [];
   globalThis.fetch = async (url, opts = {}) => {
     requests.push({ url, ...opts });
-    const data = url === "/export/protocols" ? { Protocols: [{ Name: "Sony 15 Bit" }, { Name: "Sony 20 Bit" }] } : { ok: true, deviceList: { DevicesWithFeatures: [] } };
+    if (url === "/api/version" && !hubVersion) return { ok: false, status: 404, text: async () => "{}" };
+    const data = url === "/export/protocols" ? { Protocols: [{ Name: "Sony 15 Bit" }, { Name: "Sony 20 Bit" }] }
+      : url === "/api/version" ? hubVersion
+      : { ok: true, deviceList: { DevicesWithFeatures: [] } };
     return { ok: true, status: 200, text: async () => JSON.stringify(data) };
   };
   const sheet = openImportSheet({ device });
@@ -100,7 +103,7 @@ describe("Import codes catalog tab", () => {
     await file.emit("change"); await flush();
     assert.match(s.panel.textContent, /4 importable/);
     assert.match(s.panel.textContent, /missing on hub: RC6 Mode 0/);
-    assert.match(s.panel.textContent, /original remote.*IRDB.*Flipper/i);
+    assert.match(s.panel.textContent, /doesn't have the IR protocol RC6 Mode 0.*Download the device from the Logitech catalog again/);
     assert.doesNotMatch(s.panel.textContent, /missing on hub: protocol/);
     await s.button("Import 4 commands to Fixture receiver").emit("click");
     const sent = s.requests.find((r) => r.url === "/api/catalog-import");
@@ -108,6 +111,35 @@ describe("Import codes catalog tab", () => {
     assert.equal(sentBody.commands.length, 4);
     assert.equal(sentBody.protocols, undefined);
     assert.equal(s.dialog.open, false);
+  });
+
+  it("asks the hub what it can add: an older hub gets no Samsung rows and an update hint, not a rejected import (#289)", async () => {
+    const samsung = {
+      schema_version: "0.2.0",
+      resources: {
+        global_language_commands: [
+          { Name: "PowerToggle", KeyCode: "G:Samsung 16 and 20 Bit:()(0x0CF0_1x00EF1)():3", ProtocolId: 686, Raw: null },
+          { Name: "VolumeUp", KeyCode: "G:Samsung 16 and 20 Bit:()(0x0CF0_1x0EE11)():3", ProtocolId: 686, Raw: null },
+        ],
+      },
+    };
+    for (const hubVersion of [{ ok: true, version: "2.1.0" }, null]) {
+      const s = setup(undefined, { hubVersion });
+      await s.tab.emit("click");
+      const file = s.input("CatalogFile");
+      file.files = [{ name: "samsung.json", text: JSON.stringify(samsung) }];
+      await file.emit("change"); await flush();
+      assert.ok(s.requests.some((r) => r.url === "/api/version"));
+      assert.match(s.panel.textContent, /0 importable · 2 skipped · missing on hub: Samsung 16 and 20 Bit/);
+      assert.match(s.panel.textContent, /too old to add Samsung 16 and 20 Bit\. Update the hub's software/);
+      assert.equal(s.button("Nothing to import").disabled, true);
+    }
+    const current = setup(undefined, { hubVersion: { ok: true, version: "2.5.0" } });
+    await current.tab.emit("click");
+    const file = current.input("CatalogFile");
+    file.files = [{ name: "samsung.json", text: JSON.stringify(samsung) }];
+    await file.emit("change"); await flush();
+    assert.match(current.panel.textContent, /2 importable · protocols: Samsung 16 and 20 Bit/);
   });
 
   it("previews and posts bundled protocols when a package supplies one missing from the hub", async () => {

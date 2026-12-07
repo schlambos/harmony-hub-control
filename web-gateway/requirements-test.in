@@ -1,0 +1,3 @@
+# Test-only additions; requirements-test.txt pins the whole tree.
+-r requirements.in
+pytest==9.2.0

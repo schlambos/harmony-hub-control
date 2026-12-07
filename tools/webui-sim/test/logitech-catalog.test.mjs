@@ -2,7 +2,9 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   BUILTIN_HUB_PROTOCOLS,
+  LEGACY_BUILTIN_HUB_PROTOCOLS,
   catalogRows,
+  hubCatalogSupport,
   hubProtocolNames,
   supportedHubProtocolNames,
   describeCatalogRows,
@@ -138,13 +140,12 @@ describe("catalogRows", () => {
     assert.deepEqual(packageProtocols({ resources: { protocols: [VALID_BUNDLED_PROTOCOL, VALID_BUNDLED_PROTOCOL] } }), [VALID_BUNDLED_PROTOCOL]);
   });
 
-  it("explains missing protocols and gives concrete next steps", () => {
+  it("names missing protocols and how to get them from Logitech", () => {
     assert.equal(missingProtocolsHint([]), "");
-    const hint = missingProtocolsHint(["RC6 Mode 0"]);
-    assert.match(hint, /RC6 Mode 0/);
-    assert.match(hint, /original remote/i);
-    assert.match(hint, /IRDB/i);
-    assert.match(hint, /Flipper/i);
+    const hint = missingProtocolsHint(["RC6 Mode 0", "Sharp 15 Bit 2"]);
+    assert.match(hint, /IR protocol RC6 Mode 0, Sharp 15 Bit 2/);
+    assert.match(hint, /Download the device from the Logitech catalog again and the protocols come with it\.$/);
+    assert.doesNotMatch(hint, /IRDB|Flipper|original remote/i);
   });
 });
 
@@ -209,5 +210,104 @@ describe("supportedHubProtocolNames", () => {
     );
     assert.equal(supportedHubProtocolNames(null), null);
     assert.equal(supportedHubProtocolNames({}), null);
+  });
+});
+
+describe("hubCatalogSupport (#289: an app newer than its hub)", () => {
+  it("reads the hub's own catalogProtocols, else assumes by version", () => {
+    assert.deepEqual(hubCatalogSupport(null), { builtin: [...LEGACY_BUILTIN_HUB_PROTOCOLS], bundled: false });
+    assert.deepEqual(hubCatalogSupport({ version: "2.1.0" }), { builtin: ["Toshiba 32 Bit", "MemorexO1 32 Bit"], bundled: false });
+    assert.deepEqual(hubCatalogSupport({ version: "2.5.0" }), { builtin: [...BUILTIN_HUB_PROTOCOLS], bundled: true });
+    assert.deepEqual(hubCatalogSupport({ version: "10.0.1" }), { builtin: [...BUILTIN_HUB_PROTOCOLS], bundled: true });
+    assert.deepEqual(
+      hubCatalogSupport({ version: "2.6.0", catalogProtocols: { bundled: true, builtin: ["Toshiba 32 Bit", "New 12 Bit", 7] } }),
+      { builtin: ["Toshiba 32 Bit", "New 12 Bit"], bundled: true },
+    );
+  });
+
+  it("does not promise his 17 Samsung KeyCodes to a hub that can't add the protocol", () => {
+    const oldHub = hubCatalogSupport({ version: "2.1.0" });
+    const result = catalogRows(ISSUE_243_SAMSUNG_PKG, supportedHubProtocolNames({ Protocols: [] }, oldHub.builtin), { bundled: oldHub.bundled });
+    assert.equal(result.rows.length, 0);
+    assert.deepEqual(result.missingProtocols, ["Samsung 16 and 20 Bit"]);
+    assert.deepEqual(result.updateHubProtocols, ["Samsung 16 and 20 Bit"]);
+    assert.match(describeCatalogRows(result), /^0 importable · 17 skipped · missing on hub: Samsung 16 and 20 Bit$/);
+    const hint = missingProtocolsHint(result);
+    assert.match(hint, /too old to add Samsung 16 and 20 Bit\. Update the hub's software/);
+    assert.doesNotMatch(hint, /malformed|raw/i);
+
+    const newHub = hubCatalogSupport({ version: "2.5.0" });
+    const ok = catalogRows(ISSUE_243_SAMSUNG_PKG, supportedHubProtocolNames({ Protocols: [] }, newHub.builtin), { bundled: newHub.bundled });
+    assert.equal(ok.rows.length, 17);
+    assert.deepEqual(ok.updateHubProtocols, []);
+  });
+
+  it("keeps bundled protocols away from a hub that takes none", () => {
+    const pkg = {
+      schema_version: "0.2.0",
+      resources: {
+        global_language_commands: [{ Name: "Power", KeyCode: "G:Fixture Custom 24 Bit:()(0x123456)():3", ProtocolId: 777 }],
+        protocols: [VALID_BUNDLED_PROTOCOL],
+      },
+    };
+    const old = catalogRows(pkg, [...LEGACY_BUILTIN_HUB_PROTOCOLS], { bundled: false });
+    assert.equal(old.rows.length, 0);
+    assert.deepEqual(old.protocolsToAdd, []);
+    assert.deepEqual(old.updateHubProtocols, ["Fixture Custom 24 Bit"]);
+    assert.equal(catalogRows(pkg, [...LEGACY_BUILTIN_HUB_PROTOCOLS]).rows.length, 1);
+  });
+});
+
+describe("missingProtocolsHint with the exporter's protocol_fetch note (#285)", () => {
+  const arcam = (note) => catalogRows({
+    schema_version: "0.2.0",
+    resources: {
+      global_language_commands: [{ Name: "Power", KeyCode: "G:Philips RC5 13 Bit Toggle:(0x10C)()():3", ProtocolId: 41 }],
+      protocols: [],
+      ...(note ? { protocol_fetch: note } : {}),
+    },
+  }, [...BUILTIN_HUB_PROTOCOLS]);
+
+  it("names the protocol and says Logitech didn't provide it, never pointing elsewhere", () => {
+    const hint = missingProtocolsHint(arcam({
+      status: "ok",
+      detail: "4 protocol records on the account",
+      account_add: { status: "ok", detail: "3 ProtocolList read(s) with the device on the account" },
+    }));
+    assert.equal(hint, "This hub doesn't have the IR protocol Philips RC5 13 Bit Toggle, so it can't send those commands. " +
+      "Logitech didn't provide it for this device, even with the device added to your Logitech account.");
+    assert.doesNotMatch(hint, /IRDB|Flipper|[Ll]earn/);
+  });
+
+  it("names the account step when it wasn't allowed, and a missing hub plainly", () => {
+    assert.equal(
+      missingProtocolsHint(arcam({ status: "ok", detail: "", account_add: { status: "declined", detail: "" } })),
+      "This hub doesn't have the IR protocol Philips RC5 13 Bit Toggle, so it can't send those commands. " +
+        "It isn't on your Logitech account. Download the device again and allow Melodious to briefly add it to your " +
+        "Logitech account; the protocol comes with it.",
+    );
+    assert.equal(
+      missingProtocolsHint(arcam({ status: "ok", detail: "", account_add: { status: "no-hub", detail: "" } })),
+      "This hub doesn't have the IR protocol Philips RC5 13 Bit Toggle, so it can't send those commands. " +
+        "Your Logitech account has no Harmony hub or remote registered, and Logitech only adds devices to an account " +
+        "that has one, so it can't provide it. Nothing was added to your account.",
+    );
+  });
+
+  it("says why when the add or the fetch failed", () => {
+    assert.match(
+      missingProtocolsHint(arcam({ status: "ok", detail: "", account_add: { status: "failed", detail: "Logitech didn't add the device to the account: HTTP 400" } })),
+      /Logitech didn't provide it \(Logitech didn't add the device to the account: HTTP 400\)\.$/,
+    );
+    assert.match(missingProtocolsHint(arcam({ status: "failed", detail: "HTTP 500" })), /Logitech didn't provide it \(HTTP 500\)\.$/);
+  });
+
+  it("asks for a fresh download when the package predates fetching protocols with the device", () => {
+    for (const note of [null, { status: "ok", detail: "3 protocol records on the account" }]) {
+      const hint = missingProtocolsHint(arcam(note));
+      assert.match(hint, /downloaded before Melodious fetched IR protocols along with the device\. Download the device from the Logitech catalog again and the protocol comes with it\.$/);
+      assert.doesNotMatch(hint, /IRDB|Flipper|[Ll]earn/);
+    }
+    assert.equal(missingProtocolsHint(arcam(null)), missingProtocolsHint(["Philips RC5 13 Bit Toggle"]));
   });
 });

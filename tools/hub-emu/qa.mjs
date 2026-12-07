@@ -883,6 +883,100 @@ check(
   retentionResetInventory.text.slice(0, 400),
 );
 
+// Issue #285: a catalog device arrives complete. The Arcam AVR390 package the
+// exporters now write carries its "Philips RC5 13 Bit Toggle" (674) record;
+// on the seed's blank ProtocolList every command imports and 674 is appended
+// once. The same package without the record (an old download) imports
+// nothing and asks for a fresh download, never pointing elsewhere.
+{
+  const { catalogRows, hubCatalogSupport, supportedHubProtocolNames } =
+    await import("../webui-sim/public/js/logitech-catalog.js");
+  const arcam = JSON.parse(await readFile(new URL("../catalog/fixtures/arcam-avr390-rc5.json", import.meta.url), "utf8"));
+  const commands = arcam.commands.map(({ _rc5, ...c }) => c);
+  const lab = await req(API, "/api/ir-lab-target", jsonBody({}));
+  const protocolsBefore = await req(API, "/export/protocols");
+  const support = hubCatalogSupport((await req(API, "/api/version")).json);
+  const names = supportedHubProtocolNames(protocolsBefore.json, support.builtin);
+  const stale = catalogRows({ schema_version: "0.2.0", resources: { global_language_commands: commands } }, names, { bundled: support.bundled });
+  const plan = catalogRows(
+    { schema_version: "0.2.0", resources: { global_language_commands: commands, protocols: [arcam.protocol] } },
+    names,
+    { bundled: support.bundled },
+  );
+  check(
+    "Arcam AVR390 package: an old download previews 0 importable; with its RC5 record all 5",
+    lab.json?.ok === true && !(protocolsBefore.json?.Protocols ?? []).some((p) => p["Id-"] === 674) &&
+      stale.rows.length === 0 && plan.rows.length === 5 && plan.protocolsToAdd.length === 1,
+    `stale=${stale.rows.length} plan=${plan.rows.length} add=${plan.protocolsToAdd.length}`,
+  );
+  const staleImport = await req(API, "/api/catalog-import", jsonBody({ deviceId: lab.json?.deviceId, commands: plan.rows }));
+  check(
+    "the hub refuses RC5 commands without the record, names the protocol and asks for a fresh download",
+    staleImport.status === 400 &&
+      /doesn't have the IR protocol Philips RC5 13 Bit Toggle/.test(staleImport.json?.message ?? "") &&
+      /Download the device from the Logitech catalog again/.test(staleImport.json?.message ?? "") &&
+      !/IRDB|Flipper|Learn/.test(staleImport.json?.message ?? ""),
+    staleImport.text.slice(0, 300),
+  );
+  const imported = await req(API, "/api/catalog-import", jsonBody({ deviceId: lab.json?.deviceId, commands: plan.rows, protocols: plan.protocolsToAdd }));
+  const protocolsAfter = (await req(API, "/export/protocols")).json?.Protocols ?? [];
+  const stored = ((await req(API, "/export/devices")).json?.DevicesWithFeatures ?? [])
+    .find((e) => String(e.Device?.["Id-"]) === String(lab.json?.deviceId))?.Commands ?? [];
+  check(
+    "with the record, all 5 RC5 commands import and 674 is appended once to a blank ProtocolList",
+    imported.status === 200 && /Imported: 5/.test(imported.json?.message ?? "") &&
+      protocolsAfter.filter((p) => p["Id-"] === 674 && p.Name === "Philips RC5 13 Bit Toggle").length === 1 &&
+      commands.every((c) => stored.some((s) => s.Name === c.Name && s.KeyCode === c.KeyCode && s.ProtocolId === 674)),
+    imported.text.slice(0, 300),
+  );
+
+  // The real Lua writer is tested separately. Install the map it would make
+  // so the real MIPS delete handler can prove it removes only its own map.
+  const beforeDelete = (await req(API, "/api/activity-config")).json;
+  const deviceId = Number(lab.json?.deviceId);
+  const identifier = `16417Device${deviceId}`;
+  const automatic = {
+    __type: "DeviceButtonMap", ButtonMapIdentifier: identifier,
+    "ButtonMapId-": 52999999, "DeviceId-": deviceId, MelodiousAutoDeviceMap: true,
+    Buttons: [], Sequences: null,
+  };
+  const activityId = beforeDelete.activityList.Activities[0]["Id-"];
+  const other = {
+    __type: "ActivityButtonMap", ButtonMapIdentifier: `16423Activity${activityId}`,
+    "ButtonMapId-": 52999998, "ActivityId-": activityId,
+    Buttons: [{
+      __type: "HardRemoteButton", ButtonId: 1878899999, ButtonKey: "VolumeUp", ButtonState: 1,
+      FunctionGroupType: 0, ButtonAction: { __type: "ButtonCommandAction", "DeviceId-": deviceId, CommandName: stored[0].Name },
+    }], Sequences: [],
+  };
+  async function saveMaps(config, maps) {
+    return req(API, "/api/activity-save", jsonBody({
+      baseRevision: config.revision, activityList: config.activityList,
+      functionList: config.functionList, mapList: { ...config.mapList, ButtonMaps: maps },
+    }));
+  }
+  const originalMaps = beforeDelete.mapList.ButtonMaps;
+  const installed = await saveMaps(beforeDelete, [...originalMaps, automatic, other]);
+  const refused = await req(API, "/ir/delete-device", form({ deviceId }));
+  const stillThere = (await req(API, "/api/activity-config")).json;
+  check(
+    "a device referenced by an activity cannot be deleted even with an automatic device map",
+    installed.json?.saved === true && refused.status === 409 &&
+      stillThere?.mapList?.ButtonMaps.some((map) => map.ButtonMapIdentifier === identifier),
+    refused.text.slice(0, 200),
+  );
+  const unbound = await saveMaps(stillThere, [...originalMaps, automatic]);
+  const deleted = await req(API, "/ir/delete-device", form({ deviceId }));
+  const afterDelete = (await req(API, "/api/activity-config")).json;
+  check(
+    "deleting an unused IR device also deletes its automatic map and keeps the other maps",
+    unbound.json?.saved === true && deleted.status === 200 &&
+      !afterDelete?.deviceList?.DevicesWithFeatures.some((entry) => entry.Device["Id-"] === deviceId) &&
+      JSON.stringify(afterDelete?.mapList?.ButtonMaps) === JSON.stringify(originalMaps),
+    deleted.text.slice(0, 200),
+  );
+}
+
 const finalReset = await req(CTRL, "/reset", { method: "POST" });
 const expMqttFinal = await req(API, "/export/mqtt");
 const expWifiFinal = await req(API, "/export/wifi");

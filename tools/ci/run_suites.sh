@@ -52,9 +52,12 @@ hygiene|node tools/shipped_copy_hygiene.mjs
 shell-smoke|node tools/harmony_shell_smoke.mjs
 payload-inventory|node tools/payload_bin_inventory.mjs --check
 repin-absorb|python3 -m unittest tools/ci/test_repin_absorb.py
+python-floor|python3 tools/ci/check_python_floor.py
 activity-ui-model|node tools/activity_ui_model_smoke.mjs
 installer-contract|python3 tools/ci/unittest_except.py tools/installer_contract_smoke.py $INSTALLER_SKIP
 busybox-links|python3 tools/busybox_links_smoke.py
+ssh-key-only|python3 tools/ssh_key_only_smoke.py
+restore-backup|python3 tools/restore_backup_smoke.py
 release|python3 -m unittest discover -s tools/releases -p 'test_*.py'
 docker-manager|python3 -m unittest discover -s docker/tests
 ha-inventory|python3 tools/test_ha_device_inventory.py
@@ -63,7 +66,16 @@ bt-harmony-smoke|python3 tools/bt_harmony_webui_smoke.py
 hub-root-tests|PYTHONPATH=tools/hub-root python3 -m unittest discover -s tools/hub-root/tests
 hwreg-offline|PYTHONPATH=tools/hw-regression python3 -m unittest discover -s tools/hw-regression/tests
 catalog-callback|PYTHONPATH=. python3 tools/catalog/test_callback.py
+catalog-probe|python3 tools/catalog/test_probe.py
+catalog-protocol-fetch|python3 tools/catalog/test_protocol_fetch.py
 hal-remotes|python3 -m unittest discover -s tools/hal_remotes
+send-problem|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/test_send_problem tools/send-problem-test/test_send_problem.c && $LOGS/test_send_problem
+ir-capture|sh tools/ir-capture-test/run.sh
+ir-edit|sh tools/ir-edit-test/run.sh
+pairing-status|sh tools/pairing-status-test/run.sh
+pairing-engine|sh tools/pairing-engine-test/run.sh
+bt-pairing-record|sh tools/bt-pairing-record-test/run.sh
+tv-routes-origin|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/test_tv_routes_origin tools/tv-routes-origin-test/test_tv_routes_origin.c && $LOGS/test_tv_routes_origin
 usb-eth-logic|cc -Wall -Wextra -Wno-deprecated-declarations -o $LOGS/test_usbeth_logic tools/usb-eth-test/test_usbeth_logic.c && $LOGS/test_usbeth_logic
 usb-eth-service|PYTHONPATH=tools/usb-eth-test python3 -m unittest test_service.ServiceTests
 usb-eth-cable|PYTHONPATH=tools/usb-eth-test python3 -m unittest test_service.CableTests
@@ -76,11 +88,13 @@ lua-fresh-hub|luajit $LUA/codexactivity-fresh-hub-test.lua
 lua-device-screens|luajit $LUA/codexactivity-device-screens-test.lua
 lua-ha-devices|luajit $LUA/codexactivity-ha-devices-test.lua
 lua-androidtv-devices|luajit $LUA/codexactivity-androidtv-devices-test.lua
+lua-step-logging|luajit $LUA/codexactivity-step-logging-test.lua
 lua-ir-output|luajit $LUA/codexactivity-ir-output-test.lua
 lua-switch2-devices|luajit $LUA/codexactivity-switch2-devices-test.lua
 lua-webos-devices|luajit $LUA/codexactivity-webos-devices-test.lua
 lua-home-buttons|luajit $LUA/codexactivity-home-buttons-test.lua
 lua-remote-background|luajit $LUA/codexactivity-remote-background-test.lua
+lua-remote-map-repair|luajit $LUA/codexactivity-remote-map-repair-test.lua
 lua-touch-controls|luajit $LUA/codexactivity-touch-controls-test.lua
 lua-validate|luajit $LUA/codexactivity-validate-test.lua tools/webui-sim/fixtures/touch-maplist.json
 lua-guards|luajit $LUA/netservicestarter-guards-test.lua

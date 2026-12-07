@@ -83,7 +83,8 @@ data class HubDevice(
     /** `AutoDetectedDevice.Id`: `melodious-ha-…`, `melodious-androidtv-…`, `melodious-webos-…`, `melodious-switch2-…` or `melodious-bt-…` for the hub's IP devices. */
     val autoDetectedId: String = "",
 ) {
-    val isBluetoothHid: Boolean get() = transport == 32
+    /** Device.Transport is a bitmask: 1 IR, 32 Bluetooth HID, 64 IP (a Sony TV is 65, IP with an IR fallback). */
+    val isBluetoothHid: Boolean get() = transport > 0 && transport and 32 != 0
 
     /** A network Android/Google TV the hub drives itself (an IP device, but not Home Assistant's). */
     val isNetworkTv: Boolean get() = autoDetectedId.startsWith("melodious-androidtv-")
@@ -97,10 +98,18 @@ data class HubDevice(
     /** A saved Bluetooth keyboard target the hub publishes as an IP device (its keys go out over Bluetooth). */
     val isHubBluetooth: Boolean get() = autoDetectedId.startsWith("melodious-bt-")
 
-    /** Transport 64 or a Home Assistant manufacturer, as the web app decides it. */
+    /** The hub's melodious-ha- tag, or a Home Assistant manufacturer, as the web app decides it (isHaDevice). Not Transport: every IP device has 64. */
     val isHomeAssistant: Boolean
         get() = !isNetworkTv && !isWebOsTv && !isSwitch2Wake && !isHubBluetooth &&
-            (transport == 64 || manufacturer.contains("home assistant", ignoreCase = true))
+            (autoDetectedId.startsWith("melodious-ha-") || manufacturer.contains("home assistant", ignoreCase = true))
+
+    /**
+     * Any other IP device (a stock Sony TV, a Roku): the IP bit in Device.Transport, or commands
+     * the engine sends over the network (#324), as the web app's isNetwork decides it.
+     */
+    val isNetwork: Boolean
+        get() = !isNetworkTv && !isWebOsTv && !isSwitch2Wake && !isHubBluetooth && !isHomeAssistant &&
+            ((transport > 0 && transport and 64 != 0) || commands.any { it.isNetwork })
 }
 
 @Serializable
@@ -110,7 +119,12 @@ data class DeviceCommand(
     val keyCode: String = "",
     val isLearned: Boolean = false,
     val isRaw: Boolean = false,
-)
+    /** Command.TransportType, the Device.Transport bitmask; missing is IR (1). */
+    val transportType: Int = 1,
+) {
+    /** Sent over the network, not as IR. */
+    val isNetwork: Boolean get() = transportType > 0 && transportType and 64 != 0 && transportType and 1 == 0
+}
 
 /**
  * Resolved button action for a hard key or soft MenuItem in an Activity or Device view.
@@ -282,6 +296,8 @@ data class SavedBtDevice(
     val type: String = "btkeyboard",
     val bdaddr: String = "",
     val scripts: List<SavedBtScript> = emptyList(),
+    /** Published on the hub as an IP device (POST /api/bt-harmony-device). */
+    val harmony: Boolean = false,
 )
 
 @Serializable

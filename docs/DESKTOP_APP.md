@@ -1,11 +1,11 @@
 # Melodious desktop: setup and Logitech catalog lookup
 
 Melodious runs on **macOS, Windows, and Linux**: the hub's web UI in a
-desktop window, a guided hub setup, and Logitech catalog lookup (Windows and
-Linux Desktop app and Setup Wizard: **Not fully tested, needs confirmation**).
+desktop window, a guided hub setup, and Logitech catalog lookup (Linux
+Desktop app and Setup Wizard: **Not fully tested, needs confirmation**).
 Windows and macOS have desktop downloads; Linux runs from source. The built-in
-Setup Wizard is on `main`, joining Windows and macOS releases in the first
-release after `v2.1.0`. The bundled [CLI](../tools/hub-root/README.md) and
+Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
+[CLI](../tools/hub-root/README.md) and
 `install_webui.py` work on all three platforms now; Windows can also use
 `install_webui.ps1`.
 
@@ -18,19 +18,19 @@ release after `v2.1.0`. The bundled [CLI](../tools/hub-root/README.md) and
   `/api/catalog-import`. No Python helper, no terminal, no file to copy.
 - **Setup Wizard.** Takes a hub from the Harmony app's setup, or
   from new, factory reset or second-hand, to rooted and running Melodious,
-  over Wi-Fi or USB, with no commands. It's on `main` and ships in the
-  first release after `v2.1.0`. The user guide, with a screenshot of every
+  over Wi-Fi or USB, with no commands. It ships in releases from
+  `v2.5.0`. The user guide, with a screenshot of every
   screen, is **[SETUP_GUIDE.md](SETUP_GUIDE.md)**.
 
 ## Install and first run (user guide)
 
 - **Install:** choose your platform from the
   [release page](https://github.com/schlambos/harmony-hub-control/releases).
-  - **Windows 10/11 x64 (Not fully tested, needs confirmation):**
+  - **Windows 10/11 x64:**
     `Melodious-<version>-win-x64-setup.exe`, or extract
     `Melodious-<version>-win-x64.zip` and run `Melodious.exe`. The app is
     unsigned; SmartScreen may ask **More info → Run anyway**. Windows
-    downloads start in the release after `v2.1.0`.
+    downloads start in `v2.5.0`.
   - **macOS 13+ (Apple silicon or Intel):** `Melodious-<version>-arm64.dmg`
     or `Melodious-<version>-x64.dmg`; drag Melodious to Applications.
     Control-click → Open, or System Settings → Privacy & Security → Open
@@ -186,15 +186,19 @@ refused.
 | Operation table | `POST cf-svcs…/Discovery.svc/json/GetJsonOperations` `{"clientTypeId":"Redbull 1.0"}`, cached for the session; addresses moved to `lb-svcs` as the helper does |
 | Model check (anonymous) | `GET svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchDevice/manf/<m>/model/<n>/iface/IR` → found or not, and the canonical spelling |
 | Search | `DeviceManager/SearchGlobalDevices` (json2) `{manufacturer, modelNumber, deviceType:0, searchType:2, maxResults:50}` |
-| Download | `GetGlobalDevices([id])`, then `GetGlobalLanguageCommands({globalLanguageVersionId:{Value}})` |
-| Package | schema `0.2.0`, `source` names the desktop app, secrets redacted with the helper's `redact` rule |
+| Download | `GetGlobalDevices([id])`, then `GetGlobalLanguageCommands({globalLanguageVersionId:{Value}})`, then the account's `UserAccountDirector/ProtocolList` filtered to the protocols the device's KeyCodes need |
+| Package | schema `0.2.0`, `source` names the desktop app, the needed protocol records under `resources.protocols`, secrets redacted with the helper's `redact` rule |
 
 Session handling follows `ensure_session`. It tries the saved tokens first,
 then one silent refresh, and only then asks the user to sign in. A refused
 catalog call ("Access is denied") gets one refresh-and-retry, never a loop.
 
 Etiquette, as for the helper:
-- Read-only. Nothing is created or changed in the Logitech account.
+- The Logitech account is changed only when the device needs an IR protocol
+  the account lacks, and only after you click Continue: the device is added,
+  the protocol list read, and the device removed again. An account with no
+  Harmony hub or remote registered is never written to (see
+  `tools/catalog/README.md`).
 - One request at a time, one device per download, and nothing runs in the
   background or on a timer.
 - Search and download run only when the user clicks.
@@ -240,6 +244,8 @@ window.melodiousDesktop = {
 | Logitech sign-in | Logitech's own page in a separate window; it closes itself on success |
 | Import codes → Logitech catalog | Shared tab: in the app it gains the account line, search, results and Download; on the hub it keeps "Open a catalog package…" |
 
+<p align="center"><img src="screenshots/desktop/main-window-1280.png" alt="The desktop app's main window: the navigation rail, an activity's remote, and More keys with the number pad beside it" width="860"><br><sub>The main window, with More keys beside the remote</sub></p>
+
 <table>
 <tr><td align="center"><img src="screenshots/desktop/wizard/01-welcome-oob.png" alt="The Setup Wizard's Welcome screen" width="420"><br><sub>Setup Wizard: choose your hub's path</sub></td><td align="center"><img src="screenshots/desktop/wizard/11-done-ready.png" alt="The Setup Wizard's finished screen" width="420"><br><sub>Setup Wizard: hub ready</sub></td></tr>
 <tr><td align="center"><img src="screenshots/desktop/catalog-search-1280.png" alt="Searching Logitech's catalog" width="420"><br><sub>Search and download</sub></td><td align="center"><img src="screenshots/desktop/catalog-preview-1280.png" alt="The catalog preview with a skipped command" width="420"><br><sub>Preview, with skipped commands</sub></td></tr>
@@ -253,9 +259,10 @@ The catalog tab in the app, top to bottom:
    "Not found under that name".
 3. **Search Logitech catalog**, then a results list: display text, device
    type and description, one row each. Tapping a row downloads it.
-4. The existing preview: importable count, protocols, a command sample,
-   and every skipped command with its reason (for example "protocol 'X' is
-   not on this hub"). Then the existing **Import N commands to <device>**.
+4. The existing preview: importable count, protocols (including any the
+   package adds to the hub), a command sample, and every skipped command
+   with its reason (for example "protocol 'X' is not on this hub"). Then
+   the existing **Import N commands to <device>**.
 5. "Open a catalog package…" stays below, for packages made by the helper.
 
 ## Code reused

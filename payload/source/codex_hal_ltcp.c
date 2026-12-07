@@ -100,10 +100,14 @@ static int send_all(int fd, const unsigned char *buf, size_t len) {
  * hal answers rf.pairing only when its pairing window closes (up to 120 s).
  * Hang up before then and hal's pairing thread still finishes, then writes
  * its reply for a client hal has already dropped, so that one command waits
- * as long as its caller asks.  Every other command keeps the 8 s wait.
+ * as long as its caller asks.  ir.cap is the same kind of wait: the reply
+ * only arrives when a frame is captured (the web app gives it 15 s), so it
+ * also waits as long as its caller asks.  Every other command keeps the 8 s
+ * wait.
  */
 static int hal_wait_seconds(const char *cmd, int timeout) {
-    if (strcmp(cmd, "rf.pairing") == 0 && timeout > HAL_WAIT_SECONDS) {
+    if ((strcmp(cmd, "rf.pairing") == 0 || strcmp(cmd, "ir.cap") == 0) &&
+        timeout > HAL_WAIT_SECONDS) {
         return timeout;
     }
     return HAL_WAIT_SECONDS;
@@ -381,8 +385,95 @@ static int parse_hex_payload(const char *hex, unsigned char **out, size_t *outle
     return 0;
 }
 
+/* Length of the leading JSON value in a hal reply payload, starting at its
+ * first '{' (strings and escapes respected). 0 when the payload has no
+ * JSON head, so the whole payload is binary (ir.cap's timing array can
+ * arrive this way). The bytes after the JSON head are hal's binary tail:
+ * they may hold NULs, so callers must use the payload length, not strlen. */
+static size_t json_prefix_len(const unsigned char *p, size_t n) {
+    size_t i = 0, depth = 0;
+    int in_str = 0, esc = 0, started = 0;
+    while (i < n && p[i] != '{') i++;
+    for (; i < n; i++) {
+        unsigned char c = p[i];
+        if (in_str) {
+            if (esc) esc = 0;
+            else if (c == '\\') esc = 1;
+            else if (c == '"') in_str = 0;
+            continue;
+        }
+        if (c == '"') in_str = 1;
+        else if (c == '{' || c == '[') { depth++; started = 1; }
+        else if (c == '}' || c == ']') {
+            if (depth == 0) return 0;
+            if (--depth == 0 && started) return i + 1;
+        }
+    }
+    return 0;
+}
+
+/* Start offset of the JSON head (its first '{'), or n when there is none. */
+static size_t json_prefix_off(const unsigned char *p, size_t n) {
+    size_t i = 0;
+    while (i < n && p[i] != '{') i++;
+    return i;
+}
+
+static void emit_payload(const unsigned char *payload, size_t payload_len,
+                         int bin_hex, char *response, size_t response_len) {
+    if (!bin_hex) {
+        if (response && response_len) {
+            size_t copy = payload_len < response_len - 1 ? payload_len : response_len - 1;
+            memcpy(response, payload, copy);
+            response[copy] = 0;
+        } else {
+            fwrite(payload, 1, payload_len, stdout);
+            putchar('\n');
+        }
+        return;
+    }
+    {
+        size_t off = json_prefix_off(payload, payload_len);
+        size_t head = 0, bin_off, bin_len, i;
+        /* json_prefix_len counts from the first '{'; add the offset. */
+        if (off < payload_len) {
+            size_t h = json_prefix_len(payload + off, payload_len - off);
+            if (h) head = off + h;
+            else head = payload_len; /* unbalanced: keep all text, no binary */
+        }
+        bin_off = head;
+        bin_len = payload_len > bin_off ? payload_len - bin_off : 0;
+        if (response && response_len) {
+            size_t pos = 0;
+            size_t copy = head < response_len - 1 ? head : response_len - 1;
+            memcpy(response, payload, copy);
+            pos = copy;
+            if (pos + 8 < response_len) {
+                memcpy(response + pos, "\nBINHEX:", 8);
+                pos += 8;
+            }
+            for (i = 0; i < bin_len && pos + 2 < response_len; i++) {
+                static const char *hexd = "0123456789ABCDEF";
+                response[pos++] = hexd[(payload[bin_off + i] >> 4) & 15];
+                response[pos++] = hexd[payload[bin_off + i] & 15];
+            }
+            if (pos + 1 < response_len) response[pos++] = '\n';
+            response[pos < response_len ? pos : response_len - 1] = 0;
+        } else {
+            static const char *hexd = "0123456789ABCDEF";
+            fwrite(payload, 1, head, stdout);
+            fputs("\nBINHEX:", stdout);
+            for (i = 0; i < bin_len; i++) {
+                putchar(hexd[(payload[bin_off + i] >> 4) & 15]);
+                putchar(hexd[payload[bin_off + i] & 15]);
+            }
+            putchar('\n');
+        }
+    }
+}
+
 static int run_ltcp_once_unguarded(const char *cmd, const char *data, int timeout, const char *payload_hex,
-                                   char *response, size_t response_len) {
+                                   char *response, size_t response_len, int bin_hex) {
     char *json;
     unsigned char *binary = NULL;
     unsigned char *request = NULL;
@@ -481,23 +572,16 @@ static int run_ltcp_once_unguarded(const char *cmd, const char *data, int timeou
         return 2;
     }
 
-    if (response && response_len) {
-        size_t copy = payload_len < response_len - 1 ? payload_len : response_len - 1;
-        memcpy(response, payload, copy);
-        response[copy] = 0;
-    } else {
-        fwrite(payload, 1, payload_len, stdout);
-        putchar('\n');
-    }
+    emit_payload(payload, payload_len, bin_hex, response, response_len);
     free(payload);
     free(buf);
     return 0;
 }
 
 static int run_ltcp_once(const char *cmd, const char *data, int timeout, const char *payload_hex,
-                         char *response, size_t response_len) {
+                         char *response, size_t response_len, int bin_hex) {
     int guard = bthid_guard_begin(cmd);
-    int rc = run_ltcp_once_unguarded(cmd, data, timeout, payload_hex, response, response_len);
+    int rc = run_ltcp_once_unguarded(cmd, data, timeout, payload_hex, response, response_len, bin_hex);
     bthid_guard_end(guard, cmd);
     return rc;
 }
@@ -576,7 +660,7 @@ static int ensure_bthid_report_ready(const char *data, int timeout) {
     snprintf(status_data, sizeof(status_data), "{\"type\":\"%s\"}", type);
     if (status_timeout < 1 || status_timeout > 4) status_timeout = 4;
     rc = run_ltcp_once(
-        "bthid.status", status_data, status_timeout, NULL, status, sizeof(status)
+        "bthid.status", status_data, status_timeout, NULL, status, sizeof(status), 0
     );
     code = rc == 0 ? json_reply_code(status) : -1;
     if (rc == 0 && code == 200 &&
@@ -622,7 +706,7 @@ static int run_sequence_file(const char *cmd, const char *data, int timeout, con
                     rc = ensure_bthid_report_ready(data, timeout);
                     if (rc != 0) break;
                 }
-                rc = run_ltcp_once(cmd, data, timeout, part, last, last_len);
+                rc = run_ltcp_once(cmd, data, timeout, part, last, last_len, 0);
                 if (rc != 0) break;
                 if (sent) (*sent)++;
                 parts++;
@@ -644,6 +728,7 @@ int main(int argc, char **argv) {
     int timeout = argc > 3 ? atoi(argv[3]) : 5;
     const char *seq_file = NULL;
     int gap_ms = 20;
+    int bin_hex = 0;
     int first_payload = 4;
     int i, sent = 0, rc;
     char last[MAX_RESPONSE_SIZE];
@@ -654,6 +739,9 @@ int main(int argc, char **argv) {
             first_payload = i + 1;
         } else if (strncmp(argv[i], "--seq-file=", 11) == 0) {
             seq_file = argv[i] + 11;
+            first_payload = i + 1;
+        } else if (strcmp(argv[i], "--bin-hex") == 0) {
+            bin_hex = 1;
             first_payload = i + 1;
         } else {
             break;
@@ -674,7 +762,7 @@ int main(int argc, char **argv) {
                 rc = ensure_bthid_report_ready(data, timeout);
                 if (rc != 0) return rc;
             }
-            rc = run_ltcp_once(cmd, data, timeout, argv[i], last, sizeof(last));
+            rc = run_ltcp_once(cmd, data, timeout, argv[i], last, sizeof(last), bin_hex);
             if (rc != 0) return rc;
             sent++;
             if (multiple) usleep((useconds_t)gap_ms * 1000);
@@ -691,7 +779,7 @@ int main(int argc, char **argv) {
         rc = ensure_bthid_report_ready(data, timeout);
         if (rc != 0) return rc;
     }
-    rc = run_ltcp_once(cmd, data, timeout, NULL, last, sizeof(last));
+    rc = run_ltcp_once(cmd, data, timeout, NULL, last, sizeof(last), bin_hex);
     if (rc != 0) return rc;
     printf("%s\n", last[0] ? last : "no response");
     return 0;

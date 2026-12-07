@@ -5,8 +5,8 @@ receiver and players, get their buttons working, and tell activities how
 to turn them on and select an input. **Importing codes alone is not enough:**
 finish the power, input and timing settings before making an activity.
 
-This guide covers the **Desktop app on macOS, Windows, and Linux** (Windows
-and Linux Desktop app: **Not fully tested, needs confirmation**), the
+This guide covers the **Desktop app on macOS, Windows, and Linux** (Linux
+Desktop app: **Not fully tested, needs confirmation**), the
 **Web UI in a browser on any of those systems or Android**, and the
 **native Android app**. Click and tap mean the same thing here.
 
@@ -40,6 +40,8 @@ mini-blaster where the equipment can see its signal. Each IR device has an
 **IR output** setting on its settings page: all Hub outputs together, the
 Hub's built-in emitters, external blaster 1 or 2, or the remote's IR blaster. Make a backup before
 large changes: **Settings → Backup** in Web/Desktop.
+
+<p align="center"><img src="screenshots/web/device-ir-output.png" alt="An IR device's settings with the IR output choices: all hub outputs, built-in emitters, external blaster 1 or 2, or the remote's IR blaster" width="260"><br><sub>A device's IR output setting</sub></p>
 
 | What you want to control | Start here |
 | --- | --- |
@@ -149,10 +151,17 @@ See [Android catalog](ANDROID_CATALOG.md) for the sign-in and storage details.
 - **Importable** is the number this hub can accept, not the number the
   manufacturer claims the remote has. The preview shows a sample of the
   accepted names and lists skipped commands with reasons.
-- A Bluetooth-only key is not an IR signal. An unsupported IR protocol or
-  command without a usable IR code cannot be made to work by clicking
-  Import again. Use a supported network/Bluetooth path or learn a real IR
-  equivalent if the device has one.
+- A Bluetooth-only key is not an IR signal, and a command without a usable
+  IR code cannot be made to work by clicking Import again. An IR protocol
+  the hub lacks is usually no longer a blocker: a set downloaded by the
+  Desktop or Android app, or a package from the catalog helper, now brings
+  the protocol definitions it needs with it (the preview counts those
+  commands as importable and says which protocols it adds), and the hub
+  also has several common protocols built in. Only an older package that
+  carries no definition is still skipped for a missing protocol; the
+  preview names it and suggests learning the buttons from the original
+  remote, or importing the device from IRDB or a Flipper `.ir` file in
+  **Find codes** instead.
 - For dependable activities, look for `PowerOn`, `PowerOff`, and direct
   input commands such as `InputHdmi1` and `InputHdmi2`. Names vary by device.
   The preview lists only the first 24 accepted commands; verify the full
@@ -350,11 +359,17 @@ Logitech directly. On **Windows, Linux or macOS**, run the
 python tools/catalog/harmony_catalog.py Sony STR-DG720
 ```
 
-Use your Python 3 launcher (`py -3` on Windows or `python3` on Linux/macOS
+Use your Python 3.10+ launcher (`py -3` on Windows or `python3` on Linux/macOS
 if needed). Follow the helper's sign-in instructions: sign in on Logitech's
 page, then paste the resulting `com.logitech.harmony://…` redirect into
 the helper's local bridge page or terminal. Never post that redirect or
 your token file in an issue.
+
+Needs Python 3.10 or newer. If Logitech's sign-in ends on a **Launch
+Application** page whose button does nothing, the callback is in the
+browser console's "Failed to launch" message — paste that whole
+message into the helper; the [catalog README](../tools/catalog/README.md)
+walks through it.
 
 The helper writes a `harmony-catalog-*.json` package. Open your device's
 **Import codes → Logitech catalog → Open a catalog package…**, select it,
@@ -375,6 +390,9 @@ package picker. Only transfer the finished package, not
    first. Test power and an input on the actual equipment before trusting it.
 6. If nothing responds, try another likely set; do not keep increasing
    repeats on a completely wrong code set.
+
+Names ending in `+` or `-`, such as `VOLUME +` and `CHANNEL -`, map to the
+up and down keys automatically.
 
 Search and preview fetch the library using your computer/phone's browser;
 the hub does not fetch IRDB. Nothing is saved until you choose Import.

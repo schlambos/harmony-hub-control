@@ -1,5 +1,6 @@
 import * as api from "./api.js";
-import { inputNames } from "./views/device-settings-model.js";
+import { notePairingProblem } from "./pairing-problems.js";
+import { TRANSPORT_BLUETOOTH, TRANSPORT_IP, TRANSPORT_IR, hasTransport, inputNames } from "./views/device-settings-model.js";
 import { describeHaDeviceState, haDeviceKey } from "./views/remote-model.js";
 
 export const state = {
@@ -348,6 +349,8 @@ export async function setRunning(id) {
   } catch (error) {
     if (state.pendingId === target) state.pendingId = "";
     state.runError = error;
+    // A member device that needs pairing gets the remote's banner too.
+    if (error?.data?.needsPairing) notePairingProblem(error.data.needsPairing);
     try {
       await refreshState();
     } catch (_) {}
@@ -385,10 +388,33 @@ export function devices() {
   const raw = state.config?.deviceList?.DevicesWithFeatures ?? [];
   return raw.map((entry) => {
     const device = entry.Device ?? {};
-    const transport = Number(device.Transport) || 1;
+    const autoId = String(device.AutoDetectedDevice?.Id ?? "");
     // A saved Bluetooth target published by the hub (codexactivity
     // CommitBtDevices): an IP device whose keys the hub sends over Bluetooth.
-    const melodiousBt = String(device.AutoDetectedDevice?.Id ?? "").startsWith("melodious-bt-");
+    const melodiousBt = autoId.startsWith("melodious-bt-");
+    // The hub's other own IP devices, each with its own badge.
+    const melodiousIp = melodiousBt || autoId.startsWith("melodious-androidtv-") ||
+      autoId.startsWith("melodious-switch2-") || autoId.startsWith("melodious-webos-");
+    // Home Assistant devices carry the hub's tag (codexactivity HA_DEVICE_TAG);
+    // Transport says nothing about it, since every IP device has 64.
+    const isHa = autoId.startsWith("melodious-ha-") ||
+      (!melodiousIp && String(device.Manufacturer ?? "").toLowerCase().includes("home assistant"));
+    // Each command says how the engine sends it (Command.TransportType, the
+    // same bitmask; missing is IR). A stock IP device such as a Roku can
+    // carry its network control on its commands alone (#324).
+    const commands = (entry.Commands ?? []).map((c) => ({
+      name: c.Name,
+      functionId: c["FunctionId-"],
+      keyCode: c.KeyCode,
+      // The hub marks every command added on it as learned; a raw one
+      // keeps its timings in Raw and has no KeyCode.
+      learned: Boolean(c.IsLearned),
+      raw: c.Raw != null && !c.KeyCode,
+      rawData: typeof c.Raw === "string" ? c.Raw : "",
+      protocolId: Number(c.ProtocolId) || 0,
+      // Sent over the network, not as IR: not editable as an IR code.
+      network: hasTransport(c.TransportType, TRANSPORT_IP) && !hasTransport(c.TransportType, TRANSPORT_IR),
+    }));
     return {
       id: String(device["Id-"]),
       name: device.Name || device.FriendlyName || `Device ${device["Id-"]}`,
@@ -396,33 +422,24 @@ export function devices() {
       model: device.Model ?? "",
       type: device.DeviceType ?? "",
       typeLabel: device.DeviceTypeDisplayName || device.DeviceType || "",
-      transport,
-      // Transport 32 is Bluetooth HID; 64 is IP (Home Assistant, a network TV
-      // driven by codex_androidtv or codex_webos, a Switch 2 BLE wake device, or
-      // one of the hub's own Bluetooth keyboard targets); else IR.
-      isBluetooth: transport === 32 || melodiousBt,
+      // Transport is a bitmask (device-settings-model.js): 32 Bluetooth HID,
+      // 64 IP (Home Assistant, a network TV driven by codex_androidtv or
+      // codex_webos, a Switch 2 BLE wake device, one of the hub's own Bluetooth
+      // keyboard targets, or a stock IP device such as a Sony TV, 65 with its
+      // IR fallback), 1 IR.
+      isBluetooth: hasTransport(device.Transport, TRANSPORT_BLUETOOTH) || melodiousBt,
       isMelodiousBt: melodiousBt,
-      isAndroidTv: String(device.AutoDetectedDevice?.Id ?? "").startsWith("melodious-androidtv-"),
-      isSwitch2: String(device.AutoDetectedDevice?.Id ?? "").startsWith("melodious-switch2-"),
-      isWebOs: String(device.AutoDetectedDevice?.Id ?? "").startsWith("melodious-webos-"),
-      isHa: !melodiousBt && !String(device.AutoDetectedDevice?.Id ?? "").startsWith("melodious-androidtv-") &&
-        !String(device.AutoDetectedDevice?.Id ?? "").startsWith("melodious-switch2-") &&
-        !String(device.AutoDetectedDevice?.Id ?? "").startsWith("melodious-webos-") &&
-        (transport === 64 || String(device.Manufacturer ?? "").toLowerCase().includes("home assistant")),
+      isAndroidTv: autoId.startsWith("melodious-androidtv-"),
+      isSwitch2: autoId.startsWith("melodious-switch2-"),
+      isWebOs: autoId.startsWith("melodious-webos-"),
+      isHa,
+      // Any other IP device: stock network control (a Sony TV, a Roku …).
+      isNetwork: !isHa && !melodiousIp &&
+        (hasTransport(device.Transport, TRANSPORT_IP) || commands.some((c) => c.network)),
       haKey: haDeviceKey(entry),
       entry,
       inputs: inputNames(entry),
-      commands: (entry.Commands ?? []).map((c) => ({
-        name: c.Name,
-        functionId: c["FunctionId-"],
-        keyCode: c.KeyCode,
-        // The hub marks every command added on it as learned; a raw one
-        // keeps its timings in Raw and has no KeyCode.
-        learned: Boolean(c.IsLearned),
-        raw: c.Raw != null && !c.KeyCode,
-        rawData: typeof c.Raw === "string" ? c.Raw : "",
-        protocolId: Number(c.ProtocolId) || 0,
-      })),
+      commands,
     };
   });
 }

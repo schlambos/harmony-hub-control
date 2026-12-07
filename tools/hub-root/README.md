@@ -177,16 +177,21 @@ other process using the hub before running a USB action.
 Windows uses the native HID backend without extra Python packages. On Linux,
 the kernel's HID core ignores Logitech's Harmony product IDs (including
 `046d:c129`), so on a stock kernel no `/dev/hidraw*` appears: install
-`requirements-usb.txt` below and pass `--usb-backend hidapi` (libusb). If your
-kernel does create a hidraw node and you get a permission error, give your
-local user access through a udev rule such as:
+`requirements-usb.txt` below and pass `--usb-backend hidapi` (libusb). The
+libusb backend opens the raw USB device, so your user needs access to it
+through a rule on the `usb` subsystem:
 
 ```text
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c129", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c129", MODE="0660", TAG+="uaccess"
 ```
 
-Install the rule under `/etc/udev/rules.d/`, reload the rules, then reconnect the
-hub. Headless sessions may need a device-access group instead of `uaccess`.
+Only if your kernel does create a hidraw node for the hub, and you use the
+`hidraw` backend, add the same rule with `SUBSYSTEM=="hidraw"` as well.
+
+Install the rule under `/etc/udev/rules.d/` (for example
+`70-harmony-hub.rules`), run `sudo udevadm control --reload-rules`, then
+reconnect the hub. `TAG+="uaccess"` covers the user signed in at the desktop;
+for a headless session use `GROUP="<group>"` with a group your user is in.
 Avoid running the whole tool as root: that uses root's SSH keys and handoff
 directory rather than yours.
 

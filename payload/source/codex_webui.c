@@ -4,9 +4,11 @@
 #include <errno.h>
 #include <limits.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,8 +34,12 @@
 #include "harmony_shell_assets.h"
 #include "remote_skin_jpg.h"
 
+#ifndef MQTT_CONFIG
 #define MQTT_CONFIG "/data/codexmqtt/config.json"
+#endif
+#ifndef WPA_CONFIG
 #define WPA_CONFIG "/etc/wpa_supplicant.conf"
+#endif
 /* Placeholder served in place of the Wi-Fi / MQTT password in export
    responses while web UI sign-in is off. Restoring a file that contains it
    keeps the secret already stored on the hub. */
@@ -41,7 +47,9 @@
 #ifndef HUB_ID_FILE
 #define HUB_ID_FILE "/data/codex/hub_id"
 #endif
+#ifndef CLOUD_BLOCKER_CONFIG
 #define CLOUD_BLOCKER_CONFIG "/data/codex/cloud_blocker.conf"
+#endif
 #define TIMEZONE_CONFIG "/data/codex/timezone.conf"
 /* Custom NTP servers the clock sync in netservicestarter.lua asks instead of
    the default public ones: one host or IPv4 address per line. */
@@ -70,14 +78,31 @@
 #ifndef WEBUI_AUTH_CONFIG /* tools/bt_harmony_webui_harness.c points it elsewhere */
 #define WEBUI_AUTH_CONFIG "/data/codex/webui_auth.conf"
 #endif
+#ifndef DEVICE_LIST /* tools/pairing-status-test points it at a fixture */
 #define DEVICE_LIST "/data/resources/DeviceList.json"
+#endif
+#ifndef FUNCTION_LIST
 #define FUNCTION_LIST "/data/resources/FunctionList.json"
+#endif
+#ifndef PROTOCOL_LIST
 #define PROTOCOL_LIST "/data/resources/ProtocolList.json"
+#endif
+#ifndef ACTIVITY_LIST
 #define ACTIVITY_LIST "/data/resources/ActivityList.json"
+#endif
+#ifndef MAP_LIST
 #define MAP_LIST "/data/resources/MapList.json"
+#endif
+#ifndef AUTOMATION_CONFIG
 #define AUTOMATION_CONFIG "/data/resources/AutomationConfig.json"
+#endif
+#ifndef OFFLINE_EGRESS_GUARD
 #define OFFLINE_EGRESS_GUARD "/data/codex/offline_egress_guard.sh"
+#endif
+#ifndef RESOURCE_RELOAD_FLAG
 #define RESOURCE_RELOAD_FLAG "/data/codex/reload_resources"
+#endif
+#define PAIRED_DEVICE_MAP_FLAG "/var/volatile/codex-repair-paired-device-maps"
 #ifndef RESOURCE_BACKUP_DIR
 #define RESOURCE_BACKUP_DIR "/data/codex/resource-backups"
 #endif
@@ -116,6 +141,13 @@
  * before the agent ever runs, which left Bluetooth HID control down. */
 #define BT_PAIR_AGENT_LOG "/var/volatile/codex-bt-pair-agent.log"
 #define BT_HID_CONTROL_LOG "/var/volatile/codex-bt-hid-control.log"
+/* What the app path asked for and what the radio did about it (#288). In RAM
+ * for the same reason, and small enough that a fill cannot lose the lines
+ * that matter. */
+#ifndef BT_ROUTE_LOG
+#define BT_ROUTE_LOG "/var/volatile/codex-bt-route.log"
+#endif
+#define BT_ROUTE_LOG_MAX_BYTES 32768
 #define CODEX_BIN_DIR "/data/codex/bin"
 #define BT_PAIR_AGENT_BIN CODEX_BIN_DIR "/codex_bt_pair_agent"
 #ifndef CODEX_HAL_LTCP_BIN
@@ -146,7 +178,7 @@
 
 /* The Melodious release this hub software belongs to. Bump it in the release
  * commit; GET /api/version reports it so the apps know which hub they talk to. */
-#define MELODIOUS_VERSION "2.0.0"
+#define MELODIOUS_VERSION "2.5.0"
 /* Version of this hub's HTTP API as the apps see it: 1 = /api/version exists.
  * Raise it when a route the apps rely on changes shape. */
 #define MELODIOUS_API_LEVEL 1
@@ -305,6 +337,11 @@ struct bt_inventory {
 };
 
 static void analyze_capture_storage(const char *raw_code, const char *keycode_in, const char *nec_in, const char *protocol_text, char *mode_out, size_t mode_len, char *keycode_out, size_t keycode_len, char *nec_out, size_t nec_len, int *protocol_id_out, char *summary, size_t summary_len);
+static int is_harmony_raw(const char *s);
+static int capture_reply_is_empty(const char *s);
+static int hal_timings_to_raw(const unsigned char *bytes, size_t len, char *out, size_t outlen);
+static int split_bin_hex_reply(const char *reply, char *json, size_t jsonlen, char *hex, size_t hexlen);
+static int capture_ir_via_hal(char *raw, size_t rawlen);
 static int repair_known_protocols_for_current_commands(void);
 static int safe_bt_addr(const char *s);
 static int bt_type_allowed(const char *type);
@@ -318,6 +355,9 @@ static void ensure_bt_hid_control_runtime(void);
 static int load_bt_link_key(const char *bdaddr);
 static int bt_native_code(const char *reply);
 static int run_hal_json(const char *cmd_name, const char *params_json, int timeout, char *out, size_t outlen);
+static long long now_unix_ms(void);
+static int run_cmd_timed(const char *cmd, char *out, size_t outlen, int timeout_ms);
+static int repair_engine_bt_pairing_records(void);
 static int file_md5(const char *path, char *out, size_t outlen);
 static int multi_remote_off_pending(void);
 static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, char *out, size_t outlen);
@@ -450,7 +490,9 @@ static int load_cloud_blocker(void) {
    blocker is on, that name points at the hub itself and the probe sink
    below accepts those connects. Only hal resolves this name: the hub's own
    online check resolves its discovery server instead. */
+#ifndef HOSTS_FILE
 #define HOSTS_FILE "/etc/hosts"
+#endif
 #define TOUCH_PROBE_MARK "# codex: Harmony Touch sync probe"
 #define TOUCH_PROBE_LINE "127.0.0.1\tping.myharmony.com\t" TOUCH_PROBE_MARK
 
@@ -761,6 +803,116 @@ static int run_cmd(const char *cmd, char *out, size_t outlen) {
     if (outlen) out[n] = 0;
     status = pclose(p);
     if (restore_chld) sigaction(SIGCHLD, &old_chld, NULL);
+    return status;
+}
+
+/* run_cmd with a deadline (#288). run_cmd reads the child's stdout until EOF
+   and then waits for it, so a child that never finishes holds the request
+   child forever: a wedged HCI adapter (hcitool, hciconfig), a bluetoothd that
+   stopped answering (dbus-send), or a hal that never replies (codex_hal_ltcp).
+   Every Bluetooth path call goes through run_cmd, so one stuck radio stopped
+   the hub answering anything at all.
+   This reads with poll() until timeout_ms, then kills the child's whole
+   process group and returns -2. A timeout is never a success. */
+#define RUN_CMD_TIMED_OUT (-2)
+
+/* How long one Bluetooth path command may take before it is killed (#288).
+   hcitool and hciconfig answer in milliseconds on a healthy radio. A hal call
+   is allowed the timeout its caller asked for, plus BT_HAL_SLACK_MS for the
+   child's own connect and teardown, so a hal that never answers cannot
+   outlast the bound either. */
+#define BT_CMD_TIMEOUT_MS 6000
+#define BT_HAL_SLACK_MS 5000
+#define BT_SCAN_TIMEOUT_MS 20000
+
+static int run_cmd_timed(const char *cmd, char *out, size_t outlen, int timeout_ms) {
+    struct sigaction old_chld, default_chld;
+    int restore_chld = 0;
+    int pipefd[2];
+    pid_t pid;
+    int status = 0, timed_out = 0;
+    size_t used = 0;
+    long long deadline, started;
+
+    if (outlen) out[0] = 0;
+    if (timeout_ms < 1) timeout_ms = 1;
+    if (pipe(pipefd) < 0) return -1;
+
+    memset(&default_chld, 0, sizeof(default_chld));
+    default_chld.sa_handler = SIG_DFL;
+    sigemptyset(&default_chld.sa_mask);
+    if (sigaction(SIGCHLD, NULL, &old_chld) == 0 &&
+        sigaction(SIGCHLD, &default_chld, NULL) == 0) {
+        restore_chld = 1;
+    }
+
+    started = now_unix_ms();
+    pid = fork();
+    if (pid < 0) {
+        if (restore_chld) sigaction(SIGCHLD, &old_chld, NULL);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        /* Its own process group, so the timeout takes the shell and
+           everything the shell started with it. */
+        setpgid(0, 0);
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        if (pipefd[1] > STDERR_FILENO) close(pipefd[1]);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    setpgid(pid, pid); /* both sides set it, so there is no race */
+    close(pipefd[1]);
+
+    deadline = started + timeout_ms;
+    for (;;) {
+        struct pollfd pfd;
+        long long remaining = deadline - now_unix_ms();
+        char buf[2048];
+        ssize_t got;
+        int rc;
+
+        if (remaining <= 0) {
+            timed_out = 1;
+            break;
+        }
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        rc = poll(&pfd, 1, (int)(remaining > 1000 ? 1000 : remaining));
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) continue;
+        got = read(pipefd[0], buf, sizeof(buf));
+        if (got < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            break;
+        }
+        if (got == 0) break; /* the child closed stdout */
+        if (outlen && used + 1 < outlen) {
+            size_t avail = outlen - 1 - used;
+            size_t take = (size_t)got < avail ? (size_t)got : avail;
+            memcpy(out + used, buf, take);
+            used += take;
+            out[used] = 0;
+        }
+    }
+    if (outlen) out[used] = 0;
+    close(pipefd[0]);
+
+    if (timed_out) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+    }
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (restore_chld) sigaction(SIGCHLD, &old_chld, NULL);
+    if (timed_out) return RUN_CMD_TIMED_OUT;
     return status;
 }
 
@@ -2314,24 +2466,27 @@ static void render_remotecentral_fetch_json(int fd, const struct request *req) {
     free(remote);
 }
 
-static void request_resource_reload(void) {
-    FILE *f = fopen(RESOURCE_RELOAD_FLAG, "w");
+/* Appends: codexactivity reads every name in the flag (and "all" wins), so a
+ * later request never drops an earlier one. */
+static void request_resource_reload_names(const char *names) {
+    char pending[256];
+    FILE *f;
+    if (!names || !names[0]) names = "all\n";
+    /* Updated DeviceList must reach the activity writer, even while the
+       legacy MQTT reload reader is running. */
+    snprintf(pending, sizeof(pending), "%s%s", names,
+        strstr(names, "DeviceList\n") ? "RefreshDeviceMaps\n" : "");
+    f = fopen(RESOURCE_RELOAD_FLAG, "a");
     if (f) {
-        fputs("DeviceList\nFunctionList\nProtocolList\n", f);
+        fputs(pending, f);
         fclose(f);
     }
     sync();
     trigger_mqtt_discover();
 }
 
-static void request_resource_reload_names(const char *names) {
-    FILE *f = fopen(RESOURCE_RELOAD_FLAG, "w");
-    if (f) {
-        fputs(names && names[0] ? names : "all\n", f);
-        fclose(f);
-    }
-    sync();
-    trigger_mqtt_discover();
+static void request_resource_reload(void) {
+    request_resource_reload_names("DeviceList\nFunctionList\nProtocolList\n");
 }
 
 static void backup_resources(void) {
@@ -4728,6 +4883,11 @@ static void render_activity_state_json(int fd) {
 }
 
 static int engine_reply_code(const char *reply);
+static int engine_reply_code_or(const char *reply, int missing);
+static void write_send_problem(FILE *f, const char *device_id, const char *command, const char *reply, int bt_failed);
+static const char *device_pairing_kind(const char *device_id);
+static void pairing_marker_set(const char *device_id, const char *reason, const char *command);
+static void pairing_marker_clear(const char *device_id, const char *command);
 
 /* netservicestarter.lua answers a start inside the activity's time
  * restrictions with code 568 from its startactivity handler, in place of the
@@ -4774,6 +4934,7 @@ static void render_activity_run_json(int fd, const struct request *req) {
     if (rc == 0 && engine_code != 200) {
         fputs(",\"error\":", f);
         json_write_string(f, engine_error);
+        write_send_problem(f, NULL, NULL, reply, 0);
     }
     fputs(",\"activityId\":", f);
     json_write_string(f, activity_id);
@@ -5381,11 +5542,13 @@ static int append_command_to_device(const char *device_id, const char *command_j
 
 static int remove_json_span(char **pdata, size_t *plen, size_t start, size_t end) {
     char *raw = *pdata, *out;
-    size_t newlen;
-    if (start > 0 && raw[start - 1] == ',') {
-        start--;
-    } else if (end < *plen && raw[end] == ',') {
-        end++;
+    size_t newlen, before = start, after = end;
+    while (before > 0 && isspace((unsigned char)raw[before - 1])) before--;
+    while (after < *plen && isspace((unsigned char)raw[after])) after++;
+    if (before > 0 && raw[before - 1] == ',') {
+        start = before - 1;
+    } else if (after < *plen && raw[after] == ',') {
+        end = after + 1;
     }
     newlen = *plen - (end - start);
     out = (char *)malloc(newlen + 1);
@@ -5421,11 +5584,43 @@ static int resource_references_device(const char *raw, long id) {
     return 0;
 }
 
+/* The screen generated for this device should go with it. Never bypass a
+ * reference from an activity or from a map the user or Logitech manages. */
+static int stage_auto_device_map_removal(const char *maps, size_t len, long id,
+                                         char **updated, size_t *updated_len) {
+    const char *pos = json_top_member(maps, "ButtonMaps");
+    char expected[48];
+    if (!pos || *pos++ != '[') return 0;
+    snprintf(expected, sizeof(expected), "16417Device%ld", id);
+    while (*pos) {
+        const char *end;
+        char identifier[48], type[32];
+        while (isspace((unsigned char)*pos) || *pos == ',') pos++;
+        if (*pos != '{') break;
+        end = find_matching_json(pos, '{', '}');
+        if (!end) break;
+        if (json_top_bool(pos, "MelodiousAutoDeviceMap", 0) &&
+            json_top_int(pos, "DeviceId-", 0) == id &&
+            json_top_string(pos, "__type", type, sizeof(type)) == 1 && strcmp(type, "DeviceButtonMap") == 0 &&
+            json_top_string(pos, "ButtonMapIdentifier", identifier, sizeof(identifier)) == 1 &&
+            strcmp(identifier, expected) == 0) {
+            *updated = strdup(maps);
+            *updated_len = len;
+            if (!*updated || remove_json_span(updated, updated_len, (size_t)(pos - maps),
+                    (size_t)(end + 1 - maps)) != 0) return -1;
+            return 1;
+        }
+        pos = end + 1;
+    }
+    return 0;
+}
+
 static int delete_ir_device(const char *device_id, char *msg, size_t msglen) {
     static const char *const referencing[] = { ACTIVITY_LIST, MAP_LIST, FUNCTION_LIST };
-    char *raw, *end;
+    char *raw = NULL, *old_maps = NULL, *new_maps = NULL, *end;
     const char *p;
-    size_t len, i;
+    size_t len, i, old_maps_len = 0, new_maps_len = 0;
+    int result = -1;
     long id;
     errno = 0;
     id = strtol(device_id, &end, 10);
@@ -5438,21 +5633,36 @@ static int delete_ir_device(const char *device_id, char *msg, size_t msglen) {
         raw = read_file_alloc(referencing[i], MAX_RESOURCE_FILE, &len);
         if (!raw) {
             snprintf(msg, msglen, "Could not check where device %s is used.", device_id);
-            return -1;
+            goto done;
         }
         used = resource_references_device(raw, id);
+        if (used && strcmp(referencing[i], MAP_LIST) == 0) {
+            int staged = stage_auto_device_map_removal(raw, len, id, &new_maps, &new_maps_len);
+            if (staged < 0) {
+                snprintf(msg, msglen, "Could not prepare the device screen removal.");
+                goto done;
+            }
+            if (staged) {
+                old_maps = raw;
+                old_maps_len = len;
+                raw = NULL;
+                used = resource_references_device(new_maps, id);
+            }
+        }
         free(raw);
+        raw = NULL;
         if (used) {
             snprintf(msg, msglen,
                 "Device %s is still used by an activity or a remote button map. "
                 "Remove it from those first, then delete it.", device_id);
-            return DELETE_DEVICE_IN_USE;
+            result = DELETE_DEVICE_IN_USE;
+            goto done;
         }
     }
     raw = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &len);
     if (!raw) {
         snprintf(msg, msglen, "Failed to read DeviceList.");
-        return -1;
+        goto done;
     }
     p = raw;
     while ((p = strstr(p, "\"Device\":{")) != NULL) {
@@ -5464,23 +5674,38 @@ static int delete_ir_device(const char *device_id, char *msg, size_t msglen) {
         item_end = find_matching_json(item_start, '{', '}');
         if (!item_end || !dev_end) break;
         if (json_long_range(dev_obj, dev_end, "Id-", 0) == id) {
-            backup_resources();
-            if (remove_json_span(&raw, &len, (size_t)(item_start - raw), (size_t)(item_end + 1 - raw)) != 0 ||
-                write_file_atomic(DEVICE_LIST, raw, len) != 0) {
-                free(raw);
-                snprintf(msg, msglen, "Failed to delete device %s.", device_id);
-                return -1;
+            if (remove_json_span(&raw, &len, (size_t)(item_start - raw),
+                    (size_t)(item_end + 1 - raw)) != 0) {
+                snprintf(msg, msglen, "Failed to prepare device %s for deletion.", device_id);
+                goto done;
             }
-            free(raw);
-            request_resource_reload();
+            backup_resources();
+            if (new_maps && (!written_resource_matches(MAP_LIST, old_maps, old_maps_len) ||
+                    write_file_atomic(MAP_LIST, new_maps, new_maps_len) != 0)) {
+                snprintf(msg, msglen, "Could not remove the device screen. Try again.");
+                goto done;
+            }
+            if (write_file_atomic(DEVICE_LIST, raw, len) != 0) {
+                if (new_maps && written_resource_matches(MAP_LIST, new_maps, new_maps_len))
+                    write_file_atomic(MAP_LIST, old_maps, old_maps_len);
+                snprintf(msg, msglen, "Failed to delete device %s.", device_id);
+                goto done;
+            }
+            if (new_maps) request_resource_reload_names("DeviceList\nFunctionList\nProtocolList\nMapList\n");
+            else request_resource_reload();
             snprintf(msg, msglen, "Deleted device %s.", device_id);
-            return 0;
+            result = 0;
+            goto done;
         }
         p = item_end + 1;
     }
-    free(raw);
     snprintf(msg, msglen, "Device %s not found.", device_id);
-    return DELETE_DEVICE_NOT_FOUND;
+    result = DELETE_DEVICE_NOT_FOUND;
+done:
+    free(raw);
+    free(old_maps);
+    free(new_maps);
+    return result;
 }
 
 static int delete_ir_command(const char *device_id, const char *command_name, char *msg, size_t msglen) {
@@ -5953,6 +6178,12 @@ static void analyze_capture_storage(const char *raw_code, const char *keycode_in
         } else {
             copy_text(summary, summary_len, "Decoded a hex value, but it was not valid for compact storage.");
         }
+    } else if (capture_reply_is_empty(raw_code)) {
+        /* No usable signal: blank, the hub's no-payload wording, or the
+         * timing-less {"cmd":"ir.cap",...} status envelope the websocket
+         * path leaves behind (it drops hal's binary timing tail). */
+        copy_text(mode_out, mode_len, "");
+        copy_text(summary, summary_len, "No IR signal was captured; nothing was stored.");
     } else {
         copy_text(mode_out, mode_len, "raw");
         copy_text(summary, summary_len, "No supported protocol signature found; storing raw timing data.");
@@ -6044,6 +6275,75 @@ static int find_ir_command_span(const char *raw, const char *device_id, const ch
     return -1;
 }
 
+/* Home Assistant devices: the hub's melodious-ha- tag (codexactivity
+ * CommitHaDevices), or a Home Assistant manufacturer on a device the other
+ * melodious writers don't own. Must match isHaDevice() in the web app
+ * (remote-model.js) and HubDevice.isHomeAssistant on Android. Transport
+ * says nothing: every IP device has 64. */
+static int device_is_home_assistant_in_raw(const char *raw, const char *device_id) {
+    const char *p = raw;
+    char *end = NULL;
+    long want_id;
+    if (!raw || !device_id || !device_id[0]) return 0;
+    want_id = strtol(device_id, &end, 10);
+    if (want_id <= 0 || !end || *end) return 0;
+    while ((p = strstr(p, "\"Device\":{")) != NULL) {
+        const char *dev_obj = strchr(p, '{');
+        const char *dev_end = dev_obj ? find_matching_json(dev_obj, '{', '}') : NULL;
+        long id;
+        if (!dev_obj || !dev_end) break;
+        id = json_long_range(dev_obj, dev_end, "Id-", 0);
+        if (id == want_id) {
+            char auto_id[128] = "";
+            char manufacturer[256] = "";
+            const char *auto_key, *colon;
+            int other_owner;
+            (void)json_string_range(dev_obj, dev_end, "Manufacturer", manufacturer, sizeof(manufacturer));
+            auto_key = find_key_range(dev_obj, dev_end, "AutoDetectedDevice");
+            if (auto_key) {
+                colon = strchr(auto_key + strlen("AutoDetectedDevice") + 2, ':');
+                if (colon && colon < dev_end) {
+                    const char *v = colon + 1;
+                    while (v < dev_end && isspace((unsigned char)*v)) v++;
+                    if (v < dev_end && *v == '{') {
+                        const char *auto_end = find_matching_json(v, '{', '}');
+                        if (auto_end && auto_end <= dev_end) {
+                            (void)json_string_range(v, auto_end, "Id", auto_id, sizeof(auto_id));
+                        }
+                    }
+                }
+            }
+            other_owner = strncmp(auto_id, "melodious-androidtv-", sizeof("melodious-androidtv-") - 1) == 0 ||
+                strncmp(auto_id, "melodious-switch2-", sizeof("melodious-switch2-") - 1) == 0 ||
+                strncmp(auto_id, "melodious-webos-", sizeof("melodious-webos-") - 1) == 0 ||
+                strncmp(auto_id, "melodious-bt-", sizeof("melodious-bt-") - 1) == 0;
+            if (strncmp(auto_id, "melodious-ha-", sizeof("melodious-ha-") - 1) == 0) return 1;
+            if (!other_owner && contains_ci(manufacturer, "home assistant")) return 1;
+            return 0;
+        }
+        p = dev_end + 1;
+    }
+    return 0;
+}
+
+/* Whether the engine sends this command as IR: Command.TransportType is the
+ * Device.Transport bitmask (1 IR, 32 Bluetooth, 64 IP). Missing or null is IR,
+ * as for the devices the hub creates; anything without the IR bit is not. */
+static int command_sent_as_ir(const char *obj, const char *obj_end) {
+    const char *p = find_key_range(obj, obj_end, "TransportType");
+    char *end;
+    long v;
+    if (!p) return 1;
+    p = strchr(p + strlen("\"TransportType\""), ':');
+    if (!p || p >= obj_end) return 1;
+    p++;
+    while (p < obj_end && isspace((unsigned char)*p)) p++;
+    if (strncmp(p, "null", 4) == 0) return 1;
+    if (!isdigit((unsigned char)*p)) return 1;
+    v = strtol(p, &end, 10);
+    return v <= 0 || (v & 1) != 0;
+}
+
 static int update_ir_command(const char *device_id, const char *old_name, const char *new_name, const char *mode, const char *protocol_text, const char *nec, const char *keycode, const char *raw_code, char *msg, size_t msglen) {
     char *raw;
     const char *arr, *arr_end, *obj, *obj_end;
@@ -6059,6 +6359,11 @@ static int update_ir_command(const char *device_id, const char *old_name, const 
     }
     if (protocol_id <= 0) protocol_id = 2;
     raw = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &len);
+    if (raw && device_is_home_assistant_in_raw(raw, device_id)) {
+        free(raw);
+        snprintf(msg, msglen, "Commands for this device come from Home Assistant. Rename them there.");
+        return -2;
+    }
     if (!raw || find_device_command_array(raw, device_id, &arr, &arr_end) != 0 ||
         find_ir_command_span(raw, device_id, old_name, &obj, &obj_end) != 0) {
         free(raw);
@@ -6070,6 +6375,16 @@ static int update_ir_command(const char *device_id, const char *old_name, const 
         snprintf(msg, msglen, "Command %s already exists on device %s.", new_name, device_id);
         return -1;
     }
+    /* A command the engine sends over the network or Bluetooth (a Roku's,
+     * TransportType 64) has no IR code: rebuilding it here would store it as
+     * an IR command and drop its network parameters (#324). Deleting it and
+     * adding an IR code stays possible, on purpose. */
+    if (!command_sent_as_ir(obj, obj_end)) {
+        free(raw);
+        snprintf(msg, msglen, "Command %s is sent over the network, not as IR, so it has no IR code to edit. "
+                 "Delete it and learn or import an IR code to replace it.", old_name);
+        return -1;
+    }
     id = json_long_range(obj, obj_end, "Id-", 0);
     if (id <= 0) id = 39000000 + (long)(time(NULL) % 9000000);
     copy_text(effective_mode, sizeof(effective_mode), mode && mode[0] ? mode : "keycode");
@@ -6078,6 +6393,11 @@ static int update_ir_command(const char *device_id, const char *old_name, const 
         if (!raw_code[0]) {
             free(raw);
             snprintf(msg, msglen, "Raw command data is required.");
+            return -1;
+        }
+        if (!is_harmony_raw(raw_code)) {
+            free(raw);
+            snprintf(msg, msglen, "That is not IR timing data, so it was not stored.");
             return -1;
         }
     } else if (strcmp(effective_mode, "nec") == 0) {
@@ -6151,11 +6471,19 @@ static int add_ir_command(const char *device_id, const char *name, const char *m
     auto_mode = strcmp(effective_mode, "auto") == 0;
     if (auto_mode) {
         analyze_capture_storage(raw_code, keycode, nec, protocol_text, effective_mode, sizeof(effective_mode), effective_keycode, sizeof(effective_keycode), effective_nec, sizeof(effective_nec), &protocol_id, storage_note, sizeof(storage_note));
+        if (!effective_mode[0]) {
+            snprintf(msg, msglen, "No IR signal was captured; hold the remote closer and try again.");
+            return -1;
+        }
     }
     code[0] = 0;
     if (strcmp(effective_mode, "raw") == 0) {
         if (!raw_code[0]) {
             snprintf(msg, msglen, "Raw command data is required.");
+            return -1;
+        }
+        if (!is_harmony_raw(raw_code)) {
+            snprintf(msg, msglen, "That is not IR timing data, so it was not stored.");
             return -1;
         }
     } else if (strcmp(effective_mode, "keycode") == 0) {
@@ -6280,6 +6608,39 @@ static void format_irdb_import_result(char *msg, size_t msglen, int submitted, i
     } else {
         snprintf(msg, msglen, "No supported new IRDB commands were selected. Submitted: %d  Imported: 0  Skipped existing: %d  Rejected: %d",
             submitted, skipped_existing, rejected);
+    }
+}
+
+/* Add `name` to a ", "-separated list once; a name that doesn't fit is
+ * dropped rather than cut in half. */
+static void add_missing_protocol_name(char *list, size_t listlen, const char *name) {
+    size_t have = strlen(list), n = strlen(name);
+    const char *p = list;
+    while ((p = strstr(p, name)) != NULL) {
+        if ((p == list || (p >= list + 2 && p[-2] == ',' && p[-1] == ' ')) &&
+            (p[n] == 0 || p[n] == ',')) return;
+        p += n;
+    }
+    if (have + (have ? 2 : 0) + n + 1 > listlen) return;
+    if (have) { memcpy(list + have, ", ", 2); have += 2; }
+    memcpy(list + have, name, n + 1);
+}
+
+/* A catalog import where some KeyCodes name a protocol this hub has no
+ * record for (not on the hub, not built in, not validly bundled): say
+ * which, rather than "malformed/raw". Current exporters bundle the
+ * protocol with the device, so the fix is a fresh download. */
+static void format_catalog_missing_protocol_result(char *msg, size_t msglen, const char *names,
+                                                   int submitted, int imported, int skipped_existing, int rejected) {
+    if (imported > 0) {
+        snprintf(msg, msglen, "Submitted: %d  Imported: %d  Skipped existing: %d  Rejected: %d. "
+            "Not imported: commands for %s, an IR protocol this hub doesn't have.",
+            submitted, imported, skipped_existing, rejected, names[0] ? names : "an unknown protocol");
+    } else {
+        snprintf(msg, msglen, "This hub doesn't have the IR protocol %s that these commands need, so nothing was imported. "
+            "Download the device from the Logitech catalog again with the current Melodious app; the protocol comes with it. "
+            "Submitted: %d  Imported: 0  Skipped existing: %d  Rejected: %d",
+            names[0] ? names : "(unnamed)", submitted, skipped_existing, rejected);
     }
 }
 
@@ -6757,8 +7118,11 @@ static int bulk_import_catalog_commands(const char *device_id, struct catalog_co
     long next_id, max_command_id = 0;
     int imported = 0, skipped_existing = 0, rejected = 0, submitted = 0;
     int empty = 1;
+    int no_protocol = 0;
+    char missing_names[256];
     int used_builtin[BUILTIN_PROTOCOL_COUNT];
     memset(used_builtin, 0, sizeof(used_builtin));
+    missing_names[0] = 0;
 
     raw = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &raw_len);
     if (!raw || find_device_command_array(raw, device_id, &arr, &arr_end) != 0) {
@@ -6817,6 +7181,8 @@ static int bulk_import_catalog_commands(const char *device_id, struct catalog_co
                 }
                 if (protocol_id <= 0) {
                     rejected++;
+                    no_protocol++;
+                    add_missing_protocol_name(missing_names, sizeof(missing_names), pname);
                     continue;
                 }
             } else {
@@ -6843,7 +7209,8 @@ static int bulk_import_catalog_commands(const char *device_id, struct catalog_co
     protocol_list_cache = NULL;
     if (imported == 0) {
         free(joined); free(raw);
-        format_irdb_import_result(msg, msglen, submitted, 0, skipped_existing, rejected);
+        if (no_protocol > 0) format_catalog_missing_protocol_result(msg, msglen, missing_names, submitted, 0, skipped_existing, rejected);
+        else format_irdb_import_result(msg, msglen, submitted, 0, skipped_existing, rejected);
         return -1;
     }
     for (scan = arr + 1; scan < arr_end; scan++) {
@@ -6885,7 +7252,8 @@ static int bulk_import_catalog_commands(const char *device_id, struct catalog_co
     }
     free(raw); free(joined); free(out);
     request_resource_reload();
-    format_irdb_import_result(msg, msglen, submitted, imported, skipped_existing, rejected);
+    if (no_protocol > 0) format_catalog_missing_protocol_result(msg, msglen, missing_names, submitted, imported, skipped_existing, rejected);
+    else format_irdb_import_result(msg, msglen, submitted, imported, skipped_existing, rejected);
     return 0;
 }
 
@@ -6982,6 +7350,31 @@ static void log_ir_note_event(const char *event, const char *source, const char 
     fputs(",\"ts\":", f); fprintf(f, "%ld", (long)time(NULL));
     fputs(",\"source\":", f); json_write_string(f, source ? source : "");
     fputs(",\"runId\":", f); json_write_string(f, run_id ? run_id : "");
+    fputs(",\"detail\":", f); json_write_string(f, detail ? detail : "");
+    fputs("}\n", f);
+    fclose(f);
+}
+
+/* One line per Bluetooth route call: what was asked for, whether a HID
+   control daemon was already running (the app path starts one; a screen
+   remote's own path does not), what hal answered, and what the link looked
+   like before and after. #288 reports a Fire TV that drops the keyboard and a
+   hub that then stops answering; these lines say which half happened. */
+static void log_bt_route(const char *event, const char *action, const char *type,
+                         const char *bdaddr, const char *detail) {
+    struct stat st;
+    FILE *f;
+    if (stat(BT_ROUTE_LOG, &st) == 0 && st.st_size > BT_ROUTE_LOG_MAX_BYTES) {
+        unlink(BT_ROUTE_LOG ".1");
+        rename(BT_ROUTE_LOG, BT_ROUTE_LOG ".1");
+    }
+    f = fopen(BT_ROUTE_LOG, "a");
+    if (!f) return;
+    fputs("{\"ts\":", f); fprintf(f, "%ld", (long)time(NULL));
+    fputs(",\"event\":", f); json_write_string(f, event ? event : "");
+    fputs(",\"action\":", f); json_write_string(f, action ? action : "");
+    fputs(",\"type\":", f); json_write_string(f, type ? type : "");
+    fputs(",\"bdaddr\":", f); json_write_string(f, bdaddr ? bdaddr : "");
     fputs(",\"detail\":", f); json_write_string(f, detail ? detail : "");
     fputs("}\n", f);
     fclose(f);
@@ -7094,7 +7487,14 @@ static void format_ir_action(char *buf, size_t len, const char *device_id, const
     snprintf(buf, len, "{\\\"type\\\":\\\"IRCommand\\\",\\\"deviceId\\\":\\\"%s\\\",\\\"command\\\":\\\"%s\\\"}", device_id, command);
 }
 
-static void send_ir_command_action_ex(const char *device_id, const char *command, const char *source, const char *run_id, char *out, size_t outlen) {
+/* What a tap came to: SEND_OK once the engine answers 200. */
+#define SEND_OK 0
+#define SEND_REFUSED 1
+#define SEND_BT_FAILED 2
+#define SEND_NOT_SENT 3
+static int send_result_of(const char *reply);
+
+static int send_ir_command_action_ex(const char *device_id, const char *command, const char *source, const char *run_id, char *out, size_t outlen) {
     char hub_id[64];
     char action[512], params[768], esc_id[128], esc_params[1024], cmd[1400];
     char bt_detail[256];
@@ -7102,14 +7502,14 @@ static void send_ir_command_action_ex(const char *device_id, const char *command
     if (!load_hub_id(hub_id, sizeof(hub_id))) {
         snprintf(out, outlen, "Hub ID is missing. Re-run the root tool or reinstall with the numeric Hub ID printed as hub_id=...");
         log_ir_event(source, run_id, device_id, command, out);
-        return;
+        return SEND_NOT_SENT;
     }
     bt_connection = ensure_ir_bluetooth_connection(device_id, bt_detail, sizeof(bt_detail));
     if (bt_connection < 0) {
         snprintf(out, outlen, "%s", bt_detail[0] ? bt_detail :
             "Bluetooth target could not be connected before sending the command.");
         log_ir_event(source, run_id, device_id, command, out);
-        return;
+        return SEND_BT_FAILED;
     }
     if (bt_connection > 0) {
         log_ir_note_event("bt_preconnect", source, run_id, bt_detail);
@@ -7121,6 +7521,7 @@ static void send_ir_command_action_ex(const char *device_id, const char *command
     snprintf(cmd, sizeof(cmd), "/data/codex/bin/codex_hbus '%s' harmony.engine?holdaction '%s' 2>&1", esc_id, esc_params);
     run_cmd(cmd, out, outlen);
     log_ir_event(source, run_id, device_id, command, out && out[0] ? out : "no response");
+    return send_result_of(out);
 }
 
 static void send_ir_command_action(const char *device_id, const char *command, char *out, size_t outlen) {
@@ -7301,6 +7702,1355 @@ static int engine_reply_code(const char *reply) {
         p++;
     }
     return 200;
+}
+
+/* Extra members for a reply about a send or start that failed
+ * (docs/API.md "Send failures"), so a client can tell the person what
+ * happened instead of showing the engine's text:
+ *   engineCode    the engine's own code, when it answered;
+ *   needsPairing  {deviceId, kind, reason} when pairing the device with the
+ *                 hub again is the fix.
+ * The engine names the device in data.deviceId; device_id is the fallback.
+ * It also leaves the device's pairing marker (GET /api/pairing); command is
+ * the one that failed, NULL for an activity start.
+ * Every reply keeps its status and its ok, so older clients are unaffected. */
+#define ENGINE_CODE_IP_FORBIDDEN 403
+#define ENGINE_CODE_BT_TIMEOUT 506
+static void write_send_problem(FILE *f, const char *device_id, const char *command, const char *reply, int bt_failed) {
+    const char *kind = NULL, *reason = NULL, *data;
+    char msg[160], named[64];
+    int code = engine_reply_code_or(reply, -1);
+    if (code >= 0) fprintf(f, ",\"engineCode\":%d", code);
+    msg[0] = 0;
+    if (reply && json_top_string(reply, "msg", msg, sizeof(msg)) != 1) msg[0] = 0;
+    if (bt_failed || code == ENGINE_CODE_BT_TIMEOUT) {
+        /* Melodious's own connect before the send, or the engine's
+         * "Bluetooth connection timeout" (a profile with no saved address). */
+        kind = "bluetooth";
+        reason = "bt-not-connected";
+    } else if (code == ENGINE_CODE_IP_FORBIDDEN && strstr(msg, "Reauthentication")) {
+        /* An IP device registered with a PIN (a Sony TV) no longer knows the
+         * hub: after a hub swap, or a renewal the device refused. */
+        kind = "ip-register";
+        reason = "ip-reauth";
+    }
+    if (!reason) return;
+    named[0] = 0;
+    data = reply ? json_top_member(reply, "data") : NULL;
+    if (data && *data == '{') {
+        /* A data.deviceId that isn't a plain label is ignored: the request's
+         * device, if any, stands. */
+        if (json_top_string(data, "deviceId", named, sizeof(named)) != 1 || !safe_label(named)) named[0] = 0;
+    }
+    if (named[0]) device_id = named;
+    if (!device_id || !safe_label(device_id)) return;
+    /* A Bluetooth keyboard target fails the same way; say what it is, so a
+     * client offers its own pairing (the Bluetooth page). */
+    if (strcmp(kind, "bluetooth") == 0) {
+        const char *real = device_pairing_kind(device_id);
+        if (real && strcmp(real, "bt-keyboard") == 0) kind = real;
+    }
+    pairing_marker_set(device_id, reason, command);
+    fputs(",\"needsPairing\":{\"deviceId\":", f);
+    json_write_string(f, device_id);
+    fprintf(f, ",\"kind\":\"%s\",\"reason\":\"%s\"}", kind, reason);
+}
+
+/* engine_reply_code, but `missing` when the reply has no top-level code or
+ * isn't the engine's at all (codex_hbus's own error text), so a caller can
+ * tell "the engine said 200" from "nobody answered". */
+static int engine_reply_code_or(const char *reply, int missing) {
+    const char *v = reply ? json_top_member(reply, "code") : NULL;
+    if (!v) return missing;
+    if (*v == '"') v++;
+    return isdigit((unsigned char)*v) ? atoi(v) : missing;
+}
+
+/* What a tap's engine answer means: SEND_OK only for code 200. */
+static int send_result_of(const char *reply) {
+    return engine_reply_code_or(reply, -1) == 200 ? SEND_OK : SEND_REFUSED;
+}
+
+/* -- Pairing status (GET /api/pairing, docs/API.md "Pairing status") ---------
+ * Files only: no network probe, so a page may ask often. A failed send that
+ * write_send_problem reports as needsPairing leaves a marker
+ * <PAIRING_MARKER_DIR>/<deviceId> holding the reason; the next send that
+ * works removes it. One file per device, so forked requests never race on a
+ * shared file. The markers live in RAM and see only this web app's sends:
+ * the paired remote's presses never pass through codex_webui. */
+#ifndef PAIRING_MARKER_DIR
+#define PAIRING_MARKER_DIR "/var/volatile/codex-pairing"
+#endif
+#ifndef ENGINE_COOKIES /* the engine's saved IP-device registrations */
+#define ENGINE_COOKIES "/data/luaworks/harmonyengine/cookies"
+#endif
+#ifndef ENGINE_SETTINGS /* the engine's Bluetooth pairings: btAddresses */
+#define ENGINE_SETTINGS "/data/luaworks/harmonyengine/settings"
+#endif
+
+static int pairing_marker_path(char *path, size_t len, const char *device_id) {
+    const char *c;
+    if (!device_id || !device_id[0] || strlen(device_id) > 32) return 0;
+    for (c = device_id; *c; c++) if (!isdigit((unsigned char)*c)) return 0;
+    snprintf(path, len, "%s/%s", PAIRING_MARKER_DIR, device_id);
+    return 1;
+}
+
+/* A marker holds "<reason>\n<command>": the command that failed, or none
+ * when an activity start reported the device. */
+static void pairing_marker_set(const char *device_id, const char *reason, const char *command) {
+    char path[160], tmp[192];
+    FILE *f;
+    if (!pairing_marker_path(path, sizeof(path), device_id)) return;
+    mkdir(PAIRING_MARKER_DIR, 0700);
+    /* Written aside and renamed, so a reader never sees half a marker. */
+    snprintf(tmp, sizeof(tmp), "%s.%ld", path, (long)getpid());
+    f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "%s\n%s", reason, command && safe_label(command) ? command : "");
+    if (fclose(f) != 0 || rename(tmp, path) != 0) unlink(tmp);
+}
+
+/* The reason a marker holds ("" when it holds none this code wrote), and the
+ * command that failed; 0 when the device has no marker. */
+static int pairing_marker_read_ex(const char *device_id, char *reason, size_t len, char *command, size_t command_len) {
+    char path[160], text[192], *nl;
+    FILE *f;
+    size_t got;
+    reason[0] = 0;
+    if (command_len) command[0] = 0;
+    if (!pairing_marker_path(path, sizeof(path), device_id)) return 0;
+    f = fopen(path, "r");
+    if (!f) return 0;
+    got = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[got] = 0;
+    nl = strchr(text, '\n');
+    if (nl) {
+        *nl = 0;
+        if (command_len) snprintf(command, command_len, "%s", nl + 1);
+    }
+    /* Only the reasons write_send_problem writes. */
+    if (strcmp(text, "ip-reauth") == 0 || strcmp(text, "bt-not-connected") == 0) snprintf(reason, len, "%s", text);
+    return 1;
+}
+
+static int pairing_marker_read(const char *device_id, char *reason, size_t len) {
+    return pairing_marker_read_ex(device_id, reason, len, NULL, 0);
+}
+
+/* A send worked: the marker goes when it was the command that failed, or
+ * when the marker names none. Another command working proves little: a Sony
+ * TV's IR commands keep working while its IP ones are refused. A Bluetooth
+ * connect failure goes on any send that worked. */
+static void pairing_marker_clear(const char *device_id, const char *command) {
+    char path[160], reason[32], failed[128];
+    if (!pairing_marker_read_ex(device_id, reason, sizeof(reason), failed, sizeof(failed))) return;
+    /* Any send that got through proves the Bluetooth link works again (the
+     * device was only off, say); an IP refusal is per command. */
+    if (strcmp(reason, "bt-not-connected") != 0 && failed[0] && (!command || strcmp(failed, command) != 0)) return;
+    if (pairing_marker_path(path, sizeof(path), device_id)) unlink(path);
+}
+
+/* The device was paired again: its marker goes, whatever failed. */
+static void pairing_marker_remove(const char *device_id) {
+    char path[160];
+    if (pairing_marker_path(path, sizeof(path), device_id)) unlink(path);
+}
+
+/* Whether the engine holds a registration cookie for device_id: cookies is
+ * {"cookie":{"<deviceId>":{"{cookie}":"auth=…","{renewpin}":"…"}}}. Only
+ * presence is ever reported; the cookie and the PIN are credentials. */
+static int engine_cookie_present(const char *cookies, const char *device_id) {
+    const char *obj, *obj_end, *p;
+    char needle[48];
+    size_t nlen;
+    if (!cookies || !device_id || !device_id[0]) return 0;
+    obj = json_top_member(cookies, "cookie");
+    if (!obj || *obj != '{') return 0;
+    obj_end = find_matching_json(obj, '{', '}');
+    if (!obj_end) return 0;
+    snprintf(needle, sizeof(needle), "\"%s\"", device_id);
+    nlen = strlen(needle);
+    for (p = obj; (p = strstr(p, needle)) != NULL && p < obj_end; p += nlen) {
+        const char *v = p + nlen, *v_end;
+        char cookie[16];
+        while (isspace((unsigned char)*v)) v++;
+        if (*v != ':') continue; /* a value, not this device's key */
+        v++;
+        while (isspace((unsigned char)*v)) v++;
+        if (*v != '{') return 0;
+        v_end = find_matching_json(v, '{', '}');
+        if (!v_end) return 0;
+        return json_string_range(v, v_end, "{cookie}", cookie, sizeof(cookie));
+    }
+    return 0;
+}
+
+/* Device.Transport as a bitmask, read like the web app's: missing is IR (1);
+ * anything but a plain positive whole number (text, a fraction) has no bits. */
+static long transport_bits_range(const char *dev_obj, const char *dev_end) {
+    const char *p = find_key_range(dev_obj, dev_end, "Transport");
+    char *end;
+    long v;
+    if (!p) return 1;
+    p = strchr(p + strlen("\"Transport\""), ':');
+    if (!p || p >= dev_end) return 1;
+    p++;
+    while (p < dev_end && isspace((unsigned char)*p)) p++;
+    if (strncmp(p, "null", 4) == 0) return 1;
+    if (!isdigit((unsigned char)*p)) return 0;
+    v = strtol(p, &end, 10);
+    while (end < dev_end && isspace((unsigned char)*end)) end++;
+    return (*end == ',' || *end == '}') && v > 0 ? v : 0;
+}
+
+/* One device's pairing kind and state from DeviceList and the files above;
+ * kind NULL when the device pairs with nothing (IR, Home Assistant, Switch 2). */
+static const char *pairing_kind_state_ex(const char *dev_obj, const char *dev_end, const char *device_id,
+        const char *cookies, const char *settings, const char **state, char *reason, size_t reason_len);
+
+/* The address the engine paired device_id with ({"btAddresses":{"<id>":
+ * "<addr>"}}), into out: 1 when it has one. */
+static int engine_bt_address(const char *settings, const char *device_id, char *out, size_t len) {
+    const char *obj = settings ? json_top_member(settings, "btAddresses") : NULL, *obj_end;
+    if (len) out[0] = 0;
+    if (!obj || *obj != '{' || !(obj_end = find_matching_json(obj, '{', '}'))) return 0;
+    return json_string_range(obj, obj_end, device_id, out, len);
+}
+
+static const char *pairing_kind_state(const char *dev_obj, const char *dev_end, const char *device_id,
+        const char *cookies, const char **state, char *reason, size_t reason_len) {
+    return pairing_kind_state_ex(dev_obj, dev_end, device_id, cookies, NULL, state, reason, reason_len);
+}
+
+static const char *pairing_kind_state_ex(const char *dev_obj, const char *dev_end, const char *device_id,
+        const char *cookies, const char *settings, const char **state, char *reason, size_t reason_len) {
+    char auto_id[96], bt_address[32];
+    const char *kind = NULL, *auto_obj, *reg;
+    long transport;
+    int marker;
+    auto_id[0] = 0;
+    auto_obj = find_key_range(dev_obj, dev_end, "AutoDetectedDevice");
+    if (auto_obj) {
+        auto_obj = strchr(auto_obj + strlen("\"AutoDetectedDevice\""), ':');
+        if (auto_obj) {
+            auto_obj++;
+            while (auto_obj < dev_end && isspace((unsigned char)*auto_obj)) auto_obj++;
+        }
+        if (auto_obj && auto_obj < dev_end && *auto_obj == '{') {
+            const char *auto_end = find_matching_json(auto_obj, '{', '}');
+            if (auto_end && auto_end <= dev_end) json_string_range(auto_obj, auto_end, "Id", auto_id, sizeof(auto_id));
+        }
+    }
+    transport = transport_bits_range(dev_obj, dev_end);
+    *state = "unknown";
+    marker = pairing_marker_read(device_id, reason, reason_len) && reason[0];
+    if (strncmp(auto_id, "melodious-androidtv-", 20) == 0) kind = "androidtv";
+    else if (strncmp(auto_id, "melodious-webos-", 16) == 0) kind = "webos";
+    else if (strncmp(auto_id, "melodious-bt-", 13) == 0) kind = "bt-keyboard";
+    else if (strncmp(auto_id, "melodious-", 10) == 0) return NULL;
+    else {
+        /* A registration template is an object; null (a Roku) or anything
+         * else isn't one, and such a device may still be Bluetooth. Same
+         * rule as the web app's pairingKindOf. */
+        int has_register = 0;
+        if (transport > 0 && (transport & 64)) {
+            reg = find_key_range(dev_obj, dev_end, "RegisterSection");
+            if (reg) {
+                reg = strchr(reg + strlen("\"RegisterSection\""), ':');
+                if (reg) {
+                    reg++;
+                    while (reg < dev_end && isspace((unsigned char)*reg)) reg++;
+                }
+            }
+            has_register = reg && reg < dev_end && *reg == '{';
+        }
+        if (has_register) {
+            kind = "ip-register";
+            *state = engine_cookie_present(cookies, device_id) ? "paired" : "not-paired";
+        } else if (transport > 0 && (transport & 32)) {
+            kind = "bluetooth";
+            /* An address in DeviceList says the device was paired with some
+             * hub, maybe the one this replaced: only a missing one is certain.
+             * The engine's own record of pairing it (settings, not in a
+             * backup) at that address says it's this hub. */
+            char engine_addr[32];
+            if (!json_string_range(dev_obj, dev_end, "BTAddress", bt_address, sizeof(bt_address)) ||
+                strcmp(bt_address, "00:00:00:00:00:00") == 0) *state = "not-paired";
+            else if (engine_bt_address(settings, device_id, engine_addr, sizeof(engine_addr)) &&
+                strcasecmp(engine_addr, bt_address) == 0) *state = "paired";
+        } else {
+            return NULL;
+        }
+    }
+    if (marker) *state = "needs-attention";
+    else reason[0] = 0;
+    return kind;
+}
+
+/* A device's own top-level string member (its Name, not AutoDetectedDevice's
+ * or an app's): 1 with it in out. */
+static int device_top_string(const char *dev_obj, const char *key, char *out, size_t len) {
+    const char *v = json_top_member(dev_obj, key);
+    size_t n = 0;
+    if (len) out[0] = 0;
+    if (!v || *v != '"' || !len) return 0;
+    for (v++; *v && *v != '"' && n + 1 < len; v++) {
+        if (*v == '\\' && v[1]) {
+            v++;
+            out[n++] = *v == 'n' ? '\n' : *v == 't' ? '\t' : *v == 'r' ? '\r' : *v;
+        } else {
+            out[n++] = *v;
+        }
+    }
+    out[n] = 0;
+    return n > 0;
+}
+
+static void render_pairing_json(int fd) {
+    char *raw, *cookies, *settings;
+    const char *p;
+    FILE *f;
+    int first = 1;
+    raw = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, NULL);
+    cookies = read_file_alloc(ENGINE_COOKIES, 65536, NULL);
+    settings = read_file_alloc(ENGINE_SETTINGS, 65536, NULL);
+    f = send_json_start(fd, "200 OK");
+    if (!f) {
+        free(raw);
+        free(cookies);
+        free(settings);
+        return;
+    }
+    fputs("{\"ok\":true,\"devices\":[", f);
+    for (p = raw; p && (p = strstr(p, "\"Device\":{")) != NULL;) {
+        const char *dev_obj = strchr(p, '{');
+        const char *dev_end = dev_obj ? find_matching_json(dev_obj, '{', '}') : NULL;
+        const char *kind, *state;
+        char device_id[24], reason[32], name[128];
+        long id;
+        if (!dev_obj || !dev_end) break;
+        id = json_long_range(dev_obj, dev_end, "Id-", 0);
+        p = dev_end + 1;
+        if (id <= 0) continue;
+        snprintf(device_id, sizeof(device_id), "%ld", id);
+        kind = pairing_kind_state_ex(dev_obj, dev_end, device_id, cookies, settings, &state, reason, sizeof(reason));
+        if (!kind) continue;
+        device_top_string(dev_obj, "Name", name, sizeof(name));
+        fprintf(f, "%s{\"deviceId\":\"%s\",\"kind\":\"%s\",\"state\":\"%s\"", first ? "" : ",", device_id, kind, state);
+        if (reason[0]) fprintf(f, ",\"reason\":\"%s\"", reason);
+        fputs(",\"name\":", f);
+        json_write_string(f, name);
+        fputs("}", f);
+        first = 0;
+    }
+    fputs("]}\n", f);
+    fclose(f);
+    free(raw);
+    free(cookies);
+    free(settings);
+}
+
+/* -- Pairing a device the stock engine pairs (docs/API.md "Pairing") --------
+ * Two kinds the stock engine keeps the pairing for, so these routes write
+ * the engine's own files:
+ *
+ *   ip-register  A stock IP device whose DeviceList entry has a
+ *                RegisterSection (a Sony Bravia). The hub sends that
+ *                template itself: without a code the TV shows one; with
+ *                "Authorization: Basic base64(':'+code)" it answers 200 and
+ *                Set-Cookie auth=…. The cookie and the code go into the
+ *                engine's cookies file (the engine renews the cookie with the
+ *                code) and the engine reloads. The engine's own
+ *                startippair/finishippair never finished (607, the TV 401).
+ *   bluetooth    A stock Bluetooth profile (a Shield). The engine pairs it:
+ *                bluetoothunpairing clears the old target, bluetoothpairing
+ *                advertises "Harmony Keyboard" (401 = waiting for the person
+ *                to pick it on the device), and once picked, bluetoothpairing
+ *                again answers 200 with the address, which the engine saves.
+ *
+ * Each call stands alone (there is no long-lived process between start and
+ * finish), so finish takes the address again and checks it again. Nothing
+ * here returns or logs the cookie, the code or the Authorization header: the
+ * code is a long-lived credential (the engine renews with it).
+ */
+#ifndef HUB_CLIENT_ID_FILE /* the engine registers with the Wi-Fi MAC */
+#define HUB_CLIENT_ID_FILE "/sys/class/net/ath0/address"
+#endif
+#define IP_REGISTER_CLIENT_NAME "Logitech Harmony" /* what the engine sends */
+#define IP_REGISTER_TIMEOUT_S 10
+#define SSDP_WAIT_MS 2500
+#ifndef BT_PAIRING_SESSION /* one Bluetooth pairing at a time; its time limit */
+#define BT_PAIRING_SESSION "/var/volatile/codex-pairing-bt"
+#endif
+#ifndef BT_PAIRING_LIMIT_S
+#define BT_PAIRING_LIMIT_S 180
+#endif
+#ifndef BT_DISCOVERABLE_OFF_CMD /* tests replace it: it changes the adapter */
+#define BT_DISCOVERABLE_OFF_CMD \
+    "adapter=$(dbus-send --system --print-reply --dest=org.bluez / org.bluez.Manager.DefaultAdapter 2>/dev/null | " \
+    "sed -n 's/.*object path \"\\(.*\\)\".*/\\1/p'); if [ -n \"$adapter\" ]; then dbus-send --system --dest=org.bluez " \
+    "\"$adapter\" org.bluez.Adapter.SetProperty string:Discoverable variant:boolean:false 2>&1; fi; hciconfig hci0 pscan 2>&1"
+#endif
+
+static int hold_send_all(int fd, const unsigned char *data, size_t len);
+static void stop_bt_pair_agent(void);
+
+/* strcasestr, which this C library hides without _GNU_SOURCE. */
+static const char *ci_find(const char *hay, const char *needle) {
+    size_t n = strlen(needle);
+    for (; hay && *hay; hay++) if (strncasecmp(hay, needle, n) == 0) return hay;
+    return NULL;
+}
+
+struct pair_target {
+    char device_id[24];
+    char name[128];
+    const char *kind;            /* pairing_kind_state's, or NULL */
+    char url[512];               /* RegisterSection, still holding its tokens */
+    char method[8];
+    char header[1024];
+    char body[2048];
+    int too_long;                /* a field didn't fit: refuse, don't send half */
+    char udn[96];                /* AutoDetectedDevice.Id: the TV's UPnP UDN */
+    char search[128];            /* the SSDP search target from its USN */
+    char bt_address[32];
+};
+
+/* The device's pairing details from DeviceList: 1 when found. */
+static int pair_target_load(const char *device_id, struct pair_target *t) {
+    char *raw;
+    const char *p;
+    char *end;
+    long wanted;
+    int found = 0;
+    memset(t, 0, sizeof(*t));
+    if (!device_id || !device_id[0] || strlen(device_id) >= sizeof(t->device_id)) return 0;
+    wanted = strtol(device_id, &end, 10);
+    if (wanted <= 0 || *end) return 0;
+    raw = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, NULL);
+    for (p = raw; p && (p = strstr(p, "\"Device\":{")) != NULL;) {
+        const char *dev_obj = strchr(p, '{');
+        const char *dev_end = dev_obj ? find_matching_json(dev_obj, '{', '}') : NULL;
+        const char *state, *sub, *sub_end;
+        char reason[32];
+        if (!dev_obj || !dev_end) break;
+        p = dev_end + 1;
+        if (json_long_range(dev_obj, dev_end, "Id-", 0) != wanted) continue;
+        found = 1;
+        snprintf(t->device_id, sizeof(t->device_id), "%ld", wanted);
+        device_top_string(dev_obj, "Name", t->name, sizeof(t->name));
+        t->kind = pairing_kind_state(dev_obj, dev_end, t->device_id, NULL, &state, reason, sizeof(reason));
+        json_string_range(dev_obj, dev_end, "BTAddress", t->bt_address, sizeof(t->bt_address));
+        sub = find_key_range(dev_obj, dev_end, "RegisterSection");
+        sub = sub ? strchr(sub + strlen("\"RegisterSection\""), ':') : NULL;
+        if (sub) {
+            sub++;
+            while (sub < dev_end && isspace((unsigned char)*sub)) sub++;
+            sub_end = *sub == '{' ? find_matching_json(sub, '{', '}') : NULL;
+            if (sub_end && sub_end <= dev_end) {
+                json_string_range(sub, sub_end, "Url", t->url, sizeof(t->url));
+                json_string_range(sub, sub_end, "Method", t->method, sizeof(t->method));
+                json_string_range(sub, sub_end, "Header", t->header, sizeof(t->header));
+                json_string_range(sub, sub_end, "Body", t->body, sizeof(t->body));
+                t->too_long = strlen(t->url) + 1 >= sizeof(t->url) || strlen(t->method) + 1 >= sizeof(t->method) ||
+                    strlen(t->header) + 1 >= sizeof(t->header) || strlen(t->body) + 1 >= sizeof(t->body);
+            }
+        }
+        sub = find_key_range(dev_obj, dev_end, "AutoDetectedDevice");
+        sub = sub ? strchr(sub + strlen("\"AutoDetectedDevice\""), ':') : NULL;
+        if (sub) {
+            sub++;
+            while (sub < dev_end && isspace((unsigned char)*sub)) sub++;
+            sub_end = *sub == '{' ? find_matching_json(sub, '{', '}') : NULL;
+            if (sub_end && sub_end <= dev_end) {
+                char usn[256], *st;
+                json_string_range(sub, sub_end, "Id", t->udn, sizeof(t->udn));
+                /* USN is "uuid:<udn>::<search target>". */
+                if (json_string_range(sub, sub_end, "USN", usn, sizeof(usn)) && (st = strstr(usn, "::")) != NULL &&
+                    st[2] && strlen(st + 2) < sizeof(t->search) && !strpbrk(st + 2, "\r\n")) {
+                    snprintf(t->search, sizeof(t->search), "%s", st + 2);
+                }
+            }
+        }
+        break;
+    }
+    free(raw);
+    return found;
+}
+
+/* The device's pairing kind (pairing_kind_state's), or NULL. */
+static const char *device_pairing_kind(const char *device_id) {
+    struct pair_target t;
+    return pair_target_load(device_id, &t) ? t.kind : NULL;
+}
+
+/* A dotted-quad address on a private network (RFC 1918): a TV on the LAN.
+ * Pairing sends a request there, so nothing else is accepted. */
+static int pairing_host_allowed(const char *host) {
+    struct in_addr a;
+    unsigned long v;
+    int dots = 0;
+    const char *c;
+    if (!host || !host[0] || strlen(host) > 15) return 0;
+    for (c = host; *c; c++) {
+        if (*c == '.') dots++;
+        else if (!isdigit((unsigned char)*c)) return 0;
+    }
+    if (dots != 3 || inet_pton(AF_INET, host, &a) != 1) return 0;
+    v = ntohl(a.s_addr);
+#ifdef PAIRING_ALLOW_LOOPBACK /* tools/pairing-engine-test's fake TV */
+    if ((v >> 24) == 127) return 1;
+#endif
+    return (v >> 24) == 10 || (v >> 20) == 0xAC1 || (v >> 16) == 0xC0A8;
+}
+
+/* The hub's client id for registrations: its Wi-Fi MAC, as the engine sends
+ * it (the TV binds the cookie to it, and the engine renews with it). */
+static int hub_client_id(char *out, size_t len) {
+    char mac[32];
+    size_t i;
+    mac[0] = 0;
+    read_text(HUB_CLIENT_ID_FILE, mac, sizeof(mac));
+    chomp(mac);
+    if (strlen(mac) != 17) return 0;
+    for (i = 0; i < 17; i++) {
+        if (i % 3 == 2 ? mac[i] != ':' : !isxdigit((unsigned char)mac[i])) return 0;
+        mac[i] = (char)tolower((unsigned char)mac[i]);
+    }
+    snprintf(out, len, "%s", mac);
+    return 1;
+}
+
+static void base64_encode_text(const char *in, char *out, size_t outlen) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t n = strlen(in), i, o = 0;
+    for (i = 0; i < n && o + 5 < outlen; i += 3) {
+        unsigned v = (unsigned char)in[i] << 16;
+        if (i + 1 < n) v |= (unsigned char)in[i + 1] << 8;
+        if (i + 2 < n) v |= (unsigned char)in[i + 2];
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        out[o++] = i + 1 < n ? tbl[(v >> 6) & 63] : '=';
+        out[o++] = i + 2 < n ? tbl[v & 63] : '=';
+    }
+    out[o] = 0;
+}
+
+struct register_values {
+    const char *ip, *client_id, *client_name, *authorization;
+};
+
+/* The template with its tokens filled, like the engine's ipmanager: plain
+ * substitution; a token this doesn't know stays as it is. -1 when the result
+ * doesn't fit. */
+static int register_fill(const char *tpl, const struct register_values *v, char *out, size_t len) {
+    static const char *names[] = {"{IP}", "{clientId}", "{clientName}", "{Authorization}"};
+    const char *vals[4];
+    size_t o = 0, i;
+    vals[0] = v->ip; vals[1] = v->client_id; vals[2] = v->client_name; vals[3] = v->authorization;
+    if (!len) return -1;
+    while (*tpl) {
+        const char *put = NULL;
+        size_t skip = 1, plen;
+        for (i = 0; i < 4; i++) {
+            size_t nl = strlen(names[i]);
+            if (strncmp(tpl, names[i], nl) == 0) {
+                put = vals[i] ? vals[i] : "";
+                skip = nl;
+                break;
+            }
+        }
+        if (!put) {
+            if (o + 1 >= len) return -1;
+            out[o++] = *tpl;
+        } else {
+            plen = strlen(put);
+            if (o + plen >= len) return -1;
+            memcpy(out + o, put, plen);
+            o += plen;
+        }
+        tpl += skip;
+    }
+    out[o] = 0;
+    return 0;
+}
+
+/* The URL template must send to the chosen address and nowhere else:
+ * "http://{IP}" then an optional ":port", then the path. */
+static int register_url_parts(const char *url_tpl, int *port, char *path, size_t path_len) {
+    const char *p;
+    long n = 80;
+    char *end;
+    if (strncmp(url_tpl, "http://{IP}", 11) != 0) return 0;
+    p = url_tpl + 11;
+    if (*p == ':') {
+        n = strtol(p + 1, &end, 10);
+        if (end == p + 1 || n < 1 || n > 65535) return 0;
+        p = end;
+    }
+    if (*p != '/' || strlen(p) >= path_len) return 0;
+    for (end = (char *)p; *end; end++) if ((unsigned char)*end <= ' ' || *end == 0x7f) return 0;
+    *port = (int)n;
+    snprintf(path, path_len, "%s", p);
+    return 1;
+}
+
+/* The template's Header member is a JSON object of strings, such as
+ * {"Authorization":"{Authorization}"}. Each filled header goes into out as
+ * "Name: value\r\n"; one that fills to nothing is left out (no code yet).
+ * 0 when the template isn't one this can send. */
+static int register_headers(const char *tpl, const struct register_values *v, char *out, size_t len) {
+    const char *p = tpl;
+    size_t o = 0;
+    out[0] = 0;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (!*p) return 1; /* no headers */
+    if (*p++ != '{') return 0;
+    for (;;) {
+        char key[48], raw[256], val[256];
+        size_t k = 0, r = 0, i;
+        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (*p == '}') return 1;
+        if (*p++ != '"') return 0;
+        while (*p && *p != '"' && k + 1 < sizeof(key)) key[k++] = *p++;
+        key[k] = 0;
+        if (*p++ != '"') return 0;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p++ != ':') return 0;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p++ != '"') return 0;
+        while (*p && *p != '"' && r + 1 < sizeof(raw)) {
+            if (*p == '\\') return 0;
+            raw[r++] = *p++;
+        }
+        raw[r] = 0;
+        if (*p++ != '"') return 0;
+        if (!k) return 0;
+        for (i = 0; i < k; i++) if (!isalnum((unsigned char)key[i]) && key[i] != '-') return 0;
+        if (strcasecmp(key, "Host") == 0 || strcasecmp(key, "Content-Length") == 0 ||
+            strcasecmp(key, "Connection") == 0 || strcasecmp(key, "Transfer-Encoding") == 0) continue;
+        if (register_fill(raw, v, val, sizeof(val)) != 0 || strpbrk(val, "\r\n")) return 0;
+        if (!val[0]) continue;
+        if (o + k + strlen(val) + 5 >= len) return 0;
+        o += (size_t)snprintf(out + o, len - o, "%s: %s\r\n", key, val);
+    }
+}
+
+/* One HTTP request to the TV. The status code, or -1 when nothing answers at
+ * that address (connection refused or timed out), -2 when the answer isn't
+ * HTTP. The auth cookie from Set-Cookie ("auth=…") goes into cookie. */
+static int register_http(const char *host, int port, const char *method, const char *path, const char *headers,
+        const char *body, char *cookie, size_t cookie_len) {
+    struct sockaddr_in addr;
+    struct timeval tv = {IP_REGISTER_TIMEOUT_S, 0};
+    char req[5120], resp[8192], hostport[32], *line;
+    long long deadline;
+    size_t got = 0, blen = body ? strlen(body) : 0;
+    int fd, flags, n, status;
+    fd_set wf;
+    if (cookie_len) cookie[0] = 0;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) return -1;
+    if (port == 80) snprintf(hostport, sizeof(hostport), "%s", host);
+    else snprintf(hostport, sizeof(hostport), "%s:%d", host, port);
+    n = snprintf(req, sizeof(req),
+        "%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json; charset=UTF-8\r\n%s"
+        "Content-Length: %lu\r\nConnection: close\r\n\r\n",
+        method, path, hostport, headers, (unsigned long)blen);
+    if (n < 0 || (size_t)n + blen >= sizeof(req)) return -2;
+    memcpy(req + n, body ? body : "", blen);
+    n += (int)blen;
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    /* Connect without blocking past the timeout: a TV that's off drops
+     * packets instead of refusing. */
+    flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        int err = 0;
+        socklen_t elen = sizeof(err);
+        struct timeval ctv = {5, 0};
+        if (errno != EINPROGRESS) { close(fd); return -1; }
+        FD_ZERO(&wf);
+        FD_SET(fd, &wf);
+        if (select(fd + 1, NULL, &wf, NULL, &ctv) <= 0 ||
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) { close(fd); return -1; }
+    }
+    fcntl(fd, F_SETFL, flags);
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (hold_send_all(fd, (const unsigned char *)req, (size_t)n) != 0) { close(fd); return -1; }
+    /* One deadline for the whole answer: SO_RCVTIMEO restarts on every
+     * read, and a device that sends a byte at a time would hold the child. */
+    deadline = now_unix_ms() + IP_REGISTER_TIMEOUT_S * 1000LL;
+    while (got < sizeof(resp) - 1 && now_unix_ms() < deadline) {
+        ssize_t r = recv(fd, resp + got, sizeof(resp) - 1 - got, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+        resp[got] = 0;
+        if (strstr(resp, "\r\n\r\n")) break; /* the status and headers are all this needs */
+    }
+    close(fd);
+    resp[got] = 0;
+    if (strncmp(resp, "HTTP/1.", 7) != 0 || got < 12) return -2;
+    status = atoi(resp + 9);
+    if (status < 100 || status > 599) return -2;
+    for (line = strstr(resp, "\r\n"); line && line[2] && !(line[2] == '\r' && line[3] == '\n'); line = strstr(line + 2, "\r\n")) {
+        const char *a = line + 2, *e;
+        if (strncasecmp(a, "Set-Cookie:", 11) != 0) continue;
+        /* The cookie named auth, first in the header; its value only
+         * cookie characters (RFC 6265), so it goes into the engine's JSON
+         * file as it is. Anything else is refused. */
+        for (a += 11; *a == ' ' || *a == '\t'; a++) {}
+        if (strncmp(a, "auth=", 5) != 0) continue;
+        for (e = a + 5; *e > 0x20 && *e < 0x7f && *e != '"' && *e != ',' && *e != ';' && *e != '\\'; e++) {}
+        if (e > a + 5 && (*e == ';' || *e == '\r' || *e == ' ' || *e == '\t') && (size_t)(e - a) < cookie_len) {
+            memcpy(cookie, a, (size_t)(e - a));
+            cookie[e - a] = 0;
+        }
+    }
+    return status;
+}
+
+/* A credentials file written aside and renamed: the old file's mode kept
+ * (0600 for a new one), synced before the rename, nothing appended. */
+static int write_credentials_atomic(const char *path, const char *data, size_t len) {
+    char tmp[256];
+    struct stat st;
+    mode_t mode = stat(path, &st) == 0 ? (st.st_mode & 0777) : 0600;
+    size_t done = 0;
+    int fd;
+    snprintf(tmp, sizeof(tmp), "%s.new", path);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    fchmod(fd, mode);
+    while (done < len) {
+        ssize_t n = write(fd, data + done, len - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { close(fd); unlink(tmp); return -1; }
+        done += (size_t)n;
+    }
+    if (fsync(fd) != 0 || close(fd) != 0 || rename(tmp, path) != 0) { unlink(tmp); return -1; }
+    return 0;
+}
+
+/* Stores the TV's cookie and code for device_id in the engine's cookies file,
+ * keeping every other device's entry; the engine rewrites the file itself (a
+ * renewal, or clearing a refused one), so it is read again right before
+ * writing. 0 on success; -1 when the file holds something this won't
+ * rewrite. */
+static int engine_cookie_store(const char *device_id, const char *cookie, const char *pin) {
+    char *raw, *esc_cookie, *esc_pin, *entry;
+    const char *obj, *obj_end, *p;
+    size_t len = 0, entry_len;
+    char needle[48];
+    int rc = -1;
+    esc_cookie = json_escape_alloc(cookie);
+    esc_pin = json_escape_alloc(pin);
+    entry_len = strlen(device_id) + (esc_cookie ? strlen(esc_cookie) : 0) + (esc_pin ? strlen(esc_pin) : 0) + 64;
+    entry = (char *)malloc(entry_len);
+    if (!esc_cookie || !esc_pin || !entry) goto out;
+    /* json_escape_alloc returns the string with its quotes. */
+    snprintf(entry, entry_len, "\"%s\":{\"{cookie}\":%s,\"{renewpin}\":%s}", device_id, esc_cookie, esc_pin);
+    errno = 0;
+    raw = read_file_alloc(ENGINE_COOKIES, 65536, &len);
+    if (!raw && access(ENGINE_COOKIES, F_OK) == 0) goto out; /* there, but unreadable or too big: keep it */
+    if (!raw && errno != ENOENT) goto out;
+    for (p = raw; p && *p && isspace((unsigned char)*p); p++) {}
+    if (!raw || !*p) {
+        char *fresh = (char *)malloc(entry_len + 16);
+        free(raw);
+        if (!fresh) goto out;
+        snprintf(fresh, entry_len + 16, "{\"cookie\":{%s}}", entry);
+        rc = write_credentials_atomic(ENGINE_COOKIES, fresh, strlen(fresh));
+        free(fresh);
+        goto out;
+    }
+    if (*p != '{' || !find_matching_json(p, '{', '}')) { free(raw); goto out; }
+    obj = json_top_member(raw, "cookie");
+    if (obj && *obj == '[') {
+        /* The engine encodes an emptied table as [] (after clearing a refused
+         * registration): that's an empty object. A non-empty array isn't. */
+        const char *q = obj + 1, *close;
+        while (*q && isspace((unsigned char)*q)) q++;
+        if (*q != ']') { free(raw); goto out; }
+        close = q;
+        if (replace_span(&raw, &len, (size_t)(obj - raw), (size_t)(close + 1 - raw), "{}") != 0) { free(raw); goto out; }
+        obj = json_top_member(raw, "cookie");
+    }
+    if (!obj) {
+        /* Other members but no cookies yet: add the member first. */
+        char *member = (char *)malloc(entry_len + 32);
+        const char *q = p + 1;
+        while (*q && isspace((unsigned char)*q)) q++;
+        if (!member) { free(raw); goto out; }
+        snprintf(member, entry_len + 32, "\"cookie\":{%s}%s", entry, *q == '}' ? "" : ",");
+        rc = replace_span(&raw, &len, (size_t)(p + 1 - raw), (size_t)(p + 1 - raw), member);
+        free(member);
+    } else {
+        if (*obj != '{' || !(obj_end = find_matching_json(obj, '{', '}'))) { free(raw); goto out; }
+        int replaced = 0;
+        snprintf(needle, sizeof(needle), "\"%s\"", device_id);
+        for (p = obj + 1; (p = strstr(p, needle)) != NULL && p < obj_end; p += strlen(needle)) {
+            const char *v = p + strlen(needle), *v_end;
+            while (isspace((unsigned char)*v)) v++;
+            if (*v != ':') continue;
+            v++;
+            while (isspace((unsigned char)*v)) v++;
+            v_end = *v == '{' ? find_matching_json(v, '{', '}') : NULL;
+            if (!v_end || v_end > obj_end) { free(raw); goto out; }
+            /* Replace the whole member: its key and value. raw moves. */
+            rc = replace_span(&raw, &len, (size_t)(p - raw), (size_t)(v_end + 1 - raw), entry);
+            replaced = 1;
+            break;
+        }
+        if (!replaced) {
+            const char *q = obj + 1;
+            char *member = (char *)malloc(entry_len + 4);
+            while (*q && isspace((unsigned char)*q)) q++;
+            if (!member) { free(raw); goto out; }
+            snprintf(member, entry_len + 4, "%s%s", entry, *q == '}' ? "" : ",");
+            rc = replace_span(&raw, &len, (size_t)(obj + 1 - raw), (size_t)(obj + 1 - raw), member);
+            free(member);
+        }
+    }
+    if (rc == 0) rc = write_credentials_atomic(ENGINE_COOKIES, raw, len);
+    free(raw);
+out:
+    free(esc_cookie);
+    free(esc_pin);
+    free(entry);
+    return rc;
+}
+
+/* The code the engine holds for device_id ({renewpin}), for a TV that
+ * registered the hub again without showing one: 1 with it in pin. */
+static int engine_cookie_pin(const char *device_id, char *pin, size_t len) {
+    char *raw = read_file_alloc(ENGINE_COOKIES, 65536, NULL), needle[48];
+    const char *obj, *obj_end, *p;
+    int found = 0;
+    pin[0] = 0;
+    obj = raw ? json_top_member(raw, "cookie") : NULL;
+    obj_end = obj && *obj == '{' ? find_matching_json(obj, '{', '}') : NULL;
+    snprintf(needle, sizeof(needle), "\"%s\"", device_id);
+    for (p = obj_end ? obj + 1 : NULL; p && (p = strstr(p, needle)) != NULL && p < obj_end; p += strlen(needle)) {
+        const char *v = p + strlen(needle), *v_end;
+        while (isspace((unsigned char)*v)) v++;
+        if (*v != ':') continue;
+        for (v++; isspace((unsigned char)*v); v++) {}
+        v_end = *v == '{' ? find_matching_json(v, '{', '}') : NULL;
+        found = v_end && json_string_range(v, v_end, "{renewpin}", pin, len);
+        break;
+    }
+    free(raw);
+    return found;
+}
+
+/* A Bluetooth address as aa:bb:cc:dd:ee:ff (either case), not all zeros. */
+static int bt_address_ok(const char *a) {
+    size_t i;
+    if (!a || strlen(a) != 17 || strcmp(a, "00:00:00:00:00:00") == 0) return 0;
+    for (i = 0; i < 17; i++) if (i % 3 == 2 ? a[i] != ':' : !isxdigit((unsigned char)a[i])) return 0;
+    return 1;
+}
+
+/* DeviceList's BTAddress for the device, which the Bluetooth pre-connect
+ * (find_ir_bluetooth_target) uses: set to the address the engine paired. */
+static int device_bt_address_set(const char *device_id, const char *address) {
+    char *raw, quoted[24];
+    const char *p;
+    size_t len;
+    long wanted = strtol(device_id, NULL, 10);
+    int rc = -1;
+    raw = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &len);
+    for (p = raw; p && (p = strstr(p, "\"Device\":{")) != NULL;) {
+        const char *dev_obj = strchr(p, '{');
+        const char *dev_end = dev_obj ? find_matching_json(dev_obj, '{', '}') : NULL;
+        const char *k, *v, *v_end;
+        if (!dev_obj || !dev_end) break;
+        p = dev_end + 1;
+        if (json_long_range(dev_obj, dev_end, "Id-", 0) != wanted) continue;
+        k = find_key_range(dev_obj, dev_end, "BTAddress");
+        v = k ? strchr(k + strlen("\"BTAddress\""), ':') : NULL;
+        if (!v || v >= dev_end) break;
+        for (v++; v < dev_end && isspace((unsigned char)*v); v++) {}
+        if (strncmp(v, "null", 4) == 0) v_end = v + 4;
+        else if (*v == '"' && (v_end = strchr(v + 1, '"')) != NULL && v_end < dev_end) v_end++;
+        else break;
+        snprintf(quoted, sizeof(quoted), "\"%s\"", address);
+        backup_resources();
+        if (replace_span(&raw, &len, (size_t)(v - raw), (size_t)(v_end - raw), quoted) == 0 &&
+            (rc = write_file_atomic(DEVICE_LIST, raw, len)) == 0) request_resource_reload();
+        break;
+    }
+    free(raw);
+    return rc;
+}
+
+/* An engine Bluetooth pairing call for the device: its reply code (-1 when
+ * the engine didn't answer), the reply in reply. */
+static int engine_bt_call(const char *cmd, const char *device_id, char *reply, size_t len) {
+    char params[64];
+    snprintf(params, sizeof(params), "{\"deviceId\":\"%s\"}", device_id);
+    if (harmony_hbus_call(cmd, params, reply, len) != 0 && !strstr(reply, "\"code\"")) return -1;
+    return engine_reply_code_or(reply, -1);
+}
+
+/* Ends what start began: the hub stops being discoverable, and the time
+ * limit below has nothing left to do. */
+static void bt_discoverable_off(void) {
+    char out[1024];
+    unlink(BT_PAIRING_SESSION);
+    run_cmd_timed(BT_DISCOVERABLE_OFF_CMD, out, sizeof(out), BT_CMD_TIMEOUT_MS);
+}
+
+static int spawn_detached(const char *cmd); /* no inherited descriptors */
+
+/* A tab that closes or loses the network during "select" never cancels, so
+ * start also leaves a timer: after BT_PAIRING_LIMIT_S it turns
+ * discoverability off, unless finish, cancel or a newer start came first
+ * (each replaces or removes the session file, which holds a token). */
+static void bt_pairing_time_limit(void) {
+    char token[48], cmd[1024];
+    FILE *f;
+    snprintf(token, sizeof(token), "%ld-%ld", (long)getpid(), (long)time(NULL));
+    f = fopen(BT_PAIRING_SESSION, "w");
+    if (!f) return;
+    fputs(token, f);
+    fclose(f);
+    snprintf(cmd, sizeof(cmd),
+        "sleep %d; if [ \"$(cat " BT_PAIRING_SESSION " 2>/dev/null)\" = '%s' ]; then rm -f " BT_PAIRING_SESSION "; "
+        BT_DISCOVERABLE_OFF_CMD "; fi",
+        BT_PAIRING_LIMIT_S, token);
+    /* Detached, not "cmd &": a background shell would keep this request's
+     * socket open, so the reply wouldn't end until the timer did. */
+    (void)spawn_detached(cmd);
+}
+
+static void send_pairing_reply(int fd, const char *status, const char *step, const char *error, const char *extra) {
+    FILE *f = send_json_start(fd, status);
+    if (!f) return;
+    fprintf(f, "{\"ok\":%s", error ? "false" : "true");
+    if (step) fprintf(f, ",\"step\":\"%s\"", step);
+    if (error) {
+        fputs(",\"error\":", f);
+        json_write_string(f, error);
+    }
+    if (extra) fputs(extra, f);
+    fputs("}\n", f);
+    fclose(f);
+}
+
+/* The device a pairing request names, as a pair target of a kind these
+ * routes pair; 0 after answering the request when it isn't one. */
+static int pairing_request_target(int fd, const struct request *req, struct pair_target *t) {
+    char device_id[24];
+    if (json_top_string(req->body ? req->body : "", "deviceId", device_id, sizeof(device_id)) != 1 || !device_id[0]) {
+        send_pairing_reply(fd, "400 Bad Request", NULL, "Say which device: deviceId.", NULL);
+        return 0;
+    }
+    if (!pair_target_load(device_id, t)) {
+        send_pairing_reply(fd, "404 Not Found", NULL, "There's no such device on this hub.", NULL);
+        return 0;
+    }
+    if (!t->kind || (strcmp(t->kind, "ip-register") != 0 && strcmp(t->kind, "bluetooth") != 0)) {
+        send_pairing_reply(fd, "409 Conflict", NULL,
+            "This device doesn't pair here. Network TVs and LG TVs pair from their own pages.", NULL);
+        return 0;
+    }
+    return 1;
+}
+
+/* The ip-register request: code "" for the first one (the TV shows a code). */
+static int ip_register_send(int fd, const struct pair_target *t, const char *host, const char *code, char *cookie, size_t cookie_len) {
+    char client_id[24], auth[64], basic[32], path[512], filled[640], headers[1536], body[2560];
+    struct register_values v;
+    int port, status;
+    if (t->too_long || !register_url_parts(t->url, &port, path, sizeof(path)) ||
+        !(t->method[0] == 0 || strcmp(t->method, "POST") == 0 || strcmp(t->method, "GET") == 0)) {
+        send_pairing_reply(fd, "409 Conflict", NULL,
+            "This device's pairing details aren't a kind the hub can send.", NULL);
+        return -3;
+    }
+    if (!hub_client_id(client_id, sizeof(client_id))) {
+        send_pairing_reply(fd, "500 Internal Server Error", NULL, "The hub couldn't read its own network address.", NULL);
+        return -3;
+    }
+    auth[0] = 0;
+    if (code && code[0]) {
+        char userpass[16];
+        snprintf(userpass, sizeof(userpass), ":%s", code);
+        base64_encode_text(userpass, basic, sizeof(basic));
+        snprintf(auth, sizeof(auth), "Basic %s", basic);
+    }
+    v.ip = host;
+    v.client_id = client_id;
+    v.client_name = IP_REGISTER_CLIENT_NAME;
+    v.authorization = auth;
+    /* The path keeps the template's tokens until here. */
+    if (register_fill(path, &v, filled, sizeof(filled)) != 0 || strpbrk(filled, " \r\n") ||
+        register_fill(t->body, &v, body, sizeof(body)) != 0 ||
+        !register_headers(t->header, &v, headers, sizeof(headers))) {
+        send_pairing_reply(fd, "409 Conflict", NULL,
+            "This device's pairing details aren't a kind the hub can send.", NULL);
+        return -3;
+    }
+    status = register_http(host, port, t->method[0] ? t->method : "POST", filled, headers, body, cookie, cookie_len);
+    memset(auth, 0, sizeof(auth));
+    memset(basic, 0, sizeof(basic));
+    return status;
+}
+
+static void ip_register_unreachable(int fd, const char *host, int status) {
+    char msg[256];
+    if (status == -1) {
+        snprintf(msg, sizeof(msg), "Nothing answered at %s. Check that the TV is on and the address is right.", host);
+    } else if (status == 403) {
+        snprintf(msg, sizeof(msg), "The TV refused. Turn on its IP control: on a Sony, Settings, Network, Home network, "
+            "IP control, then set Authentication to Normal (or Normal and Pre-Shared Key).");
+    } else if (status == 404) {
+        snprintf(msg, sizeof(msg), "The device at %s doesn't take pairing requests. Check the address is the TV's.", host);
+    } else if (status < 100) {
+        snprintf(msg, sizeof(msg), "The device at %s didn't answer like a TV. Check the address is the TV's.", host);
+    } else if (status == 200) {
+        snprintf(msg, sizeof(msg), "The TV accepted the hub but sent no registration back. Try again.");
+    } else {
+        snprintf(msg, sizeof(msg), "The TV answered %d. Check the address is the TV's, and try again.", status);
+    }
+    send_pairing_reply(fd, "502 Bad Gateway", NULL, msg, NULL);
+}
+
+/* The TV registered the hub: keep the cookie and code where the engine
+ * reads them, and reload the engine so it does. */
+static void ip_register_done(int fd, const struct pair_target *t, const char *cookie, const char *code) {
+    if (engine_cookie_store(t->device_id, cookie, code) != 0) {
+        send_pairing_reply(fd, "500 Internal Server Error", NULL,
+            "The TV accepted the hub, but the hub couldn't save it. Try again.", NULL);
+        return;
+    }
+    request_resource_reload_names("all\n");
+    pairing_marker_remove(t->device_id);
+    send_pairing_reply(fd, "200 OK", "done", NULL, ",\"reloading\":true");
+}
+
+/* The engine paired the device (bluetoothpairing answered 200 with its
+ * address): DeviceList gets the address for the pre-connect, and the hub
+ * stops being discoverable.
+ *
+ * #308: pairing again from Settings goes through bluetoothunpairing first.
+ * That removes the engine's btAddresses entry but leaves properties.btAddress,
+ * so bluetoothpairing connects to the same address, compares equal, and writes
+ * nothing (device.lua:492-500). The entry the screen remotes need would stay
+ * gone until the next reboot. Put it back now, after every successful pair. */
+static int bt_link_key_present(const char *address);
+
+/* bluetoothd can write linkkeys just after bluetoothpairing answers, and
+ * repair_engine_bt_pairing_records() only records a device BlueZ has a key
+ * for. Retry for a short, bounded time when the key is not there yet. The
+ * child is detached: the pairing reply must not wait on the radio. */
+static void bt_pairing_record_retry(const char *address) {
+    static const unsigned char delays_s[] = {1, 2, 4};
+    char peer[32];
+    pid_t pid;
+    size_t i;
+
+    if (!bt_address_ok(address)) return;
+    snprintf(peer, sizeof(peer), "%s", address);
+    pid = fork();
+    if (pid != 0) return;
+    /* No request descriptors: the reply must end without this child. */
+    setsid();
+    for (i = 0; i < 256; i++) close((int)i);
+    for (i = 0; i < sizeof(delays_s); i++) {
+        sleep(delays_s[i]);
+        if (bt_link_key_present(peer)) {
+            repair_engine_bt_pairing_records();
+            break;
+        }
+    }
+    _exit(0);
+}
+
+/* Rebuild the record right after a successful engine pair. The reply carries
+ * the address the engine connected to; the DeviceList address is the fallback
+ * for a reply that leaves it out. */
+static void bt_pairing_record_after_pair(const struct pair_target *t, const char *reply) {
+    char address[32];
+    const char *paired = t->bt_address;
+
+    if (json_string_range(reply, NULL, "bdaddr", address, sizeof(address)) && bt_address_ok(address)) {
+        paired = address;
+    }
+    repair_engine_bt_pairing_records();
+    /* The engine wrote it, or it is already there, when BlueZ has the key.
+     * Otherwise bluetoothd may not have saved linkkeys yet: retry. */
+    if (bt_address_ok(paired) && !bt_link_key_present(paired)) bt_pairing_record_retry(paired);
+}
+
+static void bt_paired(int fd, const struct pair_target *t, const char *reply) {
+    char address[32];
+    if (json_string_range(reply, NULL, "bdaddr", address, sizeof(address)) && bt_address_ok(address) &&
+        strcasecmp(address, t->bt_address) != 0) {
+        device_bt_address_set(t->device_id, address);
+    }
+    bt_pairing_record_after_pair(t, reply);
+    bt_discoverable_off();
+    pairing_marker_remove(t->device_id);
+    send_pairing_reply(fd, "200 OK", "done", NULL, NULL);
+}
+
+/* POST /api/pairing/start {deviceId, host?}: the device shows a code
+ * (ip-register, "code") or offers "Harmony Keyboard" (bluetooth, "select"). */
+static void render_pairing_start(int fd, const struct request *req) {
+    struct pair_target t;
+    char reply[2048];
+    if (!pairing_request_target(fd, req, &t)) return;
+    if (strcmp(t.kind, "ip-register") == 0) {
+        char host[32], cookie[512];
+        int status;
+        if (json_top_string(req->body, "host", host, sizeof(host)) != 1 || !pairing_host_allowed(host)) {
+            send_pairing_reply(fd, "400 Bad Request", NULL,
+                "Give the TV's address on your network, four numbers such as 192.168.1.40.", NULL);
+            return;
+        }
+        status = ip_register_send(fd, &t, host, "", cookie, sizeof(cookie));
+        if (status == -3) return;
+        if (status == 401) {
+            send_pairing_reply(fd, "200 OK", "code", NULL, NULL);
+        } else if (status == 200 && cookie[0]) {
+            /* The TV registered the hub without a code: it knows this hub
+             * already. The engine renews with the code it was paired with,
+             * so keep that one; without one, the TV has to forget the hub. */
+            char pin[16];
+            if (engine_cookie_pin(t.device_id, pin, sizeof(pin))) {
+                ip_register_done(fd, &t, cookie, pin);
+            } else {
+                send_pairing_reply(fd, "409 Conflict", NULL,
+                    "The TV knows this hub already, so it shows no code, and the hub needs one to keep the TV "
+                    "registered. On the TV, remove “Logitech Harmony” from its remote devices (on a Sony: "
+                    "Settings, Network, Home network, Remote device settings, Deregister remote device), then "
+                    "start again.", ",\"alreadyRegistered\":true");
+            }
+            memset(pin, 0, sizeof(pin));
+        } else {
+            ip_register_unreachable(fd, host, status);
+        }
+        memset(cookie, 0, sizeof(cookie));
+        return;
+    }
+    /* bluetooth: clear the old target, then advertise. */
+    stop_bt_pair_agent(); /* one pairing at a time on the radio */
+    engine_bt_call("harmony.engine?bluetoothunpairing", t.device_id, reply, sizeof(reply));
+    switch (engine_bt_call("harmony.engine?bluetoothpairing", t.device_id, reply, sizeof(reply))) {
+    case 401:
+        bt_pairing_time_limit();
+        send_pairing_reply(fd, "200 OK", "select", NULL, NULL);
+        return;
+    case 200: /* it connected at once */
+        bt_paired(fd, &t, reply);
+        return;
+    default: {
+        char extra[48];
+        snprintf(extra, sizeof(extra), ",\"engineCode\":%d", engine_reply_code_or(reply, 0));
+        bt_discoverable_off();
+        send_pairing_reply(fd, "502 Bad Gateway", NULL, "The hub couldn't start Bluetooth pairing. Try again.", extra);
+        return;
+    }
+    }
+}
+
+/* POST /api/pairing/finish {deviceId, host?, code?}: ip-register sends the
+ * code; bluetooth asks the engine whether the device picked the hub. */
+static void render_pairing_finish(int fd, const struct request *req) {
+    struct pair_target t;
+    char reply[2048];
+    if (!pairing_request_target(fd, req, &t)) return;
+    if (strcmp(t.kind, "ip-register") == 0) {
+        char host[32], code[12], cookie[512];
+        size_t i, n;
+        int status;
+        if (json_top_string(req->body, "host", host, sizeof(host)) != 1 || !pairing_host_allowed(host)) {
+            send_pairing_reply(fd, "400 Bad Request", NULL,
+                "Give the TV's address on your network, four numbers such as 192.168.1.40.", NULL);
+            return;
+        }
+        n = json_top_string(req->body, "code", code, sizeof(code)) == 1 ? strlen(code) : 0;
+        for (i = 0; i < n; i++) if (!isdigit((unsigned char)code[i])) n = 0;
+        if (n < 4 || n > 8) {
+            send_pairing_reply(fd, "400 Bad Request", NULL, "Type the code from the TV: 4 digits.", NULL);
+            return;
+        }
+        status = ip_register_send(fd, &t, host, code, cookie, sizeof(cookie));
+        if (status == -3) {
+            memset(code, 0, sizeof(code));
+            return;
+        }
+        if (status == 200 && cookie[0]) {
+            ip_register_done(fd, &t, cookie, code);
+        } else if (status == 200) {
+            send_pairing_reply(fd, "502 Bad Gateway", NULL,
+                "The TV accepted the code but sent no registration back. Try again.", NULL);
+        } else if (status == 401) {
+            /* A Sony shows a new code after a wrong one. */
+            send_pairing_reply(fd, "409 Conflict", NULL,
+                "The TV didn't accept that code. Ask for a new one and type it.", ",\"wrongCode\":true");
+        } else {
+            ip_register_unreachable(fd, host, status);
+        }
+        memset(code, 0, sizeof(code));
+        memset(cookie, 0, sizeof(cookie));
+        return;
+    }
+    switch (engine_bt_call("harmony.engine?bluetoothpairing", t.device_id, reply, sizeof(reply))) {
+    case 200:
+        bt_paired(fd, &t, reply);
+        return;
+    case 401:
+        send_pairing_reply(fd, "200 OK", "select", NULL, ",\"waiting\":true");
+        return;
+    default: {
+        char extra[48];
+        snprintf(extra, sizeof(extra), ",\"engineCode\":%d", engine_reply_code_or(reply, 0));
+        bt_discoverable_off();
+        send_pairing_reply(fd, "502 Bad Gateway", NULL, "The hub couldn't check the pairing. Try again.", extra);
+        return;
+    }
+    }
+}
+
+/* POST /api/pairing/cancel {deviceId}: stop offering the hub over
+ * Bluetooth. Start's bluetoothunpairing made the engine forget the device,
+ * but the device keeps its bond: once the link is up, bluetoothpairing
+ * answers 200 and the engine saves the address again. The link may still be
+ * up; if not (the device went to sleep), the hub connects to the address in
+ * DeviceList, as before a send, and asks again. So a cancelled pairing
+ * loses nothing. Nothing to undo for ip-register. */
+static void render_pairing_cancel(int fd, const struct request *req) {
+    struct pair_target t;
+    char reply[2048], detail[256];
+    if (!pairing_request_target(fd, req, &t)) return;
+    if (strcmp(t.kind, "bluetooth") == 0) {
+        int code = engine_bt_call("harmony.engine?bluetoothpairing", t.device_id, reply, sizeof(reply));
+        if (code != 200 && bt_address_ok(t.bt_address) &&
+            ensure_ir_bluetooth_connection(t.device_id, detail, sizeof(detail)) >= 0) {
+            code = engine_bt_call("harmony.engine?bluetoothpairing", t.device_id, reply, sizeof(reply));
+        }
+        if (code == 200) {
+            bt_paired(fd, &t, reply);
+            return;
+        }
+        bt_discoverable_off();
+    }
+    send_pairing_reply(fd, "200 OK", NULL, NULL, NULL);
+}
+
+/* One SSDP answer: -1 when it isn't about the search target (some devices
+ * answer every search), else 1 when its USN line carries the UDN, 0 when
+ * not. buf is changed (the USN line is cut at its end). */
+static int ssdp_answer_match(char *buf, const char *search, const char *udn) {
+    char *usn, *eol;
+    if (!ci_find(buf, search)) return -1;
+    usn = (char *)ci_find(buf, "\nUSN:");
+    if (!usn) return 0;
+    eol = strpbrk(usn + 1, "\r\n");
+    if (eol) *eol = 0;
+    return ci_find(usn, udn) != NULL;
+}
+
+/* GET /api/pairing/find?deviceId=: where the device is on the network, by
+ * an SSDP search for its search target, matched by its UDN. found lists
+ * each private address that answered; match is true for the device's own.
+ * searched is false when DeviceList says nothing to search for. */
+static void render_pairing_find(int fd, const struct request *req) {
+    struct pair_target t;
+    char device_id[24], hosts[16][16];
+    int matches[16], nhosts = 0, i, s = -1;
+    FILE *f;
+    const char *q = strchr(req->path, '?');
+    device_id[0] = 0;
+    if (q && strncmp(q + 1, "deviceId=", 9) == 0) {
+        size_t n = strspn(q + 10, "0123456789");
+        if (n > 0 && n < sizeof(device_id)) {
+            memcpy(device_id, q + 10, n);
+            device_id[n] = 0;
+        }
+    }
+    if (!device_id[0] || !pair_target_load(device_id, &t)) {
+        send_pairing_reply(fd, "404 Not Found", NULL, "There's no such device on this hub.", NULL);
+        return;
+    }
+    if (t.search[0] && t.udn[0] && (s = socket(AF_INET, SOCK_DGRAM, 0)) >= 0) {
+        char msg[512];
+        struct sockaddr_in to;
+        struct ifaddrs *ifs = NULL, *a;
+        long long until;
+        unsigned char ttl = 2;
+        int n = snprintf(msg, sizeof(msg),
+            "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: %s\r\n\r\n", t.search);
+        memset(&to, 0, sizeof(to));
+        to.sin_family = AF_INET;
+        to.sin_port = htons(1900);
+        inet_pton(AF_INET, "239.255.255.250", &to.sin_addr);
+        setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+        /* Ask on every LAN interface: the hub has no default route. */
+        if (getifaddrs(&ifs) == 0) {
+            for (a = ifs; a; a = a->ifa_next) {
+                struct in_addr via;
+                if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET || (a->ifa_flags & IFF_LOOPBACK) ||
+                    !(a->ifa_flags & IFF_UP)) continue;
+                via = ((struct sockaddr_in *)a->ifa_addr)->sin_addr;
+                setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &via, sizeof(via));
+                sendto(s, msg, (size_t)n, 0, (struct sockaddr *)&to, sizeof(to));
+            }
+            freeifaddrs(ifs);
+        }
+        sendto(s, msg, (size_t)n, 0, (struct sockaddr *)&to, sizeof(to));
+        until = now_unix_ms() + SSDP_WAIT_MS;
+        while (nhosts < 16) {
+            char buf[1536], host[16];
+            int match;
+            struct sockaddr_in from;
+            socklen_t flen = sizeof(from);
+            long long left = until - now_unix_ms();
+            struct timeval tv;
+            fd_set rf;
+            ssize_t got;
+            int dup = 0;
+            if (left <= 0) break;
+            tv.tv_sec = (time_t)(left / 1000);
+            tv.tv_usec = (suseconds_t)((left % 1000) * 1000);
+            FD_ZERO(&rf);
+            FD_SET(s, &rf);
+            if (select(s + 1, &rf, NULL, NULL, &tv) <= 0) break;
+            got = recvfrom(s, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from, &flen);
+            if (got <= 0) continue;
+            buf[got] = 0;
+            if (!inet_ntop(AF_INET, &from.sin_addr, host, sizeof(host)) || !pairing_host_allowed(host)) continue;
+            if ((match = ssdp_answer_match(buf, t.search, t.udn)) < 0) continue;
+            for (i = 0; i < nhosts; i++) if (strcmp(hosts[i], host) == 0) dup = 1;
+            if (dup) {
+                for (i = 0; i < nhosts; i++)
+                    if (strcmp(hosts[i], host) == 0 && match) matches[i] = 1;
+                continue;
+            }
+            snprintf(hosts[nhosts], sizeof(hosts[nhosts]), "%s", host);
+            matches[nhosts] = match;
+            nhosts++;
+        }
+        close(s);
+    }
+    f = send_json_start(fd, "200 OK");
+    if (!f) return;
+    fprintf(f, "{\"ok\":true,\"searched\":%s,\"found\":[", t.search[0] && t.udn[0] ? "true" : "false");
+    for (i = 0; i < nhosts; i++)
+        fprintf(f, "%s{\"host\":\"%s\",\"match\":%s}", i ? "," : "", hosts[i], matches[i] ? "true" : "false");
+    fputs("]}\n", f);
+    fclose(f);
 }
 
 static int hold_send_all(int fd, const unsigned char *data, size_t len) {
@@ -7521,7 +9271,7 @@ static void hold_run(const char *hold_id, const char *device_id, const char *com
     long lease_size, size;
     const char *ended = NULL;
     struct hold_rx *rx = calloc(1, sizeof(*rx));
-    int fd, seq = 0, bt;
+    int fd, seq = 0, bt, bt_failed = 0;
     err[0] = 0;
     snprintf(id_prefix, sizeof(id_prefix), "codex-hold-%s", hold_id);
     {
@@ -7540,6 +9290,7 @@ static void hold_run(const char *hold_id, const char *device_id, const char *com
     bt = ensure_ir_bluetooth_connection(device_id, bt_detail, sizeof(bt_detail));
     if (bt < 0) {
         snprintf(err, sizeof(err), "%s", bt_detail[0] ? bt_detail : "Bluetooth target could not be connected.");
+        bt_failed = 1;
         goto fail;
     }
     repair_known_protocols_for_current_commands();
@@ -7627,6 +9378,9 @@ static void hold_run(const char *hold_id, const char *device_id, const char *com
     close(fd);
     free(rx);
     log_ir_event("api-hold", hold_id, device_id, command, err[0] ? err : "release");
+    /* Only a hold that ran its course clears a marker: a refusal can come
+     * after the press was answered. */
+    if (!err[0]) pairing_marker_clear(device_id, command);
     if (err[0]) hold_write_file(hold_id, "error", err);
     else if (ended) hold_write_file(hold_id, "ended", ended);
     hold_unlink(hold_id, "lease");
@@ -7636,7 +9390,8 @@ static void hold_run(const char *hold_id, const char *device_id, const char *com
 fail:
     free(rx);
     log_ir_event("api-hold", hold_id, device_id, command, err);
-    if (write(report_fd, "error ", 6) < 0 || write(report_fd, err, strlen(err)) < 0) {}
+    if (write(report_fd, bt_failed ? "bterror " : "error ", bt_failed ? 8 : 6) < 0 ||
+        write(report_fd, err, strlen(err)) < 0) {}
     close(report_fd);
     hold_unlink(hold_id, "lease");
     hold_unlink(hold_id, "release");
@@ -7644,7 +9399,8 @@ fail:
 }
 
 /* Start a hold: returns 0 once the press is out, -2 if a newer press took
- * over first (nothing was sent), else -1 with the reason. */
+ * over first (nothing was sent), -3 if the Bluetooth connect before it
+ * failed, else -1 with the reason. */
 static int hold_start(const char *hold_id, const char *device_id, const char *command, char *out, size_t outlen) {
     char lock_path[160];
     int pipefd[2], fd, lock_fd;
@@ -7736,6 +9492,10 @@ static int hold_start(const char *hold_id, const char *device_id, const char *co
         memmove(out, out + 5, strlen(out + 5) + 1);
         return -2;
     }
+    if (strncmp(out, "bterror ", 8) == 0) {
+        memmove(out, out + 8, strlen(out + 8) + 1);
+        return -3;
+    }
     if (strncmp(out, "error ", 6) == 0) {
         memmove(out, out + 6, strlen(out + 6) + 1);
     } else {
@@ -7789,9 +9549,205 @@ static void hold_release(const char *hold_id) {
     if (hold_file_exists(hold_id, "lease")) hold_write_file(hold_id, "release", "1");
 }
 
+/* A stored Raw command is Harmony timing text: F<freqHex> then P/S<hex>
+ * mark/space pairs, what harmonyRawFromTimings builds. Anything else –
+ * notably an ir.cap status envelope {"cmd":"ir.cap",...} – can never fire,
+ * so the store paths refuse it instead of saving a dead command. */
+static int is_harmony_raw(const char *s) {
+    size_t n, i;
+    if (!s || s[0] != 'F') return 0;
+    n = strlen(s);
+    if (n < 4 || n > 4096) return 0;
+    i = 1;
+    while (i < n && isxdigit((unsigned char)s[i])) i++;
+    if (i <= 1 || i >= n) return 0;
+    while (i < n) {
+        size_t start;
+        char c = s[i];
+        if (c != 'P' && c != 'S' && c != 'p' && c != 's') return 0;
+        i++;
+        start = i;
+        while (i < n && isxdigit((unsigned char)s[i])) i++;
+        if (i == start) return 0;
+    }
+    return 1;
+}
+
+/* True when an ir.cap reply carries no timing data: blank, the hub's
+ * no-payload wording, an empty data envelope, or a status-only
+ * {"cmd":"ir.cap","code":...} envelope. The websocket path drops hal's
+ * binary timing tail, so a bare status envelope is all that path ever
+ * delivers; it must never be stored as a Raw command. */
+static int capture_reply_is_empty(const char *s) {
+    if (!s) return 1;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (!*s) return 1;
+    if (contains_ci(s, "no payload") || contains_ci(s, "returned no") ||
+        contains_ci(s, "timeout") || contains_ci(s, "timed out")) return 1;
+    if (is_harmony_raw(s)) return 0;
+    if (strstr(s, "G:")) return 0;
+    return 1;
+}
+
+/* Split a codex_hal_ltcp --bin-hex reply ("<json>\nBINHEX:<hex>\n", or plain
+ * JSON when no binary arrived) into its parts. Returns 1 with binary hex,
+ * 0 without, -1 on no reply. */
+static int split_bin_hex_reply(const char *reply, char *json, size_t jsonlen, char *hex, size_t hexlen) {
+    const char *marker, *h;
+    size_t n;
+    if (json && jsonlen) json[0] = 0;
+    if (hex && hexlen) hex[0] = 0;
+    if (!reply) return -1;
+    while (*reply && isspace((unsigned char)*reply)) reply++;
+    if (!*reply) return -1;
+    marker = strstr(reply, "BINHEX:");
+    if (!marker) {
+        if (json && jsonlen) copy_text(json, jsonlen, reply);
+        return 0;
+    }
+    if (json && jsonlen) {
+        n = (size_t)(marker - reply);
+        while (n && isspace((unsigned char)reply[n - 1])) n--;
+        if (n >= jsonlen) n = jsonlen - 1;
+        memcpy(json, reply, n);
+        json[n] = 0;
+    }
+    h = marker + 7;
+    if (hex && hexlen) {
+        size_t w = 0;
+        while (*h && w + 1 < hexlen) {
+            if (!isspace((unsigned char)*h)) hex[w++] = *h;
+            h++;
+        }
+        hex[w] = 0;
+    }
+    return 1;
+}
+
+/* Decode hal's ir.cap u16 timing array into Harmony F...P/S... timing text.
+ * Layout, from hal's ir_read (0x423fa4), its edge sampler (0x423250) and
+ * update_symbol (0x423108); hal samples at 1500 ns per bit and scales every
+ * duration to microseconds:
+ *   word 0  first carrier pulse width (us)
+ *   word 1  first mark (us)
+ *   word 2  carrier pulses in the first mark (a count, not scaled)
+ *   then    S0 M1 S1 M2 ... Mn Tail
+ * Each Sk is mark k PLUS the gap after it (the sampler adds the gap run to
+ * the mark's total), so the space is Sk - Mk. Tail is the bare trailing
+ * silence. A value above 0x8000 goes out as 0x8000 chunks, each followed by
+ * a flag word (0x0000 inside a space, 0x8000 inside a mark), then the
+ * remainder. hal reports no carrier frequency; it is derived the way hal's
+ * own loopback test does: pulses-1 periods span mark0 minus one pulse.
+ * Returns 0 on success. */
+static int hal_timings_to_raw(const unsigned char *bytes, size_t len, char *out, size_t outlen) {
+    unsigned long vals[2100];
+    size_t nvals = 0, wi, nwords, i, pos = 0, nraw = 0;
+    unsigned long pulse_w, mark0, pulses, freq = 38000UL;
+    unsigned long last_mark, pending = 0;
+    int n;
+    if (!bytes || !out || outlen < 8 || (len % 2) != 0) return -1;
+    nwords = len / 2;
+    if (nwords < 4 || nwords > 2050) return -1;
+    pulse_w = ((unsigned long)bytes[0] << 8) | bytes[1];
+    mark0 = ((unsigned long)bytes[2] << 8) | bytes[3];
+    pulses = ((unsigned long)bytes[4] << 8) | bytes[5];
+    if (mark0 == 0 || mark0 > 0xFFFFFUL) return -1;
+    if (pulses > 1 && mark0 > pulse_w) {
+        unsigned long long span = (unsigned long long)(mark0 - pulse_w);
+        unsigned long long f = ((unsigned long long)(pulses - 1) * 1000000ULL + span / 2) / span;
+        if (f >= 10000ULL && f <= 62500ULL) freq = (unsigned long)f;
+    }
+    vals[nvals++] = mark0;
+    last_mark = mark0;
+    /* Undo the 0x8000 chunking; after the header, durations alternate
+     * space, mark, ..., ending on the tail (a space). A space is held until
+     * the next mark proves it was an Sk, not the tail. */
+    for (wi = 3; wi < nwords; wi++) {
+        unsigned long acc = 0, w, dur;
+        int is_mark = (nraw % 2) != 0;
+        for (;;) {
+            w = ((unsigned long)bytes[wi * 2] << 8) | bytes[wi * 2 + 1];
+            if (w == 0x8000UL && wi + 2 < nwords) {
+                unsigned long flag = ((unsigned long)bytes[wi * 2 + 2] << 8) | bytes[wi * 2 + 3];
+                if (flag == (is_mark ? 0x8000UL : 0x0000UL)) {
+                    acc += 0x8000UL;
+                    wi += 2;
+                    continue;
+                }
+            }
+            break;
+        }
+        dur = acc + w;
+        nraw++;
+        if (!is_mark) {
+            pending = dur;
+            continue;
+        }
+        /* pending was S(k) = mark k + gap k. */
+        if (pending <= last_mark) return -1;
+        if (nvals + 2 > sizeof(vals) / sizeof(vals[0])) return -1;
+        vals[nvals++] = pending - last_mark;
+        vals[nvals++] = dur ? dur : 1;
+        last_mark = dur;
+    }
+    /* S0 M1 ... Mn Tail: an odd count; the held space is the bare tail. */
+    if ((nraw % 2) == 0) return -1;
+    if (nvals >= sizeof(vals) / sizeof(vals[0])) return -1;
+    vals[nvals++] = pending ? pending : 1;
+    for (i = 0; i < nvals; i++) {
+        if (vals[i] > 0xFFFFFUL) vals[i] = 0xFFFFFUL;
+    }
+    if ((nvals % 2) != 0) return -1;
+    if (7 + nvals * 6 >= outlen || 7 + nvals * 6 > 4096) return -1;
+    n = snprintf(out, outlen, "F%lX", freq);
+    if (n < 0 || (size_t)n >= outlen) return -1;
+    pos = (size_t)n;
+    for (i = 0; i < nvals; i++) {
+        n = snprintf(out + pos, outlen - pos, "%c%lX", (i % 2 == 0) ? 'P' : 'S', vals[i]);
+        if (n < 0 || (size_t)n >= outlen - pos) return -1;
+        pos += (size_t)n;
+    }
+    return 0;
+}
+
+/* Capture through hal directly: hal's binary timing tail never survives the
+ * websocket path (its sendResponse drops response.data.binary), so ir.cap
+ * over codex_hbus only ever returns the status envelope. Returns 0 with the
+ * Harmony timing text in raw, or -1 when nothing usable arrived. */
+static int capture_ir_via_hal(char *raw, size_t rawlen) {
+    char reply[16384], json[512], hex[9000];
+    unsigned char bytes[4100];
+    size_t nbytes = 0, i;
+    char cmd[256];
+    int split;
+    if (!raw || rawlen < 8) return -1;
+    raw[0] = 0;
+    snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " 'ir.cap' '{\"timeout\":15000}' 20 --bin-hex 2>&1");
+    run_cmd(cmd, reply, sizeof(reply));
+    split = split_bin_hex_reply(reply, json, sizeof(json), hex, sizeof(hex));
+    if (split < 0 || !hex[0] || (strlen(hex) & 1) != 0) return -1;
+    if (strstr(json, "\"code\"") && json_int(json, "code", -1) != 200) return -1;
+    for (i = 0; i < strlen(hex); i += 2) {
+        int hi = hexval(hex[i]), lo = hexval(hex[i + 1]);
+        if (hi < 0 || lo < 0 || nbytes >= sizeof(bytes)) return -1;
+        bytes[nbytes++] = (unsigned char)((hi << 4) | lo);
+    }
+    if (hal_timings_to_raw(bytes, nbytes, raw, rawlen) != 0) return -1;
+    return 0;
+}
+
 static void capture_ir_command_action(char *out, size_t outlen) {
     char hub_id[64];
     char esc_id[128], cmd[512];
+    char hal_raw[4096];
+    /* hal's binary timing tail never survives the websocket path (its
+     * sendResponse drops response.data.binary), so ask hal directly first.
+     * Only a real timing string counts: anything else falls through to the
+     * old path for its diagnostic text, which the store path refuses. */
+    if (capture_ir_via_hal(hal_raw, sizeof(hal_raw)) == 0 && hal_raw[0]) {
+        copy_text(out, outlen, hal_raw);
+        return;
+    }
     if (!load_hub_id(hub_id, sizeof(hub_id))) {
         snprintf(out, outlen, "Hub ID is missing. Re-run the root tool or reinstall with the numeric Hub ID printed as hub_id=...");
         return;
@@ -7852,7 +9808,7 @@ static void page_end(FILE *f) {
         "document.querySelectorAll('[data-view-target]').forEach(b=>b.addEventListener('click',()=>showView(b.dataset.viewTarget)));"
         "showView((location.hash||'#overview').slice(1));"
         "const importFile=$('importFile');if(importFile){importFile.addEventListener('change',()=>{const file=importFile.files&&importFile.files[0];if(!file)return;const reader=new FileReader();reader.onload=()=>{const box=document.querySelector('textarea[name=payload]');if(box)box.value=reader.result||''};reader.readAsText(file);});}"
-        "const cap=$('captureNow');if(cap){cap.addEventListener('click',async()=>{const s=$('captureStatus'),raw=$('captureRaw');try{s.textContent='capturing...';const r=await fetch('/api/capture',{method:'POST'});const j=await r.json();raw.value=j.raw||'';s.textContent=j.raw?'capture received':'no capture payload';}catch(e){s.textContent='capture failed';}});}"
+        "const cap=$('captureNow');if(cap){cap.addEventListener('click',async()=>{const s=$('captureStatus'),raw=$('captureRaw');try{s.textContent='capturing...';const r=await fetch('/api/capture',{method:'POST'});const j=await r.json();raw.value=j.mode?(j.raw||''):'';s.textContent=j.mode?'capture received':'no capture payload';}catch(e){s.textContent='capture failed';}});}"
         "let wizardInventory=null;"
         "function plainText(html){return String(html||'').replace(/<script[\\s\\S]*?<\\/script>/gi,'').replace(/<style[\\s\\S]*?<\\/style>/gi,'').replace(/<[^>]+>/g,' ').replace(/\\s+/g,' ').trim();}"
         "function escHtml(s){return String(s||'').replace(/[&<>\"']/g,c=>c==='&'?'&amp;':c==='<'?'&lt;':c==='>'?'&gt;':c==='\"'?'&quot;':'&#39;');}"
@@ -7864,7 +9820,7 @@ static void page_end(FILE *f) {
         "function keyProtocol(k){return /MemorexO1/i.test(k||'')?'679':'2';}"
         "function extractKeycode(t){const m=String(t||'').match(/G:[^\\r\\n\"'<>]+?:\\d+/);return m?m[0].replace(/,$/,'').trim():'';}"
         "function extractNecHex(t){t=String(t||'').trim();let m=t.match(/^0x([0-9a-f]{1,8})$/i)||t.match(/^([0-9a-f]{1,8})$/i);if(m)return m[1].toUpperCase();m=t.match(/0x([0-9a-f]{8})(?![0-9a-f])/i);if(m)return m[1].toUpperCase();if(/nec|samsung|toshiba|memorex|protocol|keycode/i.test(t)){m=t.match(/(^|[^0-9a-f])([0-9a-f]{8})(?![0-9a-f])/i);if(m)return m[2].toUpperCase();}return '';}"
-        "function captureLooksEmpty(t){return !String(t||'').trim()||/no payload|returned no|timeout/i.test(t);}"
+        "function captureLooksEmpty(t){t=String(t||'').trim();if(!t||/no payload|returned no|timeout/i.test(t))return true;if(/\"cmd\"\\s*:\\s*\"ir\\.cap\"/i.test(t)&&!/^F[0-9A-F]+(?:[PS][0-9A-F]+)+$/i.test(t)&&t.indexOf('G:')<0)return true;try{const j=JSON.parse(t);if(j&&typeof j==='object'&&'data' in j){const d=j.data;return d==null||(typeof d==='object'&&Object.keys(d).length===0);}}catch(e){}return false;}"
         "function applyCaptureAnalysis(j,text){text=String(text||j?.raw||'').trim();if(captureLooksEmpty(text))return false;const mode=$('wizardMode'),proto=$('wizardProtocol'),raw=$('wizardRaw'),key=$('wizardKeycode'),nec=$('wizardNec');if(raw)raw.value=text;let bestMode=j?.mode||'',bestKey=j?.keycode||'',bestNec=j?.nec||'',note=j?.analysis||'';if(!bestKey)bestKey=extractKeycode(text);if(!bestNec)bestNec=extractNecHex(text);if(bestKey){if(key)key.value=bestKey;if(proto)proto.value=String(j?.protocolId||keyProtocol(bestKey));if(mode)mode.value='keycode';wizStatus('wizardLearnStatus',note||'decoded a compact Harmony code');return true;}if(bestNec){if(nec)nec.value=bestNec;if(key)key.value='';if(proto)proto.value=String(j?.protocolId||keyProtocol(text));if(mode)mode.value='nec';wizStatus('wizardLearnStatus',note||'decoded an NEC-style code');return true;}if(mode)mode.value='raw';wizStatus('wizardLearnStatus',note||'captured timing data; storing as raw replay');return true;}"
         "async function loadWizardInventory(){try{const r=await fetch('/api/inventory');wizardInventory=await r.json();}catch(e){wizardInventory=null;}populateVerifyCommands();}"
         "function selectedDeviceId(id){const el=$(id);return el?el.value:'';}"
@@ -9852,7 +11808,179 @@ static int bundle_extract(const char *bundle, const char *key, char *out, size_t
     return 0;
 }
 
-static void handle_import_bundle(int fd, const char *payload) {
+/* Import readiness. /import writes resource files straight to /data/resources
+ * and only then asks the codexactivity plugin to reload them. A file written
+ * before the plugin's blank-hub check has run has no resource-index entry, so
+ * the check takes the hub for one that was set up, never creates the entries,
+ * and harmonyengine boots without an account: every command then answers 560
+ * "Account config data is not available". The plugin's worker reports when
+ * direct writes are safe (payload/activity/codexactivity.lua, configReady):
+ * engine listening, no stock sync, blank-hub check done, no reload pending.
+ * Its file carries the boot uptime it was written at; the worker rewrites it
+ * about every 2 s, so a file that has not moved for CONFIG_READY_STALE_S
+ * means the worker is stuck or gone (a save can hold it for over 45 s).
+ * The form field force=1 restores anyway: the way out when the engine or the
+ * plugin never comes up, which would otherwise block restores for good. */
+#ifndef CONFIG_READY_FILE
+#define CONFIG_READY_FILE "/var/volatile/codex-config-ready.json"
+#endif
+#ifndef CONFIG_READY_UPTIME_FILE
+#define CONFIG_READY_UPTIME_FILE "/proc/uptime"
+#endif
+#define CONFIG_READY_STALE_S 150
+#define CONFIG_READY_BOOT_GRACE_S 600
+/* How long a bundle that turns cloud blocking on waits for the plugin to run
+   its blank-hub check under the new setting (handle_import_bundle). */
+#ifndef CONFIG_READY_MODE_WAIT_S
+#define CONFIG_READY_MODE_WAIT_S 30
+#endif
+#define CONFIG_READY_STARTING_MSG \
+    "The hub is still starting up. Restoring a backup is possible once its setup " \
+    "engine is running, usually within two minutes of a reboot."
+/* Appended to the result of a restore forced while the hub was not ready. */
+#define CONFIG_READY_FORCED_NOTE \
+    " The hub was not ready yet: reboot it and check that its devices respond."
+
+static long boot_uptime_seconds(void) {
+    char uptime[128];
+    if (read_text(CONFIG_READY_UPTIME_FILE, uptime, sizeof(uptime)) <= 0) return -1;
+    return atol(uptime);
+}
+
+/* The plugin's report when it exists and is fresh: 1 with its text in `text`,
+ * 0 when there is none, -1 when it is stale (the worker is stuck or gone). */
+static int config_ready_report(char *text, size_t text_len) {
+    long now = boot_uptime_seconds(), stamp;
+    if (read_text(CONFIG_READY_FILE, text, text_len) <= 0) return 0;
+    stamp = json_top_int(text, "uptime", -1);
+    if (now >= 0 && (stamp < 0 || stamp > now || now - stamp > CONFIG_READY_STALE_S)) return -1;
+    return 1;
+}
+
+/* 1 when imports may run. Otherwise 0, with a stable reason code and a
+ * sentence for the person importing. */
+static int hub_config_ready(char *reason, size_t reason_len, char *message, size_t message_len) {
+    char text[256], code[48];
+    long now = boot_uptime_seconds();
+    int report = config_ready_report(text, sizeof(text));
+    code[0] = 0;
+    if (report == 0) {
+        if (now >= 0 && now < CONFIG_READY_BOOT_GRACE_S) {
+            snprintf(reason, reason_len, "starting");
+            snprintf(message, message_len, CONFIG_READY_STARTING_MSG);
+        } else {
+            snprintf(reason, reason_len, "plugin-not-running");
+            snprintf(message, message_len,
+                "The hub's activity plugin is not running, so a restored backup could not be "
+                "loaded. Reboot the hub, wait two minutes and try again.");
+        }
+        return 0;
+    }
+    if (report < 0) {
+        snprintf(reason, reason_len, "plugin-not-responding");
+        snprintf(message, message_len,
+            "The hub's activity plugin has not reported for a while: it may still be saving a "
+            "large change. Try again in a minute, or reboot the hub if this persists.");
+        return 0;
+    }
+    /* Top-level readers: the plugin's JSON encoder orders keys freely, and
+       json_bool() would match "ready" inside "reason":"ready". */
+    if (json_top_bool(text, "ready", 0)) {
+        snprintf(reason, reason_len, "ready");
+        if (message_len) message[0] = 0;
+        return 1;
+    }
+    if (json_top_string(text, "reason", code, sizeof(code)) != 1 || strcmp(code, "ready") == 0) {
+        snprintf(code, sizeof(code), "starting");
+    }
+    snprintf(reason, reason_len, "%s", code);
+    if (strcmp(code, "resource-sync") == 0) {
+        snprintf(message, message_len,
+            "The hub is syncing its setup. Try again when the sync has finished.");
+    } else if (strcmp(code, "blank-hub-check") == 0) {
+        snprintf(message, message_len,
+            "The hub is still preparing its configuration store (first start after an install "
+            "or a reset). Try again in a minute.");
+    } else if (strcmp(code, "store-setup-failed") == 0) {
+        snprintf(message, message_len,
+            "The hub could not prepare its configuration store on this start. Reboot the hub, "
+            "wait two minutes and try again.");
+    } else if (strcmp(code, "reload-pending") == 0) {
+        snprintf(message, message_len,
+            "The hub is still loading its last change. Try again in a few seconds.");
+    } else {
+        snprintf(message, message_len, CONFIG_READY_STARTING_MSG);
+    }
+    return 0;
+}
+
+/* Whether the plugin's fresh report says it runs in local mode (cloud
+ * blocker on): 1 or 0, or -1 when there is no fresh report or no such field. */
+static int config_ready_local_mode(void) {
+    char text[256];
+    if (config_ready_report(text, sizeof(text)) != 1) return -1;
+    return json_top_bool(text, "localMode", -1);
+}
+
+/* Targets that land in /data/resources and need the engine to load them. The
+ * settings targets (Wi-Fi, MQTT, cloud blocker, Bluetooth, time restrictions)
+ * are read by their own services and are safe at any time. */
+static int import_target_needs_ready_hub(const char *target) {
+    return strcmp(target, "bundle") == 0 || strcmp(target, "devices") == 0 ||
+        strcmp(target, "functions") == 0 || strcmp(target, "protocols") == 0 ||
+        strcmp(target, "activities") == 0 || strcmp(target, "maps") == 0 ||
+        strcmp(target, "automation") == 0;
+}
+
+/* GET /api/config-ready: what the Backup view polls before it unlocks a
+ * restore. Read-only and cheap (one small RAM file and /proc/uptime). */
+static void render_config_ready_json(int fd) {
+    char reason[48], message[256];
+    int ready = hub_config_ready(reason, sizeof(reason), message, sizeof(message));
+    FILE *f = send_json_start(fd, "200 OK");
+    if (!f) return;
+    fprintf(f, "{\"ok\":true,\"ready\":%s,\"reason\":", ready ? "true" : "false");
+    json_write_string(f, reason);
+    fputs(",\"message\":", f);
+    json_write_string(f, message);
+    fputs("}\n", f);
+    fclose(f);
+}
+
+/* The readiness gate for one import. Answers 503 with the reason and returns
+ * 1 (the caller writes nothing) when `target` needs a ready hub, the hub is
+ * not ready and the form did not ask to restore anyway. Otherwise returns 0,
+ * with *forced set when the restore goes ahead on a hub that was not ready. */
+static int import_readiness_gate(int fd, const char *target, int force, int *forced) {
+    char reason[48], message[256];
+    *forced = 0;
+    if (!import_target_needs_ready_hub(target)) return 0;
+    if (hub_config_ready(reason, sizeof(reason), message, sizeof(message))) return 0;
+    if (force) {
+        *forced = 1;
+        return 0;
+    }
+    render_message(fd, "503 Service Unavailable", message);
+    return 1;
+}
+
+/* After a bundle turned cloud blocking on for a hub in cloud mode: whether
+ * the plugin reports local mode and ready within CONFIG_READY_MODE_WAIT_S,
+ * which means its blank-hub check has run under the new setting. */
+static int wait_for_local_mode_ready(void) {
+    char reason[48], message[256];
+    int i;
+    for (i = 0; i <= CONFIG_READY_MODE_WAIT_S * 4; i++) {
+        if (config_ready_local_mode() == 1 &&
+            hub_config_ready(reason, sizeof(reason), message, sizeof(message))) {
+            return 1;
+        }
+        if (i < CONFIG_READY_MODE_WAIT_S * 4) usleep(250000);
+    }
+    return 0;
+}
+
+static void handle_import_bundle(int fd, const char *payload, int force) {
     char msg[256] = "";
     char cloud[32] = "";
     char *cloud_value;
@@ -9860,6 +11988,7 @@ static void handle_import_bundle(int fd, const char *payload) {
     char *mqtt, *wifi, *bluetooth, *restrictions;
     char *mqtt_restored = NULL, *wifi_restored = NULL;
     const char *mqtt_out = NULL, *wifi_out = NULL;
+    int refused = 0, forced = 0;
     int is_v2 = strstr(payload, "harmony-owner-bundle-v2") != NULL;
     devices = (char *)malloc(MAX_REQUEST_BODY);
     functions = (char *)malloc(MAX_REQUEST_BODY);
@@ -9921,6 +12050,30 @@ static void handle_import_bundle(int fd, const char *payload) {
     if (cloud_value[0] && validate_import_payload("cloud", cloud_value, msg, sizeof(msg)) != 0) {
         goto done;
     }
+    /* After the per-file checks, so a malformed bundle gets its own error;
+       before any backup or write. */
+    if (import_readiness_gate(fd, "bundle", force, &forced)) {
+        refused = 1;
+        goto done;
+    }
+    /* The blank-hub check only runs in local mode. A bundle that turns cloud
+       blocking on for a hub in cloud mode saves the blocker first and waits
+       for the plugin to run the check under it: with the blocker written
+       last, the check would find the restored files, take the hub for one
+       that was set up and leave them without index entries. */
+    if (cloud_value[0] && cloud_value_enabled(cloud_value) && config_ready_local_mode() == 0) {
+        if (save_cloud_blocker(1) != 0) {
+            snprintf(msg, sizeof(msg), "Failed to save the cloud blocker setting; nothing was restored.");
+            goto done;
+        }
+        if (!force && !wait_for_local_mode_ready()) {
+            render_message(fd, "503 Service Unavailable",
+                "Cloud blocking is now on, as the backup asks, and the hub is preparing its local "
+                "configuration store. Nothing else was restored yet: restore the backup again in a minute.");
+            refused = 1;
+            goto done;
+        }
+    }
     /* A redacted backup (exported with sign-in off) keeps the secrets
        already stored on this hub instead of overwriting them. */
     mqtt_restored = mqtt_payload_with_restored_password(mqtt);
@@ -9956,10 +12109,15 @@ static void handle_import_bundle(int fd, const char *payload) {
         goto done;
     }
     request_resource_reload_names("DeviceList\nFunctionList\nProtocolList\nActivityList\nMapList\nAutomationConfig\n");
-    snprintf(msg, sizeof(msg), "Backup bundle imported. Reboot when ready if Wi-Fi settings changed.");
+    /* #308: an imported config brings BTAddress but not the engine's pairing
+       record, so every remote with a screen refuses the device. Rebuild what
+       is missing now rather than at the next restart. */
+    repair_engine_bt_pairing_records();
+    snprintf(msg, sizeof(msg), "Backup bundle imported. Reboot when ready if Wi-Fi settings changed.%s",
+        forced ? CONFIG_READY_FORCED_NOTE : "");
 
 done:
-    render_page(fd, msg[0] ? msg : "Bundle import failed.");
+    if (!refused) render_page(fd, msg[0] ? msg : "Bundle import failed.");
     free(devices); free(functions); free(protocols);
     free(activities); free(maps); free(automation);
     free(mqtt); free(wifi); free(bluetooth); free(restrictions);
@@ -9967,15 +12125,18 @@ done:
 }
 
 static void handle_import(int fd, const struct request *req) {
-    char target[64], msg[256];
+    char target[64], msg[256], force_value[8];
     char *payload_buf, *payload;
     const char *path;
     size_t len;
+    int force, forced = 0;
     if (req->body_truncated) {
         render_page(fd, "Import payload was too large for this device-side form. Use a smaller file or import one resource at a time.");
         return;
     }
     form_value(req->body, "target", target, sizeof(target));
+    form_value(req->body, "force", force_value, sizeof(force_value));
+    force = strcmp(force_value, "1") == 0;
     path = import_path_for_target(target);
     if (!path && strcmp(target, "bundle") != 0) {
         render_page(fd, "Unknown import target.");
@@ -9994,7 +12155,14 @@ static void handle_import(int fd, const struct request *req) {
         return;
     }
     if (strcmp(target, "bundle") == 0) {
-        handle_import_bundle(fd, payload);
+        handle_import_bundle(fd, payload, force);
+        free(payload_buf);
+        return;
+    }
+    /* After validation, so a malformed file gets its own error; before any
+       write. The bundle checks inside handle_import_bundle(), after its
+       per-file validation. */
+    if (import_readiness_gate(fd, target, force, &forced)) {
         free(payload_buf);
         return;
     }
@@ -10054,7 +12222,8 @@ static void handle_import(int fd, const struct request *req) {
         } else {
             request_resource_reload();
         }
-        snprintf(msg, sizeof(msg), "Imported %s and requested a Harmony resource reload.", import_label_for_target(target));
+        snprintf(msg, sizeof(msg), "Imported %s and requested a Harmony resource reload.%s",
+            import_label_for_target(target), forced ? CONFIG_READY_FORCED_NOTE : "");
         render_page(fd, msg);
     }
     free(payload_buf);
@@ -10076,6 +12245,7 @@ static void handle_ir_send(int fd, const struct request *req) {
 
 static void render_ir_send_json(int fd, const struct request *req) {
     char device_id[64], command[128], status[16], hold_id[48], reply[4096];
+    int sent;
     FILE *f;
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
     form_value(req->body, "command", command, sizeof(command));
@@ -10104,6 +12274,7 @@ static void render_ir_send_json(int fd, const struct request *req) {
         if (!f) return;
         fputs(rc == 0 ? "{\"ok\":true" : "{\"ok\":false,\"error\":", f);
         if (rc != 0) json_write_string(f, reply);
+        if (rc != 0 && !gone) write_send_problem(f, device_id, command, reply, rc == -3);
         fputs(",\"status\":", f); json_write_string(f, status);
         fputs(",\"holdId\":", f); json_write_string(f, hold_id);
         fputs("}\n", f);
@@ -10111,11 +12282,16 @@ static void render_ir_send_json(int fd, const struct request *req) {
         return;
     }
     repair_known_protocols_for_current_commands();
-    send_ir_command_action_ex(device_id, command, "api", "", reply, sizeof(reply));
+    sent = send_ir_command_action_ex(device_id, command, "api", "", reply, sizeof(reply));
+    /* Always 200 and ok:true, as the apps expect (docs/API.md): "sent" and
+     * the members write_send_problem adds tell whether it went out. */
     f = send_json_start(fd, "200 OK");
     if (!f) return;
     fputs("{\"ok\":true,\"deviceId\":", f); json_write_string(f, device_id);
     fputs(",\"command\":", f); json_write_string(f, command);
+    fprintf(f, ",\"sent\":%s", sent == SEND_OK ? "true" : "false");
+    if (sent == SEND_OK) pairing_marker_clear(device_id, command);
+    if (sent != SEND_OK) write_send_problem(f, device_id, command, reply, sent == SEND_BT_FAILED);
     fputs(",\"reply\":", f); json_write_string(f, reply[0] ? reply : "no response");
     fputs("}\n", f);
     fclose(f);
@@ -10309,6 +12485,10 @@ static void render_remote_pair_json(int fd, const struct request *req) {
         read_rf_info(after, sizeof(after));
     }
     close(lock);
+    /* Query and fill missing device maps in the Lua writer, after the RF
+       window has closed. This also works when the caller disconnects. */
+    int repair_fd = open(PAIRED_DEVICE_MAP_FLAG, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (repair_fd >= 0) close(repair_fd);
     f = send_json_start(fd, "200 OK");
     if (!f) return;
     fprintf(f, "{\"ok\":true,\"seconds\":%d,\"elapsedMs\":%lld,\"pairCode\":%d,\"multiRemote\":%s,\"pair\":",
@@ -12430,7 +14610,7 @@ static int detect_connected_bt_addr(char *out, size_t outlen, char *raw, size_t 
     if (!out || outlen < 18) return 0;
     out[0] = 0;
     reply[0] = 0;
-    run_cmd("hcitool con 2>&1", reply, sizeof(reply));
+    run_cmd_timed("hcitool con 2>&1", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
     if (raw && rawlen) {
         snprintf(raw, rawlen, "%s", reply);
     }
@@ -12457,7 +14637,7 @@ static int bt_text_has_addr(const char *text, const char *wanted) {
 static int bt_connection_active(const char *wanted, char *raw, size_t rawlen) {
     char reply[2048], detected[32];
     reply[0] = 0;
-    run_cmd("hcitool con 2>&1", reply, sizeof(reply));
+    run_cmd_timed("hcitool con 2>&1", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
     if (raw && rawlen) snprintf(raw, rawlen, "%s", reply);
     if (wanted && safe_bt_addr(wanted) && strcmp(wanted, "00:00:00:00:00:00") != 0) {
         return bt_text_has_addr(reply, wanted);
@@ -12474,7 +14654,7 @@ static int bt_connection_authenticated(const char *wanted, char *raw, size_t raw
         return 0;
     }
     reply[0] = 0;
-    run_cmd("hcitool con 2>&1", reply, sizeof(reply));
+    run_cmd_timed("hcitool con 2>&1", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
     if (raw && rawlen) snprintf(raw, rawlen, "%s", reply);
     line = reply;
     while (*line) {
@@ -12494,12 +14674,18 @@ static int bt_connection_authenticated(const char *wanted, char *raw, size_t raw
     return 0;
 }
 
+/* Five consecutive authenticated samples, 250 ms apart, count as a stable
+   link. The bound is wall clock: each sample runs hcitool, which is itself
+   bounded, so counting only the 250 ms sleeps let a slow radio stretch an
+   8 second wait into minutes (#288). */
 static int wait_for_bt_connection(const char *bdaddr, int timeout_seconds, char *raw, size_t rawlen) {
-    int elapsed_ms = 0, stable_samples = 0;
+    int stable_samples = 0;
     char sample[2048];
+    long long deadline;
     if (timeout_seconds < 1) timeout_seconds = 1;
     if (timeout_seconds > 30) timeout_seconds = 30;
-    while (elapsed_ms <= timeout_seconds * 1000) {
+    deadline = now_unix_ms() + (long long)timeout_seconds * 1000LL;
+    while (now_unix_ms() < deadline) {
         int active = bt_connection_authenticated(bdaddr, sample, sizeof(sample));
         if (raw && rawlen) snprintf(raw, rawlen, "%s", sample);
         if (active) {
@@ -12508,15 +14694,15 @@ static int wait_for_bt_connection(const char *bdaddr, int timeout_seconds, char 
         } else {
             stable_samples = 0;
         }
+        if (now_unix_ms() + 250 >= deadline) break;
         usleep(250000);
-        elapsed_ms += 250;
     }
     return 0;
 }
 
 static void ensure_bt_hid_control_runtime(void) {
     char reply[512];
-    run_cmd(
+    run_cmd_timed(
         "if [ -x " BT_PAIR_AGENT_BIN " ]; then "
         "running=0; pid=$(cat " BT_HID_CONTROL_PID " 2>/dev/null); "
         "if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then "
@@ -12530,7 +14716,7 @@ static void ensure_bt_hid_control_runtime(void) {
         "echo $! > " BT_HID_CONTROL_PID "; "
         "fi; "
         "fi",
-        reply, sizeof(reply));
+        reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
 }
 
 static int load_bt_link_key(const char *bdaddr) {
@@ -12541,7 +14727,298 @@ static int load_bt_link_key(const char *bdaddr) {
     }
     snprintf(cmd, sizeof(cmd),
         "hciconfig hci0 putkey '%s' 2>&1", bdaddr);
-    return run_cmd(cmd, reply, sizeof(reply));
+    return run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
+}
+
+/* ---- #308: the engine's stock Bluetooth pairing record ------------------
+ * A remote with a screen asks setup.content?getbtsettings before every press
+ * on a Bluetooth device and refuses ("You have to use the Harmony App to pair
+ * this device") unless the engine's own settings file carries a btAddresses
+ * entry for that device. The engine writes that entry in bluetoothPairing
+ * only when the connect answers with an address different from the one the
+ * device already had, and a device imported from a Logitech account already
+ * has one (DeviceList's BTAddress). So an imported or offline-set-up device
+ * never gets the record, even with the BlueZ link key in place and the web
+ * app driving the device fine.
+ *
+ * This rebuilds only the missing records from what the hub knows: a device
+ * with a BTAddress on a Bluetooth transport, a BlueZ link key for that
+ * address, and no entry yet. No entry is removed or changed, nothing else in
+ * the file is touched, and the file is copied aside first.
+ */
+#ifndef ENGINE_BT_SETTINGS
+#define ENGINE_BT_SETTINGS "/data/luaworks/harmonyengine/settings"
+#endif
+#ifndef BT_LINKKEYS_ROOT
+#define BT_LINKKEYS_ROOT "/var/lib/bluetooth"
+#endif
+/* Transport is a bitmask (#312). 8 is the classic Bluetooth profile (PS3,
+ * Wii), 32 the HID one (btkeyboard, Fire TV); 40 is the mask the engine's own
+ * Bluetooth command lookup tests. */
+#define BT_TRANSPORT_MASK 40
+#define MAX_BT_PAIRING_REPAIRS 32
+#define ENGINE_BT_BACKUP_PREFIX "engine-bt-settings-"
+#define ENGINE_BT_BACKUP_KEEP 4
+
+struct bt_pairing_repair {
+    char id[24];
+    char address[24];
+};
+
+/* BlueZ keeps a link key per adapter in <root>/<adapter>/linkkeys, one peer
+ * address per line. Any adapter's file counts: the hub has one radio. */
+static int bt_link_key_present(const char *address) {
+    DIR *dir;
+    struct dirent *entry;
+    int found = 0;
+    if (!safe_bt_addr(address)) return 0;
+    dir = opendir(BT_LINKKEYS_ROOT);
+    if (!dir) return 0;
+    while (!found && (entry = readdir(dir)) != NULL) {
+        char path[320], line[256], peer[32];
+        FILE *f;
+        if (entry->d_name[0] == '.') continue;
+        snprintf(path, sizeof(path), "%s/%s/linkkeys", BT_LINKKEYS_ROOT, entry->d_name);
+        f = fopen(path, "r");
+        if (!f) continue;
+        while (fgets(line, sizeof(line), f)) {
+            peer[0] = 0;
+            if (sscanf(line, "%31s", peer) != 1) continue;
+            if (safe_bt_addr(peer) && strcasecmp(peer, address) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    closedir(dir);
+    return found;
+}
+
+/* Is "key" a member name of the JSON object spanning [open, close]? A value
+   that merely contains the text does not count: the name has to be followed
+   by a colon. */
+static int json_object_has_key(const char *open, const char *close, const char *key) {
+    char needle[64];
+    const char *p = open;
+    if (!open || !close || open >= close) return 0;
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    while (p && p < close) {
+        p = strstr(p, needle);
+        if (!p || p >= close) return 0;
+        p += strlen(needle);
+        while (p < close && isspace((unsigned char)*p)) p++;
+        if (p < close && *p == ':') return 1;
+    }
+    return 0;
+}
+
+static int json_object_has_members(const char *open, const char *close) {
+    const char *p;
+    if (!open || !close || open >= close) return 0;
+    p = open + 1;
+    while (p < close && isspace((unsigned char)*p)) p++;
+    return p < close && *p != '}';
+}
+
+/* The newest few backups of the engine's settings file, so a repair can be
+   undone. Timestamped names sort, so the oldest go first. */
+static void prune_engine_bt_backups(void) {
+    char names[ENGINE_BT_BACKUP_KEEP + 8][64];
+    int count = 0, i, j;
+    DIR *d = opendir(RESOURCE_BACKUP_DIR);
+    struct dirent *de;
+    if (!d) return;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, ENGINE_BT_BACKUP_PREFIX, strlen(ENGINE_BT_BACKUP_PREFIX)) != 0) continue;
+        if (count < (int)(sizeof(names) / sizeof(names[0]))) {
+            snprintf(names[count], sizeof(names[count]), "%s", de->d_name);
+            count++;
+        }
+    }
+    closedir(d);
+    for (i = 0; i < count; i++) {
+        for (j = i + 1; j < count; j++) {
+            if (strcmp(names[j], names[i]) < 0) {
+                char tmp[64];
+                snprintf(tmp, sizeof(tmp), "%s", names[i]);
+                snprintf(names[i], sizeof(names[i]), "%s", names[j]);
+                snprintf(names[j], sizeof(names[j]), "%s", tmp);
+            }
+        }
+    }
+    for (i = 0; i < count - ENGINE_BT_BACKUP_KEEP; i++) {
+        char path[320];
+        snprintf(path, sizeof(path), "%s/%s", RESOURCE_BACKUP_DIR, names[i]);
+        unlink(path);
+    }
+}
+
+static int backup_engine_bt_settings(const char *data, size_t len) {
+    char path[320];
+    time_t now = time(NULL);
+    struct tm tm;
+    FILE *f;
+    if (!localtime_r(&now, &tm)) return -1;
+    mkdir(RESOURCE_BACKUP_DIR, 0755);
+    snprintf(path, sizeof(path), "%s/%s%04d%02d%02d_%02d%02d%02d.json",
+        RESOURCE_BACKUP_DIR, ENGINE_BT_BACKUP_PREFIX,
+        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+        tm.tm_hour, tm.tm_min, tm.tm_sec);
+    f = fopen(path, "wb");
+    if (!f) return -1;
+    if (len && fwrite(data, 1, len, f) != len) {
+        fclose(f);
+        unlink(path);
+        return -1;
+    }
+    fclose(f);
+    prune_engine_bt_backups();
+    return 0;
+}
+
+/* Adds the records the engine is missing. Returns how many it added, or -1
+   when it could not write the file (the hub is then left exactly as it was). */
+static int repair_engine_bt_pairing_records(void) {
+    struct bt_pairing_repair want[MAX_BT_PAIRING_REPAIRS];
+    int want_count = 0, i, added = 0;
+    char *devices, *settings = NULL, *out = NULL;
+    size_t devices_len = 0, settings_len = 0, out_cap, out_len = 0, entries_len = 0;
+    char entries[1024];
+    const char *p, *s_obj = NULL, *s_end = NULL;
+    const char *b_open = NULL, *b_close = NULL, *b_value = NULL;
+
+    devices = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &devices_len);
+    if (!devices) return 0;
+    settings = read_file_alloc(ENGINE_BT_SETTINGS, MAX_RESOURCE_FILE, &settings_len);
+
+    /* Where the engine's btAddresses map is, when the file already has one. */
+    if (settings) {
+        p = settings;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '{') {
+            s_obj = p;
+            s_end = find_matching_json(s_obj, '{', '}');
+        }
+        if (s_obj && s_end) {
+            const char *k = find_key_range(s_obj, s_end, "btAddresses");
+            const char *v = k ? strchr(k + strlen("\"btAddresses\""), ':') : NULL;
+            if (v && v < s_end) {
+                v++;
+                while (v < s_end && isspace((unsigned char)*v)) v++;
+                if (v < s_end) {
+                    b_value = v;
+                    if (*v == '{') {
+                        b_open = v;
+                        b_close = find_matching_json(b_open, '{', '}');
+                    }
+                }
+            }
+        }
+    }
+
+    /* The key is there but its value isn't an object with its closing brace:
+     * malformed JSON. Adding a second key would leave the engine with two
+     * and hide the problem. Leave the file exactly as it is and say so.
+     * Same when the outer object has no closing brace: the file cannot be
+     * read, so do not guess at it (and never truncate it). */
+    if ((s_obj && !s_end) ||
+        (b_value && !(b_open && b_close && b_close < s_end))) {
+        log_bt_route("pairing_record_unreadable", "repair", "engine", "",
+            "engine settings has btAddresses without a closing brace; file left untouched");
+        free(devices);
+        free(settings);
+        return 0;
+    }
+
+    for (p = devices; p && (p = strstr(p, "\"Device\":{")) != NULL;) {
+        const char *obj = strchr(p, '{');
+        const char *end = obj ? find_matching_json(obj, '{', '}') : NULL;
+        char address[32], id[24];
+        long device_id, transport;
+        if (!obj || !end) break;
+        p = end + 1;
+        device_id = json_long_range(obj, end, "Id-", 0);
+        if (device_id <= 0) continue;
+        transport = json_long_range(obj, end, "Transport", 0);
+        if ((transport & BT_TRANSPORT_MASK) == 0) continue;
+        if (!json_string_range(obj, end, "BTAddress", address, sizeof(address))) continue;
+        if (!safe_bt_addr(address) || strcmp(address, "00:00:00:00:00:00") == 0) continue;
+        snprintf(id, sizeof(id), "%ld", device_id);
+        if (b_open && b_close && json_object_has_key(b_open, b_close, id)) continue;
+        if (!bt_link_key_present(address)) continue;
+        if (want_count >= MAX_BT_PAIRING_REPAIRS) break;
+        snprintf(want[want_count].id, sizeof(want[want_count].id), "%s", id);
+        snprintf(want[want_count].address, sizeof(want[want_count].address), "%s", address);
+        want_count++;
+    }
+    free(devices);
+    if (want_count == 0) {
+        free(settings);
+        return 0;
+    }
+
+    entries[0] = 0;
+    for (i = 0; i < want_count; i++) {
+        int n = snprintf(entries + entries_len, sizeof(entries) - entries_len,
+            "%s\"%s\":\"%s\"", i ? "," : "", want[i].id, want[i].address);
+        if (n < 0 || (size_t)n >= sizeof(entries) - entries_len) {
+            free(settings);
+            return 0; /* too many to stage; leave the hub alone */
+        }
+        entries_len += (size_t)n;
+    }
+
+    out_cap = (settings ? settings_len : 0) + entries_len + 64;
+    out = (char *)malloc(out_cap);
+    if (!out) {
+        free(settings);
+        return -1;
+    }
+
+    if (!s_obj || !s_end) {
+        /* No file, or not an object: start one. */
+        out_len = (size_t)snprintf(out, out_cap, "{\"btAddresses\":{%s}}", entries);
+        added = want_count;
+    } else if (b_open && b_close) {
+        /* Put the entries just inside the map the engine already keeps. */
+        size_t head = (size_t)(b_close - settings);
+        int comma = json_object_has_members(b_open, b_close);
+        memcpy(out, settings, head);
+        out_len = head;
+        if (comma) out[out_len++] = ',';
+        memcpy(out + out_len, entries, entries_len);
+        out_len += entries_len;
+        memcpy(out + out_len, b_close, settings_len - head);
+        out_len += settings_len - head;
+        added = want_count;
+    } else {
+        /* An object without the map: add it as the first member. */
+        size_t head = (size_t)(s_obj + 1 - settings);
+        int comma = json_object_has_members(s_obj, s_end);
+        memcpy(out, settings, head);
+        out_len = head;
+        out_len += (size_t)snprintf(out + out_len, out_cap - out_len,
+            "\"btAddresses\":{%s}%s", entries, comma ? "," : "");
+        memcpy(out + out_len, settings + head, settings_len - head);
+        out_len += settings_len - head;
+        added = want_count;
+    }
+
+    if (backup_engine_bt_settings(settings ? settings : "", settings_len) != 0 ||
+        write_file_atomic(ENGINE_BT_SETTINGS, out, out_len) != 0) {
+        free(out);
+        free(settings);
+        return -1;
+    }
+    free(out);
+    free(settings);
+    for (i = 0; i < want_count; i++) {
+        char note[96];
+        snprintf(note, sizeof(note), "device %s -> %s", want[i].id, want[i].address);
+        log_bt_route("pairing_record_rebuilt", "repair", "engine", want[i].address, note);
+    }
+    return added;
 }
 
 static int start_bt_pair_agent(const char *type, char *reply, size_t replylen) {
@@ -12563,16 +15040,16 @@ static int start_bt_pair_agent(const char *type, char *reply, size_t replylen) {
         "newpid=$!; echo $newpid > " BT_PAIR_AGENT_PID "; "
         "sleep 1; kill -0 \"$newpid\" 2>/dev/null",
         type);
-    return run_cmd(cmd, reply, replylen);
+    return run_cmd_timed(cmd, reply, replylen, BT_CMD_TIMEOUT_MS);
 }
 
 static void stop_bt_pair_agent(void) {
     char reply[256];
-    run_cmd(
+    run_cmd_timed(
         "oldpid=$(cat " BT_PAIR_AGENT_PID " 2>/dev/null); "
         "if [ -n \"$oldpid\" ]; then kill \"$oldpid\" 2>/dev/null; fi; "
         "rm -f " BT_PAIR_AGENT_PID,
-        reply, sizeof(reply));
+        reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
 }
 
 static int bt_type_allowed(const char *type) {
@@ -12632,7 +15109,7 @@ static int run_hal_json(const char *cmd_name, const char *params_json, int timeo
     shell_escape_single(cmd_name, esc_cmd, sizeof(esc_cmd));
     shell_escape_single(params_json, esc_params, sizeof(esc_params));
     snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d 2>&1", esc_cmd, esc_params, timeout);
-    return run_cmd(cmd, out, outlen);
+    return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
 }
 
 static int run_hal_json_binary_hex(const char *cmd_name, const char *params_json, const char *payload_hex, int timeout, char *out, size_t outlen) {
@@ -12643,7 +15120,7 @@ static int run_hal_json_binary_hex(const char *cmd_name, const char *params_json
     shell_escape_single(params_json, esc_params, sizeof(esc_params));
     shell_escape_single(payload_hex, esc_payload, sizeof(esc_payload));
     snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d '%s' 2>&1", esc_cmd, esc_params, timeout, esc_payload);
-    return run_cmd(cmd, out, outlen);
+    return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
 }
 
 static int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen) {
@@ -12663,7 +15140,7 @@ static int run_hal_json_binary_sequence(const char *cmd_name, const char *params
     shell_escape_single(path, esc_path, sizeof(esc_path));
     snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d --gap-ms=%d --seq-file='%s' 2>&1; rc=$?; rm -f '%s'; exit $rc",
         esc_cmd, esc_params, timeout, gap_ms, esc_path, esc_path);
-    return run_cmd(cmd, out, outlen);
+    return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
 }
 
 static int bt_hex_payload_from_input(const char *s, char *out, size_t outlen) {
@@ -13349,7 +15826,15 @@ static void render_version_json(int fd) {
         if (i) fputc(',', f);
         json_write_string(f, features[i]);
     }
-    fputs("]}\n", f);
+    /* The protocols a catalog import can add by itself, so an app's preview
+     * counts exactly what this hub accepts (apps assume older hubs only have
+     * Toshiba 32 Bit and MemorexO1 32 Bit, without bundled protocols). */
+    fputs("],\"catalogProtocols\":{\"bundled\":true,\"builtin\":[", f);
+    for (i = 0; i < (size_t)BUILTIN_PROTOCOL_COUNT; i++) {
+        if (i) fputc(',', f);
+        json_write_string(f, BUILTIN_PROTOCOLS[i].name);
+    }
+    fputs("]}}\n", f);
     fclose(f);
 }
 
@@ -13378,6 +15863,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
     chomp(name);
     if (!type[0]) strcpy(type, "btkeyboard");
     if (!name[0]) strcpy(name, "Harmony Keyboard");
+    log_bt_route("request", action, type, bdaddr, NULL);
     timeout = atoi(timeout_text);
     if (timeout < 1) timeout = 2;
     if (timeout > 20) timeout = 20;
@@ -13392,7 +15878,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
 
     if (strcmp(action, "adapter_status") == 0) {
         reply[0] = 0;
-        run_cmd("echo '--- adapter ---'; hciconfig hci0 -a 2>&1; echo; echo '--- connections ---'; hcitool con 2>&1; echo; echo '--- bluez ---'; adapter=$(dbus-send --system --print-reply --dest=org.bluez / org.bluez.Manager.DefaultAdapter 2>/dev/null | sed -n 's/.*object path \"\\(.*\\)\".*/\\1/p'); if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; else echo 'BlueZ adapter not found'; fi", reply, sizeof(reply));
+        run_cmd_timed("echo '--- adapter ---'; hciconfig hci0 -a 2>&1; echo; echo '--- connections ---'; hcitool con 2>&1; echo; echo '--- bluez ---'; adapter=$(dbus-send --system --print-reply --dest=org.bluez / org.bluez.Manager.DefaultAdapter 2>/dev/null | sed -n 's/.*object path \"\\(.*\\)\".*/\\1/p'); if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; else echo 'BlueZ adapter not found'; fi", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
         connected = detect_connected_bt_addr(detected_addr, sizeof(detected_addr),
             connection_raw, sizeof(connection_raw));
         if (connected) {
@@ -13456,7 +15942,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
         pair_agent_reply[0] = 0;
         if (start_bt_pair_agent(type, pair_agent_reply,
                 sizeof(pair_agent_reply)) != 0) {
-            run_cmd("hciconfig hci0 pscan 2>&1", reply, sizeof(reply));
+            run_cmd_timed("hciconfig hci0 pscan 2>&1", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
             f = send_json_start(fd, "502 Bad Gateway");
             if (!f) return;
             fputs("{\"ok\":false,\"error\":\"Local Bluetooth pairing helper could not start\",\"profile\":", f);
@@ -13472,7 +15958,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
         usleep(750000);
         profile_settle_ms = 1750;
         profile_probe_raw[0] = 0;
-        run_cmd("hcitool con 2>&1", profile_probe_raw, sizeof(profile_probe_raw));
+        run_cmd_timed("hcitool con 2>&1", profile_probe_raw, sizeof(profile_probe_raw), BT_CMD_TIMEOUT_MS);
         save_bthid_profile(type);
         snprintf(cmd, sizeof(cmd),
             "echo '--- enabling keyboard pairing mode ---'; "
@@ -13487,11 +15973,11 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
             "echo; echo '--- bluez ---'; if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; fi",
             esc_name);
         reply[0] = 0;
-        command_rc = run_cmd(cmd, reply, sizeof(reply));
+        command_rc = run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
         if (command_rc != 0) {
             stop_bt_pair_agent();
-            run_cmd("hciconfig hci0 pscan 2>&1", profile_probe_raw,
-                sizeof(profile_probe_raw));
+            run_cmd_timed("hciconfig hci0 pscan 2>&1", profile_probe_raw,
+                sizeof(profile_probe_raw), BT_CMD_TIMEOUT_MS);
             f = send_json_start(fd, "502 Bad Gateway");
             if (!f) return;
             fputs("{\"ok\":false,\"error\":\"Bluetooth adapter could not enter pairing mode\",\"responseRaw\":", f);
@@ -13520,7 +16006,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
     } else if (strcmp(action, "pairing_off") == 0) {
         stop_bt_pair_agent();
         reply[0] = 0;
-        run_cmd("echo '--- disabling discoverable mode ---'; adapter=$(dbus-send --system --print-reply --dest=org.bluez / org.bluez.Manager.DefaultAdapter 2>/dev/null | sed -n 's/.*object path \"\\(.*\\)\".*/\\1/p'); if [ -n \"$adapter\" ]; then dbus-send --system --dest=org.bluez \"$adapter\" org.bluez.Adapter.SetProperty string:Discoverable variant:boolean:false 2>&1; fi; hciconfig hci0 pscan 2>&1; echo; echo '--- adapter ---'; hciconfig hci0 -a 2>&1; echo; echo '--- bluez ---'; if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; fi", reply, sizeof(reply));
+        run_cmd_timed("echo '--- disabling discoverable mode ---'; adapter=$(dbus-send --system --print-reply --dest=org.bluez / org.bluez.Manager.DefaultAdapter 2>/dev/null | sed -n 's/.*object path \"\\(.*\\)\".*/\\1/p'); if [ -n \"$adapter\" ]; then dbus-send --system --dest=org.bluez \"$adapter\" org.bluez.Adapter.SetProperty string:Discoverable variant:boolean:false 2>&1; fi; hciconfig hci0 pscan 2>&1; echo; echo '--- adapter ---'; hciconfig hci0 -a 2>&1; echo; echo '--- bluez ---'; if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; fi", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
         f = send_json_start(fd, "200 OK");
         if (!f) return;
         fputs("{\"ok\":true,\"action\":", f); json_write_string(f, action);
@@ -13535,7 +16021,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
         call_timeout = timeout + 3;
     } else if (strcmp(action, "classic_scan") == 0) {
         reply[0] = 0;
-        run_cmd("hcitool scan 2>&1", reply, sizeof(reply));
+        run_cmd_timed("hcitool scan 2>&1", reply, sizeof(reply), BT_SCAN_TIMEOUT_MS);
         f = send_json_start(fd, "200 OK");
         if (!f) return;
         fputs("{\"ok\":true,\"action\":", f); json_write_string(f, action);
@@ -13623,7 +16109,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
                 !bt_connection_authenticated(bdaddr, connection_raw,
                     sizeof(connection_raw))) {
                 snprintf(cmd, sizeof(cmd), "hcitool dc '%s' 2>&1", bdaddr);
-                run_cmd(cmd, reply, sizeof(reply));
+                run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
                 usleep(500000);
             }
         }
@@ -13710,10 +16196,19 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
         command_rc = run_hal_json(cmd_name, params, call_timeout, reply, sizeof(reply));
     }
     native_code = bt_native_code(reply);
-    if (command_rc == 0 && native_code != 200) {
+    if (command_rc == RUN_CMD_TIMED_OUT) {
+        /* The radio or hal never answered. Say so instead of reporting a
+           generic failure, and never let the wait run on (#288). */
+        command_rc = -1;
+        snprintf(error, sizeof(error),
+            "%s did not answer within its time limit; the Bluetooth command was abandoned", cmd_name);
+        append_reply_note(reply, sizeof(reply), "timed out: the command was killed, the hub is still serving");
+        log_bt_route("timeout", action, type, bdaddr, cmd_name);
+    } else if (command_rc == 0 && native_code != 200) {
         command_rc = -1;
         snprintf(error, sizeof(error), "Harmony HAL rejected %s (native code %d)", cmd_name, native_code);
     }
+    log_bt_route("hal_reply", action, type, bdaddr, reply);
     if (command_rc == 0 && strcmp(action, "connect") == 0) {
         connected = wait_for_bt_connection(bdaddr, call_timeout, connection_raw, sizeof(connection_raw));
         if (!connected) {
@@ -13744,6 +16239,9 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
     if (command_rc != 0 && !error[0]) {
         snprintf(error, sizeof(error), "%s failed before Harmony returned a valid success response", cmd_name);
     }
+    /* The link state after the call, so a report that went out and then lost
+       the link (the Fire TV's "disconnecting the keyboard") is visible. */
+    log_bt_route(connected ? "link_up" : "link_down", action, type, bdaddr, connection_raw);
     f = send_json_start(fd, command_rc == 0 ? "200 OK" :
         (strcmp(action, "connect") == 0 ? "409 Conflict" : "502 Bad Gateway"));
     if (!f) return;
@@ -13868,8 +16366,13 @@ static void handle_ir_update_command(int fd, const struct request *req) {
     form_value(req->body, "keycode", keycode, sizeof(keycode));
     form_value(req->body, "raw", raw, sizeof(raw));
     if (!mode[0]) strcpy(mode, "keycode");
-    update_ir_command(device_id, old_name, name, mode, protocol, nec, keycode, raw, msg, sizeof(msg));
-    render_page(fd, msg);
+    if (update_ir_command(device_id, old_name, name, mode, protocol, nec, keycode, raw, msg, sizeof(msg)) == -2) {
+        /* Home Assistant commands are owned by the integration: refuse so no
+         * client can rewrite one as IR (the web app shows no editor). */
+        render_message(fd, "400 Bad Request", msg);
+    } else {
+        render_page(fd, msg);
+    }
 }
 
 static void handle_irdb_import(int fd, const struct request *req) {
@@ -14949,6 +17452,20 @@ static void handle_client(int client) {
         send_embedded_asset(client, activity_ui_js, activity_ui_js_len, "application/javascript; charset=utf-8");
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/activity-config") == 0) {
         render_activity_config_json(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/pairing") == 0) {
+        render_pairing_json(client);
+    } else if (strcmp(req.method, "GET") == 0 && strncmp(req.path, "/api/pairing/find", 17) == 0 &&
+            (req.path[17] == '?' || req.path[17] == 0)) {
+        render_pairing_find(client, &req);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/pairing/start") == 0) {
+        if (request_same_origin_json(&req)) render_pairing_start(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/pairing/finish") == 0) {
+        if (request_same_origin_json(&req)) render_pairing_finish(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/pairing/cancel") == 0) {
+        if (request_same_origin_json(&req)) render_pairing_cancel(client, &req);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/activity-state") == 0) {
         render_activity_state_json(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/activity-run") == 0) {
@@ -14970,23 +17487,29 @@ static void handle_client(int client) {
         (req.path[13] == 0 || req.path[13] == '?')) {
         render_ha_state_get_json(client, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/androidtv/devices") == 0) {
-        render_androidtv_devices_json(client, &req);
+        if (request_same_origin_json(&req)) render_androidtv_devices_json(client, &req);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/androidtv/status") == 0) {
         render_androidtv_proxy(client, &req, "GET", "/status");
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/androidtv/discover") == 0) {
         render_androidtv_proxy(client, &req, "GET", "/discover");
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/androidtv/pair-start") == 0) {
-        render_androidtv_proxy(client, &req, "POST", "/pair/start");
+        if (request_same_origin_json(&req)) render_androidtv_proxy(client, &req, "POST", "/pair/start");
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/androidtv/pair-status") == 0) {
         render_androidtv_proxy(client, &req, "GET", "/pair/status");
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/androidtv/pair-finish") == 0) {
-        render_androidtv_proxy(client, &req, "POST", "/pair/finish");
+        if (request_same_origin_json(&req)) render_androidtv_proxy(client, &req, "POST", "/pair/finish");
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/androidtv/pair-cancel") == 0) {
-        render_androidtv_proxy(client, &req, "POST", "/pair/cancel");
+        if (request_same_origin_json(&req)) render_androidtv_proxy(client, &req, "POST", "/pair/cancel");
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/androidtv/forget") == 0) {
-        render_androidtv_proxy(client, &req, "POST", "/forget");
+        if (request_same_origin_json(&req)) render_androidtv_proxy(client, &req, "POST", "/forget");
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/androidtv/rename") == 0) {
-        render_androidtv_proxy(client, &req, "POST", "/rename");
+        if (request_same_origin_json(&req)) render_androidtv_proxy(client, &req, "POST", "/rename");
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "GET") == 0 && strncmp(req.path, "/api/androidtv/inputs", 21) == 0 &&
         (req.path[21] == 0 || req.path[21] == '?')) {
         render_androidtv_inputs_get(client, &req);
@@ -14999,7 +17522,8 @@ static void handle_client(int client) {
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/androidtv/input-presets") == 0) {
         render_androidtv_presets(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/switch2/devices") == 0) {
-        render_switch2_devices_json(client, &req);
+        if (request_same_origin_json(&req)) render_switch2_devices_json(client, &req);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/switch2/cmd") == 0) {
         if (switch2_loopback || request_same_origin_json(&req)) render_switch2_cmd_json(client, &req);
         else send_cross_site_refused(client);
@@ -15038,6 +17562,8 @@ static void handle_client(int client) {
         strncmp(req.path, "/api/state", 10) == 0 &&
         (req.path[10] == 0 || req.path[10] == '?')) {
         render_state_json(client, &req);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/config-ready") == 0) {
+        render_config_ready_json(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/system-status") == 0) {
         render_system_status_json(client);
     } else if ((strcmp(req.method, "GET") == 0 || strcmp(req.method, "POST") == 0) &&
@@ -15370,6 +17896,9 @@ int main(int argc, char **argv) {
     sigaction(SIGCHLD, &sa, NULL);
     ensure_bt_hid_control_runtime();
     start_bthid_keyboard_runtime();
+    /* #308: a device whose pairing the engine never recorded is refused by
+       every remote with a screen. Rebuild the records that are missing. */
+    repair_engine_bt_pairing_records();
     sync_touch_probe_hosts(load_cloud_blocker());
     start_touch_probe_sink();
     fd = socket(AF_INET, SOCK_STREAM, 0);
