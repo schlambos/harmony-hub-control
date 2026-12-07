@@ -443,10 +443,16 @@ static int safe_bt_addr(const char *s) {
 static int safe_bt_type(const char *s) {
     return s && (
         strcmp(s, "btkeyboard") == 0 ||
+        strcmp(s, "xgimi-titan-noir") == 0 ||
         strcmp(s, "btkeyboard-nexus") == 0 ||
         strcmp(s, "fire") == 0 ||
         strcmp(s, "ps3") == 0 ||
         strcmp(s, "wii") == 0);
+}
+
+static const char *hal_bt_type(const char *s) {
+    if (s && strcmp(s, "xgimi-titan-noir") == 0) return "btkeyboard";
+    return (s && s[0]) ? s : "btkeyboard";
 }
 
 static int send_report(const char *type, const char *bdaddr, const unsigned char *report, size_t report_len) {
@@ -454,10 +460,11 @@ static int send_report(const char *type, const char *bdaddr, const unsigned char
     unsigned char request[512];
     int fd, rc, guard;
     size_t json_len;
+    const char *hal_type = hal_bt_type(type);
     snprintf(json, sizeof(json),
         "{\"id\":1,\"cmd\":\"bthid.report\",\"data\":{\"type\":\"%s\",\"bdaddr\":\"%s\"},\"timeout\":8}",
-        type, bdaddr);
-    if (!native_hid_ready(type, bdaddr)) {
+        hal_type, bdaddr);
+    if (!native_hid_ready(hal_type, bdaddr)) {
         if (last_native_code == 200) last_native_code = 409;
         return -1;
     }
