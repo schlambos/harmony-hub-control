@@ -130,8 +130,8 @@ the Hub's AR9330 radio, SPI NOR controller, or USB gadget.
   OpenWrt/Atheros pcomp layout (five-byte header, raw LZMA1 with an end
   marker). The factory root does not need repacking.
 - The built-in `initramfs/init.c` uses kernel nolibc. It mounts stock `mtd3`
-  (squashfs) and `mtd4` (JFFS2) read-only and overlays `mtd4:mtd3` with a
-  tmpfs upper/work pair. It hands PID 1 to stock `/sbin/init` and does not
+  (squashfs) read-only and `mtd4` (JFFS2) read-write, and overlays the squashfs with
+  `mtd4:upper` (work in `mtd4:work`; see the Hub 2 validation section). It hands PID 1 to stock `/sbin/init` and does not
   mount cache or implement any stock initramfs OTA/factory-reset logic.
   Unionfs `.wh.*` files are ordinary names to overlayfs; the validator
   lists each marker and the stock paths it would suppress.
