@@ -10,11 +10,12 @@
 #   qemu_test.sh fs       mount the stock root (squashfs LZMA) and data/cache (JFFS2) READ ONLY,
 #                         read every file, export a tar (out/qemu/stock-fs.tar); MD5 of every
 #                         partition before and after must equal the backup's
-#   qemu_test.sh boot     boot the same built-in /init and stock /sbin/init; verify
-#                         the overlay, SSH and virtual Wi-Fi through the serial shell
+#   qemu_test.sh boot     alias for rw
 #   qemu_test.sh rw       two boots: the data partition is the writable layer, a write persists,
-#                         only mtd4 changes (boot is the read-only-era test: it expects no change)
-#   qemu_test.sh all      fs and rw
+#                         and only mtd4 changes
+#   qemu_test.sh recovery reject a real read-only mtd4, test recovery Wi-Fi/SSH, and flatten
+#                         copies of mtd4 in planned and serial recovery boots
+#   qemu_test.sh all      fs and rw; the recovery mode also needs the test-only binaries below
 #
 # BACKUP (read-only mount in docker.sh) holds mtd0.bin..mtd6.bin and SHA256SUMS.txt.
 set -euo pipefail
@@ -33,7 +34,6 @@ MTD="phram.phram=nor,$FLASH_ADDR,16Mi,64ki mtdparts=nor:64k(u-boot)ro,960k(kerne
 # RAM for the kernel: 0-128 MB, and 144-256 MB when QEMU puts an initrd near 256 MB; the flash
 # dump sits at 128-144 MB
 KARGS="mem=128M@0 mem=112M@144M console=ttyS0 $MTD"
-KARGS_NOINITRD="mem=64M console=ttyS1 $MTD"
 QEMU=(qemu-system-mips -M malta -cpu 24Kc -m 256 -display none -monitor none
       -no-reboot -nic none -vga none -kernel "$KERNEL")
 mkdir -p "$T" "$R"
@@ -101,35 +101,6 @@ EOF
     grep '^RESULT' "$R/fs-test.log"
 }
 
-test_boot() {
-    local secs="${BOOT_SECONDS:-100}"
-    flash_image "$T/flash-boot.bin"
-    part_sums "$T/flash-boot.bin" > "$R/boot-parts-before.txt"
-    rm -f "$T/flash-boot.after"
-    local files='test -x /data/rootssh/bin/dropbear && test -x /usr/sbin/dropbear && test -x /etc/init.d/rcS.local && test -s /home/root/.ssh/authorized_keys && grep -q "^[[:space:]]*psk=" /etc/wpa_supplicant.conf && echo RESULT overlay_files=OK'
-    local daemons='test -n "$(pidof dropbear)" && grep -q ":0016 .* 0A " /proc/net/tcp && echo RESULT dropbear_listens=OK; /usr/sbin/wpa_supplicant -v; /usr/sbin/wpa_cli -i ath0 status | grep "^wpa_state="'
-    python3 "$HERE/qemu_run.py" --log "$R/boot-test.log" --seconds "$secs" \
-        --expect "handing over to stock /sbin/init" \
-        --send '+20:\r' --send '+22:echo RESULT serial_shell=OK; uname -a; cat /proc/mtd; mount\r' \
-        --send "+25:$files\r" --send "+45:$daemons\r" --send '+48:ps\r' \
-        --pmemsave "$FLASH_ADDR:0x1000000:$T/flash-boot.after" -- \
-        "${QEMU[@]}" -serial null -serial stdio \
-        -device loader,file="$T/flash-boot.bin",addr=$FLASH_ADDR,force-raw=on \
-        -append "$KARGS_NOINITRD rdinit=/init"
-    part_sums "$T/flash-boot.after" > "$R/boot-parts-after.txt"
-    if cmp -s "$T/flash-boot.bin" "$T/flash-boot.after"; then
-        echo "RESULT boot_partitions_unchanged=YES" | tee -a "$R/boot-test.log"
-    else
-        echo "RESULT boot_partitions_unchanged=NO" | tee -a "$R/boot-test.log"
-        return 1
-    fi
-    grep -aE '^(RESULT |wpa_state=)|sprint1c-init:|SIGSEGV to hal' "$R/boot-test.log"
-    for result in serial_shell overlay_files dropbear_listens; do
-        grep -aq "^RESULT $result=OK" "$R/boot-test.log" || return 1
-    done
-    grep -aq '^wpa_state=' "$R/boot-test.log"
-}
-
 # The data partition is the writable layer (init.c: overlay upper and work on mtd4). Boot 1 starts
 # from the backup: /init moves mtd4's top level into upper/, the stock files must still be seen,
 # and a file written in the root must reach the flash. Boot 2 starts from boot 1's flash: the
@@ -177,6 +148,69 @@ EOF
     return 0
 }
 
+test_recovery() {
+    local fixture="$T/recovery-fixture" base="$T/recovery-base.bin"
+    local data="$T/recovery-data.bin" after="$T/recovery-ro.after"
+    local memory="mem=128M@0 mem=112M@144M console=ttyS1"
+    local ro="$memory $MTD"
+    local rw="$memory ${MTD/5120k(data)ro/5120k(data)}"
+    local secs="${BOOT_SECONDS:-50}" mode kargs
+    local ap="$OUT_DIR/qemu-wpa-ap" db="$OUT_DIR/qemu-dropbearmulti"
+    if [ ! -x "$ap" ] || [ ! -x "$db" ]; then
+        echo "Run build.sh qemu-ap and copy the repository's payload/bin/dropbearmulti to $db" >&2
+        return 1
+    fi
+
+    flash_image "$base"
+    initramfs "$fixture" "$HERE/recovery_fixture.sh" "$T/recovery-prep.cpio" \
+        sh mount umount mv rm ln cp mkdir cat grep sync sleep
+    mkdir -p "$fixture/fixture"
+    cp "$WORK/sprint1c-wpa_supplicant" "$fixture/fixture/supplicant"
+    cp "$db" "$fixture/fixture/dropbearmulti"
+    (cd "$fixture" && find . | cpio -o -H newc --quiet) > "$T/recovery-prep.cpio"
+    rm -f "$data" "$after"
+    python3 "$HERE/qemu_run.py" --log "$R/recovery-prep.log" --seconds "$secs" \
+        --expect "RESULT recovery_fixture=OK" --pmemsave "$FLASH_ADDR:0x1000000:$data" -- \
+        "${QEMU[@]}" -serial null -serial stdio -initrd "$T/recovery-prep.cpio" \
+        -device loader,file="$base",addr=$FLASH_ADDR,force-raw=on -append "$rw"
+
+    cp "$HERE/recovery_check.sh" "$fixture/fixture/check.sh"
+    cp "$ap" "$fixture/fixture/wpa-ap"
+    rm "$fixture/fixture/supplicant"
+    cat > "$fixture/fixture/ap.conf" <<'EOF'
+network={
+    ssid="Sprint1f-QEMU"
+    psk="sprint1f-fixture-only"
+    proto=RSN
+    mode=2
+    frequency=2412
+}
+EOF
+    (cd "$fixture" && find fixture | cpio -o -H newc --quiet) > "$T/recovery-tests.cpio"
+
+    for mode in network planned serial; do
+        local save=()
+        case "$mode" in
+            network) kargs="$ro"; save=(--pmemsave "$FLASH_ADDR:0x1000000:$after") ;;
+            planned) kargs="$rw" ;;
+            serial) kargs="sprint1f.restore=1 $rw" ;;
+        esac
+        python3 "$HERE/qemu_run.py" --log "$R/recovery-$mode.log" --seconds "$secs" \
+            --expect "recovery root ready" --send '+1:\r' \
+            --send "+3:/bin/sh /fixture/check.sh $mode\r" "${save[@]}" -- \
+            "${QEMU[@]}" -serial null -serial stdio -initrd "$T/recovery-tests.cpio" \
+            -device loader,file="$data",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+    done
+    cmp "$data" "$after"
+    grep -aq 'cannot mount mtd4 read-write; entering recovery' "$R/recovery-network.log"
+    for result in no_data_layer recovery_wifi recovery_ssh; do
+        grep -aq "^RESULT $result=OK" "$R/recovery-network.log" || return 1
+    done
+    grep -a '^RESULT restore_planned=OK' "$R/recovery-planned.log"
+    grep -a '^RESULT restore_serial=OK' "$R/recovery-serial.log"
+    echo 'RESULT recovery_flash_unchanged=OK' | tee -a "$R/recovery-network.log"
+}
+
 test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs legacy mmap layout
     initramfs "$T/initramfs-hal" "$HERE/hal_test_init.sh" "$T/hal-initrd.cpio" \
         sh mount umount ls cat grep wc head tail dmesg uname sleep kill chroot mkdir pidof poweroff
@@ -190,8 +224,8 @@ test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs lega
 case "${1:-all}" in
     hal) test_hal ;;
     fs) test_fs ;;
-    boot) test_boot ;;
-    rw) test_rw ;;
+    boot|rw) test_rw ;;
+    recovery) test_recovery ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|recovery|all" >&2; exit 1 ;;
 esac

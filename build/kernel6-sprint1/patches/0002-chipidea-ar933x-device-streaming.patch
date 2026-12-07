@@ -1,3 +1,6 @@
+Origin: https://github.com/iranl/harmony-ng, commit fc6320b015cc2d452a1531294585236bf6cbf584
+License: GPL-2.0. Patch unchanged.
+
 --- a/drivers/usb/chipidea/ci_hdrc_usb2.c
 +++ b/drivers/usb/chipidea/ci_hdrc_usb2.c
 @@ -38,8 +38,20 @@

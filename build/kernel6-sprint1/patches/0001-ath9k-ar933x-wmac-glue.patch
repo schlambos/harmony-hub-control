@@ -1,3 +1,6 @@
+Origin: https://github.com/iranl/harmony-ng, commit fc6320b015cc2d452a1531294585236bf6cbf584
+License: GPL-2.0. Patch unchanged.
+
 --- a/drivers/net/wireless/ath/ath9k/init.c	2026-11-26 15:21:20.108924980 +0100
 +++ b/drivers/net/wireless/ath/ath9k/init.c	2026-11-26 15:21:38.396011264 +0100
 @@ -28,6 +28,54 @@

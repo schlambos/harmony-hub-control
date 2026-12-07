@@ -222,6 +222,9 @@ class FakeHub:
         if c == "id; uname -a":
             return 0, "uid=0(root) gid=0(root)\nLinux harmony-fake 3.10.14-codex #1 MIPS\n", ""
 
+        if c == "if [ -f /var/k6-data-unavailable ]; then echo recovery; fi":
+            return 0, "recovery\n" if "/var/k6-data-unavailable" in self.fs else "", ""
+
         if c == INST.MELODIOUS_OFF_CHECK_CMD:
             is_off = INST.MELODIOUS_OFF_MARKER in self.fs or INST.LEGACY_MELODIOUS_OFF_MARKER in self.fs
             return 0, "off\n" if is_off else "", ""
@@ -3971,6 +3974,16 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
                     self.assertEqual(code, 1, stdout + stderr)
                     self.assertIn(INST.MELODIOUS_OFF_REFUSAL, stderr)
                     self.assertEqual([e for e in hub.events if e[0] == "persistent_write"], [])
+
+    def test_install_refuses_in_kernel_data_recovery_before_staging(self):
+        hub = FakeHub()
+        hub.fs["/var/k6-data-unavailable"] = {"data": b"Persistent data is not writable.\n", "mode": "644"}
+        harness = InstallerHarness(hub)
+        self.addCleanup(harness.close)
+        code, stdout, stderr = harness.run(harness.base_argv())
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("Fix persistent storage before installing Melodious.", stderr)
+        self.assertFalse(any(event[0] == "staging_create" for event in hub.events))
 
     def test_turn_off_preflight_only_checks_all_gates_and_mutates_nothing(self):
         before = self.tree.snapshot()

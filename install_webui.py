@@ -3309,6 +3309,9 @@ class Installer:
         step("Checking SSH")
         identity = self.run_remote("id; uname -a", timeout=30)
         print(identity.strip())
+        if self.run_remote("if [ -f /var/k6-data-unavailable ]; then echo recovery; fi",
+                           timeout=30).strip() == "recovery":
+            fail("The hub is in data recovery mode. Fix persistent storage before installing Melodious.")
         self.check_not_turned_off()
 
         step("Resolving hub id")

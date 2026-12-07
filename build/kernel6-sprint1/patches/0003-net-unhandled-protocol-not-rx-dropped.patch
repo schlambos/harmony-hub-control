@@ -1,3 +1,6 @@
+Origin: https://github.com/iranl/harmony-ng, commit fc6320b015cc2d452a1531294585236bf6cbf584
+License: GPL-2.0. Patch unchanged.
+
 --- a/net/core/dev.c
 +++ b/net/core/dev.c
 @@ -6155,7 +6155,10 @@

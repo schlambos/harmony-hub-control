@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "nolibc.h"
 #include <linux/sockios.h>
+#include <mtd/mtd-user.h>
 
 /* nolibc's sleep()/msleep() pass select() a struct timeval with a 64-bit tv_sec; MIPS O32's
  * _newselect reads a 32-bit one, so on this big-endian CPU sleep(4) waited 4 us and every
@@ -84,16 +85,23 @@ static void prepare_wifi(void)
 		log_message("no ath0; Wi-Fi will not start");
 }
 
-static int test_console(void)
+static int boot_option(const char *option)
 {
 	char command_line[1024] = {0};
 	int fd = open("/proc/cmdline", O_RDONLY);
+	size_t length = strlen(option);
+	char *word;
 
 	if (fd < 0)
 		return 0;
 	read(fd, command_line, sizeof(command_line) - 1);
 	close(fd);
-	return strstr(command_line, "console=ttyS1 ") != NULL;
+	for (word = command_line; (word = strstr(word, option)); word += length) {
+		if ((word == command_line || word[-1] == ' ') &&
+		    (!word[length] || word[length] == ' ' || word[length] == '\n'))
+			return 1;
+	}
+	return 0;
 }
 
 /* Sprint 1e: the modules (Wi-Fi, Bluetooth, the Hub drivers) and the nl80211 supplicant live
@@ -104,9 +112,13 @@ static int test_console(void)
  */
 /* mtd4 is mounted at /data here. Its contents move into /data/upper (the overlay's upper
  * layer, below) at the first read-write boot, so the modules are at /data/upper/data/kernel6;
- * the old place is read when the partition has not been moved (read-only fallback). */
+ * the old place is read when the partition has not been moved. */
 #define MODDIR_UPPER "/data/upper/data/kernel6/" KRELEASE
 #define MODDIR_FLAT "/data/data/kernel6/" KRELEASE
+#define RESTORE_REQUEST ".restore-stock-data"
+#define RAW_DATA "/mnt/mtd4"
+#define DATA_UNAVAILABLE "/var/k6-data-unavailable"
+#define RESTORE_READY "/var/k6-restore-ready"
 #ifndef __NR_finit_module
 #define __NR_finit_module 4348	/* MIPS O32 */
 #endif
@@ -198,7 +210,7 @@ static void move_data_into_upper(void)
 		const char *name = entry.d_name;
 
 		if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, "upper") ||
-		    !strcmp(name, "work"))
+		    !strcmp(name, "work") || !strcmp(name, RESTORE_REQUEST))
 			continue;
 		snprintf(from, sizeof(from), "/data/%s", name);
 		snprintf(to, sizeof(to), "/data/upper/%s", name);
@@ -345,15 +357,15 @@ static void wake_bluetooth(void)
 	}
 }
 
-/* Copy src to a new executable dst (RAM): the file mode on /data does not matter. 0 on success. */
-static int copy_executable(const char *src, const char *dst)
+/* Copy a boot resource to a private path in RAM. */
+static int copy_resource(const char *src, const char *dst, mode_t mode)
 {
 	static char buf[16384];
 	int in = open(src, O_RDONLY), out, n, ok = 1;
 
 	if (in < 0)
 		return -1;
-	out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode);
 	if (out < 0) {
 		close(in);
 		return -1;
@@ -450,11 +462,110 @@ static void start_getty(char *tty)
 	}
 }
 
-int main(void)
+static void write_marker(const char *path, const char *message)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+
+	require(fd, path);
+	require(write(fd, message, strlen(message)), path);
+	close(fd);
+}
+
+static int copy_data_resource(const char *name, const char *destination, mode_t mode)
+{
+	char path[160];
+
+	snprintf(path, sizeof(path), "/data/upper/%s", name);
+	if (copy_resource(path, destination, mode) == 0)
+		return 0;
+	snprintf(path, sizeof(path), "/data/%s", name);
+	return copy_resource(path, destination, mode);
+}
+
+static int mount_data_rw(void)
+{
+	mtd_info_t info;
+	int fd = open("/dev/mtd4", O_RDONLY | O_CLOEXEC), result;
+
+	/* JFFS2 can accept an rw mount of a partition whose MTD flags forbid writes. */
+	if (fd < 0)
+		return 0;
+	result = ioctl(fd, MEMGETINFO, &info);
+	close(fd);
+	return result == 0 && (info.flags & MTD_WRITEABLE) &&
+	       mount("/dev/mtdblock4", "/data", "jffs2", 0, NULL) == 0;
+}
+
+static void recovery_root(int data_mounted, int restore, int serial_only, int malta)
+{
+	static const char *const dirs[] = { "/bin", "/lib", "/sbin", "/usr" };
+	static const char *const etc[] = { "passwd", "group", "shells" };
+	char path[160], dest[64];
+	char *const args[] = { "/bin/sh", "/recovery.sh", NULL };
+	unsigned int i;
+
+	write_marker(DATA_UNAVAILABLE, restore ?
+		     "Stock data recovery is active. Melodious cannot be installed.\n" :
+		     "Persistent data is not writable. Melodious cannot be installed.\n");
+	for (i = 0; i < sizeof(dirs) / sizeof(*dirs); i++) {
+		snprintf(path, sizeof(path), "/root%s", dirs[i]);
+		mount_required(path, dirs[i], NULL, MS_BIND, NULL);
+	}
+	for (i = 0; i < sizeof(etc) / sizeof(*etc); i++) {
+		snprintf(path, sizeof(path), "/root/etc/%s", etc[i]);
+		snprintf(dest, sizeof(dest), "/etc/%s", etc[i]);
+		require(copy_resource(path, dest, 0644), path);
+	}
+	require(mkdir("/dev/pts", 0755), "mkdir devpts mountpoint");
+	mount_required("devpts", "/dev/pts", "devpts", 0, NULL);
+
+	if (data_mounted) {
+		if (!serial_only) {
+			snprintf(path, sizeof(path), "%s/wpa_supplicant", moddir);
+			copy_resource(path, "/ram/wpa_supplicant", 0755);
+			copy_data_resource("etc/wpa_supplicant.conf", "/etc/wpa_supplicant.conf", 0600);
+			copy_data_resource("home/root/.ssh/authorized_keys",
+					   "/home/root/.ssh/authorized_keys", 0600);
+			if (copy_data_resource("etc/dropbear/dropbear_ed25519_host_key",
+					       "/etc/recovery-host-key", 0600))
+				copy_data_resource("etc/dropbear/dropbear_rsa_host_key",
+						   "/etc/recovery-host-key", 0600);
+			if (copy_data_resource("data/codex/bin/dropbearmulti", "/ram/dropbear", 0755))
+				copy_data_resource("data/rootssh/bin/dropbearmulti", "/ram/dropbear", 0755);
+		}
+		/* Keep raw mtd4 under /mnt, separate from the recovery root. */
+		mount_required("/data", RAW_DATA, NULL, MS_MOVE, NULL);
+	}
+	require(rmdir("/data"), "remove unused /data mountpoint");
+	if (restore && data_mounted)
+		write_marker(RESTORE_READY, "Run /init restore-stock-data to flatten mtd4.\n");
+	start_getty(malta ? "ttyS1" : serial_only ? "ttyATH0" : "ttyGS0");
+	if (!serial_only) {
+		pid_t child;
+
+		prepare_wifi();
+		child = fork();
+		require(child, "fork recovery network");
+		if (!child) {
+			execve(args[0], args, env);
+			_exit(127);
+		}
+	}
+	log_message("recovery root ready; stock init and the installer are disabled");
+	for (;;)
+		waitpid(-1, NULL, 0);
+}
+
+#include "restore-stock-data.h"
+
+int main(int argc, char **argv)
 {
 	char *const init_argv[] = { "/sbin/init", NULL };
 	char supplicant[200];
-	int malta, data_rw;
+	int malta, data_rw, data_mounted, serial_restore, restore;
+
+	if (argc == 2 && !strcmp(argv[1], "restore-stock-data"))
+		return restore_stock_data();
 
 	mount_required("devtmpfs", "/dev", "devtmpfs", 0, NULL);
 	/* No console device until g_serial is loaded (and the kernel console is not
@@ -471,40 +582,43 @@ int main(void)
 	kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
 	mount_required("proc", "/proc", "proc", 0, NULL);
 	mount_required("sysfs", "/sys", "sysfs", 0, NULL);
-	malta = test_console();
+	malta = boot_option("console=ttyS1");
+	serial_restore = boot_option("sprint1f.restore=1");
 
 	mount_required("/dev/mtdblock3", "/root", "squashfs", MS_RDONLY, NULL);
 	/* The data partition is the writable layer, as on the stock kernel: the overlay's upper
 	 * directory is on it, so every write goes to flash. */
-	data_rw = mount("/dev/mtdblock4", "/data", "jffs2", 0, NULL) == 0;
-	if (data_rw)
-		move_data_into_upper();
-	else
-		mount_required("/dev/mtdblock4", "/data", "jffs2", MS_RDONLY, NULL);
-	load_modules();
-	name_bt_uart();
-	mount_required("tmpfs", "/ram", "tmpfs", 0, "mode=0700,size=12m");
-	if (data_rw && mount("overlay", "/newroot", "overlay", 0,
-			     "lowerdir=/root,upperdir=/data/upper,workdir=/data/work,index=off") == 0) {
-		log_message("mounted stock squashfs with the data partition (mtd4) as the writable upper layer");
-	} else {
-		/* Last resort so the hub still boots (Wi-Fi, SSH): the data partition read-only
-		 * with a RAM upper. Nothing written survives a reboot in this mode. */
-		log_message("data partition not writable: read-only data with a RAM upper (writes do not persist)");
-		require(mkdir("/ram/upper", 0755), "mkdir overlay upper");
-		require(mkdir("/ram/work", 0700), "mkdir overlay work");
-		mount_required("overlay", "/newroot", "overlay", 0,
-			       !access("/data/upper", F_OK) ?
-			       "lowerdir=/data/upper:/root,upperdir=/ram/upper,workdir=/ram/work,index=off" :
-			       "lowerdir=/data:/root,upperdir=/ram/upper,workdir=/ram/work,index=off");
+	data_mounted = data_rw = mount_data_rw();
+	if (!data_rw) {
+		log_message("ERROR: cannot mount mtd4 read-write; entering recovery");
+		/* Read credentials and boot resources if possible; never layer mtd4 over root. */
+		data_mounted = mount("/dev/mtdblock4", "/data", "jffs2", MS_RDONLY, NULL) == 0;
 	}
+	restore = serial_restore || (data_rw && exists("/data/" RESTORE_REQUEST));
+	if (data_rw && !restore)
+		move_data_into_upper();
+	if (data_mounted && !serial_restore)
+		load_modules();
+	mount_required("tmpfs", "/ram", "tmpfs", 0, "mode=0700,size=12m");
+	if (restore) {
+		log_message("stock data restore requested; entering recovery");
+		recovery_root(data_mounted, data_rw, serial_restore, malta);
+	}
+	if (!data_rw || mount("overlay", "/newroot", "overlay", 0,
+			      "lowerdir=/root,upperdir=/data/upper,workdir=/data/work,index=off") < 0) {
+		if (data_rw)
+			log_message("ERROR: cannot mount persistent overlay; entering recovery");
+		recovery_root(data_mounted, 0, 0, malta);
+	}
+	log_message("mounted stock squashfs with the data partition (mtd4) as the writable upper layer");
+	name_bt_uart();
 
 	prepare_wifi();
 	/* rcS.local invokes this absolute path. Keep its arguments and the
 	 * stock config file; serve a supplicant that speaks nl80211 from RAM.
 	 */
 	snprintf(supplicant, sizeof(supplicant), "%s/wpa_supplicant", moddir);
-	if (copy_executable(supplicant, "/ram/wpa_supplicant") ||
+	if (copy_resource(supplicant, "/ram/wpa_supplicant", 0755) ||
 	    mount("/ram/wpa_supplicant", "/newroot/usr/sbin/wpa_supplicant", NULL, MS_BIND, NULL))
 		log_message("no nl80211 supplicant on /data: Wi-Fi will not associate");
 	mount_required("/dev", "/newroot/dev", NULL, MS_MOVE, NULL);

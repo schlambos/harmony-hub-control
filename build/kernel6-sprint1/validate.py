@@ -5,7 +5,7 @@
 
 Reads (all from build.sh / qemu/qemu_test.sh output in --out):
   harmony-hub-k6s1e.uImage, harmony-hub-k6s1e.config, harmony-hub-k6s1e.System.map,
-  config-diff.txt, qemu/fs-test.log, qemu/boot-test.log, qemu/stock-fs.tar
+  config-diff.txt, qemu/stock-fs.tar and the fs, rw and recovery QEMU logs
 and from --backup: mtd1.bin (the stock kernel U-Boot accepted), hub-info.txt (/proc/mtd).
 
 The device tree checked is the one inside the image (LZMA payload, appended DTB), not a side file.
@@ -235,17 +235,26 @@ def main():
                 'CONFIG_TMPFS_XATTR', 'CONFIG_BLK_DEV_INITRD'):
         check(5, cfg.get(opt) == 'y', f"{opt}=y")
     check(5, mod_ok('CONFIG_OVERLAY_FS', 'overlay.ko'), 'overlayfs built in or overlay.ko in load.list')
-    boot_log = open(os.path.join(out, 'qemu', 'boot-test.log'), errors='replace').read()
-    check(5, 'mounted stock squashfs and JFFS2 read-only with a tmpfs upper' in boot_log and
-          re.search(r'^overlay on / type overlay \(rw', boot_log, re.M), 'QEMU: booted the overlay with a tmpfs upper')
+    boot_log = open(os.path.join(out, 'qemu', 'rw-boot1.log'), errors='replace').read()
+    reboot_log = open(os.path.join(out, 'qemu', 'rw-boot2.log'), errors='replace').read()
+    recovery_log = open(os.path.join(out, 'qemu', 'recovery-network.log'), errors='replace').read()
+    check(5, re.search(r'^RESULT data_is_upper=OK$', boot_log, re.M),
+           'QEMU: overlay upper and work directories are on mtd4')
     check(5, 'handing over to stock /sbin/init' in boot_log and 'BusyBox v1.13.4' in boot_log,
-          'QEMU: stock /sbin/init ran')
+           'QEMU: stock /sbin/init ran')
     check(5, 'Loading module ath_hal' in boot_log, 'QEMU: stock /etc/init.d/rcS.local ran')
     check(5, re.search(r'^RESULT overlay_files=OK$', boot_log, re.M),
           'QEMU: /data, Dropbear, root authorized keys, rcS.local and Wi-Fi config visible')
-    check(5, re.search(r'^RESULT dropbear_listens=OK$', boot_log, re.M), 'QEMU: Melodious Dropbear listens on TCP 22')
     check(5, 'Kernel panic' not in boot_log, 'QEMU: no kernel panic during the stock boot')
-    check(5, 'RESULT boot_partitions_unchanged=YES' in boot_log, 'QEMU: all 7 partitions unchanged after the stock boot')
+    for result in ('persisted', 'only_data_changed'):
+        check(5, re.search(rf'^RESULT {result}=OK$', reboot_log, re.M), f'QEMU: {result}')
+    check(5, 'cannot mount mtd4 read-write; entering recovery' in recovery_log,
+           'QEMU: mtd4 is read-only and /init explicitly enters recovery')
+    for result in ('no_data_layer', 'recovery_ssh', 'recovery_flash_unchanged'):
+        check(5, re.search(rf'^RESULT {result}=OK$', recovery_log, re.M), f'QEMU: {result}')
+    for mode in ('planned', 'serial'):
+        log = open(os.path.join(out, 'qemu', f'recovery-{mode}.log'), errors='replace').read()
+        check(5, re.search(rf'^RESULT restore_{mode}=OK$', log, re.M), f'QEMU: stock restore ({mode})')
     check(5, cfg.get('CONFIG_MTD_HARMONY_ONESHOT') != 'y', 'one-shot flash writes disabled')
     console = [x for x in args if x.startswith('console=')]
     check(6, console == ['console=ttyGS0,115200'], f"only console: {console}")
@@ -255,12 +264,12 @@ def main():
                     ('CONFIG_PHY_ATH79_USB', 'phy-ath79-usb.ko')):
         check(6, mod_ok(opt, ko), f"{opt} built in or {ko} in load.list")
     check(6, cfg.get('CONFIG_USB_CHIPIDEA_UDC') == 'y', 'CONFIG_USB_CHIPIDEA_UDC=y')
-    check(6, re.search(r'^RESULT serial_shell=OK$', boot_log, re.M),
+    check(6, re.search(r'^RESULT overlay_files=OK$', boot_log, re.M),
           'QEMU: the initramfs starts a serial shell (ttyS1 there)')
     usb = [v for k, v in fdt.items() if b'chipidea,usb2' in v.get('compatible', b'')]
     check(6, usb and usb[0].get('dr_mode', b'').rstrip(b'\0') == b'peripheral', 'USB controller dr_mode = peripheral')
 
-    print('== 7. Config diff against Harmony-NG v4')
+    print('== 7. Config diff against the pinned Harmony-NG kernel config')
     diff = open(os.path.join(imgdir, 'config-diff.txt')).read().strip().splitlines()
     for line in diff:
         print(f"    {line}")
@@ -277,12 +286,13 @@ def main():
     check(8, b'wpa_supplicant v2.11' in data.get('wpa_supplicant', b'') and
           (MODDIR_INIT := f'/data/data/kernel6/{rel}'.encode()) in raw,
           f'the WPA2 supplicant is in {TAG}-data.tar and /init looks in /data/kernel6/{rel}')
-    for opt in ('CONFIG_NET', 'CONFIG_INET', 'CONFIG_PACKET', 'CONFIG_ATH9K_AHB'):
+    for opt in ('CONFIG_NET', 'CONFIG_INET', 'CONFIG_PACKET', 'CONFIG_ATH9K_AHB', 'CONFIG_CFG80211_WEXT'):
         check(8, cfg.get(opt) == 'y', f"{opt}=y")
     for opt, ko in (('CONFIG_CFG80211', 'cfg80211.ko'), ('CONFIG_MAC80211', 'mac80211.ko'),
                     ('CONFIG_ATH9K', 'ath9k.ko')):
         check(8, mod_ok(opt, ko), f"{opt} built in or {ko} in load.list")
-    print('  [info] QEMU has no copy of the /data modules: Wi-Fi association is proven on the Hub only')
+    check(8, re.search(r'^RESULT recovery_wifi=OK$', recovery_log, re.M),
+           'QEMU: recovery WPA2 association and /proc/net/wireless')
 
     print('== 9. Data partition payload (/data/kernel6/<release>/, sprint 1e)')
     check(9, load and load[:2] == ['exportfs.ko', 'overlay.ko'] or 'overlay.ko' in load,

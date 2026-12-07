@@ -1,6 +1,5 @@
 #!/bin/bash
-# Sprint 1e: Linux 6.18.65 for ONE Hub 2 kernel slot (mtd1; mtd2 keeps the stock kernel as
-# U-Boot's fallback), booting stock root and data read-only under a RAM-backed overlay. The
+# Linux 6.18.65 for Hub 2's two kernel slots, booting the stock root with a writable mtd4 upper. The
 # Wi-Fi stack, Bluetooth, the Hub drivers (Harmony-NG's harmony_pimento/cc2544/i2s) and the
 # nl80211 supplicant live on the data partition (/data/kernel6/<release>/, out/k6s1e-data.tar),
 # loaded by the initramfs. Linux host only: run it through
@@ -11,10 +10,11 @@
 #   build.sh malta    vmlinux-malta: QEMU malta big-endian kernel, same source/patches/fs options,
 #                     for the off-hub file system and boot-path tests (qemu/qemu_test.sh)
 #   build.sh busybox  static MIPS BusyBox for the QEMU test initramfs
+#   build.sh qemu-ap  nl80211 supplicant with AP mode for QEMU only
 #   build.sh all      all three
 #
 # Pinned inputs (checked below): Linux 6.18.65 tarball, BusyBox 1.36.1 tarball, GCC 13.3.0
-# (mips-linux-gnu, Ubuntu 24.04 cross), Harmony-NG v4.0.0 config/DTS/patches (vendored here).
+# (mips-linux-gnu, Ubuntu 24.04 cross), and the vendored Harmony-NG kernel sources.
 # The build fails if the uImage (with header) exceeds 0x1e0000 bytes (both slots) and reports
 # whether it fits mtd1 alone (0xf0000).
 set -euo pipefail
@@ -29,13 +29,13 @@ MUSLVER=1.2.5
 MUSLSHA256=a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
 WPAVER=2.11
 WPASHA256=912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a
-# Same libnl-tiny revision as Harmony-NG v4's supplicant build.
+# OpenWrt libnl-tiny source revision.
 NLCOMMIT=40493a655d8caa2ccf5206dde1e733abe2920432
 NLSHA256=a3f0456006b72352f0ccc9a653eb2428a03bc3ff3c6987a858b0c060ac19b181
 GCC_VERSION=13.3.0
 SLOT_SIZE=$((0x1E0000))  # mtd1 "kernel" + mtd2 "kernel2", stock /proc/mtd
 ONE_SLOT=$((0xF0000))    # mtd1 "kernel" alone
-LOADADDR=0x80060000      # Harmony-NG v4: bootm unpacks the kernel here on this U-Boot
+LOADADDR=0x80060000      # bootm unpacks the kernel here on this U-Boot
 TAG=k6s1e
 IMAGE_NAME="Linux-$KVER-$TAG"
 DTS=ar9330_logitech_harmony-hub
@@ -130,7 +130,7 @@ PY
 build_supplicant() {
     local m="$WORK/musl-$MUSLVER" w="$WORK/wpa_supplicant-$WPAVER"
     local sys="$WORK/musl-sysroot" nl="$WORK/libnl-tiny-$NLCOMMIT"
-    local cc="${CROSS}gcc" includes
+    local cc="${CROSS}gcc" includes output="$WORK/sprint1c-wpa_supplicant"
     # Use the pinned compiler's O32 FP ABI for both libc and libgcc. The
     # Hub's 24Kc executes floating-point instructions through MIPS FP emulation.
     local flags="-Os -ffunction-sections -fdata-sections"
@@ -156,13 +156,17 @@ build_supplicant() {
     )
     tar -xzf "$w_tar" -C "$WORK"
     cp "$HERE/initramfs/wpa.config" "$w/wpa_supplicant/.config"
+    if [ "${1:-}" = ap ]; then
+        echo 'CONFIG_AP=y' >> "$w/wpa_supplicant/.config"
+        output="$OUT_DIR/qemu-wpa-ap"
+    fi
     make -C "$w/wpa_supplicant" PKG_CONFIG=false clean > /dev/null
     make -C "$w/wpa_supplicant" -j"$JOBS" CC="$cc" PKG_CONFIG=false \
         EXTRA_CFLAGS="$flags $includes -D_GNU_SOURCE -I$nl/include -flto" \
         LDFLAGS="-static -no-pie -nostdlib -Wl,--gc-sections -L$nl -L$sys/lib $sys/lib/crt1.o -flto" \
         EXTRALIBS="-lc -lgcc" wpa_supplicant \
         > "$WORK/wpa-build.log" 2>&1 || { tail -n 40 "$WORK/wpa-build.log" >&2; return 1; }
-    "${CROSS}strip" -o "$WORK/sprint1c-wpa_supplicant" "$w/wpa_supplicant/wpa_supplicant"
+    "${CROSS}strip" -o "$output" "$w/wpa_supplicant/wpa_supplicant"
 }
 
 build_initramfs() {
@@ -173,12 +177,13 @@ build_initramfs() {
         -I "$SRC/tools/include/nolibc" -DKRELEASE="\"$KVER-harmony-$TAG\"" \
         "$HERE/initramfs/init.c" -o "$b/sprint1c-init"
     cp "$HERE/initramfs/init.list" "$b/sprint1c-initramfs.list"
+    cp "$HERE/initramfs/recovery.sh" "$b/sprint1f-recovery.sh"
 }
 
 build_hub() {
     prepare_source
     local b="$WORK/build-hub" ref="$WORK/build-hub-ngref"
-    # the same tree configured with Harmony-NG v4's fragment alone: the reference of config-diff.txt
+    # The same tree with the vendored Harmony-NG fragment alone: reference for config-diff.txt.
     configure "$ref" ath79_defconfig "$HERE/harmony_hub.harmony-ng-v4.config"
     # With MODULES=n, Kconfig can promote old =m settings to built-ins. Drop
     # the reference's module settings first, then enable boot-critical drivers.
@@ -316,6 +321,7 @@ case "${1:-all}" in
     malta) build_supplicant; build_malta ;;
     busybox) build_busybox ;;
     supplicant) build_supplicant ;;
+    qemu-ap) build_supplicant ap ;;
     all) build_supplicant; build_hub; build_malta; build_busybox ;;
-    *) echo "usage: $0 hub|malta|busybox|supplicant|all" >&2; exit 1 ;;
+    *) echo "usage: $0 hub|malta|busybox|supplicant|qemu-ap|all" >&2; exit 1 ;;
 esac

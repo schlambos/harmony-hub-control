@@ -2,10 +2,10 @@
 /*
  * Logitech Harmony Hub (Atheros AR9330 "Hornet", 64 MB DDR, 16 MB SPI NOR).
  *
- * Harmony-NG v4.0.0 DTS with the stock 2.6.31 partition table. Only "kernel" and
- * "kernel2" are writable, for restoring stock. The test image spans both.
- * GPIO users (LEDs, buttons, CC2544 IRQ, BT reset) are added once their numbers are read
- * from the stock kernel.
+ * From https://github.com/iranl/harmony-ng, commit fc6320b015cc2d452a1531294585236bf6cbf584
+ * (GPL-2.0). Adapted to the stock 2.6.31 partition map with writable data, the
+ * USB peripheral console/bootargs, and the stock TDE and USB charge-detect GPIOs.
+ * The test image spans both kernel slots.
  *
  * The CC2544 RF chip shares the SPI bus with the flash (native CS0); its chip select is GPIO 8
  * (build/kernel6/drivers/harmony_cc2544.c, as the stock cc2544.ko). The SPI core serialises

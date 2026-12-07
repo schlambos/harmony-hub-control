@@ -1,9 +1,9 @@
-# Sprint 1c/1e: Linux 6.18 for Hub 2 with stock userland
+# Linux 6.18 for Hub 2 with stock userland
 
 ## Hub 2 validation (2026-12-06): Melodious on 6.18, radios, findings
 
-Kernel `62b5f331` in flash (unchanged by this run). Everything below that touched the hub was
-RAM-only: the 6.18 data layer keeps no write (next point).
+Hub 2 finished validation on `ce123215`, a two-slot image with persistent
+Melodious 2.5.0. The earlier `62b5f331` image used a RAM upper.
 
 - **Data layer: now read-write (`initramfs/init.c`).** It was read-only: `mtd4` mounted read-only
   under a 12 MiB tmpfs upper, so every write (a Melodious install included) was lost at reboot.
@@ -11,13 +11,11 @@ RAM-only: the 6.18 data layer keeps no write (next point).
   does: at the first such boot its top level moves into `upper/` (a rename per entry, no copy;
   any entry left at the top by a cut-short boot moves next time), `work/` sits beside it, and
   `lowerdir` is the stock squashfs. JFFS2 xattrs are back on (overlayfs keeps its marks in
-  them). Modules load from `upper/data/kernel6/<release>/`. If the read-write mount fails, `/init`
-  falls back to the read-only stack so the hub still boots. Tested in QEMU from Hub 2's backup
-  (`qemu_test.sh rw`): two boots, a write in boot 1 is there in boot 2, only `mtd4` changes.
-  Hub 2 image `42f807e6…`: the flashed config plus JFFS2 xattrs, all 809 exports of the flashed
-  kernel kept, so the modules on `mtd4` load unchanged.
-  Note: a stock 2.6.31 kernel (serial restore) unions `mtd4`'s top level, which is now `upper/`
-  and `work/`: it would see none of the data until the entries are moved back.
+  them). Modules load from `upper/data/kernel6/<release>/`. Tested in QEMU from Hub 2's backup
+  (`qemu_test.sh rw`): a write survived the next boot and only `mtd4` changed.
+  The first writable image, `42f807e6`, enabled JFFS2 POSIX ACLs and changed `struct inode`;
+  matching exported symbols did not prevent the old `overlay.ko` from crashing. `ce123215`
+  keeps xattrs enabled and POSIX ACLs off.
 - **IR learning does not work on 6.18 (not fixed; parked by the owner).** Stock
   `drivers/harmony_i2s.c` refused hal's 192-byte reads (`hornet_i2s_read: Invalid argument`), so
   `ir.cap` returned at once with no data. With the read fixed (below), `ir.loopback` passed 3 of 3
@@ -58,17 +56,35 @@ RAM-only: the 6.18 data layer keeps no write (next point).
   `CFG80211_WEXT=y`. Built, **not flashed**: `f7debe2f…`, 1,198,644 bytes (+1,768; still both
   slots, no fallback); `validate.py` header, CRC and partition checks pass, QEMU stages not run.
   It goes with its own `k6s1e-data.tar` (`cfg80211.ko` changes, and the trimmed exports may move),
-  so the image and the modules on `mtd4` have to be installed together.
+  so the image and the modules on `mtd4` have to be installed together. That earlier build
+  predates the final persistent-data config.
 - **The web app** answers on 8080; all 17 views load with no console error or failed request. The
   LED (`/api/led`) works. Wired Ethernet reports itself unavailable (built for 2.6.31).
 
-## Sprint 1e (2026-12-06): what changed, and the state on Hub 2
+## Sprint 1f: recovery when data cannot be mounted read-write
+
+If `mtd4` cannot be mounted read-write or the persistent overlay cannot start,
+`/init` logs the failure and stays in a dedicated recovery root. It never
+starts stock init or mounts an alternative data layer. If `mtd4` can still
+be read, recovery uses its existing Wi-Fi modules, configuration and key-only
+Dropbear credentials. The raw partition is exposed separately at `/mnt/mtd4`.
+The marker `/var/k6-data-unavailable` tells both installers to refuse the
+install. If `mtd4` is unreadable, Wi-Fi modules and credentials may be
+unavailable; use the serial recovery console.
+
+For a return to stock, run `/init restore-stock-data` from the offline recovery
+boot. It renames every entry from the JFFS2 `upper/` directory back to the
+partition root and removes the empty `upper/` and overlay `work/`. See
+[Hub 2 serial recovery](../../tools/hub2-recovery/README.md#restore-the-stock-data-layout)
+for the planned SSH and serial entry points and the QEMU proof.
+
+## Sprint 1e (2026-12-06): initial two-slot boot
 
 - One slot does not fit: the networked image is 1,196,876 bytes against mtd1's 983,040 even
   with Wi-Fi, Bluetooth, overlayfs and the USB gadget as modules, TRIM_UNUSED_KSYMS and the
   trims in `sprint1e.config` (`size-trials/trial-1e-drastic.config`, no printk/BUG: 1,087,419).
   The image still spans mtd1+mtd2: **no stock fallback**; recovery is `tools/hub2-recovery/`.
-- Modules and the nl80211 supplicant live on the data partition, `/data/kernel6/<release>/`
+- Modules and the nl80211 supplicant live at `/data/kernel6/<release>/` in the running system
   (`out/k6s1e-data.tar`, `load.list` in load order). Stage them from the stock kernel, then
   compare every file's MD5 on the hub (BusyBox md5sum has no -c). `/init` loads them before the
   overlay and copies the supplicant to RAM as executable.
@@ -91,9 +107,9 @@ RAM-only: the 6.18 data layer keeps no write (next point).
   not installed on Hub 2 so nothing listens on 8080.
 
 
-The uImage spans `mtd1` (`kernel`) and `mtd2` (`kernel2`): 1,966,080 bytes
-including the header. It uses the stock flash map and only those two MTD
-partitions are writable under 6.18. U-Boot's second `bootm` points into the
+The uImage spans `mtd1` (`kernel`) and `mtd2` (`kernel2`), which together hold
+1,966,080 bytes including the header. It uses the stock flash map and also
+makes `mtd4` writable for data. U-Boot's second `bootm` points into the
 image tail, so the stock slot-2 fallback is no longer available once installed.
 The Sprint 1b one-shot header erase is disabled.
 
@@ -102,6 +118,9 @@ The Sprint 1b one-shot header erase is disabled.
 ```sh
 ./docker.sh build.sh all
 ./docker.sh qemu/qemu_test.sh all
+./docker.sh build.sh qemu-ap
+cp ../../payload/bin/dropbearmulti out/qemu-dropbearmulti
+./docker.sh qemu/qemu_test.sh recovery
 python3 validate.py --out out --backup ~/Repos/harmony/hub2-flash-backup-2026-12-05
 ```
 
@@ -109,7 +128,7 @@ python3 validate.py --out out --backup ~/Repos/harmony/hub2-flash-backup-2026-12
 GCC 13.3.0, wpa_supplicant 2.11, musl 1.2.5 and Harmony-NG's libnl-tiny
 revision. `Dockerfile` pins the
 Linux host; `docker.sh` mounts the backup
-read-only. `out/harmony-hub-k6s1c.uImage` uses the stock MIPS+LZMA header format
+read-only. `out/harmony-hub-k6s1e.uImage` uses the stock MIPS+LZMA header format
 and Harmony-NG's load address. The validator checks the CRCs, addresses,
 decompressed size, and the device tree embedded in the image. Build output and
 the QEMU logs and tar are local and ignored. The tar contains data from the
@@ -118,13 +137,15 @@ backup and should stay local.
 Malta QEMU (big-endian MIPS 24Kc, 4 KiB pages) maps the complete 16 MiB backup
 into RAM with `phram` and the stock partition map. The `fs` test reads every
 regular file on the original root, data and cache partitions and inventories
-the Unionfs `.wh.*` files. `boot` uses the same built-in `/init` as the hub
-image, an emulated 802.11 radio, and a serial shell on `ttyS1`. It checks the
-stock boot, overlay contents, Dropbear listener, and the supplicant control socket, then
-compares all 16 MiB of the emulated flash byte for byte. QEMU does not emulate
-the Hub's AR9330 radio, SPI NOR controller, or USB gadget.
+the Unionfs `.wh.*` files. `rw` boots the same built-in `/init` as the hub
+image and checks persistence through `ttyS1`. `recovery` presents an actual
+read-only mtd4 to `/init`, checks the marker and the absence of an overlay,
+associates `ath0` with an emulated WPA2 AP and authenticates to recovery
+Dropbear from inside the guest. It compares the flash copy byte for byte
+after that boot and tests both restore entry points on separate copies.
+QEMU does not emulate the Hub's AR9330 radio, SPI NOR controller, or USB gadget.
 
-## Boot and config delta from Harmony-NG v4
+## Boot and config delta from the pinned Harmony-NG kernel
 
 - `patches/0005` adds a bounded decoder for stock squashfs 4.0 LZMA in the
   OpenWrt/Atheros pcomp layout (five-byte header, raw LZMA1 with an end
@@ -136,24 +157,24 @@ the Hub's AR9330 radio, SPI NOR controller, or USB gadget.
   Unionfs `.wh.*` files are ordinary names to overlayfs; the validator
   lists each marker and the stock paths it would suppress.
 - The stock `rcS.local` expects `ath0` and the vendor MadWifi driver (its
-  `wlanconfig … wifi0` can fail harmlessly). The stock supplicant rejects
-  `-Dwext`; built-in Harmony-NG ath9k, cfg80211 and mac80211 replace the
-  2.6.31 wireless modules. `/init` renames `wlan0` to `ath0` and bind-mounts
+  `wlanconfig … wifi0` can fail harmlessly). The modular 6.18 ath9k,
+  cfg80211 and mac80211 replace the 2.6.31 wireless modules. `/init`
+  renames `wlan0` to `ath0` and bind-mounts
   a static WPA2-PSK supplicant using nl80211 at the path called by
   `rcS.local`. It reads `/etc/wpa_supplicant.conf` from `mtd4`; stock
   `ifup -a` runs DHCP on `ath0`. Dropbear uses the existing Melodious
   key-only wrapper and account. Wi-Fi is the SSH path; the USB ACM gadget
   exposes an independent local console.
 - The device tree owns the command line (`MIPS_CMDLINE_FROM_DTB`) and starts
-  ChipIdea in peripheral mode. Built-in serial gadget and PHY expose
+  ChipIdea in peripheral mode. The serial gadget and PHY modules expose
   `ttyGS0`; the initramfs starts a test-only root getty independently of
   stock inittab and scripts. Stock 2.6.31 modules cannot load on 6.18.
-- `out/config-diff.txt` compares the built config with Harmony-NG v4 in the
+- `out/config-diff.txt` compares the built config with the pinned Harmony-NG config in the
   same source tree. The reasons for direct changes are in `sprint1b.config`,
   `sprint1b-size.config` and `sprint1c.config`. In the diff, the built-in
   console pulls in ChipIdea, libcomposite, configfs and the ACM/serial
-  functions; built-in Wi-Fi pulls in RF and crypto dependencies. Overlayfs,
-  tmpfs xattrs and initramfs are needed for the stock boot. Swap/zram,
+  functions; Wi-Fi pulls in RF and crypto dependencies. Overlayfs,
+  JFFS2 xattrs and initramfs are needed for the stock boot. Swap/zram,
   pstore support, extra partition types, host USB and the Bluetooth UART
   driver are outside this boot. `size-trials/` and patches 0006–0007 record
   Sprint 1b experiments and are not used by the Sprint 1c config.
@@ -161,6 +182,12 @@ the Hub's AR9330 radio, SPI NOR controller, or USB gadget.
 ## Hardware gate
 
 Proceed only on Hub 2 after the offline gate and explicit owner approval.
+Rebuild all modules from the image's exact config and tree. Compare every module
+against the running set; stage only the changed modules with verified rollback
+copies. `CFG80211_WEXT=y` changes the wireless module ABI. Do not reboot with the
+new module set and the old image, or flash when space is too tight to verify and
+retain both sets.
+
 The pre-Sprint-1 `mtd2.bin` and the `mtd1.bin` copied to slot 2 in Gate 1 are
 different stock images; record both the planned restore hashes and the
 current live hashes before the write. Copy the stock `mtd1.bin` to `/data`
@@ -177,11 +204,25 @@ logs the USB console from the Mac.
 
 ## Licence and credit
 
-Linux 6.18.65 and Harmony-NG (`iranl/harmony-ng` v4.0.0) device tree, config
-and patches 0001–0004 are reused with their headers and GPL-2.0 licensing.
+The GPL-2.0 kernel files from Harmony-NG come from
+[`iranl/harmony-ng@fc6320b015cc2d452a1531294585236bf6cbf584`](https://github.com/iranl/harmony-ng/tree/fc6320b015cc2d452a1531294585236bf6cbf584/build/kernel6).
+The origin headers identify the unchanged patches 0001–0004, config and
+driver Makefile, and document the changes to the device tree and drivers.
 Patch 0005 follows Linux `lib/decompress_unlzma.c` (Alain Knaff, Aurelien
 Jacobs, Igor Pavlov) and OpenWrt's `crypto/unlzma.c` (Felix Fietkau).
 The embedded supplicant is built from BSD-licensed wpa_supplicant,
 MIT-licensed musl, and OpenWrt's LGPL-licensed libnl-tiny.
 The image uses Logitech's stock userspace on the hub; it does not ship
 Harmony-NG's userspace or the non-commercial `hub_btstack`.
+
+If a kernel image or matching modules are published, provide the complete
+corresponding source for that exact build under GPL-2.0, including the
+[Linux 6.18.65 tarball](https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.65.tar.xz)
+and its licence notices; these patches, driver sources and Makefile, the
+device tree, `initramfs/` sources, the final `.config` and all config fragments;
+and `build.sh`, `docker.sh`, `Dockerfile`, `ksyms-extmod.txt` and the scripts used
+to build, package and install the image and modules. Include the distinct
+notices and corresponding source for any redistributable userspace binaries
+shipped with it (`wpa_supplicant`, musl and libnl-tiny, as pinned in `build.sh`).
+The stock firmware, backup images and per-hub credentials are not part of
+the kernel source bundle.

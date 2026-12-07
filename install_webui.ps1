@@ -3240,6 +3240,9 @@ Write-Host $identity.Trim()
 
 if ($TurnOff) { exit (Invoke-TurnOff) }
 if ($TurnOn) { exit (Invoke-TurnOn) }
+if ((Invoke-Remote "if [ -f /var/k6-data-unavailable ]; then echo recovery; fi" $null 30000).Trim() -eq "recovery") {
+    throw "The hub is in data recovery mode. Fix persistent storage before installing Melodious."
+}
 Test-NotTurnedOff
 
 Step "Resolving hub id"

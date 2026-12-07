@@ -1,8 +1,8 @@
 Melodious (schlambos/harmony-hub-control)
 =========================================
 
-This repository holds code under two sets of terms. Which terms apply to a
-piece of code depends on who wrote it.
+This repository contains code under different terms. See section 3 for
+third-party components and their corresponding source.
 
 
 1. Upstream code: all rights reserved
@@ -87,6 +87,12 @@ These keep their own licences:
   build/build_usb_eth_asix.sh) is described in
   third_party/linux-2.6.31-harmony/README.md. The GPL applies to the
   module only, not to the rest of this project.
+- Linux 6.18.65 and the Harmony-NG kernel drivers, patches, configuration and
+  device tree in `build/kernel6-sprint1/`: GNU General Public License version 2
+  (GPL-2.0). The Harmony-NG kernel source is from https://github.com/iranl/harmony-ng
+  at `fc6320b015cc2d452a1531294585236bf6cbf584`. See
+  `build/kernel6-sprint1/README.md` for the upstream Linux source and the
+  corresponding configuration, patches and build files for this kernel.
 - harmony-ng (https://github.com/iranl/harmony-ng), by iranl and
   contributors: MIT License, Copyright (c) 2026 iranl and contributors.
   The EHCI-registration mechanism, the AR9344 USB host-mode PHY finding,

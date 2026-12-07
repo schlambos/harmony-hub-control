@@ -1,3 +1,6 @@
+Origin: https://github.com/iranl/harmony-ng, commit fc6320b015cc2d452a1531294585236bf6cbf584
+License: GPL-2.0. Patch unchanged.
+
 --- a/net/bluetooth/hci_event.c
 +++ b/net/bluetooth/hci_event.c
 @@ -4486,7 +4486,7 @@ static void hci_num_comp_pkts_evt(struct hci_dev *hdev, void *data,

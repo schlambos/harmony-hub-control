@@ -83,6 +83,10 @@ and a mid-load restart): `python3 -I test_uboot_ramboot.py`.
 
 ## Restore stock after a RAM boot
 
+If 6.18 has started using `mtd4/upper`, restore the stock data layout first.
+The stock kernel only sees the top level of mtd4, including the saved Wi-Fi
+credentials and SSH setup.
+
 1. RAM-boot the stock kernel: `--image hub2-flash-backup-2026-12-05/mtd1.bin`
    (MD5 `faa75d3d1368718e5c43bbb1c7b934b6`, 951,019-byte uImage).
 2. Wait for Wi-Fi and SSH (`192.168.0.235` for Hub 2). The stock root and data
@@ -104,3 +108,63 @@ and a mid-load restart): `python3 -I test_uboot_ramboot.py`.
 
 Never write `mtd0` (U-Boot) or `mtd6` (calibration). Never flash a hub that is
 reboot-looping: get a stable boot (RAM boot if needed) first.
+
+## Restore the stock data layout
+
+The conversion command is:
+
+```sh
+/init restore-stock-data
+```
+
+It runs in the 6.18 recovery root, where raw mtd4 is mounted at `/mnt/mtd4`
+and no overlay is using it. It renames all entries in `upper/`, including
+hidden files and dangling symlinks, into the partition root. It removes the
+empty `upper/` and the overlay's `work/`. Completed moves stay complete
+across a cut; rerun the same command. If a JFFS2 rename left two names for
+the same non-directory inode, the command drops the old link only. A
+conflicting entry is reported and preserved. If the filesystem itself
+reports a torn directory rename with two parents, preserve the partition
+and resolve the JFFS2 error before continuing. The command moves existing
+entries as-is; it does not translate overlayfs metadata into Unionfs whiteouts.
+
+### Planned from a running Sprint 1f or later kernel
+
+Before starting, have the stock kernel image and `mtdflash` ready. Back up
+mtd4. Over SSH, mount the raw data partition temporarily and leave the
+restore request at its top level, outside the live overlay:
+
+```sh
+set -e
+raw=/var/volatile/stock-restore
+mkdir "$raw"
+mount -t jffs2 /dev/mtdblock4 "$raw"
+: > "$raw/.restore-stock-data"
+/data/codex/bin/busybox-extra sync
+umount "$raw"
+/sbin/reboot
+```
+
+Reconnect with the existing SSH key after DHCP. Check `/var/k6-restore-ready`
+and run the conversion command. The request remains at the top of mtd4 so
+a power cut before booting stock returns to recovery without rewrapping the
+data. Preserve the request until stock boots; then it can be removed from
+the stock root. To cancel **before conversion**, remove the request from
+`/mnt/mtd4` and reboot. After conversion, finish booting stock before clearing
+the request.
+
+### Serial recovery when the installed 6.18 cannot boot
+
+Use a known-good Sprint 1f or later source checkout to prepare a RAM-boot-only
+image. In that checkout's `build/kernel6-sprint1/ar9330_logitech_harmony-hub.sprint1.dts`,
+set the existing `chosen` bootargs to
+`console=ttyATH0,115200 rdinit=/init mem=64M sprint1f.restore=1`; build locally
+with `./docker.sh build.sh hub`. Use `uboot_ramboot.py boot` with that uImage.
+The restore flag enters the offline recovery console without loading the
+hub's on-disk modules. Keep the adapter on J2 for the `ttyATH0` recovery shell.
+Run `/init restore-stock-data`, then follow the stock RAM-boot recipe above.
+The RAM-boot-only image is not a flash image.
+
+The kernel's `qemu/qemu_test.sh recovery` exercises both restore entry points
+on copies of Hub 2's data, including a partial move, a duplicate link, a
+name collision and a second invocation. It does not run the command on Hub 2.
