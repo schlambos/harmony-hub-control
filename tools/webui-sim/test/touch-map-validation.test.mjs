@@ -153,7 +153,7 @@ describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
     assert.match(out, /68\/68 checks passed/);
   });
 
-  it("unblocks a never-activated Harmony Ultimate (skin 100) offline without changing Touch (99) or Elite/950 (111/112) (#219)", (t) => {
+  it("unblocks Ultimate first sync (#219) and logs provisioning without changing stock replies or setup (#278)", (t) => {
     const probe = spawnSync("luajit", ["-v"], { encoding: "utf8" });
     if (probe.error || probe.status !== 0) {
       t.skip("luajit is not available");
@@ -163,7 +163,7 @@ describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /29\/29 checks passed/);
+    assert.match(out, /56\/56 checks passed/);
   });
 });
 
