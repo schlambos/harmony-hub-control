@@ -58,6 +58,7 @@ import app.melodious.protocol.model.SystemStatusSnapshot
 import app.melodious.protocol.model.WizardButtonMapping
 import app.melodious.protocol.model.WizardRoleDraft
 import app.melodious.protocol.rest.CodexHubRestClient
+import app.melodious.protocol.rest.HubApiException
 import app.melodious.protocol.update.GitHubReleaseClient
 import app.melodious.protocol.update.GitHubReleases
 import app.melodious.protocol.update.HubSoftware
@@ -67,6 +68,7 @@ import app.melodious.protocol.update.ReleaseFetch
 import app.melodious.system.AppUpdater
 import app.melodious.protocol.update.ReleaseVersion
 import app.melodious.ssh.HubSshProvisioner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -253,9 +255,9 @@ data class MelodiousUiState(
     fun deviceSettings(deviceId: String): DeviceSettings? =
         configSnapshot?.let { DeviceSettingsModel.deviceEntry(it, deviceId) }?.let(DeviceSettingsModel::read)
 
-    /** Where the device's Harmony Touch screen comes from, and so what the app may do with it. */
-    fun deviceTouchScreen(deviceId: String): DeviceTouchScreen =
-        configSnapshot?.let { DeviceTouchScreens.state(it, deviceId) } ?: DeviceTouchScreen.NO_TOUCH
+    /** Where the device's remote screen comes from, and so what the app may do with it. */
+    fun deviceTouchScreen(deviceId: String, pairedRemoteEquadIds: List<String> = emptyList()): DeviceTouchScreen =
+        configSnapshot?.let { DeviceTouchScreens.state(it, deviceId, pairedRemoteEquadIds) } ?: DeviceTouchScreen.NO_TOUCH
 
     fun deviceCommandNames(deviceId: String): List<String> =
         configSnapshot?.let { DeviceSettingsModel.deviceEntry(it, deviceId) }?.let(DeviceSettingsModel::commandNames).orEmpty()
@@ -1323,10 +1325,17 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /**
-     * Makes, rebuilds or removes a device's Harmony Touch screen. The hub builds it from the
-     * device's commands; the Touch pulls the change by itself.
-     */
+    /** A best-effort check for device screens when the maps don't tell us what remotes can do. */
+    suspend fun readPairedRemoteEquadIds(endpoint: HubEndpoint): List<String> =
+        try {
+            restClient.getPairedRemoteEquadIds(endpoint)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+    /** Makes, rebuilds or removes a device's remote screen. The hub builds it from the device's commands. */
     fun saveDeviceScreen(deviceId: String, remove: Boolean) {
         val state = _uiState.value
         val endpoint = state.activeEndpoint ?: return
@@ -1345,19 +1354,22 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                 val onScreen = (result["onScreen"] as? JsonPrimitive)?.intOrNull ?: 0
                 showMessage(
                     when {
-                        !changed && remove -> "$name has no Touch screen"
-                        !changed -> "$name's Touch screen is already up to date"
-                        remove -> "Removed $name's Touch screen. The Touch picks this up by itself."
-                        else -> "$name's Touch screen: $keys hard key${if (keys == 1) "" else "s"}, " +
-                            "$onScreen on-screen button${if (onScreen == 1) "" else "s"}. The Touch picks it up by itself."
+                        !changed && remove -> "$name has no remote screen"
+                        !changed -> "$name's remote screen is already up to date"
+                        remove -> "Removed $name's remote screen. Remotes with a screen pick this up by themselves."
+                        else -> "$name's remote screen: $keys hard key${if (keys == 1) "" else "s"}, " +
+                            "$onScreen on-screen button${if (onScreen == 1) "" else "s"}. Remotes with a screen pick it up by themselves."
                     }
                 )
             }.onFailure { err ->
                 _uiState.update { it.copy(deviceScreenSaving = false) }
-                val notSupported = (err as? app.melodious.protocol.rest.HubApiException)?.statusCode == 404
                 showMessage(
-                    if (notSupported) "Your hub's firmware doesn't build Touch screens yet. Update the hub and try again."
-                    else "Hub didn't save the Touch screen — ${friendlyError(err)}",
+                    when ((err as? HubApiException)?.statusCode) {
+                        404 -> "Your hub's firmware doesn't build remote screens yet. Update the hub and try again."
+                        // The offline writer already explains the refusal, including pairing failures.
+                        422 -> err.message ?: "The remote screen was not saved."
+                        else -> "Hub didn't save the remote screen — ${friendlyError(err)}"
+                    },
                     isError = true,
                 )
             }
