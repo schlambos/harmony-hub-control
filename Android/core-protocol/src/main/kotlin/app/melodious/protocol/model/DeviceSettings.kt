@@ -119,7 +119,9 @@ object DeviceSettingsModel {
         val isDisplay = Regex("television|projector", RegexOption.IGNORE_CASE)
             .containsMatchIn((device["DeviceTypeDisplayName"] as? JsonPrimitive)?.contentOrNull.orEmpty())
         val transport = (device["Transport"] as? JsonPrimitive)?.doubleOrNull
-        val isIr = transport == null || transport == 1.0
+        // Transport is a bitmask: any device with the IR bit has an output, a Sony TV's 65 too.
+        val isIr = transport == null ||
+            (transport == Math.floor(transport) && transport > 0 && transport.toLong() and 1L != 0L)
         val port = (device["ControlPort"] as? JsonPrimitive)?.doubleOrNull?.takeIf { it == Math.floor(it) }?.toInt()
         return DeviceSettings(
             isIrDevice = isIr,

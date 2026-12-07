@@ -27,8 +27,21 @@ Changed files install as a two-phase commit:
 
 When harmony-hub-root already left its dropbearmulti on the hub (either
 build of our Dropbear: DROPBEAR_BUILDS), phase 1
-hard-links it instead of writing a second copy. Its leftover staging
-folders are reported, and removed with --remove-root-tool-leftovers.
+hard-links it instead of writing a second copy.
+
+Dead legacy data is removed automatically before the capacity check, with
+no flag and no prompt: harmony-hub-root's staging folders and (once SSH
+runs the installed Dropbear) its spare Dropbear copy; binaries an earlier
+Melodious release installed that this one no longer ships, identified by
+the hub's own /data/codex/bin/MANIFEST.txt (exact path plus the MD5 it
+records); Melodious backup generations beyond the newest BACKUP_KEEP per
+kind under /data/codex/resource-backups and /data/codex-backups; and
+temporary files an interrupted install left behind (<dest>.codex-new /
+.codex-rb next to installer destinations, and incomplete handoff folders).
+Only those positively identified paths are ever removed: user resources
+(/data/resources), the Dropbear SSH is running on, stock firmware files,
+and /pkg/moosehead (measured and reported only) are never touched.
+--remove-root-tool-leftovers is still accepted, as a no-op alias.
 
 Originals are copied into RAM before phase 1, so any later failure restores
 them (copy to <dest>.codex-rb, then rename) with their observed modes.
@@ -131,6 +144,128 @@ ROOT_TOOL_DROPBEAR_REMOVE = (
     "rm -f " + " ".join(ROOT_TOOL_FILES) + " && echo removed; fi"
 )
 
+# What Harmony-NG (iranl/harmony-ng) can leave on a hub, from its own
+# sources (v3.1.2, tools/root_hub_usb.py BOOTSTRAP_SCRIPT_TEMPLATE,
+# build/deploy_hub.py, payload/scripts/{init.sh,rcS.local,factory_reset.sh},
+# tools/restore_stock.py). Its USB root tool, which restore_stock.py also runs
+# unless --pure-stock is given, links /usr/sbin/dropbearkey and /usr/sbin/scp
+# to /data/dropbearmulti and writes /usr/sbin/dropbear as a wrapper that runs
+# it with -s -g; its installer links the same names to
+# /data/harmony/bin/dropbearmulti. A link at /usr/sbin/dropbearkey blocks
+# this installer, which never writes through a symlink (probe_destinations).
+# Only that one is removed, after a backup: nothing starts it, and phase 1
+# writes our wrapper there. Everything else is reported and left alone.
+HARMONY_NG_LINKS = ["/usr/sbin/dropbear", "/usr/sbin/dropbearkey", "/usr/sbin/scp", "/usr/sbin/dropbearmulti"]
+HARMONY_NG_REMOVABLE_LINKS = {"/usr/sbin/dropbearkey"}
+HARMONY_NG_FILES = ["/data/dropbearmulti", "/etc/nowatchdog", "/etc/profile.d/00-harmony.sh", "/etc/dropbear/authorized_keys"]
+HARMONY_NG_DIRS = ["/data/harmony", "/data/harmony-backups", "/data/stock_backup", "/data/preserved_config"]
+# The stock programs Harmony-NG switches off with chmod -x while it runs, and
+# its revert switches back on. Melodious needs Logitech's own software.
+HARMONY_NG_STOCK_PROGRAMS = ["/opt/luaworks/luaworks", "/usr/bin/hal", "/usr/bin/dbus-daemon", "/usr/sbin/bluetoothd", "/usr/bin/watchdog"]
+HARMONY_NG_CHMOD_FIX = "chmod +x " + " ".join(HARMONY_NG_STOCK_PROGRAMS)
+HARMONY_NG_BACKUP_PREFIX = HANDOFF_ROOT + "/harmony-ng-"
+HARMONY_NG_LINK_TARGET_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
+# Read-only; no readlink or stat on the hub, so a link's target comes from ls -l.
+HARMONY_NG_SCAN = (
+    "for p in " + " ".join(HARMONY_NG_LINKS) + "; do "
+    'if [ -L "$p" ]; then t=$(ls -l "$p" | sed \'s/.* -> //\'); echo "ng_link path=$p target=$t"; fi; done; '
+    "for p in " + " ".join(HARMONY_NG_FILES) + "; do "
+    '[ -f "$p" ] && [ ! -L "$p" ] && echo "ng_file path=$p"; done; '
+    "for p in " + " ".join(HARMONY_NG_DIRS) + "; do "
+    '[ -d "$p" ] && [ ! -L "$p" ] && echo "ng_dir path=$p"; done; '
+    "for p in " + " ".join(HARMONY_NG_STOCK_PROGRAMS) + "; do "
+    '[ -f "$p" ] && [ ! -x "$p" ] && echo "ng_noexec path=$p"; done; '
+    "[ -f /usr/sbin/dropbear ] && [ ! -L /usr/sbin/dropbear ] && "
+    "grep -E '/data/dropbearmulti|/data/harmony/' /usr/sbin/dropbear >/dev/null 2>&1 && echo 'ng_wrapper path=/usr/sbin/dropbear'; "
+    "[ -x /data/harmony/init.sh ] && grep /data/harmony/ /etc/init.d/rcS.local >/dev/null 2>&1 && echo 'ng_running path=/etc/init.d/rcS.local'; "
+    "grep '^root::' /etc/passwd >/dev/null 2>&1 && echo 'ng_blank_password path=/etc/passwd'; :"
+)
+
+
+def harmony_ng_remove_command(links: dict[str, str]) -> str:
+    """Back up the given Harmony-NG links (what ls -l shows, and a script that
+    puts them back), then remove them. A link is only removed once its backup
+    is written; anything still there afterwards is reported as kept=."""
+    paths = " ".join(remote_quote(p) for p in sorted(links))
+    restore = ["#!/bin/sh", "# Puts back the Harmony-NG links install_webui.py removed."]
+    restore += [f"ln -sf {remote_quote(links[p])} {remote_quote(p)}" for p in sorted(links)]
+    restore_args = " ".join(remote_quote(line) for line in restore)
+    return (
+        f'B={HARMONY_NG_BACKUP_PREFIX}$(date +%Y%m%d-%H%M%S); '
+        f'mkdir -p "$B" && ls -l {paths} > "$B/links.txt" && '
+        f'printf \'%s\\n\' {restore_args} > "$B/restore.sh" && chmod 755 "$B/restore.sh" && '
+        f'for p in {paths}; do [ -L "$p" ] && rm -f "$p"; done; '
+        f'[ -s "$B/links.txt" ] && echo "backup=$B"; '
+        f'for p in {paths}; do if [ -L "$p" ] || [ -e "$p" ]; then echo "kept=$p"; fi; done; :'
+    )
+
+# Melodious backup generations kept per kind (resource, settings, handoff);
+# older ones are dead weight the installer removes on its own. The handoff
+# this install creates is added after cleanup and kept by prune_handoffs().
+BACKUP_KEEP = 3
+RESOURCE_BACKUP_ROOT = "/data/codex/resource-backups"
+REPAIR_REMOTE_MAPS_FLAG = "/data/codex/repair_remote_maps"
+BACKUP_ROOTS = [RESOURCE_BACKUP_ROOT, HANDOFF_ROOT, "/data/codex/update-backups"]
+# Names directly in /data/codex/bin the installer manages besides the
+# manifest binaries: the Dropbear links phase wiring creates, the hal copies
+# only an explicit setting installs, and the manifest itself. Anything else
+# there is stale only when the hub's own MANIFEST.txt (left by an earlier
+# Melodious install) records it with the MD5 the file still has.
+MANAGED_BIN_FILES = {"dropbear", "dropbearkey", "hal_multiremote", "hal_remotes", "MANIFEST.txt"}
+BIN_DIR = "/data/codex/bin"
+# Read-only scan; its VALUE is the parsed stdout, not its exit code. On a freshly
+# erased hub /data/codex/bin is empty, so the `for` glob stays literal and its
+# final `[ -f ]` test is false, making the whole command exit 1. run_remote()
+# treats any non-zero exit as fatal, so the trailing `:` pins the remote exit to
+# 0. A real SSH/transport failure still surfaces (the ssh client returns 255
+# before the remote `:` ever runs).
+BIN_DIR_SCAN = (
+    "ls -l /data/codex/bin 2>/dev/null | awk '/^-/ {print \"bin_file bytes=\"$5\" name=\"$NF}'; "
+    "awk '$1 ~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]/ && length($1) == 32 "
+    "{print \"old_manifest md5=\"$1\" name=\"$2}' /data/codex/bin/MANIFEST.txt 2>/dev/null; "
+    "for f in /data/codex/bin/*; do [ -f \"$f\" ] && [ ! -L \"$f\" ] && md5sum \"$f\"; done; :"
+)
+# Every regular file under the backup roots, one line each; the installer
+# aggregates them into generations and prunes past BACKUP_KEEP. The walk
+# never follows a symlink (same shape as EXTENDER_SCAN).
+BACKUP_SCAN = (
+    "for r in /data/codex/resource-backups /data/codex-backups /data/codex/update-backups; do "
+    '[ -d "$r" ] && [ ! -L "$r" ] || continue; set -- "$r"; '
+    'while [ $# -gt 0 ]; do d=$1; shift; '
+    'for e in "$d"/* "$d"/.[!.]*; do '
+    'if [ -d "$e" ] && [ ! -L "$e" ]; then set -- "$@" "$e"; '
+    'elif [ -f "$e" ]; then sz=$(ls -l "$e" | awk \'{print $5}\'); '
+    'echo "backup_file bytes=$sz path=$e"; fi; done; done; done'
+)
+HANDOFF_DIR_RE = re.compile(rf"^{re.escape(HANDOFF_ROOT)}/webui-handoff-\d{{8}}-\d{{6}}$")
+INCOMPLETE_HANDOFF_RE = re.compile(rf"^{re.escape(HANDOFF_ROOT)}/\.incomplete-webui-handoff-\d{{8}}-\d{{6}}$")
+RESOURCE_GEN_RE = re.compile(r"^\d{8}_\d{6}$")
+SETTINGS_GEN_RE = re.compile(r"^settings_\d{8}_\d{6}$")
+UPDATE_GEN_RE = re.compile(r"^\d+$")
+# Paths cleanup must never remove, whatever the scans say: user resources,
+# the Extender package (#118: detect and warn only), and stock firmware
+# trees. Removal of anything outside the positively identified cleanup
+# classes is refused by assert_removable().
+NEVER_REMOVE_PREFIXES = ("/data/resources", EXTENDER_PACKAGE, "/usr", "/opt", "/etc", "/pkg", "/cache", "/home")
+
+
+def assert_removable(path: str, kind: str) -> None:
+    """Fail closed: only the positively identified dead-data classes go."""
+    if any(path == p or path.startswith(p + "/") for p in NEVER_REMOVE_PREFIXES):
+        raise RuntimeError(f"refusing to remove protected path {path!r}")
+    ok = (
+        (kind == "root_tool_stage" and bool(ROOT_TOOL_STAGE_RE.match(path)))
+        or (kind == "root_tool_dropbear" and path in ROOT_TOOL_FILES)
+        or (kind == "stale_binary" and path.startswith(BIN_DIR + "/") and "/" not in path[len(BIN_DIR) + 1:])
+        or (kind == "old_backup" and bool(HANDOFF_DIR_RE.match(path)))
+        or (kind == "old_backup" and path.startswith(RESOURCE_BACKUP_ROOT + "/")
+            and bool(RESOURCE_GEN_RE.match(path.rsplit("/", 1)[-1]) or SETTINGS_GEN_RE.match(path.rsplit("/", 1)[-1])))
+        or (kind == "install_temp" and bool(INCOMPLETE_HANDOFF_RE.match(path)))
+        or (kind == "install_temp" and (path.endswith(NEW_SUFFIX) or path.endswith(RESTORE_SUFFIX)))
+    )
+    if not ok:
+        raise RuntimeError(f"refusing to remove unclassified path {path!r} as {kind}")
+
 
 def hub_copy_current(dest: str, have: str, want: str) -> bool:
     """True when a file with MD5 `have` on the hub can stand for ours (`want`)
@@ -154,6 +289,10 @@ def hub_copy_current(dest: str, have: str, want: str) -> bool:
 HAL_PATH = "/usr/bin/hal"
 HAL_MULTI_DEST = "/data/codex/bin/hal_multiremote"
 MULTI_REMOTE_CONF = "/data/codex/multi_remote.conf"
+# 1: /usr/sbin/dropbear (payload/scripts/dropbear) starts Dropbear with -s -g,
+# key logins only. Absent or 0: password logins work too (the default, so a
+# lost key isn't a lockout). Only --ssh-key-only writes it; upgrades keep it.
+SSH_KEY_ONLY_CONF = "/data/codex/ssh_key_only.conf"
 HAL_PATCH_FILE = PAYLOAD / "helpers" / "hal_multiremote_patch.json"
 # Turning it off reboots into the stock hal, which hangs its radio on two
 # remotes of one model. So --multi-remote off first checks the slot table on
@@ -368,6 +507,7 @@ UPGRADE_PROTECTED_PATHS = [
     "/data/codex/cloud_blocker.conf",
     MULTI_REMOTE_CONF,
     TWO_SCREEN_CONF,
+    SSH_KEY_ONLY_CONF,
     "/data/codexmqtt/config.json",
     "/data/codex/resource-backups",
     "/data/codex-backups",
@@ -377,6 +517,13 @@ UPGRADE_PROTECTED_PATHS = [
 VERDICT_ALLOWED = "ALLOWED"
 VERDICT_CAPACITY = "BLOCKED_CAPACITY"
 VERDICT_ROLLBACK_CAPACITY = "BLOCKED_ROLLBACK_CAPACITY"
+
+# Appended when ssh answers "Permission denied": a hub rooted by another
+# tool holds that tool's key in authorized_keys, not the harmony_owner_*
+# default this installer looks for.
+SSH_KEY_HINT = (
+    "hint: the hub refused this SSH key. If the hub was rooted with a different tool (harmony-hub-root, harmony-ng), its authorized_keys holds that tool's key, not this one - pass it with --key-path (PowerShell: -KeyPath)."
+)
 VERDICT_CONFIG_UNCERTAIN = "BLOCKED_CONFIGURATION_UNCERTAINTY"
 VERDICT_VALIDATION = "BLOCKED_VALIDATION_FAILURE"
 
@@ -1384,6 +1531,18 @@ class Installer:
         self.dropbear_copies: dict[str, str] = {}
         # Hard-link count of each, by path.
         self.dropbear_links: dict[str, int] = {}
+        # Dead legacy data cleanup: positively identified items, each
+        # {"class", "path", "bytes", "files"}; probe paths for temp files.
+        self.legacy_items: list[dict[str, object]] = []
+        self.temp_probe_paths: list[str] = []
+        # Dead legacy data found by scan_legacy_cleanup():
+        # {"class", "path", "bytes", "files"} per removal target.
+        self.legacy_items: list[dict[str, object]] = []
+        # Harmony-NG leftovers found by scan_harmony_ng(): (kind, path, target).
+        self.harmony_ng_found: list[tuple[str, str, str]] = []
+        # The ones backed up and removed before the probe (path -> link target).
+        self.harmony_ng_remove: dict[str, str] = {}
+        self.harmony_ng_backup = ""
 
     # ------------------------------------------------------------------ ssh
 
@@ -1449,14 +1608,15 @@ class Installer:
     ) -> str:
         code, stdout, stderr = self.run_remote_rc(command, input_bytes, timeout)
         if code != 0:
-            raise RuntimeError(
-                "ssh failed with exit {code}\ncommand={cmd}\nstdout={out}\nstderr={err}".format(
-                    code=code,
-                    cmd=command,
-                    out=stdout,
-                    err=stderr,
-                )
+            message = "ssh failed with exit {code}\ncommand={cmd}\nstdout={out}\nstderr={err}".format(
+                code=code,
+                cmd=command,
+                out=stdout,
+                err=stderr,
             )
+            if "Permission denied" in stderr:
+                message += "\n" + SSH_KEY_HINT
+            raise RuntimeError(message)
         if stderr.strip() and not quiet:
             print(stderr.strip())
         return stdout
@@ -1720,6 +1880,11 @@ class Installer:
         elif self.args.multi_remote == "off":
             # The copy itself goes after a successful install (post_install_wiring).
             candidates.append(Candidate(MULTI_REMOTE_CONF, "644", "config", text="0\n"))
+        # Key-only SSH: only when asked, either way.
+        if self.args.ssh_key_only in ("on", "off"):
+            candidates.append(
+                Candidate(SSH_KEY_ONLY_CONF, "644", "config", text=("1\n" if self.args.ssh_key_only == "on" else "0\n"))
+            )
         # Two remotes with a screen: only when asked, either way.
         if self.args.two_screen in TWO_SCREEN_SETTINGS:
             candidates.append(Candidate(HAL_REMOTES_DEST, "755", "binary", blob=remotes_hal(hal_read)))
@@ -1765,11 +1930,99 @@ class Installer:
             self.fail_validation(str(exc))
         raise AssertionError("unreachable")
 
+    def scan_harmony_ng(self) -> None:
+        """Find what Harmony-NG left on the hub (read-only) and say so in plain
+        words. Stops, changing nothing, when Harmony-NG still runs or has the
+        hub's own programs switched off, or when /usr/sbin/dropbear is a link."""
+        out = self.run_remote(HARMONY_NG_SCAN, timeout=60, quiet=True)
+        found: list[tuple[str, str, str]] = []
+        for line in out.splitlines():
+            m = re.match(r"^(ng_[a-z_]+) path=(\S+)(?: target=(.*))?$", line.strip())
+            if m:
+                found.append((m.group(1), m.group(2), (m.group(3) or "").strip()))
+        self.harmony_ng_found = found
+        self.harmony_ng_remove = {}
+        if not found:
+            return
+        step("Checking for Harmony-NG leftovers")
+        info("This hub has files Harmony-NG leaves behind:")
+        notes = {
+            "ng_file": "a Harmony-NG file; harmless, left as it is",
+            "ng_dir": "a Harmony-NG folder; harmless, left as it is",
+            "ng_wrapper": "Harmony-NG's SSH start script; this install replaces it with Melodious's (backed up first)",
+            "ng_blank_password": "root has an empty password (Harmony-NG's root tool clears it). Dropbear refuses empty passwords; see docs/SECURITY.md",
+        }
+        stop: list[str] = []
+        for kind, path, target in found:
+            kv(f"harmony_ng kind={kind[3:]} path={path}" + (f" target={target}" if target else ""))
+            if kind == "ng_link" and path in HARMONY_NG_REMOVABLE_LINKS:
+                if not HARMONY_NG_LINK_TARGET_RE.match(target):
+                    stop.append(f"{path} is a link this installer can't read. Remove it yourself (rm {path}), then run this again.")
+                    continue
+                self.harmony_ng_remove[path] = target
+                info(f"  {path}: a link to {target}. It blocks this install, so it is backed up, then removed.")
+            elif kind == "ng_link" and path == "/usr/sbin/dropbear":
+                stop.append(
+                    f"/usr/sbin/dropbear is a link to {target or 'another file'}, not a file. The hub starts SSH "
+                    "through it at boot, so this installer won't remove it. Run the Melodious root tool again "
+                    "(it writes that path as a file), then run this again."
+                )
+            elif kind == "ng_link":
+                info(f"  {path}: a link to {target}; harmless, left as it is")
+            elif kind == "ng_noexec":
+                stop.append(
+                    f"{path} can't run: Harmony-NG switches the hub's own programs off, and Melodious needs them. "
+                    f"Use Harmony-NG's revert to stock, or run this on the hub: {HARMONY_NG_CHMOD_FIX}"
+                )
+            elif kind == "ng_running":
+                stop.append(
+                    "Harmony-NG is still installed: /etc/init.d/rcS.local starts /data/harmony/init.sh. "
+                    "Use Harmony-NG's revert to stock first, then run this again."
+                )
+            else:
+                info(f"  {path}: {notes.get(kind, 'harmless, left as it is')}")
+        if stop:
+            for reason in stop:
+                info(f"  STOP: {reason}")
+            self.fail_validation("Harmony-NG leftovers need a manual step first (nothing was changed): " + " ".join(stop))
+        if self.harmony_ng_remove and self.args.preflight_only:
+            info("Preflight only: nothing is removed now; a real run backs the link up and removes it first.")
+
+    def clean_harmony_ng(self) -> None:
+        """Back up, then remove, the Harmony-NG links that block this install."""
+        if not self.harmony_ng_remove:
+            return
+        step("Backing up and removing Harmony-NG leftovers that block the install")
+        code, out, err = self.run_remote_rc(harmony_ng_remove_command(self.harmony_ng_remove), timeout=60)
+        backup = next((l[len("backup="):] for l in out.splitlines() if l.startswith("backup=")), "")
+        kept = [l[len("kept="):] for l in out.splitlines() if l.startswith("kept=")]
+        if code != 0 or not backup.startswith(HARMONY_NG_BACKUP_PREFIX) or kept:
+            why = err.strip() or ("still there: " + ", ".join(kept) if kept else "no backup was written")
+            self.fail_validation(
+                "couldn't back up and remove the Harmony-NG link(s) "
+                + ", ".join(sorted(self.harmony_ng_remove))
+                + f" ({why}). Remove them yourself (rm "
+                + " ".join(sorted(self.harmony_ng_remove))
+                + "), then run this again."
+            )
+        self.harmony_ng_backup = backup
+        for path, target in sorted(self.harmony_ng_remove.items()):
+            kv(f"harmony_ng_removed path={path} target={target} backup={backup}")
+            info(f"removed {path} (a link to {target}); backup and restore.sh in {backup}")
+
     def probe_destinations(self) -> None:
         step("Probing destination state (BusyBox ls -l / md5sum)")
         dests = [c.dest for c in self.candidates]
         dests += [p for p in HANDOFF_REQUIRED_PATHS + [ROOT_TOOL_DROPBEAR, HAL_MULTI_DEST] if p not in dests]
-        self.probe = self.file_status(dests)
+        # Interrupted installs leave <dest>.codex-new/.codex-rb behind; probe
+        # them (exact installer-owned paths only) so cleanup can find them.
+        self.temp_probe_paths = [d + suffix for d in dests for suffix in (NEW_SUFFIX, RESTORE_SUFFIX)]
+        self.probe = self.file_status(dests + self.temp_probe_paths)
+        if self.args.preflight_only:
+            # A real run removes these first: plan them as the absent paths they will be.
+            for path in self.harmony_ng_remove:
+                if self.probe.get(path, {}).get("kind") == "symlink":
+                    self.probe[path] = {"path": path, "kind": "absent", "size": "0", "mode": "", "md5": ""}
         for cand in self.candidates:
             if self.probe[cand.dest]["kind"] in ("symlink", "other"):
                 self.fail_validation(
@@ -1879,6 +2132,140 @@ class Installer:
                 self.moosehead_bytes = int(found.group(1))
                 self.moosehead_files = int(found.group(2))
 
+    def scan_legacy_cleanup(self) -> None:
+        """Positively identify every dead-data class. Read-only.
+
+        Root-tool stages come from scan_root_tool_leftovers(); here: stale
+        binaries (hub MANIFEST.txt + still-matching MD5, no longer shipped),
+        backup generations past BACKUP_KEEP, incomplete handoffs, and
+        .codex-new/.codex-rb temp files next to installer destinations.
+        """
+        self.legacy_items = []
+        for stage in self.root_tool_stages:
+            self.legacy_items.append({"class": "root_tool_stage", "path": str(stage["path"]),
+                                      "bytes": int(stage["bytes"]), "files": int(stage["files"])})
+        if self.root_tool_dropbear_removable():
+            self.legacy_items.append({"class": "root_tool_dropbear", "path": ROOT_TOOL_DROPBEAR,
+                                      "bytes": int(self.probe[ROOT_TOOL_DROPBEAR]["size"]), "files": 1})
+        # Stale binaries: in the hub's own MANIFEST.txt, not in ours, same MD5.
+        out = self.run_remote(BIN_DIR_SCAN, timeout=60, quiet=True)
+        bin_files: dict[str, int] = {}
+        old_manifest: dict[str, str] = {}
+        bin_md5: dict[str, str] = {}
+        for line in out.splitlines():
+            line = line.strip()
+            m = re.match(r"^bin_file bytes=(\d+) name=(\S+)$", line)
+            if m:
+                bin_files[m.group(2)] = int(m.group(1))
+                continue
+            m = re.match(r"^old_manifest md5=([0-9a-f]{32}) name=(\S+)$", line)
+            if m:
+                old_manifest[m.group(2)] = m.group(1)
+                continue
+            m = MD5_LINE_RE.match(line)
+            if m and m.group(2).startswith(BIN_DIR + "/"):
+                bin_md5[m.group(2)[len(BIN_DIR) + 1:]] = m.group(1)
+        current = set(bin_manifest_names())
+        dests = {c.dest for c in self.candidates}
+        for name, size in sorted(bin_files.items()):
+            path = f"{BIN_DIR}/{name}"
+            if (name in old_manifest and name not in current and name not in MANAGED_BIN_FILES
+                    and path not in dests and bin_md5.get(name) == old_manifest[name]):
+                self.legacy_items.append({"class": "stale_binary", "path": path, "bytes": size, "files": 1})
+        # Backup generations: aggregate BACKUP_SCAN files per generation dir.
+        out = self.run_remote(BACKUP_SCAN, timeout=60, quiet=True)
+        gens: dict[str, dict[str, int]] = {}
+        for line in out.splitlines():
+            m = re.match(r"^backup_file bytes=(\d+) path=(\S+)$", line.strip())
+            if not m:
+                continue
+            path, size = m.group(2), int(m.group(1))
+            root = next((r for r in BACKUP_ROOTS if path.startswith(r + "/")), None)
+            if root is None:
+                continue
+            gen = root + "/" + path[len(root) + 1:].split("/", 1)[0]
+            entry = gens.setdefault(gen, {"bytes": 0, "files": 0})
+            entry["bytes"] += size
+            entry["files"] += 1
+        by_kind: dict[tuple[str, str], list[str]] = {}
+        for gen in sorted(gens):
+            name = gen.rsplit("/", 1)[-1]
+            if INCOMPLETE_HANDOFF_RE.match(gen):
+                self.legacy_items.append({"class": "install_temp", "path": gen, **gens[gen]})
+            elif HANDOFF_DIR_RE.match(gen):
+                by_kind.setdefault((HANDOFF_ROOT, "handoff"), []).append(gen)
+            elif gen.startswith(RESOURCE_BACKUP_ROOT + "/") and RESOURCE_GEN_RE.match(name):
+                by_kind.setdefault((RESOURCE_BACKUP_ROOT, "resource"), []).append(gen)
+            elif gen.startswith(RESOURCE_BACKUP_ROOT + "/") and SETTINGS_GEN_RE.match(name):
+                by_kind.setdefault((RESOURCE_BACKUP_ROOT, "settings"), []).append(gen)
+            # update-backups generations are counted only, never removed:
+            # nothing here positively identifies their contents as dead.
+        for group in by_kind.values():
+            for gen in sorted(group)[: max(0, len(group) - BACKUP_KEEP)]:
+                self.legacy_items.append({"class": "old_backup", "path": gen, **gens[gen]})
+        # Temp files from interrupted installs, at exact probed paths.
+        for path in self.temp_probe_paths:
+            state = self.probe.get(path, {})
+            if state.get("kind") == "regular":
+                self.legacy_items.append({"class": "install_temp", "path": path,
+                                          "bytes": int(state.get("size", "0")), "files": 1})
+
+    def legacy_credit(self) -> int:
+        """Estimated flash removing every legacy item would free."""
+        credit = 0
+        for item in self.legacy_items:
+            if item["class"] == "root_tool_stage":
+                credit += int(item["bytes"]) * 3 // 5  # base64 chunks, as leftover_credit()
+            elif item["class"] == "root_tool_dropbear":
+                credit += self.leftover_credit() - sum(
+                    int(s["bytes"]) * 3 // 5 for s in self.root_tool_stages)
+            else:
+                credit += int(item["bytes"]) * 3 // 5
+        return credit
+
+    def clean_legacy_data(self) -> int:
+        """Remove every positively identified dead-data item; log each one.
+
+        Returns the raw bytes removed. Not rolled back: nothing live reads
+        these paths. Refuses (assert_removable) anything outside the classes.
+        """
+        step("Removing dead legacy data (automatic cleanup)")
+        removed_bytes = 0
+        for item in list(self.legacy_items):
+            path, kind = str(item["path"]), str(item["class"])
+            assert_removable(path, kind)
+            if kind == "root_tool_dropbear":
+                code, out, _err = self.run_remote_rc(ROOT_TOOL_DROPBEAR_REMOVE, timeout=30)
+                if code == 0 and out.strip() == "removed":
+                    kv(f"removed_legacy class=root_tool_dropbear bytes={item['bytes']} files=1 path={path}")
+                    kv(f"removed_leftover={path}")
+                    removed_bytes += int(item["bytes"])
+                else:
+                    info(f"kept {path}: SSH doesn't run the installed Dropbear yet")
+                continue
+            cmd = f"rm -rf {remote_quote(path)}" if kind in ("root_tool_stage", "old_backup") or INCOMPLETE_HANDOFF_RE.match(path) else f"rm -f {remote_quote(path)}"
+            code, _out, err = self.run_remote_rc(cmd, timeout=120)
+            if code != 0:
+                info(f"warning: could not remove {path}: {err.strip()}")
+                continue
+            kv(f"removed_legacy class={kind} bytes={item['bytes']} files={item['files']} path={path}")
+            if kind == "root_tool_stage":
+                kv(f"removed_leftover={path}")
+            info(f"removed {path} ({kind}, {kib(int(item['bytes']))})")
+            removed_bytes += int(item["bytes"])
+        if removed_bytes:
+            kv(f"legacy_cleanup_removed_bytes={removed_bytes}")
+            info(f"Dead legacy data removed: {kib(removed_bytes)} in {len(self.legacy_items)} item(s).")
+        else:
+            info("No dead legacy data to remove.")
+        self.scan_root_tool_leftovers()
+        self.scan_legacy_cleanup()
+        self.measure_flash()
+        if self.flash_avail is not None:
+            kv(f"flash_free_after_cleanup_bytes={self.flash_avail}")
+            info(f"Flash free after cleanup: {kib(self.flash_avail)}.")
+        return removed_bytes
+
     def root_tool_dropbear_removable(self) -> bool:
         """True when the root tool's Dropbear is a separate copy that SSH no
         longer uses and phase 1 won't link."""
@@ -1965,7 +2352,7 @@ class Installer:
 
     def flash_after(self) -> int:
         """Estimated free flash once the install (and any opted-in cleanup) is done."""
-        credit = self.leftover_credit() if self.args.remove_root_tool_leftovers else 0
+        credit = self.legacy_credit()
         return max(0, (self.flash_avail or 0) + credit - self.flash_written + self.flash_released)
 
     def flash_shortfall(self, credit: int = 0) -> int:
@@ -2010,7 +2397,7 @@ class Installer:
     def decide_verdict(self) -> None:
         if self.verdict == VERDICT_CONFIG_UNCERTAIN:
             return
-        credit = self.leftover_credit() if self.args.remove_root_tool_leftovers else 0
+        credit = self.legacy_credit()
         if self.ram_free_bytes < self.ram_required_bytes:
             self.verdict = VERDICT_ROLLBACK_CAPACITY
             self.verdict_reasons.append(
@@ -2021,7 +2408,7 @@ class Installer:
             self.capacity_stage = "preflight"
             self.verdict_reasons.append(
                 f"free flash {self.flash_avail} < estimated need {self.flash_required}"
-                + (f" (after about {credit} freed from root-tool leftovers)" if credit else "")
+                + (f" (after about {credit} freed by automatic legacy cleanup)" if credit else "")
             )
         else:
             self.verdict = VERDICT_ALLOWED
@@ -2036,10 +2423,17 @@ class Installer:
             "Status so far uses private volatile staging under "
             "/var/volatile/codex-install-* only."
         )
-        info(
-            "No persistent hub paths have been written, pruned, handed off, "
-            "installed, or restarted yet."
-        )
+        if self.args.preflight_only:
+            info(
+                "No persistent hub paths have been written, pruned, handed off, "
+                "installed, or restarted yet."
+            )
+        else:
+            info(
+                "So far only dead legacy data (see removed_legacy lines) may "
+                "have been removed; nothing has been handed off, installed, "
+                "or restarted yet."
+            )
         if self.args.preflight_only:
             info(
                 "Mode: --preflight-only — stages, verifies, compares, and "
@@ -2161,18 +2555,16 @@ class Installer:
                     f"{cand.dest}: harmony-hub-root's copy of the same Dropbear at {cand.link_source} is reused "
                     "as a hard link, so it takes no extra flash."
                 )
-        leftovers = [(str(s["path"]), int(s["bytes"]), int(s["files"])) for s in self.root_tool_stages]
-        if self.root_tool_dropbear_removable():
-            leftovers.append((ROOT_TOOL_DROPBEAR, int(self.probe[ROOT_TOOL_DROPBEAR]["size"]), 1))
-        for path, size, files in leftovers:
-            kv(f"root_tool_leftover bytes={size} files={files} path={path}")
-            what = "a second copy of Dropbear that SSH no longer uses" if path == ROOT_TOOL_DROPBEAR else "staging files"
-            info(f"harmony-hub-root left {path} behind: {what}, {kib(size)} in {files} file(s).")
-        if leftovers:
-            if self.args.remove_root_tool_leftovers and not self.args.preflight_only:
-                info("They are removed before the install (--remove-root-tool-leftovers).")
+        for item in self.legacy_items:
+            kv(f"legacy_cleanup class={item['class']} bytes={item['bytes']} files={item['files']} path={item['path']}")
+            if item["class"] in ("root_tool_stage", "root_tool_dropbear"):
+                kv(f"root_tool_leftover bytes={item['bytes']} files={item['files']} path={item['path']}")
+            info(f"Dead legacy data: {item['path']} ({item['class']}, {kib(int(item['bytes']))} in {item['files']} file(s)).")
+        if self.legacy_items:
+            if self.args.preflight_only:
+                info("Dead legacy data is removed automatically when the install runs; preflight-only removes nothing.")
             else:
-                info("Run the installer with --remove-root-tool-leftovers to remove them and free that flash.")
+                info("Dead legacy data was removed automatically before the capacity check (see removed_legacy lines).")
         if self.moosehead_bytes is not None:
             kv(
                 f"extender_package bytes={self.moosehead_bytes} files={self.moosehead_files} "
@@ -2207,10 +2599,10 @@ class Installer:
                 f"BLOCKED_CAPACITY — not enough free flash: about {kib(self.flash_required)} needed, "
                 f"{kib(self.flash_avail or 0)} free. Nothing was installed."
             )
-            if (self.root_tool_stages or self.root_tool_dropbear_removable()) and not self.args.remove_root_tool_leftovers:
+            if self.legacy_items:
                 info(
-                    f"Removing harmony-hub-root's leftovers (--remove-root-tool-leftovers) frees about "
-                    f"{kib(self.leftover_credit())}."
+                    f"Automatic cleanup removed {kib(self.legacy_credit())} of dead legacy data "
+                    "and it still does not fit."
                 )
             if self.moosehead_bytes is not None:
                 info(
@@ -2344,30 +2736,8 @@ class Installer:
         self.handoff_dirs.append(created[-1])
 
     def remove_root_tool_leftovers(self) -> None:
-        """Delete harmony-hub-root's staging folders and, while SSH runs ours,
-        its spare Dropbear. Opted in with --remove-root-tool-leftovers; not
-        rolled back, since nothing reads them."""
-        step("Removing harmony-hub-root leftovers")
-        for stage in self.root_tool_stages:
-            path = str(stage["path"])
-            if not ROOT_TOOL_STAGE_RE.match(path):
-                raise RuntimeError(f"refusing to remove unexpected path {path!r}")
-            code, _out, err = self.run_remote_rc(f"rm -rf {remote_quote(path)}", timeout=120)
-            if code != 0:
-                info(f"warning: could not remove {path}: {err.strip()}")
-            else:
-                kv(f"removed_leftover={path}")
-        if self.root_tool_dropbear_removable():
-            code, out, _err = self.run_remote_rc(ROOT_TOOL_DROPBEAR_REMOVE, timeout=30)
-            if code == 0 and out.strip() == "removed":
-                kv(f"removed_leftover={ROOT_TOOL_DROPBEAR}")
-            else:
-                info(f"kept {ROOT_TOOL_DROPBEAR}: SSH doesn't run the installed Dropbear yet")
-        self.scan_root_tool_leftovers()
-        self.measure_flash()
-        if self.flash_avail is not None:
-            kv(f"flash_free_after_cleanup_bytes={self.flash_avail}")
-            info(f"Flash free after removing them: {kib(self.flash_avail)}.")
+        """Compatibility alias: cleanup is automatic (clean_legacy_data)."""
+        self.clean_legacy_data()
 
     def report_flash_after_install(self) -> None:
         self.measure_flash()
@@ -2555,6 +2925,7 @@ class Installer:
             "/usr/sbin/dropbearkey /etc/init.d/rcS.local; "
             "chmod 644 /data/codex/modules/usb-net/r8152.ko /data/codex/modules/usb-net/usbnet.ko /data/codex/modules/usb-net/asix.ko /data/codex/modules/usb-net/cdc_ether.ko /data/codex/modules/usb-net/cdc_ncm.ko /data/codex/modules/usb-net/ax88179_178a.ko /data/codex/modules/usb-net/README.md 2>/dev/null || true; "
             "chmod 600 /data/codexmqtt/config.json 2>/dev/null || true; "
+            f": > {REPAIR_REMOTE_MAPS_FLAG}; "
             "/bin/busybox sync 2>/dev/null || true"
         )
         self.run_remote(post, timeout=60, quiet=True)
@@ -2681,6 +3052,11 @@ class Installer:
         kv("multi_remote_off_check=ok")
 
     def start_services(self) -> None:
+        # Hoisted out of the f-strings below: Python before 3.12 forbids a
+        # backslash (and the f-string's own quote) inside an f-string
+        # expression, and this installer runs on the user's Python 3.10+.
+        discover_activity = remote_quote('{"gatewayType":"codexactivity"}')
+        discover_mqtt = remote_quote('{"gatewayType":"codexmqtt"}')
         start = (
             "killall codex_webui 2>/dev/null || true; killall codex_bthid_keyboard 2>/dev/null || true; "
             # A running egress guard keeps its old code until the hub restarts:
@@ -2704,9 +3080,9 @@ class Installer:
             "if [ -x /data/codex/webos_service.sh ]; then /data/codex/webos_service.sh >/dev/null 2>&1 & fi; "
             "sleep 1; "
             f"/data/codex/bin/codex_hbus {remote_quote(self.hub_id)} harmony.automation?discover "
-            f"{remote_quote('{\"gatewayType\":\"codexactivity\"}')} >> /cache/codex-init.log 2>&1 || true; "
+            f"{discover_activity} >> /cache/codex-init.log 2>&1 || true; "
             f"/data/codex/bin/codex_hbus {remote_quote(self.hub_id)} harmony.automation?discover "
-            f"{remote_quote('{\"gatewayType\":\"codexmqtt\"}')} >> /cache/codex-init.log 2>&1 || true; "
+            f"{discover_mqtt} >> /cache/codex-init.log 2>&1 || true; "
             "ps | grep '[c]odex_webui' || true; ps | grep '[c]odex_bthid_keyboard' || true; ps | grep '[d]ropbear' || true; "
             "ps | grep '[a]tv_service.sh' || true"
         )
@@ -2720,6 +3096,10 @@ class Installer:
     def cloud_blocker_changed(self) -> bool:
         cloud = {"/opt/luaworks/tasks/connectserver/netservicestarter.lua", "/data/codex/cloud_blocker.conf"}
         return any(c.dest in cloud for c in self.active_candidates())
+
+    def ssh_key_only_changed(self) -> bool:
+        # Dropbear reads its flags when it starts: the hub's boot applies them.
+        return any(c.dest == SSH_KEY_ONLY_CONF for c in self.active_candidates())
 
     def multi_remote_changed(self) -> bool:
         # hal starts once at boot (rcS), so only a reboot swaps it: needed when
@@ -3096,11 +3476,14 @@ class Installer:
         self.build_inventory()
         info(f"candidates={len(self.candidates)} (codex_webui installed last)")
 
+        self.scan_harmony_ng()
         self.create_stage()
         self.upload_candidates()
         self.upload_flash_helper()
         self.verify_stage_md5()
 
+        if not self.args.preflight_only:
+            self.clean_harmony_ng()
         self.probe_destinations()
         self.apply_upgrade_gates()
         self.plan_dropbear_link()
@@ -3111,12 +3494,18 @@ class Installer:
 
         self.count_backup_generations()
         self.compute_handoff_estimate()
+        self.scan_legacy_cleanup()
         if self.verdict == VERDICT_CONFIG_UNCERTAIN:
             self.render_preflight_report()
             self.cleanup_stage()
             return 2
 
         self.build_plans()
+        if not self.args.preflight_only and self.legacy_items:
+            # Dead legacy data goes first, automatically; capacity is judged
+            # only on what is free afterwards.
+            self.clean_legacy_data()
+            self.build_plans()
         self.decide_verdict()
         self.render_preflight_report()
 
@@ -3126,23 +3515,8 @@ class Installer:
 
         if self.verdict != VERDICT_ALLOWED:
             self.cleanup_stage()
-            info("normal mode aborted before any persistent mutation")
+            info("normal mode aborted before installing (dead legacy data, if any, was already removed)")
             return 2
-
-        if self.args.remove_root_tool_leftovers and (self.root_tool_stages or self.root_tool_dropbear_removable()):
-            self.remove_root_tool_leftovers()
-            if self.active_candidates() and self.flash_shortfall() and not self.args.skip_flash_check:
-                self.verdict = VERDICT_CAPACITY
-                self.capacity_stage = "preflight"
-                reason = (
-                    f"free flash {self.flash_avail} < estimated need {self.flash_required} "
-                    "after removing the leftovers"
-                )
-                self.verdict_reasons.append(reason)
-                kv(f"verdict_reason={reason}")
-                self.render_verdict()
-                self.cleanup_stage()
-                return 2
 
         if not self.active_candidates():
             self.cleanup_stage()
@@ -3228,9 +3602,10 @@ class Installer:
         if not self.args.no_apply_cloud_restart:
             cloud, plugins, hal = self.cloud_blocker_changed(), self.plugins_changed(), self.hal_setting_changed()
             usb_net = not (cloud or plugins or hal) and self.usb_net_modules_changed()
+            ssh = self.ssh_key_only_changed()
         else:
-            cloud = plugins = hal = usb_net = False
-        if cloud or plugins or hal or usb_net:
+            cloud = plugins = hal = usb_net = ssh = False
+        if cloud or plugins or hal or usb_net or ssh:
             step("Restarting the hub")
             if cloud:
                 info("Rebooting the hub so Logitech cloud services restart in blocked mode.")
@@ -3238,6 +3613,8 @@ class Installer:
                 info("Rebooting the hub so its engine loads the updated plugins.")
             elif usb_net:
                 info("Rebooting the hub so it loads the updated USB Ethernet driver.")
+            elif ssh and not hal:
+                info("Rebooting the hub so SSH starts with the new key-only setting.")
             else:
                 info("Rebooting the hub so it starts the " + self.wanted_hal() + " hal.")
             self.reboot_and_wait()
@@ -3262,6 +3639,16 @@ class Installer:
                 + ("on (remotes without a screen)" if self.args.multi_remote == "on" else "off")
                 + (" and applied" if self.multi_remote_changed() else " (unchanged)")
             )
+        if self.args.ssh_key_only:
+            info(
+                "Key-only SSH: "
+                + ("on (password logins refused, root included)" if self.args.ssh_key_only == "on" else "off (password logins allowed)")
+                + (" and applied" if self.ssh_key_only_changed() and not self.args.no_apply_cloud_restart
+                   else " (unchanged)" if not self.ssh_key_only_changed()
+                   else "; it applies when the hub restarts")
+            )
+            if self.args.ssh_key_only == "on":
+                info("Keep your SSH key safe: with key-only SSH, a lost key leaves only the root tool to get back in (docs/SECURITY.md).")
         if self.args.two_screen:
             info(
                 "Two remotes with a screen: "
@@ -3349,6 +3736,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--no-apply-cloud-restart", action="store_true", help="Do not reboot after the Logitech cloud blocker files, engine plugins or multi-remote setting change")
     parser.add_argument(
+        "--ssh-key-only",
+        choices=("on", "off"),
+        default=None,
+        help=(
+            "'on' starts the hub's SSH server for key logins only (Dropbear -s -g, root included), "
+            "kept in /data/codex/ssh_key_only.conf across reboots and updates; 'off' allows password "
+            "logins again. Omitted: unchanged (password logins allowed on a new install). With 'on', "
+            "a lost key leaves only the root tool to get back in. See docs/SECURITY.md"
+        ),
+    )
+    parser.add_argument(
         "--multi-remote",
         choices=("on", "off", "force-off"),
         default=None,
@@ -3385,8 +3783,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--remove-root-tool-leftovers",
         action="store_true",
         help=(
-            "Delete harmony-hub-root's leftover /data/codexssh_*_stage folders, and its spare "
-            "/data/rootssh/bin/dropbearmulti once SSH runs the installed Dropbear, before installing"
+            "Accepted for compatibility; no longer needed. Dead legacy data (harmony-hub-root's "
+            "leftovers and the other positively identified classes) is removed automatically "
+            "before the capacity check"
         ),
     )
     parser.add_argument(

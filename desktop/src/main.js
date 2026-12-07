@@ -890,6 +890,19 @@ app.whenReady().then(() => {
         clientId,
         parentWindow: mainWindow,
       }),
+    confirmAccountWrite: async ({ deviceName, protocols }) => {
+      const { response } = await showMessage({
+        type: "question",
+        buttons: ["Continue", "Cancel"],
+        defaultId: 0,
+        cancelId: 1,
+        message: "Add this device to your Logitech account for a moment?",
+        detail:
+          `To get this device's IR codes (${protocols.join(", ")}), Melodious will briefly add it to your ` +
+          `Logitech account as "${deviceName}" and then remove it. Nothing else in your account changes.`,
+      });
+      return response === 0;
+    },
   });
 
   // A relaunch after an update leaves the previous version next to the app.

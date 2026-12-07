@@ -886,6 +886,16 @@ local function localResourceName(params)
   if deviceId and string.find(uri, "content://1.0/device", 1, true) then
     return "CD_" .. deviceId
   end
+  -- content://1.0/service/<id> names the CS_<id> record the same way the
+  -- stock engine does (proxy/sync.lua: "service/(.*)"), so a stored file is
+  -- found under either form. Service ids are hex strings or UUIDs with
+  -- dashes (#300).
+  if string.find(uri, "content://1.0/service", 1, true) then
+    local serviceId = string.match(uri, "service/(.*)")
+    if serviceId and serviceId ~= "" then
+      return "CS_" .. serviceId
+    end
+  end
   return nil
 end
 
@@ -909,6 +919,35 @@ local function emptyDeviceContent(cmd, uri, deviceId, encode)
     code = "200",
     uri = uri,
     etag = "\"melodious-empty-content-" .. deviceId .. "\"",
+    hetag = "1",
+    resource = resource,
+    localOnly = true
+  })
+end
+
+-- A screen remote with favourites for a tuning device also asks for the
+-- service record of that device's provider (content://1.0/service/<id>)
+-- whenever the state digest's contentVersion rises. A 404 aborts the whole
+-- sync (553), so the remote restarts it and loops 25% to 58% (#300), the
+-- same way the missing ContentUser record stalled the Ultimate at 58%
+-- (#180). Hubs that never had a cloud-backed service record have no
+-- CS_<id> file, so answer with the record the stock content service keeps
+-- for a provider with no channel lineup. The id and etag depend only on the
+-- service, so repeated syncs see the same record; a stored CS_<id> file is
+-- still served untouched above.
+local function emptyServiceContent(cmd, uri, serviceId, encode)
+  local resource = {
+    id = serviceId,
+    channels = {}
+  }
+  if encode then
+    resource = json.encode(resource)
+  end
+  log.notice("codex offline guard served empty service content", serviceId)
+  return connectUtils.createResponse(cmd, "200", "OK", {
+    code = "200",
+    uri = uri,
+    etag = "\"melodious-empty-service-" .. serviceId .. "\"",
     hetag = "1",
     resource = resource,
     localOnly = true
@@ -1140,8 +1179,25 @@ local function offlineResourceGet(cmd, verb, params)
     if deviceId then
       return emptyDeviceContent(cmd, uri, deviceId, params.encode)
     end
+    local serviceId = string.match(resourceName, "^CS_(.+)$")
+    if serviceId then
+      return emptyServiceContent(cmd, uri, serviceId, params.encode)
+    end
     if resourceName == "ContentUser" then
       return emptyUserContent(cmd, uri, params.encode)
+    end
+    -- The remote's engine tolerates any answer for InstallerInfo but pulls
+    -- it on every sync (proxy/sync.lua treats a non-200 as "nothing here"
+    -- instead of an error). Answer the way the stock service does when it
+    -- has nothing: not modified, nothing to give, so the sync continues
+    -- instead of retrying on a 404 (#300).
+    if resourceName == "InstallerInfo" then
+      log.notice("codex offline guard answered empty installer info", uri)
+      return connectUtils.createResponse(cmd, "200", "OK", {
+        code = "304",
+        uri = uri,
+        localOnly = true
+      })
     end
     log.notice(
       "codex offline guard could not serve local resource",
@@ -1155,6 +1211,14 @@ local function offlineResourceGet(cmd, verb, params)
   end
   if params.encode then
     resource = json.encode(resource)
+  end
+  -- A remote paired with the physical hub button did not pass through the
+  -- web pairing endpoint. Its first pull still asks for the screen MapList.
+  -- The activity worker checks HAL and publishes a new revision if needed.
+  if resourceName == "MapList" and (not params.etag or params.etag == "" or params.etag == json.null) and
+      string.find(uri, "excludeFunctionMaps", 1, true) and io and io.open then
+    local flag = io.open("/var/volatile/codex-repair-paired-device-maps", "a")
+    if flag then flag:close() end
   end
   log.notice("codex offline guard served local resource", resourceName)
   return connectUtils.createResponse(cmd, "200", "OK", {

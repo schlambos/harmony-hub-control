@@ -918,7 +918,7 @@
   }
 
   async function handleWifiScan() {
-    if (!wizardBridge || wiz.busy) return;
+    if (!wizardBridge || !wizardFlow || wiz.busy) return;
     syncInputsFromDom();
     wiz.busy = true;
     wiz.busyAction = "usb-wifi-scan";
@@ -935,17 +935,8 @@
       if (!res?.ok) {
         wiz.error = "Couldn't scan for Wi-Fi networks. Make sure the USB cable is connected and try Scan Again.";
       } else {
-        wiz.wifiScanned = true;
-        const nets = res.result?.wifiScan?.networks;
-        wiz.wifiNetworks = Array.isArray(nets) ? nets : [];
-        if (!wiz.wifiSsid && wiz.wifiNetworks[0]?.ssid) {
-          const first = wiz.wifiNetworks[0];
-          wiz.wifiSsid = String(first.ssid);
-          const rawEnc = String(first.encryption || first.security || "WPA2-PSK").toUpperCase();
-          if (rawEnc === "NONE" || rawEnc === "OPEN") wiz.wifiEncryption = "OPEN";
-          else if (rawEnc.includes("WPA2")) wiz.wifiEncryption = "WPA2-PSK";
-          else if (rawEnc.includes("WPA")) wiz.wifiEncryption = "WPA-PSK";
-        }
+        // The list only: the network field stays empty until the user picks one.
+        wizardFlow.applyWifiScanResult(wiz, res.result?.wifiScan?.networks);
       }
     } catch (err) {
       wiz.error = err?.message || String(err);

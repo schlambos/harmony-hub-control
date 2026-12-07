@@ -31,8 +31,11 @@ Contract proven (Python behavioral):
   hub is blocked before any write, with a fallback when it can't be
   measured; harmony-hub-root's identical Dropbear is hard-linked (copied if
   the link fails) and survives rollback; its leftovers are reported and
-  removed only with --remove-root-tool-leftovers, the spare Dropbear only
-  while SSH runs ours.
+  removed automatically before the capacity check (the flag is a no-op
+  alias), the spare Dropbear only while SSH runs ours; plus stale binaries
+  the hub's own MANIFEST.txt records but this payload no longer ships,
+  backup generations past the newest three per kind, and interrupted-install
+  temp files -- never /data/resources, /pkg/moosehead, or stock files.
 
 Determinism: no randomness, no clock reads, fixed fake staging suffix,
 fixed fake timestamps. All hosts/IDs/credentials are obviously fake
@@ -171,6 +174,14 @@ class FakeHub:
         self.guard_fail = False
         # Short md5sum responses: these paths emit no output line.
         self.md5sum_drop_paths: set[str] = set()
+        # Harmony-NG leftovers: link targets (the links are also in
+        # self.symlinks), stock programs without their execute bit, and
+        # what HARMONY_NG_SCAN finds beyond those (kind -> paths).
+        self.link_targets: dict[str, str] = {}
+        self.noexec: set[str] = set()
+        self.ng_extra: list[tuple[str, str]] = []
+        # The backup+remove command fails before removing anything.
+        self.fail_ng_backup = False
 
     # ------------------------------------------------------------- fs model
 
@@ -270,6 +281,35 @@ class FakeHub:
                 return 1, "", "cat: can't open '/proc/modules'"
             return 0, "".join(f"{m} 12345 0 - Live 0xc0000000\n" for m in sorted(self.loaded_modules)), ""
 
+        if c == getattr(INST, "HARMONY_NG_SCAN", None):
+            self.events.append(("harmony_ng_scan",))
+            lines = []
+            for path in INST.HARMONY_NG_LINKS:
+                if path in self.symlinks:
+                    lines.append(f"ng_link path={path} target={self.link_targets.get(path, '/nowhere')}")
+            for path in INST.HARMONY_NG_STOCK_PROGRAMS:
+                if path in self.noexec:
+                    lines.append(f"ng_noexec path={path}")
+            lines += [f"{kind} path={path}" for kind, path in self.ng_extra]
+            return 0, "".join(line + "\n" for line in lines), ""
+
+        if c.startswith("B=" + getattr(INST, "HARMONY_NG_BACKUP_PREFIX", "\0")):
+            links = {p: self.link_targets.get(p, "/nowhere") for p in sorted(self.symlinks) if p in INST.HARMONY_NG_REMOVABLE_LINKS}
+            if c != INST.harmony_ng_remove_command(links):
+                raise AssertionError(f"unexpected Harmony-NG remove command: {c!r}")
+            if self.fail_ng_backup:
+                return 1, "", "mkdir: can't create directory: No space left on device"
+            backup = INST.HARMONY_NG_BACKUP_PREFIX + "20260101-000000"
+            listing = "".join(f"lrwxrwxrwx 1 root root 18 Jan  1 00:00 {p} -> {t}\n" for p, t in links.items())
+            self.set_file(backup + "/links.txt", listing.encode(), "644")
+            restore = "#!/bin/sh\n" + "".join(f"ln -sf '{t}' '{p}'\n" for p, t in links.items())
+            self.set_file(backup + "/restore.sh", restore.encode(), "755")
+            for path in links:
+                self.symlinks.discard(path)
+                self.fs.pop(path, None)
+                self.events.append(("rm", path))
+            return 0, f"backup={backup}\n", ""
+
         if c == INST.ROOT_TOOL_SCAN:
             lines = [
                 f"root_tool_stage bytes={size} files={files} path={path}"
@@ -290,6 +330,37 @@ class FakeHub:
                 return 0, "", ""
             size, files = self.moosehead
             return 0, f"extender_package bytes={size} files={files} path={INST.EXTENDER_PACKAGE}\n", ""
+
+        if c == INST.BIN_DIR_SCAN:
+            lines = []
+            manifest = self.fs.get("/data/codex/bin/MANIFEST.txt")
+            old = {}
+            if manifest is not None:
+                for entry in manifest["data"].decode("utf-8", "replace").splitlines():
+                    parts = entry.split()
+                    if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{32}", parts[0]):
+                        old[parts[1]] = parts[0]
+            for path in sorted(self.fs):
+                if path.startswith("/data/codex/bin/") and "/" not in path[len("/data/codex/bin/"):]:
+                    if path in self.symlinks:
+                        continue
+                    entry = self.fs[path]
+                    name = path[len("/data/codex/bin/"):]
+                    lines.append(f"bin_file bytes={len(entry['data'])} name={name}")
+                    lines.append(f"{md5_bytes(entry['data'])}  {path}")
+            for name, digest in sorted(old.items()):
+                lines.append(f"old_manifest md5={digest} name={name}")
+            return 0, "".join(line + "\n" for line in lines), ""
+
+        if c == INST.BACKUP_SCAN:
+            lines = []
+            for path in sorted(self.fs):
+                if any(path.startswith(root + "/") for root in
+                       ("/data/codex/resource-backups", "/data/codex-backups", "/data/codex/update-backups")):
+                    if path in self.symlinks:
+                        continue
+                    lines.append(f"backup_file bytes={len(self.fs[path]['data'])} path={path}")
+            return 0, "".join(line + "\n" for line in lines), ""
 
         if c == INST.ROOT_TOOL_DROPBEAR_REMOVE:
             wrapper = self.fs.get("/usr/sbin/dropbear")
@@ -352,7 +423,10 @@ class FakeHub:
             self.events.append(("rm_rf", target))
             for path in list(self.fs):
                 if path == target or path.startswith(target + "/"):
+                    self.release(path)
                     self.fs.pop(path, None)
+                    if path in self.backup_listing:
+                        self.backup_listing.remove(path)
             if target in self.backup_listing:
                 self.backup_listing.remove(target)
             if target in self.root_stages:
@@ -386,6 +460,8 @@ class FakeHub:
             if self.fail_wiring:
                 return 1, "", "simulated wiring failure"
             self.events.append(("wiring",))
+            if f": > {INST.REPAIR_REMOTE_MAPS_FLAG}" in c:
+                self.events.append(("repair_flag", INST.REPAIR_REMOTE_MAPS_FLAG))
             return 0, "", ""
 
         if c.startswith("mkdir -p"):
@@ -758,6 +834,22 @@ class PythonInstallerPreflight(unittest.TestCase):
         self.assertEqual(self.hub.paths_under_stage(), [])
         self.assertEqual(kv_value(self._stdout, "staging_removed"), self.hub.stage)
 
+    def test_ssh_permission_denied_names_the_key_fix(self):
+        """[PYTHON BEHAVIORAL] a hub rooted by another tool holds that tool's
+        key in authorized_keys; ssh's bare "Permission denied" must come with
+        the --key-path hint, and other ssh failures must not get it."""
+        installer = object.__new__(INST.Installer)
+        installer.run_remote_rc = lambda command, input_bytes=None, timeout=90: (
+            255, "", "root@192.0.2.1: Permission denied (publickey).")
+        with self.assertRaises(RuntimeError) as denied:
+            installer.run_remote("id; uname -a")
+        self.assertIn(INST.SSH_KEY_HINT, str(denied.exception))
+        installer.run_remote_rc = lambda command, input_bytes=None, timeout=90: (
+            255, "", "ssh: connect to host 192.0.2.1 port 22: Connection refused")
+        with self.assertRaises(RuntimeError) as refused:
+            installer.run_remote("id; uname -a")
+        self.assertNotIn(INST.SSH_KEY_HINT, str(refused.exception))
+
     def test_preflight_only_allowed_no_mutation(self):
         """[PYTHON BEHAVIORAL] preflight stages in a 0700 volatile tree without
         mktemp, verifies MD5 strictly, probes destinations with one BusyBox
@@ -1002,6 +1094,9 @@ class PythonInstallerMutating(unittest.TestCase):
                     f"unrelated persistent path mutated: {event[1]}",
                 )
         self.assertNotIn(("service", "reboot"), self.hub.events)
+        # Post-install wiring schedules automatic remote activity map repair (#250).
+        repair_index = self.hub.first_index(lambda e: e == ("repair_flag", INST.REPAIR_REMOTE_MAPS_FLAG))
+        self.assertGreater(repair_index, verify_index)
 
     def test_flash_full_in_phase_one_changes_nothing(self):
         """[PYTHON BEHAVIORAL] running out of flash while writing new copies
@@ -1679,7 +1774,7 @@ class PythonInstallerFlash(unittest.TestCase):
             self.assertEqual(code, 0, stderr or stdout)
             code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 0, stderr or stdout)
-        self.assertIn(f"root_tool_leftover bytes={len(self.OTHER_BUILD)} files=1 path={INST.ROOT_TOOL_DROPBEAR}", stdout)
+        self.assertIn(f"removed_legacy class=root_tool_dropbear bytes={len(self.OTHER_BUILD)} files=1 path={INST.ROOT_TOOL_DROPBEAR}", stdout)
         # On a full hub, the advice names the credit: ours, not scaled up.
         ours_flash = next(int(flash) for dest, _action, flash in candidate_flash(stdout) if dest == INST.DROPBEAR_DEST)
         self.hub.fs[INST.WEBUI_DEST] = {"data": b"an older codex_webui\n", "mode": "755"}  # something to install
@@ -1687,8 +1782,8 @@ class PythonInstallerFlash(unittest.TestCase):
         with self.other_build_known():
             code, stdout, _stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
-        expect = INST.kib(ours_flash)
-        self.assertIn(f"--remove-root-tool-leftovers) frees about {expect}", stdout)
+        # The copy was already removed automatically by the run above.
+        self.assertNotIn(INST.ROOT_TOOL_DROPBEAR, self.hub.fs)
 
     def test_unknown_root_tool_dropbear_is_not_linked(self):
         """[PYTHON BEHAVIORAL] a root-tool Dropbear that is neither build gets
@@ -1746,20 +1841,22 @@ class PythonInstallerFlash(unittest.TestCase):
         self.assertEqual(self.hub.fs["/usr/sbin/dropbear"]["data"], ROOT_TOOL_WRAPPER)
         self.assertEqual(self.hub.leftovers(), [])
 
-    def test_leftovers_reported_but_kept_without_flag(self):
-        """[PYTHON BEHAVIORAL] root-tool staging folders are listed with their
-        size and a hint, and left alone."""
+    def test_leftovers_reported_and_removed_without_flag(self):
+        """[PYTHON BEHAVIORAL] root-tool staging folders are listed in
+        preflight, and a normal run removes them automatically: no flag."""
         stages = {"/data/codexssh_19f9ec4dbc1_094b_stage": (771_000, 556),
                   "/data/codexssh_19f9ed7731a_7bc7_stage": (771_000, 556)}
         self.root_tool_hub(stages)
-        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID, "--preflight-only"))
         self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_multi(stdout, "root_tool_leftover bytes"),
                          [f"771000 files=556 path={p}" for p in sorted(stages)])
-        self.assertIn("--remove-root-tool-leftovers", stdout)
-        rm_rf_targets = [e[1] for e in self.hub.events if e[0] == "rm_rf"]
-        self.assertEqual(rm_rf_targets, [self.hub.stage])
         self.assertEqual(sorted(self.hub.root_stages), sorted(stages))
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_multi(stdout, "removed_leftover"), sorted(stages))
+        self.assertNotIn("--remove-root-tool-leftovers", stdout)
+        self.assertEqual(self.hub.root_stages, {})
 
     def test_leftovers_removed_before_install_with_flag(self):
         """[PYTHON BEHAVIORAL] --remove-root-tool-leftovers deletes exactly the
@@ -1780,32 +1877,27 @@ class PythonInstallerFlash(unittest.TestCase):
 
     def test_leftover_removal_unblocks_a_short_hub(self):
         """[PYTHON BEHAVIORAL] a hub too full for the install fits once the
-        root tool's staging folder goes, and the block says so."""
+        root tool's staging folder is removed automatically, no flag."""
         stages = {"/data/codexssh_19f9ec4dbc1_094b_stage": (900_000, 640)}
         self.root_tool_hub(stages)
         self.hub.available_bytes = self.required("--hub-id", FAKE_HUB_ID) - 300_000
-        code, stdout, _ = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
-        self.assertEqual(code, 2, stdout)
-        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
-        self.assertIn("Removing harmony-hub-root's leftovers", stdout)
-        self.assertEqual(self.persistent_writes(), [])
-        code, stdout, stderr = self.harness.run(
-            self.harness.base_argv("--hub-id", FAKE_HUB_ID, "--remove-root-tool-leftovers"))
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        self.assertEqual(self.hub.root_stages, {})
+        self.assertIsNotNone(kv_value(stdout, "flash_free_after_cleanup_bytes"))
 
-    def test_too_little_even_after_cleanup_removes_nothing(self):
-        """[PYTHON BEHAVIORAL] when removing the leftovers wouldn't be enough
-        either, the preflight blocks before deleting anything."""
+    def test_too_little_even_after_cleanup_still_blocks(self):
+        """[PYTHON BEHAVIORAL] when the freed space still isn't enough, the
+        dead data is already gone but nothing is installed."""
         stages = {"/data/codexssh_19f9ec4dbc1_094b_stage": (900_000, 640)}
         self.root_tool_hub(stages)
         self.hub.available_bytes = self.required("--hub-id", FAKE_HUB_ID) - 700_000
-        code, stdout, _ = self.harness.run(
-            self.harness.base_argv("--hub-id", FAKE_HUB_ID, "--remove-root-tool-leftovers"))
+        code, stdout, _ = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
-        self.assertEqual(sorted(self.hub.root_stages), sorted(stages))
-        self.assertEqual(self.persistent_writes(), [])
+        self.assertEqual(self.hub.root_stages, {})
+        self.assertFalse(any(e[0] in ("handoff", "new_copy", "link") for e in self.hub.events))
 
     def test_preflight_only_never_removes_leftovers(self):
         """[PYTHON BEHAVIORAL] --preflight-only with the cleanup flag still
@@ -2011,6 +2103,146 @@ class PythonInstallerFlash(unittest.TestCase):
         self.assertLess(probes[-1], self.hub.first_index(lambda e: e == ("rm_rf", self.hub.stage)))
 
 
+class PythonInstallerLegacyCleanup(unittest.TestCase):
+    """Automatic dead-legacy cleanup: every class, and the never-remove list."""
+
+    def setUp(self):
+        self.hub = FakeHub()
+        self.harness = InstallerHarness(self.hub)
+        self.addCleanup(self.harness.close)
+        prime_upgrade_hub(self.hub)
+
+    def run_install(self, *extra: str):
+        return self.harness.run(self.harness.base_argv(*extra))
+
+    def test_stale_binary_removed_only_with_manifest_match(self):
+        """[PYTHON BEHAVIORAL] a binary the hub's MANIFEST.txt records, that
+        this payload no longer ships and whose MD5 still matches, is removed;
+        an unrecorded file and a recorded-but-changed file are kept."""
+        stale = b"fake stale binary from an old release\n" * 8
+        changed = b"recorded but modified locally\n" * 8
+        unknown = b"never shipped by melodious\n" * 8
+        manifest = (
+            f"{md5_bytes(stale)}  codex_oldthing\n"
+            f"{md5_bytes(b'original recorded bytes')}  codex_changed\n"
+            f"{md5_bytes(b'x')}  codex_webui\n"
+        ).encode()
+        self.hub.fs["/data/codex/bin/MANIFEST.txt"] = {"data": manifest, "mode": "644"}
+        self.hub.fs["/data/codex/bin/codex_oldthing"] = {"data": stale, "mode": "755"}
+        self.hub.fs["/data/codex/bin/codex_changed"] = {"data": changed, "mode": "755"}
+        self.hub.fs["/data/codex/bin/codex_unknown"] = {"data": unknown, "mode": "755"}
+        code, stdout, stderr = self.run_install()
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertIn("removed_legacy class=stale_binary", stdout)
+        self.assertNotIn("/data/codex/bin/codex_oldthing", self.hub.fs)
+        self.assertIn("/data/codex/bin/codex_changed", self.hub.fs)
+        self.assertIn("/data/codex/bin/codex_unknown", self.hub.fs)
+        self.assertIn("/data/codex/bin/MANIFEST.txt", self.hub.fs)
+
+    def test_old_backups_pruned_to_newest_three_per_kind(self):
+        """[PYTHON BEHAVIORAL] resource and settings generations past the
+        newest three go; the newest three of each kind stay; an incomplete
+        handoff goes; update generations are never removed."""
+        for i in range(5):
+            gen = f"/data/codex/resource-backups/2026010{i + 1}_000000"
+            self.hub.fs[f"{gen}/DeviceList.json"] = {"data": b"{}" * 100, "mode": "644"}
+            self.hub.backup_listing.append(gen)
+        for i in range(4):
+            gen = f"/data/codex/resource-backups/settings_2026010{i + 1}_000000"
+            self.hub.fs[f"{gen}/config.json"] = {"data": b"{}" * 10, "mode": "644"}
+        self.hub.fs["/data/codex-backups/.incomplete-webui-handoff-20260101-000000/x"] = {"data": b"z" * 50, "mode": "644"}
+        self.hub.fs["/data/codex/update-backups/12345/file"] = {"data": b"u" * 50, "mode": "644"}
+        code, stdout, stderr = self.run_install()
+        self.assertEqual(code, 0, stderr or stdout)
+        removed = kv_multi(stdout, "removed_legacy class")
+        self.assertTrue(any(r.startswith("old_backup") and "20260101_000000" in r for r in removed), removed)
+        self.assertTrue(any("install_temp" in r and ".incomplete" in r for r in removed), removed)
+        for kept in ("20260103_000000", "20260104_000000", "20260105_000000"):
+            self.assertIn(f"/data/codex/resource-backups/{kept}/DeviceList.json", self.hub.fs)
+        self.assertNotIn("/data/codex/resource-backups/20260101_000000/DeviceList.json", self.hub.fs)
+        self.assertIn("/data/codex/update-backups/12345/file", self.hub.fs)
+        self.assertNotIn("/data/codex-backups/.incomplete-webui-handoff-20260101-000000/x", self.hub.fs)
+
+    def test_interrupted_install_temp_files_removed(self):
+        """[PYTHON BEHAVIORAL] .codex-new/.codex-rb next to installer
+        destinations are removed; the live destinations are untouched."""
+        self.hub.fs[INST.WEBUI_DEST + INST.NEW_SUFFIX] = {"data": b"partial new copy", "mode": "644"}
+        self.hub.fs["/data/codex/init.sh" + INST.RESTORE_SUFFIX] = {"data": b"partial restore", "mode": "644"}
+        self.hub.fs["/data/codex/init.sh.codex-old"] = {"data": b"not an installer suffix", "mode": "644"}
+        code, stdout, stderr = self.run_install()
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertNotIn(INST.WEBUI_DEST + INST.NEW_SUFFIX, self.hub.fs)
+        self.assertNotIn("/data/codex/init.sh" + INST.RESTORE_SUFFIX, self.hub.fs)
+        self.assertIn("/data/codex/init.sh.codex-old", self.hub.fs)
+        self.assertIn("/data/codex/init.sh", self.hub.fs)
+
+    def test_never_remove_list_survives(self):
+        """[PYTHON BEHAVIORAL] user resources, stock firmware, the running
+        SSH server, and anything unclassified survive a full cleanup run."""
+        self.hub.fs["/data/resources/DeviceList.json"] = {"data": b"{\"devices\":[]}", "mode": "644"}
+        self.hub.fs["/usr/bin/hal"] = {"data": b"stock hal bytes", "mode": "755"}
+        self.hub.moosehead = (5_557_453, 212)
+        for path in ("/data/resources/DeviceList.json", "/usr/bin/hal", INST.DROPBEAR_DEST, "/usr/sbin/dropbear"):
+            self.assertIn(path, self.hub.fs)
+        with self.assertRaises(RuntimeError):
+            INST.assert_removable("/data/resources/DeviceList.json", "old_backup")
+        with self.assertRaises(RuntimeError):
+            INST.assert_removable("/pkg/moosehead", "old_backup")
+        with self.assertRaises(RuntimeError):
+            INST.assert_removable("/usr/bin/hal", "stale_binary")
+
+    def test_flag_is_a_noop_alias(self):
+        """[PYTHON BEHAVIORAL] --remove-root-tool-leftovers is still accepted
+        and changes nothing about the automatic cleanup."""
+        self.hub.root_stages["/data/codexssh_19f9ec4dbc1_094b_stage"] = (771_000, 556)
+        code, stdout, stderr = self.run_install("--remove-root-tool-leftovers")
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.hub.root_stages, {})
+
+    # Sizes/names measured from Hub 1's backup
+    # (~/Repos/harmony/hub1-backup-pre-2.5-smoke/, tar SHA256 in its
+    # SHA256.txt): five resource generations of 492080, 492238, 538314,
+    # 562015 and 538314 bytes, plus the root tool's 577296-byte Dropbear.
+    HUB1_RESOURCE_GENS = [
+        ("20261119_041535", 492080), ("20261119_142004", 492238),
+        ("20261119_172510", 538314), ("20261119_174014", 562015),
+        ("20261121_124211", 538314),
+    ]
+
+    def test_hub1_backup_fixture_unblocks(self):
+        """[PYTHON BEHAVIORAL] a fixture built from Hub 1's backup: flash
+        300 KB short of the need, dead data from every Hub 1 class present.
+        On main this run is BLOCKED_CAPACITY without the flag; automatic
+        cleanup frees the room and the install succeeds."""
+        import random
+        rng = random.Random(15390924)
+        prime_current_hub(self.hub)
+        # Hub 1 runs an older webui, so there is something to install.
+        self.hub.fs[INST.WEBUI_DEST] = {"data": b"hub1 older codex_webui\n", "mode": "755"}
+        for name, size in self.HUB1_RESOURCE_GENS:
+            self.hub.fs[f"/data/codex/resource-backups/{name}/DeviceList.json"] = {
+                "data": rng.randbytes(size), "mode": "644"}
+        self.hub.fs[INST.ROOT_TOOL_DROPBEAR] = {"data": (INST.PAYLOAD / "bin" / "dropbearmulti").read_bytes(), "mode": "755"}
+        # Measure the need from a preflight, then set flash 300 KB short.
+        code, stdout, _ = self.run_install("--preflight-only")
+        self.assertEqual(code, 0, stdout)
+        need = int(kv_value(stdout, "flash_required_bytes"))
+        self.hub.available_bytes = need - 300_000
+        code, stdout, stderr = self.run_install()
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        removed = kv_multi(stdout, "removed_legacy class")
+        self.assertTrue(any(r.startswith("old_backup") for r in removed), removed)
+        self.assertTrue(any(r.startswith("root_tool_dropbear") for r in removed), removed)
+        # Newest three Hub 1 generations kept, oldest two gone.
+        for name, _size in self.HUB1_RESOURCE_GENS[:2]:
+            self.assertNotIn(f"/data/codex/resource-backups/{name}/DeviceList.json", self.hub.fs)
+        for name, _size in self.HUB1_RESOURCE_GENS[2:]:
+            self.assertIn(f"/data/codex/resource-backups/{name}/DeviceList.json", self.hub.fs)
+        self.assertNotIn(INST.ROOT_TOOL_DROPBEAR, self.hub.fs)
+        self.assertIn(INST.DROPBEAR_DEST, self.hub.fs)
+
+
 class PythonInstallerFileStatus(unittest.TestCase):
     """[PYTHON BEHAVIORAL] the BusyBox ls/md5sum probe powers discovery and
     post-install verification; the fake fails any stat/readlink/mktemp/df."""
@@ -2077,6 +2309,227 @@ class PythonInstallerFileStatus(unittest.TestCase):
         self.assertEqual(INST.perm_to_mode("-rwxr-xr-t"), "1755")
         with self.assertRaises(ValueError):
             INST.perm_to_mode("drwxr-xr-x")
+
+
+class PythonInstallerHarmonyNg(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] #303/#299: a hub coming from Harmony-NG. Its USB
+    root tool (also run by its restore_stock.py) links /usr/sbin/dropbearkey
+    to /data/dropbearmulti; the installer refused that symlink and stopped."""
+
+    NG_KEY_LINK = "/usr/sbin/dropbearkey"
+    NG_TARGET = "/data/dropbearmulti"
+
+    def setUp(self):
+        self.hub = FakeHub()
+        self.harness = InstallerHarness(self.hub)
+        self.addCleanup(self.harness.close)
+
+    def give_ng_leftovers(self):
+        """What Harmony-NG's restore_stock.py (without --pure-stock) leaves."""
+        for path in (self.NG_KEY_LINK, "/usr/sbin/scp"):
+            self.hub.symlinks.add(path)
+            self.hub.link_targets[path] = self.NG_TARGET
+        self.hub.ng_extra = [
+            ("ng_file", self.NG_TARGET),
+            ("ng_file", "/etc/nowatchdog"),
+            ("ng_wrapper", "/usr/sbin/dropbear"),
+            ("ng_blank_password", "/etc/passwd"),
+        ]
+
+    def persistent_writes(self):
+        return [e[1] for e in self.hub.events if e[0] == "persistent_write"]
+
+    def test_dropbearkey_link_is_backed_up_then_removed_and_install_finishes(self):
+        """[PYTHON BEHAVIORAL] the blocking link is backed up (ls -l record and
+        a restore script), removed, and the install completes with our wrapper
+        at /usr/sbin/dropbearkey; the harmless leftovers are reported and kept."""
+        self.give_ng_leftovers()
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        backup = INST.HARMONY_NG_BACKUP_PREFIX + "20260101-000000"
+        self.assertIn(f"{self.NG_KEY_LINK} -> {self.NG_TARGET}", self.hub.fs[backup + "/links.txt"]["data"].decode())
+        self.assertIn(f"ln -sf '{self.NG_TARGET}' '{self.NG_KEY_LINK}'", self.hub.fs[backup + "/restore.sh"]["data"].decode())
+        self.assertIn(f"harmony_ng_removed path={self.NG_KEY_LINK} target={self.NG_TARGET} backup={backup}", stdout)
+        self.assertNotIn(self.NG_KEY_LINK, self.hub.symlinks)
+        self.assertEqual(
+            self.hub.fs[self.NG_KEY_LINK]["data"], (INST.PAYLOAD / "scripts" / "dropbearkey").read_bytes()
+        )
+        # Backed up first, removed second, probed third.
+        backup_at = self.hub.first_index(lambda e: e == ("persistent_write", backup + "/restore.sh"))
+        removed_at = self.hub.first_index(lambda e: e == ("rm", self.NG_KEY_LINK))
+        probe_at = self.hub.first_index(lambda e: e[0] == "probe")
+        self.assertLess(backup_at, removed_at)
+        self.assertLess(removed_at, probe_at)
+        # Harmless ones: reported, never touched.
+        self.assertIn("/usr/sbin/scp", self.hub.symlinks)
+        for path in ("/usr/sbin/scp", self.NG_TARGET, "/etc/nowatchdog", "/etc/passwd"):
+            self.assertIn(f"path={path}", stdout)
+        self.assertNotIn(("rm", "/usr/sbin/scp"), self.hub.events)
+        self.assertNotIn(("rm", self.NG_TARGET), self.hub.events)
+
+    def test_preflight_reports_the_link_and_changes_nothing(self):
+        """[PYTHON BEHAVIORAL] --preflight-only names the leftovers, plans the
+        link as removed (ALLOWED), and writes or removes nothing."""
+        self.give_ng_leftovers()
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID, "--preflight-only"))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        self.assertIn(f"harmony_ng kind=link path={self.NG_KEY_LINK} target={self.NG_TARGET}", stdout)
+        self.assertIn("backed up, then removed", stdout)
+        self.assertIn(self.NG_KEY_LINK, self.hub.symlinks)
+        self.assertEqual(self.persistent_writes(), [])
+        self.assertFalse([e for e in self.hub.events if e[0] == "rm"])
+
+    def test_a_hub_without_harmony_ng_shows_nothing(self):
+        """[PYTHON BEHAVIORAL] no leftovers, no Harmony-NG step or backup."""
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertNotIn("Harmony-NG", stdout)
+        self.assertFalse([p for p in self.hub.fs if p.startswith(INST.HARMONY_NG_BACKUP_PREFIX)])
+
+    def assert_stopped_unchanged(self, code, stdout, stderr, *needles):
+        self.assertNotEqual(code, 0, stdout)
+        for needle in needles:
+            self.assertIn(needle, stderr)
+        self.assertIn("nothing was changed", stderr)
+        self.assertEqual(self.persistent_writes(), [])
+        self.assertFalse([e for e in self.hub.events if e[0] in ("rm", "staging_create")])
+
+    def test_harmony_ng_still_installed_stops(self):
+        """[PYTHON BEHAVIORAL] Harmony-NG still running: stop, change nothing."""
+        self.give_ng_leftovers()
+        self.hub.ng_extra.append(("ng_running", "/etc/init.d/rcS.local"))
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assert_stopped_unchanged(code, stdout, stderr, "Harmony-NG is still installed", "revert to stock")
+        self.assertIn(self.NG_KEY_LINK, self.hub.symlinks)
+
+    def test_stock_program_switched_off_stops_with_the_fix(self):
+        """[PYTHON BEHAVIORAL] luaworks without its execute bit: stop and print
+        the exact command that switches the stock programs back on."""
+        self.hub.noexec.add("/opt/luaworks/luaworks")
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assert_stopped_unchanged(code, stdout, stderr, "/opt/luaworks/luaworks", INST.HARMONY_NG_CHMOD_FIX)
+
+    def test_dropbear_link_is_never_removed(self):
+        """[PYTHON BEHAVIORAL] /usr/sbin/dropbear as a link: SSH starts through
+        it, so stop and say what to do instead of removing it."""
+        self.hub.symlinks.add("/usr/sbin/dropbear")
+        self.hub.link_targets["/usr/sbin/dropbear"] = self.NG_TARGET
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assert_stopped_unchanged(code, stdout, stderr, "/usr/sbin/dropbear is a link", "root tool again")
+        self.assertIn("/usr/sbin/dropbear", self.hub.symlinks)
+
+    def test_failed_backup_keeps_the_link_and_says_what_to_remove(self):
+        """[PYTHON BEHAVIORAL] no backup, no removal: the link stays and the
+        message names the command to run."""
+        self.give_ng_leftovers()
+        self.hub.fail_ng_backup = True
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn(f"rm {self.NG_KEY_LINK}", stderr)
+        self.assertIn(self.NG_KEY_LINK, self.hub.symlinks)
+        self.assertNotIn(("rm", self.NG_KEY_LINK), self.hub.events)
+
+
+class PythonInstallerSshKeyOnly(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] #299: --ssh-key-only writes the setting the
+    Dropbear wrapper reads; without the flag an upgrade keeps it as it is."""
+
+    def setUp(self):
+        self.hub = FakeHub()
+        prime_upgrade_hub(self.hub)
+        self.harness = InstallerHarness(self.hub)
+        self.addCleanup(self.harness.close)
+
+    def test_on_and_off_write_the_setting(self):
+        for flag, value, words in (("on", b"1\n", "Key-only SSH: on"), ("off", b"0\n", "Key-only SSH: off")):
+            code, stdout, stderr = self.harness.run(self.harness.base_argv("--ssh-key-only", flag))
+            self.assertEqual(code, 0, stderr or stdout)
+            self.assertEqual(self.hub.fs[INST.SSH_KEY_ONLY_CONF]["data"], value)
+            self.assertIn(words, stdout)
+            if flag == "on":
+                self.assertIn("a lost key leaves only the root tool", stdout)
+
+    def test_upgrade_without_the_flag_keeps_the_setting(self):
+        self.hub.fs[INST.SSH_KEY_ONLY_CONF] = {"data": b"1\n", "mode": "644"}
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.hub.fs[INST.SSH_KEY_ONLY_CONF]["data"], b"1\n")
+        self.assertNotIn(("persistent_write", INST.SSH_KEY_ONLY_CONF),
+                         [e for e in self.hub.events if e[0] == "persistent_write"])
+        self.assertIn(INST.SSH_KEY_ONLY_CONF, INST.UPGRADE_PROTECTED_PATHS)
+        # The wrapper an update installs reads the setting.
+        wrapper = self.hub.fs["/usr/sbin/dropbear"]["data"].decode()
+        self.assertIn(INST.SSH_KEY_ONLY_CONF, wrapper)
+        self.assertIn("set -- -s -g", wrapper)
+
+    def test_default_install_leaves_password_logins_on(self):
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertNotIn(INST.SSH_KEY_ONLY_CONF, self.hub.fs)
+
+
+class HarmonyNgShellCommands(unittest.TestCase):
+    """[SHELL] the scan and the backup+remove command, run by a real sh in a
+    scratch root (hub paths relocated)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="harmony-ng-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for d in ("usr/sbin", "data", "etc/init.d", "opt/luaworks", "data/codex-backups"):
+            (self.tmp / d).mkdir(parents=True, exist_ok=True)
+        (self.tmp / "data/dropbearmulti").write_bytes(b"fake dropbear")
+        os.symlink(str(self.tmp / "data/dropbearmulti"), self.tmp / "usr/sbin/dropbearkey")
+        os.symlink(str(self.tmp / "data/dropbearmulti"), self.tmp / "usr/sbin/scp")
+        # Relocated like the scan's grep pattern.
+        (self.tmp / "usr/sbin/dropbear").write_text(f'#!/bin/sh\nexec {self.tmp}/data/dropbearmulti dropbear -s -g "$@"\n')
+        (self.tmp / "etc/passwd").write_text("root::0:0:root:/home/root:/bin/sh\n")
+        (self.tmp / "etc/init.d/rcS.local").write_text("#!/bin/sh\n")
+        luaworks = self.tmp / "opt/luaworks/luaworks"
+        luaworks.write_text("#!/bin/sh\n")
+        luaworks.chmod(0o644)
+
+    def sh(self, command: str) -> str:
+        script = relocate_hub_script(command, self.tmp)
+        return subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=True).stdout
+
+    def test_scan_finds_the_leftovers(self):
+        out = self.sh(INST.HARMONY_NG_SCAN)
+        self.assertIn(f"ng_link path={self.tmp}/usr/sbin/dropbearkey target={self.tmp}/data/dropbearmulti", out)
+        self.assertIn(f"ng_link path={self.tmp}/usr/sbin/scp", out)
+        self.assertIn(f"ng_file path={self.tmp}/data/dropbearmulti", out)
+        self.assertIn(f"ng_noexec path={self.tmp}/opt/luaworks/luaworks", out)
+        self.assertIn(f"ng_wrapper path={self.tmp}/usr/sbin/dropbear", out)
+        self.assertIn("ng_blank_password", out)
+        self.assertNotIn("ng_running", out)
+
+    def test_backup_then_remove_then_restore(self):
+        link = str(self.tmp / "usr/sbin/dropbearkey")
+        target = str(self.tmp / "data/dropbearmulti")
+        prefix = str(self.tmp / "data/codex-backups/harmony-ng-")
+        with mock.patch.object(INST, "HARMONY_NG_BACKUP_PREFIX", prefix):
+            command = INST.harmony_ng_remove_command({link: target})
+        out = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=True).stdout
+        backup = kv_value(out, "backup")
+        self.assertTrue(backup and backup.startswith(prefix), out)
+        self.assertNotIn("kept=", out)
+        self.assertFalse(os.path.lexists(link))
+        self.assertTrue(os.path.exists(target), "the link's target is never touched")
+        self.assertIn(f"{link} -> {target}", Path(backup, "links.txt").read_text())
+        subprocess.run(["sh", Path(backup, "restore.sh")], check=True)
+        self.assertEqual(os.readlink(link), target)
+
+    def test_unwritable_backup_removes_nothing(self):
+        link = str(self.tmp / "usr/sbin/dropbearkey")
+        blocker = self.tmp / "not-a-dir"
+        blocker.write_text("file")
+        with mock.patch.object(INST, "HARMONY_NG_BACKUP_PREFIX", str(blocker) + "/harmony-ng-"):
+            command = INST.harmony_ng_remove_command({link: "/data/dropbearmulti"})
+        out = subprocess.run(["sh", "-c", command], capture_output=True, text=True).stdout
+        self.assertIsNone(kv_value(out, "backup"))
+        self.assertEqual(kv_value(out, "kept"), link)
+        self.assertTrue(os.path.islink(link))
 
 
 RF_INFO_ONE_SMART = '{"id":1,"data":{"EquadID":"34827","Devices":[{"EquadID":"16414","SkinId":"","DeviceIndex":"1","RFID":"1"}],"DeviceCount":1},"code":200}'
@@ -3993,6 +4446,49 @@ class PowerShellStaticContract(unittest.TestCase):
         assert match, f"missing ${variable} array"
         return re.findall(r'"([^"]+)"', match.group(1))
 
+    def test_ssh_stdin_cannot_gain_a_bom(self):
+        """[PS1 STATIC] every ssh child starts with a BOM-less console input
+        encoding (issue #257).
+
+        On Windows PowerShell 5.1 with a UTF-8 console (chcp 65001), .NET
+        Framework's Process wraps the child's redirected stdin in a
+        StreamWriter over [Console]::InputEncoding and flushes it the moment
+        the child starts, prepending the EF BB BF preamble to whatever the
+        installer streams. The hub then staged 00-codex_dhcpd as
+        BOM + payload, whose MD5 is exactly the "got" digest in #257
+        (103e32167328f7443c390260f05d84b6), so every install aborted at the
+        staged-MD5 check while install_webui.py worked. Both ssh starters
+        must switch to a BOM-less input encoding before Start() and restore
+        the user's encoding afterwards.
+        """
+        self.assertIn("function Set-BomlessStdinEncoding(", self.text)
+        helper = self.text.split("function Set-BomlessStdinEncoding(", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("[Console]::InputEncoding", helper)
+        self.assertIn("GetPreamble().Length", helper)
+        self.assertIn("[Text.UTF8Encoding]::new($false)", helper)
+        for starter, closer in (
+            ("function Invoke-RemoteRc(", "function Invoke-Remote("),
+            ("function Get-RemoteBytes(", "function Get-BytesMd5("),
+        ):
+            body = self.text.split(starter, 1)[1].split(closer, 1)[0]
+            self.assertIn("$restoreInputEncoding = Set-BomlessStdinEncoding", body, starter)
+            self.assertLess(body.index("Set-BomlessStdinEncoding"), body.index(".Start()"), starter)
+            self.assertIn("} finally {", body, starter)
+            self.assertIn("[Console]::InputEncoding = $restoreInputEncoding", body, starter)
+            # The encoding must stay switched until stdin is closed: on
+            # pwsh 7 the writer is created at the first StandardInput touch,
+            # not at Start().
+            self.assertLess(body.index("$proc.StandardInput.Close()"),
+                            body.index("[Console]::InputEncoding = $restoreInputEncoding"), starter)
+
+    def test_ssh_key_hint_matches_python(self):
+        """[PS1 STATIC] Invoke-Remote appends the same key hint as Python's
+        run_remote when ssh answers "Permission denied"."""
+        self.assertEqual(self.ps_scalar("SshKeyHint"), INST.SSH_KEY_HINT)
+        invoke = self.text.split("function Invoke-Remote(", 1)[1].split("function Get-RemoteBytes", 1)[0]
+        self.assertIn('"*Permission denied*"', invoke)
+        self.assertIn("$SshKeyHint", invoke)
+
     def test_dropbear_builds_match_python(self):
         """[PS1 STATIC] $DropbearBuilds lists the same builds as DROPBEAR_BUILDS."""
         match = re.search(r"\$DropbearBuilds = @\{(.*?)\n\}", self.text, re.S)
@@ -4084,6 +4580,9 @@ class PowerShellStaticContract(unittest.TestCase):
         self.assertEqual(self.ps_scalar("VerdictConfigUncertain"),
                          INST.VERDICT_CONFIG_UNCERTAIN)
         self.assertEqual(self.ps_scalar("VerdictValidation"), INST.VERDICT_VALIDATION)
+        self.assertEqual(self.ps_scalar("RepairRemoteMapsFlag"), INST.REPAIR_REMOTE_MAPS_FLAG)
+        wiring = self.text.split("function Invoke-PostWiring()", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn(": > $RepairRemoteMapsFlag;", wiring)
 
     def test_multi_remote_parity(self):
         """[PS1 STATIC] -MultiRemote on|off mirrors --multi-remote: same
@@ -4451,11 +4950,44 @@ class PowerShellStaticContract(unittest.TestCase):
         pattern = re.search(r"\$RootToolStagePattern = '([^']*)'", self.text).group(1)
         self.assertEqual(pattern, INST.ROOT_TOOL_STAGE_RE.pattern)
 
+    def test_harmony_ng_handling_matches_python(self):
+        """[PS1 STATIC] #303: the Harmony-NG scan, lists and fix command match
+        Python byte for byte; the scan runs before staging, the backup+remove
+        only outside -PreflightOnly and before the destination probe, and the
+        remove command backs up before it removes."""
+        self.assertEqual(self.ps_here_string("HarmonyNgScan"), INST.HARMONY_NG_SCAN)
+        self.assertEqual(self.ps_scalar("HarmonyNgChmodFix"), INST.HARMONY_NG_CHMOD_FIX)
+        self.assertEqual(self.ps_scalar("HarmonyNgBackupPrefix"), INST.HARMONY_NG_BACKUP_PREFIX)
+        self.assertEqual(self.ps_array("HarmonyNgRemovableLinks"), sorted(INST.HARMONY_NG_REMOVABLE_LINKS))
+        main = self.main
+        self.assertLess(main.index("Get-HarmonyNgLeftovers"), main.index("New-StagingTree"))
+        self.assertIn("if (-not $PreflightOnly) { Remove-HarmonyNgLinks }", main)
+        self.assertLess(main.index("Remove-HarmonyNgLinks"), main.index("Invoke-DestinationProbe"))
+        func = re.search(r"function Get-HarmonyNgRemoveCommand\(.*?\n}\n", self.text, re.S).group(0)
+        self.assertLess(func.index('> "$B/restore.sh"'), func.index('rm -f "$p"'))
+        self.assertIn("echo \"kept=$p\"", func)
+        probe = re.search(r"function Invoke-DestinationProbe\(\) \{.*?\n}\n", self.text, re.S).group(0)
+        self.assertIn("$script:HarmonyNgRemove.Keys", probe)
+
+    def test_ssh_key_only_matches_python(self):
+        """[PS1 STATIC] #299: -SshKeyOnly writes the same file with the same
+        values, and its change reboots like Python's."""
+        self.assertEqual(self.ps_scalar("SshKeyOnlyConf"), INST.SSH_KEY_ONLY_CONF)
+        self.assertIn('[ValidateSet("on", "off")]\n    [string]$SshKeyOnly,', self.text)
+        self.assertIn('New-Candidate $SshKeyOnlyConf "644" "config" -Text "1`n"', self.text)
+        self.assertIn('New-Candidate $SshKeyOnlyConf "644" "config" -Text "0`n"', self.text)
+        self.assertIn("if (($sshKeyOnlyChanged -or $cloudChanged", self.main)
+
     def test_root_tool_commands_match_python(self):
         """[PS1 STATIC] the leftover scan and the Dropbear removal run the
         same hub commands as Python, byte for byte."""
         self.assertEqual(self.ps_here_string("RootToolScan"), INST.ROOT_TOOL_SCAN)
         self.assertEqual(self.ps_here_string("RootToolDropbearRemove"), INST.ROOT_TOOL_DROPBEAR_REMOVE)
+        self.assertEqual(self.ps_here_string("BinDirScan"), INST.BIN_DIR_SCAN)
+        self.assertEqual(self.ps_here_string("BackupScan"), INST.BACKUP_SCAN)
+        self.assertIn("function Get-LegacyCleanup()", self.text)
+        self.assertIn("function Remove-LegacyData()", self.text)
+        self.assertIn("removed_legacy class=", self.text)
 
     def test_extender_package_parity(self):
         """[PS1 STATIC] /pkg/moosehead is scanned with Python's command, byte
@@ -4495,8 +5027,9 @@ class PowerShellStaticContract(unittest.TestCase):
         self.assertLess(main.index("Set-UpgradeGates"), main.index("Set-DropbearLink"))
         self.assertLess(main.index("Measure-Flash"), main.index("Build-Plans"))
         self.assertLess(main.index("Get-RootToolLeftovers"), main.index("Build-Plans"))
-        self.assertLess(main.index("if ($Verdict -ne $VerdictAllowed)"), main.index("Remove-RootToolLeftovers"))
-        self.assertLess(main.index("Remove-RootToolLeftovers"), main.index("Add-RollbackCopies"))
+        self.assertLess(main.index("Get-LegacyCleanup"), main.index("Remove-LegacyData"))
+        self.assertLess(main.index("Remove-LegacyData"), main.index("Set-Verdict"))
+        self.assertLess(main.index("Remove-LegacyData"), main.index("Add-RollbackCopies"))
         self.assertLess(main.index("Show-FlashAfterInstall"), main.rindex("Remove-StagingTree"))
         self.assertIn('$script:CapacityStage = "phase1"', main)
         write = self.text.split("function Write-NewCopies()", 1)[1].split("function Install-Sequence()", 1)[0]

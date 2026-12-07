@@ -8,7 +8,7 @@
    library or a file is built with textContent, never innerHTML. */
 
 import { getJson, importCatalog, postApiForm } from "../api.js";
-import { catalogRows, describeCatalogRows, isCatalogPackage, missingProtocolsHint, supportedHubProtocolNames } from "../logitech-catalog.js";
+import { catalogRows, describeCatalogRows, hubCatalogSupport, isCatalogPackage, missingProtocolsHint, supportedHubProtocolNames } from "../logitech-catalog.js";
 import * as hub from "../state.js";
 import { clear, el, setText } from "../setup-kit.js";
 import { openSheet, snackbar } from "../ui/shell.js";
@@ -373,9 +373,12 @@ export function openImportSheet({ device }) {
     rows: [],
     skipped: [],
     protocols: null,
+    support: null,
     protocolsUsed: [],
     missingProtocols: [],
     protocolsToAdd: [],
+    updateHubProtocols: [],
+    protocolFetch: null,
     signedIn: false,
     matches: [],
     initialBrand: String(device.manufacturer ?? "").trim(),
@@ -390,7 +393,7 @@ export function openImportSheet({ device }) {
   let desktop = null;
 
   function clearCatalogPackage() {
-    Object.assign(catalogState, { pkg: null, rows: [], skipped: [], protocolsUsed: [], missingProtocols: [], protocolsToAdd: [] });
+    Object.assign(catalogState, { pkg: null, rows: [], skipped: [], protocolsUsed: [], missingProtocols: [], protocolsToAdd: [], updateHubProtocols: [], protocolFetch: null });
     renderCatalogPreview();
   }
 
@@ -400,12 +403,25 @@ export function openImportSheet({ device }) {
     refs.catalogImportBtn.disabled = busy || importing || !catalogState.rows.length;
   }
 
+  // What this hub's import adds by itself (GET /api/version): an app newer
+  // than its hub must not count protocols the hub would refuse (#289).
+  async function loadHubSupport() {
+    if (catalogState.support) return catalogState.support;
+    let version = null;
+    try {
+      version = await getJson("/api/version");
+    } catch (_) { /* a hub before 1.3.0 has no /api/version */ }
+    catalogState.support = hubCatalogSupport(version);
+    return catalogState.support;
+  }
+
   async function loadHubProtocols() {
     if (Array.isArray(catalogState.protocols)) return catalogState.protocols;
     try {
+      const support = await loadHubSupport();
       const res = await fetch("/export/protocols", { cache: "no-store" });
       if (!res.ok) return null;
-      const names = supportedHubProtocolNames(JSON.parse(await res.text()));
+      const names = supportedHubProtocolNames(JSON.parse(await res.text()), support.builtin);
       if (!names) return null;
       catalogState.protocols = names;
       return catalogState.protocols;
@@ -472,7 +488,11 @@ export function openImportSheet({ device }) {
       missingProtocols: catalogState.missingProtocols,
       protocolsToAdd: catalogState.protocolsToAdd,
     });
-    const missingHint = missingProtocolsHint(catalogState.missingProtocols);
+    const missingHint = missingProtocolsHint({
+      missingProtocols: catalogState.missingProtocols,
+      updateHubProtocols: catalogState.updateHubProtocols,
+      protocolFetch: catalogState.protocolFetch,
+    });
     const sample = catalogState.rows.slice(0, 24).map((r) => `${r.name} · ${r.protocol || "raw"}`).join("\n");
     const skippedSample = catalogState.skipped.map((s) => `${s.name} — ${s.reason}`).join("\n");
     refs.catalogPreview.appendChild(el("div", {
@@ -497,12 +517,14 @@ export function openImportSheet({ device }) {
     }
     catalogState.pkg = pkg;
     const protocols = await loadHubProtocols();
-    const converted = catalogRows(pkg, protocols ?? []);
+    const converted = catalogRows(pkg, protocols ?? [], { bundled: catalogState.support?.bundled === true });
     catalogState.rows = converted.rows;
     catalogState.skipped = converted.skipped;
     catalogState.protocolsUsed = converted.protocolsUsed;
     catalogState.missingProtocols = converted.missingProtocols;
     catalogState.protocolsToAdd = converted.protocolsToAdd;
+    catalogState.updateHubProtocols = converted.updateHubProtocols;
+    catalogState.protocolFetch = converted.protocolFetch;
     renderCatalogPreview();
     setMessage(refs.catalogStatus,
       protocols !== null

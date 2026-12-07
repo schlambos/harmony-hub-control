@@ -10,7 +10,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const { DROPBEAR_BUILDS, HUB_FILES, HUB_INSTALLER_HELPERS, changedFiles, defaultSshPath, findHubKey, readHubPayload, readLocalHubZip, unzipCommand, updateHub } = require("../src/hub-update.js");
+const { DROPBEAR_BUILDS, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, changedFiles, defaultSshPath, findHubKey, readHubPayload, readLocalHubZip, unzipCommand, updateHub } = require("../src/hub-update.js");
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const mac = process.platform === "darwin";
 const win = process.platform === "win32";
@@ -56,6 +56,17 @@ test("the installers' helpers are skipped, as in tools/releases/release.py", () 
   assert.deepEqual([...HUB_INSTALLER_HELPERS].sort(), [...block.matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort());
   assert.ok(HUB_INSTALLER_HELPERS.size > 0);
   for (const rel of HUB_INSTALLER_HELPERS) assert.equal(HUB_FILES[rel], undefined, `${rel} is never installed`);
+});
+
+test("the hub zip's patch inputs are accepted, not treated as unknown, matching tools/releases/release.py", () => {
+  const py = fs.readFileSync(path.join(ROOT, "tools/releases/release.py"), "utf8");
+  const block = py.match(/^HUB_PATCH_INPUTS = \{([^}]*)\}/m)[1];
+  // The desktop app must know the same patch inputs release.py ships in the zip,
+  // or unpackHubZip rejects a valid current hub zip with "doesn't know how to
+  // install". (This surfaced once the Windows USB root step started completing.)
+  assert.deepEqual([...HUB_PATCH_INPUTS].sort(), [...block.matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort());
+  assert.ok(HUB_PATCH_INPUTS.size > 0);
+  for (const rel of HUB_PATCH_INPUTS) assert.equal(HUB_FILES[rel], undefined, `${rel} is a build input, never installed`);
 });
 
 test("another build of the same Dropbear counts as current, as in install_webui.py", () => {
@@ -396,6 +407,52 @@ test("refuses to update a hub where /etc/melodious-off is set and cleans up stag
     assert.ok(!ran.includes("apply"), "apply must never run on a turned-off hub");
   } finally {
     server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("hub_update.sh cleanup removes dead legacy data and keeps the protected list", { skip: !mac }, () => {
+  const dir = tmp();
+  try {
+    const fakeRoot = path.join(dir, "hubroot");
+    const stage = path.join(fakeRoot, "stage");
+    const put = (rel, body = "x") => {
+      fs.mkdirSync(path.dirname(path.join(fakeRoot, rel)), { recursive: true });
+      fs.writeFileSync(path.join(fakeRoot, rel), body);
+    };
+    put("data/codex/hub_id", "1234\n");
+    put("proc/meminfo", "MemFree: 16384 kB\n");
+    // Dead data: root-tool stage, old resource generations, incomplete handoff, temps.
+    put("data/codexssh_abc123_stage/chunks/0001", "chunk");
+    for (let i = 1; i <= 5; i++) put(`data/codex/resource-backups/2026010${i}_000000/DeviceList.json`, "{}");
+    put("data/codex-backups/.incomplete-webui-handoff-20260101-000000/part", "p");
+    put("data/codex/bin/codex_webui.codex-new", "partial");
+    put("data/codex/bin/codex_webui.codex-rb", "partial");
+    // Protected: user resources, the running SSH Dropbear, current files.
+    put("data/resources/DeviceList.json", "{}");
+    put("data/codex/bin/dropbearmulti", "installed dropbear");
+    fs.chmodSync(path.join(fakeRoot, "data/codex/bin/dropbearmulti"), 0o755);
+    fs.symlinkSync("dropbearmulti", path.join(fakeRoot, "data/codex/bin/dropbear"));
+    put("usr/sbin/dropbear", "exec /data/codex/bin/dropbear\n");
+    put("data/rootssh/bin/dropbearmulti", "root tool copy");
+    fs.mkdirSync(stage, { recursive: true });
+    fs.writeFileSync(path.join(stage, "plan"), `${"0".repeat(32)} 755 0 payload_bin_codex_webui /data/codex/bin/codex_webui\n`);
+    execFileSync("/bin/sh", [path.join(ROOT, "desktop/src/hub-update/hub_update.sh"), "cleanup", stage], {
+      env: { ...process.env, HUB_UPDATE_ROOT: fakeRoot },
+      encoding: "utf8",
+    });
+    const log = fs.readFileSync(path.join(stage, "log"), "utf8");
+    assert.match(log, /STEP cleanup removed .*codexssh_abc123_stage/);
+    assert.equal(fs.existsSync(path.join(fakeRoot, "data/codexssh_abc123_stage")), false);
+    for (let i = 1; i <= 2; i++) assert.equal(fs.existsSync(path.join(fakeRoot, `data/codex/resource-backups/2026010${i}_000000`)), false);
+    for (let i = 3; i <= 5; i++) assert.equal(fs.existsSync(path.join(fakeRoot, `data/codex/resource-backups/2026010${i}_000000`)), true);
+    assert.equal(fs.existsSync(path.join(fakeRoot, "data/codex-backups/.incomplete-webui-handoff-20260101-000000")), false);
+    assert.equal(fs.existsSync(path.join(fakeRoot, "data/codex/bin/codex_webui.codex-new")), false);
+    assert.equal(fs.existsSync(path.join(fakeRoot, "data/resources/DeviceList.json")), true);
+    assert.equal(fs.existsSync(path.join(fakeRoot, "data/codex/bin/dropbearmulti")), true);
+    // The root tool copy goes only when it has no second name (link count 1).
+    assert.equal(fs.existsSync(path.join(fakeRoot, "data/rootssh/bin/dropbearmulti")), false);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

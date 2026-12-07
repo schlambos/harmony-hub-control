@@ -1,0 +1,25 @@
+# This Dockerfile-specific allowlist overrides the installer's root .dockerignore.
+**
+!web-gateway/
+!web-gateway/melodious_gateway/
+!web-gateway/melodious_gateway/**
+!web-gateway/ui/
+!web-gateway/ui/**
+!web-gateway/requirements.txt
+!web-gateway/LICENSE
+!web-gateway/PROVENANCE.md
+!tools/
+!tools/webui-sim/
+!tools/webui-sim/public/
+!tools/webui-sim/public/**
+!third_party/
+!third_party/material-icons/
+!third_party/material-icons/LICENSE
+!LICENSE
+**/__pycache__
+**/*.py[cod]
+**/.env
+**/.env.*
+**/.claude/**
+**/*.key
+**/*.pem

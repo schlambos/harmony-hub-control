@@ -141,6 +141,10 @@ local function resetHub(state)
     saves = {},
     failSave = nil,
     configNewResult = true,
+    -- hal's rf.info Devices: a paired screen remote (every screen skin
+    -- sends EquadID 16417; 102 is the reporter's in #297). false makes
+    -- rf.info fail.
+    rfDevices = { { EquadID = "16417", DeviceIndex = "1", RFID = "111", SkinId = "102" } },
   }
   for name, value in pairs(state) do
     uuidCounter = uuidCounter + 1
@@ -209,6 +213,14 @@ package.preload["tasks.harmonywebservices.core.statedigest"] = function()
 end
 package.preload["tasks.connectserver.core.utils"] = function()
   return { broadcastEvent = noop }
+end
+package.preload["tasks.hal.core.hbus"] = function()
+  return { instance = function()
+    return { command = function(_, name)
+      if name ~= "rf.info" or hub.rfDevices == false then return { code = 500 } end
+      return { code = 200, data = { EquadID = "13", Devices = hub.rfDevices } }
+    end }
+  end }
 end
 
 -- The plugin reads DeviceList's text and the cloud blocker straight from disk.
@@ -345,9 +357,58 @@ check("refuses while the cloud blocker is off", blocked.ok == false and #hub.sav
 hub.blocker = "1\n"
 
 resetHub(seedState({ ButtonMaps = { touchMaps().ButtonMaps[1] } }))
+hub.rfDevices = { { EquadID = "16414", DeviceIndex = "1", RFID = "222", SkinId = "0" } }
 local noTouch = screen({ deviceId = "100" })
-check("refuses on a hub with no Touch screens",
-  noTouch.ok == false and noTouch.error:find("no Harmony Touch", 1, true) and #hub.saves == 0, noTouch.error)
+check("refuses on a hub with no screen maps and no screen remote paired",
+  noTouch.ok == false and noTouch.error == "no remote with a screen is paired to this hub" and
+    #hub.saves == 0, noTouch.error)
+hub.rfDevices = false
+local noRadio = screen({ deviceId = "100" })
+check("refuses, and says why, when hal can't list the paired remotes",
+  noRadio.ok == false and noRadio.error:find("couldn't check which remotes are paired", 1, true) and
+    #hub.saves == 0, noRadio.error)
+
+-- A paired screen remote with no 16417 map to copy (#297) ---------------------
+-- A hub set up offline: no cloud sync ever wrote a Logitech 16417 map. The
+-- first fixture has none at all; the second is the reporter's hub, where the
+-- wizard gave the remote activity maps with null surface IDs (#219/#226).
+local function nullSurfaceActivityMap()
+  local map = touchMaps().ButtonMaps[3]
+  map["SurfaceId-"], map["ButtonMapSurfaceId-"], map["RemoteId-"] = NULL, NULL, NULL
+  return map
+end
+for _, fixture in ipairs({
+  { label = "no 16417 maps", maps = { touchMaps().ButtonMaps[1] } },
+  { label = "only null-surface 16417 activity maps", maps = { touchMaps().ButtonMaps[1], nullSurfaceActivityMap() } },
+}) do
+  resetHub(seedState({ ButtonMaps = fixture.maps }))
+  local dry = screen({ deviceId = "100", dryRun = true })
+  check("skin 102, " .. fixture.label .. ": a dry run succeeds and writes nothing",
+    dry.ok == true and dry.dryRun == true and dry.changed == true and dry.onScreen == 5 and
+      #hub.saves == 0 and hub.published == 0, encodeJson(dry))
+  local real = screen({ deviceId = "100" })
+  local built = screenOf(100)
+  check("skin 102, " .. fixture.label .. ": a real run saves, reloads and publishes the screen",
+    real.ok == true and real.changed == true and real.reloaded == true and
+      table.concat(hub.saves, ",") == "MapList" and hub.messages[1] == "MapList" and hub.published == 1,
+    encodeJson(real))
+  check("skin 102, " .. fixture.label .. ": the screen is the device's map, with null surface IDs",
+    built and built.__type == "DeviceButtonMap" and built["DeviceId-"] == 100 and
+      built["ButtonMapId-"] > 52944089 and built["SurfaceId-"] == NULL and
+      built["ButtonMapSurfaceId-"] == NULL and built["RemoteId-"] == NULL and
+      #built.Buttons == 9, encodeJson(built))
+  local again = screen({ deviceId = "100" })
+  check("skin 102, " .. fixture.label .. ": rebuilding it unchanged saves nothing",
+    again.ok == true and again.changed == false and #hub.saves == 1, encodeJson(again))
+end
+
+-- A Touch map to copy still wins when a screen remote is paired too.
+resetHub(seedState())
+screen({ deviceId = "100" })
+local copied = screenOf(100)
+check("with a Touch map to copy, the screen still takes its surface and remote",
+  copied and copied["SurfaceId-"] == 14551427 and copied["ButtonMapSurfaceId-"] == 14551427 and
+    copied["RemoteId-"] == 12345678, copied and encodeJson(copied))
 
 -- A dry run plans without writing ---------------------------------------------
 resetHub(seedState())
@@ -535,6 +596,7 @@ check("removing devices removes their screens",
   cleared.error or encodeJson(cleared))
 
 resetHub(seedState({ ButtonMaps = { touchMaps().ButtonMaps[1] } }))
+hub.rfDevices = {}
 local noTouchHa = ha({ lamp() })
 check("a hub without a Touch gets the device and no screen",
   noTouchHa.ok and noTouchHa.screensChanged == false and table.concat(hub.saves, ",") == "ProtocolList,DeviceList" and

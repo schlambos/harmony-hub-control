@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import {
   PAIRING_STEPS,
   RF_SLOTS,
+  SCREEN_PROVISIONING_STEPS,
   activityButtonsSaveOutcome,
   buildActivityButtonsMapList,
   keyComparison,
@@ -73,8 +74,29 @@ describe("parseRfInfo", () => {
   });
 
   it("knows the Smart Control's pairing steps and no unproven ones", () => {
-    assert.deepEqual(Object.keys(PAIRING_STEPS), ["16414"]);
+    assert.deepEqual(Object.keys(PAIRING_STEPS).sort(), ["16414", "16417"]);
     assert.match(PAIRING_STEPS[16414], /Menu and Mute/);
+    assert.match(PAIRING_STEPS[16417], /Menu and Mute/);
+  });
+
+  it("names every screen-remote skin the shared firmware ships", () => {
+    for (const skin of ["99", "100", "102", "105", "108", "111", "112"]) {
+      assert.match(remoteKindName("16417", skin), /Harmony/);
+      assert.notEqual(remoteKindName("16417", skin), "Harmony remote with a screen");
+    }
+    assert.equal(remoteKindName("16417", "99"), "Harmony Touch");
+    assert.equal(remoteKindName("16417", "100"), "Harmony Ultimate");
+    assert.equal(remoteKindName("16417", "102"), "Harmony Ultimate One");
+    assert.equal(remoteKindName("16417", "5"), "Harmony remote with a screen");
+    assert.equal(remoteKindName("16999"), "Unknown remote (EquadID 16999)");
+  });
+
+  it("says what a screen remote needs after pairing: charger, restart, reset", () => {
+    assert.ok(Array.isArray(SCREEN_PROVISIONING_STEPS) && SCREEN_PROVISIONING_STEPS.length >= 3);
+    const all = SCREEN_PROVISIONING_STEPS.join(" ");
+    assert.match(all, /cradle|charger/);
+    assert.match(all, /15 seconds/);
+    assert.match(all, /Off and Menu/);
   });
 
   it("reads codex_hal_ltcp output with noise before the JSON", () => {

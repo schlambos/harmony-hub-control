@@ -272,7 +272,83 @@ check("stored user content: the hub's own file, untouched",
   r.data.resource.id == "stored-user", encode(r))
 stored.ContentUser = nil
 
+-- Service content (CS_<id>), as the Elite asks for it mid-sync (#300): the
+-- remote asks whenever the digest's contentVersion rises, and a 404 aborts
+-- the whole sync (553), so it restarts and loops 25% to 58%. The id is a
+-- plain hex string or a UUID with dashes (HGBaum, #300).
+local serviceUri = "content://1.0/service/507807e8ae6eba98150213d9"
+r = getResource("proxy.resource?get", nil, { uri = serviceUri })
+d = r.data or {}
+res = type(d.resource) == "table" and d.resource or {}
+check("missing service content: answered 200, not 404",
+  r.code == "200" and d.code == "200" and d.uri == serviceUri, encode(r))
+check("missing service content: an empty record for that service",
+  res.id == "507807e8ae6eba98150213d9" and
+  type(res.channels) == "table" and next(res.channels) == nil, encode(res))
+again = getResource("proxy.resource?get", nil, { uri = serviceUri })
+check("missing service content: the same etag and id every sync",
+  d.etag == '"melodious-empty-service-507807e8ae6eba98150213d9"' and
+  again.data.etag == d.etag and again.data.resource.id == res.id, encode(again))
+
+local uuidUri = "content://1.0/service/1a2b3c4d-1111-2222-3333-444455556666"
+r = getResource("proxy.resource?get", nil, { uri = uuidUri })
+check("missing service content: a UUID id with dashes maps whole",
+  r.data.code == "200" and r.data.resource.id ==
+    "1a2b3c4d-1111-2222-3333-444455556666" and
+  r.data.etag == '"melodious-empty-service-1a2b3c4d-1111-2222-3333-444455556666"',
+  encode(r))
+
+r = getResource("proxy.resource?get", nil, { uri = serviceUri, encode = true })
+check("missing service content: encoded when the remote asks for text",
+  type(r.data.resource) == "string" and r.data.resource:find('"channels":[]', 1, true) ~= nil,
+  encode(r))
+
+stored["CS_1a2b3c4d-1111-2222-3333-444455556666"] = {
+  etag = '"etag-svc"', hetag = "11",
+  resource = { id = "stored-svc", channels = { { number = 1 } } },
+}
+r = getResource("proxy.resource?get", nil, { uri = uuidUri })
+check("stored service content: the hub's own file, untouched",
+  r.data.code == "200" and r.data.etag == '"etag-svc"' and r.data.hetag == "11" and
+  r.data.resource.id == "stored-svc", encode(r))
+stored["CS_1a2b3c4d-1111-2222-3333-444455556666"] = nil
+
+-- The whole favourites fetch a contentVersion rise triggers, in the order
+-- the remote asks for it (submitContentUserRequest -> device -> service,
+-- appscommon/harmony.lua): every answer must be 200 or 304 so the sync
+-- completes instead of restarting (#300).
+local contentSyncUris = {
+  "content://1.0/user",
+  "content://1.0/device;svcs.myharmony.com/res/device/65521940-dWzsA7gNRFMFWDn6I2m+GBNWwFUsAqJIowSfNmeh0e0=",
+  "content://1.0/service/507807e8ae6eba98150213d9",
+}
+for _, uri in ipairs(contentSyncUris) do
+  r = getResource("proxy.resource?get", nil, { uri = uri, deviceId = 65521940 })
+  check("contentVersion rise: " .. uri .. " answers 200, never 404",
+    r.data.code == "200", encode(r))
+end
+
+-- InstallerInfo: the remote pulls it every sync and its engine treats a
+-- non-200 as "nothing here" without failing, but a 404 made the guard log
+-- "could not serve" on every pass (#300). Answer with the stock nothing-here
+-- shape (304, no etag) so the sync continues.
 r = getResource("proxy.resource?get", nil, { uri = "harmony://Account/1/InstallerInfo" })
+check("missing installer info: answered 304, not 404",
+  r.code == "200" and r.data.code == "304" and
+  r.data.uri == "harmony://Account/1/InstallerInfo" and r.data.etag == nil,
+  encode(r))
+
+stored.InstallerInfo = {
+  etag = '"etag-inst"', hetag = "13",
+  resource = { installer = "stored" },
+}
+r = getResource("proxy.resource?get", nil, { uri = "harmony://Account/1/InstallerInfo" })
+check("stored installer info: the hub's own file, untouched",
+  r.data.code == "200" and r.data.etag == '"etag-inst"' and r.data.hetag == "13" and
+  r.data.resource.installer == "stored", encode(r))
+stored.InstallerInfo = nil
+
+r = getResource("proxy.resource?get", nil, { uri = "harmony://Account/1/SomethingElse" })
 check("other missing resources: still 404", r.data.code == "404", encode(r))
 
 -- Remote backgrounds: the remote fetches <bucket>/UserImages/<skin>/<name>.png

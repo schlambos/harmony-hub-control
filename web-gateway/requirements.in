@@ -1,0 +1,5 @@
+# Top-level runtime dependencies; requirements.txt pins the whole tree.
+fastapi==0.162.5
+uvicorn==0.54.0
+websockets==16.1.1
+httpx==0.29.0

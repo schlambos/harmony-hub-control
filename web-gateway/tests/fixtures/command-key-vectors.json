@@ -1,0 +1,122 @@
+[
+ {
+  "name": "VOLUME +",
+  "key": "volumeup"
+ },
+ {
+  "name": "CH -",
+  "key": "chdown"
+ },
+ {
+  "name": "Vol+",
+  "key": "volup"
+ },
+ {
+  "name": "vol -",
+  "key": "voldown"
+ },
+ {
+  "name": "ChannelUp",
+  "key": "channelup"
+ },
+ {
+  "name": "Channel Up",
+  "key": "channelup"
+ },
+ {
+  "name": "Power Toggle",
+  "key": "powertoggle"
+ },
+ {
+  "name": "InputHdmi1",
+  "key": "inputhdmi1"
+ },
+ {
+  "name": "HDMI 1",
+  "key": "hdmi1"
+ },
+ {
+  "name": "+",
+  "key": ""
+ },
+ {
+  "name": "-",
+  "key": ""
+ },
+ {
+  "name": "1+",
+  "key": "1"
+ },
+ {
+  "name": "a+ -",
+  "key": "a"
+ },
+ {
+  "name": "x +  ",
+  "key": "xup"
+ },
+ {
+  "name": "X\t-\n",
+  "key": "xdown"
+ },
+ {
+  "name": "Volume++",
+  "key": "volume"
+ },
+ {
+  "name": "Ch --",
+  "key": "ch"
+ },
+ {
+  "name": "Vol + 2",
+  "key": "vol2"
+ },
+ {
+  "name": "PowerOn",
+  "key": "poweron"
+ },
+ {
+  "name": "Number0",
+  "key": "number0"
+ },
+ {
+  "name": "",
+  "key": ""
+ },
+ {
+  "name": "Ünicode +",
+  "key": "nicodeup"
+ },
+ {
+  "name": "UP+",
+  "key": "upup"
+ },
+ {
+  "name": "ok",
+  "key": "ok"
+ },
+ {
+  "name": "Enter",
+  "key": "enter"
+ },
+ {
+  "name": "volume +",
+  "key": "volumeup"
+ },
+ {
+  "name": "page-up",
+  "key": "pageup"
+ },
+ {
+  "name": "A-",
+  "key": "adown"
+ },
+ {
+  "name": "9-",
+  "key": "9"
+ },
+ {
+  "name": "Mute",
+  "key": "mute"
+ }
+]

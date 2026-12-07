@@ -9,7 +9,8 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, saveActivity, saveAndroidTvDevices, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, saveActivity, saveAndroidTvDevices, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
   confirmDialog,
@@ -28,6 +29,10 @@ import {
 import { resolveSkinPowerAction } from "./control-power.js";
 import { openImportSheet } from "./device-import.js";
 import { createDeviceSettings } from "./device-settings.js";
+import { deviceBadge } from "./device-settings-model.js";
+import { PAIRING_BANNER_SLOT, mountPairingBanners } from "./pairing-banner.js";
+import { PAIRING_KINDS, needsPairingList, pairingFiles, pairingIsTheFix, pairingKindOf, pairingStateLabel, pairingStatus } from "./pairing-model.js";
+import { openPairingSheet } from "./pairing-sheet.js";
 import { changeNote, hubChange, openCommandSheet, openDeviceSheet, openLearnSheet, storedCommand } from "./device-sheets.js";
 import { createDeviceSweep } from "./device-sweep.js";
 import { createIrLab, labNote } from "./ir-lab.js";
@@ -38,8 +43,8 @@ import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdO
 import { openWebOsSheet } from "./webos-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
 import { hubBtIdOf, isHubBtEntry } from "./bluetooth-model.js";
-import { LIMITS, deviceUsage, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
-import { describeHaDeviceState, describeTheaterLink, deviceIconName, deviceKeys, isHaCommandRedundant } from "./remote-model.js";
+import { LIMITS, deviceUsage, hasPairedScreenRemote, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
+import { describeHaDeviceState, describeTheaterLink, deviceIconName, deviceKeys, isHaCommandRedundant, isHaDevice } from "./remote-model.js";
 import {
   describe,
   flash,
@@ -89,6 +94,23 @@ export function createDevicesView(section) {
     sheets.clear();
   }
 
+  const banners = mountPairingBanners(root, {
+    deviceIds: () => (page === "device" && deviceId ? [deviceId] : []),
+    nameOf: hub.deviceName,
+    focusAfter: "#deviceStatus",
+    canPair: (id) => Boolean(PAIRING_KINDS[pairingKindOf(hub.deviceById(id)?.entry)]?.canPair),
+    onPair: (id) => {
+      const d = hub.deviceById(id);
+      const opened = d ? openPairingSheet({ device: d }) : null;
+      if (opened) track(opened, "[data-pairing-pair]");
+    },
+  });
+  // The status line follows this tab's failed sends, like the banner does.
+  onPairingProblems(() => {
+    const kind = page === "device" && device ? pairingKindOf(device.entry) : "";
+    if (kind && root.querySelector("[data-pairing-status]")) showPairingStatus(device, kind);
+    if (page === "list" && !section.hidden) showPairingNeeded();
+  });
   const settings = createDeviceSettings({ root, track });
   const sweep = createDeviceSweep({ root });
   const lab = createIrLab({ root });
@@ -121,9 +143,8 @@ export function createDevicesView(section) {
               d.model || d.manufacturer,
               `${d.commands.length} command${d.commands.length === 1 ? "" : "s"}`,
             ].filter(Boolean).join(" · ");
-        const badgeCls = d.isAndroidTv || d.isWebOs ? " badge-network" : d.isSwitch2 ? " badge-bluetooth" : d.isHa ? " badge-ha" : d.isBluetooth ? " badge-bluetooth" : "";
-        const badgeLabel = d.isAndroidTv ? "Network" : d.isWebOs ? "LG webOS" : d.isSwitch2 ? "BLE Wake" : d.isHa ? "Home Assistant" : d.isBluetooth ? "Bluetooth" : "IR";
-        const badge = `<span class="badge${badgeCls}">${badgeLabel}</span>`;
+        const { cls: badgeCls, label: badgeLabel } = deviceBadge(d);
+        const badge = `<span class="badge${badgeCls ? ` ${badgeCls}` : ""}">${badgeLabel}</span>`;
         return listRow({
           title: d.name,
           subtitle,
@@ -152,6 +173,7 @@ export function createDevicesView(section) {
     const add = `<button type="button" class="icon-btn icon-btn-secondary" data-act="add-device" aria-haspopup="dialog" aria-label="Add a device" title="Add a device">${icon("add")}</button>`;
     root.innerHTML = `<div class="page">
         ${screenTitle("Devices", { action: add })}
+        <div id="pairingNeeded"></div>
         <label class="search-field">${icon("search", { size: 22 })}<input type="search" id="deviceSearch" value="${escapeHtml(query)}" placeholder="Search devices or commands" aria-label="Search devices or commands"></label>
         <div id="deviceRows">${rowsMarkup()}</div>
         <div id="strandedTvs"></div>
@@ -167,6 +189,55 @@ export function createDevicesView(section) {
         <p class="list-note">${all.length} of ${LIMITS.devices} devices · ${commands} command${commands === 1 ? "" : "s"} in all</p>
       </div>`;
     showStrandedTvs();
+    showPairingNeeded();
+  }
+
+  /* Devices that need pairing with this hub now: not paired (after a restore
+     or a hub swap, say), or a send was refused for want of pairing. Each has
+     Pair, or says where it pairs. A state the hub's files can't tell, or a
+     Bluetooth device that only didn't connect, isn't listed, so this doesn't
+     nag about a device that's only off. */
+  let pairingNeededRun = 0;
+  async function showPairingNeeded() {
+    const run = ++pairingNeededRun;
+    let list = [];
+    try {
+      list = needsPairingList(await getPairing());
+    } catch (_) {
+      // An older hub: this tab's own failures still count.
+    }
+    const box = root.querySelector("#pairingNeeded");
+    if (run !== pairingNeededRun || !box?.isConnected || page !== "list") return;
+    list = list.filter((p) => hub.deviceById(p.deviceId));
+    for (const p of pairingProblemsFor(hub.devices().map((d) => d.id))) {
+      if (pairingIsTheFix(p.reason) && !list.some((x) => x.deviceId === p.deviceId)) {
+        list.push({ deviceId: p.deviceId, kind: pairingKindOf(hub.deviceById(p.deviceId)?.entry) || p.kind, state: "needs-attention", name: hub.deviceName(p.deviceId) });
+      }
+    }
+    if (!list.length) {
+      box.innerHTML = "";
+      return;
+    }
+    const rows = list.map((p) => {
+      const meta = PAIRING_KINDS[p.kind] ?? { label: "Pairing", canPair: false };
+      const name = hub.deviceName(p.deviceId) || p.name;
+      const action = meta.canPair
+        ? `<button type="button" class="btn btn-text" data-pair-device="${escapeHtml(p.deviceId)}" aria-haspopup="dialog" aria-label="Pair ${escapeHtml(name)}">Pair…</button>`
+        : meta.where
+          ? `<a class="btn btn-text" href="${meta.where}">${escapeHtml(meta.whereLabel)}</a>`
+          : "";
+      return listRow({
+        title: name,
+        subtitle: `${meta.label} · ${pairingStateLabel(p.state)}`,
+        leading: iconTile(p.kind === "bluetooth" || p.kind === "bt-keyboard" ? "bluetooth" : "tv", { size: 40 }),
+        trailing: action,
+      });
+    }).join("");
+    box.innerHTML = `<section class="pairing-needed" aria-label="Devices that need pairing">
+        ${sectionLabel(list.length === 1 ? "1 device needs pairing with this hub" : `${list.length} devices need pairing with this hub`)}
+        <div class="m-list">${rows}</div>
+        <p class="list-note">Until it's paired again, a device ignores the hub's commands that go over the network or Bluetooth.</p>
+      </section>`;
   }
 
   /* Network TVs the hub is still paired with that no device uses, each with
@@ -246,11 +317,11 @@ export function createDevicesView(section) {
   function commandRows() {
     const q = commandQuery.trim().toLowerCase();
     const haInfo = describeHaDeviceState(device, hub.state.haState) ?? describeTheaterLink(device, hub.state.haState);
-    // Network TV, Switch 2 wake and hub Bluetooth keyboard commands are owned
-    // by their writers: no per-command Edit or Delete (those go through the IR
-    // endpoints).
+    // Network TV, Switch 2 wake, hub Bluetooth keyboard and Home Assistant
+    // commands are owned by their writers: no per-command Edit or Delete
+    // (those go through the IR endpoints).
     const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) &&
-      !isHubBtEntry(device.entry);
+      !isHubBtEntry(device.entry) && !isHaDevice(device);
     const list = device.commands
       .map((c, i) => ({ c, i }))
       .filter(({ c }) => !q || c.name.toLowerCase().includes(q));
@@ -262,6 +333,7 @@ export function createDevicesView(section) {
         const redundant = isHaCommandRedundant(c.name, haInfo);
         const tag = redundant
           ? `<span class="cmd-tag">Current</span>`
+          : c.network ? `<span class="cmd-tag">Network</span>`
           : c.learned ? `<span class="cmd-tag">Learned</span>` : "";
         return `<div class="cmd-item${redundant ? " is-redundant" : ""}">
           <button type="button" class="cmd-row" data-cmd-device="${escapeHtml(device.id)}" data-cmd="${i}">
@@ -310,15 +382,19 @@ export function createDevicesView(section) {
     const androidtv = isAndroidTvDevice(device);
     const webos = isWebOsDevice(device);
     const switch2 = isSwitch2Device(device);
+    const ha = isHaDevice(device);
     const s2cfg = switch2 ? switch2ConfigOf(device) : null;
     const webosCfg = webos ? webOsConfigOf(device) : null;
+    const pairKind = pairingKindOf(device.entry);
     const androidTvLine = androidtv
-      ? `<p class="list-note androidtv-status" data-androidtv-status>Network TV · checking the connection…</p>`
+      ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-androidtv-status>Network TV · checking the connection…</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="pair-again" aria-haspopup="dialog">Pair again…</button></div></div>`
       : webos
         ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-webos-status>LG webOS · ${escapeHtml(webOsStatusText(null, webosCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="webos-edit">${webosCfg?.paired ? "Pair / Edit" : "Pair with TV"}</button><button type="button" class="btn btn-text" data-act="webos-refresh">Refresh inputs &amp; apps</button></div></div>`
         : switch2
           ? `<p class="list-note s2-status">Switch 2 wake · ${escapeHtml(controllerTypeLabel(s2cfg?.pid))} · Wake only (2 s BLE beacon). Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
-          : "";
+          : pairKind
+            ? `<div class="webos-status-bar"><p class="list-note pairing-status" data-pairing-status>${escapeHtml(PAIRING_KINDS[pairKind].label)} · checking whether it's paired…</p>${PAIRING_KINDS[pairKind].canPair ? `<div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="pair-again" aria-haspopup="dialog">Pair again…</button></div>` : ""}</div>`
+            : "";
     const cmdTools = androidtv
       ? `<p class="list-note">A network TV's commands come with it; the hub sends them over the network.</p>`
       : isHubBtEntry(device.entry)
@@ -327,7 +403,9 @@ export function createDevicesView(section) {
         ? `<p class="list-note">Commands are sent directly to your LG webOS TV over the LAN (Power On uses Wake-on-LAN when a MAC is configured).</p>`
         : switch2
           ? `<p class="list-note">Tap <strong>Wake</strong> below to send the 2-second Bluetooth wake burst. Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
-          : `<div class="cmd-tools">
+          : ha
+            ? `<p class="list-note">Commands for this device come from Home Assistant. Rename them there.</p>`
+            : `<div class="cmd-tools">
               <button type="button" class="btn btn-outlined" data-act="learn" aria-haspopup="dialog">${icon("settings_remote_outlined", { size: 18 })}Learn a button</button>
               <button type="button" class="btn btn-outlined" data-act="import" aria-haspopup="dialog">${icon("content_paste_outlined", { size: 18 })}Import codes</button>
             </div>`;
@@ -335,6 +413,7 @@ export function createDevicesView(section) {
       ? `<div class="remote">
           <div class="remote-main">
             ${haStrip}
+            ${PAIRING_BANNER_SLOT}
             <p class="remote-status" id="deviceStatus" role="status" aria-live="polite"></p>
             ${androidTvLine}
             ${tabs}
@@ -344,6 +423,7 @@ export function createDevicesView(section) {
         </div>`
       : `<div class="page">
           ${haStrip}
+          ${PAIRING_BANNER_SLOT}
           <p class="remote-status" id="deviceStatus" role="status" aria-live="polite"></p>
           ${androidTvLine}
           ${tabs}
@@ -360,6 +440,7 @@ export function createDevicesView(section) {
     if (androidtv) showAndroidTvStatus(device);
     else if (webos) showWebOsStatus(device);
     else stopAndroidTvStatus();
+    if (pairKind && !androidtv && !webos) showPairingStatus(device, pairKind);
     const side = root.querySelector(".remote-side");
     if (side) wireMoreKeys(side, { source: panelSource, send: sendAction, keyEvents: false });
   }
@@ -401,6 +482,24 @@ export function createDevicesView(section) {
       tvStatusTimer = setTimeout(tick, TV_STATUS_REFRESH_MS);
     };
     tick();
+  }
+
+  /* Whether a Sony TV, a Bluetooth device or a keyboard target is paired with
+     this hub, from the hub's files (GET /api/pairing) and this tab's failed
+     sends. Asked once per render: nothing on it changes by itself. */
+  async function showPairingStatus(d, kind) {
+    const line = root.querySelector("[data-pairing-status]");
+    let file = null;
+    try {
+      file = pairingFiles(await getPairing()).get(d.id) ?? null;
+    } catch (_) {
+      // An older hub: the tab's own failures still say something.
+    }
+    if (!line?.isConnected) return;
+    const status = pairingStatus({ kind, file, problem: pairingProblemsFor([d.id])[0] ?? null });
+    const meta = PAIRING_KINDS[kind];
+    const where = meta.where ? ` <a href="${meta.where}">Pair it on the ${escapeHtml(meta.whereLabel)}</a>.` : "";
+    line.innerHTML = `${escapeHtml(meta.label)} · <strong>${escapeHtml(status.label ?? pairingStateLabel(status.state))}</strong>${status.text ? ` · ${escapeHtml(status.text)}` : ""}${where}`;
   }
 
   function showWebOsStatus(d) {
@@ -470,6 +569,7 @@ export function createDevicesView(section) {
         d.manufacturer,
         d.isBluetooth,
         d.isHa,
+        d.isNetwork,
         d.commands.length,
         (describeHaDeviceState(d, hub.state.haState) ?? describeTheaterLink(d, hub.state.haState))?.summary ?? "",
       ]));
@@ -499,6 +599,7 @@ export function createDevicesView(section) {
     }
     if (page === "device") {
       renderDevice();
+      banners.update();
       return;
     }
     // The sweep and the lab draw themselves once the setup is in.
@@ -689,8 +790,21 @@ export function createDevicesView(section) {
     }
   }
 
+  /* A hub set up offline has no Touch map to copy, but the hub builds the
+     screen from nothing for a paired screen remote (#297). Ask the radio
+     only when the maps can't tell; once one is seen, keep it. */
+  let screenRemotePaired = false;
+  async function checkScreenRemote(d) {
+    if (screenRemotePaired || touchScreenState(hub.state.config, d.id) !== "no-touch") return;
+    try {
+      screenRemotePaired = hasPairedScreenRemote((await getRemotes())?.reply);
+    } catch (_) {
+      // No answer: the menu stays as the maps say.
+    }
+  }
+
   function touchScreenItems(d) {
-    const screen = touchScreenState(hub.state.config, d.id);
+    const screen = touchScreenState(hub.state.config, d.id, { screenRemotePaired });
     if (screen === "none") return [{ id: "screen-make", label: "Make remote screen", icon: "settings_remote_outlined" }];
     if (screen === "made") {
       return [
@@ -701,8 +815,10 @@ export function createDevicesView(section) {
     return [];
   }
 
-  function openDeviceMenu(anchor) {
+  async function openDeviceMenu(anchor) {
     const d = device;
+    await checkScreenRemote(d);
+    if (device !== d || page !== "device" || section.hidden) return;
     openMenu({
       anchor,
       label: `${d.name} options`,
@@ -734,8 +850,11 @@ export function createDevicesView(section) {
     openMenu({
       anchor,
       label: command.name,
+      // A command sent over the network (a Roku's, say) has no IR code to
+      // edit: saving one would turn it into an IR command (#324). Delete it
+      // and learn or import an IR code to replace it on purpose.
       items: [
-        { id: "edit", label: "Edit", icon: "edit_outlined" },
+        ...(command.network ? [] : [{ id: "edit", label: "Edit", icon: "edit_outlined" }]),
         { id: "delete", label: "Delete", icon: "delete_outlined", destructive: true },
       ],
       onSelect: (choice) => {
@@ -767,6 +886,13 @@ export function createDevicesView(section) {
         unpairStrandedTv(unpair.dataset.unpairTv, unpair.dataset.unpairName);
         return;
       }
+      const pairButton = event.target.closest("[data-pair-device]");
+      if (pairButton) {
+        const d = hub.deviceById(pairButton.dataset.pairDevice);
+        const opened = d ? openPairingSheet({ device: d, onDone: () => showPairingNeeded() }) : null;
+        if (opened) track(opened, `[data-pair-device="${pairButton.dataset.pairDevice}"]`);
+        return;
+      }
       const act = event.target.closest("[data-act]")?.dataset.act;
       if (act === "add-device") {
         track(openDeviceSheet({
@@ -788,7 +914,7 @@ export function createDevicesView(section) {
     }
     const menuBtn = event.target.closest("[data-cmd-menu]");
     if (menuBtn) {
-      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isHubBtEntry(device.entry)) return;
+      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
       const c = device.commands[Number(menuBtn.dataset.cmdMenu)];
       if (c) openCommandMenu(menuBtn, c);
       return;
@@ -804,6 +930,16 @@ export function createDevicesView(section) {
     else if (act === "learn") track(openLearnSheet({ device }), "[data-act='learn']");
     else if (act === "import") track(openImportSheet({ device }), "[data-act='import']");
     else if (act === "webos-edit") track(openWebOsSheet({ device }), "[data-act='webos-edit']");
+    else if (act === "pair-again") {
+      const opened = openPairingSheet({
+        device,
+        onDone: () => {
+          const kind = pairingKindOf(device.entry);
+          if (kind && root.querySelector("[data-pairing-status]")) showPairingStatus(device, kind);
+        },
+      });
+      if (opened) track(opened, "[data-act='pair-again']");
+    }
     else if (act === "webos-refresh") refreshWebOsDevice(device);
   });
 

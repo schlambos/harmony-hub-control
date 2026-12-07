@@ -2,6 +2,7 @@ package app.melodious.protocol.rest
 
 import app.melodious.protocol.graph.ActivityGraphBuilder
 import app.melodious.protocol.ir.IrProtocolTools
+import app.melodious.protocol.model.BluetoothSetup
 import app.melodious.protocol.model.BtAdapterStatus
 import app.melodious.protocol.model.BtTextHelperStatus
 import app.melodious.protocol.model.HaState
@@ -11,7 +12,10 @@ import app.melodious.protocol.model.HubEndpoint
 import app.melodious.protocol.model.IrCaptureAnalysis
 import app.melodious.protocol.model.SavedBtDevice
 import app.melodious.protocol.model.SavedBtScript
+import app.melodious.protocol.catalog.BUILTIN_HUB_PROTOCOLS
 import app.melodious.protocol.catalog.CatalogCommandRow
+import app.melodious.protocol.catalog.HubCatalogSupport
+import app.melodious.protocol.catalog.hubCatalogSupport
 import app.melodious.protocol.catalog.hubProtocolNames
 import app.melodious.protocol.catalog.supportedHubProtocolNames
 import app.melodious.protocol.model.SystemStatusSnapshot
@@ -407,24 +411,50 @@ class CodexHubRestClient(
 
     /**
      * `POST /api/bt-call`: Invokes Bluetooth adapter, SSP pairing, connect, or HID report actions.
+     * Field sets match the web view: pairing sends action/name/type; scan action/timeout;
+     * connect/disconnect action/type/bdaddr (+pin); report action/type/code/gapMs (+bdaddr).
      */
     suspend fun btCall(
         endpoint: HubEndpoint,
         action: String,
-        type: String = "btkeyboard",
-        address: String = "",
-        name: String = "Melodious Keyboard",
+        type: String = BluetoothSetup.DEFAULT_PROFILE,
+        bdaddr: String = "",
+        name: String? = null,
         code: String = "",
-        gapMs: Int = 35,
+        pin: String = "",
+        timeoutSeconds: Int? = null,
+        gapMs: Int? = null,
     ): BtAdapterStatus = withContext(Dispatchers.IO) {
-        val fields = linkedMapOf(
-            "action" to action,
-            "type" to type,
-        )
-        if (address.isNotBlank()) fields["address"] = address.trim().uppercase()
-        if (name.isNotBlank()) fields["name"] = name.trim()
-        if (code.isNotBlank()) fields["code"] = code
-        fields["gapMs"] = gapMs.coerceIn(15, 5000).toString()
+        val fields = linkedMapOf("action" to action)
+        when (action) {
+            "pairing_off", "status", "adapter_status", "classic_scan" -> Unit
+            "scan" -> {
+                if (timeoutSeconds != null) {
+                    fields["timeout"] = BluetoothSetup.clampScanTimeout(timeoutSeconds).toString()
+                }
+            }
+            "pairing_on" -> {
+                fields["name"] = name?.trim()?.ifEmpty { BluetoothSetup.DEFAULT_PAIRING_NAME }
+                    ?: BluetoothSetup.DEFAULT_PAIRING_NAME
+                fields["type"] = type
+            }
+            "connect" -> {
+                fields["type"] = type
+                fields["bdaddr"] = BluetoothSetup.normalizeAddress(bdaddr)
+                if (pin.isNotBlank()) fields["pin"] = pin.trim()
+            }
+            "disconnect" -> {
+                fields["type"] = type
+                if (bdaddr.isNotBlank()) fields["bdaddr"] = BluetoothSetup.normalizeAddress(bdaddr)
+            }
+            "report" -> {
+                fields["type"] = type
+                if (code.isNotBlank()) fields["code"] = code
+                fields["gapMs"] = BluetoothSetup.clampGapMs(gapMs ?: 35).toString()
+                if (bdaddr.isNotBlank()) fields["bdaddr"] = BluetoothSetup.normalizeAddress(bdaddr)
+            }
+            else -> fields["type"] = type
+        }
 
         val json = postFormJson(endpoint, "/api/bt-call", fields)
         BtAdapterStatus(
@@ -435,6 +465,92 @@ class CodexHubRestClient(
             error = json["error"]?.jsonPrimitive?.content.orEmpty(),
         )
     }
+
+    /**
+     * `POST /bt/device`: Save a Bluetooth target (same form the web posts).
+     * Returns the hub's message from the HTML reply.
+     */
+    suspend fun saveBtDevice(
+        endpoint: HubEndpoint,
+        name: String,
+        type: String,
+        address: String,
+    ): String = withContext(Dispatchers.IO) {
+        val raw = postFormRaw(
+            endpoint,
+            "/bt/device",
+            BluetoothSetup.saveDeviceFields(name, type, address),
+        )
+        extractMsgDiv(raw).ifBlank { "Saved Bluetooth device." }
+    }
+
+    /** `POST /bt/delete-device`. */
+    suspend fun deleteBtDevice(endpoint: HubEndpoint, deviceId: String): String =
+        withContext(Dispatchers.IO) {
+            val raw = postFormRaw(
+                endpoint,
+                "/bt/delete-device",
+                BluetoothSetup.deleteDeviceFields(deviceId),
+            )
+            extractMsgDiv(raw).ifBlank { "Deleted Bluetooth device." }
+        }
+
+    private fun extractMsgDiv(raw: String): String =
+        Regex("""<div\s+class=['"]msg['"][^>]*>([\s\S]*?)</div>""", RegexOption.IGNORE_CASE)
+            .find(raw)?.groupValues?.get(1)
+            ?.replace(Regex("<[^>]+>"), " ")
+            ?.replace(Regex("""\s+"""), " ")
+            ?.trim()
+            .orEmpty()
+
+    /** `POST /bt/command`: save or replace a saved keyboard script. */
+    suspend fun saveBtCommand(
+        endpoint: HubEndpoint,
+        deviceId: String,
+        name: String,
+        script: String,
+        delayMs: Int,
+        oldName: String = "",
+    ): String = withContext(Dispatchers.IO) {
+        val raw = postFormRaw(
+            endpoint,
+            "/bt/command",
+            BluetoothSetup.saveCommandFields(deviceId, name, script, delayMs, oldName),
+        )
+        extractMsgDiv(raw).ifBlank { "Saved Bluetooth command." }
+    }
+
+    /** `POST /bt/delete-command`. */
+    suspend fun deleteBtCommand(endpoint: HubEndpoint, deviceId: String, command: String): String =
+        withContext(Dispatchers.IO) {
+            val raw = postFormRaw(
+                endpoint,
+                "/bt/delete-command",
+                BluetoothSetup.deleteCommandFields(deviceId, command),
+            )
+            extractMsgDiv(raw).ifBlank { "Deleted Bluetooth command." }
+        }
+
+    /** `POST /api/bt-saved-command`: run one saved script. */
+    suspend fun sendSavedBtCommand(endpoint: HubEndpoint, deviceId: String, command: String): String =
+        withContext(Dispatchers.IO) {
+            val json = postFormJson(
+                endpoint,
+                "/api/bt-saved-command",
+                BluetoothSetup.sendSavedCommandFields(deviceId, command),
+            )
+            json["message"]?.jsonPrimitive?.content.orEmpty().ifBlank { "Sent." }
+        }
+
+    /** `POST /api/bt-harmony-device`: publish or remove a Standard-keyboard target. */
+    suspend fun setBtHarmonyDevice(endpoint: HubEndpoint, deviceId: String, publish: Boolean): JsonObject =
+        withContext(Dispatchers.IO) {
+            postFormJson(
+                endpoint,
+                "/api/bt-harmony-device",
+                BluetoothSetup.harmonyDeviceFields(deviceId, publish),
+            )
+        }
 
     /**
      * `GET /api/bt-text-status`: Checks the `codex_bthid_keyboard` FIFO daemon status.
@@ -495,6 +611,7 @@ class CodexHubRestClient(
                     type = d["type"]?.jsonPrimitive?.content ?: "btkeyboard",
                     bdaddr = d["bdaddr"]?.jsonPrimitive?.content.orEmpty(),
                     scripts = scripts,
+                    harmony = d["harmony"]?.jsonPrimitive?.booleanOrNull == true,
                 )
             }
         }
@@ -565,12 +682,31 @@ class CodexHubRestClient(
         hubProtocolNames(parsed)
     }
 
-    /** `GET /export/protocols` → protocol names the hub has plus its built-in protocols. */
-    suspend fun getSupportedHubProtocolNames(endpoint: HubEndpoint): List<String> = withContext(Dispatchers.IO) {
+    /**
+     * `GET /api/version` → what this hub's catalog import adds by itself. A hub that
+     * can't say (older than 1.3.0, or unreachable here) is assumed to have only the
+     * legacy built-ins, so the preview never promises commands it would refuse (#289).
+     */
+    suspend fun getHubCatalogSupport(endpoint: HubEndpoint): HubCatalogSupport = withContext(Dispatchers.IO) {
+        val version = try {
+            getJson(endpoint, "/api/version")
+        } catch (e: HubApiException) {
+            null
+        } catch (e: IOException) {
+            null
+        }
+        hubCatalogSupport(version)
+    }
+
+    /** `GET /export/protocols` → protocol names the hub has plus [builtin] (see [getHubCatalogSupport]). */
+    suspend fun getSupportedHubProtocolNames(
+        endpoint: HubEndpoint,
+        builtin: List<String> = BUILTIN_HUB_PROTOCOLS,
+    ): List<String> = withContext(Dispatchers.IO) {
         val raw = getRawText(endpoint, "/export/protocols")
         val parsed = runCatching { jsonParser.parseToJsonElement(raw) }
             .getOrElse { throw HubApiException("couldn't be read") }
-        supportedHubProtocolNames(parsed) ?: throw HubApiException("couldn't be read")
+        supportedHubProtocolNames(parsed, builtin) ?: throw HubApiException("couldn't be read")
     }
 
     /** `POST /api/catalog-import` with hub rows (and optional bundled protocols) from a catalog package. */

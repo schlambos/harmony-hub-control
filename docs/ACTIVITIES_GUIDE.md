@@ -10,7 +10,7 @@ Get each device's power, inputs and timing working directly first. An
 activity cannot fix an incorrect code or an input that was never configured.
 
 This guide covers **macOS, Windows, and Linux Desktop apps and browsers**
-(Windows and Linux Desktop app: **Not fully tested, needs confirmation**),
+(Linux Desktop app: **Not fully tested, needs confirmation**),
 plus the **Android app and Android browser**. Screenshots are clean
 simulator examples; they do not certify real equipment or remote hardware.
 
@@ -148,6 +148,8 @@ either side of 0 on the Smart Control and Companion. The wizard never fills
 these two in for you; pick what they send. Remotes with a screen don't have
 them, so they stay off the Touch and Elite.
 
+<p align="center"><img src="screenshots/web/wizard-dash-enter.png" alt="The Numbers group of Check the buttons, with Dash (–) after 9 and Enter (E) after 0" width="260"><br><sub>Dash (–) and Enter (E) in the Numbers group</sub></p>
+
 ![Buttons step showing the automatically suggested command assignments](screenshots/guides/wizard-buttons-1280.png)
 
 **Ordinary press, all platforms:**
@@ -246,7 +248,7 @@ over work made from another app. Avoid simultaneous edits while learning.
 
 These are for remotes with screens: **Touch, Ultimate, Elite and 950**.
 Hardware validation varies by model; see [Touch editor](TOUCH_EDITOR.md)
-and [two-screen remotes](TWO_SCREEN_REMOTES.md). Screenless remotes do not
+and [two remotes with screens](TWO_SCREEN_REMOTES.md). Screenless remotes do not
 gain a touchscreen by adding these buttons.
 
 ### Add useful screen buttons
@@ -400,6 +402,39 @@ Open the activity's editor and go to **Start and end** (`Step 4 of 5`, reached v
 
 ![Advanced device roles showing power on/off order and delays in milliseconds](screenshots/guides/advanced-power-order-1280.png)
 
+### When a start step sometimes does not run
+
+Extra start (/end) steps run in order after the devices are on. On the hub,
+`logread` records each step of an activity start as `codexactivity: activity
+step started: step <n>/<m> ...`, with `sleeping <ms> ms` for a wait step and
+the step's `sent` line afterwards. These lines name silent skips:
+
+- `activity step failed` (with its `err=` and `continuing`): a step returned
+  503/500/507. The remaining steps still run; in stock code the first such
+  failure would have dropped them.
+- `activity step skipped` / `activity delay step zeroed by dummy activity`:
+  the step's device or command was not found, or a configured wait was
+  skipped because the hub booted with a previous activity in error status
+  (all waits fire immediately in that window).
+- `activity step no change: SetValue Power=Off ... (already Off)`: normal.
+  When an activity ends, the hub asks every device for Power=Off a second
+  time after it has already turned it off.
+
+Ending an activity logs `activity stop requested`, one `activity stop step
+sent` per power-off, and `activity stop finished` with the error code. If a
+power-off fails, `activity stop step failed ... continuing` names the device
+and the other devices are still turned off (stock code stopped at the first
+failure and left the old activity showing an error). Every start and stop
+also ends with an `activity start finished` / `activity stop finished` line.
+
+All of these are notice lines: on the hub a warning also writes a crash log,
+which stalls the engine for about half a second each time.
+
+If a Home Assistant command (for example an HK script) did not run, the hub
+queues it over HTTP and the engine logs any webhook failure in its own
+ipmanager lines; there is no retry, so restart Home Assistant before
+retrying a start that was missed there.
+
 ## Time restrictions and paired remotes
 
 ### Prevent accidental late-night starts
@@ -410,6 +445,8 @@ activity **cannot start**, not allowed hours, and they apply to all remotes
 and apps using the hub's time zone. An activity already running is not
 stopped when a restriction begins. For a scheduled shutdown, Android has
 a **Sleep timer**; restrictions are not a substitute for one.
+
+<p align="center"><img src="screenshots/web/time-restrictions.png" alt="Time restrictions sheet for Nintendo Switch with one time: Saturday and Sunday, 06:00 to 09:00" width="260"><br><sub>Activities → ⋮ → Time restrictions</sub></p>
 
 ### Pair and customize remotes
 
@@ -449,11 +486,34 @@ activity's key editor for ordinary keys. Shared edits normally keep maps
 alike; **Only this remote** makes a deliberate override. Existing
 differences are shown so you do not overwrite them accidentally.
 
+A remote with keys that has no button setup for some activities is flagged
+on that page, with an **Add its keys** button. Hub updates and pairing
+normally add these on their own; the button is the manual fallback.
+
+<p align="center"><img src="screenshots/web/remotes-add-keys.png" alt="Settings → Remotes: a Harmony Companion with no keys for five activities, and the Add its keys button" width="260"><br><sub>A newly paired Companion, with Add its keys</sub></p>
+
 - [Multiple remotes of one model](MULTI_REMOTE.md): opt-in; same-model
   remotes share a button setup, not independent maps per physical unit.
 - [Two remotes with screens](TWO_SCREEN_REMOTES.md): a separate opt-in
   feature with prerequisites and hardware coverage described in that guide.
 - [Touch editor](TOUCH_EDITOR.md): map sharing, overrides and local sync.
+
+#### If the remote says "Place remote on cradle" or "account conflict"
+
+A screen remote that was set up on another hub, or that has never
+finished its first sync with this one, can pair over the radio and
+then refuse to go further. Depending on the model it sits on **Place
+remote on cradle**, **Set up remote using Harmony app**, or **An
+account conflict between your Harmony Remote and hub has been
+detected**. All three mean the same thing: the remote is still
+holding the old hub's setup (or none) and won't pull this hub's.
+Re-pairing with Menu + Mute doesn't clear that. Work through the four
+steps above instead — factory-reset the remote, restart it with the
+15-second **Off** hold, then pair — and let it sit near the hub (on
+its cradle is fine) while it pulls the hub's activities and maps on
+its first sync. For a never-activated Harmony Ultimate the cradle is
+required for that first sync, not just convenient
+([SETUP_GUIDE.md](SETUP_GUIDE.md)).
 
 ## Everyday troubleshooting
 

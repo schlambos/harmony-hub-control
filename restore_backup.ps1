@@ -56,6 +56,17 @@ function Get-SshArgs() {
     )
 }
 
+# Same guard as install_webui.ps1 (#257): on a UTF-8 console, .NET
+# Framework's stdin StreamWriter prepends EF BB BF to the child's stdin.
+function Set-BomlessStdinEncoding() {
+    try {
+        $current = [Console]::InputEncoding
+        if ($current.GetPreamble().Length -eq 0) { return $null }
+        [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+        return $current
+    } catch { return $null }
+}
+
 function Invoke-Remote([string]$Command, [int]$TimeoutMs = 90000) {
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = "ssh"
@@ -65,8 +76,15 @@ function Invoke-Remote([string]$Command, [int]$TimeoutMs = 90000) {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.UseShellExecute = $false
-    $p = [System.Diagnostics.Process]::Start($psi)
-    $p.StandardInput.Close()
+    $restoreInputEncoding = Set-BomlessStdinEncoding
+    try {
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $p.StandardInput.Close()
+    } finally {
+        if ($null -ne $restoreInputEncoding) {
+            try { [Console]::InputEncoding = $restoreInputEncoding } catch {}
+        }
+    }
     if (-not $p.WaitForExit($TimeoutMs)) {
         try { $p.Kill() } catch {}
         throw "ssh timed out while running: $Command"
@@ -85,7 +103,10 @@ $KeyPath = Prompt-IfMissing $KeyPath "SSH private key path for root login" -Requ
 $KeyPath = (Resolve-Path -LiteralPath $KeyPath).Path
 
 if (-not $BackupDir) {
-    $BackupDir = (Invoke-Remote "ls -dt /data/codex-backups/webui-handoff-* 2>/dev/null | head -n 1 || true" 30000).Trim()
+    # The hub's BusyBox has no head (#300): sed takes the first line instead.
+    # The pattern is the installer's own handoff folder name, so an
+    # .incomplete-webui-handoff-* folder is never picked.
+    $BackupDir = (Invoke-Remote "ls -dt /data/codex-backups/webui-handoff-[0-9]* 2>/dev/null | sed -n 1p" 30000).Trim()
 }
 if (-not $BackupDir) {
     throw "No /data/codex-backups/webui-handoff-* backup was found. Pass -BackupDir if you know the path."
@@ -93,19 +114,26 @@ if (-not $BackupDir) {
 
 Write-Host "Restoring from $BackupDir" -ForegroundColor Cyan
 
+# Everything below is one PowerShell expandable here-string: a `$ reaches the
+# hub as $, and a bare `$name is expanded here, on this computer, before the
+# script is sent. An unescaped `$B made every backup path start with "/" and
+# report "missing backup" (#300). tools/restore_backup_smoke.py checks both.
+# CODEX_RESTORE_ROOT is empty on a hub; the smoke test points it at a scratch
+# directory.
 $restore = @"
 B=$(Remote-Quote $BackupDir)
+R=`${CODEX_RESTORE_ROOT:-}
 killall codex_webui 2>/dev/null || true
 killall codex_portal 2>/dev/null || true
 killall codex_dhcpd 2>/dev/null || true
 restore_one() {
-  backup="$B/`$1"
-  target="`$2"
+  backup="`$B/`$1"
+  target="`$R`$2"
   if [ -e "`$backup" ]; then
     cp -p "`$backup" "`$target"
-    echo "restored `$target"
+    echo "restored `$2"
   else
-    echo "missing backup for `$target"
+    echo "missing backup for `$2"
   fi
 }
 restore_one _etc_init.d_rcS.local /etc/init.d/rcS.local
@@ -114,8 +142,25 @@ restore_one _usr_sbin_dropbear /usr/sbin/dropbear
 restore_one _usr_sbin_dropbearkey /usr/sbin/dropbearkey
 restore_one _data_codex_hub_id /data/codex/hub_id
 restore_one _data_codexmqtt_config.json /data/codexmqtt/config.json
-chmod 755 /etc/init.d/rcS.local /usr/sbin/dropbear /usr/sbin/dropbearkey 2>/dev/null || true
-chmod 600 /data/codexmqtt/config.json 2>/dev/null || true
+chmod 755 "`$R/etc/init.d/rcS.local" "`$R/usr/sbin/dropbear" "`$R/usr/sbin/dropbearkey" 2>/dev/null || true
+chmod 600 "`$R/data/codexmqtt/config.json" 2>/dev/null || true
+# When both restored files are Logitech's own (neither mentions codex), nothing
+# on the hub will manage the old Touch sync probe line in /etc/hosts, so take
+# it out. A file that is missing counts as not stock. cloud_blocker.conf is
+# left alone: nothing reads it once the stock scripts are back, and the
+# installer keeps an existing value, so a 0 written here would leave a later
+# reinstall without the blocker.
+stock=1
+for f in /etc/init.d/rcS.local /opt/luaworks/tasks/connectserver/netservicestarter.lua; do
+  if [ ! -f "`$R`$f" ] || grep -F codex "`$R`$f" > /dev/null 2>&1; then stock=0; fi
+done
+if [ "`$stock" = 1 ] && grep -F '# codex: Harmony Touch sync probe' "`$R/etc/hosts" > /dev/null 2>&1; then
+  (grep -v -F '# codex: Harmony Touch sync probe' "`$R/etc/hosts" || [ `$? -eq 1 ]) > "`$R/etc/hosts.codex-new" &&
+    chmod 644 "`$R/etc/hosts.codex-new" &&
+    { mv -f "`$R/etc/hosts.codex-new" "`$R/etc/hosts" 2>/dev/null || cat "`$R/etc/hosts.codex-new" > "`$R/etc/hosts"; }
+  rm -f "`$R/etc/hosts.codex-new"
+  echo "removed the Touch sync probe line from /etc/hosts"
+fi
 /bin/busybox sync 2>/dev/null || true
 echo "restore done; reboot the hub for boot-script changes to fully apply"
 "@

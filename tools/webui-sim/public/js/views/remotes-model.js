@@ -53,17 +53,40 @@ const KINDS = {
   34830: { name: "Harmony USB dongle", short: "dongle", role: "other" },
 };
 /* `tested`: the screen-remote editor has been proven on this model. The
-   Elite and the 950 are the Touch with six home control buttons more. */
+   Elite and the 950 are the Touch with six home control buttons more.
+   Skins 100/102/105/108 are the Ultimate family (stock Description.xml of
+   the shared screen-remote firmware lists 99, 100, 102, 105, 108, 111,
+   112); they run the Touch's UI tree, so the editor behaves like a Touch. */
 const SKINS = {
   99: { name: "Harmony Touch", short: "Touch", tested: true },
+  100: { name: "Harmony Ultimate", short: "Ultimate" },
+  102: { name: "Harmony Ultimate One", short: "Ultimate One" },
+  105: { name: "Harmony Ultimate Home", short: "Ultimate Home" },
+  108: { name: "Harmony Ultimate Home (Pro)", short: "Ultimate Home" },
   111: { name: "Harmony Elite", short: "Elite" },
   112: { name: "Harmony 950", short: "950" },
 };
 
-/* How to put a remote in pairing mode, for the kinds proven on hardware. */
+/* How to put a remote in pairing mode, for the kinds proven on hardware.
+   Menu + Mute opens the pairing screen on every remote with a screen too
+   (button combo 384 in the remote's own UI, both the Touch/Ultimate and the
+   Elite/950 families). */
 export const PAIRING_STEPS = {
   16414: "hold Menu and Mute together for about 5 seconds",
+  16417: "hold Menu and Mute together for about 5 seconds",
 };
+
+/* What a remote with a screen needs after it pairs, with no cloud: it shows
+   the myharmony.com screen while it is not provisioned, and it only asks the
+   hub for its setup once it goes onto its charger while paired (about five
+   seconds after power arrives). A remote that keeps the setup of another
+   hub, or of other firmware, must be reset first. */
+export const SCREEN_PROVISIONING_STEPS = [
+  "It shows Set up remote using Harmony app. Without Logitech's cloud that screen is normal after pairing: the remote takes its setup from this hub.",
+  "Put it on its charging cradle or wall charger, close to the hub, and leave it awake. About five seconds after it goes on power it asks the hub for its setup and syncs. Pairing while it is already on the charger is not enough: lift it off, then set it back so it sees power arrive.",
+  "If nothing happens after a few minutes, hold Off for about 15 seconds to restart the remote, then set it back on the charger. Power-cycling the hub first also helps the radio link settle.",
+  "If it still stays on the setup screen, typically a remote set up with another hub or flashed with other firmware and reverted, factory-reset it: hold Off and Menu together for about 20 seconds until the reset screen, restart it with the 15-second Off hold, pair again, then put it on the charger.",
+];
 
 function remoteKind(equadId, skinId = "") {
   const id = String(equadId ?? "");
@@ -365,13 +388,25 @@ function harmonyDate() {
 }
 
 /* Surface identities for a new map of this remote, borrowed from one of its
-   maps that has them, else from any activity map: the hub never reads them,
-   and Logitech gave a Companion's maps the Smart Control's. */
+   maps that has them (activity map first, then root, then any map of that
+   remote). A screen remote (16417) never borrows Smart Control/Companion
+   surface ids (stays null when no 16417 map has them); no-screen remotes fall
+   back to any activity/root map, as Logitech gave a Companion the Smart Control's. */
 function remoteSurface(config, remote) {
+  const prefix = String(remote ?? "");
   const has = (m) => m && (m["SurfaceId-"] ?? m["ButtonMapSurfaceId-"]) != null;
-  const source = maps(config).find((m) => has(m) && String(m?.ButtonMapIdentifier ?? "").startsWith(String(remote)))
-    ?? maps(config).find((m) => has(m) && m?.__type === "ActivityButtonMap")
-    ?? {};
+  const id = (m) => String(m?.ButtonMapIdentifier ?? "");
+  const all = maps(config);
+  const own = all.find((m) => has(m) && String(m?.__type ?? "").includes("ActivityButtonMap") && id(m).startsWith(`${prefix}Activity`))
+    ?? all.find((m) => has(m) && id(m) === `${prefix}Root`)
+    ?? all.find((m) => has(m) && id(m).startsWith(prefix));
+  const source = own
+    ?? (prefix === TOUCH_EQUAD
+      ? {}
+      : all.find((m) => has(m) && String(m?.__type ?? "").includes("ActivityButtonMap"))
+        ?? all.find((m) => has(m) && id(m).endsWith("Root"))
+        ?? all.find((m) => has(m))
+        ?? {});
   return {
     "ButtonMapSurfaceId-": source["ButtonMapSurfaceId-"] ?? null,
     "RemoteId-": source["RemoteId-"] ?? null,
@@ -467,14 +502,14 @@ export function activityButtonsSaveOutcome(config, baseRows, sentRows, remote = 
   return "changed";
 }
 
-/* -- Keys for a remote paired after its activities ----------------------------
-   Pairing writes nothing to MapList, and Logitech's setup made activity maps
-   only for the remotes the account had. So a remote without a screen paired
-   here has no <EquadID>Activity<id> map for the activities that already
-   exist: its activity button starts one from <EquadID>Root, then the engine
-   drops every press, Off included, while that activity runs (issue #86).
-   These give it a map for every activity, with the keys another remote
-   already has there, which is what saving each activity again used to do. */
+/* -- Keys for a remote missing its activity maps ------------------------------
+   Pairing writes nothing to MapList, Logitech's setup made activity maps
+   only for the remotes the account had, and older Melodious builds omitted
+   16417Activity<id> on screen-remote-only hubs (issues #86, #250). When
+   <EquadID>Activity<id> is absent, the engine silently drops presses while
+   that activity runs. These give any paired remote with keys (with or
+   without a screen) a map for every activity it lacks, with the command
+   keys another remote already has there. */
 
 const COMMAND_ACTION = "ButtonCommandAction";
 
@@ -482,15 +517,15 @@ function isCommandAction(action) {
   return Boolean(action) && String(action.__type ?? "").includes(COMMAND_ACTION) && Boolean(action.CommandName);
 }
 
-function pairedNoScreenRemotes(remotes) {
+function pairedKeyRemotes(remotes) {
   const paired = new Set((remotes ?? []).map((r) => String(r?.equadId ?? r)));
-  return NO_SCREEN_REMOTES.filter((r) => paired.has(r));
+  return KEY_REMOTES.filter((r) => paired.has(r));
 }
 
 /**
- * The activities a paired remote without a screen has no keys for:
- * [{ remote, activityId, name }], by remote then activity order. `remotes`
- * is the paired remotes (parseRfInfo's) or their EquadIDs.
+ * The activities a paired remote with keys (screen or no-screen) has no map
+ * for: [{ remote, activityId, name }], by remote then activity order.
+ * `remotes` is the paired remotes (parseRfInfo's) or their EquadIDs.
  */
 export function missingRemoteActivityMaps(config, remotes) {
   const have = new Set(maps(config).map((m) => String(m?.ButtonMapIdentifier ?? "")));
@@ -498,7 +533,7 @@ export function missingRemoteActivityMaps(config, remotes) {
     .slice()
     .sort((a, b) => (a.ActivityOrder ?? 0) - (b.ActivityOrder ?? 0));
   const missing = [];
-  for (const remote of pairedNoScreenRemotes(remotes)) {
+  for (const remote of pairedKeyRemotes(remotes)) {
     for (const activity of activities) {
       const activityId = String(activity["Id-"]);
       if (have.has(`${remote}Activity${activityId}`)) continue;
@@ -515,10 +550,11 @@ export function missingRemoteActivityMaps(config, remotes) {
 /* The keys a new map of `remote` starts with in an activity: those another
    remote has there, a remote without a screen first, then one with a screen
    (no number keys). hal names every no-screen remote's keys from one table,
-   so those are taken under the names they have, also ones this editor
-   doesn't list (Logitech's UpArrow, say); a screen remote's are respelled.
-   Only keys that send a command: a sequence or a home control belongs to
-   the map it was made in. */
+   so no-screen -> no-screen keeps the names they have, also ones this editor
+   doesn't list (Logitech's UpArrow, say); any conversion involving a screen
+   remote respells and filters through keyOn (Dvr <-> DVR, no hard number keys
+   on 16417). Only keys that send a command: a sequence or a home control
+   belongs to the map it was made in. */
 function borrowedKeys(config, remote, activityId, alloc) {
   const others = [...NO_SCREEN_REMOTES, ...KEY_REMOTES.filter((r) => !NO_SCREEN_REMOTES.includes(r))]
     .filter((r) => r !== remote);
@@ -526,9 +562,10 @@ function borrowedKeys(config, remote, activityId, alloc) {
     const source = maps(config).find((m) => m?.ButtonMapIdentifier === `${other}Activity${activityId}`);
     const buttons = [];
     const seen = new Set();
+    const bothNoScreen = NO_SCREEN_REMOTES.includes(remote) && NO_SCREEN_REMOTES.includes(other);
     for (const button of source?.Buttons ?? []) {
       if (button?.__type !== "HardRemoteButton" || !isCommandAction(button[PRESS])) continue;
-      const key = NO_SCREEN_REMOTES.includes(other) ? String(button.ButtonKey ?? "") : keyOn(remote, button.ButtonKey);
+      const key = bothNoScreen ? String(button.ButtonKey ?? "") : keyOn(remote, button.ButtonKey);
       if (!key || seen.has(key)) continue;
       seen.add(key);
       const kept = (action) => (isCommandAction(action) ? cloneJsonResource(action) : null);
@@ -537,7 +574,7 @@ function borrowedKeys(config, remote, activityId, alloc) {
         __type: "HardRemoteButton",
         [PRESS]: cloneJsonResource(button[PRESS]),
         ButtonDoublePressAction: kept(button.ButtonDoublePressAction),
-        FunctionGroupType: /^Number\d$/.test(key) ? 2 : 0,
+        FunctionGroupType: remote !== TOUCH_EQUAD && /^Number\d$/.test(key) ? 2 : 0,
         ButtonState: 1,
         ButtonKey: key,
         [LONG_PRESS]: kept(button[LONG_PRESS]),
@@ -549,12 +586,12 @@ function borrowedKeys(config, remote, activityId, alloc) {
 }
 
 /**
- * MapList with an activity map for every paired remote without a screen
- * that lacks one (missingRemoteActivityMaps). A new map takes the keys
- * another remote has in that activity; with none to take it is empty, which
- * still lets the engine answer Off and the activity buttons from the root
- * map. Existing maps are never touched. Returns { mapList, created } where
- * `created` lists the new maps' identifiers.
+ * MapList with an activity map for every paired remote with keys (screen or
+ * no-screen) that lacks one (missingRemoteActivityMaps). A new map takes the
+ * keys another remote has in that activity; with none to take it is empty,
+ * which still lets the engine answer Off and the activity buttons from the
+ * root map. Existing maps are never touched. Returns { mapList, created }
+ * where `created` lists the new maps' identifiers.
  */
 export function buildRemoteActivityMapsMapList(config, remotes) {
   const mapList = cloneJsonResource(config?.mapList ?? { ButtonMaps: [] });

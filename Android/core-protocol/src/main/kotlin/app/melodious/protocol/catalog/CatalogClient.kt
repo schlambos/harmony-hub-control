@@ -17,6 +17,16 @@ const val GLOBAL_DEVICES_OPERATION = "DeviceManager/GetGlobalDevices"
 const val GLOBAL_LANGUAGE_COMMANDS_OPERATION = "DeviceManager/GetGlobalLanguageCommands"
 const val COMMANDS_OPERATION = "DeviceManager/GetCommands"
 const val PROTOCOL_LIST_OPERATION = "UserAccountDirector/ProtocolList"
+// How stock Harmony got a new device's IR protocols (harmony_catalog.py has
+// the evidence): save the device to the account, read the account's
+// ProtocolList, then remove the device again.
+const val DEVICE_LIST_OPERATION = "UserAccountDirector/SimpleRestGetDeviceList"
+const val SAVE_DEVICE_OPERATION = "UserAccountDirector/SimpleRestSaveDeviceAndFeatures"
+const val DELETE_DEVICES_OPERATION = "DeletionManager/DeleteDevices"
+// Logitech's app only adds devices for the account of the hub it is set up with,
+// and sends a household with no active remote to "remote not found";
+// GetMyHousehold lists each account's Remotes (harmony_catalog.py).
+const val HOUSEHOLD_OPERATION = "AccountManager/GetMyHousehold"
 private val ACCOUNT_ID_RE = Regex("^[A-Za-z0-9._-]+$")
 
 val DEVICE_TYPE_LABELS: Map<Long, String> = mapOf(
@@ -113,16 +123,29 @@ fun parseOperations(payload: JsonElement?): Map<String, CatalogOperation> {
     return operations
 }
 
+/** The account calls the protocol fetch needs; [GlobalCatalogClient] in production, a fake in tests. */
+interface CatalogAccountApi {
+    suspend fun operations(): Map<String, CatalogOperation>
+    suspend fun protocolList(): List<JsonObject>
+    suspend fun accountDevices(): List<JsonObject>
+    /** The signed-in household (`AccountManager/GetMyHousehold`). */
+    suspend fun household(): JsonElement?
+    /** The signed-in account's id, to find it in [household]. */
+    val accountId: String
+    suspend fun saveDevice(device: JsonObject): JsonElement?
+    suspend fun deleteDevices(ids: List<Long>): JsonElement
+}
+
 class GlobalCatalogClient(
     private val http: CatalogHttp,
     private val session: CatalogSession,
     cachedOperations: Map<String, CatalogOperation>? = null,
-) {
+) : CatalogAccountApi {
     private var operationsCache: Map<String, CatalogOperation>? = cachedOperations
 
     val bearer: String get() = session.tokens.accessToken
 
-    suspend fun operations(): Map<String, CatalogOperation> {
+    override suspend fun operations(): Map<String, CatalogOperation> {
         operationsCache?.let { return it }
         val body = buildJsonObject { put("clientTypeId", DISCOVERY_CLIENT_TYPE) }
         val (status, payload) = http.postJson(
@@ -209,23 +232,30 @@ class GlobalCatalogClient(
         )
     }
 
-    suspend fun protocolList(): List<JsonObject> {
-        val table = operations()
-        val operation = table[PROTOCOL_LIST_OPERATION] ?: return emptyList()
+    override val accountId: String get() = session.accountId
+
+    private fun accountId(): String {
         val accountId = session.accountId.trim()
         if (accountId.isEmpty() || !ACCOUNT_ID_RE.matches(accountId)) {
             throw CatalogError("the Harmony session carries an invalid AccountId")
         }
+        return accountId
+    }
+
+    /** One account-scoped call: GET without a body, POST with one. */
+    private suspend fun accountCall(identifier: String, body: JsonElement? = null): JsonElement? {
+        val operation = operations()[identifier]
+            ?: throw CatalogError("Logitech's service list has no $identifier for this sign-in")
         val endpoint = loadBalancerAddress(
             operation.endpoint(json2 = true)
-                .replace(Regex("\\{accountId\\}|%7BaccountId%7D", RegexOption.IGNORE_CASE), accountId)
+                .replace(Regex("\\{accountId\\}|%7BaccountId%7D", RegexOption.IGNORE_CASE), accountId())
         )
-        val (status, payload) = http.get(
-            endpoint,
-            bearer = bearer,
-            extraHeaders = mapOf("x-logitech-api-version" to "1"),
-            authenticated = true,
-        )
+        val headers = mapOf("x-logitech-api-version" to "1")
+        val (status, payload) = if (body == null) {
+            http.get(endpoint, bearer = bearer, extraHeaders = headers, authenticated = true)
+        } else {
+            http.postJson(endpoint, body, bearer = bearer, extraHeaders = headers)
+        }
         val message = (payload as? JsonObject)?.let { it["Message"] as? JsonPrimitive }
             ?.takeIf { it.isString }?.content
         if (status == 400 && message != null && message.contains("Access is denied")) {
@@ -234,9 +264,57 @@ class GlobalCatalogClient(
                 accessDenied = true,
             )
         }
-        if (status != 200) throw CatalogError("$PROTOCOL_LIST_OPERATION failed with HTTP $status")
-        return extractProtocolList(payload)
+        if (status != 200) {
+            throw CatalogError("$identifier failed with HTTP $status" + (message?.let { ": $it" } ?: ""))
+        }
+        return payload
     }
+
+    override suspend fun protocolList(): List<JsonObject> {
+        if (PROTOCOL_LIST_OPERATION !in operations()) return emptyList()
+        return extractProtocolList(accountCall(PROTOCOL_LIST_OPERATION))
+    }
+
+    /** The devices on the account (stock `getDeviceList`). */
+    override suspend fun accountDevices(): List<JsonObject> =
+        extractAccountDevices(accountCall(DEVICE_LIST_OPERATION))
+
+    /** Add one device to the account, as stock `device.add` does. */
+    override suspend fun saveDevice(device: JsonObject): JsonElement? =
+        accountCall(SAVE_DEVICE_OPERATION, buildJsonObject {
+            put("deviceList", buildJsonArray {
+                add(buildJsonObject {
+                    put("Device", device)
+                    put("DeviceFeatures", JsonNull)
+                })
+            })
+            put("accountId", JsonPrimitive(accountId()))
+        })
+
+    /** The signed-in household (stock `getMyHousehold`: a POST with no body). */
+    override suspend fun household(): JsonElement? =
+        postOperation(HOUSEHOLD_OPERATION, JsonNull, json2 = true)
+
+    /** Remove devices from the account, as stock `device.delete` does. */
+    override suspend fun deleteDevices(ids: List<Long>): JsonElement =
+        postOperation(DELETE_DEVICES_OPERATION, buildJsonObject {
+            put("accountId", buildJsonObject { put("Value", JsonPrimitive(accountId())) })
+            put("deviceIds", buildJsonArray { ids.forEach { id -> add(buildJsonObject { put("Value", JsonPrimitive(id)) }) } })
+        })
+}
+
+fun extractAccountDevices(payload: JsonElement?): List<JsonObject> {
+    var body = payload as? JsonObject
+    for (key in listOf("SimpleRestGetDeviceListResult", "SimpleRestSaveDeviceAndFeaturesResult", "Data")) {
+        val inner = body?.get(key)
+        if (inner is JsonObject) {
+            body = inner
+            break
+        }
+    }
+    val entries = body?.get("DevicesWithFeatures") as? JsonArray
+        ?: throw CatalogError("Logitech's device list answer carried no DevicesWithFeatures")
+    return entries.mapNotNull { (it as? JsonObject)?.get("Device") as? JsonObject }
 }
 
 fun extractProtocolList(payload: JsonElement?): List<JsonObject> {

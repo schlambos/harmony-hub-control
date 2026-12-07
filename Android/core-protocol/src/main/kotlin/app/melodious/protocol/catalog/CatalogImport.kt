@@ -22,7 +22,23 @@ data class CatalogRowsResult(
     val protocolsUsed: List<String>,
     val missingProtocols: List<String>,
     val protocolsToAdd: List<JsonObject> = emptyList(),
+    /** Missing protocols a newer hub could add (built in, or from the package). */
+    val updateHubProtocols: List<String> = emptyList(),
+    val protocolFetch: CatalogProtocolFetch? = null,
 )
+
+/** The exporter's note on fetching protocol records from Logitech (`resources.protocol_fetch`). */
+data class CatalogProtocolFetch(
+    val status: String,
+    val detail: String,
+    /** `account_add`: briefly adding the device to the Logitech account, when tried. */
+    val accountAdd: CatalogAccountAddNote? = null,
+)
+
+data class CatalogAccountAddNote(val status: String, val detail: String)
+
+/** What a hub's `/api/catalog-import` adds by itself. */
+data class HubCatalogSupport(val builtin: List<String>, val bundled: Boolean)
 
 /**
  * Protocols the hub knows natively (BUILTIN_PROTOCOLS /
@@ -38,6 +54,39 @@ val BUILTIN_HUB_PROTOCOLS: List<String> = listOf(
     "MemorexO1 32 Bit",
     "Samsung 16 and 20 Bit",
 )
+
+/** What a hub older than 2.5.0 adds by itself, and it takes no bundled protocols. */
+val LEGACY_BUILTIN_HUB_PROTOCOLS: List<String> = listOf("Toshiba 32 Bit", "MemorexO1 32 Bit")
+
+private val RELEASE_RE = Regex("^(\\d+)\\.(\\d+)\\.(\\d+)")
+
+private fun releaseAtLeast(version: String?, want: List<Int>): Boolean {
+    val m = RELEASE_RE.find(version ?: return false) ?: return false
+    val v = m.groupValues.drop(1).map { it.toIntOrNull() ?: return false }
+    for (i in 0 until 3) if (v[i] != want[i]) return v[i] > want[i]
+    return true
+}
+
+/**
+ * What this hub's catalog import adds by itself, from its parsed `GET /api/version`
+ * reply (null when the hub has no such route or can't be asked). The hub's own
+ * `catalogProtocols` wins; a 2.5.0 hub predates that field but has the six built-ins;
+ * anything older has two and no bundling, so an app newer than its hub never promises
+ * commands the hub will refuse (#289). Mirrors hubCatalogSupport in logitech-catalog.js.
+ */
+fun hubCatalogSupport(versionJson: JsonObject?): HubCatalogSupport {
+    val declared = versionJson?.get("catalogProtocols") as? JsonObject
+    val builtin = declared?.get("builtin") as? JsonArray
+    if (builtin != null) {
+        return HubCatalogSupport(
+            builtin = builtin.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content?.takeIf { n -> n.isNotEmpty() } },
+            bundled = (declared["bundled"] as? JsonPrimitive)?.takeIf { !it.isString }?.content == "true",
+        )
+    }
+    val version = (versionJson?.get("version") as? JsonPrimitive)?.takeIf { it.isString }?.content
+    if (releaseAtLeast(version, listOf(2, 5, 0))) return HubCatalogSupport(BUILTIN_HUB_PROTOCOLS, true)
+    return HubCatalogSupport(LEGACY_BUILTIN_HUB_PROTOCOLS, false)
+}
 
 private val INVALID_PROTOCOL_NAME_RE = Regex("[:\\\\\"\\u0000-\\u001f\\u007f]")
 
@@ -124,7 +173,7 @@ fun packageProtocols(pkg: JsonElement?): List<JsonObject> {
     return valid
 }
 
-fun catalogRows(pkg: JsonElement?, hubProtocolNames: List<String>): CatalogRowsResult {
+fun catalogRows(pkg: JsonElement?, hubProtocolNames: List<String>, bundled: Boolean = true): CatalogRowsResult {
     val resources = (pkg as? JsonObject)?.get("resources") as? JsonObject
     val commands = (resources?.get("global_language_commands") as? JsonArray) ?: JsonArray(emptyList())
     val have = hubProtocolNames.toSet()
@@ -137,6 +186,7 @@ fun catalogRows(pkg: JsonElement?, hubProtocolNames: List<String>): CatalogRowsR
     val skipped = mutableListOf<CatalogSkipped>()
     val used = sortedSetOf<String>()
     val missing = sortedSetOf<String>()
+    val updateHub = sortedSetOf<String>()
     val toAddByName = LinkedHashMap<String, JsonObject>()
     for (commandEl in commands) {
         val command = commandEl as? JsonObject
@@ -154,13 +204,15 @@ fun catalogRows(pkg: JsonElement?, hubProtocolNames: List<String>): CatalogRowsR
                 continue
             }
             if (protocol !in have) {
-                val bundled = bundledByName[protocol]
-                if (bundled == null) {
+                val carried = bundledByName[protocol]
+                if (carried == null || !bundled) {
                     missing.add(protocol)
+                    // A newer hub could add it (built in, or from the package): say so.
+                    if (carried != null || protocol in BUILTIN_HUB_PROTOCOLS) updateHub.add(protocol)
                     skipped.add(CatalogSkipped(name, "protocol “${protocol}” is not on this hub"))
                     continue
                 }
-                toAddByName[protocol] = bundled
+                toAddByName[protocol] = carried
             }
             used.add(protocol)
             rows.add(CatalogCommandRow(name, keycode, "", protocol))
@@ -178,7 +230,51 @@ fun catalogRows(pkg: JsonElement?, hubProtocolNames: List<String>): CatalogRowsR
         protocolsUsed = used.sorted(),
         missingProtocols = missing.sorted(),
         protocolsToAdd = toAddByName.values.toList(),
+        updateHubProtocols = updateHub.toList(),
+        protocolFetch = packageProtocolFetch(pkg),
     )
+}
+
+/** The exporter's note on fetching protocol records from Logitech, or null (older packages). */
+fun packageProtocolFetch(pkg: JsonElement?): CatalogProtocolFetch? {
+    val resources = (pkg as? JsonObject)?.get("resources") as? JsonObject ?: return null
+    val note = resources["protocol_fetch"] as? JsonObject ?: return null
+    val status = (note["status"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+    val detail = (note["detail"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: ""
+    val add = note["account_add"] as? JsonObject
+    val addStatus = (add?.get("status") as? JsonPrimitive)?.takeIf { it.isString }?.content
+    val accountAdd = addStatus?.let {
+        CatalogAccountAddNote(it, (add["detail"] as? JsonPrimitive)?.takeIf { p -> p.isString }?.content ?: "")
+    }
+    return CatalogProtocolFetch(status, detail, accountAdd)
+}
+
+/**
+ * Why Logitech sent no definition, from the exporter's note: a package made before
+ * Melodious fetched protocols with the device, Logitech listing nothing even with the
+ * device added to the account, or a failed fetch. Mirrors logitech-catalog.js.
+ */
+private fun missingProtocolReason(fetch: CatalogProtocolFetch?, names: List<String>): String {
+    val these = if (names.size > 1) "them" else "it"
+    if (fetch == null || fetch.status == "not-needed" || (fetch.status == "ok" && fetch.accountAdd == null)) {
+        return " This package was downloaded before Melodious fetched IR protocols along with the device. " +
+            "Download the device from the Logitech catalog again and " +
+            (if (names.size > 1) "the protocols come" else "the protocol comes") + " with it."
+    }
+    if (fetch.accountAdd?.status == "ok") {
+        return " Logitech didn't provide $these for this device, even with the device added to your Logitech account."
+    }
+    if (fetch.accountAdd?.status == "declined") {
+        return " ${if (names.size > 1) "They aren't" else "It isn't"} on your Logitech account. Download the device again and " +
+            "allow Melodious to briefly add it to your Logitech account; " +
+            (if (names.size > 1) "the protocols come" else "the protocol comes") + " with it."
+    }
+    if (fetch.accountAdd?.status == "no-hub") {
+        return " Your Logitech account has no Harmony hub or remote registered, and Logitech only adds devices to an " +
+            "account that has one, so it can't provide $these. Nothing was added to your account."
+    }
+    val detail = fetch.accountAdd?.detail?.takeIf { it.isNotEmpty() } ?: fetch.detail
+    return " Logitech didn't provide $these${if (detail.isNotEmpty()) " ($detail)" else ""}."
 }
 
 fun hubProtocolNames(protocolList: JsonElement?): List<String> {
@@ -193,27 +289,48 @@ fun hubProtocolNames(protocolList: JsonElement?): List<String> {
 /**
  * Protocol names the hub can accept for catalog KeyCodes, given a parsed
  * `/export/protocols` ProtocolList export: every name already in ProtocolList
- * plus the hub's built-in protocols. Returns null if [protocolList] is not a
- * valid ProtocolList object.
+ * plus the hub's built-in protocols ([builtin], from [hubCatalogSupport]).
+ * Returns null if [protocolList] is not a valid ProtocolList object.
  */
-fun supportedHubProtocolNames(protocolList: JsonElement?): List<String>? {
+fun supportedHubProtocolNames(protocolList: JsonElement?, builtin: List<String> = BUILTIN_HUB_PROTOCOLS): List<String>? {
     val obj = protocolList as? JsonObject ?: return null
     if (obj["Protocols"] !is JsonArray) return null
     val merged = hubProtocolNames(obj).toMutableList()
     val seen = merged.toMutableSet()
-    for (name in BUILTIN_HUB_PROTOCOLS) {
+    for (name in builtin) {
         if (seen.add(name)) merged.add(name)
     }
     return merged
 }
 
-/** Human explanation and workaround when a catalog package needs missing IR protocols. */
-fun missingProtocolsHint(missingProtocols: List<String>): String {
-    val list = missingProtocols.filter { it.isNotEmpty() }
+/** Human explanation when a catalog package needs missing IR protocols: which ones, and why. */
+fun missingProtocolsHint(missingProtocols: List<String>): String =
+    missingProtocolsHint(CatalogRowsResult(emptyList(), emptyList(), emptyList(), missingProtocols))
+
+/**
+ * The same, also saying when updating the hub would fix it and why Logitech sent no
+ * definition. Mirrors missingProtocolsHint in logitech-catalog.js.
+ */
+fun missingProtocolsHint(result: CatalogRowsResult): String {
+    val list = result.missingProtocols.filter { it.isNotEmpty() }
     if (list.isEmpty()) return ""
-    return "This hub does not have the IR timing definition for ${list.joinToString(", ")}, " +
-        "so it cannot play those KeyCodes. Learn the buttons from your original remote, " +
-        "or import the device from IRDB or a Flipper .ir file in Find codes."
+    val updatable = result.updateHubProtocols.toSet()
+    val update = list.filter { it in updatable }
+    val absent = list.filter { it !in updatable }
+    val parts = mutableListOf<String>()
+    if (update.isNotEmpty()) {
+        parts.add(
+            "This hub's Melodious software is too old to add ${update.joinToString(", ")}. " +
+                "Update the hub's software, then open this package again."
+        )
+    }
+    if (absent.isNotEmpty()) {
+        parts.add(
+            "This hub doesn't have the IR protocol ${absent.joinToString(", ")}, so it can't send those commands." +
+                missingProtocolReason(result.protocolFetch, absent)
+        )
+    }
+    return parts.joinToString(" ")
 }
 
 fun describeCatalogRows(result: CatalogRowsResult): String {
