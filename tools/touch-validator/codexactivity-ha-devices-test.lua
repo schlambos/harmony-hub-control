@@ -290,7 +290,9 @@ local function check(name, ok, detail)
   end
 end
 
-local WEBHOOK = "http://ha.example:8123/api/webhook/melodious-test"
+local WEBHOOK_ORIGIN = "http://ha.example:8123"
+local WEBHOOK_ID = "melodious-test"
+local WEBHOOK = WEBHOOK_ORIGIN .. "/api/webhook/" .. WEBHOOK_ID
 
 local function seedState()
   return {
@@ -800,9 +802,10 @@ check("issue #162: once MapList reference is cleared, Salon and protocol are rem
     #cleanupSalon.retained == 0 and haEntry() == nil and haProtocol() == nil,
   encodeJson(cleanupSalon))
 
--- #36: the commit answers with the webhook target it stored, and a failed
--- or discarded Home Assistant call lands in the hub log with the reason.
+-- #36: the commit answers with the full webhook URL. Hub logs show only
+-- its origin, including when a failed or discarded call is reported.
 resetHub(seedState())
+capturedLogs = {}
 local echoCommit = commit({ webhook = WEBHOOK, devices = { lamp() } })
 check("#36: commit answers with the stored webhook target",
   echoCommit.ok == true and echoCommit.webhook == WEBHOOK,
@@ -813,8 +816,8 @@ local function logContains(needle)
   end
   return false
 end
-check("#36: commit logs the webhook target",
-  logContains("Home Assistant webhook target is " .. WEBHOOK))
+check("#36: commit logs the webhook origin",
+  logContains("Home Assistant webhook target is " .. WEBHOOK_ORIGIN .. " ("))
 
 local haFamily = findUpvalue(plugin.discover, "HA_FAMILY")
 check("#36: call logging installs on the stock ipmanager",
@@ -825,11 +828,12 @@ local haParams = {
   device = { label = "Sony-FS-JanWZ", id = 39000001 },
   protocol = { name = "Melodious Home Assistant", controlSection = { Url = WEBHOOK } },
 }
-ipBehavior.send = { false, 593, "Failed to send Command / Code for IP device" }
-local sendOk, sendCode = ipManager.sendDeviceCommand(haParams, false)
-check("#36: a failed Home Assistant call is logged with target and reason",
-  sendOk == false and sendCode == 593 and
-    logContains("Home Assistant call failed: Sony-FS-JanWZ command PowerOn to " .. WEBHOOK .. ": 593"),
+local sendError = "Failed to send Command / Code for IP device: " .. WEBHOOK
+ipBehavior.send = { false, 593, sendError }
+local sendOk, sendCode, sendMessage = ipManager.sendDeviceCommand(haParams, false)
+check("#36: a failed Home Assistant call logs the origin and status code",
+  sendOk == false and sendCode == 593 and sendMessage == sendError and
+    logContains("Home Assistant call failed: Sony-FS-JanWZ command PowerOn to " .. WEBHOOK_ORIGIN .. ": 593"),
   table.concat(capturedLogs, "\n"))
 local logCount = #capturedLogs
 ipManager.sendDeviceCommand({
@@ -840,10 +844,13 @@ check("#36: other IP families are not logged as Home Assistant calls",
   #capturedLogs == logCount, table.concat(capturedLogs, "\n"))
 ipBehavior.process = { false, 595, "IP command discarded" }
 local processOk, processCode = ipManager.ipProcessCommand(haParams)
-check("#36: a discarded Home Assistant call is logged as never sent",
+check("#36: a discarded Home Assistant call logs the origin and why it was never sent",
   processOk == false and processCode == 595 and
-    logContains("Home Assistant call discarded: Sony-FS-JanWZ command PowerOn"),
+    logContains("Home Assistant call discarded: Sony-FS-JanWZ command PowerOn to " ..
+      WEBHOOK_ORIGIN .. ": queued too long on the hub, never sent"),
   table.concat(capturedLogs, "\n"))
+check("#36: captured logs contain neither the webhook path nor the ID",
+  not logContains("/api/webhook/") and not logContains(WEBHOOK_ID))
 
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

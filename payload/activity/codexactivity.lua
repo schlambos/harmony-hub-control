@@ -2484,21 +2484,30 @@ function HA_FAMILY.callLog.isHaCall(params)
   return type(params) == "table" and type(params.protocol) == "table" and
     params.protocol.name == HA_PROTOCOL_NAME
 end
+function HA_FAMILY.callLog.origin(url)
+  -- Only the origin is safe to log: the webhook path contains a secret.
+  local scheme, host = string.match(type(url) == "string" and url or "", "^(https?://)([^/?#]+)")
+  if host and (string.match(host, "^[%w%.%-]+$") or string.match(host, "^[%w%.%-]+:%d+$")) then
+    return scheme .. host
+  end
+  return "unknown target"
+end
 function HA_FAMILY.callLog.describe(params)
   local device = type(params.device) == "table" and params.device or {}
   local name = device.label or device.id or "unknown device"
   local section = type(params.protocol) == "table" and params.protocol.controlSection
-  local url = type(section) == "table" and section.Url or ""
-  return tostring(name), tostring(params.name or ""), tostring(url)
+  local url = type(section) == "table" and section.Url
+  return tostring(name), tostring(params.name or ""), HA_FAMILY.callLog.origin(url)
 end
 function HA_FAMILY.callLog.wrapSend(original)
   return function(params, fallback)
     local ok, code, msg = original(params, fallback)
     if ok ~= true and HA_FAMILY.callLog.isHaCall(params) then
-      local device, command, url = HA_FAMILY.callLog.describe(params)
+      local device, command, origin = HA_FAMILY.callLog.describe(params)
+      -- Free-form error text can echo the request URL.
+      local status = tonumber(code) or "unknown status"
       log.notice("codexactivity: Home Assistant call failed: " .. device ..
-        " command " .. command .. " to " .. url .. ": " ..
-        tostring(code) .. " " .. tostring(msg))
+        " command " .. command .. " to " .. origin .. ": " .. status)
     end
     return ok, code, msg
   end
@@ -2507,9 +2516,9 @@ function HA_FAMILY.callLog.wrapProcess(original)
   return function(params)
     local ok, code, msg = original(params)
     if ok ~= true and code == 595 and HA_FAMILY.callLog.isHaCall(params) then
-      local device, command, url = HA_FAMILY.callLog.describe(params)
+      local device, command, origin = HA_FAMILY.callLog.describe(params)
       log.notice("codexactivity: Home Assistant call discarded: " .. device ..
-        " command " .. command .. " to " .. url ..
+        " command " .. command .. " to " .. origin ..
         ": queued too long on the hub, never sent")
     end
     return ok, code, msg
@@ -3497,7 +3506,7 @@ local function commitHaDevices(request, family)
   end
   if family == HA_FAMILY and #set.devices > 0 then
     log.notice("codexactivity: Home Assistant webhook target is " ..
-      tostring(set.webhook) .. " (hub commands for Home Assistant devices post there)")
+      HA_FAMILY.callLog.origin(set.webhook) .. " (hub commands for Home Assistant devices post there)")
   end
   if resources.isAnySyncInProgress() then
     return {
@@ -6069,7 +6078,8 @@ local function start()
   installHomeControlHooks()
   local haLogOk, haLogInstalled = pcall(HA_FAMILY.callLog.install)
   if not haLogOk then
-    log.error("codexactivity: Home Assistant call logging failed:", tostring(haLogInstalled))
+    -- Warnings and errors write crash logs on the hub.
+    log.notice("codexactivity: Home Assistant call logging failed:", tostring(haLogInstalled))
   elseif haLogInstalled then
     log.notice("codexactivity: Home Assistant call logging installed")
   end
