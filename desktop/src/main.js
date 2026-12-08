@@ -21,7 +21,7 @@ const {
   normalizeHost,
   normalizePort,
 } = require("./settings");
-const { discoverHubs, probeHub } = require("./discovery");
+const { discoverHubs, fetchHubId, probeHub } = require("./discovery");
 const { createSchemeHandler } = require("./scheme");
 const {
   attachSessionSecurity,
@@ -122,6 +122,7 @@ let settingsStore = null;
 let catalogService = null;
 let pageMode = "connect";
 let lastUnreachableError = null;
+let hubReachability = {};
 let updateChecker = null;
 let updateStore = null;
 let installingUpdate = false;
@@ -567,15 +568,20 @@ function registerIpcHandlers() {
   ipcMain.handle("desktop:get-state", async (event) => {
     checkSender(event);
     const hub = settingsStore.getHub();
-    const hubAuth = settingsStore.getHubAuth();
+    const activeHub = settingsStore.getActiveHub();
+    const hubAuth = activeHub ? settingsStore.getHubAuth(activeHub) : null;
     const settings = settingsStore.getSettings();
     const catSvc = getActiveCatalogService();
     const catStatus = catSvc ? await catSvc.status() : { signedIn: false };
     return {
       mode: pageMode,
       platform: process.platform,
+      e2e: process.env.MELODIOUS_E2E === "1",
       wizardDevAvailable: getWizardDevAvailable(),
       hub,
+      hubs: settingsStore.listHubs(),
+      activeHubId: settingsStore.getActiveHubId(),
+      activeHub,
       hasHubAuth: Boolean(hubAuth?.header),
       hubUsername: hubAuth?.username || "",
       logitechSignedIn: Boolean(catStatus?.signedIn),
@@ -583,18 +589,124 @@ function registerIpcHandlers() {
       clientId: settings.clientId,
       defaultClientId: DEFAULT_CLIENT_ID,
       unreachableError: lastUnreachableError,
+      hubReachability,
     };
+  });
+
+  ipcMain.handle("desktop:list-hubs", async (event) => {
+    checkSender(event);
+    return {
+      hubs: settingsStore.listHubs(),
+      activeHubId: settingsStore.getActiveHubId(),
+      reachability: hubReachability,
+    };
+  });
+
+  ipcMain.handle("desktop:suggest-hub-name", async (event) => {
+    checkSender(event);
+    return { name: settingsStore.suggestHubName() };
+  });
+
+  ipcMain.handle("desktop:switch-hub", async (event, args = {}) => {
+    checkSender(event);
+    const id = String(args.id ?? "");
+    let hub;
+    try {
+      hub = settingsStore.setActiveHub(id);
+    } catch (err) {
+      return { ok: false, error: err?.message || "That hub is no longer remembered." };
+    }
+    lastUnreachableError = null;
+    pageMode = "shell";
+    return { ok: true, hub };
+  });
+
+  ipcMain.handle("desktop:rename-hub", async (event, args = {}) => {
+    checkSender(event);
+    try {
+      const hub = settingsStore.renameHub(String(args.id ?? ""), String(args.name ?? ""));
+      return { ok: true, hub };
+    } catch (err) {
+      return { ok: false, error: err?.message || "Could not rename that hub." };
+    }
+  });
+
+  ipcMain.handle("desktop:remove-hub", async (event, args = {}) => {
+    checkSender(event);
+    try {
+      const result = settingsStore.removeHub(String(args.id ?? ""));
+      if (result.active === null) pageMode = "connect";
+      return { ok: true, ...result };
+    } catch (err) {
+      return { ok: false, error: err?.message || "Could not remove that hub." };
+    }
+  });
+
+  ipcMain.handle("desktop:confirm-hub-switch", async (event, args = {}) => {
+    checkSender(event);
+    if (!args.dirty) return { ok: true };
+    const active = settingsStore.getActiveHub();
+    const name = active?.name || "this hub";
+    const { response } = await showMessage({
+      type: "question",
+      message: `You have unsaved changes on ${name}. Discard them and switch?`,
+      buttons: ["Discard and switch", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+    });
+    return { ok: response === 0 };
   });
 
   ipcMain.handle("desktop:discover-hubs", async (event) => {
     checkSender(event);
     if (process.env.MELODIOUS_E2E === "1") return [];
-    return discoverHubs({
+    const found = await discoverHubs({
       // Discovery probes are anonymous. A saved credential is only offered
-      // by a deliberate connect to that same hub, never to every device that
-      // answers SSDP on the network.
+      // to the remembered hub at that same address, never to every device
+      // that answers SSDP on the network.
       authHeaderFor: (candidate) => settingsStore.getHubAuthHeader(candidate),
     });
+    // Remembered hubs on other subnets or custom ports never appear via
+    // SSDP, so probe them at their own addresses (with only their own
+    // credential) to learn online/offline for the switcher.
+    const remembered = settingsStore.listHubs();
+    const onlineAddrs = new Set(found.map((f) => `${f.host}:${f.port || f.webUiPort || 8080}`));
+    await Promise.all(
+      remembered
+        .filter((h) => !onlineAddrs.has(`${h.host}:${h.port}`))
+        .map(async (h) => {
+          const probed = await probeHub({
+            host: h.host,
+            port: h.port,
+            authHeader: settingsStore.getHubAuthHeader(h),
+          });
+          if (probed) onlineAddrs.add(`${h.host}:${h.port}`);
+        })
+    );
+    // A known hub that moved address (DHCP) answers at a new host:port.
+    // Match it by hubId and update the remembered address, never duplicate.
+    const knownAddrs = new Set(remembered.map((h) => `${h.host}:${h.port}`));
+    await Promise.all(
+      found
+        .filter((f) => !knownAddrs.has(`${f.host}:${f.port || f.webUiPort || 8080}`))
+        .map(async (f) => {
+          const port = f.port || f.webUiPort || 8080;
+          const hubId = await fetchHubId({ host: f.host });
+          if (!hubId) return;
+          const known = settingsStore.listHubs().find((h) => h.hubId === hubId);
+          if (known && (known.host !== f.host || known.port !== port)) {
+            settingsStore.setHub({ host: f.host, port, hubId, id: known.id, activate: false });
+            onlineAddrs.add(`${f.host}:${port}`);
+          }
+        })
+    );
+    // Last-known reachability for the shell switcher and the Your hubs list.
+    const next = {};
+    for (const h of settingsStore.listHubs()) {
+      next[h.id] = { online: onlineAddrs.has(`${h.host}:${h.port}`), at: Date.now() };
+    }
+    hubReachability = next;
+    return found;
   });
 
   ipcMain.handle("desktop:connect-hub", async (event, args = {}) => {
@@ -621,6 +733,18 @@ function registerIpcHandlers() {
 
     const username = String(args.username ?? "").trim();
     const password = String(args.password ?? "");
+    const name = String(args.name ?? "").trim();
+    const hubId = String(args.hubId ?? "").trim();
+    const id = String(args.id ?? "").trim();
+
+    const remembered = settingsStore.listHubs();
+    let existing = null;
+    if (id) existing = remembered.find((h) => h.id === id) || null;
+    if (!existing && hubId) existing = remembered.find((h) => h.hubId === hubId) || null;
+    if (!existing) {
+      existing = remembered.find((h) => h.host === host && h.port === port) || null;
+    }
+
     let authHeader = null;
     if (username || password) {
       try {
@@ -633,7 +757,15 @@ function registerIpcHandlers() {
         };
       }
     } else {
-      authHeader = settingsStore.getHubAuthHeader({ host, port });
+      const authTarget = existing
+        ? { host, port, hubId: existing.hubId || hubId }
+        : { host, port, hubId };
+      authHeader = settingsStore.getHubAuthHeader(authTarget);
+      if (!authHeader && hubId && !existing) {
+        // A known hub may have moved address via DHCP; find its credential by hubId.
+        const byHubId = settingsStore.listHubs().find((h) => h.hubId === hubId);
+        if (byHubId) authHeader = settingsStore.getHubAuthHeader(byHubId);
+      }
     }
 
     const probed = await probeHub({ host, port, authHeader });
@@ -657,16 +789,45 @@ function registerIpcHandlers() {
       };
     }
 
-    settingsStore.setHub({ host, port });
+    // The hub may know its own stable id (hubId). Prefer an explicitly
+    // supplied one, else look it up so DHCP moves don't create duplicates.
+    let resolvedHubId = hubId;
+    if (!resolvedHubId) {
+      resolvedHubId = await fetchHubId({ host, hbusPort: Number(args.hbusPort) || 8088 });
+    }
+    const hadAnyHub = remembered.length > 0;
+    let result;
+    try {
+      result = settingsStore.setHub({
+        host,
+        port,
+        hubId: resolvedHubId,
+        id: existing?.id || "",
+        name,
+        activate: true,
+      });
+    } catch (err) {
+      return { ok: false, authRequired: false, error: err?.message || "Could not remember this hub." };
+    }
     if (username && password) {
-      settingsStore.setHubAuth({ username, password, host, port });
+      settingsStore.setHubAuth({
+        username,
+        password,
+        host,
+        port,
+        hubId: resolvedHubId,
+        id: result.hub.id,
+      });
     }
     lastUnreachableError = null;
     pageMode = "shell";
     return {
       ok: true,
       connected: true,
-      hub: { host, port },
+      hub: result.hub,
+      added: result.added,
+      suggestedName: result.suggestedName || null,
+      shouldNameHub: hadAnyHub && result.added && !name,
       firmware: probed.firmware,
     };
   });
@@ -677,6 +838,10 @@ function registerIpcHandlers() {
       const res = settingsStore.setHubAuth({
         username: args.username,
         password: args.password,
+        id: args.id,
+        host: args.host,
+        port: args.port,
+        hubId: args.hubId,
       });
       return { ok: true, stored: res.stored };
     } catch (err) {
@@ -684,18 +849,29 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle("desktop:clear-hub-auth", (event) => {
+  ipcMain.handle("desktop:clear-hub-auth", (event, args = {}) => {
     checkSender(event);
-    settingsStore.clearHubAuth();
+    settingsStore.clearHubAuth(
+      args && (args.id || args.host)
+        ? { id: args.id, host: args.host, port: args.port, hubId: args.hubId }
+        : null
+    );
     return { ok: true };
   });
 
-  ipcMain.handle("desktop:forget-hub", (event) => {
+  ipcMain.handle("desktop:forget-hub", (event, args = {}) => {
     checkSender(event);
-    settingsStore.clearHub();
+    const id = String(args.id ?? "");
+    if (id) {
+      const result = settingsStore.removeHub(id);
+      if (result.active === null) pageMode = "connect";
+      lastUnreachableError = null;
+      return { ok: true, ...result };
+    }
+    const result = settingsStore.clearHub();
     lastUnreachableError = null;
-    pageMode = "connect";
-    return { ok: true };
+    pageMode = result && result.active ? "shell" : "connect";
+    return { ok: true, ...result };
   });
 
   ipcMain.handle("desktop:save-client-id", async (event, args = {}) => {
@@ -946,6 +1122,13 @@ app.whenReady().then(() => {
     },
     onHubUnreachable: (info) => {
       lastUnreachableError = "Can't reach the hub";
+      const activeId = settingsStore.getActiveHubId();
+      if (activeId) {
+        hubReachability = {
+          ...hubReachability,
+          [activeId]: { online: false, at: Date.now() },
+        };
+      }
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send("desktop:hub-unreachable", info);
       }
