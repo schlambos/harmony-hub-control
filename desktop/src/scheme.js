@@ -489,12 +489,13 @@ function createSchemeHandler({
       }
     }
 
+    const hub = typeof getHub === "function" ? getHub() : null;
     return forwardToHub({
       request,
       targetPath: rawTarget,
-      hub: typeof getHub === "function" ? getHub() : null,
+      hub,
       savedAuthHeader:
-        typeof getSavedAuthHeader === "function" ? getSavedAuthHeader() : null,
+        typeof getSavedAuthHeader === "function" ? getSavedAuthHeader(hub) : null,
       connectTimeoutMs,
       totalTimeoutMs,
       requestImpl,

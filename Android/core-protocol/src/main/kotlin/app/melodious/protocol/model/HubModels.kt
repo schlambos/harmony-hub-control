@@ -29,6 +29,37 @@ data class HubEndpoint(
 }
 
 /**
+ * True when [other] is the same physical hub: its hubId when both sides know one, otherwise the
+ * exact host:port. A hub that changed address via DHCP still matches by hubId.
+ */
+fun HubEndpoint.isSameHubAs(other: HubEndpoint): Boolean {
+    if (hubId.isNotBlank() && other.hubId.isNotBlank()) return hubId == other.hubId
+    return host == other.host && webUiPort == other.webUiPort
+}
+
+/**
+ * Apply the saved settings belonging to this exact hub, and nothing else.
+ *
+ * Credentials are never taken from a different saved hub, even when only one hub is saved or the
+ * caller passes a candidate built from discovery. Returns a copy whose [basicAuthHeader] is either
+ * this hub's own saved credential or null.
+ */
+fun HubEndpoint.withSavedHubSettings(saved: HubEndpoint?): HubEndpoint {
+    if (saved == null || !isSameHubAs(saved)) return copy(basicAuthHeader = null)
+    return copy(
+        // Same address keeps the saved port (SSDP answers on 8080 while the
+        // user may have connected to another port). A hub seen at a new
+        // address keeps the address it answered on.
+        webUiPort = if (host == saved.host) saved.webUiPort else webUiPort,
+        hubId = saved.hubId.ifBlank { hubId },
+        basicAuthHeader = saved.basicAuthHeader,
+    )
+}
+
+fun HubEndpoint.withSavedHubSettings(saved: List<HubEndpoint>): HubEndpoint =
+    withSavedHubSettings(saved.firstOrNull { isSameHubAs(it) })
+
+/**
  * Domain representation of a hub activity parsed from `/api/activity-config`.
  */
 @Serializable

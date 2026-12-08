@@ -590,7 +590,10 @@ function registerIpcHandlers() {
     checkSender(event);
     if (process.env.MELODIOUS_E2E === "1") return [];
     return discoverHubs({
-      authHeader: settingsStore.getHubAuthHeader(),
+      // Discovery probes are anonymous. A saved credential is only offered
+      // by a deliberate connect to that same hub, never to every device that
+      // answers SSDP on the network.
+      authHeaderFor: (candidate) => settingsStore.getHubAuthHeader(candidate),
     });
   });
 
@@ -630,10 +633,7 @@ function registerIpcHandlers() {
         };
       }
     } else {
-      const currentHub = settingsStore.getHub();
-      if (currentHub && currentHub.host === host && currentHub.port === port) {
-        authHeader = settingsStore.getHubAuthHeader();
-      }
+      authHeader = settingsStore.getHubAuthHeader({ host, port });
     }
 
     const probed = await probeHub({ host, port, authHeader });
@@ -659,7 +659,7 @@ function registerIpcHandlers() {
 
     settingsStore.setHub({ host, port });
     if (username && password) {
-      settingsStore.setHubAuth({ username, password });
+      settingsStore.setHubAuth({ username, password, host, port });
     }
     lastUnreachableError = null;
     pageMode = "shell";
@@ -786,7 +786,7 @@ function registerIpcHandlers() {
   registerWizardIpcHandlers({
     ipcMain,
     getMainWindow: () => mainWindow,
-    getSavedAuthHeader: () => settingsStore.getHubAuthHeader(),
+    getSavedAuthHeader: (hub) => settingsStore.getHubAuthHeader(hub),
     isWizardAvailable: () => getWizardDevAvailable(),
     userAgent: `Melodious/${app.getVersion()} (${osLabel()})`,
     pickFirmwareFile: async (win) => {
@@ -937,7 +937,7 @@ app.whenReady().then(() => {
     shellDir,
     connectDir,
     getHub: () => settingsStore.getHub(),
-    getSavedAuthHeader: () => settingsStore.getHubAuthHeader(),
+    getSavedAuthHeader: (hub) => settingsStore.getHubAuthHeader(hub),
     getPageMode: () => pageMode,
     onHubAuthRequired: (info) => {
       if (mainWindow && !mainWindow.isDestroyed()) {

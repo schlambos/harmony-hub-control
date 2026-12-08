@@ -173,8 +173,39 @@ function createSettingsStore({ dir, safeStorage = null, env = process.env } = {}
     return saved.clientId;
   }
 
-  function setHubAuth({ username, password }) {
+  function currentHubTarget() {
+    const { host, port } = readSettingsFile();
+    return host ? { host, port } : null;
+  }
+
+  function sameHubTarget(a, b) {
+    return Boolean(a && b && a.host === b.host && a.port === b.port);
+  }
+
+  function normalizeAuthTarget(target) {
+    if (!target || typeof target !== "object") return null;
+    let host;
+    let port;
+    try {
+      host = normalizeHost(target.host);
+      port = normalizePort(target.port);
+    } catch {
+      return null;
+    }
+    return host ? { host, port } : null;
+  }
+
+  function setHubAuth({ username, password, host, port } = {}) {
     const header = basicAuthHeader(username, password);
+    // Tag the credential with the hub it belongs to. Callers that know the
+    // target pass host/port; otherwise it belongs to the active saved hub.
+    let target = null;
+    if (host !== undefined || port !== undefined) {
+      target = normalizeAuthTarget({ host, port });
+      if (!target) throw new Error("Invalid hub address for sign-in");
+    } else {
+      target = currentHubTarget();
+    }
     if (!isEncryptionAvailable()) {
       try {
         fs.rmSync(hubAuthPath, { force: true });
@@ -184,6 +215,7 @@ function createSettingsStore({ dir, safeStorage = null, env = process.env } = {}
     const payload = JSON.stringify({
       username: String(username),
       header,
+      ...(target ? { host: target.host, port: target.port } : {}),
     });
     const encrypted = safeStorage.encryptString(payload);
     const buf = Buffer.isBuffer(encrypted) ? encrypted : Buffer.from(encrypted);
@@ -191,7 +223,7 @@ function createSettingsStore({ dir, safeStorage = null, env = process.env } = {}
     return { stored: true, username: String(username), header };
   }
 
-  function getHubAuth() {
+  function readStoredHubAuth() {
     if (!isEncryptionAvailable()) return null;
     try {
       if (!fs.existsSync(hubAuthPath)) return null;
@@ -210,17 +242,61 @@ function createSettingsStore({ dir, safeStorage = null, env = process.env } = {}
       return {
         username: typeof parsed.username === "string" ? parsed.username : "",
         header: parsed.header,
+        host: typeof parsed.host === "string" ? parsed.host : "",
+        port: Number.isInteger(parsed.port) ? parsed.port : null,
       };
     } catch {
       return null;
     }
   }
 
-  function getHubAuthHeader() {
-    return getHubAuth()?.header ?? null;
+  function getHubAuth(target = null) {
+    const stored = readStoredHubAuth();
+    if (!stored) return null;
+    if (target !== null && target !== undefined) {
+      const wanted = normalizeAuthTarget(target);
+      if (!wanted) return null;
+      if (stored.host || stored.port !== null) {
+        const storedTarget = normalizeAuthTarget({ host: stored.host, port: stored.port });
+        if (!sameHubTarget(storedTarget, wanted)) return null;
+      } else {
+        // Legacy hub-auth.bin had no hub tag. It belongs to the one hub that
+        // was saved at the time, never to any other address.
+        if (!sameHubTarget(currentHubTarget(), wanted)) return null;
+      }
+    } else if (stored.host || stored.port !== null) {
+      // Untargeted callers (update checks, the wizard) only get the saved
+      // credential when it belongs to the active hub.
+      const storedTarget = normalizeAuthTarget({ host: stored.host, port: stored.port });
+      if (!sameHubTarget(storedTarget, currentHubTarget())) return null;
+    }
+    return {
+      username: stored.username,
+      header: stored.header,
+    };
   }
 
-  function clearHubAuth() {
+  function getHubAuthHeader(target = null) {
+    return getHubAuth(target)?.header ?? null;
+  }
+
+  function clearHubAuth(target = null) {
+    if (target !== null && target !== undefined) {
+      const wanted = normalizeAuthTarget(target);
+      const stored = readStoredHubAuth();
+      if (!wanted || !stored) {
+        if (!stored) {
+          try {
+            fs.rmSync(hubAuthPath, { force: true });
+          } catch {}
+        }
+        return;
+      }
+      const storedTarget = stored.host || stored.port !== null
+        ? normalizeAuthTarget({ host: stored.host, port: stored.port })
+        : currentHubTarget();
+      if (!sameHubTarget(storedTarget, wanted)) return;
+    }
     try {
       fs.rmSync(hubAuthPath, { force: true });
     } catch {}

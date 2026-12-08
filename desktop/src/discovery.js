@@ -253,20 +253,23 @@ async function discoverHubs({
   timeoutMs = 1500,
   probeTimeoutMs = 2000,
   authHeader = null,
+  authHeaderFor = null,
   createSocket,
   requestImpl,
 } = {}) {
   const candidates = await scanSsdp({ timeoutMs, createSocket });
   const results = await Promise.all(
-    candidates.map((candidate) =>
-      probeHub({
+    candidates.map((candidate) => {
+      const scopedAuth =
+        typeof authHeaderFor === "function" ? authHeaderFor(candidate) : authHeader;
+      return probeHub({
         host: candidate.host,
         port: candidate.webUiPort || 8080,
-        authHeader,
+        authHeader: scopedAuth,
         timeoutMs: probeTimeoutMs,
         requestImpl,
-      })
-    )
+      });
+    })
   );
   return results.filter(Boolean);
 }
