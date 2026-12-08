@@ -753,4 +753,109 @@ class ActivityGraphAndLayoutTest {
                 .none { it["__type"]?.jsonPrimitive?.content == "SoftRemoteButton" },
         )
     }
+
+    @Test
+    fun `power-only job is last in power order with a reusable picker`() {
+        val type = ActivityGraphBuilder.POWER_ONLY_ROLE_TYPE
+        val spec = ActivityGraphBuilder.ROLE_TYPES.single { it.type == type }
+        assertEquals("Also turn on with this activity", spec.label)
+        assertEquals("Turns on and off with the activity, nothing else", spec.hint)
+        assertEquals(ActivityGraphBuilder.ROLE_TYPES.size - 1, ActivityGraphBuilder.ROLE_RANK[type])
+        assertEquals(1000, ActivityGraphBuilder.defaultPowerDelay(type))
+        val roles = listOf(
+            WizardRoleDraft("DisplayActivityRole", "1"),
+            WizardRoleDraft(type, "3"),
+        )
+        val free = ActivityGraphBuilder.availableRoleTypes(roles)
+        assertTrue(free.contains(type))
+        assertFalse(free.contains("DisplayActivityRole"))
+        assertTrue(free.contains("VolumeActivityRole"))
+        val all = ActivityGraphBuilder.ROLE_TYPES.mapIndexed { i, t -> WizardRoleDraft(t.type, "$i") }
+        assertEquals(listOf(type), ActivityGraphBuilder.availableRoleTypes(all))
+    }
+
+    @Test
+    fun `two power-only devices get ordered power entries and no input`() {
+        val root = Json.parseToJsonElement(
+            """
+            {"revision":"r","functionList":{"FunctionMaps":[]},"mapList":{"ButtonMaps":[]},
+             "deviceList":{"DevicesWithFeatures":[
+               {"Device":{"Id-":1,"Name":"TV"},"Commands":[]},
+               {"Device":{"Id-":2,"Name":"Bias light"},"Commands":[]},
+               {"Device":{"Id-":3,"Name":"Ambilight"},"Commands":[]}]},
+             "activityList":{"Activities":[]}}
+            """.trimIndent()
+        ).jsonObject
+        val type = ActivityGraphBuilder.POWER_ONLY_ROLE_TYPE
+        val draft = ActivityWizardDraft(
+            name = "TV with Ambilight", type = 1,
+            roles = listOf(
+                WizardRoleDraft(type, "3", input = "HDMI 1"),
+                WizardRoleDraft(type, "2"),
+                WizardRoleDraft("DisplayActivityRole", "1", input = "HDMI 2"),
+            ),
+        )
+        val built = ActivityGraphBuilder.buildActivityGraph(ActivityGraphBuilder.parseConfigSnapshot(root), draft)
+        val rolesOut = built.activityList["Activities"]!!.jsonArray[0].jsonObject["Roles"]!!.jsonArray.map { it.jsonObject }
+        fun field(dev: String, key: String) =
+            rolesOut.first { it["DeviceId-"]!!.jsonPrimitive.content == dev }[key]!!.jsonPrimitive.content
+        // Display first by rank despite added last; power-only follow in added order.
+        assertEquals(listOf("1", "2", "3"), listOf("1", "3", "2").map { field(it, "PowerOnOrder") })
+        assertEquals(listOf("1", "2", "3"), listOf("1", "3", "2").map { field(it, "PowerOffOrder") })
+        assertEquals(listOf("2500", "1000", "1000"), listOf("1", "3", "2").map { field(it, "NextDevicePowerOnDelay") })
+        assertEquals("HDMI 2", rolesOut.first { it["DeviceId-"]!!.jsonPrimitive.content == "1" }["SelectedInput"]!!.jsonObject["Name"]!!.jsonPrimitive.content)
+        // Power-only carries no input even when the draft had one.
+        for (dev in listOf("3", "2")) {
+            val row = rolesOut.first { it["DeviceId-"]!!.jsonPrimitive.content == dev }
+            assertEquals(type, row["__type"]!!.jsonPrimitive.content)
+            assertEquals(kotlinx.serialization.json.JsonNull, row["SelectedInput"])
+        }
+    }
+
+    @Test
+    fun `power-only never supplies button suggestions`() {
+        val type = ActivityGraphBuilder.POWER_ONLY_ROLE_TYPE
+        val roles = listOf(WizardRoleDraft(type, "3"), WizardRoleDraft(type, "2"))
+        for (key in listOf("VolumeUp", "ChannelUp", "Number1", "Play", "Menu", "Select")) {
+            assertEquals("", ActivityGraphBuilder.preferredDeviceForButtonKey(key, roles))
+        }
+        assertTrue(ActivityGraphBuilder.deriveDefaultButtons(roles, emptyList()).isEmpty())
+    }
+
+    @Test
+    fun `power-only roles round-trip through parse and rebuild`() {
+        val type = ActivityGraphBuilder.POWER_ONLY_ROLE_TYPE
+        val root = Json.parseToJsonElement(
+            """
+            {"revision":"r","functionList":{"FunctionMaps":[]},"mapList":{"ButtonMaps":[]},
+             "deviceList":{"DevicesWithFeatures":[
+               {"Device":{"Id-":1,"Name":"TV"},"Commands":[]},
+               {"Device":{"Id-":2,"Name":"Bias light"},"Commands":[]},
+               {"Device":{"Id-":3,"Name":"Ambilight"},"Commands":[]}]},
+             "activityList":{"Activities":[{"Id-":5,"Name":"TV with Ambilight","Type":1,"ActivityOrder":0,
+               "EnterActions":[],"LeaveActions":[],
+               "Roles":[
+                 {"Id-":11,"DeviceId-":1,"__type":"DisplayActivityRole","PowerOnOrder":1,"PowerOffOrder":1,"NextDevicePowerOnDelay":2500,"SelectedInput":{"ChannelNumber":null,"Id-":21,"Name":"HDMI 2"}},
+                 {"Id-":12,"DeviceId-":3,"__type":"$type","PowerOnOrder":2,"PowerOffOrder":2,"NextDevicePowerOnDelay":1000,"SelectedInput":null},
+                 {"Id-":13,"DeviceId-":2,"__type":"$type","PowerOnOrder":3,"PowerOffOrder":3,"NextDevicePowerOnDelay":1000,"SelectedInput":null}]}]}}
+            """.trimIndent()
+        ).jsonObject
+        val snapshot = ActivityGraphBuilder.parseConfigSnapshot(root)
+        val activity = snapshot.activities.single()
+        assertEquals(3, activity.roles.size)
+        assertTrue(activity.roles.filter { it.roleType == type }.all { it.selectedInput == null })
+        val draft = ActivityWizardDraft(
+            editActivityId = "5", name = "TV with Ambilight", type = 1,
+            roles = activity.roles.map {
+                WizardRoleDraft(it.roleType, it.deviceId, it.selectedInput, it.nextDevicePowerOnDelay)
+            },
+            powerOnOrder = activity.roles.sortedBy { it.powerOnOrder }.map { it.deviceId }.distinct(),
+            powerOffOrder = activity.roles.sortedBy { it.powerOffOrder }.map { it.deviceId }.distinct(),
+        )
+        val built = ActivityGraphBuilder.buildActivityGraph(snapshot, draft)
+        val rolesOut = built.activityList["Activities"]!!.jsonArray[0].jsonObject["Roles"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(2, rolesOut.count { it["__type"]!!.jsonPrimitive.content == type })
+        assertTrue(rolesOut.filter { it["__type"]!!.jsonPrimitive.content == type }.all { it["SelectedInput"] == kotlinx.serialization.json.JsonNull })
+    }
 }
+

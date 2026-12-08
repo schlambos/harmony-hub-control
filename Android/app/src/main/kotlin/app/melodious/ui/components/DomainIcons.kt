@@ -49,6 +49,9 @@ private val STREAMER_HINTS = listOf("shield", "google tv", "chromecast", "apple 
 
 /** Human labels for hub role types, phrased as the job a device does. */
 object RoleLabels {
+    /** Power-only job (#292): reusable, so it stays in the picker after use. */
+    const val POWER_ONLY = "PowerOnlyActivityRole"
+
     val order = listOf(
         "DisplayActivityRole",
         "VolumeActivityRole",
@@ -57,6 +60,7 @@ object RoleLabels {
         "PlayMediaActivityRole",
         "ChannelChangingActivityRole",
         "KeyboardTextEntryActivityRole",
+        POWER_ONLY,
     )
 
     fun label(roleType: String): String = when (roleType) {
@@ -67,6 +71,7 @@ object RoleLabels {
         "PlayMediaActivityRole" -> "Plays music"
         "ChannelChangingActivityRole" -> "Changes channels"
         "KeyboardTextEntryActivityRole" -> "Keyboard / typing"
+        POWER_ONLY -> "Also turn on with this activity"
         else -> roleType.removeSuffix("ActivityRole")
     }
 }

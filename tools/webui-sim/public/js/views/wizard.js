@@ -11,7 +11,9 @@ import {
   ACTIVITY_TYPES,
   BUTTON_GROUPS,
   BUTTON_SOURCE,
+  POWER_ONLY_ROLE_TYPE,
   ROLE_TYPES,
+  freeJobTypes,
   activitySnapshot,
   defaultPowerDelay,
   draftButtonsFromMap,
@@ -167,7 +169,12 @@ export function createWizardView(section) {
   const delayOf = (deviceId) => Number(draft.roles.find((r) => r.deviceId === deviceId)?.powerDelay) || 0;
 
   function setForDevice(deviceId, field, value) {
-    for (const role of draft.roles) if (role.deviceId === deviceId) role[field] = value;
+    for (const role of draft.roles) {
+      if (role.deviceId !== deviceId) continue;
+      // An input picked for a device never lands on its power-only rows (#292).
+      if (field === "input" && role.roleType === POWER_ONLY_ROLE_TYPE) continue;
+      role[field] = value;
+    }
   }
 
   function roleDevices() {
@@ -229,7 +236,8 @@ export function createWizardView(section) {
     const role = {
       roleType,
       deviceId,
-      input: sibling ? inputIn(others, deviceId) : "",
+      // Power-only carries no input even when the device has another job with one.
+      input: roleType === POWER_ONLY_ROLE_TYPE ? "" : (sibling ? inputIn(others, deviceId) : ""),
       powerDelay: sibling ? sibling.powerDelay : defaultPowerDelay(roleType),
     };
     if (prev) draft.roles[index] = role;
@@ -409,7 +417,8 @@ export function createWizardView(section) {
 
   function devicesStep() {
     const byId = devicesById();
-    const free = ROLE_TYPES.some((t) => !draft.roles.some((r) => r.roleType === t.type));
+    // Power-only (#292) is reusable, so the picker stays available after use.
+    const free = freeJobTypes(draft.roles).length > 0;
     return `${intro("Which device does what?", "We use this to turn the right things on and set up the buttons for you.")}
       <div class="wiz-jobs">
         ${sortedJobs().map(({ role, index }) => {
@@ -437,6 +446,8 @@ export function createWizardView(section) {
     for (const id of deviceOrder(draft.roles, !editId)) {
       const device = byId.get(id);
       if (!device) continue;
+      // Power-only devices (#292) have no input to pick; skip them here.
+      if (draft.roles.filter((r) => r.deviceId === id).every((r) => r.roleType === POWER_ONLY_ROLE_TYPE)) continue;
       const current = inputIn(draft.roles, id);
       const names = inputOptions(device).map((o) => o.value);
       // An input the device no longer lists still shows, so it can be seen and changed.
@@ -675,7 +686,7 @@ export function createWizardView(section) {
 
   function openJobPicker() {
     closeSheet();
-    const free = ROLE_TYPES.filter((t) => !draft.roles.some((r) => r.roleType === t.type));
+    const free = freeJobTypes(draft.roles);
     trackSheet({
       label: "Add a job",
       render: (content, close) => {
@@ -726,6 +737,8 @@ export function createWizardView(section) {
         });
       },
     }, () => {
+      // Power-only (#292) can repeat, so an edit returns to its own row by index.
+      if (index != null && draft.roles[index]) return `[data-job="${index}"]`;
       const at = draft.roles.findIndex((r) => r.roleType === roleType);
       return at >= 0 ? `[data-job="${at}"]` : '[data-act="add-job"]';
     });
