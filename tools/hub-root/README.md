@@ -273,7 +273,10 @@ For the tested OTA path, the tool writes the contained `ota-update.EzHex` to
 needs to process the upload. A transfer or reboot alone does not confirm that
 the firmware was installed. Do not interrupt power. Check the firmware version
 after boot and, if SSH is still available, inspect `/cache/ota-update.log` for
-verified images and `Done!`. USB recovery on Linux/macOS needs hardware testing.
+`sha1 verified` after both the kernel and root filesystem writes. The updater
+can print `Done!` after a failure, and the Setup Wizard's firmware check only
+reads the version that the hub reports. USB recovery on Linux/macOS needs
+hardware testing.
 
 ## How LAN rooting works
 

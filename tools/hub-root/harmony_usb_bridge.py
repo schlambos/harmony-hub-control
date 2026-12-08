@@ -3135,6 +3135,10 @@ def run_flash_firmware(bridge: HarmonyUsbBridge, args: argparse.Namespace) -> No
     require_destructive_confirmation(args, f"Firmware flash will write {bundle.path.name} to the hub and reboot it when requested by the bundle.")
 
     print(pretty_json({"validatedFirmware": summary}))
+    post_reboot_validation = (
+        "Check /cache/ota-update.log for 'sha1 verified' after each flash write "
+        "(both kernel and root on the hub OTA). 'Done!' alone is not proof of success."
+    )
     image_results: list[dict[str, Any]] = []
     handle, device = bridge.open_handle()
     try:
@@ -3206,8 +3210,7 @@ def run_flash_firmware(bridge: HarmonyUsbBridge, args: argparse.Namespace) -> No
             # For /fw/otaupdate firmwareupgrade bundles on Creemore/model 106,
             # the hub-side DevCtrl checksum may return 0x75/'u' even though
             # close + reboot hands the staged OTA package to the boot updater.
-            # The observed post-reboot success marker is /cache/ota-update.log
-            # containing mtd writes, sha1 verified lines, and Done!.
+            # The boot updater logs the flash writes and their read-back hashes.
             boot_handoff_result = image.remote_path == "/fw/otaupdate" and checksum_result_byte == ord("u")
             firmware_handoff_ok = closed and close_error == "" and (checksum_ok or boot_handoff_result)
             result_mode = (
@@ -3229,11 +3232,7 @@ def run_flash_firmware(bridge: HarmonyUsbBridge, args: argparse.Namespace) -> No
                     "committed": committed,
                     "closed": closed,
                     "closeError": close_error or None,
-                    "postRebootValidation": (
-                        "check /cache/ota-update.log for sha1 verified and Done!"
-                        if boot_handoff_result
-                        else None
-                    ),
+                    "postRebootValidation": post_reboot_validation if boot_handoff_result else None,
                 }
             )
 
@@ -3254,7 +3253,7 @@ def run_flash_firmware(bridge: HarmonyUsbBridge, args: argparse.Namespace) -> No
                 "images": image_results,
                 "rebootRequested": reboot_requested,
                 "reboot": reboot_performed,
-                "postRebootValidation": "cat /cache/ota-update.log and confirm sha1 verified + Done!",
+                "postRebootValidation": post_reboot_validation,
             }
         )
     )
