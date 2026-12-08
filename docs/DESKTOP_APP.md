@@ -1,8 +1,7 @@
 # Melodious desktop: setup and Logitech catalog lookup
 
 Melodious runs on **macOS, Windows, and Linux**: the hub's web UI in a
-desktop window, a guided hub setup, and Logitech catalog lookup (Linux
-Desktop app and Setup Wizard: **Not fully tested, needs confirmation**).
+desktop window, a guided hub setup, and Logitech catalog lookup.
 Windows and macOS have desktop downloads; Linux runs from source. The built-in
 Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
 [CLI](../tools/hub-root/README.md) and
@@ -40,7 +39,7 @@ Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
     or `Melodious-<version>-x64.dmg`; drag Melodious to Applications.
     Control-click → Open, or System Settings → Privacy & Security → Open
     Anyway. Choose **Allow** for local-network access.
-  - **Linux (Not fully tested, needs confirmation):** [run from source](../desktop/README.md#linux-from-source).
+  - **Linux:** [run from source](../desktop/README.md#linux-from-source).
     Python, USB dependencies, OpenSSH and `unzip` must be installed; no
     Linux desktop download is published. Don't run Electron as root.
 - **First run.** With no hub saved, the app opens the Setup Wizard's Welcome screen

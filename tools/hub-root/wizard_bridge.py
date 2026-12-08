@@ -1350,12 +1350,16 @@ def run_usb_flash_firmware_action(
                     transport = usb.UsbHbusTransport(usb_args)
                     verify_reply = transport.call("connect.sysinfo?get", {}, timeout=8)
                 verify_summary = summarize_sysinfo_reply(verify_reply, mask=mask)
-                post_reboot_fw = str(verify_summary.get("fwVer") or "")
-                if post_reboot_fw:
-                    post_reboot_verified = post_reboot_fw == REQUIRED_FIRMWARE
+                reported_fw = str(verify_summary.get("fwVer") or "")
+                if reported_fw:
+                    post_reboot_fw = reported_fw
+                if reported_fw == REQUIRED_FIRMWARE:
+                    post_reboot_verified = True
                     break
             except Exception:
-                time.sleep(1.0)
+                pass  # USB and HBus can come back at different times.
+            # The old firmware can still answer before the OTA reboot begins.
+            time.sleep(1.0)
 
         emit(
             {

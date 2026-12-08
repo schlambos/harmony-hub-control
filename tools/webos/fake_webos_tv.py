@@ -80,6 +80,52 @@ DEFAULT_APPS = [
     {"id": "com.webos.app.internal", "title": "Internal Service", "visible": False, "systemApp": True},
 ]
 
+# Real webOS 24 (OLED65C4) listApps replies run ~170 KB: 139 apps, most hidden
+# system apps, each with ~40 metadata keys. Pad ours past codex_webos's 128 KB
+# frame cap so a daemon that asks for listApps fails like it did on hardware.
+HIDDEN_SYSTEM_APPS = [
+    {
+        "id": f"com.webos.app.system{i:03d}",
+        "title": f"System Service {i}",
+        "visible": False,
+        "systemApp": True,
+        "folderPath": f"/usr/palm/applications/com.webos.app.system{i:03d}",
+        "requiredPermissions": ["all"] * 8,
+        "description": "x" * 1200,
+    }
+    for i in range(130)
+]
+LIST_APPS_REPLY = DEFAULT_APPS + HIDDEN_SYSTEM_APPS
+# listLaunchPoints only carries home-screen tiles (no hidden apps, no
+# "visible" key) and adds launchPointId plus nested params.
+LAUNCH_POINTS = [
+    {
+        "id": a["id"],
+        "launchPointId": a["id"] + "_default",
+        "title": a["title"],
+        "systemApp": a["systemApp"],
+        "params": {},
+    }
+    for a in DEFAULT_APPS
+    if a.get("visible")
+]
+OVERSIZED_PUSH_BYTES = 200 * 1024
+# Worst case beyond the C4: a TV whose listLaunchPoints reply itself is past
+# the frame cap (more home-screen tiles, each with full metadata). The daemon
+# must drop that one reply and keep the session; apps just stay undiscovered
+# until a smaller reply arrives. Used by the "big-launchpoints" mode.
+BIG_LAUNCH_POINTS = LAUNCH_POINTS + [
+    {
+        "id": f"com.webos.app.tile{i:03d}",
+        "launchPointId": f"com.webos.app.tile{i:03d}_default",
+        "title": f"Tile {i}",
+        "systemApp": False,
+        "params": {},
+        "description": "x" * 1200,
+    }
+    for i in range(130)
+]
+
 
 def log(event: str, **kw) -> None:
     # Never allow a client-key to appear in logs.
@@ -267,6 +313,8 @@ class FakeWebOSTV:
         self.active_input = "HDMI_1"
         self.foreground_app = "com.webos.app.hdmi1"
         self.power_on = True
+        self._power_subs: dict[socket.socket, str] = {}
+        self._send_lock = threading.Lock()
         self._active_socks: set[socket.socket] = set()
         self._stop = threading.Event()
         self._cert_dir: str | None = None
@@ -314,7 +362,18 @@ class FakeWebOSTV:
                 pass
 
     def _send_json(self, sock: socket.socket, obj: dict) -> bool:
-        return ws_send_text(sock, json.dumps(obj, separators=(",", ":")))
+        with self._send_lock:
+            return ws_send_text(sock, json.dumps(obj, separators=(",", ":")))
+
+    def _power_payload(self) -> dict:
+        return {"returnValue": True, "subscribed": True,
+                "state": "Active" if self.power_on else "Active Standby"}
+
+    def _push_power(self) -> None:
+        with self._lock:
+            subs = list(self._power_subs.items())
+        for sock, rid in subs:
+            self._send_json(sock, {"type": "response", "id": rid, "payload": self._power_payload()})
 
     def _handle_pointer(self, sock: socket.socket, scheme: str) -> None:
         log("pointer_connected", scheme=scheme)
@@ -375,6 +434,13 @@ class FakeWebOSTV:
 
         if uri == "ssap://system/turnOff":
             self.power_on = False
+            if self.current_mode() == "quickstart":
+                # Quick Start+: standby keeps this session open (and answering)
+                # but refuses new connections until woken.
+                log("turn_off", standby=True)
+                ok()
+                self._push_power()
+                return True
             log("turn_off")
             ok()
             time.sleep(0.03)
@@ -440,11 +506,16 @@ class FakeWebOSTV:
             "ssap://com.webos.applicationManager/listApps",
             "ssap://com.webos.applicationManager/listLaunchPoints",
         ):
-            log("list_apps", count=len(DEFAULT_APPS))
             if uri.endswith("listLaunchPoints"):
-                ok({"launchPoints": DEFAULT_APPS})
+                if self.current_mode() == "big-launchpoints":
+                    log("list_launch_points", count=len(BIG_LAUNCH_POINTS), oversized=True)
+                    ok({"launchPoints": BIG_LAUNCH_POINTS})
+                else:
+                    log("list_launch_points", count=len(LAUNCH_POINTS))
+                    ok({"launchPoints": LAUNCH_POINTS})
             else:
-                ok({"apps": DEFAULT_APPS})
+                log("list_apps", count=len(LIST_APPS_REPLY))
+                ok({"apps": LIST_APPS_REPLY})
             return True
         if uri in (
             "ssap://com.webos.applicationManager/launch",
@@ -485,8 +556,11 @@ class FakeWebOSTV:
     def _handle_client(self, raw_sock: socket.socket, scheme: str, local_port: int) -> None:
         sock: socket.socket = raw_sock
         try:
-            if self.current_mode() == "offline":
+            mode = self.current_mode()
+            if mode == "offline" or (mode == "quickstart" and not self.power_on):
                 return
+            if mode != "quickstart":
+                self.power_on = True  # reachable again means it was turned back on
             if scheme == "wss":
                 assert self._ssl_ctx is not None
                 raw_sock.settimeout(5.0)
@@ -545,6 +619,17 @@ class FakeWebOSTV:
                                 "payload": {"client-key": self._client_key},
                             },
                         )
+                        if self.current_mode() == "oversized":
+                            # Unsolicited reply too big for codex_webos to buffer.
+                            self._send_json(
+                                sock,
+                                {
+                                    "type": "response",
+                                    "id": "unsolicited",
+                                    "payload": {"returnValue": True, "blob": "x" * OVERSIZED_PUSH_BYTES},
+                                },
+                            )
+                            log("oversized_push", bytes=OVERSIZED_PUSH_BYTES)
                         continue
                     # Unpaired (or mismatched key): show TV prompt.
                     log("prompt", scheme=scheme)
@@ -580,6 +665,14 @@ class FakeWebOSTV:
                                 "payload": {"client-key": self._client_key},
                             },
                         )
+                elif mtype == "subscribe" and registered:
+                    if msg.get("uri") == "ssap://com.webos.service.tvpower/power/getPowerState":
+                        with self._lock:
+                            self._power_subs[sock] = req_id
+                        log("subscribe_power")
+                        self._send_json(sock, {"type": "response", "id": req_id, "payload": self._power_payload()})
+                    else:
+                        self._send_json(sock, {"type": "response", "id": req_id, "payload": {"returnValue": True}})
                 elif mtype == "request":
                     if not registered:
                         self._send_json(
@@ -598,6 +691,8 @@ class FakeWebOSTV:
             pass
         finally:
             self._untrack(sock)
+            with self._lock:
+                self._power_subs.pop(sock, None)
             try:
                 sock.close()
             except OSError:
@@ -661,7 +756,13 @@ class FakeWebOSTV:
                 threads.append(t)
 
             while not self._stop.is_set():
-                time.sleep(0.2)
+                time.sleep(0.05)
+                # Stands in for Wake-on-LAN, which the fake can't receive.
+                if not self.power_on and self.current_mode() == "wake":
+                    self.power_on = True
+                    self.set_mode("accept")
+                    log("woke")
+                    self._push_power()
         except KeyboardInterrupt:
             pass
         finally:
@@ -681,7 +782,7 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--ws-port", type=int, default=3000, help="ws port (0=ephemeral, -1=disabled)")
     ap.add_argument("--wss-port", type=int, default=3001, help="wss port (0=ephemeral, -1=disabled)")
-    ap.add_argument("--mode-file", default=None, help="file containing mode: accept|deny|offline|drop|no-pointer")
+    ap.add_argument("--mode-file", default=None, help="file containing mode: accept|deny|offline|drop|no-pointer|oversized|big-launchpoints|quickstart|wake")
     ap.add_argument("--prompt-delay", type=float, default=0.05)
     args = ap.parse_args()
 

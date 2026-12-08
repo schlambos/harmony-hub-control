@@ -85,6 +85,12 @@ class CodexHubRestClient(
         .readTimeout(150, TimeUnit.SECONDS)
         .build()
 
+    // /api/activity-run waits for codex_hbus, whose reply deadline is 95 s.
+    // The ordinary 20 s read deadline can expire after the hub has acted.
+    private val activityClient: OkHttpClient = httpClient.newBuilder()
+        .readTimeout(100, TimeUnit.SECONDS)
+        .build()
+
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val REMOTE_IMAGE_NAME = Regex("[A-Za-z0-9_-]{1,96}")
@@ -229,6 +235,7 @@ class CodexHubRestClient(
                 endpoint = endpoint,
                 path = "/api/activity-run",
                 fields = mapOf("activityId" to activityId),
+                client = activityClient,
             )
         }
 
@@ -810,6 +817,7 @@ class CodexHubRestClient(
         endpoint: HubEndpoint,
         path: String,
         fields: Map<String, String>,
+        client: OkHttpClient = httpClient,
     ): String {
         val formBody = FormBody.Builder().apply {
             fields.forEach { (k, v) -> add(k, v) }
@@ -823,7 +831,7 @@ class CodexHubRestClient(
             .post(formBody)
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
+        client.newCall(request).execute().use { response ->
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 throw HubApiException(extractErrorMessage(raw, response.code), response.code)
@@ -836,8 +844,9 @@ class CodexHubRestClient(
         endpoint: HubEndpoint,
         path: String,
         fields: Map<String, String>,
+        client: OkHttpClient = httpClient,
     ): JsonObject {
-        val raw = postFormRaw(endpoint, path, fields)
+        val raw = postFormRaw(endpoint, path, fields, client)
         if (raw.isBlank()) return JsonObject(mapOf("ok" to JsonPrimitive(true)))
         val parsed = runCatching { jsonParser.parseToJsonElement(raw).jsonObject }
             .getOrElse { return JsonObject(mapOf("ok" to JsonPrimitive(true), "raw" to JsonPrimitive(raw))) }

@@ -14,3 +14,4 @@ Collected here for the next release notes.
 - Setup Wizard: the Wi-Fi network field stays empty until you pick a network, and the erase screen says
   that erasing unpairs the remote. The Linux steps for USB access, Electron's sandbox and building from a
   git clone are in `desktop/README.md` (#302).
+- The Setup Wizard ran end to end on Ubuntu with three hubs (#302). The Linux desktop app still runs from source.
