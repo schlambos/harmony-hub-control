@@ -150,7 +150,7 @@ describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /68\/68 checks passed/);
+    assert.match(out, /78\/78 checks passed/);
   });
 
   it("unblocks Ultimate first sync (#219) and logs provisioning without changing stock replies or setup (#278)", (t) => {

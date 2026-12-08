@@ -53,6 +53,9 @@ object ActivityGraphBuilder {
 
     data class RoleTypeSpec(val type: String, val label: String, val hint: String)
 
+    /** Power-only job (#292): turns on/off with the activity, nothing else. Reusable. */
+    const val POWER_ONLY_ROLE_TYPE = "PowerOnlyActivityRole"
+
     val ROLE_TYPES: List<RoleTypeSpec> = listOf(
         RoleTypeSpec("DisplayActivityRole", "Shows the picture", "TV or projector — usually switches to an HDMI input"),
         RoleTypeSpec("VolumeActivityRole", "Controls the volume", "Receiver, soundbar, or TV speakers"),
@@ -61,6 +64,7 @@ object ActivityGraphBuilder {
         RoleTypeSpec("PlayMediaActivityRole", "Plays music & media", "Music streamer or media player"),
         RoleTypeSpec("ChannelChangingActivityRole", "Changes channels", "Cable box, tuner, or set-top box"),
         RoleTypeSpec("KeyboardTextEntryActivityRole", "Keyboard / typing", "Device you type searches and logins into"),
+        RoleTypeSpec(POWER_ONLY_ROLE_TYPE, "Also turn on with this activity", "Turns on and off with the activity, nothing else"),
     )
 
     class IdAllocator(roots: List<JsonElement>) {
@@ -171,6 +175,7 @@ object ActivityGraphBuilder {
                 type = type,
                 activityOrder = order,
                 roles = roles,
+                imageKey = (obj["ImageKey"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
             )
         }.sortedBy { it.activityOrder }
     }
@@ -444,6 +449,7 @@ object ActivityGraphBuilder {
 
     /**
      * Same priority chain as `wizard-model.js` `preferredDeviceForButtonKey`.
+     * Power-only (#292) is intentionally absent: it never supplies button suggestions.
      */
     fun preferredDeviceForButtonKey(buttonKey: String, roles: List<WizardRoleDraft>): String {
         val identity = buttonKey.lowercase()
@@ -1138,8 +1144,18 @@ object ActivityGraphBuilder {
     val ROLE_RANK: Map<String, Int> = listOf(
         "DisplayActivityRole", "VolumeActivityRole", "PlayMovieActivityRole",
         "PlayGameActivityRole", "PlayMediaActivityRole", "ChannelChangingActivityRole",
-        "KeyboardTextEntryActivityRole",
+        "KeyboardTextEntryActivityRole", POWER_ONLY_ROLE_TYPE,
     ).withIndex().associate { (i, type) -> type to i }
+
+    /**
+     * Job types the picker still offers (#292): every unused type, plus power-only
+     * always — any number of devices can have it. `order` is the client's list
+     * (protocol `ROLE_TYPES` or UI `RoleLabels.order`).
+     */
+    fun availableRoleTypes(roles: List<WizardRoleDraft>, order: List<String> = ROLE_TYPES.map { it.type }): List<String> {
+        val used = roles.map { it.roleType }.toSet()
+        return order.filter { it == POWER_ONLY_ROLE_TYPE || it !in used }
+    }
 
     /** Default wait before the next device turns on, for a new activity (§6.3). */
     fun defaultPowerDelay(roleType: String): Int = when (roleType) {
@@ -1238,23 +1254,25 @@ object ActivityGraphBuilder {
         val used = mutableSetOf<JsonObject>()
         val items = roles.map { role ->
             val order = onOrders[role.deviceId] ?: 1
+            // Power-only (#292) carries no input even when the device has another job with one.
+            val effectiveInput = if (role.roleType == POWER_ONLY_ROLE_TYPE) null else role.input
             val key = "${role.deviceId}|${role.roleType}"
             val candidates = (byKey[key] ?: emptyList()).filter { it !in used }
             val reuse = candidates.firstOrNull {
-                (it["SelectedInput"] as? JsonObject)?.get("Name")?.jsonPrimitive?.contentOrNull == role.input
+                (it["SelectedInput"] as? JsonObject)?.get("Name")?.jsonPrimitive?.contentOrNull == effectiveInput
             } ?: candidates.firstOrNull()
             if (reuse != null) used.add(reuse)
-            val inputId = if (!role.input.isNullOrBlank()) {
+            val inputId = if (!effectiveInput.isNullOrBlank()) {
                 val reusedInputId = (reuse?.get("SelectedInput") as? JsonObject)?.get("Id-")?.jsonPrimitive?.intOrNull
                 val reusedName = (reuse?.get("SelectedInput") as? JsonObject)?.get("Name")?.jsonPrimitive?.contentOrNull
-                if (reusedInputId != null && reusedName == role.input) reusedInputId else alloc.allocateId()
+                if (reusedInputId != null && reusedName == effectiveInput) reusedInputId else alloc.allocateId()
             } else null
-            val selectedInput = if (!role.input.isNullOrBlank()) {
+            val selectedInput = if (!effectiveInput.isNullOrBlank()) {
                 JsonObject(
                     mapOf(
                         "ChannelNumber" to JsonNull,
                         "Id-" to JsonPrimitive(inputId ?: alloc.allocateId()),
-                        "Name" to JsonPrimitive(role.input),
+                        "Name" to JsonPrimitive(effectiveInput),
                     )
                 )
             } else {

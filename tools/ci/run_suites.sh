@@ -94,11 +94,14 @@ lua-switch2-devices|luajit $LUA/codexactivity-switch2-devices-test.lua
 lua-webos-devices|luajit $LUA/codexactivity-webos-devices-test.lua
 lua-home-buttons|luajit $LUA/codexactivity-home-buttons-test.lua
 lua-remote-background|luajit $LUA/codexactivity-remote-background-test.lua
+lua-remote-images|luajit $LUA/codexactivity-remote-images-test.lua
+lua-favorites|luajit $LUA/codexactivity-favorites-test.lua
 lua-remote-map-repair|luajit $LUA/codexactivity-remote-map-repair-test.lua
 lua-touch-controls|luajit $LUA/codexactivity-touch-controls-test.lua
 lua-validate|luajit $LUA/codexactivity-validate-test.lua tools/webui-sim/fixtures/touch-maplist.json
 lua-guards|luajit $LUA/netservicestarter-guards-test.lua
 lua-ultimate-sync|luajit $LUA/netservicestarter-ultimate-test.lua
+lua-elite-favorites|luajit $LUA/netservicestarter-elite-favorites-test.lua
 lua-restrictions|luajit $LUA/netservicestarter-restrictions-test.lua
 lua-lan-advertise|luajit $LUA/netservicestarter-lan-advertise-test.lua
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua

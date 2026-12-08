@@ -6,10 +6,10 @@
 
    - Remote, Activities and Devices are the web app's own views, unchanged;
      Settings is the gateway's page (gateway/pages.js). The setup pages
-     (wizard, editor, on-screen buttons, remotes, Bluetooth, MQTT, Wi-Fi,
-     Ethernet, Backup, System, a device's settings, Send all, the IR lab)
-     keep their addresses and open a "Not available through the web
-     gateway" page instead.
+     (wizard, editor, on-screen buttons, favorite channels, remotes,
+     Bluetooth, MQTT, Wi-Fi, Ethernet, Backup, System, a device's settings,
+     Send all, the IR lab) keep their addresses and open a "Not available
+     through the web gateway" page instead.
    - One document, one gateway socket: a view change only shows another
      section, rendered from the shared state (js/state.js); it fetches
      nothing and doesn't reconnect.
@@ -55,6 +55,7 @@ const UNAVAILABLE_ROUTES = {
   wizard: { parent: "activities", title: "Activity setup" },
   editor: { parent: "activities", title: "Advanced editor" },
   touch: { parent: "activities", title: "On-screen buttons" },
+  favorites: { parent: "activities", title: "Favorite channels" },
   remotes: { parent: "settings", title: "Remotes" },
   activitybuttons: { parent: "settings", title: "Activity buttons" },
   homebuttons: { parent: "settings", title: "Home control buttons" },

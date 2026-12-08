@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 import urllib.parse
 from typing import Any, TYPE_CHECKING
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 HANDHELD_MAP_EQUADS = frozenset({"16414", "16417", "16422", "16423"})
 NO_SCREEN_MAP_EQUADS = frozenset({"16414", "16422", "16423"})
 ACTION_FIELDS = ("ButtonAction", "ButtonLongPressAction", "ButtonDoublePressAction")
+ACTIVITY_TRANSITION_TIMEOUT = 75
 
 
 def _applies_when_provisioned(caps: HubCapabilities) -> tuple[bool, str]:
@@ -59,7 +61,7 @@ def _parse_current_activity_id(body_text: str) -> tuple[bool, str]:
         outer = json.loads(body_text)
     except json.JSONDecodeError:
         return False, ""
-    if outer.get("ok") is not True:
+    if not isinstance(outer, dict) or outer.get("ok") is not True:
         return False, ""
     reply = outer.get("reply", "")
     if isinstance(reply, str):
@@ -197,7 +199,9 @@ def check_rf_inventory_and_maps(ctx: CheckContext) -> CheckResult:
             {r.equad_id for r in caps.paired_remotes if r.equad_id in HANDHELD_MAP_EQUADS}
         )
         for equad in paired_handheld_equads:
-            if equad in NO_SCREEN_MAP_EQUADS:
+            # Pairing before setup leaves the map list empty. The wizard
+            # creates the root map when this remote has an activity to start.
+            if act_ids and equad in NO_SCREEN_MAP_EQUADS:
                 root_id = f"{equad}Root"
                 if root_id not in map_ids:
                     missing_roots.append(root_id)
@@ -228,10 +232,12 @@ def check_rf_inventory_and_maps(ctx: CheckContext) -> CheckResult:
     details = issues + warnings
     if not details:
         slot_desc = ", ".join(f"slot {r.slot}: {r.name} ({r.equad_id})" for r in caps.paired_remotes)
-        details.append(
-            f"{len(caps.paired_remotes)} paired remote(s) ({slot_desc}); pairing policy satisfied, "
-            f"all Root and {caps.activity_count} Activity maps present, 0 action-less buttons."
+        maps = (
+            f"required Root and {caps.activity_count} Activity maps present"
+            if caps.activity_count else "no activities to map yet"
         )
+        details.append(f"{len(caps.paired_remotes)} paired remote(s) ({slot_desc}); "
+                       f"pairing policy satisfied, {maps}, 0 action-less buttons.")
 
     return CheckResult(
         check_id="remote.rf_inventory_and_maps",
@@ -383,6 +389,24 @@ def check_hot_radio_counters(ctx: CheckContext) -> CheckResult:
     )
 
 
+def _wait_for_activity_id(ctx: CheckContext, expected_id: str) -> tuple[bool, str]:
+    """An accepted HBus start can still be applying power and input delays."""
+    deadline = time.monotonic() + ACTIVITY_TRANSITION_TIMEOUT
+    observed_id = ""
+    while (remaining := deadline - time.monotonic()) > 0:
+        response = ctx.transport.http_request(
+            "GET", "/api/activity-state",
+            timeout=min(ctx.config.http_timeout_sec, math.ceil(remaining)),
+        )
+        ok, activity_id = _parse_current_activity_id(response.body)
+        if response.ok and ok:
+            observed_id = activity_id
+            if observed_id == expected_id:
+                return True, observed_id
+        ctx.transport.sleep(max(0, min(2, deadline - time.monotonic())))
+    return False, observed_id
+
+
 def check_engine_activity_roundtrip(ctx: CheckContext) -> CheckResult:
     """Opt-in reversible check: start an activity via /api/activity-run and restore prior state."""
     caps = ctx.capabilities
@@ -436,11 +460,12 @@ def check_engine_activity_roundtrip(ctx: CheckContext) -> CheckResult:
         elif not run_resp.ok:
             error_detail = f"POST /api/activity-run returned HTTP {run_status}: {run_resp.body[:160]}"
         else:
-            ctx.transport.sleep(1.0)
-            mid_resp = ctx.transport.http_request("GET", "/api/activity-state")
-            ok_mid, mid_id = _parse_current_activity_id(mid_resp.body)
-            if not ok_mid or mid_id != target_id:
-                error_detail = f"expected active activityId={target_id}, got {mid_id!r}"
+            ok_mid, mid_id = _wait_for_activity_id(ctx, target_id)
+            if not ok_mid:
+                error_detail = (
+                    f"expected active activityId={target_id} within {ACTIVITY_TRANSITION_TIMEOUT}s; "
+                    f"last observed {mid_id!r}"
+                )
     finally:
         if not restricted_hit:
             restore_form = urllib.parse.urlencode({"activityId": initial_id}).encode("utf-8")
@@ -451,15 +476,15 @@ def check_engine_activity_roundtrip(ctx: CheckContext) -> CheckResult:
                 content_type="application/x-www-form-urlencoded",
                 timeout=30,
             )
-            ctx.transport.sleep(1.0)
-            after_resp = ctx.transport.http_request("GET", "/api/activity-state")
-            ok_after, after_id = _parse_current_activity_id(after_resp.body)
-            reverted_ok = rest_resp.ok and ok_after and after_id == initial_id
+            # A transport error can still arrive after the engine accepted the
+            # restore. Check the final state, and retain the request status.
+            ok_after, after_id = _wait_for_activity_id(ctx, initial_id)
+            reverted_ok = rest_resp.ok and ok_after
             ctx.transport.record_state_action(
                 "remote.engine_activity_roundtrip",
                 f"restore POST /api/activity-run activityId={initial_id}",
                 reverted=reverted_ok,
-                detail=f"after activityId={after_id}",
+                detail=f"HTTP {rest_resp.status}; after activityId={after_id}",
             )
 
     if restricted_hit:
