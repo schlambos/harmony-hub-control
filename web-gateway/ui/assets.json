@@ -27,6 +27,7 @@
     "js/views/device-sheets.js",
     "js/views/device-sweep.js",
     "js/views/devices.js",
+    "js/views/favorites-model.js",
     "js/views/ir-lab.js",
     "js/views/ir-model.js",
     "js/views/pairing-banner.js",
