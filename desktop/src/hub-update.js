@@ -268,6 +268,9 @@ async function updateHub({
   const target = payload ? payload.version : release.version;
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-hubzip-"));
   const ssh = createSsh({ host, keyPath, port: sshPort, sshPath, knownHosts });
+  // Free the hub's staging RAM once we know the updater no longer needs it.
+  let stage = null;
+  let canRemoveStage = true;
   try {
     let files;
     if (payload) {
@@ -279,21 +282,24 @@ async function updateHub({
     }
 
     onStep("Connecting to the hub…");
-    let stage;
+    let made;
     try {
-      stage = (await ssh("S=/var/volatile/codex-update-$(date +%s); mkdir -p /var/volatile && mkdir \"$S\" && chmod 700 \"$S\" && mkdir \"$S/files\" && echo \"$S\"")).trim();
+      made = (await ssh(
+        'S=/var/volatile/codex-update-$(date +%s); umask 077; ' +
+        'mkdir -p /var/volatile && [ "$(cd -P /var/volatile && pwd -P)" = /var/volatile ] && ' +
+        'mkdir "$S" && (mkdir "$S/files" || { rm -rf "$S"; exit 1; }) && echo "$S"'
+      )).trim();
     } catch (err) {
       throw new HubUpdateError(friendlySshError(err));
     }
-    if (!/^\/var\/volatile\/codex-update-\d+$/.test(stage)) throw new HubUpdateError(`Unexpected staging folder: ${stage}`);
+    if (!/^\/var\/volatile\/codex-update-\d+$/.test(made)) throw new HubUpdateError(`Unexpected staging folder: ${made}`);
+    stage = made;
     await ssh(`cat > ${stage}/hub_update.sh`, { input: fs.readFileSync(SCRIPT_PATH) });
     const status = await ssh(`sh ${stage}/hub_update.sh status ${files.map((f) => f.dest).join(" ")}`);
     if (!/^hub_id yes$/m.test(status)) {
-      await ssh(`rm -rf ${stage}`).catch(() => {});
       throw new HubUpdateError("This hub has no Melodious setup yet. Install it once with the installer.");
     }
     if (/^melodious off$/m.test(status)) {
-      await ssh(`rm -rf ${stage}`).catch(() => {});
       throw new HubUpdateError("Melodious is turned off on this hub. Run with --turn-on to turn it back on first.");
     }
     const current = new Map();
@@ -301,11 +307,9 @@ async function updateHub({
     const differing = changedFiles(files, current);
     const changed = force ? [...files] : differing;
     if (!changed.length) {
-      await ssh(`rm -rf ${stage}`).catch(() => {});
       return { ok: true, alreadyCurrent: true, total: files.length, message: `The hub already has Melodious ${target}'s software.` };
     }
     if (confirmChange && !(await confirmChange({ differing, total: files.length }))) {
-      await ssh(`rm -rf ${stage}`).catch(() => {});
       return { ok: false, cancelled: true, total: files.length, message: "Nothing was changed on the hub." };
     }
     // codex_webui goes last, as with the installer.
@@ -317,6 +321,8 @@ async function updateHub({
     await ssh(`cat > ${stage}/plan`, { input: Buffer.from(plan) });
 
     onStep("Installing on the hub…");
+    // The launch may already have reached the hub even if SSH reports an error.
+    canRemoveStage = false;
     await ssh(`sh -c "trap '' HUP; sh ${stage}/hub_update.sh apply ${stage}" </dev/null >/dev/null 2>&1 &`);
     let result = null;
     let lastStep = "";
@@ -338,14 +344,15 @@ async function updateHub({
       if (m) result = { code: m[1], text: m[2] };
     }
     if (!result) throw new HubUpdateError("The hub didn't finish the update in 6 minutes. Check it with the installer.");
+    // A reboot clears RAM. A failed rollback needs its files for recovery.
+    canRemoveStage = (result.code === "ok" && result.text === "restarted") ||
+      ["refused", "nothing-changed", "rolled-back"].includes(result.code);
     if (result.code !== "ok") throw new HubUpdateError(result.text || `The hub update ended with ${result.code}.`);
 
     const rebooted = result.text === "reboot";
     if (rebooted) {
       onStep("The hub is restarting…");
       await sleep(rebootWaitMs);
-    } else {
-      await ssh(`rm -rf ${stage}`).catch(() => {});
     }
     onStep("Waiting for the hub…");
     const until = Date.now() + (rebooted ? 4 * 60 * 1000 : 60 * 1000);
@@ -368,6 +375,9 @@ async function updateHub({
       message: `The hub was updated${rebooted ? " and restarted" : ""}. It reports Melodious ${runs}.`,
     };
   } finally {
+    if (stage && canRemoveStage) {
+      await ssh(`if [ "$(cd -P ${stage} 2>/dev/null && pwd -P)" = ${stage} ]; then rm -rf ${stage}; fi`).catch(() => {});
+    }
     fs.rmSync(work, { recursive: true, force: true });
   }
 }
