@@ -59,6 +59,12 @@ export const ACTIVITY_TYPES = [
   { value: 4, label: "Listen to music" },
 ];
 
+/* Power-only job (#292): a device that turns on/off with the activity and does
+   nothing else. New type (no Logitech-known role is power-only; see PR):
+   the stock engine powers any DeviceId- in Roles, and this type is inert in
+   button routing and function maps. Reusable: many devices per activity. */
+export const POWER_ONLY_ROLE_TYPE = "PowerOnlyActivityRole";
+
 export const ROLE_TYPES = [
   { type: "DisplayActivityRole", label: "Shows the picture", hint: "TV or projector — usually switches to an HDMI input" },
   { type: "VolumeActivityRole", label: "Controls the volume", hint: "Receiver, soundbar, or TV speakers" },
@@ -67,6 +73,7 @@ export const ROLE_TYPES = [
   { type: "PlayMediaActivityRole", label: "Plays music & media", hint: "Music streamer or media player" },
   { type: "ChannelChangingActivityRole", label: "Changes channels", hint: "Cable box, tuner, or set-top box" },
   { type: "KeyboardTextEntryActivityRole", label: "Keyboard / typing", hint: "Device you type searches and logins into" },
+  { type: POWER_ONLY_ROLE_TYPE, label: "Also turn on with this activity", hint: "Turns on and off with the activity, nothing else" },
 ];
 
 /* An activity selects a device's input by its exact InputName, so offer the
@@ -80,8 +87,16 @@ export function roleLabel(type) {
 }
 
 /* Power-on priority (§6.3): ROLE_TYPES is already in power-on order — display
-   first so it can accept input changes, then volume, players, channel/keyboard. */
+   first so it can accept input changes, then volume, players, channel/keyboard,
+   with power-only (#292) last as an accessory that depends on nothing. */
 export const ROLE_RANK = new Map(ROLE_TYPES.map((r, i) => [r.type, i]));
+
+/* Job types the picker still offers (#292): every unused type, plus power-only
+   always — any number of devices can have it. */
+export function freeJobTypes(roles) {
+  const used = new Set((roles ?? []).map((r) => r?.roleType));
+  return ROLE_TYPES.filter((t) => t.type === POWER_ONLY_ROLE_TYPE || !used.has(t.type));
+}
 
 /* Default wait before the next device turns on, for a device first assigned
    in a new activity (§6.3). A draft value of ""/null means "never set". */
@@ -150,7 +165,9 @@ function roleDeviceId(roles, roleType) {
   return role ? String(role.deviceId) : "";
 }
 
-/** Same priority chain as activity-ui.js preferredButtonDeviceId. */
+/** Same priority chain as activity-ui.js preferredButtonDeviceId.
+    Power-only (#292) is intentionally absent: it carries no volume, input or
+    channel duties, so it never supplies button suggestions. */
 export function preferredDeviceForButtonKey(buttonKey, roles) {
   const identity = String(buttonKey ?? "").toLowerCase();
   if (!identity) return "";
@@ -417,24 +434,27 @@ function composeRoles(draft, alloc, existingRoles, isNew = false) {
       nextOrder += 1;
     }
     const order = orderByDevice.get(role.deviceId);
+    // Power-only (#292) carries no input: even when the device has another
+    // job with an input, this row stays SelectedInput null.
+    const effectiveInput = role.roleType === POWER_ONLY_ROLE_TYPE ? "" : (role.input ?? "");
     const key = `${String(role.deviceId)}|${String(role.roleType)}`;
     const candidates = existingByKey.get(key) ?? [];
     // Prefer a candidate with the same input name, else the first unused.
-    let reuse = candidates.find((c) => String(c?.SelectedInput?.Name ?? "") === String(role.input ?? ""))
+    let reuse = candidates.find((c) => String(c?.SelectedInput?.Name ?? "") === String(effectiveInput ?? ""))
       ?? candidates.shift();
     if (reuse && candidates.includes(reuse)) {
       // Remove the reused entry so a duplicated role gets a fresh ID.
       existingByKey.set(key, candidates.filter((c) => c !== reuse));
     }
-    const inputId = role.input
-      ? (reuse?.SelectedInput?.["Id-"] && String(reuse.SelectedInput.Name) === String(role.input)
+    const inputId = effectiveInput
+      ? (reuse?.SelectedInput?.["Id-"] && String(reuse.SelectedInput.Name) === String(effectiveInput)
           ? reuse.SelectedInput["Id-"]
           : alloc.id())
       : null;
     return {
       "DeviceId-": Number(role.deviceId),
-      SelectedInput: role.input
-        ? { ChannelNumber: null, "Id-": inputId, Name: role.input }
+      SelectedInput: effectiveInput
+        ? { ChannelNumber: null, "Id-": inputId, Name: effectiveInput }
         : null,
       PowerOffOrder: order,
       __type: role.roleType,

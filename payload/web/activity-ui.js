@@ -42,7 +42,8 @@
     ["PlayMovieActivityRole", "Movie playback"],
     ["PlayGameActivityRole", "Game controls"],
     ["PlayMediaActivityRole", "Media playback"],
-    ["KeyboardTextEntryActivityRole", "Keyboard / text entry"]
+    ["KeyboardTextEntryActivityRole", "Keyboard / text entry"],
+    ["PowerOnlyActivityRole", "Also turn on with this activity"]
   ];
 
   // Highest map and button identities Logitech ever issued for this Hub. Offline
@@ -463,6 +464,8 @@
       );
   }
 
+  // Power-only (#292) is intentionally absent here and in
+  // composeActivityFunctionMap: it carries no button or function duties.
   function preferredButtonDeviceId(activity, identity) {
     if (/^(volumeup|volumedown|volumemute|mute)$/.test(identity)) {
       return roleDeviceId(activity, "VolumeActivityRole");

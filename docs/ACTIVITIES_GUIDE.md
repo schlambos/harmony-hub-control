@@ -92,11 +92,17 @@ rather than accepting the first TV or receiver automatically.
    own **Plays games** or **Plays music & media** job.
 4. Add **Changes channels** when a cable box/tuner supplies channels, and
    **Keyboard / typing** if you use a compatible typing device.
-5. Check **Turning on** in Web/Desktop. New activities normally start the
+5. For a device that should simply follow the activity, choose **Add another
+   job → Also turn on with this activity**, then choose that device. It turns
+   on when the activity starts and off when it ends, with no input switching
+   and no button suggestions. You can add as many of these as you need, for
+   example a Philips TV's Ambilight exposed through Home Assistant plus a
+   bias light. They turn on last.
+6. Check **Turning on** in Web/Desktop. New activities normally start the
    screen, then sound, then player. Use the **− / +** controls to adjust
    waits between devices. These are separate from each device's Warm-up
    time. Existing activities keep their saved order/waits.
-6. Choose **Next: inputs**.
+7. Choose **Next: inputs**.
 
 ![Devices step with Screen, Sound / volume, player and startup waits](screenshots/guides/wizard-devices-1280.png)
 
@@ -110,6 +116,7 @@ Screen and Sound / volume. A device is still powered only once.
 | **Plays movies & shows**, **Plays games**, **Plays music & media** | Player navigation, menu/back and appropriate playback controls |
 | **Changes channels** | Channel up/down and number buttons; explicitly check Guide because it may follow the player instead |
 | **Keyboard / typing** | The device for keyboard entry |
+| **Also turn on with this activity** | Power only: turns on/off with the activity, no input, no button suggestions; reusable for many devices |
 
 These are suggestions based on the commands that actually exist. Check
 the Buttons step: an unmapped key is not proof the role was saved wrongly.

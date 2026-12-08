@@ -1,19 +1,26 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import {
+  POWER_ONLY_ROLE_TYPE,
+  ROLE_RANK,
+  ROLE_TYPES,
   buildActivityGraph,
   cloneJsonResource,
   composeKeyboardHidMap,
   createAllocator,
+  defaultPowerDelay,
   deriveDefaultButtons,
   draftButtonsFromMap,
+  freeJobTypes,
   inputOptions,
   isKeyboardHidActivityMap,
   isTouchActivityMap,
   isWizardOwnedActivityMap,
+  preferredDeviceForButtonKey,
   touchHardKey,
 } from "../public/js/wizard-model.js";
 import { inputNames } from "../public/js/views/device-settings-model.js";
@@ -1189,5 +1196,201 @@ describe("inputOptions", () => {
   it("offers nothing for a device without inputs set up", () => {
     assert.deepEqual(inputOptions({ inputs: inputNames(entry("93111391")) }), []);
     assert.deepEqual(inputOptions(null), []);
+  });
+});
+
+describe("power-only job (#292)", () => {
+  const TV = "74521691";
+  const SHIELD = "66690268"; // Ambilight stand-in: a second device that only needs power
+  const ANDROID_TV = "93111391"; // bias-light stand-in: no inputs at all
+
+  const role = (deviceId, roleType, extra = {}) => ({ deviceId, roleType, input: "", powerDelay: "", ...extra });
+
+  const savedRoles = (graph, activityId) =>
+    graph.activityList.Activities.find((a) => String(a["Id-"]) === String(activityId)).Roles;
+
+  /* Faithful port of the stock power extraction
+     (re/luaworks/tasks/harmonyengine/loader/userconfigreader.lua,
+     getActivitiesConfiguration Roles loop): the first role per device becomes
+     a power-on action keyed by PowerOnOrder with its NextDevicePowerOnDelay,
+     and each PowerOffOrder becomes a power-off action appended to leaveActions. */
+  const stockLoaderPower = (activity) => {
+    const seen = new Set();
+    const powerOn = [];
+    const powerOff = [];
+    for (const r of activity.Roles ?? []) {
+      const devId = String(r["DeviceId-"]);
+      if (!seen.has(devId)) {
+        seen.add(devId);
+        powerOn.push({ order: r.PowerOnOrder, deviceId: devId, delay: r.NextDevicePowerOnDelay ?? null });
+      }
+      if (typeof r.PowerOffOrder === "number") powerOff.push({ order: r.PowerOffOrder, deviceId: devId });
+    }
+    powerOn.sort((a, b) => a.order - b.order);
+    powerOff.sort((a, b) => a.order - b.order);
+    return { powerOn, powerOff };
+  };
+
+  it("is a known job, last in power order, with a 1s default wait", () => {
+    const entry = ROLE_TYPES.find((r) => r.type === POWER_ONLY_ROLE_TYPE);
+    assert.equal(entry?.label, "Also turn on with this activity");
+    assert.equal(entry?.hint, "Turns on and off with the activity, nothing else");
+    assert.equal(ROLE_RANK.get(POWER_ONLY_ROLE_TYPE), ROLE_TYPES.length - 1);
+    assert.equal(defaultPowerDelay(POWER_ONLY_ROLE_TYPE), 1000);
+  });
+
+  it("stays in the picker after use while other jobs hide once used", () => {
+    const roles = [role(TV, "DisplayActivityRole"), role(SHIELD, POWER_ONLY_ROLE_TYPE)];
+    const free = freeJobTypes(roles).map((t) => t.type);
+    assert.ok(free.includes(POWER_ONLY_ROLE_TYPE), "power-only stays available");
+    assert.ok(!free.includes("DisplayActivityRole"), "used jobs hide");
+    assert.ok(free.includes("VolumeActivityRole"), "unused jobs stay");
+    // Even with every job used, power-only is still offered.
+    const all = ROLE_TYPES.map((t, i) => role(String(100 + i), t.type));
+    assert.deepEqual(freeJobTypes(all).map((t) => t.type), [POWER_ONLY_ROLE_TYPE]);
+  });
+
+  it("two power-only devices get ordered power entries and no SelectedInput", () => {
+    const draft = {
+      name: "TV with Ambilight",
+      type: 1,
+      roles: [
+        role(SHIELD, POWER_ONLY_ROLE_TYPE),
+        role(ANDROID_TV, POWER_ONLY_ROLE_TYPE),
+        { deviceId: TV, roleType: "DisplayActivityRole", input: "HDMI 2", powerDelay: "" },
+      ],
+      buttons: {},
+    };
+    const graph = buildActivityGraph({ config: FIXTURE, draft, editId: null });
+    const roles = savedRoles(graph, graph.activityId);
+    assert.equal(roles.length, 3);
+    const byDevice = new Map(roles.map((r) => [String(r["DeviceId-"]), r]));
+    // Display first by rank, then power-only devices in added order.
+    assert.equal(byDevice.get(TV).PowerOnOrder, 1);
+    assert.equal(byDevice.get(SHIELD).PowerOnOrder, 2);
+    assert.equal(byDevice.get(ANDROID_TV).PowerOnOrder, 3);
+    assert.deepEqual([...byDevice.values()].map((r) => r.PowerOffOrder).sort(), [1, 2, 3]);
+    assert.equal(byDevice.get(TV).NextDevicePowerOnDelay, 2500);
+    assert.equal(byDevice.get(SHIELD).NextDevicePowerOnDelay, 1000);
+    assert.equal(byDevice.get(ANDROID_TV).NextDevicePowerOnDelay, 1000);
+    assert.equal(byDevice.get(TV).SelectedInput?.Name, "HDMI 2");
+    assert.equal(byDevice.get(SHIELD).SelectedInput, null);
+    assert.equal(byDevice.get(ANDROID_TV).SelectedInput, null);
+    assert.equal(byDevice.get(SHIELD).__type, POWER_ONLY_ROLE_TYPE);
+  });
+
+  it("a power-only row on a device with an input still carries no SelectedInput", () => {
+    const draft = {
+      name: "TV twice",
+      type: 1,
+      roles: [
+        { deviceId: TV, roleType: "DisplayActivityRole", input: "HDMI 2", powerDelay: "" },
+        { deviceId: TV, roleType: POWER_ONLY_ROLE_TYPE, input: "HDMI 2", powerDelay: "" },
+      ],
+      buttons: {},
+    };
+    const graph = buildActivityGraph({ config: FIXTURE, draft, editId: null });
+    const roles = savedRoles(graph, graph.activityId);
+    const powerRows = roles.filter((r) => r.__type === POWER_ONLY_ROLE_TYPE);
+    assert.equal(powerRows.length, 1);
+    assert.equal(powerRows[0].SelectedInput, null);
+    // One device powers once: both rows share its order.
+    assert.equal(
+      powerRows[0].PowerOnOrder,
+      roles.find((r) => r.__type === "DisplayActivityRole").PowerOnOrder,
+    );
+  });
+
+  it("never supplies button suggestions", () => {
+    const roles = [role(SHIELD, POWER_ONLY_ROLE_TYPE), role(ANDROID_TV, POWER_ONLY_ROLE_TYPE)];
+    for (const key of ["VolumeUp", "ChannelUp", "Number1", "Play", "Menu", "Select"]) {
+      assert.equal(preferredDeviceForButtonKey(key, roles), "", key);
+    }
+    assert.deepEqual(deriveDefaultButtons(roles, []), {});
+  });
+
+  it("advanced editor accepts it and ignores it in function maps", () => {
+    const editorSrc = readFileSync(join(ROOT, "../../../payload/web/activity-ui.js"), "utf8");
+    assert.ok(editorSrc.includes('["PowerOnlyActivityRole", "Also turn on with this activity"]'));
+    const context = { __HARMONY_ACTIVITY_TEST__: {} };
+    vm.createContext(context);
+    vm.runInContext(editorSrc, context, { filename: "activity-ui.js" });
+    const api = context.__HARMONY_ACTIVITY_TEST__.api;
+    const activity = {
+      "Id-": 900001,
+      Name: "Ambilight test",
+      ActivityDisplayName: "Ambilight test",
+      ActivityOrder: 0,
+      Type: 1,
+      ActivityGroup: 1,
+      Roles: [
+        { "DeviceId-": 74521691, SelectedInput: { ChannelNumber: null, "Id-": 910011, Name: "HDMI 2" }, PowerOffOrder: 1, __type: "DisplayActivityRole", PowerOnOrder: 1, NextDevicePowerOnDelay: 2500, "Id-": 910001 },
+        { "DeviceId-": 81897247, SelectedInput: null, PowerOffOrder: 2, __type: POWER_ONLY_ROLE_TYPE, PowerOnOrder: 2, NextDevicePowerOnDelay: 1000, "Id-": 910002 },
+        { "DeviceId-": 93111391, SelectedInput: null, PowerOffOrder: 3, __type: POWER_ONLY_ROLE_TYPE, PowerOnOrder: 3, NextDevicePowerOnDelay: 1000, "Id-": 910003 },
+      ],
+    };
+    const deviceMap = (deviceId, groupName) => ({
+      UIModeName: `Functions.Device.${deviceId}`,
+      __type: "DeviceFunctionMap",
+      "DeviceId-": deviceId,
+      FunctionGroups: [{ Name: groupName, Functions: [{ "DeviceId-": deviceId, Name: "Probe" }] }],
+    });
+    api.state.config = {
+      deviceList: FIXTURE.deviceList,
+      activityList: { Activities: [activity] },
+      mapList: { ButtonMaps: [{
+        "ButtonMapId-": 60000001,
+        "ActivityId-": 900001,
+        "RemoteId-": 10,
+        "SurfaceId-": 1,
+        "ButtonMapSurfaceId-": 1,
+        ButtonMapIdentifier: "16414Activity900001",
+        __type: "ActivityButtonMap",
+        Buttons: [],
+        Sequences: [],
+      }] },
+      functionList: { FunctionMaps: [
+        {
+          UIModeName: "Functions.UserConfigurator.900001",
+          __type: "ActivityFunctionMap",
+          "ActivityId-": 900001,
+          FunctionGroups: [],
+        },
+        deviceMap(74521691, "DisplayMode"),
+        deviceMap(81897247, "Volume"),
+      ] },
+    };
+    api.resetIdPool();
+    assert.doesNotThrow(() => api.validateGraph());
+    // The power-only device's Volume group must not leak into the activity map.
+    const withPower = api.composeActivityFunctionMap(activity);
+    const withoutPower = api.composeActivityFunctionMap({ ...activity, Roles: [activity.Roles[0]] });
+    assert.deepEqual(withPower.FunctionGroups, withoutPower.FunctionGroups);
+    assert.ok(withPower.FunctionGroups.some((g) => g.Name === "DisplayMode"), "display groups still route");
+    assert.ok(!withPower.FunctionGroups.some((g) => g.Name === "Volume"), "power-only groups never route");
+    // Round-trips through JSON with inputs still null.
+    const roundTripped = JSON.parse(JSON.stringify(activity));
+    const powerRows = roundTripped.Roles.filter((r) => r.__type === POWER_ONLY_ROLE_TYPE);
+    assert.equal(powerRows.length, 2);
+    assert.ok(powerRows.every((r) => r.SelectedInput === null));
+  });
+
+  it("stock loader logic powers each power-only device on at start and off at end", () => {
+    const draft = {
+      name: "TV with Ambilight",
+      type: 1,
+      roles: [
+        { deviceId: TV, roleType: "DisplayActivityRole", input: "HDMI 2", powerDelay: "" },
+        role(SHIELD, POWER_ONLY_ROLE_TYPE),
+        role(ANDROID_TV, POWER_ONLY_ROLE_TYPE),
+      ],
+      buttons: {},
+    };
+    const graph = buildActivityGraph({ config: FIXTURE, draft, editId: null });
+    const activity = graph.activityList.Activities.find((a) => String(a["Id-"]) === String(graph.activityId));
+    const { powerOn, powerOff } = stockLoaderPower(activity);
+    assert.deepEqual(powerOn.map((p) => p.deviceId), [TV, SHIELD, ANDROID_TV]);
+    assert.deepEqual(powerOff.map((p) => p.deviceId), [TV, SHIELD, ANDROID_TV]);
+    assert.deepEqual(powerOn.map((p) => p.delay), [2500, 1000, 1000]);
   });
 });
