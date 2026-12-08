@@ -101,6 +101,8 @@ const before = fileMd5("/data/codex/bin/codex_hbus");
 r = apply(stage("b", [{ dest: "/data/codex/bin/codex_hbus", body: Buffer.from("x"), md5: "0".repeat(32) }]));
 check("RESULT nothing-changed", r.result.startsWith("RESULT nothing-changed"), r.log);
 check("codex_hbus untouched", fileMd5("/data/codex/bin/codex_hbus") === before);
+check("a refused update keeps its plan and log, not the staged files",
+  root("ls /var/volatile/codex-update-b").trim().split(/\s+/).sort().join(" ") === "log plan");
 
 console.log("\n== flash write fails half way (phase 1)");
 root("rm -rf /data/codex/notadir; : > /data/codex/notadir");
@@ -121,6 +123,8 @@ r = apply(stage("d", [
 check("RESULT rolled-back", r.result.startsWith("RESULT rolled-back"), r.log);
 check("codex_hbus restored, the new file removed",
   fileMd5("/data/codex/bin/codex_hbus") === before && root("[ -e /data/codex/bin/codex_brand_new ] && echo y || echo n").trim() === "n");
+check("a successful rollback releases both new and rollback copies",
+  root("ls /var/volatile/codex-update-d").trim().split(/\s+/).sort().join(" ") === "done log plan");
 
 console.log("\n== plugin change: reboot instead of restart");
 const rebootsBefore = JSON.parse(execFileSync("curl", ["-s", `${CTRL}/status`], { encoding: "utf8" })).rebootCount ?? 0;

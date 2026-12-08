@@ -89,8 +89,24 @@ status() {
   if [ -f "$R/etc/melodious-off" ] || [ -f "$R/data/codex/melodious-off" ]; then echo "melodious off"; fi
 }
 
+valid_update_stage() {
+  case "$1" in
+    "$R/var/volatile/codex-update-"*) ;;
+    *) return 1 ;;
+  esac
+  case "${1#"$R/var/volatile/codex-update-"}" in
+    ''|*[!a-zA-Z0-9_-]*) return 1 ;;
+  esac
+  # Physical paths reject both a symlink at the stage and one in its parents.
+  [ "$(cd -P "$1" 2>/dev/null && pwd -P)" = "$1" ]
+}
+
 apply() {
   S=$1
+  if ! valid_update_stage "$S"; then
+    echo "Invalid hub update staging folder: $S" >&2
+    return 2
+  fi
   LOG=$S/log
   PLAN=$S/plan
   say() { echo "$*" >> "$LOG"; }
@@ -101,6 +117,7 @@ apply() {
   release_staging() { rm -rf "$S/files" "$S/rb"; }
 
   rollback() {
+    local ok dest name
     say "STEP rolling back"
     ok=1
     # newest first
@@ -111,12 +128,15 @@ apply() {
         [ "$(md5_of "$dest")" = "$(cat "$S/rb/$name.md5")" ] || ok=0
       elif [ -f "$S/rb/$name.absent" ]; then
         rm -f "$dest" || ok=0
+      else
+        ok=0
       fi
     done
     [ "$ok" = 1 ]
   }
 
   remove_new_copies() {
+    local md5 mode reboot name dest
     while read md5 mode reboot name dest; do rm -f "$dest.codex-new"; done < "$PLAN"
   }
 
@@ -189,18 +209,25 @@ apply() {
   cleanup_legacy "$S"
 
   say "STEP backing up"
-  mkdir -p "$S/rb"
+  if ! mkdir -p "$S/rb"; then
+    release_staging
+    result nothing-changed "Couldn't create the rollback folder. Nothing changed."
+    return 1
+  fi
   while read md5 mode reboot name dest; do
     if [ -f "$dest" ]; then
-      cp -p "$dest" "$S/rb/$name" && md5_of "$dest" > "$S/rb/$name.md5"
-      if [ "$(md5_of "$S/rb/$name")" != "$(cat "$S/rb/$name.md5")" ]; then
-        release_staging
-        result nothing-changed "Couldn't make a safe copy of $dest. Nothing changed."
-        return 1
+      old_md5=$(md5_of "$dest")
+      if [ -n "$old_md5" ] && cp -p "$dest" "$S/rb/$name" &&
+         [ "$(md5_of "$S/rb/$name")" = "$old_md5" ] &&
+         echo "$old_md5" > "$S/rb/$name.md5"; then
+        continue
       fi
-    else
-      : > "$S/rb/$name.absent"
+    elif echo absent > "$S/rb/$name.absent"; then
+      continue
     fi
+    release_staging
+    result nothing-changed "Couldn't make a safe copy of $dest. Nothing changed."
+    return 1
   done < "$PLAN"
 
   # Bounded handoff backup on flash, the installer's format, newest 3 kept.
@@ -246,8 +273,11 @@ apply() {
   while read md5 mode reboot name dest; do
     if ! mv -f "$dest.codex-new" "$dest"; then
       remove_new_copies
-      if rollback; then release_staging; result rolled-back "Couldn't put $dest in place, so the hub went back to its previous software."
-      else result rollback-failed "Couldn't put $dest in place and couldn't restore everything. Staging kept at $S for the installer."
+      if rollback; then
+        release_staging
+        result rolled-back "Couldn't put $dest in place, so the hub went back to its previous software."
+      else
+        result rollback-failed "Couldn't put $dest in place and couldn't restore everything. Staging kept at $S for the installer."
       fi
       return 1
     fi
@@ -270,7 +300,7 @@ apply() {
   say "STEP restarting"
   start_services
   if healthy; then
-    rm -rf "$S/files" "$S/rb"
+    release_staging
     result ok restarted
     return 0
   fi
