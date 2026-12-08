@@ -775,6 +775,7 @@ const ROLE_LABELS = {
   PlayMediaActivityRole: "Plays music",
   ChannelChangingActivityRole: "Changes channels",
   KeyboardTextEntryActivityRole: "Keyboard / typing",
+  PowerOnlyActivityRole: "Also turn on with this activity",
 };
 
 /** The job a role does, phrased the way the app does. */

@@ -32,6 +32,15 @@ and a user reports the Harmony Elite works.**
 | Other remotes that pair with the hub | Expected to work, but not yet tested. Features that need a screen apply only to remotes that have one. To see which model a paired remote is, look up its `EquadID` and `SkinId` in [API.md](API.md#rf-remotes). |
 | Phones, tablets and computers | The web, Android and desktop apps. |
 
+### Remote and hub firmware files
+
+Melodious doesn't update a remote's firmware. If you need Logitech's official firmware files, for a
+remote or a hub, they are indexed at
+[github.com/Ripthulhu/harmony-hub-firmware](https://github.com/Ripthulhu/harmony-hub-firmware), with
+links to Logitech's own download servers. Every remote with a screen (Touch, Ultimate, Ultimate One,
+Ultimate Home, Elite, 950) uses the same 4.15.330 file, SHA-256
+`9bc098744943e86d8b6ddbbd75633ca2bc05970eaa42787b81fa8aa6ef1ed652`.
+
 Two or more remotes of the same model (e.g. two Smart Controls) can share a hub: turn on
 **Settings → Experimental → Multiple remotes of one model** (or install with `--multi-remote on`).
 They share one button setup. See [MULTI_REMOTE.md](MULTI_REMOTE.md).
