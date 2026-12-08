@@ -21,19 +21,6 @@ The desktop Setup Wizard takes a new, reset or second-hand hub all the way from 
 Melodious, fully offline, without ever touching Logitech. Then run it from the hub's web app, the
 Android app, or the desktop app.
 
-### Optional browser remote through a container gateway
-
-This fork's `feat/companion-container` branch adds an optional gateway for
-using the original remote UI on smartphones, tablets, laptops, desktop
-computers and other devices with a compatible modern browser, especially
-where a native app is unavailable. It also offers a browser-based option
-for iPhone users waiting for an officially available app. It was built
-after slow navigation and intermittent hangs/502 errors when accessing the
-hub directly; hub overload is a hypothesis, not an established diagnosis.
-The gateway serves browsers from a separate host and shares one HBus link
-to the hub. See the [gateway guide](web-gateway/README.md) for the motivation,
-owner-built multiarch test image, setup, access requirements and test status.
-
 **Installing Melodious keeps your setup.** Your existing devices, activities and remote button
 bindings stay as they are, including any made with the Logitech app. Melodious runs beside
 Logitech's firmware without reflashing it, the hub backs up its setup before every later save, and
@@ -162,7 +149,7 @@ updating.
 
 | Category | Documents |
 | --- | --- |
-| **User guides** | [Setup Guide](docs/SETUP_GUIDE.md) · [Devices & codes](docs/DEVICES_AND_CODES_GUIDE.md) · [Activities](docs/ACTIVITIES_GUIDE.md) · [Install, update, roll back](docs/INSTALL.md) · [Home Assistant](docs/HOME_ASSISTANT.md) · [Web app](docs/MELODIOUS_WEB_UI.md) · [Android app](Android/README.md) · [Android catalog](docs/ANDROID_CATALOG.md) · [Desktop app](docs/DESKTOP_APP.md) · [iOS app (experimental)](docs/IOS_APP.md) · [Bluetooth keyboard](docs/BLUETOOTH_KEYBOARD.md) · [Network TVs](docs/ANDROID_TV.md) · [LG webOS TV (experimental)](docs/WEBOS_TV.md) · [Switch 2 wake](docs/SWITCH2_WAKE.md) · [Remote backgrounds](docs/REMOTE_BACKGROUNDS.md) · [Activity icons and favorite logos](docs/REMOTE_IMAGES.md) · [Docker and Unraid](UNRAID.md) |
+| **User guides** | [Setup Guide](docs/SETUP_GUIDE.md) · [Devices & codes](docs/DEVICES_AND_CODES_GUIDE.md) · [Activities](docs/ACTIVITIES_GUIDE.md) · [Install, update, roll back](docs/INSTALL.md) · [Home Assistant](docs/HOME_ASSISTANT.md) · [Web app](docs/MELODIOUS_WEB_UI.md) · [Android app](Android/README.md) · [Android catalog](docs/ANDROID_CATALOG.md) · [Desktop app](docs/DESKTOP_APP.md) · [iOS app (experimental)](docs/IOS_APP.md) · [Bluetooth keyboard](docs/BLUETOOTH_KEYBOARD.md) · [Network TVs](docs/ANDROID_TV.md) · [LG webOS TV (experimental)](docs/WEBOS_TV.md) · [Switch 2 wake](docs/SWITCH2_WAKE.md) · [Remote backgrounds](docs/REMOTE_BACKGROUNDS.md) · [Activity icons and favorite logos](docs/REMOTE_IMAGES.md) · [Docker and Unraid](UNRAID.md) · [Web gateway (optional)](web-gateway/README.md) |
 | **Remotes & hardware** | [Compatibility](docs/COMPATIBILITY.md) · [Home control buttons](docs/HOME_CONTROL_BUTTONS.md) · [Two remotes with screens](docs/TWO_SCREEN_REMOTES.md) · [Multiple remotes (experimental)](docs/MULTI_REMOTE.md) · [Fresh hub activation](docs/FRESH_HUB_ACTIVATION.md) · [Root tool](tools/hub-root/README.md) · [USB Ethernet (experimental)](docs/USB_ETHERNET.md) · [BusyBox](docs/BUSYBOX.md) |
 | **Technical reference** | [Architecture](docs/ARCHITECTURE.md) · [HTTP API](docs/API.md) · [Protocols](docs/PROTOCOLS.md) · [Security](docs/SECURITY.md) · [Antivirus detections](docs/ANTIVIRUS.md) · [Touch editor](docs/TOUCH_EDITOR.md) · [Design system](DESIGN.md) · [Catalog CLI](tools/catalog/README.md) · [HA devices design](docs/HA_DEVICES_DESIGN.md) |
 | **Development** | [Building](docs/BUILD.md) · [CI](docs/CI.md) · [CI/build/release design](docs/CI_BUILD_RELEASE_DESIGN.md) · [Releasing](docs/RELEASING.md) · [Desktop app source](desktop/README.md) · [Simulator](tools/webui-sim/README.md) · [Hub emulator](tools/hub-emu/README.md) · [Hardware regression](tools/hw-regression/README.md) · [Contributing](CONTRIBUTING.md) |

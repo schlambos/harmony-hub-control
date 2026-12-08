@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Smoke test for restore_backup.ps1 (#300).
 
-There is no PowerShell on a CI Linux runner, so this reads the script, applies
-PowerShell's own expansion rules to the remote shell script it sends over SSH,
-and runs the result under sh against a scratch directory (CODEX_RESTORE_ROOT).
+The tests run the remote shell scripts against a scratch directory
+(CODEX_RESTORE_ROOT), and check the actual stdin bytes when pwsh is available.
 
 It covers what the reporter hit on a hub:
   1. the newest-backup lookup used `head`, which the hub's BusyBox lacks;
@@ -22,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -43,6 +43,13 @@ def here_string(text: str) -> str:
     match = re.search(r'^\$restore = @"\n(.*?)\n"@', text, re.S | re.M)
     if not match:
         raise AssertionError("restore_backup.ps1 has no $restore here-string")
+    return match.group(1)
+
+
+def lookup_script() -> str:
+    match = re.search(r"^\s*\$lookup = @'\n(.*?)\n'@", script_text(), re.S | re.M)
+    if not match:
+        raise AssertionError("restore_backup.ps1 has no $lookup here-string")
     return match.group(1)
 
 
@@ -73,10 +80,14 @@ class StaticChecks(unittest.TestCase):
 
 
 class NewestBackupLookup(unittest.TestCase):
-    def test_picks_the_newest_handoff_without_head(self):
-        match = re.search(r'Invoke-Remote "(ls -dt [^"]+)"', script_text())
-        self.assertIsNotNone(match, "no backup lookup command found")
-        command = match.group(1)
+    def run_lookup(self, root: Path):
+        # An empty PATH ensures the stock ash script only needs builtins.
+        return subprocess.run(
+            ["/bin/sh", "-c", lookup_script().replace("/data/codex-backups", remote_quote(str(root)))],
+            capture_output=True, text=True, env={"PATH": ""},
+        )
+
+    def test_picks_the_newest_completed_timestamp_with_shell_builtins(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "codex-backups"
             now = time.time()
@@ -88,29 +99,17 @@ class NewestBackupLookup(unittest.TestCase):
             ):
                 (root / name).mkdir(parents=True)
                 os.utime(root / name, (now - age, now - age))
-            # a PATH with only ls and sed: no head, as on the hub
-            tools = Path(tmp) / "bin"
-            tools.mkdir()
-            for tool in ("ls", "sed"):
-                os.symlink(shutil.which(tool), tools / tool)
-            result = subprocess.run(
-                ["/bin/sh", "-c", command.replace("/data/codex-backups", str(root))],
-                capture_output=True,
-                text=True,
-                env={"PATH": str(tools)},
-            )
+            (root / "webui-handoff-20261205-100000").touch()
+            (root / "webui-handoff-9999-incomplete").mkdir()
+            result = self.run_lookup(root)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.strip(), str(root / "webui-handoff-20261202-100000"))
+            self.assertEqual(result.stdout.strip(), str(root / "webui-handoff-20261203-100000"))
 
     def test_no_backup_gives_an_empty_answer(self):
-        match = re.search(r'Invoke-Remote "(ls -dt [^"]+)"', script_text())
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "codex-backups").mkdir()
-            result = subprocess.run(
-                ["/bin/sh", "-c", match.group(1).replace("/data/codex-backups", tmp + "/codex-backups")],
-                capture_output=True,
-                text=True,
-            )
+            root = Path(tmp) / "codex-backups"
+            root.mkdir()
+            result = self.run_lookup(root)
             self.assertEqual(result.returncode, 0)
             self.assertEqual(result.stdout.strip(), "")
 
@@ -223,6 +222,35 @@ class RestoreRun(unittest.TestCase):
         out = self.run_restore()
         self.assertEqual((self.root / "etc/hosts").read_text(), "127.0.0.1\tlocalhost\n")
         self.assertNotIn("removed the Touch sync probe", out)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("pwsh"), "requires pwsh on POSIX")
+    def test_powershell_sends_bomless_lf_script_to_ssh(self):
+        self.stock_backup()
+        # Force CRLF in the copy so this also detects the Windows checkout
+        # failure when run on a host with LF line endings.
+        script = self.base / "restore.ps1"
+        script.write_bytes(script_text().replace("\n", "\r\n").encode())
+        key = self.base / "fake-owner-key"
+        key.touch()
+        ssh = self.shim / "ssh"
+        ssh.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "assert sys.argv[-2:] == ['root@192.0.2.10', 'sh -s'], sys.argv\n"
+            "program = sys.stdin.buffer.read()\n"
+            "assert program.startswith(b'set -e\\n') and b'\\r' not in program\n"
+            "sys.exit(subprocess.run(['/bin/sh', '-s'], input=program, check=False).returncode)\n"
+        )
+        ssh.chmod(0o755)
+        run = subprocess.run(
+            ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script),
+             "-HubHost", "192.0.2.10", "-KeyPath", str(key), "-BackupDir", str(self.backup), "-NoPrompt"],
+            capture_output=True, text=True, check=False, timeout=20,
+            env={**os.environ, "PATH": f"{self.shim}{os.pathsep}{os.environ['PATH']}",
+                 "CODEX_RESTORE_ROOT": str(self.root)},
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual((self.root / RCS).read_text(), "#!/bin/sh\n# Logitech boot\n")
 
 
 if __name__ == "__main__":

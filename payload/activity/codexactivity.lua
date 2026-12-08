@@ -969,7 +969,7 @@ local function commitActivityResources(request)
   -- The save is published; icons only the old list used can go.
   local pruned, pruneError = pcall(remoteImages.pruneActivityIcons, oldActivities.resource, request.activityList)
   if not pruned then
-    log.warning("codexactivity: could not remove unused activity icons:", tostring(pruneError))
+    log.notice("codexactivity: could not remove unused activity icons:", tostring(pruneError))
   end
 
   return {
@@ -3262,7 +3262,7 @@ do
       end
     end)
     if not pruned then
-      log.warning("codexactivity: could not remove unused favorite logos")
+      log.notice("codexactivity: could not remove unused favorite logos")
     end
 
     bumpRevision(true)
