@@ -2,7 +2,7 @@
 set -eu
 
 case "$1" in
-    network|cache)
+    network|cache|migration)
         if grep -q '^overlay ' /proc/mounts; then exit 1; fi
         test ! -e /data
         test ! -e /var/k6-restore-ready
@@ -10,7 +10,7 @@ case "$1" in
         if [ "$1" = network ]; then
             grep -q ' /mnt/mtd4 jffs2 ro' /proc/mounts
         else
-            test -s /var/k6-module-store-unavailable
+            if [ "$1" = cache ]; then test -s /var/k6-module-store-unavailable; fi
             grep -q ' /mnt/mtd4 jffs2 rw' /proc/mounts
         fi
         if grep -q '/dev/mtdblock5 ' /proc/mounts; then exit 1; fi

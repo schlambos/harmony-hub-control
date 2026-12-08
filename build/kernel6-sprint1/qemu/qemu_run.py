@@ -24,6 +24,7 @@ def main():
     ap.add_argument('--seconds', type=float, required=True)
     ap.add_argument('--send', action='append', default=[])
     ap.add_argument('--expect')
+    ap.add_argument('--finish-on', help='Stop at this serial output, saving flash first if requested.')
     ap.add_argument('--pmemsave')
     ap.add_argument('qemu', nargs=argparse.REMAINDER)
     a = ap.parse_args()
@@ -42,6 +43,7 @@ def main():
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     start = time.time()
     seen_at = None
+    finished = False
     buf = b''
     with open(a.log, 'wb') as log:
         while time.time() - start < a.seconds and p.poll() is None:
@@ -55,6 +57,9 @@ def main():
                 buf = (buf + data)[-65536:]
                 if a.expect and seen_at is None and a.expect.encode() in buf:
                     seen_at = time.time()
+                if a.finish_on and a.finish_on.encode() in buf:
+                    finished = True
+                    break
             now = time.time()
             for s in sends:
                 when, text = s
@@ -79,6 +84,8 @@ def main():
                 print(f'qemu_run: monitor: {e}')
         elif mon:
             print('qemu_run: QEMU already exited, no memory saved')
+        elif finished and p.poll() is None:
+            p.terminate()
         try:
             p.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -90,7 +97,7 @@ def main():
         monitor_dir.cleanup()
         if not os.path.isfile(a.pmemsave.split(':', 2)[2]):
             return 1
-    return int(bool(a.expect and seen_at is None))
+    return int(bool((a.expect and seen_at is None) or (a.finish_on and not finished)))
 
 
 if __name__ == '__main__':

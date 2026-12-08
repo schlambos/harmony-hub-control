@@ -15,6 +15,8 @@
 #                         and only mtd4 changes
 #   qemu_test.sh recovery reject a real read-only mtd4, test recovery Wi-Fi/SSH, and flatten
 #                         copies of mtd4 in planned and serial recovery boots
+#   qemu_test.sh migration exercise flat, migrated, mixed, low-space and power-cut data layouts
+#   qemu_test.sh recovery-ap start the Melodious recovery AP on the nl80211 radio
 #   qemu_test.sh store    clean and second-set boots, corrupted and mislabeled stores
 #   qemu_test.sh capacity stage both Hub sets on a copy of live mtd5 and reclaim space on mtd4
 #   qemu_test.sh mtd-rw   tools/mtd-rw on read-only partitions: refusal, mtd5 only, stage, re-verify
@@ -263,6 +265,156 @@ test_recovery() {
     printf '\nRESULT recovery_flash_unchanged=OK\n' | tee -a "$R/recovery-network.log"
 }
 
+migration_fixture() {
+    local mode="$1" source="$2" target="$3" limit="${4:-0}"
+    local dir="$T/migration-fixture" initrd="$T/migration-fixture.cpio"
+    initramfs "$dir" "$HERE/migration_fixture.sh" "$initrd" \
+        sh mount umount mkdir rmdir mv cat ln chmod df awk dd sync sleep
+    mkdir -p "$dir/fixture"
+    printf '%s\n' "$mode" > "$dir/fixture/migration-mode"
+    printf '%s\n' "$limit" > "$dir/fixture/migration-free-kib"
+    (cd "$dir" && find . | cpio -o -H newc --quiet) > "$initrd"
+    rm -f "$target"
+    python3 "$HERE/qemu_run.py" --log "$R/migration-fixture-$mode-$limit.log" --seconds 45 \
+        --finish-on "RESULT migration_fixture=OK" --pmemsave "$FLASH_ADDR:0x1000000:$target" -- \
+        "${QEMU[@]}" -serial null -serial stdio -initrd "$initrd" \
+        -device loader,file="$source",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_DATA_RW"
+    grep -a '/dev/mtdblock4 ' "$R/migration-fixture-$mode-$limit.log" | tail -n 1
+}
+
+migration_normal_boot() {
+    local name="$1" input="$2" check="$3" output="${4:-}"
+    local log="$R/migration-$name.log"
+    local save=()
+    if [ -n "$output" ]; then
+        rm -f "$output"
+        save=(--pmemsave "$FLASH_ADDR:0x1000000:$output")
+    fi
+    python3 "$HERE/qemu_run.py" --log "$log" --seconds "${BOOT_SECONDS:-65}" \
+        --expect "handing over to stock /sbin/init" --send '+12:\r' \
+        --send "+14:$check && echo RESULT migration_$name=O\"\"K\r" \
+        --finish-on "RESULT migration_$name=OK" "${save[@]}" -- \
+        "${QEMU[@]}" -serial null -serial stdio \
+        -device loader,file="$input",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_DATA_RW" ||
+        { tail -n 28 "$log"; return 1; }
+    guest_result "migration_$name" "$log"
+}
+
+migration_recovery_boot() {
+    local name="$1" input="$2" output="${3:-}"
+    local log="$R/migration-$name.log"
+    local save=()
+    if [ -n "$output" ]; then
+        rm -f "$output"
+        save=(--pmemsave "$FLASH_ADDR:0x1000000:$output")
+    fi
+    python3 "$HERE/qemu_run.py" --log "$log" --seconds "${BOOT_SECONDS:-85}" \
+        --expect "recovery root ready" --send '+1:\r' --send "+3:/bin/sh /fixture/migration.sh $name\r" \
+        --finish-on "RESULT migration_$name=OK" "${save[@]}" -- \
+        "${QEMU[@]}" -serial null -serial stdio -initrd "$T/migration-recovery.cpio" \
+        -device loader,file="$input",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_DATA_RW" ||
+        { tail -n 28 "$log"; return 1; }
+    if grep -aq 'handing over to stock /sbin/init' "$log"; then return 1; fi
+    guest_result "migration_$name" "$log"
+}
+
+test_migration() {
+    local base="$T/migration-base.bin" prepared="$T/migration-prepared.bin"
+    local fixture="$T/migration-input.bin" after="$T/migration-after.bin"
+    local checks='test "$(cat /data/resources/MapList.json)" = "flat map" && test -L /data/resources/dangling && test -d /data/resources/empty'
+    local mixed='test "$(cat /data/resources/MapList.json)" = "upper map" && test "$(cat /data/resources/unique)" = "flat-only sibling" && test "$(cat /data/resources/keep)" = "upper-only sibling"'
+    local mode
+    flash_image "$base"
+    cache_fixture migration-cache "$base" "$prepared" credentials "$OUT_DIR/qemu-modules.tar"
+    mkdir -p "$T/migration-tests/fixture"
+    cp "$HERE/migration_check.sh" "$T/migration-tests/fixture/migration.sh"
+    recovery_initrd "$T/migration-tests" "$T/migration-recovery.cpio"
+
+    for mode in ${MIGRATION_MODES:-clean mixed collision floor cut}; do
+        case "$mode" in
+            clean)
+                migration_fixture clean "$prepared" "$fixture"
+                migration_normal_boot clean "$fixture" "$checks" "$after"
+                migration_normal_boot migrated "$after" "$checks"
+                ;;
+            mixed)
+                migration_fixture mixed "$prepared" "$fixture"
+                migration_normal_boot mixed "$fixture" "$mixed"
+                ;;
+            collision)
+                migration_fixture collision "$prepared" "$fixture"
+                migration_recovery_boot collision "$fixture" "$after"
+                migration_normal_boot resolved "$after" "$mixed"' && test "$(cat /.k6-flat-conflicts.1/data/resources/MapList.json)" = "flat map"'
+                ;;
+            floor)
+                migration_fixture floor "$prepared" "$fixture" "${MIGRATION_LOW_KIB:-124}"
+                migration_recovery_boot floor "$fixture"
+                migration_fixture floor "$prepared" "$fixture" "${MIGRATION_FIT_KIB:-136}"
+                migration_normal_boot floor_fit "$fixture" "$mixed"
+                ;;
+            cut)
+                local cut_kernel="${MIGRATION_CUT_KERNEL:-$OUT_DIR/vmlinux-malta-migration-cut}"
+                local cut_qemu=("${QEMU[@]}")
+                cut_qemu[${#cut_qemu[@]}-1]="$cut_kernel"
+                test -s "$cut_kernel"
+                migration_fixture cut "$prepared" "$fixture"
+                rm -f "$after"
+                python3 "$HERE/qemu_run.py" --log "$R/migration-cut.log" --seconds 45 \
+                    --finish-on "migration fixture: paused after one leaf" \
+                    --pmemsave "$FLASH_ADDR:0x1000000:$after" -- \
+                    "${cut_qemu[@]}" -serial null -serial stdio \
+                    -device loader,file="$fixture",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_DATA_RW"
+                if grep -aq 'handing over to stock /sbin/init' "$R/migration-cut.log"; then return 1; fi
+                cmp -s "$fixture" "$after" && return 1
+                migration_normal_boot resumed "$after" "$checks"
+                ;;
+            *) return 2 ;;
+        esac
+    done
+}
+
+test_recovery_ap() {
+    local base="$T/recovery-ap-base.bin" prepared="$T/recovery-ap-prepared.bin"
+    local fixture="$T/recovery-ap-fixture" initrd="$T/recovery-ap-fixture.cpio"
+    local check='cp /data/codex/recovery_ap.sh /tmp/recovery_ap.sh && sh /tmp/recovery_ap.sh start; sleep 10; /usr/sbin/wpa_cli -p /var/run/codex_wpa_ap -i ath0 status; ifconfig ath0; pidof codex_dhcpd; pidof codex_portal; cat /cache/codex-recovery.log; /data/codex/bin/busybox-extra wget -q -O - http://192.168.76.1/ | grep -q "Harmony" && /usr/sbin/wpa_cli -p /var/run/codex_wpa_ap -i ath0 status | grep -q "^mode=AP" && ifconfig ath0 | grep -q "inet addr:192.168.76.1" && pidof codex_dhcpd >/dev/null && pidof codex_portal >/dev/null && echo RESULT recovery_ap_runtime=O""K'
+    flash_image "$base"
+    cache_fixture recovery-ap-cache "$base" "$prepared" credentials "$OUT_DIR/qemu-modules.tar"
+    initramfs "$fixture" "$HERE/migration_fixture.sh" "$initrd" \
+        sh mount umount mkdir rmdir mv cp cat ln chmod df awk dd sync sleep
+    mkdir -p "$fixture/fixture"
+    printf '%s\n' mixed > "$fixture/fixture/migration-mode"
+    printf '%s\n' 0 > "$fixture/fixture/migration-free-kib"
+    script_path="${RECOVERY_AP_SCRIPT:-$HERE/../../payload/scripts/recovery_ap.sh}"
+    cp "$script_path" "$fixture/fixture/recovery_ap.sh"
+    cp "$(dirname "$script_path")/../bin/codex_dhcpd" "$(dirname "$script_path")/../bin/codex_portal" "$(dirname "$script_path")/../bin/busybox-extra" "$fixture/fixture/"
+    # migration_fixture only stages data; insert the script copy before its
+    # final sleep loop, or it would never run.
+    python3 - "$fixture/init" <<'EOF'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+insert = ("mkdir -p /mnt/data/upper/data/codex/bin\n"
+          "cp /fixture/recovery_ap.sh /mnt/data/upper/data/codex/recovery_ap.sh\n"
+          "cp /fixture/codex_dhcpd /fixture/codex_portal /fixture/busybox-extra /mnt/data/upper/data/codex/bin/\n"
+          "chmod 755 /mnt/data/upper/data/codex/recovery_ap.sh /mnt/data/upper/data/codex/bin/codex_dhcpd /mnt/data/upper/data/codex/bin/codex_portal /mnt/data/upper/data/codex/bin/busybox-extra\n")
+anchor = "cd /\numount /mnt/data"
+assert anchor in text
+open(path, "w").write(text.replace(anchor, insert + anchor))
+EOF
+    (cd "$fixture" && find . | cpio -o -H newc --quiet) > "$initrd"
+    rm -f "$T/recovery-ap-input.bin"
+    python3 "$HERE/qemu_run.py" --log "$R/recovery-ap-fixture.log" --seconds 45 \
+        --finish-on "RESULT migration_fixture=OK" --pmemsave "$FLASH_ADDR:0x1000000:$T/recovery-ap-input.bin" -- \
+        "${QEMU[@]}" -serial null -serial stdio -initrd "$initrd" \
+        -device loader,file="$prepared",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_DATA_RW"
+    python3 "$HERE/qemu_run.py" --log "$R/recovery-ap.log" --seconds "${BOOT_SECONDS:-80}" \
+        --expect "handing over to stock /sbin/init" --send '+18:\r' \
+        --send "+22:$check\r" --finish-on "RESULT recovery_ap_runtime=OK" -- \
+        "${QEMU[@]}" -serial null -serial stdio \
+        -device loader,file="$T/recovery-ap-input.bin",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_DATA_RW"
+    guest_result recovery_ap_runtime "$R/recovery-ap.log"
+}
+
 test_store() {
     local base="$T/store-base.bin" one="$T/store-one.bin" two="$T/store-two.bin"
     local id next fixture="$T/store-bundle" mode flash log modules
@@ -389,8 +541,10 @@ case "${1:-all}" in
     fs) test_fs ;;
     boot|rw) test_rw ;;
     recovery) test_recovery ;;
+    migration) test_migration ;;
+    recovery-ap) test_recovery_ap ;;
     store) test_store ;;
     capacity) test_capacity ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|recovery|store|capacity|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|recovery|migration|recovery-ap|store|capacity|all" >&2; exit 1 ;;
 esac

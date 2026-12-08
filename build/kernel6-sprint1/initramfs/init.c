@@ -116,6 +116,9 @@ static int boot_option(const char *option)
 #ifndef __NR_readlink
 #define __NR_readlink 4085
 #endif
+#ifndef __NR_renameat2
+#define __NR_renameat2 4351
+#endif
 
 static int exists(const char *path)
 {
@@ -125,52 +128,7 @@ static int exists(const char *path)
 	return !access(path, F_OK) || my_syscall3(__NR_readlink, path, target, sizeof(target)) >= 0;
 }
 
-/* The stock kernel's initramfs unions mtd4's root over the squashfs (unionfs). Overlayfs needs
- * its upper and work directories side by side on the same file system, so on 6.18 the
- * partition's top level moves into /data/upper (as Harmony-NG's 6.18 /init does). Every boot
- * moves any top-level entry left outside upper/ and work/ (a move cut short by a power loss),
- * and never over one already in upper/. A rename inside JFFS2 writes no file data. */
-static void move_data_into_upper(void)
-{
-	DIR *dir = opendir("/data");
-	struct dirent entry, *result;
-	char from[300], to[300], message[340];
-	int moved = 0;
-
-	if (!dir) {
-		log_message("cannot read /data: no data partition move");
-		return;
-	}
-	if (mkdir("/data/upper", 0755) < 0 && errno != EEXIST)
-		log_message("cannot create /data/upper");
-	if (mkdir("/data/work", 0700) < 0 && errno != EEXIST)
-		log_message("cannot create /data/work");
-	while (!readdir_r(dir, &entry, &result) && result) {
-		const char *name = entry.d_name;
-
-		if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, "upper") ||
-		    !strcmp(name, "work") || !strcmp(name, RESTORE_REQUEST))
-			continue;
-		snprintf(from, sizeof(from), "/data/%s", name);
-		snprintf(to, sizeof(to), "/data/upper/%s", name);
-		if (exists(to)) {
-			snprintf(message, sizeof(message), "data: %s is already in upper/, left at the top", name);
-			log_message(message);
-			continue;
-		}
-		if (my_syscall2(__NR_rename, from, to) < 0) {
-			snprintf(message, sizeof(message), "data: cannot move %s into upper/", name);
-			log_message(message);
-			continue;
-		}
-		moved++;
-	}
-	closedir(dir);
-	if (moved) {
-		snprintf(message, sizeof(message), "data: moved %d top-level entries into upper/", moved);
-		log_message(message);
-	}
-}
+#include "data-migration.h"
 
 /* Wait up to `seconds` for child; kill it if it is still running. Returns its wait status
  * (0 = exited 0), -1 if it had to be killed. */
@@ -415,10 +373,13 @@ static void write_marker(const char *path, const char *message)
 static int copy_data_resource(const char *name, const char *destination, mode_t mode)
 {
 	char path[160];
+	struct statx upper;
 
-	snprintf(path, sizeof(path), "/data/upper/%s", name);
-	if (copy_resource(path, destination, mode) == 0)
-		return 0;
+	if (lookup_entry("/data/upper", &upper) == 1 && S_ISDIR(upper.stx_mode)) {
+		snprintf(path, sizeof(path), "/data/upper/%s", name);
+		if (copy_resource(path, destination, mode) == 0)
+			return 0;
+	}
 	snprintf(path, sizeof(path), "/data/%s", name);
 	return copy_resource(path, destination, mode);
 }
@@ -451,6 +412,7 @@ static void recovery_root(int data_mounted, int restore, int serial_only, int ma
 	write_marker(DATA_UNAVAILABLE,
 		     restore ? "Stock data recovery is active. Melodious cannot be installed.\n" :
 		     cache_failed ? "The matching module set is unavailable. Melodious cannot be installed.\n" :
+		     exists(MIGRATION_REPORT) ? "Data migration is incomplete. Melodious cannot be installed.\n" :
 		     "Persistent data is not writable. Melodious cannot be installed.\n");
 	for (i = 0; i < sizeof(dirs) / sizeof(*dirs); i++) {
 		snprintf(path, sizeof(path), "/root%s", dirs[i]);
@@ -508,6 +470,8 @@ int main(int argc, char **argv)
 
 	if (argc == 2 && !strcmp(argv[1], "restore-stock-data"))
 		return restore_stock_data();
+	if (argc == 2 && !strcmp(argv[1], "resolve-data-conflicts"))
+		return resolve_data_conflicts();
 
 	mount_required("devtmpfs", "/dev", "devtmpfs", 0, NULL);
 	/* No console device until g_serial is loaded (and the kernel console is not
@@ -548,7 +512,12 @@ int main(int argc, char **argv)
 	}
 	if (!data_rw || cache_failed)
 		recovery_root(data_mounted, 0, 0, malta, cache_failed);
-	move_data_into_upper();
+	/* The stock kernel overlays the flat partition. With overlayfs any
+	 * raw entry left beside upper/ is hidden from the running system. */
+	if (migrate_data("/data", 0) != MIGRATION_OK) {
+		log_message("ERROR: data migration incomplete; entering recovery (see " MIGRATION_REPORT ")");
+		recovery_root(data_mounted, 0, 0, malta, 0);
+	}
 	if (mount("overlay", "/newroot", "overlay", 0,
 		  "lowerdir=/root,upperdir=/data/upper,workdir=/data/work,index=off") < 0) {
 		log_message("ERROR: cannot mount persistent overlay; entering recovery");

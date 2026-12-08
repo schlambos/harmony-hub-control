@@ -10,7 +10,8 @@
 #   build.sh malta    vmlinux-malta: QEMU malta big-endian kernel, same source/patches/fs options,
 #                     for the off-hub file system and boot-path tests (qemu/qemu_test.sh)
 #   build.sh busybox  static MIPS BusyBox for the QEMU test initramfs
-#   build.sh qemu-ap  nl80211 supplicant with AP mode for QEMU only
+#   build.sh qemu-ap  standalone nl80211 AP fixture for QEMU
+#   build.sh malta-cut  QEMU-only migration binary that pauses after one move
 #   build.sh all      all three
 #
 # Pinned inputs (checked below): Linux 6.18.65 tarball, BusyBox 1.36.1 tarball, GCC 13.3.0
@@ -160,6 +161,9 @@ build_supplicant() {
     if [ "$variant" = ap ]; then
         echo 'CONFIG_AP=y' >> "$w/wpa_supplicant/.config"
         output="$OUT_DIR/qemu-wpa-ap"
+    elif [ "$variant" = normal ]; then
+        # The module-store supplicant also serves the 6.18 recovery AP.
+        echo 'CONFIG_AP=y' >> "$w/wpa_supplicant/.config"
     elif [ "$variant" = recovery ]; then
         sed -i '/^CONFIG_DEBUG_SYSLOG=/d' "$w/wpa_supplicant/.config"
         cat "$HERE/initramfs/wpa-recovery.config" >> "$w/wpa_supplicant/.config"
@@ -179,8 +183,10 @@ init_flags=(-Os -ffreestanding -fno-pic -fno-stack-protector -fno-ident
             -march=mips32r2 -mabi=32 -G0 -mno-abicalls)
 
 build_initramfs() {
-    local b="$1" set_dir="${2:-}" id="" wpa_src="$WORK/wpa_supplicant-$WPAVER/src"
+    local b="$1" set_dir="${2:-}" variant="${3:-}" id="" wpa_src="$WORK/wpa_supplicant-$WPAVER/src"
     local list="$b/sprint1c-initramfs.list" module
+    local init_extra=()
+    if [ "$variant" = cut ]; then init_extra=(-DK6_MIGRATION_CUT_TEST); fi
     cp "$HERE/initramfs/init.list" "$b/sprint1c-initramfs.list"
     cp "$HERE/initramfs/recovery.sh" "$b/sprint1f-recovery.sh"
     if [ -n "$set_dir" ]; then
@@ -201,7 +207,7 @@ build_initramfs() {
         -c "$wpa_src/crypto/sha256-internal.c" -o "$b/init-sha256.o"
     "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
         -Wl,--build-id=none,--gc-sections -I "$SRC/tools/include/nolibc" -I "$wpa_src/crypto" \
-        -DMODULE_SET_ID="\"$id\"" "$HERE/initramfs/init.c" "$b/init-sha256.o" -o "$b/sprint1c-init"
+        "${init_extra[@]}" -DMODULE_SET_ID="\"$id\"" "$HERE/initramfs/init.c" "$b/init-sha256.o" -o "$b/sprint1c-init"
 }
 
 package_modules() {
@@ -349,6 +355,7 @@ HUB_MODULES="overlay phy-ath79-usb ci_hdrc_usb2 u_serial usb_f_acm usb_f_obex us
 
 build_malta() {
     prepare_source
+    local variant="${1:-}" output="$OUT_DIR/vmlinux-malta"
     local b="$WORK/build-malta" dir="$WORK/build-malta/module-set"
     local mk=(make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS")
     configure "$b" malta_defconfig "$HERE/qemu/malta-test.config"
@@ -393,11 +400,12 @@ EOF
     cp "$WORK/sprint1c-wpa_supplicant" "$dir/wpa_supplicant"
     cp "$dir/load.list" "$b/rescue.list"
     package_modules "$dir" qemu
-    build_initramfs "$b" "$dir"
+    if [ "$variant" = cut ]; then output="$OUT_DIR/vmlinux-malta-migration-cut"; fi
+    build_initramfs "$b" "$dir" "$variant"
     "${mk[@]}" vmlinux \
         > "$b/build.log" 2>&1 || { grep -n -m 30 -i "error" "$b/build.log" >&2; exit 1; }
-    cp "$b/vmlinux" "$OUT_DIR/vmlinux-malta"
-    echo "vmlinux-malta: $(stat -c %s "$OUT_DIR/vmlinux-malta") bytes"
+    cp "$b/vmlinux" "$output"
+    echo "${output##*/}: $(stat -c %s "$output") bytes"
 }
 
 build_busybox() {
@@ -418,6 +426,7 @@ build_busybox() {
 case "${1:-all}" in
     hub) build_supplicant; build_supplicant recovery; build_hub ;;
     malta) build_supplicant; build_supplicant recovery; build_malta ;;
+    malta-cut) build_supplicant; build_supplicant recovery; build_malta cut ;;
     busybox) build_busybox ;;
     supplicant) build_supplicant ;;
     qemu-ap) build_supplicant ap ;;

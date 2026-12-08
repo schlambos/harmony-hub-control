@@ -175,6 +175,26 @@ Melodious 2.5.0. The earlier `62b5f331` image used a RAM upper.
 - **The web app** answers on 8080; all 17 views load with no console error or failed request. The
   LED (`/api/led`) works. Wired Ethernet reports itself unavailable (built for 2.6.31).
 
+## Data migration and recovery AP follow-up
+
+`/init` now merges the flat and `upper/` layouts recursively before the
+overlay is mounted. It never overwrites a different inode: non-conflicting
+entries move with `RENAME_NOREPLACE`, a torn rename's duplicate link is
+dropped, directories are recreated and merged, and free space is measured
+with `statfs` before any move. If entries conflict or space is short, stock
+init does not start; the recovery root lists each conflicting path in
+`/var/k6-data-migration`. From that recovery root,
+`/init resolve-data-conflicts` keeps both copies: the `upper/` copy stays
+live and the flat copy is archived under `upper/.k6-flat-conflicts.<n>/`.
+`qemu/qemu_test.sh migration` proves clean, already-migrated, mixed,
+collision, low-space and power-cut/resumed layouts. The restore-to-stock
+command now removes only the empty `upper/` and `work/` directories.
+
+The Melodious recovery AP also works on the nl80211 radio: when there is no
+MadWifi `wifi0`, `recovery_ap.sh` uses the AP-capable module-store
+`wpa_supplicant` on `ath0`, and the monitor watches the Pimento `button`
+sysfs file when present. `qemu/qemu_test.sh recovery-ap` exercises it.
+
 ## Sprint 1f: recovery when data cannot be mounted read-write
 
 If `mtd4` cannot be mounted read-write or the persistent overlay cannot start,

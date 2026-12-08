@@ -1,10 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* /init restore-stock-data runs only in the recovery root, with no overlay
  * mounted. JFFS2 supports RENAME_NOREPLACE: never copy or overwrite an entry. */
-#ifndef __NR_renameat2
-#define __NR_renameat2 4351
-#endif
-
 static int restore_one(const char *name, int check_only)
 {
 	char from[sizeof(RAW_DATA) + 7 + 256], to[sizeof(RAW_DATA) + 1 + 256];
@@ -59,9 +55,7 @@ static int restore_pass(int check_only)
 
 static int restore_stock_data(void)
 {
-	char *const remove_work[] = { "/bin/rm", "-rf", RAW_DATA "/work", NULL };
-	int status, lock = open(RESTORE_READY, O_RDONLY | O_CLOEXEC);
-	pid_t child;
+	int lock = open(RESTORE_READY, O_RDONLY | O_CLOEXEC);
 
 	if (lock < 0) {
 		fprintf(stderr, "Restore requires the offline mtd4 recovery boot. See tools/hub2-recovery/README.md.\n");
@@ -78,13 +72,11 @@ static int restore_stock_data(void)
 		fprintf(stderr, "Restore stopped: upper/ is not empty or cannot be removed.\n");
 		return 1;
 	}
-	child = fork();
-	if (!child) {
-		execve(remove_work[0], remove_work, env);
-		_exit(127);
-	}
-	if (child < 0 || waitpid(child, &status, 0) != child || status) {
-		fprintf(stderr, "Restore stopped: could not remove overlay work/.\n");
+	/* index=off leaves at most overlayfs' empty inner work directory.
+	 * Refuse unknown content under the reserved name instead of deleting it. */
+	if ((rmdir(RAW_DATA "/work/work") < 0 && errno != ENOENT) ||
+	    (rmdir(RAW_DATA "/work") < 0 && errno != ENOENT)) {
+		fprintf(stderr, "Restore stopped: overlay work/ is not empty or cannot be removed.\n");
 		return 1;
 	}
 	my_syscall0(__NR_sync);
