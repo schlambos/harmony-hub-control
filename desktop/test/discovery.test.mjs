@@ -169,3 +169,50 @@ test("scanSsdp and discoverHubs deduplicate responders and probe /api/system-sta
   assert.equal(hubs[0].host, "10.0.0.21");
   assert.equal(hubs[0].firmware, "4.15.600");
 });
+
+test("discoverHubs scopes each probe's credentials to its own hub", async () => {
+  function createFakeSocket() {
+    const emitter = new EventEmitter();
+    emitter.bind = (_port, cb) => setImmediate(cb);
+    emitter.setBroadcast = () => {};
+    emitter.send = (_buf, _offset, _len, _port, _addr, cb) => {
+      cb?.(null);
+      setImmediate(() => {
+        const pkt = "HTTP/1.1 200 OK\r\nST: urn:myharmony-com:device:harmony:1\r\n\r\n";
+        emitter.emit("message", Buffer.from(pkt), { address: "10.0.0.21" });
+        emitter.emit("message", Buffer.from(pkt), { address: "10.0.0.22" });
+      });
+    };
+    emitter.close = () => {};
+    return emitter;
+  }
+
+  const seenAuth = new Map();
+  await discoverHubs({
+    timeoutMs: 40,
+    createSocket: createFakeSocket,
+    authHeaderFor: (candidate) =>
+      candidate.host === "10.0.0.21" ? "Basic HUB_A_SECRET" : null,
+    requestImpl: (opts, cb) => {
+      const req = new EventEmitter();
+      req.end = () => {
+        setImmediate(() => {
+          seenAuth.set(opts.host, opts.headers.Authorization || null);
+          const res = new EventEmitter();
+          res.statusCode = 200;
+          res.resume = () => {};
+          cb(res);
+          res.emit("data", Buffer.from(JSON.stringify({ firmware: "4.15.600" })));
+          res.emit("end");
+        });
+      };
+      req.destroy = () => {};
+      return req;
+    },
+  });
+
+  assert.deepEqual([...seenAuth.entries()].sort(), [
+    ["10.0.0.21", "Basic HUB_A_SECRET"],
+    ["10.0.0.22", null],
+  ]);
+});

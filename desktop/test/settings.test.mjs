@@ -67,6 +67,7 @@ test("hub password is encrypted with safeStorage and never stored if safeStorage
       safeStorage: makeFakeSafeStorage(true),
     });
 
+    store.setHub({ host: "10.0.0.20", port: 8080 });
     const saved = store.setHubAuth({ username: "admin", password: "secret-password" });
     assert.equal(saved.stored, true);
     assert.equal(saved.header, basicAuthHeader("admin", "secret-password"));
@@ -89,6 +90,14 @@ test("hub password is encrypted with safeStorage and never stored if safeStorage
       username: "admin",
       header: basicAuthHeader("admin", "secret-password"),
     });
+
+    // Credential scoping: the saved header is only returned for its own hub.
+    assert.equal(
+      reloaded.getHubAuthHeader({ host: "10.0.0.20", port: 8080 }),
+      basicAuthHeader("admin", "secret-password")
+    );
+    assert.equal(reloaded.getHubAuthHeader({ host: "10.0.0.21", port: 8080 }), null);
+    assert.equal(reloaded.getHubAuthHeader({ host: "10.0.0.20", port: 8081 }), null);
 
     // When safeStorage is unavailable, nothing is stored
     const dirNoEnc = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-noenc-test-"));

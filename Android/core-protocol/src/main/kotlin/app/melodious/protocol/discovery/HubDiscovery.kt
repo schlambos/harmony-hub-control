@@ -1,6 +1,7 @@
 package app.melodious.protocol.discovery
 
 import app.melodious.protocol.model.HubEndpoint
+import app.melodious.protocol.model.withSavedHubSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -78,21 +79,22 @@ class HubDiscovery(
     suspend fun discoverHubs(
         extraHosts: List<String> = emptyList(),
         ssdpTimeoutMs: Int = 1800,
+        savedHubs: List<HubEndpoint> = emptyList(),
     ): List<HubEndpoint> = withContext(Dispatchers.IO) {
         coroutineScope {
             val ssdpDeferred = async { scanSsdp(ssdpTimeoutMs) }
             val devProbes = DEFAULT_DEV_CANDIDATES.map { candidate ->
-                async { probeCodexWebUi(candidate) }
+                async { probeForDiscovery(candidate, savedHubs) }
             }
             val customProbes = extraHosts.map { host ->
                 async {
-                    probeCodexWebUi(HubEndpoint(name = "Hub ($host)", host = host))
+                    probeForDiscovery(HubEndpoint(name = "Hub ($host)", host = host), savedHubs)
                 }
             }
 
             val ssdpHosts = ssdpDeferred.await()
             val ssdpVerified = ssdpHosts.map { endpoint ->
-                async { probeCodexWebUi(endpoint) ?: endpoint }
+                async { probeForDiscovery(endpoint, savedHubs) ?: endpoint }
             }.awaitAll()
 
             val results = LinkedHashMap<String, HubEndpoint>()
@@ -102,7 +104,7 @@ class HubDiscovery(
 
             // If SSDP multicast is blocked by the router or AP isolation, perform a fast /24 TCP sweep on :8080
             if (results.values.none { !it.isSimulated }) {
-                for (ep in sweepLocalSubnetForCodexWebUi()) {
+                for (ep in sweepLocalSubnetForCodexWebUi(savedHubs)) {
                     results["${ep.host}:${ep.webUiPort}"] = ep
                 }
             }
@@ -114,7 +116,7 @@ class HubDiscovery(
      * Detects the phone's active IPv4 LAN prefix (e.g., `192.168.0`) and sweeps `.1`..`.254` on port 8080
      * with a 180ms TCP connect timeout and 32-way concurrency (~1.2s total) to locate `codex_webui`.
      */
-    private suspend fun sweepLocalSubnetForCodexWebUi(): List<HubEndpoint> = coroutineScope {
+    private suspend fun sweepLocalSubnetForCodexWebUi(savedHubs: List<HubEndpoint> = emptyList()): List<HubEndpoint> = coroutineScope {
         val prefix = detectLocalIpv4Prefix() ?: return@coroutineScope emptyList()
         val semaphore = Semaphore(32)
         (1..254).map { hostOctet ->
@@ -122,7 +124,8 @@ class HubDiscovery(
             async {
                 semaphore.withPermit {
                     if (isTcpPortOpen(ip, 8080, timeoutMs = 180)) {
-                        probeCodexWebUi(HubEndpoint(name = "Hub ($ip)", host = ip, webUiPort = 8080))
+                        val candidate = HubEndpoint(name = "Hub ($ip)", host = ip, webUiPort = 8080)
+                        probeForDiscovery(candidate, savedHubs)
                     } else {
                         null
                     }
@@ -156,8 +159,26 @@ class HubDiscovery(
 
     /**
      * Verify whether `codex_webui` (or `webui-sim`) is answering at `http://<host>:<port>/api/system-status`.
+     * The candidate carries only the credential saved for that exact hub, if any.
      */
     fun probeCodexWebUi(candidate: HubEndpoint): HubEndpoint? {
+        return probeWithScopedAuth(candidate)
+    }
+
+    /**
+     * Probe [candidate], attaching only the credential [savedHubs] holds for that exact hub.
+     * This is the single path every discovery probe goes through, so an SSDP answer, a dev
+     * candidate, or a subnet-sweep hit can never receive another hub's sign-in.
+     */
+    internal fun probeForDiscovery(
+        candidate: HubEndpoint,
+        savedHubs: List<HubEndpoint>,
+    ): HubEndpoint? {
+        val scoped = candidate.copy(basicAuthHeader = null).withSavedHubSettings(savedHubs)
+        return probeWithScopedAuth(scoped)
+    }
+
+    private fun probeWithScopedAuth(candidate: HubEndpoint): HubEndpoint? {
         val req = Request.Builder()
             .url("${candidate.baseUrl}/api/system-status")
             .apply {

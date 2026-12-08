@@ -34,6 +34,8 @@ import app.melodious.protocol.model.HubActivity
 import app.melodious.protocol.model.HubDevice
 import app.melodious.protocol.model.HubConfigSnapshot
 import app.melodious.protocol.model.HubEndpoint
+import app.melodious.protocol.model.withSavedHubSettings
+import app.melodious.protocol.model.isSameHubAs
 import app.melodious.protocol.model.IrCaptureAnalysis
 import app.melodious.protocol.model.RemoteLayout
 import app.melodious.protocol.model.ResolvedButtonAction
@@ -452,7 +454,10 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
             }
             val found = try {
                 val saved = prefs.savedEndpoint()
-                discovery.discoverHubs(extraHosts = listOfNotNull(saved?.host))
+                discovery.discoverHubs(
+                    extraHosts = listOfNotNull(saved?.host),
+                    savedHubs = listOfNotNull(saved),
+                )
                     // The Android emulator dev probes are not real hubs.
                     .filterNot { it.isSimulated && it.host == "10.0.2.2" }
             } catch (e: Exception) {
@@ -464,7 +469,8 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
 
             if (_uiState.value.isConnected) return@launch
             val saved = prefs.savedEndpoint()
-            val preferred = found.firstOrNull { it.host == saved?.host }?.withSavedSettings(saved)
+            val preferred = found.firstOrNull { it.isSameHubAs(saved ?: return@firstOrNull false) }
+                ?.withSavedHubSettings(saved)
                 ?: found.singleOrNull()
             if (preferred != null) {
                 tryConnect(preferred)
@@ -475,11 +481,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun HubEndpoint.withSavedSettings(saved: HubEndpoint?): HubEndpoint =
-        if (saved == null) this else copy(
-            webUiPort = saved.webUiPort,
-            hubId = saved.hubId.ifBlank { hubId },
-            basicAuthHeader = saved.basicAuthHeader,
-        )
+        withSavedHubSettings(saved)
 
     fun connectManualHub(host: String, port: Int = 8080, username: String = "", password: String = "") {
         val cleanHost = host.trim()
@@ -496,7 +498,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun connectToHub(endpoint: HubEndpoint) {
-        viewModelScope.launch { tryConnect(endpoint.withSavedSettings(prefs.savedEndpoint()?.takeIf { it.host == endpoint.host })) }
+        viewModelScope.launch { tryConnect(endpoint.withSavedHubSettings(prefs.savedEndpoint())) }
     }
 
     private suspend fun tryConnect(endpoint: HubEndpoint): Boolean {
