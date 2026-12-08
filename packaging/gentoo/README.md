@@ -12,8 +12,8 @@ It also installs a udev rule that gives the logged-in user access to a hub on
 USB (`046d:c129`), and with `USE=usb` (on by default) pulls in
 `dev-python/hidapi` for the USB setup path.
 
-**Status: Not fully tested, needs confirmation**, like the Linux desktop app
-itself. Tested on amd64: the package builds, both command-line tools start, and
+**Status: Not fully tested, needs confirmation.**
+Tested on amd64: the package builds, both command-line tools start, and
 the desktop app opens its Setup Wizard. Not yet tested against a hub.
 
 ## Install

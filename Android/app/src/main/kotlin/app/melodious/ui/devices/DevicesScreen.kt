@@ -52,8 +52,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -207,9 +209,17 @@ fun DeviceDetailScreen(
     var showLearn by rememberSaveable { mutableStateOf(false) }
     var showImport by rememberSaveable { mutableStateOf(false) }
     var menuOpen by rememberSaveable { mutableStateOf(false) }
-    // The hub builds the Touch screen from the device's commands; Logitech's own screens and
-    // Home Assistant devices (whose screens follow the device set) are left alone.
-    val touchScreen = state.deviceTouchScreen(device.id)
+    // An offline hub can build a device screen without a template. Ask the radio only when
+    // the maps don't tell us whether there's a screen remote.
+    val screenFromMaps = state.deviceTouchScreen(device.id)
+    val endpoint = state.activeEndpoint?.takeIf { state.isConnected }
+    var pairedRemotes by remember(endpoint, device.id, screenFromMaps) { mutableStateOf(emptyList<String>()) }
+    LaunchedEffect(endpoint, device.id, screenFromMaps) {
+        if (endpoint != null && screenFromMaps == DeviceTouchScreen.NO_TOUCH) {
+            pairedRemotes = viewModel.readPairedRemoteEquadIds(endpoint)
+        }
+    }
+    val touchScreen = if (pairedRemotes.isEmpty()) screenFromMaps else state.deviceTouchScreen(device.id, pairedRemotes)
 
     DisposableEffect(device.id) {
         viewModel.visibleRemoteTarget = target
@@ -236,7 +246,7 @@ fun DeviceDetailScreen(
                     }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                         DropdownMenuItem(
-                            text = { Text(if (touchScreen == DeviceTouchScreen.MADE) "Rebuild Touch screen" else "Make Touch screen") },
+                            text = { Text(if (touchScreen == DeviceTouchScreen.MADE) "Rebuild remote screen" else "Make remote screen") },
                             leadingIcon = {
                                 Icon(
                                     if (touchScreen == DeviceTouchScreen.MADE) Icons.Outlined.Refresh else Icons.Outlined.SettingsRemote,
@@ -247,7 +257,7 @@ fun DeviceDetailScreen(
                         )
                         if (touchScreen == DeviceTouchScreen.MADE) {
                             DropdownMenuItem(
-                                text = { Text("Remove Touch screen") },
+                                text = { Text("Remove remote screen") },
                                 leadingIcon = { Icon(Icons.Outlined.Remove, contentDescription = null) },
                                 onClick = { menuOpen = false; viewModel.saveDeviceScreen(device.id, remove = true) },
                             )
