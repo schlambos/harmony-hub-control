@@ -350,7 +350,8 @@ def test_poweroff_has_abort_priority():
             again = await browser.call("activity.start", activityId="-1")
             assert again["error"]["code"] == "already_in_progress"
             assert (await other.call("activity.start", activityId="2002"))["error"]["reason"] == "activity_switching"
-            assert (await other.ack(first))["error"]["code"] == "timeout"
+            # Let the gateway's request deadline expire before the test's own deadline.
+            assert (await other.ack(first, timeout=timing.request_timeout + 1))["error"]["code"] == "timeout"
     run(scenario)
 
 
