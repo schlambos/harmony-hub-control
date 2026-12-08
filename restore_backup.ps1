@@ -67,7 +67,7 @@ function Set-BomlessStdinEncoding() {
     } catch { return $null }
 }
 
-function Invoke-Remote([string]$Command, [int]$TimeoutMs = 90000) {
+function Invoke-Remote([string]$Command, [byte[]]$InputBytes, [int]$TimeoutMs) {
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = "ssh"
     $allArgs = (Get-SshArgs) + @($Command)
@@ -79,6 +79,9 @@ function Invoke-Remote([string]$Command, [int]$TimeoutMs = 90000) {
     $restoreInputEncoding = Set-BomlessStdinEncoding
     try {
         $p = [System.Diagnostics.Process]::Start($psi)
+        $stdoutTask = $p.StandardOutput.ReadToEndAsync()
+        $stderrTask = $p.StandardError.ReadToEndAsync()
+        $p.StandardInput.BaseStream.Write($InputBytes, 0, $InputBytes.Length)
         $p.StandardInput.Close()
     } finally {
         if ($null -ne $restoreInputEncoding) {
@@ -89,8 +92,8 @@ function Invoke-Remote([string]$Command, [int]$TimeoutMs = 90000) {
         try { $p.Kill() } catch {}
         throw "ssh timed out while running: $Command"
     }
-    $stdout = $p.StandardOutput.ReadToEnd()
-    $stderr = $p.StandardError.ReadToEnd()
+    $stdout = $stdoutTask.GetAwaiter().GetResult()
+    $stderr = $stderrTask.GetAwaiter().GetResult()
     if ($p.ExitCode -ne 0) {
         throw "ssh failed with exit $($p.ExitCode)`ncommand=$Command`nstdout=$stdout`nstderr=$stderr"
     }
@@ -98,15 +101,29 @@ function Invoke-Remote([string]$Command, [int]$TimeoutMs = 90000) {
     return $stdout
 }
 
+function Invoke-HubScript([string]$Script, [int]$TimeoutMs) {
+    # Stock ash requires LF even when the local PowerShell file uses CRLF.
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($Script.Replace("`r`n", "`n") + "`n"))
+    Invoke-Remote "sh -s" $bytes $TimeoutMs
+}
+
 $HubHost = Prompt-IfMissing $HubHost "Harmony hub IP address" -Required
 $KeyPath = Prompt-IfMissing $KeyPath "SSH private key path for root login" -Required
 $KeyPath = (Resolve-Path -LiteralPath $KeyPath).Path
 
 if (-not $BackupDir) {
-    # The hub's BusyBox has no head (#300): sed takes the first line instead.
-    # The pattern is the installer's own handoff folder name, so an
-    # .incomplete-webui-handoff-* folder is never picked.
-    $BackupDir = (Invoke-Remote "ls -dt /data/codex-backups/webui-handoff-[0-9]* 2>/dev/null | sed -n 1p" 30000).Trim()
+    # The completed folders sort by timestamp in the installer's own naming
+    # format. Use only shell builtins; BusyBox lacks ls -t and head.
+    $lookup = @'
+LC_ALL=C
+export LC_ALL
+latest=
+for candidate in /data/codex-backups/webui-handoff-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]; do
+  if [ -d "$candidate" ]; then latest=$candidate; fi
+done
+if [ -n "$latest" ]; then printf '%s\n' "$latest"; fi
+'@
+    $BackupDir = (Invoke-HubScript $lookup 30000).Trim()
 }
 if (-not $BackupDir) {
     throw "No /data/codex-backups/webui-handoff-* backup was found. Pass -BackupDir if you know the path."
@@ -121,16 +138,23 @@ Write-Host "Restoring from $BackupDir" -ForegroundColor Cyan
 # CODEX_RESTORE_ROOT is empty on a hub; the smoke test points it at a scratch
 # directory.
 $restore = @"
+set -e
 B=$(Remote-Quote $BackupDir)
 R=`${CODEX_RESTORE_ROOT:-}
-killall codex_webui 2>/dev/null || true
-killall codex_portal 2>/dev/null || true
-killall codex_dhcpd 2>/dev/null || true
+if [ ! -d "`$B" ]; then
+  echo "Handoff directory missing: `$B" >&2
+  exit 1
+fi
 restore_one() {
   backup="`$B/`$1"
   target="`$R`$2"
   if [ -e "`$backup" ]; then
-    cp -p "`$backup" "`$target"
+    staged="`$target.codex-restore-`$`$"
+    if ! cp -p "`$backup" "`$staged" || ! mv -f "`$staged" "`$target"; then
+      rm -f "`$staged"
+      echo "Could not restore `$2" >&2
+      return 1
+    fi
     echo "restored `$2"
   else
     echo "missing backup for `$2"
@@ -142,8 +166,8 @@ restore_one _usr_sbin_dropbear /usr/sbin/dropbear
 restore_one _usr_sbin_dropbearkey /usr/sbin/dropbearkey
 restore_one _data_codex_hub_id /data/codex/hub_id
 restore_one _data_codexmqtt_config.json /data/codexmqtt/config.json
-chmod 755 "`$R/etc/init.d/rcS.local" "`$R/usr/sbin/dropbear" "`$R/usr/sbin/dropbearkey" 2>/dev/null || true
-chmod 600 "`$R/data/codexmqtt/config.json" 2>/dev/null || true
+chmod 755 "`$R/etc/init.d/rcS.local" "`$R/usr/sbin/dropbear" "`$R/usr/sbin/dropbearkey" 2>/dev/null || :
+chmod 600 "`$R/data/codexmqtt/config.json" 2>/dev/null || :
 # When both restored files are Logitech's own (neither mentions codex), nothing
 # on the hub will manage the old Touch sync probe line in /etc/hosts, so take
 # it out. A file that is missing counts as not stock. cloud_blocker.conf is
@@ -161,9 +185,12 @@ if [ "`$stock" = 1 ] && grep -F '# codex: Harmony Touch sync probe' "`$R/etc/hos
   rm -f "`$R/etc/hosts.codex-new"
   echo "removed the Touch sync probe line from /etc/hosts"
 fi
-/bin/busybox sync 2>/dev/null || true
+killall codex_webui 2>/dev/null || :
+killall codex_portal 2>/dev/null || :
+killall codex_dhcpd 2>/dev/null || :
+/bin/busybox sync 2>/dev/null || :
 echo "restore done; reboot the hub for boot-script changes to fully apply"
 "@
 
-$out = Invoke-Remote $restore 60000
+$out = Invoke-HubScript $restore 60000
 Write-Host $out.Trim()
