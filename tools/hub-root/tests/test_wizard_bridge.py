@@ -1201,7 +1201,7 @@ class WizardBridgeTests(unittest.TestCase):
         for p in seen_paths:
             self.assertEqual(p, "DevSrvsID:pinned")
 
-    def test_flash_firmware_reenumerates_stale_devsrvsid_after_reboot(self) -> None:
+    def test_flash_firmware_reenumerates_and_waits_past_the_old_version(self) -> None:
         old_dev = usb.DeviceInfo(backend="hidapi", path="DevSrvsID:old", vendor_id=0x046D, product_id=0xC129)
         new_dev = usb.DeviceInfo(backend="hidapi", path="DevSrvsID:new", vendor_id=0x046D, product_id=0xC129)
         fake_bundle = usb.FirmwareBundle(
@@ -1231,7 +1231,8 @@ class WizardBridgeTests(unittest.TestCase):
             def call(self, cmd, params, timeout=20):
                 nonlocal sysinfo_calls
                 sysinfo_calls += 1
-                return {"id": str(sysinfo_calls), "code": 200, "data": {"fw_ver": "4.15.600", "skin": "0x6a"}}
+                version = "4.15.250" if sysinfo_calls <= 2 else "4.15.600"
+                return {"id": str(sysinfo_calls), "code": 200, "data": {"fw_ver": version, "skin": "0x6a"}}
 
         def fake_run_flash(bridge, args):
             print(json.dumps({"ok": True, "action": "flash-firmware", "usbHandoffOk": True, "images": [], "reboot": True}), flush=True)
@@ -1242,7 +1243,7 @@ class WizardBridgeTests(unittest.TestCase):
             patch.object(usb, "usb_process_lock", return_value=contextlib.nullcontext()),
             patch.object(usb, "parse_hfw2_bundle", return_value=fake_bundle),
             patch.object(usb, "firmware_bundle_summary", return_value=fake_bundle_summary),
-            patch.object(usb.HarmonyUsbBridge, "enumerate_devices", side_effect=[[old_dev], [new_dev], [new_dev]]),
+            patch.object(usb.HarmonyUsbBridge, "enumerate_devices", side_effect=[[old_dev], [new_dev], [new_dev], [new_dev]]),
             patch.object(usb, "raw_read_file", return_value=new_preflight),
             patch.object(usb, "UsbHbusTransport", side_effect=TrackingHbus),
             patch.object(usb, "run_flash_firmware", side_effect=fake_run_flash),
@@ -1255,7 +1256,8 @@ class WizardBridgeTests(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
         flash_res = parse_ndjson(buf.getvalue())[-1]["firmwareFlash"]
-        self.assertTrue(flash_res["ok"])
+        self.assertTrue(flash_res["postRebootVerified"])
+        self.assertEqual(flash_res["postRebootFirmware"], "4.15.600")
         self.assertIn("DevSrvsID:new", seen_paths)
 
     def test_flash_firmware_keeps_explicit_device_path(self) -> None:
