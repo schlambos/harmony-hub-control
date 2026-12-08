@@ -73,6 +73,8 @@ import app.melodious.ui.settings.AdvancedScreen
 import app.melodious.ui.settings.BluetoothScreen
 import app.melodious.ui.settings.ConnectGate
 import app.melodious.ui.settings.HubSettingsScreen
+import app.melodious.ui.settings.HubSwitchDialogs
+import app.melodious.ui.settings.HubSwitcherBar
 import app.melodious.ui.settings.SettingsTab
 import app.melodious.ui.theme.MelodiousColors
 import app.melodious.ui.theme.MelodiousTheme
@@ -265,12 +267,13 @@ private fun MelodiousApp(
     }
 
     UpdateDialogs(state, viewModel)
+    HubSwitchDialogs(state, viewModel)
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { AppSnackbarHost(snackbar) },
         topBar = {
-            ConnectionBanner(state, onRetry = viewModel::retryConnection, onOpenHub = { page = Page.Hub })
+            ConnectionBanner(state, viewModel, onRetry = viewModel::retryConnection, onOpenHub = { page = Page.Hub })
         },
         bottomBar = {
             NavigationBar(containerColor = MelodiousColors.NavBar) {
@@ -424,10 +427,11 @@ private fun AppSnackbarHost(state: SnackbarHostState, modifier: Modifier = Modif
 
 /** Slim banner shown only when a previously working hub stops answering. */
 @Composable
-private fun ConnectionBanner(state: MelodiousUiState, onRetry: () -> Unit, onOpenHub: () -> Unit) {
+private fun ConnectionBanner(state: MelodiousUiState, viewModel: MelodiousViewModel, onRetry: () -> Unit, onOpenHub: () -> Unit) {
     val lost = state.connection == HubConnection.UNREACHABLE || state.connection == HubConnection.NOT_FOUND
     val reconnecting = state.connection == HubConnection.CONNECTING || state.connection == HubConnection.SEARCHING
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(top = statusBarTopPadding())) {
+        HubSwitcherBar(state, viewModel, onOpenHub)
         AnimatedVisibility(visible = lost || reconnecting) {
             Row(
                 Modifier

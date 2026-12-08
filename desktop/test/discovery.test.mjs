@@ -12,6 +12,7 @@ const {
   SSDP_MSEARCH_PAYLOAD,
   parseSsdpResponse,
   probeHub,
+  fetchHubId,
   scanSsdp,
   discoverHubs,
 } = require("../src/discovery.js");
@@ -215,4 +216,35 @@ test("discoverHubs scopes each probe's credentials to its own hub", async () => 
     ["10.0.0.21", "Basic HUB_A_SECRET"],
     ["10.0.0.22", null],
   ]);
+});
+
+test("fetchHubId reads the hub id from :8088 getProvisionInfo", async () => {
+  let mode = "number";
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      assert.equal(req.method, "POST");
+      assert.equal(JSON.parse(body).cmd, "setup.account?getProvisionInfo");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (mode === "number") res.end(JSON.stringify({ data: { activeRemoteId: 20264150 } }));
+      else if (mode === "string") res.end(JSON.stringify({ data: { activeRemoteId: "HUB-A" } }));
+      else res.end(JSON.stringify({ data: {} }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  try {
+    assert.equal(await fetchHubId({ host: "127.0.0.1", hbusPort: port }), "20264150");
+    mode = "string";
+    assert.equal(await fetchHubId({ host: "127.0.0.1", hbusPort: port }), "HUB-A");
+    mode = "missing";
+    assert.equal(await fetchHubId({ host: "127.0.0.1", hbusPort: port }), "");
+    assert.equal(await fetchHubId({ host: "127.0.0.1", hbusPort: 1, timeoutMs: 300 }), "");
+    assert.equal(await fetchHubId({ host: "", hbusPort: port }), "");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

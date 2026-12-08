@@ -59,8 +59,9 @@ fun SettingsTab(
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
             ListGroup {
                 val endpoint = state.activeEndpoint
+                val hubName = state.savedHubs.firstOrNull { it.id == state.activeHubId }?.name
                 ListRow(
-                    title = "Hub",
+                    title = hubName ?: "Hub",
                     subtitle = buildString {
                         append(if (state.isConnected) "Connected" else "Not connected")
                         endpoint?.let { append(" · ${it.host}") }

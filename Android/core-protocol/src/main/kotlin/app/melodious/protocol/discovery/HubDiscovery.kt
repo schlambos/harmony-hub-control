@@ -75,6 +75,8 @@ class HubDiscovery(
 
     /**
      * Scans the LAN via SSDP multicast + probes known dev/custom endpoints concurrently.
+     * Remembered hubs are also probed at their own addresses (with only their own
+     * credential), so hubs on other subnets or custom ports still report online.
      */
     suspend fun discoverHubs(
         extraHosts: List<String> = emptyList(),
@@ -91,6 +93,9 @@ class HubDiscovery(
                     probeForDiscovery(HubEndpoint(name = "Hub ($host)", host = host), savedHubs)
                 }
             }
+            val savedProbes = savedHubs.map { saved ->
+                async { probeForDiscovery(saved, savedHubs) }
+            }
 
             val ssdpHosts = ssdpDeferred.await()
             val ssdpVerified = ssdpHosts.map { endpoint ->
@@ -98,7 +103,7 @@ class HubDiscovery(
             }.awaitAll()
 
             val results = LinkedHashMap<String, HubEndpoint>()
-            for (ep in devProbes.awaitAll().filterNotNull() + customProbes.awaitAll().filterNotNull() + ssdpVerified) {
+            for (ep in devProbes.awaitAll().filterNotNull() + customProbes.awaitAll().filterNotNull() + ssdpVerified + savedProbes.awaitAll().filterNotNull()) {
                 results["${ep.host}:${ep.webUiPort}"] = ep
             }
 
