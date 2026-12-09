@@ -88,6 +88,7 @@ rooted Harmony Touch) confirmed how each control type behaves:
 - **Number pad (`SoftRemoteButton`, `FunctionGroupType: 2`):**
   - Tapping a digit on the Touch's number pad sends a single
     `control.button?fire` with `functionGroupType: 2` and no `release`.
+    The number pad can't do a long press. Add an on-screen button with the digit instead.
 - **Gestures (`GestureRemoteButton`):**
   - The Touch never sends `SwipeUp`, `SwipeDown`, `SwipeLeft`, `SwipeRight`,
     or `Tap` to the hub.
@@ -175,9 +176,12 @@ the Touch) and with `Dvr` spelled `DVR`.
   `EventType: 2`, auto-default for `PowerToggle`, `PlayPause`, `Mute`,
   `SkipForward`, `SkipBack`, `Run`, `Activate`, `Press`), and Short +
   Separate Long. One-shot fires exactly once at release (<600ms) or once at
-  the 2nd hold (≥600ms) on both hard and soft rows. The hard-key sheet uses
-  the same device/command picker as an on-screen button for the separate
-  hold command, and won't save Custom Hold until one is chosen.
+  the 2nd hold (≥600ms) on both hard and soft rows. Both on-screen buttons
+  (Web, Desktop, Android) and hard keys (including Smart Control and Companion
+  hard number keys) allow Separate Hold / Custom Hold to pick a device
+  command, **Start an activity** (`ButtonActivityAction`, `EventType: 2`),
+  or **Run a sequence** (`ButtonSequenceAction`, `EventType: 2`), and won't
+  save Custom Hold until a hold target is chosen.
 - Gestures (`SwipeUp/Down/Left/Right`, `Tap` plus Hold/Double-tap) resolve
   locally on the Touch against `16417Device<id>` (P18). The editor runs the
   lookup simulator live, warns on raw toggles (no hub one-shot on gestures)
@@ -193,10 +197,13 @@ the Touch) and with `Dvr` spelled `DVR`.
 An on-screen button is a `SoftRemoteButton` whose `FunctionGroupType` is not
 2 (the number pad). Its editable fields are its label (`TextOnRemote`, text
 only), its press, long-press and double-press actions, and its menu slot.
-Press uses `EventType: 0`; long uses `EventType: 2`. Actions an editor can
-assign are a device command or a sequence in the same map. Buttons that
-switch to another activity, and home control and program actions, keep
-working and pass through; an editor does not create them. Never use
+Press uses `EventType: 0`; long uses `EventType: 2`. Short press actions an
+editor can assign are a device command or a sequence in the same map; long-press
+actions (`ButtonLongPressAction`, `EventType: 2`) can be a device command,
+an activity start (`ButtonActivityAction`), or a sequence (`ButtonSequenceAction`).
+Buttons whose short press switches to another activity, and home control and
+program actions, keep working and pass through; an editor does not create them as
+short-press actions. Never use
 `ButtonHomeControlAction` on activity or device maps (only `Root` honors
 it); always use `ButtonCommandAction`.
 

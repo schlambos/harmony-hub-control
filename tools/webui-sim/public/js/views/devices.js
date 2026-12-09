@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, saveActivity, saveAndroidTvDevices, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -27,6 +27,7 @@ import {
   spinner,
 } from "../ui/shell.js";
 import { resolveSkinPowerAction } from "./control-power.js";
+import { buttonPickerSheet, showCurrentRow } from "./button-picker.js";
 import { openImportSheet } from "./device-import.js";
 import { createDeviceSettings } from "./device-settings.js";
 import { deviceBadge } from "./device-settings-model.js";
@@ -43,7 +44,7 @@ import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdO
 import { openWebOsSheet } from "./webos-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
 import { hubBtIdOf, isHubBtEntry } from "./bluetooth-model.js";
-import { LIMITS, deviceUsage, hasPairedScreenRemote, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
+import { LIMITS, deviceUsage, hasPairedScreenRemote, touchScreenKeyRows, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
 import { describeHaDeviceState, describeTheaterLink, deviceIconName, deviceKeys, isHaCommandRedundant, isHaDevice } from "./remote-model.js";
 import {
   describe,
@@ -363,7 +364,7 @@ export function createDevicesView(section) {
       root.innerHTML = `<p class="list-note">This device is no longer on the hub.</p>`;
       return;
     }
-    keys = deviceKeys(device);
+    keys = deviceKeys(device, hub.state.config);
     const power = powerAction();
     const powerLabel = power.kind === "device-power" ? `Send ${power.command} to ${device.name}` : `${device.name} has no power command`;
     const id = encodeURIComponent(device.id);
@@ -793,10 +794,20 @@ export function createDevicesView(section) {
 
   /* -- Touch screen ------------------------------------------------------------------ */
 
+  const screenSyncNote = "A remote with a screen picks up changes on its next sync.";
+
   /* The hub builds the screen from the device's commands: hard keys for the
      ones named like them, every other command on screen. The Touch pulls
      the change by itself. */
   async function saveTouchScreen(d, remove) {
+    if (remove && touchScreenKeyRows(hub.state.config, d.id).some((row) => row.overridden)) {
+      if (!await confirmDialog({
+        title: "Remove remote screen?",
+        text: `This removes your key choices for ${d.name}.`,
+        confirmLabel: "Remove remote screen",
+        destructive: true,
+      })) return;
+    }
     snackbar(remove ? `Removing ${d.name}'s remote screen…` : `Building ${d.name}'s remote screen…`);
     try {
       const result = await saveDeviceScreen({ deviceId: d.id, remove });
@@ -813,6 +824,113 @@ export function createDevicesView(section) {
     } catch (error) {
       snackbar(error.message || "The remote screen was not saved.", { error: true });
     }
+  }
+
+  async function saveTouchKeys(d, options, onError = (message) => snackbar(message, { error: true })) {
+    try {
+      const result = await saveDeviceKeys({ deviceId: d.id, ...options });
+      await hub.refreshConfig().catch(() => {});
+      snackbar(result.changed
+        ? `${options.reset ? "Keys reset." : "Remote screen keys saved."} ${screenSyncNote}`
+        : "Remote screen keys are already up to date.");
+      return true;
+    } catch (error) {
+      onError(error.message || "The remote screen keys were not saved.");
+      return false;
+    }
+  }
+
+  async function resetTouchKeys(d) {
+    if (await confirmDialog({
+      title: "Reset keys to default?",
+      text: `This removes your key choices for ${d.name}.`,
+      confirmLabel: "Reset keys to default",
+      destructive: true,
+    })) await saveTouchKeys(d, { reset: true });
+  }
+
+  function openTouchKeys(d) {
+    const rows = touchScreenKeyRows(hub.state.config, d.id);
+    const changes = new Map();
+    const current = (row) => changes.has(row.key) ? changes.get(row.key) : row.command;
+    track(openSheet({
+      label: "Remote screen keys",
+      render(content, close) {
+        content.innerHTML = `<div class="pick-top">
+            <div class="pick-head">
+              <h2 class="sheet-title" tabindex="-1" autofocus>Remote screen keys</h2>
+              <button type="button" class="btn btn-filled btn-sm" data-save-screen-keys>Done</button>
+            </div>
+            <p class="pick-now">${screenSyncNote}</p>
+            <p class="pick-now" role="alert" data-screen-key-error hidden></p>
+          </div>
+          <div class="m-list" data-screen-key-list></div>`;
+        const list = content.querySelector("[data-screen-key-list]");
+        function drawRows() {
+          list.innerHTML = rows.map((row) => listRow({
+            title: row.label,
+            subtitle: current(row) ?? "Unassigned",
+            chevron: true,
+            attrs: `data-screen-key="${row.key}"`,
+          })).join("");
+        }
+
+        content.addEventListener("click", async (event) => {
+          const done = event.target.closest("[data-save-screen-keys]");
+          if (done) {
+            if (changes.size === 0) return close();
+            const buttons = content.querySelectorAll("button");
+            const errorNote = content.querySelector("[data-screen-key-error]");
+            errorNote.hidden = true;
+            buttons.forEach((button) => { button.disabled = true; });
+            if (await saveTouchKeys(d, { changes }, (message) => {
+              errorNote.textContent = message;
+              errorNote.hidden = false;
+            })) close();
+            else {
+              buttons.forEach((button) => { button.disabled = false; });
+              done.focus();
+            }
+            return;
+          }
+          const key = event.target.closest("[data-screen-key]")?.dataset.screenKey;
+          const row = rows.find((r) => r.key === key);
+          if (!row) return;
+          let choice;
+          let donePicking = false;
+          const selected = () => choice === undefined ? current(row) : choice;
+          const picker = track(openSheet({
+            ...buttonPickerSheet({
+              label: row.label,
+              tabs: [{ id: "press" }],
+              chips: [{ id: d.id, label: d.name }],
+              startChip: () => d.id,
+              now: () => `Now: ${selected() ?? "Unassigned"}`,
+              canClear: () => choice !== null,
+              canUndo: () => choice !== undefined,
+              rows: () => d.commands.map((command) => ({
+                label: command.name,
+                current: selected() === command.name,
+                pick: () => { choice = command.name; },
+              })),
+              extraRows: () => [],
+              onClear: () => { choice = null; },
+              onUndo: () => { choice = undefined; },
+              onDone: () => { donePicking = true; },
+            }),
+            onClose: () => {
+              if (donePicking && choice !== undefined) {
+                changes.set(key, choice);
+                drawRows();
+              }
+              content.querySelector(`[data-screen-key="${key}"]`)?.focus();
+            },
+          }));
+          showCurrentRow(picker.content);
+        });
+        drawRows();
+      },
+    }), "[data-act='device-menu']");
   }
 
   /* A hub set up offline has no Touch map to copy, but the hub builds the
@@ -834,6 +952,10 @@ export function createDevicesView(section) {
     if (screen === "made") {
       return [
         { id: "screen-make", label: "Rebuild remote screen", icon: "refresh" },
+        ...(!isHaDevice(d) ? [
+          { id: "screen-keys", label: "Remote screen keys", icon: "settings_remote_outlined" },
+          { id: "screen-reset-keys", label: "Reset keys to default", icon: "refresh" },
+        ] : []),
         { id: "screen-remove", label: "Remove remote screen", icon: "remove" },
       ];
     }
@@ -864,6 +986,8 @@ export function createDevicesView(section) {
           );
         }
         else if (choice === "screen-make") saveTouchScreen(d, false);
+        else if (choice === "screen-keys") openTouchKeys(d);
+        else if (choice === "screen-reset-keys") resetTouchKeys(d);
         else if (choice === "screen-remove") saveTouchScreen(d, true);
         else if (choice === "delete") deleteDevice(d);
       },

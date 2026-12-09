@@ -281,6 +281,17 @@ class CodexHubRestClient(
             postJson(endpoint, "/api/device-screen", app.melodious.protocol.model.DeviceTouchScreens.requestBody(deviceId, remove), writerClient)
         }
 
+    /** Patches the device's hard keys, or resets them to the hub's defaults. */
+    suspend fun saveDeviceKeys(
+        endpoint: HubEndpoint,
+        deviceId: String,
+        changes: Map<String, String?>,
+        reset: Boolean,
+    ): JsonObject = withContext(Dispatchers.IO) {
+        val body = app.melodious.protocol.model.DeviceTouchScreens.keyRequestBody(deviceId, changes, reset)
+        postJson(endpoint, "/api/device-screen", body, writerClient)
+    }
+
     /**
      * `GET /api/device-state`: what the hub believes each device is on. One entry per device the hub
      * tracks, its input or null when the hub has none yet; devices that report their own state

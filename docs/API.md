@@ -579,7 +579,8 @@ The Touch builds it from the device's `16417Device<id>` map in MapList
 alone: its sync never pulls FunctionList, so no `DeviceFunctionMap` is
 needed. A device without the map is listed but opens nothing.
 
-Make, rebuild or remove one device's screen (`render_device_screen_json()`):
+Make, rebuild, remove or edit the hard keys of one device's screen
+(`render_device_screen_json()`):
 
 ```text
 POST /api/device-screen
@@ -613,8 +614,24 @@ builds the screen from the device's commands:
   is paired to this hub`), and so is one where `rf.info` doesn't answer.
   New map and button IDs come from above Logitech's floors, and a
   rebuild keeps the IDs of the buttons it keeps.
-- A screen Logitech made (map ID at or below 52944089) is never rebuilt
-  or removed.
+- A screen Logitech made (map ID at or below 52944089) is never edited,
+  rebuilt or removed.
+
+For a screen made on the hub, `hardKeys` patches the specified physical
+keys. Use the exact name of a command on that device, or `clear: true`
+to leave the key unassigned. The hub looks up the function ID itself.
+Screenless remotes have no device screen and are outside this operation.
+
+```json
+{"deviceId": "40000001", "hardKeys": {"Menu": {"command": "Hdmi1"}, "Info": {"clear": true}}}
+```
+
+Rebuilds re-derive the soft buttons and reapply individual hard-key choices
+from `MelodiousDeviceKeyOverrides` in the device map. A choice whose command
+is no longer present leaves that key unassigned until the command returns,
+the key is edited again, or the choices are reset. To drop all choices and
+rebuild with the default assignments, send `{"deviceId":"40000001","resetKeys":true}`.
+Editing, resetting and removing the screen are separate operations.
 
 Only MapList is saved, with a new etag, then the engine reloads it and
 the hub publishes a new revision, so the Touch pulls the screen by
@@ -623,7 +640,8 @@ their screens from `/api/ha-devices` instead.
 
 The writer's reply is the body: `200` with `ok`, `changed`, `dryRun`,
 `removed`, `deviceId`, `hardKeys` (the keys used) and `onScreen` (how
-many on-screen buttons). A missing or non-numeric `deviceId` gives
+many on-screen buttons); key edits and resets also return `keysEdited: true`.
+A missing or non-numeric `deviceId` gives
 `400`; a writer refusal gives `422` with `error`; a writer that cannot be
 reached gives `503`.
 

@@ -290,6 +290,12 @@ local function screenOf(deviceId)
   end
 end
 
+local function hardButton(map, key)
+  for _, button in ipairs(map.Buttons) do
+    if button.ButtonKey == key then return button end
+  end
+end
+
 -- A hub with a Touch: one Logitech device screen, one activity screen.
 local function touchMaps()
   return { ButtonMaps = {
@@ -518,6 +524,88 @@ check("a reload the engine rejects restores MapList",
     screenOf(100) == nil, encodeJson(rejected))
 
 -- Home Assistant devices get screens with the device set ------------------------
+do
+  resetHub(seedState())
+  screen({ deviceId = "100" })
+  local original = screenOf(100)
+  local originalMuteId = hardButton(original, "VolumeMute").ButtonId
+  local savedEtag = hub.files.MapList.etag
+  local edit = screen({ deviceId = "100", hardKeys = {
+    Menu = { command = "PowerToggle" },
+    VolumeMute = { command = "InputTv" },
+    PrevChannel = { clear = true },
+  } })
+  local edited = screenOf(100)
+  local menu = hardButton(edited, "Menu")
+  local mute = hardButton(edited, "VolumeMute")
+  check("one key patch saves MapList once, updates the etag, reloads and publishes",
+    edit.ok and edit.changed and #hub.saves == 2 and hub.files.MapList.etag ~= savedEtag and
+      hub.messages[2] == "MapList" and hub.published == 2, encodeJson(edit))
+  check("assigns a new key and uses DeviceList's function ID and one-shot long press",
+    menu and menu.ButtonId > 1878029713 and menu.ButtonAction.CommandName == "PowerToggle" and
+      menu.ButtonAction["DeviceId-"] == 100 and menu.ButtonAction["FunctionId-"] == 116 and
+      menu.ButtonLongPressAction.EventType == 2 and menu.ButtonLongPressAction.CommandName == "PowerToggle")
+  check("reassigns an existing key without changing its ID and clears the previous key",
+    mute and mute.ButtonId == originalMuteId and mute.ButtonAction.CommandName == "InputTv" and
+      mute.ButtonLongPressAction == NULL and not hardButton(edited, "PrevChannel"))
+  check("an explicit clear is stored even with no hard button",
+    edited.MelodiousDeviceKeyOverrides and edited.MelodiousDeviceKeyOverrides.PrevChannel == false)
+
+  local secondPatch = { deviceId = "100", hardKeys = { Info = { command = "Display" } } }
+  local second = screen(secondPatch)
+  local retry = screen(secondPatch)
+  check("a later patch merges with existing choices and retrying it does not write again",
+    second.changed and not retry.changed and #hub.saves == 3 and
+      hardButton(screenOf(100), "Menu") and hardButton(screenOf(100), "Info"))
+
+  savesBefore = #hub.saves
+  for _, case in ipairs({
+    { "foreign command", { deviceId = "100", hardKeys = { Menu = { command = "Home" }, Info = { clear = true } } } },
+    { "screenless remote key", { deviceId = "100", hardKeys = { Number1 = { command = "InputTv" } } } },
+    { "conflicting choices", { deviceId = "100", hardKeys = { Menu = { command = "InputTv", clear = true } } } },
+    { "client function ID", { deviceId = "100", hardKeys = { Menu = { command = "InputTv", functionId = 999 } } } },
+    { "edit and reset in one call", { deviceId = "100", hardKeys = { Menu = { clear = true } }, resetKeys = true } },
+    { "a Logitech screen edit", { deviceId = "200", hardKeys = { Menu = { clear = true } } } },
+  }) do
+    local refusal = screen(case[2])
+    check("refuses " .. case[1] .. " without saving", not refusal.ok and #hub.saves == savesBefore, refusal.error)
+  end
+
+  local updated = stored("DeviceList")
+  table.insert(updated.DevicesWithFeatures[1].Commands, { Name = "Sleep" })
+  hub.files.DeviceList.text = encodeJson(updated)
+  local rederived = screen({ deviceId = "100" })
+  local rebuiltMap = screenOf(100)
+  check("explicit Rebuild keeps per-key choices and derives new soft buttons",
+    rederived.ok and menu and encodeJson(hardButton(rebuiltMap, "Menu")) == encodeJson(menu) and
+      not hardButton(rebuiltMap, "PrevChannel") and rederived.onScreen == 6)
+
+  -- IDs are retained when possible, so compare key/command/slot assignments to a fresh build.
+  local function assignments(map)
+    local rows = {}
+    for _, button in ipairs(map.Buttons) do
+      rows[#rows + 1] = { button.ButtonKey or button.MenuItem.IndexInMenu, button.ButtonAction.CommandName }
+    end
+    return encodeJson(rows)
+  end
+  local reset = screen({ deviceId = "100", resetKeys = true })
+  local defaults = screenOf(100)
+  resetHub(seedState())
+  hub.files.DeviceList.text = encodeJson(updated)
+  screen({ deviceId = "100" })
+  check("Reset drops the markers and restores the same assignments as a fresh Make",
+    reset.ok and reset.changed and not defaults.MelodiousDeviceKeyOverrides and
+      assignments(defaults) == assignments(screenOf(100)))
+
+  screen({ deviceId = "100", hardKeys = { Menu = { command = "InputTv" } } })
+  updated.DevicesWithFeatures[1].Commands = {}
+  hub.files.DeviceList.text = encodeJson(updated)
+  local resetEmpty = screen({ deviceId = "100", resetKeys = true })
+  check("Reset still works after all commands have been deleted from a manually built screen",
+    resetEmpty.ok and resetEmpty.changed and not screenOf(100).MelodiousDeviceKeyOverrides and
+      #screenOf(100).Buttons == 0)
+end
+
 local WEBHOOK = "http://ha.example:8123/api/webhook/melodious-test"
 local function lamp(commands)
   local list = {}
@@ -559,6 +647,26 @@ local fewerMap = screenOf(lampId)
 check("dropping a command only its own screen uses is allowed, and the screen follows",
   fewer.ok and fewer.screensChanged and #fewerMap.Buttons == 3 and
     fewerMap["ButtonMapId-"] == lampMap["ButtonMapId-"], fewer.error or encodeJson(fewerMap))
+
+local managedEdit = screen({ deviceId = lampId, hardKeys = { Menu = { command = "PowerOn" } } })
+local managedReset = screen({ deviceId = lampId, resetKeys = true })
+check("the local key editor refuses managed-device edits and resets", not managedEdit.ok and not managedReset.ok)
+
+-- A saved/imported override must also survive a managed writer rebuild, even
+-- though the managed device cannot be edited through CommitDeviceScreen.
+local managedMaps = stored("MapList")
+for _, candidate in ipairs(managedMaps.ButtonMaps) do
+  if candidate.ButtonMapIdentifier == "16417Device" .. lampId then
+    candidate.MelodiousDeviceKeyOverrides = { Menu = "PowerOn", VolumeUp = false }
+  end
+end
+hub.files.MapList.text = encodeJson(managedMaps)
+local managedRebuild = ha({ lamp({ "PowerOn", "PowerOff", "BrightnessUp", "NightMode" }) })
+local managedMap = screenOf(lampId)
+local managedMenu = hardButton(managedMap, "Menu")
+check("CommitHaDevices reapplies stored key choices while deriving new soft buttons",
+  managedRebuild.ok and managedMenu and managedMenu.ButtonAction.CommandName == "PowerOn" and
+    not hardButton(managedMap, "VolumeUp") and managedMap.Buttons[3].TextOnRemote == "NightMode")
 
 local maps = stored("MapList")
 maps.ButtonMaps[4].Buttons[2] = { __type = "HardRemoteButton", ButtonId = 1878029701, ButtonKey = "VolumeMute",

@@ -539,6 +539,12 @@ local function recordStockCase(state, label)
   }
 end
 
+local function buttonFor(map, key)
+  for _, button in ipairs(map.Buttons) do
+    if button.ButtonKey == key or button.TextOnRemote == key then return button end
+  end
+end
+
 -- Real map shape; every skin sends the same EquadID. No Logitech surface or
 -- activity is available on a fresh hub, and the remote starts with no maps.
 for _, skin in ipairs({100, 102, 105, 108, 99, 111, 112}) do
@@ -606,6 +612,73 @@ do
   local map = deviceMap(s)
   check(map and map.Buttons[2].ButtonKey == "Play" and #map.Buttons == 4 and #s.saves == 3 and s.broadcasts == 3,
     "later imports keep the generated device screen up to date")
+end
+
+do
+  local res = freshResources()
+  res.DeviceList = addReceiver()
+  local edited = makeHarness({
+    resources = res,
+    pendingOp = { id = "key-edit", op = "CommitDeviceScreen", deviceId = "10",
+      hardKeys = { Menu = { command = "InputHDMI1" }, DVR = { clear = true } } },
+  })
+  local original = deviceMap(edited)
+  local menu = buttonFor(original, "Menu")
+  check(menu and menu.ButtonAction.CommandName == "InputHDMI1" and not buttonFor(original, "DVR"),
+    "key edits work on an automatically repaired map")
+
+  res.MapList = edited.fs["/data/resources/MapList.json"]
+  local gapsOnly = makeHarness({ resources = res, flag = true, onPass = function(state)
+    if state.passes == 1 then
+      check(#state.saves == 0 and state.fs["/data/resources/MapList.json"] == res.MapList,
+        "boot/install gap repair leaves the edited map byte-identical")
+      state.fs[pairFlag] = ""
+    end
+  end, pendingOp = { id = "explicit-repair", op = "RepairRemoteActivityMaps", remotes = { "16417" } } })
+  local repair = decodeJson(gapsOnly.fs["/var/volatile/codex-activity-response.json"])
+  check(repair.ok and repair.repaired == 0 and #gapsOnly.saves == 0 and
+      gapsOnly.fs["/data/resources/MapList.json"] == res.MapList and not gapsOnly.fs[pairFlag],
+    "pairing and explicit gap repair on an edited map are no-ops")
+
+  local refreshed = makeHarness({ resources = res, limit = 6, onPass = function(state)
+    if state.passes == 1 then
+      local devices = decodeJson(state.fs["/data/resources/DeviceList.json"])
+      table.insert(devices.DevicesWithFeatures[1].Commands, { Name = "Sleep", FunctionId = 37 })
+      state.fs["/data/resources/DeviceList.json"] = encodeJson(devices)
+      -- Exact resource names written by C after an IR save.
+      state.fs[reloadFlag] = "DeviceList\nFunctionList\nProtocolList\n"
+    end
+  end })
+  local map = deviceMap(refreshed)
+  local sleep = buttonFor(map, "Sleep")
+  check(#refreshed.saves == 1 and refreshed.reloads[2] == "MapList" and
+      encodeJson(buttonFor(map, "Menu")) == encodeJson(menu) and not buttonFor(map, "DVR") and
+      sleep and sleep.MenuItem.IndexInMenu == 1 and sleep.ButtonAction["FunctionId-"] == 37,
+    "C IR-save reload runs refresh repair and keeps both overrides while re-deriving soft buttons")
+  recordStockCase(refreshed, "IR refresh with device key overrides")
+
+  res.MapList = refreshed.fs["/data/resources/MapList.json"]
+  local missing = makeHarness({ resources = res, onPass = function(state)
+    if state.passes == 1 then
+      local devices = decodeJson(state.fs["/data/resources/DeviceList.json"])
+      local commands = devices.DevicesWithFeatures[1].Commands
+      for i, command in ipairs(commands) do
+        if command.Name == "InputHDMI1" then table.remove(commands, i); break end
+      end
+      state.fs["/data/resources/DeviceList.json"] = encodeJson(devices)
+      state.fs[reloadFlag] = "DeviceList\nFunctionList\nProtocolList\n"
+    end
+  end })
+  map = deviceMap(missing)
+  check(not buttonFor(map, "Menu") and map.MelodiousDeviceKeyOverrides.Menu == "InputHDMI1",
+    "refresh leaves a missing command's key blank without discarding the choice")
+  res.MapList = missing.fs["/data/resources/MapList.json"]
+  local restored = makeHarness({ resources = res, onPass = function(state)
+    if state.passes == 1 then state.fs[reloadFlag] = "DeviceList\nFunctionList\nProtocolList\n" end
+  end })
+  local restoredMenu = buttonFor(deviceMap(restored), "Menu")
+  check(restoredMenu and restoredMenu.ButtonAction.CommandName == "InputHDMI1",
+    "refresh reapplies the choice when its command returns")
 end
 
 do
@@ -762,6 +835,12 @@ if os.getenv("HARMONY_STOCK_LUA") then
       "stock engine dispatches the device hard key: " .. fixture.label)
     check(soft and soft.name == "inputhdmi1" and soft.deviceId == "10",
       "stock engine dispatches the device soft key: " .. fixture.label)
+    local map = decodeJson(fixture.maps).ButtonMaps[1]
+    if map.MelodiousDeviceKeyOverrides then
+      local overridden = press("Menu")
+      check(overridden and overridden.name == "inputhdmi1" and not press("DVR"),
+        "stock engine loads edited MapList: assigned Menu works and cleared DVR is silent")
+    end
   end
 end
 

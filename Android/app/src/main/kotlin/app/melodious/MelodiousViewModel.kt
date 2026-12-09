@@ -280,6 +280,9 @@ data class MelodiousUiState(
     fun deviceTouchScreen(deviceId: String, pairedRemoteEquadIds: List<String> = emptyList()): DeviceTouchScreen =
         configSnapshot?.let { DeviceTouchScreens.state(it, deviceId, pairedRemoteEquadIds) } ?: DeviceTouchScreen.NO_TOUCH
 
+    fun deviceScreenKeys(deviceId: String) =
+        configSnapshot?.let { DeviceTouchScreens.keyRows(it, deviceId) }.orEmpty()
+
     fun deviceCommandNames(deviceId: String): List<String> =
         configSnapshot?.let { DeviceSettingsModel.deviceEntry(it, deviceId) }?.let(DeviceSettingsModel::commandNames).orEmpty()
 
@@ -296,11 +299,18 @@ data class MelodiousUiState(
                 ActivityGraphBuilder.resolveActivityRemoteKeyMap(snapshot, target.id)
             is RemoteTarget.Device -> {
                 val device = device(target.id) ?: return emptyMap()
+                val overrides = DeviceTouchScreens.keyRows(snapshot, device.id)
+                    .filter { it.overridden }.associate { it.key to it.command }
                 val out = LinkedHashMap<String, ResolvedButtonAction>()
                 for (hotspot in RemoteLayout.REMOTE_BUTTONS) {
                     if (hotspot.isPowerKey) continue
                     val key = hotspot.canonicalButtonKey ?: hotspot.label
-                    val matched = RemoteLayout.matchCommand(device.commands, hotspot.aliases) ?: continue
+                    val screenKey = if (key == "Dvr") "DVR" else key
+                    val matched = if (screenKey in overrides) {
+                        device.commands.firstOrNull { it.name == overrides[screenKey] }
+                    } else {
+                        RemoteLayout.matchCommand(device.commands, hotspot.aliases)
+                    } ?: continue
                     out[key] = ResolvedButtonAction(
                         buttonKey = key,
                         buttonLabel = hotspot.label,
@@ -1547,7 +1557,24 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
     /** Makes, rebuilds or removes a device's remote screen. The hub builds it from the device's commands. */
-    fun saveDeviceScreen(deviceId: String, remove: Boolean) {
+    fun saveDeviceScreen(deviceId: String, remove: Boolean) = writeDeviceScreen(deviceId, remove = remove)
+
+    fun saveDeviceKeys(
+        deviceId: String,
+        changes: Map<String, String?> = emptyMap(),
+        reset: Boolean = false,
+        onSaved: () -> Unit = {},
+        onError: ((String) -> Unit)? = null,
+    ) = writeDeviceScreen(deviceId, changes = changes, reset = reset, onSaved = onSaved, onError = onError)
+
+    private fun writeDeviceScreen(
+        deviceId: String,
+        remove: Boolean = false,
+        changes: Map<String, String?>? = null,
+        reset: Boolean = false,
+        onSaved: () -> Unit = {},
+        onError: ((String) -> Unit)? = null,
+    ) {
         val state = _uiState.value
         val endpoint = state.activeEndpoint ?: return
         if (state.deviceScreenSaving) return
@@ -1555,16 +1582,25 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(deviceScreenSaving = true) }
         viewModelScope.launch {
             runCatching {
-                val result = restClient.saveDeviceScreen(endpoint, deviceId, remove)
+                val result = if (changes == null) restClient.saveDeviceScreen(endpoint, deviceId, remove)
+                    else restClient.saveDeviceKeys(endpoint, deviceId, changes, reset)
+                if (changes != null && (result["keysEdited"] as? JsonPrimitive)?.booleanOrNull != true) {
+                    error("Update the hub to edit remote screen keys.")
+                }
                 reloadConfig(endpoint)
                 result
             }.onSuccess { result ->
+                if (_uiState.value.activeEndpoint != endpoint) return@onSuccess
                 _uiState.update { it.copy(deviceScreenSaving = false) }
+                onSaved()
                 val changed = (result["changed"] as? JsonPrimitive)?.booleanOrNull ?: true
                 val keys = (result["hardKeys"] as? JsonArray)?.size ?: 0
                 val onScreen = (result["onScreen"] as? JsonPrimitive)?.intOrNull ?: 0
                 showMessage(
                     when {
+                        changes != null && !changed -> "Remote screen keys are already up to date."
+                        reset -> "Keys reset. ${DeviceTouchScreens.SYNC_NOTE}"
+                        changes != null -> "Remote screen keys saved. ${DeviceTouchScreens.SYNC_NOTE}"
                         !changed && remove -> "$name has no remote screen"
                         !changed -> "$name's remote screen is already up to date"
                         remove -> "Removed $name's remote screen. Remotes with a screen pick this up by themselves."
@@ -1573,16 +1609,14 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 )
             }.onFailure { err ->
+                if (_uiState.value.activeEndpoint != endpoint) return@onFailure
                 _uiState.update { it.copy(deviceScreenSaving = false) }
-                showMessage(
-                    when ((err as? HubApiException)?.statusCode) {
+                val message = when ((err as? HubApiException)?.statusCode) {
                         404 -> "Your hub's firmware doesn't build remote screens yet. Update the hub and try again."
-                        // The offline writer already explains the refusal, including pairing failures.
-                        422 -> err.message ?: "The remote screen was not saved."
+                        400, 422 -> err.message ?: "The remote screen was not saved."
                         else -> "Hub didn't save the remote screen — ${friendlyError(err)}"
-                    },
-                    isError = true,
-                )
+                }
+                if (onError != null) onError(message) else showMessage(message, isError = true)
             }
         }
     }

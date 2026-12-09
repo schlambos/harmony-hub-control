@@ -23,11 +23,18 @@ sealed interface SoftButtonAction {
     data class RunSequence(val sequenceKey: String) : SoftButtonAction
 }
 
+/** What a long press on an ordinary on-screen button does: device command, start activity, or run sequence. */
+sealed interface SoftHoldAction {
+    data class Command(val step: SequenceStep.Command) : SoftHoldAction
+    data class StartActivity(val activityId: String) : SoftHoldAction
+    data class RunSequence(val sequenceKey: String) : SoftHoldAction
+}
+
 /**
  * An editable on-screen button. [buttonId] and [original] are set for buttons that already exist
  * on the hub, so unknown fields (images, double-press, Logitech-only keys) survive a save.
- * [pressMode] ('standard' | 'oneShot' | 'custom') and [longPress] allow configuring hold
- * semantics on ordinary on-screen buttons (FunctionGroupType 0, #190); when null, P11 defaults
+ * [pressMode] ('standard' | 'oneShot' | 'custom') and [longPress]/[longAction] allow configuring hold
+ * semantics on ordinary on-screen buttons (FunctionGroupType 0, #190, #248); when null, P11 defaults
  * and any existing long-press on [original] apply.
  */
 data class SoftButtonDraft(
@@ -37,6 +44,7 @@ data class SoftButtonDraft(
     val original: JsonObject? = null,
     val pressMode: String? = null,
     val longPress: SequenceStep.Command? = null,
+    val longAction: SoftHoldAction? = null,
 )
 
 /** [key] identifies the sequence inside the editor; existing sequences use their SequenceId. */
@@ -206,8 +214,8 @@ object TouchScreenGraph {
             } else {
                 freeSlot()
             }
-            val long = if (button.pressMode != null || button.longPress != null) {
-                explicitLongPressFor(button, actionJson)
+            val long = if (button.pressMode != null || button.longPress != null || button.longAction != null) {
+                explicitLongPressFor(button, actionJson, sequenceIds)
             } else {
                 longPressFor(button.original, actionJson)
             }
@@ -254,29 +262,44 @@ object TouchScreenGraph {
             a.str("CommandName") == b.str("CommandName") &&
             ((a["FunctionId-"] as? JsonPrimitive)?.intOrNull ?: 0) == ((b["FunctionId-"] as? JsonPrimitive)?.intOrNull ?: 0)
 
+    private fun holdActionFromJson(obj: JsonObject?): SoftHoldAction? {
+        if (obj == null) return null
+        return when {
+            obj.str("__type")?.contains("ButtonCommandAction") == true -> commandStep(obj)?.let(SoftHoldAction::Command)
+            obj.str("__type")?.contains("ButtonActivityAction") == true -> obj.str("ActivityId-")?.let(SoftHoldAction::StartActivity)
+            obj.str("__type")?.contains("ButtonSequenceAction") == true ->
+                (obj["SequenceId"] as? JsonPrimitive)?.intOrNull?.toString()?.let(SoftHoldAction::RunSequence)
+            else -> null
+        }
+    }
+
+    private fun explicitHold(button: SoftButtonDraft): SoftHoldAction? =
+        button.longAction ?: button.longPress?.let(SoftHoldAction::Command)
+
     fun pressModeOf(button: SoftButtonDraft): String {
         val cmd = (button.action as? SoftButtonAction.Command)?.step ?: return "standard"
         val oldAction = (button.original?.get("ButtonAction") as? JsonObject)?.let(::commandStep)
         val oldLongObj = button.original?.get("ButtonLongPressAction") as? JsonObject
-        val oldLong = oldLongObj?.let(::commandStep)
+        val oldLong = holdActionFromJson(oldLongObj)
+        val explicitLong = explicitHold(button)
         if (button.pressMode != null) {
             return when (button.pressMode) {
                 "standard" -> "standard"
                 "oneShot" -> "oneShot"
                 "custom" -> {
-                    val lp = button.longPress ?: oldLong
-                    if (lp != null && lp == cmd) "oneShot"
+                    val lp = explicitLong ?: oldLong
+                    if (lp is SoftHoldAction.Command && lp.step == cmd) "oneShot"
                     else if (lp != null || oldLongObj != null) "custom"
                     else "oneShot"
                 }
                 else -> "standard"
             }
         }
-        if (button.longPress != null) {
-            return if (button.longPress == cmd) "oneShot" else "custom"
+        if (explicitLong != null) {
+            return if (explicitLong is SoftHoldAction.Command && explicitLong.step == cmd) "oneShot" else "custom"
         }
-        if (oldLong != null && (oldAction == null || oldLong != oldAction)) {
-            return if (oldLong == cmd) "oneShot" else "custom"
+        if (oldLong != null && (oldAction == null || oldLong !is SoftHoldAction.Command || oldLong.step != oldAction)) {
+            return if (oldLong is SoftHoldAction.Command && oldLong.step == cmd) "oneShot" else "custom"
         }
         if (oldLongObj != null && oldLong == null) return "custom"
         if (oldAction != null && oldAction == cmd) {
@@ -285,26 +308,52 @@ object TouchScreenGraph {
         return ActivityGraphBuilder.recommendedPressMode(cmd.command)
     }
 
-    fun longPressOf(button: SoftButtonDraft): SequenceStep.Command? {
+    fun longActionOf(button: SoftButtonDraft): SoftHoldAction? {
         val cmd = (button.action as? SoftButtonAction.Command)?.step ?: return null
-        val oldLong = (button.original?.get("ButtonLongPressAction") as? JsonObject)?.let(::commandStep)
+        val oldLong = holdActionFromJson(button.original?.get("ButtonLongPressAction") as? JsonObject)
         return when (pressModeOf(button)) {
             "standard" -> null
-            "oneShot" -> cmd
-            "custom" -> button.longPress ?: oldLong
+            "oneShot" -> SoftHoldAction.Command(cmd)
+            "custom" -> explicitHold(button) ?: oldLong
             else -> null
         }
     }
 
-    private fun explicitLongPressFor(button: SoftButtonDraft, actionJson: JsonObject): JsonElement? {
+    fun longPressOf(button: SoftButtonDraft): SequenceStep.Command? =
+        (longActionOf(button) as? SoftHoldAction.Command)?.step
+
+    private fun explicitLongPressFor(button: SoftButtonDraft, actionJson: JsonObject, sequenceIds: Map<String, Int>): JsonElement? {
         if (button.action !is SoftButtonAction.Command) {
             return if (button.original == null) null else JsonNull
         }
         return when (pressModeOf(button)) {
             "standard" -> if (button.original == null) null else JsonNull
             "oneShot" -> JsonObject(actionJson.toMutableMap().apply { put("EventType", JsonPrimitive(2)) })
-            "custom" -> longPressOf(button)?.let { lp ->
-                JsonObject(stepJson(lp, 0).toMutableMap().apply { put("EventType", JsonPrimitive(2)) })
+            "custom" -> when (val lp = longActionOf(button)) {
+                is SoftHoldAction.Command -> JsonObject(stepJson(lp.step, 0).toMutableMap().apply { put("EventType", JsonPrimitive(2)) })
+                is SoftHoldAction.StartActivity -> lp.activityId.toIntOrNull()?.let { actId ->
+                    JsonObject(
+                        mapOf(
+                            "__type" to JsonPrimitive("ButtonActivityAction"),
+                            "ActivityId-" to JsonPrimitive(actId),
+                            "Order" to JsonPrimitive(0),
+                            "EventType" to JsonPrimitive(2),
+                            "Id" to JsonPrimitive(0),
+                        )
+                    )
+                }
+                is SoftHoldAction.RunSequence -> (sequenceIds[lp.sequenceKey] ?: lp.sequenceKey.toIntOrNull())?.let { seqId ->
+                    JsonObject(
+                        mapOf(
+                            "__type" to JsonPrimitive("ButtonSequenceAction"),
+                            "SequenceId" to JsonPrimitive(seqId),
+                            "Order" to JsonPrimitive(0),
+                            "EventType" to JsonPrimitive(2),
+                            "Id" to JsonPrimitive(0),
+                        )
+                    )
+                }
+                null -> null
             }
             else -> if (button.original == null) null else JsonNull
         }

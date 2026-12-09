@@ -135,6 +135,20 @@ export function setDeviceState({ deviceId, value }) {
   });
 }
 
+// Only the keys changed in the picker are sent; the hub keeps the other choices.
+export async function saveDeviceKeys({ deviceId, changes, reset = false }) {
+  const body = reset
+    ? { deviceId: String(deviceId), resetKeys: true }
+    : {
+        deviceId: String(deviceId),
+        hardKeys: Object.fromEntries([...changes].map(([key, command]) =>
+          [key, command === null ? { clear: true } : { command }])),
+      };
+  const result = await request("/api/device-screen", { method: "POST", body });
+  if (result.keysEdited !== true) throw new Error("Update the hub to edit remote screen keys.");
+  return result;
+}
+
 // Whether the hub may take a resource restore yet: { ready, reason, message }.
 // codex_webui answers from the codexactivity worker's readiness report
 // (render_config_ready_json); POST /import refuses with 503 until ready.

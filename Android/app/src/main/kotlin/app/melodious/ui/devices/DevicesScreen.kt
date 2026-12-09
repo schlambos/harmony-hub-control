@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.SettingsRemote
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -44,11 +46,13 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -71,6 +75,7 @@ import androidx.compose.ui.unit.sp
 import app.melodious.MelodiousUiState
 import app.melodious.MelodiousViewModel
 import app.melodious.RemoteTarget
+import app.melodious.ui.activities.CommandPicker
 import app.melodious.ui.components.DetailPage
 import app.melodious.ui.components.GroupDivider
 import app.melodious.ui.components.IconTile
@@ -83,7 +88,10 @@ import app.melodious.ui.remote.MoreKeysSheet
 import app.melodious.ui.remote.rememberRemoteController
 import app.melodious.ui.theme.MelodiousColors
 import app.melodious.protocol.model.DeviceTouchScreen
+import app.melodious.protocol.model.DeviceScreenKey
+import app.melodious.protocol.model.DeviceTouchScreens
 import app.melodious.protocol.model.HubDevice
+import app.melodious.protocol.graph.SequenceStep
 
 @Composable
 fun DevicesTab(state: MelodiousUiState, onOpenDevice: (String) -> Unit) {
@@ -186,6 +194,10 @@ private fun TransportBadge(device: HubDevice) {
 
 private enum class DeviceTab { REMOTE, COMMANDS }
 
+private enum class DeviceScreenConfirmation(val label: String) {
+    RESET("Reset keys to default"), REMOVE("Remove remote screen"),
+}
+
 @Composable
 fun DeviceDetailScreen(
     state: MelodiousUiState,
@@ -220,6 +232,9 @@ fun DeviceDetailScreen(
         }
     }
     val touchScreen = if (pairedRemotes.isEmpty()) screenFromMaps else state.deviceTouchScreen(device.id, pairedRemotes)
+    val screenKeys = state.deviceScreenKeys(device.id)
+    var showScreenKeys by remember(endpoint, device.id) { mutableStateOf(false) }
+    var confirmKeyAction by remember(endpoint, device.id) { mutableStateOf<DeviceScreenConfirmation?>(null) }
 
     DisposableEffect(device.id) {
         viewModel.visibleRemoteTarget = target
@@ -256,10 +271,26 @@ fun DeviceDetailScreen(
                             onClick = { menuOpen = false; viewModel.saveDeviceScreen(device.id, remove = false) },
                         )
                         if (touchScreen == DeviceTouchScreen.MADE) {
+                            if (!device.isHomeAssistant) {
+                                DropdownMenuItem(
+                                    text = { Text("Remote screen keys") },
+                                    leadingIcon = { Icon(Icons.Outlined.SettingsRemote, contentDescription = null) },
+                                    onClick = { menuOpen = false; showScreenKeys = true },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(DeviceScreenConfirmation.RESET.label) },
+                                    leadingIcon = { Icon(Icons.Outlined.Refresh, contentDescription = null) },
+                                    onClick = { menuOpen = false; confirmKeyAction = DeviceScreenConfirmation.RESET },
+                                )
+                            }
                             DropdownMenuItem(
-                                text = { Text("Remove remote screen") },
+                                text = { Text(DeviceScreenConfirmation.REMOVE.label) },
                                 leadingIcon = { Icon(Icons.Outlined.Remove, contentDescription = null) },
-                                onClick = { menuOpen = false; viewModel.saveDeviceScreen(device.id, remove = true) },
+                                onClick = {
+                                    menuOpen = false
+                                    if (screenKeys.any { it.overridden }) confirmKeyAction = DeviceScreenConfirmation.REMOVE
+                                    else viewModel.saveDeviceScreen(device.id, remove = true)
+                                },
                             )
                         }
                     }
@@ -325,6 +356,35 @@ fun DeviceDetailScreen(
     }
     if (showLearn) LearnSheet(state, viewModel, device, onDismiss = { showLearn = false; viewModel.clearIrCapture() })
     if (showImport) ImportSheet(state, viewModel, device, onDismiss = { showImport = false })
+
+    if (showScreenKeys && touchScreen == DeviceTouchScreen.MADE && !device.isHomeAssistant) {
+        DeviceScreenKeysSheet(
+            device = device,
+            keys = screenKeys,
+            saving = state.deviceScreenSaving,
+            onDismiss = { showScreenKeys = false },
+            onSave = { changes, onError ->
+                viewModel.saveDeviceKeys(device.id, changes, onSaved = { showScreenKeys = false }, onError = onError)
+            },
+        )
+    }
+    confirmKeyAction?.let { action ->
+        AlertDialog(
+            onDismissRequest = { confirmKeyAction = null },
+            title = { Text("${action.label}?") },
+            text = { Text("This removes your key choices for ${device.name}.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmKeyAction = null
+                    when (action) {
+                        DeviceScreenConfirmation.REMOVE -> viewModel.saveDeviceScreen(device.id, remove = true)
+                        DeviceScreenConfirmation.RESET -> viewModel.saveDeviceKeys(device.id, reset = true)
+                    }
+                }) { Text(action.label) }
+            },
+            dismissButton = { TextButton(onClick = { confirmKeyAction = null }) { Text("Cancel") } },
+        )
+    }
 }
 
 @Composable
@@ -410,6 +470,76 @@ private fun CommandsList(
                     if (cmd.isLearned) Text("Learned", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 HorizontalDivider(Modifier.padding(start = 20.dp), color = MelodiousColors.Divider)
+            }
+        }
+    }
+
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DeviceScreenKeysSheet(
+    device: HubDevice,
+    keys: List<DeviceScreenKey>,
+    saving: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (Map<String, String?>, (String) -> Unit) -> Unit,
+) {
+    var changes by remember { mutableStateOf(emptyMap<String, String?>()) }
+    var editingKey by remember { mutableStateOf<String?>(null) }
+    var saveError by remember { mutableStateOf<String?>(null) }
+    val listState = rememberLazyListState()
+    val row = keys.firstOrNull { it.key == editingKey }
+    fun current(key: DeviceScreenKey) = if (changes.containsKey(key.key)) changes[key.key] else key.command
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Column(Modifier.fillMaxHeight(0.8f).padding(horizontal = 20.dp).imePadding()) {
+            if (row == null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Remote screen keys", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                    Button(enabled = !saving, onClick = {
+                        saveError = null
+                        if (changes.isEmpty()) onDismiss() else onSave(changes) { saveError = it }
+                    }) { Text("Done") }
+                }
+                Text(DeviceTouchScreens.SYNC_NOTE, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (saving) LinearProgressIndicator(Modifier.fillMaxWidth())
+                saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                LazyColumn(state = listState, contentPadding = PaddingValues(vertical = 8.dp)) {
+                    items(keys, key = { it.key }) { key ->
+                        ListItem(
+                            headlineContent = { Text(key.label) },
+                            supportingContent = { Text(current(key) ?: "Unassigned") },
+                            modifier = Modifier.clickable(enabled = !saving, role = Role.Button) { editingKey = key.key },
+                        )
+                        HorizontalDivider(color = MelodiousColors.Divider)
+                    }
+                }
+            } else {
+                var choice by remember(row.key) { mutableStateOf(current(row)) }
+                var touched by remember(row.key) { mutableStateOf(false) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("${row.label} button", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { choice = null; touched = true }) { Text("Clear") }
+                    Button(onClick = {
+                        if (touched) changes = changes + (row.key to choice)
+                        editingKey = null
+                    }) { Text("Done") }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Now: ${choice ?: "Unassigned"}", modifier = Modifier.weight(1f))
+                    TextButton(onClick = { editingKey = null }) { Text("Cancel") }
+                }
+                CommandPicker(
+                    devices = listOf(device),
+                    selected = choice?.let { SequenceStep.Command(device.id, it) },
+                    modifier = Modifier.weight(1f),
+                    onPick = { choice = it.command; touched = true },
+                )
             }
         }
     }
