@@ -764,6 +764,115 @@ static int json_object_has_members(const char *open, const char *close) {
     return p < close && *p != '}';
 }
 
+/* Creates the directory holding ENGINE_BT_SETTINGS, parents included,
+ * the way stock createFolder()/lfs.mkdir (works/system.lua) would when the
+ * engine saves: mode 0755, owned like the nearest existing ancestor (root
+ * on the hub, as every /data/luaworks task folder is; codex_webui runs as
+ * root too). Only directories created here get the mode/owner; existing
+ * ones are left exactly as they are.
+ *
+ * #308 follow-up: way-lo's hub had no harmonyengine folder at all (its
+ * siblings did), because the engine only creates it when it saves settings,
+ * which for a hub with no recorded pairing it never had. The old write then
+ * failed with ENOENT and the repair returned -1 unlogged. */
+static int ensure_engine_bt_settings_dir(void) {
+    char dir[512], probe[512];
+    struct stat st;
+    uid_t owner_uid = 0;
+    gid_t owner_gid = 0;
+    int have_owner = 0;
+    const char *slash = strrchr(ENGINE_BT_SETTINGS, '/');
+    size_t len, i, cut;
+
+    if (!slash) return 0; /* no directory part */
+    len = (size_t)(slash - ENGINE_BT_SETTINGS);
+    if (len == 0) return 0; /* the file sits at the root */
+    if (len >= sizeof(dir)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(dir, ENGINE_BT_SETTINGS, len);
+    dir[len] = 0;
+
+    /* Owner of the deepest ancestor that already exists. */
+    cut = len;
+    while (cut > 0) {
+        char *s;
+        memcpy(probe, dir, cut);
+        probe[cut] = 0;
+        if (stat(probe, &st) == 0) {
+            owner_uid = st.st_uid;
+            owner_gid = st.st_gid;
+            have_owner = 1;
+            break;
+        }
+        s = strrchr(probe, '/');
+        if (!s) break;
+        cut = (size_t)(s - probe);
+        if (cut == 0) {
+            if (stat("/", &st) == 0) {
+                owner_uid = st.st_uid;
+                owner_gid = st.st_gid;
+                have_owner = 1;
+            }
+            break;
+        }
+    }
+
+    for (i = 1; i <= len; i++) {
+        if (i < len && dir[i] != '/') continue;
+        memcpy(probe, dir, i);
+        probe[i] = 0;
+        if (stat(probe, &st) == 0) {
+            if (!S_ISDIR(st.st_mode)) {
+                errno = ENOTDIR;
+                return -1;
+            }
+            continue;
+        }
+        if (mkdir(probe, 0755) != 0) {
+            if (errno != EEXIST) return -1;
+            if (stat(probe, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                errno = ENOTDIR;
+                return -1;
+            }
+            continue;
+        }
+        /* mkdir's mode is masked by the umask; set the expected one. */
+        if (chmod(probe, 0755) != 0) return -1;
+        if (have_owner && chown(probe, owner_uid, owner_gid) != 0) return -1;
+    }
+    return 0;
+}
+
+static long engine_bt_uptime_seconds(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return (long)ts.tv_sec;
+}
+
+/* The backup's name. A repair at boot runs before NTP sets the clock, so
+ * its wall time is 1970-01-01 plus a few seconds: name those boot<uptime>
+ * so a pre-NTP backup is obvious at a glance instead of looking like a
+ * genuine 1970 timestamp. Boot names sort after every clocked name ('b'
+ * past '2'), so pruning never deletes the backup just made at boot, and
+ * the zero-padded uptime orders boot backups within one boot. */
+static void engine_bt_backup_path(char *out, size_t outlen, const struct tm *tm,
+                                  long uptime_s) {
+    if (tm->tm_year + 1900 < 2000) {
+        snprintf(out, outlen, "%s/%sboot%06ld_%04d%02d%02d_%02d%02d%02d.json",
+            RESOURCE_BACKUP_DIR, ENGINE_BT_BACKUP_PREFIX,
+            uptime_s > 0 ? uptime_s : 0,
+            tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
+            tm->tm_hour, tm->tm_min, tm->tm_sec);
+    } else {
+        snprintf(out, outlen, "%s/%s%04d%02d%02d_%02d%02d%02d.json",
+            RESOURCE_BACKUP_DIR, ENGINE_BT_BACKUP_PREFIX,
+            tm->tm_year + 1900, tm->tm_mon + 1, tm->tm_mday,
+            tm->tm_hour, tm->tm_min, tm->tm_sec);
+    }
+}
+
 /* The newest few backups of the engine's settings file, so a repair can be
    undone. Timestamped names sort, so the oldest go first. */
 static void prune_engine_bt_backups(void) {
@@ -804,15 +913,14 @@ static int backup_engine_bt_settings(const char *data, size_t len) {
     FILE *f;
     if (!localtime_r(&now, &tm)) return -1;
     mkdir(RESOURCE_BACKUP_DIR, 0755);
-    snprintf(path, sizeof(path), "%s/%s%04d%02d%02d_%02d%02d%02d.json",
-        RESOURCE_BACKUP_DIR, ENGINE_BT_BACKUP_PREFIX,
-        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-        tm.tm_hour, tm.tm_min, tm.tm_sec);
+    engine_bt_backup_path(path, sizeof(path), &tm, engine_bt_uptime_seconds());
     f = fopen(path, "wb");
     if (!f) return -1;
     if (len && fwrite(data, 1, len, f) != len) {
+        int saved = errno;
         fclose(f);
         unlink(path);
+        errno = saved;
         return -1;
     }
     fclose(f);
@@ -915,6 +1023,11 @@ int repair_engine_bt_pairing_records(void) {
     out_cap = (settings ? settings_len : 0) + entries_len + 64;
     out = (char *)malloc(out_cap);
     if (!out) {
+        char detail[256];
+        snprintf(detail, sizeof(detail),
+            "could not stage the settings rewrite: %s; file left unchanged",
+            strerror(errno ? errno : ENOMEM));
+        log_bt_route("pairing_record_write_failed", "repair", "engine", "", detail);
         free(settings);
         return -1;
     }
@@ -948,12 +1061,47 @@ int repair_engine_bt_pairing_records(void) {
         added = want_count;
     }
 
-    if (backup_engine_bt_settings(settings ? settings : "", settings_len) != 0 ||
-        write_file_atomic(ENGINE_BT_SETTINGS, out, out_len) != 0) {
-        free(out);
-        free(settings);
-        return -1;
+    /* Create the engine's folder first: it may not exist on a hub whose
+     * engine never saved settings (see ensure_engine_bt_settings_dir). A
+     * failed repair is logged with its reason, so it cannot be mistaken
+     * for "nothing to repair" in the route log. */
+    {
+        const char *stage = NULL;
+        int why = 0;
+        if (ensure_engine_bt_settings_dir() != 0) {
+            stage = "create the engine settings directory";
+            why = errno;
+        } else if (backup_engine_bt_settings(settings ? settings : "", settings_len) != 0) {
+            stage = "back up the engine settings file";
+            why = errno;
+        } else if (write_file_atomic(ENGINE_BT_SETTINGS, out, out_len) != 0) {
+            stage = "write the engine settings file";
+            why = errno;
+        }
+        if (stage) {
+            char detail[320];
+            snprintf(detail, sizeof(detail),
+                "could not %s: %s; file left unchanged", stage,
+                strerror(why ? why : EIO));
+            log_bt_route("pairing_record_write_failed", "repair", "engine", "", detail);
+            free(out);
+            free(settings);
+            return -1;
+        }
     }
+
+    /* The engine must use the records without a second reboot. It applies
+     * btAddresses only in postLoad (harmonyengine/main.lua:106-118: read the
+     * settings file, set each device's btAddress, save the map back), which
+     * runs on its initial load and on every config_new. The existing reload
+     * hook does the rest: codexactivity forwards a DeviceList flag as
+     * config_new {"DeviceList"}, whose table form always ends in postLoad.
+     * Either ordering works: written before the engine's first load, the
+     * initial postLoad reads it; written after, this reload re-reads it.
+     * The flag stays on disk until the engine is listening, so a boot-time
+     * repair is picked up whenever codexactivity starts forwarding. */
+    request_resource_reload_names("DeviceList\n");
+
     free(out);
     free(settings);
     for (i = 0; i < want_count; i++) {
