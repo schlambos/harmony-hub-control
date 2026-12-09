@@ -304,11 +304,24 @@ check(
   screenRejected.status === 422 && /no device 0/.test(screenRejected.json?.error ?? ""),
   `got ${screenRejected.status} ${screenRejected.text.slice(0, 160)}`,
 );
+const hardKeys = { Menu: { command: 'Input "HDMI" }' }, Info: { clear: true } };
+const keysEdited = await req(API, "/api/device-screen", jsonBody({ deviceId: "40000001", hardKeys }));
+const keysReset = await req(API, "/api/device-screen", jsonBody({ deviceId: "40000001", resetKeys: true }));
+const badKeys = await req(API, "/api/device-screen", jsonBody({ deviceId: "40000001", hardKeys: [] }));
+check(
+  "POST /api/device-screen forwards key choices and reset, and refuses a non-object patch",
+  keysEdited.status === 200 && keysEdited.json?.keysEdited === true &&
+    keysReset.status === 200 && keysReset.json?.keysEdited === true && badKeys.status === 400,
+  `${keysEdited.text} ${keysReset.text} ${badKeys.text}`,
+);
 const screenEvents = ((await req(CTRL, "/events")).json?.events ?? []).filter((e) => e.kind.startsWith("device-screen"));
 check(
-  "the writer saw a dry run, a removal and a rejection",
-  screenEvents.length === 3 && screenEvents[0].dryRun === true && screenEvents[1].remove === true &&
-    screenEvents[2].kind === "device-screen-rejected",
+  "the writer saw a dry run, a removal, a rejection, an unmodified key patch and a reset",
+  screenEvents.length === 5 && screenEvents[0].dryRun === true && screenEvents[1].remove === true &&
+    screenEvents[2].kind === "device-screen-rejected" &&
+    screenEvents[3].hardKeys?.Menu?.command === hardKeys.Menu.command &&
+    screenEvents[3].hardKeys?.Info?.clear === true && screenEvents[3].resetKeys === false &&
+    screenEvents[4].hardKeys == null && screenEvents[4].resetKeys === true,
   JSON.stringify(screenEvents),
 );
 

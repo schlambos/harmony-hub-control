@@ -4582,18 +4582,23 @@ static void render_webos_proxy(int fd, const struct request *req, const char *me
     webos_relay(fd, method, path, req->body, body_len);
 }
 
-/* One device's Touch screen: {"deviceId":..,"remove":bool,"dryRun":bool}.
+/* One device's Touch screen: deviceId, remove/dryRun, and optional hardKeys
+   (a patch of key choices) or resetKeys.
    codexactivity builds the screen from the device's commands (or removes
    it), saves MapList with a new etag, reloads the engine and publishes, so
    the Touch pulls it. Its JSON reply is the response body. */
 static void render_device_screen_json(int fd, const struct request *req) {
     char device_id[32], request_id[96], msg[768], reply[4096];
-    char request[256];
-    int written, rc, dry_run, remove;
+    const char *body = req->body ? req->body : "";
+    const char *keys = json_top_member(body, "hardKeys");
+    const char *keys_end = keys && *keys == '{' ? find_matching_json(keys, '{', '}') : NULL;
+    size_t keys_len = keys_end ? (size_t)(keys_end - keys + 1) : 0;
+    size_t request_size = 256 + keys_len;
+    char *request;
+    struct semantic_json_doc doc;
+    int written, rc, dry_run, remove, reset_keys, root;
     FILE *f;
-    device_id[0] = 0;
-    if (req->body) json_string(req->body, "deviceId", device_id, sizeof(device_id));
-    if (!safe_device_id(device_id)) {
+    if (json_top_string(body, "deviceId", device_id, sizeof(device_id)) != 1 || !safe_device_id(device_id)) {
         f = send_json_start(fd, "400 Bad Request");
         if (f) {
             fputs("{\"ok\":false,\"error\":\"body must contain a numeric deviceId\"}\n", f);
@@ -4601,18 +4606,41 @@ static void render_device_screen_json(int fd, const struct request *req) {
         }
         return;
     }
-    dry_run = json_bool(req->body, "dryRun", 0);
-    remove = json_bool(req->body, "remove", 0);
+    dry_run = json_top_bool(body, "dryRun", 0);
+    remove = json_top_bool(body, "remove", 0);
+    reset_keys = json_top_bool(body, "resetKeys", -1);
+    root = semantic_json_parse(&doc, body, req->body_len);
+    free(doc.nodes);
+    if (root < 0 || (keys && !keys_end) || (reset_keys < 0 && json_top_member(body, "resetKeys"))) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"expected valid JSON with hardKeys as an object and resetKeys as a boolean, if supplied\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    request = malloc(request_size);
+    if (!request) {
+        f = send_json_start(fd, "503 Service Unavailable");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"not enough memory to save the remote screen\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
     snprintf(request_id, sizeof(request_id), "%ld-%ld-%s",
         (long)getpid(), (long)time(NULL), device_id);
-    written = snprintf(request, sizeof(request),
-        "{\"id\":\"%s\",\"op\":\"CommitDeviceScreen\",\"deviceId\":\"%s\",\"remove\":%s,\"dryRun\":%s}",
-        request_id, device_id, remove ? "true" : "false", dry_run ? "true" : "false");
+    written = snprintf(request, request_size,
+        "{\"id\":\"%s\",\"op\":\"CommitDeviceScreen\",\"deviceId\":\"%s\",\"remove\":%s,"
+        "\"dryRun\":%s,\"resetKeys\":%s%s%.*s}",
+        request_id, device_id, remove ? "true" : "false", dry_run ? "true" : "false",
+        reset_keys == 1 ? "true" : "false", keys ? ",\"hardKeys\":" : "", (int)keys_len, keys ? keys : "");
     if (!dry_run) backup_resources();
     reply[0] = 0;
     msg[0] = 0;
     rc = offline_writer_request(request, (size_t)written, request_id,
         reply, sizeof(reply), msg, sizeof(msg));
+    free(request);
     if (reply[0] == '{') {
         f = send_json_start(fd, rc == 0 ? "200 OK" : "422 Unprocessable Entity");
         if (f) {
