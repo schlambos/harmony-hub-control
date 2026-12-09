@@ -335,7 +335,18 @@ such as `#devices/<id>`, so you can bookmark it.
 - **Bluetooth keyboard**: pairing and saved devices.
 - **MQTT**: the broker, Home Assistant discovery and the topics.
 - **Wi-Fi**: the network the hub joins. Changes take effect after a
-  reboot.
+  reboot. On hubs running the newer Linux 6.18 kernel (feature-detected,
+  never assumed), a password network can be **WPA2/WPA3 transition** (the
+  default for a newly entered network: the hub prefers WPA3/SAE with
+  protected management frames where the router offers it and falls back
+  to WPA2), **WPA3-only**, or plain **WPA2**; open networks work as
+  before, and a network saved before this setting existed keeps its
+  mode. On a stock-kernel hub the WPA3 options are greyed out with
+  "WPA3 needs the newer hub kernel" and the hub keeps writing plain
+  WPA2. **Rescue limitation:** the hub's built-in emergency-recovery
+  Wi-Fi is WPA2-only, so with **WPA3-only** it cannot join that network —
+  if a WPA3-only network fails, recovery relies on the button-started
+  recovery hotspot. The Wi-Fi page says so when you pick WPA3-only.
 - **Backup**: downloads and restore.
 - **System**: status and logs, the cloud blocker, the time zone, the
   custom NTP server, sign-in, the hub's software version, Home Assistant

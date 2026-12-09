@@ -220,6 +220,16 @@ If your network doesn't appear, click **Scan Again**, or type the name.
 For an open network with no password, choose it under **Network security
 options**.
 
+After setup you can change the security mode on the hub's Wi-Fi page
+(web app **Settings → Wi-Fi**): WPA2, or — on a hub running the newer
+Linux 6.18 kernel, which the hub detects itself — WPA2/WPA3 transition
+(the default for a newly entered network) or WPA3-only. On a
+stock-kernel hub those WPA3 choices are greyed out ("WPA3 needs the
+newer hub kernel") and the hub stays on WPA2. One caution with
+**WPA3-only**: the hub's built-in emergency-recovery Wi-Fi is WPA2-only
+and cannot join a WPA3-only network, so if one fails, recovery relies
+on the button-started recovery hotspot.
+
 ### B5. Install Melodious
 
 Click **Install Melodious**. Keep the USB cable plugged in. The hub

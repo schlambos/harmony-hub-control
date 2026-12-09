@@ -606,6 +606,31 @@ check(
   wifiControlChar.status === 200 && wifiControlChar.text.includes("Wi-Fi password must be"),
   wifiControlChar.text.slice(0, 160)
 );
+// WPA3/PMF: the emulator kernel has no 6.18 marker (and reports no
+// wifiSaeSupported), so a transition save must be refused with the
+// newer-kernel message and leave the legacy WPA2 config byte-identical.
+// The capable path is covered by tools/wifi3-test (both kernel states).
+const wifiTransition = await req(API, "/wifi", form({ ssid: "HUB-EMU-QA-SSID", password: "hub-emu-qa-passphrase", security: "transition", apply: "save" }));
+check(
+  "POST /wifi security=transition refused when SAE is not feature-detected (emulator)",
+  wifiTransition.status === 200 && wifiTransition.text.includes("WPA3 needs the newer hub kernel"),
+  wifiTransition.text.slice(0, 160)
+);
+const expWifiTransition = await req(API, "/export/wifi");
+check(
+  "refused transition leaves the legacy WPA2 config unchanged (no SAE lines)",
+  expWifiTransition.text.includes("HUB-EMU-QA-SSID") &&
+    expWifiTransition.text.includes("key_mgmt=WPA-PSK") &&
+    !expWifiTransition.text.includes("SAE") &&
+    !expWifiTransition.text.includes("ieee80211w"),
+  expWifiTransition.text.slice(0, 200)
+);
+const wifiBadSecurity = await req(API, "/wifi", form({ ssid: "HUB-EMU-QA-SSID", password: "hub-emu-qa-passphrase", security: "wep", apply: "save" }));
+check(
+  "POST /wifi with an unknown security value is refused",
+  wifiBadSecurity.status === 200 && wifiBadSecurity.text.includes("Wi-Fi security must be"),
+  wifiBadSecurity.text.slice(0, 160)
+);
 const cloudForm = await req(API, "/system", form({ action: "cloud", cloudBlocker: "on" }));
 check(
   "POST /system action=cloud (blocker on) -> 200 HTML 'Cloud blocker enabled'",

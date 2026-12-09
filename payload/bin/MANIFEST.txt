@@ -5,10 +5,10 @@
 -rwxr-xr-x 1 codex codex 31464 1970-01-01 00:00 codex_dhcpd
 -rwxr-xr-x 1 codex codex 54664 1970-01-01 00:00 codex_hal_ltcp
 -rwxr-xr-x 1 codex codex 47160 1970-01-01 00:00 codex_hbus
--rwxr-xr-x 1 codex codex 48680 1970-01-01 00:00 codex_portal
+-rwxr-xr-x 1 codex codex 53848 1970-01-01 00:00 codex_portal
 -rwxr-xr-x 1 codex codex 57752 1970-01-01 00:00 codex_usbeth
 -rwxr-xr-x 1 codex codex 218600 1970-01-01 00:00 codex_webos
--rwxr-xr-x 1 codex codex 1726424 1970-01-01 00:00 codex_webui
+-rwxr-xr-x 1 codex codex 1732504 1970-01-01 00:00 codex_webui
 -rwxr-xr-x 1 codex codex 535652 1970-01-01 00:00 dropbearmulti
 -rwxr-xr-x 1 codex codex 110600 1970-01-01 00:00 plugin-service
 132ede57c5fc479a2bf94069a7f91f1c  busybox-extra
@@ -18,9 +18,9 @@
 225897177e00a87d11765dcf75f29540  codex_dhcpd
 04b450e8514b9bff871f7c6ea34b724d  codex_hal_ltcp
 164cd9f51711a3965a2b0b949d827332  codex_hbus
-ae43e73bdd9ca1054bfd277d1627438a  codex_portal
+18d43810bde1b2dfd9a326ca618f2d01  codex_portal
 bd1ec83e8ea73befe10ba132025d1452  codex_usbeth
 3f80ec6e41cf2f391cbec0bb153cc463  codex_webos
-b7f487aa1160e6c1c9884631beabd5f5  codex_webui
+5e2b567502973d95be6702908b6b90f8  codex_webui
 ceabc15471be6f67f1e13fccd20a9508  dropbearmulti
 f06b73edb3feb068531f99ecba3331f7  plugin-service
