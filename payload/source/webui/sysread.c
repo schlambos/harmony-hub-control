@@ -39,7 +39,7 @@
 #define SYSREAD_TAIL_WINDOW (64 * 1024)
 #define SYSREAD_TAIL_LINES 25
 
-static void append_text(char *out, size_t outlen, size_t *used, const char *text, size_t len) {
+static void sr_append_text(char *out, size_t outlen, size_t *used, const char *text, size_t len) {
     size_t avail;
     if (*used + 1 >= outlen) return;
     avail = outlen - 1 - *used;
@@ -49,8 +49,8 @@ static void append_text(char *out, size_t outlen, size_t *used, const char *text
     out[*used] = 0;
 }
 
-static void append_str(char *out, size_t outlen, size_t *used, const char *text) {
-    append_text(out, outlen, used, text, strlen(text));
+static void sr_append_str(char *out, size_t outlen, size_t *used, const char *text) {
+    sr_append_text(out, outlen, used, text, strlen(text));
 }
 
 int sys_uname_text(char *out, size_t outlen) {
@@ -60,16 +60,16 @@ int sys_uname_text(char *out, size_t outlen) {
     out[0] = 0;
     if (uname(&u) != 0) return -1;
     /* BusyBox `uname -a`: sysname nodename release version machine. */
-    append_str(out, outlen, &used, u.sysname);
-    append_str(out, outlen, &used, " ");
-    append_str(out, outlen, &used, u.nodename);
-    append_str(out, outlen, &used, " ");
-    append_str(out, outlen, &used, u.release);
-    append_str(out, outlen, &used, " ");
-    append_str(out, outlen, &used, u.version);
-    append_str(out, outlen, &used, " ");
-    append_str(out, outlen, &used, u.machine);
-    append_str(out, outlen, &used, "\n");
+    sr_append_str(out, outlen, &used, u.sysname);
+    sr_append_str(out, outlen, &used, " ");
+    sr_append_str(out, outlen, &used, u.nodename);
+    sr_append_str(out, outlen, &used, " ");
+    sr_append_str(out, outlen, &used, u.release);
+    sr_append_str(out, outlen, &used, " ");
+    sr_append_str(out, outlen, &used, u.version);
+    sr_append_str(out, outlen, &used, " ");
+    sr_append_str(out, outlen, &used, u.machine);
+    sr_append_str(out, outlen, &used, "\n");
     return 0;
 }
 
@@ -80,7 +80,7 @@ int sys_meminfo_text(char *out, size_t outlen) {
 }
 
 /* /proc/mounts escapes space, tab, newline and backslash as \040 style. */
-static void unescape_mount_field(char *s) {
+static void sr_unescape_mount_field(char *s) {
     char *w = s;
     while (*s) {
         if (*s == '\\' && s[1] >= '0' && s[1] <= '7' &&
@@ -122,23 +122,23 @@ int sys_mounts_text(char *out, size_t outlen) {
             field = strtok_r(NULL, " ", &save);
         }
         if (got < 4) continue;
-        unescape_mount_field(dev);
-        unescape_mount_field(mnt);
+        sr_unescape_mount_field(dev);
+        sr_unescape_mount_field(mnt);
         /* BusyBox `mount`: "<device> on <mountpoint> type <type> (<options>)". */
-        append_str(out, outlen, &used, dev);
-        append_str(out, outlen, &used, " on ");
-        append_str(out, outlen, &used, mnt);
-        append_str(out, outlen, &used, " type ");
-        append_str(out, outlen, &used, type);
-        append_str(out, outlen, &used, " (");
-        append_str(out, outlen, &used, opts);
-        append_str(out, outlen, &used, ")\n");
+        sr_append_str(out, outlen, &used, dev);
+        sr_append_str(out, outlen, &used, " on ");
+        sr_append_str(out, outlen, &used, mnt);
+        sr_append_str(out, outlen, &used, " type ");
+        sr_append_str(out, outlen, &used, type);
+        sr_append_str(out, outlen, &used, " (");
+        sr_append_str(out, outlen, &used, opts);
+        sr_append_str(out, outlen, &used, ")\n");
     }
     fclose(f);
     return 0;
 }
 
-static int read_small_file(const char *path, char *out, size_t outlen) {
+static int sr_read_small_file(const char *path, char *out, size_t outlen) {
     FILE *f = fopen(path, "r");
     size_t n;
     if (!f) return -1;
@@ -148,10 +148,10 @@ static int read_small_file(const char *path, char *out, size_t outlen) {
     return 0;
 }
 
-static long proc_long_field(const char *path, const char *key, int field) {
+static long sr_proc_long_field(const char *path, const char *key, int field) {
     char text[512];
     const char *p;
-    if (read_small_file(path, text, sizeof(text)) != 0) return -1;
+    if (sr_read_small_file(path, text, sizeof(text)) != 0) return -1;
     p = strstr(text, key);
     if (!p) return -1;
     p += strlen(key);
@@ -165,7 +165,7 @@ static long proc_long_field(const char *path, const char *key, int field) {
 }
 
 /* The command line, or [comm] for a kernel thread. */
-static void proc_command(pid_t pid, char *out, size_t outlen) {
+static void sr_proc_command(pid_t pid, char *out, size_t outlen) {
     char path[64];
     int fd;
     ssize_t n;
@@ -185,7 +185,7 @@ static void proc_command(pid_t pid, char *out, size_t outlen) {
     }
     snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
     out[0] = 0;
-    if (read_small_file(path, out, outlen) == 0) {
+    if (sr_read_small_file(path, out, outlen) == 0) {
         char *open_paren = strchr(out, '(');
         char *close_paren = strrchr(out, ')');
         if (open_paren && close_paren && close_paren > open_paren) {
@@ -197,12 +197,12 @@ static void proc_command(pid_t pid, char *out, size_t outlen) {
     out[0] = 0;
 }
 
-static void proc_user(pid_t pid, char *out, size_t outlen) {
+static void sr_proc_user(pid_t pid, char *out, size_t outlen) {
     char path[64];
     long uid;
     struct passwd *pw;
     snprintf(path, sizeof(path), "/proc/%ld/status", (long)pid);
-    uid = proc_long_field(path, "Uid:", 0);
+    uid = sr_proc_long_field(path, "Uid:", 0);
     if (uid < 0) {
         snprintf(out, outlen, "?");
         return;
@@ -241,7 +241,7 @@ int sys_processes_text(char *out, size_t outlen) {
         }
     }
     /* BusyBox `ps`: the same header and columns. */
-    append_str(out, outlen, &used, "  PID USER       TIME COMMAND\n");
+    sr_append_str(out, outlen, &used, "  PID USER       TIME COMMAND\n");
     for (i = 0; i < count; i++) {
         char path[64], stat_text[512], user[64], command[1024], row[1400];
         long utime, stime;
@@ -249,7 +249,7 @@ int sys_processes_text(char *out, size_t outlen) {
         char time_text[32];
         const char *p;
         snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pids[i]);
-        if (read_small_file(path, stat_text, sizeof(stat_text)) != 0) continue;
+        if (sr_read_small_file(path, stat_text, sizeof(stat_text)) != 0) continue;
         p = strrchr(stat_text, ')');
         if (!p) continue;
         p++;
@@ -279,18 +279,18 @@ int sys_processes_text(char *out, size_t outlen) {
             snprintf(time_text, sizeof(time_text), "%lu:%02lu",
                 seconds / 60UL, seconds % 60UL);
         }
-        proc_user(pids[i], user, sizeof(user));
-        proc_command(pids[i], command, sizeof(command));
+        sr_proc_user(pids[i], user, sizeof(user));
+        sr_proc_command(pids[i], command, sizeof(command));
         snprintf(row, sizeof(row), "%5ld %-10s %s %s\n", (long)pids[i], user, time_text, command);
-        append_str(out, outlen, &used, row);
+        sr_append_str(out, outlen, &used, row);
     }
     return 0;
 }
 
-static unsigned long sysfs_ulong(const char *ifname, const char *what) {
+static unsigned long sr_sysfs_ulong(const char *ifname, const char *what) {
     char path[160], text[64];
     snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/%s", ifname, what);
-    if (read_small_file(path, text, sizeof(text)) != 0) return 0;
+    if (sr_read_small_file(path, text, sizeof(text)) != 0) return 0;
     return strtoul(text, NULL, 10);
 }
 
@@ -327,7 +327,7 @@ int sys_ifconfig_text(const char *ifname, char *out, size_t outlen) {
     close(fd);
 
     snprintf(path, sizeof(path), "/sys/class/net/%s/address", ifname);
-    if (read_small_file(path, text, sizeof(text)) == 0) {
+    if (sr_read_small_file(path, text, sizeof(text)) == 0) {
         char *nl = strchr(text, '\n');
         if (nl) *nl = 0;
         snprintf(hwaddr, sizeof(hwaddr), "%s", text);
@@ -337,7 +337,7 @@ int sys_ifconfig_text(const char *ifname, char *out, size_t outlen) {
         }
     }
     snprintf(path, sizeof(path), "/sys/class/net/%s/tx_queue_len", ifname);
-    if (read_small_file(path, text, sizeof(text)) == 0) txqlen = atoi(text);
+    if (sr_read_small_file(path, text, sizeof(text)) == 0) txqlen = atoi(text);
 
     if (getifaddrs(&ifap) == 0) {
         for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
@@ -360,11 +360,11 @@ int sys_ifconfig_text(const char *ifname, char *out, size_t outlen) {
     }
 
     snprintf(row, sizeof(row), "%-10s Link encap:Ethernet  HWaddr %s  \n", ifname, hwaddr);
-    append_str(out, outlen, &used, row);
+    sr_append_str(out, outlen, &used, row);
     if (have_addr) {
         snprintf(row, sizeof(row), "          inet addr:%s  Bcast:%s  Mask:%s\n",
             addr, bcast, mask);
-        append_str(out, outlen, &used, row);
+        sr_append_str(out, outlen, &used, row);
     }
     snprintf(row, sizeof(row), "          %s%s%s%s%s  MTU:%d  Metric:%d\n",
         (flags & IFF_UP) ? "UP " : "",
@@ -373,28 +373,28 @@ int sys_ifconfig_text(const char *ifname, char *out, size_t outlen) {
         (flags & IFF_MULTICAST) ? "MULTICAST " : "",
         (flags & IFF_LOOPBACK) ? "LOOPBACK " : "",
         mtu, metric);
-    append_str(out, outlen, &used, row);
+    sr_append_str(out, outlen, &used, row);
     snprintf(row, sizeof(row),
         "          RX packets:%lu errors:%lu dropped:%lu overruns:%lu frame:%lu\n",
-        sysfs_ulong(ifname, "rx_packets"), sysfs_ulong(ifname, "rx_errors"),
-        sysfs_ulong(ifname, "rx_dropped"), sysfs_ulong(ifname, "rx_over_errors"),
-        sysfs_ulong(ifname, "rx_frame_errors"));
-    append_str(out, outlen, &used, row);
+        sr_sysfs_ulong(ifname, "rx_packets"), sr_sysfs_ulong(ifname, "rx_errors"),
+        sr_sysfs_ulong(ifname, "rx_dropped"), sr_sysfs_ulong(ifname, "rx_over_errors"),
+        sr_sysfs_ulong(ifname, "rx_frame_errors"));
+    sr_append_str(out, outlen, &used, row);
     snprintf(row, sizeof(row),
         "          TX packets:%lu errors:%lu dropped:%lu overruns:%lu carrier:%lu\n",
-        sysfs_ulong(ifname, "tx_packets"), sysfs_ulong(ifname, "tx_errors"),
-        sysfs_ulong(ifname, "tx_dropped"), sysfs_ulong(ifname, "tx_over_errors"),
-        sysfs_ulong(ifname, "tx_carrier_errors"));
-    append_str(out, outlen, &used, row);
+        sr_sysfs_ulong(ifname, "tx_packets"), sr_sysfs_ulong(ifname, "tx_errors"),
+        sr_sysfs_ulong(ifname, "tx_dropped"), sr_sysfs_ulong(ifname, "tx_over_errors"),
+        sr_sysfs_ulong(ifname, "tx_carrier_errors"));
+    sr_append_str(out, outlen, &used, row);
     snprintf(row, sizeof(row), "          collisions:%lu txqueuelen:%d \n",
-        sysfs_ulong(ifname, "collisions"), txqlen);
-    append_str(out, outlen, &used, row);
+        sr_sysfs_ulong(ifname, "collisions"), txqlen);
+    sr_append_str(out, outlen, &used, row);
     snprintf(row, sizeof(row), "          RX bytes:%lu (%lu.%lu KiB)  TX bytes:%lu (%lu.%lu KiB)\n",
-        sysfs_ulong(ifname, "rx_bytes"), sysfs_ulong(ifname, "rx_bytes") / 1024UL,
-        (sysfs_ulong(ifname, "rx_bytes") % 1024UL) * 10UL / 1024UL,
-        sysfs_ulong(ifname, "tx_bytes"), sysfs_ulong(ifname, "tx_bytes") / 1024UL,
-        (sysfs_ulong(ifname, "tx_bytes") % 1024UL) * 10UL / 1024UL);
-    append_str(out, outlen, &used, row);
+        sr_sysfs_ulong(ifname, "rx_bytes"), sr_sysfs_ulong(ifname, "rx_bytes") / 1024UL,
+        (sr_sysfs_ulong(ifname, "rx_bytes") % 1024UL) * 10UL / 1024UL,
+        sr_sysfs_ulong(ifname, "tx_bytes"), sr_sysfs_ulong(ifname, "tx_bytes") / 1024UL,
+        (sr_sysfs_ulong(ifname, "tx_bytes") % 1024UL) * 10UL / 1024UL);
+    sr_append_str(out, outlen, &used, row);
     return 0;
 }
 
@@ -403,20 +403,20 @@ int sys_info_text(char *out, size_t outlen) {
     size_t used = 0;
     if (!out || !outlen) return -1;
     out[0] = 0;
-    append_str(out, outlen, &used, "--- uname ---\n");
-    if (sys_uname_text(section, sizeof(section)) == 0) append_str(out, outlen, &used, section);
-    append_str(out, outlen, &used, "\n--- memory ---\n");
-    if (sys_meminfo_text(section, sizeof(section)) == 0) append_str(out, outlen, &used, section);
-    append_str(out, outlen, &used, "\n--- mounts ---\n");
-    if (sys_mounts_text(section, sizeof(section)) == 0) append_str(out, outlen, &used, section);
-    append_str(out, outlen, &used, "\n--- processes ---\n");
-    if (sys_processes_text(section, sizeof(section)) == 0) append_str(out, outlen, &used, section);
+    sr_append_str(out, outlen, &used, "--- uname ---\n");
+    if (sys_uname_text(section, sizeof(section)) == 0) sr_append_str(out, outlen, &used, section);
+    sr_append_str(out, outlen, &used, "\n--- memory ---\n");
+    if (sys_meminfo_text(section, sizeof(section)) == 0) sr_append_str(out, outlen, &used, section);
+    sr_append_str(out, outlen, &used, "\n--- mounts ---\n");
+    if (sys_mounts_text(section, sizeof(section)) == 0) sr_append_str(out, outlen, &used, section);
+    sr_append_str(out, outlen, &used, "\n--- processes ---\n");
+    if (sys_processes_text(section, sizeof(section)) == 0) sr_append_str(out, outlen, &used, section);
     return 0;
 }
 
 /* The last `lines` records of a buffer, each ending in a newline (what awk's
    ring-buffer tail printed). */
-static void tail_text(const char *buf, size_t len, int lines, char *out, size_t outlen) {
+static void sr_tail_text(const char *buf, size_t len, int lines, char *out, size_t outlen) {
     size_t start = 0, i, used = 0;
     int newlines = 0, records, skip, seen = 0;
     for (i = 0; i < len; i++) {
@@ -430,8 +430,8 @@ static void tail_text(const char *buf, size_t len, int lines, char *out, size_t 
             start++;
         }
     }
-    append_text(out, outlen, &used, buf + start, len - start);
-    if (used && out[used - 1] != '\n') append_str(out, outlen, &used, "\n");
+    sr_append_text(out, outlen, &used, buf + start, len - start);
+    if (used && out[used - 1] != '\n') sr_append_str(out, outlen, &used, "\n");
 }
 
 int sys_log_tail(const char *path, int lines, char *out, size_t outlen) {
@@ -469,12 +469,12 @@ int sys_log_tail(const char *path, int lines, char *out, size_t outlen) {
         while (start < got && window[start] != '\n') start++;
         if (start < got) start++;
     }
-    tail_text(window + start, got - start, lines, out, outlen);
+    sr_tail_text(window + start, got - start, lines, out, outlen);
     return 0;
 }
 
 /* logread | grep -i 'codex\|mqtt' | grep -v -F 'cmd: connect.statedigest?get' */
-static void append_filtered_syslog(char *out, size_t outlen, size_t *used) {
+static void sr_append_filtered_syslog(char *out, size_t outlen, size_t *used) {
     char raw[16384];
     char *line, *save = NULL;
     char filtered[16384];
@@ -500,34 +500,34 @@ static void append_filtered_syslog(char *out, size_t outlen, size_t *used) {
     {
         char tail[16384];
         tail[0] = 0;
-        tail_text(filtered, filtered_len, SYSREAD_TAIL_LINES, tail, sizeof(tail));
-        append_str(out, outlen, used, tail);
+        sr_tail_text(filtered, filtered_len, SYSREAD_TAIL_LINES, tail, sizeof(tail));
+        sr_append_str(out, outlen, used, tail);
     }
 }
 
-static void append_log_section(char *out, size_t outlen, size_t *used,
+static void sr_append_log_section(char *out, size_t outlen, size_t *used,
                                const char *header, const char *path) {
     char tail[8192];
     struct stat st;
     if (stat(path, &st) != 0) return;
-    append_str(out, outlen, used, header);
-    append_str(out, outlen, used, "\n");
+    sr_append_str(out, outlen, used, header);
+    sr_append_str(out, outlen, used, "\n");
     if (sys_log_tail(path, SYSREAD_TAIL_LINES, tail, sizeof(tail)) == 0) {
-        append_str(out, outlen, used, tail);
+        sr_append_str(out, outlen, used, tail);
     }
-    append_str(out, outlen, used, "\n");
+    sr_append_str(out, outlen, used, "\n");
 }
 
 int sys_ram_log_sections(char *out, size_t outlen) {
     size_t used = 0;
     if (!out || !outlen) return -1;
     out[0] = 0;
-    append_log_section(out, outlen, &used, "--- startup log (newest lines) ---", INIT_LOG);
-    append_log_section(out, outlen, &used, "--- recovery log (newest lines) ---", RECOVERY_LOG);
-    append_log_section(out, outlen, &used, "--- Bluetooth keyboard log (newest lines) ---", BTHID_KEYBOARD_LOG);
-    append_log_section(out, outlen, &used, "--- IR event log (newest lines) ---", IR_EVENT_LOG);
-    append_str(out, outlen, &used, "--- local service syslog (newest lines) ---\n");
-    append_filtered_syslog(out, outlen, &used);
+    sr_append_log_section(out, outlen, &used, "--- startup log (newest lines) ---", INIT_LOG);
+    sr_append_log_section(out, outlen, &used, "--- recovery log (newest lines) ---", RECOVERY_LOG);
+    sr_append_log_section(out, outlen, &used, "--- Bluetooth keyboard log (newest lines) ---", BTHID_KEYBOARD_LOG);
+    sr_append_log_section(out, outlen, &used, "--- IR event log (newest lines) ---", IR_EVENT_LOG);
+    sr_append_str(out, outlen, &used, "--- local service syslog (newest lines) ---\n");
+    sr_append_filtered_syslog(out, outlen, &used);
     return 0;
 }
 
@@ -587,7 +587,7 @@ int sys_copy_file(const char *src, const char *dst) {
  * md5sum.  tools/md5-test checks it against the RFC's own vectors.
  * ------------------------------------------------------------------------ */
 
-struct md5_ctx {
+struct sr_md5_ctx {
     uint32_t state[4];
     uint64_t count;
     unsigned char buffer[64];
@@ -619,11 +619,11 @@ static const int md5_s[64] = {
     6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
 };
 
-static uint32_t md5_rol(uint32_t x, int c) {
+static uint32_t sr_md5_rol(uint32_t x, int c) {
     return (x << c) | (x >> (32 - c));
 }
 
-static void md5_transform(struct md5_ctx *ctx, const unsigned char block[64]) {
+static void sr_md5_transform(struct sr_md5_ctx *ctx, const unsigned char block[64]) {
     uint32_t m[16];
     uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
     int i;
@@ -642,7 +642,7 @@ static void md5_transform(struct md5_ctx *ctx, const unsigned char block[64]) {
             uint32_t tmp = d;
             d = c;
             c = b;
-            b = b + md5_rol(a + f + md5_k[i] + m[g], md5_s[i]);
+            b = b + sr_md5_rol(a + f + md5_k[i] + m[g], md5_s[i]);
             a = tmp;
         }
     }
@@ -652,7 +652,7 @@ static void md5_transform(struct md5_ctx *ctx, const unsigned char block[64]) {
     ctx->state[3] += d;
 }
 
-static void md5_init(struct md5_ctx *ctx) {
+static void sr_md5_init(struct sr_md5_ctx *ctx) {
     ctx->state[0] = 0x67452301u;
     ctx->state[1] = 0xefcdab89u;
     ctx->state[2] = 0x98badcfeu;
@@ -661,7 +661,7 @@ static void md5_init(struct md5_ctx *ctx) {
     memset(ctx->buffer, 0, sizeof(ctx->buffer));
 }
 
-static void md5_update(struct md5_ctx *ctx, const unsigned char *data, size_t len) {
+static void sr_md5_update(struct sr_md5_ctx *ctx, const unsigned char *data, size_t len) {
     size_t have = (size_t)(ctx->count % 64);
     size_t i = 0;
     ctx->count += len;
@@ -672,14 +672,14 @@ static void md5_update(struct md5_ctx *ctx, const unsigned char *data, size_t le
             return;
         }
         memcpy(ctx->buffer + have, data, need);
-        md5_transform(ctx, ctx->buffer);
+        sr_md5_transform(ctx, ctx->buffer);
         i = need;
     }
-    for (; i + 64 <= len; i += 64) md5_transform(ctx, data + i);
+    for (; i + 64 <= len; i += 64) sr_md5_transform(ctx, data + i);
     if (i < len) memcpy(ctx->buffer, data + i, len - i);
 }
 
-static void md5_final(struct md5_ctx *ctx, unsigned char digest[16]) {
+static void sr_md5_final(struct sr_md5_ctx *ctx, unsigned char digest[16]) {
     static const unsigned char pad[64] = {0x80};
     unsigned char length[8];
     uint64_t bits = ctx->count * 8;
@@ -687,8 +687,8 @@ static void md5_final(struct md5_ctx *ctx, unsigned char digest[16]) {
     size_t pad_len = have < 56 ? 56 - have : 120 - have;
     int i;
     for (i = 0; i < 8; i++) length[i] = (unsigned char)((bits >> (8 * i)) & 0xff);
-    md5_update(ctx, pad, pad_len);
-    md5_update(ctx, length, 8);
+    sr_md5_update(ctx, pad, pad_len);
+    sr_md5_update(ctx, length, 8);
     for (i = 0; i < 4; i++) {
         digest[i * 4] = (unsigned char)(ctx->state[i] & 0xff);
         digest[i * 4 + 1] = (unsigned char)((ctx->state[i] >> 8) & 0xff);
@@ -697,7 +697,7 @@ static void md5_final(struct md5_ctx *ctx, unsigned char digest[16]) {
     }
 }
 
-static void md5_hex(const unsigned char digest[16], char *out) {
+static void sr_md5_hex(const unsigned char digest[16], char *out) {
     static const char hexd[] = "0123456789abcdef";
     int i;
     for (i = 0; i < 16; i++) {
@@ -708,18 +708,18 @@ static void md5_hex(const unsigned char digest[16], char *out) {
 }
 
 int md5_buffer_hex(const unsigned char *data, size_t len, char *out, size_t outlen) {
-    struct md5_ctx ctx;
+    struct sr_md5_ctx ctx;
     unsigned char digest[16];
     if (!out || outlen < 33) return -1;
-    md5_init(&ctx);
-    if (len) md5_update(&ctx, data, len);
-    md5_final(&ctx, digest);
-    md5_hex(digest, out);
+    sr_md5_init(&ctx);
+    if (len) sr_md5_update(&ctx, data, len);
+    sr_md5_final(&ctx, digest);
+    sr_md5_hex(digest, out);
     return 0;
 }
 
 int md5_file_hex(const char *path, char *out, size_t outlen) {
-    struct md5_ctx ctx;
+    struct sr_md5_ctx ctx;
     unsigned char digest[16];
     unsigned char buf[8192];
     FILE *f;
@@ -727,14 +727,14 @@ int md5_file_hex(const char *path, char *out, size_t outlen) {
     if (!path || !out || outlen < 33) return -1;
     f = fopen(path, "rb");
     if (!f) return -1;
-    md5_init(&ctx);
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) md5_update(&ctx, buf, n);
+    sr_md5_init(&ctx);
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) sr_md5_update(&ctx, buf, n);
     if (ferror(f)) {
         fclose(f);
         return -1;
     }
     fclose(f);
-    md5_final(&ctx, digest);
-    md5_hex(digest, out);
+    sr_md5_final(&ctx, digest);
+    sr_md5_hex(digest, out);
     return 0;
 }

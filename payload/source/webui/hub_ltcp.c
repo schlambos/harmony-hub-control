@@ -102,7 +102,7 @@ void hub_ltcp_guard_end(int fd, const char *cmd) {
     close(fd);
 }
 
-static int send_all(struct hub_ltcp_conn *conn, const unsigned char *buf, size_t len) {
+static int ltcp_send_all(struct hub_ltcp_conn *conn, const unsigned char *buf, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = send(conn->fd, buf + sent, len - sent, 0);
@@ -183,7 +183,7 @@ void hub_ltcp_close(struct hub_ltcp_conn *conn) {
     conn->fd = -1;
 }
 
-static unsigned long read_number(const unsigned char *buf, size_t len) {
+static unsigned long ltcp_read_number(const unsigned char *buf, size_t len) {
     unsigned long out = 0;
     size_t i;
     for (i = 0; i < len; i++) {
@@ -192,7 +192,7 @@ static unsigned long read_number(const unsigned char *buf, size_t len) {
     return out;
 }
 
-static int send_ltcp_command(struct hub_ltcp_conn *conn, const unsigned char *payload, size_t len) {
+static int ltcp_send_command(struct hub_ltcp_conn *conn, const unsigned char *payload, size_t len) {
     unsigned char primary[6] = {0xff, 0x08, 0x00, 0x01, 0x01, 0x02};
     unsigned char secondary[3];
     size_t secondary_len;
@@ -230,7 +230,7 @@ static int send_ltcp_command(struct hub_ltcp_conn *conn, const unsigned char *pa
         }
         memset(frame, 0, sizeof(frame));
         memcpy(frame, stream + pos, chunk);
-        if (send_all(conn, frame, sizeof(frame)) != 0) {
+        if (ltcp_send_all(conn, frame, sizeof(frame)) != 0) {
             return -1;
         }
         pos += chunk;
@@ -238,7 +238,7 @@ static int send_ltcp_command(struct hub_ltcp_conn *conn, const unsigned char *pa
     return 0;
 }
 
-static size_t skip_frame_padding(const unsigned char *buf, size_t pos, size_t len) {
+static size_t ltcp_skip_frame_padding(const unsigned char *buf, size_t pos, size_t len) {
     size_t next_frame = ((pos / HUB_LTCP_FRAME_SIZE) + 1) * HUB_LTCP_FRAME_SIZE;
     size_t i;
     if (next_frame <= pos || next_frame >= len) {
@@ -255,7 +255,7 @@ static size_t skip_frame_padding(const unsigned char *buf, size_t pos, size_t le
 /* Decodes the payload of a reply stream into out.  Returns 0 when the stream
  * decodes; *have is set once a complete payload is present (it may be empty).
  * Returns -1 when more bytes are needed, or the stream is malformed. */
-static int decode_ltcp_payload(const unsigned char *buf, size_t len,
+static int ltcp_decode_payload(const unsigned char *buf, size_t len,
                                unsigned char *out, size_t out_cap,
                                size_t *out_len, int *have) {
     size_t pos = 0;
@@ -290,7 +290,7 @@ static int decode_ltcp_payload(const unsigned char *buf, size_t len,
             if (pos + plen > len) {
                 return -1;
             }
-            packets = (unsigned int)read_number(buf + pos, plen);
+            packets = (unsigned int)ltcp_read_number(buf + pos, plen);
             pos += plen;
         }
     }
@@ -302,7 +302,7 @@ static int decode_ltcp_payload(const unsigned char *buf, size_t len,
 
     while (packets > 0 && pos + 2 <= len) {
         unsigned int hdr, chunk_len;
-        pos = skip_frame_padding(buf, pos, len);
+        pos = ltcp_skip_frame_padding(buf, pos, len);
         if (pos + 2 > len) {
             return -1;
         }
@@ -336,7 +336,7 @@ static int decode_ltcp_payload(const unsigned char *buf, size_t len,
     return 0;
 }
 
-static int parse_hex_payload(const char *hex, unsigned char *out, size_t out_cap, size_t *outlen) {
+static int ltcp_parse_hex_payload(const char *hex, unsigned char *out, size_t out_cap, size_t *outlen) {
     const char *p = hex;
     size_t len = 0;
     int high = -1;
@@ -385,7 +385,7 @@ static int parse_hex_payload(const char *hex, unsigned char *out, size_t out_cap
  * JSON head, so the whole payload is binary (ir.cap's timing array can
  * arrive this way). The bytes after the JSON head are hal's binary tail:
  * they may hold NULs, so callers must use the payload length, not strlen. */
-static size_t json_prefix_len(const unsigned char *p, size_t n) {
+static size_t ltcp_json_prefix_len(const unsigned char *p, size_t n) {
     size_t i = 0, depth = 0;
     int in_str = 0, esc = 0, started = 0;
     while (i < n && p[i] != '{') i++;
@@ -408,13 +408,13 @@ static size_t json_prefix_len(const unsigned char *p, size_t n) {
 }
 
 /* Start offset of the JSON head (its first '{'), or n when there is none. */
-static size_t json_prefix_off(const unsigned char *p, size_t n) {
+static size_t ltcp_json_prefix_off(const unsigned char *p, size_t n) {
     size_t i = 0;
     while (i < n && p[i] != '{') i++;
     return i;
 }
 
-static void emit_payload(const unsigned char *payload, size_t payload_len,
+static void ltcp_emit_payload(const unsigned char *payload, size_t payload_len,
                          int bin_hex, char *response, size_t response_len) {
     if (!bin_hex) {
         if (response && response_len) {
@@ -428,11 +428,11 @@ static void emit_payload(const unsigned char *payload, size_t payload_len,
         return;
     }
     {
-        size_t off = json_prefix_off(payload, payload_len);
+        size_t off = ltcp_json_prefix_off(payload, payload_len);
         size_t head = 0, bin_off, bin_len, i;
-        /* json_prefix_len counts from the first '{'; add the offset. */
+        /* ltcp_json_prefix_len counts from the first '{'; add the offset. */
         if (off < payload_len) {
-            size_t h = json_prefix_len(payload + off, payload_len - off);
+            size_t h = ltcp_json_prefix_len(payload + off, payload_len - off);
             if (h) head = off + h;
             else head = payload_len; /* unbalanced: keep all text, no binary */
         }
@@ -468,7 +468,7 @@ static void emit_payload(const unsigned char *payload, size_t payload_len,
 }
 
 /* One command on an open connection, without the bthid guard. */
-static int call_unguarded(struct hub_ltcp_conn *conn, const char *cmd, const char *data,
+static int ltcp_call_unguarded(struct hub_ltcp_conn *conn, const char *cmd, const char *data,
                           int timeout, const char *payload_hex, char *response,
                           size_t response_len, int bin_hex, long long deadline_ms) {
     static char json[HUB_LTCP_MAX_JSON_SIZE + 1];
@@ -491,7 +491,7 @@ static int call_unguarded(struct hub_ltcp_conn *conn, const char *cmd, const cha
         return HUB_LTCP_TOO_LARGE;
     }
     if (payload_hex && payload_hex[0] &&
-        parse_hex_payload(payload_hex, binary, sizeof(binary), &binary_len) != 0) {
+        ltcp_parse_hex_payload(payload_hex, binary, sizeof(binary), &binary_len) != 0) {
         fprintf(stderr, "invalid binary payload hex\n");
         return HUB_LTCP_BAD_REPLY;
     }
@@ -505,8 +505,8 @@ static int call_unguarded(struct hub_ltcp_conn *conn, const char *cmd, const cha
         memcpy(request + json_len, binary, binary_len);
     }
 
-    if (send_ltcp_command(conn, request, request_len) != 0) {
-        perror("send_ltcp_command");
+    if (ltcp_send_command(conn, request, request_len) != 0) {
+        perror("ltcp_send_command");
         return conn->wrote ? HUB_LTCP_SEND_FAILED : HUB_LTCP_CONNECT_FAILED;
     }
 
@@ -548,7 +548,7 @@ static int call_unguarded(struct hub_ltcp_conn *conn, const char *cmd, const cha
          * adds the full receive timeout to every command (twice for a key press
          * plus release).  Stop as soon as a complete LTCP payload is present.
          */
-        if (decode_ltcp_payload(read_buf, total, payload_buf, sizeof(payload_buf) - 1,
+        if (ltcp_decode_payload(read_buf, total, payload_buf, sizeof(payload_buf) - 1,
                 &payload_len, &have) == 0 && have) {
             break;
         }
@@ -559,11 +559,11 @@ static int call_unguarded(struct hub_ltcp_conn *conn, const char *cmd, const cha
     }
     if (!have) {
         if (rc == HUB_LTCP_OK) rc = HUB_LTCP_BAD_REPLY;
-        fprintf(stderr, "decode_ltcp_payload failed (raw_len=%lu)\n", (unsigned long)total);
+        fprintf(stderr, "ltcp_decode_payload failed (raw_len=%lu)\n", (unsigned long)total);
         return rc;
     }
 
-    emit_payload(payload_buf, payload_len, bin_hex, response, response_len);
+    ltcp_emit_payload(payload_buf, payload_len, bin_hex, response, response_len);
     return HUB_LTCP_OK;
 }
 
@@ -571,7 +571,7 @@ int hub_ltcp_call(struct hub_ltcp_conn *conn, const char *cmd, const char *data,
                   int timeout, const char *payload_hex, char *response,
                   size_t response_len, int bin_hex, long long deadline_ms) {
     int guard = hub_ltcp_guard_begin(cmd);
-    int rc = call_unguarded(conn, cmd, data, timeout, payload_hex, response,
+    int rc = ltcp_call_unguarded(conn, cmd, data, timeout, payload_hex, response,
                             response_len, bin_hex, deadline_ms);
     hub_ltcp_guard_end(guard, cmd);
     return rc;
@@ -596,7 +596,7 @@ int hub_ltcp_once(const char *cmd, const char *data, int timeout,
     return rc;
 }
 
-static int json_reply_code(const char *json) {
+static int ltcp_json_reply_code(const char *json) {
     const char *p, *colon;
     char *end;
     long value;
@@ -611,7 +611,7 @@ static int json_reply_code(const char *json) {
     return (int)value;
 }
 
-static int json_reply_true(const char *json, const char *key) {
+static int ltcp_json_reply_true(const char *json, const char *key) {
     char needle[96];
     const char *p, *colon;
     if (!json || !key || strlen(key) + 3 >= sizeof(needle)) return 0;
@@ -625,7 +625,7 @@ static int json_reply_true(const char *json, const char *key) {
     return strncmp(colon, "true", 4) == 0;
 }
 
-static int json_reply_string(const char *json, const char *key,
+static int ltcp_json_reply_string(const char *json, const char *key,
                              char *out, size_t outlen) {
     char needle[96];
     const char *p, *colon, *start, *end;
@@ -663,8 +663,8 @@ int hub_ltcp_ensure_bthid_report_ready(struct hub_ltcp_conn *conn, const char *d
     type[0] = 0;
     expected_addr[0] = 0;
     current_addr[0] = 0;
-    if (!json_reply_string(data, "type", type, sizeof(type)) ||
-        !json_reply_string(data, "bdaddr", expected_addr,
+    if (!ltcp_json_reply_string(data, "type", type, sizeof(type)) ||
+        !ltcp_json_reply_string(data, "bdaddr", expected_addr,
             sizeof(expected_addr))) {
         fprintf(stderr, "refusing bthid.report with missing type or bdaddr\n");
         return HUB_LTCP_REFUSED;
@@ -687,10 +687,10 @@ int hub_ltcp_ensure_bthid_report_ready(struct hub_ltcp_conn *conn, const char *d
     rc = hub_ltcp_call(conn, "bthid.status", status_data, status_timeout, NULL,
                        status, sizeof(status), 0, deadline_ms);
     if (conn == &own) hub_ltcp_close(&own);
-    code = rc == HUB_LTCP_OK ? json_reply_code(status) : -1;
+    code = rc == HUB_LTCP_OK ? ltcp_json_reply_code(status) : -1;
     if (rc == HUB_LTCP_OK && code == 200 &&
-        json_reply_true(status, "connected") &&
-        json_reply_string(status, "bdaddr", current_addr,
+        ltcp_json_reply_true(status, "connected") &&
+        ltcp_json_reply_string(status, "bdaddr", current_addr,
             sizeof(current_addr)) &&
         strcasecmp(current_addr, expected_addr) == 0) {
         return HUB_LTCP_OK;
@@ -705,7 +705,7 @@ int hub_ltcp_ensure_bthid_report_ready(struct hub_ltcp_conn *conn, const char *d
     return HUB_LTCP_REFUSED;
 }
 
-static char *trim_in_place(char *s) {
+static char *ltcp_trim_in_place(char *s) {
     char *end;
     while (*s && isspace((unsigned char)*s)) s++;
     end = s + strlen(s);
@@ -717,17 +717,17 @@ static char *trim_in_place(char *s) {
  * connection when one is given, otherwise every report takes a fresh one and
  * bthid.report's status check takes another (what codex_hal_ltcp has always
  * done). */
-static int sequence_line(struct hub_ltcp_conn *shared, const char *cmd, const char *data,
+static int ltcp_sequence_line(struct hub_ltcp_conn *shared, const char *cmd, const char *data,
                          int timeout, char *line, char *last, size_t last_len,
                          int *sent, int *parts, long long deadline_ms) {
-    char *hex = trim_in_place(line);
+    char *hex = ltcp_trim_in_place(line);
     char *part, *save = NULL;
     int rc = HUB_LTCP_OK;
     *parts = 0;
     if (!hex[0] || hex[0] == '#') return HUB_LTCP_OK;
     part = strtok_r(hex, "|", &save);
     while (part) {
-        part = trim_in_place(part);
+        part = ltcp_trim_in_place(part);
         if (part[0]) {
             if (strcmp(cmd, "bthid.report") == 0) {
                 rc = hub_ltcp_ensure_bthid_report_ready(shared, data, timeout, deadline_ms);
@@ -781,7 +781,7 @@ int hub_ltcp_sequence(const char *cmd, const char *data, int timeout,
         line[n] = 0;
         p += n;
         if (*p == '\n') p++;
-        rc = sequence_line(conn, cmd, data, timeout, line, last, last_len,
+        rc = ltcp_sequence_line(conn, cmd, data, timeout, line, last, last_len,
                            sent, &parts, deadline_ms);
         if (rc != HUB_LTCP_OK) break;
         if (parts <= 0) continue;

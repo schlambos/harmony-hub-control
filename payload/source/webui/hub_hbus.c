@@ -46,7 +46,7 @@ long long hub_hbus_now_ms(void) {
     return (long long)tv.tv_sec * 1000LL + (long long)tv.tv_usec / 1000LL;
 }
 
-static int send_all(struct hub_hbus_conn *conn, const unsigned char *data, size_t len) {
+static int hbus_send_all(struct hub_hbus_conn *conn, const unsigned char *data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = send(conn->fd, data + sent, len - sent, 0);
@@ -63,7 +63,7 @@ static int send_all(struct hub_hbus_conn *conn, const unsigned char *data, size_
 }
 
 /* Reads exactly len bytes, never past the deadline. */
-static int read_exact(struct hub_hbus_conn *conn, unsigned char *buf, size_t len,
+static int hbus_read_exact(struct hub_hbus_conn *conn, unsigned char *buf, size_t len,
                       long long deadline_ms) {
     size_t got = 0;
     while (got < len) {
@@ -174,7 +174,7 @@ void hub_hbus_close(struct hub_hbus_conn *conn) {
     conn->fd = -1;
 }
 
-static int send_ws_frame(struct hub_hbus_conn *conn, unsigned char opcode,
+static int hbus_send_ws_frame(struct hub_hbus_conn *conn, unsigned char opcode,
                          const unsigned char *payload, size_t len) {
     unsigned char hdr[14];
     unsigned char mask[4] = {0x13, 0x37, 0x42, 0x99};
@@ -196,7 +196,7 @@ static int send_ws_frame(struct hub_hbus_conn *conn, unsigned char opcode,
     }
     memcpy(hdr + hlen, mask, 4);
     hlen += 4;
-    if (send_all(conn, hdr, hlen) != 0) {
+    if (hbus_send_all(conn, hdr, hlen) != 0) {
         return -1;
     }
     for (i = 0; i < len; i += 1024) {
@@ -206,7 +206,7 @@ static int send_ws_frame(struct hub_hbus_conn *conn, unsigned char opcode,
         for (j = 0; j < chunk; j++) {
             out[j] = payload[i + j] ^ mask[(i + j) & 3];
         }
-        if (send_all(conn, out, chunk) != 0) {
+        if (hbus_send_all(conn, out, chunk) != 0) {
             return -1;
         }
     }
@@ -214,7 +214,7 @@ static int send_ws_frame(struct hub_hbus_conn *conn, unsigned char opcode,
 }
 
 int hub_hbus_send_text(struct hub_hbus_conn *conn, const char *payload) {
-    return send_ws_frame(conn, 0x1, (const unsigned char *)payload, strlen(payload));
+    return hbus_send_ws_frame(conn, 0x1, (const unsigned char *)payload, strlen(payload));
 }
 
 void hub_hbus_make_request_id(char *out, size_t out_len) {
@@ -235,7 +235,7 @@ int hub_hbus_build_payload(char *out, size_t out_len, const char *hub_id,
 }
 
 /* A frame header: fin, opcode and the payload length. */
-static int recv_ws_header(struct hub_hbus_conn *conn, int *fin, unsigned char *opcode,
+static int hbus_recv_ws_header(struct hub_hbus_conn *conn, int *fin, unsigned char *opcode,
                           size_t *len_out, int *masked, unsigned char *mask,
                           long long deadline_ms) {
     unsigned char hdr[2];
@@ -243,7 +243,7 @@ static int recv_ws_header(struct hub_hbus_conn *conn, int *fin, unsigned char *o
     size_t i;
     *len_out = 0;
     *masked = 0;
-    if (read_exact(conn, hdr, 2, deadline_ms) != 0) {
+    if (hbus_read_exact(conn, hdr, 2, deadline_ms) != 0) {
         return -1;
     }
     if ((hdr[0] & 0x70) != 0) {
@@ -255,11 +255,11 @@ static int recv_ws_header(struct hub_hbus_conn *conn, int *fin, unsigned char *o
     wire_len = hdr[1] & 0x7f;
     if (wire_len == 126) {
         unsigned char ext[2];
-        if (read_exact(conn, ext, 2, deadline_ms) != 0) return -1;
+        if (hbus_read_exact(conn, ext, 2, deadline_ms) != 0) return -1;
         wire_len = ((unsigned long long)ext[0] << 8) | ext[1];
     } else if (wire_len == 127) {
         unsigned char ext[8];
-        if (read_exact(conn, ext, 8, deadline_ms) != 0) return -1;
+        if (hbus_read_exact(conn, ext, 8, deadline_ms) != 0) return -1;
         wire_len = 0;
         for (i = 0; i < 8; i++) {
             wire_len = (wire_len << 8) | ext[i];
@@ -268,7 +268,7 @@ static int recv_ws_header(struct hub_hbus_conn *conn, int *fin, unsigned char *o
     if (wire_len > HUB_HBUS_MAX_RESPONSE_BYTES || wire_len > (unsigned long long)((size_t)-1)) {
         return -1;
     }
-    if (*masked && read_exact(conn, mask, 4, deadline_ms) != 0) {
+    if (*masked && hbus_read_exact(conn, mask, 4, deadline_ms) != 0) {
         return -1;
     }
     *len_out = (size_t)wire_len;
@@ -276,10 +276,10 @@ static int recv_ws_header(struct hub_hbus_conn *conn, int *fin, unsigned char *o
 }
 
 /* The payload of a frame whose header was already read, into buf. */
-static int recv_ws_payload(struct hub_hbus_conn *conn, unsigned char *buf, size_t len,
+static int hbus_recv_ws_payload(struct hub_hbus_conn *conn, unsigned char *buf, size_t len,
                            int masked, const unsigned char *mask, long long deadline_ms) {
     size_t i;
-    if (read_exact(conn, buf, len, deadline_ms) != 0) {
+    if (hbus_read_exact(conn, buf, len, deadline_ms) != 0) {
         return -1;
     }
     if (masked) {
@@ -291,7 +291,7 @@ static int recv_ws_payload(struct hub_hbus_conn *conn, unsigned char *buf, size_
     return 0;
 }
 
-static int response_id_matches(const unsigned char *payload, size_t len,
+static int hbus_response_id_matches(const unsigned char *payload, size_t len,
                                const char *request_id) {
     static const char key[] = "\"id\"";
     size_t id_len = strlen(request_id);
@@ -346,7 +346,7 @@ int hub_hbus_recv_reply(struct hub_hbus_conn *conn, const char *request_id,
         size_t target_cap;
         int fin = 0, masked = 0;
 
-        if (recv_ws_header(conn, &fin, &opcode, &frame_len, &masked, mask,
+        if (hbus_recv_ws_header(conn, &fin, &opcode, &frame_len, &masked, mask,
                 deadline_ms) != 0) {
             break;
         }
@@ -362,7 +362,7 @@ int hub_hbus_recv_reply(struct hub_hbus_conn *conn, const char *request_id,
         if (frame_len > target_cap) {
             break;
         }
-        if (recv_ws_payload(conn, target, frame_len, masked, mask, deadline_ms) != 0) {
+        if (hbus_recv_ws_payload(conn, target, frame_len, masked, mask, deadline_ms) != 0) {
             break;
         }
         HBUS_DEBUG("frame=%d opcode=%u fin=%d bytes=%lu\n",
@@ -372,7 +372,7 @@ int hub_hbus_recv_reply(struct hub_hbus_conn *conn, const char *request_id,
             break;
         }
         if (opcode == 0x9) {
-            if (send_ws_frame(conn, 0xA, target, frame_len) != 0) break;
+            if (hbus_send_ws_frame(conn, 0xA, target, frame_len) != 0) break;
             continue;
         }
         if (opcode == 0xA) {
@@ -391,7 +391,7 @@ int hub_hbus_recv_reply(struct hub_hbus_conn *conn, const char *request_id,
         if (!fin) {
             continue;
         }
-        if (response_id_matches(message, message_len, request_id)) {
+        if (hbus_response_id_matches(message, message_len, request_id)) {
             HBUS_DEBUG("matched response id after %d frames\n", frame_count + 1);
             if (out && out_len) {
                 size_t copy = message_len < out_len - 1 ? message_len : out_len - 1;
