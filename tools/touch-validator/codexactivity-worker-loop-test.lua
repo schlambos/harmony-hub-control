@@ -356,9 +356,10 @@ local function check(name, cond, detail)
   end
 end
 
--- Read the real budgets from payload/source/codex_webui.c.
+-- Read the real budgets from payload/source/webui/engine.c and codex_webui.c.
+local engineSrc = assert(realOpen(repoRoot .. "/payload/source/webui/engine.c", "rb")):read("*a")
 local webuiSrc = assert(realOpen(repoRoot .. "/payload/source/codex_webui.c", "rb")):read("*a")
-local reqBody = webuiSrc:match("static int offline_writer_request%((.-)\nout:")
+local reqBody = engineSrc:match("static int offline_writer_request%((.-)\nout:")
 local webuiAttempts = reqBody and tonumber(reqBody:match("attempt < (%d+);"))
 local webuiStepMs = reqBody and tonumber(reqBody:match("usleep%((%d+) %* 1000%)"))
 local webuiWriterBudgetMs = webuiAttempts and webuiStepMs and (webuiAttempts * webuiStepMs)

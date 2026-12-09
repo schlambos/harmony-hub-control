@@ -11,8 +11,8 @@ trap 'rm -rf "$dir"' EXIT
 # created 0600, not chmodded after the fact (B15).
 grep -q 'run_cmd_timed(command, reply, sizeof(reply), BT_CMD_TIMEOUT_MS)' payload/source/codex_webui.c
 grep -q 'run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS)' payload/source/codex_webui.c
-grep -q 'open(MQTT_CONFIG ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600)' payload/source/codex_webui.c
-grep -q 'open(WPA_CONFIG ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600)' payload/source/codex_webui.c
+grep -q 'open(MQTT_CONFIG ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600)' payload/source/webui/sysconfig.c
+grep -q 'open(WPA_CONFIG ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600)' payload/source/webui/sysconfig.c
 ${CC:-cc} -std=gnu99 -O1 -w -I payload/source \
   -DTEST_DIR="\"$dir\"" \
   -o "$dir/test" tools/webui-security-test/test_webui_security.c

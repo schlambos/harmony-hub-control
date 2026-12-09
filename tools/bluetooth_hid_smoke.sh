@@ -13,6 +13,7 @@ CC_BIN=${CC:-cc}
 "$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
   "$ROOT/payload/source/codex_hal_ltcp.c"
 "$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
+  -I "$ROOT/payload/source" \
   "$ROOT/payload/source/codex_webui.c"
 "$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
   "$ROOT/payload/source/codex_bt_pair_agent.c"
@@ -44,9 +45,9 @@ grep -q 'find_ir_bluetooth_target' \
 grep -q 'bt_preconnect' \
   "$ROOT/payload/source/codex_webui.c"
 grep -q 'btConnectionBadge' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/html_legacy.c"
 grep -q 'btRefreshStatus' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/html_legacy.c"
 grep -q -- '--hid-control-daemon' \
   "$ROOT/payload/source/codex_bt_pair_agent.c"
 grep -q 'HID_TRANS_GET_REPORT' \

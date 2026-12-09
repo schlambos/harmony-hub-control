@@ -387,6 +387,8 @@ const shellJs = read("./webui-sim/build/harmony-shell.js");
 const shellCss = read("./webui-sim/build/harmony-shell.css");
 const header = read("../payload/source/harmony_shell_assets.h");
 const webuiC = read("../payload/source/codex_webui.c");
+const assetsC = read("../payload/source/webui/assets.c");
+const legacyC = read("../payload/source/webui/html_legacy.c");
 const simIndex = read("./webui-sim/public/index.html");
 const findView = read("./webui-sim/public/js/views/device-import.js");
 const labView = read("./webui-sim/public/js/views/ir-lab.js");
@@ -1378,8 +1380,8 @@ for (const name of SHELL_ARRAYS) {
 
 /* -- C wiring contract ------------------------------------------------------ */
 
-check('codex_webui.c: includes harmony_shell_assets.h', webuiC.includes('#include "harmony_shell_assets.h"'));
-check("codex_webui.c: defines render_harmony_shell", /static void render_harmony_shell\(int fd\)/.test(webuiC));
+check('webui/assets.c: includes harmony_shell_assets.h', assetsC.includes('#include "harmony_shell_assets.h"'));
+check("webui/assets.c: defines render_harmony_shell", /static void render_harmony_shell\(int fd\)/.test(assetsC));
 check("codex_webui.c: routes / and /index.html to the shell",
   /render_harmony_shell\(client\)/.test(webuiC));
 check("codex_webui.c: routes /assets/harmony-shell.css",
@@ -1387,13 +1389,13 @@ check("codex_webui.c: routes /assets/harmony-shell.css",
 check("codex_webui.c: routes /assets/harmony-shell.js",
   webuiC.includes('strcmp(req.path, "/assets/harmony-shell.js")'));
 {
-  const shellFn = webuiC.match(/static void render_harmony_shell\(int fd\) \{([\s\S]*?)\n\}/)?.[1] ?? "";
-  check("codex_webui.c: render_harmony_shell streams harmony_index whole",
+  const shellFn = assetsC.match(/static void render_harmony_shell\(int fd\) \{([\s\S]*?)\n\}/)?.[1] ?? "";
+  check("webui/assets.c: render_harmony_shell streams harmony_index whole",
     /fputs\(\(const char \*\)harmony_index, f\);\s*fclose\(f\);/.test(shellFn));
-  check("codex_webui.c: render_harmony_shell injects no remote photo",
+  check("webui/assets.c: render_harmony_shell injects no remote photo",
     shellFn !== "" && !shellFn.includes("REMOTE_SKIN_JPG_B64"));
-  check("codex_webui.c: the legacy page keeps its embedded remote photo",
-    webuiC.includes('#include "remote_skin_jpg.h"') && /fputs\(REMOTE_SKIN_JPG_B64, f\);/.test(webuiC.replace(shellFn, "")));
+  check("webui: the legacy page keeps its embedded remote photo",
+    assetsC.includes('#include "remote_skin_jpg.h"') && /fputs\(REMOTE_SKIN_JPG_B64, f\);/.test(legacyC));
 }
 
 /* -- shell content is the validated design, fully concatenated -------------- */

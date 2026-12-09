@@ -401,7 +401,7 @@ function extractCStringMacro(src, name) {
 
 describe("system status syslog filter (#194)", () => {
   it("drops noisy connect.statedigest?get 304 poll lines while keeping real codex/mqtt logs", () => {
-    const cSrc = fs.readFileSync(path.join(REPO_ROOT, "payload/source/codex_webui.c"), "utf8");
+    const cSrc = fs.readFileSync(path.join(REPO_ROOT, "payload/source/webui/sysconfig.c"), "utf8");
     const tailCmd = extractCStringMacro(cSrc, "SYSTEM_LOG_TAIL");
     assert.ok(tailCmd, "SYSTEM_LOG_TAIL macro exists");
 
