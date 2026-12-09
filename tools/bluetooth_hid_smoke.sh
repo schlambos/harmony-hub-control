@@ -81,7 +81,7 @@ grep -q '%s exit status=%d' \
 ! grep -q 'link-key peer=%s key=' \
   "$ROOT/payload/source/codex_bt_pair_agent.c"
 grep -q 'codex-bt-hid-control.pid' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/config_paths.h"
 grep -q -- '--hid-control-daemon' \
   "$ROOT/payload/scripts/init.sh"
 grep -q 'codex-bt-hid-control.pid' \

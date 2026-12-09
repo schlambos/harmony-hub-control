@@ -10,7 +10,10 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../../..");
 const PUBLIC = join(ROOT, "tools/webui-sim/public");
-const SERVER = readFileSync(join(ROOT, "payload/source/codex_webui.c"), "utf8");
+const SERVER = [
+  "payload/source/codex_webui.c",
+  "payload/source/webui/http.c",
+].map((rel) => readFileSync(join(ROOT, rel), "utf8")).join("\n");
 
 // A quoted literal that starts with a hub route, cut at the query string or
 // at a template-literal placeholder.
