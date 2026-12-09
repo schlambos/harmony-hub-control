@@ -426,6 +426,8 @@ luajit tools/touch-validator/netservicestarter-guards-test.lua   # offline sync 
 luajit tools/touch-validator/netservicestarter-restrictions-test.lua   # activity time restrictions
 luajit tools/touch-validator/netservicestarter-lan-advertise-test.lua   # discovery address and SSDP group on the USB Ethernet cable, plus A5 error suppression
 luajit tools/touch-validator/netservicestarter-broadcast-wrap-test.lua  # A3 fire-and-forget connectUtils.broadcastEvent runtime wrap
+luajit tools/touch-validator/netservicestarter-sandbox-globals-test.lua # only globals the engine's task sandbox provides (#362)
+sh tools/engine-boot-test/run.sh                                        # boots the stock MIPS engine with our Lua under qemu (needs re/rootfs-pristine and Docker; SKIP without the firmware)
 luajit tools/touch-validator/lua-repeating-log-guard-test.lua           # A5 repo guard: no log.error/warning/information in repeating Lua tasks
 luajit tools/touch-validator/codexactivity-worker-loop-test.lua         # A5/A6 worker loop 500 ms budget and repeating error suppression
 (cd Android && ./gradlew :core-protocol:test)    # Android protocol and graph tests
