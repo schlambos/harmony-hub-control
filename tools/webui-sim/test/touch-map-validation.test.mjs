@@ -96,7 +96,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /45\/45 checks passed/);
+    assert.match(out, /61\/61 checks passed/);
   });
 
   it("owns the hub's Bluetooth keyboard devices apart from the Home Assistant ones", (t) => {
@@ -163,7 +163,7 @@ describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /56\/56 checks passed/);
+    assert.match(out, /57\/57 checks passed/);
   });
 });
 

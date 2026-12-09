@@ -1772,7 +1772,7 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
       end
     end
   end
-  if not deviceId or (#commands == 0 and not ensureSoft) then
+  if not deviceId or (#commands == 0 and not (ensureSoft or keyChanges or resetKeys)) then
     return nil, "the device has no commands to put on its screen"
   end
   -- MapList is also the sync resource. The stock readers consume Buttons;

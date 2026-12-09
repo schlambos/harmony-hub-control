@@ -551,6 +551,13 @@ do
   check("an explicit clear is stored even with no hard button",
     edited.MelodiousDeviceKeyOverrides and edited.MelodiousDeviceKeyOverrides.PrevChannel == false)
 
+  local secondPatch = { deviceId = "100", hardKeys = { Info = { command = "Display" } } }
+  local second = screen(secondPatch)
+  local retry = screen(secondPatch)
+  check("a later patch merges with existing choices and retrying it does not write again",
+    second.changed and not retry.changed and #hub.saves == 3 and
+      hardButton(screenOf(100), "Menu") and hardButton(screenOf(100), "Info"))
+
   savesBefore = #hub.saves
   for _, case in ipairs({
     { "foreign command", { deviceId = "100", hardKeys = { Menu = { command = "Home" }, Info = { clear = true } } } },
@@ -589,6 +596,14 @@ do
   check("Reset drops the markers and restores the same assignments as a fresh Make",
     reset.ok and reset.changed and not defaults.MelodiousDeviceKeyOverrides and
       assignments(defaults) == assignments(screenOf(100)))
+
+  screen({ deviceId = "100", hardKeys = { Menu = { command = "InputTv" } } })
+  updated.DevicesWithFeatures[1].Commands = {}
+  hub.files.DeviceList.text = encodeJson(updated)
+  local resetEmpty = screen({ deviceId = "100", resetKeys = true })
+  check("Reset still works after all commands have been deleted from a manually built screen",
+    resetEmpty.ok and resetEmpty.changed and not screenOf(100).MelodiousDeviceKeyOverrides and
+      #screenOf(100).Buttons == 0)
 end
 
 local WEBHOOK = "http://ha.example:8123/api/webhook/melodious-test"
