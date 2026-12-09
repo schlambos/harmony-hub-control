@@ -22,6 +22,7 @@ stdlib only. Python 3.9+.
 import base64
 import ctypes
 import hashlib
+import http.client
 import json
 import os
 import resource
@@ -216,6 +217,47 @@ def hbus_reply(cmd, request_id, code, msg, data):
     return json.dumps({"cmd": cmd, "id": request_id, "code": code, "msg": msg, "data": data})
 
 
+def emulate_plugin_post(action):
+    """Faithful transport-64 POST for this fixture's local plugin endpoint."""
+    device_id = str(action.get("deviceId", ""))
+    command = action.get("command")
+    if not device_id.isdecimal() or not isinstance(command, str):
+        return
+    try:
+        with open(os.path.join(RESOURCE_DIR, "DeviceList.json"), encoding="utf-8") as file:
+            entries = json.load(file)["DevicesWithFeatures"]
+        for entry in entries:
+            device = entry["Device"]
+            if str(device["Id-"]) != device_id:
+                continue
+            tag = (device.get("AutoDetectedDevice") or {}).get("Id", "")
+            if not tag.startswith("melodious-plugin-"):
+                return
+            command_row = next((row for row in entry["Commands"] if row["Name"] == command), None)
+            if not command_row:
+                return
+            device_tokens = {token["Key"]: token["Value"] for token in device["Tokens"]["Parameters"]}
+            command_tokens = {token["Key"]: token["Value"] for token in command_row["Parameters"]}
+            payload = {
+                "plugin": tag.removeprefix("melodious-plugin-").split(":")[0],
+                "device": device_tokens["{d}"],
+                "command": command_tokens["{c}"],
+                "revision": device_tokens["{pluginRevision}"],
+            }
+            start = time.monotonic()
+            connection = http.client.HTTPConnection("127.0.0.1", 8097, timeout=0.5)
+            try:
+                connection.request("POST", "/cmd", json.dumps(payload), {"Content-Type": "application/json"})
+                with connection.getresponse() as response:
+                    response.read()
+                    add_event("plugin-post", status=response.status, elapsedMs=(time.monotonic() - start) * 1000)
+            finally:
+                connection.close()
+            return
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, http.client.HTTPException):
+        add_event("plugin-post-failed")
+
+
 def handle_hbus_message(text):
     try:
         envelope = json.loads(text)
@@ -253,6 +295,8 @@ def handle_hbus_message(text):
             deviceId=str(action.get("deviceId", "")),
             command=str(action.get("command", "")),
         )
+        if params.get("status") != "release":
+            emulate_plugin_post(action)
         return hbus_reply(cmd, request_id, 200, "OK", {})
 
     if cmd == "ir.cap":
@@ -457,6 +501,60 @@ def process_device_screen(request_id, request):
               hardKeys=hard_keys, resetKeys=reset_keys)
 
 
+def process_plugin_device(request_id, request):
+    """Small projection fixture; Lua tests cover the production writer."""
+    path = os.path.join(RESOURCE_DIR, "DeviceList.json")
+    try:
+        proposed = request["set"]["devices"][0]
+        plugin_id = request["set"]["pluginId"]
+        with open(path, encoding="utf-8") as file:
+            data = json.load(file)
+        entries = data["DevicesWithFeatures"]
+        prefix = f"melodious-plugin-{plugin_id}:"
+        previous = next((entry for entry in entries
+                         if (entry["Device"].get("AutoDetectedDevice") or {}).get("Id", "").startswith(prefix)
+                         and {"Key": "{d}", "Value": proposed["entity"]}
+                         in entry["Device"]["Tokens"]["Parameters"]), None)
+        expected = proposed.get("expectedRevision")
+        if previous is not None:
+            actual = next(param["Value"] for param in previous["Device"]["Tokens"]["Parameters"]
+                          if param["Key"] == "{pluginRevision}")
+        else:
+            actual = None
+        if actual != expected:
+            writer_respond(request_id, False, "plugin settings changed")
+            return
+        assigned = previous["Device"]["Id-"] if previous else 1 + max(
+            [80000000, *(int(entry["Device"]["Id-"]) for entry in entries)])
+        device = {
+            "Device": {
+                "Id-": assigned, "Name": proposed["name"], "Transport": 64,
+                "AutoDetectedDevice": {"Id": prefix + str(assigned)},
+                "Tokens": {"Parameters": [
+                    {"Key": "{d}", "Value": proposed["entity"]},
+                    {"Key": "{pluginRevision}", "Value": proposed["revision"]},
+                    {"Key": "{pluginType}", "Value": proposed["typeId"]},
+                ]},
+            },
+            "DeviceFeatures": [],
+            "Commands": [
+                {"Name": item["name"], "TransportType": 64, "Parameters": [
+                    {"Key": "{c}", "Value": item["value"]},
+                    {"Key": "{pluginMode}", "Value": item["mode"]},
+                ]} for item in proposed["commands"]
+            ],
+        }
+        if previous:
+            entries[entries.index(previous)] = device
+        else:
+            entries.append(device)
+        write_atomic(path, json.dumps(data))
+        writer_respond(request_id, True, extra={"devices": [{"deviceId": str(assigned)}]})
+        add_event("plugin-device", deviceId=assigned)
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, StopIteration):
+        writer_respond(request_id, False, "invalid test plugin descriptor")
+
+
 def process_home_control_list(request_id, request):
     # The real scan and removal run in codexactivity.lua (tested under
     # luajit). This stand-in only proves codex_webui's plumbing: the op
@@ -533,6 +631,8 @@ def process_commit_request():
         process_ha_devices(request_id, request)
     elif request.get("op") == "CommitDeviceScreen":
         process_device_screen(request_id, request)
+    elif request.get("op") == "CommitPluginDevices":
+        process_plugin_device(request_id, request)
     elif request.get("op") == "ListAutomationDevices":
         process_home_control_list(request_id, request)
     elif request.get("op") == "CommitRemoveAutomationDevice":

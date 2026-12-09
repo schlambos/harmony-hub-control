@@ -29,6 +29,10 @@ const ONE_SHOT_KEYS = new Set(ONE_SHOT_COMMANDS.map((c) => commandKey(c)));
 
 /** True when the command needs one-shot (self-long) protection. Case-insensitive, like the engine. */
 export function isOneShotCommand(commandName) {
+  if (typeof commandName === "object" && commandName !== null) {
+    if (commandName.pluginMode) return commandName.pluginMode === "once";
+    commandName = commandName.name;
+  }
   const key = commandKey(commandName);
   if (!key) return false;
   if (ONE_SHOT_KEYS.has(key)) return true;

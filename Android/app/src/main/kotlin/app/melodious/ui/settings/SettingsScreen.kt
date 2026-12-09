@@ -48,6 +48,7 @@ fun SettingsTab(
     viewModel: MelodiousViewModel,
     onOpenHub: () -> Unit,
     onOpenBluetooth: () -> Unit,
+    onOpenPlugins: () -> Unit,
     onOpenAdvanced: () -> Unit,
     onAddQuickTile: () -> Unit,
     onAddWidget: () -> Unit,
@@ -183,6 +184,14 @@ fun SettingsTab(
                         showChevron = true,
                         enabled = state.isConnected,
                         onClick = onOpenBluetooth,
+                    )
+                    GroupDivider()
+                    ListRow(
+                        title = "Plugins",
+                        subtitle = "Install and manage LAN device plugins",
+                        showChevron = true,
+                        enabled = state.isConnected,
+                        onClick = onOpenPlugins,
                     )
                     GroupDivider()
                     ListRow(
