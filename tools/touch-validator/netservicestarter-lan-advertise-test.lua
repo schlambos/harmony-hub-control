@@ -27,9 +27,18 @@ local lanDevFile = nil                    -- contents of /var/run/codex-lan-dev
 local routes = { "ath0" }                 -- interfaces with a route in /proc/net/route
 local ifconfigAddr = {}                   -- what `ifconfig <dev>` shows
 local sessionIp, setIpCalls = nil, 0
+local syncThrowMsg = nil
 local joins, closes, joinFails = {}, 0, false
 local tasks = {}
 local melodiousOffFile = false            -- /etc/melodious-off present
+local logEntries = {}
+local function recordLog(level, ...)
+  local parts = {}
+  for i = 1, select("#", ...) do
+    parts[i] = tostring(select(i, ...))
+  end
+  logEntries[#logEntries + 1] = { level = level, text = table.concat(parts, " ") }
+end
 
 local realOpen = io.open
 local fakeIo = {
@@ -86,7 +95,14 @@ package.preload["system"] = function()
 end
 package.preload["json"] = function() return { encode = function() return "{}" end, decode = noop, null = {} } end
 package.preload["log"] = function()
-  local logger = { notice = noop, error = function(...) print("script error:", ...) end, warning = noop, debug = noop, info = noop }
+  local logger = {
+    notice = function(...) recordLog("notice", ...) end,
+    error = function(...) recordLog("error", ...) print("script error:", ...) end,
+    warning = function(...) recordLog("warning", ...) end,
+    information = function(...) recordLog("information", ...) end,
+    debug = noop,
+    info = noop,
+  }
   return { logger = function() return logger end }
 end
 package.preload["tasks.hal.core.hbus"] = function() return { instance = function() return anything() end } end
@@ -111,7 +127,10 @@ package.preload["tasks.mfg.core.mfgdata"] = function() return { hasNetwork = tru
 package.preload["tasks.harmonywebservices.core.session"] = function()
   return {
     setIp = function(ip) sessionIp = ip setIpCalls = setIpCalls + 1 end,
-    getIp = function() return sessionIp end,
+    getIp = function()
+      if syncThrowMsg then error(syncThrowMsg) end
+      return sessionIp
+    end,
     getAccount = noop,
   }
 end
@@ -265,6 +284,68 @@ check("a mixed batch: getNetworkAttribute(ipaddr) follows it", config.getNetwork
 lanDevFile = "br0; reboot"
 pass()
 check("a bogus lan-dev name falls back to Wi-Fi", sessionIp == WIFI, sessionIp)
+
+-- A5: repeating failure suppression in codex lan advertise (never log.error/
+-- warning/information; log first failure at notice, suppress repeats with a
+-- counter, log one notice with the suppressed count on recovery).
+local function clearLogs()
+  for i = #logEntries, 1, -1 do logEntries[i] = nil end
+end
+local function countCrashLevelLogs()
+  local n = 0
+  for _, e in ipairs(logEntries) do
+    if e.level == "error" or e.level == "warning" or e.level == "information" then
+      n = n + 1
+    end
+  end
+  return n
+end
+
+clearLogs()
+syncThrowMsg = "simulated sync boom"
+pass()
+check("A5 first failure: zero crash-level logs", countCrashLevelLogs() == 0, countCrashLevelLogs())
+check("A5 first failure: exactly one notice logged",
+  #logEntries == 1 and logEntries[1].level == "notice" and
+  logEntries[1].text:find("codex lan advertise failed:", 1, true) ~= nil and
+  logEntries[1].text:find("simulated sync boom", 1, true) ~= nil,
+  logEntries[1] and (logEntries[1].level .. ": " .. logEntries[1].text) or "none")
+
+-- Three repeated failures stay completely silent.
+pass(); pass(); pass()
+check("A5 repeated failures: still zero crash-level logs", countCrashLevelLogs() == 0, countCrashLevelLogs())
+check("A5 repeated failures: repeats suppressed (still 1 notice total)", #logEntries == 1, #logEntries)
+
+-- Recovery logs one notice line carrying the suppressed repeat count (3).
+syncThrowMsg = nil
+pass()
+check("A5 recovery: zero crash-level logs", countCrashLevelLogs() == 0, countCrashLevelLogs())
+check("A5 recovery: one notice logged with suppressed count 3",
+  #logEntries == 2 and logEntries[2].level == "notice" and
+  logEntries[2].text:find("codex lan advertise recovered", 1, true) ~= nil and
+  logEntries[2].text:find("3", 1, true) ~= nil,
+  logEntries[2] and (logEntries[2].level .. ": " .. logEntries[2].text) or "none")
+
+-- Steady healthy passes after recovery stay silent.
+pass(); pass()
+check("A5 post-recovery healthy passes: no extra log lines", #logEntries == 2, #logEntries)
+
+-- A new failure after recovery logs once again, and immediate recovery reports 0 repeats.
+syncThrowMsg = "second boom"
+pass()
+check("A5 second outage: logs first failure notice again",
+  #logEntries == 3 and logEntries[3].level == "notice" and
+  logEntries[3].text:find("second boom", 1, true) ~= nil,
+  logEntries[3] and logEntries[3].text or "none")
+syncThrowMsg = nil
+pass()
+check("A5 second recovery: logs recovery notice with 0 suppressed",
+  #logEntries == 4 and logEntries[4].level == "notice" and
+  logEntries[4].text:find("codex lan advertise recovered", 1, true) ~= nil and
+  logEntries[4].text:find("0", 1, true) ~= nil,
+  logEntries[4] and logEntries[4].text or "none")
+check("A5 overall: zero crash-level logs across all failure/recovery cycles",
+  countCrashLevelLogs() == 0, countCrashLevelLogs())
 
 -- Melodious off (/etc/melodious-off): a fresh run of the script installs
 -- neither part, and the netlink handlers keep the stock session address and
