@@ -1244,6 +1244,81 @@ def tde_readback(xmpp: XmppTransport, label: str) -> tuple[bool, XmppResponse]:
     return resp.code == "200" and "1" in resp.payload, resp
 
 
+# harmony.log?put is gated by the stock firmware-download verifier: while the
+# software-update status is 2 (downloading), 4 (initial/check pending) or 5
+# (checking packages) it answers 203 "Firmware download in progress". The
+# status boots at 4 and only settles to 0/1/3 when the boot package check
+# (packagemgr) runs; a staged /cache/tempOta*.zip keeps it at 4 until the
+# pending update is installed. Waiting covers the normal boot window.
+FW_DOWNLOAD_WAIT_SECONDS = 15
+FW_DOWNLOAD_WAIT_ATTEMPTS = 10
+
+FW_DOWNLOAD_203_GUIDANCE = (
+    "203 means the stock software-update status (setup.firmware?status fwStatus.status) "
+    "is still 2, 4 or 5: the boot package check has not settled, a download/check is "
+    "running, or a staged /cache/tempOta*.zip update is waiting to be installed (that "
+    "keeps the status at 4). Wait a few minutes after boot with Wi-Fi up, or install "
+    "the pending update in the Harmony app, then run this again; no factory reset is "
+    "needed for 203."
+)
+
+
+def tde_marker_is_empty(resp: XmppResponse) -> bool:
+    # 598 (or 200 without a "1") from connect.jsonfiletransfer?get means the
+    # TDE verifier already passed, so /etc/tdeenable exists: hal's /tde/enable
+    # write creates the marker file empty, and system.tdeEnable() only
+    # checks that the file exists. The gate is open; only the content that
+    # this tool's readback expects is missing.
+    return resp.code == "598" or (resp.code == "200" and "1" not in resp.payload)
+
+
+def fill_empty_tde_marker(xmpp: XmppTransport) -> bool:
+    info("TDE gate is open but /etc/tdeenable is empty; writing content '1' through connect.jsonfiletransfer?put.")
+    try:
+        json_put(xmpp, "../../etc", "tdeenable", "1", "write empty /etc/tdeenable marker content")
+    except SystemExit as exc:
+        # The file API has been observed to answer non-200 yet still land the
+        # content; the readback below decides.
+        print(f"empty marker fill write did not complete: {exc}")
+    ok, _resp = tde_readback(xmpp, "verify /etc/tdeenable after filling empty marker")
+    return ok
+
+
+def log_put_tde_marker(xmpp: XmppTransport) -> bool:
+    """Write the marker with harmony.log?put, waiting out a 203 firmware-download window.
+
+    Returns True when a 203 was seen (used for the final failure message).
+    """
+    saw_203 = False
+    try:
+        log_put(xmpp, "../etc/tdeenable", "1\n", "write /etc/tdeenable")
+        return saw_203
+    except SystemExit as exc:
+        # A different primitive (for example hal's /tde/enable) may have
+        # created the marker already; the readback in the caller decides.
+        print(f"marker write did not complete: {exc}")
+        if "code=203" not in str(exc):
+            return saw_203
+    saw_203 = True
+    for attempt in range(1, FW_DOWNLOAD_WAIT_ATTEMPTS + 1):
+        print(
+            f"hub answered 203 (firmware download/check in progress); waiting "
+            f"{FW_DOWNLOAD_WAIT_SECONDS}s and retrying the marker write "
+            f"(attempt {attempt}/{FW_DOWNLOAD_WAIT_ATTEMPTS})..."
+        )
+        time.sleep(FW_DOWNLOAD_WAIT_SECONDS)
+        try:
+            log_put(xmpp, "../etc/tdeenable", "1\n", "write /etc/tdeenable")
+        except SystemExit as exc:
+            print(f"marker write retry did not complete: {exc}")
+            if "code=203" not in str(exc):
+                return saw_203
+            continue
+        info("Marker write accepted after the firmware-download status settled.")
+        return saw_203
+    return saw_203
+
+
 def reopen_xmpp_after_app_restart(xmpp: XmppTransport, host: str, xmpp_port: int, label: str) -> None:
     print(f"{label}; waiting for XMPP service to return...")
     try:
@@ -1415,21 +1490,29 @@ def open_tde_gate(
     if ok:
         info("TDE gate is already open; skipping the log-write marker.")
         return
+    if tde_marker_is_empty(resp) and fill_empty_tde_marker(xmpp):
+        info("TDE gate is open (empty marker filled).")
+        return
     print("Opening TDE gate with harmony.log?put traversal...")
-    try:
-        log_put(xmpp, "../etc/tdeenable", "1\n", "write /etc/tdeenable")
-    except SystemExit as exc:
-        # A different primitive (for example hal's /tde/enable) may have
-        # created the marker already; the readback below decides.
-        print(f"marker write did not complete: {exc}")
+    saw_fw_download_203 = log_put_tde_marker(xmpp)
     time.sleep(1)
     ok, resp = tde_readback(xmpp, "verify /etc/tdeenable")
     if ok:
         info("TDE gate is open.")
         return
+    if tde_marker_is_empty(resp) and fill_empty_tde_marker(xmpp):
+        info("TDE gate is open (empty marker filled).")
+        return
 
     if isinstance(xmpp, JsonRootTransport):
-        raise SystemExit(f"TDE gate failed on selected JSON transport: code={resp.code} error={resp.error}; no fallback/reboot attempted")
+        if resp.code == "598":
+            raise SystemExit(
+                "TDE gate is open but /etc/tdeenable is still empty (598 Empty file) after writing "
+                "content '1' through connect.jsonfiletransfer?put on the selected JSON transport. "
+                "Capture the full output and report it; do not reboot expecting the content to appear."
+            )
+        detail = f" {FW_DOWNLOAD_203_GUIDANCE}" if saw_fw_download_203 else ""
+        raise SystemExit(f"TDE gate failed on selected JSON transport: code={resp.code} error={resp.error}; no fallback/reboot attempted.{detail}")
 
     if resp.code == "594":
         info("The marker write was accepted, but this app process still says production mode; requesting an app-layer restart.")
@@ -1465,11 +1548,20 @@ def open_tde_gate(
                 info("TDE gate opened after WebSocket marker write and app-layer restart.")
                 return
 
+    if resp.code == "598":
+        raise SystemExit(
+            "TDE gate is open but /etc/tdeenable is still empty (598 Empty file) after writing "
+            "content '1' through connect.jsonfiletransfer?put. Hal's /tde/enable write creates the "
+            "marker empty and the readback above is the proof of which state the hub is in; capture "
+            "the full output and report it instead of rebooting."
+        )
     if resp.code == "594":
+        detail = f" {FW_DOWNLOAD_203_GUIDANCE}" if saw_fw_download_203 else ""
         raise SystemExit(
             "TDE gate stayed closed after marker write attempts. "
             "That means the hub accepted harmony.log?put, but /etc/tdeenable was not visible to system.tdeEnable(). "
             "Run this again after a cold power-cycle; if it repeats, capture the full output because the write primitive is landing somewhere else."
+            f"{detail}"
         )
     if resp.code != "200":
         raise SystemExit(f"verify /etc/tdeenable failed: code={resp.code or '?'} error={resp.error or '-'}")

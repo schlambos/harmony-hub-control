@@ -1,9 +1,13 @@
 package app.melodious.ui.devices
 
+import app.melodious.protocol.model.DeviceScreenRow
+import app.melodious.protocol.model.ScreenIcons
 import app.melodious.protocol.model.HaDeviceInfo
 import app.melodious.protocol.model.HaState
 import app.melodious.protocol.model.HomeControlDevice
 import app.melodious.ui.components.HaStateStrip
+import app.melodious.ui.components.ScreenIconPicker
+import app.melodious.ui.components.ScreenIconTile
 import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,16 +28,20 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Lightbulb
+import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.SettingsRemote
@@ -53,6 +61,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -310,6 +319,7 @@ fun DeviceDetailScreen(
     val touchScreen = if (pairedRemotes.isEmpty()) screenFromMaps else state.deviceTouchScreen(device.id, pairedRemotes)
     val screenKeys = state.deviceScreenKeys(device.id)
     var showScreenKeys by remember(endpoint, device.id) { mutableStateOf(false) }
+    var showScreenRows by remember(endpoint, device.id) { mutableStateOf(false) }
     var confirmKeyAction by remember(endpoint, device.id) { mutableStateOf<DeviceScreenConfirmation?>(null) }
 
     DisposableEffect(device.id) {
@@ -347,6 +357,11 @@ fun DeviceDetailScreen(
                             onClick = { menuOpen = false; viewModel.saveDeviceScreen(device.id, remove = false) },
                         )
                         if (touchScreen == DeviceTouchScreen.MADE) {
+                            DropdownMenuItem(
+                                text = { Text("Remote screen rows") },
+                                leadingIcon = { Icon(Icons.Outlined.Menu, contentDescription = null) },
+                                onClick = { menuOpen = false; showScreenRows = true },
+                            )
                             if (!device.isHomeAssistant) {
                                 DropdownMenuItem(
                                     text = { Text("Remote screen keys") },
@@ -441,6 +456,17 @@ fun DeviceDetailScreen(
             onDismiss = { showScreenKeys = false },
             onSave = { changes, onError ->
                 viewModel.saveDeviceKeys(device.id, changes, onSaved = { showScreenKeys = false }, onError = onError)
+            },
+        )
+    }
+    if (showScreenRows && touchScreen == DeviceTouchScreen.MADE) {
+        DeviceScreenRowsSheet(
+            device = device,
+            rows = state.deviceScreenRows(device.id),
+            saving = state.deviceScreenSaving,
+            onDismiss = { showScreenRows = false },
+            onSave = { rows, onError ->
+                viewModel.saveDeviceScreenRows(device.id, rows, onSaved = { showScreenRows = false }, onError = onError)
             },
         )
     }
@@ -618,6 +644,140 @@ private fun DeviceScreenKeysSheet(
                 )
             }
         }
+    }
+}
+
+/**
+ * The rows of a device's screen (#310): name, icon, place and hidden. Saves through
+ * /api/device-screen, which rebuilds the screen from the device's commands and applies the edits,
+ * so a Home Assistant push or a rebuild keeps them.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DeviceScreenRowsSheet(
+    device: HubDevice,
+    rows: List<DeviceScreenRow>,
+    saving: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (List<DeviceScreenRow>, (String) -> Unit) -> Unit,
+) {
+    var draft by remember(rows) { mutableStateOf(rows) }
+    var editing by remember { mutableStateOf(-1) }
+    var pickingIcon by remember { mutableStateOf(false) }
+    var saveError by remember { mutableStateOf<String?>(null) }
+    val row = draft.getOrNull(editing)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Column(Modifier.fillMaxHeight(0.9f).padding(horizontal = 20.dp).imePadding()) {
+            if (row == null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Remote screen rows", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                    Button(enabled = !saving, onClick = {
+                        saveError = null
+                        val problem = draft.firstNotNullOfOrNull(::rowProblem)
+                        if (problem != null) saveError = problem
+                        else onSave(draft) { saveError = it }
+                    }) { Text("Done") }
+                }
+                Text(DeviceTouchScreens.SYNC_NOTE, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (saving) LinearProgressIndicator(Modifier.fillMaxWidth())
+                saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                LazyColumn(contentPadding = PaddingValues(vertical = 8.dp)) {
+                    itemsIndexed(draft, key = { _, item -> item.commandName }) { index, item ->
+                        ListItem(
+                            leadingContent = { ScreenIconTile(item.functionId) },
+                            headlineContent = { Text(item.text) },
+                            supportingContent = { Text(if (item.hidden) "${item.commandName} · hidden" else item.commandName) },
+                            trailingContent = {
+                                Row {
+                                    IconButton(
+                                        onClick = { draft = draft.moved(index, -1) },
+                                        enabled = !saving && !item.hidden && index > 0,
+                                    ) { Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Move ${item.text} up") }
+                                    IconButton(
+                                        onClick = { draft = draft.moved(index, 1) },
+                                        enabled = !saving && !item.hidden && index < draft.lastIndex,
+                                    ) { Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "Move ${item.text} down") }
+                                }
+                            },
+                            modifier = Modifier.clickable(enabled = !saving, role = Role.Button) { editing = index },
+                        )
+                        HorizontalDivider(color = MelodiousColors.Divider)
+                    }
+                }
+            } else {
+                var name by remember(editing) { mutableStateOf(row.text) }
+                var hidden by remember(editing) { mutableStateOf(row.hidden) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Edit row", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                    Button(onClick = {
+                        val next = row.copy(text = name.replace(Regex("\\s+"), " ").trim(), hidden = hidden)
+                        val problem = rowProblem(next)
+                        if (problem != null) saveError = problem
+                        else {
+                            saveError = null
+                            draft = draft.toMutableList().also { it[editing] = next }
+                            editing = -1
+                        }
+                    }) { Text("Done") }
+                }
+                saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it.take(64) },
+                    label = { Text("Name on the remote") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    ScreenIconTile(row.functionId)
+                    Spacer(Modifier.size(12.dp))
+                    Text(ScreenIcons.byId(row.functionId)?.let { "${it.name} (${it.id})" } ?: "No icon", modifier = Modifier.weight(1f))
+                    OutlinedButton(onClick = { pickingIcon = true }) { Text("Change icon") }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Keep this row off the screen")
+                        Text("A hidden row comes back when you show it again.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(checked = hidden, onCheckedChange = { hidden = it })
+                }
+                Text("Sends ${row.commandName}.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = { editing = -1; saveError = null }) { Text("Back") }
+            }
+        }
+    }
+    if (pickingIcon && row != null) {
+        ScreenIconPicker(
+            current = row.functionId,
+            onPick = { picked ->
+                draft = draft.toMutableList().also { it[editing] = row.copy(functionId = picked) }
+                pickingIcon = false
+            },
+            onDismiss = { pickingIcon = false },
+        )
+    }
+}
+
+/** What the hub would refuse about a row, or null when it is fine. */
+private fun rowProblem(row: DeviceScreenRow): String? = when {
+    row.text.isBlank() -> "${row.commandName} needs a name."
+    row.text.length > 64 -> "“${row.commandName}” is longer than 64 characters."
+    row.text.any { it.code < 0x20 || it.code == 0x7f } -> "“${row.commandName}” has a character the remote can't show."
+    else -> null
+}
+
+private fun List<DeviceScreenRow>.moved(index: Int, step: Int): List<DeviceScreenRow> {
+    val to = index + step
+    if (to < 0 || to > lastIndex) return this
+    return toMutableList().also {
+        val moved = it.removeAt(index)
+        it.add(to, moved)
     }
 }
 

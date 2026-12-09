@@ -14,6 +14,7 @@ import * as api from "../api.js";
 import * as hub from "../state.js";
 import { confirmDialog, escapeHtml, icon, iconTile, listRow, screenTitle, sectionLabel, snackbar } from "../ui/shell.js";
 import { multiRemoteStatus, usbEthStatus } from "./remotes-model.js";
+import { nightModeDisabled, nightModeStatus } from "./night-mode-model.js";
 import { parseTextStatus } from "./bluetooth-model.js";
 import { turnOffText, turnOnText } from "./ethernet-model.js";
 
@@ -22,6 +23,7 @@ const SIM = globalThis.HARMONY_SIM === true;
 const PAGES = [
   ["remotes", "Remotes", "Pair a Harmony remote and set its buttons"],
   ["bluetooth", "Bluetooth keyboard", ""],
+  ["plugins", "Plugins", "Install and manage LAN device plugins"],
   ["mqtt", "MQTT", "Home Assistant bridge"],
   ["wifi", "Wi-Fi", "The network your hub joins"],
   ["backup", "Backup", "Download or restore your hub's setup"],
@@ -47,6 +49,8 @@ export function createSettingsView(section) {
   let multiBusy = ""; // "" | "saving" | "restarting"
   let usbEth; // /api/usb-eth; undefined while loading, null when it couldn't be read
   let usbEthBusy = ""; // "" | "saving"
+  let night; // /api/night-mode; undefined while loading, null when it couldn't be read (an older hub)
+  let nightBusy = ""; // "" | "saving"
 
   section.innerHTML = `<div class="page" id="settingsRoot"></div>`;
   const root = section.querySelector("#settingsRoot");
@@ -110,6 +114,20 @@ export function createSettingsView(section) {
       </div>`;
   }
 
+  /* The hub's front light: one switch. Not hidden on a hub without the 6.18 kernel's driver:
+     disabled, saying what it needs. */
+  function hubLightMarkup() {
+    const status = nightModeStatus(night, nightBusy);
+    const disabled = nightModeDisabled(night, nightBusy);
+    return `${sectionLabel("Hub light")}
+      <div class="m-list">
+        <label class="m-row ds-switch">
+          <span class="m-row-text"><span class="ds-title">Night mode for the hub light</span><span class="m-row-sub" data-night-mode-status>${escapeHtml(status)}</span></span>
+          <input type="checkbox" role="switch" class="m-switch" data-night-mode${night?.enabled ? " checked" : ""}${disabled ? " disabled" : ""} aria-label="Night mode for the hub light">
+        </label>
+      </div>`;
+  }
+
   function experimentalMarkup() {
     const status = multiRemoteStatus(multi, multiBusy);
     const disabled = multi === undefined || multi === null || Boolean(multiBusy);
@@ -142,6 +160,7 @@ export function createSettingsView(section) {
         href: `#${route}`,
         chevron: true,
       })).join("")}</div>
+      ${hubLightMarkup()}
       ${experimentalMarkup()}
       ${eventsMarkup()}
       ${aboutMarkup()}`;
@@ -163,6 +182,36 @@ export function createSettingsView(section) {
       multi = null;
     }
     if (!section.hidden) render();
+  }
+
+  async function loadNight() {
+    try {
+      night = await api.getNightMode();
+    } catch (_) {
+      night = null;
+    }
+    if (!section.hidden) render();
+  }
+
+  async function switchNight(enabled) {
+    if (!night?.supported || nightBusy) return;
+    nightBusy = "saving";
+    render();
+    try {
+      night = await api.setNightMode({ enabled });
+      snackbar(enabled ? "Night mode is on. The light shows errors and pairing only." : "Night mode is off.");
+    } catch (error) {
+      await confirmDialog({
+        title: enabled ? "Couldn't turn on night mode" : "Couldn't turn off night mode",
+        text: error.message || "The hub didn't change the setting.",
+        confirmLabel: "OK",
+        cancel: false,
+      });
+      await loadNight();
+    } finally {
+      nightBusy = "";
+      if (!section.hidden) render();
+    }
   }
 
   async function loadUsbEth() {
@@ -304,6 +353,13 @@ export function createSettingsView(section) {
       switchMulti(enabled);
       return;
     }
+    const nightInput = event.target.closest("[data-night-mode]");
+    if (nightInput) {
+      const enabled = nightInput.checked;
+      nightInput.checked = !enabled; // stays as it was until the hub has changed
+      switchNight(enabled);
+      return;
+    }
     const ethInput = event.target.closest("[data-usb-eth]");
     if (ethInput) {
       const enabled = ethInput.checked;
@@ -330,6 +386,7 @@ export function createSettingsView(section) {
       loadKeyboard();
       loadMulti();
       loadUsbEth();
+      loadNight();
     } else if (act === "events") {
       loadEvents();
     }
@@ -346,6 +403,7 @@ export function createSettingsView(section) {
       loadKeyboard();
       loadMulti();
       loadUsbEth();
+      loadNight();
       loadEvents();
     },
     onHide() {},

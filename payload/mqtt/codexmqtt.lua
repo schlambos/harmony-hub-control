@@ -11,7 +11,9 @@ local digest = require("tasks.harmonywebservices.core.statedigest"):instance()
 
 local CONFIG_FILE = "/data/codexmqtt/config.json"
 local RESOURCE_RELOAD_FLAG = "/data/codex/reload_resources"
-local IR_EVENT_LOG = "/data/codex/ir-events.log"
+-- RAM, capped, one rotation: an append per IR send on flash costs mtd4/mtd5
+-- space the hub boots from. The flash breadcrumb keeps what has to survive.
+local IR_EVENT_LOG = "/var/volatile/codex-ir-events.log"
 local MELODIOUS_OFF_FILE = "/etc/melodious-off"
 local DEFAULT_BASE_TOPIC = "harmony/hub"
 local DEFAULT_DISCOVERY_PREFIX = "homeassistant"

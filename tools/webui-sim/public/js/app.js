@@ -10,6 +10,7 @@ import { createFavoritesView } from "./views/favorites.js";
 import { createHomeButtonsView } from "./views/home-buttons.js";
 import { createDevicesView } from "./views/devices.js";
 import { createSettingsView } from "./views/settings.js";
+import { createPluginsView } from "./views/plugins.js";
 import { createBluetoothView } from "./views/bluetooth.js";
 import { createRemotesView } from "./views/remotes.js";
 import { createActivityButtonsView } from "./views/activity-buttons.js";
@@ -37,6 +38,7 @@ const ROUTES = {
   favorites: { parent: "activities", section: "view-favorites", factory: createFavoritesView, title: "Favorite channels" },
   devices: { section: "view-devices", factory: createDevicesView, title: "Devices" },
   settings: { section: "view-settings", factory: createSettingsView, title: "Settings" },
+  plugins: { parent: "settings", section: "view-plugins", factory: createPluginsView, title: "Plugins" },
   remotes: { parent: "settings", section: "view-remotes", factory: createRemotesView, title: "Remotes" },
   activitybuttons: { parent: "remotes", section: "view-activity-buttons", factory: createActivityButtonsView, title: "Activity buttons" },
   homebuttons: { parent: "remotes", section: "view-home-buttons", factory: createHomeButtonsView, title: "Home control buttons" },

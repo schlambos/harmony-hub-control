@@ -1,0 +1,20 @@
+{
+  "hello": {
+    "request": {"id": 1, "method": "hello", "params": {"major": 1, "minMinor": 0, "maxMinor": 0}},
+    "reply": {"id": 1, "result": {"major": 1, "minor": 0}}
+  },
+  "health": {
+    "request": {"id": 2, "method": "health", "params": {}},
+    "reply": {"id": 2, "result": {"ready": true}}
+  },
+  "send": {
+    "request": {"id": 3, "method": "send", "params": {"deviceId": "dev1", "commandId": "toggle", "phase": "fire", "deadlineMs": 300}},
+    "reply": {"id": 3, "result": {"outcome": "sent"}}
+  },
+  "state": {"event": "state.changed", "params": {"deviceId": "dev1", "reachable": true, "level": 50}},
+  "invalid": [
+    {"id": 3, "result": {}, "error": {"code": "failed"}},
+    {"id": 4, "result": {}},
+    {"id": 3, "event": "state.changed", "params": {}}
+  ]
+}

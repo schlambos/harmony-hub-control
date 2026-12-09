@@ -45,6 +45,7 @@ import app.melodious.protocol.model.ResolvedButtonAction
 import app.melodious.protocol.model.SoftButton
 import app.melodious.protocol.model.DeviceSettings
 import app.melodious.protocol.model.DeviceSettingsModel
+import app.melodious.protocol.model.DeviceScreenRow
 import app.melodious.protocol.model.DeviceTouchScreen
 import app.melodious.protocol.model.DeviceTouchScreens
 import app.melodious.protocol.hbus.SleepTimerState
@@ -66,6 +67,8 @@ import app.melodious.protocol.rest.CodexHubRestClient
 import app.melodious.protocol.rest.HubApiException
 import app.melodious.protocol.update.GitHubReleaseClient
 import app.melodious.protocol.update.GitHubReleases
+import app.melodious.protocol.rest.HubNightMode
+import app.melodious.protocol.rest.findHubLedAction
 import app.melodious.protocol.update.HubSoftware
 import app.melodious.protocol.update.LatestRelease
 import app.melodious.protocol.update.ReleaseDownloader
@@ -239,6 +242,9 @@ data class MelodiousUiState(
     val latestApp: LatestRelease? = null,
     val latestHub: LatestRelease? = null,
     val hubSoftware: HubSoftware? = null,
+    /** Night mode for the hub light: null until asked or when the hub can't say; see [HubNightMode]. */
+    val hubNightMode: HubNightMode? = null,
+    val nightModeSaving: Boolean = false,
     val updatePrompt: UpdatePrompt? = null,
     val appUpdateProgress: AppUpdateProgress? = null,
     /** Android needs "Install unknown apps" allowed for Melodious before the update can install. */
@@ -286,6 +292,10 @@ data class MelodiousUiState(
 
     fun deviceScreenKeys(deviceId: String) =
         configSnapshot?.let { DeviceTouchScreens.keyRows(it, deviceId) }.orEmpty()
+
+    /** The rows of a device's remote screen, in slot order, then the hidden ones (#310). */
+    fun deviceScreenRows(deviceId: String): List<DeviceScreenRow> =
+        configSnapshot?.let { DeviceTouchScreens.rows(it, deviceId) }.orEmpty()
 
     fun deviceCommandNames(deviceId: String): List<String> =
         configSnapshot?.let { DeviceSettingsModel.deviceEntry(it, deviceId) }?.let(DeviceSettingsModel::commandNames).orEmpty()
@@ -364,6 +374,8 @@ internal fun MelodiousUiState.clearedForHubSwitch(): MelodiousUiState = copy(
     btTextHelperStatus = BtTextHelperStatus(),
     savedBtDevices = emptyList(),
     hubSoftware = null,
+    hubNightMode = null,
+    nightModeSaving = false,
 )
 
 /** Largest catalog package the file picker reads (the Sony package is ~30 KB). */
@@ -748,6 +760,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
             startStatePolling(endpoint)
             refreshHubDetails()
             refreshHubSoftware(endpoint)
+            refreshHubNightMode(endpoint)
             true
         } catch (e: Exception) {
             _uiState.update {
@@ -1385,6 +1398,35 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(installPermissionNeeded = false) }
     }
 
+    private fun refreshHubNightMode(endpoint: HubEndpoint) = viewModelScope.launch {
+        val nightMode = restClient.getHubNightMode(endpoint) ?: return@launch
+        _uiState.update {
+            if (it.activeEndpoint?.isSameHubAs(endpoint) != true) it
+            else it.copy(hubNightMode = nightMode)
+        }
+    }
+
+    /** The "Night mode for the hub light" switch. The switch follows what the hub answers. */
+    fun setNightMode(enabled: Boolean) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (_uiState.value.hubNightMode?.supported != true || _uiState.value.nightModeSaving) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(nightModeSaving = true) }
+            runCatching { restClient.setHubNightMode(endpoint, enabled) }
+                .onSuccess { answer ->
+                    _uiState.update {
+                        if (it.activeEndpoint?.isSameHubAs(endpoint) != true) it else it.copy(hubNightMode = answer)
+                    }
+                    showMessage(
+                        if (answer.enabled) "Night mode is on. The light shows errors and pairing only."
+                        else "Night mode is off"
+                    )
+                }
+                .onFailure { showMessage("Couldn't change night mode — ${friendlyError(it)}", isError = true) }
+            _uiState.update { it.copy(nightModeSaving = false) }
+        }
+    }
+
     private fun refreshHubSoftware(endpoint: HubEndpoint) = viewModelScope.launch {
         val software = restClient.getHubSoftware(endpoint) ?: return@launch
         _uiState.update {
@@ -1410,15 +1452,35 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     fun pressKey(target: RemoteTarget, buttonKey: String, longPress: Boolean = false) {
         val resolved = _uiState.value.keyMap(target)[buttonKey] ?: return
         val activityId = (target as? RemoteTarget.Activity)?.id
+        // #369: a sequence press/hold runs its steps here, as the hub runs
+        // them for the physical remote.
+        fun runSequence(sequenceId: Int): Boolean {
+            val snapshot = _uiState.value.configSnapshot ?: return false
+            val steps = ActivityGraphBuilder.sequenceSteps(snapshot, activityId, sequenceId) ?: return false
+            runSteps(steps, activityId)
+            return true
+        }
+        val holdSeqId = resolved.holdSequenceId
+        val holdDevId = resolved.holdDeviceId
+        val holdCmd = resolved.holdCommand
         if (longPress && resolved.hasHold) {
-            dispatchCommand(
-                deviceId = resolved.holdDeviceId!!,
-                deviceName = resolved.holdDeviceName ?: resolved.pressDeviceName,
-                commandName = resolved.holdCommand!!,
-                functionId = resolved.holdFunctionId,
-                activityId = activityId,
-            )
-        } else {
+            if (holdSeqId != null) {
+                if (runSequence(holdSeqId)) return
+            } else if (!holdDevId.isNullOrBlank() && !holdCmd.isNullOrBlank()) {
+                dispatchCommand(
+                    deviceId = holdDevId,
+                    deviceName = resolved.holdDeviceName ?: resolved.pressDeviceName,
+                    commandName = holdCmd,
+                    functionId = resolved.holdFunctionId,
+                    activityId = activityId,
+                )
+                return
+            }
+        }
+        val pressSeqId = resolved.pressSequenceId
+        if (pressSeqId != null) {
+            runSequence(pressSeqId)
+        } else if (resolved.pressDeviceId.isNotBlank() && resolved.pressCommand.isNotBlank()) {
             dispatchCommand(
                 deviceId = resolved.pressDeviceId,
                 deviceName = resolved.pressDeviceName,
@@ -1436,6 +1498,8 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     fun startHold(target: RemoteTarget, buttonKey: String) {
         stopHold()
         val resolved = _uiState.value.keyMap(target)[buttonKey] ?: return
+        // A sequence press runs once; holding must not repeat it.
+        if (resolved.pressSequenceId != null) return
         if (_uiState.value.hbusConnected) {
             hbusHold = resolved
             hbusClient.startButtonHold(resolved.pressDeviceId, resolved.pressCommand)
@@ -1571,11 +1635,20 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         onError: ((String) -> Unit)? = null,
     ) = writeDeviceScreen(deviceId, changes = changes, reset = reset, onSaved = onSaved, onError = onError)
 
+    /** Row edits for a device's screen (#310): name, icon, place and hidden rows. */
+    fun saveDeviceScreenRows(
+        deviceId: String,
+        rows: List<DeviceScreenRow>,
+        onSaved: () -> Unit = {},
+        onError: ((String) -> Unit)? = null,
+    ) = writeDeviceScreen(deviceId, rows = rows, onSaved = onSaved, onError = onError)
+
     private fun writeDeviceScreen(
         deviceId: String,
         remove: Boolean = false,
         changes: Map<String, String?>? = null,
         reset: Boolean = false,
+        rows: List<DeviceScreenRow>? = null,
         onSaved: () -> Unit = {},
         onError: ((String) -> Unit)? = null,
     ) {
@@ -1586,10 +1659,16 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(deviceScreenSaving = true) }
         viewModelScope.launch {
             runCatching {
-                val result = if (changes == null) restClient.saveDeviceScreen(endpoint, deviceId, remove)
-                    else restClient.saveDeviceKeys(endpoint, deviceId, changes, reset)
+                val result = when {
+                    rows != null -> restClient.saveDeviceScreenRows(endpoint, deviceId, rows)
+                    changes == null -> restClient.saveDeviceScreen(endpoint, deviceId, remove)
+                    else -> restClient.saveDeviceKeys(endpoint, deviceId, changes, reset)
+                }
                 if (changes != null && (result["keysEdited"] as? JsonPrimitive)?.booleanOrNull != true) {
                     error("Update the hub to edit remote screen keys.")
+                }
+                if (rows != null && (result["rowsEdited"] as? JsonPrimitive)?.booleanOrNull != true) {
+                    error("Update the hub to edit remote screen rows.")
                 }
                 reloadConfig(endpoint)
                 result
@@ -1602,6 +1681,8 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                 val onScreen = (result["onScreen"] as? JsonPrimitive)?.intOrNull ?: 0
                 showMessage(
                     when {
+                        rows != null && !changed -> "Remote screen rows are already up to date."
+                        rows != null -> "Remote screen rows saved. ${DeviceTouchScreens.SYNC_NOTE}"
                         changes != null && !changed -> "Remote screen keys are already up to date."
                         reset -> "Keys reset. ${DeviceTouchScreens.SYNC_NOTE}"
                         changes != null -> "Remote screen keys saved. ${DeviceTouchScreens.SYNC_NOTE}"
@@ -1915,6 +1996,10 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                     doublePressDeviceId = r.doublePressDeviceId,
                     doublePressCommandName = r.doublePressCommand,
                     doublePressFunctionId = r.doublePressFunctionId,
+                    pressSequenceId = r.pressSequenceId,
+                    pressSequenceName = r.pressSequenceName,
+                    holdSequenceId = r.holdSequenceId,
+                    holdSequenceName = r.holdSequenceName,
                     source = ButtonMappingSource.EXISTING,
                 )
             }
@@ -2477,7 +2562,8 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     fun flashLocateHubLed() {
         val endpoint = _uiState.value.activeEndpoint ?: return
         viewModelScope.launch {
-            runCatching { restClient.setHubLed(endpoint, "pairing_start") }
+            // "find" lights the hub whatever night mode says; only a hub that advertises night mode has it
+            runCatching { restClient.setHubLed(endpoint, findHubLedAction(_uiState.value.hubNightMode)) }
                 .onSuccess { showMessage("Your hub's light is blinking") }
                 .onFailure { showMessage("Couldn't blink the light — ${friendlyError(it)}", isError = true) }
         }

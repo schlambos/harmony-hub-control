@@ -10,6 +10,7 @@
 #include "routes_ir.h"
 #include "routes_network.h"
 #include "routes_pairing.h"
+#include "routes_plugins.h"
 #include "routes_remotes.h"
 #include "routes_tv_lan.h"
 #include "sysconfig.h"
@@ -64,6 +65,15 @@ static void handle_client(int client) {
         send_activity_ui_css(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/assets/activity-ui.js") == 0) {
         send_activity_ui_js(client);
+    } else if (strcmp(req.method, "GET") == 0 &&
+        (path_is(req.path, "/api/plugins/v1") || path_is(req.path, "/api/plugins/v1/health") ||
+         path_is(req.path, "/api/plugins/v1/devices"))) {
+        render_plugins(client, &req);
+    } else if (strcmp(req.method, "POST") == 0 &&
+        (path_is(req.path, "/api/plugins/v1/devices") || path_is(req.path, "/api/plugins/v1/inspect") ||
+         path_is(req.path, "/api/plugins/v1/install") || path_is(req.path, "/api/plugins/v1/rollback") ||
+         path_is(req.path, "/api/plugins/v1/remove"))) {
+        render_plugins(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/activity-config") == 0) {
         render_activity_config_json(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/pairing") == 0) {
@@ -244,6 +254,11 @@ static void handle_client(int client) {
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/multi-remote") == 0) {
         if (request_same_origin_json(&req)) render_multi_remote_set_json(client, &req);
         else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/night-mode") == 0) {
+        render_night_mode_json(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/night-mode") == 0) {
+        if (request_same_origin_json(&req)) render_night_mode_set_json(client, &req);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/usb-eth") == 0) {
         render_usb_eth_json(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/network-overview") == 0) {
@@ -379,7 +394,7 @@ static void start_bthid_keyboard_runtime(void) {
               "mkdir -p /cache/bin; "
               "ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard; "
               "if ! ps | grep '[c]odex_bthid_keyboard' >/dev/null 2>&1; then "
-              "/data/codex/bin/codex_bthid_keyboard </dev/null >> /cache/codex-bthid-keyboard.log 2>&1 & "
+              "/data/codex/bin/codex_bthid_keyboard </dev/null >> " BTHID_KEYBOARD_LOG " 2>&1 & "
               "fi",
               (char *)NULL);
         _exit(127);
@@ -438,6 +453,16 @@ static void start_touch_probe_sink(void) {
 }
 
 #ifndef CODEX_WEBUI_NO_MAIN
+/* codex_breadcrumb.sh's boot line needs the Melodious version, which is
+   compiled in here and readable nowhere else on the hub. Published into RAM,
+   so it costs no flash and never runs again after start-up. */
+static void publish_melodious_version(void) {
+    FILE *f = fopen(MELODIOUS_VERSION_FILE, "w");
+    if (!f) return;
+    fputs(MELODIOUS_VERSION "\n", f);
+    fclose(f);
+}
+
 int main(int argc, char **argv) {
     int port = argc > 1 ? atoi(argv[1]) : 8080;
     int fd, one = 1;
@@ -449,6 +474,7 @@ int main(int argc, char **argv) {
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
     sigaction(SIGCHLD, &sa, NULL);
+    publish_melodious_version();
     ensure_bt_hid_control_runtime();
     start_bthid_keyboard_runtime();
     /* #308: a device whose pairing the engine never recorded is refused by

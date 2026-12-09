@@ -1238,17 +1238,20 @@ static void bluetooth_panel(FILE *f) {
 }
 
 static void system_panel(FILE *f) {
-    char info[8192], logs[8192];
+    char info[8192], logs[8192], last_boot[8192];
     int cloud_blocked = load_cloud_blocker();
     struct webui_auth_config auth;
     load_webui_auth(&auth);
     run_cmd("echo '--- uname ---'; uname -a; echo; echo '--- memory ---'; cat /proc/meminfo; echo; echo '--- mounts ---'; mount; echo; echo '--- processes ---'; ps", info, sizeof(info));
-    run_cmd("echo '--- startup log ---'; cat /cache/codex-init.log 2>/dev/null; echo; echo '--- recovery log ---'; cat /cache/codex-recovery.log 2>/dev/null; echo; echo '--- local service syslog ---'; " SYSTEM_SYSLOG_FILTER, logs, sizeof(logs));
+    run_cmd(SYSTEM_RAM_LOG_SECTIONS, logs, sizeof(logs));
+    run_cmd(SYSTEM_BREADCRUMB_SECTION, last_boot, sizeof(last_boot));
     fprintf(f, "<section id='view-system' data-view='system' class='section'><div class='section-head'><div><h2>System</h2><div class='section-lead'>Check device information, read logs, or reboot when a saved change needs it.</div></div></div>");
     fprintf(f, "<div class='grid'><details><summary>System information</summary><pre>");
     html(f, info);
     fprintf(f, "</pre></details><details><summary>Logs</summary><pre>");
     html(f, logs[0] ? logs : "no matching logs");
+    fprintf(f, "</pre></details><details><summary>Before the last reboot</summary><pre>");
+    html(f, last_boot[0] ? last_boot : "no breadcrumb yet");
     fprintf(f, "</pre></details></div>");
     fprintf(f, "<div class='panel' style='margin-top:12px'><h3>Cloud blocker</h3><div class='help'>Make the Hub LAN-only while keeping local web, MQTT, Bluetooth, Wi-Fi recovery, discovery, and SSH control available. Blocking removes the WAN default route and intercepts paired-remote resource and sync commands before they can invoke Logitech services.</div><form method='post' action='/system#system'>");
     fprintf(f, "<label class='inline-check'><input type='checkbox' name='cloudBlocker' value='1' %s> Block Logitech cloud services</label>", cloud_blocked ? "checked" : "");

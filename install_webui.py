@@ -564,6 +564,7 @@ GATE_SCRIPT_SPECS: list[tuple[str, str, str, Path]] = [
     ("/data/codex/androidtv_service.sh", "755", "runtime", PAYLOAD / "scripts" / "androidtv_service.sh"),
     ("/data/codex/webos_service.sh", "755", "runtime", PAYLOAD / "scripts" / "webos_service.sh"),
     ("/data/codex/recovery_ap.sh", "755", "runtime", PAYLOAD / "scripts" / "recovery_ap.sh"),
+    ("/data/codex/codex_breadcrumb.sh", "755", "runtime", PAYLOAD / "scripts" / "codex_breadcrumb.sh"),
     ("/pkg/codexactivity/codexactivity.lua", "644", "plugin", PAYLOAD / "activity" / "codexactivity.lua"),
     ("/pkg/codexmqtt/codexmqtt.lua", "644", "plugin", PAYLOAD / "mqtt" / "codexmqtt.lua"),
 ]
@@ -611,7 +612,7 @@ USB_ETH_CONF=/data/codex/usb_eth.conf
 WIFI_WAIT=${CODEX_WIFI_WAIT:-15}
 
 BOOTSTRAP_ALWAYS="/etc/init.d/rcS.local /opt/luaworks/tasks/connectserver/netservicestarter.lua"
-BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/recovery_ap.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
+BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
 
 die() { echo "error=$*"; exit 1; }
 
@@ -1248,39 +1249,42 @@ def read_json_file(path: Path) -> object | None:
 
 
 def resolve_saved_hub_id(hub_host: str) -> tuple[str, Path] | None:
-    candidate_paths: list[Path] = []
-    home = Path.home()
-    candidate_paths.extend(
-        [
-            home / ".harmony-hub" / "known_hubs.json",
-            home / ".harmony-hub" / "last_root.json",
-            home / ".harmony-hub" / "hub_id.txt",
-            ROOT / "harmony_hub_id.txt",
-        ]
-    )
+    """The Hub ID the root tool saved for this host, or None.
 
-    seen: set[Path] = set()
-    for path in candidate_paths:
-        if path in seen:
-            continue
-        seen.add(path)
+    known_hubs.json, last_root.json and harmony_hub_id.json name the host each
+    ID belongs to; only a record for this host counts. The plain hub_id.txt
+    files carry no host, so they are used only when no host-tagged record
+    exists at all (a handoff from before the root tool tagged them): next to
+    tagged records, a plain file is the last hub rooted, which may be another
+    one (Hub 1's ID was offered for Hub 2 this way).
+    """
+    home = Path.home()
+    tagged = False
+    known_path = home / ".harmony-hub" / "known_hubs.json"
+    if known_path.is_file():
+        known = read_json_file(known_path)
+        if isinstance(known, dict) and known:
+            tagged = True
+            entry = known.get(hub_host)
+            if isinstance(entry, dict):
+                hub_id = str(entry.get("hub_id", "")).strip()
+                if valid_hub_id(hub_id):
+                    return hub_id, known_path
+    for path in (home / ".harmony-hub" / "last_root.json", ROOT / "harmony_hub_id.json"):
         if not path.is_file():
             continue
-        if path.name == "known_hubs.json":
-            known = read_json_file(path)
-            if isinstance(known, dict):
-                entry = known.get(hub_host)
-                if isinstance(entry, dict):
-                    hub_id = str(entry.get("hub_id", "")).strip()
-                    if valid_hub_id(hub_id):
-                        return hub_id, path
+        last = read_json_file(path)
+        if not isinstance(last, dict) or not str(last.get("host", "")).strip():
             continue
-        if path.name == "last_root.json":
-            last = read_json_file(path)
-            if isinstance(last, dict) and str(last.get("host", "")) == hub_host:
-                hub_id = str(last.get("hub_id", "")).strip()
-                if valid_hub_id(hub_id):
-                    return hub_id, path
+        tagged = True
+        if str(last.get("host", "")).strip() == hub_host:
+            hub_id = str(last.get("hub_id", "")).strip()
+            if valid_hub_id(hub_id):
+                return hub_id, path
+    if tagged:
+        return None
+    for path in (home / ".harmony-hub" / "hub_id.txt", ROOT / "harmony_hub_id.txt"):
+        if not path.is_file():
             continue
         try:
             hub_id = path.read_text(encoding="utf-8").strip()
@@ -1782,6 +1786,12 @@ class Installer:
                 ),
                 Candidate(
                     "/data/codex/recovery_ap.sh", "755", "runtime", local=PAYLOAD / "scripts" / "recovery_ap.sh"
+                ),
+                Candidate(
+                    "/data/codex/codex_breadcrumb.sh",
+                    "755",
+                    "runtime",
+                    local=PAYLOAD / "scripts" / "codex_breadcrumb.sh",
                 ),
                 Candidate(
                     "/data/codex/androidtv_service.sh", "755", "runtime", local=PAYLOAD / "scripts" / "androidtv_service.sh"
@@ -2921,7 +2931,7 @@ class Installer:
             "ln -sf dropbearmulti /data/codex/bin/dropbear; "
             "ln -sf dropbearmulti /data/codex/bin/dropbearkey; "
             f"chmod 755 {bin_chmod} /data/codex/init.sh /data/codex/offline_egress_guard.sh "
-            "/data/codex/recovery_ap.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/usb_eth_service.sh /usr/sbin/dropbear "
+            "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/usb_eth_service.sh /usr/sbin/dropbear "
             "/usr/sbin/dropbearkey /etc/init.d/rcS.local; "
             "chmod 644 /data/codex/modules/usb-net/r8152.ko /data/codex/modules/usb-net/usbnet.ko /data/codex/modules/usb-net/asix.ko /data/codex/modules/usb-net/cdc_ether.ko /data/codex/modules/usb-net/cdc_ncm.ko /data/codex/modules/usb-net/ax88179_178a.ko /data/codex/modules/usb-net/README.md 2>/dev/null || true; "
             "chmod 600 /data/codexmqtt/config.json 2>/dev/null || true; "
@@ -3064,14 +3074,14 @@ class Installer:
             # new one, which has the Wi-Fi watchdog USB Ethernet's Wi-Fi off needs.
             + GUARD_REPLACE
             + "if ! ps | grep '[o]ffline_egress_guard.sh monitor' >/dev/null 2>&1; then "
-            "/data/codex/offline_egress_guard.sh monitor >> /cache/codex-init.log 2>&1 & fi; "
+            "/data/codex/offline_egress_guard.sh monitor >> /var/volatile/codex-init.log 2>&1 & fi; "
             # USB Ethernet, if switched on: the new worker takes over without
             # touching the wired path (see usb_eth_service.sh restart).
             + USB_ETH_RESTART
             + "if ! ps | grep '[d]ropbear' >/dev/null 2>&1; then /usr/sbin/dropbear -R -p 22; fi; "
             "mkdir -p /cache/bin; ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard; "
-            "/data/codex/bin/codex_webui 8080 >> /cache/codex-init.log 2>&1 & "
-            "/data/codex/bin/codex_bthid_keyboard >> /cache/codex-init.log 2>&1 & "
+            "/data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 & "
+            "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & "
             # codex_androidtv: kill the running copy; its service loop starts the new one.
             "killall codex_androidtv 2>/dev/null || true; "
             "if [ -x /data/codex/androidtv_service.sh ]; then /data/codex/androidtv_service.sh >/dev/null 2>&1 & fi; "
@@ -3080,9 +3090,9 @@ class Installer:
             "if [ -x /data/codex/webos_service.sh ]; then /data/codex/webos_service.sh >/dev/null 2>&1 & fi; "
             "sleep 1; "
             f"/data/codex/bin/codex_hbus {remote_quote(self.hub_id)} harmony.automation?discover "
-            f"{discover_activity} >> /cache/codex-init.log 2>&1 || true; "
+            f"{discover_activity} >> /var/volatile/codex-init.log 2>&1 || true; "
             f"/data/codex/bin/codex_hbus {remote_quote(self.hub_id)} harmony.automation?discover "
-            f"{discover_mqtt} >> /cache/codex-init.log 2>&1 || true; "
+            f"{discover_mqtt} >> /var/volatile/codex-init.log 2>&1 || true; "
             "ps | grep '[c]odex_webui' || true; ps | grep '[c]odex_bthid_keyboard' || true; ps | grep '[d]ropbear' || true; "
             "ps | grep '[a]tv_service.sh' || true"
         )
@@ -3165,7 +3175,7 @@ class Installer:
             info(
                 "WARNING: the hub restarted but "
                 + (f"runs the two-screen hal with gates {gates or 'none'}" if active else "does not run the two-screen hal")
-                + "; see /cache/codex-init.log on the hub"
+                + "; see /var/volatile/codex-init.log on the hub"
             )
 
     def verify_multi_remote_after_reboot(self) -> None:
@@ -3177,7 +3187,7 @@ class Installer:
         if bound != want:
             info(
                 "WARNING: the hub restarted but still runs the " + ("stock" if want else "multi-remote")
-                + " hal; see /cache/codex-init.log on the hub"
+                + " hal; see /var/volatile/codex-init.log on the hub"
             )
 
     def plugins_changed(self) -> bool:
@@ -3465,6 +3475,9 @@ class Installer:
         step("Checking SSH")
         identity = self.run_remote("id; uname -a", timeout=30)
         print(identity.strip())
+        if self.run_remote("if [ -f /var/k6-data-unavailable ]; then echo recovery; fi",
+                           timeout=30).strip() == "recovery":
+            fail("The hub is in data recovery mode. Fix persistent storage before installing Melodious.")
         self.check_not_turned_off()
 
         step("Resolving hub id")

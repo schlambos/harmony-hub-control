@@ -1,0 +1,24 @@
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+dir /proc 0755 0 0
+dir /sys 0755 0 0
+dir /root 0755 0 0
+dir /data 0755 0 0
+dir /ram 0755 0 0
+dir /newroot 0755 0 0
+dir /bin 0755 0 0
+dir /lib 0755 0 0
+dir /sbin 0755 0 0
+dir /usr 0755 0 0
+dir /etc 0755 0 0
+dir /home 0755 0 0
+dir /home/root 0700 0 0
+dir /home/root/.ssh 0700 0 0
+dir /mnt 0755 0 0
+dir /mnt/mtd4 0700 0 0
+dir /mnt/k6-store 0700 0 0
+dir /tmp 1777 0 0
+dir /var 0755 0 0
+dir /var/run 0755 0 0
+file /init sprint1c-init 0755 0 0
+file /recovery.sh sprint1f-recovery.sh 0755 0 0

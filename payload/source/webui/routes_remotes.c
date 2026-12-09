@@ -11,10 +11,87 @@
 static int multi_remote_off_pending(void);
 static int multi_remote_active(void);
 
+/* Night mode for the hub light (#279). With the Linux 6.18 kernel's harmony_pimento driver,
+ * night_mode makes the light show only red errors, the pairing blink and factory mode (the
+ * driver header has the table of what the stock software writes); everything else, the green
+ * idle state and the IR-fire flash included, stays dark. led_find is its bypass: "Find my hub"
+ * shows a pattern for 10 s whatever night mode says, then the light returns to the state the
+ * stock software left it in. The stock 2.6.31 kernel has neither file; the apps learn that
+ * from GET /api/version (the "night-mode" feature is absent) and from "supported":false here. */
+#define LED_FIND_PATTERN "3\n" /* red slow blink: what the old pairing_start showed */
+
+int hub_night_mode_supported(void) {
+    return access(NIGHT_MODE_SYSFS, W_OK) == 0;
+}
+
+static int hub_find_supported(void) {
+    return access(LED_FIND_SYSFS, W_OK) == 0;
+}
+
+/* One value to a driver file; the driver refuses what it can't take, and a
+ * short or failed write shows up at fclose. */
+static int write_driver_file(const char *path, const char *value) {
+    FILE *f = fopen(path, "w");
+    int ok;
+    if (!f) return -1;
+    ok = fputs(value, f) >= 0;
+    return (fclose(f) == 0 && ok) ? 0 : -1;
+}
+
+static int night_mode_current(void) {
+    char v[8];
+    if (!hub_night_mode_supported() || read_text(NIGHT_MODE_SYSFS, v, sizeof(v)) <= 0) return 0;
+    return v[0] == '1';
+}
+
+/* GET /api/night-mode: { ok, supported, enabled, findSupported }. */
+void render_night_mode_json(int fd) {
+    FILE *f = send_json_start(fd, "200 OK");
+    if (!f) return;
+    fprintf(f, "{\"ok\":true,\"supported\":%s,\"enabled\":%s,\"findSupported\":%s}\n",
+        hub_night_mode_supported() ? "true" : "false",
+        night_mode_current() ? "true" : "false",
+        hub_find_supported() ? "true" : "false");
+    fclose(f);
+}
+
+/* POST /api/night-mode {"enabled": true|false}. The saved setting (one line, 1
+ * or 0; write_file_atomic adds the newline) is written only when it changes (the data partition is flash); /init re-applies it at
+ * boot. A hub without the driver's file refuses with 409. */
+void render_night_mode_set_json(int fd, const struct request *req) {
+    char old[8];
+    int want = req->body ? json_top_bool(req->body, "enabled", -1) : -1;
+    int saved_on, changed;
+    if (want < 0 || (req->body && !json_top_member(req->body, "enabled"))) {
+        send_multi_remote_error(fd, "400 Bad Request", "Send {\"enabled\": true|false}.", NULL, NULL);
+        return;
+    }
+    if (!hub_night_mode_supported()) {
+        send_multi_remote_error(fd, "409 Conflict", "Night mode needs the newer hub kernel.", "supported", "false");
+        return;
+    }
+    saved_on = read_text(NIGHT_MODE_CONF, old, sizeof(old)) > 0 && old[0] == '1';
+    changed = saved_on != want;
+    if (changed && write_file_atomic(NIGHT_MODE_CONF, want ? "1" : "0", 1) != 0) {
+        send_multi_remote_error(fd, "500 Internal Server Error", "The setting couldn't be saved.", NULL, NULL);
+        return;
+    }
+    if (write_driver_file(NIGHT_MODE_SYSFS, want ? "1\n" : "0\n") != 0) {
+        /* keep the saved setting equal to what the light does */
+        if (changed) write_file_atomic(NIGHT_MODE_CONF, saved_on ? "1" : "0", 1);
+        send_multi_remote_error(fd, "500 Internal Server Error", "The hub's light driver didn't take the change.", NULL, NULL);
+        return;
+    }
+    render_night_mode_json(fd);
+}
+
 /* Direct front-LED control.  The hub's hardware daemon drives the front LED
  * through sys.led {action:"<state>"}; the valid states are the exact names the
  * stock engine uses (confirmed against the hardware daemon).  We validate
- * against that set so only states the daemon accepts ever reach it. */
+ * against that set so only states the daemon accepts ever reach it.
+ * "find" is Melodious's own: "Find my hub". With the 6.18 driver it goes to
+ * led_find, which night mode does not filter and which gives the light back
+ * after 10 s; without it, it is pairing_start as before. */
 static int led_action_is_valid(const char *action) {
     static const char *const valid[] = {
         "config_success", "config_failure",
@@ -34,11 +111,25 @@ static int led_action_is_valid(const char *action) {
 }
 
 void render_led_json(int fd, const struct request *req) {
-    char action[64], params[128], reply[1024];
+    char action[64], asked[64], params[128], reply[1024];
     int rc, code;
     FILE *f;
     form_value(req->body, "action", action, sizeof(action));
-    if (!led_action_is_valid(action)) {
+    snprintf(asked, sizeof(asked), "%s", action);
+    if (strcmp(action, "find") == 0) {
+        if (hub_find_supported()) {
+            if (write_driver_file(LED_FIND_SYSFS, LED_FIND_PATTERN) != 0) {
+                send_multi_remote_error(fd, "500 Internal Server Error", "The hub's light driver didn't take the change.", NULL, NULL);
+                return;
+            }
+            f = send_json_start(fd, "200 OK");
+            if (!f) return;
+            fputs("{\"ok\":true,\"action\":\"find\",\"bypass\":true,\"code\":200}\n", f);
+            fclose(f);
+            return;
+        }
+        snprintf(action, sizeof(action), "pairing_start");
+    } else if (!led_action_is_valid(action)) {
         f = send_json_start(fd, "400 Bad Request");
         if (!f) return;
         fputs("{\"ok\":false,\"error\":\"invalid LED action\"}\n", f);
@@ -51,7 +142,8 @@ void render_led_json(int fd, const struct request *req) {
     f = send_json_start(fd, "200 OK");
     if (!f) return;
     fputs("{\"ok\":", f); fputs((rc == 0 && code == 200) ? "true" : "false", f);
-    fputs(",\"action\":", f); json_write_string(f, action);
+    fputs(",\"action\":", f); json_write_string(f, asked);
+    fputs(",\"bypass\":false", f);
     fprintf(f, ",\"code\":%d", code);
     fputs(",\"reply\":", f); json_write_string(f, reply[0] ? reply : "no response");
     fputs("}\n", f);

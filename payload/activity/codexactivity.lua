@@ -1626,6 +1626,12 @@ local ONE_SHOT_COMMANDS = {
 }
 
 local function isOneShotCommand(name)
+  if type(name) == "table" then
+    for _, param in ipairs(type(name.Parameters) == "table" and name.Parameters or {}) do
+      if type(param) == "table" and param.Key == "{pluginMode}" then return param.Value == "once" end
+    end
+    name = name.Name
+  end
   if type(name) ~= "string" or name == "" then return false end
   local key = string.lower(name):gsub("[^%w]", "")
   return ONE_SHOT_COMMANDS[key] == true
@@ -1756,7 +1762,21 @@ end
 -- aliases find, and every other command on screen in the device's order,
 -- one to a slot, so no two buttons share an IndexInMenu. Buttons that keep
 -- their key or command keep their ButtonId.
-local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChanges, resetKeys)
+--
+-- A row someone edited keeps its look when the screen is rebuilt from the
+-- device's commands (#310): its TextOnRemote, its FunctionId- when above 0
+-- (on the long-press action too) and its place. New commands go at the end
+-- with default rows, and rows whose command is gone are dropped. A row the
+-- user hid stays off the screen, recorded on the map itself in
+-- MelodiousDeviceHiddenRows so it survives a Home Assistant push. A screen
+-- nobody edited is built exactly as before.
+--
+-- rowEdits, when given, is the editor's own list of changes, each
+-- {commandName, text, functionId, hidden, index}: known fields only, text 1
+-- to 64 printable characters, functionId an integer from 0 to 300, hidden a
+-- boolean and index an integer from 0 to 255 that must be below the number of
+-- rows on the screen. Every commandName must be a row on this screen.
+local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChanges, resetKeys, rowEdits)
   local deviceId = normalizedId(entry.Device["Id-"])
   local commands, commandsByKey, commandsByName, seenNames = {}, {}, {}, {}
   for i, command in ipairs(type(entry.Commands) == "table" and entry.Commands or {}) do
@@ -1806,7 +1826,7 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
       return nil, "hardKeys." .. key .. " must clear the key or name a command on this device"
     end
   end
-  local oldIds = {}
+  local oldIds, oldLooks = {}, {}
   for i, button in ipairs(old and type(old.Buttons) == "table" and old.Buttons or {}) do
     if i % 64 == 0 then keepAlive() end
     local kind = type(button) == "table" and tostring(button.__type or "") or ""
@@ -1817,7 +1837,92 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
         oldIds["hard:" .. button.ButtonKey] = id
       elseif string.find(kind, "SoftRemoteButton", 1, true) and type(action) == "table" and
           type(action.CommandName) == "string" then
-        oldIds["soft:" .. string.lower(action.CommandName)] = oldIds["soft:" .. string.lower(action.CommandName)] or id
+        local softKey = "soft:" .. string.lower(action.CommandName)
+        oldIds[softKey] = oldIds[softKey] or id
+        -- The row as it is on the screen now: a name, an icon and a place
+        -- someone chose keep their own values through a rebuild.
+        if not oldLooks[softKey] then
+          local menu = type(button.MenuItem) == "table" and button.MenuItem or {}
+          oldLooks[softKey] = {
+            text = type(button.TextOnRemote) == "string" and button.TextOnRemote ~= "" and
+              button.TextOnRemote or nil,
+            functionId = tonumber(action["FunctionId-"]),
+            index = tonumber(menu.IndexInMenu)
+          }
+        end
+      end
+    end
+  end
+  -- Rows the user hid. They have no button, so their look lives on the map:
+  -- {hidden = true} plus whichever of text, functionId and index was set.
+  -- A command that is gone keeps its entry, like a hard-key choice does.
+  local hiddenRows, hiddenFlags = {}, {}
+  for name, value in pairs(old and type(old.MelodiousDeviceHiddenRows) == "table" and
+      old.MelodiousDeviceHiddenRows or {}) do
+    if type(name) == "string" and (value == true or type(value) == "table") then
+      local kept = type(value) == "table" and value or {}
+      hiddenRows[name] = {
+        hidden = true,
+        text = type(kept.text) == "string" and kept.text or nil,
+        functionId = type(kept.functionId) == "number" and kept.functionId or nil,
+        index = type(kept.index) == "number" and kept.index or nil
+      }
+      hiddenFlags[name] = true
+    end
+  end
+  local edits = {}
+  if rowEdits ~= nil then
+    if type(rowEdits) ~= "table" or rowEdits == json.null then
+      return nil, "rows must be an array"
+    end
+    for key in pairs(rowEdits) do
+      if type(key) ~= "number" or key < 1 or key ~= math.floor(key) then
+        return nil, "rows must be an array"
+      end
+    end
+    if next(rowEdits) == nil then
+      return nil, "rows must name at least one row"
+    end
+    for _, edit in ipairs(rowEdits) do
+      if type(edit) ~= "table" or edit == json.null then
+        return nil, "each row edit must be an object"
+      end
+      for field in pairs(edit) do
+        if field ~= "commandName" and field ~= "text" and field ~= "functionId" and
+            field ~= "hidden" and field ~= "index" then
+          return nil, "unexpected field in rows." .. tostring(field)
+        end
+      end
+      if type(edit.commandName) ~= "string" or edit.commandName == "" or #edit.commandName > 64 then
+        return nil, "each row edit needs the name of a command on this device"
+      end
+      local key = string.lower(edit.commandName)
+      if edits[key] then
+        return nil, "rows names " .. edit.commandName .. " twice"
+      end
+      if edit.text ~= nil and (type(edit.text) ~= "string" or edit.text == "" or #edit.text > 64 or
+          string.find(edit.text, "%c")) then
+        return nil, "rows." .. edit.commandName .. ".text must be 1 to 64 printable characters"
+      end
+      if edit.functionId ~= nil and (type(edit.functionId) ~= "number" or
+          edit.functionId ~= math.floor(edit.functionId) or edit.functionId < 0 or edit.functionId > 300) then
+        return nil, "rows." .. edit.commandName .. ".functionId must be an integer from 0 to 300"
+      end
+      if edit.hidden ~= nil and type(edit.hidden) ~= "boolean" then
+        return nil, "rows." .. edit.commandName .. ".hidden must be true or false"
+      end
+      if edit.index ~= nil and (type(edit.index) ~= "number" or edit.index ~= math.floor(edit.index) or
+          edit.index < 0 or edit.index > 255) then
+        return nil, "rows." .. edit.commandName .. ".index must be an integer from 0 to 255"
+      end
+      if edit.text == nil and edit.functionId == nil and edit.hidden == nil and edit.index == nil then
+        return nil, "the row edit for " .. edit.commandName .. " changes nothing"
+      end
+      edits[key] = edit
+      if edit.hidden == true then
+        hiddenFlags[key] = true
+      elseif edit.hidden == false then
+        hiddenFlags[key] = nil
       end
     end
   end
@@ -1845,7 +1950,7 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
       -- P11 Option B: one-shot commands get a self-long so the hub fires
       -- exactly once per press (proven S1/S6 on hard and soft rows).
       local longPress = json.null
-      if isOneShotCommand(command.Name) then
+      if isOneShotCommand(command) then
         longPress = commandAction(command, 2)
       end
       hard[#hard + 1] = {
@@ -1860,32 +1965,104 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
       }
     end
   end
-  local buttons = {}
+  local buttons, rows, rowLooks = {}, {}, {}
   for i, command in ipairs(commands) do
     if i % 64 == 0 then keepAlive() end
     -- A device whose commands all matched physical keys still needs a row
     -- on the screen. Keep one hard-key command as a touch target too.
     if not onKey[command] or
         ((ensureSoft or (#hard == 0 and next(overrides))) and i == #commands and #buttons == 0) then
-      local longPress = json.null
-      if isOneShotCommand(command.Name) then
-        longPress = commandAction(command, 2)
+      local lower = string.lower(command.Name)
+      rows[lower] = true
+      -- The row's look: what the screen has now, then what a hidden row
+      -- kept, then this request's edit.
+      local look = {}
+      local fromOld = oldLooks["soft:" .. lower]
+      if fromOld then
+        look.text, look.functionId, look.index = fromOld.text, fromOld.functionId, fromOld.index
       end
-      buttons[#buttons + 1] = {
-        FunctionGroupType = 0,
-        ButtonImageKey = json.null,
-        ["ImageId-"] = 0,
-        MenuItem = {IndexInMenu = #buttons, MenuName = "Device." .. deviceId},
-        ButtonId = buttonId("soft:" .. string.lower(command.Name)),
-        ButtonState = 1,
-        ButtonAction = commandAction(command, 0),
-        TextOnRemote = command.Name,
-        __type = "SoftRemoteButton",
-        ButtonImagePath = json.null,
-        ButtonDoublePressAction = json.null,
-        ButtonLongPressAction = longPress
-      }
+      local kept = hiddenRows[lower]
+      if type(kept) == "table" then
+        if kept.text ~= nil then look.text = kept.text end
+        if kept.functionId ~= nil then look.functionId = kept.functionId end
+        if kept.index ~= nil then look.index = kept.index end
+      end
+      local edit = edits[lower]
+      if edit then
+        if edit.text ~= nil then look.text = edit.text end
+        if edit.functionId ~= nil then look.functionId = edit.functionId end
+        if edit.index ~= nil then look.index = edit.index end
+      end
+      if hiddenFlags[lower] then
+        hiddenRows[lower] = {hidden = true, text = look.text, functionId = look.functionId, index = look.index}
+      else
+        hiddenRows[lower] = nil
+        rowLooks[lower] = look
+        local action = commandAction(command, 0)
+        local longPress = json.null
+        if isOneShotCommand(command) then
+          longPress = commandAction(command, 2)
+        end
+        if look.functionId and look.functionId > 0 then
+          action["FunctionId-"] = look.functionId
+          if type(longPress) == "table" then
+            longPress["FunctionId-"] = look.functionId
+          end
+        end
+        buttons[#buttons + 1] = {
+          FunctionGroupType = 0,
+          ButtonImageKey = json.null,
+          ["ImageId-"] = 0,
+          MenuItem = {IndexInMenu = #buttons, MenuName = "Device." .. deviceId},
+          ButtonId = buttonId("soft:" .. lower),
+          ButtonState = 1,
+          ButtonAction = action,
+          TextOnRemote = look.text or command.Name,
+          __type = "SoftRemoteButton",
+          ButtonImagePath = json.null,
+          ButtonDoublePressAction = json.null,
+          ButtonLongPressAction = longPress
+        }
+      end
     end
+  end
+  local takenIndexes = {}
+  for key, edit in pairs(edits) do
+    if not rows[key] then
+      return nil, "rows names " .. tostring(edit.commandName) .. ", which has no row on this device's screen"
+    end
+    if edit.index ~= nil and rowLooks[key] then
+      if edit.index >= #buttons then
+        return nil, "rows." .. tostring(edit.commandName) .. ".index is past the last row on the screen"
+      end
+      if takenIndexes[edit.index] then
+        return nil, "two rows are given index " .. tostring(edit.index)
+      end
+      takenIndexes[edit.index] = true
+    end
+  end
+  -- Rows already on the screen keep their order; new rows follow in the
+  -- device's order. Slots are renumbered so no two rows share one. A row this
+  -- request placed wins a slot another row already had.
+  local ranked = {}
+  for i, button in ipairs(buttons) do
+    local lower = string.lower(button.ButtonAction.CommandName)
+    local look = rowLooks[lower]
+    local placed = edits[lower] ~= nil and edits[lower].index ~= nil
+    ranked[i] = {button = button, rank = look and look.index or (100000 + i), placed = placed, at = i}
+  end
+  table.sort(ranked, function(a, b)
+    if a.rank ~= b.rank then
+      return a.rank < b.rank
+    end
+    if a.placed ~= b.placed then
+      return a.placed
+    end
+    return a.at < b.at
+  end)
+  for i, item in ipairs(ranked) do
+    buttons[i] = item.button
+    buttons[i].MenuItem.IndexInMenu = i - 1
   end
   for _, button in ipairs(hard) do
     buttons[#buttons + 1] = button
@@ -1904,6 +2081,7 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
     Buttons = buttons
   }
   if next(overrides) then map.MelodiousDeviceKeyOverrides = overrides end
+  if next(hiddenRows) then map.MelodiousDeviceHiddenRows = hiddenRows end
   for _, button in ipairs(buttons) do
     if not button.ButtonId then
       return nil, "no free button IDs are left"
@@ -2115,8 +2293,8 @@ local function gestureWarningsForActivity(mapList, activityId)
   return out
 end
 
--- Make, rebuild, edit keys or remove one device's Touch screen. Only MapList changes,
--- with a new etag, so the Touch pulls just that list.
+-- Make, rebuild, edit keys or rows or remove one device's Touch screen. Only
+-- MapList changes, with a new etag, so the Touch pulls just that list.
 local function commitDeviceScreen(request)
   if not blockerActive() then
     return {
@@ -2156,18 +2334,25 @@ local function commitDeviceScreen(request)
       error = "device " .. deviceId .. " keeps the Touch screen Logitech made for it"
     }
   end
-  local keyChanges, resetKeys = request.hardKeys, request.resetKeys
+  local keyChanges, resetKeys, rowEdits = request.hardKeys, request.resetKeys, request.rows
   if keyChanges ~= nil and (type(keyChanges) ~= "table" or keyChanges == json.null) then
     return {ok = false, localOnly = true, error = "hardKeys must be an object"}
   end
   if resetKeys ~= nil and type(resetKeys) ~= "boolean" then
     return {ok = false, localOnly = true, error = "resetKeys must be a boolean"}
   end
-  if (keyChanges or resetKeys) and (request.remove == true or (keyChanges and resetKeys)) then
+  if rowEdits ~= nil and (type(rowEdits) ~= "table" or rowEdits == json.null) then
+    return {ok = false, localOnly = true, error = "rows must be an array"}
+  end
+  if (keyChanges or resetKeys or rowEdits) and
+      (request.remove == true or (keyChanges and resetKeys) or (rowEdits and resetKeys)) then
     return {ok = false, localOnly = true, error = "edit, reset and remove are separate operations"}
   end
   if (keyChanges or resetKeys) and not old then
     return {ok = false, localOnly = true, error = "make a remote screen for this device before editing its keys"}
+  end
+  if rowEdits and not old then
+    return {ok = false, localOnly = true, error = "make a remote screen for this device before editing its rows"}
   end
   local map
   if request.remove ~= true then
@@ -2205,7 +2390,7 @@ local function commitDeviceScreen(request)
     map, mapError = touchScreenMap(entry, old, template, identityAllocator(
       snapshots.ActivityList.resource, oldMaps.resource,
       snapshots.FunctionList.resource, snapshots.DeviceList.resource
-    ), old and old.MelodiousAutoDeviceMap == true, keyChanges, resetKeys)
+    ), old and old.MelodiousAutoDeviceMap == true, keyChanges, resetKeys, rowEdits)
     if not map then
       return {ok = false, localOnly = true, error = mapError}
     end
@@ -2227,6 +2412,7 @@ local function commitDeviceScreen(request)
     onScreen = summary.onScreen
   }
   if keyChanges or resetKeys then result.keysEdited = true end
+  if rowEdits then result.rowsEdited = true end
   if request.dryRun == true or not result.changed then
     result.dryRun = request.dryRun == true
     return result
@@ -3686,6 +3872,63 @@ local function haList(value)
   return value
 end
 
+-- Plugin-family descriptors stay on a module table to avoid adding chunk
+-- locals to the stock Lua 5.1 writer. The web broker never supplies a URL.
+HA_FAMILY.plugins = {}
+function HA_FAMILY.plugins.id(value, namespaced)
+  if type(value) ~= "string" or #value > 48 then return false end
+  if not namespaced then return value:match("^[a-z0-9][a-z0-9_-]*$") ~= nil end
+  return value:match("^[a-z0-9][a-z0-9_.-]*$") ~= nil and
+    value:find("%.[a-z0-9]") ~= nil and value:find("%.[^a-z0-9]") == nil and
+    value:sub(-1) ~= "."
+end
+
+function HA_FAMILY.plugins.family(set)
+  local id = type(set) == "table" and set.pluginId
+  if not HA_FAMILY.plugins.id(id, true) then return nil end
+  return {
+    plugin = true,
+    tag = "melodious-plugin-" .. id .. ":",
+    protocolName = "Melodious Plugin " .. id,
+    defaultManufacturer = "Melodious Plugin", defaultModel = "LAN device",
+    deviceType = 44, typeName = "Home Appliance", icon = 44,
+    idPattern = "^[a-z0-9][a-z0-9_-]*$", idHint = "a plugin device ID",
+    webhook = "http://127.0.0.1:8097/cmd",
+    protocolBody = '{"plugin":"' .. id .. '","device":"{d}","command":"{c}","revision":"{pluginRevision}"}'
+  }
+end
+
+function HA_FAMILY.plugins.token(entry, key)
+  local device = type(entry) == "table" and entry.Device
+  local tokens = type(device) == "table" and type(device.Tokens) == "table" and device.Tokens.Parameters
+  for _, param in ipairs(type(tokens) == "table" and tokens or {}) do
+    if type(param) == "table" and param.Key == key then return param.Value end
+  end
+end
+
+function HA_FAMILY.plugins.keepCommandLabels(spec, old)
+  local byId, byName, renamed = {}, {}, {}
+  for _, command in ipairs(type(old.Commands) == "table" and old.Commands or {}) do
+    for _, param in ipairs(type(command.Parameters) == "table" and command.Parameters or {}) do
+      if param.Key == "{c}" and type(command.Name) == "string" then
+        byId[param.Value] = command.Name
+        byName[string.lower(command.Name)] = param.Value
+      end
+    end
+  end
+  for _, command in ipairs(spec.commands) do
+    local originalName = byId[command.value] or command.name
+    if byName[string.lower(originalName)] and byName[string.lower(originalName)] ~= command.value then
+      return false
+    end
+    renamed[command.name] = originalName
+    command.name = originalName
+  end
+  for _, input in ipairs(spec.inputs) do input.command = renamed[input.command] end
+  for _, key in ipairs({"on", "off", "toggle"}) do spec.power[key] = renamed[spec.power[key]] end
+  return true
+end
+
 -- Check one device of the set; command references resolve to the spelling
 -- the device itself uses. v1 devices carry {entity}; v2 devices carry
 -- {key, entities = {{alias, entity}}} and command values <alias>:<action>.
@@ -3983,7 +4226,17 @@ local function haDeviceSpecFrom(raw, index, family)
   if not commands or #commands == 0 or #commands > HA_MAX_COMMANDS then
     return nil, label .. ": commands must list 1 to " .. HA_MAX_COMMANDS .. " commands"
   end
-  local byName = {}
+  if family.plugin and (not HA_FAMILY.plugins.id(spec.entity) or #commands > 64) then
+    return nil, label .. ": invalid plugin device ID or command count"
+  end
+  if family.plugin then
+    if not HA_FAMILY.plugins.id(raw.revision) or not HA_FAMILY.plugins.id(raw.typeId) or
+        (raw.expectedRevision ~= nil and not HA_FAMILY.plugins.id(raw.expectedRevision)) then
+      return nil, label .. ": invalid plugin settings revision or device type"
+    end
+    spec.revision, spec.expectedRevision, spec.typeId = raw.revision, raw.expectedRevision, raw.typeId
+  end
+  local byName, byId = {}, {}
   for i, command in ipairs(commands) do
     local name = type(command) == "table" and command.name
     if type(name) ~= "string" or #name > 48 or not string.match(name, "^[%w][%w _%.%+%-]*$") then
@@ -3998,7 +4251,16 @@ local function haDeviceSpecFrom(raw, index, family)
       return nil, label .. ": command " .. name ..
         " needs a value without quotes, backslashes, % or braces"
     end
-    if isV2 then
+    if family.plugin then
+      if not HA_FAMILY.plugins.id(value) or byId[value] then
+        return nil, label .. ": command IDs must be unique plugin tokens"
+      end
+      if command.mode ~= "once" and command.mode ~= "repeatStep" and
+          not (command.mode == "phased" and command.fireFallback == true) then
+        return nil, label .. ": the command must support fire on a remote"
+      end
+      byId[value] = true
+    elseif isV2 then
       local alias = string.match(value, "^([^:]+):(.+)$")
       if not alias or not spec.aliasToEntity[alias] then
         return nil, label .. ": command " .. name ..
@@ -4010,13 +4272,21 @@ local function haDeviceSpecFrom(raw, index, family)
       end
     end
     byName[string.lower(name)] = name
-    spec.commands[i] = {name = name, value = value}
+    spec.commands[i] = {name = name, value = value, mode = family.plugin and command.mode or nil}
   end
   local function commandNamed(name)
     return type(name) == "string" and byName[string.lower(name)] or nil
   end
   local power = raw.power
-  if power == nil or power == json.null then
+  if family.plugin and type(power) == "table" and power.mode == "wakeOnly" then
+    spec.power = {type = 1, on = commandNamed(power.on)}
+    if not spec.power.on then return nil, label .. ": wakeOnly must name an on command" end
+  elseif family.plugin and (type(power) ~= "table" or
+      (power.mode ~= "none" and power.mode ~= "toggle" and power.mode ~= "discrete") or
+      (power.mode == "toggle" and not commandNamed(power.toggle)) or
+      (power.mode == "discrete" and (power.toggle ~= nil or not commandNamed(power.on) or not commandNamed(power.off)))) then
+    return nil, label .. ": invalid plugin power mode"
+  elseif power == nil or power == json.null or (family.plugin and power.mode == "none") then
     spec.power = {type = 0}
   elseif type(power) ~= "table" then
     return nil, label .. ": power must be an object"
@@ -4032,7 +4302,7 @@ local function haDeviceSpecFrom(raw, index, family)
     end
   end
   local inputs = haList(raw.inputs)
-  if not inputs or #inputs > MAX_INPUTS then
+  if not inputs or #inputs > MAX_INPUTS or (family.plugin and #inputs > 16) then
     return nil, label .. ": inputs must list at most " .. MAX_INPUTS .. " inputs"
   end
   local seen = {}
@@ -4064,6 +4334,9 @@ local function haSetFrom(set, family)
     return nil, "devices must be a list of at most " .. HA_MAX_DEVICES .. " devices"
   end
   local out = {devices = {}, webhook = family.webhook or haWebhook(set.webhook)}
+  if family.plugin and #devices ~= 1 then
+    return nil, "a plugin settings change must describe one device"
+  end
   if #devices > 0 and not out.webhook then
     return nil, "webhook must be a plain http:// URL the hub can reach"
   end
@@ -4334,7 +4607,13 @@ local function haDeviceEntry(spec, old, deviceId, protocolId, nextId, now, famil
   device.Manufacturer = spec.manufacturer
   device.ParentDeviceManufacturer = spec.manufacturer
   device.Transport = 64
-  if family.switch2 then
+  if family.plugin then
+    device.Tokens = {Parameters = {
+      {Key = "{d}", Value = spec.entity},
+      {Key = "{pluginRevision}", Value = spec.revision},
+      {Key = "{pluginType}", Value = spec.typeId}
+    }}
+  elseif family.switch2 then
     device.Tokens = {
       Parameters = {
         {Key = "{d}", Value = spec.key or spec.entity},
@@ -4380,6 +4659,9 @@ local function haDeviceEntry(spec, old, deviceId, protocolId, nextId, now, famil
       CommandTypeId = "",
       IsLearned = false
     }
+    if family.plugin then
+      entry.Commands[i].Parameters[2] = {Key = "{pluginMode}", Value = command.mode}
+    end
   end
   if type(entry.DeviceFeatures) ~= "table" then
     entry.DeviceFeatures = {}
@@ -4495,6 +4777,9 @@ local function commitHaDevices(request, family)
     local device = type(entry) == "table" and entry.Device or {}
     local entity = isHaDevice(entry, family) and haEntityOf(entry) or nil
     if entity then
+      if family.plugin and entity ~= set.devices[1].entity and type(device.Name) == "string" then
+        otherNames[string.lower(device.Name)] = true
+      end
       if not ownedByEntity[entity] then
         ownedOrder[#ownedOrder + 1] = entity
       end
@@ -4555,6 +4840,10 @@ local function commitHaDevices(request, family)
     -- Exact key match first; otherwise the first old device whose {d}
     -- equals an entity of the spec (v1 migration, in spec order).
     local old = owned[key]
+    if family.plugin and (HA_FAMILY.plugins.token(old, "{pluginRevision}") ~= spec.expectedRevision or
+        (old and HA_FAMILY.plugins.token(old, "{pluginType}") ~= spec.typeId)) then
+      return {ok = false, localOnly = true, error = "plugin settings changed; reload and try again"}
+    end
     local migratedFrom
     if old and spec.key and haIsV1Entry(old, spec) then
       migratedFrom = haEntityOf(old)
@@ -4584,6 +4873,8 @@ local function commitHaDevices(request, family)
       androidTvResolveInputs(spec, family, old)
     elseif family.webos then
       webosResolveInputsAndApps(spec, family, old)
+    elseif old and family.plugin and not HA_FAMILY.plugins.keepCommandLabels(spec, old) then
+      return {ok = false, localOnly = true, error = "an existing command label belongs to another plugin command"}
     end
     local deviceId
     if old then
@@ -4769,6 +5060,9 @@ local function commitHaDevices(request, family)
   for _, entity in ipairs(ownedOrder) do
     local entry = ownedByEntity[entity]
     if entry and entry ~= true and not wanted[entity] then
+      if family.plugin then
+        kept[#kept + 1] = entry
+      else
       local deviceId = normalizedId(entry.Device["Id-"])
       local ref = refs[deviceId]
       if ref then
@@ -4796,6 +5090,7 @@ local function commitHaDevices(request, family)
       else
         result.removed[#result.removed + 1] = tostring(entry.Device.Name)
         gone[#gone + 1] = deviceId
+      end
       end
     end
   end
@@ -4972,7 +5267,8 @@ local remoteMapRepair = {
     "MapList.json",
     "AutomationConfig.json"
   },
-  INIT_LOG = "/cache/codex-init.log",
+  INIT_LOG = "/var/volatile/codex-init.log",
+  INIT_LOG_MAX_BYTES = 32768,
   MAX_BOOT_RETRIES = 30,
   RETRY_COOLDOWN_TICKS = 4, -- ~2 s at 500 ms per worker pass
   bootChecked = false,
@@ -4995,6 +5291,27 @@ function remoteMapRepair.isCommandAction(action)
     type(action.__type) == "string" and
     string.find(action.__type, "ButtonCommandAction", 1, true) ~= nil and
     type(action.CommandName) == "string" and action.CommandName ~= ""
+end
+
+function remoteMapRepair.isSequenceAction(action)
+  return type(action) == "table" and action ~= json.null and
+    type(action.__type) == "string" and
+    string.find(action.__type, "ButtonSequenceAction", 1, true) ~= nil and
+    action.SequenceId ~= nil and action.SequenceId ~= json.null
+end
+
+-- The sequence `action` runs, in `map`'s own Sequences, or nil. The engine
+-- resolves a ButtonSequenceAction in the button's own map only (#369).
+function remoteMapRepair.sequenceFor(map, action)
+  if not remoteMapRepair.isSequenceAction(action) or type(map) ~= "table" or type(map.Sequences) ~= "table" then
+    return nil
+  end
+  for _, sequence in ipairs(map.Sequences) do
+    if type(sequence) == "table" and tostring(sequence.SequenceId) == tostring(action.SequenceId) then
+      return sequence
+    end
+  end
+  return nil
 end
 
 function remoteMapRepair.keyOn(targetRemote, sourceRemote, buttonKey)
@@ -5095,11 +5412,28 @@ function remoteMapRepair.actionDeviceValid(action, deviceIds)
   return devId ~= nil and deviceIds[devId] == true
 end
 
+-- Mirrors command buttons, and sequence buttons (#369) with the sequences
+-- they run. Returns buttons, sequences, err.
 function remoteMapRepair.mirrorHardButtons(sourceMap, targetRemote, sourceRemote, alloc, budget, deviceIds)
   local buttons = {}
+  local sequences = {}
+  local seenSequences = {}
   local seen = {}
   local sourceButtons = type(sourceMap) == "table" and
     type(sourceMap.Buttons) == "table" and sourceMap.Buttons or {}
+  local function keepAction(action)
+    if remoteMapRepair.isCommandAction(action) then
+      return remoteMapRepair.actionDeviceValid(action, deviceIds)
+    end
+    return remoteMapRepair.sequenceFor(sourceMap, action) ~= nil
+  end
+  local function carrySequence(action)
+    local sequence = remoteMapRepair.sequenceFor(sourceMap, action)
+    if sequence and not seenSequences[tostring(sequence.SequenceId)] then
+      seenSequences[tostring(sequence.SequenceId)] = true
+      sequences[#sequences + 1] = copyValue(sequence, budget)
+    end
+  end
   for _, button in ipairs(sourceButtons) do
     budget.n = budget.n + 1
     if budget.n >= 64 then
@@ -5107,23 +5441,23 @@ function remoteMapRepair.mirrorHardButtons(sourceMap, targetRemote, sourceRemote
       keepAlive()
     end
     if type(button) == "table" and button.__type == "HardRemoteButton" and
-        remoteMapRepair.isCommandAction(button.ButtonAction) and
-        remoteMapRepair.actionDeviceValid(button.ButtonAction, deviceIds) then
+        keepAction(button.ButtonAction) then
       local key = remoteMapRepair.keyOn(targetRemote, sourceRemote, button.ButtonKey)
       if key ~= "" and not seen[key] then
         seen[key] = true
         local id = alloc.buttonId()
         if not id then
-          return nil, "no free button IDs are left"
+          return nil, nil, "no free button IDs are left"
         end
         local fgType = (
           targetRemote ~= remoteMapRepair.TOUCH_EQUAD and
           string.match(key, "^Number%d$") ~= nil
         ) and 2 or 0
-        local keepLong = remoteMapRepair.isCommandAction(button.ButtonLongPressAction) and
-          remoteMapRepair.actionDeviceValid(button.ButtonLongPressAction, deviceIds)
-        local keepDouble = remoteMapRepair.isCommandAction(button.ButtonDoublePressAction) and
-          remoteMapRepair.actionDeviceValid(button.ButtonDoublePressAction, deviceIds)
+        local keepLong = keepAction(button.ButtonLongPressAction)
+        local keepDouble = keepAction(button.ButtonDoublePressAction)
+        carrySequence(button.ButtonAction)
+        if keepLong then carrySequence(button.ButtonLongPressAction) end
+        if keepDouble then carrySequence(button.ButtonDoublePressAction) end
         buttons[#buttons + 1] = {
           ButtonId = id,
           __type = "HardRemoteButton",
@@ -5139,7 +5473,7 @@ function remoteMapRepair.mirrorHardButtons(sourceMap, targetRemote, sourceRemote
       end
     end
   end
-  return buttons
+  return buttons, sequences
 end
 
 function remoteMapRepair.borrowedKeys(mapsById, targetRemote, activityId, alloc, budget, deviceIds)
@@ -5148,19 +5482,19 @@ function remoteMapRepair.borrowedKeys(mapsById, targetRemote, activityId, alloc,
     if other ~= targetRemote then
       local source = mapsById[other .. "Activity" .. activityId]
       if source then
-        local buttons, err = remoteMapRepair.mirrorHardButtons(
+        local buttons, sequences, err = remoteMapRepair.mirrorHardButtons(
           source, targetRemote, other, alloc, budget, deviceIds
         )
         if not buttons then
-          return nil, err
+          return nil, nil, err
         end
         if #buttons > 0 then
-          return buttons
+          return buttons, sequences
         end
       end
     end
   end
-  return {}
+  return {}, {}
 end
 
 function remoteMapRepair.normalizeRemotes(rawRemotes)
@@ -5315,8 +5649,8 @@ function remoteMapRepair.buildRepairedMapList(
     else
       local mapId = alloc.mapId()
       if not mapId then return nil, nil, nil, nil, "no free map IDs are left" end
-      local buttons
-      buttons, err = remoteMapRepair.borrowedKeys(
+      local buttons, borrowedSequences
+      buttons, borrowedSequences, err = remoteMapRepair.borrowedKeys(
         mapsById, item.remote, item.activityId, alloc, budget, deviceIds
       )
       if buttons then
@@ -5331,7 +5665,7 @@ function remoteMapRepair.buildRepairedMapList(
           ["RemoteId-"] = surf["RemoteId-"],
           ButtonMapIdentifier = item.identifier,
           DateModified = modified,
-          Sequences = {},
+          Sequences = borrowedSequences or {},
           ["SurfaceId-"] = surf["SurfaceId-"]
         }
       end
@@ -5519,7 +5853,17 @@ function remoteMapRepair.backupResources(mapText)
 end
 
 function remoteMapRepair.appendInitLog(message)
-  local f = io.open(remoteMapRepair.INIT_LOG, "a")
+  -- RAM, capped, one rotation: on 6.18 every /cache write lands on mtd4, and
+  -- an uncapped log there eventually fills the partition the hub boots from.
+  local path = remoteMapRepair.INIT_LOG
+  if lfs and lfs.attributes then
+    local size = lfs.attributes(path, "size")
+    if size and size > remoteMapRepair.INIT_LOG_MAX_BYTES then
+      os.remove(path .. ".1")
+      os.rename(path, path .. ".1")
+    end
+  end
+  local f = io.open(path, "a")
   if not f then
     return
   end
@@ -5820,6 +6164,10 @@ local function processRequest(raw)
     response = commitHaDevices(request, SWITCH2_FAMILY)
   elseif request.op == "CommitWebOsDevices" then
     response = commitHaDevices(request, WEBOS_FAMILY)
+  elseif request.op == "CommitPluginDevices" then
+    local family = HA_FAMILY.plugins.family(request.set)
+    response = family and commitHaDevices(request, family) or
+      {ok = false, localOnly = true, error = "invalid plugin ID"}
   elseif request.op == "CommitBtDevices" then
     response = commitHaDevices(request, BT_FAMILY)
   elseif request.op == "CommitDeviceScreen" then

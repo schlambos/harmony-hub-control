@@ -8,6 +8,7 @@
 #include "json.h"
 #include "proc.h"
 #include "routes_ir.h"
+#include "routes_remotes.h"
 #include "wifi_mode.h"
 
 /* Binaries GET /api/update-status reports. The hub does not install updates
@@ -923,8 +924,6 @@ void handle_system(int fd, const struct request *req) {
  * read-only and bounded.  BusyBox has no tail and run_cmd() keeps only the
  * head of long output, so each log is cut to its newest lines with awk;
  * otherwise the append-only init log would show only its oldest boots. */
-#define SYSTEM_LOG_TAIL \
-    "awk '{l[NR%25]=$0} END {for (i = NR - 24; i <= NR; i++) if (i > 0) print l[i%25]}'"
 
 static void load_uptime_label(char *out, size_t outlen) {
     char uptime[128];
@@ -961,11 +960,13 @@ void render_system_status_json(int fd) {
     enum {
         SYSTEM_MEMORY_BYTES = 4096,
         SYSTEM_DETAIL_BYTES = 6144,
-        SYSTEM_LOG_BYTES = 12288
+        SYSTEM_LOG_BYTES = 12288,
+        SYSTEM_BREADCRUMB_BYTES = 8192
     };
     char firmware[128], uptime[80], mem_total[80], uname_text[512];
     char memory[SYSTEM_MEMORY_BYTES], mounts[SYSTEM_DETAIL_BYTES];
     char processes[SYSTEM_DETAIL_BYTES], logs[SYSTEM_LOG_BYTES];
+    char last_boot[SYSTEM_BREADCRUMB_BYTES];
     struct webui_auth_config auth;
     FILE *f;
 
@@ -976,18 +977,16 @@ void render_system_status_json(int fd) {
     run_cmd("cat /proc/meminfo", memory, sizeof(memory));
     run_cmd("mount", mounts, sizeof(mounts));
     run_cmd("ps", processes, sizeof(processes));
-    run_cmd("echo '--- startup log (newest lines) ---'; "
-        SYSTEM_LOG_TAIL " /cache/codex-init.log 2>/dev/null; echo; "
-        "if [ -f /cache/codex-recovery.log ]; then echo '--- recovery log (newest lines) ---'; "
-        SYSTEM_LOG_TAIL " /cache/codex-recovery.log; echo; fi; "
-        "echo '--- local service syslog (newest lines) ---'; "
-        SYSTEM_SYSLOG_FILTER " | " SYSTEM_LOG_TAIL,
-        logs, sizeof(logs));
+    run_cmd(SYSTEM_RAM_LOG_SECTIONS, logs, sizeof(logs));
+    /* The one Melodious file on flash: boots and error-level lines from
+       before this boot. Read-only here; codex_breadcrumb.sh appends to it. */
+    run_cmd(SYSTEM_BREADCRUMB_SECTION, last_boot, sizeof(last_boot));
     chomp(uname_text);
     chomp(memory);
     chomp(mounts);
     chomp(processes);
     chomp(logs);
+    chomp(last_boot);
     if (!logs[0]) snprintf(logs, sizeof(logs), "no matching logs");
     mem_total_value(memory, mem_total, sizeof(mem_total));
     load_webui_auth(&auth);
@@ -1003,6 +1002,7 @@ void render_system_status_json(int fd) {
     fputs(",\"mounts\":", f); json_write_string(f, mounts);
     fputs(",\"processes\":", f); json_write_string(f, processes);
     fputs(",\"logs\":", f); json_write_string(f, logs);
+    fputs(",\"lastBoot\":", f); json_write_string(f, last_boot);
     fputs(",\"authMode\":", f);
     json_write_string(f, auth.enabled ? "sign-in required" : "open on local network");
     fputs("}\n", f);
@@ -1071,6 +1071,12 @@ void render_version_json(int fd) {
     for (i = 0; i < sizeof(features) / sizeof(features[0]); i++) {
         if (i) fputc(',', f);
         json_write_string(f, features[i]);
+    }
+    /* Only with the Linux 6.18 kernel's light driver (hub_night_mode_supported);
+       on the stock kernel the apps show the setting disabled. */
+    if (hub_night_mode_supported()) {
+        fputc(',', f);
+        json_write_string(f, "night-mode");
     }
     {
         int sae = wifi_sae_supported();

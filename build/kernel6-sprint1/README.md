@@ -1,0 +1,478 @@
+# Linux 6.18 for Hub 2 with stock userland
+
+## Sprint 2: review fixes, USB host/Ethernet/storage, 5 GHz and BLE dongles (k6s2)
+
+One image (`harmony-hub-k6s2.uImage`, TAG `k6s2`) with:
+
+- **A1 memory:** the DTS no longer hard-codes `mem=64M`;
+  `CONFIG_MIPS_CMDLINE_DTB_EXTEND` appends U-Boot's command line, so its `mem=`
+  sizes RAM on 32 MB and 64 MB hubs alike. `stage-module-set.sh` refuses to stage
+  6.18 on a 32 MB hub until its RAM fit is measured.
+- **A2 USB port:** normal boot starts as gadget and loads gadgetfs, so stock
+  `usbhid` owns the port as `046d:c129` and the Setup Wizard's USB steps work.
+  The serial gadget (`g_serial`) stays in the verified core set but `/init`
+  skips it on a normal boot; recovery loads it and its getty asks for a login
+  (no passwordless root shell). Host mode is owned by
+  `payload/scripts/usb_port_service.sh` (see below).
+- **A3 `/dev/rffw`:** `harmony_cc2544` also registers the stock firmware node.
+  It implements the TI debug-port protocol from the stock module (chip-id
+  gated; page erase/program with verify; `erase` = chip erase; read dumps
+  flash 0x0000-0x6fff), transcribed from `re/ghidra/c/cc2544_ko.c`.
+- **A4 staging on stock:** `stage-module-set.sh` works on a stock 2.6.31 hub:
+  no `/proc/self/ns/mnt` there, so `k6-stage` proves its private namespace
+  with `K6_STAGE_NS=1`, and an already-mounted stock `/cache` no longer
+  aborts staging.
+- **A5 factory reset:** with U-Boot's `factoryreset` flag now reaching `/init`
+  (Pair held at power-on), it erases `mtd4` and `mtd5` the stock way and stops
+  in recovery so the module store can be staged again.
+- **A6 `/cache` in RAM:** `/init` mounts a tmpfs at `/cache` in the running
+  system, so crash logs and OTA staging never write `mtd4`. USB storage, when
+  present, is an additional sink offered by the storage service.
+- **A8.1 pstore:** `CONFIG_PSTORE_RAM` with console capture on the DTS ramoops
+  reservation; `/init` mounts it at `/sys/fs/pstore`.
+- **A8.4 idle CPU:** `CONFIG_NO_HZ_IDLE` (Hub 2 measured 285 timer IRQ/s and
+  133 RCU softirq/s at idle on k6s1e).
+- **A8.5 jitterentropy:** dropped from the module set (built only because
+  `CRYPTO_DRBG` selects it; it fails to load here and nothing needs it).
+
+**Dongle set.** USB Ethernet (`r8152`, `asix`, `ax88179_178a`, `cdc_ether`,
+`cdc_ncm`), USB storage (`sd_mod`, `usb_storage`, VFAT + ext4), the MT7610U/
+MT7612U 5 GHz driver (`mt76x0u`/`mt76x2u`) and `btusb` (Realtek only) are a
+second, optional set: `out/k6s2-dongle-modules.tar`, staged on `mtd5` under
+`/kernel6/dongle/<id>` with `tools/stage-dongle-set.sh`. It carries the
+owner-approved firmware (`mediatek/mt7610u.bin`, `regulatory.db`,
+`rtl_bt/rtl8761bu_fw.bin`, `rtl_bt/rtl8761bu_config.bin`; pinned commits and
+SHA-256 in `build.sh`). The hub boots, associates and reaches recovery with
+the dongle set missing, late, removed or corrupt; core networking never
+depends on it. Modules shared with the core set (mac80211, usbcore) stay in
+the core set.
+
+**Port service** (`payload/scripts/usb_port_service.sh`, 6.18 only):
+`ensure-host` applies the port policy (gadget by default; host only in
+`host` mode, or in `auto` when a host feature is enabled and no PC configured
+the gadget in 15 s; powered OTG Y-adapter, everything connected before
+power-on). `eth` loads the Ethernet drivers and runs DHCP, preferring the
+wired route while Wi-Fi stays associated as the safety net (on 6.18
+`usb_eth_service.sh start` delegates here). `storage` mounts the first USB
+partition at `/mnt/usb-storage` (`noexec,nosuid,nodev`, never auto-executed).
+`wifi` promotes the dongle to `ath0` and renames the built-in radio `ath9`
+(fallback/recovery AP; `recovery_ap.sh` prefers `ath9` when present).
+`ble` loads `btusb` only after `hci0` exists, so the dongle comes up as
+`hci1` and is kept down for the future NimBLE daemon; `hal`'s `hci0` is
+untouched. The NimBLE `codex_ble` daemon is a later sprint.
+
+**GPL (H).** A release carrying this image must ship, for the exact build:
+the Linux 6.18.65 tarball and notices, patches 0001-0008, `drivers/`
+sources, the DTS, `initramfs/` sources, the final `.config` plus
+`sprint1b/sprint1b-size/sprint1c/sprint1e/sprint2` fragments,
+`ksyms-extmod.txt`, `build.sh`/`docker.sh`/`Dockerfile`, `validate.py`,
+the staging tools and this README; the pinned wpa_supplicant/musl/libnl-tiny
+sources for the supplicant; and the firmware licences
+(`LICENSES/LICENCE.mediatek`, `LICENSES/LICENCE.rtlwifi_firmware.txt` from
+linux-firmware at the pinned commit, ISC for wireless-regdb) next to the
+dongle set. See "Licence and credit" below.
+
+## Sprint 1g: versioned modules on `mtd5`
+
+`build.sh hub` produces `out/k6s1e-modules.tar` alongside the uImage. The
+archive becomes `/kernel6/sets/<id>` on the cache filesystem: all 61
+modules, the nl80211 supplicant, `load.list`, and `SHA256SUMS` in load order.
+The ID is the SHA-256 of that manifest and is embedded in `/init`. The
+kernel release string is unchanged; it does not identify an ABI on its own.
+
+`/init` mounts `mtd5` read-only at its private `/mnt/k6-store`, checks the
+manifest and every file before loading any cache module, copies the supplicant
+to RAM, then unmounts it before stock init. Logitech's `/cache` is a different
+path. Staging uses an exclusive lock and a short-lived, private mount
+namespace. It reuses unchanged files by hard link and publishes the manifest
+after verifying and syncing the files. A cut or a full cache leaves the new
+set unpublished and the old set bootable. A retry verifies an already
+published set, or rebuilds only the requested set if incomplete or damaged.
+
+If the cache is missing, damaged or contains a different set, `/init`
+loads the image's embedded ath9k/crypto modules and WPA2-PSK supplicant
+and goes to the recovery root. With readable `mtd4` and the existing
+credentials, it associates as `ath0`, gets a DHCP lease, and starts
+key-only Dropbear. `/var/k6-module-store-unavailable` names the expected
+set. Stock services and installs are disabled in this mode; `mtd4` is
+available at `/mnt/mtd4`. If its Wi-Fi configuration or SSH keys cannot be
+read, use serial recovery. No modules from another build are loaded.
+
+### WPA3/PMF supplicant (wolfSSL backend)
+
+The module-store supplicant (`normal` and `ap` variants in `build.sh`) is
+built with `CONFIG_TLS=wolfssl`, `CONFIG_SAE=y` and `CONFIG_AP=y` against
+pinned wolfSSL 5.9.4 (GPLv3; see `third_party/wolfssl-5.9.4/` in the hub
+repo for the corresponding-source entry). Stripped it is 1,253,548 bytes,
+about 264 KB larger than the previous internal-TLS WPA2-only build;
+staging the set that carries it costs correspondingly more mtd5 space, so
+preflight the free space before staging. The embedded rescue supplicant
+stays internal-TLS and WPA2-only on purpose: when the store cannot be
+used, recovery still has a known-good WPA2 stack **that cannot read an
+SAE profile**. A hub saved with WPA3-only therefore relies on the
+button-started recovery hotspot (the Melodious recovery AP above) when
+its network fails; the web/portal Wi-Fi pages say so when WPA3-only is
+picked. Transition-mode profiles keep a PSK too, but the rescue parser
+rejects a file that mentions `sae_password`/`key_mgmt=... SAE` at all, so
+do not rely on transition for rescue either.
+
+`/init` feature-detects nothing by itself; instead, once the verified
+store supplicant is bound over `/usr/sbin/wpa_supplicant`, it writes
+`/ram/codex-wpa3-capable` on the `/ram` tmpfs (bind-mounted into the new
+root). That marker is the signal `codex_webui`/`codex_portal` use —
+together with a 6.x kernel release — to offer WPA3 at all: this image
+only ever ships together with the wolfSSL supplicant in its store, and
+the marker is RAM-backed, so a rollback to an older image or to stock
+removes it. QEMU: `qemu/qemu_test.sh wifi3` exercises WPA2, transition
+(SAE preferred), WPA3-only (H2E and hunting-and-pecking APs) and
+strict-WPA3-must-not-downgrade on `mac80211_hwsim`.
+
+### Stage a set
+
+Copy the uImage, `out/k6-stage`, `tools/stage-module-set.sh` and the
+archive to a RAM-backed directory on the hub. Verify the uploaded image and
+archive against the Mac. Set `id` to the contents of `out/k6s1e-module-id`.
+In recovery, set `bb` to the existing
+`/mnt/mtd4/upper/data/codex/bin/busybox-extra` (or bring it into RAM).
+
+```sh
+: "${bb:=/data/codex/bin/busybox-extra}"
+"$bb" tar -xf k6s1e-modules.tar
+BUSYBOX="$bb" ./k6-stage ./stage-module-set.sh "./$id"
+```
+
+Keep the current and previous sets. These are separate directories even
+when files share an inode; restage through the tool rather than editing
+files in place. If a future update needs space, export and verify any set
+older than both before removing it from a private maintenance mount.
+`ce123215` predates the cache reader. To boot it after the move, restore its
+saved legacy modules to `/data/kernel6/<release>/` before booting it.
+
+**Hub 2 migration gate:** the installed `ce123215` device tree marks `mtd5`
+read-only (`/sys/class/mtd/mtd5/flags` is `0x800`, without `MTD_WRITEABLE`),
+and that kernel (`CONFIG_TRIM_UNUSED_KSYMS=y`) exports no MTD symbols, so
+stock `mtd-rw` cannot load. `tools/mtd-rw/` is a modified `mtd-rw` for that
+one kernel (owner-approved): it calls `get_mtd_device`/`put_mtd_device` at
+their `ce123215` addresses, refuses to load unless the code there (and
+`linux_banner`) matches the image's own bytes, and sets `MTD_WRITEABLE` on
+`mtd5` only, if it is labelled `cache` and is `0x500000` bytes. The change is
+in RAM; `ce123215` has no module unloading, so a reboot clears it.
+
+```sh
+# on the Mac: the expected bytes come from the installed uImage itself
+./docker.sh tools/mtd-rw/build.sh hub UIMAGE CONFIG SYSTEM_MAP /k6s1b/out/sprint1g/mtd-rw
+# on the hub, before staging
+./k6-insmod ./mtd-rw-ce123215.ko
+```
+
+`qemu_test.sh mtd-rw` proves it on the malta kernel with read-only data and
+cache: a build with one flipped byte is refused with every flag unchanged;
+the matching build sets the flag on `mtd5` only; a set is staged; a fresh
+boot re-verifies it read-only; only `mtd5` changed. Stage, reboot, verify
+the set read-only, then flash. Keep the old `mtd4` module directory until
+the new image has booted normally and passed the hardware checks.
+
+### Hub 2 (2026-12-07): staged, flashed, verified
+
+- `mtd-rw` on `ce123215`: code matched, `mtd5` flags `0x800` → `0xc00`, no
+  other partition changed. Set `e6a9f1d1…` staged (63 files verified); after
+  a reboot (flags `0x800` again) all 63 matched from a read-only mount.
+- Flashed `a663884e…` (1,943,145 bytes): tail to `kernel2`, head to `kernel`,
+  every block verified; readback prefix equals the image, rest `0xFF`
+  (`mtd1 de45b982…`, `mtd2 282e4281…`; U-Boot and `mtd5` unchanged).
+- After the owner's power cycle: `module store e6a9f1d1… verified on mtd5
+  (61 modules)`; `/proc/net/wireless` present and no hal Wi-Fi errors; hal's
+  `pairing_on` turned on `ISCAN` (no raw HCI); three 1 s `ir.test` runs,
+  1,338 I2S interrupts each, no DRAIN timeout; `hw-regression` safe tier
+  passes services, web app, engine, hal and Bluetooth. `jitterentropy_rng.ko`
+  fails to load, as it did on `ce123215`.
+- The old `/data/kernel6` set was removed after a verified `mtd4` backup:
+  `mtd4` free went from 368 to 2,460 KiB; `mtd5` has 1,620 KiB free (was
+  3,788 before staging).
+
+### Space and stock behavior
+
+The cache backup contains the 960 KiB stock kernel copy and five crash
+logs. The existing files account for 1,071,506 bytes of compressed JFFS2
+inode payload; the legacy modules/supplicant on `mtd4` account for
+2,123,229 bytes. With the verified live partitions in QEMU (`capacity`),
+`mtd5` went from 3,788 to 624 KiB available after storing both full Hub sets
+and retaining the previous cache files. `mtd4` went from 372 to 2,516 KiB
+available after removing the old module directory. The floor is 1,536
+KiB: budget 512 KiB for a larger configuration (for example 15 devices,
+20 activities and learned IR, versus Hub 2's 7 KiB of resource files)
+and 1 MiB for updates and filesystem churn. The measurements are from JFFS2
+on the flash copies, rather than the sizes of unpacked archives.
+
+Stock 2.6.31 mounts `mtd5` at `/cache` via its own initramfs. That init
+consumes `ota-update.zip` and `factoryreset`; the latter or holding the
+reset button at boot erases **both** `mtd4` and `mtd5`. See
+`re/reports/kernel.md` §5 and `re/ghidra/c/initramfs_init_annotated.c`
+in the analysis workspace. Stock hal stages OTA files under `/cache`
+(`re/reports/hal.md` §11); `re/luaworks/tasks/connectserver/transport/packagemgr.lua`
+can run `rm -rf /cache/*`. Stock `rcS` removes the completed OTA zip, and
+`rcS.local` and `libcrashlog` also write to `/cache`. `/etc/fstab` does not
+mount any MTD partition. The 6.18 image does not run the stock initramfs's
+OTA or reset logic. See the [stock restore notes](../../tools/hub2-recovery/README.md#cache-on-a-return-to-stock).
+
+## Hub 2 validation (2026-12-06): Melodious on 6.18, radios, findings
+
+Hub 2 finished validation on `ce123215`, a two-slot image with persistent
+Melodious 2.5.0. The earlier `62b5f331` image used a RAM upper.
+
+- **Data layer: now read-write (`initramfs/init.c`).** It was read-only: `mtd4` mounted read-only
+  under a 12 MiB tmpfs upper, so every write (a Melodious install included) was lost at reboot.
+  Now `mtd4` is mounted read-write and is the overlay's upper layer, as Harmony-NG's 6.18 `/init`
+  does: at the first such boot its top level moves into `upper/` (a rename per entry, no copy;
+  any entry left at the top by a cut-short boot moves next time), `work/` sits beside it, and
+  `lowerdir` is the stock squashfs. JFFS2 xattrs are back on (overlayfs keeps its marks in
+  them). In that image modules loaded from `upper/data/kernel6/<release>/`. Tested in QEMU from Hub 2's backup
+  (`qemu_test.sh rw`): a write survived the next boot and only `mtd4` changed.
+  The first writable image, `42f807e6`, enabled JFFS2 POSIX ACLs and changed `struct inode`;
+  matching exported symbols did not prevent the old `overlay.ko` from crashing. `ce123215`
+  keeps xattrs enabled and POSIX ACLs off.
+- **IR learning does not work on 6.18 (not fixed; parked by the owner).** Stock
+  `drivers/harmony_i2s.c` refused hal's 192-byte reads (`hornet_i2s_read: Invalid argument`), so
+  `ir.cap` returned at once with no data. With the read fixed (below), `ir.loopback` passed 3 of 3
+  (62,468 Hz) right after the module loaded, then returned 0 Hz after the first IR transmit.
+  Through hal (`/api/capture`) no real remote press was ever captured. A standalone reader
+  (`tools/i2s_rx_probe.c`) saw a remote once, aimed at the TOP of the hub with the clock left at
+  the 1334 ns default, and saw nothing aimed at the front or back, or at hal's 1500 ns learn clock
+  (`0x258000`). The last change (the clock ioctl no longer resumes an idle transmit DMA) is
+  untested. Open: whether the receive DMA or the stereo block's receive side has to be set up the
+  way `ath_i2s.ko` does after a transmit; where the sensor actually faces.
+- **IR send works; hold needed driver fixes.** Single sends moved an LG TV's volume, on both the
+  Harmony-NG driver and the fixed one. On the Harmony-NG driver a hold ended with `I2S_DRAIN`
+  timing out after 10 s (`hornet_i2s_write_complete: can't complete ir`, the next command waited
+  behind it). Fixed here: `I2S_START`'s loop bit replays the last write in the interrupt (as
+  `ath_i2s.ko` does), `I2S_DRAIN` stops replay and restarts transmit before it waits. With those,
+  a 1 s `ir.test` replayed in hardware 664 times and 18 drains finished, none timed out. A held key
+  on a TV was not watched with the fixed driver.
+- **RF works.** A Smart Control (16414) paired through the web app in 8 s; button presses reach
+  hal (`rf_button_press_thread`) and the engine (`control.button?press/release`, code 200).
+- **Bluetooth works once discoverable; a kernel bug stopped hal making it discoverable.** `hci0`
+  comes up about 66 s after power-on (`bccmd` answered on try 5). The web app's keyboard pairing
+  left the controller's Scan Enable at 0, so phones never saw "Harmony Keyboard". Cause (proven on
+  Hub 2): 6.18's `hci_dev_cmd()` sends `&dr.dev_opt`, a `__u32`, as the one-byte parameter of
+  `HCISETSCAN` (and `HCISETAUTH`, `HCISETENCRYPT`); on this big-endian CPU that byte is always 0.
+  An HCI monitor (`tools/hcimon.c`) showed hal's request go out as `Write Scan Enable 00`;
+  `HCISETSCAN` with `dev_opt` 3 left the chip at 0, with `0x03000000` it turned on page and
+  inquiry scan. Upstream master has the same code. Fix: `patches/0008`. It changes only
+  `bluetooth.ko` (`de843f7f…`; flashed `74b35f50…`): the kernel image is unchanged, so on its own
+  this fix is an update of the modules on `mtd4`, not a kernel-slot write. With Scan Enable and Class
+  written by raw HCI command, a phone paired (AUTH+ENCRYPT) and received "k6 test 123" exactly.
+  Separately, the stock BlueZ 4.101 `bluetoothd` uses the kernel's management interface on 6.18
+  (`MGMT ver 1.23`); with it, hal's Write Class did not stick (0x000100); with `-P mgmtops` (the
+  2.6.31 behaviour) it did (0x002540). The phone still paired with the class written by hand, so
+  this one is open, not a blocker.
+- **`/proc/net/wireless` is missing** (`CONFIG_CFG80211_WEXT` is not set). hal logs two errors
+  every 5 s (`wifi_signal_strength_status: Can't open /proc/net/wireless`, about 35,000 lines a
+  day into a 256 KB syslog ring) and the web app shows no Wi-Fi signal. Fix in `sprint1e.config`:
+  `CFG80211_WEXT=y`. Built, **not flashed**: `f7debe2f…`, 1,198,644 bytes (+1,768; still both
+  slots, no fallback); `validate.py` header, CRC and partition checks pass, QEMU stages not run.
+  It goes with its own `k6s1e-data.tar` (`cfg80211.ko` changes, and the trimmed exports may move),
+  so the image and the modules on `mtd4` have to be installed together. That earlier build
+  predates the final persistent-data config.
+- **The web app** answers on 8080; all 17 views load with no console error or failed request. The
+  LED (`/api/led`) works. Wired Ethernet reports itself unavailable (built for 2.6.31).
+
+## Data migration and recovery AP follow-up
+
+`/init` now merges the flat and `upper/` layouts recursively before the
+overlay is mounted. It never overwrites a different inode: non-conflicting
+entries move with `RENAME_NOREPLACE`, a torn rename's duplicate link is
+dropped, directories are recreated and merged, and free space is measured
+with `statfs` before any move. If entries conflict or space is short, stock
+init does not start; the recovery root lists each conflicting path in
+`/var/k6-data-migration`. From that recovery root,
+`/init resolve-data-conflicts` keeps both copies: the `upper/` copy stays
+live and the flat copy is archived under `upper/.k6-flat-conflicts.<n>/`.
+`qemu/qemu_test.sh migration` proves clean, already-migrated, mixed,
+collision, low-space and power-cut/resumed layouts. The restore-to-stock
+command now removes only the empty `upper/` and `work/` directories.
+
+The Melodious recovery AP also works on the nl80211 radio: when there is no
+MadWifi `wifi0`, `recovery_ap.sh` uses the AP-capable module-store
+`wpa_supplicant` on `ath0`, and the monitor watches the Pimento `button`
+sysfs file when present. `qemu/qemu_test.sh recovery-ap` exercises it.
+
+## Sprint 1f: recovery when data cannot be mounted read-write
+
+If `mtd4` cannot be mounted read-write or the persistent overlay cannot start,
+`/init` logs the failure and stays in a dedicated recovery root. It never
+starts stock init or mounts an alternative data layer. If `mtd4` can still
+be read, recovery uses its existing Wi-Fi configuration and key-only
+Dropbear credentials. The raw partition is exposed separately at `/mnt/mtd4`.
+The marker `/var/k6-data-unavailable` tells both installers to refuse the
+install. If `mtd4` is unreadable, Wi-Fi and SSH credentials may be
+unavailable; use the serial recovery console.
+
+For a return to stock, run `/init restore-stock-data` from the offline recovery
+boot. It renames every entry from the JFFS2 `upper/` directory back to the
+partition root and removes the empty `upper/` and overlay `work/`. See
+[Hub 2 serial recovery](../../tools/hub2-recovery/README.md#restore-the-stock-data-layout)
+for the planned SSH and serial entry points and the QEMU proof.
+
+## Sprint 1e (2026-12-06): initial two-slot boot
+
+- One slot does not fit: the networked image is 1,196,876 bytes against mtd1's 983,040 even
+  with Wi-Fi, Bluetooth, overlayfs and the USB gadget as modules, TRIM_UNUSED_KSYMS and the
+  trims in `sprint1e.config` (`size-trials/trial-1e-drastic.config`, no printk/BUG: 1,087,419).
+  The image still spans mtd1+mtd2: **no stock fallback**; recovery is `tools/hub2-recovery/`.
+- Modules and the nl80211 supplicant live at `/data/kernel6/<release>/` in the running system
+  (`out/k6s1e-data.tar`, `load.list` in load order). Stage them from the stock kernel, then
+  compare every file's MD5 on the hub (BusyBox md5sum has no -c). `/init` loads them before the
+  overlay and copies the supplicant to RAM as executable.
+- Hub drivers are Harmony-NG's (`drivers/`, GPL-2.0). `harmony_pimento` is changed for stock
+  hal: input0 under /sys/devices/virtual (hal opens it unchecked), `usbdcp` from the stock GPIO
+  21/7 probe, `tde` always 0 (a 1 sends stock rcS.local into a TDE reboot loop).
+- `/init` quiets the console before stock init (the UART is the CSR8811 BCSP link), waits up
+  to ~90 s for the chip to answer stock `bccmd` (on Hub 2 it answers ~60 s after power-on),
+  and kills a `bccmd` stuck for 40 s. nolibc's sleep() is replaced: on MIPS O32 it slept
+  microseconds (64-bit timeval to `_newselect`), so the 1d heartbeat spun at full CPU.
+- **Nothing may touch J2 pad 2 while the hub runs**: an attached serial adapter (even unplugged
+  from the Mac) blocks the Bluetooth chip's replies (UART rx:0).
+- The libcrashlog crash is not a 6.18 problem: its exit() resolves libpthread's undefined-exit
+  stub with its own gp; stock 2.6.31 does the same (`LD_PRELOAD=/lib/libcrashlog.so
+  dbus-daemon --version` exits 139). Only hal's forking parent hits it; the preload stays.
+- On Hub 2 (kernel 62b5f331): stock hal runs with RF (`/dev/rfspi`, CC2544 fw 39.0.10),
+  Bluetooth (hci0 via stock bccmd/hciattach, RFCOMM), the Pimento LED/sysfs files, Wi-Fi/SSH,
+  luaworks and the stock watchdog. Open: `/proc/net/wireless` (hal's signal strength,
+  needs CFG80211_WEXT), IR/RF/BT not exercised with a remote yet, Melodious (codex_webui) is
+  not installed on Hub 2 so nothing listens on 8080.
+
+
+The uImage spans `mtd1` (`kernel`) and `mtd2` (`kernel2`), which together hold
+1,966,080 bytes including the header. It uses the stock flash map and also
+makes `mtd4` writable for data. U-Boot's second `bootm` points into the
+image tail, so the stock slot-2 fallback is no longer available once installed.
+The Sprint 1b one-shot header erase is disabled.
+
+## Build and validate offline
+
+```sh
+./docker.sh build.sh all
+./docker.sh qemu/qemu_test.sh all
+./docker.sh build.sh qemu-ap
+cp ../../payload/bin/dropbearmulti out/qemu-dropbearmulti
+./docker.sh qemu/qemu_test.sh recovery
+./docker.sh qemu/qemu_test.sh store
+python3 validate.py --out out --backup ~/Repos/harmony/hub2-flash-backup-2026-12-05
+```
+
+For `capacity`, point `BACKUP` at a private directory with the verified live
+`mtd4.bin` and `mtd5.bin`, copies of the other five partitions, a
+`SHA256SUMS.txt`, and `legacy-modules.tar` holding the previous image's
+verified module payload in the same hash-named format. Run
+`BACKUP=… ./docker.sh qemu/qemu_test.sh capacity` and add
+`--require-capacity` to `validate.py`. The validator still uses `mtd1.bin`
+and `hub-info.txt` from the stock backup.
+
+`build.sh` pins Linux 6.18.65, BusyBox 1.36.1 (QEMU's filesystem probe only),
+GCC 13.3.0, wpa_supplicant 2.11, musl 1.2.5 and Harmony-NG's libnl-tiny
+revision. `Dockerfile` pins the
+Linux host; `docker.sh` mounts the backup
+read-only. `out/harmony-hub-k6s1e.uImage` uses the stock MIPS+LZMA header format
+and Harmony-NG's load address. The validator checks the CRCs, addresses,
+decompressed size, and the device tree embedded in the image. Build output and
+the QEMU logs and tar are local and ignored. The tar contains data from the
+backup and should stay local.
+
+Malta QEMU (big-endian MIPS 24Kc, 4 KiB pages) maps the complete 16 MiB backup
+into RAM with `phram` and the stock partition map. The `fs` test reads every
+regular file on the original root, data and cache partitions and inventories
+the Unionfs `.wh.*` files. `rw` boots the same built-in `/init` as the hub
+image and checks persistence through `ttyS1`. `store` loads a real Malta
+module from the cache, stages a second set and reboots the original image.
+It checks both a damaged file and a mislabeled, internally valid set, with
+WPA2 association, DHCP and key-only SSH in embedded recovery. `recovery`
+presents an actual read-only `mtd4`, checks that stock init does not start,
+and tests both stock restore entry points on copies.
+QEMU does not emulate the Hub's AR9330 radio, SPI NOR controller, or USB gadget.
+
+## Boot and config delta from the pinned Harmony-NG kernel
+
+- `patches/0005` adds a bounded decoder for stock squashfs 4.0 LZMA in the
+  OpenWrt/Atheros pcomp layout (five-byte header, raw LZMA1 with an end
+  marker). The factory root does not need repacking.
+- The built-in `initramfs/init.c` uses kernel nolibc. It mounts stock `mtd3`
+  (squashfs) read-only and `mtd4` (JFFS2) read-write, and overlays the squashfs with
+  `mtd4:upper` (work in `mtd4:work`; see the Hub 2 validation section). It hands PID 1 to stock `/sbin/init` and does not
+  hand cache to stock userspace or implement the stock initramfs OTA/factory-reset logic.
+  Unionfs `.wh.*` files are ordinary names to overlayfs; the validator
+  lists each marker and the stock paths it would suppress.
+- The stock `rcS.local` expects `ath0` and the vendor MadWifi driver (its
+  `wlanconfig … wifi0` can fail harmlessly). The modular 6.18 ath9k,
+  cfg80211 and mac80211 replace the 2.6.31 wireless modules. `/init`
+  renames `wlan0` to `ath0` and bind-mounts
+  a static WPA2-PSK supplicant using nl80211 at the path called by
+  `rcS.local`. It reads `/etc/wpa_supplicant.conf` from `mtd4`; stock
+  `ifup -a` runs DHCP on `ath0`. Dropbear uses the existing Melodious
+  key-only wrapper and account. Wi-Fi is the SSH path; the USB ACM gadget
+  exposes an independent local console.
+- The device tree owns the command line (`MIPS_CMDLINE_FROM_DTB`) and starts
+  ChipIdea in peripheral mode. The serial gadget and PHY modules expose
+  `ttyGS0`; the initramfs starts a test-only root getty independently of
+  stock inittab and scripts. Stock 2.6.31 modules cannot load on 6.18.
+- `out/config-diff.txt` compares the built config with the pinned Harmony-NG config in the
+  same source tree. The reasons for direct changes are in `sprint1b.config`,
+  `sprint1b-size.config` and `sprint1c.config`. In the diff, the built-in
+  console pulls in ChipIdea, libcomposite, configfs and the ACM/serial
+  functions; Wi-Fi pulls in RF and crypto dependencies. Overlayfs,
+  JFFS2 xattrs and initramfs are needed for the stock boot. Swap/zram,
+  pstore support, extra partition types, host USB and the Bluetooth UART
+  driver are outside this boot. `size-trials/` and patches 0006–0007 record
+  Sprint 1b experiments and are not used by the Sprint 1c config.
+
+## Hardware gate
+
+Proceed only on Hub 2 after the offline gate and explicit owner approval.
+Rebuild all modules from the image's exact config and tree. Compare every module
+against the running set (unchanged files must match by MD5); compare vermagic
+and the applicable struct layouts. `CFG80211_WEXT=y` changes the wireless ABI.
+Stage and verify the new image's entire set, retaining the previous set,
+before any flash write. On a read-only migration source, see the gate above.
+
+The pre-Sprint-1 `mtd2.bin` and the `mtd1.bin` copied to slot 2 in Gate 1 are
+different stock images; record both the planned restore hashes and the
+current live hashes before the write. Copy the stock `mtd1.bin` to `/data`
+if space permits. `tools/mtdflash.c` (build command in its header) only
+opens `kernel` and `kernel2`, verifies each block and the full slot, and
+pads a short tail with `0xff`.
+
+Split the uImage at byte 983,040. Verify the whole upload and both fragments
+in `/tmp`; install and verify the tail in `kernel2` before the head in
+`kernel`. Read both slots back and compare the concatenated prefix over the
+image length before the owner's power cycle. Restore stock before ending
+the test unless the owner chooses otherwise. `tools/gadget_console.py`
+logs the USB console from the Mac.
+
+## Licence and credit
+
+The GPL-2.0 kernel files from Harmony-NG come from
+[`iranl/harmony-ng@fc6320b015cc2d452a1531294585236bf6cbf584`](https://github.com/iranl/harmony-ng/tree/fc6320b015cc2d452a1531294585236bf6cbf584/build/kernel6).
+The origin headers identify the unchanged patches 0001–0004, config and
+driver Makefile, and document the changes to the device tree and drivers.
+Patch 0005 follows Linux `lib/decompress_unlzma.c` (Alain Knaff, Aurelien
+Jacobs, Igor Pavlov) and OpenWrt's `crypto/unlzma.c` (Felix Fietkau).
+The embedded supplicant is built from BSD-licensed wpa_supplicant,
+MIT-licensed musl, and OpenWrt's LGPL-licensed libnl-tiny. `/init` also uses
+the SHA-256 implementation from that pinned wpa_supplicant source.
+`tools/mtd-rw/mtd-rw.c` is modified from Joseph C. Lehner's
+[`jclehner/mtd-rw@e87767395a6d27380196702f5f7bf98e92774f3f`](https://github.com/jclehner/mtd-rw/tree/e87767395a6d27380196702f5f7bf98e92774f3f)
+(GPL-2.0), the commit OpenWrt's packages feed pins; its origin header lists the
+changes. It is a one-time migration tool for the `ce123215` kernel, not part of the image.
+The image uses Logitech's stock userspace on the hub; it does not ship
+Harmony-NG's userspace or the non-commercial `hub_btstack`.
+
+If a kernel image or matching modules are published, provide the complete
+corresponding source for that exact build under GPL-2.0, including the
+[Linux 6.18.65 tarball](https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.65.tar.xz)
+and its licence notices; these patches, driver sources and Makefile, the
+device tree, `initramfs/` sources, the final `.config` and all config fragments;
+and `build.sh`, `docker.sh`, `Dockerfile`, `ksyms-extmod.txt` and the scripts used
+to build, package and install the image and modules. Include the distinct
+notices and corresponding source for any redistributable userspace binaries
+shipped with it (`wpa_supplicant`, musl and libnl-tiny, as pinned in `build.sh`).
+The stock firmware, backup images and per-hub credentials are not part of
+the kernel source bundle.

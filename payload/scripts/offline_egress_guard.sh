@@ -16,7 +16,11 @@ USBETH_SERVICE=${GUARD_USBETH_SERVICE:-/data/codex/usb_eth_service.sh}
 # before it keeps running its old code after an upgrade until the hub
 # restarts, and usb_eth_service.sh won't turn Wi-Fi off without the watchdog.
 CAPS_FILE=${GUARD_CAPS_FILE:-/var/run/codex-offline-egress.caps}
-LOG=${GUARD_LOG:-/cache/codex-init.log}
+# RAM, capped, one rotation: on 6.18 every /cache write lands on mtd4, and an
+# uncapped log there eventually fills the partition the hub boots from. The
+# flash breadcrumb (codex_breadcrumb.sh) keeps what has to survive a reboot.
+LOG=${GUARD_LOG:-/var/volatile/codex-init.log}
+LOG_MAX_BYTES=${GUARD_LOG_MAX_BYTES:-32768}
 # wifi_link_watchdog's state ("answered misses due", due in seconds of uptime).
 LINK_STATE=${GUARD_LINK_STATE:-/var/run/codex-wifi-link}
 UPTIME=${GUARD_UPTIME:-/proc/uptime}
@@ -26,6 +30,18 @@ UPTIME=${GUARD_UPTIME:-/proc/uptime}
 # example another VLAN behind the same router) can still reach the hub and get
 # replies. The internet stays unreachable.
 PRIVATE_ROUTES="10.0.0.0/255.0.0.0 172.16.0.0/255.240.0.0 192.168.0.0/255.255.0.0"
+
+# Keep the log at 32 KB plus one rotation, before each of our own appends.
+rotate_log() {
+  [ -f "$LOG" ] || return 0
+  # wc may pad the count with spaces; word splitting drops them.
+  _n=$(wc -c < "$LOG" 2>/dev/null) || return 0
+  set -- $_n
+  case "$1" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$1" -gt "$LOG_MAX_BYTES" ] || return 0
+  rm -f "$LOG.1"
+  mv "$LOG" "$LOG.1"
+}
 
 # usb_eth_service.sh's worker is running (its pid file names a live process).
 usbeth_worker_alive() {
@@ -151,6 +167,7 @@ private_routes() {
 ensure_private_routes() {
   private_routes missing "$1" | while read NET MASK; do
     if route add -net "$NET" netmask "$MASK" gw "$1" dev "$LAN" >/dev/null 2>&1; then
+      rotate_log
       echo "$(date) codex offline egress guard routed $NET/$MASK via $1 on $LAN" >> "$LOG"
       route -n 2>/dev/null |
         awk -v n="$NET" -v m="$MASK" -v g="$1" -v d="$LAN" \
@@ -167,6 +184,7 @@ ensure_private_routes() {
 clear_private_routes() {
   private_routes via "$1" | while read NET MASK; do
     if route del -net "$NET" netmask "$MASK" gw "$1" >/dev/null 2>&1; then
+      rotate_log
       echo "$(date) codex offline egress guard removed route to $NET/$MASK via $1" >> "$LOG"
     fi
   done
@@ -189,7 +207,7 @@ wifi_watchdog() {
     out=$("$USBETH_SERVICE" recover 2>/dev/null)
     rc=$?
     case "$out" in
-      *recovered*) echo "$(date) codex offline egress guard restored local traffic on Wi-Fi (the USB Ethernet worker had stopped)" >> "$LOG" ;;
+      *recovered*) rotate_log; echo "$(date) codex offline egress guard restored local traffic on Wi-Fi (the USB Ethernet worker had stopped)" >> "$LOG" ;;
     esac
     [ "$rc" = 0 ] && return 0
   fi
@@ -199,6 +217,7 @@ wifi_watchdog() {
   out=$(wpa_cli -i ath0 reconnect 2>/dev/null) || return 0
   case "$out" in *FAIL*) return 0 ;; esac
   rm -f "$USBETH_WIFI_OFF"
+  rotate_log
   echo "$(date) codex offline egress guard reconnected Wi-Fi (the USB Ethernet monitor had stopped)" >> "$LOG"
 }
 
@@ -236,6 +255,7 @@ wifi_link_watchdog() {
     if [ "$misses" -ge 5 ]; then
       misses=0
       if wpa_cli -i ath0 reassociate >/dev/null 2>&1; then
+        rotate_log
         echo "$(date) codex offline egress guard reassociated Wi-Fi (gateway $SAVED_GATEWAY stopped answering)" >> "$LOG"
       fi
     else
@@ -254,6 +274,7 @@ enforce_once() {
     [ -n "$CURRENT_GATEWAY" ] && echo "$CURRENT_GATEWAY" > "$GATEWAY_STATE"
     # Every default route goes, trusted or not (an adapter's own DHCP adds one).
     if any_default_route && route del default >/dev/null 2>&1; then
+      rotate_log
       echo "$(date) codex offline egress guard removed a default route${CURRENT_GATEWAY:+ (gateway $CURRENT_GATEWAY)}" >> "$LOG"
     fi
     if load_saved_gateway; then
@@ -265,6 +286,7 @@ enforce_once() {
   load_saved_gateway || return
   if [ -z "$CURRENT_GATEWAY" ]; then
     if route add default gw "$SAVED_GATEWAY" dev "$LAN" >/dev/null 2>&1; then
+      rotate_log
       echo "$(date) codex offline egress guard restored default route via $SAVED_GATEWAY" >> "$LOG"
       CURRENT_GATEWAY=$SAVED_GATEWAY
     fi
@@ -300,6 +322,7 @@ fi
 
 echo $$ > "$PID_FILE"
 echo wifi-watchdog > "$CAPS_FILE"
+_ticks=0
 # On INT or TERM, clean up and exit (init.sh's loop starts a new guard):
 # before, the trap only removed the pid file and the guard kept running
 # without it. HUP is ignored: a guard an installer started over SSH has no
@@ -316,5 +339,13 @@ while true; do
   fi
   enforce_once
   wifi_link_watchdog
+  # This loop is the only thing on the hub that keeps running forever, so it
+  # is what bounds the log a daemon writing through its inherited stdout can
+  # grow: one size check a minute, not one per 2 s tick.
+  _ticks=$((_ticks + 1))
+  if [ "$_ticks" -ge 30 ]; then
+    _ticks=0
+    rotate_log
+  fi
   sleep 2
 done

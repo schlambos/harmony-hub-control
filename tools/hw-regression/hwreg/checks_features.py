@@ -120,6 +120,12 @@ def check_bt_adapter_and_hid_daemon(ctx: CheckContext) -> CheckResult:
 
     outcome = CheckOutcome.FAIL if issues else (CheckOutcome.WARN if warnings else CheckOutcome.PASS)
     details = issues + warnings
+    if not details and not caps.bt_target_mac:
+        # No target: there is no link key or connection to vouch for.
+        details.append(
+            "hci0 UP RUNNING and codex_bt_pair_agent alive; no Bluetooth keyboard target is "
+            "configured, so no link key or connection was checked."
+        )
     if not details:
         details.append(
             "hci0 UP RUNNING, codex_bt_pair_agent alive, stored link key present, "

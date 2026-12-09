@@ -49,6 +49,9 @@ hygiene|node tools/shipped_copy_hygiene.mjs
 shell-smoke|node tools/harmony_shell_smoke.mjs
 payload-inventory|node tools/payload_bin_inventory.mjs --check
 repin-absorb|python3 -m unittest tools/ci/test_repin_absorb.py
+log-paths|python3 -m unittest tools/ci/test_log_paths.py
+breadcrumb|python3 -m unittest tools/ci/test_breadcrumb.py
+base64-ubsan|cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I payload/source -I payload/source/webui -o $LOGS/test_base64 tools/webui-security-test/test_base64.c payload/source/webui/auth.c payload/source/webui/http.c payload/source/webui/io.c payload/source/webui/json.c tools/fuzz/fuzz_stubs.c && $LOGS/test_base64
 python-floor|python3 tools/ci/check_python_floor.py
 gateway-assets|PYTHONPATH=web-gateway python3 -m unittest discover -s web-gateway/tests -p test_webui_overlays.py
 activity-ui-model|node tools/activity_ui_model_smoke.mjs
@@ -71,10 +74,12 @@ send-problem|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $
 ir-capture|sh tools/ir-capture-test/run.sh
 ir-edit|sh tools/ir-edit-test/run.sh
 pairing-status|sh tools/pairing-status-test/run.sh
+night-mode|sh tools/night-mode-test/run.sh
 pairing-engine|sh tools/pairing-engine-test/run.sh
 bt-pairing-record|sh tools/bt-pairing-record-test/run.sh
 tv-routes-origin|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_tv_routes_origin tools/tv-routes-origin-test/test_tv_routes_origin.c && $LOGS/test_tv_routes_origin
 device-state|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_device_state tools/device-state-test/test_device_state.c && $LOGS/test_device_state
+device-screen-rows|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_device_screen_rows tools/device-screen-rows-test/test_device_screen_rows.c && $LOGS/test_device_screen_rows
 webui-security|sh tools/webui-security-test/run.sh
 wifi3|sh tools/wifi3-test/run.sh
 backup-restore|sh tools/backup-restore-test/run.sh
@@ -94,6 +99,8 @@ lua-automation-devices|luajit $LUA/codexactivity-automation-devices-test.lua
 lua-androidtv-devices|luajit $LUA/codexactivity-androidtv-devices-test.lua
 lua-step-logging|luajit $LUA/codexactivity-step-logging-test.lua
 lua-held-steps|luajit $LUA/stock-engine-held-step-test.lua
+lua-hard-key-sequence|luajit $LUA/stock-engine-hard-key-sequence-test.lua
+lua-bt-repair|luajit $LUA/stock-engine-bt-repair-test.lua
 lua-outcome|luajit $LUA/codexactivity-outcome-test.lua
 lua-outcome-e2e|luajit $LUA/codexoutcome-e2e-test.lua
 lua-device-state|luajit $LUA/codexactivity-device-state-test.lua
@@ -113,10 +120,12 @@ lua-elite-favorites|luajit $LUA/netservicestarter-elite-favorites-test.lua
 lua-restrictions|luajit $LUA/netservicestarter-restrictions-test.lua
 lua-lan-advertise|luajit $LUA/netservicestarter-lan-advertise-test.lua
 lua-broadcast-wrap|luajit $LUA/netservicestarter-broadcast-wrap-test.lua
+lua-sandbox-globals|luajit $LUA/netservicestarter-sandbox-globals-test.lua
 lua-repeating-log-guard|luajit $LUA/lua-repeating-log-guard-test.lua
 lua-worker-loop|luajit $LUA/codexactivity-worker-loop-test.lua
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua
+engine-boot|sh tools/engine-boot-test/run.sh
 "
 
 quarantined() {

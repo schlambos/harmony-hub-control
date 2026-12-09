@@ -48,6 +48,7 @@ fun SettingsTab(
     viewModel: MelodiousViewModel,
     onOpenHub: () -> Unit,
     onOpenBluetooth: () -> Unit,
+    onOpenPlugins: () -> Unit,
     onOpenAdvanced: () -> Unit,
     onAddQuickTile: () -> Unit,
     onAddWidget: () -> Unit,
@@ -186,10 +187,33 @@ fun SettingsTab(
                     )
                     GroupDivider()
                     ListRow(
+                        title = "Plugins",
+                        subtitle = "Install and manage LAN device plugins",
+                        showChevron = true,
+                        enabled = state.isConnected,
+                        onClick = onOpenPlugins,
+                    )
+                    GroupDivider()
+                    ListRow(
                         title = "Find my hub",
                         subtitle = "Blink the hub's light",
                         enabled = state.isConnected,
                         onClick = viewModel::flashLocateHubLed,
+                    )
+                    GroupDivider()
+                    // Not hidden on a hub without the newer kernel's light driver: disabled, saying why.
+                    val nightMode = state.hubNightMode
+                    val nightModeAvailable = state.isConnected && nightMode?.supported == true && !state.nightModeSaving
+                    SwitchRow(
+                        title = "Night mode for the hub light",
+                        subtitle = when {
+                            nightMode == null -> if (state.isConnected) "Checking…" else "Connect to your hub to change this"
+                            nightMode?.supported == true -> "Keeps the light dark. Errors still show red."
+                            else -> "Needs the newer hub kernel"
+                        },
+                        checked = nightMode?.supported == true && nightMode.enabled,
+                        enabled = nightModeAvailable,
+                        onCheckedChange = viewModel::setNightMode,
                     )
                     GroupDivider()
                     ListRow(
