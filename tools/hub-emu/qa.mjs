@@ -564,6 +564,14 @@ check(
 );
 const expBundle = await req(API, "/export/bundle");
 check(
+  "GET /export/bundle omits the Logitech account files while sign-in is off, and says why",
+  expBundle.status === 200 &&
+    expBundle.json?.accountFiles === "omitted-signin-off" &&
+    !Object.keys(expBundle.json?.files ?? {}).some((k) => k.startsWith("account/")) &&
+    !expBundle.text.includes("account/preferences"),
+  expBundle.text.slice(0, 200)
+);
+check(
   "GET /export/bundle redacts both secrets",
   expBundle.status === 200 &&
     expBundle.text.includes("__REDACTED__") &&
@@ -991,6 +999,117 @@ check(
       JSON.stringify(afterDelete?.mapList?.ButtonMaps) === JSON.stringify(originalMaps),
     deleted.text.slice(0, 200),
   );
+}
+
+// ---- Backup and restore, on the real MIPS binary: the raw JSON route, the v3
+// bundle, same hub vs another hub, the old form route. The emulator has no
+// activity plugin, so it never reports ready: restores here use force=1, and
+// the unforced one is checked for its 503. ----
+{
+  const rawPost = (query, text, type = "application/json") =>
+    req(API, `/api/import${query}`, { method: "POST", headers: { "Content-Type": type }, body: text });
+  const exp = await req(API, "/export/bundle");
+  const bundle = exp.json;
+  const ver = await req(API, "/api/version");
+  check(
+    "backup: a v3 bundle with its format version and the source hub id",
+    exp.status === 200 && bundle?.format === "harmony-owner-bundle-v3" && bundle?.formatVersion === 3 &&
+      typeof bundle?.source?.hubId === "string" && bundle.source.hubId === ver.json?.hubId && ver.json.hubId !== "",
+    exp.text.slice(0, 160),
+  );
+  check(
+    "backup: /api/version offers import-raw",
+    ver.json?.features?.includes("import-raw") === true,
+  );
+  const notReady = await rawPost("?target=bundle", exp.text);
+  check(
+    "raw restore: refused with a JSON 503 and the hub's reason while the hub is not ready",
+    notReady.status === 503 && notReady.json?.ok === false && /starting up|plugin/.test(notReady.json?.error ?? ""),
+    notReady.text.slice(0, 200),
+  );
+  const same = await rawPost("?target=bundle&force=1", exp.text);
+  check(
+    "same hub: the hub's own export restores through the raw route and says so",
+    same.status === 200 && same.json?.ok === true && same.json?.source === "same-hub" &&
+      same.json?.restored?.length > 0,
+    same.text.slice(0, 300),
+  );
+  check(
+    "same hub: a bundle exported with sign-in off names the omitted account files as skipped",
+    same.json?.skipped?.includes("Logitech account files (not in this backup)"),
+    same.text.slice(0, 300),
+  );
+  const wifiBefore = (await req(API, "/export/wifi")).text;
+  const foreign = JSON.stringify({ ...bundle, source: { hubId: "99999999" } });
+  const other = await rawPost("?target=bundle&force=1", foreign);
+  check(
+    "other hub: Wi-Fi is skipped and the hub says it kept its own identity",
+    other.status === 200 && other.json?.source === "other-hub" &&
+      other.json?.skipped?.some((line) => /^Wi-Fi/.test(line)) &&
+      (await req(API, "/export/wifi")).text === wifiBefore &&
+      (await req(API, "/api/version")).json?.hubId === bundle.source.hubId,
+    other.text.slice(0, 300),
+  );
+  const withBt = JSON.stringify({
+    ...bundle, source: { hubId: "99999999" },
+    files: { ...bundle.files, "bt-devices.json": '{"version":1,"devices":[{"name":"Other hub keyboard","address":"AA:BB:CC:DD:EE:02"}]}' },
+  });
+  const otherBt = await rawPost("?target=bundle&force=1", withBt);
+  const btAfter = await req(API, "/export/bluetooth");
+  check(
+    "other hub: its Bluetooth pairings are skipped and not written",
+    otherBt.status === 200 && otherBt.json?.skipped?.some((line) => /^Bluetooth/.test(line)) &&
+      !btAfter.text.includes("Other hub keyboard"),
+    otherBt.text.slice(0, 300),
+  );
+  const accountBundle = JSON.stringify({
+    ...bundle, source: { hubId: "99999999" },
+    files: { ...bundle.files, "account/preferences": '{"remoteId":99999999,"authToken":"MASKED"}', "account/policymgr.json": "{}" },
+  });
+  const noAccounts = await rawPost("?target=bundle&force=1", accountBundle);
+  check(
+    "other hub: the account files are left out unless the option is ticked",
+    noAccounts.status === 200 && noAccounts.json?.skipped?.some((line) => /^Logitech account files/.test(line)),
+    noAccounts.text.slice(0, 300),
+  );
+  const padded = JSON.stringify({
+    ...bundle, files: { ...bundle.files, "resources/CD_1.json": JSON.stringify({ pad: "x".repeat(1_300_000) }) },
+  });
+  check("a bundle over 1 MiB is bigger than a form POST of it could carry", padded.length > 1_300_000);
+  const big = await rawPost("?target=bundle&force=1", padded);
+  check(
+    "size: a bundle over 1.3 MB restores through the raw route",
+    big.status === 200 && big.json?.ok === true,
+    big.text.slice(0, 200),
+  );
+  const tooBig = await rawPost("?target=bundle&force=1", JSON.stringify({ ...bundle, pad: "x".repeat(2_200_000) }));
+  check("size: a body over the 2 MiB raw limit is refused (413)", tooBig.status === 413, `got ${tooBig.status}`);
+  const formBig = await req(API, "/import", form({ target: "bundle", force: "1", payload: padded }));
+  check("size: the same bundle through the form route is refused (413, over 1 MiB once encoded)", formBig.status === 413, `got ${formBig.status}`);
+  const v2 = JSON.stringify({
+    format: "harmony-owner-bundle-v2",
+    files: Object.fromEntries(Object.entries(bundle.files).filter(([key]) => !key.includes("/") && !/^(timezone|ntp_servers|two_screen|multi_remote)/.test(key))),
+  });
+  const oldForm = await req(API, "/import", form({ target: "bundle", force: "1", payload: v2 }));
+  check(
+    "old bundle: a v2 bundle restores through the old form route with the old message",
+    oldForm.status === 200 && oldForm.text.includes("Backup bundle imported. Reboot when ready if Wi-Fi settings changed."),
+    oldForm.text.slice(0, 200),
+  );
+  const oldRaw = await rawPost("?target=bundle&force=1", v2);
+  check("old bundle: the same v2 bundle through the raw route reports an unknown source", oldRaw.status === 200 && oldRaw.json?.source === "unknown", oldRaw.text.slice(0, 200));
+  const formType = await rawPost("?target=bundle", "x=1", "application/x-www-form-urlencoded");
+  check("raw restore: a non-JSON content type is refused (403)", formType.status === 403, `got ${formType.status}`);
+  const noWifi = await rawPost("?target=wifi", "network={}");
+  check("raw restore: Wi-Fi stays on the form route (400)", noWifi.status === 400, `got ${noWifi.status}`);
+  const devicesOnly = await rawPost("?target=bundle&only=devices&force=1", exp.text);
+  check(
+    "devices only: restores the three lists and nothing else",
+    devicesOnly.status === 200 && devicesOnly.json?.restored?.length === 1 &&
+      /protocols/.test(devicesOnly.json.restored[0]),
+    devicesOnly.text.slice(0, 300),
+  );
+  await req(CTRL, "/reset", { method: "POST" });
 }
 
 // == home-control devices added in the Logitech app (#352) ==================

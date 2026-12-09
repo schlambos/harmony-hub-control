@@ -10,6 +10,7 @@ import app.melodious.protocol.model.HaStateEnvelope
 import app.melodious.protocol.model.HubConfigSnapshot
 import app.melodious.protocol.model.HubEndpoint
 import app.melodious.protocol.model.IrCaptureAnalysis
+import app.melodious.protocol.model.OwnerBundleRestoreResult
 import app.melodious.protocol.model.SavedBtDevice
 import app.melodious.protocol.model.SavedBtScript
 import app.melodious.protocol.catalog.BUILTIN_HUB_PROTOCOLS
@@ -714,12 +715,46 @@ class CodexHubRestClient(
         }
 
     /**
-     * `GET /export/bundle`: Downloads the complete `harmony-owner-bundle-v2` JSON backup.
+     * `GET /export/bundle`: Downloads the complete `harmony-owner-bundle-v3` JSON backup
+     * (older hubs send v2; both restore).
      */
     suspend fun downloadOwnerBundle(endpoint: HubEndpoint): String =
         withContext(Dispatchers.IO) {
             getRawText(endpoint, "/export/bundle")
         }
+
+    /**
+     * `POST /api/import?target=bundle`: restores a backup, sending the bundle as the raw
+     * JSON request body (no URL-encoding, up to the hub's 2 MiB limit). The hub decides
+     * what applies: a backup from the same hub restores everything; one from another
+     * hub keeps this hub's identity and Wi-Fi and skips Bluetooth pairings, and brings
+     * the Logitech account files only when [accounts] is set. [devicesOnly] restores
+     * the devices with their functions and protocols and nothing else; [force] restores
+     * on a hub that is not ready yet. A hub older than 2.6 has no such route and
+     * answers 404: restore through the form route there.
+     */
+    suspend fun restoreOwnerBundle(
+        endpoint: HubEndpoint,
+        bundleJson: String,
+        accounts: Boolean = false,
+        devicesOnly: Boolean = false,
+        force: Boolean = false,
+    ): OwnerBundleRestoreResult = withContext(Dispatchers.IO) {
+        val query = buildString {
+            append("target=bundle")
+            if (force) append("&force=1")
+            if (accounts) append("&accounts=1")
+            if (devicesOnly) append("&only=devices")
+        }
+        val reply = postJsonText(endpoint, "/api/import?$query", bundleJson)
+        OwnerBundleRestoreResult(
+            message = reply["message"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            source = reply["source"]?.jsonPrimitive?.contentOrNull ?: "unknown",
+            restored = (reply["restored"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty(),
+            skipped = (reply["skipped"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty(),
+            rebootRecommended = reply["rebootRecommended"]?.jsonPrimitive?.booleanOrNull ?: false,
+        )
+    }
 
     /** `GET /export/protocols` → protocol names the hub has. Throws on an unreadable reply. */
     suspend fun getHubProtocolNames(endpoint: HubEndpoint): List<String> = withContext(Dispatchers.IO) {
@@ -902,8 +937,16 @@ class CodexHubRestClient(
         path: String,
         body: JsonElement,
         client: OkHttpClient = httpClient,
+    ): JsonObject = postJsonText(endpoint, path, body.toString(), client)
+
+    /** POSTs `text` as the JSON body exactly as given (a backup is not re-serialized). */
+    private fun postJsonText(
+        endpoint: HubEndpoint,
+        path: String,
+        text: String,
+        client: OkHttpClient = httpClient,
     ): JsonObject {
-        val requestBody = body.toString().toRequestBody(JSON_MEDIA_TYPE)
+        val requestBody = text.toRequestBody(JSON_MEDIA_TYPE)
         val request = Request.Builder()
             .url("${endpoint.baseUrl}$path")
             .header("Cache-Control", "no-store")

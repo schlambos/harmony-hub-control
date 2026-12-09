@@ -10,13 +10,17 @@ export class ApiError extends Error {
   }
 }
 
-async function request(path, { method = "GET", body, form } = {}) {
+async function request(path, { method = "GET", body, form, rawBody } = {}) {
   // Hub state must never be served stale from the browser cache.
   const options = { method, cache: "no-store", headers: {} };
   if (form !== undefined) {
     const params = form instanceof URLSearchParams ? form : new URLSearchParams(form);
     options.headers["Content-Type"] = "application/x-www-form-urlencoded";
     options.body = params.toString();
+  } else if (rawBody !== undefined) {
+    // A body that is already JSON text, sent as it is (no re-encoding).
+    options.headers["Content-Type"] = "application/json";
+    options.body = String(rawBody);
   } else if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
@@ -154,6 +158,24 @@ export async function saveDeviceKeys({ deviceId, changes, reset = false }) {
 // (render_config_ready_json); POST /import refuses with 503 until ready.
 export function getConfigReady() {
   return request("/api/config-ready");
+}
+
+// The hub's version, API features and id. An older hub has no such route:
+// callers treat a failure as "no raw import, no hub id".
+export function getHubVersion() {
+  return request("/api/version");
+}
+
+// POST /api/import: the backup is the raw request body (no URL-encoding, so
+// it fits the hub's 2 MiB raw limit instead of 1 MiB of form). `options`:
+// force, accounts (also bring the Logitech account files), only ("devices").
+// The answer: { ok, message, source, restored[], skipped[], rebootRecommended }.
+export function postHubImport(target, rawText, { force = false, accounts = false, only = "" } = {}) {
+  const query = new URLSearchParams({ target });
+  if (force) query.set("force", "1");
+  if (accounts) query.set("accounts", "1");
+  if (only) query.set("only", only);
+  return request(`/api/import?${query.toString()}`, { method: "POST", rawBody: rawText });
 }
 
 // The hub's RF remotes: { pairing } while a pairing window is open, else
