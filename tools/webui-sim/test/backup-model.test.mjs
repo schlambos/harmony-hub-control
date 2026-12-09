@@ -5,13 +5,16 @@ import {
   CLOUD_DISABLE_VALUES,
   CLOUD_ENABLE_VALUES,
   IMPORT_LABELS,
+  MAX_IMPORT_BODY,
   MAX_REQUEST_BODY,
   REQUEST_WARN_BYTES,
   RESOURCES,
+  describeRestore,
   encodedImportSize,
   exportHref,
   formatBytes,
   preflightImport,
+  rawImportTarget,
   utf8ByteLength,
   validateImportPayload,
 } from "../public/js/views/backup-model.js";
@@ -36,7 +39,7 @@ describe("validateImportPayload — bundle", () => {
   it("rejects a bundle without DeviceList.json", () => {
     const result = validateImportPayload("bundle", '{"format":"harmony-owner-bundle-v2"}');
     assert.equal(result.ok, false);
-    assert.match(result.message, /harmony-owner-bundle-v1 or v2/);
+    assert.match(result.message, /harmony-owner-bundle-v1, v2 or v3/);
   });
 
   it("rejects non-object bundles", () => {
@@ -307,10 +310,13 @@ describe("export surface mirrors the hub", () => {
         "DeviceList.json", "FunctionList.json", "ProtocolList.json", "ActivityList.json",
         "MapList.json", "AutomationConfig.json", "mqtt-config.json", "wpa_supplicant.conf",
         "bt-devices.json", "activity-restrictions.json", "cloud-blocker.conf",
+        "timezone.conf and ntp_servers.conf", "two_screen.conf and multi_remote.conf",
+        "resources/ (remote settings, favourites, capabilities, backgrounds)",
+        "account/ (Logitech-era account files)",
       ],
     );
     assert.deepEqual(BUNDLE_FILES.filter((f) => f.secret).map((f) => f.name), [
-      "mqtt-config.json", "wpa_supplicant.conf",
+      "mqtt-config.json", "wpa_supplicant.conf", "account/ (Logitech-era account files)",
     ]);
   });
 
@@ -369,5 +375,52 @@ describe("validateImportPayload — time restrictions", () => {
     assert.deepEqual(validateImportPayload("bundle", BUNDLE_V2), { ok: true });
     assert.equal(validateImportPayload("bundle", bundle(file({ 100: [{ days: ["sat"], start: "7:00", end: "09:00" }] }))).message,
       "Activity 100: Time 1 needs a start and an end, as HH:MM.");
+  });
+});
+
+describe("raw restore (model)", () => {
+  const v3 = (hubId, files = {}) => JSON.stringify({
+    format: "harmony-owner-bundle-v3", formatVersion: 3, source: { hubId },
+    files: { "DeviceList.json": "{}", "bt-devices.json": "{}", "account/preferences": "{}", ...files },
+  });
+
+  it("takes every JSON target on the raw path, but not Wi-Fi or the cloud blocker", () => {
+    for (const target of ["bundle", "devices", "functions", "protocols", "activities", "maps", "automation", "mqtt", "bluetooth", "restrictions"]) {
+      assert.equal(rawImportTarget(target), true, target);
+    }
+    assert.equal(rawImportTarget("wifi"), false);
+    assert.equal(rawImportTarget("cloud"), false);
+  });
+
+  it("measures a raw restore against 2 MiB and a form restore against 1 MiB", () => {
+    const big = JSON.stringify({ format: "harmony-owner-bundle-v3", files: { "DeviceList.json": "{" + "a".repeat(1_200_000) + "}" } });
+    assert.equal(preflightImport("bundle", big, { raw: true }).valid, true);
+    assert.equal(preflightImport("bundle", big).valid, false, "URL-encoded it is over the form limit");
+    assert.equal(MAX_IMPORT_BODY, 2 * 1024 * 1024);
+  });
+
+  it("tells the same hub, another hub and an older backup apart", () => {
+    assert.equal(describeRestore(v3("1"), "1").relation, "same-hub");
+    assert.equal(describeRestore(v3("2"), "1").relation, "other-hub");
+    assert.equal(describeRestore(JSON.stringify({ format: "harmony-owner-bundle-v2", files: { "DeviceList.json": "{}" } }), "1").relation, "unknown");
+    assert.equal(describeRestore(v3("2"), "").relation, "unknown", "no hub id to compare");
+    assert.equal(describeRestore("not json", "1"), null);
+  });
+
+  it("skips Bluetooth and Wi-Fi from another hub, and brings account files only when asked", () => {
+    const other = describeRestore(v3("2"), "1");
+    assert.ok(other.skip.some((t) => /^Wi-Fi/.test(t)));
+    assert.ok(other.skip.some((t) => /^Bluetooth/.test(t)));
+    assert.ok(other.skip.some((t) => /^Logitech account files/.test(t)));
+    const asked = describeRestore(v3("2"), "1", { accounts: true });
+    assert.ok(asked.restore.some((t) => /Logitech account files.*policymgr/.test(t)));
+    const same = describeRestore(v3("1"), "1");
+    assert.deepEqual(same.skip, []);
+    assert.ok(same.restore.includes("Wi-Fi") && same.restore.includes("Bluetooth devices") && same.restore.includes("Logitech account files"));
+  });
+
+  it("restores only the three lists for devices only", () => {
+    const plan = describeRestore(v3("1"), "1", { devicesOnly: true });
+    assert.deepEqual(plan.restore, ["Devices, functions and protocols"]);
   });
 });

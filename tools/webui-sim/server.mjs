@@ -22,7 +22,7 @@ import {
 import { LIMITS, isSafeLabel } from "./public/js/views/ir-model.js";
 import { MAX_ACTIVITIES, isRestrictableId, normalizeWindows, restrictedAt } from "./public/js/views/restrictions-model.js";
 import { validateStatic } from "./public/js/views/ethernet-model.js";
-import { IMPORT_LABELS, validateImportPayload } from "./public/js/views/backup-model.js";
+import { IMPORT_LABELS, MAX_IMPORT_BODY, describeRestore, rawImportTarget, validateImportPayload } from "./public/js/views/backup-model.js";
 import { isPairingHost, pairingKindOf } from "./public/js/views/pairing-model.js";
 import { MAX_SLOTS, parseProfile, slotCommand, slotOf } from "./public/js/views/androidtv-inputs-model.js";
 import {
@@ -3262,7 +3262,9 @@ function handleExport(res, pathname) {
   }
   if (pathname === "/export/bundle") {
     sendJson(res, 200, {
-      format: "harmony-owner-bundle-v2",
+      format: "harmony-owner-bundle-v3",
+      formatVersion: 3,
+      source: { hubId: SIM_HUB_ID },
       simulated: true,
       "ActivityList.json": state.activityList,
       "MapList.json": state.mapList,
@@ -3288,6 +3290,7 @@ function handleExport(res, pathname) {
    only application/json, and a browser's Origin, when sent, must be this
    host. */
 const SAME_ORIGIN_JSON_ROUTES = new Set([
+  "POST /api/import",
   "POST /api/multi-remote", "POST /api/remote-unpair", "POST /api/remote-background", "POST /api/usb-eth",
   "POST /api/remote-images", "POST /api/activity-icon", "POST /api/favorites",
   "POST /api/activity-restrictions",
@@ -3345,6 +3348,61 @@ function handleImportForm(res, params) {
   res.end(`<!doctype html><html><body><div class='msg'>${escaped}</div></body></html>`);
 }
 
+/* The simulated hub's id, as GET /api/version reports it and a bundle's
+   source.hubId is compared with. */
+const SIM_HUB_ID = "20263244";
+
+/* POST /api/import: the backup as the raw JSON body. Like the hub, it checks
+   the shape and readiness, then answers what it restored and skipped; like
+   handleImportForm, it writes nothing. */
+function handleImportRaw(res, params) {
+  const target = String(params.target || "bundle");
+  const raw = String(params.__raw ?? "").trim();
+  if (!rawImportTarget(target)) {
+    sendJson(res, 400, { ok: false, error: "Unknown or unsupported import target. Wi-Fi and the cloud blocker go through /import." });
+    return;
+  }
+  if (!raw) {
+    sendJson(res, 400, { ok: false, error: "The request has no backup in its body." });
+    return;
+  }
+  if (Buffer.byteLength(raw) > MAX_IMPORT_BODY) {
+    sendJson(res, 413, { ok: false, error: "request body is too large for this hub" });
+    return;
+  }
+  const shape = validateImportPayload(target, raw);
+  if (!shape.ok) {
+    sendJson(res, 400, { ok: false, error: shape.message });
+    return;
+  }
+  const notReady = SIM_READY_TARGETS.has(target) && !simConfigReady.ready;
+  if (notReady && params.force !== "1") {
+    sendJson(res, 503, { ok: false, error: simConfigReady.message });
+    return;
+  }
+  let restored = [IMPORT_LABELS[target]];
+  let skipped = [];
+  let source = "unknown";
+  if (target === "bundle") {
+    const plan = describeRestore(raw, SIM_HUB_ID, { accounts: params.accounts === "1", devicesOnly: params.only === "devices" });
+    if (plan) {
+      source = plan.relation;
+      restored = plan.restore;
+      skipped = plan.skip;
+    }
+  }
+  sendJson(res, 200, {
+    ok: true,
+    message: `Imported ${IMPORT_LABELS[target]} (simulated: nothing was written).`,
+    target,
+    source,
+    forced: notReady,
+    rebootRecommended: false,
+    restored,
+    skipped,
+  });
+}
+
 async function handleApi(req, res, pathname, url) {
   if (req.method === "POST" && pathname === "/api/ha-state") {
     await handleHaStatePost(req, res);
@@ -3363,6 +3421,9 @@ async function handleApi(req, res, pathname, url) {
     return;
   }
   switch (route) {
+    case "POST /api/import":
+      handleImportRaw(res, params);
+      return;
     case "GET /api/activity-config":
       handleActivityConfig(res);
       return;
@@ -3835,8 +3896,9 @@ async function handleApi(req, res, pathname, url) {
         features: [
           "activity-save", "activity-sync", "catalog-import", "device-commands",
           "androidtv-devices", "androidtv-inputs", "device-screen", "device-settings", "favorites", "ha-devices", "ha-devices-v2",
-          "ha-state", "irdb-import", "remote-background", "remote-pair", "remote-images", "switch2-wake"
+          "ha-state", "import-raw", "irdb-import", "remote-background", "remote-pair", "remote-images", "switch2-wake"
         ],
+        hubId: SIM_HUB_ID,
         catalogProtocols: { bundled: true, builtin: BUILTIN_SIM_PROTOCOLS.map((p) => p.Name) }
       });
       return;

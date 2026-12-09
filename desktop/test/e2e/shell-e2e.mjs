@@ -395,7 +395,7 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
     assert.equal(saveCalls.length, 1, "Download should trigger showSaveDialogSync");
     assert.equal(saveCalls[0].defaultPath, "harmony-owner-bundle.json");
     assert.ok(bundleData, "the download is saved whole");
-    assert.equal(bundleData.format, "harmony-owner-bundle-v2");
+    assert.equal(bundleData.format, "harmony-owner-bundle-v3");
 
     // 4. Desktop Settings (⌘, / Menu -> Settings…)
     await electronApp.evaluate(({ Menu }) => {

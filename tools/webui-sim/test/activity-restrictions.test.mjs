@@ -202,7 +202,8 @@ describe("codex_webui /api/activity-restrictions", { skip: !haveCc && "no C comp
     assert.deepEqual(none.body, { version: 1, activities: {} });
     assert.match(none.headers, /filename="activity-restrictions\.json"/);
     assert.deepEqual(saved.body, { version: 1, activities: { 100: [SAT_SUN_FILE] } });
-    assert.equal(bundle.body.format, "harmony-owner-bundle-v2");
+    assert.equal(bundle.body.format, "harmony-owner-bundle-v3");
+    assert.equal(bundle.body.formatVersion, 3);
     assert.deepEqual(JSON.parse(bundle.body.files["activity-restrictions.json"]), saved.body);
     runHarness(harness.bin, [["POST", JSON_TYPE, null, { activityId: "100", windows: [] }]]);
   });

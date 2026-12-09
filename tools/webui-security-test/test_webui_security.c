@@ -265,7 +265,10 @@ static void test_b3(void) {
         char bbuf[2048];
         size_t n = 0;
         if (tf) {
-            bundle_value_secret(tf, "mqtt-config.json", MQTT_CONFIG, 0, 1);
+            struct bundle_out bo;
+            bo.f = tf;
+            bo.count = 0;
+            bundle_emit_secret_file(&bo, "mqtt-config.json", MQTT_CONFIG, 1);
             fflush(tf);
             rewind(tf);
             n = fread(bbuf, 1, sizeof(bbuf) - 1, tf);

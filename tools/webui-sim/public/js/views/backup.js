@@ -1,8 +1,9 @@
 /* Backup view: owner-bundle restore points, per-resource exports, and a
    guarded /import restore with client-side shape and size preflight.
    Exports are direct same-origin anchors (the hub streams the files).
-   Restores POST form-urlencoded through postHubForm — never JSON — and
-   every target passes a two-step dangerGuard; DeviceList.json and the
+   A hub that offers "import-raw" (GET /api/version) takes the backup as a raw
+   JSON body (postHubImport: no URL-encoding, 2 MiB limit); an older hub still
+   gets the form POST through postHubForm. Every target passes a two-step dangerGuard; DeviceList.json and the
    full bundle additionally demand a typed phrase, because both write
    DeviceList.json — the file that carries IsKeyboardAssociated and other
    paired-remote Bluetooth flags. A foreign list can reset those flags and
@@ -16,17 +17,19 @@
    force=1, the way out when the hub can never become ready.
    Safe DOM only: dynamic values go through textContent / el(). */
 
-import { getConfigReady, getPairing, postHubForm, getText } from "../api.js";
+import { getConfigReady, getHubVersion, getPairing, postHubForm, postHubImport, getText } from "../api.js";
 import { clear, dangerGuard, el, notice, setText, viewHead } from "../setup-kit.js";
 import {
   BUNDLE_FILES,
   FORCE_CONSEQUENCE,
   IMPORT_LABELS,
   RESOURCES,
+  describeRestore,
   exportHref,
   formatBytes,
   importReadiness,
   preflightImport,
+  rawImportTarget,
   readyPollDelay,
   utf8ByteLength,
 } from "./backup-model.js";
@@ -46,7 +49,7 @@ const DEVICES_PHRASE = "replace devices";
 const BUNDLE_PHRASE = "replace everything";
 
 const TARGET_HINTS = {
-  bundle: "Replaces every resource and setting file on the hub, including Wi-Fi and the cloud blocker flag. A bundle that embeds a cloud-blocker.conf disable value (0/off/false/disabled) is rejected before upload.",
+  bundle: "Replaces every resource and setting file on the hub. A backup from this same hub comes back whole; one from a different hub keeps this hub's own identity, Wi-Fi and remote pairings and skips Bluetooth pairings. A bundle that embeds a cloud-blocker.conf disable value (0/off/false/disabled) is rejected before upload.",
   devices: "This import is the hub's only writer of DeviceList.json. A foreign list can reset Bluetooth IsKeyboardAssociated flags and stop the paired remote from transmitting for those devices.",
   wifi: "Saved immediately; the new network only takes effect after a reboot.",
   cloud: "Only values that enable the blocker (1, on, true, enabled) are accepted here — this page never sends 0/off.",
@@ -54,7 +57,7 @@ const TARGET_HINTS = {
 };
 
 const PLACEHOLDERS = {
-  bundle: '{"format":"harmony-owner-bundle-v2","files":{ … }}',
+  bundle: '{"format":"harmony-owner-bundle-v3","source":{"hubId":"…"},"files":{ … }}',
   devices: '{"DevicesWithFeatures":[ … ]}',
   functions: '{"FunctionMaps":[ … ]}',
   protocols: '{"Protocols":[ … ]}',
@@ -68,12 +71,15 @@ const PLACEHOLDERS = {
   restrictions: '{"version":1,"activities":{"<id>":[{"days":["sat","sun"],"start":"06:00","end":"09:00"}]}}',
 };
 
-function consequenceFor(target) {
+function consequenceFor(target, devicesOnly = false) {
+  if (devicesOnly) {
+    return "Replaces DeviceList.json, FunctionList.json and ProtocolList.json from the backup and leaves everything else as it is. A wrong list can reset Bluetooth IsKeyboardAssociated flags and stop the paired remote from transmitting for those devices. An automatic backup of the current lists is kept on the hub's flash first.";
+  }
   switch (target) {
     case "devices":
       return "Replaces DeviceList.json — the hub's only writer of that file. A wrong list can reset Bluetooth IsKeyboardAssociated flags and stop the paired remote from transmitting for those devices. An automatic backup of the current list is kept on the hub's 5 MiB flash first.";
     case "bundle":
-      return "Overwrites every resource and setting on the hub: devices, functions, protocols, activities, maps, automation, MQTT, Wi-Fi, Bluetooth, time restrictions, and the cloud blocker flag. A bundle that tries to disable the cloud blocker is rejected before upload. Wi-Fi changes apply on reboot.";
+      return "Overwrites the resources and settings on the hub with the backup's: devices, functions, protocols, activities, maps, automation, MQTT, time zone, remote settings and backgrounds and, from this same hub, Wi-Fi, Bluetooth and the Logitech account files. A backup from a different hub keeps this hub's own identity and Wi-Fi. A bundle that tries to disable the cloud blocker is rejected before upload. Wi-Fi changes apply on reboot.";
     case "wifi":
       return "Overwrites wpa_supplicant.conf. It is saved immediately but only takes effect after a reboot — a wrong PSK drops the hub off the network.";
     case "cloud":
@@ -209,6 +215,23 @@ export function createBackupView(section) {
     },
   });
 
+  /* What the hub offers: raw import and its own id (null for an older hub). */
+  let hubInfo = null;
+
+  const accountsBox = el("input", { attrs: { type: "checkbox", id: "backupAccounts" } });
+  const accountsRow = el("label", {
+    attrs: { for: "backupAccounts" },
+    children: [accountsBox, el("span", { text: " Also bring the Logitech account files" })],
+  });
+  accountsRow.hidden = true;
+  const devicesOnlyBox = el("input", { attrs: { type: "checkbox", id: "backupDevicesOnly" } });
+  const devicesOnlyRow = el("label", {
+    attrs: { for: "backupDevicesOnly" },
+    children: [devicesOnlyBox, el("span", { text: " Devices only (with their functions and protocols)" })],
+  });
+  devicesOnlyRow.hidden = true;
+  const planBox = el("div", { className: "setup-status", attrs: { id: "backupPlan", role: "status", "aria-live": "polite" } });
+
   const readinessBox = el("div", {
     className: "setup-status",
     attrs: { id: "backupReadiness", role: "status", "aria-live": "polite" },
@@ -267,6 +290,9 @@ export function createBackupView(section) {
         className: "setup-field-hint",
         text: "Loading a file only puts its contents in the box above for review — nothing is uploaded until you confirm a restore.",
       }),
+      planBox,
+      devicesOnlyRow,
+      accountsRow,
       readinessBox,
       preflightBox,
       guardSlot,
@@ -292,9 +318,39 @@ export function createBackupView(section) {
       }));
       return;
     }
-    const check = preflightImport(target, payload);
+    const check = preflightImport(target, payload, { raw: useRaw(target) });
     const kind = check.level === "error" ? "error" : check.level === "warn" ? "warn" : "ok";
     preflightBox.appendChild(notice(kind, check.message));
+  }
+
+  function useRaw(target) {
+    return Boolean(hubInfo && hubInfo.raw && rawImportTarget(target));
+  }
+
+  /* The Restore screen says which case applies — this hub's own backup, another
+     hub's, or an older one that doesn't say — and what will be skipped. */
+  function renderPlan() {
+    clear(planBox);
+    accountsRow.hidden = true;
+    devicesOnlyRow.hidden = true;
+    if (targetSelect.value !== "bundle" || !payloadArea.value.trim() || !useRaw("bundle")) return;
+    const devicesOnly = devicesOnlyBox.checked;
+    const plan = describeRestore(payloadArea.value, hubInfo.hubId, { accounts: accountsBox.checked, devicesOnly });
+    if (!plan) return;
+    devicesOnlyRow.hidden = false;
+    accountsRow.hidden = devicesOnly || !plan.hasAccountFiles || plan.relation === "same-hub";
+    const headline = plan.relation === "same-hub"
+      ? "This backup was taken on this hub, so everything in it is restored, including Bluetooth devices and the Logitech account files."
+      : plan.relation === "other-hub"
+        ? `This backup was taken on a different hub (${plan.sourceId}). This hub keeps its own identity, Wi-Fi and remote pairings, and the other hub's Bluetooth pairings are skipped.`
+        : "This backup doesn't say which hub it came from (it is an older backup). It restores as older versions did, Wi-Fi and Bluetooth devices included. If it came from a different hub, restore devices only, or remove the Bluetooth devices afterwards.";
+    planBox.appendChild(notice(plan.relation === "other-hub" ? "warn" : "ok", headline));
+    planBox.appendChild(el("p", { className: "help", text: "Will be restored:" }));
+    planBox.appendChild(el("ul", { className: "help", children: plan.restore.map((t) => el("li", { text: t })) }));
+    if (plan.skip.length) {
+      planBox.appendChild(el("p", { className: "help", text: "Will be skipped:" }));
+      planBox.appendChild(el("ul", { className: "help", children: plan.skip.map((t) => el("li", { text: t })) }));
+    }
   }
 
   function renderResult(kind, message) {
@@ -431,18 +487,31 @@ export function createBackupView(section) {
     const target = targetSelect.value;
     const payload = payloadArea.value;
     const gen = ++generation;
-    const check = preflightImport(target, payload);
+    const raw = useRaw(target);
+    const check = preflightImport(target, payload, { raw });
     if (!check.valid) {
       renderResult("error", check.message);
       return;
     }
-    const fields = readinessLock().force ? { target, payload, force: "1" } : { target, payload };
+    const force = readinessLock().force;
     renderResult("ok", `Sending ${formatBytes(check.requestBytes)} to the hub…`);
     setBusy(true);
     try {
-      const reply = await postHubForm("/import", fields);
+      let reply;
+      if (raw) {
+        reply = await postHubImport(target, payload, {
+          force,
+          accounts: target === "bundle" && accountsBox.checked && !accountsRow.hidden,
+          only: target === "bundle" && devicesOnlyBox.checked ? "devices" : "",
+        });
+        reply.msg = reply.message;
+      } else {
+        reply = await postHubForm("/import", force ? { target, payload, force: "1" } : { target, payload });
+      }
       if (gen !== generation) return;
       renderResult("ok", reply.msg || `${IMPORT_LABELS[target]} imported.`);
+      if (Array.isArray(reply.restored) && reply.restored.length) appendResultLine(`Restored: ${reply.restored.join("; ")}.`);
+      if (Array.isArray(reply.skipped) && reply.skipped.length) appendResultLine(`Skipped: ${reply.skipped.join("; ")}.`);
       await verifyExport(target, gen);
       if (target === "bundle" || target === "devices") await listPairable(gen);
     } catch (error) {
@@ -467,6 +536,7 @@ export function createBackupView(section) {
     clear(guardSlot);
     const target = targetSelect.value;
     const forcing = readinessLock().force;
+    const devicesOnly = target === "bundle" && devicesOnlyBox.checked && !devicesOnlyRow.hidden;
     guardButton = el("button", {
       className: "btn btn-danger",
       attrs: { type: "button" },
@@ -476,9 +546,9 @@ export function createBackupView(section) {
     readinessShown = null;
     guardSlot.appendChild(guardButton);
     guard = dangerGuard(guardButton, {
-      consequence: forcing ? `${FORCE_CONSEQUENCE} ${consequenceFor(target)}` : consequenceFor(target),
+      consequence: forcing ? `${FORCE_CONSEQUENCE} ${consequenceFor(target, devicesOnly)}` : consequenceFor(target, devicesOnly),
       confirmLabel: "Confirm restore",
-      typedPhrase: target === "devices" ? DEVICES_PHRASE : target === "bundle" ? BUNDLE_PHRASE : undefined,
+      typedPhrase: target === "devices" || devicesOnly ? DEVICES_PHRASE : target === "bundle" ? BUNDLE_PHRASE : undefined,
       onConfirm: runImport,
     });
     renderReadiness();
@@ -487,9 +557,35 @@ export function createBackupView(section) {
   targetSelect.addEventListener("change", () => {
     renderTargetHint();
     renderPreflight();
+    renderPlan();
     rebuildGuard();
   });
-  payloadArea.addEventListener("input", renderPreflight);
+  payloadArea.addEventListener("input", () => {
+    renderPreflight();
+    renderPlan();
+  });
+  accountsBox.addEventListener("change", renderPlan);
+  devicesOnlyBox.addEventListener("change", () => {
+    renderPlan();
+    rebuildGuard();
+  });
+
+  /* Whether the hub takes a raw JSON restore, and which hub it is: an older
+     hub answers 404 and keeps the form path. */
+  async function loadHubInfo() {
+    try {
+      const version = await getHubVersion();
+      hubInfo = {
+        raw: Array.isArray(version.features) && version.features.includes("import-raw"),
+        hubId: String(version.hubId ?? ""),
+      };
+    } catch {
+      hubInfo = null;
+    }
+    if (!shown) return;
+    renderPreflight();
+    renderPlan();
+  }
 
   fileInput.addEventListener("change", () => {
     const file = fileInput.files && fileInput.files[0];
@@ -498,6 +594,7 @@ export function createBackupView(section) {
     reader.onload = () => {
       payloadArea.value = String(reader.result ?? "");
       renderPreflight();
+      renderPlan();
     };
     reader.onerror = () => renderResult("error", `Could not read ${file.name}.`);
     reader.readAsText(file);
@@ -515,6 +612,7 @@ export function createBackupView(section) {
   renderPreflight();
   rebuildGuard();
   refreshReadiness();
+  loadHubInfo();
 
   return {
     onShow() {
@@ -523,6 +621,7 @@ export function createBackupView(section) {
       readyPolls = 0;
       renderPreflight();
       refreshReadiness();
+      loadHubInfo();
     },
     onHide() {
       generation += 1;

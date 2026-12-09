@@ -10,8 +10,17 @@ import { MAX_ACTIVITIES, isRestrictableId, normalizeWindows } from "./restrictio
 
 /* Mirrors #define MAX_REQUEST_BODY (1024 * 1024) in codex_webui.c: the
    whole form-urlencoded body (target + URL-encoded payload) must fit.
-   Larger bodies are truncated server-side and the import is rejected. */
+   Larger bodies are truncated server-side and the import is rejected. The
+   raw path (POST /api/import) sends the backup as it is, so it only has to
+   fit MAX_IMPORT_BODY. */
 export const MAX_REQUEST_BODY = 1024 * 1024;
+export const MAX_IMPORT_BODY = 2 * 1024 * 1024;
+
+/* The targets the raw path takes: every one but Wi-Fi and the cloud blocker,
+   whose payloads are not JSON and stay on the form route. */
+export function rawImportTarget(target) {
+  return target !== "wifi" && target !== "cloud" && (target === "bundle" || RESOURCES.some((r) => r.target === target));
+}
 
 /* Start warning as the encoded request approaches the limit. */
 export const REQUEST_WARN_BYTES = 900 * 1024;
@@ -33,7 +42,8 @@ export const RESOURCES = [
   { target: "restrictions", file: "activity-restrictions.json", kind: "settings", secret: false, desc: "When activities can't be started" },
 ];
 
-/* File keys embedded by send_bundle_download(), in emission order. */
+/* File keys embedded by send_bundle_download(), in emission order. v3 adds
+   the groups below the first eleven (they are one line each in the list). */
 export const BUNDLE_FILES = [
   { name: "DeviceList.json", secret: false },
   { name: "FunctionList.json", secret: false },
@@ -46,6 +56,10 @@ export const BUNDLE_FILES = [
   { name: "bt-devices.json", secret: false },
   { name: "activity-restrictions.json", secret: false },
   { name: "cloud-blocker.conf", secret: false },
+  { name: "timezone.conf and ntp_servers.conf", secret: false },
+  { name: "two_screen.conf and multi_remote.conf", secret: false },
+  { name: "resources/ (remote settings, favourites, capabilities, backgrounds)", secret: false },
+  { name: "account/ (Logitech-era account files)", secret: true },
 ];
 
 /* Mirrors import_label_for_target() in codex_webui.c. */
@@ -290,13 +304,14 @@ export function validateImportPayload(target, payload) {
   if (target === "bundle") {
     if (
       looksLikeJsonObject(text) &&
-      (text.includes("harmony-owner-bundle-v1") || text.includes("harmony-owner-bundle-v2")) &&
+      (text.includes("harmony-owner-bundle-v1") || text.includes("harmony-owner-bundle-v2") ||
+        text.includes("harmony-owner-bundle-v3")) &&
       text.includes("\"DeviceList.json\"")
     ) {
       const cloud = validateBundleCloudBlocker(text);
       return cloud.ok ? validateBundleRestrictions(text) : cloud;
     }
-    return fail("Bundle import must be a harmony-owner-bundle-v1 or v2 JSON export.");
+    return fail("Bundle import must be a harmony-owner-bundle-v1, v2 or v3 JSON export.");
   }
 
   if (target === "wifi") {
@@ -330,33 +345,84 @@ export function validateImportPayload(target, payload) {
   return { ok: true };
 }
 
+/* What a bundle restore will do on this hub, for the Restore screen. `bundleText`
+   is the pasted bundle; `hubId` this hub's id ("" when it can't be read).
+   relation: "same-hub" | "other-hub" | "unknown" (an older backup, or no hub
+   id to compare). Mirrors bundle_restore() in codex_webui.c; the hub's answer
+   after the restore is the record of what it really did. */
+export function describeRestore(bundleText, hubId, { accounts = false, devicesOnly = false } = {}) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(bundleText ?? ""));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const files = parsed.files && typeof parsed.files === "object" ? parsed.files : parsed;
+  const has = (key) => typeof files[key] === "string" && files[key].length > 0;
+  const sourceId = String(parsed.source?.hubId ?? "");
+  const relation = sourceId && hubId ? (sourceId === String(hubId) ? "same-hub" : "other-hub") : "unknown";
+  const hasAccountFiles = ["account/Context.json", "account/preferences", "account/statedigest", "account/policymgr.json"].some(has);
+  const version = Number(parsed.formatVersion) || (/-v3$/.test(String(parsed.format)) ? 3 : /-v2$/.test(String(parsed.format)) ? 2 : 1);
+  const restore = [];
+  const skip = [];
+  if (devicesOnly) {
+    restore.push("Devices, functions and protocols");
+    skip.push("Everything else: activities, button maps, settings, Wi-Fi, Bluetooth, account files");
+    return { relation, version, sourceId, hasAccountFiles, restore, skip };
+  }
+  restore.push("Devices, functions, protocols, activities, button maps, automation, MQTT");
+  if (relation === "other-hub") {
+    skip.push("Wi-Fi: this hub keeps its own network");
+    if (has("bt-devices.json")) skip.push("Bluetooth devices: pairings do not transfer between hubs");
+  } else {
+    restore.push("Wi-Fi");
+    if (has("bt-devices.json")) restore.push("Bluetooth devices");
+  }
+  const extras = [];
+  if (has("timezone.conf")) extras.push("time zone");
+  if (has("ntp_servers.conf")) extras.push("NTP servers");
+  if (has("two_screen.conf") || has("multi_remote.conf")) extras.push("two-screen and multi-remote settings");
+  if (Object.keys(files).some((k) => k.startsWith("resources/"))) extras.push("remote settings, favourites and backgrounds");
+  if (extras.length) restore.push(extras.join(", ").replace(/^./, (c) => c.toUpperCase()));
+  if (hasAccountFiles) {
+    if (relation === "same-hub") restore.push("Logitech account files");
+    else if (accounts) restore.push("Logitech account files (this hub keeps its own id; policymgr.json comes with them)");
+    else skip.push("Logitech account files (tick the box below to bring them)");
+  }
+  return { relation, version, sourceId, hasAccountFiles, restore, skip };
+}
+
 /** Full client preflight for a restore: shape + encoded request size.
     Returns { valid, level: "ok"|"warn"|"error", message, payloadBytes,
     requestBytes }. level drives the notice color in the view. */
-export function preflightImport(target, payload) {
+export function preflightImport(target, payload, { raw: rawPath = false } = {}) {
   const raw = String(payload ?? "");
   const payloadBytes = utf8ByteLength(raw.trim());
-  const requestBytes = encodedImportSize(target, raw);
-  const sizeNote = `Request size ${formatBytes(requestBytes)} of the 1 MiB limit.`;
+  /* The raw path sends the payload as it is; the form path URL-encodes it. */
+  const requestBytes = rawPath ? payloadBytes : encodedImportSize(target, raw);
+  const limit = rawPath ? MAX_IMPORT_BODY : MAX_REQUEST_BODY;
+  const limitName = rawPath ? "2 MiB" : "1 MiB";
+  const sizeNote = `Request size ${formatBytes(requestBytes)} of the ${limitName} limit.`;
 
   const shape = validateImportPayload(target, raw);
   if (!shape.ok) {
     return { valid: false, level: "error", message: shape.message, payloadBytes, requestBytes };
   }
-  if (requestBytes > MAX_REQUEST_BODY) {
+  if (requestBytes > limit) {
     return {
       valid: false,
       level: "error",
-      message: `Encoded request would be ${formatBytes(requestBytes)} — over the hub's 1 MiB body limit, which rejects it outright. Import one resource at a time instead.`,
+      message: `${rawPath ? "The backup" : "Encoded request"} would be ${formatBytes(requestBytes)} — over the hub's ${limitName} body limit, which rejects it outright. Import one resource at a time instead.`,
       payloadBytes,
       requestBytes,
     };
   }
-  if (requestBytes >= REQUEST_WARN_BYTES) {
+  if (requestBytes >= (rawPath ? limit * 0.9 : REQUEST_WARN_BYTES)) {
     return {
       valid: true,
       level: "warn",
-      message: `Shape looks right, but the encoded request is ${formatBytes(requestBytes)} — close to the 1 MiB limit the hub enforces. If it fails, import the resources one at a time.`,
+      message: `Shape looks right, but the ${rawPath ? "backup" : "encoded request"} is ${formatBytes(requestBytes)} — close to the ${limitName} limit the hub enforces. If it fails, import the resources one at a time.`,
       payloadBytes,
       requestBytes,
     };

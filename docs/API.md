@@ -14,7 +14,9 @@ The transactional activity save endpoint and the catalog import accept
 `application/json`. JSON responses use `ok: true` on success and
 `ok: false` with `error` on failure. Request bodies are limited to
 1 MiB (`MAX_REQUEST_BODY`); an oversized body gets
-`413 Payload Too Large`.
+`413 Payload Too Large`. The one exception is `POST /api/import`, which takes
+a backup as a raw JSON body of up to 2 MiB (`MAX_IMPORT_BODY`; see
+[Backup bundle](#backup-bundle-and-restore)).
 
 ## Pages and assets
 
@@ -1976,9 +1978,79 @@ the authenticated caller receives the full unredacted files. Importing a
 redacted Wi-Fi or MQTT payload (single-file or bundle) keeps the password
 already stored on the hub.
 
-The full bundle format is `harmony-owner-bundle-v2` and includes
-`ActivityList.json`, `MapList.json`, and `AutomationConfig.json`. Version 1
-bundles remain importable and leave those three resources unchanged.
+### Backup bundle and restore
+
+The full bundle format is `harmony-owner-bundle-v3`:
+
+```json
+{"format":"harmony-owner-bundle-v3","formatVersion":3,
+ "source":{"hubId":"<this hub's /data/codex/hub_id>"},
+ "files":{"DeviceList.json":"...", "...":"..."}}
+```
+
+Every member is a string. Version 3 carries what versions 1 and 2 did, plus
+the source hub's ID and:
+
+| Member | Holds |
+| --- | --- |
+| `timezone.conf`, `ntp_servers.conf` | The time zone and custom NTP servers. |
+| `two_screen.conf`, `multi_remote.conf` | The two-screen and multi-remote settings (never the patched `hal_remotes` binary: the installer owns that). |
+| `resources/<name>` | `Settings.json` (remote settings), `ContentUser.json`, `CD_*.json`, `CS_*.json` (favourites and content), `CapabilityList.json`, `index.json` (the resource index, without its `Context` entry) and the custom backgrounds `<accountId>_*.png` (base64). |
+| `account/Context.json`, `account/preferences`, `account/statedigest`, `account/policymgr.json` | The Logitech-era account files. They hold tokens: treat the bundle as secret material. A restore writes them `0600` and never logs them. |
+
+Version 2 bundles (members under `files`, no `source`) and version 1 bundles
+(members at the top level) restore as they always did. A bundle without a
+`source.hubId` is reported as `source: "unknown"`.
+
+**Same hub or another hub.** A restore compares `source.hubId` with this
+hub's own ID:
+
+- *Same hub* (for example after a reflash): everything is restored,
+  including Wi-Fi, Bluetooth devices and the account files.
+- *Another hub*: Bluetooth pairings (`bt-devices.json`: link keys do not
+  transfer) and Wi-Fi are skipped, and the hub keeps its own `hub_id`,
+  `remoteId` and identity. The account files are restored only with
+  `accounts=1`. Then `account/preferences` and `account/statedigest` have the
+  source's numeric ID replaced by this hub's (`remoteId` stays a number), the
+  state digest's running activity is reset, and `account/policymgr.json` must
+  come with `preferences`: without it the engine answers every request
+  `401 Policy lookup failed on server` offline, so `preferences` is left
+  alone when neither the bundle nor the hub has one.
+- *Unknown* (an older bundle): restored as before, Wi-Fi and Bluetooth
+  included.
+
+The resource index is merged, never replaced: only entries for files the
+restore wrote come from the bundle. Restored remote settings, backgrounds
+and account files are read at the next boot.
+
+**`POST /api/import?target=<target>`** takes the backup as the raw request
+body (`Content-Type: application/json`), so it needs no URL-encoding (which
+grew a 600 KB bundle to 98% of the 1 MiB form limit). Targets are those of
+`/import` except `wifi` and `cloud`. Query options: `force=1` (restore on a
+hub that is not ready), `accounts=1` (also bring the Logitech account
+files from another hub), `only=devices` (a bundle: restore only the device,
+function and protocol lists, then reload the engine). One restore runs at
+a time: a second gets `503` (`"reason":"busy"`). Answer:
+
+```json
+{"ok":true,"message":"Backup bundle imported. ...","target":"bundle",
+ "source":"other-hub","forced":false,"rebootRecommended":true,
+ "restored":["Devices, functions and protocols","..."],
+ "skipped":["Wi-Fi (this hub keeps its own network)","..."]}
+```
+
+Failures answer `{"ok":false,"error":"..."}` with `400` (the backup is
+malformed; nothing was written), `503` (not ready, or busy) or `500`. A hub
+that offers it lists `import-raw` in `GET /api/version` `features` and
+reports its own `hubId` there. The form route `POST /import` keeps working
+for old clients, with the same `accounts` and `only` fields.
+
+**Devices-only restores.** The engine reads the device list before the
+protocol table, so a restore of `devices`, `functions` or `protocols` asks it
+for the whole, ordered load (`config_new "all"`). A `devices` restore also
+names the protocol IDs its commands use that this hub's `ProtocolList.json`
+lacks (their commands fail until the protocols are restored too). Restoring a
+bundle with `only=devices` brings the matching functions and protocols along.
 
 `/export/cloud` returns `1` when strict LAN-only mode is enabled and `0`
 when WAN/cloud handlers are allowed. The route guard applies that value
@@ -2085,6 +2157,7 @@ carries.
 | POST | `/mqtt` | `handle_mqtt()` | `enabled`, `haDiscovery`, `host`, `port`, `username`, `password`, `keep_password`, `baseTopic`, `discoveryPrefix`, `clientId`, `name`, `pollSeconds`, `keepAlive` | Saves the MQTT bridge configuration and requests discovery. |
 | POST | `/wifi` | `handle_wifi()` | `ssid`, `password`, `keep_password`, `hidden`, `open`, `apply` | Saves the Wi-Fi configuration; `apply=reboot` reboots. An empty SSID, or a secured network with no password, is refused in the page message. |
 | POST | `/system` | `handle_system()` | `action` plus the fields for that action | `reboot`; `cloud`/`cloud_reboot` with `cloudBlocker`; `auth` with `authEnabled`, `authUsername`, `authPassword`; `timezone` with `timezone`, `tzPosix`; `ntp` with `ntpServers` (custom NTP servers: up to 3 host names or IPv4 addresses, comma, space or newline separated; empty clears); `rediscover`. |
+| POST | `/api/import` | `handle_api_import()` | raw JSON body; query `target`, `force`, `accounts`, `only` | Restores a backup sent as the raw request body, up to 2 MiB; answers JSON ([Backup bundle](#backup-bundle-and-restore)). |
 | POST | `/import` | `handle_import()` | `target`, `payload` | Imports one target: `bundle`, `devices`, `functions`, `protocols`, `activities`, `maps`, `automation`, `mqtt`, `wifi`, `cloud`, `bluetooth`, `restrictions`. The payload is validated for its target before anything is written. `bundle` and the resource lists answer `503` until `GET /api/config-ready` is ready, unless `force=1` ([Restore readiness](#restore-readiness)). |
 | POST | `/ir/send` | `handle_ir_send()` | `deviceId`, `command` | Sends one saved IR command. |
 | POST | `/ir/device` | `handle_ir_device()` | `deviceId`, `name`, `manufacturer`, `model`, `type` | Updates a device's details. |

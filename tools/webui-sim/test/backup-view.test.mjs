@@ -103,13 +103,23 @@ function reply(status, text) {
 
 beforeEach(() => {
   focused = null;
-  hub = { ready: { ...NOT_READY }, readyStatus: 200, polls: 0, imports: [] };
+  hub = { ready: { ...NOT_READY }, readyStatus: 200, polls: 0, imports: [], raws: [], version: null };
   globalThis.document = { createElement: (tag) => new FakeElement(tag) };
   globalThis.fetch = async (url, options = {}) => {
     const path = String(url);
     if (path === "/api/config-ready") {
       hub.polls += 1;
       return reply(hub.readyStatus, JSON.stringify(hub.ready));
+    }
+    if (path === "/api/version") {
+      return hub.version ? reply(200, JSON.stringify({ ok: true, ...hub.version })) : reply(404, "not found");
+    }
+    if (path.startsWith("/api/import")) {
+      hub.raws.push({ path, body: options.body, type: options.headers?.["Content-Type"] });
+      return reply(200, JSON.stringify({
+        ok: true, message: "Backup bundle imported.", source: "other-hub",
+        restored: ["Devices, functions and protocols"], skipped: ["Bluetooth devices (pairings do not transfer between hubs)"],
+      }));
     }
     if (path === "/import") {
       const fields = Object.fromEntries(new URLSearchParams(options.body));
@@ -252,6 +262,112 @@ describe("Backup view restore lock", () => {
     assert.equal(restore().disabled, false);
     assert.equal(restore().textContent, "Restore backup");
     assert.equal(readiness.children.length, 0);
+    view.onHide();
+  });
+});
+
+const V3_BUNDLE = (hubId, extra = {}) => JSON.stringify({
+  format: "harmony-owner-bundle-v3",
+  formatVersion: 3,
+  source: { hubId },
+  files: {
+    "DeviceList.json": '{"DevicesWithFeatures":[]}', "FunctionList.json": '{"FunctionMaps":[]}',
+    "ProtocolList.json": '{"Protocols":[]}', "ActivityList.json": '{"Activities":[]}',
+    "MapList.json": '{"ButtonMaps":[]}', "AutomationConfig.json": "{}",
+    "mqtt-config.json": '{"broker":{},"baseTopic":"harmony"}',
+    "wpa_supplicant.conf": 'network={\n ssid="x"\n}',
+    "bt-devices.json": '{"devices":[]}', "timezone.conf": "America/New_York\nEST5EDT",
+    "account/preferences": '{"remoteId":15390924}', "account/policymgr.json": "{}",
+    ...extra,
+  },
+});
+
+describe("Backup view raw restore", () => {
+  async function openRaw() {
+    hub.ready = { ok: true, ready: true, reason: "ready", message: "" };
+    hub.version = { features: ["import-raw"], hubId: "20263244" };
+    const opened = await openView();
+    return { ...opened, plan: opened.section.byId("backupPlan") };
+  }
+  const load = async (section, text) => {
+    const area = section.byId("backupPayload");
+    area.value = text;
+    area.dispatch("input");
+    await flush();
+  };
+  const confirm = async (section, restore, phrase) => {
+    restore().click();
+    section.all((n) => n.classList.contains("danger-guard-input"))[0].value = phrase;
+    restore().click();
+    await flush();
+  };
+
+  it("says a backup from another hub keeps this hub's identity and skips Bluetooth, and offers the account files", async () => {
+    const { section, view, plan } = await openRaw();
+    await load(section, V3_BUNDLE("15390924"));
+    assert.match(plan.textContent, /taken on a different hub \(15390924\)/);
+    assert.match(plan.textContent, /keeps its own identity, Wi-Fi and remote pairings|keeps its own identity/);
+    assert.match(plan.textContent, /Wi-Fi: this hub keeps its own network/);
+    assert.match(plan.textContent, /Bluetooth devices: pairings do not transfer between hubs/);
+    assert.match(plan.textContent, /Logitech account files \(tick the box below to bring them\)/);
+    assert.equal(section.byId("backupAccounts").parentNode.hidden, false, "the account option is offered");
+    view.onHide();
+  });
+
+  it("says a backup from this hub restores everything, and offers no account option", async () => {
+    const { section, view, plan } = await openRaw();
+    await load(section, V3_BUNDLE("20263244"));
+    assert.match(plan.textContent, /taken on this hub, so everything in it is restored/);
+    assert.doesNotMatch(plan.textContent, /Will be skipped/);
+    assert.equal(section.byId("backupAccounts").parentNode.hidden, true);
+    view.onHide();
+  });
+
+  it("calls an older backup what it is: it doesn't say which hub it came from", async () => {
+    const { section, view, plan } = await openRaw();
+    await load(section, VALID_BUNDLE);
+    assert.match(plan.textContent, /doesn't say which hub it came from/);
+    view.onHide();
+  });
+
+  it("sends the bundle as the raw JSON body, with the account option only when ticked", async () => {
+    const { section, view, restore } = await openRaw();
+    const bundle = V3_BUNDLE("15390924");
+    await load(section, bundle);
+    section.byId("backupAccounts").checked = true;
+    section.byId("backupAccounts").dispatch("change");
+    await confirm(section, restore, "replace everything");
+    assert.equal(hub.imports.length, 0, "not through the form route");
+    assert.equal(hub.raws.length, 1);
+    assert.equal(hub.raws[0].path, "/api/import?target=bundle&accounts=1");
+    assert.equal(hub.raws[0].type, "application/json");
+    assert.equal(hub.raws[0].body, bundle, "the bundle goes as it is, not URL-encoded");
+    const result = section.byId("backupImportResult").textContent;
+    assert.match(result, /Backup bundle imported\./);
+    assert.match(result, /Restored: Devices, functions and protocols\./);
+    assert.match(result, /Skipped: Bluetooth devices/);
+    view.onHide();
+  });
+
+  it("never sends the account option unticked, and a bundle bigger than a form takes still goes", async () => {
+    const { section, view, restore } = await openRaw();
+    const padded = V3_BUNDLE("15390924", { "resources/CD_1.json": JSON.stringify({ pad: "x".repeat(1_300_000) }) });
+    await load(section, padded);
+    assert.doesNotMatch(section.byId("backupPreflight").textContent, /over the hub's/);
+    await confirm(section, restore, "replace everything");
+    assert.equal(hub.raws[0].path, "/api/import?target=bundle");
+    assert.equal(hub.raws[0].body.length, padded.length);
+    view.onHide();
+  });
+
+  it("restores devices only when asked, asking for the typed phrase for devices", async () => {
+    const { section, view, restore } = await openRaw();
+    await load(section, V3_BUNDLE("20263244"));
+    section.byId("backupDevicesOnly").checked = true;
+    section.byId("backupDevicesOnly").dispatch("change");
+    assert.match(section.byId("backupPlan").textContent, /Everything else: activities, button maps/);
+    await confirm(section, restore, "replace devices");
+    assert.equal(hub.raws[0].path, "/api/import?target=bundle&only=devices");
     view.onHide();
   });
 });
