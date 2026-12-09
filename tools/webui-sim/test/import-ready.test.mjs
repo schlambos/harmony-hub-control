@@ -163,12 +163,12 @@ describe("codex_webui import readiness (native)", { skip: !haveCc && "no C compi
     status: Number(/^HTTP\/1\.1 (\d+)/.exec(raw)?.[1]),
     text: raw.slice(raw.indexOf("\r\n\r\n") + 4).trim(),
   });
-  const run = (method, target, body = "", type = "application/x-www-form-urlencoded") =>
-    parse(execFileSync(bin, [], { input: requestLine(method, target, body, type), encoding: "utf8" }));
+  const run = (method, target, body = "", type = "application/x-www-form-urlencoded", env = null) =>
+    parse(execFileSync(bin, [], { input: requestLine(method, target, body, type), encoding: "utf8", ...(env ? { env: { ...process.env, ...env } } : {}) }));
   // For a request that waits: the test changes the report while it runs.
-  const runAsync = (method, target, body = "", type = "application/x-www-form-urlencoded") =>
+  const runAsync = (method, target, body = "", type = "application/x-www-form-urlencoded", env = null) =>
     new Promise((resolve, reject) => {
-      const child = spawn(bin, [], { stdio: ["pipe", "pipe", "ignore"] });
+      const child = spawn(bin, [], { stdio: ["pipe", "pipe", "ignore"], ...(env ? { env: { ...process.env, ...env } } : {}) });
       let out = "";
       child.stdout.on("data", (chunk) => { out += chunk; });
       child.on("error", reject);
@@ -197,6 +197,14 @@ describe("codex_webui import readiness (native)", { skip: !haveCc && "no C compi
 ${defines}
 #define CONFIG_READY_MODE_WAIT_S 1
 #define CODEX_WEBUI_NO_MAIN 1
+/* Count sleep calls instead of measuring wall-clock time: a test can then
+   prove the wait loop slept (or never ran) on a machine of any speed. The
+   child in main() writes the count to $IMPORT_READY_SLEEP_FILE at the end
+   of the request, when the test asked for one. */
+#include <unistd.h>
+static int sleep_calls;
+static int counted_usleep(useconds_t usec) { sleep_calls++; return usleep(usec); }
+#define usleep counted_usleep
 #include "webui_test_unity.c"
 
 int main(void) {
@@ -214,7 +222,7 @@ int main(void) {
         method, target, type, (unsigned long)strlen(body), body);
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 2;
     pid = fork();
-    if (pid == 0) { close(sv[1]); handle_client(sv[0]); close(sv[0]); _exit(0); }
+    if (pid == 0) { close(sv[1]); handle_client(sv[0]); { const char *sp = getenv("IMPORT_READY_SLEEP_FILE"); if (sp) { FILE *f = fopen(sp, "w"); if (f) { fprintf(f, "%d\\n", sleep_calls); fclose(f); } } } close(sv[0]); _exit(0); }
     close(sv[0]);
     send_all(sv[1], req, strlen(req));
     shutdown(sv[1], SHUT_WR);
@@ -229,9 +237,10 @@ int main(void) {
   });
   after(() => dir && fs.rmSync(dir, { recursive: true, force: true }));
   // Every test starts from a hub with nothing restored yet.
+  const sleepCalls = () => Number(fs.readFileSync(at("sleep-count"), "utf8").trim());
   beforeEach(() => {
     for (const file of [...RESOURCE_FILES, "backups", "wpa_supplicant.conf", "mqtt.json", "cloud_blocker.conf",
-      "reload_resources", "hosts", "ready.json"]) {
+      "reload_resources", "hosts", "ready.json", "sleep-count"]) {
       fs.rmSync(at(file), { recursive: true, force: true });
     }
   });
@@ -340,10 +349,12 @@ int main(void) {
     setUptime(900);
     fs.writeFileSync(at("cloud_blocker.conf"), "0");
     report({ ready: true, reason: "ready", uptime: 899, localMode: false });
-    const pending = runAsync("POST", "/import", form("bundle", BUNDLE({ "cloud-blocker.conf": "1" })));
+    const pending = runAsync("POST", "/import", form("bundle", BUNDLE({ "cloud-blocker.conf": "1" })), undefined,
+      { IMPORT_READY_SLEEP_FILE: at("sleep-count") });
     setTimeout(() => report({ ready: false, reason: "reload-pending", uptime: 899, localMode: true }), 200);
     setTimeout(() => report({ ready: true, reason: "ready", uptime: 899, localMode: true }), 500);
     const done = await pending;
+    assert.ok(sleepCalls() >= 1, "the wait slept between polls (the counter works)");
     assert.equal(done.status, 200);
     assert.match(done.text, /Backup bundle imported\./);
     assert.doesNotMatch(done.text, /not ready yet/);
@@ -355,9 +366,13 @@ int main(void) {
     setUptime(900);
     fs.writeFileSync(at("cloud_blocker.conf"), "1");
     report({ ready: true, reason: "ready", uptime: 899, localMode: true });
-    const started = Date.now();
-    const done = run("POST", "/import", form("bundle", BUNDLE({ "cloud-blocker.conf": "1" })));
+    // No wall clock: rendering the answer page alone can take most of a
+    // second on a loaded machine. The harness counts the wait loop's
+    // usleep calls instead, which is exact at any speed.
+    const done = run("POST", "/import", form("bundle", BUNDLE({ "cloud-blocker.conf": "1" })), undefined,
+      { IMPORT_READY_SLEEP_FILE: at("sleep-count") });
     assert.equal(done.status, 200);
-    assert.ok(Date.now() - started < 900, "no wait");
+    assert.match(done.text, /Backup bundle imported\./);
+    assert.equal(sleepCalls(), 0, "no wait happened");
   });
 });

@@ -96,6 +96,15 @@ The container must be able to reach the hub on ports 8080 and 8088. Proxy
 the whole site root to port 8090, including WebSocket upgrades; the proxy
 should preserve the public Host header. The gateway has no built-in login:
 keep it on a trusted network or protect access at the reverse proxy.
+
+One more proxy case: if you reverse-proxy straight to the hub's own web
+UI on port 8080 instead of the gateway, the hub itself refuses every save
+with "cross-site request refused" unless the proxy passes the browser's
+original `Host` header through unchanged — the hub compares it with the
+request's `Origin`. With nginx that is `proxy_set_header Host $host;`
+(use `$http_host` when your proxy address carries a non-standard port,
+so the port passes through too). Most other proxies pass `Host` through
+by default.
 Origin validation is not authentication. Check `/readyz`, then open the
 proxy's HTTPS address on the iPhone and optionally add it to the Home Screen.
 See [Configuration](#configuration) for hub authentication and other settings,
