@@ -431,6 +431,23 @@ if type(fwCheck) == "function" then
   end
   check("all 9 resources pulled by Ultimate setup.sync?begin resolve as expected", allPullOk)
 
+  local mapList = {
+    ButtonMaps = {{
+      __type = "DeviceButtonMap", ButtonMapIdentifier = "16417Device10",
+      ["ButtonMapId-"] = 52944090, ["DeviceId-"] = 10,
+      MelodiousDeviceKeyOverrides = { Menu = "InputHDMI1", Info = false },
+      Buttons = {{ __type = "HardRemoteButton", ButtonKey = "Menu",
+        ButtonAction = { __type = "ButtonCommandAction", ["DeviceId-"] = 10, CommandName = "InputHDMI1" } }},
+    }},
+  }
+  fresh.stored.MapList = { etag = '"m2"', hetag = "2", resource = mapList }
+  local mapReply = getResource("proxy.resource?get", nil, {
+    uri = "harmony://Account/hub2-local-20261111/MapList?excludeFunctionMaps=true", encode = true, etag = '"m1"',
+  })
+  check("Touch MapList pull carries assigned and cleared overrides in the resource unchanged",
+    mapReply.data.code == "200" and mapReply.data.etag == '"m2"' and mapReply.data.resource == encode(mapList) and
+      encode(fresh.stored.MapList.resource) == encode(mapList))
+
   -- Single-use token: a second setup.firmware?check without a new skin-100 sus:// falls back to stock.
   local secondFw = fwCheck("setup.firmware?check", "check", { package = { "base" } })
   check("second setup.firmware?check without fresh skin-100 sus:// defers to stock handler",

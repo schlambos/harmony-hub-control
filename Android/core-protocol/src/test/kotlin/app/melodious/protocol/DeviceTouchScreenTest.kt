@@ -93,4 +93,39 @@ class DeviceTouchScreenTest {
     fun `the request names the device first`() {
         assertEquals("""{"deviceId":"40000001","remove":true}""", DeviceTouchScreens.requestBody("40000001", remove = true).toString())
     }
+
+    @Test
+    fun `reads the assignments and clears from the device MapList`() {
+        val config = snapshot(listOf("""
+            {"ButtonMapIdentifier":"16417Device2","ButtonMapId-":52944100,
+             "MelodiousDeviceKeyOverrides":{"Menu":"Hdmi1","DVR":false},
+             "Buttons":[
+                {"__type":"HardRemoteButton","ButtonKey":"Menu","ButtonAction":{"DeviceId-":2,"CommandName":"Hdmi1"}},
+                {"__type":"HardRemoteButton","ButtonKey":"VolumeUp","ButtonAction":{"DeviceId-":2,"CommandName":"VolUp"}},
+                {"__type":"HardRemoteButton","ButtonKey":"Info","ButtonAction":{"DeviceId-":1,"CommandName":"OtherDevice"}}]}
+        """.trimIndent()))
+        val keys = DeviceTouchScreens.keyRows(config, "2").associateBy { it.key }
+        assertEquals(DeviceTouchScreen.MADE, DeviceTouchScreens.state(config, "2"))
+        assertEquals(27, keys.size)
+        assertEquals("Hdmi1", keys.getValue("Menu").command)
+        assertEquals(true, keys.getValue("Menu").overridden)
+        assertEquals(null, keys.getValue("DVR").command)
+        assertEquals(true, keys.getValue("DVR").overridden)
+        assertEquals("VolUp", keys.getValue("VolumeUp").command)
+        assertEquals(false, keys.getValue("VolumeUp").overridden)
+        assertEquals(null, keys.getValue("Info").command)
+        assertEquals("Home", keys.getValue("Home").label)
+    }
+
+    @Test
+    fun `serializes an edit and a reset as separate device screen requests`() {
+        assertEquals(
+            """{"deviceId":"40000001","hardKeys":{"Menu":{"command":"Hdmi1"},"Info":{"clear":true}}}""",
+            DeviceTouchScreens.keyRequestBody("40000001", linkedMapOf("Menu" to "Hdmi1", "Info" to null), reset = false).toString(),
+        )
+        assertEquals(
+            """{"deviceId":"40000001","resetKeys":true}""",
+            DeviceTouchScreens.keyRequestBody("40000001", emptyMap(), reset = true).toString(),
+        )
+    }
 }
