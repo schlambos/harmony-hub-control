@@ -4,6 +4,8 @@ payload/source/webui/auth.c
 payload/source/webui/engine.c
 payload/source/webui/html_legacy.c
 payload/source/webui/http.c
+payload/source/webui/hub_hbus.c
+payload/source/webui/hub_ltcp.c
 payload/source/webui/io.c
 payload/source/webui/json.c
 payload/source/webui/proc.c
@@ -18,3 +20,4 @@ payload/source/webui/routes_remotes.c
 payload/source/webui/routes_tv_lan.c
 payload/source/webui/semjson.c
 payload/source/webui/sysconfig.c
+payload/source/webui/sysread.c

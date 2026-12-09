@@ -7,6 +7,7 @@
 #include "routes_pairing.h"
 #include "semjson.h"
 #include "sysconfig.h"
+#include "sysread.h"
 
 int is_resource_backup_name(const char *name) {
     size_t i;
@@ -120,32 +121,58 @@ void request_resource_reload(void) {
     request_resource_reload_names("DeviceList\nFunctionList\nProtocolList\n");
 }
 
+/* The backup folders keep the names the shell made them with:
+   RESOURCE_BACKUP_DIR/YYYYMMDD_HHMMSS and .../settings_YYYYMMDD_HHMMSS.  The
+   work itself is now mkdir + copy, with no shell, no date and no cp. */
+static void backup_copy_into(const char *dir, const char *const *sources, size_t count, int secret) {
+    size_t i;
+    for (i = 0; i < count; i++) {
+        char dst[768];
+        const char *base = strrchr(sources[i], '/');
+        snprintf(dst, sizeof(dst), "%s/%s", dir, base ? base + 1 : sources[i]);
+        if (sys_copy_file(sources[i], dst) != 0) continue; /* cp ... 2>/dev/null */
+        if (secret) chmod(dst, 0600);
+    }
+}
+
 void backup_resources(void) {
-    char cmd[768];
+    static const char *const sources[] = {
+        DEVICE_LIST, FUNCTION_LIST, PROTOCOL_LIST,
+        ACTIVITY_LIST, MAP_LIST, AUTOMATION_CONFIG
+    };
+    char dir[512], stamp[32];
     mkdir(RESOURCE_BACKUP_DIR, 0755);
     prune_resource_backups(4);
-    snprintf(cmd, sizeof(cmd),
-        "mkdir -p " RESOURCE_BACKUP_DIR "; d=" RESOURCE_BACKUP_DIR "/$(date +%%Y%%m%%d_%%H%%M%%S); "
-        "mkdir -p \"$d\"; cp " DEVICE_LIST " " FUNCTION_LIST " " PROTOCOL_LIST " "
-        ACTIVITY_LIST " " MAP_LIST " " AUTOMATION_CONFIG " \"$d\" 2>/dev/null");
-    system(cmd);
+    if (sys_backup_stamp(stamp, sizeof(stamp)) == 0) {
+        snprintf(dir, sizeof(dir), "%s/%s", RESOURCE_BACKUP_DIR, stamp);
+        if (mkdir(dir, 0755) == 0 || errno == EEXIST) {
+            backup_copy_into(dir, sources, sizeof(sources) / sizeof(sources[0]), 0);
+        }
+    }
     prune_resource_backups(5);
 }
 
 void backup_settings(void) {
-    char cmd[1536];
+    static const char *const sources[] = {
+        MQTT_CONFIG, WPA_CONFIG, CLOUD_BLOCKER_CONFIG, BT_DEVICE_STORE,
+        ACTIVITY_RESTRICTIONS, TIMEZONE_CONFIG, NTP_SERVERS_CONFIG,
+        BACKUP_TWO_SCREEN_CONF, BACKUP_MULTI_REMOTE_CONF,
+        ACCOUNT_PREFERENCES_FILE, ACCOUNT_STATEDIGEST_FILE,
+        ACCOUNT_POLICYMGR_FILE, RESOURCES_DIR "/Context.json"
+    };
+    char dir[512], stamp[32];
     /* Settings backups hold plaintext secrets (and the Logitech account
        files, which hold tokens): prune them like the other resource backups
        (newest few) and keep the copies owner-only (B14). */
+    mkdir(RESOURCE_BACKUP_DIR, 0755);
     prune_settings_backups(4);
-    snprintf(cmd, sizeof(cmd),
-        "mkdir -p " RESOURCE_BACKUP_DIR "; d=" RESOURCE_BACKUP_DIR "/settings_$(date +%%Y%%m%%d_%%H%%M%%S); "
-        "mkdir -p \"$d\"; cp " MQTT_CONFIG " " WPA_CONFIG " " CLOUD_BLOCKER_CONFIG " " BT_DEVICE_STORE " "
-        ACTIVITY_RESTRICTIONS " " TIMEZONE_CONFIG " " NTP_SERVERS_CONFIG " " BACKUP_TWO_SCREEN_CONF " "
-        BACKUP_MULTI_REMOTE_CONF " " ACCOUNT_PREFERENCES_FILE " " ACCOUNT_STATEDIGEST_FILE " "
-        ACCOUNT_POLICYMGR_FILE " " RESOURCES_DIR "/Context.json"
-        " \"$d\" 2>/dev/null; chmod 0600 \"$d\"/* 2>/dev/null; chmod 0700 \"$d\" 2>/dev/null");
-    system(cmd);
+    if (sys_backup_stamp(stamp, sizeof(stamp)) == 0) {
+        snprintf(dir, sizeof(dir), "%s/settings_%s", RESOURCE_BACKUP_DIR, stamp);
+        if (mkdir(dir, 0700) == 0 || errno == EEXIST) {
+            chmod(dir, 0700);
+            backup_copy_into(dir, sources, sizeof(sources) / sizeof(sources[0]), 1);
+        }
+    }
     prune_settings_backups(5);
 }
 

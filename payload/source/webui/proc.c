@@ -1,6 +1,11 @@
 #include "config_paths.h"
 #include "proc.h"
 #include "io.h"
+#include "hub_hbus.h"
+#include "hub_ltcp.h"
+#include "sysread.h"
+
+#include <syslog.h>
 
 void shell_escape_single(const char *s, char *out, size_t outlen) {
     size_t w = 0;
@@ -171,24 +176,130 @@ int load_hub_id(char *hub_id, size_t hub_id_len) {
     return 1;
 }
 
+/* ---------------------------------------------------------------------------
+ * In-process hub calls (Phase A of REVIEW_PERSISTENT_HUB_CONNECTIONS.md).
+ *
+ * Every hot call now speaks LTCP (to hal) and HBus (to the engine) from inside
+ * this request child: no /bin/sh, no helper exec.  Two rules come with it:
+ *
+ *   - a call that failed before a single command byte reached the socket
+ *     (connect refused, for example) falls back to today's helper exec, and
+ *     says so at notice level, rate-limited;
+ *   - a call that put bytes on the wire and then lost the peer, or ran out
+ *     its deadline, is never re-sent: the caller is told the outcome is
+ *     unknown.  A timeout is never a success.
+ * ------------------------------------------------------------------------ */
+
+/* One notice a minute at most, however many request children fall back. */
+static void note_helper_fallback(const char *what) {
+    char text[32];
+    long long now = now_unix_ms();
+    long long last = 0;
+    int fd = open(HUB_FALLBACK_STAMP, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    ssize_t n;
+    if (fd >= 0) {
+        n = read(fd, text, sizeof(text) - 1);
+        if (n > 0) {
+            text[n] = 0;
+            last = strtoll(text, NULL, 10);
+        }
+        if (last > 0 && now - last < (long long)HUB_FALLBACK_NOTICE_SECONDS * 1000) {
+            close(fd);
+            return;
+        }
+        if (ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0) {
+            int len = snprintf(text, sizeof(text), "%lld\n", now);
+            if (len > 0 && write(fd, text, (size_t)len) < 0) {
+                /* best effort: a missing stamp only costs an extra notice */
+            }
+        }
+        close(fd);
+    }
+    syslog(LOG_NOTICE, "codex_webui: %s in-process call could not be sent; used the helper exec", what);
+}
+
+/* The engine over HBus, in-process.  Returns HUB_HBUS_OK, HUB_HBUS_NOT_SENT
+   (nothing was written: the caller may fall back) or HUB_HBUS_UNKNOWN. */
+static int engine_call_inprocess(const char *hub_id, const char *command,
+                                 const char *params, char *reply, size_t reply_len) {
+    struct hub_hbus_conn conn;
+    char request_id[96];
+    char payload[16384];
+    int rc;
+
+    hub_hbus_make_request_id(request_id, sizeof(request_id));
+    if (hub_hbus_build_payload(payload, sizeof(payload), hub_id, command, params,
+            request_id) != 0) {
+        return HUB_HBUS_NOT_SENT; /* too big for the fixed buffer: not sent */
+    }
+    if (hub_hbus_open(&conn, hub_id) != 0) {
+        return HUB_HBUS_NOT_SENT;
+    }
+    if (hub_hbus_send_text(&conn, payload) != 0) {
+        rc = conn.wrote ? HUB_HBUS_UNKNOWN : HUB_HBUS_NOT_SENT;
+        hub_hbus_close(&conn);
+        if (rc == HUB_HBUS_UNKNOWN && reply_len) {
+            snprintf(reply, reply_len, "%s",
+                "outcome unknown: the engine connection closed while the request was going out");
+        }
+        return rc;
+    }
+    rc = hub_hbus_recv_reply(&conn, request_id, reply, reply_len,
+        hub_hbus_now_ms() + HUB_HBUS_RESPONSE_TIMEOUT_MS);
+    hub_hbus_close(&conn);
+    if (rc != HUB_HBUS_OK && reply_len) {
+        snprintf(reply, reply_len, "%s",
+            "outcome unknown: the engine did not answer this request; it may or may not have been applied");
+    }
+    return rc;
+}
+
+int hub_engine_call(const char *hub_id, const char *command, const char *params,
+                    char *reply, size_t reply_len) {
+    const char *params_arg = params && params[0] ? params : "{}";
+    int rc;
+    if (reply_len) reply[0] = 0;
+    if (!hub_id || !hub_id[0]) {
+        snprintf(reply, reply_len, "Hub ID is missing.");
+        return -1;
+    }
+    rc = engine_call_inprocess(hub_id, command, params_arg, reply, reply_len);
+    if (rc == HUB_HBUS_OK) return 0;
+    if (rc == HUB_HBUS_UNKNOWN) return -1;
+    note_helper_fallback("engine");
+    return hub_engine_call_helper(hub_id, command, params_arg, reply, reply_len);
+}
+
 int harmony_hbus_call(
     const char *command,
     const char *params,
     char *reply,
     size_t reply_len
 ) {
-    char hub_id[64], esc_id[128], esc_command[160], esc_params[1536], cmd[2048];
-    char params_path[] = "/tmp/codex_hbus_params_XXXXXX";
-    char params_ref[128];
-    const char *params_arg;
-    size_t params_len, written = 0;
-    int params_fd = -1, rc;
+    char hub_id[64];
     if (reply_len) reply[0] = 0;
     if (!load_hub_id(hub_id, sizeof(hub_id))) {
         snprintf(reply, reply_len, "Hub ID is missing.");
         return -1;
     }
-    params_arg = params && params[0] ? params : "{}";
+    return hub_engine_call(hub_id, command, params, reply, reply_len);
+}
+
+/* Today's path, kept as the fallback: /bin/sh plus codex_hbus. */
+int hub_engine_call_helper(
+    const char *hub_id,
+    const char *command,
+    const char *params,
+    char *reply,
+    size_t reply_len
+) {
+    char esc_id[128], esc_command[160], esc_params[1536], cmd[2048];
+    char params_path[] = "/tmp/codex_hbus_params_XXXXXX";
+    char params_ref[128];
+    const char *params_arg = params && params[0] ? params : "{}";
+    size_t params_len, written = 0;
+    int params_fd = -1, rc;
+    if (reply_len) reply[0] = 0;
     params_len = strlen(params_arg);
     if (params_len > 700 || strchr(params_arg, '\'') != NULL) {
         params_fd = mkstemp(params_path);
@@ -259,10 +370,51 @@ int spawn_detached(const char *cmd) {
     return 0;
 }
 
+/* hal over LTCP, in-process.  Returns HUB_LTCP_*: only CONNECT_FAILED and
+   TOO_LARGE left nothing on the wire, so only those may fall back. */
+static int hal_call_inprocess(const char *cmd_name, const char *params_json,
+                              const char *payload_hex, int timeout, int bin_hex,
+                              char *out, size_t outlen) {
+    struct hub_ltcp_conn conn;
+    int rc;
+    if (hub_ltcp_open(&conn, hub_ltcp_wait_seconds(cmd_name, timeout)) != 0) {
+        return HUB_LTCP_CONNECT_FAILED;
+    }
+    rc = hub_ltcp_call(&conn, cmd_name, params_json, timeout, payload_hex,
+                       out, outlen, bin_hex,
+                       hub_ltcp_now_ms() + (long long)timeout * 1000 + BT_HAL_SLACK_MS);
+    hub_ltcp_close(&conn);
+    return rc;
+}
+
+/* The in-process result as run_hal_json*'s own return value: 0 sent and
+   answered, RUN_CMD_TIMED_OUT when the deadline fired, -1 otherwise.  A
+   timeout is never a success (#288). */
+static int hal_result(int rc, char *out, size_t outlen) {
+    if (rc == HUB_LTCP_OK) return 0;
+    if (rc == HUB_LTCP_TIMED_OUT) {
+        if (outlen) snprintf(out, outlen, "%s",
+            "timed out: hal did not answer within its time limit");
+        return RUN_CMD_TIMED_OUT;
+    }
+    if (rc == HUB_LTCP_UNKNOWN || rc == HUB_LTCP_SEND_FAILED) {
+        if (outlen) snprintf(out, outlen, "%s",
+            "outcome unknown: the hal connection dropped after the command was sent");
+    }
+    return -1;
+}
+
 int run_hal_json(const char *cmd_name, const char *params_json, int timeout, char *out, size_t outlen) {
     char esc_cmd[128], esc_params[2048], cmd[2400];
+    int rc;
     if (timeout < 1) timeout = 1;
     if (timeout > 30) timeout = 30;
+    if (outlen) out[0] = 0;
+    rc = hal_call_inprocess(cmd_name, params_json, NULL, timeout, 0, out, outlen);
+    if (rc != HUB_LTCP_CONNECT_FAILED && rc != HUB_LTCP_TOO_LARGE) {
+        return hal_result(rc, out, outlen);
+    }
+    note_helper_fallback("hal");
     shell_escape_single(cmd_name, esc_cmd, sizeof(esc_cmd));
     shell_escape_single(params_json, esc_params, sizeof(esc_params));
     snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d 2>&1", esc_cmd, esc_params, timeout);
@@ -271,8 +423,15 @@ int run_hal_json(const char *cmd_name, const char *params_json, int timeout, cha
 
 static int run_hal_json_binary_hex(const char *cmd_name, const char *params_json, const char *payload_hex, int timeout, char *out, size_t outlen) {
     char esc_cmd[128], esc_params[2048], esc_payload[512], cmd[3000];
+    int rc;
     if (timeout < 1) timeout = 1;
     if (timeout > 30) timeout = 30;
+    if (outlen) out[0] = 0;
+    rc = hal_call_inprocess(cmd_name, params_json, payload_hex, timeout, 1, out, outlen);
+    if (rc != HUB_LTCP_CONNECT_FAILED && rc != HUB_LTCP_TOO_LARGE) {
+        return hal_result(rc, out, outlen);
+    }
+    note_helper_fallback("hal");
     shell_escape_single(cmd_name, esc_cmd, sizeof(esc_cmd));
     shell_escape_single(params_json, esc_params, sizeof(esc_params));
     shell_escape_single(payload_hex, esc_payload, sizeof(esc_payload));
@@ -282,11 +441,27 @@ static int run_hal_json_binary_hex(const char *cmd_name, const char *params_json
 
 int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen) {
     char esc_cmd[128], esc_params[2048], esc_path[256], cmd[3000], path[160];
+    static char last[HUB_LTCP_MAX_RESPONSE_SIZE];
     long stamp = (long)time(NULL);
+    int rc, sent = 0;
     if (timeout < 1) timeout = 1;
     if (timeout > 30) timeout = 30;
     if (gap_ms < 15) gap_ms = 15;
     if (gap_ms > 5000) gap_ms = 5000;
+    if (outlen) out[0] = 0;
+    /* One connection for the whole sequence: the reports no longer reconnect
+       per key, and the bthid guard still serialises every bthid.* call. */
+    rc = hub_ltcp_sequence(cmd_name, params_json, timeout, sequence, gap_ms,
+                           last, sizeof(last), &sent, 1,
+                           hub_ltcp_now_ms() + (long long)timeout * 1000 + BT_HAL_SLACK_MS);
+    if (rc != HUB_LTCP_CONNECT_FAILED && rc != HUB_LTCP_TOO_LARGE) {
+        if (rc == HUB_LTCP_OK) {
+            snprintf(out, outlen, "seq_sent=%d last=%s\n", sent, last[0] ? last : "no response");
+            return 0;
+        }
+        return hal_result(rc, out, outlen);
+    }
+    note_helper_fallback("hal");
     snprintf(path, sizeof(path), "/tmp/codex_bt_seq_%ld_%ld", (long)getpid(), stamp);
     if (write_file_atomic(path, sequence, strlen(sequence)) != 0) {
         snprintf(out, outlen, "failed to stage Bluetooth report sequence");
@@ -300,44 +475,8 @@ int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, 
     return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
 }
 
-static int parse_md5_text(const char *reply, char *out, size_t outlen) {
-    char hash[33];
-    int i;
-    if (!reply || !out || outlen < 33 || strlen(reply) < 32) return -1;
-    for (i = 0; i < 32; i++) {
-        if (!isxdigit((unsigned char)reply[i])) return -1;
-        hash[i] = (char)tolower((unsigned char)reply[i]);
-    }
-    hash[32] = 0;
-    snprintf(out, outlen, "%s", hash);
-    return 0;
-}
-
 int file_md5(const char *path, char *out, size_t outlen) {
-    char cmd[768], reply[256], tmp[96], esc_path[384], esc_tmp[160];
-    FILE *f;
-    size_t n = 0;
-    int rc;
     if (!path || !out || outlen < 33) return -1;
-    shell_escape_single(path, esc_path, sizeof(esc_path));
-    snprintf(cmd, sizeof(cmd), "/bin/busybox md5sum '%s' 2>/dev/null", esc_path);
-    reply[0] = 0;
-    if (run_cmd(cmd, reply, sizeof(reply)) == 0 && parse_md5_text(reply, out, outlen) == 0) return 0;
-    snprintf(tmp, sizeof(tmp), "/tmp/codex-md5-%ld.txt", (long)getpid());
-    shell_escape_single(tmp, esc_tmp, sizeof(esc_tmp));
-    snprintf(cmd, sizeof(cmd), "/bin/busybox md5sum '%s' > '%s' 2>/dev/null", esc_path, esc_tmp);
-    rc = system(cmd);
-    if (rc != 0) {
-        unlink(tmp);
-        return -1;
-    }
-    f = fopen(tmp, "rb");
-    if (f) {
-        n = fread(reply, 1, sizeof(reply) - 1, f);
-        fclose(f);
-    }
-    unlink(tmp);
-    reply[n] = 0;
-    return parse_md5_text(reply, out, outlen);
+    /* Our own MD5 (sysread.c): no BusyBox md5sum, no temp file. */
+    return md5_file_hex(path, out, outlen);
 }
-

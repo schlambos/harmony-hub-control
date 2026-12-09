@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""Protocol tests for the shared hub clients (webui/hub_ltcp.c, hub_hbus.c).
+
+Fake servers stand in for hal (LTCP on 127.0.0.1:16716) and the engine (HBus
+WebSocket on 127.0.0.1:8088); tools/hub-client-test/hub_probe.c drives the real
+client code against them.  Each test covers one behaviour the Phase A build
+promises:
+
+  * a complete payload, and a binary tail (--bin-hex)
+  * the peer closing mid-reply, and never replying (the deadline fires)
+  * reconnecting after a server restart
+  * a Bluetooth report sequence over ONE connection
+  * id matching with a broadcast in between, ping/pong
+  * a drop before the reply: outcome unknown, never a success
+
+Run:  python3 -m unittest tools/hub-client-test/test_hub_clients.py
+(the suite runner builds hub_probe first; see tools/ci/run_suites.sh)
+"""
+
+import json
+import os
+import socket
+import struct
+import subprocess
+import time
+import sys
+import tempfile
+import threading
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+
+LTCP_PORT = 16716
+HBUS_PORT = 8088
+
+HUB_LTCP_OK = 0
+HUB_LTCP_CONNECT_FAILED = 1
+HUB_LTCP_SEND_FAILED = 2
+HUB_LTCP_BAD_REPLY = 3
+HUB_LTCP_REFUSED = 4
+HUB_LTCP_TIMED_OUT = 5
+HUB_LTCP_UNKNOWN = 6
+
+HUB_HBUS_OK = 0
+HUB_HBUS_NOT_SENT = 1
+HUB_HBUS_UNKNOWN = 2
+
+
+# --- LTCP framing (the mirror of hub_ltcp.c) --------------------------------
+
+def encode_ltcp(payload: bytes) -> bytes:
+    primary = bytes([0xFF, 0x08, 0x00, 0x01, 0x01, 0x02])
+    n = len(payload)
+    if n > 63:
+        secondary = bytes([0x01, 0x80 | 0x40 | ((n >> 8) & 0x3F), n & 0xFF])
+    else:
+        secondary = bytes([0x01, 0x80 | n])
+    stream = primary + secondary + payload
+    out = bytearray()
+    for i in range(0, len(stream), 64):
+        frame = stream[i:i + 64]
+        out += frame + b"\x00" * (64 - len(frame))
+    return bytes(out)
+
+
+def decode_ltcp(buf: bytes):
+    """Returns (payload, complete).  Mirrors decode_ltcp_payload()."""
+    if len(buf) < 4 or buf[0] != 0xFF:
+        return None, False
+    param_count = buf[3] & 0x3F
+    pos = 4
+    packets = 0
+    for _ in range(param_count):
+        if pos >= len(buf):
+            return None, False
+        tag = buf[pos]
+        pos += 1
+        plen = tag & 0x3F
+        if plen == 0:
+            while pos < len(buf) and buf[pos] != 0:
+                pos += 1
+            if pos >= len(buf):
+                return None, False
+            pos += 1
+        else:
+            if pos + plen > len(buf):
+                return None, False
+            packets = int.from_bytes(buf[pos:pos + plen], "big")
+            pos += plen
+    if packets == 0:
+        return None, False
+    packets -= 1
+    payload = bytearray()
+    while packets > 0 and pos + 2 <= len(buf):
+        next_frame = ((pos // 64) + 1) * 64
+        if next_frame > pos and next_frame < len(buf) and all(b == 0 for b in buf[pos:next_frame]):
+            pos = next_frame
+        if pos + 2 > len(buf):
+            return None, False
+        pos += 1
+        hdr = buf[pos]
+        pos += 1
+        if hdr & 0x40:
+            if pos >= len(buf):
+                return None, False
+            chunk = ((hdr & 0x3F) << 8) | buf[pos]
+            pos += 1
+        else:
+            chunk = hdr & 0x3F
+        if pos + chunk > len(buf):
+            return None, False
+        payload += buf[pos:pos + chunk]
+        pos += chunk
+        packets -= 1
+    if packets > 0:
+        return None, False
+    return bytes(payload), True
+
+
+class LtcpServer(threading.Thread):
+    """One fake hal: a scripted reply per accepted connection."""
+
+    def __init__(self, script):
+        super().__init__(daemon=True)
+        self.script = script
+        self.connections = 0
+        self.requests = []
+        self.ready = threading.Event()
+        self.stop_flag = threading.Event()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", LTCP_PORT))
+        self.sock.listen(4)
+        self.sock.settimeout(0.2)
+
+    def run(self):
+        self.ready.set()
+        while not self.stop_flag.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.connections += 1
+            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def serve(self, conn):
+        """One connection, as many commands as the client sends on it."""
+        try:
+            conn.settimeout(10)
+            if not conn.recv(1):
+                return
+            buf = bytearray()
+            while True:
+                payload = None
+                while payload is None:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    buf += chunk
+                    candidate, complete = decode_ltcp(bytes(buf))
+                    if complete:
+                        payload = candidate
+                        buf = bytearray()
+                self.requests.append(payload)
+                action = self.script(payload, len(self.requests) - 1, conn)
+                if action is None:
+                    return
+                conn.sendall(action)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def stop(self):
+        self.stop_flag.set()
+        self.join(2)
+
+
+# --- HBus (WebSocket) -------------------------------------------------------
+
+def recv_exact(conn, length):
+    chunks = bytearray()
+    while len(chunks) < length:
+        chunk = conn.recv(length - len(chunks))
+        if not chunk:
+            raise RuntimeError("client disconnected")
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+def recv_frame(conn):
+    first, second = recv_exact(conn, 2)
+    opcode = first & 0x0F
+    length = second & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", recv_exact(conn, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", recv_exact(conn, 8))[0]
+    masked = bool(second & 0x80)
+    mask = recv_exact(conn, 4) if masked else b""
+    payload = bytearray(recv_exact(conn, length))
+    if masked:
+        for index in range(length):
+            payload[index] ^= mask[index & 3]
+    return opcode, bytes(payload)
+
+
+def frame(opcode, payload, fin=True):
+    first = opcode | (0x80 if fin else 0)
+    length = len(payload)
+    if length < 126:
+        header = bytes((first, length))
+    elif length <= 65535:
+        header = bytes((first, 126)) + struct.pack("!H", length)
+    else:
+        header = bytes((first, 127)) + struct.pack("!Q", length)
+    return header + payload
+
+
+HANDSHAKE = (
+    b"HTTP/1.1 101 Switching Protocols\r\n"
+    b"Upgrade: websocket\r\n"
+    b"Connection: Upgrade\r\n\r\n"
+)
+
+
+class HbusServer(threading.Thread):
+    def __init__(self, script):
+        super().__init__(daemon=True)
+        self.script = script
+        self.connections = 0
+        self.ready = threading.Event()
+        self.stop_flag = threading.Event()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", HBUS_PORT))
+        self.sock.listen(4)
+        self.sock.settimeout(0.2)
+
+    def run(self):
+        self.ready.set()
+        while not self.stop_flag.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.connections += 1
+            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def serve(self, conn):
+        try:
+            conn.settimeout(10)
+            request = bytearray()
+            while b"\r\n\r\n" not in request:
+                chunk = conn.recv(1024)
+                if not chunk:
+                    return
+                request.extend(chunk)
+            conn.sendall(HANDSHAKE)
+            opcode, body = recv_frame(conn)
+            if opcode != 0x1:
+                return
+            command = json.loads(body)
+            self.script(conn, command)
+        except (OSError, RuntimeError, ValueError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def stop(self):
+        self.stop_flag.set()
+        self.join(2)
+
+
+# --- the probe --------------------------------------------------------------
+
+def build_probe():
+    out = os.path.join(tempfile.gettempdir(), "hub_probe_%d" % os.getpid())
+    subprocess.run(
+        [
+            os.environ.get("CC", "cc"), "-std=gnu99", "-O1", "-w",
+            "-I", os.path.join(REPO, "payload/source/webui"),
+            "-o", out,
+            os.path.join(HERE, "hub_probe.c"),
+            os.path.join(REPO, "payload/source/webui/hub_ltcp.c"),
+            os.path.join(REPO, "payload/source/webui/hub_hbus.c"),
+        ],
+        check=True,
+    )
+    return out
+
+
+PROBE = None
+
+
+def probe(*args, timeout=30):
+    result = subprocess.run([PROBE, *args], text=True, capture_output=True, timeout=timeout)
+    if result.returncode != 0:
+        raise AssertionError(f"probe failed ({result.returncode}): {result.stderr}")
+    fields = {}
+    for line in result.stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            fields[key] = value
+    fields["raw"] = result.stdout.strip()
+    return fields
+
+
+class HubClientTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        global PROBE
+        PROBE = build_probe()
+
+    # --- LTCP ---------------------------------------------------------------
+
+    def test_complete_payload(self):
+        reply = json.dumps({"id": 1, "code": 200, "data": {"ok": True}}).encode()
+        server = LtcpServer(lambda payload, index, conn: encode_ltcp(reply))
+        server.start()
+        server.ready.wait(2)
+        try:
+            got = probe("ltcp", "sys.ping", "{}", "5")
+        finally:
+            server.stop()
+        self.assertEqual(int(got["rc"]), HUB_LTCP_OK, got["raw"])
+        self.assertEqual(json.loads(got["resp"])["code"], 200)
+        self.assertEqual(server.connections, 1)
+
+    def test_binary_tail(self):
+        head = json.dumps({"id": 1, "code": 200}).encode()
+        tail = bytes([0x00, 0x01, 0xFF, 0x10])
+        server = LtcpServer(lambda payload, index, conn: encode_ltcp(head + tail))
+        server.start()
+        server.ready.wait(2)
+        try:
+            got = probe("ltcp", "ir.cap", "{}", "5", "", "1")
+        finally:
+            server.stop()
+        self.assertEqual(int(got["rc"]), HUB_LTCP_OK, got["raw"])
+        # The head stays JSON and hal's binary tail comes back as hex.
+        self.assertIn("BINHEX:0001FF10", got["raw"])
+
+    def test_peer_closes_mid_reply(self):
+        full = encode_ltcp(json.dumps({"id": 1, "code": 200, "pad": "x" * 400}).encode())
+
+        def script(payload, index, conn):
+            conn.sendall(full[:len(full) // 2])
+            conn.close()
+            return None
+
+        server = LtcpServer(script)
+        server.start()
+        server.ready.wait(2)
+        try:
+            got = probe("ltcp", "sys.ping", "{}", "5")
+        finally:
+            server.stop()
+        # The command went out, so this is outcome unknown, never a success.
+        self.assertEqual(int(got["rc"]), HUB_LTCP_UNKNOWN, got["raw"])
+        self.assertEqual(got["wrote"], "1")
+        self.assertEqual(got["resp"], "")
+
+    def test_peer_never_replies_deadline_fires(self):
+        def script(payload, index, conn):
+            time.sleep(3)  # hal never answers, and never hangs up
+            return None
+
+        server = LtcpServer(script)
+        server.start()
+        server.ready.wait(2)
+        try:
+            got = probe("ltcp", "sys.ping", "{}", "5", "", "0", "700")
+        finally:
+            server.stop()
+        self.assertEqual(int(got["rc"]), HUB_LTCP_TIMED_OUT, got["raw"])
+        self.assertEqual(got["resp"], "")
+
+    def test_reconnect_after_server_restart(self):
+        reply = encode_ltcp(json.dumps({"id": 1, "code": 200}).encode())
+        first = LtcpServer(lambda payload, index, conn: reply)
+        first.start()
+        first.ready.wait(2)
+        try:
+            self.assertEqual(int(probe("ltcp", "sys.ping", "{}", "5")["rc"]), HUB_LTCP_OK)
+        finally:
+            first.stop()
+        second = LtcpServer(lambda payload, index, conn: reply)
+        second.start()
+        second.ready.wait(2)
+        try:
+            got = probe("ltcp", "sys.ping", "{}", "5")
+        finally:
+            second.stop()
+        self.assertEqual(int(got["rc"]), HUB_LTCP_OK, got["raw"])
+        self.assertEqual(second.connections, 1)
+
+    def test_bluetooth_sequence_over_one_connection(self):
+        def script(payload, index, conn):
+            text = payload.decode("utf-8", "replace")
+            if '"cmd":"bthid.status"' in text:
+                return encode_ltcp(json.dumps({
+                    "id": 1, "code": 200, "connected": True,
+                    "type": "btkeyboard", "bdaddr": "AA:BB:CC:DD:EE:FF",
+                }).encode())
+            return encode_ltcp(json.dumps({"id": 1, "code": 200}).encode())
+
+        server = LtcpServer(script)
+        server.start()
+        server.ready.wait(2)
+        try:
+            got = probe(
+                "ltcp-seq", "bthid.report",
+                '{"type":"btkeyboard","bdaddr":"AA:BB:CC:DD:EE:FF"}',
+                "8", "15", "1", "AABBCCDD|EEFF0011\n11223344\n",
+            )
+        finally:
+            server.stop()
+        self.assertEqual(int(got["rc"]), HUB_LTCP_OK, got["raw"])
+        self.assertEqual(int(got["sent"]), 3, got["raw"])
+        # One connection for the whole sequence: the status check and all three
+        # reports share it.
+        self.assertEqual(server.connections, 1)
+
+    def test_connect_refused_is_not_sent(self):
+        got = probe("ltcp", "sys.ping", "{}", "5")
+        self.assertEqual(int(got["rc"]), HUB_LTCP_CONNECT_FAILED, got["raw"])
+        self.assertEqual(got["wrote"], "0")
+
+    # --- HBus ---------------------------------------------------------------
+
+    def test_id_matching_with_broadcast_and_ping(self):
+        def script(conn, command):
+            request_id = command["hbus"]["id"]
+            conn.sendall(frame(0x9, b"probe"))
+            opcode, body = recv_frame(conn)
+            assert opcode == 0xA and body == b"probe", "expected a masked pong"
+            conn.sendall(frame(0x1, json.dumps({
+                "type": "connect.stateDigest?notify", "data": {"activityId": "-1"},
+            }).encode()))
+            conn.sendall(frame(0x1, json.dumps({
+                "cmd": "unrelated", "code": 200, "id": "not-our-id",
+            }).encode()))
+            conn.sendall(frame(0x1, json.dumps({
+                "cmd": command["hbus"]["cmd"], "code": 200, "id": request_id, "msg": "OK",
+            }).encode()))
+
+        server = HbusServer(script)
+        server.start()
+        server.ready.wait(2)
+        try:
+            got = probe("hbus", "12345678", "harmony.engine?getCurrentActivity", "{}")
+        finally:
+            server.stop()
+        self.assertEqual(int(got["rc"]), HUB_HBUS_OK, got["raw"])
+        self.assertEqual(json.loads(got["reply"])["id"], got["id"])
+        self.assertNotIn("notify", got["reply"])
+        self.assertNotIn("unrelated", got["reply"])
+
+    def test_drop_before_reply_is_outcome_unknown(self):
+        def script(conn, command):
+            conn.close()
+
+        server = HbusServer(script)
+        server.start()
+        server.ready.wait(2)
+        try:
+            got = probe("hbus", "12345678", "harmony.engine?holdaction", "{}")
+        finally:
+            server.stop()
+        self.assertEqual(int(got["rc"]), HUB_HBUS_UNKNOWN, got["raw"])
+        self.assertEqual(got["wrote"], "1")
+
+    def test_engine_never_replies_deadline_fires(self):
+        def script(conn, command):
+            return
+
+        server = HbusServer(script)
+        server.start()
+        server.ready.wait(2)
+        try:
+            got = probe("hbus", "12345678", "connect.statedigest?get", "{}", "700")
+        finally:
+            server.stop()
+        self.assertEqual(int(got["rc"]), HUB_HBUS_UNKNOWN, got["raw"])
+
+    def test_engine_refused_is_not_sent(self):
+        got = probe("hbus", "12345678", "harmony.engine?getCurrentActivity", "{}")
+        self.assertEqual(int(got["rc"]), HUB_HBUS_NOT_SENT, got["raw"])
+        self.assertEqual(got["wrote"], "0")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

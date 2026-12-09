@@ -171,6 +171,14 @@ scan_inputs() {
   _diff_range="$1"
   for _p in $(git diff --name-only "$_diff_range"); do
     case "$_p" in
+      payload/source/webui/hub_ltcp.c|payload/source/webui/hub_ltcp.h)
+        add_src_bin codex_webui
+        add_src_bin codex_hal_ltcp
+        ;;
+      payload/source/webui/hub_hbus.c|payload/source/webui/hub_hbus.h)
+        add_src_bin codex_webui
+        add_src_bin codex_hbus
+        ;;
       tools/webui-sim/public/*|tools/package_harmony_shell.sh|payload/web/*|tools/embed_activity_ui.sh|payload/source/codex_webui.c|payload/source/webui/*|payload/source/remote_skin_jpg.h)
         add_src_bin codex_webui
         ;;

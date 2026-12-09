@@ -415,8 +415,22 @@ describe("system status syslog filter (#194)", () => {
     const sectionsMacro = extractCStringMacro(macroSrc, "SYSTEM_RAM_LOG_SECTIONS");
     assert.ok(sectionsMacro, "SYSTEM_RAM_LOG_SECTIONS macro exists");
     assert.ok(
-      fnMatch[0].includes("SYSTEM_RAM_LOG_SECTIONS"),
-      "render_system_status_json uses SYSTEM_RAM_LOG_SECTIONS",
+      fnMatch[0].includes("sys_ram_log_sections"),
+      "render_system_status_json uses the direct log reads",
+    );
+    // The filter itself now lives in sysread.c, which the C suite in
+    // tools/sysread-test exercises against a stub logread.
+    const sysreadSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "payload/source/webui/sysread.c"),
+      "utf8",
+    );
+    assert.ok(
+      sysreadSrc.includes("connect.statedigest?get"),
+      "the direct syslog filter drops state-digest poll noise",
+    );
+    assert.ok(
+      sysreadSrc.includes("codex") && sysreadSrc.includes("mqtt"),
+      "the direct syslog filter keeps codex and mqtt lines",
     );
     const syslogMacro = extractCStringMacro(macroSrc, "SYSTEM_SYSLOG_FILTER");
     assert.ok(syslogMacro, "SYSTEM_SYSLOG_FILTER macro exists");
