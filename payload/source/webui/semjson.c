@@ -1,4 +1,8 @@
-static int json_text_matches(
+#include "config_paths.h"
+#include "semjson.h"
+#include "io.h"
+
+int json_text_matches(
     const char *actual,
     size_t actual_len,
     const char *expected,
@@ -43,34 +47,6 @@ static int json_text_matches(
     return matches;
 }
 
-#define SEMANTIC_JSON_MAX_NODES 131072
-#define SEMANTIC_JSON_MAX_DEPTH 128
-
-enum semantic_json_type {
-    SEMANTIC_JSON_NULL,
-    SEMANTIC_JSON_FALSE,
-    SEMANTIC_JSON_TRUE,
-    SEMANTIC_JSON_NUMBER,
-    SEMANTIC_JSON_STRING,
-    SEMANTIC_JSON_ARRAY,
-    SEMANTIC_JSON_OBJECT
-};
-
-struct semantic_json_node {
-    int type;
-    size_t start;
-    size_t end;
-    int first_child;
-    int next_sibling;
-};
-
-struct semantic_json_doc {
-    const char *text;
-    size_t len;
-    struct semantic_json_node *nodes;
-    int node_count;
-    int node_capacity;
-};
 
 static void semantic_json_skip_space(
     const struct semantic_json_doc *doc,
@@ -341,7 +317,7 @@ static int semantic_json_parse_value(
     return semantic_json_parse_number(doc, pos);
 }
 
-static int semantic_json_parse(
+int semantic_json_parse(
     struct semantic_json_doc *doc,
     const char *text,
     size_t len
@@ -576,7 +552,7 @@ static int semantic_json_nodes_equal(
     }
 }
 
-static int json_semantically_matches(
+int json_semantically_matches(
     const char *actual,
     size_t actual_len,
     const char *expected,
@@ -601,7 +577,7 @@ static int json_semantically_matches(
     return matches;
 }
 
-static int written_resource_matches(const char *path, const char *expected, size_t expected_len) {
+int written_resource_matches(const char *path, const char *expected, size_t expected_len) {
     char *actual;
     size_t actual_len = 0;
     int matches;

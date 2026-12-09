@@ -19,7 +19,7 @@
 /* write_file_atomic syncs every filesystem; the test checks files, not disk. */
 #define sync() ((void)0)
 #define main codex_webui_main
-#include "../../payload/source/codex_webui.c"
+#include "../webui_test_unity.c"
 #undef main
 
 static int failures, checks;

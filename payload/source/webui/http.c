@@ -1,4 +1,9 @@
-static void html(FILE *f, const char *s) {
+#include "config_paths.h"
+#include "http.h"
+#include "auth.h"
+#include "io.h"
+
+void html(FILE *f, const char *s) {
     while (*s) {
         switch (*s) {
         case '&': fputs("&amp;", f); break;
@@ -12,14 +17,14 @@ static void html(FILE *f, const char *s) {
     }
 }
 
-static int hexval(char c) {
+int hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
 }
 
-static void url_decode(char *s) {
+void url_decode(char *s) {
     char *r = s, *w = s;
     while (*r) {
         if (*r == '+') {
@@ -35,7 +40,7 @@ static void url_decode(char *s) {
     *w = 0;
 }
 
-static void form_value(const char *body, const char *name, char *out, size_t outlen) {
+void form_value(const char *body, const char *name, char *out, size_t outlen) {
     size_t namelen = strlen(name);
     const char *p = body;
     if (!outlen) return;
@@ -65,7 +70,7 @@ static void form_value(const char *body, const char *name, char *out, size_t out
     }
 }
 
-static void query_value(const char *path, const char *name, char *out, size_t outlen) {
+void query_value(const char *path, const char *name, char *out, size_t outlen) {
     const char *q = strchr(path, '?');
     if (!q) {
         if (outlen) out[0] = 0;
@@ -74,13 +79,13 @@ static void query_value(const char *path, const char *name, char *out, size_t ou
     form_value(q + 1, name, out, outlen);
 }
 
-static int form_checked(const char *body, const char *name) {
+int form_checked(const char *body, const char *name) {
     char tmp[8];
     form_value(body, name, tmp, sizeof(tmp));
     return tmp[0] != 0;
 }
 
-static int content_length(const char *headers) {
+int content_length(const char *headers) {
     /* Only a real Content-Length header counts: the name must start a
        header line inside the header block. A substring in the request
        line, another header's value, or the body must not desync the
@@ -107,7 +112,7 @@ static int content_length(const char *headers) {
     return 0;
 }
 
-static void send_text(int fd, const char *status, const char *body) {
+void send_text(int fd, const char *status, const char *body) {
     char hdr[256];
     snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
@@ -116,7 +121,7 @@ static void send_text(int fd, const char *status, const char *body) {
     send(fd, body, strlen(body), 0);
 }
 
-static void send_all(int fd, const char *data, size_t len) {
+void send_all(int fd, const char *data, size_t len) {
     while (len > 0) {
         ssize_t sent = send(fd, data, len, 0);
         if (sent <= 0) return;
@@ -134,7 +139,7 @@ static int hostent_ipv4_ok(const struct hostent *he) {
         he->h_addr_list && he->h_addr_list[0];
 }
 
-static int http_get_body(const char *host, const char *path, char **body, size_t max_body, char *err, size_t errlen) {
+int http_get_body(const char *host, const char *path, char **body, size_t max_body, char *err, size_t errlen) {
     struct hostent *he;
     struct sockaddr_in addr;
     struct timeval tv;
@@ -216,7 +221,7 @@ static int http_get_body(const char *host, const char *path, char **body, size_t
     return 0;
 }
 
-static void send_file_download(int fd, const char *path, const char *filename, const char *ctype) {
+void send_file_download(int fd, const char *path, const char *filename, const char *ctype) {
     char hdr[512];
     char *data;
     size_t len = 0;
@@ -234,7 +239,7 @@ static void send_file_download(int fd, const char *path, const char *filename, c
     free(data);
 }
 
-static FILE *send_json_start(int fd, const char *status) {
+FILE *send_json_start(int fd, const char *status) {
     char hdr[256];
     FILE *f;
     snprintf(hdr, sizeof(hdr),
@@ -245,7 +250,7 @@ static FILE *send_json_start(int fd, const char *status) {
     return f;
 }
 
-static void peer_ip_string(int fd, char *out, size_t outlen) {
+void peer_ip_string(int fd, char *out, size_t outlen) {
     struct sockaddr_in addr;
     socklen_t len = sizeof(addr);
     if (!outlen) return;
@@ -258,7 +263,7 @@ static void peer_ip_string(int fd, char *out, size_t outlen) {
     }
 }
 
-static int peer_is_loopback(int fd) {
+int peer_is_loopback(int fd) {
     struct sockaddr_in addr;
     socklen_t len = sizeof(addr);
     if (getpeername(fd, (struct sockaddr *)&addr, &len) == 0 &&
@@ -268,7 +273,7 @@ static int peer_is_loopback(int fd) {
     return 0;
 }
 
-static void send_embedded_asset(
+void send_embedded_asset(
     int fd,
     const unsigned char *data,
     unsigned int len,
@@ -285,12 +290,12 @@ static void send_embedded_asset(
 
 /* The request path is route, alone or followed by a query. The length comes
    from route itself, so a renamed route can't leave a stale count behind. */
-static int path_is(const char *path, const char *route) {
+int path_is(const char *path, const char *route) {
     size_t n = strlen(route);
     return strncmp(path, route, n) == 0 && (path[n] == 0 || path[n] == '?');
 }
 
-static void free_request(struct request *req) {
+void free_request(struct request *req) {
     if (!req) return;
     free(req->body);
     req->body = NULL;
@@ -306,7 +311,7 @@ static void free_request(struct request *req) {
    open descriptor the caller closes when done; -1 when another restore
    holds the lock (the only "busy" answer); -2 when no lock could be made
    (no lock file), which must not stop a restore. */
-static int import_lock_take(void) {
+int import_lock_take(void) {
     int fd = open(IMPORT_LOCK_FILE, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) return IMPORT_LOCK_UNAVAILABLE;
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
@@ -317,14 +322,14 @@ static int import_lock_take(void) {
     return fd;
 }
 
-static int request_is_import_route(const struct request *req) {
+int request_is_import_route(const struct request *req) {
     return strcmp(req->method, "POST") == 0 && strncmp(req->path, "/api/import", 11) == 0 &&
         (req->path[11] == 0 || req->path[11] == '?');
 }
 
 /* A header's value without surrounding blanks; a value too long for dst is
  * stored as "\x01", which matches nothing. */
-static void request_header_copy(char *dst, size_t size, const char *v, const char *end) {
+void request_header_copy(char *dst, size_t size, const char *v, const char *end) {
     while (v < end && (*v == ' ' || *v == '\t')) v++;
     while (end > v && (end[-1] == ' ' || end[-1] == '\t')) end--;
     if ((size_t)(end - v) >= size) {
@@ -341,7 +346,7 @@ static void request_header_copy(char *dst, size_t size, const char *v, const cha
  * a browser's Origin, when present, must be this host. Clients that aren't
  * browsers send no Origin. Without this, any web page open on the LAN could
  * post a text/plain body here while sign-in is off. */
-static int request_same_origin_json(const struct request *req) {
+int request_same_origin_json(const struct request *req) {
     const char *ct = req->content_type, *o = req->origin;
     size_t n = strlen("application/json");
     if (strncasecmp(ct, "application/json", n) != 0 ||
@@ -361,7 +366,7 @@ static int request_same_origin_json(const struct request *req) {
    the engine's loopback posts) send no Origin and are unaffected. The
    captive portal is a separate binary (codex_portal) and never calls
    this server. A "null" or non-http(s) Origin matches nothing. */
-static int request_origin_matches_host(const struct request *req) {
+int request_origin_matches_host(const struct request *req) {
     const char *o = req->origin;
     size_t n;
     if (!req->has_origin) return 1;
@@ -373,8 +378,7 @@ static int request_origin_matches_host(const struct request *req) {
     return strlen(req->host) == n && strncasecmp(o, req->host, n) == 0;
 }
 
-static void send_cross_site_refused(int fd);
-static void send_origin_refused(int fd, const struct request *req) {
+void send_origin_refused(int fd, const struct request *req) {
     /* API routes answer with the same refusal body the same-origin JSON
        guard has always used, so the web app shows one message for 403s. */
     if (strncmp(req->path, "/api/", 5) == 0) {
@@ -384,7 +388,7 @@ static void send_origin_refused(int fd, const struct request *req) {
     send_text(fd, "403 Forbidden", "cross-site request refused\n");
 }
 
-static void send_cross_site_refused(int fd) {
+void send_cross_site_refused(int fd) {
     FILE *f = send_json_start(fd, "403 Forbidden");
     if (!f) return;
     fputs("{\"ok\":false,\"error\":\"This change takes a JSON request (Content-Type: application/json) "
@@ -392,7 +396,7 @@ static void send_cross_site_refused(int fd) {
     fclose(f);
 }
 
-static int read_request(int fd, struct request *req) {
+int read_request(int fd, struct request *req) {
     char *buf;
     char *header_end, *line_end, *p;
     int n = 0, orig_clen, header_len;
@@ -509,7 +513,7 @@ static int read_request(int fd, struct request *req) {
     return -1;
 }
 
-static void send_payload_too_large(int fd, const struct request *req) {
+void send_payload_too_large(int fd, const struct request *req) {
     if (strncmp(req->path, "/api/", 5) == 0) {
         FILE *f = send_json_start(fd, "413 Payload Too Large");
         if (!f) return;

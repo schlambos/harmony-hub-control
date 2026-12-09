@@ -1,6 +1,17 @@
+#include "config_paths.h"
+#include "routes_activities.h"
+#include "engine.h"
+#include "http.h"
+#include "io.h"
+#include "json.h"
+#include "proc.h"
+#include "routes_pairing.h"
+#include "routes_tv_lan.h"
+#include "semjson.h"
+
 /* One device's power and timing settings. codexactivity checks them against
    the device's own commands, saves DeviceList, and reloads the engine. */
-static void render_device_settings_json(int fd, const struct request *req) {
+void render_device_settings_json(int fd, const struct request *req) {
     char device_id[32], request_id[96], msg[768], reply[4096];
     char *settings = NULL, *request = NULL;
     size_t settings_len = 0, request_len;
@@ -80,7 +91,7 @@ static int safe_input_name(const char *s) {
    infrared, Bluetooth or network command is sent. Its JSON reply is the
    response body.
    GET asks codexactivity's Status operation for every tracked input. */
-static void render_device_state_json(int fd, const struct request *req) {
+void render_device_state_json(int fd, const struct request *req) {
     char device_id[32], state_name[32], value[96], request_id[96], msg[768], reply[4096];
     char request[512];
     int written, rc, device_ok = 0, state_ok = 0, value_ok = 0;
@@ -142,7 +153,7 @@ static void render_device_state_json(int fd, const struct request *req) {
    with one entry per device the hub tracks, its input or null. Only that
    member of the writer's Status answer is passed on, so a hub whose other
    status fields are unhappy still answers the question. */
-static void render_device_state_get_json(int fd) {
+void render_device_state_get_json(int fd) {
     char request_id[96], msg[768], reply[16384];
     char request[160];
     const char *member = NULL, *end = NULL;
@@ -188,7 +199,7 @@ static void render_device_state_get_json(int fd) {
     }
 }
 
-static void render_device_screen_json(int fd, const struct request *req) {
+void render_device_screen_json(int fd, const struct request *req) {
     char device_id[32], request_id[96], msg[768], reply[4096];
     const char *body = req->body ? req->body : "";
     const char *keys = json_top_member(body, "hardKeys");
@@ -260,7 +271,7 @@ static void render_device_screen_json(int fd, const struct request *req) {
     }
 }
 
-static void render_activity_config_json(int fd) {
+void render_activity_config_json(int fd) {
     char *activities, *maps, *functions, *devices, *ha_states = NULL;
     size_t activities_len = 0, maps_len = 0;
     size_t functions_len = 0, devices_len = 0, ha_states_len = 0;
@@ -310,7 +321,7 @@ static void render_activity_config_json(int fd) {
     free(activities); free(maps); free(functions); free(devices); free(ha_states);
 }
 
-static void render_activity_state_json(int fd) {
+void render_activity_state_json(int fd) {
     char reply[8192];
     int rc = harmony_hbus_call("harmony.engine?getCurrentActivity", "{}", reply, sizeof(reply));
     FILE *f = send_json_start(fd, rc == 0 ? "200 OK" : "502 Bad Gateway");
@@ -321,19 +332,13 @@ static void render_activity_state_json(int fd) {
     fclose(f);
 }
 
-static int engine_reply_code(const char *reply);
-static int engine_reply_code_or(const char *reply, int missing);
-static void write_send_problem(FILE *f, const char *device_id, const char *command, const char *reply, int bt_failed);
-static const char *device_pairing_kind(const char *device_id);
-static void pairing_marker_set(const char *device_id, const char *reason, const char *command);
-static void pairing_marker_clear(const char *device_id, const char *command);
 
 /* netservicestarter.lua answers a start inside the activity's time
  * restrictions with code 568 from its startactivity handler, in place of the
  * stock 200, so it is the answer codex_hbus prints. */
 #define ENGINE_CODE_RESTRICTED 568
 
-static void render_activity_run_json(int fd, const struct request *req) {
+void render_activity_run_json(int fd, const struct request *req) {
     char activity_id[64], params[192], reply[8192], engine_error[1024];
     int rc, engine_code = 200;
     FILE *f;
@@ -383,7 +388,7 @@ static void render_activity_run_json(int fd, const struct request *req) {
     fclose(f);
 }
 
-static void render_activity_sync_json(int fd) {
+void render_activity_sync_json(int fd) {
     char *activities = NULL, *maps = NULL, *functions = NULL;
     size_t activities_len = 0, maps_len = 0, functions_len = 0;
     char reply[32768], msg[768];
@@ -446,7 +451,7 @@ static void render_activity_sync_json(int fd) {
     free(functions);
 }
 
-static void render_activity_save_json(int fd, const struct request *req) {
+void render_activity_save_json(int fd, const struct request *req) {
     char *activities = NULL, *maps = NULL, *functions = NULL;
     char *old_activities = NULL, *old_maps = NULL, *old_functions = NULL;
     char *saved_activities = NULL, *saved_maps = NULL, *saved_functions = NULL;
@@ -926,7 +931,7 @@ static int save_restrictions(const struct restriction_entry *entries, int count)
 
 /* The file as a backup carries it: always the full shape, so restoring a
  * backup taken without restrictions lifts the ones set since. */
-static char *restrictions_backup_text(void) {
+char *restrictions_backup_text(void) {
     struct sbuf sb = {0};
     struct restriction_entry *entries = calloc(RESTRICTION_MAX_ACTIVITIES, sizeof(*entries));
     if (!entries) return NULL;
@@ -938,7 +943,7 @@ static char *restrictions_backup_text(void) {
     return sb.buf;
 }
 
-static void send_restrictions_download(int fd) {
+void send_restrictions_download(int fd) {
     char hdr[512];
     char *text = restrictions_backup_text();
     const char *body = text ? text : "{\"version\":1,\"activities\":{}}";
@@ -953,7 +958,7 @@ static void send_restrictions_download(int fd) {
 
 /* Check a restrictions file from a backup; with save, also replace the hub's
  * file with it (rewritten in the one shape). */
-static int import_restrictions(const char *payload, int save, char *msg, size_t msglen) {
+int import_restrictions(const char *payload, int save, char *msg, size_t msglen) {
     struct restriction_entry *entries = calloc(RESTRICTION_MAX_ACTIVITIES, sizeof(*entries));
     int count, lock_fd, rc = 0;
     if (!entries) {
@@ -992,7 +997,7 @@ static void send_restrictions(int fd, const struct restriction_entry *entries, i
     free(sb.buf);
 }
 
-static void render_activity_restrictions_json(int fd) {
+void render_activity_restrictions_json(int fd) {
     struct restriction_entry *entries = calloc(RESTRICTION_MAX_ACTIVITIES, sizeof(*entries));
     if (!entries) {
         send_restrictions_error(fd, "500 Internal Server Error", "The hub is out of memory.");
@@ -1004,7 +1009,7 @@ static void render_activity_restrictions_json(int fd) {
 
 /* Replace one activity's windows: {"activityId":"<id>","windows":[...]}.
  * An empty list lifts its restrictions. */
-static void render_activity_restrictions_set_json(int fd, const struct request *req) {
+void render_activity_restrictions_set_json(int fd, const struct request *req) {
     struct semantic_json_doc doc;
     struct restriction_entry *entries, update;
     char err[160];
@@ -1077,7 +1082,7 @@ static int safe_version(const char *s) {
     return 1;
 }
 
-static void render_state_json(int fd, const struct request *req) {
+void render_state_json(int fd, const struct request *req) {
     char version[32], params[96], reply[8192];
     int rc, code;
     FILE *f;

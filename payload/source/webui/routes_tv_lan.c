@@ -1,3 +1,10 @@
+#include "config_paths.h"
+#include "routes_tv_lan.h"
+#include "engine.h"
+#include "http.h"
+#include "io.h"
+#include "json.h"
+
 /* A device set the hub already holds must cost nothing: Home Assistant re-sends
    its set whenever it thinks it changed, and each full pass copies every
    resource to flash (JFFS2 GC) and parks the engine in the writer, so remote
@@ -168,19 +175,19 @@ out:
     free(reply);
 }
 
-static void render_ha_devices_json(int fd, const struct request *req) {
+void render_ha_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitHaDevices", "Home Assistant");
 }
 
-static void render_androidtv_devices_json(int fd, const struct request *req) {
+void render_androidtv_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitAndroidTvDevices", "network TV");
 }
 
-static void render_switch2_devices_json(int fd, const struct request *req) {
+void render_switch2_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitSwitch2Devices", "Nintendo Switch 2");
 }
 
-static void render_webos_devices_json(int fd, const struct request *req) {
+void render_webos_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitWebOsDevices", "LG webOS TV");
 }
 
@@ -232,7 +239,7 @@ static int automation_reply_truncated(const char *reply, size_t cap) {
     return end == 0 || reply[end - 1] != '}';
 }
 
-static void render_home_control_devices_json(int fd) {
+void render_home_control_devices_json(int fd) {
     char request_id[96], msg[768], request[192];
     char *reply = NULL;
     int written, rc;
@@ -280,7 +287,7 @@ static void render_home_control_devices_json(int fd) {
    the device and every reference to it, and the bridge or account entry when
    nothing is left on it. codexactivity backs the resources up itself and
    refuses when it cannot, so no backup is taken here. */
-static void render_home_control_remove_json(int fd, const struct request *req) {
+void render_home_control_remove_json(int fd, const struct request *req) {
     char device_id[160], request_id[96], msg[768], request[512];
     char *reply = NULL;
     int written, rc, dry_run;
@@ -669,7 +676,7 @@ cleanup:
 
 /* POST /api/switch2/cmd:
    {"device":"switch2...","command":"Wake","switch2Mac":"...","controllerMac":"...","pid":"6620"} */
-static void render_switch2_cmd_json(int fd, const struct request *req) {
+void render_switch2_cmd_json(int fd, const struct request *req) {
     char cmd_name[48], s2_str[32], ctrl_str[32], pid_str[16], err[512];
     unsigned char s2_mac[6], ctrl_mac[6], pid[2];
     FILE *f;
@@ -791,7 +798,7 @@ unavailable:
     }
 }
 
-static void render_androidtv_proxy(int fd, const struct request *req, const char *method, const char *path) {
+void render_androidtv_proxy(int fd, const struct request *req, const char *method, const char *path) {
     size_t body_len = req->body ? req->body_len : 0;
     if (body_len > 4096) body_len = 4096;
     androidtv_relay(fd, method, path, req->body, body_len);
@@ -816,7 +823,7 @@ static void send_androidtv_error(int fd, const char *status, const char *message
 }
 
 /* GET /api/androidtv/inputs?device=<id>: the TV's input profile. */
-static void render_androidtv_inputs_get(int fd, const struct request *req) {
+void render_androidtv_inputs_get(int fd, const struct request *req) {
     char id[32] = "", path[64];
     const char *q = strstr(req->path, "device=");
     if (q) sscanf(q + 7, "%31[^&]", id);
@@ -830,7 +837,7 @@ static void render_androidtv_inputs_get(int fd, const struct request *req) {
 
 /* POST /api/androidtv/inputs {"device":"<id>","profile":"<text>"}: save the
    TV's input profile (codex_androidtv checks it; "" goes back to built-in). */
-static void render_androidtv_inputs_set(int fd, const struct request *req) {
+void render_androidtv_inputs_set(int fd, const struct request *req) {
     char id[32] = "", path[64], *profile;
     if (!req->body || req->body_truncated) {
         send_androidtv_error(fd, "413 Payload Too Large", "the input settings are too long");
@@ -865,7 +872,7 @@ static void render_androidtv_inputs_set(int fd, const struct request *req) {
 
 /* GET /api/androidtv/input-presets: the brand presets file as it is; the web
    app checks it. A missing file is {"ok":false,...}: no suggestions. */
-static void render_androidtv_presets(int fd) {
+void render_androidtv_presets(int fd) {
     FILE *in = fopen(ANDROIDTV_PRESETS_PATH, "rb"), *f;
     char *buf;
     size_t n;
@@ -953,7 +960,7 @@ unavailable:
     }
 }
 
-static void render_webos_proxy(int fd, const struct request *req, const char *method, const char *path) {
+void render_webos_proxy(int fd, const struct request *req, const char *method, const char *path) {
     size_t body_len = req->body ? req->body_len : 0;
     if (body_len > 4096) body_len = 4096;
     webos_relay(fd, method, path, req->body, body_len);
@@ -1057,7 +1064,7 @@ static int parse_ha_states_array(
     return 0;
 }
 
-static void read_ha_state_snapshot(
+void read_ha_state_snapshot(
     long *out_version,
     int *out_stale,
     char **out_states,
@@ -1104,7 +1111,7 @@ static void send_rate_limited_json(int fd) {
     send(fd, body, strlen(body), 0);
 }
 
-static void render_ha_state_post_json(int fd, const struct request *req) {
+void render_ha_state_post_json(int fd, const struct request *req) {
     const char *arr = NULL;
     size_t arr_len = 0, old_len = 0, stored_cap = 0;
     int count = 0, lock_fd = -1, turn;
@@ -1257,7 +1264,7 @@ static void render_ha_state_post_json(int fd, const struct request *req) {
     }
 }
 
-static void render_ha_state_get_json(int fd, const struct request *req) {
+void render_ha_state_get_json(int fd, const struct request *req) {
     char since_str[32];
     long since = -1, version = 0;
     int stale = 1, changed = 1, code = 200, i;

@@ -171,10 +171,11 @@ check_zig "WEBUI_ZIG" "$WEBUI_ZIG" "$WEBUI_ZIG_SHA256" "$WEBUI_ZIG_FINGERPRINT"
 
 (
   cd "$REPO_ROOT"
+  # shellcheck disable=SC2046
   "$WEBUI_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
-    -I payload/source \
+    -I payload/source -I payload/source/webui \
     -o build/output/codex_webui \
-    payload/source/codex_webui.c
+    $(cat payload/source/webui/SOURCES)
 )
 check_pin codex_webui "$OUT/codex_webui"
 

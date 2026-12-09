@@ -1,4 +1,8 @@
-static void shell_escape_single(const char *s, char *out, size_t outlen) {
+#include "config_paths.h"
+#include "proc.h"
+#include "io.h"
+
+void shell_escape_single(const char *s, char *out, size_t outlen) {
     size_t w = 0;
     if (outlen == 0) return;
     while (*s && w + 5 < outlen) {
@@ -13,7 +17,7 @@ static void shell_escape_single(const char *s, char *out, size_t outlen) {
     out[w] = 0;
 }
 
-static int run_cmd(const char *cmd, char *out, size_t outlen) {
+int run_cmd(const char *cmd, char *out, size_t outlen) {
     struct sigaction old_chld, default_chld;
     int restore_chld = 0;
     FILE *p;
@@ -55,18 +59,14 @@ static int run_cmd(const char *cmd, char *out, size_t outlen) {
    the hub answering anything at all.
    This reads with poll() until timeout_ms, then kills the child's whole
    process group and returns -2. A timeout is never a success. */
-#define RUN_CMD_TIMED_OUT (-2)
 
 /* How long one Bluetooth path command may take before it is killed (#288).
    hcitool and hciconfig answer in milliseconds on a healthy radio. A hal call
    is allowed the timeout its caller asked for, plus BT_HAL_SLACK_MS for the
    child's own connect and teardown, so a hal that never answers cannot
    outlast the bound either. */
-#define BT_CMD_TIMEOUT_MS 6000
-#define BT_HAL_SLACK_MS 5000
-#define BT_SCAN_TIMEOUT_MS 20000
 
-static int run_cmd_timed(const char *cmd, char *out, size_t outlen, int timeout_ms) {
+int run_cmd_timed(const char *cmd, char *out, size_t outlen, int timeout_ms) {
     struct sigaction old_chld, default_chld;
     int restore_chld = 0;
     int pipefd[2];
@@ -157,7 +157,7 @@ static int run_cmd_timed(const char *cmd, char *out, size_t outlen, int timeout_
     return status;
 }
 
-static int load_hub_id(char *hub_id, size_t hub_id_len) {
+int load_hub_id(char *hub_id, size_t hub_id_len) {
     size_t i, n;
     if (!hub_id || hub_id_len == 0) return 0;
     hub_id[0] = '\0';
@@ -171,7 +171,7 @@ static int load_hub_id(char *hub_id, size_t hub_id_len) {
     return 1;
 }
 
-static int harmony_hbus_call(
+int harmony_hbus_call(
     const char *command,
     const char *params,
     char *reply,
@@ -230,7 +230,7 @@ static int harmony_hbus_call(
  * descriptors (a long-lived child holding the listening socket would stop a
  * restarted codex_webui from binding port 8080). Returns -1 if it couldn't
  * fork, after a few tries (short on memory). */
-static int spawn_detached(const char *cmd) {
+int spawn_detached(const char *cmd) {
     pid_t pid = -1;
     int tries;
     for (tries = 0; tries < 3; tries++) {
@@ -259,7 +259,7 @@ static int spawn_detached(const char *cmd) {
     return 0;
 }
 
-static int run_hal_json(const char *cmd_name, const char *params_json, int timeout, char *out, size_t outlen) {
+int run_hal_json(const char *cmd_name, const char *params_json, int timeout, char *out, size_t outlen) {
     char esc_cmd[128], esc_params[2048], cmd[2400];
     if (timeout < 1) timeout = 1;
     if (timeout > 30) timeout = 30;
@@ -280,7 +280,7 @@ static int run_hal_json_binary_hex(const char *cmd_name, const char *params_json
     return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
 }
 
-static int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen) {
+int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen) {
     char esc_cmd[128], esc_params[2048], esc_path[256], cmd[3000], path[160];
     long stamp = (long)time(NULL);
     if (timeout < 1) timeout = 1;
@@ -313,7 +313,7 @@ static int parse_md5_text(const char *reply, char *out, size_t outlen) {
     return 0;
 }
 
-static int file_md5(const char *path, char *out, size_t outlen) {
+int file_md5(const char *path, char *out, size_t outlen) {
     char cmd[768], reply[256], tmp[96], esc_path[384], esc_tmp[160];
     FILE *f;
     size_t n = 0;

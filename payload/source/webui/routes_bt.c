@@ -1,3 +1,18 @@
+#include "config_paths.h"
+#include "routes_bt.h"
+#include "engine.h"
+#include "html_legacy.h"
+#include "http.h"
+#include "io.h"
+#include "json.h"
+#include "proc.h"
+#include "routes_ir.h"
+
+static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, char *out, size_t outlen);
+static int bt_harmony_commit(const struct bt_inventory *inv, int dry_run, char *reply, size_t reply_len, char *msg, size_t msg_len);
+static int bt_harmony_cleanup_retained(struct bt_inventory *inv, const char *reply);
+static int bt_harmony_name_publishable(const char *raw);
+
 static int safe_bt_store_id(const char *s) {
     const unsigned char *p = (const unsigned char *)s;
     size_t n = strlen(s);
@@ -25,7 +40,7 @@ static void make_bt_device_id(char *out, size_t outlen) {
     snprintf(out, outlen, "bt_%ld_%d", (long)time(NULL), (int)(getpid() % 10000));
 }
 
-static int load_bt_inventory(struct bt_inventory *inv) {
+int load_bt_inventory(struct bt_inventory *inv) {
     char *raw;
     const char *key, *arr, *arr_end, *dpos;
     memset(inv, 0, sizeof(*inv));
@@ -467,7 +482,7 @@ static int send_bt_saved_command(const char *device_id, const char *name, char *
     return rc;
 }
 
-static int safe_bt_addr(const char *s) {
+int safe_bt_addr(const char *s) {
     int i;
     if (strlen(s) != 17) return 0;
     for (i = 0; i < 17; i++) {
@@ -512,7 +527,7 @@ static int safe_bt_name(const char *s) {
     return 1;
 }
 
-static int extract_bt_addr_from_text(const char *text, char *out, size_t outlen) {
+int extract_bt_addr_from_text(const char *text, char *out, size_t outlen) {
     const char *p = text;
     if (!text || !out || outlen < 18) return 0;
     out[0] = 0;
@@ -562,7 +577,7 @@ static int bt_text_has_addr(const char *text, const char *wanted) {
     return 0;
 }
 
-static int bt_connection_active(const char *wanted, char *raw, size_t rawlen) {
+int bt_connection_active(const char *wanted, char *raw, size_t rawlen) {
     char reply[2048], detected[32];
     reply[0] = 0;
     run_cmd_timed("hcitool con 2>&1", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
@@ -573,7 +588,7 @@ static int bt_connection_active(const char *wanted, char *raw, size_t rawlen) {
     return extract_bt_addr_from_text(reply, detected, sizeof(detected));
 }
 
-static int bt_connection_authenticated(const char *wanted, char *raw, size_t rawlen) {
+int bt_connection_authenticated(const char *wanted, char *raw, size_t rawlen) {
     char reply[2048];
     const char *line;
 
@@ -606,7 +621,7 @@ static int bt_connection_authenticated(const char *wanted, char *raw, size_t raw
    link. The bound is wall clock: each sample runs hcitool, which is itself
    bounded, so counting only the 250 ms sleeps let a slow radio stretch an
    8 second wait into minutes (#288). */
-static int wait_for_bt_connection(const char *bdaddr, int timeout_seconds, char *raw, size_t rawlen) {
+int wait_for_bt_connection(const char *bdaddr, int timeout_seconds, char *raw, size_t rawlen) {
     int stable_samples = 0;
     char sample[2048];
     long long deadline;
@@ -628,7 +643,7 @@ static int wait_for_bt_connection(const char *bdaddr, int timeout_seconds, char 
     return 0;
 }
 
-static void ensure_bt_hid_control_runtime(void) {
+void ensure_bt_hid_control_runtime(void) {
     char reply[512];
     run_cmd_timed(
         "if [ -x " BT_PAIR_AGENT_BIN " ]; then "
@@ -647,7 +662,7 @@ static void ensure_bt_hid_control_runtime(void) {
         reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
 }
 
-static int load_bt_link_key(const char *bdaddr) {
+int load_bt_link_key(const char *bdaddr) {
     char cmd[256], reply[512];
     if (!safe_bt_addr(bdaddr) ||
         strcmp(bdaddr, "00:00:00:00:00:00") == 0) {
@@ -695,7 +710,7 @@ struct bt_pairing_repair {
 
 /* BlueZ keeps a link key per adapter in <root>/<adapter>/linkkeys, one peer
  * address per line. Any adapter's file counts: the hub has one radio. */
-static int bt_link_key_present(const char *address) {
+int bt_link_key_present(const char *address) {
     DIR *dir;
     struct dirent *entry;
     int found = 0;
@@ -807,7 +822,7 @@ static int backup_engine_bt_settings(const char *data, size_t len) {
 
 /* Adds the records the engine is missing. Returns how many it added, or -1
    when it could not write the file (the hub is then left exactly as it was). */
-static int repair_engine_bt_pairing_records(void) {
+int repair_engine_bt_pairing_records(void) {
     struct bt_pairing_repair want[MAX_BT_PAIRING_REPAIRS];
     int want_count = 0, i, added = 0;
     char *devices, *settings = NULL, *out = NULL;
@@ -971,7 +986,7 @@ static int start_bt_pair_agent(const char *type, char *reply, size_t replylen) {
     return run_cmd_timed(cmd, reply, replylen, BT_CMD_TIMEOUT_MS);
 }
 
-static void stop_bt_pair_agent(void) {
+void stop_bt_pair_agent(void) {
     char reply[256];
     run_cmd_timed(
         "oldpid=$(cat " BT_PAIR_AGENT_PID " 2>/dev/null); "
@@ -980,7 +995,7 @@ static void stop_bt_pair_agent(void) {
         reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
 }
 
-static int bt_type_allowed(const char *type) {
+int bt_type_allowed(const char *type) {
     return strcmp(type, "fire") == 0 ||
         strcmp(type, "btkeyboard") == 0 ||
         strcmp(type, "btkeyboard-nexus") == 0 ||
@@ -988,7 +1003,7 @@ static int bt_type_allowed(const char *type) {
         strcmp(type, "wii") == 0;
 }
 
-static void read_bthid_profile(char *type, size_t typelen) {
+void read_bthid_profile(char *type, size_t typelen) {
     char raw[128], *value;
     if (!type || typelen == 0) return;
     snprintf(type, typelen, "btkeyboard");
@@ -999,7 +1014,7 @@ static void read_bthid_profile(char *type, size_t typelen) {
     if (bt_type_allowed(value)) snprintf(type, typelen, "%s", value);
 }
 
-static void save_bthid_target(const char *type, const char *bdaddr) {
+void save_bthid_target(const char *type, const char *bdaddr) {
     char buf[128];
     if (!bt_type_allowed(type) || !safe_bt_addr(bdaddr) || strcmp(bdaddr, "00:00:00:00:00:00") == 0) return;
     snprintf(buf, sizeof(buf), "type=%s\nbdaddr=%s\n", type, bdaddr);
@@ -1007,18 +1022,18 @@ static void save_bthid_target(const char *type, const char *bdaddr) {
     chmod(BT_TARGET_FILE, 0644);
 }
 
-static void save_bthid_profile(const char *type) {
+void save_bthid_profile(const char *type) {
     char buf[80];
     if (!bt_type_allowed(type)) return;
     snprintf(buf, sizeof(buf), "type=%s\n", type);
     if (write_file_atomic(BT_PROFILE_FILE, buf, strlen(buf)) == 0) chmod(BT_PROFILE_FILE, 0644);
 }
 
-static int bt_native_code(const char *reply) {
+int bt_native_code(const char *reply) {
     return json_int(reply, "code", -1);
 }
 
-static int bt_native_reply_ok(const char *reply) {
+int bt_native_reply_ok(const char *reply) {
     return bt_native_code(reply) == 200;
 }
 
@@ -1575,7 +1590,7 @@ static int run_bt_saved_script(const char *type, const char *bdaddr, const char 
     return 0;
 }
 
-static void render_bluetooth_text_json(int fd, const struct request *req) {
+void render_bluetooth_text_json(int fd, const struct request *req) {
     char text[MAX_BT_SEQUENCE_BODY], err[256];
     FILE *f;
     form_value(req->body, "text", text, sizeof(text));
@@ -1595,7 +1610,7 @@ static void render_bluetooth_text_json(int fd, const struct request *req) {
     fclose(f);
 }
 
-static void render_bluetooth_text_status_json(int fd) {
+void render_bluetooth_text_status_json(int fd) {
     char raw[1024];
     FILE *f = send_json_start(fd, "200 OK");
     if (!f) return;
@@ -1613,7 +1628,7 @@ static void render_bluetooth_text_status_json(int fd) {
     fclose(f);
 }
 
-static void render_bluetooth_call_json(int fd, const struct request *req) {
+void render_bluetooth_call_json(int fd, const struct request *req) {
     char action[32], type[40], bdaddr[32], pin[24], code[MAX_BT_SEQUENCE_BODY], name[64], timeout_text[24], gap_text[24];
     char params[768], reply[8192], profile_reply[2048], pair_agent_reply[2048], error[256], cmd[2048], esc_name[128], *jt = NULL, *ja = NULL, *jp = NULL;
     char detected_addr[32], connection_raw[2048], profile_probe_raw[2048];
@@ -2042,7 +2057,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
     fclose(f);
 }
 
-static void handle_bt_device(int fd, const struct request *req) {
+void handle_bt_device(int fd, const struct request *req) {
     char device_id[64], name[128], type[40], bdaddr[32], msg[512];
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
     form_value(req->body, "name", name, sizeof(name));
@@ -2053,14 +2068,14 @@ static void handle_bt_device(int fd, const struct request *req) {
     render_page(fd, msg);
 }
 
-static void handle_bt_delete_device(int fd, const struct request *req) {
+void handle_bt_delete_device(int fd, const struct request *req) {
     char device_id[64], msg[512];
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
     delete_bt_device(device_id, msg, sizeof(msg));
     render_page(fd, msg);
 }
 
-static void handle_bt_command(int fd, const struct request *req) {
+void handle_bt_command(int fd, const struct request *req) {
     char device_id[64], old_name[128], name[128], delay_text[24], msg[512];
     char *script;
     int delay_ms;
@@ -2084,7 +2099,7 @@ static void handle_bt_command(int fd, const struct request *req) {
     free(script);
 }
 
-static void handle_bt_delete_command(int fd, const struct request *req) {
+void handle_bt_delete_command(int fd, const struct request *req) {
     char device_id[64], command[128], msg[512];
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
     form_value(req->body, "command", command, sizeof(command));
@@ -2092,7 +2107,7 @@ static void handle_bt_delete_command(int fd, const struct request *req) {
     render_page(fd, msg);
 }
 
-static void handle_bt_send_command(int fd, const struct request *req) {
+void handle_bt_send_command(int fd, const struct request *req) {
     char device_id[64], command[128], msg[1024];
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
     form_value(req->body, "command", command, sizeof(command));
@@ -2100,7 +2115,7 @@ static void handle_bt_send_command(int fd, const struct request *req) {
     render_page(fd, msg);
 }
 
-static void render_bt_saved_command_json(int fd, const struct request *req) {
+void render_bt_saved_command_json(int fd, const struct request *req) {
     char device_id[64], command[128], msg[1024];
     int rc;
     FILE *f;
@@ -2601,7 +2616,7 @@ static int bt_harmony_commit(const struct bt_inventory *inv, int dry_run, char *
 
 /* POST /api/bt-harmony-device  deviceId, publish=1|0, dryRun=1|0
    Shows a saved Bluetooth device on the Harmony side (or removes it). */
-static void render_bt_harmony_device_json(int fd, const struct request *req) {
+void render_bt_harmony_device_json(int fd, const struct request *req) {
     char device_id[48], publish_text[8], dry_text[8], msg[768];
     char *reply = NULL;
     struct bt_inventory *inv = NULL;
@@ -2728,7 +2743,7 @@ static void bt_webhook_execute(const struct bt_saved_device *dev, const struct b
    verifies the handoff over a pipe before answering 200 queued, so a failed
    fork is reported as 503 instead of a false success. The worker serializes
    execution with flock so concurrent scripts never interleave. */
-static void render_bt_webhook_json(int fd, const struct request *req) {
+void render_bt_webhook_json(int fd, const struct request *req) {
     char device_id[48], key[128], press[96], release[32], err[256];
     struct bt_inventory *inv = NULL;
     const struct bt_saved_device *dev = NULL;

@@ -1,3 +1,11 @@
+#include "config_paths.h"
+#include "routes_network.h"
+#include "http.h"
+#include "io.h"
+#include "json.h"
+#include "proc.h"
+#include "routes_remotes.h"
+
 /* -------------------------------------------------------------------------
  * USB Ethernet (docs/USB_ETHERNET.md): wired LAN over a self-powered OTG
  * micro-USB Ethernet adapter (Realtek r8152/r8153). Gated by
@@ -314,7 +322,7 @@ static void write_usb_eth_json(FILE *f, const struct usb_eth_state *st) {
     fputs("}\n", f);
 }
 
-static void render_usb_eth_json(int fd) {
+void render_usb_eth_json(int fd) {
     struct usb_eth_state st;
     FILE *f;
     read_usb_eth_state(&st);
@@ -400,7 +408,7 @@ static void write_overview_iface(FILE *f, const char *line) {
     }
 }
 
-static void render_network_overview_json(int fd) {
+void render_network_overview_json(int fd) {
     enum { OVERVIEW_BYTES = 8192 };
     char *out = (char *)malloc(OVERVIEW_BYTES), v[160], ssid[160];
     const char *line, *wifi_line = NULL, *wired_line = NULL;
@@ -547,7 +555,7 @@ static int usb_eth_static_ok(const char *address, const char *netmask, const cha
  * "dns1", "dns2"). The other settings in usb_eth.conf are kept; switching to
  * DHCP keeps the static values, for the form. The worker reads WIFI_OFF and
  * the address settings on its next pass; only "enabled" starts or stops it. */
-static void render_usb_eth_set_json(int fd, const struct request *req) {
+void render_usb_eth_set_json(int fd, const struct request *req) {
     struct usb_eth_state st;
     char out[512], old[512], conf[512], ip_mode[16];
     char en[8], woff[8], mode[16], address[20], netmask[20], gateway[20], dns[48], dns1[20], dns2[20];

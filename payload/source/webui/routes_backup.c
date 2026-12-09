@@ -1,7 +1,18 @@
+#include "config_paths.h"
+#include "routes_backup.h"
+#include "auth.h"
+#include "engine.h"
+#include "html_legacy.h"
+#include "http.h"
+#include "io.h"
+#include "json.h"
+#include "proc.h"
+#include "routes_activities.h"
+#include "routes_bt.h"
+#include "routes_ir.h"
+#include "sysconfig.h"
+
 /* Activity time restrictions in backups; defined with their API further down. */
-static char *restrictions_backup_text(void);
-static void send_restrictions_download(int fd);
-static int import_restrictions(const char *payload, int save, char *msg, size_t msglen);
 /* Room for the largest file the limits allow (64 activities x 8 times). */
 #define RESTRICTIONS_IMPORT_MAX (128 * 1024)
 
@@ -378,7 +389,7 @@ static void bundle_emit_resource(struct bundle_out *o, const char *name, int is_
     free(data);
 }
 
-static void send_bundle_download(int fd) {
+void send_bundle_download(int fd) {
     const char *hdr =
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
         "Cache-Control: no-store\r\n"
@@ -694,7 +705,7 @@ static int import_target_needs_ready_hub(const char *target) {
 
 /* GET /api/config-ready: what the Backup view polls before it unlocks a
  * restore. Read-only and cheap (one small RAM file and /proc/uptime). */
-static void render_config_ready_json(int fd) {
+void render_config_ready_json(int fd) {
     char reason[48], message[256];
     int ready = hub_config_ready(reason, sizeof(reason), message, sizeof(message));
     FILE *f = send_json_start(fd, "200 OK");
@@ -723,9 +734,6 @@ static int wait_for_local_mode_ready(void) {
     return 0;
 }
 
-static int request_same_origin_json(const struct request *req);
-static void send_cross_site_refused(int fd);
-static int import_lock_take(void);
 
 /* ---- Restoring a backup -------------------------------------------------
  *
@@ -1651,7 +1659,7 @@ static void send_import_busy(int fd) {
 /* POST /api/import?target=bundle[&force=1][&accounts=1][&only=devices]: the
  * backup is the raw request body (Content-Type: application/json), so it
  * needs no URL-encoding and fits MAX_IMPORT_BODY. Answers JSON. */
-static void handle_api_import(int fd, const struct request *req) {
+void handle_api_import(int fd, const struct request *req) {
     char target[64], flag[8], only[16], status_line[40];
     struct import_opts o;
     struct import_result r;
@@ -1721,7 +1729,7 @@ static void handle_api_import(int fd, const struct request *req) {
     fclose(f);
 }
 
-static void handle_import(int fd, const struct request *req) {
+void handle_import(int fd, const struct request *req) {
     char target[64], msg[256], flag[8], only[16];
     char *payload_buf, *payload;
     struct import_opts o;

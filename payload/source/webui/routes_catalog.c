@@ -1,3 +1,11 @@
+#include "config_paths.h"
+#include "routes_catalog.h"
+#include "engine.h"
+#include "http.h"
+#include "io.h"
+#include "json.h"
+#include "routes_ir.h"
+
 /* One browser-parsed catalog command for the JSON importer.  The browser
  * keeps only importable rows, so by the time a command reaches here it has
  * already passed the strict KeyCode/Raw gate; the hub still re-checks every
@@ -372,7 +380,7 @@ static int bulk_import_catalog_commands(const char *device_id, struct catalog_co
     return 0;
 }
 
-static void render_catalog_import_json(int fd, const struct request *req) {
+void render_catalog_import_json(int fd, const struct request *req) {
     char device_id[64], msg[512];
     struct catalog_command *commands = NULL;
     struct catalog_protocol *protocols = NULL;

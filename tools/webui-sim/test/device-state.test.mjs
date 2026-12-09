@@ -111,8 +111,8 @@ describe("api device state", () => {
 
   it("the hub reads the same three field names", () => {
     const handler = SERVER.slice(
-      SERVER.indexOf("static void render_device_state_json"),
-      SERVER.indexOf("static void render_device_state_get_json"),
+      SERVER.indexOf("void render_device_state_json"),
+      SERVER.indexOf("void render_device_state_get_json"),
     );
     for (const key of ["deviceId", "state", "value"]) {
       assert.ok(handler.includes(`json_top_string(req->body, "${key}"`), `the hub reads ${key}`);

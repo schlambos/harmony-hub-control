@@ -5,7 +5,7 @@
  */
 #define BT_HARMONY_TEST_HOOKS 1
 #define main codex_webui_main
-#include "../payload/source/codex_webui.c"
+#include "webui_test_unity.c"
 #undef main
 
 static void report(const char *key) {

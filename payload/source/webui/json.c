@@ -1,4 +1,8 @@
-static char *json_escape_alloc(const char *s) {
+#include "config_paths.h"
+#include "json.h"
+#include "io.h"
+
+char *json_escape_alloc(const char *s) {
     size_t need = 3;
     const char *p;
     char *out, *w;
@@ -29,7 +33,7 @@ static char *json_escape_alloc(const char *s) {
     return out;
 }
 
-static int json_string(const char *json, const char *key, char *out, size_t outlen) {
+int json_string(const char *json, const char *key, char *out, size_t outlen) {
     char needle[64];
     const char *p;
     char *w = out;
@@ -66,7 +70,7 @@ static int json_string(const char *json, const char *key, char *out, size_t outl
     return 1;
 }
 
-static int json_int(const char *json, const char *key, int def) {
+int json_int(const char *json, const char *key, int def) {
     char needle[64];
     const char *p;
     snprintf(needle, sizeof(needle), "\"%s\"", key);
@@ -82,7 +86,7 @@ static int json_int(const char *json, const char *key, int def) {
 /* The value of a top-level member of a JSON object, or NULL: walks the text
  * with string and nesting awareness, so a key of the same name inside a nested
  * object or array, or inside a string, never matches. */
-static const char *json_top_member(const char *json, const char *key) {
+const char *json_top_member(const char *json, const char *key) {
     const char *p = json;
     size_t klen = strlen(key);
     int depth = 0;
@@ -117,7 +121,7 @@ static const char *json_top_member(const char *json, const char *key) {
 /* A top-level member's value as a plain JSON string (no escapes): 1, with
  * it in out; 0 if the member is missing; -1 if it isn't a plain string or
  * doesn't fit. */
-static int json_top_string(const char *json, const char *key, char *out, size_t outlen) {
+int json_top_string(const char *json, const char *key, char *out, size_t outlen) {
     const char *v = json_top_member(json, key);
     size_t n = 0;
     if (outlen) out[0] = 0;
@@ -141,7 +145,7 @@ static int json_top_string(const char *json, const char *key, char *out, size_t 
 }
 
 /* A top-level boolean member: 1, 0, or def when missing or not true/false. */
-static int json_top_bool(const char *json, const char *key, int def) {
+int json_top_bool(const char *json, const char *key, int def) {
     const char *v = json_top_member(json, key);
     const char *end;
     if (!v) return def;
@@ -157,7 +161,7 @@ static int json_top_bool(const char *json, const char *key, int def) {
  * fraction, an exponent or anything else after the digits. (json_int() uses
  * atoi() and matches the key anywhere, so 1e1 or 1.5 read as 1, and a nested
  * "slot" could win.) */
-static int json_top_int(const char *json, const char *key, int def) {
+int json_top_int(const char *json, const char *key, int def) {
     const char *p = json_top_member(json, key);
     char *end;
     long v;
@@ -171,7 +175,7 @@ static int json_top_int(const char *json, const char *key, int def) {
     return (int)v;
 }
 
-static int json_bool(const char *json, const char *key, int def) {
+int json_bool(const char *json, const char *key, int def) {
     char needle[64];
     const char *p;
     snprintf(needle, sizeof(needle), "\"%s\"", key);
@@ -186,7 +190,7 @@ static int json_bool(const char *json, const char *key, int def) {
     return def;
 }
 
-static const char *find_matching_json(const char *open, char opener, char closer) {
+const char *find_matching_json(const char *open, char opener, char closer) {
     int depth = 0, in_string = 0, esc = 0;
     const char *p;
     for (p = open; *p; p++) {
@@ -206,7 +210,7 @@ static const char *find_matching_json(const char *open, char opener, char closer
     return NULL;
 }
 
-static const char *find_key_range(const char *start, const char *end, const char *key) {
+const char *find_key_range(const char *start, const char *end, const char *key) {
     char needle[96];
     const char *p = start;
     snprintf(needle, sizeof(needle), "\"%s\"", key);
@@ -218,7 +222,7 @@ static const char *find_key_range(const char *start, const char *end, const char
     return NULL;
 }
 
-static int json_string_range(const char *start, const char *end, const char *key, char *out, size_t outlen) {
+int json_string_range(const char *start, const char *end, const char *key, char *out, size_t outlen) {
     const char *p = find_key_range(start, end, key);
     char *w = out;
     if (!outlen) return 0;
@@ -246,7 +250,7 @@ static int json_string_range(const char *start, const char *end, const char *key
     return out[0] != 0;
 }
 
-static long json_long_range(const char *start, const char *end, const char *key, long def) {
+long json_long_range(const char *start, const char *end, const char *key, long def) {
     const char *p = find_key_range(start, end, key);
     if (!p) return def;
     p = strchr(p + strlen(key) + 2, ':');
@@ -256,7 +260,7 @@ static long json_long_range(const char *start, const char *end, const char *key,
     return strtol(p, NULL, 10);
 }
 
-static int json_bool_range(const char *start, const char *end, const char *key, int def) {
+int json_bool_range(const char *start, const char *end, const char *key, int def) {
     const char *p = find_key_range(start, end, key);
     if (!p) return def;
     p = strchr(p + strlen(key) + 2, ':');
@@ -268,7 +272,7 @@ static int json_bool_range(const char *start, const char *end, const char *key, 
     return def;
 }
 
-static int json_has_nonnull_value(const char *start, const char *end, const char *key) {
+int json_has_nonnull_value(const char *start, const char *end, const char *key) {
     const char *p = find_key_range(start, end, key);
     if (!p) return 0;
     p = strchr(p + strlen(key) + 2, ':');
@@ -278,7 +282,7 @@ static int json_has_nonnull_value(const char *start, const char *end, const char
     return strncmp(p, "null", 4) != 0;
 }
 
-static void json_write_string(FILE *f, const char *s) {
+void json_write_string(FILE *f, const char *s) {
     fputc('"', f);
     while (*s) {
         if (*s == '"' || *s == '\\') {
@@ -298,7 +302,7 @@ static void json_write_string(FILE *f, const char *s) {
     fputc('"', f);
 }
 
-static int sbuf_append_json_escaped(struct sbuf *sb, const char *s) {
+int sbuf_append_json_escaped(struct sbuf *sb, const char *s) {
     while (*s) {
         const char *esc = NULL;
         if (*s == '"' || *s == '\\') {
@@ -314,7 +318,7 @@ static int sbuf_append_json_escaped(struct sbuf *sb, const char *s) {
     return 0;
 }
 
-static void json_write_string_strict(FILE *f, const char *s, size_t n) {
+void json_write_string_strict(FILE *f, const char *s, size_t n) {
     size_t i;
     fputc('"', f);
     for (i = 0; i < n; i++) {
@@ -340,7 +344,7 @@ static void json_write_string_strict(FILE *f, const char *s, size_t n) {
 /* The extra files under /data/resources a full backup carries, by exact
    name: the remote's settings, favourites and content, the capability list,
    the resource index and the remote's custom background images. */
-static int json_object_value_copy(
+int json_object_value_copy(
     const char *json,
     const char *key,
     char **out,
@@ -369,7 +373,7 @@ static int json_object_value_copy(
     return 0;
 }
 
-static int validate_resource_json(
+int validate_resource_json(
     const char *raw,
     size_t len,
     const char *array_key,
@@ -417,7 +421,7 @@ static int validate_resource_json(
     return 0;
 }
 
-static const char *find_top_level_key(const char *obj, const char *end, const char *key) {
+const char *find_top_level_key(const char *obj, const char *end, const char *key) {
     const char *q;
     size_t key_len;
     int depth = 0;
@@ -455,7 +459,7 @@ static const char *find_top_level_key(const char *obj, const char *end, const ch
     return NULL;
 }
 
-static int json_parse_strict_long(const char *v, const char *end, long *out) {
+int json_parse_strict_long(const char *v, const char *end, long *out) {
     const char *p = v;
     char *num_end = NULL;
     long val;
@@ -476,7 +480,7 @@ static int json_parse_strict_long(const char *v, const char *end, long *out) {
     return 1;
 }
 
-static int json_parse_string_val(const char *v, const char *end, char *out, size_t outlen) {
+int json_parse_string_val(const char *v, const char *end, char *out, size_t outlen) {
     const char *p = v;
     char *w = out;
     if (!v || !end || v >= end || *v != '"' || !out || !outlen) return 0;
@@ -505,7 +509,7 @@ static int json_parse_string_val(const char *v, const char *end, char *out, size
     return 1;
 }
 
-static int validate_json_balanced(const char *start, const char *end) {
+int validate_json_balanced(const char *start, const char *end) {
     char stack[32];
     int depth = 0, in_string = 0;
     const char *p;
@@ -552,7 +556,7 @@ static int validate_json_balanced(const char *start, const char *end) {
     return !in_string && depth == 0;
 }
 
-static int json_array_has_object(const char *arr, const char *arr_end) {
+int json_array_has_object(const char *arr, const char *arr_end) {
     const char *p;
     if (!arr || !arr_end || arr >= arr_end || *arr != '[' || *arr_end != ']') return 0;
     p = arr + 1;
@@ -565,7 +569,7 @@ static int json_array_has_object(const char *arr, const char *arr_end) {
 /* The extent of the JSON string value of key inside [start, end): 1 with
    *v (after the opening quote) and *v_end (the closing quote); 0 otherwise.
    Only plain strings (no escapes) count: names and base64 never need any. */
-static int json_plain_string_in(const char *start, const char *end, const char *key,
+int json_plain_string_in(const char *start, const char *end, const char *key,
         const char **v, const char **v_end) {
     const char *p = find_key_range(start, end, key);
     if (!p) return 0;
@@ -583,7 +587,7 @@ static int json_plain_string_in(const char *start, const char *end, const char *
 }
 
 /* The closing quote of the JSON string that opens at p, or NULL. */
-static const char *json_string_close(const char *p) {
+const char *json_string_close(const char *p) {
     if (!p || *p != '"') return NULL;
     for (p++; *p && *p != '"'; p++) {
         if (*p == '\\') {

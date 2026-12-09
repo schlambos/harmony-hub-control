@@ -1,3 +1,23 @@
+#include "config_paths.h"
+#include "routes_ir.h"
+#include "engine.h"
+#include "html_legacy.h"
+#include "http.h"
+#include "io.h"
+#include "json.h"
+#include "proc.h"
+#include "routes_bt.h"
+#include "routes_pairing.h"
+#include "semjson.h"
+
+static void analyze_capture_storage(const char *raw_code, const char *keycode_in, const char *nec_in, const char *protocol_text, char *mode_out, size_t mode_len, char *keycode_out, size_t keycode_len, char *nec_out, size_t nec_len, int *protocol_id_out, char *summary, size_t summary_len);
+static int is_harmony_raw(const char *s);
+static int capture_reply_is_empty(const char *s);
+static int hal_timings_to_raw(const unsigned char *bytes, size_t len, char *out, size_t outlen);
+static int split_bin_hex_reply(const char *reply, char *json, size_t jsonlen, char *hex, size_t hexlen);
+static int capture_ir_via_hal(char *raw, size_t rawlen);
+static int repair_known_protocols_for_current_commands(void);
+
 static const char BUILTIN_PROTOCOL_TOSHIBA_32[] =
     "{\"IRSegments\":[{\"Header\":[{\"Value\":8990,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":4490,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"Payload\":{\"NumberOfBits\":32,\"Encodings\":[{\"Atoms\":[{\"Value\":568,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":552,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"BitType\":0},{\"Atoms\":[{\"Value\":568,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":1662,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"BitType\":1}],\"ToggleBit\":null,\"EncodingType\":0},\"Trailer\":[{\"Value\":568,\"Type\":1,\"MinValue\":null,\"MaxValue\":null}],\"TotalLength\":107870,\"Name\":\"Toshiba 32 Bit\"}],\"Attributes\":[],\"IsPadded\":true,\"IsFullSequence\":true,\"Rating\":null,\"NumberOfLinkedLanguage\":0,\"Status\":null,\"IsPublic\":true,\"HoldDelay\":null,\"PressMinimumRepeats\":1,\"SendingType\":0,\"Name\":\"Toshiba 32 Bit\",\"ControlSection\":null,\"Flags\":[],\"__type\":\"IrProtocol\",\"CarrierFrequency\":38000,\"Id-\":2,\"CodeSegments\":[{\"Header\":[{\"Value\":8990,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":2230,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"Payload\":null,\"TotalLength\":0,\"Trailer\":[{\"Value\":568,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":96077,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"Atoms\":[{\"Value\":8990,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":2230,\"Type\":0,\"MinValue\":null,\"MaxValue\":null},{\"Value\":568,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":96077,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"Name\":\"Toshiba 32 Bit KeyCodeRepeat\"}],\"KeyCode\":{\"Start\":[{\"SegmentType\":1,\"SegmentName\":\"Toshiba 32 Bit\"}],\"Repeat\":[{\"SegmentType\":0,\"SegmentName\":\"Toshiba 32 Bit KeyCodeRepeat\"}],\"Finish\":null},\"HoldMinimumRepeats\":null,\"RelatedProtocols\":[]}";
 
@@ -16,13 +36,8 @@ static const char BUILTIN_PROTOCOL_MEMOREX_O1[] =
 static const char BUILTIN_PROTOCOL_SAMSUNG_16_20[] =
     "{\"IRSegments\":[{\"Header\":[{\"Value\":4500,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":4480,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"Payload\":{\"NumberOfBits\":16,\"Encodings\":[{\"Atoms\":[{\"Value\":495,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":500,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"BitType\":0},{\"Atoms\":[{\"Value\":495,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":1495,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"BitType\":1}],\"ToggleBit\":null,\"EncodingType\":0},\"Trailer\":[{\"Value\":495,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":4495,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"TotalLength\":0,\"Name\":\"Samsung 16 and 20 Bit\"},{\"Header\":[],\"Payload\":{\"NumberOfBits\":20,\"Encodings\":[{\"Atoms\":[{\"Value\":495,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":500,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"BitType\":0},{\"Atoms\":[{\"Value\":495,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":1495,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"BitType\":1}],\"ToggleBit\":null,\"EncodingType\":0},\"Trailer\":[{\"Value\":495,\"Type\":1,\"MinValue\":null,\"MaxValue\":null},{\"Value\":57500,\"Type\":0,\"MinValue\":null,\"MaxValue\":null}],\"TotalLength\":0,\"Name\":\"Samsung 16 and 20 Bit 1\"}],\"Attributes\":[],\"IsPadded\":null,\"IsFullSequence\":null,\"Rating\":null,\"NumberOfLinkedLanguage\":0,\"Status\":null,\"IsPublic\":true,\"HoldDelay\":null,\"PressMinimumRepeats\":1,\"SendingType\":0,\"Name\":\"Samsung 16 and 20 Bit\",\"ControlSection\":null,\"Flags\":[],\"__type\":\"IrProtocol\",\"CarrierFrequency\":38000,\"Id-\":686,\"CodeSegments\":[],\"KeyCode\":{\"Start\":null,\"Repeat\":[{\"SegmentType\":1,\"SegmentName\":\"Samsung 16 and 20 Bit\"},{\"SegmentType\":1,\"SegmentName\":\"Samsung 16 and 20 Bit 1\"}],\"Finish\":null},\"HoldMinimumRepeats\":null,\"RelatedProtocols\":[]}";
 
-struct builtin_protocol {
-    int id;
-    const char *name;
-    const char *json;
-};
 
-static const struct builtin_protocol BUILTIN_PROTOCOLS[] = {
+const struct builtin_protocol BUILTIN_PROTOCOLS[BUILTIN_PROTOCOL_COUNT] = {
     { 2,   "Toshiba 32 Bit",        BUILTIN_PROTOCOL_TOSHIBA_32 },
     { 17,  "Sony 15 Bit",           BUILTIN_PROTOCOL_SONY_15 },
     { 18,  "Sony 20 Bit",           BUILTIN_PROTOCOL_SONY_20 },
@@ -31,8 +46,7 @@ static const struct builtin_protocol BUILTIN_PROTOCOLS[] = {
     { 686, "Samsung 16 and 20 Bit", BUILTIN_PROTOCOL_SAMSUNG_16_20 },
 };
 
-#define BUILTIN_PROTOCOL_COUNT ((int)(sizeof(BUILTIN_PROTOCOLS) / sizeof(BUILTIN_PROTOCOLS[0])))
-static void scan_command_array(const char *arr, const char *arr_end, int *count, long *max_id) {
+void scan_command_array(const char *arr, const char *arr_end, int *count, long *max_id) {
     const char *cpos;
     if (count) *count = 0;
     if (!arr || !arr_end) return;
@@ -48,7 +62,7 @@ static void scan_command_array(const char *arr, const char *arr_end, int *count,
     }
 }
 
-static int command_array_has_name(const char *arr, const char *arr_end, const char *name) {
+int command_array_has_name(const char *arr, const char *arr_end, const char *name) {
     const char *cpos;
     if (!arr || !arr_end || !name || !name[0]) return 0;
     cpos = arr + 1;
@@ -63,7 +77,7 @@ static int command_array_has_name(const char *arr, const char *arr_end, const ch
     return 0;
 }
 
-static int command_fragment_has_name(const char *fragment, const char *name) {
+int command_fragment_has_name(const char *fragment, const char *name) {
     const char *cpos = fragment;
     if (!fragment || !name || !name[0]) return 0;
     while ((cpos = strchr(cpos, '{')) != NULL) {
@@ -77,7 +91,7 @@ static int command_fragment_has_name(const char *fragment, const char *name) {
     return 0;
 }
 
-static void scan_ir_resource_stats_from_raw(const char *raw, int *device_count, int *total_commands, long *max_device_id, long *max_command_id) {
+void scan_ir_resource_stats_from_raw(const char *raw, int *device_count, int *total_commands, long *max_device_id, long *max_command_id) {
     const char *p = raw;
     if (device_count) *device_count = 0;
     if (total_commands) *total_commands = 0;
@@ -107,7 +121,7 @@ static void scan_ir_resource_stats_from_raw(const char *raw, int *device_count, 
     }
 }
 
-static int scan_ir_resource_stats(int *device_count, int *total_commands, long *max_device_id, long *max_command_id) {
+int scan_ir_resource_stats(int *device_count, int *total_commands, long *max_device_id, long *max_command_id) {
     char *raw;
     size_t len = 0;
     raw = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &len);
@@ -118,7 +132,7 @@ static int scan_ir_resource_stats(int *device_count, int *total_commands, long *
     return 0;
 }
 
-static int load_ir_inventory(struct ir_inventory *inv) {
+int load_ir_inventory(struct ir_inventory *inv) {
     char *raw;
     const char *p;
     size_t len = 0;
@@ -203,13 +217,13 @@ static void free_ir_inventory(struct ir_inventory *inv) {
 }
 
 /* Free a heap-allocated inventory together with its command arrays. */
-static void destroy_ir_inventory(struct ir_inventory *inv) {
+void destroy_ir_inventory(struct ir_inventory *inv) {
     if (!inv) return;
     free_ir_inventory(inv);
     free(inv);
 }
 
-static int find_ir_device_by_name(const char *name, char *device_id, size_t device_id_len) {
+int find_ir_device_by_name(const char *name, char *device_id, size_t device_id_len) {
     struct ir_inventory *inv;
     int i;
     if (!name || !name[0] || !device_id || !device_id_len) return -1;
@@ -231,9 +245,8 @@ static int find_ir_device_by_name(const char *name, char *device_id, size_t devi
 }
 
 static void capture_ir_command_action(char *out, size_t outlen);
-static int find_device_command_array(const char *raw, const char *device_id, const char **arr, const char **arr_end);
 
-static void render_inventory_json(int fd) {
+void render_inventory_json(int fd) {
     char *raw;
     size_t len = 0;
     const char *p;
@@ -315,7 +328,7 @@ static void render_inventory_json(int fd) {
     free(raw);
 }
 
-static void render_device_commands_json(int fd, const struct request *req) {
+void render_device_commands_json(int fd, const struct request *req) {
     char device_id[64];
     char *raw;
     size_t len = 0;
@@ -378,7 +391,7 @@ static void render_device_commands_json(int fd, const struct request *req) {
     free(raw);
 }
 
-static void render_capture_json(int fd) {
+void render_capture_json(int fd) {
     char reply[4096];
     char mode[16], keycode[512], nec[64], summary[160];
     int protocol_id = 2;
@@ -441,7 +454,7 @@ static void normalize_remotecentral_path(char *path) {
     }
 }
 
-static void render_remotecentral_fetch_json(int fd, const struct request *req) {
+void render_remotecentral_fetch_json(int fd, const struct request *req) {
     char path[384], err[128];
     char *remote = NULL;
     FILE *f;
@@ -527,14 +540,14 @@ static int append_top_array_item(const char *path, const char *array_key, const 
     return 0;
 }
 
-static int builtin_protocol_index_by_id(int protocol_id) {
+int builtin_protocol_index_by_id(int protocol_id) {
     for (int i = 0; i < BUILTIN_PROTOCOL_COUNT; i++) {
         if (BUILTIN_PROTOCOLS[i].id == protocol_id) return i;
     }
     return -1;
 }
 
-static int builtin_protocol_index_by_name(const char *name) {
+int builtin_protocol_index_by_name(const char *name) {
     if (!name || !name[0]) return -1;
     for (int i = 0; i < BUILTIN_PROTOCOL_COUNT; i++) {
         if (strcmp(BUILTIN_PROTOCOLS[i].name, name) == 0) return i;
@@ -542,7 +555,7 @@ static int builtin_protocol_index_by_name(const char *name) {
     return -1;
 }
 
-static int protocol_list_has_id(const char *raw, int protocol_id) {
+int protocol_list_has_id(const char *raw, int protocol_id) {
     const char *arr, *arr_end, *p;
     if (!raw || protocol_id <= 0) return 0;
     arr = strstr(raw, "\"Protocols\"");
@@ -564,7 +577,7 @@ static int protocol_list_has_id(const char *raw, int protocol_id) {
     return 0;
 }
 
-static int ensure_protocol_object(int protocol_id, const char *protocol_json) {
+int ensure_protocol_object(int protocol_id, const char *protocol_json) {
     char *raw = read_file_alloc(PROTOCOL_LIST, MAX_RESOURCE_FILE, NULL);
     int present;
     if (!raw) return -1;
@@ -574,7 +587,7 @@ static int ensure_protocol_object(int protocol_id, const char *protocol_json) {
     return append_top_array_item(PROTOCOL_LIST, "\"Protocols\"", protocol_json);
 }
 
-static int ensure_builtin_protocol_for_id(int protocol_id) {
+int ensure_builtin_protocol_for_id(int protocol_id) {
     int idx = builtin_protocol_index_by_id(protocol_id);
     if (idx >= 0) return ensure_protocol_object(BUILTIN_PROTOCOLS[idx].id, BUILTIN_PROTOCOLS[idx].json);
     return 0;
@@ -632,7 +645,7 @@ static int repair_known_protocols_for_current_commands(void) {
     return 1;
 }
 
-static int find_device_command_array(const char *raw, const char *device_id, const char **arr, const char **arr_end) {
+int find_device_command_array(const char *raw, const char *device_id, const char **arr, const char **arr_end) {
     const char *p = raw;
     char idneedle[64];
     snprintf(idneedle, sizeof(idneedle), "\"Id-\":%s", device_id);
@@ -902,7 +915,6 @@ static int delete_ir_command(const char *device_id, const char *command_name, ch
     return -1;
 }
 
-static int replace_span(char **pdata, size_t *plen, size_t start, size_t end, const char *replacement);
 
 static int clear_ir_commands(const char *device_id, char *msg, size_t msglen) {
     char *raw;
@@ -937,7 +949,7 @@ static int clear_ir_commands(const char *device_id, char *msg, size_t msglen) {
     return 0;
 }
 
-static int replace_span(char **pdata, size_t *plen, size_t start, size_t end, const char *replacement) {
+int replace_span(char **pdata, size_t *plen, size_t start, size_t end, const char *replacement) {
     char *raw = *pdata, *out;
     size_t rlen = strlen(replacement);
     size_t newlen = *plen - (end - start) + rlen;
@@ -1201,7 +1213,7 @@ static int extract_nec_hex(const char *src, char *out, size_t outlen) {
 
 /* The Id- of the protocol whose own (top-level) Name is `name`: a segment
  * inside another protocol can carry the same name. */
-static int protocol_id_in_list(const char *raw, const char *name) {
+int protocol_id_in_list(const char *raw, const char *name) {
     const char *arr, *arr_end, *p;
     if (!raw || !name || !name[0] || strchr(name, '"') || strchr(name, '\\')) return -1;
     arr = strstr(raw, "\"Protocols\"");
@@ -1231,7 +1243,7 @@ static int protocol_id_in_list(const char *raw, const char *name) {
 /* A ProtocolList read once per import (bulk_import_irdb_commands /
  * bulk_import_catalog_commands), so a thousand KeyCodes don't read the
  * file a thousand times. */
-static char *protocol_list_cache = NULL;
+char *protocol_list_cache = NULL;
 
 /* The ProtocolList Id- of the protocol named `name`, or -1.  The built-in
  * protocols the hub can add itself (ensure_builtin_protocol_for_id) count
@@ -1254,7 +1266,7 @@ static int protocol_id_for_name(const char *name) {
 }
 
 /* Extract `<protocol name>` from a Harmony KeyCode `"G:<protocol name>:..."`. */
-static int extract_keycode_protocol_name(const char *keycode, char *out, size_t outlen) {
+int extract_keycode_protocol_name(const char *keycode, char *out, size_t outlen) {
     const char *colon;
     size_t n;
     if (!keycode || strncmp(keycode, "G:", 2) != 0 || !out || !outlen) return 0;
@@ -1363,7 +1375,7 @@ static int build_irdb_nec_keycode(const char *protocol, const char *device, cons
     return 0;
 }
 
-static char *build_ir_command_json(long id, const char *name, const char *mode, int protocol_id, const char *code, const char *raw_code) {
+char *build_ir_command_json(long id, const char *name, const char *mode, int protocol_id, const char *code, const char *raw_code) {
     char *ename = NULL, *ecode = NULL, *eraw = NULL, *cmd = NULL;
     size_t cap;
     ename = json_escape_alloc(name);
@@ -1692,7 +1704,7 @@ static int split_fields(char *line, char sep, char **fields, int max_fields) {
     return count;
 }
 
-static int safe_raw_import_value(const char *s) {
+int safe_raw_import_value(const char *s) {
     const unsigned char *p = (const unsigned char *)s;
     size_t n = strlen(s);
     if (n == 0 || n > 4096) return 0;
@@ -1703,7 +1715,7 @@ static int safe_raw_import_value(const char *s) {
     return 1;
 }
 
-static int append_text(char **buf, size_t *len, size_t *cap, const char *text, int comma) {
+int append_text(char **buf, size_t *len, size_t *cap, const char *text, int comma) {
     size_t n = strlen(text);
     size_t need = *len + n + (comma ? 1 : 0) + 1;
     char *next;
@@ -1722,7 +1734,7 @@ static int append_text(char **buf, size_t *len, size_t *cap, const char *text, i
     return 0;
 }
 
-static void format_irdb_import_result(char *msg, size_t msglen, int submitted, int imported, int skipped_existing, int rejected) {
+void format_irdb_import_result(char *msg, size_t msglen, int submitted, int imported, int skipped_existing, int rejected) {
     if (imported > 0) {
         snprintf(msg, msglen, "Submitted: %d  Imported: %d  Skipped existing: %d  Rejected: %d",
             submitted, imported, skipped_existing, rejected);
@@ -1742,7 +1754,7 @@ static void format_irdb_import_result(char *msg, size_t msglen, int submitted, i
 
 /* Add `name` to a ", "-separated list once; a name that doesn't fit is
  * dropped rather than cut in half. */
-static void add_missing_protocol_name(char *list, size_t listlen, const char *name) {
+void add_missing_protocol_name(char *list, size_t listlen, const char *name) {
     size_t have = strlen(list), n = strlen(name);
     const char *p = list;
     while ((p = strstr(p, name)) != NULL) {
@@ -1759,7 +1771,7 @@ static void add_missing_protocol_name(char *list, size_t listlen, const char *na
  * record for (not on the hub, not built in, not validly bundled): say
  * which, rather than "malformed/raw". Current exporters bundle the
  * protocol with the device, so the fix is a fresh download. */
-static void format_catalog_missing_protocol_result(char *msg, size_t msglen, const char *names,
+void format_catalog_missing_protocol_result(char *msg, size_t msglen, const char *names,
                                                    int submitted, int imported, int skipped_existing, int rejected) {
     if (imported > 0) {
         snprintf(msg, msglen, "Submitted: %d  Imported: %d  Skipped existing: %d  Rejected: %d. "
@@ -2027,7 +2039,7 @@ static void log_ir_note_event(const char *event, const char *source, const char 
    remote's own path does not), what hal answered, and what the link looked
    like before and after. #288 reports a Fire TV that drops the keyboard and a
    hub that then stops answering; these lines say which half happened. */
-static void log_bt_route(const char *event, const char *action, const char *type,
+void log_bt_route(const char *event, const char *action, const char *type,
                          const char *bdaddr, const char *detail) {
     struct stat st;
     FILE *f;
@@ -2085,7 +2097,7 @@ static int find_ir_bluetooth_target(const char *device_id, char *address, size_t
    ACL, ask HAL to connect, then wait for a stable link. profile NULL uses
    the saved profile. 0 = already connected, 1 = connected now, -1 = failed.
    label names the device in messages. */
-static int ensure_bt_address_connection(const char *label, const char *address, const char *profile_in, char *detail, size_t detail_len) {
+int ensure_bt_address_connection(const char *label, const char *address, const char *profile_in, char *detail, size_t detail_len) {
     char profile[40], params[160], reply[2048], connection[2048], command[160];
     int command_rc, native_code;
     if (detail && detail_len) detail[0] = 0;
@@ -2141,7 +2153,7 @@ static int ensure_bt_address_connection(const char *label, const char *address, 
     return 1;
 }
 
-static int ensure_ir_bluetooth_connection(const char *device_id, char *detail, size_t detail_len) {
+int ensure_ir_bluetooth_connection(const char *device_id, char *detail, size_t detail_len) {
     char address[32];
     if (detail && detail_len) detail[0] = 0;
     if (!find_ir_bluetooth_target(device_id, address, sizeof(address))) return 0;
@@ -2217,7 +2229,7 @@ static void send_ir_command_action(const char *device_id, const char *command, c
 #define HOLD_PRESS_WAIT_MS 15000
 #define HOLD_REFUSAL_WAIT_MS 150
 
-static long long hold_now_ms(void) {
+long long hold_now_ms(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (long long)tv.tv_sec * 1000LL + tv.tv_usec / 1000;
@@ -2331,7 +2343,7 @@ static int hold_release_others(const char *keep_id) {
     return live;
 }
 
-static int hold_send_all(int fd, const unsigned char *data, size_t len) {
+int hold_send_all(int fd, const unsigned char *data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
         ssize_t n = send(fd, data + sent, len - sent, 0);
@@ -3038,7 +3050,7 @@ static void capture_ir_command_action(char *out, size_t outlen) {
     }
 }
 
-static void handle_ir_send(int fd, const struct request *req) {
+void handle_ir_send(int fd, const struct request *req) {
     char device_id[64], command[128], reply[4096], message[4608];
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
     form_value(req->body, "command", command, sizeof(command));
@@ -3052,7 +3064,7 @@ static void handle_ir_send(int fd, const struct request *req) {
     render_page(fd, message);
 }
 
-static void render_ir_send_json(int fd, const struct request *req) {
+void render_ir_send_json(int fd, const struct request *req) {
     char device_id[64], command[128], status[16], hold_id[48], reply[4096];
     int sent;
     FILE *f;
@@ -3106,7 +3118,7 @@ static void render_ir_send_json(int fd, const struct request *req) {
     fclose(f);
 }
 
-static void render_ir_batch_send_json(int fd, const struct request *req) {
+void render_ir_batch_send_json(int fd, const struct request *req) {
     char device_id[64], delay_text[32], dry_text[16], run_id[128], reply[1024], last_reply[1024];
     char *commands, *line, *save;
     int delay_ms, dry_run, sent = 0, skipped = 0, attempted = 0, failed = 0, canceled = 0;
@@ -3199,7 +3211,7 @@ static void render_ir_batch_send_json(int fd, const struct request *req) {
     fclose(f);
 }
 
-static void render_ir_cancel_json(int fd, const struct request *req) {
+void render_ir_cancel_json(int fd, const struct request *req) {
     char run_id[128];
     FILE *f;
     form_value(req->body, "runId", run_id, sizeof(run_id));
@@ -3225,7 +3237,7 @@ static void render_ir_cancel_json(int fd, const struct request *req) {
     fclose(f);
 }
 
-static void render_ir_lab_target_json(int fd) {
+void render_ir_lab_target_json(int fd) {
     char device_id[64], msg[512];
     int created = 0;
     int rc = ensure_lab_target_device(device_id, sizeof(device_id), &created, msg, sizeof(msg));
@@ -3239,7 +3251,7 @@ static void render_ir_lab_target_json(int fd) {
     fclose(f);
 }
 
-static void render_ir_lab_clear_json(int fd, const struct request *req) {
+void render_ir_lab_clear_json(int fd, const struct request *req) {
     char device_id[64], lab_id[64], msg[512];
     int rc;
     FILE *f;
@@ -3271,7 +3283,7 @@ static void render_ir_lab_clear_json(int fd, const struct request *req) {
     fclose(f);
 }
 
-static void render_ir_test_learned_json(int fd, const struct request *req) {
+void render_ir_test_learned_json(int fd, const struct request *req) {
     char device_id[64], name[128], mode[32], protocol[32], nec[64], keycode[512], raw[2048];
     char temp_name[128], add_msg[512], cleanup_msg[512], reply[4096], run_id[128];
     int add_rc, cleanup_rc = -1;
@@ -3324,7 +3336,7 @@ static void render_ir_test_learned_json(int fd, const struct request *req) {
     fclose(f);
 }
 
-static void handle_ir_device(int fd, const struct request *req) {
+void handle_ir_device(int fd, const struct request *req) {
     char device_id[64], name[128], manufacturer[128], model[128], type[80], msg[512];
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
     form_value(req->body, "name", name, sizeof(name));
@@ -3335,7 +3347,7 @@ static void handle_ir_device(int fd, const struct request *req) {
     render_page(fd, msg);
 }
 
-static void handle_ir_new_device(int fd, const struct request *req) {
+void handle_ir_new_device(int fd, const struct request *req) {
     char name[128], manufacturer[128], model[128], type[80], msg[512];
     form_value(req->body, "name", name, sizeof(name));
     form_value(req->body, "manufacturer", manufacturer, sizeof(manufacturer));
@@ -3345,7 +3357,7 @@ static void handle_ir_new_device(int fd, const struct request *req) {
     render_page(fd, msg);
 }
 
-static void handle_ir_command(int fd, const struct request *req) {
+void handle_ir_command(int fd, const struct request *req) {
     char device_id[64], name[128], mode[32], protocol[32], nec[64], keycode[512], raw[2048], msg[512];
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
     form_value(req->body, "name", name, sizeof(name));
@@ -3359,7 +3371,7 @@ static void handle_ir_command(int fd, const struct request *req) {
     render_page(fd, msg);
 }
 
-static void handle_ir_update_command(int fd, const struct request *req) {
+void handle_ir_update_command(int fd, const struct request *req) {
     char device_id[64], old_name[128], name[128], mode[32], protocol[32], nec[64], keycode[512], raw[2048], msg[512];
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
     form_value(req->body, "oldName", old_name, sizeof(old_name));
@@ -3379,7 +3391,7 @@ static void handle_ir_update_command(int fd, const struct request *req) {
     }
 }
 
-static void handle_irdb_import(int fd, const struct request *req) {
+void handle_irdb_import(int fd, const struct request *req) {
     char device_id[64], msg[512];
     char *payload;
     if (req->body_truncated) {
@@ -3401,7 +3413,7 @@ static void handle_irdb_import(int fd, const struct request *req) {
     free(payload);
 }
 
-static void render_irdb_import_json(int fd, const struct request *req) {
+void render_irdb_import_json(int fd, const struct request *req) {
     char device_id[64], msg[512];
     char *payload;
     FILE *f;
@@ -3438,7 +3450,7 @@ static void render_irdb_import_json(int fd, const struct request *req) {
     free(payload);
 }
 
-static void handle_ir_capture(int fd, const struct request *req) {
+void handle_ir_capture(int fd, const struct request *req) {
     char reply[4096], msg[4608];
     (void)req;
     capture_ir_command_action(reply, sizeof(reply));
@@ -3446,7 +3458,7 @@ static void handle_ir_capture(int fd, const struct request *req) {
     render_page(fd, msg);
 }
 
-static void handle_ir_delete_device(int fd, const struct request *req) {
+void handle_ir_delete_device(int fd, const struct request *req) {
     char device_id[64], msg[512];
     int rc;
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
@@ -3461,7 +3473,7 @@ static void handle_ir_delete_device(int fd, const struct request *req) {
     }
 }
 
-static void handle_ir_delete_command(int fd, const struct request *req) {
+void handle_ir_delete_command(int fd, const struct request *req) {
     char device_id[64], command[128], msg[512];
     form_value(req->body, "deviceId", device_id, sizeof(device_id));
     form_value(req->body, "command", command, sizeof(command));

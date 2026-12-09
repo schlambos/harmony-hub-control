@@ -57,7 +57,7 @@ passes, CI fails until its line is deleted, so the list can't go stale. The
 file is empty today (0 suites quarantined).
 
 **Left out on Linux.** The suites are written on macOS and CI runs on
-Linux, where 15 tests can't pass for reasons of the host. `run_suites.sh`
+Linux, where 14 tests can't pass for reasons of the host. `run_suites.sh`
 leaves them out on Linux and says so; on macOS it runs everything.
 
 - `installer-contract`: the 14 tests that boot the hub's `rcS.local` with
@@ -65,13 +65,10 @@ leaves them out on Linux and says so; on macOS it runs everything.
   `SingleStateBootAndDefenseInDepth`). Its stock lines use `${TDE:0:1}`,
   which dash rejects, and a `sed` script that GNU sed rejects; the hub's
   BusyBox and macOS accept both. The rest (about 150 tests) run.
-- `sim`: one test in `ha-state.test.mjs` compiles a C harness with
-  `-std=c99`, which hides `strdup`, `O_CLOEXEC` and `useconds_t` under
-  glibc. The rest (over 900 sim tests) run.
 
-Run the suites on a Mac before merging a change to the turn-off flow or the
-Home Assistant state endpoint. (GitHub's macOS runners were tried first: the
-job waited 15 minutes for a runner and was dropped.)
+Run the suites on a Mac before merging a change to the turn-off flow.
+(GitHub's macOS runners were tried first: the job waited 15 minutes for a
+runner and was dropped.)
 
 **Flaky.** `usb-eth-service`, `usb-eth-cable`, and `usb-eth-guard` (about 80
 Python tests across the three timing-sensitive USB Ethernet suites;

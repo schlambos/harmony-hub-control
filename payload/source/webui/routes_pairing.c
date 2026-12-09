@@ -1,3 +1,14 @@
+#include "config_paths.h"
+#include "routes_pairing.h"
+#include "auth.h"
+#include "engine.h"
+#include "http.h"
+#include "io.h"
+#include "json.h"
+#include "proc.h"
+#include "routes_bt.h"
+#include "routes_ir.h"
+
 /* -- Pairing status (GET /api/pairing, docs/API.md "Pairing status") ---------
  * Files only: no network probe, so a page may ask often. A failed send that
  * write_send_problem reports as needsPairing leaves a marker
@@ -25,7 +36,7 @@ static int pairing_marker_path(char *path, size_t len, const char *device_id) {
 
 /* A marker holds "<reason>\n<command>": the command that failed, or none
  * when an activity start reported the device. */
-static void pairing_marker_set(const char *device_id, const char *reason, const char *command) {
+void pairing_marker_set(const char *device_id, const char *reason, const char *command) {
     char path[160], tmp[192];
     FILE *f;
     if (!pairing_marker_path(path, sizeof(path), device_id)) return;
@@ -70,7 +81,7 @@ static int pairing_marker_read(const char *device_id, char *reason, size_t len) 
  * when the marker names none. Another command working proves little: a Sony
  * TV's IR commands keep working while its IP ones are refused. A Bluetooth
  * connect failure goes on any send that worked. */
-static void pairing_marker_clear(const char *device_id, const char *command) {
+void pairing_marker_clear(const char *device_id, const char *command) {
     char path[160], reason[32], failed[128];
     if (!pairing_marker_read_ex(device_id, reason, sizeof(reason), failed, sizeof(failed))) return;
     /* Any send that got through proves the Bluetooth link works again (the
@@ -235,7 +246,7 @@ static int device_top_string(const char *dev_obj, const char *key, char *out, si
     return n > 0;
 }
 
-static void render_pairing_json(int fd) {
+void render_pairing_json(int fd) {
     char *raw, *cookies, *settings;
     const char *p;
     FILE *f;
@@ -321,8 +332,6 @@ static void render_pairing_json(int fd) {
     "\"$adapter\" org.bluez.Adapter.SetProperty string:Discoverable variant:boolean:false 2>&1; fi; hciconfig hci0 pscan 2>&1"
 #endif
 
-static int hold_send_all(int fd, const unsigned char *data, size_t len);
-static void stop_bt_pair_agent(void);
 
 struct pair_target {
     char device_id[24];
@@ -401,7 +410,7 @@ static int pair_target_load(const char *device_id, struct pair_target *t) {
 }
 
 /* The device's pairing kind (pairing_kind_state's), or NULL. */
-static const char *device_pairing_kind(const char *device_id) {
+const char *device_pairing_kind(const char *device_id) {
     struct pair_target t;
     return pair_target_load(device_id, &t) ? t.kind : NULL;
 }
@@ -792,7 +801,6 @@ static void bt_discoverable_off(void) {
     run_cmd_timed(BT_DISCOVERABLE_OFF_CMD, out, sizeof(out), BT_CMD_TIMEOUT_MS);
 }
 
-static int spawn_detached(const char *cmd); /* no inherited descriptors */
 
 /* A tab that closes or loses the network during "select" never cancels, so
  * start also leaves a timer: after BT_PAIRING_LIMIT_S it turns
@@ -930,7 +938,6 @@ static void ip_register_done(int fd, const struct pair_target *t, const char *co
  * so bluetoothpairing connects to the same address, compares equal, and writes
  * nothing (device.lua:492-500). The entry the screen remotes need would stay
  * gone until the next reboot. Put it back now, after every successful pair. */
-static int bt_link_key_present(const char *address);
 
 /* bluetoothd can write linkkeys just after bluetoothpairing answers, and
  * repair_engine_bt_pairing_records() only records a device BlueZ has a key
@@ -989,7 +996,7 @@ static void bt_paired(int fd, const struct pair_target *t, const char *reply) {
 
 /* POST /api/pairing/start {deviceId, host?}: the device shows a code
  * (ip-register, "code") or offers "Harmony Keyboard" (bluetooth, "select"). */
-static void render_pairing_start(int fd, const struct request *req) {
+void render_pairing_start(int fd, const struct request *req) {
     struct pair_target t;
     char reply[2048];
     if (!pairing_request_target(fd, req, &t)) return;
@@ -1049,7 +1056,7 @@ static void render_pairing_start(int fd, const struct request *req) {
 
 /* POST /api/pairing/finish {deviceId, host?, code?}: ip-register sends the
  * code; bluetooth asks the engine whether the device picked the hub. */
-static void render_pairing_finish(int fd, const struct request *req) {
+void render_pairing_finish(int fd, const struct request *req) {
     struct pair_target t;
     char reply[2048];
     if (!pairing_request_target(fd, req, &t)) return;
@@ -1113,7 +1120,7 @@ static void render_pairing_finish(int fd, const struct request *req) {
  * up; if not (the device went to sleep), the hub connects to the address in
  * DeviceList, as before a send, and asks again. So a cancelled pairing
  * loses nothing. Nothing to undo for ip-register. */
-static void render_pairing_cancel(int fd, const struct request *req) {
+void render_pairing_cancel(int fd, const struct request *req) {
     struct pair_target t;
     char reply[2048], detail[256];
     if (!pairing_request_target(fd, req, &t)) return;
@@ -1149,7 +1156,7 @@ static int ssdp_answer_match(char *buf, const char *search, const char *udn) {
  * an SSDP search for its search target, matched by its UDN. found lists
  * each private address that answered; match is true for the device's own.
  * searched is false when DeviceList says nothing to search for. */
-static void render_pairing_find(int fd, const struct request *req) {
+void render_pairing_find(int fd, const struct request *req) {
     struct pair_target t;
     char device_id[24], hosts[16][16];
     int matches[16], nhosts = 0, i, s = -1;

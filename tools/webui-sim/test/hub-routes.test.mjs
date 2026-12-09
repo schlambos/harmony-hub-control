@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../../..");
 const PUBLIC = join(ROOT, "tools/webui-sim/public");
 const SERVER = [
-  "payload/source/codex_webui.c",
+  "payload/source/webui/main.c",
   "payload/source/webui/http.c",
 ].map((rel) => readFileSync(join(ROOT, rel), "utf8")).join("\n");
 

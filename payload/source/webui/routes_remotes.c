@@ -1,3 +1,16 @@
+#include "config_paths.h"
+#include "routes_remotes.h"
+#include "auth.h"
+#include "engine.h"
+#include "http.h"
+#include "io.h"
+#include "json.h"
+#include "proc.h"
+#include "routes_ir.h"
+
+static int multi_remote_off_pending(void);
+static int multi_remote_active(void);
+
 /* Direct front-LED control.  The hub's hardware daemon drives the front LED
  * through sys.led {action:"<state>"}; the valid states are the exact names the
  * stock engine uses (confirmed against the hardware daemon).  We validate
@@ -20,7 +33,7 @@ static int led_action_is_valid(const char *action) {
     return 0;
 }
 
-static void render_led_json(int fd, const struct request *req) {
+void render_led_json(int fd, const struct request *req) {
     char action[64], params[128], reply[1024];
     int rc, code;
     FILE *f;
@@ -112,7 +125,7 @@ static int rf_slot_used(const char *info, int slot) {
     return strstr(info, want) != NULL;
 }
 
-static void render_remotes_json(int fd) {
+void render_remotes_json(int fd) {
     char reply[4096];
     int lock, ok;
     FILE *f;
@@ -141,7 +154,7 @@ static void render_remotes_json(int fd) {
     fclose(f);
 }
 
-static void render_remote_pair_json(int fd, const struct request *req) {
+void render_remote_pair_json(int fd, const struct request *req) {
     char before[4096], after[4096], pair[4096], cmd[160];
     int lock, seconds;
     long long started, elapsed;
@@ -437,7 +450,7 @@ static void multi_remote_reboot_soon(void) {
     system("(sleep 3; /sbin/reboot) >/dev/null 2>&1 &");
 }
 
-static void render_multi_remote_json(int fd) {
+void render_multi_remote_json(int fd) {
     char md5[40], reason[512];
     int supported = multi_remote_supported(md5, sizeof(md5), reason, sizeof(reason));
     FILE *f = send_json_start(fd, "200 OK");
@@ -452,7 +465,7 @@ static void render_multi_remote_json(int fd) {
     fclose(f);
 }
 
-static void send_multi_remote_error(int fd, const char *status, const char *error, const char *field, const char *value) {
+void send_multi_remote_error(int fd, const char *status, const char *error, const char *field, const char *value) {
     FILE *f = send_json_start(fd, status);
     if (!f) return;
     fputs("{\"ok\":false,\"error\":", f);
@@ -465,7 +478,7 @@ static void send_multi_remote_error(int fd, const char *status, const char *erro
     fclose(f);
 }
 
-static void render_multi_remote_set_json(int fd, const struct request *req) {
+void render_multi_remote_set_json(int fd, const struct request *req) {
     char md5[40], reason[512], info[4096], dups[160], msg[384];
     int want, force, lock_fd, rf_lock, reboot;
     FILE *f;
@@ -585,7 +598,7 @@ static void render_multi_remote_set_json(int fd, const struct request *req) {
 
 /* Unpair the remote in one radio slot (rf.unpair). Refused while a pairing
  * window is open, for an empty slot, and outside 1..6 (hal's own range). */
-static void render_remote_unpair_json(int fd, const struct request *req) {
+void render_remote_unpair_json(int fd, const struct request *req) {
     char before[4096], after[4096], reply[1024], params[48];
     int lock, slot, code;
     FILE *f;
@@ -677,7 +690,7 @@ static int png_dimensions(const unsigned char *d, size_t len, unsigned long *w, 
 /* GET: the remote's settings as the hub holds them ({"settings":null} before
    a remote with a screen has synced with this hub); remote-background-model.js
    reads them. */
-static void render_remote_background_json(int fd) {
+void render_remote_background_json(int fd) {
     size_t len = 0;
     char *settings = read_file_alloc(REMOTE_SETTINGS, MAX_REMOTE_SETTINGS, &len);
     FILE *f = send_json_start(fd, "200 OK");
@@ -694,7 +707,7 @@ static void render_remote_background_json(int fd) {
 /* GET ?name=<name>: one image saved on the hub, for the web app's previews.
    cacheable: let the browser keep it for a day (a remote image's name never
    gets other content); a missing image is never cached. */
-static void render_remote_image(int fd, const struct request *req, int cacheable) {
+void render_remote_image(int fd, const struct request *req, int cacheable) {
     char name[128], path[192], hdr[256];
     char *data;
     size_t len = 0;
@@ -719,7 +732,7 @@ static void render_remote_image(int fd, const struct request *req, int cacheable
     free(data);
 }
 
-static void render_remote_background_image(int fd, const struct request *req) {
+void render_remote_background_image(int fd, const struct request *req) {
     render_remote_image(fd, req, 0);
 }
 
@@ -730,7 +743,7 @@ static void render_remote_background_image(int fd, const struct request *req) {
 /* One base64 PNG (a data: URL is fine), decoded, checked and staged at path.
    want_w/want_h 0: any size up to MAX_REMOTE_IMAGE_SIDE a side.
    0, or -1 with msg set. */
-static int stage_png_text(
+int stage_png_text(
     const char *text,
     unsigned long want_w,
     unsigned long want_h,
@@ -819,7 +832,7 @@ static int stage_remote_png(
 
 /* POST {"action":"upload","image":<base64>,"thumbnail":<base64>},
    {"action":"select","image":"<name>.png"} or {"action":"default"}. */
-static void render_remote_background_set_json(int fd, const struct request *req) {
+void render_remote_background_set_json(int fd, const struct request *req) {
     char action[16], image[128], base[128], request[768], request_id[96], msg[768], reply[4096];
     char image_file[96], thumb_file[96];
     const char *status;
@@ -929,7 +942,7 @@ static void send_image_refusal(int fd, const char *msg) {
 /* GET: every image the hub's activities and favorites use, and which ones
    the hub holds: {"ok","images":[{kind,name,uri,stored,...}],"missing",
    "total","truncated","offset","contentImageHost"}. */
-static void render_remote_images_json(int fd, const struct request *req) {
+void render_remote_images_json(int fd, const struct request *req) {
     char request[192], request_id[96], msg[512], offset_text[16];
     char *reply = (char *)malloc(REMOTE_IMAGE_REPLY);
     int written, rc, offset;
@@ -956,7 +969,7 @@ static void render_remote_images_json(int fd, const struct request *req) {
 /* POST {"images":[{"name":"<name>","image":<base64 PNG>},...]}: store
    synced images. Only names from the GET list are accepted (codexactivity
    checks); each PNG may be up to 512x512 and 512 KB. One revision follows. */
-static void render_remote_images_set_json(int fd, const struct request *req) {
+void render_remote_images_set_json(int fd, const struct request *req) {
     char files[MAX_REMOTE_IMAGES_PER_REQUEST][96];
     char name[128], msg[768], request_id[96];
     char *request = NULL, *reply = NULL, *text = NULL;
@@ -1052,7 +1065,7 @@ refuse:
 /* POST {"image":<base64 70x70 PNG>,"thumbnail":<base64 38x38 PNG>}: store a
    new activity icon. The answer's imageKey goes into the activity's ImageKey
    with the next activity save. */
-static void render_activity_icon_set_json(int fd, const struct request *req) {
+void render_activity_icon_set_json(int fd, const struct request *req) {
     char image_file[96], thumb_file[96], request[512], request_id[96], msg[768], reply[2048];
     int written, rc;
     msg[0] = reply[0] = 0;
@@ -1089,7 +1102,7 @@ static void render_activity_icon_set_json(int fd, const struct request *req) {
 #define FAVORITE_LOGO_FILE_FORMAT "/var/volatile/codex-favorite-logo-%ld-%d.png"
 
 /* A device id as the hub writes it: 1 to 12 digits. */
-static int favorites_device_ok(const char *id) {
+int favorites_device_ok(const char *id) {
     size_t n = 0;
     if (!id) return 0;
     for (; id[n]; n++) {
@@ -1102,7 +1115,7 @@ static int favorites_device_ok(const char *id) {
    etag and positions exactly as sent, and the staged logo files. Returns the
    length written, or -1 with msg when the body isn't a favorites request.
    *logos is set to the body's logos array, or NULL when it has none. */
-static int favorites_commit_request(const char *body, const char *request_id,
+int favorites_commit_request(const char *body, const char *request_id,
         long pid, int logo_count,
         char *out, size_t outlen, char *msg, size_t msg_len) {
     char device[16];
@@ -1156,7 +1169,7 @@ static int favorites_commit_request(const char *body, const char *request_id,
 /* GET ?deviceId=<id>: {"ok","deviceId","exists","canCreate","reason",
    "serviceId","etag","count","max","positions":[{number,name,station,image,
    logo,stored}]}. positions is left out when the device has no favorites. */
-static void render_favorites_json(int fd, const struct request *req) {
+void render_favorites_json(int fd, const struct request *req) {
     char request[192], request_id[96], msg[512], device[32];
     char *reply;
     int written, rc;
@@ -1186,7 +1199,7 @@ static void render_favorites_json(int fd, const struct request *req) {
    device's favorites. "station" and "image" keep an entry and its logo;
    "logo" is a place (from 0) in logos, an uploaded PNG of up to 512x512 and
    512 KB that is stored under a fresh name. The answer is the new list. */
-static void render_favorites_set_json(int fd, const struct request *req) {
+void render_favorites_set_json(int fd, const struct request *req) {
     char file[96], msg[768], request_id[96];
     char *request = NULL, *reply = NULL, *text = NULL;
     const char *p, *close;

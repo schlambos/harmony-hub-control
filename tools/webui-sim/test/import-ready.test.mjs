@@ -197,7 +197,7 @@ describe("codex_webui import readiness (native)", { skip: !haveCc && "no C compi
 ${defines}
 #define CONFIG_READY_MODE_WAIT_S 1
 #define CODEX_WEBUI_NO_MAIN 1
-#include "codex_webui.c"
+#include "webui_test_unity.c"
 
 int main(void) {
     static char line[65536], req[70000];
@@ -225,7 +225,7 @@ int main(void) {
     return 0;
 }
 `);
-    execFileSync("cc", ["-std=gnu99", "-O0", "-w", "-I", path.join(ROOT, "payload/source"), "-o", bin, source], { stdio: "pipe" });
+    execFileSync("cc", ["-std=gnu99", "-O0", "-w", "-I", path.join(ROOT, "payload/source"), "-I", path.join(ROOT, "payload/source/webui"), "-I", path.join(ROOT, "tools"), "-o", bin, source], { stdio: "pipe" });
   });
   after(() => dir && fs.rmSync(dir, { recursive: true, force: true }));
   // Every test starts from a hub with nothing restored yet.

@@ -1,3 +1,14 @@
+#include "config_paths.h"
+#include "sysconfig.h"
+#include "auth.h"
+#include "engine.h"
+#include "html_legacy.h"
+#include "http.h"
+#include "io.h"
+#include "json.h"
+#include "proc.h"
+#include "routes_ir.h"
+
 /* Binaries GET /api/update-status reports. The hub does not install updates
  * over HTTP: the installer (install_webui.py) does, over SSH. */
 static const char *UPDATE_FILES[] = {
@@ -13,7 +24,7 @@ static const char *UPDATE_FILES[] = {
     "codex_dhcpd"
 };
 
-static int cloud_value_enabled(const char *raw) {
+int cloud_value_enabled(const char *raw) {
     char value[32];
     size_t i = 0;
     while (*raw && isspace((unsigned char)*raw)) raw++;
@@ -30,7 +41,7 @@ static int cloud_value_enabled(const char *raw) {
              strcmp(value, "allowed") == 0);
 }
 
-static int cloud_value_known(const char *raw) {
+int cloud_value_known(const char *raw) {
     char value[32];
     size_t i = 0;
     while (*raw && isspace((unsigned char)*raw)) raw++;
@@ -53,7 +64,7 @@ static int cloud_value_known(const char *raw) {
 }
 
 
-static int load_cloud_blocker(void) {
+int load_cloud_blocker(void) {
     char raw[32];
     if (read_text(CLOUD_BLOCKER_CONFIG, raw, sizeof(raw)) <= 0) return 1;
     return cloud_value_enabled(raw);
@@ -66,16 +77,11 @@ static int load_cloud_blocker(void) {
    blocker is on, that name points at the hub itself and the probe sink
    below accepts those connects. Only hal resolves this name: the hub's own
    online check resolves its discovery server instead. */
-#ifndef HOSTS_FILE
-#define HOSTS_FILE "/etc/hosts"
-#endif
-#define TOUCH_PROBE_MARK "# codex: Harmony Touch sync probe"
-#define TOUCH_PROBE_LINE "127.0.0.1\tping.myharmony.com\t" TOUCH_PROBE_MARK
 
 /* hosts text with our line dropped, then added back when enabled. Other
    lines keep their order and bytes; every line ends in a newline. Returns
    the length, or -1 when it doesn't fit. */
-static int touch_probe_hosts_text(const char *current, int enabled, char *out, size_t outlen) {
+int touch_probe_hosts_text(const char *current, int enabled, char *out, size_t outlen) {
     size_t used = 0;
     const char *line = current ? current : "";
     while (*line) {
@@ -106,7 +112,7 @@ static int touch_probe_hosts_text(const char *current, int enabled, char *out, s
 }
 
 /* Rewrites /etc/hosts only when our line has to come or go. */
-static void sync_touch_probe_hosts(int enabled) {
+void sync_touch_probe_hosts(int enabled) {
     char current[4096], next[4096 + sizeof(TOUCH_PROBE_LINE) + 2];
     int n = read_text(HOSTS_FILE, current, sizeof(current));
     int len;
@@ -132,7 +138,7 @@ static void sync_touch_probe_hosts(int enabled) {
         enabled ? "added to" : "removed from", HOSTS_FILE);
 }
 
-static int save_cloud_blocker(int enabled) {
+int save_cloud_blocker(int enabled) {
     const char *value = enabled ? "1" : "0";
     if (write_file_atomic(CLOUD_BLOCKER_CONFIG, value, strlen(value)) != 0) return -1;
     chmod(CLOUD_BLOCKER_CONFIG, 0644);
@@ -145,7 +151,7 @@ static int save_cloud_blocker(int enabled) {
 
 /* The IANA name and POSIX TZ rule come from the browser's tz table; accept
    only the characters tzdata uses so they are safe to store and parse. */
-static int safe_tz_value(const char *s, const char *extra, size_t max) {
+int safe_tz_value(const char *s, const char *extra, size_t max) {
     size_t n = strlen(s);
     if (n == 0 || n > max) return 0;
     for (; *s; s++) {
@@ -156,7 +162,7 @@ static int safe_tz_value(const char *s, const char *extra, size_t max) {
 
 /* netservicestarter.lua reads this (zone, then rule) to answer the activity
    engine's TimeServer requests offline. An empty zone clears it. */
-static int save_timezone(const char *zone, const char *posix) {
+int save_timezone(const char *zone, const char *posix) {
     char data[192];
     if (!zone[0]) {
         if (unlink(TIMEZONE_CONFIG) != 0 && errno != ENOENT) return -1;
@@ -168,7 +174,7 @@ static int save_timezone(const char *zone, const char *posix) {
     return 0;
 }
 
-static void send_timezone_download(int fd) {
+void send_timezone_download(int fd) {
     char hdr[512], body[192];
     if (read_text(TIMEZONE_CONFIG, body, sizeof(body)) <= 0) body[0] = 0;
     snprintf(hdr, sizeof(hdr),
@@ -184,7 +190,7 @@ static void send_timezone_download(int fd) {
    digit, then letters, digits, dots and dashes, as netservicestarter.lua
    accepts. Returns the number of servers (0 for an empty list), or -1 when
    one isn't valid or there are more than NTP_SERVERS_MAX. */
-static int normalize_ntp_servers(const char *in, char *out, size_t out_size) {
+int normalize_ntp_servers(const char *in, char *out, size_t out_size) {
     size_t used = 0;
     int count = 0;
     out[0] = 0;
@@ -211,7 +217,7 @@ static int normalize_ntp_servers(const char *in, char *out, size_t out_size) {
 }
 
 /* An empty list removes the file: the default public servers again. */
-static int save_ntp_servers(const char *servers) {
+int save_ntp_servers(const char *servers) {
     if (!servers[0]) {
         if (unlink(NTP_SERVERS_CONFIG) != 0 && errno != ENOENT) return -1;
         return 0;
@@ -221,7 +227,7 @@ static int save_ntp_servers(const char *servers) {
     return 0;
 }
 
-static void send_ntp_download(int fd) {
+void send_ntp_download(int fd) {
     char hdr[512], body[NTP_SERVERS_MAX * (NTP_HOST_MAX + 1) + 64];
     if (read_text(NTP_SERVERS_CONFIG, body, sizeof(body)) <= 0) body[0] = 0;
     snprintf(hdr, sizeof(hdr),
@@ -232,7 +238,7 @@ static void send_ntp_download(int fd) {
     send_all(fd, body, strlen(body));
 }
 
-static void send_cloud_download(int fd) {
+void send_cloud_download(int fd) {
     char hdr[512];
     const char *body = load_cloud_blocker() ? "1\n" : "0\n";
     snprintf(hdr, sizeof(hdr),
@@ -243,7 +249,7 @@ static void send_cloud_download(int fd) {
     send_all(fd, body, strlen(body));
 }
 
-static void send_bt_devices_download(int fd) {
+void send_bt_devices_download(int fd) {
     char hdr[512];
     char *data;
     const char *empty = "{\"version\":1,\"devices\":[]}\n";
@@ -264,7 +270,7 @@ static void send_bt_devices_download(int fd) {
     if (owned) free(data);
 }
 
-static void load_mqtt(struct mqtt_config *cfg) {
+void load_mqtt(struct mqtt_config *cfg) {
     char raw[8192];
     memset(cfg, 0, sizeof(*cfg));
     cfg->enabled = 0;
@@ -291,7 +297,7 @@ static void load_mqtt(struct mqtt_config *cfg) {
     json_string(raw, "name", cfg->name, sizeof(cfg->name));
 }
 
-static int save_mqtt(const struct mqtt_config *cfg) {
+int save_mqtt(const struct mqtt_config *cfg) {
     /* 0600 from creation: the file holds the broker password (B15). */
     int fd = open(MQTT_CONFIG ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
     FILE *f;
@@ -338,7 +344,7 @@ static void parse_wpa_quoted(const char *raw, const char *key, char *out, size_t
     *w = 0;
 }
 
-static void load_wifi(struct wifi_config *cfg) {
+void load_wifi(struct wifi_config *cfg) {
     char raw[4096];
     memset(cfg, 0, sizeof(*cfg));
     if (read_text(WPA_CONFIG, raw, sizeof(raw)) <= 0) return;
@@ -391,7 +397,7 @@ static int valid_wifi_password(const char *s) {
     return 1;
 }
 
-static int save_wifi(const struct wifi_config *cfg) {
+int save_wifi(const struct wifi_config *cfg) {
     /* 0600 from creation: the file holds the Wi-Fi PSK (B15). */
     int fd = open(WPA_CONFIG ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
     FILE *f;
@@ -460,7 +466,7 @@ static int find_psk_value(const char *from, const char **span, const char **vsta
     return 0;
 }
 
-static char *redact_wpa_psk(const char *raw) {
+char *redact_wpa_psk(const char *raw) {
     struct sbuf out = {NULL, 0, 0};
     const char *p = raw, *span, *vs, *ve, *se;
     while (find_psk_value(p, &span, &vs, &ve, &se)) {
@@ -506,7 +512,7 @@ static int find_json_password_value(const char *from, const char **vstart,
     return 0;
 }
 
-static char *redact_json_password(const char *raw) {
+char *redact_json_password(const char *raw) {
     struct sbuf out = {NULL, 0, 0};
     const char *p = raw, *vs, *ve, *se;
     while (find_json_password_value(p, &vs, &ve, &se)) {
@@ -544,7 +550,7 @@ static int sbuf_append_wpa_escaped(struct sbuf *sb, const char *s) {
 
 /* If `payload` is a redacted Wi-Fi export and the hub still has a PSK,
    return a copy with the hub's PSK spliced back in; NULL otherwise. */
-static char *wifi_payload_with_restored_psk(const char *payload) {
+char *wifi_payload_with_restored_psk(const char *payload) {
     const char *span, *vs, *ve, *se;
     struct wifi_config cur;
     struct sbuf out = {NULL, 0, 0};
@@ -565,7 +571,7 @@ static char *wifi_payload_with_restored_psk(const char *payload) {
 }
 
 /* Same preservation for a redacted MQTT export. */
-static char *mqtt_payload_with_restored_password(const char *payload) {
+char *mqtt_payload_with_restored_password(const char *payload) {
     char value[256];
     const char *vs, *ve, *se;
     struct mqtt_config cur;
@@ -584,7 +590,7 @@ static char *mqtt_payload_with_restored_password(const char *payload) {
     return out.buf;
 }
 
-static void send_secret_download(int fd, const char *path, const char *filename,
+void send_secret_download(int fd, const char *path, const char *filename,
                                  const char *ctype, int mqtt) {
     char hdr[512];
     char *data, *redacted = NULL;
@@ -618,7 +624,7 @@ static void send_secret_download(int fd, const char *path, const char *filename,
     free(data);
 }
 
-static void trigger_mqtt_discover(void) {
+void trigger_mqtt_discover(void) {
     char hub_id[64];
     char escaped[128];
     char cmd[384];
@@ -630,7 +636,7 @@ static void trigger_mqtt_discover(void) {
     system(cmd);
 }
 
-static int tcp_established(const char *host, int port) {
+int tcp_established(const char *host, int port) {
     FILE *f;
     char line[256];
     struct in_addr addr;
@@ -652,15 +658,8 @@ static int tcp_established(const char *host, int port) {
     return 0;
 }
 
-/* Filter local service syslog lines for Settings -> System -> Logs.
- * connect.statedigest?get polls carry id "codex-..." and answer HTTP-style
- * 304 (Not Modified) whenever stateVersion has not changed; without excluding
- * them, 3 lines per poll drown out real codex/mqtt events in the 25-line tail. */
-#define SYSTEM_SYSLOG_FILTER \
-    "logread 2>/dev/null | grep -i 'codex\\|mqtt' 2>/dev/null | " \
-    "grep -v -F 'cmd: connect.statedigest?get' 2>/dev/null"
 
-static void handle_mqtt(int fd, const struct request *req) {
+void handle_mqtt(int fd, const struct request *req) {
     struct mqtt_config old, cfg;
     char tmp[256];
     load_mqtt(&old);
@@ -695,7 +694,7 @@ static void handle_mqtt(int fd, const struct request *req) {
     }
 }
 
-static void handle_wifi(int fd, const struct request *req) {
+void handle_wifi(int fd, const struct request *req) {
     struct wifi_config old, cfg;
     char tmp[256], apply[32];
     load_wifi(&old);
@@ -738,7 +737,7 @@ static void handle_wifi(int fd, const struct request *req) {
     }
 }
 
-static void handle_system(int fd, const struct request *req) {
+void handle_system(int fd, const struct request *req) {
     char action[64];
     form_value(req->body, "action", action, sizeof(action));
     if (strcmp(action, "reboot") == 0) {
@@ -863,7 +862,7 @@ static void mem_total_value(const char *memory, char *out, size_t outlen) {
     out[len] = 0;
 }
 
-static void render_system_status_json(int fd) {
+void render_system_status_json(int fd) {
     enum {
         SYSTEM_MEMORY_BYTES = 4096,
         SYSTEM_DETAIL_BYTES = 6144,
@@ -919,7 +918,7 @@ static void update_dest_path(const char *name, char *out, size_t outlen) {
     snprintf(out, outlen, CODEX_BIN_DIR "/%s", name);
 }
 
-static void render_update_status_json(int fd) {
+void render_update_status_json(int fd) {
     FILE *f = send_json_start(fd, "200 OK");
     size_t i;
     struct stat st;
@@ -947,7 +946,7 @@ static void render_update_status_json(int fd) {
 /* GET /api/version: which Melodious release this hub runs and what its API
  * offers, so an app can say "update the hub" before a feature fails. Hubs
  * older than 1.3.0 answer 404 here. */
-static void render_version_json(int fd) {
+void render_version_json(int fd) {
     static const char *features[] = {
         "activity-save",
         "activity-sync",

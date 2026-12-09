@@ -1,0 +1,53 @@
+#ifndef WEBUI_SYSCONFIG_H
+#define WEBUI_SYSCONFIG_H
+
+#include "config_paths.h"
+
+#ifndef HOSTS_FILE
+#define HOSTS_FILE "/etc/hosts"
+#endif
+#define TOUCH_PROBE_MARK "# codex: Harmony Touch sync probe"
+#define TOUCH_PROBE_LINE "127.0.0.1\tping.myharmony.com\t" TOUCH_PROBE_MARK
+
+/* Filter local service syslog lines for Settings -> System -> Logs.
+ * connect.statedigest?get polls carry id "codex-..." and answer HTTP-style
+ * 304 (Not Modified) whenever stateVersion has not changed; without excluding
+ * them, 3 lines per poll drown out real codex/mqtt events in the 25-line tail. */
+#define SYSTEM_SYSLOG_FILTER \
+    "logread 2>/dev/null | grep -i 'codex\\|mqtt' 2>/dev/null | " \
+    "grep -v -F 'cmd: connect.statedigest?get' 2>/dev/null"
+
+int cloud_value_enabled(const char *raw);
+int cloud_value_known(const char *raw);
+int load_cloud_blocker(void);
+int touch_probe_hosts_text(const char *current, int enabled, char *out, size_t outlen);
+void sync_touch_probe_hosts(int enabled);
+int save_cloud_blocker(int enabled);
+int safe_tz_value(const char *s, const char *extra, size_t max);
+int save_timezone(const char *zone, const char *posix);
+void send_timezone_download(int fd);
+int normalize_ntp_servers(const char *in, char *out, size_t out_size);
+int save_ntp_servers(const char *servers);
+void send_ntp_download(int fd);
+void send_cloud_download(int fd);
+void send_bt_devices_download(int fd);
+void load_mqtt(struct mqtt_config *cfg);
+int save_mqtt(const struct mqtt_config *cfg);
+void load_wifi(struct wifi_config *cfg);
+int save_wifi(const struct wifi_config *cfg);
+char *redact_wpa_psk(const char *raw);
+char *redact_json_password(const char *raw);
+char *wifi_payload_with_restored_psk(const char *payload);
+char *mqtt_payload_with_restored_password(const char *payload);
+void send_secret_download(int fd, const char *path, const char *filename,
+                                 const char *ctype, int mqtt);
+void trigger_mqtt_discover(void);
+int tcp_established(const char *host, int port);
+void handle_mqtt(int fd, const struct request *req);
+void handle_wifi(int fd, const struct request *req);
+void handle_system(int fd, const struct request *req);
+void render_system_status_json(int fd);
+void render_update_status_json(int fd);
+void render_version_json(int fd);
+
+#endif /* WEBUI_SYSCONFIG_H */

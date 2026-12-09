@@ -106,7 +106,7 @@ For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
 
 ## Hub version
 
-`MELODIOUS_VERSION` in `payload/source/codex_webui.c` is the release the hub
+`MELODIOUS_VERSION` in `payload/source/webui/config_paths.h` is the release the hub
 software belongs to. `GET /api/version` reports it. Bump it in the release
 commit and rebuild `codex_webui` (`docs/BUILD.md`), even if nothing else in
 the hub changed.

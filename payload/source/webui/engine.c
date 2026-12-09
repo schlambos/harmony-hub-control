@@ -1,4 +1,14 @@
-static int is_resource_backup_name(const char *name) {
+#include "config_paths.h"
+#include "engine.h"
+#include "http.h"
+#include "io.h"
+#include "json.h"
+#include "proc.h"
+#include "routes_pairing.h"
+#include "semjson.h"
+#include "sysconfig.h"
+
+int is_resource_backup_name(const char *name) {
     size_t i;
     if (!name || strlen(name) != 15 || name[8] != '_') return 0;
     for (i = 0; i < 15; i++) {
@@ -8,7 +18,7 @@ static int is_resource_backup_name(const char *name) {
     return 1;
 }
 
-static void prune_resource_backups(int keep) {
+void prune_resource_backups(int keep) {
     struct resource_backup_entry { char name[32]; } entries[64], tmp;
     DIR *d = opendir(RESOURCE_BACKUP_DIR);
     struct dirent *de;
@@ -43,7 +53,7 @@ static void prune_resource_backups(int keep) {
 /* settings_YYYYMMDD_HHMMSS backup directories (B14). They hold plaintext
    Wi-Fi and MQTT secrets, so they are pruned like the resource backups
    and written 0600; is_resource_backup_name() stays resource-only. */
-static int is_settings_backup_name(const char *name) {
+int is_settings_backup_name(const char *name) {
     size_t i;
     if (!name || strncmp(name, "settings_", 9) != 0) return 0;
     name += 9;
@@ -55,7 +65,7 @@ static int is_settings_backup_name(const char *name) {
     return 1;
 }
 
-static void prune_settings_backups(int keep) {
+void prune_settings_backups(int keep) {
     struct resource_backup_entry { char name[32]; } entries[64], tmp;
     DIR *d = opendir(RESOURCE_BACKUP_DIR);
     struct dirent *de;
@@ -89,7 +99,7 @@ static void prune_settings_backups(int keep) {
 
 /* Appends: codexactivity reads every name in the flag (and "all" wins), so a
  * later request never drops an earlier one. */
-static void request_resource_reload_names(const char *names) {
+void request_resource_reload_names(const char *names) {
     char pending[256];
     FILE *f;
     if (!names || !names[0]) names = "all\n";
@@ -106,11 +116,11 @@ static void request_resource_reload_names(const char *names) {
     trigger_mqtt_discover();
 }
 
-static void request_resource_reload(void) {
+void request_resource_reload(void) {
     request_resource_reload_names("DeviceList\nFunctionList\nProtocolList\n");
 }
 
-static void backup_resources(void) {
+void backup_resources(void) {
     char cmd[768];
     mkdir(RESOURCE_BACKUP_DIR, 0755);
     prune_resource_backups(4);
@@ -122,7 +132,7 @@ static void backup_resources(void) {
     prune_resource_backups(5);
 }
 
-static void backup_settings(void) {
+void backup_settings(void) {
     char cmd[1536];
     /* Settings backups hold plaintext secrets (and the Logitech account
        files, which hold tokens): prune them like the other resource backups
@@ -139,7 +149,7 @@ static void backup_settings(void) {
     prune_settings_backups(5);
 }
 
-static void activity_revision(
+void activity_revision(
     const char *activities,
     size_t activities_len,
     const char *maps,
@@ -160,7 +170,7 @@ static void activity_revision(
    other's files, and one waits out its whole 120 s. So requests take turns.
    The wait outlasts one whole request; the lock goes when the fd closes or
    the child exits. */
-static int offline_writer_lock(void) {
+int offline_writer_lock(void) {
     int fd = open(ACTIVITY_LOCK_FILE, O_RDWR | O_CREAT, 0600), turn;
     if (fd < 0) return -1;
     for (turn = 0; turn < 1300; turn++) {
@@ -176,11 +186,10 @@ static int offline_writer_lock(void) {
    running activity has taken over 45 s on hardware. No answer in time
    returns OFFLINE_WRITER_NO_ANSWER: the plugin may still be applying the
    request, so the caller must not undo it. */
-#define OFFLINE_WRITER_NO_ANSWER (-2)
 
 static int offline_writer_held_lock_fd = -1;
 
-static int offline_writer_request(
+int offline_writer_request(
     const char *request,
     size_t request_len,
     const char *request_id,
@@ -240,7 +249,7 @@ out:
     return rc;
 }
 
-static int offline_writer_request_locked(
+int offline_writer_request_locked(
     const char *request,
     size_t request_len,
     const char *request_id,
@@ -258,7 +267,7 @@ static int offline_writer_request_locked(
     return rc;
 }
 
-static int offline_activity_commit_locked(
+int offline_activity_commit_locked(
     const char *activities,
     size_t activities_len,
     const char *maps,
@@ -327,7 +336,7 @@ out:
     return rc;
 }
 
-static int offline_activity_commit(
+int offline_activity_commit(
     const char *activities,
     size_t activities_len,
     const char *maps,
@@ -360,16 +369,11 @@ static int offline_activity_commit(
 }
 
 /* What a tap came to: SEND_OK once the engine answers 200. */
-#define SEND_OK 0
-#define SEND_REFUSED 1
-#define SEND_BT_FAILED 2
-#define SEND_NOT_SENT 3
-static int send_result_of(const char *reply);
 /* The top-level "code" of an engine reply ({"cmd","id","code","msg",...});
  * the engine writes it as a number or as a quoted string.  A "code" nested
  * deeper (inside data or msg) is skipped.  No code, or one that isn't a
  * number, counts as 200. */
-static int engine_reply_code(const char *reply) {
+int engine_reply_code(const char *reply) {
     const char *p = reply;
     int depth = 0;
     while (*p) {
@@ -411,7 +415,7 @@ static int engine_reply_code(const char *reply) {
  * Every reply keeps its status and its ok, so older clients are unaffected. */
 #define ENGINE_CODE_IP_FORBIDDEN 403
 #define ENGINE_CODE_BT_TIMEOUT 506
-static void write_send_problem(FILE *f, const char *device_id, const char *command, const char *reply, int bt_failed) {
+void write_send_problem(FILE *f, const char *device_id, const char *command, const char *reply, int bt_failed) {
     const char *kind = NULL, *reason = NULL, *data;
     char msg[160], named[64];
     int code = engine_reply_code_or(reply, -1);
@@ -454,7 +458,7 @@ static void write_send_problem(FILE *f, const char *device_id, const char *comma
 /* engine_reply_code, but `missing` when the reply has no top-level code or
  * isn't the engine's at all (codex_hbus's own error text), so a caller can
  * tell "the engine said 200" from "nobody answered". */
-static int engine_reply_code_or(const char *reply, int missing) {
+int engine_reply_code_or(const char *reply, int missing) {
     const char *v = reply ? json_top_member(reply, "code") : NULL;
     if (!v) return missing;
     if (*v == '"') v++;
@@ -462,11 +466,11 @@ static int engine_reply_code_or(const char *reply, int missing) {
 }
 
 /* What a tap's engine answer means: SEND_OK only for code 200. */
-static int send_result_of(const char *reply) {
+int send_result_of(const char *reply) {
     return engine_reply_code_or(reply, -1) == 200 ? SEND_OK : SEND_REFUSED;
 }
 
-static void send_writer_reply(int fd, int rc, const char *reply, const char *msg, const char *fallback) {
+void send_writer_reply(int fd, int rc, const char *reply, const char *msg, const char *fallback) {
     const char *status = rc == 0 ? "200 OK" : (reply[0] ? "422 Unprocessable Entity" : "503 Service Unavailable");
     FILE *f = send_json_start(fd, status);
     if (!f) return;

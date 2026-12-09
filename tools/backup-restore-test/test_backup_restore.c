@@ -124,7 +124,7 @@ static char *cm_strdup(const char *s) {
 #define PAIRING_MARKER_DIR TEST_DIR "/markers"
 #define CONFIG_READY_MODE_WAIT_S 1
 #define main codex_webui_main
-#include "../../payload/source/codex_webui.c"
+#include "../webui_test_unity.c"
 #undef main
 #undef malloc
 #undef free

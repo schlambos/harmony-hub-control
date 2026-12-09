@@ -1,3 +1,14 @@
+#include "config_paths.h"
+#include "html_legacy.h"
+#include "assets.h"
+#include "auth.h"
+#include "http.h"
+#include "io.h"
+#include "proc.h"
+#include "routes_bt.h"
+#include "routes_ir.h"
+#include "sysconfig.h"
+
 static void page_head(FILE *f, const char *title) {
     int cloud_blocked = load_cloud_blocker();
     fprintf(f,
@@ -36,7 +47,7 @@ static void page_head(FILE *f, const char *title) {
 
 static void page_end(FILE *f) {
     fputs("<script>const REMOTE_SKIN_SRC='data:image/jpeg;base64,", f);
-    fputs(REMOTE_SKIN_JPG_B64, f);
+    write_remote_skin_jpg_b64(f);
     fputs("';", f);
     fputs(
         "const $=id=>document.getElementById(id);"
@@ -1233,7 +1244,7 @@ static void system_panel(FILE *f) {
     fprintf(f, "<div class='panel' style='margin-top:12px'><div class='help'>Refresh Home Assistant discovery if new devices or commands do not appear after changes.</div><form method='post' action='/system#system'><div class='actions'><button name='action' value='rediscover' type='submit'>Refresh Home Assistant discovery</button><button name='action' value='reboot' type='submit' class='secondary'>Reboot hub</button></div></form></div></section>");
 }
 
-static void render_page(int fd, const char *message) {
+void render_page(int fd, const char *message) {
     struct mqtt_config mqtt;
     struct wifi_config wifi;
     FILE *f = fdopen(dup(fd), "w");
@@ -1267,7 +1278,7 @@ static void render_page(int fd, const char *message) {
 /* Compact result page with an explicit status, for form routes whose
  * failures must not read as success: the shell's postHubForm() trusts only
  * 2xx and shows the <div class='msg'> text either way. */
-static void render_message(int fd, const char *status, const char *message) {
+void render_message(int fd, const char *status, const char *message) {
     FILE *f = fdopen(dup(fd), "w");
     if (!f) return;
     fprintf(f,

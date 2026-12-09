@@ -1,3 +1,6 @@
+#ifndef WEBUI_CONFIG_PATHS_H
+#define WEBUI_CONFIG_PATHS_H
+
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -333,3 +336,5 @@ struct bt_inventory {
 
 #define BT_HARMONY_REPLY 16384
 
+
+#endif /* WEBUI_CONFIG_PATHS_H */

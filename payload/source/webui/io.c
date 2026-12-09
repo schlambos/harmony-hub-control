@@ -1,11 +1,14 @@
-static void chomp(char *s) {
+#include "config_paths.h"
+#include "io.h"
+
+void chomp(char *s) {
     size_t n = strlen(s);
     while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) {
         s[--n] = 0;
     }
 }
 
-static int read_text(const char *path, char *out, size_t outlen) {
+int read_text(const char *path, char *out, size_t outlen) {
     FILE *f = fopen(path, "r");
     size_t n;
     if (!f) {
@@ -18,7 +21,7 @@ static int read_text(const char *path, char *out, size_t outlen) {
     return (int)n;
 }
 
-static char *read_file_alloc(const char *path, size_t maxlen, size_t *outlen) {
+char *read_file_alloc(const char *path, size_t maxlen, size_t *outlen) {
     FILE *f = fopen(path, "rb");
     char *buf;
     long n;
@@ -53,7 +56,7 @@ static char *read_file_alloc(const char *path, size_t maxlen, size_t *outlen) {
    full /data can never replace a good config with a truncated one (B5).
    file_mode >= 0 creates the temp file with that mode from the start
    (0600 for files holding secrets, B15); -1 keeps the default. */
-static int write_file_atomic_ex(const char *path, const char *data, size_t len,
+int write_file_atomic_ex(const char *path, const char *data, size_t len,
                                 int append_newline, int file_mode) {
     char tmp[256];
     FILE *f;
@@ -84,22 +87,22 @@ static int write_file_atomic_ex(const char *path, const char *data, size_t len,
     return 0;
 }
 
-static int write_file_atomic(const char *path, const char *data, size_t len) {
+int write_file_atomic(const char *path, const char *data, size_t len) {
     return write_file_atomic_ex(path, data, len, 1, -1);
 }
 
 /* Binary payloads (staged PNGs): no trailing newline is appended. */
-static int write_file_atomic_binary(const char *path, const char *data, size_t len) {
+int write_file_atomic_binary(const char *path, const char *data, size_t len) {
     return write_file_atomic_ex(path, data, len, 0, -1);
 }
 
 /* Files holding secrets (sign-in, MQTT, Wi-Fi): the temp file is 0600
    from creation, never world-readable in between (B15). */
-static int write_file_atomic_secret(const char *path, const char *data, size_t len) {
+int write_file_atomic_secret(const char *path, const char *data, size_t len) {
     return write_file_atomic_ex(path, data, len, 1, 0600);
 }
 
-static int config_line_value(const char *raw, const char *key, char *out, size_t outlen) {
+int config_line_value(const char *raw, const char *key, char *out, size_t outlen) {
     size_t keylen = strlen(key), n;
     const char *p = raw, *v, *e;
     if (!outlen) return 0;
@@ -122,14 +125,14 @@ static int config_line_value(const char *raw, const char *key, char *out, size_t
     return 0;
 }
 
-static void clean_config_value(char *s) {
+void clean_config_value(char *s) {
     while (*s) {
         if (*s == '\n' || *s == '\r' || *s == '\t') *s = ' ';
         s++;
     }
 }
 
-static void remove_tree_simple(const char *path) {
+void remove_tree_simple(const char *path) {
     struct stat st;
     if (lstat(path, &st) != 0) return;
     if (S_ISDIR(st.st_mode)) {
@@ -150,7 +153,7 @@ static void remove_tree_simple(const char *path) {
     }
 }
 
-static int safe_label(const char *s) {
+int safe_label(const char *s) {
     const unsigned char *p = (const unsigned char *)s;
     if (!s[0]) return 0;
     while (*p) {
@@ -161,7 +164,7 @@ static int safe_label(const char *s) {
     return 1;
 }
 
-static int safe_run_id(const char *s) {
+int safe_run_id(const char *s) {
     const unsigned char *p = (const unsigned char *)s;
     size_t n = strlen(s);
     if (n == 0 || n > 96) return 0;
@@ -172,13 +175,8 @@ static int safe_run_id(const char *s) {
     return 1;
 }
 
-struct sbuf {
-    char *buf;
-    size_t len;
-    size_t cap;
-};
 
-static int sbuf_append(struct sbuf *sb, const char *s, size_t n) {
+int sbuf_append(struct sbuf *sb, const char *s, size_t n) {
     size_t need;
     if (n > SIZE_MAX - sb->len - 1) return -1; /* would wrap (B12) */
     need = sb->len + n + 1;
@@ -200,7 +198,7 @@ static int sbuf_append(struct sbuf *sb, const char *s, size_t n) {
     return 0;
 }
 
-static unsigned int resource_hash(const char *data, size_t len) {
+unsigned int resource_hash(const char *data, size_t len) {
     unsigned int hash = 2166136261u;
     size_t i;
     for (i = 0; i < len; i++) {
@@ -210,7 +208,7 @@ static unsigned int resource_hash(const char *data, size_t len) {
     return hash;
 }
 
-static int safe_device_id(const char *value) {
+int safe_device_id(const char *value) {
     size_t i, n = strlen(value);
     if (n == 0 || n > 18) return 0;
     for (i = 0; i < n; i++) {
@@ -219,7 +217,7 @@ static int safe_device_id(const char *value) {
     return 1;
 }
 
-static int safe_activity_id(const char *value) {
+int safe_activity_id(const char *value) {
     char *end;
     long id;
     if (!value || !value[0]) return 0;
@@ -229,19 +227,19 @@ static int safe_activity_id(const char *value) {
     return id >= -1;
 }
 
-static long long now_unix_ms(void) {
+long long now_unix_ms(void) {
     struct timeval tv;
     if (gettimeofday(&tv, NULL) != 0) return (long long)time(NULL) * 1000LL;
     return (long long)tv.tv_sec * 1000LL + (long long)(tv.tv_usec / 1000);
 }
 
-static void copy_text(char *out, size_t outlen, const char *value) {
+void copy_text(char *out, size_t outlen, const char *value) {
     if (!out || !outlen) return;
     strncpy(out, value ? value : "", outlen - 1);
     out[outlen - 1] = 0;
 }
 
-static int contains_ci(const char *haystack, const char *needle) {
+int contains_ci(const char *haystack, const char *needle) {
     size_t n;
     if (!haystack || !needle || !needle[0]) return 0;
     n = strlen(needle);
@@ -252,7 +250,7 @@ static int contains_ci(const char *haystack, const char *needle) {
     return 0;
 }
 
-static char *trim_in_place(char *s) {
+char *trim_in_place(char *s) {
     char *end;
     while (*s && isspace((unsigned char)*s)) s++;
     end = s + strlen(s);
@@ -261,7 +259,7 @@ static char *trim_in_place(char *s) {
 }
 
 /* strcasestr, which this C library hides without _GNU_SOURCE. */
-static const char *ci_find(const char *hay, const char *needle) {
+const char *ci_find(const char *hay, const char *needle) {
     size_t n = strlen(needle);
     for (; hay && *hay; hay++) if (strncasecmp(hay, needle, n) == 0) return hay;
     return NULL;
@@ -269,7 +267,7 @@ static const char *ci_find(const char *hay, const char *needle) {
 
 /* A credentials file written aside and renamed: the old file's mode kept
  * (0600 for a new one), synced before the rename, nothing appended. */
-static int write_credentials_atomic(const char *path, const char *data, size_t len) {
+int write_credentials_atomic(const char *path, const char *data, size_t len) {
     char tmp[256];
     struct stat st;
     mode_t mode = stat(path, &st) == 0 ? (st.st_mode & 0777) : 0600;

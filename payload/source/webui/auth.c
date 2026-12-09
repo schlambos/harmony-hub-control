@@ -1,4 +1,9 @@
-static int safe_auth_field(const char *s, int allow_colon) {
+#include "config_paths.h"
+#include "auth.h"
+#include "http.h"
+#include "io.h"
+
+int safe_auth_field(const char *s, int allow_colon) {
     if (!s || !*s) return 0;
     while (*s) {
         unsigned char c = (unsigned char)*s++;
@@ -8,7 +13,7 @@ static int safe_auth_field(const char *s, int allow_colon) {
     return 1;
 }
 
-static void load_webui_auth(struct webui_auth_config *cfg) {
+void load_webui_auth(struct webui_auth_config *cfg) {
     char raw[512], value[160];
     memset(cfg, 0, sizeof(*cfg));
     strcpy(cfg->username, "admin");
@@ -23,7 +28,7 @@ static void load_webui_auth(struct webui_auth_config *cfg) {
     if (cfg->enabled && (!cfg->username[0] || !cfg->password[0])) cfg->enabled = 0;
 }
 
-static int save_webui_auth(const struct webui_auth_config *cfg) {
+int save_webui_auth(const struct webui_auth_config *cfg) {
     char data[384], user[64], pass[128];
     snprintf(user, sizeof(user), "%s", cfg->username);
     snprintf(pass, sizeof(pass), "%s", cfg->password);
@@ -35,7 +40,7 @@ static int save_webui_auth(const struct webui_auth_config *cfg) {
     return 0;
 }
 
-static int webui_auth_is_enabled(void) {
+int webui_auth_is_enabled(void) {
     struct webui_auth_config cfg;
     load_webui_auth(&cfg);
     return cfg.enabled;
@@ -50,7 +55,7 @@ static int b64_value(char c) {
     return -1;
 }
 
-static int base64_decode_text(const char *in, char *out, size_t outlen) {
+int base64_decode_text(const char *in, char *out, size_t outlen) {
     int val = 0, valb = -8;
     size_t w = 0;
     if (!outlen) return -1;
@@ -88,7 +93,7 @@ static int ct_streq(const char *a, const char *b) {
     return diff == 0;
 }
 
-static int webui_auth_ok(const struct request *req) {
+int webui_auth_ok(const struct request *req) {
     struct webui_auth_config cfg;
     char decoded[256], expected[256];
     const char *prefix = "Basic ";
@@ -100,7 +105,7 @@ static int webui_auth_ok(const struct request *req) {
     return ct_streq(decoded, expected);
 }
 
-static void send_auth_required(int fd) {
+void send_auth_required(int fd) {
     const char *body = "authentication required\n";
     char hdr[384];
     snprintf(hdr, sizeof(hdr),
@@ -113,7 +118,7 @@ static void send_auth_required(int fd) {
     send_all(fd, body, strlen(body));
 }
 
-static void base64_encode_text(const char *in, char *out, size_t outlen) {
+void base64_encode_text(const char *in, char *out, size_t outlen) {
     static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     size_t n = strlen(in), i, o = 0;
     for (i = 0; i < n && o + 5 < outlen; i += 3) {

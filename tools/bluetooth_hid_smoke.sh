@@ -12,9 +12,11 @@ CC_BIN=${CC:-cc}
 
 "$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
   "$ROOT/payload/source/codex_hal_ltcp.c"
-"$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
-  -I "$ROOT/payload/source" \
-  "$ROOT/payload/source/codex_webui.c"
+for _src in $(cat "$ROOT/payload/source/webui/SOURCES"); do
+  "$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
+    -I "$ROOT/payload/source" -I "$ROOT/payload/source/webui" \
+    "$ROOT/$_src"
+done
 "$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
   "$ROOT/payload/source/codex_bt_pair_agent.c"
 

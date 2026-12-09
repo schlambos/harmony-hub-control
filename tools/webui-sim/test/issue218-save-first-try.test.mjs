@@ -469,8 +469,8 @@ describe("issue #218: first Save commits cleanly after unrelated hub revision dr
   it("hub writer serializes compare-and-commit under lock and rejects stale CommitActivityResources without writing or rolling back", async () => {
     const { execFileSync } = await import("node:child_process");
     const cSrc = readFileSync(new URL("../../../payload/source/webui/routes_activities.c", import.meta.url), "utf8");
-    const handleStart = cSrc.indexOf("static void render_activity_save_json(");
-    const handleEnd = cSrc.indexOf("\nstatic ", handleStart + 40);
+    const handleStart = cSrc.indexOf("void render_activity_save_json(");
+    const handleEnd = cSrc.indexOf("\n}", handleStart);
     const handleSrc = cSrc.slice(handleStart, handleEnd);
     const lockPos = handleSrc.indexOf("offline_writer_lock()");
     const readPos = handleSrc.indexOf("read_file_alloc(ACTIVITY_LIST");
