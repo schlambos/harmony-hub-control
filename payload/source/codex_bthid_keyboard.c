@@ -23,7 +23,7 @@
 #define MAX_RESPONSE_SIZE 4096
 #define DEFAULT_FIFO "/tmp/bthid_input"
 #define DEFAULT_STATUS "/tmp/bthid_status"
-#define DEFAULT_LOG "/cache/codex-bthid-keyboard.log"
+#define DEFAULT_LOG "/var/volatile/codex-bthid-keyboard.log"
 #define TARGET_FILE "/data/codex/bthid_target"
 #define PROFILE_FILE "/data/codex/bthid_profile"
 #define PID_FILE "/var/run/codex-bthid-keyboard.pid"

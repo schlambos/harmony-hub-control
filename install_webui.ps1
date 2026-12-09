@@ -366,6 +366,7 @@ $GateScriptSpecs = @(
     @("/data/codex/androidtv_service.sh", "755", "runtime", "scripts/androidtv_service.sh"),
     @("/data/codex/webos_service.sh", "755", "runtime", "scripts/webos_service.sh"),
     @("/data/codex/recovery_ap.sh", "755", "runtime", "scripts/recovery_ap.sh"),
+    @("/data/codex/codex_breadcrumb.sh", "755", "runtime", "scripts/codex_breadcrumb.sh"),
     @("/pkg/codexactivity/codexactivity.lua", "644", "plugin", "activity/codexactivity.lua"),
     @("/pkg/codexmqtt/codexmqtt.lua", "644", "plugin", "mqtt/codexmqtt.lua")
 )
@@ -414,7 +415,7 @@ USB_ETH_CONF=/data/codex/usb_eth.conf
 WIFI_WAIT=${CODEX_WIFI_WAIT:-15}
 
 BOOTSTRAP_ALWAYS="/etc/init.d/rcS.local /opt/luaworks/tasks/connectserver/netservicestarter.lua"
-BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/recovery_ap.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
+BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
 
 die() { echo "error=$*"; exit 1; }
 
@@ -1643,6 +1644,7 @@ function Build-Inventory() {
     Add-Candidate (New-Candidate "/data/codex/init.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/init.sh"))
     Add-Candidate (New-Candidate "/data/codex/offline_egress_guard.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/offline_egress_guard.sh"))
     Add-Candidate (New-Candidate "/data/codex/recovery_ap.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/recovery_ap.sh"))
+    Add-Candidate (New-Candidate "/data/codex/codex_breadcrumb.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/codex_breadcrumb.sh"))
     Add-Candidate (New-Candidate "/data/codex/androidtv_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/androidtv_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/webos_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/webos_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/androidtv-input-presets.json" "644" "runtime" -Local (Join-Path $Payload "androidtv/input-presets.json"))
@@ -2866,7 +2868,7 @@ function Invoke-PostWiring() {
         "ln -sf dropbearmulti /data/codex/bin/dropbear; " +
         "ln -sf dropbearmulti /data/codex/bin/dropbearkey; " +
         "chmod 755 $binChmod /data/codex/init.sh /data/codex/offline_egress_guard.sh " +
-        "/data/codex/recovery_ap.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/usb_eth_service.sh /usr/sbin/dropbear " +
+        "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/usb_eth_service.sh /usr/sbin/dropbear " +
         "/usr/sbin/dropbearkey /etc/init.d/rcS.local; " +
         "chmod 644 /data/codex/modules/usb-net/r8152.ko /data/codex/modules/usb-net/usbnet.ko /data/codex/modules/usb-net/asix.ko /data/codex/modules/usb-net/cdc_ether.ko /data/codex/modules/usb-net/cdc_ncm.ko /data/codex/modules/usb-net/ax88179_178a.ko /data/codex/modules/usb-net/README.md 2>/dev/null || true; " +
         "chmod 600 /data/codexmqtt/config.json 2>/dev/null || true; " +
@@ -2886,20 +2888,20 @@ function Start-Services() {
         "kill -0 ""`$gpid"" 2>/dev/null && kill -9 ""`$gpid"" 2>/dev/null; " +
         "[ ""`$(cat /var/run/codex-offline-egress.pid 2>/dev/null)"" = ""`$gpid"" ] && rm -f /var/run/codex-offline-egress.pid ;; esac; " +
         "if ! ps | grep '[o]ffline_egress_guard.sh monitor' >/dev/null 2>&1; then " +
-        "/data/codex/offline_egress_guard.sh monitor >> /cache/codex-init.log 2>&1 & fi; " +
+        "/data/codex/offline_egress_guard.sh monitor >> /var/volatile/codex-init.log 2>&1 & fi; " +
         "if [ -x /data/codex/usb_eth_service.sh ] && grep '^ENABLED=1`$' /data/codex/usb_eth.conf >/dev/null 2>&1; then " +
         "/data/codex/usb_eth_service.sh restart >/dev/null 2>&1 & fi; " +
         "if ! ps | grep '[d]ropbear' >/dev/null 2>&1; then /usr/sbin/dropbear -R -p 22; fi; " +
         "mkdir -p /cache/bin; ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard; " +
-        "/data/codex/bin/codex_webui 8080 >> /cache/codex-init.log 2>&1 & " +
-        "/data/codex/bin/codex_bthid_keyboard >> /cache/codex-init.log 2>&1 & " +
+        "/data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 & " +
+        "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & " +
         "killall codex_androidtv 2>/dev/null || true; " +
         "if [ -x /data/codex/androidtv_service.sh ]; then /data/codex/androidtv_service.sh >/dev/null 2>&1 & fi; " +
         "killall codex_webos 2>/dev/null || true; " +
         "if [ -x /data/codex/webos_service.sh ]; then /data/codex/webos_service.sh >/dev/null 2>&1 & fi; " +
         "sleep 1; " +
-        "/data/codex/bin/codex_hbus $(Remote-Quote $ResolvedHubId) harmony.automation?discover '{""gatewayType"":""codexactivity""}' >> /cache/codex-init.log 2>&1 || true; " +
-        "/data/codex/bin/codex_hbus $(Remote-Quote $ResolvedHubId) harmony.automation?discover '{""gatewayType"":""codexmqtt""}' >> /cache/codex-init.log 2>&1 || true; " +
+        "/data/codex/bin/codex_hbus $(Remote-Quote $ResolvedHubId) harmony.automation?discover '{""gatewayType"":""codexactivity""}' >> /var/volatile/codex-init.log 2>&1 || true; " +
+        "/data/codex/bin/codex_hbus $(Remote-Quote $ResolvedHubId) harmony.automation?discover '{""gatewayType"":""codexmqtt""}' >> /var/volatile/codex-init.log 2>&1 || true; " +
         "ps | grep '[c]odex_webui' || true; ps | grep '[c]odex_bthid_keyboard' || true; ps | grep '[d]ropbear' || true; " +
         "ps | grep '[a]tv_service.sh' || true"
     Write-Host (Invoke-Remote $start $null 90000).Trim()
@@ -2982,7 +2984,7 @@ function Test-TwoScreenAfterReboot() {
     $g2 = if ($gates.Length -ge 3) { $gates.Substring(2, 1) } else { "" }
     if (($active -ne $want) -or ($want -and ($g0 -ne "1" -or $g2 -ne $serial))) {
         $detail = if ($active) { "runs the two-screen hal with gates $gatesLabel" } else { "does not run the two-screen hal" }
-        Info "WARNING: the hub restarted but $detail; see /cache/codex-init.log on the hub"
+        Info "WARNING: the hub restarted but $detail; see /var/volatile/codex-init.log on the hub"
     }
 }
 
@@ -2999,7 +3001,7 @@ function Restart-HubAndWait() {
         KV ("multi_remote_active=" + $(if ($bound) { "yes" } else { "no" }))
         if ($bound -ne ($MultiRemote -eq "on")) {
             $other = if ($MultiRemote -eq "on") { "stock" } else { "multi-remote" }
-            Info "WARNING: the hub restarted but still runs the $other hal; see /cache/codex-init.log on the hub"
+            Info "WARNING: the hub restarted but still runs the $other hal; see /var/volatile/codex-init.log on the hub"
         }
     }
 }

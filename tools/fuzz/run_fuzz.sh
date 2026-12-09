@@ -132,20 +132,10 @@ build_target() {
     _t=$1
     _srcs=$(target_sources "$_t")
     _bin="$OUT_DIR/$_t"
-    _extra=""
-    if [ -f "$REPO_ROOT/tools/fuzz/ubsan_open.ignore" ]; then
-        if printf 'int main(void){return 0;}\n' | "$COMPILER" -x c -fsanitize=undefined \
-            -fsanitize-ignorelist="$REPO_ROOT/tools/fuzz/ubsan_open.ignore" - -o "$OUT_DIR/.probe" >/dev/null 2>&1; then
-            rm -f "$OUT_DIR/.probe"
-            _extra="-fsanitize-ignorelist=$REPO_ROOT/tools/fuzz/ubsan_open.ignore"
-        else
-            rm -f "$OUT_DIR/.probe"
-            # GCC fallback for open UBSan findings tracked in tools/fuzz/crashes-open/.
-            _extra="-fno-sanitize=shift-base"
-        fi
-    fi
+    # No allow-list: every target is built with ASan and UBSan fully on and
+    # -fno-sanitize-recover=all, so any finding fails the run.
     # shellcheck disable=SC2086
-    "$COMPILER" $COMMON_FLAGS $SAN_FLAGS $_extra \
+    "$COMPILER" $COMMON_FLAGS $SAN_FLAGS \
         -DIMPORT_LOCK_FILE='"/dev/null/fuzz-import.lock"' \
         -DWEBUI_AUTH_CONFIG="\"$REPO_ROOT/tools/fuzz/fixtures/webui_auth.conf\"" \
         $_srcs $DRIVER -o "$_bin"

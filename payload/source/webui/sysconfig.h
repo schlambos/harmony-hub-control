@@ -17,6 +17,32 @@
     "logread 2>/dev/null | grep -i 'codex\\|mqtt' 2>/dev/null | " \
     "grep -v -F 'cmd: connect.statedigest?get' 2>/dev/null"
 
+/* The newest 25 lines of a log, with awk: BusyBox 1.13 has no tail and
+   run_cmd() keeps only the head of long output. */
+#define SYSTEM_LOG_TAIL \
+    "awk '{l[NR%25]=$0} END {for (i = NR - 24; i <= NR; i++) if (i > 0) print l[i%25]}'"
+
+/* Settings -> System -> Logs: the RAM logs (capped, one rotation each, gone at
+ * the next reboot) followed by the one file that stays on flash, the
+ * breadcrumb of boots and error-level lines from before the last reboot.
+ * Every section is cut to its newest lines with awk: BusyBox has no tail and
+ * run_cmd() keeps only the head of long output. */
+#define SYSTEM_RAM_LOG_SECTIONS \
+    "echo '--- startup log (newest lines) ---'; " \
+    SYSTEM_LOG_TAIL " " INIT_LOG " 2>/dev/null; echo; " \
+    "if [ -f " RECOVERY_LOG " ]; then echo '--- recovery log (newest lines) ---'; " \
+    SYSTEM_LOG_TAIL " " RECOVERY_LOG "; echo; fi; " \
+    "if [ -f " BTHID_KEYBOARD_LOG " ]; then echo '--- Bluetooth keyboard log (newest lines) ---'; " \
+    SYSTEM_LOG_TAIL " " BTHID_KEYBOARD_LOG "; echo; fi; " \
+    "if [ -f " IR_EVENT_LOG " ]; then echo '--- IR event log (newest lines) ---'; " \
+    SYSTEM_LOG_TAIL " " IR_EVENT_LOG "; echo; fi; " \
+    "echo '--- local service syslog (newest lines) ---'; " \
+    SYSTEM_SYSLOG_FILTER " | " SYSTEM_LOG_TAIL
+
+#define SYSTEM_BREADCRUMB_SECTION \
+    "if [ -f " BREADCRUMB_LOG " ]; then " \
+    SYSTEM_LOG_TAIL " " BREADCRUMB_LOG "; fi"
+
 int cloud_value_enabled(const char *raw);
 int cloud_value_known(const char *raw);
 int load_cloud_blocker(void);

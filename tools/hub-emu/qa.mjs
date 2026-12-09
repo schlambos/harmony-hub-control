@@ -6,6 +6,7 @@
 // Run after ./run.sh:  node tools/hub-emu/qa.mjs
 
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 
 const API = process.env.API ?? "http://127.0.0.1:8788";
@@ -419,7 +420,7 @@ check("reset returned engine to PowerOff (-1)", replyReset?.data?.result === "-1
 console.log("\n== compact read-only System status ==");
 const systemStatus = await req(API, "/api/system-status");
 const expectedSystemKeys = [
-  "authMode", "firmware", "logs", "memTotal", "memory",
+  "authMode", "firmware", "lastBoot", "logs", "memTotal", "memory",
   "mounts", "ok", "processes", "uname", "uptime",
 ];
 check(
@@ -446,6 +447,7 @@ check(
     systemStatus.json?.logs?.includes("--- recovery log (newest lines) ---") &&
     systemStatus.json?.logs?.includes("hub-emu fake recovery") &&
     systemStatus.json?.logs?.includes("--- local service syslog (newest lines) ---") &&
+    systemStatus.json?.lastBoot?.includes("boot melodious=2.5.0 kernel=2.6.31-g89d565c") &&
     systemStatus.json?.authMode === "open on local network",
   systemStatus.text.slice(0, 300),
 );
@@ -1173,6 +1175,48 @@ check(
     "POST /api/home-control/remove reaches the writer and passes its reply on",
     removed.status === 200 && removed.json?.ok === true && removed.json?.deviceId === "hue-1",
     removed.text.slice(0, 200),
+  );
+}
+
+console.log("\n== the flash breadcrumb is never written on an IR send or a poll ==");
+// A simulated hour of the two high-rate paths the log-noise review measured
+// (20 IR sends a minute, a state poll every 3 s), sampled once per five-minute
+// breadcrumb flush interval. The real codex_webui runs here under qemu, so
+// this is the hub's own binary, not a mock.
+const breadcrumbStat = () => {
+  try {
+    return execFileSync("docker", [
+      "exec", "hub-emu",
+      "sh", "-c", "ls -l --time-style=+%s /data/codex/last-boot.log 2>/dev/null || echo missing",
+    ], { encoding: "utf8" }).trim();
+  } catch {
+    return null;
+  }
+};
+const before = breadcrumbStat();
+if (before === null) {
+  console.log("  skip  breadcrumb write count (docker exec unavailable)");
+} else {
+  const devices2 = config.json.deviceList.DevicesWithFeatures;
+  const irDev = devices2.find((d) => Number(d.Device?.Transport ?? 1) !== 32) ?? irDevice;
+  const cmd = irDev?.Commands?.[0]?.Name ?? "PowerToggle";
+  let sends = 0;
+  let polls = 0;
+  for (let interval = 0; interval < 12; interval++) {
+    for (let i = 0; i < 10; i++) {
+      const r = await req(API, "/api/ir-send", form({ deviceId: String(irDev.Device["Id-"]), command: cmd }));
+      if (r.status === 200) sends++;
+    }
+    for (let i = 0; i < 10; i++) {
+      const r = await req(API, "/api/activity-state");
+      if (r.status === 200) polls++;
+    }
+  }
+  const after = breadcrumbStat();
+  check(
+    `a simulated hour of use (${sends} IR sends, ${polls} state polls) left /data/codex/last-boot.log untouched`,
+    after === before,
+    `before=${before} after=${after}`,
   );
 }
 

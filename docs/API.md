@@ -1502,7 +1502,8 @@ GET /api/system-status
   "uname": "Linux ...",
   "mounts": "...",
   "processes": "...",
-  "logs": "--- startup log ---\n...",
+  "logs": "--- startup log (newest lines) ---\n...",
+  "lastBoot": "=== 2026-12-09 08:14:02 boot melodious=2.5.0 kernel=2.6.31-g89d565c ===\n...",
   "authMode": "open on local network"
 }
 ```
@@ -1514,6 +1515,45 @@ buffers. The response contains no configuration files or credentials,
 performs no WAN request, and remains below 64 KiB. When Basic
 authentication is enabled, this route returns `401` without valid
 credentials.
+
+`logs` holds the RAM logs, each cut to its newest lines: the startup log,
+the recovery log, the Bluetooth keyboard log, the IR event log, and the
+filtered local syslog. They live in `/var/volatile` and are gone at the next
+reboot — see [Where Melodious logs](#where-melodious-logs).
+
+`lastBoot` is the flash breadcrumb, `/data/codex/last-boot.log`: one line per
+boot (time, Melodious version, kernel) plus every error-level Melodious line,
+appended in batches and trimmed to the newest 32 KiB. It is what survives a
+reboot, so it is the place to look when a hub restarted and the RAM logs are
+empty.
+
+## Where Melodious logs
+
+Every log Melodious writes lives in RAM (`/var/volatile`), capped, with one
+rotation, so it costs no flash and cannot fill the partition the hub boots
+from. On the 6.18 kernel every `/cache` write lands on `mtd4` (`/data`), which
+is why the old flash logs mattered for space even though they were small.
+
+| Log | Path | Cap |
+| --- | --- | --- |
+| Startup / service log | `/var/volatile/codex-init.log` | 32 KiB + `.1` |
+| Recovery AP | `/var/volatile/codex-recovery.log` | 32 KiB + `.1` |
+| Bluetooth keyboard | `/var/volatile/codex-bthid-keyboard.log` | 32 KiB + `.1` |
+| IR events | `/var/volatile/codex-ir-events.log` | 64 KiB + `.1` |
+| **Breadcrumb (flash)** | `/data/codex/last-boot.log` | 32 KiB |
+
+The breadcrumb is the only one on flash. `codex_breadcrumb.sh` writes it:
+one boot line per boot, then a batched flush every five minutes that appends
+only the error-level Melodious lines the file does not already hold, and
+trims to the newest 32 KiB. Nothing on the IR-send or state-poll path writes
+it, so an idle hub writes nothing at all between boots.
+
+On the first boot after an update, the old flash logs
+(`/cache/codex-init.log`, `/cache/codex-bthid-keyboard.log`,
+`/cache/codex-recovery.log`, `/data/codex/ir-events.log`, and their `.1`
+rotations) have their newest 32 KiB folded into the breadcrumb and are then
+deleted, which gives `mtd4` and `mtd5` the space back. A later boot finds
+nothing to fold and writes no extra line.
 
 ## LED
 

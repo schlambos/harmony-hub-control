@@ -56,7 +56,11 @@ static int b64_value(char c) {
 }
 
 int base64_decode_text(const char *in, char *out, size_t outlen) {
-    int val = 0, valb = -8;
+    /* The accumulator must be unsigned and masked: a signed int left-shifted
+       past its sign bit is undefined behaviour, and six base64 characters
+       (36 bits) get there on any real Authorization header or data: URL. */
+    unsigned int val = 0;
+    int valb = -8;
     size_t w = 0;
     if (!outlen) return -1;
     while (*in && *in != '\r' && *in != '\n') {
@@ -68,7 +72,7 @@ int base64_decode_text(const char *in, char *out, size_t outlen) {
         }
         d = b64_value(*in++);
         if (d < 0) return -1;
-        val = (val << 6) | d;
+        val = ((val << 6) | (unsigned int)d) & 0xffffffu;
         valb += 6;
         if (valb >= 0) {
             if (w + 1 >= outlen) return -1;
