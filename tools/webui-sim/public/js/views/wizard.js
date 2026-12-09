@@ -285,7 +285,7 @@ export function createWizardView(section) {
   function setPress(key, device, command) {
     const prev = draft.buttons[key];
     cleared.delete(key);
-    const oneShot = isOneShotCommand(command.name);
+    const oneShot = isOneShotCommand(command);
     // Auto-default HA toggles to self-long (P11): hold == press prevents
     // double-fire when held >=300ms. Non-toggles keep prior hold unless it
     // was a self-long for a previous one-shot (then clear to standard).
@@ -298,7 +298,8 @@ export function createWizardView(section) {
     }
     draft.buttons[key] = {
       deviceId: device.id,
-      command: { name: command.name, functionId: command.functionId },
+      command: { name: command.name, functionId: command.functionId,
+        ...(command.pluginMode ? { pluginMode: command.pluginMode } : {}) },
       hold,
       // A double-press action has no control here; it rides along untouched.
       doublePress: prev?.doublePress ?? null,
@@ -1008,7 +1009,7 @@ export function createWizardView(section) {
           const hintEl = $("[data-pick-hint]");
           if (hintEl) {
             if (!m?.command?.name) hintEl.textContent = "";
-            else if (isOneShotCommand(m.command.name)) {
+            else if (isOneShotCommand(m.command)) {
               hintEl.textContent = mode === "oneShot"
                 ? "One-shot: fires exactly once even when held (self-long). Recommended for toggles."
                 : "Warning: this toggle double-fires when held ≥300ms unless One-shot is on.";

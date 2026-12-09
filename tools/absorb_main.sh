@@ -148,7 +148,7 @@ fi
 
 # Identify binaries whose source inputs or binaries changed on the branch
 # (MERGE_BASE..HEAD) and on main (MERGE_BASE..MAIN_REF).
-ZIG_BINS="codex_webui codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free codex_androidtv codex_webos"
+ZIG_BINS="codex_webui codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free codex_androidtv codex_webos plugin-service"
 
 SRC_BINS=""
 BIN_TOUCHED=""
@@ -171,6 +171,10 @@ scan_inputs() {
   _diff_range="$1"
   for _p in $(git diff --name-only "$_diff_range"); do
     case "$_p" in
+      payload/source/webui/semjson.[ch]|payload/source/webui/config_paths.h|payload/source/plugins/wire.[ch]|payload/source/plugins/store.[ch]|payload/source/plugins/package.h)
+        add_src_bin codex_webui
+        add_src_bin plugin-service
+        ;;
       tools/webui-sim/public/*|tools/package_harmony_shell.sh|payload/web/*|tools/embed_activity_ui.sh|payload/source/codex_webui.c|payload/source/webui/*|payload/source/remote_skin_jpg.h)
         add_src_bin codex_webui
         ;;
@@ -187,6 +191,7 @@ scan_inputs() {
       payload/source/codex_flash_free.c) add_src_bin codex_flash_free ;;
       payload/source/codex_androidtv.c) add_src_bin codex_androidtv ;;
       payload/source/codex_webos.c) add_src_bin codex_webos ;;
+      payload/source/plugins/*) add_src_bin plugin-service ;;
       build/discard-mips-pdr.ld)
         for _zb in $ZIG_BINS; do add_src_bin "$_zb"; done
         ;;

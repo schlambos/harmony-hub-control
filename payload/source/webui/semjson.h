@@ -3,8 +3,12 @@
 
 #include "config_paths.h"
 
+#ifndef SEMANTIC_JSON_MAX_NODES
 #define SEMANTIC_JSON_MAX_NODES 131072
+#endif
+#ifndef SEMANTIC_JSON_MAX_DEPTH
 #define SEMANTIC_JSON_MAX_DEPTH 128
+#endif
 
 enum semantic_json_type {
     SEMANTIC_JSON_NULL,

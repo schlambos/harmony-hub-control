@@ -688,7 +688,7 @@ export function createTouchScreenView(section) {
           const matches = searchDeviceCommands(devices, deviceId, q);
           const rows = matches.map(({ device, command, index, label: rowLabel }) => {
             const on = pick?.deviceId === device.id && pick?.command === command.name;
-            const shot = isOneShotCommand(command.name) ? " · 1-shot" : "";
+            const shot = isOneShotCommand(command) ? " · 1-shot" : "";
             return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-pick-chip="${escapeHtml(device.id)}" data-pick-command="${index}"><span>${escapeHtml(rowLabel)}${shot}</span>${on ? check : ""}</button>`;
           });
           $("[data-pick-list]").innerHTML = !devices.length
@@ -800,7 +800,7 @@ export function createTouchScreenView(section) {
             if (!command) return;
             deviceId = device.id;
             pick = { deviceId: device.id, command: command.name, functionId: command.functionId ?? 0 };
-            pressMode = recommendedPressMode(command.name);
+            pressMode = recommendedPressMode(command);
             if (pressMode === "oneShot") longPick = { kind: "command", deviceId: device.id, command: command.name, functionId: command.functionId ?? 0 };
             else if (pressMode === "standard") longPick = null;
             if (!labelTouched) {
@@ -1083,7 +1083,7 @@ export function createTouchScreenView(section) {
             if (c) {
               deviceId = dev.id;
               pick = { kind: "command", deviceId: dev.id, command: c.name, functionId: c.functionId ?? 0 };
-              pressMode = recommendedPressMode(c.name);
+              pressMode = recommendedPressMode(c);
               longPick = pressMode === "oneShot" ? { ...pick } : null;
               draw();
             }

@@ -1,0 +1,22 @@
+{
+  "id": "example.dimmer",
+  "name": "LAN Dimmer",
+  "publisher": "Melodious examples",
+  "version": "1.0.0",
+  "target": "mips-linux-musleabi",
+  "protocol": {"major": 1, "minMinor": 0, "maxMinor": 0},
+  "capabilities": ["lan"],
+  "types": [{
+    "id": "dimmer",
+    "label": "LAN dimmer",
+    "commands": [
+      {"id": "toggle", "label": "Toggle light", "mode": "once"},
+      {"id": "raise", "label": "Dim Up", "mode": "repeatStep"},
+      {"id": "lower", "label": "Dim Down", "mode": "repeatStep"}
+    ],
+    "inputs": [],
+    "power": {"mode": "toggle", "toggle": "toggle"},
+    "state": [{"id": "level", "label": "Level", "kind": "number", "min": 0, "max": 100}],
+    "settings": [{"id": "address", "label": "IPv4 address", "kind": "ip", "required": true}]
+  }]
+}

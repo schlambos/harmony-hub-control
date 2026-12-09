@@ -8,6 +8,21 @@ case "$HUB_ID" in
 esac
 
 echo "$(date) codex init start" >> "$LOG"
+
+# Command ingress is independent of the network and the Harmony engine.
+# Bind failure is also the singleton guard if init is called again.
+if [ -x /data/codex/bin/plugin-service ]; then
+  (
+    while [ ! -f /etc/melodious-off ]; do
+      /data/codex/bin/plugin-service
+      case $? in
+        1|3) break ;; # listener already owned, or below the RAM floor
+      esac
+      sleep 1
+    done
+  ) </dev/null >/dev/null 2>&1 &
+fi
+
 if [ -z "$HUB_ID" ]; then
   echo "$(date) missing numeric /data/codex/hub_id; skipping HBus startup actions" >> "$LOG"
 fi
