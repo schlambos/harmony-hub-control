@@ -16,6 +16,7 @@
 # This service mounts that store read-only, loads modules with k6-insmod in load.list
 # order, copies the approved firmware to /lib/firmware first, and unmounts. The hub
 # boots and networks with the set missing, late, removed or corrupt.
+[ -f /etc/melodious-off ] && exit 0
 PATH=/data/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 LOG=${USBPORT_LOG:-/cache/codex-init.log}
 CONF=${USBPORT_CONF:-/data/codex/usb_port.conf}
