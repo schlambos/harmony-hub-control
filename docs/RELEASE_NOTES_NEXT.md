@@ -2,6 +2,21 @@
 
 Collected here for the next release notes.
 
+- Melodious's own logs moved to RAM. The startup log, the recovery AP log, the Bluetooth keyboard log and
+  the IR event log now live in `/var/volatile`, each capped with one rotation, instead of on the hub's
+  flash — where `/cache/codex-init.log` had no rotation at all (312 KB on one hub) and every write costs
+  the partition the hub boots from. The System page's Logs section reads the new paths, and the RAM logs
+  only cover the current boot.
+- A new flash breadcrumb, `/data/codex/last-boot.log` (32 KB), keeps what a reboot would otherwise take
+  with it: one line per boot (time, Melodious version, kernel) and every error-level Melodious line. It
+  is written once per boot and then in batches every five minutes, never on an IR send or a state poll,
+  and it is shown on the System page under "Before the last reboot".
+- The first boot after this update folds the last 32 KB of the old flash logs into that breadcrumb and
+  deletes them, so `mtd4` and `mtd5` get the space back.
+- Fixed an undefined-behaviour left shift in the web server's base64 decoder, reachable through Basic
+  sign-in and PNG upload. It wrapped benignly on the hub but is undefined C; the fuzzing corpus that
+  found it now replays with UBSan fully on.
+
 - The Logitech catalog briefly adds a device to your Logitech account, with your OK, when it needs that
   device's IR protocol, then removes it.
 - Coming from Harmony-NG: the installer finds the files Harmony-NG leaves behind before it changes

@@ -28,12 +28,10 @@ third_party/dropbear-2025.89/LICENSE -whitespace
 
 # Fuzz corpora are byte-exact inputs (CRLF HTTP, binary PNG/WS frames).
 tools/fuzz/corpus/** binary
-tools/fuzz/crashes-open/** binary
 # The CRLF HTTP inputs are text whose line endings are semantically CRLF:
 # declare eol=crlf so they are stored LF and checked out CRLF everywhere
 # (the bytes the fuzzer reads never change). A bare `binary` above still
 # reports w/crlf in `git ls-files --eol`, which fails the Desktop
 # (Windows) LF checkout gate; that gate exempts eol=crlf files.
 tools/fuzz/corpus/**/*.http text eol=crlf
-tools/fuzz/crashes-open/**/*.http text eol=crlf
 tools/fuzz/corpus/fuzz_paths_and_pairing/ssdp_reply.txt text eol=crlf

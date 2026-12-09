@@ -5152,7 +5152,8 @@ local remoteMapRepair = {
     "MapList.json",
     "AutomationConfig.json"
   },
-  INIT_LOG = "/cache/codex-init.log",
+  INIT_LOG = "/var/volatile/codex-init.log",
+  INIT_LOG_MAX_BYTES = 32768,
   MAX_BOOT_RETRIES = 30,
   RETRY_COOLDOWN_TICKS = 4, -- ~2 s at 500 ms per worker pass
   bootChecked = false,
@@ -5699,7 +5700,17 @@ function remoteMapRepair.backupResources(mapText)
 end
 
 function remoteMapRepair.appendInitLog(message)
-  local f = io.open(remoteMapRepair.INIT_LOG, "a")
+  -- RAM, capped, one rotation: on 6.18 every /cache write lands on mtd4, and
+  -- an uncapped log there eventually fills the partition the hub boots from.
+  local path = remoteMapRepair.INIT_LOG
+  if lfs and lfs.attributes then
+    local size = lfs.attributes(path, "size")
+    if size and size > remoteMapRepair.INIT_LOG_MAX_BYTES then
+      os.remove(path .. ".1")
+      os.rename(path, path .. ".1")
+    end
+  end
+  local f = io.open(path, "a")
   if not f then
     return
   end

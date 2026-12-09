@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""[SHELL] codex_breadcrumb.sh: the one flash file Melodious keeps.
+
+Runs the real payload script against a scratch root with a stub `logread`,
+`uname`, `date` and `wc` on PATH, and checks the three properties the flash
+breadcrumb has to have:
+
+1. **Migration.** On the first boot after an update the old flash logs are
+   folded into the breadcrumb and deleted; a second boot does nothing.
+2. **Batched, rare writes.** An idle hub writes the breadcrumb once per boot
+   and never again; a flush with nothing new does not touch the file at all.
+   A simulated hour of IR sends and state polls adds no write.
+3. **The cap.** The file never exceeds 32 KiB, and the newest lines are the
+   ones that survive.
+
+Fails on main (there is no codex_breadcrumb.sh and the logs are on flash).
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / "payload" / "scripts" / "codex_breadcrumb.sh"
+SH = "/bin/sh"
+
+OLD_FLASH_LOGS = (
+    "cache/codex-init.log",
+    "cache/codex-bthid-keyboard.log",
+    "cache/codex-bthid-keyboard.log.1",
+    "cache/codex-recovery.log",
+    "data/codex/ir-events.log",
+    "data/codex/ir-events.log.1",
+)
+
+
+class BreadcrumbTree:
+    """A scratch root laid out the way the hub is, with the script relocated."""
+
+    def __init__(self, root: Path, *, syslog: str = "", version: str = "2.5.0") -> None:
+        self.root = root
+        for d in ("cache", "data/codex", "var/volatile", "bin"):
+            (root / d).mkdir(parents=True, exist_ok=True)
+        self.bin = root / "bin"
+        self.syslog_file = root / "logread.out"
+        self.syslog_file.write_text(syslog, encoding="utf-8")
+
+        (self.bin / "logread").write_text(f'#!/bin/sh\ncat "{self.syslog_file}"\n', encoding="utf-8")
+        (self.bin / "uname").write_text('#!/bin/sh\necho 2.6.31-g89d565c\n', encoding="utf-8")
+        # A deterministic clock: boot lines and error lines must be reproducible.
+        (self.bin / "date").write_text("#!/bin/sh\necho '2026-12-09 08:14:02'\n", encoding="utf-8")
+        for p in self.bin.iterdir():
+            p.chmod(0o755)
+
+        self.breadcrumb = root / "data/codex/last-boot.log"
+        self.volatile = root / "var/volatile"
+        (self.volatile / "codex-melodious-version").write_text(version + "\n", encoding="utf-8")
+        self.old_flash_logs = " ".join(str(root / rel) for rel in OLD_FLASH_LOGS)
+
+    def env(self, **extra: str) -> dict[str, str]:
+        env = dict(os.environ)
+        env.update(
+            {
+                "PATH": f"{self.bin}:{env['PATH']}",
+                "BREADCRUMB": str(self.breadcrumb),
+                "BREADCRUMB_VOLATILE": str(self.volatile),
+                "BREADCRUMB_VERSION_FILE": str(self.volatile / "codex-melodious-version"),
+                "BREADCRUMB_OLD_FLASH_LOGS": self.old_flash_logs,
+                "BREADCRUMB_PATH": f"{self.bin}:/usr/bin:/bin",
+            }
+        )
+        env.update(extra)
+        return env
+
+    def run(self, verb: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [SH, str(SCRIPT), verb],
+            env=self.env(**extra),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def boot(self) -> subprocess.CompletedProcess[str]:
+        return self.run("boot")
+
+    def text(self) -> str:
+        return self.breadcrumb.read_text(encoding="utf-8") if self.breadcrumb.exists() else ""
+
+    def stamp(self) -> tuple[int, int] | None:
+        """mtime (ns) and size: any write to the flash file changes one of them."""
+        if not self.breadcrumb.exists():
+            return None
+        st = self.breadcrumb.stat()
+        return (st.st_mtime_ns, st.st_size)
+
+    def put_old_log(self, rel: str, body: str) -> None:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+
+    def old_logs_present(self) -> list[str]:
+        return [rel for rel in OLD_FLASH_LOGS if (self.root / rel).exists()]
+
+
+class MigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="breadcrumb-migrate-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.tree = BreadcrumbTree(self.root)
+
+    def test_first_boot_folds_the_old_flash_logs_in_and_deletes_them(self):
+        self.tree.put_old_log("cache/codex-init.log", "old init line 1\nold init line 2\n")
+        self.tree.put_old_log("cache/codex-bthid-keyboard.log", "old bthid line\n")
+        self.tree.put_old_log("cache/codex-bthid-keyboard.log.1", "older bthid line\n")
+        self.tree.put_old_log("cache/codex-recovery.log", "old recovery line\n")
+        self.tree.put_old_log("data/codex/ir-events.log", "old ir line\n")
+        self.tree.put_old_log("data/codex/ir-events.log.1", "older ir line\n")
+
+        done = self.tree.boot()
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+        self.assertEqual(self.tree.old_logs_present(), [], "the old flash logs must be deleted")
+        body = self.tree.text()
+        self.assertIn("migrated 6 flash log(s)", body)
+        self.assertIn("old init line 2", body)
+        self.assertIn("old ir line", body)
+        self.assertIn("boot melodious=2.5.0 kernel=2.6.31-g89d565c", body)
+
+    def test_a_second_boot_does_nothing(self):
+        self.tree.put_old_log("cache/codex-init.log", "old init line\n")
+        self.assertEqual(self.tree.boot().returncode, 0)
+        after_first = self.tree.text()
+
+        self.assertEqual(self.tree.boot().returncode, 0)
+
+        self.assertEqual(self.tree.old_logs_present(), [])
+        self.assertNotIn("migrated", self.tree.text()[len(after_first):])
+        # One boot line and nothing else: the only change is that one append.
+        self.assertEqual(self.tree.text().count("boot melodious="), 2)
+        self.assertEqual(len(self.tree.text()), len(after_first) + len(self.tree.text().splitlines()[-1]) + 1)
+
+    def test_a_hub_that_never_had_flash_logs_just_writes_a_boot_line(self):
+        self.assertEqual(self.tree.boot().returncode, 0)
+        body = self.tree.text()
+        self.assertIn("boot melodious=2.5.0 kernel=2.6.31-g89d565c", body)
+        self.assertNotIn("migrated", body)
+        self.assertEqual(len(body.splitlines()), 1)
+
+
+class BatchedWriteTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="breadcrumb-writes-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.tree = BreadcrumbTree(self.root)
+
+    def test_an_idle_hub_writes_the_breadcrumb_once_per_boot(self):
+        self.assertEqual(self.tree.boot().returncode, 0)
+        after_boot = self.tree.stamp()
+        self.assertIsNotNone(after_boot)
+
+        for _ in range(12):  # an hour of five-minute flushes
+            self.assertEqual(self.tree.run("flush").returncode, 0)
+        self.assertEqual(
+            self.tree.stamp(),
+            after_boot,
+            "a flush with nothing new must not touch flash at all",
+        )
+
+    def test_a_simulated_hour_of_ir_sends_and_polls_writes_nothing(self):
+        """IR sends and state polls are the two high-rate paths on the hub.
+        They write the RAM IR event log; the flash breadcrumb must not move."""
+        self.assertEqual(self.tree.boot().returncode, 0)
+        after_boot = self.tree.stamp()
+
+        ir_log = self.tree.volatile / "codex-ir-events.log"
+        for minute in range(60):
+            # 20 IR sends a minute and a state poll every 3 s, the rates the
+            # log-noise review measured with a browser tab open.
+            for send in range(20):
+                ir_log.write_text(
+                    '{"event":"ir_send","ts":%d,"command":"PowerOn"}\n' % (minute * 60 + send),
+                    encoding="utf-8",
+                )
+            for poll in range(20):
+                (self.tree.volatile / "codex-ha-state.json").write_text(
+                    '{"version":%d}\n' % (minute * 20 + poll), encoding="utf-8"
+                )
+            self.assertEqual(self.tree.run("flush").returncode, 0)
+
+        self.assertEqual(
+            self.tree.stamp(),
+            after_boot,
+            "an hour of IR sends and polls must not write the flash breadcrumb",
+        )
+
+    def test_a_new_error_line_is_appended_once(self):
+        self.assertEqual(self.tree.boot().returncode, 0)
+        (self.tree.volatile / "codex-init.log").write_text(
+            "Wed Dec  9 08:15:00 UTC 2026 codex offline egress guard exited; restarting\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.tree.run("flush").returncode, 0)
+        self.assertIn("offline egress guard exited", self.tree.text())
+
+        after_append = self.tree.stamp()
+        # The syslog ring and the RAM log still hold the same line: a second
+        # flush must not append it again.
+        self.assertEqual(self.tree.run("flush").returncode, 0)
+        self.assertEqual(self.tree.stamp(), after_append)
+        self.assertEqual(self.tree.text().count("offline egress guard exited"), 1)
+
+    def test_only_melodious_error_lines_from_syslog_are_taken(self):
+        tree = BreadcrumbTree(
+            self.root / "syslog",
+            syslog=(
+                "Jan  1 18:53:22.836 w.system: error CRASHLOG engine_handler_failed\n"
+                "Jan  1 18:53:23.100 hal/hot_send_data: notice paired remote\n"
+                "Jan  1 18:53:24.000 codexactivity: error repair failed\n"
+                "Jan  1 18:53:25.000 kernel: eth0 link down\n"
+            ),
+        )
+        self.assertEqual(tree.boot().returncode, 0)
+        body = tree.text()
+        self.assertIn("codexactivity: error repair failed", body)
+        self.assertNotIn("engine_handler_failed", body, "not a Melodious line")
+        self.assertNotIn("hot_send_data", body, "not an error line")
+
+
+class CapTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="breadcrumb-cap-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.tree = BreadcrumbTree(self.root)
+
+    def test_the_file_never_exceeds_32_kib_and_keeps_the_newest_lines(self):
+        self.assertEqual(self.tree.boot().returncode, 0)
+        init_log = self.tree.volatile / "codex-init.log"
+        for batch in range(20):
+            lines = [
+                "Wed Dec  9 08:%02d:00 UTC 2026 codex failure %d-%d" % (batch, batch, i)
+                for i in range(200)
+            ]
+            init_log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            self.assertEqual(self.tree.run("flush").returncode, 0)
+            self.assertLessEqual(
+                self.tree.breadcrumb.stat().st_size,
+                32768,
+                f"the breadcrumb grew past its cap after batch {batch}",
+            )
+
+        body = self.tree.text()
+        self.assertIn("failure 19-199", body, "the newest error line must survive the trim")
+        self.assertNotIn("failure 0-0\n", body, "the oldest error line must be trimmed away")
+
+    def test_the_cap_is_trimmed_line_wise(self):
+        self.assertEqual(self.tree.boot().returncode, 0)
+        init_log = self.tree.volatile / "codex-init.log"
+        init_log.write_text("\n".join("x" * 200 + " failure %d" % i for i in range(400)) + "\n", encoding="utf-8")
+        self.assertEqual(self.tree.run("flush").returncode, 0)
+        for line in self.tree.text().splitlines():
+            self.assertTrue(line.endswith(tuple("0123456789")) or line.startswith("==="), line[:80])
+
+
+if __name__ == "__main__":
+    unittest.main()

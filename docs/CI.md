@@ -87,6 +87,21 @@ running in it, so it shows nothing about IR, RF, Bluetooth or the LED.
 `lua-sandbox-globals` is the part of the same guard that does run in CI: it
 fails when `netservicestarter.lua` uses a global the engine's task sandbox
 does not provide (issue #362).
+Three suites guard where Melodious logs and how `base64_decode_text` behaves:
+
+- `log-paths` (`tools/ci/test_log_paths.py`): every Melodious log path is under
+  `/var/volatile` with a cap and one rotation, the breadcrumb is the only file
+  on flash and is capped at 32 KiB, and every reader (the Logs panel, the
+  legacy panel, hw-regression, the emulator) uses the new paths.
+- `breadcrumb` (`tools/ci/test_breadcrumb.py`): runs the real
+  `payload/scripts/codex_breadcrumb.sh` against a scratch root and checks the
+  first-boot migration (old flash logs folded in and deleted, a second boot
+  does nothing), that an idle hub writes the file once per boot and never
+  again, that a simulated hour of IR sends and state polls adds no write, and
+  that the file never exceeds 32 KiB with the newest lines kept.
+- `base64-ubsan` (`tools/webui-security-test/test_base64.c`): the decoder is
+  built with ASan and UBSan fully on and `-fno-sanitize-recover=all`, so the
+  signed left-shift this suite exists to catch fails the run.
 
 The list also holds `hwreg-offline`, the hardware regression suite's offline
 unit tests (`tools/hw-regression/`); they need no hub. The live suite itself
