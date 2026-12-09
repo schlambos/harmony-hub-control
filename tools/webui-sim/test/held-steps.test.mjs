@@ -1,7 +1,8 @@
 /*
  * #248 part 2: held activity start/end steps on the web. Duration in ms on
- * a CommandActivityAction, null when off; sequences have no web step editor
- * (Android only), so a stored sequence Duration must ride through untouched.
+ * a CommandActivityAction, null when off. The sequence reader the pickers use
+ * must never drop a stored sequence Duration (the sequence step editor has
+ * its own tests in sequence-editor.test.mjs).
  */
 
 import { describe, it } from "node:test";

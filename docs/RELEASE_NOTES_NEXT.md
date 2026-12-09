@@ -34,3 +34,7 @@ Collected here for the next release notes.
   restores one: it says whether the backup is from this hub or another one and what will be skipped,
   offers "Also bring the Logitech account files" (off by default) for another hub's backup, and then
   shows what the hub restored and skipped and whether to restart it.
+- Web and desktop: sequences can be created, edited and deleted in the On-screen buttons editor's new
+  Sequences tab, as in the Android app: add, remove and reorder steps, set waits, and hold a command
+  (Hold for, 0.5 to 5 s, IR and Bluetooth devices). An edit reaches the copy of the sequence each
+  remote's keys run.
