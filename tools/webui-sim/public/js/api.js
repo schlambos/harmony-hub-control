@@ -153,6 +153,18 @@ export async function saveDeviceKeys({ deviceId, changes, reset = false }) {
   return result;
 }
 
+// Row edits for one device's screen (#310): the name, icon, place and hidden
+// state of the rows the editor shows. The hub rebuilds the screen from the
+// device's commands and applies them, so they survive the next rebuild.
+export async function saveDeviceScreenRows({ deviceId, rows }) {
+  const result = await request("/api/device-screen", {
+    method: "POST",
+    body: { deviceId: String(deviceId), rows },
+  });
+  if (result.rowsEdited !== true) throw new Error("Update the hub to edit remote screen rows.");
+  return result;
+}
+
 // Whether the hub may take a resource restore yet: { ready, reason, message }.
 // codex_webui answers from the codexactivity worker's readiness report
 // (render_config_ready_json); POST /import refuses with 503 until ready.

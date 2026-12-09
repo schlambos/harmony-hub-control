@@ -699,6 +699,51 @@ the key is edited again, or the choices are reset. To drop all choices and
 rebuild with the default assignments, send `{"deviceId":"40000001","resetKeys":true}`.
 Editing, resetting and removing the screen are separate operations.
 
+### Rows: name, icon, place and hidden (#310)
+
+`rows` edits the on-screen rows of a screen made on the hub: what each row is
+called, which icon the remote draws for it, where it sits, and whether it is
+on the screen at all. The hub rebuilds the screen from the device's commands
+and applies the edits, so they survive the next rebuild and every Home
+Assistant push. A managed device's rows can be edited; only its hard keys
+cannot.
+
+```json
+{"deviceId": "40000001", "rows": [
+  {"commandName": "PowerOn", "text": "Lights on", "functionId": 195, "index": 0},
+  {"commandName": "PowerOff", "hidden": true}
+]}
+```
+
+Each entry names a command that has a row on this device's screen
+(`commandName`, matched without regard to case) and changes at least one of:
+
+| Field | Meaning |
+| --- | --- |
+| `text` | The row's name on the remote: 1 to 64 printable characters, no escape sequences |
+| `functionId` | The icon the remote draws, an integer from 0 to 300. 0 draws none |
+| `hidden` | `true` keeps the row off the screen, `false` shows it again |
+| `index` | The row's place among the rows on the screen, an integer from 0 to 255 and below the number of rows |
+
+The list is sent on as it came in. Only these fields are accepted; an unknown
+field, a missing `commandName`, an entry that changes nothing, a command with
+no row on the screen, two entries for one command, two rows on one index or
+an index past the last row are all refused with `400` (the parser) or `422`
+(the writer), and nothing is saved. `rows` may be combined with `hardKeys`
+(both are edits); it cannot be combined with `resetKeys` or `remove`, and a
+device with no screen yet must have one made first.
+
+The hub answers with `rowsEdited: true` as well as the usual fields; an older
+hub answers without it, and the apps then say the hub needs updating.
+
+What a rebuild keeps, for each row whose command still exists: its name, its
+icon when above 0 (on the long-press action too) and its place. New commands
+go at the end with default rows, and rows whose command is gone are dropped.
+A row that is hidden is recorded on the map in
+`MelodiousDeviceHiddenRows`, keyed by the lower case command name, so it
+stays off the screen across a rebuild; showing it again gives it a default
+row back in its own place. A screen nobody edited is built exactly as before.
+
 Only MapList is saved, with a new etag, then the engine reloads it and
 the hub publishes a new revision, so the Touch pulls the screen by
 itself. An unchanged screen saves nothing. Home Assistant devices get
@@ -706,7 +751,8 @@ their screens from `/api/ha-devices` instead.
 
 The writer's reply is the body: `200` with `ok`, `changed`, `dryRun`,
 `removed`, `deviceId`, `hardKeys` (the keys used) and `onScreen` (how
-many on-screen buttons); key edits and resets also return `keysEdited: true`.
+many on-screen buttons); key edits and resets also return `keysEdited: true`,
+and row edits `rowsEdited: true`.
 A missing or non-numeric `deviceId` gives
 `400`; a writer refusal gives `422` with `error`; a writer that cannot be
 reached gives `503`.
@@ -1456,7 +1502,8 @@ GET /api/system-status
   "uname": "Linux ...",
   "mounts": "...",
   "processes": "...",
-  "logs": "--- startup log ---\n...",
+  "logs": "--- startup log (newest lines) ---\n...",
+  "lastBoot": "=== 2026-12-09 08:14:02 boot melodious=2.5.0 kernel=2.6.31-g89d565c ===\n...",
   "authMode": "open on local network"
 }
 ```
@@ -1468,6 +1515,45 @@ buffers. The response contains no configuration files or credentials,
 performs no WAN request, and remains below 64 KiB. When Basic
 authentication is enabled, this route returns `401` without valid
 credentials.
+
+`logs` holds the RAM logs, each cut to its newest lines: the startup log,
+the recovery log, the Bluetooth keyboard log, the IR event log, and the
+filtered local syslog. They live in `/var/volatile` and are gone at the next
+reboot — see [Where Melodious logs](#where-melodious-logs).
+
+`lastBoot` is the flash breadcrumb, `/data/codex/last-boot.log`: one line per
+boot (time, Melodious version, kernel) plus every error-level Melodious line,
+appended in batches and trimmed to the newest 32 KiB. It is what survives a
+reboot, so it is the place to look when a hub restarted and the RAM logs are
+empty.
+
+## Where Melodious logs
+
+Every log Melodious writes lives in RAM (`/var/volatile`), capped, with one
+rotation, so it costs no flash and cannot fill the partition the hub boots
+from. On the 6.18 kernel every `/cache` write lands on `mtd4` (`/data`), which
+is why the old flash logs mattered for space even though they were small.
+
+| Log | Path | Cap |
+| --- | --- | --- |
+| Startup / service log | `/var/volatile/codex-init.log` | 32 KiB + `.1` |
+| Recovery AP | `/var/volatile/codex-recovery.log` | 32 KiB + `.1` |
+| Bluetooth keyboard | `/var/volatile/codex-bthid-keyboard.log` | 32 KiB + `.1` |
+| IR events | `/var/volatile/codex-ir-events.log` | 64 KiB + `.1` |
+| **Breadcrumb (flash)** | `/data/codex/last-boot.log` | 32 KiB |
+
+The breadcrumb is the only one on flash. `codex_breadcrumb.sh` writes it:
+one boot line per boot, then a batched flush every five minutes that appends
+only the error-level Melodious lines the file does not already hold, and
+trims to the newest 32 KiB. Nothing on the IR-send or state-poll path writes
+it, so an idle hub writes nothing at all between boots.
+
+On the first boot after an update, the old flash logs
+(`/cache/codex-init.log`, `/cache/codex-bthid-keyboard.log`,
+`/cache/codex-recovery.log`, `/data/codex/ir-events.log`, and their `.1`
+rotations) have their newest 32 KiB folded into the breadcrumb and are then
+deleted, which gives `mtd4` and `mtd5` the space back. A later boot finds
+nothing to fold and writes no extra line.
 
 ## LED
 

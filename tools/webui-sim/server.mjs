@@ -4032,6 +4032,7 @@ async function handleApi(req, res, pathname, url) {
         mounts: "",
         processes: "",
         logs: "SIMULATED HUB — no logs",
+        lastBoot: "SIMULATED HUB — no breadcrumb",
         authMode: "open on local network"
       });
       return;

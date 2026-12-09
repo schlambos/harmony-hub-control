@@ -217,7 +217,7 @@ multi-remote copy stays on the hub for when it goes off.
 
 ## Checking it
 
-- `/cache/codex-init.log`: `codex two-screen hal bound over /usr/bin/hal
+- `/var/volatile/codex-init.log`: `codex two-screen hal bound over /usr/bin/hal
   (setting 1, gates 100)`, or why it was skipped.
 - `hal`'s log: `hal_remotes: gates two-screen=1 multi-remote=0 serial=0`, and
   `hal_remotes: slot 3 uses HOT context 1` when a second remote first speaks.

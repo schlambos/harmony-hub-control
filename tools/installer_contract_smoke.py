@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import fnmatch
 import json
 import importlib.util
 import io
@@ -546,7 +547,7 @@ class FakeHub:
     def do_md5sum(self, paths: list[str]) -> tuple[int, str, str]:
         lines = []
         for path in paths:
-            if path in self.md5sum_drop_paths:
+            if any(fnmatch.fnmatch(path, pattern) for pattern in self.md5sum_drop_paths):
                 continue
             entry = self.fs.get(path)
             if entry is None:
@@ -968,17 +969,9 @@ class PythonInstallerPreflight(unittest.TestCase):
     def test_dropped_sensitive_checksum_is_fatal(self):
         """[PYTHON BEHAVIORAL] a missing sensitive md5sum line is fatal,
         even though sensitive hashes are redacted from reports."""
-        binary_count = len(INST.bin_manifest_names())
-        # The fixed candidates after the binaries: dropbear, dropbearkey,
-        # init.sh, the egress guard, recovery_ap.sh, androidtv_service.sh,
-        # webos_service.sh, androidtv-input-presets.json, usb_eth_service.sh,
-        # r8152.ko, usbnet.ko, asix.ko, cdc_ether.ko, cdc_ncm.ko, ax88179_178a.ko,
-        # modules README.md, rcS.local, netservicestarter.lua, the two plugins,
-        # ... then config.json.
-        sensitive_index = binary_count + 24
-        self.hub.md5sum_drop_paths.add(
-            f"{self.hub.stage}/{sensitive_index:02d}-config.json"
-        )
+        # The staged name is "<index>-<basename>", and the index moves whenever
+        # a candidate is added, so match on the name instead of counting.
+        self.hub.md5sum_drop_paths.add(f"{self.hub.stage}/*-config.json")
         argv = self.harness.base_argv(
             "--preflight-only",
             "--clean-install",
@@ -3114,7 +3107,7 @@ class RcsLocalHalBoot(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="rcs-hal-"))
         self.addCleanup(shutil.rmtree, self.root, True)
-        for d in ("data/codex/bin", "run", "usr/bin", "cache", "proc"):
+        for d in ("data/codex/bin", "run", "usr/bin", "cache", "proc", "var/volatile"):
             (self.root / d).mkdir(parents=True)
         (self.root / "proc/mounts").write_text("rootfs / rootfs rw 0 0\n")
         (self.root / "usr/bin/hal").write_text("stock")
@@ -3123,6 +3116,7 @@ class RcsLocalHalBoot(unittest.TestCase):
         block = rcs[rcs.index("# Two remotes with a screen") : rcs.index("# USB Ethernet over")]
         self.assertIn("# Multiple remotes of one model", block)
         for path, to in (("/data/codex", "data/codex"), ("/var/run", "run"), ("/usr/bin/hal", "usr/bin/hal"),
+                         ("/var/volatile", "var/volatile"),
                          ("/cache", "cache"), ("/proc/mounts", "proc/mounts")):
             block = block.replace(path, str(self.root / to))
         self.assertNotIn(" /data", block)
@@ -3160,7 +3154,7 @@ sleep() {{ :; }}
     def test_nothing_configured_is_the_stock_hal(self):
         self.assertEqual(self.boot(), "")
         self.assertIsNone(self.get("run/codex_hal_gates"))
-        self.assertIsNone(self.get("cache/codex-init.log"))
+        self.assertIsNone(self.get("var/volatile/codex-init.log"))
 
     def test_each_setting(self):
         for setting, gates, after in (("1", "100", "1"), ("serial", "101", "serial"), ("once", "100", "0"), ("serial-once", "101", "0")):
@@ -3171,7 +3165,7 @@ sleep() {{ :; }}
                 self.assertEqual(self.get("run/codex_hal_gates"), gates + "\n")
                 self.assertEqual(self.get("data/codex/two_screen.conf").strip(), after)
                 self.assertEqual(self.get("data/codex/hal_remotes.tries").strip(), "0")  # it stayed up
-                self.assertIn(f"bound over {self.root}/usr/bin/hal (setting {setting}, gates {gates})", self.get("cache/codex-init.log"))
+                self.assertIn(f"bound over {self.root}/usr/bin/hal (setting {setting}, gates {gates})", self.get("var/volatile/codex-init.log"))
 
     def test_once_then_any_boot_is_stock_and_the_copy_goes(self):
         self.put("bin/hal_remotes", "copy")
@@ -3190,7 +3184,7 @@ sleep() {{ :; }}
         self.assertEqual(self.boot(), "hal_remotes")
         self.assertEqual(self.get("run/codex_hal_gates"), "110\n")
         self.assertIsNotNone(self.get("data/codex/bin/hal_multiremote"))  # kept for when two-screen goes off
-        self.assertNotIn("multi-remote hal", self.get("cache/codex-init.log"))
+        self.assertNotIn("multi-remote hal", self.get("var/volatile/codex-init.log"))
         # two-screen off: the multi-remote copy takes over, with no gates file
         self.put("two_screen.conf", "0\n")
         self.assertEqual(self.boot(), "hal_multiremote")
@@ -3213,7 +3207,7 @@ sleep() {{ :; }}
                 self.put("two_screen.conf", "1\n")
                 self.assertEqual(self.boot(**env), "")
                 self.assertIsNone(self.get("run/codex_hal_gates"))
-                self.assertIn("skipped (unexpected hal build)", self.get("cache/codex-init.log"))
+                self.assertIn("skipped (unexpected hal build)", self.get("var/volatile/codex-init.log"))
 
     def test_garbage_setting_is_off(self):
         self.put("bin/hal_remotes", "copy")
@@ -3232,7 +3226,7 @@ sleep() {{ :; }}
             self.assertEqual(self.get("data/codex/hal_remotes.tries").strip(), str(n))
         self.assertEqual(self.boot(HAL_DIED="1"), "")  # left alone now
         self.assertEqual(self.boot(), "")
-        self.assertIn("didn't stay up", self.get("cache/codex-init.log"))
+        self.assertIn("didn't stay up", self.get("var/volatile/codex-init.log"))
         self.assertEqual(self.get("data/codex/two_screen.conf"), "1\n")
         self.put("hal_remotes.tries", "0\n")  # what saving the setting again does
         self.assertEqual(self.boot(), "hal_remotes")
@@ -3246,7 +3240,7 @@ sleep() {{ :; }}
         self.put("two_screen.conf", "1\n")
         self.assertEqual(self.boot(MOUNT_FAILS="1"), "")
         self.assertIsNone(self.get("run/codex_hal_gates"))
-        self.assertIn("not bound", self.get("cache/codex-init.log"))
+        self.assertIn("not bound", self.get("var/volatile/codex-init.log"))
 
 
 @unittest.skipUnless(os.path.exists("/bin/dash"), "no /bin/dash")
@@ -3424,7 +3418,7 @@ class SingleStateBootAndDefenseInDepth(unittest.TestCase):
         wait_line = (
             "wait"
             if wait_bg
-            else f'i=0; while [ "$i" -lt 50 ] && ! grep "codex init done" "{root}/cache/codex-init.log" >/dev/null 2>&1; do /bin/sleep 0.05; i=$((i + 1)); done; /bin/sleep 0.1'
+            else f'i=0; while [ "$i" -lt 50 ] && ! grep "codex init done" "{root}/var/volatile/codex-init.log" >/dev/null 2>&1; do /bin/sleep 0.05; i=$((i + 1)); done; /bin/sleep 0.1'
         )
         wrapper = f"""
 exec >"{out_log}" 2>&1
@@ -3490,7 +3484,7 @@ run_rcs
         self.assertEqual((root / "data/codex/usb_eth.conf").read_text(), "ENABLED=1\n")
         self.assertTrue((root / "data/codex/bin/hal_remotes").exists())
         self.assertTrue((root / "data/codex/bin/hal_multiremote").exists())
-        self.assertIn("melodious off", (root / "cache/codex-init.log").read_text())
+        self.assertIn("melodious off", (root / "var/volatile/codex-init.log").read_text())
 
         # Direct init.sh invocation also exits 0 immediately while marker exists.
         direct = subprocess.run(["/bin/sh", str(root / "data/codex/init.sh")], capture_output=True, text=True, timeout=10)
@@ -3514,7 +3508,7 @@ run_rcs
         inv_on = (root / "codex_invocations.log").read_text()
         self.assertIn("usb_eth_service.sh start", inv_on)
         self.assertIn("init.sh ", inv_on)
-        self.assertIn("bin/codex_webui 8080", inv_on, done_on.stdout + "\nLOG:\n" + (root / "cache/codex-init.log").read_text())
+        self.assertIn("bin/codex_webui 8080", inv_on, done_on.stdout + "\nLOG:\n" + (root / "var/volatile/codex-init.log").read_text())
 
     def test_defense_in_depth_scripts_and_lua_plugins_honor_melodious_off(self):
         root = Path(tempfile.mkdtemp(prefix="did-off-"))
@@ -4401,7 +4395,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.tree._refresh_hal_helpers()
         INST.HAL_REMOTES_MD5 = hashlib.md5(self.tree.read("/data/codex/bin/hal_remotes")).hexdigest()
         code_on, out_on, err_on = self.run_cli("--turn-on", "--no-prompt", "--i-understand-experimental")
-        self.assertEqual(code_on, 0, out_on + "\nERR:\n" + err_on + "\nLOG:\n" + self.tree.read("/cache/codex-init.log").decode())
+        self.assertEqual(code_on, 0, out_on + "\nERR:\n" + err_on + "\nLOG:\n" + self.tree.read("/var/volatile/codex-init.log").decode())
         self.assertFalse(self.tree.exists(INST.MELODIOUS_OFF_MARKER))
         self.assertFalse(self.tree.exists(INST.LEGACY_MELODIOUS_OFF_MARKER))
         self.assertIn((FAKE_HUB_HOST, 22, "SSH"), self.ports_waited)

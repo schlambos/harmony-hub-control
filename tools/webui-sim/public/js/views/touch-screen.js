@@ -43,6 +43,7 @@ import {
   saveOutcome,
   saveTouchWithRebase,
   setCommand,
+  setIcon,
   setLabel,
   setLongCommand,
   setPressMode,
@@ -73,6 +74,13 @@ import {
   isHaDevice,
   sortPickerDevices,
 } from "./remote-model.js";
+import {
+  cleanFunctionId,
+  openScreenIconPicker,
+  screenIcon,
+  screenIconTile,
+  wireScreenIconTiles,
+} from "./screen-icons.js";
 
 /* A save publishes a new revision, and the Touch syncs by itself when it
    sees it. Its own Sync menu asks the cloud and fails offline. */
@@ -540,6 +548,12 @@ export function createTouchScreenView(section) {
     };
   }
 
+  /* The icons the remote draws for a button (#310): a preview grid in its
+     own sheet over the button sheet. */
+  function openIconPicker({ current, onPick }) {
+    return openScreenIconPicker({ current, onPick });
+  }
+
   function openSoftButtonSheet(key) {
     sheet?.close();
     const row = key ? softDraft.rows.find((r) => r.key === key) : null;
@@ -549,6 +563,8 @@ export function createTouchScreenView(section) {
     let pick = row?.action.kind === "command"
       ? { deviceId: row.action.deviceId, command: row.action.command, functionId: row.action.functionId }
       : null;
+    // The icon the button shows; picking a command again resets it to that command's own.
+    let iconId = pick ? cleanFunctionId(pick.functionId) : 0;
     let pressMode = row?.pressMode ?? (pick ? recommendedPressMode(pick.command) : "standard");
     let longPick = row?.longPress ? { ...row.longPress } : null;
     const longActivities = hub.activities();
@@ -582,6 +598,12 @@ export function createTouchScreenView(section) {
               <div class="wiz-field">
                 <label for="touchLabel">Label on the remote</label>
                 <input id="touchLabel" maxlength="${LABEL_MAX}" autocomplete="off" value="${escapeHtml(label)}">
+              </div>
+              <div class="wiz-field">
+                <span class="wiz-label" id="touchIconLabel">Icon on the remote</span>
+                <button type="button" class="btn btn-outlined touch-icon" data-pick-icon aria-labelledby="touchIconLabel"${pick ? "" : " disabled"}>
+                  <span data-pick-icon-tile></span><span data-pick-icon-name></span>
+                </button>
               </div>
               <p class="pick-now" data-pick-now></p>
               <div class="m-chips" role="group" aria-label="Press behaviour" data-pick-mode></div>
@@ -618,6 +640,14 @@ export function createTouchScreenView(section) {
             const tag = member ? "" : isHaDevice(d) ? " · HA" : " · extra";
             return `<button type="button" class="chip" data-pick-device="${escapeHtml(d.id)}" aria-pressed="${d.id === deviceId}">${escapeHtml(d.name)}${tag}</button>`;
           }).join("");
+          // The icon button: what the remote draws for this button now.
+          const iconButton = $("[data-pick-icon]");
+          iconButton.disabled = !pick;
+          const tile = $("[data-pick-icon-tile]");
+          tile.innerHTML = screenIconTile(iconId);
+          wireScreenIconTiles(tile);
+          const chosen = screenIcon(iconId);
+          $("[data-pick-icon-name]").textContent = chosen ? `${chosen.name} (${chosen.id})` : "No icon";
           // Separate Hold needs a distinct hold command before the button can be saved.
           $('[data-sheet="done"]').disabled = !label.trim() || !(pick || row) || (pressMode === "custom" && !longPick);
           drawLong();
@@ -702,7 +732,7 @@ export function createTouchScreenView(section) {
         function done() {
           const ok = applySoft((d) => {
             if (!row) {
-              return addButton(d, { label, ...pick, pressMode, longPress: longPick });
+              return addButton(d, { label, ...pick, functionId: iconId, pressMode, longPress: longPick });
             }
             let next = setLabel(d, row.key, label);
             if (pick) {
@@ -713,6 +743,8 @@ export function createTouchScreenView(section) {
               else if (pressMode === "custom" && longPick) {
                 next = setPressMode(next, row.key, "custom", longPick);
               }
+              // Last, so the long press carries the icon too when it runs the same command.
+              next = setIcon(next, row.key, iconId);
             } else if (pressMode) {
               try {
                 if (pressMode === "standard") next = setPressMode(next, row.key, "standard");
@@ -725,6 +757,10 @@ export function createTouchScreenView(section) {
         }
 
         content.addEventListener("click", (event) => {
+          if (event.target.closest("[data-pick-icon]")) {
+            openIconPicker({ current: iconId, onPick: (id) => { iconId = id; drawTop(); } });
+            return;
+          }
           const modeBtn = event.target.closest("[data-mode]");
           if (modeBtn) {
             pressMode = modeBtn.dataset.mode;
@@ -800,6 +836,8 @@ export function createTouchScreenView(section) {
             if (!command) return;
             deviceId = device.id;
             pick = { deviceId: device.id, command: command.name, functionId: command.functionId ?? 0 };
+            // A new command starts with its own icon; the owner can pick another.
+            iconId = cleanFunctionId(command.functionId);
             pressMode = recommendedPressMode(command.name);
             if (pressMode === "oneShot") longPick = { kind: "command", deviceId: device.id, command: command.name, functionId: command.functionId ?? 0 };
             else if (pressMode === "standard") longPick = null;

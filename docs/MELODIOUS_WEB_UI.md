@@ -341,6 +341,28 @@ such as `#devices/<id>`, so you can bookmark it.
   custom NTP server, sign-in, the hub's software version, Home Assistant
   discovery and reboot.
 
+### Reading the logs
+
+The System page's **Logs** section shows the hub's own logs, which live in RAM
+(`/var/volatile`) and are capped with one rotation each — so they only cover
+the current boot:
+
+| Section | Path | Cap |
+| --- | --- | --- |
+| Startup log | `/var/volatile/codex-init.log` | 32 KiB + `.1` |
+| Recovery log | `/var/volatile/codex-recovery.log` | 32 KiB + `.1` |
+| Bluetooth keyboard log | `/var/volatile/codex-bthid-keyboard.log` | 32 KiB + `.1` |
+| IR event log | `/var/volatile/codex-ir-events.log` | 64 KiB + `.1` |
+| Local service syslog | the hub's 256 KiB syslog ring | ring |
+
+**Before the last reboot** is the one file Melodious keeps on flash,
+`/data/codex/last-boot.log` (32 KiB): a line per boot (time, Melodious
+version, kernel) and every error-level Melodious line, appended in batches.
+That is where to look when a hub restarted and the RAM logs are empty — it is
+the evidence that would otherwise be lost with them. It is never written on an
+IR send or a state poll, so an idle hub writes nothing between boots. See
+[API.md](API.md#where-melodious-logs).
+
 <table>
 <tr><td align="center"><img src="screenshots/web/remotes-pairing.png" alt="Remotes page with paired Smart Control and Touch, showing the pairing UI" width="200"><br><sub>Remotes</sub></td><td align="center"><img src="screenshots/web/onscreen-buttons.png" alt="The on-screen buttons editor for Touch" width="200"><br><sub>On-screen buttons</sub></td><td align="center"><img src="screenshots/web/hold-command-picker.png" alt="The hold-command picker with device chips and command search" width="200"><br><sub>Hold command</sub></td><td align="center"><img src="screenshots/web/two-screen-remotes.png" alt="A Harmony Touch and a Harmony 950 paired at the same time" width="200"><br><sub>Two remotes with screens</sub></td></tr>
 <tr><td align="center"><img src="screenshots/web/home-control-buttons.png" alt="A Harmony Elite or 950's dot buttons and + / − rocker" width="200"><br><sub>Home control buttons</sub></td><td align="center"><img src="screenshots/web/remote-background.png" alt="A screen remote's Background card" width="200"><br><sub>Background</sub></td><td align="center"><img src="screenshots/web/remotes-add-keys.png" alt="A remote with no keys for some activities, with Add its keys" width="200"><br><sub>Add its keys</sub></td><td align="center"><img src="screenshots/web/system-ntp.png" alt="The time zone and custom NTP server on the System page" width="200"><br><sub>Time zone and NTP</sub></td></tr>

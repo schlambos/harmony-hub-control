@@ -294,6 +294,20 @@ class CodexHubRestClient(
     }
 
     /**
+     * `POST /api/device-screen` with row edits (#310): the name, icon, place and hidden state of the
+     * rows the editor shows. The hub rebuilds the screen from the device's commands and applies them,
+     * so they survive the next rebuild or Home Assistant push.
+     */
+    suspend fun saveDeviceScreenRows(
+        endpoint: HubEndpoint,
+        deviceId: String,
+        rows: List<app.melodious.protocol.model.DeviceScreenRow>,
+    ): JsonObject = withContext(Dispatchers.IO) {
+        val body = app.melodious.protocol.model.DeviceTouchScreens.rowRequestBody(deviceId, rows)
+        postJson(endpoint, "/api/device-screen", body, writerClient)
+    }
+
+    /**
      * `GET /api/device-state`: what the hub believes each device is on. One entry per device the hub
      * tracks, its input or null when the hub has none yet; devices that report their own state
      * (Home Assistant, network TVs) are not in it. An older hub answers with an empty map.

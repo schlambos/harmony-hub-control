@@ -129,7 +129,27 @@
 #ifndef HA_STATE_LOCK_FILE
 #define HA_STATE_LOCK_FILE "/var/volatile/codex-ha-state.lock"
 #endif
-#define IR_EVENT_LOG "/data/codex/ir-events.log"
+/* Melodious's own logs live in RAM, capped, with one rotation each: a log on
+ * flash costs mtd4 (every /cache write on 6.18) or mtd5, and an uncapped one
+ * eventually fills the partition the hub boots from. The one file kept on
+ * flash is BREADCRUMB_LOG, so the evidence of why a hub rebooted survives. */
+#define INIT_LOG "/var/volatile/codex-init.log"
+#define INIT_LOG_MAX_BYTES 32768
+#define RECOVERY_LOG "/var/volatile/codex-recovery.log"
+#define RECOVERY_LOG_MAX_BYTES 32768
+#define BTHID_KEYBOARD_LOG "/var/volatile/codex-bthid-keyboard.log"
+#define BTHID_KEYBOARD_LOG_MAX_BYTES 32768
+#define IR_EVENT_LOG "/var/volatile/codex-ir-events.log"
+#define IR_EVENT_MAX_BYTES 65536
+/* The flash breadcrumb: one line per boot plus every error-level Melodious
+ * line, appended in batches by codex_breadcrumb.sh and trimmed to the newest
+ * 32 KB. Never written per IR send or per poll. */
+#define BREADCRUMB_LOG "/data/codex/last-boot.log"
+#define BREADCRUMB_LOG_MAX_BYTES 32768
+/* codex_breadcrumb.sh's boot line needs the Melodious version, which is
+ * compiled in here and readable nowhere else on the hub. RAM, so publishing it
+ * costs no flash. */
+#define MELODIOUS_VERSION_FILE "/var/volatile/codex-melodious-version"
 #define IR_CANCEL_PREFIX "/tmp/codex_ir_cancel_"
 #ifndef BT_TEXT_FIFO
 #define BT_TEXT_FIFO "/tmp/bthid_input"
@@ -188,7 +208,6 @@
 #ifndef CODEX_HBUS_BIN
 #define CODEX_HBUS_BIN CODEX_BIN_DIR "/codex_hbus"
 #endif
-#define IR_EVENT_MAX_BYTES 65536
 #define MAX_REQUEST_BODY (1024 * 1024)
 /* The request line and headers must fit in this: the body is read straight
    into its own buffer after them, so no request holds a second full-size

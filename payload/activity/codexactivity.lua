@@ -1756,7 +1756,21 @@ end
 -- aliases find, and every other command on screen in the device's order,
 -- one to a slot, so no two buttons share an IndexInMenu. Buttons that keep
 -- their key or command keep their ButtonId.
-local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChanges, resetKeys)
+--
+-- A row someone edited keeps its look when the screen is rebuilt from the
+-- device's commands (#310): its TextOnRemote, its FunctionId- when above 0
+-- (on the long-press action too) and its place. New commands go at the end
+-- with default rows, and rows whose command is gone are dropped. A row the
+-- user hid stays off the screen, recorded on the map itself in
+-- MelodiousDeviceHiddenRows so it survives a Home Assistant push. A screen
+-- nobody edited is built exactly as before.
+--
+-- rowEdits, when given, is the editor's own list of changes, each
+-- {commandName, text, functionId, hidden, index}: known fields only, text 1
+-- to 64 printable characters, functionId an integer from 0 to 300, hidden a
+-- boolean and index an integer from 0 to 255 that must be below the number of
+-- rows on the screen. Every commandName must be a row on this screen.
+local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChanges, resetKeys, rowEdits)
   local deviceId = normalizedId(entry.Device["Id-"])
   local commands, commandsByKey, commandsByName, seenNames = {}, {}, {}, {}
   for i, command in ipairs(type(entry.Commands) == "table" and entry.Commands or {}) do
@@ -1806,7 +1820,7 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
       return nil, "hardKeys." .. key .. " must clear the key or name a command on this device"
     end
   end
-  local oldIds = {}
+  local oldIds, oldLooks = {}, {}
   for i, button in ipairs(old and type(old.Buttons) == "table" and old.Buttons or {}) do
     if i % 64 == 0 then keepAlive() end
     local kind = type(button) == "table" and tostring(button.__type or "") or ""
@@ -1817,7 +1831,92 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
         oldIds["hard:" .. button.ButtonKey] = id
       elseif string.find(kind, "SoftRemoteButton", 1, true) and type(action) == "table" and
           type(action.CommandName) == "string" then
-        oldIds["soft:" .. string.lower(action.CommandName)] = oldIds["soft:" .. string.lower(action.CommandName)] or id
+        local softKey = "soft:" .. string.lower(action.CommandName)
+        oldIds[softKey] = oldIds[softKey] or id
+        -- The row as it is on the screen now: a name, an icon and a place
+        -- someone chose keep their own values through a rebuild.
+        if not oldLooks[softKey] then
+          local menu = type(button.MenuItem) == "table" and button.MenuItem or {}
+          oldLooks[softKey] = {
+            text = type(button.TextOnRemote) == "string" and button.TextOnRemote ~= "" and
+              button.TextOnRemote or nil,
+            functionId = tonumber(action["FunctionId-"]),
+            index = tonumber(menu.IndexInMenu)
+          }
+        end
+      end
+    end
+  end
+  -- Rows the user hid. They have no button, so their look lives on the map:
+  -- {hidden = true} plus whichever of text, functionId and index was set.
+  -- A command that is gone keeps its entry, like a hard-key choice does.
+  local hiddenRows, hiddenFlags = {}, {}
+  for name, value in pairs(old and type(old.MelodiousDeviceHiddenRows) == "table" and
+      old.MelodiousDeviceHiddenRows or {}) do
+    if type(name) == "string" and (value == true or type(value) == "table") then
+      local kept = type(value) == "table" and value or {}
+      hiddenRows[name] = {
+        hidden = true,
+        text = type(kept.text) == "string" and kept.text or nil,
+        functionId = type(kept.functionId) == "number" and kept.functionId or nil,
+        index = type(kept.index) == "number" and kept.index or nil
+      }
+      hiddenFlags[name] = true
+    end
+  end
+  local edits = {}
+  if rowEdits ~= nil then
+    if type(rowEdits) ~= "table" or rowEdits == json.null then
+      return nil, "rows must be an array"
+    end
+    for key in pairs(rowEdits) do
+      if type(key) ~= "number" or key < 1 or key ~= math.floor(key) then
+        return nil, "rows must be an array"
+      end
+    end
+    if next(rowEdits) == nil then
+      return nil, "rows must name at least one row"
+    end
+    for _, edit in ipairs(rowEdits) do
+      if type(edit) ~= "table" or edit == json.null then
+        return nil, "each row edit must be an object"
+      end
+      for field in pairs(edit) do
+        if field ~= "commandName" and field ~= "text" and field ~= "functionId" and
+            field ~= "hidden" and field ~= "index" then
+          return nil, "unexpected field in rows." .. tostring(field)
+        end
+      end
+      if type(edit.commandName) ~= "string" or edit.commandName == "" or #edit.commandName > 64 then
+        return nil, "each row edit needs the name of a command on this device"
+      end
+      local key = string.lower(edit.commandName)
+      if edits[key] then
+        return nil, "rows names " .. edit.commandName .. " twice"
+      end
+      if edit.text ~= nil and (type(edit.text) ~= "string" or edit.text == "" or #edit.text > 64 or
+          string.find(edit.text, "%c")) then
+        return nil, "rows." .. edit.commandName .. ".text must be 1 to 64 printable characters"
+      end
+      if edit.functionId ~= nil and (type(edit.functionId) ~= "number" or
+          edit.functionId ~= math.floor(edit.functionId) or edit.functionId < 0 or edit.functionId > 300) then
+        return nil, "rows." .. edit.commandName .. ".functionId must be an integer from 0 to 300"
+      end
+      if edit.hidden ~= nil and type(edit.hidden) ~= "boolean" then
+        return nil, "rows." .. edit.commandName .. ".hidden must be true or false"
+      end
+      if edit.index ~= nil and (type(edit.index) ~= "number" or edit.index ~= math.floor(edit.index) or
+          edit.index < 0 or edit.index > 255) then
+        return nil, "rows." .. edit.commandName .. ".index must be an integer from 0 to 255"
+      end
+      if edit.text == nil and edit.functionId == nil and edit.hidden == nil and edit.index == nil then
+        return nil, "the row edit for " .. edit.commandName .. " changes nothing"
+      end
+      edits[key] = edit
+      if edit.hidden == true then
+        hiddenFlags[key] = true
+      elseif edit.hidden == false then
+        hiddenFlags[key] = nil
       end
     end
   end
@@ -1860,32 +1959,104 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
       }
     end
   end
-  local buttons = {}
+  local buttons, rows, rowLooks = {}, {}, {}
   for i, command in ipairs(commands) do
     if i % 64 == 0 then keepAlive() end
     -- A device whose commands all matched physical keys still needs a row
     -- on the screen. Keep one hard-key command as a touch target too.
     if not onKey[command] or
         ((ensureSoft or (#hard == 0 and next(overrides))) and i == #commands and #buttons == 0) then
-      local longPress = json.null
-      if isOneShotCommand(command.Name) then
-        longPress = commandAction(command, 2)
+      local lower = string.lower(command.Name)
+      rows[lower] = true
+      -- The row's look: what the screen has now, then what a hidden row
+      -- kept, then this request's edit.
+      local look = {}
+      local fromOld = oldLooks["soft:" .. lower]
+      if fromOld then
+        look.text, look.functionId, look.index = fromOld.text, fromOld.functionId, fromOld.index
       end
-      buttons[#buttons + 1] = {
-        FunctionGroupType = 0,
-        ButtonImageKey = json.null,
-        ["ImageId-"] = 0,
-        MenuItem = {IndexInMenu = #buttons, MenuName = "Device." .. deviceId},
-        ButtonId = buttonId("soft:" .. string.lower(command.Name)),
-        ButtonState = 1,
-        ButtonAction = commandAction(command, 0),
-        TextOnRemote = command.Name,
-        __type = "SoftRemoteButton",
-        ButtonImagePath = json.null,
-        ButtonDoublePressAction = json.null,
-        ButtonLongPressAction = longPress
-      }
+      local kept = hiddenRows[lower]
+      if type(kept) == "table" then
+        if kept.text ~= nil then look.text = kept.text end
+        if kept.functionId ~= nil then look.functionId = kept.functionId end
+        if kept.index ~= nil then look.index = kept.index end
+      end
+      local edit = edits[lower]
+      if edit then
+        if edit.text ~= nil then look.text = edit.text end
+        if edit.functionId ~= nil then look.functionId = edit.functionId end
+        if edit.index ~= nil then look.index = edit.index end
+      end
+      if hiddenFlags[lower] then
+        hiddenRows[lower] = {hidden = true, text = look.text, functionId = look.functionId, index = look.index}
+      else
+        hiddenRows[lower] = nil
+        rowLooks[lower] = look
+        local action = commandAction(command, 0)
+        local longPress = json.null
+        if isOneShotCommand(command.Name) then
+          longPress = commandAction(command, 2)
+        end
+        if look.functionId and look.functionId > 0 then
+          action["FunctionId-"] = look.functionId
+          if type(longPress) == "table" then
+            longPress["FunctionId-"] = look.functionId
+          end
+        end
+        buttons[#buttons + 1] = {
+          FunctionGroupType = 0,
+          ButtonImageKey = json.null,
+          ["ImageId-"] = 0,
+          MenuItem = {IndexInMenu = #buttons, MenuName = "Device." .. deviceId},
+          ButtonId = buttonId("soft:" .. lower),
+          ButtonState = 1,
+          ButtonAction = action,
+          TextOnRemote = look.text or command.Name,
+          __type = "SoftRemoteButton",
+          ButtonImagePath = json.null,
+          ButtonDoublePressAction = json.null,
+          ButtonLongPressAction = longPress
+        }
+      end
     end
+  end
+  local takenIndexes = {}
+  for key, edit in pairs(edits) do
+    if not rows[key] then
+      return nil, "rows names " .. tostring(edit.commandName) .. ", which has no row on this device's screen"
+    end
+    if edit.index ~= nil and rowLooks[key] then
+      if edit.index >= #buttons then
+        return nil, "rows." .. tostring(edit.commandName) .. ".index is past the last row on the screen"
+      end
+      if takenIndexes[edit.index] then
+        return nil, "two rows are given index " .. tostring(edit.index)
+      end
+      takenIndexes[edit.index] = true
+    end
+  end
+  -- Rows already on the screen keep their order; new rows follow in the
+  -- device's order. Slots are renumbered so no two rows share one. A row this
+  -- request placed wins a slot another row already had.
+  local ranked = {}
+  for i, button in ipairs(buttons) do
+    local lower = string.lower(button.ButtonAction.CommandName)
+    local look = rowLooks[lower]
+    local placed = edits[lower] ~= nil and edits[lower].index ~= nil
+    ranked[i] = {button = button, rank = look and look.index or (100000 + i), placed = placed, at = i}
+  end
+  table.sort(ranked, function(a, b)
+    if a.rank ~= b.rank then
+      return a.rank < b.rank
+    end
+    if a.placed ~= b.placed then
+      return a.placed
+    end
+    return a.at < b.at
+  end)
+  for i, item in ipairs(ranked) do
+    buttons[i] = item.button
+    buttons[i].MenuItem.IndexInMenu = i - 1
   end
   for _, button in ipairs(hard) do
     buttons[#buttons + 1] = button
@@ -1904,6 +2075,7 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
     Buttons = buttons
   }
   if next(overrides) then map.MelodiousDeviceKeyOverrides = overrides end
+  if next(hiddenRows) then map.MelodiousDeviceHiddenRows = hiddenRows end
   for _, button in ipairs(buttons) do
     if not button.ButtonId then
       return nil, "no free button IDs are left"
@@ -2115,8 +2287,8 @@ local function gestureWarningsForActivity(mapList, activityId)
   return out
 end
 
--- Make, rebuild, edit keys or remove one device's Touch screen. Only MapList changes,
--- with a new etag, so the Touch pulls just that list.
+-- Make, rebuild, edit keys or rows or remove one device's Touch screen. Only
+-- MapList changes, with a new etag, so the Touch pulls just that list.
 local function commitDeviceScreen(request)
   if not blockerActive() then
     return {
@@ -2156,18 +2328,25 @@ local function commitDeviceScreen(request)
       error = "device " .. deviceId .. " keeps the Touch screen Logitech made for it"
     }
   end
-  local keyChanges, resetKeys = request.hardKeys, request.resetKeys
+  local keyChanges, resetKeys, rowEdits = request.hardKeys, request.resetKeys, request.rows
   if keyChanges ~= nil and (type(keyChanges) ~= "table" or keyChanges == json.null) then
     return {ok = false, localOnly = true, error = "hardKeys must be an object"}
   end
   if resetKeys ~= nil and type(resetKeys) ~= "boolean" then
     return {ok = false, localOnly = true, error = "resetKeys must be a boolean"}
   end
-  if (keyChanges or resetKeys) and (request.remove == true or (keyChanges and resetKeys)) then
+  if rowEdits ~= nil and (type(rowEdits) ~= "table" or rowEdits == json.null) then
+    return {ok = false, localOnly = true, error = "rows must be an array"}
+  end
+  if (keyChanges or resetKeys or rowEdits) and
+      (request.remove == true or (keyChanges and resetKeys) or (rowEdits and resetKeys)) then
     return {ok = false, localOnly = true, error = "edit, reset and remove are separate operations"}
   end
   if (keyChanges or resetKeys) and not old then
     return {ok = false, localOnly = true, error = "make a remote screen for this device before editing its keys"}
+  end
+  if rowEdits and not old then
+    return {ok = false, localOnly = true, error = "make a remote screen for this device before editing its rows"}
   end
   local map
   if request.remove ~= true then
@@ -2205,7 +2384,7 @@ local function commitDeviceScreen(request)
     map, mapError = touchScreenMap(entry, old, template, identityAllocator(
       snapshots.ActivityList.resource, oldMaps.resource,
       snapshots.FunctionList.resource, snapshots.DeviceList.resource
-    ), old and old.MelodiousAutoDeviceMap == true, keyChanges, resetKeys)
+    ), old and old.MelodiousAutoDeviceMap == true, keyChanges, resetKeys, rowEdits)
     if not map then
       return {ok = false, localOnly = true, error = mapError}
     end
@@ -2227,6 +2406,7 @@ local function commitDeviceScreen(request)
     onScreen = summary.onScreen
   }
   if keyChanges or resetKeys then result.keysEdited = true end
+  if rowEdits then result.rowsEdited = true end
   if request.dryRun == true or not result.changed then
     result.dryRun = request.dryRun == true
     return result
@@ -4972,7 +5152,8 @@ local remoteMapRepair = {
     "MapList.json",
     "AutomationConfig.json"
   },
-  INIT_LOG = "/cache/codex-init.log",
+  INIT_LOG = "/var/volatile/codex-init.log",
+  INIT_LOG_MAX_BYTES = 32768,
   MAX_BOOT_RETRIES = 30,
   RETRY_COOLDOWN_TICKS = 4, -- ~2 s at 500 ms per worker pass
   bootChecked = false,
@@ -5519,7 +5700,17 @@ function remoteMapRepair.backupResources(mapText)
 end
 
 function remoteMapRepair.appendInitLog(message)
-  local f = io.open(remoteMapRepair.INIT_LOG, "a")
+  -- RAM, capped, one rotation: on 6.18 every /cache write lands on mtd4, and
+  -- an uncapped log there eventually fills the partition the hub boots from.
+  local path = remoteMapRepair.INIT_LOG
+  if lfs and lfs.attributes then
+    local size = lfs.attributes(path, "size")
+    if size and size > remoteMapRepair.INIT_LOG_MAX_BYTES then
+      os.remove(path .. ".1")
+      os.rename(path, path .. ".1")
+    end
+  end
+  local f = io.open(path, "a")
   if not f then
     return
   end

@@ -1,12 +1,31 @@
 #!/bin/sh
 [ -f /etc/melodious-off ] && exit 0
 PATH=/data/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-LOG=/cache/codex-init.log
+# RAM, capped, one rotation: on 6.18 every /cache write lands on mtd4, and an
+# uncapped log there eventually fills the partition the hub boots from. The
+# flash breadcrumb (codex_breadcrumb.sh) keeps what has to survive a reboot.
+LOG=/var/volatile/codex-init.log
+LOG_MAX_BYTES=32768
 HUB_ID=$(cat /data/codex/hub_id 2>/dev/null)
 case "$HUB_ID" in
   *[!0-9]*|"") HUB_ID="" ;;
 esac
 
+# Keep the log at 32 KB plus one rotation. Called before each of our own
+# appends; the guard's monitor loop also calls it on a slow tick, so a daemon
+# that only writes through its inherited stdout cannot grow it without bound.
+rotate_log() {
+  [ -f "$LOG" ] || return 0
+  # wc may pad the count with spaces; word splitting drops them.
+  _n=$(wc -c < "$LOG" 2>/dev/null) || return 0
+  set -- $_n
+  case "$1" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$1" -gt "$LOG_MAX_BYTES" ] || return 0
+  rm -f "$LOG.1"
+  mv "$LOG" "$LOG.1"
+}
+
+rotate_log
 echo "$(date) codex init start" >> "$LOG"
 if [ -z "$HUB_ID" ]; then
   echo "$(date) missing numeric /data/codex/hub_id; skipping HBus startup actions" >> "$LOG"
@@ -20,6 +39,7 @@ if [ -x /data/codex/offline_egress_guard.sh ]; then
       /data/codex/offline_egress_guard.sh monitor
       # monitor also returns at once when another guard owns the pid file
       if [ ! -f /var/run/codex-offline-egress.pid ]; then
+        rotate_log
         echo "$(date) codex offline egress guard exited; restarting" >> "$LOG"
       fi
       sleep 5
@@ -62,7 +82,7 @@ if [ -x /data/codex/bin/busybox-extra ]; then
   rm -rf /var/volatile/codex-bb
   mkdir -p /var/volatile/codex-bb
   /data/codex/bin/busybox-extra --install -s /var/volatile/codex-bb >/dev/null 2>&1 ||
-    echo "$(date) busybox-extra --install failed; no extra commands this boot" >> "$LOG"
+    { rotate_log; echo "$(date) busybox-extra --install failed; no extra commands this boot" >> "$LOG"; }
 fi
 
 if [ -x /data/codex/bin/codex_bt_pair_agent ]; then
@@ -92,6 +112,7 @@ if [ -x /data/codex/bin/codex_bt_pair_agent ]; then
       TRIES=$((TRIES + 1))
       sleep 3
     done
+    rotate_log
     echo "$(date) codex_bt_pair_agent did not stay up; Bluetooth HID control unavailable" >> "$LOG"
   ) &
 fi
@@ -136,5 +157,14 @@ fi
     /data/codex/bin/codex_hbus "$HUB_ID" "harmony.automation?discover" '{"gatewayType":"codexmqtt"}' >> "$LOG" 2>&1
   fi
 ) &
+
+# The flash breadcrumb: one boot line (it waits for the Melodious version
+# codex_webui publishes into RAM), the one-off fold of the old flash logs on
+# the first boot after an update, and then a batched error flush every five
+# minutes. Nothing here runs on an IR send or a state poll.
+if [ -x /data/codex/codex_breadcrumb.sh ]; then
+  /data/codex/codex_breadcrumb.sh boot >/dev/null 2>&1 &
+  /data/codex/codex_breadcrumb.sh loop >/dev/null 2>&1 &
+fi
 
 echo "$(date) codex init done" >> "$LOG"

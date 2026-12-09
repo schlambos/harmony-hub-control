@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, removeHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, removeHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -51,8 +51,9 @@ import {
   homeControlGroupNote,
   homeControlSubtitle,
 } from "./home-control-model.js";
-import { LIMITS, deviceUsage, hasPairedScreenRemote, touchScreenKeyRows, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
+import { LIMITS, deviceScreenRowEdits, deviceScreenRowError, deviceScreenRows, deviceUsage, hasPairedScreenRemote, touchScreenKeyRows, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
 import { describeHaDeviceState, describeTheaterLink, deviceIconName, deviceKeys, isHaCommandRedundant, isHaDevice } from "./remote-model.js";
+import { openScreenIconPicker, screenIcon, screenIconTile, wireScreenIconTiles } from "./screen-icons.js";
 import {
   describe,
   flash,
@@ -998,6 +999,161 @@ export function createDevicesView(section) {
     }), "[data-act='device-menu']");
   }
 
+  /* The rows of a device's screen: name, icon, place and hidden (#310).
+     Saves through /api/device-screen, which rebuilds the screen from the
+     device's commands and applies the edits, so a Home Assistant push or a
+     rebuild keeps them. */
+  function openTouchRows(d) {
+    let rows = deviceScreenRows(hub.state.config, d.id).map((row) => ({ ...row }));
+    let draft = null; // the row being edited, until Done keeps it
+    let editing = -1;
+    let saving = false;
+    track(openSheet({
+      label: "Remote screen rows",
+      render(content, close) {
+        content.innerHTML = `<div class="pick-top">
+            <div class="pick-head">
+              <h2 class="sheet-title" tabindex="-1" autofocus>Remote screen rows</h2>
+              <button type="button" class="btn btn-filled btn-sm" data-save-screen-rows>Done</button>
+            </div>
+            <p class="pick-now">${screenSyncNote}</p>
+            <p class="pick-now" role="alert" data-screen-row-error hidden></p>
+          </div>
+          <div data-screen-row-body></div>`;
+        const body = content.querySelector("[data-screen-row-body]");
+        const errorNote = content.querySelector("[data-screen-row-error]");
+
+        function showError(message) {
+          errorNote.textContent = message ?? "";
+          errorNote.hidden = !message;
+        }
+
+        function drawList() {
+          showError(null);
+          body.innerHTML = rows.length
+            ? `<div class="m-list">${rows.map((row, i) => `<div class="m-row touch-row${row.hidden ? " is-locked" : ""}">
+                  <button type="button" class="touch-main" data-row-edit="${i}" aria-haspopup="dialog">
+                    ${screenIconTile(row.functionId)}
+                    <span class="m-row-text">
+                      <span class="m-row-title">${escapeHtml(row.text)}</span>
+                      <span class="m-row-sub">${escapeHtml(row.commandName)}${row.hidden ? " · hidden" : ""}</span>
+                    </span>
+                  </button>
+                  <span class="touch-move">
+                    <button type="button" class="icon-btn" data-row-move="${i}" data-step="-1" aria-label="${escapeHtml(`Move ${row.text} up`)}"${i > 0 && !row.hidden ? "" : " disabled"}>${icon("keyboard_arrow_up")}</button>
+                    <button type="button" class="icon-btn" data-row-move="${i}" data-step="1" aria-label="${escapeHtml(`Move ${row.text} down`)}"${i < rows.length - 1 && !row.hidden ? "" : " disabled"}>${icon("keyboard_arrow_down")}</button>
+                  </span>
+                </div>`).join("")}</div>`
+            : `<p class="list-note">This screen has no rows yet.</p>`;
+          wireScreenIconTiles(body);
+        }
+
+        function drawEdit(name) {
+          body.innerHTML = `<div class="pick-meta">
+              <div class="wiz-field">
+                <label for="screenRowName">Name on the remote</label>
+                <input id="screenRowName" maxlength="64" autocomplete="off" value="${escapeHtml(name ?? draft.text)}">
+              </div>
+              <div class="wiz-field">
+                <span class="wiz-label" id="screenRowIconLabel">Icon on the remote</span>
+                <button type="button" class="btn btn-outlined touch-icon" data-row-icon aria-labelledby="screenRowIconLabel">
+                  <span data-row-icon-tile></span><span data-row-icon-name></span>
+                </button>
+              </div>
+              <label class="m-row ds-switch">
+                <span class="m-row-text"><span class="ds-title">Keep this row off the screen</span>
+                  <span class="m-row-sub">A hidden row comes back when you show it again.</span></span>
+                <input type="checkbox" role="switch" class="m-switch" data-row-hidden aria-label="Keep this row off the screen"${draft.hidden ? " checked" : ""}>
+              </label>
+              <p class="wiz-hint">Sends ${escapeHtml(draft.commandName)}.</p>
+              <div class="actions">
+                <button type="button" class="btn btn-text" data-row-back>Back</button>
+                <button type="button" class="btn btn-filled" data-row-done>Done</button>
+              </div>
+            </div>`;
+          const tile = body.querySelector("[data-row-icon-tile]");
+          tile.innerHTML = screenIconTile(draft.functionId);
+          wireScreenIconTiles(tile);
+          const chosen = screenIcon(draft.functionId);
+          body.querySelector("[data-row-icon-name]").textContent = chosen ? `${chosen.name} (${chosen.id})` : "No icon";
+          body.querySelector("#screenRowName").focus();
+        }
+
+        content.addEventListener("click", async (event) => {
+          if (event.target.closest("[data-save-screen-rows]")) {
+            if (saving) return;
+            const problem = deviceScreenRowError(rows);
+            if (problem) return showError(problem);
+            saving = true;
+            showError(null);
+            content.querySelectorAll("button").forEach((button) => { button.disabled = true; });
+            try {
+              const result = await saveDeviceScreenRows({ deviceId: d.id, rows: deviceScreenRowEdits(rows) });
+              await hub.refreshConfig().catch(() => {});
+              snackbar(result.changed
+                ? `Remote screen rows saved. ${screenSyncNote}`
+                : "Remote screen rows are already up to date.");
+              close();
+            } catch (error) {
+              saving = false;
+              content.querySelectorAll("button").forEach((button) => { button.disabled = false; });
+              showError(error.message || "The remote screen rows were not saved.");
+            }
+            return;
+          }
+          if (draft) {
+            if (event.target.closest("[data-row-icon]")) {
+              // Keep what was typed when the icon changes.
+              const name = body.querySelector("#screenRowName")?.value;
+              openScreenIconPicker({
+                current: draft.functionId,
+                onPick: (id) => {
+                  draft.functionId = id;
+                  drawEdit(name);
+                },
+              });
+              return;
+            }
+            if (event.target.closest("[data-row-done]")) {
+              const next = {
+                ...draft,
+                text: String(body.querySelector("#screenRowName")?.value ?? draft.text).replace(/\s+/g, " ").trim(),
+                hidden: Boolean(body.querySelector("[data-row-hidden]")?.checked),
+              };
+              const problem = deviceScreenRowError([next]);
+              if (problem) return showError(problem);
+              rows[editing] = next;
+            } else if (!event.target.closest("[data-row-back]")) {
+              return;
+            }
+            draft = null;
+            editing = -1;
+            drawList();
+            return;
+          }
+          const edit = event.target.closest("[data-row-edit]");
+          if (edit) {
+            editing = Number(edit.dataset.rowEdit);
+            draft = { ...rows[editing] };
+            drawEdit();
+            return;
+          }
+          const move = event.target.closest("[data-row-move]");
+          if (move) {
+            const at = Number(move.dataset.rowMove);
+            const to = at + Number(move.dataset.step);
+            if (to < 0 || to >= rows.length) return;
+            const [moved] = rows.splice(at, 1);
+            rows.splice(to, 0, moved);
+            drawList();
+          }
+        });
+
+        drawList();
+      },
+    }), "[data-act='device-menu']");
+  }
+
   /* A hub set up offline has no Touch map to copy, but the hub builds the
      screen from nothing for a paired screen remote (#297). Ask the radio
      only when the maps can't tell; once one is seen, keep it. */
@@ -1017,6 +1173,7 @@ export function createDevicesView(section) {
     if (screen === "made") {
       return [
         { id: "screen-make", label: "Rebuild remote screen", icon: "refresh" },
+        { id: "screen-rows", label: "Remote screen rows", icon: "menu" },
         ...(!isHaDevice(d) ? [
           { id: "screen-keys", label: "Remote screen keys", icon: "settings_remote_outlined" },
           { id: "screen-reset-keys", label: "Reset keys to default", icon: "refresh" },
@@ -1051,6 +1208,7 @@ export function createDevicesView(section) {
           );
         }
         else if (choice === "screen-make") saveTouchScreen(d, false);
+        else if (choice === "screen-rows") openTouchRows(d);
         else if (choice === "screen-keys") openTouchKeys(d);
         else if (choice === "screen-reset-keys") resetTouchKeys(d);
         else if (choice === "screen-remove") saveTouchScreen(d, true);

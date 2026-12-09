@@ -50,6 +50,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     (void)validate_resource_json(buf, size, "ButtonMaps", msg, sizeof(msg));
     (void)fuzz_parse_catalog_import(buf, msg, sizeof(msg));
     (void)fuzz_parse_ha_states_array(buf, msg, sizeof(msg));
+    (void)fuzz_device_screen_rows(buf, size);
     (void)favorites_commit_request(buf, "fuzz-req", 1234L, 2, fav_out, sizeof(fav_out), msg, sizeof(msg));
     (void)fuzz_bundle_walk(buf);
 

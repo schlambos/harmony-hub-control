@@ -45,6 +45,7 @@ import app.melodious.protocol.model.ResolvedButtonAction
 import app.melodious.protocol.model.SoftButton
 import app.melodious.protocol.model.DeviceSettings
 import app.melodious.protocol.model.DeviceSettingsModel
+import app.melodious.protocol.model.DeviceScreenRow
 import app.melodious.protocol.model.DeviceTouchScreen
 import app.melodious.protocol.model.DeviceTouchScreens
 import app.melodious.protocol.hbus.SleepTimerState
@@ -291,6 +292,10 @@ data class MelodiousUiState(
 
     fun deviceScreenKeys(deviceId: String) =
         configSnapshot?.let { DeviceTouchScreens.keyRows(it, deviceId) }.orEmpty()
+
+    /** The rows of a device's remote screen, in slot order, then the hidden ones (#310). */
+    fun deviceScreenRows(deviceId: String): List<DeviceScreenRow> =
+        configSnapshot?.let { DeviceTouchScreens.rows(it, deviceId) }.orEmpty()
 
     fun deviceCommandNames(deviceId: String): List<String> =
         configSnapshot?.let { DeviceSettingsModel.deviceEntry(it, deviceId) }?.let(DeviceSettingsModel::commandNames).orEmpty()
@@ -1608,11 +1613,20 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         onError: ((String) -> Unit)? = null,
     ) = writeDeviceScreen(deviceId, changes = changes, reset = reset, onSaved = onSaved, onError = onError)
 
+    /** Row edits for a device's screen (#310): name, icon, place and hidden rows. */
+    fun saveDeviceScreenRows(
+        deviceId: String,
+        rows: List<DeviceScreenRow>,
+        onSaved: () -> Unit = {},
+        onError: ((String) -> Unit)? = null,
+    ) = writeDeviceScreen(deviceId, rows = rows, onSaved = onSaved, onError = onError)
+
     private fun writeDeviceScreen(
         deviceId: String,
         remove: Boolean = false,
         changes: Map<String, String?>? = null,
         reset: Boolean = false,
+        rows: List<DeviceScreenRow>? = null,
         onSaved: () -> Unit = {},
         onError: ((String) -> Unit)? = null,
     ) {
@@ -1623,10 +1637,16 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(deviceScreenSaving = true) }
         viewModelScope.launch {
             runCatching {
-                val result = if (changes == null) restClient.saveDeviceScreen(endpoint, deviceId, remove)
-                    else restClient.saveDeviceKeys(endpoint, deviceId, changes, reset)
+                val result = when {
+                    rows != null -> restClient.saveDeviceScreenRows(endpoint, deviceId, rows)
+                    changes == null -> restClient.saveDeviceScreen(endpoint, deviceId, remove)
+                    else -> restClient.saveDeviceKeys(endpoint, deviceId, changes, reset)
+                }
                 if (changes != null && (result["keysEdited"] as? JsonPrimitive)?.booleanOrNull != true) {
                     error("Update the hub to edit remote screen keys.")
+                }
+                if (rows != null && (result["rowsEdited"] as? JsonPrimitive)?.booleanOrNull != true) {
+                    error("Update the hub to edit remote screen rows.")
                 }
                 reloadConfig(endpoint)
                 result
@@ -1639,6 +1659,8 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                 val onScreen = (result["onScreen"] as? JsonPrimitive)?.intOrNull ?: 0
                 showMessage(
                     when {
+                        rows != null && !changed -> "Remote screen rows are already up to date."
+                        rows != null -> "Remote screen rows saved. ${DeviceTouchScreens.SYNC_NOTE}"
                         changes != null && !changed -> "Remote screen keys are already up to date."
                         reset -> "Keys reset. ${DeviceTouchScreens.SYNC_NOTE}"
                         changes != null -> "Remote screen keys saved. ${DeviceTouchScreens.SYNC_NOTE}"
