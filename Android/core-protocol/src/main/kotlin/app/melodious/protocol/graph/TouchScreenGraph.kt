@@ -13,7 +13,18 @@ import kotlinx.serialization.json.jsonPrimitive
 
 /** One step of a sequence, or the single action of an on-screen button. */
 sealed interface SequenceStep {
-    data class Command(val deviceId: String, val command: String, val functionId: Int = 0) : SequenceStep
+    /**
+     * [holdMs] is how long the hub keeps the command pressed, in milliseconds: the step's
+     * `Duration` on a `CommandActivityAction` / sequence `ButtonCommandAction` (#248). Only
+     * activity start/end steps and sequence steps carry it; a single on-screen button command
+     * never does. Null is a normal tap.
+     */
+    data class Command(
+        val deviceId: String,
+        val command: String,
+        val functionId: Int = 0,
+        val holdMs: Int? = null,
+    ) : SequenceStep
     data class Delay(val seconds: Double) : SequenceStep
 }
 
@@ -135,17 +146,20 @@ object TouchScreenGraph {
             .mapNotNull { action ->
                 val type = action.str("__type").orEmpty()
                 when {
-                    type.contains("ButtonCommandAction") -> commandStep(action)
+                    type.contains("ButtonCommandAction") -> commandStep(action, withHold = true)
                     type.contains("ButtonDelayAction") ->
                         (action["Duration"] as? JsonPrimitive)?.doubleOrNull?.let { SequenceStep.Delay(it) }
                     else -> null
                 }
             }
 
-    private fun commandStep(action: JsonObject): SequenceStep.Command? {
+    private fun commandStep(action: JsonObject, withHold: Boolean = false): SequenceStep.Command? {
         val deviceId = action.str("DeviceId-") ?: return null
         val command = action.str("CommandName")?.takeIf { it.isNotBlank() } ?: return null
-        return SequenceStep.Command(deviceId, command, (action["FunctionId-"] as? JsonPrimitive)?.intOrNull ?: 0)
+        // Only sequence steps read a hold time; a button's own command never carries one.
+        val holdMs = if (!withHold) null else (action["Duration"] as? JsonPrimitive)
+            ?.takeUnless { it is JsonNull }?.doubleOrNull?.toInt()?.takeIf { it > 0 }
+        return SequenceStep.Command(deviceId, command, (action["FunctionId-"] as? JsonPrimitive)?.intOrNull ?: 0, holdMs)
     }
 
     /**
@@ -172,7 +186,7 @@ object TouchScreenGraph {
                 mapOf(
                     "SequenceId" to JsonPrimitive(sequenceIds.getValue(seq.key)),
                     "Name" to JsonPrimitive(seq.name.trim().ifBlank { "Sequence" }),
-                    "Actions" to JsonArray(seq.steps.mapIndexed { i, step -> stepJson(step, i) }),
+                    "Actions" to JsonArray(seq.steps.mapIndexed { i, step -> stepJson(step, i, includeHold = true) }),
                 )
             )
         })
@@ -382,17 +396,19 @@ object TouchScreenGraph {
         }
     }
 
-    private fun stepJson(step: SequenceStep, order: Int): JsonObject = when (step) {
+    private fun stepJson(step: SequenceStep, order: Int, includeHold: Boolean = false): JsonObject = when (step) {
         is SequenceStep.Command -> JsonObject(
-            mapOf(
-                "__type" to JsonPrimitive("ButtonCommandAction"),
-                "DeviceId-" to JsonPrimitive(step.deviceId.toLongOrNull() ?: 0),
-                "CommandName" to JsonPrimitive(step.command),
-                "FunctionId-" to JsonPrimitive(step.functionId),
-                "Order" to JsonPrimitive(order),
-                "EventType" to JsonPrimitive(0),
-                "Id" to JsonPrimitive(0),
-            )
+            buildMap {
+                put("__type", JsonPrimitive("ButtonCommandAction"))
+                put("DeviceId-", JsonPrimitive(step.deviceId.toLongOrNull() ?: 0))
+                put("CommandName", JsonPrimitive(step.command))
+                put("FunctionId-", JsonPrimitive(step.functionId))
+                put("Order", JsonPrimitive(order))
+                put("EventType", JsonPrimitive(0))
+                put("Id", JsonPrimitive(0))
+                // Sequence steps only: Duration in ms when held, null for a tap (#248).
+                if (includeHold) put("Duration", step.holdMs?.let(::JsonPrimitive) ?: JsonNull)
+            }
         )
         is SequenceStep.Delay -> JsonObject(
             mapOf(

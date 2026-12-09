@@ -91,6 +91,7 @@ lua-device-screens|luajit $LUA/codexactivity-device-screens-test.lua
 lua-ha-devices|luajit $LUA/codexactivity-ha-devices-test.lua
 lua-androidtv-devices|luajit $LUA/codexactivity-androidtv-devices-test.lua
 lua-step-logging|luajit $LUA/codexactivity-step-logging-test.lua
+lua-held-steps|luajit $LUA/stock-engine-held-step-test.lua
 lua-outcome|luajit $LUA/codexactivity-outcome-test.lua
 lua-outcome-e2e|luajit $LUA/codexoutcome-e2e-test.lua
 lua-device-state|luajit $LUA/codexactivity-device-state-test.lua

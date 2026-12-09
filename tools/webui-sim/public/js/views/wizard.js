@@ -11,17 +11,21 @@ import {
   ACTIVITY_TYPES,
   BUTTON_GROUPS,
   BUTTON_SOURCE,
+  HOLD_MAX_MS,
   POWER_ONLY_ROLE_TYPE,
   ROLE_TYPES,
   freeJobTypes,
   activitySnapshot,
   defaultPowerDelay,
   draftButtonsFromMap,
+  holdSupported,
   inputOptions,
   mappingSourceLabel,
+  parseActivityActions,
   preferredDeviceForButtonKey,
   reconcileWizardButtons,
   saveDraftWithRebase,
+  steppedHold,
 } from "../wizard-model.js";
 import {
   confirmDialog,
@@ -75,7 +79,13 @@ const JOB_RANK = new Map(ROLE_TYPES.map((t, i) => [t.type, i]));
 const BACK_NAMES = new Set(REMOTE_BUTTONS.find((b) => b.label === "Back").aliases.split("|").map(commandKey));
 
 function emptyDraft() {
-  return { name: "", type: 1, roles: [], buttons: {} };
+  return { name: "", type: 1, roles: [], buttons: {}, enterSteps: [], leaveSteps: [] };
+}
+
+/* Power and input commands are not start/end steps: the hub already sends
+   those, as the app's picker excludes them. */
+function isPowerOrInput(command) {
+  return /^(power|input)/i.test(String(command ?? ""));
 }
 
 /* A new activity starts with the jobs most setups share, as the app does:
@@ -263,6 +273,15 @@ export function createWizardView(section) {
     if (pressed?.disabled) root.querySelector(`[data-delay="${CSS.escape(deviceId)}"][data-delay-step="${-direction}"]`)?.focus();
   }
 
+  /* At a stepper's end the pressed button turns off after the redraw; keep
+     focus on its other half, as changeDelay does. */
+  function refocusStepper(attr, target, index, dir) {
+    const pressed = root.querySelector(`[${attr}="${CSS.escape(target)}"][data-step-index="${index}"][data-step-dir="${dir}"]`);
+    if (pressed?.disabled) {
+      root.querySelector(`[${attr}="${CSS.escape(target)}"][data-step-index="${index}"][data-step-dir="${-dir}"]`)?.focus();
+    }
+  }
+
   function setPress(key, device, command) {
     const prev = draft.buttons[key];
     cleared.delete(key);
@@ -334,6 +353,8 @@ export function createWizardView(section) {
     next.name = hub.activityName(activity);
     next.type = Number(activity.Type ?? 1);
     next.roles = rolesOf(activity);
+    next.enterSteps = parseActivityActions(activity.EnterActions);
+    next.leaveSteps = parseActivityActions(activity.LeaveActions);
     const maps = hub.buttonMapsForActivity(String(activity["Id-"]));
     const surface = maps.find((m) => /^16414Activity/.test(String(m?.ButtonMapIdentifier ?? ""))) ?? maps[0];
     // Real maps write some keys in either case ("DVR", "Dvr"): file them under
@@ -439,6 +460,82 @@ export function createWizardView(section) {
       ${powerMarkup(byId)}`;
   }
 
+  /* -- start and end steps ----------------------------------------------------
+     Extra commands and waits the hub runs when the activity starts or ends,
+     as in the app. A command can be held (Hold for, #248); a wait steps by
+     half a second. A null list holds steps this editor can't show and is
+     kept exactly as it is. */
+
+  const stepsOf = (target) => (target === "enter" ? draft.enterSteps : draft.leaveSteps);
+
+  function setSteps(target, steps) {
+    if (target === "enter") draft.enterSteps = steps;
+    else draft.leaveSteps = steps;
+    changed();
+  }
+
+  function holdMarkup(target, index, step, byId) {
+    const supported = holdSupported(byId.get(step.deviceId), step.command);
+    const value = step.holdMs == null ? "Off" : seconds(step.holdMs);
+    return `<span class="wiz-hold">Hold for
+        <span class="wiz-stepper" role="group" aria-label="${escapeHtml(`Hold ${step.command} for`)}">
+          <button type="button" class="icon-btn" data-step-hold="${target}" data-step-index="${index}" data-step-dir="-1" aria-label="${escapeHtml(`Hold for less, now ${value}`)}"${supported && step.holdMs != null ? "" : " disabled"}>${icon("remove")}</button>
+          <span class="wiz-hold-value">${escapeHtml(value)}</span>
+          <button type="button" class="icon-btn" data-step-hold="${target}" data-step-index="${index}" data-step-dir="1" aria-label="${escapeHtml(`Hold for longer, now ${value}`)}"${supported && (step.holdMs ?? 0) < HOLD_MAX_MS ? "" : " disabled"}>${icon("add")}</button>
+        </span>
+      </span>
+      ${supported ? "" : `<span class="wiz-hold-note">Hold time works with IR and Bluetooth devices.</span>`}`;
+  }
+
+  function stepsSectionMarkup(target, byId) {
+    const title = target === "enter" ? "When this activity starts" : "When this activity ends";
+    const hint = target === "enter"
+      ? "Sent after everything is on and on the right input."
+      : "Sent before devices turn off.";
+    const steps = stepsOf(target);
+    const head = `${sectionLabel(title)}<p class="wiz-hint">${escapeHtml(hint)}</p>`;
+    if (!Array.isArray(steps)) {
+      return `${head}<p class="wiz-hint">This activity already has steps Melodious can't edit (such as channel changes). They're kept exactly as they are.</p>`;
+    }
+    const rows = steps.map((step, i) => {
+      const tools = `<button type="button" class="icon-btn" data-step-up="${target}" data-step-index="${i}" aria-label="${escapeHtml(`Move step ${i + 1} up`)}"${i > 0 ? "" : " disabled"}>${icon("keyboard_arrow_up")}</button>
+          <button type="button" class="icon-btn" data-step-remove="${target}" data-step-index="${i}" aria-label="${escapeHtml(`Remove step ${i + 1}`)}">${icon("close")}</button>`;
+      if (step.kind === "delay") {
+        const value = seconds(step.seconds * 1000);
+        return `<div class="m-row wiz-step">
+            <span class="wiz-power-pos" aria-hidden="true">${i + 1}</span>
+            <span class="m-row-text"><span class="m-row-title">Wait</span></span>
+            <span class="wiz-stepper" role="group" aria-label="${escapeHtml(`Wait for step ${i + 1}`)}">
+              <button type="button" class="icon-btn" data-step-delay="${target}" data-step-index="${i}" data-step-dir="-1" aria-label="${escapeHtml(`Wait less, now ${value}`)}"${step.seconds > 0.5 ? "" : " disabled"}>${icon("remove")}</button>
+              <span class="wiz-hold-value">${escapeHtml(value)}</span>
+              <button type="button" class="icon-btn" data-step-delay="${target}" data-step-index="${i}" data-step-dir="1" aria-label="${escapeHtml(`Wait longer, now ${value}`)}"${step.seconds < 30 ? "" : " disabled"}>${icon("add")}</button>
+            </span>
+            ${tools}
+          </div>`;
+      }
+      return `<div class="m-row wiz-step">
+          <span class="wiz-power-pos" aria-hidden="true">${i + 1}</span>
+          <span class="m-row-text">
+            <span class="m-row-title">${escapeHtml(`${deviceLabel(byId, step.deviceId)} · ${step.command}`)}</span>
+            <span class="m-row-sub">${holdMarkup(target, i, step, byId)}</span>
+          </span>
+          ${tools}
+        </div>`;
+    }).join("");
+    return `${head}
+      ${steps.length ? `<div class="m-list">${rows}</div>` : `<p class="wiz-hint">Nothing extra.</p>`}
+      <div class="wiz-step-add">
+        <button type="button" class="btn btn-outlined" data-step-add="${target}" aria-haspopup="dialog">+ Command</button>
+        <button type="button" class="btn btn-outlined" data-step-add-wait="${target}">+ Wait</button>
+      </div>`;
+  }
+
+  function startEndMarkup(byId) {
+    return `${stepsSectionMarkup("enter", byId)}
+      ${stepsSectionMarkup("leave", byId)}
+      <p class="wiz-hint">Hold for keeps a command pressed. The hub stays busy for the whole hold, so holds are capped at 5 seconds.</p>`;
+  }
+
   function inputsStep() {
     const byId = devicesById();
     const cards = [];
@@ -467,7 +564,8 @@ export function createWizardView(section) {
       ? `<p class="wiz-hint">${escapeHtml(listNames(none))} ${none.length === 1 ? "has" : "have"} no inputs set up, so ${none.length === 1 ? "it stays" : "they stay"} on whatever input ${none.length === 1 ? "it's" : "they're"} on.</p>`
       : "";
     return `${intro("Which input should each device use?", "When this activity starts, the hub switches each device to the input you pick here.")}
-      ${cards.length ? `<div class="wiz-cards">${cards.join("")}</div>${rest}` : `<p class="wiz-hint">Nothing to set. None of these devices need input switching.</p>`}`;
+      ${cards.length ? `<div class="wiz-cards">${cards.join("")}</div>${rest}` : `<p class="wiz-hint">Nothing to set. None of these devices need input switching.</p>`}
+      ${startEndMarkup(byId)}`;
   }
 
   function buttonsStep() {
@@ -504,6 +602,14 @@ export function createWizardView(section) {
         }).join("")}</div>`).join("")}`;
   }
 
+  function stepsSummary() {
+    const count = (steps) => (Array.isArray(steps) ? String(steps.length) : "kept as they are");
+    const enter = count(draft.enterSteps);
+    const leave = count(draft.leaveSteps);
+    if (enter === "0" && leave === "0") return "None";
+    return `${enter} at start · ${leave} at end`;
+  }
+
   function reviewStep() {
     const byId = devicesById();
     const name = draft.name.trim();
@@ -527,6 +633,7 @@ export function createWizardView(section) {
         ${listRow({ title: "Devices", subtitle: [...jobs, ...waits].join(" · ") || "None yet", chevron: true, attrs: 'data-go="1"' })}
         ${listRow({ title: "Inputs", subtitle: inputs.join(" · ") || "No input switching", chevron: true, attrs: 'data-go="2"' })}
         ${listRow({ title: "Buttons", subtitle: `${mapped} of ${ALL_KEYS.length} set${changedByYou ? ` · ${changedByYou} changed by you` : ""}`, chevron: true, attrs: 'data-go="3"' })}
+        ${listRow({ title: "Start & end steps", subtitle: stepsSummary(), chevron: true, attrs: 'data-go="2"' })}
       </div>`;
   }
 
@@ -742,6 +849,87 @@ export function createWizardView(section) {
       const at = draft.roles.findIndex((r) => r.roleType === roleType);
       return at >= 0 ? `[data-job="${at}"]` : '[data-act="add-job"]';
     });
+  }
+
+  /* Add a command to the start or end steps: the activity's own devices,
+     power and input commands left out because the hub already sends those. */
+  function openStepPicker(target) {
+    closeSheet();
+    const devices = roleDevices();
+    let deviceId = devices[0]?.id ?? "";
+    let query = "";
+    trackSheet({
+      label: "Add a command",
+      className: "pick-sheet",
+      render: (content, close) => {
+        content.innerHTML = `<div class="pick-head">
+            <h2 class="sheet-title" tabindex="-1" autofocus>Add a command</h2>
+          </div>
+          <div class="pick-scroll" data-pick-scroll-area>
+            <div class="pick-meta">
+              <p class="wiz-hint">Power and input commands aren't listed: the hub already sends those.</p>
+            </div>
+            <div class="pick-top">
+              ${chipRowMarkup({ attr: "data-step-pick-chips", label: "Device" })}
+              <label class="search-field">${icon("search", { size: 22 })}<input type="search" data-step-pick-search placeholder="Search commands" aria-label="Search commands" autocomplete="off"></label>
+            </div>
+            <div class="pick-list" data-step-pick-list></div>
+          </div>`;
+        const $ = (selector) => content.querySelector(selector);
+        const scroller = $("[data-pick-scroll-area]");
+
+        function drawChips() {
+          $("[data-step-pick-chips]").innerHTML = devices.map((d) =>
+            `<button type="button" class="chip" data-step-pick-device="${escapeHtml(d.id)}" aria-pressed="${d.id === deviceId}">${escapeHtml(d.name)}</button>`).join("");
+        }
+        function drawList() {
+          const q = query.trim();
+          const matches = searchDeviceCommands(devices, deviceId, q)
+            .filter(({ command }) => !isPowerOrInput(command.name));
+          $("[data-step-pick-list]").innerHTML = !devices.length
+            ? `<p class="list-note">Choose the activity's devices first.</p>`
+            : matches.length
+              ? matches.map(({ device, command, index, label: rowLabel }) =>
+                `<button type="button" class="pick-row" data-step-pick-chip="${escapeHtml(device.id)}" data-step-pick-command="${index}"><span>${escapeHtml(rowLabel)}</span></button>`).join("")
+              : `<p class="list-note">Nothing matches "${escapeHtml(q)}".</p>`;
+        }
+
+        content.addEventListener("click", (event) => {
+          const chip = event.target.closest("[data-step-pick-device]");
+          if (chip) {
+            deviceId = chip.dataset.stepPickDevice;
+            if (query) {
+              query = "";
+              $("[data-step-pick-search]").value = "";
+            }
+            drawChips();
+            drawList();
+            showPressedChip(content);
+            return;
+          }
+          const row = event.target.closest("[data-step-pick-command]");
+          if (row) {
+            const device = devices.find((d) => d.id === (row.dataset.stepPickChip ?? deviceId));
+            const command = device?.commands[Number(row.dataset.stepPickCommand)];
+            if (!command) return;
+            close();
+            setSteps(target, [...(stepsOf(target) ?? []), {
+              kind: "command", deviceId: device.id, command: command.name, holdMs: null,
+            }]);
+          }
+        });
+        content.addEventListener("input", (event) => {
+          if (!event.target.matches("[data-step-pick-search]")) return;
+          query = event.target.value;
+          drawList();
+          scroller.scrollTop = 0;
+        });
+
+        followChipRow(content, scroller);
+        drawChips();
+        drawList();
+      },
+    }, () => `[data-step-add="${target}"]`);
   }
 
   /* One key: Press and Hold tabs, any device (members first, HA grouped),
@@ -971,6 +1159,55 @@ export function createWizardView(section) {
     const delay = event.target.closest("[data-delay]");
     if (delay) {
       changeDelay(delay.dataset.delay, Number(delay.dataset.delayStep));
+      return;
+    }
+    const stepAdd = event.target.closest("[data-step-add]");
+    if (stepAdd) {
+      openStepPicker(stepAdd.dataset.stepAdd);
+      return;
+    }
+    const stepWait = event.target.closest("[data-step-add-wait]");
+    if (stepWait) {
+      const target = stepWait.dataset.stepAddWait;
+      setSteps(target, [...(stepsOf(target) ?? []), { kind: "delay", seconds: 1 }]);
+      return;
+    }
+    const stepRemove = event.target.closest("[data-step-remove]");
+    if (stepRemove) {
+      const target = stepRemove.dataset.stepRemove;
+      const index = Number(stepRemove.dataset.stepIndex);
+      setSteps(target, (stepsOf(target) ?? []).filter((_, j) => j !== index));
+      return;
+    }
+    const stepUp = event.target.closest("[data-step-up]");
+    if (stepUp) {
+      const target = stepUp.dataset.stepUp;
+      const index = Number(stepUp.dataset.stepIndex);
+      const steps = [...(stepsOf(target) ?? [])];
+      if (index > 0) steps.splice(index - 1, 0, steps.splice(index, 1)[0]);
+      setSteps(target, steps);
+      return;
+    }
+    const stepDelay = event.target.closest("[data-step-delay]");
+    if (stepDelay) {
+      const target = stepDelay.dataset.stepDelay;
+      const index = Number(stepDelay.dataset.stepIndex);
+      const dir = Number(stepDelay.dataset.stepDir);
+      setSteps(target, (stepsOf(target) ?? []).map((st, j) =>
+        j === index && st.kind === "delay"
+          ? { ...st, seconds: Math.min(30, Math.max(0.5, st.seconds + dir * 0.5)) }
+          : st));
+      refocusStepper("data-step-delay", target, index, dir);
+      return;
+    }
+    const stepHold = event.target.closest("[data-step-hold]");
+    if (stepHold) {
+      const target = stepHold.dataset.stepHold;
+      const index = Number(stepHold.dataset.stepIndex);
+      const dir = Number(stepHold.dataset.stepDir);
+      setSteps(target, (stepsOf(target) ?? []).map((st, j) =>
+        j === index && st.kind === "command" ? { ...st, holdMs: steppedHold(st.holdMs, dir) } : st));
+      refocusStepper("data-step-hold", target, index, dir);
       return;
     }
     const key = event.target.closest("[data-key]");

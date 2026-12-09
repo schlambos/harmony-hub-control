@@ -465,6 +465,89 @@ function composeRoles(draft, alloc, existingRoles, isNew = false) {
   });
 }
 
+/* -- Start and end steps (EnterActions / LeaveActions) -----------------------
+   A step is { kind: "command", deviceId, command, holdMs } or
+   { kind: "delay", seconds }, mirroring the app's SequenceStep. A held
+   command step carries Duration in milliseconds (#248); a delay step's
+   Duration is seconds, as the hub stores it. */
+
+export const HOLD_MIN_MS = 500;
+export const HOLD_MAX_MS = 5000;
+export const HOLD_STEP_MS = 500;
+
+/** Can this device command be held? The engine holds IR and Bluetooth sends;
+    a network (transport 64) command ignores the hold, so editors disable it
+    there. Decided from the command's own transport first (a Sony on 65 still
+    has IR commands that hold), then the device's: IP-only when bit 64 is set
+    with no IR or Bluetooth bit (1, 2, 8, 32). `device` is a state.devices()
+    entry, whose commands carry the same `network` test as the app. */
+export function holdSupported(device, commandName) {
+  if (!device) return false;
+  const command = (device.commands ?? []).find((c) => c.name === commandName);
+  if (command) return !command.network;
+  const transport = device.entry?.Device?.Transport;
+  const bits = Number.isInteger(transport) && transport > 0 ? transport : 0;
+  return !((bits & 64) !== 0 && (bits & (1 | 2 | 8 | 32)) === 0);
+}
+
+/** One stepper press on a hold time: off to 0.5 s, 0.5 s steps, 5 s cap,
+    below 0.5 s is off again. An off-grid value steps to the next grid point
+    in that direction. Mirrors ActivityGraphBuilder.steppedHold. */
+export function steppedHold(current, deltaSteps) {
+  const cur = current == null ? 0 : Number(current) || 0;
+  let next = cur;
+  if (deltaSteps > 0) next = (Math.floor(cur / HOLD_STEP_MS) + deltaSteps) * HOLD_STEP_MS;
+  else if (deltaSteps < 0 && cur > 0) next = (Math.floor((cur - 1) / HOLD_STEP_MS) + deltaSteps + 1) * HOLD_STEP_MS;
+  return next < HOLD_MIN_MS ? null : Math.min(next, HOLD_MAX_MS);
+}
+
+/** Start/end steps in hub form: ActionOrder must be unique, so it is the
+    list position. A command step's Duration is its hold in ms, null for a tap. */
+export function activityActionsJson(steps) {
+  return (steps ?? []).map((step, i) => step.kind === "delay"
+    ? {
+      __type: "DelayActivityAction",
+      ActionOrder: i,
+      Duration: step.seconds,
+    }
+    : {
+      __type: "CommandActivityAction",
+      ActionOrder: i,
+      "DeviceId-": Number(step.deviceId) || 0,
+      CommandName: step.command,
+      Duration: step.holdMs ?? null,
+    });
+}
+
+/** Reads EnterActions/LeaveActions back. Returns null when the list holds
+    anything the editor can't represent (channel or home-control actions,
+    a non-numeric Duration), so the caller keeps it untouched. */
+export function parseActivityActions(actions) {
+  const items = (Array.isArray(actions) ? actions : [])
+    .filter((a) => a && typeof a === "object")
+    .slice()
+    .sort((a, b) => (Number(a.ActionOrder) || 0) - (Number(b.ActionOrder) || 0));
+  const steps = [];
+  for (const action of items) {
+    const type = String(action.__type ?? "");
+    if (type.includes("CommandActivityAction")) {
+      if (action["DeviceId-"] == null || !action.CommandName) return null;
+      let holdMs = null;
+      if (action.Duration != null) {
+        if (typeof action.Duration !== "number" || !Number.isFinite(action.Duration)) return null;
+        holdMs = Math.trunc(action.Duration) > 0 ? Math.trunc(action.Duration) : null;
+      }
+      steps.push({ kind: "command", deviceId: String(action["DeviceId-"]), command: String(action.CommandName), holdMs });
+    } else if (type.includes("DelayActivityAction")) {
+      if (typeof action.Duration !== "number") return null;
+      steps.push({ kind: "delay", seconds: action.Duration });
+    } else {
+      return null;
+    }
+  }
+  return steps;
+}
+
 function blankActivity(alloc) {
   const now = harmonyDate();
   return {
@@ -1184,6 +1267,10 @@ export function buildActivityGraph({ config, draft, editId, remotes = [] }) {
   activity.DateModified = harmonyDate();
   const existingRoles = Array.isArray(activity.Roles) ? activity.Roles : [];
   activity.Roles = composeRoles(draft, alloc, existingRoles, !editId);
+  /* Start/end steps the wizard edited replace the hub's; a null list (steps
+     the editor can't show) or no field at all leaves them untouched. */
+  if (Array.isArray(draft.enterSteps)) activity.EnterActions = activityActionsJson(draft.enterSteps);
+  if (Array.isArray(draft.leaveSteps)) activity.LeaveActions = activityActionsJson(draft.leaveSteps);
 
   const activityId = activity["Id-"];
   const existingWizardMap = buttonMaps.find((m) => isWizardOwnedActivityMap(m, activityId));
