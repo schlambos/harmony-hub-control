@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -410,10 +410,14 @@ export function createDevicesView(section) {
               <button type="button" class="btn btn-outlined" data-act="learn" aria-haspopup="dialog">${icon("settings_remote_outlined", { size: 18 })}Learn a button</button>
               <button type="button" class="btn btn-outlined" data-act="import" aria-haspopup="dialog">${icon("content_paste_outlined", { size: 18 })}Import codes</button>
             </div>`;
+    // What the hub believes this device is on (#307). Filled in below, once
+    // the hub has answered; a device it does not track shows nothing.
+    const trackedLine = `<p class="list-note" data-tracked-input hidden></p>`;
     const body = tab === "remote"
       ? `<div class="remote">
           <div class="remote-main">
             ${haStrip}
+            ${trackedLine}
             ${PAIRING_BANNER_SLOT}
             <p class="remote-status" id="deviceStatus" role="status" aria-live="polite"></p>
             ${androidTvLine}
@@ -424,6 +428,7 @@ export function createDevicesView(section) {
         </div>`
       : `<div class="page">
           ${haStrip}
+          ${trackedLine}
           ${PAIRING_BANNER_SLOT}
           <p class="remote-status" id="deviceStatus" role="status" aria-live="polite"></p>
           ${androidTvLine}
@@ -438,12 +443,32 @@ export function createDevicesView(section) {
           <div id="commandRows">${commandRows()}</div>
         </div>`;
     root.innerHTML = body;
+    showTrackedInput(device);
     if (androidtv) showAndroidTvStatus(device);
     else if (webos) showWebOsStatus(device);
     else stopAndroidTvStatus();
     if (pairKind && !androidtv && !webos) showPairingStatus(device, pairKind);
     const side = root.querySelector(".remote-side");
     if (side) wireMoreKeys(side, { source: panelSource, send: sendAction, keyEvents: false });
+  }
+
+  /* What the hub believes this device is on (#307, GET /api/device-state).
+     A device the hub does not track (it reports its own state, or the hub is
+     older than this) shows nothing. Asked once per render: nothing here
+     changes by itself, and the answer is only the hub's own record. */
+  async function showTrackedInput(d) {
+    const line = root.querySelector("[data-tracked-input]");
+    if (!line) return;
+    let tracked;
+    try {
+      tracked = (await getDeviceState())?.trackedInputs ?? null;
+    } catch (_) {
+      // An older hub has no such route: the page says nothing about it.
+      return;
+    }
+    if (!line.isConnected || tracked == null || !Object.prototype.hasOwnProperty.call(tracked, d.id)) return;
+    line.hidden = false;
+    line.innerHTML = `The hub thinks this is on <strong>${escapeHtml(tracked[d.id] || "an unknown input")}</strong>. Fix it in the activity's Fix it sheet, which sends nothing.`;
   }
 
   /* A network TV's connection, from codex_androidtv, under its name. Power,

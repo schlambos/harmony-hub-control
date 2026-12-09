@@ -115,6 +115,12 @@ private fun ActivityRemote(
         }
     }
 
+    // The Fix it sheet offers the send-nothing correction, so ask the hub what
+    // it believes each device is on (#307). An older hub answers with nothing.
+    androidx.compose.runtime.LaunchedEffect(showFixIt) {
+        if (showFixIt) viewModel.refreshTrackedInputs()
+    }
+
     Column(Modifier.fillMaxSize()) {
         RemoteHeader(
             title = activity.name,
@@ -164,10 +170,12 @@ private fun ActivityRemote(
                     activity, state.devices, RoleLabels::label,
                     powerOverrides = state.devices.mapNotNull { d -> state.deviceSettings(d.id)?.let { d.id to it } }.toMap(),
                     haState = state.haState,
+                    trackedInputs = state.trackedInputs,
                 ),
                 onSend = { deviceId, command -> haptics.tap(); viewModel.sendFix(deviceId, command) },
                 onSendAll = { haptics.tap(); viewModel.sendFixes(it); showFixIt = false },
                 onHubHelp = if (state.hbusConnected) ({ haptics.tap(); viewModel.runHubHelp(activity.id); showFixIt = false }) else null,
+                onSetTrackedInput = { deviceId, value -> haptics.tap(); viewModel.setTrackedInput(deviceId, value) },
                 onDismiss = { showFixIt = false },
             )
         }
@@ -488,6 +496,7 @@ private fun FixItSheet(
     onSend: (deviceId: String, command: DeviceCommand) -> Unit,
     onSendAll: (List<Pair<String, DeviceCommand>>) -> Unit,
     onHubHelp: (() -> Unit)?,
+    onSetTrackedInput: (deviceId: String, value: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     // "Resend everything" is only safe when no device would need a power *toggle* (which could turn it off).
@@ -587,6 +596,43 @@ private fun FixItSheet(
                             fontSize = 12.sp,
                             color = MelodiousColors.Warning,
                         )
+                    }
+                    if (fix.tracked) {
+                        // The correction: only the hub's record changes, nothing is sent.
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "The hub thinks this is on ${fix.trackedInput ?: "an unknown input"}. It's really on:",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            var expanded by rememberSaveable(fix.device.id) { mutableStateOf(false) }
+                            Box(Modifier.fillMaxWidth()) {
+                                androidx.compose.material3.OutlinedButton(
+                                    onClick = { expanded = true },
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                ) { Text("Choose an input", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                                androidx.compose.material3.DropdownMenu(
+                                    expanded = expanded,
+                                    onDismissRequest = { expanded = false },
+                                ) {
+                                    fix.inputs.forEach { name ->
+                                        androidx.compose.material3.DropdownMenuItem(
+                                            text = { Text(name) },
+                                            enabled = name != fix.trackedInput,
+                                            onClick = {
+                                                expanded = false
+                                                onSetTrackedInput(fix.device.id, name)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                "This only tells the hub. It sends nothing to ${fix.device.name}.",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }

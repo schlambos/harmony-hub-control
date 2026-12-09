@@ -862,8 +862,15 @@ function inputCommandFor(device, inputName) {
  * because resending it can turn the device off. When `haState` is supplied,
  * HA-backed devices also carry `haInfo` and a human `haHint` ("Already on ·
  * HDMI 1", "Off in Home Assistant", "State unknown").
+ *
+ * `trackedInputs` is what the hub believes each device is on
+ * (`GET /api/device-state`). A device the hub tracks carries `inputs` (its own
+ * input names) and `trackedInput` (the input, or null when the hub has none
+ * yet), so the sheet can offer "the hub thinks this is on X, it's really on
+ * Y" without sending anything. A relative-input device needs that most: it has
+ * no discrete `Input<Name>` command, so there is no input button to resend.
  */
-export function fixItDevices(activity, devices, haState = null) {
+export function fixItDevices(activity, devices, haState = null, trackedInputs = null) {
   const byId = new Map(devices.map((d) => [d.id, d]));
   const out = [];
   const seen = new Set();
@@ -888,7 +895,12 @@ export function fixItDevices(activity, devices, haState = null) {
     }
     const inputName = roles.find((r) => r.input)?.input ?? null;
     const inputCommand = inputName ? inputCommandFor(device, inputName) : null;
-    if (!powerOn && !powerToggle && !inputCommand) continue;
+    const inputs = Array.isArray(device.inputs) ? device.inputs : [];
+    // The hub tracks this device when it says so; an older hub says nothing,
+    // and a device that reports its own state is never in the map.
+    const tracked = trackedInputs != null && Object.hasOwn(trackedInputs, device.id) && inputs.length > 0;
+    const trackedInput = tracked ? trackedInputs[device.id] ?? null : null;
+    if (!powerOn && !powerToggle && !inputCommand && !tracked) continue;
     const haInfo = haState ? describeHaDeviceState(device, haState) : null;
     let haHint = null;
     if (haInfo) {
@@ -912,6 +924,9 @@ export function fixItDevices(activity, devices, haState = null) {
       inputCommand,
       haInfo,
       haHint,
+      tracked,
+      trackedInput,
+      inputs,
     });
   }
   return out;

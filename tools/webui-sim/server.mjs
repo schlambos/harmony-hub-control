@@ -201,6 +201,82 @@ function findDeviceEntry(deviceId) {
     String(entry && entry.Device && entry.Device["Id-"]) === id);
 }
 
+/* #307: what the hub believes each device is on. The sim keeps it in memory
+   and starts every device on the first input in its list, like the engine
+   does at boot; POST /api/device-state corrects it and sends nothing. */
+const simTrackedInputs = new Map();
+
+function trackedInputNames(entry) {
+  const feature = (entry?.DeviceFeatures ?? []).find((f) => String(f?.__type ?? "").includes("InputFeature"));
+  const inputs = Array.isArray(feature?.Inputs) ? feature.Inputs : [];
+  return inputs
+    .filter((input) => input?.InputName)
+    .slice()
+    .sort((a, b) => (Number(a.InputOrder) || 0) - (Number(b.InputOrder) || 0))
+    .map((input) => String(input.InputName));
+}
+
+/* A device that reports its own state is not tracked, like the hub's. */
+function simTracksInput(entry) {
+  const device = entry?.Device ?? {};
+  const autoId = String(device.AutoDetectedDevice?.Id ?? "");
+  const transport = Number(device.Transport ?? 1);
+  const network = (transport & 64) === 64 ||
+    (entry?.Commands ?? []).some((c) => (Number(c?.TransportType ?? 1) & 64) === 64);
+  if (network) return false;
+  if (autoId.startsWith("melodious-")) return false;
+  if (String(device.Manufacturer ?? "").toLowerCase().includes("home assistant")) return false;
+  return trackedInputNames(entry).length > 0;
+}
+
+function simTrackedInputMap() {
+  const out = {};
+  for (const entry of devicesWithFeatures()) {
+    if (!simTracksInput(entry)) continue;
+    const id = String(entry.Device["Id-"]);
+    out[id] = simTrackedInputs.has(id) ? simTrackedInputs.get(id) : null;
+  }
+  return out;
+}
+
+function handleDeviceStateGet(res) {
+  sendJson(res, 200, { ok: true, localOnly: true, trackedInputs: simTrackedInputMap() });
+}
+
+function handleDeviceStateSet(res, params) {
+  const deviceId = String(params.deviceId ?? "");
+  const stateName = String(params.state ?? "");
+  const value = String(params.value ?? "");
+  if (!/^\d{1,18}$/.test(deviceId) || stateName !== "Input" || !value || value.length > 64 ||
+      /["\\]/.test(value) || /[\u0000-\u001f\u007f]/.test(value)) {
+    sendError(res, 400, 'body must contain a numeric deviceId, the state "Input" and the name of an input');
+    return;
+  }
+  const entry = findDeviceEntry(deviceId);
+  if (!entry) {
+    sendError(res, 422, `the hub has no device ${deviceId}`, { localOnly: true });
+    return;
+  }
+  if (!simTracksInput(entry)) {
+    sendError(res, 422, `device ${deviceId} reports its own state`, { localOnly: true });
+    return;
+  }
+  if (!trackedInputNames(entry).includes(value)) {
+    sendError(res, 422, `device ${deviceId} has no input called ${value}`, { localOnly: true });
+    return;
+  }
+  simTrackedInputs.set(deviceId, value);
+  logEvent({ kind: "device-state", deviceId, value, sent: false });
+  sendJson(res, 200, {
+    ok: true,
+    localOnly: true,
+    deviceId,
+    state: "Input",
+    value,
+    sent: false
+  });
+}
+
 function summarizeCommand(command) {
   const keycode = command && command.KeyCode ? String(command.KeyCode) : "";
   return {
@@ -3305,6 +3381,12 @@ async function handleApi(req, res, pathname, url) {
     case "POST /api/device-settings":
       handleDeviceSettings(res, params);
       return;
+    case "GET /api/device-state":
+      handleDeviceStateGet(res);
+      return;
+    case "POST /api/device-state":
+      handleDeviceStateSet(res, params);
+      return;
     case "GET /api/ha-state":
       handleHaStateGet(res, params);
       return;
@@ -3344,6 +3426,7 @@ async function handleApi(req, res, pathname, url) {
         simSendFailures.clear();
         simPairingMarkers.clear();
         simCookies.clear();
+        simTrackedInputs.clear();
         sendJson(res, 200, { ok: true, revision: state.revision, currentActivityId: state.currentActivityId });
       } catch (error) {
         sendError(res, 500, `fixture reload failed: ${error.message}`);

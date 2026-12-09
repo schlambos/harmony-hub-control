@@ -76,6 +76,8 @@ pairing-status|sh tools/pairing-status-test/run.sh
 pairing-engine|sh tools/pairing-engine-test/run.sh
 bt-pairing-record|sh tools/bt-pairing-record-test/run.sh
 tv-routes-origin|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/test_tv_routes_origin tools/tv-routes-origin-test/test_tv_routes_origin.c && $LOGS/test_tv_routes_origin
+device-state|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/test_device_state tools/device-state-test/test_device_state.c && $LOGS/test_device_state
+webui-security|sh tools/webui-security-test/run.sh
 usb-eth-logic|cc -Wall -Wextra -Wno-deprecated-declarations -o $LOGS/test_usbeth_logic tools/usb-eth-test/test_usbeth_logic.c && $LOGS/test_usbeth_logic
 usb-eth-service|PYTHONPATH=tools/usb-eth-test python3 -m unittest test_service.ServiceTests
 usb-eth-cable|PYTHONPATH=tools/usb-eth-test python3 -m unittest test_service.CableTests
@@ -91,6 +93,7 @@ lua-androidtv-devices|luajit $LUA/codexactivity-androidtv-devices-test.lua
 lua-step-logging|luajit $LUA/codexactivity-step-logging-test.lua
 lua-outcome|luajit $LUA/codexactivity-outcome-test.lua
 lua-outcome-e2e|luajit $LUA/codexoutcome-e2e-test.lua
+lua-device-state|luajit $LUA/codexactivity-device-state-test.lua
 lua-ir-output|luajit $LUA/codexactivity-ir-output-test.lua
 lua-switch2-devices|luajit $LUA/codexactivity-switch2-devices-test.lua
 lua-webos-devices|luajit $LUA/codexactivity-webos-devices-test.lua

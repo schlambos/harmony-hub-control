@@ -119,6 +119,22 @@ export function saveDeviceScreen({ deviceId, remove = false }) {
   });
 }
 
+// What the hub believes each device is on: { trackedInputs: { "<id>": "HDMI 2"
+// | null } }. Devices that report their own state (Home Assistant, network
+// TVs) are not in it (docs/API.md "Tracked device input").
+export function getDeviceState() {
+  return request("/api/device-state");
+}
+
+// Tell the hub what a device is really on. Sends nothing: no infrared, no
+// Bluetooth, no network command; only the hub's own record changes.
+export function setDeviceState({ deviceId, value }) {
+  return request("/api/device-state", {
+    method: "POST",
+    body: { deviceId: String(deviceId), state: "Input", value: String(value) },
+  });
+}
+
 // Only the keys changed in the picker are sent; the hub keeps the other choices.
 export async function saveDeviceKeys({ deviceId, changes, reset = false }) {
   const body = reset

@@ -5838,8 +5838,11 @@ local function processRequest(raw)
     response = remoteImages.commitFavorites(request)
   elseif request.op == "RepairRemoteActivityMaps" then
     response = remoteMapRepair.run(request)
+  elseif request.op == "SetTrackedState" then
+    response = remoteMapRepair.trackedState.set(request)
   elseif request.op == "Status" then
     response = statusResponse()
+    response.trackedInputs = remoteMapRepair.trackedState.status()
   elseif request.op == "SimulateGesture" then
     -- Read-only P18 helper for editors and tests (no writes, no publish).
     local sim = simulateGestureLookup(request.mapList or {ButtonMaps = {}}, request.activityId, request.gestureKey)
@@ -7251,6 +7254,450 @@ function remoteMapRepair.activitySteps.install()
     (actionOk and actionClass.codexStepHook == true)
 end
 
+-- #307: each device's Input, remembered across hub reboots. The stock engine
+-- keeps what it believes a device is on in memory only (model/state.lua
+-- currentRelativeState / currentDiscreteState), so a restart drops every device
+-- back to the first input in its list and a TV that walks its inputs step by
+-- step then sends the wrong number of steps. This writes that belief down when
+-- it changes and puts it back before the engine asks a device for its state
+-- commands, and answers a client that wants to correct it without sending
+-- anything.
+--
+-- It all lives on remoteMapRepair.trackedState: the chunk is at Lua's 200-local
+-- limit, so this adds no local of its own.
+remoteMapRepair.trackedState = {
+  file = "/data/codex/device-state.json",
+  maxBytes = 65536, -- a bigger file is not ours; it is ignored
+  maxNameLength = 64, -- longest input name accepted from a client
+  stateId = "Input",
+  -- state.TYPE.RELATIVE in tasks/harmonyengine/model/state.lua.
+  relative = 2,
+  -- {deviceId: {Input: value}} as the hub believes it now, and as the file
+  -- last held it. A write happens only when the two differ.
+  tracked = {},
+  saved = {},
+  loaded = false,
+  -- Inside a restore: no second restore and no write.
+  applying = false,
+  -- Device ids whose saved input has been applied (or deliberately set) since
+  -- this boot. A config reload builds new device objects; the ids keep their
+  -- live values (main.lua updateDeviceStates), so they are not restored again.
+  restored = {},
+  -- The devices table the engine last built (loader/userconfigreader.lua).
+  devices = nil,
+}
+
+-- Transport bit 64: the command goes over the network (model/device.lua).
+function remoteMapRepair.trackedState.hasIp(transport)
+  if type(transport) ~= "number" then
+    return false
+  end
+  if bit then
+    return bit.band(transport, 64) == 64
+  end
+  return math.floor(transport / 64) % 2 == 1
+end
+
+-- A device that reports its own state is left alone: an IP device (transport
+-- 64, or a command that goes over the network) and a Home Assistant device
+-- know what they are really on, and a remembered belief would fight that.
+function remoteMapRepair.trackedState.isNetwork(device)
+  local ts = remoteMapRepair.trackedState
+  if type(device) ~= "table" then
+    return true
+  end
+  if ts.hasIp(device.transport) then
+    return true
+  end
+  if type(device.commands) == "table" then
+    for _, command in pairs(device.commands) do
+      if type(command) == "table" and ts.hasIp(command.transport) then
+        return true
+      end
+    end
+  end
+  return string.find(string.lower(tostring(device.manufacturer or "")), "home assistant", 1, true) ~= nil
+end
+
+function remoteMapRepair.trackedState.inputStateOf(device)
+  local ts = remoteMapRepair.trackedState
+  if type(device) ~= "table" or type(device.states) ~= "table" then
+    return nil
+  end
+  return device.states[ts.stateId]
+end
+
+-- What the engine believes the device is on: a relative state keeps an index
+-- into its values, a discrete one the value itself (model/state.lua).
+function remoteMapRepair.trackedState.valueOf(device)
+  local ts = remoteMapRepair.trackedState
+  local state = ts.inputStateOf(device)
+  if type(state) ~= "table" then
+    return nil
+  end
+  if state.type == ts.relative then
+    local index = state.currentRelativeState
+    if type(index) == "number" and type(state.values) == "table" then
+      local value = state.values[index]
+      if type(value) == "string" then
+        return value
+      end
+    end
+    return nil
+  end
+  local value = state.currentDiscreteState
+  if type(value) == "string" and value ~= "" then
+    return value
+  end
+  return nil
+end
+
+function remoteMapRepair.trackedState.listsValue(state, value)
+  if type(state) ~= "table" or type(state.values) ~= "table" then
+    return false
+  end
+  for _, item in ipairs(state.values) do
+    if item == value then
+      return true
+    end
+  end
+  return false
+end
+
+function remoteMapRepair.trackedState.copy(source)
+  local ts = remoteMapRepair.trackedState
+  local out = {}
+  for id, entry in pairs(type(source) == "table" and source or {}) do
+    if type(id) == "string" and type(entry) == "table" and type(entry[ts.stateId]) == "string" then
+      out[id] = {[ts.stateId] = entry[ts.stateId]}
+    end
+  end
+  return out
+end
+
+function remoteMapRepair.trackedState.trackedValue(id)
+  local entry = remoteMapRepair.trackedState.tracked[tostring(id)]
+  return type(entry) == "table" and entry[remoteMapRepair.trackedState.stateId] or nil
+end
+
+-- The file, once per boot. A missing file is nothing saved yet; a corrupt or
+-- oversized one is ignored with a notice and today's defaults stand.
+function remoteMapRepair.trackedState.load()
+  local ts = remoteMapRepair.trackedState
+  if ts.loaded then
+    return ts.saved
+  end
+  ts.loaded = true
+  local raw = readFile(ts.file)
+  if raw == nil then
+    ts.saved = {}
+    ts.tracked = {}
+    return ts.saved
+  end
+  if #raw > ts.maxBytes then
+    log.notice("codexactivity: ignoring an oversized device state file")
+    ts.saved = {}
+    ts.tracked = {}
+    return ts.saved
+  end
+  local ok, decoded = pcall(json.decode, raw)
+  if not ok or type(decoded) ~= "table" then
+    log.notice("codexactivity: ignoring an unreadable device state file")
+    ts.saved = {}
+    ts.tracked = {}
+    return ts.saved
+  end
+  ts.saved = ts.copy(decoded)
+  ts.tracked = ts.copy(ts.saved)
+  return ts.saved
+end
+
+-- Forget the devices the hub no longer has, so a removed device or a device
+-- that started reporting its own state does not stay in the file for ever.
+function remoteMapRepair.trackedState.prune()
+  local ts = remoteMapRepair.trackedState
+  local devices = ts.liveDevices()
+  if not devices then
+    return
+  end
+  for id in pairs(ts.tracked) do
+    local device = devices[id]
+    if type(device) ~= "table" or ts.isNetwork(device) then
+      ts.tracked[id] = nil
+    end
+  end
+end
+
+-- Write the snapshot only when it differs from what the file holds, so an
+-- activity start that leaves every input alone costs no flash write.
+function remoteMapRepair.trackedState.persist()
+  local ts = remoteMapRepair.trackedState
+  if ts.applying then
+    return false
+  end
+  ts.prune()
+  if sameValue(ts.tracked, ts.saved) then
+    return false
+  end
+  local encodedOk, encoded = pcall(json.encode, ts.tracked)
+  if not encodedOk or type(encoded) ~= "string" then
+    log.notice("codexactivity: could not encode the device state:", tostring(encoded))
+    return false
+  end
+  local wrote, writeError = writeFileAtomic(ts.file, encoded)
+  if not wrote then
+    log.notice("codexactivity: could not save the device state:", tostring(writeError))
+    return false
+  end
+  ts.saved = ts.copy(ts.tracked)
+  local count = 0
+  for _ in pairs(ts.saved) do
+    count = count + 1
+  end
+  log.notice("codexactivity: saved the tracked input of " .. count .. " device(s)")
+  return true
+end
+
+-- Note what a device is believed to be on after the engine changed it.
+function remoteMapRepair.trackedState.remember(device)
+  local ts = remoteMapRepair.trackedState
+  if ts.applying or ts.isNetwork(device) then
+    return false
+  end
+  local id = tostring(device.id or "")
+  if id == "" or type(ts.inputStateOf(device)) ~= "table" then
+    return false
+  end
+  ts.load()
+  local value = ts.valueOf(device)
+  if ts.trackedValue(id) == value then
+    return false
+  end
+  if value == nil then
+    ts.tracked[id] = nil
+  else
+    ts.tracked[id] = {[ts.stateId] = value}
+  end
+  return ts.persist()
+end
+
+-- Put a device on the input the file remembers. forceState validates the value
+-- against the device's live input list (model/device.lua) and sends nothing, so
+-- an unknown device, an unknown state and an input that no longer exists are
+-- dropped here instead of reaching the engine.
+function remoteMapRepair.trackedState.applySaved(device, mark)
+  local ts = remoteMapRepair.trackedState
+  if ts.applying or type(device) ~= "table" then
+    return false
+  end
+  local id = tostring(device.id or "")
+  if id == "" then
+    return false
+  end
+  ts.load()
+  if mark then
+    ts.restored[id] = true
+  end
+  local value = ts.trackedValue(id)
+  if value == nil then
+    return false
+  end
+  if ts.isNetwork(device) then
+    ts.tracked[id] = nil
+    return false
+  end
+  local state = ts.inputStateOf(device)
+  if not ts.listsValue(state, value) then
+    log.notice("codexactivity: device " .. id .. " no longer has the input " .. value)
+    ts.tracked[id] = nil
+    return false
+  end
+  ts.applying = true
+  local ok, err = pcall(function() device:forceState(ts.stateId, value) end)
+  ts.applying = false
+  if not ok then
+    log.notice("codexactivity: could not restore the input of device " .. id .. ":", tostring(err))
+    ts.tracked[id] = nil
+    return false
+  end
+  if ts.valueOf(device) ~= value then
+    ts.tracked[id] = nil
+    return false
+  end
+  return true
+end
+
+function remoteMapRepair.trackedState.liveDevices()
+  local ts = remoteMapRepair.trackedState
+  if type(engineAccount) == "table" and type(engineAccount.devices) == "table" then
+    return engineAccount.devices
+  end
+  if type(ts.devices) == "table" then
+    return ts.devices
+  end
+  return nil
+end
+
+-- The Input state of every device the hub tracks, as the engine now holds it.
+-- A device not restored yet gets its saved input first, so the answer is what
+-- the next activity start will use.
+function remoteMapRepair.trackedState.status()
+  local ts = remoteMapRepair.trackedState
+  ts.load()
+  local out = {}
+  local devices = ts.liveDevices()
+  if not devices then
+    return out
+  end
+  for id, device in pairs(devices) do
+    if type(device) == "table" and not ts.isNetwork(device) and
+        type(ts.inputStateOf(device)) == "table" then
+      local key = tostring(id)
+      if not ts.restored[key] then
+        ts.applySaved(device, true)
+      end
+      out[key] = ts.valueOf(device) or json.null
+    end
+  end
+  return out
+end
+
+-- SetTrackedState: tell the hub what a device is really on. No infrared, no
+-- Bluetooth, no network: the engine's belief is set and saved, nothing else.
+function remoteMapRepair.trackedState.set(request)
+  local ts = remoteMapRepair.trackedState
+  local id = normalizedId(request.deviceId)
+  if not id then
+    return {ok = false, localOnly = true, error = "deviceId must be a device ID"}
+  end
+  if request.state ~= ts.stateId then
+    return {ok = false, localOnly = true, error = "only the Input state can be set"}
+  end
+  local value = request.value
+  if type(value) ~= "string" or value == "" or #value > ts.maxNameLength then
+    return {ok = false, localOnly = true, error = "value must be the name of an input"}
+  end
+  local devices = ts.liveDevices()
+  if not devices then
+    return {ok = false, localOnly = true, error = "the hub's engine has not loaded its devices yet"}
+  end
+  local device = devices[id]
+  if type(device) ~= "table" then
+    return {ok = false, localOnly = true, error = "the hub has no device " .. id}
+  end
+  if ts.isNetwork(device) then
+    return {ok = false, localOnly = true, error = "device " .. id .. " reports its own state"}
+  end
+  local state = ts.inputStateOf(device)
+  if type(state) ~= "table" then
+    return {ok = false, localOnly = true, error = "device " .. id .. " has no inputs"}
+  end
+  if not ts.listsValue(state, value) then
+    return {ok = false, localOnly = true, error = "device " .. id .. " has no input called " .. value}
+  end
+  ts.load()
+  ts.restored[id] = true
+  local ok, err = pcall(function() device:forceState(ts.stateId, value) end)
+  if not ok then
+    return {ok = false, localOnly = true, error = "the hub could not set that input: " .. tostring(err)}
+  end
+  if ts.valueOf(device) ~= value then
+    return {ok = false, localOnly = true, error = "the hub refused that input"}
+  end
+  ts.remember(device)
+  log.notice("codexactivity: device " .. id .. " is now tracked on " .. value .. " (nothing sent)")
+  return {
+    ok = true,
+    localOnly = true,
+    deviceId = id,
+    state = ts.stateId,
+    value = value,
+    sent = false
+  }
+end
+
+-- Restore before the engine reads the belief: the first time a device is asked
+-- for its state commands this boot, the saved input is put back.
+function remoteMapRepair.trackedState.wrapStateCommands(original)
+  return function(self, stateId, value, list, helpStage)
+    local ts = remoteMapRepair.trackedState
+    if type(self) == "table" and not ts.applying then
+      local id = tostring(self.id or "")
+      if id ~= "" and not ts.restored[id] and type(ts.inputStateOf(self)) == "table" then
+        ts.applySaved(self, true)
+      end
+    end
+    local a, b, c, d = original(self, stateId, value, list, helpStage)
+    ts.remember(self)
+    return a, b, c, d
+  end
+end
+
+-- A deliberate set (an activity's power-on reset, or SetTrackedState) wins over
+-- the file; what it leaves behind is saved.
+function remoteMapRepair.trackedState.wrapForceState(original)
+  return function(self, stateId, value)
+    local ts = remoteMapRepair.trackedState
+    if type(self) == "table" and not ts.applying and stateId == ts.stateId then
+      local id = tostring(self.id or "")
+      if id ~= "" then
+        ts.restored[id] = true
+      end
+    end
+    local result = original(self, stateId, value)
+    ts.remember(self)
+    return result
+  end
+end
+
+-- A fresh configuration load: hand back the devices with the saved inputs on.
+-- On a reload the engine copies the live values onto the new objects right
+-- after this returns (main.lua updateDeviceStates), so a running hub keeps
+-- what it believes.
+function remoteMapRepair.trackedState.wrapDevicesConfiguration(original)
+  return function(jsonData)
+    local devices = original(jsonData)
+    local ts = remoteMapRepair.trackedState
+    if type(devices) == "table" then
+      ts.devices = devices
+      ts.load()
+      for _, device in pairs(devices) do
+        if type(device) == "table" then
+          ts.applySaved(device, false)
+        end
+      end
+    end
+    return devices
+  end
+end
+
+function remoteMapRepair.trackedState.install()
+  local ts = remoteMapRepair.trackedState
+  local installed = false
+  local deviceOk, deviceClass = pcall(require, "tasks.harmonyengine.model.device")
+  if deviceOk and type(deviceClass) == "table" and not deviceClass.codexTrackedStateHook then
+    if type(deviceClass.getStateCommands) == "function" then
+      deviceClass.getStateCommands = ts.wrapStateCommands(deviceClass.getStateCommands)
+      installed = true
+    end
+    if type(deviceClass.forceState) == "function" then
+      deviceClass.forceState = ts.wrapForceState(deviceClass.forceState)
+      installed = true
+    end
+    if installed then
+      deviceClass.codexTrackedStateHook = true
+    end
+  end
+  local readerOk, reader = pcall(require, "tasks.harmonyengine.loader.userconfigreader")
+  if readerOk and type(reader) == "table" and not reader.codexTrackedStateHook and
+      type(reader.getDevicesConfiguration) == "function" then
+    reader.getDevicesConfiguration = ts.wrapDevicesConfiguration(reader.getDevicesConfiguration)
+    reader.codexTrackedStateHook = true
+    installed = true
+  end
+  return installed
+end
+
 local function start()
   if melodiousOff() then
     return false
@@ -7269,6 +7716,12 @@ local function start()
     log.error("codexactivity: activity step logging failed:", tostring(stepsInstalled))
   elseif stepsInstalled then
     log.notice("codexactivity: activity step logging installed")
+  end
+  local trackedOk, trackedInstalled = pcall(remoteMapRepair.trackedState.install)
+  if not trackedOk then
+    log.notice("codexactivity: tracked input hooks failed:", tostring(trackedInstalled))
+  elseif trackedInstalled then
+    log.notice("codexactivity: tracked input hooks installed")
   end
   if not workerTask then
     workerTask = system.addTask("codexactivity", workerLoop)
