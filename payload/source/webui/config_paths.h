@@ -120,18 +120,28 @@
  * flash costs mtd4 (every /cache write on 6.18) or mtd5, and an uncapped one
  * eventually fills the partition the hub boots from. The one file kept on
  * flash is BREADCRUMB_LOG, so the evidence of why a hub rebooted survives. */
+#ifndef INIT_LOG
 #define INIT_LOG "/var/volatile/codex-init.log"
+#endif
 #define INIT_LOG_MAX_BYTES 32768
+#ifndef RECOVERY_LOG
 #define RECOVERY_LOG "/var/volatile/codex-recovery.log"
+#endif
 #define RECOVERY_LOG_MAX_BYTES 32768
+#ifndef BTHID_KEYBOARD_LOG
 #define BTHID_KEYBOARD_LOG "/var/volatile/codex-bthid-keyboard.log"
+#endif
 #define BTHID_KEYBOARD_LOG_MAX_BYTES 32768
+#ifndef IR_EVENT_LOG
 #define IR_EVENT_LOG "/var/volatile/codex-ir-events.log"
+#endif
 #define IR_EVENT_MAX_BYTES 65536
 /* The flash breadcrumb: one line per boot plus every error-level Melodious
  * line, appended in batches by codex_breadcrumb.sh and trimmed to the newest
  * 32 KB. Never written per IR send or per poll. */
+#ifndef BREADCRUMB_LOG
 #define BREADCRUMB_LOG "/data/codex/last-boot.log"
+#endif
 #define BREADCRUMB_LOG_MAX_BYTES 32768
 /* codex_breadcrumb.sh's boot line needs the Melodious version, which is
  * compiled in here and readable nowhere else on the hub. RAM, so publishing it

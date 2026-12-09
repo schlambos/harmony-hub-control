@@ -21,6 +21,7 @@
 #include "routes_tv_lan.h"
 #include "semjson.h"
 #include "sysconfig.h"
+#include "sysread.h"
 
 #define FUZZ_WEAK __attribute__((weak))
 
@@ -52,6 +53,12 @@ FUZZ_WEAK int load_hub_id(char *hub_id, size_t hub_id_len) {
 }
 FUZZ_WEAK int harmony_hbus_call(const char *command, const char *params, char *reply, size_t reply_len) {
     (void)command; (void)params; if (reply && reply_len) reply[0] = 0; return -1;
+}
+FUZZ_WEAK int hub_engine_call(const char *hub_id, const char *command, const char *params, char *reply, size_t reply_len) {
+    (void)hub_id; (void)command; (void)params; if (reply && reply_len) reply[0] = 0; return -1;
+}
+FUZZ_WEAK int hub_engine_call_helper(const char *hub_id, const char *command, const char *params, char *reply, size_t reply_len) {
+    (void)hub_id; (void)command; (void)params; if (reply && reply_len) reply[0] = 0; return -1;
 }
 FUZZ_WEAK int spawn_detached(const char *cmd) { (void)cmd; return -1; }
 FUZZ_WEAK int run_hal_json(const char *cmd_name, const char *params_json, int timeout, char *out, size_t outlen) {
@@ -236,4 +243,27 @@ FUZZ_WEAK void read_ha_state_snapshot(long *v, int *s, char **st, size_t *stl) {
 FUZZ_WEAK int favorites_device_ok(const char *id) { (void)id; return 0; }
 FUZZ_WEAK int stage_png_text(const char *t, unsigned long w, unsigned long h, const char *p, const char *wh, char *m, size_t ml) {
     (void)t; (void)w; (void)h; (void)p; (void)wh; if (m && ml) m[0] = 0; return -1;
+}
+
+/* sysread.h: the direct reads never run in a fuzz target. */
+FUZZ_WEAK int sys_uname_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
+FUZZ_WEAK int sys_meminfo_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
+FUZZ_WEAK int sys_mounts_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
+FUZZ_WEAK int sys_processes_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
+FUZZ_WEAK int sys_ifconfig_text(const char *ifname, char *out, size_t outlen) {
+    (void)ifname; if (out && outlen) out[0] = 0; return -1;
+}
+FUZZ_WEAK int sys_info_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
+FUZZ_WEAK int sys_log_tail(const char *path, int lines, char *out, size_t outlen) {
+    (void)path; (void)lines; if (out && outlen) out[0] = 0; return -1;
+}
+FUZZ_WEAK int sys_ram_log_sections(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
+FUZZ_WEAK int sys_breadcrumb_section(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
+FUZZ_WEAK int sys_backup_stamp(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
+FUZZ_WEAK int sys_copy_file(const char *src, const char *dst) { (void)src; (void)dst; return -1; }
+FUZZ_WEAK int md5_buffer_hex(const unsigned char *data, size_t len, char *out, size_t outlen) {
+    (void)data; (void)len; if (out && outlen) out[0] = 0; return -1;
+}
+FUZZ_WEAK int md5_file_hex(const char *path, char *out, size_t outlen) {
+    (void)path; if (out && outlen) out[0] = 0; return -1;
 }

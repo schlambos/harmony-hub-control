@@ -164,6 +164,7 @@ void backup_settings(void) {
     /* Settings backups hold plaintext secrets (and the Logitech account
        files, which hold tokens): prune them like the other resource backups
        (newest few) and keep the copies owner-only (B14). */
+    mkdir(RESOURCE_BACKUP_DIR, 0755);
     prune_settings_backups(4);
     if (sys_backup_stamp(stamp, sizeof(stamp)) == 0) {
         snprintf(dir, sizeof(dir), "%s/settings_%s", RESOURCE_BACKUP_DIR, stamp);

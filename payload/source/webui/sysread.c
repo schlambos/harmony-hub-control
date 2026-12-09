@@ -444,7 +444,7 @@ int sys_log_tail(const char *path, int lines, char *out, size_t outlen) {
     out[0] = 0;
     if (!path || lines <= 0) return -1;
     fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
+    if (fd < 0) return 0; /* `awk ... 2>/dev/null` printed nothing */
     if (fstat(fd, &st) != 0 || st.st_size <= 0) {
         close(fd);
         return 0; /* an empty file has no lines, like awk's */
