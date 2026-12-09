@@ -1756,12 +1756,13 @@ end
 -- aliases find, and every other command on screen in the device's order,
 -- one to a slot, so no two buttons share an IndexInMenu. Buttons that keep
 -- their key or command keep their ButtonId.
-local function touchScreenMap(entry, old, template, alloc, ensureSoft)
+local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChanges, resetKeys)
   local deviceId = normalizedId(entry.Device["Id-"])
-  local commands, commandsByKey, seenNames = {}, {}, {}
+  local commands, commandsByKey, commandsByName, seenNames = {}, {}, {}, {}
   for i, command in ipairs(type(entry.Commands) == "table" and entry.Commands or {}) do
     if i % 64 == 0 then keepAlive() end
     if type(command) == "table" and type(command.Name) == "string" and command.Name ~= "" then
+      commandsByName[command.Name] = commandsByName[command.Name] or command
       local name = string.lower(command.Name)
       if not seenNames[name] then
         seenNames[name] = true
@@ -1771,8 +1772,39 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft)
       end
     end
   end
-  if not deviceId or (#commands == 0 and not ensureSoft) then
+  if not deviceId or (#commands == 0 and not (ensureSoft or keyChanges or resetKeys)) then
     return nil, "the device has no commands to put on its screen"
+  end
+  -- MapList is also the sync resource. The stock readers consume Buttons;
+  -- the map-level field records our choices even when there's no hard button.
+  -- False means explicitly cleared. A missing command leaves the key blank
+  -- and keeps the choice in case that command comes back.
+  local overrides, validKeys = {}, {}
+  for _, key in ipairs(TOUCH_SCREEN_KEYS) do
+    local name = key[1]
+    validKeys[name] = true
+    if not resetKeys and old and type(old.MelodiousDeviceKeyOverrides) == "table" then
+      local choice = old.MelodiousDeviceKeyOverrides[name]
+      if type(choice) == "string" or choice == false then overrides[name] = choice end
+    end
+  end
+  for key, change in pairs(keyChanges or {}) do
+    -- Only screen remotes have device maps. Smart Control's separate hard-key
+    -- set is for its activity maps, and includes keys (e.g. digits) not here.
+    if not validKeys[key] then return nil, "hardKeys contains a key not supported in Touch device mode" end
+    if type(change) ~= "table" or change == json.null then
+      return nil, "hardKeys." .. key .. " must specify command or clear"
+    end
+    for field in pairs(change) do
+      if field ~= "command" and field ~= "clear" then return nil, "unexpected field in hardKeys." .. key end
+    end
+    if change.clear == true and change.command == nil then
+      overrides[key] = false
+    elseif change.clear == nil and type(change.command) == "string" and commandsByName[change.command] then
+      overrides[key] = change.command
+    else
+      return nil, "hardKeys." .. key .. " must clear the key or name a command on this device"
+    end
   end
   local oldIds = {}
   for i, button in ipairs(old and type(old.Buttons) == "table" and old.Buttons or {}) do
@@ -1806,8 +1838,10 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft)
   local hard, onKey = {}, {}
   for _, key in ipairs(TOUCH_SCREEN_KEYS) do
     local command = screenCommandFor(commandsByKey, key[1], key[2])
+    -- Keep deriving soft buttons from the default aliases, just as before.
+    if command then onKey[command] = true end
+    if overrides[key[1]] ~= nil then command = commandsByName[overrides[key[1]]] end
     if command then
-      onKey[command] = true
       -- P11 Option B: one-shot commands get a self-long so the hub fires
       -- exactly once per press (proven S1/S6 on hard and soft rows).
       local longPress = json.null
@@ -1831,7 +1865,8 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft)
     if i % 64 == 0 then keepAlive() end
     -- A device whose commands all matched physical keys still needs a row
     -- on the screen. Keep one hard-key command as a touch target too.
-    if not onKey[command] or (ensureSoft and i == #commands and #buttons == 0) then
+    if not onKey[command] or
+        ((ensureSoft or (#hard == 0 and next(overrides))) and i == #commands and #buttons == 0) then
       local longPress = json.null
       if isOneShotCommand(command.Name) then
         longPress = commandAction(command, 2)
@@ -1868,6 +1903,7 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft)
     ["SurfaceId-"] = surface["SurfaceId-"] or json.null,
     Buttons = buttons
   }
+  if next(overrides) then map.MelodiousDeviceKeyOverrides = overrides end
   for _, button in ipairs(buttons) do
     if not button.ButtonId then
       return nil, "no free button IDs are left"
@@ -2079,7 +2115,7 @@ local function gestureWarningsForActivity(mapList, activityId)
   return out
 end
 
--- Make, rebuild or remove one device's Touch screen. Only MapList changes,
+-- Make, rebuild, edit keys or remove one device's Touch screen. Only MapList changes,
 -- with a new etag, so the Touch pulls just that list.
 local function commitDeviceScreen(request)
   if not blockerActive() then
@@ -2120,11 +2156,33 @@ local function commitDeviceScreen(request)
       error = "device " .. deviceId .. " keeps the Touch screen Logitech made for it"
     }
   end
+  local keyChanges, resetKeys = request.hardKeys, request.resetKeys
+  if keyChanges ~= nil and (type(keyChanges) ~= "table" or keyChanges == json.null) then
+    return {ok = false, localOnly = true, error = "hardKeys must be an object"}
+  end
+  if resetKeys ~= nil and type(resetKeys) ~= "boolean" then
+    return {ok = false, localOnly = true, error = "resetKeys must be a boolean"}
+  end
+  if (keyChanges or resetKeys) and (request.remove == true or (keyChanges and resetKeys)) then
+    return {ok = false, localOnly = true, error = "edit, reset and remove are separate operations"}
+  end
+  if (keyChanges or resetKeys) and not old then
+    return {ok = false, localOnly = true, error = "make a remote screen for this device before editing its keys"}
+  end
   local map
   if request.remove ~= true then
     local entry = deviceEntry(snapshots.DeviceList.resource, deviceId)
     if not entry then
       return {ok = false, localOnly = true, error = "DeviceList has no device " .. deviceId}
+    end
+    if keyChanges or resetKeys then
+      local auto = entry.Device.AutoDetectedDevice
+      local family = type(auto) == "table" and type(auto.Id) == "string" and auto.Id:match("^melodious%-(%w+)%-")
+      local manufacturer = string.lower(tostring(entry.Device.Manufacturer or ""))
+      if family == "ha" or family == "androidtv" or family == "switch2" or family == "webos" or family == "bt" or
+          string.find(manufacturer, "home assistant", 1, true) then
+        return {ok = false, localOnly = true, error = "this device's remote screen is managed by its integration"}
+      end
     end
     -- With no screen to copy the surface from (a hub set up offline, where
     -- no cloud sync ever wrote a Logitech 16417 map, #297), a paired screen
@@ -2147,7 +2205,7 @@ local function commitDeviceScreen(request)
     map, mapError = touchScreenMap(entry, old, template, identityAllocator(
       snapshots.ActivityList.resource, oldMaps.resource,
       snapshots.FunctionList.resource, snapshots.DeviceList.resource
-    ), old and old.MelodiousAutoDeviceMap == true)
+    ), old and old.MelodiousAutoDeviceMap == true, keyChanges, resetKeys)
     if not map then
       return {ok = false, localOnly = true, error = mapError}
     end
@@ -2168,6 +2226,7 @@ local function commitDeviceScreen(request)
     hardKeys = summary.hardKeys,
     onScreen = summary.onScreen
   }
+  if keyChanges or resetKeys then result.keysEdited = true end
   if request.dryRun == true or not result.changed then
     result.dryRun = request.dryRun == true
     return result

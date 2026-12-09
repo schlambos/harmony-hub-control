@@ -433,7 +433,7 @@ def process_ha_devices(request_id, request):
 def process_device_screen(request_id, request):
     # The real screen builder runs in codexactivity.lua (tested under
     # luajit). This stand-in proves the plumbing: the device ID and the
-    # remove and dryRun flags arrive, and the reply is the body.
+    # remove/dryRun flags and key edits arrive, and the reply is the body.
     device_id = request.get("deviceId")
     if device_id == "0":
         writer_respond(request_id, False, "DeviceList has no device 0")
@@ -441,6 +441,8 @@ def process_device_screen(request_id, request):
         return
     remove = request.get("remove") is True
     dry_run = request.get("dryRun") is True
+    hard_keys = request.get("hardKeys")
+    reset_keys = request.get("resetKeys") is True
     writer_respond(request_id, True, extra={
         "localOnly": True,
         "deviceId": device_id,
@@ -448,9 +450,11 @@ def process_device_screen(request_id, request):
         "changed": True,
         "removed": remove,
         "hardKeys": [] if remove else ["VolumeUp"],
+        "keysEdited": hard_keys is not None or reset_keys,
         "onScreen": 0 if remove else 1,
     })
-    add_event("device-screen", deviceId=device_id, remove=remove, dryRun=dry_run)
+    add_event("device-screen", deviceId=device_id, remove=remove, dryRun=dry_run,
+              hardKeys=hard_keys, resetKeys=reset_keys)
 
 
 def process_commit_request():

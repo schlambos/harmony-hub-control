@@ -3,6 +3,8 @@
    limits and parsers in payload/source/codex_webui.c so the client can
    pre-validate before the hub's byte-for-byte parsers get the request. */
 
+import { BUTTON_KEY_BY_LABEL } from "../remote-layout.js";
+
 /* Buffer sizes in codex_webui.c are declared one larger than the usable
    label length (form_value NUL-terminates), so the ceilings here are the
    declared size minus one. MAX_* constants are copied verbatim. */
@@ -416,13 +418,36 @@ export function touchScreenState(config, deviceId, { screenRemotePaired = false 
   const id = String(deviceId);
   const maps = config?.mapList?.ButtonMaps ?? [];
   const entry = (config?.deviceList?.DevicesWithFeatures ?? []).find((d) => String(d?.Device?.["Id-"]) === id);
-  const screen = maps.find((m) => m?.ButtonMapIdentifier === `16417Device${id}`);
+  const screen = touchScreenMap(config, id);
   if (screen && !(Number(screen["ButtonMapId-"]) > TOUCH_SCREEN_MAP_FLOOR)) return "logitech";
   if (/^melodious-(ha|androidtv|switch2|webos|bt)-/.test(String(entry?.Device?.AutoDetectedDevice?.Id ?? ""))) return "managed";
   if (screen) return "made";
   const hasTouch = maps.some((m) => /^16417/.test(String(m?.ButtonMapIdentifier ?? "")) &&
     m?.["SurfaceId-"] != null && m?.["RemoteId-"] != null);
   return hasTouch || screenRemotePaired ? "none" : "no-touch";
+}
+
+function touchScreenMap(config, deviceId) {
+  return config?.mapList?.ButtonMaps?.find((m) => m?.ButtonMapIdentifier === `16417Device${deviceId}`);
+}
+
+// Device mode uses the 16417 set (including Home); digits are soft buttons.
+const DEVICE_SCREEN_KEYS = Object.entries({ ...BUTTON_KEY_BY_LABEL, Home: "Home" })
+  .filter(([, key]) => !key.startsWith("Number"))
+  .map(([label, key]) => [label, key === "Dvr" ? "DVR" : key]);
+
+export function touchScreenKeyRows(config, deviceId) {
+  const map = touchScreenMap(config, deviceId);
+  const commands = new Map((map?.Buttons ?? [])
+    .filter((b) => b?.__type?.includes("HardRemoteButton") && String(b.ButtonAction?.["DeviceId-"]) === String(deviceId))
+    .map((b) => [b.ButtonKey, b.ButtonAction.CommandName]));
+  const overrides = map?.MelodiousDeviceKeyOverrides ?? {};
+  return DEVICE_SCREEN_KEYS.map(([label, key]) => ({
+    label,
+    key,
+    command: commands.get(key) ?? null,
+    overridden: Object.hasOwn(overrides, key),
+  }));
 }
 
 /* Whether hal's rf.info reply (GET /api/remotes `reply`: the raw text

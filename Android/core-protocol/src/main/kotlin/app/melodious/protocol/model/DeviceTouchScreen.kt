@@ -4,8 +4,11 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 /** Where a device's Touch screen (`16417Device<id>`) comes from; see [DeviceTouchScreens.state]. */
 enum class DeviceTouchScreen {
@@ -21,20 +24,29 @@ enum class DeviceTouchScreen {
     NO_TOUCH,
 }
 
+data class DeviceScreenKey(val key: String, val label: String, val command: String?, val overridden: Boolean)
+
 /**
  * Device screens on Harmony remotes with a screen. The hub builds them from a device's commands
  * (`POST /api/device-screen`); same rules as the web UI's touchScreenState in ir-model.js.
  */
 object DeviceTouchScreens {
+    const val SYNC_NOTE = "A remote with a screen picks up changes on its next sync."
+
     /** Logitech issued every map ID at or below this (codexactivity.lua). */
     private const val MAP_ID_FLOOR = 52944089L
 
     private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
     private fun JsonObject.present(key: String): Boolean = this[key] != null && this[key] !is JsonNull
+    private fun maps(snapshot: HubConfigSnapshot): List<JsonObject> =
+        (snapshot.mapList["ButtonMaps"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+
+    private fun screen(maps: List<JsonObject>, deviceId: String): JsonObject? =
+        maps.firstOrNull { it.text("ButtonMapIdentifier") == "16417Device$deviceId" }
 
     fun state(snapshot: HubConfigSnapshot, deviceId: String, pairedRemoteEquadIds: List<String> = emptyList()): DeviceTouchScreen {
-        val maps = (snapshot.mapList["ButtonMaps"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
-        val screen = maps.firstOrNull { it.text("ButtonMapIdentifier") == "16417Device$deviceId" }
+        val maps = maps(snapshot)
+        val screen = screen(maps, deviceId)
         if (screen != null && ((screen["ButtonMapId-"] as? JsonPrimitive)?.longOrNull ?: 0L) <= MAP_ID_FLOOR) {
             return DeviceTouchScreen.LOGITECH
         }
@@ -55,8 +67,38 @@ object DeviceTouchScreens {
         return if (hasTouch || "16417" in pairedRemoteEquadIds) DeviceTouchScreen.NONE else DeviceTouchScreen.NO_TOUCH
     }
 
+    fun keyRows(snapshot: HubConfigSnapshot, deviceId: String): List<DeviceScreenKey> {
+        val screen = screen(maps(snapshot), deviceId)
+        val overrides = screen?.get("MelodiousDeviceKeyOverrides") as? JsonObject
+        val commands = (screen?.get("Buttons") as? JsonArray).orEmpty().mapNotNull { value ->
+            val button = value as? JsonObject ?: return@mapNotNull null
+            if (button.text("__type")?.contains("HardRemoteButton") != true) return@mapNotNull null
+            val action = button["ButtonAction"] as? JsonObject ?: return@mapNotNull null
+            if (action.text("DeviceId-") != deviceId) return@mapNotNull null
+            val key = button.text("ButtonKey") ?: return@mapNotNull null
+            key to action.text("CommandName")
+        }.toMap()
+        // Digits are soft buttons on the 16417. Home is specific to the device screen.
+        return (RemoteLayout.BUTTON_KEY_BY_LABEL + ("Home" to "Home")).mapNotNull { (label, buttonKey) ->
+            if (buttonKey.startsWith("Number")) return@mapNotNull null
+            val key = if (buttonKey == "Dvr") "DVR" else buttonKey
+            DeviceScreenKey(key, label, commands[key], overrides?.containsKey(key) == true)
+        }
+    }
+
     /** Body for `POST /api/device-screen`. */
     fun requestBody(deviceId: String, remove: Boolean): JsonObject = JsonObject(
         mapOf("deviceId" to JsonPrimitive(deviceId), "remove" to JsonPrimitive(remove))
     )
+
+    /** Only changed keys are sent; a null command is an explicit Clear. */
+    fun keyRequestBody(deviceId: String, changes: Map<String, String?>, reset: Boolean): JsonObject = buildJsonObject {
+        put("deviceId", deviceId)
+        if (reset) put("resetKeys", true)
+        else putJsonObject("hardKeys") {
+            for ((key, command) in changes) putJsonObject(key) {
+                if (command == null) put("clear", true) else put("command", command)
+            }
+        }
+    }
 }
