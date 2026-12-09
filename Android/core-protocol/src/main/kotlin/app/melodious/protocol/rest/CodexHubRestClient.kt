@@ -282,6 +282,35 @@ class CodexHubRestClient(
         }
 
     /**
+     * `GET /api/device-state`: what the hub believes each device is on. One entry per device the hub
+     * tracks, its input or null when the hub has none yet; devices that report their own state
+     * (Home Assistant, network TVs) are not in it. An older hub answers with an empty map.
+     */
+    suspend fun getDeviceState(endpoint: HubEndpoint): Map<String, String?> = withContext(Dispatchers.IO) {
+        val tracked = getJson(endpoint, "/api/device-state")["trackedInputs"] as? JsonObject
+            ?: return@withContext emptyMap()
+        tracked.mapValues { (_, value) -> (value as? JsonPrimitive)?.contentOrNull }
+    }
+
+    /**
+     * `POST /api/device-state`: tell the hub what a device is really on. Sends nothing: no infrared,
+     * no Bluetooth, no network command; only the hub's own record changes (#307).
+     */
+    suspend fun setTrackedState(endpoint: HubEndpoint, deviceId: String, value: String): JsonObject =
+        withContext(Dispatchers.IO) {
+            postJson(
+                endpoint,
+                "/api/device-state",
+                buildJsonObject {
+                    put("deviceId", deviceId)
+                    put("state", "Input")
+                    put("value", value)
+                },
+                writerClient,
+            )
+        }
+
+    /**
      * `POST /api/ir-send`: Dispatches a single IR or Bluetooth HID command through the hub.
      */
     suspend fun irSend(

@@ -321,6 +321,47 @@ on the hub". Success is `200`
 with `saved: true` and `localOnly: true`. An invalid body gives `400`; a
 writer refusal gives `422`; a writer that cannot be reached gives `503`.
 
+## Tracked device input (what the hub believes a device is on)
+
+The hub only tracks what it believes each device is doing; a TV that walks
+its inputs step by step sends the wrong number of steps when that belief is
+wrong. The hub saves each device's Input when it changes
+(`/data/codex/device-state.json`, written atomically and only on a change)
+and puts it back after a restart.
+
+Read what the hub believes (`render_device_state_get_json()`):
+
+```text
+GET /api/device-state
+```
+
+```json
+{"ok":true,"localOnly":true,"trackedInputs":{"12345678":"HDMI 2","87654321":null}}
+```
+
+`trackedInputs` has one entry per device the hub tracks: its input, or
+`null` when the hub has no input for it yet. Devices that report their own
+state (Home Assistant, network TVs, anything on transport 64) are not in it.
+The answer comes from the offline writer's `Status` operation; a hub whose
+plugin has no such field answers with an empty map.
+
+Correct it without sending anything (`render_device_state_json()`):
+
+```text
+POST /api/device-state
+Content-Type: application/json
+
+{"deviceId":"12345678","state":"Input","value":"HDMI 2"}
+```
+
+All three fields are top-level plain strings: a numeric `deviceId`, the
+state `"Input"`, and the name of one of the device's own inputs (1 to 64
+printable bytes, no quote and no backslash). The request goes to the
+offline writer as `SetTrackedState`, which sets the engine's tracked input
+and saves it. **No infrared, Bluetooth or network command is sent.**
+A device that is unknown, has no inputs, or reports its own state is
+refused with `422` and the writer's reason; a malformed body gives `400`.
+
 ## Home Assistant devices
 
 Replace the hub's Home Assistant devices (`render_ha_devices_json()`):
@@ -2052,6 +2093,7 @@ carries.
 | POST | `/api/activity-save` | `render_activity_save_json()` |
 | GET, POST | `/api/activity-restrictions` | `render_activity_restrictions_json()`, `render_activity_restrictions_set_json()` |
 | POST | `/api/device-settings` | `render_device_settings_json()` |
+| GET, POST | `/api/device-state` | `render_device_state_get_json()`, `render_device_state_json()` |
 | POST | `/api/ha-devices` | `render_ha_devices_json()` |
 | GET, POST | `/api/ha-state` | `render_ha_state_get_json()`, `render_ha_state_post_json()` |
 | POST | `/api/androidtv/devices` | `render_androidtv_devices_json()` |
