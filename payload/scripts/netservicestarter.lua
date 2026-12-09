@@ -425,8 +425,11 @@ end
 -- directBroadcast/sendResponse; directResponse stays on sendMessage).
 -- Firmware 4.11.6 lacks broadcastMessageNoWarning and keeps stock behaviour.
 local function installBroadcastEventWrap()
+  -- The engine's task sandbox (works/sandbox.lua) has no rawget or rawset:
+  -- calling either kills this task before it starts the network services
+  -- (#362). Plain indexing is enough here: nothing defines this key globally.
   if type(connectUtils) ~= "table" or
-      rawget(connectUtils, "__codexFireAndForgetBroadcast") == true then
+      connectUtils.__codexFireAndForgetBroadcast == true then
     return
   end
   if type(system.broadcastMessageNoWarning) ~= "function" then
@@ -448,7 +451,7 @@ local function installBroadcastEventWrap()
       response = response
     })
   end
-  rawset(connectUtils, "__codexFireAndForgetBroadcast", true)
+  connectUtils.__codexFireAndForgetBroadcast = true
   log.notice("codex fire-and-forget broadcastEvent installed")
 end
 
@@ -2311,7 +2314,12 @@ local function noteAddrEvents(events)
 end
 
 if not melodiousOff() then
-  installBroadcastEventWrap()
+  -- pcall'd: the wrap is an optimisation, and an error here kills this task
+  -- before it starts the network services (#362).
+  local wrapOk, wrapErr = pcall(installBroadcastEventWrap)
+  if not wrapOk then
+    log.notice("codex broadcast wrap failed:", tostring(wrapErr))
+  end
   installProvisionLogging()
   -- Blank-hub boot fixes (#172): normalize a string remoteId before
   -- hbushttpserverconnector loads below (either branch), and seed a

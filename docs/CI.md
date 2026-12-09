@@ -59,7 +59,7 @@ and launches the built app against the simulator.
 the hygiene and shell checks, the installer contract, the BusyBox links, the
 release tools, the Docker manager, `hub-root` and hardware-regression offline
 tests, Bluetooth and Home Assistant checks, USB Ethernet, the HBus and activity
-checks, and the 25 Lua suites (`lua-*`, covering `codexactivity.lua`,
+checks, and the Lua suites (`lua-*`, covering `codexactivity.lua`,
 `netservicestarter.lua`, and `codexmqtt.lua`). Run it the same way before you
 push:
 
@@ -69,6 +69,24 @@ sh tools/ci/run_suites.sh sim 'lua-*'   # only some
 ```
 
 Every suite runs even after one fails, so one run shows every failure.
+
+`engine-boot` (`tools/engine-boot-test/run.sh`) starts the hub's own Lua
+engine with our Lua in it: the stock MIPS `/usr/bin/lua` and `/opt/luaworks`
+from the 4.15.600 firmware under `qemu-mips`, in a chroot inside a Docker
+container, with `netservicestarter.lua`, `codexactivity.lua` and
+`codexmqtt.lua` installed where the installer puts them. It fails on any Lua
+error in the engine log, on an engine that never opens its local API port
+(8088), and when the shipped `codex_hbus` cannot load both plugins or read the
+current activity. It takes about 15 seconds. The firmware is Logitech's and
+is never in the repository, so **in CI, and in any checkout without
+`re/rootfs-pristine` (or `STOCK_ROOTFS_DIR`), it reports SKIP and passes**: run
+the suites on a machine that has the firmware before merging a change to
+`payload/scripts/`, `payload/activity/` or `payload/mqtt/`. With the firmware
+present it needs a running Docker, and fails without one. `hal` is not
+running in it, so it shows nothing about IR, RF, Bluetooth or the LED.
+`lua-sandbox-globals` is the part of the same guard that does run in CI: it
+fails when `netservicestarter.lua` uses a global the engine's task sandbox
+does not provide (issue #362).
 
 The list also holds `hwreg-offline`, the hardware regression suite's offline
 unit tests (`tools/hw-regression/`); they need no hub. The live suite itself
