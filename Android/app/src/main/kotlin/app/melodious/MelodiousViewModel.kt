@@ -162,6 +162,8 @@ data class MelodiousUiState(
     val configSnapshot: HubConfigSnapshot? = null,
     /** Live Home Assistant device state from the hub; null until the hub has sent any. */
     val haState: HaStateEnvelope? = null,
+    /** What the hub believes each device is on (#307); null until asked, empty on an older hub. */
+    val trackedInputs: Map<String, String?>? = null,
     val currentActivityId: String = "-1",
     /** Activity the user asked to start (or "-1" for power off) while the hub is still switching. */
     val pendingActivityId: String? = null,
@@ -1688,6 +1690,33 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     fun sendFix(deviceId: String, command: DeviceCommand) {
         val device = _uiState.value.device(deviceId) ?: return
         dispatchCommand(device.id, device.name, command.name, command.functionId, activityId = null, successMessage = "Sent ${command.name} to ${device.name}")
+    }
+
+    /** Fix it › the correction that sends nothing: ask the hub what it believes each device is on. */
+    fun refreshTrackedInputs() {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        viewModelScope.launch {
+            val tracked = runCatching { restClient.getDeviceState(endpoint) }.getOrNull() ?: return@launch
+            _uiState.update { it.copy(trackedInputs = tracked) }
+        }
+    }
+
+    /** Fix it › "It's really on …": tells the hub the truth. No infrared, no Bluetooth, no network command. */
+    fun setTrackedInput(deviceId: String, value: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        val name = _uiState.value.device(deviceId)?.name ?: "the device"
+        viewModelScope.launch {
+            runCatching { restClient.setTrackedState(endpoint, deviceId, value) }
+                .onSuccess {
+                    _uiState.update { state ->
+                        state.copy(trackedInputs = (state.trackedInputs ?: emptyMap()) + (deviceId to value))
+                    }
+                    showMessage("The hub now knows $name is on $value. Nothing was sent.")
+                }
+                .onFailure { err ->
+                    showMessage("Couldn't tell the hub — ${friendlyError(err)}", isError = true)
+                }
+        }
     }
 
     /** Fix it › Resend everything: power-on then input for each device, spaced so slow IR receivers keep up. */

@@ -3774,6 +3774,134 @@ out:
     free(request);
 }
 
+/* An input name as a client may send it: 1 to 64 printable bytes, with no
+   quote and no backslash, so it can go into the writer request as it is. */
+static int safe_input_name(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    size_t n = strlen(s);
+    if (n == 0 || n > 64) return 0;
+    while (*p) {
+        if (*p < 32 || *p == 127 || *p == '"' || *p == '\\') return 0;
+        p++;
+    }
+    return 1;
+}
+
+/* What the hub believes each device is on, and the correction that sends
+   nothing (POST and GET /api/device-state, #307).
+   POST {"deviceId":..,"state":"Input","value":"HDMI 2"} goes to codexactivity
+   as SetTrackedState: the engine's tracked input is set and saved, and no
+   infrared, Bluetooth or network command is sent. Its JSON reply is the
+   response body.
+   GET asks codexactivity's Status operation for every tracked input. */
+static void render_device_state_json(int fd, const struct request *req) {
+    char device_id[32], state_name[32], value[96], request_id[96], msg[768], reply[4096];
+    char request[512];
+    int written, rc, device_ok = 0, state_ok = 0, value_ok = 0;
+    FILE *f;
+    device_id[0] = 0;
+    state_name[0] = 0;
+    value[0] = 0;
+    if (req->body) {
+        device_ok = json_top_string(req->body, "deviceId", device_id, sizeof(device_id));
+        state_ok = json_top_string(req->body, "state", state_name, sizeof(state_name));
+        value_ok = json_top_string(req->body, "value", value, sizeof(value));
+    }
+    if (device_ok != 1 || state_ok != 1 || value_ok != 1 ||
+        !safe_device_id(device_id) || strcmp(state_name, "Input") != 0 ||
+        !safe_input_name(value)) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"body must contain a numeric deviceId, the state \\\"Input\\\" and the name of an input\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-%s",
+        (long)getpid(), (long)time(NULL), device_id);
+    written = snprintf(request, sizeof(request),
+        "{\"id\":\"%s\",\"op\":\"SetTrackedState\",\"deviceId\":\"%s\",\"state\":\"Input\",\"value\":\"%s\"}",
+        request_id, device_id, value);
+    if (written < 0 || (size_t)written >= sizeof(request)) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"that request was too long\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    reply[0] = 0;
+    msg[0] = 0;
+    rc = offline_writer_request(request, (size_t)written, request_id,
+        reply, sizeof(reply), msg, sizeof(msg));
+    if (reply[0] == '{') {
+        f = send_json_start(fd, rc == 0 ? "200 OK" : "422 Unprocessable Entity");
+        if (f) {
+            fputs(reply, f);
+            fputc('\n', f);
+            fclose(f);
+        }
+    } else {
+        f = send_json_start(fd, "503 Service Unavailable");
+        if (f) {
+            fputs("{\"ok\":false,\"localOnly\":true,\"error\":", f);
+            json_write_string(f, msg[0] ? msg : "The hub did not answer.");
+            fputs("}\n", f);
+            fclose(f);
+        }
+    }
+}
+
+/* GET /api/device-state: {"ok":true,"localOnly":true,"trackedInputs":{...}}
+   with one entry per device the hub tracks, its input or null. Only that
+   member of the writer's Status answer is passed on, so a hub whose other
+   status fields are unhappy still answers the question. */
+static void render_device_state_get_json(int fd) {
+    char request_id[96], msg[768], reply[16384];
+    char request[160];
+    const char *member = NULL, *end = NULL;
+    int written, rc;
+    FILE *f;
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-status",
+        (long)getpid(), (long)time(NULL));
+    written = snprintf(request, sizeof(request), "{\"id\":\"%s\",\"op\":\"Status\"}", request_id);
+    reply[0] = 0;
+    msg[0] = 0;
+    rc = offline_writer_request(request, (size_t)written, request_id,
+        reply, sizeof(reply), msg, sizeof(msg));
+    if (reply[0] == '{') {
+        member = json_top_member(reply, "trackedInputs");
+        if (member && *member == '{') end = find_matching_json(member, '{', '}');
+    }
+    if (member && end) {
+        f = send_json_start(fd, "200 OK");
+        if (f) {
+            fputs("{\"ok\":true,\"localOnly\":true,\"trackedInputs\":", f);
+            fwrite(member, 1, (size_t)(end - member + 1), f);
+            fputs("}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    if (rc == 0 || reply[0] == '{') {
+        /* The writer answered, but not with tracked inputs (an older hub).
+           Say so with an empty map: no device is corrected by this hub. */
+        f = send_json_start(fd, "200 OK");
+        if (f) {
+            fputs("{\"ok\":true,\"localOnly\":true,\"trackedInputs\":{}}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    f = send_json_start(fd, "503 Service Unavailable");
+    if (f) {
+        fputs("{\"ok\":false,\"localOnly\":true,\"error\":", f);
+        json_write_string(f, msg[0] ? msg : "The hub did not answer.");
+        fputs("}\n", f);
+        fclose(f);
+    }
+}
+
 /* A device set the hub already holds must cost nothing: Home Assistant re-sends
    its set whenever it thinks it changed, and each full pass copies every
    resource to flash (JFFS2 GC) and parks the engine in the writer, so remote
@@ -18193,6 +18321,10 @@ static void handle_client(int client) {
         render_activity_save_json(client, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/device-settings") == 0) {
         render_device_settings_json(client, &req);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/device-state") == 0) {
+        render_device_state_json(client, &req);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/device-state") == 0) {
+        render_device_state_get_json(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/bt-webhook") == 0) {
         if (bt_loopback || request_same_origin_json(&req)) render_bt_webhook_json(client, &req);
         else send_cross_site_refused(client);
