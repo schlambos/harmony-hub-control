@@ -778,11 +778,14 @@ for (const [route, body] of [
   ["/api/update-apply", form({ restart: "0" })],
   ["/api/update-check-state", form({ available: "1" })],
 ]) {
-  const r = await req(API, route, { ...body, headers: { ...body.headers, Origin: "http://evil.example" } });
-  removed.push(`${route} ${r.status}`);
+  /* Cross-site posts are refused 403 before routing (B2); a direct post
+     with no Origin proves the route itself is gone (404). */
+  const cross = await req(API, route, { ...body, headers: { ...body.headers, Origin: "http://evil.example" } });
+  const direct = await req(API, route, body);
+  removed.push(`${route} cross=${cross.status} direct=${direct.status}`);
 }
-check("unsigned install routes and the update-check record answer 404",
-  removed.every((line) => line.endsWith(" 404")), removed.join(" | "));
+check("unsigned install routes refuse cross-site posts and answer 404 directly",
+  removed.every((line) => line.includes("cross=403") && line.endsWith("direct=404")), removed.join(" | "));
 const checkStateGet = await req(API, "/api/update-check-state");
 check("GET /api/update-check-state -> 404", checkStateGet.status === 404, `got ${checkStateGet.status}`);
 const hbusAfter = hbusEntry(await req(API, "/api/update-status"));

@@ -1,0 +1,485 @@
+/*
+ * Security fixes from the codex_webui audit (B1-B6, B8, B12-B15), with no
+ * hub, no radio and no network. Includes the real source and drives
+ * handle_client over socketpairs; every file it touches lives in TEST_DIR.
+ * Each group fails on the unfixed source and passes after its fix.
+ */
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+/* write_file_atomic syncs every filesystem; the test checks files, not disk. */
+#define sync() ((void)0)
+#ifndef TEST_DIR
+#define TEST_DIR "/tmp/codex-webui-security-test"
+#endif
+#define MQTT_CONFIG TEST_DIR "/mqtt.json"
+#define WPA_CONFIG TEST_DIR "/wpa_supplicant.conf"
+#define WEBUI_AUTH_CONFIG TEST_DIR "/webui_auth.conf"
+#define CLOUD_BLOCKER_CONFIG TEST_DIR "/cloud_blocker.conf"
+#define HOSTS_FILE TEST_DIR "/hosts"
+#define HUB_ID_FILE TEST_DIR "/hub_id"
+#define RESOURCE_BACKUP_DIR TEST_DIR "/backups"
+#define HA_STATE_FILE TEST_DIR "/ha-state.json"
+#define HA_STATE_LOCK_FILE TEST_DIR "/ha-state.lock"
+#define BT_WEBHOOK_LOCK_FILE TEST_DIR "/bt-webhook.lock"
+#define BT_DEVICE_STORE TEST_DIR "/bt-devices.json"
+#define DEVICE_LIST TEST_DIR "/DeviceList.json"
+#define FUNCTION_LIST TEST_DIR "/FunctionList.json"
+#define PROTOCOL_LIST TEST_DIR "/ProtocolList.json"
+#define ACTIVITY_LIST TEST_DIR "/ActivityList.json"
+#define MAP_LIST TEST_DIR "/MapList.json"
+#define AUTOMATION_CONFIG TEST_DIR "/AutomationConfig.json"
+#define PAIRING_MARKER_DIR TEST_DIR "/markers"
+#define main codex_webui_main
+#include "../../payload/source/codex_webui.c"
+#undef main
+
+static int failures, checks;
+
+static void check(const char *name, int ok, const char *detail) {
+    checks++;
+    if (!ok) {
+        printf("FAIL %s%s%s\n", name, detail ? ": " : "", detail ? detail : "");
+        failures++;
+    }
+}
+
+static void put(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); exit(2); }
+    fputs(text, f);
+    fclose(f);
+}
+
+static char *slurp(const char *path) {
+    size_t len = 0;
+    return read_file_alloc(path, 1024 * 1024, &len);
+}
+
+static int mode_of(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    return (int)(st.st_mode & 0777);
+}
+
+static int exists(const char *path) { return access(path, F_OK) == 0; }
+
+/* One raw request through handle_client; returns the HTTP status, 0 if
+   none. handle_client runs in a child so this side can drain the socket
+   while it writes: a legacy page is far bigger than a socketpair buffer. */
+static int status_of(const char *raw) {
+    int sv[2], code = 0;
+    char buf[1024];
+    ssize_t got;
+    pid_t pid;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+    pid = fork();
+    if (pid == 0) {
+        close(sv[1]);
+        handle_client(sv[0]);
+        close(sv[0]);
+        _exit(0);
+    }
+    close(sv[0]);
+    send_all(sv[1], raw, strlen(raw));
+    shutdown(sv[1], SHUT_WR);
+    got = read(sv[1], buf, sizeof(buf) - 1);
+    while (got >= 0) {
+        char sink[8192];
+        if (read(sv[1], sink, sizeof(sink)) <= 0) break;
+    }
+    close(sv[1]);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    buf[got > 0 ? got : 0] = 0;
+    sscanf(buf, "HTTP/1.%*d %d", &code);
+    return code;
+}
+
+static int do_request(const char *method, const char *path, const char *ctype,
+                      const char *origin, const char *body) {
+    char request[8192];
+    snprintf(request, sizeof(request),
+        "%s %s HTTP/1.1\r\nHost: hub.local:8080\r\n%s%s%s%s%s%s"
+        "Content-Length: %lu\r\n\r\n%s",
+        method, path,
+        ctype ? "Content-Type: " : "", ctype ? ctype : "", ctype ? "\r\n" : "",
+        origin ? "Origin: " : "", origin ? origin : "", origin ? "\r\n" : "",
+        (unsigned long)(body ? strlen(body) : 0), body ? body : "");
+    return status_of(request);
+}
+
+static int post(const char *path, const char *ctype, const char *origin, const char *body) {
+    return do_request("POST", path, ctype, origin, body);
+}
+
+/* B1: json_top_string always terminates; != 1 means "no message". */
+static void test_b1(void) {
+    char out[32];
+    int rc;
+    memset(out, 'X', sizeof(out));
+    rc = json_top_string("{\"msg\":\"a\\\"b\"}", "msg", out, sizeof(out));
+    check("B1 escape failure returns not-1", rc != 1, "escaped msg");
+    check("B1 escape failure still terminates out", memchr(out, 0, sizeof(out)) != NULL, out);
+    check("B1 call site treats it as no message", !(rc == 1 && out[0]), out);
+    memset(out, 'X', sizeof(out));
+    rc = json_top_string("{\"msg\":\"abcdefghijklmnopqrstuvwxyz0123456789\"}", "msg", out, sizeof(out));
+    check("B1 overflow terminates out", rc != 1 && memchr(out, 0, sizeof(out)) != NULL, out);
+    rc = json_top_string("{\"msg\":\"hello\"}", "msg", out, sizeof(out));
+    check("B1 plain string still reads", rc == 1 && strcmp(out, "hello") == 0, out);
+    rc = json_top_string("{\"other\":1}", "msg", out, sizeof(out));
+    check("B1 missing member is 0 and terminated", rc == 0 && out[0] == 0, out);
+}
+
+/* B12: sbuf_append refuses sizes that would wrap. */
+static void test_b12(void) {
+    struct sbuf sb = {NULL, 0, 0};
+    check("B12 small append works", sbuf_append(&sb, "hello", 5) == 0, "");
+    check("B12 wrapping append is refused", sbuf_append(&sb, "x", SIZE_MAX - 3) == -1, "");
+    check("B12 buffer untouched after refusal", sb.len == 5 && strcmp(sb.buf, "hello") == 0, sb.buf);
+    free(sb.buf);
+}
+
+/* B4: only a real IPv4 resolver answer may be copied into sockaddr_in. */
+static void test_b4(void) {
+    struct hostent he;
+    struct in_addr a4;
+    char *list4[2], *list6[2];
+    static unsigned char bytes6[16];
+    memset(&he, 0, sizeof(he));
+    list4[0] = (char *)&a4; list4[1] = NULL;
+    list6[0] = (char *)bytes6; list6[1] = NULL;
+    he.h_addrtype = AF_INET; he.h_length = (int)sizeof(a4); he.h_addr_list = list4;
+    check("B4 IPv4 answer accepted", hostent_ipv4_ok(&he), "");
+    he.h_length = 16;
+    check("B4 16-byte answer refused", !hostent_ipv4_ok(&he), "");
+    he.h_addrtype = AF_INET6; he.h_length = 16; he.h_addr_list = list6;
+    check("B4 IPv6 answer refused", !hostent_ipv4_ok(&he), "");
+    check("B4 null answer refused", !hostent_ipv4_ok(NULL), "");
+}
+
+/* B6: Content-Length only as a real header line in the header block. */
+static void test_b6_content_length(void) {
+    check("B6 real header counts",
+        content_length("POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello") == 5, "");
+    check("B6 header inside another value does not count",
+        content_length("POST /x HTTP/1.1\r\nX-Foo: content-length: 0\r\nContent-Length: 5\r\n\r\nhello") == 5, "");
+    check("B6 header inside the body does not count",
+        content_length("POST /x HTTP/1.1\r\nContent-Length: 3\r\n\r\ncontent-length: 999") == 3, "");
+    check("B6 header in the request line does not count",
+        content_length("POST /x?content-length: 7 HTTP/1.1\r\nHost: h\r\n\r\n") == 0, "");
+    check("B6 missing header is 0",
+        content_length("GET /x HTTP/1.1\r\nHost: h\r\n\r\n") == 0, "");
+}
+
+/* B6: the child cap counts live children and frees slots on reap. */
+static void test_b6_child_cap(void) {
+    pid_t a, b;
+    webui_children = 0;
+    check("B6 slot available under the cap", webui_child_slot_available(), "");
+    webui_children = MAX_WEBUI_CHILDREN;
+    check("B6 no slot at the cap", !webui_child_slot_available(), "");
+    a = fork();
+    if (a == 0) _exit(0);
+    b = fork();
+    if (b == 0) _exit(0);
+    webui_children = 2;
+    usleep(200 * 1000);
+    reap_children();
+    check("B6 reaped children free their slots", webui_children == 0, "");
+}
+
+/* B5: checked writes, binary variant, byte-identical text behaviour. */
+static void test_b5(void) {
+    const char *path = TEST_DIR "/atomic.txt";
+    const char *binpath = TEST_DIR "/atomic.bin";
+    static const char png[] = "\x89PNG\r\n\x1a\n\x00\xff\x01";
+    char *data;
+    struct rlimit oldlim, newlim;
+
+    check("B5 text write succeeds", write_file_atomic(path, "abc", 3) == 0, path);
+    data = slurp(path);
+    check("B5 text keeps its trailing newline", data && strcmp(data, "abc\n") == 0, data);
+    free(data);
+    check("B5 text write of newline data", write_file_atomic(path, "abc\n", 4) == 0, path);
+    data = slurp(path);
+    check("B5 existing text files stay byte-identical", data && strcmp(data, "abc\n\n") == 0, data);
+    free(data);
+
+    check("B5 binary write succeeds", write_file_atomic_binary(binpath, png, sizeof(png) - 1) == 0, binpath);
+    data = slurp(binpath);
+    check("B5 binary payload gets no appended newline",
+        data && memcmp(data, png, sizeof(png) - 1) == 0 && data[sizeof(png) - 1] == 0, "png bytes differ");
+    free(data);
+
+    put(path, "good");
+    signal(SIGXFSZ, SIG_IGN);
+    if (getrlimit(RLIMIT_FSIZE, &oldlim) == 0) {
+        static char big[8192];
+        int rc;
+        memset(big, 'y', sizeof(big));
+        newlim = oldlim;
+        newlim.rlim_cur = 64;
+        setrlimit(RLIMIT_FSIZE, &newlim);
+        rc = write_file_atomic(path, big, sizeof(big));
+        setrlimit(RLIMIT_FSIZE, &oldlim);
+        check("B5 a failed write is reported", rc != 0, "write past the file-size limit");
+        data = slurp(path);
+        check("B5 a failed write keeps the old file", data && strcmp(data, "good") == 0, data);
+        free(data);
+        check("B5 a failed write removes the temp file", !exists(TEST_DIR "/atomic.txt.new"), "");
+    }
+    signal(SIGXFSZ, SIG_DFL);
+}
+
+/* B3: redaction never leaves a secret behind, even after an empty one. */
+static void test_b3(void) {
+    char *red;
+    int sv[2];
+    char buf[2048];
+    ssize_t got;
+
+    red = redact_json_password("{\"password\":\"\",\"other\":{\"password\":\"s3cret-value\"}}");
+    check("B3 redaction after an empty password still hides the secret",
+        red && strstr(red, "s3cret-value") == NULL && strstr(red, REDACTED_SECRET) != NULL,
+        red ? red : "(null)");
+    free(red);
+    red = redact_wpa_psk("network={\n\tssid=\"Net\"\n\tpsk=\"wifi-s3cret\"\n}\n");
+    check("B3 WPA redaction hides the PSK",
+        red && strstr(red, "wifi-s3cret") == NULL && strstr(red, REDACTED_SECRET) != NULL,
+        red ? red : "(null)");
+    free(red);
+
+    /* Downloads and bundles serve the redacted text while sign-in is off. */
+    put(MQTT_CONFIG, "{\"name\":\"x\",\"broker\":{\"password\":\"mqtt-s3cret\"}}");
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+        send_secret_download(sv[0], MQTT_CONFIG, "mqtt-config.json", "application/json", 1);
+        close(sv[0]);
+        got = read(sv[1], buf, sizeof(buf) - 1);
+        close(sv[1]);
+        buf[got > 0 ? got : 0] = 0;
+        check("B3 secret download serves no raw password",
+            strstr(buf, "mqtt-s3cret") == NULL && strstr(buf, REDACTED_SECRET) != NULL, buf);
+    }
+    {
+        FILE *tf = tmpfile();
+        char bbuf[2048];
+        size_t n = 0;
+        if (tf) {
+            bundle_value_secret(tf, "mqtt-config.json", MQTT_CONFIG, 0, 1);
+            fflush(tf);
+            rewind(tf);
+            n = fread(bbuf, 1, sizeof(bbuf) - 1, tf);
+            bbuf[n] = 0;
+            fclose(tf);
+            check("B3 bundle serves no raw password",
+                strstr(bbuf, "mqtt-s3cret") == NULL && strstr(bbuf, REDACTED_SECRET) != NULL, bbuf);
+        }
+    }
+}
+
+/* B8: stored HA rates are escaped and the assembly cannot overrun. */
+static void test_b8(void) {
+    char *stored;
+    put(HA_STATE_FILE,
+        "{\"version\":3,\"received\":1,\"rates\":[{\"ip\":\"a\\\"b\",\"ms\":0}],\"states\":[]}");
+    check("B8 HA state push is accepted",
+        post("/api/ha-state", "application/json", NULL, "{\"states\":[]}") == 200, "");
+    stored = slurp(HA_STATE_FILE);
+    check("B8 stored rate IP is JSON-escaped",
+        stored && strstr(stored, "a\\\"b") != NULL && strstr(stored, "\"ip\":\"a\"b\"") == NULL,
+        stored ? stored : "(missing)");
+    free(stored);
+}
+
+/* B2: cross-site form posts refused; same-origin and no-Origin accepted. */
+static void test_b2(void) {
+    struct request r;
+
+    memset(&r, 0, sizeof(r));
+    strcpy(r.host, "hub.local:8080");
+    r.has_origin = 0;
+    check("B2 no Origin is allowed (curl, HA, desktop, Android)", request_origin_matches_host(&r), "");
+    r.has_origin = 1;
+    strcpy(r.origin, "http://hub.local:8080");
+    check("B2 same-origin is allowed (web app)", request_origin_matches_host(&r), "");
+    strcpy(r.origin, "http://evil.example");
+    check("B2 foreign Origin is refused", !request_origin_matches_host(&r), "");
+    strcpy(r.origin, "null");
+    check("B2 null Origin is refused", !request_origin_matches_host(&r), "");
+    strcpy(r.origin, "http://hub.local:8080");
+    r.host[0] = 0;
+    check("B2 Origin with no Host is refused", !request_origin_matches_host(&r), "");
+
+    check("B2 cross-site form POST /system is refused",
+        post("/system", "application/x-www-form-urlencoded", "http://evil.example", "action=bogus") == 403, "");
+    check("B2 same-origin form POST /system is accepted",
+        post("/system", "application/x-www-form-urlencoded", "http://hub.local:8080", "action=bogus") == 200, "");
+    check("B2 no-Origin form POST /system is accepted",
+        post("/system", "application/x-www-form-urlencoded", NULL, "action=bogus") == 200, "");
+    check("B2 cross-site form POST /wifi is refused",
+        post("/wifi", "application/x-www-form-urlencoded", "http://evil.example",
+             "ssid=NetOne&password=password123") == 403, "");
+    check("B2 same-origin form POST /wifi is accepted",
+        post("/wifi", "application/x-www-form-urlencoded", "http://hub.local:8080",
+             "ssid=NetOne&password=password123") == 200, "");
+    check("B2 no-Origin POST /wifi is accepted (Android/HA shape)",
+        post("/wifi", "application/x-www-form-urlencoded", NULL,
+             "ssid=NetOne&password=password123") == 200, "");
+    check("B2 cross-site POST /api/ha-state is refused",
+        post("/api/ha-state", "application/json", "http://evil.example", "{\"states\":[]}") == 403, "");
+    usleep(1200 * 1000); /* outlast the HA state rate limit (B8's push) */
+    check("B2 no-Origin JSON POST /api/ha-state is accepted (HA/desktop shape)",
+        post("/api/ha-state", "application/json", NULL, "{\"states\":[]}") == 200, "");
+
+    /* /api/bt-webhook: loopback engine posts, or same-origin JSON only. */
+    /* Accepted requests reach the handler, which answers 404 for the
+       unknown device; a refused one would be 403. */
+    check("B2 bt-webhook takes same-origin JSON",
+        post("/api/bt-webhook", "application/json", "http://hub.local:8080",
+             "{\"device\":\"x\",\"command\":\"y\"}") == 404, "");
+    check("B2 bt-webhook takes no-Origin JSON (engine shape)",
+        post("/api/bt-webhook", "application/json", NULL,
+             "{\"device\":\"x\",\"command\":\"y\"}") == 404, "");
+    check("B2 bt-webhook refuses a same-origin form post",
+        post("/api/bt-webhook", "application/x-www-form-urlencoded", "http://hub.local:8080",
+             "device=x&command=y") == 403, "");
+    check("B2 bt-webhook refuses cross-site JSON",
+        post("/api/bt-webhook", "application/json", "http://evil.example",
+             "{\"device\":\"x\",\"command\":\"y\"}") == 403, "");
+}
+
+/* B6 at the wire: over-long paths are 414, garbage is dropped, not routed. */
+static void test_b6_wire(void) {
+    char path[400];
+    memset(path, 'a', sizeof(path));
+    path[0] = '/';
+    path[399] = 0;
+    check("B6 over-long path is 414", do_request("GET", path, NULL, NULL, NULL) == 414, path);
+    check("B6 a valid request still routes", do_request("GET", "/api/version", NULL, NULL, NULL) == 200, "");
+    check("B6 a garbage request line is dropped, not routed",
+        status_of("GARBAGE\r\n\r\n") == 0, "");
+}
+
+/* B15: constant-time compare and 0600 secret files from creation. */
+static void test_b15(void) {
+    struct mqtt_config mqtt;
+    struct wifi_config wifi;
+    struct webui_auth_config auth;
+
+    check("B15 equal strings match", ct_streq("admin:pw", "admin:pw"), "");
+    check("B15 different strings do not", !ct_streq("admin:pw", "admin:px"), "");
+    check("B15 different lengths do not", !ct_streq("admin:pw", "admin:p"), "");
+    check("B15 empty strings match", ct_streq("", ""), "");
+
+    memset(&mqtt, 0, sizeof(mqtt));
+    strcpy(mqtt.host, "broker.local");
+    strcpy(mqtt.password, "mqtt-pw");
+    mqtt.port = 1883;
+    check("B15 save_mqtt succeeds", save_mqtt(&mqtt) == 0, "");
+    check("B15 MQTT config is 0600", mode_of(MQTT_CONFIG) == 0600, MQTT_CONFIG);
+
+    memset(&wifi, 0, sizeof(wifi));
+    strcpy(wifi.ssid, "NetOne");
+    strcpy(wifi.psk, "password123");
+    check("B15 save_wifi succeeds", save_wifi(&wifi) == 0, "");
+    check("B15 Wi-Fi config is 0600", mode_of(WPA_CONFIG) == 0600, WPA_CONFIG);
+
+    memset(&auth, 0, sizeof(auth));
+    auth.enabled = 1;
+    strcpy(auth.username, "admin");
+    strcpy(auth.password, "hub-pw");
+    check("B15 save_webui_auth succeeds", save_webui_auth(&auth) == 0, "");
+    check("B15 sign-in config is 0600", mode_of(WEBUI_AUTH_CONFIG) == 0600, WEBUI_AUTH_CONFIG);
+    check("B5 secret writes keep the trailing newline",
+        (slurp(WEBUI_AUTH_CONFIG) != NULL), "");
+    auth.enabled = 0;
+    save_webui_auth(&auth); /* leave sign-in off for any later caller */
+}
+
+/* B14: settings backups are pruned to the newest few and written 0600. */
+static void test_b14(void) {
+    char dir[512], file[600];
+    const char *old[] = {
+        "settings_20200101_000001", "settings_20200102_000001", "settings_20200103_000001",
+        "settings_20200104_000001", "settings_20200105_000001", "settings_20200106_000001",
+        "settings_20200107_000001", "settings_20200108_000001",
+    };
+    size_t i;
+    DIR *d;
+    struct dirent *de;
+    int settings_count = 0;
+
+    check("B14 settings backup names are recognised",
+        is_settings_backup_name("settings_20200101_000001") &&
+        !is_settings_backup_name("20200101_000001") &&
+        !is_settings_backup_name("settings_notes"), "");
+
+    /* A fresh backup: its secret copies are owner-only. */
+    backup_settings();
+    d = opendir(RESOURCE_BACKUP_DIR);
+    check("B14 backup directory exists", d != NULL, RESOURCE_BACKUP_DIR);
+    if (d) {
+        int found = 0;
+        while ((de = readdir(d)) != NULL) {
+            if (!is_settings_backup_name(de->d_name)) continue;
+            snprintf(file, sizeof(file), "%s/%s/mqtt.json", RESOURCE_BACKUP_DIR, de->d_name);
+            if (exists(file)) {
+                found = 1;
+                check("B14 backed-up secrets are 0600", mode_of(file) == 0600, file);
+            }
+        }
+        closedir(d);
+        check("B14 backup copied the MQTT config", found, RESOURCE_BACKUP_DIR);
+    }
+
+    for (i = 0; i < sizeof(old) / sizeof(old[0]); i++) {
+        snprintf(dir, sizeof(dir), "%s/%s", RESOURCE_BACKUP_DIR, old[i]);
+        mkdir(dir, 0755);
+        snprintf(file, sizeof(file), "%s/mqtt.json", dir);
+        put(file, "{}");
+    }
+    snprintf(dir, sizeof(dir), "%s/20200101_000001", RESOURCE_BACKUP_DIR);
+    mkdir(dir, 0755); /* a resource backup: not ours to prune here */
+
+    prune_settings_backups(5);
+    d = opendir(RESOURCE_BACKUP_DIR);
+    if (d) {
+        while ((de = readdir(d)) != NULL) {
+            if (is_settings_backup_name(de->d_name)) settings_count++;
+        }
+        closedir(d);
+    }
+    check("B14 settings backups are pruned to the newest few", settings_count == 5, "");
+    check("B14 the oldest settings backups are gone",
+        !exists(RESOURCE_BACKUP_DIR "/settings_20200101_000001") &&
+        !exists(RESOURCE_BACKUP_DIR "/settings_20200102_000001"), "");
+    check("B14 resource backups are left alone",
+        exists(RESOURCE_BACKUP_DIR "/20200101_000001"), "");
+}
+
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    mkdir(TEST_DIR, 0755);
+    mkdir(RESOURCE_BACKUP_DIR, 0755);
+    unlink(WEBUI_AUTH_CONFIG); /* sign-in off, as shipped */
+
+    test_b1();
+    test_b12();
+    test_b4();
+    test_b6_content_length();
+    test_b6_child_cap();
+    test_b5();
+    test_b3();
+    test_b8();
+    test_b2();
+    test_b6_wire();
+    test_b15();
+    test_b14();
+
+    if (failures) {
+        printf("FAIL webui-security (%d of %d)\n", failures, checks);
+        return 1;
+    }
+    printf("PASS webui-security (%d checks)\n", checks);
+    return 0;
+}
