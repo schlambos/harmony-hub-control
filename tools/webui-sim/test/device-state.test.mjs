@@ -12,7 +12,7 @@ import { getDeviceState, setDeviceState } from "../public/js/api.js";
 import { fixItDevices } from "../public/js/views/remote-model.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../../..");
-const SERVER = readFileSync(join(ROOT, "payload/source/codex_webui.c"), "utf8");
+const SERVER = readFileSync(join(ROOT, "payload/source/webui/routes_activities.c"), "utf8");
 
 /* A device whose inputs are walked (InputFeature.InputType 2), like the TV in
    issue #307: Input, then Up or Down, then OK. It has no Input<Name> command,

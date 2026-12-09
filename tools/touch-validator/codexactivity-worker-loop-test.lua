@@ -356,15 +356,15 @@ local function check(name, cond, detail)
   end
 end
 
--- Read the real budgets from payload/source/webui/engine.c and codex_webui.c.
+-- Read the real budgets from payload/source/webui/engine.c and routes_backup.c.
 local engineSrc = assert(realOpen(repoRoot .. "/payload/source/webui/engine.c", "rb")):read("*a")
-local webuiSrc = assert(realOpen(repoRoot .. "/payload/source/codex_webui.c", "rb")):read("*a")
+local backupSrc = assert(realOpen(repoRoot .. "/payload/source/webui/routes_backup.c", "rb")):read("*a")
 local reqBody = engineSrc:match("static int offline_writer_request%((.-)\nout:")
 local webuiAttempts = reqBody and tonumber(reqBody:match("attempt < (%d+);"))
 local webuiStepMs = reqBody and tonumber(reqBody:match("usleep%((%d+) %* 1000%)"))
 local webuiWriterBudgetMs = webuiAttempts and webuiStepMs and (webuiAttempts * webuiStepMs)
-local configReadyStaleS = tonumber(webuiSrc:match("#define%s+CONFIG_READY_STALE_S%s+(%d+)"))
-local configReadyModeWaitS = tonumber(webuiSrc:match("#define%s+CONFIG_READY_MODE_WAIT_S%s+(%d+)"))
+local configReadyStaleS = tonumber(backupSrc:match("#define%s+CONFIG_READY_STALE_S%s+(%d+)"))
+local configReadyModeWaitS = tonumber(backupSrc:match("#define%s+CONFIG_READY_MODE_WAIT_S%s+(%d+)"))
 
 local actSrc = assert(realOpen(repoRoot .. "/payload/activity/codexactivity.lua", "rb")):read("*a")
 local barrierMs = tonumber(actSrc:match("local%s+ACTIVITY_ENGINE_BARRIER_MS%s*=%s*(%d+)"))
