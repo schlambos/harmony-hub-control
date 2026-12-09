@@ -75,6 +75,14 @@ These keep their own licences:
   Apache License 2.0, third_party/material-icons/LICENSE.
 - BearSSL 0.6, built into payload/bin/codex_androidtv and payload/bin/codex_webos: MIT License,
   third_party/bearssl-0.6/LICENSE.
+- wolfSSL 5.9.4, built into the wpa_supplicant 2.11 of the experimental
+  Linux 6.18 hub image (CONFIG_TLS=wolfssl): GNU General Public License
+  version 3, third_party/wolfssl-5.9.4/LICENSE (see also
+  third_party/wolfssl-5.9.4/LICENSING). Its corresponding source (the
+  pinned upstream tarball and the build recipe in
+  build/kernel6-sprint1/build.sh) is described in
+  third_party/wolfssl-5.9.4/README.md. The GPL applies to wolfSSL and to
+  the combined supplicant binary, not to the rest of this project.
 - The libraries the Android app is built with (AndroidX and Jetpack Compose,
   Kotlin, kotlinx, OkHttp, JSch), declared in
   Android/gradle/libs.versions.toml: each under its own licence.
