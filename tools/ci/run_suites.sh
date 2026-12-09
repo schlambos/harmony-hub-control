@@ -88,7 +88,9 @@ usb-eth-guard|python3 tools/usb-eth-test/test_guard.py
 activity-json-semantic|sh tools/activity_json_semantic_smoke.sh
 fuzz-corpus|sh tools/fuzz/run_fuzz.sh --corpus-only
 activity-offline-guard|sh tools/activity_offline_guard.sh
-hbus-notification|cc -std=c99 -O2 -o $LOGS/codex_hbus_host payload/source/codex_hbus.c && python3 tools/hbus_notification_smoke.py $LOGS/codex_hbus_host
+hub-client|python3 tools/hub-client-test/test_hub_clients.py
+md5|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_md5 tools/md5-test/test_md5.c payload/source/webui/sysread.c payload/source/webui/io.c payload/source/webui/proc.c payload/source/webui/hub_ltcp.c payload/source/webui/hub_hbus.c && $LOGS/test_md5
+hbus-notification|cc -std=c99 -O2 -I payload/source/webui -o $LOGS/codex_hbus_host payload/source/codex_hbus.c payload/source/webui/hub_hbus.c && python3 tools/hbus_notification_smoke.py $LOGS/codex_hbus_host
 lua-barrier|luajit $LUA/codexactivity-barrier-test.lua
 lua-fresh-hub|luajit $LUA/codexactivity-fresh-hub-test.lua
 lua-device-screens|luajit $LUA/codexactivity-device-screens-test.lua

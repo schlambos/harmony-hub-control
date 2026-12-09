@@ -187,6 +187,13 @@
 #define BT_ROUTE_LOG "/var/volatile/codex-bt-route.log"
 #endif
 #define BT_ROUTE_LOG_MAX_BYTES 32768
+/* When an in-process hal/engine call could not even be sent and the old helper
+   exec took over, the fallback is noted once a minute at most.  The stamp
+   lives in RAM: nothing about a hub call is ever written to flash. */
+#ifndef HUB_FALLBACK_STAMP
+#define HUB_FALLBACK_STAMP "/var/volatile/codex-hub-fallback.stamp"
+#endif
+#define HUB_FALLBACK_NOTICE_SECONDS 60
 #define CODEX_BIN_DIR "/data/codex/bin"
 #define BT_PAIR_AGENT_BIN CODEX_BIN_DIR "/codex_bt_pair_agent"
 #ifndef CODEX_HAL_LTCP_BIN
