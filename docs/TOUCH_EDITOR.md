@@ -122,7 +122,13 @@ only. Editors work to these rules:
   unknown fields, and key order.
 - Labels are text only. A button's icon is the remote's own, chosen from
   the built-in set and written as `ButtonAction.FunctionId-` (#310); a
-  picture of your own needs the cloud and is out of scope.
+  picture of your own needs the cloud and is out of scope. The icon picker
+  shows a picture of each of the 98 icons, redrawn by @HGBaum (CC0,
+  `tools/webui-sim/public/icons/screen/`), with his description of each;
+  the remote still draws its own. An id without a picture shows a short
+  text mark. The pictures are built into the web bundle by
+  `tools/screen_icons.mjs` (the hub serves no loose files) and into the
+  Android app as PNG assets.
 - New `ButtonId`, `ButtonMapId-`, and `SequenceId` values are allocated
   above every existing value in the `MapList` and are never reused while
   live.

@@ -2203,8 +2203,8 @@ canvas.remotes-bg-screen {
 
 /* -- On-screen button icons (#310) ------------------------------------------ */
 
-/* One icon's preview: the picture from icons/screen/<id>.svg when there is
-   one, our own mark otherwise. */
+/* One icon's preview: its picture (white strokes, drawn for a dark tile)
+   when the set has one, a short text mark otherwise. */
 .screen-icon {
   display: inline-flex;
   flex: none;
@@ -2222,9 +2222,18 @@ canvas.remotes-bg-screen {
   line-height: 1;
 }
 
-.screen-icon-img {
-  width: 24px;
-  height: 24px;
+.screen-icon.has-art {
+  min-width: 40px;
+  height: 40px;
+  padding: 0;
+  /* The pictures are white on dark whatever the theme. */
+  background: #1c1f24;
+}
+
+.screen-icon-art {
+  display: block;
+  width: 28px;
+  height: 28px;
 }
 
 .screen-icon[data-tint="red"] { color: #ff6b6b; }

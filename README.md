@@ -173,6 +173,8 @@ backups.
   devices).
 - **Third-party code** (each with its licence):
   - Material Icons (Apache-2.0): [`third_party/material-icons/`](third_party/material-icons/);
+  - the on-screen button icon pictures by [@HGBaum](https://github.com/HGBaum) (CC0 1.0):
+    [`third_party/hgbaum-screen-icons/`](third_party/hgbaum-screen-icons/);
   - Dropbear SSH: [`third_party/dropbear-2025.89/`](third_party/dropbear-2025.89/);
   - BusyBox 1.37.0 (GPL-2.0), built into `busybox-extra`, with its patch, configuration and how to
     rebuild it: [`third_party/busybox-1.37.0/`](third_party/busybox-1.37.0/);

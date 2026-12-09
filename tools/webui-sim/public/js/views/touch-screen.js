@@ -95,7 +95,6 @@ import {
   openScreenIconPicker,
   screenIcon,
   screenIconTile,
-  wireScreenIconTiles,
 } from "./screen-icons.js";
 
 /* A save publishes a new revision, and the Touch syncs by itself when it
@@ -993,7 +992,6 @@ export function createTouchScreenView(section) {
           iconButton.disabled = !pick;
           const tile = $("[data-pick-icon-tile]");
           tile.innerHTML = screenIconTile(iconId);
-          wireScreenIconTiles(tile);
           const chosen = screenIcon(iconId);
           $("[data-pick-icon-name]").textContent = chosen ? `${chosen.name} (${chosen.id})` : "No icon";
           // Separate Hold needs a distinct hold command before the button can be saved.

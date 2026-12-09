@@ -40,3 +40,7 @@ Collected here for the next release notes.
   remote's keys run.
 - Android: editing or deleting a sequence now reaches the copy each remote's keys run. Before, a Smart
   Control or Companion key that ran the sequence kept its old steps until the activity was saved again.
+- The icon picker for on-screen buttons and device screen rows shows a picture of each of the 98 icons a
+  Harmony Elite draws, on the web, desktop and Android, with a description of each. The pictures and
+  descriptions are by @HGBaum, who redrew them and gave them to the project (CC0). They add 24 KB to
+  the hub's web server, and the picker no longer asks the hub for a file per icon (#310).
