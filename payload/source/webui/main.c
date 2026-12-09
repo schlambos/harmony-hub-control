@@ -65,7 +65,14 @@ static void handle_client(int client) {
         send_activity_ui_css(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/assets/activity-ui.js") == 0) {
         send_activity_ui_js(client);
-    } else if (path_is(req.path, "/api/plugins/v1") || strncmp(req.path, "/api/plugins/v1/", 16) == 0) {
+    } else if (strcmp(req.method, "GET") == 0 &&
+        (path_is(req.path, "/api/plugins/v1") || path_is(req.path, "/api/plugins/v1/health") ||
+         path_is(req.path, "/api/plugins/v1/devices"))) {
+        render_plugins(client, &req);
+    } else if (strcmp(req.method, "POST") == 0 &&
+        (path_is(req.path, "/api/plugins/v1/devices") || path_is(req.path, "/api/plugins/v1/inspect") ||
+         path_is(req.path, "/api/plugins/v1/install") || path_is(req.path, "/api/plugins/v1/rollback") ||
+         path_is(req.path, "/api/plugins/v1/remove"))) {
         render_plugins(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/activity-config") == 0) {
         render_activity_config_json(client);

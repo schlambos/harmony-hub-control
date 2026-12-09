@@ -138,10 +138,12 @@ unreachable, stale, unsupported and unknown are distinct from off.
 Bind the loopback listener before looking at installed workers. Workers run
 with separate non-root UIDs in root-owned read-only executable directories,
 without `/proc`, devices, or an inherited shell environment. Apply memory,
-descriptor and process limits, exponential backoff and quarantine. This
-provides fault and file isolation. Workers can still open LAN sockets under
-the kernel's existing policy. Use a trusted admin connection; the hub's HTTP
-UI does not encrypt settings in transit.
+descriptor and process limits, exponential backoff and quarantine. A worker
+that fails five times is reported as quarantined and retried once a minute, so
+a repaired slot recovers without a reinstall while a broken one costs one
+launch attempt a minute. This provides fault and file isolation. Workers can
+still open LAN sockets under the kernel's existing policy. Use a trusted admin
+connection; the hub's HTTP UI does not encrypt settings in transit.
 
 Under `/data/codex/plugins/`, use versioned slots and a same-filesystem atomic
 activation after the candidate passes negotiation and `health`. Retain one

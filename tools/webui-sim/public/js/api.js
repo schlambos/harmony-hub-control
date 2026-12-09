@@ -178,11 +178,13 @@ export function getPluginHealth() {
 }
 
 export function uploadPlugin(file, { inspect = false } = {}) {
-  return request(`/api/plugins/v1/${inspect ? "inspect" : "install"}`, { method: "POST", binaryBody: file });
+  const path = inspect ? "/api/plugins/v1/inspect" : "/api/plugins/v1/install";
+  return request(path, { method: "POST", binaryBody: file });
 }
 
 export function changePlugin(id, { rollback = false } = {}) {
-  return request(`/api/plugins/v1/${rollback ? "rollback" : "remove"}`, { method: "POST", body: { id } });
+  const path = rollback ? "/api/plugins/v1/rollback" : "/api/plugins/v1/remove";
+  return request(path, { method: "POST", body: { id } });
 }
 
 export function getPluginDevices(pluginId) {

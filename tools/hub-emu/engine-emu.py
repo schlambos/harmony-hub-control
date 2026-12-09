@@ -230,7 +230,7 @@ def emulate_plugin_post(action):
             device = entry["Device"]
             if str(device["Id-"]) != device_id:
                 continue
-            tag = device.get("AutoDetectedDevice", {}).get("Id", "")
+            tag = (device.get("AutoDetectedDevice") or {}).get("Id", "")
             if not tag.startswith("melodious-plugin-"):
                 return
             command_row = next((row for row in entry["Commands"] if row["Name"] == command), None)
@@ -512,7 +512,7 @@ def process_plugin_device(request_id, request):
         entries = data["DevicesWithFeatures"]
         prefix = f"melodious-plugin-{plugin_id}:"
         previous = next((entry for entry in entries
-                         if entry["Device"].get("AutoDetectedDevice", {}).get("Id", "").startswith(prefix)
+                         if (entry["Device"].get("AutoDetectedDevice") or {}).get("Id", "").startswith(prefix)
                          and {"Key": "{d}", "Value": proposed["entity"]}
                          in entry["Device"]["Tokens"]["Parameters"]), None)
         expected = proposed.get("expectedRevision")
@@ -551,7 +551,7 @@ def process_plugin_device(request_id, request):
         write_atomic(path, json.dumps(data))
         writer_respond(request_id, True, extra={"devices": [{"deviceId": str(assigned)}]})
         add_event("plugin-device", deviceId=assigned)
-    except (OSError, ValueError, KeyError, IndexError, TypeError, StopIteration):
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, StopIteration):
         writer_respond(request_id, False, "invalid test plugin descriptor")
 
 

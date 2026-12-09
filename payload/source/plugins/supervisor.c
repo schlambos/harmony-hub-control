@@ -28,6 +28,10 @@
 #define STOP_MS 150
 #define STABLE_MS 60000
 #define MAX_CRASHES 5
+/* A quarantined plugin is retried this often, so a repaired slot recovers
+   without a reinstall while a permanently broken one costs one fork a minute. */
+#define QUARANTINE_RETRY_MS 60000
+#define MAX_CRASH_COUNT 1000
 #define FIRST_UID 20000
 #define DEVICE_STATES 4
 #define STATE_TTL_MS 30000
@@ -140,10 +144,11 @@ static void forget_link(struct worker *w)
 
 static void retry_worker(struct worker *w, uint64_t now)
 {
-    w->crashes++;
-    /* Keep quarantined workers recorded until a generation/admin change. */
+    if (w->crashes < MAX_CRASH_COUNT) w->crashes++;
     if (w->crashes < MAX_CRASHES)
         w->restart_at = now + (250U << (w->crashes - 1));
+    else
+        w->restart_at = now + QUARANTINE_RETRY_MS;
 }
 
 static void fail_worker(struct worker *w)
@@ -403,7 +408,7 @@ static void worker_tick(struct worker *w, unsigned index, const char *root, int 
             strcpy(w->id, id);
         }
     }
-    if (w->id[0] && !w->pid && !w->stopping && w->crashes < MAX_CRASHES && now >= w->restart_at &&
+    if (w->id[0] && !w->pid && !w->stopping && now >= w->restart_at &&
         !start_worker(w, index, root, now)) retry_worker(w, now);
     schedule(w, root, now);
 }
@@ -438,7 +443,7 @@ static void serve_status(int fd, struct worker *workers, uint64_t now)
         for (unsigned i = 0; i < PLUGIN_WORKERS; i++) {
             const struct worker *w = &workers[i];
             if (!w->id[0]) continue;
-            const char *health = w->crashes >= MAX_CRASHES ? "quarantined" :
+            const char *health = (w->crashes >= MAX_CRASHES && !w->ready) ? "quarantined" :
                 w->stopping ? "stopping" : w->ready ? "ready" : w->pid > 0 ? "starting" : "backoff";
             int n = snprintf(buf + used, sizeof(buf) - used,
                              "%s{\"id\":\"%s\",\"generation\":%u,\"health\":\"%s\",\"pid\":%ld,"

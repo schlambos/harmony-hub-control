@@ -8,9 +8,9 @@
 -rwxr-xr-x 1 codex codex 48680 1970-01-01 00:00 codex_portal
 -rwxr-xr-x 1 codex codex 57752 1970-01-01 00:00 codex_usbeth
 -rwxr-xr-x 1 codex codex 218600 1970-01-01 00:00 codex_webos
--rwxr-xr-x 1 codex codex 1694072 1970-01-01 00:00 codex_webui
+-rwxr-xr-x 1 codex codex 1694360 1970-01-01 00:00 codex_webui
 -rwxr-xr-x 1 codex codex 535652 1970-01-01 00:00 dropbearmulti
--rwxr-xr-x 1 codex codex 110520 1970-01-01 00:00 plugin-service
+-rwxr-xr-x 1 codex codex 110600 1970-01-01 00:00 plugin-service
 132ede57c5fc479a2bf94069a7f91f1c  busybox-extra
 5ad34969ec875ffec06c8e48c7b7def2  codex_androidtv
 2629f4bbb5660e4598c00d48c6fa7d29  codex_bt_pair_agent
@@ -21,6 +21,6 @@
 ae43e73bdd9ca1054bfd277d1627438a  codex_portal
 bd1ec83e8ea73befe10ba132025d1452  codex_usbeth
 3f80ec6e41cf2f391cbec0bb153cc463  codex_webos
-60fbe40fb0f2933063b49adc22b82682  codex_webui
+12cb0783bb14fe1834294f99f46407c1  codex_webui
 ceabc15471be6f67f1e13fccd20a9508  dropbearmulti
-19cb59204e3460634acd39b87f654f5a  plugin-service
+f06b73edb3feb068531f99ecba3331f7  plugin-service
