@@ -98,6 +98,35 @@ set. Stock services and installs are disabled in this mode; `mtd4` is
 available at `/mnt/mtd4`. If its Wi-Fi configuration or SSH keys cannot be
 read, use serial recovery. No modules from another build are loaded.
 
+### WPA3/PMF supplicant (wolfSSL backend)
+
+The module-store supplicant (`normal` and `ap` variants in `build.sh`) is
+built with `CONFIG_TLS=wolfssl`, `CONFIG_SAE=y` and `CONFIG_AP=y` against
+pinned wolfSSL 5.9.4 (GPLv3; see `third_party/wolfssl-5.9.4/` in the hub
+repo for the corresponding-source entry). Stripped it is 1,253,548 bytes,
+about 264 KB larger than the previous internal-TLS WPA2-only build;
+staging the set that carries it costs correspondingly more mtd5 space, so
+preflight the free space before staging. The embedded rescue supplicant
+stays internal-TLS and WPA2-only on purpose: when the store cannot be
+used, recovery still has a known-good WPA2 stack **that cannot read an
+SAE profile**. A hub saved with WPA3-only therefore relies on the
+button-started recovery hotspot (the Melodious recovery AP above) when
+its network fails; the web/portal Wi-Fi pages say so when WPA3-only is
+picked. Transition-mode profiles keep a PSK too, but the rescue parser
+rejects a file that mentions `sae_password`/`key_mgmt=... SAE` at all, so
+do not rely on transition for rescue either.
+
+`/init` feature-detects nothing by itself; instead, once the verified
+store supplicant is bound over `/usr/sbin/wpa_supplicant`, it writes
+`/ram/codex-wpa3-capable` on the `/ram` tmpfs (bind-mounted into the new
+root). That marker is the signal `codex_webui`/`codex_portal` use —
+together with a 6.x kernel release — to offer WPA3 at all: this image
+only ever ships together with the wolfSSL supplicant in its store, and
+the marker is RAM-backed, so a rollback to an older image or to stock
+removes it. QEMU: `qemu/qemu_test.sh wifi3` exercises WPA2, transition
+(SAE preferred), WPA3-only (H2E and hunting-and-pecking APs) and
+strict-WPA3-must-not-downgrade on `mac80211_hwsim`.
+
 ### Stage a set
 
 Copy the uImage, `out/k6-stage`, `tools/stage-module-set.sh` and the

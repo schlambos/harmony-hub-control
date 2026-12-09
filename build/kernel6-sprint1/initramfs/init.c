@@ -629,8 +629,30 @@ int main(int argc, char **argv)
 	/* rcS.local invokes this absolute path. Keep its arguments and the
 	 * stock config file; serve a supplicant that speaks nl80211 from RAM.
 	 */
-	if (mount("/ram/wpa_supplicant", "/newroot/usr/sbin/wpa_supplicant", NULL, MS_BIND, NULL))
+	if (mount("/ram/wpa_supplicant", "/newroot/usr/sbin/wpa_supplicant", NULL, MS_BIND, NULL)) {
 		log_message("failed to bind the nl80211 supplicant: Wi-Fi will not associate");
+	} else {
+		/* WPA3 capability marker for codex_webui/codex_portal feature
+		 * detection (wifi_sae_supported): only an initramfs that ships
+		 * with the SAE-capable supplicant in the verified module store
+		 * writes this, and only once that store-supplicant is the one
+		 * bound above. It lives on the /ram tmpfs, bind-mounted into
+		 * the new root so it survives the chroot but is RAM-backed:
+		 * after a reboot or a rollback to an older image it is gone,
+		 * never a stale positive. */
+		int marker = open("/ram/codex-wpa3-capable", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (marker >= 0) {
+			if (write(marker, "sae\n", 4) < 0)
+				log_message("could not write the WPA3 capability marker");
+			close(marker);
+		}
+		if (mkdir("/newroot/ram", 0755) && errno != EEXIST)
+			log_message("could not create /ram in the new root for the WPA3 marker");
+		else if (mount("/ram", "/newroot/ram", NULL, MS_BIND, NULL))
+			log_message("could not bind /ram into the new root; WPA3 options stay greyed out");
+		else
+			log_message("WPA3-capable supplicant bound; capability marker at /ram/codex-wpa3-capable");
+	}
 	mount_required("/dev", "/newroot/dev", NULL, MS_MOVE, NULL);
 	require(mkdir("/newroot/dev/pts", 0755), "mkdir devpts mountpoint");
 	mount_required("/sys", "/newroot/sys", NULL, MS_MOVE, NULL);

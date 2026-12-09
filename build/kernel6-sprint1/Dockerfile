@@ -4,6 +4,7 @@ FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d150
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bc bison flex make gcc libc6-dev libssl-dev libelf-dev perl python3 cpio xz-utils \
+        autoconf automake libtool unzip \
         patch bzip2 \
         ca-certificates curl file kmod device-tree-compiler squashfs-tools \
         gcc-13-mips-linux-gnu=13.3.0-6ubuntu2~24.04cross1 libc6-dev-mips-cross \

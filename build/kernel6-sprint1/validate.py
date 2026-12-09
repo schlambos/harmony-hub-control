@@ -325,7 +325,7 @@ def main():
           'AR933x WMAC enabled with calibration from ART')
     check(8, b'wpa_supplicant v2.11' in data.get('wpa_supplicant', b'') and
            b'rescue/ath9k.ko' in raw and b'borrowed from a staged set' in raw,
-           'WPA2 supplicant in the cache set; ath9k in the embedded recovery, supplicant borrowed from mtd5')
+           'SAE (wolfSSL) supplicant in the cache set; ath9k in the embedded recovery, supplicant borrowed from mtd5')
     for opt in ('CONFIG_NET', 'CONFIG_INET', 'CONFIG_PACKET', 'CONFIG_ATH9K_AHB', 'CONFIG_CFG80211_WEXT'):
         check(8, cfg.get(opt) == 'y', f"{opt}=y")
     for opt, ko in (('CONFIG_CFG80211', 'cfg80211.ko'), ('CONFIG_MAC80211', 'mac80211.ko'),

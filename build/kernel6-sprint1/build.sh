@@ -15,7 +15,8 @@
 #   build.sh all      all three
 #
 # Pinned inputs (checked below): Linux 6.18.65 tarball, BusyBox 1.36.1 tarball, GCC 13.3.0
-# (mips-linux-gnu, Ubuntu 24.04 cross), and the vendored Harmony-NG kernel sources.
+# (mips-linux-gnu, Ubuntu 24.04 cross), wolfSSL 5.9.4 (mtd5 supplicant backend), and the
+# vendored Harmony-NG kernel sources.
 # The build fails if the uImage (with header) exceeds 0x1e0000 bytes (both slots) and reports
 # whether it fits mtd1 alone (0xf0000).
 set -euo pipefail
@@ -33,6 +34,12 @@ WPASHA256=912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a
 # OpenWrt libnl-tiny source revision.
 NLCOMMIT=40493a655d8caa2ccf5206dde1e733abe2920432
 NLSHA256=a3f0456006b72352f0ccc9a653eb2428a03bc3ff3c6987a858b0c060ac19b181
+# wolfSSL 5.9.4 (GPLv3, owner-approved 2026-12-08 with corresponding source published
+# alongside the binary): the CONFIG_TLS=wolfssl backend that carries SAE/ECC for the
+# mtd5 supplicant. Pinned GitHub release tarball; the fetch check fails on any drift.
+WOLFVER=5.9.4
+WOLFSHA256=7256bfc89b183a75183806c7debfa203443873b0b4a562e1b80d68e01b45ac57
+WOLFURL="https://codeload.github.com/wolfSSL/wolfssl/tar.gz/refs/tags/v${WOLFVER}-stable"
 GCC_VERSION=13.3.0
 # Sprint 2 dongle firmware: owner-approved blobs from linux-firmware at a pinned commit
 # (mediatek/mt7610u.bin under LICENCE.mediatek; rtl_bt/rtl8761bu_* under
@@ -135,6 +142,29 @@ sys.exit(bad)
 PY
 }
 
+# Static wolfSSL against the musl sysroot, wpas backend only (the measured review
+# configuration). Installs headers + libwolfssl.a under $WORK/wolfssl-install-$WOLFVER.
+build_wolfssl() {  # $1 musl sysroot, $2 flags
+    local sys="$1" flags="$2"
+    local wolf="$WORK/wolfssl-$WOLFVER-stable" prefix="$WORK/wolfssl-install-$WOLFVER"
+    local wolf_tar="$DL/wolfssl-$WOLFVER.tar.gz"
+    fetch "$WOLFURL" "$wolf_tar" "$WOLFSHA256"
+    rm -rf "$wolf" "$prefix"
+    tar -xzf "$wolf_tar" -C "$WORK"
+    (
+        cd "$wolf"
+        # The pinned GitHub tarball ships no generated configure (the vendor zip
+        # is form-gated); generate it with the image's autotools.
+        ./autogen.sh > "$WORK/wolfssl-autogen.log" 2>&1 || { tail -n 40 "$WORK/wolfssl-autogen.log" >&2; exit 1; }
+        CC="${CROSS}gcc" CFLAGS="$flags" CPPFLAGS="-I$sys/include" LDFLAGS="-L$sys/lib" \
+            ./configure --host=mips-linux-gnu --prefix="$prefix" \
+            --disable-shared --enable-static --enable-wpas --disable-examples \
+            --disable-crypttests --disable-benchmark \
+        && make -j"$JOBS" && make install
+    ) > "$WORK/wolfssl-build.log" 2>&1 || { tail -n 40 "$WORK/wolfssl-build.log" >&2; return 1; }
+    [ -f "$prefix/lib/libwolfssl.a" ] || { echo "Error: libwolfssl.a missing after build" >&2; return 1; }
+}
+
 build_supplicant() {
     local m="$WORK/musl-$MUSLVER" w="$WORK/wpa_supplicant-$WPAVER"
     local sys="$WORK/musl-sysroot" nl="$WORK/libnl-tiny-$NLCOMMIT"
@@ -165,25 +195,55 @@ build_supplicant() {
     )
     tar -xzf "$w_tar" -C "$WORK"
     cp "$HERE/initramfs/wpa.config" "$w/wpa_supplicant/.config"
+    local wolf_cflags="" wolf_ldflags="" exlibs="-lc -lgcc"
     if [ "$variant" = ap ]; then
-        echo 'CONFIG_AP=y' >> "$w/wpa_supplicant/.config"
         output="$OUT_DIR/qemu-wpa-ap"
-    elif [ "$variant" = normal ]; then
-        # The module-store supplicant also serves the 6.18 recovery AP.
-        echo 'CONFIG_AP=y' >> "$w/wpa_supplicant/.config"
     elif [ "$variant" = recovery ]; then
+        # The embedded rescue supplicant stays internal-TLS WPA2-only on purpose:
+        # it is the known-good fallback when the mtd5 set (and its wolfSSL
+        # supplicant) cannot be used at all.
         sed -i '/^CONFIG_DEBUG_SYSLOG=/d' "$w/wpa_supplicant/.config"
         cat "$HERE/initramfs/wpa-recovery.config" >> "$w/wpa_supplicant/.config"
         flags="$flags -Oz"
         output="$WORK/recovery-wpa_supplicant"
     fi
+    if [ "$variant" != recovery ]; then
+        # Normal + AP: wolfSSL backend with SAE and PMF. CONFIG_AP=y stays: the
+        # module-store supplicant also serves the 6.18 recovery AP. (2.11 has no
+        # CONFIG_IEEE80211W build switch — PMF is the per-network ieee80211w=
+        # policy — but the pin is kept so the requested feature set is explicit
+        # and greppable; an unknown make variable is inert.)
+        build_wolfssl "$sys" "$flags" || return 1
+        local wolf_prefix="$WORK/wolfssl-install-$WOLFVER"
+        sed -i -e '/^CONFIG_TLS=internal$/d' -e '/^CONFIG_INTERNAL_LIBTOMMATH=/d' \
+            "$w/wpa_supplicant/.config"
+        cat >> "$w/wpa_supplicant/.config" <<EOF
+CONFIG_TLS=wolfssl
+CONFIG_SAE=y
+CONFIG_IEEE80211W=y
+CONFIG_AP=y
+EOF
+        wolf_cflags=" -I$wolf_prefix/include"
+        wolf_ldflags=" -L$wolf_prefix/lib"
+        exlibs="-lwolfssl -lm -lc -lgcc"
+    fi
     make -C "$w/wpa_supplicant" PKG_CONFIG=false clean > /dev/null
-    make -C "$w/wpa_supplicant" -j"$JOBS" CC="$cc" PKG_CONFIG=false \
-        EXTRA_CFLAGS="$flags $includes -D_GNU_SOURCE -I$nl/include -flto" \
-        LDFLAGS="-static -no-pie -nostdlib -Wl,--gc-sections -L$nl -L$sys/lib $sys/lib/crt1.o -flto" \
-        EXTRALIBS="-lc -lgcc" wpa_supplicant \
+    local make_args=(CC="$cc" PKG_CONFIG=false
+        EXTRA_CFLAGS="$flags $includes -D_GNU_SOURCE -I$nl/include$wolf_cflags -flto"
+        LDFLAGS="-static -no-pie -nostdlib -Wl,--gc-sections -L$nl -L$sys/lib$wolf_ldflags $sys/lib/crt1.o -flto"
+        EXTRALIBS="$exlibs")
+    make -C "$w/wpa_supplicant" -j"$JOBS" "${make_args[@]}" wpa_supplicant \
         > "$WORK/wpa-build.log" 2>&1 || { tail -n 40 "$WORK/wpa-build.log" >&2; return 1; }
     "${CROSS}strip" -o "$output" "$w/wpa_supplicant/wpa_supplicant"
+    if [ "$variant" = ap ]; then
+        # Test fixture only (never shipped): a real wpa_cli binary for the
+        # hwsim tests. 2.11 builds wpa_cli as a separate program; the
+        # shipped module-store binary stays supplicant-only (the stock
+        # rootfs has its own wpa_cli for the control socket).
+        make -C "$w/wpa_supplicant" -j"$JOBS" "${make_args[@]}" LIBS_c="$exlibs" wpa_cli \
+            >> "$WORK/wpa-build.log" 2>&1 || { tail -n 40 "$WORK/wpa-build.log" >&2; return 1; }
+        "${CROSS}strip" -o "$OUT_DIR/qemu-wpa-cli" "$w/wpa_supplicant/wpa_cli"
+    fi
 }
 
 init_flags=(-Os -ffreestanding -fno-pic -fno-stack-protector -fno-ident
@@ -490,7 +550,7 @@ def visit(module):
         for dependency in deps[module]:
             visit(dependency)
         order.append(module)
-for module in ('cryptomgr', 'aes_generic', 'ctr', 'ccm', 'cmac', 'mac80211_hwsim'):
+for module in ('cryptomgr', 'aes_generic', 'ctr', 'ccm', 'cmac', 'mac80211_hwsim', 'bridge'):
     if module in byname:
         visit(byname[module])
 names = [os.path.basename(m) for m in order]
