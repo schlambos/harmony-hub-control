@@ -120,7 +120,9 @@ only. Editors work to these rules:
 - Carry through untouched everything the editor does not own: hard buttons,
   the number pad, client, channel and bookmark actions, image fields,
   unknown fields, and key order.
-- Labels are text only. Custom icons need the cloud and are out of scope.
+- Labels are text only. A button's icon is the remote's own, chosen from
+  the built-in set and written as `ButtonAction.FunctionId-` (#310); a
+  picture of your own needs the cloud and is out of scope.
 - New `ButtonId`, `ButtonMapId-`, and `SequenceId` values are allocated
   above every existing value in the `MapList` and are never reused while
   live.
@@ -130,7 +132,7 @@ only. Editors work to these rules:
 | Map | Owned | Carried through |
 | --- | --- | --- |
 | `16417Activity<id>` | On-screen buttons, hard keys, gestures (Web/Desktop Touch & HA Control Studio, `#touch/<id>`); on-screen buttons and sequences (native Android app) | Number pad, Touch-only actions (and sequences in Web/Desktop) |
-| `16417Device<id>` made on the hub | The whole map, built from the device's commands (`POST /api/device-screen` or `POST /api/ha-devices`), with self-long on one-shot commands | Map and button IDs |
+| `16417Device<id>` made on the hub | The whole map, built from the device's commands (`POST /api/device-screen` or `POST /api/ha-devices`), with self-long on one-shot commands; its rows' name, icon, place and hidden state are kept across a rebuild | Map and button IDs |
 | `16417Device<id>` made by Logitech | Nothing | The whole map |
 | `16414Activity<id>`, `16422Activity<id>`, `16423Activity<id>` | Hard keys (the same editor from Settings → Remotes, `#touch/<id>/<EquadID>`) | Everything else |
 | `16414Root`, `16422Root`, `16423Root` | The three activity buttons of that remote (Settings → Remotes → Activity buttons, `#activitybuttons/<EquadID>`) | Other buttons |

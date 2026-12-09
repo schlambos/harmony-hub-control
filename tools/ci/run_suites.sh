@@ -75,6 +75,7 @@ pairing-engine|sh tools/pairing-engine-test/run.sh
 bt-pairing-record|sh tools/bt-pairing-record-test/run.sh
 tv-routes-origin|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_tv_routes_origin tools/tv-routes-origin-test/test_tv_routes_origin.c && $LOGS/test_tv_routes_origin
 device-state|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_device_state tools/device-state-test/test_device_state.c && $LOGS/test_device_state
+device-screen-rows|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_device_screen_rows tools/device-screen-rows-test/test_device_screen_rows.c && $LOGS/test_device_screen_rows
 webui-security|sh tools/webui-security-test/run.sh
 backup-restore|sh tools/backup-restore-test/run.sh
 usb-eth-logic|cc -Wall -Wextra -Wno-deprecated-declarations -o $LOGS/test_usbeth_logic tools/usb-eth-test/test_usbeth_logic.c && $LOGS/test_usbeth_logic

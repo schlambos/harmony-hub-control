@@ -199,16 +199,138 @@ void render_device_state_get_json(int fd) {
     }
 }
 
+/* Row edits for a device's screen (POST /api/device-screen "rows", #310): a
+   list of {commandName, text, functionId, hidden, index}. Only those fields
+   are accepted, and each is checked here before the list reaches the offline
+   writer, which is sent the list as it came in:
+     commandName  a command on the device's screen, 1 to 64 printable bytes
+     text         the row's name, 1 to 64 printable bytes
+     functionId   the icon, an integer from 0 to 300
+     hidden       true to keep the row off the screen, false to show it again
+     index        the row's place, an integer from 0 to 255
+   A string carries no escape, so its length is its own and it needs no
+   unescaping here; the writer applies the same rules again. */
+#define DEVICE_SCREEN_ROWS_MAX_BYTES 8192
+#define DEVICE_SCREEN_ROWS_MAX_COUNT 256
+#define DEVICE_SCREEN_ROW_TEXT_MAX 64
+
+/* A plain (unescaped) JSON string node equal to s. */
+static int rows_node_is(const struct semantic_json_doc *doc, int node, const char *s) {
+    const struct semantic_json_node *n = &doc->nodes[node];
+    size_t len = strlen(s);
+    return n->type == SEMANTIC_JSON_STRING && n->end - n->start == len &&
+        memcmp(doc->text + n->start, s, len) == 0;
+}
+
+/* The value node of key in an object node, or -1. */
+static int rows_member(const struct semantic_json_doc *doc, int object, const char *key) {
+    int k;
+    if (object < 0 || doc->nodes[object].type != SEMANTIC_JSON_OBJECT) return -1;
+    for (k = doc->nodes[object].first_child; k >= 0; k = doc->nodes[doc->nodes[k].next_sibling].next_sibling) {
+        if (rows_node_is(doc, k, key)) return doc->nodes[k].next_sibling;
+    }
+    return -1;
+}
+
+/* A string node of 1 to max printable bytes with no escape in it. */
+static int rows_text_node(const struct semantic_json_doc *doc, int node, size_t max) {
+    const struct semantic_json_node *n = &doc->nodes[node];
+    size_t i, len;
+    if (node < 0 || n->type != SEMANTIC_JSON_STRING) return 0;
+    len = n->end - n->start;
+    if (len == 0 || len > max) return 0;
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)doc->text[n->start + i];
+        if (c < 0x20 || c == 0x7f || c == '\\' || c == '"') return 0;
+    }
+    return 1;
+}
+
+/* A number node that is a plain non-negative integer no greater than max. */
+static int rows_int_node(const struct semantic_json_doc *doc, int node, long max) {
+    const struct semantic_json_node *n = &doc->nodes[node];
+    size_t i, len;
+    long value = 0;
+    if (node < 0 || n->type != SEMANTIC_JSON_NUMBER) return 0;
+    len = n->end - n->start;
+    if (len == 0 || len > 9) return 0;
+    for (i = 0; i < len; i++) {
+        char c = doc->text[n->start + i];
+        if (c < '0' || c > '9') return 0;
+        value = value * 10 + (c - '0');
+    }
+    return value <= max;
+}
+
+/* One row edit: known fields only, a command, and at least one change. */
+static int rows_row_ok(const struct semantic_json_doc *doc, int node) {
+    int k, value, changes = 0;
+    if (node < 0 || doc->nodes[node].type != SEMANTIC_JSON_OBJECT) return 0;
+    for (k = doc->nodes[node].first_child; k >= 0; k = doc->nodes[doc->nodes[k].next_sibling].next_sibling) {
+        value = doc->nodes[k].next_sibling;
+        if (rows_node_is(doc, k, "commandName")) {
+            if (!rows_text_node(doc, value, DEVICE_SCREEN_ROW_TEXT_MAX)) return 0;
+        } else if (rows_node_is(doc, k, "text")) {
+            if (!rows_text_node(doc, value, DEVICE_SCREEN_ROW_TEXT_MAX)) return 0;
+            changes++;
+        } else if (rows_node_is(doc, k, "functionId")) {
+            if (!rows_int_node(doc, value, 300)) return 0;
+            changes++;
+        } else if (rows_node_is(doc, k, "index")) {
+            if (!rows_int_node(doc, value, 255)) return 0;
+            changes++;
+        } else if (rows_node_is(doc, k, "hidden")) {
+            if (doc->nodes[value].type != SEMANTIC_JSON_TRUE &&
+                doc->nodes[value].type != SEMANTIC_JSON_FALSE) return 0;
+            changes++;
+        } else {
+            return 0;
+        }
+    }
+    return changes > 0 && rows_member(doc, node, "commandName") >= 0;
+}
+
+/* The whole list: an array of row edits, at least one and at most
+   DEVICE_SCREEN_ROWS_MAX_COUNT. */
+static int rows_list_ok(const struct semantic_json_doc *doc, int node) {
+    int child, count = 0;
+    if (node < 0 || doc->nodes[node].type != SEMANTIC_JSON_ARRAY) return 0;
+    for (child = doc->nodes[node].first_child; child >= 0; child = doc->nodes[child].next_sibling) {
+        if (++count > DEVICE_SCREEN_ROWS_MAX_COUNT || !rows_row_ok(doc, child)) return 0;
+    }
+    return count > 0;
+}
+
+/* The offline writer request for one device's screen: the fixed fields, then
+   hardKeys and rows as they came in. Returns its length, or -1 when it does
+   not fit. */
+static int device_screen_request_text(char *out, size_t out_size, const char *request_id,
+                                      const char *device_id, int remove, int dry_run, int reset_keys,
+                                      const char *keys, size_t keys_len, const char *rows, size_t rows_len) {
+    int written = snprintf(out, out_size,
+        "{\"id\":\"%s\",\"op\":\"CommitDeviceScreen\",\"deviceId\":\"%s\",\"remove\":%s,"
+        "\"dryRun\":%s,\"resetKeys\":%s%s%.*s%s%.*s}",
+        request_id, device_id, remove ? "true" : "false", dry_run ? "true" : "false",
+        reset_keys == 1 ? "true" : "false",
+        keys ? ",\"hardKeys\":" : "", (int)keys_len, keys ? keys : "",
+        rows ? ",\"rows\":" : "", (int)rows_len, rows ? rows : "");
+    if (written < 0 || (size_t)written >= out_size) return -1;
+    return written;
+}
+
 void render_device_screen_json(int fd, const struct request *req) {
     char device_id[32], request_id[96], msg[768], reply[4096];
     const char *body = req->body ? req->body : "";
     const char *keys = json_top_member(body, "hardKeys");
     const char *keys_end = keys && *keys == '{' ? find_matching_json(keys, '{', '}') : NULL;
+    const char *rows = json_top_member(body, "rows");
+    const char *rows_end = rows && *rows == '[' ? find_matching_json(rows, '[', ']') : NULL;
     size_t keys_len = keys_end ? (size_t)(keys_end - keys + 1) : 0;
-    size_t request_size = 256 + keys_len;
+    size_t rows_len = rows_end ? (size_t)(rows_end - rows + 1) : 0;
+    size_t request_size = 256 + keys_len + rows_len;
     char *request;
     struct semantic_json_doc doc;
-    int written, rc, dry_run, remove, reset_keys, root;
+    int written, rc, dry_run, remove, reset_keys, root, rows_ok = 1;
     FILE *f;
     if (json_top_string(body, "deviceId", device_id, sizeof(device_id)) != 1 || !safe_device_id(device_id)) {
         f = send_json_start(fd, "400 Bad Request");
@@ -222,11 +344,16 @@ void render_device_screen_json(int fd, const struct request *req) {
     remove = json_top_bool(body, "remove", 0);
     reset_keys = json_top_bool(body, "resetKeys", -1);
     root = semantic_json_parse(&doc, body, req->body_len);
+    if (root >= 0 && rows) {
+        rows_ok = rows_end && rows_len <= DEVICE_SCREEN_ROWS_MAX_BYTES &&
+            rows_list_ok(&doc, rows_member(&doc, root, "rows"));
+    }
     free(doc.nodes);
-    if (root < 0 || (keys && !keys_end) || (reset_keys < 0 && json_top_member(body, "resetKeys"))) {
+    if (root < 0 || (keys && !keys_end) || (reset_keys < 0 && json_top_member(body, "resetKeys")) || !rows_ok) {
         f = send_json_start(fd, "400 Bad Request");
         if (f) {
-            fputs("{\"ok\":false,\"error\":\"expected valid JSON with hardKeys as an object and resetKeys as a boolean, if supplied\"}\n", f);
+            fputs("{\"ok\":false,\"error\":\"expected valid JSON with hardKeys as an object, resetKeys as a boolean "
+                "and rows as a list of row edits, if supplied\"}\n", f);
             fclose(f);
         }
         return;
@@ -242,11 +369,17 @@ void render_device_screen_json(int fd, const struct request *req) {
     }
     snprintf(request_id, sizeof(request_id), "%ld-%ld-%s",
         (long)getpid(), (long)time(NULL), device_id);
-    written = snprintf(request, request_size,
-        "{\"id\":\"%s\",\"op\":\"CommitDeviceScreen\",\"deviceId\":\"%s\",\"remove\":%s,"
-        "\"dryRun\":%s,\"resetKeys\":%s%s%.*s}",
-        request_id, device_id, remove ? "true" : "false", dry_run ? "true" : "false",
-        reset_keys == 1 ? "true" : "false", keys ? ",\"hardKeys\":" : "", (int)keys_len, keys ? keys : "");
+    written = device_screen_request_text(request, request_size, request_id, device_id,
+        remove, dry_run, reset_keys, keys, keys_len, rows, rows_len);
+    if (written < 0) {
+        free(request);
+        f = send_json_start(fd, "400 Bad Request");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"that request was too long\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
     if (!dry_run) backup_resources();
     reply[0] = 0;
     msg[0] = 0;
