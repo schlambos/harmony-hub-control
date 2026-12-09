@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -572,6 +572,74 @@ test("hub_update.sh refuses staging reached through a symlink or traversal", { s
       assert.equal(fs.existsSync(path.join(outside, "log")), false);
     }
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("status sweeps stale update stages but never a live apply's, its own, or a rollback-failed stage", { skip: win }, async () => {
+  const dir = tmp();
+  let sleeper = null;
+  try {
+    const fakeRoot = path.join(dir, "hubroot");
+    const volatile = path.join(fakeRoot, "var/volatile");
+    fs.mkdirSync(path.join(fakeRoot, "data/codex"), { recursive: true });
+    fs.mkdirSync(path.join(fakeRoot, "proc"), { recursive: true });
+    fs.writeFileSync(path.join(fakeRoot, "data/codex/hub_id"), "1234\n");
+    fs.writeFileSync(path.join(fakeRoot, "proc/meminfo"), "MemFree: 16384 kB\n");
+    const stage = (name, log = null) => {
+      const p = path.join(volatile, `codex-update-${name}`);
+      fs.mkdirSync(path.join(p, "files"), { recursive: true });
+      fs.writeFileSync(path.join(p, "files", "f"), "staged");
+      fs.writeFileSync(path.join(p, "plan"), "x\n");
+      if (log !== null) fs.writeFileSync(path.join(p, "log"), log);
+      return p;
+    };
+    const rebootStale = stage("1111", "RESULT ok reboot\n");
+    const neverApplied = stage("2222");
+    const live = stage("3333"); // no log, but a running apply owns it below
+    const crashed = stage("4444", "STEP writing\n");
+    const rollbackFailed = stage("5555", "RESULT rollback-failed Staging kept\n");
+    const own = stage("6666", "RESULT ok reboot\n");
+    const outside = path.join(dir, "outside");
+    fs.mkdirSync(path.join(outside, "files"), { recursive: true });
+    fs.writeFileSync(path.join(outside, "files", "keep"), "keep");
+    fs.symlinkSync(outside, path.join(volatile, "codex-update-7777"), "dir");
+    fs.mkdirSync(path.join(volatile, "codex-other"), { recursive: true });
+
+    // A live apply for `live`: a shell staying alive with that command line.
+    fs.writeFileSync(path.join(live, "hub_update.sh"), "sleep 60\n");
+    sleeper = spawn("/bin/sh", [path.join(live, "hub_update.sh"), "apply", live], { stdio: "ignore" });
+    for (let i = 0; i < 50; i++) {
+      let visible;
+      try {
+        visible = execFileSync("ps", ["-ax", "-o", "command="], { encoding: "utf8" }).includes(`hub_update.sh apply ${live}`);
+      } catch {
+        // No ps binary (a minimal Linux container): hub_update.sh reads
+        // /proc itself, so just give the sleeper a moment to exec.
+        await new Promise((r) => setTimeout(r, 100));
+        break;
+      }
+      if (visible) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const script = path.join(ROOT, "desktop/src/hub-update/hub_update.sh");
+    fs.copyFileSync(script, path.join(own, "hub_update.sh"));
+    const out = execFileSync("/bin/sh", [path.join(own, "hub_update.sh"), "status"], {
+      env: { ...process.env, HUB_UPDATE_ROOT: fakeRoot }, encoding: "utf8",
+    });
+    assert.match(out, /^hub_id yes$/m, "status still answers as before");
+    assert.equal(fs.existsSync(rebootStale), false, "the reboot that never came: stage swept");
+    assert.equal(fs.existsSync(neverApplied), false, "never applied and unowned: swept");
+    assert.equal(fs.existsSync(live), true, "a running apply keeps its stage");
+    assert.equal(fs.readFileSync(path.join(live, "files", "f"), "utf8"), "staged");
+    assert.equal(fs.existsSync(crashed), true, "no RESULT yet: rollback copies may still be needed");
+    assert.equal(fs.existsSync(rollbackFailed), true, "rollback-failed stages stay for the installer");
+    assert.equal(fs.existsSync(own), true, "the caller's own stage is never swept");
+    assert.equal(fs.readFileSync(path.join(outside, "files", "keep"), "utf8"), "keep", "a symlinked stage is left alone");
+    assert.equal(fs.existsSync(path.join(volatile, "codex-other")), true);
+  } finally {
+    sleeper?.kill("SIGKILL");
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
