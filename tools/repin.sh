@@ -491,7 +491,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
         NEED_ACTIVITY_HEADER=1
         add_build codex_webui
         ;;
-      payload/source/codex_webui.c|payload/source/harmony_shell_assets.h|payload/source/activity_ui_assets.h|payload/source/remote_skin_jpg.h)
+      payload/source/codex_webui.c|payload/source/webui/*|payload/source/harmony_shell_assets.h|payload/source/activity_ui_assets.h|payload/source/remote_skin_jpg.h)
         add_build codex_webui
         ;;
       payload/source/codex_bt_pair_agent.c) add_build codex_bt_pair_agent ;;

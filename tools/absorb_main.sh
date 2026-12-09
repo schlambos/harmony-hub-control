@@ -171,7 +171,7 @@ scan_inputs() {
   _diff_range="$1"
   for _p in $(git diff --name-only "$_diff_range"); do
     case "$_p" in
-      tools/webui-sim/public/*|tools/package_harmony_shell.sh|payload/web/*|tools/embed_activity_ui.sh|payload/source/codex_webui.c|payload/source/remote_skin_jpg.h)
+      tools/webui-sim/public/*|tools/package_harmony_shell.sh|payload/web/*|tools/embed_activity_ui.sh|payload/source/codex_webui.c|payload/source/webui/*|payload/source/remote_skin_jpg.h)
         add_src_bin codex_webui
         ;;
       payload/source/harmony_shell_assets.h|payload/source/activity_ui_assets.h)
