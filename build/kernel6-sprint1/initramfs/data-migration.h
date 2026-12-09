@@ -1,0 +1,423 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#include <asm/statfs.h>
+#include <linux/limits.h>
+#include <linux/magic.h>
+
+#define MIGRATION_REPORT "/var/k6-data-migration"
+#define MIGRATION_PENDING ".k6-migration-resolve"
+#define MIGRATION_PENDING_TMP MIGRATION_PENDING ".new"
+#define MIGRATION_ARCHIVE ".k6-flat-conflicts."
+
+/* JFFS2's reported space includes dirty bytes that still need GC. Keep two
+ * 64 KiB eraseblocks of headroom beyond the estimated metadata writes. */
+#define MIGRATION_HEADROOM (128 * 1024)
+
+enum migration_result {
+	MIGRATION_ERROR = -1,
+	MIGRATION_OK,
+	MIGRATION_CONFLICTS,
+};
+
+struct migration {
+	char from[PATH_MAX], to[PATH_MAX];
+	size_t root_len;
+	int report, apply, report_conflicts, failed;
+	unsigned int need, conflicts, moved;
+};
+
+/* Use statx without following links, including dangling symlinks and overlay
+ * whiteouts. A lookup error other than ENOENT must not authorize a move. */
+static int lookup_entry(const char *path, struct statx *st)
+{
+	long rc = my_syscall5(__NR_statx, AT_FDCWD, path, AT_SYMLINK_NOFOLLOW,
+			      STATX_BASIC_STATS, st);
+
+	return rc == 0 ? 1 : rc == -ENOENT ? 0 : -1;
+}
+
+static int same_entry(const struct statx *a, const struct statx *b)
+{
+	return a->stx_ino == b->stx_ino && a->stx_dev_major == b->stx_dev_major &&
+	       a->stx_dev_minor == b->stx_dev_minor;
+}
+
+static void migration_note(struct migration *m, const char *reason, const char *path)
+{
+	/* A path is relative to the future overlay root. The report is in RAM,
+	 * so it is still writable when the raw partition is full. */
+	if (write(m->report, reason, strlen(reason)) != (ssize_t)strlen(reason) ||
+	    write(m->report, path, strlen(path)) != (ssize_t)strlen(path) ||
+	    write(m->report, "\n", 1) != 1)
+		m->failed = 1;
+}
+
+static void migration_error(struct migration *m, const char *reason)
+{
+	migration_note(m, reason, m->from + m->root_len);
+	m->failed = 1;
+}
+
+/* Keep newly made directories' ownership, permissions and xattrs. Existing
+ * upper directories keep their own metadata when their children are merged.
+ * A directory is never renamed: JFFS2's link-before-unlink rename can leave
+ * two parent links after power loss, which the VFS cannot safely unlink. */
+static int directory_xattrs(struct migration *m)
+{
+	static char names[XATTR_LIST_MAX];
+	long count = my_syscall3(__NR_listxattr, m->from, names, sizeof(names));
+	char *name;
+
+	if (count == -EOPNOTSUPP)
+		return 0;
+	if (count < 0)
+		return -1;
+	for (name = names; name < names + count; name += strlen(name) + 1) {
+		long size = my_syscall4(__NR_getxattr, m->from, name, NULL, 0);
+		char *value;
+		long rc;
+
+		if (size < 0 || size > XATTR_SIZE_MAX)
+			return -1;
+		if (!m->apply) {
+			m->need += size + strlen(name) + 128;
+			continue;
+		}
+		value = malloc(size ? size : 1);
+		if (!value)
+			return -1;
+		rc = my_syscall4(__NR_getxattr, m->from, name, value, size);
+		if (rc == size)
+			rc = my_syscall5(__NR_setxattr, m->to, name, value, size, 0);
+		else
+			rc = -EIO;
+		free(value);
+		if (rc < 0)
+			return -1;
+	}
+	return 0;
+}
+
+static void migrate_directory(struct migration *m, size_t from_len, size_t to_len);
+
+static void migrate_entry(struct migration *m, size_t from_len, size_t to_len,
+			  size_t name_len)
+{
+	struct statx source, target;
+	int found;
+
+	if (lookup_entry(m->from, &source) != 1 || (found = lookup_entry(m->to, &target)) < 0) {
+		migration_error(m, "cannot read metadata: ");
+		return;
+	}
+
+	if (S_ISDIR(source.stx_mode) && (!found || S_ISDIR(target.stx_mode))) {
+		if (found && same_entry(&source, &target)) {
+			/* A legacy boot may already have torn a directory rename.
+			 * Preserve both names and do not descend through that alias. */
+			migration_error(m, "directory has two parent links: ");
+			return;
+		}
+		m->need += found ? 128 + name_len : 512 + 2 * name_len;
+		if (!found) {
+			if (m->apply && mkdir(m->to, source.stx_mode & 07777) < 0) {
+				migration_error(m, "cannot create directory: ");
+				return;
+			}
+			if (directory_xattrs(m) < 0 ||
+			    (m->apply && (chown(m->to, source.stx_uid, source.stx_gid) < 0 ||
+					   chmod(m->to, source.stx_mode & 07777) < 0))) {
+				if (m->apply)
+					rmdir(m->to);
+				migration_error(m, "cannot preserve directory metadata: ");
+				return;
+			}
+		}
+		migrate_directory(m, from_len, to_len);
+		if (m->apply && !m->failed && rmdir(m->from) < 0 && errno != ENOTEMPTY)
+			migration_error(m, "cannot remove empty source directory: ");
+		return;
+	}
+
+	if (found && !same_entry(&source, &target)) {
+		m->conflicts++;
+		if (m->report_conflicts)
+			migration_note(m, "conflict: ", m->from + m->root_len);
+		return;
+	}
+
+	m->need += 128 + 2 * name_len;
+	if (!m->apply)
+		return;
+	/* On a torn leaf rename both names refer to the same inode. Removing
+	 * the old link resumes the move without comparing or overwriting data. */
+	if ((found ? unlink(m->from) :
+	     my_syscall5(__NR_renameat2, AT_FDCWD, m->from, AT_FDCWD, m->to, 1 /* RENAME_NOREPLACE */)) < 0) {
+		migration_error(m, "cannot move entry: ");
+		return;
+	}
+	m->moved++;
+#ifdef K6_MIGRATION_CUT_TEST
+	if (m->moved == 1) {
+		my_syscall0(__NR_sync);
+		log_message("migration fixture: paused after one leaf");
+		for (;;)
+			sleep(60);
+	}
+#endif
+}
+
+static void migrate_directory(struct migration *m, size_t from_len, size_t to_len)
+{
+	DIR *dir = opendir(m->from);
+	struct dirent entry, *result;
+	int rc;
+
+	if (!dir) {
+		migration_error(m, "cannot read directory: ");
+		return;
+	}
+	while (!(rc = readdir_r(dir, &entry, &result)) && result) {
+		const char *name = entry.d_name;
+		size_t len = strlen(name);
+
+		if (!strcmp(name, ".") || !strcmp(name, ".."))
+			continue;
+		if (from_len == m->root_len &&
+		    (!strcmp(name, "upper") || !strcmp(name, "work") ||
+		     !strcmp(name, RESTORE_REQUEST) || !strcmp(name, MIGRATION_PENDING) ||
+		     !strcmp(name, MIGRATION_PENDING_TMP)))
+			continue;
+		if (from_len + len + 2 > sizeof(m->from) || to_len + len + 2 > sizeof(m->to)) {
+			migration_note(m, "path below this directory exceeds PATH_MAX: ", m->from + m->root_len);
+			m->failed = 1;
+			continue;
+		}
+		m->from[from_len] = m->to[to_len] = '/';
+		memcpy(m->from + from_len + 1, name, len + 1);
+		memcpy(m->to + to_len + 1, name, len + 1);
+		migrate_entry(m, from_len + len + 1, to_len + len + 1, len);
+		m->from[from_len] = m->to[to_len] = '\0';
+		if (m->apply && m->failed)
+			break;
+	}
+	if (rc)
+		migration_error(m, "directory read failed: ");
+	closedir(dir);
+}
+
+static int migration_dir(const char *path, int report)
+{
+	struct statx st;
+	int found = lookup_entry(path, &st);
+
+	if (found == 0 || (found == 1 && S_ISDIR(st.stx_mode)))
+		return found;
+	dprintf(report, "not a readable directory: %s\n", path);
+	return -1;
+}
+
+static int migration_space(struct migration *m)
+{
+	struct statfs fs;
+	char message[128];
+	unsigned int free, required = m->need + MIGRATION_HEADROOM;
+
+	if (!m->need)
+		return 0;
+	if (my_syscall2(__NR_statfs, m->from, &fs) < 0 || fs.f_type != JFFS2_SUPER_MAGIC ||
+	    fs.f_bsize <= 0 || fs.f_bavail < 0) {
+		migration_error(m, "cannot measure free mtd4 space: ");
+		return -1;
+	}
+	free = fs.f_bavail * fs.f_bsize;
+	snprintf(message, sizeof(message), "data migration: %u bytes free, %u required", free, required);
+	log_message(message);
+	if (free >= required)
+		return 0;
+	migration_note(m, "", message);
+	return -1;
+}
+
+/* 0 = no resolver transaction, otherwise the positive archive number. The
+ * selector is committed before any archive writes, and remains until the
+ * raw layout is verified empty. Never guess which archive a torn run used. */
+static int pending_archive(const char *path)
+{
+	char buf[10];
+	int length, i, value = 0, fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+
+	if (fd < 0)
+		return errno == ENOENT ? 0 : -1;
+	length = read(fd, buf, sizeof(buf));
+	close(fd);
+	if (length <= 1 || length >= (int)sizeof(buf) || buf[length - 1] != '\n')
+		return -1;
+	for (i = 0; i < length - 1; i++) {
+		if (buf[i] < '0' || buf[i] > '9')
+			return -1;
+		value = value * 10 + buf[i] - '0';
+	}
+	return value ? value : -1;
+}
+
+static int start_archive(const char *path, int number)
+{
+	char buf[12], temporary[80];
+	int fd, length, rc = -1;
+
+	snprintf(temporary, sizeof(temporary), "%s.new", path);
+	if (unlink(temporary) < 0 && errno != ENOENT)
+		return -1;
+	fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0)
+		return -1;
+	length = snprintf(buf, sizeof(buf), "%d\n", number);
+	if (write(fd, buf, length) == length && my_syscall1(__NR_fsync, fd) == 0)
+		rc = __sysret(my_syscall5(__NR_renameat2, AT_FDCWD, temporary,
+					 AT_FDCWD, path, 1 /* RENAME_NOREPLACE */));
+	close(fd);
+	unlink(temporary);
+	return rc;
+}
+
+static int move_data_layout(const char *raw, const char *destination, const char *pending,
+			    int new_archive, int report)
+{
+	static struct migration m;
+	char upper[64], work[64];
+	int have_upper, have_work, have_dst, reported;
+	size_t length = strlen(destination);
+	mode_t mask;
+
+	snprintf(upper, sizeof(upper), "%s/upper", raw);
+	snprintf(work, sizeof(work), "%s/work", raw);
+	have_upper = migration_dir(upper, report);
+	have_work = migration_dir(work, report);
+	have_dst = migration_dir(destination, report);
+	if (have_upper < 0 || have_work < 0 || have_dst < 0)
+		return MIGRATION_ERROR;
+
+	memset(&m, 0, sizeof(m));
+	m.report = report;
+	m.root_len = strlen(raw);
+	m.report_conflicts = 1;
+	memcpy(m.from, raw, m.root_len + 1);
+	memcpy(m.to, destination, length + 1);
+	m.need = 256 * (!have_upper + !have_work + (strcmp(destination, upper) && !have_dst));
+	if (new_archive)
+		m.need += 256;
+	migrate_directory(&m, m.root_len, length);
+	if (m.failed || migration_space(&m) < 0)
+		return MIGRATION_ERROR;
+	if (!m.need)
+		return m.conflicts ? MIGRATION_CONFLICTS : MIGRATION_OK;
+	if (new_archive && start_archive(pending, new_archive) < 0) {
+		migration_note(&m, "cannot start resolver transaction: ", pending);
+		return MIGRATION_ERROR;
+	}
+	if ((!have_upper && mkdir(upper, 0755) < 0) || (!have_work && mkdir(work, 0700) < 0) ||
+	    (strcmp(destination, upper) && !have_dst && mkdir(destination, 0700) < 0)) {
+		migration_note(&m, "cannot create layout directories at ", raw);
+		return MIGRATION_ERROR;
+	}
+
+	reported = m.conflicts;
+	m.apply = 1;
+	m.report_conflicts = 0;
+	mask = umask(0);
+	migrate_directory(&m, m.root_len, length);
+	umask(mask);
+	if (m.failed)
+		return MIGRATION_ERROR;
+
+	/* Reopen all directories before handoff. A changed getdents cursor must
+	 * never make a skipped raw entry disappear under a successful overlay. */
+	m.apply = 0;
+	m.need = m.conflicts = 0;
+	m.report_conflicts = !reported;
+	migrate_directory(&m, m.root_len, length);
+	if (m.failed)
+		return MIGRATION_ERROR;
+	if (m.conflicts)
+		return MIGRATION_CONFLICTS;
+	if (m.need) {
+		migration_note(&m, "entries remain after migration; retry on next boot: ", raw);
+		return MIGRATION_ERROR;
+	}
+	if (m.moved)
+		log_message("data migration complete");
+	return MIGRATION_OK;
+}
+
+static int migrate_data(const char *raw, int resolve)
+{
+	char upper[64], pending[64], archive[80];
+	int report, number, next = 0, rc = MIGRATION_ERROR;
+	struct statx st;
+
+	snprintf(upper, sizeof(upper), "%s/upper", raw);
+	snprintf(pending, sizeof(pending), "%s/" MIGRATION_PENDING, raw);
+	report = open(MIGRATION_REPORT, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+	if (report < 0)
+		return MIGRATION_ERROR;
+
+	number = pending_archive(pending);
+	if (number < 0) {
+		dprintf(report, "invalid resolver selector: %s\n", pending);
+		goto done;
+	}
+	if (!number) {
+		rc = move_data_layout(raw, upper, pending, 0, report);
+		if (rc != MIGRATION_CONFLICTS || !resolve)
+			goto done;
+		/* Safe entries have already been merged. Archive the remainder
+		 * at the same relative paths, away from the live stock runtime. */
+		for (number = 1; number <= 10000; number++) {
+			int found;
+
+			snprintf(archive, sizeof(archive), "%s/" MIGRATION_ARCHIVE "%d", upper, number);
+			found = lookup_entry(archive, &st);
+			if (!found)
+				break;
+			if (found < 0)
+				goto done;
+		}
+		if (number > 10000)
+			goto done;
+		next = number;
+	}
+
+	snprintf(archive, sizeof(archive), "%s/" MIGRATION_ARCHIVE "%d", upper, number);
+	rc = move_data_layout(raw, archive, pending, next, report);
+	if (rc == MIGRATION_OK) {
+		my_syscall0(__NR_sync);
+		if (unlink(pending) < 0 && errno != ENOENT) {
+			dprintf(report, "cannot finish resolver transaction: %s\n", pending);
+			rc = MIGRATION_ERROR;
+		} else {
+			printf("Flat copies saved at /" MIGRATION_ARCHIVE "%d; upper copies stay active.\n", number);
+		}
+	}
+done:
+	close(report);
+	if (rc == MIGRATION_OK)
+		unlink(MIGRATION_REPORT);
+	return rc;
+}
+
+static int resolve_data_conflicts(void)
+{
+	int lock = open(DATA_UNAVAILABLE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+
+	if (lock < 0 || access(MIGRATION_REPORT, F_OK) ||
+	    my_syscall2(__NR_flock, lock, 6 /* LOCK_EX | LOCK_NB */) < 0) {
+		fprintf(stderr, "Resolver requires an offline data-migration recovery boot.\n");
+		return 1;
+	}
+	if (migrate_data(RAW_DATA, 1) != MIGRATION_OK) {
+		fprintf(stderr, "Migration is incomplete. Read " MIGRATION_REPORT ".\n");
+		return 1;
+	}
+	puts("Reboot to use the repaired data layout.");
+	return 0;
+}

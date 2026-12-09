@@ -43,6 +43,23 @@ def _parse_meminfo_kb(text: str) -> dict[str, int]:
     return out
 
 
+_DMESG_ERROR_WORDS = ("panic", "oops", "out of memory", "netdev watchdog", "tx timeout")
+
+
+def _is_kernel_error_line(line: str) -> bool:
+    """Whether a dmesg line the hub's grep returned is a real error line.
+
+    The hub greps for the words above without word boundaries (BusyBox 1.13),
+    so "oops" also matches the name of the ramoops crash-log memory region,
+    which Linux 6.x prints at every boot ("OF: reserved mem: ... ramoops@...",
+    "ramoops: ..."). Those lines are not errors.
+    """
+    text = line.strip().lower()
+    if not text:
+        return False
+    return any(word in text.replace("ramoops", "") for word in _DMESG_ERROR_WORDS)
+
+
 def check_boot_and_ssh(ctx: CheckContext) -> CheckResult:
     """Verify SSH reachability, firmware/kernel versions, TDE/off flags, RAM, and dmesg."""
     caps = ctx.capabilities
@@ -71,7 +88,7 @@ def check_boot_and_ssh(ctx: CheckContext) -> CheckResult:
 
     mem = _parse_meminfo_kb(mem_text)
     usable_ram_kb = mem.get("MemFree", 0) + mem.get("Buffers", 0) + mem.get("Cached", 0)
-    dmesg_lines = [ln.strip() for ln in dmesg_hits.splitlines() if ln.strip()]
+    dmesg_lines = [ln.strip() for ln in dmesg_hits.splitlines() if _is_kernel_error_line(ln)]
 
     issues: list[str] = []
     warnings: list[str] = []

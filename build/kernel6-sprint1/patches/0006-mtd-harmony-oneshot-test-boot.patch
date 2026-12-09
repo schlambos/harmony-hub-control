@@ -1,0 +1,126 @@
+diff -ruN a/drivers/mtd/harmony_oneshot.c b/drivers/mtd/harmony_oneshot.c
+--- a/drivers/mtd/harmony_oneshot.c
++++ b/drivers/mtd/harmony_oneshot.c
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Logitech Harmony Hub: one-shot boot of a test kernel.
++ *
++ * The stock U-Boot runs "bootm 0x9f010000; bootm 0x9f100000": the "kernel" partition (mtd1,
++ * 960 KB at 0x10000), else "kernel2" (mtd2) when the first uImage header is invalid. A test
++ * kernel in "kernel" with this option clears the 4 magic bytes of its own uImage header as soon
++ * as the partition appears (during the flash probe, before USB and before userland), so the next
++ * power cycle boots the stock kernel in "kernel2" whatever this boot does afterwards.
++ *
++ * Only those 4 bytes are programmed to 0 (on NOR flash: bits 1 -> 0, no erase), and only when
++ * the partition is "kernel" at 0x10000 of 0xf0000 bytes and the header still has the uImage
++ * magic and the name CONFIG_MTD_HARMONY_ONESHOT_NAME. Any other image is left alone.
++ */
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/mtd/mtd.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#define UIMAGE_MAGIC		0x27051956
++#define UIMAGE_HDR_SIZE		64
++#define UIMAGE_NAME_OFS		32
++#define UIMAGE_NAME_LEN		32
++
++static void harmony_oneshot_add(struct mtd_info *mtd)
++{
++	static const u8 zero[4];
++	char name[UIMAGE_NAME_LEN + 1];
++	u8 hdr[UIMAGE_HDR_SIZE];
++	size_t len;
++	int err;
++
++	if (strcmp(mtd->name, "kernel") || mtd->size != 0xf0000 ||
++	    mtd_get_master_ofs(mtd, 0) != 0x10000)
++		return;
++
++	err = mtd_read(mtd, 0, sizeof(hdr), &len, hdr);
++	if (err || len != sizeof(hdr)) {
++		pr_err("harmony-oneshot: mtd%d: read failed (%d)\n", mtd->index, err);
++		return;
++	}
++	memcpy(name, hdr + UIMAGE_NAME_OFS, UIMAGE_NAME_LEN);
++	name[UIMAGE_NAME_LEN] = 0;
++
++	if (get_unaligned_be32(hdr) != UIMAGE_MAGIC) {
++		pr_warn("harmony-oneshot: mtd%d: magic is %4ph, slot 1 already invalid\n",
++			mtd->index, hdr);
++		return;
++	}
++	if (!CONFIG_MTD_HARMONY_ONESHOT_NAME[0] ||
++	    strncmp(name, CONFIG_MTD_HARMONY_ONESHOT_NAME, UIMAGE_NAME_LEN)) {
++		pr_warn("harmony-oneshot: mtd%d: \"%s\" is not this test image, left alone\n",
++			mtd->index, name);
++		return;
++	}
++
++	err = mtd_write(mtd, 0, sizeof(zero), &len, zero);
++	if (!err)
++		err = mtd_read(mtd, 0, sizeof(zero), &len, hdr);
++	if (err || memcmp(hdr, zero, sizeof(zero))) {
++		pr_emerg("harmony-oneshot: mtd%d: clearing the magic FAILED (%d, now %4ph)\n",
++			 mtd->index, err, hdr);
++		return;
++	}
++	pr_emerg("harmony-oneshot: mtd%d \"%s\": magic cleared, the next power cycle boots kernel2\n",
++		 mtd->index, name);
++}
++
++static void harmony_oneshot_remove(struct mtd_info *mtd)
++{
++}
++
++static struct mtd_notifier harmony_oneshot_notifier = {
++	.add	= harmony_oneshot_add,
++	.remove	= harmony_oneshot_remove,
++};
++
++static int __init harmony_oneshot_init(void)
++{
++	register_mtd_user(&harmony_oneshot_notifier);
++	return 0;
++}
++device_initcall(harmony_oneshot_init);
+diff -ruN a/drivers/mtd/Kconfig b/drivers/mtd/Kconfig
+--- a/drivers/mtd/Kconfig
++++ b/drivers/mtd/Kconfig
+@@ -173,6 +173,23 @@
+ 	  buffer in a flash partition where it can be read back at some
+ 	  later point.
+ 
++config MTD_HARMONY_ONESHOT
++	bool "Harmony Hub one-shot test boot (clear own uImage magic in \"kernel\")"
++	help
++	  For a test kernel flashed to the "kernel" partition of a Logitech
++	  Harmony Hub, whose U-Boot boots "kernel" and falls back to "kernel2"
++	  when the uImage header is invalid. When the "kernel" partition (960 KB
++	  at 0x10000) appears and its uImage header carries the name below, its
++	  4 magic bytes are programmed to zero: the next power cycle boots the
++	  stock kernel in "kernel2". Nothing else is written.
++
++	  If unsure, say N.
++
++config MTD_HARMONY_ONESHOT_NAME
++	string "uImage name of the test image"
++	depends on MTD_HARMONY_ONESHOT
++	default ""
++
+ config MTD_PSTORE
+ 	tristate "Log panic/oops to an MTD buffer based on pstore"
+ 	depends on PSTORE_BLK
+diff -ruN a/drivers/mtd/Makefile b/drivers/mtd/Makefile
+--- a/drivers/mtd/Makefile
++++ b/drivers/mtd/Makefile
+@@ -20,6 +20,7 @@
+ obj-$(CONFIG_SSFDC)		+= ssfdc.o
+ obj-$(CONFIG_SM_FTL)		+= sm_ftl.o
+ obj-$(CONFIG_MTD_OOPS)		+= mtdoops.o
++obj-$(CONFIG_MTD_HARMONY_ONESHOT) += harmony_oneshot.o
+ obj-$(CONFIG_MTD_PSTORE)	+= mtdpstore.o
+ obj-$(CONFIG_MTD_SWAP)		+= mtdswap.o
+ 

@@ -1019,37 +1019,38 @@ function Test-HubId([string]$Value) {
 }
 
 function Resolve-SavedHubId([string]$HubHost) {
+    # Same rule as install_webui.py resolve_saved_hub_id: only a record tagged with this host
+    # counts; the plain hub_id.txt files (no host) are used only when no tagged record exists,
+    # because next to tagged records they hold the last hub rooted, which may be another one.
     $userRoot = $env:USERPROFILE
-    $candidatePaths = @(
-        (Join-Path $userRoot ".harmony-hub\known_hubs.json"),
-        (Join-Path $userRoot ".harmony-hub\last_root.json"),
-        (Join-Path $userRoot ".harmony-hub\hub_id.txt"),
-        (Join-Path $ScriptRoot "harmony_hub_id.txt")
-    )
-    foreach ($path in $candidatePaths) {
-        if (-not (Test-Path -LiteralPath $path)) { continue }
-        $name = Split-Path -Leaf $path
-        if ($name -eq "known_hubs.json") {
-            try {
-                $known = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-            } catch { continue }
+    $tagged = $false
+    $knownPath = Join-Path $userRoot ".harmony-hub\known_hubs.json"
+    if (Test-Path -LiteralPath $knownPath) {
+        $known = $null
+        try { $known = Get-Content -LiteralPath $knownPath -Raw | ConvertFrom-Json } catch { $known = $null }
+        if ($known -and @($known.PSObject.Properties).Count -gt 0) {
+            $tagged = $true
             $entry = $known.PSObject.Properties[$HubHost]
             if ($entry) {
                 $hubId = [string]$entry.Value.hub_id
-                if (Test-HubId $hubId) { return @{ HubId = $hubId; Source = $path } }
+                if (Test-HubId $hubId) { return @{ HubId = $hubId; Source = $knownPath } }
             }
-            continue
         }
-        if ($name -eq "last_root.json") {
-            try {
-                $last = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-            } catch { continue }
-            if ([string]$last.host -eq $HubHost) {
-                $hubId = [string]$last.hub_id
-                if (Test-HubId $hubId) { return @{ HubId = $hubId; Source = $path } }
-            }
-            continue
+    }
+    foreach ($path in @((Join-Path $userRoot ".harmony-hub\last_root.json"), (Join-Path $ScriptRoot "harmony_hub_id.json"))) {
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        $last = $null
+        try { $last = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json } catch { continue }
+        if (-not $last -or -not ([string]$last.host).Trim()) { continue }
+        $tagged = $true
+        if (([string]$last.host).Trim() -eq $HubHost) {
+            $hubId = ([string]$last.hub_id).Trim()
+            if (Test-HubId $hubId) { return @{ HubId = $hubId; Source = $path } }
         }
+    }
+    if ($tagged) { return $null }
+    foreach ($path in @((Join-Path $userRoot ".harmony-hub\hub_id.txt"), (Join-Path $ScriptRoot "harmony_hub_id.txt"))) {
+        if (-not (Test-Path -LiteralPath $path)) { continue }
         try {
             $hubId = (Get-Content -LiteralPath $path -Raw).Trim()
         } catch { continue }
@@ -3375,6 +3376,9 @@ Write-Host $identity.Trim()
 
 if ($TurnOff) { exit (Invoke-TurnOff) }
 if ($TurnOn) { exit (Invoke-TurnOn) }
+if ((Invoke-Remote "if [ -f /var/k6-data-unavailable ]; then echo recovery; fi" $null 30000).Trim() -eq "recovery") {
+    throw "The hub is in data recovery mode. Fix persistent storage before installing Melodious."
+}
 Test-NotTurnedOff
 
 Step "Resolving hub id"

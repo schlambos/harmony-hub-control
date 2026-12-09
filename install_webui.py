@@ -1249,39 +1249,42 @@ def read_json_file(path: Path) -> object | None:
 
 
 def resolve_saved_hub_id(hub_host: str) -> tuple[str, Path] | None:
-    candidate_paths: list[Path] = []
-    home = Path.home()
-    candidate_paths.extend(
-        [
-            home / ".harmony-hub" / "known_hubs.json",
-            home / ".harmony-hub" / "last_root.json",
-            home / ".harmony-hub" / "hub_id.txt",
-            ROOT / "harmony_hub_id.txt",
-        ]
-    )
+    """The Hub ID the root tool saved for this host, or None.
 
-    seen: set[Path] = set()
-    for path in candidate_paths:
-        if path in seen:
-            continue
-        seen.add(path)
+    known_hubs.json, last_root.json and harmony_hub_id.json name the host each
+    ID belongs to; only a record for this host counts. The plain hub_id.txt
+    files carry no host, so they are used only when no host-tagged record
+    exists at all (a handoff from before the root tool tagged them): next to
+    tagged records, a plain file is the last hub rooted, which may be another
+    one (Hub 1's ID was offered for Hub 2 this way).
+    """
+    home = Path.home()
+    tagged = False
+    known_path = home / ".harmony-hub" / "known_hubs.json"
+    if known_path.is_file():
+        known = read_json_file(known_path)
+        if isinstance(known, dict) and known:
+            tagged = True
+            entry = known.get(hub_host)
+            if isinstance(entry, dict):
+                hub_id = str(entry.get("hub_id", "")).strip()
+                if valid_hub_id(hub_id):
+                    return hub_id, known_path
+    for path in (home / ".harmony-hub" / "last_root.json", ROOT / "harmony_hub_id.json"):
         if not path.is_file():
             continue
-        if path.name == "known_hubs.json":
-            known = read_json_file(path)
-            if isinstance(known, dict):
-                entry = known.get(hub_host)
-                if isinstance(entry, dict):
-                    hub_id = str(entry.get("hub_id", "")).strip()
-                    if valid_hub_id(hub_id):
-                        return hub_id, path
+        last = read_json_file(path)
+        if not isinstance(last, dict) or not str(last.get("host", "")).strip():
             continue
-        if path.name == "last_root.json":
-            last = read_json_file(path)
-            if isinstance(last, dict) and str(last.get("host", "")) == hub_host:
-                hub_id = str(last.get("hub_id", "")).strip()
-                if valid_hub_id(hub_id):
-                    return hub_id, path
+        tagged = True
+        if str(last.get("host", "")).strip() == hub_host:
+            hub_id = str(last.get("hub_id", "")).strip()
+            if valid_hub_id(hub_id):
+                return hub_id, path
+    if tagged:
+        return None
+    for path in (home / ".harmony-hub" / "hub_id.txt", ROOT / "harmony_hub_id.txt"):
+        if not path.is_file():
             continue
         try:
             hub_id = path.read_text(encoding="utf-8").strip()
@@ -3472,6 +3475,9 @@ class Installer:
         step("Checking SSH")
         identity = self.run_remote("id; uname -a", timeout=30)
         print(identity.strip())
+        if self.run_remote("if [ -f /var/k6-data-unavailable ]; then echo recovery; fi",
+                           timeout=30).strip() == "recovery":
+            fail("The hub is in data recovery mode. Fix persistent storage before installing Melodious.")
         self.check_not_turned_off()
 
         step("Resolving hub id")

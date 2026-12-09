@@ -231,6 +231,9 @@ class FakeHub:
         if c == "id; uname -a":
             return 0, "uid=0(root) gid=0(root)\nLinux harmony-fake 3.10.14-codex #1 MIPS\n", ""
 
+        if c == "if [ -f /var/k6-data-unavailable ]; then echo recovery; fi":
+            return 0, "recovery\n" if "/var/k6-data-unavailable" in self.fs else "", ""
+
         if c == INST.MELODIOUS_OFF_CHECK_CMD:
             is_off = INST.MELODIOUS_OFF_MARKER in self.fs or INST.LEGACY_MELODIOUS_OFF_MARKER in self.fs
             return 0, "off\n" if is_off else "", ""
@@ -1379,6 +1382,75 @@ class PythonInstallerFirstInstall(unittest.TestCase):
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--skip-cloud-suppression"))
         self.assertEqual(code, 0, stderr or stdout)
         self.assertNotIn(self.BLOCKER, self.hub.fs)
+
+
+class PythonInstallerSavedHubId(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] resolve_saved_hub_id takes only the ID saved for this host.
+
+    Found on two hubs (2026-12-06): the root tool had saved Hub 1's ID for its
+    address in known_hubs.json and last_root.json, and as plain text in
+    hub_id.txt. Installing on Hub 2 with no --hub-id offered Hub 1's ID from
+    hub_id.txt."""
+
+    HUB1, HUB2 = "192.0.2.11", "192.0.2.12"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "home"
+        self.cfg = self.home / ".harmony-hub"
+        self.cfg.mkdir(parents=True)
+        self.script_root = Path(tmp.name) / "installer"
+        self.script_root.mkdir()
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        root = mock.patch.object(INST, "ROOT", self.script_root)
+        root.start()
+        self.addCleanup(root.stop)
+
+    def save_root_handoff(self, host: str, hub_id: str) -> None:
+        """What harmony_xmpp_root_shell.save_hub_id_handoff writes."""
+        record = {"host": host, "hub_id": hub_id, "candidates": [hub_id], "source": "harmony-hub-root"}
+        (self.cfg / "hub_id.txt").write_text(hub_id + "\n", encoding="utf-8")
+        (self.cfg / "last_root.json").write_text(json.dumps(record), encoding="utf-8")
+        known_path = self.cfg / "known_hubs.json"
+        known = json.loads(known_path.read_text(encoding="utf-8")) if known_path.exists() else {}
+        known[host] = record
+        known_path.write_text(json.dumps(known), encoding="utf-8")
+
+    def test_another_hubs_handoff_is_not_offered(self):
+        self.save_root_handoff(self.HUB1, "15390924")
+        self.assertIsNone(INST.resolve_saved_hub_id(self.HUB2))
+
+    def test_this_hosts_record_wins_over_the_last_rooted_hub(self):
+        self.save_root_handoff(self.HUB2, "20263244")
+        self.save_root_handoff(self.HUB1, "15390924")  # rooted last: hub_id.txt and last_root.json
+        hub_id, source = INST.resolve_saved_hub_id(self.HUB2)
+        self.assertEqual(hub_id, "20263244")
+        self.assertEqual(source.name, "known_hubs.json")
+        self.assertEqual(INST.resolve_saved_hub_id(self.HUB1)[0], "15390924")
+
+    def test_host_tagged_file_next_to_the_installer_counts(self):
+        (self.script_root / "harmony_hub_id.json").write_text(
+            json.dumps({"host": self.HUB2, "hub_id": "20263244"}), encoding="utf-8")
+        (self.script_root / "harmony_hub_id.txt").write_text("20263244\n", encoding="utf-8")
+        self.assertEqual(INST.resolve_saved_hub_id(self.HUB2)[0], "20263244")
+        self.assertIsNone(INST.resolve_saved_hub_id(self.HUB1))
+
+    def test_untagged_handoff_alone_is_still_used(self):
+        """A handoff from before the root tool tagged hosts has only hub_id.txt."""
+        (self.cfg / "hub_id.txt").write_text("15390924\n", encoding="utf-8")
+        hub_id, source = INST.resolve_saved_hub_id(self.HUB2)
+        self.assertEqual((hub_id, source.name), ("15390924", "hub_id.txt"))
+
+    def test_powershell_installer_has_the_same_rule(self):
+        ps1 = INSTALLER_PS1.read_text(encoding="utf-8")
+        body = ps1.split("function Resolve-SavedHubId(", 1)[1].split("\nfunction ", 1)[0]
+        tagged_return = body.index("if ($tagged) { return $null }")
+        self.assertLess(body.index('harmony_hub_id.json'), tagged_return)
+        self.assertLess(tagged_return, body.index('hub_id.txt"'))
+        self.assertLess(tagged_return, body.index('"harmony_hub_id.txt"'))
 
 
 class PythonInstallerNtpServers(unittest.TestCase):
@@ -4154,6 +4226,16 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
                     self.assertEqual(code, 1, stdout + stderr)
                     self.assertIn(INST.MELODIOUS_OFF_REFUSAL, stderr)
                     self.assertEqual([e for e in hub.events if e[0] == "persistent_write"], [])
+
+    def test_install_refuses_in_kernel_data_recovery_before_staging(self):
+        hub = FakeHub()
+        hub.fs["/var/k6-data-unavailable"] = {"data": b"Persistent data is not writable.\n", "mode": "644"}
+        harness = InstallerHarness(hub)
+        self.addCleanup(harness.close)
+        code, stdout, stderr = harness.run(harness.base_argv())
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("Fix persistent storage before installing Melodious.", stderr)
+        self.assertFalse(any(event[0] == "staging_create" for event in hub.events))
 
     def test_turn_off_preflight_only_checks_all_gates_and_mutates_nothing(self):
         before = self.tree.snapshot()
