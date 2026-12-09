@@ -307,6 +307,7 @@ export const saveActivityRestrictions = unavailable;
 export const saveDeviceSettings = unavailable;
 export const saveDeviceScreen = unavailable;
 export const saveDeviceKeys = unavailable;
+export const saveDeviceScreenRows = unavailable;
 export const getHomeControlDevices = unavailable;
 export const removeHomeControlDevice = unavailable;
 export const getRemotes = unavailable;

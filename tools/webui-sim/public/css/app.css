@@ -2200,3 +2200,82 @@ canvas.remotes-bg-screen {
     animation-duration: 2.4s;
   }
 }
+
+/* -- On-screen button icons (#310) ------------------------------------------ */
+
+/* One icon's preview: the picture from icons/screen/<id>.svg when there is
+   one, our own mark otherwise. */
+.screen-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  height: 32px;
+  padding: 0 var(--space-1);
+  border-radius: var(--shape-sm);
+  background: var(--surface-highest);
+  color: var(--on-surface);
+  font-size: var(--fs-caption);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1;
+}
+
+.screen-icon-img {
+  width: 24px;
+  height: 24px;
+}
+
+.screen-icon[data-tint="red"] { color: #ff6b6b; }
+.screen-icon[data-tint="green"] { color: #5dd39e; }
+.screen-icon[data-tint="blue"] { color: #6aa9ff; }
+.screen-icon[data-tint="yellow"] { color: #ffd166; }
+.screen-icon[data-tint="purple"] { color: #b794f6; }
+.screen-icon[data-tint="teal"] { color: #4fd1c5; }
+
+.screen-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: var(--space-2);
+  padding: var(--space-2) 0 var(--space-4);
+}
+
+.screen-icon-choice {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border: 1px solid var(--outline);
+  border-radius: var(--shape-sm);
+  background: transparent;
+  color: var(--on-surface);
+  font: inherit;
+  font-size: var(--fs-caption);
+  text-align: center;
+  cursor: pointer;
+}
+
+.screen-icon-choice[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: var(--state-hover);
+}
+
+.screen-icon-choice:focus-visible {
+  box-shadow: 0 0 0 2px var(--primary);
+}
+
+.screen-icon-name {
+  color: var(--on-surface-variant);
+  overflow-wrap: anywhere;
+}
+
+/* The button that opens the picker, next to a row's name. */
+.touch-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  justify-content: flex-start;
+  width: 100%;
+}

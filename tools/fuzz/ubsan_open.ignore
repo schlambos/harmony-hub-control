@@ -1,5 +1,0 @@
-# Open UBSan bugs discovered by fuzzing; reproducers live in tools/fuzz/crashes-open/.
-# Remove each entry in the follow-up bug-fix PR that fixes it and moves its
-# reproducer into tools/fuzz/corpus/.
-[undefined]
-fun:base64_decode_text

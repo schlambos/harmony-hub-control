@@ -1,11 +1,30 @@
 #!/bin/sh
 PATH=/data/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-LOG=/cache/codex-recovery.log
+# RAM, capped, one rotation: on 6.18 every /cache write lands on mtd4, and an
+# uncapped log there eventually fills the partition the hub boots from. The
+# flash breadcrumb (codex_breadcrumb.sh) keeps what has to survive a reboot.
+LOG=/var/volatile/codex-recovery.log
+LOG_MAX_BYTES=32768
 SSID_PREFIX=Harmony-Recovery
 AP_IF=ath1
 AP_IP=192.168.76.1
 
+# Keep the log at 32 KB plus one rotation. The recovery AP is the one path a
+# hub with no network takes, so its log was the only uncapped one Melodious
+# ever wrote to flash.
+rotate_log() {
+  [ -f "$LOG" ] || return 0
+  # wc may pad the count with spaces; word splitting drops them.
+  _n=$(wc -c < "$LOG" 2>/dev/null) || return 0
+  set -- $_n
+  case "$1" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$1" -gt "$LOG_MAX_BYTES" ] || return 0
+  rm -f "$LOG.1"
+  mv "$LOG" "$LOG.1"
+}
+
 log() {
+  rotate_log
   echo "$(date) $*" >> "$LOG"
 }
 
@@ -32,6 +51,7 @@ start_ap() {
     fi
   fi
 
+  rotate_log
   log "starting recovery ap"
   stop_station
   wlanconfig "$AP_IF" destroy 2>/dev/null

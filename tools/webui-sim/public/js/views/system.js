@@ -349,6 +349,8 @@ export function createSystemView(section) {
       probe.processes,
     ].join("\n");
     els.logPre.textContent = probe.logs || "(no log output)";
+    els.lastBootPre.textContent =
+      probe.lastBoot || "(nothing recorded before this boot)";
     els.authModeLine.textContent = probe.authMode
       ? `Current mode: ${probe.authMode}.`
       : "Current mode: unknown.";
@@ -435,6 +437,7 @@ export function createSystemView(section) {
   els.authModeDd = authMode.dd;
   els.sysPre = el("pre", { className: "mono" });
   els.logPre = el("pre", { className: "mono" });
+  els.lastBootPre = el("pre", { className: "mono" });
   section.appendChild(
     panel(
       "Status",
@@ -447,8 +450,15 @@ export function createSystemView(section) {
         el("details", {
           children: [
             el("summary", { text: "Logs" }),
-            el("p", { className: "setup-field-hint", text: "Hub syslog timestamps are always in UTC." }),
+            el("p", { className: "setup-field-hint", text: "The hub's own logs live in RAM and are capped, so they only cover this boot. Hub syslog timestamps are always in UTC." }),
             els.logPre,
+          ],
+        }),
+        el("details", {
+          children: [
+            el("summary", { text: "Before the last reboot" }),
+            el("p", { className: "setup-field-hint", text: "The one file Melodious keeps on the hub's flash: a line per boot and every error-level line, so a reboot does not take the evidence with it." }),
+            els.lastBootPre,
           ],
         }),
       ],

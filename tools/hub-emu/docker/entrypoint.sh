@@ -47,11 +47,18 @@ if [ ! -f /etc/version ]; then
 fi
 
 # Fake bounded log sources System status reads (render_system_status_json
-# tails /cache/codex-init.log and, when present, /cache/codex-recovery.log).
+# tails /var/volatile/codex-init.log and, when present,
+# /var/volatile/codex-recovery.log).
 # Contents are obvious fakes; without them the recovery section is absent
 # by design and the seeded-firmware check cannot assert it (issue #186).
-printf '%s\n' 'hub-emu fake startup: codex services started' > /cache/codex-init.log
-printf '%s\n' 'hub-emu fake recovery: no recovery was needed' > /cache/codex-recovery.log
+printf '%s\n' 'hub-emu fake startup: codex services started' > /var/volatile/codex-init.log
+printf '%s\n' 'hub-emu fake recovery: no recovery was needed' > /var/volatile/codex-recovery.log
+
+# The one Melodious file that stays on flash: the breadcrumb. Seeded so the
+# System view's "Before the last reboot" section is exercised, and so the QA
+# can prove an hour of IR sends and state polls never writes it.
+printf '%s\n' '=== 2026-12-09 08:14:02 boot melodious=2.5.0 kernel=2.6.31-g89d565c ===' \
+    > /data/codex/last-boot.log
 
 # Identity file the binary expects on the box.
 printf '12345678\n' > /data/codex/hub_id

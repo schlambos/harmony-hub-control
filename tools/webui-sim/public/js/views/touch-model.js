@@ -19,6 +19,7 @@ import {
   simulateGestureLookup,
   validateMapList,
 } from "./remote-model.js";
+import { SCREEN_ICON_MAX } from "./screen-icons.js";
 
 export { GESTURE_KEYS, isOneShotCommand, recommendedPressMode, simulateGestureLookup };
 
@@ -408,6 +409,22 @@ export function setCommand(draft, key, { deviceId, command, functionId }) {
     return next;
   }
   applyCommandWithMode(row, deviceId, command, functionId);
+  return next;
+}
+
+/** Set the icon the remote draws for a button (ButtonAction.FunctionId-,
+ *  #310). The long press shows the same icon when it runs the same command. */
+export function setIcon(draft, key, functionId) {
+  const next = copy(draft);
+  const row = editable(next, key);
+  if (row.action.kind !== "command") throw new Error("An icon needs a device command first.");
+  const id = Math.max(0, Math.min(SCREEN_ICON_MAX, Math.floor(Number(functionId) || 0)));
+  row.action.functionId = id;
+  if (row.longPress?.kind === "command"
+    && String(row.longPress.deviceId) === String(row.action.deviceId)
+    && String(row.longPress.command) === String(row.action.command)) {
+    row.longPress.functionId = id;
+  }
   return next;
 }
 

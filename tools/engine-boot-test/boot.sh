@@ -1,0 +1,136 @@
+#!/bin/sh
+# Runs inside the engine-boot-test container (started by run.sh). Starts the
+# hub's stock Lua engine from a chroot of the stock firmware with this
+# repository's Lua installed where the installer puts it, then checks that the
+# engine comes up and answers.
+#
+# Mounts (all read-only except /out):
+#   /rootfs  the stock firmware root filesystem (never in the repo)
+#   /src     netservicestarter.lua, codexactivity.lua, codexmqtt.lua, codex_hbus
+#   /seed    the contents of the hub's /data
+#   /out     engine.log, hbus.log and the verdict
+#
+# Everything the engine runs is confined to fresh user, mount, PID and network
+# namespaces: the stock engine runs rmmod/insmod/mount at startup and can call
+# reboot, none of which can reach the host from there. The MIPS binfmt_misc
+# registration lives in the same user namespace and disappears with it.
+set -u
+
+READY_TIMEOUT=${READY_TIMEOUT:-90}
+SETTLE_SECONDS=${SETTLE_SECONDS:-6}
+HUB=/hub
+
+rm -rf "$HUB"
+mkdir "$HUB"
+cp -a /rootfs/. "$HUB"/ 2>/dev/null
+for dir in data/resources data/codex/bin pkg/codexactivity pkg/codexmqtt cache \
+    var/volatile/tmp var/volatile/run var/volatile/log var/volatile/cache proc sys dev; do
+  mkdir -p "$HUB/$dir"
+done
+cp -a /seed/. "$HUB"/data/
+
+# The installer's layout (install_webui.py).
+cp /src/netservicestarter.lua "$HUB"/opt/luaworks/tasks/connectserver/netservicestarter.lua
+cp /src/codexactivity.lua "$HUB"/pkg/codexactivity/codexactivity.lua
+cp /src/codexmqtt.lua "$HUB"/pkg/codexmqtt/codexmqtt.lua
+printf '{"plugin":"codexactivity"}\n' > "$HUB"/pkg/codexactivity/manifest.json
+printf '{"plugin":"codexmqtt"}\n' > "$HUB"/pkg/codexmqtt/manifest.json
+cp /src/codex_hbus "$HUB"/data/codex/bin/codex_hbus
+chmod 755 "$HUB"/data/codex/bin/codex_hbus
+
+export READY_TIMEOUT SETTLE_SECONDS HUB
+exec unshare --user --map-root-user --mount --pid --net --fork sh -c '
+fail() { echo "FAIL $*" >> /out/verdict; }
+
+mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc || { echo "cannot mount a private binfmt_misc (needs Linux 6.7 or newer)" >&2; exit 90; }
+# ELF, 32-bit, big-endian, MIPS; the OS ABI and ABI version bytes are ignored
+# (the firmware binaries and our musl ones differ there).
+printf "%s" ":qemu-mips:M::\x7fELF\x01\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x08:\xff\xff\xff\xff\xff\xff\xff\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff:/usr/bin/qemu-mips-static:F" \
+  > /proc/sys/fs/binfmt_misc/register || { echo "cannot register qemu-mips" >&2; exit 91; }
+
+# A network of our own: loopback and one address, nothing routed anywhere.
+# netservicestarter starts the network services on the first non-loopback
+# address, as it does on a hub when Wi-Fi comes up.
+ip link set lo up
+ip link add eth0 type veth peer name eth0p || { echo "cannot create a veth pair" >&2; exit 92; }
+ip addr add 192.168.77.2/24 dev eth0
+ip link set eth0 up
+ip link set eth0p up
+# A default route, as on a hub: the stock SSDP task needs one to join its
+# multicast group. Nothing answers at the gateway.
+ip route add default via 192.168.77.1 dev eth0
+
+mount -t proc proc "$HUB"/proc 2>/dev/null || mount --rbind /proc "$HUB"/proc
+mount --rbind /dev "$HUB"/dev 2>/dev/null
+
+: > /out/verdict
+: > /out/hbus.log
+HUB_ID=$(cat "$HUB"/data/codex/hub_id)
+
+# The stock start line (etc/init.d/rcS), without --syslog so the log comes
+# to us instead of syslogd.
+chroot "$HUB" /bin/sh -c "cd /opt/luaworks && exec ./luaworks --datadir=/data" > /out/engine.log 2>&1 &
+ENGINE=$!
+
+ready=0
+waited=0
+while [ "$waited" -lt "$READY_TIMEOUT" ]; do
+  if grep -q "hbushttpserverconnector.*server started .*8088" /out/engine.log; then
+    ready=1
+    break
+  fi
+  kill -0 "$ENGINE" 2>/dev/null || break
+  # A dead task at startup is the answer already; do not wait out the clock.
+  grep -q "TASK [0-9]* \[.*\] ERROR:" /out/engine.log && break
+  sleep 1
+  waited=$((waited + 1))
+done
+echo "ready=$ready after ${waited}s" >> /out/verdict
+if [ "$ready" -ne 1 ]; then
+  if kill -0 "$ENGINE" 2>/dev/null; then
+    fail "the engine did not open its local API port (8088); waited ${waited}s of ${READY_TIMEOUT}s"
+  else
+    fail "the engine process exited during startup"
+  fi
+fi
+
+# What init.sh does about 70 s after boot, with the shipped codex_hbus, then
+# the call the home screen makes to read what is on.
+hbus() {
+  echo "== $1 $2" >> /out/hbus.log
+  reply=$(chroot "$HUB" /data/codex/bin/codex_hbus "$HUB_ID" "$1" "$2" 2>&1)
+  echo "$reply" >> /out/hbus.log
+  case $reply in
+    *\"code\":200*) return 0 ;;
+  esac
+  fail "$1 $2 did not answer 200: $(echo "$reply" | tr -d "\r" | sed -n 1p | cut -c1-160)"
+}
+if [ "$ready" -eq 1 ]; then
+  hbus "harmony.automation?discover" "{\"gatewayType\":\"codexactivity\"}"
+  hbus "harmony.automation?discover" "{\"gatewayType\":\"codexmqtt\"}"
+  hbus "harmony.engine?getCurrentActivity" "{}"
+  # Let the plugin worker loops and the delayed stock tasks run a few passes.
+  sleep "$SETTLE_SECONDS"
+  kill -0 "$ENGINE" 2>/dev/null || fail "the engine process exited after startup"
+fi
+
+# Any Lua error at load or in a task. The engine logs a dead task as
+# "ERROR ... TASK n [ file ] ERROR:file:line: message" plus a traceback.
+if grep -q -E "^[A-Z][a-z]{2} [0-9]{2} [0-9:]{8}[[:space:]]+ERROR[[:space:]]|stack traceback:|attempt to |^/usr/bin/lua: " /out/engine.log; then
+  fail "the engine log has Lua errors:"
+  grep -E -A4 "^[A-Z][a-z]{2} [0-9]{2} [0-9:]{8}[[:space:]]+ERROR[[:space:]]|^/usr/bin/lua: " /out/engine.log | cut -c1-300 | sed -n 1,40p >> /out/verdict
+fi
+
+# Our own startup hooks have to be in, not just absent without an error.
+for marker in \
+    "codex fire-and-forget broadcastEvent installed" \
+    "codex cloud HTTP guard installed" \
+    "codex offline HBus guards registered" \
+    "codex activity restrictions installed"; do
+  grep -q -F "$marker" /out/engine.log || fail "missing from the engine log: $marker"
+done
+
+kill -9 -1 2>/dev/null
+grep -q "^FAIL" /out/verdict && exit 1
+exit 0
+'

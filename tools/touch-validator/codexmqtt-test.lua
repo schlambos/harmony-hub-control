@@ -844,8 +844,8 @@ local hbusRes = hbusMap["harmony/living/result"] and decodeJson(hbusMap["harmony
 check("/hbus forwards raw engine command and logs ir_send event",
   #hub.engineCalls == 6 and hub.engineCalls[6].cmd == "harmony.engine?holdaction" and
     hbusRes.ok == true and hbusRes.cmd == "harmony.engine?holdaction" and
-    type(hub.files["/data/codex/ir-events.log"]) == "string" and
-    hub.files["/data/codex/ir-events.log"]:find('"mqtt%-hbus"') ~= nil)
+    type(hub.files["/var/volatile/codex-ir-events.log"]) == "string" and
+    hub.files["/var/volatile/codex-ir-events.log"]:find('"mqtt%-hbus"') ~= nil)
 
 -- Malformed payload on /command publishes error without crashing loop.
 sock.tx = ""

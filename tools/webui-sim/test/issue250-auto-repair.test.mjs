@@ -695,7 +695,7 @@ function runHubRepairProbe({
       functionListRaw = fs["/data/resources/FunctionList.json"],
       deviceListRaw = fs["/data/resources/DeviceList.json"],
       flagExists = fs["/data/codex/repair_remote_maps"] ~= nil,
-      initLog = fs["/cache/codex-init.log"] or "",
+      initLog = fs["/var/volatile/codex-init.log"] or "",
       responseRaw = fs["/var/volatile/codex-activity-response.json"] or "",
       saveCalls = saveCalls,
       reloadCalls = reloadCalls,

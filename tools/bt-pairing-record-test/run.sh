@@ -13,6 +13,7 @@ ${CC:-cc} -std=gnu99 -O1 -w -I payload/source -I payload/source/webui \
   -DBT_LINKKEYS_ROOT="\"$dir/bluetooth\"" \
   -DRESOURCE_BACKUP_DIR="\"$dir/backups\"" \
   -DBT_ROUTE_LOG="\"$dir/bt-route.log\"" \
+  -DRESOURCE_RELOAD_FLAG="\"$dir/reload_resources\"" \
   -DCODEX_HAL_LTCP_BIN="\"$dir/codex_hal_ltcp\"" \
   -DPAIRING_MARKER_DIR="\"$dir/markers\"" \
   -DBT_PAIRING_SESSION="\"$dir/pairing-session\"" \
