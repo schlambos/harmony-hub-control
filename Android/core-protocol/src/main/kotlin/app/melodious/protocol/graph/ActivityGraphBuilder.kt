@@ -295,6 +295,103 @@ object ActivityGraphBuilder {
     ): Map<String, ResolvedButtonAction> = resolveButtons(snapshot, activityId, forRemote = false)
 
     /**
+     * Every sequence an activity's maps carry, for pickers (#369): the
+     * wizard's own 16414 map first, then the other remotes' maps for the
+     * same activity, deduplicated by SequenceId. Sequences live per map;
+     * a writer copies the chosen one into the map it writes.
+     */
+    fun activitySequences(snapshot: HubConfigSnapshot, activityId: String): List<SequenceDraft> {
+        val buttonMaps = (snapshot.mapList["ButtonMaps"] as? JsonArray) ?: return emptyList()
+        val activityMaps = buttonMaps.mapNotNull { it as? JsonObject }
+            .filter { it["ActivityId-"]?.jsonPrimitive?.content == activityId }
+        val order = listOf("16414", "16417", "16422", "16423")
+        val ordered = order.mapNotNull { prefix ->
+            activityMaps.firstOrNull { it.text("ButtonMapIdentifier") == "${prefix}Activity$activityId" }
+        } + activityMaps.filter { m -> order.none { m.text("ButtonMapIdentifier")?.startsWith(it) == true } }
+        val seen = HashSet<Int>()
+        val out = mutableListOf<SequenceDraft>()
+        for (map in ordered) {
+            for (seq in (map["Sequences"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }) {
+                val id = seq["SequenceId"]?.jsonPrimitive?.intOrNull ?: continue
+                if (!seen.add(id)) continue
+                out.add(
+                    SequenceDraft(
+                        key = id.toString(),
+                        name = seq.text("Name").orEmpty().ifBlank { "Sequence" },
+                        steps = TouchScreenGraph.parseSteps(seq["Actions"]),
+                        sequenceId = id,
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    /** The steps of one sequence in one of an activity's maps, or null. */
+    fun sequenceSteps(snapshot: HubConfigSnapshot, activityId: String?, sequenceId: Int): List<SequenceStep>? {
+        val buttonMaps = (snapshot.mapList["ButtonMaps"] as? JsonArray) ?: return null
+        val maps = buttonMaps.mapNotNull { it as? JsonObject }
+            .filter { activityId == null || it["ActivityId-"]?.jsonPrimitive?.content == activityId }
+        for (map in maps) {
+            val seq = (map["Sequences"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+                .firstOrNull { it["SequenceId"]?.jsonPrimitive?.intOrNull == sequenceId }
+                ?: continue
+            return TouchScreenGraph.parseSteps(seq["Actions"])
+        }
+        return null
+    }
+
+    private fun sequenceContentKey(seq: JsonObject): String =
+        JsonObject(seq.toMutableMap().apply { put("SequenceId", JsonNull) }).toString()
+
+    private fun sequencesOf(map: JsonObject): List<JsonObject> =
+        (map["Sequences"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+
+    /**
+     * Put `source` into `target` sequences so a ButtonSequenceAction resolves
+     * in that map. Keeps the SequenceId unless it is taken there by a
+     * different sequence, then allocates a fresh one. Returns the id used.
+     */
+    private fun ensureSequenceIn(target: MutableList<JsonObject>, source: JsonObject, alloc: IdAllocator, allMaps: List<JsonObject>): Int {
+        val sourceId = source["SequenceId"]?.jsonPrimitive?.intOrNull ?: return -1
+        val own = target.firstOrNull { it["SequenceId"]?.jsonPrimitive?.intOrNull == sourceId }
+        if (own != null && sequenceContentKey(own) == sequenceContentKey(source)) return sourceId
+        val takenElsewhere = allMaps.any { m ->
+            sequencesOf(m).any {
+                it["SequenceId"]?.jsonPrimitive?.intOrNull == sourceId &&
+                    sequenceContentKey(it) != sequenceContentKey(source)
+            }
+        }
+        var id = sourceId
+        if (own != null || takenElsewhere) {
+            val used = HashSet<Int>()
+            allMaps.forEach { m -> sequencesOf(m).forEach { used.add(it["SequenceId"]?.jsonPrimitive?.intOrNull ?: -1) } }
+            target.forEach { used.add(it["SequenceId"]?.jsonPrimitive?.intOrNull ?: -1) }
+            id = generateSequence { alloc.allocateId() }.first { it !in used }
+        }
+        target.add(JsonObject(source.toMutableMap().apply { put("SequenceId", JsonPrimitive(id)) }))
+        return id
+    }
+
+    private fun findSequenceSource(maps: List<JsonObject>, activityId: Int, sequenceId: Int): JsonObject? {
+        val same = maps.filter { it["ActivityId-"]?.jsonPrimitive?.content == activityId.toString() }
+        for (map in same + maps) {
+            sequencesOf(map).firstOrNull { it["SequenceId"]?.jsonPrimitive?.intOrNull == sequenceId }?.let { return it }
+        }
+        return null
+    }
+
+    private fun sequenceActionJson(sequenceId: Int, eventType: Int): JsonObject = JsonObject(
+        mapOf(
+            "__type" to JsonPrimitive("ButtonSequenceAction"),
+            "SequenceId" to JsonPrimitive(sequenceId),
+            "Order" to JsonPrimitive(0),
+            "EventType" to JsonPrimitive(eventType),
+            "Id" to JsonPrimitive(0),
+        )
+    )
+
+    /**
      * Every key the activity remote shows, mirroring `activityKeys` in
      * remote-model.js: all activity maps with the own 16414 map first, then
      * the Touch and Companion maps. Number keys come from those maps or from
@@ -375,13 +472,30 @@ object ActivityGraphBuilder {
                 val key = canonicalKeyFor(map, rawKey) ?: continue
                 if (key in out) continue
                 val pressAction = btn["ButtonAction"] as? JsonObject ?: continue
-                val pressDevId = pressAction["DeviceId-"]?.jsonPrimitive?.content ?: continue
-                val pressCmd = pressAction["CommandName"]?.jsonPrimitive?.content ?: continue
+                // #369: a press can run a sequence instead of one command.
+                val pressType = pressAction["__type"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val pressSeqId = if (pressType.contains("ButtonSequenceAction")) {
+                    pressAction["SequenceId"]?.jsonPrimitive?.intOrNull
+                } else null
+                val pressDevId = if (pressSeqId != null) "" else pressAction["DeviceId-"]?.jsonPrimitive?.content ?: continue
+                val pressCmd = if (pressSeqId != null) "" else pressAction["CommandName"]?.jsonPrimitive?.content ?: continue
                 val pressFnId = pressAction["FunctionId-"]?.jsonPrimitive?.intOrNull ?: 0
+                val pressSeqName = pressSeqId?.let { seqId ->
+                    ((map["Sequences"] as? JsonArray).orEmpty()).mapNotNull { it as? JsonObject }
+                        .firstOrNull { it["SequenceId"]?.jsonPrimitive?.intOrNull == seqId }?.text("Name")
+                }
 
                 val holdAction = btn["ButtonLongPressAction"] as? JsonObject
-                val holdDevId = holdAction?.get("DeviceId-")?.jsonPrimitive?.content
-                val holdCmd = holdAction?.get("CommandName")?.jsonPrimitive?.content
+                val holdType = holdAction?.text("__type").orEmpty()
+                val holdSeqId = if (holdType.contains("ButtonSequenceAction")) {
+                    holdAction?.get("SequenceId")?.jsonPrimitive?.intOrNull
+                } else null
+                val holdSeqName = holdSeqId?.let { seqId ->
+                    ((map["Sequences"] as? JsonArray).orEmpty()).mapNotNull { it as? JsonObject }
+                        .firstOrNull { it["SequenceId"]?.jsonPrimitive?.intOrNull == seqId }?.text("Name")
+                }
+                val holdDevId = if (holdSeqId != null) null else holdAction?.get("DeviceId-")?.jsonPrimitive?.content
+                val holdCmd = if (holdSeqId != null) null else holdAction?.get("CommandName")?.jsonPrimitive?.content
                 val holdFnId = holdAction?.get("FunctionId-")?.jsonPrimitive?.intOrNull ?: 0
 
                 val doubleAction = btn["ButtonDoublePressAction"] as? JsonObject
@@ -404,6 +518,10 @@ object ActivityGraphBuilder {
                     doublePressDeviceName = doubleDevId?.let { devicesById[it]?.name ?: "Device $it" },
                     doublePressCommand = doubleCmd,
                     doublePressFunctionId = doubleFnId,
+                    pressSequenceId = pressSeqId,
+                    pressSequenceName = pressSeqName,
+                    holdSequenceId = holdSeqId,
+                    holdSequenceName = holdSeqName,
                 )
             }
         }
@@ -585,10 +703,11 @@ object ActivityGraphBuilder {
         val next = LinkedHashMap<String, WizardButtonMapping>()
 
         for ((key, mapping) in buttons) {
-            if (mapping.commandName.isBlank()) continue
-            if (deviceIds.isNotEmpty() && mapping.deviceId !in deviceIds) continue
+            val isSequence = mapping.pressSequenceId != null
+            if (mapping.commandName.isBlank() && !isSequence) continue
+            if (!isSequence && deviceIds.isNotEmpty() && mapping.deviceId !in deviceIds) continue
             if (mapping.source == ButtonMappingSource.USER || mapping.source == ButtonMappingSource.EXISTING) {
-                val extra = mapping.deviceId !in roleDeviceIds
+                val extra = !isSequence && mapping.deviceId !in roleDeviceIds
                 next[key] = mapping.copy(extra = extra)
             }
         }
@@ -629,7 +748,7 @@ object ActivityGraphBuilder {
     private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
 
     private fun actionShape(action: JsonElement?): List<String?>? =
-        (action as? JsonObject)?.let { obj -> listOf("__type", "DeviceId-", "CommandName", "ActivityId-").map { obj.text(it) } }
+        (action as? JsonObject)?.let { obj -> listOf("__type", "DeviceId-", "CommandName", "ActivityId-", "SequenceId").map { obj.text(it) } }
 
     private fun sameButton(left: JsonObject?, right: JsonObject?): Boolean {
         if (left == null || right == null) return left == null && right == null
@@ -721,6 +840,7 @@ object ActivityGraphBuilder {
         val before = hardButtonsByTouchKey(previousWizardMap)
         val current = hardButtonsByTouchKey(touch)
         val mirrorAll = current.isEmpty()
+        val touchSequences = sequencesOf(touch).toMutableList()
         val changes = LinkedHashMap<String, JsonObject?>() // null drops the key
         for (key in next.keys + current.keys) {
             val wanted = next[key]
@@ -730,13 +850,21 @@ object ActivityGraphBuilder {
                 continue
             }
             if (current[key] != null && sameButton(wanted, current[key])) continue
-            changes[key] = JsonObject(
-                wanted.toMutableMap().apply {
-                    put("ButtonId", current[key]?.get("ButtonId") ?: JsonPrimitive(alloc.allocateId()))
-                    put("FunctionGroupType", JsonPrimitive(0))
-                    put("ButtonKey", JsonPrimitive(key))
-                }
-            )
+            val copied = wanted.toMutableMap().apply {
+                put("ButtonId", current[key]?.get("ButtonId") ?: JsonPrimitive(alloc.allocateId()))
+                put("FunctionGroupType", JsonPrimitive(0))
+                put("ButtonKey", JsonPrimitive(key))
+            }
+            // A sequence press/hold takes its sequence into the Touch map (#369).
+            for (field in listOf("ButtonAction", "ButtonLongPressAction", "ButtonDoublePressAction")) {
+                val action = copied[field] as? JsonObject ?: continue
+                if (action.text("__type")?.contains("ButtonSequenceAction") != true) continue
+                val seqId = action["SequenceId"]?.jsonPrimitive?.intOrNull ?: continue
+                val source = sequencesOf(wizardMap).firstOrNull { it["SequenceId"]?.jsonPrimitive?.intOrNull == seqId } ?: continue
+                val resolvedId = ensureSequenceIn(touchSequences, source, alloc, result + wizardMap)
+                copied[field] = JsonObject(action.toMutableMap().apply { put("SequenceId", JsonPrimitive(resolvedId)) })
+            }
+            changes[key] = JsonObject(copied)
         }
         if (changes.isEmpty()) return result
         // Changed buttons keep their place; new ones go after the rest.
@@ -754,6 +882,7 @@ object ActivityGraphBuilder {
         result[index] = JsonObject(
             touch.toMutableMap().apply {
                 put("Buttons", JsonArray(buttons))
+                put("Sequences", JsonArray(touchSequences))
                 put("DateModified", JsonPrimitive(now))
             }
         )
@@ -1362,24 +1491,40 @@ object ActivityGraphBuilder {
         val existingByKey = (existingWizardMap?.get("Buttons") as? JsonArray).orEmpty()
             .mapNotNull { it as? JsonObject }
             .associateBy { it["ButtonKey"]?.jsonPrimitive?.content.orEmpty() }
+        // The wizard map's sequences, carried into it from whichever map
+        // holds the chosen sequence (#369): the engine resolves per map.
+        val wizardSequences = ((existingWizardMap?.get("Sequences") as? JsonArray).orEmpty())
+            .mapNotNull { it as? JsonObject }.toMutableList()
+        fun resolvedSequenceAction(sequenceId: Int, eventType: Int): JsonObject {
+            val source = findSequenceSource(existingMaps, activityId, sequenceId)
+                ?: wizardSequences.firstOrNull { it["SequenceId"]?.jsonPrimitive?.intOrNull == sequenceId }
+                ?: throw IllegalArgumentException("That sequence isn't on the hub any more.")
+            val id = ensureSequenceIn(wizardSequences, source, alloc, existingMaps)
+            return sequenceActionJson(id, eventType)
+        }
         // Strict rule: never emit action-less buttons into an ActivityButtonMap!
         val buttons = draft.buttons.entries.mapNotNull { (buttonKey, mapping) ->
-            if (mapping.commandName.isBlank() || mapping.deviceId.isBlank()) return@mapNotNull null
-            val pressAction = commandActionJson(
-                deviceId = mapping.deviceId.toInt(),
-                commandName = mapping.commandName,
-                functionId = mapping.functionId,
-                eventType = 1,
-            )
-            val holdAction = if (!mapping.holdCommandName.isNullOrBlank() && !mapping.holdDeviceId.isNullOrBlank()) {
+            val isSequencePress = mapping.pressSequenceId != null
+            if (!isSequencePress && (mapping.commandName.isBlank() || mapping.deviceId.isBlank())) return@mapNotNull null
+            val pressAction: JsonObject = if (isSequencePress) {
+                resolvedSequenceAction(mapping.pressSequenceId!!, 1)
+            } else {
                 commandActionJson(
+                    deviceId = mapping.deviceId.toInt(),
+                    commandName = mapping.commandName,
+                    functionId = mapping.functionId,
+                    eventType = 1,
+                )
+            }
+            val holdAction: JsonElement = when {
+                mapping.holdSequenceId != null -> resolvedSequenceAction(mapping.holdSequenceId, 2)
+                !mapping.holdCommandName.isNullOrBlank() && !mapping.holdDeviceId.isNullOrBlank() -> commandActionJson(
                     deviceId = mapping.holdDeviceId.toInt(),
                     commandName = mapping.holdCommandName,
                     functionId = mapping.holdFunctionId,
                     eventType = 2,
                 )
-            } else {
-                JsonNull
+                else -> JsonNull
             }
             // P06 #3: preserve double-press (Touch and hub both honor it).
             val doubleAction = if (!mapping.doublePressCommandName.isNullOrBlank() && !mapping.doublePressDeviceId.isNullOrBlank()) {
@@ -1428,9 +1573,7 @@ object ActivityGraphBuilder {
         baseMap["__type"] = JsonPrimitive("ActivityButtonMap")
         baseMap["ButtonMapIdentifier"] = JsonPrimitive(wizardMapIdentifier(activityId.toString()))
         baseMap["DateModified"] = JsonPrimitive(now)
-        if (baseMap["Sequences"] !is JsonArray) {
-            baseMap["Sequences"] = JsonArray(emptyList())
-        }
+        baseMap["Sequences"] = JsonArray(wizardSequences)
         return JsonObject(baseMap)
     }
 
