@@ -6,6 +6,7 @@
 
 /* routes_activities.c */
 int fuzz_parse_restrictions(const char *data, size_t len, int strict, char *err, size_t errlen);
+int fuzz_device_screen_rows(const char *body, size_t len);
 
 /* routes_catalog.c */
 int fuzz_validate_protocol_object(const char *obj, const char *end, int *id_out, char *name_out, size_t name_len);

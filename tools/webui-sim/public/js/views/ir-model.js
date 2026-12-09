@@ -450,6 +450,73 @@ export function touchScreenKeyRows(config, deviceId) {
   }));
 }
 
+/* A device's screen rows as the row editor shows them (#310): every command
+   on the screen in slot order, with the name, icon and hidden state it has
+   now. A hidden row has no button on the screen; the hub keeps it in
+   MelodiousDeviceHiddenRows, keyed by the lower case command name. */
+export function deviceScreenRows(config, deviceId) {
+  const id = String(deviceId);
+  const map = touchScreenMap(config, id);
+  const rows = (map?.Buttons ?? [])
+    .filter((b) => b?.__type?.includes("SoftRemoteButton") && b?.ButtonAction?.CommandName)
+    .map((b) => ({
+      commandName: String(b.ButtonAction.CommandName),
+      text: String(b.TextOnRemote ?? b.ButtonAction.CommandName),
+      functionId: Number(b.ButtonAction["FunctionId-"] ?? 0) || 0,
+      index: Number(b.MenuItem?.IndexInMenu ?? 0) || 0,
+      hidden: false,
+    }))
+    .sort((a, b) => a.index - b.index);
+  const hidden = map?.MelodiousDeviceHiddenRows ?? {};
+  if (!Object.keys(hidden).length) return rows;
+  const entry = (config?.deviceList?.DevicesWithFeatures ?? []).find((d) => String(d?.Device?.["Id-"]) === id);
+  const names = new Map((entry?.Commands ?? [])
+    .filter((c) => c?.Name)
+    .map((c) => [String(c.Name).toLowerCase(), String(c.Name)]));
+  for (const [key, kept] of Object.entries(hidden)) {
+    const name = names.get(String(key).toLowerCase());
+    if (!name) continue; // a command the device no longer has
+    rows.push({
+      commandName: name,
+      text: typeof kept?.text === "string" && kept.text ? kept.text : name,
+      functionId: Number(kept?.functionId ?? 0) || 0,
+      index: Number(kept?.index ?? rows.length) || 0,
+      hidden: true,
+    });
+  }
+  return rows;
+}
+
+/* What a row's name may be, as the hub accepts it: 1 to 64 printable
+   characters. Returns the message to show, or null when every row is fine. */
+export function deviceScreenRowError(rows) {
+  for (const row of rows) {
+    const text = String(row.text ?? "");
+    if (!text) return `${row.commandName} needs a name.`;
+    if (text.length > 64) return `“${row.commandName}” is longer than 64 characters.`;
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001f\u007f]/.test(text)) return `“${row.commandName}” has a character the remote can't show.`;
+  }
+  return null;
+}
+
+/* The rows as the hub's row edits: every row the editor shows, in the order
+   it shows them, each visible row with its place. The hub keeps the rows it
+   isn't told about and rebuilds the screen from them. */
+export function deviceScreenRowEdits(rows) {
+  let index = 0;
+  return rows.map((row) => {
+    const edit = {
+      commandName: String(row.commandName),
+      text: String(row.text ?? row.commandName),
+      functionId: Math.max(0, Math.min(300, Math.floor(Number(row.functionId) || 0))),
+      hidden: Boolean(row.hidden),
+    };
+    if (!edit.hidden) edit.index = index++;
+    return edit;
+  });
+}
+
 /* Whether hal's rf.info reply (GET /api/remotes `reply`: the raw text
    codex_hal_ltcp printed, or an object) lists a paired remote with a screen.
    Every screen skin sends EquadID 16417; slot 0 is the hub itself. False when
