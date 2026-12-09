@@ -4,7 +4,12 @@
  * parseWpaSupplicant — the parser never returns the psk value, and this view
  * never renders, logs, or re-posts a saved secret. Saves POST
  * form-urlencoded to /wifi (postHubForm) with the exact legacy fields:
- * ssid, password, hidden, open, keep_password, apply.
+ * ssid, password, hidden, open, keep_password, apply — plus `security`
+ * (wpa2 | transition | wpa3), absent only from pre-WPA3 callers, which the
+ * hub reads as its current mode. Whether WPA3 is offered at all comes from
+ * GET /api/version's wifiSaeSupported, feature-detected on the hub (the
+ * 6.18 kernel + SAE supplicant); older hubs and stock-kernel hubs answer
+ * false/absent and the WPA3 options stay disabled.
  *
  * Two save paths:
  *   - "Save" (the single amber primary) omits `apply` — the hub stores the
@@ -17,7 +22,7 @@
  */
 
 import { el, clear, setText, notice, viewHead, dangerGuard } from "../setup-kit.js";
-import { getText, postHubForm } from "../api.js";
+import { getJson, getText, postHubForm } from "../api.js";
 import { parseWpaSupplicant } from "../setup-parsers.js";
 
 const EXPORT_PATH = "/export/wifi";
@@ -104,6 +109,50 @@ export function createWifiView(section) {
   const openInput = el("input", { attrs: { id: "wifiOpen", name: "open", type: "checkbox" } });
   const hiddenInput = el("input", { attrs: { id: "wifiHidden", name: "hidden", type: "checkbox" } });
 
+  /* Security mode. WPA3-capable hubs are feature-detected from
+   * GET /api/version (wifiSaeSupported, set hub-side only when the 6.18
+   * kernel and its SAE supplicant are actually running); until that answer
+   * arrives the WPA3 options stay disabled, so an old hub can never be
+   * offered a profile its supplicant cannot parse. */
+  let saeSupported = false;
+  const securityOptions = {
+    transition: el("option", { text: "WPA2/WPA3 transition (recommended)", attrs: { value: "transition" } }),
+    wpa3: el("option", { text: "WPA3-only", attrs: { value: "wpa3" } }),
+    wpa2: el("option", { text: "WPA2", attrs: { value: "wpa2" } }),
+  };
+  const securitySelect = el("select", {
+    attrs: { id: "wifiSecurity", name: "security", "aria-describedby": "wifiSecurityHint" },
+    children: [securityOptions.transition, securityOptions.wpa3, securityOptions.wpa2],
+  });
+  const securityHint = el("p", { className: "setup-field-hint", attrs: { id: "wifiSecurityHint" } });
+
+  function updateSecurityHint() {
+    const wpa3Options = [securityOptions.transition, securityOptions.wpa3];
+    for (const opt of wpa3Options) opt.disabled = !saeSupported;
+    securitySelect.disabled = openInput.checked;
+    if (openInput.checked) {
+      setText(securityHint, "Open networks do not use a security mode or password.");
+      return;
+    }
+    if (!saeSupported) {
+      if (securitySelect.value === "transition" || securitySelect.value === "wpa3") {
+        securitySelect.value = "wpa2";
+      }
+      setText(securityHint, "WPA3 needs the newer hub kernel; this hub uses WPA2.");
+      return;
+    }
+    if (securitySelect.value === "wpa3") {
+      setText(
+        securityHint,
+        "WPA3-only is the most secure choice, but the hub's built-in WPA2 emergency-recovery Wi-Fi cannot join this network. If it fails, recovery uses the button-started recovery hotspot.",
+      );
+    } else if (securitySelect.value === "transition") {
+      setText(securityHint, "Works with WPA2 and WPA3 routers alike; the hub prefers WPA3 (SAE with protected management frames) where the router offers it.");
+    } else {
+      setText(securityHint, "WPA2 only. Choose transition to let the hub use WPA3 where the router offers it, or WPA3-only to require it.");
+    }
+  }
+
   // Checkbox rows reuse the shell's inline-toggle pattern (label + auto-width
   // input with the amber accent) defined in wizard.css.
   function checkToggle(input, text) {
@@ -129,7 +178,7 @@ export function createWifiView(section) {
         "The hub never returns the saved password. A blank field keeps it; typing a value replaces it.",
       );
     } else {
-      passwordInput.placeholder = "WPA/WPA2 passphrase (8–63 characters)";
+      passwordInput.placeholder = "Wi-Fi passphrase (8–63 characters)";
       setText(passwordHint, "Required unless the network is open.");
     }
   }
@@ -137,6 +186,13 @@ export function createWifiView(section) {
   /** Mirror the C handler's checks so bad input fails before it ships. */
   function validate() {
     if (ssidInput.value.trim() === "") return "Wi-Fi SSID is required.";
+    if (
+      !openInput.checked &&
+      (securitySelect.value === "transition" || securitySelect.value === "wpa3") &&
+      !saeSupported
+    ) {
+      return "WPA3 needs the newer hub kernel. Choose WPA2 on this hub.";
+    }
     if (!openInput.checked && passwordInput.value === "" && current && !current.passwordSet) {
       return "Wi-Fi password is required unless the network is open.";
     }
@@ -153,6 +209,9 @@ export function createWifiView(section) {
       password: openInput.checked ? false : password,
       hidden: hiddenInput.checked,
       open: openInput.checked,
+      /* Open ignores the mode hub-side; send wpa2 so pre-WPA3 hubs never
+       * see a security value they would refuse. */
+      security: openInput.checked ? "wpa2" : securitySelect.value,
       keep_password: !openInput.checked && password === "",
     };
     if (apply) fields.apply = apply;
@@ -236,7 +295,11 @@ export function createWifiView(section) {
   form.addEventListener("change", () => {
     formTouched = true;
   });
-  openInput.addEventListener("change", updatePasswordHint);
+  openInput.addEventListener("change", () => {
+    updatePasswordHint();
+    updateSecurityHint();
+  });
+  securitySelect.addEventListener("change", updateSecurityHint);
 
   // Validation gate for the danger path: registered before dangerGuard so an
   // invalid first click shows the error instead of arming (same-element
@@ -273,7 +336,15 @@ export function createWifiView(section) {
       renderChip(cfg);
       setText(kvSsid, cfg.ssid || "Not configured");
       kvSsid.classList.toggle("setup-unavailable", !cfg.ssid);
-      setText(kvSecurity, cfg.open ? "Open (no password)" : cfg.keyMgmt || "WPA-PSK");
+      const securityLabel =
+        cfg.security === "transition"
+          ? "WPA2/WPA3 transition"
+          : cfg.security === "wpa3"
+            ? "WPA3-only"
+            : cfg.security === "wpa2"
+              ? "WPA2"
+              : cfg.keyMgmt || "WPA-PSK";
+      setText(kvSecurity, cfg.open ? "Open (no password)" : securityLabel);
       setText(kvPassword, cfg.open ? "Not used" : cfg.passwordSet ? "Saved on hub" : "Not set");
       setText(kvHidden, cfg.hidden ? "Yes" : "No");
       clear(currentBody);
@@ -282,6 +353,17 @@ export function createWifiView(section) {
         ssidInput.value = cfg.ssid;
         hiddenInput.checked = cfg.hidden;
         openInput.checked = cfg.open;
+        /* An existing config keeps its mode; a fresh one defaults to
+         * transition on a capable hub (forced back to WPA2 by
+         * updateSecurityHint when WPA3 is not detected). */
+        securitySelect.value = cfg.ssid
+          ? cfg.open
+            ? "wpa2"
+            : cfg.security === "transition" || cfg.security === "wpa3"
+              ? cfg.security
+              : "wpa2"
+          : "transition";
+        updateSecurityHint();
       }
       updatePasswordHint();
     } catch (err) {
@@ -292,6 +374,22 @@ export function createWifiView(section) {
       renderCurrentError(err && err.message ? err.message : "no response");
       updatePasswordHint();
     }
+  }
+
+  /** WPA3 capability from the hub itself (GET /api/version). Any failure
+      or an older hub without the field means "not supported" — grey out,
+      never guess the other way. */
+  async function refreshCapability() {
+    try {
+      const version = await getJson("/api/version");
+      saeSupported = Boolean(version && version.wifiSaeSupported);
+    } catch (_) {
+      saeSupported = false;
+    }
+    if (!formTouched && current && !current.ssid && saeSupported) {
+      securitySelect.value = "transition";
+    }
+    updateSecurityHint();
   }
 
   /* -- Assembly --------------------------------------------------------- */
@@ -325,6 +423,9 @@ export function createWifiView(section) {
           attrs: { id: "wifiSsidHint" },
           text: "The name of the network the hub should join.",
         }),
+        el("label", { text: "Security", attrs: { for: securitySelect.id } }),
+        securitySelect,
+        securityHint,
         el("label", { text: "Password", attrs: { for: passwordInput.id } }),
         passwordInput,
         passwordHint,
@@ -352,10 +453,12 @@ export function createWifiView(section) {
   );
 
   updatePasswordHint();
+  updateSecurityHint();
 
   return {
     onShow() {
       generation += 1;
+      refreshCapability();
       refreshCurrent({ quiet: current !== null });
     },
     onHide() {

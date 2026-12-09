@@ -5,24 +5,57 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
-static const char *page =
-    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-    "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-    "<title>Harmony Recovery</title><style>"
-    "body{font-family:sans-serif;margin:2rem;max-width:34rem}label{display:block;margin:.9rem 0 .3rem}"
-    "input{font-size:1rem;padding:.55rem;width:100%;box-sizing:border-box}button{margin-top:1rem;padding:.7rem 1rem;font-size:1rem}"
-    "</style></head><body><h1>Harmony Wi-Fi Recovery</h1>"
-    "<form method='post' action='/wifi'>"
-    "<label>SSID</label><input name='ssid' required>"
-    "<label>Password</label><input name='password' type='password'>"
-    "<label><input name='hidden' type='checkbox' value='1' style='width:auto'> Hidden network</label>"
-    "<button type='submit'>Save and reboot</button></form></body></html>";
+#include "webui/wifi_mode.h"
+
+/* Same feature detection as codex_webui (payload/source/webui/sysconfig.c):
+ * the marker is written by the 6.18 initramfs only after verifying the mtd5
+ * store with the SAE-capable supplicant, and the kernel must be 6.x. Keep
+ * the paths in step with WIFI_SAE_MARKER / WIFI_OSRELEASE_FILE there. */
+static int portal_sae_supported(void) {
+    char release[128];
+    FILE *f = fopen("/proc/sys/kernel/osrelease", "r");
+    release[0] = 0;
+    if (f) {
+        if (fgets(release, sizeof(release), f)) release[strcspn(release, "\r\n")] = 0;
+        fclose(f);
+    }
+    return wifi_sae_supported_pure(release, access("/ram/codex-wpa3-capable", F_OK) == 0);
+}
+
+static void send_page(int fd) {
+    char page[4096];
+    int supported = portal_sae_supported();
+    const char *dis = supported ? "" : " disabled";
+    int n = snprintf(page, sizeof(page),
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+        "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Harmony Recovery</title><style>"
+        "body{font-family:sans-serif;margin:2rem;max-width:34rem}label{display:block;margin:.9rem 0 .3rem}"
+        "input,select{font-size:1rem;padding:.55rem;width:100%%;box-sizing:border-box}button{margin-top:1rem;padding:.7rem 1rem;font-size:1rem}"
+        "</style></head><body><h1>Harmony Wi-Fi Recovery</h1>"
+        "<form method='post' action='/wifi'>"
+        "<label>SSID</label><input name='ssid' required>"
+        "<label>Security</label><select name='security'>"
+        "<option value='transition'%s>WPA2/WPA3 transition (recommended)</option>"
+        "<option value='wpa3'%s>WPA3-only</option>"
+        "<option value='wpa2'>WPA2</option>"
+        "</select>%s"
+        "<label>Password</label><input name='password' type='password'>"
+        "<label><input name='hidden' type='checkbox' value='1' style='width:auto'> Hidden network</label>"
+        "<button type='submit'>Save and reboot</button></form></body></html>",
+        dis, dis,
+        supported
+            ? "<p>Transition works with WPA2 and WPA3 routers. With WPA3-only, the hub's built-in WPA2 emergency-recovery Wi-Fi cannot join this network; if it fails, this hotspot is the way back.</p>"
+            : "<p>WPA3 needs the newer hub kernel; this hub uses WPA2.</p>");
+    if (n > 0) send(fd, page, (size_t)n < sizeof(page) ? (size_t)n : sizeof(page) - 1, 0);
+}
 
 static int hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -125,13 +158,27 @@ static int valid_password(const char *s) {
     return 1;
 }
 
-static int save_wifi(const char *ssid, const char *password, int hidden) {
-    FILE *f = fopen("/etc/wpa_supplicant.conf", "w");
-    if (!f) {
-        return -1;
-    }
+/* Writes exactly what codex_webui's save_wifi writes for the same mode
+ * (payload/source/webui/sysconfig.c): WPA2 keeps the historical lines,
+ * transition adds sae_pwe/sae_check_mfp globals and ieee80211w=1, WPA3-only
+ * writes sae_password with ieee80211w=2. Empty password means open, as
+ * before (the handler only passes WPA2 here). */
+static int save_wifi(const char *ssid, const char *password, int hidden, int security) {
+    int fd = open("/etc/wpa_supplicant.conf.new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    FILE *f;
+    if (fd < 0) return -1;
+    fchmod(fd, 0600);
+    f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink("/etc/wpa_supplicant.conf.new"); return -1; }
     fprintf(f, "ctrl_interface=/var/run/wpa_supplicant\n");
-    fprintf(f, "ap_scan=1\n\n");
+    fprintf(f, "ap_scan=1\n");
+    if (password && password[0] && security == WIFI_SEC_TRANSITION) {
+        fprintf(f, "sae_pwe=2\n");
+        fprintf(f, "sae_check_mfp=1\n");
+    } else if (password && password[0] && security == WIFI_SEC_WPA3) {
+        fprintf(f, "sae_pwe=2\n");
+    }
+    fprintf(f, "\n");
     fprintf(f, "network={\n");
     fprintf(f, "\tssid=");
     write_quoted(f, ssid);
@@ -140,15 +187,24 @@ static int save_wifi(const char *ssid, const char *password, int hidden) {
         fprintf(f, "\tscan_ssid=1\n");
     }
     if (password && password[0]) {
-        fprintf(f, "\tkey_mgmt=WPA-PSK\n\tpsk=");
+        if (security == WIFI_SEC_TRANSITION) {
+            fprintf(f, "\tproto=RSN\n\tkey_mgmt=WPA-PSK SAE\n\tieee80211w=1\n\tpsk=");
+        } else if (security == WIFI_SEC_WPA3) {
+            fprintf(f, "\tproto=RSN\n\tkey_mgmt=SAE\n\tieee80211w=2\n\tsae_password=");
+        } else {
+            fprintf(f, "\tkey_mgmt=WPA-PSK\n\tpsk=");
+        }
         write_quoted(f, password);
         fprintf(f, "\n");
     } else {
         fprintf(f, "\tkey_mgmt=NONE\n");
     }
     fprintf(f, "}\n");
-    fclose(f);
-    chmod("/etc/wpa_supplicant.conf", 0600);
+    if (fclose(f) != 0) { unlink("/etc/wpa_supplicant.conf.new"); return -1; }
+    if (rename("/etc/wpa_supplicant.conf.new", "/etc/wpa_supplicant.conf") != 0) {
+        unlink("/etc/wpa_supplicant.conf.new");
+        return -1;
+    }
     sync();
     return 0;
 }
@@ -193,7 +249,7 @@ static void handle_client(int client) {
     if (n <= 0) return;
     buf[n] = 0;
     if (strncmp(buf, "GET ", 4) == 0) {
-        send(client, page, strlen(page), 0);
+        send_page(client);
         return;
     }
     if (strncmp(buf, "POST /wifi ", 11) != 0) {
@@ -217,9 +273,12 @@ static void handle_client(int client) {
         char ssid[256];
         char password[256];
         char hidden[16];
+        char secname[32];
+        int security = WIFI_SEC_WPA2;
         form_value(body, "ssid", ssid, sizeof(ssid));
         form_value(body, "password", password, sizeof(password));
         form_value(body, "hidden", hidden, sizeof(hidden));
+        form_value(body, "security", secname, sizeof(secname));
         if (!ssid[0]) {
             send_text(client, "400 Bad Request", "missing ssid\n");
             return;
@@ -228,12 +287,44 @@ static void handle_client(int client) {
             send_text(client, "400 Bad Request", "invalid ssid: 1-32 bytes, no control characters\n");
             return;
         }
-        if (!valid_password(password)) {
-            send_text(client, "400 Bad Request", "invalid password: 8-63 printable ASCII characters or 64 hex digits\n");
+        /* Absent security (a portal page cached from before WPA3 existed)
+         * keeps the historical behaviour: WPA2, or open when no password. */
+        if (secname[0]) {
+            security = wifi_security_from_name(secname);
+            if (security < 0) {
+                send_text(client, "400 Bad Request", "invalid security: wpa2, transition or wpa3\n");
+                return;
+            }
+        }
+        if (security != WIFI_SEC_WPA2 && !portal_sae_supported()) {
+            send_text(client, "400 Bad Request", "WPA3 needs the newer hub kernel; choose WPA2 on this hub\n");
             return;
         }
-        if (save_wifi(ssid, password, hidden[0] != 0) == 0) {
-            send_text(client, "200 OK", "saved; rebooting\n");
+        if (password[0]) {
+            if (!wifi_password_ok_for_security(password, security)) {
+                if (security != WIFI_SEC_WPA2 && wifi_is_hex64(password)) {
+                    send_text(client, "400 Bad Request", "invalid password: 8-63 printable ASCII characters for WPA3 (a raw 64-digit hex PSK works only with WPA2)\n");
+                } else {
+                    send_text(client, "400 Bad Request", "invalid password: 8-63 printable ASCII characters or 64 hex digits\n");
+                }
+                return;
+            }
+        } else if (security != WIFI_SEC_WPA2) {
+            send_text(client, "400 Bad Request", "a WPA3 network needs a password (leave security on WPA2 for an open network)\n");
+            return;
+        }
+        if (!valid_password(password) && password[0]) {
+            /* Unreachable via wifi_password_ok_for_security above; kept as
+             * the final gate so both validators must accept. */
+            send_text(client, "400 Bad Request", "invalid password\n");
+            return;
+        }
+        if (save_wifi(ssid, password, hidden[0] != 0, security) == 0) {
+            if (security == WIFI_SEC_WPA3) {
+                send_text(client, "200 OK", "saved; rebooting\nNote: with WPA3-only, the hub's built-in WPA2 emergency-recovery Wi-Fi cannot join this network; if it fails, this button-started hotspot is the way back.\n");
+            } else {
+                send_text(client, "200 OK", "saved; rebooting\n");
+            }
             system("/sbin/reboot");
         } else {
             send_text(client, "500 Internal Server Error", "failed to save wifi\n");

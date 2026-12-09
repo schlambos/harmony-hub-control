@@ -35,6 +35,17 @@ void load_mqtt(struct mqtt_config *cfg);
 int save_mqtt(const struct mqtt_config *cfg);
 void load_wifi(struct wifi_config *cfg);
 int save_wifi(const struct wifi_config *cfg);
+/* 1 when the running hub's supplicant can do SAE/WPA3: the 6.18 initramfs
+ * writes WIFI_SAE_MARKER at boot only after verifying the mtd5 module store
+ * (which carries the wolfSSL supplicant), and the kernel is the 6.x line.
+ * Stock 2.6.31 and older 6.18 images without the marker report 0. */
+int wifi_sae_supported(void);
+#ifndef WIFI_SAE_MARKER
+#define WIFI_SAE_MARKER "/ram/codex-wpa3-capable"
+#endif
+#ifndef WIFI_OSRELEASE_FILE
+#define WIFI_OSRELEASE_FILE "/proc/sys/kernel/osrelease"
+#endif
 char *redact_wpa_psk(const char *raw);
 char *redact_json_password(const char *raw);
 char *wifi_payload_with_restored_psk(const char *payload);

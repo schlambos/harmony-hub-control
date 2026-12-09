@@ -8,6 +8,7 @@
 #include "json.h"
 #include "proc.h"
 #include "routes_ir.h"
+#include "wifi_mode.h"
 
 /* Binaries GET /api/update-status reports. The hub does not install updates
  * over HTTP: the installer (install_webui.py) does, over SSH. */
@@ -344,14 +345,32 @@ static void parse_wpa_quoted(const char *raw, const char *key, char *out, size_t
     *w = 0;
 }
 
+/* Feature-detect SAE instead of assuming it from the kernel string alone:
+ * WIFI_SAE_MARKER is written to /ram by the 6.18 initramfs only after it has
+ * hash-verified the mtd5 module store, and that image only ships together
+ * with the wolfSSL (SAE-capable) supplicant in the store. A stock 2.6.31 hub
+ * and a pre-WPA3 6.18 image both fail this. */
+int wifi_sae_supported(void) {
+    char release[128];
+    release[0] = 0;
+    read_text(WIFI_OSRELEASE_FILE, release, sizeof(release));
+    release[strcspn(release, "\r\n")] = 0;
+    return wifi_sae_supported_pure(release, access(WIFI_SAE_MARKER, F_OK) == 0);
+}
+
 void load_wifi(struct wifi_config *cfg) {
     char raw[4096];
     memset(cfg, 0, sizeof(*cfg));
     if (read_text(WPA_CONFIG, raw, sizeof(raw)) <= 0) return;
     parse_wpa_quoted(raw, "ssid", cfg->ssid, sizeof(cfg->ssid));
     parse_wpa_quoted(raw, "psk", cfg->psk, sizeof(cfg->psk));
+    if (!cfg->psk[0]) {
+        /* WPA3-only profiles carry the credential as sae_password=. */
+        parse_wpa_quoted(raw, "sae_password", cfg->psk, sizeof(cfg->psk));
+    }
     cfg->hidden = strstr(raw, "scan_ssid=1") != NULL;
     cfg->open = strstr(raw, "key_mgmt=NONE") != NULL;
+    cfg->security = cfg->open ? WIFI_SEC_WPA2 : wifi_security_from_config(raw);
 }
 
 static void wpa_write_quoted(FILE *f, const char *s) {
@@ -398,6 +417,11 @@ static int valid_wifi_password(const char *s) {
 }
 
 int save_wifi(const struct wifi_config *cfg) {
+    int security = cfg->open ? WIFI_SEC_WPA2 : cfg->security;
+    /* Defense in depth (the form handler refuses earlier with a readable
+     * message): never write an SAE profile this hub's supplicant cannot
+     * parse. The active file is left untouched. */
+    if (!cfg->open && security != WIFI_SEC_WPA2 && !wifi_sae_supported()) return -1;
     /* 0600 from creation: the file holds the Wi-Fi PSK (B15). */
     int fd = open(WPA_CONFIG ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
     FILE *f;
@@ -406,13 +430,31 @@ int save_wifi(const struct wifi_config *cfg) {
     f = fdopen(fd, "w");
     if (!f) { close(fd); unlink(WPA_CONFIG ".new"); return -1; }
     fprintf(f, "ctrl_interface=/var/run/wpa_supplicant\n");
-    fprintf(f, "ap_scan=1\n\n");
+    fprintf(f, "ap_scan=1\n");
+    if (!cfg->open && security == WIFI_SEC_TRANSITION) {
+        /* sae_pwe=2 covers both H2E and hunting-and-pecking routers;
+         * sae_check_mfp guards transition mode against picking SAE where
+         * PMF is unavailable (REVIEW_WPA3_PMF.md). */
+        fprintf(f, "sae_pwe=2\n");
+        fprintf(f, "sae_check_mfp=1\n");
+    } else if (!cfg->open && security == WIFI_SEC_WPA3) {
+        fprintf(f, "sae_pwe=2\n");
+    }
+    fprintf(f, "\n");
     fprintf(f, "network={\n\tssid=");
     wpa_write_quoted(f, cfg->ssid);
     fprintf(f, "\n");
     if (cfg->hidden) fprintf(f, "\tscan_ssid=1\n");
     if (cfg->open) {
         fprintf(f, "\tkey_mgmt=NONE\n");
+    } else if (security == WIFI_SEC_TRANSITION) {
+        fprintf(f, "\tproto=RSN\n\tkey_mgmt=WPA-PSK SAE\n\tieee80211w=1\n\tpsk=");
+        wpa_write_quoted(f, cfg->psk);
+        fprintf(f, "\n");
+    } else if (security == WIFI_SEC_WPA3) {
+        fprintf(f, "\tproto=RSN\n\tkey_mgmt=SAE\n\tieee80211w=2\n\tsae_password=");
+        wpa_write_quoted(f, cfg->psk);
+        fprintf(f, "\n");
     } else {
         fprintf(f, "\tkey_mgmt=WPA-PSK\n\tpsk=");
         wpa_write_quoted(f, cfg->psk);
@@ -430,52 +472,69 @@ int save_wifi(const struct wifi_config *cfg) {
    the Wi-Fi PSK and MQTT password are served as REDACTED_SECRET. With
    sign-in on, the caller already authenticated and gets full backups.
    Restoring a redacted file keeps the secret stored on the hub. */
-/* Find the next psk= value at or after `from`. On success *span is the start
-   of "psk", [*vstart, *vend) is the raw value (without quotes), and *span_end
-   is one past the value (past the closing quote when quoted). */
-static int find_psk_value(const char *from, const char **span, const char **vstart,
-                          const char **vend, const char **span_end) {
+/* Find the next Wi-Fi secret value at or after `from`: a psk= (WPA2 and
+   transition) or sae_password= (WPA3-only) assignment. On success *span is
+   the start of the key, *prefix_end is where its value starts (the opening
+   quote when quoted), [*vstart, *vend) is the raw value without quotes, and
+   *span_end is one past the value (past the closing quote when quoted). */
+static int find_psk_value(const char *from, const char **span, const char **prefix_end,
+                          const char **vstart, const char **vend, const char **span_end) {
+    static const char *const keys[] = { "psk=", "sae_password=" };
     const char *p = from;
-    while ((p = strstr(p, "psk=")) != NULL) {
-        const char *q;
-        if (p != from && p[-1] != '\n' && p[-1] != '\r' && p[-1] != '\t' && p[-1] != ' ') {
-            p += 4;
-            continue;
-        }
-        q = p + 4;
-        while (*q == ' ' || *q == '\t') q++;
-        *span = p;
-        if (*q == '"') {
-            const char *v = q + 1;
-            *vstart = v;
-            while (*v && *v != '"') {
-                if (*v == '\\' && v[1]) v++;
-                v++;
+    for (;;) {
+        const char *best = NULL;
+        size_t best_len = 0, ki;
+        for (ki = 0; ki < sizeof(keys) / sizeof(keys[0]); ki++) {
+            const char *cand = strstr(p, keys[ki]);
+            while (cand && cand != from && cand[-1] != '\n' && cand[-1] != '\r' &&
+                   cand[-1] != '\t' && cand[-1] != ' ') {
+                cand = strstr(cand + strlen(keys[ki]), keys[ki]);
             }
-            *vend = v;
-            *span_end = *v == '"' ? v + 1 : v;
-        } else {
-            const char *v = q;
-            *vstart = v;
-            while (*v && *v != '\n' && *v != '\r' && *v != ' ' && *v != '\t') v++;
-            *vend = v;
-            *span_end = v;
+            if (cand && (!best || cand < best)) {
+                best = cand;
+                best_len = strlen(keys[ki]);
+            }
         }
-        return 1;
+        if (!best) return 0;
+        {
+            const char *q = best + best_len;
+            while (*q == ' ' || *q == '\t') q++;
+            *span = best;
+            *prefix_end = q;
+            if (*q == '"') {
+                const char *v = q + 1;
+                *vstart = v;
+                while (*v && *v != '"') {
+                    if (*v == '\\' && v[1]) v++;
+                    v++;
+                }
+                *vend = v;
+                *span_end = *v == '"' ? v + 1 : v;
+            } else {
+                const char *v = q;
+                *vstart = v;
+                while (*v && *v != '\n' && *v != '\r' && *v != ' ' && *v != '\t') v++;
+                *vend = v;
+                *span_end = v;
+            }
+            return 1;
+        }
     }
-    return 0;
 }
 
 char *redact_wpa_psk(const char *raw) {
     struct sbuf out = {NULL, 0, 0};
-    const char *p = raw, *span, *vs, *ve, *se;
-    while (find_psk_value(p, &span, &vs, &ve, &se)) {
+    const char *p = raw, *span, *pe, *vs, *ve, *se;
+    while (find_psk_value(p, &span, &pe, &vs, &ve, &se)) {
         if (sbuf_append(&out, p, (size_t)(span - p)) != 0) goto oom;
         if (ve == vs) {
             if (sbuf_append(&out, span, (size_t)(se - span)) != 0) goto oom;
         } else {
-            if (sbuf_append(&out, "psk=\"" REDACTED_SECRET "\"",
-                            strlen("psk=\"" REDACTED_SECRET "\"")) != 0) goto oom;
+            /* Keep the key as written (psk= or sae_password=); both are
+             * secrets and neither may leak while sign-in is off. */
+            if (sbuf_append(&out, span, (size_t)(pe - span)) != 0 ||
+                sbuf_append(&out, "\"" REDACTED_SECRET "\"",
+                            strlen("\"" REDACTED_SECRET "\"")) != 0) goto oom;
         }
         p = se;
     }
@@ -551,16 +610,19 @@ static int sbuf_append_wpa_escaped(struct sbuf *sb, const char *s) {
 /* If `payload` is a redacted Wi-Fi export and the hub still has a PSK,
    return a copy with the hub's PSK spliced back in; NULL otherwise. */
 char *wifi_payload_with_restored_psk(const char *payload) {
-    const char *span, *vs, *ve, *se;
+    const char *span, *pe, *vs, *ve, *se;
     struct wifi_config cur;
     struct sbuf out = {NULL, 0, 0};
-    if (!find_psk_value(payload, &span, &vs, &ve, &se)) return NULL;
+    if (!find_psk_value(payload, &span, &pe, &vs, &ve, &se)) return NULL;
     if ((size_t)(ve - vs) != strlen(REDACTED_SECRET) ||
         strncmp(vs, REDACTED_SECRET, (size_t)(ve - vs)) != 0) return NULL;
     load_wifi(&cur);
     if (!cur.psk[0] || cur.open) return NULL;
+    /* Splice under the payload's own key (psk= or sae_password=): the
+     * credential load_wifi read back is mode-agnostic. */
     if (sbuf_append(&out, payload, (size_t)(span - payload)) != 0 ||
-        sbuf_append(&out, "psk=\"", 5) != 0 ||
+        sbuf_append(&out, span, (size_t)(pe - span)) != 0 ||
+        sbuf_append(&out, "\"", 1) != 0 ||
         sbuf_append_wpa_escaped(&out, cur.psk) != 0 ||
         sbuf_append(&out, "\"", 1) != 0 ||
         sbuf_append(&out, se, strlen(se)) != 0) {
@@ -696,13 +758,25 @@ void handle_mqtt(int fd, const struct request *req) {
 
 void handle_wifi(int fd, const struct request *req) {
     struct wifi_config old, cfg;
-    char tmp[256], apply[32];
+    char tmp[256], apply[32], sec[32], msg[640];
     load_wifi(&old);
     cfg = old;
     form_value(req->body, "ssid", cfg.ssid, sizeof(cfg.ssid));
     form_value(req->body, "password", tmp, sizeof(tmp));
     cfg.hidden = form_checked(req->body, "hidden");
     cfg.open = form_checked(req->body, "open");
+    /* Absent security field = a legacy caller (or a form from before this
+     * setting existed): keep the loaded config's mode, which is WPA2 for
+     * every pre-existing stock config. Present-but-unknown is an error. */
+    form_value(req->body, "security", sec, sizeof(sec));
+    if (sec[0]) {
+        int s = wifi_security_from_name(sec);
+        if (s < 0) {
+            render_page(fd, "Wi-Fi security must be WPA2, transition or WPA3-only.");
+            return;
+        }
+        cfg.security = s;
+    }
     if (tmp[0] || !form_checked(req->body, "keep_password")) {
         strncpy(cfg.psk, tmp, sizeof(cfg.psk) - 1);
         cfg.psk[sizeof(cfg.psk) - 1] = 0;
@@ -715,12 +789,25 @@ void handle_wifi(int fd, const struct request *req) {
         render_page(fd, "Wi-Fi SSID must be 1-32 bytes with no control characters.");
         return;
     }
+    if (!cfg.open && cfg.security != WIFI_SEC_WPA2 && !wifi_sae_supported()) {
+        render_page(fd, "WPA3 needs the newer hub kernel. On this hub, choose WPA2 instead.");
+        return;
+    }
     if (!cfg.open && !cfg.psk[0]) {
         render_page(fd, "Wi-Fi password is required unless Open network is checked.");
         return;
     }
-    if (!cfg.open && !valid_wifi_password(cfg.psk)) {
+    if (!cfg.open && cfg.security == WIFI_SEC_WPA2 && !valid_wifi_password(cfg.psk)) {
         render_page(fd, "Wi-Fi password must be 8-63 printable ASCII characters or a 64-digit hex PSK.");
+        return;
+    }
+    if (!cfg.open && cfg.security != WIFI_SEC_WPA2 &&
+        !wifi_password_ok_for_security(cfg.psk, cfg.security)) {
+        if (wifi_is_hex64(cfg.psk)) {
+            render_page(fd, "Wi-Fi password must be 8-63 printable ASCII characters for WPA3: a raw 64-digit hex PSK works only with WPA2.");
+        } else {
+            render_page(fd, "Wi-Fi password must be 8-63 printable ASCII characters for WPA3.");
+        }
         return;
     }
     if (save_wifi(&cfg) != 0) {
@@ -728,12 +815,20 @@ void handle_wifi(int fd, const struct request *req) {
         return;
     }
     form_value(req->body, "apply", apply, sizeof(apply));
+    /* The rescue limitation: the built-in emergency-recovery Wi-Fi is
+     * WPA2-only, so a WPA3-only network cannot be rejoined from it; the
+     * button-started recovery hotspot is the way back. Say so at save time. */
+    const char *note = (!cfg.open && cfg.security == WIFI_SEC_WPA3)
+        ? " Note: with WPA3-only, the hub's built-in WPA2 emergency-recovery Wi-Fi cannot join this network; if it fails, use the button-started recovery hotspot."
+        : "";
     if (strcmp(apply, "reboot") == 0) {
-        render_page(fd, "Wi-Fi settings saved. Rebooting now.");
+        snprintf(msg, sizeof(msg), "Wi-Fi settings saved. Rebooting now.%s", note);
+        render_page(fd, msg);
         sync();
         system("/sbin/reboot >/dev/null 2>&1 &");
     } else {
-        render_page(fd, "Wi-Fi settings saved. Reboot when ready to use them.");
+        snprintf(msg, sizeof(msg), "Wi-Fi settings saved. Reboot when ready to use them.%s", note);
+        render_page(fd, msg);
     }
 }
 
@@ -977,10 +1072,15 @@ void render_version_json(int fd) {
         if (i) fputc(',', f);
         json_write_string(f, features[i]);
     }
+    {
+        int sae = wifi_sae_supported();
+        if (sae) fputs(",\"wifi-wpa3\"", f);
+        fprintf(f, "],\"wifiSaeSupported\":%s", sae ? "true" : "false");
+    }
     /* The protocols a catalog import can add by itself, so an app's preview
      * counts exactly what this hub accepts (apps assume older hubs only have
      * Toshiba 32 Bit and MemorexO1 32 Bit, without bundled protocols). */
-    fputs("],\"catalogProtocols\":{\"bundled\":true,\"builtin\":[", f);
+    fputs(",\"catalogProtocols\":{\"bundled\":true,\"builtin\":[", f);
     for (i = 0; i < (size_t)BUILTIN_PROTOCOL_COUNT; i++) {
         if (i) fputc(',', f);
         json_write_string(f, BUILTIN_PROTOCOLS[i].name);

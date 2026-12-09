@@ -61,21 +61,31 @@ export function parseMqttConfig(jsonText) {
 }
 
 /** Raw wpa_supplicant.conf text. Handles the escaped quoted SSID the
-    C config writer emits. The psk value is never returned. */
+    C config writer emits. The psk / sae_password values are never returned.
+    `keyMgmt` keeps the whole AKM list ("WPA-PSK SAE" in transition mode),
+    and `security` derives the writer's mode from it exactly as the hub
+    does: SAE+PSK = transition, SAE alone = WPA3-only, anything else
+    (including every pre-WPA3 stock config) = WPA2. */
 export function parseWpaSupplicant(text) {
   const src = String(text);
   const ssidMatch = src.match(/^\s*ssid\s*=\s*"((?:[^"\\]|\\.)*)"/m);
   const ssid = ssidMatch ? ssidMatch[1].replace(/\\(.)/g, "$1") : "";
   const scanMatch = src.match(/^\s*scan_ssid\s*=\s*(\d+)/m);
   const hidden = scanMatch ? scanMatch[1] === "1" : false;
-  const keyMatch = src.match(/^\s*key_mgmt\s*=\s*(\S+)/im);
-  const keyMgmt = keyMatch ? keyMatch[1].toUpperCase() : "";
+  const keyMatch = src.match(/^\s*key_mgmt\s*=\s*([^\r\n]*)/im);
+  const keyMgmt = keyMatch ? keyMatch[1].trim().toUpperCase() : "";
+  const akms = keyMgmt.split(/\s+/).filter(Boolean);
+  const open = akms.length === 1 && akms[0] === "NONE";
+  const hasSae = akms.includes("SAE");
+  const hasPsk = akms.some((a) => a.includes("PSK"));
+  const security = open ? "open" : hasSae ? (hasPsk ? "transition" : "wpa3") : "wpa2";
   return {
     ssid,
     hidden,
-    open: keyMgmt === "NONE",
+    open,
     keyMgmt,
-    passwordSet: /^\s*psk\s*=/m.test(src),
+    security,
+    passwordSet: /^\s*(?:psk|sae_password)\s*=/m.test(src),
   };
 }
 

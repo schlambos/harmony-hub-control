@@ -265,7 +265,13 @@ struct mqtt_config {
 struct wifi_config {
     int hidden;
     int open;
+    /* WIFI_SEC_* (wifi_mode.h): WPA2 for every legacy config/caller,
+     * TRANSITION/WPA3 only when the SAE supplicant is feature-detected. */
+    int security;
     char ssid[256];
+    /* The network credential: stored as psk= for WPA2/transition and as
+     * sae_password= for WPA3-only (load_wifi maps both back into this field,
+     * so keep-password and redacted-restore work unchanged in every mode). */
     char psk[256];
 };
 

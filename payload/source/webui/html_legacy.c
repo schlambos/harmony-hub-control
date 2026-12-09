@@ -8,6 +8,7 @@
 #include "routes_bt.h"
 #include "routes_ir.h"
 #include "sysconfig.h"
+#include "wifi_mode.h"
 
 static void page_head(FILE *f, const char *title) {
     int cloud_blocked = load_cloud_blocker();
@@ -471,8 +472,27 @@ static void mqtt_form(FILE *f, const struct mqtt_config *cfg) {
 }
 
 static void wifi_form(FILE *f, const struct wifi_config *cfg) {
+    /* Default for a newly entered network on an SAE-capable hub is the
+     * WPA2/WPA3 transition mode; an existing config keeps its own mode.
+     * Without feature detection the WPA3 options are disabled outright. */
+    int sae = wifi_sae_supported();
+    int selected = cfg->open ? WIFI_SEC_WPA2 :
+        (cfg->ssid[0] ? cfg->security : (sae ? WIFI_SEC_TRANSITION : WIFI_SEC_WPA2));
+    const char *dis = sae ? "" : " disabled";
     fprintf(f, "<div class='panel'><h3>Network connection</h3><div class='help'>Save stores the new network. Save and reboot applies it now, so make a backup first if you are changing the network you are currently using.</div><form method='post' action='/wifi#wifi'>");
     fprintf(f, "<label>Wi-Fi network name (SSID)</label><input name='ssid' autocomplete='off' required value='"); html(f, cfg->ssid); fprintf(f, "'><div class='help'>The hub will join this network after reboot.</div>");
+    fprintf(f, "<label>Security</label><select name='security'>");
+    fprintf(f, "<option value='wpa2'%s>WPA2</option>", selected == WIFI_SEC_WPA2 ? " selected" : "");
+    fprintf(f, "<option value='transition'%s%s>WPA2/WPA3 transition (recommended)</option>",
+            selected == WIFI_SEC_TRANSITION ? " selected" : "", dis);
+    fprintf(f, "<option value='wpa3'%s%s>WPA3-only</option>",
+            selected == WIFI_SEC_WPA3 ? " selected" : "", dis);
+    fprintf(f, "</select>");
+    if (!sae) {
+        fprintf(f, "<div class='help'>WPA3 needs the newer hub kernel; this hub uses WPA2.</div>");
+    } else {
+        fprintf(f, "<div class='help'>Transition works with WPA2 and WPA3 routers and prefers WPA3 where available. With WPA3-only, the hub's built-in WPA2 emergency-recovery Wi-Fi cannot join this network; if it fails, use the button-started recovery hotspot.</div>");
+    }
     fprintf(f, "<label>Password</label><input name='password' type='password' autocomplete='current-password' placeholder='Leave blank to keep current'>");
     fprintf(f, "<label><input type='checkbox' name='keep_password' value='1' checked> Keep current password when blank</label>");
     fprintf(f, "<label><input type='checkbox' name='hidden' value='1' %s> Hidden network</label>", cfg->hidden ? "checked" : "");
