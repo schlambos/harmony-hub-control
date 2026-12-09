@@ -38,3 +38,5 @@ Collected here for the next release notes.
   Sequences tab, as in the Android app: add, remove and reorder steps, set waits, and hold a command
   (Hold for, 0.5 to 5 s, IR and Bluetooth devices). An edit reaches the copy of the sequence each
   remote's keys run.
+- Android: editing or deleting a sequence now reaches the copy each remote's keys run. Before, a Smart
+  Control or Companion key that ran the sequence kept its old steps until the activity was saved again.
