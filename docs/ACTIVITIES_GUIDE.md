@@ -295,14 +295,17 @@ whenever any activity device has digit commands (`0`–`9`), even if a
 streaming player without digits handles the main navigation keys. Because
 the physical remote's `123` number-pad firmware sends single-tap `fire`
 events only (never `press`/`hold`), holding a key on the `123` pad cannot
-trigger a long-press. To hold a digit or trigger an LG Quick Access
-shortcut (`1`–`9`) in Web, Desktop (Windows, Linux, macOS) or Android, add
-an ordinary on-screen button instead:
-- **Home Assistant (`ha-melodious`) or IR with a direct app/input command:**
-  choose the digit (`1`–`9`) as the press command, select **Separate Hold**,
-  and pick the target command (such as `App Netflix` or `Input HDMI 2`) as
-  the hold command. A short tap sends the digit; holding ≥ 600 ms launches
-  the app or input.
+trigger a long-press. The number pad can't do a long press. Add an on-screen button with the digit instead.
+- **Ordinary on-screen button (Touch, Ultimate, Elite, 950):**
+  choose **Add a button**, pick the digit (`1`–`9`) as the press command,
+  select **Separate Hold**, and pick a device command (such as
+  `App Netflix` or `Input HDMI 2`), **Start an activity**, or **Run a
+  sequence** as the hold action. A short tap sends the digit; holding
+  ≥ 600 ms runs the hold action.
+- **Hard number keys (Smart Control, Companion):** open the remote's
+  **Hard keys** editor, pick a number key (`Number0`–`Number9`), and set
+  **Custom Hold** to a device command, **Start an activity**, or **Run a
+  sequence**.
 - **IR-controlled TV detecting a held digit directly:** choose the TV's
   digit command (`1`–`9`) with **Standard** press behavior so holding the
   on-screen button transmits a continuous IR hold to the TV.
