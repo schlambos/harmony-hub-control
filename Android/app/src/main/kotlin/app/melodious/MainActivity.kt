@@ -93,6 +93,7 @@ private sealed interface Page {
     data object Hub : Page
     data object Bluetooth : Page
     data object Advanced : Page
+    data object Restore : Page
 }
 
 class MainActivity : ComponentActivity() {
@@ -263,6 +264,7 @@ private fun MelodiousApp(
         Page.Hub -> { HubSettingsScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
         Page.Bluetooth -> { BluetoothScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
         Page.Advanced -> { AdvancedScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
+        Page.Restore -> { app.melodious.ui.settings.RestoreScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
         null -> Unit
     }
 
@@ -304,6 +306,7 @@ private fun MelodiousApp(
                     onOpenHub = { page = Page.Hub },
                     onOpenBluetooth = { page = Page.Bluetooth },
                     onOpenAdvanced = { page = Page.Advanced },
+                    onOpenRestore = { page = Page.Restore },
                     onAddQuickTile = {
                         onAddQuickTile {
                             snackbarFallback(viewModel)

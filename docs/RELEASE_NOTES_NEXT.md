@@ -30,3 +30,7 @@ Collected here for the next release notes.
   that erasing unpairs the remote. The Linux steps for USB access, Electron's sandbox and building from a
   git clone are in `desktop/README.md` (#302).
 - The Setup Wizard ran end to end on Ubuntu with three hubs (#302). The Linux desktop app still runs from source.
+- Android: Settings has a Back up and restore screen. It saves the hub's full backup to a file, and
+  restores one: it says whether the backup is from this hub or another one and what will be skipped,
+  offers "Also bring the Logitech account files" (off by default) for another hub's backup, and then
+  shows what the hub restored and skipped and whether to restart it.

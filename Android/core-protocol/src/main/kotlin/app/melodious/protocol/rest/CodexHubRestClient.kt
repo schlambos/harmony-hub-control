@@ -10,6 +10,8 @@ import app.melodious.protocol.model.HaStateEnvelope
 import app.melodious.protocol.model.HubConfigSnapshot
 import app.melodious.protocol.model.HubEndpoint
 import app.melodious.protocol.model.IrCaptureAnalysis
+import app.melodious.protocol.model.HubRestoreSupport
+import app.melodious.protocol.model.OwnerBundleRestore
 import app.melodious.protocol.model.OwnerBundleRestoreResult
 import app.melodious.protocol.model.SavedBtDevice
 import app.melodious.protocol.model.SavedBtScript
@@ -768,6 +770,21 @@ class CodexHubRestClient(
             skipped = (reply["skipped"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty(),
             rebootRecommended = reply["rebootRecommended"]?.jsonPrimitive?.booleanOrNull ?: false,
         )
+    }
+
+    /**
+     * `GET /api/version` → whether this hub takes a raw restore, and its own id. A hub that
+     * can't say (older, or unreachable here) offers neither.
+     */
+    suspend fun getHubRestoreSupport(endpoint: HubEndpoint): HubRestoreSupport = withContext(Dispatchers.IO) {
+        val version = try {
+            getJson(endpoint, "/api/version")
+        } catch (e: HubApiException) {
+            null
+        } catch (e: IOException) {
+            null
+        }
+        OwnerBundleRestore.support(version)
     }
 
     /** `GET /export/protocols` → protocol names the hub has. Throws on an unreadable reply. */
