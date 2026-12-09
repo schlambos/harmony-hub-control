@@ -110,6 +110,47 @@ class HbusTransportTests(unittest.TestCase):
         with patch.object(lan, "log_put"), patch.object(lan.time, "sleep"), patch.object(lan, "tde_readback", return_value=(False, lan.XmppResponse("", "594", "production", ""))), patch.object(lan, "collect_hub_ids", side_effect=AssertionError), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
             lan.open_tde_gate(adapter, "unused", 5222, 8088, "domain", "")
 
+    def test_empty_tde_marker_is_filled_without_log_write(self):
+        # Hal's /tde/enable write creates /etc/tdeenable empty: jsonfiletransfer
+        # then answers 598, which means the gate verifier already passed. The
+        # tool fills the marker content instead of demanding a log-write.
+        adapter = lan.JsonRootTransport(Mock())
+        empty = lan.XmppResponse("", "598", "Empty file", "")
+        filled = lan.XmppResponse("", "200", "OK", '{"1":""}')
+        with patch.object(lan, "tde_readback", side_effect=[(False, empty), (True, filled)]) as readback, patch.object(lan, "json_put") as put, patch.object(lan, "log_put", side_effect=AssertionError), patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            lan.open_tde_gate(adapter, "unused", 5222, 8088, "domain", "")
+        put.assert_called_once_with(adapter, "../../etc", "tdeenable", "1", "write empty /etc/tdeenable marker content")
+        self.assertEqual(readback.call_count, 2)
+
+    def test_fw_download_203_marker_write_waits_and_retries(self):
+        adapter = lan.JsonRootTransport(Mock())
+        closed = lan.XmppResponse("", "594", "production", "")
+        opened = lan.XmppResponse("", "200", "OK", "1")
+        err203 = SystemExit("write /etc/tdeenable failed: code=203 error=Firmware download in progress")
+        with patch.object(lan, "tde_readback", side_effect=[(False, closed), (True, opened)]), patch.object(lan, "log_put", side_effect=[err203, None]) as put, patch.object(lan.time, "sleep") as sleep, patch.object(lan, "FW_DOWNLOAD_WAIT_SECONDS", 7), contextlib.redirect_stdout(io.StringIO()):
+            lan.open_tde_gate(adapter, "unused", 5222, 8088, "domain", "")
+        self.assertEqual(put.call_count, 2)
+        sleep.assert_any_call(7)
+
+    def test_fw_download_203_persistent_reports_status_guidance(self):
+        adapter = lan.JsonRootTransport(Mock())
+        closed = lan.XmppResponse("", "594", "production", "")
+        err203 = SystemExit("write /etc/tdeenable failed: code=203 error=Firmware download in progress")
+        with patch.object(lan, "tde_readback", return_value=(False, closed)), patch.object(lan, "log_put", side_effect=err203), patch.object(lan.time, "sleep"), patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 2), patch.object(lan, "FW_DOWNLOAD_WAIT_SECONDS", 1), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            lan.open_tde_gate(adapter, "unused", 5222, 8088, "domain", "")
+        msg = str(ctx.exception)
+        self.assertIn("203", msg)
+        self.assertIn("setup.firmware?status", msg)
+        self.assertIn("tempOta", msg)
+        self.assertIn("no factory reset is needed for 203", msg)
+
+    def test_empty_marker_still_empty_reports_gate_open(self):
+        adapter = lan.JsonRootTransport(Mock())
+        empty = lan.XmppResponse("", "598", "Empty file", "")
+        with patch.object(lan, "tde_readback", return_value=(False, empty)), patch.object(lan, "json_put", side_effect=SystemExit("write empty /etc/tdeenable marker content failed: code=500 error=x")), patch.object(lan, "log_put"), patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            lan.open_tde_gate(adapter, "unused", 5222, 8088, "domain", "")
+        self.assertIn("gate is open but /etc/tdeenable is still empty", str(ctx.exception))
+
     def test_unified_cli_forwards_transport_and_dry_run_stays_offline(self):
         for name in ("post", "usb"):
             with patch.object(lan, "main") as run, contextlib.redirect_stdout(io.StringIO()):

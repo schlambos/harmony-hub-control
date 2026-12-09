@@ -183,7 +183,11 @@ the Touch) and with `Dvr` spelled `DVR`.
   hard number keys) allow Separate Hold / Custom Hold to pick a device
   command, **Start an activity** (`ButtonActivityAction`, `EventType: 2`),
   or **Run a sequence** (`ButtonSequenceAction`, `EventType: 2`), and won't
-  save Custom Hold until a hold target is chosen.
+  save Custom Hold until a hold target is chosen. A hard key's press can
+  itself be **Run a sequence** (`ButtonSequenceAction`, `EventType: 1`) on
+  every remote with hard keys — Smart Control, Companion, 950/Touch/Elite —
+  in the web Hard keys editor, the activity wizard, and the Android
+  wizard; the sequence is copied into that remote's own map.
 - Gestures (`SwipeUp/Down/Left/Right`, `Tap` plus Hold/Double-tap) resolve
   locally on the Touch against `16417Device<id>` (P18). The editor runs the
   lookup simulator live, warns on raw toggles (no hub one-shot on gestures)
@@ -273,10 +277,12 @@ activity's Touch screen. The running activity's card and the Remote
 tab's header have the same shortcut, so a running activity's on-screen
 buttons are one tap away. The editor's tabs are on-screen buttons, hard keys and gestures; the device
 picker groups Home Assistant devices, and each binding has a press mode. The
-web and desktop editor does not create or edit sequences (it leaves existing
-sequences untouched); creating and editing sequences (**New sequence**) is in
-the native Android app (`melodious-*.apk`, not a phone browser), while hard
-keys and gestures are edited in the web and desktop app. The experimental iOS
+web and desktop editor does not create or edit sequences (it assigns
+existing ones as a press or a hold); creating and editing sequences
+(**New sequence**) is in the native Android app (`melodious-*.apk`, not a
+phone browser) for any remote — on a hub with no screen remote the
+sequences are stored in the activity's hard-key map — while gestures are
+edited in the web and desktop app. The experimental iOS
 baseline app is control-only. Its model is
 `tools/webui-sim/public/js/views/touch-model.js`; it reads the activity's
 `16417Activity<id>` map and writes the whole `MapList` back through

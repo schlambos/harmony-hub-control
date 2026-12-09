@@ -245,7 +245,10 @@ The gate that does open pre-provisioning is hal's own `/tde/enable`:
   is silently discarded (this cost us a session).
 - Correct write → read-back `"1"`, `/etc/tdeenable` created,
   `connect.jsonfiletransfer` goes 594 → 200. Root file staging is now
-  possible.
+  possible. No reboot is needed (the write takes effect immediately), and a
+  `/sys/reboot` write by itself does not reboot the hub on 4.15.600 (see
+  Step 2); the final `0x7E` done packet is firmware-flash framing and is not
+  part of this control-file write, which is proven without it.
 - **The marker file can be empty.** On one later hub the gate opened
   (read-back `"1"`, file API 200) but `/etc/tdeenable` read back as 598
   "Empty file". `lan-root`'s TDE pre-check reads that file and wants a
@@ -351,6 +354,7 @@ maps with the first activity.)*
 |---|---|
 | Hub fast-blinking, absent from USB for many minutes after reset | Erase finished but boot hung, or slow erase. Power-cycle via the USB cable (15 s); expect enumeration in ~10–30 s. If USB still doesn't appear after ~3 minutes, unplug for 15 s and replug a second time. Button-held plug-in is the fallback. |
 | `/tde/enable` write accepted, read-back still `"0"`, APIs still 594 | Length byte was `0x00` ("remove marker"). Re-send with length `0x01`. |
+| `harmony.log?put` marker write → `203` "Firmware download in progress" (same over WebSocket) | Stock software-update status is 2/4/5: it boots at 4 and settles to 0/1/3 when the boot package check runs (`packagemgr`); a staged `/cache/tempOta*.zip` keeps it at 4 until the pending update is installed. Wait a few minutes after boot with Wi-Fi up, or install the pending update in the Harmony app (`setup.firmware?status` shows `fwStatus.status`), then retry. No factory reset needed. The `203` gate is in the engine, so changing transport cannot avoid it. |
 | `jsonfiletransfer?put` → 598 "Failed to decode json" | That API only accepts valid JSON content. Lua source cannot be staged through it; provision/seed with JSON (Steps 5–6) and let the mode-3 log writer stage code. |
 | WebSocket 401 with the correct hub ID after provisioning | `remoteId` was written as a JSON string. Rewrite preferences with a numeric `remoteId`, reboot. |
 | USB HID enumerated but LTCP stops answering after a reboot | Gadget wedge. USB device-control reboot (`0xFF`, arg `0x00`) re-initializes it; `usb-preflight` confirms. If writes "return no bytes" (typically after an `hbus error frame FF 08 FF 01 01`), the reboot can't get through: power-cycle, wait ~5 min, preflight first. |
@@ -368,11 +372,11 @@ maps with the first activity.)*
 1. **POST-transport full root run is unproven** (smoke-tested only; still
    requires explicit opt-in via `--allow-unproven-post` in `wizard_bridge.py`).
 2. **Standalone `run_harmony_hub_tool.py` CLI parity:** `usb-provision-local`,
-   `usb-seed-automation`, `usb-tde-enable` (with `598` empty-marker fallback),
-   and `usb-factory-reset`'s `0xFF/0x00` device-control reboot + replug
-   guidance are implemented in `tools/hub-root/wizard_bridge.py` (used by the
-   Desktop Setup Wizard), not yet wired as standalone actions in
-   `run_harmony_hub_tool.py`.
+   `usb-seed-automation`, and `usb-factory-reset`'s `0xFF/0x00` device-control
+   reboot + replug guidance are implemented in
+   `tools/hub-root/wizard_bridge.py` (used by the Desktop Setup Wizard), not
+   yet wired as standalone actions in `run_harmony_hub_tool.py`.
+   `usb-tde-enable` (with the `598` empty-marker fallback) is wired in both.
 3. **Android blank-hub root map parity:** the web/desktop activity wizard
    creates `<EquadID>Root` automatically on a blank hub, while Android's
    `ActivityGraphBuilder.kt` does not yet.

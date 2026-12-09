@@ -44,10 +44,10 @@ Prefer separate On/Off and direct input commands wherever possible.
 | Task | Desktop on Windows / Linux / macOS and Web UI | Native Android app |
 | --- | --- | --- |
 | Create an activity | **Name → Devices → Inputs → Buttons → Review** | **Name → Devices → Inputs → Start & end → Buttons**, then **Save activity** |
-| Assign ordinary buttons | 36-key wizard, with **Press** and **Hold** picker | Wizard command picker for the ordinary press |
-| Add custom holds, edit per-remote differences | Web/Desktop wizard or **Settings → Remotes** button editor | Open the hub's Web UI in your phone's browser |
-| On-screen buttons | **On-screen buttons** editor (keeps existing sequences as they are) | **On-screen buttons & sequences** |
-| Create or edit sequences | Not available in Web, Desktop or a phone browser (assign existing sequences on Home control buttons, or use the native Android app) | **On-screen buttons & sequences** → **New sequence** |
+| Assign ordinary buttons | 36-key wizard, with **Press** and **Hold** picker | Wizard button picker (Press and Hold, command or sequence) |
+| Add custom holds, edit per-remote differences | Web/Desktop Hard keys editor or **Settings → Remotes** button editor | Open the hub's Web UI in your phone's browser for per-remote differences |
+| On-screen buttons | **On-screen buttons** editor (keeps existing sequences as they are) | **Buttons & sequences** |
+| Create or edit sequences | Not available in Web, Desktop or a phone browser (assign existing sequences as a hard key's press or hold, or on Home control buttons, or use the native Android app) | **Buttons & sequences** → **New sequence**, for any remote |
 | Remote screen gestures and Home control buttons | Web/Desktop editors | Use the phone's browser |
 | Reorder power and add start/end steps | Guided in the wizard's **Inputs** step; raw JSON in the **Advanced editor** | Guided **Start & end** step |
 | Time restrictions and remote pairing | Web/Desktop | Use the phone's browser |
@@ -275,17 +275,21 @@ Choose **One-shot** for toggles, **Standard** for repeatable steps, or
 **Sequences (several commands with waits between them):**
 - **Native Android app (`melodious-*.apk`):** the only client that creates
   and edits activity sequences. Open **Activities → your activity's ⋮ →
-  On-screen buttons & sequences**, scroll to **Sequences**, use **New
-  sequence** to add commands and waits, then use **Add button** → **Run a
-  sequence** and **Save**. It edits on-screen buttons and sequences, not
-  the Web/Desktop editor's Hard keys or Gestures tabs.
+  Buttons & sequences**, scroll to **Sequences**, use **New sequence** to
+  add commands and waits, then use **Add button** → **Run a sequence** and
+  **Save**. Sequences work on every remote, screen or not: on a hub with
+  no screen remote they are stored in the activity's hard-key map. The
+  activity wizard's button picker also offers **Run a sequence** as a
+  hard key's press or hold. Gestures are edited in the Web/Desktop editor.
 - **Web UI (including Chrome or another browser on Android) and Desktop app
   (macOS, Windows, Linux):** the **On-screen buttons** editor (**Remote & HA
   controls**) offers **Add a button** for single-command buttons only and
-  has no **New sequence** option. Existing sequences stay untouched on the
-  hub (and can still be assigned under **Settings → Remotes → Home control
-  buttons**). For a multi-step action without the native Android app, you
-  can also push a Home Assistant script as a device command.
+  has no **New sequence** option. Existing sequences stay on the hub and
+  can be assigned as a hard key's press or hold in the **Hard keys** tab
+  (or the activity wizard's button picker), and under **Settings →
+  Remotes → Home control buttons**. For a multi-step action without the
+  native Android app, you can also push a Home Assistant script as a
+  device command.
 - **iOS app (experimental baseline):** control only; no on-screen button or
   sequence editor.
 
@@ -305,7 +309,9 @@ trigger a long-press. The number pad can't do a long press. Add an on-screen but
 - **Hard number keys (Smart Control, Companion):** open the remote's
   **Hard keys** editor, pick a number key (`Number0`–`Number9`), and set
   **Custom Hold** to a device command, **Start an activity**, or **Run a
-  sequence**.
+  sequence**. The press itself can also be **Run a sequence**, on any
+  hard key, in the Hard keys editor or the activity wizard's button
+  picker.
 - **IR-controlled TV detecting a held digit directly:** choose the TV's
   digit command (`1`–`9`) with **Standard** press behavior so holding the
   on-screen button transmits a continuous IR hold to the TV.

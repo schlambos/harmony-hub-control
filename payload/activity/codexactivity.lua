@@ -5178,6 +5178,27 @@ function remoteMapRepair.isCommandAction(action)
     type(action.CommandName) == "string" and action.CommandName ~= ""
 end
 
+function remoteMapRepair.isSequenceAction(action)
+  return type(action) == "table" and action ~= json.null and
+    type(action.__type) == "string" and
+    string.find(action.__type, "ButtonSequenceAction", 1, true) ~= nil and
+    action.SequenceId ~= nil and action.SequenceId ~= json.null
+end
+
+-- The sequence `action` runs, in `map`'s own Sequences, or nil. The engine
+-- resolves a ButtonSequenceAction in the button's own map only (#369).
+function remoteMapRepair.sequenceFor(map, action)
+  if not remoteMapRepair.isSequenceAction(action) or type(map) ~= "table" or type(map.Sequences) ~= "table" then
+    return nil
+  end
+  for _, sequence in ipairs(map.Sequences) do
+    if type(sequence) == "table" and tostring(sequence.SequenceId) == tostring(action.SequenceId) then
+      return sequence
+    end
+  end
+  return nil
+end
+
 function remoteMapRepair.keyOn(targetRemote, sourceRemote, buttonKey)
   if type(buttonKey) ~= "string" or buttonKey == "" then
     return ""
@@ -5276,11 +5297,28 @@ function remoteMapRepair.actionDeviceValid(action, deviceIds)
   return devId ~= nil and deviceIds[devId] == true
 end
 
+-- Mirrors command buttons, and sequence buttons (#369) with the sequences
+-- they run. Returns buttons, sequences, err.
 function remoteMapRepair.mirrorHardButtons(sourceMap, targetRemote, sourceRemote, alloc, budget, deviceIds)
   local buttons = {}
+  local sequences = {}
+  local seenSequences = {}
   local seen = {}
   local sourceButtons = type(sourceMap) == "table" and
     type(sourceMap.Buttons) == "table" and sourceMap.Buttons or {}
+  local function keepAction(action)
+    if remoteMapRepair.isCommandAction(action) then
+      return remoteMapRepair.actionDeviceValid(action, deviceIds)
+    end
+    return remoteMapRepair.sequenceFor(sourceMap, action) ~= nil
+  end
+  local function carrySequence(action)
+    local sequence = remoteMapRepair.sequenceFor(sourceMap, action)
+    if sequence and not seenSequences[tostring(sequence.SequenceId)] then
+      seenSequences[tostring(sequence.SequenceId)] = true
+      sequences[#sequences + 1] = copyValue(sequence, budget)
+    end
+  end
   for _, button in ipairs(sourceButtons) do
     budget.n = budget.n + 1
     if budget.n >= 64 then
@@ -5288,23 +5326,23 @@ function remoteMapRepair.mirrorHardButtons(sourceMap, targetRemote, sourceRemote
       keepAlive()
     end
     if type(button) == "table" and button.__type == "HardRemoteButton" and
-        remoteMapRepair.isCommandAction(button.ButtonAction) and
-        remoteMapRepair.actionDeviceValid(button.ButtonAction, deviceIds) then
+        keepAction(button.ButtonAction) then
       local key = remoteMapRepair.keyOn(targetRemote, sourceRemote, button.ButtonKey)
       if key ~= "" and not seen[key] then
         seen[key] = true
         local id = alloc.buttonId()
         if not id then
-          return nil, "no free button IDs are left"
+          return nil, nil, "no free button IDs are left"
         end
         local fgType = (
           targetRemote ~= remoteMapRepair.TOUCH_EQUAD and
           string.match(key, "^Number%d$") ~= nil
         ) and 2 or 0
-        local keepLong = remoteMapRepair.isCommandAction(button.ButtonLongPressAction) and
-          remoteMapRepair.actionDeviceValid(button.ButtonLongPressAction, deviceIds)
-        local keepDouble = remoteMapRepair.isCommandAction(button.ButtonDoublePressAction) and
-          remoteMapRepair.actionDeviceValid(button.ButtonDoublePressAction, deviceIds)
+        local keepLong = keepAction(button.ButtonLongPressAction)
+        local keepDouble = keepAction(button.ButtonDoublePressAction)
+        carrySequence(button.ButtonAction)
+        if keepLong then carrySequence(button.ButtonLongPressAction) end
+        if keepDouble then carrySequence(button.ButtonDoublePressAction) end
         buttons[#buttons + 1] = {
           ButtonId = id,
           __type = "HardRemoteButton",
@@ -5320,7 +5358,7 @@ function remoteMapRepair.mirrorHardButtons(sourceMap, targetRemote, sourceRemote
       end
     end
   end
-  return buttons
+  return buttons, sequences
 end
 
 function remoteMapRepair.borrowedKeys(mapsById, targetRemote, activityId, alloc, budget, deviceIds)
@@ -5329,19 +5367,19 @@ function remoteMapRepair.borrowedKeys(mapsById, targetRemote, activityId, alloc,
     if other ~= targetRemote then
       local source = mapsById[other .. "Activity" .. activityId]
       if source then
-        local buttons, err = remoteMapRepair.mirrorHardButtons(
+        local buttons, sequences, err = remoteMapRepair.mirrorHardButtons(
           source, targetRemote, other, alloc, budget, deviceIds
         )
         if not buttons then
-          return nil, err
+          return nil, nil, err
         end
         if #buttons > 0 then
-          return buttons
+          return buttons, sequences
         end
       end
     end
   end
-  return {}
+  return {}, {}
 end
 
 function remoteMapRepair.normalizeRemotes(rawRemotes)
@@ -5496,8 +5534,8 @@ function remoteMapRepair.buildRepairedMapList(
     else
       local mapId = alloc.mapId()
       if not mapId then return nil, nil, nil, nil, "no free map IDs are left" end
-      local buttons
-      buttons, err = remoteMapRepair.borrowedKeys(
+      local buttons, borrowedSequences
+      buttons, borrowedSequences, err = remoteMapRepair.borrowedKeys(
         mapsById, item.remote, item.activityId, alloc, budget, deviceIds
       )
       if buttons then
@@ -5512,7 +5550,7 @@ function remoteMapRepair.buildRepairedMapList(
           ["RemoteId-"] = surf["RemoteId-"],
           ButtonMapIdentifier = item.identifier,
           DateModified = modified,
-          Sequences = {},
+          Sequences = borrowedSequences or {},
           ["SurfaceId-"] = surf["SurfaceId-"]
         }
       end

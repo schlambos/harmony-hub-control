@@ -185,9 +185,17 @@ data class ResolvedButtonAction(
     val doublePressDeviceName: String? = null,
     val doublePressCommand: String? = null,
     val doublePressFunctionId: Int = 0,
+    /** #369: the press runs this sequence instead of sending one command. */
+    val pressSequenceId: Int? = null,
+    val pressSequenceName: String? = null,
+    /** #369: the hold runs this sequence instead of sending one command. */
+    val holdSequenceId: Int? = null,
+    val holdSequenceName: String? = null,
 ) {
-    val hasHold: Boolean get() = !holdCommand.isNullOrBlank() && !holdDeviceId.isNullOrBlank()
-    val summaryText: String get() = "$pressDeviceName · $pressCommand"
+    val hasHold: Boolean
+        get() = (!holdCommand.isNullOrBlank() && !holdDeviceId.isNullOrBlank()) || holdSequenceId != null
+    val summaryText: String
+        get() = if (pressSequenceId != null) "Runs “${pressSequenceName ?: "sequence"}”" else "$pressDeviceName · $pressCommand"
 }
 
 /**
@@ -234,6 +242,12 @@ data class WizardButtonMapping(
     val doublePressDeviceId: String? = null,
     val doublePressCommandName: String? = null,
     val doublePressFunctionId: Int = 0,
+    /** #369: press runs this sequence (deviceId/commandName then blank). */
+    val pressSequenceId: Int? = null,
+    val pressSequenceName: String? = null,
+    /** #369: hold runs this sequence instead of a hold command. */
+    val holdSequenceId: Int? = null,
+    val holdSequenceName: String? = null,
     val source: ButtonMappingSource = ButtonMappingSource.DEFAULT,
     val extra: Boolean = false,
 )
