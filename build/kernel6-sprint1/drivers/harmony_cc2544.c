@@ -75,6 +75,7 @@ struct cc2544 {
 	struct spi_device *spi;
 	const struct cc2544_variant *var;
 	struct gpio_desc *ready;
+	struct miscdevice fw_misc;	/* /dev/rffw, Sprint 2 (A3) */
 	struct mutex xfer_lock;		/* one transfer at a time */
 	spinlock_t q_lock;
 	wait_queue_head_t rx_wait;
@@ -303,6 +304,362 @@ static const struct file_operations cc2544_fops = {
 	.llseek		= noop_llseek,
 };
 
+/* ---- /dev/rffw: CC2544 firmware over the TI 2-wire debug port (Sprint 2, A3) ----
+ * Ported from the stock cc2544.ko behaviour (re/reports/rf-cc2544.md SS1.3, decompile
+ * re/ghidra/c/cc2544_ko.c). Debug clock = GPIO14 (dc), data = GPIO6 (ready/DD),
+ * reset = GPIO15. The 8051 stubs below are transcribed from the stock module; the
+ * byte marked by the page address is FADDRH (page byte-address >> 8). Programming
+ * runs only after GET_CHIP_ID reports a CC2544 (high byte 0x44); anything else is
+ * refused, and every release ends with a chip reset and the lines back as inputs. */
+#define RFFW_SIZE	0x8000
+#define RFFW_FLASH_END	0x7000
+
+struct rffw_ctx {
+	struct cc2544 *c;
+	u8 *shadow;
+};
+
+static const u8 rffw_erase_stub[] = {	/* 29 bytes, [6] = FADDRH */
+	0x74, 0x00, 0x90, 0x62, 0x71, 0xf0, 0x74, 0x00, 0x90, 0x62, 0x72, 0xf0,
+	0x90, 0x62, 0x70, 0xe0, 0xd2, 0xe0, 0xf0, 0x00, 0x90, 0x62, 0x70, 0xe0,
+	0xa2, 0xe7, 0x40, 0xf8, 0xa5
+};
+static const u8 rffw_write_stub[] = {	/* 116 bytes, [6] = FADDRH */
+	0x74, 0x00, 0x90, 0x62, 0x71, 0xf0, 0x74, 0x00, 0x90, 0x62, 0x72, 0xf0,
+	0x90, 0x62, 0x70, 0xe0, 0xd2, 0xe1, 0xf0, 0x78, 0x00, 0x79, 0x00, 0xc3,
+	0xe8, 0x94, 0x00, 0xe9, 0x94, 0x04, 0xa2, 0xd2, 0x65, 0xd0, 0x33, 0x50,
+	0x4e, 0x74, 0x00, 0x28, 0xf5, 0x82, 0x74, 0x00, 0x39, 0xf5, 0x83, 0xe0,
+	0x90, 0x62, 0x73, 0xf0, 0x74, 0x01, 0x28, 0xf5, 0x82, 0x74, 0x00, 0x39,
+	0xf5, 0x83, 0xe0, 0x90, 0x62, 0x73, 0xf0, 0x74, 0x02, 0x28, 0xf5, 0x82,
+	0x74, 0x00, 0x39, 0xf5, 0x83, 0xe0, 0x90, 0x62, 0x73, 0xf0, 0x74, 0x03,
+	0x28, 0xf5, 0x82, 0x74, 0x00, 0x39, 0xf5, 0x83, 0xe0, 0x90, 0x62, 0x73,
+	0xf0, 0x90, 0x62, 0x70, 0xe0, 0xa2, 0xe6, 0x40, 0xf8, 0xe8, 0x24, 0x04,
+	0xf8, 0xe9, 0x34, 0x00, 0xf9, 0x80, 0xa4, 0xa5
+};
+
+static void rffw_dc(struct cc2544 *c, int v) { gpiod_set_value(c->dc, v); }
+static void rffw_dd_out(struct cc2544 *c, int v) { gpiod_set_value(c->ready, v); }
+
+static void rffw_reset_chip(struct cc2544 *c)
+{
+	gpiod_set_value(c->reset, 1);	/* active-low line: physical low */
+	mdelay(20);
+	gpiod_set_value(c->reset, 0);
+}
+
+static void rffw_debug_init(struct cc2544 *c)
+{
+	gpiod_set_value(c->reset, 0);
+	mdelay(20);
+	gpiod_set_value(c->reset, 1);
+	mdelay(10);
+	rffw_dc(c, 1); udelay(1) /* stock: 20 ns half-clock; 1 us is within the CC debug spec */; rffw_dc(c, 0); udelay(1) /* stock: 20 ns half-clock; 1 us is within the CC debug spec */;
+	rffw_dc(c, 1); udelay(1) /* stock: 20 ns half-clock; 1 us is within the CC debug spec */; rffw_dc(c, 0); udelay(1) /* stock: 20 ns half-clock; 1 us is within the CC debug spec */;
+	mdelay(10);
+	gpiod_set_value(c->reset, 0);
+}
+
+static void rffw_debug_out(struct cc2544 *c, u8 byte)
+{
+	int i;
+
+	udelay(2);
+	gpiod_direction_output(c->ready, 0);
+	for (i = 7; i >= 0; i--) {
+		rffw_dc(c, 1); udelay(1) /* stock: 20 ns half-clock; 1 us is within the CC debug spec */;
+		rffw_dd_out(c, (byte >> i) & 1);
+		rffw_dc(c, 0); udelay(1) /* stock: 20 ns half-clock; 1 us is within the CC debug spec */;
+	}
+}
+
+static u8 rffw_debug_in(struct cc2544 *c)
+{
+	u8 v = 0;
+	int i;
+
+	for (i = 0; i < 8; i++) {
+		rffw_dc(c, 1); udelay(1) /* stock: 20 ns half-clock; 1 us is within the CC debug spec */;
+		v = (v << 1) | (gpiod_get_value(c->ready) ? 1 : 0);
+		rffw_dc(c, 0); udelay(1) /* stock: 20 ns half-clock; 1 us is within the CC debug spec */;
+	}
+	return v;
+}
+
+static void rffw_wait_response(struct cc2544 *c)
+{
+	gpiod_direction_input(c->ready);
+	udelay(2);
+	if (gpiod_get_value(c->ready)) {
+		rffw_debug_in(c);
+		udelay(2);
+	}
+}
+
+static u8 rffw_debug_instr1(struct cc2544 *c, u8 instr)
+{
+	rffw_debug_out(c, 0x55);
+	rffw_debug_out(c, instr);
+	rffw_wait_response(c);
+	return rffw_debug_in(c);
+}
+
+static void rffw_debug_instr3(struct cc2544 *c, u8 a, u8 b, u8 cc)
+{
+	rffw_debug_out(c, 0x57);
+	rffw_debug_out(c, a);
+	rffw_debug_out(c, b);
+	rffw_debug_out(c, cc);
+	rffw_wait_response(c);
+	rffw_debug_in(c);
+}
+
+static u8 rffw_read_status(struct cc2544 *c)
+{
+	rffw_debug_out(c, 0x34);
+	rffw_wait_response(c);
+	return rffw_debug_in(c);
+}
+
+static void rffw_resume(struct cc2544 *c)
+{
+	rffw_debug_out(c, 0x4c);
+	rffw_wait_response(c);
+	rffw_debug_in(c);
+}
+
+static int rffw_wait_halt(struct cc2544 *c)
+{
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		if (rffw_read_status(c) & 0x20)
+			return 0;
+		udelay(100);
+	}
+	return -ETIMEDOUT;
+}
+
+static void rffw_write_xdata(struct cc2544 *c, u16 addr, const u8 *data, unsigned int len)
+{
+	unsigned int i;
+
+	rffw_debug_instr3(c, 0x90, addr >> 8, addr & 0xff);
+	for (i = 0; i < len; i++) {
+		rffw_debug_out(c, 0x56);
+		rffw_debug_out(c, 0x74);
+		rffw_debug_out(c, data[i]);
+		rffw_wait_response(c);
+		rffw_debug_in(c);
+		rffw_debug_instr1(c, 0xf0);
+		rffw_debug_instr1(c, 0xa3);
+	}
+}
+
+static void rffw_read_flash_page(struct cc2544 *c, u16 addr, u8 *out)
+{
+	int i;
+
+	rffw_debug_instr3(c, 0x75, 0xc7, 0);
+	rffw_debug_instr3(c, 0x90, addr >> 8, addr & 0xff);
+	for (i = 0; i < 0x400; i++) {
+		rffw_debug_instr1(c, 0xe4);
+		out[i] = rffw_debug_instr1(c, 0x93);
+		rffw_debug_instr1(c, 0xa3);
+	}
+}
+
+static int rffw_erase_page(struct cc2544 *c, u16 addr)
+{
+	u8 stub[sizeof(rffw_erase_stub)];
+	int ret;
+
+	memcpy(stub, rffw_erase_stub, sizeof(stub));
+	stub[7] = addr >> 8;
+	rffw_write_xdata(c, 0, stub, sizeof(stub));
+	rffw_debug_out(c, 0x57); rffw_debug_out(c, 0x02);
+	rffw_debug_out(c, 0x80); rffw_debug_out(c, 0x00);
+	rffw_wait_response(c); rffw_debug_in(c);
+	rffw_debug_instr3(c, 0x75, 0xc7, 8);
+	rffw_resume(c);
+	ret = rffw_wait_halt(c);
+	rffw_debug_instr3(c, 0x75, 0xc7, 0);
+	return ret;
+}
+
+static int rffw_program_page(struct cc2544 *c, u16 addr, const u8 *page, u8 *verify)
+{
+	u8 stub[sizeof(rffw_write_stub)];
+	int ret, i;
+	bool erased = true;
+
+	for (i = 0; i < 0x400; i++)
+		if (page[i] != 0xff)
+			erased = false;
+	if (erased)
+		return 0;
+	memcpy(stub, rffw_write_stub, sizeof(stub));
+	stub[7] = addr >> 8;
+	rffw_write_xdata(c, 0, page, 0x400);
+	rffw_write_xdata(c, 0x400, stub, sizeof(stub));
+	rffw_debug_out(c, 0x57); rffw_debug_out(c, 0x02);
+	rffw_debug_out(c, 0x84); rffw_debug_out(c, 0x00);
+	rffw_wait_response(c); rffw_debug_in(c);
+	rffw_debug_instr3(c, 0x75, 0xc7, 8);
+	rffw_resume(c);
+	ret = rffw_wait_halt(c);
+	rffw_debug_instr3(c, 0x75, 0xc7, 0);
+	if (ret)
+		return ret;
+	rffw_read_flash_page(c, addr, verify);
+	if (memcmp(verify, page, 0x400)) {
+		dev_err(&c->spi->dev, "rffw: verification error, page %04x\n", addr);
+		return -EIO;
+	}
+	return 0;
+}
+
+/* Caller holds xfer_lock and has the IRQ disabled. Lines are restored on exit. */
+static int rffw_program(struct cc2544 *c, struct rffw_ctx *ctx, bool write_only)
+{
+	u8 *verify;
+	u16 addr;
+	int ret = 0;
+
+	gpiod_direction_output(c->dc, 0);
+	gpiod_direction_output(c->ready, 0);
+	rffw_debug_init(c);
+	/* GET_CHIP_ID (0x68): refuse anything that is not a CC2544 (0x44xx). */
+	rffw_debug_out(c, 0x68);
+	rffw_wait_response(c);
+	{
+		u8 hi = rffw_debug_in(c);
+
+		if (hi != 0x44) {
+			dev_err(&c->spi->dev, "rffw: chip id %02x not cc2544; refusing\n", hi);
+			ret = -EINVAL;
+			goto out;
+		}
+	}
+	if (!write_only)
+		goto out;
+	if (!memcmp(ctx->shadow, "erase", 5)) {
+		rffw_debug_out(c, 0x14);	/* CHIP_ERASE */
+		rffw_wait_response(c);
+		rffw_debug_in(c);
+		dev_info(&c->spi->dev, "rffw: chip erase done\n");
+		goto out;
+	}
+	verify = kmalloc(0x400, GFP_KERNEL);
+	if (!verify) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for (addr = 0; addr < RFFW_FLASH_END && !ret; addr += 0x400)
+		ret = rffw_erase_page(c, addr);
+	for (addr = 0x400; addr < RFFW_FLASH_END && !ret; addr += 0x400) {
+		ret = rffw_program_page(c, addr, ctx->shadow + addr, verify);
+		schedule();
+	}
+	if (!ret)
+		ret = rffw_program_page(c, 0, ctx->shadow, verify);
+	kfree(verify);
+	if (!ret)
+		dev_info(&c->spi->dev, "rffw: flash programmed\n");
+out:
+	rffw_reset_chip(c);
+	gpiod_direction_input(c->dc);
+	gpiod_direction_input(c->ready);
+	return ret;
+}
+
+static int cc2544_fw_open(struct inode *inode, struct file *f)
+{
+	struct cc2544 *c = container_of(f->private_data, struct cc2544, fw_misc);
+	struct rffw_ctx *ctx;
+	u16 addr;
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	ctx->c = c;
+	ctx->shadow = kmalloc(RFFW_SIZE, GFP_KERNEL);
+	if (!ctx->shadow) {
+		kfree(ctx);
+		return -ENOMEM;
+	}
+	memset(ctx->shadow, 0xff, RFFW_SIZE);
+	f->private_data = ctx;
+	if ((f->f_flags & O_ACCMODE) == O_RDONLY) {
+		/* Stock behaviour: cat /dev/rffw dumps flash 0x0000-0x6fff. */
+		mutex_lock(&c->xfer_lock);
+		disable_irq(c->spi->irq);
+		gpiod_direction_output(c->dc, 0);
+		gpiod_direction_output(c->ready, 0);
+		rffw_debug_init(c);
+		for (addr = 0; addr < RFFW_FLASH_END; addr += 0x400) {
+			rffw_read_flash_page(c, addr, ctx->shadow + addr);
+			schedule();
+		}
+		rffw_reset_chip(c);
+		gpiod_direction_input(c->dc);
+		gpiod_direction_input(c->ready);
+		enable_irq(c->spi->irq);
+		mutex_unlock(&c->xfer_lock);
+	}
+	return 0;
+}
+
+static ssize_t cc2544_fw_read(struct file *f, char __user *ubuf, size_t len, loff_t *off)
+{
+	struct rffw_ctx *ctx = f->private_data;
+
+	if (*off >= RFFW_SIZE)
+		return 0;
+	len = min(len, (size_t)(RFFW_SIZE - *off));
+	if (copy_to_user(ubuf, ctx->shadow + *off, len))
+		return -EFAULT;
+	*off += len;
+	return len;
+}
+
+static ssize_t cc2544_fw_write(struct file *f, const char __user *ubuf, size_t len, loff_t *off)
+{
+	struct rffw_ctx *ctx = f->private_data;
+
+	if (*off >= RFFW_SIZE)
+		return -ENOSPC;
+	len = min(len, (size_t)(RFFW_SIZE - *off));
+	if (copy_from_user(ctx->shadow + *off, ubuf, len))
+		return -EFAULT;
+	*off += len;
+	return len;
+}
+
+static int cc2544_fw_release(struct inode *inode, struct file *f)
+{
+	struct rffw_ctx *ctx = f->private_data;
+	struct cc2544 *c = ctx->c;
+	bool write_only = (f->f_flags & O_ACCMODE) == O_WRONLY;
+
+	mutex_lock(&c->xfer_lock);
+	disable_irq(c->spi->irq);
+	rffw_program(c, ctx, write_only);
+	enable_irq(c->spi->irq);
+	mutex_unlock(&c->xfer_lock);
+	kfree(ctx->shadow);
+	kfree(ctx);
+	return 0;
+}
+
+static const struct file_operations cc2544_fw_fops = {
+	.owner		= THIS_MODULE,
+	.open		= cc2544_fw_open,
+	.read		= cc2544_fw_read,
+	.write		= cc2544_fw_write,
+	.release	= cc2544_fw_release,
+	.llseek		= noop_llseek,
+};
+
 static int cc2544_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
@@ -349,8 +706,17 @@ static int cc2544_probe(struct spi_device *spi)
 	ret = misc_register(&c->misc);
 	if (ret)
 		goto err_irq;
+	c->fw_misc.minor = MISC_DYNAMIC_MINOR;
+	c->fw_misc.name = "rffw";
+	c->fw_misc.fops = &cc2544_fw_fops;
+	c->fw_misc.mode = 0600;
+	ret = misc_register(&c->fw_misc);
+	if (ret) {
+		misc_deregister(&c->misc);
+		goto err_irq;
+	}
 	spi_set_drvdata(spi, c);
-	dev_info(dev, "/dev/rfspi ready (irq %d)\n", spi->irq);
+	dev_info(dev, "/dev/rfspi and /dev/rffw ready (irq %d)\n", spi->irq);
 	return 0;
 
 err_irq:
@@ -362,6 +728,7 @@ static void cc2544_remove(struct spi_device *spi)
 {
 	struct cc2544 *c = spi_get_drvdata(spi);
 
+	misc_deregister(&c->fw_misc);
 	misc_deregister(&c->misc);
 	free_irq(spi->irq, c);
 }

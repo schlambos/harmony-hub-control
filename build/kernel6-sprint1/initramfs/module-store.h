@@ -115,6 +115,13 @@ static int load_checked_set(void)
 		*end = 0;
 		length = end - name;
 		if (length > 3 && !strcmp(end - 3, ".ko")) {
+			/* Sprint 2 (A2): the serial gadget is recovery-only. It stays in
+			 * the verified set, but a normal boot loads gadgetfs instead so
+			 * stock usbhid owns the port as 046d:c129. */
+			if (!strcmp(name, "g_serial.ko") || !strcmp(name, "u_serial.ko") ||
+			    !strcmp(name, "usb_f_acm.ko") || !strcmp(name, "usb_f_obex.ko") ||
+			    !strcmp(name, "usb_f_serial.ko"))
+				continue;
 			load_one_module(CACHE_SET, name);
 			modules++;
 		}
@@ -165,6 +172,31 @@ static void load_embedded_recovery(void)
 	snprintf(message, sizeof(message), "embedded recovery: %d of %d modules loaded from " RECOVERY_SET,
 		 loaded, listed);
 	log_message(message);
-	if (copy_resource(RECOVERY_SET "/wpa_supplicant", RAM_SUPPLICANT, 0755) < 0)
-		log_message("failed to copy the embedded WPA2 supplicant");
+	/* The image carries no supplicant (Sprint 2): borrow the userspace binary from
+	 * any staged set on mtd5. It has no vermagic; the nl80211 ABI it speaks to the
+	 * embedded rescue modules is stable across these builds. */
+	if (mount("/dev/mtdblock5", CACHE_ROOT, "jffs2",
+		  MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL) == 0) {
+		DIR *sets = opendir(CACHE_ROOT "/kernel6/sets");
+		struct dirent entry, *result;
+
+		while (sets && !readdir_r(sets, &entry, &result) && result) {
+			char path[sizeof(CACHE_ROOT) + 96];
+
+			if (entry.d_name[0] == '.')
+				continue;
+			snprintf(path, sizeof(path), CACHE_ROOT "/kernel6/sets/%s/wpa_supplicant",
+				 entry.d_name);
+			if (copy_resource(path, RAM_SUPPLICANT, 0755) == 0) {
+				log_message("recovery: WPA2 supplicant borrowed from a staged set on mtd5");
+				break;
+			}
+		}
+		if (sets)
+			closedir(sets);
+		if (umount2(CACHE_ROOT, 0) < 0)
+			log_message("recovery: could not unmount the module store");
+	}
+	if (access(RAM_SUPPLICANT, X_OK) < 0)
+		log_message("recovery: no WPA2 supplicant available (mtd5 has no staged set)");
 }

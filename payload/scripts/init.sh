@@ -138,3 +138,16 @@ fi
 ) &
 
 echo "$(date) codex init done" >> "$LOG"
+if [ -x /data/codex/usb_port_service.sh ]; then
+  # Sprint 2 (6.18 only; the service exits at once on stock): host role and the
+  # dongle drivers, only for features switched on in their conf files.
+  # setsid: a plain & job dies with this shell's session before its 15 s gadget
+  # window ends (seen on Hub 2); the daemon-style services survive, one-shots don't.
+  /data/codex/bin/busybox-extra setsid /data/codex/usb_port_service.sh ensure-host >> "$LOG" 2>&1 < /dev/null &
+  if grep -q '^ENABLED=1$' /data/codex/usb_wifi_dongle.conf 2>/dev/null; then
+    /data/codex/bin/busybox-extra setsid /data/codex/usb_port_service.sh wifi >> "$LOG" 2>&1 < /dev/null &
+  fi
+  if grep -q '^ENABLED=1$' /data/codex/usb_ble_dongle.conf 2>/dev/null; then
+    /data/codex/bin/busybox-extra setsid /data/codex/usb_port_service.sh ble >> "$LOG" 2>&1 < /dev/null &
+  fi
+fi

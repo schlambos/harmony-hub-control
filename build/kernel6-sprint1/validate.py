@@ -23,7 +23,7 @@ import zlib
 
 SLOT = 0x1E0000
 ONE_SLOT = 0xF0000
-TAG = 'k6s1e'
+TAG = 'k6s2'
 UIMAGE_MAGIC = 0x27051956
 IH_OS_LINUX, IH_ARCH_MIPS, IH_TYPE_KERNEL, IH_COMP_LZMA = 5, 5, 2, 3
 WRITABLE = ('kernel', 'kernel2', 'data', 'cache')
@@ -243,7 +243,9 @@ def main():
           'device tree selects the built-in /init')
     check(5, cfg.get('CONFIG_INITRAMFS_SOURCE') == '"sprint1c-initramfs.list"' and
           b'sprint1c-init: ' in raw, 'initramfs /init is built into the uImage')
-    check(5, cfg.get('CONFIG_MIPS_CMDLINE_FROM_DTB') == 'y', 'command line from the DTB only (U-Boot console=none ignored)')
+    check(5, cfg.get('CONFIG_MIPS_CMDLINE_DTB_EXTEND') == 'y' and
+          not any(x.startswith('mem=') for x in args),
+          'Sprint 2 A1: DT command line extended with U-Boot\'s (its mem= sizes RAM; no hard-coded mem=)')
     for opt in ('CONFIG_SQUASHFS', 'CONFIG_SQUASHFS_LZMA', 'CONFIG_MTD_BLOCK', 'CONFIG_MTD_OF_PARTS',
                 'CONFIG_JFFS2_FS', 'CONFIG_JFFS2_ZLIB', 'CONFIG_JFFS2_RTIME', 'CONFIG_DEVTMPFS',
                 'CONFIG_TMPFS_XATTR', 'CONFIG_BLK_DEV_INITRD'):
@@ -281,7 +283,31 @@ def main():
     check(6, re.search(r'^RESULT overlay_files=OK$', boot_log, re.M),
           'QEMU: the initramfs starts a serial shell (ttyS1 there)')
     usb = [v for k, v in fdt.items() if b'chipidea,usb2' in v.get('compatible', b'')]
-    check(6, usb and usb[0].get('dr_mode', b'').rstrip(b'\0') == b'peripheral', 'USB controller dr_mode = peripheral')
+    check(6, usb and usb[0].get('dr_mode', b'').rstrip(b'\0') == b'otg',
+          'Sprint 2 B: USB controller dr_mode = otg (init forces gadget; the port service owns host)')
+
+    print('== 10. Sprint 2 (review fixes, USB host/Ethernet/storage, 5 GHz and BLE dongles)')
+    check(10, cfg.get('CONFIG_PSTORE') == 'y' and cfg.get('CONFIG_PSTORE_RAM') == 'y' and
+          cfg.get('CONFIG_PSTORE_CONSOLE') == 'y', 'A8.1: pstore/ramoops enabled (DTS reserves ramoops)')
+    check(10, 'jitterentropy_rng.ko' not in data, 'A8.5: jitterentropy_rng not in the module set')
+    check(10, cfg.get('CONFIG_USB_CHIPIDEA_HOST') == 'y', 'B: ChipIdea host role built')
+    check(10, cfg.get('CONFIG_USB_GADGETFS') == 'm' and 'gadgetfs.ko' in data,
+          'A2: gadgetfs in the core set (stock usbhid 046d:c129 on a normal boot)')
+    dongle_path = os.path.join(imgdir, f'{TAG}-dongle-modules.tar')
+    if os.path.exists(dongle_path):
+        with tarfile.open(dongle_path) as t:
+            dnames = [os.path.basename(m.name) for m in t if m.isfile()]
+            draw = {os.path.basename(m.name): t.extractfile(m).read() for m in t if m.isfile()}
+        for ko in ('r8152.ko', 'asix.ko', 'ax88179_178a.ko', 'cdc_ether.ko', 'cdc_ncm.ko',
+                   'usb-storage.ko', 'sd_mod.ko', 'vfat.ko', 'ext4.ko', 'mt76x0u.ko', 'btusb.ko'):
+            check(10, ko in dnames, f'C/D/E/F: {ko} in the dongle set')
+        check(10, len(draw.get('mt7610u.bin', b'')) > 70000,
+              'E: mediatek/mt7610u.bin firmware in the dongle set')
+        check(10, len(draw.get('rtl8761bu_fw.bin', b'')) > 30000, 'F: rtl_bt/rtl8761bu_fw.bin in the dongle set')
+        check(10, not any(k in data for k in ('mt76x0u.ko', 'btusb.ko', 'r8152.ko')),
+              'G: dongle drivers are not in the core set (the hub boots without them)')
+    else:
+        check(10, False, 'dongle module tar exists')
 
     print('== 7. Config diff against the pinned Harmony-NG kernel config')
     diff = open(os.path.join(imgdir, 'config-diff.txt')).read().strip().splitlines()
@@ -298,8 +324,8 @@ def main():
           and wifi[0].get('nvmem-cells') == art['phandle'],
           'AR933x WMAC enabled with calibration from ART')
     check(8, b'wpa_supplicant v2.11' in data.get('wpa_supplicant', b'') and
-           b'rescue/wpa_supplicant' in raw and b'rescue/ath9k.ko' in raw,
-           'normal WPA2 supplicant in the cache set; WPA2 and ath9k in the embedded recovery')
+           b'rescue/ath9k.ko' in raw and b'borrowed from a staged set' in raw,
+           'WPA2 supplicant in the cache set; ath9k in the embedded recovery, supplicant borrowed from mtd5')
     for opt in ('CONFIG_NET', 'CONFIG_INET', 'CONFIG_PACKET', 'CONFIG_ATH9K_AHB', 'CONFIG_CFG80211_WEXT'):
         check(8, cfg.get(opt) == 'y', f"{opt}=y")
     for opt, ko in (('CONFIG_CFG80211', 'cfg80211.ko'), ('CONFIG_MAC80211', 'mac80211.ko'),

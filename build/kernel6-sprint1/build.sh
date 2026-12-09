@@ -34,10 +34,17 @@ WPASHA256=912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a
 NLCOMMIT=40493a655d8caa2ccf5206dde1e733abe2920432
 NLSHA256=a3f0456006b72352f0ccc9a653eb2428a03bc3ff3c6987a858b0c060ac19b181
 GCC_VERSION=13.3.0
+# Sprint 2 dongle firmware: owner-approved blobs from linux-firmware at a pinned commit
+# (mediatek/mt7610u.bin under LICENCE.mediatek; rtl_bt/rtl8761bu_* under
+# LICENCE.rtlwifi_firmware.txt) and regulatory.db from wireless-regdb at a pinned commit.
+FWCOMMIT=eab06815cb7f4258852e0d7b3934da8e5c43637a
+FWBASE="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain"
+REGDBCOMMIT=412d41068c46d53467135affa1ac9a885af044c7
+REGDBBASE="https://git.kernel.org/pub/scm/linux/kernel/git/wens/wireless-regdb.git/plain"
 SLOT_SIZE=$((0x1E0000))  # mtd1 "kernel" + mtd2 "kernel2", stock /proc/mtd
 ONE_SLOT=$((0xF0000))    # mtd1 "kernel" alone
 LOADADDR=0x80060000      # bootm unpacks the kernel here on this U-Boot
-TAG=k6s1e
+TAG=k6s2
 IMAGE_NAME="Linux-$KVER-$TAG"
 DTS=ar9330_logitech_harmony-hub
 
@@ -195,8 +202,9 @@ build_initramfs() {
         # the fallback in the uImage so neither flash filesystem supplies its code.
         echo "dir /rescue 0700 0 0" >> "$list"
         echo "file /rescue/load.list rescue.list 0400 0 0" >> "$list"
-        cp "$WORK/recovery-wpa_supplicant" "$b/rescue-wpa_supplicant"
-        echo "file /rescue/wpa_supplicant rescue-wpa_supplicant 0500 0 0" >> "$list"
+        # Sprint 2 (G): no supplicant binary in the image (~512 KB). Recovery borrows
+        # the userspace supplicant from any staged set on mtd5 (no vermagic on a
+        # userspace binary); the embedded rescue modules are this build's own.
         mkdir -p "$b/rescue-modules"
         while IFS= read -r module; do
             cp "$set_dir/$module" "$b/rescue-modules/$module"
@@ -216,10 +224,49 @@ package_modules() {
     # and is what /init checks before loading any of its modules.
     (cd "$dir" && { xargs -r sha256sum < load.list; sha256sum load.list wpa_supplicant; } > SHA256SUMS)
     id="$(sha256sum "$dir/SHA256SUMS" | cut -d ' ' -f1)"
-    tar -C "$dir" --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --sort=name \
+    tar -C "$dir" --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --sort=name \
         --transform "s/^\./$id/" -cf "$OUT_DIR/$name-modules.tar" .
     echo "$id" > "$OUT_DIR/$name-module-id"
     echo "$name-modules.tar: $id ($(wc -l < "$dir/load.list") modules)"
+}
+
+fetch_firmware() {  # $1 dongle set dir: approved firmware, flat under fw/ (stays inside
+    # ustar name limits for the hub's BusyBox tar; the port service maps each file to
+    # its real /lib/firmware path)
+    local d="$1/fw"
+    mkdir -p "$d"
+    fetch "$FWBASE/mediatek/mt7610u.bin?h=$FWCOMMIT" "$DL/fw-mt7610u.bin" \
+        5a4268e9021bb587426ba624b425f1e660bfc82cd63b36ad3ce6fb9ce6751760
+    fetch "$FWBASE/rtl_bt/rtl8761bu_fw.bin?h=$FWCOMMIT" "$DL/fw-rtl8761bu_fw.bin" \
+        1d7a9597349ad89344fa16c1913d3e39e9a12e966e417ca16871bc79bbe59edb
+    fetch "$FWBASE/rtl_bt/rtl8761bu_config.bin?h=$FWCOMMIT" "$DL/fw-rtl8761bu_config.bin" \
+        6c28a3f07c6a30ed208c4b64862a23f02b7d93543ea980edd24df16bab45095f
+    fetch "$REGDBBASE/regulatory.db?h=$REGDBCOMMIT" "$DL/fw-regulatory.db" \
+        7e236caecd939c8ec98be4870bf30422f28ffef2565a38aaaa2d9ddabd0c2641
+    cp "$DL/fw-mt7610u.bin" "$d/mt7610u.bin"
+    cp "$DL/fw-rtl8761bu_fw.bin" "$d/rtl8761bu_fw.bin"
+    cp "$DL/fw-rtl8761bu_config.bin" "$d/rtl8761bu_config.bin"
+    cp "$DL/fw-regulatory.db" "$d/regulatory.db"
+    fetch "$FWBASE/rtw88/rtw8822b_fw.bin?h=$FWCOMMIT" "$DL/fw-rtw8822b_fw.bin" \
+        a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418
+    cp "$DL/fw-rtw8822b_fw.bin" "$d/rtw8822b_fw.bin"
+    fetch "$FWBASE/rtl_bt/rtl8822b_fw.bin?h=$FWCOMMIT" "$DL/fw-rtl8822b_fw.bin" \
+        eecef2c3b2ff03c3a41292a93a25eca6f4ec38eb4a7491a3651b530be89a04fc
+    fetch "$FWBASE/rtl_bt/rtl8822b_config.bin?h=$FWCOMMIT" "$DL/fw-rtl8822b_config.bin" \
+        ea082136d5285655372e3805cd50d961bd7d42085c6fc1058a115a7e844df9c1
+    cp "$DL/fw-rtl8822b_fw.bin" "$d/rtl8822b_fw.bin"
+    cp "$DL/fw-rtl8822b_config.bin" "$d/rtl8822b_config.bin"
+}
+
+package_dongle() {  # $1 dongle set dir: SHA256SUMS over every file, tar named by its hash
+    local dir="$1" id
+    (cd "$dir" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | tr '\n' '\0' |
+        xargs -0 sha256sum > SHA256SUMS)
+    id="$(sha256sum "$dir/SHA256SUMS" | cut -d ' ' -f1)"
+    tar -C "$dir" --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --sort=name \
+        --transform "s/^\./$id/" -cf "$OUT_DIR/$TAG-dongle-modules.tar" .
+    echo "$id" > "$OUT_DIR/$TAG-dongle-id"
+    echo "$TAG-dongle-modules.tar: $id"
 }
 
 build_hub() {
@@ -238,7 +285,7 @@ build_hub() {
         > "$b/trim.config"
     configure "$b" ath79_defconfig "$HERE/harmony_hub.harmony-ng-v4.config" "$b/no-modules.config" -- \
         "$HERE/sprint1b.config" "$HERE/sprint1b-size.config" "$HERE/sprint1c.config" \
-        "$HERE/sprint1e.config" "$b/trim.config" ${EXTRA_CONFIG:-}
+        "$HERE/sprint1e.config" "$HERE/sprint2.config" "$b/trim.config" ${EXTRA_CONFIG:-}
     local set_dir="$b/data-stage/kernel6/$KVER-harmony-$TAG"
     local mk=(make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS")
     # Kbuild needs vmlinux for modpost (TRIM_UNUSED_KSYMS). Link once without
@@ -257,6 +304,11 @@ build_hub() {
     cp "$set_dir/SHA256SUMS" "$b/expected-module-sha256"
     build_data "$b"
     (cd "$set_dir" && sha256sum --quiet -c "$b/expected-module-sha256")
+    local dongle_dir="$b/data-stage/kernel6-dongle/$KVER-harmony-$TAG"
+    if [ -d "$dongle_dir" ]; then
+        fetch_firmware "$dongle_dir"
+        package_dongle "$dongle_dir"
+    fi
     "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
         -Wl,--build-id=none -I "$SRC/tools/include/nolibc" "$HERE/tools/k6-stage.c" \
         -o "$OUT_DIR/k6-stage"
@@ -327,6 +379,11 @@ def visit(module, order, seen):
 # every built module is loaded (request_module cannot work: stock modprobe is 2.6.31's);
 # the named ones first, in that order
 wanted = wanted.split()
+# A8.5: jitterentropy_rng.ko is built (CRYPTO_DRBG selects it) but fails to load here
+# and nothing needs it; never ship it in a set.
+wanted = [w for w in wanted if w != 'jitterentropy_rng']
+byname.pop('jitterentropy_rng', None)
+hub_roots = list(wanted)
 wanted += sorted(set(byname) - set(wanted))
 for w in wanted:
     if w not in byname:
@@ -338,6 +395,55 @@ with open(os.path.join(out, 'load.list'), 'w') as f:
         shutil.copy(os.path.join(root, m), os.path.join(out, name))
         f.write(name + '\n')
 print('modules: ' + ' '.join(os.path.basename(m) for m in order))
+# Sprint 2: the dongle drivers (USB Ethernet, storage, MT76 Wi-Fi, btusb) form a second
+# set the hub boots without. /init never loads it; userland services load it after stock
+# init is up (btusb only after hci0 exists, so the dongle can never claim hal's adapter).
+dongle_roots = ('r8152', 'asix', 'ax88179_178a', 'cdc_ether', 'cdc_ncm', 'usb-storage',
+                'vfat', 'ext4', 'sd_mod', 'mt76x0u', 'mt76x2u', 'rtw88_8822bu', 'btusb')
+# a module shared with the boot drivers (mac80211 for ath9k, usbcore for ci_hdrc)
+# stays in the core set: core networking must never depend on the dongle set
+core_order, cseen = [], set()
+for w in list(hub_roots) + ['ath9k', 'hci_uart']:
+    if w in byname:
+        visit(byname[w], core_order, cseen)
+dongle_order, dseen = [], set()
+for w in dongle_roots:
+    if w in byname:
+        visit(byname[w], dongle_order, dseen)
+dongle = [m for m in dongle_order if m not in set(core_order)]
+# fixpoint: a core-set module whose dependency moved to the dongle set would fail
+# finit_module at boot (seen: ax88796b/fixed_phy/of_mdio/mdio_devres/r8153_ecm).
+# Move such modules too, unless they are boot roots.
+changed = True
+while changed:
+    changed = False
+    for m in list(order):
+        if m in dongle or os.path.basename(m)[:-3] in hub_roots:
+            continue
+        if any(d in dongle for d in deps[m]):
+            dongle.append(m)
+            changed = True
+if dongle:
+    ddir = os.path.normpath(os.path.join(out, '..', '..', 'kernel6-dongle', os.path.basename(out)))
+    os.makedirs(ddir)
+    with open(os.path.join(ddir, 'load.list'), 'w') as f:
+        for m in dongle:
+            name = os.path.basename(m)
+            shutil.copy(os.path.join(root, m), os.path.join(ddir, name))
+            f.write(name + '\n')
+    order = [m for m in order if m not in set(dongle)]
+    # rewrite the core load.list and remove the dongle files from the core set
+    with open(os.path.join(out, 'load.list'), 'w') as f:
+        for m in order:
+            f.write(os.path.basename(m) + '\n')
+    for m in dongle:
+        os.unlink(os.path.join(out, os.path.basename(m)))
+    with open(os.path.join(ddir, 'dongle.dep'), 'w') as f:
+        dset = set(dongle)
+        for m in dongle:
+            ds = [os.path.basename(d) for d in deps[m] if d in dset]
+            f.write(os.path.basename(m) + ': ' + ' '.join(ds) + '\n')
+    print('dongle modules: ' + ' '.join(os.path.basename(m) for m in dongle))
 recovery, seen = [], set()
 # ath9k's symbol dependencies do not include the crypto templates requested
 # by name at association time. Include AES/CCMP and management frame CMAC.
@@ -351,7 +457,7 @@ PY
 
 # load order roots, then every other module; dependencies first. g_serial looks its functions up
 # by name (usb_f_acm, usb_f_obex, usb_f_serial: no symbol dependency), so they go before it.
-HUB_MODULES="overlay phy-ath79-usb ci_hdrc_usb2 u_serial usb_f_acm usb_f_obex usb_f_serial g_serial harmony_pimento evdev harmony_cc2544 harmony_i2s"
+HUB_MODULES="overlay phy-ath79-usb ci_hdrc_usb2 gadgetfs harmony_pimento evdev harmony_cc2544 harmony_i2s"
 
 build_malta() {
     prepare_source

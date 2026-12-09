@@ -1330,7 +1330,14 @@ overview_usb_eth() {
 }
 
 case "$1" in
-  start) start_usb_eth "$2" ;;
+  start)
+    # Linux 6.18: no /dev/mem PHY trick and no syscall-table EHCI registration. The
+    # ChipIdea host role and the in-tree drivers are the port service's job; DHCP and
+    # the route preference run there, with Wi-Fi kept as the safety net.
+    case "$(uname -r 2>/dev/null)" in
+      6.*) exec /data/codex/usb_port_service.sh eth ;;
+    esac
+    start_usb_eth "$2" ;;
   stop) stop_usb_eth ;;
   stop-if-disabled) stop_usb_eth if-disabled ;;
   restart) restart_usb_eth ;;

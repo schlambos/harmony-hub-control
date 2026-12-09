@@ -33,6 +33,7 @@ stop_station() {
 
 start_nl80211_ap() {
   AP_IF=ath0
+  [ -e /sys/class/net/ath9 ] && AP_IF=ath9
   conf=/var/run/codex-recovery-ap.conf
   pid=/var/run/codex-wpa-ap.pid
   {

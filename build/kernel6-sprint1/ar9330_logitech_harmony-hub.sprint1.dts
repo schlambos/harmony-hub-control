@@ -28,12 +28,13 @@
 
 	chosen {
 		/*
-		 * The whole command line (CONFIG_MIPS_CMDLINE_FROM_DTB; U-Boot's ends with
-		 * console=none). The built-in /init assembles root and runs stock /sbin/init. Console
-		 * on the USB serial gadget (ttyGS0), not on the UART: the UART is the CSR8811 BCSP
-		 * link (the stock U-Boot passes console=none for that reason).
+		 * Sprint 2 (A1): no hard-coded mem=. CONFIG_MIPS_CMDLINE_DTB_EXTEND appends
+		 * U-Boot's command line (which ends in mem=32M or mem=64M and console=none) after
+		 * this one, so the hub sees the RAM it actually has. The built-in /init assembles
+		 * root and runs stock /sbin/init. Console on the USB serial gadget (ttyGS0),
+		 * not on the UART: the UART is the CSR8811 BCSP link.
 		 */
-		bootargs = "console=ttyGS0,115200 rdinit=/init mem=64M";
+		bootargs = "console=ttyGS0,115200 rdinit=/init";
 	};
 
 	memory@0 {
@@ -138,9 +139,10 @@
 	/* ci_hdrc_usb2 with device-mode streaming (patches/0002): without it, transfers to the
 	 * PC over 1024 bytes never start and the Hub hangs */
 	compatible = "qca,ar933x-usb", "chipidea,usb2";
-	/* Sprint1b: peripheral from probe (Harmony-NG: otg, then "gadget" written to the role
-	 * file by rc.sh), so the built-in serial gadget console needs no userland */
-	dr_mode = "peripheral";
+	/* Sprint 2 (B): OTG with both roles built. The ID pin is not wired (reads host), so
+	 * /init writes "gadget" to the role file as soon as ci_hdrc is loaded; only the USB
+	 * port service may write "host" afterwards, on a powered OTG adapter. */
+	dr_mode = "otg";
 	status = "okay";
 };
 
