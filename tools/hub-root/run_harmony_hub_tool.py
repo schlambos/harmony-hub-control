@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import pathlib
 import subprocess
 import sys
@@ -26,6 +27,7 @@ ACTION_CHOICES = (
     "usb-wifi-status",
     "usb-wifi-scan",
     "usb-provision-wifi",
+    "usb-tde-enable",
     "usb-factory-reset",
     "usb-flash-firmware",
 )
@@ -189,6 +191,8 @@ def ensure_usb_prompt_args(args: argparse.Namespace, action: str) -> None:
             args.firmware_file = prompt_value("Path to .hfw2 firmware file: ", "--firmware-file").strip().strip('"')
     elif action == "usb-factory-reset":
         return
+    elif action == "usb-tde-enable":
+        return
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -240,6 +244,55 @@ def main(argv: list[str] | None = None) -> None:
     elif action == "enable-xmpp":
         print("Running Harmony Hub XMPP enable flow...", flush=True)
         lan.main(lan_args(args, True))
+    elif action == "usb-tde-enable":
+        if args.dry_run:
+            print(
+                json.dumps(
+                    {
+                        "dryRun": True,
+                        "action": "usb-tde-enable",
+                        "steps": [
+                            "write '1' to /tde/enable over USB HID (secondary-packet length byte 0x01)",
+                            "read back /tde/enable and verify '1'",
+                            "verify ../../etc/tdeenable and fill an empty marker (598) with content '1'",
+                        ],
+                    },
+                    indent=2,
+                )
+            )
+            return
+        ensure_usb_prompt_args(args, action)
+        if not args.yes:
+            if not sys.stdin.isatty():
+                raise SystemExit("--yes is required for --action usb-tde-enable without an interactive terminal.")
+            print(
+                "This writes '1' to the hub's /tde/enable over USB and opens the TDE gate. "
+                "No reboot is sent: the write takes effect immediately and the marker is "
+                "verified by read-back before finishing.",
+                file=sys.stderr,
+                flush=True,
+            )
+            if input("Type YES to continue: ").strip() != "YES":
+                raise SystemExit("usb-tde-enable cancelled.")
+        print("Running Harmony Hub USB action: tde-enable", flush=True)
+        # The proven /tde/enable flow (length byte 0x01, read-back, 598 empty
+        # marker fallback) lives in wizard_bridge; reuse it instead of
+        # duplicating the USB write sequence here.
+        import wizard_bridge
+
+        wizard_argv = [
+            "--action",
+            "usb-tde-enable",
+            "--confirm-action",
+            "usb-tde-enable",
+            "--backend",
+            args.usb_backend,
+        ]
+        if args.usb_device_path:
+            wizard_argv += ["--device-path", args.usb_device_path]
+        rc = wizard_bridge.run_wizard_bridge(wizard_argv)
+        if rc:
+            raise SystemExit(rc)
     elif action.startswith("usb-"):
         ensure_usb_prompt_args(args, action)
         usb_action = action.removeprefix("usb-")

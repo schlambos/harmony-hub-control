@@ -213,6 +213,7 @@ only a power-cycle clears.
 | `usb-preflight` | Reads device information over USB to check the connection |
 | `usb-sysinfo` | Reads `/rf/deviceinfo` |
 | `usb-hub-id` | Reads the provisioned hub ID; add `--save-hub-id` to save it locally |
+| `usb-tde-enable` | Writes `1` to `/tde/enable` over USB (secondary-packet length byte `0x01`), verifies the read-back, and fills an empty `/etc/tdeenable` (598) with content `1`. No reboot is sent |
 | `usb-wifi-status` | Reads the current Wi-Fi state |
 | `usb-wifi-scan` | Lists nearby networks; add `--show-ssids` to show names |
 | `usb-provision-wifi` | Writes Wi-Fi settings |
@@ -315,6 +316,21 @@ result.
 - `Wrong hubId`: ignore stale saved IDs as shown above; do not guess an ID.
 - Production-mode errors: keep the full error output. A reboot alone is not
   evidence that the TDE gate opened.
+- `203 Firmware download in progress` on the marker write: the stock
+  software-update status (`setup.firmware?status`, `fwStatus.status`) is still
+  2, 4 or 5. It boots at 4 and settles to 0/1/3 when the boot package check
+  runs; a staged `/cache/tempOta*.zip` update keeps it at 4 until that update
+  is installed. The tool waits and retries for a bounded period. If it
+  persists, wait a few minutes after boot with Wi-Fi up, or install the
+  pending update in the Harmony app, then run it again. No factory reset is
+  needed for 203, and the WebSocket transport sees the same 203 because the
+  gate is in the hub's engine, not the transport.
+- `598 Empty file` when reading `/etc/tdeenable`: the TDE gate is open (the
+  file exists, which is all the stock gate checks) but hal created the marker
+  empty. The tool fills it with content `1` through
+  `connect.jsonfiletransfer?put` and reads it back. No reboot is needed; the
+  `/tde/enable` write takes effect immediately, and a `/sys/reboot` write by
+  itself does not reboot the hub on 4.15.600.
 - USB unavailable: check the data cable, boot time, competing apps, permissions,
   and the selected Python environment. `--usb-backend` can select `winhid`,
   `hidraw`, or `hidapi` explicitly.
