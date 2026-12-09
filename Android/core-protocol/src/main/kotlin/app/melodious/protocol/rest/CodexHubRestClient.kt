@@ -281,6 +281,17 @@ class CodexHubRestClient(
             postJson(endpoint, "/api/device-screen", app.melodious.protocol.model.DeviceTouchScreens.requestBody(deviceId, remove), writerClient)
         }
 
+    /** Patches the device's hard keys, or resets them to the hub's defaults. */
+    suspend fun saveDeviceKeys(
+        endpoint: HubEndpoint,
+        deviceId: String,
+        changes: Map<String, String?>,
+        reset: Boolean,
+    ): JsonObject = withContext(Dispatchers.IO) {
+        val body = app.melodious.protocol.model.DeviceTouchScreens.keyRequestBody(deviceId, changes, reset)
+        postJson(endpoint, "/api/device-screen", body, writerClient)
+    }
+
     /**
      * `POST /api/ir-send`: Dispatches a single IR or Bluetooth HID command through the hub.
      */

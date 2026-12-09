@@ -349,6 +349,75 @@ for _, case in ipairs({
   check("validateGraph accepts " .. case[1], ok == true, err)
 end
 
+-- validateGraph accepts ButtonActivityAction & ButtonSequenceAction longs on soft and hard digit keys (#248)
+do
+  local g = {
+    activityList = { Activities = {
+      { ["Id-"] = 1, Name = "Watch TV", Roles = {} },
+      { ["Id-"] = 2, Name = "TV + Amp", Roles = {} },
+    } },
+    mapList = { ButtonMaps = {
+      {
+        ["ButtonMapId-"] = 6100, ["ActivityId-"] = 1,
+        __type = "ActivityButtonMap", ButtonMapIdentifier = "16417Activity1",
+        ["SurfaceId-"] = 1, ["ButtonMapSurfaceId-"] = 1, ["RemoteId-"] = 1,
+        Sequences = { { SequenceId = 501, Name = "AmpSeq", Actions = {
+          { __type = "ButtonCommandAction", ["DeviceId-"] = 100, CommandName = "PowerOn", Order = 1, EventType = 0, Id = 0 },
+        } } },
+        Buttons = {
+          {
+            __type = "SoftRemoteButton", ButtonId = 7100, ButtonState = 1,
+            MenuItem = { IndexInMenu = 0, MenuName = "Activity.1" },
+            FunctionGroupType = 0, TextOnRemote = "1",
+            ButtonAction = { __type = "ButtonCommandAction", ["DeviceId-"] = 100, CommandName = "1", ["FunctionId-"] = 0, Order = 0, EventType = 0, Id = 0 },
+            ButtonLongPressAction = { __type = "ButtonActivityAction", ["ActivityId-"] = 2, Order = 0, EventType = 2, Id = 0 },
+            ButtonDoublePressAction = NULL,
+          },
+          {
+            __type = "SoftRemoteButton", ButtonId = 7101, ButtonState = 1,
+            MenuItem = { IndexInMenu = 1, MenuName = "Activity.1" },
+            FunctionGroupType = 0, TextOnRemote = "2",
+            ButtonAction = { __type = "ButtonCommandAction", ["DeviceId-"] = 100, CommandName = "2", ["FunctionId-"] = 0, Order = 0, EventType = 0, Id = 0 },
+            ButtonLongPressAction = { __type = "ButtonSequenceAction", SequenceId = 501, Order = 0, EventType = 2, Id = 0 },
+            ButtonDoublePressAction = NULL,
+          },
+        },
+      },
+      {
+        ["ButtonMapId-"] = 6101, ["ActivityId-"] = 1,
+        __type = "ActivityButtonMap", ButtonMapIdentifier = "16414Activity1",
+        ["SurfaceId-"] = 2, ["ButtonMapSurfaceId-"] = 2, ["RemoteId-"] = 2,
+        Sequences = { { SequenceId = 502, Name = "AmpSeq", Actions = {
+          { __type = "ButtonCommandAction", ["DeviceId-"] = 100, CommandName = "PowerOn", Order = 1, EventType = 0, Id = 0 },
+        } } },
+        Buttons = {
+          {
+            __type = "HardRemoteButton", ButtonId = 7102, ButtonState = 1,
+            ButtonKey = "Number1", FunctionGroupType = 2,
+            ButtonAction = { __type = "ButtonCommandAction", ["DeviceId-"] = 100, CommandName = "1", ["FunctionId-"] = 0, Order = 0, EventType = 1, Id = 0 },
+            ButtonLongPressAction = { __type = "ButtonActivityAction", ["ActivityId-"] = 2, Order = 0, EventType = 2, Id = 0 },
+            ButtonDoublePressAction = NULL,
+          },
+          {
+            __type = "HardRemoteButton", ButtonId = 7103, ButtonState = 1,
+            ButtonKey = "Number2", FunctionGroupType = 2,
+            ButtonAction = { __type = "ButtonCommandAction", ["DeviceId-"] = 100, CommandName = "2", ["FunctionId-"] = 0, Order = 0, EventType = 1, Id = 0 },
+            ButtonLongPressAction = { __type = "ButtonSequenceAction", SequenceId = 502, Order = 0, EventType = 2, Id = 0 },
+            ButtonDoublePressAction = NULL,
+          },
+        },
+      },
+    } },
+    functionList = { FunctionMaps = {
+      { __type = "ActivityFunctionMap", ["ActivityId-"] = 1, FunctionGroups = {} },
+      { __type = "ActivityFunctionMap", ["ActivityId-"] = 2, FunctionGroups = {} },
+    } },
+    deviceList = { DevicesWithFeatures = { { Device = { ["Id-"] = 100, Name = "TV" }, Commands = {}, DeviceFeatures = {} } } },
+  }
+  local ok, err = validateGraph(g.activityList, g.mapList, g.functionList, g.deviceList)
+  check("validateGraph accepts activity and sequence holds on soft and hard digit keys", ok == true, err)
+end
+
 -- Gesture simulator vectors (P18) --------------------------------------------
 local gestureMaps = { ButtonMaps = {
   { ButtonMapIdentifier = "16417Activity100", Buttons = {

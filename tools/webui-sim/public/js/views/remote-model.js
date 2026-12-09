@@ -5,6 +5,7 @@
 
 import { BUTTON_KEY_BY_LABEL, REMOTE_BUTTONS, commandKey, matchCommand } from "../remote-layout.js";
 import { readDeviceSettings } from "./device-settings-model.js";
+import { touchScreenKeyRows } from "./ir-model.js";
 
 /* Hardware-proven press semantics (P11, proven G3/G4/S1/S3/S5/S6):
    - Standard (hold repeats): plain button, hold ramps (Brightness/Volume/Speed).
@@ -718,13 +719,18 @@ export function activityKeys(config, activityId) {
    through the remote-layout aliases, as the hub's own IR page does, except
    that an exact name wins (see matchCommand). */
 /** key -> { key, label, press } for a device from state.devices(). */
-export function deviceKeys(device) {
+export function deviceKeys(device, config) {
   const keys = new Map();
   if (!device) return keys;
+  const overrides = new Map(config ? touchScreenKeyRows(config, device.id)
+    .filter((row) => row.overridden)
+    .map((row) => [canonicalKey(row.key), row.command]) : []);
   for (const hotspot of REMOTE_BUTTONS) {
     const key = BUTTON_KEY_BY_LABEL[hotspot.label];
     if (!key || keys.has(key)) continue;
-    const command = matchCommand(device.commands, hotspot.aliases);
+    const command = overrides.has(key)
+      ? device.commands.find((c) => c.name === overrides.get(key))
+      : matchCommand(device.commands, hotspot.aliases);
     if (!command) continue;
     keys.set(key, {
       key,
