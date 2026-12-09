@@ -396,118 +396,140 @@ void send_cross_site_refused(int fd) {
     fclose(f);
 }
 
+/* Parse a NUL-terminated HTTP request header buffer buf (length n) into req.
+   Returns 1 when no complete header block ("\r\n\r\n") is present yet, 0 when
+   parsed (setting *header_len_out and *content_length_out when non-NULL), -1
+   on malformed request lines, or -2 when the request path exceeds req->path. */
+int parse_http_request(
+    char *buf,
+    int n,
+    struct request *req,
+    int *header_len_out,
+    int *content_length_out
+) {
+    char *header_end, *line_end, *p;
+    int orig_clen, header_len;
+    if (!buf || !req || n <= 0) return -1;
+    header_end = strstr(buf, "\r\n\r\n");
+    if (!header_end) return 1;
+    memset(req, 0, sizeof(*req));
+    header_len = (int)(header_end + 4 - buf);
+    orig_clen = content_length(buf);
+    if (orig_clen < 0) orig_clen = 0;
+    line_end = strstr(buf, "\r\n");
+    if (!line_end) return -1;
+    *line_end = 0;
+    {
+        /* Checked by hand, not sscanf: %255s would silently
+           truncate an over-long path and route the request to
+           the wrong handler. -2 tells handle_client to answer
+           414 (B6). */
+        char *sp = strchr(buf, ' ');
+        char *path_end;
+        if (!sp || (size_t)(sp - buf) >= sizeof(req->method)) {
+            *line_end = '\r';
+            return -1;
+        }
+        memcpy(req->method, buf, (size_t)(sp - buf));
+        req->method[sp - buf] = 0;
+        while (*sp == ' ') sp++;
+        path_end = strchr(sp, ' ');
+        if (!path_end) path_end = line_end;
+        if ((size_t)(path_end - sp) >= sizeof(req->path)) {
+            *line_end = '\r';
+            return -2;
+        }
+        memcpy(req->path, sp, (size_t)(path_end - sp));
+        req->path[path_end - sp] = 0;
+        if (!req->method[0] || !req->path[0]) {
+            *line_end = '\r';
+            return -1;
+        }
+    }
+    *line_end = '\r';
+    p = line_end + 2;
+    while (p < header_end) {
+        char *e = strstr(p, "\r\n");
+        if (!e) break;
+        if (strncasecmp(p, "Authorization:", 14) == 0) {
+            char *v = p + 14;
+            while (*v == ' ' || *v == '\t') v++;
+            snprintf(req->auth, sizeof(req->auth), "%.*s", (int)(e - v), v);
+        } else if (strncasecmp(p, "Content-Type:", 13) == 0) {
+            request_header_copy(req->content_type, sizeof(req->content_type), p + 13, e);
+        } else if (strncasecmp(p, "Origin:", 7) == 0) {
+            req->has_origin = 1;
+            request_header_copy(req->origin, sizeof(req->origin), p + 7, e);
+        } else if (strncasecmp(p, "Host:", 5) == 0) {
+            request_header_copy(req->host, sizeof(req->host), p + 5, e);
+        }
+        p = e + 2;
+    }
+    if (header_len_out) *header_len_out = header_len;
+    if (content_length_out) *content_length_out = orig_clen;
+    return 0;
+}
+
 int read_request(int fd, struct request *req) {
     char *buf;
-    char *header_end, *line_end, *p;
-    int n = 0, orig_clen, header_len;
+    int n = 0, orig_clen = 0, header_len = 0;
     size_t body_cap;
     memset(req, 0, sizeof(*req));
     buf = (char *)malloc(MAX_REQUEST_HEADER);
     if (!buf) return -1;
     while (n < MAX_REQUEST_HEADER - 1) {
         int got = recv(fd, buf + n, MAX_REQUEST_HEADER - 1 - n, 0);
+        int parsed;
         if (got <= 0) {
             free(buf);
             return -1;
         }
         n += got;
         buf[n] = 0;
-        header_end = strstr(buf, "\r\n\r\n");
-        if (header_end) {
-            header_len = (int)(header_end + 4 - buf);
-            orig_clen = content_length(buf);
-            if (orig_clen < 0) orig_clen = 0;
-            line_end = strstr(buf, "\r\n");
-            if (!line_end) {
+        parsed = parse_http_request(buf, n, req, &header_len, &orig_clen);
+        if (parsed == 1) continue;
+        if (parsed < 0) {
+            free(buf);
+            return parsed;
+        }
+        /* Only the raw restore route takes more than MAX_REQUEST_BODY. It
+           is also the only route that waits its turn: while another
+           restore runs (or the caller may not use the hub), its body
+           is not read at all. */
+        body_cap = request_is_import_route(req) ? MAX_IMPORT_BODY : MAX_REQUEST_BODY;
+        if (orig_clen > 0) {
+            size_t want = (size_t)orig_clen > body_cap ? body_cap : (size_t)orig_clen;
+            size_t have = (size_t)(n > header_len ? n - header_len : 0), got_total;
+            if (request_is_import_route(req) && webui_auth_ok(req)) {
+                req->import_lock_fd = import_lock_take();
+                if (req->import_lock_fd == IMPORT_LOCK_BUSY) {
+                    req->import_busy = 1;
+                    free(buf);
+                    return 0;
+                }
+                req->import_locked = req->import_lock_fd >= 0;
+            }
+            req->body = (char *)malloc(want + 1);
+            if (!req->body) {
                 free(buf);
                 return -1;
             }
-            *line_end = 0;
-            {
-                /* Checked by hand, not sscanf: %255s would silently
-                   truncate an over-long path and route the request to
-                   the wrong handler. -2 tells handle_client to answer
-                   414 (B6). */
-                char *sp = strchr(buf, ' ');
-                char *path_end;
-                if (!sp || (size_t)(sp - buf) >= sizeof(req->method)) {
-                    free(buf);
-                    return -1;
-                }
-                memcpy(req->method, buf, (size_t)(sp - buf));
-                req->method[sp - buf] = 0;
-                while (*sp == ' ') sp++;
-                path_end = strchr(sp, ' ');
-                if (!path_end) path_end = line_end;
-                if ((size_t)(path_end - sp) >= sizeof(req->path)) {
-                    free(buf);
-                    return -2;
-                }
-                memcpy(req->path, sp, (size_t)(path_end - sp));
-                req->path[path_end - sp] = 0;
-                if (!req->method[0] || !req->path[0]) {
-                    free(buf);
-                    return -1;
-                }
+            if (have > want) have = want;
+            memcpy(req->body, buf + header_len, have);
+            got_total = have;
+            /* The rest comes straight into the body buffer: the header
+               buffer never holds a body. */
+            while (got_total < want) {
+                ssize_t r = recv(fd, req->body + got_total, want - got_total, 0);
+                if (r <= 0) break;
+                got_total += (size_t)r;
             }
-            *line_end = '\r';
-            p = line_end + 2;
-            while (p < header_end) {
-                char *e = strstr(p, "\r\n");
-                if (!e) break;
-                if (strncasecmp(p, "Authorization:", 14) == 0) {
-                    char *v = p + 14;
-                    while (*v == ' ' || *v == '\t') v++;
-                    snprintf(req->auth, sizeof(req->auth), "%.*s", (int)(e - v), v);
-                } else if (strncasecmp(p, "Content-Type:", 13) == 0) {
-                    request_header_copy(req->content_type, sizeof(req->content_type), p + 13, e);
-                } else if (strncasecmp(p, "Origin:", 7) == 0) {
-                    req->has_origin = 1;
-                    request_header_copy(req->origin, sizeof(req->origin), p + 7, e);
-                } else if (strncasecmp(p, "Host:", 5) == 0) {
-                    request_header_copy(req->host, sizeof(req->host), p + 5, e);
-                }
-                p = e + 2;
-            }
-            /* Only the raw restore route takes more than MAX_REQUEST_BODY. It
-               is also the only route that waits its turn: while another
-               restore runs (or the caller may not use the hub), its body
-               is not read at all. */
-            body_cap = request_is_import_route(req) ? MAX_IMPORT_BODY : MAX_REQUEST_BODY;
-            if (orig_clen > 0) {
-                size_t want = (size_t)orig_clen > body_cap ? body_cap : (size_t)orig_clen;
-                size_t have = (size_t)(n > header_len ? n - header_len : 0), got_total;
-                if (request_is_import_route(req) && webui_auth_ok(req)) {
-                    req->import_lock_fd = import_lock_take();
-                    if (req->import_lock_fd == IMPORT_LOCK_BUSY) {
-                        req->import_busy = 1;
-                        free(buf);
-                        return 0;
-                    }
-                    req->import_locked = req->import_lock_fd >= 0;
-                }
-                req->body = (char *)malloc(want + 1);
-                if (!req->body) {
-                    free(buf);
-                    return -1;
-                }
-                if (have > want) have = want;
-                memcpy(req->body, buf + header_len, have);
-                got_total = have;
-                /* The rest comes straight into the body buffer: the header
-                   buffer never holds a body. */
-                while (got_total < want) {
-                    ssize_t got = recv(fd, req->body + got_total, want - got_total, 0);
-                    if (got <= 0) break;
-                    got_total += (size_t)got;
-                }
-                req->body[got_total] = 0;
-                req->body_len = got_total;
-                if (got_total < (size_t)orig_clen) req->body_truncated = 1;
-            }
-            free(buf);
-            return 0;
+            req->body[got_total] = 0;
+            req->body_len = got_total;
+            if (got_total < (size_t)orig_clen) req->body_truncated = 1;
         }
+        free(buf);
+        return 0;
     }
     free(buf);
     return -1;

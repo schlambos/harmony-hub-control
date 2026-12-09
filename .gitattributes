@@ -25,3 +25,7 @@ third_party/busybox-1.37.0/** -text
 
 # Preserve the tag-pinned upstream license bytes, including two trailing spaces.
 third_party/dropbear-2025.89/LICENSE -whitespace
+
+# Fuzz corpora are byte-exact inputs (CRLF HTTP, binary PNG/WS frames).
+tools/fuzz/corpus/** binary
+tools/fuzz/crashes-open/** binary

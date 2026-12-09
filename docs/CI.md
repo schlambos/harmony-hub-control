@@ -32,6 +32,14 @@ so pull requests from forks run it too.
 | Pins and reproducible builds | every pin matches its committed file, and every committed binary is what its source builds | `python3 tools/ci/verify_pins.py`, then `sh tools/ci/rebuild_check.sh`, in a Debian container |
 | Python 3.10 floor | the Python a user runs (installer, hub-root, catalog, Docker manager, hardware regression) compiles on the documented minimum, Python 3.10 | `python3 tools/ci/check_python_floor.py` under a real Python 3.10 |
 | Web gateway (Python 3.15) | the optional web gateway's tests pass against a local fake hub | `python -m pytest` in `web-gateway/` under Python 3.15, with the pinned `requirements-test.txt` |
+| Fuzz smoke | the six webui parser fuzz targets survive a short libFuzzer run | `sh tools/fuzz/run_fuzz.sh --time 25` on PRs touching `payload/source/webui/` or `tools/fuzz/` (skipped otherwise) |
+
+`.github/workflows/fuzz-nightly.yml` deep-fuzzes the same targets nightly
+(600s each, 60 minutes total) with the evolved corpus cached and crash
+files uploaded. Locally, `sh tools/fuzz/run_fuzz.sh --corpus-only` replays
+the committed seed corpora under ASan+UBSan with any host compiler — that
+also runs on every suites run as the `fuzz-corpus` suite. See
+`tools/fuzz/README.md`.
 
 The optional web gateway (`web-gateway/`) is the one part that needs
 Python 3.15; it is deliberately not in the 3.10 floor check, and nothing

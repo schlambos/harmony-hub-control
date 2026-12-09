@@ -32,6 +32,13 @@ int request_same_origin_json(const struct request *req);
 int request_origin_matches_host(const struct request *req);
 void send_origin_refused(int fd, const struct request *req);
 void send_cross_site_refused(int fd);
+int parse_http_request(
+    char *buf,
+    int n,
+    struct request *req,
+    int *header_len_out,
+    int *content_length_out
+);
 int read_request(int fd, struct request *req);
 void send_payload_too_large(int fd, const struct request *req);
 

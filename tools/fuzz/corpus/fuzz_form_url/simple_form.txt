@@ -1,0 +1,1 @@
+target=mqtt&apply=1&ssid=My+WiFi%20Net&payload=%7B%22broker%22%3A%22192.168.1.2%22%7D

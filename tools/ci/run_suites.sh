@@ -82,6 +82,7 @@ usb-eth-service|PYTHONPATH=tools/usb-eth-test python3 -m unittest test_service.S
 usb-eth-cable|PYTHONPATH=tools/usb-eth-test python3 -m unittest test_service.CableTests
 usb-eth-guard|python3 tools/usb-eth-test/test_guard.py
 activity-json-semantic|sh tools/activity_json_semantic_smoke.sh
+fuzz-corpus|sh tools/fuzz/run_fuzz.sh --corpus-only
 activity-offline-guard|sh tools/activity_offline_guard.sh
 hbus-notification|cc -std=c99 -O2 -o $LOGS/codex_hbus_host payload/source/codex_hbus.c && python3 tools/hbus_notification_smoke.py $LOGS/codex_hbus_host
 lua-barrier|luajit $LUA/codexactivity-barrier-test.lua
