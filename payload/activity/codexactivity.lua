@@ -4974,7 +4974,7 @@ local remoteMapRepair = {
   },
   INIT_LOG = "/cache/codex-init.log",
   MAX_BOOT_RETRIES = 30,
-  RETRY_COOLDOWN_TICKS = 20,
+  RETRY_COOLDOWN_TICKS = 4, -- ~2 s at 500 ms per worker pass
   bootChecked = false,
   flagExhausted = false,
   retryCount = 0,
@@ -5903,7 +5903,14 @@ local function reloadRequestedResources()
   end
   local ok, result = pcall(system.sendMessage, "config_new", names)
   if not ok or result ~= true then
-    log.warning("codexactivity: requested resource reload failed:", tostring(result))
+    -- log.warning writes a ~275 KB crash log on this engine and this path can
+    -- retry every cooldown window while DeviceList reload stays queued.
+    if remoteMapRepair.reloadFailSuppressed == nil then
+      log.notice("codexactivity: requested resource reload failed:", tostring(result))
+      remoteMapRepair.reloadFailSuppressed = 0
+    else
+      remoteMapRepair.reloadFailSuppressed = remoteMapRepair.reloadFailSuppressed + 1
+    end
     -- Retry rather than consuming a device-write notification on a transient
     -- engine failure. Compact the queue to at most one entry per resource.
     remoteMapRepair.reloadPending = nil
@@ -5912,6 +5919,14 @@ local function reloadRequestedResources()
       remoteMapRepair.reloadCooldown = remoteMapRepair.RETRY_COOLDOWN_TICKS
     end
     return
+  end
+  if remoteMapRepair.reloadFailSuppressed ~= nil then
+    log.notice(
+      "codexactivity: requested resource reload recovered (suppressed",
+      remoteMapRepair.reloadFailSuppressed,
+      "repeated failures)"
+    )
+    remoteMapRepair.reloadFailSuppressed = nil
   end
   remoteMapRepair.reloadPending = nil
   if names == "all" then
@@ -5941,7 +5956,8 @@ local EMPTY_BASE_RESOURCES = {
 -- limit, so a new top-level local has to make room.
 local configReady = {
   file = "/var/volatile/codex-config-ready.json",
-  refreshPasses = 20, -- rewritten about every 2 s at one pass per 100 ms
+  pollIntervalMs = 500,
+  refreshPasses = 4, -- rewritten about every 2 s at one pass per 500 ms
   written = nil,
   passes = 0,
   blankHubChecked = false, -- the blank-hub check has started this boot
@@ -6085,32 +6101,38 @@ end
 local function workerLoop()
   os.remove(REQUEST_FILE)
   os.remove(RESPONSE_FILE)
+  local loopErrors = {}
+  local function reportLoopStep(key, label, ok, err)
+    if not ok then
+      if loopErrors[key] == nil then
+        log.notice(label, tostring(err))
+        loopErrors[key] = 0
+      else
+        loopErrors[key] = loopErrors[key] + 1
+      end
+    elseif loopErrors[key] ~= nil then
+      log.notice(label .. " recovered (suppressed", loopErrors[key], "repeated failures)")
+      loopErrors[key] = nil
+    end
+  end
   while not stopRequested and not melodiousOff() do
     local seeded, seedError = pcall(seedBlankHub)
-    if not seeded then
-      log.error("codexactivity blank hub setup failed:", tostring(seedError))
-    end
+    reportLoopStep("seedBlankHub", "codexactivity blank hub setup failed:", seeded, seedError)
     -- Once the check has started it never runs again this boot, so a failure
     -- keeps imports refused instead of reporting a half-made store as ready.
     if seedError == "failed" or (not seeded and configReady.blankHubChecked) then
       configReady.seedFailed = true
     end
     local published, publishError = pcall(configReady.publish)
-    if not published then
-      log.error("codexactivity readiness report failed:", tostring(publishError))
-    end
+    reportLoopStep("configReady", "codexactivity readiness report failed:", published, publishError)
     -- Assigning or clearing a home-control button rewrites MapList. The next
     -- pass cleans the leftover AutomationConfig binding for that button
     -- (checkAuto keys off the new config revision), so the save's new
     -- assignment wins and a clear cannot resurrect an old binding.
     local cleaned, cleanError = pcall(remoteMapRepair.homeControlAutomation.checkAuto)
-    if not cleaned then
-      log.error("codexactivity home-control AutomationConfig repair failed:", tostring(cleanError))
-    end
+    reportLoopStep("homeControlAuto", "codexactivity home-control AutomationConfig repair failed:", cleaned, cleanError)
     local repaired, repairError = pcall(remoteMapRepair.checkAuto)
-    if not repaired then
-      log.error("codexactivity remote map repair failed:", tostring(repairError))
-    end
+    reportLoopStep("remoteMapAuto", "codexactivity remote map repair failed:", repaired, repairError)
     local raw = readFile(REQUEST_FILE)
     if raw then
       os.remove(REQUEST_FILE)
@@ -6123,24 +6145,17 @@ local function workerLoop()
         }
       end
       local encodedOk, encoded = pcall(json.encode, response)
+      reportLoopStep("responseEncode", "codexactivity response encode failed:", encodedOk, encoded)
       if encodedOk then
         local wrote, writeError = writeFileAtomic(RESPONSE_FILE, encoded)
-        if not wrote then
-          log.error("codexactivity response failed:", tostring(writeError))
-        end
-      else
-        log.error("codexactivity response encode failed:", tostring(encoded))
+        reportLoopStep("responseWrite", "codexactivity response failed:", wrote, writeError)
       end
     end
     local reloaded, reloadError = pcall(reloadRequestedResources)
-    if not reloaded then
-      log.error("codexactivity resource reload failed:", tostring(reloadError))
-    end
+    reportLoopStep("resourceReload", "codexactivity resource reload failed:", reloaded, reloadError)
     local checked, checkError = pcall(remoteMapRepair.checkDeviceMaps)
-    if not checked then
-      log.error("codexactivity device map check failed:", tostring(checkError))
-    end
-    system.sleep(100)
+    reportLoopStep("deviceMaps", "codexactivity device map check failed:", checked, checkError)
+    system.sleep(configReady.pollIntervalMs)
   end
   -- A stopped worker answers no reloads: imports must not read it as ready.
   configReady.clear()
@@ -6466,7 +6481,7 @@ remoteMapRepair.homeControlAutomation = {
   MAP_LIST_FILE = "MapList.json",
   AUTOMATION_FILE = "AutomationConfig.json",
   MAX_BOOT_RETRIES = 30,
-  RETRY_COOLDOWN_TICKS = 20,
+  RETRY_COOLDOWN_TICKS = 4, -- ~2 s at 500 ms per worker pass
   bootChecked = false,
   flagExhausted = false,
   retryCount = 0,
@@ -7825,6 +7840,83 @@ function remoteMapRepair.activitySteps.isStateStep(name)
   return name == "SetValue" or name == "ForceValue" or name == "SetChannel"
 end
 
+-- Held activity and sequence steps (#248): editors can put a hold time on a
+-- device-command step as Duration in milliseconds (the field and unit the
+-- stock reader already honours on a device's IRPressAction power/input
+-- actions, loader/userconfigreader.lua getActionItems). The stock reader
+-- never copies it for an activity's EnterActions/LeaveActions
+-- (getActivityAction) or for sequence steps (getSequenceActions), so a held
+-- step would fire as a plain tap. These wraps copy it onto the action;
+-- model/action.lua then puts it on the command and model/device.lua holds
+-- IR and Bluetooth sends for that long on "fire". A network (transport 64)
+-- command ignores it there, so the editors do not offer it for those. The
+-- engine is blocked for the whole hold, so it is capped at 5 seconds here
+-- as well as in the editors. Notice-level logging only, as above.
+remoteMapRepair.activitySteps.holdMaxMs = 5000
+
+function remoteMapRepair.activitySteps.holdDuration(value)
+  if type(value) ~= "number" or value ~= value or value <= 0 then
+    return nil
+  end
+  if value > remoteMapRepair.activitySteps.holdMaxMs then
+    return remoteMapRepair.activitySteps.holdMaxMs
+  end
+  return value
+end
+
+function remoteMapRepair.activitySteps.activityAction(original)
+  return function(jaction)
+    local action = original(jaction)
+    if type(action) == "table" and type(action.parameters) == "table" and
+        action.name == "SendCommand" and type(jaction) == "table" and
+        string.find(tostring(jaction.__type or ""), "CommandActivityAction", 1, true) then
+      local hold = remoteMapRepair.activitySteps.holdDuration(jaction.Duration)
+      if hold ~= nil then
+        action.parameters.Duration = hold
+      end
+    end
+    return action
+  end
+end
+
+function remoteMapRepair.activitySteps.sequenceActions(original)
+  return function(jactions)
+    local actions = original(jactions)
+    if type(actions) == "table" and type(jactions) == "table" then
+      -- Stock keeps one action per Order and sorts by it; line the parsed
+      -- actions back up with their source steps the same way. Any mismatch
+      -- leaves the stock result untouched.
+      local byOrder = {}
+      local orders = {}
+      for _, jaction in ipairs(jactions) do
+        if type(jaction) == "table" and type(jaction.Order) == "number" and
+            byOrder[jaction.Order] == nil then
+          byOrder[jaction.Order] = jaction
+          orders[#orders + 1] = jaction.Order
+        elseif type(jaction) == "table" and type(jaction.Order) == "number" then
+          byOrder[jaction.Order] = jaction
+        end
+      end
+      table.sort(orders)
+      if #orders == #actions then
+        for i, order in ipairs(orders) do
+          local jaction = byOrder[order]
+          local action = actions[i]
+          if type(action) == "table" and type(action.parameters) == "table" and
+              action.name == "SendCommand" and
+              string.find(tostring(jaction.__type or ""), "ButtonCommandAction", 1, true) then
+            local hold = remoteMapRepair.activitySteps.holdDuration(jaction.Duration)
+            if hold ~= nil then
+              action.parameters.Duration = hold
+            end
+          end
+        end
+      end
+    end
+    return actions
+  end
+end
+
 function remoteMapRepair.activitySteps.stepLabel(command)
   local kind = "command"
   local name, deviceId
@@ -8108,8 +8200,25 @@ function remoteMapRepair.activitySteps.install()
     actionClass.getCommands = remoteMapRepair.activitySteps.getCommands(actionClass.getCommands)
     actionClass.codexStepHook = true
   end
+  local readerOk, reader = pcall(require, "tasks.harmonyengine.loader.userconfigreader")
+  if readerOk and type(reader) == "table" and not reader.codexHoldHook then
+    local held = false
+    if type(reader.getActivityAction) == "function" then
+      reader.getActivityAction = remoteMapRepair.activitySteps.activityAction(reader.getActivityAction)
+      held = true
+    end
+    if type(reader.getSequenceActions) == "function" then
+      reader.getSequenceActions = remoteMapRepair.activitySteps.sequenceActions(reader.getSequenceActions)
+      held = true
+    end
+    if held then
+      reader.codexHoldHook = true
+      log.notice("codexactivity: held activity and sequence steps installed")
+    end
+  end
   return (handlerOk and handler.codexStepHook == true) or
-    (actionOk and actionClass.codexStepHook == true)
+    (actionOk and actionClass.codexStepHook == true) or
+    (readerOk and type(reader) == "table" and reader.codexHoldHook == true)
 end
 
 -- #307: each device's Input, remembered across hub reboots. The stock engine

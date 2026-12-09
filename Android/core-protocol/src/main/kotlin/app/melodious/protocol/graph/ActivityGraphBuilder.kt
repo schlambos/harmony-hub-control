@@ -42,6 +42,36 @@ object ActivityGraphBuilder {
     const val BUTTON_ID_FLOOR = 1_878_029_713
     const val ID_CEILING = 2_147_483_000
 
+    /** Held steps (#248): offered from 0.5 s to 5 s in half-second steps; the engine is blocked for the whole hold. */
+    const val HOLD_MIN_MS = 500
+    const val HOLD_MAX_MS = 5_000
+    const val HOLD_STEP_MS = 500
+
+    /**
+     * Can this device command be held? The engine holds IR and Bluetooth sends; a network
+     * (transport 64) command ignores the hold, so editors disable it there. Decided from the
+     * command's own transport first (a Sony on 65 still has IR commands that hold), then the
+     * device's: IP-only when bit 64 is set with no IR or Bluetooth bit (1, 2, 8, 32).
+     */
+    fun holdSupported(device: HubDevice?, commandName: String): Boolean {
+        if (device == null) return false
+        val command = device.commands.firstOrNull { it.name == commandName }
+        if (command != null) return !command.isNetwork
+        val transport = device.transport
+        return !(transport > 0 && transport and 64 != 0 && transport and (1 or 2 or 8 or 32) == 0)
+    }
+
+    /** One stepper press on a hold time: off to 0.5 s, 0.5 s steps, 5 s cap, below 0.5 s is off again. An off-grid value steps to the next grid point in that direction. */
+    fun steppedHold(current: Int?, deltaSteps: Int): Int? {
+        val cur = current ?: 0
+        val next = when {
+            deltaSteps > 0 -> (cur / HOLD_STEP_MS + deltaSteps) * HOLD_STEP_MS
+            deltaSteps < 0 && cur > 0 -> ((cur - 1) / HOLD_STEP_MS + deltaSteps + 1) * HOLD_STEP_MS
+            else -> cur
+        }
+        return if (next < HOLD_MIN_MS) null else next.coerceAtMost(HOLD_MAX_MS)
+    }
+
     private val IDENTITY_KEYS = setOf("Id", "Id-", "ButtonId", "ButtonMapId", "ButtonMapId-")
 
     private val HID_DIRECT_COMMANDS = setOf(
@@ -1190,6 +1220,8 @@ object ActivityGraphBuilder {
                     "ActionOrder" to JsonPrimitive(i),
                     "DeviceId-" to JsonPrimitive(step.deviceId.toLongOrNull() ?: 0),
                     "CommandName" to JsonPrimitive(step.command),
+                    // Held step (#248): Duration in ms, null for a normal tap.
+                    "Duration" to (step.holdMs?.let(::JsonPrimitive) ?: JsonNull),
                 )
             )
             is SequenceStep.Delay -> JsonObject(
@@ -1215,7 +1247,15 @@ object ActivityGraphBuilder {
                 type.contains("CommandActivityAction") -> {
                     val deviceId = action["DeviceId-"]?.jsonPrimitive?.contentOrNull ?: return null
                     val command = action["CommandName"]?.jsonPrimitive?.contentOrNull ?: return null
-                    SequenceStep.Command(deviceId, command)
+                    // A non-numeric Duration is kept untouched (unedited) rather than dropped.
+                    val duration = action["Duration"]
+                    val holdMs = when {
+                        duration == null || duration is JsonNull -> null
+                        duration is JsonPrimitive && duration.doubleOrNull != null ->
+                            duration.doubleOrNull!!.toInt().takeIf { it > 0 }
+                        else -> return null
+                    }
+                    SequenceStep.Command(deviceId, command, holdMs = holdMs)
                 }
                 type.contains("DelayActivityAction") ->
                     SequenceStep.Delay(action["Duration"]?.jsonPrimitive?.doubleOrNull ?: return null)

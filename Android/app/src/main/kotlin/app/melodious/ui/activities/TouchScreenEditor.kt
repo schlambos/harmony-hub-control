@@ -587,12 +587,16 @@ private fun SequenceSheet(
                         item { EmptyHint("Add commands and waits. They run top to bottom.") }
                     }
                     itemsIndexed(steps) { i, step ->
-                        Row(
+                      Column(
                             Modifier
                                 .padding(vertical = 3.dp)
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(MelodiousColors.Card)
+                                .background(MelodiousColors.Card),
+                        ) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
                                 .heightIn(min = 56.dp)
                                 .padding(start = 14.dp, end = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -611,6 +615,18 @@ private fun SequenceSheet(
                             IconButton(onClick = { steps = steps.move(i, -1) }, enabled = i > 0) { Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Move step ${i + 1} up") }
                             IconButton(onClick = { steps = steps.filterIndexed { j, _ -> j != i } }) { Icon(Icons.Filled.Close, contentDescription = "Remove step ${i + 1}") }
                         }
+                        if (step is SequenceStep.Command) {
+                            HoldStepper(step, devices) { holdMs -> steps = steps.replace(i, step.copy(holdMs = holdMs)) }
+                        }
+                      }
+                    }
+                    item {
+                        Text(
+                            "Hold for keeps a command pressed. The hub stays busy for the whole hold, so holds are capped at 5 seconds.",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                        )
                     }
                     item {
                         Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
