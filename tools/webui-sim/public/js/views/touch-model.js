@@ -111,9 +111,11 @@ function actionKeyShape(action) {
 function keyShape(row) {
   if (!row) return null;
   const action = row.action;
-  if (action?.kind !== "command") return ["other", action?.type ?? action?.kind ?? ""];
+  if (action?.kind !== "command" && action?.kind !== "sequence" && action?.kind !== "activity") {
+    return ["other", action?.type ?? action?.kind ?? ""];
+  }
   const double = row.doublePress
-    ? [row.doublePress.__type ?? "", String(row.doublePress["DeviceId-"] ?? ""), row.doublePress.CommandName ?? null]
+    ? [row.doublePress.__type ?? "", String(row.doublePress["DeviceId-"] ?? ""), row.doublePress.CommandName ?? null, row.doublePress.SequenceId ?? null]
     : null;
   const mode = row.pressMode ?? "standard";
   return [actionKeyShape(action), mode, mode === "custom" ? actionKeyShape(row.longPress) : null, double];
@@ -629,20 +631,33 @@ export function readHardKeys(config, activityId, { remote = TOUCH_REMOTE } = {})
   const rows = buttons
     .filter(isHardButton)
     .map((button) => {
-      const action = describeCommandAction(button.ButtonAction);
-      const pressMode = pressModeFromActions(button.ButtonAction, button.ButtonLongPressAction, map);
+      // A press can send a command or run a sequence (Logitech's own maps
+      // carry ButtonSequenceAction presses on hard keys, EventType 1).
+      const cmdAction = describeCommandAction(button.ButtonAction);
+      const action = cmdAction
+        ?? (typeOf(button.ButtonAction).includes("ButtonSequenceAction")
+          ? describeAction(button.ButtonAction, map)
+          : null);
+      let pressMode;
+      if (action?.kind === "command") {
+        pressMode = pressModeFromActions(button.ButtonAction, button.ButtonLongPressAction, map);
+      } else if (action?.kind === "sequence") {
+        pressMode = button.ButtonLongPressAction ? "custom" : "standard";
+      } else {
+        pressMode = undefined;
+      }
       let longPress = describeLongAction(button.ButtonLongPressAction, map);
-      if (pressMode === "oneShot" && action) longPress = { ...action };
+      if (pressMode === "oneShot" && cmdAction) longPress = { ...cmdAction };
       if (pressMode === "standard") longPress = null;
       return {
         key: String(button.ButtonKey ?? ""),
         buttonId: button.ButtonId,
         buttonKey: String(button.ButtonKey ?? ""),
         action: action ?? { kind: "touch", type: typeOf(button.ButtonAction) },
-        pressMode: action ? pressMode : undefined,
+        pressMode,
         longPress,
         doublePress: button.ButtonDoublePressAction ?? null,
-        extra: action ? !roleIds.has(String(action.deviceId)) : false,
+        extra: cmdAction ? !roleIds.has(String(cmdAction.deviceId)) : false,
         locked: !action,
       };
     })
@@ -789,6 +804,8 @@ function longActionFor(row, sequenceIdIn, existingLong, map) {
   if (row.pressMode == null) return undefined; // old draft: leave hub value alone
   if (row.pressMode === "standard") return null;
   if (row.pressMode === "oneShot") {
+    // One-shot is a command press mode; a sequence press has no self-long.
+    if (row.action?.kind !== "command") return null;
     if (sameLongAction(existingLong, row.action, map)) return undefined;
     return commandAction(row.action, 2);
   }
@@ -905,19 +922,40 @@ function writeHardKeys(map, rows, alloc, remote, sequenceIdIn) {
         if (long !== undefined) button.ButtonLongPressAction = long;
         if (row.doublePress !== undefined) button.ButtonDoublePressAction = row.doublePress;
       }
+    } else if (row.action?.kind === "sequence") {
+      button.ButtonAction = {
+        __type: "ButtonSequenceAction",
+        SequenceId: Number(sequenceIdIn(row.action.sequenceId)),
+        Order: 0,
+        EventType: 1,
+        Id: 0,
+      };
+      if (row.pressMode != null) {
+        const long = longActionFor(row, sequenceIdIn, button.ButtonLongPressAction, map);
+        if (long !== undefined) button.ButtonLongPressAction = long;
+        if (row.doublePress !== undefined) button.ButtonDoublePressAction = row.doublePress;
+      }
     }
     buttons.push(button);
   }
   for (const row of rows) {
     const key = String(row.buttonKey || row.key);
-    if (seen.has(key) || !row.action || row.action.kind !== "command") continue;
+    if (seen.has(key) || !row.action || (row.action.kind !== "command" && row.action.kind !== "sequence")) continue;
     // New hard key: check if map already had it (should have been seen); else add.
     const exists = map.Buttons.some((b) => isHardButton(b) && String(b.ButtonKey) === key);
     if (exists) continue;
     buttons.push({
       ButtonId: alloc.id(),
       __type: "HardRemoteButton",
-      ButtonAction: commandAction(row.action, 1),
+      ButtonAction: row.action.kind === "sequence"
+        ? {
+            __type: "ButtonSequenceAction",
+            SequenceId: Number(sequenceIdIn(row.action.sequenceId)),
+            Order: 0,
+            EventType: 1,
+            Id: 0,
+          }
+        : commandAction(row.action, 1),
       ButtonDoublePressAction: row.doublePress ?? null,
       // Logitech's maps for remotes without a screen keep number keys in the number-pad group.
       FunctionGroupType: !isScreenRemote(remote) && /^Number\d$/.test(key) ? NUMPAD_GROUP : 0,

@@ -103,11 +103,18 @@ object TouchScreenGraph {
 
     fun read(snapshot: HubConfigSnapshot, activityId: String): TouchScreenDraft {
         val map = maps(snapshot).firstOrNull { it.str("ButtonMapIdentifier") == identifier(activityId) }
-            ?: return TouchScreenDraft(activityId, emptyList(), emptyList())
 
-        val sequences = (map["Sequences"] as? JsonArray).orEmpty().mapNotNull { el ->
+        // Sequences live per map, on any remote's map for this activity (#369):
+        // read the screen map's first, then the hard-key remotes', so a hub
+        // with no screen remote still offers its sequences here.
+        val seqMaps = listOf("16417", "16414", "16422", "16423").mapNotNull { prefix ->
+            maps(snapshot).firstOrNull { it.str("ButtonMapIdentifier") == "${prefix}Activity$activityId" }
+        }
+        val seenSeqIds = HashSet<Int>()
+        val sequences = seqMaps.flatMap { (it["Sequences"] as? JsonArray).orEmpty().toList() }.mapNotNull { el ->
             val seq = el as? JsonObject ?: return@mapNotNull null
             val id = (seq["SequenceId"] as? JsonPrimitive)?.intOrNull ?: return@mapNotNull null
+            if (!seenSeqIds.add(id)) return@mapNotNull null
             SequenceDraft(
                 key = id.toString(),
                 name = seq.str("Name").orEmpty().ifBlank { "Sequence" },
@@ -115,6 +122,7 @@ object TouchScreenGraph {
                 sequenceId = id,
             )
         }
+        if (map == null) return TouchScreenDraft(activityId, emptyList(), sequences)
 
         val buttons = (map["Buttons"] as? JsonArray).orEmpty()
             .mapNotNull { it as? JsonObject }
@@ -190,6 +198,37 @@ object TouchScreenGraph {
                 )
             )
         })
+
+        // #369: on a hub with no screen remote there is no 16417 map to hold
+        // sequences. A sequences-only save (no on-screen buttons) writes them
+        // into the activity's hard-key map instead, buttons untouched, so a
+        // Smart Control / Companion key can run them.
+        val hasTouchSibling = all.any { it.str("ButtonMapIdentifier")?.startsWith("16417") == true }
+        if (existing == null && draft.buttons.isEmpty() && !hasTouchSibling) {
+            val target = listOf("16414", "16422", "16423").firstNotNullOfOrNull { prefix ->
+                all.firstOrNull { it.str("ButtonMapIdentifier") == "${prefix}Activity${draft.activityId}" }
+            }
+            if (target != null) {
+                val nowSeq = "/Date(${System.currentTimeMillis()}+0000)/"
+                val newTarget = JsonObject(
+                    target.toMutableMap().apply {
+                        put("Sequences", sequencesJson)
+                        put("DateModified", JsonPrimitive(nowSeq))
+                    }
+                )
+                val mergedSeq = all.map { if (it === target) newTarget else it }
+                val seqActivityName = (snapshot.activityList["Activities"] as? JsonArray).orEmpty()
+                    .mapNotNull { it as? JsonObject }
+                    .firstOrNull { it.str("Id-") == draft.activityId }?.str("Name").orEmpty()
+                return ActivityGraphBuilder.BuiltActivityGraph(
+                    activityId = draft.activityId,
+                    name = seqActivityName,
+                    activityList = snapshot.activityList,
+                    mapList = JsonObject(snapshot.mapList.toMutableMap().apply { put("ButtonMaps", JsonArray(mergedSeq)) }),
+                    functionList = snapshot.functionList,
+                )
+            }
+        }
 
         // P06 #5: slots are fixed. Existing buttons keep the slots they had, as
         // a set: they're handed out in the draft's order, so a Move swaps two

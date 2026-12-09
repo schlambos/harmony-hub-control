@@ -97,7 +97,16 @@ describe("issue #86: a synthetic hub after pairing a Smart Control", () => {
     const after = resaved();
     for (const id of [BETA, GAMMA]) {
       const made = mapOf(mapList, `16414Activity${id}`);
-      const real = mapOf(after, `16414Activity${id}`);
+      const real = structuredClone(mapOf(after, `16414Activity${id}`));
+      /* #369: the Companion's Red sequence press now carries over (with its
+         sequence) instead of being dropped the way the old re-save dropped
+         it, so it is the one key beyond the fixture's re-saved map. */
+      const madeRed = made.Buttons.find((b) => b.ButtonKey === "Red");
+      made.Buttons = made.Buttons.filter((b) => b.ButtonKey !== "Red");
+      if (madeRed) {
+        assert.equal(madeRed.ButtonAction.__type, "ButtonSequenceAction", `${id} Red`);
+        assert.ok(made.Sequences.some((s) => String(s.SequenceId) === String(madeRed.ButtonAction.SequenceId)), `${id} Red sequence`);
+      }
       assert.deepEqual(keyShapes(made), keyShapes(real), `16414Activity${id}`);
       for (const field of ["RemoteId-", "SurfaceId-", "ButtonMapSurfaceId-", "__type", "ActivityId-"]) {
         assert.equal(made[field], real[field], `${id} ${field}`);
@@ -105,14 +114,16 @@ describe("issue #86: a synthetic hub after pairing a Smart Control", () => {
     }
   });
 
-  it("takes only command keys: the Companion's sequence key stays the Companion's", () => {
+  it("carries sequence keys with their sequence (#369)", () => {
     const config = pairedSnapshot();
     const companion = mapOf(config.mapList, `16422Activity${BETA}`);
     assert.ok(companion.Buttons.some((b) => b.ButtonKey === "Red" && b.ButtonAction.__type === "ButtonSequenceAction"));
     const { mapList } = buildRemoteActivityMapsMapList(config, PAIRED);
     const made = mapOf(mapList, `16414Activity${BETA}`);
-    assert.ok(!made.Buttons.some((b) => b.ButtonKey === "Red"));
-    assert.ok(made.Buttons.every((b) => b.ButtonAction?.CommandName && b.ButtonState === 1 && b.ButtonId > 0));
+    const red = made.Buttons.find((b) => b.ButtonKey === "Red");
+    assert.equal(red?.ButtonAction?.__type, "ButtonSequenceAction");
+    assert.ok(made.Sequences.some((s) => String(s.SequenceId) === String(red.ButtonAction.SequenceId)));
+    assert.ok(made.Buttons.every((b) => (b.ButtonAction?.CommandName || b.ButtonAction?.__type === "ButtonSequenceAction") && b.ButtonState === 1 && b.ButtonId > 0));
   });
 
   it("leaves every existing map exactly as it was and issues fresh ids", () => {

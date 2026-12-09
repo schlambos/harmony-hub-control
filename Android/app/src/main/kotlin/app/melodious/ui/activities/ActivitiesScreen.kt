@@ -272,7 +272,7 @@ private fun ActivityRow(
                     onClick = { menuOpen = false; onEditButtons() },
                 )
                 DropdownMenuItem(
-                    text = { Text("On-screen buttons & sequences") },
+                    text = { Text("Buttons & sequences") },
                     leadingIcon = { Icon(Icons.Outlined.Tune, contentDescription = null) },
                     onClick = { menuOpen = false; onEditScreen() },
                 )
