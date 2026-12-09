@@ -126,6 +126,7 @@ lua-worker-loop|luajit $LUA/codexactivity-worker-loop-test.lua
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua
 engine-boot|sh tools/engine-boot-test/run.sh
+engine-boot-webui|sh tools/engine-boot-test/run.sh --webui
 "
 
 quarantined() {

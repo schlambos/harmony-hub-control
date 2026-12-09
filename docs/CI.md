@@ -87,6 +87,27 @@ running in it, so it shows nothing about IR, RF, Bluetooth or the LED.
 `lua-sandbox-globals` is the part of the same guard that does run in CI: it
 fails when `netservicestarter.lua` uses a global the engine's task sandbox
 does not provide (issue #362).
+
+`engine-boot-webui` (`sh tools/engine-boot-test/run.sh --webui`) is the same
+boot plus the shipped MIPS `codex_webui` pointed at the real engine's 8088,
+driven over HTTP by `tools/engine-boot-test/webui_checks.py`. The in-process
+engine calls of Phase A (#375) were first tested against fakes, and fakes miss
+what the real engine does. It checks, for the activity state, an activity
+start, a tap, a hold and its release, the state-digest poll (20 in a row) and
+the Bluetooth pairing calls, that the engine log shows the request id arriving
+and the matching answer, that `codex_webui` returns that answer, and that no
+`codex_hbus` was started for it (a wrapper counts every helper exec). Then it
+stops the engine with a request waiting on it (the call has to end as "outcome
+unknown", with no second connection and no helper exec) and kills it (each call
+has to fall back to the helper exec once, and say so once a minute at most).
+It takes about a minute, skips exactly like `engine-boot` does, and needs the
+`python3` in the `melodious-engine-boot:2` image (built once on first run).
+`--webui-baseline DIR` runs the same calls against another `codex_webui` and
+`codex_hbus` found in `DIR` (the build from `main`, for example) and only counts
+helper execs and engine connections, so a change can be compared before and
+after. `hal` is still not running, so the LTCP side (`codex_webui` to `hal`)
+stays with the fake-server tests, and without `hal` the engine cannot answer a
+press: the hold check shows the requests arriving in order, not answers.
 Three suites guard where Melodious logs and how `base64_decode_text` behaves:
 
 - `log-paths` (`tools/ci/test_log_paths.py`): every Melodious log path is under
