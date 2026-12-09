@@ -254,6 +254,11 @@ static void handle_client(int client) {
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/multi-remote") == 0) {
         if (request_same_origin_json(&req)) render_multi_remote_set_json(client, &req);
         else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/night-mode") == 0) {
+        render_night_mode_json(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/night-mode") == 0) {
+        if (request_same_origin_json(&req)) render_night_mode_set_json(client, &req);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/usb-eth") == 0) {
         render_usb_eth_json(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/network-overview") == 0) {

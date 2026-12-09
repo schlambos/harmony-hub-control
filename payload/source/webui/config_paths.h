@@ -61,6 +61,19 @@
 #define NTP_HOST_MAX 253
 /* Activity time restrictions, read by netservicestarter.lua (see
    restriction_entry for the shape). */
+/* Night mode for the hub's front light (#279). Both files are the Linux 6.18 kernel's
+ * harmony_pimento driver; the stock 2.6.31 kernel has neither, and the apps are told so
+ * through GET /api/version (no "night-mode" feature). NIGHT_MODE_CONF is the saved setting,
+ * applied at boot by /init. tools/night-mode-test points all three at a temporary directory. */
+#ifndef NIGHT_MODE_SYSFS
+#define NIGHT_MODE_SYSFS "/sys/class/input/input0/night_mode"
+#endif
+#ifndef LED_FIND_SYSFS
+#define LED_FIND_SYSFS "/sys/class/input/input0/led_find"
+#endif
+#ifndef NIGHT_MODE_CONF
+#define NIGHT_MODE_CONF "/data/codex/night_mode.conf"
+#endif
 #ifndef ACTIVITY_RESTRICTIONS
 #define ACTIVITY_RESTRICTIONS "/data/codex/activity-restrictions.json"
 #endif

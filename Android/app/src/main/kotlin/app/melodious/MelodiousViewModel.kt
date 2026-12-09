@@ -67,6 +67,8 @@ import app.melodious.protocol.rest.CodexHubRestClient
 import app.melodious.protocol.rest.HubApiException
 import app.melodious.protocol.update.GitHubReleaseClient
 import app.melodious.protocol.update.GitHubReleases
+import app.melodious.protocol.rest.HubNightMode
+import app.melodious.protocol.rest.findHubLedAction
 import app.melodious.protocol.update.HubSoftware
 import app.melodious.protocol.update.LatestRelease
 import app.melodious.protocol.update.ReleaseDownloader
@@ -240,6 +242,9 @@ data class MelodiousUiState(
     val latestApp: LatestRelease? = null,
     val latestHub: LatestRelease? = null,
     val hubSoftware: HubSoftware? = null,
+    /** Night mode for the hub light: null until asked or when the hub can't say; see [HubNightMode]. */
+    val hubNightMode: HubNightMode? = null,
+    val nightModeSaving: Boolean = false,
     val updatePrompt: UpdatePrompt? = null,
     val appUpdateProgress: AppUpdateProgress? = null,
     /** Android needs "Install unknown apps" allowed for Melodious before the update can install. */
@@ -369,6 +374,8 @@ internal fun MelodiousUiState.clearedForHubSwitch(): MelodiousUiState = copy(
     btTextHelperStatus = BtTextHelperStatus(),
     savedBtDevices = emptyList(),
     hubSoftware = null,
+    hubNightMode = null,
+    nightModeSaving = false,
 )
 
 /** Largest catalog package the file picker reads (the Sony package is ~30 KB). */
@@ -753,6 +760,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
             startStatePolling(endpoint)
             refreshHubDetails()
             refreshHubSoftware(endpoint)
+            refreshHubNightMode(endpoint)
             true
         } catch (e: Exception) {
             _uiState.update {
@@ -1388,6 +1396,35 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun dismissInstallPermission() {
         _uiState.update { it.copy(installPermissionNeeded = false) }
+    }
+
+    private fun refreshHubNightMode(endpoint: HubEndpoint) = viewModelScope.launch {
+        val nightMode = restClient.getHubNightMode(endpoint) ?: return@launch
+        _uiState.update {
+            if (it.activeEndpoint?.isSameHubAs(endpoint) != true) it
+            else it.copy(hubNightMode = nightMode)
+        }
+    }
+
+    /** The "Night mode for the hub light" switch. The switch follows what the hub answers. */
+    fun setNightMode(enabled: Boolean) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (_uiState.value.hubNightMode?.supported != true || _uiState.value.nightModeSaving) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(nightModeSaving = true) }
+            runCatching { restClient.setHubNightMode(endpoint, enabled) }
+                .onSuccess { answer ->
+                    _uiState.update {
+                        if (it.activeEndpoint?.isSameHubAs(endpoint) != true) it else it.copy(hubNightMode = answer)
+                    }
+                    showMessage(
+                        if (answer.enabled) "Night mode is on. The light shows errors and pairing only."
+                        else "Night mode is off"
+                    )
+                }
+                .onFailure { showMessage("Couldn't change night mode — ${friendlyError(it)}", isError = true) }
+            _uiState.update { it.copy(nightModeSaving = false) }
+        }
     }
 
     private fun refreshHubSoftware(endpoint: HubEndpoint) = viewModelScope.launch {
@@ -2499,7 +2536,8 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     fun flashLocateHubLed() {
         val endpoint = _uiState.value.activeEndpoint ?: return
         viewModelScope.launch {
-            runCatching { restClient.setHubLed(endpoint, "pairing_start") }
+            // "find" lights the hub whatever night mode says; only a hub that advertises night mode has it
+            runCatching { restClient.setHubLed(endpoint, findHubLedAction(_uiState.value.hubNightMode)) }
                 .onSuccess { showMessage("Your hub's light is blinking") }
                 .onFailure { showMessage("Couldn't blink the light — ${friendlyError(it)}", isError = true) }
         }

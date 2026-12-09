@@ -120,6 +120,7 @@ FUZZ_WEAK int cloud_value_known(const char *raw) {
            strcasecmp(raw, "enabled") == 0 || strcasecmp(raw, "disabled") == 0;
 }
 FUZZ_WEAK int load_cloud_blocker(void) { return 1; }
+FUZZ_WEAK int hub_night_mode_supported(void) { return 0; }
 FUZZ_WEAK int touch_probe_hosts_text(const char *c, int e, char *o, size_t ol) {
     (void)c; (void)e; if (o && ol) o[0] = 0; return 0;
 }
