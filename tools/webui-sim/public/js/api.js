@@ -230,6 +230,17 @@ export function setMultiRemote({ enabled, force = false }) {
   return request("/api/multi-remote", { method: "POST", body: force ? { enabled, force: true } : { enabled } });
 }
 
+// Night mode for the hub's front light (Linux 6.18 kernel only): { ok, supported, enabled,
+// findSupported }. A hub older than this route answers 404, which callers treat as unsupported.
+export function getNightMode() {
+  return request("/api/night-mode");
+}
+
+// Turn night mode on or off: answers the new state. A hub without the kernel driver refuses (409).
+export function setNightMode({ enabled }) {
+  return request("/api/night-mode", { method: "POST", body: { enabled: Boolean(enabled) } });
+}
+
 // USB Ethernet over a self-powered OTG micro-USB adapter (docs/USB_ETHERNET.md):
 // status, and how the cable is used.
 export function getUsbEth() {

@@ -4,6 +4,9 @@
 #include "config_paths.h"
 
 void render_led_json(int fd, const struct request *req);
+int hub_night_mode_supported(void);
+void render_night_mode_json(int fd);
+void render_night_mode_set_json(int fd, const struct request *req);
 void render_remotes_json(int fd);
 void render_remote_pair_json(int fd, const struct request *req);
 void render_multi_remote_json(int fd);

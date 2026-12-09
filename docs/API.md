@@ -1495,6 +1495,47 @@ code `200`. The LED is a status indicator, so the firmware may overwrite
 the state on its next event (for example when an activity starts). See
 `PROTOCOLS.md` for the `sys.led` command.
 
+### Find my hub, and night mode
+
+`action=find` is Melodious's own name for "Find my hub". On a hub running the
+Linux 6.18 kernel it writes the 6.18 light driver's `led_find` file, which
+shows the red slow blink for ten seconds whatever night mode says and then
+gives the light back; the answer carries `"bypass":true`. It does not open a
+pairing window (`pairing_start` does). On the stock kernel there is no such
+driver, so `find` is `pairing_start` as before and the answer says
+`"bypass":false`. A hub older than this action answers `400`, so an app only
+sends `find` to a hub whose `GET /api/version` `features` lists `night-mode`.
+
+Night mode makes the 6.18 kernel's light driver show only red errors, the
+pairing blink and factory mode; the green idle state and the IR-fire flash
+stay dark. The driver header (`build/kernel6-sprint1/drivers/harmony_pimento_policy.h`)
+has the table of what the firmware writes and what night mode does with each
+value. The stock 2.6.31 kernel has no driver for it and cannot be given one:
+Logitech's `hal` redraws the light on every event.
+
+```text
+GET /api/night-mode
+```
+
+```json
+{ "ok": true, "supported": true, "enabled": false, "findSupported": true }
+```
+
+`supported` is false on a hub without the driver's `night_mode` file (and the
+`night-mode` feature is then absent from `GET /api/version`); a hub older than
+this route answers `404`.
+
+```text
+POST /api/night-mode
+{ "enabled": true }
+```
+
+Same-origin JSON like the other settings. The answer is the new state, as
+above. A hub without the driver answers `409`; a body without a boolean
+`enabled` answers `400`. The setting is saved in `/data/codex/night_mode.conf`
+(`1` or `0`, written only when it changes) and `/init` applies it at boot, so
+the light stays dark from the first moment.
+
 ## RF remotes
 
 List the Harmony remotes paired with the hub's radio, pair one more, and
@@ -2278,6 +2319,7 @@ carries.
 | POST | `/api/pairing/finish` | `render_pairing_finish()` |
 | POST | `/api/pairing/cancel` | `render_pairing_cancel()` |
 | POST | `/api/led` | `render_led_json()` |
+| GET, POST | `/api/night-mode` | `render_night_mode_json()`, `render_night_mode_set_json()` |
 | GET | `/api/remotes` | `render_remotes_json()` |
 | POST | `/api/remote-pair` | `render_remote_pair_json()` |
 | GET, POST | `/api/remote-background` | `render_remote_background_json()`, `render_remote_background_set_json()` |

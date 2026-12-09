@@ -8,6 +8,7 @@
 #include "json.h"
 #include "proc.h"
 #include "routes_ir.h"
+#include "routes_remotes.h"
 
 /* Binaries GET /api/update-status reports. The hub does not install updates
  * over HTTP: the installer (install_webui.py) does, over SSH. */
@@ -976,6 +977,12 @@ void render_version_json(int fd) {
     for (i = 0; i < sizeof(features) / sizeof(features[0]); i++) {
         if (i) fputc(',', f);
         json_write_string(f, features[i]);
+    }
+    /* Only with the Linux 6.18 kernel's light driver (hub_night_mode_supported);
+       on the stock kernel the apps show the setting disabled. */
+    if (hub_night_mode_supported()) {
+        fputc(',', f);
+        json_write_string(f, "night-mode");
     }
     /* The protocols a catalog import can add by itself, so an app's preview
      * counts exactly what this hub accepts (apps assume older hubs only have

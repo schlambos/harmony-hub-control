@@ -707,6 +707,37 @@ class CodexHubRestClient(
         }
 
     /**
+     * Night mode for the hub light: `GET /api/version` must list the "night-mode" feature (a hub
+     * whose kernel has no light driver, or one older than the feature, doesn't), then
+     * `GET /api/night-mode` says whether it is on. [HubNightMode.Unsupported] for a hub without it;
+     * null when the hub can't be asked.
+     */
+    suspend fun getHubNightMode(endpoint: HubEndpoint): HubNightMode? = withContext(Dispatchers.IO) {
+        try {
+            val version = try {
+                getJson(endpoint, "/api/version")
+            } catch (e: HubApiException) {
+                if (e.statusCode == 404) return@withContext HubNightMode.Unsupported
+                return@withContext null
+            }
+            if (!hubSupportsNightMode(version)) return@withContext HubNightMode.Unsupported
+            parseHubNightMode(getJson(endpoint, "/api/night-mode"))
+        } catch (e: HubApiException) {
+            if (e.statusCode == 404) HubNightMode.Unsupported else null
+        } catch (e: IOException) {
+            null
+        }
+    }
+
+    /** `POST /api/night-mode`: turns night mode on or off and answers the hub's new state. */
+    suspend fun setHubNightMode(endpoint: HubEndpoint, enabled: Boolean): HubNightMode =
+        withContext(Dispatchers.IO) {
+            parseHubNightMode(
+                postJson(endpoint, "/api/night-mode", JsonObject(mapOf("enabled" to JsonPrimitive(enabled))))
+            )
+        }
+
+    /**
      * `POST /api/led`: Flashes or changes the hub's physical front status LED.
      */
     suspend fun setHubLed(endpoint: HubEndpoint, action: String = "fire_command"): JsonObject =
