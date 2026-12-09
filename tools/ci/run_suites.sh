@@ -112,10 +112,12 @@ lua-elite-favorites|luajit $LUA/netservicestarter-elite-favorites-test.lua
 lua-restrictions|luajit $LUA/netservicestarter-restrictions-test.lua
 lua-lan-advertise|luajit $LUA/netservicestarter-lan-advertise-test.lua
 lua-broadcast-wrap|luajit $LUA/netservicestarter-broadcast-wrap-test.lua
+lua-sandbox-globals|luajit $LUA/netservicestarter-sandbox-globals-test.lua
 lua-repeating-log-guard|luajit $LUA/lua-repeating-log-guard-test.lua
 lua-worker-loop|luajit $LUA/codexactivity-worker-loop-test.lua
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua
+engine-boot|sh tools/engine-boot-test/run.sh
 "
 
 quarantined() {
