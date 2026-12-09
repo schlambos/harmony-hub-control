@@ -247,6 +247,84 @@ makes `mtd4` writable for data. U-Boot's second `bootm` points into the
 image tail, so the stock slot-2 fallback is no longer available once installed.
 The Sprint 1b one-shot header erase is disabled.
 
+## Night mode for the front light (#279)
+
+The Hub's light is a red and a green LED on two GPIOs, each on or off (the stock
+driver and this one blink them with a timer). There is no brightness control, so
+it cannot be dimmed. Logitech's `hal` redraws the light on every event, so on the
+stock 2.6.31 kernel "off" would not stay off without patching `hal`, which this
+project does not do. On 6.18 the light is this tree's own driver, so the gate
+sits below `hal`.
+
+**Driver files** (`drivers/harmony_pimento.c`, on `/sys/class/input/input0/`;
+`led`, which `hal` writes, is unchanged):
+
+| file | what it does |
+| --- | --- |
+| `night_mode` (rw, 0 or 1) | While 1, the light shows only the values in the table below that are marked shown. `hal`'s last value is kept, so turning it off shows that value again at once. |
+| `led_find` (rw, 0 to 15) | "Find my hub". Shows that pattern for 10 s whatever night mode says, then returns to the `hal` state. 0 cancels. `hal` never writes it, and a `hal` write during the 10 s is kept but not shown until it ends. Melodious writes the red slow blink (3). |
+| `led_shown` (ro) | The value the light shows now (after the filter and `led_find`). For tests. |
+
+**What `hal` writes to `led`, and what night mode does with it.** Bits as the
+stock driver reads them: bit 0 red lit, bit 1 red blinks, bit 2 green lit, bit 3
+green blinks. Decoded from the stock driver (`re/ghidra/c/kernel_logitech.c`,
+`led_store` and its timer callbacks, lines 1546 to 1662) and from every
+`led_write_led()` call in `hal` (`re/ghidra/c/hal.c`; the same table is in
+`drivers/harmony_pimento_policy.h`, which the driver, the host test and the QEMU
+test share).
+
+| value | light | what writes it | night mode |
+| --- | --- | --- | --- |
+| 0 | dark | the RF test loop only | dark |
+| 1 | red solid | NetworkDown; ConfigSuccess or ConfigFailure with Wi-Fi down (outside extender mode); three state entry actions whose state is **Unknown** (NoConfig, UsbPower and Download are the candidates) | **shown** (error) |
+| 3 | red slow blink | PairingStart (`pairing_start`); two more entry actions whose state is **Unknown** (Sync is a candidate) | **shown** (pairing) |
+| 4 | green solid | NetworkUp; ConfigSuccess or ConfigFailure with Wi-Fi up, or in extender mode | off (idle) |
+| 6 | green flash | IR fired in the Idle state with Wi-Fi up or in extender mode | off (IR fire) |
+| 9 | red flash | IR fired in the Idle state with Wi-Fi down, and in the Start and UsbPower states | off (IR fire) |
+| 10 | red and green alternating fast | pinned onto every `hal` write when factory data is missing | **shown** (hardware error) |
+| 15 | red and green alternating slow | the TdeEnable state; pinned onto every `hal` write in factory test mode | **shown** (factory mode) |
+| 2, 12 | red fast, green slow | the RF test loop only | off |
+| 5, 7, 8, 11, 13, 14 | various | nothing found in `hal` | off, **Unknown** |
+
+Night mode is a whitelist, so a value it does not list, **Unknown** ones
+included, is dark. Which state each of the five state entry actions
+(`0x43a20c` to `0x43a298`) belongs to is **Unknown**: they sit in data tables the
+decompile does not name. Their values (15, 1, 1, 3, 3, 1) are in the table, and
+both 1 and 3 are shown either way. The 6.18 driver draws 6 and 9 as the steady
+colour, where the stock driver left the LED dark for about 0.3 s first; that is
+not changed here.
+
+**Persistence.** Melodious keeps the setting in `/data/codex/night_mode.conf` (`1`
+or `0`, written only when it changes). `/init` reads it from the raw data
+partition (`upper/data/codex/` once migrated) right after the overlay is mounted
+and writes `night_mode` before stock init starts, so the light never shows green
+through the boot. No file, or no `night_mode` file in the driver, leaves the
+light as `hal` drives it. Recovery boots skip it.
+
+**Tests.**
+
+```sh
+cc -Wall -Wextra -Werror -I drivers -o /tmp/pimento_policy_test tests/pimento_policy_test.c && /tmp/pimento_policy_test
+./docker.sh build.sh malta          # builds the real driver and its stand-in GPIOs for the QEMU kernel
+./docker.sh qemu/qemu_test.sh night
+```
+
+`tests/pimento_policy_test.c` is the truth table on the host. `qemu_test.sh night`
+loads this tree's `harmony_pimento.c` unchanged on the QEMU malta kernel
+(`qemu/pimento/harmony_pimento_qemu.c` stands in for the AR9330 GPIOs and reports
+what the light physically shows), loaded by the real `/init` from a staged module
+set. It checks the filter for all 16 values, that the light really stays dark
+(no GPIO edges) through a green idle state and both IR flashes, red solid and
+the pairing blink, the `led_find` bypass (it wins over `hal`, cancels, expires
+after 10 s), restore on off, and over three boots that `/init` applies a saved
+`1` before anything else writes the light, treats `0` as off, and changes only
+`mtd4`.
+
+**Not tested here:** the physical LEDs and `hal` on a hub. QEMU has no AR9330 GPIO
+block and no `hal`, so the driver ran against a stand-in chip. A check on Hub 2
+once its owner says so: dark room, night mode on, the light stays dark through an
+IR activity, a Wi-Fi drop shows red, `find` lights it for 10 s, and a reboot keeps it.
+
 ## Build and validate offline
 
 ```sh

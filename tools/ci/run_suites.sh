@@ -73,6 +73,7 @@ send-problem|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/test_send_problem t
 ir-capture|sh tools/ir-capture-test/run.sh
 ir-edit|sh tools/ir-edit-test/run.sh
 pairing-status|sh tools/pairing-status-test/run.sh
+pimento-policy|cc -Wall -Wextra -Werror -I build/kernel6-sprint1/drivers -o $LOGS/pimento_policy_test build/kernel6-sprint1/tests/pimento_policy_test.c && $LOGS/pimento_policy_test
 pairing-engine|sh tools/pairing-engine-test/run.sh
 bt-pairing-record|sh tools/bt-pairing-record-test/run.sh
 tv-routes-origin|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/test_tv_routes_origin tools/tv-routes-origin-test/test_tv_routes_origin.c && $LOGS/test_tv_routes_origin

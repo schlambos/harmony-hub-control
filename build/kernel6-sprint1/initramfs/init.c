@@ -384,6 +384,46 @@ static int copy_data_resource(const char *name, const char *destination, mode_t 
 	return copy_resource(path, destination, mode);
 }
 
+/*
+ * Night mode for the front light (#279). The Melodious hub API keeps the setting in
+ * /data/codex/night_mode.conf (1 = on; written only when it changes). Re-apply it as soon as the
+ * Pimento driver is loaded, so the light does not show green through the boot. No file, or a
+ * kernel without the driver's night_mode file, leaves the light as hal drives it. Stock hal
+ * knows nothing about it. The data partition is still mounted raw here: the file is in
+ * upper/ once migrated, or at the top level of an unmigrated partition.
+ */
+#define NIGHT_MODE_CONF "data/codex/night_mode.conf"
+
+static void apply_night_mode(void)
+{
+	char path[96], on = 0;
+	struct statx upper;
+	int fd, i, n;
+
+	if (lookup_entry("/data/upper", &upper) == 1 && S_ISDIR(upper.stx_mode))
+		fd = open("/data/upper/" NIGHT_MODE_CONF, O_RDONLY | O_CLOEXEC);
+	else
+		fd = open("/data/" NIGHT_MODE_CONF, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	n = read(fd, &on, 1);
+	close(fd);
+	if (n != 1 || on != '1')
+		return;
+	/* input0 on the Hub; malta has PS/2 devices ahead of the test rig's Pimento */
+	for (i = 0; i < 16; i++) {
+		snprintf(path, sizeof(path), "/sys/class/input/input%d/night_mode", i);
+		fd = open(path, O_WRONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		n = write(fd, "1\n", 2);
+		close(fd);
+		log_message(n == 2 ? "night mode on (the front light shows errors and pairing only)" :
+				     "ERROR: cannot enable night mode");
+		return;
+	}
+}
+
 static int mount_data_rw(void)
 {
 	mtd_info_t info;
@@ -524,6 +564,7 @@ int main(int argc, char **argv)
 		recovery_root(data_mounted, 0, 0, malta, 0);
 	}
 	log_message("mounted stock squashfs with the data partition (mtd4) as the writable upper layer");
+	apply_night_mode();
 	name_bt_uart();
 
 	prepare_wifi();
