@@ -9,8 +9,8 @@ trap 'rm -rf "$dir"' EXIT
 # Source-level guards that a unit test cannot reach: the two Bluetooth
 # shell calls must be timed (B13), and the secret .new files must be
 # created 0600, not chmodded after the fact (B15).
-grep -q 'run_cmd_timed(command, reply, sizeof(reply), BT_CMD_TIMEOUT_MS)' payload/source/codex_webui.c
-grep -q 'run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS)' payload/source/codex_webui.c
+grep -q 'run_cmd_timed(command, reply, sizeof(reply), BT_CMD_TIMEOUT_MS)' payload/source/webui/routes_ir.c
+grep -q 'run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS)' payload/source/webui/routes_bt.c
 grep -q 'open(MQTT_CONFIG ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600)' payload/source/webui/sysconfig.c
 grep -q 'open(WPA_CONFIG ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600)' payload/source/webui/sysconfig.c
 ${CC:-cc} -std=gnu99 -O1 -w -I payload/source \

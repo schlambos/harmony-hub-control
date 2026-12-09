@@ -31,19 +31,19 @@ grep -q 'refusing bthid.report while native HID state is not connected' \
 grep -q 'O_WRONLY | O_CREAT | O_EXCL' \
   "$ROOT/payload/source/codex_bthid_keyboard.c"
 grep -q 'profileRegistered' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_bt.c"
 grep -q 'start_bt_pair_agent' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_bt.c"
 grep -q 'ensure_bt_hid_control_runtime' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_bt.c"
 grep -q 'bt_connection_authenticated' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_bt.c"
 grep -q 'ensure_ir_bluetooth_connection' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_ir.c"
 grep -q 'find_ir_bluetooth_target' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_ir.c"
 grep -q 'bt_preconnect' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_ir.c"
 grep -q 'btConnectionBadge' \
   "$ROOT/payload/source/webui/html_legacy.c"
 grep -q 'btRefreshStatus' \
