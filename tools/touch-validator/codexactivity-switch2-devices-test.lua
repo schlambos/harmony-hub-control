@@ -429,4 +429,52 @@ check("remove succeeds", remRes.ok == true, remRes.error)
 check("HA device still present", #getResource("DeviceList").DevicesWithFeatures == 1)
 check("Switch 2 protocol removed", #getResource("ProtocolList").Protocols == 0)
 
+-- The generic LAN family uses the same transaction, with opaque command and
+-- configuration IDs instead of a URL or LAN address from the descriptor.
+do
+  local dimmer = {
+    entity = "dev1", typeId = "dimmer", name = "Kitchen Dimmer", revision = "rev1",
+    commands = {
+      {name = "Toggle light", value = "toggle", mode = "once"},
+      {name = "Dim Up", value = "raise", mode = "repeatStep"}
+    },
+    inputs = {}, power = {mode = "toggle", toggle = "Toggle light"}
+  }
+  local function save(id, device)
+    return call({id = id, op = "CommitPluginDevices",
+      set = {pluginId = "example.dimmer", devices = {device}}})
+  end
+  local projection = save("plugin-1", dimmer)
+  check("plugin projection succeeds", projection.ok == true, projection.error)
+  local deviceId = projection.devices[1].deviceId
+  local entry = getResource("DeviceList").DevicesWithFeatures[2]
+  check("plugin owns its stable tag and transport", entry.Device.Transport == 64 and
+    entry.Device.AutoDetectedDevice.Id == "melodious-plugin-example.dimmer:" .. deviceId)
+  check("plugin command has an opaque token, raw null, and one-shot mode",
+    entry.Commands[1].Parameters[1].Value == "toggle" and entry.Commands[1].Raw == NULL and
+    entry.Commands[1].Parameters[2].Value == "once")
+  local protocol = getResource("ProtocolList").Protocols[1]
+  check("plugin target is only the loopback ingress with a revision",
+    protocol.ControlSection.Url == "http://127.0.0.1:8097/cmd" and
+    protocol.ControlSection.Body:find('"{pluginRevision}"', 1, true))
+  local other = decodeJson(encodeJson(dimmer))
+  other.entity, other.name = "dev2", "Den Dimmer"
+  check("add another instance", save("plugin-2", other).ok == true)
+  dimmer.revision = "rev2"
+  check("duplicate create cannot overwrite existing instance", save("plugin-3", dimmer).ok == false)
+  dimmer.expectedRevision = "rev1"
+  dimmer.commands[1].name = "Toggle renamed"
+  dimmer.power.toggle = "Toggle renamed"
+  check("settings edit preserves symbolic command identity", save("plugin-4", dimmer).ok == true)
+  local all = getResource("DeviceList").DevicesWithFeatures
+  local seen
+  for _, current in ipairs(all) do
+    if tostring(current.Device["Id-"]) == tostring(deviceId) then seen = current end
+  end
+  check("settings edit keeps other devices and old command labels",
+    #all == 3 and seen and seen.Commands[1]["Id-"] == entry.Commands[1]["Id-"] and
+    seen.Commands[1].Name == "Toggle light")
+  check("stale settings cannot overwrite an edit", save("plugin-5", dimmer).ok == false)
+end
+
 print(string.format("PASS codexactivity-switch2-devices-test (%d checks)", passed))

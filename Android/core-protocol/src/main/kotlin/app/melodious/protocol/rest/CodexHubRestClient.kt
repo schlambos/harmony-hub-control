@@ -41,6 +41,7 @@ import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.Base64
@@ -959,8 +960,14 @@ class CodexHubRestClient(
         path: String,
         text: String,
         client: OkHttpClient = httpClient,
+    ): JsonObject = postRequest(endpoint, path, text.toRequestBody(JSON_MEDIA_TYPE), client)
+
+    private fun postRequest(
+        endpoint: HubEndpoint,
+        path: String,
+        requestBody: RequestBody,
+        client: OkHttpClient = httpClient,
     ): JsonObject {
-        val requestBody = text.toRequestBody(JSON_MEDIA_TYPE)
         val request = Request.Builder()
             .url("${endpoint.baseUrl}$path")
             .header("Cache-Control", "no-store")
@@ -981,6 +988,38 @@ class CodexHubRestClient(
             return parsed ?: JsonObject(mapOf("ok" to JsonPrimitive(true)))
         }
     }
+
+    suspend fun getPlugins(endpoint: HubEndpoint): JsonObject = withContext(Dispatchers.IO) {
+        getJson(endpoint, "/api/plugins/v1")
+    }
+
+    suspend fun getPluginHealth(endpoint: HubEndpoint): JsonObject = withContext(Dispatchers.IO) {
+        getJson(endpoint, "/api/plugins/v1/health")
+    }
+
+    suspend fun getPluginDevices(endpoint: HubEndpoint, pluginId: String): JsonObject =
+        withContext(Dispatchers.IO) {
+            require(Regex("[a-z0-9][a-z0-9_.-]{1,47}").matches(pluginId))
+            getJson(endpoint, "/api/plugins/v1/devices?pluginId=$pluginId")
+        }
+
+    suspend fun savePluginDevice(endpoint: HubEndpoint, values: JsonObject): JsonObject =
+        withContext(Dispatchers.IO) {
+            postJson(endpoint, "/api/plugins/v1/devices", values, writerClient)
+        }
+
+    suspend fun uploadPlugin(endpoint: HubEndpoint, bytes: ByteArray, inspect: Boolean): JsonObject =
+        withContext(Dispatchers.IO) {
+            require(bytes.size <= 256 * 1024)
+            val route = if (inspect) "inspect" else "install"
+            postRequest(endpoint, "/api/plugins/v1/$route", bytes.toRequestBody("application/octet-stream".toMediaType()))
+        }
+
+    suspend fun changePlugin(endpoint: HubEndpoint, id: String, rollback: Boolean): JsonObject =
+        withContext(Dispatchers.IO) {
+            val route = if (rollback) "rollback" else "remove"
+            postJson(endpoint, "/api/plugins/v1/$route", buildJsonObject { put("id", id) })
+        }
 
     /**
      * `GET /api/home-control/devices`: the smart-home devices the Logitech app added (#352). They

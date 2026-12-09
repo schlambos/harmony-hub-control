@@ -1626,6 +1626,12 @@ local ONE_SHOT_COMMANDS = {
 }
 
 local function isOneShotCommand(name)
+  if type(name) == "table" then
+    for _, param in ipairs(type(name.Parameters) == "table" and name.Parameters or {}) do
+      if type(param) == "table" and param.Key == "{pluginMode}" then return param.Value == "once" end
+    end
+    name = name.Name
+  end
   if type(name) ~= "string" or name == "" then return false end
   local key = string.lower(name):gsub("[^%w]", "")
   return ONE_SHOT_COMMANDS[key] == true
@@ -1944,7 +1950,7 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
       -- P11 Option B: one-shot commands get a self-long so the hub fires
       -- exactly once per press (proven S1/S6 on hard and soft rows).
       local longPress = json.null
-      if isOneShotCommand(command.Name) then
+      if isOneShotCommand(command) then
         longPress = commandAction(command, 2)
       end
       hard[#hard + 1] = {
@@ -1994,7 +2000,7 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
         rowLooks[lower] = look
         local action = commandAction(command, 0)
         local longPress = json.null
-        if isOneShotCommand(command.Name) then
+        if isOneShotCommand(command) then
           longPress = commandAction(command, 2)
         end
         if look.functionId and look.functionId > 0 then
@@ -3866,6 +3872,63 @@ local function haList(value)
   return value
 end
 
+-- Plugin-family descriptors stay on a module table to avoid adding chunk
+-- locals to the stock Lua 5.1 writer. The web broker never supplies a URL.
+HA_FAMILY.plugins = {}
+function HA_FAMILY.plugins.id(value, namespaced)
+  if type(value) ~= "string" or #value > 48 then return false end
+  if not namespaced then return value:match("^[a-z0-9][a-z0-9_-]*$") ~= nil end
+  return value:match("^[a-z0-9][a-z0-9_.-]*$") ~= nil and
+    value:find("%.[a-z0-9]") ~= nil and value:find("%.[^a-z0-9]") == nil and
+    value:sub(-1) ~= "."
+end
+
+function HA_FAMILY.plugins.family(set)
+  local id = type(set) == "table" and set.pluginId
+  if not HA_FAMILY.plugins.id(id, true) then return nil end
+  return {
+    plugin = true,
+    tag = "melodious-plugin-" .. id .. ":",
+    protocolName = "Melodious Plugin " .. id,
+    defaultManufacturer = "Melodious Plugin", defaultModel = "LAN device",
+    deviceType = 44, typeName = "Home Appliance", icon = 44,
+    idPattern = "^[a-z0-9][a-z0-9_-]*$", idHint = "a plugin device ID",
+    webhook = "http://127.0.0.1:8097/cmd",
+    protocolBody = '{"plugin":"' .. id .. '","device":"{d}","command":"{c}","revision":"{pluginRevision}"}'
+  }
+end
+
+function HA_FAMILY.plugins.token(entry, key)
+  local device = type(entry) == "table" and entry.Device
+  local tokens = type(device) == "table" and type(device.Tokens) == "table" and device.Tokens.Parameters
+  for _, param in ipairs(type(tokens) == "table" and tokens or {}) do
+    if type(param) == "table" and param.Key == key then return param.Value end
+  end
+end
+
+function HA_FAMILY.plugins.keepCommandLabels(spec, old)
+  local byId, byName, renamed = {}, {}, {}
+  for _, command in ipairs(type(old.Commands) == "table" and old.Commands or {}) do
+    for _, param in ipairs(type(command.Parameters) == "table" and command.Parameters or {}) do
+      if param.Key == "{c}" and type(command.Name) == "string" then
+        byId[param.Value] = command.Name
+        byName[string.lower(command.Name)] = param.Value
+      end
+    end
+  end
+  for _, command in ipairs(spec.commands) do
+    local originalName = byId[command.value] or command.name
+    if byName[string.lower(originalName)] and byName[string.lower(originalName)] ~= command.value then
+      return false
+    end
+    renamed[command.name] = originalName
+    command.name = originalName
+  end
+  for _, input in ipairs(spec.inputs) do input.command = renamed[input.command] end
+  for _, key in ipairs({"on", "off", "toggle"}) do spec.power[key] = renamed[spec.power[key]] end
+  return true
+end
+
 -- Check one device of the set; command references resolve to the spelling
 -- the device itself uses. v1 devices carry {entity}; v2 devices carry
 -- {key, entities = {{alias, entity}}} and command values <alias>:<action>.
@@ -4163,7 +4226,17 @@ local function haDeviceSpecFrom(raw, index, family)
   if not commands or #commands == 0 or #commands > HA_MAX_COMMANDS then
     return nil, label .. ": commands must list 1 to " .. HA_MAX_COMMANDS .. " commands"
   end
-  local byName = {}
+  if family.plugin and (not HA_FAMILY.plugins.id(spec.entity) or #commands > 64) then
+    return nil, label .. ": invalid plugin device ID or command count"
+  end
+  if family.plugin then
+    if not HA_FAMILY.plugins.id(raw.revision) or not HA_FAMILY.plugins.id(raw.typeId) or
+        (raw.expectedRevision ~= nil and not HA_FAMILY.plugins.id(raw.expectedRevision)) then
+      return nil, label .. ": invalid plugin settings revision or device type"
+    end
+    spec.revision, spec.expectedRevision, spec.typeId = raw.revision, raw.expectedRevision, raw.typeId
+  end
+  local byName, byId = {}, {}
   for i, command in ipairs(commands) do
     local name = type(command) == "table" and command.name
     if type(name) ~= "string" or #name > 48 or not string.match(name, "^[%w][%w _%.%+%-]*$") then
@@ -4178,7 +4251,16 @@ local function haDeviceSpecFrom(raw, index, family)
       return nil, label .. ": command " .. name ..
         " needs a value without quotes, backslashes, % or braces"
     end
-    if isV2 then
+    if family.plugin then
+      if not HA_FAMILY.plugins.id(value) or byId[value] then
+        return nil, label .. ": command IDs must be unique plugin tokens"
+      end
+      if command.mode ~= "once" and command.mode ~= "repeatStep" and
+          not (command.mode == "phased" and command.fireFallback == true) then
+        return nil, label .. ": the command must support fire on a remote"
+      end
+      byId[value] = true
+    elseif isV2 then
       local alias = string.match(value, "^([^:]+):(.+)$")
       if not alias or not spec.aliasToEntity[alias] then
         return nil, label .. ": command " .. name ..
@@ -4190,13 +4272,21 @@ local function haDeviceSpecFrom(raw, index, family)
       end
     end
     byName[string.lower(name)] = name
-    spec.commands[i] = {name = name, value = value}
+    spec.commands[i] = {name = name, value = value, mode = family.plugin and command.mode or nil}
   end
   local function commandNamed(name)
     return type(name) == "string" and byName[string.lower(name)] or nil
   end
   local power = raw.power
-  if power == nil or power == json.null then
+  if family.plugin and type(power) == "table" and power.mode == "wakeOnly" then
+    spec.power = {type = 1, on = commandNamed(power.on)}
+    if not spec.power.on then return nil, label .. ": wakeOnly must name an on command" end
+  elseif family.plugin and (type(power) ~= "table" or
+      (power.mode ~= "none" and power.mode ~= "toggle" and power.mode ~= "discrete") or
+      (power.mode == "toggle" and not commandNamed(power.toggle)) or
+      (power.mode == "discrete" and (power.toggle ~= nil or not commandNamed(power.on) or not commandNamed(power.off)))) then
+    return nil, label .. ": invalid plugin power mode"
+  elseif power == nil or power == json.null or (family.plugin and power.mode == "none") then
     spec.power = {type = 0}
   elseif type(power) ~= "table" then
     return nil, label .. ": power must be an object"
@@ -4212,7 +4302,7 @@ local function haDeviceSpecFrom(raw, index, family)
     end
   end
   local inputs = haList(raw.inputs)
-  if not inputs or #inputs > MAX_INPUTS then
+  if not inputs or #inputs > MAX_INPUTS or (family.plugin and #inputs > 16) then
     return nil, label .. ": inputs must list at most " .. MAX_INPUTS .. " inputs"
   end
   local seen = {}
@@ -4244,6 +4334,9 @@ local function haSetFrom(set, family)
     return nil, "devices must be a list of at most " .. HA_MAX_DEVICES .. " devices"
   end
   local out = {devices = {}, webhook = family.webhook or haWebhook(set.webhook)}
+  if family.plugin and #devices ~= 1 then
+    return nil, "a plugin settings change must describe one device"
+  end
   if #devices > 0 and not out.webhook then
     return nil, "webhook must be a plain http:// URL the hub can reach"
   end
@@ -4514,7 +4607,13 @@ local function haDeviceEntry(spec, old, deviceId, protocolId, nextId, now, famil
   device.Manufacturer = spec.manufacturer
   device.ParentDeviceManufacturer = spec.manufacturer
   device.Transport = 64
-  if family.switch2 then
+  if family.plugin then
+    device.Tokens = {Parameters = {
+      {Key = "{d}", Value = spec.entity},
+      {Key = "{pluginRevision}", Value = spec.revision},
+      {Key = "{pluginType}", Value = spec.typeId}
+    }}
+  elseif family.switch2 then
     device.Tokens = {
       Parameters = {
         {Key = "{d}", Value = spec.key or spec.entity},
@@ -4560,6 +4659,9 @@ local function haDeviceEntry(spec, old, deviceId, protocolId, nextId, now, famil
       CommandTypeId = "",
       IsLearned = false
     }
+    if family.plugin then
+      entry.Commands[i].Parameters[2] = {Key = "{pluginMode}", Value = command.mode}
+    end
   end
   if type(entry.DeviceFeatures) ~= "table" then
     entry.DeviceFeatures = {}
@@ -4675,6 +4777,9 @@ local function commitHaDevices(request, family)
     local device = type(entry) == "table" and entry.Device or {}
     local entity = isHaDevice(entry, family) and haEntityOf(entry) or nil
     if entity then
+      if family.plugin and entity ~= set.devices[1].entity and type(device.Name) == "string" then
+        otherNames[string.lower(device.Name)] = true
+      end
       if not ownedByEntity[entity] then
         ownedOrder[#ownedOrder + 1] = entity
       end
@@ -4735,6 +4840,10 @@ local function commitHaDevices(request, family)
     -- Exact key match first; otherwise the first old device whose {d}
     -- equals an entity of the spec (v1 migration, in spec order).
     local old = owned[key]
+    if family.plugin and (HA_FAMILY.plugins.token(old, "{pluginRevision}") ~= spec.expectedRevision or
+        (old and HA_FAMILY.plugins.token(old, "{pluginType}") ~= spec.typeId)) then
+      return {ok = false, localOnly = true, error = "plugin settings changed; reload and try again"}
+    end
     local migratedFrom
     if old and spec.key and haIsV1Entry(old, spec) then
       migratedFrom = haEntityOf(old)
@@ -4764,6 +4873,8 @@ local function commitHaDevices(request, family)
       androidTvResolveInputs(spec, family, old)
     elseif family.webos then
       webosResolveInputsAndApps(spec, family, old)
+    elseif old and family.plugin and not HA_FAMILY.plugins.keepCommandLabels(spec, old) then
+      return {ok = false, localOnly = true, error = "an existing command label belongs to another plugin command"}
     end
     local deviceId
     if old then
@@ -4949,6 +5060,9 @@ local function commitHaDevices(request, family)
   for _, entity in ipairs(ownedOrder) do
     local entry = ownedByEntity[entity]
     if entry and entry ~= true and not wanted[entity] then
+      if family.plugin then
+        kept[#kept + 1] = entry
+      else
       local deviceId = normalizedId(entry.Device["Id-"])
       local ref = refs[deviceId]
       if ref then
@@ -4976,6 +5090,7 @@ local function commitHaDevices(request, family)
       else
         result.removed[#result.removed + 1] = tostring(entry.Device.Name)
         gone[#gone + 1] = deviceId
+      end
       end
     end
   end
@@ -6011,6 +6126,10 @@ local function processRequest(raw)
     response = commitHaDevices(request, SWITCH2_FAMILY)
   elseif request.op == "CommitWebOsDevices" then
     response = commitHaDevices(request, WEBOS_FAMILY)
+  elseif request.op == "CommitPluginDevices" then
+    local family = HA_FAMILY.plugins.family(request.set)
+    response = family and commitHaDevices(request, family) or
+      {ok = false, localOnly = true, error = "invalid plugin ID"}
   elseif request.op == "CommitBtDevices" then
     response = commitHaDevices(request, BT_FAMILY)
   elseif request.op == "CommitDeviceScreen" then

@@ -1,0 +1,486 @@
+#define _GNU_SOURCE
+#include "wire.h"
+#include "supervisor.h"
+#include "package.h"
+#include "store.h"
+
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+#define FLASH_FLOOR (1536 * 1024)
+#define STAGE_MARGIN (32 * 1024)
+#define PATH_CAP 256
+
+struct package {
+    size_t size, manifest_len;
+    char id[PLUGIN_ID_SIZE];
+    unsigned char *bytes;
+};
+
+static int plain_string(const struct semantic_json_doc *doc, int node, size_t cap)
+{
+    if (!plugin_json_type(doc, node, SEMANTIC_JSON_STRING)) return 0;
+    const struct semantic_json_node *n = &doc->nodes[node];
+    size_t len = n->end - n->start;
+    return len > 0 && len <= cap && !memchr(doc->text + n->start, '\\', len);
+}
+
+static int string_field(const struct semantic_json_doc *doc, int node,
+                        const char *field, const char *value)
+{
+    return plugin_json_eq(doc, plugin_field(doc, node, field), SEMANTIC_JSON_STRING, value);
+}
+
+static int first(const struct semantic_json_doc *doc, int node, int type)
+{
+    return plugin_json_type(doc, node, type) ? doc->nodes[node].first_child : -1;
+}
+
+static int list_ids(const struct semantic_json_doc *doc, int array, unsigned max)
+{
+    if (!plugin_json_type(doc, array, SEMANTIC_JSON_ARRAY)) return 0;
+    char id[PLUGIN_ID_SIZE];
+    unsigned count = 0;
+    for (int item = doc->nodes[array].first_child; item >= 0; item = doc->nodes[item].next_sibling) {
+        int field = plugin_field(doc, item, "id");
+        if (++count > max || !plugin_json_id(doc, field, id, 0)) return 0;
+        for (int prev = doc->nodes[array].first_child; prev != item; prev = doc->nodes[prev].next_sibling) {
+            if (string_field(doc, prev, "id", id)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int field_schema(const struct semantic_json_doc *doc, int list, int nested)
+{
+    if (!list_ids(doc, list, nested ? 12 : 32)) return 0;
+    for (int f = doc->nodes[list].first_child; f >= 0; f = doc->nodes[f].next_sibling) {
+        static const char *const kinds[] = {
+            "text", "ip", "mac", "number", "boolean", "enum", "secret",
+            "code", "rows", "readOnly", "action"
+        };
+        size_t i;
+        int kind = plugin_field(doc, f, "kind");
+        for (i = 0; i < sizeof(kinds) / sizeof(*kinds); i++) {
+            if (plugin_json_eq(doc, kind, SEMANTIC_JSON_STRING, kinds[i])) break;
+        }
+        if (i == sizeof(kinds) / sizeof(*kinds) ||
+            !plain_string(doc, plugin_field(doc, f, "label"), 64)) return 0;
+        /* Secret reuse needs a stable instance identity; rows have positions. */
+        if (nested && string_field(doc, f, "kind", "secret")) return 0;
+        if (string_field(doc, f, "kind", "rows")) {
+            unsigned max = plugin_json_uint(doc, plugin_field(doc, f, "maxRows"), 0);
+            if (nested || !max || max > 16 || !field_schema(doc, plugin_field(doc, f, "fields"), 1))
+                return 0;
+        }
+        if (string_field(doc, f, "kind", "enum")) {
+            int choices = plugin_field(doc, f, "choices");
+            if (!list_ids(doc, choices, 32)) return 0;
+            for (int choice = doc->nodes[choices].first_child; choice >= 0;
+                 choice = doc->nodes[choice].next_sibling) {
+                if (!plain_string(doc, plugin_field(doc, choice, "label"), 64)) return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int has_fire(const struct semantic_json_doc *doc, int commands, int target)
+{
+    char id[PLUGIN_ID_SIZE];
+    if (!plugin_json_id(doc, target, id, 0)) return 0;
+    for (int c = doc->nodes[commands].first_child; c >= 0; c = doc->nodes[c].next_sibling) {
+        if (string_field(doc, c, "id", id))
+            return !string_field(doc, c, "mode", "phased") ||
+                plugin_json_type(doc, plugin_field(doc, c, "fireFallback"), SEMANTIC_JSON_TRUE);
+    }
+    return 0;
+}
+
+static int type_valid(const struct semantic_json_doc *doc, int type)
+{
+    int commands = plugin_field(doc, type, "commands");
+    int inputs = plugin_field(doc, type, "inputs");
+    if (!plain_string(doc, plugin_field(doc, type, "label"), 64) ||
+        !list_ids(doc, commands, 64) || doc->nodes[commands].first_child < 0 ||
+        !list_ids(doc, inputs, 16) || !field_schema(doc, plugin_field(doc, type, "state"), 0) ||
+        !field_schema(doc, plugin_field(doc, type, "settings"), 0)) return 0;
+    for (int c = doc->nodes[commands].first_child; c >= 0; c = doc->nodes[c].next_sibling) {
+        int label = plugin_field(doc, c, "label");
+        if (!plain_string(doc, label, 48) ||
+            (!string_field(doc, c, "mode", "once") && !string_field(doc, c, "mode", "repeatStep") &&
+             !string_field(doc, c, "mode", "phased"))) return 0;
+        const struct semantic_json_node *literal = &doc->nodes[label];
+        const char *value = doc->text + literal->start;
+        size_t len = literal->end - literal->start;
+        if (!isalnum((unsigned char)value[0])) return 0;
+        for (size_t i = 1; i < len; i++) {
+            if (!isalnum((unsigned char)value[i]) && !strchr(" _.+-", value[i])) return 0;
+        }
+        for (int prev = doc->nodes[commands].first_child; prev != c; prev = doc->nodes[prev].next_sibling) {
+            const struct semantic_json_node *other = &doc->nodes[plugin_field(doc, prev, "label")];
+            if (other->end - other->start == len &&
+                !strncasecmp(value, doc->text + other->start, len)) return 0;
+        }
+    }
+    for (int i = doc->nodes[inputs].first_child; i >= 0; i = doc->nodes[i].next_sibling) {
+        if (!plain_string(doc, plugin_field(doc, i, "label"), 64) ||
+            !has_fire(doc, commands, plugin_field(doc, i, "commandId"))) return 0;
+    }
+    int power = plugin_field(doc, type, "power");
+    if (string_field(doc, power, "mode", "none")) return 1;
+    if (string_field(doc, power, "mode", "toggle"))
+        return has_fire(doc, commands, plugin_field(doc, power, "toggle"));
+    int on = plugin_field(doc, power, "on");
+    if (!has_fire(doc, commands, on)) return 0;
+    if (string_field(doc, power, "mode", "wakeOnly")) return 1;
+    int off = plugin_field(doc, power, "off");
+    char id[PLUGIN_ID_SIZE];
+    return string_field(doc, power, "mode", "discrete") && has_fire(doc, commands, off) &&
+        plugin_json_id(doc, on, id, 0) && !plugin_json_eq(doc, off, SEMANTIC_JSON_STRING, id);
+}
+
+static int manifest_valid(struct package *p)
+{
+    struct semantic_json_doc doc;
+    if (!plugin_json(&doc, (const char *)p->bytes + 8, p->manifest_len)) return 0;
+    int protocol = plugin_field(&doc, 0, "protocol");
+    int caps = plugin_field(&doc, 0, "capabilities");
+    int types = plugin_field(&doc, 0, "types");
+    int ok = plugin_json_id(&doc, plugin_field(&doc, 0, "id"), p->id, 1) &&
+        plain_string(&doc, plugin_field(&doc, 0, "name"), 64) &&
+        plain_string(&doc, plugin_field(&doc, 0, "publisher"), 64) &&
+        plain_string(&doc, plugin_field(&doc, 0, "version"), 32) &&
+        string_field(&doc, 0, "target", "mips-linux-musleabi") &&
+        plugin_json_uint(&doc, plugin_field(&doc, protocol, "major"), 0) == 1 &&
+        plugin_json_uint(&doc, plugin_field(&doc, protocol, "minMinor"), 1) == 0 &&
+        plugin_json_uint(&doc, plugin_field(&doc, protocol, "maxMinor"), 256) <= 255 &&
+        plugin_json_type(&doc, caps, SEMANTIC_JSON_ARRAY) &&
+        list_ids(&doc, types, 4) && doc.nodes[types].first_child >= 0;
+    unsigned cap_count = 0;
+    for (int c = first(&doc, caps, SEMANTIC_JSON_ARRAY); ok && c >= 0; c = doc.nodes[c].next_sibling) {
+        ok = ++cap_count <= 3 && (plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "lan") ||
+             plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "discovery") ||
+             plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "pairing"));
+    }
+    for (int t = first(&doc, types, SEMANTIC_JSON_ARRAY); ok && t >= 0; t = doc.nodes[t].next_sibling)
+        ok = type_valid(&doc, t);
+    free(doc.nodes);
+    return ok;
+}
+
+static unsigned u16(const unsigned char *data)
+{
+    return (unsigned)data[0] << 8 | data[1];
+}
+
+static int valid_executable(const unsigned char *elf, size_t len)
+{
+    if (len < 52 || memcmp(elf, "\177ELF\1\2\1", 7) ||
+        u16(elf + 16) != ET_EXEC || u16(elf + 18) != EM_MIPS ||
+        plugin_get_u32(elf + 20) != EV_CURRENT || u16(elf + 40) != 52 ||
+        u16(elf + 42) != 32) return 0;
+    uint32_t flags = plugin_get_u32(elf + 36);
+    unsigned arch = flags >> 28;
+    if ((arch != 5 && arch != 7) || (flags & 0x0000f020) != 0x1000) return 0;
+    size_t start = plugin_get_u32(elf + 28);
+    unsigned headers = u16(elf + 44);
+    if (start > len || headers < 1 || headers > 32 || len - start < headers * 32) return 0;
+    int soft = 0, entry_ok = 0;
+    uint32_t entry = plugin_get_u32(elf + 24);
+    for (unsigned i = 0; i < headers; i++) {
+        const unsigned char *ph = elf + start + i * 32;
+        uint32_t kind = plugin_get_u32(ph);
+        size_t offset = plugin_get_u32(ph + 4);
+        size_t size = plugin_get_u32(ph + 16);
+        if (offset > len || size > len - offset || kind == PT_INTERP || kind == PT_DYNAMIC)
+            return 0;
+        if (kind == PT_LOAD && (plugin_get_u32(ph + 24) & PF_X)) {
+            uint32_t address = plugin_get_u32(ph + 8);
+            if (entry >= address && entry - address < size) entry_ok = 1;
+        }
+        /* PT_MIPS_ABIFLAGS, .MIPS.abiflags fp_abi = Val_GNU_MIPS_ABI_FP_SOFT. */
+        if (kind == 0x70000003U) {
+            if (soft || size < 24 || elf[offset + 7] != 3) return 0;
+            soft = 1;
+        }
+    }
+    return soft && entry_ok;
+}
+
+static const char *read_package(const char *path, struct package *p)
+{
+    int fd = strcmp(path, "-") == 0 ? dup(STDIN_FILENO) : open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return "package_unreadable";
+    p->bytes = malloc(PLUGIN_PACKAGE_MAX + 1);
+    if (!p->bytes) {
+        close(fd);
+        return "out_of_memory";
+    }
+    ssize_t n = 0;
+    while (p->size < PLUGIN_PACKAGE_MAX + 1) {
+        n = read(fd, p->bytes + p->size, PLUGIN_PACKAGE_MAX + 1 - p->size);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR && !plugin_stopping) continue;
+            break;
+        }
+        p->size += (size_t)n;
+    }
+    close(fd);
+    if (p->size > PLUGIN_PACKAGE_MAX) return "package_too_large";
+    if (n < 0) return "package_unreadable";
+    if (p->size < 8 || memcmp(p->bytes, "MPK1", 4)) return "bad_package";
+    p->manifest_len = plugin_get_u32(p->bytes + 4);
+    if (!p->manifest_len || p->manifest_len > PLUGIN_MANIFEST_MAX || p->manifest_len > p->size - 8 ||
+        !manifest_valid(p)) return "bad_manifest";
+    size_t offset = p->manifest_len + 8;
+    if (!valid_executable(p->bytes + offset, p->size - offset)) return "wrong_architecture";
+    return NULL;
+}
+
+static int make_directory(const char *path)
+{
+    return mkdir(path, 0700) == 0 || (errno == EEXIST && plugin_runtime_dir(path));
+}
+
+static int sync_dir(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    int rc = fsync(fd);
+    int error = errno;
+    close(fd);
+    /* Old JFFS2 may not implement directory fsync. File fsync is required. */
+    return rc == 0 || error == EINVAL || error == EOPNOTSUPP;
+}
+
+static int write_once(const char *path, const void *data, size_t size, mode_t mode)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
+    if (fd < 0) return 0;
+    size_t n = 0;
+    while (n < size && !plugin_stopping) {
+        ssize_t sent = write(fd, (const char *)data + n, size - n);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) break;
+        n += (size_t)sent;
+    }
+    int ok = n == size && fchmod(fd, mode) == 0 && fsync(fd) == 0;
+    if (close(fd) < 0) ok = 0;
+    if (!ok) unlink(path);
+    return ok;
+}
+
+struct paths {
+    char registry[PATH_CAP], record[PATH_CAP], slots[PATH_CAP], owner[PATH_CAP];
+};
+
+static int package_paths(struct paths *p, const char *root, const char *id, unsigned index)
+{
+    return snprintf(p->registry, sizeof(p->registry), "%s/registry", root) < (int)sizeof(p->registry) &&
+        snprintf(p->record, sizeof(p->record), "%s/%u", p->registry, index) < (int)sizeof(p->record) &&
+        snprintf(p->slots, sizeof(p->slots), "%s/slots", root) < (int)sizeof(p->slots) &&
+        snprintf(p->owner, sizeof(p->owner), "%s/%s", p->slots, id) < (int)sizeof(p->owner);
+}
+
+static int generation_path(char *out, size_t cap, const struct paths *p, unsigned version)
+{
+    return snprintf(out, cap, "%s/%u", p->owner, version) < (int)cap;
+}
+
+static int remove_slot(const char *jail)
+{
+    struct stat st;
+    if (lstat(jail, &st) < 0 && errno == ENOENT) return 1;
+    if (!plugin_runtime_dir(jail)) return 0;
+    char path[PATH_CAP];
+    if (snprintf(path, sizeof(path), "%s/worker", jail) >= (int)sizeof(path) ||
+        (unlink(path) < 0 && errno != ENOENT)) return 0;
+    if (snprintf(path, sizeof(path), "%s/manifest.json", jail) >= (int)sizeof(path) ||
+        (unlink(path) < 0 && errno != ENOENT)) return 0;
+    return rmdir(jail) == 0;
+}
+
+static int publish(const struct paths *p, const char *id, unsigned active, unsigned previous)
+{
+    char temp[PATH_CAP], line[80];
+    if (snprintf(temp, sizeof(temp), "%s.new", p->record) >= (int)sizeof(temp)) return 0;
+    if (unlink(temp) < 0 && errno != ENOENT) return 0;
+    int n = snprintf(line, sizeof(line), "%s %u %u\n", id, active, previous);
+    if (!write_once(temp, line, (size_t)n, 0600)) return 0;
+    if (plugin_stopping || rename(temp, p->record) < 0) {
+        unlink(temp);
+        return 0;
+    }
+    /* After rename, readers may already select this slot. Do not undo it by
+       deleting the candidate if the directory's post-commit sync fails. */
+    return sync_dir(p->registry) ? 1 : 2;
+}
+
+static unsigned free_slot(const char *root, const char *id, unsigned *active, unsigned *previous)
+{
+    unsigned vacant = PLUGIN_WORKERS;
+    *active = *previous = 0;
+    for (unsigned i = 0; i < PLUGIN_WORKERS; i++) {
+        char found[PLUGIN_ID_SIZE];
+        unsigned a, b;
+        if (!plugin_read_record(root, i, found, &a, &b)) {
+            if (vacant == PLUGIN_WORKERS) vacant = i;
+        } else if (!strcmp(id, found)) {
+            *active = a;
+            *previous = b;
+            return i;
+        }
+    }
+    return vacant;
+}
+
+static int stage(const char *jail, const struct package *p)
+{
+    char path[PATH_CAP];
+    size_t offset = p->manifest_len + 8;
+    return make_directory(jail) &&
+        snprintf(path, sizeof(path), "%s/worker", jail) < (int)sizeof(path) &&
+        write_once(path, p->bytes + offset, p->size - offset, 0555) &&
+        snprintf(path, sizeof(path), "%s/manifest.json", jail) < (int)sizeof(path) &&
+        write_once(path, p->bytes + 8, p->manifest_len, 0400) &&
+        chmod(jail, 0555) == 0 && sync_dir(jail);
+}
+
+static const char *install(const char *root, const struct paths *paths, struct package *p,
+                           unsigned active, unsigned previous)
+{
+    struct statvfs space;
+    if (statvfs(root, &space) != 0) return "capacity_unknown";
+    uint64_t free_bytes = (uint64_t)space.f_bavail * space.f_frsize;
+    if (free_bytes < FLASH_FLOOR + STAGE_MARGIN + p->size) return "low_flash";
+    if (!make_directory(paths->registry) || !make_directory(paths->slots) ||
+        !make_directory(paths->owner) || !sync_dir(root) || !sync_dir(paths->slots))
+        return "staging_failed";
+    unsigned next = 1;
+    while (next == active || next == previous) next++;
+    char candidate[PATH_CAP];
+    if (!generation_path(candidate, sizeof(candidate), paths, next) || !remove_slot(candidate))
+        return "staging_failed";
+    const char *error = NULL;
+    int published = 0;
+    if (!stage(candidate, p) || !sync_dir(paths->owner)) error = "staging_failed";
+    else if (!plugin_probe(candidate)) error = "health_failed";
+    else if (!(published = publish(paths, p->id, next, active))) error = "activation_failed";
+    if (error) remove_slot(candidate);
+    else if (published == 1 && previous && generation_path(candidate, sizeof(candidate), paths, previous))
+        remove_slot(candidate);
+    return error;
+}
+
+static int list_packages(const char *root)
+{
+    const char *separator = "";
+    fputs("{\"ok\":true,\"plugins\":[", stdout);
+    for (unsigned i = 0; i < PLUGIN_WORKERS; i++) {
+        char id[PLUGIN_ID_SIZE], jail[PATH_CAP], path[PATH_CAP];
+        unsigned active, previous;
+        struct paths paths;
+        if (!plugin_read_record(root, i, id, &active, &previous) ||
+            !package_paths(&paths, root, id, i) || !generation_path(jail, sizeof(jail), &paths, active) ||
+            snprintf(path, sizeof(path), "%s/manifest.json", jail) >= (int)sizeof(path)) continue;
+        FILE *f = fopen(path, "rb");
+        if (!f) continue;
+        char *manifest = malloc(PLUGIN_MANIFEST_MAX + 1);
+        if (!manifest) {
+            fclose(f);
+            break;
+        }
+        size_t n = fread(manifest, 1, PLUGIN_MANIFEST_MAX + 1, f);
+        fclose(f);
+        struct semantic_json_doc doc;
+        if (n <= PLUGIN_MANIFEST_MAX && plugin_json(&doc, manifest, n)) {
+            printf("%s{\"manifest\":%.*s,\"rollback\":%s}", separator, (int)n, manifest,
+                   previous ? "true" : "false");
+            separator = ",";
+            free(doc.nodes);
+        }
+        free(manifest);
+    }
+    puts("]}");
+    return 0;
+}
+
+static int response(const char *error)
+{
+    if (error) {
+        printf("{\"ok\":false,\"error\":\"%s\"}\n", error);
+        return 1;
+    }
+    puts("{\"ok\":true}");
+    return 0;
+}
+
+int plugin_package_main(int argc, char **argv, const char *root, int memory_ok)
+{
+    if (argc == 2 && !strcmp(argv[1], "--list")) return list_packages(root);
+    if (argc != 3 || geteuid() != 0) return response("invalid_operation");
+    int inspect = !strcmp(argv[1], "--inspect");
+    int installing = !strcmp(argv[1], "--install");
+    int rollback = !strcmp(argv[1], "--rollback");
+    int removing = !strcmp(argv[1], "--remove");
+    if (!inspect && !installing && !rollback && !removing) return response("invalid_operation");
+
+    struct package p = {0};
+    const char *error = NULL;
+    if (installing || inspect) {
+        error = read_package(argv[2], &p);
+        if (error || inspect) {
+            if (!error) printf("{\"ok\":true,\"size\":%zu,\"manifest\":%.*s}\n", p.size,
+                               (int)p.manifest_len, p.bytes + 8);
+            free(p.bytes);
+            return error ? response(error) : 0;
+        }
+    } else if (plugin_id_valid(argv[2], 1)) {
+        strcpy(p.id, argv[2]);
+    } else {
+        return response("invalid_plugin_id");
+    }
+    int lock = -1;
+    char path[PATH_CAP];
+    if (!memory_ok) error = "insufficient_memory";
+    else if ((lock = open(PLUGIN_INSTALL_LOCK,
+                          O_WRONLY | O_CREAT | O_NOFOLLOW, 0600)) < 0) error = "storage_unavailable";
+    else if (flock(lock, LOCK_EX | LOCK_NB) < 0) error = "package_busy";
+    else if (!make_directory(root)) error = "storage_unavailable";
+    if (!error) {
+        unsigned active, previous;
+        unsigned index = free_slot(root, p.id, &active, &previous);
+        struct paths paths;
+        if (index >= PLUGIN_WORKERS) error = "plugin_limit";
+        else if (!package_paths(&paths, root, p.id, index)) error = "storage_unavailable";
+        else if (installing) error = install(root, &paths, &p, active, previous);
+        else if (!active) error = "not_installed";
+        else if (rollback) {
+            if (!previous || !generation_path(path, sizeof(path), &paths, previous))
+                error = "no_previous_version";
+            else if (!plugin_probe(path)) error = "health_failed";
+            else if (!publish(&paths, p.id, previous, active)) error = "activation_failed";
+        } else if (unlink(paths.record) < 0) {
+            error = "removal_failed";
+        } else if (sync_dir(paths.registry)) {
+            for (unsigned slot = 1; slot <= 3; slot++) {
+                if (generation_path(path, sizeof(path), &paths, slot)) remove_slot(path);
+            }
+            rmdir(paths.owner);
+            sync_dir(paths.slots);
+        }
+    }
+    if (lock >= 0) close(lock);
+    free(p.bytes);
+    return response(error);
+}

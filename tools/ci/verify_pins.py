@@ -46,6 +46,7 @@ PINNED_BINARIES = {
     "codex_webos": "payload/bin/codex_webos",
     "codex_webui": "payload/bin/codex_webui",
     "dropbearmulti": "payload/bin/dropbearmulti",
+    "plugin-service": "payload/bin/plugin-service",
 }
 
 #: payload/bin files that are lists, not binaries

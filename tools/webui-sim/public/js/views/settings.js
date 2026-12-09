@@ -22,6 +22,7 @@ const SIM = globalThis.HARMONY_SIM === true;
 const PAGES = [
   ["remotes", "Remotes", "Pair a Harmony remote and set its buttons"],
   ["bluetooth", "Bluetooth keyboard", ""],
+  ["plugins", "Plugins", "Install and manage LAN device plugins"],
   ["mqtt", "MQTT", "Home Assistant bridge"],
   ["wifi", "Wi-Fi", "The network your hub joins"],
   ["backup", "Backup", "Download or restore your hub's setup"],

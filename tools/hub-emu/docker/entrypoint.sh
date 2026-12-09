@@ -84,6 +84,12 @@ EOF
 chmod 0755 /bin/busybox
 install -m 0755 /opt/hub/stubs/codex_hal_ltcp /data/codex/bin/codex_hal_ltcp
 install -m 0755 /opt/hub/stubs/codex_hbus /data/codex/bin/codex_hbus
+cat > /data/codex/bin/plugin-service <<'EOF'
+#!/bin/sh
+exec qemu-mips /opt/hub/bin/plugin-service.mips "$@"
+EOF
+chmod 0755 /data/codex/bin/plugin-service
+/data/codex/bin/plugin-service &
 
 python3 /opt/hub/engine-emu.py &
 

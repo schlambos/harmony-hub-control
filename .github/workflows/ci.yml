@@ -48,12 +48,17 @@ jobs:
           apt-get update -q
           apt-get install -y -q --no-install-recommends \
             bzip2 ca-certificates file gcc git libc6-dev make patch \
-            python3 python3-pyelftools unzip wget xz-utils
+            python3 python3-pyelftools qemu-user unzip wget xz-utils
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Let git read the checkout inside the container
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Every pin matches its committed file
         run: python3 tools/ci/verify_pins.py
+      - name: Plugin ingress stays available across worker failures
+        run: |
+          cc -static -Os -o /tmp/plugin-fixture tools/plugins/fixture_worker.c
+          python3 tools/plugins/test_ingress.py --worker /tmp/plugin-fixture --production-layout \
+            qemu-mips payload/bin/plugin-service
       - name: Cache the toolchain and source tarballs
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
