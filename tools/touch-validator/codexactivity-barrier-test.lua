@@ -145,8 +145,8 @@ check("an oversleeping blockingSleep still ends by the clock",
 
 -- codex_webui's whole-transaction wait, read from its source, must leave room
 -- for the resource writes and the engine reload on top of this wait.
-local source = assert(io.open(repoRoot .. "/payload/source/codex_webui.c", "rb")):read("*a")
-local body = source:match("static int offline_writer_request%((.-)\nout:")
+local source = assert(io.open(repoRoot .. "/payload/source/webui/engine.c", "rb")):read("*a")
+local body = source:match("int offline_writer_request%((.-)\nout:")
 local attempts = body and tonumber(body:match("attempt < (%d+);"))
 local stepMs = body and tonumber(body:match("usleep%((%d+) %* 1000%)"))
 local webuiMs = attempts and stepMs and attempts * stepMs

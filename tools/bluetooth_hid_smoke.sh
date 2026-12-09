@@ -12,8 +12,11 @@ CC_BIN=${CC:-cc}
 
 "$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
   "$ROOT/payload/source/codex_hal_ltcp.c"
-"$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
-  "$ROOT/payload/source/codex_webui.c"
+for _src in $(cat "$ROOT/payload/source/webui/SOURCES"); do
+  "$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
+    -I "$ROOT/payload/source" -I "$ROOT/payload/source/webui" \
+    "$ROOT/$_src"
+done
 "$CC_BIN" -std=gnu99 -Wall -Wextra -fsyntax-only \
   "$ROOT/payload/source/codex_bt_pair_agent.c"
 
@@ -30,23 +33,23 @@ grep -q 'refusing bthid.report while native HID state is not connected' \
 grep -q 'O_WRONLY | O_CREAT | O_EXCL' \
   "$ROOT/payload/source/codex_bthid_keyboard.c"
 grep -q 'profileRegistered' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_bt.c"
 grep -q 'start_bt_pair_agent' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_bt.c"
 grep -q 'ensure_bt_hid_control_runtime' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_bt.c"
 grep -q 'bt_connection_authenticated' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_bt.c"
 grep -q 'ensure_ir_bluetooth_connection' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_ir.c"
 grep -q 'find_ir_bluetooth_target' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_ir.c"
 grep -q 'bt_preconnect' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/routes_ir.c"
 grep -q 'btConnectionBadge' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/html_legacy.c"
 grep -q 'btRefreshStatus' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/html_legacy.c"
 grep -q -- '--hid-control-daemon' \
   "$ROOT/payload/source/codex_bt_pair_agent.c"
 grep -q 'HID_TRANS_GET_REPORT' \
@@ -81,7 +84,7 @@ grep -q '%s exit status=%d' \
 ! grep -q 'link-key peer=%s key=' \
   "$ROOT/payload/source/codex_bt_pair_agent.c"
 grep -q 'codex-bt-hid-control.pid' \
-  "$ROOT/payload/source/codex_webui.c"
+  "$ROOT/payload/source/webui/config_paths.h"
 grep -q -- '--hid-control-daemon' \
   "$ROOT/payload/scripts/init.sh"
 grep -q 'codex-bt-hid-control.pid' \

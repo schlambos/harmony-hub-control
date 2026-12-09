@@ -120,7 +120,7 @@ def main():
         event_log = os.path.join(work, "events.log")
         with open(auth_conf, "w") as f:
             f.write("enabled=1\nusername=admin\npassword=secret123\n")
-        subprocess.run(cc + ["-std=gnu99", "-O1", "-w", "-I", os.path.join(ROOT, "payload/source"),
+        subprocess.run(cc + ["-std=gnu99", "-O1", "-w", "-I", os.path.join(ROOT, "payload/source"), "-I", os.path.join(ROOT, "payload/source/webui"),
                              '-DWEBUI_AUTH_CONFIG="%s"' % auth_conf,
                              '-DBT_DEVICE_STORE="%s"' % bt_store,
                              '-DBT_WEBHOOK_LOCK_FILE="%s"' % bt_lock,
@@ -438,7 +438,7 @@ print('{"id":1,"code":200}')
 
             # Reviewer finding 2: lock open failure must fail closed and send 0 keystrokes!
             bad_lock_exe = os.path.join(work, "harness_bad_lock")
-            subprocess.run(cc + ["-std=gnu99", "-O1", "-w", "-I", os.path.join(ROOT, "payload/source"),
+            subprocess.run(cc + ["-std=gnu99", "-O1", "-w", "-I", os.path.join(ROOT, "payload/source"), "-I", os.path.join(ROOT, "payload/source/webui"),
                                  '-DWEBUI_AUTH_CONFIG="%s"' % auth_conf,
                                  '-DBT_DEVICE_STORE="%s"' % bt_store,
                                  '-DBT_WEBHOOK_LOCK_FILE="%s/no_such_dir/lock"' % work,

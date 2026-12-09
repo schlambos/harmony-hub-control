@@ -1260,7 +1260,7 @@ class CableTests(SandboxCleanup):
 
     def test_the_service_lock_is_not_the_web_apps_flock_file(self):
         import re
-        webui = (REPO / "payload/source/codex_webui.c").read_text()
+        webui = (REPO / "payload/source/webui/routes_network.c").read_text()
         flock = re.search(r'#define USB_ETH_LOCK\s+"([^"]+)"', webui).group(1)
         svc = re.search(r'^LOCK_DIR=\$\{USBETH_LOCK_DIR:-\$RUN_DIR/([^}]+)\}$', SERVICE.read_text(), re.M).group(1)
         self.assertNotEqual(flock, "/var/run/" + svc)

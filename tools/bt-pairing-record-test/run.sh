@@ -6,7 +6,7 @@
 set -e
 dir=$(mktemp -d "${TMPDIR:-/tmp}/codex-bt-pairing-record.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
-${CC:-cc} -std=gnu99 -O1 -w -I payload/source \
+${CC:-cc} -std=gnu99 -O1 -w -I payload/source -I payload/source/webui \
   -DTEST_DIR="\"$dir\"" \
   -DDEVICE_LIST="\"$dir/DeviceList.json\"" \
   -DENGINE_BT_SETTINGS="\"$dir/engine/settings\"" \

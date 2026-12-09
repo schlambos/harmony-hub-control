@@ -31,13 +31,10 @@ LUA=tools/touch-validator
 # - installer-contract's turn-off tests boot the hub's rcS.local with the
 #   host's tools. Its stock lines use ${TDE:0:1} and a sed script that dash
 #   and GNU sed reject (the hub's BusyBox and macOS accept both).
-# - sim's ha-state harness compiles codex_webui.c with -std=c99, which hides
-#   strdup, O_CLOEXEC and useconds_t under glibc.
 SIM_SKIP="" INSTALLER_SKIP=""
 if [ "$(uname -s)" = Linux ]; then
-  SIM_SKIP="--test-skip-pattern=persists.in.volatile.tmpfs"
   INSTALLER_SKIP="SingleStateTurnOffOnFlow SingleStateBootAndDefenseInDepth.test_real_rcs_local_with_melodious_off_invokes_zero_codex_and_zero_bind_mounts"
-  echo "note: on Linux, left out: installer-contract's rcS.local boot tests and sim's ha-state C harness test (they need a macOS host; docs/CI.md)"
+  echo "note: on Linux, left out: installer-contract's rcS.local boot tests (they need a macOS host; docs/CI.md)"
 fi
 
 # Suites whose tests wait on real time and fail now and then on a busy
@@ -70,14 +67,14 @@ catalog-callback|PYTHONPATH=. python3 tools/catalog/test_callback.py
 catalog-probe|python3 tools/catalog/test_probe.py
 catalog-protocol-fetch|python3 tools/catalog/test_protocol_fetch.py
 hal-remotes|python3 -m unittest discover -s tools/hal_remotes
-send-problem|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/test_send_problem tools/send-problem-test/test_send_problem.c && $LOGS/test_send_problem
+send-problem|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_send_problem tools/send-problem-test/test_send_problem.c && $LOGS/test_send_problem
 ir-capture|sh tools/ir-capture-test/run.sh
 ir-edit|sh tools/ir-edit-test/run.sh
 pairing-status|sh tools/pairing-status-test/run.sh
 pairing-engine|sh tools/pairing-engine-test/run.sh
 bt-pairing-record|sh tools/bt-pairing-record-test/run.sh
-tv-routes-origin|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/test_tv_routes_origin tools/tv-routes-origin-test/test_tv_routes_origin.c && $LOGS/test_tv_routes_origin
-device-state|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/test_device_state tools/device-state-test/test_device_state.c && $LOGS/test_device_state
+tv-routes-origin|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_tv_routes_origin tools/tv-routes-origin-test/test_tv_routes_origin.c && $LOGS/test_tv_routes_origin
+device-state|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_device_state tools/device-state-test/test_device_state.c && $LOGS/test_device_state
 webui-security|sh tools/webui-security-test/run.sh
 backup-restore|sh tools/backup-restore-test/run.sh
 usb-eth-logic|cc -Wall -Wextra -Wno-deprecated-declarations -o $LOGS/test_usbeth_logic tools/usb-eth-test/test_usbeth_logic.c && $LOGS/test_usbeth_logic

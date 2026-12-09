@@ -274,7 +274,7 @@ describe("QUICK_KEYS", () => {
 describe("TV_KEYS", () => {
   it("uses exactly the consumer key names the hub knows", () => {
     // bt_consumer_usage() in codex_webui.c is the source of truth.
-    const source = readFileSync(new URL("../../../payload/source/codex_webui.c", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../payload/source/webui/routes_bt.c", import.meta.url), "utf8");
     const body = source.slice(source.indexOf("static int bt_consumer_usage("));
     const table = body.slice(0, body.indexOf("};"));
     const hubNames = new Set([...table.matchAll(/\{"([a-z]+)", 0x[0-9a-f]+\}/g)].map((m) => m[1]));
@@ -307,7 +307,7 @@ describe("canBeHarmonyDevice", () => {
 
 describe("BT_HARMONY_FIXED_NAMES & planBtHarmonyCommands (#114)", () => {
   it("mirrors BT_HARMONY_COMMANDS in codex_webui.c", () => {
-    const source = readFileSync(new URL("../../../payload/source/codex_webui.c", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../payload/source/webui/routes_bt.c", import.meta.url), "utf8");
     const start = source.indexOf("} BT_HARMONY_COMMANDS[] = {");
     const end = source.indexOf("};", start);
     const block = source.slice(start, end);

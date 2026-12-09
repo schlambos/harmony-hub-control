@@ -15,7 +15,7 @@
  * minutes, and the test checks the files, not the disk. */
 #define sync() ((void)0)
 #define main codex_webui_main
-#include "../../payload/source/codex_webui.c"
+#include "../webui_test_unity.c"
 #undef main
 
 static int failures, checks;

@@ -401,14 +401,16 @@ function extractCStringMacro(src, name) {
 
 describe("system status syslog filter (#194)", () => {
   it("drops noisy connect.statedigest?get 304 poll lines while keeping real codex/mqtt logs", () => {
-    const cSrc = fs.readFileSync(path.join(REPO_ROOT, "payload/source/codex_webui.c"), "utf8");
-    const tailCmd = extractCStringMacro(cSrc, "SYSTEM_LOG_TAIL");
+    const hSrc = fs.readFileSync(path.join(REPO_ROOT, "payload/source/webui/sysconfig.h"), "utf8");
+    const cSrc = fs.readFileSync(path.join(REPO_ROOT, "payload/source/webui/sysconfig.c"), "utf8");
+    const macroSrc = `${hSrc}\n${cSrc}`;
+    const tailCmd = extractCStringMacro(macroSrc, "SYSTEM_LOG_TAIL");
     assert.ok(tailCmd, "SYSTEM_LOG_TAIL macro exists");
 
     // Extract the syslog pipeline from render_system_status_json.
-    const fnMatch = cSrc.match(/static void render_system_status_json[\s\S]*?^}/m);
+    const fnMatch = cSrc.match(/^void render_system_status_json\([\s\S]*?^}/m);
     assert.ok(fnMatch, "render_system_status_json exists");
-    const syslogMacro = extractCStringMacro(cSrc, "SYSTEM_SYSLOG_FILTER");
+    const syslogMacro = extractCStringMacro(macroSrc, "SYSTEM_SYSLOG_FILTER");
     let pipeline;
     if (syslogMacro) {
       assert.ok(fnMatch[0].includes("SYSTEM_SYSLOG_FILTER"), "render_system_status_json uses SYSTEM_SYSLOG_FILTER");

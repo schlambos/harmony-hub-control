@@ -34,7 +34,7 @@ function buildHarness(dir) {
 #define HUB_ID_FILE "${path.join(dir, "hub_id")}"
 #define CODEX_HBUS_BIN "${path.join(dir, "codex_hbus")}"
 #define CODEX_WEBUI_NO_MAIN 1
-#include "codex_webui.c"
+#include "webui_test_unity.c"
 
 int main(void) {
     static char line[262144], req[270000];
@@ -80,7 +80,7 @@ int main(void) {
     return 0;
 }
 `);
-  execFileSync("cc", ["-std=gnu99", "-O0", "-w", "-I", path.join(ROOT, "payload/source"), "-o", bin, source], { stdio: "pipe" });
+  execFileSync("cc", ["-std=gnu99", "-O0", "-w", "-I", path.join(ROOT, "payload/source"), "-I", path.join(ROOT, "payload/source/webui"), "-I", path.join(ROOT, "tools"), "-o", bin, source], { stdio: "pipe" });
   return { bin, file, engineReply };
 }
 

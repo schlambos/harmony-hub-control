@@ -268,10 +268,11 @@ build_one() {
     codex_webui)
       resolve_zig
       echo "repin: building codex_webui..."
+      # shellcheck disable=SC2046
       "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
-        -I payload/source \
+        -I payload/source -I payload/source/webui \
         -o payload/bin/codex_webui \
-        payload/source/codex_webui.c
+        $(cat payload/source/webui/SOURCES)
       ;;
     codex_bt_pair_agent|codex_bthid_keyboard|codex_hal_ltcp|codex_dhcpd|codex_portal|codex_usbeth)
       resolve_zig
@@ -491,7 +492,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
         NEED_ACTIVITY_HEADER=1
         add_build codex_webui
         ;;
-      payload/source/codex_webui.c|payload/source/harmony_shell_assets.h|payload/source/activity_ui_assets.h|payload/source/remote_skin_jpg.h)
+      payload/source/codex_webui.c|payload/source/webui/*|payload/source/harmony_shell_assets.h|payload/source/activity_ui_assets.h|payload/source/remote_skin_jpg.h)
         add_build codex_webui
         ;;
       payload/source/codex_bt_pair_agent.c) add_build codex_bt_pair_agent ;;

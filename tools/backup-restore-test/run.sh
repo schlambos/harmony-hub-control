@@ -7,7 +7,7 @@
 set -e
 dir=$(mktemp -d "/tmp/cbr.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
-${CC:-cc} -std=gnu99 -O1 -w -I payload/source \
+${CC:-cc} -std=gnu99 -O1 -w -I payload/source -I payload/source/webui \
   -DTEST_DIR="\"$dir\"" \
   -o "$dir/test" tools/backup-restore-test/test_backup_restore.c
 timeout 180 "$dir/test"
