@@ -993,6 +993,70 @@ check(
   );
 }
 
+// == home-control devices added in the Logitech app (#352) ==================
+// The removal itself runs in codexactivity.lua (luajit tests); the emulated
+// writer only stands in for it, so these prove codex_webui's plumbing: the
+// routes exist, the op reaches the writer, its reply is the body, and the
+// same-origin JSON and deviceId checks apply.
+{
+  const version = await req(API, "/api/version");
+  check(
+    "GET /api/version advertises home-control-devices",
+    version.json?.features?.includes("home-control-devices"),
+    version.text.slice(0, 200),
+  );
+
+  const list = await req(API, "/api/home-control/devices");
+  check(
+    "GET /api/home-control/devices answers the writer's list",
+    list.status === 200 && list.json?.ok === true && Array.isArray(list.json?.devices),
+    list.text.slice(0, 200),
+  );
+
+  const noBody = await req(API, "/api/home-control/remove", jsonBody({}));
+  check(
+    "POST /api/home-control/remove without a deviceId is a 400",
+    noBody.status === 400 && noBody.json?.ok === false,
+    noBody.text.slice(0, 200),
+  );
+
+  const badId = await req(API, "/api/home-control/remove", jsonBody({ deviceId: 'a"b' }));
+  check(
+    "POST /api/home-control/remove refuses an id with a quote or backslash",
+    badId.status === 400 && badId.json?.ok === false,
+    badId.text.slice(0, 200),
+  );
+
+  const crossSite = await req(API, "/api/home-control/remove", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "http://evil.example" },
+    body: JSON.stringify({ deviceId: "hue-1" }),
+  });
+  check(
+    "POST /api/home-control/remove refuses a cross-site Origin",
+    crossSite.status === 403 && crossSite.json?.ok === false,
+    crossSite.text.slice(0, 200),
+  );
+
+  const notJson = await req(API, "/api/home-control/remove", {
+    method: "POST",
+    headers: { "Content-Type": "text/plain" },
+    body: JSON.stringify({ deviceId: "hue-1" }),
+  });
+  check(
+    "POST /api/home-control/remove takes only application/json",
+    notJson.status === 403 && notJson.json?.ok === false,
+    notJson.text.slice(0, 200),
+  );
+
+  const removed = await req(API, "/api/home-control/remove", jsonBody({ deviceId: "hue-1" }));
+  check(
+    "POST /api/home-control/remove reaches the writer and passes its reply on",
+    removed.status === 200 && removed.json?.ok === true && removed.json?.deviceId === "hue-1",
+    removed.text.slice(0, 200),
+  );
+}
+
 const finalReset = await req(CTRL, "/reset", { method: "POST" });
 const expMqttFinal = await req(API, "/export/mqtt");
 const expWifiFinal = await req(API, "/export/wifi");

@@ -2,6 +2,7 @@ package app.melodious.ui.devices
 
 import app.melodious.protocol.model.HaDeviceInfo
 import app.melodious.protocol.model.HaState
+import app.melodious.protocol.model.HomeControlDevice
 import app.melodious.ui.components.HaStateStrip
 import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.background
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.SettingsRemote
@@ -94,13 +96,24 @@ import app.melodious.protocol.model.HubDevice
 import app.melodious.protocol.graph.SequenceStep
 
 @Composable
-fun DevicesTab(state: MelodiousUiState, onOpenDevice: (String) -> Unit) {
+fun DevicesTab(state: MelodiousUiState, viewModel: MelodiousViewModel, onOpenDevice: (String) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
+    var confirmRemoval by remember { mutableStateOf<HomeControlDevice?>(null) }
     val q = query.trim()
     val rows = state.devices.mapNotNull { device ->
         val nameHit = q.isEmpty() || device.name.contains(q, true) || device.model.contains(q, true) || device.manufacturer.contains(q, true)
         val commandHits = if (q.isEmpty()) 0 else device.commands.count { it.name.contains(q, true) }
         if (nameHit || commandHits > 0) Triple(device, nameHit, commandHits) else null
+    }
+    // The Logitech app's own smart-home devices (#352): they live in the hub's
+    // AutomationConfig.json, so they are their own group with a Remove each.
+    // Melodious's own Home Assistant devices are never here; the integration
+    // manages those.
+    val homeControl = state.homeControlDevices.orEmpty()
+        .filter { q.isEmpty() || it.name.contains(q, true) || it.gatewayName.contains(q, true) }
+
+    LaunchedEffect(state.activeEndpoint, state.isConnected) {
+        if (state.isConnected) viewModel.refreshHomeControlDevices()
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -141,6 +154,69 @@ fun DevicesTab(state: MelodiousUiState, onOpenDevice: (String) -> Unit) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
         )
+        if (homeControl.isNotEmpty()) {
+            Text(
+                HomeControlDevice.GROUP_LABEL,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+            )
+            ListGroup(Modifier.padding(horizontal = 16.dp)) {
+                homeControl.forEachIndexed { i, device ->
+                    HomeControlRow(
+                        device = device,
+                        removing = state.homeControlRemoving,
+                        onRemove = { confirmRemoval = device },
+                    )
+                    if (i < homeControl.lastIndex) GroupDivider()
+                }
+            }
+            Text(
+                HomeControlDevice.groupNote(homeControl),
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+            )
+        }
+    }
+
+    confirmRemoval?.let { device ->
+        AlertDialog(
+            onDismissRequest = { confirmRemoval = null },
+            title = { Text("Remove ${device.name}?") },
+            text = { Text(device.confirmText) },
+            confirmButton = {
+                TextButton(
+                    enabled = !state.homeControlRemoving,
+                    onClick = {
+                        confirmRemoval = null
+                        viewModel.removeHomeControlDevice(device.id)
+                    },
+                ) { Text("Remove") }
+            },
+            dismissButton = { TextButton(onClick = { confirmRemoval = null }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun HomeControlRow(device: HomeControlDevice, removing: Boolean, onRemove: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 72.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Icon(Icons.Outlined.Lightbulb, contentDescription = null, modifier = Modifier.size(24.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(device.name, fontSize = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(device.subtitle, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        TextButton(onClick = onRemove, enabled = !removing) { Text("Remove") }
     }
 }
 

@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, removeHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -44,6 +44,13 @@ import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdO
 import { openWebOsSheet } from "./webos-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
 import { hubBtIdOf, isHubBtEntry } from "./bluetooth-model.js";
+import {
+  HOME_CONTROL_GROUP_LABEL,
+  homeControlConfirmText,
+  homeControlDevices,
+  homeControlGroupNote,
+  homeControlSubtitle,
+} from "./home-control-model.js";
 import { LIMITS, deviceUsage, hasPairedScreenRemote, touchScreenKeyRows, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
 import { describeHaDeviceState, describeTheaterLink, deviceIconName, deviceKeys, isHaCommandRedundant, isHaDevice } from "./remote-model.js";
 import {
@@ -178,6 +185,7 @@ export function createDevicesView(section) {
         <label class="search-field">${icon("search", { size: 22 })}<input type="search" id="deviceSearch" value="${escapeHtml(query)}" placeholder="Search devices or commands" aria-label="Search devices or commands"></label>
         <div id="deviceRows">${rowsMarkup()}</div>
         <div id="strandedTvs"></div>
+        <div id="homeControlDevices"></div>
         <p class="list-note">Open a device to control it directly, outside any activity. Each device also has Learn a button and Import codes.</p>
         ${sectionLabel("Tools")}
         <div class="m-list">${listRow({
@@ -191,6 +199,63 @@ export function createDevicesView(section) {
       </div>`;
     showStrandedTvs();
     showPairingNeeded();
+    showHomeControlDevices();
+  }
+
+  /* Home-control devices the Logitech app added (#352). They live in the
+     hub's AutomationConfig.json, not in DeviceList, so they are their own
+     group with a Remove each. A hub without the route shows nothing, and
+     Melodious's own Home Assistant devices are never here: the integration
+     manages those. */
+  let homeControlRun = 0;
+  async function showHomeControlDevices() {
+    const box = root.querySelector("#homeControlDevices");
+    if (!box) return;
+    const run = ++homeControlRun;
+    let devices = [];
+    try {
+      devices = homeControlDevices(await getHomeControlDevices());
+    } catch (_) {
+      // An older hub, or one with no AutomationConfig: nothing to remove.
+    }
+    if (run !== homeControlRun || !box.isConnected || page !== "list") return;
+    if (!devices.length) {
+      box.innerHTML = "";
+      return;
+    }
+    box.innerHTML = `${sectionLabel(HOME_CONTROL_GROUP_LABEL)}
+      <div class="m-list">${devices.map((device) => listRow({
+        title: device.name || device.id,
+        subtitle: homeControlSubtitle(device),
+        leading: iconTile("lightbulb"),
+        trailing: `<button type="button" class="btn btn-text" data-remove-home-control="${escapeHtml(device.id)}" aria-haspopup="dialog" aria-label="Remove ${escapeHtml(device.name || device.id)}">Remove</button>`,
+      })).join("")}</div>
+      <p class="list-note">${escapeHtml(homeControlGroupNote(devices))}</p>`;
+  }
+
+  async function removeHomeControl(id) {
+    let devices = [];
+    try {
+      devices = homeControlDevices(await getHomeControlDevices());
+    } catch (_) {
+      // Nothing to confirm against: let the hub's own answer speak.
+    }
+    const device = devices.find((d) => d.id === id);
+    const name = device?.name || id;
+    const ok = await confirmDialog({
+      title: `Remove ${name}?`,
+      text: homeControlConfirmText(device ?? { id, name }),
+      confirmLabel: "Remove",
+      destructive: true,
+    });
+    if (!ok) return;
+    try {
+      await removeHomeControlDevice({ deviceId: id });
+      snackbar(`Removed ${name}`);
+    } catch (error) {
+      snackbar(error.message || `Couldn't remove ${name}.`, { error: true });
+    }
+    if (!section.hidden && page === "list") showHomeControlDevices();
   }
 
   /* Devices that need pairing with this hub now: not paired (after a restore
@@ -1030,6 +1095,11 @@ export function createDevicesView(section) {
       return;
     }
     if (page === "list") {
+      const removeHome = event.target.closest("[data-remove-home-control]");
+      if (removeHome) {
+        removeHomeControl(removeHome.dataset.removeHomeControl);
+        return;
+      }
       const unpair = event.target.closest("[data-unpair-tv]");
       if (unpair) {
         unpairStrandedTv(unpair.dataset.unpairTv, unpair.dataset.unpairName);

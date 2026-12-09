@@ -405,6 +405,18 @@ export function getSimEvents() {
   return request(["/api", "sim", "events"].join("/"));
 }
 
+/** Home-control devices added in the Logitech app (#352). They live in the
+    hub's AutomationConfig.json, not in DeviceList; each carries `alsoClears`,
+    what a removal would clear. */
+export function getHomeControlDevices() {
+  return request("/api/home-control/devices");
+}
+
+/** Remove one of those devices and every reference to it. */
+export function removeHomeControlDevice({ deviceId, dryRun = false }) {
+  return request("/api/home-control/remove", { method: "POST", body: { deviceId, dryRun } });
+}
+
 /* ------------------------------------------------------------------ *
  *  Setup-page transport: JSON, text, and form-urlencoded HTML probes.
  *  Pure data shaping (form serialization, HTML parsing) lives in
