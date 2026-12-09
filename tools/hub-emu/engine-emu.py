@@ -433,7 +433,7 @@ def process_ha_devices(request_id, request):
 def process_device_screen(request_id, request):
     # The real screen builder runs in codexactivity.lua (tested under
     # luajit). This stand-in proves the plumbing: the device ID and the
-    # remove and dryRun flags arrive, and the reply is the body.
+    # remove/dryRun flags and key edits arrive, and the reply is the body.
     device_id = request.get("deviceId")
     if device_id == "0":
         writer_respond(request_id, False, "DeviceList has no device 0")
@@ -441,6 +441,8 @@ def process_device_screen(request_id, request):
         return
     remove = request.get("remove") is True
     dry_run = request.get("dryRun") is True
+    hard_keys = request.get("hardKeys")
+    reset_keys = request.get("resetKeys") is True
     writer_respond(request_id, True, extra={
         "localOnly": True,
         "deviceId": device_id,
@@ -448,9 +450,61 @@ def process_device_screen(request_id, request):
         "changed": True,
         "removed": remove,
         "hardKeys": [] if remove else ["VolumeUp"],
+        "keysEdited": hard_keys is not None or reset_keys,
         "onScreen": 0 if remove else 1,
     })
-    add_event("device-screen", deviceId=device_id, remove=remove, dryRun=dry_run)
+    add_event("device-screen", deviceId=device_id, remove=remove, dryRun=dry_run,
+              hardKeys=hard_keys, resetKeys=reset_keys)
+
+
+def process_home_control_list(request_id, request):
+    # The real scan and removal run in codexactivity.lua (tested under
+    # luajit). This stand-in only proves codex_webui's plumbing: the op
+    # arrives, and the writer's reply is the response body. The seed's
+    # AutomationConfig.json is empty, so the emulated hub has no
+    # home-control devices and the list is empty.
+    devices = []
+    try:
+        with open(os.path.join(RESOURCE_DIR, "AutomationConfig.json"), encoding="utf-8") as f:
+            config = json.load(f)
+        for device_id, device in sorted((config.get("devices") or {}).items()):
+            if not isinstance(device, dict):
+                continue
+            devices.append({
+                "id": device_id,
+                "name": device.get("name") or device_id,
+                "type": device.get("type") or "",
+                "manufacturer": device.get("manufacturer") or "",
+                "model": device.get("model") or "",
+                "gatewayId": device.get("gatewayId") or "",
+                "gatewayName": "",
+                "gatewayLastDevice": False,
+                "alsoClears": [],
+            })
+    except (OSError, ValueError):
+        pass
+    writer_respond(request_id, True, extra={"localOnly": True, "devices": devices})
+    add_event("home-control-list", count=len(devices))
+
+
+def process_home_control_remove(request_id, request):
+    device_id = request.get("deviceId")
+    if not isinstance(device_id, str) or not device_id:
+        writer_respond(request_id, False, "deviceId is required")
+        add_event("home-control-remove-rejected")
+        return
+    dry_run = request.get("dryRun") is True
+    # An unknown id is a quiet no-op, like the real writer's.
+    writer_respond(request_id, True, extra={
+        "localOnly": True,
+        "noOp": True,
+        "dryRun": dry_run,
+        "deviceId": device_id,
+        "removed": {},
+        "references": [],
+        "alsoClears": [],
+    })
+    add_event("home-control-remove", deviceId=device_id, dryRun=dry_run)
 
 
 def process_commit_request():
@@ -479,6 +533,10 @@ def process_commit_request():
         process_ha_devices(request_id, request)
     elif request.get("op") == "CommitDeviceScreen":
         process_device_screen(request_id, request)
+    elif request.get("op") == "ListAutomationDevices":
+        process_home_control_list(request_id, request)
+    elif request.get("op") == "CommitRemoveAutomationDevice":
+        process_home_control_remove(request_id, request)
     elif request.get("op") != "CommitActivityResources":
         writer_respond(request_id, False, f"unknown op {request.get('op')!r}")
     else:

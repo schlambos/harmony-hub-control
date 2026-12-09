@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getPairing, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, saveActivity, saveAndroidTvDevices, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, removeHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -27,6 +27,7 @@ import {
   spinner,
 } from "../ui/shell.js";
 import { resolveSkinPowerAction } from "./control-power.js";
+import { buttonPickerSheet, showCurrentRow } from "./button-picker.js";
 import { openImportSheet } from "./device-import.js";
 import { createDeviceSettings } from "./device-settings.js";
 import { deviceBadge } from "./device-settings-model.js";
@@ -43,8 +44,15 @@ import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdO
 import { openWebOsSheet } from "./webos-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
 import { hubBtIdOf, isHubBtEntry } from "./bluetooth-model.js";
-import { LIMITS, deviceUsage, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
-import { describeHaDeviceState, describeTheaterLink, deviceIconName, deviceKeys, isHaCommandRedundant } from "./remote-model.js";
+import {
+  HOME_CONTROL_GROUP_LABEL,
+  homeControlConfirmText,
+  homeControlDevices,
+  homeControlGroupNote,
+  homeControlSubtitle,
+} from "./home-control-model.js";
+import { LIMITS, deviceUsage, hasPairedScreenRemote, touchScreenKeyRows, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
+import { describeHaDeviceState, describeTheaterLink, deviceIconName, deviceKeys, isHaCommandRedundant, isHaDevice } from "./remote-model.js";
 import {
   describe,
   flash,
@@ -177,6 +185,7 @@ export function createDevicesView(section) {
         <label class="search-field">${icon("search", { size: 22 })}<input type="search" id="deviceSearch" value="${escapeHtml(query)}" placeholder="Search devices or commands" aria-label="Search devices or commands"></label>
         <div id="deviceRows">${rowsMarkup()}</div>
         <div id="strandedTvs"></div>
+        <div id="homeControlDevices"></div>
         <p class="list-note">Open a device to control it directly, outside any activity. Each device also has Learn a button and Import codes.</p>
         ${sectionLabel("Tools")}
         <div class="m-list">${listRow({
@@ -190,6 +199,63 @@ export function createDevicesView(section) {
       </div>`;
     showStrandedTvs();
     showPairingNeeded();
+    showHomeControlDevices();
+  }
+
+  /* Home-control devices the Logitech app added (#352). They live in the
+     hub's AutomationConfig.json, not in DeviceList, so they are their own
+     group with a Remove each. A hub without the route shows nothing, and
+     Melodious's own Home Assistant devices are never here: the integration
+     manages those. */
+  let homeControlRun = 0;
+  async function showHomeControlDevices() {
+    const box = root.querySelector("#homeControlDevices");
+    if (!box) return;
+    const run = ++homeControlRun;
+    let devices = [];
+    try {
+      devices = homeControlDevices(await getHomeControlDevices());
+    } catch (_) {
+      // An older hub, or one with no AutomationConfig: nothing to remove.
+    }
+    if (run !== homeControlRun || !box.isConnected || page !== "list") return;
+    if (!devices.length) {
+      box.innerHTML = "";
+      return;
+    }
+    box.innerHTML = `${sectionLabel(HOME_CONTROL_GROUP_LABEL)}
+      <div class="m-list">${devices.map((device) => listRow({
+        title: device.name || device.id,
+        subtitle: homeControlSubtitle(device),
+        leading: iconTile("lightbulb"),
+        trailing: `<button type="button" class="btn btn-text" data-remove-home-control="${escapeHtml(device.id)}" aria-haspopup="dialog" aria-label="Remove ${escapeHtml(device.name || device.id)}">Remove</button>`,
+      })).join("")}</div>
+      <p class="list-note">${escapeHtml(homeControlGroupNote(devices))}</p>`;
+  }
+
+  async function removeHomeControl(id) {
+    let devices = [];
+    try {
+      devices = homeControlDevices(await getHomeControlDevices());
+    } catch (_) {
+      // Nothing to confirm against: let the hub's own answer speak.
+    }
+    const device = devices.find((d) => d.id === id);
+    const name = device?.name || id;
+    const ok = await confirmDialog({
+      title: `Remove ${name}?`,
+      text: homeControlConfirmText(device ?? { id, name }),
+      confirmLabel: "Remove",
+      destructive: true,
+    });
+    if (!ok) return;
+    try {
+      await removeHomeControlDevice({ deviceId: id });
+      snackbar(`Removed ${name}`);
+    } catch (error) {
+      snackbar(error.message || `Couldn't remove ${name}.`, { error: true });
+    }
+    if (!section.hidden && page === "list") showHomeControlDevices();
   }
 
   /* Devices that need pairing with this hub now: not paired (after a restore
@@ -317,11 +383,11 @@ export function createDevicesView(section) {
   function commandRows() {
     const q = commandQuery.trim().toLowerCase();
     const haInfo = describeHaDeviceState(device, hub.state.haState) ?? describeTheaterLink(device, hub.state.haState);
-    // Network TV, Switch 2 wake and hub Bluetooth keyboard commands are owned
-    // by their writers: no per-command Edit or Delete (those go through the IR
-    // endpoints).
+    // Network TV, Switch 2 wake, hub Bluetooth keyboard and Home Assistant
+    // commands are owned by their writers: no per-command Edit or Delete
+    // (those go through the IR endpoints).
     const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) &&
-      !isHubBtEntry(device.entry);
+      !isHubBtEntry(device.entry) && !isHaDevice(device);
     const list = device.commands
       .map((c, i) => ({ c, i }))
       .filter(({ c }) => !q || c.name.toLowerCase().includes(q));
@@ -333,6 +399,7 @@ export function createDevicesView(section) {
         const redundant = isHaCommandRedundant(c.name, haInfo);
         const tag = redundant
           ? `<span class="cmd-tag">Current</span>`
+          : c.network ? `<span class="cmd-tag">Network</span>`
           : c.learned ? `<span class="cmd-tag">Learned</span>` : "";
         return `<div class="cmd-item${redundant ? " is-redundant" : ""}">
           <button type="button" class="cmd-row" data-cmd-device="${escapeHtml(device.id)}" data-cmd="${i}">
@@ -362,7 +429,7 @@ export function createDevicesView(section) {
       root.innerHTML = `<p class="list-note">This device is no longer on the hub.</p>`;
       return;
     }
-    keys = deviceKeys(device);
+    keys = deviceKeys(device, hub.state.config);
     const power = powerAction();
     const powerLabel = power.kind === "device-power" ? `Send ${power.command} to ${device.name}` : `${device.name} has no power command`;
     const id = encodeURIComponent(device.id);
@@ -381,6 +448,7 @@ export function createDevicesView(section) {
     const androidtv = isAndroidTvDevice(device);
     const webos = isWebOsDevice(device);
     const switch2 = isSwitch2Device(device);
+    const ha = isHaDevice(device);
     const s2cfg = switch2 ? switch2ConfigOf(device) : null;
     const webosCfg = webos ? webOsConfigOf(device) : null;
     const pairKind = pairingKindOf(device.entry);
@@ -401,14 +469,20 @@ export function createDevicesView(section) {
         ? `<p class="list-note">Commands are sent directly to your LG webOS TV over the LAN (Power On uses Wake-on-LAN when a MAC is configured).</p>`
         : switch2
           ? `<p class="list-note">Tap <strong>Wake</strong> below to send the 2-second Bluetooth wake burst. Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
-          : `<div class="cmd-tools">
+          : ha
+            ? `<p class="list-note">Commands for this device come from Home Assistant. Rename them there.</p>`
+            : `<div class="cmd-tools">
               <button type="button" class="btn btn-outlined" data-act="learn" aria-haspopup="dialog">${icon("settings_remote_outlined", { size: 18 })}Learn a button</button>
               <button type="button" class="btn btn-outlined" data-act="import" aria-haspopup="dialog">${icon("content_paste_outlined", { size: 18 })}Import codes</button>
             </div>`;
+    // What the hub believes this device is on (#307). Filled in below, once
+    // the hub has answered; a device it does not track shows nothing.
+    const trackedLine = `<p class="list-note" data-tracked-input hidden></p>`;
     const body = tab === "remote"
       ? `<div class="remote">
           <div class="remote-main">
             ${haStrip}
+            ${trackedLine}
             ${PAIRING_BANNER_SLOT}
             <p class="remote-status" id="deviceStatus" role="status" aria-live="polite"></p>
             ${androidTvLine}
@@ -419,6 +493,7 @@ export function createDevicesView(section) {
         </div>`
       : `<div class="page">
           ${haStrip}
+          ${trackedLine}
           ${PAIRING_BANNER_SLOT}
           <p class="remote-status" id="deviceStatus" role="status" aria-live="polite"></p>
           ${androidTvLine}
@@ -433,12 +508,32 @@ export function createDevicesView(section) {
           <div id="commandRows">${commandRows()}</div>
         </div>`;
     root.innerHTML = body;
+    showTrackedInput(device);
     if (androidtv) showAndroidTvStatus(device);
     else if (webos) showWebOsStatus(device);
     else stopAndroidTvStatus();
     if (pairKind && !androidtv && !webos) showPairingStatus(device, pairKind);
     const side = root.querySelector(".remote-side");
     if (side) wireMoreKeys(side, { source: panelSource, send: sendAction, keyEvents: false });
+  }
+
+  /* What the hub believes this device is on (#307, GET /api/device-state).
+     A device the hub does not track (it reports its own state, or the hub is
+     older than this) shows nothing. Asked once per render: nothing here
+     changes by itself, and the answer is only the hub's own record. */
+  async function showTrackedInput(d) {
+    const line = root.querySelector("[data-tracked-input]");
+    if (!line) return;
+    let tracked;
+    try {
+      tracked = (await getDeviceState())?.trackedInputs ?? null;
+    } catch (_) {
+      // An older hub has no such route: the page says nothing about it.
+      return;
+    }
+    if (!line.isConnected || tracked == null || !Object.prototype.hasOwnProperty.call(tracked, d.id)) return;
+    line.hidden = false;
+    line.innerHTML = `The hub thinks this is on <strong>${escapeHtml(tracked[d.id] || "an unknown input")}</strong>. Fix it in the activity's Fix it sheet, which sends nothing.`;
   }
 
   /* A network TV's connection, from codex_androidtv, under its name. Power,
@@ -764,10 +859,20 @@ export function createDevicesView(section) {
 
   /* -- Touch screen ------------------------------------------------------------------ */
 
+  const screenSyncNote = "A remote with a screen picks up changes on its next sync.";
+
   /* The hub builds the screen from the device's commands: hard keys for the
      ones named like them, every other command on screen. The Touch pulls
      the change by itself. */
   async function saveTouchScreen(d, remove) {
+    if (remove && touchScreenKeyRows(hub.state.config, d.id).some((row) => row.overridden)) {
+      if (!await confirmDialog({
+        title: "Remove remote screen?",
+        text: `This removes your key choices for ${d.name}.`,
+        confirmLabel: "Remove remote screen",
+        destructive: true,
+      })) return;
+    }
     snackbar(remove ? `Removing ${d.name}'s remote screen…` : `Building ${d.name}'s remote screen…`);
     try {
       const result = await saveDeviceScreen({ deviceId: d.id, remove });
@@ -786,20 +891,146 @@ export function createDevicesView(section) {
     }
   }
 
+  async function saveTouchKeys(d, options, onError = (message) => snackbar(message, { error: true })) {
+    try {
+      const result = await saveDeviceKeys({ deviceId: d.id, ...options });
+      await hub.refreshConfig().catch(() => {});
+      snackbar(result.changed
+        ? `${options.reset ? "Keys reset." : "Remote screen keys saved."} ${screenSyncNote}`
+        : "Remote screen keys are already up to date.");
+      return true;
+    } catch (error) {
+      onError(error.message || "The remote screen keys were not saved.");
+      return false;
+    }
+  }
+
+  async function resetTouchKeys(d) {
+    if (await confirmDialog({
+      title: "Reset keys to default?",
+      text: `This removes your key choices for ${d.name}.`,
+      confirmLabel: "Reset keys to default",
+      destructive: true,
+    })) await saveTouchKeys(d, { reset: true });
+  }
+
+  function openTouchKeys(d) {
+    const rows = touchScreenKeyRows(hub.state.config, d.id);
+    const changes = new Map();
+    const current = (row) => changes.has(row.key) ? changes.get(row.key) : row.command;
+    track(openSheet({
+      label: "Remote screen keys",
+      render(content, close) {
+        content.innerHTML = `<div class="pick-top">
+            <div class="pick-head">
+              <h2 class="sheet-title" tabindex="-1" autofocus>Remote screen keys</h2>
+              <button type="button" class="btn btn-filled btn-sm" data-save-screen-keys>Done</button>
+            </div>
+            <p class="pick-now">${screenSyncNote}</p>
+            <p class="pick-now" role="alert" data-screen-key-error hidden></p>
+          </div>
+          <div class="m-list" data-screen-key-list></div>`;
+        const list = content.querySelector("[data-screen-key-list]");
+        function drawRows() {
+          list.innerHTML = rows.map((row) => listRow({
+            title: row.label,
+            subtitle: current(row) ?? "Unassigned",
+            chevron: true,
+            attrs: `data-screen-key="${row.key}"`,
+          })).join("");
+        }
+
+        content.addEventListener("click", async (event) => {
+          const done = event.target.closest("[data-save-screen-keys]");
+          if (done) {
+            if (changes.size === 0) return close();
+            const buttons = content.querySelectorAll("button");
+            const errorNote = content.querySelector("[data-screen-key-error]");
+            errorNote.hidden = true;
+            buttons.forEach((button) => { button.disabled = true; });
+            if (await saveTouchKeys(d, { changes }, (message) => {
+              errorNote.textContent = message;
+              errorNote.hidden = false;
+            })) close();
+            else {
+              buttons.forEach((button) => { button.disabled = false; });
+              done.focus();
+            }
+            return;
+          }
+          const key = event.target.closest("[data-screen-key]")?.dataset.screenKey;
+          const row = rows.find((r) => r.key === key);
+          if (!row) return;
+          let choice;
+          let donePicking = false;
+          const selected = () => choice === undefined ? current(row) : choice;
+          const picker = track(openSheet({
+            ...buttonPickerSheet({
+              label: row.label,
+              tabs: [{ id: "press" }],
+              chips: [{ id: d.id, label: d.name }],
+              startChip: () => d.id,
+              now: () => `Now: ${selected() ?? "Unassigned"}`,
+              canClear: () => choice !== null,
+              canUndo: () => choice !== undefined,
+              rows: () => d.commands.map((command) => ({
+                label: command.name,
+                current: selected() === command.name,
+                pick: () => { choice = command.name; },
+              })),
+              extraRows: () => [],
+              onClear: () => { choice = null; },
+              onUndo: () => { choice = undefined; },
+              onDone: () => { donePicking = true; },
+            }),
+            onClose: () => {
+              if (donePicking && choice !== undefined) {
+                changes.set(key, choice);
+                drawRows();
+              }
+              content.querySelector(`[data-screen-key="${key}"]`)?.focus();
+            },
+          }));
+          showCurrentRow(picker.content);
+        });
+        drawRows();
+      },
+    }), "[data-act='device-menu']");
+  }
+
+  /* A hub set up offline has no Touch map to copy, but the hub builds the
+     screen from nothing for a paired screen remote (#297). Ask the radio
+     only when the maps can't tell; once one is seen, keep it. */
+  let screenRemotePaired = false;
+  async function checkScreenRemote(d) {
+    if (screenRemotePaired || touchScreenState(hub.state.config, d.id) !== "no-touch") return;
+    try {
+      screenRemotePaired = hasPairedScreenRemote((await getRemotes())?.reply);
+    } catch (_) {
+      // No answer: the menu stays as the maps say.
+    }
+  }
+
   function touchScreenItems(d) {
-    const screen = touchScreenState(hub.state.config, d.id);
+    const screen = touchScreenState(hub.state.config, d.id, { screenRemotePaired });
     if (screen === "none") return [{ id: "screen-make", label: "Make remote screen", icon: "settings_remote_outlined" }];
     if (screen === "made") {
       return [
         { id: "screen-make", label: "Rebuild remote screen", icon: "refresh" },
+        ...(!isHaDevice(d) ? [
+          { id: "screen-keys", label: "Remote screen keys", icon: "settings_remote_outlined" },
+          { id: "screen-reset-keys", label: "Reset keys to default", icon: "refresh" },
+        ] : []),
         { id: "screen-remove", label: "Remove remote screen", icon: "remove" },
       ];
     }
     return [];
   }
 
-  function openDeviceMenu(anchor) {
+  async function openDeviceMenu(anchor) {
     const d = device;
+    await checkScreenRemote(d);
+    if (device !== d || page !== "device" || section.hidden) return;
     openMenu({
       anchor,
       label: `${d.name} options`,
@@ -820,6 +1051,8 @@ export function createDevicesView(section) {
           );
         }
         else if (choice === "screen-make") saveTouchScreen(d, false);
+        else if (choice === "screen-keys") openTouchKeys(d);
+        else if (choice === "screen-reset-keys") resetTouchKeys(d);
         else if (choice === "screen-remove") saveTouchScreen(d, true);
         else if (choice === "delete") deleteDevice(d);
       },
@@ -831,8 +1064,11 @@ export function createDevicesView(section) {
     openMenu({
       anchor,
       label: command.name,
+      // A command sent over the network (a Roku's, say) has no IR code to
+      // edit: saving one would turn it into an IR command (#324). Delete it
+      // and learn or import an IR code to replace it on purpose.
       items: [
-        { id: "edit", label: "Edit", icon: "edit_outlined" },
+        ...(command.network ? [] : [{ id: "edit", label: "Edit", icon: "edit_outlined" }]),
         { id: "delete", label: "Delete", icon: "delete_outlined", destructive: true },
       ],
       onSelect: (choice) => {
@@ -859,6 +1095,11 @@ export function createDevicesView(section) {
       return;
     }
     if (page === "list") {
+      const removeHome = event.target.closest("[data-remove-home-control]");
+      if (removeHome) {
+        removeHomeControl(removeHome.dataset.removeHomeControl);
+        return;
+      }
       const unpair = event.target.closest("[data-unpair-tv]");
       if (unpair) {
         unpairStrandedTv(unpair.dataset.unpairTv, unpair.dataset.unpairName);
@@ -892,7 +1133,7 @@ export function createDevicesView(section) {
     }
     const menuBtn = event.target.closest("[data-cmd-menu]");
     if (menuBtn) {
-      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isHubBtEntry(device.entry)) return;
+      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
       const c = device.commands[Number(menuBtn.dataset.cmdMenu)];
       if (c) openCommandMenu(menuBtn, c);
       return;

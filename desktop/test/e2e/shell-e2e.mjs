@@ -395,7 +395,7 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
     assert.equal(saveCalls.length, 1, "Download should trigger showSaveDialogSync");
     assert.equal(saveCalls[0].defaultPath, "harmony-owner-bundle.json");
     assert.ok(bundleData, "the download is saved whole");
-    assert.equal(bundleData.format, "harmony-owner-bundle-v2");
+    assert.equal(bundleData.format, "harmony-owner-bundle-v3");
 
     // 4. Desktop Settings (⌘, / Menu -> Settings…)
     await electronApp.evaluate(({ Menu }) => {
@@ -429,6 +429,11 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
     await page.fill("#connectHost", "127.0.0.1");
     await page.fill("#connectPort", String(authProxy.port));
     await page.click("#connectBtn");
+    // Second hub: the app asks for a name (Your hubs lists both) before entering the shell.
+    await page.waitForSelector("#hubNamePrompt", { timeout: 10000 });
+    assert.match(await page.inputValue("#hubNameInput"), /^[a-z]+_[a-z]+$/);
+    assert.ok(await page.isVisible("#yourHubsList"));
+    await page.click("#hubNameSkipBtn");
     await page.waitForSelector("#view-remote:not([hidden])", { timeout: 10000 });
 
     // 5. A 401 from the hub opens the hub sign-in sheet; saving credentials authenticates and reloads

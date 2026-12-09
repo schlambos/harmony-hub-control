@@ -638,6 +638,7 @@ function createWizardIpcHandlers({
       return detectAndClassifyImpl({
         userIntent: args.userIntent ?? "",
         host: args.host ?? "",
+        webUiPort: Number(args.webUiPort) || 8080,
         usbBackend: args.usbBackend ?? "auto",
         usbDevicePath: args.usbDevicePath ?? "",
         skipUsb: Boolean(args.skipUsb),

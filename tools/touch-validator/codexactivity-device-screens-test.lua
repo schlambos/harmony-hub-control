@@ -141,6 +141,10 @@ local function resetHub(state)
     saves = {},
     failSave = nil,
     configNewResult = true,
+    -- hal's rf.info Devices: a paired screen remote (every screen skin
+    -- sends EquadID 16417; 102 is the reporter's in #297). false makes
+    -- rf.info fail.
+    rfDevices = { { EquadID = "16417", DeviceIndex = "1", RFID = "111", SkinId = "102" } },
   }
   for name, value in pairs(state) do
     uuidCounter = uuidCounter + 1
@@ -210,6 +214,14 @@ end
 package.preload["tasks.connectserver.core.utils"] = function()
   return { broadcastEvent = noop }
 end
+package.preload["tasks.hal.core.hbus"] = function()
+  return { instance = function()
+    return { command = function(_, name)
+      if name ~= "rf.info" or hub.rfDevices == false then return { code = 500 } end
+      return { code = 200, data = { EquadID = "13", Devices = hub.rfDevices } }
+    end }
+  end }
+end
 
 -- The plugin reads DeviceList's text and the cloud blocker straight from disk.
 local realOpen = io.open
@@ -275,6 +287,12 @@ local function stored(name) return decodeJson(hub.files[name].text) end
 local function screenOf(deviceId)
   for i, map in ipairs(stored("MapList").ButtonMaps) do
     if map.ButtonMapIdentifier == "16417Device" .. deviceId then return map, i end
+  end
+end
+
+local function hardButton(map, key)
+  for _, button in ipairs(map.Buttons) do
+    if button.ButtonKey == key then return button end
   end
 end
 
@@ -345,9 +363,58 @@ check("refuses while the cloud blocker is off", blocked.ok == false and #hub.sav
 hub.blocker = "1\n"
 
 resetHub(seedState({ ButtonMaps = { touchMaps().ButtonMaps[1] } }))
+hub.rfDevices = { { EquadID = "16414", DeviceIndex = "1", RFID = "222", SkinId = "0" } }
 local noTouch = screen({ deviceId = "100" })
-check("refuses on a hub with no Touch screens",
-  noTouch.ok == false and noTouch.error:find("no Harmony Touch", 1, true) and #hub.saves == 0, noTouch.error)
+check("refuses on a hub with no screen maps and no screen remote paired",
+  noTouch.ok == false and noTouch.error == "no remote with a screen is paired to this hub" and
+    #hub.saves == 0, noTouch.error)
+hub.rfDevices = false
+local noRadio = screen({ deviceId = "100" })
+check("refuses, and says why, when hal can't list the paired remotes",
+  noRadio.ok == false and noRadio.error:find("couldn't check which remotes are paired", 1, true) and
+    #hub.saves == 0, noRadio.error)
+
+-- A paired screen remote with no 16417 map to copy (#297) ---------------------
+-- A hub set up offline: no cloud sync ever wrote a Logitech 16417 map. The
+-- first fixture has none at all; the second is the reporter's hub, where the
+-- wizard gave the remote activity maps with null surface IDs (#219/#226).
+local function nullSurfaceActivityMap()
+  local map = touchMaps().ButtonMaps[3]
+  map["SurfaceId-"], map["ButtonMapSurfaceId-"], map["RemoteId-"] = NULL, NULL, NULL
+  return map
+end
+for _, fixture in ipairs({
+  { label = "no 16417 maps", maps = { touchMaps().ButtonMaps[1] } },
+  { label = "only null-surface 16417 activity maps", maps = { touchMaps().ButtonMaps[1], nullSurfaceActivityMap() } },
+}) do
+  resetHub(seedState({ ButtonMaps = fixture.maps }))
+  local dry = screen({ deviceId = "100", dryRun = true })
+  check("skin 102, " .. fixture.label .. ": a dry run succeeds and writes nothing",
+    dry.ok == true and dry.dryRun == true and dry.changed == true and dry.onScreen == 5 and
+      #hub.saves == 0 and hub.published == 0, encodeJson(dry))
+  local real = screen({ deviceId = "100" })
+  local built = screenOf(100)
+  check("skin 102, " .. fixture.label .. ": a real run saves, reloads and publishes the screen",
+    real.ok == true and real.changed == true and real.reloaded == true and
+      table.concat(hub.saves, ",") == "MapList" and hub.messages[1] == "MapList" and hub.published == 1,
+    encodeJson(real))
+  check("skin 102, " .. fixture.label .. ": the screen is the device's map, with null surface IDs",
+    built and built.__type == "DeviceButtonMap" and built["DeviceId-"] == 100 and
+      built["ButtonMapId-"] > 52944089 and built["SurfaceId-"] == NULL and
+      built["ButtonMapSurfaceId-"] == NULL and built["RemoteId-"] == NULL and
+      #built.Buttons == 9, encodeJson(built))
+  local again = screen({ deviceId = "100" })
+  check("skin 102, " .. fixture.label .. ": rebuilding it unchanged saves nothing",
+    again.ok == true and again.changed == false and #hub.saves == 1, encodeJson(again))
+end
+
+-- A Touch map to copy still wins when a screen remote is paired too.
+resetHub(seedState())
+screen({ deviceId = "100" })
+local copied = screenOf(100)
+check("with a Touch map to copy, the screen still takes its surface and remote",
+  copied and copied["SurfaceId-"] == 14551427 and copied["ButtonMapSurfaceId-"] == 14551427 and
+    copied["RemoteId-"] == 12345678, copied and encodeJson(copied))
 
 -- A dry run plans without writing ---------------------------------------------
 resetHub(seedState())
@@ -457,6 +524,88 @@ check("a reload the engine rejects restores MapList",
     screenOf(100) == nil, encodeJson(rejected))
 
 -- Home Assistant devices get screens with the device set ------------------------
+do
+  resetHub(seedState())
+  screen({ deviceId = "100" })
+  local original = screenOf(100)
+  local originalMuteId = hardButton(original, "VolumeMute").ButtonId
+  local savedEtag = hub.files.MapList.etag
+  local edit = screen({ deviceId = "100", hardKeys = {
+    Menu = { command = "PowerToggle" },
+    VolumeMute = { command = "InputTv" },
+    PrevChannel = { clear = true },
+  } })
+  local edited = screenOf(100)
+  local menu = hardButton(edited, "Menu")
+  local mute = hardButton(edited, "VolumeMute")
+  check("one key patch saves MapList once, updates the etag, reloads and publishes",
+    edit.ok and edit.changed and #hub.saves == 2 and hub.files.MapList.etag ~= savedEtag and
+      hub.messages[2] == "MapList" and hub.published == 2, encodeJson(edit))
+  check("assigns a new key and uses DeviceList's function ID and one-shot long press",
+    menu and menu.ButtonId > 1878029713 and menu.ButtonAction.CommandName == "PowerToggle" and
+      menu.ButtonAction["DeviceId-"] == 100 and menu.ButtonAction["FunctionId-"] == 116 and
+      menu.ButtonLongPressAction.EventType == 2 and menu.ButtonLongPressAction.CommandName == "PowerToggle")
+  check("reassigns an existing key without changing its ID and clears the previous key",
+    mute and mute.ButtonId == originalMuteId and mute.ButtonAction.CommandName == "InputTv" and
+      mute.ButtonLongPressAction == NULL and not hardButton(edited, "PrevChannel"))
+  check("an explicit clear is stored even with no hard button",
+    edited.MelodiousDeviceKeyOverrides and edited.MelodiousDeviceKeyOverrides.PrevChannel == false)
+
+  local secondPatch = { deviceId = "100", hardKeys = { Info = { command = "Display" } } }
+  local second = screen(secondPatch)
+  local retry = screen(secondPatch)
+  check("a later patch merges with existing choices and retrying it does not write again",
+    second.changed and not retry.changed and #hub.saves == 3 and
+      hardButton(screenOf(100), "Menu") and hardButton(screenOf(100), "Info"))
+
+  savesBefore = #hub.saves
+  for _, case in ipairs({
+    { "foreign command", { deviceId = "100", hardKeys = { Menu = { command = "Home" }, Info = { clear = true } } } },
+    { "screenless remote key", { deviceId = "100", hardKeys = { Number1 = { command = "InputTv" } } } },
+    { "conflicting choices", { deviceId = "100", hardKeys = { Menu = { command = "InputTv", clear = true } } } },
+    { "client function ID", { deviceId = "100", hardKeys = { Menu = { command = "InputTv", functionId = 999 } } } },
+    { "edit and reset in one call", { deviceId = "100", hardKeys = { Menu = { clear = true } }, resetKeys = true } },
+    { "a Logitech screen edit", { deviceId = "200", hardKeys = { Menu = { clear = true } } } },
+  }) do
+    local refusal = screen(case[2])
+    check("refuses " .. case[1] .. " without saving", not refusal.ok and #hub.saves == savesBefore, refusal.error)
+  end
+
+  local updated = stored("DeviceList")
+  table.insert(updated.DevicesWithFeatures[1].Commands, { Name = "Sleep" })
+  hub.files.DeviceList.text = encodeJson(updated)
+  local rederived = screen({ deviceId = "100" })
+  local rebuiltMap = screenOf(100)
+  check("explicit Rebuild keeps per-key choices and derives new soft buttons",
+    rederived.ok and menu and encodeJson(hardButton(rebuiltMap, "Menu")) == encodeJson(menu) and
+      not hardButton(rebuiltMap, "PrevChannel") and rederived.onScreen == 6)
+
+  -- IDs are retained when possible, so compare key/command/slot assignments to a fresh build.
+  local function assignments(map)
+    local rows = {}
+    for _, button in ipairs(map.Buttons) do
+      rows[#rows + 1] = { button.ButtonKey or button.MenuItem.IndexInMenu, button.ButtonAction.CommandName }
+    end
+    return encodeJson(rows)
+  end
+  local reset = screen({ deviceId = "100", resetKeys = true })
+  local defaults = screenOf(100)
+  resetHub(seedState())
+  hub.files.DeviceList.text = encodeJson(updated)
+  screen({ deviceId = "100" })
+  check("Reset drops the markers and restores the same assignments as a fresh Make",
+    reset.ok and reset.changed and not defaults.MelodiousDeviceKeyOverrides and
+      assignments(defaults) == assignments(screenOf(100)))
+
+  screen({ deviceId = "100", hardKeys = { Menu = { command = "InputTv" } } })
+  updated.DevicesWithFeatures[1].Commands = {}
+  hub.files.DeviceList.text = encodeJson(updated)
+  local resetEmpty = screen({ deviceId = "100", resetKeys = true })
+  check("Reset still works after all commands have been deleted from a manually built screen",
+    resetEmpty.ok and resetEmpty.changed and not screenOf(100).MelodiousDeviceKeyOverrides and
+      #screenOf(100).Buttons == 0)
+end
+
 local WEBHOOK = "http://ha.example:8123/api/webhook/melodious-test"
 local function lamp(commands)
   local list = {}
@@ -499,6 +648,26 @@ check("dropping a command only its own screen uses is allowed, and the screen fo
   fewer.ok and fewer.screensChanged and #fewerMap.Buttons == 3 and
     fewerMap["ButtonMapId-"] == lampMap["ButtonMapId-"], fewer.error or encodeJson(fewerMap))
 
+local managedEdit = screen({ deviceId = lampId, hardKeys = { Menu = { command = "PowerOn" } } })
+local managedReset = screen({ deviceId = lampId, resetKeys = true })
+check("the local key editor refuses managed-device edits and resets", not managedEdit.ok and not managedReset.ok)
+
+-- A saved/imported override must also survive a managed writer rebuild, even
+-- though the managed device cannot be edited through CommitDeviceScreen.
+local managedMaps = stored("MapList")
+for _, candidate in ipairs(managedMaps.ButtonMaps) do
+  if candidate.ButtonMapIdentifier == "16417Device" .. lampId then
+    candidate.MelodiousDeviceKeyOverrides = { Menu = "PowerOn", VolumeUp = false }
+  end
+end
+hub.files.MapList.text = encodeJson(managedMaps)
+local managedRebuild = ha({ lamp({ "PowerOn", "PowerOff", "BrightnessUp", "NightMode" }) })
+local managedMap = screenOf(lampId)
+local managedMenu = hardButton(managedMap, "Menu")
+check("CommitHaDevices reapplies stored key choices while deriving new soft buttons",
+  managedRebuild.ok and managedMenu and managedMenu.ButtonAction.CommandName == "PowerOn" and
+    not hardButton(managedMap, "VolumeUp") and managedMap.Buttons[3].TextOnRemote == "NightMode")
+
 local maps = stored("MapList")
 maps.ButtonMaps[4].Buttons[2] = { __type = "HardRemoteButton", ButtonId = 1878029701, ButtonKey = "VolumeMute",
   ButtonAction = { __type = "ButtonCommandAction", ["DeviceId-"] = tonumber(lampId), CommandName = "PowerOn" } }
@@ -535,6 +704,7 @@ check("removing devices removes their screens",
   cleared.error or encodeJson(cleared))
 
 resetHub(seedState({ ButtonMaps = { touchMaps().ButtonMaps[1] } }))
+hub.rfDevices = {}
 local noTouchHa = ha({ lamp() })
 check("a hub without a Touch gets the device and no screen",
   noTouchHa.ok and noTouchHa.screensChanged == false and table.concat(hub.saves, ",") == "ProtocolList,DeviceList" and

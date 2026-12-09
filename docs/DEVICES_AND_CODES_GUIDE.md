@@ -5,8 +5,8 @@ receiver and players, get their buttons working, and tell activities how
 to turn them on and select an input. **Importing codes alone is not enough:**
 finish the power, input and timing settings before making an activity.
 
-This guide covers the **Desktop app on macOS, Windows, and Linux** (Linux
-Desktop app: **Not fully tested, needs confirmation**), the
+This guide covers the **Desktop app on macOS, Windows, and Linux** (from source
+on Linux), the
 **Web UI in a browser on any of those systems or Android**, and the
 **native Android app**. Click and tap mean the same thing here.
 
@@ -31,6 +31,7 @@ details. A simulated successful send is not a hardware compatibility test.
   - [Paste: CSV, `name|mode|code`, or Pronto hex](#paste-csv-namemodecode-or-pronto-hex)
   - [Type a code](#type-a-code)
   - [Batch testing and scratchpad: Send all and IR lab](#batch-testing-and-scratchpad-send-all-and-ir-lab)
+- [Remove a light or scene added in the Logitech app](#remove-a-light-or-scene-added-in-the-logitech-app)
 
 ## Before you start: choose the right device type
 
@@ -490,3 +491,31 @@ The scratch device is not isolated from the room: sending from it still
 reaches any equipment that recognizes the signal. Leave it out of activities.
 
 ![IR lab before creating its scratch device](screenshots/guides/ir-lab-1280.png)
+
+## Remove a light or scene added in the Logitech app
+
+Lights, scenes and other smart-home devices that the **Logitech app** added
+(a Hue bridge, SmartThings, or emulated Hue devices from Home Assistant) are
+not ordinary Harmony devices. They live in the hub's own automation file, so
+they appear on the Devices page in their own group, **Home control (added in
+the Logitech app)**, in Web/Desktop and in the Android app. Each has a
+**Remove** button.
+
+Removing one takes the device off the hub and clears every reference to it:
+its home-control buttons on the Elite, Companion and 950 remotes, any
+activity start or end step that turns it on or off, any trigger that watches
+it, and its group. The confirm sheet names exactly what else goes before
+anything changes, for example "Also clears: Ha2 on the Elite, the Watch TV
+start step that turns on Living Room Lamp." If the device is the last one on
+its bridge or account, that entry goes too.
+
+The removal is one transaction on the hub: if any part of it fails, the hub
+puts everything back, so a device is never left half removed.
+
+One thing to know: a bridge that still reports the device adds it back the
+next time the hub restarts that bridge's plugin. Removing the last device on a
+bridge removes the bridge as well, which is the removal that lasts.
+
+Melodious's own Home Assistant devices are not in this group. Those are
+ordinary devices managed by the integration; see
+[Home Assistant](HOME_ASSISTANT.md).

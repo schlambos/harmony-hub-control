@@ -3,9 +3,7 @@
 The full reference for installing Melodious on a rooted Harmony Hub,
 updating it, turning it off and back on, and rolling back an update.
 The [README](../README.md#install-update-and-roll-back) has the short version;
-the guided desktop Setup Wizard is in [SETUP_GUIDE.md](SETUP_GUIDE.md)
-(Linux Desktop app and Setup Wizard: **Not fully tested, needs
-confirmation**).
+for the desktop Setup Wizard, see [SETUP_GUIDE.md](SETUP_GUIDE.md).
 
 ## Before you start
 
@@ -51,6 +49,53 @@ The first install turns on the cloud blocker, leaves MQTT off, and
 reboots the hub once. Then open `http://<hub-ip>:8080/`. Your existing
 activities and devices are there, including any set up with the
 Logitech app before rooting.
+
+## Coming from Harmony-NG
+
+A hub that ran [Harmony-NG](https://github.com/iranl/harmony-ng) can move
+to Melodious. Use Harmony-NG's own revert to stock first: Melodious runs on
+Logitech's software, which Harmony-NG switches off while it runs.
+
+What the revert leaves depends on how it was done. Its `restore_stock.py`
+without `--pure-stock` roots the hub again with Harmony-NG's USB root tool,
+which leaves a link at `/usr/sbin/dropbearkey`. Earlier Melodious installers
+refused that link and stopped, so it had to be removed by hand
+([#303](https://github.com/schlambos/harmony-hub-control/issues/303)).
+
+The installer now checks for Harmony-NG's files before it changes anything
+and lists what it finds:
+
+- **The link at `/usr/sbin/dropbearkey`** blocks the install. The installer
+  writes a backup to `/data/codex-backups/harmony-ng-<date>/` (`links.txt`
+  with what was there, and `restore.sh`, which puts it back), then removes
+  the link and installs Melodious's own file there. `--preflight-only`
+  reports this and removes nothing.
+- **Harmony-NG still installed, or the hub's own programs switched off**
+  (`luaworks`, `hal`, `dbus-daemon`, `bluetoothd`, `watchdog` without their
+  execute bit) stops the install with nothing changed. Use Harmony-NG's
+  revert to stock, or run the `chmod +x` command the installer prints.
+- **A link at `/usr/sbin/dropbear`** also stops it: the hub starts SSH
+  through that path at boot, so the installer won't remove it. Run the
+  Melodious root tool again, which writes it as a file.
+- **Everything else** is reported and left alone: `/usr/sbin/scp`,
+  `/data/dropbearmulti`, `/etc/nowatchdog`, `/etc/dropbear/authorized_keys`,
+  `/data/stock_backup` and Harmony-NG's SSH start script at
+  `/usr/sbin/dropbear` (the install replaces that one with Melodious's, and
+  its handoff backup keeps the old copy). The installer also says when root
+  has an empty password, as Harmony-NG's root tool leaves it; see
+  [SECURITY.md](SECURITY.md#root-password).
+
+The desktop Setup Wizard roots the hub again from scratch, even when
+Harmony-NG had rooted it. The wizard logs in with its own SSH key, and the
+hub only knows Harmony-NG's. On the command line you can skip that: pass
+Harmony-NG's private key with `--key-path` (PowerShell: `-KeyPath`) and the
+Hub ID with `--hub-id`.
+
+Devices and activities set up with the Logitech app stay on the hub through
+Harmony-NG's revert and the Melodious install: a hub that went from the
+Logitech firmware to Harmony-NG, back to the Logitech firmware and then to
+Melodious kept them all
+([#303](https://github.com/schlambos/harmony-hub-control/issues/303)).
 
 ## What each run does
 
@@ -110,6 +155,7 @@ Each run:
 | `--force` | `-Force` | With `--turn-off`, overrides the preflight refusals for duplicate remotes without a screen, a missing Wi-Fi `network={` block, or a local-account / unprovisioned hub. Never overrides the SSH survival check. |
 | `--remove-root-tool-leftovers` | `-RemoveRootToolLeftovers` | Accepted for compatibility; no longer needed. Dead legacy data is removed automatically before installing (see below). |
 | `--skip-flash-check` | `-SkipFlashCheck` | Installs even when the measured free flash looks too small. If flash really runs out, the install still stops with nothing in use changed. |
+| `--ssh-key-only on` / `off` | `-SshKeyOnly on` / `off` | `on` makes the hub's SSH server accept keys only, root included (Dropbear `-s -g`). The setting lives in `/data/codex/ssh_key_only.conf`, so reboots and updates keep it. `off` allows password logins again. The installer reboots the hub when the setting changes. Omitted: unchanged; a new install allows password logins. With `on`, a lost key leaves only the root tool to get back in. See [SECURITY.md](SECURITY.md#ssh-logins). |
 | `--multi-remote on` / `off` / `force-off` | `-MultiRemote on` / `off` / `force-off` | Lets the hub keep more than one remote without a screen of the same model, such as two Smart Controls; they share one button setup. `off` restores the stock one-per-model rule. It's refused while two remotes of one model are paired (unpair the extra ones first), and together with `--no-apply-cloud-restart` while the multi-remote `hal` runs. `force-off` (`-MultiRemote force-off`) turns it off without asking the radio, for a radio that stopped answering. The installer reboots when the files change or the running `hal` isn't the one asked for, then checks it. The web app's Settings → Experimental switch does the same. Without it, an upgrade leaves the setting as it is. See [MULTI_REMOTE.md](MULTI_REMOTE.md). |
 | `--two-screen on` / `once` / `serial` / `serial-once` / `off` / `force-off` | `-TwoScreen on` / `once` / `serial` / `serial-once` / `off` / `force-off` | Lets the hub keep two remotes with screens and serve both at once; they share one setup. `once` runs it for the next boot only, which is the way to try it. `serial` is the fallback mode. `off` (or `force-off`) restores the stock `hal`; remotes already paired stay paired, so unpair all but one afterwards. The installer reboots when the setting or the running `hal` changes, then checks it. See [TWO_SCREEN_REMOTES.md](TWO_SCREEN_REMOTES.md). |
 | `--ntp-server <host[,host]>` | `-NtpServer <host[,host]>` | Chooses custom NTP servers for the hub's clock, instead of the default public ones (up to 3 host names or IPv4 addresses, e.g. `ntp.example.com`). When set, only these are asked. `""` goes back to the defaults. Omitted: unchanged. The same setting is in System -> Custom NTP server. |
@@ -164,8 +210,7 @@ app only tells you a hub update is out; it never holds the hub's SSH
 key.
 
 **Reinstall / repair hub software…** (Settings → Updates, and the
-Melodious menu on a Mac or the File menu on Windows and Linux — Desktop app
-on Linux: **Not fully tested, needs confirmation**) puts hub
+Melodious menu on a Mac or the File menu on Windows and Linux) puts hub
 software back on the hub whatever version it runs:
 
 - You pick the source: the latest GitHub release, or a
@@ -363,6 +408,11 @@ go back to the Harmony app, use `--turn-off` above instead:
 - the SSH wrappers;
 - the Hub ID;
 - the MQTT settings.
+
+When the boot script and `netservicestarter.lua` it puts back are
+Logitech's own, it also removes the old Touch sync line
+(`ping.myharmony.com`) from the hub's `/etc/hosts`. It leaves
+`cloud_blocker.conf` as it is.
 
 ```powershell
 .\restore_backup.ps1 -HubHost <hub-ip> -KeyPath "$env:USERPROFILE\.ssh\<key-file>"

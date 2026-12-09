@@ -1,10 +1,9 @@
 # Melodious desktop (`desktop/`)
 
 The Melodious web app in a desktop window on macOS, Windows, and Linux,
-plus hub Setup Wizard and Logitech catalog lookup (Linux Desktop
-app and Setup Wizard: **Not fully tested, needs confirmation**). Windows and
-macOS releases include the wizard from `v2.5.0`; Linux can run it from
-source. The bundled CLI works on all three platforms. The
+with a Setup Wizard for the hub and Logitech catalog lookup. Windows and
+macOS releases include the wizard from `v2.5.0`; on Linux, run the app and
+wizard from source. The bundled CLI works on all three platforms. The
 plan and its security model are in [`docs/DESKTOP_APP.md`](../docs/DESKTOP_APP.md);
 user guides are [Setup Guide](../docs/SETUP_GUIDE.md) and
 [install and first run](../docs/DESKTOP_APP.md#install-and-first-run-user-guide).
@@ -188,12 +187,14 @@ npm run test:dist:win
 
 ## Linux from source
 
-**Status: Not fully tested, needs confirmation.**
-
 Install your distribution's Node.js/Electron runtime dependencies, Python 3
 with venv support, OpenSSH client (`ssh`, `ssh-keygen`), `unzip` (hub release
 extraction) and libusb. On Debian/Ubuntu the USB library is `libusb-1.0-0`.
-Set up the pinned bun and npm dependencies as above, then from the repo root:
+
+Build from a `git clone` of the repository. A source tarball or `git archive`
+export won't build: `scripts/bundle-shell.sh` runs `git diff` on the repo
+before the app starts. Set up the pinned bun and npm dependencies as above,
+then from the repo root:
 
 ```sh
 python3 -m venv tools/hub-root/.venv
@@ -202,11 +203,31 @@ cd desktop
 npm start
 ```
 
-Give your user access to `046d:c129` with the
-[USB udev rule](../tools/hub-root/README.md#usb-setup-and-diagnostics),
-reload the rules and reconnect the cable. Don't run Electron as root or
-disable its sandbox. Linux uses `hidapi` (libusb); the kernel normally
-doesn't create a hidraw node for this hub. The source wizard is enabled
+**USB access.** Linux uses `hidapi` with its libusb backend, which opens the
+raw USB device. The kernel doesn't create a hidraw node for this hub, so a
+`hidraw` rule never applies. Add this rule as
+`/etc/udev/rules.d/70-harmony-hub.rules`:
+
+```text
+SUBSYSTEM=="usb", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c129", MODE="0660", TAG+="uaccess"
+```
+
+Then run `sudo udevadm control --reload-rules` and reconnect the cable.
+`TAG+="uaccess"` gives access to the user signed in at the desktop. For a
+headless session, use `GROUP="<group>"` with a group your user is in instead.
+
+**Electron's sandbox on Ubuntu 23.10 and later.** Ubuntu's AppArmor blocks
+unprivileged user namespaces by default
+(`kernel.apparmor_restrict_unprivileged_userns=1`), so Electron stops at
+startup with a SUID sandbox error. Make its sandbox helper setuid root:
+
+```sh
+sudo chown root:root desktop/node_modules/electron/dist/chrome-sandbox
+sudo chmod 4755 desktop/node_modules/electron/dist/chrome-sandbox
+```
+
+Do this again after every `npm ci`, which puts back an unprivileged copy.
+Don't run Electron as root or start it with `--no-sandbox`. The source wizard is enabled
 automatically and also opens from **File → Set Up a New Harmony Hub…**.
 `MELODIOUS_WIZARD_PYTHON` can override the default tool `.venv` interpreter.
 No Linux desktop download or bundled Linux Python runtime is published.

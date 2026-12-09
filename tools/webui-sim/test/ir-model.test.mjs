@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { saveDeviceKeys } from "../public/js/api.js";
+import { deviceKeys } from "../public/js/views/remote-model.js";
 import {
   LIMITS,
   DEVICE_TYPES,
@@ -25,9 +27,59 @@ import {
   normalizeRemoteCentralPath,
   describeInventory,
   deviceUsage,
+  hasPairedScreenRemote,
+  touchScreenKeyRows,
   touchScreenState,
   withoutDeviceMaps,
 } from "../public/js/views/ir-model.js";
+
+describe("device remote screen keys", () => {
+  it("reads the device's actual assignments and limits rows to physical screen-remote keys", () => {
+    const device = { id: "2", commands: [{ name: "Hdmi1", functionId: 6 }, { name: "Info" }, { name: "1" }] };
+    const config = { mapList: { ButtonMaps: [{
+      ButtonMapIdentifier: "16417Device2",
+      "ButtonMapId-": 52944100,
+      MelodiousDeviceKeyOverrides: { Menu: "Hdmi1", Info: false },
+      Buttons: [
+        { __type: "HardRemoteButton", ButtonKey: "Menu", ButtonAction: { "DeviceId-": 2, CommandName: "Hdmi1" } },
+        { __type: "HardRemoteButton", ButtonKey: "VolumeUp", ButtonAction: { "DeviceId-": 2, CommandName: "VolUp" } },
+        { __type: "HardRemoteButton", ButtonKey: "Exit", ButtonAction: { "DeviceId-": 3, CommandName: "Foreign" } },
+      ],
+    }] } };
+    const keys = new Map(touchScreenKeyRows(config, "2").map((row) => [row.key, row]));
+    assert.equal(touchScreenState(config, "2"), "made");
+    assert.equal(keys.size, 27);
+    assert.deepEqual(keys.get("Menu"), { key: "Menu", label: "Menu", command: "Hdmi1", overridden: true });
+    assert.deepEqual(keys.get("Info"), { key: "Info", label: "Info", command: null, overridden: true });
+    assert.deepEqual(keys.get("VolumeUp"), { key: "VolumeUp", label: "Volume up", command: "VolUp", overridden: false });
+    assert.equal(keys.get("Exit").command, null);
+    assert.ok(keys.has("Home"));
+    assert.ok(keys.has("DVR"));
+    assert.ok(!keys.has("Number1"));
+    const keypad = deviceKeys(device, config);
+    assert.deepEqual(keypad.get("Menu").press, { deviceId: "2", command: "Hdmi1", functionId: 6 });
+    assert.ok(!keypad.has("Info"));
+    assert.equal(keypad.get("Number1").press.command, "1");
+  });
+
+  it("posts only changed keys or the reset flag, and detects an older hub", async (t) => {
+    const posts = [];
+    let reply = { ok: true, keysEdited: true, changed: true };
+    t.mock.method(globalThis, "fetch", async (path, { method, body }) => {
+      posts.push([path, method, JSON.parse(body)]);
+      return { ok: true, text: async () => JSON.stringify(reply) };
+    });
+    const changes = new Map([["Menu", "Hdmi1"], ["Info", null]]);
+    await saveDeviceKeys({ deviceId: 2, changes });
+    await saveDeviceKeys({ deviceId: 2, reset: true });
+    assert.deepEqual(posts, [
+      ["/api/device-screen", "POST", { deviceId: "2", hardKeys: { Menu: { command: "Hdmi1" }, Info: { clear: true } } }],
+      ["/api/device-screen", "POST", { deviceId: "2", resetKeys: true }],
+    ]);
+    reply = { ok: true, changed: false };
+    await assert.rejects(saveDeviceKeys({ deviceId: 2, changes }), /Update the hub/);
+  });
+});
 
 describe("LIMITS", () => {
   it("exposes the hub buffer ceilings (declared size minus one)", () => {
@@ -164,6 +216,12 @@ describe("hbusDataIsEmpty / captureLooksEmpty", () => {
     assert.equal(captureLooksEmpty('{"data":{}}'), true);
     assert.equal(captureLooksEmpty("F38000 P100 S200"), false);
   });
+
+  it("a timing-less ir.cap status envelope reads empty (ha-melodious#30)", () => {
+    const status = '{"cmd":"ir.cap","code":200,"id":"codex-1796457197-763667-3157"}';
+    assert.equal(captureLooksEmpty(status), true);
+    assert.equal(captureLooksEmpty("F61A8P384S1C2P384S1C2"), false);
+  });
 });
 
 describe("analyzeCapture", () => {
@@ -193,6 +251,16 @@ describe("analyzeCapture", () => {
     assert.equal(r.empty, false);
     assert.equal(r.mode, "raw");
     assert.equal(r.raw, "F38000 P100 S200");
+  });
+
+  it("a timing-less ir.cap status envelope is empty, never raw", () => {
+    const r = analyzeCapture({
+      raw: '{"cmd":"ir.cap","code":200,"id":"codex-1796457197-763667-3157"}',
+      keycode: "",
+      nec: "",
+    });
+    assert.equal(r.empty, true);
+    assert.equal(r.mode, "");
   });
 
   it("defaults protocolId to 2 when missing or invalid", () => {
@@ -562,8 +630,46 @@ describe("touchScreenState", () => {
     assert.equal(touchScreenState(config(maps, devices), "4"), "managed");
   });
 
-  it("offers nothing on a hub without a Touch screen to copy", () => {
+  it("offers nothing without a Touch screen to copy or a paired screen remote", () => {
     assert.equal(touchScreenState(config([touchMap("16414Root", 40550459)], devices), "3"), "no-touch");
     assert.equal(touchScreenState(config([touchMap("16417Activity9", 52944093, { "SurfaceId-": null })], devices), "3"), "no-touch");
+    assert.equal(touchScreenState(config([touchMap("16414Root", 40550459)], devices), "3", { screenRemotePaired: false }), "no-touch");
+  });
+
+  // #297: a hub set up offline has no Logitech 16417 map, only the wizard's
+  // null-surface activity maps, or none; the hub builds the screen anyway.
+  it("offers a screen with no map to copy when a screen remote is paired (#297)", () => {
+    const paired = { screenRemotePaired: true };
+    assert.equal(touchScreenState(config([touchMap("16414Root", 40550459)], devices), "3", paired), "none");
+    const nullSurface = { "SurfaceId-": null, "ButtonMapSurfaceId-": null, "RemoteId-": null };
+    assert.equal(touchScreenState(config([touchMap("16417Activity9", 52944093, nullSurface)], devices), "3", paired), "none");
+    assert.equal(touchScreenState(config([], devices), "3", paired), "none");
+  });
+
+  it("a paired screen remote changes nothing for a device that has its screen or a managed one", () => {
+    const paired = { screenRemotePaired: true };
+    assert.equal(touchScreenState(config(maps, devices), "1", paired), "logitech");
+    assert.equal(touchScreenState(config(maps, devices), "2", paired), "made");
+    assert.equal(touchScreenState(config(maps, devices), "3", paired), "none");
+    assert.equal(touchScreenState(config(maps, devices), "4", paired), "managed");
+  });
+});
+
+describe("hasPairedScreenRemote", () => {
+  const rf = (devices, code = 200) => ({ code, data: { EquadID: "13", Devices: devices } });
+  const ultimate = { EquadID: 16417, DeviceIndex: 1, RFID: "0xab", SkinId: 102 };
+
+  it("finds a paired screen remote of any skin in rf.info", () => {
+    assert.equal(hasPairedScreenRemote(rf([ultimate])), true);
+    assert.equal(hasPairedScreenRemote(rf([{ ...ultimate, SkinId: 111, DeviceIndex: "2" }])), true);
+    assert.equal(hasPairedScreenRemote(`rf.info\n${JSON.stringify(rf([{ EquadID: "16414", DeviceIndex: 1 }, ultimate]))}`), true);
+  });
+
+  it("is false for remotes without a screen, the hub's own slot, or no rf.info answer", () => {
+    assert.equal(hasPairedScreenRemote(rf([{ EquadID: "16414", DeviceIndex: 1 }, { EquadID: "16422", DeviceIndex: 2 }])), false);
+    assert.equal(hasPairedScreenRemote(rf([{ ...ultimate, DeviceIndex: 0 }])), false);
+    assert.equal(hasPairedScreenRemote(rf([ultimate], 500)), false);
+    assert.equal(hasPairedScreenRemote(undefined), false);
+    assert.equal(hasPairedScreenRemote("not json"), false);
   });
 });

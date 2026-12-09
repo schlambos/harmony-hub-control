@@ -130,6 +130,21 @@ class CoreAndRemoteCheckTests(unittest.TestCase):
         self.assertEqual(res_bad.outcome, CheckOutcome.FAIL)
         self.assertIn("S3 IO ERROR", res_bad.summary)
 
+    def test_blank_hub_does_not_require_a_root_button_map(self) -> None:
+        st = FakeHubState()
+        st.activities = []
+        st.button_maps = []
+        st.function_maps = []
+        result, _ = self._run_only("remote.rf_inventory_and_maps", st)
+        self.assertEqual(result.outcome, CheckOutcome.PASS, result.summary)
+
+    def test_configured_hub_does_require_a_root_button_map(self) -> None:
+        st = FakeHubState()
+        st.button_maps = [m for m in st.button_maps if m["ButtonMapIdentifier"] != "16414Root"]
+        result, _ = self._run_only("remote.rf_inventory_and_maps", st)
+        self.assertEqual(result.outcome, CheckOutcome.FAIL)
+        self.assertEqual(result.evidence["missing_root_maps"], ["16414Root"])
+
     def test_activity_roundtrip_starts_and_restores_prior_state(self) -> None:
         st = FakeHubState()
         st.current_activity_id = "-1"
@@ -143,6 +158,23 @@ class CoreAndRemoteCheckTests(unittest.TestCase):
         self.assertEqual(res.outcome, CheckOutcome.PASS)
         self.assertEqual(st.current_activity_id, "-1")
         self.assertEqual(len(transport.state_actions), 2)
+        self.assertTrue(transport.state_actions[-1].reverted)
+
+    def test_activity_roundtrip_waits_for_start_and_restore(self) -> None:
+        st = FakeHubState()
+        st.current_activity_id = "1001"
+        st.activity_transition_reads = 3
+        cfg = RunConfig(
+            ssh_target="synth-hub",
+            tier=SafetyTier.ACTIVE,
+            allow_state_change=True,
+            allow_activity_toggle=True,
+            test_activity_id="1002",
+        )
+        result, transport = self._run_only("remote.engine_activity_roundtrip", st, cfg)
+        self.assertEqual(result.outcome, CheckOutcome.PASS, result.summary)
+        self.assertEqual(st.current_activity_id, "1001")
+        self.assertIsNone(st.pending_activity)
         self.assertTrue(transport.state_actions[-1].reverted)
 
     def test_hold_to_repeat_always_releases_even_when_hold_fails(self) -> None:

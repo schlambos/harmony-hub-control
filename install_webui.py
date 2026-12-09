@@ -144,6 +144,61 @@ ROOT_TOOL_DROPBEAR_REMOVE = (
     "rm -f " + " ".join(ROOT_TOOL_FILES) + " && echo removed; fi"
 )
 
+# What Harmony-NG (iranl/harmony-ng) can leave on a hub, from its own
+# sources (v3.1.2, tools/root_hub_usb.py BOOTSTRAP_SCRIPT_TEMPLATE,
+# build/deploy_hub.py, payload/scripts/{init.sh,rcS.local,factory_reset.sh},
+# tools/restore_stock.py). Its USB root tool, which restore_stock.py also runs
+# unless --pure-stock is given, links /usr/sbin/dropbearkey and /usr/sbin/scp
+# to /data/dropbearmulti and writes /usr/sbin/dropbear as a wrapper that runs
+# it with -s -g; its installer links the same names to
+# /data/harmony/bin/dropbearmulti. A link at /usr/sbin/dropbearkey blocks
+# this installer, which never writes through a symlink (probe_destinations).
+# Only that one is removed, after a backup: nothing starts it, and phase 1
+# writes our wrapper there. Everything else is reported and left alone.
+HARMONY_NG_LINKS = ["/usr/sbin/dropbear", "/usr/sbin/dropbearkey", "/usr/sbin/scp", "/usr/sbin/dropbearmulti"]
+HARMONY_NG_REMOVABLE_LINKS = {"/usr/sbin/dropbearkey"}
+HARMONY_NG_FILES = ["/data/dropbearmulti", "/etc/nowatchdog", "/etc/profile.d/00-harmony.sh", "/etc/dropbear/authorized_keys"]
+HARMONY_NG_DIRS = ["/data/harmony", "/data/harmony-backups", "/data/stock_backup", "/data/preserved_config"]
+# The stock programs Harmony-NG switches off with chmod -x while it runs, and
+# its revert switches back on. Melodious needs Logitech's own software.
+HARMONY_NG_STOCK_PROGRAMS = ["/opt/luaworks/luaworks", "/usr/bin/hal", "/usr/bin/dbus-daemon", "/usr/sbin/bluetoothd", "/usr/bin/watchdog"]
+HARMONY_NG_CHMOD_FIX = "chmod +x " + " ".join(HARMONY_NG_STOCK_PROGRAMS)
+HARMONY_NG_BACKUP_PREFIX = HANDOFF_ROOT + "/harmony-ng-"
+HARMONY_NG_LINK_TARGET_RE = re.compile(r"^[A-Za-z0-9._/+-]+$")
+# Read-only; no readlink or stat on the hub, so a link's target comes from ls -l.
+HARMONY_NG_SCAN = (
+    "for p in " + " ".join(HARMONY_NG_LINKS) + "; do "
+    'if [ -L "$p" ]; then t=$(ls -l "$p" | sed \'s/.* -> //\'); echo "ng_link path=$p target=$t"; fi; done; '
+    "for p in " + " ".join(HARMONY_NG_FILES) + "; do "
+    '[ -f "$p" ] && [ ! -L "$p" ] && echo "ng_file path=$p"; done; '
+    "for p in " + " ".join(HARMONY_NG_DIRS) + "; do "
+    '[ -d "$p" ] && [ ! -L "$p" ] && echo "ng_dir path=$p"; done; '
+    "for p in " + " ".join(HARMONY_NG_STOCK_PROGRAMS) + "; do "
+    '[ -f "$p" ] && [ ! -x "$p" ] && echo "ng_noexec path=$p"; done; '
+    "[ -f /usr/sbin/dropbear ] && [ ! -L /usr/sbin/dropbear ] && "
+    "grep -E '/data/dropbearmulti|/data/harmony/' /usr/sbin/dropbear >/dev/null 2>&1 && echo 'ng_wrapper path=/usr/sbin/dropbear'; "
+    "[ -x /data/harmony/init.sh ] && grep /data/harmony/ /etc/init.d/rcS.local >/dev/null 2>&1 && echo 'ng_running path=/etc/init.d/rcS.local'; "
+    "grep '^root::' /etc/passwd >/dev/null 2>&1 && echo 'ng_blank_password path=/etc/passwd'; :"
+)
+
+
+def harmony_ng_remove_command(links: dict[str, str]) -> str:
+    """Back up the given Harmony-NG links (what ls -l shows, and a script that
+    puts them back), then remove them. A link is only removed once its backup
+    is written; anything still there afterwards is reported as kept=."""
+    paths = " ".join(remote_quote(p) for p in sorted(links))
+    restore = ["#!/bin/sh", "# Puts back the Harmony-NG links install_webui.py removed."]
+    restore += [f"ln -sf {remote_quote(links[p])} {remote_quote(p)}" for p in sorted(links)]
+    restore_args = " ".join(remote_quote(line) for line in restore)
+    return (
+        f'B={HARMONY_NG_BACKUP_PREFIX}$(date +%Y%m%d-%H%M%S); '
+        f'mkdir -p "$B" && ls -l {paths} > "$B/links.txt" && '
+        f'printf \'%s\\n\' {restore_args} > "$B/restore.sh" && chmod 755 "$B/restore.sh" && '
+        f'for p in {paths}; do [ -L "$p" ] && rm -f "$p"; done; '
+        f'[ -s "$B/links.txt" ] && echo "backup=$B"; '
+        f'for p in {paths}; do if [ -L "$p" ] || [ -e "$p" ]; then echo "kept=$p"; fi; done; :'
+    )
+
 # Melodious backup generations kept per kind (resource, settings, handoff);
 # older ones are dead weight the installer removes on its own. The handoff
 # this install creates is added after cleanup and kept by prune_handoffs().
@@ -234,6 +289,10 @@ def hub_copy_current(dest: str, have: str, want: str) -> bool:
 HAL_PATH = "/usr/bin/hal"
 HAL_MULTI_DEST = "/data/codex/bin/hal_multiremote"
 MULTI_REMOTE_CONF = "/data/codex/multi_remote.conf"
+# 1: /usr/sbin/dropbear (payload/scripts/dropbear) starts Dropbear with -s -g,
+# key logins only. Absent or 0: password logins work too (the default, so a
+# lost key isn't a lockout). Only --ssh-key-only writes it; upgrades keep it.
+SSH_KEY_ONLY_CONF = "/data/codex/ssh_key_only.conf"
 HAL_PATCH_FILE = PAYLOAD / "helpers" / "hal_multiremote_patch.json"
 # Turning it off reboots into the stock hal, which hangs its radio on two
 # remotes of one model. So --multi-remote off first checks the slot table on
@@ -448,6 +507,7 @@ UPGRADE_PROTECTED_PATHS = [
     "/data/codex/cloud_blocker.conf",
     MULTI_REMOTE_CONF,
     TWO_SCREEN_CONF,
+    SSH_KEY_ONLY_CONF,
     "/data/codexmqtt/config.json",
     "/data/codex/resource-backups",
     "/data/codex-backups",
@@ -1481,6 +1541,11 @@ class Installer:
         # Dead legacy data found by scan_legacy_cleanup():
         # {"class", "path", "bytes", "files"} per removal target.
         self.legacy_items: list[dict[str, object]] = []
+        # Harmony-NG leftovers found by scan_harmony_ng(): (kind, path, target).
+        self.harmony_ng_found: list[tuple[str, str, str]] = []
+        # The ones backed up and removed before the probe (path -> link target).
+        self.harmony_ng_remove: dict[str, str] = {}
+        self.harmony_ng_backup = ""
 
     # ------------------------------------------------------------------ ssh
 
@@ -1818,6 +1883,11 @@ class Installer:
         elif self.args.multi_remote == "off":
             # The copy itself goes after a successful install (post_install_wiring).
             candidates.append(Candidate(MULTI_REMOTE_CONF, "644", "config", text="0\n"))
+        # Key-only SSH: only when asked, either way.
+        if self.args.ssh_key_only in ("on", "off"):
+            candidates.append(
+                Candidate(SSH_KEY_ONLY_CONF, "644", "config", text=("1\n" if self.args.ssh_key_only == "on" else "0\n"))
+            )
         # Two remotes with a screen: only when asked, either way.
         if self.args.two_screen in TWO_SCREEN_SETTINGS:
             candidates.append(Candidate(HAL_REMOTES_DEST, "755", "binary", blob=remotes_hal(hal_read)))
@@ -1863,6 +1933,86 @@ class Installer:
             self.fail_validation(str(exc))
         raise AssertionError("unreachable")
 
+    def scan_harmony_ng(self) -> None:
+        """Find what Harmony-NG left on the hub (read-only) and say so in plain
+        words. Stops, changing nothing, when Harmony-NG still runs or has the
+        hub's own programs switched off, or when /usr/sbin/dropbear is a link."""
+        out = self.run_remote(HARMONY_NG_SCAN, timeout=60, quiet=True)
+        found: list[tuple[str, str, str]] = []
+        for line in out.splitlines():
+            m = re.match(r"^(ng_[a-z_]+) path=(\S+)(?: target=(.*))?$", line.strip())
+            if m:
+                found.append((m.group(1), m.group(2), (m.group(3) or "").strip()))
+        self.harmony_ng_found = found
+        self.harmony_ng_remove = {}
+        if not found:
+            return
+        step("Checking for Harmony-NG leftovers")
+        info("This hub has files Harmony-NG leaves behind:")
+        notes = {
+            "ng_file": "a Harmony-NG file; harmless, left as it is",
+            "ng_dir": "a Harmony-NG folder; harmless, left as it is",
+            "ng_wrapper": "Harmony-NG's SSH start script; this install replaces it with Melodious's (backed up first)",
+            "ng_blank_password": "root has an empty password (Harmony-NG's root tool clears it). Dropbear refuses empty passwords; see docs/SECURITY.md",
+        }
+        stop: list[str] = []
+        for kind, path, target in found:
+            kv(f"harmony_ng kind={kind[3:]} path={path}" + (f" target={target}" if target else ""))
+            if kind == "ng_link" and path in HARMONY_NG_REMOVABLE_LINKS:
+                if not HARMONY_NG_LINK_TARGET_RE.match(target):
+                    stop.append(f"{path} is a link this installer can't read. Remove it yourself (rm {path}), then run this again.")
+                    continue
+                self.harmony_ng_remove[path] = target
+                info(f"  {path}: a link to {target}. It blocks this install, so it is backed up, then removed.")
+            elif kind == "ng_link" and path == "/usr/sbin/dropbear":
+                stop.append(
+                    f"/usr/sbin/dropbear is a link to {target or 'another file'}, not a file. The hub starts SSH "
+                    "through it at boot, so this installer won't remove it. Run the Melodious root tool again "
+                    "(it writes that path as a file), then run this again."
+                )
+            elif kind == "ng_link":
+                info(f"  {path}: a link to {target}; harmless, left as it is")
+            elif kind == "ng_noexec":
+                stop.append(
+                    f"{path} can't run: Harmony-NG switches the hub's own programs off, and Melodious needs them. "
+                    f"Use Harmony-NG's revert to stock, or run this on the hub: {HARMONY_NG_CHMOD_FIX}"
+                )
+            elif kind == "ng_running":
+                stop.append(
+                    "Harmony-NG is still installed: /etc/init.d/rcS.local starts /data/harmony/init.sh. "
+                    "Use Harmony-NG's revert to stock first, then run this again."
+                )
+            else:
+                info(f"  {path}: {notes.get(kind, 'harmless, left as it is')}")
+        if stop:
+            for reason in stop:
+                info(f"  STOP: {reason}")
+            self.fail_validation("Harmony-NG leftovers need a manual step first (nothing was changed): " + " ".join(stop))
+        if self.harmony_ng_remove and self.args.preflight_only:
+            info("Preflight only: nothing is removed now; a real run backs the link up and removes it first.")
+
+    def clean_harmony_ng(self) -> None:
+        """Back up, then remove, the Harmony-NG links that block this install."""
+        if not self.harmony_ng_remove:
+            return
+        step("Backing up and removing Harmony-NG leftovers that block the install")
+        code, out, err = self.run_remote_rc(harmony_ng_remove_command(self.harmony_ng_remove), timeout=60)
+        backup = next((l[len("backup="):] for l in out.splitlines() if l.startswith("backup=")), "")
+        kept = [l[len("kept="):] for l in out.splitlines() if l.startswith("kept=")]
+        if code != 0 or not backup.startswith(HARMONY_NG_BACKUP_PREFIX) or kept:
+            why = err.strip() or ("still there: " + ", ".join(kept) if kept else "no backup was written")
+            self.fail_validation(
+                "couldn't back up and remove the Harmony-NG link(s) "
+                + ", ".join(sorted(self.harmony_ng_remove))
+                + f" ({why}). Remove them yourself (rm "
+                + " ".join(sorted(self.harmony_ng_remove))
+                + "), then run this again."
+            )
+        self.harmony_ng_backup = backup
+        for path, target in sorted(self.harmony_ng_remove.items()):
+            kv(f"harmony_ng_removed path={path} target={target} backup={backup}")
+            info(f"removed {path} (a link to {target}); backup and restore.sh in {backup}")
+
     def probe_destinations(self) -> None:
         step("Probing destination state (BusyBox ls -l / md5sum)")
         dests = [c.dest for c in self.candidates]
@@ -1871,6 +2021,11 @@ class Installer:
         # them (exact installer-owned paths only) so cleanup can find them.
         self.temp_probe_paths = [d + suffix for d in dests for suffix in (NEW_SUFFIX, RESTORE_SUFFIX)]
         self.probe = self.file_status(dests + self.temp_probe_paths)
+        if self.args.preflight_only:
+            # A real run removes these first: plan them as the absent paths they will be.
+            for path in self.harmony_ng_remove:
+                if self.probe.get(path, {}).get("kind") == "symlink":
+                    self.probe[path] = {"path": path, "kind": "absent", "size": "0", "mode": "", "md5": ""}
         for cand in self.candidates:
             if self.probe[cand.dest]["kind"] in ("symlink", "other"):
                 self.fail_validation(
@@ -2945,6 +3100,10 @@ class Installer:
         cloud = {"/opt/luaworks/tasks/connectserver/netservicestarter.lua", "/data/codex/cloud_blocker.conf"}
         return any(c.dest in cloud for c in self.active_candidates())
 
+    def ssh_key_only_changed(self) -> bool:
+        # Dropbear reads its flags when it starts: the hub's boot applies them.
+        return any(c.dest == SSH_KEY_ONLY_CONF for c in self.active_candidates())
+
     def multi_remote_changed(self) -> bool:
         # hal starts once at boot (rcS), so only a reboot swaps it: needed when
         # the files change, or when the running hal isn't the one asked for.
@@ -3323,11 +3482,14 @@ class Installer:
         self.build_inventory()
         info(f"candidates={len(self.candidates)} (codex_webui installed last)")
 
+        self.scan_harmony_ng()
         self.create_stage()
         self.upload_candidates()
         self.upload_flash_helper()
         self.verify_stage_md5()
 
+        if not self.args.preflight_only:
+            self.clean_harmony_ng()
         self.probe_destinations()
         self.apply_upgrade_gates()
         self.plan_dropbear_link()
@@ -3446,9 +3608,10 @@ class Installer:
         if not self.args.no_apply_cloud_restart:
             cloud, plugins, hal = self.cloud_blocker_changed(), self.plugins_changed(), self.hal_setting_changed()
             usb_net = not (cloud or plugins or hal) and self.usb_net_modules_changed()
+            ssh = self.ssh_key_only_changed()
         else:
-            cloud = plugins = hal = usb_net = False
-        if cloud or plugins or hal or usb_net:
+            cloud = plugins = hal = usb_net = ssh = False
+        if cloud or plugins or hal or usb_net or ssh:
             step("Restarting the hub")
             if cloud:
                 info("Rebooting the hub so Logitech cloud services restart in blocked mode.")
@@ -3456,6 +3619,8 @@ class Installer:
                 info("Rebooting the hub so its engine loads the updated plugins.")
             elif usb_net:
                 info("Rebooting the hub so it loads the updated USB Ethernet driver.")
+            elif ssh and not hal:
+                info("Rebooting the hub so SSH starts with the new key-only setting.")
             else:
                 info("Rebooting the hub so it starts the " + self.wanted_hal() + " hal.")
             self.reboot_and_wait()
@@ -3480,6 +3645,16 @@ class Installer:
                 + ("on (remotes without a screen)" if self.args.multi_remote == "on" else "off")
                 + (" and applied" if self.multi_remote_changed() else " (unchanged)")
             )
+        if self.args.ssh_key_only:
+            info(
+                "Key-only SSH: "
+                + ("on (password logins refused, root included)" if self.args.ssh_key_only == "on" else "off (password logins allowed)")
+                + (" and applied" if self.ssh_key_only_changed() and not self.args.no_apply_cloud_restart
+                   else " (unchanged)" if not self.ssh_key_only_changed()
+                   else "; it applies when the hub restarts")
+            )
+            if self.args.ssh_key_only == "on":
+                info("Keep your SSH key safe: with key-only SSH, a lost key leaves only the root tool to get back in (docs/SECURITY.md).")
         if self.args.two_screen:
             info(
                 "Two remotes with a screen: "
@@ -3566,6 +3741,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--no-apply-cloud-restart", action="store_true", help="Do not reboot after the Logitech cloud blocker files, engine plugins or multi-remote setting change")
+    parser.add_argument(
+        "--ssh-key-only",
+        choices=("on", "off"),
+        default=None,
+        help=(
+            "'on' starts the hub's SSH server for key logins only (Dropbear -s -g, root included), "
+            "kept in /data/codex/ssh_key_only.conf across reboots and updates; 'off' allows password "
+            "logins again. Omitted: unchanged (password logins allowed on a new install). With 'on', "
+            "a lost key leaves only the root tool to get back in. See docs/SECURITY.md"
+        ),
+    )
     parser.add_argument(
         "--multi-remote",
         choices=("on", "off", "force-off"),

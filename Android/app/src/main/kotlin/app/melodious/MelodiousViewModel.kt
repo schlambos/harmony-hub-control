@@ -3,6 +3,7 @@ package app.melodious
 import android.app.Application
 import android.content.Context
 import android.net.wifi.WifiManager
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.melodious.protocol.catalog.CatalogError
@@ -13,6 +14,7 @@ import app.melodious.protocol.catalog.normalizeClientId
 import app.melodious.system.AuthTabSignIn
 import app.melodious.system.HubPrefs
 import app.melodious.system.LogitechTokenStore
+import app.melodious.system.SavedHub
 import app.melodious.system.RemoteNotification
 import app.melodious.system.WidgetRenderer
 import app.melodious.protocol.model.DeviceCommand
@@ -23,6 +25,7 @@ import app.melodious.protocol.graph.ActivityGraphBuilder
 import app.melodious.protocol.hbus.HBusWebSocketClient
 import app.melodious.protocol.ir.IrProtocolTools
 import app.melodious.protocol.model.ActivityWizardDraft
+import app.melodious.protocol.model.BluetoothSetup
 import app.melodious.protocol.model.BtAdapterStatus
 import app.melodious.protocol.model.BtTextHelperStatus
 import app.melodious.protocol.model.ButtonMappingSource
@@ -33,6 +36,9 @@ import app.melodious.protocol.model.HubActivity
 import app.melodious.protocol.model.HubDevice
 import app.melodious.protocol.model.HubConfigSnapshot
 import app.melodious.protocol.model.HubEndpoint
+import app.melodious.protocol.model.HomeControlDevice
+import app.melodious.protocol.model.withSavedHubSettings
+import app.melodious.protocol.model.isSameHubAs
 import app.melodious.protocol.model.IrCaptureAnalysis
 import app.melodious.protocol.model.RemoteLayout
 import app.melodious.protocol.model.ResolvedButtonAction
@@ -57,6 +63,7 @@ import app.melodious.protocol.model.SystemStatusSnapshot
 import app.melodious.protocol.model.WizardButtonMapping
 import app.melodious.protocol.model.WizardRoleDraft
 import app.melodious.protocol.rest.CodexHubRestClient
+import app.melodious.protocol.rest.HubApiException
 import app.melodious.protocol.update.GitHubReleaseClient
 import app.melodious.protocol.update.GitHubReleases
 import app.melodious.protocol.update.HubSoftware
@@ -66,6 +73,7 @@ import app.melodious.protocol.update.ReleaseFetch
 import app.melodious.system.AppUpdater
 import app.melodious.protocol.update.ReleaseVersion
 import app.melodious.ssh.HubSshProvisioner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -129,6 +137,15 @@ data class CatalogTabState(
 /** The question shown before anything is written to the user's Logitech account. */
 data class CatalogAccountWriteRequest(val deviceName: String, val protocols: List<String>)
 
+/**
+ * A hub switch the user asked for but hasn't confirmed yet. [hubId] is a
+ * remembered hub id, or "" when [endpoint] isn't remembered yet.
+ */
+data class PendingHubSwitch(val hubId: String, val endpoint: HubEndpoint? = null)
+
+/** A newly added hub (second onward) waiting for the user to name it. */
+data class HubNamePrompt(val hubId: String, val suggestedName: String)
+
 data class MelodiousUiState(
     val connection: HubConnection = HubConnection.SEARCHING,
     val connectionError: String? = null,
@@ -136,10 +153,18 @@ data class MelodiousUiState(
     val isScanningHubs: Boolean = false,
     val activeEndpoint: HubEndpoint? = null,
     val hbusConnected: Boolean = false,
+    val savedHubs: List<SavedHub> = emptyList(),
+    val activeHubId: String? = null,
+    /** A hub switch waiting on the unsaved-changes question. */
+    val pendingSwitch: PendingHubSwitch? = null,
+    /** A newly added hub (second onward) waiting for a name. */
+    val namePrompt: HubNamePrompt? = null,
 
     val configSnapshot: HubConfigSnapshot? = null,
     /** Live Home Assistant device state from the hub; null until the hub has sent any. */
     val haState: HaStateEnvelope? = null,
+    /** What the hub believes each device is on (#307); null until asked, empty on an older hub. */
+    val trackedInputs: Map<String, String?>? = null,
     val currentActivityId: String = "-1",
     /** Activity the user asked to start (or "-1" for power off) while the hub is still switching. */
     val pendingActivityId: String? = null,
@@ -170,6 +195,9 @@ data class MelodiousUiState(
     val touchSaving: Boolean = false,
     val deviceSettingsSaving: Boolean = false,
     val deviceScreenSaving: Boolean = false,
+    /** Home-control devices the Logitech app added (#352); null until asked, empty on an older hub. */
+    val homeControlDevices: List<HomeControlDevice>? = null,
+    val homeControlRemoving: Boolean = false,
 
     // IR tools
     val irCapturing: Boolean = false,
@@ -191,6 +219,12 @@ data class MelodiousUiState(
     val btAdapterStatus: BtAdapterStatus = BtAdapterStatus(),
     val btTextHelperStatus: BtTextHelperStatus = BtTextHelperStatus(),
     val savedBtDevices: List<SavedBtDevice> = emptyList(),
+    /** One Bluetooth setup action at a time (pair, scan, save, send). */
+    val btBusy: Boolean = false,
+    val btStatusMessage: String = "",
+    val btStatusError: Boolean = false,
+    /** Raw hub output for scan/adapter/status, like the web's readout. */
+    val btRawOutput: String = "",
     val systemStatus: SystemStatusSnapshot = SystemStatusSnapshot(),
     val sshConsoleOutput: String = "",
     val sshBusy: Boolean = false,
@@ -246,9 +280,12 @@ data class MelodiousUiState(
     fun deviceSettings(deviceId: String): DeviceSettings? =
         configSnapshot?.let { DeviceSettingsModel.deviceEntry(it, deviceId) }?.let(DeviceSettingsModel::read)
 
-    /** Where the device's Harmony Touch screen comes from, and so what the app may do with it. */
-    fun deviceTouchScreen(deviceId: String): DeviceTouchScreen =
-        configSnapshot?.let { DeviceTouchScreens.state(it, deviceId) } ?: DeviceTouchScreen.NO_TOUCH
+    /** Where the device's remote screen comes from, and so what the app may do with it. */
+    fun deviceTouchScreen(deviceId: String, pairedRemoteEquadIds: List<String> = emptyList()): DeviceTouchScreen =
+        configSnapshot?.let { DeviceTouchScreens.state(it, deviceId, pairedRemoteEquadIds) } ?: DeviceTouchScreen.NO_TOUCH
+
+    fun deviceScreenKeys(deviceId: String) =
+        configSnapshot?.let { DeviceTouchScreens.keyRows(it, deviceId) }.orEmpty()
 
     fun deviceCommandNames(deviceId: String): List<String> =
         configSnapshot?.let { DeviceSettingsModel.deviceEntry(it, deviceId) }?.let(DeviceSettingsModel::commandNames).orEmpty()
@@ -262,30 +299,22 @@ data class MelodiousUiState(
         val snapshot = configSnapshot ?: return emptyMap()
         return when (target) {
             null -> emptyMap()
-            is RemoteTarget.Activity -> {
-                val hard = ActivityGraphBuilder.resolveActivityButtons(snapshot, target.id)
-                // Many activities only have digits as on-screen buttons; let them drive the number pad.
-                val digits = softButtons(target.id).mapNotNull { b -> b.digit?.let { "Number$it" to b } }
-                    .filter { (key, _) -> key !in hard }
-                    .associate { (key, b) ->
-                        key to ResolvedButtonAction(
-                            buttonKey = key,
-                            buttonLabel = b.label,
-                            pressDeviceId = b.deviceId,
-                            pressDeviceName = b.deviceName,
-                            pressCommand = b.command,
-                            pressFunctionId = b.functionId,
-                        )
-                    }
-                hard + digits
-            }
+            is RemoteTarget.Activity ->
+                ActivityGraphBuilder.resolveActivityRemoteKeyMap(snapshot, target.id)
             is RemoteTarget.Device -> {
                 val device = device(target.id) ?: return emptyMap()
+                val overrides = DeviceTouchScreens.keyRows(snapshot, device.id)
+                    .filter { it.overridden }.associate { it.key to it.command }
                 val out = LinkedHashMap<String, ResolvedButtonAction>()
                 for (hotspot in RemoteLayout.REMOTE_BUTTONS) {
                     if (hotspot.isPowerKey) continue
                     val key = hotspot.canonicalButtonKey ?: hotspot.label
-                    val matched = RemoteLayout.matchCommand(device.commands, hotspot.aliases) ?: continue
+                    val screenKey = if (key == "Dvr") "DVR" else key
+                    val matched = if (screenKey in overrides) {
+                        device.commands.firstOrNull { it.name == overrides[screenKey] }
+                    } else {
+                        RemoteLayout.matchCommand(device.commands, hotspot.aliases)
+                    } ?: continue
                     out[key] = ResolvedButtonAction(
                         buttonKey = key,
                         buttonLabel = hotspot.label,
@@ -301,12 +330,89 @@ data class MelodiousUiState(
     }
 }
 
+/**
+ * True when switching hubs must ask first: the on-screen button editor or the
+ * activity wizard holds work that a switch would discard.
+ */
+internal fun shouldConfirmHubSwitch(state: MelodiousUiState): Boolean =
+    state.touchDraftDirty || state.wizardOpen
+
+/**
+ * Hub state with everything belonging to the previous hub dropped: config,
+ * live state, editors and drafts, and hub snapshots. The caller sets
+ * [MelodiousUiState.connection] and [MelodiousUiState.activeEndpoint] next.
+ */
+internal fun MelodiousUiState.clearedForHubSwitch(): MelodiousUiState = copy(
+    configSnapshot = null,
+    haState = null,
+    currentActivityId = "-1",
+    pendingActivityId = null,
+    activityStatus = null,
+    sleepTimerEndsAtMillis = null,
+    connectionError = null,
+    wizardOpen = false,
+    wizardStep = 0,
+    wizardDraft = ActivityWizardDraft(),
+    wizardSaving = false,
+    touchDraft = null,
+    touchDraftDirty = false,
+    touchSaving = false,
+    deviceSettingsSaving = false,
+    deviceScreenSaving = false,
+    systemStatus = SystemStatusSnapshot(),
+    btAdapterStatus = BtAdapterStatus(),
+    btTextHelperStatus = BtTextHelperStatus(),
+    savedBtDevices = emptyList(),
+    hubSoftware = null,
+)
+
 /** Largest catalog package the file picker reads (the Sony package is ~30 KB). */
 private const val MAX_CATALOG_FILE_BYTES = 4 * 1024 * 1024
+
+/** How long an image the hub didn't have is left alone before asking again. */
+private const val IMAGE_MISS_MS = 60_000L
 
 class MelodiousViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = HubPrefs(application)
     private val restClient = CodexHubRestClient()
+
+    /* Activity icons the hub stores (docs/REMOTE_IMAGES.md), decoded once per
+       name. A new icon always gets a new name, so a cached image never goes
+       stale. */
+    private val activityImages = object : LinkedHashMap<String, androidx.compose.ui.graphics.ImageBitmap>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, androidx.compose.ui.graphics.ImageBitmap>?) = size > 48
+    }
+
+    /* When the hub last didn't have an image: lists recompose often, so a miss
+       isn't asked for again for a minute. */
+    private val missingActivityImages = HashMap<String, Long>()
+
+    /** The activity's own icon from the hub, or null (none, not stored, or unreachable). */
+    suspend fun activityImage(activity: HubActivity): androidx.compose.ui.graphics.ImageBitmap? {
+        val name = activity.imageName ?: return null
+        val endpoint = _uiState.value.activeEndpoint ?: return null
+        val key = "${endpoint.host}:${endpoint.webUiPort}/$name"
+        synchronized(activityImages) {
+            activityImages[key]?.let { return it }
+            val missedAt = missingActivityImages[key]
+            if (missedAt != null && android.os.SystemClock.elapsedRealtime() - missedAt < IMAGE_MISS_MS) return null
+        }
+        val bitmap = runCatching { restClient.getRemoteImage(endpoint, name) }.getOrNull()?.let { bytes ->
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }?.asImageBitmap()
+        }
+        synchronized(activityImages) {
+            if (bitmap == null) {
+                missingActivityImages[key] = android.os.SystemClock.elapsedRealtime()
+            } else {
+                missingActivityImages.remove(key)
+                activityImages[key] = bitmap
+            }
+        }
+        return bitmap
+    }
+
     private val discovery = HubDiscovery()
     private val hbusClient = HBusWebSocketClient(viewModelScope)
     private val sshProvisioner = HubSshProvisioner()
@@ -359,6 +465,8 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
             notificationRemoteEnabled = prefs.notificationRemoteEnabled,
             notificationPermissionGranted = RemoteNotification.hasPermission(application),
             notificationPromptHandled = prefs.notificationPromptHandled,
+            savedHubs = prefs.savedHubs(),
+            activeHubId = prefs.activeHub()?.id,
             catalogSignedIn = catalogService.status().signedIn,
             logitechClientId = prefs.logitechClientId,
             appVersion = appVersion,
@@ -457,8 +565,11 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                 runCatching { acquire() }
             }
             val found = try {
-                val saved = prefs.savedEndpoint()
-                discovery.discoverHubs(extraHosts = listOfNotNull(saved?.host))
+                val hubs = prefs.savedHubs()
+                discovery.discoverHubs(
+                    extraHosts = hubs.map { it.host }.distinct(),
+                    savedHubs = hubs.map { it.endpoint },
+                )
                     // The Android emulator dev probes are not real hubs.
                     .filterNot { it.isSimulated && it.host == "10.0.2.2" }
             } catch (e: Exception) {
@@ -470,42 +581,140 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
 
             if (_uiState.value.isConnected) return@launch
             val saved = prefs.savedEndpoint()
-            val preferred = found.firstOrNull { it.host == saved?.host }?.withSavedSettings(saved)
-                ?: found.singleOrNull()
+            val preferred = found.firstOrNull { it.isSameHubAs(saved ?: return@firstOrNull false) }
+                ?.withSavedHubSettings(saved)
+                // First run only: with remembered hubs, a different hub never
+                // becomes active by itself; the user taps it (asked when dirty).
+                ?: found.singleOrNull()?.takeIf { saved == null }
             if (preferred != null) {
-                tryConnect(preferred)
+                // Never silently discard editor drafts: only auto-connect to the
+                // same hub when unsaved work exists; anything else waits for a tap.
+                val current = _uiState.value.activeEndpoint
+                if (current != null && !preferred.isSameHubAs(current) && hasUnsavedHubEdits()) {
+                    _uiState.update { it.copy(connection = HubConnection.UNREACHABLE) }
+                } else {
+                    tryConnect(preferred)
+                }
             } else {
                 _uiState.update { it.copy(connection = HubConnection.NOT_FOUND) }
             }
         }
     }
 
-    private fun HubEndpoint.withSavedSettings(saved: HubEndpoint?): HubEndpoint =
-        if (saved == null) this else copy(
-            webUiPort = saved.webUiPort,
-            hubId = saved.hubId.ifBlank { hubId },
-            basicAuthHeader = saved.basicAuthHeader,
-        )
-
     fun connectManualHub(host: String, port: Int = 8080, username: String = "", password: String = "") {
         val cleanHost = host.trim()
         if (cleanHost.isEmpty()) return
-        val endpoint = HubEndpoint(
-            name = "Hub",
-            host = cleanHost,
-            webUiPort = port,
-            isSimulated = port == 8787,
-            basicAuthHeader = username.takeIf { it.isNotBlank() }
-                ?.let { CodexHubRestClient.buildBasicAuthHeader(it.trim(), password) },
-        )
+        val remembered = HubEndpoint(name = "Hub", host = cleanHost, webUiPort = port, isSimulated = port == 8787)
+            .withSavedHubSettings(prefs.savedHubs().map { it.endpoint })
+        val typedAuth = username.takeIf { it.isNotBlank() }
+            ?.let { CodexHubRestClient.buildBasicAuthHeader(it.trim(), password) }
+        val endpoint = if (typedAuth != null) remembered.copy(basicAuthHeader = typedAuth) else remembered
+        if (hasUnsavedHubEdits()) {
+            _uiState.update { it.copy(pendingSwitch = PendingHubSwitch("", endpoint)) }
+            return
+        }
         viewModelScope.launch { tryConnect(endpoint) }
     }
 
     fun connectToHub(endpoint: HubEndpoint) {
-        viewModelScope.launch { tryConnect(endpoint.withSavedSettings(prefs.savedEndpoint()?.takeIf { it.host == endpoint.host })) }
+        val scoped = endpoint.withSavedHubSettings(prefs.savedHubs().map { it.endpoint })
+        val remembered = prefs.savedHubs().firstOrNull { it.endpoint.isSameHubAs(scoped) }
+        if (remembered != null) {
+            requestSwitchHub(remembered.id)
+            return
+        }
+        if (hasUnsavedHubEdits()) {
+            _uiState.update { it.copy(pendingSwitch = PendingHubSwitch("", scoped)) }
+            return
+        }
+        viewModelScope.launch { tryConnect(scoped) }
+    }
+
+    /** A tap on a remembered hub: ask first when unsaved edits would be lost. */
+    fun requestSwitchHub(id: String) {
+        val hub = prefs.savedHubs().firstOrNull { it.id == id } ?: return
+        if (hub.id == prefs.activeHub()?.id && _uiState.value.isConnected) return
+        if (hasUnsavedHubEdits()) {
+            _uiState.update { it.copy(pendingSwitch = PendingHubSwitch(hub.id)) }
+            return
+        }
+        doSwitchHub(hub.id)
+    }
+
+    fun confirmSwitchHub() {
+        val pending = _uiState.value.pendingSwitch ?: return
+        _uiState.update { it.copy(pendingSwitch = null) }
+        if (pending.hubId.isNotBlank()) doSwitchHub(pending.hubId)
+        else pending.endpoint?.let { endpoint -> viewModelScope.launch { tryConnect(endpoint) } }
+    }
+
+    fun cancelSwitchHub() {
+        _uiState.update { it.copy(pendingSwitch = null) }
+    }
+
+    private fun doSwitchHub(id: String) {
+        val hub = prefs.setActiveHub(id) ?: return
+        refreshSavedHubs()
+        viewModelScope.launch { tryConnect(hub.endpoint) }
+    }
+
+    /** Rename a remembered hub; returns the error to show, or null on success. */
+    fun renameHub(id: String, name: String): String? {
+        val error = runCatching { prefs.renameHub(id, name) }.exceptionOrNull()?.message
+        if (error == null) refreshSavedHubs()
+        return error
+    }
+
+    fun removeHub(id: String) {
+        val wasActive = prefs.activeHub()?.id == id
+        prefs.removeHub(id)
+        refreshSavedHubs()
+        if (!wasActive) return
+        val next = prefs.activeHub()
+        if (next != null) {
+            viewModelScope.launch { tryConnect(next.endpoint) }
+        } else {
+            teardownForHubSwitch()
+            _uiState.update { it.copy(connection = HubConnection.NOT_FOUND, activeEndpoint = null) }
+        }
+    }
+
+    /** The user's answer to the name prompt; returns the error to show, or null on success. */
+    fun confirmHubName(name: String): String? {
+        val prompt = _uiState.value.namePrompt ?: return null
+        val error = runCatching { prefs.renameHub(prompt.hubId, name) }.exceptionOrNull()?.message
+        if (error == null) {
+            refreshSavedHubs()
+            _uiState.update { it.copy(namePrompt = null) }
+        }
+        return error
+    }
+
+    fun dismissHubName() {
+        _uiState.update { it.copy(namePrompt = null) }
+    }
+
+    private fun hasUnsavedHubEdits(): Boolean = shouldConfirmHubSwitch(_uiState.value)
+
+    private fun refreshSavedHubs() {
+        _uiState.update { it.copy(savedHubs = prefs.savedHubs(), activeHubId = prefs.activeHub()?.id) }
+    }
+
+    /** Stop everything talking to the old hub and drop its state; no draft carries over. */
+    private fun teardownForHubSwitch() {
+        statePollJob?.cancel()
+        statePollJob = null
+        haStatePollJob?.cancel()
+        haStatePollJob = null
+        hbusReconnectJob?.cancel()
+        hbusClient.disconnect()
+        lastStateVersion = null
+        _uiState.update { it.clearedForHubSwitch() }
     }
 
     private suspend fun tryConnect(endpoint: HubEndpoint): Boolean {
+        val current = _uiState.value.activeEndpoint
+        if (current != null && !endpoint.isSameHubAs(current)) teardownForHubSwitch()
         _uiState.update {
             it.copy(
                 connection = HubConnection.CONNECTING,
@@ -518,7 +727,12 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
             val endpoint = if (endpoint.hubId.isNotBlank() || endpoint.isSimulated) endpoint
             else endpoint.copy(hubId = hbusClient.fetchHubId(endpoint).orEmpty())
             val currentActId = runCatching { restClient.getActivityState(endpoint) }.getOrDefault("-1")
-            prefs.saveEndpoint(endpoint)
+            val wasKnown = prefs.savedHubs().any { it.endpoint.isSameHubAs(endpoint) }
+            val saved = prefs.rememberHub(endpoint, activate = true)
+            refreshSavedHubs()
+            if (!wasKnown && prefs.savedHubs().size > 1) {
+                _uiState.update { it.copy(namePrompt = HubNamePrompt(saved.id, saved.name)) }
+            }
             _uiState.update {
                 it.copy(
                     connection = HubConnection.CONNECTED,
@@ -554,7 +768,9 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
             val btText = runCatching { restClient.getBtTextStatus(endpoint) }.getOrNull()
             val btDevs = runCatching { restClient.getSavedBtDevices(endpoint) }.getOrNull()
             _uiState.update {
-                it.copy(
+                // A switch that landed mid-flight must not be overwritten with the old hub's data.
+                if (it.activeEndpoint?.isSameHubAs(endpoint) != true) it
+                else it.copy(
                     systemStatus = sys ?: it.systemStatus,
                     btTextHelperStatus = btText ?: it.btTextHelperStatus,
                     savedBtDevices = btDevs ?: it.savedBtDevices,
@@ -1171,7 +1387,10 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun refreshHubSoftware(endpoint: HubEndpoint) = viewModelScope.launch {
         val software = restClient.getHubSoftware(endpoint) ?: return@launch
-        _uiState.update { it.copy(hubSoftware = software) }
+        _uiState.update {
+            if (it.activeEndpoint?.isSameHubAs(endpoint) != true) it
+            else it.copy(hubSoftware = software)
+        }
     }
 
     fun consumeMessage(id: Long) {
@@ -1331,11 +1550,35 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    /**
-     * Makes, rebuilds or removes a device's Harmony Touch screen. The hub builds it from the
-     * device's commands; the Touch pulls the change by itself.
-     */
-    fun saveDeviceScreen(deviceId: String, remove: Boolean) {
+    /** A best-effort check for device screens when the maps don't tell us what remotes can do. */
+    suspend fun readPairedRemoteEquadIds(endpoint: HubEndpoint): List<String> =
+        try {
+            restClient.getPairedRemoteEquadIds(endpoint)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+    /** Makes, rebuilds or removes a device's remote screen. The hub builds it from the device's commands. */
+    fun saveDeviceScreen(deviceId: String, remove: Boolean) = writeDeviceScreen(deviceId, remove = remove)
+
+    fun saveDeviceKeys(
+        deviceId: String,
+        changes: Map<String, String?> = emptyMap(),
+        reset: Boolean = false,
+        onSaved: () -> Unit = {},
+        onError: ((String) -> Unit)? = null,
+    ) = writeDeviceScreen(deviceId, changes = changes, reset = reset, onSaved = onSaved, onError = onError)
+
+    private fun writeDeviceScreen(
+        deviceId: String,
+        remove: Boolean = false,
+        changes: Map<String, String?>? = null,
+        reset: Boolean = false,
+        onSaved: () -> Unit = {},
+        onError: ((String) -> Unit)? = null,
+    ) {
         val state = _uiState.value
         val endpoint = state.activeEndpoint ?: return
         if (state.deviceScreenSaving) return
@@ -1343,31 +1586,41 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(deviceScreenSaving = true) }
         viewModelScope.launch {
             runCatching {
-                val result = restClient.saveDeviceScreen(endpoint, deviceId, remove)
+                val result = if (changes == null) restClient.saveDeviceScreen(endpoint, deviceId, remove)
+                    else restClient.saveDeviceKeys(endpoint, deviceId, changes, reset)
+                if (changes != null && (result["keysEdited"] as? JsonPrimitive)?.booleanOrNull != true) {
+                    error("Update the hub to edit remote screen keys.")
+                }
                 reloadConfig(endpoint)
                 result
             }.onSuccess { result ->
+                if (_uiState.value.activeEndpoint != endpoint) return@onSuccess
                 _uiState.update { it.copy(deviceScreenSaving = false) }
+                onSaved()
                 val changed = (result["changed"] as? JsonPrimitive)?.booleanOrNull ?: true
                 val keys = (result["hardKeys"] as? JsonArray)?.size ?: 0
                 val onScreen = (result["onScreen"] as? JsonPrimitive)?.intOrNull ?: 0
                 showMessage(
                     when {
-                        !changed && remove -> "$name has no Touch screen"
-                        !changed -> "$name's Touch screen is already up to date"
-                        remove -> "Removed $name's Touch screen. The Touch picks this up by itself."
-                        else -> "$name's Touch screen: $keys hard key${if (keys == 1) "" else "s"}, " +
-                            "$onScreen on-screen button${if (onScreen == 1) "" else "s"}. The Touch picks it up by itself."
+                        changes != null && !changed -> "Remote screen keys are already up to date."
+                        reset -> "Keys reset. ${DeviceTouchScreens.SYNC_NOTE}"
+                        changes != null -> "Remote screen keys saved. ${DeviceTouchScreens.SYNC_NOTE}"
+                        !changed && remove -> "$name has no remote screen"
+                        !changed -> "$name's remote screen is already up to date"
+                        remove -> "Removed $name's remote screen. Remotes with a screen pick this up by themselves."
+                        else -> "$name's remote screen: $keys hard key${if (keys == 1) "" else "s"}, " +
+                            "$onScreen on-screen button${if (onScreen == 1) "" else "s"}. Remotes with a screen pick it up by themselves."
                     }
                 )
             }.onFailure { err ->
+                if (_uiState.value.activeEndpoint != endpoint) return@onFailure
                 _uiState.update { it.copy(deviceScreenSaving = false) }
-                val notSupported = (err as? app.melodious.protocol.rest.HubApiException)?.statusCode == 404
-                showMessage(
-                    if (notSupported) "Your hub's firmware doesn't build Touch screens yet. Update the hub and try again."
-                    else "Hub didn't save the Touch screen — ${friendlyError(err)}",
-                    isError = true,
-                )
+                val message = when ((err as? HubApiException)?.statusCode) {
+                        404 -> "Your hub's firmware doesn't build remote screens yet. Update the hub and try again."
+                        400, 422 -> err.message ?: "The remote screen was not saved."
+                        else -> "Hub didn't save the remote screen — ${friendlyError(err)}"
+                }
+                if (onError != null) onError(message) else showMessage(message, isError = true)
             }
         }
     }
@@ -1441,6 +1694,69 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     fun sendFix(deviceId: String, command: DeviceCommand) {
         val device = _uiState.value.device(deviceId) ?: return
         dispatchCommand(device.id, device.name, command.name, command.functionId, activityId = null, successMessage = "Sent ${command.name} to ${device.name}")
+    }
+
+    /** Fix it › the correction that sends nothing: ask the hub what it believes each device is on. */
+    fun refreshTrackedInputs() {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        viewModelScope.launch {
+            val tracked = runCatching { restClient.getDeviceState(endpoint) }.getOrNull() ?: return@launch
+            _uiState.update { it.copy(trackedInputs = tracked) }
+        }
+    }
+
+    /** Fix it › "It's really on …": tells the hub the truth. No infrared, no Bluetooth, no network command. */
+    fun setTrackedInput(deviceId: String, value: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        val name = _uiState.value.device(deviceId)?.name ?: "the device"
+        viewModelScope.launch {
+            runCatching { restClient.setTrackedState(endpoint, deviceId, value) }
+                .onSuccess {
+                    _uiState.update { state ->
+                        state.copy(trackedInputs = (state.trackedInputs ?: emptyMap()) + (deviceId to value))
+                    }
+                    showMessage("The hub now knows $name is on $value. Nothing was sent.")
+                }
+                .onFailure { err ->
+                    showMessage("Couldn't tell the hub — ${friendlyError(err)}", isError = true)
+                }
+        }
+    }
+
+    /** Home-control devices the Logitech app added (#352): the hub's own list, with what a removal
+     *  would clear. A hub without the route leaves the list empty, so the group simply doesn't show. */
+    fun refreshHomeControlDevices() {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        viewModelScope.launch {
+            val devices = runCatching { restClient.getHomeControlDevices(endpoint) }.getOrNull() ?: return@launch
+            if (_uiState.value.activeEndpoint != endpoint) return@launch
+            _uiState.update { it.copy(homeControlDevices = devices) }
+        }
+    }
+
+    /** Removes one of those devices and every reference to it. The hub does the whole removal in one
+     *  transaction, so a failure leaves the device exactly as it was. */
+    fun removeHomeControlDevice(deviceId: String) {
+        val state = _uiState.value
+        val endpoint = state.activeEndpoint ?: return
+        if (state.homeControlRemoving) return
+        val name = state.homeControlDevices?.firstOrNull { it.id == deviceId }?.name ?: "the device"
+        _uiState.update { it.copy(homeControlRemoving = true) }
+        viewModelScope.launch {
+            runCatching { restClient.removeHomeControlDevice(endpoint, deviceId) }
+                .onSuccess {
+                    if (_uiState.value.activeEndpoint != endpoint) return@onSuccess
+                    _uiState.update { it.copy(homeControlRemoving = false) }
+                    showMessage("Removed $name")
+                    refreshHomeControlDevices()
+                    reloadConfig(endpoint)
+                }
+                .onFailure { err ->
+                    if (_uiState.value.activeEndpoint != endpoint) return@onFailure
+                    _uiState.update { it.copy(homeControlRemoving = false) }
+                    showMessage("Hub didn't remove $name — ${friendlyError(err)}", isError = true)
+                }
+        }
     }
 
     /** Fix it › Resend everything: power-on then input for each device, spaced so slow IR receivers keep up. */
@@ -1900,21 +2216,261 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     fun sendBluetoothHidKey(keyCode: String) {
         val endpoint = _uiState.value.activeEndpoint ?: return
         viewModelScope.launch {
-            runCatching { restClient.btCall(endpoint, action = "report", type = "btkeyboard", code = keyCode) }
+            runCatching { restClient.btCall(endpoint, action = "report", type = BluetoothSetup.DEFAULT_PROFILE, code = keyCode) }
                 .onFailure { showMessage("Couldn't send key — ${friendlyError(it)}", isError = true) }
         }
     }
 
     fun triggerBtPairing(profileType: String, displayName: String) {
         val endpoint = _uiState.value.activeEndpoint ?: return
+        val name = displayName.trim().ifEmpty { BluetoothSetup.DEFAULT_PAIRING_NAME }
         viewModelScope.launch {
-            runCatching { restClient.btCall(endpoint, action = "pairing_on", type = profileType, name = displayName) }
+            runCatching {
+                restClient.btCall(
+                    endpoint,
+                    action = "pairing_on",
+                    type = profileType,
+                    name = name,
+                )
+            }
                 .onSuccess { status ->
                     _uiState.update { it.copy(btAdapterStatus = status) }
                     if (status.error.isNotBlank()) showMessage(status.error, isError = true)
-                    else showMessage("Pairing is on. Pick “$displayName” in your TV's Bluetooth settings.")
+                    else showMessage("Pairing is on. Pick “$name” in your TV's Bluetooth settings.")
                 }
                 .onFailure { showMessage("Couldn't start pairing — ${friendlyError(it)}", isError = true) }
+        }
+    }
+
+    fun stopBtPairing() {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't stop pairing") {
+            val status = restClient.btCall(endpoint, action = "pairing_off")
+            _uiState.update { it.copy(btAdapterStatus = status, btStatusMessage = "Pairing mode stopped") }
+        }
+    }
+
+    fun checkBtLink() {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't check the Bluetooth link") {
+            val status = restClient.btCall(endpoint, action = "status")
+            _uiState.update {
+                it.copy(
+                    btAdapterStatus = status,
+                    btRawOutput = status.rawOutput,
+                    btStatusMessage = if (status.connected) {
+                        "Authenticated HID link to ${status.detectedAddress}"
+                    } else {
+                        "No authenticated HID link detected"
+                    },
+                )
+            }
+        }
+    }
+
+    fun btAdapterStatus() {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't read the adapter") {
+            val status = restClient.btCall(endpoint, action = "adapter_status")
+            _uiState.update {
+                it.copy(
+                    btAdapterStatus = status,
+                    btRawOutput = status.rawOutput,
+                    btStatusMessage = "Adapter status refreshed",
+                )
+            }
+        }
+    }
+
+    fun btScan(ble: Boolean, timeoutSeconds: Int) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't scan for devices") {
+            val status = restClient.btCall(
+                endpoint,
+                action = if (ble) "scan" else "classic_scan",
+                timeoutSeconds = if (ble) timeoutSeconds else null,
+            )
+            _uiState.update {
+                it.copy(
+                    btRawOutput = status.rawOutput,
+                    btStatusMessage = "${if (ble) "BLE" else "Classic"} scan complete",
+                )
+            }
+        }
+    }
+
+    fun btConnect(profileType: String, address: String, pin: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (!BluetoothSetup.isValidAddress(address)) {
+            showMessage("Enter a valid target address (AA:BB:CC:DD:EE:FF)", isError = true)
+            return
+        }
+        if (!BluetoothSetup.isValidPin(pin)) {
+            showMessage("PIN must be up to 16 digits", isError = true)
+            return
+        }
+        launchBt("Couldn't connect") {
+            val status = restClient.btCall(
+                endpoint,
+                action = "connect",
+                type = profileType,
+                bdaddr = address,
+                pin = pin,
+            )
+            _uiState.update {
+                it.copy(
+                    btAdapterStatus = status,
+                    btRawOutput = status.rawOutput,
+                    btStatusMessage = if (status.connected) {
+                        "Connected to ${BluetoothSetup.normalizeAddress(address)}"
+                    } else {
+                        "Connect accepted, but no stable authenticated link formed"
+                    },
+                )
+            }
+        }
+    }
+
+    fun btDisconnect(profileType: String, address: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (!BluetoothSetup.isValidAddressOrBlank(address)) {
+            showMessage("Fix the target address or clear it to use the connected target", isError = true)
+            return
+        }
+        launchBt("Couldn't disconnect") {
+            val status = restClient.btCall(
+                endpoint,
+                action = "disconnect",
+                type = profileType,
+                bdaddr = address,
+            )
+            _uiState.update {
+                it.copy(
+                    btAdapterStatus = status,
+                    btRawOutput = status.rawOutput,
+                    btStatusMessage = "Disconnect requested",
+                )
+            }
+        }
+    }
+
+    fun sendBtKey(profileType: String, code: String, address: String, gapMs: Int) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (code.isBlank()) {
+            showMessage("Enter a key or combo to send", isError = true)
+            return
+        }
+        launchBt("Couldn't send key") {
+            val status = restClient.btCall(
+                endpoint,
+                action = "report",
+                type = profileType,
+                bdaddr = address,
+                code = code.trim(),
+                gapMs = gapMs,
+            )
+            _uiState.update {
+                it.copy(
+                    btAdapterStatus = status,
+                    btStatusMessage = "Sent “${code.trim()}”",
+                )
+            }
+        }
+    }
+
+    fun saveBtDevice(name: String, profileType: String, address: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (!BluetoothSetup.isValidLabel(name)) {
+            showMessage("Device name is required (no quotes, backslashes or control characters)", isError = true)
+            return
+        }
+        if (!BluetoothSetup.isSupported(profileType)) {
+            showMessage("Choose a supported keyboard profile", isError = true)
+            return
+        }
+        if (!BluetoothSetup.isValidAddress(address)) {
+            showMessage("Enter a valid Bluetooth address (AA:BB:CC:DD:EE:FF)", isError = true)
+            return
+        }
+        launchBt("Couldn't save the device") {
+            val msg = restClient.saveBtDevice(endpoint, name.trim(), profileType, address)
+            _uiState.update { it.copy(btStatusMessage = msg) }
+            refreshHubDetails()
+        }
+    }
+
+    fun deleteBtDevice(deviceId: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't delete the device") {
+            val msg = restClient.deleteBtDevice(endpoint, deviceId)
+            _uiState.update { it.copy(btStatusMessage = msg) }
+            refreshHubDetails()
+        }
+    }
+
+    fun saveBtCommand(deviceId: String, name: String, script: String, delayMs: Int, oldName: String = "") {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (!BluetoothSetup.isValidLabel(name)) {
+            showMessage("Command name is required (no quotes, backslashes or control characters)", isError = true)
+            return
+        }
+        if (!BluetoothSetup.isValidScript(script)) {
+            showMessage("Script must be non-empty and under 2048 characters, without control characters", isError = true)
+            return
+        }
+        launchBt("Couldn't save the command") {
+            val msg = restClient.saveBtCommand(endpoint, deviceId, name.trim(), script, delayMs, oldName)
+            _uiState.update { it.copy(btStatusMessage = msg) }
+            refreshHubDetails()
+        }
+    }
+
+    fun deleteBtCommand(deviceId: String, command: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't delete the command") {
+            val msg = restClient.deleteBtCommand(endpoint, deviceId, command)
+            _uiState.update { it.copy(btStatusMessage = msg) }
+            refreshHubDetails()
+        }
+    }
+
+    fun sendSavedBtCommand(deviceId: String, command: String) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't send the command") {
+            val msg = restClient.sendSavedBtCommand(endpoint, deviceId, command)
+            _uiState.update { it.copy(btStatusMessage = msg) }
+        }
+    }
+
+    fun setBtHarmonyDevice(deviceId: String, publish: Boolean) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        launchBt("Couldn't update the Harmony device") {
+            restClient.setBtHarmonyDevice(endpoint, deviceId, publish)
+            _uiState.update {
+                it.copy(
+                    btStatusMessage = if (publish) "Bluetooth target published as a Harmony device" else "Removed from Harmony",
+                )
+            }
+            refreshHubDetails()
+        }
+    }
+
+    private fun launchBt(errorPrefix: String, block: suspend () -> Unit) {
+        if (_uiState.value.btBusy) return
+        _uiState.update { it.copy(btBusy = true, btStatusError = false) }
+        viewModelScope.launch {
+            try {
+                block()
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        btStatusMessage = "$errorPrefix — ${friendlyError(t)}",
+                        btStatusError = true,
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(btBusy = false) }
+            }
         }
     }
 

@@ -9,9 +9,8 @@ Start with [Adding Devices & Importing IR Codes](DEVICES_AND_CODES_GUIDE.md).
 Get each device's power, inputs and timing working directly first. An
 activity cannot fix an incorrect code or an input that was never configured.
 
-This guide covers **macOS, Windows, and Linux Desktop apps and browsers**
-(Linux Desktop app: **Not fully tested, needs confirmation**),
-plus the **Android app and Android browser**. Screenshots are clean
+This guide covers the **Desktop app** on macOS, Windows, and Linux (from
+source), the **Android app**, and **browsers** on all four platforms. Screenshots are
 simulator examples; they do not certify real equipment or remote hardware.
 
 ## Contents
@@ -50,7 +49,7 @@ Prefer separate On/Off and direct input commands wherever possible.
 | On-screen buttons | **On-screen buttons** editor (keeps existing sequences as they are) | **On-screen buttons & sequences** |
 | Create or edit sequences | Not available in Web, Desktop or a phone browser (assign existing sequences on Home control buttons, or use the native Android app) | **On-screen buttons & sequences** → **New sequence** |
 | Remote screen gestures and Home control buttons | Web/Desktop editors | Use the phone's browser |
-| Reorder power and add start/end steps | **Advanced editor**; extra actions use **Advanced JSON** | Guided **Start & end** step |
+| Reorder power and add start/end steps | Guided in the wizard's **Inputs** step; raw JSON in the **Advanced editor** | Guided **Start & end** step |
 | Time restrictions and remote pairing | Web/Desktop | Use the phone's browser |
 
 The Web UI is `http://<hub address>:8080/` on your local network. The same
@@ -93,11 +92,17 @@ rather than accepting the first TV or receiver automatically.
    own **Plays games** or **Plays music & media** job.
 4. Add **Changes channels** when a cable box/tuner supplies channels, and
    **Keyboard / typing** if you use a compatible typing device.
-5. Check **Turning on** in Web/Desktop. New activities normally start the
+5. For a device that should simply follow the activity, choose **Add another
+   job → Also turn on with this activity**, then choose that device. It turns
+   on when the activity starts and off when it ends, with no input switching
+   and no button suggestions. You can add as many of these as you need, for
+   example a Philips TV's Ambilight exposed through Home Assistant plus a
+   bias light. They turn on last.
+6. Check **Turning on** in Web/Desktop. New activities normally start the
    screen, then sound, then player. Use the **− / +** controls to adjust
    waits between devices. These are separate from each device's Warm-up
    time. Existing activities keep their saved order/waits.
-6. Choose **Next: inputs**.
+7. Choose **Next: inputs**.
 
 ![Devices step with Screen, Sound / volume, player and startup waits](screenshots/guides/wizard-devices-1280.png)
 
@@ -111,6 +116,7 @@ Screen and Sound / volume. A device is still powered only once.
 | **Plays movies & shows**, **Plays games**, **Plays music & media** | Player navigation, menu/back and appropriate playback controls |
 | **Changes channels** | Channel up/down and number buttons; explicitly check Guide because it may follow the player instead |
 | **Keyboard / typing** | The device for keyboard entry |
+| **Also turn on with this activity** | Power only: turns on/off with the activity, no input, no button suggestions; reusable for many devices |
 
 These are suggestions based on the commands that actually exist. Check
 the Buttons step: an unmapped key is not proof the role was saved wrongly.
@@ -289,14 +295,17 @@ whenever any activity device has digit commands (`0`–`9`), even if a
 streaming player without digits handles the main navigation keys. Because
 the physical remote's `123` number-pad firmware sends single-tap `fire`
 events only (never `press`/`hold`), holding a key on the `123` pad cannot
-trigger a long-press. To hold a digit or trigger an LG Quick Access
-shortcut (`1`–`9`) in Web, Desktop (Windows, Linux, macOS) or Android, add
-an ordinary on-screen button instead:
-- **Home Assistant (`ha-melodious`) or IR with a direct app/input command:**
-  choose the digit (`1`–`9`) as the press command, select **Separate Hold**,
-  and pick the target command (such as `App Netflix` or `Input HDMI 2`) as
-  the hold command. A short tap sends the digit; holding ≥ 600 ms launches
-  the app or input.
+trigger a long-press. The number pad can't do a long press. Add an on-screen button with the digit instead.
+- **Ordinary on-screen button (Touch, Ultimate, Elite, 950):**
+  choose **Add a button**, pick the digit (`1`–`9`) as the press command,
+  select **Separate Hold**, and pick a device command (such as
+  `App Netflix` or `Input HDMI 2`), **Start an activity**, or **Run a
+  sequence** as the hold action. A short tap sends the digit; holding
+  ≥ 600 ms runs the hold action.
+- **Hard number keys (Smart Control, Companion):** open the remote's
+  **Hard keys** editor, pick a number key (`Number0`–`Number9`), and set
+  **Custom Hold** to a device command, **Start an activity**, or **Run a
+  sequence**.
 - **IR-controlled TV detecting a held digit directly:** choose the TV's
   digit command (`1`–`9`) with **Standard** press behavior so holding the
   on-screen button transmits a continuous IR hold to the TV.
@@ -388,12 +397,13 @@ Open the activity's editor and go to **Start and end** (`Step 4 of 5`, reached v
 3. For separate remote maps, select **Remote buttons**, then **Remote
    surface**. Prefer **Settings → Remotes** for guided per-remote key edits;
    the advanced editor exposes raw surface-specific assignments.
-4. For extra start/end commands, **Advanced JSON** exposes the **Selected
-   Activity object**, including its entry/leave actions. There is **no
-   guided Add command start/end list in this web editor**. Prefer Android's
-   Start & end step if you are not comfortable with the activity schema.
-   Do not invent device/function IDs or replace a whole object with an
-   example from another hub.
+4. For extra start/end commands the guided way is the wizard, not this
+   editor: **Activities → your activity's ⋮ → Edit**, step 3 (**Inputs**),
+   has **When this activity starts** and **When this activity ends** lists
+   with **+ Command** and **+ Wait**, like the Android step above. This
+   editor's **Advanced JSON** still exposes the same entry/leave actions
+   raw, in the **Selected Activity object**. Do not invent device/function
+   IDs or replace a whole object with an example from another hub.
 5. If editing JSON, use **Apply JSON to working copy**, inspect the result,
    then **Save to hub** or **Save & refresh remote**. Applying JSON alone
    does not save it. Keep the backup until you have tested both start and end.
@@ -402,12 +412,40 @@ Open the activity's editor and go to **Start and end** (`Step 4 of 5`, reached v
 
 ![Advanced device roles showing power on/off order and delays in milliseconds](screenshots/guides/advanced-power-order-1280.png)
 
+### Hold a command as a start step
+
+Some commands only work held down. An LG webOS TV, for example, opens the
+app assigned to a Quick Access slot when you hold a digit key (1 to 9) on
+its own remote. The hub can send that held digit by itself when an
+activity starts, with no other system in the middle:
+
+1. Assign the app to a digit on the TV first, with the TV's own remote
+   (LG Quick Access: open the app, then hold the digit to save it there).
+2. Add the digit as a start step. On Android that is **When this activity
+   starts → + Command** on the **Start and end** step; on Web/Desktop it
+   is the same list on the wizard's **Inputs** step. Pick the TV's digit
+   command, for example `1`.
+3. On that step, step **Hold for** up to about **1.5 s**.
+4. Save and start the activity. After the TV is on and on the right
+   input, the hub holds the digit and the TV opens the app.
+
+Hold for runs from 0.5 to 5 seconds in half-second steps, on start steps,
+end steps and sequence steps (sequences are edited in the Android app).
+The hub stays busy for the whole hold, which is why 5 seconds is the cap.
+It works with IR and Bluetooth devices. A network device (Home
+Assistant, Android TV, native webOS, Switch 2 wake) cannot be held this
+way, so the stepper is turned off there: for the LG example, use the
+TV's IR or Bluetooth device in Melodious, not the native webOS network
+device. If 1.5 s does not open the app, add a **+ Wait** before the held
+digit so the TV has finished booting, then try a little more or less
+hold time.
+
 ### When a start step sometimes does not run
 
 Extra start (/end) steps run in order after the devices are on. On the hub,
 `logread` records each step of an activity start as `codexactivity: activity
 step started: step <n>/<m> ...`, with `sleeping <ms> ms` for a wait step and
-the step's `sent` line afterwards. Two warnings name silent skips:
+the step's `sent` line afterwards. These lines name silent skips:
 
 - `activity step failed` (with its `err=` and `continuing`): a step returned
   503/500/507. The remaining steps still run; in stock code the first such
@@ -416,6 +454,19 @@ the step's `sent` line afterwards. Two warnings name silent skips:
   the step's device or command was not found, or a configured wait was
   skipped because the hub booted with a previous activity in error status
   (all waits fire immediately in that window).
+- `activity step no change: SetValue Power=Off ... (already Off)`: normal.
+  When an activity ends, the hub asks every device for Power=Off a second
+  time after it has already turned it off.
+
+Ending an activity logs `activity stop requested`, one `activity stop step
+sent` per power-off, and `activity stop finished` with the error code. If a
+power-off fails, `activity stop step failed ... continuing` names the device
+and the other devices are still turned off (stock code stopped at the first
+failure and left the old activity showing an error). Every start and stop
+also ends with an `activity start finished` / `activity stop finished` line.
+
+All of these are notice lines: on the hub a warning also writes a crash log,
+which stalls the engine for about half a second each time.
 
 If a Home Assistant command (for example an HK script) did not run, the hub
 queues it over HTTP and the engine logs any webhook failure in its own

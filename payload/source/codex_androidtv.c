@@ -1454,7 +1454,8 @@ static void tv_flush(struct tv *t) {
 		long long limit = c->code == PSEUDO_POWER_ON ? POWER_ON_WAIT_MS : CMD_WAIT_MS;
 		if (now - c->start > limit) {
 			int was_on = c->code == PSEUDO_POWER_ON;
-			logmsg("TV %s: dropped a command that waited %lld ms", t->id, now - c->at);
+			logmsg("TV %s: dropped a command that waited %lld ms%s", t->id, now - c->at,
+			       is_power(c->code) && t->ready && !t->state_known ? " (the TV never said whether it is on or in standby)" : "");
 			tv_pop(t);
 			if (was_on) {
 				tv_drop_group(t, "didn't come on");
@@ -1491,6 +1492,8 @@ static void tv_flush(struct tv *t) {
 		}
 		struct pbuf out = { .n = 0 }, sub = { .n = 0 };
 		int code = c->code, set_on = -1, wake = 0, power = is_power(code);
+		/* The TV last said it is in standby (before this key changes is_on). */
+		int standby = t->state_known && !t->is_on;
 		char link[sizeof c->link];
 		snprintf(link, sizeof link, "%s", c->link);
 		if (power) {
@@ -1501,7 +1504,8 @@ static void tv_flush(struct tv *t) {
 			if (want_on && !t->is_on && (c->retry || (t->last_wol && t->last_wol >= c->at))
 			    && now - t->state_at < WAKE_SETTLE_MS) return;
 			if (t->is_on == want_on) {
-				DBG("TV %s: already %s", t->id, want_on ? "on" : "off");
+				logmsg("TV %s: %s: it is already %s; no key sent", t->id,
+				       want_on ? "PowerOn" : "PowerOff", want_on ? "on" : "in standby");
 				code = 0;
 				if (want_on) t->wake_retries = 0;
 			} else {
@@ -1530,7 +1534,15 @@ static void tv_flush(struct tv *t) {
 			if (wake) { t->waking = 1; t->wake_until = now + WAKE_CONFIRM_MS; }
 			t->keys++;
 			if (link[0]) DBG("TV %s: link %s", t->id, link);
+			else if (code == 26) logmsg("TV %s: power key sent (%s, the TV said it was %s)", t->id,
+			                            power ? (wake ? "PowerOn" : "PowerOff") : "PowerToggle",
+			                            !t->state_known ? "unknown" : standby ? "in standby" : "on");
 			else DBG("TV %s: key %d", t->id, code);
+			/* A TV in standby that keeps the session can still ignore the
+			 * power key: a Sony BRAVIA (#326) stayed in standby with the key
+			 * that Home Assistant wakes it with. Wake-on-LAN as well, which
+			 * only ever turns a TV on, so a TV the key did wake is unchanged. */
+			if (code == 26 && standby && !link[0]) tv_wake(t, now, 0);
 		}
 		int gap_after = c->gap_after;
 		tv_pop(t);

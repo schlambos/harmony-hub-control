@@ -392,8 +392,9 @@ install time (see [INSTALL.md](INSTALL.md)) or in Settings → MQTT.
 | Topic | Direction | Content |
 | --- | --- | --- |
 | `harmony/hub/status` | Published (retained) | `online` or `offline` |
-| `harmony/hub/state` | Published (retained) | The running activity, IP, firmware, and device and command counts, as JSON |
+| `harmony/hub/state` | Published (retained) | The running activity, IP, firmware, device and command counts, and `lastOutcome` once an activity has started or stopped, as JSON |
 | `harmony/hub/result` | Published | The result of each command |
+| `harmony/hub/activity/outcome` | Published | One record each time an activity start or stop finishes, and each failed call from the hub to Home Assistant ([below](#start-and-stop-outcomes)) |
 | `harmony/hub/activity/set` | Subscribed | An activity name or ID, or `off` |
 | `harmony/hub/command`, `harmony/hub/hbus` | Subscribed | An activity, a device command (`deviceId`, `command`), or a raw hub-engine command |
 
@@ -403,6 +404,111 @@ Discovery creates:
 - sensors for the activity ID, IP address, firmware, and IR device and
   command counts;
 - a **Power Off** button.
+
+#### Start and stop outcomes
+
+Each time an activity start or stop finishes, the hub publishes one JSON
+record on `harmony/hub/activity/outcome` (not retained). An automation can
+use it to notice that a step failed and send that step again. The newest
+start or stop is also in the retained `harmony/hub/state` as
+`lastOutcome`, so a Home Assistant that starts later can still read it.
+
+```json
+{"seq":7,"ts":1763000000,"type":"activity","what":"start","activityId":"555",
+ "activity":"Watch TV","ok":false,"errorCode":503,"error":"IR send failed",
+ "failedSteps":1,"failed":[{"deviceId":"93945208","device":"Living Room TV",
+ "command":"Run","code":503}]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `seq` | Counts up by one for each record. It starts again at 1 after a hub reboot. |
+| `ts` | The hub's clock, in seconds since 1970. |
+| `type` | `activity` for a start or stop, `ha_call_failed` for a failed call to Home Assistant (below). |
+| `what` | `start` or `stop`. A stop is the hub going to PowerOff. |
+| `activityId`, `activity` | The activity asked for. `activity` is `null` when the hub hasn't learned its name yet. |
+| `ok` | `true` when the hub finished with code 200 and no step failed. |
+| `errorCode`, `error` | What the hub finished with, such as `200` and `OK`, or `503` and an error text. A stop that carried on past a failed power-off finishes `200` with `ok` false. |
+| `failedSteps` | How many steps the hub saw fail. |
+| `failed` | Up to 16 of them: `deviceId`, `device` (name), `command` and `code`. Empty when none failed. |
+
+What a record can and can't tell you:
+
+- **"Sent" means the hub sent or queued the command.** The hub can't confirm
+  the device obeyed it. IR and Bluetooth commands give no answer back, and a
+  command for a Home Assistant device counts as sent once the hub has queued
+  it. A start with `ok` true is not proof the TV is on the right input.
+- **A failed step is one the hub saw fail**, for example a send that returned
+  an error. The hub keeps going after a failed step (it doesn't drop the
+  steps after it), so `failed` lists every one that failed.
+- **A missing record is not proof either.** If the hub restarts partway
+  through a start, or the broker isn't reachable, nothing is published.
+
+A failed or discarded call from the hub to Home Assistant is its own
+record, because the start itself already finished by then:
+
+```json
+{"seq":8,"ts":1763000004,"type":"ha_call_failed","device":"Living Room Lamp",
+ "deviceId":"39000001","command":"PowerOn","origin":"http://192.168.1.20:8123",
+ "code":593}
+```
+
+It names the device, the command and the Home Assistant address (scheme,
+host and port only; the webhook ID is never included). `code` is the status
+the call ended with, and `595` means the hub queued it too long and never
+sent it. The same failure repeated within two seconds is published once.
+These records go on the live topic only; `lastOutcome` holds the newest
+start or stop.
+
+How it behaves:
+
+- Only a record that appears while the bridge is connected is announced. What
+  was already there when the bridge connected is not, so an automation never
+  acts on an old failure; `lastOutcome` still carries it, with its own `ts`.
+- Each record is published once. An unchanged outcome is not repeated.
+- The hub keeps the newest eight records in RAM (never flash). A reboot clears
+  them, and the next retained `state` has no `lastOutcome`, so a failure from
+  before the reboot doesn't linger.
+- Outcome records follow the bridge: they are published whenever the MQTT
+  bridge is enabled and connected. There's no separate setting to turn them
+  off.
+
+To re-send a failed step, trigger an automation on the topic and send the
+command named in `failed` through the hub's `remote` entity after a delay.
+This one re-sends a failed command on "Living Room TV" ten seconds after
+"Watch TV" starts; it's also in
+[`examples/home-assistant-retry-failed-step.yaml`](../examples/home-assistant-retry-failed-step.yaml):
+
+```yaml
+automation:
+  - alias: "Retry a failed step when Watch TV starts"
+    mode: single
+    trigger:
+      - platform: mqtt
+        topic: harmony/hub/activity/outcome
+    condition:
+      - condition: template
+        value_template: >-
+          {{ trigger.payload_json.type == 'activity'
+             and trigger.payload_json.what == 'start'
+             and trigger.payload_json.activity == 'Watch TV'
+             and (trigger.payload_json.failed
+                  | selectattr('device', 'eq', 'Living Room TV')
+                  | list | length) > 0 }}
+    action:
+      - delay: "00:00:10"
+      - repeat:
+          for_each: >-
+            {{ trigger.payload_json.failed
+               | selectattr('device', 'eq', 'Living Room TV') | list }}
+          sequence:
+            - service: remote.send_command
+              target:
+                entity_id: remote.harmony_hub
+              data:
+                device: "{{ repeat.item.device }}"
+                command: "{{ repeat.item.command }}"
+```
 
 MQTT is a control channel: anyone who can publish to these topics can
 start activities, send IR and run hub-engine commands. The bridge

@@ -189,6 +189,79 @@ function probeHub({
   });
 }
 
+async function fetchHubId({
+  host,
+  hbusPort = 8088,
+  timeoutMs = 2000,
+  requestImpl = http.request,
+} = {}) {
+  return new Promise((resolve) => {
+    let cleanHost;
+    try {
+      cleanHost = normalizeHost(host);
+    } catch {
+      resolve("");
+      return;
+    }
+    if (!cleanHost) {
+      resolve("");
+      return;
+    }
+    const body = JSON.stringify({ id: 1, cmd: "setup.account?getProvisionInfo", params: {} });
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    let req;
+    try {
+      req = requestImpl(
+        {
+          host: cleanHost,
+          port: hbusPort,
+          path: "/",
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(body),
+            Origin: "http://sl.dhg.myharmony.com",
+          },
+        },
+        (res) => {
+          const chunks = [];
+          let bytes = 0;
+          res.on("data", (chunk) => {
+            bytes += chunk.length;
+            if (bytes <= 65536) chunks.push(chunk);
+          });
+          res.on("end", () => {
+            try {
+              const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+              const id = parsed?.data?.activeRemoteId;
+              const value = id === null || id === undefined ? "" : String(id).trim();
+              finish(value && value !== "null" ? value : "");
+            } catch {
+              finish("");
+            }
+          });
+          res.on("error", () => finish(""));
+        }
+      );
+    } catch {
+      finish("");
+      return;
+    }
+    const timer = setTimeout(() => {
+      req.destroy();
+      finish("");
+    }, timeoutMs);
+    req.on("error", () => finish(""));
+    req.end(body);
+  });
+}
+
 function scanSsdp({
   timeoutMs = 1500,
   createSocket = () => dgram.createSocket("udp4"),
@@ -253,20 +326,23 @@ async function discoverHubs({
   timeoutMs = 1500,
   probeTimeoutMs = 2000,
   authHeader = null,
+  authHeaderFor = null,
   createSocket,
   requestImpl,
 } = {}) {
   const candidates = await scanSsdp({ timeoutMs, createSocket });
   const results = await Promise.all(
-    candidates.map((candidate) =>
-      probeHub({
+    candidates.map((candidate) => {
+      const scopedAuth =
+        typeof authHeaderFor === "function" ? authHeaderFor(candidate) : authHeader;
+      return probeHub({
         host: candidate.host,
         port: candidate.webUiPort || 8080,
-        authHeader,
+        authHeader: scopedAuth,
         timeoutMs: probeTimeoutMs,
         requestImpl,
-      })
-    )
+      });
+    })
   );
   return results.filter(Boolean);
 }
@@ -279,6 +355,7 @@ module.exports = {
   parseSsdpHeaders,
   parseSsdpResponse,
   probeHub,
+  fetchHubId,
   scanSsdp,
   discoverHubs,
 };

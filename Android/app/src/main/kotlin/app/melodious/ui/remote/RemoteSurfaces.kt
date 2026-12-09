@@ -24,10 +24,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
@@ -90,6 +92,7 @@ import app.melodious.ui.components.Haptics
 import app.melodious.ui.components.SectionLabel
 import app.melodious.ui.theme.MelodiousColors
 import app.melodious.protocol.model.HubDevice
+import app.melodious.protocol.model.RemoteKeyLayout
 import app.melodious.protocol.model.SoftButton
 import app.melodious.protocol.model.ResolvedButtonAction
 import kotlin.math.abs
@@ -472,16 +475,6 @@ private const val KEYBOARD_GRACE_MS = 20_000L
 /** Firmware ButtonKey for the remote's Back/Return key. */
 private const val BACK_KEY = "PrevChannel"
 
-private val SECONDARY_KEYS = listOf(
-    "Guide" to "Guide", "Info" to "Info", "Dvr" to "DVR", "Exit" to "Exit",
-)
-private val NUMBER_KEYS = listOf(
-    "Number1" to "1", "Number2" to "2", "Number3" to "3",
-    "Number4" to "4", "Number5" to "5", "Number6" to "6",
-    "Number7" to "7", "Number8" to "8", "Number9" to "9",
-    "NumberPlus" to "–", "Number0" to "0", "NumberEnter" to "Enter",
-)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MoreKeysSheet(
@@ -496,6 +489,7 @@ fun MoreKeysSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showAllCommands by rememberSaveable { mutableStateOf(false) }
+    val layout = remember(controller.keys) { RemoteKeyLayout.from(controller.keys) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -511,7 +505,10 @@ fun MoreKeysSheet(
             )
         } else {
             Column(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp).navigationBarsPadding(),
+                Modifier.fillMaxWidth()
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -556,9 +553,9 @@ fun MoreKeysSheet(
                     }
                 }
                 Row(Modifier.fillMaxWidth().height(56.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SECONDARY_KEYS.forEach { (key, label) ->
-                        KeyButton(controller, key, label, Modifier.weight(1f).fillMaxHeight(), RoundedCornerShape(16.dp), container = sheetKey) {
-                            Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    layout.secondaryKeys.forEach { key ->
+                        KeyButton(controller, key.key, key.label, Modifier.weight(1f).fillMaxHeight(), RoundedCornerShape(16.dp), container = sheetKey) {
+                            Text(key.label, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                         }
                     }
                 }
@@ -571,14 +568,14 @@ fun MoreKeysSheet(
                     ColorKey(controller, "Blue", MelodiousColors.KeyBlue, Modifier.weight(1f).fillMaxHeight())
                 }
 
-                if (NUMBER_KEYS.any { controller.isMapped(it.first) }) {
+                if (layout.showNumberPad) {
                     Text("Numbers", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 4.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        NUMBER_KEYS.chunked(3).forEach { row ->
+                        layout.numberKeys.chunked(3).forEach { row ->
                             Row(Modifier.fillMaxWidth().height(56.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                row.forEach { (key, label) ->
-                                    KeyButton(controller, key, label, Modifier.weight(1f).fillMaxHeight(), RoundedCornerShape(16.dp), container = sheetKey) {
-                                        Text(label, fontSize = if (label.length > 1) 15.sp else 22.sp)
+                                row.forEach { key ->
+                                    KeyButton(controller, key.key, key.label, Modifier.weight(1f).fillMaxHeight(), RoundedCornerShape(16.dp), container = sheetKey) {
+                                        Text(key.label, fontSize = if (key.label.length > 1) 15.sp else 22.sp)
                                     }
                                 }
                             }

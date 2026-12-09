@@ -7,14 +7,14 @@ against. The short version is in the [README](../README.md#requirements-and-comp
 
 | Requirement | Details |
 | --- | --- |
-| Harmony Hub | Firmware 4.15.600 or 4.11.6 (4.11.6 tested and contributed by @jupbek, #176), rooted. `hal` patches such as `--two-screen` and `--multi-remote` require 4.15.600). The desktop Setup Wizard roots and installs Melodious on existing, new or reset hubs: macOS releases from `v2.5.0`, plus Windows releases from `v2.5.0` and Linux from source (Linux: **Not fully tested, needs confirmation**; see [Setup Guide](SETUP_GUIDE.md)). The bundled CLI, [`tools/hub-root/`](../tools/hub-root/README.md), works on all three platforms now; then run `install_webui.ps1` or `install_webui.py` ([fresh-hub CLI guide](FRESH_HUB_ACTIVATION.md)). The web and Android apps don't root hubs. |
+| Harmony Hub | Firmware 4.15.600 or 4.11.6 (4.11.6 tested and contributed by @jupbek, #176), rooted. `hal` patches such as `--two-screen` and `--multi-remote` require 4.15.600. The desktop Setup Wizard roots and installs Melodious on existing, new or reset hubs. It's available in macOS and Windows releases from `v2.5.0` and [from source on Linux](SETUP_GUIDE.md). The bundled CLI, [`tools/hub-root/`](../tools/hub-root/README.md), works on all three platforms now; then run `install_webui.ps1` or `install_webui.py` ([fresh-hub CLI guide](FRESH_HUB_ACTIVATION.md)). The web and Android apps don't root hubs. |
 | SSH key & Hub ID | Created automatically by the Setup Wizard, or printed/saved by the root CLI (`harmony_owner_*` in `~/.ssh` or `%USERPROFILE%\.ssh` on Windows, plus the numeric Hub ID — never guess the Hub ID). |
 | Free flash | About 1.2–1.6 MB free on the hub's data flash (~0.65 MB for updates), checked automatically before writing anything — see [if the hub's flash is full](INSTALL.md#if-the-hubs-flash-is-full). |
-| Computer or host | macOS (Desktop app or Python 3.10+), Windows (Desktop app or PowerShell), Linux (Desktop app from source — **Not fully tested, needs confirmation** — or Python 3.10+), or Docker/Unraid ([UNRAID.md](../UNRAID.md)). CLI installs need only `ssh`, not `scp` or `sftp`. |
+| Computer or host | macOS (Desktop app or Python 3.10+), Windows (Desktop app or PowerShell), Linux (Desktop app from source or Python 3.10+), or Docker/Unraid ([UNRAID.md](../UNRAID.md)). CLI installs need only `ssh`, not `scp` or `sftp`. |
 | Network | A trusted home network. The web app is plain HTTP. |
 | Home Assistant (optional) | Any recent Home Assistant with [HACS](https://hacs.xyz/), reachable from the hub over plain `http://`. An MQTT broker is needed only for the MQTT bridge. |
 | Android app (optional) | Android 8.0 or later ([`Android/README.md`](../Android/README.md) for source builds). |
-| Desktop app (optional) | macOS 13+ (Apple silicon or Intel), Windows 10/11 x64 (unsigned), or [Linux from source](../desktop/README.md#linux-from-source) (**Not fully tested, needs confirmation**). Windows downloads and the Windows/macOS Setup Wizard start in `v2.5.0`. Catalog lookup needs a Logitech account; source build prerequisites are in [`desktop/README.md`](../desktop/README.md) and [BUILD.md](BUILD.md). |
+| Desktop app (optional) | macOS 13+ (Apple silicon or Intel), Windows 10/11 x64 (unsigned), or [Linux from source](../desktop/README.md#linux-from-source). Windows downloads and the Windows/macOS Setup Wizard start in `v2.5.0`. Catalog lookup needs a Logitech account; source build prerequisites are in [`desktop/README.md`](../desktop/README.md) and [BUILD.md](BUILD.md). |
 
 ## Remotes
 
@@ -31,6 +31,15 @@ and a user reports the Harmony Elite works.**
 | Harmony Ultimate | Community-confirmed in a dual-Ultimate + Companion setup ([TWO_SCREEN_REMOTES.md](TWO_SCREEN_REMOTES.md)). A never-activated Ultimate must sit on its cradle before its first offline sync so `setup.account?getProvisionInfo` succeeds; waking it near the hub isn't enough. |
 | Other remotes that pair with the hub | Expected to work, but not yet tested. Features that need a screen apply only to remotes that have one. To see which model a paired remote is, look up its `EquadID` and `SkinId` in [API.md](API.md#rf-remotes). |
 | Phones, tablets and computers | The web, Android and desktop apps. |
+
+### Remote and hub firmware files
+
+Melodious doesn't update a remote's firmware. If you need Logitech's official firmware files, for a
+remote or a hub, they are indexed at
+[github.com/Ripthulhu/harmony-hub-firmware](https://github.com/Ripthulhu/harmony-hub-firmware), with
+links to Logitech's own download servers. Every remote with a screen (Touch, Ultimate, Ultimate One,
+Ultimate Home, Elite, 950) uses the same 4.15.330 file, SHA-256
+`9bc098744943e86d8b6ddbbd75633ca2bc05970eaa42787b81fa8aa6ef1ed652`.
 
 Two or more remotes of the same model (e.g. two Smart Controls) can share a hub: turn on
 **Settings → Experimental → Multiple remotes of one model** (or install with `--multi-remote on`).

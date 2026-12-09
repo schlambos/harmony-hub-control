@@ -12,6 +12,7 @@ const {
   SSDP_MSEARCH_PAYLOAD,
   parseSsdpResponse,
   probeHub,
+  fetchHubId,
   scanSsdp,
   discoverHubs,
 } = require("../src/discovery.js");
@@ -168,4 +169,82 @@ test("scanSsdp and discoverHubs deduplicate responders and probe /api/system-sta
   assert.equal(hubs.length, 1);
   assert.equal(hubs[0].host, "10.0.0.21");
   assert.equal(hubs[0].firmware, "4.15.600");
+});
+
+test("discoverHubs scopes each probe's credentials to its own hub", async () => {
+  function createFakeSocket() {
+    const emitter = new EventEmitter();
+    emitter.bind = (_port, cb) => setImmediate(cb);
+    emitter.setBroadcast = () => {};
+    emitter.send = (_buf, _offset, _len, _port, _addr, cb) => {
+      cb?.(null);
+      setImmediate(() => {
+        const pkt = "HTTP/1.1 200 OK\r\nST: urn:myharmony-com:device:harmony:1\r\n\r\n";
+        emitter.emit("message", Buffer.from(pkt), { address: "10.0.0.21" });
+        emitter.emit("message", Buffer.from(pkt), { address: "10.0.0.22" });
+      });
+    };
+    emitter.close = () => {};
+    return emitter;
+  }
+
+  const seenAuth = new Map();
+  await discoverHubs({
+    timeoutMs: 40,
+    createSocket: createFakeSocket,
+    authHeaderFor: (candidate) =>
+      candidate.host === "10.0.0.21" ? "Basic HUB_A_SECRET" : null,
+    requestImpl: (opts, cb) => {
+      const req = new EventEmitter();
+      req.end = () => {
+        setImmediate(() => {
+          seenAuth.set(opts.host, opts.headers.Authorization || null);
+          const res = new EventEmitter();
+          res.statusCode = 200;
+          res.resume = () => {};
+          cb(res);
+          res.emit("data", Buffer.from(JSON.stringify({ firmware: "4.15.600" })));
+          res.emit("end");
+        });
+      };
+      req.destroy = () => {};
+      return req;
+    },
+  });
+
+  assert.deepEqual([...seenAuth.entries()].sort(), [
+    ["10.0.0.21", "Basic HUB_A_SECRET"],
+    ["10.0.0.22", null],
+  ]);
+});
+
+test("fetchHubId reads the hub id from :8088 getProvisionInfo", async () => {
+  let mode = "number";
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      assert.equal(req.method, "POST");
+      assert.equal(JSON.parse(body).cmd, "setup.account?getProvisionInfo");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (mode === "number") res.end(JSON.stringify({ data: { activeRemoteId: 20264150 } }));
+      else if (mode === "string") res.end(JSON.stringify({ data: { activeRemoteId: "HUB-A" } }));
+      else res.end(JSON.stringify({ data: {} }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  try {
+    assert.equal(await fetchHubId({ host: "127.0.0.1", hbusPort: port }), "20264150");
+    mode = "string";
+    assert.equal(await fetchHubId({ host: "127.0.0.1", hbusPort: port }), "HUB-A");
+    mode = "missing";
+    assert.equal(await fetchHubId({ host: "127.0.0.1", hbusPort: port }), "");
+    assert.equal(await fetchHubId({ host: "127.0.0.1", hbusPort: 1, timeoutMs: 300 }), "");
+    assert.equal(await fetchHubId({ host: "", hbusPort: port }), "");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

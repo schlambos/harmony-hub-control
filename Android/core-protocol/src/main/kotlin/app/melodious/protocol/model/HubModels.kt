@@ -29,6 +29,37 @@ data class HubEndpoint(
 }
 
 /**
+ * True when [other] is the same physical hub: its hubId when both sides know one, otherwise the
+ * exact host:port. A hub that changed address via DHCP still matches by hubId.
+ */
+fun HubEndpoint.isSameHubAs(other: HubEndpoint): Boolean {
+    if (hubId.isNotBlank() && other.hubId.isNotBlank()) return hubId == other.hubId
+    return host == other.host && webUiPort == other.webUiPort
+}
+
+/**
+ * Apply the saved settings belonging to this exact hub, and nothing else.
+ *
+ * Credentials are never taken from a different saved hub, even when only one hub is saved or the
+ * caller passes a candidate built from discovery. Returns a copy whose [basicAuthHeader] is either
+ * this hub's own saved credential or null.
+ */
+fun HubEndpoint.withSavedHubSettings(saved: HubEndpoint?): HubEndpoint {
+    if (saved == null || !isSameHubAs(saved)) return copy(basicAuthHeader = null)
+    return copy(
+        // Same address keeps the saved port (SSDP answers on 8080 while the
+        // user may have connected to another port). A hub seen at a new
+        // address keeps the address it answered on.
+        webUiPort = if (host == saved.host) saved.webUiPort else webUiPort,
+        hubId = saved.hubId.ifBlank { hubId },
+        basicAuthHeader = saved.basicAuthHeader,
+    )
+}
+
+fun HubEndpoint.withSavedHubSettings(saved: List<HubEndpoint>): HubEndpoint =
+    withSavedHubSettings(saved.firstOrNull { isSameHubAs(it) })
+
+/**
  * Domain representation of a hub activity parsed from `/api/activity-config`.
  */
 @Serializable
@@ -39,11 +70,20 @@ data class HubActivity(
     val type: Int = 1,
     val activityOrder: Int = 0,
     val roles: List<HubRole> = emptyList(),
+    /** The activity's ImageKey ("Activity/<name>.png"), or null. docs/REMOTE_IMAGES.md */
+    val imageKey: String? = null,
 ) {
     val typeLabel: String
         get() = ACTIVITY_TYPE_LABELS[type] ?: "Activity"
 
+    /** The name the hub stores this activity's own icon under, or null. */
+    val imageName: String?
+        get() = imageKey?.let { ACTIVITY_IMAGE_KEY.matchEntire(it)?.groupValues?.get(1) }
+            ?.takeUnless { it.endsWith("_small") }
+
     companion object {
+        private val ACTIVITY_IMAGE_KEY = Regex("""Activity/([A-Za-z0-9_-]{1,96})\.png""")
+
         val ACTIVITY_TYPE_LABELS = mapOf(
             1 to "Watch TV",
             2 to "Watch a movie",
@@ -83,7 +123,8 @@ data class HubDevice(
     /** `AutoDetectedDevice.Id`: `melodious-ha-…`, `melodious-androidtv-…`, `melodious-webos-…`, `melodious-switch2-…` or `melodious-bt-…` for the hub's IP devices. */
     val autoDetectedId: String = "",
 ) {
-    val isBluetoothHid: Boolean get() = transport == 32
+    /** Device.Transport is a bitmask: 1 IR, 32 Bluetooth HID, 64 IP (a Sony TV is 65, IP with an IR fallback). */
+    val isBluetoothHid: Boolean get() = transport > 0 && transport and 32 != 0
 
     /** A network Android/Google TV the hub drives itself (an IP device, but not Home Assistant's). */
     val isNetworkTv: Boolean get() = autoDetectedId.startsWith("melodious-androidtv-")
@@ -97,10 +138,18 @@ data class HubDevice(
     /** A saved Bluetooth keyboard target the hub publishes as an IP device (its keys go out over Bluetooth). */
     val isHubBluetooth: Boolean get() = autoDetectedId.startsWith("melodious-bt-")
 
-    /** Transport 64 or a Home Assistant manufacturer, as the web app decides it. */
+    /** The hub's melodious-ha- tag, or a Home Assistant manufacturer, as the web app decides it (isHaDevice). Not Transport: every IP device has 64. */
     val isHomeAssistant: Boolean
         get() = !isNetworkTv && !isWebOsTv && !isSwitch2Wake && !isHubBluetooth &&
-            (transport == 64 || manufacturer.contains("home assistant", ignoreCase = true))
+            (autoDetectedId.startsWith("melodious-ha-") || manufacturer.contains("home assistant", ignoreCase = true))
+
+    /**
+     * Any other IP device (a stock Sony TV, a Roku): the IP bit in Device.Transport, or commands
+     * the engine sends over the network (#324), as the web app's isNetwork decides it.
+     */
+    val isNetwork: Boolean
+        get() = !isNetworkTv && !isWebOsTv && !isSwitch2Wake && !isHubBluetooth && !isHomeAssistant &&
+            ((transport > 0 && transport and 64 != 0) || commands.any { it.isNetwork })
 }
 
 @Serializable
@@ -110,7 +159,12 @@ data class DeviceCommand(
     val keyCode: String = "",
     val isLearned: Boolean = false,
     val isRaw: Boolean = false,
-)
+    /** Command.TransportType, the Device.Transport bitmask; missing is IR (1). */
+    val transportType: Int = 1,
+) {
+    /** Sent over the network, not as IR. */
+    val isNetwork: Boolean get() = transportType > 0 && transportType and 64 != 0 && transportType and 1 == 0
+}
 
 /**
  * Resolved button action for a hard key or soft MenuItem in an Activity or Device view.
@@ -282,6 +336,8 @@ data class SavedBtDevice(
     val type: String = "btkeyboard",
     val bdaddr: String = "",
     val scripts: List<SavedBtScript> = emptyList(),
+    /** Published on the hub as an IP device (POST /api/bt-harmony-device). */
+    val harmony: Boolean = false,
 )
 
 @Serializable

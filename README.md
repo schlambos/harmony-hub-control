@@ -41,9 +41,9 @@ Logitech's stock behaviour with nothing of Melodious's deleted
 New to Melodious? Follow the three guides in order:
 
 1. **[Set up your hub](docs/SETUP_GUIDE.md)** — the desktop Setup Wizard roots the
-   hub and installs Melodious over Wi-Fi or USB (macOS and Windows; Linux from source: **Not fully tested,
-   needs confirmation**), or use the
-   CLI: [`tools/hub-root/`](tools/hub-root/README.md) + `install_webui` ([INSTALL.md](docs/INSTALL.md)).
+   hub and installs Melodious over Wi-Fi or USB. The wizard is available on
+   macOS and Windows, and on Linux from source. You can also use the CLI:
+   [`tools/hub-root/`](tools/hub-root/README.md) + `install_webui` ([INSTALL.md](docs/INSTALL.md)).
 2. **[Add devices & import IR codes](docs/DEVICES_AND_CODES_GUIDE.md)** — Logitech catalog, IRDB
    and other imports, learning, and the power, input and timing settings activities need.
 3. **[Create activities & customize your remote](docs/ACTIVITIES_GUIDE.md)** — the activity wizard,
@@ -120,7 +120,7 @@ One hub, four apps, one design ([DESIGN.md](DESIGN.md)):
 - **Android app** — the release's `melodious-<version>.apk`, adding a touchpad, sleep timer, phone
   extras and catalog lookup: [Android/README.md](Android/README.md) ·
   [ANDROID_CATALOG.md](docs/ANDROID_CATALOG.md).
-- **Desktop app (macOS and Windows; Linux: Not fully tested, needs confirmation)** — the web app
+- **Desktop app (macOS, Windows, and Linux from source)** — the web app
   plus the Setup Wizard and Logitech catalog lookup: [DESKTOP_APP.md](docs/DESKTOP_APP.md) ·
   [desktop/README.md](desktop/README.md).
 - **iOS / iPadOS app (experimental)** — native SwiftUI remote for iPhone and iPad, sideloaded via
@@ -149,9 +149,9 @@ updating.
 
 | Category | Documents |
 | --- | --- |
-| **User guides** | [Setup Guide](docs/SETUP_GUIDE.md) · [Devices & codes](docs/DEVICES_AND_CODES_GUIDE.md) · [Activities](docs/ACTIVITIES_GUIDE.md) · [Install, update, roll back](docs/INSTALL.md) · [Home Assistant](docs/HOME_ASSISTANT.md) · [Web app](docs/MELODIOUS_WEB_UI.md) · [Android app](Android/README.md) · [Android catalog](docs/ANDROID_CATALOG.md) · [Desktop app](docs/DESKTOP_APP.md) · [iOS app (experimental)](docs/IOS_APP.md) · [Bluetooth keyboard](docs/BLUETOOTH_KEYBOARD.md) · [Network TVs](docs/ANDROID_TV.md) · [LG webOS TV (experimental)](docs/WEBOS_TV.md) · [Switch 2 wake](docs/SWITCH2_WAKE.md) · [Remote backgrounds](docs/REMOTE_BACKGROUNDS.md) · [Docker and Unraid](UNRAID.md) |
+| **User guides** | [Setup Guide](docs/SETUP_GUIDE.md) · [Devices & codes](docs/DEVICES_AND_CODES_GUIDE.md) · [Activities](docs/ACTIVITIES_GUIDE.md) · [Install, update, roll back](docs/INSTALL.md) · [Home Assistant](docs/HOME_ASSISTANT.md) · [Web app](docs/MELODIOUS_WEB_UI.md) · [Android app](Android/README.md) · [Android catalog](docs/ANDROID_CATALOG.md) · [Desktop app](docs/DESKTOP_APP.md) · [iOS app (experimental)](docs/IOS_APP.md) · [Bluetooth keyboard](docs/BLUETOOTH_KEYBOARD.md) · [Network TVs](docs/ANDROID_TV.md) · [LG webOS TV (experimental)](docs/WEBOS_TV.md) · [Switch 2 wake](docs/SWITCH2_WAKE.md) · [Remote backgrounds](docs/REMOTE_BACKGROUNDS.md) · [Activity icons and favorite logos](docs/REMOTE_IMAGES.md) · [Docker and Unraid](UNRAID.md) · [Web gateway (optional)](web-gateway/README.md) |
 | **Remotes & hardware** | [Compatibility](docs/COMPATIBILITY.md) · [Home control buttons](docs/HOME_CONTROL_BUTTONS.md) · [Two remotes with screens](docs/TWO_SCREEN_REMOTES.md) · [Multiple remotes (experimental)](docs/MULTI_REMOTE.md) · [Fresh hub activation](docs/FRESH_HUB_ACTIVATION.md) · [Root tool](tools/hub-root/README.md) · [USB Ethernet (experimental)](docs/USB_ETHERNET.md) · [BusyBox](docs/BUSYBOX.md) |
-| **Technical reference** | [Architecture](docs/ARCHITECTURE.md) · [HTTP API](docs/API.md) · [Protocols](docs/PROTOCOLS.md) · [Security](docs/SECURITY.md) · [Touch editor](docs/TOUCH_EDITOR.md) · [Design system](DESIGN.md) · [Catalog CLI](tools/catalog/README.md) · [HA devices design](docs/HA_DEVICES_DESIGN.md) |
+| **Technical reference** | [Architecture](docs/ARCHITECTURE.md) · [HTTP API](docs/API.md) · [Protocols](docs/PROTOCOLS.md) · [Security](docs/SECURITY.md) · [Antivirus detections](docs/ANTIVIRUS.md) · [Touch editor](docs/TOUCH_EDITOR.md) · [Design system](DESIGN.md) · [Catalog CLI](tools/catalog/README.md) · [HA devices design](docs/HA_DEVICES_DESIGN.md) |
 | **Development** | [Building](docs/BUILD.md) · [CI](docs/CI.md) · [CI/build/release design](docs/CI_BUILD_RELEASE_DESIGN.md) · [Releasing](docs/RELEASING.md) · [Desktop app source](desktop/README.md) · [Simulator](tools/webui-sim/README.md) · [Hub emulator](tools/hub-emu/README.md) · [Hardware regression](tools/hw-regression/README.md) · [Contributing](CONTRIBUTING.md) |
 
 No hub is needed to develop: run the simulator with `node tools/webui-sim/server.mjs`

@@ -414,6 +414,44 @@ local function installCloudHttpGuard()
   log.notice("codex cloud HTTP guard installed")
 end
 
+-- Stock tasks/connectserver/core/utils.lua:broadcastEvent uses
+-- system.sendMessage("connectserver_broadcast_event", ...), which parks the
+-- calling engine task in reply-wait until cs.main finishes writing to every
+-- client. If a dying websocket client's fd closes after cs.main parks in
+-- tcp_send/yieldSocketSend, cs.main waits the full 60 s CLIENT_TIMEOUT and
+-- freezes the whole engine. Replace broadcastEvent on the shared connectUtils
+-- module table with a fire-and-forget version using broadcastMessageNoWarning
+-- (identical message name and payload, including targeted clientId from
+-- directBroadcast/sendResponse; directResponse stays on sendMessage).
+-- Firmware 4.11.6 lacks broadcastMessageNoWarning and keeps stock behaviour.
+local function installBroadcastEventWrap()
+  if type(connectUtils) ~= "table" or
+      rawget(connectUtils, "__codexFireAndForgetBroadcast") == true then
+    return
+  end
+  if type(system.broadcastMessageNoWarning) ~= "function" then
+    log.notice("codex broadcast wrap skipped: system.broadcastMessageNoWarning unavailable")
+    return
+  end
+  if type(connectUtils.createResponse) ~= "function" or
+      type(connectUtils.broadcastEvent) ~= "function" then
+    log.notice("codex broadcast wrap skipped: connectUtils.broadcastEvent unavailable")
+    return
+  end
+  connectUtils.broadcastEvent = function(cmd, body, id, request, clientId)
+    request = request or {}
+    local response = connectUtils.createResponse(cmd, nil, nil, body)
+    system.broadcastMessageNoWarning("connectserver_broadcast_event", {
+      clientId = clientId,
+      id = id,
+      request = request,
+      response = response
+    })
+  end
+  rawset(connectUtils, "__codexFireAndForgetBroadcast", true)
+  log.notice("codex fire-and-forget broadcastEvent installed")
+end
+
 local function readFirstLine(path)
   local f = io.open(path, "r")
   if not f then
@@ -561,10 +599,24 @@ local function startLanAdvertise()
   end
   lanAdvertOn = true
   lanAdvertTask = system.addTask("codex lan advertise", function()
+    local failing = false
+    local suppressed = 0
     while true do
       local ok, err = pcall(lanAdvertSync)
       if not ok then
-        log.error("codex lan advertise:", err)
+        -- log.error/warning/information write a ~275 KB crash log to flash on
+        -- this engine, so never emit them from a repeating task.
+        if not failing then
+          log.notice("codex lan advertise failed:", tostring(err))
+          failing = true
+          suppressed = 0
+        else
+          suppressed = suppressed + 1
+        end
+      elseif failing then
+        log.notice("codex lan advertise recovered (suppressed", suppressed, "repeated failures)")
+        failing = false
+        suppressed = 0
       end
       system.sleep(5000)
     end
@@ -886,6 +938,16 @@ local function localResourceName(params)
   if deviceId and string.find(uri, "content://1.0/device", 1, true) then
     return "CD_" .. deviceId
   end
+  -- content://1.0/service/<id> names the CS_<id> record the same way the
+  -- stock engine does (proxy/sync.lua: "service/(.*)"), so a stored file is
+  -- found under either form. Service ids are hex strings or UUIDs with
+  -- dashes (#300).
+  if string.find(uri, "content://1.0/service", 1, true) then
+    local serviceId = string.match(uri, "service/(.*)")
+    if serviceId and serviceId ~= "" then
+      return "CS_" .. serviceId
+    end
+  end
   return nil
 end
 
@@ -909,6 +971,35 @@ local function emptyDeviceContent(cmd, uri, deviceId, encode)
     code = "200",
     uri = uri,
     etag = "\"melodious-empty-content-" .. deviceId .. "\"",
+    hetag = "1",
+    resource = resource,
+    localOnly = true
+  })
+end
+
+-- A screen remote with favourites for a tuning device also asks for the
+-- service record of that device's provider (content://1.0/service/<id>)
+-- whenever the state digest's contentVersion rises. A 404 aborts the whole
+-- sync (553), so the remote restarts it and loops 25% to 58% (#300), the
+-- same way the missing ContentUser record stalled the Ultimate at 58%
+-- (#180). Hubs that never had a cloud-backed service record have no
+-- CS_<id> file, so answer with the record the stock content service keeps
+-- for a provider with no channel lineup. The id and etag depend only on the
+-- service, so repeated syncs see the same record; a stored CS_<id> file is
+-- still served untouched above.
+local function emptyServiceContent(cmd, uri, serviceId, encode)
+  local resource = {
+    id = serviceId,
+    channels = {}
+  }
+  if encode then
+    resource = json.encode(resource)
+  end
+  log.notice("codex offline guard served empty service content", serviceId)
+  return connectUtils.createResponse(cmd, "200", "OK", {
+    code = "200",
+    uri = uri,
+    etag = "\"melodious-empty-service-" .. serviceId .. "\"",
     hetag = "1",
     resource = resource,
     localOnly = true
@@ -965,10 +1056,27 @@ end
 -- createResponse's sixth argument (the reply's binary payload). Without the
 -- bytes there, the remote takes the answer and never fetches the picture.
 -- An image the store doesn't hold stays blocked.
+--
+-- The same path serves two more image kinds a screen remote asks for:
+-- * activity icons: <BaseImageUri>Activity/<name>.png and <name>_small.png
+--   (the activity's ImageKey), stored as <name>.png;
+-- * favorite channel logos: content-image://1.0/image/<uuid>.png;maxX=..;maxY=..
+--   (a dialPositions "image" in CD_<deviceId>.json), stored as ci_<uuid>.png.
+--   One stored logo answers every requested size.
 local REMOTE_IMAGE_MAX_BYTES = 512 * 1024
 
 local function remoteImageName(uri)
-  return string.match(uri, "^https?://[^/]+/UserImages/%d+/([%w_%-]+)%.png$")
+  local name = string.match(uri, "^https?://[^/]+/UserImages/%d+/([%w_%-]+)%.png$") or
+    string.match(uri, "^https?://[^/]+/Activity/([%w_%-]+)%.png$")
+  if name then
+    return name
+  end
+  local logo = string.match(uri, "^content%-image://[%d%.]+/image/([%w%-]+)%.png$") or
+    string.match(uri, "^content%-image://[%d%.]+/image/([%w%-]+)%.png;[%w=;]*$")
+  if logo then
+    return "ci_" .. logo
+  end
+  return nil
 end
 
 local function localRemoteImage(cmd, uri, imageName)
@@ -1123,8 +1231,25 @@ local function offlineResourceGet(cmd, verb, params)
     if deviceId then
       return emptyDeviceContent(cmd, uri, deviceId, params.encode)
     end
+    local serviceId = string.match(resourceName, "^CS_(.+)$")
+    if serviceId then
+      return emptyServiceContent(cmd, uri, serviceId, params.encode)
+    end
     if resourceName == "ContentUser" then
       return emptyUserContent(cmd, uri, params.encode)
+    end
+    -- The remote's engine tolerates any answer for InstallerInfo but pulls
+    -- it on every sync (proxy/sync.lua treats a non-200 as "nothing here"
+    -- instead of an error). Answer the way the stock service does when it
+    -- has nothing: not modified, nothing to give, so the sync continues
+    -- instead of retrying on a 404 (#300).
+    if resourceName == "InstallerInfo" then
+      log.notice("codex offline guard answered empty installer info", uri)
+      return connectUtils.createResponse(cmd, "200", "OK", {
+        code = "304",
+        uri = uri,
+        localOnly = true
+      })
     end
     log.notice(
       "codex offline guard could not serve local resource",
@@ -1469,6 +1594,111 @@ local function ensureMinimalOfflineSetup()
       end)
     end
     log.notice("codex blank hub; marked statedigest isSetupComplete=true")
+  end
+end
+
+local function setupCompleteLabel()
+  local value = require("tasks.harmonywebservices.core.statedigest"):instance().isSetupComplete
+  return type(value) == "boolean" and tostring(value) or "unset"
+end
+
+local function provisionModeLabel(mode)
+  if mode == nil or mode == json.null then
+    return "unset"
+  end
+  -- A string "3" isn't the numeric 3 that a remote expects. Keep the
+  -- distinction, but never print arbitrary values from provision preferences.
+  if type(mode) == "number" or type(mode) == "string" then
+    local text = tostring(mode)
+    if text:match("^[0-4]$") then
+      return type(mode) == "string" and string.format("%q", text) or text
+    end
+  end
+  return "invalid"
+end
+
+local function logProvisionReply(reply)
+  local data = type(reply) == "table" and reply.data or nil
+  local body = type(data) == "table" and data.body or nil
+  local mode = type(body) == "table" and body.mode or nil
+  local code = type(data) == "table" and data.errorCode or nil
+  local codeText = (type(code) == "number" or type(code) == "string") and tostring(code) or ""
+  if not codeText:match("^%d%d%d$") and not codeText:match("^%d%d%d%.%d$") then
+    codeText = "none"
+  end
+  -- getProvisionInfo sends mode; the remote checks isSetupComplete in the
+  -- statedigest before syncing. Log the current flag without adding it to the reply.
+  log.notice("codexactivity: getProvisionInfo ltcp mode=" .. provisionModeLabel(mode) ..
+    " isSetupComplete=" .. setupCompleteLabel() .. " replyCode=" .. codeText)
+end
+
+local function setupSessionReason()
+  -- The HAL form checks the index without loading the JSON. Read Context
+  -- separately for diagnostics, without the stock reader's crash-log state.
+  local indexed = resMgr.getResource("Context", true)
+  if tonumber(indexed) ~= 200 then
+    return "Context not listed in the index"
+  end
+  local folder = (resMgr.syncInProgress or resMgr.syncConflictInProgress) and "tmp" or "resources"
+  if not system.fileExists("Context.json", folder) then
+    return "Context missing on disk while listed in the index"
+  end
+  local text = system.loadDataFile("Context.json", folder)
+  if not text then return "Context unreadable" end
+  local ok, context = pcall(json.decode, text)
+  if not ok or type(context) ~= "table" or context == json.null then
+    return "Context unreadable"
+  end
+  local setup = context.SetupSession
+  if type(setup) ~= "table" or setup == json.null then
+    return "no SetupSession"
+  end
+  if setup.Type ~= 0 then
+    return "SetupSession.Type is not 0"
+  end
+end
+
+local function logSetupSession()
+  local complete = setupCompleteLabel()
+  local line = "codexactivity: updateSetUpSession isSetupComplete=" .. complete
+  if complete ~= "true" then
+    local ok, reason = pcall(setupSessionReason)
+    if not ok then reason = "Context status unavailable" end
+    if reason then line = line .. "; " .. reason end
+  end
+  log.notice(line)
+end
+
+-- Like the codexactivity hooks, call stock first and preserve its full return.
+-- Install here: harmonyengine's boot setup check can run before the activity
+-- plugin is discovered. Use notice only; warning/error write crash logs.
+local function installProvisionLogging()
+  if type(engine.processMessage) == "function" and not engine.__codexProvisionLog then
+    local original = engine.processMessage
+    local function observeReply(...)
+      local _, reply = ...
+      pcall(logProvisionReply, reply)
+      return ...
+    end
+    engine.processMessage = function(message, ...)
+      if type(message) == "table" and message.transport == "ltcp" and
+          type(message.cmd) == "string" and message.cmd:lower() == "setup.account?getprovisioninfo" then
+        return observeReply(original(message, ...))
+      end
+      return original(message, ...)
+    end
+    engine.__codexProvisionLog = true
+  end
+  if type(resMgr.updateSetUpSession) == "function" and not resMgr.__codexSetupSessionLog then
+    local original = resMgr.updateSetUpSession
+    local function observeSetup(...)
+      pcall(logSetupSession)
+      return ...
+    end
+    resMgr.updateSetUpSession = function(...)
+      return observeSetup(original(...))
+    end
+    resMgr.__codexSetupSessionLog = true
   end
 end
 
@@ -2081,6 +2311,8 @@ local function noteAddrEvents(events)
 end
 
 if not melodiousOff() then
+  installBroadcastEventWrap()
+  installProvisionLogging()
   -- Blank-hub boot fixes (#172): normalize a string remoteId before
   -- hbushttpserverconnector loads below (either branch), and seed a
   -- minimal AutomationConfig before automation discover can block on it.

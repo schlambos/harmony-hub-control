@@ -136,7 +136,8 @@ function devicesFrom(config) {
       commands: Array.isArray(entry.Commands) ? entry.Commands : [],
       features: Array.isArray(entry.DeviceFeatures) ? entry.DeviceFeatures : [],
       transport: Number(raw.Transport),
-      keyboardAssociated: raw.IsKeyboardAssociated !== false
+      keyboardAssociated: raw.IsKeyboardAssociated !== false,
+      btAddress: typeof raw.BTAddress === "string" ? raw.BTAddress.trim() : ""
     }];
   }));
 }
@@ -854,6 +855,7 @@ export function repairGraph(config, repairOptions = {}) {
     identityRepairs: ledger.repairs
   };
   const problems = [];
+  const notes = [];
 
   for (const activity of activityList.Activities) {
     for (const role of activity.Roles || []) {
@@ -1256,17 +1258,23 @@ export function repairGraph(config, repairOptions = {}) {
     });
   }
 
-  // A paired physical remote refuses to transmit for a Bluetooth device whose
-  // IsKeyboardAssociated is true and reports "use the Harmony App to pair".
+  // A remote with a screen asks the hub for setup.content?getbtsettings before
+  // every press on a Bluetooth device and refuses when the engine's own
+  // settings file has no btAddresses entry for it ("You have to use the
+  // Harmony App to pair this device"). IsKeyboardAssociated is not what
+  // triggers that: #308 reports the refusal with the flag already false, and
+  // setting it true does not change it. The missing record is repaired on the
+  // hub, so this only notes devices that will need it.
   for (const device of devices.values()) {
-    if (device.transport !== 32 || !device.keyboardAssociated) continue;
+    if ((device.transport & 40) === 0 || !device.btAddress) continue;
     const inActivity = activityList.Activities.some((activity) =>
       (activity.Roles || []).some((role) => idText(role["DeviceId-"]) === device.id)
     );
     if (!inActivity) continue;
-    problems.push(
-      `Device ${device.name} (${device.id}) is used by an activity with Transport 32 and ` +
-      `IsKeyboardAssociated true; a paired remote cannot control it until that is false`
+    notes.push(
+      `Device ${device.name} (${device.id}) is a Bluetooth device in an activity: a remote with a ` +
+      `screen can only drive it once the hub's engine holds its pairing record. Melodious rebuilds ` +
+      `that record from the BlueZ link key; if the remote still refuses, use Pair again in Settings, Bluetooth`
     );
   }
 
@@ -1381,7 +1389,7 @@ export function repairGraph(config, repairOptions = {}) {
       }
     }
   }
-  return { next, summary };
+  return { next, summary: { ...summary, notes: [...new Set(notes)] } };
 }
 
 export { surfaceKey, identityTotals };
@@ -1432,7 +1440,8 @@ async function main() {
     normalizedSequenceCount: identities.normalizedSequences,
     identityRepairs: summary.identityRepairs,
     resultingMapCount: next.mapList.ButtonMaps.length,
-    resultingFunctionMapCount: next.functionList.FunctionMaps.length
+    resultingFunctionMapCount: next.functionList.FunctionMaps.length,
+    notes: summary.notes
   };
   console.log(JSON.stringify(condensed, null, 2));
 

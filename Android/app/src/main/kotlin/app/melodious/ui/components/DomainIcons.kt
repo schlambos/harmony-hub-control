@@ -12,7 +12,20 @@ import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.dp
 import app.melodious.protocol.model.HubActivity
 import app.melodious.protocol.model.HubDevice
 
@@ -25,6 +38,43 @@ fun activityIcon(activity: HubActivity): ImageVector {
         activity.type == 3 -> Icons.Filled.SportsEsports
         activity.type == 4 -> Icons.Filled.MusicNote
         else -> Icons.Filled.PlayArrow
+    }
+}
+
+/**
+ * Loads an activity's own icon from the hub (docs/REMOTE_IMAGES.md); provided
+ * at the app root by MelodiousViewModel.activityImage. Without a provider,
+ * tiles show the symbol for the activity's kind.
+ */
+val LocalActivityImages = staticCompositionLocalOf<suspend (HubActivity) -> ImageBitmap?> { { null } }
+
+/**
+ * An activity's tile: its own icon when the hub holds one, else the symbol
+ * from [activityIcon] (also while the image loads).
+ */
+@Composable
+fun ActivityTile(
+    activity: HubActivity,
+    container: Color,
+    tint: Color,
+    size: Int,
+    modifier: Modifier = Modifier,
+) {
+    val loader = LocalActivityImages.current
+    val name = activity.imageName
+    val image by produceState<ImageBitmap?>(initialValue = null, name, loader) {
+        value = if (name == null) null else runCatching { loader(activity) }.getOrNull()
+    }
+    val bitmap = image
+    if (bitmap == null) {
+        IconTile(activityIcon(activity), modifier = modifier, container = container, tint = tint, size = size)
+    } else {
+        Image(
+            bitmap = bitmap,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = modifier.size(size.dp).clip(RoundedCornerShape((size * 0.28f).dp)),
+        )
     }
 }
 
@@ -49,6 +99,9 @@ private val STREAMER_HINTS = listOf("shield", "google tv", "chromecast", "apple 
 
 /** Human labels for hub role types, phrased as the job a device does. */
 object RoleLabels {
+    /** Power-only job (#292): reusable, so it stays in the picker after use. */
+    const val POWER_ONLY = "PowerOnlyActivityRole"
+
     val order = listOf(
         "DisplayActivityRole",
         "VolumeActivityRole",
@@ -57,6 +110,7 @@ object RoleLabels {
         "PlayMediaActivityRole",
         "ChannelChangingActivityRole",
         "KeyboardTextEntryActivityRole",
+        POWER_ONLY,
     )
 
     fun label(roleType: String): String = when (roleType) {
@@ -67,6 +121,7 @@ object RoleLabels {
         "PlayMediaActivityRole" -> "Plays music"
         "ChannelChangingActivityRole" -> "Changes channels"
         "KeyboardTextEntryActivityRole" -> "Keyboard / typing"
+        POWER_ONLY -> "Also turn on with this activity"
         else -> roleType.removeSuffix("ActivityRole")
     }
 }

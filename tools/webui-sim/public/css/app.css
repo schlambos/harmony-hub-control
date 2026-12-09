@@ -542,6 +542,27 @@ button.m-row:focus-visible {
   color: var(--tile-fg, var(--on-tile));
 }
 
+/* An image over the tile's icon (imageTile): the activity's own icon, or a
+   favorite's logo. The icon is hidden while the image is in the tile, so a
+   transparent image shows only the tile's colour; a failed image is removed
+   (ui/shell.js), which brings the icon back. */
+.m-tile--image {
+  position: relative;
+  overflow: hidden;
+}
+
+.m-tile-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.m-tile--image:has(.m-tile-img) > .ic {
+  visibility: hidden;
+}
+
 .m-tile--primary {
   --tile-bg: var(--primary-container);
   --tile-fg: var(--on-primary-container);
@@ -1921,6 +1942,27 @@ details > summary {
 
 .remotes-pairing p {
   margin: var(--space-2) 0;
+}
+
+/* After a remote with a screen pairs: the per-model provisioning steps
+   (views/remotes.js), collapsed until someone needs them. */
+.remotes-provisioning {
+  margin: var(--space-2) 0 0;
+  font-size: var(--fs-body-sm);
+  color: var(--on-surface-variant);
+}
+
+.remotes-provisioning summary {
+  cursor: pointer;
+  color: var(--primary);
+  font-weight: 500;
+}
+
+.remotes-provisioning ol {
+  margin: var(--space-2) 0 0;
+  padding-left: 20px;
+  display: grid;
+  gap: var(--space-2);
 }
 
 .remotes-window {

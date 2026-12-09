@@ -1600,6 +1600,8 @@ test("wizard/flow.js renders jargon-free 4-screen consumer flow, optional sub-sc
   assert.match(step4DoneHtml, /Add your TV and devices/);
   assert.match(step4DoneHtml, /Create an activity/);
   assert.match(step4DoneHtml, /Pair your remote in Settings → Remotes/);
+  assert.match(step4DoneHtml, /cradle or charger/);
+  assert.match(step4DoneHtml, /Off \+ Menu/);
   assert.match(step4DoneHtml, /Open Melodious →/);
   assertCleanConsumerHtml(step4DoneHtml, "Screen 4 Done");
 
@@ -2295,4 +2297,36 @@ test("Screen 3 Step 3 non-USB failures match the real error instead of blaming t
     assert.match(timeoutNotice, /full log/i, error);
     assert.doesNotMatch(timeoutNotice, /firmly connected/i, error);
   }
+});
+
+test("#302: a Wi-Fi scan never pre-fills the network field", () => {
+  const nets = [
+    { ssid: "Neighbour-2G", encryption: "WPA2-PSK" },
+    { ssid: "Home-2G", encryption: "WPA2-PSK" },
+  ];
+  const st = wizardFlow.createInitialWizardState();
+  wizardFlow.applyWifiScanResult(st, nets);
+  assert.equal(st.wifiSsid, "", "the field stays empty until the user picks a network");
+  assert.equal(st.wifiScanned, true);
+  assert.deepEqual(st.wifiNetworks, nets);
+  // What the user already typed or picked is kept.
+  st.wifiSsid = "Home-2G";
+  wizardFlow.applyWifiScanResult(st, nets);
+  assert.equal(st.wifiSsid, "Home-2G");
+  wizardFlow.applyWifiScanResult(st, null);
+  assert.deepEqual(st.wifiNetworks, []);
+  // Connect takes the scan through the flow model, never the first result.
+  const connect = fs.readFileSync(new URL("../src/connect/connect.js", import.meta.url), "utf8");
+  assert.doesNotMatch(connect, /wifiNetworks\[0\]/);
+  assert.match(connect, /wizardFlow\.applyWifiScanResult\(wiz, /);
+});
+
+test("#302: the erase screen says erasing unpairs the remote", () => {
+  const st = wizardFlow.createInitialWizardState();
+  st.step = 1;
+  st.subScreen = "factory-reset";
+  const html = wizardFlow.renderWizardPage(st);
+  assert.match(html, /id="wizardFactoryResetScreen"/);
+  assert.match(html, /Erasing also unpairs your Harmony remote\. You can pair it again after setup finishes\./);
+  assert.doesNotMatch(html, /remote is safe/);
 });

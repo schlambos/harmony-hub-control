@@ -14,7 +14,9 @@ The transactional activity save endpoint and the catalog import accept
 `application/json`. JSON responses use `ok: true` on success and
 `ok: false` with `error` on failure. Request bodies are limited to
 1 MiB (`MAX_REQUEST_BODY`); an oversized body gets
-`413 Payload Too Large`.
+`413 Payload Too Large`. The one exception is `POST /api/import`, which takes
+a backup as a raw JSON body of up to 2 MiB (`MAX_IMPORT_BODY`; see
+[Backup bundle](#backup-bundle-and-restore)).
 
 ## Pages and assets
 
@@ -321,6 +323,47 @@ on the hub". Success is `200`
 with `saved: true` and `localOnly: true`. An invalid body gives `400`; a
 writer refusal gives `422`; a writer that cannot be reached gives `503`.
 
+## Tracked device input (what the hub believes a device is on)
+
+The hub only tracks what it believes each device is doing; a TV that walks
+its inputs step by step sends the wrong number of steps when that belief is
+wrong. The hub saves each device's Input when it changes
+(`/data/codex/device-state.json`, written atomically and only on a change)
+and puts it back after a restart.
+
+Read what the hub believes (`render_device_state_get_json()`):
+
+```text
+GET /api/device-state
+```
+
+```json
+{"ok":true,"localOnly":true,"trackedInputs":{"12345678":"HDMI 2","87654321":null}}
+```
+
+`trackedInputs` has one entry per device the hub tracks: its input, or
+`null` when the hub has no input for it yet. Devices that report their own
+state (Home Assistant, network TVs, anything on transport 64) are not in it.
+The answer comes from the offline writer's `Status` operation; a hub whose
+plugin has no such field answers with an empty map.
+
+Correct it without sending anything (`render_device_state_json()`):
+
+```text
+POST /api/device-state
+Content-Type: application/json
+
+{"deviceId":"12345678","state":"Input","value":"HDMI 2"}
+```
+
+All three fields are top-level plain strings: a numeric `deviceId`, the
+state `"Input"`, and the name of one of the device's own inputs (1 to 64
+printable bytes, no quote and no backslash). The request goes to the
+offline writer as `SetTrackedState`, which sets the engine's tracked input
+and saves it. **No infrared, Bluetooth or network command is sent.**
+A device that is unknown, has no inputs, or reports its own state is
+refused with `422` and the writer's reason; a malformed body gives `400`.
+
 ## Home Assistant devices
 
 Replace the hub's Home Assistant devices (`render_ha_devices_json()`):
@@ -479,6 +522,70 @@ GET /api/ha-state?since=<version>
 - `GET /api/activity-config` also includes `haStateVersion` and `haState`
   (`version`, `stale`, `states`).
 
+## Home control devices added in the Logitech app
+
+Smart-home devices the Logitech app added (Hue lamps and scenes, SmartThings
+plugs, and emulated Hue devices from Home Assistant) live in
+`/data/resources/AutomationConfig.json`, not in `DeviceList`. Melodious lists
+them and removes one with every reference to it
+(`render_home_control_devices_json()`, `render_home_control_remove_json()`):
+
+```text
+GET  /api/home-control/devices
+POST /api/home-control/remove
+Content-Type: application/json
+```
+
+```json
+{"deviceId":"hue-00:17:88:01:0d:67:e5:c8-0b","dryRun":false}
+```
+
+`GET /api/home-control/devices` answers the hub's whole set, so an app can show
+what a removal would change before asking for one:
+
+```json
+{"ok":true,"localOnly":true,"devices":[{
+  "id":"hue-00:17:88:01:0d:67:e5:c8-0b",
+  "name":"Living Room 1",
+  "type":"lamp",
+  "manufacturer":"Philips",
+  "model":"LCA007",
+  "gatewayId":"2f402f80-da50-11e1-9b23-0017884d56a3",
+  "gatewayName":"Philips hue (192.168.0.247:80)",
+  "gatewayLastDevice":false,
+  "alsoClears":["Ha2 on the Elite",
+                "the Watch TV start step that turns on Living Room 1",
+                "the LIGHTS group"]
+}]}
+```
+
+`alsoClears` names every reference the removal clears, in a fixed order:
+the `Ha1`-`Ha4` binding in `AutomationConfig.maps`, a `MapList` home-control or
+program button, an activity start or end step, a trigger watching the device,
+the group it sits in, and the bridge or account entry when it is the last
+device on it. It is empty when nothing else refers to the device.
+
+`POST /api/home-control/remove` takes one `deviceId` (`dryRun: true` answers
+the same `alsoClears` without writing). It goes to the offline writer as
+`CommitRemoveAutomationDevice`; the writer's JSON answer is the response body.
+The writer refuses while the cloud blocker is off or a Harmony sync is in
+progress, backs `AutomationConfig.json` and `MapList.json` up first, saves
+both, reloads the engine and publishes a new config revision so screen remotes
+resync. Any failed save or a rejected reload puts both files back, so a device
+is never left half removed. An unknown `deviceId` is a quiet no-op that writes
+nothing; a body without a usable `deviceId` gives `400`.
+
+The stock engine keeps no matching cloud record for these devices: the hub
+reads `AutomationConfig.json` from disk and the local save is all the removal
+needs. A device the bridge still reports is re-imported by the stock plugin
+the next time the hub re-initialises that bridge's plugin, so removing one of
+several devices on a bridge lasts until the next reboot or an explicit
+`harmony.automation?refresh`. Removing the last device on a bridge removes the
+bridge too, which is durable.
+
+Melodious's own Home Assistant devices are not in this set: they are ordinary
+`DeviceList` devices managed by `/api/ha-devices`.
+
 ## Network TVs
 
 Android TV and Google TV sets the hub controls over the network. codex_androidtv
@@ -526,7 +633,7 @@ and same-origin JSON (`Origin`/`Host` + `application/json`). Pairing
 | POST | `/api/webos/pair-start` | `{"id":"webos1a2b3c4d","host":"192.168.1.40","name":"Living Room LG","mac":"..."}` | Starts SSAP `register` pairing (`wss:3001`, fallback `ws:3000`); TV shows Accept/Deny prompt |
 | GET | `/api/webos/pair-status` | | `state`: `idle`, `connecting`, `prompt`, `paired`, `denied`, `failed` (+ `tvId`, `paired`, `error`) |
 | POST | `/api/webos/pair-cancel` | `{}` | Cancels an in-flight pairing |
-| POST | `/api/webos/refresh` | `{"id":"webos1a2b3c4d"}` | Re-queries `getExternalInputList`, `listApps`, and `getVolume` on a connected TV |
+| POST | `/api/webos/refresh` | `{"id":"webos1a2b3c4d"}` | Re-queries `getExternalInputList`, `listLaunchPoints`, and `getVolume` on a connected TV |
 | POST | `/api/webos/forget` | `{"id":"webos1a2b3c4d"}` | Removes a TV and erases its stored `client-key` |
 | POST | `/api/webos/cmd` | `{"device":"webos1a2b3c4d","command":"VolumeUp"}` | Sends a command (loopback allowed without Web UI auth; non-loopback requires auth + same-origin JSON) |
 | POST | `/api/webos/devices` | `{"devices":[{"entity":"webos1a2b3c4d","name":"Living Room LG","host":"192.168.1.40","mac":"AA:BB:CC:11:22:33","paired":true}],"dryRun":false}` | Replaces the hub's native LG webOS TV device set (`CommitWebOsDevices`); refuses plaintext `clientKey`/`client-key` |
@@ -538,7 +645,8 @@ The Touch builds it from the device's `16417Device<id>` map in MapList
 alone: its sync never pulls FunctionList, so no `DeviceFunctionMap` is
 needed. A device without the map is listed but opens nothing.
 
-Make, rebuild or remove one device's screen (`render_device_screen_json()`):
+Make, rebuild, remove or edit the hard keys of one device's screen
+(`render_device_screen_json()`):
 
 ```text
 POST /api/device-screen
@@ -563,11 +671,33 @@ builds the screen from the device's commands:
   buttons share a slot. Digits are on-screen buttons too, not a number
   pad.
 - The map copies its surface and remote IDs from a Touch map the hub
-  already has; a hub with none is refused. New map and button IDs come
-  from above Logitech's floors, and a rebuild keeps the IDs of the
-  buttons it keeps.
-- A screen Logitech made (map ID at or below 52944089) is never rebuilt
-  or removed.
+  already has. A hub with none, such as one set up offline where no
+  cloud sync ever wrote a Logitech 16417 map, still gets the screen when
+  hal's `rf.info` lists a paired remote with a screen (EquadID 16417, any
+  skin): the map is built from nothing with null surface and remote IDs,
+  like the activity maps the wizard makes for that remote. Without a
+  paired screen remote the request is refused (`no remote with a screen
+  is paired to this hub`), and so is one where `rf.info` doesn't answer.
+  New map and button IDs come from above Logitech's floors, and a
+  rebuild keeps the IDs of the buttons it keeps.
+- A screen Logitech made (map ID at or below 52944089) is never edited,
+  rebuilt or removed.
+
+For a screen made on the hub, `hardKeys` patches the specified physical
+keys. Use the exact name of a command on that device, or `clear: true`
+to leave the key unassigned. The hub looks up the function ID itself.
+Screenless remotes have no device screen and are outside this operation.
+
+```json
+{"deviceId": "40000001", "hardKeys": {"Menu": {"command": "Hdmi1"}, "Info": {"clear": true}}}
+```
+
+Rebuilds re-derive the soft buttons and reapply individual hard-key choices
+from `MelodiousDeviceKeyOverrides` in the device map. A choice whose command
+is no longer present leaves that key unassigned until the command returns,
+the key is edited again, or the choices are reset. To drop all choices and
+rebuild with the default assignments, send `{"deviceId":"40000001","resetKeys":true}`.
+Editing, resetting and removing the screen are separate operations.
 
 Only MapList is saved, with a new etag, then the engine reloads it and
 the hub publishes a new revision, so the Touch pulls the screen by
@@ -576,7 +706,8 @@ their screens from `/api/ha-devices` instead.
 
 The writer's reply is the body: `200` with `ok`, `changed`, `dryRun`,
 `removed`, `deviceId`, `hardKeys` (the keys used) and `onScreen` (how
-many on-screen buttons). A missing or non-numeric `deviceId` gives
+many on-screen buttons); key edits and resets also return `keysEdited: true`.
+A missing or non-numeric `deviceId` gives
 `400`; a writer refusal gives `422` with `error`; a writer that cannot be
 reached gives `503`.
 
@@ -1522,6 +1653,130 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/remote-background" -Method Post `
   picture that isn't in the list, the cloud blocker off), `503` when the
   writer doesn't answer. `403` as for `/api/remote-unpair`.
 
+### Remote images (activity icons and favorite logos)
+
+A screen remote shows an icon per activity (the activity's `ImageKey`) and a
+logo per favorite channel (`dialPositions` in a `CD_<deviceId>` resource). It
+fetches both through the hub, which answers from its own store. See
+[REMOTE_IMAGES.md](REMOTE_IMAGES.md).
+
+```powershell
+Invoke-RestMethod "http://<hub-ip>:8080/api/remote-images"
+```
+
+```json
+{"ok":true,"localOnly":true,"total":4,"missing":3,"offset":0,"truncated":false,
+ "contentImageHost":"https://<logo host>","images":[
+  {"kind":"activity","name":"<name>_small","activityId":"<id>","activityName":"Watch TV",
+   "uri":"<BaseImageUri>Activity/<name>_small.png","stored":false},
+  {"kind":"logo","name":"ci_<uuid>","deviceId":"<id>","channel":"News","number":"3",
+   "uri":"content-image://1.0/image/<uuid>.png","stored":false},
+  {"kind":"activity","name":"<name>","activityId":"<id>","activityName":"Watch TV",
+   "uri":"<BaseImageUri>Activity/<name>.png","stored":true}]}
+```
+
+- The list comes from the hub's own data (ActivityList and every `CD_*`
+  resource), so no remote has to sync first. `uri` is the address the remote
+  asks for; `stored` says whether the hub holds the image.
+- `images` lists missing images first and stops at 100 entries or about
+  24 KB (`truncated`); `total` and `missing` count all of them. Store some
+  and ask again to reach the rest.
+- `?offset=N` skips the first N missing images, to get past ones that
+  could not be synced; the answer repeats it as `offset`.
+- `contentImageHost` is the scheme and host of the logo address in the hub's
+  discovery data (`ContentImageService/Image`), which stands in for
+  `content-image://` when fetching a logo; absent when the hub has none.
+- `GET /api/remote-images/image?name=<name>` answers a stored image
+  (`image/png`), as `/api/remote-background/image` does, but lets the browser
+  keep it for a day (`Cache-Control: private, max-age=86400`): a name never
+  gets other content. A `404` is not cached.
+
+```powershell
+Invoke-RestMethod "http://<hub-ip>:8080/api/remote-images" -Method Post `
+  -ContentType "application/json" -Body '{"images":[{"name":"ci_<uuid>","image":"<base64 PNG>"}]}'
+```
+
+```json
+{"ok":true,"localOnly":true,"saved":["ci_<uuid>"],"failed":[],"configVersion":42}
+```
+
+- Stores images the desktop app downloaded from Logitech (the hub never
+  fetches them itself). Only names from the `GET` list are accepted; each PNG
+  may be up to 512x512 pixels and 512 KB, at most 64 per request and 1 MB in
+  all. `failed` lists each refused image with its reason; `ok` is true when
+  at least one was saved. One revision follows, so the remotes sync again.
+  One bad image (not a PNG, over 512 pixels a side) refuses the whole
+  request with `400`; send the others again without it.
+- `400` for a bad body, `422` when nothing was saved, `503` when the writer
+  doesn't answer. `403` as for `/api/remote-unpair`.
+
+```powershell
+Invoke-RestMethod "http://<hub-ip>:8080/api/activity-icon" -Method Post `
+  -ContentType "application/json" -Body '{"image":"<base64 70x70 PNG>","thumbnail":"<base64 38x38 PNG>"}'
+```
+
+```json
+{"ok":true,"localOnly":true,"name":"<name>","imageKey":"Activity/<name>.png"}
+```
+
+- Stores a new activity icon and its thumbnail under a fresh name. Put
+  `imageKey` in the activity's `ImageKey` (and a `BaseImageUri` if it has
+  none) with the next `/api/activity-save`; that save publishes the revision.
+
+### Favorite channels
+
+A screen remote lists favorite channels for an activity that has a channel
+changing device. They belong to that device (`dialPositions` in its
+`CD_<deviceId>` resource), each with a channel number, a name and a logo;
+pressing one sends the number as a channel change. See
+[REMOTE_IMAGES.md](REMOTE_IMAGES.md).
+
+```powershell
+Invoke-RestMethod "http://<hub-ip>:8080/api/favorites?deviceId=<id>"
+```
+
+```json
+{"ok":true,"localOnly":true,"deviceId":"<id>","exists":true,"canCreate":true,
+ "serviceId":"{<lineup id>}","etag":"\"<etag>\"","count":2,"max":64,"positions":[
+  {"number":"2","name":"Kids","station":"<uuid>","image":"<uuid>.png","logo":"ci_<uuid>","stored":true},
+  {"number":"3","name":"News","station":"<uuid>"}]}
+```
+
+- `positions` is in the remote's order and is left out when the device has
+  no favorites (`count` is 0). `logo` is the name to ask
+  `/api/remote-images/image` for; `stored` says whether the hub holds it. An
+  entry without a logo has neither `image` nor `logo`.
+- `exists` is false for a device with no favorites resource yet. `canCreate`
+  then says whether the first save can make one; `reason` says why not (a
+  device made on the hub has no channel list, an id the hub doesn't know).
+- `400` for a `deviceId` that isn't 1 to 12 digits.
+
+```powershell
+Invoke-RestMethod "http://<hub-ip>:8080/api/favorites" -Method Post -ContentType "application/json" `
+  -Body '{"deviceId":"<id>","etag":"\"<etag>\"","logos":["<base64 PNG>"],"positions":[
+    {"number":"3","name":"News","station":"<uuid>","logo":0},
+    {"number":"2","name":"Kids","station":"<uuid>","image":"<uuid>.png"},
+    {"number":"12-1","name":"Sport"}]}'
+```
+
+- Replaces the device's whole list, in the order sent; the answer is the new
+  list, as from `GET`, plus `configVersion`.
+- An entry with a `station` from the list keeps that favorite (and anything
+  else the hub stores with it); one without is new. `image` keeps the logo
+  the entry names, which must be one this device's favorites use; `logo` is a
+  place (from 0) in `logos` and stores that PNG as a new logo under a fresh
+  name; with neither, the favorite has no logo.
+- `number` is 1 to 8 characters of digits, `.` and `-`; `name` is 1 to 64
+  bytes without control characters. At most 64 favorites, and 64 new logos
+  of up to 512x512 pixels and 512 KB each (1 MB for the whole request).
+- `etag`, when sent, must be the one from `GET`: a list that changed since
+  is refused. Logos no favorite uses any more are deleted. One revision
+  follows, so the remotes sync again and fetch the new logos.
+- `400` for a bad body or logo, `422` when the writer refuses (a stale
+  `etag`, a bad entry, a device that can't have favorites, the cloud blocker
+  off), `503` when the writer doesn't answer. `403` as for
+  `/api/remote-unpair`.
+
 ### Multiple remotes of one model (experimental)
 
 The Settings switch for [MULTI_REMOTE.md](MULTI_REMOTE.md)
@@ -1787,9 +2042,83 @@ the authenticated caller receives the full unredacted files. Importing a
 redacted Wi-Fi or MQTT payload (single-file or bundle) keeps the password
 already stored on the hub.
 
-The full bundle format is `harmony-owner-bundle-v2` and includes
-`ActivityList.json`, `MapList.json`, and `AutomationConfig.json`. Version 1
-bundles remain importable and leave those three resources unchanged.
+### Backup bundle and restore
+
+The full bundle format is `harmony-owner-bundle-v3`:
+
+```json
+{"format":"harmony-owner-bundle-v3","formatVersion":3,
+ "source":{"hubId":"<this hub's /data/codex/hub_id>"},
+ "files":{"DeviceList.json":"...", "...":"..."}}
+
+With web sign-in off the bundle also carries
+`"accountFiles":"omitted-signin-off"` at the top level and no `account/`
+members (below); a restore then lists the account files as skipped.
+```
+
+Every member is a string. Version 3 carries what versions 1 and 2 did, plus
+the source hub's ID and:
+
+| Member | Holds |
+| --- | --- |
+| `timezone.conf`, `ntp_servers.conf` | The time zone and custom NTP servers. |
+| `two_screen.conf`, `multi_remote.conf` | The two-screen and multi-remote settings (never the patched `hal_remotes` binary: the installer owns that). |
+| `resources/<name>` | `Settings.json` (remote settings), `ContentUser.json`, `CD_*.json`, `CS_*.json` (favourites and content), `CapabilityList.json`, `index.json` (the resource index, without its `Context` entry) and the custom backgrounds `<accountId>_*.png` (base64). |
+| `account/Context.json`, `account/preferences`, `account/statedigest`, `account/policymgr.json` | The Logitech-era account files. They hold tokens: treat the bundle as secret material. A restore writes them `0600` and never logs them. Included only when web sign-in is on; with sign-in off they are omitted (like the PSK/MQTT redaction) and the bundle records `"accountFiles":"omitted-signin-off"`, so a restore lists `Logitech account files (not in this backup)` under skipped. |
+
+Version 2 bundles (members under `files`, no `source`) and version 1 bundles
+(members at the top level) restore as they always did. A bundle without a
+`source.hubId` is reported as `source: "unknown"`.
+
+**Same hub or another hub.** A restore compares `source.hubId` with this
+hub's own ID:
+
+- *Same hub* (for example after a reflash): everything is restored,
+  including Wi-Fi, Bluetooth devices and the account files.
+- *Another hub*: Bluetooth pairings (`bt-devices.json`: link keys do not
+  transfer) and Wi-Fi are skipped, and the hub keeps its own `hub_id`,
+  `remoteId` and identity. The account files are restored only with
+  `accounts=1`. Then `account/preferences` and `account/statedigest` have the
+  source's numeric ID replaced by this hub's (`remoteId` stays a number), the
+  state digest's running activity is reset, and `account/policymgr.json` must
+  come with `preferences`: without it the engine answers every request
+  `401 Policy lookup failed on server` offline, so `preferences` is left
+  alone when neither the bundle nor the hub has one.
+- *Unknown* (an older bundle): restored as before, Wi-Fi and Bluetooth
+  included.
+
+The resource index is merged, never replaced: only entries for files the
+restore wrote come from the bundle. Restored remote settings, backgrounds
+and account files are read at the next boot.
+
+**`POST /api/import?target=<target>`** takes the backup as the raw request
+body (`Content-Type: application/json`), so it needs no URL-encoding (which
+grew a 600 KB bundle to 98% of the 1 MiB form limit). Targets are those of
+`/import` except `wifi` and `cloud`. Query options: `force=1` (restore on a
+hub that is not ready), `accounts=1` (also bring the Logitech account
+files from another hub), `only=devices` (a bundle: restore only the device,
+function and protocol lists, then reload the engine). One restore runs at
+a time: a second gets `503` (`"reason":"busy"`). Answer:
+
+```json
+{"ok":true,"message":"Backup bundle imported. ...","target":"bundle",
+ "source":"other-hub","forced":false,"rebootRecommended":true,
+ "restored":["Devices, functions and protocols","..."],
+ "skipped":["Wi-Fi (this hub keeps its own network)","..."]}
+```
+
+Failures answer `{"ok":false,"error":"..."}` with `400` (the backup is
+malformed; nothing was written), `503` (not ready, or busy) or `500`. A hub
+that offers it lists `import-raw` in `GET /api/version` `features` and
+reports its own `hubId` there. The form route `POST /import` keeps working
+for old clients, with the same `accounts` and `only` fields.
+
+**Devices-only restores.** The engine reads the device list before the
+protocol table, so a restore of `devices`, `functions` or `protocols` asks it
+for the whole, ordered load (`config_new "all"`). A `devices` restore also
+names the protocol IDs its commands use that this hub's `ProtocolList.json`
+lacks (their commands fail until the protocols are restored too). Restoring a
+bundle with `only=devices` brings the matching functions and protocols along.
 
 `/export/cloud` returns `1` when strict LAN-only mode is enabled and `0`
 when WAN/cloud handlers are allowed. The route guard applies that value
@@ -1830,8 +2159,8 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/version"
 ```json
 {"ok":true,"product":"melodious","version":"1.3.0","api":1,"update":{"protocol":0},
  "features":["activity-save","activity-sync","androidtv-devices","androidtv-inputs","catalog-import","device-commands",
-             "device-screen","device-settings","ha-devices","ha-devices-v2",
-             "ha-state","irdb-import","remote-background","remote-pair"],
+             "device-screen","device-settings","favorites","ha-devices","ha-devices-v2",
+             "ha-state","home-control-devices","irdb-import","remote-background","remote-pair","remote-images"],
  "catalogProtocols":{"bundled":true,"builtin":["Toshiba 32 Bit","Sony 15 Bit","Sony 20 Bit",
              "Saitek 11 Bit","MemorexO1 32 Bit","Samsung 16 and 20 Bit"]}}
 ```
@@ -1896,6 +2225,7 @@ carries.
 | POST | `/mqtt` | `handle_mqtt()` | `enabled`, `haDiscovery`, `host`, `port`, `username`, `password`, `keep_password`, `baseTopic`, `discoveryPrefix`, `clientId`, `name`, `pollSeconds`, `keepAlive` | Saves the MQTT bridge configuration and requests discovery. |
 | POST | `/wifi` | `handle_wifi()` | `ssid`, `password`, `keep_password`, `hidden`, `open`, `apply` | Saves the Wi-Fi configuration; `apply=reboot` reboots. An empty SSID, or a secured network with no password, is refused in the page message. |
 | POST | `/system` | `handle_system()` | `action` plus the fields for that action | `reboot`; `cloud`/`cloud_reboot` with `cloudBlocker`; `auth` with `authEnabled`, `authUsername`, `authPassword`; `timezone` with `timezone`, `tzPosix`; `ntp` with `ntpServers` (custom NTP servers: up to 3 host names or IPv4 addresses, comma, space or newline separated; empty clears); `rediscover`. |
+| POST | `/api/import` | `handle_api_import()` | raw JSON body; query `target`, `force`, `accounts`, `only` | Restores a backup sent as the raw request body, up to 2 MiB; answers JSON ([Backup bundle](#backup-bundle-and-restore)). |
 | POST | `/import` | `handle_import()` | `target`, `payload` | Imports one target: `bundle`, `devices`, `functions`, `protocols`, `activities`, `maps`, `automation`, `mqtt`, `wifi`, `cloud`, `bluetooth`, `restrictions`. The payload is validated for its target before anything is written. `bundle` and the resource lists answer `503` until `GET /api/config-ready` is ready, unless `force=1` ([Restore readiness](#restore-readiness)). |
 | POST | `/ir/send` | `handle_ir_send()` | `deviceId`, `command` | Sends one saved IR command. |
 | POST | `/ir/device` | `handle_ir_device()` | `deviceId`, `name`, `manufacturer`, `model`, `type` | Updates a device's details. |
@@ -1922,8 +2252,11 @@ carries.
 | POST | `/api/activity-save` | `render_activity_save_json()` |
 | GET, POST | `/api/activity-restrictions` | `render_activity_restrictions_json()`, `render_activity_restrictions_set_json()` |
 | POST | `/api/device-settings` | `render_device_settings_json()` |
+| GET, POST | `/api/device-state` | `render_device_state_get_json()`, `render_device_state_json()` |
 | POST | `/api/ha-devices` | `render_ha_devices_json()` |
 | GET, POST | `/api/ha-state` | `render_ha_state_get_json()`, `render_ha_state_post_json()` |
+| GET | `/api/home-control/devices` | `render_home_control_devices_json()` |
+| POST | `/api/home-control/remove` | `render_home_control_remove_json()` |
 | POST | `/api/androidtv/devices` | `render_androidtv_devices_json()` |
 | GET | `/api/androidtv/status`, `/api/androidtv/discover`, `/api/androidtv/pair-status` | `render_androidtv_proxy()` |
 | POST | `/api/androidtv/pair-start`, `/api/androidtv/pair-finish`, `/api/androidtv/pair-cancel`, `/api/androidtv/forget`, `/api/androidtv/rename`, `/api/androidtv/try` | `render_androidtv_proxy()` |
@@ -1949,6 +2282,10 @@ carries.
 | POST | `/api/remote-pair` | `render_remote_pair_json()` |
 | GET, POST | `/api/remote-background` | `render_remote_background_json()`, `render_remote_background_set_json()` |
 | GET | `/api/remote-background/image` | `render_remote_background_image()` |
+| GET, POST | `/api/remote-images` | `render_remote_images_json()`, `render_remote_images_set_json()` |
+| GET | `/api/remote-images/image` | `render_remote_image()` |
+| POST | `/api/activity-icon` | `render_activity_icon_set_json()` |
+| GET, POST | `/api/favorites` | `render_favorites_json()`, `render_favorites_set_json()` |
 | GET, POST | `/api/usb-eth` | `render_usb_eth_json()`, `render_usb_eth_set_json()` |
 | GET | `/api/network-overview` | `render_network_overview_json()` |
 | POST | `/api/ir-test-learned` | `render_ir_test_learned_json()` |

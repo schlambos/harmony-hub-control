@@ -96,7 +96,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /35\/35 checks passed/);
+    assert.match(out, /61\/61 checks passed/);
   });
 
   it("owns the hub's Bluetooth keyboard devices apart from the Home Assistant ones", (t) => {
@@ -122,7 +122,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /18\/18 checks passed/);
+    assert.match(out, /19\/19 checks passed/);
   });
 
   it("keeps the Companion's home keys, and routes its rocker, \"nothing\" and holds", (t) => {
@@ -140,7 +140,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
 });
 
 describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
-  it("answers the time offline, leaves the firmware check to stock, serves missing device and user content and saved remote backgrounds, defers otherwise, and boots a blank hub (string remoteId, missing AutomationConfig)", (t) => {
+  it("answers the time offline, leaves the firmware check to stock, serves missing device, user and service content (an Elite's favorites, #300) and an absent InstallerInfo, serves saved remote backgrounds, defers otherwise, and boots a blank hub (string remoteId, missing AutomationConfig)", (t) => {
     const probe = spawnSync("luajit", ["-v"], { encoding: "utf8" });
     if (probe.error || probe.status !== 0) {
       t.skip("luajit is not available");
@@ -150,10 +150,10 @@ describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /57\/57 checks passed/);
+    assert.match(out, /78\/78 checks passed/);
   });
 
-  it("unblocks a never-activated Harmony Ultimate (skin 100) offline without changing Touch (99) or Elite/950 (111/112) (#219)", (t) => {
+  it("unblocks Ultimate first sync (#219) and logs provisioning without changing stock replies or setup (#278)", (t) => {
     const probe = spawnSync("luajit", ["-v"], { encoding: "utf8" });
     if (probe.error || probe.status !== 0) {
       t.skip("luajit is not available");
@@ -163,7 +163,7 @@ describe("netservicestarter.lua Touch Sync guards (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /29\/29 checks passed/);
+    assert.match(out, /57\/57 checks passed/);
   });
 });
 

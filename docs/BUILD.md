@@ -403,12 +403,13 @@ node tools/harmony_shell_smoke.mjs                # rebuilds the embedded web ap
 node tools/shipped_copy_hygiene.mjs               # no personal names or IDs in shipped files
 python3 tools/installer_contract_smoke.py         # the installers' contract, with a fake hub; rcS.local's hal blocks under sh
 python3 tools/busybox_links_smoke.py              # init.sh's BusyBox applet links, under /bin/sh with a fake busybox
+python3 tools/ssh_key_only_smoke.py               # key-only SSH: the Dropbear wrapper and init.sh's Dropbear block, under /bin/sh
 python3 tools/build_hal_remotes.py --check        # the hal edits for two remotes with screens are what their source builds (needs Zig 0.16.0)
 HAL_STOCK=<stock hal> python3 tools/hal_remotes/test_hal_remotes.py   # hal's own HOT code, patched, under Unicorn (needs unicorn, pyelftools)
 python3 -m unittest discover -s docker/tests      # the Docker manager
-for t in barrier device-screens ha-devices androidtv-devices bt-devices touch-controls ir-output; do
+for t in barrier device-screens ha-devices androidtv-devices bt-devices touch-controls ir-output outcome; do
   luajit tools/touch-validator/codexactivity-$t-test.lua
-done                                              # the hub's writer: barrier, screens, Home Assistant, network TVs, Bluetooth keyboards, press modes
+done                                              # the hub's writer: barrier, screens, Home Assistant, network TVs, Bluetooth keyboards, press modes, activity outcomes
 sh tools/bluetooth_hid_smoke.sh                   # Bluetooth HID guards (authenticated links, local pairing, GET_REPORT, keyboard self-test, the pair agent's SDP edits against a fake sdpd)
 python3 tools/bt_harmony_webui_smoke.py           # Consumer key reports and the Bluetooth Harmony device set (codex_webui, host build)
 python3 tools/androidtv/androidtv_smoke.py --codex-androidtv build/output/codex_androidtv-native   # codex_androidtv against a fake TV
@@ -416,7 +417,10 @@ sh tools/androidtv/wol_test.sh                    # codex_androidtv's Wake-on-LA
 luajit tools/touch-validator/codexactivity-validate-test.lua tools/webui-sim/fixtures/touch-maplist.json
 luajit tools/touch-validator/netservicestarter-guards-test.lua   # offline sync guards
 luajit tools/touch-validator/netservicestarter-restrictions-test.lua   # activity time restrictions
-luajit tools/touch-validator/netservicestarter-lan-advertise-test.lua   # discovery address and SSDP group on the USB Ethernet cable
+luajit tools/touch-validator/netservicestarter-lan-advertise-test.lua   # discovery address and SSDP group on the USB Ethernet cable, plus A5 error suppression
+luajit tools/touch-validator/netservicestarter-broadcast-wrap-test.lua  # A3 fire-and-forget connectUtils.broadcastEvent runtime wrap
+luajit tools/touch-validator/lua-repeating-log-guard-test.lua           # A5 repo guard: no log.error/warning/information in repeating Lua tasks
+luajit tools/touch-validator/codexactivity-worker-loop-test.lua         # A5/A6 worker loop 500 ms budget and repeating error suppression
 (cd Android && ./gradlew :core-protocol:test)    # Android protocol and graph tests
 node --test desktop/test/*.test.mjs               # macOS app units (after npm ci in desktop/)
 (cd desktop && npm run test:e2e)                  # macOS app end-to-end, against the simulator

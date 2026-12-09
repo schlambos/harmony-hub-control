@@ -658,8 +658,88 @@ static void test_no_wol_when_not_needed(void) {
 	}
 }
 
+/* ------------------------------- the power key on a connected TV (#326) */
+
+/* A connected TV whose session is up: what tv_flush queues lands in c->out. */
+static struct tv *add_connected_tv(int state_known, int is_on) {
+	struct tv *t = add_tv(MAC, 1);
+	static struct conn conn;
+	memset(&conn, 0, sizeof conn);
+	conn.fd = -1;
+	conn.tls_up = 1;
+	conn.last_rx = now_ms();
+	t->c = &conn;
+	t->state_known = state_known;
+	t->is_on = is_on;
+	t->state_at = now_ms() - 60000;
+	t->features = F_PING | F_KEY | F_POWER | F_VOLUME | F_APPLINK;
+	return t;
+}
+
+/* The session got the power key as a short press: remote_key_inject (10)
+ * { key_code (1) = 26, direction (2) = 3 }, varint-length delimited. */
+static int sent_power_key(const struct tv *t) {
+	static const unsigned char key[] = { 0x06, 0x52, 0x04, 0x08, 0x1a, 0x10, 0x03 };
+	if (!t->c || t->c->outn < sizeof key) return 0;
+	for (size_t i = 0; i + sizeof key <= t->c->outn; i++)
+		if (!memcmp(t->c->out + i, key, sizeof key)) return 1;
+	return 0;
+}
+
+static void power_case(const char *name, const char *command, int state_known, int is_on,
+                       int want_key, int want_wol) {
+	current = name;
+	reset();
+	hub_on_wifi();
+	struct tv *t = add_connected_tv(state_known, is_on);
+	CHECK(!strcmp(post_cmd(command), "{\"ok\":true}"), "%s refused", command);
+	tv_flush(t);
+	CHECK(sent_power_key(t) == want_key, "%s: power key %s, expected %s", command,
+	      sent_power_key(t) ? "sent" : "not sent", want_key ? "sent" : "not sent");
+	CHECK((count_ok() > 0) == want_wol, "%s: %d Wake-on-LAN packets, expected %s", command,
+	      count_ok(), want_wol ? "some" : "none");
+	if (want_wol) {
+		check_full_set("192.168.1.255");
+		CHECK(t->last_wol > 0, "%s: last_wol not recorded", command);
+	}
+	check_tidy();
+}
+
+static void test_power_key_in_standby_also_wakes(void) {
+	/* The TV says it is in standby and keeps the session: the power key, and
+	 * Wake-on-LAN for a TV that ignores the key over the session. */
+	power_case("PowerOn, connected TV in standby: key and Wake-on-LAN", "PowerOn", 1, 0, 1, 1);
+	power_case("PowerToggle, connected TV in standby: key and Wake-on-LAN", "PowerToggle", 1, 0, 1, 1);
+	/* Already on: unchanged, no Wake-on-LAN. */
+	power_case("PowerOn, TV on: nothing sent", "PowerOn", 1, 1, 0, 0);
+	power_case("PowerToggle, TV on: key only", "PowerToggle", 1, 1, 1, 0);
+	power_case("PowerOff, TV on: key only", "PowerOff", 1, 1, 1, 0);
+	power_case("PowerOff, TV in standby: nothing sent", "PowerOff", 1, 0, 0, 0);
+	/* No report yet on this session: PowerOn waits for one, as before. */
+	power_case("PowerOn, state not reported yet: held", "PowerOn", 0, 0, 0, 0);
+}
+
+static void test_power_key_is_logged(void) {
+	current = "the power key and its reason are logged";
+	reset();
+	hub_on_wifi();
+	struct tv *t = add_connected_tv(1, 0);
+	post_cmd("PowerOn");
+	tv_flush(t);
+	CHECK(strstr(log_text(), "power key sent (PowerOn, the TV said it was in standby)") != NULL,
+	      "log: %s", log_text());
+	reset();
+	hub_on_wifi();
+	t = add_connected_tv(1, 1);
+	post_cmd("PowerOn");
+	tv_flush(t);
+	CHECK(strstr(log_text(), "PowerOn: it is already on; no key sent") != NULL, "log: %s", log_text());
+}
+
 int main(void) {
 	signal(SIGPIPE, SIG_IGN);
+	test_power_key_in_standby_also_wakes();
+	test_power_key_is_logged();
 	test_subnet_broadcast_and_limited();
 	test_magic_packet();
 	test_no_default_route();

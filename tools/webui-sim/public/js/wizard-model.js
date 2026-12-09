@@ -59,6 +59,12 @@ export const ACTIVITY_TYPES = [
   { value: 4, label: "Listen to music" },
 ];
 
+/* Power-only job (#292): a device that turns on/off with the activity and does
+   nothing else. New type (no Logitech-known role is power-only; see PR):
+   the stock engine powers any DeviceId- in Roles, and this type is inert in
+   button routing and function maps. Reusable: many devices per activity. */
+export const POWER_ONLY_ROLE_TYPE = "PowerOnlyActivityRole";
+
 export const ROLE_TYPES = [
   { type: "DisplayActivityRole", label: "Shows the picture", hint: "TV or projector — usually switches to an HDMI input" },
   { type: "VolumeActivityRole", label: "Controls the volume", hint: "Receiver, soundbar, or TV speakers" },
@@ -67,6 +73,7 @@ export const ROLE_TYPES = [
   { type: "PlayMediaActivityRole", label: "Plays music & media", hint: "Music streamer or media player" },
   { type: "ChannelChangingActivityRole", label: "Changes channels", hint: "Cable box, tuner, or set-top box" },
   { type: "KeyboardTextEntryActivityRole", label: "Keyboard / typing", hint: "Device you type searches and logins into" },
+  { type: POWER_ONLY_ROLE_TYPE, label: "Also turn on with this activity", hint: "Turns on and off with the activity, nothing else" },
 ];
 
 /* An activity selects a device's input by its exact InputName, so offer the
@@ -80,8 +87,16 @@ export function roleLabel(type) {
 }
 
 /* Power-on priority (§6.3): ROLE_TYPES is already in power-on order — display
-   first so it can accept input changes, then volume, players, channel/keyboard. */
+   first so it can accept input changes, then volume, players, channel/keyboard,
+   with power-only (#292) last as an accessory that depends on nothing. */
 export const ROLE_RANK = new Map(ROLE_TYPES.map((r, i) => [r.type, i]));
+
+/* Job types the picker still offers (#292): every unused type, plus power-only
+   always — any number of devices can have it. */
+export function freeJobTypes(roles) {
+  const used = new Set((roles ?? []).map((r) => r?.roleType));
+  return ROLE_TYPES.filter((t) => t.type === POWER_ONLY_ROLE_TYPE || !used.has(t.type));
+}
 
 /* Default wait before the next device turns on, for a device first assigned
    in a new activity (§6.3). A draft value of ""/null means "never set". */
@@ -150,7 +165,9 @@ function roleDeviceId(roles, roleType) {
   return role ? String(role.deviceId) : "";
 }
 
-/** Same priority chain as activity-ui.js preferredButtonDeviceId. */
+/** Same priority chain as activity-ui.js preferredButtonDeviceId.
+    Power-only (#292) is intentionally absent: it carries no volume, input or
+    channel duties, so it never supplies button suggestions. */
 export function preferredDeviceForButtonKey(buttonKey, roles) {
   const identity = String(buttonKey ?? "").toLowerCase();
   if (!identity) return "";
@@ -417,24 +434,27 @@ function composeRoles(draft, alloc, existingRoles, isNew = false) {
       nextOrder += 1;
     }
     const order = orderByDevice.get(role.deviceId);
+    // Power-only (#292) carries no input: even when the device has another
+    // job with an input, this row stays SelectedInput null.
+    const effectiveInput = role.roleType === POWER_ONLY_ROLE_TYPE ? "" : (role.input ?? "");
     const key = `${String(role.deviceId)}|${String(role.roleType)}`;
     const candidates = existingByKey.get(key) ?? [];
     // Prefer a candidate with the same input name, else the first unused.
-    let reuse = candidates.find((c) => String(c?.SelectedInput?.Name ?? "") === String(role.input ?? ""))
+    let reuse = candidates.find((c) => String(c?.SelectedInput?.Name ?? "") === String(effectiveInput ?? ""))
       ?? candidates.shift();
     if (reuse && candidates.includes(reuse)) {
       // Remove the reused entry so a duplicated role gets a fresh ID.
       existingByKey.set(key, candidates.filter((c) => c !== reuse));
     }
-    const inputId = role.input
-      ? (reuse?.SelectedInput?.["Id-"] && String(reuse.SelectedInput.Name) === String(role.input)
+    const inputId = effectiveInput
+      ? (reuse?.SelectedInput?.["Id-"] && String(reuse.SelectedInput.Name) === String(effectiveInput)
           ? reuse.SelectedInput["Id-"]
           : alloc.id())
       : null;
     return {
       "DeviceId-": Number(role.deviceId),
-      SelectedInput: role.input
-        ? { ChannelNumber: null, "Id-": inputId, Name: role.input }
+      SelectedInput: effectiveInput
+        ? { ChannelNumber: null, "Id-": inputId, Name: effectiveInput }
         : null,
       PowerOffOrder: order,
       __type: role.roleType,
@@ -443,6 +463,89 @@ function composeRoles(draft, alloc, existingRoles, isNew = false) {
       "Id-": reuse?.["Id-"] ?? alloc.id(),
     };
   });
+}
+
+/* -- Start and end steps (EnterActions / LeaveActions) -----------------------
+   A step is { kind: "command", deviceId, command, holdMs } or
+   { kind: "delay", seconds }, mirroring the app's SequenceStep. A held
+   command step carries Duration in milliseconds (#248); a delay step's
+   Duration is seconds, as the hub stores it. */
+
+export const HOLD_MIN_MS = 500;
+export const HOLD_MAX_MS = 5000;
+export const HOLD_STEP_MS = 500;
+
+/** Can this device command be held? The engine holds IR and Bluetooth sends;
+    a network (transport 64) command ignores the hold, so editors disable it
+    there. Decided from the command's own transport first (a Sony on 65 still
+    has IR commands that hold), then the device's: IP-only when bit 64 is set
+    with no IR or Bluetooth bit (1, 2, 8, 32). `device` is a state.devices()
+    entry, whose commands carry the same `network` test as the app. */
+export function holdSupported(device, commandName) {
+  if (!device) return false;
+  const command = (device.commands ?? []).find((c) => c.name === commandName);
+  if (command) return !command.network;
+  const transport = device.entry?.Device?.Transport;
+  const bits = Number.isInteger(transport) && transport > 0 ? transport : 0;
+  return !((bits & 64) !== 0 && (bits & (1 | 2 | 8 | 32)) === 0);
+}
+
+/** One stepper press on a hold time: off to 0.5 s, 0.5 s steps, 5 s cap,
+    below 0.5 s is off again. An off-grid value steps to the next grid point
+    in that direction. Mirrors ActivityGraphBuilder.steppedHold. */
+export function steppedHold(current, deltaSteps) {
+  const cur = current == null ? 0 : Number(current) || 0;
+  let next = cur;
+  if (deltaSteps > 0) next = (Math.floor(cur / HOLD_STEP_MS) + deltaSteps) * HOLD_STEP_MS;
+  else if (deltaSteps < 0 && cur > 0) next = (Math.floor((cur - 1) / HOLD_STEP_MS) + deltaSteps + 1) * HOLD_STEP_MS;
+  return next < HOLD_MIN_MS ? null : Math.min(next, HOLD_MAX_MS);
+}
+
+/** Start/end steps in hub form: ActionOrder must be unique, so it is the
+    list position. A command step's Duration is its hold in ms, null for a tap. */
+export function activityActionsJson(steps) {
+  return (steps ?? []).map((step, i) => step.kind === "delay"
+    ? {
+      __type: "DelayActivityAction",
+      ActionOrder: i,
+      Duration: step.seconds,
+    }
+    : {
+      __type: "CommandActivityAction",
+      ActionOrder: i,
+      "DeviceId-": Number(step.deviceId) || 0,
+      CommandName: step.command,
+      Duration: step.holdMs ?? null,
+    });
+}
+
+/** Reads EnterActions/LeaveActions back. Returns null when the list holds
+    anything the editor can't represent (channel or home-control actions,
+    a non-numeric Duration), so the caller keeps it untouched. */
+export function parseActivityActions(actions) {
+  const items = (Array.isArray(actions) ? actions : [])
+    .filter((a) => a && typeof a === "object")
+    .slice()
+    .sort((a, b) => (Number(a.ActionOrder) || 0) - (Number(b.ActionOrder) || 0));
+  const steps = [];
+  for (const action of items) {
+    const type = String(action.__type ?? "");
+    if (type.includes("CommandActivityAction")) {
+      if (action["DeviceId-"] == null || !action.CommandName) return null;
+      let holdMs = null;
+      if (action.Duration != null) {
+        if (typeof action.Duration !== "number" || !Number.isFinite(action.Duration)) return null;
+        holdMs = Math.trunc(action.Duration) > 0 ? Math.trunc(action.Duration) : null;
+      }
+      steps.push({ kind: "command", deviceId: String(action["DeviceId-"]), command: String(action.CommandName), holdMs });
+    } else if (type.includes("DelayActivityAction")) {
+      if (typeof action.Duration !== "number") return null;
+      steps.push({ kind: "delay", seconds: action.Duration });
+    } else {
+      return null;
+    }
+  }
+  return steps;
 }
 
 function blankActivity(alloc) {
@@ -1164,6 +1267,10 @@ export function buildActivityGraph({ config, draft, editId, remotes = [] }) {
   activity.DateModified = harmonyDate();
   const existingRoles = Array.isArray(activity.Roles) ? activity.Roles : [];
   activity.Roles = composeRoles(draft, alloc, existingRoles, !editId);
+  /* Start/end steps the wizard edited replace the hub's; a null list (steps
+     the editor can't show) or no field at all leaves them untouched. */
+  if (Array.isArray(draft.enterSteps)) activity.EnterActions = activityActionsJson(draft.enterSteps);
+  if (Array.isArray(draft.leaveSteps)) activity.LeaveActions = activityActionsJson(draft.leaveSteps);
 
   const activityId = activity["Id-"];
   const existingWizardMap = buttonMaps.find((m) => isWizardOwnedActivityMap(m, activityId));

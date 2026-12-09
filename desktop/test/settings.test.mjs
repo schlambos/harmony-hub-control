@@ -67,6 +67,7 @@ test("hub password is encrypted with safeStorage and never stored if safeStorage
       safeStorage: makeFakeSafeStorage(true),
     });
 
+    store.setHub({ host: "10.0.0.20", port: 8080 });
     const saved = store.setHubAuth({ username: "admin", password: "secret-password" });
     assert.equal(saved.stored, true);
     assert.equal(saved.header, basicAuthHeader("admin", "secret-password"));
@@ -89,6 +90,14 @@ test("hub password is encrypted with safeStorage and never stored if safeStorage
       username: "admin",
       header: basicAuthHeader("admin", "secret-password"),
     });
+
+    // Credential scoping: the saved header is only returned for its own hub.
+    assert.equal(
+      reloaded.getHubAuthHeader({ host: "10.0.0.20", port: 8080 }),
+      basicAuthHeader("admin", "secret-password")
+    );
+    assert.equal(reloaded.getHubAuthHeader({ host: "10.0.0.21", port: 8080 }), null);
+    assert.equal(reloaded.getHubAuthHeader({ host: "10.0.0.20", port: 8081 }), null);
 
     // When safeStorage is unavailable, nothing is stored
     const dirNoEnc = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-noenc-test-"));
@@ -171,6 +180,159 @@ test("Logitech tokens are encrypted with safeStorage (0600) and never stored whe
     } finally {
       fs.rmSync(dirNoEnc, { recursive: true, force: true });
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("remembered hubs: old single-hub settings migrate to one named hub with its sign-in", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-migrate-test-"));
+  try {
+    fs.writeFileSync(
+      path.join(dir, "settings.json"),
+      JSON.stringify({ host: "10.0.0.20", port: 8080, clientId: "" })
+    );
+    const header = basicAuthHeader("admin", "secret-password");
+    const payload = JSON.stringify({ username: "admin", header, host: "10.0.0.20", port: 8080 });
+    fs.writeFileSync(
+      path.join(dir, "hub-auth.bin"),
+      Buffer.from(`ENC:${Buffer.from(payload, "utf8").toString("base64")}`, "utf8")
+    );
+    const store = createSettingsStore({ dir, safeStorage: makeFakeSafeStorage(true), env: {} });
+    const hubs = store.listHubs();
+    assert.equal(hubs.length, 1);
+    assert.equal(hubs[0].host, "10.0.0.20");
+    assert.equal(hubs[0].port, 8080);
+    assert.match(hubs[0].name, /^[a-z]+_[a-z]+$/);
+    assert.equal(store.getActiveHubId(), hubs[0].id);
+    assert.deepEqual(store.getHub(), { host: "10.0.0.20", port: 8080 });
+    assert.equal(store.getHubAuthHeader(hubs[0]), header);
+    const onDisk = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8"));
+    assert.ok(Array.isArray(onDisk.hubs) && onDisk.hubs.length === 1);
+    assert.equal(onDisk.hubs[0].name, hubs[0].name);
+    assert.equal(onDisk.active, hubs[0].id);
+    const again = createSettingsStore({ dir, safeStorage: makeFakeSafeStorage(true), env: {} });
+    assert.equal(again.listHubs()[0].name, hubs[0].name);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("remembered hubs: untagged legacy credential belongs to the migrated hub only", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-migrate-auth-test-"));
+  try {
+    fs.writeFileSync(
+      path.join(dir, "settings.json"),
+      JSON.stringify({ host: "10.0.0.20", port: 8080, clientId: "" })
+    );
+    const header = basicAuthHeader("admin", "secret-password");
+    const payload = JSON.stringify({ username: "admin", header });
+    fs.writeFileSync(
+      path.join(dir, "hub-auth.bin"),
+      Buffer.from(`ENC:${Buffer.from(payload, "utf8").toString("base64")}`, "utf8")
+    );
+    const store = createSettingsStore({ dir, safeStorage: makeFakeSafeStorage(true), env: {} });
+    const hubs = store.listHubs();
+    assert.equal(hubs.length, 1);
+    assert.equal(store.getHubAuthHeader(hubs[0]), header);
+    assert.equal(store.getHubAuthHeader({ host: "10.0.0.21", port: 8080 }), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("remembered hubs: add, switch active, per-hub sign-in, and remove", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-hubs-test-"));
+  try {
+    const store = createSettingsStore({ dir, safeStorage: makeFakeSafeStorage(true), env: {} });
+    const a = store.setHub({ host: "10.0.0.20", port: 8080, hubId: "HUB-A" });
+    assert.equal(a.added, true);
+    assert.equal(a.suggestedName, null);
+    const b = store.setHub({ host: "10.0.0.30", port: 8080, hubId: "HUB-B" });
+    assert.equal(b.added, true);
+    assert.equal(b.suggestedName, b.hub.name);
+    assert.notEqual(a.hub.name, b.hub.name);
+    assert.match(b.hub.name, /^[a-z]+_[a-z]+$/);
+    assert.equal(store.getActiveHubId(), b.hub.id);
+    assert.deepEqual(store.getHub(), { host: "10.0.0.30", port: 8080 });
+    const a2 = store.setHub({ host: "10.0.0.20", port: 8080, hubId: "HUB-A" });
+    assert.equal(a2.added, false);
+    assert.equal(a2.hub.id, a.hub.id);
+    assert.equal(store.listHubs().length, 2);
+    store.setActiveHub(a.hub.id);
+    assert.deepEqual(store.getHub(), { host: "10.0.0.20", port: 8080 });
+    assert.throws(() => store.setActiveHub("missing"), /no longer remembered/);
+    store.setHubAuth({ username: "a", password: "pa", id: a.hub.id });
+    store.setHubAuth({ username: "b", password: "pb", id: b.hub.id });
+    assert.equal(store.getHubAuthHeader(a.hub), basicAuthHeader("a", "pa"));
+    assert.equal(store.getHubAuthHeader(b.hub), basicAuthHeader("b", "pb"));
+    assert.equal(store.getHubAuthHeader({ host: "10.0.0.99", port: 8080 }), null);
+    store.clearHubAuth({ id: a.hub.id });
+    assert.equal(store.getHubAuthHeader(a.hub), null);
+    assert.equal(store.getHubAuthHeader(b.hub), basicAuthHeader("b", "pb"));
+    store.setHubAuth({ username: "a", password: "pa", id: a.hub.id });
+    const removed = store.removeHub(b.hub.id);
+    assert.equal(removed.removed, true);
+    assert.equal(store.listHubs().length, 1);
+    assert.equal(store.getHubAuthHeader(b.hub), null);
+    assert.equal(store.getHubAuthHeader(a.hub), basicAuthHeader("a", "pa"));
+    const removedActive = store.removeHub(a.hub.id);
+    assert.equal(removedActive.removed, true);
+    assert.equal(removedActive.active, null);
+    assert.equal(store.getHub(), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("remembered hubs: a hub that moves address is recognised by hubId and keeps its sign-in", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-dhcp-test-"));
+  try {
+    const store = createSettingsStore({ dir, safeStorage: makeFakeSafeStorage(true), env: {} });
+    const first = store.setHub({ host: "10.0.0.20", port: 8080, hubId: "HUB-A" });
+    store.setHubAuth({ username: "a", password: "pa", id: first.hub.id });
+    const moved = store.setHub({ host: "10.0.0.77", port: 8080, hubId: "HUB-A" });
+    assert.equal(moved.added, false);
+    assert.equal(moved.hub.id, first.hub.id);
+    assert.equal(moved.hub.host, "10.0.0.77");
+    assert.equal(store.listHubs().length, 1);
+    assert.equal(
+      store.getHubAuthHeader({ host: "10.0.0.77", port: 8080, hubId: "HUB-A" }),
+      basicAuthHeader("a", "pa")
+    );
+    assert.equal(store.getHubAuthHeader({ host: "10.0.0.20", port: 8080 }), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("remembered hubs: rename sticks, stays unique, and rejects bad names", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-rename-test-"));
+  try {
+    const store = createSettingsStore({ dir, safeStorage: makeFakeSafeStorage(true), env: {} });
+    const a = store.setHub({ host: "10.0.0.20", port: 8080 });
+    const b = store.setHub({ host: "10.0.0.30", port: 8080 });
+    const renamed = store.renameHub(a.hub.id, "Living Room");
+    assert.equal(renamed.name, "Living Room");
+    assert.throws(() => store.renameHub(b.hub.id, "living room"), /already used/);
+    assert.throws(() => store.renameHub(b.hub.id, "   "), /Enter a name/);
+    assert.throws(() => store.renameHub("missing", "x"), /no longer remembered/);
+    store.renameHub(a.hub.id, "LIVING ROOM");
+    assert.equal(
+      store.listHubs().find((h) => h.id === a.hub.id).name,
+      "LIVING ROOM"
+    );
+    assert.throws(
+      () => store.setHub({ host: "10.0.0.40", port: 8080, name: "living room" }),
+      /already used/
+    );
+    const suggested = store.suggestHubName();
+    assert.match(suggested, /^[a-z]+_[a-z]+$/);
+    const again = createSettingsStore({ dir, safeStorage: makeFakeSafeStorage(true), env: {} });
+    assert.equal(
+      again.listHubs().find((h) => h.id === a.hub.id).name,
+      "LIVING ROOM"
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

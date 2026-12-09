@@ -22,7 +22,7 @@ import {
 import { LIMITS, isSafeLabel } from "./public/js/views/ir-model.js";
 import { MAX_ACTIVITIES, isRestrictableId, normalizeWindows, restrictedAt } from "./public/js/views/restrictions-model.js";
 import { validateStatic } from "./public/js/views/ethernet-model.js";
-import { IMPORT_LABELS, validateImportPayload } from "./public/js/views/backup-model.js";
+import { IMPORT_LABELS, MAX_IMPORT_BODY, describeRestore, rawImportTarget, validateImportPayload } from "./public/js/views/backup-model.js";
 import { isPairingHost, pairingKindOf } from "./public/js/views/pairing-model.js";
 import { MAX_SLOTS, parseProfile, slotCommand, slotOf } from "./public/js/views/androidtv-inputs-model.js";
 import {
@@ -199,6 +199,82 @@ function findDeviceEntry(deviceId) {
   const id = String(deviceId);
   return devicesWithFeatures().find((entry) =>
     String(entry && entry.Device && entry.Device["Id-"]) === id);
+}
+
+/* #307: what the hub believes each device is on. The sim keeps it in memory
+   and starts every device on the first input in its list, like the engine
+   does at boot; POST /api/device-state corrects it and sends nothing. */
+const simTrackedInputs = new Map();
+
+function trackedInputNames(entry) {
+  const feature = (entry?.DeviceFeatures ?? []).find((f) => String(f?.__type ?? "").includes("InputFeature"));
+  const inputs = Array.isArray(feature?.Inputs) ? feature.Inputs : [];
+  return inputs
+    .filter((input) => input?.InputName)
+    .slice()
+    .sort((a, b) => (Number(a.InputOrder) || 0) - (Number(b.InputOrder) || 0))
+    .map((input) => String(input.InputName));
+}
+
+/* A device that reports its own state is not tracked, like the hub's. */
+function simTracksInput(entry) {
+  const device = entry?.Device ?? {};
+  const autoId = String(device.AutoDetectedDevice?.Id ?? "");
+  const transport = Number(device.Transport ?? 1);
+  const network = (transport & 64) === 64 ||
+    (entry?.Commands ?? []).some((c) => (Number(c?.TransportType ?? 1) & 64) === 64);
+  if (network) return false;
+  if (autoId.startsWith("melodious-")) return false;
+  if (String(device.Manufacturer ?? "").toLowerCase().includes("home assistant")) return false;
+  return trackedInputNames(entry).length > 0;
+}
+
+function simTrackedInputMap() {
+  const out = {};
+  for (const entry of devicesWithFeatures()) {
+    if (!simTracksInput(entry)) continue;
+    const id = String(entry.Device["Id-"]);
+    out[id] = simTrackedInputs.has(id) ? simTrackedInputs.get(id) : null;
+  }
+  return out;
+}
+
+function handleDeviceStateGet(res) {
+  sendJson(res, 200, { ok: true, localOnly: true, trackedInputs: simTrackedInputMap() });
+}
+
+function handleDeviceStateSet(res, params) {
+  const deviceId = String(params.deviceId ?? "");
+  const stateName = String(params.state ?? "");
+  const value = String(params.value ?? "");
+  if (!/^\d{1,18}$/.test(deviceId) || stateName !== "Input" || !value || value.length > 64 ||
+      /["\\]/.test(value) || /[\u0000-\u001f\u007f]/.test(value)) {
+    sendError(res, 400, 'body must contain a numeric deviceId, the state "Input" and the name of an input');
+    return;
+  }
+  const entry = findDeviceEntry(deviceId);
+  if (!entry) {
+    sendError(res, 422, `the hub has no device ${deviceId}`, { localOnly: true });
+    return;
+  }
+  if (!simTracksInput(entry)) {
+    sendError(res, 422, `device ${deviceId} reports its own state`, { localOnly: true });
+    return;
+  }
+  if (!trackedInputNames(entry).includes(value)) {
+    sendError(res, 422, `device ${deviceId} has no input called ${value}`, { localOnly: true });
+    return;
+  }
+  simTrackedInputs.set(deviceId, value);
+  logEvent({ kind: "device-state", deviceId, value, sent: false });
+  sendJson(res, 200, {
+    ok: true,
+    localOnly: true,
+    deviceId,
+    state: "Input",
+    value,
+    sent: false
+  });
 }
 
 function summarizeCommand(command) {
@@ -1003,6 +1079,297 @@ function handleRemoteBackgroundImage(res, params) {
     return;
   }
   res.writeHead(200, { "Content-Type": "image/png", "Content-Length": bytes.length, "Cache-Control": "no-store" });
+  res.end(bytes);
+}
+
+/* Remote images (GET/POST /api/remote-images, GET
+   /api/remote-images/image, POST /api/activity-icon). Like codexactivity:
+   the list comes from the activities' ImageKey (plus _small) and the
+   favorites' logos (ci_<uuid>), only listed names are stored (any PNG up to
+   512x512), and a new icon is a 70x70 PNG with a 38x38 thumbnail under a
+   fresh name. The sim's favorites are made up. */
+const SIM_FAVORITES_DEVICE = "74521691"; // the fixture's LG TV, the channel device of two activities
+const simFavorites = new Map(); // deviceId -> { etag, positions: [{number, name, image?, station}] }
+const simImages = new Map(); // name -> PNG bytes
+let simIconNext = 1;
+let simFavoriteNext = 1;
+
+function resetSimFavorites() {
+  simFavorites.clear();
+  simFavoriteNext = 1;
+  simFavorites.set(SIM_FAVORITES_DEVICE, {
+    etag: "\"sim-favorites-0\"",
+    positions: [
+      { number: "2", image: "00000000-0000-4000-8000-00000000c001.png", name: "Kids Channel",
+        station: "00000000-0000-4000-8000-0000000051a1" },
+      { number: "5", image: "00000000-0000-4000-8000-00000000c002.png", name: "News 24",
+        station: "00000000-0000-4000-8000-0000000051a2" },
+    ],
+  });
+}
+resetSimFavorites();
+
+function simNeededImages() {
+  const out = [];
+  const seen = new Set();
+  const add = (p) => {
+    if (seen.has(p.name)) return;
+    seen.add(p.name);
+    out.push({ ...p, stored: simImages.has(p.name) });
+  };
+  for (const a of activities()) {
+    const m = typeof a?.ImageKey === "string" ? /^Activity\/([A-Za-z0-9_-]+)\.png$/.exec(a.ImageKey) : null;
+    if (!m || m[1].endsWith("_small")) continue;
+    const base = typeof a.BaseImageUri === "string" ? a.BaseImageUri : "";
+    for (const name of [m[1], `${m[1]}_small`]) {
+      add({ kind: "activity", name, activityId: String(a["Id-"]), activityName: a.Name,
+        uri: base ? `${base}Activity/${name}.png` : undefined });
+    }
+  }
+  for (const [deviceId, favorites] of simFavorites) {
+    for (const pos of favorites.positions) {
+      const uuid = /^([A-Za-z0-9-]+)\.png$/.exec(pos.image ?? "")?.[1];
+      if (uuid) {
+        add({ kind: "logo", name: `ci_${uuid}`, deviceId, channel: pos.name,
+          number: pos.number, uri: `content-image://1.0/image/${uuid}.png` });
+      }
+    }
+  }
+  return out;
+}
+
+/* Favorite channels (GET/POST /api/favorites), like codexactivity's
+   Favorites and CommitFavorites: a device's list is replaced as a whole, an
+   uploaded logo gets a fresh name, a kept entry is named by its station. */
+const simFavoriteUuid = () => `00000000-0000-4000-8000-${String(0xf00000 + simFavoriteNext++).padStart(12, "0")}`;
+
+function simFavoritesReply(deviceId) {
+  const reply = { ok: true, localOnly: true, deviceId, max: 64, count: 0 };
+  const favorites = simFavorites.get(deviceId);
+  if (!favorites) {
+    const device = findDeviceEntry(deviceId)?.Device;
+    reply.exists = false;
+    reply.canCreate = Boolean(device && typeof device.DeviceProfileUri === "string" && device.DeviceProfileUri);
+    if (!reply.canCreate) {
+      reply.reason = device
+        ? "this device was made on the hub and has no channel list to add favorites to"
+        : "that device isn't on this hub";
+    }
+    return reply;
+  }
+  reply.exists = true;
+  reply.canCreate = true;
+  reply.etag = favorites.etag;
+  reply.serviceId = "{00000000-0000-4000-8000-00000000511e}";
+  reply.count = favorites.positions.length;
+  // As the hub: an empty list is left out.
+  if (favorites.positions.length) {
+    reply.positions = favorites.positions.map((pos) => {
+      const uuid = /^([A-Za-z0-9-]+)\.png$/.exec(pos.image ?? "")?.[1];
+      return {
+        number: pos.number, name: pos.name, station: pos.station,
+        ...(uuid ? { image: pos.image, logo: `ci_${uuid}`, stored: simImages.has(`ci_${uuid}`) } : {}),
+      };
+    });
+  }
+  return reply;
+}
+
+function handleFavoritesGet(res, params) {
+  const deviceId = String(params?.deviceId ?? "");
+  if (!/^[0-9]{1,12}$/.test(deviceId)) {
+    sendJson(res, 400, { ok: false, error: "deviceId must be a device's number." });
+    return;
+  }
+  sendJson(res, 200, simFavoritesReply(deviceId));
+}
+
+function handleFavoritesSet(res, params) {
+  const refuse = (status, error) => sendJson(res, status,
+    status === 400 ? { ok: false, error } : { ok: false, localOnly: true, error, reply: { ok: false, localOnly: true, error } });
+  const deviceId = typeof params.deviceId === "string" ? params.deviceId : "";
+  if (!/^[0-9]{1,12}$/.test(deviceId)) return refuse(400, "deviceId must be a device's number, as a string.");
+  if (!Array.isArray(params.positions)) return refuse(400, "Send {\"deviceId\":...,\"positions\":[...]} as JSON.");
+  const logos = [];
+  if (Array.isArray(params.logos)) {
+    if (params.logos.length > 64) return refuse(400, "At most 64 new logos in one request.");
+    for (const [i, text] of params.logos.entries()) {
+      if (typeof text !== "string") return refuse(400, `Logo ${i + 1} isn't an image.`);
+      const png = simImagePng(text, 0, 0, "logo");
+      if (png.error) return refuse(400, png.error);
+      logos.push(png.bytes);
+    }
+  }
+  if (params.positions.length > 64) return refuse(422, "a device can have at most 64 favorites");
+  const old = simFavorites.get(deviceId);
+  if (old) {
+    if (params.etag != null && params.etag !== old.etag) {
+      return refuse(422, "the favorites changed on the hub; reload and try again");
+    }
+  } else {
+    const blocked = simFavoritesReply(deviceId).reason;
+    if (blocked) return refuse(422, blocked);
+  }
+  const oldPositions = old?.positions ?? [];
+  const usedStations = new Set();
+  const next = [];
+  const newImages = [];
+  for (const [i, item] of params.positions.entries()) {
+    const label = `favorite ${i + 1}`;
+    if (!item || typeof item !== "object") return refuse(422, `${label} isn't an entry`);
+    const number = typeof item.number === "number" ? String(item.number) : item.number;
+    if (typeof number !== "string" || !/^[0-9.-]{1,8}$/.test(number)) {
+      return refuse(422, `${label}: the channel number may only have digits, '.' and '-' (at most 8 characters)`);
+    }
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    // eslint-disable-next-line no-control-regex
+    if (!name || Buffer.byteLength(name) > 64 || /[\x00-\x1f\x7f]/.test(name)) {
+      return refuse(422, `${label}: the name must be 1 to 64 bytes of plain text`);
+    }
+    let entry = {};
+    if (item.station != null) {
+      const kept = oldPositions.find((pos) => pos.station === item.station);
+      if (!kept || usedStations.has(item.station)) return refuse(422, `${label}: that isn't one of this device's favorites`);
+      usedStations.add(item.station);
+      entry = { ...kept };
+    }
+    entry.number = number;
+    entry.name = name;
+    delete entry.image;
+    if (item.logo != null) {
+      const bytes = typeof item.logo === "number" ? logos[item.logo] : undefined;
+      if (!bytes) return refuse(422, `${label}: the logo wasn't received`);
+      newImages.push({ entry, bytes });
+    } else if (item.image != null) {
+      if (!oldPositions.some((pos) => pos.image === item.image)) {
+        return refuse(422, `${label}: that logo isn't one of this device's logos`);
+      }
+      entry.image = item.image;
+    }
+    next.push(entry);
+  }
+  for (const { entry, bytes } of newImages) {
+    const uuid = simFavoriteUuid();
+    simImages.set(`ci_${uuid}`, bytes);
+    entry.image = `${uuid}.png`;
+  }
+  for (const entry of next) {
+    if (!entry.station) entry.station = simFavoriteUuid();
+  }
+  simFavorites.set(deviceId, { etag: `"sim-favorites-${simFavoriteNext++}"`, positions: next });
+  // Logos this device used and no favorite uses now.
+  const used = new Set([...simFavorites.values()].flatMap((f) => f.positions.map((pos) => pos.image)));
+  for (const pos of oldPositions) {
+    if (pos.image && !used.has(pos.image)) simImages.delete(`ci_${pos.image.replace(/\.png$/, "")}`);
+  }
+  state.revision = newRevision();
+  logEvent({ kind: "favorites", message: `${next.length} favorite(s) saved for device ${deviceId}` });
+  sendJson(res, 200, simFavoritesReply(deviceId));
+}
+
+/* width 0: any size up to 512x512, as codex_webui's stage_png_text(). */
+function simImagePng(text, width, height, what) {
+  if (width) return simBgPng(text, width, height, what);
+  const b64 = String(text ?? "").replace(/^data:[^,]*,/, "");
+  const bytes = Buffer.from(b64, "base64");
+  if (bytes.length >= 24 && bytes.toString("latin1", 12, 16) === "IHDR") {
+    const w = bytes.readUInt32BE(16), h = bytes.readUInt32BE(20);
+    if (w < 1 || h < 1 || w > 512 || h > 512) {
+      return { error: `The ${what} must be at most 512x512 pixels, not ${w}x${h}.` };
+    }
+    return simBgPng(text, w, h, what);
+  }
+  return simBgPng(text, 1, 1, what); // reports missing / not base64 / not a PNG
+}
+
+function handleRemoteImagesGet(res, params) {
+  const images = simNeededImages();
+  // Missing first, as codexactivity lists them; ?offset=N skips N of those.
+  const parsed = Math.floor(Number(params?.offset));
+  const offset = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  const missing = images.filter((p) => !p.stored);
+  const listed = [...missing.slice(offset), ...images.filter((p) => p.stored)].slice(0, 100);
+  sendJson(res, 200, { ok: true, localOnly: true, images: listed, total: images.length,
+    missing: missing.length, offset, truncated: listed.length < images.length,
+    contentImageHost: "https://logos.example.invalid" });
+}
+
+function handleRemoteImagesSet(res, params) {
+  const list = Array.isArray(params.images) ? params.images : null;
+  if (!list) {
+    sendJson(res, 400, { ok: false, error: "Send {\"images\":[{\"name\":...,\"image\":...}]} as JSON." });
+    return;
+  }
+  if (list.length === 0) {
+    sendJson(res, 400, { ok: false, error: "No images were sent." });
+    return;
+  }
+  if (list.length > 64) {
+    sendJson(res, 400, { ok: false, error: "At most 64 images in one request." });
+    return;
+  }
+  const staged = [];
+  for (const [i, p] of list.entries()) {
+    const name = typeof p?.name === "string" ? p.name : "";
+    if (!/^[A-Za-z0-9_-]{1,96}$/.test(name)) {
+      sendJson(res, 400, { ok: false, error: `Image ${i + 1}: a name is letters, digits, _ and -.` });
+      return;
+    }
+    const png = simImagePng(p.image, 0, 0, name);
+    if (png.error) {
+      sendJson(res, 400, { ok: false, error: png.error });
+      return;
+    }
+    staged.push({ name, bytes: png.bytes });
+  }
+  const needed = new Set(simNeededImages().map((p) => p.name));
+  const saved = [];
+  const failed = [];
+  for (const { name, bytes } of staged) {
+    if (needed.has(name)) {
+      simImages.set(name, bytes);
+      saved.push(name);
+    } else {
+      failed.push({ name, error: "not an image this hub's activities or favorites use" });
+    }
+  }
+  if (!saved.length) {
+    sendJson(res, 422, { ok: false, localOnly: true, error: failed[0].error,
+      reply: { ok: false, localOnly: true, saved, failed } });
+    return;
+  }
+  logEvent({ kind: "remote-images", message: `${saved.length} image(s) saved` });
+  sendJson(res, 200, { ok: true, localOnly: true, saved, failed });
+}
+
+function handleActivityIconSet(res, params) {
+  const image = simImagePng(params.image, 70, 70, "icon");
+  const small = image.error ? null : simImagePng(params.thumbnail, 38, 38, "icon thumbnail");
+  const error = image.error || small.error;
+  if (error) {
+    sendJson(res, 400, { ok: false, error });
+    return;
+  }
+  const name = `00000000-0000-4000-8000-${String(simIconNext++).padStart(12, "0")}`;
+  simImages.set(name, image.bytes);
+  simImages.set(`${name}_small`, small.bytes);
+  sendJson(res, 200, { ok: true, localOnly: true, name, imageKey: `Activity/${name}.png` });
+}
+
+function handleRemoteImageFile(res, params) {
+  const name = String(params.name ?? "");
+  if (!/^[A-Za-z0-9_-]{1,96}$/.test(name)) {
+    res.writeHead(400, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
+    res.end("Give an image name: letters, digits, _ and -.\n");
+    return;
+  }
+  const bytes = simImages.get(name);
+  if (!bytes) {
+    res.writeHead(404, { "Content-Type": "text/plain", "Cache-Control": "no-store" });
+    res.end("That image isn't saved on this hub.\n");
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "image/png", "Content-Length": bytes.length, "Cache-Control": "private, max-age=86400" });
   res.end(bytes);
 }
 
@@ -1988,6 +2355,69 @@ function handleWebOsCmd(res, params) {
   sendJson(res, 200, { ok: true });
 }
 
+/* Home-control devices added in the Logitech app (#352). The sim keeps a small
+   set with the same answer shape as the hub's, so the Devices page's group and
+   its confirm sheet can be exercised without a hub. */
+const simHomeControl = [
+  {
+    id: "hue-00:17:88:01:0d:67:e5:c8-0b",
+    name: "Living Room Lamp",
+    type: "lamp",
+    manufacturer: "Philips",
+    model: "LCA007",
+    gatewayId: "2f402f80-da50-11e1-9b23-0017884d56a3",
+    gatewayName: "Philips hue (192.168.0.247:80)",
+    gatewayLastDevice: false,
+    alsoClears: [
+      "Ha2 on the Elite",
+      "the Watch TV start step that turns on Living Room Lamp",
+      "the LIGHTS group",
+    ],
+  },
+  {
+    id: "hueScene-dbXMkIRGTkJMEMJ",
+    name: "Living room: Concentrate",
+    type: "extScene",
+    manufacturer: "Philips",
+    model: "hue",
+    gatewayId: "2f402f80-da50-11e1-9b23-0017884d56a3",
+    gatewayName: "Philips hue (192.168.0.247:80)",
+    gatewayLastDevice: false,
+    alsoClears: ["the SCENES group"],
+  },
+];
+
+function simHomeControlPublic(device) {
+  return { ...device, alsoClears: [...device.alsoClears] };
+}
+
+function handleHomeControlRemove(res, params) {
+  const id = String(params.deviceId ?? "");
+  const index = simHomeControl.findIndex((d) => d.id === id);
+  if (!id || index < 0) {
+    // An unknown id is a quiet no-op, like the hub's.
+    sendJson(res, 200, { ok: true, localOnly: true, noOp: true, removed: {}, references: [] });
+    return;
+  }
+  const device = simHomeControl[index];
+  if (params.dryRun === true) {
+    sendJson(res, 200, {
+      ok: true, localOnly: true, dryRun: true,
+      deviceId: id, name: device.name, alsoClears: device.alsoClears,
+      gatewayLastDevice: device.gatewayLastDevice,
+    });
+    return;
+  }
+  simHomeControl.splice(index, 1);
+  sendJson(res, 200, {
+    ok: true, localOnly: true, reloaded: true,
+    deviceId: id, name: device.name,
+    removed: { groups: [], maps: [], buttons: [], programs: [] },
+    references: [], alsoClears: device.alsoClears,
+    gatewayRemoved: device.gatewayLastDevice ? device.gatewayId : null,
+  });
+}
+
 function handleWebOsDevices(res, params) {
   const list = Array.isArray(params.devices) ? params.devices : null;
   if (!list) {
@@ -2174,6 +2604,16 @@ function hasCommand(entry, name) {
   return deviceCommands(entry).some((c) => String(c?.Name ?? "") === name);
 }
 
+// isHaDevice() in the web app (remote-model.js): the melodious-ha- tag, or a
+// Home Assistant manufacturer on a device the other melodious writers don't own.
+function isHaDeviceEntry(entry) {
+  const autoId = String(entry?.Device?.AutoDetectedDevice?.Id ?? "");
+  if (autoId.startsWith("melodious-androidtv-") || autoId.startsWith("melodious-switch2-") ||
+      autoId.startsWith("melodious-webos-") || autoId.startsWith("melodious-bt-")) return false;
+  if (autoId.startsWith("melodious-ha-")) return true;
+  return String(entry?.Device?.Manufacturer ?? "").toLowerCase().includes("home assistant");
+}
+
 // New ids continue after the largest one in use, from the hub's floor.
 function nextId(values, floor) {
   const max = values.reduce((m, v) => Math.max(m, Number(v) || 0), 0);
@@ -2204,8 +2644,21 @@ function irSignal(params, defaultMode) {
   const keycode = String(params.keycode ?? "").trim();
   const nec = String(params.nec ?? "").trim();
   const raw = String(params.raw ?? "").trim();
-  if (mode === "auto") mode = keycode ? "keycode" : nec ? "nec" : "raw";
-  if (mode === "raw") return raw ? { mode, protocolId, code: "", raw } : { error: "Raw command data is required." };
+  if (mode === "auto") {
+    if (keycode) mode = "keycode";
+    else if (nec) mode = "nec";
+    else if (raw) mode = "raw";
+    else return { error: "No IR signal was captured; hold the remote closer and try again." };
+  }
+  if (mode === "raw") {
+    if (!raw) return { error: "Raw command data is required." };
+    // The hub refuses anything that is not Harmony timing text: a
+    // timing-less ir.cap status envelope can never fire.
+    if (!/^F[0-9A-F]+(?:[PS][0-9A-F]+)+$/.test(raw)) {
+      return { error: "That is not IR timing data, so it was not stored." };
+    }
+    return { mode, protocolId, code: "", raw };
+  }
   if (mode === "nec") {
     const code = necKeycode(nec, protocolId);
     return code ? { mode: "keycode", protocolId, code, raw: "" } : { error: "NEC value must be 1-8 hex digits." };
@@ -2365,6 +2818,10 @@ function handleIrForm(res, pathname, body) {
       const oldName = String(params.oldName ?? "");
       const name = String(params.name ?? "");
       const entry = findDeviceEntry(deviceId);
+      if (entry && isHaDeviceEntry(entry)) {
+        sendMsgPage(res, 400, "Commands for this device come from Home Assistant. Rename them there.");
+        return;
+      }
       const list = entry ? deviceCommands(entry) : [];
       const index = list.findIndex((c) => String(c?.Name ?? "") === oldName);
       const signal = irSignal(params, "keycode");
@@ -2868,7 +3325,11 @@ function handleExport(res, pathname) {
   }
   if (pathname === "/export/bundle") {
     sendJson(res, 200, {
-      format: "harmony-owner-bundle-v2",
+      format: "harmony-owner-bundle-v3",
+      formatVersion: 3,
+      source: { hubId: SIM_HUB_ID },
+      // The sim's sign-in is off, so like the hub it omits the account files.
+      accountFiles: "omitted-signin-off",
       simulated: true,
       "ActivityList.json": state.activityList,
       "MapList.json": state.mapList,
@@ -2894,7 +3355,9 @@ function handleExport(res, pathname) {
    only application/json, and a browser's Origin, when sent, must be this
    host. */
 const SAME_ORIGIN_JSON_ROUTES = new Set([
+  "POST /api/import",
   "POST /api/multi-remote", "POST /api/remote-unpair", "POST /api/remote-background", "POST /api/usb-eth",
+  "POST /api/remote-images", "POST /api/activity-icon", "POST /api/favorites",
   "POST /api/activity-restrictions",
   // Pairing and the network TV and Switch 2 device sets.
   "POST /api/androidtv/pair-start", "POST /api/androidtv/pair-finish", "POST /api/androidtv/pair-cancel",
@@ -2905,6 +3368,8 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/androidtv/inputs", "POST /api/androidtv/try",
   "POST /api/webos/devices", "POST /api/webos/save", "POST /api/webos/pair-start", "POST /api/webos/pair-cancel",
   "POST /api/webos/refresh", "POST /api/webos/forget",
+  // Home-control devices added in the Logitech app.
+  "POST /api/home-control/remove",
 ]);
 const SAME_ORIGIN_JSON_ERROR =
   "This change takes a JSON request (Content-Type: application/json) from the hub's own web app.";
@@ -2950,6 +3415,61 @@ function handleImportForm(res, params) {
   res.end(`<!doctype html><html><body><div class='msg'>${escaped}</div></body></html>`);
 }
 
+/* The simulated hub's id, as GET /api/version reports it and a bundle's
+   source.hubId is compared with. */
+const SIM_HUB_ID = "20263244";
+
+/* POST /api/import: the backup as the raw JSON body. Like the hub, it checks
+   the shape and readiness, then answers what it restored and skipped; like
+   handleImportForm, it writes nothing. */
+function handleImportRaw(res, params) {
+  const target = String(params.target || "bundle");
+  const raw = String(params.__raw ?? "").trim();
+  if (!rawImportTarget(target)) {
+    sendJson(res, 400, { ok: false, error: "Unknown or unsupported import target. Wi-Fi and the cloud blocker go through /import." });
+    return;
+  }
+  if (!raw) {
+    sendJson(res, 400, { ok: false, error: "The request has no backup in its body." });
+    return;
+  }
+  if (Buffer.byteLength(raw) > MAX_IMPORT_BODY) {
+    sendJson(res, 413, { ok: false, error: "request body is too large for this hub" });
+    return;
+  }
+  const shape = validateImportPayload(target, raw);
+  if (!shape.ok) {
+    sendJson(res, 400, { ok: false, error: shape.message });
+    return;
+  }
+  const notReady = SIM_READY_TARGETS.has(target) && !simConfigReady.ready;
+  if (notReady && params.force !== "1") {
+    sendJson(res, 503, { ok: false, error: simConfigReady.message });
+    return;
+  }
+  let restored = [IMPORT_LABELS[target]];
+  let skipped = [];
+  let source = "unknown";
+  if (target === "bundle") {
+    const plan = describeRestore(raw, SIM_HUB_ID, { accounts: params.accounts === "1", devicesOnly: params.only === "devices" });
+    if (plan) {
+      source = plan.relation;
+      restored = plan.restore;
+      skipped = plan.skip;
+    }
+  }
+  sendJson(res, 200, {
+    ok: true,
+    message: `Imported ${IMPORT_LABELS[target]} (simulated: nothing was written).`,
+    target,
+    source,
+    forced: notReady,
+    rebootRecommended: false,
+    restored,
+    skipped,
+  });
+}
+
 async function handleApi(req, res, pathname, url) {
   if (req.method === "POST" && pathname === "/api/ha-state") {
     await handleHaStatePost(req, res);
@@ -2968,6 +3488,9 @@ async function handleApi(req, res, pathname, url) {
     return;
   }
   switch (route) {
+    case "POST /api/import":
+      handleImportRaw(res, params);
+      return;
     case "GET /api/activity-config":
       handleActivityConfig(res);
       return;
@@ -2985,6 +3508,12 @@ async function handleApi(req, res, pathname, url) {
       return;
     case "POST /api/device-settings":
       handleDeviceSettings(res, params);
+      return;
+    case "GET /api/device-state":
+      handleDeviceStateGet(res);
+      return;
+    case "POST /api/device-state":
+      handleDeviceStateSet(res, params);
       return;
     case "GET /api/ha-state":
       handleHaStateGet(res, params);
@@ -3015,6 +3544,9 @@ async function handleApi(req, res, pathname, url) {
         loadFixture();
         resetSimRemotes();
         resetSimBackground();
+        simImages.clear();
+        simIconNext = 1;
+        resetSimFavorites();
         state.events.length = 0;
         simConfigReady = { ...SIM_CONFIG_READY };
         captureArmed = false;
@@ -3022,6 +3554,7 @@ async function handleApi(req, res, pathname, url) {
         simSendFailures.clear();
         simPairingMarkers.clear();
         simCookies.clear();
+        simTrackedInputs.clear();
         sendJson(res, 200, { ok: true, revision: state.revision, currentActivityId: state.currentActivityId });
       } catch (error) {
         sendError(res, 500, `fixture reload failed: ${error.message}`);
@@ -3164,6 +3697,12 @@ async function handleApi(req, res, pathname, url) {
     case "POST /api/webos/devices":
       handleWebOsDevices(res, params);
       return;
+    case "GET /api/home-control/devices":
+      sendJson(res, 200, { ok: true, localOnly: true, devices: simHomeControl.map(simHomeControlPublic) });
+      return;
+    case "POST /api/home-control/remove":
+      handleHomeControlRemove(res, params);
+      return;
     case "GET /api/webos/status":
       sendJson(res, 200, { ok: true, version: "1.0.0", tvs: [...simWebOs.tvs.values()].map(simWebOsPublicTv) });
       return;
@@ -3203,6 +3742,24 @@ async function handleApi(req, res, pathname, url) {
       return;
     case "POST /api/remote-background":
       handleRemoteBackgroundSet(res, params);
+      return;
+    case "GET /api/remote-images":
+      handleRemoteImagesGet(res, params);
+      return;
+    case "GET /api/remote-images/image":
+      handleRemoteImageFile(res, params);
+      return;
+    case "POST /api/remote-images":
+      handleRemoteImagesSet(res, params);
+      return;
+    case "POST /api/activity-icon":
+      handleActivityIconSet(res, params);
+      return;
+    case "GET /api/favorites":
+      handleFavoritesGet(res, params);
+      return;
+    case "POST /api/favorites":
+      handleFavoritesSet(res, params);
       return;
     case "POST /api/remote-unpair": {
       // Like codex_webui's json_top_int(): the top-level token must be a plain
@@ -3411,9 +3968,11 @@ async function handleApi(req, res, pathname, url) {
         update: { protocol: 0 },
         features: [
           "activity-save", "activity-sync", "catalog-import", "device-commands",
-          "androidtv-devices", "androidtv-inputs", "device-screen", "device-settings", "ha-devices", "ha-devices-v2",
-          "ha-state", "irdb-import", "remote-background", "remote-pair", "switch2-wake"
+          "androidtv-devices", "androidtv-inputs", "device-screen", "device-settings", "favorites", "ha-devices", "ha-devices-v2",
+          "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-pair", "remote-images", "switch2-wake"
         ],
+        hubId: SIM_HUB_ID,
+        webuiAuthEnabled: false,
         catalogProtocols: { bundled: true, builtin: BUILTIN_SIM_PROTOCOLS.map((p) => p.Name) }
       });
       return;

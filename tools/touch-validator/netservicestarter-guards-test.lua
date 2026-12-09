@@ -272,7 +272,83 @@ check("stored user content: the hub's own file, untouched",
   r.data.resource.id == "stored-user", encode(r))
 stored.ContentUser = nil
 
+-- Service content (CS_<id>), as the Elite asks for it mid-sync (#300): the
+-- remote asks whenever the digest's contentVersion rises, and a 404 aborts
+-- the whole sync (553), so it restarts and loops 25% to 58%. The id is a
+-- plain hex string or a UUID with dashes (HGBaum, #300).
+local serviceUri = "content://1.0/service/507807e8ae6eba98150213d9"
+r = getResource("proxy.resource?get", nil, { uri = serviceUri })
+d = r.data or {}
+res = type(d.resource) == "table" and d.resource or {}
+check("missing service content: answered 200, not 404",
+  r.code == "200" and d.code == "200" and d.uri == serviceUri, encode(r))
+check("missing service content: an empty record for that service",
+  res.id == "507807e8ae6eba98150213d9" and
+  type(res.channels) == "table" and next(res.channels) == nil, encode(res))
+again = getResource("proxy.resource?get", nil, { uri = serviceUri })
+check("missing service content: the same etag and id every sync",
+  d.etag == '"melodious-empty-service-507807e8ae6eba98150213d9"' and
+  again.data.etag == d.etag and again.data.resource.id == res.id, encode(again))
+
+local uuidUri = "content://1.0/service/1a2b3c4d-1111-2222-3333-444455556666"
+r = getResource("proxy.resource?get", nil, { uri = uuidUri })
+check("missing service content: a UUID id with dashes maps whole",
+  r.data.code == "200" and r.data.resource.id ==
+    "1a2b3c4d-1111-2222-3333-444455556666" and
+  r.data.etag == '"melodious-empty-service-1a2b3c4d-1111-2222-3333-444455556666"',
+  encode(r))
+
+r = getResource("proxy.resource?get", nil, { uri = serviceUri, encode = true })
+check("missing service content: encoded when the remote asks for text",
+  type(r.data.resource) == "string" and r.data.resource:find('"channels":[]', 1, true) ~= nil,
+  encode(r))
+
+stored["CS_1a2b3c4d-1111-2222-3333-444455556666"] = {
+  etag = '"etag-svc"', hetag = "11",
+  resource = { id = "stored-svc", channels = { { number = 1 } } },
+}
+r = getResource("proxy.resource?get", nil, { uri = uuidUri })
+check("stored service content: the hub's own file, untouched",
+  r.data.code == "200" and r.data.etag == '"etag-svc"' and r.data.hetag == "11" and
+  r.data.resource.id == "stored-svc", encode(r))
+stored["CS_1a2b3c4d-1111-2222-3333-444455556666"] = nil
+
+-- The whole favourites fetch a contentVersion rise triggers, in the order
+-- the remote asks for it (submitContentUserRequest -> device -> service,
+-- appscommon/harmony.lua): every answer must be 200 or 304 so the sync
+-- completes instead of restarting (#300).
+local contentSyncUris = {
+  "content://1.0/user",
+  "content://1.0/device;svcs.myharmony.com/res/device/65521940-dWzsA7gNRFMFWDn6I2m+GBNWwFUsAqJIowSfNmeh0e0=",
+  "content://1.0/service/507807e8ae6eba98150213d9",
+}
+for _, uri in ipairs(contentSyncUris) do
+  r = getResource("proxy.resource?get", nil, { uri = uri, deviceId = 65521940 })
+  check("contentVersion rise: " .. uri .. " answers 200, never 404",
+    r.data.code == "200", encode(r))
+end
+
+-- InstallerInfo: the remote pulls it every sync and its engine treats a
+-- non-200 as "nothing here" without failing, but a 404 made the guard log
+-- "could not serve" on every pass (#300). Answer with the stock nothing-here
+-- shape (304, no etag) so the sync continues.
 r = getResource("proxy.resource?get", nil, { uri = "harmony://Account/1/InstallerInfo" })
+check("missing installer info: answered 304, not 404",
+  r.code == "200" and r.data.code == "304" and
+  r.data.uri == "harmony://Account/1/InstallerInfo" and r.data.etag == nil,
+  encode(r))
+
+stored.InstallerInfo = {
+  etag = '"etag-inst"', hetag = "13",
+  resource = { installer = "stored" },
+}
+r = getResource("proxy.resource?get", nil, { uri = "harmony://Account/1/InstallerInfo" })
+check("stored installer info: the hub's own file, untouched",
+  r.data.code == "200" and r.data.etag == '"etag-inst"' and r.data.hetag == "13" and
+  r.data.resource.installer == "stored", encode(r))
+stored.InstallerInfo = nil
+
+r = getResource("proxy.resource?get", nil, { uri = "harmony://Account/1/SomethingElse" })
 check("other missing resources: still 404", r.data.code == "404", encode(r))
 
 -- Remote backgrounds: the remote fetches <bucket>/UserImages/<skin>/<name>.png
@@ -317,7 +393,45 @@ check("background over 512 KiB: not sent", r.data.code == "404" and r.binary == 
 r = getResource("proxy.resource?get", nil, { uri = BUCKET .. "..%2Fbg_1.png" })
 check("a name outside [A-Za-z0-9_-]: blocked", r.data.code == "404" and r.binary == nil, encode(r))
 r = getResource("proxy.resource?get", nil, { uri = "https://images.example.invalid/DefaultImages/111/bg_1.png" })
-check("only the UserImages bucket is answered", r.data.code == "404" and r.binary == nil, encode(r))
+check("DefaultImages is not answered", r.data.code == "404" and r.binary == nil, encode(r))
+
+-- Activity icons: the remote fetches <BaseImageUri>Activity/<name>.png and
+-- <name>_small.png (the activity's ImageKey), stored as <name>.png.
+local ACT = "https://images.example.invalid/Activity/"
+stored["1_act-a"] = { etag = '"act"', hetag = "5", resource = "resources/1_act-a.png" }
+files["/data/resources/1_act-a.png"] = png .. "a"
+stored["1_act-a_small"] = { etag = '"act-s"', hetag = "6", resource = "resources/1_act-a_small.png" }
+files["/data/resources/1_act-a_small.png"] = png .. "as"
+
+r = getResource("proxy.resource?get", nil, { uri = ACT .. "1_act-a.png" })
+check("saved activity icon: 200 with the PNG as binary payload",
+  r.data.code == "200" and r.data.etag == '"act"' and r.data.hetag == "5" and
+  r.binary == png .. "a" and r.data.resource == nil, encode(r))
+r = getResource("proxy.resource?get", nil, { uri = ACT .. "1_act-a_small.png" })
+check("saved activity icon thumbnail: served", r.data.code == "200" and r.binary == png .. "as", encode(r))
+r = getResource("proxy.resource?get", nil, { uri = ACT .. "1_not-saved.png" })
+check("activity icon the hub doesn't hold: 404", r.data.code == "404" and r.binary == nil, encode(r))
+r = getResource("proxy.resource?get", nil, { uri = ACT .. "..%2F1_act-a.png" })
+check("activity icon name outside [A-Za-z0-9_-]: blocked", r.data.code == "404" and r.binary == nil, encode(r))
+r = getResource("proxy.resource?get", nil, { uri = ACT .. "sub/1_act-a.png" })
+check("activity icon in a subfolder: blocked", r.data.code == "404" and r.binary == nil, encode(r))
+
+-- Favorite channel logos: content-image://1.0/image/<uuid>.png;maxX=..;maxY=..
+-- stored as ci_<uuid>.png, one file for every requested size.
+stored["ci_0bab-11"] = { etag = '"logo"', hetag = "9", resource = "resources/ci_0bab-11.png" }
+files["/data/resources/ci_0bab-11.png"] = png .. "l"
+r = getResource("proxy.resource?get", nil, { uri = "content-image://1.0/image/0bab-11.png;maxX=54;maxY=54" })
+check("saved channel logo with size hints: 200 with the PNG",
+  r.data.code == "200" and r.data.etag == '"logo"' and r.binary == png .. "l" and
+  r.data.uri == "content-image://1.0/image/0bab-11.png;maxX=54;maxY=54", encode(r))
+r = getResource("proxy.resource?get", nil, { uri = "content-image://1.0/image/0bab-11.png" })
+check("saved channel logo without size hints: served", r.data.code == "200" and r.binary == png .. "l", encode(r))
+r = getResource("proxy.resource?get", nil, { uri = "content-image://1.0/image/ffff-00.png;maxX=54;maxY=54" })
+check("channel logo the hub doesn't hold: 404", r.data.code == "404" and r.binary == nil, encode(r))
+r = getResource("proxy.resource?get", nil, { uri = "content-image://1.0/image/..%2Fbg_1.png;maxX=54" })
+check("channel logo name outside [A-Za-z0-9-]: blocked", r.data.code == "404" and r.binary == nil, encode(r))
+r = getResource("proxy.resource?get", nil, { uri = "content-image://1.0/station/0bab-11/image;maxX=40;maxY=40" })
+check("other content-image paths: blocked", r.data.code == "404" and r.binary == nil, encode(r))
 
 -- Melodious turned off (/etc/melodious-off, and legacy /data/codex/melodious-off):
 -- even with cloud_blocker.conf = "1" and restrictions/timezone files present,

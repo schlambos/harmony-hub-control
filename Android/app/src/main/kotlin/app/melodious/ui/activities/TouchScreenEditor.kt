@@ -72,8 +72,10 @@ import app.melodious.protocol.graph.SequenceDraft
 import app.melodious.protocol.graph.SequenceStep
 import app.melodious.protocol.graph.SoftButtonAction
 import app.melodious.protocol.graph.SoftButtonDraft
+import app.melodious.protocol.graph.SoftHoldAction
 import app.melodious.protocol.graph.TouchScreenDraft
 import app.melodious.protocol.graph.TouchScreenGraph
+import app.melodious.protocol.model.HubActivity
 import app.melodious.protocol.model.HubDevice
 import app.melodious.ui.components.ConfirmDialog
 import app.melodious.ui.theme.MelodiousColors
@@ -128,6 +130,13 @@ fun TouchScreenEditor(state: MelodiousUiState, viewModel: MelodiousViewModel) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
                     )
+                    Text(
+                        "The number pad can't do a long press. Add an on-screen button with the digit instead.",
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                    )
                     SectionHeader("Buttons")
                 }
                 if (draft.buttons.isEmpty()) {
@@ -175,6 +184,7 @@ fun TouchScreenEditor(state: MelodiousUiState, viewModel: MelodiousViewModel) {
         is EditorSheet.Button -> ButtonSheet(
             initial = draft.buttons.getOrNull(s.index),
             sequences = draft.sequences,
+            activities = state.activities,
             devices = devices,
             onSave = { updated ->
                 val buttons = if (s.index < 0) draft.buttons + updated else draft.buttons.mapIndexed { i, b -> if (i == s.index) updated else b }
@@ -199,10 +209,16 @@ fun TouchScreenEditor(state: MelodiousUiState, viewModel: MelodiousViewModel) {
             onDelete = if (s.index >= 0) ({
                 val key = draft.sequences[s.index].key
                 // A button that ran this sequence would do nothing; remove those buttons with it.
+                // Any button whose long press ran this sequence reverts to standard hold.
                 viewModel.updateTouchDraft(
                     draft.copy(
                         sequences = draft.sequences.filterIndexed { i, _ -> i != s.index },
-                        buttons = draft.buttons.filterNot { (it.action as? SoftButtonAction.RunSequence)?.sequenceKey == key },
+                        buttons = draft.buttons
+                            .filterNot { (it.action as? SoftButtonAction.RunSequence)?.sequenceKey == key }
+                            .map { btn ->
+                                val longSeq = (TouchScreenGraph.longActionOf(btn) as? SoftHoldAction.RunSequence)?.sequenceKey
+                                if (longSeq == key) btn.copy(pressMode = "standard", longPress = null, longAction = null) else btn
+                            },
                     )
                 )
                 sheet = null
@@ -233,12 +249,18 @@ private fun <T> List<T>.move(index: Int, delta: Int): List<T> {
     return toMutableList().apply { add(target, removeAt(index)) }
 }
 
+private fun describeHold(hold: SoftHoldAction, draft: TouchScreenDraft, state: MelodiousUiState): String = when (hold) {
+    is SoftHoldAction.Command -> hold.step.command
+    is SoftHoldAction.StartActivity -> "Starts ${state.activity(hold.activityId)?.name ?: "activity"}"
+    is SoftHoldAction.RunSequence -> "Runs “${draft.sequences.firstOrNull { it.key == hold.sequenceKey }?.name ?: "missing sequence"}”"
+}
+
 private fun describe(button: SoftButtonDraft, draft: TouchScreenDraft, state: MelodiousUiState): String = when (val action = button.action) {
     is SoftButtonAction.Command -> {
         val base = "${state.device(action.step.deviceId)?.name ?: "Device"} · ${action.step.command}"
         when (TouchScreenGraph.pressModeOf(button)) {
             "oneShot" -> "$base · One-shot"
-            "custom" -> TouchScreenGraph.longPressOf(button)?.let { "$base · Hold: ${it.command}" } ?: base
+            "custom" -> TouchScreenGraph.longActionOf(button)?.let { "$base · Hold: ${describeHold(it, draft, state)}" } ?: base
             else -> base
         }
     }
@@ -309,11 +331,12 @@ private fun AddRow(label: String, onClick: () -> Unit) {
 // Button sheet
 // ---------------------------------------------------------------------------
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun ButtonSheet(
     initial: SoftButtonDraft?,
     sequences: List<SequenceDraft>,
+    activities: List<HubActivity>,
     devices: List<HubDevice>,
     onSave: (SoftButtonDraft) -> Unit,
     onDelete: (() -> Unit)?,
@@ -325,14 +348,29 @@ private fun ButtonSheet(
     var pressMode by rememberSaveable {
         mutableStateOf(initial?.let(TouchScreenGraph::pressModeOf) ?: command?.let { app.melodious.protocol.graph.ActivityGraphBuilder.recommendedPressMode(it.command) })
     }
-    var longCommand by remember {
-        mutableStateOf(initial?.let(TouchScreenGraph::longPressOf)?.takeIf { initial.let(TouchScreenGraph::pressModeOf) == "custom" })
+    var longAction by remember {
+        mutableStateOf(initial?.let(TouchScreenGraph::longActionOf)?.takeIf { initial.let(TouchScreenGraph::pressModeOf) == "custom" })
+    }
+    var holdKind by rememberSaveable {
+        mutableStateOf(
+            when (longAction) {
+                is SoftHoldAction.StartActivity -> "activity"
+                is SoftHoldAction.RunSequence -> "sequence"
+                else -> "command"
+            }
+        )
     }
     var pickingHold by rememberSaveable { mutableStateOf(false) }
     var sequenceKey by rememberSaveable { mutableStateOf((initial?.action as? SoftButtonAction.RunSequence)?.sequenceKey) }
     val action: SoftButtonAction? = if (useSequence) sequenceKey?.let { SoftButtonAction.RunSequence(it) } else command?.let { SoftButtonAction.Command(it) }
     val effectiveMode = if (useSequence) null else pressMode ?: command?.let { app.melodious.protocol.graph.ActivityGraphBuilder.recommendedPressMode(it.command) }
-    val canSave = action != null && label.isNotBlank() && (useSequence || effectiveMode != "custom" || longCommand != null)
+    val canSave = action != null && label.isNotBlank() && (useSequence || effectiveMode != "custom" || longAction != null)
+    val holdChipLabel = when (val h = longAction) {
+        is SoftHoldAction.Command -> "Hold: ${h.step.command}"
+        is SoftHoldAction.StartActivity -> "Hold: ${activities.firstOrNull { it.id == h.activityId }?.name ?: "Activity"}"
+        is SoftHoldAction.RunSequence -> "Hold: ${sequences.firstOrNull { it.key == h.sequenceKey }?.name ?: "Sequence"}"
+        null -> "Pick Hold action"
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -379,7 +417,7 @@ private fun ButtonSheet(
                                 onClick = {
                                     pressMode = mode
                                     if (mode != "custom") {
-                                        longCommand = null
+                                        longAction = null
                                         pickingHold = false
                                     } else {
                                         pickingHold = true
@@ -401,16 +439,58 @@ private fun ButtonSheet(
                             FilterChip(
                                 selected = pickingHold,
                                 onClick = { pickingHold = true },
-                                label = { Text(longCommand?.let { "Hold: ${it.command}" } ?: "Pick Hold command") },
+                                label = { Text(holdChipLabel) },
                                 modifier = Modifier.heightIn(min = 36.dp),
                             )
                         }
                     }
                 }
                 if (effectiveMode == "custom" && pickingHold) {
-                    CommandPicker(devices, selected = longCommand, modifier = Modifier.weight(1f)) { picked ->
-                        longCommand = picked
-                        pressMode = "custom"
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf("command" to "Device command", "activity" to "Start an activity", "sequence" to "Run a sequence").forEach { (kind, kindLabel) ->
+                            FilterChip(
+                                selected = holdKind == kind,
+                                onClick = { holdKind = kind },
+                                label = { Text(kindLabel) },
+                                modifier = Modifier.heightIn(min = 36.dp),
+                            )
+                        }
+                    }
+                    when (holdKind) {
+                        "activity" -> {
+                            if (activities.isEmpty()) {
+                                Text("No activities on this hub.", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                            } else {
+                                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                                    activities.forEach { act ->
+                                        val selected = (longAction as? SoftHoldAction.StartActivity)?.activityId == act.id
+                                        PickRow(act.name, "Start activity", selected = selected) {
+                                            longAction = SoftHoldAction.StartActivity(act.id)
+                                            pressMode = "custom"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "sequence" -> {
+                            if (sequences.isEmpty()) {
+                                Text("Create a sequence first, under Sequences.", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                            } else {
+                                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                                    sequences.forEach { seq ->
+                                        val selected = (longAction as? SoftHoldAction.RunSequence)?.sequenceKey == seq.key
+                                        PickRow(seq.name, "${seq.steps.size} steps", selected = selected) {
+                                            longAction = SoftHoldAction.RunSequence(seq.key)
+                                            pressMode = "custom"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else -> CommandPicker(devices, selected = (longAction as? SoftHoldAction.Command)?.step, modifier = Modifier.weight(1f)) { picked ->
+                            longAction = SoftHoldAction.Command(picked)
+                            pressMode = "custom"
+                        }
                     }
                 } else {
                     CommandPicker(devices, selected = command, modifier = Modifier.weight(1f)) { picked ->
@@ -425,17 +505,19 @@ private fun ButtonSheet(
             Button(
                 onClick = {
                     action?.let { act ->
-                        val resolvedLong = when (effectiveMode) {
-                            "oneShot" -> command
-                            "custom" -> longCommand
+                        val resolvedLongAction = when (effectiveMode) {
+                            "oneShot" -> command?.let(SoftHoldAction::Command)
+                            "custom" -> longAction
                             else -> null
                         }
+                        val resolvedLongPress = (resolvedLongAction as? SoftHoldAction.Command)?.step
                         onSave(
                             (initial ?: SoftButtonDraft(label, act)).copy(
                                 label = label.trim(),
                                 action = act,
                                 pressMode = effectiveMode,
-                                longPress = resolvedLong,
+                                longPress = resolvedLongPress,
+                                longAction = resolvedLongAction,
                             )
                         )
                     }
@@ -505,12 +587,16 @@ private fun SequenceSheet(
                         item { EmptyHint("Add commands and waits. They run top to bottom.") }
                     }
                     itemsIndexed(steps) { i, step ->
-                        Row(
+                      Column(
                             Modifier
                                 .padding(vertical = 3.dp)
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(MelodiousColors.Card)
+                                .background(MelodiousColors.Card),
+                        ) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
                                 .heightIn(min = 56.dp)
                                 .padding(start = 14.dp, end = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -529,6 +615,18 @@ private fun SequenceSheet(
                             IconButton(onClick = { steps = steps.move(i, -1) }, enabled = i > 0) { Icon(Icons.Filled.KeyboardArrowUp, contentDescription = "Move step ${i + 1} up") }
                             IconButton(onClick = { steps = steps.filterIndexed { j, _ -> j != i } }) { Icon(Icons.Filled.Close, contentDescription = "Remove step ${i + 1}") }
                         }
+                        if (step is SequenceStep.Command) {
+                            HoldStepper(step, devices) { holdMs -> steps = steps.replace(i, step.copy(holdMs = holdMs)) }
+                        }
+                      }
+                    }
+                    item {
+                        Text(
+                            "Hold for keeps a command pressed. The hub stays busy for the whole hold, so holds are capped at 5 seconds.",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                        )
                     }
                     item {
                         Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {

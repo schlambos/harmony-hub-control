@@ -265,22 +265,26 @@ private fun SelectableCard(title: String, selected: Boolean, onClick: () -> Unit
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DevicesStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, onChange: (List<WizardRoleDraft>) -> Unit) {
-    var editingRole by remember { mutableStateOf<String?>(null) }
+    // Power-only (#292) can repeat, so an edit targets a list index, not a role type.
+    // A new job stashes its type in pendingType until its device is picked.
+    var editingIndex by remember { mutableStateOf<Int?>(null) }
+    var pendingType by remember { mutableStateOf<String?>(null) }
     var addingRole by remember { mutableStateOf(false) }
     val byId = devices.associateBy { it.id }
-    val sortedRoles = roles.sortedBy { RoleLabels.order.indexOf(it.roleType).let { i -> if (i < 0) 99 else i } }
+    val sortedRoles = roles.mapIndexed { i, r -> i to r }
+        .sortedBy { (_, r) -> RoleLabels.order.indexOf(r.roleType).let { i -> if (i < 0) 99 else i } }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         StepIntro("Which device does what?", "We use this to turn the right things on and set up the buttons for you.")
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            sortedRoles.forEach { role ->
+            sortedRoles.forEach { (index, role) ->
                 val device = byId[role.deviceId]
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(20.dp))
                         .background(MelodiousColors.Card)
-                        .clickable(onClickLabel = "Change ${RoleLabels.label(role.roleType)}") { editingRole = role.roleType }
+                        .clickable(onClickLabel = "Change ${RoleLabels.label(role.roleType)}") { editingIndex = index }
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -293,7 +297,8 @@ private fun DevicesStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, 
                     Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            val missing = RoleLabels.order.filter { type -> roles.none { it.roleType == type } }
+            // Power-only stays available after use: any number of devices can have it.
+            val missing = ActivityGraphBuilder.availableRoleTypes(roles, RoleLabels.order)
             if (missing.isNotEmpty()) {
                 Row(
                     Modifier
@@ -316,34 +321,52 @@ private fun DevicesStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, 
 
     if (addingRole) {
         PickerSheet(title = "What should it do?", onDismiss = { addingRole = false }) {
-            RoleLabels.order.filter { type -> roles.none { it.roleType == type } }.forEach { type ->
+            ActivityGraphBuilder.availableRoleTypes(roles, RoleLabels.order).forEach { type ->
                 SheetOption(RoleLabels.label(type)) {
                     addingRole = false
-                    editingRole = type
+                    pendingType = type
                 }
             }
         }
     }
 
-    editingRole?.let { roleType ->
-        val current = roles.firstOrNull { it.roleType == roleType }
-        PickerSheet(title = RoleLabels.label(roleType), onDismiss = { editingRole = null }) {
+    val editingType: String? = editingIndex?.let { roles.getOrNull(it)?.roleType } ?: pendingType
+    editingType?.let { roleType ->
+        // HA devices appear here like any other: the picker lists every hub device.
+        val currentDeviceId = editingIndex?.let { roles.getOrNull(it)?.deviceId }
+        PickerSheet(
+            title = RoleLabels.label(roleType),
+            onDismiss = { editingIndex = null; pendingType = null },
+        ) {
             devices.forEach { device ->
                 SheetOption(
                     title = device.name,
                     subtitle = listOf(device.manufacturer, device.model).filter { it.isNotBlank() }.joinToString(" "),
-                    selected = current?.deviceId == device.id,
+                    selected = currentDeviceId == device.id,
                 ) {
-                    editingRole = null
-                    val updated = roles.filterNot { it.roleType == roleType } +
-                        WizardRoleDraft(roleType, device.id, input = device.inputs.firstOrNull().takeIf { roleType != "PlayMovieActivityRole" && roleType != "KeyboardTextEntryActivityRole" })
+                    val target = editingIndex
+                    editingIndex = null
+                    pendingType = null
+                    // Power-only carries no input, so it never takes the device's first input.
+                    val input = device.inputs.firstOrNull().takeIf {
+                        roleType != "PlayMovieActivityRole" && roleType != "KeyboardTextEntryActivityRole" &&
+                            roleType != RoleLabels.POWER_ONLY
+                    }
+                    val draft = WizardRoleDraft(roleType, device.id, input = input)
+                    val updated = if (target != null && target in roles.indices) {
+                        roles.toMutableList().apply { set(target, draft) }
+                    } else {
+                        roles + draft
+                    }
                     onChange(updated)
                 }
             }
-            if (current != null) {
+            if (editingIndex != null) {
                 SheetOption(title = "Not used in this activity", destructive = true) {
-                    editingRole = null
-                    onChange(roles.filterNot { it.roleType == roleType })
+                    val target = editingIndex
+                    editingIndex = null
+                    pendingType = null
+                    onChange(roles.filterIndexed { i, _ -> i != target })
                 }
             }
         }
@@ -358,7 +381,11 @@ private fun DevicesStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, 
 @Composable
 private fun InputsStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, onChange: (List<WizardRoleDraft>) -> Unit) {
     val byId = devices.associateBy { it.id }
-    val withInputs = roles.distinctBy { it.deviceId }.filter { byId[it.deviceId]?.inputs?.isNotEmpty() == true }
+    // Power-only devices (#292) have no input to pick; skip devices that only have that job.
+    val withInputs = roles.distinctBy { it.deviceId }.filter { role ->
+        byId[role.deviceId]?.inputs?.isNotEmpty() == true &&
+            roles.filter { it.deviceId == role.deviceId }.any { it.roleType != RoleLabels.POWER_ONLY }
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         StepIntro(
             "Which input should each device use?",
@@ -375,7 +402,7 @@ private fun InputsStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, o
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             withInputs.forEach { role ->
                 val device = byId.getValue(role.deviceId)
-                val selected = roles.firstOrNull { it.deviceId == role.deviceId && it.input != null }?.input
+                val selected = roles.firstOrNull { it.deviceId == role.deviceId && it.roleType != RoleLabels.POWER_ONLY && it.input != null }?.input
                 Column(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(MelodiousColors.Card).padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -389,7 +416,8 @@ private fun InputsStep(roles: List<WizardRoleDraft>, devices: List<HubDevice>, o
                             FilterChip(
                                 selected = input == selected,
                                 onClick = {
-                                    onChange(roles.map { if (it.deviceId == device.id) it.copy(input = input) else it })
+                                    // An input picked for a device never lands on its power-only rows.
+                                    onChange(roles.map { if (it.deviceId == device.id && it.roleType != RoleLabels.POWER_ONLY) it.copy(input = input) else it })
                                 },
                                 label = { Text(input) },
                                 modifier = Modifier.heightIn(min = 40.dp),
@@ -747,6 +775,12 @@ private fun StepsSection(
             )
         } else {
             StepListEditor(steps, devices, emptyText = "Nothing extra.", onChange = onChange, onAddCommand = onAddCommand)
+            Text(
+                "Hold for keeps a command pressed. The hub stays busy for the whole hold, so holds are capped at 5 seconds.",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
         }
     }
 }

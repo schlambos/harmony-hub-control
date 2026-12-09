@@ -5,6 +5,7 @@
 
 import { BUTTON_KEY_BY_LABEL, REMOTE_BUTTONS, commandKey, matchCommand } from "../remote-layout.js";
 import { readDeviceSettings } from "./device-settings-model.js";
+import { touchScreenKeyRows } from "./ir-model.js";
 
 /* Hardware-proven press semantics (P11, proven G3/G4/S1/S3/S5/S6):
    - Standard (hold repeats): plain button, hold ramps (Brightness/Volume/Speed).
@@ -718,13 +719,18 @@ export function activityKeys(config, activityId) {
    through the remote-layout aliases, as the hub's own IR page does, except
    that an exact name wins (see matchCommand). */
 /** key -> { key, label, press } for a device from state.devices(). */
-export function deviceKeys(device) {
+export function deviceKeys(device, config) {
   const keys = new Map();
   if (!device) return keys;
+  const overrides = new Map(config ? touchScreenKeyRows(config, device.id)
+    .filter((row) => row.overridden)
+    .map((row) => [canonicalKey(row.key), row.command]) : []);
   for (const hotspot of REMOTE_BUTTONS) {
     const key = BUTTON_KEY_BY_LABEL[hotspot.label];
     if (!key || keys.has(key)) continue;
-    const command = matchCommand(device.commands, hotspot.aliases);
+    const command = overrides.has(key)
+      ? device.commands.find((c) => c.name === overrides.get(key))
+      : matchCommand(device.commands, hotspot.aliases);
     if (!command) continue;
     keys.set(key, {
       key,
@@ -775,11 +781,26 @@ const ROLE_LABELS = {
   PlayMediaActivityRole: "Plays music",
   ChannelChangingActivityRole: "Changes channels",
   KeyboardTextEntryActivityRole: "Keyboard / typing",
+  PowerOnlyActivityRole: "Also turn on with this activity",
 };
 
 /** The job a role does, phrased the way the app does. */
 export function roleLabel(roleType) {
   return ROLE_LABELS[roleType] ?? String(roleType ?? "").replace(/ActivityRole$/, "");
+}
+
+/** The name the hub stores an activity's own icon under (from its ImageKey,
+    "Activity/<name>.png"), or "" when it has none. docs/REMOTE_IMAGES.md */
+export function activityImageName(activity) {
+  const m = /^Activity\/([A-Za-z0-9_-]{1,96})\.png$/.exec(String(activity?.ImageKey ?? ""));
+  return m && !m[1].endsWith("_small") ? m[1] : "";
+}
+
+/** Where the hub serves an activity's icon, or "" when it has none. A 404
+    (not stored on the hub yet) falls back to activityIconName in the tile. */
+export function activityImageUrl(activity) {
+  const name = activityImageName(activity);
+  return name ? `/api/remote-images/image?name=${encodeURIComponent(name)}` : "";
 }
 
 /** Material icon name for an activity (DomainIcons.activityIcon). */
@@ -841,8 +862,15 @@ function inputCommandFor(device, inputName) {
  * because resending it can turn the device off. When `haState` is supplied,
  * HA-backed devices also carry `haInfo` and a human `haHint` ("Already on ·
  * HDMI 1", "Off in Home Assistant", "State unknown").
+ *
+ * `trackedInputs` is what the hub believes each device is on
+ * (`GET /api/device-state`). A device the hub tracks carries `inputs` (its own
+ * input names) and `trackedInput` (the input, or null when the hub has none
+ * yet), so the sheet can offer "the hub thinks this is on X, it's really on
+ * Y" without sending anything. A relative-input device needs that most: it has
+ * no discrete `Input<Name>` command, so there is no input button to resend.
  */
-export function fixItDevices(activity, devices, haState = null) {
+export function fixItDevices(activity, devices, haState = null, trackedInputs = null) {
   const byId = new Map(devices.map((d) => [d.id, d]));
   const out = [];
   const seen = new Set();
@@ -867,7 +895,12 @@ export function fixItDevices(activity, devices, haState = null) {
     }
     const inputName = roles.find((r) => r.input)?.input ?? null;
     const inputCommand = inputName ? inputCommandFor(device, inputName) : null;
-    if (!powerOn && !powerToggle && !inputCommand) continue;
+    const inputs = Array.isArray(device.inputs) ? device.inputs : [];
+    // The hub tracks this device when it says so; an older hub says nothing,
+    // and a device that reports its own state is never in the map.
+    const tracked = trackedInputs != null && Object.hasOwn(trackedInputs, device.id) && inputs.length > 0;
+    const trackedInput = tracked ? trackedInputs[device.id] ?? null : null;
+    if (!powerOn && !powerToggle && !inputCommand && !tracked) continue;
     const haInfo = haState ? describeHaDeviceState(device, haState) : null;
     let haHint = null;
     if (haInfo) {
@@ -891,6 +924,9 @@ export function fixItDevices(activity, devices, haState = null) {
       inputCommand,
       haInfo,
       haHint,
+      tracked,
+      trackedInput,
+      inputs,
     });
   }
   return out;

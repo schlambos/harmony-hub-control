@@ -1,6 +1,11 @@
 package app.melodious.protocol
 
 import app.melodious.protocol.graph.ActivityGraphBuilder
+import app.melodious.protocol.graph.SequenceDraft
+import app.melodious.protocol.graph.SequenceStep
+import app.melodious.protocol.graph.SoftButtonAction
+import app.melodious.protocol.graph.SoftButtonDraft
+import app.melodious.protocol.graph.SoftHoldAction
 import app.melodious.protocol.graph.TouchScreenGraph
 import app.melodious.protocol.model.ActivityWizardDraft
 import app.melodious.protocol.model.ButtonMappingSource
@@ -215,5 +220,85 @@ class TouchControlsParityTest {
         )
         val extras = resolved.filter { it.digit == null }
         assertEquals(listOf("Home", "Quick 1", "Digit 2 Hold"), extras.map { it.label })
+    }
+
+    @Test
+    fun `ordinary FGT0 on-screen digit button can hold to start an activity or run a sequence (#248)`() {
+        val root = Json.parseToJsonElement(
+            """
+            {"revision":"r","activityList":{"Activities":[{"Id-":5,"Name":"Watch TV","Roles":[]},{"Id-":6,"Name":"TV + Amp","Roles":[]}]},"functionList":{"FunctionMaps":[]},
+             "deviceList":{"DevicesWithFeatures":[{"Device":{"Id-":9,"Name":"LG TV"},"Commands":[{"Name":"1"},{"Name":"2"},{"Name":"PowerOn"}]}]},
+             "mapList":{"ButtonMaps":[{"ButtonMapId-":1,"ActivityId-":5,"ButtonMapIdentifier":"16417Activity5","SurfaceId-":1,"ButtonMapSurfaceId-":1,"RemoteId-":1,"__type":"ActivityButtonMap","Sequences":[],"Buttons":[
+               {"__type":"SoftRemoteButton","FunctionGroupType":2,"ButtonId":200,"TextOnRemote":"1","MenuItem":{"IndexInMenu":0},"ButtonAction":{"__type":"ButtonCommandAction","DeviceId-":9,"CommandName":"1","FunctionId-":0,"EventType":0}}
+             ]}]}}
+            """.trimIndent()
+        ).jsonObject
+        val snapshot = ActivityGraphBuilder.parseConfigSnapshot(root)
+        val read = TouchScreenGraph.read(snapshot, "5")
+        val seq = SequenceDraft(
+            key = "new-seq",
+            name = "Amp On",
+            steps = listOf(SequenceStep.Command("9", "PowerOn")),
+        )
+        val actBtn = SoftButtonDraft(
+            label = "1",
+            action = SoftButtonAction.Command(SequenceStep.Command("9", "1")),
+            pressMode = "custom",
+            longAction = SoftHoldAction.StartActivity("6"),
+        )
+        val seqBtn = SoftButtonDraft(
+            label = "2",
+            action = SoftButtonAction.Command(SequenceStep.Command("9", "2")),
+            pressMode = "custom",
+            longAction = SoftHoldAction.RunSequence("new-seq"),
+        )
+
+        val built = TouchScreenGraph.build(
+            snapshot,
+            read.copy(buttons = read.buttons + listOf(actBtn, seqBtn), sequences = read.sequences + seq),
+        )
+        val touch = built.mapList["ButtonMaps"]!!.jsonArray.map { it.jsonObject }.single()
+        val buttons = touch["Buttons"]!!.jsonArray.map { it.jsonObject }
+        val sequences = touch["Sequences"]!!.jsonArray.map { it.jsonObject }
+
+        // FGT2 pad digit stays untouched.
+        val fgt2 = buttons.single { (it["FunctionGroupType"] as? kotlinx.serialization.json.JsonPrimitive)?.content == "2" }
+        assertEquals(null, fgt2["ButtonLongPressAction"] as? JsonObject)
+
+        val saved1 = buttons.single {
+            it["TextOnRemote"]?.jsonPrimitive?.content == "1" &&
+                (it["FunctionGroupType"] as? kotlinx.serialization.json.JsonPrimitive)?.content == "0"
+        }
+        assertEquals("1", saved1["ButtonAction"]!!.jsonObject["CommandName"]!!.jsonPrimitive.content)
+        assertEquals(0, saved1["ButtonAction"]!!.jsonObject["EventType"]!!.jsonPrimitive.content.toInt())
+        val long1 = saved1["ButtonLongPressAction"]!!.jsonObject
+        assertEquals("ButtonActivityAction", long1["__type"]!!.jsonPrimitive.content)
+        assertEquals(6, long1["ActivityId-"]!!.jsonPrimitive.content.toInt())
+        assertEquals(2, long1["EventType"]!!.jsonPrimitive.content.toInt())
+
+        val saved2 = buttons.single { it["TextOnRemote"]?.jsonPrimitive?.content == "2" }
+        assertEquals("2", saved2["ButtonAction"]!!.jsonObject["CommandName"]!!.jsonPrimitive.content)
+        assertEquals(0, saved2["ButtonAction"]!!.jsonObject["EventType"]!!.jsonPrimitive.content.toInt())
+        val long2 = saved2["ButtonLongPressAction"]!!.jsonObject
+        assertEquals("ButtonSequenceAction", long2["__type"]!!.jsonPrimitive.content)
+        val allocatedSeqId = long2["SequenceId"]!!.jsonPrimitive.content.toInt()
+        assertEquals(2, long2["EventType"]!!.jsonPrimitive.content.toInt())
+        assertTrue(sequences.any { it["SequenceId"]!!.jsonPrimitive.content.toInt() == allocatedSeqId && it["Name"]!!.jsonPrimitive.content == "Amp On" })
+
+        // Round-trip through read + pressModeOf / longActionOf, and rename preserves hold.
+        val afterSnap = ActivityGraphBuilder.parseConfigSnapshot(JsonObject(root.toMutableMap().apply { put("mapList", built.mapList) }))
+        val reread = TouchScreenGraph.read(afterSnap, "5")
+        val r1 = reread.buttons.single { it.label == "1" }
+        val r2 = reread.buttons.single { it.label == "2" }
+        assertEquals("custom", TouchScreenGraph.pressModeOf(r1))
+        assertEquals(SoftHoldAction.StartActivity("6"), TouchScreenGraph.longActionOf(r1))
+        assertEquals("custom", TouchScreenGraph.pressModeOf(r2))
+        assertEquals(SoftHoldAction.RunSequence(allocatedSeqId.toString()), TouchScreenGraph.longActionOf(r2))
+
+        val renamedBuilt = TouchScreenGraph.build(afterSnap, reread.copy(buttons = listOf(r1.copy(label = "TV1"), r2)))
+        val renamed1 = renamedBuilt.mapList["ButtonMaps"]!!.jsonArray.map { it.jsonObject }.single()["Buttons"]!!.jsonArray
+            .map { it.jsonObject }.single { it["TextOnRemote"]?.jsonPrimitive?.content == "TV1" }
+        assertEquals("ButtonActivityAction", renamed1["ButtonLongPressAction"]!!.jsonObject["__type"]!!.jsonPrimitive.content)
+        assertEquals(6, renamed1["ButtonLongPressAction"]!!.jsonObject["ActivityId-"]!!.jsonPrimitive.content.toInt())
     }
 }

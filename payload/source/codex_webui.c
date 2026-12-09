@@ -8,6 +8,7 @@
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -49,7 +50,9 @@
 #ifndef CLOUD_BLOCKER_CONFIG
 #define CLOUD_BLOCKER_CONFIG "/data/codex/cloud_blocker.conf"
 #endif
+#ifndef TIMEZONE_CONFIG
 #define TIMEZONE_CONFIG "/data/codex/timezone.conf"
+#endif
 /* Custom NTP servers the clock sync in netservicestarter.lua asks instead of
    the default public ones: one host or IPv4 address per line. */
 #ifndef NTP_SERVERS_CONFIG
@@ -131,6 +134,24 @@
 #ifndef BT_DEVICE_STORE
 #define BT_DEVICE_STORE "/data/codex/bt-devices.json"
 #endif
+#ifndef RESOURCES_DIR
+#define RESOURCES_DIR "/data/resources"
+#endif
+#ifndef ACCOUNT_PREFERENCES_FILE
+#define ACCOUNT_PREFERENCES_FILE "/data/luaworks/provision/preferences"
+#endif
+#ifndef ACCOUNT_STATEDIGEST_FILE
+#define ACCOUNT_STATEDIGEST_FILE "/data/luaworks/tasks/harmonywebservices/core/statedigest"
+#endif
+#ifndef ACCOUNT_POLICYMGR_FILE
+#define ACCOUNT_POLICYMGR_FILE "/data/luaworks/tasks/connectserver/core/policymgr.json"
+#endif
+#ifndef BACKUP_TWO_SCREEN_CONF
+#define BACKUP_TWO_SCREEN_CONF "/data/codex/two_screen.conf"
+#endif
+#ifndef BACKUP_MULTI_REMOTE_CONF
+#define BACKUP_MULTI_REMOTE_CONF "/data/codex/multi_remote.conf"
+#endif
 #ifndef BT_WEBHOOK_LOCK_FILE
 #define BT_WEBHOOK_LOCK_FILE "/var/run/codex-bt-webhook.lock"
 #endif
@@ -140,6 +161,13 @@
  * before the agent ever runs, which left Bluetooth HID control down. */
 #define BT_PAIR_AGENT_LOG "/var/volatile/codex-bt-pair-agent.log"
 #define BT_HID_CONTROL_LOG "/var/volatile/codex-bt-hid-control.log"
+/* What the app path asked for and what the radio did about it (#288). In RAM
+ * for the same reason, and small enough that a fill cannot lose the lines
+ * that matter. */
+#ifndef BT_ROUTE_LOG
+#define BT_ROUTE_LOG "/var/volatile/codex-bt-route.log"
+#endif
+#define BT_ROUTE_LOG_MAX_BYTES 32768
 #define CODEX_BIN_DIR "/data/codex/bin"
 #define BT_PAIR_AGENT_BIN CODEX_BIN_DIR "/codex_bt_pair_agent"
 #ifndef CODEX_HAL_LTCP_BIN
@@ -150,7 +178,30 @@
 #endif
 #define IR_EVENT_MAX_BYTES 65536
 #define MAX_REQUEST_BODY (1024 * 1024)
-#define MAX_REQUEST_BYTES (MAX_REQUEST_BODY + 8192)
+/* The request line and headers must fit in this: the body is read straight
+   into its own buffer after them, so no request holds a second full-size
+   staging copy of its body. */
+#define MAX_REQUEST_HEADER 16384
+/* POST /api/import takes the backup as a raw JSON body, so it needs no room for
+   URL-encoding (which grew Hub 1's 615,602-byte bundle to 97.8% of the 1 MiB
+   form limit) and a bundle that also carries the remote backgrounds and
+   account files is bigger. 2 MiB is the largest file the hub reads or keeps
+   (MAX_RESOURCE_FILE) and well under the 5 MiB data partition. Only one
+   import runs at a time (IMPORT_LOCK_FILE) and its members are decoded one at
+   a time, so an import child holds about this body plus its largest member:
+   at most ~4 MiB, against 11.1 MiB for the form path's nine buffers. */
+#define MAX_IMPORT_BODY (2 * 1024 * 1024)
+#ifndef IMPORT_LOCK_FILE
+#define IMPORT_LOCK_FILE "/var/run/codex-import.lock"
+#endif
+#define IMPORT_LOCK_BUSY (-1)
+#define IMPORT_LOCK_UNAVAILABLE (-2)
+/* Concurrent request children (B6). Each child can hold the 1 MiB request
+   buffer plus a body copy and handler allocations (~2-3 MiB worst case),
+   so 8 caps the worst heap spike near 16-24 MiB on a 32 MiB hub while
+   staying well above what the web app, desktop, Android and Home
+   Assistant open at once. Over the cap the server answers 503. */
+#define MAX_WEBUI_CHILDREN 8
 #define MAX_RESOURCE_FILE (2 * 1024 * 1024)
 #define MAX_DEVICE_SETTINGS 16384
 #define MAX_HA_DEVICE_SET (256 * 1024)
@@ -237,6 +288,11 @@ struct request {
     char host[256];
     int has_origin;
     int body_truncated;
+    /* POST /api/import: set when another restore holds the import lock, in
+       which case the body was not read. import_lock_fd is the held lock. */
+    int import_busy;
+    int import_locked;
+    int import_lock_fd;
     char *body;
     size_t body_len;
 };
@@ -329,6 +385,11 @@ struct bt_inventory {
 };
 
 static void analyze_capture_storage(const char *raw_code, const char *keycode_in, const char *nec_in, const char *protocol_text, char *mode_out, size_t mode_len, char *keycode_out, size_t keycode_len, char *nec_out, size_t nec_len, int *protocol_id_out, char *summary, size_t summary_len);
+static int is_harmony_raw(const char *s);
+static int capture_reply_is_empty(const char *s);
+static int hal_timings_to_raw(const unsigned char *bytes, size_t len, char *out, size_t outlen);
+static int split_bin_hex_reply(const char *reply, char *json, size_t jsonlen, char *hex, size_t hexlen);
+static int capture_ir_via_hal(char *raw, size_t rawlen);
 static int repair_known_protocols_for_current_commands(void);
 static int safe_bt_addr(const char *s);
 static int bt_type_allowed(const char *type);
@@ -342,6 +403,9 @@ static void ensure_bt_hid_control_runtime(void);
 static int load_bt_link_key(const char *bdaddr);
 static int bt_native_code(const char *reply);
 static int run_hal_json(const char *cmd_name, const char *params_json, int timeout, char *out, size_t outlen);
+static long long now_unix_ms(void);
+static int run_cmd_timed(const char *cmd, char *out, size_t outlen, int timeout_ms);
+static int repair_engine_bt_pairing_records(void);
 static int file_md5(const char *path, char *out, size_t outlen);
 static int multi_remote_off_pending(void);
 static int run_bt_saved_script(const char *type, const char *bdaddr, const char *script, int gap_ms, char *out, size_t outlen);
@@ -400,25 +464,56 @@ static char *read_file_alloc(const char *path, size_t maxlen, size_t *outlen) {
     return buf;
 }
 
-static int write_file_atomic(const char *path, const char *data, size_t len) {
+/* Atomic replace via "<path>.new" + rename. Every write error (fwrite,
+   the appended newline, fflush, fclose) is checked: on any failure the
+   temp file is removed and the old file is left exactly as it was, so a
+   full /data can never replace a good config with a truncated one (B5).
+   file_mode >= 0 creates the temp file with that mode from the start
+   (0600 for files holding secrets, B15); -1 keeps the default. */
+static int write_file_atomic_ex(const char *path, const char *data, size_t len,
+                                int append_newline, int file_mode) {
     char tmp[256];
     FILE *f;
-    snprintf(tmp, sizeof(tmp), "%s.new", path);
-    f = fopen(tmp, "wb");
-    if (!f) return -1;
-    if (fwrite(data, 1, len, f) != len) {
-        fclose(f);
+    int fd, ok = 1;
+    if (snprintf(tmp, sizeof(tmp), "%s.new", path) >= (int)sizeof(tmp)) return -1;
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, file_mode >= 0 ? (mode_t)file_mode : 0666);
+    if (fd < 0) return -1;
+    if (file_mode >= 0) fchmod(fd, (mode_t)file_mode);
+    f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
         unlink(tmp);
         return -1;
     }
-    fputc('\n', f);
-    fclose(f);
+    if (len && fwrite(data, 1, len, f) != len) ok = 0;
+    if (ok && append_newline && fputc('\n', f) == EOF) ok = 0;
+    if (ok && fflush(f) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) {
+        unlink(tmp);
+        return -1;
+    }
     if (rename(tmp, path) != 0) {
         unlink(tmp);
         return -1;
     }
     sync();
     return 0;
+}
+
+static int write_file_atomic(const char *path, const char *data, size_t len) {
+    return write_file_atomic_ex(path, data, len, 1, -1);
+}
+
+/* Binary payloads (staged PNGs): no trailing newline is appended. */
+static int write_file_atomic_binary(const char *path, const char *data, size_t len) {
+    return write_file_atomic_ex(path, data, len, 0, -1);
+}
+
+/* Files holding secrets (sign-in, MQTT, Wi-Fi): the temp file is 0600
+   from creation, never world-readable in between (B15). */
+static int write_file_atomic_secret(const char *path, const char *data, size_t len) {
+    return write_file_atomic_ex(path, data, len, 1, 0600);
 }
 
 static int cloud_value_enabled(const char *raw) {
@@ -614,8 +709,7 @@ static int save_webui_auth(const struct webui_auth_config *cfg) {
     clean_config_value(pass);
     snprintf(data, sizeof(data), "enabled=%d\nusername=%s\npassword=%s\n",
         cfg->enabled ? 1 : 0, user, pass);
-    if (write_file_atomic(WEBUI_AUTH_CONFIG, data, strlen(data)) != 0) return -1;
-    chmod(WEBUI_AUTH_CONFIG, 0600);
+    if (write_file_atomic_secret(WEBUI_AUTH_CONFIG, data, strlen(data)) != 0) return -1;
     return 0;
 }
 
@@ -664,6 +758,53 @@ static void prune_resource_backups(int keep) {
     if (!d) return;
     while ((de = readdir(d)) != NULL) {
         if (!is_resource_backup_name(de->d_name)) continue;
+        if (count >= (int)(sizeof(entries) / sizeof(entries[0]))) break;
+        snprintf(entries[count].name, sizeof(entries[count].name),
+            "%s", de->d_name);
+        count++;
+    }
+    closedir(d);
+    for (i = 0; i < count; i++) {
+        for (j = i + 1; j < count; j++) {
+            if (strcmp(entries[j].name, entries[i].name) > 0) {
+                tmp = entries[i];
+                entries[i] = entries[j];
+                entries[j] = tmp;
+            }
+        }
+    }
+    if (keep < 0) keep = 0;
+    for (i = keep; i < count; i++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s",
+            RESOURCE_BACKUP_DIR, entries[i].name);
+        remove_tree_simple(path);
+    }
+}
+
+/* settings_YYYYMMDD_HHMMSS backup directories (B14). They hold plaintext
+   Wi-Fi and MQTT secrets, so they are pruned like the resource backups
+   and written 0600; is_resource_backup_name() stays resource-only. */
+static int is_settings_backup_name(const char *name) {
+    size_t i;
+    if (!name || strncmp(name, "settings_", 9) != 0) return 0;
+    name += 9;
+    if (strlen(name) != 15 || name[8] != '_') return 0;
+    for (i = 0; i < 15; i++) {
+        if (i == 8) continue;
+        if (!isdigit((unsigned char)name[i])) return 0;
+    }
+    return 1;
+}
+
+static void prune_settings_backups(int keep) {
+    struct resource_backup_entry { char name[32]; } entries[64], tmp;
+    DIR *d = opendir(RESOURCE_BACKUP_DIR);
+    struct dirent *de;
+    int count = 0, i, j;
+    if (!d) return;
+    while ((de = readdir(d)) != NULL) {
+        if (!is_settings_backup_name(de->d_name)) continue;
         if (count >= (int)(sizeof(entries) / sizeof(entries[0]))) break;
         snprintf(entries[count].name, sizeof(entries[count].name),
             "%s", de->d_name);
@@ -790,6 +931,116 @@ static int run_cmd(const char *cmd, char *out, size_t outlen) {
     return status;
 }
 
+/* run_cmd with a deadline (#288). run_cmd reads the child's stdout until EOF
+   and then waits for it, so a child that never finishes holds the request
+   child forever: a wedged HCI adapter (hcitool, hciconfig), a bluetoothd that
+   stopped answering (dbus-send), or a hal that never replies (codex_hal_ltcp).
+   Every Bluetooth path call goes through run_cmd, so one stuck radio stopped
+   the hub answering anything at all.
+   This reads with poll() until timeout_ms, then kills the child's whole
+   process group and returns -2. A timeout is never a success. */
+#define RUN_CMD_TIMED_OUT (-2)
+
+/* How long one Bluetooth path command may take before it is killed (#288).
+   hcitool and hciconfig answer in milliseconds on a healthy radio. A hal call
+   is allowed the timeout its caller asked for, plus BT_HAL_SLACK_MS for the
+   child's own connect and teardown, so a hal that never answers cannot
+   outlast the bound either. */
+#define BT_CMD_TIMEOUT_MS 6000
+#define BT_HAL_SLACK_MS 5000
+#define BT_SCAN_TIMEOUT_MS 20000
+
+static int run_cmd_timed(const char *cmd, char *out, size_t outlen, int timeout_ms) {
+    struct sigaction old_chld, default_chld;
+    int restore_chld = 0;
+    int pipefd[2];
+    pid_t pid;
+    int status = 0, timed_out = 0;
+    size_t used = 0;
+    long long deadline, started;
+
+    if (outlen) out[0] = 0;
+    if (timeout_ms < 1) timeout_ms = 1;
+    if (pipe(pipefd) < 0) return -1;
+
+    memset(&default_chld, 0, sizeof(default_chld));
+    default_chld.sa_handler = SIG_DFL;
+    sigemptyset(&default_chld.sa_mask);
+    if (sigaction(SIGCHLD, NULL, &old_chld) == 0 &&
+        sigaction(SIGCHLD, &default_chld, NULL) == 0) {
+        restore_chld = 1;
+    }
+
+    started = now_unix_ms();
+    pid = fork();
+    if (pid < 0) {
+        if (restore_chld) sigaction(SIGCHLD, &old_chld, NULL);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        /* Its own process group, so the timeout takes the shell and
+           everything the shell started with it. */
+        setpgid(0, 0);
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        if (pipefd[1] > STDERR_FILENO) close(pipefd[1]);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+    setpgid(pid, pid); /* both sides set it, so there is no race */
+    close(pipefd[1]);
+
+    deadline = started + timeout_ms;
+    for (;;) {
+        struct pollfd pfd;
+        long long remaining = deadline - now_unix_ms();
+        char buf[2048];
+        ssize_t got;
+        int rc;
+
+        if (remaining <= 0) {
+            timed_out = 1;
+            break;
+        }
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        rc = poll(&pfd, 1, (int)(remaining > 1000 ? 1000 : remaining));
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) continue;
+        got = read(pipefd[0], buf, sizeof(buf));
+        if (got < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            break;
+        }
+        if (got == 0) break; /* the child closed stdout */
+        if (outlen && used + 1 < outlen) {
+            size_t avail = outlen - 1 - used;
+            size_t take = (size_t)got < avail ? (size_t)got : avail;
+            memcpy(out + used, buf, take);
+            used += take;
+            out[used] = 0;
+        }
+    }
+    if (outlen) out[used] = 0;
+    close(pipefd[0]);
+
+    if (timed_out) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+    }
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (restore_chld) sigaction(SIGCHLD, &old_chld, NULL);
+    if (timed_out) return RUN_CMD_TIMED_OUT;
+    return status;
+}
+
 static void html(FILE *f, const char *s) {
     while (*s) {
         switch (*s) {
@@ -873,26 +1124,28 @@ static int form_checked(const char *body, const char *name) {
 }
 
 static int content_length(const char *headers) {
+    /* Only a real Content-Length header counts: the name must start a
+       header line inside the header block. A substring in the request
+       line, another header's value, or the body must not desync the
+       body framing (B6). */
+    const char *block_end = strstr(headers, "\r\n\r\n");
+    const char *limit = block_end ? block_end + 4 : headers + strlen(headers);
     const char *p = headers;
-    const char *needle = "content-length:";
-    size_t nlen = strlen(needle);
-    while (*p) {
-        size_t i;
-        for (i = 0; i < nlen; i++) {
-            if (!p[i] || tolower((unsigned char)p[i]) != needle[i]) break;
-        }
-        if (i == nlen) {
+    while (p < limit && *p) {
+        const char *eol = strchr(p, '\n');
+        if (!eol || eol >= limit) eol = limit;
+        if ((size_t)(eol - p) >= 15 && strncasecmp(p, "content-length:", 15) == 0) {
+            const char *v = p + 15;
             long value;
             char *end;
-            p += nlen;
-            while (*p == ' ' || *p == '\t') p++;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
             errno = 0;
-            value = strtol(p, &end, 10);
-            if (errno != 0 || end == p || value < 0) return 0;
-            if (value > MAX_REQUEST_BODY) return MAX_REQUEST_BODY + 1;
+            value = strtol(v, &end, 10);
+            if (errno != 0 || end == v || value < 0) return 0;
+            if (value > MAX_IMPORT_BODY) return MAX_IMPORT_BODY + 1;
             return (int)value;
         }
-        p++;
+        p = eol < limit ? eol + 1 : limit;
     }
     return 0;
 }
@@ -949,6 +1202,19 @@ static int base64_decode_text(const char *in, char *out, size_t outlen) {
     return (int)w;
 }
 
+/* Constant-time string equality: the run time depends only on the
+   lengths, never on where the strings first differ (B15). */
+static int ct_streq(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b), n = la > lb ? la : lb, i;
+    unsigned int diff = (la != lb) ? 1u : 0u;
+    for (i = 0; i < n; i++) {
+        unsigned char ca = i < la ? (unsigned char)a[i] : 0;
+        unsigned char cb = i < lb ? (unsigned char)b[i] : 0;
+        diff |= (unsigned int)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
 static int webui_auth_ok(const struct request *req) {
     struct webui_auth_config cfg;
     char decoded[256], expected[256];
@@ -958,7 +1224,7 @@ static int webui_auth_ok(const struct request *req) {
     if (strncasecmp(req->auth, prefix, strlen(prefix)) != 0) return 0;
     if (base64_decode_text(req->auth + strlen(prefix), decoded, sizeof(decoded)) < 0) return 0;
     snprintf(expected, sizeof(expected), "%s:%s", cfg.username, cfg.password);
-    return strcmp(decoded, expected) == 0;
+    return ct_streq(decoded, expected);
 }
 
 static void send_auth_required(int fd) {
@@ -974,6 +1240,15 @@ static void send_auth_required(int fd) {
     send_all(fd, body, strlen(body));
 }
 
+/* Only a real IPv4 answer may be copied into a sockaddr_in (B4). musl's
+   gethostbyname only ever returns AF_INET, so the bad-length case is not
+   reachable with a conforming resolver; the check stays anyway. */
+static int hostent_ipv4_ok(const struct hostent *he) {
+    return he && he->h_addrtype == AF_INET &&
+        he->h_length == (int)sizeof(struct in_addr) &&
+        he->h_addr_list && he->h_addr_list[0];
+}
+
 static int http_get_body(const char *host, const char *path, char **body, size_t max_body, char *err, size_t errlen) {
     struct hostent *he;
     struct sockaddr_in addr;
@@ -986,7 +1261,7 @@ static int http_get_body(const char *host, const char *path, char **body, size_t
     *body = NULL;
     if (errlen) err[0] = 0;
     he = gethostbyname(host);
-    if (!he || !he->h_addr_list || !he->h_addr_list[0]) {
+    if (!hostent_ipv4_ok(he)) {
         snprintf(err, errlen, "dns failed");
         return -1;
     }
@@ -1301,10 +1576,18 @@ static int json_top_string(const char *json, const char *key, char *out, size_t 
     if (!v) return 0;
     if (*v != '"') return -1;
     for (v++; *v && *v != '"'; v++) {
-        if (*v == '\\' || n + 1 >= outlen) return -1;
+        if (*v == '\\' || n + 1 >= outlen) {
+            /* Always terminated, even on failure: callers pass stack
+               buffers that may hold no NUL at all (B1). */
+            if (outlen) out[n] = 0;
+            return -1;
+        }
         out[n++] = *v;
     }
-    if (*v != '"') return -1;
+    if (*v != '"') {
+        if (outlen) out[n] = 0;
+        return -1;
+    }
     out[n] = 0;
     return 1;
 }
@@ -1495,8 +1778,13 @@ static void json_write_string(FILE *f, const char *s) {
 }
 
 static int save_mqtt(const struct mqtt_config *cfg) {
-    FILE *f = fopen(MQTT_CONFIG ".new", "w");
-    if (!f) return -1;
+    /* 0600 from creation: the file holds the broker password (B15). */
+    int fd = open(MQTT_CONFIG ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    FILE *f;
+    if (fd < 0) return -1;
+    fchmod(fd, 0600);
+    f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(MQTT_CONFIG ".new"); return -1; }
     fprintf(f, "{");
     fprintf(f, "\"baseTopic\":"); json_write_string(f, cfg->base_topic); fprintf(f, ",");
     fprintf(f, "\"broker\":{\"host\":"); json_write_string(f, cfg->host);
@@ -1511,10 +1799,8 @@ static int save_mqtt(const struct mqtt_config *cfg) {
     fprintf(f, "\"name\":"); json_write_string(f, cfg->name); fprintf(f, ",");
     fprintf(f, "\"pollSeconds\":%d", cfg->poll_seconds);
     fprintf(f, "}\n");
-    fclose(f);
-    chmod(MQTT_CONFIG ".new", 0600);
-    if (rename(MQTT_CONFIG ".new", MQTT_CONFIG) != 0) return -1;
-    chmod(MQTT_CONFIG, 0600);
+    if (fclose(f) != 0) { unlink(MQTT_CONFIG ".new"); return -1; }
+    if (rename(MQTT_CONFIG ".new", MQTT_CONFIG) != 0) { unlink(MQTT_CONFIG ".new"); return -1; }
     sync();
     return 0;
 }
@@ -1592,8 +1878,13 @@ static int valid_wifi_password(const char *s) {
 }
 
 static int save_wifi(const struct wifi_config *cfg) {
-    FILE *f = fopen(WPA_CONFIG ".new", "w");
-    if (!f) return -1;
+    /* 0600 from creation: the file holds the Wi-Fi PSK (B15). */
+    int fd = open(WPA_CONFIG ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    FILE *f;
+    if (fd < 0) return -1;
+    fchmod(fd, 0600);
+    f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(WPA_CONFIG ".new"); return -1; }
     fprintf(f, "ctrl_interface=/var/run/wpa_supplicant\n");
     fprintf(f, "ap_scan=1\n\n");
     fprintf(f, "network={\n\tssid=");
@@ -1608,10 +1899,8 @@ static int save_wifi(const struct wifi_config *cfg) {
         fprintf(f, "\n");
     }
     fprintf(f, "}\n");
-    fclose(f);
-    chmod(WPA_CONFIG ".new", 0600);
-    if (rename(WPA_CONFIG ".new", WPA_CONFIG) != 0) return -1;
-    chmod(WPA_CONFIG, 0600);
+    if (fclose(f) != 0) { unlink(WPA_CONFIG ".new"); return -1; }
+    if (rename(WPA_CONFIG ".new", WPA_CONFIG) != 0) { unlink(WPA_CONFIG ".new"); return -1; }
     sync();
     return 0;
 }
@@ -1628,10 +1917,16 @@ struct sbuf {
 };
 
 static int sbuf_append(struct sbuf *sb, const char *s, size_t n) {
-    if (sb->len + n + 1 > sb->cap) {
+    size_t need;
+    if (n > SIZE_MAX - sb->len - 1) return -1; /* would wrap (B12) */
+    need = sb->len + n + 1;
+    if (need > sb->cap) {
         size_t cap = sb->cap ? sb->cap : 256;
         char *next;
-        while (cap < sb->len + n + 1) cap *= 2;
+        while (cap < need) {
+            if (cap > SIZE_MAX / 2) { cap = need; break; }
+            cap *= 2;
+        }
         next = (char *)realloc(sb->buf, cap);
         if (!next) return -1;
         sb->buf = next;
@@ -1729,7 +2024,13 @@ static char *redact_json_password(const char *raw) {
     struct sbuf out = {NULL, 0, 0};
     const char *p = raw, *vs, *ve, *se;
     while (find_json_password_value(p, &vs, &ve, &se)) {
-        if (ve == vs) break; /* empty password: nothing to hide */
+        if (ve == vs) {
+            /* Empty password: nothing to hide here, but a later password
+               still needs redacting, so copy this one and keep going. */
+            if (sbuf_append(&out, p, (size_t)(ve - p)) != 0) goto oom;
+            p = ve;
+            continue;
+        }
         if (sbuf_append(&out, p, (size_t)(vs - p)) != 0) goto oom;
         if (sbuf_append(&out, REDACTED_SECRET, strlen(REDACTED_SECRET)) != 0) goto oom;
         p = ve;
@@ -1829,7 +2130,14 @@ static void send_secret_download(int fd, const char *path, const char *filename,
         return;
     }
     redacted = mqtt ? redact_json_password(data) : redact_wpa_psk(data);
-    body = redacted ? redacted : data;
+    if (!redacted) {
+        /* Fail closed: never serve the raw secret when redaction could
+           not run (B3). */
+        free(data);
+        send_text(fd, "500 Internal Server Error", "could not prepare a redacted download\n");
+        return;
+    }
+    body = redacted;
     snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %lu\r\n"
         "Cache-Control: no-store\r\nContent-Disposition: attachment; filename=\"%s\"\r\nConnection: close\r\n\r\n",
@@ -2376,49 +2684,425 @@ static void backup_resources(void) {
 }
 
 static void backup_settings(void) {
-    char cmd[640];
+    char cmd[1536];
+    /* Settings backups hold plaintext secrets (and the Logitech account
+       files, which hold tokens): prune them like the other resource backups
+       (newest few) and keep the copies owner-only (B14). */
+    prune_settings_backups(4);
     snprintf(cmd, sizeof(cmd),
         "mkdir -p " RESOURCE_BACKUP_DIR "; d=" RESOURCE_BACKUP_DIR "/settings_$(date +%%Y%%m%%d_%%H%%M%%S); "
         "mkdir -p \"$d\"; cp " MQTT_CONFIG " " WPA_CONFIG " " CLOUD_BLOCKER_CONFIG " " BT_DEVICE_STORE " "
-        ACTIVITY_RESTRICTIONS " \"$d\" 2>/dev/null");
+        ACTIVITY_RESTRICTIONS " " TIMEZONE_CONFIG " " NTP_SERVERS_CONFIG " " BACKUP_TWO_SCREEN_CONF " "
+        BACKUP_MULTI_REMOTE_CONF " " ACCOUNT_PREFERENCES_FILE " " ACCOUNT_STATEDIGEST_FILE " "
+        ACCOUNT_POLICYMGR_FILE " " RESOURCES_DIR "/Context.json"
+        " \"$d\" 2>/dev/null; chmod 0600 \"$d\"/* 2>/dev/null; chmod 0700 \"$d\" 2>/dev/null");
     system(cmd);
+    prune_settings_backups(5);
 }
 
 /* Activity time restrictions in backups; defined with their API further down. */
-static void bundle_restrictions(FILE *f);
+static char *restrictions_backup_text(void);
 static void send_restrictions_download(int fd);
 static int import_restrictions(const char *payload, int save, char *msg, size_t msglen);
 /* Room for the largest file the limits allow (64 activities x 8 times). */
 #define RESTRICTIONS_IMPORT_MAX (128 * 1024)
 
-static void bundle_value(FILE *f, const char *key, const char *path, int comma) {
-    char *data;
+/* ---- The owner bundle ---------------------------------------------------
+ *
+ * {"format":"harmony-owner-bundle-v3","formatVersion":3,
+ *  "source":{"hubId":"<this hub's /data/codex/hub_id>"},
+ *  "files":{"<member>":"<text, or base64 for .png>", ...}}
+ *
+ * v1 had its members at the top level and v2 moved them under "files"; both
+ * still restore. v3 adds the source hub (so a restore knows whether it comes
+ * back to the same hub) and the members v2 left out: time zone and NTP,
+ * two-screen and multi-remote configs, the remote's settings, favourites,
+ * capabilities and custom backgrounds ("resources/..."), and the Logitech-era
+ * account files ("account/...", which hold tokens). The patched hal_remotes
+ * binary is the installer's, never the bundle's.
+ *
+ * Members are read from the bundle's text in place and decoded one at a
+ * time, so a restore never holds more than the body and one member.     */
+#define BUNDLE_FORMAT_VERSION 3
+#define BUNDLE_FORMAT_NAME "harmony-owner-bundle-v3"
+
+#define BACKUP_RESOURCE_PREFIX "resources/"
+#define BACKUP_ACCOUNT_PREFIX "account/"
+#define BACKUP_MAX_EXTRA_RESOURCES 128
+
+/* A string member of the bundle as it sits in the text: the bytes between
+   the quotes, still escaped. */
+struct bspan {
+    const char *p;
+    size_t n;
+};
+
+static const char *bundle_skip_ws(const char *p) {
+    while (*p && isspace((unsigned char)*p)) p++;
+    return p;
+}
+
+/* p is at an opening quote: the byte after its closing quote, or NULL. */
+static const char *bundle_string_end(const char *p, struct bspan *inner) {
+    const char *start = ++p;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) p++;
+        p++;
+    }
+    if (*p != '"') return NULL;
+    if (inner) {
+        inner->p = start;
+        inner->n = (size_t)(p - start);
+    }
+    return p + 1;
+}
+
+/* Steps over one JSON value of any kind; NULL when it is malformed. */
+static const char *bundle_skip_value(const char *p) {
+    p = bundle_skip_ws(p);
+    if (*p == '"') return bundle_string_end(p, NULL);
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        for (; *p; p++) {
+            if (*p == '"') {
+                p = bundle_string_end(p, NULL);
+                if (!p) return NULL;
+                p--;
+            } else if (*p == '{' || *p == '[') {
+                depth++;
+            } else if (*p == '}' || *p == ']') {
+                if (--depth == 0) return p + 1;
+            }
+        }
+        return NULL;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) p++;
+    return p;
+}
+
+/* Iterates the members of the object that starts at *cursor's '{' (call
+   first with the '{'): the next member whose value is a string, as its key
+   and value spans. 0 at the end of the object or on malformed text. */
+static int bundle_next(const char **cursor, struct bspan *key, struct bspan *val) {
+    const char *p = *cursor;
+    p = bundle_skip_ws(p);
+    if (*p == '{') p++;
+    for (;;) {
+        p = bundle_skip_ws(p);
+        while (*p == ',') p = bundle_skip_ws(p + 1);
+        if (*p != '"') return 0;
+        p = bundle_string_end(p, key);
+        if (!p) return 0;
+        p = bundle_skip_ws(p);
+        if (*p != ':') return 0;
+        p = bundle_skip_ws(p + 1);
+        if (*p == '"') {
+            p = bundle_string_end(p, val);
+            if (!p) return 0;
+            *cursor = p;
+            return 1;
+        }
+        p = bundle_skip_value(p);
+        if (!p) return 0;
+    }
+}
+
+/* Where a bundle's members live: the "files" object (v2, v3), or the top
+   level itself (v1). */
+static const char *bundle_members_root(const char *bundle) {
+    const char *files = json_top_member(bundle, "files");
+    if (files) {
+        files = bundle_skip_ws(files);
+        if (*files == '{') return files;
+    }
+    return bundle_skip_ws(bundle);
+}
+
+static int bundle_key_is(const struct bspan *key, const char *name) {
+    size_t n = strlen(name);
+    return key->n == n && strncmp(key->p, name, n) == 0;
+}
+
+/* The string member `name` (an exact, escape-free key): 1 and its value. */
+static int bundle_member(const char *root, const char *name, struct bspan *val) {
+    const char *cur = root;
+    struct bspan key;
+    while (bundle_next(&cur, &key, val)) {
+        if (bundle_key_is(&key, name)) return 1;
+    }
+    val->p = NULL;
+    val->n = 0;
+    return 0;
+}
+
+/* The member's text with its JSON escapes undone, in a new buffer the caller
+   frees. The decoded text is never longer than the span. */
+static char *bundle_decode(const struct bspan *s, size_t *outlen) {
+    char *out = (char *)malloc(s->n + 1);
+    size_t w = 0, i = 0;
+    if (!out) return NULL;
+    while (i < s->n) {
+        unsigned char c = (unsigned char)s->p[i++];
+        if (c != '\\' || i >= s->n) {
+            out[w++] = (char)c;
+            continue;
+        }
+        c = (unsigned char)s->p[i++];
+        switch (c) {
+        case 'n': out[w++] = '\n'; break;
+        case 't': out[w++] = '\t'; break;
+        case 'r': out[w++] = '\r'; break;
+        case 'b': out[w++] = '\b'; break;
+        case 'f': out[w++] = '\f'; break;
+        case 'u': {
+            unsigned long cp = 0;
+            int k, ok = 1;
+            for (k = 0; k < 4 && ok; k++) {
+                int h = i + (size_t)k < s->n ? s->p[i + (size_t)k] : -1;
+                if (h >= '0' && h <= '9') cp = cp * 16 + (unsigned long)(h - '0');
+                else if (h >= 'a' && h <= 'f') cp = cp * 16 + (unsigned long)(h - 'a' + 10);
+                else if (h >= 'A' && h <= 'F') cp = cp * 16 + (unsigned long)(h - 'A' + 10);
+                else ok = 0;
+            }
+            if (!ok) { out[w++] = 'u'; break; }
+            i += 4;
+            /* A surrogate pair is one code point. */
+            if (cp >= 0xd800 && cp < 0xdc00 && i + 6 <= s->n && s->p[i] == '\\' && s->p[i + 1] == 'u') {
+                unsigned long lo = 0;
+                int good = 1;
+                for (k = 0; k < 4; k++) {
+                    int h = s->p[i + 2 + (size_t)k];
+                    if (h >= '0' && h <= '9') lo = lo * 16 + (unsigned long)(h - '0');
+                    else if (h >= 'a' && h <= 'f') lo = lo * 16 + (unsigned long)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') lo = lo * 16 + (unsigned long)(h - 'A' + 10);
+                    else good = 0;
+                }
+                if (good && lo >= 0xdc00 && lo < 0xe000) {
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                    i += 6;
+                }
+            }
+            if (cp < 0x80) {
+                out[w++] = (char)cp;
+            } else if (cp < 0x800) {
+                out[w++] = (char)(0xc0 | (cp >> 6));
+                out[w++] = (char)(0x80 | (cp & 0x3f));
+            } else if (cp < 0x10000) {
+                out[w++] = (char)(0xe0 | (cp >> 12));
+                out[w++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+                out[w++] = (char)(0x80 | (cp & 0x3f));
+            } else {
+                out[w++] = (char)(0xf0 | (cp >> 18));
+                out[w++] = (char)(0x80 | ((cp >> 12) & 0x3f));
+                out[w++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+                out[w++] = (char)(0x80 | (cp & 0x3f));
+            }
+            break;
+        }
+        default: out[w++] = (char)c; break; /* \" \\ \/ */
+        }
+    }
+    out[w] = 0;
+    if (outlen) *outlen = w;
+    return out;
+}
+
+static const char BASE64_DIGITS[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static void bundle_write_base64(FILE *f, const unsigned char *d, size_t n) {
+    size_t i;
+    for (i = 0; i + 2 < n; i += 3) {
+        fputc(BASE64_DIGITS[d[i] >> 2], f);
+        fputc(BASE64_DIGITS[((d[i] & 3) << 4) | (d[i + 1] >> 4)], f);
+        fputc(BASE64_DIGITS[((d[i + 1] & 15) << 2) | (d[i + 2] >> 6)], f);
+        fputc(BASE64_DIGITS[d[i + 2] & 63], f);
+    }
+    if (i + 1 == n) {
+        fputc(BASE64_DIGITS[d[i] >> 2], f);
+        fputc(BASE64_DIGITS[(d[i] & 3) << 4], f);
+        fputs("==", f);
+    } else if (i + 2 == n) {
+        fputc(BASE64_DIGITS[d[i] >> 2], f);
+        fputc(BASE64_DIGITS[((d[i] & 3) << 4) | (d[i + 1] >> 4)], f);
+        fputc(BASE64_DIGITS[(d[i + 1] & 15) << 2], f);
+        fputc('=', f);
+    }
+}
+
+/* Base64 text (whitespace allowed) to bytes in a new buffer, or NULL. */
+static unsigned char *bundle_decode_base64(const char *in, size_t n, size_t *outlen) {
+    unsigned char *out = (unsigned char *)malloc(n / 4 * 3 + 4);
+    size_t i, w = 0;
+    unsigned int acc = 0;
+    int bits = 0, pad = 0;
+    if (!out) return NULL;
+    for (i = 0; i < n; i++) {
+        const char *at;
+        unsigned char c = (unsigned char)in[i];
+        if (isspace(c)) continue;
+        if (c == '=') { pad++; continue; }
+        if (pad || c == 0 || !(at = strchr(BASE64_DIGITS, c))) {
+            free(out);
+            return NULL;
+        }
+        acc = (acc << 6) | (unsigned int)(at - BASE64_DIGITS);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[w++] = (unsigned char)((acc >> bits) & 0xff);
+        }
+    }
+    if (outlen) *outlen = w;
+    return out;
+}
+
+/* Valid JSON for any text: control characters are \u-escaped, which
+   json_write_string() leaves raw. */
+static void json_write_string_strict(FILE *f, const char *s, size_t n) {
+    size_t i;
+    fputc('"', f);
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') {
+            fputc('\\', f);
+            fputc(c, f);
+        } else if (c == '\n') {
+            fputs("\\n", f);
+        } else if (c == '\r') {
+            fputs("\\r", f);
+        } else if (c == '\t') {
+            fputs("\\t", f);
+        } else if (c < 0x20) {
+            fprintf(f, "\\u%04x", c);
+        } else {
+            fputc(c, f);
+        }
+    }
+    fputc('"', f);
+}
+
+/* The extra files under /data/resources a full backup carries, by exact
+   name: the remote's settings, favourites and content, the capability list,
+   the resource index and the remote's custom background images. */
+static int backup_resource_name_ok(const char *name, int *is_png) {
+    size_t n = strlen(name), i;
+    if (is_png) *is_png = 0;
+    if (n == 0 || n > 120) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (!isalnum(c) && c != '.' && c != '_' && c != '-') return 0;
+    }
+    if (strcmp(name, "Settings.json") == 0 || strcmp(name, "ContentUser.json") == 0 ||
+        strcmp(name, "CapabilityList.json") == 0 || strcmp(name, "index.json") == 0) return 1;
+    if ((strncmp(name, "CD_", 3) == 0 || strncmp(name, "CS_", 3) == 0) && n > 8 &&
+        strcmp(name + n - 5, ".json") == 0) {
+        for (i = 3; i < n - 5; i++) if (!isdigit((unsigned char)name[i])) return 0;
+        return 1;
+    }
+    /* <accountId>_<uuid>.png and its _small.png */
+    if (n > 8 && strcmp(name + n - 4, ".png") == 0 && isdigit((unsigned char)name[0])) {
+        i = 0;
+        while (i < n && isdigit((unsigned char)name[i])) i++;
+        if (i >= n || name[i] != '_') return 0;
+        if (is_png) *is_png = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int backup_name_cmp(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+}
+
+/* The resource index without the Context entry (its etag spells out the
+   account holder's details); the others are image and favourites entries a
+   restore merges back in. A new buffer, or NULL. */
+static char *backup_index_for_export(const char *text) {
+    struct sbuf out = {NULL, 0, 0};
+    const char *cur = bundle_skip_ws(text);
+    struct bspan key, val;
+    int first = 1;
+    if (sbuf_append(&out, "{", 1) != 0) return NULL;
+    while (bundle_next(&cur, &key, &val)) {
+        if (bundle_key_is(&key, "Context")) continue;
+        if ((!first && sbuf_append(&out, ",", 1) != 0) ||
+            sbuf_append(&out, "\"", 1) != 0 || sbuf_append(&out, key.p, key.n) != 0 ||
+            sbuf_append(&out, "\":\"", 3) != 0 || sbuf_append(&out, val.p, val.n) != 0 ||
+            sbuf_append(&out, "\"", 1) != 0) {
+            free(out.buf);
+            return NULL;
+        }
+        first = 0;
+    }
+    if (sbuf_append(&out, "}", 1) != 0) {
+        free(out.buf);
+        return NULL;
+    }
+    return out.buf;
+}
+
+struct bundle_out {
+    FILE *f;
+    int count;
+};
+
+static void bundle_member_start(struct bundle_out *o, const char *key) {
+    if (o->count++) fputc(',', o->f);
+    json_write_string_strict(o->f, key, strlen(key));
+    fputc(':', o->f);
+}
+
+/* A text file as a member; absent files add no member (an empty one would
+   read as "restore nothing" and an old hub as "missing"). With raw_text the
+   member is written even when empty, for the core members every reader
+   expects. */
+static void bundle_emit_file(struct bundle_out *o, const char *key, const char *path, int always) {
     size_t len = 0;
-    if (comma) fputc(',', f);
-    json_write_string(f, key);
-    fputc(':', f);
-    data = read_file_alloc(path, MAX_RESOURCE_FILE, &len);
-    (void)len;
-    json_write_string(f, data ? data : "");
+    char *data = read_file_alloc(path, MAX_RESOURCE_FILE, &len);
+    if (!data && !always) return;
+    bundle_member_start(o, key);
+    json_write_string_strict(o->f, data ? data : "", data ? len : 0);
     free(data);
 }
 
-static void bundle_value_secret(FILE *f, const char *key, const char *path, int comma, int mqtt) {
-    char *data;
+static void bundle_emit_secret_file(struct bundle_out *o, const char *key, const char *path, int mqtt) {
     size_t len = 0;
-    if (comma) fputc(',', f);
-    json_write_string(f, key);
-    fputc(':', f);
-    data = read_file_alloc(path, MAX_RESOURCE_FILE, &len);
-    (void)len;
+    char *data = read_file_alloc(path, MAX_RESOURCE_FILE, &len);
     if (data && !webui_auth_is_enabled()) {
         char *redacted = mqtt ? redact_json_password(data) : redact_wpa_psk(data);
-        if (redacted) {
-            free(data);
-            data = redacted;
-        }
+        free(data);
+        data = redacted; /* NULL: omit the secret rather than bundle it raw (B3) */
+        len = data ? strlen(data) : 0;
     }
-    json_write_string(f, data ? data : "");
+    bundle_member_start(o, key);
+    json_write_string_strict(o->f, data ? data : "", data ? len : 0);
+    free(data);
+}
+
+static void bundle_emit_resource(struct bundle_out *o, const char *name, int is_png) {
+    char path[320], key[160];
+    size_t len = 0;
+    char *data;
+    snprintf(path, sizeof(path), "%s/%s", RESOURCES_DIR, name);
+    data = read_file_alloc(path, MAX_RESOURCE_FILE, &len);
+    if (!data) return;
+    if (strcmp(name, "index.json") == 0) {
+        char *filtered = backup_index_for_export(data);
+        free(data);
+        data = filtered;
+        len = data ? strlen(data) : 0;
+        if (!data) return;
+    }
+    snprintf(key, sizeof(key), BACKUP_RESOURCE_PREFIX "%s", name);
+    bundle_member_start(o, key);
+    if (is_png) {
+        fputc('"', o->f);
+        bundle_write_base64(o->f, (const unsigned char *)data, len);
+        fputc('"', o->f);
+    } else {
+        json_write_string_strict(o->f, data, len);
+    }
     free(data);
 }
 
@@ -2428,27 +3112,80 @@ static void send_bundle_download(int fd) {
         "Cache-Control: no-store\r\n"
         "Content-Disposition: attachment; filename=\"harmony-owner-bundle.json\"\r\n"
         "Connection: close\r\n\r\n";
-    FILE *f;
+    struct bundle_out out;
+    char hub_id[64];
+    char names[BACKUP_MAX_EXTRA_RESOURCES][128];
+    int name_count = 0, i;
+    DIR *dir;
+    struct dirent *ent;
     send_all(fd, hdr, strlen(hdr));
-    f = fdopen(dup(fd), "w");
-    if (!f) return;
-    fputs("{\"format\":\"harmony-owner-bundle-v2\",\"files\":{", f);
-    bundle_value(f, "DeviceList.json", DEVICE_LIST, 0);
-    bundle_value(f, "FunctionList.json", FUNCTION_LIST, 1);
-    bundle_value(f, "ProtocolList.json", PROTOCOL_LIST, 1);
-    bundle_value(f, "ActivityList.json", ACTIVITY_LIST, 1);
-    bundle_value(f, "MapList.json", MAP_LIST, 1);
-    bundle_value(f, "AutomationConfig.json", AUTOMATION_CONFIG, 1);
-    bundle_value_secret(f, "mqtt-config.json", MQTT_CONFIG, 1, 1);
-    bundle_value_secret(f, "wpa_supplicant.conf", WPA_CONFIG, 1, 0);
-    bundle_value(f, "bt-devices.json", BT_DEVICE_STORE, 1);
-    bundle_restrictions(f);
-    fputc(',', f);
-    json_write_string(f, "cloud-blocker.conf");
-    fputc(':', f);
-    json_write_string(f, load_cloud_blocker() ? "1\n" : "0\n");
-    fputs("}}\n", f);
-    fclose(f);
+    out.f = fdopen(dup(fd), "w");
+    out.count = 0;
+    if (!out.f) return;
+    if (!load_hub_id(hub_id, sizeof(hub_id))) hub_id[0] = 0;
+    fprintf(out.f, "{\"format\":\"%s\",\"formatVersion\":%d,\"source\":{\"hubId\":", BUNDLE_FORMAT_NAME,
+        BUNDLE_FORMAT_VERSION);
+    json_write_string_strict(out.f, hub_id, strlen(hub_id));
+    /* The Logitech account files hold sign-in tokens, so like the Wi-Fi PSK
+       and MQTT password they leave the hub only for an authenticated caller:
+       with web sign-in off they are omitted and the bundle says why, so a
+       restore can name them as skipped instead of silently lacking them. */
+    if (!webui_auth_is_enabled()) fputs("},\"accountFiles\":\"omitted-signin-off\",\"files\":{", out.f);
+    else fputs("},\"files\":{", out.f);
+    bundle_emit_file(&out, "DeviceList.json", DEVICE_LIST, 1);
+    bundle_emit_file(&out, "FunctionList.json", FUNCTION_LIST, 1);
+    bundle_emit_file(&out, "ProtocolList.json", PROTOCOL_LIST, 1);
+    bundle_emit_file(&out, "ActivityList.json", ACTIVITY_LIST, 1);
+    bundle_emit_file(&out, "MapList.json", MAP_LIST, 1);
+    bundle_emit_file(&out, "AutomationConfig.json", AUTOMATION_CONFIG, 1);
+    bundle_emit_secret_file(&out, "mqtt-config.json", MQTT_CONFIG, 1);
+    bundle_emit_secret_file(&out, "wpa_supplicant.conf", WPA_CONFIG, 0);
+    bundle_emit_file(&out, "bt-devices.json", BT_DEVICE_STORE, 1);
+    {
+        char *text = restrictions_backup_text();
+        const char *body = text ? text : "{\"version\":1,\"activities\":{}}";
+        bundle_member_start(&out, "activity-restrictions.json");
+        json_write_string_strict(out.f, body, strlen(body));
+        free(text);
+    }
+    {
+        const char *cloud = load_cloud_blocker() ? "1\n" : "0\n";
+        bundle_member_start(&out, "cloud-blocker.conf");
+        json_write_string_strict(out.f, cloud, strlen(cloud));
+    }
+    bundle_emit_file(&out, "timezone.conf", TIMEZONE_CONFIG, 0);
+    bundle_emit_file(&out, "ntp_servers.conf", NTP_SERVERS_CONFIG, 0);
+    bundle_emit_file(&out, "two_screen.conf", BACKUP_TWO_SCREEN_CONF, 0);
+    bundle_emit_file(&out, "multi_remote.conf", BACKUP_MULTI_REMOTE_CONF, 0);
+    dir = opendir(RESOURCES_DIR);
+    if (dir) {
+        while ((ent = readdir(dir)) != NULL && name_count < BACKUP_MAX_EXTRA_RESOURCES) {
+            if (backup_resource_name_ok(ent->d_name, NULL) && strlen(ent->d_name) < sizeof(names[0])) {
+                snprintf(names[name_count++], sizeof(names[0]), "%s", ent->d_name);
+            }
+        }
+        closedir(dir);
+    }
+    qsort(names, (size_t)name_count, sizeof(names[0]), backup_name_cmp);
+    for (i = 0; i < name_count; i++) {
+        int is_png = 0;
+        backup_resource_name_ok(names[i], &is_png);
+        bundle_emit_resource(&out, names[i], is_png);
+    }
+    /* Logitech-era account files: they hold tokens, so a bundle is secret
+       material (the Backup page says so); a restore writes them 0600. They
+       are included only when web sign-in is on (see the accountFiles marker
+       above); with sign-in off anyone on the LAN could download them. */
+    if (webui_auth_is_enabled()) {
+        char path[320];
+        snprintf(path, sizeof(path), "%s/Context.json", RESOURCES_DIR);
+        bundle_emit_file(&out, BACKUP_ACCOUNT_PREFIX "Context.json", path, 0);
+        bundle_emit_file(&out, BACKUP_ACCOUNT_PREFIX "preferences", ACCOUNT_PREFERENCES_FILE, 0);
+        bundle_emit_file(&out, BACKUP_ACCOUNT_PREFIX "statedigest", ACCOUNT_STATEDIGEST_FILE, 0);
+        bundle_emit_file(&out, BACKUP_ACCOUNT_PREFIX "policymgr.json", ACCOUNT_POLICYMGR_FILE, 0);
+    }
+    fputs("}}\n", out.f);
+    fclose(out.f);
 }
 
 static unsigned int resource_hash(const char *data, size_t len) {
@@ -3499,6 +4236,134 @@ out:
     free(request);
 }
 
+/* An input name as a client may send it: 1 to 64 printable bytes, with no
+   quote and no backslash, so it can go into the writer request as it is. */
+static int safe_input_name(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    size_t n = strlen(s);
+    if (n == 0 || n > 64) return 0;
+    while (*p) {
+        if (*p < 32 || *p == 127 || *p == '"' || *p == '\\') return 0;
+        p++;
+    }
+    return 1;
+}
+
+/* What the hub believes each device is on, and the correction that sends
+   nothing (POST and GET /api/device-state, #307).
+   POST {"deviceId":..,"state":"Input","value":"HDMI 2"} goes to codexactivity
+   as SetTrackedState: the engine's tracked input is set and saved, and no
+   infrared, Bluetooth or network command is sent. Its JSON reply is the
+   response body.
+   GET asks codexactivity's Status operation for every tracked input. */
+static void render_device_state_json(int fd, const struct request *req) {
+    char device_id[32], state_name[32], value[96], request_id[96], msg[768], reply[4096];
+    char request[512];
+    int written, rc, device_ok = 0, state_ok = 0, value_ok = 0;
+    FILE *f;
+    device_id[0] = 0;
+    state_name[0] = 0;
+    value[0] = 0;
+    if (req->body) {
+        device_ok = json_top_string(req->body, "deviceId", device_id, sizeof(device_id));
+        state_ok = json_top_string(req->body, "state", state_name, sizeof(state_name));
+        value_ok = json_top_string(req->body, "value", value, sizeof(value));
+    }
+    if (device_ok != 1 || state_ok != 1 || value_ok != 1 ||
+        !safe_device_id(device_id) || strcmp(state_name, "Input") != 0 ||
+        !safe_input_name(value)) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"body must contain a numeric deviceId, the state \\\"Input\\\" and the name of an input\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-%s",
+        (long)getpid(), (long)time(NULL), device_id);
+    written = snprintf(request, sizeof(request),
+        "{\"id\":\"%s\",\"op\":\"SetTrackedState\",\"deviceId\":\"%s\",\"state\":\"Input\",\"value\":\"%s\"}",
+        request_id, device_id, value);
+    if (written < 0 || (size_t)written >= sizeof(request)) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"that request was too long\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    reply[0] = 0;
+    msg[0] = 0;
+    rc = offline_writer_request(request, (size_t)written, request_id,
+        reply, sizeof(reply), msg, sizeof(msg));
+    if (reply[0] == '{') {
+        f = send_json_start(fd, rc == 0 ? "200 OK" : "422 Unprocessable Entity");
+        if (f) {
+            fputs(reply, f);
+            fputc('\n', f);
+            fclose(f);
+        }
+    } else {
+        f = send_json_start(fd, "503 Service Unavailable");
+        if (f) {
+            fputs("{\"ok\":false,\"localOnly\":true,\"error\":", f);
+            json_write_string(f, msg[0] ? msg : "The hub did not answer.");
+            fputs("}\n", f);
+            fclose(f);
+        }
+    }
+}
+
+/* GET /api/device-state: {"ok":true,"localOnly":true,"trackedInputs":{...}}
+   with one entry per device the hub tracks, its input or null. Only that
+   member of the writer's Status answer is passed on, so a hub whose other
+   status fields are unhappy still answers the question. */
+static void render_device_state_get_json(int fd) {
+    char request_id[96], msg[768], reply[16384];
+    char request[160];
+    const char *member = NULL, *end = NULL;
+    int written, rc;
+    FILE *f;
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-status",
+        (long)getpid(), (long)time(NULL));
+    written = snprintf(request, sizeof(request), "{\"id\":\"%s\",\"op\":\"Status\"}", request_id);
+    reply[0] = 0;
+    msg[0] = 0;
+    rc = offline_writer_request(request, (size_t)written, request_id,
+        reply, sizeof(reply), msg, sizeof(msg));
+    if (reply[0] == '{') {
+        member = json_top_member(reply, "trackedInputs");
+        if (member && *member == '{') end = find_matching_json(member, '{', '}');
+    }
+    if (member && end) {
+        f = send_json_start(fd, "200 OK");
+        if (f) {
+            fputs("{\"ok\":true,\"localOnly\":true,\"trackedInputs\":", f);
+            fwrite(member, 1, (size_t)(end - member + 1), f);
+            fputs("}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    if (rc == 0 || reply[0] == '{') {
+        /* The writer answered, but not with tracked inputs (an older hub).
+           Say so with an empty map: no device is corrected by this hub. */
+        f = send_json_start(fd, "200 OK");
+        if (f) {
+            fputs("{\"ok\":true,\"localOnly\":true,\"trackedInputs\":{}}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    f = send_json_start(fd, "503 Service Unavailable");
+    if (f) {
+        fputs("{\"ok\":false,\"localOnly\":true,\"error\":", f);
+        json_write_string(f, msg[0] ? msg : "The hub did not answer.");
+        fputs("}\n", f);
+        fclose(f);
+    }
+}
+
 /* A device set the hub already holds must cost nothing: Home Assistant re-sends
    its set whenever it thinks it changed, and each full pass copies every
    resource to flash (JFFS2 GC) and parks the engine in the writer, so remote
@@ -3683,6 +4548,159 @@ static void render_switch2_devices_json(int fd, const struct request *req) {
 
 static void render_webos_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitWebOsDevices", "LG webOS TV");
+}
+
+/* Home-control devices added in the Logitech app (#352). They live in
+   AutomationConfig.json, which Melodious only edited for the #301 key-binding
+   repair; nothing removed a device from it. Both routes go through the
+   offline writer, so the list an app confirms against and the removal it then
+   asks for can never disagree: codexactivity's ListAutomationDevices and
+   CommitRemoveAutomationDevice read the same files and share one scan.
+   The writer's own reply is the response body. Its reply file is read with a
+   32 KB cap, so a truncated answer is refused rather than sent as JSON. */
+#define MAX_AUTOMATION_REPLY 32768
+
+/* An AutomationConfig device id as a client may send it: 1 to 128 printable
+   bytes with no quote and no backslash, so it can go into the writer request
+   as it is. Real ids look like hue-00:17:88:01:0d:67:e5:c8-0b, hueScene-abc or
+   smartthings/z1CW-EWtaebLfRjI_yH5RQ. */
+static int safe_automation_device_id(const char *value) {
+    size_t i, n;
+    if (!value) return 0;
+    n = strlen(value);
+    if (n == 0 || n > 128) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)value[i];
+        if (c < 0x21 || c > 0x7e || c == '"' || c == '\\') return 0;
+    }
+    return 1;
+}
+
+static void send_automation_unavailable(int fd, const char *msg) {
+    FILE *f = send_json_start(fd, "503 Service Unavailable");
+    if (!f) return;
+    fputs("{\"ok\":false,\"localOnly\":true,\"error\":", f);
+    json_write_string(f, msg);
+    fputs("}\n", f);
+    fclose(f);
+}
+
+/* The writer answered, but its reply did not fit the 32 KB the response file
+   is read with. A truncated JSON body would be worse than an error, so an
+   answer that is at the cap or does not end in a closing brace is refused. */
+static int automation_reply_truncated(const char *reply, size_t cap) {
+    size_t n, end;
+    if (!reply || !cap) return 0;
+    n = strlen(reply);
+    if (n + 1 >= cap) return 1;
+    end = n;
+    while (end > 0 && isspace((unsigned char)reply[end - 1])) end--;
+    return end == 0 || reply[end - 1] != '}';
+}
+
+static void render_home_control_devices_json(int fd) {
+    char request_id[96], msg[768], request[192];
+    char *reply = NULL;
+    int written, rc;
+    FILE *f;
+    reply = (char *)malloc(MAX_AUTOMATION_REPLY);
+    if (!reply) {
+        send_automation_unavailable(fd, "not enough memory for the home-control device list");
+        return;
+    }
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-home-control-list",
+        (long)getpid(), (long)time(NULL));
+    written = snprintf(request, sizeof(request),
+        "{\"id\":\"%s\",\"op\":\"ListAutomationDevices\"}", request_id);
+    if (written < 0 || (size_t)written >= sizeof(request)) {
+        free(reply);
+        send_automation_unavailable(fd, "the home-control device list request was too large");
+        return;
+    }
+    reply[0] = 0;
+    msg[0] = 0;
+    /* A read: no backup, and the writer takes the shared lock anyway. */
+    rc = offline_writer_request(request, (size_t)written, request_id,
+        reply, MAX_AUTOMATION_REPLY, msg, sizeof(msg));
+    if (rc == 0 && automation_reply_truncated(reply, MAX_AUTOMATION_REPLY)) {
+        free(reply);
+        send_automation_unavailable(fd,
+            "the hub's home-control device list is too large to send in one answer");
+        return;
+    }
+    if (reply[0] == '{') {
+        f = send_json_start(fd, rc == 0 ? "200 OK" : "422 Unprocessable Entity");
+        if (f) {
+            fputs(reply, f);
+            fputc('\n', f);
+            fclose(f);
+        }
+    } else {
+        send_automation_unavailable(fd,
+            msg[0] ? msg : "The hub couldn't list its home-control devices.");
+    }
+    free(reply);
+}
+
+/* POST /api/home-control/remove {"deviceId":"hue-..","dryRun":false}. Removes
+   the device and every reference to it, and the bridge or account entry when
+   nothing is left on it. codexactivity backs the resources up itself and
+   refuses when it cannot, so no backup is taken here. */
+static void render_home_control_remove_json(int fd, const struct request *req) {
+    char device_id[160], request_id[96], msg[768], request[512];
+    char *reply = NULL;
+    int written, rc, dry_run;
+    size_t device_len;
+    FILE *f;
+    device_id[0] = 0;
+    if (req->body) json_string(req->body, "deviceId", device_id, sizeof(device_id));
+    if (!safe_automation_device_id(device_id)) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"body must contain a home-control deviceId\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    dry_run = req->body ? json_bool(req->body, "dryRun", 0) : 0;
+    device_len = strlen(device_id);
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-%08x",
+        (long)getpid(), (long)time(NULL), resource_hash(device_id, device_len));
+    written = snprintf(request, sizeof(request),
+        "{\"id\":\"%s\",\"op\":\"CommitRemoveAutomationDevice\","
+        "\"deviceId\":\"%s\",\"dryRun\":%s}",
+        request_id, device_id, dry_run ? "true" : "false");
+    if (written < 0 || (size_t)written >= sizeof(request)) {
+        send_automation_unavailable(fd, "the home-control removal request was too large");
+        return;
+    }
+    reply = (char *)malloc(MAX_AUTOMATION_REPLY);
+    if (!reply) {
+        send_automation_unavailable(fd, "not enough memory for the home-control removal");
+        return;
+    }
+    reply[0] = 0;
+    msg[0] = 0;
+    rc = offline_writer_request(request, (size_t)written, request_id,
+        reply, MAX_AUTOMATION_REPLY, msg, sizeof(msg));
+    if (rc == 0 && automation_reply_truncated(reply, MAX_AUTOMATION_REPLY)) {
+        free(reply);
+        send_automation_unavailable(fd,
+            "the hub's answer to the home-control removal is too large to send");
+        return;
+    }
+    if (reply[0] == '{') {
+        f = send_json_start(fd, rc == 0 ? "200 OK" : "422 Unprocessable Entity");
+        if (f) {
+            fputs(reply, f);
+            fputc('\n', f);
+            fclose(f);
+        }
+    } else {
+        send_automation_unavailable(fd,
+            msg[0] ? msg : "The home-control device was not removed.");
+    }
+    free(reply);
 }
 
 /* Nintendo Switch 2 BLE wake beacon (Option C).
@@ -4307,18 +5325,23 @@ static void render_webos_proxy(int fd, const struct request *req, const char *me
     webos_relay(fd, method, path, req->body, body_len);
 }
 
-/* One device's Touch screen: {"deviceId":..,"remove":bool,"dryRun":bool}.
+/* One device's Touch screen: deviceId, remove/dryRun, and optional hardKeys
+   (a patch of key choices) or resetKeys.
    codexactivity builds the screen from the device's commands (or removes
    it), saves MapList with a new etag, reloads the engine and publishes, so
    the Touch pulls it. Its JSON reply is the response body. */
 static void render_device_screen_json(int fd, const struct request *req) {
     char device_id[32], request_id[96], msg[768], reply[4096];
-    char request[256];
-    int written, rc, dry_run, remove;
+    const char *body = req->body ? req->body : "";
+    const char *keys = json_top_member(body, "hardKeys");
+    const char *keys_end = keys && *keys == '{' ? find_matching_json(keys, '{', '}') : NULL;
+    size_t keys_len = keys_end ? (size_t)(keys_end - keys + 1) : 0;
+    size_t request_size = 256 + keys_len;
+    char *request;
+    struct semantic_json_doc doc;
+    int written, rc, dry_run, remove, reset_keys, root;
     FILE *f;
-    device_id[0] = 0;
-    if (req->body) json_string(req->body, "deviceId", device_id, sizeof(device_id));
-    if (!safe_device_id(device_id)) {
+    if (json_top_string(body, "deviceId", device_id, sizeof(device_id)) != 1 || !safe_device_id(device_id)) {
         f = send_json_start(fd, "400 Bad Request");
         if (f) {
             fputs("{\"ok\":false,\"error\":\"body must contain a numeric deviceId\"}\n", f);
@@ -4326,18 +5349,41 @@ static void render_device_screen_json(int fd, const struct request *req) {
         }
         return;
     }
-    dry_run = json_bool(req->body, "dryRun", 0);
-    remove = json_bool(req->body, "remove", 0);
+    dry_run = json_top_bool(body, "dryRun", 0);
+    remove = json_top_bool(body, "remove", 0);
+    reset_keys = json_top_bool(body, "resetKeys", -1);
+    root = semantic_json_parse(&doc, body, req->body_len);
+    free(doc.nodes);
+    if (root < 0 || (keys && !keys_end) || (reset_keys < 0 && json_top_member(body, "resetKeys"))) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"expected valid JSON with hardKeys as an object and resetKeys as a boolean, if supplied\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    request = malloc(request_size);
+    if (!request) {
+        f = send_json_start(fd, "503 Service Unavailable");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"not enough memory to save the remote screen\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
     snprintf(request_id, sizeof(request_id), "%ld-%ld-%s",
         (long)getpid(), (long)time(NULL), device_id);
-    written = snprintf(request, sizeof(request),
-        "{\"id\":\"%s\",\"op\":\"CommitDeviceScreen\",\"deviceId\":\"%s\",\"remove\":%s,\"dryRun\":%s}",
-        request_id, device_id, remove ? "true" : "false", dry_run ? "true" : "false");
+    written = snprintf(request, request_size,
+        "{\"id\":\"%s\",\"op\":\"CommitDeviceScreen\",\"deviceId\":\"%s\",\"remove\":%s,"
+        "\"dryRun\":%s,\"resetKeys\":%s%s%.*s}",
+        request_id, device_id, remove ? "true" : "false", dry_run ? "true" : "false",
+        reset_keys == 1 ? "true" : "false", keys ? ",\"hardKeys\":" : "", (int)keys_len, keys ? keys : "");
     if (!dry_run) backup_resources();
     reply[0] = 0;
     msg[0] = 0;
     rc = offline_writer_request(request, (size_t)written, request_id,
         reply, sizeof(reply), msg, sizeof(msg));
+    free(request);
     if (reply[0] == '{') {
         f = send_json_start(fd, rc == 0 ? "200 OK" : "422 Unprocessable Entity");
         if (f) {
@@ -4633,13 +5679,37 @@ static void render_ha_state_post_json(int fd, const struct request *req) {
         return;
     }
     {
+        /* pos is clamped after every snprintf: snprintf returns the
+           would-be length, so an unchecked += can push pos past
+           stored_cap and turn the memcpy into a heap overflow (B8).
+           Stored rate IPs are JSON-escaped for the same reason. */
         size_t pos = (size_t)snprintf(stored, stored_cap,
             "{\"version\":%ld,\"received\":%ld,\"rates\":[", version, now_sec);
-        for (i = 0; i < rate_count; i++) {
-            pos += (size_t)snprintf(stored + pos, stored_cap - pos,
-                "%s{\"ip\":\"%s\",\"ms\":%lld}", i ? "," : "", rates[i].ip, rates[i].ms);
+        int fits = pos < stored_cap;
+        for (i = 0; fits && i < rate_count; i++) {
+            char *esc_ip = json_escape_alloc(rates[i].ip);
+            if (!esc_ip) fits = 0;
+            else {
+                pos += (size_t)snprintf(stored + pos, stored_cap - pos,
+                    "%s{\"ip\":%s,\"ms\":%lld}", i ? "," : "", esc_ip, rates[i].ms);
+                free(esc_ip);
+                if (pos >= stored_cap) fits = 0;
+            }
         }
-        pos += (size_t)snprintf(stored + pos, stored_cap - pos, "],\"states\":");
+        if (fits) {
+            pos += (size_t)snprintf(stored + pos, stored_cap - pos, "],\"states\":");
+            if (pos >= stored_cap || arr_len > stored_cap - pos - 2) fits = 0;
+        }
+        if (!fits) {
+            free(stored);
+            if (lock_fd >= 0) close(lock_fd);
+            f = send_json_start(fd, "503 Service Unavailable");
+            if (f) {
+                fputs("{\"ok\":false,\"error\":\"not enough memory for Home Assistant state\"}\n", f);
+                fclose(f);
+            }
+            return;
+        }
         memcpy(stored + pos, arr, arr_len);
         pos += arr_len;
         stored[pos++] = '}';
@@ -4798,7 +5868,7 @@ static void render_activity_run_json(int fd, const struct request *req) {
         return;
     }
     if (rc == 0 && engine_code != 200 &&
-        (!json_top_string(reply, "msg", engine_error, sizeof(engine_error)) || !engine_error[0])) {
+        (json_top_string(reply, "msg", engine_error, sizeof(engine_error)) != 1 || !engine_error[0])) {
         snprintf(engine_error, sizeof(engine_error),
             "Harmony activity engine returned code %d.", engine_code);
     }
@@ -6052,6 +7122,12 @@ static void analyze_capture_storage(const char *raw_code, const char *keycode_in
         } else {
             copy_text(summary, summary_len, "Decoded a hex value, but it was not valid for compact storage.");
         }
+    } else if (capture_reply_is_empty(raw_code)) {
+        /* No usable signal: blank, the hub's no-payload wording, or the
+         * timing-less {"cmd":"ir.cap",...} status envelope the websocket
+         * path leaves behind (it drops hal's binary timing tail). */
+        copy_text(mode_out, mode_len, "");
+        copy_text(summary, summary_len, "No IR signal was captured; nothing was stored.");
     } else {
         copy_text(mode_out, mode_len, "raw");
         copy_text(summary, summary_len, "No supported protocol signature found; storing raw timing data.");
@@ -6143,6 +7219,75 @@ static int find_ir_command_span(const char *raw, const char *device_id, const ch
     return -1;
 }
 
+/* Home Assistant devices: the hub's melodious-ha- tag (codexactivity
+ * CommitHaDevices), or a Home Assistant manufacturer on a device the other
+ * melodious writers don't own. Must match isHaDevice() in the web app
+ * (remote-model.js) and HubDevice.isHomeAssistant on Android. Transport
+ * says nothing: every IP device has 64. */
+static int device_is_home_assistant_in_raw(const char *raw, const char *device_id) {
+    const char *p = raw;
+    char *end = NULL;
+    long want_id;
+    if (!raw || !device_id || !device_id[0]) return 0;
+    want_id = strtol(device_id, &end, 10);
+    if (want_id <= 0 || !end || *end) return 0;
+    while ((p = strstr(p, "\"Device\":{")) != NULL) {
+        const char *dev_obj = strchr(p, '{');
+        const char *dev_end = dev_obj ? find_matching_json(dev_obj, '{', '}') : NULL;
+        long id;
+        if (!dev_obj || !dev_end) break;
+        id = json_long_range(dev_obj, dev_end, "Id-", 0);
+        if (id == want_id) {
+            char auto_id[128] = "";
+            char manufacturer[256] = "";
+            const char *auto_key, *colon;
+            int other_owner;
+            (void)json_string_range(dev_obj, dev_end, "Manufacturer", manufacturer, sizeof(manufacturer));
+            auto_key = find_key_range(dev_obj, dev_end, "AutoDetectedDevice");
+            if (auto_key) {
+                colon = strchr(auto_key + strlen("AutoDetectedDevice") + 2, ':');
+                if (colon && colon < dev_end) {
+                    const char *v = colon + 1;
+                    while (v < dev_end && isspace((unsigned char)*v)) v++;
+                    if (v < dev_end && *v == '{') {
+                        const char *auto_end = find_matching_json(v, '{', '}');
+                        if (auto_end && auto_end <= dev_end) {
+                            (void)json_string_range(v, auto_end, "Id", auto_id, sizeof(auto_id));
+                        }
+                    }
+                }
+            }
+            other_owner = strncmp(auto_id, "melodious-androidtv-", sizeof("melodious-androidtv-") - 1) == 0 ||
+                strncmp(auto_id, "melodious-switch2-", sizeof("melodious-switch2-") - 1) == 0 ||
+                strncmp(auto_id, "melodious-webos-", sizeof("melodious-webos-") - 1) == 0 ||
+                strncmp(auto_id, "melodious-bt-", sizeof("melodious-bt-") - 1) == 0;
+            if (strncmp(auto_id, "melodious-ha-", sizeof("melodious-ha-") - 1) == 0) return 1;
+            if (!other_owner && contains_ci(manufacturer, "home assistant")) return 1;
+            return 0;
+        }
+        p = dev_end + 1;
+    }
+    return 0;
+}
+
+/* Whether the engine sends this command as IR: Command.TransportType is the
+ * Device.Transport bitmask (1 IR, 32 Bluetooth, 64 IP). Missing or null is IR,
+ * as for the devices the hub creates; anything without the IR bit is not. */
+static int command_sent_as_ir(const char *obj, const char *obj_end) {
+    const char *p = find_key_range(obj, obj_end, "TransportType");
+    char *end;
+    long v;
+    if (!p) return 1;
+    p = strchr(p + strlen("\"TransportType\""), ':');
+    if (!p || p >= obj_end) return 1;
+    p++;
+    while (p < obj_end && isspace((unsigned char)*p)) p++;
+    if (strncmp(p, "null", 4) == 0) return 1;
+    if (!isdigit((unsigned char)*p)) return 1;
+    v = strtol(p, &end, 10);
+    return v <= 0 || (v & 1) != 0;
+}
+
 static int update_ir_command(const char *device_id, const char *old_name, const char *new_name, const char *mode, const char *protocol_text, const char *nec, const char *keycode, const char *raw_code, char *msg, size_t msglen) {
     char *raw;
     const char *arr, *arr_end, *obj, *obj_end;
@@ -6158,6 +7303,11 @@ static int update_ir_command(const char *device_id, const char *old_name, const 
     }
     if (protocol_id <= 0) protocol_id = 2;
     raw = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &len);
+    if (raw && device_is_home_assistant_in_raw(raw, device_id)) {
+        free(raw);
+        snprintf(msg, msglen, "Commands for this device come from Home Assistant. Rename them there.");
+        return -2;
+    }
     if (!raw || find_device_command_array(raw, device_id, &arr, &arr_end) != 0 ||
         find_ir_command_span(raw, device_id, old_name, &obj, &obj_end) != 0) {
         free(raw);
@@ -6169,6 +7319,16 @@ static int update_ir_command(const char *device_id, const char *old_name, const 
         snprintf(msg, msglen, "Command %s already exists on device %s.", new_name, device_id);
         return -1;
     }
+    /* A command the engine sends over the network or Bluetooth (a Roku's,
+     * TransportType 64) has no IR code: rebuilding it here would store it as
+     * an IR command and drop its network parameters (#324). Deleting it and
+     * adding an IR code stays possible, on purpose. */
+    if (!command_sent_as_ir(obj, obj_end)) {
+        free(raw);
+        snprintf(msg, msglen, "Command %s is sent over the network, not as IR, so it has no IR code to edit. "
+                 "Delete it and learn or import an IR code to replace it.", old_name);
+        return -1;
+    }
     id = json_long_range(obj, obj_end, "Id-", 0);
     if (id <= 0) id = 39000000 + (long)(time(NULL) % 9000000);
     copy_text(effective_mode, sizeof(effective_mode), mode && mode[0] ? mode : "keycode");
@@ -6177,6 +7337,11 @@ static int update_ir_command(const char *device_id, const char *old_name, const 
         if (!raw_code[0]) {
             free(raw);
             snprintf(msg, msglen, "Raw command data is required.");
+            return -1;
+        }
+        if (!is_harmony_raw(raw_code)) {
+            free(raw);
+            snprintf(msg, msglen, "That is not IR timing data, so it was not stored.");
             return -1;
         }
     } else if (strcmp(effective_mode, "nec") == 0) {
@@ -6250,11 +7415,19 @@ static int add_ir_command(const char *device_id, const char *name, const char *m
     auto_mode = strcmp(effective_mode, "auto") == 0;
     if (auto_mode) {
         analyze_capture_storage(raw_code, keycode, nec, protocol_text, effective_mode, sizeof(effective_mode), effective_keycode, sizeof(effective_keycode), effective_nec, sizeof(effective_nec), &protocol_id, storage_note, sizeof(storage_note));
+        if (!effective_mode[0]) {
+            snprintf(msg, msglen, "No IR signal was captured; hold the remote closer and try again.");
+            return -1;
+        }
     }
     code[0] = 0;
     if (strcmp(effective_mode, "raw") == 0) {
         if (!raw_code[0]) {
             snprintf(msg, msglen, "Raw command data is required.");
+            return -1;
+        }
+        if (!is_harmony_raw(raw_code)) {
+            snprintf(msg, msglen, "That is not IR timing data, so it was not stored.");
             return -1;
         }
     } else if (strcmp(effective_mode, "keycode") == 0) {
@@ -7126,6 +8299,31 @@ static void log_ir_note_event(const char *event, const char *source, const char 
     fclose(f);
 }
 
+/* One line per Bluetooth route call: what was asked for, whether a HID
+   control daemon was already running (the app path starts one; a screen
+   remote's own path does not), what hal answered, and what the link looked
+   like before and after. #288 reports a Fire TV that drops the keyboard and a
+   hub that then stops answering; these lines say which half happened. */
+static void log_bt_route(const char *event, const char *action, const char *type,
+                         const char *bdaddr, const char *detail) {
+    struct stat st;
+    FILE *f;
+    if (stat(BT_ROUTE_LOG, &st) == 0 && st.st_size > BT_ROUTE_LOG_MAX_BYTES) {
+        unlink(BT_ROUTE_LOG ".1");
+        rename(BT_ROUTE_LOG, BT_ROUTE_LOG ".1");
+    }
+    f = fopen(BT_ROUTE_LOG, "a");
+    if (!f) return;
+    fputs("{\"ts\":", f); fprintf(f, "%ld", (long)time(NULL));
+    fputs(",\"event\":", f); json_write_string(f, event ? event : "");
+    fputs(",\"action\":", f); json_write_string(f, action ? action : "");
+    fputs(",\"type\":", f); json_write_string(f, type ? type : "");
+    fputs(",\"bdaddr\":", f); json_write_string(f, bdaddr ? bdaddr : "");
+    fputs(",\"detail\":", f); json_write_string(f, detail ? detail : "");
+    fputs("}\n", f);
+    fclose(f);
+}
+
 static int find_ir_bluetooth_target(const char *device_id, char *address, size_t address_len) {
     char *raw, *id_end;
     const char *p;
@@ -7186,7 +8384,7 @@ static int ensure_bt_address_connection(const char *label, const char *address, 
     load_bt_link_key(address);
     if (bt_connection_active(address, connection, sizeof(connection))) {
         snprintf(command, sizeof(command), "hcitool dc '%s' 2>&1", address);
-        run_cmd(command, reply, sizeof(reply));
+        run_cmd_timed(command, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
         usleep(500000);
     }
     snprintf(params, sizeof(params),
@@ -8352,7 +9550,7 @@ static int engine_bt_call(const char *cmd, const char *device_id, char *reply, s
 static void bt_discoverable_off(void) {
     char out[1024];
     unlink(BT_PAIRING_SESSION);
-    run_cmd(BT_DISCOVERABLE_OFF_CMD, out, sizeof(out));
+    run_cmd_timed(BT_DISCOVERABLE_OFF_CMD, out, sizeof(out), BT_CMD_TIMEOUT_MS);
 }
 
 static int spawn_detached(const char *cmd); /* no inherited descriptors */
@@ -8486,13 +9684,65 @@ static void ip_register_done(int fd, const struct pair_target *t, const char *co
 
 /* The engine paired the device (bluetoothpairing answered 200 with its
  * address): DeviceList gets the address for the pre-connect, and the hub
- * stops being discoverable. */
+ * stops being discoverable.
+ *
+ * #308: pairing again from Settings goes through bluetoothunpairing first.
+ * That removes the engine's btAddresses entry but leaves properties.btAddress,
+ * so bluetoothpairing connects to the same address, compares equal, and writes
+ * nothing (device.lua:492-500). The entry the screen remotes need would stay
+ * gone until the next reboot. Put it back now, after every successful pair. */
+static int bt_link_key_present(const char *address);
+
+/* bluetoothd can write linkkeys just after bluetoothpairing answers, and
+ * repair_engine_bt_pairing_records() only records a device BlueZ has a key
+ * for. Retry for a short, bounded time when the key is not there yet. The
+ * child is detached: the pairing reply must not wait on the radio. */
+static void bt_pairing_record_retry(const char *address) {
+    static const unsigned char delays_s[] = {1, 2, 4};
+    char peer[32];
+    pid_t pid;
+    size_t i;
+
+    if (!bt_address_ok(address)) return;
+    snprintf(peer, sizeof(peer), "%s", address);
+    pid = fork();
+    if (pid != 0) return;
+    /* No request descriptors: the reply must end without this child. */
+    setsid();
+    for (i = 0; i < 256; i++) close((int)i);
+    for (i = 0; i < sizeof(delays_s); i++) {
+        sleep(delays_s[i]);
+        if (bt_link_key_present(peer)) {
+            repair_engine_bt_pairing_records();
+            break;
+        }
+    }
+    _exit(0);
+}
+
+/* Rebuild the record right after a successful engine pair. The reply carries
+ * the address the engine connected to; the DeviceList address is the fallback
+ * for a reply that leaves it out. */
+static void bt_pairing_record_after_pair(const struct pair_target *t, const char *reply) {
+    char address[32];
+    const char *paired = t->bt_address;
+
+    if (json_string_range(reply, NULL, "bdaddr", address, sizeof(address)) && bt_address_ok(address)) {
+        paired = address;
+    }
+    repair_engine_bt_pairing_records();
+    /* The engine wrote it, or it is already there, when BlueZ has the key.
+     * Otherwise bluetoothd may not have saved linkkeys yet: retry. */
+    if (bt_address_ok(paired) && !bt_link_key_present(paired)) bt_pairing_record_retry(paired);
+}
+
 static void bt_paired(int fd, const struct pair_target *t, const char *reply) {
     char address[32];
     if (json_string_range(reply, NULL, "bdaddr", address, sizeof(address)) && bt_address_ok(address) &&
         strcasecmp(address, t->bt_address) != 0) {
         device_bt_address_set(t->device_id, address);
     }
+    bt_pairing_record_after_pair(t, reply);
     bt_discoverable_off();
     pairing_marker_remove(t->device_id);
     send_pairing_reply(fd, "200 OK", "done", NULL, NULL);
@@ -9243,9 +10493,205 @@ static void hold_release(const char *hold_id) {
     if (hold_file_exists(hold_id, "lease")) hold_write_file(hold_id, "release", "1");
 }
 
+/* A stored Raw command is Harmony timing text: F<freqHex> then P/S<hex>
+ * mark/space pairs, what harmonyRawFromTimings builds. Anything else –
+ * notably an ir.cap status envelope {"cmd":"ir.cap",...} – can never fire,
+ * so the store paths refuse it instead of saving a dead command. */
+static int is_harmony_raw(const char *s) {
+    size_t n, i;
+    if (!s || s[0] != 'F') return 0;
+    n = strlen(s);
+    if (n < 4 || n > 4096) return 0;
+    i = 1;
+    while (i < n && isxdigit((unsigned char)s[i])) i++;
+    if (i <= 1 || i >= n) return 0;
+    while (i < n) {
+        size_t start;
+        char c = s[i];
+        if (c != 'P' && c != 'S' && c != 'p' && c != 's') return 0;
+        i++;
+        start = i;
+        while (i < n && isxdigit((unsigned char)s[i])) i++;
+        if (i == start) return 0;
+    }
+    return 1;
+}
+
+/* True when an ir.cap reply carries no timing data: blank, the hub's
+ * no-payload wording, an empty data envelope, or a status-only
+ * {"cmd":"ir.cap","code":...} envelope. The websocket path drops hal's
+ * binary timing tail, so a bare status envelope is all that path ever
+ * delivers; it must never be stored as a Raw command. */
+static int capture_reply_is_empty(const char *s) {
+    if (!s) return 1;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (!*s) return 1;
+    if (contains_ci(s, "no payload") || contains_ci(s, "returned no") ||
+        contains_ci(s, "timeout") || contains_ci(s, "timed out")) return 1;
+    if (is_harmony_raw(s)) return 0;
+    if (strstr(s, "G:")) return 0;
+    return 1;
+}
+
+/* Split a codex_hal_ltcp --bin-hex reply ("<json>\nBINHEX:<hex>\n", or plain
+ * JSON when no binary arrived) into its parts. Returns 1 with binary hex,
+ * 0 without, -1 on no reply. */
+static int split_bin_hex_reply(const char *reply, char *json, size_t jsonlen, char *hex, size_t hexlen) {
+    const char *marker, *h;
+    size_t n;
+    if (json && jsonlen) json[0] = 0;
+    if (hex && hexlen) hex[0] = 0;
+    if (!reply) return -1;
+    while (*reply && isspace((unsigned char)*reply)) reply++;
+    if (!*reply) return -1;
+    marker = strstr(reply, "BINHEX:");
+    if (!marker) {
+        if (json && jsonlen) copy_text(json, jsonlen, reply);
+        return 0;
+    }
+    if (json && jsonlen) {
+        n = (size_t)(marker - reply);
+        while (n && isspace((unsigned char)reply[n - 1])) n--;
+        if (n >= jsonlen) n = jsonlen - 1;
+        memcpy(json, reply, n);
+        json[n] = 0;
+    }
+    h = marker + 7;
+    if (hex && hexlen) {
+        size_t w = 0;
+        while (*h && w + 1 < hexlen) {
+            if (!isspace((unsigned char)*h)) hex[w++] = *h;
+            h++;
+        }
+        hex[w] = 0;
+    }
+    return 1;
+}
+
+/* Decode hal's ir.cap u16 timing array into Harmony F...P/S... timing text.
+ * Layout, from hal's ir_read (0x423fa4), its edge sampler (0x423250) and
+ * update_symbol (0x423108); hal samples at 1500 ns per bit and scales every
+ * duration to microseconds:
+ *   word 0  first carrier pulse width (us)
+ *   word 1  first mark (us)
+ *   word 2  carrier pulses in the first mark (a count, not scaled)
+ *   then    S0 M1 S1 M2 ... Mn Tail
+ * Each Sk is mark k PLUS the gap after it (the sampler adds the gap run to
+ * the mark's total), so the space is Sk - Mk. Tail is the bare trailing
+ * silence. A value above 0x8000 goes out as 0x8000 chunks, each followed by
+ * a flag word (0x0000 inside a space, 0x8000 inside a mark), then the
+ * remainder. hal reports no carrier frequency; it is derived the way hal's
+ * own loopback test does: pulses-1 periods span mark0 minus one pulse.
+ * Returns 0 on success. */
+static int hal_timings_to_raw(const unsigned char *bytes, size_t len, char *out, size_t outlen) {
+    unsigned long vals[2100];
+    size_t nvals = 0, wi, nwords, i, pos = 0, nraw = 0;
+    unsigned long pulse_w, mark0, pulses, freq = 38000UL;
+    unsigned long last_mark, pending = 0;
+    int n;
+    if (!bytes || !out || outlen < 8 || (len % 2) != 0) return -1;
+    nwords = len / 2;
+    if (nwords < 4 || nwords > 2050) return -1;
+    pulse_w = ((unsigned long)bytes[0] << 8) | bytes[1];
+    mark0 = ((unsigned long)bytes[2] << 8) | bytes[3];
+    pulses = ((unsigned long)bytes[4] << 8) | bytes[5];
+    if (mark0 == 0 || mark0 > 0xFFFFFUL) return -1;
+    if (pulses > 1 && mark0 > pulse_w) {
+        unsigned long long span = (unsigned long long)(mark0 - pulse_w);
+        unsigned long long f = ((unsigned long long)(pulses - 1) * 1000000ULL + span / 2) / span;
+        if (f >= 10000ULL && f <= 62500ULL) freq = (unsigned long)f;
+    }
+    vals[nvals++] = mark0;
+    last_mark = mark0;
+    /* Undo the 0x8000 chunking; after the header, durations alternate
+     * space, mark, ..., ending on the tail (a space). A space is held until
+     * the next mark proves it was an Sk, not the tail. */
+    for (wi = 3; wi < nwords; wi++) {
+        unsigned long acc = 0, w, dur;
+        int is_mark = (nraw % 2) != 0;
+        for (;;) {
+            w = ((unsigned long)bytes[wi * 2] << 8) | bytes[wi * 2 + 1];
+            if (w == 0x8000UL && wi + 2 < nwords) {
+                unsigned long flag = ((unsigned long)bytes[wi * 2 + 2] << 8) | bytes[wi * 2 + 3];
+                if (flag == (is_mark ? 0x8000UL : 0x0000UL)) {
+                    acc += 0x8000UL;
+                    wi += 2;
+                    continue;
+                }
+            }
+            break;
+        }
+        dur = acc + w;
+        nraw++;
+        if (!is_mark) {
+            pending = dur;
+            continue;
+        }
+        /* pending was S(k) = mark k + gap k. */
+        if (pending <= last_mark) return -1;
+        if (nvals + 2 > sizeof(vals) / sizeof(vals[0])) return -1;
+        vals[nvals++] = pending - last_mark;
+        vals[nvals++] = dur ? dur : 1;
+        last_mark = dur;
+    }
+    /* S0 M1 ... Mn Tail: an odd count; the held space is the bare tail. */
+    if ((nraw % 2) == 0) return -1;
+    if (nvals >= sizeof(vals) / sizeof(vals[0])) return -1;
+    vals[nvals++] = pending ? pending : 1;
+    for (i = 0; i < nvals; i++) {
+        if (vals[i] > 0xFFFFFUL) vals[i] = 0xFFFFFUL;
+    }
+    if ((nvals % 2) != 0) return -1;
+    if (7 + nvals * 6 >= outlen || 7 + nvals * 6 > 4096) return -1;
+    n = snprintf(out, outlen, "F%lX", freq);
+    if (n < 0 || (size_t)n >= outlen) return -1;
+    pos = (size_t)n;
+    for (i = 0; i < nvals; i++) {
+        n = snprintf(out + pos, outlen - pos, "%c%lX", (i % 2 == 0) ? 'P' : 'S', vals[i]);
+        if (n < 0 || (size_t)n >= outlen - pos) return -1;
+        pos += (size_t)n;
+    }
+    return 0;
+}
+
+/* Capture through hal directly: hal's binary timing tail never survives the
+ * websocket path (its sendResponse drops response.data.binary), so ir.cap
+ * over codex_hbus only ever returns the status envelope. Returns 0 with the
+ * Harmony timing text in raw, or -1 when nothing usable arrived. */
+static int capture_ir_via_hal(char *raw, size_t rawlen) {
+    char reply[16384], json[512], hex[9000];
+    unsigned char bytes[4100];
+    size_t nbytes = 0, i;
+    char cmd[256];
+    int split;
+    if (!raw || rawlen < 8) return -1;
+    raw[0] = 0;
+    snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " 'ir.cap' '{\"timeout\":15000}' 20 --bin-hex 2>&1");
+    run_cmd(cmd, reply, sizeof(reply));
+    split = split_bin_hex_reply(reply, json, sizeof(json), hex, sizeof(hex));
+    if (split < 0 || !hex[0] || (strlen(hex) & 1) != 0) return -1;
+    if (strstr(json, "\"code\"") && json_int(json, "code", -1) != 200) return -1;
+    for (i = 0; i < strlen(hex); i += 2) {
+        int hi = hexval(hex[i]), lo = hexval(hex[i + 1]);
+        if (hi < 0 || lo < 0 || nbytes >= sizeof(bytes)) return -1;
+        bytes[nbytes++] = (unsigned char)((hi << 4) | lo);
+    }
+    if (hal_timings_to_raw(bytes, nbytes, raw, rawlen) != 0) return -1;
+    return 0;
+}
+
 static void capture_ir_command_action(char *out, size_t outlen) {
     char hub_id[64];
     char esc_id[128], cmd[512];
+    char hal_raw[4096];
+    /* hal's binary timing tail never survives the websocket path (its
+     * sendResponse drops response.data.binary), so ask hal directly first.
+     * Only a real timing string counts: anything else falls through to the
+     * old path for its diagnostic text, which the store path refuses. */
+    if (capture_ir_via_hal(hal_raw, sizeof(hal_raw)) == 0 && hal_raw[0]) {
+        copy_text(out, outlen, hal_raw);
+        return;
+    }
     if (!load_hub_id(hub_id, sizeof(hub_id))) {
         snprintf(out, outlen, "Hub ID is missing. Re-run the root tool or reinstall with the numeric Hub ID printed as hub_id=...");
         return;
@@ -9306,7 +10752,7 @@ static void page_end(FILE *f) {
         "document.querySelectorAll('[data-view-target]').forEach(b=>b.addEventListener('click',()=>showView(b.dataset.viewTarget)));"
         "showView((location.hash||'#overview').slice(1));"
         "const importFile=$('importFile');if(importFile){importFile.addEventListener('change',()=>{const file=importFile.files&&importFile.files[0];if(!file)return;const reader=new FileReader();reader.onload=()=>{const box=document.querySelector('textarea[name=payload]');if(box)box.value=reader.result||''};reader.readAsText(file);});}"
-        "const cap=$('captureNow');if(cap){cap.addEventListener('click',async()=>{const s=$('captureStatus'),raw=$('captureRaw');try{s.textContent='capturing...';const r=await fetch('/api/capture',{method:'POST'});const j=await r.json();raw.value=j.raw||'';s.textContent=j.raw?'capture received':'no capture payload';}catch(e){s.textContent='capture failed';}});}"
+        "const cap=$('captureNow');if(cap){cap.addEventListener('click',async()=>{const s=$('captureStatus'),raw=$('captureRaw');try{s.textContent='capturing...';const r=await fetch('/api/capture',{method:'POST'});const j=await r.json();raw.value=j.mode?(j.raw||''):'';s.textContent=j.mode?'capture received':'no capture payload';}catch(e){s.textContent='capture failed';}});}"
         "let wizardInventory=null;"
         "function plainText(html){return String(html||'').replace(/<script[\\s\\S]*?<\\/script>/gi,'').replace(/<style[\\s\\S]*?<\\/style>/gi,'').replace(/<[^>]+>/g,' ').replace(/\\s+/g,' ').trim();}"
         "function escHtml(s){return String(s||'').replace(/[&<>\"']/g,c=>c==='&'?'&amp;':c==='<'?'&lt;':c==='>'?'&gt;':c==='\"'?'&quot;':'&#39;');}"
@@ -9318,7 +10764,7 @@ static void page_end(FILE *f) {
         "function keyProtocol(k){return /MemorexO1/i.test(k||'')?'679':'2';}"
         "function extractKeycode(t){const m=String(t||'').match(/G:[^\\r\\n\"'<>]+?:\\d+/);return m?m[0].replace(/,$/,'').trim():'';}"
         "function extractNecHex(t){t=String(t||'').trim();let m=t.match(/^0x([0-9a-f]{1,8})$/i)||t.match(/^([0-9a-f]{1,8})$/i);if(m)return m[1].toUpperCase();m=t.match(/0x([0-9a-f]{8})(?![0-9a-f])/i);if(m)return m[1].toUpperCase();if(/nec|samsung|toshiba|memorex|protocol|keycode/i.test(t)){m=t.match(/(^|[^0-9a-f])([0-9a-f]{8})(?![0-9a-f])/i);if(m)return m[2].toUpperCase();}return '';}"
-        "function captureLooksEmpty(t){return !String(t||'').trim()||/no payload|returned no|timeout/i.test(t);}"
+        "function captureLooksEmpty(t){t=String(t||'').trim();if(!t||/no payload|returned no|timeout/i.test(t))return true;if(/\"cmd\"\\s*:\\s*\"ir\\.cap\"/i.test(t)&&!/^F[0-9A-F]+(?:[PS][0-9A-F]+)+$/i.test(t)&&t.indexOf('G:')<0)return true;try{const j=JSON.parse(t);if(j&&typeof j==='object'&&'data' in j){const d=j.data;return d==null||(typeof d==='object'&&Object.keys(d).length===0);}}catch(e){}return false;}"
         "function applyCaptureAnalysis(j,text){text=String(text||j?.raw||'').trim();if(captureLooksEmpty(text))return false;const mode=$('wizardMode'),proto=$('wizardProtocol'),raw=$('wizardRaw'),key=$('wizardKeycode'),nec=$('wizardNec');if(raw)raw.value=text;let bestMode=j?.mode||'',bestKey=j?.keycode||'',bestNec=j?.nec||'',note=j?.analysis||'';if(!bestKey)bestKey=extractKeycode(text);if(!bestNec)bestNec=extractNecHex(text);if(bestKey){if(key)key.value=bestKey;if(proto)proto.value=String(j?.protocolId||keyProtocol(bestKey));if(mode)mode.value='keycode';wizStatus('wizardLearnStatus',note||'decoded a compact Harmony code');return true;}if(bestNec){if(nec)nec.value=bestNec;if(key)key.value='';if(proto)proto.value=String(j?.protocolId||keyProtocol(text));if(mode)mode.value='nec';wizStatus('wizardLearnStatus',note||'decoded an NEC-style code');return true;}if(mode)mode.value='raw';wizStatus('wizardLearnStatus',note||'captured timing data; storing as raw replay');return true;}"
         "async function loadWizardInventory(){try{const r=await fetch('/api/inventory');wizardInventory=await r.json();}catch(e){wizardInventory=null;}populateVerifyCommands();}"
         "function selectedDeviceId(id){const el=$(id);return el?el.value:'';}"
@@ -9670,9 +11116,9 @@ static void activity_panel(FILE *f) {
         "<div class='activity-tab-panel active' data-activity-tab-panel='setup'>"
         "<div class='activity-form-grid'><div><label for='activityName'>Activity name</label><input id='activityName' maxlength='96'></div>"
         "<div><label for='activityType'>Activity kind</label><select id='activityType'></select></div>"
-        "<div><label for='activityIcon'>Icon key</label><input id='activityIcon' placeholder='Optional firmware icon'></div>"
         "<div><label for='activityDefaultChannel'>Default channel</label><input id='activityDefaultChannel' placeholder='Optional'></div>"
         "<div><label for='activityDefaultStation'>Default station name</label><input id='activityDefaultStation' placeholder='Optional'></div></div>"
+        "<div id='activityIconField' class='activity-icon-field'></div>"
         "<div class='activity-section-title'><div><h4>Device roles and input routing</h4>"
         "<div class='help'>Roles tell Harmony which device supplies picture, volume, channels, playback, or keyboard input.</div></div>"
         "<button id='activityAddRole' type='button' class='secondary'>Add device role</button></div>"
@@ -9734,6 +11180,7 @@ static void backup_panel(FILE *f) {
     fprintf(f, "<section id='view-backup' data-view='backup' class='section'><div class='section-head'><div><h2>Backup and restore</h2><div class='section-lead'>Download a restore point before large edits, database imports, or network changes. Imports create an automatic timestamped backup first.</div></div></div>");
     fprintf(f, "<div class='grid'><div class='panel'><h3>Download backup</h3><div class='help'>Use Full backup for normal restore points. Use the smaller downloads only when you want one part of the configuration.</div><div class='export-list'>");
     fprintf(f, "<a class='button' href='/export/bundle'>Full backup</a>");
+    if (!webui_auth_is_enabled()) fprintf(f, "<div class='help'>Turn on web sign-in to include your Logitech account files.</div>");
     fprintf(f, "<a class='button' href='/export/devices'>Devices</a>");
     fprintf(f, "<a class='button' href='/export/functions'>Functions</a>");
     fprintf(f, "<a class='button' href='/export/protocols'>Protocols</a>");
@@ -11246,9 +12693,10 @@ static int validate_import_payload(const char *target, const char *payload, char
     }
     if (strcmp(target, "bundle") == 0) {
         if (looks_like_json_object(payload) &&
-            (strstr(payload, "harmony-owner-bundle-v1") || strstr(payload, "harmony-owner-bundle-v2")) &&
+            (strstr(payload, "harmony-owner-bundle-v1") || strstr(payload, "harmony-owner-bundle-v2") ||
+             strstr(payload, "harmony-owner-bundle-v3")) &&
             strstr(payload, "\"DeviceList.json\"")) return 0;
-        snprintf(msg, msglen, "Bundle import must be a harmony-owner-bundle-v1 or v2 JSON export.");
+        snprintf(msg, msglen, "Bundle import must be a harmony-owner-bundle-v1, v2 or v3 JSON export.");
         return -1;
     }
     if (strcmp(target, "wifi") == 0) {
@@ -11293,14 +12741,6 @@ static int validate_import_payload(const char *target, const char *payload, char
     }
     if (strcmp(target, "mqtt") == 0 && (!strstr(payload, "\"broker\"") || !strstr(payload, "\"baseTopic\""))) {
         snprintf(msg, msglen, "MQTT import must contain broker and baseTopic.");
-        return -1;
-    }
-    return 0;
-}
-
-static int bundle_extract(const char *bundle, const char *key, char *out, size_t outlen, char *msg, size_t msglen) {
-    if (!json_string(bundle, key, out, outlen) || !out[0]) {
-        snprintf(msg, msglen, "Bundle is missing %s.", key);
         return -1;
     }
     return 0;
@@ -11445,23 +12885,6 @@ static void render_config_ready_json(int fd) {
     fclose(f);
 }
 
-/* The readiness gate for one import. Answers 503 with the reason and returns
- * 1 (the caller writes nothing) when `target` needs a ready hub, the hub is
- * not ready and the form did not ask to restore anyway. Otherwise returns 0,
- * with *forced set when the restore goes ahead on a hub that was not ready. */
-static int import_readiness_gate(int fd, const char *target, int force, int *forced) {
-    char reason[48], message[256];
-    *forced = 0;
-    if (!import_target_needs_ready_hub(target)) return 0;
-    if (hub_config_ready(reason, sizeof(reason), message, sizeof(message))) return 0;
-    if (force) {
-        *forced = 1;
-        return 0;
-    }
-    render_message(fd, "503 Service Unavailable", message);
-    return 1;
-}
-
 /* After a bundle turned cloud blocking on for a hub in cloud mode: whether
  * the plugin reports local mode and ready within CONFIG_READY_MODE_WAIT_S,
  * which means its blank-hub check has run under the new setting. */
@@ -11478,161 +12901,1023 @@ static int wait_for_local_mode_ready(void) {
     return 0;
 }
 
-static void handle_import_bundle(int fd, const char *payload, int force) {
-    char msg[256] = "";
-    char cloud[32] = "";
-    char *cloud_value;
-    char *devices, *functions, *protocols, *activities, *maps, *automation;
-    char *mqtt, *wifi, *bluetooth, *restrictions;
-    char *mqtt_restored = NULL, *wifi_restored = NULL;
-    const char *mqtt_out = NULL, *wifi_out = NULL;
-    int refused = 0, forced = 0;
-    int is_v2 = strstr(payload, "harmony-owner-bundle-v2") != NULL;
-    devices = (char *)malloc(MAX_REQUEST_BODY);
-    functions = (char *)malloc(MAX_REQUEST_BODY);
-    protocols = (char *)malloc(MAX_REQUEST_BODY);
-    activities = (char *)malloc(MAX_REQUEST_BODY);
-    maps = (char *)malloc(MAX_REQUEST_BODY);
-    automation = (char *)malloc(MAX_REQUEST_BODY);
-    mqtt = (char *)malloc(MAX_REQUEST_BODY);
-    wifi = (char *)malloc(MAX_REQUEST_BODY);
-    bluetooth = (char *)malloc(MAX_REQUEST_BODY);
-    restrictions = (char *)malloc(RESTRICTIONS_IMPORT_MAX);
-    if (!devices || !functions || !protocols || !activities || !maps || !automation ||
-        !mqtt || !wifi || !bluetooth || !restrictions) {
-        snprintf(msg, sizeof(msg), "Not enough memory to import bundle.");
-        goto done;
+static int request_same_origin_json(const struct request *req);
+static void send_cross_site_refused(int fd);
+static int import_lock_take(void);
+
+/* ---- Restoring a backup -------------------------------------------------
+ *
+ * Both front doors (the legacy form POST /import and the raw JSON POST
+ * /api/import) end here. A bundle is checked member by member before the
+ * first write, then restored member by member: each one is decoded into its
+ * own buffer, written, and freed, so the peak is the body plus the biggest
+ * member rather than a buffer per member.                                  */
+
+struct import_opts {
+    int force;        /* restore although the hub is not ready yet */
+    int accounts;     /* also bring the Logitech account files from another hub */
+    int devices_only; /* a bundle: only devices, with their functions and protocols */
+};
+
+enum { IMPORT_SOURCE_UNKNOWN = 0, IMPORT_SOURCE_SAME, IMPORT_SOURCE_OTHER };
+
+struct import_result {
+    int status;      /* 200, or the HTTP status of the refusal */
+    int relation;    /* IMPORT_SOURCE_* of a bundle */
+    int forced;
+    int reboot;      /* something restored only takes effect after a reboot */
+    char msg[512];
+    char restored[768]; /* what came back, one per line */
+    char skipped[768];  /* what was left alone and why, one per line */
+};
+
+static void import_list_add(char *list, size_t cap, const char *item) {
+    size_t n = strlen(list);
+    if (n + 2 >= cap) return;
+    if (n) list[n++] = '\n';
+    snprintf(list + n, cap - n, "%s", item);
+}
+
+static void import_result_init(struct import_result *r) {
+    memset(r, 0, sizeof(*r));
+    r->status = 200;
+}
+
+/* Whether a restore into `target` has to wait for the hub: 1 with the
+ * reason in `message`; otherwise 0, with *forced set when it goes ahead on
+ * a hub that is not ready because the caller asked to. */
+static int import_not_ready(const char *target, int force, int *forced, char *message, size_t message_len) {
+    char reason[48];
+    *forced = 0;
+    if (!import_target_needs_ready_hub(target)) return 0;
+    if (hub_config_ready(reason, sizeof(reason), message, message_len)) return 0;
+    if (force) {
+        *forced = 1;
+        return 0;
     }
-    activities[0] = 0;
-    maps[0] = 0;
-    automation[0] = 0;
-    bluetooth[0] = 0;
-    restrictions[0] = 0;
-    if (bundle_extract(payload, "DeviceList.json", devices, MAX_REQUEST_BODY, msg, sizeof(msg)) != 0 ||
-        bundle_extract(payload, "FunctionList.json", functions, MAX_REQUEST_BODY, msg, sizeof(msg)) != 0 ||
-        bundle_extract(payload, "ProtocolList.json", protocols, MAX_REQUEST_BODY, msg, sizeof(msg)) != 0 ||
-        bundle_extract(payload, "mqtt-config.json", mqtt, MAX_REQUEST_BODY, msg, sizeof(msg)) != 0 ||
-        bundle_extract(payload, "wpa_supplicant.conf", wifi, MAX_REQUEST_BODY, msg, sizeof(msg)) != 0) {
-        goto done;
+    return 1;
+}
+
+static void mkdir_parent(const char *path) {
+    char dir[320];
+    char *p;
+    snprintf(dir, sizeof(dir), "%s", path);
+    for (p = dir + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(dir, 0755);
+            *p = '/';
+        }
     }
-    json_string(payload, "ActivityList.json", activities, MAX_REQUEST_BODY);
-    json_string(payload, "MapList.json", maps, MAX_REQUEST_BODY);
-    json_string(payload, "AutomationConfig.json", automation, MAX_REQUEST_BODY);
-    if (is_v2 && (!activities[0] || !maps[0] || !automation[0])) {
-        snprintf(msg, sizeof(msg), "Version 2 bundle is missing ActivityList, MapList, or AutomationConfig.");
-        goto done;
+}
+
+/* ProtocolIds the device list's commands use, and whether this hub's
+ * ProtocolList defines each (its "Id-"). The ones it does not are why a
+ * devices-only restore leaves network and Home Assistant commands failing
+ * until their protocols come too. Fills `out` with up to 6 of them. */
+static int protocol_list_defines_id(const char *list, const char *id) {
+    const char *p = list;
+    size_t n = strlen(id);
+    while (list && (p = strstr(p, "\"Id-\"")) != NULL) {
+        p += 5;
+        p = bundle_skip_ws(p);
+        if (*p != ':') continue;
+        p = bundle_skip_ws(p + 1);
+        if (*p == '"') p++;
+        if (strncmp(p, id, n) == 0 && !isalnum((unsigned char)p[n])) return 1;
     }
-    if (validate_import_payload("devices", devices, msg, sizeof(msg)) != 0 ||
-        validate_import_payload("functions", functions, msg, sizeof(msg)) != 0 ||
-        validate_import_payload("protocols", protocols, msg, sizeof(msg)) != 0 ||
-        validate_import_payload("mqtt", mqtt, msg, sizeof(msg)) != 0 ||
-        validate_import_payload("wifi", wifi, msg, sizeof(msg)) != 0) {
-        goto done;
+    return 0;
+}
+
+static int devices_missing_protocols(const char *devices, char *out, size_t outlen) {
+    char *list = read_file_alloc(PROTOCOL_LIST, MAX_RESOURCE_FILE, NULL);
+    char seen[64][24];
+    int seen_count = 0, missing = 0, i;
+    const char *p = devices;
+    out[0] = 0;
+    while ((p = strstr(p, "\"ProtocolId\"")) != NULL) {
+        char id[24];
+        size_t n = 0;
+        p += 12;
+        p = bundle_skip_ws(p);
+        if (*p != ':') continue;
+        p = bundle_skip_ws(p + 1);
+        if (*p == '"') p++;
+        while (isdigit((unsigned char)*p) && n < sizeof(id) - 1) id[n++] = *p++;
+        id[n] = 0;
+        if (!n) continue;
+        for (i = 0; i < seen_count; i++) if (strcmp(seen[i], id) == 0) break;
+        if (i < seen_count || seen_count >= 64) continue;
+        snprintf(seen[seen_count++], sizeof(seen[0]), "%s", id);
+        if (!protocol_list_defines_id(list, id)) {
+            if (missing < 6) {
+                size_t used = strlen(out);
+                snprintf(out + used, outlen - used, "%s%s", used ? ", " : "", id);
+            }
+            missing++;
+        }
     }
-    if ((activities[0] && validate_import_payload("activities", activities, msg, sizeof(msg)) != 0) ||
-        (maps[0] && validate_import_payload("maps", maps, msg, sizeof(msg)) != 0) ||
-        (automation[0] && validate_import_payload("automation", automation, msg, sizeof(msg)) != 0)) {
-        goto done;
+    free(list);
+    return missing;
+}
+
+/* Text edits on a JSON object's top-level members, for the account files. */
+static char *json_replace_top_member(const char *json, const char *key, const char *raw) {
+    const char *start = json_top_member(json, key), *end;
+    struct sbuf out = {NULL, 0, 0};
+    if (!start) return NULL;
+    end = bundle_skip_value(start);
+    if (!end) return NULL;
+    if (sbuf_append(&out, json, (size_t)(start - json)) != 0 ||
+        sbuf_append(&out, raw, strlen(raw)) != 0 ||
+        sbuf_append(&out, end, strlen(end)) != 0) {
+        free(out.buf);
+        return NULL;
     }
-    json_string(payload, "bt-devices.json", bluetooth, MAX_REQUEST_BODY);
-    if (bluetooth[0] && validate_import_payload("bluetooth", bluetooth, msg, sizeof(msg)) != 0) {
-        goto done;
+    return out.buf;
+}
+
+/* Every run of digits equal to `from` (not part of a longer number) becomes
+ * `to`: the hub's own numeric id inside the source hub's account files. */
+static char *replace_digit_run(const char *text, const char *from, const char *to) {
+    struct sbuf out = {NULL, 0, 0};
+    size_t flen = strlen(from);
+    const char *p = text;
+    if (!flen) return NULL;
+    while (*p) {
+        if (isdigit((unsigned char)*p)) {
+            const char *q = p;
+            while (isdigit((unsigned char)*q)) q++;
+            if ((size_t)(q - p) == flen && strncmp(p, from, flen) == 0) {
+                if (sbuf_append(&out, to, strlen(to)) != 0) { free(out.buf); return NULL; }
+            } else if (sbuf_append(&out, p, (size_t)(q - p)) != 0) {
+                free(out.buf);
+                return NULL;
+            }
+            p = q;
+        } else if (sbuf_append(&out, p, 1) != 0) {
+            free(out.buf);
+            return NULL;
+        } else {
+            p++;
+        }
     }
-    /* Bundles from before time restrictions have no entry and leave them as they are. */
-    json_string(payload, "activity-restrictions.json", restrictions, RESTRICTIONS_IMPORT_MAX);
-    if (restrictions[0] && validate_import_payload("restrictions", restrictions, msg, sizeof(msg)) != 0) {
-        goto done;
+    if (!out.buf) out.buf = strdup("");
+    return out.buf;
+}
+
+/* The numeric remoteId inside a preferences file, "" when none. */
+static void account_remote_id(const char *prefs, char *out, size_t outlen) {
+    const char *v = json_top_member(prefs, "remoteId");
+    size_t n = 0;
+    out[0] = 0;
+    if (!v) return;
+    if (*v == '"') v++;
+    while (isdigit((unsigned char)*v) && n + 1 < outlen) out[n++] = *v++;
+    out[n] = 0;
+}
+
+/* One member as text in a new buffer (NULL when absent or empty). */
+static char *bundle_member_text(const char *root, const char *key, size_t *len) {
+    struct bspan s;
+    if (!bundle_member(root, key, &s) || !s.n) return NULL;
+    return bundle_decode(&s, len);
+}
+
+static int write_member_file(const char *root, const char *key, const char *path, int secret, int newline) {
+    size_t len = 0;
+    char *data = bundle_member_text(root, key, &len);
+    int rc;
+    if (!data) return -1;
+    mkdir_parent(path);
+    rc = write_file_atomic_ex(path, data, len, newline, secret ? 0600 : 0644);
+    free(data);
+    return rc;
+}
+
+static int bundle_has_member(const char *root, const char *key) {
+    struct bspan s;
+    return bundle_member(root, key, &s) && s.n > 0;
+}
+
+static int config_flag_text_ok(const char *text) {
+    size_t n = 0;
+    if (!text[0]) return 0;
+    for (; text[n]; n++) {
+        if (!isalnum((unsigned char)text[n]) && !isspace((unsigned char)text[n])) return 0;
     }
-    json_string(payload, "cloud-blocker.conf", cloud, sizeof(cloud));
-    cloud_value = trim_payload(cloud);
-    if (cloud_value[0] && validate_import_payload("cloud", cloud_value, msg, sizeof(msg)) != 0) {
-        goto done;
+    return n < 32;
+}
+
+/* timezone.conf is two lines: the IANA name, then the POSIX rule. */
+static int timezone_text_ok(const char *text) {
+    char zone[80], posix[100];
+    const char *nl = strchr(text, '\n');
+    size_t zl = nl ? (size_t)(nl - text) : strlen(text);
+    if (zl == 0 || zl >= sizeof(zone)) return 0;
+    memcpy(zone, text, zl);
+    zone[zl] = 0;
+    snprintf(posix, sizeof(posix), "%s", nl ? nl + 1 : "");
+    chomp(posix);
+    return safe_tz_value(zone, "_+-/", 64) && safe_tz_value(posix, "<>+-,.:/", 80);
+}
+
+static int bundle_check_member(const char *root, const char *key, const char *target,
+                               char *msg, size_t msglen) {
+    struct bspan s;
+    char *text;
+    int rc;
+    if (!bundle_member(root, key, &s) || !s.n) return 0;
+    if (s.n > MAX_RESOURCE_FILE || (strcmp(target, "restrictions") == 0 && s.n > RESTRICTIONS_IMPORT_MAX)) {
+        snprintf(msg, msglen, "%s in the bundle is too large.", key);
+        return -1;
     }
-    /* After the per-file checks, so a malformed bundle gets its own error;
+    text = bundle_decode(&s, NULL);
+    if (!text) {
+        snprintf(msg, msglen, "Not enough memory to import bundle.");
+        return -1;
+    }
+    rc = validate_import_payload(target, text, msg, msglen);
+    free(text);
+    return rc;
+}
+
+/* Checks the v3 members before anything is written, so a damaged image or
+ * config can't leave a restore half done. Unknown names are ignored. */
+static int bundle_check_extras(const char *root, int accounts_apply, char *msg, size_t msglen) {
+    const char *cur = root;
+    struct bspan key, val;
+    while (bundle_next(&cur, &key, &val)) {
+        char name[160], *text;
+        int is_png = 0;
+        if (key.n >= sizeof(name)) continue;
+        memcpy(name, key.p, key.n);
+        name[key.n] = 0;
+        if (strcmp(name, "timezone.conf") == 0 || strcmp(name, "ntp_servers.conf") == 0 ||
+            strcmp(name, "two_screen.conf") == 0 || strcmp(name, "multi_remote.conf") == 0) {
+            if (!val.n) continue;
+            text = bundle_decode(&val, NULL);
+            if (!text) { snprintf(msg, msglen, "Not enough memory to import bundle."); return -1; }
+            if (strcmp(name, "timezone.conf") == 0 && !timezone_text_ok(text)) {
+                snprintf(msg, msglen, "The bundle's time zone is not valid.");
+                free(text);
+                return -1;
+            }
+            if (strcmp(name, "ntp_servers.conf") == 0) {
+                char servers[NTP_SERVERS_MAX * (NTP_HOST_MAX + 1) + 1];
+                if (normalize_ntp_servers(text, servers, sizeof(servers)) < 0) {
+                    snprintf(msg, msglen, "The bundle's NTP servers are not valid.");
+                    free(text);
+                    return -1;
+                }
+            }
+            if (name[0] == 't' && name[1] == 'w' && name[2] == 'o' && !config_flag_text_ok(text)) {
+                snprintf(msg, msglen, "The bundle's two-screen setting is not valid.");
+                free(text);
+                return -1;
+            }
+            if (name[0] == 'm' && !config_flag_text_ok(text)) {
+                snprintf(msg, msglen, "The bundle's multi-remote setting is not valid.");
+                free(text);
+                return -1;
+            }
+            free(text);
+        } else if (strncmp(name, BACKUP_RESOURCE_PREFIX, strlen(BACKUP_RESOURCE_PREFIX)) == 0) {
+            const char *file = name + strlen(BACKUP_RESOURCE_PREFIX);
+            if (!backup_resource_name_ok(file, &is_png) || !val.n) continue;
+            if (val.n > MAX_RESOURCE_FILE * 4 / 3 + 16) {
+                snprintf(msg, msglen, "%s in the bundle is too large.", name);
+                return -1;
+            }
+            if (is_png) {
+                size_t blen = 0;
+                unsigned char *bin = bundle_decode_base64(val.p, val.n, &blen);
+                int ok = bin && blen > 8 && memcmp(bin, "\x89PNG", 4) == 0;
+                free(bin);
+                if (!ok) {
+                    snprintf(msg, msglen, "%s in the bundle is not a PNG image.", name);
+                    return -1;
+                }
+            } else {
+                text = bundle_decode(&val, NULL);
+                if (!text) { snprintf(msg, msglen, "Not enough memory to import bundle."); return -1; }
+                if (!looks_like_json_object(text)) {
+                    snprintf(msg, msglen, "%s in the bundle must be a JSON object.", name);
+                    free(text);
+                    return -1;
+                }
+                free(text);
+            }
+        } else if (accounts_apply && strncmp(name, BACKUP_ACCOUNT_PREFIX, strlen(BACKUP_ACCOUNT_PREFIX)) == 0) {
+            if (!val.n) continue;
+            text = bundle_decode(&val, NULL);
+            if (!text) { snprintf(msg, msglen, "Not enough memory to import bundle."); return -1; }
+            if (!looks_like_json_object(text)) {
+                snprintf(msg, msglen, "%s in the bundle must be a JSON object.", name);
+                free(text);
+                return -1;
+            }
+            free(text);
+        }
+    }
+    return 0;
+}
+
+/* The resource index is merged, never replaced: the engine keeps the list
+ * entries (DeviceList, MapList, ...) in step with its own files, so only the
+ * entries for files this restore wrote come from the backup. */
+static int resource_index_eligible(const char *key) {
+    char file[160];
+    char path[320];
+    int png = 0;
+    if (strcmp(key, "index") == 0 || strlen(key) > 110) return 0;
+    snprintf(file, sizeof(file), "%s.json", key);
+    if (backup_resource_name_ok(file, &png)) {
+        snprintf(path, sizeof(path), "%s/%s", RESOURCES_DIR, file);
+        return access(path, F_OK) == 0;
+    }
+    snprintf(file, sizeof(file), "%s.png", key);
+    if (backup_resource_name_ok(file, &png)) {
+        snprintf(path, sizeof(path), "%s/%s", RESOURCES_DIR, file);
+        return access(path, F_OK) == 0;
+    }
+    return 0;
+}
+
+static int merge_resource_index(const struct bspan *backup_index) {
+    char index_path[320];
+    char *src = bundle_decode(backup_index, NULL);
+    char *dst;
+    struct sbuf out = {NULL, 0, 0};
+    const char *cur;
+    struct bspan key, val;
+    int count = 0, rc = -1;
+    if (!src) return -1;
+    snprintf(index_path, sizeof(index_path), "%s/index.json", RESOURCES_DIR);
+    dst = read_file_alloc(index_path, MAX_RESOURCE_FILE, NULL);
+    if (sbuf_append(&out, "{", 1) != 0) goto done;
+    cur = dst ? bundle_skip_ws(dst) : "{}";
+    while (bundle_next(&cur, &key, &val)) {
+        char name[160];
+        struct bspan other;
+        if (key.n >= sizeof(name)) continue;
+        memcpy(name, key.p, key.n);
+        name[key.n] = 0;
+        /* Replaced by the backup's entry when it has one for a file restored here. */
+        if (resource_index_eligible(name) && bundle_member(src, name, &other)) continue;
+        if ((count++ && sbuf_append(&out, ",", 1) != 0) ||
+            sbuf_append(&out, "\"", 1) != 0 || sbuf_append(&out, key.p, key.n) != 0 ||
+            sbuf_append(&out, "\":\"", 3) != 0 || sbuf_append(&out, val.p, val.n) != 0 ||
+            sbuf_append(&out, "\"", 1) != 0) goto done;
+    }
+    cur = bundle_skip_ws(src);
+    while (bundle_next(&cur, &key, &val)) {
+        char name[160];
+        if (key.n >= sizeof(name)) continue;
+        memcpy(name, key.p, key.n);
+        name[key.n] = 0;
+        if (!resource_index_eligible(name)) continue;
+        if ((count++ && sbuf_append(&out, ",", 1) != 0) ||
+            sbuf_append(&out, "\"", 1) != 0 || sbuf_append(&out, key.p, key.n) != 0 ||
+            sbuf_append(&out, "\":\"", 3) != 0 || sbuf_append(&out, val.p, val.n) != 0 ||
+            sbuf_append(&out, "\"", 1) != 0) goto done;
+    }
+    if (sbuf_append(&out, "}", 1) != 0) goto done;
+    rc = write_file_atomic_ex(index_path, out.buf, out.len, 0, -1);
+done:
+    free(out.buf);
+    free(dst);
+    free(src);
+    return rc;
+}
+
+/* "resources/..." members: the remote's settings, favourites, capabilities,
+ * background images and the resource index (merged last). */
+static void restore_extra_resources(const char *root, struct import_result *r) {
+    const char *cur = root;
+    struct bspan key, val, index_span = {NULL, 0};
+    int count = 0, failed = 0;
+    while (bundle_next(&cur, &key, &val)) {
+        char name[160], path[320];
+        int is_png = 0;
+        size_t len = 0;
+        char *data;
+        if (key.n >= sizeof(name) || key.n <= strlen(BACKUP_RESOURCE_PREFIX) ||
+            strncmp(key.p, BACKUP_RESOURCE_PREFIX, strlen(BACKUP_RESOURCE_PREFIX)) != 0) continue;
+        memcpy(name, key.p + strlen(BACKUP_RESOURCE_PREFIX), key.n - strlen(BACKUP_RESOURCE_PREFIX));
+        name[key.n - strlen(BACKUP_RESOURCE_PREFIX)] = 0;
+        if (!backup_resource_name_ok(name, &is_png) || !val.n) continue;
+        if (strcmp(name, "index.json") == 0) {
+            index_span = val;
+            continue;
+        }
+        data = is_png ? (char *)bundle_decode_base64(val.p, val.n, &len) : bundle_decode(&val, &len);
+        if (!data) { failed++; continue; }
+        snprintf(path, sizeof(path), "%s/%s", RESOURCES_DIR, name);
+        mkdir_parent(path);
+        if (write_file_atomic_ex(path, data, len, 0, -1) == 0) count++;
+        else failed++;
+        free(data);
+    }
+    if (index_span.p && merge_resource_index(&index_span) != 0) failed++;
+    if (count) {
+        import_list_add(r->restored, sizeof(r->restored), "Remote settings, favourites and backgrounds");
+        r->reboot = 1;
+    }
+    if (failed) import_list_add(r->skipped, sizeof(r->skipped),
+        "Some remote settings or backgrounds could not be written");
+}
+
+/* "account/..." members: the Logitech-era account files. Written 0600 and
+ * never logged. Another hub's files keep this hub's own numeric id
+ * (preferences' remoteId, and the id inside its cloudAuth, challengeSecret
+ * and reqChannel), and policymgr.json must come with preferences or the
+ * engine refuses every request offline with 401. */
+static void restore_account_files(const char *root, int relation, const char *src_id, struct import_result *r) {
+    char dst_id[64] = "";
+    char path[320];
+    char *text, *next;
+    size_t len = 0;
+    int have_policy, wrote = 0;
+    int same = relation == IMPORT_SOURCE_SAME;
+    struct bspan s;
+    if (!load_hub_id(dst_id, sizeof(dst_id))) dst_id[0] = 0;
+    /* policymgr.json first: preferences depend on it. */
+    if (bundle_has_member(root, BACKUP_ACCOUNT_PREFIX "policymgr.json")) {
+        if (write_member_file(root, BACKUP_ACCOUNT_PREFIX "policymgr.json", ACCOUNT_POLICYMGR_FILE, 1, 0) == 0) wrote++;
+    }
+    snprintf(path, sizeof(path), "%s/Context.json", RESOURCES_DIR);
+    if (bundle_has_member(root, BACKUP_ACCOUNT_PREFIX "Context.json")) {
+        if (write_member_file(root, BACKUP_ACCOUNT_PREFIX "Context.json", path, 1, 0) == 0) wrote++;
+    }
+    have_policy = access(ACCOUNT_POLICYMGR_FILE, F_OK) == 0;
+    if (bundle_member(root, BACKUP_ACCOUNT_PREFIX "preferences", &s) && s.n) {
+        if (!have_policy) {
+            import_list_add(r->skipped, sizeof(r->skipped),
+                "Logitech account preferences (no policymgr.json came with them: the engine would refuse every request offline)");
+        } else if ((text = bundle_decode(&s, &len)) != NULL) {
+            if (!same) {
+                char source_remote[64];
+                snprintf(source_remote, sizeof(source_remote), "%s", src_id);
+                if (!source_remote[0]) account_remote_id(text, source_remote, sizeof(source_remote));
+                if (!dst_id[0] || !source_remote[0]) {
+                    import_list_add(r->skipped, sizeof(r->skipped),
+                        "Logitech account preferences (this hub's id or the backup's is unknown)");
+                    free(text);
+                    text = NULL;
+                } else {
+                    char *moved = replace_digit_run(text, source_remote, dst_id);
+                    free(text);
+                    text = moved;
+                    if (text) {
+                        /* remoteId stays a number: the engine needs it numeric. */
+                        next = json_replace_top_member(text, "remoteId", dst_id);
+                        if (next) { free(text); text = next; }
+                    }
+                }
+            }
+            if (text) {
+                mkdir_parent(ACCOUNT_PREFERENCES_FILE);
+                if (write_file_atomic_ex(ACCOUNT_PREFERENCES_FILE, text, strlen(text), 0, 0600) == 0) wrote++;
+                free(text);
+            }
+        }
+    }
+    if (bundle_member(root, BACKUP_ACCOUNT_PREFIX "statedigest", &s) && s.n &&
+        (text = bundle_decode(&s, &len)) != NULL) {
+        /* The backup's running activity is not running here: reset it. */
+        static const struct { const char *key, *raw; } RESET[] = {
+            {"activityId", "\"-1\""}, {"activityStatus", "0"}, {"runningZoneList", "[]"},
+            {"runningActivityList", "\"\""},
+        };
+        size_t i;
+        if (!same && dst_id[0] && src_id[0]) {
+            char *moved = replace_digit_run(text, src_id, dst_id);
+            if (moved) { free(text); text = moved; }
+        }
+        for (i = 0; i < sizeof(RESET) / sizeof(RESET[0]); i++) {
+            next = json_replace_top_member(text, RESET[i].key, RESET[i].raw);
+            if (next) { free(text); text = next; }
+        }
+        mkdir_parent(ACCOUNT_STATEDIGEST_FILE);
+        if (write_file_atomic_ex(ACCOUNT_STATEDIGEST_FILE, text, strlen(text), 0, 0600) == 0) wrote++;
+        free(text);
+    }
+    if (wrote) {
+        import_list_add(r->restored, sizeof(r->restored), "Logitech account files");
+        r->reboot = 1;
+    }
+}
+
+static void bundle_restore(const char *bundle, const struct import_opts *o, struct import_result *r) {
+    static const char *const REQUIRED[] = {
+        "DeviceList.json", "FunctionList.json", "ProtocolList.json", "mqtt-config.json", "wpa_supplicant.conf",
+    };
+    const char *root = bundle_members_root(bundle);
+    char format[48] = "", src_id[64] = "", dst_id[64] = "";
+    char cloud[32] = "", *cloud_value;
+    char refusal[256] = "";
+    int version = json_top_int(bundle, "formatVersion", 0);
+    int bundle_accounts, accounts_apply, accounts_omitted = 0, devices_only = o->devices_only, forced = 0;
+    size_t i;
+    struct bspan s;
+    char *text, *mqtt_restored = NULL, *wifi_restored = NULL;
+    const char *mqtt_out, *wifi_out;
+    import_result_init(r);
+    if (!version) {
+        json_top_string(bundle, "format", format, sizeof(format));
+        if (strstr(format, "-v3")) version = 3;
+        else if (strstr(format, "-v2")) version = 2;
+        else version = 1;
+    }
+    /* Which hub it was taken on. */
+    {
+        const char *source = json_top_member(bundle, "source");
+        if (source && *source == '{') {
+            const char *cur = source;
+            struct bspan k, v;
+            while (bundle_next(&cur, &k, &v)) {
+                if (bundle_key_is(&k, "hubId") && v.n && v.n < sizeof(src_id)) {
+                    memcpy(src_id, v.p, v.n);
+                    src_id[v.n] = 0;
+                }
+            }
+        }
+    }
+    if (src_id[0] && load_hub_id(dst_id, sizeof(dst_id))) {
+        r->relation = strcmp(src_id, dst_id) == 0 ? IMPORT_SOURCE_SAME : IMPORT_SOURCE_OTHER;
+    } else {
+        r->relation = IMPORT_SOURCE_UNKNOWN;
+    }
+    bundle_accounts = bundle_has_member(root, BACKUP_ACCOUNT_PREFIX "preferences") ||
+        bundle_has_member(root, BACKUP_ACCOUNT_PREFIX "policymgr.json") ||
+        bundle_has_member(root, BACKUP_ACCOUNT_PREFIX "statedigest") ||
+        bundle_has_member(root, BACKUP_ACCOUNT_PREFIX "Context.json");
+    accounts_apply = !devices_only && bundle_accounts && (r->relation == IMPORT_SOURCE_SAME || o->accounts);
+    /* Exported with web sign-in off: the account files were left out on
+       purpose (the marker says so), so name them as skipped. A bundle that
+       carries the files anyway ignores the marker. */
+    {
+        char marker[32] = "";
+        json_top_string(bundle, "accountFiles", marker, sizeof(marker));
+        accounts_omitted = !bundle_accounts && strcmp(marker, "omitted-signin-off") == 0;
+    }
+
+    /* 1. Presence, without copying anything. */
+    for (i = 0; i < sizeof(REQUIRED) / sizeof(REQUIRED[0]); i++) {
+        if (!bundle_has_member(root, REQUIRED[i])) {
+            r->status = 400;
+            snprintf(r->msg, sizeof(r->msg), "Bundle is missing %s.", REQUIRED[i]);
+            return;
+        }
+    }
+    if (version >= 2 && (!bundle_has_member(root, "ActivityList.json") ||
+            !bundle_has_member(root, "MapList.json") || !bundle_has_member(root, "AutomationConfig.json"))) {
+        r->status = 400;
+        snprintf(r->msg, sizeof(r->msg), "Version 2 bundle is missing ActivityList, MapList, or AutomationConfig.");
+        return;
+    }
+    /* 2. Validation, one member at a time. */
+    if (bundle_check_member(root, "DeviceList.json", "devices", refusal, sizeof(refusal)) != 0 ||
+        bundle_check_member(root, "FunctionList.json", "functions", refusal, sizeof(refusal)) != 0 ||
+        bundle_check_member(root, "ProtocolList.json", "protocols", refusal, sizeof(refusal)) != 0) goto invalid;
+    if (!devices_only) {
+        if (bundle_check_member(root, "mqtt-config.json", "mqtt", refusal, sizeof(refusal)) != 0 ||
+            bundle_check_member(root, "wpa_supplicant.conf", "wifi", refusal, sizeof(refusal)) != 0 ||
+            bundle_check_member(root, "ActivityList.json", "activities", refusal, sizeof(refusal)) != 0 ||
+            bundle_check_member(root, "MapList.json", "maps", refusal, sizeof(refusal)) != 0 ||
+            bundle_check_member(root, "AutomationConfig.json", "automation", refusal, sizeof(refusal)) != 0 ||
+            bundle_check_member(root, "bt-devices.json", "bluetooth", refusal, sizeof(refusal)) != 0 ||
+            /* Bundles from before time restrictions have no entry and leave them as they are. */
+            bundle_check_member(root, "activity-restrictions.json", "restrictions", refusal, sizeof(refusal)) != 0) goto invalid;
+        if (bundle_member(root, "cloud-blocker.conf", &s) && s.n) {
+            text = bundle_decode(&s, NULL);
+            if (text) {
+                snprintf(cloud, sizeof(cloud), "%s", text);
+                free(text);
+            }
+        }
+        cloud_value = trim_payload(cloud);
+        if (cloud_value[0] && validate_import_payload("cloud", cloud_value, refusal, sizeof(refusal)) != 0) goto invalid;
+        if (bundle_check_extras(root, accounts_apply, refusal, sizeof(refusal)) != 0) goto invalid;
+    } else {
+        cloud_value = trim_payload(cloud);
+    }
+    /* 3. After the per-file checks, so a malformed bundle gets its own error;
        before any backup or write. */
-    if (import_readiness_gate(fd, "bundle", force, &forced)) {
-        refused = 1;
-        goto done;
+    if (import_not_ready("bundle", o->force, &forced, refusal, sizeof(refusal))) {
+        r->status = 503;
+        snprintf(r->msg, sizeof(r->msg), "%s", refusal);
+        return;
     }
+    r->forced = forced;
     /* The blank-hub check only runs in local mode. A bundle that turns cloud
        blocking on for a hub in cloud mode saves the blocker first and waits
        for the plugin to run the check under it: with the blocker written
        last, the check would find the restored files, take the hub for one
        that was set up and leave them without index entries. */
-    if (cloud_value[0] && cloud_value_enabled(cloud_value) && config_ready_local_mode() == 0) {
+    if (!devices_only && cloud_value[0] && cloud_value_enabled(cloud_value) && config_ready_local_mode() == 0) {
         if (save_cloud_blocker(1) != 0) {
-            snprintf(msg, sizeof(msg), "Failed to save the cloud blocker setting; nothing was restored.");
-            goto done;
+            r->status = 500;
+            snprintf(r->msg, sizeof(r->msg), "Failed to save the cloud blocker setting; nothing was restored.");
+            return;
         }
-        if (!force && !wait_for_local_mode_ready()) {
-            render_message(fd, "503 Service Unavailable",
+        if (!o->force && !wait_for_local_mode_ready()) {
+            r->status = 503;
+            snprintf(r->msg, sizeof(r->msg),
                 "Cloud blocking is now on, as the backup asks, and the hub is preparing its local "
                 "configuration store. Nothing else was restored yet: restore the backup again in a minute.");
-            refused = 1;
-            goto done;
+            return;
         }
     }
-    /* A redacted backup (exported with sign-in off) keeps the secrets
-       already stored on this hub instead of overwriting them. */
-    mqtt_restored = mqtt_payload_with_restored_password(mqtt);
-    wifi_restored = wifi_payload_with_restored_psk(wifi);
-    mqtt_out = mqtt_restored ? mqtt_restored : mqtt;
-    wifi_out = wifi_restored ? wifi_restored : wifi;
     backup_resources();
     backup_settings();
-    if (write_file_atomic(DEVICE_LIST, devices, strlen(devices)) != 0 ||
-        write_file_atomic(FUNCTION_LIST, functions, strlen(functions)) != 0 ||
-        write_file_atomic(PROTOCOL_LIST, protocols, strlen(protocols)) != 0 ||
-        (activities[0] && write_file_atomic(ACTIVITY_LIST, activities, strlen(activities)) != 0) ||
-        (maps[0] && write_file_atomic(MAP_LIST, maps, strlen(maps)) != 0) ||
-        (automation[0] && write_file_atomic(AUTOMATION_CONFIG, automation, strlen(automation)) != 0) ||
-        write_file_atomic(MQTT_CONFIG, mqtt_out, strlen(mqtt_out)) != 0 ||
-        write_file_atomic(WPA_CONFIG, wifi_out, strlen(wifi_out)) != 0) {
-        snprintf(msg, sizeof(msg), "Failed to import owner bundle.");
-        goto done;
+    /* 4. Restore, one member at a time. */
+    if (write_member_file(root, "DeviceList.json", DEVICE_LIST, 0, 0) != 0 ||
+        write_member_file(root, "FunctionList.json", FUNCTION_LIST, 0, 0) != 0 ||
+        write_member_file(root, "ProtocolList.json", PROTOCOL_LIST, 0, 0) != 0) goto write_failed;
+    import_list_add(r->restored, sizeof(r->restored), "Devices, functions and protocols");
+    if (devices_only) {
+        if (accounts_omitted) import_list_add(r->skipped, sizeof(r->skipped), "Logitech account files (not in this backup)");
+        request_resource_reload_names("all\n");
+        snprintf(r->msg, sizeof(r->msg),
+            "Devices restored with their functions and protocols. Everything else was left as it is.%s",
+            forced ? CONFIG_READY_FORCED_NOTE : "");
+        return;
     }
+    if ((bundle_has_member(root, "ActivityList.json") &&
+            write_member_file(root, "ActivityList.json", ACTIVITY_LIST, 0, 0) != 0) ||
+        (bundle_has_member(root, "MapList.json") &&
+            write_member_file(root, "MapList.json", MAP_LIST, 0, 0) != 0) ||
+        (bundle_has_member(root, "AutomationConfig.json") &&
+            write_member_file(root, "AutomationConfig.json", AUTOMATION_CONFIG, 0, 0) != 0)) goto write_failed;
+    import_list_add(r->restored, sizeof(r->restored), "Activities, button maps and automation");
+    /* A redacted backup (exported with sign-in off) keeps the secrets
+       already stored on this hub instead of overwriting them. */
+    text = bundle_member_text(root, "mqtt-config.json", NULL);
+    if (!text) goto write_failed;
+    mqtt_restored = mqtt_payload_with_restored_password(text);
+    mqtt_out = mqtt_restored ? mqtt_restored : text;
+    if (write_file_atomic_ex(MQTT_CONFIG, mqtt_out, strlen(mqtt_out), 0, 0600) != 0) {
+        free(text);
+        free(mqtt_restored);
+        goto write_failed;
+    }
+    free(text);
+    free(mqtt_restored);
     chmod(MQTT_CONFIG, 0600);
-    chmod(WPA_CONFIG, 0600);
-    if (bluetooth[0] && write_file_atomic(BT_DEVICE_STORE, bluetooth, strlen(bluetooth)) != 0) {
-        snprintf(msg, sizeof(msg), "Bundle imported most files, but failed to save Bluetooth devices.");
-        goto done;
+    import_list_add(r->restored, sizeof(r->restored), "MQTT settings");
+    if (r->relation == IMPORT_SOURCE_OTHER) {
+        import_list_add(r->skipped, sizeof(r->skipped), "Wi-Fi (this hub keeps its own network)");
+    } else {
+        text = bundle_member_text(root, "wpa_supplicant.conf", NULL);
+        if (!text) goto write_failed;
+        wifi_restored = wifi_payload_with_restored_psk(text);
+        wifi_out = wifi_restored ? wifi_restored : text;
+        if (write_file_atomic_ex(WPA_CONFIG, wifi_out, strlen(wifi_out), 0, 0600) != 0) {
+            free(text);
+            free(wifi_restored);
+            goto write_failed;
+        }
+        free(text);
+        free(wifi_restored);
+        chmod(WPA_CONFIG, 0600);
+        import_list_add(r->restored, sizeof(r->restored), "Wi-Fi");
     }
-    if (bluetooth[0]) chmod(BT_DEVICE_STORE, 0644);
-    if (restrictions[0] && import_restrictions(restrictions, 1, msg, sizeof(msg)) != 0) {
-        snprintf(msg, sizeof(msg), "Bundle imported most files, but failed to save the time restrictions.");
-        goto done;
+    if (bundle_has_member(root, "bt-devices.json")) {
+        text = bundle_member_text(root, "bt-devices.json", NULL);
+        if (r->relation == IMPORT_SOURCE_OTHER) {
+            /* Link keys don't transfer: the other hub's pairings are wrong here. */
+            import_list_add(r->skipped, sizeof(r->skipped), "Bluetooth devices (pairings do not transfer between hubs)");
+        } else if (text && write_file_atomic_ex(BT_DEVICE_STORE, text, strlen(text), 0, 0644) != 0) {
+            free(text);
+            r->status = 500;
+            snprintf(r->msg, sizeof(r->msg), "Bundle imported most files, but failed to save Bluetooth devices.");
+            return;
+        } else if (text) {
+            chmod(BT_DEVICE_STORE, 0644);
+            import_list_add(r->restored, sizeof(r->restored), "Bluetooth devices");
+        }
+        free(text);
+    }
+    if (bundle_has_member(root, "activity-restrictions.json")) {
+        text = bundle_member_text(root, "activity-restrictions.json", NULL);
+        if (text && import_restrictions(text, 1, refusal, sizeof(refusal)) != 0) {
+            free(text);
+            r->status = 500;
+            snprintf(r->msg, sizeof(r->msg), "Bundle imported most files, but failed to save the time restrictions.");
+            return;
+        }
+        free(text);
     }
     if (cloud_value[0] && save_cloud_blocker(cloud_value_enabled(cloud_value)) != 0) {
-        snprintf(msg, sizeof(msg), "Bundle imported most files, but failed to save the cloud blocker setting.");
-        goto done;
+        r->status = 500;
+        snprintf(r->msg, sizeof(r->msg), "Bundle imported most files, but failed to save the cloud blocker setting.");
+        return;
+    }
+    /* v3 members. */
+    if (bundle_has_member(root, "timezone.conf") &&
+        write_member_file(root, "timezone.conf", TIMEZONE_CONFIG, 0, 0) == 0) {
+        import_list_add(r->restored, sizeof(r->restored), "Time zone");
+    }
+    if (bundle_has_member(root, "ntp_servers.conf") &&
+        write_member_file(root, "ntp_servers.conf", NTP_SERVERS_CONFIG, 0, 0) == 0) {
+        import_list_add(r->restored, sizeof(r->restored), "NTP servers");
+    }
+    if (bundle_has_member(root, "two_screen.conf") &&
+        write_member_file(root, "two_screen.conf", BACKUP_TWO_SCREEN_CONF, 0, 0) == 0) {
+        import_list_add(r->restored, sizeof(r->restored), "Two-screen setting");
+        r->reboot = 1;
+    }
+    if (bundle_has_member(root, "multi_remote.conf")) {
+        /* Switching multi-remote off is refused while two remotes of one model
+           are paired (the stock hal would hang its radio): never turn it off here. */
+        char *want = bundle_member_text(root, "multi_remote.conf", NULL);
+        char have[16] = "";
+        read_text(BACKUP_MULTI_REMOTE_CONF, have, sizeof(have));
+        chomp(have);
+        if (want) chomp(want);
+        if (want && strcmp(want, "0") == 0 && strcmp(have, "1") == 0) {
+            import_list_add(r->skipped, sizeof(r->skipped), "Multi-remote off (left on: switch it off in Remotes)");
+        } else if (write_member_file(root, "multi_remote.conf", BACKUP_MULTI_REMOTE_CONF, 0, 0) == 0) {
+            import_list_add(r->restored, sizeof(r->restored), "Multi-remote setting");
+            r->reboot = 1;
+        }
+        free(want);
+    }
+    restore_extra_resources(root, r);
+    if (bundle_accounts) {
+        if (accounts_apply) {
+            restore_account_files(root, r->relation, src_id, r);
+        } else {
+            import_list_add(r->skipped, sizeof(r->skipped),
+                "Logitech account files (tick \"Also bring the Logitech account files\" to include them)");
+        }
+    } else if (accounts_omitted) {
+        import_list_add(r->skipped, sizeof(r->skipped), "Logitech account files (not in this backup)");
     }
     request_resource_reload_names("DeviceList\nFunctionList\nProtocolList\nActivityList\nMapList\nAutomationConfig\n");
-    snprintf(msg, sizeof(msg), "Backup bundle imported. Reboot when ready if Wi-Fi settings changed.%s",
+    /* #308: an imported config brings BTAddress but not the engine's pairing
+       record, so every remote with a screen refuses the device. Rebuild what
+       is missing now rather than at the next restart. */
+    repair_engine_bt_pairing_records();
+    snprintf(r->msg, sizeof(r->msg), "Backup bundle imported. Reboot when ready if Wi-Fi settings changed.%s",
         forced ? CONFIG_READY_FORCED_NOTE : "");
+    return;
 
-done:
-    if (!refused) render_page(fd, msg[0] ? msg : "Bundle import failed.");
-    free(devices); free(functions); free(protocols);
-    free(activities); free(maps); free(automation);
-    free(mqtt); free(wifi); free(bluetooth); free(restrictions);
-    free(mqtt_restored); free(wifi_restored);
+invalid:
+    r->status = 400;
+    snprintf(r->msg, sizeof(r->msg), "%s", refusal[0] ? refusal : "Bundle import failed.");
+    return;
+write_failed:
+    r->status = 500;
+    snprintf(r->msg, sizeof(r->msg), "Failed to import owner bundle.");
+}
+
+/* One resource or setting from its own file (a target other than "bundle").
+ * `payload` has been validated. */
+static void import_single_target(const char *target, const char *payload, const struct import_opts *o,
+                                 struct import_result *r) {
+    const char *path = import_path_for_target(target);
+    char msg[256];
+    char *restored = NULL;
+    const char *out = payload;
+    int forced = 0;
+    import_result_init(r);
+    /* After validation, so a malformed file gets its own error; before any write. */
+    if (import_not_ready(target, o->force, &forced, r->msg, sizeof(r->msg))) {
+        r->status = 503;
+        return;
+    }
+    r->forced = forced;
+    if (strcmp(target, "restrictions") == 0) {
+        /* Rewritten from the parsed values, never stored as uploaded. */
+        backup_settings();
+        if (import_restrictions(payload, 1, msg, sizeof(msg)) == 0) {
+            snprintf(r->msg, sizeof(r->msg), "Time restrictions imported. They apply from the next activity start.");
+        } else {
+            r->status = 500;
+            snprintf(r->msg, sizeof(r->msg), "%s", msg);
+        }
+        return;
+    }
+    /* A redacted export (taken with sign-in off) keeps the secret already
+       stored on this hub instead of overwriting it with the placeholder. */
+    if (strcmp(target, "wifi") == 0) restored = wifi_payload_with_restored_psk(payload);
+    else if (strcmp(target, "mqtt") == 0) restored = mqtt_payload_with_restored_password(payload);
+    if (restored) out = restored;
+    if (strcmp(target, "devices") == 0 || strcmp(target, "functions") == 0 ||
+        strcmp(target, "protocols") == 0 || strcmp(target, "activities") == 0 ||
+        strcmp(target, "maps") == 0 || strcmp(target, "automation") == 0) {
+        backup_resources();
+    } else {
+        backup_settings();
+    }
+    if (write_file_atomic(path, out, strlen(out)) != 0) {
+        r->status = 500;
+        snprintf(r->msg, sizeof(r->msg), "Failed to import %s.", import_label_for_target(target));
+        free(restored);
+        return;
+    }
+    free(restored);
+    if (strcmp(target, "mqtt") == 0) {
+        chmod(MQTT_CONFIG, 0600);
+        trigger_mqtt_discover();
+        snprintf(r->msg, sizeof(r->msg), "MQTT settings imported. The bridge will reconnect when it notices the config change.");
+    } else if (strcmp(target, "wifi") == 0) {
+        chmod(WPA_CONFIG, 0600);
+        snprintf(r->msg, sizeof(r->msg), "Wi-Fi settings imported. Reboot when ready to use them.");
+    } else if (strcmp(target, "cloud") == 0) {
+        if (save_cloud_blocker(cloud_value_enabled(payload)) != 0) {
+            r->status = 500;
+            snprintf(r->msg, sizeof(r->msg), "Failed to import cloud blocker setting.");
+        } else {
+            snprintf(r->msg, sizeof(r->msg), "Cloud blocker setting imported and its egress mode applied.");
+        }
+    } else if (strcmp(target, "bluetooth") == 0) {
+        chmod(BT_DEVICE_STORE, 0644);
+        snprintf(r->msg, sizeof(r->msg), "Bluetooth devices imported.");
+    } else {
+        char missing[64] = "";
+        int missing_count = 0;
+        if (strcmp(target, "activities") == 0 || strcmp(target, "maps") == 0 ||
+            strcmp(target, "automation") == 0) {
+            request_resource_reload_names("ActivityList\nMapList\nAutomationConfig\n");
+        } else {
+            /* A device list is only as good as the protocols loaded with it:
+               the engine reads devices first and the protocol table after, so a
+               devices-only (or functions-only) restore asks for the whole,
+               ordered load. Home Assistant and network commands, whose
+               protocols are not the built-in IR ones, then work straight away. */
+            request_resource_reload_names("all\n");
+            if (strcmp(target, "devices") == 0) missing_count = devices_missing_protocols(payload, missing, sizeof(missing));
+        }
+        snprintf(r->msg, sizeof(r->msg), "Imported %s and requested a Harmony resource reload.%s",
+            import_label_for_target(target), forced ? CONFIG_READY_FORCED_NOTE : "");
+        if (missing_count) {
+            size_t used = strlen(r->msg);
+            snprintf(r->msg + used, sizeof(r->msg) - used,
+                " %d protocol%s these devices use %s not on this hub (%s): restore ProtocolList.json too, "
+                "or restore the full backup, or their commands will fail.",
+                missing_count, missing_count == 1 ? "" : "s", missing_count == 1 ? "is" : "are", missing);
+        }
+    }
+    import_list_add(r->restored, sizeof(r->restored), import_label_for_target(target));
+}
+
+static void import_run(const char *target, char *payload, const struct import_opts *o, struct import_result *r) {
+    if (strcmp(target, "bundle") == 0) bundle_restore(payload, o, r);
+    else import_single_target(target, payload, o, r);
+}
+
+static const char *import_relation_name(int relation) {
+    return relation == IMPORT_SOURCE_SAME ? "same-hub" :
+        relation == IMPORT_SOURCE_OTHER ? "other-hub" : "unknown";
+}
+
+/* The result as the summary line the legacy page and the apps show. */
+static void import_result_summary(struct import_result *r) {
+    size_t used = strlen(r->msg);
+    if (r->status != 200) return;
+    if (r->relation == IMPORT_SOURCE_OTHER && used + 4 < sizeof(r->msg)) {
+        snprintf(r->msg + used, sizeof(r->msg) - used,
+            " This backup came from a different hub: this hub kept its own identity and network.");
+        used = strlen(r->msg);
+    }
+    if (r->skipped[0] && used + 4 < sizeof(r->msg)) {
+        char *p;
+        char list[sizeof(r->skipped)];
+        snprintf(list, sizeof(list), "%s", r->skipped);
+        for (p = list; *p; p++) if (*p == '\n') *p = ';';
+        snprintf(r->msg + used, sizeof(r->msg) - used, " Skipped: %s.", list);
+        used = strlen(r->msg);
+    }
+    if (r->reboot && used + 4 < sizeof(r->msg)) {
+        snprintf(r->msg + used, sizeof(r->msg) - used,
+            " Reboot the hub to load the restored remote settings, account files and two-screen setting.");
+    }
+}
+
+static void json_write_lines(FILE *f, const char *lines) {
+    const char *p = lines;
+    int first = 1;
+    fputc('[', f);
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p) : strlen(p);
+        if (!first) fputc(',', f);
+        json_write_string_strict(f, p, n);
+        first = 0;
+        p += n + (nl ? 1 : 0);
+    }
+    fputc(']', f);
+}
+
+static void import_api_status_line(int status, char *out, size_t outlen) {
+    const char *text = status == 200 ? "200 OK" : status == 400 ? "400 Bad Request" :
+        status == 503 ? "503 Service Unavailable" : "500 Internal Server Error";
+    snprintf(out, outlen, "%s", text);
+}
+
+static void send_import_busy(int fd) {
+    FILE *f = send_json_start(fd, "503 Service Unavailable");
+    if (!f) return;
+    fputs("{\"ok\":false,\"reason\":\"busy\",\"error\":\"Another restore is running. Try again in a minute.\"}\n", f);
+    fclose(f);
+}
+
+/* POST /api/import?target=bundle[&force=1][&accounts=1][&only=devices]: the
+ * backup is the raw request body (Content-Type: application/json), so it
+ * needs no URL-encoding and fits MAX_IMPORT_BODY. Answers JSON. */
+static void handle_api_import(int fd, const struct request *req) {
+    char target[64], flag[8], only[16], status_line[40];
+    struct import_opts o;
+    struct import_result r;
+    FILE *f;
+    char *payload;
+    memset(&o, 0, sizeof(o));
+    if (!request_same_origin_json(req)) {
+        send_cross_site_refused(fd);
+        return;
+    }
+    if (req->import_busy) {
+        send_import_busy(fd);
+        return;
+    }
+    query_value(req->path, "target", target, sizeof(target));
+    if (!target[0]) snprintf(target, sizeof(target), "bundle");
+    query_value(req->path, "force", flag, sizeof(flag));
+    o.force = strcmp(flag, "1") == 0;
+    query_value(req->path, "accounts", flag, sizeof(flag));
+    o.accounts = strcmp(flag, "1") == 0;
+    query_value(req->path, "only", only, sizeof(only));
+    o.devices_only = strcmp(only, "devices") == 0;
+    if ((!import_path_for_target(target) && strcmp(target, "bundle") != 0) ||
+        strcmp(target, "wifi") == 0 || strcmp(target, "cloud") == 0) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (!f) return;
+        fputs("{\"ok\":false,\"error\":\"Unknown or unsupported import target. Wi-Fi and the cloud blocker go through /import.\"}\n", f);
+        fclose(f);
+        return;
+    }
+    if (!req->body || !req->body_len) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (!f) return;
+        fputs("{\"ok\":false,\"error\":\"The request has no backup in its body.\"}\n", f);
+        fclose(f);
+        return;
+    }
+    payload = trim_payload(req->body);
+    if (validate_import_payload(target, payload, r.msg, sizeof(r.msg)) != 0) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (!f) return;
+        fputs("{\"ok\":false,\"error\":", f);
+        json_write_string_strict(f, r.msg, strlen(r.msg));
+        fputs("}\n", f);
+        fclose(f);
+        return;
+    }
+    import_run(target, payload, &o, &r);
+    import_result_summary(&r);
+    import_api_status_line(r.status, status_line, sizeof(status_line));
+    f = send_json_start(fd, status_line);
+    if (!f) return;
+    if (r.status == 200) {
+        fputs("{\"ok\":true,\"message\":", f);
+        json_write_string_strict(f, r.msg, strlen(r.msg));
+        fprintf(f, ",\"target\":\"%s\",\"source\":\"%s\",\"forced\":%s,\"rebootRecommended\":%s,\"restored\":",
+            target, import_relation_name(r.relation), r.forced ? "true" : "false", r.reboot ? "true" : "false");
+        json_write_lines(f, r.restored);
+        fputs(",\"skipped\":", f);
+        json_write_lines(f, r.skipped);
+        fputs("}\n", f);
+    } else {
+        fputs("{\"ok\":false,\"error\":", f);
+        json_write_string_strict(f, r.msg, strlen(r.msg));
+        fputs("}\n", f);
+    }
+    fclose(f);
 }
 
 static void handle_import(int fd, const struct request *req) {
-    char target[64], msg[256], force_value[8];
+    char target[64], msg[256], flag[8], only[16];
     char *payload_buf, *payload;
-    const char *path;
-    size_t len;
-    int force, forced = 0;
+    struct import_opts o;
+    struct import_result r;
+    int lock;
     if (req->body_truncated) {
         render_page(fd, "Import payload was too large for this device-side form. Use a smaller file or import one resource at a time.");
         return;
     }
+    memset(&o, 0, sizeof(o));
     form_value(req->body, "target", target, sizeof(target));
-    form_value(req->body, "force", force_value, sizeof(force_value));
-    force = strcmp(force_value, "1") == 0;
-    path = import_path_for_target(target);
-    if (!path && strcmp(target, "bundle") != 0) {
+    form_value(req->body, "force", flag, sizeof(flag));
+    o.force = strcmp(flag, "1") == 0;
+    form_value(req->body, "accounts", flag, sizeof(flag));
+    o.accounts = strcmp(flag, "1") == 0;
+    form_value(req->body, "only", only, sizeof(only));
+    o.devices_only = strcmp(only, "devices") == 0;
+    if (!import_path_for_target(target) && strcmp(target, "bundle") != 0) {
         render_page(fd, "Unknown import target.");
         return;
     }
@@ -11648,78 +13933,17 @@ static void handle_import(int fd, const struct request *req) {
         free(payload_buf);
         return;
     }
-    if (strcmp(target, "bundle") == 0) {
-        handle_import_bundle(fd, payload, force);
+    lock = import_lock_take();
+    if (lock == IMPORT_LOCK_BUSY) {
+        render_message(fd, "503 Service Unavailable", "Another restore is running. Try again in a minute.");
         free(payload_buf);
         return;
     }
-    /* After validation, so a malformed file gets its own error; before any
-       write. The bundle checks inside handle_import_bundle(), after its
-       per-file validation. */
-    if (import_readiness_gate(fd, target, force, &forced)) {
-        free(payload_buf);
-        return;
-    }
-    if (strcmp(target, "restrictions") == 0) {
-        /* Rewritten from the parsed values, never stored as uploaded. */
-        backup_settings();
-        render_page(fd, import_restrictions(payload, 1, msg, sizeof(msg)) == 0
-            ? "Time restrictions imported. They apply from the next activity start." : msg);
-        free(payload_buf);
-        return;
-    }
-    /* A redacted export (taken with sign-in off) keeps the secret already
-       stored on this hub instead of overwriting it with the placeholder. */
-    {
-        char *restored = NULL;
-        const char *out = payload;
-        if (strcmp(target, "wifi") == 0) restored = wifi_payload_with_restored_psk(payload);
-        else if (strcmp(target, "mqtt") == 0) restored = mqtt_payload_with_restored_password(payload);
-        if (restored) out = restored;
-        len = strlen(out);
-        if (strcmp(target, "devices") == 0 || strcmp(target, "functions") == 0 ||
-            strcmp(target, "protocols") == 0 || strcmp(target, "activities") == 0 ||
-            strcmp(target, "maps") == 0 || strcmp(target, "automation") == 0) {
-            backup_resources();
-        } else {
-            backup_settings();
-        }
-        if (write_file_atomic(path, out, len) != 0) {
-            snprintf(msg, sizeof(msg), "Failed to import %s.", import_label_for_target(target));
-            render_page(fd, msg);
-            free(restored);
-            free(payload_buf);
-            return;
-        }
-        free(restored);
-    }
-    if (strcmp(target, "mqtt") == 0) {
-        chmod(MQTT_CONFIG, 0600);
-        trigger_mqtt_discover();
-        render_page(fd, "MQTT settings imported. The bridge will reconnect when it notices the config change.");
-    } else if (strcmp(target, "wifi") == 0) {
-        chmod(WPA_CONFIG, 0600);
-        render_page(fd, "Wi-Fi settings imported. Reboot when ready to use them.");
-    } else if (strcmp(target, "cloud") == 0) {
-        if (save_cloud_blocker(cloud_value_enabled(payload)) != 0) {
-            render_page(fd, "Failed to import cloud blocker setting.");
-        } else {
-            render_page(fd, "Cloud blocker setting imported and its egress mode applied.");
-        }
-    } else if (strcmp(target, "bluetooth") == 0) {
-        chmod(BT_DEVICE_STORE, 0644);
-        render_page(fd, "Bluetooth devices imported.");
-    } else {
-        if (strcmp(target, "activities") == 0 || strcmp(target, "maps") == 0 ||
-            strcmp(target, "automation") == 0) {
-            request_resource_reload_names("ActivityList\nMapList\nAutomationConfig\n");
-        } else {
-            request_resource_reload();
-        }
-        snprintf(msg, sizeof(msg), "Imported %s and requested a Harmony resource reload.%s",
-            import_label_for_target(target), forced ? CONFIG_READY_FORCED_NOTE : "");
-        render_page(fd, msg);
-    }
+    import_run(target, payload, &o, &r);
+    if (lock >= 0) close(lock);
+    import_result_summary(&r);
+    if (r.status == 503) render_message(fd, "503 Service Unavailable", r.msg);
+    else render_page(fd, r.msg[0] ? r.msg : "Import failed.");
     free(payload_buf);
 }
 
@@ -13321,15 +15545,6 @@ static char *restrictions_backup_text(void) {
     return sb.buf;
 }
 
-static void bundle_restrictions(FILE *f) {
-    char *text = restrictions_backup_text();
-    fputc(',', f);
-    json_write_string(f, "activity-restrictions.json");
-    fputc(':', f);
-    json_write_string(f, text ? text : "{\"version\":1,\"activities\":{}}");
-    free(text);
-}
-
 static void send_restrictions_download(int fd) {
     char hdr[512];
     char *text = restrictions_backup_text();
@@ -13561,8 +15776,10 @@ static void render_remote_background_json(int fd) {
     free(settings);
 }
 
-/* GET ?name=<name>: one picture saved on the hub, for the web app's previews. */
-static void render_remote_background_image(int fd, const struct request *req) {
+/* GET ?name=<name>: one image saved on the hub, for the web app's previews.
+   cacheable: let the browser keep it for a day (a remote image's name never
+   gets other content); a missing image is never cached. */
+static void render_remote_image(int fd, const struct request *req, int cacheable) {
     char name[128], path[192], hdr[256];
     char *data;
     size_t len = 0;
@@ -13580,17 +15797,26 @@ static void render_remote_background_image(int fd, const struct request *req) {
     }
     snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: %lu\r\n"
-        "Cache-Control: no-store\r\nConnection: close\r\n\r\n", (unsigned long)len);
+        "Cache-Control: %s\r\nConnection: close\r\n\r\n", (unsigned long)len,
+        cacheable ? "private, max-age=86400" : "no-store");
     send_all(fd, hdr, strlen(hdr));
     send_all(fd, data, len);
     free(data);
 }
 
-/* One base64 PNG member of the request (a data: URL is fine), decoded,
-   checked for its exact size and staged at path. 0, or -1 with msg set. */
-static int stage_remote_png(
-    const struct request *req,
-    const char *key,
+static void render_remote_background_image(int fd, const struct request *req) {
+    render_remote_image(fd, req, 0);
+}
+
+/* Largest side of an image stored for the remote at any size (activity icons
+   and channel logos the desktop app downloaded from Logitech). */
+#define MAX_REMOTE_IMAGE_SIDE 512UL
+
+/* One base64 PNG (a data: URL is fine), decoded, checked and staged at path.
+   want_w/want_h 0: any size up to MAX_REMOTE_IMAGE_SIDE a side.
+   0, or -1 with msg set. */
+static int stage_png_text(
+    const char *text,
     unsigned long want_w,
     unsigned long want_h,
     const char *path,
@@ -13598,16 +15824,15 @@ static int stage_remote_png(
     char *msg,
     size_t msg_len
 ) {
-    char *text = (char *)malloc(req->body_len + 1);
     char *bytes = (char *)malloc(MAX_REMOTE_BACKGROUND + 2);
     const char *b64;
     unsigned long w = 0, h = 0;
     int n, rc = -1;
-    if (!text || !bytes) {
+    if (!bytes) {
         snprintf(msg, msg_len, "Not enough memory on the hub for the %s.", what);
         goto out;
     }
-    if (json_top_string(req->body, key, text, req->body_len + 1) != 1 || !text[0]) {
+    if (!text || !text[0]) {
         snprintf(msg, msg_len, "The %s is missing.", what);
         goto out;
     }
@@ -13633,19 +15858,47 @@ static int stage_remote_png(
         snprintf(msg, msg_len, "The %s isn't a PNG.", what);
         goto out;
     }
-    if (w != want_w || h != want_h) {
+    if (want_w && (w != want_w || h != want_h)) {
         snprintf(msg, msg_len, "The %s must be %lux%lu pixels, not %lux%lu.", what, want_w, want_h, w, h);
         goto out;
     }
-    if (write_file_atomic(path, bytes, (size_t)n) != 0) {
+    if (!want_w && (w < 1 || h < 1 || w > MAX_REMOTE_IMAGE_SIDE || h > MAX_REMOTE_IMAGE_SIDE)) {
+        snprintf(msg, msg_len, "The %s must be at most %lux%lu pixels, not %lux%lu.", what,
+            MAX_REMOTE_IMAGE_SIDE, MAX_REMOTE_IMAGE_SIDE, w, h);
+        goto out;
+    }
+    if (write_file_atomic_binary(path, bytes, (size_t)n) != 0) {
         snprintf(msg, msg_len, "The hub couldn't hold the %s for saving.", what);
         goto out;
     }
     chmod(path, 0600);
     rc = 0;
 out:
-    free(text);
     free(bytes);
+    return rc;
+}
+
+/* One base64 PNG top-level member of the request, staged like
+   stage_png_text(). */
+static int stage_remote_png(
+    const struct request *req,
+    const char *key,
+    unsigned long want_w,
+    unsigned long want_h,
+    const char *path,
+    const char *what,
+    char *msg,
+    size_t msg_len
+) {
+    char *text = (char *)malloc(req->body_len + 1);
+    int rc;
+    if (!text) {
+        snprintf(msg, msg_len, "Not enough memory on the hub for the %s.", what);
+        return -1;
+    }
+    if (json_top_string(req->body, key, text, req->body_len + 1) != 1) text[0] = 0;
+    rc = stage_png_text(text, want_w, want_h, path, what, msg, msg_len);
+    free(text);
     return rc;
 }
 
@@ -13738,6 +15991,413 @@ refuse:
     json_write_string(f, msg);
     fputs("}\n", f);
     fclose(f);
+}
+
+/* The request path is route, alone or followed by a query. The length comes
+   from route itself, so a renamed route can't leave a stale count behind. */
+static int path_is(const char *path, const char *route) {
+    size_t n = strlen(route);
+    return strncmp(path, route, n) == 0 && (path[n] == 0 || path[n] == '?');
+}
+
+/* Remote images (docs/REMOTE_IMAGES.md): activity icons and favorite
+ * channel logos a screen remote fetches through the hub. codexactivity lists
+ * the ones the hub's own data asks for (RemoteImages), stores synced ones
+ * from that list (CommitRemoteImages) and stores a new activity icon under a
+ * fresh name (CommitActivityIcon); netservicestarter.lua answers the remote's
+ * fetches from the resource store. The hub never fetches an image itself. */
+#define REMOTE_IMAGE_REPLY 32768
+#define MAX_REMOTE_IMAGES_PER_REQUEST 64
+
+static void send_writer_reply(int fd, int rc, const char *reply, const char *msg, const char *fallback) {
+    const char *status = rc == 0 ? "200 OK" : (reply[0] ? "422 Unprocessable Entity" : "503 Service Unavailable");
+    FILE *f = send_json_start(fd, status);
+    if (!f) return;
+    if (rc == 0 && reply[0] == '{') {
+        fputs(reply, f);
+        fputc('\n', f);
+    } else {
+        fputs("{\"ok\":false,\"localOnly\":true,\"error\":", f);
+        json_write_string(f, msg[0] ? msg : fallback);
+        fputs(",\"reply\":", f);
+        if (reply[0] == '{') fputs(reply, f);
+        else fputs("null", f);
+        fputs("}\n", f);
+    }
+    fclose(f);
+}
+
+static void send_image_refusal(int fd, const char *msg) {
+    FILE *f = send_json_start(fd, "400 Bad Request");
+    if (!f) return;
+    fputs("{\"ok\":false,\"error\":", f);
+    json_write_string(f, msg);
+    fputs("}\n", f);
+    fclose(f);
+}
+
+/* GET: every image the hub's activities and favorites use, and which ones
+   the hub holds: {"ok","images":[{kind,name,uri,stored,...}],"missing",
+   "total","truncated","offset","contentImageHost"}. */
+static void render_remote_images_json(int fd, const struct request *req) {
+    char request[192], request_id[96], msg[512], offset_text[16];
+    char *reply = (char *)malloc(REMOTE_IMAGE_REPLY);
+    int written, rc, offset;
+    msg[0] = 0;
+    /* ?offset=N skips the first N missing images (ones a caller could not
+       sync), so it can reach the ones after them. */
+    query_value(req->path, "offset", offset_text, sizeof(offset_text));
+    offset = atoi(offset_text);
+    if (offset < 0 || offset > 100000) offset = 0;
+    if (!reply) {
+        send_text(fd, "503 Service Unavailable", "Not enough memory on the hub.\n");
+        return;
+    }
+    reply[0] = 0;
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-images", (long)getpid(), (long)time(NULL));
+    written = snprintf(request, sizeof(request), "{\"id\":\"%s\",\"op\":\"RemoteImages\",\"offset\":%d}",
+        request_id, offset);
+    rc = offline_writer_request(request, (size_t)written, request_id,
+        reply, REMOTE_IMAGE_REPLY, msg, sizeof(msg));
+    send_writer_reply(fd, rc, reply, msg, "The hub couldn't list its images.");
+    free(reply);
+}
+
+/* The extent of the JSON string value of key inside [start, end): 1 with
+   *v (after the opening quote) and *v_end (the closing quote); 0 otherwise.
+   Only plain strings (no escapes) count: names and base64 never need any. */
+static int json_plain_string_in(const char *start, const char *end, const char *key,
+        const char **v, const char **v_end) {
+    const char *p = find_key_range(start, end, key);
+    if (!p) return 0;
+    p = strchr(p + strlen(key) + 2, ':');
+    if (!p || p >= end) return 0;
+    for (p++; p < end && isspace((unsigned char)*p); p++) {}
+    if (p >= end || *p != '"') return 0;
+    *v = ++p;
+    for (; p < end && *p != '"'; p++) {
+        if (*p == '\\') return 0;
+    }
+    if (p >= end) return 0;
+    *v_end = p;
+    return 1;
+}
+
+/* POST {"images":[{"name":"<name>","image":<base64 PNG>},...]}: store
+   synced images. Only names from the GET list are accepted (codexactivity
+   checks); each PNG may be up to 512x512 and 512 KB. One revision follows. */
+static void render_remote_images_set_json(int fd, const struct request *req) {
+    char files[MAX_REMOTE_IMAGES_PER_REQUEST][96];
+    char name[128], msg[768], request_id[96];
+    char *request = NULL, *reply = NULL, *text = NULL;
+    const char *p, *end, *obj, *obj_end, *v, *v_end;
+    size_t used = 0, cap = 64 + MAX_REMOTE_IMAGES_PER_REQUEST * 256;
+    int count = 0, i, rc, depth;
+    msg[0] = 0;
+    if (!req->body || req->body_truncated) {
+        send_image_refusal(fd, "Send {\"images\":[{\"name\":...,\"image\":...}]} as JSON, at most 1 MB.");
+        return;
+    }
+    p = json_top_member(req->body, "images");
+    if (!p || *p != '[') {
+        send_image_refusal(fd, "Send {\"images\":[{\"name\":...,\"image\":...}]} as JSON.");
+        return;
+    }
+    end = req->body + req->body_len;
+    request = (char *)malloc(cap);
+    reply = (char *)malloc(REMOTE_IMAGE_REPLY);
+    text = (char *)malloc(req->body_len + 1);
+    if (!request || !reply || !text) {
+        snprintf(msg, sizeof(msg), "Not enough memory on the hub for the images.");
+        goto refuse;
+    }
+    reply[0] = 0;
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-%08x",
+        (long)getpid(), (long)time(NULL), resource_hash(req->body, req->body_len));
+    used = (size_t)snprintf(request, cap,
+        "{\"id\":\"%s\",\"op\":\"CommitRemoteImages\",\"images\":[", request_id);
+    /* Walk the array's objects. Names and base64 hold no braces or quotes,
+       so the next '}' ends the object. */
+    for (p++; p < end; p++) {
+        if (*p == ']') break;
+        if (*p != '{') continue;
+        obj = p;
+        for (depth = 0, obj_end = p; obj_end < end; obj_end++) {
+            if (*obj_end == '{') depth++;
+            else if (*obj_end == '}' && --depth == 0) break;
+        }
+        if (obj_end >= end) break;
+        if (count >= MAX_REMOTE_IMAGES_PER_REQUEST) {
+            snprintf(msg, sizeof(msg), "At most %d images in one request.", MAX_REMOTE_IMAGES_PER_REQUEST);
+            goto refuse;
+        }
+        if (!json_plain_string_in(obj, obj_end, "name", &v, &v_end) ||
+                (size_t)(v_end - v) >= sizeof(name)) {
+            snprintf(msg, sizeof(msg), "Image %d has no name.", count + 1);
+            goto refuse;
+        }
+        memcpy(name, v, (size_t)(v_end - v));
+        name[v_end - v] = 0;
+        if (!remote_image_name_ok(name)) {
+            snprintf(msg, sizeof(msg), "Image %d: a name is letters, digits, _ and -.", count + 1);
+            goto refuse;
+        }
+        if (!json_plain_string_in(obj, obj_end, "image", &v, &v_end)) {
+            snprintf(msg, sizeof(msg), "Image %s has no image.", name);
+            goto refuse;
+        }
+        memcpy(text, v, (size_t)(v_end - v));
+        text[v_end - v] = 0;
+        snprintf(files[count], sizeof(files[count]), "/var/volatile/codex-remote-image-%ld-%d.png",
+            (long)getpid(), count);
+        if (stage_png_text(text, 0, 0, files[count], "image", msg, sizeof(msg)) != 0) {
+            count++; /* staging may have left a partial file */
+            goto refuse;
+        }
+        count++;
+        used += (size_t)snprintf(request + used, cap - used, "%s{\"name\":\"%s\",\"file\":\"%s\"}",
+            count > 1 ? "," : "", name, files[count - 1]);
+        p = obj_end;
+    }
+    if (count == 0) {
+        snprintf(msg, sizeof(msg), "No images were sent.");
+        goto refuse;
+    }
+    used += (size_t)snprintf(request + used, cap - used, "]}");
+    rc = offline_writer_request(request, used, request_id, reply, REMOTE_IMAGE_REPLY, msg, sizeof(msg));
+    for (i = 0; i < count; i++) unlink(files[i]);
+    send_writer_reply(fd, rc, reply, msg, "The images were not saved.");
+    free(request);
+    free(reply);
+    free(text);
+    return;
+refuse:
+    for (i = 0; i < count; i++) unlink(files[i]);
+    free(request);
+    free(reply);
+    free(text);
+    send_image_refusal(fd, msg);
+}
+
+/* POST {"image":<base64 70x70 PNG>,"thumbnail":<base64 38x38 PNG>}: store a
+   new activity icon. The answer's imageKey goes into the activity's ImageKey
+   with the next activity save. */
+static void render_activity_icon_set_json(int fd, const struct request *req) {
+    char image_file[96], thumb_file[96], request[512], request_id[96], msg[768], reply[2048];
+    int written, rc;
+    msg[0] = reply[0] = 0;
+    if (!req->body || req->body_truncated) {
+        send_image_refusal(fd, "Send {\"image\":...,\"thumbnail\":...} as JSON.");
+        return;
+    }
+    snprintf(image_file, sizeof(image_file), "/var/volatile/codex-activity-icon-%ld.png", (long)getpid());
+    snprintf(thumb_file, sizeof(thumb_file), "/var/volatile/codex-activity-icon-%ld-small.png", (long)getpid());
+    if (stage_remote_png(req, "image", 70, 70, image_file, "icon", msg, sizeof(msg)) != 0 ||
+            stage_remote_png(req, "thumbnail", 38, 38, thumb_file, "icon thumbnail", msg, sizeof(msg)) != 0) {
+        unlink(image_file);
+        unlink(thumb_file);
+        send_image_refusal(fd, msg);
+        return;
+    }
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-%08x",
+        (long)getpid(), (long)time(NULL), resource_hash(req->body, req->body_len));
+    written = snprintf(request, sizeof(request),
+        "{\"id\":\"%s\",\"op\":\"CommitActivityIcon\",\"imageFile\":\"%s\",\"thumbnailFile\":\"%s\"}",
+        request_id, image_file, thumb_file);
+    rc = offline_writer_request(request, (size_t)written, request_id, reply, sizeof(reply), msg, sizeof(msg));
+    unlink(image_file);
+    unlink(thumb_file);
+    send_writer_reply(fd, rc, reply, msg, "The icon was not saved.");
+}
+
+/* Favorite channels (docs/REMOTE_IMAGES.md): the channels a screen remote
+ * lists for an activity's channel changing device, each with a number, a
+ * name and a logo. codexactivity reads and replaces a device's list
+ * (Favorites, CommitFavorites); logos are remote images named ci_<uuid>. */
+#define MAX_FAVORITE_LOGOS 64
+#define MAX_FAVORITE_POSITIONS_TEXT (48 * 1024)
+#define FAVORITE_LOGO_FILE_FORMAT "/var/volatile/codex-favorite-logo-%ld-%d.png"
+
+/* A device id as the hub writes it: 1 to 12 digits. */
+static int favorites_device_ok(const char *id) {
+    size_t n = 0;
+    if (!id) return 0;
+    for (; id[n]; n++) {
+        if (!isdigit((unsigned char)id[n]) || n >= 12) return 0;
+    }
+    return n > 0;
+}
+
+/* The closing quote of the JSON string that opens at p, or NULL. */
+static const char *json_string_close(const char *p) {
+    if (!p || *p != '"') return NULL;
+    for (p++; *p && *p != '"'; p++) {
+        if (*p == '\\') {
+            if (!p[1]) return NULL;
+            p++;
+        }
+    }
+    return *p == '"' ? p : NULL;
+}
+
+/* The request a favorites POST becomes for codexactivity: deviceId, the
+   etag and positions exactly as sent, and the staged logo files. Returns the
+   length written, or -1 with msg when the body isn't a favorites request.
+   *logos is set to the body's logos array, or NULL when it has none. */
+static int favorites_commit_request(const char *body, const char *request_id,
+        long pid, int logo_count,
+        char *out, size_t outlen, char *msg, size_t msg_len) {
+    char device[16];
+    const char *etag = json_top_member(body, "etag");
+    const char *etag_end = NULL;
+    const char *positions = json_top_member(body, "positions");
+    const char *positions_end;
+    size_t used;
+    int i;
+    if (json_top_string(body, "deviceId", device, sizeof(device)) != 1 || !favorites_device_ok(device)) {
+        snprintf(msg, msg_len, "deviceId must be a device's number, as a string.");
+        return -1;
+    }
+    if (!positions || *positions != '[' || !(positions_end = find_matching_json(positions, '[', ']'))) {
+        snprintf(msg, msg_len, "Send {\"deviceId\":...,\"positions\":[...]} as JSON.");
+        return -1;
+    }
+    if ((size_t)(positions_end - positions) > MAX_FAVORITE_POSITIONS_TEXT) {
+        snprintf(msg, msg_len, "The list of favorites is too long.");
+        return -1;
+    }
+    if (etag && *etag == '"') {
+        etag_end = json_string_close(etag);
+        if (!etag_end || etag_end - etag > 160) {
+            snprintf(msg, msg_len, "etag must be the one the hub gave with the list.");
+            return -1;
+        }
+    }
+    used = (size_t)snprintf(out, outlen, "{\"id\":\"%s\",\"op\":\"CommitFavorites\",\"deviceId\":\"%s\"",
+        request_id, device);
+    if (etag_end && used < outlen) {
+        used += (size_t)snprintf(out + used, outlen - used, ",\"etag\":%.*s", (int)(etag_end - etag + 1), etag);
+    }
+    if (used < outlen) used += (size_t)snprintf(out + used, outlen - used, ",\"logoFiles\":[");
+    for (i = 0; i < logo_count && used < outlen; i++) {
+        used += (size_t)snprintf(out + used, outlen - used, "%s\"", i ? "," : "");
+        if (used < outlen) used += (size_t)snprintf(out + used, outlen - used, FAVORITE_LOGO_FILE_FORMAT, pid, i);
+        if (used < outlen) used += (size_t)snprintf(out + used, outlen - used, "\"");
+    }
+    if (used < outlen) {
+        used += (size_t)snprintf(out + used, outlen - used, "],\"positions\":%.*s}",
+            (int)(positions_end - positions + 1), positions);
+    }
+    if (used >= outlen) {
+        snprintf(msg, msg_len, "The list of favorites is too long.");
+        return -1;
+    }
+    return (int)used;
+}
+
+/* GET ?deviceId=<id>: {"ok","deviceId","exists","canCreate","reason",
+   "serviceId","etag","count","max","positions":[{number,name,station,image,
+   logo,stored}]}. positions is left out when the device has no favorites. */
+static void render_favorites_json(int fd, const struct request *req) {
+    char request[192], request_id[96], msg[512], device[32];
+    char *reply;
+    int written, rc;
+    msg[0] = 0;
+    query_value(req->path, "deviceId", device, sizeof(device));
+    if (!favorites_device_ok(device)) {
+        send_image_refusal(fd, "deviceId must be a device's number.");
+        return;
+    }
+    reply = (char *)malloc(REMOTE_IMAGE_REPLY);
+    if (!reply) {
+        send_text(fd, "503 Service Unavailable", "Not enough memory on the hub.\n");
+        return;
+    }
+    reply[0] = 0;
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-favorites", (long)getpid(), (long)time(NULL));
+    written = snprintf(request, sizeof(request), "{\"id\":\"%s\",\"op\":\"Favorites\",\"deviceId\":\"%s\"}",
+        request_id, device);
+    rc = offline_writer_request(request, (size_t)written, request_id,
+        reply, REMOTE_IMAGE_REPLY, msg, sizeof(msg));
+    send_writer_reply(fd, rc, reply, msg, "The hub couldn't list the favorites.");
+    free(reply);
+}
+
+/* POST {"deviceId":"<id>","etag":<from GET>,"positions":[{"number","name",
+   "station"?,"image"?,"logo"?}],"logos":[<base64 PNG>,...]}: replace the
+   device's favorites. "station" and "image" keep an entry and its logo;
+   "logo" is a place (from 0) in logos, an uploaded PNG of up to 512x512 and
+   512 KB that is stored under a fresh name. The answer is the new list. */
+static void render_favorites_set_json(int fd, const struct request *req) {
+    char file[96], msg[768], request_id[96];
+    char *request = NULL, *reply = NULL, *text = NULL;
+    const char *p, *close;
+    size_t cap;
+    int count = 0, i, rc, used;
+    msg[0] = 0;
+    if (!req->body || req->body_truncated) {
+        send_image_refusal(fd, "Send {\"deviceId\":...,\"positions\":[...]} as JSON, at most 1 MB.");
+        return;
+    }
+    cap = 512 + MAX_FAVORITE_POSITIONS_TEXT + MAX_FAVORITE_LOGOS * 96;
+    request = (char *)malloc(cap);
+    reply = (char *)malloc(REMOTE_IMAGE_REPLY);
+    text = (char *)malloc(req->body_len + 1);
+    if (!request || !reply || !text) {
+        snprintf(msg, sizeof(msg), "Not enough memory on the hub for the favorites.");
+        goto refuse;
+    }
+    reply[0] = 0;
+    /* Stage the logos: plain base64 strings, so a quote ends each one. */
+    p = json_top_member(req->body, "logos");
+    if (p && *p == '[') {
+        for (p++; *p && *p != ']'; p++) {
+            if (*p != '"') {
+                if (*p == ',' || isspace((unsigned char)*p)) continue;
+                snprintf(msg, sizeof(msg), "logos must be a list of PNG images.");
+                goto refuse;
+            }
+            close = strchr(p + 1, '"');
+            if (!close || memchr(p + 1, '\\', (size_t)(close - p - 1))) {
+                snprintf(msg, sizeof(msg), "Logo %d isn't an image.", count + 1);
+                goto refuse;
+            }
+            if (count >= MAX_FAVORITE_LOGOS) {
+                snprintf(msg, sizeof(msg), "At most %d new logos in one request.", MAX_FAVORITE_LOGOS);
+                goto refuse;
+            }
+            memcpy(text, p + 1, (size_t)(close - p - 1));
+            text[close - p - 1] = 0;
+            snprintf(file, sizeof(file), FAVORITE_LOGO_FILE_FORMAT, (long)getpid(), count);
+            count++; /* counted first: staging may leave a partial file */
+            if (stage_png_text(text, 0, 0, file, "logo", msg, sizeof(msg)) != 0) goto refuse;
+            p = close;
+        }
+    }
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-%08x",
+        (long)getpid(), (long)time(NULL), resource_hash(req->body, req->body_len));
+    used = favorites_commit_request(req->body, request_id, (long)getpid(), count,
+        request, cap, msg, sizeof(msg));
+    if (used < 0) goto refuse;
+    rc = offline_writer_request(request, (size_t)used, request_id, reply, REMOTE_IMAGE_REPLY, msg, sizeof(msg));
+    for (i = 0; i < count; i++) {
+        snprintf(file, sizeof(file), FAVORITE_LOGO_FILE_FORMAT, (long)getpid(), i);
+        unlink(file);
+    }
+    send_writer_reply(fd, rc, reply, msg, "The favorites were not saved.");
+    free(request);
+    free(reply);
+    free(text);
+    return;
+refuse:
+    for (i = 0; i < count; i++) {
+        snprintf(file, sizeof(file), FAVORITE_LOGO_FILE_FORMAT, (long)getpid(), i);
+        unlink(file);
+    }
+    free(request);
+    free(reply);
+    free(text);
+    send_image_refusal(fd, msg);
 }
 
 /* Cheap state poll.  connect.statedigest?get returns 304 unless the hub's
@@ -14104,7 +16764,7 @@ static int detect_connected_bt_addr(char *out, size_t outlen, char *raw, size_t 
     if (!out || outlen < 18) return 0;
     out[0] = 0;
     reply[0] = 0;
-    run_cmd("hcitool con 2>&1", reply, sizeof(reply));
+    run_cmd_timed("hcitool con 2>&1", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
     if (raw && rawlen) {
         snprintf(raw, rawlen, "%s", reply);
     }
@@ -14131,7 +16791,7 @@ static int bt_text_has_addr(const char *text, const char *wanted) {
 static int bt_connection_active(const char *wanted, char *raw, size_t rawlen) {
     char reply[2048], detected[32];
     reply[0] = 0;
-    run_cmd("hcitool con 2>&1", reply, sizeof(reply));
+    run_cmd_timed("hcitool con 2>&1", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
     if (raw && rawlen) snprintf(raw, rawlen, "%s", reply);
     if (wanted && safe_bt_addr(wanted) && strcmp(wanted, "00:00:00:00:00:00") != 0) {
         return bt_text_has_addr(reply, wanted);
@@ -14148,7 +16808,7 @@ static int bt_connection_authenticated(const char *wanted, char *raw, size_t raw
         return 0;
     }
     reply[0] = 0;
-    run_cmd("hcitool con 2>&1", reply, sizeof(reply));
+    run_cmd_timed("hcitool con 2>&1", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
     if (raw && rawlen) snprintf(raw, rawlen, "%s", reply);
     line = reply;
     while (*line) {
@@ -14168,12 +16828,18 @@ static int bt_connection_authenticated(const char *wanted, char *raw, size_t raw
     return 0;
 }
 
+/* Five consecutive authenticated samples, 250 ms apart, count as a stable
+   link. The bound is wall clock: each sample runs hcitool, which is itself
+   bounded, so counting only the 250 ms sleeps let a slow radio stretch an
+   8 second wait into minutes (#288). */
 static int wait_for_bt_connection(const char *bdaddr, int timeout_seconds, char *raw, size_t rawlen) {
-    int elapsed_ms = 0, stable_samples = 0;
+    int stable_samples = 0;
     char sample[2048];
+    long long deadline;
     if (timeout_seconds < 1) timeout_seconds = 1;
     if (timeout_seconds > 30) timeout_seconds = 30;
-    while (elapsed_ms <= timeout_seconds * 1000) {
+    deadline = now_unix_ms() + (long long)timeout_seconds * 1000LL;
+    while (now_unix_ms() < deadline) {
         int active = bt_connection_authenticated(bdaddr, sample, sizeof(sample));
         if (raw && rawlen) snprintf(raw, rawlen, "%s", sample);
         if (active) {
@@ -14182,15 +16848,15 @@ static int wait_for_bt_connection(const char *bdaddr, int timeout_seconds, char 
         } else {
             stable_samples = 0;
         }
+        if (now_unix_ms() + 250 >= deadline) break;
         usleep(250000);
-        elapsed_ms += 250;
     }
     return 0;
 }
 
 static void ensure_bt_hid_control_runtime(void) {
     char reply[512];
-    run_cmd(
+    run_cmd_timed(
         "if [ -x " BT_PAIR_AGENT_BIN " ]; then "
         "running=0; pid=$(cat " BT_HID_CONTROL_PID " 2>/dev/null); "
         "if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then "
@@ -14204,7 +16870,7 @@ static void ensure_bt_hid_control_runtime(void) {
         "echo $! > " BT_HID_CONTROL_PID "; "
         "fi; "
         "fi",
-        reply, sizeof(reply));
+        reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
 }
 
 static int load_bt_link_key(const char *bdaddr) {
@@ -14215,7 +16881,298 @@ static int load_bt_link_key(const char *bdaddr) {
     }
     snprintf(cmd, sizeof(cmd),
         "hciconfig hci0 putkey '%s' 2>&1", bdaddr);
-    return run_cmd(cmd, reply, sizeof(reply));
+    return run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
+}
+
+/* ---- #308: the engine's stock Bluetooth pairing record ------------------
+ * A remote with a screen asks setup.content?getbtsettings before every press
+ * on a Bluetooth device and refuses ("You have to use the Harmony App to pair
+ * this device") unless the engine's own settings file carries a btAddresses
+ * entry for that device. The engine writes that entry in bluetoothPairing
+ * only when the connect answers with an address different from the one the
+ * device already had, and a device imported from a Logitech account already
+ * has one (DeviceList's BTAddress). So an imported or offline-set-up device
+ * never gets the record, even with the BlueZ link key in place and the web
+ * app driving the device fine.
+ *
+ * This rebuilds only the missing records from what the hub knows: a device
+ * with a BTAddress on a Bluetooth transport, a BlueZ link key for that
+ * address, and no entry yet. No entry is removed or changed, nothing else in
+ * the file is touched, and the file is copied aside first.
+ */
+#ifndef ENGINE_BT_SETTINGS
+#define ENGINE_BT_SETTINGS "/data/luaworks/harmonyengine/settings"
+#endif
+#ifndef BT_LINKKEYS_ROOT
+#define BT_LINKKEYS_ROOT "/var/lib/bluetooth"
+#endif
+/* Transport is a bitmask (#312). 8 is the classic Bluetooth profile (PS3,
+ * Wii), 32 the HID one (btkeyboard, Fire TV); 40 is the mask the engine's own
+ * Bluetooth command lookup tests. */
+#define BT_TRANSPORT_MASK 40
+#define MAX_BT_PAIRING_REPAIRS 32
+#define ENGINE_BT_BACKUP_PREFIX "engine-bt-settings-"
+#define ENGINE_BT_BACKUP_KEEP 4
+
+struct bt_pairing_repair {
+    char id[24];
+    char address[24];
+};
+
+/* BlueZ keeps a link key per adapter in <root>/<adapter>/linkkeys, one peer
+ * address per line. Any adapter's file counts: the hub has one radio. */
+static int bt_link_key_present(const char *address) {
+    DIR *dir;
+    struct dirent *entry;
+    int found = 0;
+    if (!safe_bt_addr(address)) return 0;
+    dir = opendir(BT_LINKKEYS_ROOT);
+    if (!dir) return 0;
+    while (!found && (entry = readdir(dir)) != NULL) {
+        char path[320], line[256], peer[32];
+        FILE *f;
+        if (entry->d_name[0] == '.') continue;
+        snprintf(path, sizeof(path), "%s/%s/linkkeys", BT_LINKKEYS_ROOT, entry->d_name);
+        f = fopen(path, "r");
+        if (!f) continue;
+        while (fgets(line, sizeof(line), f)) {
+            peer[0] = 0;
+            if (sscanf(line, "%31s", peer) != 1) continue;
+            if (safe_bt_addr(peer) && strcasecmp(peer, address) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    closedir(dir);
+    return found;
+}
+
+/* Is "key" a member name of the JSON object spanning [open, close]? A value
+   that merely contains the text does not count: the name has to be followed
+   by a colon. */
+static int json_object_has_key(const char *open, const char *close, const char *key) {
+    char needle[64];
+    const char *p = open;
+    if (!open || !close || open >= close) return 0;
+    snprintf(needle, sizeof(needle), "\"%s\"", key);
+    while (p && p < close) {
+        p = strstr(p, needle);
+        if (!p || p >= close) return 0;
+        p += strlen(needle);
+        while (p < close && isspace((unsigned char)*p)) p++;
+        if (p < close && *p == ':') return 1;
+    }
+    return 0;
+}
+
+static int json_object_has_members(const char *open, const char *close) {
+    const char *p;
+    if (!open || !close || open >= close) return 0;
+    p = open + 1;
+    while (p < close && isspace((unsigned char)*p)) p++;
+    return p < close && *p != '}';
+}
+
+/* The newest few backups of the engine's settings file, so a repair can be
+   undone. Timestamped names sort, so the oldest go first. */
+static void prune_engine_bt_backups(void) {
+    char names[ENGINE_BT_BACKUP_KEEP + 8][64];
+    int count = 0, i, j;
+    DIR *d = opendir(RESOURCE_BACKUP_DIR);
+    struct dirent *de;
+    if (!d) return;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, ENGINE_BT_BACKUP_PREFIX, strlen(ENGINE_BT_BACKUP_PREFIX)) != 0) continue;
+        if (count < (int)(sizeof(names) / sizeof(names[0]))) {
+            snprintf(names[count], sizeof(names[count]), "%s", de->d_name);
+            count++;
+        }
+    }
+    closedir(d);
+    for (i = 0; i < count; i++) {
+        for (j = i + 1; j < count; j++) {
+            if (strcmp(names[j], names[i]) < 0) {
+                char tmp[64];
+                snprintf(tmp, sizeof(tmp), "%s", names[i]);
+                snprintf(names[i], sizeof(names[i]), "%s", names[j]);
+                snprintf(names[j], sizeof(names[j]), "%s", tmp);
+            }
+        }
+    }
+    for (i = 0; i < count - ENGINE_BT_BACKUP_KEEP; i++) {
+        char path[320];
+        snprintf(path, sizeof(path), "%s/%s", RESOURCE_BACKUP_DIR, names[i]);
+        unlink(path);
+    }
+}
+
+static int backup_engine_bt_settings(const char *data, size_t len) {
+    char path[320];
+    time_t now = time(NULL);
+    struct tm tm;
+    FILE *f;
+    if (!localtime_r(&now, &tm)) return -1;
+    mkdir(RESOURCE_BACKUP_DIR, 0755);
+    snprintf(path, sizeof(path), "%s/%s%04d%02d%02d_%02d%02d%02d.json",
+        RESOURCE_BACKUP_DIR, ENGINE_BT_BACKUP_PREFIX,
+        tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+        tm.tm_hour, tm.tm_min, tm.tm_sec);
+    f = fopen(path, "wb");
+    if (!f) return -1;
+    if (len && fwrite(data, 1, len, f) != len) {
+        fclose(f);
+        unlink(path);
+        return -1;
+    }
+    fclose(f);
+    prune_engine_bt_backups();
+    return 0;
+}
+
+/* Adds the records the engine is missing. Returns how many it added, or -1
+   when it could not write the file (the hub is then left exactly as it was). */
+static int repair_engine_bt_pairing_records(void) {
+    struct bt_pairing_repair want[MAX_BT_PAIRING_REPAIRS];
+    int want_count = 0, i, added = 0;
+    char *devices, *settings = NULL, *out = NULL;
+    size_t devices_len = 0, settings_len = 0, out_cap, out_len = 0, entries_len = 0;
+    char entries[1024];
+    const char *p, *s_obj = NULL, *s_end = NULL;
+    const char *b_open = NULL, *b_close = NULL, *b_value = NULL;
+
+    devices = read_file_alloc(DEVICE_LIST, MAX_RESOURCE_FILE, &devices_len);
+    if (!devices) return 0;
+    settings = read_file_alloc(ENGINE_BT_SETTINGS, MAX_RESOURCE_FILE, &settings_len);
+
+    /* Where the engine's btAddresses map is, when the file already has one. */
+    if (settings) {
+        p = settings;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '{') {
+            s_obj = p;
+            s_end = find_matching_json(s_obj, '{', '}');
+        }
+        if (s_obj && s_end) {
+            const char *k = find_key_range(s_obj, s_end, "btAddresses");
+            const char *v = k ? strchr(k + strlen("\"btAddresses\""), ':') : NULL;
+            if (v && v < s_end) {
+                v++;
+                while (v < s_end && isspace((unsigned char)*v)) v++;
+                if (v < s_end) {
+                    b_value = v;
+                    if (*v == '{') {
+                        b_open = v;
+                        b_close = find_matching_json(b_open, '{', '}');
+                    }
+                }
+            }
+        }
+    }
+
+    /* The key is there but its value isn't an object with its closing brace:
+     * malformed JSON. Adding a second key would leave the engine with two
+     * and hide the problem. Leave the file exactly as it is and say so.
+     * Same when the outer object has no closing brace: the file cannot be
+     * read, so do not guess at it (and never truncate it). */
+    if ((s_obj && !s_end) ||
+        (b_value && !(b_open && b_close && b_close < s_end))) {
+        log_bt_route("pairing_record_unreadable", "repair", "engine", "",
+            "engine settings has btAddresses without a closing brace; file left untouched");
+        free(devices);
+        free(settings);
+        return 0;
+    }
+
+    for (p = devices; p && (p = strstr(p, "\"Device\":{")) != NULL;) {
+        const char *obj = strchr(p, '{');
+        const char *end = obj ? find_matching_json(obj, '{', '}') : NULL;
+        char address[32], id[24];
+        long device_id, transport;
+        if (!obj || !end) break;
+        p = end + 1;
+        device_id = json_long_range(obj, end, "Id-", 0);
+        if (device_id <= 0) continue;
+        transport = json_long_range(obj, end, "Transport", 0);
+        if ((transport & BT_TRANSPORT_MASK) == 0) continue;
+        if (!json_string_range(obj, end, "BTAddress", address, sizeof(address))) continue;
+        if (!safe_bt_addr(address) || strcmp(address, "00:00:00:00:00:00") == 0) continue;
+        snprintf(id, sizeof(id), "%ld", device_id);
+        if (b_open && b_close && json_object_has_key(b_open, b_close, id)) continue;
+        if (!bt_link_key_present(address)) continue;
+        if (want_count >= MAX_BT_PAIRING_REPAIRS) break;
+        snprintf(want[want_count].id, sizeof(want[want_count].id), "%s", id);
+        snprintf(want[want_count].address, sizeof(want[want_count].address), "%s", address);
+        want_count++;
+    }
+    free(devices);
+    if (want_count == 0) {
+        free(settings);
+        return 0;
+    }
+
+    entries[0] = 0;
+    for (i = 0; i < want_count; i++) {
+        int n = snprintf(entries + entries_len, sizeof(entries) - entries_len,
+            "%s\"%s\":\"%s\"", i ? "," : "", want[i].id, want[i].address);
+        if (n < 0 || (size_t)n >= sizeof(entries) - entries_len) {
+            free(settings);
+            return 0; /* too many to stage; leave the hub alone */
+        }
+        entries_len += (size_t)n;
+    }
+
+    out_cap = (settings ? settings_len : 0) + entries_len + 64;
+    out = (char *)malloc(out_cap);
+    if (!out) {
+        free(settings);
+        return -1;
+    }
+
+    if (!s_obj || !s_end) {
+        /* No file, or not an object: start one. */
+        out_len = (size_t)snprintf(out, out_cap, "{\"btAddresses\":{%s}}", entries);
+        added = want_count;
+    } else if (b_open && b_close) {
+        /* Put the entries just inside the map the engine already keeps. */
+        size_t head = (size_t)(b_close - settings);
+        int comma = json_object_has_members(b_open, b_close);
+        memcpy(out, settings, head);
+        out_len = head;
+        if (comma) out[out_len++] = ',';
+        memcpy(out + out_len, entries, entries_len);
+        out_len += entries_len;
+        memcpy(out + out_len, b_close, settings_len - head);
+        out_len += settings_len - head;
+        added = want_count;
+    } else {
+        /* An object without the map: add it as the first member. */
+        size_t head = (size_t)(s_obj + 1 - settings);
+        int comma = json_object_has_members(s_obj, s_end);
+        memcpy(out, settings, head);
+        out_len = head;
+        out_len += (size_t)snprintf(out + out_len, out_cap - out_len,
+            "\"btAddresses\":{%s}%s", entries, comma ? "," : "");
+        memcpy(out + out_len, settings + head, settings_len - head);
+        out_len += settings_len - head;
+        added = want_count;
+    }
+
+    if (backup_engine_bt_settings(settings ? settings : "", settings_len) != 0 ||
+        write_file_atomic(ENGINE_BT_SETTINGS, out, out_len) != 0) {
+        free(out);
+        free(settings);
+        return -1;
+    }
+    free(out);
+    free(settings);
+    for (i = 0; i < want_count; i++) {
+        char note[96];
+        snprintf(note, sizeof(note), "device %s -> %s", want[i].id, want[i].address);
+        log_bt_route("pairing_record_rebuilt", "repair", "engine", want[i].address, note);
+    }
+    return added;
 }
 
 static int start_bt_pair_agent(const char *type, char *reply, size_t replylen) {
@@ -14237,16 +17194,16 @@ static int start_bt_pair_agent(const char *type, char *reply, size_t replylen) {
         "newpid=$!; echo $newpid > " BT_PAIR_AGENT_PID "; "
         "sleep 1; kill -0 \"$newpid\" 2>/dev/null",
         type);
-    return run_cmd(cmd, reply, replylen);
+    return run_cmd_timed(cmd, reply, replylen, BT_CMD_TIMEOUT_MS);
 }
 
 static void stop_bt_pair_agent(void) {
     char reply[256];
-    run_cmd(
+    run_cmd_timed(
         "oldpid=$(cat " BT_PAIR_AGENT_PID " 2>/dev/null); "
         "if [ -n \"$oldpid\" ]; then kill \"$oldpid\" 2>/dev/null; fi; "
         "rm -f " BT_PAIR_AGENT_PID,
-        reply, sizeof(reply));
+        reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
 }
 
 static int bt_type_allowed(const char *type) {
@@ -14306,7 +17263,7 @@ static int run_hal_json(const char *cmd_name, const char *params_json, int timeo
     shell_escape_single(cmd_name, esc_cmd, sizeof(esc_cmd));
     shell_escape_single(params_json, esc_params, sizeof(esc_params));
     snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d 2>&1", esc_cmd, esc_params, timeout);
-    return run_cmd(cmd, out, outlen);
+    return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
 }
 
 static int run_hal_json_binary_hex(const char *cmd_name, const char *params_json, const char *payload_hex, int timeout, char *out, size_t outlen) {
@@ -14317,7 +17274,7 @@ static int run_hal_json_binary_hex(const char *cmd_name, const char *params_json
     shell_escape_single(params_json, esc_params, sizeof(esc_params));
     shell_escape_single(payload_hex, esc_payload, sizeof(esc_payload));
     snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d '%s' 2>&1", esc_cmd, esc_params, timeout, esc_payload);
-    return run_cmd(cmd, out, outlen);
+    return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
 }
 
 static int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen) {
@@ -14337,7 +17294,7 @@ static int run_hal_json_binary_sequence(const char *cmd_name, const char *params
     shell_escape_single(path, esc_path, sizeof(esc_path));
     snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d --gap-ms=%d --seq-file='%s' 2>&1; rc=$?; rm -f '%s'; exit $rc",
         esc_cmd, esc_params, timeout, gap_ms, esc_path, esc_path);
-    return run_cmd(cmd, out, outlen);
+    return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
 }
 
 static int bt_hex_payload_from_input(const char *s, char *out, size_t outlen) {
@@ -15006,12 +17963,16 @@ static void render_version_json(int fd) {
         "device-commands",
         "device-screen",
         "device-settings",
+        "favorites",
         "ha-devices",
         "ha-devices-v2",
         "ha-state",
+        "home-control-devices",
+        "import-raw",
         "irdb-import",
         "remote-background",
         "remote-pair",
+        "remote-images",
         "switch2-wake"
     };
     FILE *f = send_json_start(fd, "200 OK");
@@ -15031,7 +17992,16 @@ static void render_version_json(int fd) {
         if (i) fputc(',', f);
         json_write_string(f, BUILTIN_PROTOCOLS[i].name);
     }
-    fputs("]}}\n", f);
+    {
+        char hub_id[64];
+        fputs("]},\"hubId\":", f);
+        if (!load_hub_id(hub_id, sizeof(hub_id))) hub_id[0] = 0;
+        json_write_string(f, hub_id);
+    }
+    /* Whether web sign-in is on: with it off, /export/bundle omits the
+       Logitech account files, and the Backup screen says so. */
+    fprintf(f, ",\"webuiAuthEnabled\":%s", webui_auth_is_enabled() ? "true" : "false");
+    fputs("}\n", f);
     fclose(f);
 }
 
@@ -15060,6 +18030,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
     chomp(name);
     if (!type[0]) strcpy(type, "btkeyboard");
     if (!name[0]) strcpy(name, "Harmony Keyboard");
+    log_bt_route("request", action, type, bdaddr, NULL);
     timeout = atoi(timeout_text);
     if (timeout < 1) timeout = 2;
     if (timeout > 20) timeout = 20;
@@ -15074,7 +18045,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
 
     if (strcmp(action, "adapter_status") == 0) {
         reply[0] = 0;
-        run_cmd("echo '--- adapter ---'; hciconfig hci0 -a 2>&1; echo; echo '--- connections ---'; hcitool con 2>&1; echo; echo '--- bluez ---'; adapter=$(dbus-send --system --print-reply --dest=org.bluez / org.bluez.Manager.DefaultAdapter 2>/dev/null | sed -n 's/.*object path \"\\(.*\\)\".*/\\1/p'); if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; else echo 'BlueZ adapter not found'; fi", reply, sizeof(reply));
+        run_cmd_timed("echo '--- adapter ---'; hciconfig hci0 -a 2>&1; echo; echo '--- connections ---'; hcitool con 2>&1; echo; echo '--- bluez ---'; adapter=$(dbus-send --system --print-reply --dest=org.bluez / org.bluez.Manager.DefaultAdapter 2>/dev/null | sed -n 's/.*object path \"\\(.*\\)\".*/\\1/p'); if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; else echo 'BlueZ adapter not found'; fi", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
         connected = detect_connected_bt_addr(detected_addr, sizeof(detected_addr),
             connection_raw, sizeof(connection_raw));
         if (connected) {
@@ -15116,7 +18087,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
             "hciconfig hci0 pscan 2>&1",
             esc_name);
         reply[0] = 0;
-        command_rc = run_cmd(cmd, reply, sizeof(reply));
+        command_rc = run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
         ensure_bt_hid_control_runtime();
         snprintf(params, sizeof(params), "{\"type\":\"%s\"}", type);
         profile_reply[0] = 0;
@@ -15138,7 +18109,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
         pair_agent_reply[0] = 0;
         if (start_bt_pair_agent(type, pair_agent_reply,
                 sizeof(pair_agent_reply)) != 0) {
-            run_cmd("hciconfig hci0 pscan 2>&1", reply, sizeof(reply));
+            run_cmd_timed("hciconfig hci0 pscan 2>&1", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
             f = send_json_start(fd, "502 Bad Gateway");
             if (!f) return;
             fputs("{\"ok\":false,\"error\":\"Local Bluetooth pairing helper could not start\",\"profile\":", f);
@@ -15154,7 +18125,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
         usleep(750000);
         profile_settle_ms = 1750;
         profile_probe_raw[0] = 0;
-        run_cmd("hcitool con 2>&1", profile_probe_raw, sizeof(profile_probe_raw));
+        run_cmd_timed("hcitool con 2>&1", profile_probe_raw, sizeof(profile_probe_raw), BT_CMD_TIMEOUT_MS);
         save_bthid_profile(type);
         snprintf(cmd, sizeof(cmd),
             "echo '--- enabling keyboard pairing mode ---'; "
@@ -15169,11 +18140,11 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
             "echo; echo '--- bluez ---'; if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; fi",
             esc_name);
         reply[0] = 0;
-        command_rc = run_cmd(cmd, reply, sizeof(reply));
+        command_rc = run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
         if (command_rc != 0) {
             stop_bt_pair_agent();
-            run_cmd("hciconfig hci0 pscan 2>&1", profile_probe_raw,
-                sizeof(profile_probe_raw));
+            run_cmd_timed("hciconfig hci0 pscan 2>&1", profile_probe_raw,
+                sizeof(profile_probe_raw), BT_CMD_TIMEOUT_MS);
             f = send_json_start(fd, "502 Bad Gateway");
             if (!f) return;
             fputs("{\"ok\":false,\"error\":\"Bluetooth adapter could not enter pairing mode\",\"responseRaw\":", f);
@@ -15202,7 +18173,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
     } else if (strcmp(action, "pairing_off") == 0) {
         stop_bt_pair_agent();
         reply[0] = 0;
-        run_cmd("echo '--- disabling discoverable mode ---'; adapter=$(dbus-send --system --print-reply --dest=org.bluez / org.bluez.Manager.DefaultAdapter 2>/dev/null | sed -n 's/.*object path \"\\(.*\\)\".*/\\1/p'); if [ -n \"$adapter\" ]; then dbus-send --system --dest=org.bluez \"$adapter\" org.bluez.Adapter.SetProperty string:Discoverable variant:boolean:false 2>&1; fi; hciconfig hci0 pscan 2>&1; echo; echo '--- adapter ---'; hciconfig hci0 -a 2>&1; echo; echo '--- bluez ---'; if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; fi", reply, sizeof(reply));
+        run_cmd_timed("echo '--- disabling discoverable mode ---'; adapter=$(dbus-send --system --print-reply --dest=org.bluez / org.bluez.Manager.DefaultAdapter 2>/dev/null | sed -n 's/.*object path \"\\(.*\\)\".*/\\1/p'); if [ -n \"$adapter\" ]; then dbus-send --system --dest=org.bluez \"$adapter\" org.bluez.Adapter.SetProperty string:Discoverable variant:boolean:false 2>&1; fi; hciconfig hci0 pscan 2>&1; echo; echo '--- adapter ---'; hciconfig hci0 -a 2>&1; echo; echo '--- bluez ---'; if [ -n \"$adapter\" ]; then dbus-send --system --print-reply --dest=org.bluez \"$adapter\" org.bluez.Adapter.GetProperties 2>&1; fi", reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
         f = send_json_start(fd, "200 OK");
         if (!f) return;
         fputs("{\"ok\":true,\"action\":", f); json_write_string(f, action);
@@ -15217,7 +18188,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
         call_timeout = timeout + 3;
     } else if (strcmp(action, "classic_scan") == 0) {
         reply[0] = 0;
-        run_cmd("hcitool scan 2>&1", reply, sizeof(reply));
+        run_cmd_timed("hcitool scan 2>&1", reply, sizeof(reply), BT_SCAN_TIMEOUT_MS);
         f = send_json_start(fd, "200 OK");
         if (!f) return;
         fputs("{\"ok\":true,\"action\":", f); json_write_string(f, action);
@@ -15305,7 +18276,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
                 !bt_connection_authenticated(bdaddr, connection_raw,
                     sizeof(connection_raw))) {
                 snprintf(cmd, sizeof(cmd), "hcitool dc '%s' 2>&1", bdaddr);
-                run_cmd(cmd, reply, sizeof(reply));
+                run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
                 usleep(500000);
             }
         }
@@ -15392,10 +18363,19 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
         command_rc = run_hal_json(cmd_name, params, call_timeout, reply, sizeof(reply));
     }
     native_code = bt_native_code(reply);
-    if (command_rc == 0 && native_code != 200) {
+    if (command_rc == RUN_CMD_TIMED_OUT) {
+        /* The radio or hal never answered. Say so instead of reporting a
+           generic failure, and never let the wait run on (#288). */
+        command_rc = -1;
+        snprintf(error, sizeof(error),
+            "%s did not answer within its time limit; the Bluetooth command was abandoned", cmd_name);
+        append_reply_note(reply, sizeof(reply), "timed out: the command was killed, the hub is still serving");
+        log_bt_route("timeout", action, type, bdaddr, cmd_name);
+    } else if (command_rc == 0 && native_code != 200) {
         command_rc = -1;
         snprintf(error, sizeof(error), "Harmony HAL rejected %s (native code %d)", cmd_name, native_code);
     }
+    log_bt_route("hal_reply", action, type, bdaddr, reply);
     if (command_rc == 0 && strcmp(action, "connect") == 0) {
         connected = wait_for_bt_connection(bdaddr, call_timeout, connection_raw, sizeof(connection_raw));
         if (!connected) {
@@ -15426,6 +18406,9 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
     if (command_rc != 0 && !error[0]) {
         snprintf(error, sizeof(error), "%s failed before Harmony returned a valid success response", cmd_name);
     }
+    /* The link state after the call, so a report that went out and then lost
+       the link (the Fire TV's "disconnecting the keyboard") is visible. */
+    log_bt_route(connected ? "link_up" : "link_down", action, type, bdaddr, connection_raw);
     f = send_json_start(fd, command_rc == 0 ? "200 OK" :
         (strcmp(action, "connect") == 0 ? "409 Conflict" : "502 Bad Gateway"));
     if (!f) return;
@@ -15550,8 +18533,13 @@ static void handle_ir_update_command(int fd, const struct request *req) {
     form_value(req->body, "keycode", keycode, sizeof(keycode));
     form_value(req->body, "raw", raw, sizeof(raw));
     if (!mode[0]) strcpy(mode, "keycode");
-    update_ir_command(device_id, old_name, name, mode, protocol, nec, keycode, raw, msg, sizeof(msg));
-    render_page(fd, msg);
+    if (update_ir_command(device_id, old_name, name, mode, protocol, nec, keycode, raw, msg, sizeof(msg)) == -2) {
+        /* Home Assistant commands are owned by the integration: refuse so no
+         * client can rewrite one as IR (the web app shows no editor). */
+        render_message(fd, "400 Bad Request", msg);
+    } else {
+        render_page(fd, msg);
+    }
 }
 
 static void handle_irdb_import(int fd, const struct request *req) {
@@ -15722,6 +18710,31 @@ static void free_request(struct request *req) {
     free(req->body);
     req->body = NULL;
     req->body_len = 0;
+    if (req->import_locked) {
+        close(req->import_lock_fd); /* closing releases the flock */
+        req->import_locked = 0;
+    }
+}
+
+/* One restore at a time: two would interleave their file writes, and each
+   holds its body and a decoded member in memory. Non-blocking. Returns the
+   open descriptor the caller closes when done; -1 when another restore
+   holds the lock (the only "busy" answer); -2 when no lock could be made
+   (no lock file), which must not stop a restore. */
+static int import_lock_take(void) {
+    int fd = open(IMPORT_LOCK_FILE, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return IMPORT_LOCK_UNAVAILABLE;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int busy = errno == EWOULDBLOCK;
+        close(fd);
+        return busy ? IMPORT_LOCK_BUSY : IMPORT_LOCK_UNAVAILABLE;
+    }
+    return fd;
+}
+
+static int request_is_import_route(const struct request *req) {
+    return strcmp(req->method, "POST") == 0 && strncmp(req->path, "/api/import", 11) == 0 &&
+        (req->path[11] == 0 || req->path[11] == '?');
 }
 
 /* A header's value without surrounding blanks; a value too long for dst is
@@ -15755,6 +18768,37 @@ static int request_same_origin_json(const struct request *req) {
     return req->host[0] && strcasecmp(o, req->host) == 0;
 }
 
+/* B2 (D4a): for every state-changing POST, an Origin header, when the
+   request carries one, must name this host. Browsers always send Origin
+   on POSTs, so a page on another LAN site is refused here even with a
+   plain form body; clients that are not browsers (curl, scripts, Home
+   Assistant's aiohttp, the desktop shell's forwarder, Android's OkHttp,
+   the engine's loopback posts) send no Origin and are unaffected. The
+   captive portal is a separate binary (codex_portal) and never calls
+   this server. A "null" or non-http(s) Origin matches nothing. */
+static int request_origin_matches_host(const struct request *req) {
+    const char *o = req->origin;
+    size_t n;
+    if (!req->has_origin) return 1;
+    if (strncasecmp(o, "http://", 7) == 0) o += 7;
+    else if (strncasecmp(o, "https://", 8) == 0) o += 8;
+    else return 0;
+    n = strcspn(o, "/");
+    if (!req->host[0]) return 0;
+    return strlen(req->host) == n && strncasecmp(o, req->host, n) == 0;
+}
+
+static void send_cross_site_refused(int fd);
+static void send_origin_refused(int fd, const struct request *req) {
+    /* API routes answer with the same refusal body the same-origin JSON
+       guard has always used, so the web app shows one message for 403s. */
+    if (strncmp(req->path, "/api/", 5) == 0) {
+        send_cross_site_refused(fd);
+        return;
+    }
+    send_text(fd, "403 Forbidden", "cross-site request refused\n");
+}
+
 static void send_cross_site_refused(int fd) {
     FILE *f = send_json_start(fd, "403 Forbidden");
     if (!f) return;
@@ -15766,12 +18810,13 @@ static void send_cross_site_refused(int fd) {
 static int read_request(int fd, struct request *req) {
     char *buf;
     char *header_end, *line_end, *p;
-    int n = 0, clen, orig_clen, header_len;
+    int n = 0, orig_clen, header_len;
+    size_t body_cap;
     memset(req, 0, sizeof(*req));
-    buf = (char *)malloc(MAX_REQUEST_BYTES);
+    buf = (char *)malloc(MAX_REQUEST_HEADER);
     if (!buf) return -1;
-    while (n < MAX_REQUEST_BYTES - 1) {
-        int got = recv(fd, buf + n, MAX_REQUEST_BYTES - 1 - n, 0);
+    while (n < MAX_REQUEST_HEADER - 1) {
+        int got = recv(fd, buf + n, MAX_REQUEST_HEADER - 1 - n, 0);
         if (got <= 0) {
             free(buf);
             return -1;
@@ -15783,20 +18828,39 @@ static int read_request(int fd, struct request *req) {
             header_len = (int)(header_end + 4 - buf);
             orig_clen = content_length(buf);
             if (orig_clen < 0) orig_clen = 0;
-            clen = orig_clen;
-            while (n < header_len + orig_clen && n < MAX_REQUEST_BYTES - 1) {
-                got = recv(fd, buf + n, MAX_REQUEST_BYTES - 1 - n, 0);
-                if (got <= 0) break;
-                n += got;
-                buf[n] = 0;
-            }
             line_end = strstr(buf, "\r\n");
             if (!line_end) {
                 free(buf);
                 return -1;
             }
             *line_end = 0;
-            sscanf(buf, "%7s %255s", req->method, req->path);
+            {
+                /* Checked by hand, not sscanf: %255s would silently
+                   truncate an over-long path and route the request to
+                   the wrong handler. -2 tells handle_client to answer
+                   414 (B6). */
+                char *sp = strchr(buf, ' ');
+                char *path_end;
+                if (!sp || (size_t)(sp - buf) >= sizeof(req->method)) {
+                    free(buf);
+                    return -1;
+                }
+                memcpy(req->method, buf, (size_t)(sp - buf));
+                req->method[sp - buf] = 0;
+                while (*sp == ' ') sp++;
+                path_end = strchr(sp, ' ');
+                if (!path_end) path_end = line_end;
+                if ((size_t)(path_end - sp) >= sizeof(req->path)) {
+                    free(buf);
+                    return -2;
+                }
+                memcpy(req->path, sp, (size_t)(path_end - sp));
+                req->path[path_end - sp] = 0;
+                if (!req->method[0] || !req->path[0]) {
+                    free(buf);
+                    return -1;
+                }
+            }
             *line_end = '\r';
             p = line_end + 2;
             while (p < header_end) {
@@ -15816,21 +18880,41 @@ static int read_request(int fd, struct request *req) {
                 }
                 p = e + 2;
             }
+            /* Only the raw restore route takes more than MAX_REQUEST_BODY. It
+               is also the only route that waits its turn: while another
+               restore runs (or the caller may not use the hub), its body
+               is not read at all. */
+            body_cap = request_is_import_route(req) ? MAX_IMPORT_BODY : MAX_REQUEST_BODY;
             if (orig_clen > 0) {
-                int available = n - header_len;
-                if (available < 0) available = 0;
-                if (available < orig_clen) req->body_truncated = 1;
-                if (orig_clen > MAX_REQUEST_BODY) req->body_truncated = 1;
-                clen = available < orig_clen ? available : orig_clen;
-                if (clen > MAX_REQUEST_BODY) clen = MAX_REQUEST_BODY;
-                req->body = (char *)malloc((size_t)clen + 1);
+                size_t want = (size_t)orig_clen > body_cap ? body_cap : (size_t)orig_clen;
+                size_t have = (size_t)(n > header_len ? n - header_len : 0), got_total;
+                if (request_is_import_route(req) && webui_auth_ok(req)) {
+                    req->import_lock_fd = import_lock_take();
+                    if (req->import_lock_fd == IMPORT_LOCK_BUSY) {
+                        req->import_busy = 1;
+                        free(buf);
+                        return 0;
+                    }
+                    req->import_locked = req->import_lock_fd >= 0;
+                }
+                req->body = (char *)malloc(want + 1);
                 if (!req->body) {
                     free(buf);
                     return -1;
                 }
-                memcpy(req->body, buf + header_len, clen);
-                req->body[clen] = 0;
-                req->body_len = (size_t)clen;
+                if (have > want) have = want;
+                memcpy(req->body, buf + header_len, have);
+                got_total = have;
+                /* The rest comes straight into the body buffer: the header
+                   buffer never holds a body. */
+                while (got_total < want) {
+                    ssize_t got = recv(fd, req->body + got_total, want - got_total, 0);
+                    if (got <= 0) break;
+                    got_total += (size_t)got;
+                }
+                req->body[got_total] = 0;
+                req->body_len = got_total;
+                if (got_total < (size_t)orig_clen) req->body_truncated = 1;
             }
             free(buf);
             return 0;
@@ -16596,7 +19680,13 @@ static void render_bt_webhook_json(int fd, const struct request *req) {
 static void handle_client(int client) {
     struct request req;
     int switch2_loopback, webos_loopback, bt_loopback;
-    if (read_request(client, &req) != 0) {
+    int read_rc = read_request(client, &req);
+    if (read_rc == -2) {
+        send_text(client, "414 URI Too Long", "uri too long\n");
+        free_request(&req);
+        return;
+    }
+    if (read_rc != 0) {
         free_request(&req);
         return;
     }
@@ -16616,6 +19706,14 @@ static void handle_client(int client) {
     }
     if (req.body_truncated) {
         send_payload_too_large(client, &req);
+        free_request(&req);
+        return;
+    }
+    /* B2: every state-changing POST (all POST routes below) refuses a
+       cross-site Origin. Routes that already require
+       request_same_origin_json keep that stricter check as well. */
+    if (strcmp(req.method, "POST") == 0 && !request_origin_matches_host(&req)) {
+        send_origin_refused(client, &req);
         free_request(&req);
         return;
     }
@@ -16653,8 +19751,13 @@ static void handle_client(int client) {
         render_activity_save_json(client, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/device-settings") == 0) {
         render_device_settings_json(client, &req);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/device-state") == 0) {
+        render_device_state_json(client, &req);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/device-state") == 0) {
+        render_device_state_get_json(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/bt-webhook") == 0) {
-        render_bt_webhook_json(client, &req);
+        if (bt_loopback || request_same_origin_json(&req)) render_bt_webhook_json(client, &req);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/bt-harmony-device") == 0) {
         render_bt_harmony_device_json(client, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ha-devices") == 0) {
@@ -16708,6 +19811,11 @@ static void handle_client(int client) {
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/webos/devices") == 0) {
         if (request_same_origin_json(&req)) render_webos_devices_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/home-control/devices") == 0) {
+        render_home_control_devices_json(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/home-control/remove") == 0) {
+        if (request_same_origin_json(&req)) render_home_control_remove_json(client, &req);
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/webos/cmd") == 0) {
         if (webos_loopback || request_same_origin_json(&req)) render_webos_proxy(client, &req, "POST", "/cmd");
@@ -16773,6 +19881,21 @@ static void handle_client(int client) {
         render_remote_background_image(client, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/remote-background") == 0) {
         if (request_same_origin_json(&req)) render_remote_background_set_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && path_is(req.path, "/api/remote-images")) {
+        render_remote_images_json(client, &req);
+    } else if (strcmp(req.method, "GET") == 0 && path_is(req.path, "/api/remote-images/image")) {
+        render_remote_image(client, &req, 1);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/remote-images") == 0) {
+        if (request_same_origin_json(&req)) render_remote_images_set_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/activity-icon") == 0) {
+        if (request_same_origin_json(&req)) render_activity_icon_set_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && path_is(req.path, "/api/favorites")) {
+        render_favorites_json(client, &req);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/favorites") == 0) {
+        if (request_same_origin_json(&req)) render_favorites_set_json(client, &req);
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/activity-restrictions") == 0) {
         render_activity_restrictions_json(client);
@@ -16853,6 +19976,8 @@ static void handle_client(int client) {
         handle_system(client, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/import") == 0) {
         handle_import(client, &req);
+    } else if (request_is_import_route(&req)) {
+        handle_api_import(client, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/ir/send") == 0) {
         handle_ir_send(client, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/ir/device") == 0) {
@@ -16887,9 +20012,18 @@ static void handle_client(int client) {
     free_request(&req);
 }
 
+/* Live request children, capped at MAX_WEBUI_CHILDREN (B6). */
+static volatile sig_atomic_t webui_children = 0;
+
+static int webui_child_slot_available(void) {
+    return webui_children < MAX_WEBUI_CHILDREN;
+}
+
 static void reap_children(void) {
     int saved_errno = errno;
-    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    while (waitpid(-1, NULL, WNOHANG) > 0) {
+        if (webui_children > 0) webui_children--;
+    }
     errno = saved_errno;
 }
 
@@ -16994,6 +20128,119 @@ static int semantic_test_case(
     return 0;
 }
 
+/* Remote images: the plain-string scanner the batch upload walks with, and
+   PNG staging at an exact size or any size up to 512x512. */
+static int remote_images_cases(void) {
+    const char *obj = "{\"name\":\"ci_ab-01\",\"image\":\"data:image/png;base64,QUJD\",\"esc\":\"a\\\"b\"}";
+    const char *end = obj + strlen(obj);
+    const char *v = NULL, *v_end = NULL;
+    char dir[] = "/tmp/codex-images-XXXXXX", path[96], msg[256];
+    int failures = 0;
+    if (!json_plain_string_in(obj, end, "name", &v, &v_end) || v_end - v != 8 || strncmp(v, "ci_ab-01", 8) != 0) {
+        fputs("FAIL remote images: name is read from an array object\n", stderr);
+        failures++;
+    }
+    if (!json_plain_string_in(obj, end, "image", &v, &v_end) || strncmp(v, "data:image/png;base64,QUJD", 26) != 0) {
+        fputs("FAIL remote images: image is read as a data URL\n", stderr);
+        failures++;
+    }
+    if (json_plain_string_in(obj, end, "esc", &v, &v_end) || json_plain_string_in(obj, end, "missing", &v, &v_end) ||
+            json_plain_string_in(obj, obj + 10, "image", &v, &v_end)) {
+        fputs("FAIL remote images: escaped, missing or out-of-range values are refused\n", stderr);
+        failures++;
+    }
+    if (!mkdtemp(dir)) {
+        fputs("FAIL remote images: no temporary directory\n", stderr);
+        return failures + 1;
+    }
+    snprintf(path, sizeof(path), "%s/p.png", dir);
+    if (stage_png_text("iVBORw0KGgoAAAANSUhEUgAAAEYAAABGCAYAAAA=", 70, 70, path, "icon", msg, sizeof(msg)) != 0 ||
+            access(path, F_OK) != 0) {
+        fprintf(stderr, "FAIL remote images: a 70x70 icon is staged (%s)\n", msg);
+        failures++;
+    }
+    unlink(path);
+    if (stage_png_text("iVBORw0KGgoAAAANSUhEUgAAACMAAAAjCAYAAAA=", 70, 70, path, "icon", msg, sizeof(msg)) == 0 ||
+            !strstr(msg, "must be 70x70")) {
+        fputs("FAIL remote images: a wrong icon size is refused\n", stderr);
+        failures++;
+    }
+    if (stage_png_text("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADYAAAAyCAYAAAA=", 0, 0, path, "logo",
+            msg, sizeof(msg)) != 0) {
+        fprintf(stderr, "FAIL remote images: a 54x50 logo is staged at any size (%s)\n", msg);
+        failures++;
+    }
+    unlink(path);
+    if (stage_png_text("iVBORw0KGgoAAAANSUhEUgAAAlgAAABGCAYAAAA=", 0, 0, path, "logo", msg, sizeof(msg)) == 0 ||
+            !strstr(msg, "at most 512x512")) {
+        fputs("FAIL remote images: an image over 512 a side is refused\n", stderr);
+        failures++;
+    }
+    if (stage_png_text("R0lGODlheHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4", 0, 0, path, "logo", msg, sizeof(msg)) == 0 ||
+            !strstr(msg, "isn't a PNG") || stage_png_text("", 0, 0, path, "logo", msg, sizeof(msg)) == 0) {
+        fputs("FAIL remote images: not a PNG, or nothing, is refused\n", stderr);
+        failures++;
+    }
+    unlink(path);
+    rmdir(dir);
+    return failures;
+}
+
+/* Favorite channels: the device id check and the request a POST becomes. */
+static int favorites_cases(void) {
+    char out[1024], small[64], msg[256];
+    const char *body =
+        "{\"logos\":[\"QUJD\"],\"etag\":\"\\\"e-1\\\"\",\"deviceId\":\"555\","
+        "\"positions\":[{\"number\":\"2\",\"name\":\"a \\\"b\\\" ] }\",\"logo\":0},{\"number\":\"3\",\"name\":\"c\"}]}";
+    const char *want =
+        "{\"id\":\"r1\",\"op\":\"CommitFavorites\",\"deviceId\":\"555\",\"etag\":\"\\\"e-1\\\"\","
+        "\"logoFiles\":[\"/var/volatile/codex-favorite-logo-7-0.png\",\"/var/volatile/codex-favorite-logo-7-1.png\"],"
+        "\"positions\":[{\"number\":\"2\",\"name\":\"a \\\"b\\\" ] }\",\"logo\":0},{\"number\":\"3\",\"name\":\"c\"}]}";
+    int failures = 0, n;
+    if (!favorites_device_ok("555") || !favorites_device_ok("123456789012") || favorites_device_ok("") ||
+            favorites_device_ok("1234567890123") || favorites_device_ok("5a") || favorites_device_ok("../5") ||
+            favorites_device_ok(NULL)) {
+        fputs("FAIL favorites: device ids are 1 to 12 digits\n", stderr);
+        failures++;
+    }
+    n = favorites_commit_request(body, "r1", 7L, 2, out, sizeof(out), msg, sizeof(msg));
+    if (n != (int)strlen(want) || strcmp(out, want) != 0) {
+        fprintf(stderr, "FAIL favorites: the request keeps etag and positions as sent (%s)\n", out);
+        failures++;
+    }
+    n = favorites_commit_request("{\"deviceId\":\"555\",\"positions\":[]}", "r2", 7L, 0,
+        out, sizeof(out), msg, sizeof(msg));
+    if (n < 0 || strcmp(out, "{\"id\":\"r2\",\"op\":\"CommitFavorites\",\"deviceId\":\"555\","
+            "\"logoFiles\":[],\"positions\":[]}") != 0) {
+        fprintf(stderr, "FAIL favorites: no etag and no favorites is a request too (%s)\n", out);
+        failures++;
+    }
+    if (favorites_commit_request("{\"deviceId\":555,\"positions\":[]}", "r", 7L, 0,
+                out, sizeof(out), msg, sizeof(msg)) != -1 ||
+            favorites_commit_request("{\"deviceId\":\"5x\",\"positions\":[]}", "r", 7L, 0,
+                out, sizeof(out), msg, sizeof(msg)) != -1 ||
+            favorites_commit_request("{\"deviceId\":\"555\"}", "r", 7L, 0,
+                out, sizeof(out), msg, sizeof(msg)) != -1 ||
+            favorites_commit_request("{\"deviceId\":\"555\",\"positions\":{}}", "r", 7L, 0,
+                out, sizeof(out), msg, sizeof(msg)) != -1 ||
+            favorites_commit_request("{\"deviceId\":\"555\",\"positions\":[{\"name\":\"x\"}", "r", 7L, 0,
+                out, sizeof(out), msg, sizeof(msg)) != -1 ||
+            favorites_commit_request("{\"deviceId\":\"555\",\"etag\":\"open,\\\"positions\\\":[]}", "r",
+                7L, 0, out, sizeof(out), msg, sizeof(msg)) != -1) {
+        fputs("FAIL favorites: a bad device id, missing, odd or unfinished positions are refused\n", stderr);
+        failures++;
+    }
+    if (favorites_commit_request(body, "r1", 7L, 2, small, sizeof(small), msg, sizeof(msg)) != -1) {
+        fputs("FAIL favorites: a request that doesn't fit is refused\n", stderr);
+        failures++;
+    }
+    if (!path_is("/api/favorites?deviceId=5", "/api/favorites") || path_is("/api/favoritesX", "/api/favorites")) {
+        fputs("FAIL favorites: route matching\n", stderr);
+        failures++;
+    }
+    return failures;
+}
+
 int main(void) {
     const char *ordered =
         "{\"b\":[1,{\"path\":\"a\\/b\",\"face\":\"\\uD83D\\uDE00\"}],"
@@ -17057,8 +20304,21 @@ int main(void) {
             failures++;
         }
     }
+    failures += remote_images_cases();
+    failures += favorites_cases();
+    if (!path_is("/api/remote-images", "/api/remote-images") ||
+            !path_is("/api/remote-images?offset=3", "/api/remote-images") ||
+            !path_is("/api/remote-images/image?name=x", "/api/remote-images/image") ||
+            !path_is("/api/remote-images/image", "/api/remote-images/image") ||
+            path_is("/api/remote-imagesX", "/api/remote-images") ||
+            path_is("/api/remote-images/image", "/api/remote-images") ||
+            path_is("/api/remote-images/images", "/api/remote-images/image") ||
+            path_is("/api/remote-image", "/api/remote-images")) {
+        fputs("FAIL remote images: route matching\n", stderr);
+        failures++;
+    }
     if (failures) return 1;
-    puts("PASS semantic JSON, resource backup, Bluetooth native response and Touch sync probe hosts validation");
+    puts("PASS semantic JSON, resource backup, Bluetooth native response, Touch sync probe hosts, remote images, favorites and route matching validation");
     return 0;
 }
 #else
@@ -17075,6 +20335,9 @@ int main(int argc, char **argv) {
     sigaction(SIGCHLD, &sa, NULL);
     ensure_bt_hid_control_runtime();
     start_bthid_keyboard_runtime();
+    /* #308: a device whose pairing the engine never recorded is refused by
+       every remote with a screen. Rebuild the records that are missing. */
+    repair_engine_bt_pairing_records();
     sync_touch_probe_hosts(load_cloud_blocker());
     start_touch_probe_sink();
     fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -17105,12 +20368,30 @@ int main(int argc, char **argv) {
             if (errno == EINTR) continue;
             continue;
         }
-        pid = fork();
-        if (pid == 0) {
-            close(fd);
-            handle_client(client);
+        if (!webui_child_slot_available()) {
+            /* Over the cap: answer 503 in the parent instead of forking
+               another ~2-3 MiB child (B6). */
+            send_text(client, "503 Service Unavailable", "hub busy, try again\n");
             close(client);
-            _exit(0);
+            continue;
+        }
+        {
+            /* SIGCHLD blocked across fork + count, so a child that exits
+               instantly is not reaped before it is counted. */
+            sigset_t chld_mask, prev_mask;
+            sigemptyset(&chld_mask);
+            sigaddset(&chld_mask, SIGCHLD);
+            sigprocmask(SIG_BLOCK, &chld_mask, &prev_mask);
+            pid = fork();
+            if (pid == 0) {
+                sigprocmask(SIG_SETMASK, &prev_mask, NULL);
+                close(fd);
+                handle_client(client);
+                close(client);
+                _exit(0);
+            }
+            if (pid > 0) webui_children++;
+            sigprocmask(SIG_SETMASK, &prev_mask, NULL);
         }
         if (pid < 0) {
             handle_client(client);

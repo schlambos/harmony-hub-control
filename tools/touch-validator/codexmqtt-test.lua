@@ -893,5 +893,207 @@ check("haDiscovery=false suppresses HA discovery while still publishing state",
   not anyHomeAssistant and noDiscMap["harmony/nodisc/state"] ~= nil and
     noDiscMap["harmony/nodisc/status"] ~= nil)
 
+-- 4. Activity outcomes (#291) ------------------------------------------------
+-- codexactivity.lua leaves the newest start/stop outcomes (and failed Home
+-- Assistant calls) in a RAM file, one record per line inside valid JSON.
+-- The bridge publishes each new record on <base>/activity/outcome (not
+-- retained) and folds the newest start/stop into the retained state as
+-- lastOutcome. Nothing here touches a broker or a hub.
+local OUTCOME_FILE = "/var/volatile/codex-activity-outcome.json"
+local OUTCOME_TOPIC = "harmony/out/activity/outcome"
+local OUT_STATE_TOPIC = "harmony/out/state"
+
+local function outcomeRecord(seq, fields)
+  fields = fields or {}
+  return '{"seq":' .. seq .. ',"ts":' .. (1763000000 + seq) .. ',"type":"' .. (fields.type or "activity") ..
+    '","what":"start","activityId":"101","activity":"Watch Movie","ok":false,"errorCode":503,' ..
+    '"error":"boom","failedSteps":1,"failed":[{"deviceId":"201","device":"TV","command":"PowerOn","code":503}]}'
+end
+
+local function outcomeFile(lines, seq)
+  return '{"seq":' .. seq .. ',"records":[\n' .. table.concat(lines, ",\n") .. "\n]}\n"
+end
+
+local function connectedWithOutcomes(extra)
+  resetState()
+  hub.files["/data/codexmqtt/config.json"] = encodeJson({
+    enabled = true,
+    baseTopic = "harmony/out",
+    pollSeconds = 10,
+    haDiscovery = false,
+    broker = { host = "192.168.1.10", port = 1883 },
+  })
+  if extra then extra() end
+  plugin:discover()
+  stepTask()
+  return hub.sockets[#hub.sockets]
+end
+
+local function tick(seconds)
+  hub.nowSec = hub.nowSec + (seconds or 1)
+  hub.nowMs = hub.nowMs + (seconds or 1) * 1000
+  stepTask()
+end
+
+local function onTopic(sockObj, topic)
+  local out = {}
+  for _, p in ipairs(select(2, publishedByTopic(sockObj))) do
+    if p.topic == topic then out[#out + 1] = p end
+  end
+  return out
+end
+
+-- No file: nothing on the live topic, and no lastOutcome in the state.
+local outSock = connectedWithOutcomes()
+local noFileState = onTopic(outSock, OUT_STATE_TOPIC)[1]
+check("outcome: no file means no outcome publish and no lastOutcome in the state",
+  #onTopic(outSock, OUTCOME_TOPIC) == 0 and noFileState ~= nil and
+    decodeJson(noFileState.payload).lastOutcome == nil, noFileState and noFileState.payload)
+outSock.tx = ""
+tick(1)
+check("outcome: an absent file publishes nothing on later polls", #onTopic(outSock, OUTCOME_TOPIC) == 0)
+
+-- A new record arrives while connected: sent once, live, not retained.
+local first = outcomeRecord(1)
+hub.files[OUTCOME_FILE] = outcomeFile({ first }, 1)
+outSock.tx = ""
+tick(1)
+local livePkts = onTopic(outSock, OUTCOME_TOPIC)
+check("outcome: a new record is published on <base>/activity/outcome, not retained",
+  #livePkts == 1 and livePkts[1].retain == false, #livePkts)
+check("outcome: the payload is the record as the file holds it",
+  livePkts[1] and livePkts[1].payload == first, livePkts[1] and livePkts[1].payload)
+local liveDecoded = livePkts[1] and decodeJson(livePkts[1].payload) or {}
+check("outcome: the live record names the failed step, device and command",
+  liveDecoded.what == "start" and liveDecoded.ok == false and liveDecoded.failedSteps == 1 and
+    liveDecoded.failed[1].deviceId == "201" and liveDecoded.failed[1].command == "PowerOn" and
+    liveDecoded.seq == 1)
+local stateAfter = onTopic(outSock, OUT_STATE_TOPIC)
+check("outcome: the retained state is updated at once with lastOutcome",
+  #stateAfter == 1 and stateAfter[1].retain == true and
+    decodeJson(stateAfter[1].payload).lastOutcome.seq == 1 and
+    decodeJson(stateAfter[1].payload).lastOutcome.failed[1].command == "PowerOn" and
+    decodeJson(stateAfter[1].payload).activity == "PowerOff",
+  stateAfter[1] and stateAfter[1].payload)
+check("outcome: lastOutcome is spliced in as written, so an empty failed list stays a list",
+  stateAfter[1] and stateAfter[1].payload:find(',"lastOutcome":' .. first .. "}", 1, true) ~= nil)
+
+-- The same file again: no repeat, live or retained.
+outSock.tx = ""
+tick(1)
+tick(1)
+check("outcome: an unchanged outcome is not published again",
+  #onTopic(outSock, OUTCOME_TOPIC) == 0 and #onTopic(outSock, OUT_STATE_TOPIC) == 0,
+  #onTopic(outSock, OUTCOME_TOPIC) .. "/" .. #onTopic(outSock, OUT_STATE_TOPIC))
+tick(11)
+check("outcome: the poll interval does not republish an unchanged state either",
+  #onTopic(outSock, OUT_STATE_TOPIC) == 0)
+
+-- A second record: only the new one goes out.
+local second = outcomeRecord(2)
+hub.files[OUTCOME_FILE] = outcomeFile({ first, second }, 2)
+outSock.tx = ""
+tick(1)
+local secondPkts = onTopic(outSock, OUTCOME_TOPIC)
+check("outcome: only the record not yet sent is published",
+  #secondPkts == 1 and secondPkts[1].payload == second, #secondPkts)
+check("outcome: lastOutcome moves to the newest record",
+  decodeJson(onTopic(outSock, OUT_STATE_TOPIC)[1].payload).lastOutcome.seq == 2)
+
+-- Several records at once (a burst of Home Assistant failures): in order.
+local haOne = outcomeRecord(3, { type = "ha_call_failed" })
+local haTwo = outcomeRecord(4, { type = "ha_call_failed" })
+local haThree = outcomeRecord(5, { type = "ha_call_failed" })
+hub.files[OUTCOME_FILE] = outcomeFile({ first, second, haOne, haTwo, haThree }, 5)
+outSock.tx = ""
+tick(1)
+local burst = onTopic(outSock, OUTCOME_TOPIC)
+check("outcome: a burst is published in order, once each",
+  #burst == 3 and burst[1].payload == haOne and burst[2].payload == haTwo and burst[3].payload == haThree, #burst)
+check("outcome: a Home Assistant failure event does not replace lastOutcome",
+  #onTopic(outSock, OUT_STATE_TOPIC) == 0, "state republished")
+
+-- A record that is not a whole, valid record is skipped.
+local damaged = '{"seq":6,"ts":1,"type":"activity","what":"start"'
+local notJson = '{"seq":7,"ts":1,"type":not json}'
+hub.files[OUTCOME_FILE] = outcomeFile({ first, second, haOne, haTwo, haThree, damaged, notJson }, 7)
+outSock.tx = ""
+tick(1)
+check("outcome: a truncated or invalid line is never published", #onTopic(outSock, OUTCOME_TOPIC) == 0,
+  #onTopic(outSock, OUTCOME_TOPIC))
+
+-- The file vanishes (a reboot clears RAM): the stale lastOutcome is cleared
+-- by the next state publish, which is not left to the poll interval.
+hub.files[OUTCOME_FILE] = nil
+outSock.tx = ""
+tick(1)
+local clearedState = onTopic(outSock, OUT_STATE_TOPIC)
+check("outcome: when the file is gone the state is republished without lastOutcome",
+  #clearedState == 1 and decodeJson(clearedState[1].payload).lastOutcome == nil,
+  clearedState[1] and clearedState[1].payload)
+check("outcome: that republish is the retained state", clearedState[1] and clearedState[1].retain == true)
+
+-- The file starts over with small numbers: those are new, not stale.
+hub.files[OUTCOME_FILE] = outcomeFile({ outcomeRecord(1) }, 1)
+outSock.tx = ""
+tick(1)
+check("outcome: sequence numbers that start over after a reset are published",
+  #onTopic(outSock, OUTCOME_TOPIC) == 1 and
+    decodeJson(onTopic(outSock, OUT_STATE_TOPIC)[1].payload).lastOutcome.seq == 1)
+
+-- At connect, what is already in the file is not announced as new, but the
+-- retained state carries it (with its own timestamp).
+local connectSock = connectedWithOutcomes(function()
+  hub.files[OUTCOME_FILE] = outcomeFile({ outcomeRecord(8), outcomeRecord(9) }, 9)
+end)
+local connectState = onTopic(connectSock, OUT_STATE_TOPIC)[1]
+check("outcome: records already present at connect are not published live",
+  #onTopic(connectSock, OUTCOME_TOPIC) == 0, #onTopic(connectSock, OUTCOME_TOPIC))
+check("outcome: the first retained state carries the newest start/stop as lastOutcome",
+  connectState ~= nil and decodeJson(connectState.payload).lastOutcome.seq == 9 and
+    decodeJson(connectState.payload).lastOutcome.ts == 1763000009,
+  connectState and connectState.payload)
+connectSock.tx = ""
+hub.files[OUTCOME_FILE] = outcomeFile({ outcomeRecord(8), outcomeRecord(9), outcomeRecord(10) }, 10)
+tick(1)
+check("outcome: a record that arrives after connect is published",
+  #onTopic(connectSock, OUTCOME_TOPIC) == 1 and
+    decodeJson(onTopic(connectSock, OUTCOME_TOPIC)[1].payload).seq == 10)
+
+-- Reconnect after a reboot: the stale retained outcome is overwritten.
+-- (The broker kept `lastOutcome` of the old run; the hub came back with no
+-- file, so its first forced state publish must not carry one.)
+hub.files["/data/codexmqtt/config.json"] = encodeJson({
+  enabled = true, baseTopic = "harmony/out", pollSeconds = 10, haDiscovery = false, name = "changed",
+  broker = { host = "192.168.1.10", port = 1883 },
+})
+tick(1) -- sees the config change (the file is still there) and disconnects
+hub.files[OUTCOME_FILE] = nil -- the hub is back with its RAM cleared
+tick(1) -- connects again (the old task slept 5 s; the clock is stubbed)
+local rebootSock = hub.sockets[#hub.sockets]
+local rebootState = rebootSock ~= connectSock and onTopic(rebootSock, OUT_STATE_TOPIC)[1] or nil
+check("outcome: after a reboot the first retained state has no lastOutcome",
+  rebootState ~= nil and rebootState.retain == true and
+    decodeJson(rebootState.payload).lastOutcome == nil,
+  rebootState and rebootState.payload or "no reconnect")
+
+-- A fresh module (engine restart) with no file also starts without one.
+do
+  local fresh = assert(loadfile(repoRoot .. "/payload/mqtt/codexmqtt.lua"))
+  fresh("codexmqtt-fresh")
+  local freshPlugin = assert(package.loaded["codexmqtt-fresh"]):instance()
+  resetState()
+  hub.files["/data/codexmqtt/config.json"] = encodeJson({
+    enabled = true, baseTopic = "harmony/out", haDiscovery = false,
+    broker = { host = "192.168.1.10", port = 1883 },
+  })
+  freshPlugin:discover()
+  stepTask()
+  local freshState = onTopic(hub.sockets[#hub.sockets], OUT_STATE_TOPIC)[1]
+  check("outcome: a freshly started bridge with no file publishes a state without lastOutcome",
+    freshState ~= nil and decodeJson(freshState.payload).lastOutcome == nil)
+  freshPlugin:exit()
+end
+
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

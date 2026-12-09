@@ -42,6 +42,36 @@ object ActivityGraphBuilder {
     const val BUTTON_ID_FLOOR = 1_878_029_713
     const val ID_CEILING = 2_147_483_000
 
+    /** Held steps (#248): offered from 0.5 s to 5 s in half-second steps; the engine is blocked for the whole hold. */
+    const val HOLD_MIN_MS = 500
+    const val HOLD_MAX_MS = 5_000
+    const val HOLD_STEP_MS = 500
+
+    /**
+     * Can this device command be held? The engine holds IR and Bluetooth sends; a network
+     * (transport 64) command ignores the hold, so editors disable it there. Decided from the
+     * command's own transport first (a Sony on 65 still has IR commands that hold), then the
+     * device's: IP-only when bit 64 is set with no IR or Bluetooth bit (1, 2, 8, 32).
+     */
+    fun holdSupported(device: HubDevice?, commandName: String): Boolean {
+        if (device == null) return false
+        val command = device.commands.firstOrNull { it.name == commandName }
+        if (command != null) return !command.isNetwork
+        val transport = device.transport
+        return !(transport > 0 && transport and 64 != 0 && transport and (1 or 2 or 8 or 32) == 0)
+    }
+
+    /** One stepper press on a hold time: off to 0.5 s, 0.5 s steps, 5 s cap, below 0.5 s is off again. An off-grid value steps to the next grid point in that direction. */
+    fun steppedHold(current: Int?, deltaSteps: Int): Int? {
+        val cur = current ?: 0
+        val next = when {
+            deltaSteps > 0 -> (cur / HOLD_STEP_MS + deltaSteps) * HOLD_STEP_MS
+            deltaSteps < 0 && cur > 0 -> ((cur - 1) / HOLD_STEP_MS + deltaSteps + 1) * HOLD_STEP_MS
+            else -> cur
+        }
+        return if (next < HOLD_MIN_MS) null else next.coerceAtMost(HOLD_MAX_MS)
+    }
+
     private val IDENTITY_KEYS = setOf("Id", "Id-", "ButtonId", "ButtonMapId", "ButtonMapId-")
 
     private val HID_DIRECT_COMMANDS = setOf(
@@ -53,6 +83,9 @@ object ActivityGraphBuilder {
 
     data class RoleTypeSpec(val type: String, val label: String, val hint: String)
 
+    /** Power-only job (#292): turns on/off with the activity, nothing else. Reusable. */
+    const val POWER_ONLY_ROLE_TYPE = "PowerOnlyActivityRole"
+
     val ROLE_TYPES: List<RoleTypeSpec> = listOf(
         RoleTypeSpec("DisplayActivityRole", "Shows the picture", "TV or projector — usually switches to an HDMI input"),
         RoleTypeSpec("VolumeActivityRole", "Controls the volume", "Receiver, soundbar, or TV speakers"),
@@ -61,6 +94,7 @@ object ActivityGraphBuilder {
         RoleTypeSpec("PlayMediaActivityRole", "Plays music & media", "Music streamer or media player"),
         RoleTypeSpec("ChannelChangingActivityRole", "Changes channels", "Cable box, tuner, or set-top box"),
         RoleTypeSpec("KeyboardTextEntryActivityRole", "Keyboard / typing", "Device you type searches and logins into"),
+        RoleTypeSpec(POWER_ONLY_ROLE_TYPE, "Also turn on with this activity", "Turns on and off with the activity, nothing else"),
     )
 
     class IdAllocator(roots: List<JsonElement>) {
@@ -171,6 +205,7 @@ object ActivityGraphBuilder {
                 type = type,
                 activityOrder = order,
                 roles = roles,
+                imageKey = (obj["ImageKey"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
             )
         }.sortedBy { it.activityOrder }
     }
@@ -191,6 +226,7 @@ object ActivityGraphBuilder {
                     name = cName,
                     functionId = cObj["FunctionId-"]?.jsonPrimitive?.intOrNull ?: 0,
                     keyCode = cObj["KeyCode"]?.jsonPrimitive?.content.orEmpty(),
+                    transportType = (cObj["TransportType"] as? JsonPrimitive)?.intOrNull ?: 1,
                 )
             }
             // Real input names ("HDMI 2") and the command that selects each live in DeviceFeatures.
@@ -248,14 +284,57 @@ object ActivityGraphBuilder {
     }
 
     /**
-     * Resolve all mapped remote buttons for a given Activity from `MapList.json`.
-     * P06 #4: draft only from the 16414 map, falling back to 16417 hard keys
+     * Resolve the activity map a setup/editor draft should read, as the wizard
+     * does: the activity's own 16414 map, falling back to 16417 hard keys
      * (mapped DVR→Dvr) only when 16414 is missing. Touch-only and keyboard
      * keys never leak into 16414. Double-press is carried through (P06 #3).
      */
     fun resolveActivityButtons(
         snapshot: HubConfigSnapshot,
         activityId: String,
+    ): Map<String, ResolvedButtonAction> = resolveButtons(snapshot, activityId, forRemote = false)
+
+    /**
+     * Every key the activity remote shows, mirroring `activityKeys` in
+     * remote-model.js: all activity maps with the own 16414 map first, then
+     * the Touch and Companion maps. Number keys come from those maps or from
+     * the Touch's on-screen number pad (FunctionGroupType 2 / untyped), but
+     * ordinary FGT0 digit buttons stay in the "This activity" row.
+     */
+    fun resolveActivityRemoteKeyMap(
+        snapshot: HubConfigSnapshot,
+        activityId: String,
+    ): Map<String, ResolvedButtonAction> {
+        val out = LinkedHashMap(resolveButtons(snapshot, activityId, forRemote = true))
+        for (button in resolveActivitySoftButtons(snapshot, activityId)) {
+            val digit = button.digit ?: continue
+            val key = "Number$digit"
+            if (key in out) continue
+            out[key] = ResolvedButtonAction(
+                buttonKey = key,
+                buttonLabel = button.label,
+                pressDeviceId = button.deviceId,
+                pressDeviceName = button.deviceName,
+                pressCommand = button.command,
+                pressFunctionId = button.functionId,
+            )
+        }
+        return out
+    }
+
+    /** Canonical firmware ButtonKey for a map's key name, or null for keys the remote has no key for. */
+    private fun canonicalRemoteKey(rawKey: String): String? {
+        if (rawKey.isEmpty()) return null
+        if (rawKey == "Dash") return "NumberPlus"
+        if (rawKey == "Enter") return "NumberEnter"
+        val lower = rawKey.lowercase()
+        return RemoteLayout.BUTTON_KEY_BY_LABEL.values.firstOrNull { it.lowercase() == lower }
+    }
+
+    private fun resolveButtons(
+        snapshot: HubConfigSnapshot,
+        activityId: String,
+        forRemote: Boolean,
     ): Map<String, ResolvedButtonAction> {
         val devicesById = snapshot.devices.associateBy { it.id }
         val buttonMaps = (snapshot.mapList["ButtonMaps"] as? JsonArray) ?: return emptyMap()
@@ -264,15 +343,15 @@ object ActivityGraphBuilder {
                 it["__type"]?.jsonPrimitive?.content == "ActivityButtonMap"
         }
         val wizardMap = activityMaps.firstOrNull { isWizardOwnedActivityMap(it, activityId) }
-        // Draft source: 16414 when present, else 16417 hard keys mapped back.
-        val sourceMaps: List<JsonObject> = if (wizardMap != null) {
-            listOf(wizardMap)
-        } else {
-            activityMaps.filter {
+        val sourceMaps: List<JsonObject> = when {
+            forRemote -> if (wizardMap != null) listOf(wizardMap) + activityMaps.filter { it !== wizardMap } else activityMaps
+            wizardMap != null -> listOf(wizardMap)
+            else -> activityMaps.filter {
                 it["ButtonMapIdentifier"]?.jsonPrimitive?.content == TouchScreenGraph.identifier(activityId)
             }
         }
-        fun canonicalKeyFor(map: JsonObject, rawKey: String): String {
+        fun canonicalKeyFor(map: JsonObject, rawKey: String): String? {
+            if (forRemote) return canonicalRemoteKey(rawKey)
             val id = map["ButtonMapIdentifier"]?.jsonPrimitive?.content.orEmpty()
             // Touch spells Dvr as DVR; file under the wizard's Dvr name.
             if (id.startsWith("16417Activity") && rawKey == "DVR") return "Dvr"
@@ -281,13 +360,19 @@ object ActivityGraphBuilder {
         val out = LinkedHashMap<String, ResolvedButtonAction>()
         for (map in sourceMaps) {
             val buttons = (map["Buttons"] as? JsonArray) ?: continue
+            val isTouch = map["ButtonMapIdentifier"]?.jsonPrimitive?.content.orEmpty().startsWith("16417Activity")
             for (btnEl in buttons) {
                 val btn = btnEl as? JsonObject ?: continue
                 if (btn["__type"]?.jsonPrimitive?.content != "HardRemoteButton") continue
                 val rawKey = btn["ButtonKey"]?.jsonPrimitive?.content ?: continue
-                // Touch has no number keys; never draft them into 16414.
-                if (map !== wizardMap && rawKey !in TOUCH_HARD_KEYS) continue
-                val key = canonicalKeyFor(map, rawKey)
+                if (forRemote) {
+                    // The Touch has no hard number keys; only its own keys apply.
+                    if (isTouch && rawKey !in TOUCH_HARD_KEYS) continue
+                } else {
+                    // Touch has no number keys; never draft them into 16414.
+                    if (map !== wizardMap && rawKey !in TOUCH_HARD_KEYS) continue
+                }
+                val key = canonicalKeyFor(map, rawKey) ?: continue
                 if (key in out) continue
                 val pressAction = btn["ButtonAction"] as? JsonObject ?: continue
                 val pressDevId = pressAction["DeviceId-"]?.jsonPrimitive?.content ?: continue
@@ -394,6 +479,7 @@ object ActivityGraphBuilder {
 
     /**
      * Same priority chain as `wizard-model.js` `preferredDeviceForButtonKey`.
+     * Power-only (#292) is intentionally absent: it never supplies button suggestions.
      */
     fun preferredDeviceForButtonKey(buttonKey: String, roles: List<WizardRoleDraft>): String {
         val identity = buttonKey.lowercase()
@@ -793,6 +879,7 @@ object ActivityGraphBuilder {
                     name = cName,
                     functionId = cObj["FunctionId-"]?.jsonPrimitive?.intOrNull ?: 0,
                     keyCode = cObj.text("KeyCode").orEmpty(),
+                    transportType = (cObj["TransportType"] as? JsonPrimitive)?.intOrNull ?: 1,
                 )
             }
         }
@@ -1087,8 +1174,18 @@ object ActivityGraphBuilder {
     val ROLE_RANK: Map<String, Int> = listOf(
         "DisplayActivityRole", "VolumeActivityRole", "PlayMovieActivityRole",
         "PlayGameActivityRole", "PlayMediaActivityRole", "ChannelChangingActivityRole",
-        "KeyboardTextEntryActivityRole",
+        "KeyboardTextEntryActivityRole", POWER_ONLY_ROLE_TYPE,
     ).withIndex().associate { (i, type) -> type to i }
+
+    /**
+     * Job types the picker still offers (#292): every unused type, plus power-only
+     * always — any number of devices can have it. `order` is the client's list
+     * (protocol `ROLE_TYPES` or UI `RoleLabels.order`).
+     */
+    fun availableRoleTypes(roles: List<WizardRoleDraft>, order: List<String> = ROLE_TYPES.map { it.type }): List<String> {
+        val used = roles.map { it.roleType }.toSet()
+        return order.filter { it == POWER_ONLY_ROLE_TYPE || it !in used }
+    }
 
     /** Default wait before the next device turns on, for a new activity (§6.3). */
     fun defaultPowerDelay(roleType: String): Int = when (roleType) {
@@ -1123,6 +1220,8 @@ object ActivityGraphBuilder {
                     "ActionOrder" to JsonPrimitive(i),
                     "DeviceId-" to JsonPrimitive(step.deviceId.toLongOrNull() ?: 0),
                     "CommandName" to JsonPrimitive(step.command),
+                    // Held step (#248): Duration in ms, null for a normal tap.
+                    "Duration" to (step.holdMs?.let(::JsonPrimitive) ?: JsonNull),
                 )
             )
             is SequenceStep.Delay -> JsonObject(
@@ -1148,7 +1247,15 @@ object ActivityGraphBuilder {
                 type.contains("CommandActivityAction") -> {
                     val deviceId = action["DeviceId-"]?.jsonPrimitive?.contentOrNull ?: return null
                     val command = action["CommandName"]?.jsonPrimitive?.contentOrNull ?: return null
-                    SequenceStep.Command(deviceId, command)
+                    // A non-numeric Duration is kept untouched (unedited) rather than dropped.
+                    val duration = action["Duration"]
+                    val holdMs = when {
+                        duration == null || duration is JsonNull -> null
+                        duration is JsonPrimitive && duration.doubleOrNull != null ->
+                            duration.doubleOrNull!!.toInt().takeIf { it > 0 }
+                        else -> return null
+                    }
+                    SequenceStep.Command(deviceId, command, holdMs = holdMs)
                 }
                 type.contains("DelayActivityAction") ->
                     SequenceStep.Delay(action["Duration"]?.jsonPrimitive?.doubleOrNull ?: return null)
@@ -1187,23 +1294,25 @@ object ActivityGraphBuilder {
         val used = mutableSetOf<JsonObject>()
         val items = roles.map { role ->
             val order = onOrders[role.deviceId] ?: 1
+            // Power-only (#292) carries no input even when the device has another job with one.
+            val effectiveInput = if (role.roleType == POWER_ONLY_ROLE_TYPE) null else role.input
             val key = "${role.deviceId}|${role.roleType}"
             val candidates = (byKey[key] ?: emptyList()).filter { it !in used }
             val reuse = candidates.firstOrNull {
-                (it["SelectedInput"] as? JsonObject)?.get("Name")?.jsonPrimitive?.contentOrNull == role.input
+                (it["SelectedInput"] as? JsonObject)?.get("Name")?.jsonPrimitive?.contentOrNull == effectiveInput
             } ?: candidates.firstOrNull()
             if (reuse != null) used.add(reuse)
-            val inputId = if (!role.input.isNullOrBlank()) {
+            val inputId = if (!effectiveInput.isNullOrBlank()) {
                 val reusedInputId = (reuse?.get("SelectedInput") as? JsonObject)?.get("Id-")?.jsonPrimitive?.intOrNull
                 val reusedName = (reuse?.get("SelectedInput") as? JsonObject)?.get("Name")?.jsonPrimitive?.contentOrNull
-                if (reusedInputId != null && reusedName == role.input) reusedInputId else alloc.allocateId()
+                if (reusedInputId != null && reusedName == effectiveInput) reusedInputId else alloc.allocateId()
             } else null
-            val selectedInput = if (!role.input.isNullOrBlank()) {
+            val selectedInput = if (!effectiveInput.isNullOrBlank()) {
                 JsonObject(
                     mapOf(
                         "ChannelNumber" to JsonNull,
                         "Id-" to JsonPrimitive(inputId ?: alloc.allocateId()),
-                        "Name" to JsonPrimitive(role.input),
+                        "Name" to JsonPrimitive(effectiveInput),
                     )
                 )
             } else {
