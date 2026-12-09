@@ -3417,6 +3417,26 @@ function HA_FAMILY.callLog.describe(params)
   local url = type(section) == "table" and section.Url
   return tostring(name), tostring(params.name or ""), HA_FAMILY.callLog.origin(url)
 end
+-- A failed or discarded call is also handed to HA_FAMILY.callLog.sink when
+-- one is set (#291): the activity outcome file, which codexmqtt publishes.
+-- The sink is set later in the file (remoteMapRepair is declared below this
+-- point, so it can't be named here) and gets the same origin-only facts as
+-- the log line, never the webhook URL.
+function HA_FAMILY.callLog.report(params, code)
+  local sink = HA_FAMILY.callLog.sink
+  if type(sink) ~= "function" then
+    return
+  end
+  local device, command, origin = HA_FAMILY.callLog.describe(params)
+  local deviceId = type(params.device) == "table" and params.device.id or nil
+  local called, err = pcall(sink, {
+    device = device, deviceId = deviceId ~= nil and tostring(deviceId) or nil,
+    command = command, origin = origin, code = tonumber(code)
+  })
+  if not called then
+    log.notice("codexactivity: Home Assistant call outcome not recorded: " .. tostring(err))
+  end
+end
 function HA_FAMILY.callLog.wrapSend(original)
   return function(params, fallback)
     local ok, code, msg = original(params, fallback)
@@ -3426,6 +3446,7 @@ function HA_FAMILY.callLog.wrapSend(original)
       local status = tonumber(code) or "unknown status"
       log.notice("codexactivity: Home Assistant call failed: " .. device ..
         " command " .. command .. " to " .. origin .. ": " .. status)
+      HA_FAMILY.callLog.report(params, code)
     end
     return ok, code, msg
   end
@@ -3438,6 +3459,7 @@ function HA_FAMILY.callLog.wrapProcess(original)
       log.notice("codexactivity: Home Assistant call discarded: " .. device ..
         " command " .. command .. " to " .. origin ..
         ": queued too long on the hub, never sent")
+      HA_FAMILY.callLog.report(params, code)
     end
     return ok, code, msg
   end
@@ -6754,6 +6776,193 @@ end
 -- sequence by about half a second per device (#294).
 remoteMapRepair.activitySteps = {}
 
+-- The outcome of each activity start and stop, for MQTT (#291). The finished
+-- hook below writes one record when a start or stop ends (never per step),
+-- and a failed hub-to-Home-Assistant call adds one too. codexmqtt reads the
+-- file and publishes each new record.
+--
+-- The file lives in RAM (/var/volatile) and holds the newest few records, so
+-- it never touches flash and is gone after a reboot. It is valid JSON with
+-- one record per line, which the reader relies on:
+--   {"seq":8,"records":[
+--   {"seq":7,...},
+--   {"seq":8,...}
+--   ]}
+-- Every record starts {"seq":N,"ts":T,"type":... and holds only what the hub
+-- itself saw: a step the hub sent or queued reads as sent, because the hub
+-- cannot know a device obeyed it. The text is built by hand because
+-- json.encode writes keys in hash order and cannot tell an empty list from
+-- an empty object.
+remoteMapRepair.activitySteps.outcome = {
+  file = "/var/volatile/codex-activity-outcome.json",
+  keep = 8,
+  maxFailed = 16,
+  repeatSeconds = 2,
+}
+
+function remoteMapRepair.activitySteps.outcome.enc(value)
+  if value == nil then
+    return "null"
+  end
+  return json.encode(value)
+end
+
+-- Error text can echo a request URL, and a Home Assistant webhook URL holds
+-- a secret: drop any URL, control characters and excess length.
+function remoteMapRepair.activitySteps.outcome.clean(text)
+  if text == nil then
+    return nil
+  end
+  text = tostring(text):gsub("%a[%w+.%-]*://[^%s]*", "<url>"):gsub("%c+", " ")
+  return string.sub(text, 1, 120)
+end
+
+-- The records kept so far, read back once per run so the sequence carries on
+-- after a plugin restart that left the file in place.
+function remoteMapRepair.activitySteps.outcome.load()
+  local outcome = remoteMapRepair.activitySteps.outcome
+  outcome.lines = {}
+  outcome.seq = 0
+  local data = readFile(outcome.file)
+  if type(data) ~= "string" then
+    return
+  end
+  for line in string.gmatch(data, "[^\n]+") do
+    local record = string.match(line, '^({"seq":%d+,.*}),?$')
+    local seq = record and tonumber(string.match(record, '^{"seq":(%d+),'))
+    if seq then
+      outcome.lines[#outcome.lines + 1] = record
+      if seq > outcome.seq then
+        outcome.seq = seq
+      end
+    end
+  end
+  while #outcome.lines > outcome.keep do
+    table.remove(outcome.lines, 1)
+  end
+end
+
+-- build(seq, ts) returns the record text. Returns true once it is on disk.
+function remoteMapRepair.activitySteps.outcome.append(build)
+  local outcome = remoteMapRepair.activitySteps.outcome
+  if outcome.lines == nil then
+    outcome.load()
+  end
+  local seq = outcome.seq + 1
+  local ts = math.floor(tonumber(os.time()) or 0)
+  local record = build(string.format("%.0f", seq), string.format("%.0f", ts))
+  outcome.seq = seq
+  outcome.lines[#outcome.lines + 1] = record
+  while #outcome.lines > outcome.keep do
+    table.remove(outcome.lines, 1)
+  end
+  local text = '{"seq":' .. string.format("%.0f", seq) .. ',"records":[\n' ..
+    table.concat(outcome.lines, ",\n") .. "\n]}\n"
+  -- Write beside the file and rename over it: the reader sees the old file
+  -- or the new one, never half of one.
+  local temporary = outcome.file .. ".new"
+  local f = io.open(temporary, "wb")
+  if not f then
+    return nil, "could not open outcome file"
+  end
+  local wrote = f:write(text)
+  local closed = f:close()
+  if not wrote or not closed then
+    os.remove(temporary)
+    return nil, "could not write outcome file"
+  end
+  if not os.rename(temporary, outcome.file) then
+    os.remove(outcome.file)
+    if not os.rename(temporary, outcome.file) then
+      os.remove(temporary)
+      return nil, "could not publish outcome file"
+    end
+  end
+  return true
+end
+
+-- A step that failed during the run now in progress. A no-op outside a start
+-- or stop (button presses, Home Assistant pushes).
+function remoteMapRepair.activitySteps.outcome.noteFailed(deviceId, device, command, code)
+  local run = remoteMapRepair.activitySteps.run
+  if run == nil then
+    return
+  end
+  run.count = run.count + 1
+  if #run.failed < remoteMapRepair.activitySteps.outcome.maxFailed then
+    local label = type(device) == "table" and device.label or nil
+    run.failed[#run.failed + 1] = { deviceId = deviceId, device = label, command = command, code = code }
+  end
+end
+
+-- Notes a failed send during a start, then passes the engine's results
+-- through untouched, however many it returned.
+function remoteMapRepair.activitySteps.outcome.noteSend(deviceId, device, command, result, err, ...)
+  if err == 503 or err == 500 or err == "503" or err == "500" then
+    remoteMapRepair.activitySteps.outcome.noteFailed(deviceId, device, command, tonumber(err))
+  end
+  return result, err, ...
+end
+
+-- The activity's name, when the engine's account has been seen.
+function remoteMapRepair.activitySteps.outcome.activityName(activityId)
+  if tostring(activityId) == "-1" then
+    return "PowerOff"
+  end
+  local account = engineAccount
+  local activity = type(account) == "table" and type(account.activities) == "table" and
+    account.activities[tostring(activityId)] or nil
+  if type(activity) == "table" and type(activity.label) == "string" and activity.label ~= "" then
+    return activity.label
+  end
+  return nil
+end
+
+-- Called when a start or stop ends (the engine's finished callback, or the
+-- last error when the engine gave up before one). ok means the engine ended
+-- with 200 and no step failed: a stop that carried on past a failed power-off
+-- still ends 200, so the failed steps decide.
+function remoteMapRepair.activitySteps.outcome.finish(run, code, text)
+  local outcome = remoteMapRepair.activitySteps.outcome
+  local codeNumber = tonumber(code)
+  local ok = codeNumber == 200 and run.count == 0
+  local failed = {}
+  for i, step in ipairs(run.failed) do
+    failed[i] = '{"deviceId":' .. outcome.enc(step.deviceId) .. ',"device":' .. outcome.enc(step.device) ..
+      ',"command":' .. outcome.enc(step.command) .. ',"code":' .. outcome.enc(step.code) .. "}"
+  end
+  return outcome.append(function(seq, ts)
+    return '{"seq":' .. seq .. ',"ts":' .. ts .. ',"type":"activity","what":' .. outcome.enc(run.what) ..
+      ',"activityId":' .. outcome.enc(run.activityId) ..
+      ',"activity":' .. outcome.enc(outcome.activityName(run.activityId)) ..
+      ',"ok":' .. tostring(ok) ..
+      ',"errorCode":' .. outcome.enc(codeNumber or code) ..
+      ',"error":' .. outcome.enc(outcome.clean(text)) ..
+      ',"failedSteps":' .. string.format("%.0f", run.count) ..
+      ',"failed":[' .. table.concat(failed, ",") .. "]}"
+  end)
+end
+
+-- A failed or discarded call to Home Assistant (HA_FAMILY.callLog.sink).
+-- The same failure repeated inside a couple of seconds, as a held button
+-- produces, is recorded once.
+function remoteMapRepair.activitySteps.outcome.haFailed(info)
+  local outcome = remoteMapRepair.activitySteps.outcome
+  local key = tostring(info.deviceId) .. "\n" .. tostring(info.command) .. "\n" .. tostring(info.code)
+  local now = tonumber(os.time()) or 0
+  if outcome.lastHaKey == key and outcome.lastHaAt ~= nil and now - outcome.lastHaAt < outcome.repeatSeconds then
+    return true
+  end
+  outcome.lastHaKey = key
+  outcome.lastHaAt = now
+  return outcome.append(function(seq, ts)
+    return '{"seq":' .. seq .. ',"ts":' .. ts .. ',"type":"ha_call_failed"' ..
+      ',"device":' .. outcome.enc(info.device) .. ',"deviceId":' .. outcome.enc(info.deviceId) ..
+      ',"command":' .. outcome.enc(info.command) .. ',"origin":' .. outcome.enc(info.origin) ..
+      ',"code":' .. outcome.enc(info.code) .. "}"
+  end)
+end
+
 function remoteMapRepair.activitySteps.isStateStep(name)
   return name == "SetValue" or name == "ForceValue" or name == "SetChannel"
 end
@@ -6821,6 +7030,9 @@ function remoteMapRepair.activitySteps.fireCommands(original)
         log.notice("codexactivity: activity step failed: step " .. tostring(i) .. "/" ..
           tostring(total) .. " " .. kind .. " name=" .. name .. " device=" .. deviceId ..
           " err=" .. tostring(err) .. " (" .. tostring(errStr) .. "); continuing")
+        if kind == "command" then
+          remoteMapRepair.activitySteps.outcome.noteFailed(deviceId, type(devices) == "table" and devices[deviceId] or nil, name, tonumber(err))
+        end
         if firstErr == nil then
           firstResult, firstErr, firstErrStr, firstDeviceId = result, err, errStr, failingDeviceId
         end
@@ -6828,6 +7040,9 @@ function remoteMapRepair.activitySteps.fireCommands(original)
         log.notice("codexactivity: activity step failed: step " .. tostring(i) .. "/" ..
           tostring(total) .. " " .. kind .. " name=" .. name .. " device=" .. deviceId ..
           " err=" .. tostring(err) .. " (" .. tostring(errStr) .. ")")
+        if kind == "command" then
+          remoteMapRepair.activitySteps.outcome.noteFailed(deviceId, type(devices) == "table" and devices[deviceId] or nil, name, tonumber(err))
+        end
       else
         log.notice("codexactivity: activity step sent: step " .. tostring(i) .. "/" ..
           tostring(total) .. " " .. kind .. " name=" .. name .. " device=" .. deviceId)
@@ -6912,6 +7127,20 @@ function remoteMapRepair.activitySteps.startActivity(original)
       what = "help"
     end
     local passThrough = type(callback) == "function" and params.noResponse ~= true
+    -- What this start or stop saw fail, for the outcome record (#291). Help
+    -- runs and calls with no activity id get none.
+    local run
+    if requested ~= nil and what ~= "help" then
+      run = { what = what, activityId = tostring(requested), failed = {}, count = 0 }
+    end
+    local function record(code, text)
+      run.recorded = true
+      local called, wrote, why = pcall(remoteMapRepair.activitySteps.outcome.finish, run, code, text)
+      if not called or not wrote then
+        -- Never let the record break the activity: log and carry on.
+        log.notice("codexactivity: activity outcome not recorded: " .. tostring(called and why or wrote))
+      end
+    end
     local function logged(cbClientId, cmd, errorCode, errorString, body, ...)
       local fields = remoteMapRepair.activitySteps.parseBody(body)
       local code = errorCode or fields.errorCode
@@ -6923,10 +7152,16 @@ function remoteMapRepair.activitySteps.startActivity(original)
           " (" .. tostring(text or "-") .. ")" ..
           (fields.deviceId and (" device=" .. fields.deviceId) or "") ..
           ((stop and (stop.failed or 0) > 0) and (" failedSteps=" .. tostring(stop.failed)) or ""))
+        if run ~= nil and not run.recorded then
+          record(code, text)
+        end
       elseif code ~= nil and tostring(code) ~= "200" and tostring(code) ~= "100" then
         log.notice("codexactivity: activity " .. what .. " step error: activity=" .. tostring(requested) ..
           " errorCode=" .. tostring(code) .. " (" .. tostring(text or "-") .. ")" ..
           (fields.deviceId and (" device=" .. fields.deviceId) or ""))
+        if run ~= nil then
+          run.lastError = { code = code, text = text }
+        end
       end
       if passThrough then
         return callback(cbClientId, cmd, errorCode, errorString, body, ...)
@@ -6937,11 +7172,18 @@ function remoteMapRepair.activitySteps.startActivity(original)
     end
     -- Reset on every call, so a stop that raised cannot leave the flag set.
     remoteMapRepair.activitySteps.stopping = nil
+    remoteMapRepair.activitySteps.run = run
     if what == "stop" then
       remoteMapRepair.activitySteps.stopping = { failed = 0 }
     end
     local a, b, c, d = original(params, clientId, logged)
     remoteMapRepair.activitySteps.stopping = nil
+    remoteMapRepair.activitySteps.run = nil
+    -- The engine can end without a finished callback (no account, activity
+    -- not found): the start did not happen, so say so with the error it gave.
+    if run ~= nil and not run.recorded and run.lastError ~= nil then
+      record(run.lastError.code, run.lastError.text)
+    end
     return a, b, c, d
   end
 end
@@ -6956,13 +7198,22 @@ end
 function remoteMapRepair.activitySteps.sendCommand(original)
   return function(self, command, modifier, keyLatency, ipProtocol, args)
     local stop = remoteMapRepair.activitySteps.stopping
-    if stop == nil or modifier ~= "fire" or keyLatency ~= nil or type(args) ~= "table" or args.deviceId == nil then
+    local run = remoteMapRepair.activitySteps.run
+    if run == nil or modifier ~= "fire" or keyLatency ~= nil or type(args) ~= "table" or args.deviceId == nil then
       return original(self, command, modifier, keyLatency, ipProtocol, args)
     end
     local name = type(command) == "table" and tostring(command.name or "-") or "-"
     local deviceId = tostring(type(self) == "table" and self.id or args.deviceId)
+    if stop == nil then
+      -- A start's own send loop (power-on and input steps): stock behaviour,
+      -- the first 503/500 ends the start. Only note which step failed, and
+      -- hand back exactly what the engine returned.
+      return remoteMapRepair.activitySteps.outcome.noteSend(deviceId, self, name,
+        original(self, command, modifier, keyLatency, ipProtocol, args))
+    end
     local result, err, errStr, failingDeviceId = original(self, command, modifier, keyLatency, ipProtocol, args)
     if err == 503 or err == 500 or err == "503" or err == "500" then
+      remoteMapRepair.activitySteps.outcome.noteFailed(deviceId, self, name, tonumber(err))
       stop.failed = (stop.failed or 0) + 1
       log.notice("codexactivity: activity stop step failed: command name=" .. name .. " device=" .. deviceId ..
         " err=" .. tostring(err) .. " (" .. tostring(errStr) .. "); continuing")
@@ -6974,6 +7225,8 @@ function remoteMapRepair.activitySteps.sendCommand(original)
 end
 
 function remoteMapRepair.activitySteps.install()
+  -- A failed hub-to-Home-Assistant call lands in the same outcome file.
+  HA_FAMILY.callLog.sink = remoteMapRepair.activitySteps.outcome.haFailed
   local handlerOk, handler = pcall(require, "tasks.harmonyengine.apihandler.activity")
   if handlerOk and type(handler) == "table" and not handler.codexStepHook and
       type(handler.fireCommandsList) == "function" then

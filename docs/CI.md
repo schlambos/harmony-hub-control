@@ -27,11 +27,11 @@ the `melodious-windows-x64` artifact. Nothing is signed or published.
 
 ## Test suites
 
-`tools/ci/run_suites.sh` holds the 45 suites: the simulator and desktop tests,
+`tools/ci/run_suites.sh` holds the 62 suites: the simulator and desktop tests,
 the hygiene and shell checks, the installer contract, the BusyBox links, the
 release tools, the Docker manager, `hub-root` and hardware-regression offline
 tests, Bluetooth and Home Assistant checks, USB Ethernet, the HBus and activity
-checks, and the 19 Lua suites (`lua-*`, covering `codexactivity.lua`,
+checks, and the 25 Lua suites (`lua-*`, covering `codexactivity.lua`,
 `netservicestarter.lua`, and `codexmqtt.lua`). Run it the same way before you
 push:
 

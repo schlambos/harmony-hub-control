@@ -407,9 +407,9 @@ python3 tools/ssh_key_only_smoke.py               # key-only SSH: the Dropbear w
 python3 tools/build_hal_remotes.py --check        # the hal edits for two remotes with screens are what their source builds (needs Zig 0.16.0)
 HAL_STOCK=<stock hal> python3 tools/hal_remotes/test_hal_remotes.py   # hal's own HOT code, patched, under Unicorn (needs unicorn, pyelftools)
 python3 -m unittest discover -s docker/tests      # the Docker manager
-for t in barrier device-screens ha-devices androidtv-devices bt-devices touch-controls ir-output; do
+for t in barrier device-screens ha-devices androidtv-devices bt-devices touch-controls ir-output outcome; do
   luajit tools/touch-validator/codexactivity-$t-test.lua
-done                                              # the hub's writer: barrier, screens, Home Assistant, network TVs, Bluetooth keyboards, press modes
+done                                              # the hub's writer: barrier, screens, Home Assistant, network TVs, Bluetooth keyboards, press modes, activity outcomes
 sh tools/bluetooth_hid_smoke.sh                   # Bluetooth HID guards (authenticated links, local pairing, GET_REPORT, keyboard self-test, the pair agent's SDP edits against a fake sdpd)
 python3 tools/bt_harmony_webui_smoke.py           # Consumer key reports and the Bluetooth Harmony device set (codex_webui, host build)
 python3 tools/androidtv/androidtv_smoke.py --codex-androidtv build/output/codex_androidtv-native   # codex_androidtv against a fake TV
