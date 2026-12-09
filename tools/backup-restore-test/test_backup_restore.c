@@ -594,6 +594,43 @@ static void restore_all_checks(const char *tag, int same_hub, const char *query)
     free(bundle);
 }
 
+/* The account files hold the Logitech sign-in tokens, so they are in a
+   backup only when web sign-in is on; with sign-in off (the default) anyone
+   on the LAN could otherwise download them. */
+static void test_signin_gate(void) {
+    char *bundle, *resp;
+    int status;
+    make_source_hub("15390924"); /* sign-in on */
+    bundle = export_bundle();
+    check("sign-in on: all four account files are in the backup",
+        strstr(bundle, "\"account/Context.json\"") && strstr(bundle, "\"account/preferences\"") &&
+        strstr(bundle, "\"account/statedigest\"") && strstr(bundle, "\"account/policymgr.json\""), "");
+    check("sign-in on: no omitted marker", !strstr(bundle, "omitted-signin-off"), "");
+    free(bundle);
+
+    put(WEBUI_AUTH_CONFIG, "enabled=0\nusername=admin\npassword=pw\n");
+    bundle = export_bundle();
+    check("sign-in off: no account files in the backup",
+        !strstr(bundle, "\"account/Context.json\"") && !strstr(bundle, "\"account/preferences\"") &&
+        !strstr(bundle, "\"account/statedigest\"") && !strstr(bundle, "\"account/policymgr.json\""), "");
+    check("sign-in off: the bundle records why (accountFiles marker)",
+        strstr(bundle, "\"accountFiles\":\"omitted-signin-off\"") != NULL, bundle ? bundle : "");
+    check("sign-in off: the rest of the backup is still there",
+        strstr(bundle, "\"DeviceList.json\"") && strstr(bundle, "\"resources/Settings.json\""), "");
+
+    /* Restoring that bundle succeeds and names the missing account files. */
+    make_target_hub("15390924");
+    set_uptime_ready();
+    status = post_raw("?target=bundle", bundle, &resp);
+    check("sign-in off bundle: restores (200)", status == 200 && json_has(resp, "\"ok\":true"), resp ? body_of(resp) : "");
+    check("sign-in off bundle: the skipped list names the account files",
+        json_has(resp, "Logitech account files (not in this backup)"), resp ? body_of(resp) : "");
+    check("sign-in off bundle: the target's own account files are untouched",
+        same_file(ACCOUNT_PREFERENCES_FILE, PREFS_DST) && !exists(ACCOUNT_POLICYMGR_FILE), "");
+    free(resp);
+    free(bundle);
+}
+
 static void test_same_hub_round_trip(void) {
     char *bundle, *resp;
     restore_all_checks("same hub", 1, "?target=bundle");
@@ -828,6 +865,7 @@ int main(void) {
     test_raw_path_and_size();
     test_memory();
     test_full_backup_contents();
+    test_signin_gate();
     test_same_hub_round_trip();
     test_other_hub_round_trip();
     test_old_bundles();

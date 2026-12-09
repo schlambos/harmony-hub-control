@@ -3265,6 +3265,8 @@ function handleExport(res, pathname) {
       format: "harmony-owner-bundle-v3",
       formatVersion: 3,
       source: { hubId: SIM_HUB_ID },
+      // The sim's sign-in is off, so like the hub it omits the account files.
+      accountFiles: "omitted-signin-off",
       simulated: true,
       "ActivityList.json": state.activityList,
       "MapList.json": state.mapList,
@@ -3899,6 +3901,7 @@ async function handleApi(req, res, pathname, url) {
           "ha-state", "import-raw", "irdb-import", "remote-background", "remote-pair", "remote-images", "switch2-wake"
         ],
         hubId: SIM_HUB_ID,
+        webuiAuthEnabled: false,
         catalogProtocols: { bundled: true, builtin: BUILTIN_SIM_PROTOCOLS.map((p) => p.Name) }
       });
       return;

@@ -363,13 +363,18 @@ export function describeRestore(bundleText, hubId, { accounts = false, devicesOn
   const sourceId = String(parsed.source?.hubId ?? "");
   const relation = sourceId && hubId ? (sourceId === String(hubId) ? "same-hub" : "other-hub") : "unknown";
   const hasAccountFiles = ["account/Context.json", "account/preferences", "account/statedigest", "account/policymgr.json"].some(has);
+  /* Exported with web sign-in off: the hub leaves the account files out and
+     marks the bundle, so the restore can name them instead of lacking them
+     silently. A bundle that carries the files anyway ignores the marker. */
+  const accountFilesOmitted = !hasAccountFiles && parsed.accountFiles === "omitted-signin-off";
   const version = Number(parsed.formatVersion) || (/-v3$/.test(String(parsed.format)) ? 3 : /-v2$/.test(String(parsed.format)) ? 2 : 1);
   const restore = [];
   const skip = [];
   if (devicesOnly) {
     restore.push("Devices, functions and protocols");
     skip.push("Everything else: activities, button maps, settings, Wi-Fi, Bluetooth, account files");
-    return { relation, version, sourceId, hasAccountFiles, restore, skip };
+    if (accountFilesOmitted) skip.push("Logitech account files (not in this backup)");
+    return { relation, version, sourceId, hasAccountFiles, accountFilesOmitted, restore, skip };
   }
   restore.push("Devices, functions, protocols, activities, button maps, automation, MQTT");
   if (relation === "other-hub") {
@@ -389,8 +394,10 @@ export function describeRestore(bundleText, hubId, { accounts = false, devicesOn
     if (relation === "same-hub") restore.push("Logitech account files");
     else if (accounts) restore.push("Logitech account files (this hub keeps its own id; policymgr.json comes with them)");
     else skip.push("Logitech account files (tick the box below to bring them)");
+  } else if (accountFilesOmitted) {
+    skip.push("Logitech account files (not in this backup)");
   }
-  return { relation, version, sourceId, hasAccountFiles, restore, skip };
+  return { relation, version, sourceId, hasAccountFiles, accountFilesOmitted, restore, skip };
 }
 
 /** Full client preflight for a restore: shape + encoded request size.

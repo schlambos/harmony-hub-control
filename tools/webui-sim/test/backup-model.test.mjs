@@ -419,6 +419,21 @@ describe("raw restore (model)", () => {
     assert.ok(same.restore.includes("Wi-Fi") && same.restore.includes("Bluetooth devices") && same.restore.includes("Logitech account files"));
   });
 
+  it("names the account files as skipped when the bundle omitted them (sign-in off)", () => {
+    const omitted = JSON.stringify({
+      format: "harmony-owner-bundle-v3", formatVersion: 3, source: { hubId: "1" },
+      accountFiles: "omitted-signin-off",
+      files: { "DeviceList.json": "{}" },
+    });
+    const plan = describeRestore(omitted, "1");
+    assert.equal(plan.hasAccountFiles, false);
+    assert.equal(plan.accountFilesOmitted, true);
+    assert.ok(plan.skip.includes("Logitech account files (not in this backup)"), plan.skip.join("; "));
+    const plain = describeRestore(v3("1"), "1");
+    assert.equal(plain.accountFilesOmitted, false);
+    assert.ok(!plain.skip.some((t) => /not in this backup/.test(t)));
+  });
+
   it("restores only the three lists for devices only", () => {
     const plan = describeRestore(v3("1"), "1", { devicesOnly: true });
     assert.deepEqual(plan.restore, ["Devices, functions and protocols"]);

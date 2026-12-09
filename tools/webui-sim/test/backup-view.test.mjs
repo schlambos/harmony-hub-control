@@ -314,6 +314,38 @@ describe("Backup view raw restore", () => {
     view.onHide();
   });
 
+  it("shows the sign-in hint next to the download only when the hub reports sign-in off", async () => {
+    hub.ready = { ok: true, ready: true, reason: "ready", message: "" };
+    hub.version = { features: ["import-raw"], hubId: "20263244", webuiAuthEnabled: false };
+    const off = await openView();
+    assert.equal(off.section.byId("backupAccountHint").hidden, false);
+    assert.equal(off.section.byId("backupAccountHint").textContent, "Turn on web sign-in to include your Logitech account files.");
+    off.view.onHide();
+    hub.version = { features: ["import-raw"], hubId: "20263244", webuiAuthEnabled: true };
+    const on = await openView();
+    assert.equal(on.section.byId("backupAccountHint").hidden, true);
+    on.view.onHide();
+  });
+
+  it("lists the omitted account files under skipped for a sign-in-off bundle", async () => {
+    const { section, view, plan } = await openRaw();
+    const omitted = JSON.stringify({
+      format: "harmony-owner-bundle-v3", formatVersion: 3, source: { hubId: "20263244" },
+      accountFiles: "omitted-signin-off",
+      files: {
+        "DeviceList.json": '{"DevicesWithFeatures":[]}', "FunctionList.json": '{"FunctionMaps":[]}',
+        "ProtocolList.json": '{"Protocols":[]}', "ActivityList.json": '{"Activities":[]}',
+        "MapList.json": '{"ButtonMaps":[]}', "AutomationConfig.json": "{}",
+        "mqtt-config.json": '{"broker":{},"baseTopic":"harmony"}',
+        "wpa_supplicant.conf": 'network={\n ssid="x"\n}',
+      },
+    });
+    await load(section, omitted);
+    assert.match(plan.textContent, /Logitech account files \(not in this backup\)/);
+    assert.equal(section.byId("backupAccounts").parentNode.hidden, true, "no account option for files that are not there");
+    view.onHide();
+  });
+
   it("says a backup from this hub restores everything, and offers no account option", async () => {
     const { section, view, plan } = await openRaw();
     await load(section, V3_BUNDLE("20263244"));

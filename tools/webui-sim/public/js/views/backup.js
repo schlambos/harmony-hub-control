@@ -112,6 +112,17 @@ export function createBackupView(section) {
     });
   }
 
+  /* With web sign-in off the hub omits the Logitech account files from the
+     bundle (they hold sign-in tokens); say so next to the download. Shown
+     only when /api/version reports sign-in off — an older hub that doesn't
+     report it keeps the hint hidden. */
+  const accountHint = el("p", {
+    className: "help",
+    attrs: { id: "backupAccountHint" },
+    text: "Turn on web sign-in to include your Logitech account files.",
+  });
+  accountHint.hidden = true;
+
   const bundlePanel = el("section", {
     className: "panel setup-panel",
     attrs: { "aria-label": "Download backup" },
@@ -142,6 +153,7 @@ export function createBackupView(section) {
           el("a", { className: "btn btn-primary", attrs: { href: exportHref("bundle") }, text: "Download full backup" }),
         ],
       }),
+      accountHint,
     ],
   });
 
@@ -578,11 +590,13 @@ export function createBackupView(section) {
       hubInfo = {
         raw: Array.isArray(version.features) && version.features.includes("import-raw"),
         hubId: String(version.hubId ?? ""),
+        webuiAuthEnabled: version.webuiAuthEnabled,
       };
     } catch {
       hubInfo = null;
     }
     if (!shown) return;
+    accountHint.hidden = !(hubInfo && hubInfo.webuiAuthEnabled === false);
     renderPreflight();
     renderPlan();
   }

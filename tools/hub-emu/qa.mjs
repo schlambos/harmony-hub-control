@@ -564,6 +564,14 @@ check(
 );
 const expBundle = await req(API, "/export/bundle");
 check(
+  "GET /export/bundle omits the Logitech account files while sign-in is off, and says why",
+  expBundle.status === 200 &&
+    expBundle.json?.accountFiles === "omitted-signin-off" &&
+    !Object.keys(expBundle.json?.files ?? {}).some((k) => k.startsWith("account/")) &&
+    !expBundle.text.includes("account/preferences"),
+  expBundle.text.slice(0, 200)
+);
+check(
   "GET /export/bundle redacts both secrets",
   expBundle.status === 200 &&
     expBundle.text.includes("__REDACTED__") &&
@@ -1023,7 +1031,12 @@ check(
   check(
     "same hub: the hub's own export restores through the raw route and says so",
     same.status === 200 && same.json?.ok === true && same.json?.source === "same-hub" &&
-      same.json?.skipped?.length === 0 && same.json?.restored?.length > 0,
+      same.json?.restored?.length > 0,
+    same.text.slice(0, 300),
+  );
+  check(
+    "same hub: a bundle exported with sign-in off names the omitted account files as skipped",
+    same.json?.skipped?.includes("Logitech account files (not in this backup)"),
     same.text.slice(0, 300),
   );
   const wifiBefore = (await req(API, "/export/wifi")).text;

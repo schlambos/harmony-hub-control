@@ -1986,6 +1986,10 @@ The full bundle format is `harmony-owner-bundle-v3`:
 {"format":"harmony-owner-bundle-v3","formatVersion":3,
  "source":{"hubId":"<this hub's /data/codex/hub_id>"},
  "files":{"DeviceList.json":"...", "...":"..."}}
+
+With web sign-in off the bundle also carries
+`"accountFiles":"omitted-signin-off"` at the top level and no `account/`
+members (below); a restore then lists the account files as skipped.
 ```
 
 Every member is a string. Version 3 carries what versions 1 and 2 did, plus
@@ -1996,7 +2000,7 @@ the source hub's ID and:
 | `timezone.conf`, `ntp_servers.conf` | The time zone and custom NTP servers. |
 | `two_screen.conf`, `multi_remote.conf` | The two-screen and multi-remote settings (never the patched `hal_remotes` binary: the installer owns that). |
 | `resources/<name>` | `Settings.json` (remote settings), `ContentUser.json`, `CD_*.json`, `CS_*.json` (favourites and content), `CapabilityList.json`, `index.json` (the resource index, without its `Context` entry) and the custom backgrounds `<accountId>_*.png` (base64). |
-| `account/Context.json`, `account/preferences`, `account/statedigest`, `account/policymgr.json` | The Logitech-era account files. They hold tokens: treat the bundle as secret material. A restore writes them `0600` and never logs them. |
+| `account/Context.json`, `account/preferences`, `account/statedigest`, `account/policymgr.json` | The Logitech-era account files. They hold tokens: treat the bundle as secret material. A restore writes them `0600` and never logs them. Included only when web sign-in is on; with sign-in off they are omitted (like the PSK/MQTT redaction) and the bundle records `"accountFiles":"omitted-signin-off"`, so a restore lists `Logitech account files (not in this backup)` under skipped. |
 
 Version 2 bundles (members under `files`, no `source`) and version 1 bundles
 (members at the top level) restore as they always did. A bundle without a

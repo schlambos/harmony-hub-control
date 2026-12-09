@@ -3126,7 +3126,12 @@ static void send_bundle_download(int fd) {
     fprintf(out.f, "{\"format\":\"%s\",\"formatVersion\":%d,\"source\":{\"hubId\":", BUNDLE_FORMAT_NAME,
         BUNDLE_FORMAT_VERSION);
     json_write_string_strict(out.f, hub_id, strlen(hub_id));
-    fputs("},\"files\":{", out.f);
+    /* The Logitech account files hold sign-in tokens, so like the Wi-Fi PSK
+       and MQTT password they leave the hub only for an authenticated caller:
+       with web sign-in off they are omitted and the bundle says why, so a
+       restore can name them as skipped instead of silently lacking them. */
+    if (!webui_auth_is_enabled()) fputs("},\"accountFiles\":\"omitted-signin-off\",\"files\":{", out.f);
+    else fputs("},\"files\":{", out.f);
     bundle_emit_file(&out, "DeviceList.json", DEVICE_LIST, 1);
     bundle_emit_file(&out, "FunctionList.json", FUNCTION_LIST, 1);
     bundle_emit_file(&out, "ProtocolList.json", PROTOCOL_LIST, 1);
@@ -3168,15 +3173,17 @@ static void send_bundle_download(int fd) {
         bundle_emit_resource(&out, names[i], is_png);
     }
     /* Logitech-era account files: they hold tokens, so a bundle is secret
-       material (the Backup page says so); a restore writes them 0600. */
-    {
+       material (the Backup page says so); a restore writes them 0600. They
+       are included only when web sign-in is on (see the accountFiles marker
+       above); with sign-in off anyone on the LAN could download them. */
+    if (webui_auth_is_enabled()) {
         char path[320];
         snprintf(path, sizeof(path), "%s/Context.json", RESOURCES_DIR);
         bundle_emit_file(&out, BACKUP_ACCOUNT_PREFIX "Context.json", path, 0);
+        bundle_emit_file(&out, BACKUP_ACCOUNT_PREFIX "preferences", ACCOUNT_PREFERENCES_FILE, 0);
+        bundle_emit_file(&out, BACKUP_ACCOUNT_PREFIX "statedigest", ACCOUNT_STATEDIGEST_FILE, 0);
+        bundle_emit_file(&out, BACKUP_ACCOUNT_PREFIX "policymgr.json", ACCOUNT_POLICYMGR_FILE, 0);
     }
-    bundle_emit_file(&out, BACKUP_ACCOUNT_PREFIX "preferences", ACCOUNT_PREFERENCES_FILE, 0);
-    bundle_emit_file(&out, BACKUP_ACCOUNT_PREFIX "statedigest", ACCOUNT_STATEDIGEST_FILE, 0);
-    bundle_emit_file(&out, BACKUP_ACCOUNT_PREFIX "policymgr.json", ACCOUNT_POLICYMGR_FILE, 0);
     fputs("}}\n", out.f);
     fclose(out.f);
 }
@@ -11020,6 +11027,7 @@ static void backup_panel(FILE *f) {
     fprintf(f, "<section id='view-backup' data-view='backup' class='section'><div class='section-head'><div><h2>Backup and restore</h2><div class='section-lead'>Download a restore point before large edits, database imports, or network changes. Imports create an automatic timestamped backup first.</div></div></div>");
     fprintf(f, "<div class='grid'><div class='panel'><h3>Download backup</h3><div class='help'>Use Full backup for normal restore points. Use the smaller downloads only when you want one part of the configuration.</div><div class='export-list'>");
     fprintf(f, "<a class='button' href='/export/bundle'>Full backup</a>");
+    if (!webui_auth_is_enabled()) fprintf(f, "<div class='help'>Turn on web sign-in to include your Logitech account files.</div>");
     fprintf(f, "<a class='button' href='/export/devices'>Devices</a>");
     fprintf(f, "<a class='button' href='/export/functions'>Functions</a>");
     fprintf(f, "<a class='button' href='/export/protocols'>Protocols</a>");
@@ -13257,7 +13265,7 @@ static void bundle_restore(const char *bundle, const struct import_opts *o, stru
     char cloud[32] = "", *cloud_value;
     char refusal[256] = "";
     int version = json_top_int(bundle, "formatVersion", 0);
-    int bundle_accounts, accounts_apply, devices_only = o->devices_only, forced = 0;
+    int bundle_accounts, accounts_apply, accounts_omitted = 0, devices_only = o->devices_only, forced = 0;
     size_t i;
     struct bspan s;
     char *text, *mqtt_restored = NULL, *wifi_restored = NULL;
@@ -13293,6 +13301,14 @@ static void bundle_restore(const char *bundle, const struct import_opts *o, stru
         bundle_has_member(root, BACKUP_ACCOUNT_PREFIX "statedigest") ||
         bundle_has_member(root, BACKUP_ACCOUNT_PREFIX "Context.json");
     accounts_apply = !devices_only && bundle_accounts && (r->relation == IMPORT_SOURCE_SAME || o->accounts);
+    /* Exported with web sign-in off: the account files were left out on
+       purpose (the marker says so), so name them as skipped. A bundle that
+       carries the files anyway ignores the marker. */
+    {
+        char marker[32] = "";
+        json_top_string(bundle, "accountFiles", marker, sizeof(marker));
+        accounts_omitted = !bundle_accounts && strcmp(marker, "omitted-signin-off") == 0;
+    }
 
     /* 1. Presence, without copying anything. */
     for (i = 0; i < sizeof(REQUIRED) / sizeof(REQUIRED[0]); i++) {
@@ -13369,6 +13385,7 @@ static void bundle_restore(const char *bundle, const struct import_opts *o, stru
         write_member_file(root, "ProtocolList.json", PROTOCOL_LIST, 0, 0) != 0) goto write_failed;
     import_list_add(r->restored, sizeof(r->restored), "Devices, functions and protocols");
     if (devices_only) {
+        if (accounts_omitted) import_list_add(r->skipped, sizeof(r->skipped), "Logitech account files (not in this backup)");
         request_resource_reload_names("all\n");
         snprintf(r->msg, sizeof(r->msg),
             "Devices restored with their functions and protocols. Everything else was left as it is.%s",
@@ -13483,6 +13500,8 @@ static void bundle_restore(const char *bundle, const struct import_opts *o, stru
             import_list_add(r->skipped, sizeof(r->skipped),
                 "Logitech account files (tick \"Also bring the Logitech account files\" to include them)");
         }
+    } else if (accounts_omitted) {
+        import_list_add(r->skipped, sizeof(r->skipped), "Logitech account files (not in this backup)");
     }
     request_resource_reload_names("DeviceList\nFunctionList\nProtocolList\nActivityList\nMapList\nAutomationConfig\n");
     /* #308: an imported config brings BTAddress but not the engine's pairing
@@ -17825,6 +17844,9 @@ static void render_version_json(int fd) {
         if (!load_hub_id(hub_id, sizeof(hub_id))) hub_id[0] = 0;
         json_write_string(f, hub_id);
     }
+    /* Whether web sign-in is on: with it off, /export/bundle omits the
+       Logitech account files, and the Backup screen says so. */
+    fprintf(f, ",\"webuiAuthEnabled\":%s", webui_auth_is_enabled() ? "true" : "false");
     fputs("}\n", f);
     fclose(f);
 }
