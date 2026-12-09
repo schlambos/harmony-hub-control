@@ -6967,6 +6967,83 @@ function remoteMapRepair.activitySteps.isStateStep(name)
   return name == "SetValue" or name == "ForceValue" or name == "SetChannel"
 end
 
+-- Held activity and sequence steps (#248): editors can put a hold time on a
+-- device-command step as Duration in milliseconds (the field and unit the
+-- stock reader already honours on a device's IRPressAction power/input
+-- actions, loader/userconfigreader.lua getActionItems). The stock reader
+-- never copies it for an activity's EnterActions/LeaveActions
+-- (getActivityAction) or for sequence steps (getSequenceActions), so a held
+-- step would fire as a plain tap. These wraps copy it onto the action;
+-- model/action.lua then puts it on the command and model/device.lua holds
+-- IR and Bluetooth sends for that long on "fire". A network (transport 64)
+-- command ignores it there, so the editors do not offer it for those. The
+-- engine is blocked for the whole hold, so it is capped at 5 seconds here
+-- as well as in the editors. Notice-level logging only, as above.
+remoteMapRepair.activitySteps.holdMaxMs = 5000
+
+function remoteMapRepair.activitySteps.holdDuration(value)
+  if type(value) ~= "number" or value ~= value or value <= 0 then
+    return nil
+  end
+  if value > remoteMapRepair.activitySteps.holdMaxMs then
+    return remoteMapRepair.activitySteps.holdMaxMs
+  end
+  return value
+end
+
+function remoteMapRepair.activitySteps.activityAction(original)
+  return function(jaction)
+    local action = original(jaction)
+    if type(action) == "table" and type(action.parameters) == "table" and
+        action.name == "SendCommand" and type(jaction) == "table" and
+        string.find(tostring(jaction.__type or ""), "CommandActivityAction", 1, true) then
+      local hold = remoteMapRepair.activitySteps.holdDuration(jaction.Duration)
+      if hold ~= nil then
+        action.parameters.Duration = hold
+      end
+    end
+    return action
+  end
+end
+
+function remoteMapRepair.activitySteps.sequenceActions(original)
+  return function(jactions)
+    local actions = original(jactions)
+    if type(actions) == "table" and type(jactions) == "table" then
+      -- Stock keeps one action per Order and sorts by it; line the parsed
+      -- actions back up with their source steps the same way. Any mismatch
+      -- leaves the stock result untouched.
+      local byOrder = {}
+      local orders = {}
+      for _, jaction in ipairs(jactions) do
+        if type(jaction) == "table" and type(jaction.Order) == "number" and
+            byOrder[jaction.Order] == nil then
+          byOrder[jaction.Order] = jaction
+          orders[#orders + 1] = jaction.Order
+        elseif type(jaction) == "table" and type(jaction.Order) == "number" then
+          byOrder[jaction.Order] = jaction
+        end
+      end
+      table.sort(orders)
+      if #orders == #actions then
+        for i, order in ipairs(orders) do
+          local jaction = byOrder[order]
+          local action = actions[i]
+          if type(action) == "table" and type(action.parameters) == "table" and
+              action.name == "SendCommand" and
+              string.find(tostring(jaction.__type or ""), "ButtonCommandAction", 1, true) then
+            local hold = remoteMapRepair.activitySteps.holdDuration(jaction.Duration)
+            if hold ~= nil then
+              action.parameters.Duration = hold
+            end
+          end
+        end
+      end
+    end
+    return actions
+  end
+end
+
 function remoteMapRepair.activitySteps.stepLabel(command)
   local kind = "command"
   local name, deviceId
@@ -7250,8 +7327,25 @@ function remoteMapRepair.activitySteps.install()
     actionClass.getCommands = remoteMapRepair.activitySteps.getCommands(actionClass.getCommands)
     actionClass.codexStepHook = true
   end
+  local readerOk, reader = pcall(require, "tasks.harmonyengine.loader.userconfigreader")
+  if readerOk and type(reader) == "table" and not reader.codexHoldHook then
+    local held = false
+    if type(reader.getActivityAction) == "function" then
+      reader.getActivityAction = remoteMapRepair.activitySteps.activityAction(reader.getActivityAction)
+      held = true
+    end
+    if type(reader.getSequenceActions) == "function" then
+      reader.getSequenceActions = remoteMapRepair.activitySteps.sequenceActions(reader.getSequenceActions)
+      held = true
+    end
+    if held then
+      reader.codexHoldHook = true
+      log.notice("codexactivity: held activity and sequence steps installed")
+    end
+  end
   return (handlerOk and handler.codexStepHook == true) or
-    (actionOk and actionClass.codexStepHook == true)
+    (actionOk and actionClass.codexStepHook == true) or
+    (readerOk and type(reader) == "table" and reader.codexHoldHook == true)
 end
 
 -- #307: each device's Input, remembered across hub reboots. The stock engine

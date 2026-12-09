@@ -775,6 +775,12 @@ private fun StepsSection(
             )
         } else {
             StepListEditor(steps, devices, emptyText = "Nothing extra.", onChange = onChange, onAddCommand = onAddCommand)
+            Text(
+                "Hold for keeps a command pressed. The hub stays busy for the whole hold, so holds are capped at 5 seconds.",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
         }
     }
 }

@@ -37,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.melodious.protocol.graph.ActivityGraphBuilder
 import app.melodious.protocol.graph.SequenceStep
 import app.melodious.protocol.model.DeviceCommand
 import app.melodious.protocol.model.HubDevice
@@ -45,8 +46,49 @@ import app.melodious.ui.theme.MelodiousColors
 // Pieces shared by the on-screen button editor and the activity editor's start/end step.
 
 internal fun describe(step: SequenceStep, devices: List<HubDevice>): String = when (step) {
-    is SequenceStep.Command -> "${devices.firstOrNull { it.id == step.deviceId }?.name ?: "Device"} · ${step.command}"
+    is SequenceStep.Command -> {
+        val base = "${devices.firstOrNull { it.id == step.deviceId }?.name ?: "Device"} · ${step.command}"
+        if (step.holdMs != null) "$base · hold ${formatHoldMs(step.holdMs)}" else base
+    }
     is SequenceStep.Delay -> "Wait ${formatSeconds(step.seconds)}"
+}
+
+internal fun formatHoldMs(holdMs: Int?): String =
+    if (holdMs == null) "Off" else formatSeconds(holdMs / 1000.0)
+
+/**
+ * Hold-for stepper for a command step (#248): off, then 0.5 s to 5 s in half-second steps.
+ * A network command cannot be held by the hub, so the stepper is disabled with the reason.
+ */
+@Composable
+internal fun HoldStepper(
+    step: SequenceStep.Command,
+    devices: List<HubDevice>,
+    onHoldChange: (Int?) -> Unit,
+) {
+    val device = devices.firstOrNull { it.id == step.deviceId }
+    val supported = ActivityGraphBuilder.holdSupported(device, step.command)
+    Column(Modifier.padding(start = 26.dp, end = 8.dp, bottom = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Hold for", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            androidx.compose.material3.TextButton(
+                onClick = { onHoldChange(ActivityGraphBuilder.steppedHold(step.holdMs, -1)) },
+                enabled = supported && step.holdMs != null,
+            ) { Text("−") }
+            Text(formatHoldMs(step.holdMs), fontSize = 15.sp)
+            androidx.compose.material3.TextButton(
+                onClick = { onHoldChange(ActivityGraphBuilder.steppedHold(step.holdMs, 1)) },
+                enabled = supported && (step.holdMs ?: 0) < ActivityGraphBuilder.HOLD_MAX_MS,
+            ) { Text("+") }
+        }
+        if (!supported) {
+            Text(
+                "Hold time works with IR and Bluetooth devices.",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
 }
 
 internal fun formatSeconds(seconds: Double): String =
@@ -195,6 +237,9 @@ internal fun StepListEditor(
                 onMoveUp = { onChange(steps.toMutableList().apply { add(i - 1, removeAt(i)) }) },
                 onRemove = { onChange(steps.filterIndexed { j, _ -> j != i }) },
                 onDelayChange = { seconds -> onChange(steps.mapIndexed { j, s -> if (j == i) SequenceStep.Delay(seconds) else s }) },
+                onHoldChange = { holdMs ->
+                    onChange(steps.mapIndexed { j, s -> if (j == i && s is SequenceStep.Command) s.copy(holdMs = holdMs) else s })
+                },
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 2.dp)) {
@@ -213,12 +258,17 @@ private fun StepRow(
     onMoveUp: () -> Unit,
     onRemove: () -> Unit,
     onDelayChange: (Double) -> Unit,
+    onHoldChange: (Int?) -> Unit,
 ) {
-    Row(
+    Column(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(MelodiousColors.Card)
+            .background(MelodiousColors.Card),
+    ) {
+      Row(
+        Modifier
+            .fillMaxWidth()
             .heightIn(min = 56.dp)
             .padding(start = 14.dp, end = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -238,5 +288,9 @@ private fun StepRow(
         androidx.compose.material3.IconButton(onClick = onRemove) {
             Icon(Icons.Filled.Close, contentDescription = "Remove step ${index + 1}")
         }
+      }
+      if (step is SequenceStep.Command) {
+          HoldStepper(step, devices, onHoldChange)
+      }
     }
 }
