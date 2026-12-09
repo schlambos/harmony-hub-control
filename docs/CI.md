@@ -1,8 +1,30 @@
 # Continuous integration
 
-Every pull request and every push to `main` runs `.github/workflows/ci.yml`.
-It has four jobs. None touches a hub or uses a secret, so pull requests
-from forks run it too.
+## Branches and triggers
+
+- `main` is Melodious 2.x. Target it for bug fixes, features, and framework
+  improvements in 2.x.
+- `next` is the long-lived 3.0-rc1 branch for Linux 6.18 and the larger
+  architecture changes. Target `next` for 3.0 pull requests, merge `main`
+  into `next` regularly, and merge `next` back only when 3.0 ships.
+
+CI and Real MIPS backend run on pull requests into either branch and on
+pushes to both. Android JVM runs on both branches' pushes and on PRs that
+touch Android paths. Desktop (Windows) runs when its path filters match,
+on PRs into either branch or on pushes to either branch. All four workflows
+can also be started manually in Actions. Each workflow groups runs by PR
+number or branch ref; newer PR runs cancel older ones for the same PR.
+
+Workflow artifacts are kept for 3 days on PRs and 14 days on pushes to
+`main` or `next` and on manual runs. The Windows workflow tests the built
+app on PRs and uploads its installer, ZIP, and checksums only on pushes to
+`main` or `next` and on manual runs. These are workflow artifacts; nothing
+is signed or published.
+
+## CI workflow
+
+`.github/workflows/ci.yml` has four jobs. None touches a hub or uses a secret,
+so pull requests from forks run it too.
 
 | Job | What it proves | Runs |
 | --- | --- | --- |
@@ -19,15 +41,13 @@ else in the repository moves to 3.15. Run its tests locally with
 The design behind it, and what comes next, is in
 [CI_BUILD_RELEASE_DESIGN.md](CI_BUILD_RELEASE_DESIGN.md).
 
-A second workflow, `.github/workflows/desktop-windows.yml`, runs only when
-the desktop app or the web UI changes. On `windows-latest` it runs the
-desktop unit tests and the end-to-end tests, builds the Windows installer and
-zip, launches the built app against the simulator, and keeps both files as
-the `melodious-windows-x64` artifact. Nothing is signed or published.
+On `windows-latest`, `.github/workflows/desktop-windows.yml` runs the
+desktop unit and end-to-end tests, builds the Windows installer and ZIP,
+and launches the built app against the simulator.
 
 ## Test suites
 
-`tools/ci/run_suites.sh` holds the 62 suites: the simulator and desktop tests,
+`tools/ci/run_suites.sh` runs the simulator and desktop tests,
 the hygiene and shell checks, the installer contract, the BusyBox links, the
 release tools, the Docker manager, `hub-root` and hardware-regression offline
 tests, Bluetooth and Home Assistant checks, USB Ethernet, the HBus and activity
@@ -50,6 +70,11 @@ The list also holds `python-floor`, which compiles the user-run Python
 with whatever interpreter runs the suites; that keeps its file list
 honest, and the CI job above runs the same script under Python 3.10
 itself, which is the compile that counts.
+
+`sh tools/ci/run_suites.sh gateway-assets` checks that the gateway's
+`ui/assets.json` matches the served module graph and that overlays export
+the names those modules import. It uses the Python standard library, so
+there is no need to install the Python 3.15 gateway dependencies.
 
 **Quarantine.** `tools/ci/quarantine.txt` lists any suites that already fail
 on `main`. CI reports them and doesn't count them. When a listed suite
@@ -100,8 +125,8 @@ port 2222 with an authorized `HUB_EMU_KEY`, plus a matching release archive
 (`HUB_ZIP` and `HUB_ZIP_VERSION`). The container-side updater QA needs none
 of those.
 
-**Android JVM tests:** `jvm` runs for Android PRs and pushes to `main`. From
-`Android/`, use JDK 17 and the Android SDK and run `./gradlew :core-protocol:test
+**Android JVM tests:** From `Android/`, use JDK 17 and the Android SDK and run
+`./gradlew :core-protocol:test
 :core-ssh:test :app:testDebugUnitTest`. The Fix It test checks that the app
 delegates the power/input diff to the engine with one Help request.
 
