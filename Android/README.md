@@ -102,8 +102,11 @@ press-and-hold. On top of the web app's features it adds:
 - **Logitech catalog**: sign in with Chrome, search, preview and
   import — or open a `harmony-catalog-*.json` package made on a
   computer. See [docs/ANDROID_CATALOG.md](../docs/ANDROID_CATALOG.md).
-- **On-screen buttons**: the app edits on-screen buttons and
-  sequences; hard keys and gestures are edited in the web app (see
+- **On-screen buttons and sequences**: the app edits on-screen buttons and
+  creates activity sequences for any remote (stored in the hard-key map
+  when the hub has no screen remote). Hard keys — including a sequence as
+  a key's press or hold — are set in the activity wizard's Buttons step;
+  gestures and per-remote key differences are edited in the web app (see
   [docs/TOUCH_EDITOR.md](../docs/TOUCH_EDITOR.md)).
 
 Some things are web-only: adding and deleting devices, Edit details,

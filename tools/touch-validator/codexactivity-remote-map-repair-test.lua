@@ -524,6 +524,50 @@ do
   check(#s2.saves == 0 and s2.fs["/data/resources/MapList.json"] == before, "melodious-off skips repair")
 end
 
+-- 7. A sequence press on a Smart Control hard key (#369) is mirrored into a
+-- created Touch map with its sequence, instead of being dropped.
+do
+  local res = brokenResources()
+  local maps = decodeJson(res.MapList).ButtonMaps
+  for _, m in ipairs(maps) do
+    if m.ButtonMapIdentifier == "16414Activity102" then
+      m.Sequences = {
+        {
+          SequenceId = 501, Name = "TurnOnAmp",
+          Actions = {
+            { __type = "ButtonCommandAction", ["DeviceId-"] = 10, CommandName = "VolumeUp", ["FunctionId-"] = 0, Order = 1, EventType = 0, Id = 0 },
+          },
+        },
+      }
+      m.Buttons[#m.Buttons + 1] = {
+        __type = "HardRemoteButton", FunctionGroupType = 0, ButtonId = 1878029716, ButtonState = 1,
+        ButtonKey = "Green",
+        ButtonAction = { __type = "ButtonSequenceAction", SequenceId = 501, Order = 0, EventType = 1, Id = 0 },
+        ButtonLongPressAction = NULL, ButtonDoublePressAction = NULL,
+      }
+    end
+  end
+  res.MapList = encodeJson({ ButtonMaps = maps })
+  local s = makeHarness({ resources = res })
+  local found
+  for _, m in ipairs(decodeJson(s.fs["/data/resources/MapList.json"]).ButtonMaps) do
+    if m.ButtonMapIdentifier == "16417Activity102" then found = m end
+  end
+  local green
+  if found then
+    for _, b in ipairs(found.Buttons) do if b.ButtonKey == "Green" then green = b end end
+  end
+  check(green ~= nil and green.ButtonAction.__type == "ButtonSequenceAction" and green.ButtonAction.SequenceId == 501,
+    "created Touch map carries the Smart Control sequence press")
+  local seqFound = false
+  if found and found.Sequences then
+    for _, seq in ipairs(found.Sequences) do
+      if seq.SequenceId == 501 and seq.Name == "TurnOnAmp" then seqFound = true end
+    end
+  end
+  check(seqFound, "created Touch map carries the sequence itself")
+end
+
 local function deviceMap(state)
   for _, map in ipairs(decodeJson(state.fs["/data/resources/MapList.json"]).ButtonMaps) do
     if map.ButtonMapIdentifier == "16417Device10" then return map end

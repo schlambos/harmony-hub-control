@@ -553,26 +553,45 @@ export function missingRemoteActivityMaps(config, remotes) {
    so no-screen -> no-screen keeps the names they have, also ones this editor
    doesn't list (Logitech's UpArrow, say); any conversion involving a screen
    remote respells and filters through keyOn (Dvr <-> DVR, no hard number keys
-   on 16417). Only keys that send a command: a sequence or a home control
-   belongs to the map it was made in. */
+   on 16417). Command keys and sequence keys both carry over (#369), with
+   the sequences they run copied into the new map; home control actions
+   stay with the map they were made in. */
 function borrowedKeys(config, remote, activityId, alloc) {
   const others = [...NO_SCREEN_REMOTES, ...KEY_REMOTES.filter((r) => !NO_SCREEN_REMOTES.includes(r))]
     .filter((r) => r !== remote);
   for (const other of others) {
     const source = maps(config).find((m) => m?.ButtonMapIdentifier === `${other}Activity${activityId}`);
     const buttons = [];
+    const sequences = [];
+    const seenSeq = new Set();
     const seen = new Set();
+    const isSequenceAction = (action) => Boolean(action)
+      && String(action.__type ?? "").includes("ButtonSequenceAction")
+      && (Array.isArray(source?.Sequences) ? source.Sequences : [])
+        .some((s) => String(s?.SequenceId) === String(action.SequenceId));
+    const carry = (action) => {
+      if (!action || !String(action.__type ?? "").includes("ButtonSequenceAction")) return;
+      const seq = (source.Sequences ?? []).find((s) => String(s?.SequenceId) === String(action.SequenceId));
+      if (seq && !seenSeq.has(String(seq.SequenceId))) {
+        seenSeq.add(String(seq.SequenceId));
+        sequences.push(cloneJsonResource(seq));
+      }
+    };
+    const kept = (action) => {
+      if (isCommandAction(action)) return cloneJsonResource(action);
+      if (isSequenceAction(action)) { carry(action); return cloneJsonResource(action); }
+      return null;
+    };
     const bothNoScreen = NO_SCREEN_REMOTES.includes(remote) && NO_SCREEN_REMOTES.includes(other);
     for (const button of source?.Buttons ?? []) {
-      if (button?.__type !== "HardRemoteButton" || !isCommandAction(button[PRESS])) continue;
+      if (button?.__type !== "HardRemoteButton" || !(isCommandAction(button[PRESS]) || isSequenceAction(button[PRESS]))) continue;
       const key = bothNoScreen ? String(button.ButtonKey ?? "") : keyOn(remote, button.ButtonKey);
       if (!key || seen.has(key)) continue;
       seen.add(key);
-      const kept = (action) => (isCommandAction(action) ? cloneJsonResource(action) : null);
       buttons.push({
         ButtonId: alloc.id(),
         __type: "HardRemoteButton",
-        [PRESS]: cloneJsonResource(button[PRESS]),
+        [PRESS]: kept(button[PRESS]),
         ButtonDoublePressAction: kept(button.ButtonDoublePressAction),
         FunctionGroupType: remote !== TOUCH_EQUAD && /^Number\d$/.test(key) ? 2 : 0,
         ButtonState: 1,
@@ -580,9 +599,9 @@ function borrowedKeys(config, remote, activityId, alloc) {
         [LONG_PRESS]: kept(button[LONG_PRESS]),
       });
     }
-    if (buttons.length) return buttons;
+    if (buttons.length) return { buttons, sequences };
   }
-  return [];
+  return { buttons: [], sequences: [] };
 }
 
 /**
@@ -601,16 +620,17 @@ export function buildRemoteActivityMapsMapList(config, remotes) {
   for (const { remote, activityId } of missingRemoteActivityMaps(config, remotes)) {
     const identifier = `${remote}Activity${activityId}`;
     const surface = remoteSurface(config, remote);
+    const borrowed = borrowedKeys(config, remote, activityId, alloc);
     mapList.ButtonMaps.push({
       "ButtonMapId-": alloc.mapId(),
       "ActivityId-": Number(activityId),
-      Buttons: borrowedKeys(config, remote, activityId, alloc),
+      Buttons: borrowed.buttons,
       "ButtonMapSurfaceId-": surface["ButtonMapSurfaceId-"],
       __type: "ActivityButtonMap",
       "RemoteId-": surface["RemoteId-"],
       ButtonMapIdentifier: identifier,
       DateModified: harmonyDate(),
-      Sequences: [],
+      Sequences: borrowed.sequences,
       "SurfaceId-": surface["SurfaceId-"],
     });
     created.push(identifier);

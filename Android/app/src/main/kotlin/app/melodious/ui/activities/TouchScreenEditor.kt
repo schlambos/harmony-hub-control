@@ -127,7 +127,7 @@ fun TouchScreenEditor(state: MelodiousUiState, viewModel: MelodiousViewModel) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 32.dp)) {
                 item {
                     Text(
-                        "These appear under More keys in this activity, and on remotes with a screen. A button sends one command or runs a sequence.",
+                        "On-screen buttons appear under More keys and on remotes with a screen. Sequences live in this activity and can run from any button or hard key that picks one.",
                         fontSize = 14.sp,
                         lineHeight = 20.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -1452,15 +1452,35 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     fun pressKey(target: RemoteTarget, buttonKey: String, longPress: Boolean = false) {
         val resolved = _uiState.value.keyMap(target)[buttonKey] ?: return
         val activityId = (target as? RemoteTarget.Activity)?.id
+        // #369: a sequence press/hold runs its steps here, as the hub runs
+        // them for the physical remote.
+        fun runSequence(sequenceId: Int): Boolean {
+            val snapshot = _uiState.value.configSnapshot ?: return false
+            val steps = ActivityGraphBuilder.sequenceSteps(snapshot, activityId, sequenceId) ?: return false
+            runSteps(steps, activityId)
+            return true
+        }
+        val holdSeqId = resolved.holdSequenceId
+        val holdDevId = resolved.holdDeviceId
+        val holdCmd = resolved.holdCommand
         if (longPress && resolved.hasHold) {
-            dispatchCommand(
-                deviceId = resolved.holdDeviceId!!,
-                deviceName = resolved.holdDeviceName ?: resolved.pressDeviceName,
-                commandName = resolved.holdCommand!!,
-                functionId = resolved.holdFunctionId,
-                activityId = activityId,
-            )
-        } else {
+            if (holdSeqId != null) {
+                if (runSequence(holdSeqId)) return
+            } else if (!holdDevId.isNullOrBlank() && !holdCmd.isNullOrBlank()) {
+                dispatchCommand(
+                    deviceId = holdDevId,
+                    deviceName = resolved.holdDeviceName ?: resolved.pressDeviceName,
+                    commandName = holdCmd,
+                    functionId = resolved.holdFunctionId,
+                    activityId = activityId,
+                )
+                return
+            }
+        }
+        val pressSeqId = resolved.pressSequenceId
+        if (pressSeqId != null) {
+            runSequence(pressSeqId)
+        } else if (resolved.pressDeviceId.isNotBlank() && resolved.pressCommand.isNotBlank()) {
             dispatchCommand(
                 deviceId = resolved.pressDeviceId,
                 deviceName = resolved.pressDeviceName,
@@ -1478,6 +1498,8 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     fun startHold(target: RemoteTarget, buttonKey: String) {
         stopHold()
         val resolved = _uiState.value.keyMap(target)[buttonKey] ?: return
+        // A sequence press runs once; holding must not repeat it.
+        if (resolved.pressSequenceId != null) return
         if (_uiState.value.hbusConnected) {
             hbusHold = resolved
             hbusClient.startButtonHold(resolved.pressDeviceId, resolved.pressCommand)
@@ -1974,6 +1996,10 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                     doublePressDeviceId = r.doublePressDeviceId,
                     doublePressCommandName = r.doublePressCommand,
                     doublePressFunctionId = r.doublePressFunctionId,
+                    pressSequenceId = r.pressSequenceId,
+                    pressSequenceName = r.pressSequenceName,
+                    holdSequenceId = r.holdSequenceId,
+                    holdSequenceName = r.holdSequenceName,
                     source = ButtonMappingSource.EXISTING,
                 )
             }
