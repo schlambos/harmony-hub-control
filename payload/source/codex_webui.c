@@ -159,6 +159,12 @@
 #define IR_EVENT_MAX_BYTES 65536
 #define MAX_REQUEST_BODY (1024 * 1024)
 #define MAX_REQUEST_BYTES (MAX_REQUEST_BODY + 8192)
+/* Concurrent request children (B6). Each child can hold the 1 MiB request
+   buffer plus a body copy and handler allocations (~2-3 MiB worst case),
+   so 8 caps the worst heap spike near 16-24 MiB on a 32 MiB hub while
+   staying well above what the web app, desktop, Android and Home
+   Assistant open at once. Over the cap the server answers 503. */
+#define MAX_WEBUI_CHILDREN 8
 #define MAX_RESOURCE_FILE (2 * 1024 * 1024)
 #define MAX_DEVICE_SETTINGS 16384
 #define MAX_HA_DEVICE_SET (256 * 1024)
@@ -416,25 +422,56 @@ static char *read_file_alloc(const char *path, size_t maxlen, size_t *outlen) {
     return buf;
 }
 
-static int write_file_atomic(const char *path, const char *data, size_t len) {
+/* Atomic replace via "<path>.new" + rename. Every write error (fwrite,
+   the appended newline, fflush, fclose) is checked: on any failure the
+   temp file is removed and the old file is left exactly as it was, so a
+   full /data can never replace a good config with a truncated one (B5).
+   file_mode >= 0 creates the temp file with that mode from the start
+   (0600 for files holding secrets, B15); -1 keeps the default. */
+static int write_file_atomic_ex(const char *path, const char *data, size_t len,
+                                int append_newline, int file_mode) {
     char tmp[256];
     FILE *f;
-    snprintf(tmp, sizeof(tmp), "%s.new", path);
-    f = fopen(tmp, "wb");
-    if (!f) return -1;
-    if (fwrite(data, 1, len, f) != len) {
-        fclose(f);
+    int fd, ok = 1;
+    if (snprintf(tmp, sizeof(tmp), "%s.new", path) >= (int)sizeof(tmp)) return -1;
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, file_mode >= 0 ? (mode_t)file_mode : 0666);
+    if (fd < 0) return -1;
+    if (file_mode >= 0) fchmod(fd, (mode_t)file_mode);
+    f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
         unlink(tmp);
         return -1;
     }
-    fputc('\n', f);
-    fclose(f);
+    if (len && fwrite(data, 1, len, f) != len) ok = 0;
+    if (ok && append_newline && fputc('\n', f) == EOF) ok = 0;
+    if (ok && fflush(f) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok) {
+        unlink(tmp);
+        return -1;
+    }
     if (rename(tmp, path) != 0) {
         unlink(tmp);
         return -1;
     }
     sync();
     return 0;
+}
+
+static int write_file_atomic(const char *path, const char *data, size_t len) {
+    return write_file_atomic_ex(path, data, len, 1, -1);
+}
+
+/* Binary payloads (staged PNGs): no trailing newline is appended. */
+static int write_file_atomic_binary(const char *path, const char *data, size_t len) {
+    return write_file_atomic_ex(path, data, len, 0, -1);
+}
+
+/* Files holding secrets (sign-in, MQTT, Wi-Fi): the temp file is 0600
+   from creation, never world-readable in between (B15). */
+static int write_file_atomic_secret(const char *path, const char *data, size_t len) {
+    return write_file_atomic_ex(path, data, len, 1, 0600);
 }
 
 static int cloud_value_enabled(const char *raw) {
@@ -630,8 +667,7 @@ static int save_webui_auth(const struct webui_auth_config *cfg) {
     clean_config_value(pass);
     snprintf(data, sizeof(data), "enabled=%d\nusername=%s\npassword=%s\n",
         cfg->enabled ? 1 : 0, user, pass);
-    if (write_file_atomic(WEBUI_AUTH_CONFIG, data, strlen(data)) != 0) return -1;
-    chmod(WEBUI_AUTH_CONFIG, 0600);
+    if (write_file_atomic_secret(WEBUI_AUTH_CONFIG, data, strlen(data)) != 0) return -1;
     return 0;
 }
 
@@ -680,6 +716,53 @@ static void prune_resource_backups(int keep) {
     if (!d) return;
     while ((de = readdir(d)) != NULL) {
         if (!is_resource_backup_name(de->d_name)) continue;
+        if (count >= (int)(sizeof(entries) / sizeof(entries[0]))) break;
+        snprintf(entries[count].name, sizeof(entries[count].name),
+            "%s", de->d_name);
+        count++;
+    }
+    closedir(d);
+    for (i = 0; i < count; i++) {
+        for (j = i + 1; j < count; j++) {
+            if (strcmp(entries[j].name, entries[i].name) > 0) {
+                tmp = entries[i];
+                entries[i] = entries[j];
+                entries[j] = tmp;
+            }
+        }
+    }
+    if (keep < 0) keep = 0;
+    for (i = keep; i < count; i++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s",
+            RESOURCE_BACKUP_DIR, entries[i].name);
+        remove_tree_simple(path);
+    }
+}
+
+/* settings_YYYYMMDD_HHMMSS backup directories (B14). They hold plaintext
+   Wi-Fi and MQTT secrets, so they are pruned like the resource backups
+   and written 0600; is_resource_backup_name() stays resource-only. */
+static int is_settings_backup_name(const char *name) {
+    size_t i;
+    if (!name || strncmp(name, "settings_", 9) != 0) return 0;
+    name += 9;
+    if (strlen(name) != 15 || name[8] != '_') return 0;
+    for (i = 0; i < 15; i++) {
+        if (i == 8) continue;
+        if (!isdigit((unsigned char)name[i])) return 0;
+    }
+    return 1;
+}
+
+static void prune_settings_backups(int keep) {
+    struct resource_backup_entry { char name[32]; } entries[64], tmp;
+    DIR *d = opendir(RESOURCE_BACKUP_DIR);
+    struct dirent *de;
+    int count = 0, i, j;
+    if (!d) return;
+    while ((de = readdir(d)) != NULL) {
+        if (!is_settings_backup_name(de->d_name)) continue;
         if (count >= (int)(sizeof(entries) / sizeof(entries[0]))) break;
         snprintf(entries[count].name, sizeof(entries[count].name),
             "%s", de->d_name);
@@ -999,26 +1082,28 @@ static int form_checked(const char *body, const char *name) {
 }
 
 static int content_length(const char *headers) {
+    /* Only a real Content-Length header counts: the name must start a
+       header line inside the header block. A substring in the request
+       line, another header's value, or the body must not desync the
+       body framing (B6). */
+    const char *block_end = strstr(headers, "\r\n\r\n");
+    const char *limit = block_end ? block_end + 4 : headers + strlen(headers);
     const char *p = headers;
-    const char *needle = "content-length:";
-    size_t nlen = strlen(needle);
-    while (*p) {
-        size_t i;
-        for (i = 0; i < nlen; i++) {
-            if (!p[i] || tolower((unsigned char)p[i]) != needle[i]) break;
-        }
-        if (i == nlen) {
+    while (p < limit && *p) {
+        const char *eol = strchr(p, '\n');
+        if (!eol || eol >= limit) eol = limit;
+        if ((size_t)(eol - p) >= 15 && strncasecmp(p, "content-length:", 15) == 0) {
+            const char *v = p + 15;
             long value;
             char *end;
-            p += nlen;
-            while (*p == ' ' || *p == '\t') p++;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
             errno = 0;
-            value = strtol(p, &end, 10);
-            if (errno != 0 || end == p || value < 0) return 0;
+            value = strtol(v, &end, 10);
+            if (errno != 0 || end == v || value < 0) return 0;
             if (value > MAX_REQUEST_BODY) return MAX_REQUEST_BODY + 1;
             return (int)value;
         }
-        p++;
+        p = eol < limit ? eol + 1 : limit;
     }
     return 0;
 }
@@ -1075,6 +1160,19 @@ static int base64_decode_text(const char *in, char *out, size_t outlen) {
     return (int)w;
 }
 
+/* Constant-time string equality: the run time depends only on the
+   lengths, never on where the strings first differ (B15). */
+static int ct_streq(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b), n = la > lb ? la : lb, i;
+    unsigned int diff = (la != lb) ? 1u : 0u;
+    for (i = 0; i < n; i++) {
+        unsigned char ca = i < la ? (unsigned char)a[i] : 0;
+        unsigned char cb = i < lb ? (unsigned char)b[i] : 0;
+        diff |= (unsigned int)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
 static int webui_auth_ok(const struct request *req) {
     struct webui_auth_config cfg;
     char decoded[256], expected[256];
@@ -1084,7 +1182,7 @@ static int webui_auth_ok(const struct request *req) {
     if (strncasecmp(req->auth, prefix, strlen(prefix)) != 0) return 0;
     if (base64_decode_text(req->auth + strlen(prefix), decoded, sizeof(decoded)) < 0) return 0;
     snprintf(expected, sizeof(expected), "%s:%s", cfg.username, cfg.password);
-    return strcmp(decoded, expected) == 0;
+    return ct_streq(decoded, expected);
 }
 
 static void send_auth_required(int fd) {
@@ -1100,6 +1198,15 @@ static void send_auth_required(int fd) {
     send_all(fd, body, strlen(body));
 }
 
+/* Only a real IPv4 answer may be copied into a sockaddr_in (B4). musl's
+   gethostbyname only ever returns AF_INET, so the bad-length case is not
+   reachable with a conforming resolver; the check stays anyway. */
+static int hostent_ipv4_ok(const struct hostent *he) {
+    return he && he->h_addrtype == AF_INET &&
+        he->h_length == (int)sizeof(struct in_addr) &&
+        he->h_addr_list && he->h_addr_list[0];
+}
+
 static int http_get_body(const char *host, const char *path, char **body, size_t max_body, char *err, size_t errlen) {
     struct hostent *he;
     struct sockaddr_in addr;
@@ -1112,7 +1219,7 @@ static int http_get_body(const char *host, const char *path, char **body, size_t
     *body = NULL;
     if (errlen) err[0] = 0;
     he = gethostbyname(host);
-    if (!he || !he->h_addr_list || !he->h_addr_list[0]) {
+    if (!hostent_ipv4_ok(he)) {
         snprintf(err, errlen, "dns failed");
         return -1;
     }
@@ -1427,10 +1534,18 @@ static int json_top_string(const char *json, const char *key, char *out, size_t 
     if (!v) return 0;
     if (*v != '"') return -1;
     for (v++; *v && *v != '"'; v++) {
-        if (*v == '\\' || n + 1 >= outlen) return -1;
+        if (*v == '\\' || n + 1 >= outlen) {
+            /* Always terminated, even on failure: callers pass stack
+               buffers that may hold no NUL at all (B1). */
+            if (outlen) out[n] = 0;
+            return -1;
+        }
         out[n++] = *v;
     }
-    if (*v != '"') return -1;
+    if (*v != '"') {
+        if (outlen) out[n] = 0;
+        return -1;
+    }
     out[n] = 0;
     return 1;
 }
@@ -1621,8 +1736,13 @@ static void json_write_string(FILE *f, const char *s) {
 }
 
 static int save_mqtt(const struct mqtt_config *cfg) {
-    FILE *f = fopen(MQTT_CONFIG ".new", "w");
-    if (!f) return -1;
+    /* 0600 from creation: the file holds the broker password (B15). */
+    int fd = open(MQTT_CONFIG ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    FILE *f;
+    if (fd < 0) return -1;
+    fchmod(fd, 0600);
+    f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(MQTT_CONFIG ".new"); return -1; }
     fprintf(f, "{");
     fprintf(f, "\"baseTopic\":"); json_write_string(f, cfg->base_topic); fprintf(f, ",");
     fprintf(f, "\"broker\":{\"host\":"); json_write_string(f, cfg->host);
@@ -1637,10 +1757,8 @@ static int save_mqtt(const struct mqtt_config *cfg) {
     fprintf(f, "\"name\":"); json_write_string(f, cfg->name); fprintf(f, ",");
     fprintf(f, "\"pollSeconds\":%d", cfg->poll_seconds);
     fprintf(f, "}\n");
-    fclose(f);
-    chmod(MQTT_CONFIG ".new", 0600);
-    if (rename(MQTT_CONFIG ".new", MQTT_CONFIG) != 0) return -1;
-    chmod(MQTT_CONFIG, 0600);
+    if (fclose(f) != 0) { unlink(MQTT_CONFIG ".new"); return -1; }
+    if (rename(MQTT_CONFIG ".new", MQTT_CONFIG) != 0) { unlink(MQTT_CONFIG ".new"); return -1; }
     sync();
     return 0;
 }
@@ -1718,8 +1836,13 @@ static int valid_wifi_password(const char *s) {
 }
 
 static int save_wifi(const struct wifi_config *cfg) {
-    FILE *f = fopen(WPA_CONFIG ".new", "w");
-    if (!f) return -1;
+    /* 0600 from creation: the file holds the Wi-Fi PSK (B15). */
+    int fd = open(WPA_CONFIG ".new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    FILE *f;
+    if (fd < 0) return -1;
+    fchmod(fd, 0600);
+    f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(WPA_CONFIG ".new"); return -1; }
     fprintf(f, "ctrl_interface=/var/run/wpa_supplicant\n");
     fprintf(f, "ap_scan=1\n\n");
     fprintf(f, "network={\n\tssid=");
@@ -1734,10 +1857,8 @@ static int save_wifi(const struct wifi_config *cfg) {
         fprintf(f, "\n");
     }
     fprintf(f, "}\n");
-    fclose(f);
-    chmod(WPA_CONFIG ".new", 0600);
-    if (rename(WPA_CONFIG ".new", WPA_CONFIG) != 0) return -1;
-    chmod(WPA_CONFIG, 0600);
+    if (fclose(f) != 0) { unlink(WPA_CONFIG ".new"); return -1; }
+    if (rename(WPA_CONFIG ".new", WPA_CONFIG) != 0) { unlink(WPA_CONFIG ".new"); return -1; }
     sync();
     return 0;
 }
@@ -1754,10 +1875,16 @@ struct sbuf {
 };
 
 static int sbuf_append(struct sbuf *sb, const char *s, size_t n) {
-    if (sb->len + n + 1 > sb->cap) {
+    size_t need;
+    if (n > SIZE_MAX - sb->len - 1) return -1; /* would wrap (B12) */
+    need = sb->len + n + 1;
+    if (need > sb->cap) {
         size_t cap = sb->cap ? sb->cap : 256;
         char *next;
-        while (cap < sb->len + n + 1) cap *= 2;
+        while (cap < need) {
+            if (cap > SIZE_MAX / 2) { cap = need; break; }
+            cap *= 2;
+        }
         next = (char *)realloc(sb->buf, cap);
         if (!next) return -1;
         sb->buf = next;
@@ -1855,7 +1982,13 @@ static char *redact_json_password(const char *raw) {
     struct sbuf out = {NULL, 0, 0};
     const char *p = raw, *vs, *ve, *se;
     while (find_json_password_value(p, &vs, &ve, &se)) {
-        if (ve == vs) break; /* empty password: nothing to hide */
+        if (ve == vs) {
+            /* Empty password: nothing to hide here, but a later password
+               still needs redacting, so copy this one and keep going. */
+            if (sbuf_append(&out, p, (size_t)(ve - p)) != 0) goto oom;
+            p = ve;
+            continue;
+        }
         if (sbuf_append(&out, p, (size_t)(vs - p)) != 0) goto oom;
         if (sbuf_append(&out, REDACTED_SECRET, strlen(REDACTED_SECRET)) != 0) goto oom;
         p = ve;
@@ -1955,7 +2088,14 @@ static void send_secret_download(int fd, const char *path, const char *filename,
         return;
     }
     redacted = mqtt ? redact_json_password(data) : redact_wpa_psk(data);
-    body = redacted ? redacted : data;
+    if (!redacted) {
+        /* Fail closed: never serve the raw secret when redaction could
+           not run (B3). */
+        free(data);
+        send_text(fd, "500 Internal Server Error", "could not prepare a redacted download\n");
+        return;
+    }
+    body = redacted;
     snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %lu\r\n"
         "Cache-Control: no-store\r\nContent-Disposition: attachment; filename=\"%s\"\r\nConnection: close\r\n\r\n",
@@ -2502,12 +2642,16 @@ static void backup_resources(void) {
 }
 
 static void backup_settings(void) {
-    char cmd[640];
+    char cmd[768];
+    /* Settings backups hold plaintext secrets: prune them like the other
+       resource backups (newest few) and keep the copies owner-only (B14). */
+    prune_settings_backups(4);
     snprintf(cmd, sizeof(cmd),
         "mkdir -p " RESOURCE_BACKUP_DIR "; d=" RESOURCE_BACKUP_DIR "/settings_$(date +%%Y%%m%%d_%%H%%M%%S); "
         "mkdir -p \"$d\"; cp " MQTT_CONFIG " " WPA_CONFIG " " CLOUD_BLOCKER_CONFIG " " BT_DEVICE_STORE " "
-        ACTIVITY_RESTRICTIONS " \"$d\" 2>/dev/null");
+        ACTIVITY_RESTRICTIONS " \"$d\" 2>/dev/null; chmod 0600 \"$d\"/* 2>/dev/null; chmod 0700 \"$d\" 2>/dev/null");
     system(cmd);
+    prune_settings_backups(5);
 }
 
 /* Activity time restrictions in backups; defined with their API further down. */
@@ -2542,6 +2686,11 @@ static void bundle_value_secret(FILE *f, const char *key, const char *path, int 
         if (redacted) {
             free(data);
             data = redacted;
+        } else {
+            /* Omit the secret entirely rather than bundle it raw (B3);
+               the bundle is already streaming, so no 500 is possible. */
+            free(data);
+            data = NULL;
         }
     }
     json_write_string(f, data ? data : "");
@@ -4915,13 +5064,37 @@ static void render_ha_state_post_json(int fd, const struct request *req) {
         return;
     }
     {
+        /* pos is clamped after every snprintf: snprintf returns the
+           would-be length, so an unchecked += can push pos past
+           stored_cap and turn the memcpy into a heap overflow (B8).
+           Stored rate IPs are JSON-escaped for the same reason. */
         size_t pos = (size_t)snprintf(stored, stored_cap,
             "{\"version\":%ld,\"received\":%ld,\"rates\":[", version, now_sec);
-        for (i = 0; i < rate_count; i++) {
-            pos += (size_t)snprintf(stored + pos, stored_cap - pos,
-                "%s{\"ip\":\"%s\",\"ms\":%lld}", i ? "," : "", rates[i].ip, rates[i].ms);
+        int fits = pos < stored_cap;
+        for (i = 0; fits && i < rate_count; i++) {
+            char *esc_ip = json_escape_alloc(rates[i].ip);
+            if (!esc_ip) fits = 0;
+            else {
+                pos += (size_t)snprintf(stored + pos, stored_cap - pos,
+                    "%s{\"ip\":%s,\"ms\":%lld}", i ? "," : "", esc_ip, rates[i].ms);
+                free(esc_ip);
+                if (pos >= stored_cap) fits = 0;
+            }
         }
-        pos += (size_t)snprintf(stored + pos, stored_cap - pos, "],\"states\":");
+        if (fits) {
+            pos += (size_t)snprintf(stored + pos, stored_cap - pos, "],\"states\":");
+            if (pos >= stored_cap || arr_len > stored_cap - pos - 2) fits = 0;
+        }
+        if (!fits) {
+            free(stored);
+            if (lock_fd >= 0) close(lock_fd);
+            f = send_json_start(fd, "503 Service Unavailable");
+            if (f) {
+                fputs("{\"ok\":false,\"error\":\"not enough memory for Home Assistant state\"}\n", f);
+                fclose(f);
+            }
+            return;
+        }
         memcpy(stored + pos, arr, arr_len);
         pos += arr_len;
         stored[pos++] = '}';
@@ -5080,7 +5253,7 @@ static void render_activity_run_json(int fd, const struct request *req) {
         return;
     }
     if (rc == 0 && engine_code != 200 &&
-        (!json_top_string(reply, "msg", engine_error, sizeof(engine_error)) || !engine_error[0])) {
+        (json_top_string(reply, "msg", engine_error, sizeof(engine_error)) != 1 || !engine_error[0])) {
         snprintf(engine_error, sizeof(engine_error),
             "Harmony activity engine returned code %d.", engine_code);
     }
@@ -7596,7 +7769,7 @@ static int ensure_bt_address_connection(const char *label, const char *address, 
     load_bt_link_key(address);
     if (bt_connection_active(address, connection, sizeof(connection))) {
         snprintf(command, sizeof(command), "hcitool dc '%s' 2>&1", address);
-        run_cmd(command, reply, sizeof(reply));
+        run_cmd_timed(command, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
         usleep(500000);
     }
     snprintf(params, sizeof(params),
@@ -12244,8 +12417,8 @@ static void handle_import_bundle(int fd, const char *payload, int force) {
         (activities[0] && write_file_atomic(ACTIVITY_LIST, activities, strlen(activities)) != 0) ||
         (maps[0] && write_file_atomic(MAP_LIST, maps, strlen(maps)) != 0) ||
         (automation[0] && write_file_atomic(AUTOMATION_CONFIG, automation, strlen(automation)) != 0) ||
-        write_file_atomic(MQTT_CONFIG, mqtt_out, strlen(mqtt_out)) != 0 ||
-        write_file_atomic(WPA_CONFIG, wifi_out, strlen(wifi_out)) != 0) {
+        write_file_atomic_secret(MQTT_CONFIG, mqtt_out, strlen(mqtt_out)) != 0 ||
+        write_file_atomic_secret(WPA_CONFIG, wifi_out, strlen(wifi_out)) != 0) {
         snprintf(msg, sizeof(msg), "Failed to import owner bundle.");
         goto done;
     }
@@ -14314,7 +14487,7 @@ static int stage_png_text(
             MAX_REMOTE_IMAGE_SIDE, MAX_REMOTE_IMAGE_SIDE, w, h);
         goto out;
     }
-    if (write_file_atomic(path, bytes, (size_t)n) != 0) {
+    if (write_file_atomic_binary(path, bytes, (size_t)n) != 0) {
         snprintf(msg, msg_len, "The hub couldn't hold the %s for saving.", what);
         goto out;
     }
@@ -16523,7 +16696,7 @@ static void render_bluetooth_call_json(int fd, const struct request *req) {
             "hciconfig hci0 pscan 2>&1",
             esc_name);
         reply[0] = 0;
-        command_rc = run_cmd(cmd, reply, sizeof(reply));
+        command_rc = run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
         ensure_bt_hid_control_runtime();
         snprintf(params, sizeof(params), "{\"type\":\"%s\"}", type);
         profile_reply[0] = 0;
@@ -17179,6 +17352,37 @@ static int request_same_origin_json(const struct request *req) {
     return req->host[0] && strcasecmp(o, req->host) == 0;
 }
 
+/* B2 (D4a): for every state-changing POST, an Origin header, when the
+   request carries one, must name this host. Browsers always send Origin
+   on POSTs, so a page on another LAN site is refused here even with a
+   plain form body; clients that are not browsers (curl, scripts, Home
+   Assistant's aiohttp, the desktop shell's forwarder, Android's OkHttp,
+   the engine's loopback posts) send no Origin and are unaffected. The
+   captive portal is a separate binary (codex_portal) and never calls
+   this server. A "null" or non-http(s) Origin matches nothing. */
+static int request_origin_matches_host(const struct request *req) {
+    const char *o = req->origin;
+    size_t n;
+    if (!req->has_origin) return 1;
+    if (strncasecmp(o, "http://", 7) == 0) o += 7;
+    else if (strncasecmp(o, "https://", 8) == 0) o += 8;
+    else return 0;
+    n = strcspn(o, "/");
+    if (!req->host[0]) return 0;
+    return strlen(req->host) == n && strncasecmp(o, req->host, n) == 0;
+}
+
+static void send_cross_site_refused(int fd);
+static void send_origin_refused(int fd, const struct request *req) {
+    /* API routes answer with the same refusal body the same-origin JSON
+       guard has always used, so the web app shows one message for 403s. */
+    if (strncmp(req->path, "/api/", 5) == 0) {
+        send_cross_site_refused(fd);
+        return;
+    }
+    send_text(fd, "403 Forbidden", "cross-site request refused\n");
+}
+
 static void send_cross_site_refused(int fd) {
     FILE *f = send_json_start(fd, "403 Forbidden");
     if (!f) return;
@@ -17220,7 +17424,33 @@ static int read_request(int fd, struct request *req) {
                 return -1;
             }
             *line_end = 0;
-            sscanf(buf, "%7s %255s", req->method, req->path);
+            {
+                /* Checked by hand, not sscanf: %255s would silently
+                   truncate an over-long path and route the request to
+                   the wrong handler. -2 tells handle_client to answer
+                   414 (B6). */
+                char *sp = strchr(buf, ' ');
+                char *path_end;
+                if (!sp || (size_t)(sp - buf) >= sizeof(req->method)) {
+                    free(buf);
+                    return -1;
+                }
+                memcpy(req->method, buf, (size_t)(sp - buf));
+                req->method[sp - buf] = 0;
+                while (*sp == ' ') sp++;
+                path_end = strchr(sp, ' ');
+                if (!path_end) path_end = line_end;
+                if ((size_t)(path_end - sp) >= sizeof(req->path)) {
+                    free(buf);
+                    return -2;
+                }
+                memcpy(req->path, sp, (size_t)(path_end - sp));
+                req->path[path_end - sp] = 0;
+                if (!req->method[0] || !req->path[0]) {
+                    free(buf);
+                    return -1;
+                }
+            }
             *line_end = '\r';
             p = line_end + 2;
             while (p < header_end) {
@@ -18020,7 +18250,13 @@ static void render_bt_webhook_json(int fd, const struct request *req) {
 static void handle_client(int client) {
     struct request req;
     int switch2_loopback, webos_loopback, bt_loopback;
-    if (read_request(client, &req) != 0) {
+    int read_rc = read_request(client, &req);
+    if (read_rc == -2) {
+        send_text(client, "414 URI Too Long", "uri too long\n");
+        free_request(&req);
+        return;
+    }
+    if (read_rc != 0) {
         free_request(&req);
         return;
     }
@@ -18040,6 +18276,14 @@ static void handle_client(int client) {
     }
     if (req.body_truncated) {
         send_payload_too_large(client, &req);
+        free_request(&req);
+        return;
+    }
+    /* B2: every state-changing POST (all POST routes below) refuses a
+       cross-site Origin. Routes that already require
+       request_same_origin_json keep that stricter check as well. */
+    if (strcmp(req.method, "POST") == 0 && !request_origin_matches_host(&req)) {
+        send_origin_refused(client, &req);
         free_request(&req);
         return;
     }
@@ -18082,7 +18326,8 @@ static void handle_client(int client) {
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/device-state") == 0) {
         render_device_state_get_json(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/bt-webhook") == 0) {
-        render_bt_webhook_json(client, &req);
+        if (bt_loopback || request_same_origin_json(&req)) render_bt_webhook_json(client, &req);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/bt-harmony-device") == 0) {
         render_bt_harmony_device_json(client, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ha-devices") == 0) {
@@ -18330,9 +18575,18 @@ static void handle_client(int client) {
     free_request(&req);
 }
 
+/* Live request children, capped at MAX_WEBUI_CHILDREN (B6). */
+static volatile sig_atomic_t webui_children = 0;
+
+static int webui_child_slot_available(void) {
+    return webui_children < MAX_WEBUI_CHILDREN;
+}
+
 static void reap_children(void) {
     int saved_errno = errno;
-    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    while (waitpid(-1, NULL, WNOHANG) > 0) {
+        if (webui_children > 0) webui_children--;
+    }
     errno = saved_errno;
 }
 
@@ -18677,12 +18931,30 @@ int main(int argc, char **argv) {
             if (errno == EINTR) continue;
             continue;
         }
-        pid = fork();
-        if (pid == 0) {
-            close(fd);
-            handle_client(client);
+        if (!webui_child_slot_available()) {
+            /* Over the cap: answer 503 in the parent instead of forking
+               another ~2-3 MiB child (B6). */
+            send_text(client, "503 Service Unavailable", "hub busy, try again\n");
             close(client);
-            _exit(0);
+            continue;
+        }
+        {
+            /* SIGCHLD blocked across fork + count, so a child that exits
+               instantly is not reaped before it is counted. */
+            sigset_t chld_mask, prev_mask;
+            sigemptyset(&chld_mask);
+            sigaddset(&chld_mask, SIGCHLD);
+            sigprocmask(SIG_BLOCK, &chld_mask, &prev_mask);
+            pid = fork();
+            if (pid == 0) {
+                sigprocmask(SIG_SETMASK, &prev_mask, NULL);
+                close(fd);
+                handle_client(client);
+                close(client);
+                _exit(0);
+            }
+            if (pid > 0) webui_children++;
+            sigprocmask(SIG_SETMASK, &prev_mask, NULL);
         }
         if (pid < 0) {
             handle_client(client);
