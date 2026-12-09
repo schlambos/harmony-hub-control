@@ -13,7 +13,9 @@
 #
 #   sh hub_update.sh status <dest>...  one "file <md5|absent> <dest>" line each,
 #                                      then "memfree_kb N", "hub_id yes|no", and
-#                                      "melodious off" if /etc/melodious-off is set
+#                                      "melodious off" if /etc/melodious-off is set;
+#                                      first removes stale codex-update-* stages
+#                                      no running update owns (see below)
 #   sh hub_update.sh apply <stage>     <stage>/plan lines:
 #                                      "<md5> <mode> <reboot 0|1> <name> <dest>",
 #                                      files in <stage>/files/<name>; progress and
@@ -81,12 +83,49 @@ usable_kb() { awk '/^MemFree:|^Inactive\(file\):|^SReclaimable:/ {s += $2} END {
 size_of() { ls -l "$1" 2>/dev/null | awk '{print $5}'; }
 
 status() {
+  cleanup_stale_stages
   for d in "$@"; do
     if [ -f "$R$d" ]; then echo "file $(md5_of "$R$d") $d"; else echo "file absent $d"; fi
   done
   echo "memfree_kb $(usable_kb)"
   if [ -f "$R/data/codex/hub_id" ]; then echo "hub_id yes"; else echo "hub_id no"; fi
   if [ -f "$R/etc/melodious-off" ] || [ -f "$R/data/codex/melodious-off" ]; then echo "melodious off"; fi
+}
+
+# Whether an apply for stage $1 is running now. Full command lines come
+# from /proc where there is one (the hub, Linux); elsewhere ps answers.
+stage_apply_running() {
+  for c in /proc/[0-9]*/cmdline; do
+    [ -f "$c" ] || continue
+    if tr '\000' ' ' < "$c" 2>/dev/null | grep -q "[h]ub_update.sh apply $1"; then return 0; fi
+  done
+  # Bare ps shows only this terminal's processes on some hosts; ask for all
+  # where ps supports it, and fall back to bare ps where it does not.
+  if ps -ax -o command= 2>/dev/null | grep -q "[h]ub_update.sh apply $1"; then return 0; fi
+  ps 2>/dev/null | grep "[h]ub_update.sh apply $1" >/dev/null 2>&1
+}
+
+# A stage whose post-update reboot never happened stays in RAM (32 MB hubs
+# notice). status runs at the start of every desktop update, so it sweeps
+# stale stages then. Never removed: the stage this script runs from (the
+# caller's own), a stage a running apply owns, a stage whose log has no
+# RESULT yet (an apply still running or crashed mid-way may still need its
+# rollback copies), and a rollback-failed stage (kept for the installer).
+# A stage with no log was never applied; with no apply owning it (checked
+# above) removing it frees RAM without changing anything on the hub.
+cleanup_stale_stages() {
+  own=$(cd -P "$(dirname "$0")" 2>/dev/null && pwd -P)
+  for d in "$R/var/volatile"/codex-update-*; do
+    [ -d "$d" ] || continue
+    valid_update_stage "$d" || continue
+    [ "$d" = "$own" ] && continue
+    stage_apply_running "$d" && continue
+    if [ -f "$d/log" ]; then
+      grep -q '^RESULT rollback-failed' "$d/log" 2>/dev/null && continue
+      grep -q '^RESULT ' "$d/log" 2>/dev/null || continue
+    fi
+    rm -rf "$d"
+  done
 }
 
 valid_update_stage() {

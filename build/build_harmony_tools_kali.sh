@@ -195,11 +195,13 @@ check_zig "OFFICIAL_ZIG" "$OFFICIAL_ZIG" "$OFFICIAL_ZIG_SHA256" "$OFFICIAL_ZIG_F
     -o build/output/codex_bthid_keyboard \
     payload/source/codex_bthid_keyboard.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
+    -I payload/source/webui \
     -o build/output/codex_hal_ltcp \
-    payload/source/codex_hal_ltcp.c
+    payload/source/codex_hal_ltcp.c payload/source/webui/hub_ltcp.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s "$PDR_LDFLAGS" \
+    -I payload/source/webui \
     -o build/output/codex_hbus \
-    payload/source/codex_hbus.c
+    payload/source/codex_hbus.c payload/source/webui/hub_hbus.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_dhcpd \
     payload/source/codex_dhcpd.c

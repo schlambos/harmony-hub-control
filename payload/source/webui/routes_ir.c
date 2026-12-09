@@ -2169,7 +2169,7 @@ static void format_ir_action(char *buf, size_t len, const char *device_id, const
 
 static int send_ir_command_action_ex(const char *device_id, const char *command, const char *source, const char *run_id, char *out, size_t outlen) {
     char hub_id[64];
-    char action[512], params[768], esc_id[128], esc_params[1024], cmd[1400];
+    char action[512], params[768];
     char bt_detail[256];
     int bt_connection;
     if (!load_hub_id(hub_id, sizeof(hub_id))) {
@@ -2189,10 +2189,9 @@ static int send_ir_command_action_ex(const char *device_id, const char *command,
     }
     format_ir_action(action, sizeof(action), device_id, command);
     snprintf(params, sizeof(params), "{\"status\":\"pressrelease\",\"count\":1,\"action\":\"%s\"}", action);
-    shell_escape_single(hub_id, esc_id, sizeof(esc_id));
-    shell_escape_single(params, esc_params, sizeof(esc_params));
-    snprintf(cmd, sizeof(cmd), "/data/codex/bin/codex_hbus '%s' harmony.engine?holdaction '%s' 2>&1", esc_id, esc_params);
-    run_cmd(cmd, out, outlen);
+    /* In-process over HBus: no shell, no helper exec.  An answer that never
+       came back is "outcome unknown", never a success and never re-sent. */
+    hub_engine_call(hub_id, "harmony.engine?holdaction", params, out, outlen);
     log_ir_event(source, run_id, device_id, command, out && out[0] ? out : "no response");
     return send_result_of(out);
 }
