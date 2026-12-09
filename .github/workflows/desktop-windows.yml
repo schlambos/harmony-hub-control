@@ -17,6 +17,7 @@ on:
       - tools/ci/install_bun.sh
       - payload/source/harmony_shell_assets.h
       - .github/workflows/desktop-windows.yml
+      - .gitattributes
   push:
     branches: [main, next]
     paths:
@@ -31,6 +32,7 @@ on:
       - tools/ci/install_bun.sh
       - payload/source/harmony_shell_assets.h
       - .github/workflows/desktop-windows.yml
+      - .gitattributes
   workflow_dispatch:
 
 permissions:
