@@ -6,14 +6,15 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, next]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   suites:
@@ -70,6 +71,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rebuild-output
+          retention-days: ${{ github.event_name == 'pull_request' && 3 || 14 }}
           path: |
             build/output/
             build/toolchains/build.log

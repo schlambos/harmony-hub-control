@@ -19,14 +19,14 @@ Hub replacement runtime.
   included only from `payload/source/webui/assets.c`, add any new `.c` file to
   `SOURCES`, and run `sh tools/repin.sh codex_webui` after C or web UI edits.
 
-## Suggested Branch Flow
+## Branch flow
 
-```text
-main
-  feature/ir-import-polish
-  feature/bthid-script-runner
-  fix/mqtt-state-publish
-```
+- Open Melodious 2.x fixes, features, and framework improvements against `main`.
+- Open Melodious 3.0 work (Linux 6.18 and larger architecture changes) against
+  `next`. Keep `next` current by merging `main` into it regularly. `next`
+  merges back only when 3.0 ships.
+
+See [Continuous integration](docs/CI.md) for workflow triggers and local checks.
 
 Before handing a change to someone else, run at least:
 
