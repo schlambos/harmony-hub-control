@@ -297,7 +297,7 @@ private fun MelodiousApp(
                     onRequestNotificationPermission = requestNotifications,
                 )
                 AppTab.ACTIVITIES -> ActivitiesTab(state, viewModel, onOpenRemote = { tab = AppTab.REMOTE })
-                AppTab.DEVICES -> DevicesTab(state, onOpenDevice = { page = Page.Device(it) })
+                AppTab.DEVICES -> DevicesTab(state, viewModel, onOpenDevice = { page = Page.Device(it) })
                 AppTab.SETTINGS -> SettingsTab(
                     state = state,
                     viewModel = viewModel,
