@@ -234,6 +234,7 @@ export function createMqttView(section) {
       topicRow("state", "State"),
       topicRow("availability", "Availability"),
       topicRow("command", "Commands"),
+      topicRow("outcome", "Start and stop outcomes"),
       topicRow("discovery", "Discovery"),
     ],
   });
@@ -272,6 +273,7 @@ export function createMqttView(section) {
     setText(topicRows.state, `${base}/state`);
     setText(topicRows.availability, `${base}/status`);
     setText(topicRows.command, `${base}/activity/set`);
+    setText(topicRows.outcome, `${base}/activity/outcome`);
     setText(topicRows.discovery, `${prefix}/select/${ident}_activity/config`);
     topicRows.discovery.parentElement.hidden = !fields.haDiscovery.checked;
   }

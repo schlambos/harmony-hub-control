@@ -19,11 +19,24 @@ local DEFAULT_CLIENT_ID = "harmony-codexmqtt"
 local DEFAULT_KEEPALIVE = 60
 local DEFAULT_DUPLICATE_WINDOW_MS = 3000
 local IR_EVENT_MAX_BYTES = 65536
+-- Written by codexactivity.lua when an activity start or stop ends (and when
+-- a hub call to Home Assistant fails): valid JSON, one record per line, in
+-- RAM, so it is gone after a reboot. See remoteMapRepair.activitySteps.outcome.
+local OUTCOME_FILE = "/var/volatile/codex-activity-outcome.json"
+local OUTCOME_CHECK_SECONDS = 1
 
 local moduleObj
 local mqttTask
 local stopRequested = false
 local stateCache = ""
+-- Newest outcome sequence number already published (or present at connect).
+local outcomeSeq = 0
+-- The newest start or stop record as the file holds it, for the retained
+-- state's lastOutcome. nil when there is none, which clears a stale one.
+local outcomeLast = nil
+-- The outcome file text last parsed, and the records found in it.
+local outcomeFileText = nil
+local outcomeRows = {}
 local pktid = 1
 local recentCommandKey = nil
 local recentCommandAt = 0
@@ -423,7 +436,13 @@ local function statePayload(cfg)
     deviceCount = deviceCount,
     commandCount = commandCount
   }
-  return json.encode(payload)
+  local text = json.encode(payload)
+  -- The record goes in as the file holds it: json.encode writes keys in hash
+  -- order and would send an empty failed list as an object.
+  if outcomeLast and string.sub(text, -1) == "}" then
+    text = string.sub(text, 1, -2) .. ',"lastOutcome":' .. outcomeLast .. "}"
+  end
+  return text
 end
 
 local function publishState(sock, cfg, force)
@@ -432,6 +451,71 @@ local function publishState(sock, cfg, force)
     stateCache = payload
     publish(sock, cfg.baseTopic .. "/state", payload, true)
   end
+end
+
+-- The records in the outcome file, oldest first, each {seq, raw, type}. A
+-- line that is not a whole record is skipped; a missing file gives none.
+local function readOutcomes()
+  local data = readFile(OUTCOME_FILE)
+  if data == outcomeFileText then
+    -- Unchanged since the last look: nothing to parse again.
+    return outcomeRows
+  end
+  local rows = {}
+  if data then
+    for line in string.gmatch(data, "[^\n]+") do
+      local raw = string.match(line, '^({"seq":%d+,.*}),?$')
+      local seq = raw and tonumber(string.match(raw, '^{"seq":(%d+),'))
+      if seq then
+        local ok, record = system.safeCall(json.decode, raw)
+        if ok and type(record) == "table" then
+          rows[#rows + 1] = {seq = seq, raw = raw, type = record.type}
+        end
+      end
+    end
+  end
+  outcomeFileText, outcomeRows = data, rows
+  return rows
+end
+
+-- Sends each record the file holds that this bridge has not sent, on
+-- <base>/activity/outcome (not retained), and keeps outcomeLast, the newest
+-- start or stop, for the retained state. At connect (baseline) it only takes
+-- note: what happened while the broker was away is not announced as new, so
+-- an automation never acts on an old failure; the retained state still
+-- carries it, with its own timestamp. Returns true when the state changed.
+local function syncOutcomes(sock, cfg, baseline)
+  local rows = readOutcomes()
+  local newest = rows[#rows] and rows[#rows].seq or 0
+  if newest < outcomeSeq then
+    -- The file started over (a reboot clears it): older numbers are gone.
+    outcomeSeq = 0
+  end
+  local changed = false
+  if baseline then
+    outcomeSeq = newest
+  else
+    for _, row in ipairs(rows) do
+      if row.seq > outcomeSeq then
+        if not publish(sock, cfg.baseTopic .. "/activity/outcome", row.raw, false) then
+          break
+        end
+        outcomeSeq = row.seq
+        changed = true
+      end
+    end
+  end
+  local last
+  for _, row in ipairs(rows) do
+    if row.type == "activity" then
+      last = row.raw
+    end
+  end
+  if last ~= outcomeLast then
+    outcomeLast = last
+    changed = true
+  end
+  return changed
 end
 
 local function publishDiscovery(sock, cfg)
@@ -702,6 +786,10 @@ local function mqttLoop()
         log.notice("codexmqtt connected to", cfg.broker.host)
         publish(sock, cfg.baseTopic .. "/status", "online", true)
         publishDiscovery(sock, cfg)
+        local synced, serr = system.safeCall(syncOutcomes, sock, cfg, true)
+        if not synced then
+          log.notice("codexmqtt outcome read failed:", tostring(serr))
+        end
         publishState(sock, cfg, true)
         subscribe(sock, {
           cfg.baseTopic .. "/activity/set",
@@ -713,6 +801,7 @@ local function mqttLoop()
         local lastPing = os.time()
         local lastPoll = 0
         local lastConfigCheck = 0
+        local lastOutcomeCheck = 0
         local cfgRaw = cfg.__raw or ""
         while not stopRequested do
           local pkt, perr = recvPacket(sock)
@@ -729,6 +818,16 @@ local function mqttLoop()
           end
 
           local now = os.time()
+          if now - lastOutcomeCheck >= OUTCOME_CHECK_SECONDS then
+            lastOutcomeCheck = now
+            local synced, changed = system.safeCall(syncOutcomes, sock, cfg, false)
+            if not synced then
+              log.notice("codexmqtt outcome publish failed:", tostring(changed))
+            elseif changed then
+              -- Carry the new lastOutcome now, not at the next poll.
+              publishState(sock, cfg, false)
+            end
+          end
           if now - lastPoll >= cfg.pollSeconds then
             publishState(sock, cfg, false)
             lastPoll = now
