@@ -29,7 +29,8 @@ Seed corpora live in `corpus/<target>/` (byte-exact; `.gitattributes` marks
 them binary). CI runs a ~3-minute smoke run on PRs that touch
 `payload/source/webui/` or `tools/fuzz/`, and a nightly 60-minute deep run.
 
-Finds that are not fixed yet live in `crashes-open/` with reproducers, and
-UBSan findings there are allow-listed narrowly in `ubsan_open.ignore`
-(ASan stays fully enabled). Fix PRs move the reproducer into `corpus/`
-and delete the allow-list entry.
+Every corpus file must replay clean under ASan **and** UBSan, with no
+allow-list: `run_fuzz.sh` builds every target with
+`-fno-sanitize-recover=all`, so one finding fails the run. A finding that is
+not fixed yet gets a reproducer committed here as a normal corpus file and an
+issue, never an ignore entry.

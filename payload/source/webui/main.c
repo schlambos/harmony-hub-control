@@ -379,7 +379,7 @@ static void start_bthid_keyboard_runtime(void) {
               "mkdir -p /cache/bin; "
               "ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard; "
               "if ! ps | grep '[c]odex_bthid_keyboard' >/dev/null 2>&1; then "
-              "/data/codex/bin/codex_bthid_keyboard </dev/null >> /cache/codex-bthid-keyboard.log 2>&1 & "
+              "/data/codex/bin/codex_bthid_keyboard </dev/null >> " BTHID_KEYBOARD_LOG " 2>&1 & "
               "fi",
               (char *)NULL);
         _exit(127);
@@ -438,6 +438,16 @@ static void start_touch_probe_sink(void) {
 }
 
 #ifndef CODEX_WEBUI_NO_MAIN
+/* codex_breadcrumb.sh's boot line needs the Melodious version, which is
+   compiled in here and readable nowhere else on the hub. Published into RAM,
+   so it costs no flash and never runs again after start-up. */
+static void publish_melodious_version(void) {
+    FILE *f = fopen(MELODIOUS_VERSION_FILE, "w");
+    if (!f) return;
+    fputs(MELODIOUS_VERSION "\n", f);
+    fclose(f);
+}
+
 int main(int argc, char **argv) {
     int port = argc > 1 ? atoi(argv[1]) : 8080;
     int fd, one = 1;
@@ -449,6 +459,7 @@ int main(int argc, char **argv) {
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
     sigaction(SIGCHLD, &sa, NULL);
+    publish_melodious_version();
     ensure_bt_hid_control_runtime();
     start_bthid_keyboard_runtime();
     /* #308: a device whose pairing the engine never recorded is refused by

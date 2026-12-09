@@ -327,7 +327,7 @@ python3 install_webui.py --hub-host <hub2-ip> --hub-id <remoteId>
 
 Do not pass `--skip-cloud-suppression`. Verify: cloud blocker on, web UI
 on 8080, `codexactivity`/`codexmqtt` discover lines in
-`/cache/codex-init.log`. Then in the web UI author a device and an
+`/var/volatile/codex-init.log`. Then in the web UI author a device and an
 activity, open a pairing window (`/api/remote-pair`), and hold the
 remote's pairing combo (Smart Control: Menu + Mute ~5 s). Proof: the
 remote's press runs the activity (`activityStatus=2`), and the web UI

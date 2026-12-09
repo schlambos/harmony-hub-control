@@ -49,6 +49,9 @@ hygiene|node tools/shipped_copy_hygiene.mjs
 shell-smoke|node tools/harmony_shell_smoke.mjs
 payload-inventory|node tools/payload_bin_inventory.mjs --check
 repin-absorb|python3 -m unittest tools/ci/test_repin_absorb.py
+log-paths|python3 -m unittest tools/ci/test_log_paths.py
+breadcrumb|python3 -m unittest tools/ci/test_breadcrumb.py
+base64-ubsan|cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I payload/source -I payload/source/webui -o $LOGS/test_base64 tools/webui-security-test/test_base64.c payload/source/webui/auth.c payload/source/webui/http.c payload/source/webui/io.c payload/source/webui/json.c tools/fuzz/fuzz_stubs.c && $LOGS/test_base64
 python-floor|python3 tools/ci/check_python_floor.py
 gateway-assets|PYTHONPATH=web-gateway python3 -m unittest discover -s web-gateway/tests -p test_webui_overlays.py
 activity-ui-model|node tools/activity_ui_model_smoke.mjs

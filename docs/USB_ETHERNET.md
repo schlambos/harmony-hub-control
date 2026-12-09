@@ -335,7 +335,7 @@ and refreshes while the page is open.
 ## Troubleshooting
 
 `GET /api/usb-eth` (or `usb_eth_service.sh status` over SSH) gives the state
-and reason; `/cache/codex-init.log` has the worker's lines (`codex usb-eth:`).
+and reason; `/var/volatile/codex-init.log` has the worker's lines (`codex usb-eth:`).
 
 - **`gateway_unreachable`**: the cable has a link and an address, but the
   router doesn't answer through it. If it stays that way, look at the wired
