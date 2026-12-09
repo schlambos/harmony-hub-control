@@ -2355,6 +2355,69 @@ function handleWebOsCmd(res, params) {
   sendJson(res, 200, { ok: true });
 }
 
+/* Home-control devices added in the Logitech app (#352). The sim keeps a small
+   set with the same answer shape as the hub's, so the Devices page's group and
+   its confirm sheet can be exercised without a hub. */
+const simHomeControl = [
+  {
+    id: "hue-00:17:88:01:0d:67:e5:c8-0b",
+    name: "Living Room Lamp",
+    type: "lamp",
+    manufacturer: "Philips",
+    model: "LCA007",
+    gatewayId: "2f402f80-da50-11e1-9b23-0017884d56a3",
+    gatewayName: "Philips hue (192.168.0.247:80)",
+    gatewayLastDevice: false,
+    alsoClears: [
+      "Ha2 on the Elite",
+      "the Watch TV start step that turns on Living Room Lamp",
+      "the LIGHTS group",
+    ],
+  },
+  {
+    id: "hueScene-dbXMkIRGTkJMEMJ",
+    name: "Living room: Concentrate",
+    type: "extScene",
+    manufacturer: "Philips",
+    model: "hue",
+    gatewayId: "2f402f80-da50-11e1-9b23-0017884d56a3",
+    gatewayName: "Philips hue (192.168.0.247:80)",
+    gatewayLastDevice: false,
+    alsoClears: ["the SCENES group"],
+  },
+];
+
+function simHomeControlPublic(device) {
+  return { ...device, alsoClears: [...device.alsoClears] };
+}
+
+function handleHomeControlRemove(res, params) {
+  const id = String(params.deviceId ?? "");
+  const index = simHomeControl.findIndex((d) => d.id === id);
+  if (!id || index < 0) {
+    // An unknown id is a quiet no-op, like the hub's.
+    sendJson(res, 200, { ok: true, localOnly: true, noOp: true, removed: {}, references: [] });
+    return;
+  }
+  const device = simHomeControl[index];
+  if (params.dryRun === true) {
+    sendJson(res, 200, {
+      ok: true, localOnly: true, dryRun: true,
+      deviceId: id, name: device.name, alsoClears: device.alsoClears,
+      gatewayLastDevice: device.gatewayLastDevice,
+    });
+    return;
+  }
+  simHomeControl.splice(index, 1);
+  sendJson(res, 200, {
+    ok: true, localOnly: true, reloaded: true,
+    deviceId: id, name: device.name,
+    removed: { groups: [], maps: [], buttons: [], programs: [] },
+    references: [], alsoClears: device.alsoClears,
+    gatewayRemoved: device.gatewayLastDevice ? device.gatewayId : null,
+  });
+}
+
 function handleWebOsDevices(res, params) {
   const list = Array.isArray(params.devices) ? params.devices : null;
   if (!list) {
@@ -3305,6 +3368,8 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/androidtv/inputs", "POST /api/androidtv/try",
   "POST /api/webos/devices", "POST /api/webos/save", "POST /api/webos/pair-start", "POST /api/webos/pair-cancel",
   "POST /api/webos/refresh", "POST /api/webos/forget",
+  // Home-control devices added in the Logitech app.
+  "POST /api/home-control/remove",
 ]);
 const SAME_ORIGIN_JSON_ERROR =
   "This change takes a JSON request (Content-Type: application/json) from the hub's own web app.";
@@ -3632,6 +3697,12 @@ async function handleApi(req, res, pathname, url) {
     case "POST /api/webos/devices":
       handleWebOsDevices(res, params);
       return;
+    case "GET /api/home-control/devices":
+      sendJson(res, 200, { ok: true, localOnly: true, devices: simHomeControl.map(simHomeControlPublic) });
+      return;
+    case "POST /api/home-control/remove":
+      handleHomeControlRemove(res, params);
+      return;
     case "GET /api/webos/status":
       sendJson(res, 200, { ok: true, version: "1.0.0", tvs: [...simWebOs.tvs.values()].map(simWebOsPublicTv) });
       return;
@@ -3898,7 +3969,7 @@ async function handleApi(req, res, pathname, url) {
         features: [
           "activity-save", "activity-sync", "catalog-import", "device-commands",
           "androidtv-devices", "androidtv-inputs", "device-screen", "device-settings", "favorites", "ha-devices", "ha-devices-v2",
-          "ha-state", "import-raw", "irdb-import", "remote-background", "remote-pair", "remote-images", "switch2-wake"
+          "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-pair", "remote-images", "switch2-wake"
         ],
         hubId: SIM_HUB_ID,
         webuiAuthEnabled: false,

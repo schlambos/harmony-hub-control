@@ -4550,6 +4550,159 @@ static void render_webos_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitWebOsDevices", "LG webOS TV");
 }
 
+/* Home-control devices added in the Logitech app (#352). They live in
+   AutomationConfig.json, which Melodious only edited for the #301 key-binding
+   repair; nothing removed a device from it. Both routes go through the
+   offline writer, so the list an app confirms against and the removal it then
+   asks for can never disagree: codexactivity's ListAutomationDevices and
+   CommitRemoveAutomationDevice read the same files and share one scan.
+   The writer's own reply is the response body. Its reply file is read with a
+   32 KB cap, so a truncated answer is refused rather than sent as JSON. */
+#define MAX_AUTOMATION_REPLY 32768
+
+/* An AutomationConfig device id as a client may send it: 1 to 128 printable
+   bytes with no quote and no backslash, so it can go into the writer request
+   as it is. Real ids look like hue-00:17:88:01:0d:67:e5:c8-0b, hueScene-abc or
+   smartthings/z1CW-EWtaebLfRjI_yH5RQ. */
+static int safe_automation_device_id(const char *value) {
+    size_t i, n;
+    if (!value) return 0;
+    n = strlen(value);
+    if (n == 0 || n > 128) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)value[i];
+        if (c < 0x21 || c > 0x7e || c == '"' || c == '\\') return 0;
+    }
+    return 1;
+}
+
+static void send_automation_unavailable(int fd, const char *msg) {
+    FILE *f = send_json_start(fd, "503 Service Unavailable");
+    if (!f) return;
+    fputs("{\"ok\":false,\"localOnly\":true,\"error\":", f);
+    json_write_string(f, msg);
+    fputs("}\n", f);
+    fclose(f);
+}
+
+/* The writer answered, but its reply did not fit the 32 KB the response file
+   is read with. A truncated JSON body would be worse than an error, so an
+   answer that is at the cap or does not end in a closing brace is refused. */
+static int automation_reply_truncated(const char *reply, size_t cap) {
+    size_t n, end;
+    if (!reply || !cap) return 0;
+    n = strlen(reply);
+    if (n + 1 >= cap) return 1;
+    end = n;
+    while (end > 0 && isspace((unsigned char)reply[end - 1])) end--;
+    return end == 0 || reply[end - 1] != '}';
+}
+
+static void render_home_control_devices_json(int fd) {
+    char request_id[96], msg[768], request[192];
+    char *reply = NULL;
+    int written, rc;
+    FILE *f;
+    reply = (char *)malloc(MAX_AUTOMATION_REPLY);
+    if (!reply) {
+        send_automation_unavailable(fd, "not enough memory for the home-control device list");
+        return;
+    }
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-home-control-list",
+        (long)getpid(), (long)time(NULL));
+    written = snprintf(request, sizeof(request),
+        "{\"id\":\"%s\",\"op\":\"ListAutomationDevices\"}", request_id);
+    if (written < 0 || (size_t)written >= sizeof(request)) {
+        free(reply);
+        send_automation_unavailable(fd, "the home-control device list request was too large");
+        return;
+    }
+    reply[0] = 0;
+    msg[0] = 0;
+    /* A read: no backup, and the writer takes the shared lock anyway. */
+    rc = offline_writer_request(request, (size_t)written, request_id,
+        reply, MAX_AUTOMATION_REPLY, msg, sizeof(msg));
+    if (rc == 0 && automation_reply_truncated(reply, MAX_AUTOMATION_REPLY)) {
+        free(reply);
+        send_automation_unavailable(fd,
+            "the hub's home-control device list is too large to send in one answer");
+        return;
+    }
+    if (reply[0] == '{') {
+        f = send_json_start(fd, rc == 0 ? "200 OK" : "422 Unprocessable Entity");
+        if (f) {
+            fputs(reply, f);
+            fputc('\n', f);
+            fclose(f);
+        }
+    } else {
+        send_automation_unavailable(fd,
+            msg[0] ? msg : "The hub couldn't list its home-control devices.");
+    }
+    free(reply);
+}
+
+/* POST /api/home-control/remove {"deviceId":"hue-..","dryRun":false}. Removes
+   the device and every reference to it, and the bridge or account entry when
+   nothing is left on it. codexactivity backs the resources up itself and
+   refuses when it cannot, so no backup is taken here. */
+static void render_home_control_remove_json(int fd, const struct request *req) {
+    char device_id[160], request_id[96], msg[768], request[512];
+    char *reply = NULL;
+    int written, rc, dry_run;
+    size_t device_len;
+    FILE *f;
+    device_id[0] = 0;
+    if (req->body) json_string(req->body, "deviceId", device_id, sizeof(device_id));
+    if (!safe_automation_device_id(device_id)) {
+        f = send_json_start(fd, "400 Bad Request");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"body must contain a home-control deviceId\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    dry_run = req->body ? json_bool(req->body, "dryRun", 0) : 0;
+    device_len = strlen(device_id);
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-%08x",
+        (long)getpid(), (long)time(NULL), resource_hash(device_id, device_len));
+    written = snprintf(request, sizeof(request),
+        "{\"id\":\"%s\",\"op\":\"CommitRemoveAutomationDevice\","
+        "\"deviceId\":\"%s\",\"dryRun\":%s}",
+        request_id, device_id, dry_run ? "true" : "false");
+    if (written < 0 || (size_t)written >= sizeof(request)) {
+        send_automation_unavailable(fd, "the home-control removal request was too large");
+        return;
+    }
+    reply = (char *)malloc(MAX_AUTOMATION_REPLY);
+    if (!reply) {
+        send_automation_unavailable(fd, "not enough memory for the home-control removal");
+        return;
+    }
+    reply[0] = 0;
+    msg[0] = 0;
+    rc = offline_writer_request(request, (size_t)written, request_id,
+        reply, MAX_AUTOMATION_REPLY, msg, sizeof(msg));
+    if (rc == 0 && automation_reply_truncated(reply, MAX_AUTOMATION_REPLY)) {
+        free(reply);
+        send_automation_unavailable(fd,
+            "the hub's answer to the home-control removal is too large to send");
+        return;
+    }
+    if (reply[0] == '{') {
+        f = send_json_start(fd, rc == 0 ? "200 OK" : "422 Unprocessable Entity");
+        if (f) {
+            fputs(reply, f);
+            fputc('\n', f);
+            fclose(f);
+        }
+    } else {
+        send_automation_unavailable(fd,
+            msg[0] ? msg : "The home-control device was not removed.");
+    }
+    free(reply);
+}
+
 /* Nintendo Switch 2 BLE wake beacon (Option C).
    Replays the PoC-verified 31-byte BLE advertisement over hci0 using
    Own_Address_Type = 0x01 (random address = bonded controller MAC), 2-second
@@ -17814,6 +17967,7 @@ static void render_version_json(int fd) {
         "ha-devices",
         "ha-devices-v2",
         "ha-state",
+        "home-control-devices",
         "import-raw",
         "irdb-import",
         "remote-background",
@@ -19657,6 +19811,11 @@ static void handle_client(int client) {
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/webos/devices") == 0) {
         if (request_same_origin_json(&req)) render_webos_devices_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/home-control/devices") == 0) {
+        render_home_control_devices_json(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/home-control/remove") == 0) {
+        if (request_same_origin_json(&req)) render_home_control_remove_json(client, &req);
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/webos/cmd") == 0) {
         if (webos_loopback || request_same_origin_json(&req)) render_webos_proxy(client, &req, "POST", "/cmd");

@@ -414,6 +414,44 @@ local function installCloudHttpGuard()
   log.notice("codex cloud HTTP guard installed")
 end
 
+-- Stock tasks/connectserver/core/utils.lua:broadcastEvent uses
+-- system.sendMessage("connectserver_broadcast_event", ...), which parks the
+-- calling engine task in reply-wait until cs.main finishes writing to every
+-- client. If a dying websocket client's fd closes after cs.main parks in
+-- tcp_send/yieldSocketSend, cs.main waits the full 60 s CLIENT_TIMEOUT and
+-- freezes the whole engine. Replace broadcastEvent on the shared connectUtils
+-- module table with a fire-and-forget version using broadcastMessageNoWarning
+-- (identical message name and payload, including targeted clientId from
+-- directBroadcast/sendResponse; directResponse stays on sendMessage).
+-- Firmware 4.11.6 lacks broadcastMessageNoWarning and keeps stock behaviour.
+local function installBroadcastEventWrap()
+  if type(connectUtils) ~= "table" or
+      rawget(connectUtils, "__codexFireAndForgetBroadcast") == true then
+    return
+  end
+  if type(system.broadcastMessageNoWarning) ~= "function" then
+    log.notice("codex broadcast wrap skipped: system.broadcastMessageNoWarning unavailable")
+    return
+  end
+  if type(connectUtils.createResponse) ~= "function" or
+      type(connectUtils.broadcastEvent) ~= "function" then
+    log.notice("codex broadcast wrap skipped: connectUtils.broadcastEvent unavailable")
+    return
+  end
+  connectUtils.broadcastEvent = function(cmd, body, id, request, clientId)
+    request = request or {}
+    local response = connectUtils.createResponse(cmd, nil, nil, body)
+    system.broadcastMessageNoWarning("connectserver_broadcast_event", {
+      clientId = clientId,
+      id = id,
+      request = request,
+      response = response
+    })
+  end
+  rawset(connectUtils, "__codexFireAndForgetBroadcast", true)
+  log.notice("codex fire-and-forget broadcastEvent installed")
+end
+
 local function readFirstLine(path)
   local f = io.open(path, "r")
   if not f then
@@ -561,10 +599,24 @@ local function startLanAdvertise()
   end
   lanAdvertOn = true
   lanAdvertTask = system.addTask("codex lan advertise", function()
+    local failing = false
+    local suppressed = 0
     while true do
       local ok, err = pcall(lanAdvertSync)
       if not ok then
-        log.error("codex lan advertise:", err)
+        -- log.error/warning/information write a ~275 KB crash log to flash on
+        -- this engine, so never emit them from a repeating task.
+        if not failing then
+          log.notice("codex lan advertise failed:", tostring(err))
+          failing = true
+          suppressed = 0
+        else
+          suppressed = suppressed + 1
+        end
+      elseif failing then
+        log.notice("codex lan advertise recovered (suppressed", suppressed, "repeated failures)")
+        failing = false
+        suppressed = 0
       end
       system.sleep(5000)
     end
@@ -2259,6 +2311,7 @@ local function noteAddrEvents(events)
 end
 
 if not melodiousOff() then
+  installBroadcastEventWrap()
   installProvisionLogging()
   -- Blank-hub boot fixes (#172): normalize a string remoteId before
   -- hbushttpserverconnector loads below (either branch), and seed a

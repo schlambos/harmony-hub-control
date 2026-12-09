@@ -49,7 +49,7 @@ Prefer separate On/Off and direct input commands wherever possible.
 | On-screen buttons | **On-screen buttons** editor (keeps existing sequences as they are) | **On-screen buttons & sequences** |
 | Create or edit sequences | Not available in Web, Desktop or a phone browser (assign existing sequences on Home control buttons, or use the native Android app) | **On-screen buttons & sequences** → **New sequence** |
 | Remote screen gestures and Home control buttons | Web/Desktop editors | Use the phone's browser |
-| Reorder power and add start/end steps | **Advanced editor**; extra actions use **Advanced JSON** | Guided **Start & end** step |
+| Reorder power and add start/end steps | Guided in the wizard's **Inputs** step; raw JSON in the **Advanced editor** | Guided **Start & end** step |
 | Time restrictions and remote pairing | Web/Desktop | Use the phone's browser |
 
 The Web UI is `http://<hub address>:8080/` on your local network. The same
@@ -397,12 +397,13 @@ Open the activity's editor and go to **Start and end** (`Step 4 of 5`, reached v
 3. For separate remote maps, select **Remote buttons**, then **Remote
    surface**. Prefer **Settings → Remotes** for guided per-remote key edits;
    the advanced editor exposes raw surface-specific assignments.
-4. For extra start/end commands, **Advanced JSON** exposes the **Selected
-   Activity object**, including its entry/leave actions. There is **no
-   guided Add command start/end list in this web editor**. Prefer Android's
-   Start & end step if you are not comfortable with the activity schema.
-   Do not invent device/function IDs or replace a whole object with an
-   example from another hub.
+4. For extra start/end commands the guided way is the wizard, not this
+   editor: **Activities → your activity's ⋮ → Edit**, step 3 (**Inputs**),
+   has **When this activity starts** and **When this activity ends** lists
+   with **+ Command** and **+ Wait**, like the Android step above. This
+   editor's **Advanced JSON** still exposes the same entry/leave actions
+   raw, in the **Selected Activity object**. Do not invent device/function
+   IDs or replace a whole object with an example from another hub.
 5. If editing JSON, use **Apply JSON to working copy**, inspect the result,
    then **Save to hub** or **Save & refresh remote**. Applying JSON alone
    does not save it. Keep the backup until you have tested both start and end.
@@ -410,6 +411,34 @@ Open the activity's editor and go to **Start and end** (`Step 4 of 5`, reached v
 ![Advanced editor with device roles, input routing and per-remote/JSON tabs](screenshots/guides/advanced-editor-1280.png)
 
 ![Advanced device roles showing power on/off order and delays in milliseconds](screenshots/guides/advanced-power-order-1280.png)
+
+### Hold a command as a start step
+
+Some commands only work held down. An LG webOS TV, for example, opens the
+app assigned to a Quick Access slot when you hold a digit key (1 to 9) on
+its own remote. The hub can send that held digit by itself when an
+activity starts, with no other system in the middle:
+
+1. Assign the app to a digit on the TV first, with the TV's own remote
+   (LG Quick Access: open the app, then hold the digit to save it there).
+2. Add the digit as a start step. On Android that is **When this activity
+   starts → + Command** on the **Start and end** step; on Web/Desktop it
+   is the same list on the wizard's **Inputs** step. Pick the TV's digit
+   command, for example `1`.
+3. On that step, step **Hold for** up to about **1.5 s**.
+4. Save and start the activity. After the TV is on and on the right
+   input, the hub holds the digit and the TV opens the app.
+
+Hold for runs from 0.5 to 5 seconds in half-second steps, on start steps,
+end steps and sequence steps (sequences are edited in the Android app).
+The hub stays busy for the whole hold, which is why 5 seconds is the cap.
+It works with IR and Bluetooth devices. A network device (Home
+Assistant, Android TV, native webOS, Switch 2 wake) cannot be held this
+way, so the stepper is turned off there: for the LG example, use the
+TV's IR or Bluetooth device in Melodious, not the native webOS network
+device. If 1.5 s does not open the app, add a **+ Wait** before the held
+digit so the TV has finished booting, then try a little more or less
+hold time.
 
 ### When a start step sometimes does not run
 

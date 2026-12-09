@@ -968,6 +968,34 @@ class CodexHubRestClient(
         }
     }
 
+    /**
+     * `GET /api/home-control/devices`: the smart-home devices the Logitech app added (#352). They
+     * live in the hub's `AutomationConfig.json`, not in `DeviceList`; each carries what a removal
+     * would clear. A hub without the route answers 404, which the caller may treat as "none".
+     */
+    suspend fun getHomeControlDevices(endpoint: HubEndpoint): List<app.melodious.protocol.model.HomeControlDevice> =
+        withContext(Dispatchers.IO) {
+            app.melodious.protocol.model.HomeControlDevice.fromAnswer(getJson(endpoint, "/api/home-control/devices"))
+        }
+
+    /**
+     * `POST /api/home-control/remove`: removes one of those devices and every reference to it, and
+     * its bridge or account entry when nothing is left on it. The hub backs both resources up
+     * first and puts them back if a save or the engine reload fails.
+     */
+    suspend fun removeHomeControlDevice(endpoint: HubEndpoint, deviceId: String, dryRun: Boolean = false): JsonObject =
+        withContext(Dispatchers.IO) {
+            postJson(
+                endpoint,
+                "/api/home-control/remove",
+                buildJsonObject {
+                    put("deviceId", deviceId)
+                    put("dryRun", dryRun)
+                },
+                writerClient,
+            )
+        }
+
     private fun extractErrorMessage(raw: String, code: Int): String {
         val jsonErr = runCatching {
             val obj = jsonParser.parseToJsonElement(raw).jsonObject

@@ -36,6 +36,7 @@ import app.melodious.protocol.model.HubActivity
 import app.melodious.protocol.model.HubDevice
 import app.melodious.protocol.model.HubConfigSnapshot
 import app.melodious.protocol.model.HubEndpoint
+import app.melodious.protocol.model.HomeControlDevice
 import app.melodious.protocol.model.withSavedHubSettings
 import app.melodious.protocol.model.isSameHubAs
 import app.melodious.protocol.model.IrCaptureAnalysis
@@ -194,6 +195,9 @@ data class MelodiousUiState(
     val touchSaving: Boolean = false,
     val deviceSettingsSaving: Boolean = false,
     val deviceScreenSaving: Boolean = false,
+    /** Home-control devices the Logitech app added (#352); null until asked, empty on an older hub. */
+    val homeControlDevices: List<HomeControlDevice>? = null,
+    val homeControlRemoving: Boolean = false,
 
     // IR tools
     val irCapturing: Boolean = false,
@@ -1715,6 +1719,42 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 .onFailure { err ->
                     showMessage("Couldn't tell the hub — ${friendlyError(err)}", isError = true)
+                }
+        }
+    }
+
+    /** Home-control devices the Logitech app added (#352): the hub's own list, with what a removal
+     *  would clear. A hub without the route leaves the list empty, so the group simply doesn't show. */
+    fun refreshHomeControlDevices() {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        viewModelScope.launch {
+            val devices = runCatching { restClient.getHomeControlDevices(endpoint) }.getOrNull() ?: return@launch
+            if (_uiState.value.activeEndpoint != endpoint) return@launch
+            _uiState.update { it.copy(homeControlDevices = devices) }
+        }
+    }
+
+    /** Removes one of those devices and every reference to it. The hub does the whole removal in one
+     *  transaction, so a failure leaves the device exactly as it was. */
+    fun removeHomeControlDevice(deviceId: String) {
+        val state = _uiState.value
+        val endpoint = state.activeEndpoint ?: return
+        if (state.homeControlRemoving) return
+        val name = state.homeControlDevices?.firstOrNull { it.id == deviceId }?.name ?: "the device"
+        _uiState.update { it.copy(homeControlRemoving = true) }
+        viewModelScope.launch {
+            runCatching { restClient.removeHomeControlDevice(endpoint, deviceId) }
+                .onSuccess {
+                    if (_uiState.value.activeEndpoint != endpoint) return@onSuccess
+                    _uiState.update { it.copy(homeControlRemoving = false) }
+                    showMessage("Removed $name")
+                    refreshHomeControlDevices()
+                    reloadConfig(endpoint)
+                }
+                .onFailure { err ->
+                    if (_uiState.value.activeEndpoint != endpoint) return@onFailure
+                    _uiState.update { it.copy(homeControlRemoving = false) }
+                    showMessage("Hub didn't remove $name — ${friendlyError(err)}", isError = true)
                 }
         }
     }

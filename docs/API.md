@@ -522,6 +522,70 @@ GET /api/ha-state?since=<version>
 - `GET /api/activity-config` also includes `haStateVersion` and `haState`
   (`version`, `stale`, `states`).
 
+## Home control devices added in the Logitech app
+
+Smart-home devices the Logitech app added (Hue lamps and scenes, SmartThings
+plugs, and emulated Hue devices from Home Assistant) live in
+`/data/resources/AutomationConfig.json`, not in `DeviceList`. Melodious lists
+them and removes one with every reference to it
+(`render_home_control_devices_json()`, `render_home_control_remove_json()`):
+
+```text
+GET  /api/home-control/devices
+POST /api/home-control/remove
+Content-Type: application/json
+```
+
+```json
+{"deviceId":"hue-00:17:88:01:0d:67:e5:c8-0b","dryRun":false}
+```
+
+`GET /api/home-control/devices` answers the hub's whole set, so an app can show
+what a removal would change before asking for one:
+
+```json
+{"ok":true,"localOnly":true,"devices":[{
+  "id":"hue-00:17:88:01:0d:67:e5:c8-0b",
+  "name":"Living Room 1",
+  "type":"lamp",
+  "manufacturer":"Philips",
+  "model":"LCA007",
+  "gatewayId":"2f402f80-da50-11e1-9b23-0017884d56a3",
+  "gatewayName":"Philips hue (192.168.0.247:80)",
+  "gatewayLastDevice":false,
+  "alsoClears":["Ha2 on the Elite",
+                "the Watch TV start step that turns on Living Room 1",
+                "the LIGHTS group"]
+}]}
+```
+
+`alsoClears` names every reference the removal clears, in a fixed order:
+the `Ha1`-`Ha4` binding in `AutomationConfig.maps`, a `MapList` home-control or
+program button, an activity start or end step, a trigger watching the device,
+the group it sits in, and the bridge or account entry when it is the last
+device on it. It is empty when nothing else refers to the device.
+
+`POST /api/home-control/remove` takes one `deviceId` (`dryRun: true` answers
+the same `alsoClears` without writing). It goes to the offline writer as
+`CommitRemoveAutomationDevice`; the writer's JSON answer is the response body.
+The writer refuses while the cloud blocker is off or a Harmony sync is in
+progress, backs `AutomationConfig.json` and `MapList.json` up first, saves
+both, reloads the engine and publishes a new config revision so screen remotes
+resync. Any failed save or a rejected reload puts both files back, so a device
+is never left half removed. An unknown `deviceId` is a quiet no-op that writes
+nothing; a body without a usable `deviceId` gives `400`.
+
+The stock engine keeps no matching cloud record for these devices: the hub
+reads `AutomationConfig.json` from disk and the local save is all the removal
+needs. A device the bridge still reports is re-imported by the stock plugin
+the next time the hub re-initialises that bridge's plugin, so removing one of
+several devices on a bridge lasts until the next reboot or an explicit
+`harmony.automation?refresh`. Removing the last device on a bridge removes the
+bridge too, which is durable.
+
+Melodious's own Home Assistant devices are not in this set: they are ordinary
+`DeviceList` devices managed by `/api/ha-devices`.
+
 ## Network TVs
 
 Android TV and Google TV sets the hub controls over the network. codex_androidtv
@@ -2096,7 +2160,7 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/version"
 {"ok":true,"product":"melodious","version":"1.3.0","api":1,"update":{"protocol":0},
  "features":["activity-save","activity-sync","androidtv-devices","androidtv-inputs","catalog-import","device-commands",
              "device-screen","device-settings","favorites","ha-devices","ha-devices-v2",
-             "ha-state","irdb-import","remote-background","remote-pair","remote-images"],
+             "ha-state","home-control-devices","irdb-import","remote-background","remote-pair","remote-images"],
  "catalogProtocols":{"bundled":true,"builtin":["Toshiba 32 Bit","Sony 15 Bit","Sony 20 Bit",
              "Saitek 11 Bit","MemorexO1 32 Bit","Samsung 16 and 20 Bit"]}}
 ```
@@ -2191,6 +2255,8 @@ carries.
 | GET, POST | `/api/device-state` | `render_device_state_get_json()`, `render_device_state_json()` |
 | POST | `/api/ha-devices` | `render_ha_devices_json()` |
 | GET, POST | `/api/ha-state` | `render_ha_state_get_json()`, `render_ha_state_post_json()` |
+| GET | `/api/home-control/devices` | `render_home_control_devices_json()` |
+| POST | `/api/home-control/remove` | `render_home_control_remove_json()` |
 | POST | `/api/androidtv/devices` | `render_androidtv_devices_json()` |
 | GET | `/api/androidtv/status`, `/api/androidtv/discover`, `/api/androidtv/pair-status` | `render_androidtv_proxy()` |
 | POST | `/api/androidtv/pair-start`, `/api/androidtv/pair-finish`, `/api/androidtv/pair-cancel`, `/api/androidtv/forget`, `/api/androidtv/rename`, `/api/androidtv/try` | `render_androidtv_proxy()` |

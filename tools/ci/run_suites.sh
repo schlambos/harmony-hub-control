@@ -90,8 +90,10 @@ lua-barrier|luajit $LUA/codexactivity-barrier-test.lua
 lua-fresh-hub|luajit $LUA/codexactivity-fresh-hub-test.lua
 lua-device-screens|luajit $LUA/codexactivity-device-screens-test.lua
 lua-ha-devices|luajit $LUA/codexactivity-ha-devices-test.lua
+lua-automation-devices|luajit $LUA/codexactivity-automation-devices-test.lua
 lua-androidtv-devices|luajit $LUA/codexactivity-androidtv-devices-test.lua
 lua-step-logging|luajit $LUA/codexactivity-step-logging-test.lua
+lua-held-steps|luajit $LUA/stock-engine-held-step-test.lua
 lua-outcome|luajit $LUA/codexactivity-outcome-test.lua
 lua-outcome-e2e|luajit $LUA/codexoutcome-e2e-test.lua
 lua-device-state|luajit $LUA/codexactivity-device-state-test.lua
@@ -110,6 +112,9 @@ lua-ultimate-sync|luajit $LUA/netservicestarter-ultimate-test.lua
 lua-elite-favorites|luajit $LUA/netservicestarter-elite-favorites-test.lua
 lua-restrictions|luajit $LUA/netservicestarter-restrictions-test.lua
 lua-lan-advertise|luajit $LUA/netservicestarter-lan-advertise-test.lua
+lua-broadcast-wrap|luajit $LUA/netservicestarter-broadcast-wrap-test.lua
+lua-repeating-log-guard|luajit $LUA/lua-repeating-log-guard-test.lua
+lua-worker-loop|luajit $LUA/codexactivity-worker-loop-test.lua
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua
 "
