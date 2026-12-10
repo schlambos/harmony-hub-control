@@ -372,7 +372,9 @@ the two no longer match. Make the proxy pass the original `Host` through
 unchanged — with nginx, `proxy_set_header Host $host;` (use `$http_host`
 when your proxy address carries a non-standard port). Opening the web app
 directly at the hub's own address (`http://<hub>:8080`) always works. The
-[gateway README](../web-gateway/README.md) covers the same point for
+shipped Docker/Unraid container already passes `Host` through (older
+container builds rewrote it, so update the container if saves fail there).
+The [gateway README](../web-gateway/README.md) covers the same point for
 proxying to the hub.
 
 <table>
