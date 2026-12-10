@@ -190,7 +190,7 @@ sh tools/repin.sh codex_ble
 ```
 
 Result must be `ELF 32-bit MSB executable, MIPS, MIPS32 rel2`, statically
-linked, stripped, matching `build/pins/codex_ble` (273,336 bytes at the
+linked, stripped, matching `build/pins/codex_ble` (275,768 bytes at the
 time of writing; the W7 size target is ~280-400 KB). The daemon binds
 only `hci1` via `HCI_CHANNEL_USER` and serves `127.0.0.1:8098`.
 
