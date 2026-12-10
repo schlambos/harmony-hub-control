@@ -422,10 +422,14 @@ EOF
 
 test_store() {
     local base="$T/store-base.bin" one="$T/store-one.bin" two="$T/store-two.bin"
-    local id next fixture="$T/store-bundle" mode flash log modules
+    local id next fixture="$T/store-bundle" mode flash log modules rescue_modules
     local secs="${BOOT_SECONDS:-85}"
     id=$(cat "$OUT_DIR/qemu-module-id")
     modules=$(tar -xOf "$OUT_DIR/qemu-modules.tar" "$id/load.list" | wc -l)
+    # build.sh snapshots rescue.list (the embedded recovery set in the image)
+    # before appending the Malta pimento test modules to load.list, so the
+    # embedded set is the module set minus those two test-rig modules.
+    rescue_modules=$(tar -xOf "$OUT_DIR/qemu-modules.tar" "$id/load.list" | grep -vc '^harmony_pimento')
     flash_image "$base"
     cache_fixture store-stage-first "$base" "$one" credentials "$OUT_DIR/qemu-modules.tar"
 
@@ -473,7 +477,7 @@ test_store() {
             -device loader,file="$flash",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_BOTH_RW"
         grep -aF "refused module store: missing, damaged or mismatched set $id" "$log"
         grep -aF 'using embedded Wi-Fi recovery' "$log"
-        grep -aE "embedded recovery: ($modules) of \1 modules loaded from /rescue" "$log"
+        grep -aE "embedded recovery: ($rescue_modules) of \1 modules loaded from /rescue" "$log"
         ! grep -aq 'module .* failed' "$log" || return 1
         ! grep -aq 'verified on mtd5\|handing over to stock' "$log" || return 1
         for result in no_data_layer rescue_modules recovery_wifi recovery_dhcp recovery_ssh; do
