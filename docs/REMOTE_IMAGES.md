@@ -46,6 +46,14 @@ choosing one sends the number to that device.
    transparent. **Remove logo** leaves the favorite without one.
 4. **Save to hub**. Each screen remote shows the list after its next sync.
 
+The Android app has the same editor: **Activities → ⋮ → Favorite channels**
+(the running activity's card has it in its own ⋮ menu).
+
+- **A remote shows favorites in one activity only:** the one set as the
+  hub's default for watching TV (`IsTuningDefault`), as @HGBaum found on a
+  Harmony Elite (#310). The editor says so, and says when the activity you
+  opened isn't that one.
+
 - **The list belongs to the device, not the activity.** Every activity that
   changes channels on the same device shows the same favorites; the page
   names them.
@@ -56,6 +64,36 @@ choosing one sends the number to that device.
   can't have favorites.
 - The channel number may have digits, `.` and `-` (up to 8 characters); a
   device can have 64 favorites.
+
+## Action tiles
+
+An action tile is a favorite that runs a device command instead of tuning:
+a tile in the TV favorites grid, with its own picture, that switches on a
+light or starts a Home Assistant script. The idea, the hub hook and the
+first test on a Harmony Elite are @HGBaum's (#310).
+
+1. In **Favorite channels**, choose **Add action tile**.
+2. Give it a name and a picture (**Upload picture…**), then pick a device
+   and one of its commands.
+3. **Done**, then **Save to hub**.
+
+- **Its number is chosen for you.** The remote only ever sends a favorite's
+  number, so a tile gets one no channel uses: the lowest from 900 up that
+  no favorite in the list has. A tile and another favorite can't share a
+  number.
+- **What happens on the remote:** it sends the tile's number as a channel
+  change, as for any favorite. The hub sees that this favorite is a tile,
+  sends the command as one press and release, and leaves the tuner alone.
+- **If the command can't be run** (its device or command is gone, or the
+  hub hits an error), the hub tunes to the number instead, as it would
+  without Melodious. With a number from 900 up, that usually does nothing.
+- **Any device and command works**, not only Home Assistant ones.
+- A hub with older software has no **Add action tile**; update the hub.
+- Tiles are in a backup with the rest of the favorites.
+
+Not yet tried on a real remote by the project: the hook is the one @HGBaum
+tested on his Elite, and here the action is stored in the favorite itself,
+which the remote also reads.
 
 ## Sync user images from Logitech
 
@@ -170,6 +208,19 @@ step 2.
   - A device with no `CD_` resource gets one on the first save, under the
     lineup id the hub's other favorites use, with the device's own profile
     address. One revision follows, with `contentVersion`.
+- **Action tiles.** A tile's `action` (`{deviceId, command}`) is stored in
+  the favorite's own `dialPositions` entry, not in a file of its own: it is
+  saved, rolled back, moved and deleted with the favorite, and it is in a
+  backup with the `CD_` resource. `codexactivity.lua` wraps the engine's
+  `processChangeChannel` (`remoteImages.favoriteActions`):
+  - the favorite is looked up by its number in the list of the device the
+    remote is showing: the one the request names, else the running
+    activity's channel changing device;
+  - a favorite with an action runs it through the engine's own
+    `processHoldAction` (`pressrelease`) and the request is answered `200`;
+  - anything else, and any error, goes to the engine's own handler, which
+    tunes. Only `log.notice` is used, because a warning or an error writes a
+    crash log on the hub.
 - **The hub never fetches an image from the internet.** Syncing images
   that only existed in Logitech's cloud is done by the desktop app, which
   downloads them and sends them to the hub.

@@ -1,9 +1,13 @@
 // Favorite channels: the page's pure logic (views/favorites-model.js).
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
+  ACTION_NUMBER_START,
   LOGO_SIZE,
+  actionTilesSupported,
   channelDeviceId,
+  cleanAction,
   favoriteErrors,
   favoritesFromReply,
   favoritesSaveBody,
@@ -12,7 +16,9 @@ import {
   fitsOneRequest,
   logoUrl,
   moveFavorite,
+  newActionTile,
   newFavorite,
+  nextActionNumber,
   sharingActivities,
 } from "../public/js/views/favorites-model.js";
 
@@ -47,8 +53,8 @@ describe("favorites model", () => {
   it("reads the hub's list, and an answer without positions as empty", () => {
     const list = favoritesFromReply(reply);
     assert.deepEqual(list.map(({ key, ...rest }) => rest), [
-      { number: "2", name: "Kids", station: "s1", image: "aa-01.png", logo: "ci_aa-01", upload: "" },
-      { number: "3", name: "News", station: "s2", image: "", logo: "", upload: "" },
+      { number: "2", name: "Kids", station: "s1", image: "aa-01.png", logo: "ci_aa-01", upload: "", action: null },
+      { number: "3", name: "News", station: "s2", image: "", logo: "", upload: "", action: null },
     ]);
     assert.notEqual(list[0].key, list[1].key);
     assert.deepEqual(favoritesFromReply({ ok: true, count: 0 }), []);
@@ -107,10 +113,10 @@ describe("favorites model", () => {
       etag: "\"e1\"",
       logos: ["data:image/png;base64,BBBB", "data:image/png;base64,CCCC"],
       positions: [
-        { number: "3", name: "News One", station: "s2", logo: 0 },
-        { number: "2", name: "Kids", station: "s1", image: "aa-01.png" },
-        { number: "12-1", name: "Sport" },
-        { number: "2", name: "Kids", logo: 1 },
+        { number: "3", name: "News One", station: "s2", action: null, logo: 0 },
+        { number: "2", name: "Kids", station: "s1", action: null, image: "aa-01.png" },
+        { number: "12-1", name: "Sport", action: null },
+        { number: "2", name: "Kids", action: null, logo: 1 },
       ],
     });
     const empty = favoritesSaveBody({ deviceId: "20", etag: "", list: [] });
@@ -119,6 +125,99 @@ describe("favorites model", () => {
     assert.equal(fitsOneRequest({ ...body, logos: ["x".repeat(1000 * 1000)] }), false);
   });
 
+});
+
+describe("action tiles (#310)", () => {
+  const tiled = { ok: true, actionTiles: true, etag: "\"e2\"", positions: [
+    { number: "2", name: "Kids", station: "s1" },
+    { number: "900", name: "Garage", station: "a1", action: { deviceId: 30, command: "Input 2" } },
+    { number: "901", name: "Broken", station: "a2", action: { deviceId: "30" } },
+  ] };
+
+  it("offers tiles only on a hub that says it runs them", () => {
+    assert.equal(actionTilesSupported(tiled), true);
+    assert.equal(actionTilesSupported(reply), false, "an older hub's answer has no such word");
+    assert.equal(actionTilesSupported(null), false);
+  });
+
+  it("reads a tile's action, and a broken one as a plain channel", () => {
+    const list = favoritesFromReply(tiled);
+    assert.deepEqual(list.map((f) => f.action), [null, { deviceId: "30", command: "Input 2" }, null]);
+    assert.equal(cleanAction({ deviceId: "x", command: "a" }), null);
+    assert.equal(cleanAction({ deviceId: "30", command: "" }), null);
+    assert.equal(cleanAction("Input 2"), null);
+  });
+
+  it("gives a new tile the lowest number from 900 that no favorite uses", () => {
+    assert.equal(ACTION_NUMBER_START, 900);
+    assert.equal(nextActionNumber([]), "900");
+    assert.equal(nextActionNumber(favoritesFromReply(tiled)), "902");
+    assert.equal(nextActionNumber([{ number: " 900 " }, { number: "902" }]), "901");
+    const tile = newActionTile(favoritesFromReply(tiled));
+    assert.equal(tile.number, "902");
+    assert.deepEqual(tile.action, { deviceId: "", command: "" });
+    assert.equal(tile.station, "");
+  });
+
+  it("needs a device and a command, and a number of its own", () => {
+    const ok = { number: "900", name: "Garage", action: { deviceId: "30", command: "Input 2" } };
+    assert.deepEqual(favoriteErrors(ok), {});
+    assert.ok(favoriteErrors({ ...ok, action: { deviceId: "", command: "" } }).action);
+    assert.ok(favoriteErrors({ ...ok, action: { deviceId: "30", command: "" } }).action);
+    assert.ok(favoriteErrors({ ...ok, action: { deviceId: "30", command: "x".repeat(65) } }).action);
+    assert.ok(favoriteErrors({ ...ok, name: "" }).name);
+    assert.match(favoriteErrors(ok, [{ number: "900", name: "TV 900", action: null }]).number, /number of its own|its own/);
+    assert.match(favoriteErrors({ number: "900", name: "TV 900" }, [ok]).number, /action tile uses this number/);
+    assert.deepEqual(favoriteErrors({ number: "3", name: "News" }, [{ number: "3", name: "News too", action: null }]), {},
+      "two plain channels may share a number, as before");
+    assert.deepEqual(favoriteErrors(ok, [{ number: "2", name: "Kids", action: null }]), {});
+  });
+
+  it("sends a tile's action, and null for a channel, so a removed action goes", () => {
+    const [kids, garage] = favoritesFromReply(tiled);
+    const body = favoritesSaveBody({ deviceId: "20", etag: tiled.etag, list: [
+      garage,
+      { ...kids, action: null },
+      { ...newActionTile([kids, garage]), name: " Lamp ", action: { deviceId: 31, command: "PowerOn" } },
+    ] });
+    assert.deepEqual(body.positions, [
+      { number: "900", name: "Garage", station: "a1", action: { deviceId: "30", command: "Input 2" } },
+      { number: "2", name: "Kids", station: "s1", action: null },
+      { number: "901", name: "Lamp", action: { deviceId: "31", command: "PowerOn" } },
+    ]);
+  });
+
+  it("knows a changed, added or removed action is something to save", () => {
+    const list = favoritesFromReply(tiled);
+    const saved = favoritesSignature(list);
+    assert.equal(favoritesSignature(favoritesFromReply(tiled)), saved);
+    assert.notEqual(favoritesSignature([list[0], { ...list[1], action: { deviceId: "30", command: "PowerOn" } }, list[2]]), saved);
+    assert.notEqual(favoritesSignature([list[0], { ...list[1], action: null }, list[2]]), saved);
+    assert.notEqual(favoritesSignature([{ ...list[0], action: { deviceId: "30", command: "Input 2" } }, list[1], list[2]]), saved);
+  });
+});
+
+describe("the favorites page", () => {
+  const view = readFileSync(new URL("../public/js/views/favorites.js", import.meta.url), "utf8");
+
+  it("has Add action tile, with a picture, a device and a command", () => {
+    assert.ok(view.includes('data-act="add-tile"'));
+    assert.ok(view.includes(">Add action tile</button>") || view.includes("Add action tile</button>"));
+    for (const hook of ['data-tile="upload"', "data-tile-device", "data-tile-command", "data-tile-name"]) {
+      assert.ok(view.includes(hook), hook);
+    }
+    assert.match(view, /actionTilesSupported\(reply\)/, "only on a hub that runs them");
+    assert.ok(view.includes("Update the hub to add action tiles"));
+  });
+
+  it("says that a remote shows favorites only in the tuning default activity", () => {
+    assert.ok(view.includes("A remote shows favorites in one activity only: the one set as the hub's default for watching TV."));
+    assert.ok(view.includes("isn't that activity, so the remote won't list these in it."));
+  });
+
+});
+
+describe("favorite logos", () => {
   it("fits a picture into the logo square without cropping", () => {
     assert.equal(LOGO_SIZE, 108);
     assert.deepEqual(fitRect(200, 80), { x: 0, y: 33, width: 108, height: 43 });

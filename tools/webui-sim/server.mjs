@@ -1144,7 +1144,8 @@ function simNeededImages() {
 const simFavoriteUuid = () => `00000000-0000-4000-8000-${String(0xf00000 + simFavoriteNext++).padStart(12, "0")}`;
 
 function simFavoritesReply(deviceId) {
-  const reply = { ok: true, localOnly: true, deviceId, max: 64, count: 0 };
+  // As the hub: it runs action tiles (#310), so an app may offer them.
+  const reply = { ok: true, localOnly: true, deviceId, max: 64, count: 0, actionTiles: true };
   const favorites = simFavorites.get(deviceId);
   if (!favorites) {
     const device = findDeviceEntry(deviceId)?.Device;
@@ -1169,6 +1170,7 @@ function simFavoritesReply(deviceId) {
       return {
         number: pos.number, name: pos.name, station: pos.station,
         ...(uuid ? { image: pos.image, logo: `ci_${uuid}`, stored: simImages.has(`ci_${uuid}`) } : {}),
+        ...(pos.action ? { action: { ...pos.action } } : {}),
       };
     });
   }
@@ -1214,6 +1216,8 @@ function handleFavoritesSet(res, params) {
   const usedStations = new Set();
   const next = [];
   const newImages = [];
+  const numberCount = new Map();
+  const tiles = [];
   for (const [i, item] of params.positions.entries()) {
     const label = `favorite ${i + 1}`;
     if (!item || typeof item !== "object") return refuse(422, `${label} isn't an entry`);
@@ -1236,6 +1240,32 @@ function handleFavoritesSet(res, params) {
     entry.number = number;
     entry.name = name;
     delete entry.image;
+    // An action tile: null removes the action, left out keeps what the entry had.
+    if (item.action === null) {
+      delete entry.action;
+    } else if (item.action !== undefined) {
+      const action = item.action;
+      if (!action || typeof action !== "object" || Array.isArray(action)) {
+        return refuse(422, `${label}: the action must name a device and a command`);
+      }
+      const actionDevice = typeof action.deviceId === "number" ? String(action.deviceId) : action.deviceId;
+      if (typeof actionDevice !== "string" || !/^[0-9]{1,12}$/.test(actionDevice)) {
+        return refuse(422, `${label}: the action's deviceId must be a device's number`);
+      }
+      // eslint-disable-next-line no-control-regex
+      if (typeof action.command !== "string" || !action.command || Buffer.byteLength(action.command) > 64 || /[\x00-\x1f\x7f]/.test(action.command)) {
+        return refuse(422, `${label}: the action's command must be 1 to 64 bytes of plain text`);
+      }
+      const target = findDeviceEntry(actionDevice);
+      if (!target) return refuse(422, `${label}: the action's device isn't on this hub`);
+      const commands = [...(target.Commands ?? []), ...(target.Device?.Commands ?? [])];
+      if (!commands.some((c) => String(c?.Name ?? "").toLowerCase() === action.command.toLowerCase())) {
+        return refuse(422, `${label}: the action's device has no command named ${action.command}`);
+      }
+      entry.action = { deviceId: actionDevice, command: action.command };
+    }
+    if (entry.action) tiles.push({ number, label });
+    numberCount.set(number, (numberCount.get(number) ?? 0) + 1);
     if (item.logo != null) {
       const bytes = typeof item.logo === "number" ? logos[item.logo] : undefined;
       if (!bytes) return refuse(422, `${label}: the logo wasn't received`);
@@ -1247,6 +1277,11 @@ function handleFavoritesSet(res, params) {
       entry.image = item.image;
     }
     next.push(entry);
+  }
+  for (const tile of tiles) {
+    if (numberCount.get(tile.number) > 1) {
+      return refuse(422, `${tile.label}: an action tile needs a number no other favorite uses`);
+    }
   }
   for (const { entry, bytes } of newImages) {
     const uuid = simFavoriteUuid();

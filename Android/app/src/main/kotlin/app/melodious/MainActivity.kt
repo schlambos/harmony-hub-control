@@ -239,6 +239,12 @@ private fun MelodiousApp(
         return
     }
 
+    if (state.favorites != null) {
+        app.melodious.ui.activities.FavoritesEditor(state, viewModel)
+        SnackOverlay(snackbar)
+        return
+    }
+
     if (state.wizardOpen) {
         ActivityEditor(state, viewModel)
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {

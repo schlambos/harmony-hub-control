@@ -99,6 +99,11 @@ press-and-hold. On top of the web app's features it adds:
 - **SSH recovery** (Settings → Advanced): with your SSH key, check the
   hub, clear the web sign-in or restart Melodious's services. The key
   isn't saved.
+- **Favorite channels and action tiles** (Activities → ⋮ → Favorite
+  channels): the channels a remote with a screen lists for an activity,
+  each with a number, a name and a picture, and action tiles, which run a
+  device command instead of tuning. See
+  [docs/REMOTE_IMAGES.md](../docs/REMOTE_IMAGES.md#edit-favorite-channels).
 - **Back up and restore** (Settings → Back up and restore): save the
   hub's full backup to a file, or pick one and restore it. Before
   anything is sent, the screen says whether the backup is from this hub

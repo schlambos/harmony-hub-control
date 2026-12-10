@@ -44,3 +44,11 @@ Collected here for the next release notes.
   Harmony Elite draws, on the web, desktop and Android, with a description of each. The pictures and
   descriptions are by @HGBaum, who redrew them and gave them to the project (CC0). They add 24 KB to
   the hub's web server, and the picker no longer asks the hub for a file per icon (#310).
+- Action tiles in the TV favorites grid: a favorite that runs a device command, such as a Home
+  Assistant action, instead of tuning. "Add action tile" in the favorites editor takes a picture, a
+  device and a command, and gives the tile a number no channel uses (900 and up). The idea and the hub
+  hook are @HGBaum's (#310). Not yet tried on a real remote by the project.
+- Android: a favorite channels editor (Activities → ⋮ → Favorite channels), with action tiles. The
+  running activity's card has a ⋮ menu for it and for Buttons & sequences.
+- The favorites editor says that a remote shows favorites in one activity only, the hub's default for
+  watching TV (#310).

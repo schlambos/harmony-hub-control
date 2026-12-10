@@ -60,6 +60,8 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import app.melodious.protocol.model.OwnerBundleRestore
+import app.melodious.protocol.model.Favorite
+import app.melodious.protocol.model.Favorites
 import app.melodious.protocol.model.SavedBtDevice
 import app.melodious.protocol.model.SystemStatusSnapshot
 import app.melodious.protocol.model.WizardButtonMapping
@@ -233,6 +235,8 @@ data class MelodiousUiState(
 
     /** Settings › Back up and restore. */
     val restore: RestoreUiState = RestoreUiState(),
+    /** The favorite channels editor; null while it is closed. */
+    val favorites: FavoritesUiState? = null,
 
     // Update notices (nothing is downloaded or installed)
     val appVersion: String = "",
@@ -344,7 +348,7 @@ data class MelodiousUiState(
  * activity wizard holds work that a switch would discard.
  */
 internal fun shouldConfirmHubSwitch(state: MelodiousUiState): Boolean =
-    state.touchDraftDirty || state.wizardOpen
+    state.touchDraftDirty || state.wizardOpen || state.favorites?.dirty == true
 
 /**
  * Hub state with everything belonging to the previous hub dropped: config,
@@ -369,6 +373,7 @@ internal fun MelodiousUiState.clearedForHubSwitch(): MelodiousUiState = copy(
     deviceSettingsSaving = false,
     deviceScreenSaving = false,
     restore = RestoreUiState(),
+    favorites = null,
     systemStatus = SystemStatusSnapshot(),
     btAdapterStatus = BtAdapterStatus(),
     btTextHelperStatus = BtTextHelperStatus(),
@@ -1713,6 +1718,114 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                 showMessage("Hub didn't save the buttons — ${friendlyError(err)}", isError = true)
             }
         }
+    }
+
+    // ========================================================================
+    // Favorite channels and action tiles
+    // ========================================================================
+
+    /** Opens the editor for the device this activity changes channels on, and asks the hub for its list. */
+    fun openFavorites(activityId: String) {
+        val state = _uiState.value
+        val endpoint = state.activeEndpoint ?: return
+        val activity = state.activity(activityId) ?: return
+        val deviceId = Favorites.channelDeviceId(activity)
+        val opened = FavoritesUiState(activityId = activityId, deviceId = deviceId, loading = deviceId.isNotEmpty())
+        _uiState.update { it.copy(favorites = if (deviceId.isEmpty()) opened.copy(blocked = FavoritesUiState.NO_DEVICE) else opened) }
+        if (deviceId.isEmpty()) return
+        viewModelScope.launch {
+            val result = runCatching { Favorites.fromReply(restClient.getFavorites(endpoint, deviceId)) }
+            _uiState.update { current ->
+                val open = current.favorites?.takeIf { it.activityId == activityId && it.deviceId == deviceId } ?: return@update current
+                current.copy(
+                    favorites = result.fold(
+                        onSuccess = { reply ->
+                            if (!reply.exists && !reply.canCreate) {
+                                open.copy(loading = false, blocked = reply.reason.ifBlank { "This device can't have favorite channels." })
+                            } else open.loaded(reply)
+                        },
+                        onFailure = { err ->
+                            open.copy(
+                                loading = false,
+                                blocked = if ((err as? HubApiException)?.statusCode == 404) FavoritesUiState.OLD_HUB
+                                else "Couldn't read the favorite channels: ${friendlyError(err)}",
+                            )
+                        },
+                    ),
+                )
+            }
+        }
+    }
+
+    fun updateFavorites(list: List<Favorite>) {
+        _uiState.update { it.copy(favorites = it.favorites?.copy(list = list)) }
+    }
+
+    fun closeFavorites() {
+        _uiState.update { it.copy(favorites = null) }
+    }
+
+    fun saveFavorites() {
+        val state = _uiState.value
+        val endpoint = state.activeEndpoint ?: return
+        val open = state.favorites ?: return
+        if (open.saving || !open.dirty) return
+        val body = Favorites.saveBody(open.deviceId, open.reply?.etag.orEmpty(), open.list)
+        if (body.toString().toByteArray(Charsets.UTF_8).size > 1000 * 1000) {
+            showMessage("That's too many new pictures for one save. Save with fewer, then add the rest.", isError = true)
+            return
+        }
+        _uiState.update { it.copy(favorites = open.copy(saving = true)) }
+        viewModelScope.launch {
+            runCatching { Favorites.fromReply(restClient.saveFavorites(endpoint, body)) }
+                .onSuccess { reply ->
+                    _uiState.update { current ->
+                        val now = current.favorites?.takeIf { it.deviceId == open.deviceId } ?: return@update current
+                        current.copy(favorites = now.loaded(reply))
+                    }
+                    showMessage("Saved. The remote gets the favorites when it next syncs.")
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(favorites = it.favorites?.copy(saving = false)) }
+                    showMessage("Couldn't save the favorites: ${friendlyError(err)}", isError = true)
+                }
+        }
+    }
+
+    /** A stored favorite logo ("ci_<uuid>") from the hub, or null. Cached like activity icons. */
+    suspend fun favoriteLogo(name: String): androidx.compose.ui.graphics.ImageBitmap? {
+        if (name.isEmpty()) return null
+        val endpoint = _uiState.value.activeEndpoint ?: return null
+        val key = "${endpoint.host}:${endpoint.webUiPort}/$name"
+        synchronized(activityImages) { activityImages[key]?.let { return it } }
+        val bitmap = runCatching { restClient.getRemoteImage(endpoint, name) }.getOrNull()?.let { bytes ->
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }?.asImageBitmap()
+        }
+        if (bitmap != null) synchronized(activityImages) { activityImages[key] = bitmap }
+        return bitmap
+    }
+
+    /**
+     * A picked picture as a logo: scaled to fit a [Favorites.LOGO_SIZE] square, centred, the rest
+     * clear, as a PNG data URL (what the hub takes). Null when it isn't a picture.
+     */
+    suspend fun logoFromPicture(uri: android.net.Uri): String? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        runCatching {
+            val resolver = getApplication<Application>().contentResolver
+            val source = resolver.openInputStream(uri)?.use(android.graphics.BitmapFactory::decodeStream) ?: return@runCatching null
+            val size = Favorites.LOGO_SIZE
+            val (x, y, w, h) = Favorites.fitRect(source.width, source.height).toList()
+            val square = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+            android.graphics.Canvas(square).drawBitmap(
+                source, null, android.graphics.Rect(x, y, x + w, y + h),
+                android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG),
+            )
+            val out = java.io.ByteArrayOutputStream()
+            square.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+            "data:image/png;base64," + android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+        }.getOrNull()
     }
 
     fun pressSoftButton(activityId: String, button: SoftButton) {
