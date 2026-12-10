@@ -216,12 +216,13 @@ int offline_writer_lock(void) {
 
 static int offline_writer_held_lock_fd = -1;
 
-int offline_writer_request(
+int offline_writer_request_sized(
     const char *request,
     size_t request_len,
     const char *request_id,
     char *reply,
     size_t reply_len,
+    size_t max_response,
     char *msg,
     size_t msg_len
 ) {
@@ -244,7 +245,7 @@ int offline_writer_request(
     }
     chmod(ACTIVITY_REQUEST_FILE, 0600);
     for (attempt = 0; attempt < 1200; attempt++) {
-        response = read_file_alloc(ACTIVITY_RESPONSE_FILE, 32768, &response_len);
+        response = read_file_alloc(ACTIVITY_RESPONSE_FILE, max_response, &response_len);
         if (response) {
             response_id[0] = 0;
             json_string(response, "id", response_id, sizeof(response_id));
@@ -274,6 +275,22 @@ out:
     free(response);
     if (lock_fd >= 0) close(lock_fd);
     return rc;
+}
+
+/* The size every writer reply has fitted in so far. */
+#define OFFLINE_WRITER_REPLY_MAX 32768
+
+int offline_writer_request(
+    const char *request,
+    size_t request_len,
+    const char *request_id,
+    char *reply,
+    size_t reply_len,
+    char *msg,
+    size_t msg_len
+) {
+    return offline_writer_request_sized(request, request_len, request_id,
+        reply, reply_len, OFFLINE_WRITER_REPLY_MAX, msg, msg_len);
 }
 
 int offline_writer_request_locked(
