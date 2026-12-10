@@ -198,8 +198,16 @@ void render_webos_devices_json(int fd, const struct request *req) {
    asks for can never disagree: codexactivity's ListAutomationDevices and
    CommitRemoveAutomationDevice read the same files and share one scan.
    The writer's own reply is the response body. Its reply file is read with a
-   32 KB cap, so a truncated answer is refused rather than sent as JSON. */
-#define MAX_AUTOMATION_REPLY 32768
+   cap, so a truncated answer is refused rather than sent as JSON.
+
+   The cap is 256 KB, not the 32 KB every other writer reply uses: a hub with
+   many lights and scenes answers with one entry per device, and Hub 1's 57
+   devices already fill 22 KB of it. At 32 KB a hub with about 85 home-control
+   devices got no answer at all (the reader skips a file over the cap), so the
+   Devices page waited two minutes and then showed no group at all (#352). */
+#define MAX_AUTOMATION_REPLY 262144
+/* A removal's answer is small: it names what it cleared, not every device. */
+#define MAX_AUTOMATION_REMOVE_REPLY 32768
 
 /* An AutomationConfig device id as a client may send it: 1 to 128 printable
    bytes with no quote and no backslash, so it can go into the writer request
@@ -244,7 +252,7 @@ void render_home_control_devices_json(int fd) {
     char *reply = NULL;
     int written, rc;
     FILE *f;
-    reply = (char *)malloc(MAX_AUTOMATION_REPLY);
+    reply = (char *)malloc(MAX_AUTOMATION_REPLY + 1);
     if (!reply) {
         send_automation_unavailable(fd, "not enough memory for the home-control device list");
         return;
@@ -261,8 +269,9 @@ void render_home_control_devices_json(int fd) {
     reply[0] = 0;
     msg[0] = 0;
     /* A read: no backup, and the writer takes the shared lock anyway. */
-    rc = offline_writer_request(request, (size_t)written, request_id,
-        reply, MAX_AUTOMATION_REPLY, msg, sizeof(msg));
+    rc = offline_writer_request_sized(request, (size_t)written, request_id,
+        reply, MAX_AUTOMATION_REPLY + 1, MAX_AUTOMATION_REPLY,
+        msg, sizeof(msg));
     if (rc == 0 && automation_reply_truncated(reply, MAX_AUTOMATION_REPLY)) {
         free(reply);
         send_automation_unavailable(fd,
@@ -315,7 +324,8 @@ void render_home_control_remove_json(int fd, const struct request *req) {
         send_automation_unavailable(fd, "the home-control removal request was too large");
         return;
     }
-    reply = (char *)malloc(MAX_AUTOMATION_REPLY);
+    /* A removal answers with what it cleared, not with the whole list. */
+    reply = (char *)malloc(MAX_AUTOMATION_REMOVE_REPLY);
     if (!reply) {
         send_automation_unavailable(fd, "not enough memory for the home-control removal");
         return;
@@ -323,8 +333,8 @@ void render_home_control_remove_json(int fd, const struct request *req) {
     reply[0] = 0;
     msg[0] = 0;
     rc = offline_writer_request(request, (size_t)written, request_id,
-        reply, MAX_AUTOMATION_REPLY, msg, sizeof(msg));
-    if (rc == 0 && automation_reply_truncated(reply, MAX_AUTOMATION_REPLY)) {
+        reply, MAX_AUTOMATION_REMOVE_REPLY, msg, sizeof(msg));
+    if (rc == 0 && automation_reply_truncated(reply, MAX_AUTOMATION_REMOVE_REPLY)) {
         free(reply);
         send_automation_unavailable(fd,
             "the hub's answer to the home-control removal is too large to send");
