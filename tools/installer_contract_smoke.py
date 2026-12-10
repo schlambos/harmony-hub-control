@@ -1331,8 +1331,21 @@ class PythonInstallerFirstInstall(unittest.TestCase):
         mqtt = self.hub.fs["/data/codexmqtt/config.json"]
         self.assertEqual(mqtt["mode"], "600")
         self.assertIn(b'"enabled": false', mqtt["data"].replace(b'"enabled":false', b'"enabled": false'))
+        self.assertEqual(self.hub.fs["/data/codex/codex_breadcrumb.sh"]["mode"], "755")
         self.assertEqual(install_file_dests(self.hub, rollback=False)[-1], INST.WEBUI_DEST)
         self.assertEqual(self.hub.leftovers(), [])
+
+    def test_fresh_install_accepts_older_wizard_payload_without_breadcrumb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = Path(tmp) / "payload"
+            shutil.copytree(INST.PAYLOAD, payload)
+            (payload / "scripts" / "codex_breadcrumb.sh").unlink()
+            with mock.patch.object(INST, "PAYLOAD", payload):
+                code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        self.assertIn(INST.WEBUI_DEST, self.hub.fs)
+        self.assertNotIn("/data/codex/codex_breadcrumb.sh", self.hub.fs)
 
     def test_fresh_hub_takes_hub_id_from_root_tool_handoff(self):
         """[PYTHON BEHAVIORAL] on a fresh hub the root tool's handoff file is
