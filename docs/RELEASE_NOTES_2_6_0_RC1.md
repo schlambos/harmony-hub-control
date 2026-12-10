@@ -48,6 +48,12 @@ candidate directly from its GitHub release. To try the hub build, unzip
 `melodious-hub-2.6.0-rc1.zip` and run the included installer on your rooted hub.
 You can also install the matching desktop app or Android APK manually.
 
+**Android users on 2.5.0: uninstall the app before installing this candidate,
+then install it fresh.** This build is signed with a new release key (the
+previous key was lost), and Android will not install it over the old app.
+Uninstalling clears the app's saved hub connections, so you will sign in to
+your hubs again; it does not change anything on the hubs themselves.
+
 - **Hub and remote:** After upgrading from 2.5.0, restart the hub. Start and
   stop an activity, then try taps, holds, sequences and Bluetooth pairing.
   Check that your existing button assignments still work.

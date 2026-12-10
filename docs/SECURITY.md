@@ -149,7 +149,7 @@ every asset, so `shasum -a 256 -c SHA256SUMS.txt` proves a download is intact.
 It doesn't prove who published it: anyone who can publish on the GitHub repo
 can replace both the files and the checksums. The Android APK is the
 exception, because Android only installs an update signed with the same key
-as the installed app (certificate SHA-256 `7a766509…0bd2de`).
+as the installed app (certificate SHA-256 `b2215874…ec52da`).
 
 ## Never Commit
 

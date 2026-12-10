@@ -18,7 +18,7 @@ the full release.
 Releases are not signed. `SHA256SUMS.txt` proves a download is intact, not who
 published it, so the GitHub account is what protects a release. The APK is
 still signed with the Android release key (`melodious-release.jks`, certificate
-SHA-256 `7a766509…0bd2de`). Android refuses an update signed with any other
+SHA-256 `b2215874…ec52da`). Android refuses an update signed with any other
 key, so losing that key means users uninstall and reinstall.
 
 ## Release candidates
