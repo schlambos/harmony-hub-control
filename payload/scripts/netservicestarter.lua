@@ -1620,19 +1620,57 @@ local function provisionModeLabel(mode)
   return "invalid"
 end
 
+local function replyCodeText(reply)
+  local data = type(reply) == "table" and reply.data or nil
+  local code = type(data) == "table" and data.errorCode or nil
+  local codeText = (type(code) == "number" or type(code) == "string") and tostring(code) or ""
+  if not codeText:match("^%d%d%d$") and not codeText:match("^%d%d%d%.%d$") then
+    return "none"
+  end
+  return codeText
+end
+
 local function logProvisionReply(reply)
   local data = type(reply) == "table" and reply.data or nil
   local body = type(data) == "table" and data.body or nil
   local mode = type(body) == "table" and body.mode or nil
-  local code = type(data) == "table" and data.errorCode or nil
-  local codeText = (type(code) == "number" or type(code) == "string") and tostring(code) or ""
-  if not codeText:match("^%d%d%d$") and not codeText:match("^%d%d%d%.%d$") then
-    codeText = "none"
-  end
   -- getProvisionInfo sends mode; the remote checks isSetupComplete in the
   -- statedigest before syncing. Log the current flag without adding it to the reply.
   log.notice("codexactivity: getProvisionInfo ltcp mode=" .. provisionModeLabel(mode) ..
-    " isSetupComplete=" .. setupCompleteLabel() .. " replyCode=" .. codeText)
+    " isSetupComplete=" .. setupCompleteLabel() .. " replyCode=" .. replyCodeText(reply))
+end
+
+-- A screen remote compares the hub's statedigest against its own stored
+-- provisioning (accountId, discoveryServer, and a numeric mode 3) and shows
+-- "An account conflict between your Harmony Remote and hub has been detected"
+-- when they differ (#380). Log the three things it compares, never their
+-- values: an account id and a discovery URI are the hub's own credentials.
+local function logStateDigestReply(reply)
+  local data = type(reply) == "table" and reply.data or nil
+  local digest = type(data) == "table" and data.body or nil
+  if type(digest) == "string" then
+    local ok, decoded = pcall(json.decode, digest)
+    digest = ok and decoded or nil
+  end
+  if type(digest) ~= "table" then
+    log.notice("codexactivity: statedigest ltcp digest=absent replyCode=" .. replyCodeText(reply))
+    return
+  end
+  local accountId = digest.accountId
+  local accountLabel = "missing"
+  if type(accountId) == "number" or (type(accountId) == "string" and accountId ~= "") then
+    accountLabel = "present"
+  end
+  local discovery = tostring(digest.discoveryServer or "")
+  local discoveryLabel = "missing"
+  if discovery ~= "" then
+    discoveryLabel = discovery:match("/Discovery/Discovery%.svc$") and "stock" or "custom"
+  end
+  local complete = digest.isSetupComplete
+  local completeLabel = type(complete) == "boolean" and tostring(complete) or setupCompleteLabel()
+  log.notice("codexactivity: statedigest ltcp mode=" .. provisionModeLabel(digest.mode) ..
+    " accountId=" .. accountLabel .. " discoveryServer=" .. discoveryLabel ..
+    " isSetupComplete=" .. completeLabel .. " replyCode=" .. replyCodeText(reply))
 end
 
 local function setupSessionReason()
@@ -1678,15 +1716,19 @@ end
 local function installProvisionLogging()
   if type(engine.processMessage) == "function" and not engine.__codexProvisionLog then
     local original = engine.processMessage
-    local function observeReply(...)
+    local function observeReply(logger, ...)
       local _, reply = ...
-      pcall(logProvisionReply, reply)
+      pcall(logger, reply)
       return ...
     end
     engine.processMessage = function(message, ...)
-      if type(message) == "table" and message.transport == "ltcp" and
-          type(message.cmd) == "string" and message.cmd:lower() == "setup.account?getprovisioninfo" then
-        return observeReply(original(message, ...))
+      if type(message) == "table" and message.transport == "ltcp" and type(message.cmd) == "string" then
+        local cmd = message.cmd:lower()
+        if cmd == "setup.account?getprovisioninfo" then
+          return observeReply(logProvisionReply, original(message, ...))
+        elseif cmd == "connect.statedigest?get" then
+          return observeReply(logStateDigestReply, original(message, ...))
+        end
       end
       return original(message, ...)
     end
@@ -2196,9 +2238,38 @@ local function startCloudModule(label, moduleName)
   return task
 end
 
+-- The stock boot package check (packagemgr) is the only thing that moves the
+-- software-update status off the 4 it is created with, and harmony.log?put
+-- answers 203 "Firmware download in progress" while it is 2, 4 or 5. With the
+-- cloud blocker on we never start packagemgr, so on a hub that was already
+-- provisioned the status stays 4 for the whole boot and the hub cannot be
+-- rooted over LAN (#377). The stock check needs no cloud to finish: it resets
+-- the status whether or not the internet answers. Do that offline half here,
+-- once, with no network call of our own.
+local softwareUpdateSettled = false
+
+local function settleSoftwareUpdateStatus()
+  if softwareUpdateSettled then
+    return
+  end
+  softwareUpdateSettled = true
+  local ok, swUpdate = pcall(require, "tasks.harmonywebservices.proxy.softwareupdate")
+  if not ok or type(swUpdate) ~= "table" or type(swUpdate.resetStatus) ~= "function" then
+    log.notice("codex software-update settle skipped:", tostring(swUpdate))
+    return
+  end
+  local settled, err = pcall(swUpdate.resetStatus)
+  if not settled then
+    log.notice("codex software-update settle failed:", tostring(err))
+    return
+  end
+  log.notice("codex software-update status settled for the offline boot")
+end
+
 local function maybeStartCloudTasks()
   if cloudBlockerEnabled() then
     log.notice("codex cloud blocker active: cloudapi, pubnub, and packagemgr background tasks not started")
+    settleSoftwareUpdateStatus()
     return
   end
   if not cloudapi then

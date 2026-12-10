@@ -115,6 +115,12 @@ if [ "$ready" -eq 1 ]; then
   hbus "harmony.automation?discover" "{\"gatewayType\":\"codexactivity\"}"
   hbus "harmony.automation?discover" "{\"gatewayType\":\"codexmqtt\"}"
   hbus "harmony.engine?getCurrentActivity" "{}"
+  # #377: the root tool writes /etc/tdeenable with harmony.log?put, which the
+  # stock firmware answers 203 while the software-update status is 2, 4 or 5.
+  # With the cloud blocker on we do not start the stock boot package check, so
+  # the status has to be settled by our own offline settle, or the hub cannot
+  # be rooted over LAN at all.
+  hbus "harmony.log?put" "{\"resource\":[{\"fileName\":\"../etc/tdeenable\",\"data\":\"1\\n\"}]}"
   # Let the plugin worker loops and the delayed stock tasks run a few passes.
   sleep "$SETTLE_SECONDS"
   kill -0 "$ENGINE" 2>/dev/null || fail "the engine process exited after startup"
@@ -147,7 +153,8 @@ for marker in \
     "codex fire-and-forget broadcastEvent installed" \
     "codex cloud HTTP guard installed" \
     "codex offline HBus guards registered" \
-    "codex activity restrictions installed"; do
+    "codex activity restrictions installed" \
+    "codex software-update status settled for the offline boot"; do
   grep -q -F "$marker" /out/engine.log || fail "missing from the engine log: $marker"
 done
 

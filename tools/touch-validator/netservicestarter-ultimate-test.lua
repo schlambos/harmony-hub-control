@@ -683,8 +683,15 @@ checkProvision("ltcp", "test@example.invalid", "501", false,
   "notice: codexactivity: getProvisionInfo ltcp mode=invalid isSetupComplete=false replyCode=501")
 checkProvision("websocket", 3, "200", true, "")
 checkProvision("hbus_http", 3, "200", true, "")
+-- #380: a screen remote compares the hub's statedigest with its own stored
+-- provisioning and shows the account-conflict screen when they differ, so the
+-- three things it compares are logged (never their values).
 provisionRequest.cmd = "connect.statedigest?get"
-checkProvision("ltcp", 3, "200", true, "")
+checkProvision("ltcp", 3, "200", true,
+  "notice: codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=custom isSetupComplete=true replyCode=200")
+checkProvision("ltcp", "3", "200", false,
+  'notice: codexactivity: statedigest ltcp mode="3" accountId=present discoveryServer=custom isSetupComplete=false replyCode=200')
+checkProvision("websocket", 3, "200", true, "")
 
 for _, case in ipairs({
   { name = "valid SetupSession", indexed = true, context = { SetupSession = { Type = 0 } }, complete = true },
