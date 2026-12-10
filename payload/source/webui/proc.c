@@ -1,6 +1,7 @@
 #include "config_paths.h"
 #include "proc.h"
 #include "io.h"
+#include "hub_broker.h"
 #include "hub_hbus.h"
 #include "hub_ltcp.h"
 #include "sysread.h"
@@ -218,6 +219,48 @@ static void note_helper_fallback(const char *what) {
     syslog(LOG_NOTICE, "codex_webui: %s in-process call could not be sent; used the helper exec", what);
 }
 
+/* Every request child that could not use the broker counts one fallback in
+   RAM (one byte per fallback, so the file's size is the count) and says so
+   at notice level, once a minute at most.  Nothing here touches flash. */
+static void note_broker_fallback(const char *what) {
+    char text[32];
+    long long now = now_unix_ms();
+    long long last = 0;
+    struct stat st;
+    int fd = open(HUB_BROKER_FALLBACK_COUNT,
+                  O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        if (fstat(fd, &st) == 0 && st.st_size < HUB_BROKER_FALLBACK_MAX) {
+            if (write(fd, "1", 1) < 0) {
+                /* best effort: the count is diagnostics, not control flow */
+            }
+        }
+        close(fd);
+    }
+    fd = open(HUB_BROKER_FALLBACK_STAMP, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        ssize_t n = read(fd, text, sizeof(text) - 1);
+        if (n > 0) {
+            text[n] = 0;
+            last = strtoll(text, NULL, 10);
+        }
+        if (last > 0 && now - last < (long long)HUB_FALLBACK_NOTICE_SECONDS * 1000) {
+            close(fd);
+            return;
+        }
+        if (ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0) {
+            int len = snprintf(text, sizeof(text), "%lld\n", now);
+            if (len > 0 && write(fd, text, (size_t)len) < 0) {
+                /* best effort */
+            }
+        }
+        close(fd);
+    }
+    syslog(LOG_NOTICE,
+        "codex_webui: the broker could not take a %s call; used the in-process client",
+        what);
+}
+
 /* The engine over HBus, in-process.  Returns HUB_HBUS_OK, HUB_HBUS_NOT_SENT
    (nothing was written: the caller may fall back) or HUB_HBUS_UNKNOWN. */
 static int engine_call_inprocess(const char *hub_id, const char *command,
@@ -263,6 +306,18 @@ int hub_engine_call(const char *hub_id, const char *command, const char *params,
         snprintf(reply, reply_len, "Hub ID is missing.");
         return -1;
     }
+    /* The broker owns the one long-lived engine websocket; this child only
+       opens one of its own when the broker provably sent nothing. */
+    rc = hub_broker_call(HUBD_OP_HBUS, 0, hub_id, command, params_arg, NULL,
+                         HUB_HBUS_RESPONSE_TIMEOUT_MS, 0, reply, reply_len);
+    if (rc == HUBD_OK) return 0;
+    if (rc == HUBD_UNKNOWN || rc == HUBD_TIMED_OUT || rc == HUBD_REFUSED) {
+        if (reply_len) snprintf(reply, reply_len, "%s",
+            "outcome unknown: the engine did not answer this request; it may or may not have been applied");
+        return -1;
+    }
+    note_broker_fallback("engine");
+
     rc = engine_call_inprocess(hub_id, command, params_arg, reply, reply_len);
     if (rc == HUB_HBUS_OK) return 0;
     if (rc == HUB_HBUS_UNKNOWN) return -1;
@@ -404,12 +459,35 @@ static int hal_result(int rc, char *out, size_t outlen) {
     return -1;
 }
 
+/* The broker's answer as run_hal_json*'s own return value, or 1 when the
+   broker provably sent nothing and the caller may still do it in-process. */
+static int hal_broker_result(int rc, char *out, size_t outlen) {
+    if (rc == HUBD_OK) return 0;
+    if (rc == HUBD_UNKNOWN || rc == HUBD_TIMED_OUT || rc == HUBD_REFUSED) {
+        if (rc == HUBD_TIMED_OUT) {
+            if (outlen) snprintf(out, outlen, "%s",
+                "timed out: hal did not answer within its time limit");
+            return RUN_CMD_TIMED_OUT;
+        }
+        if (rc == HUBD_UNKNOWN && outlen) {
+            snprintf(out, outlen, "%s",
+                "outcome unknown: the hal connection dropped after the command was sent");
+        }
+        return -1;
+    }
+    return 1; /* HUBD_UNAVAILABLE / NOT_SENT / BUSY / BAD_REQUEST */
+}
+
 int run_hal_json(const char *cmd_name, const char *params_json, int timeout, char *out, size_t outlen) {
     char esc_cmd[128], esc_params[2048], cmd[2400];
     int rc;
     if (timeout < 1) timeout = 1;
     if (timeout > 30) timeout = 30;
     if (outlen) out[0] = 0;
+    rc = hal_broker_result(hub_broker_call(HUBD_OP_LTCP, 0, NULL, cmd_name,
+            params_json, NULL, timeout * 1000, 0, out, outlen), out, outlen);
+    if (rc != 1) return rc;
+    note_broker_fallback("hal");
     rc = hal_call_inprocess(cmd_name, params_json, NULL, timeout, 0, out, outlen);
     if (rc != HUB_LTCP_CONNECT_FAILED && rc != HUB_LTCP_TOO_LARGE) {
         return hal_result(rc, out, outlen);
@@ -421,22 +499,32 @@ int run_hal_json(const char *cmd_name, const char *params_json, int timeout, cha
     return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
 }
 
-static int run_hal_json_binary_hex(const char *cmd_name, const char *params_json, const char *payload_hex, int timeout, char *out, size_t outlen) {
-    char esc_cmd[128], esc_params[2048], esc_payload[512], cmd[3000];
+/* A long hal call (rf.pairing's window, ir.cap's capture wait): broker lane 3
+   first, then Phase A's in-process client, then the helper exec.  Unlike
+   run_hal_json this keeps the caller's own timeout, which is the whole point
+   of the call.  A timeout is never a success (#288). */
+int run_hal_long_call(const char *cmd_name, const char *params_json,
+                      int timeout_seconds, int bin_hex, char *out, size_t outlen) {
+    char esc_cmd[128], esc_params[2048], cmd[2400];
     int rc;
-    if (timeout < 1) timeout = 1;
-    if (timeout > 30) timeout = 30;
+    if (timeout_seconds < 1) timeout_seconds = 1;
     if (outlen) out[0] = 0;
-    rc = hal_call_inprocess(cmd_name, params_json, payload_hex, timeout, 1, out, outlen);
+    rc = hal_broker_result(hub_broker_call(HUBD_OP_LTCP,
+            bin_hex ? HUBD_FLAG_BIN_HEX : 0, NULL, cmd_name, params_json, NULL,
+            timeout_seconds * 1000, 0, out, outlen), out, outlen);
+    if (rc != 1) return rc;
+    note_broker_fallback("hal long call");
+    rc = hal_call_inprocess(cmd_name, params_json, NULL, timeout_seconds, bin_hex,
+                            out, outlen);
     if (rc != HUB_LTCP_CONNECT_FAILED && rc != HUB_LTCP_TOO_LARGE) {
         return hal_result(rc, out, outlen);
     }
     note_helper_fallback("hal");
     shell_escape_single(cmd_name, esc_cmd, sizeof(esc_cmd));
     shell_escape_single(params_json, esc_params, sizeof(esc_params));
-    shell_escape_single(payload_hex, esc_payload, sizeof(esc_payload));
-    snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d '%s' 2>&1", esc_cmd, esc_params, timeout, esc_payload);
-    return run_cmd_timed(cmd, out, outlen, timeout * 1000 + BT_HAL_SLACK_MS);
+    snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " '%s' '%s' %d%s 2>&1",
+        esc_cmd, esc_params, timeout_seconds, bin_hex ? " --bin-hex" : "");
+    return run_cmd_timed(cmd, out, outlen, timeout_seconds * 1000 + BT_HAL_SLACK_MS);
 }
 
 int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen) {
@@ -449,8 +537,16 @@ int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, 
     if (gap_ms < 15) gap_ms = 15;
     if (gap_ms > 5000) gap_ms = 5000;
     if (outlen) out[0] = 0;
-    /* One connection for the whole sequence: the reports no longer reconnect
-       per key, and the bthid guard still serialises every bthid.* call. */
+    /* The broker runs the whole sequence on lane 2's connection, so the
+       reports no longer reconnect per key; the bthid guard still serialises
+       every bthid.* call, in the broker as it did here. */
+    rc = hub_broker_call(HUBD_OP_LTCP_SEQ, 0, NULL, cmd_name, params_json,
+                         sequence, timeout * 1000, gap_ms, out, outlen);
+    if (rc == HUBD_OK) return 0;
+    if (rc == HUBD_UNKNOWN || rc == HUBD_TIMED_OUT || rc == HUBD_REFUSED) {
+        return hal_broker_result(rc, out, outlen);
+    }
+    note_broker_fallback("hal sequence");
     rc = hub_ltcp_sequence(cmd_name, params_json, timeout, sequence, gap_ms,
                            last, sizeof(last), &sent, 1,
                            hub_ltcp_now_ms() + (long long)timeout * 1000 + BT_HAL_SLACK_MS);

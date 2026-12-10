@@ -40,14 +40,23 @@
  * bthid.* call from our tools takes one shared lock, and calls that follow a
  * connect/disconnect wait out a cool-down first.
  */
+#ifndef BTHID_LOCK_PATH
 #define BTHID_LOCK_PATH "/var/run/codex-bthid.lock"
+#endif
+#ifndef BTHID_STAMP_PATH
 #define BTHID_STAMP_PATH "/var/run/codex-bthid.last"
+#endif
 #define BTHID_TEARDOWN_COOLDOWN_MS 1500
 
-/* Fixed buffers: one request, one read window, one decoded payload. */
-static unsigned char request_buf[HUB_LTCP_MAX_REQUEST_SIZE];
-static unsigned char read_buf[HUB_LTCP_MAX_RESPONSE_SIZE];
-static unsigned char payload_buf[HUB_LTCP_MAX_RESPONSE_SIZE + 1];
+/* Fixed buffers: one request, one read window, one decoded payload.  These
+ * are the shared set every single-connection caller uses; codex_hubd's two
+ * hal lanes each pass a struct hub_ltcp_bufs of their own instead, so a long
+ * rf.pairing on lane 3 never shares a buffer with a short call on lane 2. */
+static struct hub_ltcp_bufs shared_bufs;
+
+static struct hub_ltcp_bufs *ltcp_bufs(struct hub_ltcp_conn *conn) {
+    return conn && conn->bufs ? conn->bufs : &shared_bufs;
+}
 
 long long hub_ltcp_now_ms(void) {
     struct timespec ts;
@@ -142,6 +151,9 @@ int hub_ltcp_open(struct hub_ltcp_conn *conn, int wait_seconds) {
     conn->fd = -1;
     conn->wrote = 0;
     conn->last_raw_len = 0;
+    /* The shared buffers unless the caller assigns its own set afterwards
+       (codex_hubd's lanes do, once per open). */
+    conn->bufs = NULL;
     if (fd < 0) {
         return -1;
     }
@@ -196,11 +208,11 @@ static int ltcp_send_command(struct hub_ltcp_conn *conn, const unsigned char *pa
     unsigned char primary[6] = {0xff, 0x08, 0x00, 0x01, 0x01, 0x02};
     unsigned char secondary[3];
     size_t secondary_len;
-    unsigned char *stream = request_buf;
+    unsigned char *stream = ltcp_bufs(conn)->stream;
     size_t stream_len = 0;
     size_t pos = 0;
 
-    if (len > HUB_LTCP_MAX_JSON_SIZE || len + sizeof(primary) + sizeof(secondary) > sizeof(request_buf)) {
+    if (len > HUB_LTCP_MAX_JSON_SIZE || len + sizeof(primary) + sizeof(secondary) > HUB_LTCP_MAX_REQUEST_SIZE) {
         fprintf(stderr, "payload too large\n");
         return -1;
     }
@@ -471,9 +483,12 @@ static void ltcp_emit_payload(const unsigned char *payload, size_t payload_len,
 static int ltcp_call_unguarded(struct hub_ltcp_conn *conn, const char *cmd, const char *data,
                           int timeout, const char *payload_hex, char *response,
                           size_t response_len, int bin_hex, long long deadline_ms) {
-    static char json[HUB_LTCP_MAX_JSON_SIZE + 1];
-    static unsigned char binary[HUB_LTCP_MAX_REQUEST_SIZE];
-    static unsigned char request[HUB_LTCP_MAX_REQUEST_SIZE];
+    struct hub_ltcp_bufs *bufs = ltcp_bufs(conn);
+    char *json = bufs->json;
+    unsigned char *binary = bufs->binary;
+    unsigned char *request = bufs->request;
+    unsigned char *read_buf = bufs->read;
+    unsigned char *payload_buf = bufs->payload;
     size_t json_len, binary_len = 0, request_len;
     size_t total = 0, payload_len = 0;
     int have = 0, rc = HUB_LTCP_OK;
@@ -484,14 +499,14 @@ static int ltcp_call_unguarded(struct hub_ltcp_conn *conn, const char *cmd, cons
     }
     if (response && response_len) response[0] = 0;
     conn->last_raw_len = 0;
-    json_len = (size_t)snprintf(json, sizeof(json),
+    json_len = (size_t)snprintf(json, HUB_LTCP_MAX_JSON_SIZE + 1,
         "{\"id\":1,\"cmd\":\"%s\",\"data\":%s,\"timeout\":%d}", cmd, data, timeout);
-    if (json_len == 0 || json_len >= sizeof(json)) {
+    if (json_len == 0 || json_len >= HUB_LTCP_MAX_JSON_SIZE + 1) {
         fprintf(stderr, "payload too large\n");
         return HUB_LTCP_TOO_LARGE;
     }
     if (payload_hex && payload_hex[0] &&
-        ltcp_parse_hex_payload(payload_hex, binary, sizeof(binary), &binary_len) != 0) {
+        ltcp_parse_hex_payload(payload_hex, binary, HUB_LTCP_MAX_REQUEST_SIZE, &binary_len) != 0) {
         fprintf(stderr, "invalid binary payload hex\n");
         return HUB_LTCP_BAD_REPLY;
     }
@@ -548,7 +563,7 @@ static int ltcp_call_unguarded(struct hub_ltcp_conn *conn, const char *cmd, cons
          * adds the full receive timeout to every command (twice for a key press
          * plus release).  Stop as soon as a complete LTCP payload is present.
          */
-        if (ltcp_decode_payload(read_buf, total, payload_buf, sizeof(payload_buf) - 1,
+        if (ltcp_decode_payload(read_buf, total, payload_buf, HUB_LTCP_MAX_RESPONSE_SIZE,
                 &payload_len, &have) == 0 && have) {
             break;
         }
@@ -748,11 +763,10 @@ static int ltcp_sequence_line(struct hub_ltcp_conn *shared, const char *cmd, con
     return rc;
 }
 
-int hub_ltcp_sequence(const char *cmd, const char *data, int timeout,
-                      const char *text, int gap_ms, char *last, size_t last_len,
-                      int *sent, int one_connection, long long deadline_ms) {
-    struct hub_ltcp_conn shared;
-    struct hub_ltcp_conn *conn = NULL;
+int hub_ltcp_sequence_conn(struct hub_ltcp_conn *conn, const char *cmd,
+                           const char *data, int timeout, const char *text,
+                           int gap_ms, char *last, size_t last_len, int *sent,
+                           long long deadline_ms) {
     char line[256];
     const char *p = text;
     int rc = HUB_LTCP_OK;
@@ -763,16 +777,8 @@ int hub_ltcp_sequence(const char *cmd, const char *data, int timeout,
     if (gap_ms > 5000) gap_ms = 5000;
     if (!text) return HUB_LTCP_OK;
 
-    if (one_connection) {
-        if (hub_ltcp_open(&shared, hub_ltcp_wait_seconds(cmd, timeout)) != 0) {
-            perror("connect_hal");
-            return HUB_LTCP_CONNECT_FAILED;
-        }
-        conn = &shared;
-    }
-
     /* Lines are cut the way fgets() cuts them into a 256-byte buffer, so the
-     * helper's file loop and this text loop see the same reports. */
+       helper's file loop and this text loop see the same reports. */
     while (*p) {
         size_t n = 0;
         int parts = 0;
@@ -787,6 +793,31 @@ int hub_ltcp_sequence(const char *cmd, const char *data, int timeout,
         if (parts <= 0) continue;
         usleep((useconds_t)gap_ms * 1000);
     }
-    if (conn) hub_ltcp_close(conn);
+    return rc;
+}
+
+int hub_ltcp_sequence(const char *cmd, const char *data, int timeout,
+                      const char *text, int gap_ms, char *last, size_t last_len,
+                      int *sent, int one_connection, long long deadline_ms) {
+    struct hub_ltcp_conn shared;
+    int rc;
+
+    if (sent) *sent = 0;
+    if (last && last_len) last[0] = 0;
+    if (!text) return HUB_LTCP_OK;
+
+    if (!one_connection) {
+        /* What codex_hal_ltcp has always done: a fresh connection per report,
+           and another for bthid.report's status check. */
+        return hub_ltcp_sequence_conn(NULL, cmd, data, timeout, text, gap_ms,
+                                      last, last_len, sent, deadline_ms);
+    }
+    if (hub_ltcp_open(&shared, hub_ltcp_wait_seconds(cmd, timeout)) != 0) {
+        perror("connect_hal");
+        return HUB_LTCP_CONNECT_FAILED;
+    }
+    rc = hub_ltcp_sequence_conn(&shared, cmd, data, timeout, text, gap_ms,
+                                last, last_len, sent, deadline_ms);
+    hub_ltcp_close(&shared);
     return rc;
 }

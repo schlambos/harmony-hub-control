@@ -5,6 +5,7 @@
 #include "engine.h"
 #include "html_legacy.h"
 #include "http.h"
+#include "hub_broker.h"
 #include "io.h"
 #include "json.h"
 #include "proc.h"
@@ -23,6 +24,7 @@ static const char *UPDATE_FILES[] = {
     "codex_usbeth",
     "codex_hal_ltcp",
     "codex_hbus",
+    "codex_hubd",
     "codex_portal",
     "codex_dhcpd"
 };
@@ -992,6 +994,24 @@ static void mem_total_value(const char *memory, char *out, size_t outlen) {
     out[len] = 0;
 }
 
+/* The broker's health, additively: which lanes are up, how often each had to
+   reconnect, how many requests ended not sent / outcome unknown / timed out,
+   the broker's resident size, and how many request children fell back to
+   Phase A's in-process client.  "running":false is the normal answer on a
+   hub that does not start codex_hubd at all. */
+static void write_broker_status(FILE *f) {
+    char text[2048];
+    struct stat st;
+    long fallbacks = 0;
+    if (stat(HUB_BROKER_FALLBACK_COUNT, &st) == 0) fallbacks = (long)st.st_size;
+    if (hub_broker_status(text, sizeof(text)) == HUBD_OK && text[0] == '{') {
+        fprintf(f, "{\"running\":true,\"fallbacks\":%ld,\"health\":%s}",
+            fallbacks, text);
+    } else {
+        fprintf(f, "{\"running\":false,\"fallbacks\":%ld}", fallbacks);
+    }
+}
+
 void render_system_status_json(int fd) {
     enum {
         SYSTEM_MEMORY_BYTES = 4096,
@@ -1042,6 +1062,8 @@ void render_system_status_json(int fd) {
     fputs(",\"lastBoot\":", f); json_write_string(f, last_boot);
     fputs(",\"authMode\":", f);
     json_write_string(f, auth.enabled ? "sign-in required" : "open on local network");
+    fputs(",\"broker\":", f);
+    write_broker_status(f);
     fputs("}\n", f);
     fclose(f);
 }

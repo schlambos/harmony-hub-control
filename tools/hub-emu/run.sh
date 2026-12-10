@@ -14,7 +14,7 @@ echo "== seed from webui-sim fixture =="
 mkdir -p "$HERE/build"
 if [ "$REBUILD" = "--pinned" ]; then
     python3 "$REPO/tools/ci/verify_pins.py"
-    for bin in codex_webui codex_hbus plugin-service; do
+    for bin in codex_webui codex_hbus codex_hubd plugin-service; do
         cp "$REPO/payload/bin/$bin" "$HERE/build/$bin.mips"
     done
 elif [ ! -f "$HERE/build/codex_webui.mips" ] || [ "$REBUILD" = "--rebuild" ]; then
@@ -25,6 +25,10 @@ elif [ ! -f "$HERE/build/codex_webui.mips" ] || [ "$REBUILD" = "--rebuild" ]; th
     (cd "$REPO" && zig cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s -Wl,-T,build/discard-mips-pdr.ld \
         -I payload/source/webui \
         -o "$HERE/build/codex_hbus.mips" payload/source/codex_hbus.c payload/source/webui/hub_hbus.c)
+    (cd "$REPO" && zig cc -target mips-linux-musleabi -Os -static -s -Wl,-T,build/discard-mips-pdr.ld \
+        -I payload/source/webui \
+        -o "$HERE/build/codex_hubd.mips" payload/source/codex_hubd.c payload/source/webui/hub_hbus.c \
+        payload/source/webui/hub_ltcp.c)
 fi
 if [ "$REBUILD" = "--rebuild" ] || [ ! -f "$HERE/build/plugin-service.mips" ]; then
     (cd "$REPO" && zig cc -target mips-linux-musleabi -Os -static -s -Wl,-T,build/discard-mips-pdr.ld \

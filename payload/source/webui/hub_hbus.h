@@ -60,4 +60,12 @@ int hub_hbus_send_text(struct hub_hbus_conn *conn, const char *payload);
 int hub_hbus_recv_reply(struct hub_hbus_conn *conn, const char *request_id,
                         char *out, size_t out_len, long long deadline_ms);
 
+/* Read and throw away whatever the engine has queued for this connection
+ * until deadline_ms (absolute): broadcasts, notifications, stale replies.
+ * Pings are answered, a close frame or a read error ends the connection.
+ * Returns the number of frames discarded, or -1 when the connection is gone.
+ * A long-lived connection needs this: without it the engine's broadcasts
+ * pile up behind an idle socket and the next request's reply is buried. */
+int hub_hbus_drain(struct hub_hbus_conn *conn, long long deadline_ms);
+
 #endif /* HUB_HBUS_H */

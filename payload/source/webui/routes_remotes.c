@@ -277,13 +277,12 @@ void render_remote_pair_json(int fd, const struct request *req) {
         fclose(f);
         return;
     }
-    /* codex_hal_ltcp waits as long as it is told for rf.pairing only; give it
-       the window plus room for hal's post-pair clean-up. */
-    snprintf(cmd, sizeof(cmd),
-        "/data/codex/bin/codex_hal_ltcp 'rf.pairing' '{\"timeout\":%d}' %d 2>&1",
-        seconds, seconds + 15);
+    /* The broker's lane 3 takes rf.pairing, so a 120 s window never parks a
+       button press; the in-process client and the helper exec stay as the
+       fallback.  Give it the window plus room for hal's post-pair clean-up. */
+    snprintf(cmd, sizeof(cmd), "{\"timeout\":%d}", seconds);
     started = hold_now_ms();
-    run_cmd(cmd, pair, sizeof(pair));
+    run_hal_long_call("rf.pairing", cmd, seconds + 15, 0, pair, sizeof(pair));
     elapsed = hold_now_ms() - started;
     sleep(1);
     if (read_rf_info(after, sizeof(after)) != 0) {

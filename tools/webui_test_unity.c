@@ -5,6 +5,7 @@
 #include "../payload/source/webui/assets.c"
 #include "../payload/source/webui/hub_ltcp.c"
 #include "../payload/source/webui/hub_hbus.c"
+#include "../payload/source/webui/hub_broker.c"
 #include "../payload/source/webui/sysread.c"
 #include "../payload/source/webui/io.c"
 #include "../payload/source/webui/proc.c"

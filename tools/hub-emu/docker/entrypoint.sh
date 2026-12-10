@@ -103,5 +103,15 @@ while [ "$i" -lt 50 ]; do
     sleep 0.2
 done
 
+# The engine/hal connection broker: codex_webui's request children ask it for
+# every engine call, so the emulator sees ONE websocket instead of one per
+# tap and per state poll.  Started by hand here (a hub gates it on RAM).
+cat > /data/codex/bin/codex_hubd <<'EOF'
+#!/bin/sh
+exec qemu-mips /opt/hub/bin/codex_hubd.mips "$@"
+EOF
+chmod 0755 /data/codex/bin/codex_hubd
+qemu-mips /opt/hub/bin/codex_hubd.mips > /var/volatile/codex-hubd.log 2>&1 &
+
 echo "hub-emu: starting real codex_webui (MIPS32 BE under qemu-user) on :8080"
 exec qemu-mips /opt/hub/bin/codex_webui.mips 8080

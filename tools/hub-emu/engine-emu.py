@@ -151,6 +151,10 @@ EVENT_CAP = 500
 _lock = threading.Lock()
 _events = []
 _state = {"currentActivityId": "-1"}
+# Every websocket the emulated engine accepts, and every request it answers on
+# them: the emulator's own proof that a broker keeps ONE connection open
+# instead of opening one per call.
+_hbus = {"connections": 0, "open": 0, "requests": 0}
 
 
 def log(msg):
@@ -357,6 +361,9 @@ def ws_send_frame(conn, opcode, payload):
 
 
 def hbus_client(conn, peer):
+    with _lock:
+        _hbus["connections"] += 1
+        _hbus["open"] += 1
     conn.settimeout(120)
     try:
         request = b""
@@ -395,6 +402,8 @@ def hbus_client(conn, peer):
                 continue
             if not fin:
                 continue
+            with _lock:
+                _hbus["requests"] += 1
             reply = handle_hbus_message(message.decode("utf-8", "replace"))
             if reply is not None:
                 ws_send_frame(conn, 0x1, reply.encode("utf-8"))
@@ -402,6 +411,8 @@ def hbus_client(conn, peer):
     except (ConnectionError, socket.timeout, OSError):
         pass
     finally:
+        with _lock:
+            _hbus["open"] -= 1
         conn.close()
 
 
@@ -2012,6 +2023,9 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "currentActivityId": current_activity(),
                 "eventCount": len(_events),
                 "rebootCount": reboot_count(),
+                "hbusConnections": _hbus["connections"],
+                "hbusOpen": _hbus["open"],
+                "hbusRequests": _hbus["requests"],
             })
         elif path == "/retention/inspect":
             try:

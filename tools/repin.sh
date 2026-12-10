@@ -28,7 +28,7 @@ BEARSSL_VERSION=0.6
 BEARSSL_SHA256=6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
 BUN_VERSION=1.3.14
 
-ZIG_BINS="codex_webui codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free codex_androidtv codex_webos plugin-service"
+ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free codex_androidtv codex_webos plugin-service"
 ALL_BINS="$ZIG_BINS busybox-extra dropbearmulti"
 
 usage() {
@@ -290,6 +290,17 @@ build_one() {
         -o payload/bin/codex_hal_ltcp \
         payload/source/codex_hal_ltcp.c payload/source/webui/hub_ltcp.c
       ;;
+    codex_hubd)
+      resolve_zig
+      echo "repin: building codex_hubd..."
+      # The broker reuses the same two clients as codex_webui and the helpers:
+      # one protocol implementation.
+      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
+        -I payload/source/webui \
+        -o payload/bin/codex_hubd \
+        payload/source/codex_hubd.c payload/source/webui/hub_hbus.c \
+        payload/source/webui/hub_ltcp.c
+      ;;
     codex_hbus)
       resolve_zig
       echo "repin: building codex_hbus..."
@@ -523,10 +534,22 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/webui/hub_ltcp.c|payload/source/webui/hub_ltcp.h)
         add_build codex_webui
         add_build codex_hal_ltcp
+        add_build codex_hubd
         ;;
       payload/source/webui/hub_hbus.c|payload/source/webui/hub_hbus.h)
         add_build codex_webui
         add_build codex_hbus
+        add_build codex_hubd
+        ;;
+      payload/source/webui/hub_ipc.h)
+        add_build codex_webui
+        add_build codex_hubd
+        ;;
+      payload/source/webui/hub_broker.c|payload/source/webui/hub_broker.h)
+        add_build codex_webui
+        ;;
+      payload/source/codex_hubd.c)
+        add_build codex_hubd
         ;;
       payload/source/codex_webui.c|payload/source/webui/*|payload/source/harmony_shell_assets.h|payload/source/activity_ui_assets.h|payload/source/remote_skin_jpg.h)
         add_build codex_webui

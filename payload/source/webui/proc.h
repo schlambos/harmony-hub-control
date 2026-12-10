@@ -39,6 +39,11 @@ int hub_engine_call_helper(
 int spawn_detached(const char *cmd);
 int run_hal_json(const char *cmd_name, const char *params_json, int timeout, char *out, size_t outlen);
 int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen);
+/* A long hal call (rf.pairing, ir.cap): the broker's lane 3 first, then
+   Phase A's in-process client, then the helper exec.  Keeps the caller's own
+   timeout; a timeout is never a success. */
+int run_hal_long_call(const char *cmd_name, const char *params_json,
+                      int timeout_seconds, int bin_hex, char *out, size_t outlen);
 int file_md5(const char *path, char *out, size_t outlen);
 
 #endif /* WEBUI_PROC_H */

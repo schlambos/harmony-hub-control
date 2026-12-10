@@ -3007,12 +3007,13 @@ static int capture_ir_via_hal(char *raw, size_t rawlen) {
     char reply[16384], json[512], hex[9000];
     unsigned char bytes[4100];
     size_t nbytes = 0, i;
-    char cmd[256];
     int split;
     if (!raw || rawlen < 8) return -1;
     raw[0] = 0;
-    snprintf(cmd, sizeof(cmd), CODEX_HAL_LTCP_BIN " 'ir.cap' '{\"timeout\":15000}' 20 --bin-hex 2>&1");
-    run_cmd(cmd, reply, sizeof(reply));
+    /* The broker's lane 3 takes ir.cap, so a capture window never parks a
+       button press; the in-process client and the helper exec stay as the
+       fallback. */
+    run_hal_long_call("ir.cap", "{\"timeout\":15000}", 20, 1, reply, sizeof(reply));
     split = split_bin_hex_reply(reply, json, sizeof(json), hex, sizeof(hex));
     if (split < 0 || !hex[0] || (strlen(hex) & 1) != 0) return -1;
     if (strstr(json, "\"code\"") && json_int(json, "code", -1) != 200) return -1;
