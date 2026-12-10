@@ -129,6 +129,11 @@ export function wifiRows(overview) {
   const w = overview?.wifi;
   if (!w) return [["Wi-Fi", "Not available"]];
   const rows = [["State", wifiStateLabel(w)]];
+  if (w.radio) {
+    rows.push(["Radio", w.radio === "usb"
+      ? `External USB dongle${w.chip ? ` (${w.chip})` : ""}${w.driver ? ` \u00b7 ${w.driver}` : ""}`
+      : "Built-in"]);
+  }
   if (w.ssid) rows.push(["Network (SSID)", w.ssid]);
   if (w.bssid) rows.push(["Access point", w.bssid.toUpperCase()]);
   if (w.state === "COMPLETED") {
@@ -182,4 +187,22 @@ export function summaryRows(overview) {
     ["DNS servers", overview.dns?.length ? overview.dns.join(", ") : "None"],
     ["Internet", overview.cloudBlocker ? "Blocked by the cloud blocker (no default route)" : "Allowed (default route through the router)"],
   ];
+}
+
+/* The Settings switch for the external USB Wi-Fi dongle (GET /api/usb-wifi):
+ * its status line. On a stock hub it is never hidden: disabled, saying it
+ * needs the newer hub kernel. */
+export function usbWifiStatus(w, busy = "") {
+  if (busy) return "Saving\u2026";
+  if (w === undefined) return "Checking\u2026";
+  if (w === null) return "Couldn\u2019t check the USB Wi-Fi setting";
+  if (!w.supported) return "Needs the newer hub kernel";
+  if (!w.enabled) return `Off \u00b7 built-in radio${w.country ? ` \u00b7 country ${w.country}` : ""}`;
+  return w.radio === "usb"
+    ? `On \u00b7 USB dongle${w.chip ? ` (${w.chip})` : ""} is the hub\u2019s radio`
+    : "On \u00b7 built-in radio (dongle not seen; it takes over when it appears)";
+}
+
+export function usbWifiDisabled(w, busy = "") {
+  return Boolean(busy) || w === undefined || w === null || !w.supported;
 }

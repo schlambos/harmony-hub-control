@@ -54,6 +54,13 @@ static const char *wifi_security_label(int security) {
     }
 }
 
+/* A regulatory country code: exactly two uppercase ASCII letters ("DE").
+ * Anything else (lowercase, digits, longer) is not a country and must be
+ * omitted, so existing stock configs stay byte-identical. */
+static int wifi_country_valid(const char *s) {
+    return s && s[0] >= 'A' && s[0] <= 'Z' && s[1] >= 'A' && s[1] <= 'Z' && s[2] == 0;
+}
+
 /* Value of the first `key=` line-ish occurrence in raw wpa_supplicant.conf
  * text: [start, end) spans the token run after '=' up to end of line.
  * Returns 1 when found. A match must start a key (preceded by start of text,

@@ -15,6 +15,7 @@ import * as hub from "../state.js";
 import { confirmDialog, escapeHtml, icon, iconTile, listRow, screenTitle, sectionLabel, snackbar } from "../ui/shell.js";
 import { multiRemoteStatus, usbEthStatus } from "./remotes-model.js";
 import { nightModeDisabled, nightModeStatus } from "./night-mode-model.js";
+import { usbWifiDisabled, usbWifiStatus } from "./network-model.js";
 import { parseTextStatus } from "./bluetooth-model.js";
 import { turnOffText, turnOnText } from "./ethernet-model.js";
 
@@ -51,6 +52,8 @@ export function createSettingsView(section) {
   let usbEthBusy = ""; // "" | "saving"
   let night; // /api/night-mode; undefined while loading, null when it couldn't be read (an older hub)
   let nightBusy = ""; // "" | "saving"
+  let usbWifi; // /api/usb-wifi; undefined while loading, null when it couldn't be read
+  let usbWifiBusy = ""; // "" | "saving"
 
   section.innerHTML = `<div class="page" id="settingsRoot"></div>`;
   const root = section.querySelector("#settingsRoot");
@@ -146,7 +149,12 @@ export function createSettingsView(section) {
           </a>
           <input type="checkbox" role="switch" class="m-switch" data-usb-eth${usbEth?.enabled ? " checked" : ""}${ethDisabled ? " disabled" : ""} aria-label="Ethernet (USB OTG)">
         </div>
+        <label class="m-row ds-switch">
+          <span class="m-row-text"><span class="ds-title">External USB Wi-Fi (5 GHz)</span><span class="m-row-sub" data-usb-wifi-status>${escapeHtml(usbWifiStatus(usbWifi, usbWifiBusy))}</span></span>
+          <input type="checkbox" role="switch" class="m-switch" data-usb-wifi${usbWifi?.enabled ? " checked" : ""}${usbWifiDisabled(usbWifi, usbWifiBusy) ? " disabled" : ""} aria-label="External USB Wi-Fi (5 GHz)">
+        </label>
       </div>
+      <p class="list-note">External USB Wi-Fi needs a <strong>powered OTG Y-adapter</strong> (the hub cannot power the dongle) connected before power-on. Unplugging the dongle switches the hub back to its built-in radio by itself.</p>
       <p class="list-note">Multiple remotes lets the hub keep two or more remotes without a screen of the same model, such as two Smart Controls (turning it on or off restarts the hub). Ethernet uses a <strong>self-powered OTG micro-USB Ethernet adapter</strong> with a supported chipset (see docs/USB_ETHERNET.md) — the hub's micro-USB port cannot supply power, so the adapter must have its own power leg. Open the row for its status, a static address, Wi-Fi off while the cable works, and a network overview.</p>`;
   }
 
@@ -210,6 +218,44 @@ export function createSettingsView(section) {
       await loadNight();
     } finally {
       nightBusy = "";
+      if (!section.hidden) render();
+    }
+  }
+
+  async function loadUsbWifi() {
+    try {
+      usbWifi = await api.getUsbWifi();
+    } catch (_) {
+      usbWifi = null;
+    }
+    if (!section.hidden) render();
+  }
+
+  async function switchUsbWifi(enabled) {
+    if (!usbWifi || usbWifiBusy || !usbWifi.supported) return;
+    const ok = await confirmDialog({
+      title: enabled ? "Turn on external USB Wi-Fi?" : "Turn off external USB Wi-Fi?",
+      text: enabled
+        ? "The hub makes the USB dongle its Wi-Fi radio (5 GHz) and keeps the built-in radio as standby. It needs a powered OTG Y-adapter connected before power-on; unplugging the dongle switches back to the built-in radio by itself."
+        : "The hub goes back to its built-in radio at the next restart. To switch back right away, unplug the dongle: the hub falls back by itself.",
+      confirmLabel: enabled ? "Turn on" : "Turn off",
+    });
+    if (!ok) return;
+    usbWifiBusy = "saving";
+    render();
+    try {
+      usbWifi = await api.setUsbWifi({ enabled });
+      snackbar(enabled ? "External USB Wi-Fi is on; the dongle becomes the hub's radio." : "External USB Wi-Fi is off from the next restart.");
+    } catch (error) {
+      await confirmDialog({
+        title: enabled ? "Couldn't turn on USB Wi-Fi" : "Couldn't turn off USB Wi-Fi",
+        text: error.message || "The hub didn't change the setting.",
+        confirmLabel: "OK",
+        cancel: false,
+      });
+      await loadUsbWifi();
+    } finally {
+      usbWifiBusy = "";
       if (!section.hidden) render();
     }
   }
@@ -365,6 +411,13 @@ export function createSettingsView(section) {
       const enabled = ethInput.checked;
       ethInput.checked = !enabled;
       switchUsbEth(enabled);
+      return;
+    }
+    const wifiInput = event.target.closest("[data-usb-wifi]");
+    if (wifiInput) {
+      const enabled = wifiInput.checked;
+      wifiInput.checked = !enabled;
+      switchUsbWifi(enabled);
     }
   });
 
@@ -386,6 +439,7 @@ export function createSettingsView(section) {
       loadKeyboard();
       loadMulti();
       loadUsbEth();
+      loadUsbWifi();
       loadNight();
     } else if (act === "events") {
       loadEvents();
@@ -403,6 +457,7 @@ export function createSettingsView(section) {
       loadKeyboard();
       loadMulti();
       loadUsbEth();
+      loadUsbWifi();
       loadNight();
       loadEvents();
     },

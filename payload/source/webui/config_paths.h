@@ -54,6 +54,27 @@
 #endif
 /* Custom NTP servers the clock sync in netservicestarter.lua asks instead of
    the default public ones: one host or IPv4 address per line. */
+/* External USB Wi-Fi dongle (docs/USB_5GHZ_WIFI.md): the opt-in conf the
+ * port service and these routes share, and the built-in radio's saved MAC
+ * (written once by usb_port_service.sh when a dongle is promoted, so the
+ * hub's identity survives radio swaps). */
+/* Running kernel release (the 6.18 gate for kernel-only features);
+ * sysconfig.h's SAE check uses the same file. */
+#ifndef WIFI_OSRELEASE_FILE
+#define WIFI_OSRELEASE_FILE "/proc/sys/kernel/osrelease"
+#endif
+#ifndef USB_WIFI_DONGLE_CONF
+#define USB_WIFI_DONGLE_CONF "/data/codex/usb_wifi_dongle.conf"
+#endif
+#ifndef BUILTIN_WIFI_MAC_FILE
+#define BUILTIN_WIFI_MAC_FILE "/data/codex/builtin_wifi_mac"
+#endif
+#ifndef BUILTIN_ATH9_ADDRESS_FILE
+#define BUILTIN_ATH9_ADDRESS_FILE "/sys/class/net/ath9/address"
+#endif
+#ifndef USB_WIFI_NET_DIR
+#define USB_WIFI_NET_DIR "/sys/class/net"
+#endif
 #ifndef NTP_SERVERS_CONFIG
 #define NTP_SERVERS_CONFIG "/data/codex/ntp_servers.conf"
 #endif
@@ -330,6 +351,9 @@ struct wifi_config {
     /* WIFI_SEC_* (wifi_mode.h): WPA2 for every legacy config/caller,
      * TRANSITION/WPA3 only when the SAE supplicant is feature-detected. */
     int security;
+    /* Regulatory country for wpa_supplicant (two uppercase ASCII letters,
+     * "" when unset): from the Wi-Fi form or usb_wifi_dongle.conf COUNTRY=. */
+    char country[4];
     char ssid[256];
     /* The network credential: stored as psk= for WPA2/transition and as
      * sae_password= for WPA3-only (load_wifi maps both back into this field,

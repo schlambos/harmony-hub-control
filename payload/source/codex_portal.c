@@ -163,6 +163,26 @@ static int valid_password(const char *s) {
  * transition adds sae_pwe/sae_check_mfp globals and ieee80211w=1, WPA3-only
  * writes sae_password with ieee80211w=2. Empty password means open, as
  * before (the handler only passes WPA2 here). */
+/* COUNTRY= from /data/codex/usb_wifi_dongle.conf, exactly as codex_webui's
+ * wifi_configured_country validates it: two uppercase letters or nothing. */
+static void portal_country(char *out, size_t outlen) {
+    char line[128];
+    FILE *f;
+    out[0] = 0;
+    f = fopen("/data/codex/usb_wifi_dongle.conf", "r");
+    if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "COUNTRY=", 8) == 0) {
+            char *v = line + 8;
+            v[strcspn(v, "\r\n")] = 0;
+            if (strlen(v) == 2 && v[0] >= 'A' && v[0] <= 'Z' && v[1] >= 'A' && v[1] <= 'Z')
+                snprintf(out, outlen, "%s", v);
+            break;
+        }
+    }
+    fclose(f);
+}
+
 static int save_wifi(const char *ssid, const char *password, int hidden, int security) {
     int fd = open("/etc/wpa_supplicant.conf.new", O_WRONLY | O_CREAT | O_TRUNC, 0600);
     FILE *f;
@@ -172,6 +192,11 @@ static int save_wifi(const char *ssid, const char *password, int hidden, int sec
     if (!f) { close(fd); unlink("/etc/wpa_supplicant.conf.new"); return -1; }
     fprintf(f, "ctrl_interface=/var/run/wpa_supplicant\n");
     fprintf(f, "ap_scan=1\n");
+    {
+        char country[4];
+        portal_country(country, sizeof(country));
+        if (country[0]) fprintf(f, "country=%s\n", country);
+    }
     if (password && password[0] && security == WIFI_SEC_TRANSITION) {
         fprintf(f, "sae_pwe=2\n");
         fprintf(f, "sae_check_mfp=1\n");

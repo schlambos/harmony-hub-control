@@ -207,7 +207,11 @@ if [ -x /data/codex/usb_port_service.sh ]; then
   # window ends (seen on Hub 2); the daemon-style services survive, one-shots don't.
   /data/codex/bin/busybox-extra setsid /data/codex/usb_port_service.sh ensure-host >> "$LOG" 2>&1 < /dev/null &
   if grep -q '^ENABLED=1$' /data/codex/usb_wifi_dongle.conf 2>/dev/null; then
+    # Promotion (dongle -> ath0, built-in -> ath9) plus the fallback watchdog:
+    # unplugging the dongle renames ath9 back to ath0 and restarts the client.
+    # COUNTRY= in the same conf is picked up by save_wifi (web UI / portal).
     /data/codex/bin/busybox-extra setsid /data/codex/usb_port_service.sh wifi >> "$LOG" 2>&1 < /dev/null &
+    /data/codex/bin/busybox-extra setsid /data/codex/usb_port_service.sh wifi-watchdog >> "$LOG" 2>&1 < /dev/null &
   fi
   if grep -q '^ENABLED=1$' /data/codex/usb_ble_dongle.conf 2>/dev/null; then
     /data/codex/bin/busybox-extra setsid /data/codex/usb_port_service.sh ble >> "$LOG" 2>&1 < /dev/null &
