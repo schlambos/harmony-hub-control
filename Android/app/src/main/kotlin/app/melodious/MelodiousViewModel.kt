@@ -59,6 +59,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import app.melodious.protocol.model.OwnerBundleRestore
 import app.melodious.protocol.model.SavedBtDevice
 import app.melodious.protocol.model.SystemStatusSnapshot
 import app.melodious.protocol.model.WizardButtonMapping
@@ -230,6 +231,9 @@ data class MelodiousUiState(
     val sshConsoleOutput: String = "",
     val sshBusy: Boolean = false,
 
+    /** Settings › Back up and restore. */
+    val restore: RestoreUiState = RestoreUiState(),
+
     // Update notices (nothing is downloaded or installed)
     val appVersion: String = "",
     /** Null until the user answers "Check for updates?". */
@@ -364,6 +368,7 @@ internal fun MelodiousUiState.clearedForHubSwitch(): MelodiousUiState = copy(
     touchSaving = false,
     deviceSettingsSaving = false,
     deviceScreenSaving = false,
+    restore = RestoreUiState(),
     systemStatus = SystemStatusSnapshot(),
     btAdapterStatus = BtAdapterStatus(),
     btTextHelperStatus = BtTextHelperStatus(),
@@ -2528,6 +2533,132 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
             runCatching { restClient.setHubLed(endpoint, "pairing_start") }
                 .onSuccess { showMessage("Your hub's light is blinking") }
                 .onFailure { showMessage("Couldn't blink the light — ${friendlyError(it)}", isError = true) }
+        }
+    }
+
+    // ========================================================================
+    // Back up and restore
+    // ========================================================================
+
+    /** Opens the screen clean and asks the hub what it offers and which hub it is. */
+    fun openRestore() {
+        val endpoint = _uiState.value.activeEndpoint
+        _uiState.update { it.copy(restore = RestoreUiState()) }
+        if (endpoint == null) return
+        viewModelScope.launch {
+            val support = restClient.getHubRestoreSupport(endpoint)
+            _uiState.update {
+                if (it.activeEndpoint?.isSameHubAs(endpoint) != true) it else it.copy(restore = it.restore.copy(support = support))
+            }
+        }
+    }
+
+    /** Reads the picked backup (at most the hub's 2 MiB) and checks its shape; nothing is sent. */
+    fun pickRestoreFile(uri: android.net.Uri) {
+        val resolver = getApplication<Application>().contentResolver
+        viewModelScope.launch {
+            val name = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    resolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                }.getOrNull()
+            }?.ifBlank { null } ?: "the picked file"
+            val text = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    resolver.openInputStream(uri)?.use { input ->
+                        // One byte over the limit is enough to know it is too large.
+                        val buffer = java.io.ByteArrayOutputStream()
+                        val chunk = ByteArray(64 * 1024)
+                        while (buffer.size() <= OwnerBundleRestore.MAX_IMPORT_BYTES + chunk.size) {
+                            val n = input.read(chunk)
+                            if (n < 0) break
+                            buffer.write(chunk, 0, n)
+                        }
+                        buffer.toByteArray().toString(Charsets.UTF_8)
+                    }
+                }.getOrNull()
+            }
+            setRestoreFile(name, text)
+        }
+    }
+
+    /** [text] is null when the file couldn't be read. */
+    internal fun setRestoreFile(name: String, text: String?) {
+        _uiState.update {
+            it.copy(
+                restore = it.restore.copy(
+                    fileName = name,
+                    bundle = text,
+                    fileProblem = if (text == null) "Couldn't read $name." else OwnerBundleRestore.problem(text),
+                    accounts = false,
+                    devicesOnly = false,
+                    error = null,
+                    result = null,
+                ),
+            )
+        }
+    }
+
+    fun setRestoreAccounts(on: Boolean) = _uiState.update { it.copy(restore = it.restore.copy(accounts = on)) }
+
+    fun setRestoreDevicesOnly(on: Boolean) = _uiState.update { it.copy(restore = it.restore.copy(devicesOnly = on)) }
+
+    fun runRestore() {
+        val state = _uiState.value
+        val endpoint = state.activeEndpoint ?: return
+        val restore = state.restore
+        val bundle = restore.bundle ?: return
+        if (!restore.canRestore) return
+        _uiState.update { it.copy(restore = it.restore.copy(busy = true, error = null, result = null)) }
+        viewModelScope.launch {
+            runCatching {
+                restClient.restoreOwnerBundle(
+                    endpoint, bundle.trim(),
+                    accounts = restore.sendAccounts, devicesOnly = restore.devicesOnly,
+                )
+            }.onSuccess { result ->
+                if (_uiState.value.activeEndpoint?.isSameHubAs(endpoint) != true) return@onSuccess
+                _uiState.update { it.copy(restore = it.restore.copy(busy = false, result = result)) }
+                // The hub reloads what it restored; a slow reload must not hide the result.
+                runCatching { reloadConfig(endpoint) }
+                refreshHubDetails()
+            }.onFailure { err ->
+                if (_uiState.value.activeEndpoint?.isSameHubAs(endpoint) != true) return@onFailure
+                val message = when ((err as? HubApiException)?.statusCode) {
+                    404 -> "This hub's software is too old to restore from the app. Update the hub, or restore from its web page."
+                    400, 500, 503 -> err.message ?: "The hub refused the backup."
+                    else -> "The hub didn't take the backup: ${friendlyError(err)}"
+                }
+                _uiState.update { it.copy(restore = it.restore.copy(busy = false, error = message)) }
+            }
+        }
+    }
+
+    /** Downloads the hub's full backup and writes it to the file the user chose. */
+    fun saveBackup(uri: android.net.Uri) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (_uiState.value.restore.savingBackup) return
+        val resolver = getApplication<Application>().contentResolver
+        _uiState.update { it.copy(restore = it.restore.copy(savingBackup = true)) }
+        viewModelScope.launch {
+            runCatching {
+                val text = restClient.downloadOwnerBundle(endpoint)
+                if (!text.trimStart().startsWith("{") || !text.contains("harmony-owner-bundle")) {
+                    error("the hub didn't send a backup")
+                }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    (resolver.openOutputStream(uri, "wt") ?: error("the file couldn't be opened")).use { out ->
+                        out.write(text.toByteArray(Charsets.UTF_8))
+                    }
+                }
+                text.toByteArray(Charsets.UTF_8).size.toLong()
+            }.onSuccess { bytes ->
+                showMessage("Backup saved (${OwnerBundleRestore.formatBytes(bytes)}). It holds your Wi-Fi and MQTT passwords: keep it private.")
+            }.onFailure { err ->
+                showMessage("Couldn't save the backup: ${friendlyError(err)}", isError = true)
+            }
+            _uiState.update { it.copy(restore = it.restore.copy(savingBackup = false)) }
         }
     }
 

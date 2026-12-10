@@ -99,6 +99,12 @@ press-and-hold. On top of the web app's features it adds:
 - **SSH recovery** (Settings → Advanced): with your SSH key, check the
   hub, clear the web sign-in or restart Melodious's services. The key
   isn't saved.
+- **Back up and restore** (Settings → Back up and restore): save the
+  hub's full backup to a file, or pick one and restore it. Before
+  anything is sent, the screen says whether the backup is from this hub
+  or another one and what will be skipped. "Also bring the Logitech
+  account files" is off unless you turn it on. Afterwards it shows what
+  the hub restored and skipped, and whether to restart the hub.
 - **Logitech catalog**: sign in with Chrome, search, preview and
   import — or open a `harmony-catalog-*.json` package made on a
   computer. See [docs/ANDROID_CATALOG.md](../docs/ANDROID_CATALOG.md).
@@ -111,8 +117,8 @@ press-and-hold. On top of the web app's features it adds:
 
 Some things are web-only: adding and deleting devices, Edit details,
 device inputs, Find codes, Fetch from RemoteCentral, Type a code, the
-IR lab, the advanced editor, reordering activities, and the Wi-Fi,
-MQTT, Backup and System pages.
+IR lab, the advanced editor, reordering activities, restoring a single
+file (devices only is in the app), and the Wi-Fi, MQTT and System pages.
 
 ### Screenshots
 

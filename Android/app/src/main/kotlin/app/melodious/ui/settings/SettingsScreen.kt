@@ -49,6 +49,7 @@ fun SettingsTab(
     onOpenHub: () -> Unit,
     onOpenBluetooth: () -> Unit,
     onOpenAdvanced: () -> Unit,
+    onOpenRestore: () -> Unit,
     onAddQuickTile: () -> Unit,
     onAddWidget: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
@@ -190,6 +191,14 @@ fun SettingsTab(
                         subtitle = "Blink the hub's light",
                         enabled = state.isConnected,
                         onClick = viewModel::flashLocateHubLed,
+                    )
+                    GroupDivider()
+                    ListRow(
+                        title = "Back up and restore",
+                        subtitle = "Save the hub's setup to a file, or restore one",
+                        showChevron = true,
+                        enabled = state.isConnected,
+                        onClick = onOpenRestore,
                     )
                     GroupDivider()
                     ListRow(
