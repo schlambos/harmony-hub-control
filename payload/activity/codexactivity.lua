@@ -3761,6 +3761,217 @@ function HA_FAMILY.callLog.install()
   ip.codexHaCallLog = true
   return true
 end
+
+-- Firmware 4.11.6 cannot send a command for a network device this file writes.
+-- Its ipmanager only routes to SSDP plugins (Roku, Sonos, Hopper): a
+-- TransportType 64 command is queued, answered 200, and then dropped with
+-- "no matching plugin found", so nothing reaches the webhook. Its
+-- userconfigreader also drops the device Tokens, the command Parameters and
+-- the protocol ControlSection that 4.15.600's ipmanager renders into the HTTP
+-- request (sendDeviceCommand and getRequest). This installs that path for the
+-- devices this file owns when the engine has none, and nothing at all when it
+-- has one. The raw resources are read here rather than the engine's device
+-- objects, because 4.11.6 has already dropped those fields by the time this
+-- plugin loads.
+HA_FAMILY.ipSend = (function()
+  local cache
+
+  local function tokensInto(list, out)
+    if type(list) == "table" then
+      for _, item in pairs(list) do
+        if type(item) == "table" and type(item.Key) == "string" then
+          out[#out + 1] = {Key = item.Key, Value = tostring(item.Value or "")}
+        end
+      end
+    end
+    return out
+  end
+
+  -- The stock engine fills a placeholder with string.gsub(data, Key, Value);
+  -- the function form keeps a value holding a % out of gsub's replacement.
+  local function fill(text, list)
+    if type(text) ~= "string" then
+      return nil
+    end
+    for _, item in ipairs(list) do
+      text = string.gsub(text, item.Key, function() return item.Value end)
+    end
+    return text
+  end
+
+  local function snapshot(name)
+    local ok, snap = pcall(resourceSnapshot, name)
+    if ok and type(snap) == "table" and type(snap.resource) == "table" then
+      return snap.resource
+    end
+    local text = readFile("/data/resources/" .. name .. ".json")
+    if type(text) ~= "string" then
+      return nil
+    end
+    local decoded, value = pcall(json.decode, text)
+    return decoded and type(value) == "table" and value or nil
+  end
+
+  local function hubEtag(name)
+    local ok, value = pcall(resources.getHubEtag, name)
+    return ok and value or nil
+  end
+
+  -- deviceId -> {tokens = Device.Tokens, commands = [lower name] = Parameters}
+  -- protocolId -> the raw protocol, ControlSection included.
+  local function load()
+    local deviceEtag, protocolEtag = hubEtag("DeviceList"), hubEtag("ProtocolList")
+    if cache and cache.deviceEtag == deviceEtag and cache.protocolEtag == protocolEtag then
+      return cache
+    end
+    local devices, protocols = {}, {}
+    local deviceList = snapshot("DeviceList")
+    for _, entry in ipairs(type(deviceList) == "table" and deviceList.DevicesWithFeatures or {}) do
+      local device = type(entry) == "table" and type(entry.Device) == "table" and entry.Device or nil
+      local id = device and tostring(device["Id-"] or "") or ""
+      if id ~= "" then
+        local commands = {}
+        for _, command in ipairs(type(entry.Commands) == "table" and entry.Commands or {}) do
+          if type(command) == "table" and type(command.Name) == "string" then
+            commands[string.lower(command.Name)] = command.Parameters
+          end
+        end
+        devices[id] = {tokens = device.Tokens, commands = commands}
+      end
+    end
+    local protocolList = snapshot("ProtocolList")
+    for _, protocol in ipairs(type(protocolList) == "table" and protocolList.Protocols or {}) do
+      if type(protocol) == "table" and protocol["Id-"] ~= nil then
+        protocols[tostring(protocol["Id-"])] = protocol
+      end
+    end
+    cache = {
+      deviceEtag = deviceEtag, protocolEtag = protocolEtag,
+      devices = devices, protocols = protocols
+    }
+    return cache
+  end
+
+  -- What 4.15.600's ipmanager sendDeviceCommand does: fill the protocol's
+  -- ControlSection from the device Tokens and the command Parameters, and
+  -- post it. Never logs the URL: a webhook path is a secret.
+  local function render(params)
+    local section = type(params) == "table" and type(params.protocol) == "table" and
+      params.protocol.controlSection
+    if type(section) ~= "table" then
+      return false, 593, "Failed to send Command / Code for IP device"
+    end
+    local list = {}
+    tokensInto(type(params.tokens) == "table" and params.tokens.Parameters, list)
+    tokensInto(params.parameters, list)
+    local headers = {}
+    local headerText = fill(section.Header, list)
+    if type(headerText) == "string" then
+      local ok, decoded = pcall(json.decode, headerText)
+      if not ok or type(decoded) ~= "table" then
+        return false, 607, "sendDeviceCommand json decode failed"
+      end
+      headers = decoded
+    end
+    local body = fill(section.Body, list)
+    if type(body) == "string" then
+      headers["content-length"] = tostring(string.len(body))
+    end
+    local httpOk, http = pcall(require, "socket.http")
+    local ltnOk, ltn12 = pcall(require, "ltn12")
+    if not httpOk or not ltnOk or type(http) ~= "table" or type(http.request) ~= "function" or
+        type(ltn12) ~= "table" then
+      return false, 607, "sendDeviceCommand http unavailable"
+    end
+    local response = {}
+    local request = {
+      url = fill(section.Url, list),
+      method = fill(section.Method, list) or "POST",
+      headers = headers,
+      redirect = true,
+      timeout = tonumber(section.Timeout) or 2,
+      sink = ltn12.sink.table(response)
+    }
+    if type(body) == "string" then
+      request.source = ltn12.source.string(body)
+    end
+    local ok, code = http.request(request)
+    code = tonumber(code) or 593
+    if code == 200 then
+      return true, 200, "OK"
+    end
+    local device = type(params.device) == "table" and params.device or {}
+    log.notice("codexactivity: network device call failed: device " .. tostring(device.id or "?") ..
+      " command " .. tostring(params.name or "?") .. " status " .. tostring(code))
+    return false, code, "Failed to send Command / Code for IP device"
+  end
+
+  -- Only the devices this file writes: every one of them carries a
+  -- "melodious-" AutoDetectedDevice id. Anything else keeps stock behaviour.
+  local function ours(uid)
+    return type(uid) == "string" and string.sub(uid, 1, 10) == "melodious-"
+  end
+
+  local function install()
+    local ipOk, ip = pcall(require, "tasks.harmonyengine.core.ipmanager")
+    if not ipOk or type(ip) ~= "table" or type(ip.sendDeviceCommand) == "function" or
+        type(ip.ipProcessCommand) ~= "function" or type(ip.ipManagerQueue) ~= "function" then
+      return false
+    end
+    local deviceOk, deviceClass = pcall(require, "tasks.harmonyengine.model.device")
+    if not deviceOk or type(deviceClass) ~= "table" or deviceClass.codexIpSendHook or
+        type(deviceClass.sendIpCommand) ~= "function" then
+      return false
+    end
+    local stockProcess = ip.ipProcessCommand
+    ip.sendDeviceCommand = function(params)
+      return render(params)
+    end
+    ip.ipProcessCommand = function(params)
+      -- Stock first: it keeps the dummy-activity check, the 500 ms queue
+      -- discard and plugin routing, and it is what answers a real plugin.
+      local ok, code, message = stockProcess(params)
+      if ok == true or tonumber(code) ~= 592 or type(params) ~= "table" or
+          type(params.protocol) ~= "table" or type(params.protocol.controlSection) ~= "table" then
+        return ok, code, message
+      end
+      if params.action == "release" then
+        return true, 200, "OK"
+      end
+      return render(params)
+    end
+    deviceClass.sendIpCommand = function(self, command, modifier)
+      local uid = type(self) == "table" and type(self.properties) == "table" and self.properties.uId
+      if not ours(uid) or type(command) ~= "table" then
+        return ip.ipManagerQueue({
+          uid = uid, command = command and command.code, action = modifier
+        })
+      end
+      local data = load()
+      local entry = data.devices[tostring(self.id or "")]
+      local protocol = data.protocols[tostring(command.protocolId or "")]
+      local params = {
+        name = command.name,
+        uid = uid,
+        command = command.code,
+        action = modifier,
+        device = self,
+        tokens = entry and entry.tokens or nil,
+        parameters = (entry and entry.commands[string.lower(tostring(command.name or ""))]) or
+          command.parameters
+      }
+      if type(protocol) == "table" and type(protocol.ControlSection) == "table" then
+        params.protocol = {name = protocol.Name, controlSection = protocol.ControlSection}
+      end
+      return ip.ipManagerQueue(params)
+    end
+    deviceClass.codexIpSendHook = true
+    return true
+  end
+
+  return {install = install, render = render}
+end)()
+
 local ANDROIDTV_FAMILY = {
   label = "Android TV", tag = "melodious-androidtv-", protocolName = "Melodious Android TV",
   defaultManufacturer = "Android TV", defaultModel = "Android TV",
@@ -9103,6 +9314,13 @@ local function start()
   end
   stopRequested = false
   installHomeControlHooks()
+  -- Before the call logging, which wraps what this installs.
+  local ipSendOk, ipSendInstalled = pcall(HA_FAMILY.ipSend.install)
+  if not ipSendOk then
+    log.notice("codexactivity: network device send path failed:", tostring(ipSendInstalled))
+  elseif ipSendInstalled then
+    log.notice("codexactivity: network device send path installed for this firmware")
+  end
   local haLogOk, haLogInstalled = pcall(HA_FAMILY.callLog.install)
   if not haLogOk then
     -- Warnings and errors write crash logs on the hub.

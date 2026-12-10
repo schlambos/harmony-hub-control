@@ -48,6 +48,7 @@ desktop|node --test desktop/test/*.test.mjs
 hygiene|node tools/shipped_copy_hygiene.mjs
 shell-smoke|node tools/harmony_shell_smoke.mjs
 payload-inventory|node tools/payload_bin_inventory.mjs --check
+android-jdk|python3 -m unittest discover -s tools/android-jdk-test
 repin-absorb|python3 -m unittest tools/ci/test_repin_absorb.py
 log-paths|python3 -m unittest tools/ci/test_log_paths.py
 home-control-reply|python3 -m unittest tools.ci.test_home_control_reply
@@ -99,6 +100,7 @@ lua-device-screens|luajit $LUA/codexactivity-device-screens-test.lua
 lua-ha-devices|luajit $LUA/codexactivity-ha-devices-test.lua
 lua-automation-devices|luajit $LUA/codexactivity-automation-devices-test.lua
 lua-androidtv-devices|luajit $LUA/codexactivity-androidtv-devices-test.lua
+lua-fw4116-ip-send|luajit $LUA/codexactivity-fw4116-ip-send-test.lua
 lua-step-logging|luajit $LUA/codexactivity-step-logging-test.lua
 lua-held-steps|luajit $LUA/stock-engine-held-step-test.lua
 lua-hard-key-sequence|luajit $LUA/stock-engine-hard-key-sequence-test.lua

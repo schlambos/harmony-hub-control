@@ -1252,15 +1252,101 @@ def tde_readback(xmpp: XmppTransport, label: str) -> tuple[bool, XmppResponse]:
 # pending update is installed. Waiting covers the normal boot window.
 FW_DOWNLOAD_WAIT_SECONDS = 15
 FW_DOWNLOAD_WAIT_ATTEMPTS = 10
+# After clearing a staged update and restarting the hub the boot check runs
+# within seconds, so the retry after that does not need the full boot window.
+FW_DOWNLOAD_RETRY_ATTEMPTS = 4
+
+# harmony.firmware?packageremove has no verifier and runs
+# "/bin/busybox rm -rf /pkg/<name>" through a shell, so this name removes a
+# staged OTA package from the persistent /cache partition (mtd5) without root.
+STAGED_OTA_REMOVE_NAME = "../../cache/tempOta*"
 
 FW_DOWNLOAD_203_GUIDANCE = (
     "203 means the stock software-update status (setup.firmware?status fwStatus.status) "
     "is still 2, 4 or 5: the boot package check has not settled, a download/check is "
     "running, or a staged /cache/tempOta*.zip update is waiting to be installed (that "
-    "keeps the status at 4). Wait a few minutes after boot with Wi-Fi up, or install "
-    "the pending update in the Harmony app, then run this again; no factory reset is "
-    "needed for 203."
+    "keeps the status at 4). The check itself needs no cloud: it resets the status "
+    "whether or not the internet answers. Wait a few minutes after boot with Wi-Fi up, "
+    "or install the pending update in the Harmony app, then run this again; no factory "
+    "reset is needed for 203."
 )
+
+
+def parse_fw_status(payload: str) -> int | None:
+    """Pull fwStatus.status out of a setup.firmware?status answer."""
+    text = payload or ""
+    data: Any = parse_json_maybe(text)
+    if isinstance(data, str):
+        data = parse_json_maybe(data)
+    if isinstance(data, dict):
+        status = data.get("status")
+        if isinstance(status, bool):
+            return None
+        if isinstance(status, (int, float)):
+            return int(status)
+        if isinstance(status, str) and status.strip().isdigit():
+            return int(status.strip())
+    return None
+
+
+def read_fw_status(xmpp: XmppTransport) -> int | None:
+    """Read the stock software-update status. setup.firmware?status has no verifier."""
+    try:
+        resp = xmpp.call("setup.firmware?status", {}, 20)
+    except Exception as exc:  # noqa: BLE001
+        print(f"setup.firmware?status did not complete: {exc}")
+        return None
+    print_xmpp("setup.firmware?status", resp)
+    if resp.code not in ("200", ""):
+        return None
+    return parse_fw_status(resp.payload)
+
+
+def clear_staged_ota(xmpp: XmppTransport) -> bool:
+    """Delete a staged /cache/tempOta*.zip through the ungated package-remove command.
+
+    The file lives on the persistent /cache partition, so it survives power
+    cycles and keeps the boot package check from running (and the status at 4)
+    until the pending update is installed. Removing it only makes the hub check
+    again on the next boot; it is not a factory reset and touches nothing in
+    /data.
+    """
+    try:
+        resp = xmpp.call("harmony.firmware?packageremove", {"name": STAGED_OTA_REMOVE_NAME}, 30)
+    except Exception as exc:  # noqa: BLE001
+        print(f"harmony.firmware?packageremove did not complete: {exc}")
+        return False
+    print_xmpp("harmony.firmware?packageremove (staged /cache/tempOta*)", resp)
+    return resp.code in ("200", "")
+
+
+def recover_from_fw_download_203(xmpp: XmppTransport, host: str, xmpp_port: int) -> bool:
+    """Get past a 203 that outlived the boot window, without a factory reset.
+
+    Two things keep the status at 4 for a whole boot: a staged
+    /cache/tempOta*.zip (the boot package check skips when it finds one), and a
+    hub that never runs that check at all. Neither needs Logitech's cloud.
+    Clear the staged file and restart the hub so the check runs and settles.
+    """
+    status = read_fw_status(xmpp)
+    print(f"software-update status (fwStatus.status): {status if status is not None else 'unreadable'}")
+    if status == 2:
+        print("a firmware download is really running (status 2); leaving /cache alone.")
+        return False
+    if status not in (4, 5):
+        print("the software-update status is not one a staged update explains; leaving the hub alone.")
+        return False
+    info("Clearing any staged /cache/tempOta*.zip so the boot package check can run.")
+    if not clear_staged_ota(xmpp):
+        print("could not clear a staged update; leaving the hub alone.")
+        return False
+    reopen_xmpp_after_app_restart(
+        xmpp,
+        host,
+        xmpp_port,
+        "staged update cleared; restarting the hub so the boot package check runs",
+    )
+    return True
 
 
 def tde_marker_is_empty(resp: XmppResponse) -> bool:
@@ -1284,11 +1370,13 @@ def fill_empty_tde_marker(xmpp: XmppTransport) -> bool:
     return ok
 
 
-def log_put_tde_marker(xmpp: XmppTransport) -> bool:
+def log_put_tde_marker(xmpp: XmppTransport, attempts: int | None = None) -> bool:
     """Write the marker with harmony.log?put, waiting out a 203 firmware-download window.
 
     Returns True when a 203 was seen (used for the final failure message).
     """
+    if attempts is None:
+        attempts = FW_DOWNLOAD_WAIT_ATTEMPTS
     saw_203 = False
     try:
         log_put(xmpp, "../etc/tdeenable", "1\n", "write /etc/tdeenable")
@@ -1300,11 +1388,11 @@ def log_put_tde_marker(xmpp: XmppTransport) -> bool:
         if "code=203" not in str(exc):
             return saw_203
     saw_203 = True
-    for attempt in range(1, FW_DOWNLOAD_WAIT_ATTEMPTS + 1):
+    for attempt in range(1, attempts + 1):
         print(
             f"hub answered 203 (firmware download/check in progress); waiting "
             f"{FW_DOWNLOAD_WAIT_SECONDS}s and retrying the marker write "
-            f"(attempt {attempt}/{FW_DOWNLOAD_WAIT_ATTEMPTS})..."
+            f"(attempt {attempt}/{attempts})..."
         )
         time.sleep(FW_DOWNLOAD_WAIT_SECONDS)
         try:
@@ -1503,6 +1591,28 @@ def open_tde_gate(
     if tde_marker_is_empty(resp) and fill_empty_tde_marker(xmpp):
         info("TDE gate is open (empty marker filled).")
         return
+
+    if saw_fw_download_203 and not isinstance(xmpp, JsonRootTransport):
+        # A 203 that outlived the boot window is not a cloud problem: the boot
+        # package check settles the status offline. Clear a staged OTA package
+        # and restart so that check runs, then write the marker again.
+        step("Clearing the software-update state that answers 203")
+        if recover_from_fw_download_203(xmpp, host, xmpp_port):
+            log_put_tde_marker(xmpp, attempts=FW_DOWNLOAD_RETRY_ATTEMPTS)
+            time.sleep(1)
+            ok, resp = tde_readback(xmpp, "verify /etc/tdeenable after clearing the staged update")
+            if ok:
+                info("TDE gate is open.")
+                return
+            if tde_marker_is_empty(resp) and fill_empty_tde_marker(xmpp):
+                info("TDE gate is open (empty marker filled).")
+                return
+            print(
+                "the hub still answers 203 after clearing a staged update and restarting: "
+                "its boot package check is not running at all (a Melodious install made "
+                "before this fix never starts it while the cloud blocker is on). Update "
+                "Melodious on that hub, or use the USB path (--action usb-tde-enable)."
+            )
 
     if isinstance(xmpp, JsonRootTransport):
         if resp.code == "598":

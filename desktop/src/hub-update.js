@@ -16,9 +16,10 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFile, spawn } = require("node:child_process");
 const { downloadVerified } = require("./self-update");
-const { fetchHubVersion } = require("./updates");
+const { compareVersions, fetchHubVersion } = require("./updates");
 
 const SCRIPT_PATH = path.join(__dirname, "hub-update", "hub_update.sh");
+const HUB_BREADCRUMB = "payload/scripts/codex_breadcrumb.sh";
 
 // Where each hub payload file goes (as install_webui.py installs it) and
 // whether it needs a reboot to take effect. Must match HUB_FILES in
@@ -43,6 +44,7 @@ const HUB_FILES = {
   "payload/scripts/init.sh": ["/data/codex/init.sh", "755", 1],
   "payload/scripts/offline_egress_guard.sh": ["/data/codex/offline_egress_guard.sh", "755", 1],
   "payload/scripts/recovery_ap.sh": ["/data/codex/recovery_ap.sh", "755", 1],
+  "payload/scripts/codex_breadcrumb.sh": ["/data/codex/codex_breadcrumb.sh", "755", 1],
   "payload/scripts/androidtv_service.sh": ["/data/codex/androidtv_service.sh", "755", 1],
   "payload/scripts/webos_service.sh": ["/data/codex/webos_service.sh", "755", 1],
   "payload/androidtv/input-presets.json": ["/data/codex/androidtv-input-presets.json", "644", 1],
@@ -134,13 +136,13 @@ function defaultSshPath(platform = process.platform, env = process.env) {
   return "/usr/bin/ssh";
 }
 
-/** Unpack a hub zip and read its payload. `version` null takes it from the zip's one melodious-hub-<x.y.z> folder. */
+/** Unpack a hub zip and read its payload. `version` null takes it from the zip's one melodious-hub-<version> folder. */
 async function unpackHubZip(zipPath, version) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-hub-"));
   try {
     await run(...unzipCommand(zipPath, dir));
     if (version === null) {
-      const tops = fs.readdirSync(dir).filter((n) => /^melodious-hub-\d+\.\d+\.\d+$/.test(n) && fs.statSync(path.join(dir, n)).isDirectory());
+      const tops = fs.readdirSync(dir).filter((n) => /^melodious-hub-\d+\.\d+\.\d+(?:-rc[1-9]\d*)?$/.test(n) && fs.statSync(path.join(dir, n)).isDirectory());
       if (tops.length !== 1) throw new HubUpdateError("That isn't a Melodious hub zip: it has no melodious-hub-<version> folder.");
       version = tops[0].slice("melodious-hub-".length);
     }
@@ -165,7 +167,10 @@ async function unpackHubZip(zipPath, version) {
         throw new HubUpdateError(`The hub zip has ${rel}, which this app doesn't know how to install. Update this app first.`);
       }
     }
-    const missing = Object.keys(HUB_FILES).filter((rel) => !contents[rel]);
+    const required = Object.keys(HUB_FILES).filter(
+      (rel) => rel !== HUB_BREADCRUMB || compareVersions(version, "2.6.0-rc1") >= 0,
+    );
+    const missing = required.filter((rel) => !contents[rel]);
     if (missing.length) {
       throw new HubUpdateError(
         `This hub zip is older than this app (or incomplete) and is missing files this version requires: ${missing.join(", ")}. Use a hub zip matching this app's version.`
@@ -180,7 +185,7 @@ async function unpackHubZip(zipPath, version) {
     }
     return {
       version,
-      files: Object.keys(HUB_FILES).map((rel) => {
+      files: Object.keys(HUB_FILES).filter((rel) => contents[rel]).map((rel) => {
         const [dest, mode, reboot] = HUB_FILES[rel];
         return { rel, dest, mode, reboot, body: contents[rel], md5: md5(contents[rel]), name: rel.replace(/\//g, "_") };
       }),

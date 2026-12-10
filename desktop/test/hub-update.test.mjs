@@ -23,9 +23,10 @@ function tmp() {
 }
 
 /** A hub zip like the release's: melodious-hub-<v>/payload/... plus MANIFEST.txt. */
-function makeHubZip(dir, version, { extra = {}, badManifest = false, folder = `melodious-hub-${version}` } = {}) {
+function makeHubZip(dir, version, { extra = {}, badManifest = false, folder = `melodious-hub-${version}`, omit = [] } = {}) {
   const top = path.join(dir, folder);
   const files = { ...Object.fromEntries(Object.keys(HUB_FILES).map((rel) => [rel, Buffer.from(`${rel} ${version}\n`)])), ...extra };
+  for (const rel of omit) delete files[rel];
   let manifest = "";
   for (const [rel, body] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(top, rel)), { recursive: true });
@@ -160,6 +161,26 @@ test("reads a hub zip the user chose: version from its folder, helpers skipped, 
     await assert.rejects(readLocalHubZip(other), /isn't a Melodious hub zip/);
     const unknown = makeHubZip(dir, "9.3.2", { extra: { "payload/helpers/other": Buffer.from("x") } });
     await assert.rejects(readLocalHubZip(unknown), /doesn't know how to install/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reads a local candidate zip and requires its breadcrumb script starting at 2.6.0-rc1", { skip: !mac && !win && !linux }, async () => {
+  const dir = tmp();
+  const breadcrumb = "payload/scripts/codex_breadcrumb.sh";
+  try {
+    const candidate = await readLocalHubZip(makeHubZip(dir, "2.6.0-rc1"));
+    assert.equal(candidate.version, "2.6.0-rc1");
+    const file = candidate.files.find((f) => f.rel === breadcrumb);
+    assert.equal(file.dest, "/data/codex/codex_breadcrumb.sh");
+    assert.equal(file.mode, "755");
+    assert.equal(file.reboot, 1);
+
+    const stable = await readLocalHubZip(makeHubZip(dir, "2.5.0", { omit: [breadcrumb] }));
+    assert.ok(!stable.files.some((f) => f.rel === breadcrumb));
+    const incomplete = makeHubZip(dir, "2.6.0-rc2", { omit: [breadcrumb] });
+    await assert.rejects(readLocalHubZip(incomplete), /missing files .*codex_breadcrumb\.sh/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
