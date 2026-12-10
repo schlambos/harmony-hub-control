@@ -100,14 +100,17 @@ version, hub firmware, remote model and steps.
 
 Your devices, activities, buttons and settings are kept.
 
-1. **Hub.** Unzip `melodious-hub-2.6.0-rc1.zip` and run the installer
-   (`Install_Harmony_Control.cmd` on Windows, `python3 install_webui.py --hub-host <hub-ip>` on
-   macOS and Linux), or use Settings → Updates → Update hub… in the 2.6.0-rc1 desktop app.
-2. **Desktop app.** Install over the old one.
+1. **Desktop app.** Install `Melodious-2.6.0-rc1` over the old one.
+2. **Hub.** In the desktop app, open Settings → Updates → Reinstall / repair hub software…, choose
+   `melodious-hub-2.6.0-rc1.zip` from this release, and let it run. (Update hub… only offers
+   stable releases, so it won't show a release candidate.)
 3. **Android.** Uninstall 2.5.0, then install `melodious-2.6.0-rc1.apk`.
 4. **Home Assistant.** Turn on pre-releases for Melodious in HACS and update to 0.7.8.
 
-To go back, run the 2.5.0 installer on the hub and restore your backup.
+No desktop app? Unzip `melodious-hub-2.6.0-rc1.zip` and run its installer instead.
+
+To go back, use Reinstall / repair hub software… with `melodious-hub-2.5.0.zip`, then restore your
+backup.
 
 ## Upgrade notes
 
