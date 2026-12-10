@@ -359,7 +359,10 @@ end
 -- Read the real budgets from payload/source/webui/engine.c and routes_backup.c.
 local engineSrc = assert(realOpen(repoRoot .. "/payload/source/webui/engine.c", "rb")):read("*a")
 local backupSrc = assert(realOpen(repoRoot .. "/payload/source/webui/routes_backup.c", "rb")):read("*a")
-local reqBody = engineSrc:match("int offline_writer_request%((.-)\nout:")
+-- The whole-transaction budget lives in the poll loop, which is
+-- offline_writer_request_sized(); offline_writer_request() wraps it with the
+-- usual reply cap.
+local reqBody = engineSrc:match("int offline_writer_request_sized%((.-)\nout:")
 local webuiAttempts = reqBody and tonumber(reqBody:match("attempt < (%d+);"))
 local webuiStepMs = reqBody and tonumber(reqBody:match("usleep%((%d+) %* 1000%)"))
 local webuiWriterBudgetMs = webuiAttempts and webuiStepMs and (webuiAttempts * webuiStepMs)
