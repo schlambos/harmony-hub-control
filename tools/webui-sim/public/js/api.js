@@ -301,6 +301,17 @@ export function setUsbEth({ enabled, wifiOff, ipMode, address, netmask, gateway,
   return request("/api/usb-eth", { method: "POST", body });
 }
 
+// External USB Wi-Fi (5 GHz) dongle (docs/USB_5GHZ_WIFI.md): the toggle,
+// the active radio (usb|builtin) and its driver/chip. Unsupported means the
+// stock kernel: the switch shows disabled and the hub refuses to save.
+export function getUsbWifi() {
+  return request("/api/usb-wifi");
+}
+
+export function setUsbWifi({ enabled }) {
+  return request("/api/usb-wifi", { method: "POST", body: { enabled: Boolean(enabled) } });
+}
+
 // Wi-Fi, the adapter, the routing table and DNS (read-only; heavier than
 // getUsbEth, so the Wired Ethernet page loads it less often).
 export function getNetworkOverview() {

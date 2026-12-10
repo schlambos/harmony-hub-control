@@ -2099,6 +2099,43 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/usb-eth" -Method Post `
   least one of the members above with the right type (`400` otherwise), and
   kernel `2.6.31-g89d565c` when enabling (`409` otherwise).
 
+### External USB Wi-Fi, 5 GHz (experimental, Linux 6.18 only)
+
+The Settings switch for [USB_5GHZ_WIFI.md](USB_5GHZ_WIFI.md)
+(`render_usb_wifi_json()`, `render_usb_wifi_set_json()`).
+
+```powershell
+Invoke-RestMethod "http://<hub-ip>:8080/api/usb-wifi"
+```
+
+```json
+{"ok":true,"supported":true,"enabled":false,"radio":"builtin","driver":"ath9k","chip":"ath9k","country":""}
+```
+
+- `supported`: the running kernel is Linux 6.x (the dongle drivers and
+  firmware live in its module set). On a stock 2.6.31 hub it is `false`, the
+  Settings switch is shown disabled ("Needs the newer hub kernel", never
+  hidden), and a POST answers `409` without ever writing the conf.
+- `enabled`: `/data/codex/usb_wifi_dongle.conf` has `ENABLED=1`.
+- `radio`: `"usb"` while a dongle holds `ath0` (the built-in radio is then
+  `ath9`), else `"builtin"`. `driver`/`chip`: from
+  `/sys/class/net/ath0/device/driver` when exposed (`mt76x0u` → `MT7610U`,
+  `mt76x2u` → `MT7612U`, `rtw88_8822bu` → `RTL8822BU`). `country`: the
+  conf's valid `COUNTRY=` code, or `""`.
+- The same radio fields ride the network overview: `wifi.radio`,
+  `wifi.driver`, `wifi.chip` and a top-level `usbWifi` object.
+
+```powershell
+Invoke-RestMethod "http://<hub-ip>:8080/api/usb-wifi" -Method Post `
+  -ContentType "application/json" -Body '{"enabled":true}'
+```
+
+- Same-origin JSON. Writes `ENABLED=` (keeping a valid `COUNTRY=`) and,
+  when switching on, kicks `usb_port_service.sh wifi` and its fallback
+  watchdog. Switching off takes effect at the next restart; unplugging the
+  dongle falls back to the built-in radio at once. A body without a boolean
+  `enabled` answers `400`; a hub already changing the setting answers `409`.
+
 ```powershell
 Invoke-RestMethod "http://<hub-ip>:8080/api/network-overview"
 ```
@@ -2425,6 +2462,7 @@ carries.
 | POST | `/api/activity-icon` | `render_activity_icon_set_json()` |
 | GET, POST | `/api/favorites` | `render_favorites_json()`, `render_favorites_set_json()` |
 | GET, POST | `/api/usb-eth` | `render_usb_eth_json()`, `render_usb_eth_set_json()` |
+| GET, POST | `/api/usb-wifi` | `render_usb_wifi_json()`, `render_usb_wifi_set_json()` |
 | GET | `/api/network-overview` | `render_network_overview_json()` |
 | POST | `/api/ir-test-learned` | `render_ir_test_learned_json()` |
 | POST | `/api/ir-batch-send` | `render_ir_batch_send_json()` |

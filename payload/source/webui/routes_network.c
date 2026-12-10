@@ -5,6 +5,7 @@
 #include "json.h"
 #include "proc.h"
 #include "routes_remotes.h"
+#include "wifi_mode.h"
 
 /* -------------------------------------------------------------------------
  * USB Ethernet (docs/USB_ETHERNET.md): wired LAN over a self-powered OTG
@@ -332,6 +333,148 @@ void render_usb_eth_json(int fd) {
     fclose(f);
 }
 
+/* -------------------------------------------------------------------------
+ * External USB Wi-Fi (5 GHz) dongle (docs/USB_5GHZ_WIFI.md): opt-in via
+ * /data/codex/usb_wifi_dongle.conf (ENABLED=0|1, optional COUNTRY=DE),
+ * promoted to ath0 by usb_port_service.sh on Linux 6.18 only. On the stock
+ * 2.6.31 kernel the toggle reports supported:false and a POST never writes
+ * the conf: the feature is shown disabled, never hidden.
+ * ------------------------------------------------------------------------- */
+#ifndef USB_WIFI_LOCK /* tools/wifi5g-test points it into its temp dir */
+#define USB_WIFI_LOCK "/var/run/codex-usb-wifi.lock"
+#endif
+#define USB_PORT_SERVICE "/data/codex/usb_port_service.sh"
+
+struct usb_wifi_state {
+    int supported;
+    int enabled;
+    char radio[16];   /* "usb" when a dongle holds ath0 (ath9 exists), else "builtin" */
+    char driver[64];  /* /sys/class/net/ath0/device/driver basename, when exposed */
+    char chip[64];
+    char country[4];
+};
+
+/* Linux 6.x only: the dongle drivers, firmware and nl80211 stack exist only
+ * in the 6.18 module set. Feature-detected from the running kernel release,
+ * never assumed. */
+static int usb_wifi_supported(void) {
+    char release[128];
+    const char *p;
+    long major = 0;
+    release[0] = 0;
+    read_text(WIFI_OSRELEASE_FILE, release, sizeof(release));
+    release[strcspn(release, "\r\n")] = 0;
+    p = release;
+    if (!*p || !isdigit((unsigned char)*p)) return 0;
+    while (isdigit((unsigned char)*p)) {
+        major = major * 10 + (*p++ - '0');
+        if (major > 1000) return 0;
+    }
+    return major >= 6;
+}
+
+static void read_usb_wifi_state(struct usb_wifi_state *st) {
+    char conf[512], v[64], path[128], link[256];
+    ssize_t n;
+    memset(st, 0, sizeof(*st));
+    st->supported = usb_wifi_supported();
+    if (read_text(USB_WIFI_DONGLE_CONF, conf, sizeof(conf)) > 0) {
+        config_line_value(conf, "ENABLED", v, sizeof(v));
+        st->enabled = strcmp(v, "1") == 0;
+        config_line_value(conf, "COUNTRY", v, sizeof(v));
+        if (wifi_country_valid(v)) snprintf(st->country, sizeof(st->country), "%s", v);
+    }
+    snprintf(st->radio, sizeof(st->radio), "%s",
+             access(USB_WIFI_NET_DIR "/ath9", F_OK) == 0 ? "usb" : "builtin");
+    snprintf(path, sizeof(path), "%s/ath0/device/driver", USB_WIFI_NET_DIR);
+    n = readlink(path, link, sizeof(link) - 1);
+    if (n > 0) {
+        const char *base;
+        link[n] = 0;
+        base = strrchr(link, '/');
+        snprintf(st->driver, sizeof(st->driver), "%s", base ? base + 1 : link);
+        usb_eth_sanitize(st->driver);
+    }
+    if (strcmp(st->driver, "mt76x0u") == 0) snprintf(st->chip, sizeof(st->chip), "MT7610U");
+    else if (strcmp(st->driver, "mt76x2u") == 0) snprintf(st->chip, sizeof(st->chip), "MT7612U");
+    else if (strcmp(st->driver, "rtw88_8822bu") == 0) snprintf(st->chip, sizeof(st->chip), "RTL8822BU");
+    else snprintf(st->chip, sizeof(st->chip), "%s", st->driver);
+}
+
+static void write_usb_wifi_json(FILE *f, const struct usb_wifi_state *st) {
+    fprintf(f, "{\"ok\":true,\"supported\":%s,\"enabled\":%s,\"radio\":",
+        st->supported ? "true" : "false", st->enabled ? "true" : "false");
+    json_write_string(f, st->radio);
+    fputs(",\"driver\":", f);
+    json_write_string(f, st->driver);
+    fputs(",\"chip\":", f);
+    json_write_string(f, st->chip);
+    fputs(",\"country\":", f);
+    json_write_string(f, st->country);
+    fputs("}\n", f);
+}
+
+/* GET /api/usb-wifi: the dongle toggle, the active radio and its driver. */
+void render_usb_wifi_json(int fd) {
+    struct usb_wifi_state st;
+    FILE *f;
+    read_usb_wifi_state(&st);
+    f = send_json_start(fd, "200 OK");
+    if (!f) return;
+    write_usb_wifi_json(f, &st);
+    fclose(f);
+}
+
+/* POST /api/usb-wifi {"enabled": true|false}: writes ENABLED (keeping a
+ * valid COUNTRY=) and, when switching on, kicks the port service; the
+ * promotion itself is bounded and falls back to the built-in radio on any
+ * failure. On a stock kernel: 409 and the conf is never written. */
+void render_usb_wifi_set_json(int fd, const struct request *req) {
+    struct usb_wifi_state st;
+    char conf[640], country[4];
+    int want, lock_fd;
+    FILE *f;
+    want = req->body ? json_top_bool(req->body, "enabled", -1) : -1;
+    if (want < 0 || (req->body && !json_top_member(req->body, "enabled"))) {
+        send_multi_remote_error(fd, "400 Bad Request", "Send {\"enabled\": true|false}.", NULL, NULL);
+        return;
+    }
+    read_usb_wifi_state(&st);
+    if (!st.supported) {
+        send_multi_remote_error(fd, "409 Conflict",
+            "External USB Wi-Fi needs the newer hub kernel.", "supported", "false");
+        return;
+    }
+    lock_fd = open(USB_WIFI_LOCK, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        if (lock_fd >= 0) close(lock_fd);
+        send_multi_remote_error(fd, "409 Conflict", "The hub is already changing this setting.", NULL, NULL);
+        return;
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    snprintf(country, sizeof(country), "%s", st.country);
+    if (country[0])
+        snprintf(conf, sizeof(conf), "ENABLED=%d\nCOUNTRY=%s", want, country);
+    else
+        snprintf(conf, sizeof(conf), "ENABLED=%d", want);
+    if (write_file_atomic(USB_WIFI_DONGLE_CONF, conf, strlen(conf)) != 0) {
+        close(lock_fd);
+        send_multi_remote_error(fd, "500 Internal Server Error", "The setting couldn't be saved.", NULL, NULL);
+        return;
+    }
+    if (want == 1 && access(USB_PORT_SERVICE, X_OK) == 0) {
+        spawn_detached(USB_PORT_SERVICE " wifi >/dev/null 2>&1");
+        spawn_detached(USB_PORT_SERVICE " wifi-watchdog >/dev/null 2>&1");
+    }
+    read_usb_wifi_state(&st);
+    f = send_json_start(fd, "200 OK");
+    if (f) {
+        write_usb_wifi_json(f, &st);
+        fclose(f);
+    }
+    close(lock_fd);
+}
+
 /* GET /api/network-overview: Wi-Fi, both interfaces, the routing table and
  * DNS, from `usb_eth_service.sh overview` (read-only). Loaded by the Wired
  * Ethernet page when shown and every few seconds while open, not on every
@@ -458,7 +601,15 @@ void render_network_overview_json(int fd) {
             json_write_opt_int(f, wifi_int[i][1], v);
         }
         usb_eth_value(out, "wifi_suspended", v, sizeof(v));
-        fprintf(f, ",\"suspended\":%s}", strcmp(v, "1") == 0 ? "true" : "false");
+        fprintf(f, ",\"suspended\":%s", strcmp(v, "1") == 0 ? "true" : "false");
+        usb_eth_value(out, "wifi_radio", v, sizeof(v));
+        fputs(",\"radio\":", f);
+        json_write_string(f, strcmp(v, "usb") == 0 ? "usb" : "builtin");
+        usb_eth_value(out, "wifi_driver", v, sizeof(v));
+        json_write_opt_string(f, "driver", v);
+        usb_eth_value(out, "wifi_chip", v, sizeof(v));
+        json_write_opt_string(f, "chip", v);
+        fputs("}", f);
     } else {
         fputs("null", f);
     }
@@ -512,7 +663,21 @@ void render_network_overview_json(int fd) {
     usb_eth_value(out, "gateway", v, sizeof(v));
     json_write_opt_string(f, "gateway", v);
     usb_eth_value(out, "cloud_blocker", v, sizeof(v));
-    fprintf(f, ",\"cloudBlocker\":%s}\n", strcmp(v, "1") == 0 ? "true" : "false");
+    fprintf(f, ",\"cloudBlocker\":%s", strcmp(v, "1") == 0 ? "true" : "false");
+    /* The USB Wi-Fi dongle toggle and the active radio, same words as
+     * GET /api/usb-wifi (usb_eth_service.sh overview carries the lines). */
+    usb_eth_value(out, "usb_wifi_enabled", v, sizeof(v));
+    fprintf(f, ",\"usbWifi\":{\"enabled\":%s", strcmp(v, "1") == 0 ? "true" : "false");
+    usb_eth_value(out, "usb_wifi_supported", v, sizeof(v));
+    fprintf(f, ",\"supported\":%s", strcmp(v, "1") == 0 ? "true" : "false");
+    usb_eth_value(out, "wifi_radio", v, sizeof(v));
+    fputs(",\"radio\":", f);
+    json_write_string(f, strcmp(v, "usb") == 0 ? "usb" : "builtin");
+    usb_eth_value(out, "wifi_driver", v, sizeof(v));
+    json_write_opt_string(f, "driver", v);
+    usb_eth_value(out, "usb_wifi_country", v, sizeof(v));
+    json_write_opt_string(f, "country", v);
+    fputs("}}\n", f);
     fclose(f);
     free(out);
 }

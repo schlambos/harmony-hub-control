@@ -20,6 +20,9 @@
 #   qemu_test.sh store    clean and second-set boots, corrupted and mislabeled stores
 #   qemu_test.sh capacity stage both Hub sets on a copy of live mtd5 and reclaim space on mtd4
 #   qemu_test.sh wifi3    WPA3/PMF hwsim: WPA2, transition, WPA3-only, hunting-only APs
+#   qemu_test.sh wifi5g   two-radio 5 GHz USB Wi-Fi proof (mac80211_hwsim radios=3: AP,
+#                         built-in, dongle): dongle-absent timeout, promotion to ath0,
+#                         unplug fallback guard, recovery AP on ath9 (wifi5g_check.sh)
 #   qemu_test.sh mtd-rw   tools/mtd-rw on read-only partitions: refusal, mtd5 only, stage, re-verify
 #   qemu_test.sh night    night mode for the front light (#279): the Hub's harmony_pimento.c on
 #                         malta against a stand-in GPIO chip; the filter truth table, the
@@ -776,6 +779,92 @@ EOF
     grep -aE '^(RESULT wifi3_|CASE )' "$R/wifi3.log"
 }
 
+test_wifi5g() {  # Two-radio proof for the 5 GHz USB Wi-Fi userspace
+    # (docs/USB_5GHZ_WIFI.md): the product usb_port_service.sh promotion and
+    # fallback guard plus recovery_ap.sh, on three hwsim radios (AP, built-in,
+    # dongle). No kernel change: radios=3 is a module parameter of the
+    # mac80211_hwsim module already in the rescue set.
+    local fixture="$T/wifi5g-fixture" initrd="$T/wifi5g.cpio"
+    [ -x "$OUT_DIR/qemu-wpa-ap" ] && [ -x "$OUT_DIR/qemu-wpa-cli" ] || { echo "Run build.sh qemu-ap first (needs $OUT_DIR/qemu-wpa-ap and qemu-wpa-cli)" >&2; return 1; }
+    initramfs "$fixture" "$HERE/wifi5g_check.sh" "$initrd" \
+        sh mount mkdir cat chmod sleep insmod ifconfig grep killall udhcpc udhcpd rm seq poweroff ip pidof date wc tr cut awk sed brctl iwconfig cp mv ln sync true dirname basename readlink expr
+    mkdir -p "$fixture/fixture"
+    cp "$OUT_DIR/qemu-wpa-ap" "$fixture/fixture/wpa_supplicant"
+    cp "$OUT_DIR/qemu-wpa-cli" "$fixture/fixture/wpa_cli"
+    cp "$HERE/../../../payload/scripts/usb_port_service.sh" "$HERE/../../../payload/scripts/recovery_ap.sh" "$fixture/fixture/"
+    chmod 755 "$fixture/fixture/wpa_supplicant" "$fixture/fixture/wpa_cli" \
+        "$fixture/fixture/usb_port_service.sh" "$fixture/fixture/recovery_ap.sh"
+    # Optional recovery-hotspot binaries (the recovery case checks the AP
+    # mode and SSID either way; dhcpd/portal are exercised when present).
+    for bin in codex_portal codex_dhcpd; do
+        if [ -f "$OUT_DIR/$bin" ]; then
+            cp "$OUT_DIR/$bin" "$fixture/fixture/$bin"
+            chmod 755 "$fixture/fixture/$bin"
+        fi
+    done
+    cat > "$fixture/fixture/udhcpc.script" <<'EOF'
+#!/bin/sh
+case "$1" in
+    bound|renew)
+        ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+        ;;
+esac
+exit 0
+EOF
+    chmod 755 "$fixture/fixture/udhcpc.script"
+    cat > "$fixture/fixture/udhcpd.conf" <<'EOF'
+start 192.0.2.10
+end 192.0.2.20
+interface wlan1
+option subnet 255.255.255.0
+pidfile /var/run/udhcpd.pid
+lease_file /tmp/udhcpd.leases
+EOF
+    cat > "$fixture/fixture/ap.conf" <<'EOF'
+ctrl_interface=/var/run/wpa_ap
+network={
+	ssid="Wifi5Net"
+	mode=2
+	frequency=2412
+	proto=RSN
+	key_mgmt=WPA-PSK
+	pairwise=CCMP
+	group=CCMP
+	psk="fixture-pass-1"
+}
+EOF
+    cat > "$fixture/fixture/probe.conf" <<'EOF'
+ctrl_interface=/var/run/wpa_probe
+ap_scan=1
+
+network={
+	ssid="Wifi5Net"
+	key_mgmt=WPA-PSK
+	psk="fixture-pass-1"
+}
+EOF
+    cat > "$fixture/fixture/sta.conf" <<'EOF'
+ctrl_interface=/var/run/wpa_supplicant
+ap_scan=1
+
+network={
+	ssid="Wifi5Net"
+	key_mgmt=WPA-PSK
+	psk="fixture-pass-1"
+}
+EOF
+    (cd "$fixture" && find . | cpio -o -H newc --quiet) > "$initrd"
+    python3 "$HERE/qemu_run.py" --log "$R/wifi5g.log" --seconds "${BOOT_SECONDS:-420}" \
+        --finish-on "RESULT wifi5g_done=OK" -- \
+        "${QEMU[@]}" -serial null -serial stdio -initrd "$initrd" \
+        -append "$MEMORY $MTD"
+    local result
+    for result in absent promote fallback recovery; do
+        guest_result "wifi5g_$result" "$R/wifi5g.log" || return 1
+    done
+    grep -aE '^(RESULT wifi5g_|builtin=)' "$R/wifi5g.log"
+}
+
 test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs legacy mmap layout
     initramfs "$T/initramfs-hal" "$HERE/hal_test_init.sh" "$T/hal-initrd.cpio" \
         sh mount umount ls cat grep wc head tail dmesg uname sleep kill chroot mkdir pidof poweroff
@@ -798,6 +887,7 @@ case "${1:-all}" in
     store) test_store ;;
     capacity) test_capacity ;;
     wifi3) test_wifi3 ;;
+    wifi5g) test_wifi5g ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|night|recovery|migration|recovery-ap|store|capacity|wifi3|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|night|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|all" >&2; exit 1 ;;
 esac

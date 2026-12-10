@@ -206,8 +206,15 @@ esac
 
 cat /lib/firmware/$PSKEYS > /tmp/pskeys.psr
 
-# bluetooth address
-cat /sys/class/net/ath0/address | sed 's/\([0-9a-f][0-9a-f]\):\([0-9a-f][0-9a-f]\):\([0-9a-f][0-9a-f]\):\([0-9a-f][0-9a-f]\):\([0-9a-f][0-9a-f]\):\([0-9a-f][0-9a-f]\).*/\&0x0001 = 0x\4 0x\5\6 0x\3 0x\1\2/' >> /tmp/pskeys.psr
+# bluetooth address: derived from the BUILT-IN radio's MAC, never the USB
+# dongle's. With a dongle promoted the built-in is ath9; the saved MAC (written
+# by usb_port_service.sh at promotion) covers the rename window; ath0 is the
+# built-in whenever no dongle is primary. See docs/USB_5GHZ_WIFI.md.
+codex_bt_mac=$(cat /sys/class/net/ath9/address 2>/dev/null)
+[ -n "$codex_bt_mac" ] || codex_bt_mac=$(cat /data/codex/builtin_wifi_mac 2>/dev/null)
+[ -n "$codex_bt_mac" ] || codex_bt_mac=$(cat /sys/class/net/ath0/address 2>/dev/null)
+echo "$codex_bt_mac" | sed 's/\([0-9a-f][0-9a-f]\):\([0-9a-f][0-9a-f]\):\([0-9a-f][0-9a-f]\):\([0-9a-f][0-9a-f]\):\([0-9a-f][0-9a-f]\):\([0-9a-f][0-9a-f]\).*/\&0x0001 = 0x\4 0x\5\6 0x\3 0x\1\2/' >> /tmp/pskeys.psr
+unset codex_bt_mac
 
 # load bluetooth pskeys
 /usr/sbin/bccmd -t bcsp psload -r /tmp/pskeys.psr

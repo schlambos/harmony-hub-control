@@ -60,6 +60,7 @@ void send_bt_devices_download(int fd);
 void load_mqtt(struct mqtt_config *cfg);
 int save_mqtt(const struct mqtt_config *cfg);
 void load_wifi(struct wifi_config *cfg);
+void wifi_configured_country(char *out, size_t outlen);
 int save_wifi(const struct wifi_config *cfg);
 /* 1 when the running hub's supplicant can do SAE/WPA3: the 6.18 initramfs
  * writes WIFI_SAE_MARKER at boot only after verifying the mtd5 module store

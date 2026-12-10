@@ -360,6 +360,18 @@ int wifi_sae_supported(void) {
     return wifi_sae_supported_pure(release, access(WIFI_SAE_MARKER, F_OK) == 0);
 }
 
+/* The regulatory country from usb_wifi_dongle.conf (COUNTRY=DE), validated:
+ * "" when the file, the line or the value is not exactly two uppercase
+ * letters. save_wifi writes it as wpa_supplicant's global country= line. */
+void wifi_configured_country(char *out, size_t outlen) {
+    char raw[512], v[16];
+    out[0] = 0;
+    if (outlen < 3) return;
+    if (read_text(USB_WIFI_DONGLE_CONF, raw, sizeof(raw)) <= 0) return;
+    config_line_value(raw, "COUNTRY", v, sizeof(v));
+    if (wifi_country_valid(v)) snprintf(out, outlen, "%s", v);
+}
+
 void load_wifi(struct wifi_config *cfg) {
     char raw[4096];
     memset(cfg, 0, sizeof(*cfg));
@@ -369,6 +381,16 @@ void load_wifi(struct wifi_config *cfg) {
     if (!cfg->psk[0]) {
         /* WPA3-only profiles carry the credential as sae_password=. */
         parse_wpa_quoted(raw, "sae_password", cfg->psk, sizeof(cfg->psk));
+    }
+    {
+        const char *cs, *ce;
+        if (wifi_find_key_values(raw, "country", &cs, &ce) &&
+            (size_t)(ce - cs) == 2) {
+            char ctry[4];
+            memcpy(ctry, cs, 2);
+            ctry[2] = 0;
+            if (wifi_country_valid(ctry)) snprintf(cfg->country, sizeof(cfg->country), "%s", ctry);
+        }
     }
     cfg->hidden = strstr(raw, "scan_ssid=1") != NULL;
     cfg->open = strstr(raw, "key_mgmt=NONE") != NULL;
@@ -433,6 +455,14 @@ int save_wifi(const struct wifi_config *cfg) {
     if (!f) { close(fd); unlink(WPA_CONFIG ".new"); return -1; }
     fprintf(f, "ctrl_interface=/var/run/wpa_supplicant\n");
     fprintf(f, "ap_scan=1\n");
+    {
+        char country[4];
+        /* The form's country wins; otherwise the dongle conf's COUNTRY=.
+         * Omitted when neither is a valid code: byte-identical stock output. */
+        if (wifi_country_valid(cfg->country)) snprintf(country, sizeof(country), "%s", cfg->country);
+        else wifi_configured_country(country, sizeof(country));
+        if (country[0]) fprintf(f, "country=%s\n", country);
+    }
     if (!cfg->open && security == WIFI_SEC_TRANSITION) {
         /* sae_pwe=2 covers both H2E and hunting-and-pecking routers;
          * sae_check_mfp guards transition mode against picking SAE where
@@ -770,6 +800,11 @@ void handle_wifi(int fd, const struct request *req) {
     /* Absent security field = a legacy caller (or a form from before this
      * setting existed): keep the loaded config's mode, which is WPA2 for
      * every pre-existing stock config. Present-but-unknown is an error. */
+    form_value(req->body, "country", cfg.country, sizeof(cfg.country));
+    if (cfg.country[0] && !wifi_country_valid(cfg.country)) {
+        render_page(fd, "Wi-Fi country must be two uppercase letters (like DE), or blank.");
+        return;
+    }
     form_value(req->body, "security", sec, sizeof(sec));
     if (sec[0]) {
         int s = wifi_security_from_name(sec);
@@ -1084,6 +1119,28 @@ void render_version_json(int fd) {
         int sae = wifi_sae_supported();
         if (sae) fputs(",\"wifi-wpa3\"", f);
         fprintf(f, "],\"wifiSaeSupported\":%s", sae ? "true" : "false");
+    }
+    /* External USB Wi-Fi (5 GHz): 6.18 only, from the running kernel release
+       (routes_network.c usb_wifi_supported, same major>=6 rule without the
+       supplicant marker: the dongle stack is the module set, not the
+       supplicant). Stock hubs omit the feature and report false. */
+    {
+        char release[128];
+        const char *rp;
+        long major = 0;
+        int k6 = 0;
+        release[0] = 0;
+        read_text(WIFI_OSRELEASE_FILE, release, sizeof(release));
+        release[strcspn(release, "\r\n")] = 0;
+        rp = release;
+        if (*rp && isdigit((unsigned char)*rp)) {
+            while (isdigit((unsigned char)*rp)) {
+                major = major * 10 + (*rp++ - '0');
+                if (major > 1000) break;
+            }
+            k6 = major >= 6;
+        }
+        fprintf(f, ",\"usbWifiSupported\":%s", k6 ? "true" : "false");
     }
     /* The protocols a catalog import can add by itself, so an app's preview
      * counts exactly what this hub accepts (apps assume older hubs only have

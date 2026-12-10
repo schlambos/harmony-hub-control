@@ -16,16 +16,30 @@
 # This service mounts that store read-only, loads modules with k6-insmod in load.list
 # order, copies the approved firmware to /lib/firmware first, and unmounts. The hub
 # boots and networks with the set missing, late, removed or corrupt.
-[ -f /etc/melodious-off ] && exit 0
-PATH=/data/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-LOG=${USBPORT_LOG:-/cache/codex-init.log}
+OFF_MARKER=${USBPORT_OFF_MARKER:-/etc/melodious-off}
+[ -f "$OFF_MARKER" ] && exit 0
+PATH=${USBPORT_PATH:-/data/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+LOG=${USBPORT_LOG:-/var/volatile/codex-init.log}
 CONF=${USBPORT_CONF:-/data/codex/usb_port.conf}
+WIFI_CONF=${USBPORT_WIFI_CONF:-/data/codex/usb_wifi_dongle.conf}
+BUILTIN_MAC_FILE=${USBPORT_BUILTIN_MAC_FILE:-/data/codex/builtin_wifi_mac}
+NETSYS=${USBPORT_NETSYS:-/sys/class/net}
+WPA_CONF=${USBPORT_WPA_CONF:-/etc/wpa_supplicant.conf}
+WPA_SUPPLICANT=${USBPORT_WPA_SUPPLICANT:-/usr/sbin/wpa_supplicant}
+NETMONITOR=${USBPORT_NETMONITOR:-/usr/bin/netmonitor}
+WIFI_WAIT=${USBPORT_WIFI_WAIT:-20}
+ASSOC_WAIT=${USBPORT_ASSOC_WAIT:-20}
+WATCH_POLL=${USBPORT_WATCH_POLL:-2}
+FALLBACK_DEBOUNCE=${USBPORT_FALLBACK_DEBOUNCE:-5}
+PROMOTING=${USBPORT_PROMOTING:-/var/run/codex-usb-wifi-promoting}
+WATCH_PID=${USBPORT_WATCH_PID:-/var/run/codex-usb-wifi-watch.pid}
 ROLE_FILE=${USBPORT_ROLE_FILE:-/sys/bus/platform/devices/1b000000.usb/ci_hdrc.0/role}
 STORE=${USBPORT_STORE:-/mnt/k6-dongle}
 INSMOD=${USBPORT_INSMOD:-/data/codex/bin/k6-insmod}
 STATE=${USBPORT_STATE:-/var/run/codex-usb-port.state}
 # the hub's stock BusyBox has no ip applet in PATH; busybox-extra carries it
-if [ -x /data/codex/bin/busybox-extra ]; then IP="/data/codex/bin/busybox-extra ip"; else IP="ip"; fi
+if [ -n "${USBPORT_IP:-}" ]; then IP="$USBPORT_IP"
+elif [ -x /data/codex/bin/busybox-extra ]; then IP="/data/codex/bin/busybox-extra ip"; else IP="ip"; fi
 
 log() { echo "$(date) usb-port: $*" >> "$LOG" 2>/dev/null || true; }
 is_k6() { case "$(uname -r 2>/dev/null)" in 6.*) return 0 ;; *) return 1 ;; esac; }
@@ -40,7 +54,7 @@ set_role() {
 host_feature_enabled() {
   [ "$(cat /data/codex/usb_port.conf 2>/dev/null | sed -n 's/^MODE=//p')" = host ] && return 0
   grep -q '^ENABLED=1$' /data/codex/usb_eth.conf 2>/dev/null && return 0
-  grep -q '^ENABLED=1$' /data/codex/usb_wifi_dongle.conf 2>/dev/null && return 0
+  grep -q '^ENABLED=1$' "$WIFI_CONF" 2>/dev/null && return 0
   grep -q '^ENABLED=1$' /data/codex/usb_ble_dongle.conf 2>/dev/null && return 0
   return 1
 }
@@ -163,27 +177,207 @@ storage_mount() { # strictly optional sink: logs/backups/crash records; never ex
   return 1
 }
 
-wifi_dongle_start() { # Option A: the dongle becomes ath0; the built-in radio is ath9 standby
-  load_group wifi || return 1
+# --- 5 GHz USB Wi-Fi (docs/USB_5GHZ_WIFI.md): Option A naming -------------
+# ath0 is always the primary client. Dongle present+healthy: dongle is ath0,
+# built-in is ath9 (standby + recovery AP). Anything fails: built-in is ath0,
+# byte-for-byte the stock behaviour. Unplugging the dongle is the manual
+# fallback; wifi_watchdog automates the same rename.
+wifi_conf_value() { awk -v k="$1" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$WIFI_CONF" 2>/dev/null; }
+wifi_enabled() { [ "$(wifi_conf_value ENABLED)" = 1 ]; }
+wifi_country() {
+  _c=$(wifi_conf_value COUNTRY)
+  case "$_c" in [ABCDEFGHIJKLMNOPQRSTUVWXYZ][ABCDEFGHIJKLMNOPQRSTUVWXYZ]) echo "$_c" ;; *) echo "" ;; esac
+}
+
+# The built-in radio's MAC is the hub's identity (BT, hub client id, recovery
+# SSID): ath9 when promoted, else the saved MAC, else ath0 (built-in there).
+builtin_mac() {
+  for _f in "$NETSYS/ath9/address" "$BUILTIN_MAC_FILE" "$NETSYS/ath0/address"; do
+    _m=$(cat "$_f" 2>/dev/null)
+    case "$_m" in ??:??:??:??:??:??) echo "$_m"; return 0 ;; esac
+  done
+  return 1
+}
+
+save_builtin_mac() { # $1 = MAC of the built-in radio (ath0 before any rename)
+  [ -n "$1" ] || return 0
+  _old=$(cat "$BUILTIN_MAC_FILE" 2>/dev/null)
+  [ "$_old" = "$1" ] && return 0
+  mkdir -p "$(dirname "$BUILTIN_MAC_FILE")" 2>/dev/null
+  echo "$1" > "$BUILTIN_MAC_FILE" 2>/dev/null && log "wifi: saved built-in MAC $1"
+}
+
+wifi_radio() { [ -e "$NETSYS/ath9" ] && echo usb || echo builtin; }
+wifi_driver() {
+  _d=$(readlink "$NETSYS/ath0/device/driver" 2>/dev/null)
+  echo "${_d##*/}"
+}
+wifi_chip() {
+  case "$(wifi_driver)" in
+    mt76x0u) echo MT7610U ;;
+    mt76x2u) echo MT7612U ;;
+    rtw88_8822bu|rtw88-8822bu) echo RTL8822BU ;;
+    *) wifi_driver ;;
+  esac
+}
+wifi_status_lines() {
+  echo "wifi_radio=$(wifi_radio)"
+  echo "wifi_driver=$(wifi_driver)"
+  echo "wifi_chip=$(wifi_chip)"
+  echo "usb_wifi_enabled=$(wifi_enabled && echo 1 || echo 0)"
+  echo "usb_wifi_country=$(wifi_country)"
+  echo "usb_wifi_supported=$(is_k6 && echo 1 || echo 0)"
+  echo "wifi_builtin_mac=$(builtin_mac)"
+}
+
+# Any wlan* that is not the built-in radio. The built-in is ath0 by then
+# (renamed by /init on 6.18); belt-and-braces: skip ath9k-driven interfaces
+# and the interface carrying the saved built-in MAC.
+find_dongle_iface() {
+  _saved=$(cat "$BUILTIN_MAC_FILE" 2>/dev/null)
+  for _d in "$NETSYS"/wlan*; do
+    [ -e "$_d" ] || continue
+    _drv=$(readlink "$_d/device/driver" 2>/dev/null)
+    case "${_drv##*/}" in ath9k|ath9k_htc) continue ;; esac
+    _m=$(cat "$_d/address" 2>/dev/null)
+    [ -n "$_saved" ] && [ "$_m" = "$_saved" ] && continue
+    echo "${_d##*/}"
+    return 0
+  done
+  return 1
+}
+
+ensure_netmonitor() {
+  pidof netmonitor >/dev/null 2>&1 && return 0
+  [ -x "$NETMONITOR" ] || return 0
+  "$NETMONITOR" >> "$LOG" 2>&1 &
+  log "wifi: netmonitor (re)started"
+}
+
+start_supplicant() { "$WPA_SUPPLICANT" -s -iath0 -c "$WPA_CONF" >> "$LOG" 2>&1 & }
+
+assoc_ok() { # bounded wait for wpa_state=COMPLETED when wpa_cli exists
+  command -v wpa_cli >/dev/null 2>&1 || return 0
   _t=0
-  while [ "$_t" -lt 20 ] && [ ! -e /sys/class/net/wlan1 ] && [ ! -e /sys/class/net/wlan0 ]; do sleep 1; _t=$((_t + 1)); done
-  _dongle=""
-  for _i in wlan1 wlan0; do [ -e "/sys/class/net/$_i" ] && [ "$_i" != ath0 ] && _dongle=$_i; done
-  [ -n "$_dongle" ] || { log "wifi: no dongle interface appeared"; return 1; }
-  [ -e /sys/class/net/ath9 ] && { log "wifi: dongle already primary"; return 0; }
+  while [ "$_t" -lt "$ASSOC_WAIT" ]; do
+    wpa_cli -i ath0 status 2>/dev/null | grep -q '^wpa_state=COMPLETED' && return 0
+    sleep 1; _t=$((_t + 1))
+  done
+  return 1
+}
+
+# Client on ath0 after a rename: supplicant, association, DHCP. $1 = gate:
+# when 1, association/DHCP failure is an error (promotion); when 0 it is
+# only logged (fallback is the last resort and stays up regardless).
+start_client() {
+  start_supplicant
+  sleep 1
+  if [ "$1" = 1 ]; then
+    assoc_ok || { log "wifi: ath0 did not associate within ${ASSOC_WAIT}s"; return 1; }
+    udhcpc -i ath0 -n -q >> "$LOG" 2>&1 || { log "wifi: DHCP on ath0 failed"; return 1; }
+  else
+    udhcpc -i ath0 -n -q >> "$LOG" 2>&1 || log "wifi: DHCP on ath0 failed (supplicant keeps retrying)"
+  fi
+  ensure_netmonitor
+}
+
+wifi_write_state() { # RAM only: what the overview/API reports
+  { echo "wifi_radio=$(wifi_radio)"; echo "wifi_driver=$(wifi_driver)"; } > "$STATE.wifi" 2>/dev/null || true
+}
+
+# Undo a promotion: park the dongle back under its old name ($1, may be
+# empty), built-in ath9 -> ath0, client restarted on the built-in.
+wifi_rollback() {
+  log "wifi: falling back to the built-in radio as ath0"
+  rm -f "$PROMOTING" 2>/dev/null
+  killall wpa_supplicant 2>/dev/null; killall udhcpc 2>/dev/null; sleep 1
+  ifconfig ath0 down 2>/dev/null
+  [ -n "$1" ] && $IP link set ath0 name "$1" 2>>"$LOG"
+  if [ -e "$NETSYS/ath9" ]; then
+    ifconfig ath9 down 2>/dev/null
+    $IP link set ath9 name ath0 2>>"$LOG" || { log "wifi: rename ath9->ath0 failed"; return 1; }
+  fi
+  ifconfig ath0 up 2>/dev/null
+  start_client 0
+  wifi_write_state
+}
+
+wifi_promote() { # promotion only (no module loading): QEMU + tests drive this
+  [ -e "$NETSYS/ath9" ] && { log "wifi: dongle already primary (ath9 present)"; return 0; }
+  _t=0; _dongle=""
+  while [ "$_t" -lt "$WIFI_WAIT" ]; do
+    _dongle=$(find_dongle_iface) && break
+    sleep 1; _t=$((_t + 1))
+  done
+  if [ -z "$_dongle" ]; then
+    log "wifi: no dongle interface within ${WIFI_WAIT}s; built-in stays ath0"
+    pidof wpa_supplicant >/dev/null 2>&1 || start_client 0
+    return 1
+  fi
+  [ -e "$NETSYS/ath0" ] || { log "wifi: no built-in ath0 to stand by; not promoting $_dongle"; return 1; }
+  echo $$ > "$PROMOTING" 2>/dev/null
+  save_builtin_mac "$(cat "$NETSYS/ath0/address" 2>/dev/null)"
   log "wifi: promoting dongle $_dongle to ath0; built-in becomes ath9"
-  killall wpa_supplicant 2>/dev/null; killall udhcpc 2>/dev/null
-  _t=0; while [ "$_t" -lt 10 ] && grep -q wpa_supplicant /proc/*/comm 2>/dev/null; do sleep 1; _t=$((_t + 1)); done
-  sleep 1
+  killall wpa_supplicant 2>/dev/null; killall udhcpc 2>/dev/null; sleep 1
   ifconfig ath0 down 2>/dev/null; ifconfig "$_dongle" down 2>/dev/null; sleep 1
-  $IP link set ath0 name ath9 2>>"$LOG" || { log "wifi: rename ath0->ath9 failed; restoring client"; /usr/sbin/wpa_supplicant -s -iath0 -c /etc/wpa_supplicant.conf & return 1; }
+  if ! $IP link set ath0 name ath9 2>>"$LOG"; then
+    log "wifi: rename ath0->ath9 failed; restoring client on built-in"
+    ifconfig ath0 up 2>/dev/null; start_supplicant; rm -f "$PROMOTING"; return 1
+  fi
   sleep 1
-  _t=0; while [ "$_t" -lt 5 ] && ! $IP link set "$_dongle" name ath0 2>>"$LOG"; do sleep 1; _t=$((_t + 1)); done
-  [ "$_t" -lt 5 ] || { log "wifi: rename dongle->ath0 failed"; $IP link set ath9 name ath0 2>/dev/null; /usr/sbin/wpa_supplicant -s -iath0 -c /etc/wpa_supplicant.conf & return 1; }
+  _t=0
+  while [ "$_t" -lt 5 ] && ! $IP link set "$_dongle" name ath0 2>>"$LOG"; do sleep 1; _t=$((_t + 1)); done
+  if [ "$_t" -ge 5 ]; then
+    log "wifi: rename $_dongle->ath0 failed; rolling back"
+    wifi_rollback ""; return 1
+  fi
   ifconfig ath9 up 2>/dev/null; ifconfig ath0 up 2>/dev/null
-  /usr/sbin/wpa_supplicant -s -iath0 -c /etc/wpa_supplicant.conf >> "$LOG" 2>&1 &
-  udhcpc -i ath0 -n -q 2>>"$LOG" || log "wifi: DHCP on dongle ath0 failed (fallback watchdog keeps built-in in reserve)"
+  rm -f "$PROMOTING" 2>/dev/null
+  if ! start_client 1; then
+    wifi_rollback "$_dongle"; return 1
+  fi
+  wifi_write_state
   log "wifi: dongle is ath0; built-in standby is ath9"
+}
+
+wifi_dongle_start() { # Option A: load the drivers, then promote
+  load_group wifi || return 1
+  wifi_promote
+}
+
+# One fallback pass: ath0 gone while ath9 exists = dongle unplugged or a
+# USB error. Debounced and promotion-aware so a rename in flight (ath0
+# briefly absent by design) never triggers it.
+wifi_fallback_once() {
+  [ -e "$NETSYS/ath9" ] || return 0
+  [ -e "$NETSYS/ath0" ] && { ensure_netmonitor; return 0; }
+  [ -e "$PROMOTING" ] && return 0
+  [ "$FALLBACK_DEBOUNCE" -gt 0 ] && sleep "$FALLBACK_DEBOUNCE"
+  { [ -e "$NETSYS/ath9" ] && [ ! -e "$NETSYS/ath0" ] && [ ! -e "$PROMOTING" ]; } || return 0
+  log "wifi: ath0 disappeared with ath9 present; dongle unplugged or USB error"
+  killall wpa_supplicant 2>/dev/null; killall udhcpc 2>/dev/null; sleep 1
+  ifconfig ath9 down 2>/dev/null
+  $IP link set ath9 name ath0 2>>"$LOG" || { log "wifi: fallback rename ath9->ath0 failed"; return 1; }
+  ifconfig ath0 up 2>/dev/null
+  start_client 0
+  wifi_write_state
+  log "wifi: built-in radio is ath0 again (unplug fallback)"
+}
+
+# Light watchdog: RAM state/log only, no flash writes per tick.
+wifi_watchdog() {
+  if [ -f "$WATCH_PID" ] && kill -0 "$(cat "$WATCH_PID" 2>/dev/null)" 2>/dev/null; then
+    log "wifi: fallback watchdog already running"
+    return 0
+  fi
+  echo $$ > "$WATCH_PID" 2>/dev/null
+  log "wifi: fallback watchdog started (poll ${WATCH_POLL}s)"
+  while [ ! -f "$OFF_MARKER" ] && wifi_enabled; do
+    wifi_fallback_once
+    sleep "$WATCH_POLL"
+  done
+  rm -f "$WATCH_PID" 2>/dev/null
+  log "wifi: fallback watchdog stopped"
 }
 
 eth_start() { # 6.18 bring-up: host role + drivers + DHCP. Wi-Fi is never switched off
@@ -227,8 +421,12 @@ case "${1:-status}" in
   eth) eth_start ;;
   storage) storage_mount ;;
   wifi) wifi_dongle_start ;;
+  wifi-promote) wifi_promote ;;
+  wifi-fallback) wifi_fallback_once ;;
+  wifi-watchdog) wifi_watchdog ;;
+  wifi-status) wifi_status_lines ;;
   ble) ble_dongle_start ;;
   role) role ;;
-  status) echo "role=$(role)"; dongle_dir 2>/dev/null || echo "dongle set: none mounted/found" ;;
-  *) echo "usage: $0 ensure-host|load eth|storage|wifi|ble|storage|wifi|ble|role|status" >&2; exit 2 ;;
+  status) echo "role=$(role)"; wifi_status_lines; dongle_dir 2>/dev/null || echo "dongle set: none mounted/found" ;;
+  *) echo "usage: $0 ensure-host|load eth|storage|wifi|wifi-promote|wifi-fallback|wifi-watchdog|wifi-status|ble|role|status" >&2; exit 2 ;;
 esac

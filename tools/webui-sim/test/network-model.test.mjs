@@ -2,7 +2,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  prefixLength, routeLabel, routeRows, routeTarget, signalLabel, summaryRows, wifiChannel, wifiRows, wifiStateLabel, wiredRows,
+  prefixLength, routeLabel, routeRows, routeTarget, signalLabel, summaryRows, usbWifiDisabled, usbWifiStatus, wifiChannel, wifiRows, wifiStateLabel, wiredRows,
 } from "../public/js/views/network-model.js";
 
 // The shape a hub answers with: Wi-Fi as a 4.15.600 hub reported it, plus an adapter carrying local traffic.
@@ -80,6 +80,27 @@ describe("network overview model", () => {
     assert.equal(off.Signal, undefined);
     assert.equal(wifiStateLabel({ state: "SCANNING" }), "Looking for the network");
     assert.deepEqual(wifiRows({}), [["Wi-Fi", "Not available"]]);
+  });
+
+  it("names the active radio and words the USB Wi-Fi switch", () => {
+    // No radio field (older hub): no Radio row, as before.
+    assert.equal(Object.fromEntries(wifiRows(overview)).Radio, undefined);
+    const usb = Object.fromEntries(wifiRows({ ...overview, wifi: { ...overview.wifi, radio: "usb", driver: "mt76x0u", chip: "MT7610U" } }));
+    assert.equal(usb.Radio, "External USB dongle (MT7610U) \u00b7 mt76x0u");
+    const builtin = Object.fromEntries(wifiRows({ ...overview, wifi: { ...overview.wifi, radio: "builtin", driver: "ath9k", chip: "ath9k" } }));
+    assert.equal(builtin.Radio, "Built-in");
+
+    assert.equal(usbWifiStatus(undefined), "Checking\u2026");
+    assert.equal(usbWifiStatus(null), "Couldn\u2019t check the USB Wi-Fi setting");
+    assert.equal(usbWifiStatus({ supported: true, enabled: false }, "saving"), "Saving\u2026");
+    // Stock hub: shown disabled with the reason, never hidden.
+    assert.equal(usbWifiStatus({ supported: false, enabled: false }), "Needs the newer hub kernel");
+    assert.equal(usbWifiDisabled({ supported: false, enabled: false }), true);
+    assert.equal(usbWifiDisabled({ supported: true, enabled: false }), false);
+    assert.equal(usbWifiStatus({ supported: true, enabled: false }), "Off \u00b7 built-in radio");
+    assert.equal(usbWifiStatus({ supported: true, enabled: true, radio: "usb", chip: "MT7610U" }),
+      "On \u00b7 USB dongle (MT7610U) is the hub\u2019s radio");
+    assert.match(usbWifiStatus({ supported: true, enabled: true, radio: "builtin" }), /built-in radio \(dongle not seen/);
   });
 
   it("describes the adapter and what ties them together", () => {

@@ -435,13 +435,12 @@ static int pairing_host_allowed(const char *host) {
     return (v >> 24) == 10 || (v >> 20) == 0xAC1 || (v >> 16) == 0xC0A8;
 }
 
-/* The hub's client id for registrations: its Wi-Fi MAC, as the engine sends
- * it (the TV binds the cookie to it, and the engine renews with it). */
-static int hub_client_id(char *out, size_t len) {
+/* One MAC file as a validated, lower-cased MAC; 0 when absent/malformed. */
+static int read_mac_file(const char *path, char *out, size_t len) {
     char mac[32];
     size_t i;
     mac[0] = 0;
-    read_text(HUB_CLIENT_ID_FILE, mac, sizeof(mac));
+    if (read_text(path, mac, sizeof(mac)) <= 0) return 0;
     chomp(mac);
     if (strlen(mac) != 17) return 0;
     for (i = 0; i < 17; i++) {
@@ -450,6 +449,18 @@ static int hub_client_id(char *out, size_t len) {
     }
     snprintf(out, len, "%s", mac);
     return 1;
+}
+
+/* The hub's client id for registrations: the BUILT-IN radio's Wi-Fi MAC, as
+ * the engine sends it (the TV binds the cookie to it, and the engine renews
+ * with it). With a USB dongle promoted the built-in is ath9 and ath0 is the
+ * dongle, whose MAC must never become the hub's identity; the saved MAC
+ * (usb_port_service.sh, at promotion) covers the rename window, and ath0 is
+ * the built-in whenever no dongle is primary. */
+static int hub_client_id(char *out, size_t len) {
+    if (read_mac_file(BUILTIN_ATH9_ADDRESS_FILE, out, len)) return 1;
+    if (read_mac_file(BUILTIN_WIFI_MAC_FILE, out, len)) return 1;
+    return read_mac_file(HUB_CLIENT_ID_FILE, out, len);
 }
 
 struct register_values {
