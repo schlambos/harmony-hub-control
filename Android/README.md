@@ -79,6 +79,16 @@ command-line tools and `adb` if they're missing, runs the unit tests,
 builds a debug APK and installs it. Building needs JDK 17 or 21 and
 the Android SDK.
 
+**Which JDK.** The script picks one itself and says which: your
+`JAVA_HOME` when it is a Java 17 or 21, then `/usr/libexec/java_home`,
+then Homebrew's `openjdk@17`, then Android Studio's bundled JBR. It
+goes by the version each one reports, not by the path: a Homebrew
+`openjdk@21` prefix can hold a newer runtime, and the Kotlin compiler
+does not build with it. When nothing usable is installed it stops and
+says so instead of starting a build that cannot work. To point it
+somewhere else, set `MELODIOUS_JDK_CANDIDATES` to a colon-separated
+list of java homes.
+
 **What it does.** The app finds the hub with SSDP and then a scan of
 the subnet, or you type its address. It uses the same API on port
 8080, plus the hub's WebSocket on port 8088 for live state and

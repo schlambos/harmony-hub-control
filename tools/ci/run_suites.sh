@@ -48,6 +48,7 @@ desktop|node --test desktop/test/*.test.mjs
 hygiene|node tools/shipped_copy_hygiene.mjs
 shell-smoke|node tools/harmony_shell_smoke.mjs
 payload-inventory|node tools/payload_bin_inventory.mjs --check
+android-jdk|python3 -m unittest discover -s tools/android-jdk-test
 repin-absorb|python3 -m unittest tools/ci/test_repin_absorb.py
 log-paths|python3 -m unittest tools/ci/test_log_paths.py
 breadcrumb|python3 -m unittest tools/ci/test_breadcrumb.py
