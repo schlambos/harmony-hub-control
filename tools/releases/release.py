@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_NAME = "melodious-update.json"
 SUMS_NAME = "SHA256SUMS.txt"
 SCHEMA = 1
+HUB_BREADCRUMB = "payload/scripts/codex_breadcrumb.sh"
 
 # Certificate SHA-256 of the Android release key (~/.android/melodious-release.jks).
 ANDROID_RELEASE_CERT = "7a766509ca8424065c5f6c7ae4214369862a5a18881ee00e434c9f833e0bd2de"
@@ -56,6 +57,7 @@ HUB_FILES = {
     "payload/scripts/init.sh": ("/data/codex/init.sh", "755", 3),
     "payload/scripts/offline_egress_guard.sh": ("/data/codex/offline_egress_guard.sh", "755", 3),
     "payload/scripts/recovery_ap.sh": ("/data/codex/recovery_ap.sh", "755", 3),
+    "payload/scripts/codex_breadcrumb.sh": ("/data/codex/codex_breadcrumb.sh", "755", 3),
     "payload/scripts/androidtv_service.sh": ("/data/codex/androidtv_service.sh", "755", 3),
     "payload/scripts/webos_service.sh": ("/data/codex/webos_service.sh", "755", 3),
     "payload/androidtv/input-presets.json": ("/data/codex/androidtv-input-presets.json", "644", 3),
@@ -211,8 +213,12 @@ def hub_zip_files(zip_path: Path, version: str) -> tuple[list[dict], str]:
                 "path": rel, "dest": dest, "mode": mode, "tier": tier,
                 "size": len(data), "sha256": sha256_bytes(data),
             })
-    missing = sorted(set(HUB_FILES) - seen) + sorted(HUB_INSTALLER_HELPERS - set(contents))
-    if tuple(map(int, version.partition("-")[0].split("."))) >= (2, 5, 0):
+    base_version = tuple(map(int, version.partition("-")[0].split(".")))
+    required = set(HUB_FILES)
+    if base_version < (2, 6, 0):
+        required.remove(HUB_BREADCRUMB)
+    missing = sorted(required - seen) + sorted(HUB_INSTALLER_HELPERS - set(contents))
+    if base_version >= (2, 5, 0):
         missing.extend(sorted(HUB_PATCH_INPUTS - contents.keys()))
     if missing:
         raise ReleaseError(f"{zip_path.name}: missing payload files {', '.join(missing)}")
