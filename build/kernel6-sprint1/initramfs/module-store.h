@@ -187,6 +187,21 @@ static void load_embedded_recovery(void)
 				continue;
 			snprintf(path, sizeof(path), CACHE_ROOT "/kernel6/sets/%s/wpa_supplicant",
 				 entry.d_name);
+			/* A damaged set's file copies fine but cannot run; only borrow
+			 * a file that is at least an ELF image, and keep looking. */
+			{
+				char magic[4];
+				int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+				if (fd < 0 || read(fd, magic, sizeof(magic)) != (int)sizeof(magic) ||
+				    magic[0] != 0x7f || magic[1] != 'E' || magic[2] != 'L' ||
+				    magic[3] != 'F') {
+					if (fd >= 0)
+						close(fd);
+					continue;
+				}
+				close(fd);
+			}
 			if (copy_resource(path, RAM_SUPPLICANT, 0755) == 0) {
 				log_message("recovery: WPA2 supplicant borrowed from a staged set on mtd5");
 				break;

@@ -21,6 +21,10 @@
 #   qemu_test.sh capacity stage both Hub sets on a copy of live mtd5 and reclaim space on mtd4
 #   qemu_test.sh wifi3    WPA3/PMF hwsim: WPA2, transition, WPA3-only, hunting-only APs
 #   qemu_test.sh mtd-rw   tools/mtd-rw on read-only partitions: refusal, mtd5 only, stage, re-verify
+#   qemu_test.sh night    night mode for the front light (#279): the Hub's harmony_pimento.c on
+#                         malta against a stand-in GPIO chip; the filter truth table, the
+#                         "Find my hub" bypass, restore on off, and the saved setting across
+#                         reboots (applied by the real /init from /data/codex/night_mode.conf)
 #   qemu_test.sh all      fs and rw; the recovery mode also needs the test-only binaries below
 #
 # BACKUP (read-only mount in docker.sh) holds mtd0.bin..mtd6.bin and SHA256SUMS.txt.
@@ -418,10 +422,14 @@ EOF
 
 test_store() {
     local base="$T/store-base.bin" one="$T/store-one.bin" two="$T/store-two.bin"
-    local id next fixture="$T/store-bundle" mode flash log modules
+    local id next fixture="$T/store-bundle" mode flash log modules rescue_modules
     local secs="${BOOT_SECONDS:-85}"
     id=$(cat "$OUT_DIR/qemu-module-id")
     modules=$(tar -xOf "$OUT_DIR/qemu-modules.tar" "$id/load.list" | wc -l)
+    # build.sh snapshots rescue.list (the embedded recovery set in the image)
+    # before appending the Malta pimento test modules to load.list, so the
+    # embedded set is the module set minus those two test-rig modules.
+    rescue_modules=$(tar -xOf "$OUT_DIR/qemu-modules.tar" "$id/load.list" | grep -vc '^harmony_pimento')
     flash_image "$base"
     cache_fixture store-stage-first "$base" "$one" credentials "$OUT_DIR/qemu-modules.tar"
 
@@ -469,7 +477,7 @@ test_store() {
             -device loader,file="$flash",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_BOTH_RW"
         grep -aF "refused module store: missing, damaged or mismatched set $id" "$log"
         grep -aF 'using embedded Wi-Fi recovery' "$log"
-        grep -aE "embedded recovery: ($modules) of \1 modules loaded from /rescue" "$log"
+        grep -aE "embedded recovery: ($rescue_modules) of \1 modules loaded from /rescue" "$log"
         ! grep -aq 'module .* failed' "$log" || return 1
         ! grep -aq 'verified on mtd5\|handing over to stock' "$log" || return 1
         for result in no_data_layer rescue_modules recovery_wifi recovery_dhcp recovery_ssh; do
@@ -524,6 +532,84 @@ test_mtd_rw() {  # tools/mtd-rw (malta build, tools/mtd-rw/build.sh malta) on re
         tee "$R/mtdrw-partitions.txt"
     [ "$(grep -c CHANGED "$R/mtdrw-partitions.txt")" = 1 ] && grep -q '^mtd5 CHANGED' "$R/mtdrw-partitions.txt"
     echo 'RESULT mtd_rw_only_mtd5_changed=OK'
+}
+
+# Night mode (#279). The module set carries harmony_pimento_qemu (stand-in GPIOs) and the Hub's
+# harmony_pimento, both loaded by the real /init. Boot 1 drives the driver's sysfs files from the
+# guest shell and saves night_mode.conf as Melodious does; boot 2 must come up with night mode
+# already on, before any hal write (the /init log line, then the sysfs value); boot 3 starts from
+# a conf holding 0 and must come up with the light normal. The typed checks print O""K so a
+# wrapped echo of the command can never pass for the result.
+test_night() {
+    local secs="${BOOT_SECONDS:-150}"
+    local kargs="mem=64M console=ttyS1 $MTD_DATA_RW rdinit=/init"
+    local find='P=$(for d in /sys/class/input/input*; do [ "$(cat $d/name)" = Pimento ] && echo $d; done); L=/sys/devices/pimento_qemu/lit'
+    local all='0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15'
+    flash_image "$T/flash-night-base.bin"
+    cache_fixture night-cache "$T/flash-night-base.bin" "$T/flash-night1.bin" stage "$OUT_DIR/qemu-modules.tar"
+    rm -f "$T"/flash-night{1,2,3}.after
+    python3 "$HERE/qemu_run.py" --log "$R/night-boot1.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT night_boot1_done=OK" \
+        --send '+20:\r' --send "+22:$find; ls \$P/night_mode \$P/led_find \$P/led_shown \$P/led \$L > /dev/null && echo RESULT driver_files=O\"\"K\\r" \
+        --send "+24:ok=1; for v in $all; do echo \$v > \$P/led; [ \"\$(cat \$P/led_shown)\" = \$v ] || ok=0; done; [ \$ok = 1 ] && [ \"\$(cat \$P/night_mode)\" = 0 ] && echo RESULT normal_identity=O\"\"K\\r" \
+        --send "+26:echo 1 > \$P/night_mode; ok=1; for v in $all; do echo \$v > \$P/led; case \" 1 3 10 15 \" in *\" \$v \"*) w=\$v;; *) w=0;; esac; [ \"\$(cat \$P/led_shown)\" = \$w ] || ok=0; done; [ \$ok = 1 ] && [ \"\$(cat \$P/night_mode)\" = 1 ] && echo RESULT night_table=O\"\"K\\r" \
+        --send "+28:echo 4 > \$P/led; sleep 1; a=\$(cat \$L); echo 6 > \$P/led; echo 9 > \$P/led; sleep 2; b=\$(cat \$L); [ \"\$a\" = \"\$b\" ] && case \"\$a\" in \"red=dark green=dark\"*) echo RESULT night_dark_steady=O\"\"K;; esac\\r" \
+        --send "+30:echo 1 > \$P/led; sleep 1; case \"\$(cat \$L)\" in \"red=lit green=dark\"*) echo RESULT night_error_red=O\"\"K;; esac\\r" \
+        --send "+32:echo 3 > \$P/led; a=\$(cat \$L); sleep 2; b=\$(cat \$L); [ \"\$a\" != \"\$b\" ] && echo RESULT night_pairing_blinks=O\"\"K\\r" \
+        --send "+34:echo 4 > \$P/led; echo 3 > \$P/led_find; [ \"\$(cat \$P/led_shown)\" = 3 ] && [ \"\$(cat \$P/led_find)\" = 3 ] && a=\$(cat \$L) && sleep 2 && b=\$(cat \$L) && [ \"\$a\" != \"\$b\" ] && echo RESULT find_bypass=O\"\"K\\r" \
+        --send "+36:echo 9 > \$P/led; [ \"\$(cat \$P/led_shown)\" = 3 ] && echo RESULT find_wins_over_hal=O\"\"K\\r" \
+        --send "+38:echo 0 > \$P/led_find; [ \"\$(cat \$P/led_shown)\" = 0 ] && [ \"\$(cat \$P/led_find)\" = 0 ] && echo RESULT find_cancel=O\"\"K\\r" \
+        --send "+40:echo 3 > \$P/led_find; sleep 12; [ \"\$(cat \$P/led_find)\" = 0 ] && [ \"\$(cat \$P/led_shown)\" = 0 ] && echo RESULT find_expires=O\"\"K\\r" \
+        --send "+42:echo 4 > \$P/led; echo 0 > \$P/night_mode; [ \"\$(cat \$P/led_shown)\" = 4 ] && [ \"\$(cat \$P/led)\" = 4 ] && case \"\$(cat \$L)\" in \"red=dark green=lit\"*) echo RESULT restore_on_off=O\"\"K;; esac\\r" \
+        --send "+44:echo 16 > \$P/led_find 2> /dev/null || echo RESULT find_rejects_16=O\"\"K\\r" \
+        --send "+46:mkdir -p /data/codex && echo 1 > /data/codex/night_mode.conf && echo RESULT conf_written=O\"\"K; echo RESULT night_boot1_done=O\"\"K\\r" \
+        --pmemsave "$FLASH_ADDR:0x1000000:$T/flash-night1.after" -- \
+        "${QEMU[@]}" -serial null -serial stdio \
+        -device loader,file="$T/flash-night1.bin",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+    python3 "$HERE/qemu_run.py" --log "$R/night-boot2.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT night_boot2_done=OK" \
+        --send '+20:\r' \
+        --send "+22:$find; [ \"\$(cat \$P/night_mode)\" = 1 ] && echo RESULT persisted_night_mode=O\"\"K\\r" \
+        --send "+24:echo 4 > \$P/led; echo 6 > \$P/led; [ \"\$(cat \$P/led_shown)\" = 0 ] && case \"\$(cat \$L)\" in \"red=dark green=dark\"*) echo RESULT persisted_dark=O\"\"K;; esac\\r" \
+        --send "+26:echo 1 > \$P/led; [ \"\$(cat \$P/led_shown)\" = 1 ] && echo RESULT persisted_error_red=O\"\"K\\r" \
+        --send "+28:echo 0 > /data/codex/night_mode.conf && echo RESULT conf_cleared=O\"\"K; echo RESULT night_boot2_done=O\"\"K\\r" \
+        --pmemsave "$FLASH_ADDR:0x1000000:$T/flash-night2.after" -- \
+        "${QEMU[@]}" -serial null -serial stdio \
+        -device loader,file="$T/flash-night1.after",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+    python3 "$HERE/qemu_run.py" --log "$R/night-boot3.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT night_boot3_done=OK" \
+        --send '+20:\r' \
+        --send "+22:$find; [ \"\$(cat \$P/night_mode)\" = 0 ] && echo RESULT conf_zero_is_off=O\"\"K\\r" \
+        --send "+24:echo 4 > \$P/led; [ \"\$(cat \$P/led_shown)\" = 4 ] && case \"\$(cat \$L)\" in \"red=dark green=lit\"*) echo RESULT normal_light_after_off=O\"\"K;; esac; echo RESULT night_boot3_done=O\"\"K\\r" \
+        --pmemsave "$FLASH_ADDR:0x1000000:$T/flash-night3.after" -- \
+        "${QEMU[@]}" -serial null -serial stdio \
+        -device loader,file="$T/flash-night2.after",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+    # the guest log ends at a shell prompt without a newline: start a new line for ^RESULT
+    printf '\n' >> "$R/night-boot3.log"
+    python3 - "$T/flash-night1.after" "$T/flash-night3.after" <<'EOF' | tee -a "$R/night-boot3.log"
+import sys
+a, b = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
+parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0xf0000), (0x1f0000, 0x400000),
+         (0x5f0000, 0x500000), (0xaf0000, 0x500000), (0xff0000, 0x10000)]
+changed = [i for i, (o, s) in enumerate(parts) if a[o:o + s] != b[o:o + s]]
+print(f"RESULT night_only_data_changed={'OK' if changed == [4] else 'NO ' + str(changed)}")
+EOF
+    grep -aE '^RESULT |sprint1c-init: (night|ERROR: cannot enable)' "$R/night-boot1.log" "$R/night-boot2.log" "$R/night-boot3.log"
+    local r
+    for r in driver_files normal_identity night_table night_dark_steady night_error_red night_pairing_blinks \
+             find_bypass find_wins_over_hal find_cancel find_expires restore_on_off find_rejects_16 conf_written; do
+        grep -aq "^RESULT $r=OK" "$R/night-boot1.log" || { echo "FAIL: $r" >&2; return 1; }
+    done
+    for r in persisted_night_mode persisted_dark persisted_error_red conf_cleared; do
+        grep -aq "^RESULT $r=OK" "$R/night-boot2.log" || { echo "FAIL: $r" >&2; return 1; }
+    done
+    grep -aq 'night mode on (the front light shows errors and pairing only)' "$R/night-boot2.log" ||
+        { echo "FAIL: /init did not apply night mode in boot 2" >&2; return 1; }
+    for r in conf_zero_is_off normal_light_after_off night_only_data_changed; do
+        grep -aq "^RESULT $r=OK" "$R/night-boot3.log" || { echo "FAIL: $r" >&2; return 1; }
+    done
+    grep -aq 'night mode on' "$R/night-boot1.log" "$R/night-boot3.log" && { echo "FAIL: night mode applied without a conf" >&2; return 1; }
+    echo 'RESULT night_mode_all=OK'
 }
 
 test_wifi3() {  # WPA3/PMF on mac80211_hwsim with the wolfSSL supplicant from the
@@ -702,6 +788,7 @@ test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs lega
 
 case "${1:-all}" in
     hal) test_hal ;;
+    night) test_night ;;
     mtd-rw) test_mtd_rw ;;
     fs) test_fs ;;
     boot|rw) test_rw ;;
@@ -712,5 +799,5 @@ case "${1:-all}" in
     capacity) test_capacity ;;
     wifi3) test_wifi3 ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|recovery|migration|recovery-ap|store|capacity|wifi3|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|night|recovery|migration|recovery-ap|store|capacity|wifi3|all" >&2; exit 1 ;;
 esac

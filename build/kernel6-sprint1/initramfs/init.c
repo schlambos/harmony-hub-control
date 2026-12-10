@@ -31,9 +31,15 @@ static int kmsg;
 static void log_message(const char *message)
 {
 	char line[160];
+	int fd;
 
 	snprintf(line, sizeof(line), "sprint1c-init: %s\n", message);
-	write(kmsg >= 0 ? kmsg : 2, line, strlen(line));
+	/* Linux devkmsg_write ratelimits each open /dev/kmsg fd to 10 writes per 5 s;
+	 * open fresh so >10 boot messages never silently disappear from dmesg. */
+	fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+	write(fd >= 0 ? fd : (kmsg >= 0 ? kmsg : 2), line, strlen(line));
+	if (fd >= 0)
+		close(fd);
 }
 
 static void require(int result, const char *operation)
@@ -338,10 +344,17 @@ static void start_heartbeat(void)
 }
 
 /* Recovery serial console only, and it asks for a login: no passwordless root
- * shell on the USB port (Sprint 2, A2). Never started on a normal boot. */
+ * shell on the USB port (Sprint 2, A2). Never started on a normal boot.
+ * Only the QEMU test kernel (K6_MALTA_TEST, never built into the Hub image)
+ * skips login on ttyS1 so automated guest checks can drive the shell. */
 static void start_getty(char *tty)
 {
+#ifdef K6_MALTA_TEST
+	char *const args[] = { "/sbin/getty", "-n", "-l", "/bin/sh",
+			       "115200", tty, NULL };
+#else
 	char *const args[] = { "/sbin/getty", "115200", tty, NULL };
+#endif
 	pid_t supervisor = fork();
 
 	require(supervisor, "fork serial console supervisor");
@@ -383,6 +396,46 @@ static int copy_data_resource(const char *name, const char *destination, mode_t 
 	}
 	snprintf(path, sizeof(path), "/data/%s", name);
 	return copy_resource(path, destination, mode);
+}
+
+/*
+ * Night mode for the front light (#279). The Melodious hub API keeps the setting in
+ * /data/codex/night_mode.conf (1 = on; written only when it changes). Re-apply it as soon as the
+ * Pimento driver is loaded, so the light does not show green through the boot. No file, or a
+ * kernel without the driver's night_mode file, leaves the light as hal drives it. Stock hal
+ * knows nothing about it. The data partition is still mounted raw here: the file is in
+ * upper/ once migrated, or at the top level of an unmigrated partition.
+ */
+#define NIGHT_MODE_CONF "data/codex/night_mode.conf"
+
+static void apply_night_mode(void)
+{
+	char path[96], on = 0;
+	struct statx upper;
+	int fd, i, n;
+
+	if (lookup_entry("/data/upper", &upper) == 1 && S_ISDIR(upper.stx_mode))
+		fd = open("/data/upper/" NIGHT_MODE_CONF, O_RDONLY | O_CLOEXEC);
+	else
+		fd = open("/data/" NIGHT_MODE_CONF, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	n = read(fd, &on, 1);
+	close(fd);
+	if (n != 1 || on != '1')
+		return;
+	/* input0 on the Hub; malta has PS/2 devices ahead of the test rig's Pimento */
+	for (i = 0; i < 16; i++) {
+		snprintf(path, sizeof(path), "/sys/class/input/input%d/night_mode", i);
+		fd = open(path, O_WRONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		n = write(fd, "1\n", 2);
+		close(fd);
+		log_message(n == 2 ? "night mode on (the front light shows errors and pairing only)" :
+				     "ERROR: cannot enable night mode");
+		return;
+	}
 }
 
 static int mount_data_rw(void)
@@ -616,6 +669,7 @@ int main(int argc, char **argv)
 		recovery_root(data_mounted, 0, 0, malta, 0);
 	}
 	log_message("mounted stock squashfs with the data partition (mtd4) as the writable upper layer");
+	apply_night_mode();
 	/* Sprint 2 (A6): /cache never lands on flash. Logitech's crash logs and OTA staging
 	 * wrote into /cache, which was mtd4's upper layer; give the running system a RAM
 	 * /cache instead (USB storage, when present, is offered by the storage service). */
@@ -664,9 +718,9 @@ int main(int argc, char **argv)
 
 	usb_role_gadget();
 	start_heartbeat();
+	log_message("handing over to stock /sbin/init");
 	if (malta)
 		start_getty("ttyS1");
-	log_message("handing over to stock /sbin/init");
 	/* The UART is the CSR8811 Bluetooth link (stock U-Boot passes console=none). The kernel's
 	 * early console still prints there, and its messages break bccmd/hciattach's BCSP: from
 	 * here on only emergencies reach the console (dmesg -n 1). dmesg/logread keep everything. */

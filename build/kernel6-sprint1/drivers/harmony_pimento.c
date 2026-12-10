@@ -23,6 +23,18 @@
  *   /sys/class/input/input0/button: 1 while the Pair button is pressed (build/kernel6/rc.sh,
  *       factory reset at boot; not stock)
  *
+ * Night mode (issue #279), not stock; hal never touches these and led is unchanged:
+ *   night_mode (rw, 0/1): while 1, the light shows only the values in PIMENTO_NIGHT_SHOW
+ *       (harmony_pimento_policy.h has the table of what hal writes): red errors (1, 10), the
+ *       pairing blink (3) and factory mode (15). Everything else, including the green
+ *       idle state and the IR-fire flash, is dark. The last value hal wrote is kept, so
+ *       turning night mode off shows it again at once.
+ *   led_find (rw, 0-15): "Find my hub". Writing shows that pattern for 10 s whatever night
+ *       mode says, then returns to the hal state; 0 cancels. Reads the running override (0
+ *       when none). Only Melodious writes it.
+ *   led_shown (ro): the value the light shows now (led after the night mode filter and
+ *       the led_find override).
+ *
  * GPIOs read from a stock Hub: button GPIO 11 (low when pressed), red GPIO 1 and green GPIO 17
  * (both lit when low).
  *
@@ -40,6 +52,8 @@
 #include <linux/platform_device.h>
 #include <linux/timer.h>
 
+#include "harmony_pimento_policy.h"
+
 #define PIMENTO_KEY	30
 #define FAST_MS		125
 #define SLOW_MS		500
@@ -50,9 +64,13 @@ enum { UNLIT, SOLID, FAST, SLOW };
 struct pimento {
 	struct input_dev *input;
 	struct gpio_desc *button, *red, *green;
-	struct timer_list timer;
+	struct timer_list timer, find_timer;
 	spinlock_t lock;
-	int value;		/* last written led value */
+	int value;		/* last value hal wrote to led */
+	int shown;		/* what the light shows: led after night mode and led_find */
+	bool night;		/* night_mode */
+	bool find_active;	/* led_find override running */
+	int find_value;
 	int red_mode, green_mode;
 	void __iomem *gpio_in;	/* 0x18040000, printed in the tde "Reg:" field as stock did */
 	int usbdcp;
@@ -103,6 +121,31 @@ static void pimento_timer(struct timer_list *t)
 	spin_unlock_irqrestore(&p->lock, flags);
 }
 
+/* Start the pattern for the value the light shows now. Caller holds p->lock. */
+static void pimento_show(struct pimento *p)
+{
+	int v = pimento_shown_value(p->value, p->night, p->find_active, p->find_value);
+
+	p->shown = v;
+	p->red_mode = v & 3;
+	p->green_mode = (v >> 2) & 3;
+	p->tick = 0;
+	pimento_apply(p);
+	if (pimento_flashing(p))
+		mod_timer(&p->timer, jiffies + msecs_to_jiffies(FAST_MS));
+}
+
+static void pimento_find_timer(struct timer_list *t)
+{
+	struct pimento *p = timer_container_of(p, t, find_timer);
+	unsigned long flags;
+
+	spin_lock_irqsave(&p->lock, flags);
+	p->find_active = false;
+	pimento_show(p);
+	spin_unlock_irqrestore(&p->lock, flags);
+}
+
 static ssize_t led_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct pimento *p = input_get_drvdata(to_input_dev(dev));
@@ -120,20 +163,88 @@ static ssize_t led_store(struct device *dev, struct device_attribute *attr, cons
 	ret = kstrtoint(buf, 0, &v);
 	if (ret)
 		return ret;
-	if (v < 0 || v > 15)
+	if (v < 0 || v > PIMENTO_LED_MAX)
 		return -EINVAL;
 	spin_lock_irqsave(&p->lock, flags);
 	p->value = v;
-	p->red_mode = v & 3;
-	p->green_mode = (v >> 2) & 3;
-	p->tick = 0;
-	pimento_apply(p);
-	if (pimento_flashing(p))
-		mod_timer(&p->timer, jiffies + msecs_to_jiffies(FAST_MS));
+	pimento_show(p);
 	spin_unlock_irqrestore(&p->lock, flags);
 	return count;
 }
 static DEVICE_ATTR_RW(led);
+
+static ssize_t led_shown_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct pimento *p = input_get_drvdata(to_input_dev(dev));
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(p->shown));
+}
+static DEVICE_ATTR_RO(led_shown);
+
+static ssize_t night_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct pimento *p = input_get_drvdata(to_input_dev(dev));
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(p->night));
+}
+
+static ssize_t night_mode_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct pimento *p = input_get_drvdata(to_input_dev(dev));
+	unsigned long flags;
+	bool on;
+	int ret;
+
+	ret = kstrtobool(buf, &on);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&p->lock, flags);
+	if (p->night != on) {
+		p->night = on;
+		pimento_show(p);
+	}
+	spin_unlock_irqrestore(&p->lock, flags);
+	return count;
+}
+static DEVICE_ATTR_RW(night_mode);
+
+static ssize_t led_find_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct pimento *p = input_get_drvdata(to_input_dev(dev));
+	unsigned long flags;
+	int v;
+
+	spin_lock_irqsave(&p->lock, flags);
+	v = p->find_active ? p->find_value : 0;
+	spin_unlock_irqrestore(&p->lock, flags);
+	return sysfs_emit(buf, "%d\n", v);
+}
+
+static ssize_t led_find_store(struct device *dev, struct device_attribute *attr, const char *buf,
+			      size_t count)
+{
+	struct pimento *p = input_get_drvdata(to_input_dev(dev));
+	unsigned long flags;
+	int v, ret;
+
+	ret = kstrtoint(buf, 0, &v);
+	if (ret)
+		return ret;
+	if (v < 0 || v > PIMENTO_LED_MAX)
+		return -EINVAL;
+	spin_lock_irqsave(&p->lock, flags);
+	p->find_active = v != 0;
+	p->find_value = v;
+	if (v)
+		mod_timer(&p->find_timer, jiffies + msecs_to_jiffies(PIMENTO_FIND_MS));
+	else
+		timer_delete(&p->find_timer);
+	pimento_show(p);
+	spin_unlock_irqrestore(&p->lock, flags);
+	return count;
+}
+static DEVICE_ATTR_RW(led_find);
 
 static ssize_t tde_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -185,6 +296,9 @@ static DEVICE_ATTR_RO(button);
 
 static struct attribute *pimento_attrs[] = {
 	&dev_attr_led.attr,
+	&dev_attr_night_mode.attr,
+	&dev_attr_led_find.attr,
+	&dev_attr_led_shown.attr,
 	&dev_attr_tde.attr,
 	&dev_attr_usbdcp.attr,
 	&dev_attr_button.attr,
@@ -223,6 +337,7 @@ static int pimento_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	spin_lock_init(&p->lock);
 	timer_setup(&p->timer, pimento_timer, 0);
+	timer_setup(&p->find_timer, pimento_find_timer, 0);
 
 	p->button = devm_gpiod_get(dev, "button", GPIOD_IN);
 	if (IS_ERR(p->button))
@@ -279,6 +394,7 @@ static void pimento_remove(struct platform_device *pdev)
 	free_irq(p->irq, p);
 	input_unregister_device(p->input);
 	timer_shutdown_sync(&p->timer);
+	timer_shutdown_sync(&p->find_timer);
 }
 
 static const struct of_device_id pimento_of_match[] = {

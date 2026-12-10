@@ -254,6 +254,7 @@ build_initramfs() {
     local list="$b/sprint1c-initramfs.list" module
     local init_extra=()
     if [ "$variant" = cut ]; then init_extra=(-DK6_MIGRATION_CUT_TEST); fi
+    case "$b" in */build-malta) init_extra+=(-DK6_MALTA_TEST) ;; esac
     cp "$HERE/initramfs/init.list" "$b/sprint1c-initramfs.list"
     cp "$HERE/initramfs/recovery.sh" "$b/sprint1f-recovery.sh"
     if [ -n "$set_dir" ]; then
@@ -530,6 +531,14 @@ build_malta() {
         > "$b/build.log" 2>&1 || { grep -n -m 30 -i "error" "$b/build.log" >&2; exit 1; }
     # Same selection as the Hub's recovery set: the Wi-Fi driver (hwsim for ath9k) with its
     # dependency closure, plus the CCMP crypto templates requested by name at association.
+    # The Hub's harmony_pimento.c, unchanged, with a stand-in for the AR9330 GPIOs
+    # (qemu/pimento/), so qemu_test.sh night drives the real driver's sysfs files.
+    local ps="$b/pimento-src"
+    rm -rf "$ps" && mkdir -p "$ps"
+    cp "$HERE/qemu/pimento/Makefile" "$HERE/qemu/pimento/harmony_pimento_qemu.c" \
+       "$HERE/drivers/harmony_pimento.c" "$HERE/drivers/harmony_pimento_policy.h" "$ps/"
+    "${mk[@]}" M="$ps" MO="$b/pimento-ko" modules \
+        > "$b/pimento.log" 2>&1 || { tail -n 30 "$b/pimento.log" >&2; exit 1; }
     local st="$b/module-stage" rel
     rel="$(cat "$b/include/config/kernel.release")"
     rm -rf "$st" "$dir" && mkdir -p "$dir"
@@ -565,6 +574,12 @@ print('qemu modules: ' + ' '.join(names))
 EOF
     cp "$WORK/sprint1c-wpa_supplicant" "$dir/wpa_supplicant"
     cp "$dir/load.list" "$b/rescue.list"
+    # Loaded by /init like the Hub's modules, after the rescue list was taken (the embedded
+    # recovery set stays the Wi-Fi stack alone).
+    for module in harmony_pimento_qemu harmony_pimento; do
+        "${CROSS}strip" --strip-debug -o "$dir/$module.ko" "$b/pimento-ko/$module.ko"
+        echo "$module.ko" >> "$dir/load.list"
+    done
     package_modules "$dir" qemu
     if [ "$variant" = cut ]; then output="$OUT_DIR/vmlinux-malta-migration-cut"; fi
     build_initramfs "$b" "$dir" "$variant"
