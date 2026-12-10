@@ -70,7 +70,7 @@ object GitHubReleases {
             val tag = rel.str("tag_name") ?: continue
             if (!tag.startsWith("v")) continue
             val version = tag.removePrefix("v")
-            val parsed = ReleaseVersion.parse(version) ?: continue
+            val parsed = ReleaseVersion.parse(version)?.takeIf { it.rc == null } ?: continue
             val wanted = assetFor(version)
             val assets = (rel["assets"] as? JsonArray).orEmpty().mapNotNull {
                 val asset = it as? JsonObject ?: return@mapNotNull null
@@ -114,17 +114,21 @@ object GitHubReleases {
     private fun JsonObject.bool(key: String): Boolean = this[key]?.let { runCatching { it.jsonPrimitive.booleanOrNull }.getOrNull() } ?: false
 }
 
-data class ReleaseVersion(val major: Int, val minor: Int, val patch: Int) : Comparable<ReleaseVersion> {
+data class ReleaseVersion(val major: Int, val minor: Int, val patch: Int, val rc: Int? = null) : Comparable<ReleaseVersion> {
     override fun compareTo(other: ReleaseVersion): Int =
-        compareValuesBy(this, other, ReleaseVersion::major, ReleaseVersion::minor, ReleaseVersion::patch)
+        compareValuesBy(this, other, ReleaseVersion::major, ReleaseVersion::minor, ReleaseVersion::patch,
+            { it.rc == null }, ReleaseVersion::rc)
 
-    override fun toString() = "$major.$minor.$patch"
+    override fun toString() = "$major.$minor.$patch" + (rc?.let { "-rc$it" } ?: "")
 
     companion object {
-        private val PATTERN = Regex("""^(\d+)\.(\d+)\.(\d+)$""")
+        private val PATTERN = Regex("""^(\d+)\.(\d+)\.(\d+)(?:-rc([1-9]\d*))?$""")
         fun parse(value: String?): ReleaseVersion? {
             val m = PATTERN.matchEntire(value?.trim().orEmpty()) ?: return null
-            return runCatching { ReleaseVersion(m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt()) }.getOrNull()
+            return runCatching {
+                val (major, minor, patch, rc) = m.destructured
+                ReleaseVersion(major.toInt(), minor.toInt(), patch.toInt(), rc.takeIf { it.isNotEmpty() }?.toInt())
+            }.getOrNull()
         }
     }
 }

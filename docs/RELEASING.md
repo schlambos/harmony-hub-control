@@ -21,6 +21,13 @@ still signed with the Android release key (`melodious-release.jks`, certificate
 SHA-256 `7a766509…0bd2de`). Android refuses an update signed with any other
 key, so losing that key means users uninstall and reinstall.
 
+## Release candidates
+
+Use `v<version>-rc<N>` for a candidate and mark the GitHub draft as a
+pre-release. The desktop and Android update checks only offer stable releases.
+Testers download the candidate directly. After rc1, later candidates contain
+bug fixes only.
+
 ## Each release
 
 1. **Build the assets** into one folder:

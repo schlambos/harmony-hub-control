@@ -66,6 +66,9 @@ test("versions compare numerically", () => {
   assert.ok(compareVersions("1.10.0", "1.9.9") > 0);
   assert.equal(compareVersions("1.2.0", "1.2.0"), 0);
   assert.ok(compareVersions("1.2.0", "1.3.0") < 0);
+  assert.ok(compareVersions("2.6.0-rc1", "2.5.0") > 0);
+  assert.ok(compareVersions("2.6.0-rc10", "2.6.0-rc2") > 0);
+  assert.ok(compareVersions("2.6.0-rc1", "2.6.0") < 0);
   assert.throws(() => compareVersions("1.2", "1.2.0"));
 });
 
@@ -103,6 +106,24 @@ test("Windows picks the newest release with its installer, never the Mac zip", (
   assert.equal(latestAppRelease(releases, "arm64", "win32"), null);
 });
 
+test("an RC tag stays out of Mac, Windows and hub offers even without the prerelease flag", () => {
+  const releases = [
+    release("v2.6.0-rc1", [
+      "Melodious-2.6.0-rc1-arm64.zip",
+      "Melodious-2.6.0-rc1-win-x64-setup.exe",
+      "melodious-hub-2.6.0-rc1.zip",
+    ]),
+    release("v2.5.0", [
+      "Melodious-2.5.0-arm64.zip",
+      "Melodious-2.5.0-win-x64-setup.exe",
+      "melodious-hub-2.5.0.zip",
+    ]),
+  ];
+  assert.equal(latestMacRelease(releases, "arm64").version, "2.5.0");
+  assert.equal(latestAppRelease(releases, "x64", "win32").version, "2.5.0");
+  assert.equal(latestHubRelease(releases).version, "2.5.0");
+});
+
 test("releases whose links leave the repository are ignored", () => {
   const evil = release("v9.0.0", ["Melodious-9.0.0-arm64.zip", "melodious-hub-9.0.0.zip"], {
     html_url: "https://github.com/someone-else/harmony-hub-control/releases/tag/v9.0.0",
@@ -119,6 +140,7 @@ test("hub note: older hub, legacy hub, current hub, unknown", () => {
   assert.match(hubUpdateNote({ version: "1.2.5" }, latest), /runs Melodious 1\.2\.5\. Hub 1\.3\.0 is out/);
   assert.match(hubUpdateNote({ legacy: true }, latest), /1\.2 or older/);
   assert.equal(hubUpdateNote({ version: "1.3.0" }, latest), "");
+  assert.match(hubUpdateNote({ version: "1.3.0-rc1" }, latest), /Hub 1\.3\.0 is out/);
   assert.equal(hubUpdateNote(null, latest), "");
   assert.equal(hubUpdateNote({ version: "1.3.0" }, null), "");
 });
@@ -211,6 +233,8 @@ test("hub version: 200, 404 (older hub) and no hub", async () => {
   try {
     assert.deepEqual(await fetchHubVersion({ host: "127.0.0.1", port, authHeader: "Basic eDp5" }), { version: "1.3.0" });
     assert.equal(seenAuth, "Basic eDp5");
+    reply = { status: 200, body: '{"ok":true,"version":"2.6.0-rc1"}' };
+    assert.deepEqual(await fetchHubVersion({ host: "127.0.0.1", port }), { version: "2.6.0-rc1" });
     reply = { status: 404, body: '{"ok":false}' };
     assert.deepEqual(await fetchHubVersion({ host: "127.0.0.1", port }), { legacy: true });
     reply = { status: 401, body: "" };

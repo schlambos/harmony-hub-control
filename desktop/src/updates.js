@@ -25,16 +25,19 @@ const GITHUB_HOSTS = new Set([
 ]);
 
 function parseVersion(value) {
-  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(value ?? "").trim());
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-rc([1-9]\d*))?$/.exec(String(value ?? "").trim());
+  return m ? { numbers: m.slice(1, 4).map(Number), rc: m[4] ? Number(m[4]) : null } : null;
 }
 
 function compareVersions(a, b) {
   const x = parseVersion(a);
   const y = parseVersion(b);
   if (!x || !y) throw new Error(`not a version: ${!x ? a : b}`);
-  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i];
-  return 0;
+  for (let i = 0; i < 3; i++) {
+    if (x.numbers[i] !== y.numbers[i]) return x.numbers[i] - y.numbers[i];
+  }
+  if (x.rc === y.rc) return 0;
+  return (x.rc ?? Infinity) - (y.rc ?? Infinity);
 }
 
 /** True only for HTTPS URLs on GitHub's hosts; github.com and the API must
@@ -66,7 +69,8 @@ function latestRelease(releases, { prefixes, assetFor, allowUrl = isGitHubUrl })
     const prefix = prefixes.find((p) => tag.startsWith(p));
     if (prefix === undefined) continue;
     const version = tag.slice(prefix.length);
-    if (!parseVersion(version)) continue;
+    const parsed = parseVersion(version);
+    if (!parsed || parsed.rc !== null) continue;
     const assets = {};
     for (const a of rel.assets ?? []) {
       if (a && typeof a.name === "string" && allowUrl(a.browser_download_url)) assets[a.name] = a.browser_download_url;
