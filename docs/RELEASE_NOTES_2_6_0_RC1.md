@@ -122,21 +122,14 @@ backup.
 
 ## Known limitations
 
-| Feature | Status |
-| --- | --- |
-| Desktop app and Setup Wizard (Windows, macOS, Linux) | Tested |
-| Nintendo Switch 2 wake | Tested |
-| LG webOS over the network | Experimental |
-| `--turn-off` / `--turn-on`, multi-remote, USB Ethernet | Experimental |
-| iPhone and iPad app | Experimental, sideload only |
-| Docker web gateway | Optional, no built-in sign-in |
-
-**Not yet tried on real hardware:** holds and sequences on keys, action tiles, icon previews,
-device screen edits, backup and restore v3, the hub switcher, remembered inputs, the power-only
-job, MQTT outcomes, RAM logs, the faster web remote, the 4.11.6 fix, the 203 fix, and the
-Bluetooth repair.
-
-**Still open:** Elite long press (#384), Account Conflict (#380), Elite pairing (#278).
+- **Experimental:** LG webOS over the network, `--turn-off` / `--turn-on`, multi-remote, USB
+  Ethernet, and the iPhone and iPad app (sideload only).
+- **Docker web gateway** has no built-in sign-in, so keep it on your home network.
+- **Not yet tried on real hardware:** holds and sequences on keys, action tiles, icon previews,
+  device screen edits, backup and restore v3, the hub switcher, remembered inputs, the power-only
+  job, MQTT outcomes, RAM logs, the faster web remote, the 4.11.6 fix, the 203 fix, and the
+  Bluetooth repair.
+- **Still open:** Elite long press (#384), Account Conflict (#380), Elite pairing (#278).
 
 ## Thanks
 
