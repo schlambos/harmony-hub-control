@@ -320,11 +320,18 @@ result.
   software-update status (`setup.firmware?status`, `fwStatus.status`) is still
   2, 4 or 5. It boots at 4 and settles to 0/1/3 when the boot package check
   runs; a staged `/cache/tempOta*.zip` update keeps it at 4 until that update
-  is installed. The tool waits and retries for a bounded period. If it
-  persists, wait a few minutes after boot with Wi-Fi up, or install the
-  pending update in the Harmony app, then run it again. No factory reset is
-  needed for 203, and the WebSocket transport sees the same 203 because the
-  gate is in the hub's engine, not the transport.
+  is installed. The check needs no cloud: it resets the status whether or not
+  the internet answers. The tool waits and retries for a bounded period. If
+  the 203 persists it reads the status, and when it is 4 or 5 it removes any
+  staged `/cache/tempOta*.zip` (through the ungated
+  `harmony.firmware?packageremove`), restarts the hub so the boot check runs,
+  and writes the marker again. A status of 2 is a real download in progress
+  and is left alone. No factory reset is needed for 203, and the WebSocket
+  transport sees the same 203 because the gate is in the hub's engine, not the
+  transport. On a hub running a Melodious build that predates the offline
+  settle, the boot check never starts at all while the cloud blocker is on, so
+  a restart does not clear it: update Melodious there, or use
+  `--action usb-tde-enable`.
 - `598 Empty file` when reading `/etc/tdeenable`: the TDE gate is open (the
   file exists, which is all the stock gate checks) but hal created the marker
   empty. The tool fills it with content `1` through
