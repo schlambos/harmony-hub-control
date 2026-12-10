@@ -563,6 +563,7 @@ GATE_SCRIPT_SPECS: list[tuple[str, str, str, Path]] = [
     ("/data/codex/usb_eth_service.sh", "755", "runtime", PAYLOAD / "scripts" / "usb_eth_service.sh"),
     ("/data/codex/androidtv_service.sh", "755", "runtime", PAYLOAD / "scripts" / "androidtv_service.sh"),
     ("/data/codex/webos_service.sh", "755", "runtime", PAYLOAD / "scripts" / "webos_service.sh"),
+    ("/data/codex/ble_service.sh", "755", "runtime", PAYLOAD / "scripts" / "ble_service.sh"),
     ("/data/codex/recovery_ap.sh", "755", "runtime", PAYLOAD / "scripts" / "recovery_ap.sh"),
     ("/data/codex/codex_breadcrumb.sh", "755", "runtime", PAYLOAD / "scripts" / "codex_breadcrumb.sh"),
     ("/pkg/codexactivity/codexactivity.lua", "644", "plugin", PAYLOAD / "activity" / "codexactivity.lua"),
@@ -1798,6 +1799,9 @@ class Installer:
                 ),
                 Candidate(
                     "/data/codex/webos_service.sh", "755", "runtime", local=PAYLOAD / "scripts" / "webos_service.sh"
+                ),
+                Candidate(
+                    "/data/codex/ble_service.sh", "755", "runtime", local=PAYLOAD / "scripts" / "ble_service.sh"
                 ),
                 Candidate(
                     "/data/codex/androidtv-input-presets.json", "644", "runtime",

@@ -365,6 +365,7 @@ $GateScriptSpecs = @(
     @("/data/codex/usb_eth_service.sh", "755", "runtime", "scripts/usb_eth_service.sh"),
     @("/data/codex/androidtv_service.sh", "755", "runtime", "scripts/androidtv_service.sh"),
     @("/data/codex/webos_service.sh", "755", "runtime", "scripts/webos_service.sh"),
+    @("/data/codex/ble_service.sh", "755", "runtime", "scripts/ble_service.sh"),
     @("/data/codex/recovery_ap.sh", "755", "runtime", "scripts/recovery_ap.sh"),
     @("/data/codex/codex_breadcrumb.sh", "755", "runtime", "scripts/codex_breadcrumb.sh"),
     @("/pkg/codexactivity/codexactivity.lua", "644", "plugin", "activity/codexactivity.lua"),
@@ -1648,6 +1649,7 @@ function Build-Inventory() {
     Add-Candidate (New-Candidate "/data/codex/codex_breadcrumb.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/codex_breadcrumb.sh"))
     Add-Candidate (New-Candidate "/data/codex/androidtv_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/androidtv_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/webos_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/webos_service.sh"))
+    Add-Candidate (New-Candidate "/data/codex/ble_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/ble_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/androidtv-input-presets.json" "644" "runtime" -Local (Join-Path $Payload "androidtv/input-presets.json"))
     Add-Candidate (New-Candidate "/data/codex/usb_eth_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/usb_eth_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/modules/usb-net/r8152.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/r8152.ko"))

@@ -35,6 +35,7 @@ CANONICAL_MTIME = "1970-01-01 00:00"
 PINNED_BINARIES = {
     "busybox-extra": "payload/bin/busybox-extra",
     "codex_androidtv": "payload/bin/codex_androidtv",
+    "codex_ble": "payload/bin/codex_ble",
     "codex_bt_pair_agent": "payload/bin/codex_bt_pair_agent",
     "codex_bthid_keyboard": "payload/bin/codex_bthid_keyboard",
     "codex_dhcpd": "payload/bin/codex_dhcpd",

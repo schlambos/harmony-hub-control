@@ -20,6 +20,9 @@
 #   qemu_test.sh store    clean and second-set boots, corrupted and mislabeled stores
 #   qemu_test.sh capacity stage both Hub sets on a copy of live mtd5 and reclaim space on mtd4
 #   qemu_test.sh wifi3    WPA3/PMF hwsim: WPA2, transition, WPA3-only, hunting-only APs
+#   qemu_test.sh ble      W7 two-controller proof: hci_vhci makes hci0+hci1; codex_ble
+#                         claims hci1 via HCI_CHANNEL_USER (hci0 stays up, kernel-owned),
+#                         and a userspace vhci peer runs scan/pair/GATT/HOGP round-trips
 #   qemu_test.sh mtd-rw   tools/mtd-rw on read-only partitions: refusal, mtd5 only, stage, re-verify
 #   qemu_test.sh night    night mode for the front light (#279): the Hub's harmony_pimento.c on
 #                         malta against a stand-in GPIO chip; the filter truth table, the
@@ -786,7 +789,39 @@ test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs lega
     grep -a '^RESULT' "$R/hal-test.log"
 }
 
+test_ble() {
+    # MIPS test binaries: prebuilt on the host (zig) into $OUT_DIR, because
+    # the docker image has no zig and the hub repo is not mounted there.
+    # Host side: zig cc -target mips-linux-musleabi -o out/vhci_peer
+    #   tools/codex-ble-test/vhci_peer.c ; cp payload/bin/codex_ble out/
+    local repo_root
+    repo_root="$(cd "$HERE/../.." && pwd)"
+    [ -f "$OUT_DIR/vhci_peer" ] || { echo "ble: $OUT_DIR/vhci_peer missing (cross-build tools/codex-ble-test/vhci_peer.c first)" >&2; return 1; }
+    local ble_bin="$OUT_DIR/codex_ble"
+    [ -f "$ble_bin" ] || ble_bin="$repo_root/payload/bin/codex_ble"
+    [ -f "$ble_bin" ] || { echo "ble: codex_ble missing (run tools/repin.sh codex_ble)" >&2; return 1; }
+    local stage="$T/ble-stage" id moddir
+    id=$(cat "$OUT_DIR/qemu-module-id")
+    moddir="$T/ble-modules"
+    rm -rf "$stage" "$moddir" && mkdir -p "$moddir"
+    tar -xf "$OUT_DIR/qemu-modules.tar" -C "$moddir"
+    initramfs "$stage" "$HERE/ble_test_init.sh" "$T/ble-initrd.cpio" \
+        sh mount umount mkdir insmod mknod cat grep sleep wget stat kill sync poweroff chmod ifconfig ip
+    mkdir -p "$stage/fixture"
+    cp "$moddir/$id"/*.ko "$stage/fixture/"
+    cp "$moddir/$id/load.list" "$stage/fixture/load.list"
+    cp "$OUT_DIR/vhci_peer" "$stage/fixture/vhci_peer"
+    cp "$ble_bin" "$stage/fixture/codex_ble"
+    chmod 755 "$stage/fixture/vhci_peer" "$stage/fixture/codex_ble"
+    (cd "$stage" && find . | cpio -o -H newc --quiet) > "$T/ble-initrd.cpio"
+    timeout 300 "${QEMU[@]}" -serial stdio -initrd "$T/ble-initrd.cpio" \
+        -append "mem=128M@0 mem=112M@144M console=ttyS0 rdinit=/init" < /dev/null | tee "$R/ble-test.log"
+    grep -a '^RESULT' "$R/ble-test.log"
+    guest_result ble_done "$R/ble-test.log"
+}
+
 case "${1:-all}" in
+    ble) test_ble ;;
     hal) test_hal ;;
     night) test_night ;;
     mtd-rw) test_mtd_rw ;;
@@ -799,5 +834,5 @@ case "${1:-all}" in
     capacity) test_capacity ;;
     wifi3) test_wifi3 ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|night|recovery|migration|recovery-ap|store|capacity|wifi3|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|night|ble|recovery|migration|recovery-ap|store|capacity|wifi3|all" >&2; exit 1 ;;
 esac

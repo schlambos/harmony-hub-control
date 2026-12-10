@@ -26,9 +26,12 @@ ZIG_TARBALL_SHA256_LINUX_AARCH64=ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f6
 
 BEARSSL_VERSION=0.6
 BEARSSL_SHA256=6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
+NIMBLE_VERSION=1.8.0
+NIMBLE_TAG=nimble_1_8_0_tag
+NIMBLE_SHA256=e12534499f30739a582020f17bd594186e7dc6b7f2d9a03d6b37c34c907590ad
 BUN_VERSION=1.3.14
 
-ZIG_BINS="codex_webui codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free codex_androidtv codex_webos plugin-service"
+ZIG_BINS="codex_webui codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free codex_androidtv codex_webos codex_ble plugin-service"
 ALL_BINS="$ZIG_BINS busybox-extra dropbearmulti"
 
 usage() {
@@ -245,6 +248,28 @@ ensure_bearssl() {
   fi
 }
 
+ensure_nimble() {
+  _build_tmp="$REPO_ROOT/build/tmp"
+  mkdir -p "$_build_tmp"
+  _tar="$_build_tmp/nimble-$NIMBLE_VERSION.tar.gz"
+  if [ ! -f "$_tar" ]; then
+    _cache_dir="${MELODIOUS_TOOLCHAIN_CACHE:-$HOME/.cache/melodious-toolchains}"
+    mkdir -p "$_cache_dir"
+    download_file "https://github.com/apache/mynewt-nimble/archive/refs/tags/$NIMBLE_TAG.tar.gz" "$_cache_dir/nimble-$NIMBLE_VERSION.tar.gz"
+    cp "$_cache_dir/nimble-$NIMBLE_VERSION.tar.gz" "$_tar"
+  fi
+  _found=$(sha256_of "$_tar")
+  if [ "$_found" != "$NIMBLE_SHA256" ]; then
+    echo "error: NimBLE tarball SHA-256 mismatch (found $_found, expected $NIMBLE_SHA256)" >&2
+    exit 1
+  fi
+  if [ ! -d "$_build_tmp/mynewt-nimble-$NIMBLE_TAG/nimble/host/src" ]; then
+    rm -rf "$_build_tmp/mynewt-nimble-$NIMBLE_TAG"
+    tar -C "$_build_tmp" -xzf "$_tar"
+  fi
+  NIMBLE_DIR="$_build_tmp/mynewt-nimble-$NIMBLE_TAG"
+}
+
 build_one() {
   _name="$1"
   case "$_name" in
@@ -328,6 +353,53 @@ build_one() {
           -Ibearssl-$BEARSSL_VERSION/inc -Ibearssl-$BEARSSL_VERSION/src \
           -o "$REPO_ROOT/payload/bin/$_name" "$REPO_ROOT/payload/source/$_name.c" \
           $(find "bearssl-$BEARSSL_VERSION/src" -name '*.c' | LC_ALL=C sort)
+      )
+      ;;
+    codex_ble)
+      resolve_zig
+      ensure_nimble
+      echo "repin: building codex_ble..."
+      # Apache Mynewt NimBLE host-only (Linux NPL + socket HCI transport)
+      # with its bundled TinyCrypt SMP backend. Source list mirrors
+      # porting/nimble/Makefile.defs + porting/examples/linux/Makefile,
+      # minus the forced -m32 and the unused example services.
+      (
+        cd "$REPO_ROOT/build/tmp"
+        _n="$NIMBLE_DIR"
+        # The one C++ NPL file needs the C++ driver (std::list in wqueue.h).
+        "$OFFICIAL_ZIG" c++ -target mips-linux-musleabi -Os -static -fno-exceptions -fno-rtti \
+          -D_GNU_SOURCE -D__WORDSIZE=32 \
+          -I"$REPO_ROOT/payload/source/codex_ble" \
+          -I"$_n/porting/npl/linux/include" -I"$_n/nimble/include" \
+          -I"$_n/porting/nimble/include" \
+          -c "$_n/porting/npl/linux/src/os_eventq.cc" \
+          -o "$REPO_ROOT/build/tmp/codex_ble_os_eventq.o"
+        "$OFFICIAL_ZIG" c++ -target mips-linux-musleabi -Os -static -fno-exceptions -fno-rtti \
+          -c "$REPO_ROOT/payload/source/codex_ble/cxx_new.cc" \
+          -o "$REPO_ROOT/build/tmp/codex_ble_cxx_new.o"
+        # shellcheck disable=SC2046
+        "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
+          -ffunction-sections -fdata-sections -Wl,--gc-sections \
+          -D_GNU_SOURCE -D__WORDSIZE=32 \
+          -I"$REPO_ROOT/payload/source/codex_ble" \
+          -I"$_n/porting/npl/linux/include" -I"$_n/nimble/transport/socket/include" \
+          -I"$_n/nimble/include" -I"$_n/nimble/host/include" \
+          -I"$_n/nimble/host/services/gap/include" -I"$_n/nimble/host/services/gatt/include" \
+          -I"$_n/nimble/host/store/ram/include" -I"$_n/nimble/host/util/include" \
+          -I"$_n/nimble/transport/include" -I"$_n/porting/nimble/include" \
+          -I"$_n/ext/tinycrypt/include" \
+          -o "$REPO_ROOT/payload/bin/codex_ble" \
+          "$REPO_ROOT/payload/source/codex_ble/codex_ble.c" \
+          "$REPO_ROOT/payload/source/codex_ble/ble_bonds.c" \
+          $(find "$_n/porting/nimble/src" "$_n/nimble/host/src" "$_n/nimble/host/util/src" \
+                 "$_n/nimble/host/services/gap/src" "$_n/nimble/host/services/gatt/src" \
+                 "$_n/nimble/host/store/ram/src" "$_n/nimble/transport/src" \
+                 "$_n/nimble/transport/socket/src" "$_n/porting/npl/linux/src" \
+                 "$_n/ext/tinycrypt/src" -name '*.c' \
+              | grep -v -e hal_timer -e os_cputime | LC_ALL=C sort) \
+          "$REPO_ROOT/build/tmp/codex_ble_os_eventq.o" \
+          "$REPO_ROOT/build/tmp/codex_ble_cxx_new.o" \
+          -lpthread
       )
       ;;
     busybox-extra)
@@ -541,6 +613,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/codex_flash_free.c) add_build codex_flash_free ;;
       payload/source/codex_androidtv.c) add_build codex_androidtv ;;
       payload/source/codex_webos.c) add_build codex_webos ;;
+      payload/source/codex_ble/*) add_build codex_ble ;;
       build/discard-mips-pdr.ld)
         for _zb in $ZIG_BINS; do add_build "$_zb"; done
         ;;

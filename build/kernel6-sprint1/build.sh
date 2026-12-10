@@ -559,7 +559,7 @@ def visit(module):
         for dependency in deps[module]:
             visit(dependency)
         order.append(module)
-for module in ('cryptomgr', 'aes_generic', 'ctr', 'ccm', 'cmac', 'mac80211_hwsim', 'bridge'):
+for module in ('cryptomgr', 'aes_generic', 'ctr', 'ccm', 'cmac', 'mac80211_hwsim', 'bridge', 'bluetooth', 'hci_vhci'):
     if module in byname:
         visit(byname[module])
 names = [os.path.basename(m) for m in order]
