@@ -120,7 +120,7 @@ data class HubDevice(
     val inputCommands: Map<String, String> = emptyMap(),
     /** The Home Assistant device key (the `{d}` token), or null for other devices. */
     val haKey: String? = null,
-    /** `AutoDetectedDevice.Id`: `melodious-ha-…`, `melodious-androidtv-…`, `melodious-webos-…`, `melodious-switch2-…` or `melodious-bt-…` for the hub's IP devices. */
+    /** `AutoDetectedDevice.Id`: `melodious-ha-…`, `melodious-androidtv-…`, `melodious-webos-…`, `melodious-switch2-…` or `melodious-bt-…` or `melodious-ble-…` for the hub's IP devices. */
     val autoDetectedId: String = "",
 ) {
     /** Device.Transport is a bitmask: 1 IR, 32 Bluetooth HID, 64 IP (a Sony TV is 65, IP with an IR fallback). */
@@ -138,9 +138,12 @@ data class HubDevice(
     /** A saved Bluetooth keyboard target the hub publishes as an IP device (its keys go out over Bluetooth). */
     val isHubBluetooth: Boolean get() = autoDetectedId.startsWith("melodious-bt-")
 
+    /** A Bluetooth LE device on the USB dongle (codex_ble on hci1, W7), driven over 127.0.0.1:8098. */
+    val isBleDevice: Boolean get() = autoDetectedId.startsWith("melodious-ble-")
+
     /** The hub's melodious-ha- tag, or a Home Assistant manufacturer, as the web app decides it (isHaDevice). Not Transport: every IP device has 64. */
     val isHomeAssistant: Boolean
-        get() = !isNetworkTv && !isWebOsTv && !isSwitch2Wake && !isHubBluetooth &&
+        get() = !isNetworkTv && !isWebOsTv && !isSwitch2Wake && !isHubBluetooth && !isBleDevice &&
             (autoDetectedId.startsWith("melodious-ha-") || manufacturer.contains("home assistant", ignoreCase = true))
 
     /**
@@ -148,7 +151,7 @@ data class HubDevice(
      * the engine sends over the network (#324), as the web app's isNetwork decides it.
      */
     val isNetwork: Boolean
-        get() = !isNetworkTv && !isWebOsTv && !isSwitch2Wake && !isHubBluetooth && !isHomeAssistant &&
+        get() = !isNetworkTv && !isWebOsTv && !isSwitch2Wake && !isHubBluetooth && !isBleDevice && !isHomeAssistant &&
             ((transport > 0 && transport and 64 != 0) || commands.any { it.isNetwork })
 }
 

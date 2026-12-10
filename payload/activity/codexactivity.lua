@@ -3919,6 +3919,33 @@ local BT_FAMILY = {
   retainUsedCommands = true
 }
 
+-- Bluetooth LE devices on the USB dongle (codex_ble, W7): TransportType 64
+-- like the other Melodious families, posting {"device":"{d}","command":"{c}"}
+-- to codex_ble on 127.0.0.1:8098/cmd, which answers at once and drives
+-- hci1 (HOGP key or GATT action). Bonds never appear here: they live only
+-- in codex_ble's private /data/codex/ble/bonds.tsv (0600). Kept on
+-- HA_FAMILY (the shared family writer table) because this chunk is at
+-- Lua's 200-local limit. Command names are the daemon's HOGP key names.
+HA_FAMILY.bleCommands = {
+  "PowerOn", "PowerOff",
+  "DirectionUp", "DirectionDown", "DirectionLeft", "DirectionRight",
+  "Select", "Back", "Home", "Menu", "Info",
+  "VolumeUp", "VolumeDown", "Mute", "ChannelUp", "ChannelDown",
+  "Play", "Pause", "PlayPause", "Stop", "FastForward", "Rewind",
+  "SkipForward", "SkipBack", "Record",
+  "Number0", "Number1", "Number2", "Number3", "Number4",
+  "Number5", "Number6", "Number7", "Number8", "Number9"
+}
+HA_FAMILY.ble = {
+  label = "Bluetooth LE", tag = "melodious-ble-", protocolName = "Melodious Bluetooth LE",
+  manufacturer = "Melodious Bluetooth LE", defaultModel = "Bluetooth LE device",
+  deviceType = 44, typeName = "Home Appliance", icon = 44,
+  idPattern = "^ble[0-9a-f]+$", idHint = "a Bluetooth LE device ID such as bleaabbccddeeff",
+  webhook = "http://127.0.0.1:8098/cmd",
+  commandNames = HA_FAMILY.bleCommands, inputs = {}, ble = true,
+  power = {on = "PowerOn", off = "PowerOff"}
+}
+
 -- The engine clears capodDeviceList[uid] after every answered IP command,
 -- and a device without AutoDetectedDevice.Id has no uid: that throws and
 -- kills the IP command task until the hub reboots. The tag is never a real
@@ -6273,6 +6300,8 @@ local function processRequest(raw)
       {ok = false, localOnly = true, error = "invalid plugin ID"}
   elseif request.op == "CommitBtDevices" then
     response = commitHaDevices(request, BT_FAMILY)
+  elseif request.op == "CommitBleDevices" then
+    response = commitHaDevices(request, HA_FAMILY.ble)
   elseif request.op == "CommitDeviceScreen" then
     response = commitDeviceScreen(request)
   elseif request.op == "CommitRemoteBackground" then

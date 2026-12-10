@@ -6,6 +6,7 @@
 #include "routes_activities.h"
 #include "routes_backup.h"
 #include "routes_bt.h"
+#include "routes_ble.h"
 #include "routes_catalog.h"
 #include "routes_ir.h"
 #include "routes_network.h"
@@ -150,6 +151,56 @@ static void handle_client(int client) {
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/androidtv/input-presets") == 0) {
         render_androidtv_presets(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/ble/enable") == 0) {
+        render_ble_enable_json(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ble/enable") == 0) {
+        if (request_same_origin_json(&req)) render_ble_enable_set_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ble/devices") == 0) {
+        if (request_same_origin_json(&req)) render_ble_devices_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/ble/status") == 0) {
+        render_ble_proxy(client, &req, "GET", "/status");
+    } else if (strcmp(req.method, "GET") == 0 &&
+        strncmp(req.path, "/api/ble/scan", 13) == 0 &&
+        (req.path[13] == 0 || req.path[13] == '?')) {
+        render_ble_proxy(client, &req, "GET", req.path + 8);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ble/pair") == 0) {
+        if (request_same_origin_json(&req)) render_ble_proxy(client, &req, "POST", "/pair");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ble/unpair") == 0) {
+        if (request_same_origin_json(&req)) render_ble_proxy(client, &req, "POST", "/unpair");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/ble/bonds") == 0) {
+        render_ble_proxy(client, &req, "GET", "/bonds");
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ble/hogp/start") == 0) {
+        if (request_same_origin_json(&req)) render_ble_proxy(client, &req, "POST", "/hogp/start");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ble/hogp/stop") == 0) {
+        if (request_same_origin_json(&req)) render_ble_proxy(client, &req, "POST", "/hogp/stop");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ble/hogp/key") == 0) {
+        if (request_same_origin_json(&req)) render_ble_proxy(client, &req, "POST", "/hogp/key");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ble/gatt/connect") == 0) {
+        if (request_same_origin_json(&req)) render_ble_proxy(client, &req, "POST", "/gatt/connect");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ble/gatt/disconnect") == 0) {
+        if (request_same_origin_json(&req)) render_ble_proxy(client, &req, "POST", "/gatt/disconnect");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 &&
+        strncmp(req.path, "/api/ble/gatt/services", 22) == 0 &&
+        (req.path[22] == 0 || req.path[22] == '?')) {
+        render_ble_proxy(client, &req, "GET", req.path + 8);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ble/gatt/read") == 0) {
+        if (request_same_origin_json(&req)) render_ble_proxy(client, &req, "POST", "/gatt/read");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ble/gatt/write") == 0) {
+        if (request_same_origin_json(&req)) render_ble_proxy(client, &req, "POST", "/gatt/write");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ble/gatt/subscribe") == 0) {
+        if (request_same_origin_json(&req)) render_ble_proxy(client, &req, "POST", "/gatt/subscribe");
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/switch2/devices") == 0) {
         if (request_same_origin_json(&req)) render_switch2_devices_json(client, &req);
         else send_cross_site_refused(client);

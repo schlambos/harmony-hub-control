@@ -1426,6 +1426,9 @@ let simOffPendingUntil = 0; // like codex_webui's pending-restart guard: no pair
 let simRadioHung = false; // rf.info doesn't answer (a hung hal): off needs "force"
 let simNightEnabled = false; // night_mode.conf says 1 (the 6.18 kernel's light driver)
 let simNightSupported = true; // false: the stock kernel, no driver file (POST /api/sim/night-mode)
+let simBleSupported = true; // false: stock kernel / no dongle (POST /api/sim/ble); gates "ble-devices"
+let simBleEnabled = true; // usb_ble_dongle.conf ENABLED=1
+let simBleBonds = []; // [{ address, addrType, secureConnections }]
 let simUsbEthEnabled = false;
 let simUsbEthSupported = true;
 let simUsbEthEhciBound = false;
@@ -1507,7 +1510,19 @@ function jsonTopToken(raw, key) {
 /* GET /api/multi-remote, like codex_webui's render_multi_remote_json(). */
 /* GET /api/night-mode, like codex_webui's render_night_mode_json(). */
 function simNightState() {
-  return { ok: true, supported: simNightSupported, enabled: simNightSupported && simNightEnabled, findSupported: simNightSupported };
+  return { ok: true, supported: simNightSupported, enabled: simNightSupported && simNightEnabled, findSupported: simNightSupported }
+
+function simBleEnableState() {
+  return { ok: true, supported: simBleSupported, enabled: simBleSupported && simBleEnabled, bound: simBleSupported && simBleEnabled };
+}
+
+function simBleStatus() {
+  return {
+    ok: true, hci: 1, bound: simBleSupported && simBleEnabled,
+    synced: simBleSupported && simBleEnabled, bonds: simBleBonds.length,
+    hogpAdvertising: false, hogpConnected: false, lastError: "", port: 8098
+  };
+};
 }
 
 /* POST /api/night-mode, like render_night_mode_set_json(): {"enabled": true|false}; a hub
@@ -3935,6 +3950,68 @@ async function handleApi(req, res, pathname, url) {
       if (typeof params.enabled === "boolean") simNightEnabled = params.enabled;
       sendJson(res, 200, simNightState());
       return;
+    case "POST /api/sim/ble":
+      if (typeof params.supported === "boolean") simBleSupported = params.supported;
+      if (typeof params.enabled === "boolean") simBleEnabled = params.enabled;
+      sendJson(res, 200, simBleEnableState());
+      return;
+    case "GET /api/ble/enable":
+      sendJson(res, 200, simBleEnableState());
+      return;
+    case "POST /api/ble/enable":
+      if (!simBleSupported) { sendError(res, 409, "USB Bluetooth LE needs the newer hub kernel."); return; }
+      if (typeof params.enabled === "boolean") simBleEnabled = params.enabled;
+      sendJson(res, 200, simBleEnableState());
+      return;
+    case "GET /api/ble/status":
+      sendJson(res, 200, simBleStatus());
+      return;
+    case "GET /api/ble/scan":
+      sendJson(res, 200, { ok: true, devices: simBleSupported && simBleEnabled ? [
+        { address: "22:33:44:55:66:77", addrType: 1, rssi: -42, name: "Sim BLE TV", uuids: ["1812"] },
+        { address: "AA:BB:CC:DD:EE:FF", addrType: 0, rssi: -70, name: "", uuids: [] }
+      ] : [] });
+      return;
+    case "POST /api/ble/pair": {
+      if (!simBleSupported || !simBleEnabled) { sendError(res, 503, "codex_ble isn't answering"); return; }
+      const address = String(params.address || "");
+      if (!/^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$/.test(address)) { sendError(res, 400, "address is required"); return; }
+      if (!simBleBonds.some((b) => b.address === address)) {
+        simBleBonds = [...simBleBonds, { address, addrType: params.addrType === 1 ? 1 : 0, secureConnections: true }];
+      }
+      logEvent({ kind: "ble-pair", message: `BLE paired ${address}` });
+      sendJson(res, 200, { ok: true, bonding: "started" });
+      return;
+    }
+    case "POST /api/ble/unpair":
+      simBleBonds = simBleBonds.filter((b) => b.address !== String(params.address || ""));
+      sendJson(res, 200, { ok: true });
+      return;
+    case "GET /api/ble/bonds":
+      sendJson(res, 200, { ok: true, bonds: simBleBonds });
+      return;
+    case "POST /api/ble/hogp/start":
+    case "POST /api/ble/hogp/stop":
+    case "POST /api/ble/hogp/key":
+    case "POST /api/ble/gatt/connect":
+    case "POST /api/ble/gatt/disconnect":
+    case "POST /api/ble/gatt/write":
+    case "POST /api/ble/gatt/subscribe":
+      sendJson(res, 200, { ok: true });
+      return;
+    case "GET /api/ble/gatt/services":
+      sendJson(res, 200, { ok: true, services: [{ uuid: "180f", start: 1, end: 4 }], characteristics: [{ uuid: "2a19", handle: 3, properties: 18 }] });
+      return;
+    case "POST /api/ble/gatt/read":
+      sendJson(res, 200, { ok: true, value: "64" });
+      return;
+    case "POST /api/ble/devices": {
+      // CommitBleDevices goes through the offline writer on a real hub;
+      // the sim records it like the other device-set commits.
+      logEvent({ kind: "ble-devices", message: `BLE devices saved (${(params.devices || []).length})` });
+      sendJson(res, 200, { ok: true, changed: true, devices: (params.devices || []).map((d) => ({ entity: d.entity, name: d.name })) });
+      return;
+    }
     case "GET /api/night-mode":
       sendJson(res, 200, simNightState());
       return;
@@ -4041,7 +4118,8 @@ async function handleApi(req, res, pathname, url) {
           "activity-save", "activity-sync", "catalog-import", "device-commands",
           "androidtv-devices", "androidtv-inputs", "device-screen", "device-settings", "favorites", "ha-devices", "ha-devices-v2",
           "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-pair", "remote-images", "switch2-wake",
-          ...(simNightSupported ? ["night-mode"] : [])
+          ...(simNightSupported ? ["night-mode"] : []),
+          ...(simBleSupported && simBleEnabled ? ["ble-devices"] : [])
         ],
         hubId: SIM_HUB_ID,
         webuiAuthEnabled: false,

@@ -215,6 +215,41 @@ check(
   JSON.stringify(haEvents),
 );
 
+console.log("\n== Bluetooth LE devices (W7): /api/ble proxy + writer plumbing ==");
+const bleStatus = await req(API, "/api/ble/status");
+check(
+  "GET /api/ble/status proxies codex_ble bound to hci1",
+  bleStatus.status === 200 && bleStatus.json?.bound === true && bleStatus.json?.hci === 1,
+  bleStatus.text.slice(0, 200),
+);
+const bleVersion = await req(API, "/api/version");
+check(
+  "GET /api/version advertises ble-devices while codex_ble is bound",
+  bleVersion.status === 200 && (bleVersion.json?.features ?? []).includes("ble-devices"),
+  bleVersion.text.slice(0, 200),
+);
+const bleSet = {
+  devices: [{ entity: "bleaabbccddeeff", name: "QA BLE remote" }],
+};
+const bleCommit = await req(API, "/api/ble/devices", jsonBody(bleSet));
+check(
+  "POST /api/ble/devices -> 200 (CommitBleDevices through the writer)",
+  bleCommit.status === 200 && bleCommit.json?.ok === true,
+  bleCommit.text.slice(0, 200),
+);
+const bleScan = await req(API, "/api/ble/scan?secs=1&active=1");
+check(
+  "GET /api/ble/scan returns the dongle's discovered devices",
+  bleScan.status === 200 && bleScan.json?.devices?.[0]?.name === "VHCI-TV",
+  bleScan.text.slice(0, 200),
+);
+const bleCmd = await req(API, "/api/ble/hogp/key", jsonBody({ key: "Select" }));
+check(
+  "POST /api/ble/hogp/key proxies to codex_ble",
+  bleCmd.status === 200 && bleCmd.json?.ok === true,
+  bleCmd.text.slice(0, 200),
+);
+
 // A set the hub already holds, or already refused, must cost no flash backup:
 // Home Assistant re-sent a refused set every 10 s, and each backup's JFFS2 GC
 // stalled the engine until remote presses timed out.
@@ -802,10 +837,10 @@ check(
 );
 const updateStatus = await req(API, "/api/update-status");
 check(
-  "GET /api/update-status reports the same version and 10 binaries, read-only",
+  "GET /api/update-status reports the same version and 11 binaries, read-only",
   updateStatus.status === 200 && updateStatus.json?.version === version.json?.version &&
     JSON.stringify((updateStatus.json?.files ?? []).map((file) => file.name)) === JSON.stringify([
-      "codex_webui", "codex_bthid_keyboard", "codex_bt_pair_agent", "codex_androidtv",
+      "codex_webui", "codex_bthid_keyboard", "codex_bt_pair_agent", "codex_androidtv", "codex_ble",
       "codex_webos", "codex_usbeth", "codex_hal_ltcp", "codex_hbus", "codex_portal", "codex_dhcpd",
     ]) &&
     (updateStatus.json?.files ?? []).every((file) =>

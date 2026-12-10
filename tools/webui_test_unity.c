@@ -28,4 +28,5 @@
 #include "../payload/source/webui/routes_remotes.c"
 #include "../payload/source/webui/routes_network.c"
 #include "../payload/source/webui/routes_bt.c"
+#include "../payload/source/webui/routes_ble.c"
 #include "../payload/source/webui/main.c"
