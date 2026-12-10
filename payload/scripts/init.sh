@@ -132,6 +132,23 @@ if [ -x /data/codex/bin/codex_bt_pair_agent ]; then
   ) &
 fi
 
+# The engine/hal connection broker (Phase B of
+# REVIEW_PERSISTENT_HUB_CONNECTIONS.md).  It replaces ~47 short-lived engine
+# websockets a minute with one, at the cost of a small resident process, so it
+# only starts where there is RAM for it: on a 32 MB hub (skin 97) codex_webui
+# stays on Phase A's zero-resident in-process path, which is what the fallback
+# is for anyway.
+if [ -x /data/codex/bin/codex_hubd ] && [ -x /data/codex/hubd_service.sh ]; then
+  MEMTOTAL=$(sed -n 's/^MemTotal: *\([0-9]*\).*/\1/p' /proc/meminfo 2>/dev/null)
+  case "$MEMTOTAL" in ''|*[!0-9]*) MEMTOTAL=0 ;; esac
+  if [ "$MEMTOTAL" -lt 40000 ]; then
+    rotate_log
+    echo "$(date) codex_hubd not started: ${MEMTOTAL} kB of RAM (needs 40000); codex_webui keeps its in-process path" >> "$LOG"
+  else
+    /data/codex/hubd_service.sh >/dev/null 2>&1 &
+  fi
+fi
+
 if [ -x /data/codex/bin/codex_webui ]; then
   if ! ps | grep '[c]odex_webui' >/dev/null 2>&1; then
     /data/codex/bin/codex_webui 8080 >> "$LOG" 2>&1 &

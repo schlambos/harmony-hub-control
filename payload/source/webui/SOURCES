@@ -4,6 +4,7 @@ payload/source/webui/auth.c
 payload/source/webui/engine.c
 payload/source/webui/html_legacy.c
 payload/source/webui/http.c
+payload/source/webui/hub_broker.c
 payload/source/webui/hub_hbus.c
 payload/source/webui/hub_ltcp.c
 payload/source/webui/io.c

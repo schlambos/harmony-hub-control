@@ -217,6 +217,19 @@
 #define HUB_FALLBACK_STAMP "/var/volatile/codex-hub-fallback.stamp"
 #endif
 #define HUB_FALLBACK_NOTICE_SECONDS 60
+/* One byte per request child that could not use codex_hubd and fell back to
+   Phase A's in-process client, so the file's size is the count.  RAM only,
+   and capped: it is diagnostics, never state. */
+#ifndef HUB_BROKER_FALLBACK_COUNT
+#define HUB_BROKER_FALLBACK_COUNT "/var/volatile/codex-hub-broker-fallbacks"
+#endif
+#define HUB_BROKER_FALLBACK_MAX 65536
+#ifndef HUB_BROKER_FALLBACK_STAMP
+#define HUB_BROKER_FALLBACK_STAMP "/var/volatile/codex-hub-broker.stamp"
+#endif
+#ifndef HUBD_SOCKET_PATH
+#define HUBD_SOCKET_PATH "/var/volatile/codex-hubd.sock"
+#endif
 #define CODEX_BIN_DIR "/data/codex/bin"
 #define BT_PAIR_AGENT_BIN CODEX_BIN_DIR "/codex_bt_pair_agent"
 #ifndef CODEX_HAL_LTCP_BIN

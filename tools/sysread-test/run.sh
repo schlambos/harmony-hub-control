@@ -19,6 +19,7 @@ ${CC:-cc} -std=gnu99 -O1 -w -I "$ROOT/payload/source" -I "$ROOT/payload/source/w
     "$ROOT/payload/source/webui/sysread.c" \
     "$ROOT/payload/source/webui/io.c" \
     "$ROOT/payload/source/webui/proc.c" \
+    "$ROOT/payload/source/webui/hub_broker.c" \
     "$ROOT/payload/source/webui/hub_ltcp.c" \
     "$ROOT/payload/source/webui/hub_hbus.c"
 

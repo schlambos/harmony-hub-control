@@ -33,10 +33,27 @@
 #define HUB_LTCP_UNKNOWN 6        /* the peer dropped after the command went out */
 #define HUB_LTCP_TOO_LARGE 7      /* the request does not fit the fixed buffer */
 
+struct hub_ltcp_bufs;
+
 struct hub_ltcp_conn {
     int fd;
     int wrote;           /* a command byte reached the socket */
     size_t last_raw_len; /* bytes read by the last call */
+    /* The call's fixed buffers.  NULL uses the shared set every single-
+       connection caller (codex_hal_ltcp, a webui child) has always used;
+       codex_hubd gives each of its two hal lanes a set of its own so a long
+       rf.pairing never shares a buffer with a short call. */
+    struct hub_ltcp_bufs *bufs;
+};
+
+/* One call's working memory, fixed size.  Only codex_hubd allocates these. */
+struct hub_ltcp_bufs {
+    unsigned char stream[HUB_LTCP_MAX_REQUEST_SIZE];
+    unsigned char read[HUB_LTCP_MAX_RESPONSE_SIZE];
+    unsigned char payload[HUB_LTCP_MAX_RESPONSE_SIZE + 1];
+    char json[HUB_LTCP_MAX_JSON_SIZE + 1];
+    unsigned char binary[HUB_LTCP_MAX_REQUEST_SIZE];
+    unsigned char request[HUB_LTCP_MAX_REQUEST_SIZE];
 };
 
 /* The bthid guard (flock + cool-down) every bthid.* call takes, unchanged. */
@@ -66,6 +83,14 @@ int hub_ltcp_ensure_bthid_report_ready(struct hub_ltcp_conn *conn, const char *d
 int hub_ltcp_sequence(const char *cmd, const char *data, int timeout,
                       const char *text, int gap_ms, char *last, size_t last_len,
                       int *sent, int one_connection, long long deadline_ms);
+
+/* The same sequence on a connection the caller already opened (codex_hubd's
+   lane 2).  Nothing is connected or closed here: a connect failure is the
+   caller's to report, so nothing of the sequence is written in that case. */
+int hub_ltcp_sequence_conn(struct hub_ltcp_conn *conn, const char *cmd,
+                           const char *data, int timeout, const char *text,
+                           int gap_ms, char *last, size_t last_len, int *sent,
+                           long long deadline_ms);
 
 /* One command on a connection of its own, guarded: the helper's per-call
    behaviour.  deadline_ms is absolute; 0 means "this command's own wait". */
