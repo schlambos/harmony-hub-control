@@ -1785,12 +1785,6 @@ class Installer:
                     "/data/codex/recovery_ap.sh", "755", "runtime", local=PAYLOAD / "scripts" / "recovery_ap.sh"
                 ),
                 Candidate(
-                    "/data/codex/codex_breadcrumb.sh",
-                    "755",
-                    "runtime",
-                    local=PAYLOAD / "scripts" / "codex_breadcrumb.sh",
-                ),
-                Candidate(
                     "/data/codex/androidtv_service.sh", "755", "runtime", local=PAYLOAD / "scripts" / "androidtv_service.sh"
                 ),
                 Candidate(
@@ -1827,6 +1821,11 @@ class Installer:
                 Candidate("/etc/init.d/rcS.local", "755", "runtime", local=PAYLOAD / "scripts" / "rcS.local"),
             ]
         )
+        # The desktop wizard also runs this installer with older, verified
+        # payloads that predate the breadcrumb script.
+        breadcrumb = PAYLOAD / "scripts" / "codex_breadcrumb.sh"
+        if breadcrumb.exists():
+            candidates.append(Candidate("/data/codex/codex_breadcrumb.sh", "755", "runtime", local=breadcrumb))
         if not self.args.skip_cloud_suppression:
             candidates.append(
                 Candidate(

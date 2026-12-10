@@ -32,7 +32,7 @@ SCHEMA = 1
 HUB_BREADCRUMB = "payload/scripts/codex_breadcrumb.sh"
 
 # Certificate SHA-256 of the Android release key (~/.android/melodious-release.jks).
-ANDROID_RELEASE_CERT = "7a766509ca8424065c5f6c7ae4214369862a5a18881ee00e434c9f833e0bd2de"
+ANDROID_RELEASE_CERT = "b22158748f5948aedfea119219a95968aa8b877372d8dd1e16da200c6eec52da"
 
 # Where each hub payload file goes, as install_webui.py installs it.
 # Tier 1: binaries an app may update (restart only). Tier 2: Lua plugins
