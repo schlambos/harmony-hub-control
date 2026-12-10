@@ -66,12 +66,16 @@ struct hubd_req_hdr {
     uint32_t op;
     uint32_t flags;
     uint32_t timeout_ms;  /* the command's own budget */
-    uint32_t deadline_ms; /* absolute CLOCK_MONOTONIC ms; 0 = derive it */
+    /* Absolute CLOCK_MONOTONIC ms; 0 = derive it.  64-bit: a 32-bit ms
+       timestamp wraps at 49.7 days of uptime, after which every deadline
+       would read as already expired.  Sits at offset 16, 8-aligned. */
+    uint64_t deadline_ms;
     uint32_t gap_ms;      /* HUBD_OP_LTCP_SEQ only: pause between lines */
     uint32_t hub_id_len;
     uint32_t cmd_len;
     uint32_t data_len;
     uint32_t aux_len;
+    uint32_t reserved;    /* explicit pad: keeps sizeof at 48, always zero */
 };
 
 struct hubd_reply_hdr {

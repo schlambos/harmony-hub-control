@@ -541,7 +541,11 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
         add_build codex_hbus
         add_build codex_hubd
         ;;
-      payload/source/webui/hub_broker.c|payload/source/webui/hub_broker.h|payload/source/webui/hub_ipc.h)
+      payload/source/webui/hub_ipc.h)
+        add_build codex_webui
+        add_build codex_hubd
+        ;;
+      payload/source/webui/hub_broker.c|payload/source/webui/hub_broker.h)
         add_build codex_webui
         ;;
       payload/source/codex_hubd.c)

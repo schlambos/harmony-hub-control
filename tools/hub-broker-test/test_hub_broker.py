@@ -459,6 +459,38 @@ class BrokerTests(unittest.TestCase):
         self.servers.append(server)
         return server
 
+    # --- wire format --------------------------------------------------------
+
+    def test_deadline_ms_is_64_bit(self):
+        """deadline_ms must not wrap at 49.7 days (2^32 ms of uptime).
+
+        A 32-bit absolute CLOCK_MONOTONIC deadline truncated on the client
+        and zero-extended on the broker reads as already expired once the
+        hub passes 2^32 ms, failing every request with HUBD_NOT_SENT."""
+        src = os.path.join(TMP, "deadline_check.c")
+        exe = os.path.join(TMP, "deadline_check")
+        with open(src, "w") as handle:
+            handle.write(
+                '#include <stdio.h>\n'
+                '#include <stdint.h>\n'
+                '#include "hub_ipc.h"\n'
+                'int main(void) {\n'
+                '    struct hubd_req_hdr hdr;\n'
+                '    uint64_t want = (UINT64_C(1) << 32) + 12345;\n'
+                '    hdr.deadline_ms = want;\n'
+                '    printf("%zu %llu\\n", sizeof(hdr.deadline_ms),\n'
+                '           (unsigned long long)hdr.deadline_ms);\n'
+                '    return hdr.deadline_ms == want ? 0 : 1;\n'
+                '}\n')
+        cc = os.environ.get("CC", "cc")
+        subprocess.run([cc, "-std=gnu99", "-O1", "-w", "-I", WEBUI,
+                        "-o", exe, src], check=True)
+        out = subprocess.run([exe], check=True, capture_output=True,
+                             text=True).stdout
+        size, value = out.split()
+        self.assertEqual(int(size), 8)
+        self.assertEqual(int(value), (1 << 32) + 12345)
+
     # --- connection reuse ---------------------------------------------------
 
     def test_engine_connection_is_reused(self):

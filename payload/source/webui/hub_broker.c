@@ -116,11 +116,12 @@ int hub_broker_call(unsigned op, unsigned flags, const char *hub_id,
     call_deadline = broker_now_ms() + timeout_ms + HUBD_IPC_SLACK_MS;
     deadline = call_deadline + HUBD_IPC_SLACK_MS;
 
+    memset(&hdr, 0, sizeof(hdr));
     hdr.magic = HUBD_MAGIC;
     hdr.op = op;
     hdr.flags = flags;
     hdr.timeout_ms = (uint32_t)timeout_ms;
-    hdr.deadline_ms = (uint32_t)call_deadline;
+    hdr.deadline_ms = (uint64_t)call_deadline;
     hdr.gap_ms = (uint32_t)(gap_ms > 0 ? gap_ms : 0);
     hdr.hub_id_len = (uint32_t)hub_id_len;
     hdr.cmd_len = (uint32_t)cmd_len;
