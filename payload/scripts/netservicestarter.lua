@@ -1620,19 +1620,57 @@ local function provisionModeLabel(mode)
   return "invalid"
 end
 
+local function replyCodeText(reply)
+  local data = type(reply) == "table" and reply.data or nil
+  local code = type(data) == "table" and data.errorCode or nil
+  local codeText = (type(code) == "number" or type(code) == "string") and tostring(code) or ""
+  if not codeText:match("^%d%d%d$") and not codeText:match("^%d%d%d%.%d$") then
+    return "none"
+  end
+  return codeText
+end
+
 local function logProvisionReply(reply)
   local data = type(reply) == "table" and reply.data or nil
   local body = type(data) == "table" and data.body or nil
   local mode = type(body) == "table" and body.mode or nil
-  local code = type(data) == "table" and data.errorCode or nil
-  local codeText = (type(code) == "number" or type(code) == "string") and tostring(code) or ""
-  if not codeText:match("^%d%d%d$") and not codeText:match("^%d%d%d%.%d$") then
-    codeText = "none"
-  end
   -- getProvisionInfo sends mode; the remote checks isSetupComplete in the
   -- statedigest before syncing. Log the current flag without adding it to the reply.
   log.notice("codexactivity: getProvisionInfo ltcp mode=" .. provisionModeLabel(mode) ..
-    " isSetupComplete=" .. setupCompleteLabel() .. " replyCode=" .. codeText)
+    " isSetupComplete=" .. setupCompleteLabel() .. " replyCode=" .. replyCodeText(reply))
+end
+
+-- A screen remote compares the hub's statedigest against its own stored
+-- provisioning (accountId, discoveryServer, and a numeric mode 3) and shows
+-- "An account conflict between your Harmony Remote and hub has been detected"
+-- when they differ (#380). Log the three things it compares, never their
+-- values: an account id and a discovery URI are the hub's own credentials.
+local function logStateDigestReply(reply)
+  local data = type(reply) == "table" and reply.data or nil
+  local digest = type(data) == "table" and data.body or nil
+  if type(digest) == "string" then
+    local ok, decoded = pcall(json.decode, digest)
+    digest = ok and decoded or nil
+  end
+  if type(digest) ~= "table" then
+    log.notice("codexactivity: statedigest ltcp digest=absent replyCode=" .. replyCodeText(reply))
+    return
+  end
+  local accountId = digest.accountId
+  local accountLabel = "missing"
+  if type(accountId) == "number" or (type(accountId) == "string" and accountId ~= "") then
+    accountLabel = "present"
+  end
+  local discovery = tostring(digest.discoveryServer or "")
+  local discoveryLabel = "missing"
+  if discovery ~= "" then
+    discoveryLabel = discovery:match("/Discovery/Discovery%.svc$") and "stock" or "custom"
+  end
+  local complete = digest.isSetupComplete
+  local completeLabel = type(complete) == "boolean" and tostring(complete) or setupCompleteLabel()
+  log.notice("codexactivity: statedigest ltcp mode=" .. provisionModeLabel(digest.mode) ..
+    " accountId=" .. accountLabel .. " discoveryServer=" .. discoveryLabel ..
+    " isSetupComplete=" .. completeLabel .. " replyCode=" .. replyCodeText(reply))
 end
 
 local function setupSessionReason()
@@ -1678,15 +1716,19 @@ end
 local function installProvisionLogging()
   if type(engine.processMessage) == "function" and not engine.__codexProvisionLog then
     local original = engine.processMessage
-    local function observeReply(...)
+    local function observeReply(logger, ...)
       local _, reply = ...
-      pcall(logProvisionReply, reply)
+      pcall(logger, reply)
       return ...
     end
     engine.processMessage = function(message, ...)
-      if type(message) == "table" and message.transport == "ltcp" and
-          type(message.cmd) == "string" and message.cmd:lower() == "setup.account?getprovisioninfo" then
-        return observeReply(original(message, ...))
+      if type(message) == "table" and message.transport == "ltcp" and type(message.cmd) == "string" then
+        local cmd = message.cmd:lower()
+        if cmd == "setup.account?getprovisioninfo" then
+          return observeReply(logProvisionReply, original(message, ...))
+        elseif cmd == "connect.statedigest?get" then
+          return observeReply(logStateDigestReply, original(message, ...))
+        end
       end
       return original(message, ...)
     end
