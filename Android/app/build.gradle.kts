@@ -13,8 +13,8 @@ android {
         applicationId = "app.melodious"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "2.5.0"
+        versionCode = 7
+        versionName = "2.6.0-rc1"
 
         vectorDrawables {
             useSupportLibrary = true
