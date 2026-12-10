@@ -3042,15 +3042,23 @@ do
   -- added}. Pressing one sends its number as a channel change. The station
   -- ids are repeated, in order, in ContentUser preferences.
   -- Favorites {deviceId} lists them; CommitFavorites {deviceId, etag,
-  -- logoFiles = [path], positions = [{number, name, station?, image?, logo?}]}
-  -- replaces the list. "station" and "image" keep what an entry already had;
-  -- "logo" counts from 0 into logoFiles, the PNGs codex_webui staged, and is
-  -- stored as a new logo under a fresh name, so a remote fetches it again.
+  -- logoFiles = [path], positions = [{number, name, station?, image?, logo?,
+  -- action?}]} replaces the list. "station" and "image" keep what an entry
+  -- already had; "logo" counts from 0 into logoFiles, the PNGs codex_webui
+  -- staged, and is stored as a new logo under a fresh name, so a remote
+  -- fetches it again. "action" {deviceId, command} makes the favorite an
+  -- action tile (#310): choosing it runs that device command instead of
+  -- tuning (remoteImages.favoriteActions, below). It is stored in the
+  -- favorite itself, so it moves, is deleted, is rolled back and is backed up
+  -- with it. null removes it; left out, an entry keeps the one it had.
   local FAVORITE_LOGO_FILE = "^/var/volatile/codex%-favorite%-logo%-%d+%-%d+%.png$"
   local FAVORITES_MAX = 64
   local FAVORITE_NAME_BYTES = 64
   local FAVORITE_NUMBER_BYTES = 8
   local FAVORITE_ARRAYS = {dialPositions = true, stations = true}
+  -- Action tiles: a module table, not locals (this chunk is at Lua 5.1's
+  -- limit of 200 locals).
+  remoteImages.favoriteActions = {COMMAND_BYTES = 64}
 
   -- json.encode can't tell an empty array from an empty object, and a list
   -- with no favorites left must stay a list, so these two resources are
@@ -3190,6 +3198,8 @@ do
       return {ok = false, localOnly = true, error = "deviceId must be a device's number"}
     end
     local result = {ok = true, localOnly = true, deviceId = deviceId, max = FAVORITES_MAX, count = 0}
+    -- This hub runs action tiles, so an app may offer them.
+    result.actionTiles = true
     local snapshot = resourceSnapshot("CD_" .. deviceId)
     if not snapshot then
       local problem = favoritesProfile(deviceId)
@@ -3220,6 +3230,7 @@ do
             listed.logo = "ci_" .. uuid
             listed.stored = imageStored("ci_" .. uuid)
           end
+          listed.action = remoteImages.favoriteActions.clean(position.action)
           positions[#positions + 1] = listed
         end
       end
@@ -3366,6 +3377,7 @@ do
 
     -- Check everything before anything is stored.
     local entries, usedStations = {}, {}
+    local numbers, tiles = {}, {}
     for index, item in ipairs(wanted) do
       local label = "favorite " .. index
       if type(item) ~= "table" then
@@ -3395,6 +3407,24 @@ do
       entry.number = number
       entry.name = name
       entry.image = nil
+      if item.action == json.null then
+        entry.action = nil
+      elseif item.action ~= nil then
+        local action, actionProblem = remoteImages.favoriteActions.clean(item.action)
+        actionProblem = actionProblem or remoteImages.favoriteActions.unknown(action)
+        if actionProblem then
+          return refuse(label .. ": " .. actionProblem)
+        end
+        entry.action = action
+      else
+        -- Not said: an entry keeps what it had, if that is still an action.
+        entry.action = remoteImages.favoriteActions.clean(entry.action)
+      end
+      -- A tile is found by its number, so no other favorite may share it.
+      if entry.action then
+        tiles[#tiles + 1] = {number = number, label = label}
+      end
+      numbers[number] = (numbers[number] or 0) + 1
       local data
       if item.logo ~= nil and item.logo ~= json.null then
         local problem
@@ -3410,6 +3440,11 @@ do
         entry.image = item.image
       end
       entries[#entries + 1] = {entry = entry, data = data}
+    end
+    for _, tile in ipairs(tiles) do
+      if numbers[tile.number] > 1 then
+        return refuse(tile.label .. ": an action tile needs a number no other favorite uses")
+      end
     end
 
     -- New logos first: a list never names a logo the hub doesn't hold.
@@ -3512,6 +3547,74 @@ do
 
   remoteImages.favorites = favoritesStatus
   remoteImages.commitFavorites = commitFavorites
+
+  -- A favorite's action as {deviceId, command}, or nil and why it isn't one.
+  function remoteImages.favoriteActions.clean(value)
+    if type(value) ~= "table" then
+      return nil, "the action must name a device and a command"
+    end
+    local deviceId = favoriteDeviceId(value.deviceId)
+    if not deviceId then
+      return nil, "the action's deviceId must be a device's number"
+    end
+    local command = value.command
+    if type(command) ~= "string" or command == "" or
+        #command > remoteImages.favoriteActions.COMMAND_BYTES or string.find(command, "%c") then
+      return nil, "the action's command must be 1 to " ..
+        remoteImages.favoriteActions.COMMAND_BYTES .. " bytes of plain text"
+    end
+    return {deviceId = deviceId, command = command}
+  end
+
+  -- Why the hub can't run this action, or nil: the device must be on the hub
+  -- and have the command.
+  function remoteImages.favoriteActions.unknown(action)
+    local devices = resourceSnapshot("DeviceList")
+    local entry = devices and deviceEntry(devices.resource, action.deviceId)
+    if not entry then
+      return "the action's device isn't on this hub"
+    end
+    if not storedCommandName(entry, action.command) then
+      return "the action's device has no command named " .. action.command
+    end
+    return nil
+  end
+
+  -- What the favorite with this number does in one device's list: its
+  -- action; false when it is a plain channel; nil when the list has no such
+  -- favorite (or the device has no list).
+  function remoteImages.favoriteActions.inList(deviceId, channel)
+    local snapshot = resourceSnapshot("CD_" .. deviceId)
+    local serviceId = snapshot and favoriteService(snapshot.resource)
+    if not serviceId then
+      return nil
+    end
+    for _, position in ipairs(snapshot.resource.services[serviceId].dialPositions) do
+      if type(position) == "table" and position.number ~= nil and tostring(position.number) == channel then
+        return remoteImages.favoriteActions.clean(position.action) or false
+      end
+    end
+    return nil
+  end
+
+  -- With no device to ask: the action every list that has the number agrees
+  -- on. A plain channel anywhere, or two different actions, is no action.
+  function remoteImages.favoriteActions.inAnyList(channel)
+    local found
+    for _, resourceName in ipairs(favoriteResourceNames()) do
+      local deviceId = string.match(resourceName, "^CD_(%d+)$")
+      local action = deviceId and remoteImages.favoriteActions.inList(deviceId, channel)
+      if action == false then
+        return nil
+      elseif action then
+        if found and (found.deviceId ~= action.deviceId or found.command ~= action.command) then
+          return nil
+        end
+        found = action
+      end
+    end
+    return found
+  end
 
   remoteImages.status = remoteImagesStatus
   remoteImages.pruneActivityIcons = pruneActivityIcons
@@ -6674,6 +6777,106 @@ local function hasRootHomeKeys()
     text:find('"ButtonKey"%s*:%s*"Ha[1-4]"') ~= nil
 end
 
+-- Action tiles (#310, the hook is @HGBaum's design). A favorite on a screen
+-- remote sends harmony.engine?changeChannel with its channel number. When
+-- that favorite carries an action, run its device command, as one press and
+-- release, and leave the tuner alone. Every other number is tuned as before.
+
+-- The device whose favorites the remote is showing: the one the request
+-- names, else the running activity's channel changing device, as the engine
+-- itself picks it. nil when the account isn't known yet.
+function remoteImages.favoriteActions.tuner(params)
+  if params.deviceId ~= nil then
+    return tostring(params.deviceId)
+  end
+  local account = engineAccount
+  if type(account) ~= "table" or type(account.activities) ~= "table" then
+    return nil
+  end
+  local activity = account.activities[tostring(account.currentActivityId)]
+  local roles = type(activity) == "table" and activity.roles or nil
+  local deviceId = type(roles) == "table" and roles.ChannelChangingActivityRole or nil
+  return deviceId ~= nil and tostring(deviceId) or nil
+end
+
+-- Whether the engine has the action's device and command loaded. Unknown
+-- (no account yet) counts as yes: the engine then answers for itself.
+function remoteImages.favoriteActions.loaded(action)
+  local account = engineAccount
+  if type(account) ~= "table" or type(account.devices) ~= "table" then
+    return true
+  end
+  local device = account.devices[action.deviceId]
+  if type(device) ~= "table" then
+    return false
+  end
+  if type(device.commands) == "table" then
+    return device.commands[string.lower(action.command)] ~= nil
+  end
+  return true
+end
+
+-- The answer for a favorite handled here, or nil to tune as usual.
+function remoteImages.favoriteActions.route(handler, cmd, params)
+  if type(params) ~= "table" or params.channel == nil then
+    return nil
+  end
+  local channel = tostring(params.channel)
+  local tuner = remoteImages.favoriteActions.tuner(params)
+  local action
+  if tuner then
+    action = remoteImages.favoriteActions.inList(tuner, channel)
+  else
+    action = remoteImages.favoriteActions.inAnyList(channel)
+  end
+  if not action then
+    return nil
+  end
+  if not remoteImages.favoriteActions.loaded(action) then
+    log.notice("codexactivity: favorite " .. channel .. " names " .. action.command ..
+      " on device " .. action.deviceId .. ", which the hub doesn't have; tuning instead")
+    return nil
+  end
+  log.notice("codexactivity: favorite " .. channel .. " runs " .. action.command ..
+    " on device " .. action.deviceId)
+  local answer = handler.processHoldAction("harmony.engine?holdaction", "holdaction", {
+    status = "pressrelease",
+    count = 1,
+    clientId = params.clientId,
+    action = json.encode({type = "IRCommand", deviceId = action.deviceId, command = action.command})
+  })
+  local data = type(answer) == "table" and answer.data or nil
+  if type(data) ~= "table" or tostring(data.errorCode) ~= "200" then
+    error("the engine did not take the command (" ..
+      tostring(type(data) == "table" and data.errorString or "no answer") .. ")")
+  end
+  return connect.createResponse(cmd, "200", "OK", nil)
+end
+
+-- A failure here must never cost the remote its favorites: the engine then
+-- tunes as it would without this plugin.
+function remoteImages.favoriteActions.install()
+  local ok, handler = pcall(require, "tasks.harmonyengine.apihandler.activity")
+  if not ok or type(handler) ~= "table" or handler.codexFavoriteActionHook or
+      type(handler.processChangeChannel) ~= "function" or
+      type(handler.processHoldAction) ~= "function" then
+    return false
+  end
+  local original = handler.processChangeChannel
+  handler.processChangeChannel = function(cmd, verb, params)
+    local routed, answer = pcall(remoteImages.favoriteActions.route, handler, cmd, params)
+    if not routed then
+      -- Warnings and errors write crash logs on the hub.
+      log.notice("codexactivity: favorite action failed, tuning instead:", tostring(answer))
+    elseif answer ~= nil then
+      return answer
+    end
+    return original(cmd, verb, params)
+  end
+  handler.codexFavoriteActionHook = true
+  return true
+end
+
 -- The engine loaded MapList before this plugin started, so the root keys
 -- are already gone: one MapList reload brings them back.
 local function installHomeControlHooks()
@@ -8918,6 +9121,12 @@ local function start()
     log.notice("codexactivity: tracked input hooks failed:", tostring(trackedInstalled))
   elseif trackedInstalled then
     log.notice("codexactivity: tracked input hooks installed")
+  end
+  local favoriteOk, favoriteInstalled = pcall(remoteImages.favoriteActions.install)
+  if not favoriteOk then
+    log.notice("codexactivity: favorite action hook failed:", tostring(favoriteInstalled))
+  elseif favoriteInstalled then
+    log.notice("codexactivity: favorite action hook installed")
   end
   if not workerTask then
     workerTask = system.addTask("codexactivity", workerLoop)

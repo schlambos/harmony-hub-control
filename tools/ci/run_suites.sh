@@ -112,6 +112,7 @@ lua-home-buttons|luajit $LUA/codexactivity-home-buttons-test.lua
 lua-remote-background|luajit $LUA/codexactivity-remote-background-test.lua
 lua-remote-images|luajit $LUA/codexactivity-remote-images-test.lua
 lua-favorites|luajit $LUA/codexactivity-favorites-test.lua
+lua-favorite-actions|luajit $LUA/stock-engine-favorite-action-test.lua
 lua-remote-map-repair|luajit $LUA/codexactivity-remote-map-repair-test.lua
 lua-touch-controls|luajit $LUA/codexactivity-touch-controls-test.lua
 lua-validate|luajit $LUA/codexactivity-validate-test.lua tools/webui-sim/fixtures/touch-maplist.json

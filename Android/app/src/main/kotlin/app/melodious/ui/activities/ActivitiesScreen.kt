@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.SettingsRemote
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -102,6 +103,8 @@ fun ActivitiesTab(
                     onOpenRemote = onOpenRemote,
                     onTurnOff = { haptics.longPress(); viewModel.powerOff() },
                     onEdit = { viewModel.openEditActivityWizard(running) },
+                    onEditScreen = { viewModel.openTouchEditor(running.id) },
+                    onFavorites = { viewModel.openFavorites(running.id) },
                 )
                 if (others.isNotEmpty()) SectionLabel("Start something else", Modifier.padding(top = 12.dp), MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -121,6 +124,7 @@ fun ActivitiesTab(
                     onEdit = { viewModel.openEditActivityWizard(activity) },
                     onEditButtons = { viewModel.openEditActivityWizard(activity, initialStep = MelodiousViewModel.WIZARD_LAST_STEP) },
                     onEditScreen = { viewModel.openTouchEditor(activity.id) },
+                    onFavorites = { viewModel.openFavorites(activity.id) },
                     onDelete = { pendingDelete = activity },
                 )
             }
@@ -157,7 +161,10 @@ private fun RunningCard(
     onOpenRemote: () -> Unit,
     onTurnOff: () -> Unit,
     onEdit: () -> Unit,
+    onEditScreen: () -> Unit,
+    onFavorites: () -> Unit,
 ) {
+    var menuOpen by remember { mutableStateOf(false) }
     Column(
         Modifier
             .fillMaxWidth()
@@ -174,6 +181,24 @@ private fun RunningCard(
                 Text(devices, fontSize = 13.sp, color = androidx.compose.ui.graphics.Color(0xFFB6BFD3), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             IconButton(onClick = onEdit) { Icon(Icons.Outlined.Edit, contentDescription = "Edit ${activity.name}") }
+            // The running activity is usually the one whose buttons and favorites are being set up.
+            Box {
+                IconButton(onClick = { menuOpen = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = "More options for ${activity.name}")
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Buttons & sequences") },
+                        leadingIcon = { Icon(Icons.Outlined.Tune, contentDescription = null) },
+                        onClick = { menuOpen = false; onEditScreen() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Favorite channels") },
+                        leadingIcon = { Icon(Icons.Outlined.StarOutline, contentDescription = null) },
+                        onClick = { menuOpen = false; onFavorites() },
+                    )
+                }
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Button(onClick = onOpenRemote, modifier = Modifier.weight(1f).height(48.dp)) {
@@ -212,6 +237,7 @@ private fun ActivityRow(
     onEdit: () -> Unit,
     onEditButtons: () -> Unit,
     onEditScreen: () -> Unit,
+    onFavorites: () -> Unit,
     onDelete: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
@@ -275,6 +301,11 @@ private fun ActivityRow(
                     text = { Text("Buttons & sequences") },
                     leadingIcon = { Icon(Icons.Outlined.Tune, contentDescription = null) },
                     onClick = { menuOpen = false; onEditScreen() },
+                )
+                DropdownMenuItem(
+                    text = { Text("Favorite channels") },
+                    leadingIcon = { Icon(Icons.Outlined.StarOutline, contentDescription = null) },
+                    onClick = { menuOpen = false; onFavorites() },
                 )
                 DropdownMenuItem(
                     text = { Text("Delete", color = MaterialTheme.colorScheme.error) },

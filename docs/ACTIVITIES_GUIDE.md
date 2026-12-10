@@ -46,8 +46,8 @@ Prefer separate On/Off and direct input commands wherever possible.
 | Create an activity | **Name → Devices → Inputs → Buttons → Review** | **Name → Devices → Inputs → Start & end → Buttons**, then **Save activity** |
 | Assign ordinary buttons | 36-key wizard, with **Press** and **Hold** picker | Wizard button picker (Press and Hold, command or sequence) |
 | Add custom holds, edit per-remote differences | Web/Desktop Hard keys editor or **Settings → Remotes** button editor | Open the hub's Web UI in your phone's browser for per-remote differences |
-| On-screen buttons | **On-screen buttons** editor (keeps existing sequences as they are) | **Buttons & sequences** |
-| Create or edit sequences | Not available in Web, Desktop or a phone browser (assign existing sequences as a hard key's press or hold, or on Home control buttons, or use the native Android app) | **Buttons & sequences** → **New sequence**, for any remote |
+| On-screen buttons | **On-screen buttons** editor | **Buttons & sequences** |
+| Create or edit sequences | **On-screen buttons** editor → **Sequences** tab → **New sequence**, for any remote | **Buttons & sequences** → **New sequence**, for any remote |
 | Remote screen gestures and Home control buttons | Web/Desktop editors | Use the phone's browser |
 | Reorder power and add start/end steps | Guided in the wizard's **Inputs** step; raw JSON in the **Advanced editor** | Guided **Start & end** step |
 | Time restrictions and remote pairing | Web/Desktop | Use the phone's browser |
@@ -273,9 +273,9 @@ Choose **One-shot** for toggles, **Standard** for repeatable steps, or
 **Separate Hold** for a distinct hold action.
 
 **Sequences (several commands with waits between them):**
-- **Native Android app (`melodious-*.apk`):** the only client that creates
-  and edits activity sequences. Open **Activities → your activity's ⋮ →
-  Buttons & sequences**, scroll to **Sequences**, use **New sequence** to
+- **Native Android app (`melodious-*.apk`):** open **Activities → your
+  activity's ⋮ → Buttons & sequences**, scroll to **Sequences**, use
+  **New sequence** to
   add commands and waits, then use **Add button** → **Run a sequence** and
   **Save**. Sequences work on every remote, screen or not: on a hub with
   no screen remote they are stored in the activity's hard-key map. The
@@ -283,13 +283,17 @@ Choose **One-shot** for toggles, **Standard** for repeatable steps, or
   hard key's press or hold. Gestures are edited in the Web/Desktop editor.
 - **Web UI (including Chrome or another browser on Android) and Desktop app
   (macOS, Windows, Linux):** the **On-screen buttons** editor (**Remote & HA
-  controls**) offers **Add a button** for single-command buttons only and
-  has no **New sequence** option. Existing sequences stay on the hub and
-  can be assigned as a hard key's press or hold in the **Hard keys** tab
-  (or the activity wizard's button picker), and under **Settings →
-  Remotes → Home control buttons**. For a multi-step action without the
-  native Android app, you can also push a Home Assistant script as a
-  device command.
+  controls**) has a **Sequences** tab. **New sequence** opens the step
+  editor: **+ Command** and **+ Wait** add steps, the arrows reorder them,
+  a wait steps by half a second, and **Hold for** keeps a command pressed
+  (see below). Tap a sequence to edit or delete it; deleting one also
+  removes the buttons and keys that ran it. To run a sequence, pick **Run a
+  sequence** as a hard key's press or hold in the **Hard keys** tab (or the
+  activity wizard's button picker), as an on-screen button's hold, or
+  under **Settings → Remotes → Home control buttons**. **Add a button**
+  itself offers single-command presses only; an on-screen button whose
+  press runs a sequence is made in the Android app. Nothing reaches the
+  hub until **Save to hub**.
 - **iOS app (experimental baseline):** control only; no on-screen button or
   sequence editor.
 
@@ -436,7 +440,7 @@ activity starts, with no other system in the middle:
    input, the hub holds the digit and the TV opens the app.
 
 Hold for runs from 0.5 to 5 seconds in half-second steps, on start steps,
-end steps and sequence steps (sequences are edited in the Android app).
+end steps and sequence steps.
 The hub stays busy for the whole hold, which is why 5 seconds is the cap.
 It works with IR and Bluetooth devices. A network device (Home
 Assistant, Android TV, native webOS, Switch 2 wake) cannot be held this

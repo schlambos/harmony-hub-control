@@ -45,6 +45,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.net.URLEncoder
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 
@@ -858,6 +859,23 @@ class CodexHubRestClient(
             }
             throw e
         }
+    }
+
+    /**
+     * `GET /api/favorites?deviceId=<id>`: the favorite channels a screen remote lists for a
+     * device, and whether the hub runs action tiles. A hub without the route answers 404.
+     */
+    suspend fun getFavorites(endpoint: HubEndpoint, deviceId: String): JsonObject = withContext(Dispatchers.IO) {
+        getJson(endpoint, "/api/favorites?deviceId=${URLEncoder.encode(deviceId, "UTF-8")}")
+    }
+
+    /**
+     * `POST /api/favorites`: replaces a device's favorites with [body]
+     * (`Favorites.saveBody`). The answer is the new list. The hub refuses a list it can't
+     * store with its own message.
+     */
+    suspend fun saveFavorites(endpoint: HubEndpoint, body: JsonObject): JsonObject = withContext(Dispatchers.IO) {
+        postJson(endpoint, "/api/favorites", body)
     }
 
     /**

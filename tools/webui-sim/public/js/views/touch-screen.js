@@ -8,6 +8,8 @@
    map too unless the owner sets it for this remote only, and a key already
    set differently stays that way unless they choose every remote. Saves go
    through /api/activity-save like every activity edit (touch-model). See docs/TOUCH_EDITOR.md and docs/HOME_ASSISTANT.md.
+   The Sequences tab creates and edits the activity's sequences (commands,
+   waits and Hold for, sequence-model.js); they save with everything else.
    Press modes (P11): Standard (hold repeats), One-shot self-long (exactly
    once), Short + Separate Long. Gestures resolve locally on the Touch
    (P18) and cannot use hub one-shot protection. */
@@ -33,7 +35,7 @@ import {
   isOneShotCommand,
   moveButton,
   neighbourOf,
-  readActivitySequences,
+  readActivitySequenceDraft,
   readGestures,
   readHardKeys,
   readTouchScreen,
@@ -50,6 +52,20 @@ import {
   touchSavePayload,
 } from "./touch-model.js";
 import { parseRfInfo } from "./remotes-model.js";
+import {
+  SEQUENCE_NAME_MAX,
+  addSequence,
+  moveStep,
+  removeSequence,
+  rowsWithSequenceName,
+  rowsWithoutSequence,
+  sequenceChoices,
+  sequenceProblem,
+  sequenceUsage,
+  steppedDelay,
+  updateSequence,
+} from "./sequence-model.js";
+import { HOLD_MAX_MS, holdSupported, steppedHold } from "../wizard-model.js";
 import {
   confirmDialog,
   escapeHtml,
@@ -79,7 +95,6 @@ import {
   openScreenIconPicker,
   screenIcon,
   screenIconTile,
-  wireScreenIconTiles,
 } from "./screen-icons.js";
 
 /* A save publishes a new revision, and the Touch syncs by itself when it
@@ -96,6 +111,7 @@ export function createTouchScreenView(section) {
   let softDraft = null;
   let hardRows = [];
   let gestureRows = [];
+  let seqDraft = null; // the activity's sequences (sequence-model.js)
   let baseMapText = "";
   let remote = TOUCH_REMOTE; // whose map: an EquadID with keys per activity
   let fromRemotes = false; // opened from Settings → Remotes
@@ -103,7 +119,7 @@ export function createTouchScreenView(section) {
   let twins = []; // the other remotes' keys [{ remote, rows, readRows, base }], for each the hub has maps for
   let paired; // the radio's remotes by EquadID; undefined when unknown
   let savedTouch = false; // the last save changed a screen remote's map
-  let activeTab = "soft"; // soft | hard | gestures
+  let activeTab = "soft"; // soft | hard | gestures | sequences
   let dirty = false;
   let saving = false;
   let saved = false;
@@ -258,8 +274,11 @@ export function createTouchScreenView(section) {
   }
 
   function tabMarkup() {
-    if (isSmart()) return ""; // keys only: no screen, no gestures
-    const tabs = [["soft", "On-screen"], ["hard", `Hard keys (${hardRows.length})`], ["gestures", `Gestures (${gestureRows.length})`]];
+    const sequencesTab = ["sequences", `Sequences (${seqDraft?.items.length ?? 0})`];
+    // A remote without a screen has keys and sequences: no screen, no gestures.
+    const tabs = isSmart()
+      ? [["hard", `Keys (${hardRows.length})`], sequencesTab]
+      : [["soft", "On-screen"], ["hard", `Hard keys (${hardRows.length})`], ["gestures", `Gestures (${gestureRows.length})`], sequencesTab];
     return `<div class="seg-tabs" role="tablist" aria-label="Control type">${tabs.map(([v, t]) => `<button type="button" role="tab" class="seg-tab" data-tab="${v}" aria-selected="${activeTab === v}">${t}</button>`).join("")}</div>`;
   }
 
@@ -333,13 +352,8 @@ export function createTouchScreenView(section) {
   }
 
   function keptNote() {
-    const { numberPad, sequences } = softDraft.kept;
-    const parts = [
-      numberPad && `the number pad`,
-      sequences && `${sequences} sequence${sequences === 1 ? "" : "s"}`,
-    ].filter(Boolean);
-    const kept = parts.length
-      ? `<p class="wiz-hint">This screen also has ${parts.join(" and ")}. They stay as they are. Hard keys and gestures have their own tabs above.</p>`
+    const kept = softDraft.kept.numberPad
+      ? `<p class="wiz-hint">This screen also has the number pad. It stays as it is. Hard keys, gestures and sequences have their own tabs above.</p>`
       : "";
     return `${kept}<p class="wiz-hint">${escapeHtml(NUMBER_PAD_NOTE)}</p>`;
   }
@@ -356,7 +370,8 @@ export function createTouchScreenView(section) {
     const ids = roleIds();
     const list = hardRows.length
       ? `<div class="m-list">${hardRows.map((r) => {
-        const extra = !ids.includes(String(r.action?.deviceId));
+        // A sequence names no device of its own, so it is never an extra control.
+        const extra = r.action?.kind === "command" && !ids.includes(String(r.action.deviceId));
         const mode = r.pressMode === "oneShot" ? " · One-shot" : r.pressMode === "custom" && r.longPress ? ` · Hold: ${longSummary(r.longPress)}` : "";
         // A key other remotes have but set differently is this remote's alone.
         const own = shownTwins().some((t) => twinHas(t, r.buttonKey)) && !mirrors(r.buttonKey);
@@ -460,6 +475,335 @@ export function createTouchScreenView(section) {
       ${dirty ? `<p class="wiz-hint">${escapeHtml(`Nothing reaches the hub until you save. ${SYNC_NOTE}`)}</p>` : ""}`;
   }
 
+
+  /* -- sequences -------------------------------------------------------------
+     Named lists of commands and waits, as in the app: add, remove and reorder
+     steps, set a wait, and hold a command (Hold for, #248). A sequence whose
+     steps this editor can't show is listed and kept exactly as it is. */
+
+  const stepSeconds = (value) => `${Number.isInteger(value) ? value : value.toFixed(1)} s`;
+
+  function stepSummary(step, byId) {
+    if (step.kind === "delay") return `Wait ${stepSeconds(step.seconds)}`;
+    const base = `${byId.get(step.deviceId)?.name ?? "Device"} · ${step.command}`;
+    return step.holdMs != null ? `${base} · hold ${stepSeconds(step.holdMs / 1000)}` : base;
+  }
+
+  function sequencesBody() {
+    const intro = `<div class="wiz-intro"><h2 tabindex="-1">${escapeHtml(activityName())}</h2>
+        <p>A sequence runs several commands in order, with waits between them. For example: Home, wait 2 s, open an app. Any button or key in this activity can run one.</p></div>`;
+    const savedNote = saved
+      ? `<div class="notice notice-warn touch-sync" role="status"><strong>Saved to the hub.</strong> ${escapeHtml(syncNote())}</div>`
+      : "";
+    if (!canEdit()) return `${intro}${tabMarkup()}<p class="list-note">${isSmart() ? "This hub has no keys for this remote yet." : "No remote with a screen on this hub."}</p>`;
+    const byId = new Map(hub.devices().map((d) => [d.id, d]));
+    const list = seqDraft.items.length
+      ? `<div class="m-list">${seqDraft.items.map((item) => {
+        const title = item.name || `Sequence ${item.key}`;
+        if (!item.steps) {
+          return `<div class="m-row touch-row is-locked">
+              <span class="m-row-text">
+                <span class="m-row-title">${escapeHtml(title)}</span>
+                <span class="m-row-sub">Has steps Melodious can't edit · kept as it is</span>
+              </span>
+            </div>`;
+        }
+        const count = `${item.steps.length} step${item.steps.length === 1 ? "" : "s"}`;
+        return `<div class="m-row touch-row">
+            <button type="button" class="touch-main" data-sedit="${escapeHtml(item.key)}" aria-haspopup="dialog">
+              <span class="m-row-text">
+                <span class="m-row-title">${escapeHtml(title)}</span>
+                <span class="m-row-sub">${escapeHtml(`${count}: ${item.steps.map((st) => stepSummary(st, byId)).join(", ")}`)}</span>
+              </span>
+            </button>
+          </div>`;
+      }).join("")}</div>`
+      : `<p class="list-note">No sequences yet.</p>`;
+    return `${intro}${savedNote}${tabMarkup()}${list}
+      <button type="button" class="wiz-add" data-act="sadd" aria-haspopup="dialog"${saving ? " disabled" : ""}>${icon("add")}<span>New sequence</span></button>
+      <p class="wiz-hint">To run a sequence, pick "Run a sequence" for a key${isSmart() ? "" : " under Hard keys, or as an on-screen button's hold action"}.</p>
+      ${dirty ? `<p class="wiz-hint">${escapeHtml(`Nothing reaches the hub until you save. ${syncNote()}`)}</p>` : ""}`;
+  }
+
+  /* Every editor row list, so a deleted or renamed sequence leaves none stale. */
+  function mapSequenceRows(change) {
+    softDraft = { ...softDraft, rows: change(softDraft.rows) };
+    hardRows = change(hardRows);
+    for (const t of twins) t.rows = change(t.rows);
+  }
+
+  function openSequenceSheet(key) {
+    sheet?.close();
+    const item = key ? seqDraft.items.find((i) => i.key === key) : null;
+    if (key && !item?.steps) return;
+    const devices = pickerDevices();
+    const byId = new Map(hub.devices().map((d) => [d.id, d]));
+    let name = item?.name ?? "";
+    let steps = item ? item.steps.map((st) => ({ ...st })) : [];
+    let adding = false; // the command picker is showing
+    let deviceId = devices[0]?.id ?? "";
+    let query = "";
+
+    const opened = openSheet({
+      label: item ? `Sequence ${item.name}` : "New sequence",
+      className: "pick-sheet",
+      onClose: () => {
+        if (sheet === opened) sheet = null;
+        if (!sheet) root.querySelector(key ? `[data-sedit="${CSS.escape(key)}"]` : '[data-act="sadd"]')?.focus();
+      },
+      render: (content, close) => {
+        content.innerHTML = `<div class="pick-head">
+            <h2 class="sheet-title" tabindex="-1" autofocus>${item ? "Edit sequence" : "New sequence"}</h2>
+            ${item ? `<button type="button" class="btn btn-text is-destructive" data-seq="delete">Delete</button>` : ""}
+            <button type="button" class="btn btn-filled btn-sm" data-seq="done">Done</button>
+          </div>
+          <div class="pick-scroll" data-pick-scroll-area>
+            <div data-seq-edit>
+              <div class="pick-meta">
+                <div class="wiz-field">
+                  <label for="seqName">Name</label>
+                  <input id="seqName" maxlength="${SEQUENCE_NAME_MAX}" autocomplete="off" value="${escapeHtml(name)}">
+                </div>
+              </div>
+              <div data-seq-steps></div>
+              <div class="wiz-step-add">
+                <button type="button" class="btn btn-outlined" data-seq="add-command">+ Command</button>
+                <button type="button" class="btn btn-outlined" data-seq="add-wait">+ Wait</button>
+              </div>
+              <p class="wiz-hint">Steps run top to bottom. Hold for keeps a command pressed. The hub stays busy for the whole hold, so holds are capped at 5 seconds.</p>
+              <p class="wiz-hint" data-seq-problem role="status"></p>
+            </div>
+            <div data-seq-picker hidden>
+              <div class="pick-meta">
+                <p class="pick-now">Pick a command to add</p>
+                <button type="button" class="btn btn-text" data-seq="cancel-add">Cancel</button>
+              </div>
+              <div class="pick-top">
+                ${chipRowMarkup({ attr: "data-seq-devices", label: "Device" })}
+                <label class="search-field">${icon("search", { size: 22 })}<input type="search" data-seq-search placeholder="Search commands" aria-label="Search commands" autocomplete="off"></label>
+              </div>
+              <div class="pick-list" data-seq-list></div>
+            </div>
+          </div>`;
+        const $ = (selector) => content.querySelector(selector);
+        const scroller = $("[data-pick-scroll-area]");
+
+        function holdMarkup(step, index) {
+          const supported = holdSupported(byId.get(step.deviceId), step.command);
+          const value = step.holdMs == null ? "Off" : stepSeconds(step.holdMs / 1000);
+          return `<span class="wiz-hold">Hold for
+              <span class="wiz-stepper" role="group" aria-label="${escapeHtml(`Hold ${step.command} for`)}">
+                <button type="button" class="icon-btn" data-seq-hold="${index}" data-seq-dir="-1" aria-label="${escapeHtml(`Hold for less, now ${value}`)}"${supported && step.holdMs != null ? "" : " disabled"}>${icon("remove")}</button>
+                <span class="wiz-hold-value">${escapeHtml(value)}</span>
+                <button type="button" class="icon-btn" data-seq-hold="${index}" data-seq-dir="1" aria-label="${escapeHtml(`Hold for longer, now ${value}`)}"${supported && (step.holdMs ?? 0) < HOLD_MAX_MS ? "" : " disabled"}>${icon("add")}</button>
+              </span>
+            </span>
+            ${supported ? "" : `<span class="wiz-hold-note">Hold time works with IR and Bluetooth devices.</span>`}`;
+        }
+
+        function drawSteps() {
+          const rows = steps.map((step, i) => {
+            const tools = `<button type="button" class="icon-btn" data-seq-move="${i}" data-seq-dir="-1" aria-label="${escapeHtml(`Move step ${i + 1} up`)}"${i > 0 ? "" : " disabled"}>${icon("keyboard_arrow_up")}</button>
+                <button type="button" class="icon-btn" data-seq-move="${i}" data-seq-dir="1" aria-label="${escapeHtml(`Move step ${i + 1} down`)}"${i < steps.length - 1 ? "" : " disabled"}>${icon("keyboard_arrow_down")}</button>
+                <button type="button" class="icon-btn" data-seq-remove="${i}" aria-label="${escapeHtml(`Remove step ${i + 1}`)}">${icon("close")}</button>`;
+            if (step.kind === "delay") {
+              const value = stepSeconds(step.seconds);
+              return `<div class="m-row wiz-step">
+                  <span class="wiz-power-pos" aria-hidden="true">${i + 1}</span>
+                  <span class="m-row-text"><span class="m-row-title">Wait</span></span>
+                  <span class="wiz-stepper" role="group" aria-label="${escapeHtml(`Wait for step ${i + 1}`)}">
+                    <button type="button" class="icon-btn" data-seq-delay="${i}" data-seq-dir="-1" aria-label="${escapeHtml(`Wait less, now ${value}`)}"${step.seconds > 0.5 ? "" : " disabled"}>${icon("remove")}</button>
+                    <span class="wiz-hold-value">${escapeHtml(value)}</span>
+                    <button type="button" class="icon-btn" data-seq-delay="${i}" data-seq-dir="1" aria-label="${escapeHtml(`Wait longer, now ${value}`)}"${step.seconds < 30 ? "" : " disabled"}>${icon("add")}</button>
+                  </span>
+                  ${tools}
+                </div>`;
+            }
+            return `<div class="m-row wiz-step">
+                <span class="wiz-power-pos" aria-hidden="true">${i + 1}</span>
+                <span class="m-row-text">
+                  <span class="m-row-title">${escapeHtml(`${byId.get(step.deviceId)?.name ?? "Device"} · ${step.command}`)}</span>
+                  <span class="m-row-sub">${holdMarkup(step, i)}</span>
+                </span>
+                ${tools}
+              </div>`;
+          }).join("");
+          $("[data-seq-steps]").innerHTML = steps.length
+            ? `<div class="m-list">${rows}</div>`
+            : `<p class="list-note">Add commands and waits. They run top to bottom.</p>`;
+          $("[data-seq-problem]").textContent = "";
+        }
+
+        function drawPicker() {
+          $("[data-seq-edit]").hidden = adding;
+          $("[data-seq-picker]").hidden = !adding;
+          if (!adding) return;
+          $("[data-seq-devices]").innerHTML = devices.map((d) =>
+            `<button type="button" class="chip" data-seq-device="${escapeHtml(d.id)}" aria-pressed="${d.id === deviceId}">${escapeHtml(d.name)}</button>`).join("");
+          const q = query.trim();
+          const matches = searchDeviceCommands(devices, deviceId, q);
+          $("[data-seq-list]").innerHTML = !devices.length
+            ? `<p class="list-note">This hub has no devices with commands yet.</p>`
+            : matches.length
+              ? matches.map(({ device, command, index, label: rowLabel }) =>
+                `<button type="button" class="pick-row" data-seq-chip="${escapeHtml(device.id)}" data-seq-command="${index}"><span>${escapeHtml(rowLabel)}</span></button>`).join("")
+              : `<p class="list-note">Nothing matches “${escapeHtml(q)}”.</p>`;
+        }
+
+        /* A stepper redraws its row; keep the keyboard on the button that was pressed. */
+        function refocus(attr, index, dir) {
+          const again = content.querySelector(`[${attr}="${index}"][data-seq-dir="${dir}"]`);
+          (again && !again.disabled ? again : content.querySelector(`[${attr}="${index}"]:not(:disabled)`))?.focus();
+        }
+
+        function done() {
+          const problem = sequenceProblem({ name, steps });
+          if (problem) {
+            $("[data-seq-problem]").textContent = problem;
+            return;
+          }
+          try {
+            seqDraft = item ? updateSequence(seqDraft, item.key, { name, steps }) : addSequence(seqDraft, { name, steps });
+          } catch (error) {
+            $("[data-seq-problem]").textContent = error.message;
+            return;
+          }
+          if (item) {
+            const now = seqDraft.items.find((i) => i.key === item.key);
+            mapSequenceRows((rows) => rowsWithSequenceName(rows, [item.key, ...item.ids], now.name));
+          }
+          markDirty();
+          close();
+        }
+
+        async function remove() {
+          const ids = [item.key, ...item.ids];
+          const usesIn = (rows) => (rows ?? []).filter((r) => r.action?.kind === "sequence" && ids.includes(String(r.action.sequenceId))).length;
+          const stored = sequenceUsage(hub.state.config, activityId, item);
+          const presses = Math.max(stored.presses, usesIn(softDraft.rows) + usesIn(hardRows) + twins.reduce((n, t) => n + usesIn(t.rows), 0));
+          if (presses || stored.holds) {
+            const parts = [
+              presses && `${presses} button${presses === 1 ? "" : "s"} or key${presses === 1 ? "" : "s"} that run${presses === 1 ? "s" : ""} it will be removed too`,
+              stored.holds && `${stored.holds} hold action${stored.holds === 1 ? "" : "s"} that run${stored.holds === 1 ? "s" : ""} it will be cleared`,
+            ].filter(Boolean);
+            const ok = await confirmDialog({
+              title: `Delete “${item.name || "this sequence"}”?`,
+              text: `${parts.join(", and ")}.`.replace(/^./, (c) => c.toUpperCase()),
+              confirmLabel: "Delete",
+              destructive: true,
+            });
+            if (!ok) return;
+          }
+          seqDraft = removeSequence(seqDraft, item.key);
+          mapSequenceRows((rows) => rowsWithoutSequence(rows, ids));
+          markDirty();
+          close();
+        }
+
+        content.addEventListener("click", (event) => {
+          const dirOf = (el) => Number(el.dataset.seqDir);
+          const move = event.target.closest("[data-seq-move]");
+          if (move) {
+            const index = Number(move.dataset.seqMove);
+            steps = moveStep(steps, index, dirOf(move));
+            drawSteps();
+            refocus("data-seq-move", index + dirOf(move), dirOf(move));
+            return;
+          }
+          const removeStep = event.target.closest("[data-seq-remove]");
+          if (removeStep) {
+            steps = steps.filter((_, i) => i !== Number(removeStep.dataset.seqRemove));
+            drawSteps();
+            $('[data-seq="add-command"]').focus();
+            return;
+          }
+          const delay = event.target.closest("[data-seq-delay]");
+          if (delay) {
+            const index = Number(delay.dataset.seqDelay);
+            steps = steps.map((st, i) => (i === index && st.kind === "delay" ? { ...st, seconds: steppedDelay(st.seconds, dirOf(delay)) } : st));
+            drawSteps();
+            refocus("data-seq-delay", index, dirOf(delay));
+            return;
+          }
+          const hold = event.target.closest("[data-seq-hold]");
+          if (hold) {
+            const index = Number(hold.dataset.seqHold);
+            steps = steps.map((st, i) => (i === index && st.kind === "command" ? { ...st, holdMs: steppedHold(st.holdMs, dirOf(hold)) } : st));
+            drawSteps();
+            refocus("data-seq-hold", index, dirOf(hold));
+            return;
+          }
+          const chip = event.target.closest("[data-seq-device]");
+          if (chip) {
+            deviceId = chip.dataset.seqDevice;
+            if (query) {
+              query = "";
+              $("[data-seq-search]").value = "";
+            }
+            drawPicker();
+            showPressedChip(content.querySelector("[data-seq-picker] .pick-top"));
+            return;
+          }
+          const commandRow = event.target.closest("[data-seq-command]");
+          if (commandRow) {
+            const device = devices.find((d) => d.id === (commandRow.dataset.seqChip ?? deviceId));
+            const command = device?.commands[Number(commandRow.dataset.seqCommand)];
+            if (!command) return;
+            steps = [...steps, { kind: "command", deviceId: device.id, command: command.name, functionId: command.functionId ?? 0, holdMs: null }];
+            adding = false;
+            drawPicker();
+            drawSteps();
+            $('[data-seq="add-command"]').focus();
+            return;
+          }
+          const act = event.target.closest("[data-seq]")?.dataset.seq;
+          if (act === "add-command") {
+            adding = true;
+            query = "";
+            $("[data-seq-search]").value = "";
+            drawPicker();
+            scroller.scrollTop = 0;
+            $("[data-seq-search]").focus();
+          } else if (act === "cancel-add") {
+            adding = false;
+            drawPicker();
+            $('[data-seq="add-command"]').focus();
+          } else if (act === "add-wait") {
+            steps = [...steps, { kind: "delay", seconds: 1 }];
+            drawSteps();
+          } else if (act === "done") {
+            if (adding) {
+              adding = false;
+              drawPicker();
+            } else done();
+          } else if (act === "delete" && item) remove();
+        });
+
+        content.addEventListener("input", (event) => {
+          if (event.target.id === "seqName") {
+            name = event.target.value;
+            $("[data-seq-problem]").textContent = "";
+          } else if (event.target.matches("[data-seq-search]")) {
+            query = event.target.value;
+            drawPicker();
+          }
+        });
+
+        content.addEventListener("keydown", (event) => {
+          if (event.target.id === "seqName" && event.key === "Enter") {
+            event.preventDefault();
+            done();
+          }
+        });
+
+        followChipRow(content, scroller);
+        drawSteps();
+        drawPicker();
+      },
+    });
+    sheet = opened;
+  }
+
   function simulateAgainstDraft(gestureKey) {
     // Build a temp config with the draft's gestures/hard keys applied, then simulate.
     try {
@@ -467,6 +811,7 @@ export function createTouchScreenView(section) {
         soft: softDraft,
         hard: { rows: hardRows },
         gestures: { rows: gestureRows },
+        sequences: seqDraft,
       });
       return gestureSimulation({ mapList, activityList: hub.state.config.activityList }, activityId, gestureKey);
     } catch (_) {
@@ -477,6 +822,7 @@ export function createTouchScreenView(section) {
   function bodyMarkup() {
     if (activeTab === "hard") return hardBody();
     if (activeTab === "gestures") return gestureBody();
+    if (activeTab === "sequences") return sequencesBody();
     return softBody();
   }
 
@@ -533,12 +879,13 @@ export function createTouchScreenView(section) {
   function currentPayload(config = hub.state.config) {
     const twinEdits = twinsChanged().map((t) => ({ remote: t.remote, rows: t.rows, base: t.base }));
     const mapList = isSmart()
-      ? buildTouchControlsMapList(config, { hard: { activityId, rows: hardRows, base: hardBase }, twins: twinEdits }, { remote })
+      ? buildTouchControlsMapList(config, { hard: { activityId, rows: hardRows, base: hardBase }, twins: twinEdits, sequences: seqDraft }, { remote })
       : buildTouchControlsMapList(config, {
         soft: softDraft,
         hard: { rows: hardRows },
         gestures: { rows: gestureRows },
         twins: twinEdits,
+        sequences: seqDraft,
       });
     return {
       baseRevision: config.revision,
@@ -568,7 +915,7 @@ export function createTouchScreenView(section) {
     let pressMode = row?.pressMode ?? (pick ? recommendedPressMode(pick.command) : "standard");
     let longPick = row?.longPress ? { ...row.longPress } : null;
     const longActivities = hub.activities();
-    const longSequences = readActivitySequences(hub.state.config, activityId);
+    const longSequences = sequenceChoices(seqDraft);
     let deviceId = devices.some((d) => d.id === pick?.deviceId) ? pick.deviceId : devices[0]?.id ?? "";
     let longChip = longPick?.kind === "activity"
       ? ACTIVITIES_CHIP
@@ -645,7 +992,6 @@ export function createTouchScreenView(section) {
           iconButton.disabled = !pick;
           const tile = $("[data-pick-icon-tile]");
           tile.innerHTML = screenIconTile(iconId);
-          wireScreenIconTiles(tile);
           const chosen = screenIcon(iconId);
           $("[data-pick-icon-name]").textContent = chosen ? `${chosen.name} (${chosen.id})` : "No icon";
           // Separate Hold needs a distinct hold command before the button can be saved.
@@ -702,7 +1048,7 @@ export function createTouchScreenView(section) {
               const on = longPick?.kind === "sequence" && longPick.sequenceId === s.sequenceId;
               const title = s.name || `Sequence ${s.sequenceId}`;
               return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-long-sequence="${escapeHtml(s.sequenceId)}"><span>${escapeHtml(title)}</span></button>`;
-            }).join("") || `<p class="list-note">${longSequences.length ? "No matching sequences." : "No sequences in this activity yet. Create one in the Android app, under Buttons & sequences."}</p>`;
+            }).join("") || `<p class="list-note">${longSequences.length ? "No matching sequences." : "No sequences in this activity yet. Create one in the Sequences tab."}</p>`;
           } else {
             const lmatches = searchDeviceCommands(devices, longChip, longQuery);
             $("[data-long-list]").innerHTML = lmatches.map(({ device, command, label: rowLabel }) => {
@@ -903,7 +1249,7 @@ export function createTouchScreenView(section) {
     if (seqPick && pressMode === "oneShot") pressMode = "standard";
     let longPick = start?.longPress ? { ...start.longPress } : null;
     const longActivities = hub.activities();
-    const longSequences = readActivitySequences(hub.state.config, activityId, { remote });
+    const longSequences = sequenceChoices(seqDraft);
     let deviceId = devices.some((d) => d.id === pick?.deviceId) ? pick.deviceId : devices[0]?.id ?? "";
     let longChip = longPick?.kind === "activity"
       ? ACTIVITIES_CHIP
@@ -966,7 +1312,7 @@ export function createTouchScreenView(section) {
             $("[data-h-list]").innerHTML = smatches.map((s) => {
               const on = seqPick && String(seqPick.sequenceId) === String(s.sequenceId);
               return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-h-seq="${escapeHtml(s.sequenceId)}"><span>${escapeHtml(s.name || `Sequence ${s.sequenceId}`)}</span></button>`;
-            }).join("") || `<p class="list-note">${longSequences.length ? "No matching sequences." : "No sequences in this activity yet. Create one in the Android app, under Buttons & sequences."}</p>`;
+            }).join("") || `<p class="list-note">${longSequences.length ? "No matching sequences." : "No sequences in this activity yet. Create one in the Sequences tab."}</p>`;
           } else {
             const matches = searchDeviceCommands(devices, deviceId, q);
             $("[data-h-list]").innerHTML = matches.map(({ device, command, label: rowLabel }) => {
@@ -1027,7 +1373,7 @@ export function createTouchScreenView(section) {
               const on = longPick?.kind === "sequence" && longPick.sequenceId === s.sequenceId;
               const title = s.name || `Sequence ${s.sequenceId}`;
               return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-h-long-sequence="${escapeHtml(s.sequenceId)}"><span>${escapeHtml(title)}</span></button>`;
-            }).join("") || `<p class="list-note">${longSequences.length ? "No matching sequences." : "No sequences in this activity yet. Create one in the Android app, under Buttons & sequences."}</p>`;
+            }).join("") || `<p class="list-note">${longSequences.length ? "No matching sequences." : "No sequences in this activity yet. Create one in the Sequences tab."}</p>`;
           } else {
             const lmatches = searchDeviceCommands(devices, longChip, longQuery);
             $("[data-h-long-list]").innerHTML = lmatches.map(({ device, command, label: rowLabel }) => {
@@ -1272,7 +1618,7 @@ export function createTouchScreenView(section) {
           // Live simulation against draft.
           try {
             const tmpGestures = [...gestureRows.filter((r) => r.gestureKey !== gkey), { gestureKey: gkey, buttonId: existing?.buttonId ?? 1, action: pick ?? { kind: "command", deviceId, command: "X", functionId: 0 }, longPress: longPick, doublePress: doublePick }];
-            const tmpMap = buildTouchControlsMapList(hub.state.config, { soft: softDraft, hard: { rows: hardRows }, gestures: { rows: tmpGestures } });
+            const tmpMap = buildTouchControlsMapList(hub.state.config, { soft: softDraft, hard: { rows: hardRows }, gestures: { rows: tmpGestures }, sequences: seqDraft });
             const sim = gestureSimulation({ mapList: tmpMap, activityList: hub.state.config.activityList }, activityId, gkey);
             $("[data-g-warn]").innerHTML = sim.ok
               ? `<p class="wiz-hint">✓ Resolves to ${sim.resolved} on device ${sim.deviceId}.${sim.warnings?.length ? " " + escapeHtml(sim.warnings[0]) : ""}</p>`
@@ -1351,6 +1697,7 @@ export function createTouchScreenView(section) {
       softDraft = readTouchScreen(hub.state.config, activityId);
       readKeys();
       gestureRows = readGestures(hub.state.config, activityId).rows;
+      seqDraft = readActivitySequenceDraft(hub.state.config, activityId, { remote });
     };
     try {
       await saveTouchWithRebase({
@@ -1406,6 +1753,7 @@ export function createTouchScreenView(section) {
     softDraft = readTouchScreen(hub.state.config, activityId);
     readKeys();
     gestureRows = readGestures(hub.state.config, activityId).rows;
+    seqDraft = readActivitySequenceDraft(hub.state.config, activityId, { remote });
     dirty = false;
     render();
   }
@@ -1464,6 +1812,11 @@ export function createTouchScreenView(section) {
       openHardSheet(htwin.dataset.htwin, { from: twinOnlyRows().find((r) => r.key === htwin.dataset.htwin)?.row ?? null });
       return;
     }
+    const sedit = event.target.closest("[data-sedit]");
+    if (sedit) {
+      openSequenceSheet(sedit.dataset.sedit);
+      return;
+    }
     const gedit = event.target.closest("[data-gedit]");
     if (gedit) {
       openGestureSheet(gedit.dataset.gedit);
@@ -1503,6 +1856,7 @@ export function createTouchScreenView(section) {
     const act = event.target.closest("[data-act]")?.dataset.act;
     if (act === "add") openSoftButtonSheet(null);
     else if (act === "hadd") openHardSheet(null);
+    else if (act === "sadd") openSequenceSheet(null);
     else if (act === "htake") {
       for (const { row, key } of twinOnlyRows()) {
         if (row.action?.kind !== "command" && row.action?.kind !== "sequence") continue;
@@ -1530,6 +1884,7 @@ export function createTouchScreenView(section) {
       softDraft = null;
       hardRows = [];
       gestureRows = [];
+      seqDraft = null;
       dirty = false;
       saving = false;
       saved = false;
@@ -1564,6 +1919,7 @@ export function createTouchScreenView(section) {
       try {
         gestureRows = readGestures(hub.state.config, activityId).rows;
       } catch (_) { gestureRows = []; }
+      seqDraft = readActivitySequenceDraft(hub.state.config, activityId, { remote });
       baseMapText = JSON.stringify(hub.state.config.mapList.ButtonMaps.find((m) => m.ButtonMapIdentifier === `${remote}Activity${activityId}`));
       render();
       loadPaired(token);
