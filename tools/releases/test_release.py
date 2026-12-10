@@ -34,8 +34,10 @@ def fake_apk(_path: Path, version: str = VERSION) -> dict:
 
 def write_hub_zip(path: Path, extra: dict | None = None, bad_md5: bool = False, helpers: bool = True,
                   gpl_source: bool = True, gpl_source_omit: str = "", readme: str = README,
-                  patch_inputs: bool = True, version: str = VERSION) -> None:
+                  patch_inputs: bool = True, version: str = VERSION, breadcrumb: bool = True) -> None:
     files = {rel: f"content of {rel}\n".encode() for rel in release.HUB_FILES}
+    if not breadcrumb:
+        del files[release.HUB_BREADCRUMB]
     if patch_inputs:
         files.update({rel: b"{}" for rel in release.HUB_PATCH_INPUTS})
     if helpers:
@@ -119,6 +121,12 @@ class ReleaseToolTest(unittest.TestCase):
         self.assertEqual(manifest["hub"]["asset"], f"melodious-hub-{version}.zip")
         self.assertEqual(manifest["android"]["asset"], f"melodious-{version}.apk")
         release.verify_release(self.dir, apk_reader=lambda path: fake_apk(path, version))
+
+    def test_breadcrumb_is_required_from_first_2_6_candidate(self):
+        stable = self.make_release(version="2.5.0", breadcrumb=False)
+        self.assertFalse(any(f["path"] == release.HUB_BREADCRUMB for f in stable["hub"]["files"]))
+        with self.assertRaisesRegex(release.ReleaseError, r"missing payload files .*codex_breadcrumb\.sh"):
+            self.make_release(version="2.6.0-rc1", breadcrumb=False)
 
     def assertWindows(self, manifest):
         self.assertEqual(manifest["windows"], {
