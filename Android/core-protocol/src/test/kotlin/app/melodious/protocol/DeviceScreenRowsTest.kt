@@ -104,7 +104,7 @@ class DeviceScreenRowsTest {
             assertTrue(icon.name.isNotEmpty())
             assertTrue(icon.mark.isNotEmpty())
         }
-        assertEquals("Home", ScreenIcons.byId(195)?.name)
+        assertEquals("House", ScreenIcons.byId(195)?.name)
         assertNull(ScreenIcons.byId(238))
         assertNull(ScreenIcons.byId(999))
         assertEquals(listOf(195), ScreenIcons.search("195").map { it.id })

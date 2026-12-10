@@ -122,7 +122,13 @@ only. Editors work to these rules:
   unknown fields, and key order.
 - Labels are text only. A button's icon is the remote's own, chosen from
   the built-in set and written as `ButtonAction.FunctionId-` (#310); a
-  picture of your own needs the cloud and is out of scope.
+  picture of your own needs the cloud and is out of scope. The icon picker
+  shows a picture of each of the 98 icons, redrawn by @HGBaum (CC0,
+  `tools/webui-sim/public/icons/screen/`), with his description of each;
+  the remote still draws its own. An id without a picture shows a short
+  text mark. The pictures are built into the web bundle by
+  `tools/screen_icons.mjs` (the hub serves no loose files) and into the
+  Android app as PNG assets.
 - New `ButtonId`, `ButtonMapId-`, and `SequenceId` values are allocated
   above every existing value in the `MapList` and are never reused while
   live.
@@ -131,7 +137,7 @@ only. Editors work to these rules:
 
 | Map | Owned | Carried through |
 | --- | --- | --- |
-| `16417Activity<id>` | On-screen buttons, hard keys, gestures (Web/Desktop Touch & HA Control Studio, `#touch/<id>`); on-screen buttons and sequences (native Android app) | Number pad, Touch-only actions (and sequences in Web/Desktop) |
+| `16417Activity<id>` | On-screen buttons, hard keys, gestures and sequences (Web/Desktop Touch & HA Control Studio, `#touch/<id>`); on-screen buttons and sequences (native Android app) | Number pad, Touch-only actions, and a sequence with a step that isn't a command or a wait |
 | `16417Device<id>` made on the hub | The whole map, built from the device's commands (`POST /api/device-screen` or `POST /api/ha-devices`), with self-long on one-shot commands; its rows' name, icon, place and hidden state are kept across a rebuild | Map and button IDs |
 | `16417Device<id>` made by Logitech | Nothing | The whole map |
 | `16414Activity<id>`, `16422Activity<id>`, `16423Activity<id>` | Hard keys (the same editor from Settings → Remotes, `#touch/<id>/<EquadID>`) | Everything else |
@@ -214,8 +220,18 @@ short-press actions. Never use
 it); always use `ButtonCommandAction`.
 
 A sequence lives in its map's `Sequences`. Its steps are device commands and
-delays only, run in `Order`. Deleting a sequence deletes the buttons that
-run it.
+delays only, run in `Order`. A command step's `Duration` is how long the hub
+holds it, in milliseconds, and `null` for a tap; a delay's `Duration` is
+seconds. Deleting a sequence deletes the buttons that run it and clears a
+hold that ran it.
+
+The engine looks a sequence up in the pressed button's own map only, so an
+activity can hold copies of one sequence in several maps (one per remote),
+sometimes under different `SequenceId`s. The web editor
+(`sequence-model.js`) treats copies with the same id or the same content as
+one sequence: an edit rewrites every copy and each keeps its own id, a
+delete removes every copy, and a new sequence goes into the edited remote's
+map and is copied into another remote's map when one of its keys runs it.
 
 Gestures are `GestureRemoteButton` entries keyed by `ButtonKey`:
 `SwipeUp`, `SwipeDown`, `SwipeLeft`, `SwipeRight`, and `Tap`. Their press
@@ -275,14 +291,15 @@ the hub validator over the same fixtures, so the two copies cannot drift.
 Activities → ⋮ → On-screen buttons (`#touch/<activityId>`) opens one
 activity's Touch screen. The running activity's card and the Remote
 tab's header have the same shortcut, so a running activity's on-screen
-buttons are one tap away. The editor's tabs are on-screen buttons, hard keys and gestures; the device
+buttons are one tap away. The editor's tabs are on-screen buttons, hard keys, gestures and sequences; the device
 picker groups Home Assistant devices, and each binding has a press mode. The
-web and desktop editor does not create or edit sequences (it assigns
-existing ones as a press or a hold); creating and editing sequences
-(**New sequence**) is in the native Android app (`melodious-*.apk`, not a
-phone browser) for any remote — on a hub with no screen remote the
-sequences are stored in the activity's hard-key map — while gestures are
-edited in the web and desktop app. The experimental iOS
+**Sequences** tab creates, edits and deletes the activity's sequences: steps
+are added, removed and reordered, a wait steps by half a second, and a
+command can be held (**Hold for**, 0.5 to 5 s, IR and Bluetooth devices
+only). A remote without a screen has the same tab next to its keys
+(`#touch/<id>/<remote>`), and its sequences are stored in that remote's
+hard-key map. The native Android app (`melodious-*.apk`) edits sequences
+too; gestures are edited in the web and desktop app. The experimental iOS
 baseline app is control-only. Its model is
 `tools/webui-sim/public/js/views/touch-model.js`; it reads the activity's
 `16417Activity<id>` map and writes the whole `MapList` back through

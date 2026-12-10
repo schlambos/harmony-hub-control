@@ -1,5 +1,6 @@
 #include "config_paths.h"
 #include "sysconfig.h"
+#include "sysread.h"
 #include "auth.h"
 #include "engine.h"
 #include "html_legacy.h"
@@ -973,14 +974,15 @@ void render_system_status_json(int fd) {
     read_text("/etc/version", firmware, sizeof(firmware));
     chomp(firmware);
     load_uptime_label(uptime, sizeof(uptime));
-    run_cmd("uname -a", uname_text, sizeof(uname_text));
-    run_cmd("cat /proc/meminfo", memory, sizeof(memory));
-    run_cmd("mount", mounts, sizeof(mounts));
-    run_cmd("ps", processes, sizeof(processes));
-    run_cmd(SYSTEM_RAM_LOG_SECTIONS, logs, sizeof(logs));
+    /* Direct reads (sysread.c): no uname, cat, mount, ps or awk per poll. */
+    sys_uname_text(uname_text, sizeof(uname_text));
+    sys_meminfo_text(memory, sizeof(memory));
+    sys_mounts_text(mounts, sizeof(mounts));
+    sys_processes_text(processes, sizeof(processes));
+    sys_ram_log_sections(logs, sizeof(logs));
     /* The one Melodious file on flash: boots and error-level lines from
        before this boot. Read-only here; codex_breadcrumb.sh appends to it. */
-    run_cmd(SYSTEM_BREADCRUMB_SECTION, last_boot, sizeof(last_boot));
+    sys_breadcrumb_section(last_boot, sizeof(last_boot));
     chomp(uname_text);
     chomp(memory);
     chomp(mounts);

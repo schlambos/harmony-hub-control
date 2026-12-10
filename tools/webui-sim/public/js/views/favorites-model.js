@@ -1,6 +1,11 @@
 /* Favorite channels, the part with no DOM: what the hub's list becomes on
    the page, what an edited list becomes for the hub, and the checks the hub
-   makes too (so a mistake shows before Save). docs/REMOTE_IMAGES.md */
+   makes too (so a mistake shows before Save). docs/REMOTE_IMAGES.md
+
+   An action tile (#310) is a favorite with an `action` { deviceId, command }:
+   choosing it on the remote runs that device command instead of tuning. The
+   remote still sends the favorite's number, so a tile gets a number no
+   channel uses, from ACTION_NUMBER_START up. */
 
 /** Side of the square an uploaded logo is drawn into, in pixels. The remote
     asks for at most 54x54; twice that keeps it sharp in the web and apps. */
@@ -8,6 +13,32 @@ export const LOGO_SIZE = 108;
 
 export const NAME_MAX_BYTES = 64;
 export const NUMBER_MAX = 8;
+
+/** Where action tiles' numbers start: above any channel a tuner has. */
+export const ACTION_NUMBER_START = 900;
+export const ACTION_COMMAND_MAX_BYTES = 64;
+
+/** Whether this hub runs action tiles (its favorites answer says so). */
+export function actionTilesSupported(reply) {
+  return reply?.actionTiles === true;
+}
+
+/** A stored action as { deviceId, command }, or null when it isn't one. */
+export function cleanAction(action) {
+  if (!action || typeof action !== "object") return null;
+  const deviceId = typeof action.deviceId === "number" ? String(action.deviceId) : action.deviceId;
+  if (typeof deviceId !== "string" || !/^[0-9]{1,12}$/.test(deviceId)) return null;
+  if (typeof action.command !== "string" || !action.command) return null;
+  return { deviceId, command: action.command };
+}
+
+/** The lowest number from ACTION_NUMBER_START up that no favorite in the list uses. */
+export function nextActionNumber(list) {
+  const used = new Set((list ?? []).map((f) => String(f?.number ?? "").trim()));
+  let number = ACTION_NUMBER_START;
+  while (used.has(String(number))) number += 1;
+  return String(number);
+}
 
 /** A whole save may be 1 MB; leave room for the list itself. */
 export const REQUEST_MAX_BYTES = 1000 * 1000;
@@ -37,13 +68,19 @@ let nextKey = 1;
 
 /** A new favorite, not on the hub yet. */
 export function newFavorite() {
-  return { key: `n${nextKey++}`, number: "", name: "", station: "", image: "", logo: "", upload: "" };
+  return { key: `n${nextKey++}`, number: "", name: "", station: "", image: "", logo: "", upload: "", action: null };
+}
+
+/** A new action tile for this list: it has its number, and no device or command yet. */
+export function newActionTile(list) {
+  return { ...newFavorite(), number: nextActionNumber(list), action: { deviceId: "", command: "" } };
 }
 
 /** The hub's answer as the page's list. Each entry: key (for the page only),
     number, name, station ("" for a new one), image and logo (the stored
     logo's file and name, "" for none), upload (a PNG data URL chosen here
-    and not saved yet, "" for none). */
+    and not saved yet, "" for none), action (an action tile's device and
+    command, null for a channel). */
 export function favoritesFromReply(reply) {
   return (Array.isArray(reply?.positions) ? reply.positions : []).map((p) => ({
     key: `s${nextKey++}`,
@@ -53,14 +90,16 @@ export function favoritesFromReply(reply) {
     image: p?.logo ? String(p.image ?? "") : "",
     logo: String(p?.logo ?? ""),
     upload: "",
+    action: cleanAction(p?.action),
   }));
 }
 
 const byteLength = (text) => new TextEncoder().encode(text).length;
 
 /** Why a favorite can't be saved, by field, in the hub's own terms; an
-    empty object when it can. */
-export function favoriteErrors({ number, name }) {
+    empty object when it can. With `others` (the rest of the list), an action
+    tile is also checked for a number no other favorite uses. */
+export function favoriteErrors({ number, name, action }, others = []) {
   const errors = {};
   const n = String(number ?? "").trim();
   if (!n) errors.number = "Enter the channel number.";
@@ -71,6 +110,20 @@ export function favoriteErrors({ number, name }) {
   else if (byteLength(text) > NAME_MAX_BYTES) errors.name = "That name is too long.";
   // eslint-disable-next-line no-control-regex
   else if (/[\x00-\x1f\x7f]/.test(text)) errors.name = "Use plain text only.";
+  if (action) {
+    const command = String(action.command ?? "");
+    if (!cleanAction(action)) errors.action = "Pick a device and a command.";
+    // eslint-disable-next-line no-control-regex
+    else if (byteLength(command) > ACTION_COMMAND_MAX_BYTES || /[\x00-\x1f\x7f]/.test(command)) {
+      errors.action = "That command's name is too long for a tile.";
+    }
+  }
+  // The remote finds a tile by its number, so a tile and another favorite can't share one.
+  if (!errors.number && others.some((f) => String(f?.number ?? "").trim() === n && (action || f.action))) {
+    errors.number = action
+      ? "Another favorite uses this number. A tile needs one of its own."
+      : "An action tile uses this number.";
+  }
   return errors;
 }
 
@@ -86,16 +139,24 @@ export function moveFavorite(list, index, step) {
 /** What only the hub's part of an entry looks like; two lists that match
     here have nothing to save. */
 export function favoritesSignature(list) {
-  return JSON.stringify(list.map((f) => [f.station, f.number.trim(), f.name.trim(), f.upload ? `new:${f.upload.length}:${f.upload.slice(-24)}` : f.image]));
+  return JSON.stringify(list.map((f) => [
+    f.station, f.number.trim(), f.name.trim(),
+    f.upload ? `new:${f.upload.length}:${f.upload.slice(-24)}` : f.image,
+    f.action ? [String(f.action.deviceId), String(f.action.command)] : null,
+  ]));
 }
 
 /** The POST /api/favorites body for an edited list. Uploaded logos travel
-    once in `logos`; an entry names its own by place. */
+    once in `logos`; an entry names its own by place. An action tile carries
+    its `action`; a channel says `action: null`. */
 export function favoritesSaveBody({ deviceId, etag, list }) {
   const logos = [];
   const positions = list.map((f) => {
     const position = { number: f.number.trim(), name: f.name.trim() };
     if (f.station) position.station = f.station;
+    // Always said, so a tile turned back into a channel loses its action
+    // (an entry with no "action" keeps the one it had).
+    position.action = f.action ? { deviceId: String(f.action.deviceId), command: String(f.action.command) } : null;
     if (f.upload) {
       position.logo = logos.length;
       logos.push(f.upload);

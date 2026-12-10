@@ -339,7 +339,8 @@ local function seed(extra)
     DeviceList = { DevicesWithFeatures = {
       { Device = { ["Id-"] = 555, Name = "Cable", ContentProfileKey = 555, DeviceProfileUri = "profiles.example.invalid/555-a" } },
       { Device = { ["Id-"] = 666, Name = "Box 2", ContentProfileKey = 666, DeviceProfileUri = "profiles.example.invalid/666-b" } },
-      { Device = { ["Id-"] = 777, Name = "TV", ContentProfileKey = 777, DeviceProfileUri = "profiles.example.invalid/777-c" } },
+      { Device = { ["Id-"] = 777, Name = "TV", ContentProfileKey = 777, DeviceProfileUri = "profiles.example.invalid/777-c" },
+        Commands = { { Name = "PowerOn" }, { Name = "Input 2" } } },
       { Device = { ["Id-"] = 888, Name = "Made here" } },
       { Device = { ["Id-"] = 999, Name = "Twin", ContentProfileKey = 555, DeviceProfileUri = "profiles.example.invalid/999-d" } },
     } },
@@ -563,6 +564,241 @@ local names = byName(r.images)
 local only = fileJson("CD_555").services["{svc}"].dialPositions[1].image:gsub("%.png$", "")
 check("images: the list names the uploaded logo as stored", names["ci_" .. only] ~= nil and
   names["ci_" .. only].stored == true and r.missing == 0, encodeJson(r))
+
+-- Action tiles (#310): a favorite that runs a device command instead of
+-- tuning. The action is stored in the favorite itself.
+seed()
+r = call("Favorites", { deviceId = "555" })
+check("tiles: the hub says it runs action tiles", r.ok == true and r.actionTiles == true, encodeJson(r))
+check("tiles: a plain favorite lists no action", r.positions[1].action == nil, encodeJson(r))
+r = call("CommitFavorites", { deviceId = "555", etag = r.etag, positions = {
+  { number = "2", name = "Kids", station = "s1", image = "cccc-02.png", action = NULL },
+  { number = "900", name = "Garage", action = { deviceId = "777", command = "Input 2" } },
+  { number = "3", name = "News", station = "s2", image = "dddd-03.png" },
+} })
+saved = fileJson("CD_555").services["{svc}"].dialPositions
+check("tiles: a new tile is saved with its action, in the favorite's own record",
+  r.ok == true and #saved == 3 and saved[2].number == "900" and saved[2].name == "Garage" and
+  type(saved[2].action) == "table" and saved[2].action.deviceId == "777" and
+  saved[2].action.command == "Input 2" and type(saved[2].station) == "string", hub.files.CD_555.text)
+check("tiles: the answer lists the action", r.positions[2].action ~= nil and
+  r.positions[2].action.deviceId == "777" and r.positions[2].action.command == "Input 2" and
+  r.positions[1].action == nil and r.positions[3].action == nil, encodeJson(r))
+check("tiles: the plain favorites around it are as they were", saved[1].action == nil and
+  saved[1].extra == "kept" and saved[3].station == "s2", hub.files.CD_555.text)
+check("tiles: the record's lists stay lists and the action an object",
+  hub.files.CD_555.text:find('"action":{"command":"Input 2","deviceId":"777"}', 1, true) ~= nil,
+  hub.files.CD_555.text)
+local tileStation = saved[2].station
+-- Moved and renamed by an app that says nothing about actions: the tile keeps its action.
+r = call("CommitFavorites", { deviceId = "555", positions = {
+  { number = "900", name = "Garage door", station = tileStation },
+  { number = "2", name = "Kids", station = "s1", image = "cccc-02.png" },
+} })
+saved = fileJson("CD_555").services["{svc}"].dialPositions
+check("tiles: a tile that is moved and renamed keeps its action when none is sent",
+  r.ok == true and #saved == 2 and saved[1].name == "Garage door" and type(saved[1].action) == "table" and
+  saved[1].action.command == "Input 2" and saved[2].action == nil, hub.files.CD_555.text)
+r = call("CommitFavorites", { deviceId = "555", positions = {
+  { number = "900", name = "Garage door", station = tileStation, action = { deviceId = 777, command = "PowerOn" } },
+} })
+saved = fileJson("CD_555").services["{svc}"].dialPositions
+check("tiles: a new action replaces the old one (a number id is accepted)", r.ok == true and
+  saved[1].action.deviceId == "777" and saved[1].action.command == "PowerOn", hub.files.CD_555.text)
+r = call("CommitFavorites", { deviceId = "555", positions = {
+  { number = "12", name = "Channel 12", station = tileStation, action = NULL },
+} })
+saved = fileJson("CD_555").services["{svc}"].dialPositions
+check("tiles: null turns a tile back into a plain channel", r.ok == true and saved[1].action == nil and
+  saved[1].number == "12" and r.positions[1].action == nil, hub.files.CD_555.text)
+
+seed()
+local refusals = {
+  { "a device the hub doesn't have", { deviceId = "4242", command = "Input 2" }, "isn't on this hub" },
+  { "a command the device doesn't have", { deviceId = "777", command = "Launch" }, "no command named" },
+  { "an action that isn't an object", "Input 2", "must name a device" },
+  { "an action without a device", { command = "Input 2" }, "deviceId" },
+  { "an action with a device that isn't a number", { deviceId = "../7", command = "Input 2" }, "deviceId" },
+  { "an action without a command", { deviceId = "777" }, "command" },
+  { "an empty command", { deviceId = "777", command = "" }, "command" },
+  { "a command with a control character", { deviceId = "777", command = "Input\n2" }, "command" },
+  { "a command that is too long", { deviceId = "777", command = string.rep("x", 65) }, "command" },
+}
+for _, case in ipairs(refusals) do
+  r = call("CommitFavorites", { deviceId = "555", positions = { { number = "900", name = "Tile", action = case[2] } } })
+  check("tiles: refuses " .. case[1], r.ok == false and type(r.error) == "string" and
+    r.error:find(case[3], 1, true) ~= nil, encodeJson(r))
+end
+r = call("CommitFavorites", { deviceId = "555", positions = {
+  { number = "3", name = "News", station = "s2" },
+  { number = "3", name = "Tile", action = { deviceId = "777", command = "Input 2" } },
+} })
+check("tiles: refuses a tile that shares its number with another favorite", r.ok == false and
+  r.error:find("no other favorite uses", 1, true) ~= nil, encodeJson(r))
+check("tiles: a refusal writes and publishes nothing", hub.published == 0 and
+  #fileJson("CD_555").services["{svc}"].dialPositions == 3)
+r = call("CommitFavorites", { deviceId = "555", positions = {
+  { number = "3", name = "News", station = "s2" },
+  { number = "3", name = "News again" },
+} })
+check("tiles: two plain channels may still share a number, as before", r.ok == true, encodeJson(r))
+
+-- The hook on the engine's change-channel handler. The handler here is a
+-- fake that records what reaches it; stock-engine-favorite-action-test.lua
+-- runs the same hook on Logitech's own apihandler/activity.lua.
+local remoteImages = findUpvalue(processRequest, "remoteImages")
+local tiles = type(remoteImages) == "table" and remoteImages.favoriteActions or nil
+check("hook: the plugin has its action tile functions", type(tiles) == "table" and
+  type(tiles.install) == "function" and type(tiles.route) == "function")
+
+local tuned, pressed, holdAnswer, holdError = {}, {}, nil, nil
+local handler = {
+  processChangeChannel = function(cmd, verb, params)
+    tuned[#tuned + 1] = { cmd = cmd, verb = verb, channel = params and params.channel }
+    return "tuned"
+  end,
+  processHoldAction = function(cmd, verb, params)
+    if holdError then error(holdError) end
+    pressed[#pressed + 1] = { cmd = cmd, verb = verb, status = params.status, count = params.count,
+      clientId = params.clientId, action = decodeJson(params.action) }
+    if holdAnswer ~= nil then return holdAnswer end
+    return { data = { cmd = cmd, errorCode = "200", errorString = "OK" } }
+  end,
+}
+package.preload["tasks.connectserver.core.utils"] = nil
+package.preload["tasks.harmonyengine.apihandler.activity"] = function() return handler end
+local connectUtils = require("tasks.connectserver.core.utils")
+connectUtils.createResponse = function(cmd, code, text) return { data = { cmd = cmd, errorCode = code, errorString = text } } end
+local stockChange = handler.processChangeChannel
+check("hook: install wraps the engine's change-channel handler", tiles.install() == true and
+  handler.codexFavoriteActionHook == true and handler.processChangeChannel ~= stockChange)
+local wrapped = handler.processChangeChannel
+check("hook: a second install leaves the one wrapper in place", tiles.install() == false and
+  handler.processChangeChannel == wrapped)
+
+-- The engine's account, as the plugin holds it (set on every config load).
+local function setAccount(account)
+  local i = 1
+  while true do
+    local name = debug.getupvalue(tiles.tuner, i)
+    if name == nil then error("tuner has no engineAccount upvalue") end
+    if name == "engineAccount" then
+      debug.setupvalue(tiles.tuner, i, account)
+      return
+    end
+    i = i + 1
+  end
+end
+local function device(id, commands)
+  local byName = {}
+  for _, name in ipairs(commands) do byName[string.lower(name)] = { name = string.lower(name) } end
+  return { id = id, commands = byName }
+end
+local function watching(activity)
+  return {
+    currentActivityId = activity and "100" or "-1",
+    activities = { ["100"] = { roles = { ChannelChangingActivityRole = "555" } } },
+    devices = { ["555"] = device("555", { "1", "2" }), ["777"] = device("777", { "PowerOn", "Input 2" }) },
+  }
+end
+local function change(channel, extra)
+  tuned, pressed = {}, {}
+  local params = { channel = channel, clientId = "elite" }
+  for key, value in pairs(extra or {}) do params[key] = value end
+  return handler.processChangeChannel("harmony.engine?changeChannel", "changechannel", params)
+end
+local function seedTiles(extra)
+  local state = {
+    CD_555 = { id = "rec-555", services = { ["{svc}"] = { dialPositions = {
+      { number = "3", name = "News", station = "s2" },
+      { number = "900", name = "Garage", station = "a1", action = { deviceId = "777", command = "Input 2" } },
+      { number = 901, name = "Lamp", station = "a2", action = { deviceId = "777", command = "PowerOn" } },
+      { number = "902", name = "Broken", station = "a3", action = { deviceId = "777" } },
+    } } } },
+    CD_666 = { id = "rec-666", services = { ["{svc}"] = { dialPositions = {
+      { number = "3", name = "Tile on another box", station = "b1", action = { deviceId = "777", command = "PowerOn" } },
+      { number = "950", name = "Only here", station = "b2", action = { deviceId = "777", command = "Input 2" } },
+    } } } },
+  }
+  for name, value in pairs(extra or {}) do state[name] = value end
+  seed(state)
+end
+
+seedTiles()
+setAccount(watching(true))
+local answer = change("900")
+check("hook: a mapped favorite runs its command as one press and release",
+  #pressed == 1 and pressed[1].cmd == "harmony.engine?holdaction" and pressed[1].status == "pressrelease" and
+  pressed[1].count == 1 and pressed[1].action.type == "IRCommand" and pressed[1].action.deviceId == "777" and
+  pressed[1].action.command == "Input 2" and pressed[1].clientId == "elite", encodeJson(pressed))
+check("hook: and does not tune", #tuned == 0)
+check("hook: and answers 200 to the change-channel request", type(answer) == "table" and
+  answer.data.errorCode == "200" and answer.data.cmd == "harmony.engine?changeChannel", encodeJson(answer))
+answer = change(901)
+check("hook: a number sent or stored as a number is the same favorite", #pressed == 1 and
+  pressed[1].action.command == "PowerOn" and #tuned == 0, encodeJson(pressed))
+answer = change("3")
+check("hook: a plain channel is tuned, and nothing is pressed", answer == "tuned" and #tuned == 1 and
+  tuned[1].channel == "3" and tuned[1].verb == "changechannel" and #pressed == 0)
+check("hook: a tile with that number on another device's list doesn't count", #pressed == 0)
+answer = change("12")
+check("hook: a number that is no favorite is tuned", answer == "tuned" and #tuned == 1 and #pressed == 0)
+answer = change("902")
+check("hook: a favorite whose stored action is incomplete is tuned", answer == "tuned" and #pressed == 0)
+answer = change("950")
+check("hook: another device's tile is not this device's", answer == "tuned" and #pressed == 0)
+answer = change("950", { deviceId = 666 })
+check("hook: the device the request names is the one asked", #pressed == 1 and
+  pressed[1].action.command == "Input 2" and #tuned == 0, encodeJson(pressed))
+
+holdError = "engine exploded"
+answer = change("900")
+check("hook: an error while running the command falls back to tuning", answer == "tuned" and
+  #tuned == 1 and tuned[1].channel == "900")
+holdError = nil
+holdAnswer = { data = { errorCode = "504", errorString = "Insufficient Arguments" } }
+answer = change("900")
+check("hook: a refusal from the engine falls back to tuning", answer == "tuned" and #tuned == 1)
+holdAnswer = false
+answer = change("900")
+check("hook: no answer from the engine falls back to tuning", answer == "tuned" and #tuned == 1)
+holdAnswer = nil
+
+local account = watching(true)
+account.devices["777"] = nil
+setAccount(account)
+answer = change("900")
+check("hook: a tile whose device the engine no longer has is tuned", answer == "tuned" and #pressed == 0)
+account = watching(true)
+account.devices["777"] = device("777", { "PowerOn" })
+setAccount(account)
+answer = change("900")
+check("hook: a tile whose command the engine no longer has is tuned", answer == "tuned" and #pressed == 0)
+
+-- Before the engine's first config load the plugin has no account: a tile
+-- runs only when every list that has the number agrees on what it does.
+setAccount(nil)
+answer = change("950")
+check("hook: with no account, a number that is a tile on one list runs", #pressed == 1 and
+  pressed[1].action.command == "Input 2" and #tuned == 0, encodeJson(pressed))
+answer = change("3")
+check("hook: with no account, a number that is a plain channel somewhere is tuned", answer == "tuned" and #pressed == 0)
+seedTiles({ CD_666 = { id = "rec-666", services = { ["{svc}"] = { dialPositions = {
+  { number = "900", name = "Other", station = "b1", action = { deviceId = "777", command = "PowerOn" } },
+} } } } })
+answer = change("900")
+check("hook: with no account, two lists that disagree mean tuning", answer == "tuned" and #pressed == 0)
+
+setAccount(watching(false))
+seedTiles()
+answer = change("900")
+check("hook: with nothing running the tile still runs when only one list has it", #pressed == 1 and #tuned == 0)
+
+tuned, pressed = {}, {}
+answer = handler.processChangeChannel("harmony.engine?changeChannel", "changechannel", { group = "1" })
+check("hook: a request with no channel goes straight to the engine", answer == "tuned" and #pressed == 0)
+answer = handler.processChangeChannel("harmony.engine?changeChannel", "changechannel", nil)
+check("hook: a request with no parameters goes straight to the engine", answer == "tuned" and #pressed == 0)
 
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

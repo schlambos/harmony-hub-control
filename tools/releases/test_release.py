@@ -27,14 +27,14 @@ README = ("| Upstream source | `https://busybox.net/downloads/busybox-1.37.0.tar
           + hashlib.sha256(TARBALL).hexdigest() + "` (matches busybox.net's `.sha256`) |\n")
 
 
-def fake_apk(_path: Path) -> dict:
-    return {"package": "app.melodious", "versionCode": 42, "versionName": VERSION,
+def fake_apk(_path: Path, version: str = VERSION) -> dict:
+    return {"package": "app.melodious", "versionCode": 42, "versionName": version,
             "certs": [release.ANDROID_RELEASE_CERT]}
 
 
 def write_hub_zip(path: Path, extra: dict | None = None, bad_md5: bool = False, helpers: bool = True,
                   gpl_source: bool = True, gpl_source_omit: str = "", readme: str = README,
-                  patch_inputs: bool = True) -> None:
+                  patch_inputs: bool = True, version: str = VERSION) -> None:
     files = {rel: f"content of {rel}\n".encode() for rel in release.HUB_FILES}
     if patch_inputs:
         files.update({rel: b"{}" for rel in release.HUB_PATCH_INPUTS})
@@ -45,7 +45,7 @@ def write_hub_zip(path: Path, extra: dict | None = None, bad_md5: bool = False, 
         f"{hashlib.md5(data).hexdigest() if not bad_md5 else '0' * 32}  {rel.split('/')[-1]}\n"
         for rel, data in files.items() if rel.startswith("payload/bin/")
     )
-    top = f"melodious-hub-{VERSION}/"
+    top = f"melodious-hub-{version}/"
     with zipfile.ZipFile(path, "w") as z:
         z.comment = COMMIT.encode()
         z.writestr(top + "install_webui.py", "# installer\n")
@@ -70,18 +70,19 @@ class ReleaseToolTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def make_release(self, series="hub", tarball: bytes | None = TARBALL, **zip_args):
+    def make_release(self, series="hub", tarball: bytes | None = TARBALL, version=VERSION, **zip_args):
         if series == "hub" and tarball is not None:
             (self.dir / TARBALL_NAME).write_bytes(tarball)
-        for name in release.ordered_assets(series, VERSION):
+        for name in release.ordered_assets(series, version):
             if name.startswith("melodious-hub-"):
-                write_hub_zip(self.dir / name, **zip_args)
+                write_hub_zip(self.dir / name, version=version, **zip_args)
             else:
                 (self.dir / name).write_bytes(f"asset {name}".encode())
-        manifest = release.build_manifest(self.dir, series, VERSION, "1.2.0",
-                                          None if series == "hub" else COMMIT, apk_reader=fake_apk)
+        manifest = release.build_manifest(self.dir, series, version, "1.2.0",
+                                          None if series == "hub" else COMMIT,
+                                          apk_reader=lambda path: fake_apk(path, version))
         (self.dir / release.MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n")
-        release.write_sums(self.dir, release.release_assets(self.dir, series, VERSION) + [release.MANIFEST_NAME])
+        release.write_sums(self.dir, release.release_assets(self.dir, series, version) + [release.MANIFEST_NAME])
         return manifest
 
     def verify(self):
@@ -110,6 +111,14 @@ class ReleaseToolTest(unittest.TestCase):
         self.assertEqual(manifest["tag"], f"desktop-v{VERSION}")
         self.assertNotIn("hub", manifest)
         self.assertWindows(manifest)
+
+    def test_candidate_hub_release_round_trip(self):
+        version = "2.6.0-rc1"
+        manifest = self.make_release(version=version)
+        self.assertEqual(manifest["tag"], f"v{version}")
+        self.assertEqual(manifest["hub"]["asset"], f"melodious-hub-{version}.zip")
+        self.assertEqual(manifest["android"]["asset"], f"melodious-{version}.apk")
+        release.verify_release(self.dir, apk_reader=lambda path: fake_apk(path, version))
 
     def assertWindows(self, manifest):
         self.assertEqual(manifest["windows"], {

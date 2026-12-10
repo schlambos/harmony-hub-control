@@ -374,6 +374,20 @@ the evidence that would otherwise be lost with them. It is never written on an
 IR send or a state poll, so an idle hub writes nothing between boots. See
 [API.md](API.md#where-melodious-logs).
 
+### Saving says "cross-site request refused"
+
+Every save is refused with this (HTTP 403) only when the web app is reached
+through your own reverse proxy and the proxy rewrites the `Host` header:
+the hub compares the browser's `Origin` with the `Host` it receives, and
+the two no longer match. Make the proxy pass the original `Host` through
+unchanged — with nginx, `proxy_set_header Host $host;` (use `$http_host`
+when your proxy address carries a non-standard port). Opening the web app
+directly at the hub's own address (`http://<hub>:8080`) always works. The
+shipped Docker/Unraid container already passes `Host` through (older
+container builds rewrote it, so update the container if saves fail there).
+The [gateway README](../web-gateway/README.md) covers the same point for
+proxying to the hub.
+
 <table>
 <tr><td align="center"><img src="screenshots/web/remotes-pairing.png" alt="Remotes page with paired Smart Control and Touch, showing the pairing UI" width="200"><br><sub>Remotes</sub></td><td align="center"><img src="screenshots/web/onscreen-buttons.png" alt="The on-screen buttons editor for Touch" width="200"><br><sub>On-screen buttons</sub></td><td align="center"><img src="screenshots/web/hold-command-picker.png" alt="The hold-command picker with device chips and command search" width="200"><br><sub>Hold command</sub></td><td align="center"><img src="screenshots/web/two-screen-remotes.png" alt="A Harmony Touch and a Harmony 950 paired at the same time" width="200"><br><sub>Two remotes with screens</sub></td></tr>
 <tr><td align="center"><img src="screenshots/web/home-control-buttons.png" alt="A Harmony Elite or 950's dot buttons and + / − rocker" width="200"><br><sub>Home control buttons</sub></td><td align="center"><img src="screenshots/web/remote-background.png" alt="A screen remote's Background card" width="200"><br><sub>Background</sub></td><td align="center"><img src="screenshots/web/remotes-add-keys.png" alt="A remote with no keys for some activities, with Add its keys" width="200"><br><sub>Add its keys</sub></td><td align="center"><img src="screenshots/web/system-ntp.png" alt="The time zone and custom NTP server on the System page" width="200"><br><sub>Time zone and NTP</sub></td></tr>

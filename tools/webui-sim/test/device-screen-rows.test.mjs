@@ -116,7 +116,7 @@ describe("on-screen button icons", () => {
       assert.ok(icon.name.length > 0);
       assert.match(icon.mark, /^[\x20-\x7e]+$/);
     }
-    assert.deepEqual(screenIcon(195), { id: 195, name: "Home", mark: "HOME" });
+    assert.equal(screenIcon(195).mark, "HOME");
     assert.equal(screenIcon(238), null);
     assert.equal(screenIcon(999), null);
   });
@@ -127,13 +127,12 @@ describe("on-screen button icons", () => {
     assert.equal(searchScreenIcons("").length, 98);
   });
 
-  it("previews an icon with our own mark, and offers a picture to drop in", () => {
-    const tile = screenIconTile(195);
-    assert.match(tile, /class="screen-icon"/);
-    assert.match(tile, /src="icons\/screen\/195\.svg"/);
-    assert.match(tile, />HOME</);
-    // A FunctionId the remote draws nothing for has no picture to look for.
-    assert.doesNotMatch(screenIconTile(238), /<img/);
+  it("previews an icon in a tile, and a FunctionId without an icon as a dash", () => {
+    assert.match(screenIconTile(195), /class="screen-icon/);
+    assert.match(screenIconTile(238), /class="screen-icon"/);
+    assert.match(screenIconTile(238), />–</);
+    // Nothing is fetched picture by picture: the hub has no folder of loose files.
+    assert.doesNotMatch(screenIconGridMarkup({ current: 0 }), /<img/);
     assert.match(screenIconGridMarkup({ current: 195 }), /data-icon-pick="195" aria-pressed="true"/);
     assert.match(screenIconGridMarkup({ current: 0 }), /data-icon-pick="0" aria-pressed="true"/);
     assert.equal(cleanFunctionId("300"), 300);

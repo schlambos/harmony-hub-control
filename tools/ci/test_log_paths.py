@@ -46,6 +46,7 @@ SOURCES = (
     "payload/source/webui/routes_ir.c",
     "payload/source/webui/sysconfig.c",
     "payload/source/webui/sysconfig.h",
+    "payload/source/webui/sysread.c",
     "payload/source/webui/html_legacy.c",
     "install_webui.py",
     "install_webui.ps1",
@@ -150,13 +151,21 @@ class LogPathContract(unittest.TestCase):
             self.assertIn(f"SYSTEM_LOG_TAIL \" \" {macro}", sysconfig_h)
         self.assertIn("SYSTEM_BREADCRUMB_SECTION", sysconfig_h)
 
+        # The tails are direct reads now (sysread.c): the same RAM paths, the
+        # same newest-lines shape, no awk and no shell per poll.
+        sysread_c = read("payload/source/webui/sysread.c")
+        for macro in ("INIT_LOG", "RECOVERY_LOG", "BTHID_KEYBOARD_LOG", "IR_EVENT_LOG"):
+            self.assertIn(macro, sysread_c)
+        self.assertIn("BREADCRUMB_LOG", sysread_c)
+        self.assertIn("connect.statedigest?get", sysread_c)
+
         sysconfig_c = read("payload/source/webui/sysconfig.c")
-        self.assertIn("SYSTEM_RAM_LOG_SECTIONS", sysconfig_c)
-        self.assertIn("SYSTEM_BREADCRUMB_SECTION", sysconfig_c)
+        self.assertIn("sys_ram_log_sections", sysconfig_c)
+        self.assertIn("sys_breadcrumb_section", sysconfig_c)
         self.assertIn("lastBoot", sysconfig_c)
 
         legacy = read("payload/source/webui/html_legacy.c")
-        self.assertIn("SYSTEM_RAM_LOG_SECTIONS", legacy)
+        self.assertIn("sys_ram_log_sections", legacy)
         self.assertIn("Before the last reboot", legacy)
 
         checks = read("tools/hw-regression/hwreg/checks_core.py")
@@ -183,10 +192,14 @@ class LogPathContract(unittest.TestCase):
         for rel in ("payload/source/webui/sysconfig.c", "payload/source/webui/html_legacy.c"):
             text = read(rel)
             self.assertEqual(
-                text.count("SYSTEM_BREADCRUMB_SECTION"),
+                text.count("sys_breadcrumb_section"),
                 1,
                 f"{rel} reads the breadcrumb in exactly one place",
             )
+        # The one reader of the flash file reads it; nothing opens it to write.
+        sysread_c = read("payload/source/webui/sysread.c")
+        self.assertIn("BREADCRUMB_LOG", sysread_c)
+        self.assertNotIn("O_WRONLY", sysread_c.split("BREADCRUMB_LOG")[0][-200:])
 
 
 if __name__ == "__main__":

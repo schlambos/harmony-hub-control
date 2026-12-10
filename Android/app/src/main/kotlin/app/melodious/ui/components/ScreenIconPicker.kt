@@ -1,5 +1,8 @@
 package app.melodious.ui.components
 
+import android.content.res.AssetManager
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -33,6 +36,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -41,29 +48,67 @@ import androidx.compose.ui.unit.sp
 import app.melodious.protocol.model.ScreenIcon
 import app.melodious.protocol.model.ScreenIcons
 
+/** Where the icon pictures are in the app's assets: `<FunctionId>.png`, 96 by 96, white on clear. */
+const val SCREEN_ICON_ASSETS = "screen-icons"
+
 /**
- * Our own preview of the icon a remote with a screen draws for a FunctionId (#310): a small tile
- * with the icon's mark. The remote draws its own picture; this only hints at which icon it is.
+ * The pictures of the icons a remote with a screen draws (#310): @HGBaum's redrawn set (CC0),
+ * rendered from `tools/webui-sim/public/icons/screen/<FunctionId>.svg`. Each is decoded once.
  */
-@Composable
-fun ScreenIconTile(functionId: Int, modifier: Modifier = Modifier) {
-    val icon = ScreenIcons.byId(functionId)
-    Box(
-        modifier
-            .size(width = 44.dp, height = 32.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            icon?.mark ?: "–",
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = icon?.tint?.let(::tintColor) ?: MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-        )
+object ScreenIconArt {
+    private val cache = HashMap<Int, ImageBitmap?>()
+
+    /** The picture for a FunctionId, or null when the app carries none for it. */
+    fun load(assets: AssetManager, functionId: Int): ImageBitmap? = synchronized(cache) {
+        if (functionId in cache) return cache[functionId]
+        val picture = runCatching {
+            assets.open("$SCREEN_ICON_ASSETS/$functionId.png").use(BitmapFactory::decodeStream)?.asImageBitmap()
+        }.getOrNull()
+        cache[functionId] = picture
+        picture
     }
 }
+
+/**
+ * A preview of the icon a remote with a screen draws for a FunctionId (#310): its picture, or a
+ * small text mark where the app has no picture for it. The remote draws its own; this only shows
+ * which icon it is. [art] finds the picture (tests pass their own).
+ */
+@Composable
+fun ScreenIconTile(
+    functionId: Int,
+    modifier: Modifier = Modifier,
+    art: ((Int) -> ImageBitmap?)? = null,
+) {
+    val icon = ScreenIcons.byId(functionId)
+    val assets = LocalContext.current.assets
+    val picture = remember(functionId, art) {
+        if (icon == null) null else (art ?: { id -> ScreenIconArt.load(assets, id) })(functionId)
+    }
+    Box(
+        modifier
+            .size(width = 44.dp, height = if (picture != null) 40.dp else 32.dp)
+            .clip(RoundedCornerShape(8.dp))
+            // The pictures are white strokes, drawn for a dark tile.
+            .background(if (picture != null) ScreenIconTileDark else MaterialTheme.colorScheme.surfaceContainerHighest)
+            .testTag(if (picture != null) "screenIconPicture" else "screenIconMark"),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (picture != null) {
+            Image(bitmap = picture, contentDescription = null, modifier = Modifier.size(30.dp))
+        } else {
+            Text(
+                icon?.mark ?: "–",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = icon?.tint?.let(::tintColor) ?: MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+private val ScreenIconTileDark = Color(0xFF1C1F24)
 
 private fun tintColor(tint: String): Color = when (tint) {
     "red" -> Color(0xFFFF6B6B)

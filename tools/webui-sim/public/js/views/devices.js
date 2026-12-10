@@ -53,7 +53,7 @@ import {
 } from "./home-control-model.js";
 import { LIMITS, deviceScreenRowEdits, deviceScreenRowError, deviceScreenRows, deviceUsage, hasPairedScreenRemote, touchScreenKeyRows, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
 import { describeHaDeviceState, describeTheaterLink, deviceIconName, deviceKeys, isHaCommandRedundant, isHaDevice } from "./remote-model.js";
-import { openScreenIconPicker, screenIcon, screenIconTile, wireScreenIconTiles } from "./screen-icons.js";
+import { openScreenIconPicker, screenIcon, screenIconTile } from "./screen-icons.js";
 import {
   describe,
   flash,
@@ -1045,7 +1045,6 @@ export function createDevicesView(section) {
                   </span>
                 </div>`).join("")}</div>`
             : `<p class="list-note">This screen has no rows yet.</p>`;
-          wireScreenIconTiles(body);
         }
 
         function drawEdit(name) {
@@ -1073,7 +1072,6 @@ export function createDevicesView(section) {
             </div>`;
           const tile = body.querySelector("[data-row-icon-tile]");
           tile.innerHTML = screenIconTile(draft.functionId);
-          wireScreenIconTiles(tile);
           const chosen = screenIcon(draft.functionId);
           body.querySelector("[data-row-icon-name]").textContent = chosen ? `${chosen.name} (${chosen.id})` : "No icon";
           body.querySelector("#screenRowName").focus();

@@ -107,14 +107,7 @@ object TouchScreenGraph {
         // Sequences live per map, on any remote's map for this activity (#369):
         // read the screen map's first, then the hard-key remotes', so a hub
         // with no screen remote still offers its sequences here.
-        val seqMaps = listOf("16417", "16414", "16422", "16423").mapNotNull { prefix ->
-            maps(snapshot).firstOrNull { it.str("ButtonMapIdentifier") == "${prefix}Activity$activityId" }
-        }
-        val seenSeqIds = HashSet<Int>()
-        val sequences = seqMaps.flatMap { (it["Sequences"] as? JsonArray).orEmpty().toList() }.mapNotNull { el ->
-            val seq = el as? JsonObject ?: return@mapNotNull null
-            val id = (seq["SequenceId"] as? JsonPrimitive)?.intOrNull ?: return@mapNotNull null
-            if (!seenSeqIds.add(id)) return@mapNotNull null
+        val sequences = storedSequences(snapshot, activityId).map { (id, seq) ->
             SequenceDraft(
                 key = id.toString(),
                 name = seq.str("Name").orEmpty().ifBlank { "Sequence" },
@@ -216,7 +209,9 @@ object TouchScreenGraph {
                         put("DateModified", JsonPrimitive(nowSeq))
                     }
                 )
-                val mergedSeq = all.map { if (it === target) newTarget else it }
+                val mergedSeq = syncSequenceCopies(
+                    all.map { if (it === target) newTarget else it }, newTarget, snapshot, draft, sequencesJson, nowSeq,
+                )
                 val seqActivityName = (snapshot.activityList["Activities"] as? JsonArray).orEmpty()
                     .mapNotNull { it as? JsonObject }
                     .firstOrNull { it.str("Id-") == draft.activityId }?.str("Name").orEmpty()
@@ -292,7 +287,10 @@ object TouchScreenGraph {
                 put("DateModified", JsonPrimitive(now))
             }
         )
-        val merged = if (existing != null) all.map { if (it === existing) newMap else it } else all + newMap
+        val merged = syncSequenceCopies(
+            if (existing != null) all.map { if (it === existing) newMap else it } else all + newMap,
+            newMap, snapshot, draft, sequencesJson, now,
+        )
 
         val activityName = (snapshot.activityList["Activities"] as? JsonArray).orEmpty()
             .mapNotNull { it as? JsonObject }
@@ -304,6 +302,124 @@ object TouchScreenGraph {
             mapList = JsonObject(snapshot.mapList.toMutableMap().apply { put("ButtonMaps", JsonArray(merged)) }),
             functionList = snapshot.functionList,
         )
+    }
+
+    /** The maps an activity's sequences are read from, the screen remote's first. */
+    private val SEQUENCE_MAP_ORDER = listOf("16417", "16414", "16422", "16423")
+
+    /**
+     * The activity's sequences as the hub stores them, one per sequence: a copy in another
+     * remote's map (the same id, or the same content under another id) is the same sequence.
+     */
+    private fun storedSequences(snapshot: HubConfigSnapshot, activityId: String): LinkedHashMap<Int, JsonObject> {
+        val out = LinkedHashMap<Int, JsonObject>()
+        val seenContent = HashSet<String>()
+        for (prefix in SEQUENCE_MAP_ORDER) {
+            val map = maps(snapshot).firstOrNull { it.str("ButtonMapIdentifier") == "${prefix}Activity$activityId" } ?: continue
+            for (el in (map["Sequences"] as? JsonArray).orEmpty()) {
+                val seq = el as? JsonObject ?: continue
+                val id = (seq["SequenceId"] as? JsonPrimitive)?.intOrNull ?: continue
+                if (id in out || !seenContent.add(sequenceContent(seq))) continue
+                out[id] = seq
+            }
+        }
+        return out
+    }
+
+    private fun sequenceContent(sequence: JsonObject): String =
+        JsonObject(sequence.toMutableMap().apply { remove("SequenceId") }).toString()
+
+    private fun runsSequence(action: JsonElement?, ids: Set<Int>): Boolean {
+        val obj = action as? JsonObject ?: return false
+        return obj.str("__type")?.contains("ButtonSequenceAction") == true &&
+            (obj["SequenceId"] as? JsonPrimitive)?.intOrNull in ids
+    }
+
+    /**
+     * The engine looks a sequence up in the pressed button's own map only, so the activity's
+     * other maps (one per remote) hold their own copies, under the same id or, when the web
+     * editor made the copy, under another id with the same content. [written] already has the
+     * draft's sequences; this carries an edit to every other copy (each keeps its id), and
+     * removes a deleted sequence's copies along with the buttons that ran them. A sequence the
+     * draft didn't change leaves its copies exactly as they are.
+     */
+    private fun syncSequenceCopies(
+        maps: List<JsonObject>,
+        written: JsonObject,
+        snapshot: HubConfigSnapshot,
+        draft: TouchScreenDraft,
+        sequencesJson: JsonArray,
+        now: String,
+    ): List<JsonObject> {
+        val originals = storedSequences(snapshot, draft.activityId)
+        if (originals.isEmpty()) return maps
+        val saved = sequencesJson.mapNotNull { it as? JsonObject }
+            .associateBy { (it["SequenceId"] as? JsonPrimitive)?.intOrNull }
+        val edited = HashMap<Int, JsonObject>()
+        val removed = HashSet<Int>()
+        for ((id, original) in originals) {
+            val seq = draft.sequences.firstOrNull { it.sequenceId == id }
+            when {
+                seq == null -> removed += id
+                seq.name.trim().ifBlank { "Sequence" } != original.str("Name").orEmpty().ifBlank { "Sequence" } ||
+                    seq.steps != parseSteps(original["Actions"]) -> saved[id]?.let { edited[id] = it }
+            }
+        }
+        if (edited.isEmpty() && removed.isEmpty()) return maps
+        // A copy is the same sequence when it has the id, or the content, of one the editor read.
+        val idByContent = HashMap<String, Int>()
+        for (prefix in SEQUENCE_MAP_ORDER) {
+            val map = maps(snapshot).firstOrNull { it.str("ButtonMapIdentifier") == "${prefix}Activity${draft.activityId}" } ?: continue
+            for (el in (map["Sequences"] as? JsonArray).orEmpty()) {
+                val seq = el as? JsonObject ?: continue
+                val id = (seq["SequenceId"] as? JsonPrimitive)?.intOrNull ?: continue
+                val source = if (id in originals) id else originals.entries.firstOrNull { sequenceContent(it.value) == sequenceContent(seq) }?.key
+                if (source != null) idByContent.putIfAbsent(sequenceContent(seq), source)
+            }
+        }
+
+        return maps.map { map ->
+            if (map === written || map.str("ActivityId-") != draft.activityId) return@map map
+            val sequences = (map["Sequences"] as? JsonArray).orEmpty()
+            if (sequences.isEmpty()) return@map map
+            var changed = false
+            val gone = HashSet<Int>()
+            val kept = sequences.mapNotNull { el ->
+                val seq = el as? JsonObject ?: return@mapNotNull el
+                val own = (seq["SequenceId"] as? JsonPrimitive)?.intOrNull ?: return@mapNotNull el
+                val source = if (own in originals) own else idByContent[sequenceContent(seq)]
+                when {
+                    source == null -> el
+                    source in removed -> {
+                        gone += own
+                        changed = true
+                        null
+                    }
+                    source in edited -> {
+                        changed = true
+                        JsonObject(edited.getValue(source).toMutableMap().apply { put("SequenceId", JsonPrimitive(own)) })
+                    }
+                    else -> el
+                }
+            }
+            if (!changed) return@map map
+            // A button whose press ran a deleted sequence goes with it; a hold or double press is cleared.
+            val buttons = (map["Buttons"] as? JsonArray).orEmpty().mapNotNull { el ->
+                val button = el as? JsonObject ?: return@mapNotNull el
+                if (gone.isEmpty()) return@mapNotNull el
+                if (runsSequence(button["ButtonAction"], gone)) return@mapNotNull null
+                val clear = listOf("ButtonLongPressAction", "ButtonDoublePressAction").filter { runsSequence(button[it], gone) }
+                if (clear.isEmpty()) el
+                else JsonObject(button.toMutableMap().apply { clear.forEach { put(it, JsonNull) } })
+            }
+            JsonObject(
+                map.toMutableMap().apply {
+                    put("Sequences", JsonArray(kept))
+                    put("Buttons", JsonArray(buttons))
+                    put("DateModified", JsonPrimitive(now))
+                }
+            )
+        }
     }
 
     private fun slotOf(button: JsonObject?): Int? =

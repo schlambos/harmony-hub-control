@@ -106,6 +106,59 @@ describe("simulator favorites", () => {
     assert.deepEqual(images.map((i) => [i.name, i.stored, i.deviceId]), [[r.positions[0].logo, true, TV]]);
   });
 
+  it("saves an action tile with its action, keeps it when unsaid, and removes it on null (#310)", async () => {
+    const before = await list();
+    assert.equal(before.actionTiles, true, "the hub says it runs action tiles");
+    const [kids] = before.positions;
+    const config = await getJson("/api/activity-config");
+    const tv = config.deviceList.DevicesWithFeatures.find((e) => String(e.Device["Id-"]) === TV);
+    const command = (tv.Commands ?? tv.Device.Commands)[0].Name;
+    let res = await post("/api/favorites", { deviceId: TV, etag: before.etag, logos: [png(108, 108, 3)], positions: [
+      { number: kids.number, name: kids.name, station: kids.station, action: null },
+      { number: "900", name: "Garage", logo: 0, action: { deviceId: TV, command } },
+    ] });
+    assert.equal(res.status, 200);
+    let r = await res.json();
+    assert.deepEqual(r.positions[1].action, { deviceId: TV, command });
+    assert.equal(r.positions[1].stored, true, "a tile has a picture like any favorite");
+    assert.equal(r.positions[0].action, undefined);
+    const tile = r.positions[1];
+    // An app that says nothing about actions moves the tile: it keeps its action.
+    res = await post("/api/favorites", { deviceId: TV, etag: r.etag, positions: [
+      { number: "900", name: "Garage door", station: tile.station, image: tile.image },
+      { number: kids.number, name: kids.name, station: kids.station },
+    ] });
+    r = await res.json();
+    assert.deepEqual(r.positions[0].action, { deviceId: TV, command });
+    res = await post("/api/favorites", { deviceId: TV, etag: r.etag, positions: [
+      { number: "12", name: "Channel 12", station: tile.station, action: null },
+    ] });
+    r = await res.json();
+    assert.equal(r.positions[0].action, undefined, "null turns it back into a channel");
+  });
+
+  it("refuses a tile the hub couldn't run, or one that shares its number", async () => {
+    const before = await list();
+    const [kids] = before.positions;
+    const config = await getJson("/api/activity-config");
+    const tv = config.deviceList.DevicesWithFeatures.find((e) => String(e.Device["Id-"]) === TV);
+    const command = (tv.Commands ?? tv.Device.Commands)[0].Name;
+    const tryTile = async (action, number = "900") => {
+      const res = await post("/api/favorites", { deviceId: TV, etag: before.etag, positions: [
+        { number: kids.number, name: kids.name, station: kids.station },
+        { number, name: "Tile", action },
+      ] });
+      return [res.status, (await res.json()).error];
+    };
+    assert.deepEqual((await tryTile({ deviceId: "4242", command }))[0], 422);
+    assert.match((await tryTile({ deviceId: "4242", command }))[1], /isn't on this hub/);
+    assert.match((await tryTile({ deviceId: TV, command: "No such command" }))[1], /no command named/);
+    assert.match((await tryTile({ deviceId: TV }))[1], /command/);
+    assert.match((await tryTile("Input 2"))[1], /must name a device/);
+    assert.match((await tryTile({ deviceId: TV, command }, kids.number))[1], /no other favorite uses/);
+    assert.deepEqual(await list(), before, "nothing was saved");
+  });
+
   it("keeps a logo by naming its image, and deletes a stored one nobody uses", async () => {
     const before = await list();
     const [kids, news] = before.positions;

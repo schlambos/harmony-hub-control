@@ -3,6 +3,9 @@
  * compile payload/source/webui/SOURCES as separate translation units. */
 #include "../payload/source/webui/config_paths.h"
 #include "../payload/source/webui/assets.c"
+#include "../payload/source/webui/hub_ltcp.c"
+#include "../payload/source/webui/hub_hbus.c"
+#include "../payload/source/webui/sysread.c"
 #include "../payload/source/webui/io.c"
 #include "../payload/source/webui/proc.c"
 #include "../payload/source/webui/http.c"

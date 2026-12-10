@@ -78,6 +78,10 @@ class ReleaseUpdatesTest {
     @Test
     fun versionsCompareNumerically() {
         assertTrue(ReleaseVersion.parse("1.10.0")!! > ReleaseVersion.parse("1.9.9")!!)
+        assertTrue(ReleaseVersion.parse("2.6.0-rc1")!! > ReleaseVersion.parse("2.5.0")!!)
+        assertTrue(ReleaseVersion.parse("2.6.0-rc10")!! > ReleaseVersion.parse("2.6.0-rc2")!!)
+        assertTrue(ReleaseVersion.parse("2.6.0")!! > ReleaseVersion.parse("2.6.0-rc1")!!)
+        assertEquals("2.6.0-rc1", ReleaseVersion.parse("2.6.0-rc1").toString())
         assertNull(ReleaseVersion.parse("1.2"))
         assertNull(ReleaseVersion.parse("v1.2.0"))
     }
@@ -98,6 +102,7 @@ class ReleaseUpdatesTest {
         val list = releases(
             full("1.5.0", mapOf("draft" to true)),
             full("1.4.0", mapOf("prerelease" to true)),
+            full("2.6.0-rc1"),
             Triple("desktop-v1.3.5", listOf("Melodious-1.3.5-arm64.zip"), emptyMap()),
             full("1.3.0"),
             full("1.2.0"),
@@ -121,6 +126,7 @@ class ReleaseUpdatesTest {
         val latest = LatestRelease("1.3.0", "v1.3.0", "$REPO_URL/releases/tag/v1.3.0")
         assertTrue(GitHubReleases.hubNote(HubSoftware.Legacy, latest).contains("1.2 or older"))
         assertTrue(GitHubReleases.hubNote(HubSoftware.Known("1.2.5"), latest).contains("runs Melodious 1.2.5"))
+        assertTrue(GitHubReleases.hubNote(HubSoftware.Known("1.3.0-rc1"), latest).contains("runs Melodious 1.3.0-rc1"))
         assertEquals("", GitHubReleases.hubNote(HubSoftware.Known("1.3.0"), latest))
         assertEquals("", GitHubReleases.hubNote(null, latest))
     }

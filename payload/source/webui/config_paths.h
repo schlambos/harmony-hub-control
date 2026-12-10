@@ -133,18 +133,28 @@
  * flash costs mtd4 (every /cache write on 6.18) or mtd5, and an uncapped one
  * eventually fills the partition the hub boots from. The one file kept on
  * flash is BREADCRUMB_LOG, so the evidence of why a hub rebooted survives. */
+#ifndef INIT_LOG
 #define INIT_LOG "/var/volatile/codex-init.log"
+#endif
 #define INIT_LOG_MAX_BYTES 32768
+#ifndef RECOVERY_LOG
 #define RECOVERY_LOG "/var/volatile/codex-recovery.log"
+#endif
 #define RECOVERY_LOG_MAX_BYTES 32768
+#ifndef BTHID_KEYBOARD_LOG
 #define BTHID_KEYBOARD_LOG "/var/volatile/codex-bthid-keyboard.log"
+#endif
 #define BTHID_KEYBOARD_LOG_MAX_BYTES 32768
+#ifndef IR_EVENT_LOG
 #define IR_EVENT_LOG "/var/volatile/codex-ir-events.log"
+#endif
 #define IR_EVENT_MAX_BYTES 65536
 /* The flash breadcrumb: one line per boot plus every error-level Melodious
  * line, appended in batches by codex_breadcrumb.sh and trimmed to the newest
  * 32 KB. Never written per IR send or per poll. */
+#ifndef BREADCRUMB_LOG
 #define BREADCRUMB_LOG "/data/codex/last-boot.log"
+#endif
 #define BREADCRUMB_LOG_MAX_BYTES 32768
 /* codex_breadcrumb.sh's boot line needs the Melodious version, which is
  * compiled in here and readable nowhere else on the hub. RAM, so publishing it
@@ -200,6 +210,13 @@
 #define BT_ROUTE_LOG "/var/volatile/codex-bt-route.log"
 #endif
 #define BT_ROUTE_LOG_MAX_BYTES 32768
+/* When an in-process hal/engine call could not even be sent and the old helper
+   exec took over, the fallback is noted once a minute at most.  The stamp
+   lives in RAM: nothing about a hub call is ever written to flash. */
+#ifndef HUB_FALLBACK_STAMP
+#define HUB_FALLBACK_STAMP "/var/volatile/codex-hub-fallback.stamp"
+#endif
+#define HUB_FALLBACK_NOTICE_SECONDS 60
 #define CODEX_BIN_DIR "/data/codex/bin"
 #define BT_PAIR_AGENT_BIN CODEX_BIN_DIR "/codex_bt_pair_agent"
 #ifndef CODEX_HAL_LTCP_BIN
@@ -252,7 +269,7 @@
 
 /* The Melodious release this hub software belongs to. Bump it in the release
  * commit; GET /api/version reports it so the apps know which hub they talk to. */
-#define MELODIOUS_VERSION "2.5.0"
+#define MELODIOUS_VERSION "2.6.0-rc1"
 /* Version of this hub's HTTP API as the apps see it: 1 = /api/version exists.
  * Raise it when a route the apps rely on changes shape. */
 #define MELODIOUS_API_LEVEL 1
