@@ -75,6 +75,8 @@ ir-capture|sh tools/ir-capture-test/run.sh
 ir-edit|sh tools/ir-edit-test/run.sh
 pairing-status|sh tools/pairing-status-test/run.sh
 pimento-policy|cc -Wall -Wextra -Werror -I build/kernel6-sprint1/drivers -o $LOGS/pimento_policy_test build/kernel6-sprint1/tests/pimento_policy_test.c && $LOGS/pimento_policy_test
+mtdflash|cc -Wall -Wextra -Werror -o $LOGS/mtdflash_test build/kernel6-sprint1/tests/mtdflash_test.c && $LOGS/mtdflash_test
+k6-unlzma|cc -Wall -Wextra -Werror -I build/kernel6-sprint1/initramfs -o $LOGS/unlzma_test build/kernel6-sprint1/tests/unlzma_test.c && $LOGS/unlzma_test
 night-mode|sh tools/night-mode-test/run.sh
 pairing-engine|sh tools/pairing-engine-test/run.sh
 bt-pairing-record|sh tools/bt-pairing-record-test/run.sh

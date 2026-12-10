@@ -351,10 +351,19 @@ def main():
             check(9, 'verified on mtd5' in log and re.search(r'^RESULT cache_boot=OK$', log, re.M),
                   f'QEMU {mode}: booted from the matching set (modular cfg80211/mac80211); '
                   'no cache mount in stock userspace')
+        elif mode == 'missing':
+            embedded = re.search(r'embedded recovery: (\d+) of (\d+) modules loaded from /rescue', log)
+            check(9, 'refused module store' in log and 'verified on mtd5' not in log
+                  and 'handing over to stock' not in log and 'Kernel panic' not in log
+                  and 'recovery: no WPA2 supplicant available (mtd5 has no staged set)' in log
+                  and embedded and embedded[1] == embedded[2] and int(embedded[1]) >= 3
+                  and all(re.search(rf'^RESULT {name}=OK$', log, re.M)
+                          for name in ('no_data_layer', 'rescue_modules', 'recovery_serial_only')),
+                  f'QEMU {mode}: empty mtd5 refused; /rescue loaded; serial-only recovery without panic')
         else:
             embedded = re.search(r'embedded recovery: (\d+) of (\d+) modules loaded from /rescue', log)
             check(9, 'refused module store' in log and 'verified on mtd5' not in log
-                  and 'handing over to stock' not in log
+                  and 'handing over to stock' not in log and 'Kernel panic' not in log
                   and embedded and embedded[1] == embedded[2] and int(embedded[1]) >= 3
                   and all(re.search(rf'^RESULT {name}=OK$', log, re.M)
                           for name in ('rescue_modules', 'recovery_wifi', 'recovery_dhcp',
@@ -366,13 +375,44 @@ def main():
         for name in ('unchanged_modules_share_inodes', 'data_has_1536_KiB_free'):
             check(9, re.search(rf'^RESULT {name}=OK$', log, re.M), f'QEMU capacity: {name}')
     print('== One slot')
-    print(f"  {len(img)} bytes vs mtd1 alone {ONE_SLOT}: " +
+    print(f"  stage-2 ({TAG}): {len(img)} bytes vs mtd1 alone {ONE_SLOT}: " +
           ('FITS, mtd2 keeps the stock kernel' if len(img) <= ONE_SLOT else
-           f'{len(img) - ONE_SLOT} bytes over: two-slot image, NO stock fallback'))
+           f'{len(img) - ONE_SLOT} bytes over (loaded from mtd5 by the one-slot mtd1 trampoline)'))
+    loader_path = os.path.join(imgdir, 'harmony-hub-loader.uImage')
+    if os.path.exists(loader_path):
+        print('== 11. One-slot kexec trampoline (mtd1 <= 983,040 B; mtd2 keeps stock 2.6.31)')
+        limg = open(loader_path, 'rb').read()
+        lcand = parse_uimage(limg)
+        check(11, len(limg) <= ONE_SLOT and 64 + lcand['size'] == len(limg),
+              f"loader size {len(limg)} bytes <= {ONE_SLOT} (mtd1), {ONE_SLOT - len(limg)} free")
+        check(11, lcand['magic'] == UIMAGE_MAGIC and lcand['hcrc_ok'] and lcand['dcrc_ok'],
+              'loader uImage magic, header CRC and data CRC valid')
+        for f, want in (('arch', IH_ARCH_MIPS), ('os', IH_OS_LINUX), ('type', IH_TYPE_KERNEL), ('comp', IH_COMP_LZMA)):
+            check(11, lcand[f] == stock[f] == want, f"loader {f} {lcand[f]} == stock {stock[f]}")
+        lraw = lzma.decompress(lcand['payload'], format=lzma.FORMAT_ALONE)
+        lcfg = {}
+        lcfg_path = os.path.join(imgdir, 'harmony-hub-loader.config')
+        if os.path.exists(lcfg_path):
+            for line in open(lcfg_path):
+                m = re.match(r'^(CONFIG_\w+)=(.*)$', line)
+                if m:
+                    lcfg[m.group(1)] = m.group(2)
+        for opt in ('CONFIG_KEXEC', 'CONFIG_MTD_SPI_NOR', 'CONFIG_JFFS2_FS', 'CONFIG_MIPS_CMDLINE_DTB_EXTEND'):
+            check(11, lcfg.get(opt) == 'y', f"loader {opt}=y")
+        check(11, b'k6-loader: ' in lraw, 'loader initramfs embeds k6-loader /init')
+        os1_log = os.path.join(out, 'qemu', 'oneslot-boot2.log')
+        if os.path.exists(os1_log):
+            os1 = open(os1_log, errors='replace').read()
+            check(11, 'k6-loader: verified active stage-2' in os1
+                  and re.search(r'^RESULT oneslot_boot2_done=OK$', os1, re.M)
+                  and re.search(r'^RESULT oneslot_mtd2_stock_identical=OK$', os1, re.M),
+                  'QEMU oneslot: kexec trampoline boots stage-2 with rw + night mode and mtd2 stock identical')
 
     print('== Gate 2')
     names = {1: 'Image', 2: 'Partition map', 3: 'Root', 4: 'Data', 5: 'Boot path', 6: 'Console', 7: 'Config diff',
-             8: 'Wi-Fi', 9: 'Cache store'}
+             8: 'Wi-Fi', 9: 'Cache store', 10: 'Sprint 2'}
+    if 11 in results:
+        names[11] = 'One-slot loader'
     ok = True
     for i in sorted(names):
         r = all(results.get(i, [False]))

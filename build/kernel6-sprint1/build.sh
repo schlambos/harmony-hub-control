@@ -5,14 +5,16 @@
 # Linux host only: run it through
 # docker.sh (pinned Ubuntu 24.04 image, Dockerfile) or on an ubuntu-latest CI runner.
 #
-#   build.sh hub      harmony-hub-k6s1e.uImage (+ .config, System.map, DTB, config-diff.txt) and
-#                     k6s1e-modules.tar (modules + supplicant for mtd5), k6-stage
-#   build.sh malta    vmlinux-malta: QEMU malta big-endian kernel, same source/patches/fs options,
-#                     for the off-hub file system and boot-path tests (qemu/qemu_test.sh)
+#   build.sh hub      harmony-hub-k6s2.uImage (+ .config, System.map, DTB, config-diff.txt) and
+#                     k6s2-modules.tar (modules + supplicant for mtd5), k6s2-stage2.tar, k6-stage
+#   build.sh loader   one-slot mtd1 kexec trampoline (harmony-hub-loader.uImage, strict <= 983,040 B)
+#   build.sh malta    vmlinux-malta (+ vmlinux-malta.uImage, qemu-stage2.tar): QEMU malta BE kernel
+#   build.sh malta-loader  vmlinux-malta-loader: QEMU malta one-slot kexec trampoline test kernel
 #   build.sh busybox  static MIPS BusyBox for the QEMU test initramfs
+#   build.sh mtdflash static MIPS mtdflash binary (header-last mtd1/mtd2 writer)
 #   build.sh qemu-ap  standalone nl80211 AP fixture for QEMU
 #   build.sh malta-cut  QEMU-only migration binary that pauses after one move
-#   build.sh all      all three
+#   build.sh all      hub, loader, malta, malta-loader, busybox, mtdflash
 #
 # Pinned inputs (checked below): Linux 6.18.65 tarball, BusyBox 1.36.1 tarball, GCC 13.3.0
 # (mips-linux-gnu, Ubuntu 24.04 cross), wolfSSL 5.9.4 (mtd5 supplicant backend), and the
@@ -148,6 +150,10 @@ build_wolfssl() {  # $1 musl sysroot, $2 flags
     local sys="$1" flags="$2"
     local wolf="$WORK/wolfssl-$WOLFVER-stable" prefix="$WORK/wolfssl-install-$WOLFVER"
     local wolf_tar="$DL/wolfssl-$WOLFVER.tar.gz"
+    local stamp="$WOLFSHA256:$flags"
+    if [ -f "$prefix/lib/libwolfssl.a" ] && [ "$(cat "$prefix/.built-stamp" 2>/dev/null)" = "$stamp" ]; then
+        return 0
+    fi
     fetch "$WOLFURL" "$wolf_tar" "$WOLFSHA256"
     rm -rf "$wolf" "$prefix"
     tar -xzf "$wolf_tar" -C "$WORK"
@@ -163,36 +169,55 @@ build_wolfssl() {  # $1 musl sysroot, $2 flags
         && make -j"$JOBS" && make install
     ) > "$WORK/wolfssl-build.log" 2>&1 || { tail -n 40 "$WORK/wolfssl-build.log" >&2; return 1; }
     [ -f "$prefix/lib/libwolfssl.a" ] || { echo "Error: libwolfssl.a missing after build" >&2; return 1; }
+    echo "$stamp" > "$prefix/.built-stamp"
+}
+
+ensure_musl_sysroot() {
+    local m="$WORK/musl-$MUSLVER" sys="$WORK/musl-sysroot"
+    local flags="-Os -ffunction-sections -fdata-sections"
+    local m_tar="$DL/musl-$MUSLVER.tar.gz"
+    local stamp="$MUSLSHA256:$flags"
+    if [ -f "$sys/lib/libc.a" ] && [ "$(cat "$sys/.built-stamp" 2>/dev/null)" = "$stamp" ]; then
+        return 0
+    fi
+    fetch "https://musl.libc.org/releases/musl-$MUSLVER.tar.gz" "$m_tar" "$MUSLSHA256"
+    rm -rf "$m" "$sys"
+    tar -xzf "$m_tar" -C "$WORK"
+    (cd "$m" && CC="${CROSS}gcc" CFLAGS="$flags" ./configure --target=mips-linux-gnu \
+        --prefix="$sys" --disable-shared && make clean && make -j"$JOBS" && make install) \
+        > "$WORK/musl-build.log" 2>&1 || { tail -n 30 "$WORK/musl-build.log" >&2; return 1; }
+    echo "$stamp" > "$sys/.built-stamp"
 }
 
 build_supplicant() {
-    local m="$WORK/musl-$MUSLVER" w="$WORK/wpa_supplicant-$WPAVER"
+    local w="$WORK/wpa_supplicant-$WPAVER"
     local sys="$WORK/musl-sysroot" nl="$WORK/libnl-tiny-$NLCOMMIT"
     local cc="${CROSS}gcc" includes output="$WORK/sprint1c-wpa_supplicant"
     # Use the pinned compiler's O32 FP ABI for both libc and libgcc. The
     # Hub's 24Kc executes floating-point instructions through MIPS FP emulation.
     local flags="-Os -ffunction-sections -fdata-sections"
     local variant="${1:-normal}"
-    local m_tar="$DL/musl-$MUSLVER.tar.gz" w_tar="$DL/wpa_supplicant-$WPAVER.tar.gz"
+    local w_tar="$DL/wpa_supplicant-$WPAVER.tar.gz"
     local nl_tar="$DL/libnl-tiny-${NLCOMMIT:0:7}.tar.gz"
 
-    fetch "https://musl.libc.org/releases/musl-$MUSLVER.tar.gz" "$m_tar" "$MUSLSHA256"
+    ensure_musl_sysroot || return 1
     fetch "https://w1.fi/releases/wpa_supplicant-$WPAVER.tar.gz" "$w_tar" "$WPASHA256"
     fetch "https://codeload.github.com/openwrt/libnl-tiny/tar.gz/$NLCOMMIT" "$nl_tar" "$NLSHA256"
-    tar -xzf "$m_tar" -C "$WORK"
-    (cd "$m" && CC="${CROSS}gcc" CFLAGS="$flags" ./configure --target=mips-linux-gnu \
-        --prefix="$sys" --disable-shared && make clean && make -j"$JOBS" && make install) \
-        > "$WORK/musl-build.log" 2>&1 || { tail -n 30 "$WORK/musl-build.log" >&2; return 1; }
     includes="-nostdinc -isystem $sys/include -isystem $("$cc" -print-file-name=include) -idirafter /usr/mips-linux-gnu/include"
 
-    tar -xzf "$nl_tar" -C "$WORK"
-    (
-        cd "$nl"
-        for source in *.c; do
-            "$cc" $flags $includes -D_GNU_SOURCE -Iinclude -c "$source" -o "${source%.c}.o"
-        done
-        "${CROSS}ar" rcs libnl-tiny.a ./*.o
-    )
+    if [ ! -f "$nl/libnl-tiny.a" ]; then
+        tar -xzf "$nl_tar" -C "$WORK"
+        (
+            cd "$nl"
+            for source in *.c; do
+                "$cc" $flags $includes -D_GNU_SOURCE -Iinclude -c "$source" -o "${source%.c}.o"
+            done
+            "${CROSS}ar" rcs libnl-tiny.a ./*.o
+        )
+    fi
+    if [ "$variant" = normal ] && [ -x "$output" ] && [ -d "$w/src" ]; then
+        return 0
+    fi
     tar -xzf "$w_tar" -C "$WORK"
     cp "$HERE/initramfs/wpa.config" "$w/wpa_supplicant/.config"
     local wolf_cflags="" wolf_ldflags="" exlibs="-lc -lgcc"
@@ -330,6 +355,89 @@ package_dongle() {  # $1 dongle set dir: SHA256SUMS over every file, tar named b
     echo "$TAG-dongle-modules.tar: $id"
 }
 
+package_stage2() {  # $1 uImage path, $2 bundle prefix (e.g. k6s2 or qemu)
+    local uimg="$1" name="$2" st="$WORK/stage2-pkg-$2" id
+    rm -rf "$st" && mkdir -p "$st"
+    cp "$uimg" "$st/kernel.uImage"
+    (cd "$st" && sha256sum kernel.uImage > SHA256SUMS)
+    id="$(sha256sum "$st/SHA256SUMS" | cut -d ' ' -f1)"
+    tar -C "$st" --format=ustar --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --sort=name \
+        --transform "s/^\./$id/" -cf "$OUT_DIR/$name-stage2.tar" .
+    echo "$id" > "$OUT_DIR/$name-stage2-id"
+    echo "$name-stage2.tar: $id ($(stat -c %s "$uimg") bytes)"
+}
+
+build_loader_init() {
+    local b="$1" wpa_src="$WORK/wpa_supplicant-$WPAVER/src"
+    if [ ! -d "$wpa_src" ]; then
+        local w_tar="$DL/wpa_supplicant-$WPAVER.tar.gz"
+        fetch "https://w1.fi/releases/wpa_supplicant-$WPAVER.tar.gz" "$w_tar" "$WPASHA256"
+        tar -xzf "$w_tar" -C "$WORK"
+    fi
+    cp "$HERE/initramfs/loader.list" "$b/loader-initramfs.list"
+    "${CROSS}gcc" "${init_flags[@]}" -ffunction-sections -I "$wpa_src/utils" \
+        -c "$wpa_src/crypto/sha256-internal.c" -o "$b/loader-sha256.o"
+    "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
+        -Wl,--build-id=none,--gc-sections -I "$SRC/tools/include/nolibc" -I "$wpa_src/crypto" \
+        -I "$HERE/initramfs" "$HERE/initramfs/loader-init.c" "$b/loader-sha256.o" -o "$b/loader-init"
+}
+
+build_loader() {
+    prepare_source
+    local b="$WORK/build-loader"
+    local mk=(make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS")
+    configure "$b" ath79_defconfig -- "$HERE/loader.config"
+    build_loader_init "$b"
+    "${mk[@]}" vmlinux.bin dtbs > "$b/build.log" 2>&1 ||
+        { grep -n -m 30 -i "error" "$b/build.log" >&2; exit 1; }
+    cat "$b/arch/mips/boot/vmlinux.bin" "$b/arch/mips/boot/dts/qca/$DTS.dtb" > "$b/kernel-dtb.bin"
+    xz --format=lzma --lzma1=preset=9e,dict=8MiB${LZMA_EXTRA:-} -c "$b/kernel-dtb.bin" > "$b/kernel-dtb.lzma"
+    python3 - "$b/kernel-dtb.bin" "$b/kernel-dtb.lzma" <<'EOF'
+import os, struct, sys
+with open(sys.argv[2], 'r+b') as f:
+    f.seek(5)
+    f.write(struct.pack('<Q', os.path.getsize(sys.argv[1])))
+EOF
+    local entry size vm
+    entry="0x$(awk '$3 == "kernel_entry" { print $1 }' "$b/System.map")"
+    mkimage -A mips -O linux -T kernel -C lzma -a "$LOADADDR" -e "$entry" -n "Linux-$KVER-loader" \
+        -d "$b/kernel-dtb.lzma" "$OUT_DIR/harmony-hub-loader.uImage" > /dev/null
+    cp "$b/.config" "$OUT_DIR/harmony-hub-loader.config"
+    cp "$b/System.map" "$OUT_DIR/harmony-hub-loader.System.map"
+    cp "$b/arch/mips/boot/dts/qca/$DTS.dtb" "$OUT_DIR/$DTS.loader.dtb"
+    size=$(stat -c %s "$OUT_DIR/harmony-hub-loader.uImage")
+    vm=$(stat -c %s "$b/kernel-dtb.bin")
+    echo "harmony-hub-loader.uImage: $size bytes; mtd1 holds $ONE_SLOT ($((ONE_SLOT - size)) free); vmlinux+dtb $vm bytes, entry $entry"
+    if [ "$size" -gt "$ONE_SLOT" ]; then
+        echo "Error: one-slot loader exceeds mtd1 ($size > $ONE_SLOT)" >&2
+        exit 2
+    fi
+    echo "FITS ONE SLOT (mtd1); mtd2 keeps stock 2.6.31 fallback untouched"
+}
+
+build_malta_loader() {
+    prepare_source
+    local b="$WORK/build-malta-loader"
+    local mk=(make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS")
+    configure "$b" malta_defconfig -- "$HERE/qemu/malta-loader.config"
+    build_loader_init "$b"
+    "${mk[@]}" vmlinux > "$b/build.log" 2>&1 ||
+        { grep -n -m 30 -i "error" "$b/build.log" >&2; exit 1; }
+    cp "$b/vmlinux" "$OUT_DIR/vmlinux-malta-loader"
+    echo "vmlinux-malta-loader: $(stat -c %s "$OUT_DIR/vmlinux-malta-loader") bytes"
+}
+
+build_mtdflash() {
+    ensure_musl_sysroot
+    local sys="$WORK/musl-sysroot" cc="${CROSS}gcc"
+    local includes="-nostdinc -isystem $sys/include -isystem $("$cc" -print-file-name=include) -idirafter /usr/mips-linux-gnu/include"
+    "$cc" -Os -Wall -Wextra -Werror $includes -static -no-pie -nostdlib \
+        -Wl,--gc-sections -L"$sys/lib" "$sys/lib/crt1.o" \
+        "$HERE/tools/mtdflash.c" -lc -lgcc -o "$OUT_DIR/mtdflash"
+    "${CROSS}strip" "$OUT_DIR/mtdflash"
+    echo "mtdflash: $(stat -c %s "$OUT_DIR/mtdflash") bytes"
+}
+
 build_hub() {
     prepare_source
     local b="$WORK/build-hub" ref="$WORK/build-hub-ngref"
@@ -406,6 +514,7 @@ EOF
         echo "Error: the image does not fit mtd1+mtd2 ($size > $SLOT_SIZE)" >&2
         exit 2
     fi
+    package_stage2 "$OUT_DIR/harmony-hub-$TAG.uImage" "$TAG"
 }
 
 # Collect stripped modules and the normal supplicant, and identify the
@@ -587,6 +696,26 @@ EOF
         > "$b/build.log" 2>&1 || { grep -n -m 30 -i "error" "$b/build.log" >&2; exit 1; }
     cp "$b/vmlinux" "$output"
     echo "${output##*/}: $(stat -c %s "$output") bytes"
+    if [ -z "$variant" ]; then
+        "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
+            -Wl,--build-id=none -I "$SRC/tools/include/nolibc" "$HERE/qemu/k6-xattr-check.c" \
+            -o "$OUT_DIR/qemu-xattr-check"
+        local mload mentry
+        "${CROSS}objcopy" -O binary -R .reginfo -R .notes -R .note -R .comment -R .mdebug \
+            -R .note.gnu.build-id -S "$b/vmlinux" "$b/vmlinux.bin"
+        xz --format=lzma --lzma1=preset=6,dict=8MiB -c "$b/vmlinux.bin" > "$b/vmlinux.lzma"
+        python3 - "$b/vmlinux.bin" "$b/vmlinux.lzma" <<'EOF'
+import os, struct, sys
+with open(sys.argv[2], 'r+b') as f:
+    f.seek(5)
+    f.write(struct.pack('<Q', os.path.getsize(sys.argv[1])))
+EOF
+        mload="0x$(awk '$3 == "_text" { print $1 }' "$b/System.map")"
+        mentry="0x$(awk '$3 == "kernel_entry" { print $1 }' "$b/System.map")"
+        mkimage -A mips -O linux -T kernel -C lzma -a "$mload" -e "$mentry" -n "Linux-$KVER-malta" \
+            -d "$b/vmlinux.lzma" "$OUT_DIR/vmlinux-malta.uImage" > /dev/null
+        package_stage2 "$OUT_DIR/vmlinux-malta.uImage" qemu
+    fi
 }
 
 build_busybox() {
@@ -605,12 +734,15 @@ build_busybox() {
 }
 
 case "${1:-all}" in
-    hub) build_supplicant; build_supplicant recovery; build_hub ;;
-    malta) build_supplicant; build_supplicant recovery; build_malta ;;
-    malta-cut) build_supplicant; build_supplicant recovery; build_malta cut ;;
+    hub) build_supplicant; build_hub; build_mtdflash ;;
+    loader|trampoline) build_loader ;;
+    malta) build_supplicant; build_malta ;;
+    malta-loader) build_malta_loader ;;
+    malta-cut) build_supplicant; build_malta cut ;;
     busybox) build_busybox ;;
+    mtdflash) build_mtdflash ;;
     supplicant) build_supplicant ;;
     qemu-ap) build_supplicant ap ;;
-    all) build_supplicant; build_supplicant recovery; build_hub; build_malta; build_busybox ;;
-    *) echo "usage: $0 hub|malta|busybox|supplicant|qemu-ap|all" >&2; exit 1 ;;
+    all) build_supplicant; build_hub; build_loader; build_malta; build_malta_loader; build_busybox; build_mtdflash ;;
+    *) echo "usage: $0 hub|loader|trampoline|malta|malta-loader|malta-cut|busybox|mtdflash|supplicant|qemu-ap|all" >&2; exit 1 ;;
 esac

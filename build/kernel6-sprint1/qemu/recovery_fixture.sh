@@ -1,5 +1,6 @@
 #!/bin/sh
-# Prepare a private mtd4 copy with the recovery services' real inputs and test-only keys.
+# Prepare a private mtd4 copy with the recovery services' real inputs and test-only keys,
+# plus recursive directory merge, overlayfs 0:0 whiteout, and trusted.overlay.* xattr fixtures.
 set -eu
 export PATH=/bin
 if [ "${1:-restore}" != network-only ]; then
@@ -49,6 +50,20 @@ ln upper/.qemu-resume .qemu-resume
 ln -s /nonexistent upper/.qemu-dangling
 echo upper > upper/.qemu-collision
 echo top > .qemu-collision
+
+# Recursive directory merge + nested collision + overlayfs 0:0 whiteout + trusted.overlay.* xattrs.
+mkdir -p etc upper/etc/nested upper/etc/.qemu-opaque-dir
+echo from-top > etc/.qemu-top-file
+echo from-upper > upper/etc/.qemu-upper-file
+echo deep > upper/etc/nested/deep.txt
+echo nested-top > etc/.qemu-nested-collision
+echo nested-upper > upper/etc/.qemu-nested-collision
+mknod upper/etc/.qemu-wh-target c 0 0
+echo inside-opaque > upper/etc/.qemu-opaque-dir/inside.txt
+/fixture/xattr-check set upper/etc/.qemu-opaque-dir trusted.overlay.opaque y
+/fixture/xattr-check set upper/etc trusted.overlay.impure y
+/fixture/xattr-check set upper/etc/.qemu-upper-file trusted.overlay.origin test
+
 : > .restore-stock-data
 sync
 cd /

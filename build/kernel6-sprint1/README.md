@@ -1,5 +1,87 @@
 # Linux 6.18 for Hub 2 with stock userland
 
+## One-slot 6.18 `kexec` loader (`mtd1`) and 3.0 recovery hardening
+
+Instead of flashing a ~1.80 MB two-slot image across `mtd1` + `mtd2` (which
+destroys Logitech's stock 2.6.31 fallback in `mtd2`), `build.sh loader` builds
+a minimal one-slot 6.18 `kexec` trampoline (`out/harmony-hub-loader.uImage`,
+strictly enforced `<= 983,040` B; measured `670,984` B with `312,056` B spare)
+that flashes into **`mtd1` alone**, leaving **`mtd2` completely untouched** so
+U-Boot's `bootm 0x9f010000 ; bootm 0x9f100000` automatic fallback to stock
+2.6.31 remains intact.
+
+- **Trampoline boot path (`initramfs/loader-init.c`, `loader.config`,
+  `patches/0009-mips-kexec-synci-cache-flush.patch`):** mounts `mtd5` read-only
+  directly (no `CONFIG_BLOCK`), reads `/kernel6/boot/active` (with automatic
+  fallback to `/kernel6/boot/previous` when present and valid), authenticates
+  `SHA256SUMS` against its directory ID and `kernel.uImage` by SHA-256, checks
+  U-Boot header/data CRCs, decompresses the LZMA payload with a bounded decoder
+  (`initramfs/unlzma.h`), passes U-Boot's original command line (`mem=`,
+  `factoryreset`, etc.) through a 4 KiB MIPS32r2 purgatory, flushes D/I-caches
+  with `synci` + `jr.hb` for AR9330 24Kc coherency, and calls `kexec_load` +
+  `reboot(LINUX_REBOOT_CMD_KEXEC)` into the full stage-2 6.18 kernel. If `mtd5`
+  has no valid stage-2 kernel, PID 1 never panics: it logs the error, lights
+  the solid red front LED via `/dev/gpiochip0` (GPIO 1 active-low), and halts
+  cleanly.
+- **Stage-2 & `mtd5` (`5 MiB` JFFS2) space policy (measured in QEMU):**
+  - Clean `mtd5` provides `4,816 KiB` usable JFFS2 space (`4,804 KiB` on Hub 2's
+    stock `mtd5.bin`).
+  - Core module set (`k6s2-modules.tar`, 69 modules + wolfSSL `wpa_supplicant`):
+    `2,616 KiB` JFFS2 (`2,920 KiB` used, `2,200 KiB` avail).
+  - Core set + full stage-2 (`harmony-hub-k6s2.uImage`, `1,804 KB`, with
+    embedded `/rescue` Wi-Fi modules): `4,732 KiB` used, **`388 KiB` avail**
+    (fits cleanly; stage via `tools/stage-stage2.sh` under `k6-stage`). A
+    no-`/rescue` stage-2 (`1,261 KB`) leaves `940 KiB` avail.
+  - Only **one** Hub stage-2 kernel fits on `mtd5` alongside the core module
+    set (two copies hit `ENOSPC`); `mtd2` keeps the golden stock 2.6.31
+    hardware fallback, while `/kernel6/boot/previous` is supported whenever two
+    stage-2 bundles fit.
+  - The optional dongle set (`k6s2-dongle-modules.tar`, `1,528 KiB` JFFS2) does
+    not fit simultaneously on `mtd5` alongside stage-2 + core set (shortfall
+    `~588 KiB` even without `/rescue`, `~1,140 KiB` with full stage-2). When
+    using the one-slot loader, stage optional dongles on USB storage or `mtd4`
+    (or prune stage-2 / compress sets in a future sprint).
+- **`mtdflash.c` header-last write (`build.sh mtdflash`):** erases block
+  `0x00000` first (invalidating any prior U-Boot magic to `0xFFFFFFFF`), erases,
+  writes, and verifies blocks `0x10000..0xe0000`, re-verifies all tail blocks,
+  and writes + verifies block `0x00000` (U-Boot magic/CRC header) **last**. A
+  power cut anywhere before the final block leaves `mtd1` with invalid magic so
+  U-Boot falls straight through to stock `mtd2`.
+- **PID 1 no-panic `recovery_root()` (`initramfs/init.c`):** fatal `require()` /
+  `exit(1)` calls inside `recovery_root()` are replaced with soft error logging
+  and graceful degradation (keeping serial console and red LED fault indication
+  alive instead of looping in a 5 s kernel panic), and `require()` itself halts
+  safely when called as PID 1.
+- **Symmetric return-to-stock & Unionfs whiteouts (`initramfs/restore-stock-data.h`,
+  `initramfs/data-migration.h`):**
+  - `migrate_data()` translates stock 2.6.31 Unionfs `.wh.<name>` files to
+    overlayfs `0:0` char whiteouts and `.wh.__dir_opaque` files to
+    `trusted.overlay.opaque="y"` (power-cut idempotent), so deleted stock files
+    stay hidden under 6.18.
+  - `restore-stock-data` recursively merges `upper/` back into flat `mtd4`
+    (checking top-level and nested collisions before mutating anything),
+    translates overlayfs `0:0` char whiteouts back to `.wh.<name>` and
+    `trusted.overlay.opaque="y"` back to `.wh.__dir_opaque`, and strips all
+    `trusted.overlay.*` xattrs so stock 2.6.31 sees a clean Unionfs `mtd4`.
+- **Empty-cache recovery contract (`qemu_test.sh store`, `recovery`):**
+  Sprint 2 removed the ~531 KB embedded rescue `wpa_supplicant` from the kernel
+  image (re-embedding it pushes `harmony-hub-k6s2.uImage` to `1,998,468` B, over
+  the `1,966,080` B two-slot limit, and leaves only `192 KiB` free on `mtd5`).
+  - When at least one staged set exists on `mtd5` (`recovery`, `store damage`,
+    `store mismatch`), `/init` loads `/rescue/*.ko`, borrows `wpa_supplicant`
+    from `mtd5`, and brings up recovery Wi-Fi + DHCP + key-only Dropbear SSH.
+  - When `mtd5` has **no staged set at all** (`store missing`, e.g. right after
+    `factoryreset` or an erased `mtd5`), `/init` loads `/rescue/*.ko`, logs
+    `recovery: no WPA2 supplicant available (mtd5 has no staged set)`, and enters
+    an explicitly **serial-only** recovery root (`ttyGS0` login on Hub, `ttyS1`
+    on Malta) with zero PID 1 panic.
+- **QEMU & host proofs:** `./docker.sh qemu/qemu_test.sh oneslot` proves
+  `mtdflash` header-last ordering, Malta trampoline -> SHA-256 -> `kexec` ->
+  stage-2 (`rw` + night mode across reboot with `mtd2` byte-identical to stock),
+  missing/corrupt stage-2 safe fault halt without PID 1 panic, and `active` ->
+  `previous` fallback. Host unit suites `mtdflash` and `k6-unlzma` run in
+  `tools/ci/run_suites.sh`.
+
 ## Sprint 2: review fixes, USB host/Ethernet/storage, 5 GHz and BLE dongles (k6s2)
 
 One image (`harmony-hub-k6s2.uImage`, TAG `k6s2`) with:
@@ -62,11 +144,12 @@ partition at `/mnt/usb-storage` (`noexec,nosuid,nodev`, never auto-executed).
 untouched. The NimBLE `codex_ble` daemon is a later sprint.
 
 **GPL (H).** A release carrying this image must ship, for the exact build:
-the Linux 6.18.65 tarball and notices, patches 0001-0008, `drivers/`
+the Linux 6.18.65 tarball and notices, patches 0001-0009, `drivers/`
 sources, the DTS, `initramfs/` sources, the final `.config` plus
-`sprint1b/sprint1b-size/sprint1c/sprint1e/sprint2` fragments,
+`sprint1b/sprint1b-size/sprint1c/sprint1e/sprint2/loader` fragments,
 `ksyms-extmod.txt`, `build.sh`/`docker.sh`/`Dockerfile`, `validate.py`,
-the staging tools and this README; the pinned wpa_supplicant/musl/libnl-tiny
+the staging tools (`stage-module-set.sh`, `stage-dongle-set.sh`,
+`stage-stage2.sh`, `mtdflash.c`) and this README; the pinned wpa_supplicant/musl/libnl-tiny
 sources for the supplicant; and the firmware licences
 (`LICENSES/LICENCE.mediatek`, `LICENSES/LICENCE.rtlwifi_firmware.txt` from
 linux-firmware at the pinned commit, ISC for wireless-regdb) next to the
