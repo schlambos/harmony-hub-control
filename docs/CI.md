@@ -1,8 +1,30 @@
 # Continuous integration
 
-Every pull request and every push to `main` runs `.github/workflows/ci.yml`.
-It has four jobs. None touches a hub or uses a secret, so pull requests
-from forks run it too.
+## Branches and triggers
+
+- `main` is Melodious 2.x. Target it for bug fixes, features, and framework
+  improvements in 2.x.
+- `next` is the long-lived 3.0-rc1 branch for Linux 6.18 and the larger
+  architecture changes. Target `next` for 3.0 pull requests, merge `main`
+  into `next` regularly, and merge `next` back only when 3.0 ships.
+
+CI and Real MIPS backend run on pull requests into either branch and on
+pushes to both. Android JVM runs on both branches' pushes and on PRs that
+touch Android paths. Desktop (Windows) runs when its path filters match,
+on PRs into either branch or on pushes to either branch. All four workflows
+can also be started manually in Actions. Each workflow groups runs by PR
+number or branch ref; newer PR runs cancel older ones for the same PR.
+
+Workflow artifacts are kept for 3 days on PRs and 14 days on pushes to
+`main` or `next` and on manual runs. The Windows workflow tests the built
+app on PRs and uploads its installer, ZIP, and checksums only on pushes to
+`main` or `next` and on manual runs. These are workflow artifacts; nothing
+is signed or published.
+
+## CI workflow
+
+`.github/workflows/ci.yml` has four jobs. None touches a hub or uses a secret,
+so pull requests from forks run it too.
 
 | Job | What it proves | Runs |
 | --- | --- | --- |
@@ -10,6 +32,14 @@ from forks run it too.
 | Pins and reproducible builds | every pin matches its committed file, and every committed binary is what its source builds | `python3 tools/ci/verify_pins.py`, then `sh tools/ci/rebuild_check.sh`, in a Debian container |
 | Python 3.10 floor | the Python a user runs (installer, hub-root, catalog, Docker manager, hardware regression) compiles on the documented minimum, Python 3.10 | `python3 tools/ci/check_python_floor.py` under a real Python 3.10 |
 | Web gateway (Python 3.15) | the optional web gateway's tests pass against a local fake hub | `python -m pytest` in `web-gateway/` under Python 3.15, with the pinned `requirements-test.txt` |
+| Fuzz smoke | the six webui parser fuzz targets survive a short libFuzzer run | `sh tools/fuzz/run_fuzz.sh --time 25` on PRs touching `payload/source/webui/` or `tools/fuzz/` (skipped otherwise) |
+
+`.github/workflows/fuzz-nightly.yml` deep-fuzzes the same targets nightly
+(600s each, 60 minutes total) with the evolved corpus cached and crash
+files uploaded. Locally, `sh tools/fuzz/run_fuzz.sh --corpus-only` replays
+the committed seed corpora under ASan+UBSan with any host compiler — that
+also runs on every suites run as the `fuzz-corpus` suite. See
+`tools/fuzz/README.md`.
 
 The optional web gateway (`web-gateway/`) is the one part that needs
 Python 3.15; it is deliberately not in the 3.10 floor check, and nothing
@@ -19,19 +49,17 @@ else in the repository moves to 3.15. Run its tests locally with
 The design behind it, and what comes next, is in
 [CI_BUILD_RELEASE_DESIGN.md](CI_BUILD_RELEASE_DESIGN.md).
 
-A second workflow, `.github/workflows/desktop-windows.yml`, runs only when
-the desktop app or the web UI changes. On `windows-latest` it runs the
-desktop unit tests and the end-to-end tests, builds the Windows installer and
-zip, launches the built app against the simulator, and keeps both files as
-the `melodious-windows-x64` artifact. Nothing is signed or published.
+On `windows-latest`, `.github/workflows/desktop-windows.yml` runs the
+desktop unit and end-to-end tests, builds the Windows installer and ZIP,
+and launches the built app against the simulator.
 
 ## Test suites
 
-`tools/ci/run_suites.sh` holds the 62 suites: the simulator and desktop tests,
+`tools/ci/run_suites.sh` runs the simulator and desktop tests,
 the hygiene and shell checks, the installer contract, the BusyBox links, the
 release tools, the Docker manager, `hub-root` and hardware-regression offline
 tests, Bluetooth and Home Assistant checks, USB Ethernet, the HBus and activity
-checks, and the 25 Lua suites (`lua-*`, covering `codexactivity.lua`,
+checks, and the Lua suites (`lua-*`, covering `codexactivity.lua`,
 `netservicestarter.lua`, and `codexmqtt.lua`). Run it the same way before you
 push:
 
@@ -42,6 +70,39 @@ sh tools/ci/run_suites.sh sim 'lua-*'   # only some
 
 Every suite runs even after one fails, so one run shows every failure.
 
+`engine-boot` (`tools/engine-boot-test/run.sh`) starts the hub's own Lua
+engine with our Lua in it: the stock MIPS `/usr/bin/lua` and `/opt/luaworks`
+from the 4.15.600 firmware under `qemu-mips`, in a chroot inside a Docker
+container, with `netservicestarter.lua`, `codexactivity.lua` and
+`codexmqtt.lua` installed where the installer puts them. It fails on any Lua
+error in the engine log, on an engine that never opens its local API port
+(8088), and when the shipped `codex_hbus` cannot load both plugins or read the
+current activity. It takes about 15 seconds. The firmware is Logitech's and
+is never in the repository, so **in CI, and in any checkout without
+`re/rootfs-pristine` (or `STOCK_ROOTFS_DIR`), it reports SKIP and passes**: run
+the suites on a machine that has the firmware before merging a change to
+`payload/scripts/`, `payload/activity/` or `payload/mqtt/`. With the firmware
+present it needs a running Docker, and fails without one. `hal` is not
+running in it, so it shows nothing about IR, RF, Bluetooth or the LED.
+`lua-sandbox-globals` is the part of the same guard that does run in CI: it
+fails when `netservicestarter.lua` uses a global the engine's task sandbox
+does not provide (issue #362).
+Three suites guard where Melodious logs and how `base64_decode_text` behaves:
+
+- `log-paths` (`tools/ci/test_log_paths.py`): every Melodious log path is under
+  `/var/volatile` with a cap and one rotation, the breadcrumb is the only file
+  on flash and is capped at 32 KiB, and every reader (the Logs panel, the
+  legacy panel, hw-regression, the emulator) uses the new paths.
+- `breadcrumb` (`tools/ci/test_breadcrumb.py`): runs the real
+  `payload/scripts/codex_breadcrumb.sh` against a scratch root and checks the
+  first-boot migration (old flash logs folded in and deleted, a second boot
+  does nothing), that an idle hub writes the file once per boot and never
+  again, that a simulated hour of IR sends and state polls adds no write, and
+  that the file never exceeds 32 KiB with the newest lines kept.
+- `base64-ubsan` (`tools/webui-security-test/test_base64.c`): the decoder is
+  built with ASan and UBSan fully on and `-fno-sanitize-recover=all`, so the
+  signed left-shift this suite exists to catch fails the run.
+
 The list also holds `hwreg-offline`, the hardware regression suite's offline
 unit tests (`tools/hw-regression/`); they need no hub. The live suite itself
 is a manual hardware gate — see `tools/hw-regression/README.md`.
@@ -51,13 +112,18 @@ with whatever interpreter runs the suites; that keeps its file list
 honest, and the CI job above runs the same script under Python 3.10
 itself, which is the compile that counts.
 
+`sh tools/ci/run_suites.sh gateway-assets` checks that the gateway's
+`ui/assets.json` matches the served module graph and that overlays export
+the names those modules import. It uses the Python standard library, so
+there is no need to install the Python 3.15 gateway dependencies.
+
 **Quarantine.** `tools/ci/quarantine.txt` lists any suites that already fail
 on `main`. CI reports them and doesn't count them. When a listed suite
 passes, CI fails until its line is deleted, so the list can't go stale. The
 file is empty today (0 suites quarantined).
 
 **Left out on Linux.** The suites are written on macOS and CI runs on
-Linux, where 15 tests can't pass for reasons of the host. `run_suites.sh`
+Linux, where 14 tests can't pass for reasons of the host. `run_suites.sh`
 leaves them out on Linux and says so; on macOS it runs everything.
 
 - `installer-contract`: the 14 tests that boot the hub's `rcS.local` with
@@ -65,13 +131,10 @@ leaves them out on Linux and says so; on macOS it runs everything.
   `SingleStateBootAndDefenseInDepth`). Its stock lines use `${TDE:0:1}`,
   which dash rejects, and a `sed` script that GNU sed rejects; the hub's
   BusyBox and macOS accept both. The rest (about 150 tests) run.
-- `sim`: one test in `ha-state.test.mjs` compiles a C harness with
-  `-std=c99`, which hides `strdup`, `O_CLOEXEC` and `useconds_t` under
-  glibc. The rest (over 900 sim tests) run.
 
-Run the suites on a Mac before merging a change to the turn-off flow or the
-Home Assistant state endpoint. (GitHub's macOS runners were tried first: the
-job waited 15 minutes for a runner and was dropped.)
+Run the suites on a Mac before merging a change to the turn-off flow.
+(GitHub's macOS runners were tried first: the job waited 15 minutes for a
+runner and was dropped.)
 
 **Flaky.** `usb-eth-service`, `usb-eth-cable`, and `usb-eth-guard` (about 80
 Python tests across the three timing-sensitive USB Ethernet suites;
@@ -100,8 +163,8 @@ port 2222 with an authorized `HUB_EMU_KEY`, plus a matching release archive
 (`HUB_ZIP` and `HUB_ZIP_VERSION`). The container-side updater QA needs none
 of those.
 
-**Android JVM tests:** `jvm` runs for Android PRs and pushes to `main`. From
-`Android/`, use JDK 17 and the Android SDK and run `./gradlew :core-protocol:test
+**Android JVM tests:** From `Android/`, use JDK 17 and the Android SDK and run
+`./gradlew :core-protocol:test
 :core-ssh:test :app:testDebugUnitTest`. The Fix It test checks that the app
 delegates the power/input diff to the engine with one Help request.
 

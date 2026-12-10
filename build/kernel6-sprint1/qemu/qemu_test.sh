@@ -19,6 +19,7 @@
 #   qemu_test.sh recovery-ap start the Melodious recovery AP on the nl80211 radio
 #   qemu_test.sh store    clean and second-set boots, corrupted and mislabeled stores
 #   qemu_test.sh capacity stage both Hub sets on a copy of live mtd5 and reclaim space on mtd4
+#   qemu_test.sh wifi3    WPA3/PMF hwsim: WPA2, transition, WPA3-only, hunting-only APs
 #   qemu_test.sh mtd-rw   tools/mtd-rw on read-only partitions: refusal, mtd5 only, stage, re-verify
 #   qemu_test.sh night    night mode for the front light (#279): the Hub's harmony_pimento.c on
 #                         malta against a stand-in GPIO chip; the filter truth table, the
@@ -452,7 +453,7 @@ test_store() {
         log="$R/store-$mode.log"
         python3 "$HERE/qemu_run.py" --log "$log" --seconds "$secs" \
             --expect "handing over to stock /sbin/init" --send '+20:\r' \
-            --send '+22:test -d /sys/module/cfg80211 && test -d /sys/module/mac80211 && test -d /sys/module/mac80211_hwsim && ! grep -q "mtdblock5 " /proc/mounts && echo RESULT cache_boot=O""K\r' -- \
+            --send '+22:test -d /sys/module/cfg80211 && test -d /sys/module/mac80211 && test -d /sys/module/mac80211_hwsim && ! grep -q "mtdblock5 " /proc/mounts && test -f /ram/codex-wpa3-capable && echo RESULT cache_boot=O""K\r' -- \
             "${QEMU[@]}" -serial null -serial stdio \
             -device loader,file="$flash",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_BOTH_RW"
         grep -aF "module store $id verified on mtd5 ($modules modules)" "$log"
@@ -607,6 +608,170 @@ EOF
     echo 'RESULT night_mode_all=OK'
 }
 
+test_wifi3() {  # WPA3/PMF on mac80211_hwsim with the wolfSSL supplicant from the
+    # Malta module set: legacy WPA2 (stock-shaped config), transition AP
+    # (station must pick SAE+PMF), WPA3-only APs (H2E and hunting-and-pecking
+    # only), and a strict WPA3 station against a WPA2 AP (must not downgrade).
+    # Each case proves association, DHCP and traffic in the guest
+    # (wifi3_check.sh). The station configs are the config writers' exact
+    # output; tools/wifi3-test pins the same bytes on the host.
+    local fixture="$T/wifi3-fixture" initrd="$T/wifi3.cpio"
+    # build.sh qemu-ap builds the fixture supplicant plus a real wpa_cli
+    # (2.11 has no argv0 multi-call); the shipped module-store binary is
+    # the same supplicant code without the CLI binary beside it.
+    [ -x "$OUT_DIR/qemu-wpa-ap" ] && [ -x "$OUT_DIR/qemu-wpa-cli" ] || { echo "Run build.sh qemu-ap first (needs $OUT_DIR/qemu-wpa-ap and qemu-wpa-cli)" >&2; return 1; }
+    initramfs "$fixture" "$HERE/wifi3_check.sh" "$initrd" \
+        sh mount mkdir cat chmod sleep insmod ifconfig grep killall ping udhcpc udhcpd rm seq poweroff ip arp tail iwconfig brctl sed nc wget printf
+    mkdir -p "$fixture/fixture"
+    cp "$OUT_DIR/qemu-wpa-ap" "$fixture/fixture/wpa_supplicant"
+    cp "$OUT_DIR/qemu-wpa-cli" "$fixture/fixture/wpa_cli"
+    chmod 755 "$fixture/fixture/wpa_supplicant" "$fixture/fixture/wpa_cli"
+    # Optional recovery-hotspot binaries: drop the product codex_portal and
+    # codex_dhcpd in out/ to enable the recovery case (see wifi3_check.sh).
+    for bin in codex_portal codex_dhcpd; do
+        if [ -f "$OUT_DIR/$bin" ]; then
+            cp "$OUT_DIR/$bin" "$fixture/fixture/$bin"
+            chmod 755 "$fixture/fixture/$bin"
+        fi
+    done
+    cat > "$fixture/fixture/udhcpc.script" <<'EOF'
+#!/bin/sh
+case "$1" in
+    bound|renew)
+        ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+        ;;
+esac
+exit 0
+EOF
+    chmod 755 "$fixture/fixture/udhcpc.script"
+    cat > "$fixture/fixture/udhcpd.conf" <<'EOF'
+start 192.0.2.10
+end 192.0.2.10
+interface wlan1
+option subnet 255.255.255.0
+pidfile /var/run/udhcpd.pid
+lease_file /tmp/udhcpd.leases
+EOF
+    cat > "$fixture/fixture/ap-wpa2.conf" <<'EOF'
+ctrl_interface=/var/run/wpa_ap
+network={
+	ssid="WPA2Net"
+	mode=2
+	frequency=2412
+	proto=RSN
+	key_mgmt=WPA-PSK
+	pairwise=CCMP
+	group=CCMP
+	psk="fixture-pass-1"
+}
+EOF
+    cat > "$fixture/fixture/sta-wpa2.conf" <<'EOF'
+ctrl_interface=/var/run/wpa_sta
+ap_scan=1
+
+network={
+	ssid="WPA2Net"
+	key_mgmt=WPA-PSK
+	psk="fixture-pass-1"
+}
+EOF
+    cat > "$fixture/fixture/ap-transition.conf" <<'EOF'
+ctrl_interface=/var/run/wpa_ap
+network={
+	ssid="TransNet"
+	mode=2
+	frequency=2412
+	proto=RSN
+	key_mgmt=WPA-PSK SAE
+	ieee80211w=1
+	pairwise=CCMP
+	group=CCMP
+	psk="fixture-pass-1"
+}
+EOF
+    cat > "$fixture/fixture/sta-transition.conf" <<'EOF'
+ctrl_interface=/var/run/wpa_sta
+ap_scan=1
+sae_pwe=2
+sae_check_mfp=1
+
+network={
+	ssid="TransNet"
+	proto=RSN
+	key_mgmt=WPA-PSK SAE
+	ieee80211w=1
+	psk="fixture-pass-1"
+}
+EOF
+    cat > "$fixture/fixture/ap-wpa3.conf" <<'EOF'
+ctrl_interface=/var/run/wpa_ap
+sae_pwe=2
+network={
+	ssid="WPA3Net"
+	mode=2
+	frequency=2412
+	proto=RSN
+	key_mgmt=SAE
+	ieee80211w=2
+	pairwise=CCMP
+	group=CCMP
+	sae_password="fixture-pass-1"
+}
+EOF
+    cat > "$fixture/fixture/ap-wpa3hunting.conf" <<'EOF'
+ctrl_interface=/var/run/wpa_ap
+sae_pwe=0
+network={
+	ssid="HuntNet"
+	mode=2
+	frequency=2412
+	proto=RSN
+	key_mgmt=SAE
+	ieee80211w=2
+	pairwise=CCMP
+	group=CCMP
+	sae_password="fixture-pass-1"
+}
+EOF
+    cat > "$fixture/fixture/sta-wpa3.conf" <<'EOF'
+ctrl_interface=/var/run/wpa_sta
+ap_scan=1
+sae_pwe=2
+
+network={
+	ssid="WPA3Net"
+	proto=RSN
+	key_mgmt=SAE
+	ieee80211w=2
+	sae_password="fixture-pass-1"
+}
+EOF
+    cat > "$fixture/fixture/sta-wpa3hunting.conf" <<'EOF'
+ctrl_interface=/var/run/wpa_sta
+ap_scan=1
+sae_pwe=2
+
+network={
+	ssid="HuntNet"
+	proto=RSN
+	key_mgmt=SAE
+	ieee80211w=2
+	sae_password="fixture-pass-1"
+}
+EOF
+    (cd "$fixture" && find . | cpio -o -H newc --quiet) > "$initrd"
+    python3 "$HERE/qemu_run.py" --log "$R/wifi3.log" --seconds "${BOOT_SECONDS:-420}" \
+        --finish-on "RESULT wifi3_done=OK" -- \
+        "${QEMU[@]}" -serial null -serial stdio -initrd "$initrd" \
+        -append "$MEMORY $MTD"
+    local result
+    for result in wpa2 transition wpa3 wpa3hunting strict_refused; do
+        guest_result "$result" "$R/wifi3.log" || return 1
+    done
+    guest_result recovery "$R/wifi3.log" || grep -aq '^RESULT wifi3_recovery=SKIP$' "$R/wifi3.log" || return 1
+    grep -aE '^(RESULT wifi3_|CASE )' "$R/wifi3.log"
+}
+
 test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs legacy mmap layout
     initramfs "$T/initramfs-hal" "$HERE/hal_test_init.sh" "$T/hal-initrd.cpio" \
         sh mount umount ls cat grep wc head tail dmesg uname sleep kill chroot mkdir pidof poweroff
@@ -628,6 +793,7 @@ case "${1:-all}" in
     recovery-ap) test_recovery_ap ;;
     store) test_store ;;
     capacity) test_capacity ;;
+    wifi3) test_wifi3 ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|night|recovery|migration|recovery-ap|store|capacity|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|night|recovery|migration|recovery-ap|store|capacity|wifi3|all" >&2; exit 1 ;;
 esac

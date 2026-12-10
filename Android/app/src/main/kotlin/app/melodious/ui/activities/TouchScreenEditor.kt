@@ -76,8 +76,11 @@ import app.melodious.protocol.graph.SoftHoldAction
 import app.melodious.protocol.graph.TouchScreenDraft
 import app.melodious.protocol.graph.TouchScreenGraph
 import app.melodious.protocol.model.HubActivity
+import app.melodious.protocol.model.ScreenIcons
 import app.melodious.protocol.model.HubDevice
 import app.melodious.ui.components.ConfirmDialog
+import app.melodious.ui.components.ScreenIconPicker
+import app.melodious.ui.components.ScreenIconTile
 import app.melodious.ui.theme.MelodiousColors
 
 /** Which sheet is open over the editor. Indexes refer to the draft's lists; -1 means "new". */
@@ -124,7 +127,7 @@ fun TouchScreenEditor(state: MelodiousUiState, viewModel: MelodiousViewModel) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 32.dp)) {
                 item {
                     Text(
-                        "These appear under More keys in this activity, and on remotes with a screen. A button sends one command or runs a sequence.",
+                        "On-screen buttons appear under More keys and on remotes with a screen. Sequences live in this activity and can run from any button or hard key that picks one.",
                         fontSize = 14.sp,
                         lineHeight = 20.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -361,6 +364,7 @@ private fun ButtonSheet(
         )
     }
     var pickingHold by rememberSaveable { mutableStateOf(false) }
+    var pickingIcon by rememberSaveable { mutableStateOf(false) }
     var sequenceKey by rememberSaveable { mutableStateOf((initial?.action as? SoftButtonAction.RunSequence)?.sequenceKey) }
     val action: SoftButtonAction? = if (useSequence) sequenceKey?.let { SoftButtonAction.RunSequence(it) } else command?.let { SoftButtonAction.Command(it) }
     val effectiveMode = if (useSequence) null else pressMode ?: command?.let { app.melodious.protocol.graph.ActivityGraphBuilder.recommendedPressMode(it.command) }
@@ -392,6 +396,18 @@ private fun ButtonSheet(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
+            if (!useSequence && command != null) {
+                // The icon the remote draws for this button (#310); it writes ButtonAction.FunctionId-.
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    ScreenIconTile(command?.functionId ?: 0)
+                    Spacer(Modifier.size(12.dp))
+                    Text(
+                        command?.functionId?.let { ScreenIcons.byId(it) }?.let { "${it.name} (${it.id})" } ?: "No icon",
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(onClick = { pickingIcon = true }) { Text("Change icon") }
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(selected = !useSequence, onClick = { useSequence = false }, label = { Text("Send a command") }, modifier = Modifier.heightIn(min = 40.dp))
                 FilterChip(selected = useSequence, onClick = { useSequence = true; pickingHold = false }, label = { Text("Run a sequence") }, modifier = Modifier.heightIn(min = 40.dp))
@@ -526,6 +542,16 @@ private fun ButtonSheet(
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(bottom = 12.dp),
             ) { Text("Done") }
         }
+    }
+    if (pickingIcon) {
+        ScreenIconPicker(
+            current = command?.functionId ?: 0,
+            onPick = { picked ->
+                command = command?.copy(functionId = picked)
+                pickingIcon = false
+            },
+            onDismiss = { pickingIcon = false },
+        )
     }
 }
 

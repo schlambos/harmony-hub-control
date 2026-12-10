@@ -10,13 +10,16 @@ export class ApiError extends Error {
   }
 }
 
-async function request(path, { method = "GET", body, form, rawBody } = {}) {
+async function request(path, { method = "GET", body, form, rawBody, binaryBody } = {}) {
   // Hub state must never be served stale from the browser cache.
   const options = { method, cache: "no-store", headers: {} };
   if (form !== undefined) {
     const params = form instanceof URLSearchParams ? form : new URLSearchParams(form);
     options.headers["Content-Type"] = "application/x-www-form-urlencoded";
     options.body = params.toString();
+  } else if (binaryBody !== undefined) {
+    options.headers["Content-Type"] = "application/octet-stream";
+    options.body = binaryBody;
   } else if (rawBody !== undefined) {
     // A body that is already JSON text, sent as it is (no re-encoding).
     options.headers["Content-Type"] = "application/json";
@@ -153,6 +156,18 @@ export async function saveDeviceKeys({ deviceId, changes, reset = false }) {
   return result;
 }
 
+// Row edits for one device's screen (#310): the name, icon, place and hidden
+// state of the rows the editor shows. The hub rebuilds the screen from the
+// device's commands and applies them, so they survive the next rebuild.
+export async function saveDeviceScreenRows({ deviceId, rows }) {
+  const result = await request("/api/device-screen", {
+    method: "POST",
+    body: { deviceId: String(deviceId), rows },
+  });
+  if (result.rowsEdited !== true) throw new Error("Update the hub to edit remote screen rows.");
+  return result;
+}
+
 // Whether the hub may take a resource restore yet: { ready, reason, message }.
 // codex_webui answers from the codexactivity worker's readiness report
 // (render_config_ready_json); POST /import refuses with 503 until ready.
@@ -164,6 +179,32 @@ export function getConfigReady() {
 // callers treat a failure as "no raw import, no hub id".
 export function getHubVersion() {
   return request("/api/version");
+}
+
+export function getPlugins() {
+  return request("/api/plugins/v1");
+}
+
+export function getPluginHealth() {
+  return request("/api/plugins/v1/health");
+}
+
+export function uploadPlugin(file, { inspect = false } = {}) {
+  const path = inspect ? "/api/plugins/v1/inspect" : "/api/plugins/v1/install";
+  return request(path, { method: "POST", binaryBody: file });
+}
+
+export function changePlugin(id, { rollback = false } = {}) {
+  const path = rollback ? "/api/plugins/v1/rollback" : "/api/plugins/v1/remove";
+  return request(path, { method: "POST", body: { id } });
+}
+
+export function getPluginDevices(pluginId) {
+  return request(`/api/plugins/v1/devices?${new URLSearchParams({ pluginId })}`);
+}
+
+export function savePluginDevice(body) {
+  return request("/api/plugins/v1/devices", { method: "POST", body });
 }
 
 // POST /api/import: the backup is the raw request body (no URL-encoding, so
@@ -228,6 +269,17 @@ export function getMultiRemote() {
 // `force` (off only) skips the hub's check of the radio's slot table, for a radio that stopped answering.
 export function setMultiRemote({ enabled, force = false }) {
   return request("/api/multi-remote", { method: "POST", body: force ? { enabled, force: true } : { enabled } });
+}
+
+// Night mode for the hub's front light (Linux 6.18 kernel only): { ok, supported, enabled,
+// findSupported }. A hub older than this route answers 404, which callers treat as unsupported.
+export function getNightMode() {
+  return request("/api/night-mode");
+}
+
+// Turn night mode on or off: answers the new state. A hub without the kernel driver refuses (409).
+export function setNightMode({ enabled }) {
+  return request("/api/night-mode", { method: "POST", body: { enabled: Boolean(enabled) } });
 }
 
 // USB Ethernet over a self-powered OTG micro-USB adapter (docs/USB_ETHERNET.md):

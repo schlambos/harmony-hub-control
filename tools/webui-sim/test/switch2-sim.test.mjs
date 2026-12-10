@@ -291,7 +291,7 @@ exit 0
 #define SWITCH2_LOCK_FILE "${lockFile.replace(/\\/g, "\\\\")}"
 #define SWITCH2_BURST_MS 120
 #define CODEX_WEBUI_NO_MAIN 1
-#include "codex_webui.c"
+#include "webui_test_unity.c"
 
 static void call_cmd(const char *body, char *out, size_t outlen) {
     int sv[2];
@@ -388,7 +388,7 @@ int main(void) {
     try {
       execFileSync(
         process.env.CC || "cc",
-        ["-O2", "-I", path.join(ROOT, "payload/source"), harnessC, "-o", harnessBin],
+        ["-O2", "-I", path.join(ROOT, "payload/source"), "-I", path.join(ROOT, "payload/source/webui"), "-I", path.join(ROOT, "tools"), harnessC, "-o", harnessBin],
         { stdio: "pipe" },
       );
       execFileSync(harnessBin, [], { stdio: "pipe" });
@@ -419,7 +419,7 @@ int main(void) {
 #define SWITCH2_LOCK_FILE "${lockFile.replace(/\\/g, "\\\\")}"
 #define SWITCH2_BURST_MS 20
 #define CODEX_WEBUI_NO_MAIN 1
-#include "codex_webui.c"
+#include "webui_test_unity.c"
 int main(void) {
     unsigned char s2[6] = {0xD8,0x6B,0x83,0xF0,0x42,0xFD};
     unsigned char ctrl[6] = {0xBC,0x89,0xA6,0x1F,0xCA,0x5B};
@@ -432,7 +432,7 @@ int main(void) {
       );
       execFileSync(
         process.env.CC || "cc",
-        ["-O2", "-I", path.join(ROOT, "payload/source"), failHarnessC, "-o", failHarnessBin],
+        ["-O2", "-I", path.join(ROOT, "payload/source"), "-I", path.join(ROOT, "payload/source/webui"), "-I", path.join(ROOT, "tools"), failHarnessC, "-o", failHarnessBin],
         { stdio: "pipe" },
       );
       execFileSync(failHarnessBin, [], { stdio: "pipe" });
@@ -502,7 +502,7 @@ exit 0
 #define SWITCH2_LOCK_FILE "${lockFile.replace(/\\/g, "\\\\")}"
 #define SWITCH2_BURST_MS 20
 #define CODEX_WEBUI_NO_MAIN 1
-#include "codex_webui.c"
+#include "webui_test_unity.c"
 
 static int verify_sigchld_handler(void) {
     struct sigaction cur;
@@ -618,7 +618,7 @@ int main(void) {
     try {
       execFileSync(
         process.env.CC || "cc",
-        ["-O2", "-I", path.join(ROOT, "payload/source"), harnessC, "-o", harnessBin],
+        ["-O2", "-I", path.join(ROOT, "payload/source"), "-I", path.join(ROOT, "payload/source/webui"), "-I", path.join(ROOT, "tools"), harnessC, "-o", harnessBin],
         { stdio: "pipe" },
       );
       execFileSync(harnessBin, [], { stdio: "pipe" });

@@ -19,7 +19,8 @@ OFF_MARKER=${USBETH_OFF_MARKER:-/etc/melodious-off}
 CONF=${USBETH_CONF:-/data/codex/usb_eth.conf}
 HELPER=${USBETH_HELPER:-/data/codex/bin/codex_usbeth}
 MOD_DIR=${USBETH_MOD_DIR:-/data/codex/modules/usb-net}
-LOG=${USBETH_LOG:-/cache/codex-init.log}
+LOG=${USBETH_LOG:-/var/volatile/codex-init.log}
+LOG_MAX_BYTES=${USBETH_LOG_MAX_BYTES:-32768}
 RUN_DIR=${USBETH_RUN_DIR:-/var/run}
 STATE_FILE=${USBETH_STATE_FILE:-$RUN_DIR/codex-usb-eth.state}
 NET_STATE=${USBETH_NET_STATE:-$RUN_DIR/codex-usb-eth-net.state}
@@ -72,7 +73,31 @@ GATEWAY_CHECK_EVERY=${USBETH_GATEWAY_CHECK_EVERY:-30}
 GATEWAY_RETRY_AFTER=${USBETH_GATEWAY_RETRY_AFTER:-600}
 WIFI_METRIC=20
 
+# RAM, capped, one rotation: on 6.18 every /cache write lands on mtd4, and an
+# uncapped log there eventually fills the partition the hub boots from. The
+# flash breadcrumb (codex_breadcrumb.sh) keeps what has to survive a reboot.
+rotate_log() {
+  [ -f "$LOG" ] || return 0
+  # wc may pad the count with spaces; word splitting drops them.
+  _n=$(wc -c < "$LOG" 2>/dev/null) || return 0
+  set -- $_n
+  case "$1" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$1" -gt "$LOG_MAX_BYTES" ] || return 0
+  rm -f "$LOG.1"
+  mv "$LOG" "$LOG.1"
+}
+
+_log_calls=0
 log() {
+  # One size check every 16 lines, not every line: this runs inside the
+  # worker's polling loop, where a wc fork per line is measurable (and is
+  # what the timing-sensitive USB Ethernet tests watch). 16 short lines on
+  # top of the 32 KiB cap is still a hard bound.
+  _log_calls=$((_log_calls + 1))
+  if [ "$_log_calls" -ge 16 ]; then
+    _log_calls=0
+    rotate_log
+  fi
   echo "$(date) codex usb-eth: $*" >> "$LOG"
 }
 
@@ -1330,7 +1355,14 @@ overview_usb_eth() {
 }
 
 case "$1" in
-  start) start_usb_eth "$2" ;;
+  start)
+    # Linux 6.18: no /dev/mem PHY trick and no syscall-table EHCI registration. The
+    # ChipIdea host role and the in-tree drivers are the port service's job; DHCP and
+    # the route preference run there, with Wi-Fi kept as the safety net.
+    case "$(uname -r 2>/dev/null)" in
+      6.*) exec /data/codex/usb_port_service.sh eth ;;
+    esac
+    start_usb_eth "$2" ;;
   stop) stop_usb_eth ;;
   stop-if-disabled) stop_usb_eth if-disabled ;;
   restart) restart_usb_eth ;;

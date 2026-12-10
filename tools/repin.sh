@@ -28,7 +28,7 @@ BEARSSL_VERSION=0.6
 BEARSSL_SHA256=6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
 BUN_VERSION=1.3.14
 
-ZIG_BINS="codex_webui codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free codex_androidtv codex_webos"
+ZIG_BINS="codex_webui codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free codex_androidtv codex_webos plugin-service"
 ALL_BINS="$ZIG_BINS busybox-extra dropbearmulti"
 
 usage() {
@@ -268,10 +268,11 @@ build_one() {
     codex_webui)
       resolve_zig
       echo "repin: building codex_webui..."
+      # shellcheck disable=SC2046
       "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
-        -I payload/source \
+        -I payload/source -I payload/source/webui \
         -o payload/bin/codex_webui \
-        payload/source/codex_webui.c
+        $(cat payload/source/webui/SOURCES)
       ;;
     codex_bt_pair_agent|codex_bthid_keyboard|codex_hal_ltcp|codex_dhcpd|codex_portal|codex_usbeth)
       resolve_zig
@@ -286,6 +287,16 @@ build_one() {
       "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s "$_pdr" \
         -o payload/bin/codex_hbus \
         payload/source/codex_hbus.c
+      ;;
+    plugin-service)
+      resolve_zig
+      echo "repin: building plugin-service..."
+      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
+        -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -DSEMANTIC_JSON_MAX_NODES=2048 -DSEMANTIC_JSON_MAX_DEPTH=16 \
+        -I payload/source -I payload/source/webui -o payload/bin/plugin-service \
+        payload/source/plugins/ingress.c payload/source/plugins/supervisor.c payload/source/plugins/package.c \
+        payload/source/plugins/wire.c payload/source/plugins/store.c payload/source/webui/semjson.c
       ;;
     codex_flash_free)
       resolve_zig
@@ -483,6 +494,13 @@ done
 if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
   for _path in $(changed_files "$BASE"); do
     case "$_path" in
+      payload/source/plugins/*|payload/source/webui/semjson.[ch]|payload/source/webui/config_paths.h)
+        add_build plugin-service
+        case "$_path" in
+          payload/source/webui/*|payload/source/plugins/wire.[ch]|payload/source/plugins/store.[ch]|payload/source/plugins/package.h)
+            add_build codex_webui ;;
+        esac
+        ;;
       tools/webui-sim/public/*|tools/package_harmony_shell.sh)
         NEED_SHELL_HEADER=1
         add_build codex_webui
@@ -491,7 +509,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
         NEED_ACTIVITY_HEADER=1
         add_build codex_webui
         ;;
-      payload/source/codex_webui.c|payload/source/harmony_shell_assets.h|payload/source/activity_ui_assets.h|payload/source/remote_skin_jpg.h)
+      payload/source/codex_webui.c|payload/source/webui/*|payload/source/harmony_shell_assets.h|payload/source/activity_ui_assets.h|payload/source/remote_skin_jpg.h)
         add_build codex_webui
         ;;
       payload/source/codex_bt_pair_agent.c) add_build codex_bt_pair_agent ;;

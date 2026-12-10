@@ -31,6 +31,7 @@ enable_irq
 finish_wait
 free_irq
 gpiod_direction_input
+gpiod_direction_output
 gpiod_get_optional
 gpiod_get_value_cansleep
 gpiod_put
@@ -74,3 +75,4 @@ sysfs_emit
 timer_init_key
 timer_shutdown_sync
 usleep_range_state
+warn_slowpath_fmt

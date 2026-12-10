@@ -120,7 +120,9 @@ only. Editors work to these rules:
 - Carry through untouched everything the editor does not own: hard buttons,
   the number pad, client, channel and bookmark actions, image fields,
   unknown fields, and key order.
-- Labels are text only. Custom icons need the cloud and are out of scope.
+- Labels are text only. A button's icon is the remote's own, chosen from
+  the built-in set and written as `ButtonAction.FunctionId-` (#310); a
+  picture of your own needs the cloud and is out of scope.
 - New `ButtonId`, `ButtonMapId-`, and `SequenceId` values are allocated
   above every existing value in the `MapList` and are never reused while
   live.
@@ -130,7 +132,7 @@ only. Editors work to these rules:
 | Map | Owned | Carried through |
 | --- | --- | --- |
 | `16417Activity<id>` | On-screen buttons, hard keys, gestures (Web/Desktop Touch & HA Control Studio, `#touch/<id>`); on-screen buttons and sequences (native Android app) | Number pad, Touch-only actions (and sequences in Web/Desktop) |
-| `16417Device<id>` made on the hub | The whole map, built from the device's commands (`POST /api/device-screen` or `POST /api/ha-devices`), with self-long on one-shot commands | Map and button IDs |
+| `16417Device<id>` made on the hub | The whole map, built from the device's commands (`POST /api/device-screen` or `POST /api/ha-devices`), with self-long on one-shot commands; its rows' name, icon, place and hidden state are kept across a rebuild | Map and button IDs |
 | `16417Device<id>` made by Logitech | Nothing | The whole map |
 | `16414Activity<id>`, `16422Activity<id>`, `16423Activity<id>` | Hard keys (the same editor from Settings → Remotes, `#touch/<id>/<EquadID>`) | Everything else |
 | `16414Root`, `16422Root`, `16423Root` | The three activity buttons of that remote (Settings → Remotes → Activity buttons, `#activitybuttons/<EquadID>`) | Other buttons |
@@ -181,7 +183,11 @@ the Touch) and with `Dvr` spelled `DVR`.
   hard number keys) allow Separate Hold / Custom Hold to pick a device
   command, **Start an activity** (`ButtonActivityAction`, `EventType: 2`),
   or **Run a sequence** (`ButtonSequenceAction`, `EventType: 2`), and won't
-  save Custom Hold until a hold target is chosen.
+  save Custom Hold until a hold target is chosen. A hard key's press can
+  itself be **Run a sequence** (`ButtonSequenceAction`, `EventType: 1`) on
+  every remote with hard keys — Smart Control, Companion, 950/Touch/Elite —
+  in the web Hard keys editor, the activity wizard, and the Android
+  wizard; the sequence is copied into that remote's own map.
 - Gestures (`SwipeUp/Down/Left/Right`, `Tap` plus Hold/Double-tap) resolve
   locally on the Touch against `16417Device<id>` (P18). The editor runs the
   lookup simulator live, warns on raw toggles (no hub one-shot on gestures)
@@ -271,10 +277,12 @@ activity's Touch screen. The running activity's card and the Remote
 tab's header have the same shortcut, so a running activity's on-screen
 buttons are one tap away. The editor's tabs are on-screen buttons, hard keys and gestures; the device
 picker groups Home Assistant devices, and each binding has a press mode. The
-web and desktop editor does not create or edit sequences (it leaves existing
-sequences untouched); creating and editing sequences (**New sequence**) is in
-the native Android app (`melodious-*.apk`, not a phone browser), while hard
-keys and gestures are edited in the web and desktop app. The experimental iOS
+web and desktop editor does not create or edit sequences (it assigns
+existing ones as a press or a hold); creating and editing sequences
+(**New sequence**) is in the native Android app (`melodious-*.apk`, not a
+phone browser) for any remote — on a hub with no screen remote the
+sequences are stored in the activity's hard-key map — while gestures are
+edited in the web and desktop app. The experimental iOS
 baseline app is control-only. Its model is
 `tools/webui-sim/public/js/views/touch-model.js`; it reads the activity's
 `16417Activity<id>` map and writes the whole `MapList` back through

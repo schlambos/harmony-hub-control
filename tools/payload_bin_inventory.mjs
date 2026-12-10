@@ -5,9 +5,8 @@
  *
  * Roles derived from the manifest:
  *   install  — every MANIFEST name (uploaded by installers)
- *   update   — every MANIFEST name except dropbearmulti and busybox-extra (C
- *              UPDATE_FILES, which GET /api/update-status reports; both are
- *              install-only third-party plumbing)
+ *   update   — the MANIFEST names in C UPDATE_FILES (GET /api/update-status),
+ *              excluding installer/boot components
  *   restart  — daemons init.sh launches and an update must restart
  *
  * Usage:
@@ -24,7 +23,7 @@ const MANIFEST_PATH = path.join(ROOT, "payload/bin/MANIFEST.txt");
 const BIN_DIR = path.join(ROOT, "payload/bin");
 
 /** Install-only: not reported by /api/update-status. */
-const INSTALL_ONLY = new Set(["dropbearmulti", "busybox-extra"]);
+const INSTALL_ONLY = new Set(["dropbearmulti", "busybox-extra", "plugin-service"]);
 
 /** Daemons init.sh launches; an update must restart them. */
 const RESTART_SET = [
@@ -106,10 +105,10 @@ export function checkDrift(inventory = buildInventory(fs.readFileSync(MANIFEST_P
     }
   }
 
-  const cSrc = read("payload/source/codex_webui.c");
-  const cUpdate = extractCUpdateFiles(cSrc);
+  const sysconfigSrc = read("payload/source/webui/sysconfig.c");
+  const cUpdate = extractCUpdateFiles(sysconfigSrc);
   if (!cUpdate) {
-    problems.push("could not parse UPDATE_FILES[] from codex_webui.c");
+    problems.push("could not parse UPDATE_FILES[] from payload/source/webui/sysconfig.c");
   } else if (!sameSet(cUpdate, inventory.update)) {
     problems.push(
       `UPDATE_FILES[] drift: C=[${cUpdate.join(",")}] inventory.update=[${inventory.update.join(",")}]`,
@@ -119,9 +118,20 @@ export function checkDrift(inventory = buildInventory(fs.readFileSync(MANIFEST_P
   /* The hub installs nothing over HTTP (removed in 1.3.0: the client sent
      its own MD5 list, so any LAN client could replace a binary). Updates go
      through the installer until a signed update protocol exists. */
+  const webuiFiles = [];
+  if (fs.existsSync(path.join(ROOT, "payload/source/codex_webui.c"))) {
+    webuiFiles.push("payload/source/codex_webui.c");
+  }
+  const webuiDir = path.join(ROOT, "payload/source/webui");
+  for (const name of fs.readdirSync(webuiDir).sort()) {
+    if (name.endsWith(".c") || name.endsWith(".h")) {
+      webuiFiles.push(`payload/source/webui/${name}`);
+    }
+  }
+  const allWebuiSrc = webuiFiles.map((f) => read(f)).join("\n");
   for (const route of ["/api/update-begin", "/api/update-chunk", "/api/update-apply"]) {
-    if (cSrc.includes(`"${route}"`)) {
-      problems.push(`codex_webui.c serves ${route} again; unsigned HTTP installs were removed`);
+    if (allWebuiSrc.includes(`"${route}"`)) {
+      problems.push(`webui serves ${route} again; unsigned HTTP installs were removed`);
     }
   }
 

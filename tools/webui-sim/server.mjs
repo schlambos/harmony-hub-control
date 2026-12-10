@@ -1389,6 +1389,8 @@ let simMultiEnabled = false; // multi_remote.conf says 1
 let simHalSupported = true; // /usr/bin/hal is the stock 4.15.600 build
 let simOffPendingUntil = 0; // like codex_webui's pending-restart guard: no pairing until then
 let simRadioHung = false; // rf.info doesn't answer (a hung hal): off needs "force"
+let simNightEnabled = false; // night_mode.conf says 1 (the 6.18 kernel's light driver)
+let simNightSupported = true; // false: the stock kernel, no driver file (POST /api/sim/night-mode)
 let simUsbEthEnabled = false;
 let simUsbEthSupported = true;
 let simUsbEthEhciBound = false;
@@ -1422,6 +1424,8 @@ function resetSimRemotes() {
   simHalSupported = true;
   simOffPendingUntil = 0;
   simRadioHung = false;
+  simNightEnabled = false;
+  simNightSupported = true;
   simUsbEthEnabled = false;
   simUsbEthSupported = true;
   simUsbEthEhciBound = false;
@@ -1466,6 +1470,27 @@ function jsonTopToken(raw, key) {
 }
 
 /* GET /api/multi-remote, like codex_webui's render_multi_remote_json(). */
+/* GET /api/night-mode, like codex_webui's render_night_mode_json(). */
+function simNightState() {
+  return { ok: true, supported: simNightSupported, enabled: simNightSupported && simNightEnabled, findSupported: simNightSupported };
+}
+
+/* POST /api/night-mode, like render_night_mode_set_json(): {"enabled": true|false}; a hub
+   without the driver refuses with 409. */
+function handleNightModeSet(res, params) {
+  if (typeof params.enabled !== "boolean") {
+    sendError(res, 400, 'Send {"enabled": true|false}.');
+    return;
+  }
+  if (!simNightSupported) {
+    sendError(res, 409, "Night mode needs the newer hub kernel.");
+    return;
+  }
+  simNightEnabled = params.enabled;
+  logEvent({ kind: "night-mode", message: `Night mode ${params.enabled ? "on" : "off"}` });
+  sendJson(res, 200, simNightState());
+}
+
 function simMultiRemoteState() {
   const halMd5 = simMultiRemote ? SIM_HAL_MULTI_MD5 : simHalSupported ? SIM_HAL_STOCK_MD5 : "0123456789abcdef0123456789abcdef";
   const supported = simMultiRemote || simHalSupported;
@@ -3356,7 +3381,7 @@ function handleExport(res, pathname) {
    host. */
 const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/import",
-  "POST /api/multi-remote", "POST /api/remote-unpair", "POST /api/remote-background", "POST /api/usb-eth",
+  "POST /api/multi-remote", "POST /api/remote-unpair", "POST /api/remote-background", "POST /api/usb-eth", "POST /api/night-mode",
   "POST /api/remote-images", "POST /api/activity-icon", "POST /api/favorites",
   "POST /api/activity-restrictions",
   // Pairing and the network TV and Switch 2 device sets.
@@ -3870,6 +3895,17 @@ async function handleApi(req, res, pathname, url) {
     case "POST /api/multi-remote":
       handleMultiRemoteSet(res, params);
       return;
+    case "POST /api/sim/night-mode":
+      if (typeof params.supported === "boolean") simNightSupported = params.supported;
+      if (typeof params.enabled === "boolean") simNightEnabled = params.enabled;
+      sendJson(res, 200, simNightState());
+      return;
+    case "GET /api/night-mode":
+      sendJson(res, 200, simNightState());
+      return;
+    case "POST /api/night-mode":
+      handleNightModeSet(res, params);
+      return;
     case "POST /api/sim/usb-eth":
       if (typeof params.supported === "boolean") simUsbEthSupported = params.supported;
       if (typeof params.enabled === "boolean") simUsbEthEnabled = params.enabled;
@@ -3969,7 +4005,8 @@ async function handleApi(req, res, pathname, url) {
         features: [
           "activity-save", "activity-sync", "catalog-import", "device-commands",
           "androidtv-devices", "androidtv-inputs", "device-screen", "device-settings", "favorites", "ha-devices", "ha-devices-v2",
-          "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-pair", "remote-images", "switch2-wake"
+          "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-pair", "remote-images", "switch2-wake",
+          ...(simNightSupported ? ["night-mode"] : [])
         ],
         hubId: SIM_HUB_ID,
         webuiAuthEnabled: false,
@@ -3995,6 +4032,7 @@ async function handleApi(req, res, pathname, url) {
         mounts: "",
         processes: "",
         logs: "SIMULATED HUB — no logs",
+        lastBoot: "SIMULATED HUB — no breadcrumb",
         authMode: "open on local network"
       });
       return;

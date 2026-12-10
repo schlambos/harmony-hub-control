@@ -82,6 +82,23 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(args.wifi_password, "test secret")
         self.assertEqual(args.ssid, " test ")
 
+    def test_usb_tde_enable_delegates_to_wizard_bridge(self):
+        import wizard_bridge
+
+        with patch.object(wizard_bridge, "run_wizard_bridge", return_value=0) as run:
+            tool.main(["--action", "usb-tde-enable", "--yes", "--usb-backend", "hidapi", "--usb-device-path", "/dev/hidraw9"])
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:5], ["--action", "usb-tde-enable", "--confirm-action", "usb-tde-enable", "--backend"])
+        self.assertIn("hidapi", argv)
+        self.assertEqual(argv[argv.index("--device-path") + 1], "/dev/hidraw9")
+
+    def test_usb_tde_enable_requires_yes_without_terminal(self):
+        import wizard_bridge
+
+        with patch.object(sys.stdin, "isatty", return_value=False), patch.object(wizard_bridge, "run_wizard_bridge", side_effect=AssertionError):
+            with self.assertRaises(SystemExit):
+                tool.main(["--action", "usb-tde-enable"])
+
     def test_host_alias_conflict(self):
         with self.assertRaises(SystemExit):
             tool.lan_args(tool.parse_args(["--hub-host", "a", "--hub-ip", "b"]), False)

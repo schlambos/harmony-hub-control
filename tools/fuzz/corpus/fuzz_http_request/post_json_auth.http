@@ -1,0 +1,8 @@
+POST /api/activity-run HTTP/1.1
+Host: 192.168.1.10:8080
+Origin: http://192.168.1.10:8080
+Content-Type: application/json; charset=utf-8
+Authorization: Basic YWRtaW46c2VjcmV0
+Content-Length: 19
+
+{"activityId":"-1"}

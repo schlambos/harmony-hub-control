@@ -401,23 +401,32 @@ function extractCStringMacro(src, name) {
 
 describe("system status syslog filter (#194)", () => {
   it("drops noisy connect.statedigest?get 304 poll lines while keeping real codex/mqtt logs", () => {
-    const cSrc = fs.readFileSync(path.join(REPO_ROOT, "payload/source/codex_webui.c"), "utf8");
-    const tailCmd = extractCStringMacro(cSrc, "SYSTEM_LOG_TAIL");
+    const hSrc = fs.readFileSync(path.join(REPO_ROOT, "payload/source/webui/sysconfig.h"), "utf8");
+    const cSrc = fs.readFileSync(path.join(REPO_ROOT, "payload/source/webui/sysconfig.c"), "utf8");
+    const macroSrc = `${hSrc}\n${cSrc}`;
+    const tailCmd = extractCStringMacro(macroSrc, "SYSTEM_LOG_TAIL");
     assert.ok(tailCmd, "SYSTEM_LOG_TAIL macro exists");
 
-    // Extract the syslog pipeline from render_system_status_json.
-    const fnMatch = cSrc.match(/static void render_system_status_json[\s\S]*?^}/m);
+    // Extract the syslog pipeline from render_system_status_json. The RAM log
+    // sections now live in one macro in sysconfig.h, which is what the
+    // function calls; the syslog half of it is what this test exercises.
+    const fnMatch = cSrc.match(/^void render_system_status_json\([\s\S]*?^}/m);
     assert.ok(fnMatch, "render_system_status_json exists");
-    const syslogMacro = extractCStringMacro(cSrc, "SYSTEM_SYSLOG_FILTER");
-    let pipeline;
-    if (syslogMacro) {
-      assert.ok(fnMatch[0].includes("SYSTEM_SYSLOG_FILTER"), "render_system_status_json uses SYSTEM_SYSLOG_FILTER");
-      pipeline = `${syslogMacro} | ${tailCmd}`;
-    } else {
-      const m = fnMatch[0].match(/"(logread[^"]+)"\s*SYSTEM_LOG_TAIL/);
-      assert.ok(m, "found logread pipeline in render_system_status_json");
-      pipeline = m[1].replace(/\\\\/g, "\\") + tailCmd;
-    }
+    const sectionsMacro = extractCStringMacro(macroSrc, "SYSTEM_RAM_LOG_SECTIONS");
+    assert.ok(sectionsMacro, "SYSTEM_RAM_LOG_SECTIONS macro exists");
+    assert.ok(
+      fnMatch[0].includes("SYSTEM_RAM_LOG_SECTIONS"),
+      "render_system_status_json uses SYSTEM_RAM_LOG_SECTIONS",
+    );
+    const syslogMacro = extractCStringMacro(macroSrc, "SYSTEM_SYSLOG_FILTER");
+    assert.ok(syslogMacro, "SYSTEM_SYSLOG_FILTER macro exists");
+    const sectionsDef = hSrc.match(/#define\s+SYSTEM_RAM_LOG_SECTIONS[\s\S]*?\n\n/);
+    assert.ok(sectionsDef, "SYSTEM_RAM_LOG_SECTIONS is defined in sysconfig.h");
+    assert.ok(
+      sectionsDef[0].includes("SYSTEM_SYSLOG_FILTER"),
+      "the RAM sections carry the syslog filter",
+    );
+    const pipeline = `${syslogMacro} | ${tailCmd}`;
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-194-"));
     try {

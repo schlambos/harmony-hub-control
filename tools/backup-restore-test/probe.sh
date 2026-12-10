@@ -6,7 +6,7 @@ src=$1; bundle=$2; devices=${3:-}
 dir=$(mktemp -d /tmp/cbp.XXXXXX)
 trap 'rm -rf "$dir"' EXIT
 inc=$(dirname "$src")
-${CC:-cc} -std=gnu99 -O1 -w -I "$inc" -DPROBE_DIR="\"$dir/hub\"" -DWEBUI_SOURCE="\"$src\"" \
+${CC:-cc} -std=gnu99 -O1 -w -I "$inc" -I "$inc/webui" -I payload/source -I payload/source/webui -DPROBE_DIR="\"$dir/hub\"" -DWEBUI_SOURCE="\"$src\"" \
   -o "$dir/probe" "$(dirname "$0")/probe.c"
 echo "== form path"; "$dir/probe" form "$bundle" 2>/dev/null
 echo "== raw path";  "$dir/probe" raw "$bundle" 2>/dev/null

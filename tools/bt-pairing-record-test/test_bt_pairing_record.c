@@ -19,7 +19,7 @@
 /* write_file_atomic syncs every filesystem; the test checks files, not disk. */
 #define sync() ((void)0)
 #define main codex_webui_main
-#include "../../payload/source/codex_webui.c"
+#include "../webui_test_unity.c"
 #undef main
 
 static int failures, checks;
@@ -93,6 +93,18 @@ static void reset_fixtures(const char *settings) {
     else unlink(path);
     write_linkkeys("AA:BB:CC:DD:EE:01 00112233445566778899AABBCCDDEEFF 0 16\n");
     unlink(BT_ROUTE_LOG);
+    unlink(RESOURCE_RELOAD_FLAG);
+}
+
+/* Removes the engine settings directory itself (the #308 follow-up report:
+ * /data/luaworks/harmonyengine/ did not exist on the hub, so the write
+ * failed silently and nothing was repaired). */
+static void remove_engine_dir(void) {
+    char path[640];
+    snprintf(path, sizeof(path), "%s/engine/settings", TEST_DIR);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/engine", TEST_DIR);
+    rmdir(path);
 }
 
 #define ENGINE_SETTINGS (TEST_DIR "/engine/settings")
@@ -185,6 +197,140 @@ static void test_backup_written(void) {
         closedir(d);
     }
     check("the settings file is copied aside before it is changed", found, "no backup");
+}
+
+/* #308 follow-up (way-lo's report): the engine folder itself can be missing.
+ * The repair must create it (0755, like the stock sibling task folders) and
+ * write the file, instead of failing silently. */
+static void test_missing_parent_dir_is_created(void) {
+    int added;
+    char *after;
+    struct stat st;
+    reset_fixtures(NULL);
+    remove_engine_dir();
+    check("fail-before: the engine folder can be missing entirely",
+        !exists(TEST_DIR "/engine/settings") && !exists(TEST_DIR "/engine"), "still there");
+    added = repair_engine_bt_pairing_records();
+    check("the missing parent directory is created and the record written", added == 1,
+        get(ENGINE_SETTINGS));
+    check("the created directory has the stock 0755 mode",
+        stat(TEST_DIR "/engine", &st) == 0 && (st.st_mode & 0777) == 0755, "wrong mode");
+    after = get(ENGINE_SETTINGS);
+    check("the new file holds the record",
+        strstr(after, "\"btAddresses\":{\"201\":\"AA:BB:CC:DD:EE:01\"}") != NULL, after);
+}
+
+/* A write that cannot happen (here the settings path is blocked by a regular
+ * file where the directory should be) must be logged with its reason through
+ * log_bt_route, not look like "nothing to repair". */
+static void test_write_failure_is_logged(void) {
+    int added;
+    char *log;
+    reset_fixtures(NULL);
+    remove_engine_dir();
+    put(TEST_DIR "/engine", "not a directory\n");
+    unlink(BT_ROUTE_LOG);
+    added = repair_engine_bt_pairing_records();
+    check("a blocked settings write reports failure", added == -1, "did not return -1");
+    log = get(BT_ROUTE_LOG);
+    check("the failed write is logged as pairing_record_write_failed",
+        strstr(log, "pairing_record_write_failed") != NULL, log);
+    check("the log carries the reason",
+        strstr(log, "Not a directory") != NULL, log);
+    unlink(TEST_DIR "/engine");
+}
+
+/* After a successful write the engine must be asked to reload, or it keeps
+ * serving the records it loaded at boot until the next reboot. The existing
+ * hook is the reload flag codexactivity forwards as config_new {"DeviceList"},
+ * which makes harmonyengine re-run postLoad over the settings file. */
+static void test_reload_requested_after_write(void) {
+    int added;
+    reset_fixtures("{\"someOtherKey\":\"keep me\"}\n");
+    unlink(RESOURCE_RELOAD_FLAG);
+    added = repair_engine_bt_pairing_records();
+    check("the record is rebuilt", added == 1, get(ENGINE_SETTINGS));
+    check("a DeviceList reload is requested so the engine re-reads its settings",
+        strstr(get(RESOURCE_RELOAD_FLAG), "DeviceList") != NULL,
+        get(RESOURCE_RELOAD_FLAG));
+}
+
+static void test_no_reload_when_nothing_written(void) {
+    int added;
+    reset_fixtures("{\"btAddresses\":{\"201\":\"AA:BB:CC:DD:EE:01\"}}\n");
+    unlink(RESOURCE_RELOAD_FLAG);
+    added = repair_engine_bt_pairing_records();
+    check("a hub that already has the record writes nothing", added == 0,
+        get(ENGINE_SETTINGS));
+    check("no reload is requested when nothing was written",
+        !exists(RESOURCE_RELOAD_FLAG), get(RESOURCE_RELOAD_FLAG));
+}
+
+/* Boot-time backups run before NTP sets the clock, so their names must say
+ * so (boot + uptime) instead of looking like a genuine 1970 timestamp, and
+ * pruning must keep working across the two namings. */
+static void test_backup_names_and_pruning(void) {
+    char name[320];
+    struct tm boot_tm, now_tm;
+    DIR *d;
+    struct dirent *de;
+    int count;
+    static const char *seeded[] = {
+        "engine-bt-settings-20260101_000001.json",
+        "engine-bt-settings-20260101_000002.json",
+        "engine-bt-settings-20260101_000003.json",
+        "engine-bt-settings-20260101_000004.json",
+        "engine-bt-settings-boot000013_19700101_000013.json",
+        "engine-bt-settings-boot000042_19700101_000042.json",
+    };
+    size_t i;
+
+    memset(&boot_tm, 0, sizeof(boot_tm));
+    boot_tm.tm_year = 70; /* 1970 */
+    boot_tm.tm_mday = 1;
+    boot_tm.tm_hour = 0;
+    boot_tm.tm_min = 0;
+    boot_tm.tm_sec = 13;
+    engine_bt_backup_path(name, sizeof(name), &boot_tm, 13);
+    check("a pre-NTP backup name says boot and carries the uptime",
+        strstr(name, "engine-bt-settings-boot000013_19700101_000013.json") != NULL, name);
+
+    memset(&now_tm, 0, sizeof(now_tm));
+    now_tm.tm_year = 126; /* 2026 */
+    now_tm.tm_mon = 0;
+    now_tm.tm_mday = 7;
+    now_tm.tm_hour = 12;
+    now_tm.tm_min = 30;
+    now_tm.tm_sec = 5;
+    engine_bt_backup_path(name, sizeof(name), &now_tm, 4265);
+    check("a clocked backup keeps the plain timestamp name",
+        strstr(name, "engine-bt-settings-20260107_123005.json") != NULL, name);
+
+    mkdir(TEST_DIR "/backups", 0755);
+    for (i = 0; i < sizeof(seeded) / sizeof(seeded[0]); i++) {
+        char path[640];
+        snprintf(path, sizeof(path), "%s/backups/%s", TEST_DIR, seeded[i]);
+        put(path, "{}\n");
+    }
+    prune_engine_bt_backups();
+    count = 0;
+    d = opendir(TEST_DIR "/backups");
+    if (d) {
+        while ((de = readdir(d)) != NULL) {
+            if (strncmp(de->d_name, "engine-bt-settings-", 19) == 0) count++;
+        }
+        closedir(d);
+    }
+    check("pruning keeps the newest four across both namings", count == 4,
+        "wrong count");
+    check("the oldest clocked backups are pruned first",
+        !exists(TEST_DIR "/backups/engine-bt-settings-20260101_000001.json") &&
+        !exists(TEST_DIR "/backups/engine-bt-settings-20260101_000002.json"),
+        "old backups kept");
+    check("the just-made boot backups survive pruning",
+        exists(TEST_DIR "/backups/engine-bt-settings-boot000013_19700101_000013.json") &&
+        exists(TEST_DIR "/backups/engine-bt-settings-boot000042_19700101_000042.json"),
+        "boot backup pruned");
 }
 
 /* ---- #308: pairing again in Settings -----------------------------------
@@ -395,6 +541,12 @@ int main(void) {
     test_adds_into_existing_map();
     test_missing_file_starts_one();
     test_backup_written();
+    printf("== #308 follow-up: missing folder, logged failures, engine reload ==\n");
+    test_missing_parent_dir_is_created();
+    test_write_failure_is_logged();
+    test_reload_requested_after_write();
+    test_no_reload_when_nothing_written();
+    test_backup_names_and_pruning();
     printf("== #308: pairing again in Settings ==\n");
     test_repair_after_pair_again();
     test_pair_repair_waits_for_link_key();

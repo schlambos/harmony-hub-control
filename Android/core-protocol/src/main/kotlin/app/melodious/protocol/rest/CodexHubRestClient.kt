@@ -41,6 +41,7 @@ import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.Base64
@@ -290,6 +291,20 @@ class CodexHubRestClient(
         reset: Boolean,
     ): JsonObject = withContext(Dispatchers.IO) {
         val body = app.melodious.protocol.model.DeviceTouchScreens.keyRequestBody(deviceId, changes, reset)
+        postJson(endpoint, "/api/device-screen", body, writerClient)
+    }
+
+    /**
+     * `POST /api/device-screen` with row edits (#310): the name, icon, place and hidden state of the
+     * rows the editor shows. The hub rebuilds the screen from the device's commands and applies them,
+     * so they survive the next rebuild or Home Assistant push.
+     */
+    suspend fun saveDeviceScreenRows(
+        endpoint: HubEndpoint,
+        deviceId: String,
+        rows: List<app.melodious.protocol.model.DeviceScreenRow>,
+    ): JsonObject = withContext(Dispatchers.IO) {
+        val body = app.melodious.protocol.model.DeviceTouchScreens.rowRequestBody(deviceId, rows)
         postJson(endpoint, "/api/device-screen", body, writerClient)
     }
 
@@ -707,6 +722,37 @@ class CodexHubRestClient(
         }
 
     /**
+     * Night mode for the hub light: `GET /api/version` must list the "night-mode" feature (a hub
+     * whose kernel has no light driver, or one older than the feature, doesn't), then
+     * `GET /api/night-mode` says whether it is on. [HubNightMode.Unsupported] for a hub without it;
+     * null when the hub can't be asked.
+     */
+    suspend fun getHubNightMode(endpoint: HubEndpoint): HubNightMode? = withContext(Dispatchers.IO) {
+        try {
+            val version = try {
+                getJson(endpoint, "/api/version")
+            } catch (e: HubApiException) {
+                if (e.statusCode == 404) return@withContext HubNightMode.Unsupported
+                return@withContext null
+            }
+            if (!hubSupportsNightMode(version)) return@withContext HubNightMode.Unsupported
+            parseHubNightMode(getJson(endpoint, "/api/night-mode"))
+        } catch (e: HubApiException) {
+            if (e.statusCode == 404) HubNightMode.Unsupported else null
+        } catch (e: IOException) {
+            null
+        }
+    }
+
+    /** `POST /api/night-mode`: turns night mode on or off and answers the hub's new state. */
+    suspend fun setHubNightMode(endpoint: HubEndpoint, enabled: Boolean): HubNightMode =
+        withContext(Dispatchers.IO) {
+            parseHubNightMode(
+                postJson(endpoint, "/api/night-mode", JsonObject(mapOf("enabled" to JsonPrimitive(enabled))))
+            )
+        }
+
+    /**
      * `POST /api/led`: Flashes or changes the hub's physical front status LED.
      */
     suspend fun setHubLed(endpoint: HubEndpoint, action: String = "fire_command"): JsonObject =
@@ -945,8 +991,14 @@ class CodexHubRestClient(
         path: String,
         text: String,
         client: OkHttpClient = httpClient,
+    ): JsonObject = postRequest(endpoint, path, text.toRequestBody(JSON_MEDIA_TYPE), client)
+
+    private fun postRequest(
+        endpoint: HubEndpoint,
+        path: String,
+        requestBody: RequestBody,
+        client: OkHttpClient = httpClient,
     ): JsonObject {
-        val requestBody = text.toRequestBody(JSON_MEDIA_TYPE)
         val request = Request.Builder()
             .url("${endpoint.baseUrl}$path")
             .header("Cache-Control", "no-store")
@@ -967,6 +1019,38 @@ class CodexHubRestClient(
             return parsed ?: JsonObject(mapOf("ok" to JsonPrimitive(true)))
         }
     }
+
+    suspend fun getPlugins(endpoint: HubEndpoint): JsonObject = withContext(Dispatchers.IO) {
+        getJson(endpoint, "/api/plugins/v1")
+    }
+
+    suspend fun getPluginHealth(endpoint: HubEndpoint): JsonObject = withContext(Dispatchers.IO) {
+        getJson(endpoint, "/api/plugins/v1/health")
+    }
+
+    suspend fun getPluginDevices(endpoint: HubEndpoint, pluginId: String): JsonObject =
+        withContext(Dispatchers.IO) {
+            require(Regex("[a-z0-9][a-z0-9_.-]{1,47}").matches(pluginId))
+            getJson(endpoint, "/api/plugins/v1/devices?pluginId=$pluginId")
+        }
+
+    suspend fun savePluginDevice(endpoint: HubEndpoint, values: JsonObject): JsonObject =
+        withContext(Dispatchers.IO) {
+            postJson(endpoint, "/api/plugins/v1/devices", values, writerClient)
+        }
+
+    suspend fun uploadPlugin(endpoint: HubEndpoint, bytes: ByteArray, inspect: Boolean): JsonObject =
+        withContext(Dispatchers.IO) {
+            require(bytes.size <= 256 * 1024)
+            val route = if (inspect) "inspect" else "install"
+            postRequest(endpoint, "/api/plugins/v1/$route", bytes.toRequestBody("application/octet-stream".toMediaType()))
+        }
+
+    suspend fun changePlugin(endpoint: HubEndpoint, id: String, rollback: Boolean): JsonObject =
+        withContext(Dispatchers.IO) {
+            val route = if (rollback) "rollback" else "remove"
+            postJson(endpoint, "/api/plugins/v1/$route", buildJsonObject { put("id", id) })
+        }
 
     /**
      * `GET /api/home-control/devices`: the smart-home devices the Logitech app added (#352). They

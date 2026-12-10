@@ -412,6 +412,9 @@ export function devices() {
       raw: c.Raw != null && !c.KeyCode,
       rawData: typeof c.Raw === "string" ? c.Raw : "",
       protocolId: Number(c.ProtocolId) || 0,
+      ...(autoId.startsWith("melodious-plugin-") && Array.isArray(c.Parameters) ? {
+        pluginMode: c.Parameters.find((parameter) => parameter?.Key === "{pluginMode}")?.Value,
+      } : {}),
       // Sent over the network, not as IR: not editable as an IR code.
       network: hasTransport(c.TransportType, TRANSPORT_IP) && !hasTransport(c.TransportType, TRANSPORT_IR),
     }));

@@ -145,13 +145,13 @@ apply() {
     killall codex_webui 2>/dev/null
     killall codex_bthid_keyboard 2>/dev/null
     if ! ps | grep '[o]ffline_egress_guard.sh monitor' >/dev/null 2>&1; then
-      /data/codex/offline_egress_guard.sh monitor >> /cache/codex-init.log 2>&1 &
+      /data/codex/offline_egress_guard.sh monitor >> /var/volatile/codex-init.log 2>&1 &
     fi
     if ! ps | grep '[d]ropbear' >/dev/null 2>&1; then /usr/sbin/dropbear -R -p 22; fi
     mkdir -p /cache/bin
     ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard
-    /data/codex/bin/codex_webui 8080 >> /cache/codex-init.log 2>&1 &
-    /data/codex/bin/codex_bthid_keyboard >> /cache/codex-init.log 2>&1 &
+    /data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 &
+    /data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 &
     # codex_androidtv's service loop restarts it with the new binary.
     killall codex_androidtv 2>/dev/null
     if [ -x /data/codex/androidtv_service.sh ]; then /data/codex/androidtv_service.sh >/dev/null 2>&1 & fi
@@ -160,8 +160,8 @@ apply() {
     if [ -x /data/codex/webos_service.sh ]; then /data/codex/webos_service.sh >/dev/null 2>&1 & fi
     sleep 1
     if [ -n "$HUB_ID" ]; then
-      /data/codex/bin/codex_hbus "$HUB_ID" "harmony.automation?discover" '{"gatewayType":"codexactivity"}' >> /cache/codex-init.log 2>&1
-      /data/codex/bin/codex_hbus "$HUB_ID" "harmony.automation?discover" '{"gatewayType":"codexmqtt"}' >> /cache/codex-init.log 2>&1
+      /data/codex/bin/codex_hbus "$HUB_ID" "harmony.automation?discover" '{"gatewayType":"codexactivity"}' >> /var/volatile/codex-init.log 2>&1
+      /data/codex/bin/codex_hbus "$HUB_ID" "harmony.automation?discover" '{"gatewayType":"codexmqtt"}' >> /var/volatile/codex-init.log 2>&1
     fi
   }
 

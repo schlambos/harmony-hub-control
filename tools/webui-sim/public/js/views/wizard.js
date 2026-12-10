@@ -56,6 +56,9 @@ import {
   searchDeviceCommands,
   showPressedChip,
 } from "./button-picker.js";
+import { readActivitySequences } from "./touch-model.js";
+
+const SEQUENCES_CHIP = "__sequences__";
 
 const STEPS = [
   { label: "Name", next: "Next: devices" },
@@ -285,7 +288,7 @@ export function createWizardView(section) {
   function setPress(key, device, command) {
     const prev = draft.buttons[key];
     cleared.delete(key);
-    const oneShot = isOneShotCommand(command.name);
+    const oneShot = isOneShotCommand(command);
     // Auto-default HA toggles to self-long (P11): hold == press prevents
     // double-fire when held >=300ms. Non-toggles keep prior hold unless it
     // was a self-long for a previous one-shot (then clear to standard).
@@ -298,12 +301,32 @@ export function createWizardView(section) {
     }
     draft.buttons[key] = {
       deviceId: device.id,
-      command: { name: command.name, functionId: command.functionId },
+      command: { name: command.name, functionId: command.functionId,
+        ...(command.pluginMode ? { pluginMode: command.pluginMode } : {}) },
+      sequence: null,
       hold,
+      holdSequence: prev?.holdSequence ?? null,
       // A double-press action has no control here; it rides along untouched.
       doublePress: prev?.doublePress ?? null,
       source: BUTTON_SOURCE.user,
       extra: !draft.roles.some((r) => String(r.deviceId) === String(device.id)),
+    };
+  }
+
+  /* A sequence as the press action (#369): runs on tap, on every remote
+     with hard keys, the way Logitech's own maps carry it. */
+  function setPressSequence(key, sequence) {
+    const prev = draft.buttons[key];
+    cleared.delete(key);
+    draft.buttons[key] = {
+      deviceId: "",
+      command: null,
+      sequence: { sequenceId: String(sequence.sequenceId), name: String(sequence.name ?? "") },
+      hold: prev?.hold ?? null,
+      holdSequence: prev?.holdSequence ?? null,
+      doublePress: prev?.doublePress ?? null,
+      source: BUTTON_SOURCE.user,
+      extra: false,
     };
   }
 
@@ -313,23 +336,36 @@ export function createWizardView(section) {
     draft.buttons[key] = {
       ...prev,
       hold: command ? { deviceId: device.id, command: { name: command.name, functionId: command.functionId } } : null,
+      holdSequence: null,
+      source: BUTTON_SOURCE.user,
+    };
+  }
+
+  function setHoldSequence(key, sequence) {
+    const prev = draft.buttons[key];
+    if (!prev) return;
+    draft.buttons[key] = {
+      ...prev,
+      hold: sequence ? null : prev.hold ?? null,
+      holdSequence: sequence ? { sequenceId: String(sequence.sequenceId), name: String(sequence.name ?? "") } : null,
       source: BUTTON_SOURCE.user,
     };
   }
 
   function setPressMode(key, mode) {
     const prev = draft.buttons[key];
-    if (!prev?.command) return;
+    if (!prev?.command && !prev?.sequence) return;
     if (mode === "standard") {
-      draft.buttons[key] = { ...prev, hold: null, source: BUTTON_SOURCE.user };
-    } else if (mode === "oneShot") {
+      draft.buttons[key] = { ...prev, hold: null, holdSequence: null, source: BUTTON_SOURCE.user };
+    } else if (mode === "oneShot" && prev.command) {
       draft.buttons[key] = {
         ...prev,
         hold: { deviceId: prev.deviceId, command: { ...prev.command } },
+        holdSequence: null,
         source: BUTTON_SOURCE.user,
       };
     }
-    // Custom mode is set by picking a distinct Hold command in the Hold tab.
+    // Custom mode is set by picking a distinct Hold action in the Hold tab.
   }
 
   function isExtraKey(key) {
@@ -340,7 +376,8 @@ export function createWizardView(section) {
 
   function pressModeLabel(key) {
     const m = draft.buttons[key];
-    if (!m?.command?.name) return "";
+    if (!m?.command?.name && !m?.sequence) return "";
+    if (m.holdSequence) return `Hold: ${m.holdSequence.name || "sequence"}`;
     if (!m.hold?.command?.name) return "Standard";
     if (String(m.hold.deviceId) === String(m.deviceId) && String(m.hold.command?.name) === String(m.command?.name)) {
       return "One-shot";
@@ -571,7 +608,7 @@ export function createWizardView(section) {
   function buttonsStep() {
     const byId = devicesById();
     const roleIds = draft.roles.map((r) => String(r.deviceId));
-    const mapped = ALL_KEYS.filter((k) => draft.buttons[k]?.command?.name).length;
+    const mapped = ALL_KEYS.filter((k) => draft.buttons[k]?.command?.name || draft.buttons[k]?.sequence).length;
     const extraCount = ALL_KEYS.filter((k) => {
       const m = draft.buttons[k];
       return m?.command?.name && !roleIds.includes(String(m.deviceId));
@@ -584,19 +621,22 @@ export function createWizardView(section) {
       ${BUTTON_GROUPS.map(([group, keys]) => `${sectionLabel(group)}
         <div class="m-list">${keys.map((key) => {
           const m = draft.buttons[key];
-          const set = Boolean(m?.command?.name);
-          const extra = set && !roleIds.includes(String(m.deviceId));
-          const oneShot = set && m.hold?.command?.name
+          const set = Boolean(m?.command?.name || m?.sequence);
+          const extra = Boolean(m?.command?.name) && !roleIds.includes(String(m.deviceId));
+          const oneShot = Boolean(m?.command?.name) && m.hold?.command?.name
             && String(m.hold.deviceId) === String(m.deviceId)
             && String(m.hold.command?.name) === String(m.command?.name);
           return `<button type="button" class="m-row wiz-key" data-key="${key}" aria-haspopup="dialog">
               <span class="wiz-key-name">${escapeHtml(KEY_LABELS[key])}${extra ? ` <span class="chip" title="Not a member: the activity never turns this device on or off">Extra</span>` : ""}</span>
               <span class="wiz-key-value${set ? "" : " is-unset"}">
-                ${set
-                  ? `<span class="wiz-key-line"><span class="wiz-key-device">${escapeHtml(deviceLabel(byId, m.deviceId))}${extra ? " · extra control" : ""}</span><span class="wiz-key-cmd">&nbsp;· ${escapeHtml(m.command.name)}</span></span>`
-                  : "<span>Not set</span>"}
+                ${m?.sequence
+                  ? `<span class="wiz-key-line"><span class="wiz-key-device">Runs “${escapeHtml(m.sequence.name || "sequence")}”</span></span>`
+                  : set
+                    ? `<span class="wiz-key-line"><span class="wiz-key-device">${escapeHtml(deviceLabel(byId, m.deviceId))}${extra ? " · extra control" : ""}</span><span class="wiz-key-cmd">&nbsp;· ${escapeHtml(m.command.name)}</span></span>`
+                    : "<span>Not set</span>"}
                 ${set && oneShot ? `<span class="wiz-key-hold">One-shot (no hold repeat)</span>` : ""}
-                ${set && !oneShot && m.hold?.command?.name ? `<span class="wiz-key-hold">Hold: ${escapeHtml(m.hold.command.name)}</span>` : ""}
+                ${set && !oneShot && m.holdSequence ? `<span class="wiz-key-hold">Hold: Runs “${escapeHtml(m.holdSequence.name || "sequence")}”</span>` : ""}
+                ${set && !oneShot && !m.holdSequence && m.hold?.command?.name ? `<span class="wiz-key-hold">Hold: ${escapeHtml(m.hold.command.name)}</span>` : ""}
               </span>
             </button>`;
         }).join("")}</div>`).join("")}`;
@@ -620,7 +660,7 @@ export function createWizardView(section) {
       .map((id) => `waits ${seconds(delayOf(id))} after ${deviceLabel(byId, id)}`);
     const inputs = order.filter((id) => inputIn(draft.roles, id))
       .map((id) => `${deviceLabel(byId, id)} → ${inputIn(draft.roles, id)}`);
-    const mapped = ALL_KEYS.filter((k) => draft.buttons[k]?.command?.name).length;
+    const mapped = ALL_KEYS.filter((k) => draft.buttons[k]?.command?.name || draft.buttons[k]?.sequence).length;
     const changedByYou = changedKeys().length;
     return `${intro(
         editId ? `Save “${name}”?` : "Ready to save?",
@@ -942,10 +982,13 @@ export function createWizardView(section) {
     const devices = allDevices.length ? allDevices : [];
     const label = KEY_LABELS[key];
     const mapping = () => draft.buttons[key] ?? null;
+    const sequences = editId ? readActivitySequences(hub.state.config, String(editId), { remote: "16414" }) : [];
     let tab = "press";
     let query = "";
     const startDevice = () => {
       const m = mapping();
+      if (tab === "hold" && m?.holdSequence) return SEQUENCES_CHIP;
+      if (tab === "press" && m?.sequence) return SEQUENCES_CHIP;
       const want = tab === "hold"
         ? m?.hold?.deviceId || m?.deviceId
         : m?.deviceId || preferredDeviceForButtonKey(key, draft.roles);
@@ -985,7 +1028,8 @@ export function createWizardView(section) {
 
         function pressMode() {
           const m = mapping();
-          if (!m?.command?.name) return "unset";
+          if (!m?.command?.name && !m?.sequence) return "unset";
+          if (m.holdSequence) return "custom";
           if (!m.hold?.command?.name) return "standard";
           if (String(m.hold.deviceId) === String(m.deviceId) && String(m.hold.command?.name) === String(m.command?.name)) return "oneShot";
           return "custom";
@@ -995,20 +1039,25 @@ export function createWizardView(section) {
           const m = mapping();
           const byId = devicesById();
           $("[data-pick-clear]").innerHTML = m ? `<button type="button" class="btn btn-text is-destructive" data-pick="clear">Clear</button>` : "";
-          const extra = m && !roleIds.includes(String(m.deviceId)) ? " · Extra control (not powered by activity)" : "";
-          $("[data-pick-now]").textContent = m?.command?.name
-            ? `Now: ${deviceLabel(byId, m.deviceId)} · ${m.command.name}${m.hold?.command?.name ? ` · hold: ${m.hold.command.name}` : ""} (${mappingSourceLabel(m.source)}${extra ? ", extra" : ""})`
+          const extra = m?.command?.name && !roleIds.includes(String(m.deviceId)) ? " · Extra control (not powered by activity)" : "";
+          const pressText = m?.sequence
+            ? `Runs “${m.sequence.name || "sequence"}”`
+            : m?.command?.name ? `${deviceLabel(byId, m.deviceId)} · ${m.command.name}` : null;
+          const holdText = m?.holdSequence
+            ? `Runs “${m.holdSequence.name || "sequence"}”`
+            : m?.hold?.command?.name ? m.hold.command.name : null;
+          $("[data-pick-now]").textContent = pressText
+            ? `Now: ${pressText}${holdText ? ` · hold: ${holdText}` : ""} (${mappingSourceLabel(m.source)}${extra ? ", extra" : ""})`
             : "Not set yet.";
           const mode = pressMode();
-          $("[data-pick-mode]").innerHTML = m?.command?.name ? [
-            ["standard", "Standard (hold repeats)"],
-            ["oneShot", "One-shot (no double-toggle)"],
-            ["custom", "Hold is different"],
-          ].map(([v, t]) => `<button type="button" class="chip" data-pick-modebtn="${v}" aria-pressed="${mode === v}">${t}</button>`).join("") : "";
+          const modes = m?.sequence
+            ? [["standard", "Standard"], ["custom", "Hold is different"]]
+            : [["standard", "Standard (hold repeats)"], ["oneShot", "One-shot (no double-toggle)"], ["custom", "Hold is different"]];
+          $("[data-pick-mode]").innerHTML = pressText ? modes.map(([v, t]) => `<button type="button" class="chip" data-pick-modebtn="${v}" aria-pressed="${mode === v}">${t}</button>`).join("") : "";
           const hintEl = $("[data-pick-hint]");
           if (hintEl) {
-            if (!m?.command?.name) hintEl.textContent = "";
-            else if (isOneShotCommand(m.command.name)) {
+            if (!pressText) hintEl.textContent = "";
+            else if (m?.command?.name && isOneShotCommand(m.command)) {
               hintEl.textContent = mode === "oneShot"
                 ? "One-shot: fires exactly once even when held (self-long). Recommended for toggles."
                 : "Warning: this toggle double-fires when held ≥300ms unless One-shot is on.";
@@ -1022,12 +1071,15 @@ export function createWizardView(section) {
             b.setAttribute("aria-selected", String(b.dataset.pickTab === tab));
             if (b.dataset.pickTab === "hold") b.disabled = !m;
           });
-          $("[data-pick-chips]").innerHTML = devices.map((d) => {
-            const isMember = roleIds.includes(String(d.id));
-            const ha = !isMember && isHaDevice(d);
-            const tag = !isMember ? (ha ? " · HA" : " · extra") : "";
-            return `<button type="button" class="chip" data-pick-device="${escapeHtml(d.id)}" aria-pressed="${d.id === deviceId}" title="${isMember ? "Activity member" : "Extra control · not powered by activity"}">${escapeHtml(d.name)}${tag}</button>`;
-          }).join("");
+          $("[data-pick-chips]").innerHTML = [
+            ...devices.map((d) => {
+              const isMember = roleIds.includes(String(d.id));
+              const ha = !isMember && isHaDevice(d);
+              const tag = !isMember ? (ha ? " · HA" : " · extra") : "";
+              return `<button type="button" class="chip" data-pick-device="${escapeHtml(d.id)}" aria-pressed="${d.id === deviceId}" title="${isMember ? "Activity member" : "Extra control · not powered by activity"}">${escapeHtml(d.name)}${tag}</button>`;
+            }),
+            `<button type="button" class="chip" data-pick-device="${SEQUENCES_CHIP}" aria-pressed="${deviceId === SEQUENCES_CHIP}">Run a sequence</button>`,
+          ].join("");
           $("[data-pick-foot]").innerHTML = changedKeys().includes(key)
             ? `<button type="button" class="btn btn-text" data-pick="undo">Undo my change</button>`
             : "";
@@ -1035,22 +1087,36 @@ export function createWizardView(section) {
 
         function drawList() {
           const m = mapping();
-          const q = query.trim();
-          const current = tab === "hold" ? m?.hold : m;
+          const q = query.trim().toLowerCase();
           const check = icon("check", { cls: "pick-check", label: "Current" });
-          const matches = searchDeviceCommands(devices, deviceId, q);
+          const searchBox = content.querySelector("[data-pick-search]");
+          if (searchBox) searchBox.placeholder = deviceId === SEQUENCES_CHIP ? "Search sequences" : "Search commands";
+          const none = tab === "hold" && !q
+            ? `<button type="button" class="pick-row${m?.hold || m?.holdSequence ? "" : " is-current"}" data-pick-none><span>No hold action</span>${m?.hold || m?.holdSequence ? "" : check}</button>`
+            : "";
+          if (deviceId === SEQUENCES_CHIP) {
+            const currentSeq = tab === "hold" ? m?.holdSequence : m?.sequence;
+            const smatches = sequences.filter((s) => !q || s.name.toLowerCase().includes(q));
+            const srows = smatches.map((s) => {
+              const on = currentSeq && String(currentSeq.sequenceId) === String(s.sequenceId);
+              return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-pick-sequence="${escapeHtml(s.sequenceId)}"><span>${escapeHtml(s.name || `Sequence ${s.sequenceId}`)}</span>${on ? check : ""}</button>`;
+            });
+            $("[data-pick-list]").innerHTML = srows.length || none
+              ? none + srows.join("")
+              : `<p class="list-note">${sequences.length ? `Nothing matches “${escapeHtml(query.trim())}”.` : "No sequences in this activity yet."}</p>`;
+            return;
+          }
+          const current = tab === "hold" ? m?.hold : m;
+          const matches = searchDeviceCommands(devices, deviceId, query.trim());
           const rows = matches.map(({ device, command, index, label: rowLabel }) => {
             const on = current?.deviceId === device.id && current?.command?.name === command.name;
             return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-pick-chip="${escapeHtml(device.id)}" data-pick-command="${index}"><span>${escapeHtml(rowLabel)}</span>${on ? check : ""}</button>`;
           });
-          const none = tab === "hold" && !q
-            ? `<button type="button" class="pick-row${m?.hold ? "" : " is-current"}" data-pick-none><span>No hold action</span>${m?.hold ? "" : check}</button>`
-            : "";
           $("[data-pick-list]").innerHTML = !devices.length
             ? `<p class="list-note">Choose the activity's devices first.</p>`
             : rows.length || none
               ? none + rows.join("")
-              : `<p class="list-note">Nothing matches “${escapeHtml(q)}”.</p>`;
+              : `<p class="list-note">Nothing matches “${escapeHtml(query.trim())}”.</p>`;
         }
 
         // After a new tab or device, show the command in use, else the top.
@@ -1094,6 +1160,12 @@ export function createWizardView(section) {
             drawTop();
             drawList();
             showCurrent();
+            return;
+          }
+          const seqRow = event.target.closest("[data-pick-sequence]");
+          if (seqRow) {
+            const seq = sequences.find((s) => String(s.sequenceId) === seqRow.dataset.pickSequence);
+            if (seq) finish(() => (tab === "hold" ? setHoldSequence(key, seq) : setPressSequence(key, seq)));
             return;
           }
           const row = event.target.closest("[data-pick-command]");

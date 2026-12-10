@@ -49,9 +49,22 @@ while read -r hash name extra; do
 done < "$source/SHA256SUMS"
 verify_set "$source" "$source/SHA256SUMS" || fail "input files do not match SHA256SUMS"
 
-self_ns=$("$bb" readlink /proc/self/ns/mnt)
-init_ns=$("$bb" readlink /proc/1/ns/mnt)
-[ "$self_ns" != "$init_ns" ] || fail "run this script with k6-stage"
+# Sprint 2 (A1): never stage 6.18 for a 32 MB hub until its RAM fit is measured.
+mem_kb=0
+while read -r _k _v _rest; do [ "$_k" = "MemTotal:" ] && mem_kb=$_v; done < /proc/meminfo
+case "$mem_kb" in ''|*[!0-9]*) mem_kb=0 ;; esac
+[ "$mem_kb" -ge 40000 ] ||
+    fail "refusing to stage Linux 6.18 on a 32 MB hub (MemTotal ${mem_kb} kB); 32 MB support is unmeasured"
+# Sprint 2 (A4): /proc/self/ns/mnt does not exist on the stock 2.6.31 kernel. There,
+# k6-stage proves the private namespace with K6_STAGE_NS instead (it unshares before
+# exec, exactly as on 6.18); on newer kernels the namespace links must differ.
+if [ -r /proc/self/ns/mnt ]; then
+    self_ns=$("$bb" readlink /proc/self/ns/mnt)
+    init_ns=$("$bb" readlink /proc/1/ns/mnt)
+    [ "$self_ns" != "$init_ns" ] || fail "run this script with k6-stage"
+else
+    [ "${K6_STAGE_NS:-}" = 1 ] || fail "run this script with k6-stage"
+fi
 [ "$(cat /sys/class/mtd/mtd5/name)" = cache ] &&
     [ "$(cat /sys/class/mtd/mtd5/size)" = 5242880 ] || fail "mtd5 is not the stock cache partition"
 flags=$(cat /sys/class/mtd/mtd5/flags)
@@ -61,9 +74,9 @@ flags=$(cat /sys/class/mtd/mtd5/flags)
 # leaving a stale lock file or accepting a symlink from /tmp.
 exec 9</tmp
 "$bb" flock -n 9 || fail "another staging operation is running"
-if "$bb" grep -q "^$device " /proc/mounts; then
-    fail "the cache is already mounted outside the staging tool"
-fi
+# On a stock hub /cache (mtd5) is already mounted by the stock system. That mount is
+# outside this private namespace's control but harmless: our own mount below is private
+# to the staging namespace and is the only one we write through (Sprint 2, A4).
 store=$("$bb" mktemp -d /tmp/k6-store.XXXXXX) || fail "cannot create a mount point"
 mounted=0
 cleanup() {

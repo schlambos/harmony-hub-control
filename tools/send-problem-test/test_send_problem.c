@@ -8,7 +8,7 @@
 /* write_send_problem leaves pairing markers: keep them off the build host. */
 #define PAIRING_MARKER_DIR "/nonexistent-codex-send-problem-test/markers"
 #define main codex_webui_main
-#include "../../payload/source/codex_webui.c"
+#include "../webui_test_unity.c"
 #undef main
 
 static int failures, checks;

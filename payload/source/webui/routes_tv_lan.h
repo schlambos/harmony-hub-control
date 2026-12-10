@@ -1,0 +1,27 @@
+#ifndef WEBUI_ROUTES_TV_LAN_H
+#define WEBUI_ROUTES_TV_LAN_H
+
+#include "config_paths.h"
+
+void render_ha_devices_json(int fd, const struct request *req);
+void render_androidtv_devices_json(int fd, const struct request *req);
+void render_switch2_devices_json(int fd, const struct request *req);
+void render_webos_devices_json(int fd, const struct request *req);
+void render_home_control_devices_json(int fd);
+void render_home_control_remove_json(int fd, const struct request *req);
+void render_switch2_cmd_json(int fd, const struct request *req);
+void render_androidtv_proxy(int fd, const struct request *req, const char *method, const char *path);
+void render_androidtv_inputs_get(int fd, const struct request *req);
+void render_androidtv_inputs_set(int fd, const struct request *req);
+void render_androidtv_presets(int fd);
+void render_webos_proxy(int fd, const struct request *req, const char *method, const char *path);
+void read_ha_state_snapshot(
+    long *out_version,
+    int *out_stale,
+    char **out_states,
+    size_t *out_states_len
+);
+void render_ha_state_post_json(int fd, const struct request *req);
+void render_ha_state_get_json(int fd, const struct request *req);
+
+#endif /* WEBUI_ROUTES_TV_LAN_H */

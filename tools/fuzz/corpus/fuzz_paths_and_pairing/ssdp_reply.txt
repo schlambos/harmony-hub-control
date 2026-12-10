@@ -1,0 +1,4 @@
+HTTP/1.1 200 OK
+ST: urn:schemas-upnp-org:device:MediaRenderer:1
+USN: uuid:1234-5678::urn:schemas-upnp-org:device:MediaRenderer:1
+

@@ -3,9 +3,13 @@ on:
   pull_request:
     paths: ['Android/**', '.github/android/**', '.github/workflows/android.yml']
   push:
-    branches: [main]
+    branches: [main, next]
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: android-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   jvm:
     runs-on: ubuntu-24.04

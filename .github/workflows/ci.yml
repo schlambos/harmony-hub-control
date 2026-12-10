@@ -6,14 +6,15 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, next]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   suites:
@@ -47,12 +48,17 @@ jobs:
           apt-get update -q
           apt-get install -y -q --no-install-recommends \
             bzip2 ca-certificates file gcc git libc6-dev make patch \
-            python3 python3-pyelftools unzip wget xz-utils
+            python3 python3-pyelftools qemu-user unzip wget xz-utils
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Let git read the checkout inside the container
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Every pin matches its committed file
         run: python3 tools/ci/verify_pins.py
+      - name: Plugin ingress stays available across worker failures
+        run: |
+          cc -static -Os -o /tmp/plugin-fixture tools/plugins/fixture_worker.c
+          python3 tools/plugins/test_ingress.py --worker /tmp/plugin-fixture --production-layout \
+            qemu-mips payload/bin/plugin-service
       - name: Cache the toolchain and source tarballs
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -70,6 +76,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rebuild-output
+          retention-days: ${{ github.event_name == 'pull_request' && 3 || 14 }}
           path: |
             build/output/
             build/toolchains/build.log
@@ -88,6 +95,47 @@ jobs:
       # runs with a real 3.10 so 3.12-only syntax can't ship (docs/CI.md).
       - name: Every user-run Python file compiles on 3.10
         run: python3 tools/ci/check_python_floor.py
+
+  fuzz-smoke:
+    name: Fuzz smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check whether webui or fuzz sources changed
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            range="${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}"
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            range="${{ github.event.before }}...${{ github.sha }}"
+          else
+            range=""
+          fi
+          if [ -z "$range" ] || git diff --name-only "$range" | grep -Eq '^(payload/source/webui/|tools/fuzz/|\.github/workflows/(ci|fuzz-nightly)\.yml)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "No webui/fuzz changes; skipping fuzz smoke."
+          fi
+      - name: Install clang
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends clang
+      - name: Run fuzz smoke (25s per target, about 3 minutes)
+        if: steps.filter.outputs.run == 'true'
+        run: sh tools/fuzz/run_fuzz.sh --time 25
+      - name: Keep crash files
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-smoke-crashes
+          retention-days: ${{ github.event_name == 'pull_request' && 3 || 14 }}
+          path: build/fuzz/crashes/
+          if-no-files-found: ignore
 
   web-gateway:
     name: Web gateway (Python 3.15)

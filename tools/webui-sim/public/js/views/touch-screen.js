@@ -43,6 +43,7 @@ import {
   saveOutcome,
   saveTouchWithRebase,
   setCommand,
+  setIcon,
   setLabel,
   setLongCommand,
   setPressMode,
@@ -73,6 +74,13 @@ import {
   isHaDevice,
   sortPickerDevices,
 } from "./remote-model.js";
+import {
+  cleanFunctionId,
+  openScreenIconPicker,
+  screenIcon,
+  screenIconTile,
+  wireScreenIconTiles,
+} from "./screen-icons.js";
 
 /* A save publishes a new revision, and the Touch syncs by itself when it
    sees it. Its own Sync menu asks the cloud and fails offline. */
@@ -233,7 +241,7 @@ export function createTouchScreenView(section) {
   }
 
   function pressModeSummary(row) {
-    if (row.action?.kind !== "command") return "";
+    if (row.action?.kind !== "command" && row.action?.kind !== "sequence") return "";
     if (row.pressMode === "oneShot") return " · One-shot";
     if (row.pressMode === "custom" && row.longPress) return ` · Hold: ${longSummary(row.longPress)}`;
     return "";
@@ -358,14 +366,14 @@ export function createTouchScreenView(section) {
             .map((t) => {
               const theirs = twinRow(t, r.buttonKey);
               if (!theirs) return ` · Not on ${twinName(t)}`;
-              return ` · On ${twinName(t)}: ${theirs.action?.kind === "command" ? actionSummary(theirs.action) + pressModeSummary(theirs) : "something else"}`;
+              return ` · On ${twinName(t)}: ${theirs.action?.kind === "command" || theirs.action?.kind === "sequence" ? actionSummary(theirs.action) + pressModeSummary(theirs) : "something else"}`;
             }).join("")
           : "";
         return `<div class="m-row touch-row">
             <button type="button" class="touch-main" data-hedit="${escapeHtml(r.buttonKey)}" aria-haspopup="dialog">
               <span class="m-row-text">
                 <span class="m-row-title">${escapeHtml(r.buttonKey)}${extra ? ` <span class="chip">Extra</span>` : ""}${own ? ` <span class="chip">This remote only</span>` : ""}</span>
-                <span class="m-row-sub">${escapeHtml(r.action?.kind === "command" ? actionSummary(r.action) + mode : "Not set")}${extra ? " · extra control" : ""}${escapeHtml(twinNote)}</span>
+                <span class="m-row-sub">${escapeHtml(r.action?.kind === "command" || r.action?.kind === "sequence" ? actionSummary(r.action) + mode : "Not set")}${extra ? " · extra control" : ""}${escapeHtml(twinNote)}</span>
               </span>
             </button>
             <button type="button" class="icon-btn" data-hremove="${escapeHtml(r.buttonKey)}" aria-label="Remove ${escapeHtml(r.buttonKey)}" ${saving ? " disabled" : ""}>${icon("delete_outlined")}</button>
@@ -391,14 +399,14 @@ export function createTouchScreenView(section) {
       ? `${sectionLabel(shownTwins().length > 1 ? "Only on other remotes" : "Only on the other remote")}
         <div class="m-list">${theirsOnly.map(({ row, key, twin }) => {
           const where = shownTwins().length > 1 ? ` · on ${twinName(twin)}` : "";
-          return row.action?.kind === "command"
+          return row.action?.kind === "command" || row.action?.kind === "sequence"
             ? `<div class="m-row touch-row"><button type="button" class="touch-main" data-htwin="${escapeHtml(key)}" aria-haspopup="dialog">
               <span class="m-row-text"><span class="m-row-title">${escapeHtml(key)}</span>
               <span class="m-row-sub">${escapeHtml(`${actionSummary(row.action)}${pressModeSummary(row)}${where} · not on this remote`)}</span></span></button></div>`
             : `<div class="m-row touch-row is-locked"><span class="m-row-text"><span class="m-row-title">${escapeHtml(key)}</span>
               <span class="m-row-sub">${escapeHtml(`${actionSummary(row.action)} · set it on ${twinName(twin)}`)}</span></span></div>`;
         }).join("")}</div>
-        ${theirsOnly.some(({ row }) => row.action?.kind === "command")
+        ${theirsOnly.some(({ row }) => row.action?.kind === "command" || row.action?.kind === "sequence")
           ? `<button type="button" class="btn btn-outlined" data-act="htake"${saving ? " disabled" : ""}>Add these here too</button>`
           : ""}`
       : "";
@@ -540,6 +548,12 @@ export function createTouchScreenView(section) {
     };
   }
 
+  /* The icons the remote draws for a button (#310): a preview grid in its
+     own sheet over the button sheet. */
+  function openIconPicker({ current, onPick }) {
+    return openScreenIconPicker({ current, onPick });
+  }
+
   function openSoftButtonSheet(key) {
     sheet?.close();
     const row = key ? softDraft.rows.find((r) => r.key === key) : null;
@@ -549,6 +563,8 @@ export function createTouchScreenView(section) {
     let pick = row?.action.kind === "command"
       ? { deviceId: row.action.deviceId, command: row.action.command, functionId: row.action.functionId }
       : null;
+    // The icon the button shows; picking a command again resets it to that command's own.
+    let iconId = pick ? cleanFunctionId(pick.functionId) : 0;
     let pressMode = row?.pressMode ?? (pick ? recommendedPressMode(pick.command) : "standard");
     let longPick = row?.longPress ? { ...row.longPress } : null;
     const longActivities = hub.activities();
@@ -582,6 +598,12 @@ export function createTouchScreenView(section) {
               <div class="wiz-field">
                 <label for="touchLabel">Label on the remote</label>
                 <input id="touchLabel" maxlength="${LABEL_MAX}" autocomplete="off" value="${escapeHtml(label)}">
+              </div>
+              <div class="wiz-field">
+                <span class="wiz-label" id="touchIconLabel">Icon on the remote</span>
+                <button type="button" class="btn btn-outlined touch-icon" data-pick-icon aria-labelledby="touchIconLabel"${pick ? "" : " disabled"}>
+                  <span data-pick-icon-tile></span><span data-pick-icon-name></span>
+                </button>
               </div>
               <p class="pick-now" data-pick-now></p>
               <div class="m-chips" role="group" aria-label="Press behaviour" data-pick-mode></div>
@@ -618,6 +640,14 @@ export function createTouchScreenView(section) {
             const tag = member ? "" : isHaDevice(d) ? " · HA" : " · extra";
             return `<button type="button" class="chip" data-pick-device="${escapeHtml(d.id)}" aria-pressed="${d.id === deviceId}">${escapeHtml(d.name)}${tag}</button>`;
           }).join("");
+          // The icon button: what the remote draws for this button now.
+          const iconButton = $("[data-pick-icon]");
+          iconButton.disabled = !pick;
+          const tile = $("[data-pick-icon-tile]");
+          tile.innerHTML = screenIconTile(iconId);
+          wireScreenIconTiles(tile);
+          const chosen = screenIcon(iconId);
+          $("[data-pick-icon-name]").textContent = chosen ? `${chosen.name} (${chosen.id})` : "No icon";
           // Separate Hold needs a distinct hold command before the button can be saved.
           $('[data-sheet="done"]').disabled = !label.trim() || !(pick || row) || (pressMode === "custom" && !longPick);
           drawLong();
@@ -672,7 +702,7 @@ export function createTouchScreenView(section) {
               const on = longPick?.kind === "sequence" && longPick.sequenceId === s.sequenceId;
               const title = s.name || `Sequence ${s.sequenceId}`;
               return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-long-sequence="${escapeHtml(s.sequenceId)}"><span>${escapeHtml(title)}</span></button>`;
-            }).join("") || `<p class="list-note">${longSequences.length ? "No matching sequences." : "No sequences in this activity yet. Create one in the Android app."}</p>`;
+            }).join("") || `<p class="list-note">${longSequences.length ? "No matching sequences." : "No sequences in this activity yet. Create one in the Android app, under Buttons & sequences."}</p>`;
           } else {
             const lmatches = searchDeviceCommands(devices, longChip, longQuery);
             $("[data-long-list]").innerHTML = lmatches.map(({ device, command, label: rowLabel }) => {
@@ -688,7 +718,7 @@ export function createTouchScreenView(section) {
           const matches = searchDeviceCommands(devices, deviceId, q);
           const rows = matches.map(({ device, command, index, label: rowLabel }) => {
             const on = pick?.deviceId === device.id && pick?.command === command.name;
-            const shot = isOneShotCommand(command.name) ? " · 1-shot" : "";
+            const shot = isOneShotCommand(command) ? " · 1-shot" : "";
             return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-pick-chip="${escapeHtml(device.id)}" data-pick-command="${index}"><span>${escapeHtml(rowLabel)}${shot}</span>${on ? check : ""}</button>`;
           });
           $("[data-pick-list]").innerHTML = !devices.length
@@ -702,7 +732,7 @@ export function createTouchScreenView(section) {
         function done() {
           const ok = applySoft((d) => {
             if (!row) {
-              return addButton(d, { label, ...pick, pressMode, longPress: longPick });
+              return addButton(d, { label, ...pick, functionId: iconId, pressMode, longPress: longPick });
             }
             let next = setLabel(d, row.key, label);
             if (pick) {
@@ -713,6 +743,8 @@ export function createTouchScreenView(section) {
               else if (pressMode === "custom" && longPick) {
                 next = setPressMode(next, row.key, "custom", longPick);
               }
+              // Last, so the long press carries the icon too when it runs the same command.
+              next = setIcon(next, row.key, iconId);
             } else if (pressMode) {
               try {
                 if (pressMode === "standard") next = setPressMode(next, row.key, "standard");
@@ -725,6 +757,10 @@ export function createTouchScreenView(section) {
         }
 
         content.addEventListener("click", (event) => {
+          if (event.target.closest("[data-pick-icon]")) {
+            openIconPicker({ current: iconId, onPick: (id) => { iconId = id; drawTop(); } });
+            return;
+          }
           const modeBtn = event.target.closest("[data-mode]");
           if (modeBtn) {
             pressMode = modeBtn.dataset.mode;
@@ -800,7 +836,9 @@ export function createTouchScreenView(section) {
             if (!command) return;
             deviceId = device.id;
             pick = { deviceId: device.id, command: command.name, functionId: command.functionId ?? 0 };
-            pressMode = recommendedPressMode(command.name);
+            // A new command starts with its own icon; the owner can pick another.
+            iconId = cleanFunctionId(command.functionId);
+            pressMode = recommendedPressMode(command);
             if (pressMode === "oneShot") longPick = { kind: "command", deviceId: device.id, command: command.name, functionId: command.functionId ?? 0 };
             else if (pressMode === "standard") longPick = null;
             if (!labelTouched) {
@@ -858,7 +896,11 @@ export function createTouchScreenView(section) {
     const keys = hardKeysFor(remote);
     let key = (from && buttonKey) || existing?.buttonKey || keys.find((k) => !hardRows.some((r) => r.buttonKey === k)) || "VolumeUp";
     let pick = start?.action?.kind === "command" ? { ...start.action } : null;
+    // A sequence press (#369): runs on tap, on any remote with hard keys.
+    let seqPick = start?.action?.kind === "sequence" ? { ...start.action } : null;
+    let seqList = Boolean(seqPick); // the press list shows sequences (the "Run a sequence" chip)
     let pressMode = start?.pressMode ?? (pick ? recommendedPressMode(pick.command) : "standard");
+    if (seqPick && pressMode === "oneShot") pressMode = "standard";
     let longPick = start?.longPress ? { ...start.longPress } : null;
     const longActivities = hub.activities();
     const longSequences = readActivitySequences(hub.state.config, activityId, { remote });
@@ -905,16 +947,35 @@ export function createTouchScreenView(section) {
         const scroller = $("[data-pick-scroll-area]");
         let q = "";
         function draw() {
-          $("[data-h-now]").textContent = pick ? `${key}: ${pick.deviceId} · ${pick.command}${pressMode === "oneShot" ? " (One-shot)" : pressMode === "custom" && longPick ? ` + Hold ${longSummary(longPick)}` : ""}` : `${key}: not set`;
-          $("[data-h-mode]").innerHTML = pick ? [["standard", "Standard"], ["oneShot", "One-shot"], ["custom", "Custom Hold"]].map(([v, t]) => `<button type="button" class="chip" data-h-modebtn="${v}" aria-pressed="${pressMode === v}">${t}</button>`).join("") : "";
-          $("[data-h-devices]").innerHTML = devices.map((d) => `<button type="button" class="chip" data-h-dev="${escapeHtml(d.id)}" aria-pressed="${d.id === deviceId}">${escapeHtml(d.name)}${ids.includes(String(d.id)) ? "" : " · extra"}</button>`).join("");
-          const matches = searchDeviceCommands(devices, deviceId, q);
-          $("[data-h-list]").innerHTML = matches.map(({ device, command, label: rowLabel }) => {
-            const on = pick?.deviceId === device.id && pick?.command === command.name;
-            return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-h-chip="${escapeHtml(device.id)}" data-h-cmd="${escapeHtml(command.name)}"><span>${escapeHtml(rowLabel)}${isOneShotCommand(command.name) ? " · 1-shot" : ""}</span></button>`;
-          }).join("") || `<p class="list-note">No commands.</p>`;
+          $("[data-h-now]").textContent = seqPick
+            ? `${key}: Runs “${seqPick.name || "sequence"}”${pressMode === "custom" && longPick ? ` + Hold ${longSummary(longPick)}` : ""}`
+            : pick ? `${key}: ${pick.deviceId} · ${pick.command}${pressMode === "oneShot" ? " (One-shot)" : pressMode === "custom" && longPick ? ` + Hold ${longSummary(longPick)}` : ""}` : `${key}: not set`;
+          const modes = seqPick
+            ? [["standard", "Standard"], ["custom", "Custom Hold"]]
+            : [["standard", "Standard"], ["oneShot", "One-shot"], ["custom", "Custom Hold"]];
+          $("[data-h-mode]").innerHTML = (pick || seqPick) ? modes.map(([v, t]) => `<button type="button" class="chip" data-h-modebtn="${v}" aria-pressed="${pressMode === v}">${t}</button>`).join("") : "";
+          $("[data-h-devices]").innerHTML = [
+            ...devices.map((d) => `<button type="button" class="chip" data-h-dev="${escapeHtml(d.id)}" aria-pressed="${!seqList && d.id === deviceId}">${escapeHtml(d.name)}${ids.includes(String(d.id)) ? "" : " · extra"}</button>`),
+            `<button type="button" class="chip" data-h-dev="${SEQUENCES_CHIP}" aria-pressed="${seqList}">Run a sequence</button>`,
+          ].join("");
+          const hsearch = $("[data-h-search]");
+          if (hsearch) hsearch.placeholder = seqList ? "Search sequences" : "Search commands";
+          if (seqList) {
+            const lq = q.trim().toLowerCase();
+            const smatches = longSequences.filter((s) => !lq || s.name.toLowerCase().includes(lq));
+            $("[data-h-list]").innerHTML = smatches.map((s) => {
+              const on = seqPick && String(seqPick.sequenceId) === String(s.sequenceId);
+              return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-h-seq="${escapeHtml(s.sequenceId)}"><span>${escapeHtml(s.name || `Sequence ${s.sequenceId}`)}</span></button>`;
+            }).join("") || `<p class="list-note">${longSequences.length ? "No matching sequences." : "No sequences in this activity yet. Create one in the Android app, under Buttons & sequences."}</p>`;
+          } else {
+            const matches = searchDeviceCommands(devices, deviceId, q);
+            $("[data-h-list]").innerHTML = matches.map(({ device, command, label: rowLabel }) => {
+              const on = pick?.deviceId === device.id && pick?.command === command.name;
+              return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-h-chip="${escapeHtml(device.id)}" data-h-cmd="${escapeHtml(command.name)}"><span>${escapeHtml(rowLabel)}${isOneShotCommand(command.name) ? " · 1-shot" : ""}</span></button>`;
+            }).join("") || `<p class="list-note">No commands.</p>`;
+          }
           // Custom Hold needs a distinct hold action before the key can be saved.
-          $('[data-h="done"]').disabled = !pick || (pressMode === "custom" && !longPick);
+          $('[data-h="done"]').disabled = !(pick || seqPick) || (pressMode === "custom" && !longPick);
           drawLong();
           $("[data-h-twin]").innerHTML = twinMarkup();
         }
@@ -922,7 +983,7 @@ export function createTouchScreenView(section) {
            typing in its search field keeps focus and its text. */
         function drawLong() {
           const longBox = $("[data-h-long]");
-          if (pressMode !== "custom" || !pick) {
+          if (pressMode !== "custom" || !(pick || seqPick)) {
             longBox.style.display = "none";
             return;
           }
@@ -966,7 +1027,7 @@ export function createTouchScreenView(section) {
               const on = longPick?.kind === "sequence" && longPick.sequenceId === s.sequenceId;
               const title = s.name || `Sequence ${s.sequenceId}`;
               return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-h-long-sequence="${escapeHtml(s.sequenceId)}"><span>${escapeHtml(title)}</span></button>`;
-            }).join("") || `<p class="list-note">${longSequences.length ? "No matching sequences." : "No sequences in this activity yet. Create one in the Android app."}</p>`;
+            }).join("") || `<p class="list-note">${longSequences.length ? "No matching sequences." : "No sequences in this activity yet. Create one in the Android app, under Buttons & sequences."}</p>`;
           } else {
             const lmatches = searchDeviceCommands(devices, longChip, longQuery);
             $("[data-h-long-list]").innerHTML = lmatches.map(({ device, command, label: rowLabel }) => {
@@ -982,13 +1043,13 @@ export function createTouchScreenView(section) {
           if (!having.length) {
             return `<p class="wiz-hint">${shown.length > 1 ? "The other remotes have" : "The other remote has"} no ${escapeHtml(key)} key, so this one is this remote's alone.</p>`;
           }
-          const mine = pick ? { action: pick, pressMode, longPress: longPick, doublePress: start?.doublePress ?? null } : null;
+          const mine = (pick || seqPick) ? { action: seqPick ?? pick, pressMode, longPress: longPick, doublePress: start?.doublePress ?? null } : null;
           const lines = having.map((t) => {
             const theirs = twinRow(t, key);
             const now = theirs
-              ? `On ${twinName(t)}: ${theirs.action?.kind === "command" ? actionSummary(theirs.action) + pressModeSummary(theirs) : "something else"}`
+              ? `On ${twinName(t)}: ${theirs.action?.kind === "command" || theirs.action?.kind === "sequence" ? actionSummary(theirs.action) + pressModeSummary(theirs) : "something else"}`
               : `Not set on ${twinName(t)}`;
-            const use = !sameKey(mine, theirs) && theirs?.action?.kind === "command"
+            const use = !sameKey(mine, theirs) && (theirs?.action?.kind === "command" || theirs?.action?.kind === "sequence")
               ? ` <button type="button" class="btn btn-text btn-sm" data-h-theirs="${escapeHtml(t.remote)}">Use it here</button>`
               : "";
             return `<p class="wiz-hint">${escapeHtml(now)}.${use}</p>`;
@@ -1009,13 +1070,32 @@ export function createTouchScreenView(section) {
           }
           const dc = ev.target.closest("[data-h-dev]");
           if (dc) {
-            deviceId = dc.dataset.hDev;
+            if (dc.dataset.hDev === SEQUENCES_CHIP) {
+              seqList = true;
+            } else {
+              deviceId = dc.dataset.hDev;
+              seqList = false;
+              seqPick = null;
+              if (pressMode === "oneShot" && !pick) pressMode = "standard";
+            }
             if (q) {
               q = "";
               $("[data-h-search]").value = "";
             }
             draw();
             showPressedChip(content.querySelector(".pick-top"));
+            return;
+          }
+          const seqRow = ev.target.closest("[data-h-seq]");
+          if (seqRow) {
+            const seq = longSequences.find((s) => s.sequenceId === seqRow.dataset.hSeq);
+            if (seq) {
+              seqPick = { kind: "sequence", sequenceId: seq.sequenceId, name: seq.name ?? "" };
+              pick = null;
+              seqList = true;
+              if (pressMode === "oneShot") pressMode = "standard";
+              draw();
+            }
             return;
           }
           const ldc = ev.target.closest("[data-h-long-device]");
@@ -1063,11 +1143,20 @@ export function createTouchScreenView(section) {
           const use = ev.target.closest("[data-h-theirs]");
           if (use) {
             const theirs = twinRow(twins.find((t) => t.remote === use.dataset.hTheirs), key);
-            if (theirs?.action?.kind === "command") {
-              pick = { ...theirs.action };
+            if (theirs?.action?.kind === "command" || theirs?.action?.kind === "sequence") {
+              if (theirs.action.kind === "sequence") {
+                seqPick = { ...theirs.action };
+                pick = null;
+                seqList = true;
+              } else {
+                pick = { ...theirs.action };
+                seqPick = null;
+                seqList = false;
+              }
               pressMode = theirs.pressMode ?? "standard";
+              if (seqPick && pressMode === "oneShot") pressMode = "standard";
               longPick = theirs.longPress ? { ...theirs.longPress } : null;
-              if (devices.some((d) => d.id === pick.deviceId)) deviceId = pick.deviceId;
+              if (pick && devices.some((d) => d.id === pick.deviceId)) deviceId = pick.deviceId;
               if (longPick?.kind === "activity") longChip = ACTIVITIES_CHIP;
               else if (longPick?.kind === "sequence") longChip = SEQUENCES_CHIP;
               else if (devices.some((d) => d.id === longPick?.deviceId)) longChip = longPick.deviceId;
@@ -1082,16 +1171,19 @@ export function createTouchScreenView(section) {
             const c = dev?.commands.find((x) => x.name === cmd.dataset.hCmd);
             if (c) {
               deviceId = dev.id;
+              seqPick = null;
+              seqList = false;
               pick = { kind: "command", deviceId: dev.id, command: c.name, functionId: c.functionId ?? 0 };
-              pressMode = recommendedPressMode(c.name);
+              pressMode = recommendedPressMode(c);
               longPick = pressMode === "oneShot" ? { ...pick } : null;
               draw();
             }
             return;
           }
           const act = ev.target.closest("[data-h]")?.dataset.h;
-          if (act === "done" && pick) {
-            const row = { key, buttonKey: key, buttonId: existing?.buttonId ?? null, action: pick, pressMode, longPress: longPick, doublePress: start?.doublePress ?? null, extra: !ids.includes(String(pick.deviceId)), locked: false };
+          if (act === "done" && (pick || seqPick)) {
+            const action = seqPick ?? pick;
+            const row = { key, buttonKey: key, buttonId: existing?.buttonId ?? null, action, pressMode, longPress: longPick, doublePress: start?.doublePress ?? null, extra: action.kind === "command" ? !ids.includes(String(action.deviceId)) : false, locked: false };
             // A renamed key leaves the other remotes' old key only if they were alike.
             if (existing && key !== buttonKey) applyToTwins(buttonKey, existing, null, all && mirrors(buttonKey));
             applyToTwins(key, hardRows.find((r) => r.buttonKey === key) ?? null, row, all);
@@ -1413,7 +1505,7 @@ export function createTouchScreenView(section) {
     else if (act === "hadd") openHardSheet(null);
     else if (act === "htake") {
       for (const { row, key } of twinOnlyRows()) {
-        if (row.action?.kind !== "command") continue;
+        if (row.action?.kind !== "command" && row.action?.kind !== "sequence") continue;
         hardRows.push({ ...structuredClone(row), key, buttonKey: key, buttonId: null });
       }
       hardRows.sort((a, b) => a.buttonKey.localeCompare(b.buttonKey));

@@ -171,10 +171,11 @@ check_zig "WEBUI_ZIG" "$WEBUI_ZIG" "$WEBUI_ZIG_SHA256" "$WEBUI_ZIG_FINGERPRINT"
 
 (
   cd "$REPO_ROOT"
+  # shellcheck disable=SC2046
   "$WEBUI_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
-    -I payload/source \
+    -I payload/source -I payload/source/webui \
     -o build/output/codex_webui \
-    payload/source/codex_webui.c
+    $(cat payload/source/webui/SOURCES)
 )
 check_pin codex_webui "$OUT/codex_webui"
 
@@ -211,9 +212,15 @@ check_zig "OFFICIAL_ZIG" "$OFFICIAL_ZIG" "$OFFICIAL_ZIG_SHA256" "$OFFICIAL_ZIG_F
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_flash_free \
     payload/source/codex_flash_free.c
+  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -DSEMANTIC_JSON_MAX_NODES=2048 -DSEMANTIC_JSON_MAX_DEPTH=16 \
+    -I payload/source -I payload/source/webui -o build/output/plugin-service \
+    payload/source/plugins/ingress.c payload/source/plugins/supervisor.c payload/source/plugins/package.c \
+    payload/source/plugins/wire.c payload/source/plugins/store.c payload/source/webui/semjson.c
 )
 
-for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free; do
+for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free plugin-service; do
   check_pin "$_zig_bin" "$OUT/$_zig_bin"
 done
 
@@ -350,7 +357,7 @@ check_pin dropbearmulti "$OUT/dropbearmulti"
 cd "$OUT"
 ln -sf dropbearmulti dropbear
 ln -sf dropbearmulti dropbearkey
-BIN_LIST="busybox-extra codex_androidtv codex_bt_pair_agent codex_bthid_keyboard codex_dhcpd codex_hal_ltcp codex_hbus codex_portal codex_usbeth codex_webos codex_webui dropbearmulti"
+BIN_LIST="busybox-extra codex_androidtv codex_bt_pair_agent codex_bthid_keyboard codex_dhcpd codex_hal_ltcp codex_hbus codex_portal codex_usbeth codex_webos codex_webui dropbearmulti plugin-service"
 # shellcheck disable=SC2086
 md5sum $BIN_LIST > MD5SUMS
 # shellcheck disable=SC2086

@@ -1,5 +1,77 @@
 # Linux 6.18 for Hub 2 with stock userland
 
+## Sprint 2: review fixes, USB host/Ethernet/storage, 5 GHz and BLE dongles (k6s2)
+
+One image (`harmony-hub-k6s2.uImage`, TAG `k6s2`) with:
+
+- **A1 memory:** the DTS no longer hard-codes `mem=64M`;
+  `CONFIG_MIPS_CMDLINE_DTB_EXTEND` appends U-Boot's command line, so its `mem=`
+  sizes RAM on 32 MB and 64 MB hubs alike. `stage-module-set.sh` refuses to stage
+  6.18 on a 32 MB hub until its RAM fit is measured.
+- **A2 USB port:** normal boot starts as gadget and loads gadgetfs, so stock
+  `usbhid` owns the port as `046d:c129` and the Setup Wizard's USB steps work.
+  The serial gadget (`g_serial`) stays in the verified core set but `/init`
+  skips it on a normal boot; recovery loads it and its getty asks for a login
+  (no passwordless root shell). Host mode is owned by
+  `payload/scripts/usb_port_service.sh` (see below).
+- **A3 `/dev/rffw`:** `harmony_cc2544` also registers the stock firmware node.
+  It implements the TI debug-port protocol from the stock module (chip-id
+  gated; page erase/program with verify; `erase` = chip erase; read dumps
+  flash 0x0000-0x6fff), transcribed from `re/ghidra/c/cc2544_ko.c`.
+- **A4 staging on stock:** `stage-module-set.sh` works on a stock 2.6.31 hub:
+  no `/proc/self/ns/mnt` there, so `k6-stage` proves its private namespace
+  with `K6_STAGE_NS=1`, and an already-mounted stock `/cache` no longer
+  aborts staging.
+- **A5 factory reset:** with U-Boot's `factoryreset` flag now reaching `/init`
+  (Pair held at power-on), it erases `mtd4` and `mtd5` the stock way and stops
+  in recovery so the module store can be staged again.
+- **A6 `/cache` in RAM:** `/init` mounts a tmpfs at `/cache` in the running
+  system, so crash logs and OTA staging never write `mtd4`. USB storage, when
+  present, is an additional sink offered by the storage service.
+- **A8.1 pstore:** `CONFIG_PSTORE_RAM` with console capture on the DTS ramoops
+  reservation; `/init` mounts it at `/sys/fs/pstore`.
+- **A8.4 idle CPU:** `CONFIG_NO_HZ_IDLE` (Hub 2 measured 285 timer IRQ/s and
+  133 RCU softirq/s at idle on k6s1e).
+- **A8.5 jitterentropy:** dropped from the module set (built only because
+  `CRYPTO_DRBG` selects it; it fails to load here and nothing needs it).
+
+**Dongle set.** USB Ethernet (`r8152`, `asix`, `ax88179_178a`, `cdc_ether`,
+`cdc_ncm`), USB storage (`sd_mod`, `usb_storage`, VFAT + ext4), the MT7610U/
+MT7612U 5 GHz driver (`mt76x0u`/`mt76x2u`) and `btusb` (Realtek only) are a
+second, optional set: `out/k6s2-dongle-modules.tar`, staged on `mtd5` under
+`/kernel6/dongle/<id>` with `tools/stage-dongle-set.sh`. It carries the
+owner-approved firmware (`mediatek/mt7610u.bin`, `regulatory.db`,
+`rtl_bt/rtl8761bu_fw.bin`, `rtl_bt/rtl8761bu_config.bin`; pinned commits and
+SHA-256 in `build.sh`). The hub boots, associates and reaches recovery with
+the dongle set missing, late, removed or corrupt; core networking never
+depends on it. Modules shared with the core set (mac80211, usbcore) stay in
+the core set.
+
+**Port service** (`payload/scripts/usb_port_service.sh`, 6.18 only):
+`ensure-host` applies the port policy (gadget by default; host only in
+`host` mode, or in `auto` when a host feature is enabled and no PC configured
+the gadget in 15 s; powered OTG Y-adapter, everything connected before
+power-on). `eth` loads the Ethernet drivers and runs DHCP, preferring the
+wired route while Wi-Fi stays associated as the safety net (on 6.18
+`usb_eth_service.sh start` delegates here). `storage` mounts the first USB
+partition at `/mnt/usb-storage` (`noexec,nosuid,nodev`, never auto-executed).
+`wifi` promotes the dongle to `ath0` and renames the built-in radio `ath9`
+(fallback/recovery AP; `recovery_ap.sh` prefers `ath9` when present).
+`ble` loads `btusb` only after `hci0` exists, so the dongle comes up as
+`hci1` and is kept down for the future NimBLE daemon; `hal`'s `hci0` is
+untouched. The NimBLE `codex_ble` daemon is a later sprint.
+
+**GPL (H).** A release carrying this image must ship, for the exact build:
+the Linux 6.18.65 tarball and notices, patches 0001-0008, `drivers/`
+sources, the DTS, `initramfs/` sources, the final `.config` plus
+`sprint1b/sprint1b-size/sprint1c/sprint1e/sprint2` fragments,
+`ksyms-extmod.txt`, `build.sh`/`docker.sh`/`Dockerfile`, `validate.py`,
+the staging tools and this README; the pinned wpa_supplicant/musl/libnl-tiny
+sources for the supplicant; and the firmware licences
+(`LICENSES/LICENCE.mediatek`, `LICENSES/LICENCE.rtlwifi_firmware.txt` from
+linux-firmware at the pinned commit, ISC for wireless-regdb) next to the
+dongle set. See "Licence and credit" below.
+
 ## Sprint 1g: versioned modules on `mtd5`
 
 `build.sh hub` produces `out/k6s1e-modules.tar` alongside the uImage. The
@@ -25,6 +97,35 @@ key-only Dropbear. `/var/k6-module-store-unavailable` names the expected
 set. Stock services and installs are disabled in this mode; `mtd4` is
 available at `/mnt/mtd4`. If its Wi-Fi configuration or SSH keys cannot be
 read, use serial recovery. No modules from another build are loaded.
+
+### WPA3/PMF supplicant (wolfSSL backend)
+
+The module-store supplicant (`normal` and `ap` variants in `build.sh`) is
+built with `CONFIG_TLS=wolfssl`, `CONFIG_SAE=y` and `CONFIG_AP=y` against
+pinned wolfSSL 5.9.4 (GPLv3; see `third_party/wolfssl-5.9.4/` in the hub
+repo for the corresponding-source entry). Stripped it is 1,253,548 bytes,
+about 264 KB larger than the previous internal-TLS WPA2-only build;
+staging the set that carries it costs correspondingly more mtd5 space, so
+preflight the free space before staging. The embedded rescue supplicant
+stays internal-TLS and WPA2-only on purpose: when the store cannot be
+used, recovery still has a known-good WPA2 stack **that cannot read an
+SAE profile**. A hub saved with WPA3-only therefore relies on the
+button-started recovery hotspot (the Melodious recovery AP above) when
+its network fails; the web/portal Wi-Fi pages say so when WPA3-only is
+picked. Transition-mode profiles keep a PSK too, but the rescue parser
+rejects a file that mentions `sae_password`/`key_mgmt=... SAE` at all, so
+do not rely on transition for rescue either.
+
+`/init` feature-detects nothing by itself; instead, once the verified
+store supplicant is bound over `/usr/sbin/wpa_supplicant`, it writes
+`/ram/codex-wpa3-capable` on the `/ram` tmpfs (bind-mounted into the new
+root). That marker is the signal `codex_webui`/`codex_portal` use —
+together with a 6.x kernel release — to offer WPA3 at all: this image
+only ever ships together with the wolfSSL supplicant in its store, and
+the marker is RAM-backed, so a rollback to an older image or to stock
+removes it. QEMU: `qemu/qemu_test.sh wifi3` exercises WPA2, transition
+(SAE preferred), WPA3-only (H2E and hunting-and-pecking APs) and
+strict-WPA3-must-not-downgrade on `mac80211_hwsim`.
 
 ### Stage a set
 

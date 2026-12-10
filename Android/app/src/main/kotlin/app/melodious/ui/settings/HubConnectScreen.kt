@@ -1,5 +1,7 @@
 package app.melodious.ui.settings
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -24,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Router
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -46,6 +49,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
@@ -113,6 +117,7 @@ fun HubSettingsScreen(state: MelodiousUiState, viewModel: MelodiousViewModel, on
 
 @Composable
 private fun HubConnectContent(state: MelodiousUiState, viewModel: MelodiousViewModel, showRetry: Boolean) {
+    val context = LocalContext.current
     val saved = state.activeEndpoint
     var host by rememberSaveable { mutableStateOf(saved?.host.orEmpty()) }
     var port by rememberSaveable { mutableStateOf((saved?.webUiPort ?: 8080).toString()) }
@@ -248,6 +253,36 @@ private fun HubConnectContent(state: MelodiousUiState, viewModel: MelodiousViewM
                     Spacer(Modifier.width(10.dp))
                 }
                 Text("Connect")
+            }
+        }
+
+        /* The hub's own Wi-Fi settings (the same web UI flow on every
+         * platform): WPA2 everywhere, plus WPA2/WPA3 transition and
+         * WPA3-only where the hub feature-detects its newer kernel. There
+         * is deliberately no native Wi-Fi serializer here, so Android can
+         * never write a profile the running hub cannot parse. */
+        if (saved != null) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionLabel("Hub Wi-Fi")
+                ListGroup {
+                    ListRow(
+                        title = "Wi-Fi settings",
+                        subtitle = "Open the hub's Wi-Fi page (WPA2 / transition / WPA3-only where supported)",
+                        leading = { IconTile(Icons.Filled.Wifi, size = 40) },
+                        onClick = {
+                            val host = if (saved.host.contains(':') && !saved.host.startsWith('[')) {
+                                "[${saved.host}]"
+                            } else {
+                                saved.host
+                            }
+                            val url = "http://$host:${saved.webUiPort}/#wifi"
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        },
+                    )
+                }
             }
         }
         Spacer(Modifier.height(16.dp))

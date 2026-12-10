@@ -141,6 +141,52 @@ describe("parseWpaSupplicant", () => {
     assert.equal(result.open, false);
     assert.equal(result.passwordSet, false);
   });
+
+  it("derives transition mode from a WPA-PSK SAE key_mgmt list", () => {
+    const conf = [
+      "sae_pwe=2",
+      "sae_check_mfp=1",
+      "network={",
+      '\tssid="Home24"',
+      "\tproto=RSN",
+      "\tkey_mgmt=WPA-PSK SAE",
+      "\tieee80211w=1",
+      '\tpsk="not-a-real-passphrase"',
+      "}",
+    ].join("\n");
+    const result = parseWpaSupplicant(conf);
+    assert.equal(result.security, "transition");
+    assert.equal(result.keyMgmt, "WPA-PSK SAE");
+    assert.equal(result.open, false);
+    assert.equal(result.passwordSet, true);
+    assert.ok(!JSON.stringify(result).includes("not-a-real-passphrase"));
+  });
+
+  it("derives WPA3-only mode and passwordSet from sae_password", () => {
+    const conf = [
+      "sae_pwe=2",
+      "network={",
+      '\tssid="Home24"',
+      "\tproto=RSN",
+      "\tkey_mgmt=SAE",
+      "\tieee80211w=2",
+      '\tsae_password="not-a-real-passphrase"',
+      "}",
+    ].join("\n");
+    const result = parseWpaSupplicant(conf);
+    assert.equal(result.security, "wpa3");
+    assert.equal(result.keyMgmt, "SAE");
+    assert.equal(result.passwordSet, true);
+    assert.ok(!JSON.stringify(result).includes("not-a-real-passphrase"));
+  });
+
+  it("keeps stock WPA2 configs (and open ones) in their legacy modes", () => {
+    const stock = 'network={\n\tssid="OldNet"\n\tkey_mgmt=WPA-PSK\n\tpsk="x"\n}';
+    assert.equal(parseWpaSupplicant(stock).security, "wpa2");
+    const open = 'network={\n\tssid="Cafe"\n\tkey_mgmt=NONE\n}';
+    assert.equal(parseWpaSupplicant(open).security, "open");
+    assert.equal(parseWpaSupplicant(open).passwordSet, false);
+  });
 });
 
 describe("parseCloudFlag", () => {

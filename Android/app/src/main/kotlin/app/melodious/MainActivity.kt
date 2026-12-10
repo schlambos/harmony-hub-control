@@ -76,6 +76,7 @@ import app.melodious.ui.settings.HubSettingsScreen
 import app.melodious.ui.settings.HubSwitchDialogs
 import app.melodious.ui.settings.HubSwitcherBar
 import app.melodious.ui.settings.SettingsTab
+import app.melodious.ui.settings.PluginsScreen
 import app.melodious.ui.theme.MelodiousColors
 import app.melodious.ui.theme.MelodiousTheme
 
@@ -92,6 +93,7 @@ private sealed interface Page {
     data class DeviceSettings(val id: String) : Page
     data object Hub : Page
     data object Bluetooth : Page
+    data object Plugins : Page
     data object Advanced : Page
 }
 
@@ -262,6 +264,7 @@ private fun MelodiousApp(
         }
         Page.Hub -> { HubSettingsScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
         Page.Bluetooth -> { BluetoothScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
+        Page.Plugins -> { PluginsScreen(state.activeEndpoint, onBack = { page = null }); return }
         Page.Advanced -> { AdvancedScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
         null -> Unit
     }
@@ -303,6 +306,7 @@ private fun MelodiousApp(
                     viewModel = viewModel,
                     onOpenHub = { page = Page.Hub },
                     onOpenBluetooth = { page = Page.Bluetooth },
+                    onOpenPlugins = { page = Page.Plugins },
                     onOpenAdvanced = { page = Page.Advanced },
                     onAddQuickTile = {
                         onAddQuickTile {

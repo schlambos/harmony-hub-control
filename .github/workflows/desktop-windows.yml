@@ -1,6 +1,6 @@
 # Melodious for Windows: build the desktop app on a Windows runner, test it
-# there, and keep the installer and zip as a workflow artifact. Nothing is
-# signed and nothing is published. No hub, no secrets.
+# there, and keep the installer and zip as a workflow artifact on branch
+# pushes and manual runs. Nothing is signed or published. No hub, no secrets.
 name: Desktop (Windows)
 
 on:
@@ -10,25 +10,29 @@ on:
       - tools/hub-root/**
       - install_webui.py
       - install_webui.ps1
+      - restore_backup.ps1
       - payload/helpers/**
       - tools/webui-sim/**
       - tools/package_harmony_shell.sh
       - tools/ci/install_bun.sh
       - payload/source/harmony_shell_assets.h
       - .github/workflows/desktop-windows.yml
+      - .gitattributes
   push:
-    branches: [main]
+    branches: [main, next]
     paths:
       - desktop/**
       - tools/hub-root/**
       - install_webui.py
       - install_webui.ps1
+      - restore_backup.ps1
       - payload/helpers/**
       - tools/webui-sim/**
       - tools/package_harmony_shell.sh
       - tools/ci/install_bun.sh
       - payload/source/harmony_shell_assets.h
       - .github/workflows/desktop-windows.yml
+      - .gitattributes
   workflow_dispatch:
 
 permissions:
@@ -36,7 +40,7 @@ permissions:
 
 concurrency:
   group: desktop-windows-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   windows:
@@ -107,9 +111,11 @@ jobs:
           sha256sum Melodious-*-win-x64-setup.exe Melodious-*-win-x64.zip > SHA256SUMS-windows.txt
           cat SHA256SUMS-windows.txt
       - name: Keep the installer and zip
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: melodious-windows-x64
+          retention-days: 14
           path: |
             desktop/dist/Melodious-*-win-x64-setup.exe
             desktop/dist/Melodious-*-win-x64.zip

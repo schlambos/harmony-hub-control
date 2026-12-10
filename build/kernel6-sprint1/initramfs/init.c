@@ -31,9 +31,15 @@ static int kmsg;
 static void log_message(const char *message)
 {
 	char line[160];
+	int fd;
 
 	snprintf(line, sizeof(line), "sprint1c-init: %s\n", message);
-	write(kmsg >= 0 ? kmsg : 2, line, strlen(line));
+	/* Linux devkmsg_write ratelimits each open /dev/kmsg fd to 10 writes per 5 s;
+	 * open fresh so >10 boot messages never silently disappear from dmesg. */
+	fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+	write(fd >= 0 ? fd : (kmsg >= 0 ? kmsg : 2), line, strlen(line));
+	if (fd >= 0)
+		close(fd);
 }
 
 static void require(int result, const char *operation)
@@ -337,10 +343,18 @@ static void start_heartbeat(void)
 	}
 }
 
+/* Recovery serial console only, and it asks for a login: no passwordless root
+ * shell on the USB port (Sprint 2, A2). Never started on a normal boot.
+ * Only the QEMU test kernel (K6_MALTA_TEST, never built into the Hub image)
+ * skips login on ttyS1 so automated guest checks can drive the shell. */
 static void start_getty(char *tty)
 {
+#ifdef K6_MALTA_TEST
 	char *const args[] = { "/sbin/getty", "-n", "-l", "/bin/sh",
 			       "115200", tty, NULL };
+#else
+	char *const args[] = { "/sbin/getty", "115200", tty, NULL };
+#endif
 	pid_t supervisor = fork();
 
 	require(supervisor, "fork serial console supervisor");
@@ -438,6 +452,90 @@ static int mount_data_rw(void)
 	       mount("/dev/mtdblock4", "/data", "jffs2", 0, NULL) == 0;
 }
 
+
+/* Sprint 2 (B): the ChipIdea ID pin is not wired and reads "host"; start every boot as a
+ * gadget so the stock HID gadget (046d:c129) and the Setup Wizard keep working. Only the
+ * USB port service may write "host" later, on a powered OTG adapter. */
+static void usb_role_gadget(void)
+{
+	int fd = open("/sys/bus/platform/devices/1b000000.usb/ci_hdrc.0/role",
+		      O_WRONLY | O_CLOEXEC);
+
+	if (fd < 0) {
+		log_message("USB role file missing; port role left as probed");
+		return;
+	}
+	if (write(fd, "gadget", 6) < 0)
+		log_message("USB role: cannot write gadget");
+	else
+		log_message("USB port starts as gadget (stock HID); host only via the port service");
+	close(fd);
+}
+
+/* Load the serial gadget from the verified module store (recovery console). The store
+ * was mounted read-only and unmounted by load_module_store(); mount it again briefly. */
+static void load_recovery_serial(void)
+{
+	static const char *const mods[] = {
+		"phy-ath79-usb.ko", "ci_hdrc.ko", "ci_hdrc_usb2.ko", "usbcore.ko",
+		"libcomposite.ko", "u_serial.ko", "usb_f_acm.ko", "usb_f_obex.ko",
+		"usb_f_serial.ko", "g_serial.ko", NULL
+	};
+	unsigned int i;
+
+	if (mount("/dev/mtdblock5", CACHE_ROOT, "jffs2",
+		  MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL) < 0) {
+		/* The embedded rescue set already loaded the same modules. */
+		log_message("recovery serial: module store not mountable; using embedded set");
+		return;
+	}
+	for (i = 0; mods[i]; i++)
+		load_one_module(CACHE_SET, mods[i]);
+	if (umount2(CACHE_ROOT, 0) < 0)
+		log_message("recovery serial: could not unmount module store");
+	usb_role_gadget();
+}
+
+/* Sprint 2 (A5): factory reset, the stock way. U-Boot appends "factoryreset" to the
+ * command line while Pair is held at power-on; with CMDLINE_DTB_EXTEND that flag now
+ * reaches us. Erase data (mtd4) and cache (mtd5) exactly as stock does, then stop in
+ * recovery so the module store can be staged again before anything else boots. */
+static void factory_reset(void)
+{
+	static const char *const parts[] = { "/dev/mtd4", "/dev/mtd5", NULL };
+	unsigned int i;
+
+	log_message("factory reset requested at boot: erasing data and cache (stock behaviour)");
+	umount2("/data", 0);
+	for (i = 0; parts[i]; i++) {
+		mtd_info_t info;
+		struct erase_info_user erase;
+		int fd = open(parts[i], O_RDWR | O_CLOEXEC);
+
+		if (fd < 0 || ioctl(fd, MEMGETINFO, &info) < 0) {
+			log_message("factory reset: cannot open a partition; reset incomplete");
+			if (fd >= 0)
+				close(fd);
+			continue;
+		}
+		erase.start = 0;
+		erase.length = info.size;
+		if (ioctl(fd, MEMERASE, &erase) < 0)
+			log_message("factory reset: erase failed on a partition");
+		close(fd);
+	}
+	log_message("factory reset done; stopping in recovery (stage the module set again)");
+}
+
+static void mount_pstore(void)
+{
+	mkdir("/sys/fs/pstore", 0755);
+	if (mount("pstore", "/sys/fs/pstore", "pstore", 0, NULL) == 0)
+		log_message("pstore mounted: the previous boot's record is in /sys/fs/pstore");
+	else
+		log_message("pstore: nothing mounted (first boot or no record kept)");
+}
+
 static void recovery_root(int data_mounted, int restore, int serial_only, int malta,
 			  int cache_failed)
 {
@@ -484,6 +582,8 @@ static void recovery_root(int data_mounted, int restore, int serial_only, int ma
 	require(rmdir("/data"), "remove unused /data mountpoint");
 	if (restore && data_mounted)
 		write_marker(RESTORE_READY, "Run /init restore-stock-data to flatten mtd4.\n");
+	if (!malta && !serial_only)
+		load_recovery_serial();
 	start_getty(malta ? "ttyS1" : serial_only ? "ttyATH0" : "ttyGS0");
 	if (!serial_only) {
 		pid_t child;
@@ -528,6 +628,7 @@ int main(int argc, char **argv)
 	kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
 	mount_required("proc", "/proc", "proc", 0, NULL);
 	mount_required("sysfs", "/sys", "sysfs", 0, NULL);
+	mount_pstore();
 	malta = boot_option("console=ttyS1");
 	serial_restore = boot_option("sprint1f.restore=1");
 
@@ -539,6 +640,10 @@ int main(int argc, char **argv)
 		log_message("ERROR: cannot mount mtd4 read-write; entering recovery");
 		/* Read credentials and boot resources if possible; never layer mtd4 over root. */
 		data_mounted = mount("/dev/mtdblock4", "/data", "jffs2", MS_RDONLY, NULL) == 0;
+	}
+	if (data_rw && boot_option("factoryreset")) {
+		factory_reset();
+		recovery_root(0, 0, 0, malta, cache_failed);
 	}
 	restore = serial_restore || (data_rw && exists("/data/" RESTORE_REQUEST));
 	mount_required("tmpfs", "/ram", "tmpfs", 0, "mode=0700,size=12m");
@@ -565,14 +670,43 @@ int main(int argc, char **argv)
 	}
 	log_message("mounted stock squashfs with the data partition (mtd4) as the writable upper layer");
 	apply_night_mode();
+	/* Sprint 2 (A6): /cache never lands on flash. Logitech's crash logs and OTA staging
+	 * wrote into /cache, which was mtd4's upper layer; give the running system a RAM
+	 * /cache instead (USB storage, when present, is offered by the storage service). */
+	if (mount("tmpfs", "/newroot/cache", "tmpfs", 0, "mode=0755,size=8m") < 0)
+		log_message("could not put /cache in RAM; /cache stays on the data partition");
+	else
+		log_message("/cache is in RAM (no flash writes from crash logs or OTA staging)");
 	name_bt_uart();
 
 	prepare_wifi();
 	/* rcS.local invokes this absolute path. Keep its arguments and the
 	 * stock config file; serve a supplicant that speaks nl80211 from RAM.
 	 */
-	if (mount("/ram/wpa_supplicant", "/newroot/usr/sbin/wpa_supplicant", NULL, MS_BIND, NULL))
+	if (mount("/ram/wpa_supplicant", "/newroot/usr/sbin/wpa_supplicant", NULL, MS_BIND, NULL)) {
 		log_message("failed to bind the nl80211 supplicant: Wi-Fi will not associate");
+	} else {
+		/* WPA3 capability marker for codex_webui/codex_portal feature
+		 * detection (wifi_sae_supported): only an initramfs that ships
+		 * with the SAE-capable supplicant in the verified module store
+		 * writes this, and only once that store-supplicant is the one
+		 * bound above. It lives on the /ram tmpfs, bind-mounted into
+		 * the new root so it survives the chroot but is RAM-backed:
+		 * after a reboot or a rollback to an older image it is gone,
+		 * never a stale positive. */
+		int marker = open("/ram/codex-wpa3-capable", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (marker >= 0) {
+			if (write(marker, "sae\n", 4) < 0)
+				log_message("could not write the WPA3 capability marker");
+			close(marker);
+		}
+		if (mkdir("/newroot/ram", 0755) && errno != EEXIST)
+			log_message("could not create /ram in the new root for the WPA3 marker");
+		else if (mount("/ram", "/newroot/ram", NULL, MS_BIND, NULL))
+			log_message("could not bind /ram into the new root; WPA3 options stay greyed out");
+		else
+			log_message("WPA3-capable supplicant bound; capability marker at /ram/codex-wpa3-capable");
+	}
 	mount_required("/dev", "/newroot/dev", NULL, MS_MOVE, NULL);
 	require(mkdir("/newroot/dev/pts", 0755), "mkdir devpts mountpoint");
 	mount_required("/sys", "/newroot/sys", NULL, MS_MOVE, NULL);
@@ -582,9 +716,11 @@ int main(int argc, char **argv)
 	require(chroot("."), "chroot to overlay");
 	require(chdir("/"), "chdir to new root");
 
+	usb_role_gadget();
 	start_heartbeat();
-	start_getty(malta ? "ttyS1" : "ttyGS0");
 	log_message("handing over to stock /sbin/init");
+	if (malta)
+		start_getty("ttyS1");
 	/* The UART is the CSR8811 Bluetooth link (stock U-Boot passes console=none). The kernel's
 	 * early console still prints there, and its messages break bccmd/hciattach's BCSP: from
 	 * here on only emergencies reach the console (dmesg -n 1). dmesg/logread keep everything. */

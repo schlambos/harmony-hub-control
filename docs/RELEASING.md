@@ -7,6 +7,8 @@ A release is a GitHub release `v<version>` ("Melodious <major.minor>") with:
 - the two Windows files (unsigned);
 - the unsigned iOS / iPadOS IPA, `melodious-ios-<v>.ipa` (experimental, sideload-only; see [IOS_APP.md](IOS_APP.md));
 - BusyBox's upstream source tarball, `busybox-<version>.tar.bz2` (hub releases);
+- wolfSSL's upstream source tarball, `wolfssl-5.9.4.tar.gz` (releases whose Linux 6.18 image
+  ships the wolfSSL-backed `wpa_supplicant`; see `third_party/wolfssl-5.9.4/README.md`);
 - the GPL-2.0 hub kernel source archive, `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` (hub releases shipping `asix.ko`; see `third_party/linux-2.6.31-harmony/README.md`);
 - `melodious-update.json`;
 - `SHA256SUMS.txt`.
@@ -51,6 +53,10 @@ key, so losing that key means users uninstall and reinstall.
      archive `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` (its origin and
      pinned SHA-256 are in `third_party/linux-2.6.31-harmony/README.md`), so
      the complete corresponding kernel source is attached beside the binary;
+   - for a hub release whose Linux 6.18 image ships the wolfSSL-backed
+     `wpa_supplicant`, the GPL-3.0 wolfSSL 5.9.4 tarball named in
+     `third_party/wolfssl-5.9.4/README.md` (pinned SHA-256 there), so the
+     supplicant's complete corresponding source is attached beside the image;
    - `melodious-ios-<v>.ipa`, built on macOS with Xcode via
      `./ios/build-ipa.sh` (unsigned sideload IPA; see [IOS_APP.md](IOS_APP.md)).
 2. **Write the manifest and checksums** (the agent runs this):
@@ -106,7 +112,7 @@ For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
 
 ## Hub version
 
-`MELODIOUS_VERSION` in `payload/source/codex_webui.c` is the release the hub
+`MELODIOUS_VERSION` in `payload/source/webui/config_paths.h` is the release the hub
 software belongs to. `GET /api/version` reports it. Bump it in the release
 commit and rebuild `codex_webui` (`docs/BUILD.md`), even if nothing else in
 the hub changed.
