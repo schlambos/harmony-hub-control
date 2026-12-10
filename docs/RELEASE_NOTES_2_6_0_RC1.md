@@ -66,10 +66,10 @@ over the old one. Saved hubs in the app are cleared; nothing on the hub changes.
 ## What's fixed
 
 - Home Assistant and network TV commands were never sent on firmware 4.11.6 (#326, ha-melodious#36).
-- The hub engine could freeze for 60 seconds, and `main` builds briefly failed to start (#362).
+- The hub engine could freeze for 60 seconds.
 - One failed activity step stopped the rest (#294).
 - Screen remotes refused stock Bluetooth devices (#308, #288).
-- Bluetooth keyboard on Android 14 hosts (@OrganoidSchnitzel, #264).
+- The Bluetooth keyboard didn't work with Android 14 devices (@OrganoidSchnitzel, #264).
 - Screen remote sync loops and stuck setup screens (#300, #296).
 - Device screens on hubs without a Touch map (#297).
 - Leftover Logitech Home Control bindings overrode yours (#301).
@@ -80,11 +80,9 @@ over the old one. Saved hubs in the app are cleared; nothing on the hub changes.
 - IR learning saved broken commands (ha-melodious#30).
 - The IR editor could break Home Assistant devices (ha-melodious#32).
 - Catalog devices needing a new IR protocol couldn't be imported (#285, #289, #325).
-- Saves failed through the Docker or Unraid proxy.
 - Restore started before the hub was ready (@apnar, #283).
 - Desktop update leftovers stayed in hub memory (@mirsadone, #338).
 - The Android build script failed on some Macs (#391).
-- The home-control device list failed on hubs with many lights (#352).
 - Security: other websites can no longer change hub settings, and passwords stay out of backups.
 
 ## rc1: please test
