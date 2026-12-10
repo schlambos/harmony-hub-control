@@ -1441,6 +1441,12 @@ let simUsbEthSeparate = false; // the cable is on another network than the hub's
 let simUsbEthGatewayLost = false; // the gateway stopped answering through the cable
 let simUsbEthNeedsRestart = false; // the running egress guard predates its Wi-Fi watchdog
 let simUsbEthLanSince = 0; // when the cable began carrying local traffic
+let simUsbWifiEnabled = false; // usb_wifi_dongle.conf ENABLED=1
+let simUsbWifiSupported = true; // false: the stock 2.6.31 kernel (POST /api/sim/usb-wifi)
+let simUsbWifiRadio = "builtin"; // "usb" while a dongle holds ath0
+let simUsbWifiDriver = "";
+let simUsbWifiChip = "";
+let simUsbWifiCountry = "";
 let simUsbEthRx = 0;
 let simUsbEthTx = 0;
 const SIM_USB_ETH_WIFI_OFF_MS = 1500; // the hub waits a minute (WIFI_OFF_AFTER)
@@ -1473,6 +1479,12 @@ function resetSimRemotes() {
   simUsbEthGatewayLost = false;
   simUsbEthNeedsRestart = false;
   simUsbEthLanSince = 0;
+  simUsbWifiEnabled = false;
+  simUsbWifiSupported = true;
+  simUsbWifiRadio = "builtin";
+  simUsbWifiDriver = "";
+  simUsbWifiChip = "";
+  simUsbWifiCountry = "";
   simUsbEthRx = 0;
   simUsbEthTx = 0;
 }
@@ -1524,6 +1536,41 @@ function handleNightModeSet(res, params) {
   simNightEnabled = params.enabled;
   logEvent({ kind: "night-mode", message: `Night mode ${params.enabled ? "on" : "off"}` });
   sendJson(res, 200, simNightState());
+}
+
+/* GET /api/usb-wifi, like codex_webui's render_usb_wifi_json(). */
+function simUsbWifiState() {
+  return {
+    ok: true,
+    supported: simUsbWifiSupported,
+    enabled: simUsbWifiSupported && simUsbWifiEnabled,
+    radio: simUsbWifiRadio === "usb" ? "usb" : "builtin",
+    driver: simUsbWifiDriver,
+    chip: simUsbWifiChip,
+    country: simUsbWifiCountry
+  };
+}
+
+/* POST /api/usb-wifi, like render_usb_wifi_set_json(): {"enabled": true|false};
+   a stock hub refuses with 409 and never saves the setting. */
+function handleUsbWifiSet(res, params) {
+  if (typeof params.enabled !== "boolean") {
+    sendError(res, 400, 'Send {"enabled": true|false}.');
+    return;
+  }
+  if (!simUsbWifiSupported) {
+    sendError(res, 409, "External USB Wi-Fi needs the newer hub kernel.");
+    return;
+  }
+  simUsbWifiEnabled = params.enabled;
+  if (params.enabled && !simUsbWifiDriver) {
+    simUsbWifiRadio = "usb";
+    simUsbWifiDriver = "mt76x0u";
+    simUsbWifiChip = "MT7610U";
+  }
+  if (!params.enabled) simUsbWifiRadio = "builtin";
+  logEvent({ kind: "usb-wifi", message: `External USB Wi-Fi ${params.enabled ? "on" : "off"}` });
+  sendJson(res, 200, simUsbWifiState());
 }
 
 function simMultiRemoteState() {
@@ -1692,7 +1739,8 @@ function simNetworkOverview() {
       rxBytes: 18247694, txBytes: 6943236, rxErrors: 0, txErrors: 0,
       ssid: "Home", state: st.wifiSuspended ? "DISCONNECTED" : "COMPLETED", bssid: "00:11:22:33:44:55",
       security: "WPA2-PSK", cipher: "CCMP", standard: "802.11ng", frequencyGhz: "2.412", bitRate: "72.2 Mb/s",
-      quality: "82/94", signalDbm: -66, noiseDbm: -95, txPowerDbm: 11, suspended: st.wifiSuspended
+      quality: "82/94", signalDbm: -66, noiseDbm: -95, txPowerDbm: 11, suspended: st.wifiSuspended,
+      radio: simUsbWifiState().radio, driver: simUsbWifiDriver, chip: simUsbWifiChip
     },
     wired: st.ifname ? {
       interface: st.ifname, ip: st.ipv4 || null, netmask: st.netmask, mac: "02:00:00:aa:bb:cc", up: true, carrier: st.carrier,
@@ -1703,7 +1751,8 @@ function simNetworkOverview() {
     dns: st.dns,
     lanInterface: lan,
     gateway: "192.168.1.1",
-    cloudBlocker: true
+    cloudBlocker: true,
+    usbWifi: { enabled: simUsbWifiState().enabled, supported: simUsbWifiSupported, radio: simUsbWifiState().radio, driver: simUsbWifiDriver, country: simUsbWifiCountry }
   };
 }
 
@@ -3416,7 +3465,7 @@ function handleExport(res, pathname) {
    host. */
 const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/import",
-  "POST /api/multi-remote", "POST /api/remote-unpair", "POST /api/remote-background", "POST /api/usb-eth", "POST /api/night-mode",
+  "POST /api/multi-remote", "POST /api/remote-unpair", "POST /api/remote-background", "POST /api/usb-eth", "POST /api/night-mode", "POST /api/usb-wifi",
   "POST /api/remote-images", "POST /api/activity-icon", "POST /api/favorites",
   "POST /api/activity-restrictions",
   // Pairing and the network TV and Switch 2 device sets.
@@ -3958,6 +4007,21 @@ async function handleApi(req, res, pathname, url) {
       if (typeof params.wifiNeedsRestart === "boolean") simUsbEthNeedsRestart = params.wifiNeedsRestart;
       sendJson(res, 200, simUsbEthState());
       return;
+    case "POST /api/sim/usb-wifi":
+      if (typeof params.supported === "boolean") simUsbWifiSupported = params.supported;
+      if (typeof params.enabled === "boolean") simUsbWifiEnabled = params.enabled;
+      if (params.radio === "usb" || params.radio === "builtin") simUsbWifiRadio = params.radio;
+      if (typeof params.driver === "string") simUsbWifiDriver = params.driver;
+      if (typeof params.chip === "string") simUsbWifiChip = params.chip;
+      if (typeof params.country === "string") simUsbWifiCountry = params.country;
+      sendJson(res, 200, simUsbWifiState());
+      return;
+    case "GET /api/usb-wifi":
+      sendJson(res, 200, simUsbWifiState());
+      return;
+    case "POST /api/usb-wifi":
+      handleUsbWifiSet(res, params);
+      return;
     case "GET /api/usb-eth":
       sendJson(res, 200, simUsbEthState());
       return;
@@ -4043,6 +4107,7 @@ async function handleApi(req, res, pathname, url) {
           "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-pair", "remote-images", "switch2-wake",
           ...(simNightSupported ? ["night-mode"] : [])
         ],
+        usbWifiSupported: simUsbWifiSupported,
         hubId: SIM_HUB_ID,
         webuiAuthEnabled: false,
         catalogProtocols: { bundled: true, builtin: BUILTIN_SIM_PROTOCOLS.map((p) => p.Name) }

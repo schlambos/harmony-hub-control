@@ -52,6 +52,7 @@ GUARD_CAPS=${USBETH_GUARD_CAPS:-/var/run/codex-offline-egress.caps}
 HAL_LTCP=${USBETH_HAL_LTCP:-/data/codex/bin/codex_hal_ltcp}
 RESOLV=${USBETH_RESOLV:-/etc/resolv.conf}
 SYS_NET=${USBETH_SYS_NET:-/sys/class/net}
+USB_WIFI_CONF=${USBETH_USB_WIFI_CONF:-/data/codex/usb_wifi_dongle.conf}
 # The interface carrying local traffic, while it's the cable: the egress
 # guard's private and multicast routes and the clock sync's NTP route
 # follow it.
@@ -1343,6 +1344,22 @@ overview_usb_eth() {
       if (match(line, /Noise level[:=]-?[0-9]+ dBm/)) print "wifi_noise=" substr(line, RSTART + 12, RLENGTH - 16)
     }'
   echo "wifi_suspended=$(wifi_suspended && echo 1 || echo 0)"
+  # Active Wi-Fi radio (docs/USB_5GHZ_WIFI.md): ath9 present means a USB
+  # dongle holds ath0 and the built-in radio is standby; driver/chip from
+  # the ath0 device link when the kernel exposes it.
+  echo "wifi_radio=$([ -e "$SYS_NET/ath9" ] && echo usb || echo builtin)"
+  _wdrv=$(readlink "$SYS_NET/$WIFI_IF/device/driver" 2>/dev/null)
+  echo "wifi_driver=${_wdrv##*/}"
+  case "${_wdrv##*/}" in
+    mt76x0u) echo "wifi_chip=MT7610U" ;;
+    mt76x2u) echo "wifi_chip=MT7612U" ;;
+    rtw88_8822bu) echo "wifi_chip=RTL8822BU" ;;
+    *) echo "wifi_chip=${_wdrv##*/}" ;;
+  esac
+  echo "usb_wifi_enabled=$(grep -q '^ENABLED=1$' "$USB_WIFI_CONF" 2>/dev/null && echo 1 || echo 0)"
+  case "$(uname -r 2>/dev/null)" in 6.*) echo "usb_wifi_supported=1" ;; *) echo "usb_wifi_supported=0" ;; esac
+  _wcountry=$(sed -n 's/^COUNTRY=//p' "$USB_WIFI_CONF" 2>/dev/null)
+  case "$_wcountry" in [ABCDEFGHIJKLMNOPQRSTUVWXYZ][ABCDEFGHIJKLMNOPQRSTUVWXYZ]) echo "usb_wifi_country=$_wcountry" ;; *) echo "usb_wifi_country=" ;; esac
   iface_line "$WIFI_IF" wifi
   _oif=$(find_usb_iface)
   [ -n "$_oif" ] && iface_line "$_oif" wired
