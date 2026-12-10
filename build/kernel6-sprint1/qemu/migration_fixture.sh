@@ -22,6 +22,12 @@ case "$mode" in
         ln -s /nonexistent data/resources/dangling
         mkdir data/resources/empty
         chmod 710 data/resources/empty
+        # Stock 2.6.31 Unionfs whiteouts: .wh.<name> hides lower stock /etc/motd, and
+        # .wh.__dir_opaque hides lower stock /etc/default/usbd while keeping custom sibling.
+        mkdir -p etc/default
+        : > etc/.wh.motd
+        : > etc/default/.wh.__dir_opaque
+        printf 'opaque-only\n' > etc/default/custom
         ;;
     mixed|collision|floor)
         mkdir -p data/resources
@@ -50,7 +56,13 @@ if [ "$mode" = floor ]; then
         last=$free
         blocks=$(((free - target + 3) / 4))
         [ "$blocks" -lt 32 ] || blocks=32
-        dd if=/dev/urandom bs=4096 count="$blocks" >> upper/.migration-space 2>/dev/null
+        if ! dd if=/dev/urandom bs=4096 count="$blocks" >> upper/.migration-space 2>/dev/null; then
+            sync
+            sleep 1
+            free=$(df -k . | awk 'NR == 2 { print $4 }')
+            [ "$free" -le "$target" ] && break
+            dd if=/dev/urandom bs=4096 count=1 >> upper/.migration-space 2>/dev/null || break
+        fi
         sync
     done
 fi

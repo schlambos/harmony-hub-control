@@ -1,0 +1,53 @@
+--- a/arch/mips/kernel/relocate_kernel.S
++++ b/arch/mips/kernel/relocate_kernel.S
+@@ -64,8 +64,25 @@
+ 	PTR_ADDIU	s4, s4, SZREG
+ 	PTR_ADDIU	s2, s2, SZREG
+ 	LONG_ADDIU	s6, s6, -1
+-	beq		s6, zero, process_entry
+-	b		copy_word
++	bne		s6, zero, copy_word
++
++#ifdef CONFIG_CPU_MIPS32_R2
++	/* Write back D-cache and invalidate I-cache for each relocated page
++	 * on non-coherent MIPS32r2 cores (e.g. AR9330 24Kc). */
++	.set push
++	.set mips32r2
++	rdhwr		t0, $1
++	beqz		t0, 2f
++	PTR_ADDIU	t1, s4, -(1 << _PAGE_SHIFT)
++3:
++	synci		0(t1)
++	PTR_ADDU	t1, t1, t0
++	sltu		t2, t1, s4
++	bnez		t2, 3b
++2:
++	.set pop
++#endif
++	b		process_entry
+ 
+ done:
+ #ifdef CONFIG_SMP
+@@ -92,11 +109,21 @@
+ 	syncw
+ 	synci		0($0)
+ 	.set pop
++	/* jump to kexec_start_address */
++	j		s1
++#elif defined(CONFIG_CPU_MIPS32_R2)
++	.set push
++	.set mips32r2
++	.set noreorder
++	sync
++	jr.hb		s1
++	nop
++	.set pop
+ #else
+ 	sync
+-#endif
+ 	/* jump to kexec_start_address */
+ 	j		s1
++#endif
+ 	END(relocate_new_kernel)
+ 
+ #ifdef CONFIG_SMP

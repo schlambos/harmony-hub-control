@@ -28,6 +28,9 @@
 #                         malta against a stand-in GPIO chip; the filter truth table, the
 #                         "Find my hub" bypass, restore on off, and the saved setting across
 #                         reboots (applied by the real /init from /data/codex/night_mode.conf)
+#   qemu_test.sh oneslot  one-slot mtd1 kexec trampoline -> SHA-256 stage-2 -> stock init (rw +
+#                         night mode + mtd2 stock untouched), missing/corrupt stage-2 no-panic
+#                         fault halt, previous fallback, and mtdflash header-last write
 #   qemu_test.sh all      fs and rw; the recovery mode also needs the test-only binaries below
 #
 # BACKUP (read-only mount in docker.sh) holds mtd0.bin..mtd6.bin and SHA256SUMS.txt.
@@ -117,6 +120,7 @@ recovery_initrd() {
     cp "$HERE/recovery_check.sh" "$fixture/fixture/check.sh"
     cp "$OUT_DIR/qemu-wpa-ap" "$fixture/fixture/wpa-ap"
     cp "$OUT_DIR/qemu-dropbearmulti" "$fixture/fixture/dropbearmulti"
+    cp "$OUT_DIR/qemu-xattr-check" "$fixture/fixture/xattr-check"
     cp "$BUSYBOX" "$fixture/fixture/busybox"
     cat > "$fixture/fixture/ap.conf" <<'EOF'
 network={
@@ -224,7 +228,7 @@ EOF
 }
 
 test_recovery() {
-    local fixture="$T/recovery-fixture" base="$T/recovery-base.bin"
+    local fixture="$T/recovery-fixture" base="$T/recovery-base.bin" staged="$T/recovery-staged.bin"
     local data="$T/recovery-data.bin" after="$T/recovery-ro.after"
     local ro="$MEMORY $MTD"
     local rw="$MEMORY $MTD_DATA_RW"
@@ -236,16 +240,21 @@ test_recovery() {
     fi
 
     flash_image "$base"
+    # Sprint 2 dropped the ~531 KB embedded rescue supplicant; recovery Wi-Fi uses the
+    # staged mtd5 module store (or borrows wpa_supplicant from any staged set on mtd5).
+    # Empty-cache serial-only recovery is tested separately in test_store (missing mode).
+    cache_fixture recovery-cache "$base" "$staged" stage "$OUT_DIR/qemu-modules.tar"
     initramfs "$fixture" "$HERE/recovery_fixture.sh" "$T/recovery-prep.cpio" \
-        sh mount umount mv rm ln cp mkdir cat grep sync sleep
+        sh mount umount mv rm ln cp mkdir mknod cat grep sync sleep
     mkdir -p "$fixture/fixture"
     cp "$db" "$fixture/fixture/dropbearmulti"
+    cp "$OUT_DIR/qemu-xattr-check" "$fixture/fixture/xattr-check"
     (cd "$fixture" && find . | cpio -o -H newc --quiet) > "$T/recovery-prep.cpio"
     rm -f "$data" "$after"
     python3 "$HERE/qemu_run.py" --log "$R/recovery-prep.log" --seconds "$secs" \
         --expect "RESULT recovery_fixture=OK" --pmemsave "$FLASH_ADDR:0x1000000:$data" -- \
         "${QEMU[@]}" -serial null -serial stdio -initrd "$T/recovery-prep.cpio" \
-        -device loader,file="$base",addr=$FLASH_ADDR,force-raw=on -append "$rw"
+        -device loader,file="$staged",addr=$FLASH_ADDR,force-raw=on -append "$rw"
 
     recovery_initrd "$fixture" "$T/recovery-tests.cpio"
 
@@ -264,6 +273,7 @@ test_recovery() {
     done
     cmp "$data" "$after"
     grep -aq 'cannot mount mtd4 read-write; entering recovery' "$R/recovery-network.log"
+    ! grep -aq 'Kernel panic' "$R/recovery-network.log" "$R/recovery-planned.log" "$R/recovery-serial.log"
     for result in no_data_layer recovery_wifi recovery_dhcp recovery_ssh; do
         grep -aq "^RESULT $result=OK" "$R/recovery-network.log" || return 1
     done
@@ -329,7 +339,7 @@ migration_recovery_boot() {
 test_migration() {
     local base="$T/migration-base.bin" prepared="$T/migration-prepared.bin"
     local fixture="$T/migration-input.bin" after="$T/migration-after.bin"
-    local checks='test "$(cat /data/resources/MapList.json)" = "flat map" && test -L /data/resources/dangling && test -d /data/resources/empty'
+    local checks='test "$(cat /data/resources/MapList.json)" = "flat map" && test -L /data/resources/dangling && test -d /data/resources/empty && test ! -e /etc/motd && test ! -e /etc/.wh.motd && test ! -e /etc/default/usbd && test ! -e /etc/default/.wh.__dir_opaque && test "$(cat /etc/default/custom)" = "opaque-only"'
     local mixed='test "$(cat /data/resources/MapList.json)" = "upper map" && test "$(cat /data/resources/unique)" = "flat-only sibling" && test "$(cat /data/resources/keep)" = "upper-only sibling"'
     local mode
     flash_image "$base"
@@ -469,23 +479,36 @@ test_store() {
 
     recovery_initrd "$fixture" "$T/cache-tests.cpio"
     # No valid store: corrupted file, mislabeled set, and no store at all on mtd5.
+    # For damage/mismatch, a second staged set remains on mtd5 so embedded recovery
+    # borrows its wpa_supplicant and brings up Wi-Fi + DHCP + SSH. For missing (empty
+    # mtd5), Sprint 2's removal of the ~531 KB embedded supplicant makes recovery
+    # explicitly serial-only while PID 1 stays alive with /rescue modules loaded.
     for mode in damage mismatch missing; do
+        local check_arg=cache
+        [ "$mode" = missing ] && check_arg=cache-missing
         flash="$T/store-$mode.bin"
         cache_fixture "store-make-$mode" "$two" "$flash" "$mode"
         log="$R/store-$mode.log"
         python3 "$HERE/qemu_run.py" --log "$log" --seconds "$secs" \
             --expect "recovery root ready" --send '+1:\r' \
-            --send '+3:/bin/sh /fixture/check.sh cache\r' -- \
+            --send "+3:/bin/sh /fixture/check.sh $check_arg\r" -- \
             "${QEMU[@]}" -serial null -serial stdio -initrd "$T/cache-tests.cpio" \
             -device loader,file="$flash",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_BOTH_RW"
         grep -aF "refused module store: missing, damaged or mismatched set $id" "$log"
         grep -aF 'using embedded Wi-Fi recovery' "$log"
         grep -aE "embedded recovery: ($rescue_modules) of \1 modules loaded from /rescue" "$log"
         ! grep -aq 'module .* failed' "$log" || return 1
-        ! grep -aq 'verified on mtd5\|handing over to stock' "$log" || return 1
-        for result in no_data_layer rescue_modules recovery_wifi recovery_dhcp recovery_ssh; do
-            guest_result "$result" "$log"
-        done
+        ! grep -aq 'verified on mtd5\|handing over to stock\|Kernel panic' "$log" || return 1
+        if [ "$mode" = missing ]; then
+            grep -aF 'recovery: no WPA2 supplicant available (mtd5 has no staged set)' "$log"
+            for result in no_data_layer rescue_modules recovery_serial_only; do
+                guest_result "$result" "$log"
+            done
+        else
+            for result in no_data_layer rescue_modules recovery_wifi recovery_dhcp recovery_ssh; do
+                guest_result "$result" "$log"
+            done
+        fi
     done
     ! grep -aq 'invalid module store file' "$R/store-missing.log"
     grep -aF 'invalid module store file: wpa_supplicant' "$R/store-damage.log"
@@ -865,6 +888,204 @@ EOF
     grep -aE '^(RESULT wifi5g_|builtin=)' "$R/wifi5g.log"
 }
 
+test_oneslot() {
+    local loader="$OUT_DIR/vmlinux-malta-loader"
+    local hub_loader="$OUT_DIR/harmony-hub-loader.uImage"
+    local mtdflash_bin="$OUT_DIR/mtdflash"
+    local stage2_tar="$OUT_DIR/qemu-stage2.tar"
+    local stage2_id base="$T/oneslot-base.bin" flashed="$T/oneslot-flashed.bin"
+    local staged="$T/oneslot-staged.bin" boot1_after="$T/oneslot-boot1.after"
+    local boot2_after="$T/oneslot-boot2.after" corrupt="$T/oneslot-corrupt.bin"
+    local fallback="$T/oneslot-fallback.bin"
+    local loader_qemu=("${QEMU[@]}")
+    local kargs="mem=64M console=ttyS1 $MTD_DATA_RW rdinit=/init"
+    local find_p='P=$(for d in /sys/class/input/input*; do [ "$(cat $d/name)" = Pimento ] && echo $d; done); L=/sys/devices/pimento_qemu/lit'
+    local secs="${BOOT_SECONDS:-110}"
+
+    [ -s "$loader" ] || { echo "Run build.sh malta-loader first" >&2; return 1; }
+    [ -s "$stage2_tar" ] || { echo "Run build.sh malta first" >&2; return 1; }
+    [ -s "$hub_loader" ] || { echo "Run build.sh loader first" >&2; return 1; }
+    [ -x "$mtdflash_bin" ] || { echo "Run build.sh mtdflash first" >&2; return 1; }
+    stage2_id=$(cat "$OUT_DIR/qemu-stage2-id")
+    loader_qemu[${#loader_qemu[@]}-1]="$loader"
+    flash_image "$base"
+
+    # 1. Prove mtdflash header-last ordering + cut-before-header safety (host NOR mock of exact
+    #    tools/mtdflash.c), verify production MIPS mtdflash enforces its NOR guard on phram, and
+    #    stage qemu-modules + qemu-stage2 onto mtd5 while leaving mtd2 (stock 2.6.31) untouched.
+    cc -Wall -Wextra -Werror -o "$T/mtdflash_test" "$HERE/../tests/mtdflash_test.c"
+    "$T/mtdflash_test" | tee "$R/oneslot-mtdflash-host.log"
+    grep -q '^ok: mtdflash header-last write ordering' "$R/oneslot-mtdflash-host.log"
+
+    local mf_dir="$T/oneslot-mtdflash" mf_cpio="$T/oneslot-mtdflash.cpio"
+    initramfs "$mf_dir" "$HERE/cache_fixture.sh" "$mf_cpio" \
+        sh mount umount mkdir rm cp cat grep awk df sync sleep ln realpath mktemp flock rmdir mv
+    mkdir -p "$mf_dir/fixture/sets" "$mf_dir/fixture/stage2"
+    cp "$mtdflash_bin" "$mf_dir/fixture/mtdflash"
+    cp "$hub_loader" "$mf_dir/fixture/loader.uImage"
+    cp "$OUT_DIR/k6-stage" "$HERE/../tools/stage-module-set.sh" "$HERE/../tools/stage-stage2.sh" "$mf_dir/fixture/"
+    tar -C "$mf_dir/fixture/sets" -xf "$OUT_DIR/qemu-modules.tar"
+    tar -C "$mf_dir/fixture/stage2" -xf "$stage2_tar"
+    cat > "$mf_dir/init" <<'INIT'
+#!/bin/sh
+set -eu
+export PATH=/bin BUSYBOX=/bin/busybox
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs dev /dev
+# Production mtdflash strictly requires MTD_NORFLASH and refuses phram (MTD_RAM).
+if /fixture/mtdflash write kernel /fixture/loader.uImage; then
+    echo "ERROR: mtdflash unexpectedly accepted non-NOR phram" >&2
+    exit 1
+fi
+echo "RESULT oneslot_mtdflash_nor_guard=OK"
+for s in /fixture/sets/*; do
+    /fixture/k6-stage /fixture/stage-module-set.sh "$s"
+done
+for b in /fixture/stage2/*; do
+    /fixture/k6-stage /fixture/stage-stage2.sh "$b"
+done
+echo "RESULT oneslot_prep=OK"
+while :; do sleep 60; done
+INIT
+    chmod 755 "$mf_dir/init"
+    (cd "$mf_dir" && find . | cpio -o -H newc --quiet) > "$mf_cpio"
+    rm -f "$staged"
+    python3 "$HERE/qemu_run.py" --log "$R/oneslot-prep.log" --seconds 60 \
+        --finish-on "RESULT oneslot_prep=OK" --pmemsave "$FLASH_ADDR:0x1000000:$staged" -- \
+        "${QEMU[@]}" -serial null -serial stdio -initrd "$mf_cpio" \
+        -device loader,file="$base",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_BOTH_RW"
+    guest_result oneslot_mtdflash_nor_guard "$R/oneslot-prep.log"
+    guest_result oneslot_prep "$R/oneslot-prep.log"
+    python3 - "$base" "$staged" <<'PY'
+import sys
+a, b = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
+# Only mtd5 (cache) may change during staging; mtd0/1/2/3/4/6 stay byte-identical to stock.
+for name, off, sz in [('mtd0', 0x0, 0x10000), ('mtd1', 0x10000, 0xf0000),
+                      ('mtd2', 0x100000, 0xf0000), ('mtd3', 0x1f0000, 0x400000),
+                      ('mtd4', 0x5f0000, 0x500000), ('mtd6', 0xff0000, 0x10000)]:
+    assert a[off:off+sz] == b[off:off+sz], f'{name} unexpectedly changed during one-slot staging'
+print('RESULT oneslot_mtd2_untouched_stage=OK')
+PY
+
+    # 2. Boot 1 via one-slot Malta kexec trampoline -> stage-2 6.18 -> stock /sbin/init (rw + night mode).
+    rm -f "$boot1_after" "$boot2_after"
+    python3 "$HERE/qemu_run.py" --log "$R/oneslot-boot1.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT oneslot_boot1_done=OK" \
+        --send '+18:\r' \
+        --send "+20:echo k6-oneslot-rw > /etc/k6-oneslot-rw && $find_p; echo 1 > \$P/night_mode; echo 4 > \$P/led; [ \"\$(cat \$P/led_shown)\" = 0 ] && case \"\$(cat \$L)\" in \"red=dark green=dark\"*) echo RESULT oneslot_night_filter=O\"\"K;; esac\r" \
+        --send "+24:mkdir -p /data/codex && echo 1 > /data/codex/night_mode.conf && echo RESULT oneslot_boot1_done=O\"\"K\r" \
+        --pmemsave "$FLASH_ADDR:0x1000000:$boot1_after" -- \
+        "${loader_qemu[@]}" -serial null -serial stdio \
+        -device loader,file="$staged",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+    grep -aF "k6-loader: verified active stage-2 $stage2_id" "$R/oneslot-boot1.log"
+    grep -aF 'Will call new kernel' "$R/oneslot-boot1.log"
+    grep -aF 'handing over to stock /sbin/init' "$R/oneslot-boot1.log"
+    guest_result oneslot_night_filter "$R/oneslot-boot1.log"
+    guest_result oneslot_boot1_done "$R/oneslot-boot1.log"
+
+    # 3. Boot 2 via one-slot Malta kexec trampoline -> verify rw + night_mode persisted and mtd2 untouched.
+    python3 "$HERE/qemu_run.py" --log "$R/oneslot-boot2.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT oneslot_boot2_done=OK" \
+        --send '+18:\r' \
+        --send "+20:test \"\$(cat /etc/k6-oneslot-rw)\" = k6-oneslot-rw && $find_p; [ \"\$(cat \$P/night_mode)\" = 1 ] && echo 4 > \$P/led && [ \"\$(cat \$P/led_shown)\" = 0 ] && echo 1 > \$P/led && [ \"\$(cat \$P/led_shown)\" = 1 ] && echo RESULT oneslot_boot2_done=O\"\"K\r" \
+        --pmemsave "$FLASH_ADDR:0x1000000:$boot2_after" -- \
+        "${loader_qemu[@]}" -serial null -serial stdio \
+        -device loader,file="$boot1_after",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+    grep -aF "k6-loader: verified active stage-2 $stage2_id" "$R/oneslot-boot2.log"
+    grep -aF 'night mode on (the front light shows errors and pairing only)' "$R/oneslot-boot2.log"
+    guest_result oneslot_boot2_done "$R/oneslot-boot2.log"
+    printf '\n' >> "$R/oneslot-boot2.log"
+    python3 - "$base" "$staged" "$boot2_after" <<'PY' | tee -a "$R/oneslot-boot2.log"
+import sys
+base, staged, after = [open(p, 'rb').read() for p in sys.argv[1:4]]
+# mtd2 (stock 2.6.31 fallback) must stay byte-identical to stock backup end-to-end.
+assert base[0x100000:0x1f0000] == after[0x100000:0x1f0000], 'mtd2 changed!'
+parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0xf0000), (0x1f0000, 0x400000),
+         (0x5f0000, 0x500000), (0xaf0000, 0x500000), (0xff0000, 0x10000)]
+changed = [i for i, (o, s) in enumerate(parts) if staged[o:o + s] != after[o:o + s]]
+assert changed == [4], f'unexpected runtime partition changes: {changed}'
+print('RESULT oneslot_mtd2_stock_identical=OK')
+print('RESULT oneslot_only_data_changed=OK')
+PY
+
+    # 4. Missing stage-2 on mtd5: safe fault halt, zero PID 1 panic across > PANIC_TIMEOUT (5 s).
+    python3 "$HERE/qemu_run.py" --log "$R/oneslot-missing.log" --seconds 15 \
+        --expect "entering safe fault halt" -- \
+        "${loader_qemu[@]}" -serial null -serial stdio \
+        -device loader,file="$base",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+    grep -aF 'ERROR: no stage-2 boot pointer (/kernel6/boot/active) on mtd5' "$R/oneslot-missing.log"
+    grep -aF 'entering safe fault halt (PID 1 will not panic' "$R/oneslot-missing.log"
+    ! grep -aq 'Kernel panic' "$R/oneslot-missing.log"
+    echo 'RESULT oneslot_missing_no_panic=OK'
+
+    # 5. Corrupt stage-2 on mtd5 (no previous): SHA-256 mismatch -> safe fault halt, zero PID 1 panic.
+    # 6. Corrupt active + valid previous: active rejected -> falls back cleanly to previous and boots!
+    local mut_dir="$T/oneslot-mut" mut_cpio="$T/oneslot-mut.cpio"
+    for mode in corrupt fallback; do
+        initramfs "$mut_dir" "$HERE/cache_fixture.sh" "$mut_cpio" \
+            sh mount umount mkdir rm cp cat printf sync sleep
+        cat > "$mut_dir/init" <<INIT
+#!/bin/sh
+set -eu
+export PATH=/bin
+mount -t proc proc /proc
+mount -t devtmpfs dev /dev
+mount -t jffs2 /dev/mtdblock5 /mnt/cache
+boot=/mnt/cache/kernel6/boot
+id=\$(cat "\$boot/active")
+if [ "$mode" = corrupt ]; then
+    printf '%0128d\n' 0 > "\$boot/\$id/kernel.uImage"
+    rm -f "\$boot/previous"
+else
+    # Keep valid stage-2 in previous; activate a corrupt bundle (>= 64 B) whose manifest
+    # is valid but whose kernel.uImage fails SHA-256 verification.
+    printf '%s\n' "\$id" > "\$boot/previous"
+    bad_dir="\$boot/0000000000000000000000000000000000000000000000000000000000000000"
+    mkdir -p "\$bad_dir"
+    printf '%0128d\n' 1 > "\$bad_dir/kernel.uImage"
+    printf 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  kernel.uImage\n' > "\$bad_dir/SHA256SUMS"
+    bad_id=\$(/bin/busybox sha256sum "\$bad_dir/SHA256SUMS" | /bin/busybox awk '{print \$1}')
+    /bin/busybox mv "\$bad_dir" "\$boot/\$bad_id"
+    printf '%s\n' "\$bad_id" > "\$boot/active"
+fi
+sync
+umount /mnt/cache
+echo "RESULT oneslot_mut_$mode=OK"
+while :; do sleep 60; done
+INIT
+        chmod 755 "$mut_dir/init"
+        (cd "$mut_dir" && find . | cpio -o -H newc --quiet) > "$mut_cpio"
+        local out_bin="$corrupt"
+        [ "$mode" = fallback ] && out_bin="$fallback"
+        rm -f "$out_bin"
+        python3 "$HERE/qemu_run.py" --log "$R/oneslot-mut-$mode.log" --seconds 30 \
+            --finish-on "RESULT oneslot_mut_$mode=OK" --pmemsave "$FLASH_ADDR:0x1000000:$out_bin" -- \
+            "${QEMU[@]}" -serial null -serial stdio -initrd "$mut_cpio" \
+            -device loader,file="$staged",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_BOTH_RW"
+    done
+
+    python3 "$HERE/qemu_run.py" --log "$R/oneslot-corrupt.log" --seconds 15 \
+        --expect "entering safe fault halt" -- \
+        "${loader_qemu[@]}" -serial null -serial stdio \
+        -device loader,file="$corrupt",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+    grep -aF 'stage-2 kernel.uImage SHA-256 mismatch' "$R/oneslot-corrupt.log"
+    grep -aF 'entering safe fault halt (PID 1 will not panic' "$R/oneslot-corrupt.log"
+    ! grep -aq 'Kernel panic' "$R/oneslot-corrupt.log"
+    echo 'RESULT oneslot_corrupt_no_panic=OK'
+
+    python3 "$HERE/qemu_run.py" --log "$R/oneslot-fallback.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT oneslot_fallback_boot=OK" \
+        --send '+18:\r' --send '+20:echo RESULT oneslot_fallback_boot=O""K\r' -- \
+        "${loader_qemu[@]}" -serial null -serial stdio \
+        -device loader,file="$fallback",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+    grep -aF 'stage-2 kernel.uImage SHA-256 mismatch' "$R/oneslot-fallback.log"
+    grep -aF 'active stage-2 unavailable; trying previous fallback' "$R/oneslot-fallback.log"
+    grep -aF "verified previous stage-2 $stage2_id" "$R/oneslot-fallback.log"
+    guest_result oneslot_fallback_boot "$R/oneslot-fallback.log"
+    echo 'RESULT oneslot_all=OK'
+}
+
 test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs legacy mmap layout
     initramfs "$T/initramfs-hal" "$HERE/hal_test_init.sh" "$T/hal-initrd.cpio" \
         sh mount umount ls cat grep wc head tail dmesg uname sleep kill chroot mkdir pidof poweroff
@@ -888,6 +1109,7 @@ case "${1:-all}" in
     capacity) test_capacity ;;
     wifi3) test_wifi3 ;;
     wifi5g) test_wifi5g ;;
+    oneslot) test_oneslot ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|night|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|night|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|all" >&2; exit 1 ;;
 esac
