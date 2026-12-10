@@ -122,6 +122,71 @@ class HbusTransportTests(unittest.TestCase):
         put.assert_called_once_with(adapter, "../../etc", "tdeenable", "1", "write empty /etc/tdeenable marker content")
         self.assertEqual(readback.call_count, 2)
 
+    def test_fw_status_parsing_takes_the_top_level_status(self):
+        # setup.firmware?status answers with fwStatus, whose packages each
+        # carry their own "status"; only the outer one gates harmony.log?put.
+        outer = '{"packageId":"","totalBytes":0,"packages":{"heos":{"status":0}},"expectedStages":0,"status":4}'
+        self.assertEqual(lan.parse_fw_status(outer), 4)
+        self.assertEqual(lan.parse_fw_status(json.dumps(outer)), 4)
+        self.assertEqual(lan.parse_fw_status('{"status":"5"}'), 5)
+        self.assertEqual(lan.parse_fw_status('{"status":0}'), 0)
+        for junk in ("", "not json", "{}", '{"status":true}', '{"status":"x"}'):
+            with self.subTest(payload=junk):
+                self.assertIsNone(lan.parse_fw_status(junk))
+
+    def test_staged_ota_clear_uses_the_ungated_package_remove_command(self):
+        transport = Mock()
+        transport.call.return_value = lan.XmppResponse("", "200", "OK", "")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(lan.clear_staged_ota(transport))
+        transport.call.assert_called_once_with(
+            "harmony.firmware?packageremove", {"name": "../../cache/tempOta*"}, 30
+        )
+        transport.call.return_value = lan.XmppResponse("", "500", "Error", "")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(lan.clear_staged_ota(transport))
+        transport.call.side_effect = TimeoutError("no reply")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(lan.clear_staged_ota(transport))
+
+    def test_staged_ota_recovery_clears_and_restarts_for_status_4(self):
+        for status in (4, 5):
+            with self.subTest(status=status), patch.object(lan, "read_fw_status", return_value=status), patch.object(lan, "clear_staged_ota", return_value=True) as clear, patch.object(lan, "reopen_xmpp_after_app_restart") as restart, contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(lan.recover_from_fw_download_203(Mock(), "192.0.2.1", 5222))
+            clear.assert_called_once()
+            restart.assert_called_once()
+
+    def test_staged_ota_recovery_leaves_a_running_download_alone(self):
+        for status in (2, 0, 1, 3, None):
+            with self.subTest(status=status), patch.object(lan, "read_fw_status", return_value=status), patch.object(lan, "clear_staged_ota", side_effect=AssertionError) as clear, patch.object(lan, "reopen_xmpp_after_app_restart", side_effect=AssertionError), contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(lan.recover_from_fw_download_203(Mock(), "192.0.2.1", 5222))
+            clear.assert_not_called()
+
+    def test_staged_ota_recovery_does_not_restart_when_the_clear_fails(self):
+        with patch.object(lan, "read_fw_status", return_value=4), patch.object(lan, "clear_staged_ota", return_value=False), patch.object(lan, "reopen_xmpp_after_app_restart", side_effect=AssertionError) as restart, contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(lan.recover_from_fw_download_203(Mock(), "192.0.2.1", 5222))
+        restart.assert_not_called()
+
+    def test_persistent_203_clears_the_staged_update_then_opens_the_gate(self):
+        xmpp = Mock(spec=lan.XmppTransport)
+        closed = lan.XmppResponse("", "594", "production", "")
+        opened = lan.XmppResponse("", "200", "OK", "1")
+        err203 = SystemExit("write /etc/tdeenable failed: code=203 error=Firmware download in progress")
+        with patch.object(lan, "tde_readback", side_effect=[(False, closed), (False, closed), (True, opened)]), patch.object(lan, "log_put", side_effect=[err203, err203, None]) as put, patch.object(lan, "read_fw_status", return_value=4), patch.object(lan, "clear_staged_ota", return_value=True) as clear, patch.object(lan, "reopen_xmpp_after_app_restart") as restart, patch.object(lan, "collect_hub_ids", side_effect=AssertionError), patch.object(lan.time, "sleep"), patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 1), contextlib.redirect_stdout(io.StringIO()):
+            lan.open_tde_gate(xmpp, "192.0.2.1", 5222, 8088, "domain", "")
+        clear.assert_called_once()
+        restart.assert_called_once()
+        self.assertEqual(put.call_count, 3)
+
+    def test_persistent_203_on_a_running_download_keeps_the_old_guidance(self):
+        xmpp = Mock(spec=lan.XmppTransport)
+        closed = lan.XmppResponse("", "594", "production", "")
+        err203 = SystemExit("write /etc/tdeenable failed: code=203 error=Firmware download in progress")
+        with patch.object(lan, "tde_readback", return_value=(False, closed)), patch.object(lan, "log_put", side_effect=err203), patch.object(lan, "read_fw_status", return_value=2), patch.object(lan, "clear_staged_ota", side_effect=AssertionError) as clear, patch.object(lan, "reopen_xmpp_after_app_restart") as restart, patch.object(lan, "collect_hub_ids", return_value=[]), patch.object(lan.time, "sleep"), patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 1), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            lan.open_tde_gate(xmpp, "192.0.2.1", 5222, 8088, "domain", "")
+        clear.assert_not_called()
+        self.assertIn("no factory reset is needed for 203", str(ctx.exception))
+
     def test_fw_download_203_marker_write_waits_and_retries(self):
         adapter = lan.JsonRootTransport(Mock())
         closed = lan.XmppResponse("", "594", "production", "")

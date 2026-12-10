@@ -2196,9 +2196,38 @@ local function startCloudModule(label, moduleName)
   return task
 end
 
+-- The stock boot package check (packagemgr) is the only thing that moves the
+-- software-update status off the 4 it is created with, and harmony.log?put
+-- answers 203 "Firmware download in progress" while it is 2, 4 or 5. With the
+-- cloud blocker on we never start packagemgr, so on a hub that was already
+-- provisioned the status stays 4 for the whole boot and the hub cannot be
+-- rooted over LAN (#377). The stock check needs no cloud to finish: it resets
+-- the status whether or not the internet answers. Do that offline half here,
+-- once, with no network call of our own.
+local softwareUpdateSettled = false
+
+local function settleSoftwareUpdateStatus()
+  if softwareUpdateSettled then
+    return
+  end
+  softwareUpdateSettled = true
+  local ok, swUpdate = pcall(require, "tasks.harmonywebservices.proxy.softwareupdate")
+  if not ok or type(swUpdate) ~= "table" or type(swUpdate.resetStatus) ~= "function" then
+    log.notice("codex software-update settle skipped:", tostring(swUpdate))
+    return
+  end
+  local settled, err = pcall(swUpdate.resetStatus)
+  if not settled then
+    log.notice("codex software-update settle failed:", tostring(err))
+    return
+  end
+  log.notice("codex software-update status settled for the offline boot")
+end
+
 local function maybeStartCloudTasks()
   if cloudBlockerEnabled() then
     log.notice("codex cloud blocker active: cloudapi, pubnub, and packagemgr background tasks not started")
+    settleSoftwareUpdateStatus()
     return
   end
   if not cloudapi then
