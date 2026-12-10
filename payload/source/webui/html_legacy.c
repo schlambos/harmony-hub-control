@@ -9,6 +9,7 @@
 #include "routes_ir.h"
 #include "sysconfig.h"
 #include "wifi_mode.h"
+#include "sysread.h"
 
 static void page_head(FILE *f, const char *title) {
     int cloud_blocked = load_cloud_blocker();
@@ -346,22 +347,18 @@ static void status_panel(FILE *f, const struct mqtt_config *mqtt) {
         else snprintf(uptime_label, sizeof(uptime_label), "%ldh %ldm", hours, minutes);
     }
     hub_id_ok = load_hub_id(hub_id, sizeof(hub_id));
-    run_cmd("ifconfig ath0 2>/dev/null", ifconfig, sizeof(ifconfig));
+    sys_ifconfig_text("ath0", ifconfig, sizeof(ifconfig));
     if (scan_ir_resource_stats(&device_count, &command_count, NULL, NULL) != 0) {
         device_count = -1;
         command_count = 0;
     }
     if (device_count < 0) snprintf(inventory_label, sizeof(inventory_label), "unknown");
     else snprintf(inventory_label, sizeof(inventory_label), "%d devices", device_count);
-    {
-        char esc_id[128], cmd[384];
-        if (hub_id_ok) {
-            shell_escape_single(hub_id, esc_id, sizeof(esc_id));
-            snprintf(cmd, sizeof(cmd), "/data/codex/bin/codex_hbus '%s' harmony.engine?getCurrentActivity '{}' 2>/dev/null", esc_id);
-            run_cmd(cmd, activity, sizeof(activity));
-        } else {
-            activity[0] = '\0';
-        }
+    if (hub_id_ok) {
+        /* In-process, like every other engine call: no shell, no helper. */
+        hub_engine_call(hub_id, "harmony.engine?getCurrentActivity", "{}", activity, sizeof(activity));
+    } else {
+        activity[0] = '\0';
     }
     fprintf(f, "<section id='view-overview' data-view='overview' class='section active'><div class='section-head'><div><h2>Dashboard</h2><div class='section-lead'>Check hub health, saved devices, and service status before changing settings.</div></div></div>");
     fprintf(f, "<div class='cards dashboard-cards'>");
@@ -1242,9 +1239,9 @@ static void system_panel(FILE *f) {
     int cloud_blocked = load_cloud_blocker();
     struct webui_auth_config auth;
     load_webui_auth(&auth);
-    run_cmd("echo '--- uname ---'; uname -a; echo; echo '--- memory ---'; cat /proc/meminfo; echo; echo '--- mounts ---'; mount; echo; echo '--- processes ---'; ps", info, sizeof(info));
-    run_cmd(SYSTEM_RAM_LOG_SECTIONS, logs, sizeof(logs));
-    run_cmd(SYSTEM_BREADCRUMB_SECTION, last_boot, sizeof(last_boot));
+    sys_info_text(info, sizeof(info));
+    sys_ram_log_sections(logs, sizeof(logs));
+    sys_breadcrumb_section(last_boot, sizeof(last_boot));
     fprintf(f, "<section id='view-system' data-view='system' class='section'><div class='section-head'><div><h2>System</h2><div class='section-lead'>Check device information, read logs, or reboot when a saved change needs it.</div></div></div>");
     fprintf(f, "<div class='grid'><details><summary>System information</summary><pre>");
     html(f, info);

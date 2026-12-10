@@ -50,6 +50,7 @@ fun SettingsTab(
     onOpenBluetooth: () -> Unit,
     onOpenPlugins: () -> Unit,
     onOpenAdvanced: () -> Unit,
+    onOpenRestore: () -> Unit,
     onAddQuickTile: () -> Unit,
     onAddWidget: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
@@ -214,6 +215,14 @@ fun SettingsTab(
                         checked = nightMode?.supported == true && nightMode.enabled,
                         enabled = nightModeAvailable,
                         onCheckedChange = viewModel::setNightMode,
+                    )
+                    GroupDivider()
+                    ListRow(
+                        title = "Back up and restore",
+                        subtitle = "Save the hub's setup to a file, or restore one",
+                        showChevron = true,
+                        enabled = state.isConnected,
+                        onClick = onOpenRestore,
                     )
                     GroupDivider()
                     ListRow(

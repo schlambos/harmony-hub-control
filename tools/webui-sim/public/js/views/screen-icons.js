@@ -5,19 +5,23 @@
    which @HGBaum tested on a Harmony Elite (issue #310, 1 to 270). The
    pictures here are a preview only; the remote draws its own.
 
-   Our own preview is a small tile: a short mark that hints at the icon and
-   its FunctionId. A redrawn set can replace it without any code change:
-   drop `<id>.svg` files into icons/screen/ (the directory this module reads
-   SCREEN_ICON_DIR from) and the picker shows them instead. */
+   The pictures and their descriptions are @HGBaum's redrawn set (CC0), kept
+   as files in icons/screen/ and built into screen-icon-art.js by
+   tools/screen_icons.mjs, because the hub serves one script and no folder of
+   loose files. An id without a picture there shows a small text mark
+   instead, so the list below can run ahead of the pictures. */
 
 import { icon, openSheet } from "../ui/shell.js";
+import { SCREEN_ICON_ART, SCREEN_ICON_ART_ATTRS } from "./screen-icon-art.js";
 
+/** Where the pictures' source files live (tools/screen_icons.mjs reads them). */
 export const SCREEN_ICON_DIR = "icons/screen";
 export const SCREEN_ICON_MAX = 300;
 
-/* id: the FunctionId-. name: what the Elite shows. mark: our own preview's
-   text. tint: a colour the remote uses for the icon, when it has one. */
-export const SCREEN_ICONS = [
+/* id: the FunctionId-. name: what the Elite shows, used when the picture set
+   has no description for it. mark: the text shown when there is no picture.
+   tint: a colour the remote uses for the icon, for the mark. */
+const OWN_ICONS = [
   { id: 32, name: "Letter A in a box", mark: "A" },
   { id: 33, name: "Plus sign", mark: "+" },
   { id: 36, name: "Aspect ratio", mark: "AR" },
@@ -118,6 +122,20 @@ export const SCREEN_ICONS = [
   { id: 270, name: "Game B", mark: "B" },
 ];
 
+/* Every icon the picker offers: `name` is the picture set's description when
+   it has one, `art` its picture's markup (null without one), `command` the
+   command that carries this id on a hub, when the set names one. */
+export const SCREEN_ICONS = OWN_ICONS.map((own) => {
+  const drawn = SCREEN_ICON_ART[own.id];
+  return {
+    ...own,
+    name: drawn?.name || own.name,
+    art: drawn?.art ?? null,
+    command: drawn?.command ?? "",
+    placeholder: Boolean(drawn?.placeholder),
+  };
+});
+
 const BY_ID = new Map(SCREEN_ICONS.map((icon) => [icon.id, icon]));
 
 /** The icon the remote draws for a FunctionId, or null when it has none. */
@@ -138,45 +156,30 @@ function escapeText(value) {
   ));
 }
 
-/** One icon as markup: the picture from SCREEN_ICON_DIR when there is one,
-    our own mark otherwise. wireScreenIconTiles makes that choice visible. */
-export function screenIconTile(id, { size = 24 } = {}) {
+/** One icon as markup: its picture when the set has one, its text mark
+    otherwise. `art` overrides the set (tests pass null to see the mark). */
+export function screenIconTile(id, { size = 24, art } = {}) {
   const icon = screenIcon(id);
+  const drawn = art === undefined ? icon?.art : art;
+  const name = icon ? `${icon.name} (${icon.id})` : `No icon (${cleanFunctionId(id)})`;
+  if (icon && drawn) {
+    return `<span class="screen-icon has-art" title="${escapeText(name)}">` +
+      `<svg class="screen-icon-art" ${SCREEN_ICON_ART_ATTRS} ` +
+      `width="${size}" height="${size}" aria-hidden="true" focusable="false">${drawn}</svg></span>`;
+  }
   const mark = icon?.mark ?? "–";
   const tint = icon?.tint ? ` data-tint="${escapeText(icon.tint)}"` : "";
-  const name = icon ? `${icon.name} (${icon.id})` : `No icon (${cleanFunctionId(id)})`;
-  const picture = icon
-    ? `<img class="screen-icon-img" src="${SCREEN_ICON_DIR}/${icon.id}.svg" alt="" ` +
-      `width="${size}" height="${size}" data-screen-icon-img hidden>`
-    : "";
-  return `<span class="screen-icon"${tint} title="${escapeText(name)}">${picture}` +
+  return `<span class="screen-icon"${tint} title="${escapeText(name)}">` +
     `<span class="screen-icon-mark" aria-hidden="true">${escapeText(mark)}</span></span>`;
 }
 
-/** After the markup is in the page: show the picture when it loaded, drop it
-    (and keep our own mark) when it didn't. */
-export function wireScreenIconTiles(root) {
-  for (const img of root.querySelectorAll("[data-screen-icon-img]")) {
-    const show = () => {
-      img.hidden = false;
-      img.parentElement?.querySelector(".screen-icon-mark")?.setAttribute("hidden", "");
-    };
-    const drop = () => img.remove();
-    if (img.complete) {
-      if (img.naturalWidth > 0) show();
-      else drop();
-    } else {
-      img.addEventListener("load", show, { once: true });
-      img.addEventListener("error", drop, { once: true });
-    }
-  }
-}
-
-/** The icons whose id or name matches a search, plus "no icon" first. */
+/** The icons whose id, description or command name matches a search. */
 export function searchScreenIcons(query) {
   const q = String(query ?? "").trim().toLowerCase();
   if (!q) return SCREEN_ICONS;
-  return SCREEN_ICONS.filter((icon) => String(icon.id).includes(q) || icon.name.toLowerCase().includes(q));
+  return SCREEN_ICONS.filter((icon) => String(icon.id).includes(q)
+    || icon.name.toLowerCase().includes(q)
+    || icon.command.toLowerCase().includes(q));
 }
 
 /** A picker's markup: every icon as a button, the current one pressed. */
@@ -211,7 +214,6 @@ export function openScreenIconPicker({ current = 0, onPick }) {
       const grid = content.querySelector("[data-icon-grid]");
       const draw = () => {
         grid.innerHTML = screenIconGridMarkup({ current: chosen, query });
-        wireScreenIconTiles(grid);
       };
       content.addEventListener("click", (event) => {
         const choice = event.target.closest("[data-icon-pick]");

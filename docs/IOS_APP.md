@@ -2,7 +2,7 @@
 
 Melodious includes an **experimental, native Swift/SwiftUI client for iPhone and iPad** (`ios/`). It is an addition to the web app, the Android app, and the Windows/Linux/macOS desktop apps — not a replacement for any of them.
 
-It ships with the **2.5.0** release as an **unsigned `.ipa` (`melodious-ios-2.5.0.ipa`) for sideloading** with AltStore or SideStore, or you can build and install it directly onto your iPad or iPhone from a Mac using Xcode free provisioning. It is not on the App Store or TestFlight.
+It ships as an **unsigned `.ipa` for sideloading** with AltStore or SideStore, or you can build and install it directly onto your iPad or iPhone from a Mac using Xcode free provisioning. Use `melodious-ios-2.5.0.ipa` for the stable release, or follow the [2.6.0-rc1 release notes](RELEASE_NOTES_2_6_0_RC1.md) to try the candidate. It is not on the App Store or TestFlight.
 
 > **Screenshots:** Captured directly from **iOS 27.2 Simulator** (`Xcode 27.2`) running against `tools/webui-sim` on **iPad Pro 11-inch (M5)** (`2420×1668`, landscape) and **iPhone 18 Pro** (`1206×2622`, portrait).
 
@@ -73,22 +73,22 @@ Use the hub's web app (`http://<hub-ip>:8080/`), the desktop app, or the Android
 
 ---
 
-## 3. Sideloading `melodious-ios-2.5.0.ipa` (AltStore & SideStore)
+## 3. Sideloading the IPA (AltStore & SideStore)
 
-The release asset `melodious-ios-2.5.0.ipa` is an unsigned application archive (`Payload/Melodious.app`). Sideloading tools re-sign it on the fly with your own Apple ID.
+The release asset `melodious-ios-<version>.ipa` is an unsigned application archive (`Payload/Melodious.app`). Sideloading tools re-sign it on the fly with your own Apple ID.
 
 ### Option A: SideStore (recommended for iPad & iPhone)
 
 1. Install and set up [SideStore](https://sidestore.io/) on your iPad or iPhone (requires a one-time pairing file from a computer and the local WireGuard loopback profile used by SideStore).
-2. Download `melodious-ios-2.5.0.ipa` from the [Melodious release page](https://github.com/schlambos/harmony-hub-control/releases) onto your iPad or iPhone.
-3. Open **SideStore → My Apps**, tap **`+`** in the top corner, and pick `melodious-ios-2.5.0.ipa`.
+2. Download the IPA from the [Melodious stable release page](https://github.com/schlambos/harmony-hub-control/releases/latest) onto your iPad or iPhone.
+3. Open **SideStore → My Apps**, tap **`+`** in the top corner, and pick the IPA.
 4. When you first open **Melodious**, iOS will ask: *"Melodious would like to find and connect to devices on your local network."* Tap **Allow**.
 
 ### Option B: AltStore
 
 1. Make sure **AltServer** is running on your Mac or Windows PC on the same Wi-Fi network (or connect your device over USB).
-2. Download `melodious-ios-2.5.0.ipa` on your iPad or iPhone.
-3. Open **AltStore → My Apps**, tap **`+`**, and select `melodious-ios-2.5.0.ipa`.
+2. Download the IPA from the [Melodious stable release page](https://github.com/schlambos/harmony-hub-control/releases/latest) onto your iPad or iPhone.
+3. Open **AltStore → My Apps**, tap **`+`**, and select the IPA.
 4. Launch **Melodious** and tap **Allow** when prompted for Local Network access.
 
 ### The 7-day free Apple ID refresh reality
@@ -124,13 +124,13 @@ If you have a Mac with Xcode, you can build, sign with a free Apple ID, and inst
 
 ### Build the unsigned release IPA
 
-Building `melodious-ios-2.5.0.ipa` requires a Mac with a full installation of Xcode (Command Line Tools alone do not include the iOS SDK and `./ios/build-ipa.sh` will refuse to build without Xcode):
+Building the IPA requires a Mac with a full installation of Xcode (Command Line Tools alone do not include the iOS SDK and `./ios/build-ipa.sh` will refuse to build without Xcode):
 
 ```bash
 ./ios/build-ipa.sh
 ```
 
-This runs `xcodebuild` (`-configuration Release -destination "generic/platform=iOS"` with code signing disabled), packages `Payload/Melodious.app` into `ios/melodious-ios-2.5.0.ipa`, and verifies with `unzip -l` and `otool` that the archive contains an iOS (`LC_BUILD_VERSION` platform 2) `Payload/Melodious.app/Melodious` executable and `Payload/Melodious.app/Info.plist` with no `_CodeSignature` and no `embedded.mobileprovision`.
+This runs `xcodebuild` (`-configuration Release -destination "generic/platform=iOS"` with code signing disabled), packages `Payload/Melodious.app` into `ios/melodious-ios-<version>.ipa`, and verifies with `unzip -l` and `otool` that the archive contains an iOS (`LC_BUILD_VERSION` platform 2) `Payload/Melodious.app/Melodious` executable and `Payload/Melodious.app/Info.plist` with no `_CodeSignature` and no `embedded.mobileprovision`.
 
 ### Run the unit tests and simulator against `tools/webui-sim`
 

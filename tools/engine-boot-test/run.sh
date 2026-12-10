@@ -18,6 +18,21 @@
 #   sh tools/engine-boot-test/run.sh
 #   sh tools/engine-boot-test/run.sh --netservicestarter FILE   # boot another copy
 #   sh tools/engine-boot-test/run.sh --keep DIR                 # keep the logs
+#   sh tools/engine-boot-test/run.sh --webui                    # also drive codex_webui
+#   sh tools/engine-boot-test/run.sh --webui-baseline DIR       # measure another build
+#
+# --webui starts the shipped MIPS codex_webui in the same sandbox, pointed at
+# the real engine's 8088, and drives it over HTTP (webui_checks.py): activity
+# state and start, a tap, a hold and release, the state-digest poll (20 times),
+# and an engine Bluetooth pairing call. For each call the engine log has to
+# show the request arriving and the matching answer, and codex_webui has to
+# return that answer, with no helper exec. Then the engine is stopped: a call
+# in flight when it dies has to report "outcome unknown" and nothing is
+# re-sent, and calls made with the engine down have to fall back to the helper
+# exec, once each. --webui-baseline DIR does the same measurements with the
+# codex_webui and codex_hbus found in DIR (for example the build from main),
+# counting only: it makes no claim about in-process calls. Its results are
+# the "before" for the engine-connection count.
 #
 # The firmware is Logitech's, so it is never in the repository or in CI. The
 # suite looks for its root filesystem in $STOCK_ROOTFS_DIR, re/rootfs-pristine
@@ -28,20 +43,30 @@
 # into a skip.
 #
 # What it can't show: hal is not running (no IR, RF, Bluetooth or LED), the
-# kernel is the host's, and timing is not a hub's.
+# kernel is the host's, and timing is not a hub's. So the LTCP path (codex_webui
+# talking to hal) is not covered here, with or without --webui; the fake-server
+# tests cover it.
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
-IMAGE=melodious-engine-boot:1
+IMAGE=melodious-engine-boot:2
 
 NETSERVICESTARTER="$REPO_ROOT/payload/scripts/netservicestarter.lua"
 KEEP=""
+WEBUI=0
+BASELINE=0
+WEBUI_BIN="$REPO_ROOT/payload/bin/codex_webui"
+HBUS_BIN="$REPO_ROOT/payload/bin/codex_hbus"
 while [ "$#" -gt 0 ]; do
   case $1 in
     --netservicestarter) NETSERVICESTARTER=$2; shift 2 ;;
     --keep) KEEP=$2; shift 2 ;;
-    *) echo "usage: $0 [--netservicestarter FILE] [--keep DIR]" >&2; exit 2 ;;
+    --webui) WEBUI=1; shift ;;
+    --webui-baseline)
+      WEBUI=1; BASELINE=1
+      WEBUI_BIN="$2/codex_webui"; HBUS_BIN="$2/codex_hbus"; shift 2 ;;
+    *) echo "usage: $0 [--netservicestarter FILE] [--keep DIR] [--webui | --webui-baseline DIR]" >&2; exit 2 ;;
   esac
 done
 
@@ -79,7 +104,12 @@ mkdir -p "$WORK/src" "$WORK/seed" "$WORK/out"
 cp "$NETSERVICESTARTER" "$WORK/src/netservicestarter.lua"
 cp "$REPO_ROOT/payload/activity/codexactivity.lua" "$WORK/src/codexactivity.lua"
 cp "$REPO_ROOT/payload/mqtt/codexmqtt.lua" "$WORK/src/codexmqtt.lua"
-cp "$REPO_ROOT/payload/bin/codex_hbus" "$WORK/src/codex_hbus"
+cp "$HBUS_BIN" "$WORK/src/codex_hbus"
+if [ "$WEBUI" -eq 1 ]; then
+  [ -f "$WEBUI_BIN" ] && [ -f "$HBUS_BIN" ] || { echo "FAIL: $WEBUI_BIN or $HBUS_BIN is missing" >&2; exit 1; }
+  cp "$WEBUI_BIN" "$WORK/src/codex_webui"
+  cp "$HERE/webui_checks.py" "$WORK/src/webui_checks.py"
+fi
 
 # A configured hub's /data, from fixtures only: the hub-emu resources, the
 # index the engine keeps beside them, and the provisioning record a hub has
@@ -110,6 +140,7 @@ docker run --rm --network none \
   --cap-add SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
   --security-opt systempaths=unconfined \
   -e READY_TIMEOUT="${READY_TIMEOUT:-90}" -e SETTLE_SECONDS="${SETTLE_SECONDS:-6}" \
+  -e WEBUI="$WEBUI" -e BASELINE="$BASELINE" \
   -v "$ROOTFS:/rootfs:ro" -v "$WORK/src:/src:ro" -v "$WORK/seed:/seed:ro" -v "$WORK/out:/out" \
   -v "$HERE/boot.sh:/boot.sh:ro" \
   "$IMAGE" sh /boot.sh || rc=$?
@@ -122,10 +153,22 @@ fi
 if [ "$rc" -eq 0 ]; then
   sed -n 1p "$WORK/out/verdict"
   echo "ok: the stock engine booted with our Lua, loaded codexactivity and codexmqtt, and answered"
+  if [ "$WEBUI" -eq 1 ]; then
+    cat "$WORK/out/webui-report.txt"
+    if [ "$BASELINE" -eq 1 ]; then
+      echo "ok: measured the baseline build; counts only, no in-process claim"
+    else
+      echo "ok: codex_webui's in-process engine calls were answered by the real engine, and the fallbacks held"
+    fi
+  fi
   exit 0
 fi
 echo "engine-boot failed (exit $rc)"
 [ -f "$WORK/out/verdict" ] && cat "$WORK/out/verdict"
+if [ -f "$WORK/out/webui-report.txt" ]; then
+  echo "--- codex_webui checks"
+  cut -c1-400 "$WORK/out/webui-report.txt"
+fi
 if [ -f "$WORK/out/hbus.log" ]; then
   echo "--- codex_hbus"
   cut -c1-300 "$WORK/out/hbus.log"

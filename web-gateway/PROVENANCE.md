@@ -66,6 +66,9 @@ into this directory. `ui/assets.json` lists every served file:
 - **Material Icons** glyphs are embedded in the canonical `js/ui/icons.js`:
   Apache License 2.0, served at `licenses/material-icons-license.txt` from
   `third_party/material-icons/LICENSE`.
+- **On-screen button icon pictures** are embedded in the canonical
+  `js/views/screen-icon-art.js`: redrawn by @HGBaum and dedicated to the
+  public domain (CC0 1.0), `third_party/hgbaum-screen-icons/README.md`.
 - **Overlays in `ui/`** (same paths as the hub versions): `js/app.js` is
   adapted from the canonical `js/app.js` (Matthew Gibbons, MIT; the header
   says so); `js/state.js`, `js/api.js` and `js/views/key-repeat.js` keep

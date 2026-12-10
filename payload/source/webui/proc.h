@@ -18,6 +18,24 @@ int harmony_hbus_call(
     char *reply,
     size_t reply_len
 );
+/* One engine call: in-process over HBus, falling back to the helper exec only
+   when nothing was sent.  An answer that may or may not have been applied
+   comes back as -1 with "outcome unknown" in reply, and is never re-sent. */
+int hub_engine_call(
+    const char *hub_id,
+    const char *command,
+    const char *params,
+    char *reply,
+    size_t reply_len
+);
+/* Today's /bin/sh + codex_hbus path, kept as the fallback. */
+int hub_engine_call_helper(
+    const char *hub_id,
+    const char *command,
+    const char *params,
+    char *reply,
+    size_t reply_len
+);
 int spawn_detached(const char *cmd);
 int run_hal_json(const char *cmd_name, const char *params_json, int timeout, char *out, size_t outlen);
 int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen);

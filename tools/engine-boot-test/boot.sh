@@ -37,8 +37,14 @@ printf '{"plugin":"codexactivity"}\n' > "$HUB"/pkg/codexactivity/manifest.json
 printf '{"plugin":"codexmqtt"}\n' > "$HUB"/pkg/codexmqtt/manifest.json
 cp /src/codex_hbus "$HUB"/data/codex/bin/codex_hbus
 chmod 755 "$HUB"/data/codex/bin/codex_hbus
+if [ "${WEBUI:-0}" = 1 ]; then
+  cp /src/codex_webui "$HUB"/data/codex/bin/codex_webui
+  chmod 755 "$HUB"/data/codex/bin/codex_webui
+  cp /src/codex_hbus "$HUB"/data/codex/bin/codex_hbus.real
+  chmod 755 "$HUB"/data/codex/bin/codex_hbus.real
+fi
 
-export READY_TIMEOUT SETTLE_SECONDS HUB
+export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE
 exec unshare --user --map-root-user --mount --pid --net --fork sh -c '
 fail() { echo "FAIL $*" >> /out/verdict; }
 
@@ -112,6 +118,21 @@ if [ "$ready" -eq 1 ]; then
   # Let the plugin worker loops and the delayed stock tasks run a few passes.
   sleep "$SETTLE_SECONDS"
   kill -0 "$ENGINE" 2>/dev/null || fail "the engine process exited after startup"
+fi
+
+# --webui: codex_webui against this same engine. Every codex_hbus the web UI
+# starts (its fallback, and the engine-bound background calls) is counted by a
+# wrapper around the shipped helper; the checks run in webui_checks.py, which
+# stops the engine at the end.
+if [ "$ready" -eq 1 ] && [ "${WEBUI:-0}" = 1 ]; then
+  cat > "$HUB"/data/codex/bin/codex_hbus <<WRAP
+#!/bin/sh
+echo "\$\$ \$2" >> /data/codex/helper-execs.log
+exec /data/codex/bin/codex_hbus.real "\$@"
+WRAP
+  chmod 755 "$HUB"/data/codex/bin/codex_hbus
+  : > "$HUB"/data/codex/helper-execs.log
+  ENGINE_PID=$ENGINE python3 -I /src/webui_checks.py || fail "codex_webui checks failed (see the report below)"
 fi
 
 # Any Lua error at load or in a task. The engine logs a dead task as

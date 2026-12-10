@@ -30,3 +30,25 @@ Collected here for the next release notes.
   that erasing unpairs the remote. The Linux steps for USB access, Electron's sandbox and building from a
   git clone are in `desktop/README.md` (#302).
 - The Setup Wizard ran end to end on Ubuntu with three hubs (#302). The Linux desktop app still runs from source.
+- Android: Settings has a Back up and restore screen. It saves the hub's full backup to a file, and
+  restores one: it says whether the backup is from this hub or another one and what will be skipped,
+  offers "Also bring the Logitech account files" (off by default) for another hub's backup, and then
+  shows what the hub restored and skipped and whether to restart it.
+- Web and desktop: sequences can be created, edited and deleted in the On-screen buttons editor's new
+  Sequences tab, as in the Android app: add, remove and reorder steps, set waits, and hold a command
+  (Hold for, 0.5 to 5 s, IR and Bluetooth devices). An edit reaches the copy of the sequence each
+  remote's keys run.
+- Android: editing or deleting a sequence now reaches the copy each remote's keys run. Before, a Smart
+  Control or Companion key that ran the sequence kept its old steps until the activity was saved again.
+- The icon picker for on-screen buttons and device screen rows shows a picture of each of the 98 icons a
+  Harmony Elite draws, on the web, desktop and Android, with a description of each. The pictures and
+  descriptions are by @HGBaum, who redrew them and gave them to the project (CC0). They add 24 KB to
+  the hub's web server, and the picker no longer asks the hub for a file per icon (#310).
+- Action tiles in the TV favorites grid: a favorite that runs a device command, such as a Home
+  Assistant action, instead of tuning. "Add action tile" in the favorites editor takes a picture, a
+  device and a command, and gives the tile a number no channel uses (900 and up). The idea and the hub
+  hook are @HGBaum's (#310). Not yet tried on a real remote by the project.
+- Android: a favorite channels editor (Activities → ⋮ → Favorite channels), with action tiles. The
+  running activity's card has a ⋮ menu for it and for Buttons & sequences.
+- The favorites editor says that a remote shows favorites in one activity only, the hub's default for
+  watching TV (#310).

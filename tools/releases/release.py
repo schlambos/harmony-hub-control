@@ -91,6 +91,7 @@ BUSYBOX_SOURCE_FILES = ("LICENSE", "README.md", "busybox.config")
 # README names it and pins its SHA-256.
 BUSYBOX_UPSTREAM = re.compile(r"\b(busybox-([0-9.]+)\.tar\.bz2)`?, SHA-256 `([0-9a-f]{64})`")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+RELEASE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:-rc[1-9]\d*)?")
 
 
 class ReleaseError(Exception):
@@ -212,7 +213,7 @@ def hub_zip_files(zip_path: Path, version: str) -> tuple[list[dict], str]:
                 "size": len(data), "sha256": sha256_bytes(data),
             })
     missing = sorted(set(HUB_FILES) - seen) + sorted(HUB_INSTALLER_HELPERS - set(contents))
-    if tuple(map(int, version.split("."))) >= (2, 5, 0):
+    if tuple(map(int, version.partition("-")[0].split("."))) >= (2, 5, 0):
         missing.extend(sorted(HUB_PATCH_INPUTS - contents.keys()))
     if missing:
         raise ReleaseError(f"{zip_path.name}: missing payload files {', '.join(missing)}")
@@ -286,8 +287,8 @@ def check_apk(info: dict, version: str, label: str) -> None:
 
 def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
                    commit: str | None, apk_reader=apk_info) -> dict:
-    if not VERSION_RE.match(version):
-        raise ReleaseError(f"version {version!r} is not MAJOR.MINOR.PATCH")
+    if not RELEASE_VERSION_RE.fullmatch(version):
+        raise ReleaseError(f"version {version!r} is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rcN")
     names = asset_names(series, version)
     for name in ordered_assets(series, version):
         if not (folder / name).is_file():

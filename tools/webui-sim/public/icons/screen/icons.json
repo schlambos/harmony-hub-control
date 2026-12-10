@@ -1,0 +1,531 @@
+[
+ {
+  "functionId": 32,
+  "file": "32.svg",
+  "description": "letter A in a box"
+ },
+ {
+  "functionId": 33,
+  "file": "33.svg",
+  "description": "plus sign"
+ },
+ {
+  "functionId": 36,
+  "file": "36.svg",
+  "description": "crop frame (aspect ratio)"
+ },
+ {
+  "functionId": 37,
+  "file": "37.svg",
+  "description": "headphones",
+  "commandName": "Audio"
+ },
+ {
+  "functionId": 38,
+  "file": "38.svg",
+  "description": "letter B in a box"
+ },
+ {
+  "functionId": 39,
+  "file": "39.svg",
+  "description": "circular arrow, counter-clockwise",
+  "commandName": "Back"
+ },
+ {
+  "functionId": 40,
+  "file": "40.svg",
+  "description": "blue square (colour key)",
+  "commandName": "Blue"
+ },
+ {
+  "functionId": 41,
+  "file": "41.svg",
+  "description": "open book with bookmark"
+ },
+ {
+  "functionId": 42,
+  "file": "42.svg",
+  "description": "large sun (brighter)"
+ },
+ {
+  "functionId": 43,
+  "file": "43.svg",
+  "description": "small sun (dimmer)"
+ },
+ {
+  "functionId": 44,
+  "file": "44.svg",
+  "description": "document with magnifier"
+ },
+ {
+  "functionId": 49,
+  "file": "49.svg",
+  "description": "letter C in a box"
+ },
+ {
+  "functionId": 53,
+  "file": "53.svg",
+  "description": "red ring (record)"
+ },
+ {
+  "functionId": 57,
+  "file": "57.svg",
+  "description": "X in a blue circle (cancel)"
+ },
+ {
+  "functionId": 58,
+  "file": "58.svg",
+  "description": "letter D in a box"
+ },
+ {
+  "functionId": 62,
+  "file": "62.svg",
+  "description": "chevron down",
+  "commandName": "DirectionDown"
+ },
+ {
+  "functionId": 63,
+  "file": "63.svg",
+  "description": "chevron left",
+  "commandName": "DirectionLeft"
+ },
+ {
+  "functionId": 64,
+  "file": "64.svg",
+  "description": "chevron right",
+  "commandName": "DirectionRight"
+ },
+ {
+  "functionId": 65,
+  "file": "65.svg",
+  "description": "chevron up",
+  "commandName": "DirectionUp"
+ },
+ {
+  "functionId": 66,
+  "file": "66.svg",
+  "description": "disc in a square"
+ },
+ {
+  "functionId": 67,
+  "file": "67.svg",
+  "description": "disc in a square, badge 1"
+ },
+ {
+  "functionId": 68,
+  "file": "68.svg",
+  "description": "disc in a square, badge 2"
+ },
+ {
+  "functionId": 69,
+  "file": "69.svg",
+  "description": "disc in a square, badge 3"
+ },
+ {
+  "functionId": 70,
+  "file": "70.svg",
+  "description": "disc in a square, badge 4"
+ },
+ {
+  "functionId": 71,
+  "file": "71.svg",
+  "description": "disc in a square, badge 5"
+ },
+ {
+  "functionId": 72,
+  "file": "72.svg",
+  "description": "disc in a square, badge 6"
+ },
+ {
+  "functionId": 74,
+  "file": "74.svg",
+  "description": "eject",
+  "commandName": "Eject"
+ },
+ {
+  "functionId": 75,
+  "file": "75.svg",
+  "description": "arrow leaving a door (exit)",
+  "commandName": "Exit"
+ },
+ {
+  "functionId": 76,
+  "file": "76.svg",
+  "description": "fast forward",
+  "commandName": "FastForward"
+ },
+ {
+  "functionId": 77,
+  "file": "77.svg",
+  "description": "star"
+ },
+ {
+  "functionId": 80,
+  "file": "80.svg",
+  "description": "bar with arrowhead (frame step)"
+ },
+ {
+  "functionId": 83,
+  "file": "83.svg",
+  "description": "green square (colour key)",
+  "commandName": "Green"
+ },
+ {
+  "functionId": 85,
+  "file": "85.svg",
+  "description": "i in a circle",
+  "commandName": "Info"
+ },
+ {
+  "functionId": 88,
+  "file": "88.svg",
+  "description": "TV set labelled TV"
+ },
+ {
+  "functionId": 89,
+  "file": "89.svg",
+  "description": "Windows logo in a circle (Media Center)",
+  "placeholder": "neutral stand-in for the Windows Media Center logo, which is not reproduced"
+ },
+ {
+  "functionId": 90,
+  "file": "90.svg",
+  "description": "sheet with lines (menu)",
+  "commandName": "Menu"
+ },
+ {
+  "functionId": 91,
+  "file": "91.svg",
+  "description": "speaker crossed out (mute)",
+  "commandName": "Mute"
+ },
+ {
+  "functionId": 92,
+  "file": "92.svg",
+  "description": "music note"
+ },
+ {
+  "functionId": 93,
+  "file": "93.svg",
+  "description": "stack of pictures"
+ },
+ {
+  "functionId": 94,
+  "file": "94.svg",
+  "description": "radio"
+ },
+ {
+  "functionId": 96,
+  "file": "96.svg",
+  "description": "film strip"
+ },
+ {
+  "functionId": 101,
+  "file": "101.svg",
+  "description": "play triangle in a circle"
+ },
+ {
+  "functionId": 104,
+  "file": "104.svg",
+  "description": "chevron down (second style)"
+ },
+ {
+  "functionId": 105,
+  "file": "105.svg",
+  "description": "chevron up (second style)"
+ },
+ {
+  "functionId": 106,
+  "file": "106.svg",
+  "description": "pause",
+  "commandName": "Pause"
+ },
+ {
+  "functionId": 112,
+  "file": "112.svg",
+  "description": "picture-in-picture"
+ },
+ {
+  "functionId": 113,
+  "file": "113.svg",
+  "description": "play",
+  "commandName": "Play"
+ },
+ {
+  "functionId": 114,
+  "file": "114.svg",
+  "description": "power symbol on red circle",
+  "commandName": "PowerOff"
+ },
+ {
+  "functionId": 115,
+  "file": "115.svg",
+  "description": "power symbol on green circle",
+  "commandName": "PowerOn"
+ },
+ {
+  "functionId": 116,
+  "file": "116.svg",
+  "description": "power symbol, white",
+  "commandName": "PowerToggle"
+ },
+ {
+  "functionId": 125,
+  "file": "125.svg",
+  "description": "red dot (record)",
+  "commandName": "Record"
+ },
+ {
+  "functionId": 127,
+  "file": "127.svg",
+  "description": "red square (colour key)",
+  "commandName": "Red"
+ },
+ {
+  "functionId": 128,
+  "file": "128.svg",
+  "description": "repeat loop",
+  "commandName": "Repeat"
+ },
+ {
+  "functionId": 130,
+  "file": "130.svg",
+  "description": "circular arrow, counter-clockwise (return)",
+  "commandName": "Return"
+ },
+ {
+  "functionId": 131,
+  "file": "131.svg",
+  "description": "double chevron left (rewind)",
+  "commandName": "Rewind"
+ },
+ {
+  "functionId": 135,
+  "file": "135.svg",
+  "description": "magnifier in a circle",
+  "commandName": "Search"
+ },
+ {
+  "functionId": 141,
+  "file": "141.svg",
+  "description": "shuffle",
+  "commandName": "Shuffle"
+ },
+ {
+  "functionId": 142,
+  "file": "142.svg",
+  "description": "four arrows outwards (fullscreen/zoom)"
+ },
+ {
+  "functionId": 143,
+  "file": "143.svg",
+  "description": "bar + double chevron left (skip back)",
+  "commandName": "SkipBackward"
+ },
+ {
+  "functionId": 144,
+  "file": "144.svg",
+  "description": "double chevron right + bar (skip forward)",
+  "commandName": "SkipForward"
+ },
+ {
+  "functionId": 145,
+  "file": "145.svg",
+  "description": "crescent moon",
+  "commandName": "Sleep"
+ },
+ {
+  "functionId": 147,
+  "file": "147.svg",
+  "description": "purple square outline (PlayStation square)"
+ },
+ {
+  "functionId": 149,
+  "file": "149.svg",
+  "description": "speech bubble with lines (subtitle)",
+  "commandName": "Subtitle"
+ },
+ {
+  "functionId": 150,
+  "file": "150.svg",
+  "description": "screen with colour bars (teletext)",
+  "commandName": "Teletext"
+ },
+ {
+  "functionId": 158,
+  "file": "158.svg",
+  "description": "thumbs down"
+ },
+ {
+  "functionId": 159,
+  "file": "159.svg",
+  "description": "thumbs up"
+ },
+ {
+  "functionId": 160,
+  "file": "160.svg",
+  "description": "stopwatch"
+ },
+ {
+  "functionId": 161,
+  "file": "161.svg",
+  "description": "TV with antennas and face (TiVo)",
+  "placeholder": "neutral stand-in for the TiVo logo/mascot, which is not reproduced"
+ },
+ {
+  "functionId": 162,
+  "file": "162.svg",
+  "description": "list with arrow down (tray/download)"
+ },
+ {
+  "functionId": 163,
+  "file": "163.svg",
+  "description": "teal triangle in a circle (PlayStation triangle)"
+ },
+ {
+  "functionId": 166,
+  "file": "166.svg",
+  "description": "speaker, one wave (volume down)",
+  "commandName": "VolumeDown"
+ },
+ {
+  "functionId": 171,
+  "file": "171.svg",
+  "description": "speaker, several waves (volume up)",
+  "commandName": "VolumeUp"
+ },
+ {
+  "functionId": 172,
+  "file": "172.svg",
+  "description": "yellow square (colour key)",
+  "commandName": "Yellow"
+ },
+ {
+  "functionId": 173,
+  "file": "173.svg",
+  "description": "magnifier"
+ },
+ {
+  "functionId": 193,
+  "file": "193.svg",
+  "description": "text 3D"
+ },
+ {
+  "functionId": 195,
+  "file": "195.svg",
+  "description": "house",
+  "commandName": "Home"
+ },
+ {
+  "functionId": 196,
+  "file": "196.svg",
+  "description": "CC in a box"
+ },
+ {
+  "functionId": 197,
+  "file": "197.svg",
+  "description": "list with music note (playlist)"
+ },
+ {
+  "functionId": 200,
+  "file": "200.svg",
+  "description": "calendar with clock"
+ },
+ {
+  "functionId": 201,
+  "file": "201.svg",
+  "description": "wrench"
+ },
+ {
+  "functionId": 203,
+  "file": "203.svg",
+  "description": "Xbox logo",
+  "placeholder": "neutral stand-in for the Xbox logo, which is not reproduced"
+ },
+ {
+  "functionId": 204,
+  "file": "204.svg",
+  "description": "PlayStation logo",
+  "placeholder": "neutral stand-in for the PlayStation logo, which is not reproduced"
+ },
+ {
+  "functionId": 207,
+  "file": "207.svg",
+  "description": "globe"
+ },
+ {
+  "functionId": 209,
+  "file": "209.svg",
+  "description": "two gears"
+ },
+ {
+  "functionId": 212,
+  "file": "212.svg",
+  "description": "clapperboard with play"
+ },
+ {
+  "functionId": 215,
+  "file": "215.svg",
+  "description": "music notes with rays"
+ },
+ {
+  "functionId": 223,
+  "file": "223.svg",
+  "description": "green handset (answer)"
+ },
+ {
+  "functionId": 225,
+  "file": "225.svg",
+  "description": "red handset (hang up)"
+ },
+ {
+  "functionId": 226,
+  "file": "226.svg",
+  "description": "magnifier with plus (zoom in)"
+ },
+ {
+  "functionId": 227,
+  "file": "227.svg",
+  "description": "magnifier with minus (zoom out)"
+ },
+ {
+  "functionId": 259,
+  "file": "259.svg",
+  "description": "number 1 in a circle"
+ },
+ {
+  "functionId": 260,
+  "file": "260.svg",
+  "description": "number 2 in a circle"
+ },
+ {
+  "functionId": 261,
+  "file": "261.svg",
+  "description": "plus sign in a circle"
+ },
+ {
+  "functionId": 262,
+  "file": "262.svg",
+  "description": "minus sign in a circle"
+ },
+ {
+  "functionId": 267,
+  "file": "267.svg",
+  "description": "letter X in a circle (game controller)"
+ },
+ {
+  "functionId": 268,
+  "file": "268.svg",
+  "description": "letter Y in a circle (game controller)"
+ },
+ {
+  "functionId": 269,
+  "file": "269.svg",
+  "description": "letter A in a circle (game controller)"
+ },
+ {
+  "functionId": 270,
+  "file": "270.svg",
+  "description": "letter B in a circle (game controller)"
+ }
+]

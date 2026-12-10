@@ -1864,15 +1864,20 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/favorites?deviceId=<id>"
 
 ```json
 {"ok":true,"localOnly":true,"deviceId":"<id>","exists":true,"canCreate":true,
- "serviceId":"{<lineup id>}","etag":"\"<etag>\"","count":2,"max":64,"positions":[
+ "actionTiles":true,"serviceId":"{<lineup id>}","etag":"\"<etag>\"","count":3,"max":64,"positions":[
   {"number":"2","name":"Kids","station":"<uuid>","image":"<uuid>.png","logo":"ci_<uuid>","stored":true},
-  {"number":"3","name":"News","station":"<uuid>"}]}
+  {"number":"3","name":"News","station":"<uuid>"},
+  {"number":"900","name":"Garage","station":"<uuid>","action":{"deviceId":"<id>","command":"<name>"}}]}
 ```
 
 - `positions` is in the remote's order and is left out when the device has
   no favorites (`count` is 0). `logo` is the name to ask
   `/api/remote-images/image` for; `stored` says whether the hub holds it. An
   entry without a logo has neither `image` nor `logo`.
+- `actionTiles` is true on a hub that runs action tiles; an older hub leaves
+  it out, and ignores an `action` it is sent. An entry with an `action` is
+  a tile: choosing it on the remote runs that device command instead of
+  tuning ([REMOTE_IMAGES.md](REMOTE_IMAGES.md#action-tiles)).
 - `exists` is false for a device with no favorites resource yet. `canCreate`
   then says whether the first save can make one; `reason` says why not (a
   device made on the hub has no channel list, an id the hub doesn't know).
@@ -1893,6 +1898,11 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/favorites" -Method Post -ContentType
   the entry names, which must be one this device's favorites use; `logo` is a
   place (from 0) in `logos` and stores that PNG as a new logo under a fresh
   name; with neither, the favorite has no logo.
+- `action` makes the entry an action tile: `{"deviceId":"<id>","command":
+  "<name>"}`, a device on the hub and one of its commands (the name is 1 to
+  64 bytes without control characters). `null` removes it; an entry that
+  doesn't mention `action` keeps the one it had. A tile's `number` must be
+  one no other entry in the list uses.
 - `number` is 1 to 8 characters of digits, `.` and `-`; `name` is 1 to 64
   bytes without control characters. At most 64 favorites, and 64 new logos
   of up to 512x512 pixels and 512 KB each (1 MB for the whole request).

@@ -3,6 +3,8 @@
    name and a logo. They belong to the activity's channel changing device,
    so every activity that changes channels on that device shows the same
    list. Add, edit, reorder and delete here; logos are uploaded pictures.
+   An action tile (#310) is a favorite that runs a device command instead of
+   tuning: a picture, a device and a command, with a number no channel uses.
    Nothing reaches the hub until Save. docs/REMOTE_IMAGES.md */
 
 import { ApiError, getFavorites, saveFavorites } from "../api.js";
@@ -19,8 +21,16 @@ import {
 } from "../ui/shell.js";
 import { fieldId, setMessage } from "./device-sheets.js";
 import {
+  chipRowMarkup,
+  followChipRow,
+  searchDeviceCommands,
+  showPressedChip,
+} from "./button-picker.js";
+import { humanizeLabel, sortPickerDevices } from "./remote-model.js";
+import {
   LOGO_SIZE,
   NUMBER_MAX,
+  actionTilesSupported,
   channelDeviceId,
   favoriteErrors,
   favoritesFromReply,
@@ -30,6 +40,7 @@ import {
   fitsOneRequest,
   logoUrl,
   moveFavorite,
+  newActionTile,
   newFavorite,
   sharingActivities,
 } from "./favorites-model.js";
@@ -96,6 +107,12 @@ export function createFavoritesView(section) {
 
   /* -- markup ------------------------------------------------------------------ */
 
+  /* What a tile does, in words. */
+  function tileSummary(action) {
+    if (!action.deviceId || !action.command) return "Action tile · nothing picked yet";
+    return `Runs ${hub.deviceById(action.deviceId)?.name ?? "a device that's gone"} · ${action.command}`;
+  }
+
   function row(favorite, index) {
     const label = favorite.name || "this favorite";
     return `<div class="m-row fav-row" data-key="${escapeHtml(favorite.key)}">
@@ -103,7 +120,7 @@ export function createFavoritesView(section) {
           ${logoTile(favorite, 48)}
           <span class="m-row-text">
             <span class="m-row-title">${escapeHtml(favorite.name)}</span>
-            <span class="m-row-sub">Channel ${escapeHtml(favorite.number)}</span>
+            <span class="m-row-sub">${escapeHtml(favorite.action ? tileSummary(favorite.action) : `Channel ${favorite.number}`)}</span>
           </span>
         </button>
         <button type="button" class="icon-btn" data-move="${escapeHtml(favorite.key)}" data-step="-1" aria-label="Move ${escapeHtml(label)} up"${index > 0 && !saving ? "" : " disabled"}>${icon("keyboard_arrow_up")}</button>
@@ -117,9 +134,11 @@ export function createFavoritesView(section) {
     const shared = others.length
       ? ` ${others.map((n) => `“${n}”`).join(", ")} ${others.length === 1 ? "changes" : "change"} channels on the same device and ${others.length === 1 ? "shows" : "show"} the same list.`
       : "";
-    const tuning = hub.activityById(activityId)?.IsTuningDefault === false
-      ? `<p class="wiz-hint">“${escapeHtml(activityName())}” isn't the hub's default activity for watching TV; the remote may not list favorites in it.</p>`
-      : "";
+    // @HGBaum's finding on an Elite (#310): one grid at a time, the tuning default's.
+    const tuning = `<p class="wiz-hint">A remote shows favorites in one activity only: the one set as the hub's default for watching TV.${
+      hub.activityById(activityId)?.IsTuningDefault === false
+        ? ` “${escapeHtml(activityName())}” isn't that activity, so the remote won't list these in it.`
+        : ""}</p>`;
     return `<div class="wiz-intro">
         <h2 tabindex="-1">${escapeHtml(activityName())}</h2>
         <p>${escapeHtml(`The remote lists these channels in this activity. Choosing one sends its number to ${deviceName()}.${shared}`)}</p>
@@ -133,6 +152,10 @@ export function createFavoritesView(section) {
         ? `<div class="m-list">${list.map(row).join("")}</div>`
         : `<p class="list-note">No favorite channels yet.</p>`}
       <button type="button" class="btn btn-tonal btn-block" data-act="add"${full || saving ? " disabled" : ""}>${icon("add", { size: 20 })}Add a favorite</button>
+      ${actionTilesSupported(reply)
+        ? `<button type="button" class="btn btn-tonal btn-block" data-act="add-tile" aria-haspopup="dialog"${full || saving ? " disabled" : ""}>${icon("add", { size: 20 })}Add action tile</button>
+           <p class="wiz-hint">An action tile sits in the grid like a channel, with its own picture, and runs a device command when chosen: a Home Assistant action, for example.</p>`
+        : `<p class="wiz-hint">Update the hub to add action tiles, which run a device command from the favorites grid.</p>`}
       ${full ? `<p class="wiz-hint">A device can have at most ${max()} favorites.</p>` : ""}
       ${dirty() ? `<p class="wiz-hint">Nothing reaches the hub until you save.</p>` : ""}`;
   }
@@ -366,7 +389,7 @@ export function createFavoritesView(section) {
 
         content.addEventListener("submit", (event) => {
           event.preventDefault();
-          const errors = favoriteErrors(draft);
+          const errors = favoriteErrors(draft, list.filter((f) => f.key !== draft.key));
           if (Object.keys(errors).length) {
             showErrors(errors);
             return;
@@ -385,6 +408,177 @@ export function createFavoritesView(section) {
     sheet = opened;
   }
 
+  /* -- the sheet: one action tile ---------------------------------------------------
+     A picture, a device and a command. The tile's number is chosen here (the
+     lowest from 900 up that no favorite uses) and shown, not asked for. */
+  function openTileSheet(key) {
+    const existing = key ? list.find((f) => f.key === key) : null;
+    const draft = existing ? { ...existing, action: { ...existing.action } } : newActionTile(list);
+    const devices = sortPickerDevices(hub.devices().filter((d) => d.commands.length), []);
+    const prefix = fieldId("tile");
+    let nameTouched = Boolean(existing);
+    let deviceId = devices.some((d) => d.id === draft.action.deviceId) ? draft.action.deviceId : devices[0]?.id ?? "";
+    let query = "";
+    let busy = false;
+    const opened = openSheet({
+      label: existing ? `Edit ${existing.name || "action tile"}` : "Add action tile",
+      className: "pick-sheet",
+      onClose: () => {
+        if (sheet === opened) sheet = null;
+        const back = existing ? `[data-edit="${CSS.escape(existing.key)}"]` : `[data-act="add-tile"]`;
+        if (!sheet) root.querySelector(back)?.focus({ preventScroll: true });
+      },
+      render: (content, close) => {
+        content.innerHTML = `<div class="pick-head">
+            <h2 class="sheet-title" tabindex="-1" autofocus>${existing ? "Edit action tile" : "Add action tile"}</h2>
+            <button type="button" class="btn btn-filled btn-sm" data-tile="done">Done</button>
+          </div>
+          <div class="pick-scroll" data-pick-scroll-area>
+            <div class="pick-meta">
+              <div class="wiz-field">
+                <label for="${prefix}n">Name</label>
+                <input id="${prefix}n" data-tile-name value="${escapeHtml(draft.name)}" maxlength="64" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="fav-logo-field" data-tile-logo></div>
+              <input type="file" accept="image/*" data-file hidden>
+              <p class="pick-now" data-tile-now></p>
+              <p class="form-msg" data-msg role="status" aria-live="polite"></p>
+            </div>
+            <div class="pick-top">
+              ${chipRowMarkup({ attr: "data-tile-devices", label: "Device" })}
+              <label class="search-field">${icon("search", { size: 22 })}<input type="search" data-tile-search placeholder="Search commands" aria-label="Search commands" autocomplete="off"></label>
+            </div>
+            <div class="pick-list" data-tile-list></div>
+          </div>`;
+        const $ = (selector) => content.querySelector(selector);
+        const scroller = $("[data-pick-scroll-area]");
+
+        function drawTop() {
+          const hasLogo = Boolean(draft.upload || draft.logo);
+          $("[data-tile-logo]").innerHTML = `${logoTile(draft, 72)}
+              <div class="fav-logo-actions">
+                <button type="button" class="btn btn-tonal" data-tile="upload"${busy ? " disabled" : ""}>${busy ? spinner("Reading the picture") : ""}${hasLogo ? "Replace picture…" : "Upload picture…"}</button>
+                ${hasLogo ? `<button type="button" class="btn btn-text" data-tile="unlogo">Remove picture</button>` : ""}
+              </div>`;
+          $("[data-tile-now]").textContent = draft.action.command
+            ? `${tileSummary(draft.action)}. The remote sends ${draft.number} for this tile; the hub runs the command instead of tuning.`
+            : "Pick the command this tile runs.";
+          $("[data-tile-devices]").innerHTML = devices.map((d) =>
+            `<button type="button" class="chip" data-tile-device="${escapeHtml(d.id)}" aria-pressed="${d.id === deviceId}">${escapeHtml(d.name)}</button>`).join("");
+        }
+
+        function drawList() {
+          const q = query.trim();
+          const check = icon("check", { cls: "pick-check", label: "Current" });
+          const matches = searchDeviceCommands(devices, deviceId, q);
+          $("[data-tile-list]").innerHTML = !devices.length
+            ? `<p class="list-note">This hub has no devices with commands yet.</p>`
+            : matches.length
+              ? matches.map(({ device, command, index, label: rowLabel }) => {
+                const on = draft.action.deviceId === device.id && draft.action.command === command.name;
+                return `<button type="button" class="pick-row${on ? " is-current" : ""}" data-tile-chip="${escapeHtml(device.id)}" data-tile-command="${index}"><span>${escapeHtml(rowLabel)}</span>${on ? check : ""}</button>`;
+              }).join("")
+              : `<p class="list-note">Nothing matches “${escapeHtml(q)}”.</p>`;
+        }
+
+        function done() {
+          const errors = favoriteErrors(draft, list.filter((f) => f.key !== draft.key));
+          const message = errors.name || errors.action || errors.number || "";
+          if (message) {
+            setMessage($("[data-msg]"), message, "error");
+            if (errors.name) $("[data-tile-name]").focus();
+            return;
+          }
+          draft.name = draft.name.trim();
+          list = existing ? list.map((f) => (f.key === existing.key ? draft : f)) : [...list, draft];
+          close();
+          render();
+        }
+
+        content.addEventListener("click", (event) => {
+          const chip = event.target.closest("[data-tile-device]");
+          if (chip) {
+            deviceId = chip.dataset.tileDevice;
+            if (query) {
+              query = "";
+              $("[data-tile-search]").value = "";
+            }
+            drawTop();
+            drawList();
+            showPressedChip(content.querySelector(".pick-top"));
+            return;
+          }
+          const commandRow = event.target.closest("[data-tile-command]");
+          if (commandRow) {
+            const device = devices.find((d) => d.id === (commandRow.dataset.tileChip ?? deviceId));
+            const command = device?.commands[Number(commandRow.dataset.tileCommand)];
+            if (!command) return;
+            deviceId = device.id;
+            draft.action = { deviceId: device.id, command: command.name };
+            if (!nameTouched) {
+              draft.name = humanizeLabel(command.name).slice(0, 64);
+              $("[data-tile-name]").value = draft.name;
+            }
+            setMessage($("[data-msg]"), "", "");
+            drawTop();
+            drawList();
+            return;
+          }
+          const act = event.target.closest("[data-tile]")?.dataset.tile;
+          if (act === "upload") $("[data-file]").click();
+          else if (act === "unlogo") {
+            draft.upload = "";
+            draft.logo = "";
+            draft.image = "";
+            drawTop();
+            $('[data-tile="upload"]')?.focus();
+          } else if (act === "done") done();
+        });
+
+        content.addEventListener("input", (event) => {
+          if (event.target.matches("[data-tile-name]")) {
+            draft.name = event.target.value;
+            nameTouched = true;
+          } else if (event.target.matches("[data-tile-search]")) {
+            query = event.target.value;
+            drawList();
+          }
+        });
+
+        content.addEventListener("change", async (event) => {
+          if (!event.target.matches("[data-file]")) return;
+          const file = event.target.files?.[0];
+          if (!file) return;
+          busy = true;
+          drawTop();
+          let message = "";
+          try {
+            draft.upload = await logoFromFile(file);
+          } catch (error) {
+            message = error.message;
+          }
+          busy = false;
+          if (!opened.dialog.isConnected) return;
+          drawTop();
+          setMessage($("[data-msg]"), message, "error");
+          $('[data-tile="upload"]')?.focus();
+        });
+
+        content.addEventListener("keydown", (event) => {
+          if (event.target.matches("[data-tile-name]") && event.key === "Enter") {
+            event.preventDefault();
+            done();
+          }
+        });
+
+        followChipRow(content, scroller);
+        drawTop();
+        drawList();
+      },
+    });
+    sheet = opened;
+  }
+
   /* -- events ------------------------------------------------------------------- */
 
   root.addEventListener("click", (event) => {
@@ -396,7 +590,8 @@ export function createFavoritesView(section) {
     if (saving || blocked) return;
     const edit = event.target.closest("[data-edit]");
     if (edit) {
-      openFavoriteSheet(edit.dataset.edit);
+      if (list.find((f) => f.key === edit.dataset.edit)?.action) openTileSheet(edit.dataset.edit);
+      else openFavoriteSheet(edit.dataset.edit);
       return;
     }
     const mover = event.target.closest("[data-move]");
@@ -415,6 +610,7 @@ export function createFavoritesView(section) {
       return;
     }
     if (act === "add") openFavoriteSheet(null);
+    else if (act === "add-tile") openTileSheet(null);
     else if (act === "save") save();
     else if (act === "undo") undo();
   });

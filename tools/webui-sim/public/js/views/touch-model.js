@@ -20,6 +20,7 @@ import {
   validateMapList,
 } from "./remote-model.js";
 import { SCREEN_ICON_MAX } from "./screen-icons.js";
+import { applySequenceDraft, readSequenceDraft } from "./sequence-model.js";
 
 export { GESTURE_KEYS, isOneShotCommand, recommendedPressMode, simulateGestureLookup };
 
@@ -694,6 +695,13 @@ export function readActivitySequences(config, activityId, { remote = TOUCH_REMOT
   return out;
 }
 
+/** The activity's sequences as an editor draft (sequence-model.js), the
+    edited remote's map read first. */
+export function readActivitySequenceDraft(config, activityId, { remote = TOUCH_REMOTE } = {}) {
+  const order = [remote, ...KEY_REMOTES.filter((r) => r !== String(remote))];
+  return readSequenceDraft(config, activityId, order.map((r) => touchMapIdentifier(activityId, r)));
+}
+
 export function hardKeyIsExtra(config, activityId, deviceId) {
   const roles = (config?.activityList?.Activities ?? [])
     .find((a) => String(a?.["Id-"]) === String(activityId))?.Roles ?? [];
@@ -763,14 +771,19 @@ function freshSequenceId(mapList, alloc) {
   return id;
 }
 
-function sequenceIdResolver(config, mapList, map, alloc, activityId) {
+/* Sequences are read from the map list being built, not the hub's: it holds
+   the same sequences plus this save's own edits, so a key on another remote
+   takes a new or edited sequence as it will be saved. `keyToId` gives the id
+   a sequence created in this save was written under. */
+function sequenceIdResolver(config, mapList, map, alloc, activityId, keyToId = new Map()) {
   const own = new Set(sequencesOf(map).map((s) => String(s.SequenceId)));
+  const built = { mapList };
   const candidates = [
-    ...KEY_REMOTES.map((r) => touchMap(config, activityId, r)).filter(Boolean),
-    ...mapsOf(config),
+    ...KEY_REMOTES.map((r) => touchMap(built, activityId, r)).filter(Boolean),
+    ...mapsOf(built),
   ];
   return (sequenceId) => {
-    const id = String(sequenceId);
+    const id = keyToId.get(String(sequenceId)) ?? String(sequenceId);
     if (own.has(id)) return id;
     let source = null;
     for (const m of candidates) {
@@ -1001,7 +1014,10 @@ export function buildTouchControlsMapList(config, edits, { now = Date.now(), rem
     map = newMap(config, activityId, alloc, remote);
     mapList.ButtonMaps.push(map);
   }
-  const resolveSeq = sequenceIdResolver(config, mapList, map, alloc, activityId);
+  // --- sequences: first, so the rows below can run a new or edited one ---
+  const newSequenceIds = applySequenceDraft(mapList, activityId, edits?.sequences ?? null, map,
+    () => freshSequenceId(mapList, alloc));
+  const resolveSeq = sequenceIdResolver(config, mapList, map, alloc, activityId, newSequenceIds);
   // --- soft rows ---
   if (softDraft?.rows) {
     const rowsById = new Map(softDraft.rows.filter((r) => r.buttonId != null).map((r) => [String(r.buttonId), r]));
@@ -1104,7 +1120,8 @@ export function buildTouchControlsMapList(config, edits, { now = Date.now(), rem
       twin = newMap(config, activityId, alloc, edit.remote);
       mapList.ButtonMaps.push(twin);
     }
-    twin.Buttons = writeHardKeys(twin, edit.rows, alloc, edit.remote, sequenceIdResolver(config, mapList, twin, alloc, activityId));
+    twin.Buttons = writeHardKeys(twin, edit.rows, alloc, edit.remote,
+      sequenceIdResolver(config, mapList, twin, alloc, activityId, newSequenceIds));
     twin.DateModified = harmonyDate(now);
   }
   const errors = validateMapList(mapList, config);

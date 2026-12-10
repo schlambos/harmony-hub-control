@@ -274,19 +274,30 @@ build_one() {
         -o payload/bin/codex_webui \
         $(cat payload/source/webui/SOURCES)
       ;;
-    codex_bt_pair_agent|codex_bthid_keyboard|codex_hal_ltcp|codex_dhcpd|codex_portal|codex_usbeth)
+    codex_bt_pair_agent|codex_bthid_keyboard|codex_dhcpd|codex_portal|codex_usbeth)
       resolve_zig
       echo "repin: building $_name..."
       "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
         -o "payload/bin/$_name" \
         "payload/source/$_name.c"
       ;;
+    codex_hal_ltcp)
+      resolve_zig
+      echo "repin: building codex_hal_ltcp..."
+      # The LTCP client is shared with codex_webui: one implementation.
+      "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
+        -I payload/source/webui \
+        -o payload/bin/codex_hal_ltcp \
+        payload/source/codex_hal_ltcp.c payload/source/webui/hub_ltcp.c
+      ;;
     codex_hbus)
       resolve_zig
       echo "repin: building codex_hbus..."
+      # The HBus client is shared with codex_webui: one implementation.
       "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s "$_pdr" \
+        -I payload/source/webui \
         -o payload/bin/codex_hbus \
-        payload/source/codex_hbus.c
+        payload/source/codex_hbus.c payload/source/webui/hub_hbus.c
       ;;
     plugin-service)
       resolve_zig
@@ -508,6 +519,14 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/web/*|tools/embed_activity_ui.sh)
         NEED_ACTIVITY_HEADER=1
         add_build codex_webui
+        ;;
+      payload/source/webui/hub_ltcp.c|payload/source/webui/hub_ltcp.h)
+        add_build codex_webui
+        add_build codex_hal_ltcp
+        ;;
+      payload/source/webui/hub_hbus.c|payload/source/webui/hub_hbus.h)
+        add_build codex_webui
+        add_build codex_hbus
         ;;
       payload/source/codex_webui.c|payload/source/webui/*|payload/source/harmony_shell_assets.h|payload/source/activity_ui_assets.h|payload/source/remote_skin_jpg.h)
         add_build codex_webui

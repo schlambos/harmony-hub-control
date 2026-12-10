@@ -95,6 +95,7 @@ private sealed interface Page {
     data object Bluetooth : Page
     data object Plugins : Page
     data object Advanced : Page
+    data object Restore : Page
 }
 
 class MainActivity : ComponentActivity() {
@@ -240,6 +241,12 @@ private fun MelodiousApp(
         return
     }
 
+    if (state.favorites != null) {
+        app.melodious.ui.activities.FavoritesEditor(state, viewModel)
+        SnackOverlay(snackbar)
+        return
+    }
+
     if (state.wizardOpen) {
         ActivityEditor(state, viewModel)
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
@@ -266,6 +273,7 @@ private fun MelodiousApp(
         Page.Bluetooth -> { BluetoothScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
         Page.Plugins -> { PluginsScreen(state.activeEndpoint, onBack = { page = null }); return }
         Page.Advanced -> { AdvancedScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
+        Page.Restore -> { app.melodious.ui.settings.RestoreScreen(state, viewModel, onBack = { page = null }); SnackOverlay(snackbar); return }
         null -> Unit
     }
 
@@ -308,6 +316,7 @@ private fun MelodiousApp(
                     onOpenBluetooth = { page = Page.Bluetooth },
                     onOpenPlugins = { page = Page.Plugins },
                     onOpenAdvanced = { page = Page.Advanced },
+                    onOpenRestore = { page = Page.Restore },
                     onAddQuickTile = {
                         onAddQuickTile {
                             snackbarFallback(viewModel)
