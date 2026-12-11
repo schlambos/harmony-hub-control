@@ -318,7 +318,8 @@ build_one() {
         -DSEMANTIC_JSON_MAX_NODES=2048 -DSEMANTIC_JSON_MAX_DEPTH=16 \
         -I payload/source -I payload/source/webui -o payload/bin/plugin-service \
         payload/source/plugins/ingress.c payload/source/plugins/supervisor.c payload/source/plugins/package.c \
-        payload/source/plugins/wire.c payload/source/plugins/store.c payload/source/webui/semjson.c
+        payload/source/plugins/wire.c payload/source/plugins/store.c payload/source/plugins/proto.c \
+        payload/source/plugins/vault.c payload/source/plugins/broker.c payload/source/webui/semjson.c
       ;;
     codex_flash_free)
       resolve_zig

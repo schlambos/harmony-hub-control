@@ -1,9 +1,12 @@
 #define _GNU_SOURCE
 #include "wire.h"
+#include "proto.h"
 #include "supervisor.h"
 #include "package.h"
 #include "store.h"
+#include "vault.h"
 
+#include <dirent.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -19,6 +22,25 @@
 #define FLASH_FLOOR (1536 * 1024)
 #define STAGE_MARGIN (32 * 1024)
 #define PATH_CAP 256
+
+static char legacy_dir_override[PATH_CAP];
+
+void plugin_package_set_legacy_dir(const char *dir)
+{
+    if (dir && dir[0]) snprintf(legacy_dir_override, sizeof(legacy_dir_override), "%s", dir);
+    else legacy_dir_override[0] = '\0';
+}
+
+int plugin_package_installed(const char *root, const char *plugin_id)
+{
+    if (!root || !plugin_id || !plugin_id[0]) return 0;
+    for (unsigned i = 0; i < PLUGIN_WORKERS; i++) {
+        char id[PLUGIN_ID_SIZE];
+        unsigned a, b;
+        if (plugin_read_record(root, i, id, &a, &b) && strcmp(id, plugin_id) == 0) return 1;
+    }
+    return 0;
+}
 
 struct package {
     size_t size, manifest_len;
@@ -106,14 +128,48 @@ static int has_fire(const struct semantic_json_doc *doc, int commands, int targe
     return 0;
 }
 
+static int optional_meta_valid(const struct semantic_json_doc *doc, int type)
+{
+    int actions = plugin_field(doc, type, "actions");
+    if (actions >= 0) {
+        if (!list_ids(doc, actions, 16)) return 0;
+        for (int a = doc->nodes[actions].first_child; a >= 0; a = doc->nodes[a].next_sibling) {
+            int params = plugin_field(doc, a, "params");
+            if (!plain_string(doc, plugin_field(doc, a, "label"), 64)) return 0;
+            if (params >= 0 && !field_schema(doc, params, 1)) return 0;
+        }
+    }
+    int disc = plugin_field(doc, type, "discovery");
+    if (disc >= 0) {
+        if (!plugin_json_type(doc, disc, SEMANTIC_JSON_OBJECT)) return 0;
+        int mode = plugin_field(doc, disc, "mode");
+        if (mode >= 0 && !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "lan") &&
+            !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "mdns") &&
+            !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "ssdp")) return 0;
+    }
+    int pairing = plugin_field(doc, type, "pairing");
+    if (pairing >= 0) {
+        if (!plugin_json_type(doc, pairing, SEMANTIC_JSON_OBJECT)) return 0;
+        int mode = plugin_field(doc, pairing, "mode");
+        int fields = plugin_field(doc, pairing, "fields");
+        if (!plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "none") &&
+            !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "prompt") &&
+            !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "pin") &&
+            !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "confirm")) return 0;
+        if (fields >= 0 && !field_schema(doc, fields, 1)) return 0;
+    }
+    return 1;
+}
+
 static int type_valid(const struct semantic_json_doc *doc, int type)
 {
     int commands = plugin_field(doc, type, "commands");
     int inputs = plugin_field(doc, type, "inputs");
     if (!plain_string(doc, plugin_field(doc, type, "label"), 64) ||
         !list_ids(doc, commands, 64) || doc->nodes[commands].first_child < 0 ||
-        !list_ids(doc, inputs, 16) || !field_schema(doc, plugin_field(doc, type, "state"), 0) ||
-        !field_schema(doc, plugin_field(doc, type, "settings"), 0)) return 0;
+        !list_ids(doc, inputs, 32) || !field_schema(doc, plugin_field(doc, type, "state"), 0) ||
+        !field_schema(doc, plugin_field(doc, type, "settings"), 0) ||
+        !optional_meta_valid(doc, type)) return 0;
     for (int c = doc->nodes[commands].first_child; c >= 0; c = doc->nodes[c].next_sibling) {
         int label = plugin_field(doc, c, "label");
         if (!plain_string(doc, label, 48) ||
@@ -156,21 +212,27 @@ static int manifest_valid(struct package *p)
     int protocol = plugin_field(&doc, 0, "protocol");
     int caps = plugin_field(&doc, 0, "capabilities");
     int types = plugin_field(&doc, 0, "types");
+    unsigned min_minor = plugin_json_uint(&doc, plugin_field(&doc, protocol, "minMinor"), 256);
+    unsigned max_minor = plugin_json_uint(&doc, plugin_field(&doc, protocol, "maxMinor"), 256);
     int ok = plugin_json_id(&doc, plugin_field(&doc, 0, "id"), p->id, 1) &&
         plain_string(&doc, plugin_field(&doc, 0, "name"), 64) &&
         plain_string(&doc, plugin_field(&doc, 0, "publisher"), 64) &&
         plain_string(&doc, plugin_field(&doc, 0, "version"), 32) &&
         string_field(&doc, 0, "target", "mips-linux-musleabi") &&
         plugin_json_uint(&doc, plugin_field(&doc, protocol, "major"), 0) == 1 &&
-        plugin_json_uint(&doc, plugin_field(&doc, protocol, "minMinor"), 1) == 0 &&
-        plugin_json_uint(&doc, plugin_field(&doc, protocol, "maxMinor"), 256) <= 255 &&
+        min_minor <= 1 && max_minor >= min_minor && max_minor <= 255 &&
         plugin_json_type(&doc, caps, SEMANTIC_JSON_ARRAY) &&
         list_ids(&doc, types, 4) && doc.nodes[types].first_child >= 0;
     unsigned cap_count = 0;
     for (int c = first(&doc, caps, SEMANTIC_JSON_ARRAY); ok && c >= 0; c = doc.nodes[c].next_sibling) {
-        ok = ++cap_count <= 3 && (plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "lan") ||
+        ok = ++cap_count <= 8 && (plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "lan") ||
              plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "discovery") ||
-             plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "pairing"));
+             plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "pairing") ||
+             plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "wol") ||
+             plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "mdns") ||
+             plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "vault") ||
+             plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "state") ||
+             plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "compat"));
     }
     for (int t = first(&doc, types, SEMANTIC_JSON_ARRAY); ok && t >= 0; t = doc.nodes[t].next_sibling)
         ok = type_valid(&doc, t);
@@ -356,6 +418,36 @@ static int stage(const char *jail, const struct package *p)
         chmod(jail, 0555) == 0 && sync_dir(jail);
 }
 
+static void remove_tree_recursive(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (!S_ISDIR(st.st_mode)) {
+        unlink(path);
+        return;
+    }
+    DIR *d = opendir(path);
+    if (d) {
+        struct dirent *de;
+        char child[512];
+        while ((de = readdir(d)) != NULL) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            if (snprintf(child, sizeof(child), "%s/%s", path, de->d_name) < (int)sizeof(child)) {
+                remove_tree_recursive(child);
+            }
+        }
+        closedir(d);
+    }
+    rmdir(path);
+}
+
+static void notify_daemon_reload(void)
+{
+    char reply[256];
+    const char req[] = "{\"op\":\"reload\"}";
+    (void)plugin_ctl_call(PLUGIN_CONTROL_SOCKET, req, sizeof(req) - 1, reply, sizeof(reply), NULL, 500);
+}
+
 static const char *install(const char *root, const struct paths *paths, struct package *p,
                            unsigned active, unsigned previous)
 {
@@ -373,12 +465,21 @@ static const char *install(const char *root, const struct paths *paths, struct p
         return "staging_failed";
     const char *error = NULL;
     int published = 0;
-    if (!stage(candidate, p) || !sync_dir(paths->owner)) error = "staging_failed";
+    int mig_rc = plugin_migrate_legacy(root, p->id,
+        legacy_dir_override[0] ? legacy_dir_override : getenv("MELODIOUS_LEGACY_DIR"));
+    if (mig_rc == -ENOSPC) error = "low_flash";
+    else if (mig_rc != 0) error = "migration_failed";
+    else if (!stage(candidate, p) || !sync_dir(paths->owner)) error = "staging_failed";
     else if (!plugin_probe(candidate)) error = "health_failed";
     else if (!(published = publish(paths, p->id, next, active))) error = "activation_failed";
-    if (error) remove_slot(candidate);
-    else if (published == 1 && previous && generation_path(candidate, sizeof(candidate), paths, previous))
+    if (error) {
+        if (!active) plugin_migration_abort(root, p->id);
         remove_slot(candidate);
+    } else {
+        (void)plugin_migration_commit(root, p->id);
+        if (published == 1 && previous && generation_path(candidate, sizeof(candidate), paths, previous))
+            remove_slot(candidate);
+    }
     return error;
 }
 
@@ -472,15 +573,21 @@ int plugin_package_main(int argc, char **argv, const char *root, int memory_ok)
             else if (!publish(&paths, p.id, previous, active)) error = "activation_failed";
         } else if (unlink(paths.record) < 0) {
             error = "removal_failed";
-        } else if (sync_dir(paths.registry)) {
-            for (unsigned slot = 1; slot <= 3; slot++) {
-                if (generation_path(path, sizeof(path), &paths, slot)) remove_slot(path);
+        } else {
+            if (sync_dir(paths.registry)) {
+                for (unsigned slot = 1; slot <= 3; slot++) {
+                    if (generation_path(path, sizeof(path), &paths, slot)) remove_slot(path);
+                }
+                rmdir(paths.owner);
+                sync_dir(paths.slots);
             }
-            rmdir(paths.owner);
-            sync_dir(paths.slots);
+            if (snprintf(path, sizeof(path), "%s/state/%s", root, p.id) < (int)sizeof(path)) {
+                remove_tree_recursive(path);
+            }
         }
     }
     if (lock >= 0) close(lock);
     free(p.bytes);
+    if (!error) notify_daemon_reload();
     return response(error);
 }

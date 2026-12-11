@@ -223,7 +223,8 @@ check_zig "OFFICIAL_ZIG" "$OFFICIAL_ZIG" "$OFFICIAL_ZIG_SHA256" "$OFFICIAL_ZIG_F
     -DSEMANTIC_JSON_MAX_NODES=2048 -DSEMANTIC_JSON_MAX_DEPTH=16 \
     -I payload/source -I payload/source/webui -o build/output/plugin-service \
     payload/source/plugins/ingress.c payload/source/plugins/supervisor.c payload/source/plugins/package.c \
-    payload/source/plugins/wire.c payload/source/plugins/store.c payload/source/webui/semjson.c
+    payload/source/plugins/wire.c payload/source/plugins/store.c payload/source/plugins/proto.c \
+    payload/source/plugins/vault.c payload/source/plugins/broker.c payload/source/webui/semjson.c
 )
 
 for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_hubd codex_dhcpd codex_portal codex_usbeth codex_flash_free plugin-service; do
