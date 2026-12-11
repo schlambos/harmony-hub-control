@@ -1688,6 +1688,73 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/remote-unpair" -Method Post `
   web page can't send it from a browser while sign-in is off. The same goes
   for `POST /api/multi-remote`.
 
+### Remote setup diagnostics
+
+Why a remote with a screen is stuck on its setup screen (#422, #380, #278),
+answered by the hub in one request: the hub's saved setup, the paired remotes,
+a 5 minute capture of what the remote asks the hub for, and a plain-English
+verdict (`render_remote_diag_json()`, `render_remote_diag_set_json()`,
+`/api/version` feature `remote-diagnostics`). Settings, then Remotes, in the web
+app and the desktop app has the page for it.
+
+```powershell
+Invoke-RestMethod "http://<hub-ip>:8080/api/remotes/diagnostics"
+Invoke-RestMethod "http://<hub-ip>:8080/api/remotes/diagnostics?lines=1"
+Invoke-RestMethod "http://<hub-ip>:8080/api/remotes/diagnostics" -Method Post `
+  -ContentType "application/json" -Body '{"action":"start"}'
+```
+
+```json
+{"ok":true,"api":1,"melodious":"2.6.0-rc1","firmware":"4.15.600",
+ "checks":{"remotes":{"read":true,"pairingOpen":false,"paired":[{"slot":2,"equadId":"16417","skinId":"112"}],"screenRemotes":1},
+  "multiRemote":{"enabled":false,"active":false},"twoScreen":"off",
+  "preferences":{"read":true,"mode":"number3","accountId":"present","discoveryServer":"stock"},
+  "statedigest":{"read":true,"isSetupComplete":"true","mode":"number3","accountId":"present","discoveryServer":"stock"},
+  "context":{"present":true,"indexed":true,"setupSessionType0":"yes"}},
+ "capture":{"state":"idle","startedAt":0,"elapsedSeconds":0,"maxSeconds":300,"remainingSeconds":300,"bytes":0,"maxBytes":65536,"lines":0,"markerSeen":false},
+ "events":{"asked":false,"answered":false,"syncStarted":false,"syncEnded":false,"failed":0,"linkLoss":0,"linkEstablished":0},
+ "verdict":{"code":"ready","title":"The hub's setup looks right","detail":"…"}}
+```
+
+- `GET` reads files, so it is cheap: `checks` come from
+  `/data/luaworks/provision/preferences`, the `statedigest` file,
+  `/data/resources/Context.json` and `index.json`, and the radio's slot table.
+  Only words come back (`present`, `missing`, `number3`, `stock`, `custom`),
+  never an account id, a token, an address or a radio id. While a pairing window
+  is open the slot table is not read (`pairingOpen`), and while a capture runs
+  it is skipped too (`"skipped":true`), because every `rf.info` writes lines
+  into the log being followed.
+- `POST` takes JSON only (`{"action":"start"}` or `{"action":"stop"}`) and the
+  same Origin rule as the other writes. `start` with a capture running answers
+  `"alreadyRunning":true` and changes nothing; `"restart":true` stops the
+  running capture cleanly and starts over, replacing the file.
+- The capture is one process that follows `logread -f` (it skips everything
+  already in the log when it starts, found by a marker line it writes), keeps
+  only lines about a remote's setup (`getProvisionInfo`, `statedigest`,
+  `updateSetUpSession`, `setup.account`, `setup.firmware`, `setup.sync`,
+  `harmony.resourcemanager`, the remote's own `transport: ltcp` setup
+  requests) and the radio (`rf.`, pairing, link events), and drops the status
+  poll (`connect.statedigest?get`) and `rf.info`. Every line is masked on the
+  hub before it is written: email addresses, Wi-Fi names and passwords, MAC and
+  IP addresses other than loopback, account, remote, hub and webhook ids,
+  tokens and a remote's serial number. It writes into RAM
+  (`/var/volatile/codex-remote-diag.log`), at most 64 KiB (`maxBytes`), holds
+  `/var/run/codex-remote-diag.lock` while it runs (one at a time) and ends by
+  itself after 5 minutes, about 3 seconds after the remote ends its sync, or when
+  the file is full, taking its `logread` with it.
+- `capture.state` is `idle`, `running`, `stopped`, `timeout`, `done` (the
+  remote's sync ended), `capped` (the file filled) or `error`. `?lines=1` adds
+  `lines`: the kept lines, masked a second time on the way out.
+- `verdict.code` is one of `ready`, `no_screen_remote`, `hub_state_invalid`
+  (setup mode not the number 3, setup complete flag not set, `Context` missing
+  or not in the index, setup session not type 0), `waiting`, `waiting_for_sync`,
+  `syncing`, `never_asked`, `stopped_before_sync`, `account_conflict`
+  (the live `statedigest` answer was missing, refused, had another mode, no
+  account id or a custom discovery server, which makes the remote show "An
+  account conflict between your Harmony Remote and hub has been detected"),
+  `fetch_failed`, `sync_unfinished` and `completed`. `title` and `detail` are
+  the words to show.
+
 ### Remote background
 
 The paired remote with a screen keeps its own settings on the hub (the
@@ -2375,6 +2442,7 @@ carries.
 | POST | `/api/pairing/cancel` | `render_pairing_cancel()` |
 | POST | `/api/led` | `render_led_json()` |
 | GET | `/api/remotes` | `render_remotes_json()` |
+| GET, POST | `/api/remotes/diagnostics` | `render_remote_diag_json()`, `render_remote_diag_set_json()` |
 | POST | `/api/remote-pair` | `render_remote_pair_json()` |
 | GET, POST | `/api/remote-background` | `render_remote_background_json()`, `render_remote_background_set_json()` |
 | GET | `/api/remote-background/image` | `render_remote_background_image()` |

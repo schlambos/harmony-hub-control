@@ -1,0 +1,578 @@
+/*
+ * Remote setup diagnostics, the capture and the route (routes_remote_diag.c):
+ * the start / status / stop lifecycle, one instance at a time, the timeout,
+ * the 64 KiB cap, no logread left behind, and the answer GET and POST give.
+ * run.sh builds this with every path pointed into a temporary directory, a
+ * short timeout and fake_logread.sh in place of logread. No hub is touched.
+ */
+#include "config_paths.h"
+#include "http.h"
+#include "io.h"
+#include "json.h"
+#include "remote_diag.h"
+#include "routes_remote_diag.h"
+#include "routes_remotes.h"
+
+static int checks, failures;
+
+#define CHECK(cond, ...) do { \
+    checks++; \
+    if (!(cond)) { \
+        failures++; \
+        printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+        printf(__VA_ARGS__); \
+        printf("\n"); \
+    } \
+} while (0)
+
+/* The radio's slot table, as the route reads it from routes_remotes.c. */
+static int stub_rf_rc = 0;
+int remotes_snapshot(char *out, size_t outlen) {
+    if (stub_rf_rc != 0) {
+        if (outlen) out[0] = 0;
+        return stub_rf_rc;
+    }
+    snprintf(out, outlen, "{\"code\":200,\"data\":{\"Devices\":[{\"DeviceIndex\":\"1\",\"EquadID\":\"16414\",\"RFID\":\"1234\",\"SkinId\":\"0\"},"
+        "{\"DeviceIndex\":\"2\",\"EquadID\":\"16417\",\"RFID\":\"5678\",\"SkinId\":\"112\"}],\"EquadID\":\"16419\",\"RFID\":\"9999\"}}");
+    return 0;
+}
+void remotes_multi_remote_state(int *enabled, int *active) {
+    *enabled = 0;
+    *active = 0;
+}
+
+static void msleep(int ms) {
+    usleep((useconds_t)ms * 1000);
+}
+
+static long file_size(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 ? (long)st.st_size : -1;
+}
+
+static char *slurp(const char *path) {
+    size_t n;
+    char *t = read_file_alloc(path, 4 * 1024 * 1024, &n);
+    return t ? t : strdup("");
+}
+
+static void put(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        printf("FAIL cannot write %s\n", path);
+        exit(2);
+    }
+    fputs(text, f);
+    fclose(f);
+}
+
+static pid_t read_pid_file(const char *path) {
+    char text[32];
+    if (read_text(path, text, sizeof(text)) <= 0) return 0;
+    return (pid_t)atol(text);
+}
+
+static int alive(pid_t pid) {
+    return pid > 0 && kill(pid, 0) == 0;
+}
+
+/* Waits for the capture to be over: the lock is free. */
+static int wait_idle(int ms) {
+    struct remote_diag_capture c;
+    int waited = 0;
+    for (;;) {
+        remote_diag_capture_status(&c);
+        if (!c.running) return 1;
+        if (waited >= ms) return 0;
+        msleep(50);
+        waited += 50;
+    }
+}
+
+static int wait_bytes(long at_least, int ms) {
+    int waited = 0;
+    while (file_size(REMOTE_DIAG_LOG) < at_least) {
+        if (waited >= ms) return 0;
+        msleep(50);
+        waited += 50;
+    }
+    return 1;
+}
+
+static int wait_dead(pid_t pid, int ms) {
+    int waited = 0;
+    while (alive(pid)) {
+        if (waited >= ms) return 0;
+        msleep(50);
+        waited += 50;
+    }
+    return 1;
+}
+
+static const char *fake_pid_file(void) {
+    return getenv("FAKE_LOGREAD_PID");
+}
+
+static void forget_run(void) {
+    unlink(fake_pid_file());
+    unlink(REMOTE_DIAG_LOG);
+    unlink(REMOTE_DIAG_STATE);
+}
+
+/* ---------------------------------------------------------------------- */
+
+static void test_lifecycle(void) {
+    struct remote_diag_capture c;
+    pid_t fake;
+    char *log;
+    setenv("FAKE_LOGREAD_MODE", "normal", 1);
+    forget_run();
+    remote_diag_capture_status(&c);
+    CHECK(!c.running && strcmp(c.result, "idle") == 0, "before any capture: %s", c.result);
+
+    CHECK(remote_diag_capture_start(0) == 0, "start");
+    remote_diag_capture_status(&c);
+    CHECK(c.running && strcmp(c.result, "running") == 0, "status right after start: %d %s", c.running, c.result);
+    CHECK(c.started > 0, "started stamp");
+    CHECK(wait_bytes(300, 3000), "the live lines never reached the file (%ld bytes)", file_size(REMOTE_DIAG_LOG));
+    msleep(300);
+    remote_diag_capture_status(&c);
+    CHECK(c.running && c.marker == 1, "the capture found its own marker, and says so while it runs (running %d marker %d)", c.running, c.marker);
+    fake = read_pid_file(fake_pid_file());
+    CHECK(alive(fake), "logread is not running during the capture");
+    CHECK(alive(read_pid_file(REMOTE_DIAG_PID)), "the capture's pid file");
+
+    CHECK(remote_diag_capture_stop() == 0, "stop");
+    remote_diag_capture_status(&c);
+    CHECK(!c.running && strcmp(c.result, "stopped") == 0, "after stop: running %d result %s", c.running, c.result);
+    CHECK(c.marker == 1, "the capture should have found its own marker");
+    CHECK(wait_dead(fake, 2000), "logread %ld is still running after stop", (long)fake);
+    CHECK(access(REMOTE_DIAG_PID, F_OK) != 0, "the pid file was left behind");
+    CHECK(remote_diag_capture_stop() == 0, "stopping when nothing runs");
+
+    log = slurp(REMOTE_DIAG_LOG);
+    CHECK(strstr(log, "getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200"), "the hub's own line is missing:\n%s", log);
+    CHECK(strstr(log, "setup.sync?begin"), "the start of the sync is missing");
+    CHECK(!strstr(log, "STALEHISTORY") && !strstr(log, "08:40"), "lines older than the capture's marker were kept:\n%s", log);
+    CHECK(!strstr(log, "connect.statedigest?get") && !strstr(log, "control.button") && !strstr(log, "rekeying"), "routine noise was kept");
+    CHECK(!strstr(log, "remote setup check begin"), "the marker line itself was kept");
+    CHECK(!strstr(log, "person@example.invalid") && !strstr(log, "Example Home 5G") && !strstr(log, "13279029") &&
+        !strstr(log, "20261111") && !strstr(log, "Zt3kQ9mW") && !strstr(log, "02:00:5e") && !strstr(log, "192.0.2.44") &&
+        !strstr(log, "correct horse"), "a private value reached the capture file:\n%s", log);
+    CHECK(strstr(log, "<accountId>") && strstr(log, "<ssid>"), "the file should show what was masked:\n%s", log);
+    CHECK(file_size(REMOTE_DIAG_LOG) <= REMOTE_DIAG_MAX_BYTES, "over the cap");
+    free(log);
+}
+
+static void test_single_instance_and_restart(void) {
+    struct remote_diag_capture c;
+    pid_t first, second, daemon1, daemon2;
+    FILE *f;
+    char *log;
+    setenv("FAKE_LOGREAD_MODE", "normal", 1);
+    forget_run();
+    CHECK(remote_diag_capture_start(0) == 0, "first start");
+    CHECK(wait_bytes(300, 3000), "first capture wrote nothing");
+    first = read_pid_file(fake_pid_file());
+    daemon1 = read_pid_file(REMOTE_DIAG_PID);
+    CHECK(alive(first) && alive(daemon1), "first capture is not running");
+
+    CHECK(remote_diag_capture_start(0) == 1, "a second start while one runs must say it is already running");
+    msleep(300);
+    CHECK(read_pid_file(fake_pid_file()) == first && read_pid_file(REMOTE_DIAG_PID) == daemon1,
+        "a second start must not start another capture");
+
+    /* A concurrent start with no restart from another process: still one. */
+    {
+        pid_t racer = fork();
+        if (racer == 0) _exit(remote_diag_capture_start(0) == 1 ? 0 : 1);
+        int status = 0;
+        waitpid(racer, &status, 0);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "a start from another process did not see the lock");
+    }
+
+    /* Overwrite: the old capture is stopped cleanly, its file replaced. */
+    f = fopen(REMOTE_DIAG_LOG, "a");
+    fputs("STALE LINE FROM THE FIRST CAPTURE\n", f);
+    fclose(f);
+    CHECK(remote_diag_capture_start(1) == 0, "restart");
+    CHECK(wait_dead(first, 2000), "the first logread was not stopped by the restart");
+    CHECK(wait_bytes(300, 3000), "the restarted capture wrote nothing");
+    second = read_pid_file(fake_pid_file());
+    daemon2 = read_pid_file(REMOTE_DIAG_PID);
+    CHECK(alive(second) && second != first, "a new logread should be running");
+    CHECK(daemon2 != daemon1 && alive(daemon2), "a new capture process should be running");
+    CHECK(wait_dead(daemon1, 2000), "the first capture process outlived the restart");
+    log = slurp(REMOTE_DIAG_LOG);
+    CHECK(!strstr(log, "STALE LINE"), "the old capture's file was not replaced");
+    free(log);
+    remote_diag_capture_status(&c);
+    CHECK(c.running, "the restarted capture should be running");
+
+    CHECK(remote_diag_capture_stop() == 0, "stop");
+    CHECK(wait_dead(second, 2000), "the second logread outlived stop");
+    CHECK(wait_idle(2000), "still locked after stop");
+}
+
+static void test_timeout(void) {
+    struct remote_diag_capture c;
+    pid_t fake;
+    time_t t0 = time(NULL);
+    /* A web app's own setup.sync?end is not the remote ending its sync: only the time limit ends this. */
+    setenv("FAKE_LOGREAD_MODE", "ws_end", 1);
+    forget_run();
+    CHECK(remote_diag_capture_start(0) == 0, "start");
+    msleep(300);
+    fake = read_pid_file(fake_pid_file());
+    CHECK(alive(fake), "logread is not running");
+    CHECK(wait_idle((REMOTE_DIAG_MAX_SECONDS + 4) * 1000), "the capture did not stop by itself");
+    remote_diag_capture_status(&c);
+    CHECK(strcmp(c.result, "timeout") == 0, "result after the time limit (a web app's sync end must not end it early): %s", c.result);
+    CHECK(time(NULL) - t0 >= REMOTE_DIAG_MAX_SECONDS - 1 && time(NULL) - t0 <= REMOTE_DIAG_MAX_SECONDS + 4,
+        "it stopped after %ld s, limit %d", (long)(time(NULL) - t0), REMOTE_DIAG_MAX_SECONDS);
+    CHECK(wait_dead(fake, 2000), "logread outlived the timeout");
+    CHECK(access(REMOTE_DIAG_PID, F_OK) != 0, "pid file left behind after a timeout");
+}
+
+static void test_ends_itself_when_the_remote_finishes(void) {
+    struct remote_diag_capture c;
+    pid_t fake;
+    char *log;
+    time_t t0 = time(NULL);
+    setenv("FAKE_LOGREAD_MODE", "done", 1);
+    forget_run();
+    CHECK(remote_diag_capture_start(0) == 0, "start");
+    CHECK(wait_idle((REMOTE_DIAG_MAX_SECONDS - 1) * 1000), "the capture did not end after the remote's sync ended");
+    remote_diag_capture_status(&c);
+    CHECK(strcmp(c.result, "done") == 0, "result when the sync ended: %s", c.result);
+    CHECK(time(NULL) - t0 < REMOTE_DIAG_MAX_SECONDS, "it ran to the time limit instead of ending early (%ld s)", (long)(time(NULL) - t0));
+    log = slurp(REMOTE_DIAG_LOG);
+    CHECK(strstr(log, "setup.sync?end"), "the end of the sync is missing:\n%s", log);
+    free(log);
+    fake = read_pid_file(fake_pid_file());
+    CHECK(wait_dead(fake, 2000), "logread outlived an early end");
+    CHECK(access(REMOTE_DIAG_PID, F_OK) != 0, "pid file left behind after an early end");
+}
+
+static void test_size_cap(void) {
+    struct remote_diag_capture c;
+    pid_t fake;
+    char *log;
+    size_t n;
+    setenv("FAKE_LOGREAD_MODE", "flood", 1);
+    forget_run();
+    CHECK(remote_diag_capture_start(0) == 0, "start");
+    CHECK(wait_idle(8000), "a flooded capture did not stop");
+    remote_diag_capture_status(&c);
+    CHECK(strcmp(c.result, "capped") == 0, "result when the file fills: %s", c.result);
+    CHECK(c.bytes <= REMOTE_DIAG_MAX_BYTES && c.bytes > REMOTE_DIAG_MAX_BYTES - 1024, "file is %ld bytes, cap %d", c.bytes, REMOTE_DIAG_MAX_BYTES);
+    log = slurp(REMOTE_DIAG_LOG);
+    n = strlen(log);
+    CHECK(n > 2 && strstr(log, "-- capture full --"), "the file should end with a note that it filled up");
+    CHECK(!strstr(log, "192.0.2."), "an address reached the file");
+    free(log);
+    fake = read_pid_file(fake_pid_file());
+    CHECK(wait_dead(fake, 2000), "logread outlived a full capture");
+}
+
+static void test_stale_state(void) {
+    struct remote_diag_capture c;
+    forget_run();
+    put(REMOTE_DIAG_STATE, "started=1\nended=0\nresult=running\nmarker=1\n");
+    remote_diag_capture_status(&c);
+    CHECK(!c.running && strcmp(c.result, "error") == 0, "a capture that vanished: running %d result %s", c.running, c.result);
+}
+
+#ifdef __linux__
+static void test_killed_capture_takes_logread_with_it(void) {
+    pid_t fake, daemon;
+    struct remote_diag_capture c;
+    setenv("FAKE_LOGREAD_MODE", "silent", 1);
+    forget_run();
+    CHECK(remote_diag_capture_start(0) == 0, "start");
+    msleep(400);
+    fake = read_pid_file(fake_pid_file());
+    daemon = read_pid_file(REMOTE_DIAG_PID);
+    CHECK(alive(fake) && alive(daemon), "capture not running");
+    kill(daemon, SIGKILL);
+    CHECK(wait_dead(fake, 3000), "logread survived the capture being killed");
+    CHECK(wait_idle(2000), "lock still held after the capture was killed");
+    remote_diag_capture_status(&c);
+    CHECK(strcmp(c.result, "error") == 0, "a killed capture reads as %s", c.result);
+    /* A stop with nothing alive (stale pid file) must not signal a stranger. */
+    CHECK(remote_diag_capture_stop() == 0, "stop after a kill");
+    unlink(REMOTE_DIAG_PID);
+}
+#endif
+
+/* ---------------------------------------------------------------------- */
+/* The route                                                               */
+/* ---------------------------------------------------------------------- */
+
+/* Runs a handler in a child with a socket for its client and returns what it sent. */
+typedef void (*handler_fn)(int, const struct request *);
+static char *http_call(handler_fn fn, const char *method, const char *path, const char *body, char **headers) {
+    int sv[2];
+    struct request req;
+    pid_t pid;
+    char *all = NULL;
+    size_t len = 0, cap = 0;
+    char buf[8192];
+    ssize_t n;
+    char *split;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) exit(2);
+    memset(&req, 0, sizeof(req));
+    snprintf(req.method, sizeof(req.method), "%s", method);
+    snprintf(req.path, sizeof(req.path), "%s", path);
+    req.body = body ? strdup(body) : NULL;
+    req.body_len = body ? strlen(body) : 0;
+    pid = fork();
+    if (pid == 0) {
+        close(sv[0]);
+        fn(sv[1], &req);
+        close(sv[1]);
+        _exit(0);
+    }
+    close(sv[1]);
+    while ((n = read(sv[0], buf, sizeof(buf))) > 0) {
+        if (len + (size_t)n + 1 > cap) {
+            cap = (len + (size_t)n + 1) * 2;
+            all = (char *)realloc(all, cap);
+        }
+        memcpy(all + len, buf, (size_t)n);
+        len += (size_t)n;
+    }
+    close(sv[0]);
+    waitpid(pid, NULL, 0);
+    free(req.body);
+    if (!all) all = strdup("");
+    all[len] = 0;
+    split = strstr(all, "\r\n\r\n");
+    if (headers) *headers = strndup(all, split ? (size_t)(split - all) : len);
+    {
+        char *rest = strdup(split ? split + 4 : all);
+        free(all);
+        return rest;
+    }
+}
+
+static void get_diag(const char *query, char **body, char **hdr) {
+    char path[160];
+    snprintf(path, sizeof(path), "/api/remotes/diagnostics%s", query);
+    *body = http_call(render_remote_diag_json, "GET", path, NULL, hdr);
+}
+
+static void post_diag(const char *json, char **body, char **hdr) {
+    *body = http_call(render_remote_diag_set_json, "POST", "/api/remotes/diagnostics", json, hdr);
+}
+
+static void write_good_state(void) {
+    put(ACCOUNT_PREFERENCES_FILE, "{\"accountId\":\"ACCT-SECRET-123\",\"authToken\":\"authToken-secret\",\"mode\":3,\"remoteId\":20261111,"
+        "\"discoveryServerUri\":\"https://svcs.myharmony.com/Discovery/Discovery.svc\",\"email\":\"person@example.invalid\"}");
+    put(ACCOUNT_STATEDIGEST_FILE, "{\"mode\":3,\"accountId\":\"ACCT-SECRET-123\",\"discoveryServer\":\"https://svcs.myharmony.com/Discovery/Discovery.svc\",\"isSetupComplete\":true}");
+    put(RESOURCES_DIR "/Context.json", "{\"AccountId-\":13279029,\"SetupSession\":{\"Type\":0,\"Client\":\"melodious-local\"}}");
+    put(RESOURCES_DIR "/index.json", "{\"DeviceList\":\"x\",\"Context\":\"y\"}");
+    put(BACKUP_TWO_SCREEN_CONF, "1\n");
+}
+
+static void test_route_idle(void) {
+    char *body, *hdr;
+    forget_run();
+    write_good_state();
+    stub_rf_rc = 0;
+    get_diag("", &body, &hdr);
+    CHECK(strstr(hdr, "200 OK") && strstr(hdr, "application/json"), "headers: %s", hdr);
+    CHECK(strstr(body, "\"ok\":true"), "body: %s", body);
+    CHECK(strstr(body, "\"melodious\":\"" MELODIOUS_VERSION "\""), "the Melodious version: %s", body);
+    CHECK(strstr(body, "\"firmware\":"), "firmware");
+    CHECK(strstr(body, "\"preferences\":{\"read\":true,\"mode\":\"number3\",\"accountId\":\"present\",\"discoveryServer\":\"stock\"}"), "preferences: %s", body);
+    CHECK(strstr(body, "\"statedigest\":{\"read\":true,\"isSetupComplete\":\"true\""), "statedigest: %s", body);
+    CHECK(strstr(body, "\"context\":{\"present\":true,\"indexed\":true,\"setupSessionType0\":\"yes\"}"), "context: %s", body);
+    CHECK(strstr(body, "\"twoScreen\":\"on\"") && strstr(body, "\"multiRemote\":{\"enabled\":false,\"active\":false}"), "two screen / multi remote: %s", body);
+    CHECK(strstr(body, "\"paired\":[{\"slot\":1,\"equadId\":\"16414\",\"skinId\":\"0\"},{\"slot\":2,\"equadId\":\"16417\",\"skinId\":\"112\"}]") &&
+        strstr(body, "\"screenRemotes\":1"), "remotes: %s", body);
+    CHECK(strstr(body, "\"capture\":{\"state\":\"idle\"") && strstr(body, "\"maxBytes\":65536"), "capture: %s", body);
+    CHECK(strstr(body, "\"verdict\":{\"code\":\"ready\""), "verdict: %s", body);
+    CHECK(!strstr(body, "\"lines\":["), "lines only come with ?lines=1");
+    /* Never a credential or an id, and never a radio id. */
+    CHECK(!strstr(body, "ACCT-SECRET-123") && !strstr(body, "authToken-secret") && !strstr(body, "person@example.invalid") &&
+        !strstr(body, "20261111") && !strstr(body, "13279029") && !strstr(body, "svcs.myharmony.com") &&
+        !strstr(body, "1234") && !strstr(body, "5678") && !strstr(body, "9999"), "the answer exposes a value: %s", body);
+    free(body);
+    free(hdr);
+
+    /* The radio does not answer; a pairing window is open. */
+    stub_rf_rc = -1;
+    get_diag("", &body, &hdr);
+    CHECK(strstr(body, "\"remotes\":{\"read\":false,\"pairingOpen\":false}"), "radio down: %s", body);
+    CHECK(strstr(body, "\"verdict\":{\"code\":\"ready\""), "an unread radio must not change the verdict: %s", body);
+    free(body);
+    free(hdr);
+    stub_rf_rc = -2;
+    get_diag("", &body, &hdr);
+    CHECK(strstr(body, "\"remotes\":{\"read\":false,\"pairingOpen\":true}"), "pairing window: %s", body);
+    free(body);
+    free(hdr);
+    stub_rf_rc = 0;
+}
+
+static void test_route_states(void) {
+    char *body, *hdr;
+    write_good_state();
+    put(ACCOUNT_PREFERENCES_FILE, "{\"accountId\":\"ACCT-SECRET-123\",\"mode\":\"3\",\"discoveryServerUri\":\"https://svcs.myharmony.com/Discovery/Discovery.svc\"}");
+    get_diag("", &body, &hdr);
+    CHECK(strstr(body, "\"mode\":\"string3\"") && strstr(body, "\"verdict\":{\"code\":\"hub_state_invalid\""), "string mode: %s", body);
+    free(body);
+    free(hdr);
+    write_good_state();
+    put(ACCOUNT_STATEDIGEST_FILE, "{\"mode\":3,\"isSetupComplete\":false}");
+    get_diag("", &body, &hdr);
+    CHECK(strstr(body, "\"isSetupComplete\":\"false\"") && strstr(body, "\"code\":\"hub_state_invalid\""), "setup incomplete: %s", body);
+    free(body);
+    free(hdr);
+    write_good_state();
+    put(RESOURCES_DIR "/index.json", "{\"DeviceList\":\"x\"}");
+    get_diag("", &body, &hdr);
+    CHECK(strstr(body, "\"indexed\":false") && strstr(body, "\"code\":\"hub_state_invalid\""), "Context not indexed: %s", body);
+    free(body);
+    free(hdr);
+    write_good_state();
+    unlink(RESOURCES_DIR "/Context.json");
+    get_diag("", &body, &hdr);
+    CHECK(strstr(body, "\"present\":false") && strstr(body, "\"code\":\"hub_state_invalid\""), "Context missing: %s", body);
+    free(body);
+    free(hdr);
+    write_good_state();
+    put(ACCOUNT_PREFERENCES_FILE, "{\"mode\":3,\"discoveryServerUri\":\"https://example.invalid/d\"}");
+    get_diag("", &body, &hdr);
+    CHECK(strstr(body, "\"accountId\":\"missing\"") && strstr(body, "\"discoveryServer\":\"custom\"") &&
+        strstr(body, "\"code\":\"account_conflict\""), "no account, custom discovery: %s", body);
+    free(body);
+    free(hdr);
+    write_good_state();
+    unlink(ACCOUNT_PREFERENCES_FILE);
+    unlink(ACCOUNT_STATEDIGEST_FILE);
+    get_diag("", &body, &hdr);
+    CHECK(strstr(body, "\"preferences\":{\"read\":false") && strstr(body, "\"code\":\"ready\""), "no files at all: %s", body);
+    free(body);
+    free(hdr);
+    write_good_state();
+}
+
+static void test_route_capture_roundtrip(void) {
+    char *body, *hdr;
+    int tries;
+    /* A remote that syncs but never ends it: running, then stopped by hand. */
+    setenv("FAKE_LOGREAD_MODE", "normal", 1);
+    forget_run();
+    write_good_state();
+
+    post_diag("{\"action\":\"start\"}", &body, &hdr);
+    CHECK(strstr(hdr, "200 OK") && strstr(body, "\"action\":\"start\",\"started\":true,\"alreadyRunning\":false"), "start: %s %s", hdr, body);
+    CHECK(strstr(body, "\"state\":\"running\"") && strstr(body, "\"maxBytes\":65536"), "running state: %s", body);
+    free(body);
+    free(hdr);
+    CHECK(wait_bytes(300, 3000), "route capture wrote nothing");
+    msleep(300);
+
+    post_diag("{\"action\":\"start\"}", &body, &hdr);
+    CHECK(strstr(body, "\"started\":false,\"alreadyRunning\":true"), "second start: %s", body);
+    free(body);
+    free(hdr);
+
+    body = hdr = NULL;
+    for (tries = 0; tries < 20; tries++) {
+        get_diag("", &body, &hdr);
+        if (strstr(body, "\"code\":\"syncing\"")) break;
+        free(body);
+        free(hdr);
+        body = hdr = NULL;
+        msleep(150);
+    }
+    CHECK(body && strstr(body, "\"code\":\"syncing\""), "the verdict while the capture runs: %s", body ? body : "");
+    CHECK(body && strstr(body, "\"events\":{\"asked\":true,\"answered\":true,\"syncStarted\":true,\"syncEnded\":false"), "events: %s", body ? body : "");
+    CHECK(body && strstr(body, "\"remotes\":{\"read\":false,\"pairingOpen\":false,\"skipped\":true}"), "no rf.info while a capture runs: %s", body ? body : "");
+    CHECK(body && strstr(body, "\"markerSeen\":true"), "the answer says where the capture began while it runs: %s", body ? body : "");
+    free(body);
+    free(hdr);
+
+    get_diag("?lines=1", &body, &hdr);
+    CHECK(strstr(body, "\"lines\":[\"") && strstr(body, "getProvisionInfo ltcp mode=3"), "lines: %s", body);
+    CHECK(!strstr(body, "STALEHISTORY") && !strstr(body, "person@example.invalid") && !strstr(body, "Example Home 5G") &&
+        !strstr(body, "13279029") && !strstr(body, "02:00:5e"), "the lines expose a value: %s", body);
+    free(body);
+    free(hdr);
+
+    post_diag("{\"action\":\"stop\"}", &body, &hdr);
+    CHECK(strstr(hdr, "200 OK") && strstr(body, "\"action\":\"stop\"") && strstr(body, "\"state\":\"stopped\""), "stop: %s %s", hdr, body);
+    CHECK(strstr(body, "\"verdict\":{\"code\":\"sync_unfinished\""), "verdict after stop: %s", body);
+    free(body);
+    free(hdr);
+    get_diag("", &body, &hdr);
+    CHECK(strstr(body, "\"state\":\"stopped\"") && strstr(body, "\"remotes\":{\"read\":true"), "idle again reads the radio: %s", body);
+    free(body);
+    free(hdr);
+    CHECK(wait_dead(read_pid_file(fake_pid_file()), 2000), "logread outlived the route's stop");
+
+    /* A remote that ends its sync: the capture ends by itself, with a verdict. */
+    setenv("FAKE_LOGREAD_MODE", "done", 1);
+    forget_run();
+    post_diag("{\"action\":\"start\"}", &body, &hdr);
+    free(body);
+    free(hdr);
+    body = hdr = NULL;
+    for (tries = 0; tries < 40; tries++) {
+        get_diag("", &body, &hdr);
+        if (strstr(body, "\"state\":\"done\"")) break;
+        free(body);
+        free(hdr);
+        body = hdr = NULL;
+        msleep(150);
+    }
+    CHECK(body && strstr(body, "\"state\":\"done\"") && strstr(body, "\"verdict\":{\"code\":\"completed\""), "a finished sync: %s", body ? body : "");
+    CHECK(body && strstr(body, "\"syncEnded\":true"), "events after a finished sync: %s", body ? body : "");
+    free(body);
+    free(hdr);
+    CHECK(wait_dead(read_pid_file(fake_pid_file()), 2000), "logread outlived an early end");
+}
+
+static void test_route_bad_requests(void) {
+    char *body, *hdr;
+    post_diag("{\"action\":\"explode\"}", &body, &hdr);
+    CHECK(strstr(hdr, "400 Bad Request") && strstr(body, "\"ok\":false"), "unknown action: %s %s", hdr, body);
+    free(body);
+    free(hdr);
+    post_diag("action=start", &body, &hdr);
+    CHECK(strstr(hdr, "400 Bad Request"), "form body: %s", hdr);
+    free(body);
+    free(hdr);
+    post_diag(NULL, &body, &hdr);
+    CHECK(strstr(hdr, "400 Bad Request"), "no body: %s", hdr);
+    free(body);
+    free(hdr);
+    post_diag("{\"action\":\"stop\"}", &body, &hdr);
+    CHECK(strstr(hdr, "200 OK") && strstr(body, "\"action\":\"stop\""), "stop with nothing running: %s %s", hdr, body);
+    free(body);
+    free(hdr);
+}
+
+int main(void) {
+    mkdir(RESOURCES_DIR, 0700);
+    write_good_state();
+    test_lifecycle();
+    test_single_instance_and_restart();
+    test_timeout();
+    test_ends_itself_when_the_remote_finishes();
+    test_size_cap();
+    test_stale_state();
+#ifdef __linux__
+    test_killed_capture_takes_logread_with_it();
+#endif
+    test_route_idle();
+    test_route_states();
+    test_route_capture_roundtrip();
+    test_route_bad_requests();
+    forget_run();
+    printf("remote diagnostics capture and route: %d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

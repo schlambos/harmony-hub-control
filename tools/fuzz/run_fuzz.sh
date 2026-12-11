@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build and run the 6 standalone codex_webui libFuzzer targets, or replay
+# Build and run the 7 standalone codex_webui libFuzzer targets, or replay
 # their committed seed corpora deterministically without libFuzzer.
 #
 # Usage:
@@ -13,7 +13,7 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
 cd "$REPO_ROOT"
 
-TARGETS="fuzz_http_request fuzz_form_url fuzz_semantic_json fuzz_adhoc_json fuzz_paths_and_pairing fuzz_binary_and_bt"
+TARGETS="fuzz_http_request fuzz_form_url fuzz_semantic_json fuzz_adhoc_json fuzz_paths_and_pairing fuzz_binary_and_bt fuzz_remote_diag"
 
 MODE="fuzz"
 TIME_SEC=30
@@ -120,6 +120,9 @@ target_sources() {
             ;;
         fuzz_binary_and_bt)
             echo "tools/fuzz/fuzz_binary_and_bt.c payload/source/webui/io.c payload/source/webui/http.c payload/source/webui/auth.c payload/source/webui/json.c tools/fuzz/wrap_remotes.c tools/fuzz/wrap_ir.c tools/fuzz/wrap_bt.c tools/fuzz/wrap_tv_lan.c tools/fuzz/fuzz_stubs.c"
+            ;;
+        fuzz_remote_diag)
+            echo "tools/fuzz/fuzz_remote_diag.c payload/source/webui/remote_diag.c payload/source/webui/io.c payload/source/webui/json.c"
             ;;
         *)
             echo "unknown fuzz target: $1" >&2

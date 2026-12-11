@@ -1,0 +1,9 @@
+Dec 11 09:15:01.900 hubhost user.notice wpa_supplicant[75]: WPA: Group rekeying completed with 02:00:5e:10:20:30 [GTK=CCMP]
+Dec 11 09:15:02.000 hubhost user.debug hal[342]: libhal_hbus_command: > [cmd : rf.info] [id : 1]
+Dec 11 09:15:02.002 hubhost user.debug hal[342]: libhal_hbus_command: < [cmd : rf.info] [id : 1] [code : 200]
+Dec 11 09:15:04.310 hubhost user.debug hal[342]: libhal_rf_host: Link Established
+Dec 11 09:15:06.020 hubhost user.debug hal[342]: libhal_rf_host: Link Loss
+Dec 11 09:15:34.310 hubhost user.debug hal[342]: libhal_rf_host: Link Established
+Dec 11 09:15:35.020 hubhost user.debug hal[342]: libhal_rf_host: Link Loss
+Dec 11 09:15:36.100 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 21 ] [ cmd: control.button?press ]
+Dec 11 09:15:36.300 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: websocket ] [ id: 4 ] [ cmd: setup.account?getProvisionInfo ]

@@ -1220,6 +1220,106 @@ if (before === null) {
   );
 }
 
+console.log("\n== remote setup diagnostics (#422, #380, #278): the real binary, its capture process and its logread ==");
+// The capture forks twice, takes a lock, follows `logread -f` through a pipe
+// and ends by itself: all of which the hub's own libc has to do, so this is
+// the one place that proves it. logread is the stub in stubs/logread.
+const dockerSh = (script) => {
+  try {
+    return execFileSync("docker", ["exec", "hub-emu", "sh", "-c", script], { encoding: "utf8" }).trim();
+  } catch {
+    return null;
+  }
+};
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const diagGet = (query = "") => req(API, `/api/remotes/diagnostics${query}`);
+const diagPost = (data) => req(API, "/api/remotes/diagnostics", jsonBody(data));
+const logreadProcesses = () => dockerSh(
+  "n=0; for p in /proc/[0-9]*; do case \"$(tr '\\000' ' ' < $p/cmdline 2>/dev/null)\" in 'sleep 3600'*) n=$((n+1));; esac; done; echo $n",
+);
+async function waitForDiag(predicate, ms) {
+  const until = Date.now() + ms;
+  let last;
+  while (Date.now() < until) {
+    last = await diagGet("?lines=1");
+    if (predicate(last.json)) return last;
+    await sleepMs(300);
+  }
+  return last;
+}
+const PRIVATE = ["13279029", "person@example.invalid", "Example Home 5G", "192.0.2.44", "02:00:5e:10:20:30"];
+
+const dg0 = await diagGet();
+check(
+  "GET /api/remotes/diagnostics -> 200 with a verdict and the capture idle",
+  dg0.status === 200 && dg0.json?.ok === true && typeof dg0.json?.verdict?.code === "string" && dg0.json?.capture?.state === "idle",
+  dg0.text.slice(0, 200),
+);
+check(
+  "it lists the paired remotes by slot, kind and skin, and never a radio id",
+  dg0.json?.checks?.remotes?.read === true && dg0.json.checks.remotes.paired.length === 2 && !/RFID|1000000001|2000000001/.test(dg0.text),
+  JSON.stringify(dg0.json?.checks?.remotes),
+);
+check(
+  "the production limits: 300 seconds and 64 KiB",
+  dg0.json?.capture?.maxSeconds === 300 && dg0.json?.capture?.maxBytes === 65536,
+);
+const dgForm = await req(API, "/api/remotes/diagnostics", form({ action: "start" }));
+check("POST /api/remotes/diagnostics form-encoded -> 403 (JSON only)", dgForm.status === 403, `got ${dgForm.status}`);
+const dgCross = await req(API, "/api/remotes/diagnostics", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Origin: "https://evil.example.invalid" },
+  body: JSON.stringify({ action: "start" }),
+});
+check("POST /api/remotes/diagnostics from another site -> 403", dgCross.status === 403, `got ${dgCross.status}`);
+const dgBad = await diagPost({ action: "explode" });
+check("POST /api/remotes/diagnostics with an unknown action -> 400", dgBad.status === 400, `got ${dgBad.status}`);
+check("none of those started a capture", (await diagGet()).json?.capture?.state === "idle");
+
+if (dockerSh("echo up") === null) {
+  console.log("  skip  capture lifecycle (docker exec unavailable)");
+} else {
+  dockerSh("echo running > /var/volatile/hub-emu-logread-mode");
+  const start1 = await diagPost({ action: "start" });
+  check("POST start -> 200, started, capture running", start1.status === 200 && start1.json?.started === true && start1.json?.capture?.state === "running", start1.text.slice(0, 200));
+  const start2 = await diagPost({ action: "start" });
+  check("a second start -> already running, nothing else started", start2.json?.started === false && start2.json?.alreadyRunning === true);
+  const live = await waitForDiag((j) => (j?.capture?.lines ?? 0) >= 4, 10000);
+  check("the live lines arrive", live.json?.capture?.lines >= 4, live.text.slice(0, 300));
+  check("lines from before the capture began are not kept", !live.text.includes("STALE-HISTORY") && live.json?.capture?.markerSeen === true);
+  check("the remote's setup lines are kept", live.json?.lines?.some((l) => /getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200/.test(l)));
+  check("no private value survives: account id, email, Wi-Fi name, IP, MAC", PRIVATE.every((p) => !live.text.includes(p)), PRIVATE.filter((p) => live.text.includes(p)).join(", "));
+  check("what was masked is visible as such", live.json?.lines?.some((l) => l.includes("<accountId>") && l.includes("<email>") && l.includes("<ssid>") && l.includes("<ip>") && l.includes("<mac>")));
+  check("the verdict follows: the remote asked and began to sync", live.json?.verdict?.code === "syncing", live.json?.verdict?.code);
+  check("the radio is not read while a capture runs", live.json?.checks?.remotes?.skipped === true);
+  check("one logread is running", logreadProcesses() === "1", `got ${logreadProcesses()}`);
+
+  const restart = await diagPost({ action: "start", restart: true });
+  check("start with restart -> started again", restart.json?.started === true && restart.json?.alreadyRunning === false, restart.text.slice(0, 200));
+  await sleepMs(1500);
+  check("the restart left exactly one logread, not two", logreadProcesses() === "1", `got ${logreadProcesses()}`);
+
+  const stop = await diagPost({ action: "stop" });
+  check("POST stop -> stopped", stop.status === 200 && stop.json?.capture?.state === "stopped", stop.text.slice(0, 200));
+  await sleepMs(1500);
+  check("no logread is left behind after stop", logreadProcesses() === "0", `got ${logreadProcesses()}`);
+  check("and the verdict says the sync did not finish", stop.json?.verdict?.code === "sync_unfinished", stop.json?.verdict?.code);
+
+  dockerSh("echo sync-end > /var/volatile/hub-emu-logread-mode");
+  const t0 = Date.now();
+  await diagPost({ action: "start" });
+  const finished = await waitForDiag((j) => j?.capture?.state && j.capture.state !== "running", 20000);
+  check(
+    "when the remote ends its sync the capture ends by itself, long before five minutes",
+    finished.json?.capture?.state === "done" && Date.now() - t0 < 20000 && finished.json?.verdict?.code === "completed",
+    `${finished.json?.capture?.state} ${finished.json?.verdict?.code} after ${Date.now() - t0} ms`,
+  );
+  await sleepMs(1000);
+  check("and takes its logread with it", logreadProcesses() === "0", `got ${logreadProcesses()}`);
+  check("the capture is in RAM and under 64 KiB", Number(dockerSh("wc -c < /var/volatile/codex-remote-diag.log")) <= 65536 && dockerSh("ls /var/volatile/codex-remote-diag.log") !== null);
+  dockerSh("rm -f /var/volatile/hub-emu-logread-mode");
+}
+
 const finalReset = await req(CTRL, "/reset", { method: "POST" });
 const expMqttFinal = await req(API, "/export/mqtt");
 const expWifiFinal = await req(API, "/export/wifi");
