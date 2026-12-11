@@ -8,11 +8,13 @@ else gets a generic 200 with empty data.
 """
 import json
 import os
+import signal
 import socket
 import sys
 import time
 
 START = time.time()
+RESET_FILE = "/out/fake-hal-reset"
 WIFI_DELAY_S = float(os.environ.get("FAKE_WIFI_DELAY_S", "0"))
 WIFI_DOWN = {"wlan": {"ssid": "", "gateway": "0.0.0.0", "address": "0.0.0.0"}, "servers": {}}
 WIFI_STATUS = {
@@ -86,6 +88,14 @@ def form_frame(mid, payload: bytes) -> bytes:
 
 
 def answer(req: dict) -> dict:
+    global START
+    if os.path.exists(RESET_FILE):
+        try:
+            os.unlink(RESET_FILE)
+        except OSError:
+            pass
+        START = time.time()
+        print("fake_hal: reset wifi delay clock", flush=True)
     cmd = req.get("cmd", "")
     if cmd == "wifi.status":
         data = WIFI_STATUS if time.time() - START >= WIFI_DELAY_S else WIFI_DOWN

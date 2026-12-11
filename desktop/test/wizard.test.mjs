@@ -2401,3 +2401,31 @@ test("#402: a full 32-byte multibyte SSID is accepted, 33 bytes rejected", async
     /Invalid Wi-Fi SSID/
   );
 });
+
+test("Screen 3 discovery-wedge failure shows plain Logitech-server message without router/DNS/firewall/power-cycle advice", () => {
+  const errMsg =
+    "The hub is stuck waiting on Logitech's servers and did not clear in time. " +
+    "Nothing on the hub was changed. Please run setup again later.";
+  for (const [flowPath, provisionedTransport] of [
+    ["fresh", "xmpp"],
+    ["provisioned", "usb"],
+    ["provisioned", "xmpp"],
+  ]) {
+    const st = wizardFlow.createInitialWizardState(4150);
+    st.step = 3;
+    st.flowPath = flowPath;
+    st.provisionedTransport = provisionedTransport;
+    st.installChecklistFailedStep = 2;
+    st.error = errMsg;
+    const html = wizardFlow.renderWizardPage(st);
+    const m = /<div class="notice notice-error" id="wizardErrorNotice"[\s\S]*?<\/div>\s*<\/div>\s*(?=\s*<details)/m.exec(
+      html
+    );
+    assert.ok(m, `expected #wizardErrorNotice for ${flowPath}/${provisionedTransport}`);
+    const notice = m[0];
+    assert.match(notice, /stuck waiting on Logitech(?:'|&#39;)s servers/i);
+    assert.match(notice, /Nothing on the hub was changed/i);
+    assert.match(notice, /run setup again later/i);
+    assert.doesNotMatch(notice, /router|dns|firewall|power-cycle|power cycle|unplug|myharmony/i);
+  }
+});

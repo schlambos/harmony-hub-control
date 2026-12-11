@@ -1861,6 +1861,9 @@ def wait_for_usb_log_writer_ready(
     timeout_s: float = 60.0,
     mask: bool = True,
     emit: Callable[[dict[str, Any]], None],
+    host: str = "",
+    hbus_port: int = lan.DEFAULT_HBUS_PORT,
+    hub_id: str = "",
 ) -> tuple[bool, dict[str, Any] | None]:
     """Wait until mode-3 harmony.log?put answers 200 over USB hbus before staging Lua code.
 
@@ -1882,6 +1885,33 @@ def wait_for_usb_log_writer_ready(
     last_code = ""
     last_exc: Exception | None = None
     settle_attempted = False
+    settle_ok = False
+    reboot_attempted = False
+    lan_host = host if (host and lan.is_port_open(host, hbus_port, timeout=0.5)) else ""
+
+    def _run_reboot_race() -> tuple[bool, dict[str, Any] | None]:
+        prev_hook = lan.PROGRESS_HOOK
+        lan.PROGRESS_HOOK = emit
+        try:
+            with silence_library_stdout():
+                lan.recover_from_wedged_boot(
+                    None,
+                    lan_host,
+                    lan.DEFAULT_XMPP_PORT,
+                    hbus_port,
+                    lan.DEFAULT_DOMAIN,
+                    hub_id,
+                    usb_args=usb_args,
+                )
+            emit({"type": "progress", "step": "usb-log-writer-ready", "status": "ok"})
+            return True, None
+        except SystemExit as exc:
+            msg = mask_free_text(str(exc), mask)
+            emit({"type": "progress", "step": "usb-log-writer-ready", "status": "failed", "error": msg})
+            return False, {"ok": False, "error": msg, "usbWedge": False}
+        finally:
+            lan.PROGRESS_HOOK = prev_hook
+
     while True:
         try:
             with silence_library_stdout():
@@ -1916,15 +1946,16 @@ def wait_for_usb_log_writer_ready(
                 try:
                     with silence_library_stdout():
                         settle_transport = lan.JsonRootTransport(usb.UsbHbusTransport(usb_args))
-                        settled = lan.settle_fw_download_status(settle_transport, "", 0)
+                        settle_ok = lan.settle_fw_download_status(settle_transport, "", 0)
                     emit(
                         {
                             "type": "progress",
                             "step": "usb-log-writer-ready",
-                            "status": "settled" if settled else "settle_incomplete",
+                            "status": "settled" if settle_ok else "settle_incomplete",
                         }
                     )
                 except Exception as settle_exc:  # noqa: BLE001
+                    settle_ok = False
                     emit(
                         {
                             "type": "progress",
@@ -1933,11 +1964,32 @@ def wait_for_usb_log_writer_ready(
                             "error": mask_free_text(str(settle_exc), mask),
                         }
                     )
-                # The settle can legitimately take minutes on a hub whose
-                # check is still in flight; do not let the original 60 s
-                # readiness deadline cut the verification short.
-                deadline = max(deadline, time.monotonic() + 60.0)
+                if settle_ok:
+                    # The settle succeeded; keep polling briefly to verify 200.
+                    deadline = max(deadline, time.monotonic() + 60.0)
+                else:
+                    # Check if a real status-2 download is running before rebooting.
+                    fw_status = None
+                    try:
+                        with silence_library_stdout():
+                            st_tr = lan.JsonRootTransport(usb.UsbHbusTransport(usb_args))
+                            fw_info = lan.read_fw_status_info(st_tr)
+                            fw_status = fw_info.get("status") if fw_info else None
+                    except Exception:  # noqa: BLE001
+                        fw_status = None
+                    if fw_status == 2:
+                        msg = lan.FW_DOWNLOAD_203_GUIDANCE
+                        emit({"type": "progress", "step": "usb-log-writer-ready", "status": "failed", "error": msg})
+                        return False, {"ok": False, "error": msg, "usbWedge": False}
+                    reboot_attempted = True
+                    return _run_reboot_race()
+            elif code == "203" and settle_attempted and not reboot_attempted:
+                reboot_attempted = True
+                return _run_reboot_race()
         except Exception as exc:
+            if settle_attempted and not reboot_attempted and lan._is_connection_or_timeout_error(exc):
+                reboot_attempted = True
+                return _run_reboot_race()
             if is_usb_wedge_error(str(exc)):
                 msg = mask_free_text(str(exc), mask)
                 emit(
@@ -1962,13 +2014,7 @@ def wait_for_usb_log_writer_ready(
         else f"code={last_code or '?'}"
     )
     if last_code == "203":
-        msg = (
-            "Mode-3 harmony.log?put writer is not ready over USB (code=203): the hub's "
-            "software-update check is still in flight or wedged against Logitech's "
-            "defunct update service. Block the hub's internet access at your router "
-            "(or DNS-block *.myharmony.com), power-cycle the hub, and run this again "
-            "while it stays blocked. No factory reset is needed for 203."
-        )
+        msg = lan.FW_DOWNLOAD_203_GUIDANCE
     else:
         msg = (
             f"Mode-3 harmony.log?put writer is not ready over USB ({detail}). "
@@ -2096,6 +2142,9 @@ def run_root_action(
             timeout_s=60.0,
             mask=mask,
             emit=emit,
+            host=clean_host,
+            hbus_port=hbus_port,
+            hub_id=hub_id,
         )
         if not log_ready and log_err is not None:
             return False, log_err

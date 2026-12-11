@@ -386,13 +386,15 @@ class XmppTransport:
         try:
             sock.settimeout(2)
             sock.sendall(stream.encode("utf-8"))
-            recv_until(sock, [b"</stream:features>"], 4)
+            features = recv_until(sock, [b"</stream:features>"], 4)
             auth = (
                 "<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' "
                 f"mechanism='PLAIN'>{token}</auth>"
             )
             sock.sendall(auth.encode("utf-8"))
             auth_response = recv_until(sock, [b"success", b"failure"], 5)
+            if not auth_response and not features:
+                raise TimeoutError("XMPP handshake timed out without response")
             if "<success" not in auth_response:
                 raise RuntimeError("XMPP auth failed: " + auth_response[:500])
             sock.sendall(stream.encode("utf-8"))
@@ -1287,17 +1289,25 @@ FW_SETTLE_POLL_ATTEMPTS = 30
 FW_SETTLE_BOOT_POLL_ATTEMPTS = 40
 FW_SETTLE_FALLBACK_PACKAGE = "rootcertificates"
 
+FW_REBOOT_RACE_MAX_BOOTS = 3
+FW_REBOOT_DOWN_WAIT_SECONDS = 15.0
+FW_REBOOT_WATCHDOG_WAIT_SECONDS = 45.0
+FW_REBOOT_BOOT_WAIT_SECONDS = 90.0
+FW_REBOOT_WINDOW_SECONDS = 20.0
+FW_REBOOT_POLL_SECONDS = 0.2
+FW_REBOOT_CALL_TIMEOUT = 4
+
 FW_DOWNLOAD_203_GUIDANCE = (
     "203 means the stock software-update status (setup.firmware?status fwStatus.status) "
-    "is still 2, 4 or 5: the hub's update check is in flight or wedged against "
-    "Logitech's defunct update service (status 5 with packageId \"\" and totalBytes 0 "
-    "is the wedged check, not a download), or a staged /cache/tempOta*.zip update is "
-    "waiting to be installed (that keeps the status at 4). This tool settles the "
-    "status locally with no cloud and no files changed; if it still cannot, block the "
-    "hub's internet access at your router (or DNS-block *.myharmony.com, not just "
-    "sus.dhg.myharmony.com), power-cycle the hub, and run this again while it stays "
-    "blocked — with no route out, the hub's own boot check settles the status in "
-    "seconds. No factory reset is needed for 203."
+    "is still 2, 4 or 5: a real firmware download is running (status 2), the hub's update "
+    "check is waiting on Logitech's servers, or a staged /cache/tempOta*.zip update is "
+    "waiting to be installed (that keeps the status at 4). Wait for any active download to "
+    "finish, then run setup again; no factory reset is needed for 203."
+)
+
+FW_WEDGE_FAILED_MESSAGE = (
+    "The hub is stuck waiting on Logitech's servers and did not clear in time. "
+    "Nothing on the hub was changed. Please run setup again later."
 )
 
 
@@ -1685,6 +1695,398 @@ def refresh_xmpp_session(xmpp: XmppTransport, host: str, xmpp_port: int, label: 
     xmpp.open()
 
 
+def _is_connection_or_timeout_error(exc: BaseException) -> bool:
+    """Return True when an exception means the hub stopped answering or timed out."""
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError, http.client.HTTPException, urllib.error.URLError)):
+        return True
+    low = str(exc).lower()
+    return any(
+        needle in low
+        for needle in (
+            "timed out",
+            "timeout",
+            "disconnected",
+            "connection",
+            "broken pipe",
+            "reset by peer",
+            "before eof",
+            "no matching response",
+            "eof",
+        )
+    )
+
+
+def _quick_hub_ids_http(host: str, port: int, timeout: float = 3.0) -> list[str]:
+    """Read Hub ID candidates over 8088 HTTP POST with a short timeout for the boot race."""
+    if not host:
+        return []
+    probes = [
+        {"id": 1, "cmd": "setup.account?getProvisionInfo", "timeout": 3000},
+        {"id": 2, "cmd": "connect.sysinfo?get", "timeout": 3000},
+    ]
+    ids: list[str] = []
+    for body in probes:
+        request = urllib.request.Request(
+            f"http://{host}:{port}/",
+            data=json.dumps(body, separators=(",", ":")).encode("utf-8"),
+            method="POST",
+            headers={
+                "Origin": "http://sl.dhg.myharmony.com",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                text = response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            text = exc.read().decode("utf-8", "replace")
+        except Exception:
+            continue
+        for value in extract_numeric_ids(text):
+            if value not in ids:
+                ids.append(value)
+    return ids
+
+
+def _usb_raw_reboot(usb_args: Any) -> bool:
+    """Trigger a hub reboot over raw USB LTCP (0xFF 0x00), bypassing the wedged Lua engine."""
+    if usb_args is None:
+        return False
+    try:
+        import harmony_usb_bridge as usb
+        with usb.usb_process_lock():
+            bridge = usb.HarmonyUsbBridge(usb_args)
+            handle, device = bridge.open_handle()
+            try:
+                usb.raw_reboot_device_on_handle(bridge, handle, device)
+                return True
+            finally:
+                handle.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"USB hardware reboot request did not complete: {exc}")
+        return False
+
+
+def _restart_hub_for_wedge_recovery(
+    transport: Any,
+    host: str,
+    hbus_port: int,
+    domain: str,
+    hub_ids: list[str],
+    usb_args: Any = None,
+) -> bool:
+    """Restart the hub via whichever path reaches it (XMPP, 8088, or USB hbus).
+
+    Never raises if the hub is already wedged and ignores the request; the
+    caller still waits for the hub to come back by itself (covering a
+    watchdog reset).
+    """
+    reboot_sent = False
+    if isinstance(transport, XmppTransport):
+        try:
+            resp = transport.call("setup.firmware?reboot", {}, 5)
+            print_xmpp("setup.firmware?reboot", resp)
+            reboot_sent = resp.code in ("200", "")
+        except Exception as exc:  # noqa: BLE001
+            print(f"setup.firmware?reboot over XMPP did not complete: {exc}")
+        try:
+            transport.close()
+        except Exception:  # noqa: BLE001
+            pass
+    elif isinstance(transport, JsonRootTransport):
+        is_usb = usb_args is not None or hasattr(transport.transport, "bridge")
+        try:
+            resp = transport.call("setup.firmware?reboot", {}, 5)
+            print_xmpp("setup.firmware?reboot", resp)
+            reboot_sent = resp.code in ("200", "")
+        except Exception as exc:  # noqa: BLE001
+            print(f"setup.firmware?reboot over JSON transport did not complete: {exc}")
+        try:
+            transport.__exit__(None, None, None)
+        except Exception:  # noqa: BLE001
+            pass
+        if not reboot_sent and is_usb:
+            eff_usb = usb_args or getattr(getattr(transport.transport, "bridge", None), "args", None)
+            reboot_sent = _usb_raw_reboot(eff_usb)
+    elif usb_args is not None:
+        try:
+            import harmony_usb_bridge as usb
+            with JsonRootTransport(usb.UsbHbusTransport(usb_args)) as usb_tr:
+                resp = usb_tr.call("setup.firmware?reboot", {}, 5)
+                print_xmpp("setup.firmware?reboot", resp)
+                reboot_sent = resp.code in ("200", "")
+        except Exception as exc:  # noqa: BLE001
+            print(f"setup.firmware?reboot over USB hbus did not complete: {exc}")
+        if not reboot_sent:
+            reboot_sent = _usb_raw_reboot(usb_args)
+
+    if not reboot_sent and host and hub_ids:
+        for hub_id in hub_ids:
+            try:
+                ws_resp = WebSocketTransport(host, hub_id, hbus_port, domain).call("setup.firmware?reboot", {}, 5)
+                ws_code = response_code(ws_resp)
+                print(f"WebSocket setup.firmware?reboot code={ws_code or '?'}")
+                if ws_code in ("200", ""):
+                    reboot_sent = True
+                    break
+            except Exception as exc:  # noqa: BLE001
+                print(f"setup.firmware?reboot over WebSocket did not complete: {exc}")
+
+    if not reboot_sent and usb_args is not None and not isinstance(transport, JsonRootTransport):
+        reboot_sent = _usb_raw_reboot(usb_args)
+
+    return reboot_sent
+
+
+def _wait_for_hub_reboot_and_port(
+    host: str,
+    hbus_port: int,
+    reboot_sent: bool,
+    usb_args: Any = None,
+) -> bool:
+    """Wait for the hub to restart (or watchdog-reset) and poll 8088 tightly until it accepts."""
+    if host and hbus_port:
+        down_limit = FW_REBOOT_DOWN_WAIT_SECONDS if reboot_sent else FW_REBOOT_WATCHDOG_WAIT_SECONDS
+        down_deadline = time.monotonic() + down_limit
+        down_iters = max(1, int(down_limit / 0.25) + 1)
+        last_heartbeat = time.monotonic()
+        for _ in range(down_iters):
+            if time.monotonic() >= down_deadline:
+                break
+            if not is_port_open(host, hbus_port, timeout=0.4):
+                break
+            if time.monotonic() - last_heartbeat >= 3.0:
+                emit_progress(type="progress", step="tde-gate", phase="reboot-wait-down")
+                last_heartbeat = time.monotonic()
+            time.sleep(0.25)
+
+        up_deadline = time.monotonic() + FW_REBOOT_BOOT_WAIT_SECONDS
+        up_iters = max(1, int(FW_REBOOT_BOOT_WAIT_SECONDS / FW_REBOOT_POLL_SECONDS) + 1)
+        last_heartbeat = time.monotonic()
+        for _ in range(up_iters):
+            if time.monotonic() >= up_deadline:
+                break
+            if is_port_open(host, hbus_port, timeout=0.3):
+                return True
+            if time.monotonic() - last_heartbeat >= 3.0:
+                emit_progress(type="progress", step="tde-gate", phase="reboot-wait-up")
+                last_heartbeat = time.monotonic()
+            time.sleep(FW_REBOOT_POLL_SECONDS)
+        return False
+
+    if usb_args is not None:
+        import harmony_usb_bridge as usb
+        time.sleep(4.0)
+        up_deadline = time.monotonic() + FW_REBOOT_BOOT_WAIT_SECONDS
+        up_iters = max(1, int(FW_REBOOT_BOOT_WAIT_SECONDS / 0.5) + 1)
+        for _ in range(up_iters):
+            if time.monotonic() >= up_deadline:
+                break
+            try:
+                with JsonRootTransport(usb.UsbHbusTransport(usb_args)) as usb_tr:
+                    resp = usb_tr.call("setup.firmware?status", {}, FW_REBOOT_CALL_TIMEOUT)
+                    if resp.code in ("200", ""):
+                        return True
+            except Exception:  # noqa: BLE001
+                pass
+            emit_progress(type="progress", step="tde-gate", phase="reboot-wait-up")
+            time.sleep(0.5)
+        return False
+
+    return False
+
+
+def _ws_to_xmpp_response(reply: dict[str, Any]) -> XmppResponse:
+    code = response_code(reply)
+    data = response_data(reply)
+    error = ""
+    if isinstance(data, dict):
+        code = str(data.get("errorCode", code))
+        error = str(data.get("errorString", ""))
+    elif isinstance(reply, dict):
+        error = str(reply.get("msg", ""))
+    payload = data if isinstance(data, str) else json.dumps(data if data is not None else {}, separators=(",", ":"))
+    return XmppResponse(json.dumps(reply), code, error, payload)
+
+
+def _race_boot_window(
+    host: str,
+    hbus_port: int,
+    domain: str,
+    hub_ids: list[str],
+    usb_args: Any = None,
+    transport_kind: str = "xmpp",
+) -> str:
+    """Fire status, settle and marker back-to-back inside the post-boot window.
+
+    Returns one of:
+      "opened"                - /etc/tdeenable verified with "1"
+      "written_needs_restart" - marker write accepted (200) but readback still 594
+      "real_download"         - status 2 (active firmware download, leave alone)
+      "wedged"                - hub stopped answering during the window
+      "missed"                - window elapsed without opening the gate
+    """
+    active_ids = list(hub_ids)
+    if host and hbus_port and not active_ids:
+        active_ids = _quick_hub_ids_http(host, hbus_port)
+
+    def window_call(cmd: str, params: dict[str, Any]) -> XmppResponse:
+        if host and active_ids:
+            last_exc: Exception | None = None
+            for idx, candidate in enumerate(list(active_ids)):
+                try:
+                    reply = WebSocketTransport(host, candidate, hbus_port, domain).call(cmd, params, FW_REBOOT_CALL_TIMEOUT)
+                    if idx > 0:
+                        active_ids.remove(candidate)
+                        active_ids.insert(0, candidate)
+                    return _ws_to_xmpp_response(reply)
+                except Exception as exc:  # noqa: BLE001
+                    msg = str(exc)
+                    if "Wrong hubId" in msg or "401" in msg:
+                        last_exc = exc
+                        continue
+                    raise
+            if last_exc is not None:
+                raise last_exc
+        if usb_args is not None:
+            import harmony_usb_bridge as usb
+            with JsonRootTransport(usb.UsbHbusTransport(usb_args)) as usb_tr:
+                return usb_tr.call(cmd, params, FW_REBOOT_CALL_TIMEOUT)
+        if host:
+            return JsonRootTransport(HttpPostTransport(host, hbus_port)).call(cmd, params, FW_REBOOT_CALL_TIMEOUT)
+        raise RuntimeError("No transport available for boot window race")
+
+    deadline = time.monotonic() + FW_REBOOT_WINDOW_SECONDS
+    max_iters = max(1, int(FW_REBOOT_WINDOW_SECONDS / FW_REBOOT_POLL_SECONDS) + 1)
+    for _ in range(max_iters):
+        if time.monotonic() >= deadline:
+            break
+        try:
+            st_resp = window_call("setup.firmware?status", {})
+            fw_info = parse_fw_status_info(st_resp.payload) if st_resp.code in ("200", "") else None
+            status = fw_info["status"] if fw_info else None
+            package = (fw_info or {}).get("package") or FW_SETTLE_FALLBACK_PACKAGE
+            if status == 2:
+                return "real_download"
+
+            if status == 4:
+                window_call(
+                    "setup.firmware?check",
+                    {"caller": "packagemgr", "retryCount": 1, "package": [package]},
+                )
+                st_resp = window_call("setup.firmware?status", {})
+                fw_info = parse_fw_status_info(st_resp.payload) if st_resp.code in ("200", "") else None
+                status = fw_info["status"] if fw_info else status
+
+            if status == 5:
+                window_call(
+                    "setup.firmware?check",
+                    {"caller": "packagemgr", "retryCount": 0, "package": [package]},
+                )
+                st_resp = window_call("setup.firmware?status", {})
+                fw_info = parse_fw_status_info(st_resp.payload) if st_resp.code in ("200", "") else None
+                status = fw_info["status"] if fw_info else status
+
+            if fw_settled(status) or status is None:
+                put_resp = window_call(
+                    "harmony.log?put",
+                    {"resource": [{"fileName": "../etc/tdeenable", "data": "1\n"}]},
+                )
+                if put_resp.code in ("200", ""):
+                    rb_resp = window_call(
+                        "connect.jsonfiletransfer?get",
+                        {"path": "../../etc", "file": "tdeenable"},
+                    )
+                    if rb_resp.code == "200" and "1" in rb_resp.payload:
+                        return "opened"
+                    if tde_marker_is_empty(rb_resp):
+                        window_call(
+                            "connect.jsonfiletransfer?put",
+                            {"path": "../../etc", "file": "tdeenable", "content": "1"},
+                        )
+                        rb2 = window_call(
+                            "connect.jsonfiletransfer?get",
+                            {"path": "../../etc", "file": "tdeenable"},
+                        )
+                        if rb2.code == "200" and "1" in rb2.payload:
+                            return "opened"
+                    if rb_resp.code == "594":
+                        return "written_needs_restart"
+                elif put_resp.code != "203":
+                    # Non-203 error on log?put; retry briefly inside window.
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            if _is_connection_or_timeout_error(exc):
+                return "wedged"
+            print(f"Boot-window attempt hit error: {exc}")
+        time.sleep(FW_REBOOT_POLL_SECONDS)
+    return "missed"
+
+
+def recover_from_wedged_boot(
+    transport: Any,
+    host: str,
+    xmpp_port: int,
+    hbus_port: int,
+    domain: str,
+    sysinfo_payload: str,
+    usb_args: Any = None,
+    max_boots: int = FW_REBOOT_RACE_MAX_BOOTS,
+) -> str:
+    """Restart a discovery-wedged hub and race its post-boot window (up to max_boots)."""
+    hub_ids: list[str] = extract_numeric_ids(sysinfo_payload) if sysinfo_payload else []
+    if host and not hub_ids:
+        hub_ids = _quick_hub_ids_http(host, hbus_port)
+
+    for attempt in range(1, max_boots + 1):
+        info(
+            "The hub is stuck waiting on Logitech's servers; restarting it to catch "
+            f"its startup window (attempt {attempt}/{max_boots})..."
+        )
+        emit_progress(
+            type="progress",
+            step="tde-gate",
+            phase="reboot-race",
+            attempt=attempt,
+            maxAttempts=max_boots,
+        )
+        reboot_sent = _restart_hub_for_wedge_recovery(
+            transport if attempt == 1 else None,
+            host,
+            hbus_port,
+            domain,
+            hub_ids,
+            usb_args=usb_args,
+        )
+        print("Waiting for the hub to finish restarting...")
+        if not _wait_for_hub_reboot_and_port(host, hbus_port, reboot_sent, usb_args=usb_args):
+            print(f"Hub did not answer in time after restart attempt {attempt}/{max_boots}.")
+            continue
+
+        print("Hub is back; checking update status, settling, and writing the unlock marker...")
+        outcome = _race_boot_window(
+            host,
+            hbus_port,
+            domain,
+            hub_ids,
+            usb_args=usb_args,
+        )
+        if outcome == "real_download":
+            raise SystemExit(FW_DOWNLOAD_203_GUIDANCE)
+        if outcome in ("opened", "written_needs_restart"):
+            info(f"Caught the startup window on boot {attempt}/{max_boots}: status settled and unlock marker written.")
+            if isinstance(transport, XmppTransport):
+                if wait_for_port(host, xmpp_port, 30):
+                    transport.open()
+            elif isinstance(transport, JsonRootTransport):
+                transport.__enter__()
+            return outcome
+        print(f"Attempt {attempt}/{max_boots} missed the startup window before Logitech's servers hung.")
+
+    raise SystemExit(FW_WEDGE_FAILED_MESSAGE)
+
+
 def open_tde_gate(
     xmpp: XmppTransport,
     host: str,
@@ -1692,49 +2094,137 @@ def open_tde_gate(
     hbus_port: int,
     domain: str,
     sysinfo_payload: str,
+    usb_args: Any = None,
 ) -> None:
     step("Opening TDE Gate")
     info("Writing /etc/tdeenable through the selected local log-write transport.")
     info("That marker unlocks the hub's development file-transfer API for the rest of the install.")
     print("Checking whether /etc/tdeenable is already present...")
-    ok, resp = tde_readback(xmpp, "verify /etc/tdeenable (pre-check)")
-    if ok:
-        info("TDE gate is already open; skipping the log-write marker.")
-        return
-    if tde_marker_is_empty(resp) and fill_empty_tde_marker(xmpp):
-        info("TDE gate is open (empty marker filled).")
-        return
-    print("Opening TDE gate with harmony.log?put traversal...")
-    saw_fw_download_203 = log_put_tde_marker(xmpp)
-    time.sleep(1)
-    ok, resp = tde_readback(xmpp, "verify /etc/tdeenable")
-    if ok:
-        info("TDE gate is open.")
-        return
-    if tde_marker_is_empty(resp) and fill_empty_tde_marker(xmpp):
-        info("TDE gate is open (empty marker filled).")
-        return
+    stopped_answering = False
+    needs_reboot_race = False
+    saw_fw_download_203 = False
+    ok = False
+    resp = XmppResponse("", "", "", "")
 
-    if saw_fw_download_203:
+    try:
+        ok, resp = tde_readback(xmpp, "verify /etc/tdeenable (pre-check)")
+    except Exception as exc:  # noqa: BLE001
+        if not _is_connection_or_timeout_error(exc):
+            raise
+        print(f"pre-check readback stopped answering: {exc}")
+        stopped_answering = True
+
+    if not stopped_answering:
+        if ok:
+            info("TDE gate is already open; skipping the log-write marker.")
+            return
+        if tde_marker_is_empty(resp) and fill_empty_tde_marker(xmpp):
+            info("TDE gate is open (empty marker filled).")
+            return
+        print("Opening TDE gate with harmony.log?put traversal...")
+        try:
+            saw_fw_download_203 = log_put_tde_marker(xmpp)
+            time.sleep(1)
+            ok, resp = tde_readback(xmpp, "verify /etc/tdeenable")
+        except Exception as exc:  # noqa: BLE001
+            if not _is_connection_or_timeout_error(exc):
+                raise
+            print(f"marker write stopped answering: {exc}")
+            stopped_answering = True
+
+    if not stopped_answering:
+        if ok:
+            info("TDE gate is open.")
+            return
+        if tde_marker_is_empty(resp) and fill_empty_tde_marker(xmpp):
+            info("TDE gate is open (empty marker filled).")
+            return
+
+    if not stopped_answering and saw_fw_download_203:
         # A 203 that outlived the boot window means the hub's own update check
         # never settled: it talks to Logitech's dead cloud, and while that
         # check is wedged or still in flight the status sits at 5 (or at the
         # 4 it boots with). Settle it locally, then write the marker again.
         step("Settling the software-update status that answers 203")
-        if settle_fw_download_status(xmpp, host, xmpp_port):
-            log_put_tde_marker(xmpp, attempts=FW_DOWNLOAD_RETRY_ATTEMPTS)
-            time.sleep(1)
-            ok, resp = tde_readback(xmpp, "verify /etc/tdeenable after settling the software-update status")
-            if ok:
-                info("TDE gate is open.")
-                return
-            if tde_marker_is_empty(resp) and fill_empty_tde_marker(xmpp):
-                info("TDE gate is open (empty marker filled).")
-                return
-            print(
-                "the software-update status settled but the marker write is still not "
-                "landing; continuing with the remaining fallbacks below."
-            )
+        settled = False
+        try:
+            settled = settle_fw_download_status(xmpp, host, xmpp_port)
+        except Exception as exc:  # noqa: BLE001
+            if not _is_connection_or_timeout_error(exc):
+                raise
+            print(f"software-update settle stopped answering: {exc}")
+            stopped_answering = True
+
+        if not stopped_answering and settled:
+            try:
+                still_203 = log_put_tde_marker(xmpp, attempts=FW_DOWNLOAD_RETRY_ATTEMPTS)
+                time.sleep(1)
+                ok, resp = tde_readback(xmpp, "verify /etc/tdeenable after settling the software-update status")
+            except Exception as exc:  # noqa: BLE001
+                if not _is_connection_or_timeout_error(exc):
+                    raise
+                print(f"marker write after settle stopped answering: {exc}")
+                stopped_answering = True
+            else:
+                if ok:
+                    info("TDE gate is open.")
+                    return
+                if tde_marker_is_empty(resp) and fill_empty_tde_marker(xmpp):
+                    info("TDE gate is open (empty marker filled).")
+                    return
+                if still_203 or resp.code == "203":
+                    needs_reboot_race = True
+                else:
+                    print(
+                        "the software-update status settled but the marker write is still not "
+                        "landing; continuing with the remaining fallbacks below."
+                    )
+        elif not stopped_answering:
+            fw_info = None
+            try:
+                fw_info = read_fw_status_info(xmpp)
+            except Exception as exc:  # noqa: BLE001
+                if _is_connection_or_timeout_error(exc):
+                    stopped_answering = True
+            if not stopped_answering:
+                if fw_info and fw_info.get("status") == 2:
+                    # Real firmware download in progress: leave it alone and
+                    # fall through to the 203 download guidance.
+                    pass
+                else:
+                    needs_reboot_race = True
+
+    if stopped_answering or needs_reboot_race:
+        step("Restarting Hub To Catch Startup Window")
+        outcome = recover_from_wedged_boot(
+            xmpp,
+            host,
+            xmpp_port,
+            hbus_port,
+            domain,
+            sysinfo_payload,
+            usb_args=usb_args,
+        )
+        if outcome == "opened":
+            info("TDE gate is open.")
+            return
+        if outcome == "written_needs_restart":
+            if isinstance(xmpp, JsonRootTransport):
+                ok, resp = tde_readback(xmpp, "verify /etc/tdeenable after boot window")
+                if ok:
+                    info("TDE gate is open.")
+                    return
+            else:
+                reopen_xmpp_after_app_restart(
+                    xmpp,
+                    host,
+                    xmpp_port,
+                    "TDE marker write was accepted during the startup window, but this app instance still reports production mode",
+                )
+                ok, resp = tde_readback(xmpp, "verify /etc/tdeenable after app restart")
+                if ok:
+                    info("TDE gate opened after app-layer restart.")
+                    return
 
     if isinstance(xmpp, JsonRootTransport):
         if resp.code == "598":
@@ -1792,7 +2282,7 @@ def open_tde_gate(
         raise SystemExit(
             "TDE gate stayed closed after marker write attempts. "
             "That means the hub accepted harmony.log?put, but /etc/tdeenable was not visible to system.tdeEnable(). "
-            "Run this again after a cold power-cycle; if it repeats, capture the full output because the write primitive is landing somewhere else."
+            "Run this again; if it repeats, capture the full output because the write primitive is landing somewhere else."
             f"{detail}"
         )
     if resp.code != "200":
@@ -1811,11 +2301,12 @@ def upload_and_install(
     manifest: dict[str, Any],
     chunks: dict[str, str],
     sysinfo_payload: str,
+    usb_args: Any = None,
 ) -> tuple[str, list[str]]:
     package_abs = f"/pkg/{package_name}"
     stage_chunks_abs = stage_path + "/chunks"
 
-    open_tde_gate(xmpp, host, xmpp_port, hbus_port, domain, sysinfo_payload)
+    open_tde_gate(xmpp, host, xmpp_port, hbus_port, domain, sysinfo_payload, usb_args=usb_args)
     step("Selecting Installer Transport")
     info("POST/USB stay on the selected transport; the legacy XMPP path may use WebSocket writes.")
     hub_ids = [] if isinstance(xmpp, JsonRootTransport) else collect_hub_ids(host, hbus_port, xmpp, sysinfo_payload)
@@ -2115,28 +2606,32 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.transport == "xmpp" and not args.no_enable_xmpp:
         step("XMPP Availability")
-        info("If port 5222 is closed, the tool will try the Harmony app's automation-config toggle over 8088.")
-        if not enable_xmpp_with_websocket(
-            host,
-            args.hbus_port,
-            args.domain,
-            collect_xmpp_enable_hub_ids(
+        if is_port_open(host, args.xmpp_port):
+            print(f"xmpp_port_{args.xmpp_port}_open=true")
+        else:
+            info("If port 5222 is closed, the tool will try the Harmony app's automation-config toggle over 8088.")
+            if not enable_xmpp_with_websocket(
                 host,
                 args.hbus_port,
-                args.hub_id,
-                ignore_saved=args.ignore_saved_hub_id,
-                use_global_saved=args.use_global_saved_hub_id,
-            ),
-            args.xmpp_port,
-            args.xmpp_enable_wait,
-        ):
-            raise SystemExit(
-                "XMPP is not reachable and the 8088 enableXMPP preflight did not open it. "
-                "Try passing --hub-id <id>, or enable XMPP once in the Harmony app."
-            )
+                args.domain,
+                collect_xmpp_enable_hub_ids(
+                    host,
+                    args.hbus_port,
+                    args.hub_id,
+                    ignore_saved=args.ignore_saved_hub_id,
+                    use_global_saved=args.use_global_saved_hub_id,
+                ),
+                args.xmpp_port,
+                args.xmpp_enable_wait,
+            ):
+                raise SystemExit(
+                    "XMPP is not reachable and the 8088 enableXMPP preflight did not open it. "
+                    "Try passing --hub-id <id>, or enable XMPP once in the Harmony app."
+                )
 
     step("Connecting To Hub")
     info(f"Selected root API transport: {args.transport} (target {host}).")
+    usb_options: Any = None
     if args.transport == "post":
         transport = JsonRootTransport(HttpPostTransport(host, args.hbus_port))
     elif args.transport == "usb":
@@ -2145,8 +2640,32 @@ def main(argv: list[str] | None = None) -> None:
         transport = JsonRootTransport(usb.UsbHbusTransport(usb_options))
     else:
         transport = XmppTransport(host, args.xmpp_port)
-    with transport as xmpp:
-        sysinfo = xmpp.call("connect.sysinfo?get", "", 15)
+    try:
+        try:
+            xmpp = transport.__enter__()
+            sysinfo = xmpp.call("connect.sysinfo?get", "", 15)
+        except Exception as exc:  # noqa: BLE001
+            if not _is_connection_or_timeout_error(exc):
+                raise
+            # Only treat an initial timeout as a discovery wedge if a hub port
+            # was accepting or USB was enumerated (not a wrong IP / offline hub).
+            if args.transport != "usb" and not (
+                is_port_open(host, args.hbus_port, timeout=1.0) or is_port_open(host, args.xmpp_port, timeout=1.0)
+            ):
+                raise
+            print(f"Initial hub connection stopped answering: {exc}")
+            step("Restarting Hub To Catch Startup Window")
+            recover_from_wedged_boot(
+                transport,
+                host,
+                args.xmpp_port,
+                args.hbus_port,
+                args.domain,
+                "",
+                usb_args=usb_options,
+            )
+            xmpp = transport
+            sysinfo = xmpp.call("connect.sysinfo?get", "", 15)
         print_xmpp("connect.sysinfo?get", sysinfo)
         info("Hub responded; continuing with the installer.")
         hub_id, hub_id_candidates = upload_and_install(
@@ -2160,7 +2679,10 @@ def main(argv: list[str] | None = None) -> None:
             manifest,
             chunks,
             sysinfo.payload,
+            usb_args=usb_options,
         )
+    finally:
+        transport.__exit__(None, None, None)
 
     if hub_id:
         step("Hub ID Handoff")
