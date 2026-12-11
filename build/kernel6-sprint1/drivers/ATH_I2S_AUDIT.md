@@ -226,7 +226,7 @@ It is a regression guard on the register and state machine. It cannot show wheth
 stereo block delivers samples after a clock change; that needs §6.
 
 ```
-cc -Wall -Wextra -Werror -Wno-unused-parameter \
+cc -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare \
    -I build/kernel6-sprint1/tests/host-shim -I build/kernel6-sprint1/drivers \
    -o /tmp/harmony_i2s_state_test build/kernel6-sprint1/tests/harmony_i2s_state_test.c
 /tmp/harmony_i2s_state_test

@@ -2,9 +2,13 @@
 /*
  * Host test of the harmony_i2s register and state-machine transitions.
  *
- *   cc -Wall -Wextra -Werror -I build/kernel6-sprint1/tests/host-shim \
- *      -I build/kernel6-sprint1/drivers \
+ *   cc -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare \
+ *      -I build/kernel6-sprint1/tests/host-shim -I build/kernel6-sprint1/drivers \
  *      -o /tmp/harmony_i2s_state_test build/kernel6-sprint1/tests/harmony_i2s_state_test.c
+ *
+ * The two -Wno flags are host artefacts, not driver problems: the kernel builds this file
+ * with its own flags, where an unused callback parameter and `return done ? done : -EFAULT`
+ * (size_t vs long) are not diagnostics.
  *   /tmp/harmony_i2s_state_test
  *
  * The driver source itself is compiled in (this file includes it after the host model in

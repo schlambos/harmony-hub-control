@@ -33,8 +33,12 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef unsigned long dma_addr_t;
+/* glibc's <sys/types.h> (reached through <stdlib.h>) already declares loff_t and ssize_t;
+ * macOS declares neither. Use the system ones where they exist. */
+#if !defined(__linux__)
 typedef long long loff_t;
 typedef long ssize_t;
+#endif
 typedef unsigned int gfp_t;
 typedef int irqreturn_t;
 typedef unsigned long spinlock_t;
