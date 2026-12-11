@@ -8,10 +8,13 @@
 FROM debian:bookworm-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends qemu-user python3 curl \
+    && apt-get install -y --no-install-recommends qemu-user python3 curl openssl psmisc \
     && rm -rf /var/lib/apt/lists/*
 
 COPY build/codex_webui.mips build/codex_hbus.mips build/codex_hubd.mips build/plugin-service.mips /opt/hub/bin/
+COPY build/com.melodious.webos.mpk /opt/hub/plugins/com.melodious.webos.mpk
+COPY build/fake_webos_tv.py /opt/hub/fake_webos_tv.py
+COPY fixtures/ /opt/hub/fixtures/
 COPY engine-emu.py /opt/hub/engine-emu.py
 COPY stubs/ /opt/hub/stubs/
 COPY seed/resources/ /seed/resources/

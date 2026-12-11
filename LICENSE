@@ -73,7 +73,8 @@ These keep their own licences:
   as a separate program.
 - Material Icons, whose glyphs are embedded in the web app:
   Apache License 2.0, third_party/material-icons/LICENSE.
-- BearSSL 0.6, built into payload/bin/codex_androidtv and payload/bin/codex_webos: MIT License,
+- BearSSL 0.6, built into payload/bin/codex_androidtv and the webOS plugin package
+  payload/plugins/com.melodious.webos.mpk: MIT License,
   third_party/bearssl-0.6/LICENSE.
 - wolfSSL 5.9.4, built into the wpa_supplicant 2.11 of the experimental
   Linux 6.18 hub image (CONFIG_TLS=wolfssl): GNU General Public License

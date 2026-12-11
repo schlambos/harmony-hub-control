@@ -84,8 +84,12 @@ EOF
 chmod 0755 /bin/busybox
 install -m 0755 /opt/hub/stubs/codex_hal_ltcp /data/codex/bin/codex_hal_ltcp
 install -m 0755 /opt/hub/stubs/codex_hbus /data/codex/bin/codex_hbus
+# The test plugin-service (-DPLUGIN_TEST_NO_CHROOT, tools/plugins/build_test_service.sh) starts
+# its MIPS workers in the same root under this emulator: a container has no binfmt_misc entry.
 cat > /data/codex/bin/plugin-service <<'EOF'
 #!/bin/sh
+MELODIOUS_TEST_EXEC_WRAPPER=/usr/bin/qemu-mips
+export MELODIOUS_TEST_EXEC_WRAPPER
 exec qemu-mips /opt/hub/bin/plugin-service.mips "$@"
 EOF
 chmod 0755 /data/codex/bin/plugin-service

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Phase A protocol spike verification: C + BearSSL codex_webos against fake_webos_tv.py.
+"""Phase A protocol spike verification: the C + BearSSL webOS plugin worker against fake_webos_tv.py.
 
-Proves from hub-side C+BearSSL code over BOTH wss:// (TLS 1.2 self-signed) and
+Proves from the hub-side C+BearSSL worker (run through tools/webos/worker_hub.py, a stand-in for plugin-service) over BOTH wss:// (TLS 1.2 self-signed) and
 ws:// (including auto fallback when wss is unavailable):
   1. WebSocket handshake (HTTP 101 + Sec-WebSocket-Accept verification)
   2. register pairing DENY path (403 -> state=denied, no key stored)
@@ -11,10 +11,10 @@ ws:// (including auto fallback when wss is unavailable):
   6. getVolume + audio/volumeUp + audio/setMute
   7. listApps + com.webos.applicationManager/launch (Netflix)
   8. getPointerInputSocket handoff + pointer WebSocket button press (UP, ENTER, BACK)
-  9. Client-key is NEVER printed in daemon logs or returned in HTTP API responses.
+  9. Client-key is NEVER printed in worker logs or returned in API responses.
 
 Usage:
-    python3 tools/webos/webos_spike_test.py --codex-webos build/output/codex_webos-native
+    python3 tools/webos/webos_spike_test.py --webos-worker build/output/webos_worker-native
 """
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from worker_hub import WorkerHub  # noqa: E402
 
 
 def free_port() -> int:
@@ -81,17 +83,8 @@ class FakeRunner:
             self.proc.kill()
 
 
-def call(port: int, path: str, body: dict | None = None) -> dict:
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=data,
-        method="POST" if data is not None else "GET",
-        headers={"Content-Type": "application/json"} if data is not None else {},
-    )
-    with urllib.request.urlopen(req, timeout=5) as r:
-        assert r.status == 200, f"{path} returned HTTP {r.status}"
-        return json.loads(r.read().decode("utf-8"))
+def call(hub: WorkerHub, path: str, body: dict | None = None) -> dict:
+    return hub.call(path, body)
 
 
 def wait_pair(port: int, states: tuple[str, ...], timeout: float = 8.0) -> dict:
@@ -122,12 +115,11 @@ def wait_connected(port: int, tv_id: str, want_pointer: bool = True, timeout: fl
 
 def run_protocol_pass(binary: str, mode_label: str, enable_wss: bool, enable_ws: bool, expected_scheme: str) -> None:
     tmp = tempfile.mkdtemp(prefix=f"webos-spike-{mode_label}-")
-    state = os.path.join(tmp, "webos")
+    state = os.path.join(tmp, "vault")
     mode_file = os.path.join(tmp, "mode")
-    log_path = os.path.join(tmp, "codex-webos.log")
+    log_path = os.path.join(tmp, "webos-worker.log")
     ws_port = free_port()
     wss_port = free_port()
-    daemon_port = free_port()
 
     fake_args = [
         sys.executable,
@@ -145,22 +137,9 @@ def run_protocol_pass(binary: str, mode_label: str, enable_wss: bool, enable_ws:
         "0.05",
     ]
     fake = FakeRunner(fake_args)
-    daemon = subprocess.Popen(
-        [
-            binary,
-            "--dir",
-            state,
-            "--port",
-            str(daemon_port),
-            "--ws-port",
-            str(ws_port),
-            "--wss-port",
-            str(wss_port),
-            "--log",
-            log_path,
-            "-v",
-        ]
-    )
+    hub = WorkerHub(binary, state, log_path, ws_port=ws_port, wss_port=wss_port)
+    hub.start()
+    daemon_port = hub
     try:
         fake.wait_for("listening", scheme=expected_scheme)
         time.sleep(0.15)
@@ -186,7 +165,7 @@ def run_protocol_pass(binary: str, mode_label: str, enable_wss: bool, enable_ws:
         # Read the stored client-key from tvs.tsv solely to verify it NEVER leaks anywhere.
         tsv_path = os.path.join(state, "tvs.tsv")
         st_mode = os.stat(tsv_path).st_mode & 0o777
-        assert st_mode == 0o600, f"tvs.tsv mode must be 0600, got {oct(st_mode)}"
+        assert st_mode == 0o600, f"the vault record must be 0600, got {oct(st_mode)}"
         with open(tsv_path, "r", encoding="utf-8") as f:
             stored_key = f.readline().strip().split("\t")[5]
         assert len(stored_key) >= 16, "expected stored client-key in tvs.tsv"
@@ -228,28 +207,24 @@ def run_protocol_pass(binary: str, mode_label: str, enable_wss: bool, enable_ws:
         assert stored_key not in api_dump, "SECURITY FAILURE: client-key leaked in HTTP API response"
         with open(log_path, "r", encoding="utf-8") as f:
             log_text = f.read()
-        assert stored_key not in log_text, "SECURITY FAILURE: client-key leaked in daemon log"
+        assert stored_key not in log_text, "SECURITY FAILURE: client-key leaked in worker log"
 
         print(f"PASS [{mode_label}] scheme={expected_scheme}: handshake, deny, accept, reconnect, input, volume, app, pointer, key-masking")
     finally:
-        daemon.terminate()
-        try:
-            daemon.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            daemon.kill()
+        hub.stop(graceful=False)
         fake.stop()
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--codex-webos", required=True)
+    ap.add_argument("--webos-worker", required=True)
     args = ap.parse_args()
 
     # Pass 1: wss:// (TLS 1.2 self-signed via BearSSL) preferred when both are up
-    run_protocol_pass(args.codex_webos, "wss-primary", enable_wss=True, enable_ws=True, expected_scheme="wss")
+    run_protocol_pass(args.webos_worker, "wss-primary", enable_wss=True, enable_ws=True, expected_scheme="wss")
     # Pass 2: auto fallback to ws:// when wss:// port is closed (older webOS TVs)
-    run_protocol_pass(args.codex_webos, "ws-fallback", enable_wss=False, enable_ws=True, expected_scheme="ws")
+    run_protocol_pass(args.webos_worker, "ws-fallback", enable_wss=False, enable_ws=True, expected_scheme="ws")
     return 0
 
 

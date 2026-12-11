@@ -98,7 +98,7 @@ minor changes are additive and optional; incompatible changes use a new major.
 
 | Method | Contract |
 | --- | --- |
-| `health` | Empty parameters; success is `{"ready":true}`. Report worker readiness independently of device reachability. |
+| `health` | Empty parameters; success is `{"ready":true}`. Report worker readiness independently of device reachability. The hub asks once and waits a second before asking again, and an install-time probe allows little more than that, so a worker that still has startup work to finish should hold its first reply for a short time (a few hundred milliseconds) rather than answer `ready:false`. |
 | `stop` | Stop accepting work, reply and exit. The hub reaps the worker and enforces a deadline. |
 | `discover.start/status/cancel` | An explicit bounded session returning typed candidates with opaque candidate IDs. Support manual setup where the type allows it. |
 | `pair.start/status/submit/cancel` | Start with type and candidate or manual settings; later calls carry `sessionId`. `submit` provides responses to a prompt. Next steps: `waiting_for_tv`, `enter_code`, `confirm_on_device`, `success` and `error`. Success stages settings/credentials for publication by the hub. |
@@ -205,7 +205,11 @@ engine's `{"device","command"}` record itself — HTTP 200 with
 `{"ok":true}` — then hands the work to the worker, so `ipmanager` never stalls
 while a worker restarts, rolls back or is quarantined. The listener follows
 the registry: it appears when the plugin is installed and disappears when it
-is removed, and the legacy daemon must not be running at the same time.
+is removed, and the legacy daemon must not be running at the same time. The
+service only binds the port when nothing else holds it, retrying every half
+second, so a legacy daemon that is still running keeps serving until it exits
+or is retired, and a daemon started later cannot bind: at no moment do two
+processes answer. Nothing in this framework starts the legacy daemon again.
 
 Installing one of those plugins also migrates its old store in place. The hub
 copies `/data/codex/webos/tvs.tsv` and the Android TV files
@@ -216,6 +220,48 @@ failed probe or a refused install removes the staged copies and leaves the
 legacy store exactly as it was; once committed, the legacy files are never
 read again. Existing device IDs, ownership tags, input maps, activity
 references and button overrides are untouched, so nobody re-pairs a TV.
+
+### Bundled first-party plugins
+
+`com.melodious.webos` (and, later, `com.melodious.androidtv`) ship inside a
+release and replace a legacy daemon. The installers and the app's hub update
+install them, with these rules.
+
+- **Delivery.** The package is never kept on flash. The installer or the update
+  sends it to the hub's RAM staging folder and runs
+  `/data/codex/bundled_plugins.sh ensure <dir>`, which calls
+  `plugin-service --ensure FILE`. A small stamp file
+  (`/data/codex/plugins/bundled/<id>.stamp`, the package's MD5) is what an update
+  compares: only when it differs are the packages sent and `ensure` run, so a
+  plugin the owner removed stays removed.
+- **`--ensure FILE`** installs a package only when the hub does not already run
+  exactly those bytes (or a newer version); it writes nothing when there is nothing
+  to do and prints `{"ok":true,"changed":false}`. Otherwise it is `--install`: stage
+  a copy of the old store in the vault, probe the new worker, publish, commit the
+  migration marker.
+- **The old daemon is touched last.** `bundled_plugins.sh retire` stops its service
+  loop and itself, and deletes its files, only after the update has otherwise
+  succeeded (after the restart and the health check, or just before the reboot).
+  A refused `ensure`, or any later failure, rolls the whole update back with the
+  daemon and its store exactly as they were. `bundled_plugins.sh undo` removes a
+  plugin the update installed fresh, or steps an upgraded one back one generation,
+  before the files are restored.
+- **Flash.** Installing replaces a daemon, so it is a swap, not growth. A bundled
+  replacement installed through `--ensure` needs `package size + 128 KiB` free
+  while both exist (`PLUGIN_SWAP_MARGIN`), and each vault write it makes needs
+  32 KiB beyond the record (`PLUGIN_VAULT_SWAP_MARGIN`), instead of the 1,536 KiB
+  floor. Third-party plugins, and `--install` of anything, keep the floor. A
+  refusal reports `{"error":"low_flash","required":N,"available":M}`. Measured for
+  the webOS swap (`tools/plugins/measure_swap.py`): removed `codex_webos` 218,600
+  bytes and `webos_service.sh` 947; added the installed worker 197,240, its
+  manifest 3,788, the vault record about 150, the stamp 33 and
+  `bundled_plugins.sh` 4,144: **net -14,192 bytes raw, about -10,024 bytes in the
+  JFFS2 model**. `plugin-service` itself (150,088 bytes) is the framework, not the swap.
+- **Removing a plugin** stops its worker first (the supervisor is told before the
+  state is deleted), then deletes its slots and its state tree: the vault, the
+  migration marker and every credential saved through it. Reinstalling a plugin
+  that replaced a legacy daemon migrates the legacy store again, as it was when the
+  daemon was retired.
 
 ### Management routes
 
@@ -232,7 +278,7 @@ credentials if configured.
 | `GET /devices?pluginId=example.dimmer` | Registered devices, current settings revisions and redacted values. |
 | `POST /devices` | `pluginId`, `deviceId`, `typeId`, `name`, `values` and, when editing, the current `revision`. Retry a create with the same opaque device ID; never generate one per attempt. |
 
-From SSH, `plugin-service --inspect FILE`, `--install FILE`, `--list`,
+From SSH, `plugin-service --inspect FILE`, `--install FILE`, `--ensure FILE`, `--list`,
 `--rollback ID` and `--remove ID` use the same package store. The app's initial
 control path supports manual device setup and engine `fire`. Discovery,
 pairing, live schema actions and app gesture leases in the contract are

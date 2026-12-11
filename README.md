@@ -181,7 +181,7 @@ backups.
   - wolfSSL 5.9.4 (GPL-3.0), built into the `wpa_supplicant` of the experimental Linux 6.18 hub
     image (WPA3/SAE), with its pinned source and how to rebuild it:
     [`third_party/wolfssl-5.9.4/`](third_party/wolfssl-5.9.4/README.md);
-  - BearSSL 0.6 (MIT), built into `codex_androidtv` and `codex_webos`: [`third_party/bearssl-0.6/`](third_party/bearssl-0.6/);
+  - BearSSL 0.6 (MIT), built into `codex_androidtv` and the webOS plugin (`payload/plugins/com.melodious.webos.mpk`): [`third_party/bearssl-0.6/`](third_party/bearssl-0.6/);
   - the Linux kernel 2.6.31 (GPL-2.0), from Logitech's published hub kernel archive, built into
     `asix.ko` with two upstream Linux 3.1 patches by Marek Vasut; config, patches and how to rebuild:
     [`third_party/linux-2.6.31-harmony/`](third_party/linux-2.6.31-harmony/README.md).

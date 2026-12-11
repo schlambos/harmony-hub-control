@@ -43,7 +43,6 @@ HUB_FILES = {
     "payload/bin/codex_bthid_keyboard": ("/data/codex/bin/codex_bthid_keyboard", "755", 1),
     "payload/bin/codex_bt_pair_agent": ("/data/codex/bin/codex_bt_pair_agent", "755", 1),
     "payload/bin/codex_androidtv": ("/data/codex/bin/codex_androidtv", "755", 1),
-    "payload/bin/codex_webos": ("/data/codex/bin/codex_webos", "755", 1),
     "payload/bin/codex_usbeth": ("/data/codex/bin/codex_usbeth", "755", 1),
     "payload/bin/plugin-service": ("/data/codex/bin/plugin-service", "755", 3),
     "payload/activity/codexactivity.lua": ("/pkg/codexactivity/codexactivity.lua", "644", 2),
@@ -58,7 +57,11 @@ HUB_FILES = {
     "payload/scripts/offline_egress_guard.sh": ("/data/codex/offline_egress_guard.sh", "755", 3),
     "payload/scripts/recovery_ap.sh": ("/data/codex/recovery_ap.sh", "755", 3),
     "payload/scripts/androidtv_service.sh": ("/data/codex/androidtv_service.sh", "755", 3),
-    "payload/scripts/webos_service.sh": ("/data/codex/webos_service.sh", "755", 3),
+    "payload/scripts/bundled_plugins.sh": ("/data/codex/bundled_plugins.sh", "755", 3),
+    # The stamp says which first-party plugin package this hub has installed. When it
+    # differs, the update also sends the package(s) in HUB_PLUGIN_PACKAGES to the hub's
+    # RAM staging folder and runs bundled_plugins.sh; nothing keeps a copy on flash.
+    "payload/plugins/com.melodious.webos.stamp": ("/data/codex/plugins/bundled/com.melodious.webos.stamp", "644", 3),
     "payload/androidtv/input-presets.json": ("/data/codex/androidtv-input-presets.json", "644", 3),
     "payload/scripts/usb_eth_service.sh": ("/data/codex/usb_eth_service.sh", "755", 3),
     "payload/modules/usb-net/r8152.ko": ("/data/codex/modules/usb-net/r8152.ko", "644", 3),
@@ -75,6 +78,9 @@ HUB_INVENTORY_FILES = {"payload/bin/MANIFEST.txt", "payload/bin/FILES"}
 # Run by the installers from the hub's RAM staging folder; never installed,
 # so no app update ships them.
 HUB_INSTALLER_HELPERS = {"payload/helpers/codex_flash_free"}
+# First-party device plugins (MPK1). Staged in the hub's RAM, installed by
+# plugin-service --ensure through bundled_plugins.sh, never installed as files.
+HUB_PLUGIN_PACKAGES = {"payload/plugins/com.melodious.webos.mpk"}
 # Read by install_webui.py when it starts (the hal edits for --multi-remote
 # and --two-screen); never installed. Hub zips carry them from 2.5.0.
 HUB_PATCH_INPUTS = {"payload/helpers/hal_multiremote_patch.json", "payload/helpers/hal_remotes_patch.json"}
@@ -200,7 +206,7 @@ def hub_zip_files(zip_path: Path, version: str) -> tuple[list[dict], str]:
                 continue
             data = z.read(info)
             contents[rel] = data
-            if rel in HUB_INVENTORY_FILES or rel in HUB_INSTALLER_HELPERS or rel in HUB_PATCH_INPUTS:
+            if rel in HUB_INVENTORY_FILES or rel in HUB_INSTALLER_HELPERS or rel in HUB_PATCH_INPUTS or rel in HUB_PLUGIN_PACKAGES:
                 continue
             if rel not in HUB_FILES:
                 raise ReleaseError(
@@ -212,7 +218,8 @@ def hub_zip_files(zip_path: Path, version: str) -> tuple[list[dict], str]:
                 "path": rel, "dest": dest, "mode": mode, "tier": tier,
                 "size": len(data), "sha256": sha256_bytes(data),
             })
-    missing = sorted(set(HUB_FILES) - seen) + sorted(HUB_INSTALLER_HELPERS - set(contents))
+    missing = (sorted(set(HUB_FILES) - seen) + sorted(HUB_INSTALLER_HELPERS - set(contents)) +
+               sorted(HUB_PLUGIN_PACKAGES - set(contents)))
     if tuple(map(int, version.partition("-")[0].split("."))) >= (2, 5, 0):
         missing.extend(sorted(HUB_PATCH_INPUTS - contents.keys()))
     if missing:

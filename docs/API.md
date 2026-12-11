@@ -620,16 +620,18 @@ and the `{d}` token of their TV id. When one runs, the engine posts
 
 ### LG webOS TVs (native)
 
-Native LG webOS TVs follow the same pattern via `codex_webos` (`127.0.0.1:8096`).
+Native LG webOS TVs follow the same pattern via the webOS device plugin: the engine posts to
+`127.0.0.1:8096/cmd`, which `plugin-service` answers. The `/api/webos/*` routes below are RPCs to the
+plugin's worker over a root-only control socket, with the same shapes the old `codex_webos` daemon had.
 See [WEBOS_TV.md](WEBOS_TV.md). Non-loopback mutating routes require Web UI auth
 and same-origin JSON (`Origin`/`Host` + `application/json`). Pairing
-`client-key`s stay in `/data/codex/webos/tvs.tsv` (`0600`) and are masked as
+`client-key`s stay in the plugin's vault (`0600`) and are masked as
 `paired: true|false` in all replies.
 
 | Method | Path | Body | Answer |
 | --- | --- | --- | --- |
 | GET | `/api/webos/status` | | `tvs`: each `id`, `name`, `host`, `mac`, `proto`, `paired`, `connected`, `pointerReady`, `volume`, `muted`, `activeInput`, `inputs`, `apps`, `error` |
-| POST | `/api/webos/save` | `{"id":"webos1a2b3c4d","name":"Living Room LG","host":"192.168.1.40","mac":"AA:BB:CC:11:22:33"}` | Creates/updates TV config in `codex_webos` without wiping its pairing key |
+| POST | `/api/webos/save` | `{"id":"webos1a2b3c4d","name":"Living Room LG","host":"192.168.1.40","mac":"AA:BB:CC:11:22:33"}` | Creates/updates TV config in the webOS plugin without wiping its pairing key |
 | POST | `/api/webos/pair-start` | `{"id":"webos1a2b3c4d","host":"192.168.1.40","name":"Living Room LG","mac":"..."}` | Starts SSAP `register` pairing (`wss:3001`, fallback `ws:3000`); TV shows Accept/Deny prompt |
 | GET | `/api/webos/pair-status` | | `state`: `idle`, `connecting`, `prompt`, `paired`, `denied`, `failed` (+ `tvId`, `paired`, `error`) |
 | POST | `/api/webos/pair-cancel` | `{}` | Cancels an in-flight pairing |

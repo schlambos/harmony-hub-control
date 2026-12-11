@@ -153,7 +153,7 @@ apply() {
   # The staged files and rollback copies sit in RAM. Drop them once a result
   # is final and nothing needs them, so a refused update doesn't leave them
   # behind (plan and log stay for the app). rollback-failed keeps them.
-  release_staging() { rm -rf "$S/files" "$S/rb"; }
+  release_staging() { rm -rf "$S/files" "$S/rb" "$S/plugins"; }
 
   rollback() {
     local ok dest name
@@ -194,9 +194,6 @@ apply() {
     # codex_androidtv's service loop restarts it with the new binary.
     killall codex_androidtv 2>/dev/null
     if [ -x /data/codex/androidtv_service.sh ]; then /data/codex/androidtv_service.sh >/dev/null 2>&1 & fi
-    # codex_webos's service loop restarts it with the new binary.
-    killall codex_webos 2>/dev/null
-    if [ -x /data/codex/webos_service.sh ]; then /data/codex/webos_service.sh >/dev/null 2>&1 & fi
     sleep 1
     if [ -n "$HUB_ID" ]; then
       /data/codex/bin/codex_hbus "$HUB_ID" "harmony.automation?discover" '{"gatewayType":"codexactivity"}' >> /var/volatile/codex-init.log 2>&1
@@ -330,7 +327,29 @@ apply() {
   : > /data/codex/repair_remote_maps
   /bin/busybox sync 2>/dev/null
 
+  # First-party device plugins ride in the staging folder (RAM). They are
+  # installed now, with the new plugin-service, while the old daemon they replace
+  # still serves; it is retired only once nothing else can fail. A refusal puts
+  # the previous software back with the old daemon untouched.
+  plugins_installed=""
+  if [ -d "$S/plugins" ]; then
+    say "STEP plugins"
+    if sh /data/codex/bundled_plugins.sh ensure "$S/plugins" >> "$LOG" 2>&1; then
+      plugins_installed=1
+    else
+      sh /data/codex/bundled_plugins.sh undo "$S/plugins" >> "$LOG" 2>&1
+      if rollback; then
+        release_staging
+        result rolled-back "The hub's LG webOS TV plugin couldn't be installed, so the hub went back to its previous software and kept controlling the TV the way it did."
+      else
+        result rollback-failed "The hub's LG webOS TV plugin couldn't be installed and the old software couldn't be restored. Staging kept at $S for the installer."
+      fi
+      return 1
+    fi
+  fi
+
   if [ -n "$(awk '$3 == 1' "$PLAN")" ]; then
+    [ -n "$plugins_installed" ] && sh /data/codex/bundled_plugins.sh retire >> "$LOG" 2>&1
     result ok reboot
     (sleep 3; /sbin/reboot || reboot) >/dev/null 2>&1 &
     return 0
@@ -339,10 +358,12 @@ apply() {
   say "STEP restarting"
   start_services
   if healthy; then
+    [ -n "$plugins_installed" ] && sh /data/codex/bundled_plugins.sh retire >> "$LOG" 2>&1
     release_staging
     result ok restarted
     return 0
   fi
+  [ -n "$plugins_installed" ] && sh /data/codex/bundled_plugins.sh undo "$S/plugins" >> "$LOG" 2>&1
   if rollback; then
     start_services
     release_staging

@@ -160,22 +160,24 @@ The output doesn't depend on where the tree or BearSSL is unpacked. For the
 fake-TV smoke test, build the same way with `-target x86_64-linux-musl` (or
 your host) into `build/output/codex_androidtv-native`.
 
-### codex_webos (Official Zig, BearSSL 0.6)
+### LG webOS TV plugin (Official Zig, BearSSL 0.6)
 
-Hub-native LAN control for LG webOS TVs ([WEBOS_TV.md](WEBOS_TV.md)). Uses the
-same BearSSL 0.6 tarball and Official Zig 0.16.0 invocation as `codex_androidtv`:
+Hub-native LAN control for LG webOS TVs ([WEBOS_TV.md](WEBOS_TV.md)), shipped as a
+device plugin ([PLUGINS.md](PLUGINS.md)): `payload/source/webos_worker.c` linked
+with the same BearSSL 0.6 tarball and Official Zig 0.16.0 invocation as
+`codex_androidtv`, then packed with `payload/plugins/com.melodious.webos/manifest.json`
+into an `MPK1`. One script holds the recipe, and `tools/repin.sh webos-worker` and
+`build/build_harmony_tools_kali.sh` both run it:
 
 ```sh
-cd build/tmp
-"$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -Wl,-T,../discard-mips-pdr.ld \
-  -ffunction-sections -fdata-sections -Wl,--gc-sections \
-  -Ibearssl-0.6/inc -Ibearssl-0.6/src \
-  -o ../../payload/bin/codex_webos ../../payload/source/codex_webos.c \
-  $(find bearssl-0.6/src -name '*.c' | LC_ALL=C sort)
+OFFICIAL_ZIG=/path/to/zig sh tools/plugins/build_webos_plugin.sh \
+  build/tmp/bearssl-0.6 payload/plugins/com.melodious.webos.mpk
 ```
 
-Result must be `ELF 32-bit MSB executable, MIPS, MIPS32 rel2`, statically
-linked, stripped, matching `build/pins/codex_webos`.
+The package must match `build/pins/webos-worker`, and
+`payload/plugins/com.melodious.webos.stamp` (its MD5) is what an update compares.
+The package is never installed as a file: the installers and the app update send it
+to the hub's RAM and `plugin-service --ensure` installs it.
 
 ### codex_ble (Official Zig, Apache Mynewt NimBLE 1.8.0 + TinyCrypt)
 
