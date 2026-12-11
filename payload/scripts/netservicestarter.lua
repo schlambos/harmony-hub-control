@@ -2191,6 +2191,28 @@ local function guardedStartActivity(cmd, verb, params)
   return native.processStartActivity(cmd, verb, params)
 end
 
+-- The stock Bluetooth command path suppresses reports during a dummy
+-- activity, but Device:sendKbdHidReport bypasses that guard.
+local function installDummyBluetoothGuard()
+  local device = require("tasks.harmonyengine.model.device")
+  if device.__codexDummyBluetoothGuard or type(device.sendKbdHidReport) ~= "function" then
+    return
+  end
+  local digest = require("tasks.harmonywebservices.core.statedigest"):instance()
+  if type(digest.isDummyActivitySet) ~= "function" then
+    return
+  end
+  local send = device.sendKbdHidReport
+  device.sendKbdHidReport = function(self, command, ...)
+    if type(command) == "table" and command.transport == 32 and digest.isDummyActivitySet() then
+      log.notice("Dummy activity: skipping Bluetooth HID report")
+      return true, 200, "OK", self.id
+    end
+    return send(self, command, ...)
+  end
+  device.__codexDummyBluetoothGuard = true
+end
+
 local function installActivityRestrictions()
   if activityRestrictionTask and system.taskStatus(activityRestrictionTask) ~= "dead" then
     return
@@ -2200,6 +2222,10 @@ local function installActivityRestrictions()
     -- the activity engine loads the module before it registers this
     while not system.isMessageRegistered("process_activity") do
       system.sleep(1000)
+    end
+    local guardOk, guardErr = pcall(installDummyBluetoothGuard)
+    if not guardOk then
+      log.notice("codex dummy Bluetooth guard failed:", tostring(guardErr))
     end
     local heactivity = require("tasks.harmonyengine.apihandler.activity")
     if heactivity.__codexTimeRestrictions then
