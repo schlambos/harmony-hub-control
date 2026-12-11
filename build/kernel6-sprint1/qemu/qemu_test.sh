@@ -811,13 +811,28 @@ test_wifi5g() {  # Two-radio proof for the 5 GHz USB Wi-Fi userspace
     # dongle). No kernel change: radios=3 is a module parameter of the
     # mac80211_hwsim module already in the rescue set.
     local fixture="$T/wifi5g-fixture" initrd="$T/wifi5g.cpio"
-    [ -x "$OUT_DIR/qemu-wpa-ap" ] && [ -x "$OUT_DIR/qemu-wpa-cli" ] || { echo "Run build.sh qemu-ap first (needs $OUT_DIR/qemu-wpa-ap and qemu-wpa-cli)" >&2; return 1; }
+    local repo_root usb_src rec_src
+    repo_root="$(cd "$HERE/../../.." && pwd)"
+    [ -s "$KERNEL" ] || { echo "wifi5g: $KERNEL missing (run build.sh malta first)" >&2; return 1; }
+    [ -s "$BUSYBOX" ] || { echo "wifi5g: $BUSYBOX missing (run build.sh busybox first)" >&2; return 1; }
+    [ -x "$OUT_DIR/qemu-wpa-ap" ] && [ -x "$OUT_DIR/qemu-wpa-cli" ] || { echo "wifi5g: run build.sh qemu-ap first (needs $OUT_DIR/qemu-wpa-ap and qemu-wpa-cli)" >&2; return 1; }
+    # Product scripts staged into $OUT_DIR on the host by docker.sh (the ble
+    # gate's codex_ble pattern): only this tree is mounted in the container,
+    # so $repo_root/payload does not exist there. The repo copy is the
+    # fallback for a host run; neither present is a loud failure, never a
+    # skip dressed as success.
+    usb_src="$OUT_DIR/usb_port_service.sh"
+    [ -f "$usb_src" ] || usb_src="$repo_root/payload/scripts/usb_port_service.sh"
+    [ -f "$usb_src" ] || { echo "wifi5g: usb_port_service.sh missing (staged $OUT_DIR/usb_port_service.sh and repo $repo_root/payload/scripts/usb_port_service.sh both absent; run via docker.sh, which stages it into out/ on the host)" >&2; return 1; }
+    rec_src="$OUT_DIR/recovery_ap.sh"
+    [ -f "$rec_src" ] || rec_src="$repo_root/payload/scripts/recovery_ap.sh"
+    [ -f "$rec_src" ] || { echo "wifi5g: recovery_ap.sh missing (staged $OUT_DIR/recovery_ap.sh and repo $repo_root/payload/scripts/recovery_ap.sh both absent; run via docker.sh, which stages it into out/ on the host)" >&2; return 1; }
     initramfs "$fixture" "$HERE/wifi5g_check.sh" "$initrd" \
         sh mount mkdir cat chmod sleep insmod ifconfig grep killall udhcpc udhcpd rm seq poweroff ip pidof date wc tr cut awk sed brctl iwconfig cp mv ln sync true dirname basename readlink expr
     mkdir -p "$fixture/fixture"
     cp "$OUT_DIR/qemu-wpa-ap" "$fixture/fixture/wpa_supplicant"
     cp "$OUT_DIR/qemu-wpa-cli" "$fixture/fixture/wpa_cli"
-    cp "$HERE/../../../payload/scripts/usb_port_service.sh" "$HERE/../../../payload/scripts/recovery_ap.sh" "$fixture/fixture/"
+    cp "$usb_src" "$rec_src" "$fixture/fixture/"
     chmod 755 "$fixture/fixture/wpa_supplicant" "$fixture/fixture/wpa_cli" \
         "$fixture/fixture/usb_port_service.sh" "$fixture/fixture/recovery_ap.sh"
     # Optional recovery-hotspot binaries (the recovery case checks the AP
@@ -1103,13 +1118,19 @@ test_ble() {
     # MIPS test binaries: prebuilt on the host (zig) into $OUT_DIR, because
     # the docker image has no zig and the hub repo is not mounted there.
     # Host side: zig cc -target mips-linux-musleabi -o out/vhci_peer
-    #   tools/codex-ble-test/vhci_peer.c ; cp payload/bin/codex_ble out/
+    #   tools/codex-ble-test/vhci_peer.c
+    # codex_ble is staged into $OUT_DIR on the host by docker.sh (the same
+    # pattern as wifi5g's product scripts); the repo copy is the fallback
+    # for a host run. Neither present is a loud failure, never a skip.
     local repo_root
     repo_root="$(cd "$HERE/../../.." && pwd)"
+    [ -s "$KERNEL" ] || { echo "ble: $KERNEL missing (run build.sh malta first)" >&2; return 1; }
+    [ -s "$BUSYBOX" ] || { echo "ble: $BUSYBOX missing (run build.sh busybox first)" >&2; return 1; }
     [ -f "$OUT_DIR/vhci_peer" ] || { echo "ble: $OUT_DIR/vhci_peer missing (cross-build tools/codex-ble-test/vhci_peer.c first)" >&2; return 1; }
+    [ -f "$OUT_DIR/qemu-ble-modules.tar" ] || { echo "ble: $OUT_DIR/qemu-ble-modules.tar missing (run build.sh malta first)" >&2; return 1; }
     local ble_bin="$OUT_DIR/codex_ble"
     [ -f "$ble_bin" ] || ble_bin="$repo_root/payload/bin/codex_ble"
-    [ -f "$ble_bin" ] || { echo "ble: codex_ble missing (run tools/repin.sh codex_ble)" >&2; return 1; }
+    [ -f "$ble_bin" ] || { echo "ble: codex_ble missing (staged $OUT_DIR/codex_ble and repo $repo_root/payload/bin/codex_ble both absent; run via docker.sh, which stages it into out/ on the host, or run tools/repin.sh codex_ble)" >&2; return 1; }
     local stage="$T/ble-stage" moddir
     moddir="$T/ble-modules"
     rm -rf "$stage" "$moddir" && mkdir -p "$moddir"

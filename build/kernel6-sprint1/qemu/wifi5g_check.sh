@@ -160,10 +160,19 @@ if [ -e /sys/class/net/ath9 ]; then
     RECOVERY_WPA_SUPPLICANT=/fixture/wpa_supplicant RECOVERY_SYS_NET=/sys/class/net \
     RECOVERY_BUILTIN_MAC_FILE=/tmp/builtin_wifi_mac \
         sh /fixture/recovery_ap.sh start
-    sleep 6
     suffix=$(echo "$BUILTIN_MAC" | tr -d ':' | cut -c7-12)
-    if /fixture/wpa_cli -p /var/run/codex_wpa_ap -iath9 status 2>/dev/null | grep -q '^mode=AP' \
-       && grep -q "ssid=\"Harmony-Recovery-$suffix\"" /var/run/codex-recovery-ap.conf; then
+    # Poll for AP mode (bounded, like start_ap above): under emulation the
+    # AP supplicant can take longer than a fixed sleep to come up, and a
+    # single early check reports a spurious NO.
+    n=0; ap_ok=0
+    while [ "$n" -lt 20 ]; do
+        if /fixture/wpa_cli -p /var/run/codex_wpa_ap -iath9 status 2>/dev/null | grep -q '^mode=AP' \
+           && grep -q "ssid=\"Harmony-Recovery-$suffix\"" /var/run/codex-recovery-ap.conf; then
+            ap_ok=1; break
+        fi
+        n=$((n + 1)); sleep 1
+    done
+    if [ "$ap_ok" = 1 ]; then
         echo "RESULT wifi5g_recovery=OK"
     else
         echo "RESULT wifi5g_recovery=NO"
