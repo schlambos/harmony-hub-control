@@ -145,6 +145,8 @@ local function newHarness()
   local configNewOk = true
   local workerCo = nil
   local pluginObj = nil
+  local hueListener, hueInitialized, hueBroadcastOk = false, false, true
+  local hueRequests = {}
 
   local function recordLog(level, ...)
     local parts = {}
@@ -210,6 +212,7 @@ local function newHarness()
     "tasks.harmonywebservices.core.resourcemanager",
     "tasks.harmonywebservices.core.statedigest",
     "tasks.connectserver.core.utils",
+    "tasks.automation.apihandler.automation",
   }) do
     package.loaded[name] = nil
     package.preload[name] = nil
@@ -220,7 +223,8 @@ local function newHarness()
     return {
       uuid = function() return "uuid-1" end,
       isMessageRegistered = function(msg)
-        return msg == "config_new" or msg == "process_activity" or msg == "hal_transaction"
+        return msg == "config_new" or msg == "process_activity" or msg == "hal_transaction" or
+          (msg == "init_plugin" and hueListener)
       end,
       sendMessage = function(msg)
         if msg == "config_new" then return configNewOk end
@@ -249,7 +253,11 @@ local function newHarness()
         clockMs = clockMs + (tonumber(ms) or 0)
       end,
       tiggleWatchDog = noop,
-      broadcastMessage = noop,
+      broadcastMessage = function(msg, gatewayType)
+        if msg ~= "init_plugin" then return end
+        if not hueBroadcastOk then return false end
+        hueRequests[#hueRequests + 1] = gatewayType
+      end,
     }
   end
 
@@ -288,6 +296,10 @@ local function newHarness()
   package.preload["tasks.harmonywebservices.core.statedigest"] = function()
     local d = { configVersion = 1, stateVersion = 1, saveStateDigest = noop }
     return { instance = function() return d end }
+  end
+
+  package.preload["tasks.automation.apihandler.automation"] = function()
+    return { isPluginInitialized = function(name) return name == "hue" and hueInitialized end }
   end
 
   package.preload["tasks.connectserver.core.utils"] = function()
@@ -340,6 +352,10 @@ local function newHarness()
     nowMs = function() return clockMs end,
     setThrowInSyncCheck = function(msg) throwInSyncCheck = msg end,
     setConfigNewOk = function(v) configNewOk = v end,
+    setHueListener = function(v) hueListener = v end,
+    setHueInitialized = function(v) hueInitialized = v end,
+    setHueBroadcastOk = function(v) hueBroadcastOk = v end,
+    hueRequests = hueRequests,
     countCrashLogs = countCrashLogs,
     clearLogs = clearLogs,
   }
@@ -504,6 +520,56 @@ end
 check("A5 reloadRequestedResources recovery: logged notice with suppressed count 2",
   reloadRecovered and h.countCrashLogs() == 0,
   table.concat(reloadLogs, " | "))
+
+-- Retained native Hue devices must initialize after the stock listener is ready.
+local HUE_CONFIG = '{"gateways":{"bridge":{"type":"hue","status":"ok"}}}'
+local function hueHarness(config)
+  local hub = newHarness()
+  hub.fs["/data/resources/AutomationConfig.json"] = config
+  return hub
+end
+
+local hue = hueHarness(HUE_CONFIG)
+hue.step()
+check("Hue waits for the native init_plugin listener", #hue.hueRequests == 0)
+hue.setHueListener(true)
+hue.step()
+check("retained Hue initializes with the scalar native gateway type",
+  #hue.hueRequests == 1 and hue.hueRequests[1] == "hue")
+hue.step(5)
+check("Hue initialization is requested only once", #hue.hueRequests == 1)
+
+hue = hueHarness(HUE_CONFIG)
+hue.setHueListener(true)
+hue.setHueInitialized(true)
+hue.step()
+check("already initialized Hue is left alone", #hue.hueRequests == 0)
+
+hue = hueHarness(HUE_CONFIG)
+hue.setHueListener(true)
+hue.fs["/data/codex/cloud_blocker.conf"] = "0\n"
+hue.step()
+check("cloud mode does not request Hue initialization", #hue.hueRequests == 0)
+
+for _, config in ipairs({
+  '{"gateways":{}}',
+  '{"gateways":{"other":{"type":"sonos","status":"ok"}}}',
+  '{"gateways":{"bridge":{"type":"hue","status":"noauth"}}}',
+}) do
+  hue = hueHarness(config)
+  hue.setHueListener(true)
+  hue.step()
+  check("no initialization for an ineligible gateway: " .. config, #hue.hueRequests == 0)
+end
+
+hue = hueHarness(HUE_CONFIG)
+hue.setHueListener(true)
+hue.setHueBroadcastOk(false)
+hue.step()
+check("a rejected Hue initialization request is not accepted", #hue.hueRequests == 0)
+hue.setHueBroadcastOk(true)
+hue.step()
+check("a rejected Hue initialization request is retried", #hue.hueRequests == 1)
 
 io.open = realOpen
 os.remove = realRemove
