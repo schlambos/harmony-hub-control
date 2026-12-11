@@ -6387,6 +6387,9 @@ local function processRequest(raw)
     response = remoteMapRepair.automationDevices.remove(request)
   elseif request.op == "SetTrackedState" then
     response = remoteMapRepair.trackedState.set(request)
+  elseif request.op == "TrackedState" then
+    response = {ok = true, localOnly = true,
+      trackedInputs = remoteMapRepair.trackedState.status()}
   elseif request.op == "Status" then
     response = statusResponse()
     response.trackedInputs = remoteMapRepair.trackedState.status()
@@ -9056,7 +9059,9 @@ end
 function remoteMapRepair.trackedState.prune()
   local ts = remoteMapRepair.trackedState
   local devices = ts.liveDevices()
-  if not devices then
+  if not devices or next(devices) == nil then
+    -- An empty table is a not-yet-loaded account, not a hub with no
+    -- devices: pruning against it would forget every saved input.
     return
   end
   for id in pairs(ts.tracked) do
@@ -9185,7 +9190,15 @@ function remoteMapRepair.trackedState.status()
   ts.load()
   local out = {}
   local devices = ts.liveDevices()
-  if not devices then
+  if not devices or next(devices) == nil then
+    -- No device table has been handed over yet: on the usual boot order
+    -- the engine loads its devices before this plugin starts, so neither
+    -- capture fires until the next config reload. The file's entries are
+    -- the belief restored into each device before its first state command,
+    -- so they are the answer until then (#307).
+    for id, entry in pairs(ts.tracked) do
+      out[id] = entry[ts.stateId]
+    end
     return out
   end
   for id, device in pairs(devices) do
@@ -9217,8 +9230,26 @@ function remoteMapRepair.trackedState.set(request)
     return {ok = false, localOnly = true, error = "value must be the name of an input"}
   end
   local devices = ts.liveDevices()
-  if not devices then
-    return {ok = false, localOnly = true, error = "the hub's engine has not loaded its devices yet"}
+  if not devices or next(devices) == nil then
+    -- No device table has been handed over yet (the usual boot order, see
+    -- status()): there is no live object to validate or set, so the
+    -- correction is recorded in the file only. It is put on the device
+    -- before its first state command, and dropped there if the device
+    -- turns out to have no such input. Deliberately not marked restored:
+    -- the live object still holds its old belief until that restore.
+    ts.load()
+    ts.tracked[id] = {[ts.stateId] = value}
+    ts.persist()
+    log.notice("codexactivity: device " .. id .. " is now tracked on " .. value ..
+      " (saved for the next activity start, nothing sent)")
+    return {
+      ok = true,
+      localOnly = true,
+      deviceId = id,
+      state = ts.stateId,
+      value = value,
+      sent = false
+    }
   end
   local device = devices[id]
   if type(device) ~= "table" then

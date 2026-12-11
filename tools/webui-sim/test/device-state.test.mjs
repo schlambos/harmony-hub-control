@@ -109,6 +109,20 @@ describe("api device state", () => {
     await assert.rejects(setDeviceState({ deviceId: "12345678", value: "SCART" }), /SCART/);
   });
 
+  it("the GET route asks for the tracked state on its own, in a heap reply", () => {
+    /* #307: the route used to mine trackedInputs out of the whole Status
+       reply in a 16 KB stack buffer, so a reply that did not fit (or a
+       member past the cut) came back as an empty map. It now sends the
+       dedicated TrackedState op and reads with the sized writer call. */
+    const handler = SERVER.slice(SERVER.indexOf("void render_device_state_get_json"));
+    const body = handler.slice(0, handler.indexOf("\n}\n") + 3);
+    assert.ok(body.includes('op\\":\\"TrackedState\\"'), "the route sends the TrackedState op");
+    assert.ok(!body.includes('op\\":\\"Status\\"'), "the route no longer sends Status");
+    assert.ok(body.includes("offline_writer_request_sized"), "the route reads the sized reply");
+    assert.ok(/malloc\(MAX_TRACKED_STATE_REPLY/.test(body), "the reply buffer is heap sized, not a fixed stack array");
+    assert.ok(!/char reply\[\d+\]/.test(body), "no fixed-size stack reply buffer");
+  });
+
   it("the hub reads the same three field names", () => {
     const handler = SERVER.slice(
       SERVER.indexOf("void render_device_state_json"),
