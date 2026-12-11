@@ -7879,6 +7879,354 @@ function remoteMapRepair.automationDevices.plan(config, mapList, activityList, i
   return plan
 end
 
+-- The plans for every device at once, for list(): one scan of each
+-- structure instead of one plan() per device. plan() over the whole
+-- MapList for each of 59 devices took over two minutes on Hub 1 (the
+-- writer lock was held the whole time, #352); the references found here
+-- are the same pairs plan() returns, sorted the same way. remove()
+-- still plans its single device, so the confirm text and the removal
+-- itself always agree.
+function remoteMapRepair.automationDevices.plans(config, mapList, activityList)
+  local harness = remoteMapRepair.automationDevices
+  local plans = {}
+  if type(config) ~= "table" or type(config.devices) ~= "table" then
+    return plans
+  end
+  local function addRef(id, kind, label)
+    local refs = plans[id].references
+    refs[#refs + 1] = {kind = kind, label = label}
+  end
+  local function memberId(member)
+    if type(member) == "string" or type(member) == "number" then
+      return tostring(member)
+    end
+    return nil
+  end
+  for rawId, device in pairs(config.devices) do
+    if type(device) == "table" then
+      local id = tostring(rawId)
+      plans[id] = {
+        id = id,
+        references = {},
+        name = type(device.name) == "string" and device.name or id,
+        type = type(device.type) == "string" and device.type or "",
+        manufacturer = type(device.manufacturer) == "string" and device.manufacturer or "",
+        model = type(device.model) == "string" and device.model or "",
+        gatewayId = nil,
+        gatewayName = nil,
+        gatewayLastDevice = false
+      }
+    end
+  end
+
+  -- Groups: who sits where, and who empties a group by leaving it.
+  local emptiedGroups = {}
+  local groupMembers = {}
+  if type(config.groups) == "table" then
+    for rawGroupId, group in pairs(config.groups) do
+      local groupId = tostring(rawGroupId)
+      if type(group) == "table" then
+        local distinct, unmatchable, total = {}, false, 0
+        for _, field in ipairs({"deviceIds", "sceneIds"}) do
+          local list = type(group[field]) == "table" and group[field] or nil
+          if list then
+            for _, member in ipairs(list) do
+              total = total + 1
+              local mid = memberId(member)
+              if mid then
+                distinct[mid] = (distinct[mid] or 0) + 1
+              else
+                unmatchable = true
+              end
+            end
+          end
+        end
+        groupMembers[groupId] = {distinct = distinct, unmatchable = unmatchable, total = total}
+        for mid in pairs(distinct) do
+          if plans[mid] then
+            addRef(mid, "group", harness.groupName(group, rawGroupId))
+          end
+        end
+        local sole, soleCount = nil, 0
+        for mid in pairs(distinct) do
+          sole, soleCount = mid, soleCount + 1
+        end
+        if soleCount == 1 and not unmatchable and
+            not harness.KEPT_GROUPS[groupId] and plans[sole] then
+          emptiedGroups[sole] = emptiedGroups[sole] or {}
+          emptiedGroups[sole][groupId] = true
+        end
+      end
+      keepAlive()
+    end
+    -- removeDevice() drops LIGHTS and PLUGS together once both are empty.
+    local function emptyFor(groupId, id)
+      local info = groupMembers[groupId]
+      if not info or info.unmatchable then
+        return false
+      end
+      for mid in pairs(info.distinct) do
+        if mid ~= id then
+          return false
+        end
+      end
+      return true
+    end
+    if type(config.groups["all-lamps-group"]) == "table" and
+        type(config.groups["all-plugs-group"]) == "table" then
+      for id in pairs(plans) do
+        if emptyFor("all-lamps-group", id) and emptyFor("all-plugs-group", id) then
+          emptiedGroups[id] = emptiedGroups[id] or {}
+          emptiedGroups[id]["all-lamps-group"] = true
+          emptiedGroups[id]["all-plugs-group"] = true
+        end
+      end
+    end
+  end
+  local emptiedByGroup = {}
+  for id, groups in pairs(emptiedGroups) do
+    for groupId in pairs(groups) do
+      emptiedByGroup[groupId] = emptiedByGroup[groupId] or {}
+      emptiedByGroup[groupId][id] = true
+    end
+  end
+  local function addGroupHits(hits, groupId)
+    local devices = emptiedByGroup[groupId]
+    if devices then
+      for id in pairs(devices) do
+        hits[id] = true
+      end
+    end
+  end
+
+  -- AutomationConfig "maps": the Ha1-Ha4 bindings.
+  if type(config.maps) == "table" then
+    for skinId, entry in pairs(config.maps) do
+      local buttons = type(entry) == "table" and entry.buttons or nil
+      if type(buttons) == "table" then
+        for bmapKey, events in pairs(buttons) do
+          if type(events) == "table" then
+            local hits, groupTargets = {}, {}
+            local function visit(target)
+              if type(target) ~= "table" then
+                return
+              end
+              local tid = memberId(target.targetId)
+              if tid then
+                hits[tid] = true
+                if target.targetType == "group" then
+                  groupTargets[tostring(target.targetId)] = true
+                end
+              end
+            end
+            visit(events)
+            for _, target in pairs(events) do
+              visit(target)
+            end
+            for groupId in pairs(groupTargets) do
+              addGroupHits(hits, groupId)
+            end
+            local label = (harness.KEY_MAP[bmapKey] or tostring(bmapKey)) ..
+              " on " .. harness.remoteName(skinId)
+            for id in pairs(hits) do
+              if plans[id] then
+                addRef(id, "maps", label)
+              end
+            end
+          end
+          keepAlive()
+        end
+      end
+    end
+  end
+
+  -- Activity names, once: plan() rescanned the activity list per program.
+  local activityNames = {}
+  if type(activityList) == "table" and type(activityList.Activities) == "table" then
+    for _, activity in ipairs(activityList.Activities) do
+      if type(activity) == "table" then
+        local key = memberId(activity["Id-"])
+        if key and activityNames[key] == nil then
+          if type(activity.Name) == "string" and activity.Name ~= "" then
+            activityNames[key] = activity.Name
+          elseif type(activity.ActivityDisplayName) == "string" and
+              activity.ActivityDisplayName ~= "" then
+            activityNames[key] = activity.ActivityDisplayName
+          end
+        end
+      end
+    end
+  end
+
+  -- Activity start and end steps and triggers. A program's own device
+  -- list adds no alsoClears label in plan(), so it is not collected here.
+  if type(config.programs) == "table" then
+    for programId, program in pairs(config.programs) do
+      if type(program) == "table" then
+        local rules = type(program["start-end-1"]) == "table" and
+          program["start-end-1"] or nil
+        if rules then
+          local activityId = program.activityId or programId
+          local activity = activityNames[tostring(activityId)] or
+            ("activity " .. tostring(activityId or "unknown"))
+          local function addTriggers(triggers, labelFor)
+            if type(triggers) ~= "table" then
+              return
+            end
+            local added = {}
+            for _, trigger in ipairs(triggers) do
+              if type(trigger) == "table" then
+                local named = {}
+                local state = type(trigger.state) == "table" and trigger.state or nil
+                if state then
+                  local namedId = memberId(state.deviceId)
+                  if namedId then named[namedId] = true end
+                end
+                local timer = type(trigger.timer) == "table" and trigger.timer or nil
+                local when = timer and type(timer.when) == "table" and timer.when or nil
+                local timerState = when and type(when.state) == "table" and when.state or nil
+                if timerState then
+                  local namedId = memberId(timerState.deviceId)
+                  if namedId then named[namedId] = true end
+                end
+                for id in pairs(named) do
+                  if plans[id] and not added[id] then
+                    added[id] = true
+                    addRef(id, "trigger", labelFor(activity, plans[id].name))
+                  end
+                end
+              end
+            end
+          end
+          for _, ruleId in ipairs({"start", "end"}) do
+            local rule = type(rules[ruleId]) == "table" and rules[ruleId] or nil
+            if rule then
+              for key, step in pairs(rule) do
+                if key ~= "triggers" and key ~= "when" and type(step) == "table" then
+                  local id = tostring(key)
+                  if plans[id] then
+                    addRef(id, "activity", "the " .. activity .. " " .. ruleId ..
+                      " step that " .. harness.verb(step) .. " " .. plans[id].name)
+                  end
+                end
+              end
+              addTriggers(rule.triggers, function(name, deviceName)
+                return "the " .. name .. " " .. ruleId ..
+                  " trigger that watches " .. deviceName
+              end)
+            end
+          end
+          addTriggers(rules.triggers, function(name, deviceName)
+            return "the " .. name .. " trigger that watches " .. deviceName
+          end)
+        end
+      end
+      keepAlive()
+    end
+  end
+
+  -- MapList home-control and program buttons.
+  if type(mapList) == "table" and type(mapList.ButtonMaps) == "table" then
+    for _, map in ipairs(mapList.ButtonMaps) do
+      if type(map) == "table" and type(map.Buttons) == "table" then
+        local remote = harness.remoteName(
+          string.match(tostring(map.ButtonMapIdentifier or ""), "^(%d+)")
+        )
+        for _, button in ipairs(map.Buttons) do
+          if type(button) == "table" then
+            for _, field in ipairs(harness.BUTTON_FIELDS) do
+              local action = button[field]
+              if type(action) == "table" then
+                local actionType = type(action.__type) == "string" and action.__type or ""
+                if string.find(actionType, "ButtonHomeControlAction", 1, true) or
+                    string.find(actionType, "ButtonProgramAction", 1, true) then
+                  local hits, groupRefs = {}, {}
+                  local function collect(value)
+                    local refId = memberId(value)
+                    if refId then
+                      hits[refId] = true
+                    end
+                  end
+                  collect(action.DeviceId)
+                  collect(action.GroupId)
+                  collect(action.ProgramId)
+                  collect(action.SubDeviceId)
+                  local groupId = memberId(action.GroupId)
+                  if groupId then groupRefs[groupId] = true end
+                  if type(action.Targets) == "table" then
+                    for _, target in ipairs(action.Targets) do
+                      if type(target) == "table" then
+                        collect(target.DeviceId)
+                        collect(target.GroupId)
+                        collect(target.Id)
+                        local targetGroup = memberId(target.GroupId)
+                        if targetGroup then groupRefs[targetGroup] = true end
+                      end
+                    end
+                  end
+                  for gid in pairs(groupRefs) do
+                    addGroupHits(hits, gid)
+                  end
+                  local label = tostring(button.ButtonKey or "a button") ..
+                    " on " .. remote
+                  for id in pairs(hits) do
+                    if plans[id] then
+                      addRef(id, "button", label)
+                    end
+                  end
+                end
+              end
+            end
+          end
+          keepAlive()
+        end
+      end
+    end
+  end
+
+  -- The bridge or account entry goes when nothing is left on it.
+  local gatewayCounts = {}
+  for id, plan in pairs(plans) do
+    local device = config.devices[id]
+    local gatewayId = type(device) == "table" and
+      type(device.gatewayId) == "string" and device.gatewayId or nil
+    if gatewayId then
+      gatewayCounts[gatewayId] = (gatewayCounts[gatewayId] or 0) + 1
+    end
+  end
+  for id, plan in pairs(plans) do
+    local device = config.devices[id]
+    local gatewayId = type(device) == "table" and
+      type(device.gatewayId) == "string" and device.gatewayId or nil
+    if gatewayId and type(config.gateways) == "table" and
+        type(config.gateways[gatewayId]) == "table" then
+      local gateway = config.gateways[gatewayId]
+      plan.gatewayId = gatewayId
+      plan.gatewayName = type(gateway.name) == "string" and gateway.name or gatewayId
+      plan.gatewayLastDevice = gatewayCounts[gatewayId] == 1
+      if plan.gatewayLastDevice then
+        addRef(id, "gateway",
+          "the " .. plan.gatewayName .. " bridge, which has no other device")
+      end
+    end
+  end
+
+  local order = {
+    maps = 1, button = 2, activity = 3, trigger = 4, group = 5, gateway = 6
+  }
+  for _, plan in pairs(plans) do
+    table.sort(plan.references, function(left, right)
+      local leftRank = order[left.kind] or 99
+      local rightRank = order[right.kind] or 99
+      if leftRank ~= rightRank then
+        return leftRank < rightRank
+      end
+      return tostring(left.label) < tostring(right.label)
+    end)
+  end
+  return plans
+end
+
 -- Clear one device and every reference the plan found. Mutates the copies it
 -- is handed; the caller snapshots and restores.
 function remoteMapRepair.automationDevices.apply(config, mapList, id)
@@ -8100,6 +8448,12 @@ function remoteMapRepair.automationDevices.list()
   end
   local maps = resourceSnapshot("MapList")
   local activities = resourceSnapshot("ActivityList")
+  -- One pass for every device (#352): planning per device rescanned the
+  -- whole MapList and program list once per device, which on Hub 1 ran
+  -- past the web UI's wait while holding the writer lock.
+  local plans = harness.plans(
+    config.resource, maps and maps.resource or nil,
+    activities and activities.resource or nil)
   local devices = {}
   local ids = {}
   for id in pairs(type(config.resource.devices) == "table" and
@@ -8108,9 +8462,12 @@ function remoteMapRepair.automationDevices.list()
   end
   table.sort(ids)
   for _, id in ipairs(ids) do
-    local plan = harness.plan(
-      config.resource, maps and maps.resource or nil,
-      activities and activities.resource or nil, id)
+    local plan = plans[id]
+    if not plan then
+      plan = harness.plan(
+        config.resource, maps and maps.resource or nil,
+        activities and activities.resource or nil, id)
+    end
     local labels = {}
     for _, reference in ipairs(plan.references) do
       labels[#labels + 1] = reference.label
