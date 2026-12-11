@@ -170,8 +170,14 @@ class FakeTV:
         self.on = True
         self.volume = 10
         self.keys: list[int] = []
-        self.tmp = tempfile.mkdtemp(prefix="fake-tv-")
-        self.crt, self.key = make_server_cert(self.tmp, args.bt)
+        # --cert-dir keeps one TV's certificate across runs, the way a real TV keeps
+        # the key it was paired with: a hub that pinned it must still accept it.
+        self.tmp = args.cert_dir or tempfile.mkdtemp(prefix="fake-tv-")
+        os.makedirs(self.tmp, exist_ok=True)
+        if os.path.exists(os.path.join(self.tmp, "tv.crt")):
+            self.crt, self.key = os.path.join(self.tmp, "tv.crt"), os.path.join(self.tmp, "tv.key")
+        else:
+            self.crt, self.key = make_server_cert(self.tmp, args.bt)
         self.server_der = ssl.PEM_cert_to_DER_cert(open(self.crt).read())
         self.paired_clients: set[bytes] = set()
         self.lock = threading.Lock()
@@ -425,6 +431,7 @@ def main() -> None:
     ap.add_argument("--trust-wait", action="store_true", help="refuse connections until --trust exists")
     ap.add_argument("--code-file", help="write the pairing code here")
     ap.add_argument("--bt", default="AA:BB:CC:00:11:22", help="Bluetooth address in the certificate CN")
+    ap.add_argument("--cert-dir", help="keep (or reuse) this TV's certificate here across runs")
     ap.add_argument("--accept-unpaired", action="store_true")
     ap.add_argument("--mode-file", help="behave as this file says: early-ack, no-ack, start-delay=<s>, vendor=<name>, "
                                         "wake-delay=<s>, power-drop-once, wake-on-return, boot-on=<s>, quiet-once, offline, "

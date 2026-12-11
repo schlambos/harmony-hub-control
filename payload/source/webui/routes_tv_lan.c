@@ -747,75 +747,152 @@ void render_switch2_cmd_json(int fd, const struct request *req) {
     }
 }
 
-/* codex_androidtv: the network TV daemon, on 127.0.0.1 only. The web app's
-   /api/androidtv/... routes are relayed to it as they are; it answers JSON with
-   HTTP 200, errors as {"ok":false,"error":...}. */
-#define ANDROIDTV_DAEMON_PORT 8095
+/* The Android TV worker is the device plugin com.melodious.androidtv, run by
+   plugin-service. The web app's /api/androidtv/... routes keep the request and
+   response shapes they always had; each is one RPC on the service's root-only
+   control socket. The hub's own identity and every TV's certificate never leave
+   the plugin vault: the worker answers with paired: true|false only. The engine's
+   own commands never come through here: they POST to plugin-service's
+   compatibility port on 8095. */
+#define ANDROIDTV_PLUGIN_ID "com.melodious.androidtv"
 /* A TV's input profile comes back JSON-escaped: up to twice its 12 KB. */
 #define ANDROIDTV_REPLY_MAX 32768
+#define ANDROIDTV_PARAMS_MAX 16384
 #define ANDROIDTV_PROFILE_MAX 12288
 #define ANDROIDTV_PRESETS_PATH "/data/codex/androidtv-input-presets.json"
 #define ANDROIDTV_PRESETS_MAX 65536
 
-/* Send method+path (and body) to codex_androidtv and relay its JSON answer. */
-static void androidtv_relay(int fd, const char *method, const char *path, const char *req_body, size_t body_len) {
-    struct sockaddr_in addr;
-    struct timeval tv = {4, 0};
-    char head[384], *reply = NULL, *body;
-    size_t got = 0;
-    int sock = -1, n;
-    FILE *f;
-    reply = (char *)malloc(ANDROIDTV_REPLY_MAX + 1);
-    if (!reply) goto unavailable;
-    sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) goto unavailable;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(ANDROIDTV_DAEMON_PORT);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) goto unavailable;
-    n = snprintf(head, sizeof(head),
-        "%s %s HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
-        "Content-Length: %u\r\n\r\n", method, path, (unsigned)body_len);
-    if (n <= 0 || (size_t)n >= sizeof(head)) goto unavailable;
-    if (send(sock, head, (size_t)n, MSG_NOSIGNAL) != n) goto unavailable;
-    if (body_len && send(sock, req_body, body_len, MSG_NOSIGNAL) != (ssize_t)body_len) goto unavailable;
-    for (;;) {
-        ssize_t r = recv(sock, reply + got, ANDROIDTV_REPLY_MAX - got, 0);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        got += (size_t)r;
-        if (got >= ANDROIDTV_REPLY_MAX) break;
-    }
-    reply[got] = 0;
-    body = strstr(reply, "\r\n\r\n");
-    if (!body || body[4] != '{') goto unavailable;
-    f = send_json_start(fd, "200 OK");
+static void androidtv_unavailable(int fd) {
+    FILE *f = send_json_start(fd, "503 Service Unavailable");
     if (f) {
-        fputs(body + 4, f);
-        fputc('\n', f);
-        fclose(f);
-    }
-    close(sock);
-    free(reply);
-    return;
-unavailable:
-    if (sock >= 0) close(sock);
-    free(reply);
-    f = send_json_start(fd, "503 Service Unavailable");
-    if (f) {
-        fputs("{\"ok\":false,\"error\":\"The hub's network TV service (codex_androidtv) isn't answering. "
+        fputs("{\"ok\":false,\"error\":\"The hub's network TV plugin isn't answering. "
             "Restart the hub; if it keeps happening, reinstall Melodious.\"}\n", f);
         fclose(f);
     }
 }
 
+/* Run one RPC and write the legacy reply. A worker result {...} becomes
+   {"ok":true,...}; a worker error becomes {"ok":false,"error":"<message>"}.
+   cmd_only collapses a success to exactly {"ok":true}. */
+static void androidtv_rpc(int fd, const char *method, const char *params, unsigned timeout_ms, int cmd_only) {
+    char *request = malloc(ANDROIDTV_PARAMS_MAX + 512), *reply = malloc(ANDROIDTV_REPLY_MAX + 1);
+    size_t reply_len = 0, rlen = 0;
+    const char *raw = NULL;
+    FILE *f;
+    int n;
+    if (!request || !reply) goto unavailable;
+    n = snprintf(request, ANDROIDTV_PARAMS_MAX + 512,
+        "{\"op\":\"rpc\",\"plugin\":\"%s\",\"method\":\"%s\",\"params\":%s,\"timeoutMs\":%u}",
+        ANDROIDTV_PLUGIN_ID, method, params, timeout_ms);
+    if (n <= 0 || n >= ANDROIDTV_PARAMS_MAX + 512) goto unavailable;
+    if (plugin_ctl_call(PLUGIN_CONTROL_SOCKET, request, (size_t)n, reply, ANDROIDTV_REPLY_MAX,
+                        &reply_len, (int)timeout_ms + 1000) != 0) goto unavailable;
+    if (plugin_json_raw_field(reply, reply_len, "result", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        if (cmd_only || rlen == 2) fputs("{\"ok\":true}", f);
+        else {
+            fputs("{\"ok\":true,", f);
+            fwrite(raw + 1, 1, rlen - 1, f);
+        }
+        fputc('\n', f);
+        fclose(f);
+    } else if (plugin_json_raw_field(reply, reply_len, "error", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        char message[200] = "";
+        if (plugin_json_text(raw, rlen, "message", message, sizeof(message)) != 0 || !message[0]) goto unavailable;
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        fputs("{\"ok\":false,\"error\":", f);
+        json_write_string(f, message);
+        fputs("}\n", f);
+        fclose(f);
+    } else {
+        goto unavailable;
+    }
+    goto done;
+unavailable:
+    androidtv_unavailable(fd);
+done:
+    free(request);
+    free(reply);
+}
+
+/* A client-supplied string as a quoted JSON value for a request we build. */
+static int androidtv_quote(char *out, size_t cap, size_t *pos, const char *text) {
+    return plugin_json_append_str(out, cap, pos, text);
+}
+
+/* The request body is the worker's own parameter object, optionally with one
+   member put in front of it. A body that isn't an object is an empty one. */
+static void androidtv_body_params(char *params, size_t cap, const char *body, size_t body_len,
+                                  const char *prefix) {
+    const char *p = body;
+    while (body_len && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) { p++; body_len--; }
+    if (!body || !body_len || *p != '{') {
+        snprintf(params, cap, "%s}", prefix && prefix[0] ? prefix : "");
+        return;
+    }
+    size_t n = strlen(prefix);
+    if (n + body_len + 2 > cap) { snprintf(params, cap, "{\"}"); return; }
+    memcpy(params, prefix, n);
+    memcpy(params + n, p + 1, body_len - 1);   /* keep the members, drop the brace */
+    snprintf(params + n + body_len - 1, cap - n - body_len + 1, "}");
+}
+
 void render_androidtv_proxy(int fd, const struct request *req, const char *method, const char *path) {
     size_t body_len = req->body ? req->body_len : 0;
-    if (body_len > 4096) body_len = 4096;
-    androidtv_relay(fd, method, path, req->body, body_len);
+    char params[ANDROIDTV_PARAMS_MAX + 1], a[80], b[220];
+    size_t pos = 0;
+    (void)method;
+    if (body_len > ANDROIDTV_PARAMS_MAX) body_len = ANDROIDTV_PARAMS_MAX;
+    if (!strcmp(path, "/status")) {
+        androidtv_rpc(fd, "state.get", "{}", 4000, 0);
+    } else if (!strcmp(path, "/discover")) {
+        androidtv_rpc(fd, "discover.start", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/status")) {
+        androidtv_rpc(fd, "pair.status", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/cancel")) {
+        androidtv_rpc(fd, "pair.cancel", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/start")) {
+        androidtv_body_params(params, sizeof(params), req->body, body_len, "{");
+        androidtv_rpc(fd, "pair.start", params, 4000, 0);
+    } else if (!strcmp(path, "/try")) {
+        androidtv_body_params(params, sizeof(params), req->body, body_len, "{\"action\":\"try_input\",");
+        androidtv_rpc(fd, "action", params, 4000, 1);
+    } else if (!strcmp(path, "/pair/finish")) {
+        a[0] = '\0';
+        if (req->body) (void)plugin_json_text(req->body, body_len, "code", a, sizeof(a));
+        if (plugin_buf_printf(params, sizeof(params), &pos, "{\"code\":") != 0 ||
+            androidtv_quote(params, sizeof(params), &pos, a) != 0 ||
+            plugin_buf_printf(params, sizeof(params), &pos, "}") != 0) {
+            androidtv_unavailable(fd);
+            return;
+        }
+        androidtv_rpc(fd, "pair.submit", params, 4000, 0);
+    } else if (!strcmp(path, "/forget") || !strcmp(path, "/rename")) {
+        a[0] = b[0] = '\0';
+        if (req->body) {
+            (void)plugin_json_text(req->body, body_len, "id", a, sizeof(a));
+            (void)plugin_json_text(req->body, body_len, "name", b, sizeof(b));
+        }
+        if (plugin_buf_printf(params, sizeof(params), &pos, "{\"deviceId\":") != 0 ||
+            androidtv_quote(params, sizeof(params), &pos, a) != 0 ||
+            (!strcmp(path, "/rename") &&
+             (plugin_buf_printf(params, sizeof(params), &pos, ",\"name\":") != 0 ||
+              androidtv_quote(params, sizeof(params), &pos, b) != 0)) ||
+            plugin_buf_printf(params, sizeof(params), &pos, "}") != 0) {
+            androidtv_unavailable(fd);
+            return;
+        }
+        androidtv_rpc(fd, !strcmp(path, "/rename") ? "settings.apply" : "unpair", params, 5000,
+                      !strcmp(path, "/rename"));
+    } else {
+        FILE *f = send_json_start(fd, "200 OK");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"unknown request\"}\n", f);
+            fclose(f);
+        }
+    }
 }
 
 /* A codex_androidtv TV id: "androidtv" and hex digits. */
@@ -838,21 +915,28 @@ static void send_androidtv_error(int fd, const char *status, const char *message
 
 /* GET /api/androidtv/inputs?device=<id>: the TV's input profile. */
 void render_androidtv_inputs_get(int fd, const struct request *req) {
-    char id[32] = "", path[64];
+    char id[32] = "", params[256];
+    size_t pos = 0;
     const char *q = strstr(req->path, "device=");
     if (q) sscanf(q + 7, "%31[^&]", id);
     if (!androidtv_id_ok(id)) {
         send_androidtv_error(fd, "400 Bad Request", "device must be a network TV id such as androidtv1a2b3c4d");
         return;
     }
-    snprintf(path, sizeof(path), "/inputs?device=%s", id);
-    androidtv_relay(fd, "GET", path, NULL, 0);
+    if (plugin_buf_printf(params, sizeof(params), &pos, "{\"deviceId\":") != 0 ||
+        androidtv_quote(params, sizeof(params), &pos, id) != 0 ||
+        plugin_buf_printf(params, sizeof(params), &pos, "}") != 0) {
+        androidtv_unavailable(fd);
+        return;
+    }
+    androidtv_rpc(fd, "settings.get", params, 4000, 0);
 }
 
 /* POST /api/androidtv/inputs {"device":"<id>","profile":"<text>"}: save the
    TV's input profile (codex_androidtv checks it; "" goes back to built-in). */
 void render_androidtv_inputs_set(int fd, const struct request *req) {
-    char id[32] = "", path[64], *profile;
+    char id[32] = "", params[ANDROIDTV_PROFILE_MAX * 2 + 512], *profile;
+    size_t pos = 0;
     if (!req->body || req->body_truncated) {
         send_androidtv_error(fd, "413 Payload Too Large", "the input settings are too long");
         return;
@@ -879,9 +963,17 @@ void render_androidtv_inputs_set(int fd, const struct request *req) {
         send_androidtv_error(fd, "413 Payload Too Large", "the input settings are too long");
         return;
     }
-    snprintf(path, sizeof(path), "/inputs?device=%s", id);
-    androidtv_relay(fd, "POST", path, profile, strlen(profile));
+    if (plugin_buf_printf(params, sizeof(params), &pos, "{\"deviceId\":") != 0 ||
+        androidtv_quote(params, sizeof(params), &pos, id) != 0 ||
+        plugin_buf_printf(params, sizeof(params), &pos, ",\"profile\":") != 0 ||
+        androidtv_quote(params, sizeof(params), &pos, profile) != 0 ||
+        plugin_buf_printf(params, sizeof(params), &pos, "}") != 0) {
+        free(profile);
+        androidtv_unavailable(fd);
+        return;
+    }
     free(profile);
+    androidtv_rpc(fd, "settings.apply", params, 5000, 1);
 }
 
 /* GET /api/androidtv/input-presets: the brand presets file as it is; the web

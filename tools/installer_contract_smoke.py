@@ -294,7 +294,9 @@ class FakeHub:
                     for legacy in self.legacy_daemon_paths:
                         self.remove_file(legacy)
                 self.legacy_retired = self.plugins_installed
-                return 0, "retired=codex_webos\n" if self.plugins_installed else "kept=codex_webos\n", ""
+                if not self.plugins_installed:
+                    return 0, "kept=codex_webos\nkept=codex_androidtv\n", ""
+                return 0, "retired=codex_webos\nretired=codex_androidtv\n", ""
             if action == "undo":
                 self.plugins_installed = False
                 return 0, "", ""
@@ -711,7 +713,6 @@ def prime_upgrade_hub(hub: FakeHub, pre_modes: dict[str, str] | None = None) -> 
         "/data/codex/init.sh",
         "/data/codex/offline_egress_guard.sh",
         "/data/codex/recovery_ap.sh",
-        "/data/codex/androidtv_service.sh",
         "/data/codex/usb_eth_service.sh",
         "/etc/init.d/rcS.local",
     ):
@@ -1219,11 +1220,12 @@ class PythonInstallerMutating(unittest.TestCase):
         after the web UI has answered the smoke test."""
         code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 0, stderr or stdout)
-        mpk = f"{self.hub.stage}/plugins/com.melodious.webos.mpk"
-        self.assertIn(("staged_upload", mpk, "600"), self.hub.events)
-        self.assertNotIn("/data/codex/plugins/bundled/com.melodious.webos.mpk", self.hub.fs,
-                         "the package must not be kept on flash")
-        self.assertIn("/data/codex/plugins/bundled/com.melodious.webos.stamp", self.hub.fs)
+        for plugin in ("webos", "androidtv"):
+            mpk = f"{self.hub.stage}/plugins/com.melodious.{plugin}.mpk"
+            self.assertIn(("staged_upload", mpk, "600"), self.hub.events)
+            self.assertNotIn(f"/data/codex/plugins/bundled/com.melodious.{plugin}.mpk", self.hub.fs,
+                             "the package must not be kept on flash")
+            self.assertIn(f"/data/codex/plugins/bundled/com.melodious.{plugin}.stamp", self.hub.fs)
         ensure = self.hub.first_index(lambda e: e == ("bundled_plugins", "ensure"))
         retire = self.hub.first_index(lambda e: e == ("bundled_plugins", "retire"))
         first_service = self.hub.first_index(lambda e: e[0] == "service")
@@ -1406,7 +1408,7 @@ class PythonInstallerBundledPluginFlash(unittest.TestCase):
         self.hub = FakeHub()
         prime_current_hub(self.hub)
         # A hub one release behind: the plugin stamp and the script that installs plugins are new.
-        for gone in (INST.BUNDLED_PLUGIN_STAMP, "/data/codex/bundled_plugins.sh"):
+        for gone in (*INST.BUNDLED_PLUGIN_STAMPS, "/data/codex/bundled_plugins.sh"):
             del self.hub.fs[gone]
         package = INST.BUNDLED_PLUGIN_PACKAGES[0].read_bytes()
         daemon = (package * 2)[:218_600]  # the old daemon's size, as compressible as an ELF
@@ -1429,7 +1431,7 @@ class PythonInstallerBundledPluginFlash(unittest.TestCase):
         self.assertTrue(self.hub.legacy_retired)
         for legacy in self.LEGACY:
             self.assertNotIn(legacy, self.hub.fs, f"{legacy} must be gone after the swap")
-        self.assertIn(INST.BUNDLED_PLUGIN_STAMP, self.hub.fs)
+        self.assertTrue(all(stamp in self.hub.fs for stamp in INST.BUNDLED_PLUGIN_STAMPS))
         net_used = before - self.hub.available_bytes
         print(f"\n  [measured] 1,272 KiB hub: net flash change of the whole update = {-net_used:+d} bytes "
               f"(free {before} -> {self.hub.available_bytes})")
@@ -1447,7 +1449,8 @@ class PythonInstallerBundledPluginFlash(unittest.TestCase):
         self.assertFalse(self.hub.legacy_retired)
         for legacy in self.LEGACY:
             self.assertIn(legacy, self.hub.fs, f"{legacy} must still be there")
-        self.assertNotIn(INST.BUNDLED_PLUGIN_STAMP, self.hub.fs, "the stamp is rolled back with everything else")
+        self.assertTrue(all(stamp not in self.hub.fs for stamp in INST.BUNDLED_PLUGIN_STAMPS),
+                        "the stamps are rolled back with everything else")
         self.assertEqual(self.hub.paths_under_stage(), [])
 
     def test_the_boundary_is_package_plus_margin(self):
@@ -3651,7 +3654,7 @@ class SingleStateBootAndDefenseInDepth(unittest.TestCase):
         # Every other /data/codex executable records any invocation.
         for rel in (
             "recovery_ap.sh", "usb_eth_service.sh", "offline_egress_guard.sh",
-            "androidtv_service.sh", "bin/codex_webui", "bin/codex_bt_pair_agent",
+            "bin/codex_webui", "bin/codex_bt_pair_agent",
             "bin/codex_bthid_keyboard", "bin/codex_hbus", "bin/dropbear",
         ):
             target = root / "data/codex" / rel
@@ -3845,16 +3848,12 @@ run_rcs
         self.assertIn("route add default gw 192.0.2.1 dev ath0", routes)
         self.assertIn("route del -net 10.0.0.0 netmask 255.0.0.0 gw 192.0.2.1", routes)
 
-        # 2. androidtv_service.sh and recovery_ap.sh (monitor + boot-tde) exit 0 without spawning.
+        # 2. recovery_ap.sh (monitor + boot-tde) exits 0 without spawning.
         spawn_log = root / "spawn.log"
-        for name in ("codex_androidtv", "codex_dhcpd", "codex_portal"):
+        for name in ("codex_dhcpd", "codex_portal"):
             b = root / "data/codex/bin" / name
             b.write_text(f'#!/bin/sh\necho "{name}" >> "{spawn_log}"\n')
             b.chmod(0o755)
-        atv = root / "atv.sh"
-        atv.write_text(relocate_hub_script((INST.PAYLOAD / "scripts/androidtv_service.sh").read_text(encoding="utf-8"), root))
-        atv.chmod(0o755)
-        self.assertEqual(subprocess.run(["/bin/sh", str(atv)], timeout=30).returncode, 0)
 
         rec = root / "rec.sh"
         rec.write_text(relocate_hub_script((INST.PAYLOAD / "scripts/recovery_ap.sh").read_text(encoding="utf-8"), root))
@@ -4131,7 +4130,6 @@ elif len(args) >= 2 and args[:2] == ["del", "default"]:
             "  201 root /data/codex/bin/codex_webui 8080\n"
             "  202 root /bin/sh /data/codex/offline_egress_guard.sh monitor\n"
             "  203 root /bin/sh /data/codex/usb_eth_service.sh worker\n"
-            "  204 root /data/codex/bin/codex_androidtv\n",
         )
         self.put("/var/run/codex-offline-egress.pid", "202\n")
         self.put("/var/run/codex-usb-eth-worker.pid", "203\n")
@@ -4549,6 +4547,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
             ({"/proc/codex_ps": "  401 root /data/codex/bin/codex_webui 8080\n"}, "webui=running"),
             ({"/proc/codex_ps": "  402 root /bin/sh /data/codex/offline_egress_guard.sh monitor\n"}, "egress_guard=running"),
             ({"/var/run/codex-usb-eth-worker.pid": "403\n", "/proc/codex_ps": "  403 root worker\n"}, "usb_eth_worker=running"),
+            # A daemon an older release left running: the turn-off check still names it.
             ({"/proc/codex_ps": "  404 root /data/codex/bin/codex_androidtv\n"}, "androidtv=running"),
             ({"/proc/mounts": "rootfs / rootfs rw 0 0\nnone /usr/bin/hal unionfs rw 0 0\n"}, "hal_mount=bound"),
             ({"/etc/hosts": "127.0.0.1\tping.myharmony.com\t# codex: Harmony Touch sync probe\n"}, "touch_probe=present"),

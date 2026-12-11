@@ -20,7 +20,6 @@ static const char *UPDATE_FILES[] = {
     "codex_webui",
     "codex_bthid_keyboard",
     "codex_bt_pair_agent",
-    "codex_androidtv",
     "codex_ble",
     "codex_usbeth",
     "codex_hal_ltcp",

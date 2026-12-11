@@ -37,7 +37,7 @@ STRIP=mips-buildroot-linux-uclibc-strip
 # Zig-built binaries.  Official Zig 0.16.0 (clang/LLD 21.1.0), fail-closed
 # pinned by executable SHA-256, version, and clang/LLD fingerprint, builds
 # them all: WEBUI_ZIG (codex_webui) and OFFICIAL_ZIG (pair-agent, bthid,
-# HAL, HBus, dhcpd, portal, usbeth, codex_androidtv, codex_flash_free) are
+# HAL, HBus, dhcpd, portal, usbeth, codex_flash_free) are
 # separate variables but carry the same pin.
 #
 #   executable SHA-256
@@ -60,7 +60,7 @@ STRIP=mips-buildroot-linux-uclibc-strip
 #: expected output digests live in build/pins/<name> (SHA256 and SIZE, fail
 #: closed on any mismatch).
 
-#: BearSSL 0.6 source for codex_androidtv (bearssl.org publishes no checksum; this
+#: BearSSL 0.6 source for the device-plugin workers (bearssl.org publishes no checksum; this
 #: is the tarball's SHA-256 as downloaded on 2026-11-07)
 BEARSSL_VERSION=0.6
 BEARSSL_SHA256=6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
@@ -232,9 +232,8 @@ for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hb
 done
 
 # ---------------------------------------------------------------------------
-# codex_androidtv (network Android/Google TVs) — Official Zig 0.16.0 with BearSSL.
-# Built from inside $BUILD so BearSSL's paths are relative; the sorted file
-# list keeps the link order, and so the output, the same everywhere.
+# The first-party device plugins (network Android/Google TVs and LG webOS TVs)
+# — Official Zig 0.16.0 with BearSSL, packed with their manifest as MPK1.
 # ---------------------------------------------------------------------------
 BEARSSL_TARBALL="$BUILD/bearssl-$BEARSSL_VERSION.tar.gz"
 BEARSSL_URL="https://www.bearssl.org/bearssl-$BEARSSL_VERSION.tar.gz"
@@ -248,19 +247,11 @@ if [ "$BEARSSL_FOUND_SHA256" != "$BEARSSL_SHA256" ]; then
 fi
 rm -rf "$BUILD/bearssl-$BEARSSL_VERSION"
 tar -C "$BUILD" -xzf "$BEARSSL_TARBALL"
-(
-  cd "$BUILD"
-  # shellcheck disable=SC2046
-  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
-    -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -Ibearssl-$BEARSSL_VERSION/inc -Ibearssl-$BEARSSL_VERSION/src \
-    -o "$OUT/codex_androidtv" "$SRC/codex_androidtv.c" \
-    $(find "bearssl-$BEARSSL_VERSION/src" -name '*.c' | LC_ALL=C sort)
-)
-check_pin codex_androidtv "$OUT/codex_androidtv"
 
-# The LG webOS TV device plugin (worker + manifest, packed as MPK1). The same
-# script the repin uses, so the two cannot drift.
+# The same scripts the repin uses, so the two cannot drift.
+OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
+  sh "$SCRIPT_DIR/../tools/plugins/build_androidtv_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.androidtv.mpk"
+check_pin androidtv-worker "$OUT/com.melodious.androidtv.mpk"
 OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
   sh "$SCRIPT_DIR/../tools/plugins/build_webos_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.webos.mpk"
 check_pin webos-worker "$OUT/com.melodious.webos.mpk"
@@ -368,7 +359,7 @@ check_pin dropbearmulti "$OUT/dropbearmulti"
 cd "$OUT"
 ln -sf dropbearmulti dropbear
 ln -sf dropbearmulti dropbearkey
-BIN_LIST="busybox-extra codex_androidtv codex_bt_pair_agent codex_bthid_keyboard codex_dhcpd codex_hal_ltcp codex_hbus codex_hubd codex_portal codex_usbeth codex_webui dropbearmulti plugin-service"
+BIN_LIST="busybox-extra codex_bt_pair_agent codex_bthid_keyboard codex_dhcpd codex_hal_ltcp codex_hbus codex_hubd codex_portal codex_usbeth codex_webui dropbearmulti plugin-service"
 # shellcheck disable=SC2086
 md5sum $BIN_LIST > MD5SUMS
 # shellcheck disable=SC2086

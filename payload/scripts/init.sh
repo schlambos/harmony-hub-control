@@ -165,11 +165,6 @@ if [ -x /data/codex/bin/codex_bthid_keyboard ]; then
   fi
 fi
 
-if [ -x /data/codex/androidtv_service.sh ]; then
-  # Network Android/Google TVs: keeps codex_androidtv running (one copy, respawned).
-  /data/codex/androidtv_service.sh >/dev/null 2>&1 &
-fi
-
 if [ -x /data/codex/ble_service.sh ]; then
   # W7 USB BLE dongle (6.18 + ENABLED=1 only; the service exits elsewhere).
   # Never blocks boot, Wi-Fi, hal or hci0.

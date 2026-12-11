@@ -28,7 +28,7 @@ BEARSSL_VERSION=0.6
 BEARSSL_SHA256=6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
 BUN_VERSION=1.3.14
 
-ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free codex_androidtv webos-worker codex_ble plugin-service"
+ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker codex_ble plugin-service"
 ALL_BINS="$ZIG_BINS busybox-extra dropbearmulti"
 
 usage() {
@@ -195,6 +195,7 @@ binary_path() {
   case "$1" in
     codex_flash_free) echo "payload/helpers/codex_flash_free" ;;
     webos-worker) echo "payload/plugins/com.melodious.webos.mpk" ;;
+    androidtv-worker) echo "payload/plugins/com.melodious.androidtv.mpk" ;;
     *) echo "payload/bin/$1" ;;
   esac
 }
@@ -329,25 +330,22 @@ build_one() {
         -o payload/helpers/codex_flash_free \
         payload/source/codex_flash_free.c
       ;;
-    codex_androidtv)
+    androidtv-worker)
+      # The Android TV device plugin: the worker executable packed with its manifest as
+      # an MPK1 (docs/PLUGINS.md), plus the stamp that tells an update the hub's copy is
+      # current. tools/plugins/build_androidtv_plugin.sh is the one place it lives.
       resolve_zig
       ensure_bearssl
-      echo "repin: building $_name..."
-      (
-        cd "$REPO_ROOT/build/tmp"
-        # shellcheck disable=SC2046
-        "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
-          -ffunction-sections -fdata-sections -Wl,--gc-sections \
-          -Ibearssl-$BEARSSL_VERSION/inc -Ibearssl-$BEARSSL_VERSION/src \
-          -o "$REPO_ROOT/payload/bin/$_name" "$REPO_ROOT/payload/source/$_name.c" \
-          $(find "bearssl-$BEARSSL_VERSION/src" -name '*.c' | LC_ALL=C sort)
-      )
+      echo "repin: building androidtv-worker..."
+      OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
+        sh "$REPO_ROOT/tools/plugins/build_androidtv_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
+        "$REPO_ROOT/payload/plugins/com.melodious.androidtv.mpk"
       ;;
     webos-worker)
       # The LG webOS TV device plugin: the worker executable packed with its
       # manifest as an MPK1 (docs/PLUGINS.md), plus the stamp that tells an update
-      # the hub's copy is current. Same recipe as codex_androidtv, minus the
-      # listener: tools/plugins/build_webos_plugin.sh is the one place it lives.
+      # the hub's copy is current. tools/plugins/build_webos_plugin.sh is the one
+      # place it lives.
       resolve_zig
       ensure_bearssl
       echo "repin: building webos-worker..."
@@ -581,8 +579,8 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/codex_portal.c) add_build codex_portal ;;
       payload/source/codex_usbeth.c) add_build codex_usbeth ;;
       payload/source/codex_flash_free.c) add_build codex_flash_free ;;
-      payload/source/codex_androidtv.c) add_build codex_androidtv ;;
       payload/source/webos_worker.c|payload/plugins/com.melodious.webos/*|tools/plugins/make_mpk.py|tools/plugins/build_webos_plugin.sh) add_build webos-worker ;;
+      payload/source/androidtv_worker.c|payload/plugins/com.melodious.androidtv/*|tools/plugins/build_androidtv_plugin.sh) add_build androidtv-worker ;;
       payload/source/codex_ble/*|build/build_codex_ble.sh) add_build codex_ble ;;
       build/discard-mips-pdr.ld)
         for _zb in $ZIG_BINS; do add_build "$_zb"; done
