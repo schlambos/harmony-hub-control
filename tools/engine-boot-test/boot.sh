@@ -44,7 +44,7 @@ if [ "${WEBUI:-0}" = 1 ]; then
   chmod 755 "$HUB"/data/codex/bin/codex_hbus.real
 fi
 
-export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203
+export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203 WEDGE WEDGE_PROBE_SECONDS
 exec unshare --user --map-root-user --mount --pid --net --fork sh -c '
 fail() { echo "FAIL $*" >> /out/verdict; }
 
@@ -75,6 +75,17 @@ if [ "${FW203:-0}" = 1 ]; then
   echo "192.168.77.1 ping.myharmony.com svcs.myharmony.com sus.dhg.myharmony.com" >> "$HUB"/etc/hosts
   FAKE_WIFI_DELAY_S=20 python3 /src/fake_hal.py > /out/fake-hal.log 2>&1 &
   python3 /src/fake_sus.py empty > /out/fake-sus.log 2>&1 &
+fi
+if [ "${WEDGE:-0}" = 1 ]; then
+  # Fake hal (Wi-Fi up after 6s so 8088 and discoveryTimer start cleanly first),
+  # fake SUS returning empty responses (forcing status 5), and a silent
+  # discovery server that wedges the engine once the short discovery cache
+  # expires (~16s).
+  ip addr add 192.168.77.1/24 dev eth0p
+  echo "192.168.77.1 ping.myharmony.com svcs.myharmony.com sus.dhg.myharmony.com" >> "$HUB"/etc/hosts
+  FAKE_WIFI_DELAY_S=6 python3 /src/fake_hal.py > /out/fake-hal.log 2>&1 &
+  python3 /src/fake_sus.py empty > /out/fake-sus.log 2>&1 &
+  python3 /src/fake_discovery_silent.py > /out/fake-discovery.log 2>&1 &
 fi
 
 mount -t proc proc "$HUB"/proc 2>/dev/null || mount --rbind /proc "$HUB"/proc
@@ -156,7 +167,16 @@ if [ "$ready" -eq 1 ] && [ "${FW203:-0}" = 1 ]; then
   grep -q "resetStatus: to 0 from 5" /out/engine.log || fail "fw203: engine log does not show resetStatus settling 5 -> 0"
 fi
 
-if [ "$ready" -eq 1 ]; then
+if [ "$ready" -eq 1 ] && [ "${WEDGE:-0}" = 1 ]; then
+  # #402/#377 discovery wedge: the Logitech discovery server accepts the TCP
+  # connection and never answers, and fake_sus.py empty forces status 5.
+  # Stage 1 measures the startup window; Stage 2 runs the real tool from a cold
+  # wedged hub with no manual step.
+  HUB="$HUB" HUB_ID="$HUB_ID" python3 -I /src/wedge_probe.py > /out/wedge-probe.log 2>&1 || fail "discovery-wedge: the settle/marker write was not processed inside the probe window (see wedge-summary.txt)"
+  HUB="$HUB" HUB_ID="$HUB_ID" ENGINE_PID="$ENGINE" python3 -I /src/wedge_root_test.py > /out/wedge-root.log 2>&1 || fail "discovery-wedge: root tool failed from a cold wedged hub (see wedge-root.log)"
+fi
+
+if [ "$ready" -eq 1 ] && [ "${WEDGE:-0}" != 1 ]; then
   hbus "harmony.automation?discover" "{\"gatewayType\":\"codexactivity\"}"
   hbus "harmony.automation?discover" "{\"gatewayType\":\"codexmqtt\"}"
   hbus "harmony.engine?getCurrentActivity" "{}"
@@ -189,7 +209,7 @@ fi
 # Any Lua error at load or in a task. The engine logs a dead task as
 # "ERROR ... TASK n [ file ] ERROR:file:line: message" plus a traceback.
 ENGINE_LOG_FOR_ERRORS=/out/engine.log
-if [ "${FW203:-0}" = 1 ]; then
+if [ "${FW203:-0}" = 1 ] || [ "${WEDGE:-0}" = 1 ]; then
   ENGINE_LOG_FOR_ERRORS=/out/engine-filtered.log
   grep -v -E "invalid_backup_status_5|backupStatus is 5|system_safecall_failed|softwareupdate.lua:[0-9]+: attempt to index field|stack traceback:" /out/engine.log > "$ENGINE_LOG_FOR_ERRORS" || true
 fi
@@ -206,7 +226,7 @@ for marker in \
     "codex activity restrictions installed"; do
   grep -q -F "$marker" /out/engine.log || fail "missing from the engine log: $marker"
 done
-if [ "${FW203:-0}" != 1 ]; then
+if [ "${FW203:-0}" != 1 ] && [ "${WEDGE:-0}" != 1 ]; then
   grep -q -F "codex software-update status settled for the offline boot" /out/engine.log || fail "missing from the engine log: codex software-update status settled for the offline boot"
 fi
 

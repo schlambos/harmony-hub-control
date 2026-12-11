@@ -337,12 +337,16 @@ result.
   (the earlier approach of deleting the staged OTA through
   `harmony.firmware?packageremove` was wrong: that command is apiLevel 5 and
   a provisioned hub denies it with `401.2`). A status of 2 is a real download
-  in progress and is left alone. If it still will not settle, block the hub's
-  internet access at your router (or DNS-block `*.myharmony.com`, not just
-  `sus.dhg.myharmony.com`), power-cycle the hub, and run this again while it
-  stays blocked — with no route out, the boot check settles in seconds. No
-  factory reset is needed for 203, and the WebSocket transport sees the same
-  203 because the gate is in the hub's engine, not the transport. On a hub
+  in progress and is left alone. If the hub stays at 203 after that settle or
+  stops answering (the service-discovery lookup wedged against Logitech's
+  servers), the tool restarts the hub automatically over XMPP or USB hbus,
+  waits for it to come back, polls port 8088 tightly, and fires the status,
+  settle and marker write back to back inside the startup window before the
+  discovery call hangs (up to 3 boot attempts). If every attempt fails, it
+  reports plainly that the hub is stuck waiting on Logitech's servers, that
+  nothing on the hub was changed, and to run setup again later. No factory
+  reset is needed for 203, and the WebSocket transport sees the same 203
+  because the gate is in the hub's engine, not the transport. On a hub
   running a Melodious build that predates the offline settle, the boot check
   never starts at all while the cloud blocker is on, so a restart does not
   clear it: update Melodious there, or use `--action usb-tde-enable`.

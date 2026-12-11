@@ -20,6 +20,7 @@
 #   sh tools/engine-boot-test/run.sh --keep DIR                 # keep the logs
 #   sh tools/engine-boot-test/run.sh --webui                    # also drive codex_webui
 #   sh tools/engine-boot-test/run.sh --fw203                    # stock-boot 203 wedge + settle (#402/#377)
+#   sh tools/engine-boot-test/run.sh --discovery-wedge          # silent discovery server + settle (#402/#377)
 #   sh tools/engine-boot-test/run.sh --webui-baseline DIR       # measure another build
 #
 # --webui starts the shipped MIPS codex_webui in the same sandbox, pointed at
@@ -57,6 +58,7 @@ NETSERVICESTARTER="$REPO_ROOT/payload/scripts/netservicestarter.lua"
 KEEP=""
 WEBUI=0
 FW203=0
+WEDGE=0
 BASELINE=0
 WEBUI_BIN="$REPO_ROOT/payload/bin/codex_webui"
 HBUS_BIN="$REPO_ROOT/payload/bin/codex_hbus"
@@ -66,10 +68,11 @@ while [ "$#" -gt 0 ]; do
     --keep) KEEP=$2; shift 2 ;;
     --webui) WEBUI=1; shift ;;
     --fw203) FW203=1; shift ;;
+    --discovery-wedge) WEDGE=1; shift ;;
     --webui-baseline)
       WEBUI=1; BASELINE=1
       WEBUI_BIN="$2/codex_webui"; HBUS_BIN="$2/codex_hbus"; shift 2 ;;
-    *) echo "usage: $0 [--netservicestarter FILE] [--keep DIR] [--webui | --webui-baseline DIR | --fw203]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--netservicestarter FILE] [--keep DIR] [--webui | --webui-baseline DIR | --fw203 | --discovery-wedge]" >&2; exit 2 ;;
   esac
 done
 
@@ -108,9 +111,17 @@ cp "$NETSERVICESTARTER" "$WORK/src/netservicestarter.lua"
 cp "$REPO_ROOT/payload/activity/codexactivity.lua" "$WORK/src/codexactivity.lua"
 cp "$REPO_ROOT/payload/mqtt/codexmqtt.lua" "$WORK/src/codexmqtt.lua"
 cp "$HBUS_BIN" "$WORK/src/codex_hbus"
-if [ "$FW203" -eq 1 ]; then
+if [ "$FW203" -eq 1 ] || [ "$WEDGE" -eq 1 ]; then
   cp "$HERE/fw203/fake_hal.py" "$WORK/src/fake_hal.py"
   cp "$HERE/fw203/fake_sus.py" "$WORK/src/fake_sus.py"
+fi
+if [ "$WEDGE" -eq 1 ]; then
+  cp "$HERE/fw203/fake_discovery_silent.py" "$WORK/src/fake_discovery_silent.py"
+  cp "$HERE/fw203/wedge_probe.py" "$WORK/src/wedge_probe.py"
+  cp "$HERE/fw203/wedge_root_test.py" "$WORK/src/wedge_root_test.py"
+  cp "$REPO_ROOT/tools/hub-root/harmony_xmpp_root_shell.py" "$WORK/src/harmony_xmpp_root_shell.py"
+  cp "$REPO_ROOT/tools/hub-root/harmony_usb_bridge.py" "$WORK/src/harmony_usb_bridge.py"
+  cp "$REPO_ROOT/tools/hub-root/dropbearmulti" "$WORK/src/dropbearmulti"
 fi
 if [ "$WEBUI" -eq 1 ]; then
   [ -f "$WEBUI_BIN" ] && [ -f "$HBUS_BIN" ] || { echo "FAIL: $WEBUI_BIN or $HBUS_BIN is missing" >&2; exit 1; }
@@ -124,6 +135,9 @@ fi
 HUB_ID=12345678
 mkdir -p "$WORK/seed/resources" "$WORK/seed/codex" "$WORK/seed/luaworks/provision"
 cp "$REPO_ROOT"/tools/hub-emu/seed/resources/*.json "$WORK/seed/resources/"
+if [ "$WEDGE" -eq 1 ]; then
+  printf '{"enableXMPP":1}\n' > "$WORK/seed/resources/AutomationConfig.json"
+fi
 {
   printf '{'
   sep=""
@@ -142,6 +156,14 @@ if [ "$FW203" -eq 1 ]; then
   echo 0 > "$WORK/seed/codex/cloud_blocker.conf"
   mkdir -p "$WORK/seed/discovery"
   cp "$HERE/fw203/RuntimeConfig.json" "$WORK/seed/discovery/RuntimeConfig.json"
+elif [ "$WEDGE" -eq 1 ]; then
+  # Stock-like boot with fake SUS forcing status 5 and a short-lived
+  # discovery cache (maxAge=11s, loaded at t=5s -> expires at t=16s) so the
+  # engine answers on 8088 for ~10s after status 5 is forced and then wedges
+  # against fake_discovery_silent.py.
+  echo 0 > "$WORK/seed/codex/cloud_blocker.conf"
+  mkdir -p "$WORK/seed/discovery"
+  sed 's/"maxAge":86400/"maxAge":11/' "$HERE/fw203/RuntimeConfig.json" > "$WORK/seed/discovery/RuntimeConfig.json"
 else
   echo 1 > "$WORK/seed/codex/cloud_blocker.conf"
 fi
@@ -156,7 +178,8 @@ docker run --rm --network none \
   --cap-add SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
   --security-opt systempaths=unconfined \
   -e READY_TIMEOUT="${READY_TIMEOUT:-90}" -e SETTLE_SECONDS="${SETTLE_SECONDS:-6}" \
-  -e WEBUI="$WEBUI" -e BASELINE="$BASELINE" -e FW203="$FW203" \
+  -e WEBUI="$WEBUI" -e BASELINE="$BASELINE" -e FW203="$FW203" -e WEDGE="$WEDGE" \
+  -e WEDGE_PROBE_SECONDS="${WEDGE_PROBE_SECONDS:-480}" \
   -v "$ROOTFS:/rootfs:ro" -v "$WORK/src:/src:ro" -v "$WORK/seed:/seed:ro" -v "$WORK/out:/out" \
   -v "$HERE/boot.sh:/boot.sh:ro" \
   "$IMAGE" sh /boot.sh || rc=$?
@@ -171,6 +194,10 @@ if [ "$rc" -eq 0 ]; then
   if [ "$FW203" -eq 1 ]; then
     echo "ok: fw203: the stock check wedged at status 5 offline (203), and the local settle check returned it to 0 (marker write 200)"
     cat "$WORK/out/fw.log" 2>/dev/null | grep "^---" || true
+  fi
+  if [ "$WEDGE" -eq 1 ]; then
+    echo "ok: discovery-wedge: with the discovery server accepting TCP and never answering, the settle was processed and the marker write landed (200)"
+    cat "$WORK/out/wedge-summary.txt" 2>/dev/null || true
   fi
   echo "ok: the stock engine booted with our Lua, loaded codexactivity and codexmqtt, and answered"
   if [ "$WEBUI" -eq 1 ]; then
@@ -192,6 +219,13 @@ fi
 if [ -f "$WORK/out/fw.log" ]; then
   echo "--- fw203 probe"
   cut -c1-300 "$WORK/out/fw.log"
+fi
+if [ -f "$WORK/out/wedge-summary.txt" ]; then
+  echo "--- discovery-wedge probe"
+  cat "$WORK/out/wedge-summary.txt"
+  [ -f "$WORK/out/wedge-timeline.jsonl" ] && cut -c1-300 "$WORK/out/wedge-timeline.jsonl" | tail -n 30
+  [ -f "$WORK/out/fake-discovery.log" ] && cut -c1-300 "$WORK/out/fake-discovery.log"
+  [ -f "$WORK/out/wedge-root.log" ] && tail -n 40 "$WORK/out/wedge-root.log" | cut -c1-300
 fi
 if [ -f "$WORK/out/hbus.log" ]; then
   echo "--- codex_hbus"

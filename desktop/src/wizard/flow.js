@@ -1034,6 +1034,9 @@
       return "Melodious finished installing, but your hub hasn't answered on the local network yet. Wait a minute for it to finish restarting on Wi-Fi, then click Try Again.";
     }
 
+    if (/stuck waiting on Logitech's servers/i.test(rawErr)) {
+      return "Your hub is stuck waiting on Logitech's servers and did not clear in time. Nothing on the hub was changed — please run setup again later.";
+    }
     if (wedged) {
       return "Unplug the USB cable from your computer for 15 seconds, plug it back in, wait about 3 minutes for the light to settle, then click Try Again.";
     }

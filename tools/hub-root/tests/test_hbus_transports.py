@@ -224,7 +224,7 @@ class HbusTransportTests(unittest.TestCase):
         xmpp = Mock(spec=lan.XmppTransport)
         closed = lan.XmppResponse("", "594", "production", "")
         err203 = SystemExit("write /etc/tdeenable failed: code=203 error=Firmware download in progress")
-        with patch.object(lan, "tde_readback", return_value=(False, closed)), patch.object(lan, "log_put", side_effect=err203), patch.object(lan, "settle_fw_download_status", return_value=False), patch.object(lan, "reopen_xmpp_after_app_restart"), patch.object(lan, "collect_hub_ids", return_value=[]), patch.object(lan.time, "sleep"), patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 1), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+        with patch.object(lan, "tde_readback", return_value=(False, closed)), patch.object(lan, "log_put", side_effect=err203), patch.object(lan, "settle_fw_download_status", return_value=False), patch.object(lan, "read_fw_status_info", return_value=self._fw_info(2)), patch.object(lan, "reopen_xmpp_after_app_restart"), patch.object(lan, "collect_hub_ids", return_value=[]), patch.object(lan.time, "sleep"), patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 1), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx:
             lan.open_tde_gate(xmpp, "192.0.2.1", 5222, 8088, "domain", "")
         self.assertIn("no factory reset is needed for 203", str(ctx.exception).lower())
 
@@ -242,13 +242,155 @@ class HbusTransportTests(unittest.TestCase):
         adapter = lan.JsonRootTransport(Mock())
         closed = lan.XmppResponse("", "594", "production", "")
         err203 = SystemExit("write /etc/tdeenable failed: code=203 error=Firmware download in progress")
-        with patch.object(lan, "tde_readback", return_value=(False, closed)), patch.object(lan, "log_put", side_effect=err203), patch.object(lan.time, "sleep"), patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 2), patch.object(lan, "FW_DOWNLOAD_WAIT_SECONDS", 1), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+        with patch.object(lan, "tde_readback", return_value=(False, closed)), patch.object(lan, "log_put", side_effect=err203), patch.object(lan, "read_fw_status_info", return_value=self._fw_info(2)), patch.object(lan.time, "sleep"), patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 2), patch.object(lan, "FW_DOWNLOAD_WAIT_SECONDS", 1), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx:
             lan.open_tde_gate(adapter, "unused", 5222, 8088, "domain", "")
         msg = str(ctx.exception)
         self.assertIn("203", msg)
         self.assertIn("setup.firmware?status", msg)
         self.assertIn("tempOta", msg)
         self.assertIn("no factory reset is needed for 203", msg.lower())
+
+    def test_melodious_hub_with_tde_already_open_is_unaffected(self):
+        xmpp = Mock(spec=lan.XmppTransport)
+        opened = lan.XmppResponse("", "200", "OK", "1")
+        with (
+            patch.object(lan, "tde_readback", return_value=(True, opened)),
+            patch.object(lan, "log_put", side_effect=AssertionError),
+            patch.object(lan, "settle_fw_download_status", side_effect=AssertionError),
+            patch.object(lan, "recover_from_wedged_boot", side_effect=AssertionError),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            lan.open_tde_gate(xmpp, "192.0.2.1", 5222, 8088, "domain", "")
+
+    def test_reboot_race_succeeds_on_first_second_and_third_boot(self):
+        for winning_boot in (1, 2, 3):
+            with self.subTest(winning_boot=winning_boot):
+                xmpp = Mock(spec=lan.XmppTransport)
+                outcomes = ["wedged"] * (winning_boot - 1) + ["opened"]
+                with (
+                    patch.object(lan, "_quick_hub_ids_http", return_value=["12345678"]),
+                    patch.object(lan, "_restart_hub_for_wedge_recovery", return_value=True) as restart,
+                    patch.object(lan, "_wait_for_hub_reboot_and_port", return_value=True) as wait_up,
+                    patch.object(lan, "_race_boot_window", side_effect=outcomes) as race,
+                    patch.object(lan, "wait_for_port", return_value=True),
+                    contextlib.redirect_stdout(io.StringIO()) as out,
+                ):
+                    result = lan.recover_from_wedged_boot(xmpp, "192.0.2.1", 5222, 8088, "domain", "12345678")
+                self.assertEqual(result, "opened")
+                self.assertEqual(restart.call_count, winning_boot)
+                self.assertEqual(wait_up.call_count, winning_boot)
+                self.assertEqual(race.call_count, winning_boot)
+                xmpp.open.assert_called_once()
+                self.assertIn(f"boot {winning_boot}/3", out.getvalue())
+
+    def test_reboot_race_exhausted_reports_plain_failure_message(self):
+        xmpp = Mock(spec=lan.XmppTransport)
+        closed = lan.XmppResponse("", "594", "production", "")
+        err203 = SystemExit("write /etc/tdeenable failed: code=203 error=Firmware download in progress")
+        with (
+            patch.object(lan, "tde_readback", return_value=(False, closed)),
+            patch.object(lan, "log_put", side_effect=err203),
+            patch.object(lan, "settle_fw_download_status", return_value=False),
+            patch.object(lan, "read_fw_status_info", return_value=self._fw_info(5)),
+            patch.object(lan, "_quick_hub_ids_http", return_value=["12345678"]),
+            patch.object(lan, "_restart_hub_for_wedge_recovery", return_value=True) as restart,
+            patch.object(lan, "_wait_for_hub_reboot_and_port", return_value=True),
+            patch.object(lan, "_race_boot_window", return_value="wedged"),
+            patch.object(lan.time, "sleep"),
+            patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 1),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            lan.open_tde_gate(xmpp, "192.0.2.1", 5222, 8088, "domain", "12345678")
+        self.assertEqual(restart.call_count, 3)
+        msg = str(ctx.exception)
+        self.assertIn("stuck waiting on logitech's servers", msg.lower())
+        self.assertIn("nothing on the hub was changed", msg.lower())
+        self.assertIn("run setup again later", msg.lower())
+
+    def test_open_tde_gate_enters_reboot_race_when_hub_stops_answering(self):
+        xmpp = Mock(spec=lan.XmppTransport)
+        with (
+            patch.object(lan, "tde_readback", side_effect=TimeoutError("timed out")),
+            patch.object(lan, "recover_from_wedged_boot", return_value="opened") as recover,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            lan.open_tde_gate(xmpp, "192.0.2.1", 5222, 8088, "domain", "12345678")
+        recover.assert_called_once()
+
+    def test_race_boot_window_fires_status_settle_marker_back_to_back(self):
+        ws_calls = []
+
+        class FakeWs:
+            def __init__(self, host, hub_id, port, domain):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                ws_calls.append((cmd, params))
+                if cmd == "setup.firmware?status":
+                    status = 0 if any(c[0] == "setup.firmware?check" for c in ws_calls) else 5
+                    return {"code": "200", "data": {"status": status, "packages": {"caseta": {"status": 0}}}}
+                if cmd == "setup.firmware?check":
+                    return {"code": "200", "data": {"status": 0}}
+                if cmd == "harmony.log?put":
+                    return {"code": "200", "data": {"errorCode": "200"}}
+                if cmd == "connect.jsonfiletransfer?get":
+                    return {"code": "200", "data": "1\n"}
+                raise AssertionError(cmd)
+
+        with patch.object(lan, "WebSocketTransport", FakeWs), patch.object(lan.time, "sleep"):
+            outcome = lan._race_boot_window("192.0.2.1", 8088, "domain", ["12345678"])
+        self.assertEqual(outcome, "opened")
+        self.assertEqual(
+            [c[0] for c in ws_calls],
+            [
+                "setup.firmware?status",
+                "setup.firmware?check",
+                "setup.firmware?status",
+                "harmony.log?put",
+                "connect.jsonfiletransfer?get",
+            ],
+        )
+        self.assertEqual(ws_calls[1][1], {"caller": "packagemgr", "retryCount": 0, "package": ["caseta"]})
+
+    def test_restart_helper_uses_usb_raw_reboot_when_hbus_wedged(self):
+        usb_backend = Mock()
+        usb_backend.bridge = Mock(args=Mock())
+        usb_backend.call.side_effect = TimeoutError("USB hbus timed out")
+        adapter = lan.JsonRootTransport(usb_backend)
+        with patch.object(lan, "_usb_raw_reboot", return_value=True) as raw_reboot, contextlib.redirect_stdout(io.StringIO()):
+            sent = lan._restart_hub_for_wedge_recovery(adapter, "", 8088, "domain", [], usb_args=usb_backend.bridge.args)
+        self.assertTrue(sent)
+        raw_reboot.assert_called_once()
+
+    def test_no_tool_203_or_wedge_message_suggests_router_dns_firewall_or_power_cycle(self):
+        forbidden = ("router", "dns", "firewall", "power-cycle", "power cycle", "unplug", "myharmony")
+        samples = [
+            lan.FW_DOWNLOAD_203_GUIDANCE,
+            lan.FW_WEDGE_FAILED_MESSAGE,
+        ]
+        # Capture all 203 / 594 / wedge SystemExit messages from open_tde_gate
+        closed = lan.XmppResponse("", "594", "production", "")
+        err203 = SystemExit("write /etc/tdeenable failed: code=203 error=Firmware download in progress")
+        for transport in (Mock(spec=lan.XmppTransport), lan.JsonRootTransport(Mock())):
+            with (
+                patch.object(lan, "tde_readback", return_value=(False, closed)),
+                patch.object(lan, "log_put", side_effect=err203),
+                patch.object(lan, "settle_fw_download_status", return_value=False),
+                patch.object(lan, "read_fw_status_info", return_value=self._fw_info(2)),
+                patch.object(lan, "reopen_xmpp_after_app_restart"),
+                patch.object(lan, "collect_hub_ids", return_value=[]),
+                patch.object(lan.time, "sleep"),
+                patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 1),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    lan.open_tde_gate(transport, "192.0.2.1", 5222, 8088, "domain", "")
+                samples.append(str(ctx.exception))
+        for msg in samples:
+            low = msg.lower()
+            for term in forbidden:
+                self.assertNotIn(term, low, f"Forbidden guidance term {term!r} found in: {msg!r}")
 
     def test_empty_marker_still_empty_reports_gate_open(self):
         adapter = lan.JsonRootTransport(Mock())

@@ -1531,6 +1531,57 @@ class WizardBridgeTests(unittest.TestCase):
         self.assertIsInstance(settle.call_args.args[0], lan.JsonRootTransport)
         self.assertEqual(calls["probe"], 2)
 
+    def test_usb_log_writer_wait_triggers_reboot_race_when_203_persists(self) -> None:
+        class Still203Hbus:
+            def __init__(self, _args):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                return {"id": "1", "code": 200, "data": {"errorCode": "203", "errorString": "Firmware download in progress"}}
+
+        events: list[dict] = []
+        with (
+            patch.object(usb, "UsbHbusTransport", side_effect=Still203Hbus),
+            patch.object(lan, "settle_fw_download_status", return_value=False),
+            patch.object(lan, "read_fw_status_info", return_value={"status": 5, "package": "caseta", "busy_packages": []}),
+            patch.object(lan, "recover_from_wedged_boot", return_value="opened") as recover,
+            patch.object(wb.time, "sleep"),
+        ):
+            ready, err = wb.wait_for_usb_log_writer_ready(
+                usb.parse_args([]), timeout_s=30.0, mask=True, emit=events.append
+            )
+        self.assertTrue(ready)
+        self.assertIsNone(err)
+        recover.assert_called_once()
+
+    def test_usb_log_writer_wait_exhausted_reports_plain_message_without_dns_or_power_cycle(self) -> None:
+        class Still203Hbus:
+            def __init__(self, _args):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                return {"id": "1", "code": 200, "data": {"errorCode": "203", "errorString": "Firmware download in progress"}}
+
+        events: list[dict] = []
+        with (
+            patch.object(usb, "UsbHbusTransport", side_effect=Still203Hbus),
+            patch.object(lan, "settle_fw_download_status", return_value=False),
+            patch.object(lan, "read_fw_status_info", return_value={"status": 5, "package": "caseta", "busy_packages": []}),
+            patch.object(lan, "recover_from_wedged_boot", side_effect=SystemExit(lan.FW_WEDGE_FAILED_MESSAGE)),
+            patch.object(wb.time, "sleep"),
+        ):
+            ready, err = wb.wait_for_usb_log_writer_ready(
+                usb.parse_args([]), timeout_s=30.0, mask=True, emit=events.append
+            )
+        self.assertFalse(ready)
+        assert err is not None
+        msg = err["error"].lower()
+        self.assertIn("stuck waiting on logitech's servers", msg)
+        self.assertIn("nothing on the hub was changed", msg)
+        self.assertIn("run setup again later", msg)
+        for term in ("router", "dns", "firewall", "power-cycle", "power cycle", "unplug", "myharmony"):
+            self.assertNotIn(term, msg)
+
 
 if __name__ == "__main__":
     unittest.main()
