@@ -1,5 +1,6 @@
 /*
- * codex_webos — Native LG webOS TV network control for Melodious.
+ * webos_worker — Native LG webOS TV network control for Melodious, as a
+ * device-plugin worker (docs/PLUGINS.md, package com.melodious.webos).
  *
  * Speaks LG webOS SSAP over WebSocket (wss://<tv>:3001 with BearSSL TLS 1.2
  * and self-signed cert support, with automatic fallback to ws://<tv>:3000 for
@@ -14,13 +15,26 @@
  *   fall back to ws:3000, remember what worked) while allowing explicit "wss"
  *   or "ws" covers all generations over one BearSSL + RFC 6455 client.
  *
+ * Worker contract (this is NOT a daemon any more):
+ *   - The hub starts one copy as an unprivileged user inside an empty chroot
+ *     (no /proc, no /dev, no /data) and talks to it over the inherited
+ *     AF_UNIX socket on fd 3: 4-byte big-endian length + JSON.
+ *   - The old HTTP listener on 127.0.0.1:8096 is gone. The engine's legacy
+ *     {"device","command"} POSTs are answered by plugin-service's compatibility
+ *     ingress and arrive here as `send`; the web app's /api/webos/... routes
+ *     arrive as `pair.*`, `settings.*`, `unpair`, `action` and `state.get`.
+ *   - tvs.tsv (which holds the pairing client-keys) lives in the hub's plugin
+ *     vault and is read and written only through the brokered vault.get /
+ *     vault.set calls. The worker never opens a file.
+ *   - Wake-on-LAN and ARP are brokered (system.wol, system.arp): a worker
+ *     without privileges cannot bind to an interface or read /proc.
+ *   - The chroot has no /dev/urandom, so the hub's `hello` entropy seeds the
+ *     worker's PRNG and every TLS context (BearSSL would otherwise fail with
+ *     BR_ERR_NO_RANDOM).
+ *
  * Security:
- *   - Listens on 127.0.0.1 only (default port 8096). codex_webui proxies
- *     authenticated, same-origin /api/webos/... requests to it; the Harmony
- *     engine posts {"device":"<tv id>","command":"<Name>"} to /cmd.
- *   - Pairing client-keys are persisted ONLY in <dir>/tvs.tsv (mode 0600,
- *     atomic write-and-rename). They are NEVER logged, printed, or returned in
- *     any HTTP response or error message (masked as paired: true|false).
+ *   - Pairing client-keys are NEVER logged, printed, or returned in any reply
+ *     or error message (masked as paired: true|false).
  *   - Wake-on-LAN is restricted strictly to the configured TV MAC address.
  *   - Pointer socketPath URLs are validated to match the TV's own IPv4 host.
  *
@@ -32,8 +46,6 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
-#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -60,10 +72,8 @@
 #define TV_ID_PREFIX "webos"
 #define TV_ID_MAX 24
 #define CLIENT_KEY_MAX 128
-#define ENGINE_PORT 8096
 #define DEFAULT_WS_PORT 3000
 #define DEFAULT_WSS_PORT 3001
-#define LOG_CAP (64 * 1024)
 #define WS_RX_INIT 16384
 #define WS_RX_MAX (128 * 1024)
 /* Receive buffer cap: one maximal frame plus the partial frame/TLS record after it. */
@@ -78,83 +88,30 @@
 
 /* ================================================================== options, log */
 
-static const char *opt_dir = "/data/codex/webos";
-static const char *opt_listen = "127.0.0.1";
-static int opt_port = ENGINE_PORT;
+/* The supervisor starts the worker with no arguments. These exist so an
+ * offline test can point it at a fake TV on other ports (the same flags the old
+ * daemon had); tvs.tsv never stored ports, so a restart goes back to these. */
 static int opt_ws_port = DEFAULT_WS_PORT;
 static int opt_wss_port = DEFAULT_WSS_PORT;
-static const char *opt_log = NULL;
 static int opt_verbose = 0;
-static FILE *logf;
 
+/* The worker's stderr is /dev/null under the supervisor, so this only shows in
+ * offline tests that run it by hand. Never pass a client-key to it. */
 static void logmsg(const char *fmt, ...) {
-	if (!logf) logf = stderr;
-	if (opt_log && logf != stderr && ftell(logf) > LOG_CAP) {
-		FILE *f = freopen(opt_log, "w", logf);
-		if (!f) logf = stderr;
-	}
-	struct timeval tv;
-	gettimeofday(&tv, NULL);
-	struct tm tm;
-	gmtime_r(&tv.tv_sec, &tm);
-	fprintf(logf, "%04d-%02d-%02d %02d:%02d:%02d codex_webos: ", tm.tm_year + 1900, tm.tm_mon + 1,
-	        tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+	if (!opt_verbose) return;
 	va_list ap;
 	va_start(ap, fmt);
-	vfprintf(logf, fmt, ap);
+	fputs("webos_worker: ", stderr);
+	vfprintf(stderr, fmt, ap);
 	va_end(ap);
-	fputc('\n', logf);
-	fflush(logf);
+	fputc('\n', stderr);
 }
-#define DBG(...) do { if (opt_verbose) logmsg(__VA_ARGS__); } while (0)
+#define DBG(...) logmsg(__VA_ARGS__)
 
 static long long now_ms(void) {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-static void path_in_dir(char *out, size_t cap, const char *name) {
-	snprintf(out, cap, "%s/%s", opt_dir, name);
-}
-
-static unsigned char *read_file(const char *path, size_t *len) {
-	FILE *f = fopen(path, "rb");
-	if (!f) return NULL;
-	unsigned char *buf = NULL;
-	size_t cap = 0, n = 0;
-	for (;;) {
-		if (n == cap) {
-			cap = cap ? cap * 2 : 2048;
-			unsigned char *nb = realloc(buf, cap);
-			if (!nb) { free(buf); fclose(f); return NULL; }
-			buf = nb;
-		}
-		size_t r = fread(buf + n, 1, cap - n, f);
-		if (r == 0) break;
-		n += r;
-	}
-	fclose(f);
-	*len = n;
-	return buf;
-}
-
-static int write_file_atomic(const char *path, const void *data, size_t len, mode_t mode) {
-	char tmp[320];
-	snprintf(tmp, sizeof tmp, "%s.codex-new", path);
-	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
-	if (fd < 0) return -1;
-	const unsigned char *p = data;
-	while (len) {
-		ssize_t w = write(fd, p, len);
-		if (w <= 0) { close(fd); unlink(tmp); return -1; }
-		p += w;
-		len -= (size_t)w;
-	}
-	fsync(fd);
-	close(fd);
-	if (rename(tmp, path) < 0) { unlink(tmp); return -1; }
-	return 0;
 }
 
 static void secure_zero(void *p, size_t n) {
@@ -164,22 +121,16 @@ static void secure_zero(void *p, size_t n) {
 
 /* ================================================================== random, base64, hex */
 
+/* Seeded from the hub's `hello` entropy: the jail has no /dev/urandom. Until
+ * hello arrives (or if a minor-0 hub sends none) the clock and PID are mixed
+ * in so the generator is never empty; that is enough for WebSocket nonces and
+ * masks, which are not secrets. */
 static br_hmac_drbg_context global_rng;
 static int rng_ready = 0;
 
 static void rng_init(void) {
 	if (rng_ready) return;
 	br_hmac_drbg_init(&global_rng, &br_sha256_vtable, NULL, 0);
-	br_prng_seeder seeder = br_prng_seeder_system(NULL);
-	if (!seeder || !seeder(&global_rng.vtable)) {
-		unsigned char seed[32];
-		int fd = open("/dev/urandom", O_RDONLY);
-		if (fd >= 0) {
-			(void)!read(fd, seed, sizeof seed);
-			close(fd);
-			br_hmac_drbg_update(&global_rng, seed, sizeof seed);
-		}
-	}
 	struct timeval tv;
 	gettimeofday(&tv, NULL);
 	pid_t pid = getpid();
@@ -216,6 +167,36 @@ static size_t b64_encode(char *out, const unsigned char *in, size_t len) {
 	}
 	out[o] = 0;
 	return o;
+}
+
+static int b64_val(int c) {
+	if (c >= 'A' && c <= 'Z') return c - 'A';
+	if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+	if (c >= '0' && c <= '9') return c - '0' + 52;
+	if (c == '+') return 62;
+	if (c == '/') return 63;
+	return -1;
+}
+
+/* RFC 4648 decode of the vault's base64 envelope. 0 on success. */
+static int b64_decode(const char *in, size_t len, unsigned char *out, size_t cap, size_t *outlen) {
+	size_t o = 0;
+	unsigned acc = 0;
+	int bits = 0;
+	for (size_t i = 0; i < len; i++) {
+		if (in[i] == '=') break;
+		int v = b64_val((unsigned char)in[i]);
+		if (v < 0) return -1;
+		acc = (acc << 6) | (unsigned)v;
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			if (o >= cap) return -1;
+			out[o++] = (unsigned char)((acc >> bits) & 0xff);
+		}
+	}
+	*outlen = o;
+	return 0;
 }
 
 /* ================================================================== validation helpers */
@@ -673,6 +654,13 @@ static int ws_open(struct ws_conn *c, const char *host, int port, const char *pa
 
 	if (use_tls) {
 		ssl_profile(&c->cc);
+		/* No /dev/urandom in the jail: without this the handshake fails with
+		 * BR_ERR_NO_RANDOM. br_ssl_client_zero() above wiped the context, so
+		 * every connection needs its own injection. */
+		unsigned char entropy[32];
+		random_bytes(entropy, sizeof entropy);
+		br_ssl_engine_inject_entropy(&c->cc.eng, entropy, sizeof entropy);
+		secure_zero(entropy, sizeof entropy);
 		memset(&c->x509, 0, sizeof c->x509);
 		c->x509.vtable = &any_x509_vtable;
 		br_ssl_engine_set_x509(&c->cc.eng, &c->x509.vtable);
@@ -978,93 +966,20 @@ static short ws_events(const struct ws_conn *c) {
 	return ev;
 }
 
-/* ================================================================== Wake-on-LAN */
+/* ================================================================== Wake-on-LAN, ARP (brokered) */
 
-static void arp_lookup(const char *host, char *mac, size_t cap) {
-	FILE *f = fopen("/proc/net/arp", "r");
-	if (!f) return;
-	char line[256];
-	while (fgets(line, sizeof line, f)) {
-		char ip[32], hw[32], norm[18];
-		if (sscanf(line, "%31s %*s %*s %31s", ip, hw) == 2 && !strcmp(ip, host) &&
-		    normalize_mac(hw, norm) == 0 && norm[0]) {
-			snprintf(mac, cap, "%s", norm);
-			break;
-		}
-	}
-	fclose(f);
-}
-
-static int wol_sendto(int fd, const unsigned char *pkt, size_t len, struct in_addr dst) {
-	struct sockaddr_in sa;
-	memset(&sa, 0, sizeof sa);
-	sa.sin_family = AF_INET;
-	sa.sin_addr = dst;
-	int sent = 0;
-	for (int port = 7; port <= 9; port += 2) {
-		sa.sin_port = htons((uint16_t)port);
-		for (int k = 0; k < 2; k++)
-			if (sendto(fd, pkt, len, 0, (struct sockaddr *)&sa, sizeof sa) == (ssize_t)len) sent = 1;
-	}
-	return sent;
-}
-
-static int wol_send_on(const char *ifname, const unsigned char *pkt, size_t len, struct in_addr dst) {
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) return 0;
-	int one = 1;
-	setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
-#ifdef SO_BINDTODEVICE
-	setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ifname, (socklen_t)strlen(ifname) + 1);
-#else
-	(void)ifname;
-#endif
-	int sent = wol_sendto(fd, pkt, len, dst);
-	close(fd);
-	return sent;
-}
+/* Both go through the hub: an unprivileged worker can neither bind a socket
+ * to an interface nor read /proc/net/arp. The calls are asynchronous and the
+ * answers are only used to log and to learn a missing MAC. */
+struct tv;
+static void broker_wol(const char *mac);
+static void broker_arp(struct tv *t);
 
 static int send_wol(const char *mac) {
 	char norm[18];
 	if (normalize_mac(mac, norm) < 0 || !norm[0]) return 0;
-	unsigned m[6];
-	if (sscanf(norm, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6) return 0;
-	unsigned char pkt[102];
-	memset(pkt, 0xff, 6);
-	for (int i = 0; i < 16; i++)
-		for (int j = 0; j < 6; j++)
-			pkt[6 + i * 6 + j] = (unsigned char)m[j];
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) return 0;
-	int one = 1;
-	setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
-	char via[200] = "";
-	size_t used = 0;
-	struct ifaddrs *ifs = NULL;
-	if (getifaddrs(&ifs) == 0) {
-		for (struct ifaddrs *a = ifs; a; a = a->ifa_next) {
-			if (!a->ifa_name || !a->ifa_addr || a->ifa_addr->sa_family != AF_INET || !a->ifa_broadaddr) continue;
-			if (!(a->ifa_flags & IFF_UP) || !(a->ifa_flags & IFF_RUNNING) || !(a->ifa_flags & IFF_BROADCAST) ||
-			    (a->ifa_flags & IFF_LOOPBACK)) continue;
-			struct in_addr b = ((struct sockaddr_in *)a->ifa_broadaddr)->sin_addr;
-			if (b.s_addr == htonl(INADDR_BROADCAST) || b.s_addr == 0) continue;
-			if (wol_send_on(a->ifa_name, pkt, sizeof pkt, b) && used + 40 < sizeof via)
-				used += (size_t)snprintf(via + used, sizeof via - used, "%s%s (%.15s)",
-				                         used ? ", " : "", inet_ntoa(b), a->ifa_name);
-		}
-		freeifaddrs(ifs);
-	}
-	struct in_addr all = { htonl(INADDR_BROADCAST) };
-	int global = wol_sendto(fd, pkt, sizeof pkt, all);
-	int err = errno;
-	close(fd);
-	if (used || global) {
-		logmsg("sent Wake-on-LAN to %s via %s%s%s", norm, via, used && global ? ", " : "",
-		       global ? "255.255.255.255" : "");
-		return 1;
-	}
-	logmsg("Wake-on-LAN to %s failed: %s", norm, strerror(err));
-	return 0;
+	broker_wol(norm);
+	return 1;
 }
 
 /* ================================================================== SSAP register payload */
@@ -1187,6 +1102,12 @@ struct tv {
 	long long next_attempt, last_wol, waking_until;
 	int backoff;
 	unsigned long cmds, connects;
+
+	/* state.changed bookkeeping: set whenever anything a client shows changed. */
+	int dirty;
+	long long last_event;
+	int arp_asked;
+	char last_snap[640];
 };
 
 static struct tv tvs[MAX_TVS];
@@ -1220,36 +1141,31 @@ static void make_tv_id(char out[TV_ID_MAX]) {
 	}
 }
 
-static int tvs_save(void) {
-	mkdir(opt_dir, 0700);
-	char path[320];
-	path_in_dir(path, sizeof path, "tvs.tsv");
-	char buf[MAX_TVS * 384];
+/* tvs.tsv is the plugin vault's one record: id, host, mac, proto, name,
+ * client-key per line. Saving is asynchronous (brokered vault.set); callers that
+ * must report the outcome wait for save_acked() (see the IPC section). */
+static unsigned tvs_request_save(void);
+static void pair_save_done(int ok);
+
+static size_t tvs_serialize(char *buf, size_t cap) {
 	size_t n = 0;
 	for (int i = 0; i < MAX_TVS; i++) {
 		struct tv *t = &tvs[i];
 		if (!t->used) continue;
-		n += (size_t)snprintf(buf + n, sizeof buf - n, "%s\t%s\t%s\t%s\t%s\t%s\n",
-		                      t->id, t->host,
-		                      t->mac[0] ? t->mac : "-",
-		                      PROTO_NAMES[t->proto],
-		                      t->name[0] ? t->name : "LG webOS TV",
-		                      t->client_key[0] ? t->client_key : "-");
+		int w = snprintf(buf + n, cap - n, "%s\t%s\t%s\t%s\t%s\t%s\n",
+		                 t->id, t->host,
+		                 t->mac[0] ? t->mac : "-",
+		                 PROTO_NAMES[t->proto],
+		                 t->name[0] ? t->name : "LG webOS TV",
+		                 t->client_key[0] ? t->client_key : "-");
+		if (w < 0 || (size_t)w >= cap - n) break;
+		n += (size_t)w;
 	}
-	int rc = write_file_atomic(path, buf, n, 0600);
-	secure_zero(buf, sizeof buf);
-	return rc;
+	return n;
 }
 
-static void tvs_load(void) {
-	char path[320];
-	path_in_dir(path, sizeof path, "tvs.tsv");
-	size_t len = 0;
-	char *text = (char *)read_file(path, &len);
-	if (!text) return;
-	text = realloc(text, len + 1);
-	if (!text) return;
-	text[len] = 0;
+/* Parse a tvs.tsv image (NUL-terminated, modified in place). */
+static void tvs_parse(char *text) {
 	char *save = NULL;
 	for (char *line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
 		char *f[6] = {0};
@@ -1281,11 +1197,10 @@ static void tvs_load(void) {
 		t->used = 1;
 		t->backoff = 1000;
 		t->volume = -1;
+		t->dirty = 1;
 		logmsg("loaded TV %s (%s) at %s (paired=%s)", t->id, t->name, t->host,
 		       t->client_key[0] ? "yes" : "no");
 	}
-	secure_zero(text, len);
-	free(text);
 }
 
 /* ================================================================== App/Input command formatting */
@@ -1529,7 +1444,7 @@ static void tv_ws_text(void *owner, const char *text, size_t len) {
 			if (j_obj_str(payload, pend, "client-key", key, sizeof key) == 0 && valid_client_key(key)) {
 				if (strcmp(t->client_key, key) != 0) {
 					snprintf(t->client_key, sizeof t->client_key, "%s", key);
-					tvs_save();
+					tvs_request_save();
 				}
 				secure_zero(key, sizeof key);
 			}
@@ -1645,10 +1560,8 @@ static void tv_connect(struct tv *t) {
 		return;
 	}
 	t->connects++;
-	if (!t->mac[0]) {
-		arp_lookup(t->host, t->mac, sizeof t->mac);
-		if (t->mac[0]) tvs_save();
-	}
+	t->dirty = 1;
+	if (!t->mac[0] && !t->arp_asked) broker_arp(t);
 }
 
 /* ================================================================== Pairing state machine */
@@ -1668,6 +1581,8 @@ static struct {
 	char error[160];
 	long long started;
 	struct ws_conn *c;
+	int saving;          /* waiting for the vault to confirm the new key */
+	unsigned save_gen;
 } pair;
 
 static void pair_fail(int state, const char *why) {
@@ -1742,7 +1657,6 @@ static void pair_ws_text(void *owner, const char *text, size_t len) {
 		}
 		snprintf(t->host, sizeof t->host, "%s", pair.host);
 		if (pair.mac[0]) snprintf(t->mac, sizeof t->mac, "%s", pair.mac);
-		else if (!t->mac[0]) arp_lookup(t->host, t->mac, sizeof t->mac);
 		snprintf(t->name, sizeof t->name, "%s", pair.name[0] ? pair.name : (t->name[0] ? t->name : "LG webOS TV"));
 		sanitize_name(t->name);
 		t->proto = pair.proto;
@@ -1752,23 +1666,37 @@ static void pair_ws_text(void *owner, const char *text, size_t len) {
 		snprintf(t->client_key, sizeof t->client_key, "%s", key);
 		secure_zero(key, sizeof key);
 		t->used = 1;
-		if (tvs_save() < 0) {
-			pair_fail(P_FAILED, "Could not save paired TV configuration on the hub.");
-			return;
-		}
+		t->dirty = 1;
 		if (t->c && t->c->fd >= 0) ws_close(t->c, "re-paired");
 		if (t->ptr && t->ptr->fd >= 0) ws_close(t->ptr, "re-paired");
 		t->registered = 0;
 		t->ptr_ready = 0;
-		t->backoff = 1000;
-		t->next_attempt = 0;
+		/* The vault write is brokered and asynchronous: the pairing stays at
+		 * "prompt" until the hub confirms it, then pair_save_done() reports
+		 * paired (or the legacy save-failure message). */
 		snprintf(pair.tv_id, sizeof pair.tv_id, "%s", t->id);
-		pair.state = P_PAIRED;
-		pair.error[0] = 0;
+		pair.saving = 1;
+		pair.save_gen = tvs_request_save();
 		ws_close(pair.c, "paired");
-		logmsg("paired TV %s (%s) at %s via %s (key stored)", t->id, t->name, t->host,
-		       t->prefer_ws ? "ws" : "wss");
 	}
+}
+
+static void pair_save_done(int ok) {
+	if (!pair.saving) return;
+	pair.saving = 0;
+	if (pair.state != P_PROMPT) return; /* cancelled or timed out meanwhile */
+	struct tv *t = tv_by_id(pair.tv_id);
+	if (!ok || !t) {
+		pair_fail(P_FAILED, "Could not save paired TV configuration on the hub.");
+		return;
+	}
+	t->backoff = 1000;
+	t->next_attempt = 0;
+	t->dirty = 1;
+	pair.state = P_PAIRED;
+	pair.error[0] = 0;
+	logmsg("paired TV %s (%s) at %s via %s (key stored)", t->id, t->name, t->host,
+	       t->prefer_ws ? "ws" : "wss");
 }
 
 static void pair_begin_connect(int use_tls) {
@@ -2095,13 +2023,14 @@ static int tv_execute_cmd(struct tv *t, const char *cmd, char *err, size_t errle
 	return -1;
 }
 
-/* ================================================================== HTTP local server */
+/* ================================================================== JSON output helpers */
 
-struct sbuf { char *b; size_t n, cap; };
+struct sbuf { char *b; size_t n, cap; int over; };
 
 static void sb_init(struct sbuf *s, size_t cap) {
 	s->b = malloc(cap);
 	s->n = 0;
+	s->over = 0;
 	s->cap = s->b ? cap : 0;
 	if (s->b) s->b[0] = 0;
 }
@@ -2113,14 +2042,16 @@ static void sb_free(struct sbuf *s) {
 }
 
 static void sb(struct sbuf *s, const char *fmt, ...) {
-	if (!s->b || s->n + 1 >= s->cap) return;
+	if (!s->b || s->over) return;
 	va_list ap;
 	va_start(ap, fmt);
 	int w = vsnprintf(s->b + s->n, s->cap - s->n, fmt, ap);
 	va_end(ap);
-	if (w > 0) {
-		s->n = s->n + (size_t)w < s->cap ? s->n + (size_t)w : s->cap - 1;
+	if (w < 0 || (size_t)w >= s->cap - s->n) {
+		s->over = 1; /* callers discard the whole buffer: never send half a JSON value */
+		return;
 	}
+	s->n += (size_t)w;
 }
 
 static void sb_str(struct sbuf *s, const char *v) {
@@ -2133,21 +2064,8 @@ static void sb_str(struct sbuf *s, const char *v) {
 	sb(s, "\"");
 }
 
-static void http_reply(int fd, const char *body) {
-	char hdr[192];
-	size_t blen = strlen(body);
-	int n = snprintf(hdr, sizeof hdr,
-	                 "HTTP/1.0 200 OK\r\n"
-	                 "Content-Type: application/json\r\n"
-	                 "Cache-Control: no-store\r\n"
-	                 "Content-Length: %u\r\n"
-	                 "Connection: close\r\n\r\n",
-	                 (unsigned)blen);
-	(void)!write(fd, hdr, (size_t)n);
-	(void)!write(fd, body, blen);
-}
-
-static void sb_tv(struct sbuf *s, const struct tv *t) {
+/* A TV as the web and desktop apps have always seen it (/api/webos/status). */
+static void sb_tv(struct sbuf *s, const struct tv *t, int apps_limit) {
 	sb(s, "{\"id\":\"%s\",\"name\":", t->id);
 	sb_str(s, t->name);
 	/* A TV in standby keeps its session but is reported as not connected. */
@@ -2171,7 +2089,7 @@ static void sb_tv(struct sbuf *s, const struct tv *t) {
 		sb(s, "}");
 	}
 	sb(s, "],\"apps\":[");
-	for (int i = 0; i < t->napps; i++) {
+	for (int i = 0; i < t->napps && i < apps_limit; i++) {
 		sb(s, "%s{\"id\":", i ? "," : "");
 		sb_str(s, t->apps[i].id);
 		sb(s, ",\"title\":");
@@ -2183,343 +2101,810 @@ static void sb_tv(struct sbuf *s, const struct tv *t) {
 	sb(s, "]}");
 }
 
-static void status_json(struct sbuf *s) {
-	sb(s, "{\"ok\":true,\"version\":\"%s\",\"tvs\":[", VERSION);
-	int first = 1;
-	for (int i = 0; i < MAX_TVS; i++) {
-		if (!tvs[i].used) continue;
-		if (!first) sb(s, ",");
-		sb_tv(s, &tvs[i]);
-		first = 0;
+static void pair_json(struct sbuf *s);
+
+/* ================================================================== hub IPC (fd 3) */
+
+#define IPC_FD 3
+#define FRAME_MAX 32768
+#define OUT_CAP (96 * 1024)
+#define CALL_SLOTS 16
+#define WAITERS 4
+#define EVENT_MIN_MS 250
+#define EVENT_BEAT_MS 10000
+#define SAVE_WAIT_MS 3500
+
+static unsigned char in_buf[4 + FRAME_MAX];
+static size_t in_n;
+static unsigned char out_buf[OUT_CAP];
+static size_t out_n, out_off;
+static int ipc_alive = 1;
+static int stopping;
+static int minor_ver = -1;       /* negotiated by hello; -1 until then */
+static int ready_sent;           /* health has said ready:true: events are allowed */
+
+static void be32(unsigned char *p, uint32_t v) {
+	p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16);
+	p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v;
+}
+
+static int ipc_queue(const char *json, size_t len) {
+	if (!ipc_alive || len == 0 || len >= FRAME_MAX) return -1;
+	size_t pending = out_n - out_off;
+	if (pending + 4 + len > OUT_CAP) return -1; /* hub not reading: drop, never block */
+	if (out_n + 4 + len > OUT_CAP) {
+		memmove(out_buf, out_buf + out_off, pending);
+		out_n = pending;
+		out_off = 0;
 	}
-	sb(s, "]}");
+	be32(out_buf + out_n, (uint32_t)len);
+	memcpy(out_buf + out_n + 4, json, len);
+	out_n += 4 + len;
+	return 0;
+}
+
+static void ipc_flush(void) {
+	while (ipc_alive && out_off < out_n) {
+		ssize_t w = send(IPC_FD, out_buf + out_off, out_n - out_off, MSG_NOSIGNAL);
+		if (w > 0) { out_off += (size_t)w; continue; }
+		if (w < 0 && errno == EINTR) continue;
+		if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+		ipc_alive = 0;
+		break;
+	}
+	if (out_off == out_n) out_off = out_n = 0;
+}
+
+static void reply_result(const char *id_raw, const char *result_obj) {
+	char *buf = malloc(strlen(result_obj) + 64);
+	if (!buf) return;
+	int n = snprintf(buf, strlen(result_obj) + 64, "{\"id\":%s,\"result\":%s}", id_raw, result_obj);
+	if (n > 0) ipc_queue(buf, (size_t)n);
+	free(buf);
+}
+
+/* code is one of the stable tokens (invalid, unavailable, failed, unsupported,
+ * conflict, busy, expired); message is the human sentence the web app shows. */
+static void reply_error(const char *id_raw, const char *code, const char *message) {
+	char buf[512];
+	struct sbuf s = { buf, 0, sizeof buf, 0 };
+	sb(&s, "{\"id\":%s,\"error\":{\"code\":\"%s\",\"message\":", id_raw, code);
+	sb_str(&s, message ? message : "");
+	sb(&s, "}}");
+	if (!s.over) ipc_queue(buf, s.n);
+}
+
+/* ---- brokered calls (vault, ARP, Wake-on-LAN) ---- */
+
+enum { K_NONE, K_VAULT_GET, K_VAULT_SET, K_ARP, K_WOL };
+
+struct call {
+	unsigned long id;
+	int kind;
+	unsigned gen;
+	char tv_id[TV_ID_MAX];
+	long long sent;
+};
+static struct call calls[CALL_SLOTS];
+/* Keep our request IDs apart from the hub's (which count up from 1). */
+static unsigned long next_call_id = 1000000UL;
+
+static struct call *call_start(int kind, const char *method, const char *params) {
+	if (minor_ver < 1) return NULL;
+	struct call *c = NULL;
+	for (int i = 0; i < CALL_SLOTS && !c; i++) if (calls[i].kind == K_NONE) c = &calls[i];
+	if (!c) return NULL;
+	size_t cap = strlen(params) + 96;
+	char *buf = malloc(cap);
+	if (!buf) return NULL;
+	unsigned long id = next_call_id++;
+	int n = snprintf(buf, cap, "{\"id\":%lu,\"method\":\"%s\",\"params\":%s}", id, method, params);
+	int rc = (n > 0 && (size_t)n < cap) ? ipc_queue(buf, (size_t)n) : -1;
+	free(buf);
+	if (rc < 0) return NULL;
+	memset(c, 0, sizeof *c);
+	c->id = id;
+	c->kind = kind;
+	c->sent = now_ms();
+	return c;
+}
+
+static void broker_wol(const char *mac) {
+	char params[64];
+	snprintf(params, sizeof params, "{\"mac\":\"%s\"}", mac);
+	if (!call_start(K_WOL, "system.wol", params)) logmsg("Wake-on-LAN request not queued");
+}
+
+static void broker_arp(struct tv *t) {
+	char params[64];
+	snprintf(params, sizeof params, "{\"ip\":\"%s\"}", t->host);
+	struct call *c = call_start(K_ARP, "system.arp", params);
+	if (c) {
+		snprintf(c->tv_id, sizeof c->tv_id, "%s", t->id);
+		t->arp_asked = 1;
+	}
+}
+
+/* ---- the vault record tvs.tsv ---- */
+
+static int vault_loaded;
+static int vault_get_inflight;
+static long long vault_get_retry_at;
+
+/* The hub asks `health` once, then waits a full second before asking again, and a
+ * probe at install time gives the worker barely more than that. So a health
+ * request that arrives before the TV list is loaded is held for up to 300 ms, not
+ * answered ready:false: the load is a local round trip and almost always lands
+ * well inside that. */
+#define HEALTH_HOLD_MS 300
+static char health_wait_id[24];
+static long long health_wait_until;
+
+static unsigned save_req_gen;       /* bumped by every change that must persist */
+static unsigned save_inflight_gen;  /* generation the in-flight vault.set carries (0: none) */
+static int save_tries;
+static long long save_retry_at;
+
+struct waiter {
+	int used;
+	char id_raw[24];
+	int kind;                 /* W_SETTINGS or W_UNPAIR */
+	unsigned gen;
+	long long deadline;
+	char tv_id[TV_ID_MAX];
+	int found;
+};
+enum { W_SETTINGS = 1, W_UNPAIR = 2 };
+static struct waiter waiters[WAITERS];
+static unsigned cfg_revision = 1;
+
+static void vault_load_start(void) {
+	if (vault_loaded || vault_get_inflight || minor_ver < 0) return;
+	if (minor_ver < 1) { vault_loaded = 1; return; } /* no brokered calls: nothing to read */
+	if (now_ms() < vault_get_retry_at) return;
+	if (call_start(K_VAULT_GET, "vault.get", "{\"key\":\"tvs.tsv\",\"encoding\":\"base64\"}"))
+		vault_get_inflight = 1;
+	else
+		vault_get_retry_at = now_ms() + 500;
+}
+
+static void kick_save(void) {
+	if (!vault_loaded || save_inflight_gen || save_req_gen == 0 || minor_ver < 1) return;
+	if (now_ms() < save_retry_at) return;
+	char tsv[MAX_TVS * 400];
+	size_t n = tvs_serialize(tsv, sizeof tsv);
+	size_t b64cap = (n + 2) / 3 * 4 + 4;
+	size_t pcap = b64cap + 96;
+	char *b64 = malloc(b64cap), *params = malloc(pcap);
+	if (!b64 || !params) { free(b64); free(params); secure_zero(tsv, sizeof tsv); return; }
+	b64_encode(b64, (const unsigned char *)tsv, n);
+	secure_zero(tsv, sizeof tsv);
+	snprintf(params, pcap, "{\"key\":\"tvs.tsv\",\"encoding\":\"base64\",\"data\":\"%s\"}", b64);
+	secure_zero(b64, b64cap);
+	free(b64);
+	struct call *c = call_start(K_VAULT_SET, "vault.set", params);
+	secure_zero(params, pcap);
+	free(params);
+	if (c) {
+		c->gen = save_req_gen;
+		save_inflight_gen = save_req_gen;
+	} else {
+		save_retry_at = now_ms() + 500;
+	}
+}
+
+static unsigned tvs_request_save(void) {
+	cfg_revision++;
+	++save_req_gen;
+	save_tries = 0;
+	save_retry_at = 0;
+	kick_save();
+	return save_req_gen;
+}
+
+static void waiter_finish(struct waiter *w, int ok);
+
+/* A save the caller waited for has an answer (ok) or has failed. */
+static void save_done(unsigned gen, int ok) {
+	if (pair.saving && gen >= pair.save_gen) pair_save_done(ok);
+	for (int i = 0; i < WAITERS; i++)
+		if (waiters[i].used && gen >= waiters[i].gen) waiter_finish(&waiters[i], ok);
+}
+
+static const char SAVE_FAIL_MSG[] = "Could not save TV configuration on the hub.";
+
+static void waiter_finish(struct waiter *w, int ok) {
+	struct sbuf s;
+	sb_init(&s, 4096);
+	if (!ok) {
+		reply_error(w->id_raw, "failed", SAVE_FAIL_MSG);
+	} else if (w->kind == W_SETTINGS) {
+		struct tv *t = tv_by_id(w->tv_id);
+		sb(&s, "{\"tv\":");
+		if (t) sb_tv(&s, t, 0); else sb(&s, "null");
+		sb(&s, "}");
+		if (!s.over) reply_result(w->id_raw, s.b);
+		else reply_error(w->id_raw, "failed", "The TV list is too large to send.");
+	} else {
+		reply_result(w->id_raw, w->found ? "{}" : "{\"note\":\"no such TV\"}");
+	}
+	sb_free(&s);
+	w->used = 0;
+}
+
+static struct waiter *waiter_add(const char *id_raw, int kind, unsigned gen, const char *tv_id, int found) {
+	for (int i = 0; i < WAITERS; i++) {
+		if (waiters[i].used) continue;
+		struct waiter *w = &waiters[i];
+		memset(w, 0, sizeof *w);
+		w->used = 1;
+		snprintf(w->id_raw, sizeof w->id_raw, "%s", id_raw);
+		w->kind = kind;
+		w->gen = gen;
+		w->deadline = now_ms() + SAVE_WAIT_MS;
+		snprintf(w->tv_id, sizeof w->tv_id, "%s", tv_id ? tv_id : "");
+		w->found = found;
+		return w;
+	}
+	return NULL;
+}
+
+static void handle_call_reply(struct call *c, const char *msg, size_t len) {
+	const char *end = msg + len;
+	const char *rend = NULL, *res = j_obj_find(msg, end, "result", &rend);
+	int is_err = (res == NULL);
+	int kind = c->kind;
+	unsigned gen = c->gen;
+	char tv_id[TV_ID_MAX];
+	snprintf(tv_id, sizeof tv_id, "%s", c->tv_id);
+	memset(c, 0, sizeof *c);
+
+	if (kind == K_VAULT_GET) {
+		vault_get_inflight = 0;
+		if (is_err) { vault_get_retry_at = now_ms() + 2000; return; } /* never load "empty" on a failed read */
+		int found = 0;
+		j_obj_bool(res, rend, "found", &found);
+		if (found) {
+			const char *dv = NULL, *de = NULL;
+			char *b64 = NULL;
+			dv = j_obj_find(res, rend, "data", &de);
+			if (dv && de > dv) {
+				size_t blen = (size_t)(de - dv);
+				b64 = malloc(blen + 1);
+				if (b64 && j_decode_str(dv, de, b64, blen + 1) == 0) {
+					size_t cap = blen / 4 * 3 + 8, got = 0;
+					unsigned char *raw = malloc(cap + 1);
+					if (raw && b64_decode(b64, strlen(b64), raw, cap, &got) == 0) {
+						raw[got] = 0;
+						tvs_parse((char *)raw);
+					}
+					if (raw) { secure_zero(raw, cap); free(raw); }
+				}
+				if (b64) { secure_zero(b64, blen + 1); free(b64); }
+			}
+		}
+		vault_loaded = 1;
+		if (save_req_gen) kick_save();
+		return;
+	}
+	if (kind == K_VAULT_SET) {
+		save_inflight_gen = 0;
+		if (is_err) {
+			if (++save_tries < 3) { save_retry_at = now_ms() + 2000; return; } /* tries again in tick */
+			save_done(gen, 0);
+		} else {
+			save_tries = 0;
+			save_done(gen, 1);
+		}
+		if (save_req_gen > gen) kick_save();
+		return;
+	}
+	if (kind == K_ARP && !is_err) {
+		int found = 0;
+		char mac[32] = "", norm[18] = "";
+		j_obj_bool(res, rend, "found", &found);
+		if (found && j_obj_str(res, rend, "mac", mac, sizeof mac) == 0 && normalize_mac(mac, norm) == 0 && norm[0]) {
+			struct tv *t = tv_by_id(tv_id);
+			if (t && !t->mac[0]) {
+				snprintf(t->mac, sizeof t->mac, "%s", norm);
+				tvs_request_save();
+			}
+		}
+		return;
+	}
+	/* K_WOL: PowerOn reports success once the request is queued, as it always did. */
+}
+
+/* A broker answer that never comes must not pin a slot or a pending save. */
+static void calls_expire(long long now) {
+	for (int i = 0; i < CALL_SLOTS; i++) {
+		struct call *c = &calls[i];
+		if (c->kind == K_NONE || now - c->sent < 4000) continue;
+		int kind = c->kind;
+		unsigned gen = c->gen;
+		memset(c, 0, sizeof *c);
+		if (kind == K_VAULT_GET) { vault_get_inflight = 0; vault_get_retry_at = now + 2000; }
+		if (kind == K_VAULT_SET) { save_inflight_gen = 0; save_done(gen, 0); }
+	}
+	for (int i = 0; i < WAITERS; i++)
+		if (waiters[i].used && now >= waiters[i].deadline) waiter_finish(&waiters[i], 0);
+}
+
+/* ---- hub requests ---- */
+
+static const char *p_find(const char *params, const char *pend, const char *key, const char **ve) {
+	const char *vals = NULL, *vend = NULL;
+	const char *v = j_obj_find(params, pend, key, ve);
+	if (v) return v;
+	vals = j_obj_find(params, pend, "values", &vend);
+	return vals ? j_obj_find(vals, vend, key, ve) : NULL;
+}
+
+static int p_str(const char *params, const char *pend, const char *key, char *out, size_t cap) {
+	const char *ve = NULL, *v = p_find(params, pend, key, &ve);
+	return v ? j_decode_str(v, ve, out, cap) : -1;
+}
+
+static int p_int(const char *params, const char *pend, const char *key, int *out) {
+	const char *ve = NULL, *v = p_find(params, pend, key, &ve);
+	char buf[32];
+	if (!v || v >= ve || (size_t)(ve - v) >= sizeof buf) return -1;
+	memcpy(buf, v, (size_t)(ve - v));
+	buf[ve - v] = 0;
+	char *e = NULL;
+	long val = strtol(buf, &e, 10);
+	if (e == buf || *e) return -1;
+	*out = (int)val;
+	return 0;
+}
+
+static void p_tv_id(const char *params, const char *pend, char *id, size_t cap) {
+	id[0] = 0;
+	if (p_str(params, pend, "deviceId", id, cap) < 0 || !id[0]) p_str(params, pend, "id", id, cap);
+}
+
+static const char *code_for(const char *err) {
+	if (strstr(err, "Unknown")) return "invalid";
+	if (strstr(err, "No MAC") || strstr(err, "Invalid") || strstr(err, "required")) return "invalid";
+	if (strstr(err, "not paired") || strstr(err, "not connected") || strstr(err, "standby") ||
+	    strstr(err, "still waking") || strstr(err, "not connected on")) return "unavailable";
+	return "failed";
+}
+
+static void on_send(const char *id_raw, const char *params, const char *pend) {
+	char dev[TV_ID_MAX] = "", cmd[128] = "", phase[16] = "fire", err[160] = "";
+	p_tv_id(params, pend, dev, sizeof dev);
+	j_obj_str(params, pend, "commandId", cmd, sizeof cmd);
+	j_obj_str(params, pend, "phase", phase, sizeof phase);
+	/* webOS has no key-up: a held key is repeated by its sender, so release (a
+	 * hub-synthesised lease expiry or an app) has nothing to undo. */
+	if (!strcmp(phase, "release")) { reply_result(id_raw, "{\"outcome\":\"sent\"}"); return; }
+	struct tv *t = tv_by_id(dev);
+	int held_before = t ? t->npending : 0;
+	if (tv_execute_cmd(t, cmd, err, sizeof err) == 0) {
+		reply_result(id_raw, t && t->npending > held_before ? "{\"outcome\":\"queued\"}"
+		                                                     : "{\"outcome\":\"sent\"}");
+		if (t) t->dirty = 1;
+	} else {
+		reply_error(id_raw, code_for(err), err);
+	}
+}
+
+static void on_state_get(const char *id_raw, const char *params, const char *pend) {
+	char dev[TV_ID_MAX] = "";
+	p_tv_id(params, pend, dev, sizeof dev);
+	struct sbuf s;
+	if (dev[0]) {
+		struct tv *t = tv_by_id(dev);
+		if (!t) { reply_error(id_raw, "invalid", "No such webOS TV."); return; }
+		sb_init(&s, FRAME_MAX - 128);
+		sb_tv(&s, t, MAX_APPS);
+		if (s.over) { s.n = 0; s.over = 0; if (s.b) s.b[0] = 0; sb_tv(&s, t, 0); }
+	} else {
+		/* All TVs, as /api/webos/status always returned. A frame holds 32 KiB, so
+		 * if the app lists do not all fit they are shortened, never cut mid-JSON. */
+		static const int limits[] = { MAX_APPS, 24, 8, 0 };
+		sb_init(&s, FRAME_MAX - 128);
+		for (size_t pass = 0; pass < sizeof limits / sizeof limits[0]; pass++) {
+			s.n = 0; s.over = 0; if (s.b) s.b[0] = 0;
+			sb(&s, "{\"version\":\"%s\",\"tvs\":[", VERSION);
+			int first = 1;
+			for (int i = 0; i < MAX_TVS; i++) {
+				if (!tvs[i].used) continue;
+				if (!first) sb(&s, ",");
+				sb_tv(&s, &tvs[i], limits[pass]);
+				first = 0;
+			}
+			sb(&s, "]}");
+			if (!s.over) break;
+		}
+	}
+	if (s.over || !s.b) reply_error(id_raw, "failed", "The TV list is too large to send.");
+	else reply_result(id_raw, s.b);
+	sb_free(&s);
 }
 
 static void pair_json(struct sbuf *s) {
 	struct tv *t = pair.tv_id[0] ? tv_by_id(pair.tv_id) : NULL;
-	sb(s, "{\"ok\":true,\"state\":\"%s\",\"tvId\":\"%s\",\"host\":\"%s\",\"name\":",
-	   PSTATE[pair.state], pair.tv_id, pair.host);
+	sb(s, "{\"state\":\"%s\",\"tvId\":\"%s\",\"host\":\"%s\",\"name\":", PSTATE[pair.state], pair.tv_id, pair.host);
 	sb_str(s, pair.name);
 	sb(s, ",\"paired\":%s,\"error\":", (t && t->client_key[0]) ? "true" : "false");
 	sb_str(s, pair.error);
 	sb(s, "}");
 }
 
-static void http_handle(int fd) {
-	char req[16384];
-	size_t n = 0;
-	long long deadline = now_ms() + 300;
-	for (;;) {
-		struct pollfd p = { .fd = fd, .events = POLLIN };
-		long long left = deadline - now_ms();
-		if (left <= 0 || poll(&p, 1, (int)left) != 1) break;
-		ssize_t r = read(fd, req + n, sizeof req - 1 - n);
-		if (r <= 0) break;
-		n += (size_t)r;
-		req[n] = 0;
-		char *he = strstr(req, "\r\n\r\n");
-		if (he) {
-			char *cl = strcasestr(req, "\r\nContent-Length:");
-			size_t want = cl ? (size_t)strtoul(cl + 17, NULL, 10) : 0;
-			if ((size_t)(req + n - (he + 4)) >= want) break;
-		}
-		if (n >= sizeof req - 1) break;
-	}
-	req[n] = 0;
-	char method[8] = "", path[256] = "";
-	sscanf(req, "%7s %255s", method, path);
-	char *body = strstr(req, "\r\n\r\n");
-	body = body ? body + 4 : req + n;
-	const char *bend = req + n;
-
-	char *cl = strcasestr(req, "\r\nContent-Length:");
-	if (cl && cl < body && (size_t)(bend - body) < (size_t)strtoul(cl + 17, NULL, 10)) {
-		http_reply(fd, "{\"ok\":false,\"error\":\"The request arrived incomplete.\"}");
-		return;
-	}
-
+static void reply_pair(const char *id_raw) {
 	struct sbuf s;
-	sb_init(&s, 32768);
-	if (!s.b) { http_reply(fd, "{\"ok\":false,\"error\":\"out of memory\"}"); return; }
-
-	if (!strcmp(path, "/status")) {
-		status_json(&s);
-		http_reply(fd, s.b);
-		sb_free(&s);
-		return;
-	}
-
-	if (!strcmp(path, "/cmd") && !strcmp(method, "POST")) {
-		char dev[TV_ID_MAX] = "", cmd[128] = "", err[160] = "";
-		j_obj_str(body, bend, "device", dev, sizeof dev);
-		j_obj_str(body, bend, "command", cmd, sizeof cmd);
-		struct tv *t = tv_by_id(dev);
-		if (tv_execute_cmd(t, cmd, err, sizeof err) == 0) {
-			sb(&s, "{\"ok\":true}");
-		} else {
-			sb(&s, "{\"ok\":false,\"error\":");
-			sb_str(&s, err);
-			sb(&s, "}");
-		}
-		http_reply(fd, s.b);
-		sb_free(&s);
-		return;
-	}
-
-	if (!strcmp(path, "/pair/start") && !strcmp(method, "POST")) {
-		char id[TV_ID_MAX] = "", host[32] = "", mac[32] = "", name[65] = "", proto_s[16] = "";
-		int ws_p = 0, wss_p = 0;
-		j_obj_str(body, bend, "id", id, sizeof id);
-		j_obj_str(body, bend, "host", host, sizeof host);
-		j_obj_str(body, bend, "mac", mac, sizeof mac);
-		j_obj_str(body, bend, "name", name, sizeof name);
-		j_obj_str(body, bend, "proto", proto_s, sizeof proto_s);
-		j_obj_int(body, bend, "wsPort", &ws_p);
-		j_obj_int(body, bend, "wssPort", &wss_p);
-
-		struct tv *existing = id[0] ? tv_by_id(id) : NULL;
-		if (existing && !host[0]) snprintf(host, sizeof host, "%s", existing->host);
-		if (existing && !name[0]) snprintf(name, sizeof name, "%s", existing->name);
-		if (existing && !mac[0]) snprintf(mac, sizeof mac, "%s", existing->mac);
-
-		if (!valid_ipv4(host)) {
-			http_reply(fd, "{\"ok\":false,\"error\":\"Enter the TV's IPv4 address, such as 192.168.1.40.\"}");
-			sb_free(&s);
-			return;
-		}
-		char norm_mac[18] = "";
-		if (mac[0] && normalize_mac(mac, norm_mac) < 0) {
-			http_reply(fd, "{\"ok\":false,\"error\":\"MAC address must be 6 hex bytes, such as AA:BB:CC:11:22:33.\"}");
-			sb_free(&s);
-			return;
-		}
-		int proto = proto_from_str(proto_s);
-		if (proto < 0) {
-			http_reply(fd, "{\"ok\":false,\"error\":\"proto must be auto, wss, or ws.\"}");
-			sb_free(&s);
-			return;
-		}
-		if (!existing && !tv_by_host(host) && tv_count() >= MAX_TVS) {
-			http_reply(fd, "{\"ok\":false,\"error\":\"This hub already has 8 webOS TVs.\"}");
-			sb_free(&s);
-			return;
-		}
-
-		if (pair.c && pair.c->fd >= 0) ws_close(pair.c, "restarted");
-		memset(pair.error, 0, sizeof pair.error);
-		snprintf(pair.tv_id, sizeof pair.tv_id, "%s", existing ? existing->id : "");
-		snprintf(pair.host, sizeof pair.host, "%s", host);
-		snprintf(pair.mac, sizeof pair.mac, "%s", norm_mac);
-		snprintf(pair.name, sizeof pair.name, "%s", name[0] ? name : "LG webOS TV");
-		sanitize_name(pair.name);
-		pair.proto = proto;
-		pair.tried_fallback = 0;
-		pair.ws_port = (ws_p > 0 && ws_p <= 65535) ? ws_p : 0;
-		pair.wss_port = (wss_p > 0 && wss_p <= 65535) ? wss_p : 0;
-		pair_begin_connect(proto != PROTO_WS);
-		pair_json(&s);
-		http_reply(fd, s.b);
-		sb_free(&s);
-		return;
-	}
-
-	if (!strcmp(path, "/pair/status")) {
-		pair_json(&s);
-		http_reply(fd, s.b);
-		sb_free(&s);
-		return;
-	}
-
-	if (!strcmp(path, "/pair/cancel") && !strcmp(method, "POST")) {
-		if (pair.c && pair.c->fd >= 0) ws_close(pair.c, "cancelled");
-		pair.state = P_IDLE;
-		pair.error[0] = 0;
-		pair_json(&s);
-		http_reply(fd, s.b);
-		sb_free(&s);
-		return;
-	}
-
-	if (!strcmp(path, "/save") && !strcmp(method, "POST")) {
-		/* Add or update a TV's host, MAC, name, or transport without wiping its client-key. */
-		char id[TV_ID_MAX] = "", host[32] = "", mac[32] = "", name[65] = "", proto_s[16] = "";
-		int has_mac = 0, has_proto = 0, ws_p = 0, wss_p = 0;
-		j_obj_str(body, bend, "id", id, sizeof id);
-		j_obj_str(body, bend, "host", host, sizeof host);
-		if (j_obj_find(body, bend, "mac", NULL)) { has_mac = 1; j_obj_str(body, bend, "mac", mac, sizeof mac); }
-		j_obj_str(body, bend, "name", name, sizeof name);
-		if (j_obj_find(body, bend, "proto", NULL)) { has_proto = 1; j_obj_str(body, bend, "proto", proto_s, sizeof proto_s); }
-		j_obj_int(body, bend, "wsPort", &ws_p);
-		j_obj_int(body, bend, "wssPort", &wss_p);
-
-		if (id[0] && !valid_tv_id(id)) {
-			http_reply(fd, "{\"ok\":false,\"error\":\"Invalid webOS TV id.\"}");
-			sb_free(&s);
-			return;
-		}
-		if (!valid_ipv4(host)) {
-			http_reply(fd, "{\"ok\":false,\"error\":\"Enter the TV's IPv4 address, such as 192.168.1.40.\"}");
-			sb_free(&s);
-			return;
-		}
-		char norm_mac[18] = "";
-		if (has_mac && mac[0] && normalize_mac(mac, norm_mac) < 0) {
-			http_reply(fd, "{\"ok\":false,\"error\":\"MAC address must be 6 hex bytes, such as AA:BB:CC:11:22:33.\"}");
-			sb_free(&s);
-			return;
-		}
-		int proto = has_proto ? proto_from_str(proto_s) : PROTO_AUTO;
-		if (proto < 0) {
-			http_reply(fd, "{\"ok\":false,\"error\":\"proto must be auto, wss, or ws.\"}");
-			sb_free(&s);
-			return;
-		}
-
-		struct tv *t = id[0] ? tv_by_id(id) : NULL;
-		int existed = (t != NULL);
-		if (!t) {
-			for (int i = 0; i < MAX_TVS && !t; i++)
-				if (!tvs[i].used) t = &tvs[i];
-		}
-		if (!t) {
-			http_reply(fd, "{\"ok\":false,\"error\":\"This hub already has 8 webOS TVs.\"}");
-			sb_free(&s);
-			return;
-		}
-		int host_changed = existed && strcmp(t->host, host) != 0;
-		if (!existed) {
-			memset(t, 0, sizeof *t);
-			if (id[0]) snprintf(t->id, sizeof t->id, "%s", id);
-			else make_tv_id(t->id);
-			t->backoff = 1000;
-			t->volume = -1;
-			t->ws_port = opt_ws_port;
-			t->wss_port = opt_wss_port;
-		}
-		snprintf(t->host, sizeof t->host, "%s", host);
-		if (has_mac) snprintf(t->mac, sizeof t->mac, "%s", norm_mac);
-		if (name[0]) { snprintf(t->name, sizeof t->name, "%s", name); sanitize_name(t->name); }
-		else if (!t->name[0]) snprintf(t->name, sizeof t->name, "LG webOS TV");
-		if (has_proto || !existed) t->proto = proto;
-		if (ws_p > 0 && ws_p <= 65535) t->ws_port = ws_p;
-		if (wss_p > 0 && wss_p <= 65535) t->wss_port = wss_p;
-		t->used = 1;
-		if (tvs_save() < 0) {
-			http_reply(fd, "{\"ok\":false,\"error\":\"Could not save TV configuration on the hub.\"}");
-			sb_free(&s);
-			return;
-		}
-		if (host_changed && t->c && t->c->fd >= 0) {
-			ws_close(t->c, "host changed");
-			if (t->ptr && t->ptr->fd >= 0) ws_close(t->ptr, "host changed");
-			t->registered = t->ptr_ready = 0;
-			t->backoff = 1000;
-			t->next_attempt = 0;
-		}
-		sb(&s, "{\"ok\":true,\"tv\":");
-		sb_tv(&s, t);
-		sb(&s, "}");
-		http_reply(fd, s.b);
-		sb_free(&s);
-		return;
-	}
-
-	if (!strcmp(path, "/refresh") && !strcmp(method, "POST")) {
-		char id[TV_ID_MAX] = "";
-		j_obj_str(body, bend, "id", id, sizeof id);
-		struct tv *t = tv_by_id(id);
-		if (!t) {
-			http_reply(fd, "{\"ok\":false,\"error\":\"No such webOS TV.\"}");
-		} else if (!t->registered || !t->c || t->c->fd < 0) {
-			http_reply(fd, "{\"ok\":false,\"error\":\"The TV is not connected. Turn it on first.\"}");
-		} else {
-			tv_request_metadata(t);
-			sb(&s, "{\"ok\":true,\"tv\":");
-			sb_tv(&s, t);
-			sb(&s, "}");
-			http_reply(fd, s.b);
-		}
-		sb_free(&s);
-		return;
-	}
-
-	if (!strcmp(path, "/forget") && !strcmp(method, "POST")) {
-		char id[TV_ID_MAX] = "";
-		j_obj_str(body, bend, "id", id, sizeof id);
-		struct tv *t = tv_by_id(id);
-		if (t) {
-			if (t->c) { ws_close(t->c, "forgotten"); free(t->c); }
-			if (t->ptr) { ws_close(t->ptr, "forgotten"); free(t->ptr); }
-			logmsg("forgot TV %s (%s)", t->id, t->name);
-			secure_zero(t, sizeof *t);
-			tvs_save();
-		}
-		http_reply(fd, t ? "{\"ok\":true}" : "{\"ok\":true,\"note\":\"no such TV\"}");
-		sb_free(&s);
-		return;
-	}
-
-	http_reply(fd, "{\"ok\":false,\"error\":\"unknown request\"}");
+	sb_init(&s, 1024);
+	pair_json(&s);
+	if (!s.over) reply_result(id_raw, s.b);
 	sb_free(&s);
 }
 
-static int http_listen(void) {
-	int fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (fd < 0) return -1;
-	fcntl(fd, F_SETFD, FD_CLOEXEC);
-	int one = 1;
-	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-	struct sockaddr_in sa;
-	memset(&sa, 0, sizeof sa);
-	sa.sin_family = AF_INET;
-	sa.sin_port = htons((uint16_t)opt_port);
-	inet_pton(AF_INET, opt_listen, &sa.sin_addr);
-	if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, 16) < 0) {
-		logmsg("cannot listen on %s:%d: %s", opt_listen, opt_port, strerror(errno));
-		close(fd);
-		return -1;
+static const char MSG_BAD_HOST[] = "Enter the TV's IPv4 address, such as 192.168.1.40.";
+static const char MSG_BAD_MAC[] = "MAC address must be 6 hex bytes, such as AA:BB:CC:11:22:33.";
+static const char MSG_BAD_PROTO[] = "proto must be auto, wss, or ws.";
+static const char MSG_FULL[] = "This hub already has 8 webOS TVs.";
+
+static void on_pair_start(const char *id_raw, const char *params, const char *pend) {
+	char id[TV_ID_MAX] = "", host[32] = "", mac[32] = "", name[65] = "", proto_s[16] = "";
+	int ws_p = 0, wss_p = 0;
+	p_tv_id(params, pend, id, sizeof id);
+	p_str(params, pend, "host", host, sizeof host);
+	p_str(params, pend, "mac", mac, sizeof mac);
+	p_str(params, pend, "name", name, sizeof name);
+	p_str(params, pend, "proto", proto_s, sizeof proto_s);
+	if (p_int(params, pend, "wsPort", &ws_p) < 0) p_int(params, pend, "ws_port", &ws_p);
+	if (p_int(params, pend, "wssPort", &wss_p) < 0) p_int(params, pend, "wss_port", &wss_p);
+
+	struct tv *existing = id[0] ? tv_by_id(id) : NULL;
+	if (existing && !host[0]) snprintf(host, sizeof host, "%s", existing->host);
+	if (existing && !name[0]) snprintf(name, sizeof name, "%s", existing->name);
+	if (existing && !mac[0]) snprintf(mac, sizeof mac, "%s", existing->mac);
+	/* Ports are per-TV settings: re-pairing a saved TV keeps its ports. */
+	if (existing && ws_p <= 0) ws_p = existing->ws_port;
+	if (existing && wss_p <= 0) wss_p = existing->wss_port;
+
+	if (!valid_ipv4(host)) { reply_error(id_raw, "invalid", MSG_BAD_HOST); return; }
+	char norm_mac[18] = "";
+	if (mac[0] && normalize_mac(mac, norm_mac) < 0) { reply_error(id_raw, "invalid", MSG_BAD_MAC); return; }
+	int proto = proto_from_str(proto_s);
+	if (proto < 0) { reply_error(id_raw, "invalid", MSG_BAD_PROTO); return; }
+	if (!existing && !tv_by_host(host) && tv_count() >= MAX_TVS) { reply_error(id_raw, "conflict", MSG_FULL); return; }
+
+	if (pair.c && pair.c->fd >= 0) ws_close(pair.c, "restarted");
+	memset(pair.error, 0, sizeof pair.error);
+	pair.saving = 0;
+	snprintf(pair.tv_id, sizeof pair.tv_id, "%s", existing ? existing->id : "");
+	snprintf(pair.host, sizeof pair.host, "%s", host);
+	snprintf(pair.mac, sizeof pair.mac, "%s", norm_mac);
+	snprintf(pair.name, sizeof pair.name, "%s", name[0] ? name : "LG webOS TV");
+	sanitize_name(pair.name);
+	pair.proto = proto;
+	pair.tried_fallback = 0;
+	pair.ws_port = (ws_p > 0 && ws_p <= 65535) ? ws_p : 0;
+	pair.wss_port = (wss_p > 0 && wss_p <= 65535) ? wss_p : 0;
+	pair_begin_connect(proto != PROTO_WS);
+	reply_pair(id_raw);
+}
+
+static void on_pair_cancel(const char *id_raw) {
+	if (pair.c && pair.c->fd >= 0) ws_close(pair.c, "cancelled");
+	pair.state = P_IDLE;
+	pair.saving = 0;
+	pair.error[0] = 0;
+	reply_pair(id_raw);
+}
+
+/* Validated values of a /save or settings.apply request. */
+struct tv_values {
+	char id[TV_ID_MAX], host[32], mac[32], name[65], proto_s[16], norm_mac[18];
+	int has_mac, has_proto, ws_p, wss_p, proto;
+};
+
+static const char *read_values(const char *params, const char *pend, struct tv_values *v) {
+	memset(v, 0, sizeof *v);
+	p_tv_id(params, pend, v->id, sizeof v->id);
+	p_str(params, pend, "host", v->host, sizeof v->host);
+	if (p_find(params, pend, "mac", NULL)) { v->has_mac = 1; p_str(params, pend, "mac", v->mac, sizeof v->mac); }
+	p_str(params, pend, "name", v->name, sizeof v->name);
+	if (p_find(params, pend, "proto", NULL)) { v->has_proto = 1; p_str(params, pend, "proto", v->proto_s, sizeof v->proto_s); }
+	if (p_int(params, pend, "wsPort", &v->ws_p) < 0) p_int(params, pend, "ws_port", &v->ws_p);
+	if (p_int(params, pend, "wssPort", &v->wss_p) < 0) p_int(params, pend, "wss_port", &v->wss_p);
+	if (v->id[0] && !valid_tv_id(v->id)) return "Invalid webOS TV id.";
+	if (!valid_ipv4(v->host)) return MSG_BAD_HOST;
+	if (v->has_mac && v->mac[0] && normalize_mac(v->mac, v->norm_mac) < 0) return MSG_BAD_MAC;
+	v->proto = v->has_proto ? proto_from_str(v->proto_s) : PROTO_AUTO;
+	if (v->proto < 0) return MSG_BAD_PROTO;
+	return NULL;
+}
+
+static void on_settings_apply(const char *id_raw, const char *params, const char *pend) {
+	struct tv_values v;
+	const char *bad = read_values(params, pend, &v);
+	if (bad) { reply_error(id_raw, "invalid", bad); return; }
+	int rev = 0;
+	if (p_int(params, pend, "revision", &rev) == 0 && rev != (int)cfg_revision) {
+		reply_error(id_raw, "conflict", "The TV settings changed; reload and try again.");
+		return;
 	}
-	return fd;
+	struct tv *t = v.id[0] ? tv_by_id(v.id) : NULL;
+	int existed = (t != NULL);
+	if (!t) for (int i = 0; i < MAX_TVS && !t; i++) if (!tvs[i].used) t = &tvs[i];
+	if (!t) { reply_error(id_raw, "conflict", MSG_FULL); return; }
+	int host_changed = existed && strcmp(t->host, v.host) != 0;
+	if (!existed) {
+		memset(t, 0, sizeof *t);
+		if (v.id[0]) snprintf(t->id, sizeof t->id, "%s", v.id);
+		else make_tv_id(t->id);
+		t->backoff = 1000;
+		t->volume = -1;
+		t->ws_port = opt_ws_port;
+		t->wss_port = opt_wss_port;
+	}
+	snprintf(t->host, sizeof t->host, "%s", v.host);
+	if (v.has_mac) snprintf(t->mac, sizeof t->mac, "%s", v.norm_mac);
+	if (v.name[0]) { snprintf(t->name, sizeof t->name, "%s", v.name); sanitize_name(t->name); }
+	else if (!t->name[0]) snprintf(t->name, sizeof t->name, "LG webOS TV");
+	if (v.has_proto || !existed) t->proto = v.proto;
+	if (v.ws_p > 0 && v.ws_p <= 65535) t->ws_port = v.ws_p;
+	if (v.wss_p > 0 && v.wss_p <= 65535) t->wss_port = v.wss_p;
+	t->used = 1;
+	t->dirty = 1;
+	if (host_changed && t->c && t->c->fd >= 0) {
+		ws_close(t->c, "host changed");
+		if (t->ptr && t->ptr->fd >= 0) ws_close(t->ptr, "host changed");
+		t->registered = t->ptr_ready = 0;
+		t->backoff = 1000;
+		t->next_attempt = 0;
+	}
+	unsigned gen = tvs_request_save();
+	if (!waiter_add(id_raw, W_SETTINGS, gen, t->id, 1))
+		reply_error(id_raw, "busy", "The hub is still saving the last change.");
+}
+
+static void on_settings_validate(const char *id_raw, const char *params, const char *pend) {
+	struct tv_values v;
+	const char *bad = read_values(params, pend, &v);
+	if (bad) reply_error(id_raw, "invalid", bad);
+	else reply_result(id_raw, "{\"valid\":true}");
+}
+
+static void on_settings_get(const char *id_raw, const char *params, const char *pend) {
+	char dev[TV_ID_MAX] = "";
+	p_tv_id(params, pend, dev, sizeof dev);
+	struct tv *t = tv_by_id(dev);
+	if (!t) { reply_error(id_raw, "invalid", "No such webOS TV."); return; }
+	struct sbuf s;
+	sb_init(&s, 1024);
+	sb(&s, "{\"deviceId\":\"%s\",\"revision\":%u,\"values\":{\"host\":\"%s\",\"mac\":\"%s\",\"name\":",
+	   t->id, cfg_revision, t->host, t->mac);
+	sb_str(&s, t->name);
+	sb(&s, ",\"proto\":\"%s\",\"wsPort\":%d,\"wssPort\":%d},\"configured\":{\"pairing\":%s}}",
+	   PROTO_NAMES[t->proto], t->ws_port > 0 ? t->ws_port : opt_ws_port,
+	   t->wss_port > 0 ? t->wss_port : opt_wss_port, t->client_key[0] ? "true" : "false");
+	if (!s.over) reply_result(id_raw, s.b);
+	sb_free(&s);
+}
+
+static void on_unpair(const char *id_raw, const char *params, const char *pend) {
+	char dev[TV_ID_MAX] = "";
+	p_tv_id(params, pend, dev, sizeof dev);
+	struct tv *t = tv_by_id(dev);
+	if (!t) { reply_result(id_raw, "{\"note\":\"no such TV\"}"); return; }
+	if (t->c) { ws_close(t->c, "forgotten"); free(t->c); }
+	if (t->ptr) { ws_close(t->ptr, "forgotten"); free(t->ptr); }
+	logmsg("forgot TV %s (%s)", t->id, t->name);
+	secure_zero(t, sizeof *t);
+	unsigned gen = tvs_request_save();
+	if (!waiter_add(id_raw, W_UNPAIR, gen, dev, 1))
+		reply_error(id_raw, "busy", "The hub is still saving the last change.");
+}
+
+static void on_action(const char *id_raw, const char *params, const char *pend) {
+	char action[24] = "", dev[TV_ID_MAX] = "";
+	j_obj_str(params, pend, "action", action, sizeof action);
+	if (action[0] && strcmp(action, "refresh_choices") != 0) {
+		reply_error(id_raw, "unsupported", "Unknown action.");
+		return;
+	}
+	p_tv_id(params, pend, dev, sizeof dev);
+	struct tv *t = tv_by_id(dev);
+	if (!t) { reply_error(id_raw, "invalid", "No such webOS TV."); return; }
+	if (!t->registered || !t->c || t->c->fd < 0) {
+		reply_error(id_raw, "unavailable", "The TV is not connected. Turn it on first.");
+		return;
+	}
+	tv_request_metadata(t);
+	struct sbuf s;
+	sb_init(&s, FRAME_MAX - 128);
+	sb(&s, "{\"tv\":");
+	sb_tv(&s, t, MAX_APPS);
+	sb(&s, "}");
+	if (s.over) { s.n = 0; s.over = 0; sb(&s, "{\"tv\":"); sb_tv(&s, t, 0); sb(&s, "}"); }
+	if (!s.over) reply_result(id_raw, s.b);
+	sb_free(&s);
+}
+
+static int hex_decode32(const char *hex, unsigned char out[32]) {
+	if (strlen(hex) != 64) return -1;
+	for (int i = 0; i < 32; i++) {
+		int hi = hex_nibble((unsigned char)hex[2 * i]), lo = hex_nibble((unsigned char)hex[2 * i + 1]);
+		if (hi < 0 || lo < 0) return -1;
+		out[i] = (unsigned char)((hi << 4) | lo);
+	}
+	return 0;
+}
+
+static void on_hello(const char *id_raw, const char *params, const char *pend) {
+	int major = 0, max_minor = 0;
+	char entropy[80] = "";
+	j_obj_int(params, pend, "major", &major);
+	j_obj_int(params, pend, "maxMinor", &max_minor);
+	if (major != 1) { reply_error(id_raw, "unsupported", "Protocol major 1 only."); return; }
+	minor_ver = max_minor >= 1 ? 1 : 0;
+	if (minor_ver >= 1 && j_obj_str(params, pend, "entropy", entropy, sizeof entropy) == 0) {
+		unsigned char seed[32];
+		if (hex_decode32(entropy, seed) == 0) {
+			rng_init();
+			br_hmac_drbg_update(&global_rng, seed, sizeof seed);
+		}
+		secure_zero(seed, sizeof seed);
+		secure_zero(entropy, sizeof entropy);
+	}
+	char res[48];
+	snprintf(res, sizeof res, "{\"major\":1,\"minor\":%d}", minor_ver);
+	reply_result(id_raw, res);
+	vault_load_start();
+}
+
+static void handle_request(const char *id_raw, const char *method, const char *msg, const char *end) {
+	const char *pend = NULL;
+	const char *params = j_obj_find(msg, end, "params", &pend);
+	if (!params) { params = "{}"; pend = params + 2; }
+
+	if (!strcmp(method, "hello")) { on_hello(id_raw, params, pend); return; }
+	if (minor_ver < 0) { reply_error(id_raw, "unsupported", "hello must come first."); return; }
+	if (!strcmp(method, "health")) {
+		/* Ready means the TV list is loaded: until then no engine command or
+		 * setting may be handled, and a save would overwrite what was not read. */
+		if (vault_loaded) {
+			reply_result(id_raw, "{\"ready\":true}");
+			ready_sent = 1;
+		} else if (!health_wait_id[0]) {
+			snprintf(health_wait_id, sizeof health_wait_id, "%s", id_raw);
+			health_wait_until = now_ms() + HEALTH_HOLD_MS;
+		} else {
+			reply_result(id_raw, "{\"ready\":false}");
+		}
+	} else if (!strcmp(method, "stop")) {
+		reply_result(id_raw, "{}");
+		stopping = 1;
+	} else if (!strcmp(method, "send")) on_send(id_raw, params, pend);
+	else if (!strcmp(method, "state.get")) on_state_get(id_raw, params, pend);
+	else if (!strcmp(method, "pair.start")) on_pair_start(id_raw, params, pend);
+	else if (!strcmp(method, "pair.status")) reply_pair(id_raw);
+	else if (!strcmp(method, "pair.cancel")) on_pair_cancel(id_raw);
+	else if (!strcmp(method, "pair.submit"))
+		reply_error(id_raw, "unsupported", "LG TVs are accepted on the TV; there is no code to enter.");
+	else if (!strcmp(method, "settings.get")) on_settings_get(id_raw, params, pend);
+	else if (!strcmp(method, "settings.validate")) on_settings_validate(id_raw, params, pend);
+	else if (!strcmp(method, "settings.apply")) on_settings_apply(id_raw, params, pend);
+	else if (!strcmp(method, "unpair")) on_unpair(id_raw, params, pend);
+	else if (!strcmp(method, "action")) on_action(id_raw, params, pend);
+	else if (!strncmp(method, "discover.", 9))
+		reply_error(id_raw, "unsupported", "LG webOS TVs are added by their IPv4 address.");
+	else reply_error(id_raw, "unsupported", "Unknown method.");
+}
+
+static void handle_frame(const char *msg, size_t len) {
+	const char *end = msg + len;
+	char method[40] = "", id_raw[24] = "";
+	const char *ve = NULL, *iv = j_obj_find(msg, end, "id", &ve);
+	if (iv && ve > iv && (size_t)(ve - iv) < sizeof id_raw) {
+		memcpy(id_raw, iv, (size_t)(ve - iv));
+		id_raw[ve - iv] = 0;
+		for (const char *p = id_raw; *p; p++) if (*p < '0' || *p > '9') { id_raw[0] = 0; break; }
+	}
+	if (j_obj_str(msg, end, "method", method, sizeof method) == 0 && id_raw[0]) {
+		handle_request(id_raw, method, msg, end);
+		return;
+	}
+	/* Otherwise: the hub's answer to one of our brokered calls. */
+	if (id_raw[0]) {
+		unsigned long id = strtoul(id_raw, NULL, 10);
+		for (int i = 0; i < CALL_SLOTS; i++)
+			if (calls[i].kind != K_NONE && calls[i].id == id) { handle_call_reply(&calls[i], msg, len); return; }
+	}
+}
+
+/* Read what the hub sent; returns 0 when the hub has gone. */
+static int ipc_read(void) {
+	for (int guard = 0; guard < 64; guard++) {
+		ssize_t r = recv(IPC_FD, in_buf + in_n, sizeof in_buf - in_n, 0);
+		if (r > 0) in_n += (size_t)r;
+		else if (r == 0) return 0;
+		else if (errno == EINTR) continue;
+		else if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+		else return 0;
+		while (in_n >= 4) {
+			uint32_t flen = ((uint32_t)in_buf[0] << 24) | ((uint32_t)in_buf[1] << 16) |
+			                ((uint32_t)in_buf[2] << 8) | in_buf[3];
+			if (flen == 0 || flen > FRAME_MAX) return 0;
+			if (in_n < 4 + (size_t)flen) break;
+			char *msg = malloc((size_t)flen + 1);
+			if (msg) {
+				memcpy(msg, in_buf + 4, flen);
+				msg[flen] = 0;
+				handle_frame(msg, flen);
+				secure_zero(msg, flen);
+				free(msg);
+			}
+			memmove(in_buf, in_buf + 4 + flen, in_n - 4 - flen);
+			in_n -= 4 + flen;
+		}
+	}
+	return 1;
+}
+
+/* ================================================================== state.changed events */
+
+static const char *power_of(const struct tv *t) {
+	if (!t->registered) return "unknown";
+	return t->standby ? "standby" : "on";
+}
+
+/* One event per TV whose visible state changed (and a heartbeat so the hub's
+ * 30 s staleness never marks a quiet TV stale). Events carry no secrets. */
+static void emit_states(long long now) {
+	if (!ready_sent || minor_ver < 1) return;
+	for (int i = 0; i < MAX_TVS; i++) {
+		struct tv *t = &tvs[i];
+		if (!t->used) continue;
+		if (now - t->last_event < EVENT_MIN_MS) continue;
+		char buf[640];
+		struct sbuf s = { buf, 0, sizeof buf, 0 };
+		int connected = t->registered && !t->standby;
+		sb(&s, "{\"event\":\"state.changed\",\"params\":{\"deviceId\":\"%s\",\"reachable\":%s,\"fresh\":%s,"
+		       "\"on\":%s,\"mute\":%s,\"muted\":%s,\"paired\":%s,\"connected\":%s,\"power\":\"%s\"",
+		   t->id, t->registered ? "true" : "false", t->registered ? "true" : "false",
+		   connected ? "true" : "false", t->muted ? "true" : "false", t->muted ? "true" : "false",
+		   t->client_key[0] ? "true" : "false", connected ? "true" : "false", power_of(t));
+		if (t->volume >= 0) sb(&s, ",\"volume\":%d", t->volume);
+		sb(&s, ",\"keysSent\":%lu,\"connects\":%lu,\"host\":\"%s\",\"proto\":\"%s\"", t->cmds, t->connects,
+		   t->host, PROTO_NAMES[t->proto]);
+		if (t->mac[0]) sb(&s, ",\"mac\":\"%s\"", t->mac);
+		if (t->active_input[0]) { sb(&s, ",\"input\":"); sb_str(&s, t->active_input); }
+		sb(&s, ",\"name\":");
+		sb_str(&s, t->name);
+		sb(&s, ",\"error\":");
+		sb_str(&s, !t->registered ? t->last_err : "");
+		sb(&s, "}}");
+		if (s.over) continue;
+		/* Compare against what was last sent, ignoring the event envelope's own bytes. */
+		if (!t->dirty && now - t->last_event < EVENT_BEAT_MS && !strcmp(buf, t->last_snap)) continue;
+		if (ipc_queue(buf, s.n) == 0) {
+			t->last_event = now;
+			t->dirty = 0;
+			snprintf(t->last_snap, sizeof t->last_snap, "%s", buf);
+		}
+	}
 }
 
 /* ================================================================== main loop */
 
-static void usage(void) {
-	fprintf(stderr,
-	        "codex_webos %s\n"
-	        "usage: codex_webos [--dir /data/codex/webos] [--listen 127.0.0.1] [--port %d]\n"
-	        "                   [--ws-port %d] [--wss-port %d] [--log /var/volatile/codex-webos.log] [-v]\n",
-	        VERSION, ENGINE_PORT, DEFAULT_WS_PORT, DEFAULT_WSS_PORT);
-}
-
 int main(int argc, char **argv) {
 	for (int i = 1; i < argc; i++) {
-		const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-		if (!strcmp(a, "-v")) { opt_verbose = 1; continue; }
-		if (!strcmp(a, "--version")) { printf("codex_webos %s\n", VERSION); return 0; }
-		if (!v) { usage(); return 2; }
-		if (!strcmp(a, "--dir")) opt_dir = v;
-		else if (!strcmp(a, "--listen")) opt_listen = v;
-		else if (!strcmp(a, "--port")) opt_port = atoi(v);
-		else if (!strcmp(a, "--ws-port")) opt_ws_port = atoi(v);
-		else if (!strcmp(a, "--wss-port")) opt_wss_port = atoi(v);
-		else if (!strcmp(a, "--log")) opt_log = v;
-		else { usage(); return 2; }
-		i++;
-	}
-	if (opt_log) {
-		logf = fopen(opt_log, "a");
-		if (!logf) logf = stderr;
+		if (!strcmp(argv[i], "-v")) opt_verbose = 1;
+		else if (!strcmp(argv[i], "--ws-port") && i + 1 < argc) opt_ws_port = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--wss-port") && i + 1 < argc) opt_wss_port = atoi(argv[++i]);
 	}
 	signal(SIGPIPE, SIG_IGN);
+	fcntl(IPC_FD, F_SETFL, fcntl(IPC_FD, F_GETFL, 0) | O_NONBLOCK);
 	rng_init();
-	int lfd = http_listen();
-	if (lfd < 0) return 1;
-	tvs_load();
-	logmsg("listening on %s:%d (ws=%d, wss=%d, %d TV(s))",
-	       opt_listen, opt_port, opt_ws_port, opt_wss_port, tv_count());
+	long long stop_at = 0;
 
-	for (;;) {
+	while (ipc_alive) {
 		long long now = now_ms();
 
 		/* Maintain one connection (+ optional pointer socket) per paired TV. */
@@ -2540,7 +2925,10 @@ int main(int argc, char **argv) {
 				}
 			}
 
-			if (t->client_key[0] && (!t->c || t->c->fd < 0) && now >= t->next_attempt) {
+			/* A TV that is being (re)paired waits for the hub to confirm its new
+			 * key before it connects with it. */
+			if (t->client_key[0] && (!t->c || t->c->fd < 0) && now >= t->next_attempt &&
+			    !(pair.saving && !strcmp(pair.tv_id, t->id))) {
 				tv_connect(t);
 			}
 			if (t->c && t->c->fd >= 0) {
@@ -2557,7 +2945,7 @@ int main(int argc, char **argv) {
 		}
 
 		/* Pairing timeout handling */
-		if (pair.state == P_CONNECTING || pair.state == P_PROMPT) {
+		if (pair.state == P_CONNECTING || (pair.state == P_PROMPT && !pair.saving)) {
 			long long limit = (pair.state == P_PROMPT) ? PAIR_PROMPT_TIMEOUT_MS : PAIR_CONNECT_TIMEOUT_MS;
 			if (now - pair.started >= limit) {
 				if (pair.state == P_CONNECTING && pair.proto == PROTO_AUTO &&
@@ -2572,14 +2960,29 @@ int main(int argc, char **argv) {
 			}
 		}
 
-		/* Build pollfd array: HTTP listener + pairing + 2*MAX_TVS sockets. */
+		vault_load_start();
+		if (health_wait_id[0] && (vault_loaded || now >= health_wait_until)) {
+			reply_result(health_wait_id, vault_loaded ? "{\"ready\":true}" : "{\"ready\":false}");
+			if (vault_loaded) ready_sent = 1;
+			health_wait_id[0] = 0;
+		}
+		if (save_req_gen && !save_inflight_gen) kick_save();
+		calls_expire(now);
+		emit_states(now);
+		ipc_flush();
+		if (stopping) {
+			if (!stop_at) stop_at = now + 100;
+			if (out_off == out_n || now >= stop_at) break;
+		}
+
+		/* IPC + pairing + 2*MAX_TVS sockets. */
 		struct pollfd pfds[2 + MAX_TVS * 2];
 		int idx_pair = -1;
 		int idx_tv[MAX_TVS], idx_ptr[MAX_TVS];
 		int nfds = 0;
 
-		pfds[nfds].fd = lfd;
-		pfds[nfds].events = POLLIN;
+		pfds[nfds].fd = IPC_FD;
+		pfds[nfds].events = POLLIN | (out_off < out_n ? POLLOUT : 0);
 		nfds++;
 
 		if (pair.c && pair.c->fd >= 0) {
@@ -2606,24 +3009,19 @@ int main(int argc, char **argv) {
 			}
 		}
 
-		int pr = poll(pfds, (nfds_t)nfds, 200);
+		int pr = poll(pfds, (nfds_t)nfds, 100);
 		if (pr < 0) {
 			if (errno == EINTR) continue;
 			break;
 		}
 
-		if (pfds[0].revents & POLLIN) {
-			int cfd = accept(lfd, NULL, NULL);
-			if (cfd >= 0) {
-				fcntl(cfd, F_SETFD, FD_CLOEXEC);
-				http_handle(cfd);
-				close(cfd);
-			}
+		if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+			if (!ipc_read()) break; /* the hub is gone: so are we */
 		}
 
 		if (idx_pair >= 0 && pfds[idx_pair].revents) {
 			if (ws_pump(pair.c, pair_ws_up, pair_ws_text, NULL) < 0 &&
-			    (pair.state == P_CONNECTING || pair.state == P_PROMPT)) {
+			    (pair.state == P_CONNECTING || (pair.state == P_PROMPT && !pair.saving))) {
 				if (pair.state == P_CONNECTING && pair.proto == PROTO_AUTO &&
 				    pair.c->use_tls && !pair.tried_fallback) {
 					pair.tried_fallback = 1;
@@ -2650,6 +3048,6 @@ int main(int argc, char **argv) {
 			}
 		}
 	}
-	close(lfd);
+	ipc_flush();
 	return 0;
 }

@@ -14,6 +14,7 @@
 #include "../payload/source/webui/json.c"
 #include "../payload/source/webui/semjson.c"
 #include "../payload/source/plugins/wire.c"
+#include "../payload/source/plugins/proto.c"
 #include "../payload/source/plugins/store.c"
 #include "../payload/source/webui/engine.c"
 #include "../payload/source/webui/routes_tv_lan.c"

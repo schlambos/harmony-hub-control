@@ -170,11 +170,6 @@ if [ -x /data/codex/androidtv_service.sh ]; then
   /data/codex/androidtv_service.sh >/dev/null 2>&1 &
 fi
 
-if [ -x /data/codex/webos_service.sh ]; then
-  # Native LG webOS TVs: keeps codex_webos running (one copy, respawned).
-  /data/codex/webos_service.sh >/dev/null 2>&1 &
-fi
-
 if [ -x /data/codex/ble_service.sh ]; then
   # W7 USB BLE dongle (6.18 + ENABLED=1 only; the service exits elsewhere).
   # Never blocks boot, Wi-Fi, hal or hci0.

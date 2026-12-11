@@ -47,7 +47,7 @@ jobs:
         run: |
           apt-get update -q
           apt-get install -y -q --no-install-recommends \
-            bzip2 ca-certificates file gcc git libc6-dev make patch \
+            bzip2 ca-certificates file gcc git libc6-dev make openssl patch \
             python3 python3-pyelftools qemu-user unzip wget xz-utils
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Let git read the checkout inside the container
@@ -58,6 +58,11 @@ jobs:
         run: |
           cc -static -Os -o /tmp/plugin-fixture tools/plugins/fixture_worker.c
           python3 tools/plugins/test_ingress.py --worker /tmp/plugin-fixture --production-layout \
+            qemu-mips payload/bin/plugin-service
+      - name: "Plugin v1.1 surfaces: compatibility ingress, control socket, vault and leases"
+        run: |
+          cc -static -Os -o /tmp/plugin-compat-worker tools/plugins/compat_worker.c
+          python3 tools/plugins/test_compat.py --worker /tmp/plugin-compat-worker \
             qemu-mips payload/bin/plugin-service
       - name: Cache the toolchain and source tarballs
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -71,6 +76,18 @@ jobs:
         run: sh tools/ci/install_bun.sh /usr/local/bin
       - name: Every shipped binary is what its source builds
         run: sh tools/ci/rebuild_check.sh
+      - name: "LG webOS plugin worker: unit tests, then its behaviour suite against the fake TV"
+        run: |
+          sh tools/webos/wol_test.sh
+          sh tools/webos/webos_worker_test.sh
+      - name: "LG webOS plugin worker under the production jail: chroot, unprivileged UID, no /dev, the shipped plugin-service"
+        run: |
+          (cd build/tmp && cc -static -Os -w -Ibearssl-0.6/inc -Ibearssl-0.6/src -o /tmp/webos-worker \
+            "$GITHUB_WORKSPACE/payload/source/webos_worker.c" \
+            $(find bearssl-0.6/src -name '*.c' | LC_ALL=C sort))
+          python3 tools/plugins/test_webos_jail.py --worker /tmp/webos-worker qemu-mips payload/bin/plugin-service
+          cc -static -Os -w -o /tmp/plugin-fixture tools/plugins/fixture_worker.c
+          python3 tools/plugins/test_compat_faults.py --worker /tmp/plugin-fixture qemu-mips payload/bin/plugin-service
       - name: Keep the build output when it differs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
