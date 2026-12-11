@@ -249,6 +249,8 @@ for marker in \
     "codex cloud HTTP guard installed" \
     "codex cloud DNS guard installed" \
     "codex cloud async HTTP guard installed" \
+    "codex offline internet check installed" \
+    "codex offline discovery guard installed" \
     "codex offline HBus guards registered" \
     "codex activity restrictions installed"; do
   grep -q -F "$marker" /out/engine.log || fail "missing from the engine log: $marker"

@@ -109,7 +109,14 @@ started = time.time()
 ticks = 0
 slowest = 0.0
 missed = []
-activity_start = activity_stop = button = firmware = None
+activity_start = activity_stop = button = firmware = touch_fw = log_run = None
+
+# Scale action timestamps proportionally when CLOUD_SECONDS < 600 (e.g. 120 s)
+# while keeping the exact 60/120/180/300 s schedule for the default 600 s run.
+t_start = min(60.0, DURATION * 0.15)
+t_fw = min(120.0, DURATION * 0.30)
+t_stop = min(180.0, DURATION * 0.50)
+t_btn = min(300.0, DURATION * 0.65)
 
 while time.time() - started < DURATION:
     elapsed = time.time() - started
@@ -120,28 +127,31 @@ while time.time() - started < DURATION:
         missed.append("t=%ds code=%s" % (elapsed, code(reply)))
         print("MISS at %ds: %s" % (elapsed, (reply or "<no reply>")[:200]), flush=True)
 
-    if activity_start is None and elapsed >= 60:
+    if activity_start is None and elapsed >= t_start:
         activity_start = hbus("harmony.engine?startactivity", {"activityId": ACTIVITY})
         print("activity start at %ds: %.2fs %s" % (elapsed, activity_start[0],
                                                   code(activity_start[1])), flush=True)
-    if firmware is None and elapsed >= 120:
-        # The one call on an installed hub that reaches the stock
-        # isInternetAvailable() and therefore the cloud DNS lookup:
-        # softwareupdate.checkForPackage asks
-        # discovery.getServiceUrl("SoftwareUpdateService/GetUpdates"), which
-        # asks populateServiceUrl, which asks isInternetAvailable(), which
-        # asks socket.dns.toip(prefMgr.environment or "ping.myharmony.com").
-        # With the DNS guard in, that is refused before a resolver is queued.
+    if firmware is None and elapsed >= t_fw:
+        # Both setup.firmware?check paths: packagemgr package check (200) and
+        # the Touch/Elite/950 base check (must fail 506 offline to avoid the
+        # bare-304 myharmony.com trap, #219), plus harmony.log?run which calls
+        # common.isInternetAvailable() directly against hal + the hanging DNS.
         firmware = hbus("setup.firmware?check",
                         {"caller": "packagemgr", "retryCount": 1,
                          "package": ["rootcertificates"]})
         print("firmware check at %ds: %.2fs %s" % (elapsed, firmware[0],
                                                    code(firmware[1])), flush=True)
-    if activity_stop is None and elapsed >= 180:
+        touch_fw = hbus("setup.firmware?check", {"package": ["base"]})
+        print("touch firmware check at %ds: %.2fs %s" % (elapsed, touch_fw[0],
+                                                         code(touch_fw[1])), flush=True)
+        log_run = hbus("harmony.log?run", {})
+        print("log run (isInternetAvailable) at %ds: %.2fs %s" % (
+            elapsed, log_run[0], code(log_run[1])), flush=True)
+    if activity_stop is None and elapsed >= t_stop:
         activity_stop = hbus("harmony.engine?startactivity", {"activityId": "-1"})
         print("activity stop at %ds: %.2fs %s" % (elapsed, activity_stop[0],
                                                  code(activity_stop[1])), flush=True)
-    if button is None and elapsed >= 300:
+    if button is None and elapsed >= t_btn:
         # A tap, the way the web UI sends one: the engine answers it even with
         # hal absent. (A hold's press/release is the holder's protocol and the
         # engine has nothing to answer a release with while hal is down.)
@@ -172,6 +182,20 @@ if firmware:
           "%.2fs (limit %.1fs), code %s" % (firmware[0], FAST_TIMEOUT, code(firmware[1])))
 else:
     check("the stock firmware check, which asks the cloud DNS, answered without waiting",
+          False, "not run")
+if touch_fw:
+    check("Touch/Elite/950 setup.firmware?check fails fast with stock 506",
+          touch_fw[0] < FAST_TIMEOUT and code(touch_fw[1]) == "506",
+          "%.2fs (limit %.1fs), code %s" % (touch_fw[0], FAST_TIMEOUT, code(touch_fw[1])))
+else:
+    check("Touch/Elite/950 setup.firmware?check fails fast with stock 506",
+          False, "not run")
+if log_run:
+    check("harmony.log?run (calls common.isInternetAvailable) answered without waiting",
+          log_run[0] < FAST_TIMEOUT and code(log_run[1]) is not None,
+          "%.2fs (limit %.1fs), code %s" % (log_run[0], FAST_TIMEOUT, code(log_run[1])))
+else:
+    check("harmony.log?run (calls common.isInternetAvailable) answered without waiting",
           False, "not run")
 if button:
     check("a button-map command completed",

@@ -424,22 +424,16 @@ local function installCloudHttpGuard()
   log.notice("codex cloud HTTP guard installed")
 end
 
--- The HTTP guard only sees a URL. Stock code also asks for a Logitech host by
--- name, without any URL: tasks/harmonywebservices/core/common.lua's
--- isInternetAvailable() calls
--- socket.dns.toip(prefMgr.environment or "ping.myharmony.com") after hal
--- answers wifi.status, and works/socket.lua's dns.toip parks the calling task
--- on system.dnsQueue + system.yieldSocketRecv for up to DNS_POLL_TIMEOUT
--- (60 s) waiting for a resolver that may never answer. That lookup never
--- reaches the HTTP guard, so with Logitech's resolvers slow, hanging or gone
--- every caller of isInternetAvailable() (harmony.engine?gettime before NTP has
--- set the clock, ipmanager's IP-device fallback, resourcemanager's sync abort
--- record, the stock discovery proxy, the crashlog uploader, the automation
--- plugins) waited out the resolver.
+-- The HTTP guard only sees a URL. Stock code can also ask for a Logitech host
+-- by name, without any URL: works/socket.lua's dns.toip/resolveip parks the
+-- calling task on system.dnsQueue + system.yieldSocketRecv for up to
+-- DNS_POLL_TIMEOUT (60 s) waiting for a resolver that may never answer.
 -- socket.dns is the shared LuaSocket dns table works/socket.lua writes its own
--- toip/resolveip onto, so patching it here covers every stock caller the same
--- way the HTTP guard covers every stock http caller. Refuse before the lookup
--- is queued, with the same clean failure the HTTP guard returns.
+-- toip/resolveip onto, so patching it here refuses any cloud-name lookup
+-- before it is queued, with the same clean failure the HTTP guard returns.
+-- common.isInternetAvailable() is handled separately by
+-- installOfflineInternetCheck() so LAN callers (Hue, Roku, Hunter Douglas,
+-- ipmanager) still see working Wi-Fi as available without any DNS dependency.
 local function installCloudDnsGuard()
   local dns = socket.dns
   if type(dns) ~= "table" or dns.__codexCloudDnsGuard then
@@ -2015,8 +2009,144 @@ local function consumeUltimateFwCheck(params)
   return true
 end
 
+-- Stock tasks/harmonywebservices/core/common.lua's isInternetAvailable() checks
+-- Wi-Fi status via hal and then resolves a Logitech hostname
+-- (prefMgr.environment or "ping.myharmony.com") via socket.dns.toip(). With the
+-- DNS guard refusing cloud names (or on a dead resolver), stock
+-- isInternetAvailable() turns permanently false, which traps LAN plugins that
+-- loop until it is true (hue.lua:826 eventListener, hue.lua:1411 getInfo —
+-- undoing #415) and skips SSDP IP refresh in Hue, Roku and Hunter Douglas.
+-- When the cloud blocker is on, answer mode-3/default (donotresolve == 1)
+-- checks from Wi-Fi + gateway status alone, with no DNS lookup, so the answer
+-- is identical whether DNS works or is dead and never parks for 60 s.
+-- offline_egress_guard.sh removes the default route and records the gateway in
+-- GATEWAY_STATE, so fall back to that saved gateway when hal reports 0.0.0.0
+-- while Wi-Fi SSID and IP are up.
+local function installOfflineInternetCheck()
+  local ok, hwsCommon = pcall(require, "tasks.harmonywebservices.core.common")
+  if not ok or type(hwsCommon) ~= "table" or
+      type(hwsCommon.isInternetAvailable) ~= "function" or
+      hwsCommon.__codexOfflineInternetCheck then
+    return
+  end
+  local stockCheck = hwsCommon.isInternetAvailable
+  hwsCommon.isInternetAvailable = function(mode, dnresolve)
+    if not cloudBlockerEnabled() then
+      return stockCheck(mode, dnresolve)
+    end
+    local donotresolve = dnresolve or 1
+    mode = mode or 0
+    if mode == 4 or donotresolve ~= 1 then
+      return stockCheck(mode, dnresolve)
+    end
+    if not session.getIp() then
+      return nil, "506", "Wi-Fi is not available"
+    end
+    local response = hbus:command("wifi.status", {donotresolve = 1})
+    if not response then
+      return nil, "500", "HBus communication error. Try again!"
+    end
+    if response.code == 200 and response.data then
+      local wlan = response.data.wlan
+      local wifiSsid = (wlan and wlan.ssid) or ""
+      if #wifiSsid == 0 then
+        return nil, "506", "Wi-Fi is not available"
+      end
+      local gateway = wlan and wlan.gateway
+      local ip = wlan and wlan.address
+      if not gateway or gateway == "" or gateway == "0.0.0.0" then
+        local saved = readFirstLine(GATEWAY_STATE)
+        if isIpv4(saved) and saved ~= "0.0.0.0" then
+          gateway = saved
+        end
+      end
+      if not (gateway and ip) or gateway == "0.0.0.0" or ip == "0.0.0.0" or ip == gateway then
+        return nil, "506", "Wi-Fi is not available"
+      end
+      if not session.getIp() then
+        return nil, "506", "Wi-Fi is not available"
+      end
+      if type(hwsCommon.connectInternet) == "function" then
+        pcall(hwsCommon.connectInternet)
+      end
+      return true, "200", "Internet is available"
+    end
+    if type(hwsCommon.disconnectInternet) == "function" then
+      pcall(hwsCommon.disconnectInternet)
+    end
+    return nil, "507", "Internet is not available"
+  end
+  hwsCommon.__codexOfflineInternetCheck = true
+  log.notice("codex offline internet check installed")
+end
+
+-- Stock discovery.populateServiceUrl() only ever fetches GetRunTimeConfig from
+-- svcs.myharmony.com. With the blocker on and isInternetAvailable() answering
+-- true for working Wi-Fi, callers passing retryCount=nil (crashlog, timemanager,
+-- account) would otherwise sleep 1+4+6=11 s retrying "host not found" from the
+-- HTTP guard and return 1001. Failing immediately with stock 506 avoids those
+-- retry sleeps and preserves the 506 Touch/Elite/950 expect on
+-- setup.firmware?check (#219). Cached lookups (useCacheOnly or unexpired
+-- RuntimeConfig) do not go through populateServiceUrl().
+local function installOfflineDiscoveryGuard()
+  local ok, disc = pcall(require, "tasks.harmonywebservices.proxy.discovery")
+  if not ok or type(disc) ~= "table" or
+      type(disc.populateServiceUrl) ~= "function" or
+      disc.__codexOfflineDiscoveryGuard then
+    return
+  end
+  local stockPopulate = disc.populateServiceUrl
+  disc.populateServiceUrl = function(serverUri, retryCount)
+    if cloudBlockerEnabled() then
+      log.notice("codex cloud blocker refused discovery populateServiceUrl")
+      return {
+        status = nil,
+        errorCode = "506",
+        messages = { "Wi-Fi is not available" }
+      }
+    end
+    return stockPopulate(serverUri, retryCount)
+  end
+  disc.__codexOfflineDiscoveryGuard = true
+  log.notice("codex offline discovery guard installed")
+end
+
+-- Stock softwareupdate.checkForPackage() only ever queries Logitech's SUS. Even
+-- when an unexpired RuntimeConfig.json is cached on disk (so discovery returns
+-- a cached URL without calling populateServiceUrl), checkForPackage would call
+-- common.makeJsonRequest with retryCount=nil (4 tries, 11 s of sleeps per call;
+-- 22 s across checkForFirmware + checkForAllPackageUpdates) against the HTTP
+-- guard. Failing immediately with stock 506 keeps Touch/Elite/950
+-- setup.firmware?check fast and consistent across cache states while Ultimate
+-- still gets 200 status=0 from offlineFirmwareCheck (#219).
+local function installOfflineSoftwareUpdateGuard()
+  local ok, swUpdate = pcall(require, "tasks.harmonywebservices.proxy.softwareupdate")
+  if not ok or type(swUpdate) ~= "table" or
+      type(swUpdate.checkForPackage) ~= "function" or
+      swUpdate.__codexOfflineSwUpdateGuard then
+    return
+  end
+  local stockCheck = swUpdate.checkForPackage
+  swUpdate.checkForPackage = function(params, retryCount)
+    if cloudBlockerEnabled() then
+      log.notice("codex cloud blocker refused softwareupdate checkForPackage")
+      return {
+        status = nil,
+        errorCode = "506",
+        messages = { "Wi-Fi is not available" }
+      }
+    end
+    return stockCheck(params, retryCount)
+  end
+  swUpdate.__codexOfflineSwUpdateGuard = true
+  log.notice("codex offline software-update guard installed")
+end
+
 local function offlineFirmwareCheck(cmd, verb, params)
   if not cloudBlockerEnabled() or not consumeUltimateFwCheck(params) then
+    if cloudBlockerEnabled() then
+      pcall(installOfflineSoftwareUpdateGuard)
+    end
     local native = require("tasks.setup.apihandler.firmware")
     return native.processCmdDefault(cmd, verb, params)
   end
@@ -2366,6 +2496,7 @@ local function settleSoftwareUpdateStatus()
     log.notice("codex software-update settle failed:", tostring(err))
     return
   end
+  pcall(installOfflineSoftwareUpdateGuard)
   log.notice("codex software-update status settled for the offline boot")
 end
 
@@ -2521,6 +2652,14 @@ if not melodiousOff() then
   local asyncOk, asyncErr = pcall(installCloudAsyncHttpGuard)
   if not asyncOk then
     log.notice("codex cloud async HTTP guard failed:", tostring(asyncErr))
+  end
+  local inetOk, inetErr = pcall(installOfflineInternetCheck)
+  if not inetOk then
+    log.notice("codex offline internet check failed:", tostring(inetErr))
+  end
+  local discOk, discErr = pcall(installOfflineDiscoveryGuard)
+  if not discOk then
+    log.notice("codex offline discovery guard failed:", tostring(discErr))
   end
   installOfflineApiGuards()
   installActivityRestrictions()
