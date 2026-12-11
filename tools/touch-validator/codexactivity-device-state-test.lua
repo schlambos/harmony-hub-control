@@ -906,6 +906,49 @@ do
   check("status: the reported belief is the one the engine then uses", #list == 0, tostring(#list))
 end
 
+-- == Status before any config load hands over the devices ===================
+-- The usual boot order: the engine loads its devices before this plugin
+-- starts, so neither capture (the reader's device table, the account) has
+-- fired yet. Status must still answer from the file (#307): the saved
+-- entries are what the next activity start will restore.
+do
+  local h = openHarness({ stateFile = '{"111":{"Input":"HDMI 2"},"222":{"Input":"HDMI 1"}}' })
+  local processRequest = findUpvalue(h.plugin.discover, "processRequest")
+  local response = processRequest(encodeJson({ id = "s0", op = "Status" }))
+  check("boot order: status answers from the file before any device table is handed over",
+    type(response.trackedInputs) == "table" and response.trackedInputs["111"] == "HDMI 2" and
+    response.trackedInputs["222"] == "HDMI 1", encodeJson(response.trackedInputs))
+  local tracked = processRequest(encodeJson({ id = "s1", op = "TrackedState" }))
+  check("boot order: the TrackedState op answers the same map on its own",
+    tracked.ok == true and type(tracked.trackedInputs) == "table" and
+    tracked.trackedInputs["111"] == "HDMI 2", encodeJson(tracked.trackedInputs))
+  check("boot order: reading writes nothing", fs.writes == 0, tostring(fs.writes))
+end
+
+-- == SetTrackedState before any config load ==================================
+-- With no live device object to validate against, the correction is saved
+-- to the file (nothing sent) and put on the device before its first state
+-- command, like every other saved input.
+do
+  local h = openHarness({})
+  local processRequest = findUpvalue(h.plugin.discover, "processRequest")
+  local device = tvDevice(h.deviceClass, "111")
+  local response = processRequest(encodeJson({
+    id = "r0", op = "SetTrackedState", deviceId = "111", state = "Input", value = "HDMI 3",
+  }))
+  check("boot order set: it answers ok and says nothing was sent",
+    response.ok == true and response.sent == false and response.value == "HDMI 3",
+    encodeJson(response))
+  check("boot order set: the snapshot is saved",
+    fs.writes == 1 and (storedState() or {})["111"] ~= nil and
+    (storedState() or {})["111"].Input == "HDMI 3", encodeJson(storedState()))
+  check("boot order set: no command was sent", #h.sent == 0, tostring(#h.sent))
+  local list = {}
+  device:getStateCommands("Input", "HDMI 3", list)
+  check("boot order set: the next activity start walks from the corrected input",
+    #list == 0 and device.states.Input.currentRelativeState == 4, tostring(#list))
+end
+
 -- == The hooks install once =================================================
 do
   local h = openHarness({})

@@ -344,8 +344,10 @@ GET /api/device-state
 `trackedInputs` has one entry per device the hub tracks: its input, or
 `null` when the hub has no input for it yet. Devices that report their own
 state (Home Assistant, network TVs, anything on transport 64) are not in it.
-The answer comes from the offline writer's `Status` operation; a hub whose
-plugin has no such field answers with an empty map.
+Before the engine has handed the plugin its device table, the saved file's
+entries are the answer. The route asks the offline writer's dedicated
+`TrackedState` operation; an older hub whose plugin does not know it
+answers with an empty map.
 
 Correct it without sending anything (`render_device_state_json()`):
 
@@ -363,6 +365,9 @@ offline writer as `SetTrackedState`, which sets the engine's tracked input
 and saves it. **No infrared, Bluetooth or network command is sent.**
 A device that is unknown, has no inputs, or reports its own state is
 refused with `422` and the writer's reason; a malformed body gives `400`.
+Before the engine has handed the plugin its device table there is no live
+device to check against, so the correction is saved to the file unchecked
+and validated when the device is next asked for its state commands.
 
 ## Home Assistant devices
 
