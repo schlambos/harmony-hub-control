@@ -37,6 +37,12 @@
 #   qemu_test.sh factoryreset  Pair-held factory reset erases mtd4 only: the store on mtd5
 #                         (stage-2, module sets, boot pointers) survives and the next boot is
 #                         an ordinary 6.18 boot on a fresh data partition
+#   qemu_test.sh pack     the read-only SquashFS-xz core pack: a good pack is verified by
+#                         SHA-256 and mounted by loop; corrupt, missing and wrong-ID packs are
+#                         never mounted and never stop boot (the wrong-ID case is also what an
+#                         interrupted store update leaves behind)
+#   qemu_test.sh budget   measured mtd5 (stage-2 + core.sqfs + dongle.sqfs) and Hub 1 mtd4
+#                         usage; needs HUB1_BACKUP
 #   qemu_test.sh all      fs and rw; the recovery mode also needs the test-only binaries below
 #
 # BACKUP (read-only mount in docker.sh) holds mtd0.bin..mtd6.bin and SHA256SUMS.txt.
@@ -1196,6 +1202,140 @@ PY
     echo 'RESULT factoryreset_all=OK'
 }
 
+# pack_prep MODE IN OUT NAME [hub]: run the real staging tools in a disposable guest and save
+# the flash. Used by pack and budget; see qemu/pack_fixture.sh for the modes. "hub" stages the
+# real Hub artifacts (k6s2-stage2.tar + k6s2-core.sqfs + k6s2-dongle.sqfs) instead of the
+# Malta test ones, which is what the budget measurement needs.
+pack_prep() {
+    local mode="$1" in="$2" out="$3" name="$4" set="${5:-qemu}"
+    local dir="$T/$name" cpio="$T/$name.cpio"
+    [ -s "$KERNEL" ] || { echo "pack: $KERNEL missing (run build.sh malta first)" >&2; return 1; }
+    [ -s "$BUSYBOX" ] || { echo "pack: $BUSYBOX missing (run build.sh busybox first)" >&2; return 1; }
+    [ -s "$OUT_DIR/k6-stage" ] || { echo "pack: $OUT_DIR/k6-stage missing (run build.sh hub first)" >&2; return 1; }
+    initramfs "$dir" "$HERE/pack_fixture.sh" "$cpio" \
+        sh mount umount mkdir rm cp cat grep awk df sync sleep ln realpath mktemp flock rmdir mv wc sed printf dd sha256sum
+    mkdir -p "$dir/fixture/sets" "$dir/fixture/stage2" "$dir/fixture/packs"
+    printf '%s\n' "$mode" > "$dir/fixture/mode"
+    cp "$OUT_DIR/k6-stage" "$HERE/../tools/stage-module-set.sh" "$HERE/../tools/stage-stage2.sh" \
+       "$HERE/../tools/stage-pack.sh" "$dir/fixture/"
+    if [ "$set" = hub ]; then
+        cp "$OUT_DIR/k6s2-core.sqfs" "$dir/fixture/packs/core.sqfs"
+        cp "$OUT_DIR/k6s2-dongle.sqfs" "$dir/fixture/packs/dongle.sqfs"
+        cp "$OUT_DIR/k6s2-core-pack-id" "$dir/fixture/expected-pack-id"
+        cp "$OUT_DIR/k6s2-dongle-pack-id" "$dir/fixture/expected-dongle-pack-id"
+        tar -C "$dir/fixture/stage2" -xf "$OUT_DIR/k6s2-stage2.tar"
+    else
+        cp "$OUT_DIR/qemu-core-pack-id" "$dir/fixture/expected-pack-id"
+        cp "$OUT_DIR/qemu-core.sqfs" "$dir/fixture/packs/core.sqfs"
+        [ -f "$T/qemu-core-foreign.sqfs" ] && cp "$T/qemu-core-foreign.sqfs" "$dir/fixture/packs/foreign.sqfs"
+        tar -C "$dir/fixture/sets" -xf "$OUT_DIR/qemu-modules.tar"
+        tar -C "$dir/fixture/stage2" -xf "$OUT_DIR/qemu-stage2.tar"
+    fi
+    (cd "$dir" && find . | cpio -o -H newc --quiet) > "$cpio"
+    rm -f "$out"
+    python3 "$HERE/qemu_run.py" --log "$R/$name.log" --seconds 120 \
+        --finish-on "RESULT pack_fixture=OK" --pmemsave "$FLASH_ADDR:0x1000000:$out" -- \
+        "${QEMU[@]}" -serial null -serial stdio -initrd "$cpio" \
+        -device loader,file="$in",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_BOTH_RW"
+    guest_result pack_fixture "$R/$name.log"
+}
+
+# Read-only SquashFS-xz core pack on mtd5: a good pack boots from the verified pack by loop;
+# a corrupt, missing or wrong-ID pack is never mounted, never loaded, and never stops boot
+# (the hub falls back to the embedded recovery set with PID 1 alive). The wrong-ID case is
+# also the state an interrupted store update leaves behind: the old stage-2 boots and finds
+# a pack whose ID it does not recognise.
+test_pack() {
+    local loader="$OUT_DIR/vmlinux-malta-loader" stage2_tar="$OUT_DIR/qemu-stage2.tar"
+    local base="$T/pack-base.bin" stage2_id id pack_id modules mode flash log
+    local loader_qemu=("${QEMU[@]}")
+    local kargs="mem=64M console=ttyS1 $MTD_DATA_RW rdinit=/init"
+    local secs="${BOOT_SECONDS:-110}"
+
+    [ -s "$KERNEL" ] || { echo "pack: $KERNEL missing (run build.sh malta first)" >&2; return 1; }
+    [ -s "$BUSYBOX" ] || { echo "pack: $BUSYBOX missing (run build.sh busybox first)" >&2; return 1; }
+    [ -s "$loader" ] || { echo "pack: $loader missing (run build.sh malta-loader first)" >&2; return 1; }
+    [ -s "$stage2_tar" ] || { echo "pack: $stage2_tar missing (run build.sh malta first)" >&2; return 1; }
+    [ -s "$OUT_DIR/qemu-core.sqfs" ] || { echo "pack: $OUT_DIR/qemu-core.sqfs missing (run build.sh malta first)" >&2; return 1; }
+    [ -s "$OUT_DIR/qemu-core-pack-id" ] || { echo "pack: $OUT_DIR/qemu-core-pack-id missing (run build.sh malta first)" >&2; return 1; }
+    command -v mksquashfs > /dev/null || { echo "pack: mksquashfs missing (run via docker.sh)" >&2; return 1; }
+    stage2_id=$(cat "$OUT_DIR/qemu-stage2-id")
+    id=$(cat "$OUT_DIR/qemu-module-id")
+    pack_id=$(cat "$OUT_DIR/qemu-core-pack-id")
+    modules=$(tar -xOf "$OUT_DIR/qemu-modules.tar" "$id/load.list" | wc -l)
+    loader_qemu[${#loader_qemu[@]}-1]="$loader"
+    flash_image "$base"
+
+    # A second, internally valid pack: the same modules with one file changed, so its ID
+    # differs from this build's.
+    rm -rf "$T/foreign" && mkdir -p "$T/foreign"
+    tar -xf "$OUT_DIR/qemu-modules.tar" -C "$T/foreign"
+    printf 'another build\n' >> "$T/foreign/$id/wpa_supplicant"
+    mksquashfs "$T/foreign/$id" "$T/qemu-core-foreign.sqfs" -b 128K -comp xz -noappend \
+        -all-root -no-xattrs -no-exports -processors 1 > "$T/foreign-mksquashfs.log" 2>&1 ||
+        { tail -n 10 "$T/foreign-mksquashfs.log" >&2; return 1; }
+    test "$(sha256sum "$T/qemu-core-foreign.sqfs" | cut -d ' ' -f1)" != "$pack_id"
+
+    # Good pack: the store holds the pack and the stage-2 kernel, and no extracted set.
+    pack_prep pack-good "$base" "$T/pack-good.bin" pack-good
+    python3 "$HERE/qemu_run.py" --log "$R/pack-good.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT pack_good_done=OK" \
+        --send '+18:\r' \
+        --send "+22:test -d /sys/module/cfg80211 && test -d /sys/module/mac80211 && ! grep -q 'mtdblock5 ' /proc/mounts && ! grep -q 'loop' /proc/mounts && test -f /ram/codex-core-pack-id && echo RESULT pack_good_loaded=O\"\"K\r" \
+        --send "+26:echo RESULT pack_good_done=O\"\"K\r" -- \
+        "${loader_qemu[@]}" -serial null -serial stdio \
+        -device loader,file="$T/pack-good.bin",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+    grep -aF "core pack $pack_id verified by SHA-256 and mounted read-only" "$R/pack-good.log"
+    grep -aF "module store $id verified on mtd5 ($modules modules)" "$R/pack-good.log"
+    guest_result pack_good_loaded "$R/pack-good.log"
+    guest_result pack_good_done "$R/pack-good.log"
+
+    # Corrupt, missing and wrong-ID packs: nothing may be mounted or loaded from them, and
+    # the hub must fall back to the embedded recovery set instead of failing to boot.
+    for mode in corrupt missing wrongid; do
+        flash="$T/pack-$mode.bin"
+        pack_prep "pack-$mode" "$base" "$flash" "pack-$mode"
+        log="$R/pack-$mode.log"
+        python3 "$HERE/qemu_run.py" --log "$log" --seconds "$secs" \
+            --expect "recovery root ready" --send '+1:\r' -- \
+            "${loader_qemu[@]}" -serial null -serial stdio \
+            -device loader,file="$flash",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+        grep -aF "no core pack with this build's ID on mtd5" "$log"
+        grep -aF 'using embedded Wi-Fi recovery' "$log"
+        grep -aF 'recovery: no WPA2 supplicant available (mtd5 has no staged set)' "$log"
+        ! grep -aq 'verified by SHA-256 and mounted read-only' "$log"
+        ! grep -aq 'handing over to stock\|Kernel panic' "$log"
+        echo "RESULT pack_${mode}_refused=OK"
+    done
+    echo 'RESULT pack_all=OK'
+}
+
+# Measured flash budgets (REVIEW_FLASH_STORAGE_LAYOUT.md §3C): mtd5 with stage-2 + core.sqfs +
+# dongle.sqfs together, and a full Hub 1 configuration on mtd4 with the dongle pack staged
+# there. HUB1_BACKUP must hold that hub's mtd0.bin..mtd6.bin.
+test_budget() {
+    local base="$T/budget-base.bin" hub1="$T/budget-hub1.bin"
+    [ -s "$OUT_DIR/k6s2-core.sqfs" ] || { echo "budget: $OUT_DIR/k6s2-core.sqfs missing (run build.sh hub first)" >&2; return 1; }
+    [ -s "$OUT_DIR/k6s2-dongle.sqfs" ] || { echo "budget: $OUT_DIR/k6s2-dongle.sqfs missing (run build.sh hub first)" >&2; return 1; }
+    [ -s "$OUT_DIR/k6s2-stage2.tar" ] || { echo "budget: $OUT_DIR/k6s2-stage2.tar missing (run build.sh hub first)" >&2; return 1; }
+    [ -n "${HUB1_BACKUP:-}" ] && [ -f "$HUB1_BACKUP/mtd4.bin" ] ||
+        { echo "budget: set HUB1_BACKUP to a full Hub 1 flash backup (mtd0.bin..mtd6.bin)" >&2; return 1; }
+    flash_image "$base"
+    cat "$HUB1_BACKUP"/mtd{0,1,2,3,4,5,6}.bin > "$hub1"
+    [ "$(stat -c %s "$hub1")" = 16777216 ] || { echo "Error: Hub 1 flash image is not 16 MB" >&2; return 1; }
+
+    pack_prep budget "$base" "$T/budget-mtd5.bin" budget-mtd5 hub
+    grep -aE '^RESULT (mtd5_|dongle_on_cache)' "$R/budget-mtd5.log"
+    grep -aq '^RESULT mtd5_with_dongle_avail_kib=[0-9]' "$R/budget-mtd5.log" || return 1
+
+    pack_prep hub1 "$hub1" "$T/budget-hub1-out.bin" budget-hub1 hub
+    grep -aE '^RESULT hub1_mtd4_(used|avail)_kib=' "$R/budget-hub1.log"
+
+    pack_prep hub1-dongle "$hub1" "$T/budget-hub1-dongle-out.bin" budget-hub1-dongle hub
+    grep -aE '^RESULT hub1_(dongle_on_mtd4|mtd4_avail_after_dongle_kib)=' "$R/budget-hub1-dongle.log"
+    echo 'RESULT budget_all=OK'
+}
+
 test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs legacy mmap layout    initramfs "$T/initramfs-hal" "$HERE/hal_test_init.sh" "$T/hal-initrd.cpio" \
         sh mount umount ls cat grep wc head tail dmesg uname sleep kill chroot mkdir pidof poweroff
     flash_image "$T/flash-hal.bin"
@@ -1256,6 +1396,8 @@ case "${1:-all}" in
     wifi5g) test_wifi5g ;;
     oneslot) test_oneslot ;;
     factoryreset) test_factoryreset ;;
+    pack) test_pack ;;
+    budget) test_budget ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|factoryreset|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|factoryreset|pack|budget|all" >&2; exit 1 ;;
 esac

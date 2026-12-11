@@ -515,7 +515,8 @@ static void usb_role_gadget(void)
 }
 
 /* Load the serial gadget from the verified module store (recovery console). The store
- * was mounted read-only and unmounted by load_module_store(); mount it again briefly. */
+ * was mounted read-only and unmounted by load_module_store(); mount it again briefly.
+ * With packs the same verified core pack is mounted by loop. */
 static void load_recovery_serial(void)
 {
 	static const char *const mods[] = {
@@ -523,7 +524,9 @@ static void load_recovery_serial(void)
 		"libcomposite.ko", "u_serial.ko", "usb_f_acm.ko", "usb_f_obex.ko",
 		"usb_f_serial.ko", "g_serial.ko", NULL
 	};
+	char loopdev[16] = "";
 	unsigned int i;
+	int packed;
 
 	if (mount("/dev/mtdblock5", CACHE_ROOT, "jffs2",
 		  MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL) < 0) {
@@ -531,8 +534,11 @@ static void load_recovery_serial(void)
 		log_message("recovery serial: module store not mountable; using embedded set");
 		return;
 	}
+	packed = pack_mount(loopdev);
 	for (i = 0; mods[i]; i++)
-		load_one_module(CACHE_SET, mods[i]);
+		load_one_module(packed == 0 ? PACK_MNT : CACHE_SET, mods[i]);
+	if (packed == 0)
+		pack_unmount(loopdev);
 	if (umount2(CACHE_ROOT, 0) < 0)
 		log_message("recovery serial: could not unmount module store");
 	usb_role_gadget();
@@ -730,27 +736,42 @@ static void bind_bluetoothd_mgmtops(int malta)
 }
 
 /* The dongle set ID of this build, on the /ram tmpfs. usb_port_service.sh reads it as the
- * only trusted ID; nothing on removable media can influence it. */
+ * only trusted ID; nothing on removable media can influence it. DONGLE_PACK_ID is the
+ * SHA-256 of the read-only SquashFS-xz dongle pack file itself, pinned the same way. */
 #ifndef DONGLE_SET_ID
 #define DONGLE_SET_ID ""
 #endif
+#ifndef DONGLE_PACK_ID
+#define DONGLE_PACK_ID ""
+#endif
+
+static void write_ram_id(const char *path, const char *id)
+{
+	char line[96];
+	int fd, length;
+
+	length = snprintf(line, sizeof(line), "%s\n", id);
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0444);
+	if (fd < 0) {
+		log_errno(path);
+		return;
+	}
+	if (write(fd, line, length) != length)
+		log_errno(path);
+	close(fd);
+}
 
 static void write_dongle_id(void)
 {
-	int fd;
-
+	if (CORE_PACK_ID[0])
+		write_ram_id("/ram/codex-core-pack-id", CORE_PACK_ID);
 	if (!DONGLE_SET_ID[0]) {
 		log_message("no dongle set ID in this build; the optional USB dongle set stays off");
 		return;
 	}
-	fd = open("/ram/codex-dongle-id", O_WRONLY | O_CREAT | O_TRUNC, 0444);
-	if (fd < 0) {
-		log_errno("create /ram/codex-dongle-id");
-		return;
-	}
-	if (write(fd, DONGLE_SET_ID "\n", sizeof(DONGLE_SET_ID)) != (int)sizeof(DONGLE_SET_ID))
-		log_errno("write /ram/codex-dongle-id");
-	close(fd);
+	write_ram_id("/ram/codex-dongle-id", DONGLE_SET_ID);
+	if (DONGLE_PACK_ID[0])
+		write_ram_id("/ram/codex-dongle-pack-id", DONGLE_PACK_ID);
 }
 
 int main(int argc, char **argv)

@@ -16,6 +16,7 @@
 set -u
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 STAGE="$HERE/../tools/stage-dongle-set.sh"
+STAGEPACK="$HERE/../tools/stage-pack.sh"
 SVC="$HERE/../../../payload/scripts/usb_port_service.sh"
 T=$(mktemp -d "${TMPDIR:-/tmp}/k6-dongle.XXXXXX")
 trap 'rm -rf "$T"' EXIT HUP INT TERM
@@ -24,10 +25,11 @@ ok() { echo "ok   - $1"; }
 bad() { echo "FAIL - $1"; fail=1; }
 check() { if [ "$1" = 0 ]; then ok "$2"; else bad "$2"; fi; }
 
-for f in "$STAGE" "$SVC"; do
+for f in "$STAGE" "$STAGEPACK" "$SVC"; do
 	[ -f "$f" ] || { echo "FAIL - missing $f"; exit 1; }
 done
 sh -n "$STAGE"; check $? "stage-dongle-set.sh parses"
+sh -n "$STAGEPACK"; check $? "stage-pack.sh parses"
 sh -n "$SVC"; check $? "usb_port_service.sh parses"
 
 # --- a stand-in for busybox-extra ---------------------------------------------
@@ -263,6 +265,91 @@ printf '%s' "$ID" > "$T/dongle-id"
 out=$(run_loader "$ID")
 [ -z "$(echo "$out" | grep -E '^(data|usb|cache) ')" ]
 check $? "a set whose manifest does not hash to the expected ID is refused"
+
+# --- the read-only SquashFS-xz pack (stage-pack.sh + usb_port_service.sh) -------------
+# A pack is a single file whose ID is the SHA-256 of the file itself. Nothing may be staged
+# or mounted unless the file hashes to the ID this image was built with.
+printf 'fake squashfs pack\n' > "$T/dongle.sqfs"
+PACKID=$(sha256sum "$T/dongle.sqfs" | cut -d ' ' -f1)
+printf 'a pack from another build\n' > "$T/foreign.sqfs"
+
+out=$(BUSYBOX="$T/bb" sh "$STAGEPACK" --target usb --name dongle "$T/dongle.sqfs" 2>&1)
+echo "$out" | grep -q "no --expect and no /ram/codex-dongle-pack-id"
+check $? "without a trusted pack ID, staging refuses rather than trusting the file"
+out=$(BUSYBOX="$T/bb" sh "$STAGEPACK" --target usb --name dongle --expect "$PACKID" "$T/foreign.sqfs" 2>&1)
+echo "$out" | grep -q "does not hash to this build's pack ID"
+check $? "a pack that does not hash to the expected ID is refused"
+out=$(BUSYBOX="$T/bb" sh "$STAGEPACK" --target bogus --name dongle --expect "$PACKID" "$T/dongle.sqfs" 2>&1)
+echo "$out" | grep -q "cache, data or usb"
+check $? "an unknown --target is refused"
+ln -s "$T/dongle.sqfs" "$T/dongle-link.sqfs"
+out=$(BUSYBOX="$T/bb" sh "$STAGEPACK" --target usb --name dongle --expect "$PACKID" "$T/dongle-link.sqfs" 2>&1)
+echo "$out" | grep -q "is a symlink; staging refuses to follow it"
+check $? "a symlinked pack is refused"
+grep -q 'mv "\$tmp" "\$dest/\$name.sqfs"' "$STAGEPACK"
+check $? "a pack is published by rename, so a cut leaves the old pack or nothing"
+grep -q 'DONGLE_PACK_ID_FILE:-/ram/codex-dongle-pack-id' "$SVC"
+check $? "the loader reads the pack ID /init wrote, not one from the pack"
+grep -q 'DONGLE_PACK_DATA_ROOT:-/data/kernel6/packs' "$SVC"
+check $? "the mtd4 pack location is /data/kernel6/packs"
+grep -q 'DONGLE_PACK_USB_ROOT:-/mnt/usb-storage/kernel6/packs' "$SVC"
+check $? "the USB pack location is /mnt/usb-storage/kernel6/packs"
+grep -q 'DONGLE_PACK_CACHE_ROOT:-\$STORE/kernel6/packs' "$SVC"
+check $? "the mtd5 pack location is /mnt/k6-dongle/kernel6/packs"
+grep -q 'mount -t squashfs -o ro,nodev,nosuid,noexec' "$SVC"
+check $? "a pack is only ever mounted read-only"
+grep -q 'verify_pack "\$_file" "\$1"' "$SVC"
+check $? "a pack is verified by SHA-256 before it is selected"
+grep -q 'the RAM copy of the dongle pack does not verify' "$SVC"
+check $? "a USB pack is copied to RAM and re-verified before it is mounted"
+grep -q 'no verified dongle pack for this build in any location' "$SVC"
+check $? "a missing pack is logged and the group simply does not load"
+# the pack search keeps the data -> usb -> cache order from #432
+awk '/^find_pack\(\)/,/^}/' "$SVC" | grep -q 'for _kind in data usb cache'
+check $? "the pack search keeps the data, then usb, then cache order"
+
+{
+	echo 'log() { :; }'
+	echo 'mount_store() { return 1; }'
+	echo 'LOG=$T/pack.log'
+	echo 'DONGLE_PACK_DATA_ROOT=$T/pdata'
+	echo 'DONGLE_PACK_USB_ROOT=$T/pusb'
+	echo 'DONGLE_PACK_CACHE_ROOT=$T/pstore/kernel6/packs'
+	echo 'DONGLE_PACK_RAM_ROOT=$T/pram'
+	echo 'SHA256=sha256sum'
+	echo 'STORE=$T/pstore'
+	sed -n '/^sha_of()/,/^}/p' "$SVC"
+	sed -n '/^verify_pack()/,/^}/p' "$SVC"
+	sed -n '/^find_pack()/,/^}/p' "$SVC"
+} > "$T/pfns.sh"
+
+run_pack() { # $1 = expected pack id ("" = none)
+	( . "$T/pfns.sh"; find_pack "$1" ) 2>&1
+}
+
+mkdir -p "$T/pdata/$PACKID" "$T/pusb/$PACKID"
+cp "$T/dongle.sqfs" "$T/pdata/$PACKID/dongle.sqfs"
+cp "$T/dongle.sqfs" "$T/pusb/$PACKID/dongle.sqfs"
+
+out=$(run_pack "$PACKID")
+echo "$out" | grep -q "^data $T/pdata/$PACKID/dongle.sqfs$"
+check $? "a verified pack on mtd4 wins over the same pack on USB (priority order)"
+
+printf 'evil\n' > "$T/pdata/$PACKID/dongle.sqfs"
+out=$(run_pack "$PACKID")
+echo "$out" | grep -q "^usb $T/pram/$PACKID/dongle.sqfs$"
+check $? "a corrupt mtd4 pack is skipped and the USB copy is used from RAM"
+
+printf 'evil\n' > "$T/pusb/$PACKID/dongle.sqfs"
+out=$(run_pack "$PACKID")
+[ -z "$(echo "$out" | grep -E '^(data|usb|cache) ')" ]
+check $? "with every location corrupt, no pack is selected (boot is unaffected)"
+
+# an internally valid pack from another build, at this build's path
+cp "$T/foreign.sqfs" "$T/pdata/$PACKID/dongle.sqfs"
+out=$(run_pack "$PACKID")
+[ -z "$(echo "$out" | grep -E '^(data|usb|cache) ')" ]
+check $? "a pack whose SHA-256 is not this build's is refused even at the expected path"
 
 [ "$fail" = 0 ] && echo "dongle storage: all checks passed"
 exit "$fail"

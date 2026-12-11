@@ -174,8 +174,153 @@ supported place is `--target data`. On Hub 2 that is expected to be refused
 (2,460 KiB free, 1,251 KiB needed, 1,536 KiB floor): the gate working, not a
 bug. Host tests: `tests/dongle_storage_test.sh`.
 
-**Port service** (`payload/scripts/usb_port_service.sh`, 6.18 only):
-`ensure-host` applies the port policy (gadget by default; host only in
+## Read-only SquashFS-xz packs on `mtd5` (core and dongle)
+
+`REVIEW_FLASH_STORAGE_LAYOUT.md` §3C / Option 1: the read-only sets are stored as
+**SquashFS-xz images with 128K blocks** instead of extracted JFFS2 directories.
+`build.sh` (`package_pack`) builds `out/k6s2-core.sqfs` and `out/k6s2-dongle.sqfs`
+from the very same set directories the `.tar` archives come from
+(`mksquashfs -b 128K -comp xz -noappend -all-root -no-xattrs -no-exports
+-mkfs-time <SOURCE_DATE_EPOCH> -processors 1`, so the bytes are reproducible), and
+records each pack's ID: **the SHA-256 of the pack file itself**
+(`out/k6s2-core-pack-id`, `out/k6s2-dongle-pack-id`). Those IDs are compiled into
+`/init` (`CORE_PACK_ID`, `DONGLE_PACK_ID`) exactly like `MODULE_SET_ID`, and
+`/init` writes them to `/ram/codex-core-pack-id` and `/ram/codex-dongle-pack-id`.
+
+- **`/init` (`initramfs/module-store.h`).** It mounts `mtd5` read-only, hashes
+  `/kernel6/packs/<CORE_PACK_ID>/core.sqfs` and compares it with the compiled-in
+  ID **before** anything else: only then does it attach the file to a free loop
+  device (`/dev/loop-control`, `LOOP_CTL_GET_FREE`, `LOOP_SET_FD`) and mount it
+  `ro,nodev,nosuid,noexec` as `squashfs` at `/mnt/k6-pack`. Inside the mount the
+  existing rules still apply: the manifest must hash to `MODULE_SET_ID`, every
+  file it names must match before the first `finit_module`, and the supplicant is
+  copied to RAM. Afterwards the pack is unmounted, the loop device released and
+  `mtd5` unmounted, so no store mount is left for stock userspace. A pack that is
+  missing, late, corrupt or from another build is never mounted and never loaded:
+  `/init` falls back to an extracted set when one verifies, and otherwise to the
+  embedded recovery set, exactly as before. The same verified pack is what
+  recovery borrows its `wpa_supplicant` from (only when the pack's SHA-256 is this
+  build's ID).
+- **Dongle pack (`payload/scripts/usb_port_service.sh`).** The pack is searched
+  first, in the **`data`, then `usb`, then `cache`** order from #432
+  (`/data/kernel6/packs/<id>/dongle.sqfs`,
+  `/mnt/usb-storage/kernel6/packs/<id>/dongle.sqfs`,
+  `/mnt/k6-dongle/kernel6/packs/<id>/dongle.sqfs`). A USB pack is copied to
+  `/var/volatile/k6-dongle-pack/<id>` and **re-verified** before it is mounted, so
+  the bytes that mount are the bytes that verified. `k6-loop` (built by `build.sh`
+  beside `k6-insmod`; the hub's BusyBox has no `losetup`) attaches it, and it is
+  mounted `ro,nodev,nosuid,noexec`. `dongle_cleanup` unmounts the pack, releases
+  the loop device and drops any `mtd5` mount. With no pack the extracted dongle
+  set is still used, so nothing regresses on a hub staged before packs existed.
+- **Staging.** `tools/stage-pack.sh [--target cache|data|usb] [--expect ID]
+  [--name core|dongle] FILE.sqfs` runs under `k6-stage`. It hashes the whole file
+  and compares it with the expected ID before writing a byte, copies to a
+  temporary name, hashes the copy, and publishes it by `mv` (so a cut leaves the
+  old pack or nothing), then hashes the published file again. It refuses
+  symlinks, a non-regular file, a wrong ID, and a target that would break the
+  `mtd4` (`1,536 KiB`) or `mtd5` (`512 KiB`) floor.
+- **Kernel.** `sprint2.config` adds `CONFIG_SQUASHFS_XZ=y`, `CONFIG_XZ_DEC=y` and
+  `CONFIG_BLK_DEV_LOOP=y` to stage-2 (`sprint1b-size.config` and `sprint1e.config`
+  no longer turn the first two off). The review also lists
+  `CONFIG_MTD_BLOCK_RO=y`: in 6.18 it is mutually exclusive with
+  `CONFIG_MTD_BLOCK=y` (`drivers/mtd/Kconfig`: `depends on MTD_BLOCK!=y`), and
+  this image mounts `mtd5` through `mtdblock`, so it cannot be enabled; the packs
+  are loop-mounted read-only and need no MTD block device of their own. The
+  one-slot loader reads stage-2 from JFFS2 and needs none of this, so
+  `harmony-hub-loader.uImage` is unchanged.
+- **QEMU.** `qemu/qemu_test.sh pack` (good pack; corrupt, missing and wrong-ID
+  packs refused, never mounted, boot continues in embedded recovery) and
+  `qemu/qemu_test.sh budget` (measured `mtd5` and `mtd4` usage). Host:
+  `tests/dongle_storage_test.sh` covers the pack staging and loading rules.
+
+**Measured (`qemu_test.sh budget`, clean store, this build's artifacts).**
+
+| what | bytes / KiB |
+| --- | --- |
+| `k6s2-core.sqfs` | `1,638,400 B` (`1,600.0 KiB`) |
+| `k6s2-dongle.sqfs` | `954,368 B` (`932.0 KiB`) |
+| `harmony-hub-k6s2.uImage` (stage-2, with `/rescue`) | `1,814,894 B` (`1,772.4 KiB`), **+11,133 B** vs the pre-pack build |
+| `harmony-hub-loader.uImage` | `670,984 B`, **unchanged** (the loader needs none of this) |
+| `mtd5` clean | `4,816 KiB` free |
+| `mtd5` after stage-2 | `3,044 KiB` free |
+| `mtd5` after `core.sqfs` | `1,412 KiB` free |
+| `mtd5` with `dongle.sqfs` as well | `480 KiB` free — **the 512 KiB floor refuses it** |
+| Hub 1 `mtd4` as flashed (2026-12-07) | `3,848 KiB` used, `1,272 KiB` free |
+| Hub 1 `mtd4` with the dongle pack (`--target data`) | refused: `1,272 KiB` free is already under the `1,536 KiB` floor |
+
+The review's `3,826.9 KiB` / `~989 KiB free` used the **`-norescue`** stage-2
+(`1,272,965 B`); this build's stage-2 keeps `/rescue` and is `542 KiB` larger, so
+all three together would leave `480 KiB`, under the floor the staging tools
+enforce. The dongle pack therefore belongs on `data` or USB on a one-slot hub
+with this stage-2 — which is what #432's location order does anyway — or stage-2
+needs the `/rescue` drop the review measured.
+
+## Updating the store when the new pack does not fit beside the old one
+
+The review's "live atomic updates intact" holds only for the extracted sets: a
+replacement `core.sqfs` is ~1.6 MB and `mtd5` has under 1 MB free once stage-2,
+`core.sqfs` and `dongle.sqfs` are on it, so **the new pack cannot be staged next
+to the old one**. The update path is therefore explicit, and it is Option A:
+**verify off-flash, then replace in place, boot pointer last.**
+
+1. **Verify in RAM (or on `mtd4`).** Upload the new stage-2 bundle and the new
+   pack to a RAM-backed directory (`/ram`, a 12 MiB tmpfs; `mtd4` when RAM is
+   short). `stage-pack.sh --expect <new pack ID>` and `stage-stage2.sh` hash the
+   whole file before they write anything, and the new pack ID is the one the new
+   stage-2 image carries — never the running image's `/ram/codex-core-pack-id`,
+   which is deliberately not consulted for an update. Nothing on `mtd5` changes
+   until both files hash correctly.
+2. **Make room on `mtd5`.** Remove the old `core.sqfs` (its directory
+   `/kernel6/packs/<old id>/`). The stage-2 kernel, the boot pointers and the
+   dongle pack stay untouched, so the hub is still bootable from this moment on.
+3. **Write the new pack** under its own ID (`stage-pack.sh --name core
+   --expect <new ID>`), which publishes it by `mv` after hashing the copy.
+4. **Stage the new stage-2 bundle** (`stage-stage2.sh`): with the old pack gone
+   there is room for the new `kernel.uImage` beside the old one, and
+   `stage-stage2.sh` writes `active` last (`active.new` → `sync` → `mv` → `sync`
+   → readback), keeping the old bundle as `previous` when it still fits.
+5. **Reboot.** The loader verifies the new stage-2, kexecs it, and `/init`
+   verifies the new pack by SHA-256 and mounts it by loop.
+
+**What a power cut does, step by step (Option B, stated exactly):**
+
+| cut during | `mtd5` state | next boot |
+| --- | --- | --- |
+| step 1 | unchanged | normal boot, old kernel and old pack |
+| step 2 (old pack half-deleted) | old stage-2 + boot pointers intact, no complete core pack | loader verifies the old stage-2 and kexecs it; `/init` finds no pack with its ID and no extracted set, loads the embedded recovery set and enters the recovery root. Bootable, no red-LED halt. |
+| step 3 (new pack half-written) | old stage-2 + a partial new pack | same: recovery root |
+| **mixed state** (old pack deleted, new pack written, new stage-2 and pointer not yet) | **old stage-2 still `active`, new pack under an ID the old image does not know** | **the old stage-2 boots; `/init` hashes the pack, it does not match the old image's `CORE_PACK_ID`, so the pack is never mounted and never loaded; the embedded recovery set is loaded and the hub enters the recovery root, WPA2 only** (no supplicant can be borrowed from `mtd5`, so there is no Wi-Fi and no USB gadget console either). Covered by `qemu_test.sh pack wrongid`. |
+| step 4 before the pointer rename | old stage-2 still `active`, new bundle present | old stage-2 boots; the new pack is not this image's ID, so the same recovery root until the update is finished |
+| step 4 during the rename | `active` is either the old or the new ID (the rename is atomic; the readback check fails loudly otherwise) | old or new stage-2, never a torn pointer |
+
+The invariant: **a pack update never removes the stage-2 kernel or the boot
+pointers**, so the loader can always find a kernel and the hub always boots 6.18.
+A half-finished update degrades to the recovery root, never to "no bootable
+stage-2 and no way back".
+
+**Finishing an interrupted update.** Re-run the same update from the recovery
+root: it needs the stage-2 bundle and the pack again, and it verifies both before
+it writes anything. Be clear about what that costs today: in the mixed state no
+module set verifies, so the recovery root is **serial-only** — the embedded
+rescue set has the Wi-Fi stack but no supplicant and no gadget-serial modules, so
+the console is `ttyATH0` (the J2 pads) and nothing else. That is the same
+serial-only recovery the empty-store case already has (`store missing` in
+`qemu_test.sh store`); it is not a new failure mode, but it *is* the one state
+this update path can leave behind, and finishing it without the J2 console needs
+the gadget-serial modules embedded in the rescue set — a follow-up, not part of
+this change. The hub is never bricked and stock 2.6.31 in `mtd2` is untouched
+throughout.
+
+**What is given up.** With packs, the one-slot loader's `previous` slot cannot be
+*kept* across a store update: after the update `mtd5` holds one stage-2 bundle,
+one `core.sqfs` and one `dongle.sqfs`, and there is no room for a second
+stage-2 bundle. `stage-stage2.sh` writes `previous` while the old bundle is
+still there, so a rollback to the previous kernel works until the next update;
+after that, rolling back means re-staging the previous bundle (and its pack)
+from the update media. The dongle pack is optional and never affects boot:
+losing it only disables the USB dongle features until it is restaged.
+
+**Port service** (`payload/scripts/usb_port_service.sh`, 6.18 only):`ensure-host` applies the port policy (gadget by default; host only in
 `host` mode, or in `auto` when a host feature is enabled and no PC configured
 the gadget in 15 s; powered OTG Y-adapter, everything connected before
 power-on). `eth` loads the Ethernet drivers and runs DHCP, preferring the
