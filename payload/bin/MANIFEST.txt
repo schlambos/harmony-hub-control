@@ -25,4 +25,4 @@ a777710d06827b5327daf5830fcb7764  codex_portal
 bd1ec83e8ea73befe10ba132025d1452  codex_usbeth
 9e401e866df909d6e73c60b7f553df56  codex_webui
 ceabc15471be6f67f1e13fccd20a9508  dropbearmulti
-e8ffedd812090da426171760b0d0327a  plugin-service
+2f9e79c8e072a2fdf6c7ee3d545bd85c  plugin-service

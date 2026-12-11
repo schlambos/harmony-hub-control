@@ -74,7 +74,8 @@ def check_detector(test_service: Path | None) -> tuple[list[str], str]:
                 sources = [ROOT / "payload/source/plugins" / n for n in
                            ("ingress.c", "supervisor.c", "package.c", "wire.c", "store.c", "proto.c", "vault.c", "broker.c")]
                 cmd = [compiler, "-std=gnu99", "-O1", "-DPLUGIN_TEST_NO_CHROOT=1", "-DSEMANTIC_JSON_MAX_NODES=2048",
-                       "-DSEMANTIC_JSON_MAX_DEPTH=16", "-w", "-I", str(ROOT / "payload/source"),
+                       "-DSEMANTIC_JSON_MAX_DEPTH=16", "-w", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                       "-I", str(ROOT / "payload/source"),
                        "-I", str(ROOT / "payload/source/webui"), "-o", str(out), *map(str, sources),
                        str(ROOT / "payload/source/webui/semjson.c")]
                 how = "built with the host compiler"

@@ -894,14 +894,6 @@ static int worker_tick(struct worker *w, unsigned index, const char *root,
         forget_link(w, ctls);
         if (!w->stopping) retry_worker(w, now);
     }
-    /* A stop the refresh below asked for is complete once the worker is reaped. If the
-       plugin was removed and put back at the same generation before the next refresh
-       (so the refresh sees no change), a flag left set here would keep it stopped for
-       good. The refresh decides next whether the plugin is still installed. */
-    if (!w->pid && w->stopping) {
-        w->stopping = 0;
-        w->restart_at = now;
-    }
     if (w->ready && now - w->started >= STABLE_MS) w->crashes = 0;
     if (refresh) {
         char id[PLUGIN_ID_SIZE] = "";
@@ -916,6 +908,15 @@ static int worker_tick(struct worker *w, unsigned index, const char *root,
             }
             *w = (struct worker){.fd = -1, .generation = generation};
             snprintf(w->id, sizeof(w->id), "%s", id);
+        } else if (!w->pid && w->stopping) {
+            /* A stop an earlier refresh asked for is complete (the worker is reaped), and this
+               refresh finds the very same plugin installed again: it was removed and put back at
+               the same generation between two refreshes, so there is no change to act on. A flag
+               left set would keep it stopped for good. Only the refresh may decide this: a stop
+               must hold until the registry has been read again, or a removed plugin's worker
+               would be started once more before the removal is noticed. */
+            w->stopping = 0;
+            w->restart_at = now;
         }
     }
     if (w->id[0] && !w->pid && !w->stopping && now >= w->restart_at &&
