@@ -5,6 +5,7 @@ JSON shapes as the real daemon, bound to a pretend hci1. Records every
 The real daemon's HCI/NimBLE behaviour is covered by the QEMU Malta
 hci_vhci proof (build/kernel6-sprint1/qemu/qemu_test.sh ble)."""
 import json
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 CMD_LOG = "/tmp/codex-ble-cmds.jsonl"
@@ -36,6 +37,7 @@ class Handler(BaseHTTPRequestHandler):
                         "bonds": 0, "hogpAdvertising": False,
                         "hogpConnected": False, "lastError": "", "port": 8098})
         elif self.path.startswith("/scan"):
+            time.sleep(3)  # Reproduce a scan that outlasts the old 2 s relay timeout.
             self._send({"ok": True, "devices": [{
                 "address": "22:33:44:55:66:77", "addrType": 1, "rssi": -42,
                 "name": "VHCI-TV", "uuids": ["1812"]}]})

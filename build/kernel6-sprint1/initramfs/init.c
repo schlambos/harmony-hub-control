@@ -42,15 +42,50 @@ static void log_message(const char *message)
 		close(fd);
 }
 
+static void log_errno(const char *operation)
+{
+	char message[144];
+
+	snprintf(message, sizeof(message), "%s failed (errno %d)", operation, errno);
+	log_message(message);
+}
+
+static void set_fault_led(void)
+{
+	char path[96];
+	int i, fd;
+
+	/* 1 = solid red (always shown even if night mode is active). */
+	for (i = 0; i < 16; i++) {
+		snprintf(path, sizeof(path), "/sys/class/input/input%d/led", i);
+		fd = open(path, O_WRONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		write(fd, "1\n", 2);
+		close(fd);
+		return;
+	}
+}
+
+static void pid1_safe_halt(const char *reason)
+{
+	log_message(reason);
+	log_message("PID 1 halting safely (never exiting into a 5 s kernel panic loop)");
+	set_fault_led();
+	for (;;) {
+		if (waitpid(-1, NULL, 0) < 0 && errno == ECHILD)
+			sleep(60);
+	}
+}
+
 static void require(int result, const char *operation)
 {
 	if (result >= 0)
 		return;
 
-	char message[120];
-
-	snprintf(message, sizeof(message), "%s failed (errno %d)", operation, errno);
-	log_message(message);
+	log_errno(operation);
+	if (getpid() == 1)
+		pid1_safe_halt("fatal boot step failed");
 	exit(1);
 }
 
@@ -357,7 +392,10 @@ static void start_getty(char *tty)
 #endif
 	pid_t supervisor = fork();
 
-	require(supervisor, "fork serial console supervisor");
+	if (supervisor < 0) {
+		log_errno("fork serial console supervisor");
+		return;
+	}
 	if (supervisor)
 		return;
 
@@ -375,12 +413,16 @@ static void start_getty(char *tty)
 	}
 }
 
-static void write_marker(const char *path, const char *message)
+static void write_marker_soft(const char *path, const char *message)
 {
-	int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 
-	require(fd, path);
-	require(write(fd, message, strlen(message)), path);
+	if (fd < 0) {
+		log_errno(path);
+		return;
+	}
+	if (write(fd, message, strlen(message)) < 0)
+		log_errno(path);
 	close(fd);
 }
 
@@ -543,26 +585,34 @@ static void recovery_root(int data_mounted, int restore, int serial_only, int ma
 	static const char *const etc[] = { "passwd", "group", "shells" };
 	char path[160], dest[64];
 	char *const args[] = { "/bin/sh", "/recovery.sh", NULL };
+	int data_moved = 0;
 	unsigned int i;
 
+	/* PID 1 must never exit inside recovery_root(): log any error and degrade
+	 * gracefully so serial console, LED fault indication, and any working
+	 * recovery services stay reachable instead of entering a 5 s panic loop. */
 	if (cache_failed)
-		write_marker("/var/k6-module-store-unavailable", MODULE_SET_ID "\n");
-	write_marker(DATA_UNAVAILABLE,
-		     restore ? "Stock data recovery is active. Melodious cannot be installed.\n" :
-		     cache_failed ? "The matching module set is unavailable. Melodious cannot be installed.\n" :
-		     exists(MIGRATION_REPORT) ? "Data migration is incomplete. Melodious cannot be installed.\n" :
-		     "Persistent data is not writable. Melodious cannot be installed.\n");
+		write_marker_soft("/var/k6-module-store-unavailable", MODULE_SET_ID "\n");
+	write_marker_soft(DATA_UNAVAILABLE,
+			  restore ? "Stock data recovery is active. Melodious cannot be installed.\n" :
+			  cache_failed ? "The matching module set is unavailable. Melodious cannot be installed.\n" :
+			  exists(MIGRATION_REPORT) ? "Data migration is incomplete. Melodious cannot be installed.\n" :
+			  "Persistent data is not writable. Melodious cannot be installed.\n");
 	for (i = 0; i < sizeof(dirs) / sizeof(*dirs); i++) {
 		snprintf(path, sizeof(path), "/root%s", dirs[i]);
-		mount_required(path, dirs[i], NULL, MS_BIND, NULL);
+		if (mount(path, dirs[i], NULL, MS_BIND, NULL) < 0)
+			log_errno(path);
 	}
 	for (i = 0; i < sizeof(etc) / sizeof(*etc); i++) {
 		snprintf(path, sizeof(path), "/root/etc/%s", etc[i]);
 		snprintf(dest, sizeof(dest), "/etc/%s", etc[i]);
-		require(copy_resource(path, dest, 0644), path);
+		if (copy_resource(path, dest, 0644) < 0)
+			log_errno(path);
 	}
-	require(mkdir("/dev/pts", 0755), "mkdir devpts mountpoint");
-	mount_required("devpts", "/dev/pts", "devpts", 0, NULL);
+	if (mkdir("/dev/pts", 0755) < 0 && errno != EEXIST)
+		log_errno("mkdir devpts mountpoint");
+	if (mount("devpts", "/dev/pts", "devpts", 0, NULL) < 0)
+		log_errno("mount /dev/pts");
 
 	if (data_mounted) {
 		if (!serial_only) {
@@ -577,28 +627,36 @@ static void recovery_root(int data_mounted, int restore, int serial_only, int ma
 				copy_data_resource("data/rootssh/bin/dropbearmulti", "/ram/dropbear", 0755);
 		}
 		/* Keep raw mtd4 under /mnt, separate from the recovery root. */
-		mount_required("/data", RAW_DATA, NULL, MS_MOVE, NULL);
+		if (mount("/data", RAW_DATA, NULL, MS_MOVE, NULL) < 0)
+			log_errno("move /data to " RAW_DATA);
+		else
+			data_moved = 1;
 	}
-	require(rmdir("/data"), "remove unused /data mountpoint");
-	if (restore && data_mounted)
-		write_marker(RESTORE_READY, "Run /init restore-stock-data to flatten mtd4.\n");
+	if ((!data_mounted || data_moved) && rmdir("/data") < 0 && errno != ENOENT)
+		log_errno("remove unused /data mountpoint");
+	if (restore && data_mounted && data_moved)
+		write_marker_soft(RESTORE_READY, "Run /init restore-stock-data to flatten mtd4.\n");
 	if (!malta && !serial_only)
 		load_recovery_serial();
+	set_fault_led();
 	start_getty(malta ? "ttyS1" : serial_only ? "ttyATH0" : "ttyGS0");
 	if (!serial_only) {
 		pid_t child;
 
 		prepare_wifi();
 		child = fork();
-		require(child, "fork recovery network");
-		if (!child) {
+		if (child < 0) {
+			log_errno("fork recovery network");
+		} else if (!child) {
 			execve(args[0], args, env);
 			_exit(127);
 		}
 	}
 	log_message("recovery root ready; stock init and the installer are disabled");
-	for (;;)
-		waitpid(-1, NULL, 0);
+	for (;;) {
+		if (waitpid(-1, NULL, 0) < 0 && errno == ECHILD)
+			sleep(5);
+	}
 }
 
 #include "restore-stock-data.h"

@@ -237,9 +237,9 @@ check(
   bleCommit.status === 200 && bleCommit.json?.ok === true,
   bleCommit.text.slice(0, 200),
 );
-const bleScan = await req(API, "/api/ble/scan?secs=1&active=1");
+const bleScan = await req(API, "/api/ble/scan?secs=5&active=1");
 check(
-  "GET /api/ble/scan returns the dongle's discovered devices",
+  "GET /api/ble/scan relays a scan that takes longer than 2 s",
   bleScan.status === 200 && bleScan.json?.devices?.[0]?.name === "VHCI-TV",
   bleScan.text.slice(0, 200),
 );
@@ -455,7 +455,7 @@ check("reset returned engine to PowerOff (-1)", replyReset?.data?.result === "-1
 console.log("\n== compact read-only System status ==");
 const systemStatus = await req(API, "/api/system-status");
 const expectedSystemKeys = [
-  "authMode", "firmware", "lastBoot", "logs", "memTotal", "memory",
+  "authMode", "broker", "firmware", "lastBoot", "logs", "memTotal", "memory",
   "mounts", "ok", "processes", "uname", "uptime",
 ];
 check(
@@ -467,6 +467,17 @@ check(
     systemStatus.json?.ok === true &&
     JSON.stringify(Object.keys(systemStatus.json ?? {}).sort()) === JSON.stringify(expectedSystemKeys),
   systemStatus.text.slice(0, 200),
+);
+const broker = systemStatus.json?.broker;
+check(
+  "System status carries the broker's health (additive)",
+  typeof broker?.running === "boolean" && Number.isInteger(broker?.fallbacks) &&
+    (broker.running === false ||
+      (typeof broker.health?.pid === "number" &&
+        ["engine", "halShort", "halLong"].every((lane) =>
+          typeof broker.health?.[lane]?.connected === "boolean" &&
+          Number.isInteger(broker.health?.[lane]?.reconnects)))),
+  JSON.stringify(broker ?? null).slice(0, 200),
 );
 const displayedMemTotal = systemStatus.json?.memory?.match(/^MemTotal:\s*([^\n]+)/m)?.[1]?.trim();
 check(
@@ -837,11 +848,12 @@ check(
 );
 const updateStatus = await req(API, "/api/update-status");
 check(
-  "GET /api/update-status reports the same version and 11 binaries, read-only",
+  "GET /api/update-status reports the same version and 12 binaries, read-only",
   updateStatus.status === 200 && updateStatus.json?.version === version.json?.version &&
     JSON.stringify((updateStatus.json?.files ?? []).map((file) => file.name)) === JSON.stringify([
       "codex_webui", "codex_bthid_keyboard", "codex_bt_pair_agent", "codex_androidtv", "codex_ble",
-      "codex_webos", "codex_usbeth", "codex_hal_ltcp", "codex_hbus", "codex_portal", "codex_dhcpd",
+      "codex_webos", "codex_usbeth", "codex_hal_ltcp", "codex_hbus", "codex_hubd",
+      "codex_portal", "codex_dhcpd",
     ]) &&
     (updateStatus.json?.files ?? []).every((file) =>
       typeof file.present === "boolean" && Number.isInteger(file.size)) &&

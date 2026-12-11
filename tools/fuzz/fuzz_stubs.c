@@ -6,6 +6,7 @@
 #include "auth.h"
 #include "engine.h"
 #include "html_legacy.h"
+#include "hub_broker.h"
 #include "http.h"
 #include "io.h"
 #include "json.h"
@@ -68,9 +69,30 @@ FUZZ_WEAK int run_hal_json_binary_sequence(const char *cmd_name, const char *par
     (void)cmd_name; (void)params_json; (void)sequence; (void)timeout; (void)gap_ms;
     if (out && outlen) out[0] = 0; return -1;
 }
+FUZZ_WEAK int run_hal_long_call(const char *cmd_name, const char *params_json,
+                                int timeout_seconds, int bin_hex, char *out, size_t outlen) {
+    (void)cmd_name; (void)params_json; (void)timeout_seconds; (void)bin_hex;
+    if (out && outlen) out[0] = 0;
+    return -1;
+}
 FUZZ_WEAK int file_md5(const char *path, char *out, size_t outlen) {
     (void)path; if (out && outlen) out[0] = 0; return -1;
 }
+
+/* hub_broker.h: no broker socket in a fuzz target. */
+FUZZ_WEAK int hub_broker_call(unsigned op, unsigned flags, const char *hub_id,
+                              const char *cmd, const char *data, const char *aux,
+                              int timeout_ms, int gap_ms, char *out, size_t outlen) {
+    (void)op; (void)flags; (void)hub_id; (void)cmd; (void)data; (void)aux;
+    (void)timeout_ms; (void)gap_ms;
+    if (out && outlen) out[0] = 0;
+    return HUBD_UNAVAILABLE;
+}
+FUZZ_WEAK int hub_broker_status(char *out, size_t outlen) {
+    if (out && outlen) out[0] = 0;
+    return HUBD_UNAVAILABLE;
+}
+FUZZ_WEAK int hub_broker_present(void) { return 0; }
 
 /* engine.h */
 FUZZ_WEAK int is_resource_backup_name(const char *name) { (void)name; return 0; }

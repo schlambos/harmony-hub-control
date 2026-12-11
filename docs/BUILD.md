@@ -183,14 +183,15 @@ BLE on the USB dongle (`hci1`) for the 6.18 kernel
 ([USB_BLUETOOTH_BLE.md](USB_BLUETOOTH_BLE.md)). Apache Mynewt NimBLE
 (host-only, Apache-2.0) with its bundled TinyCrypt (BSD-3-Clause); the
 pinned tarball and SHA-256 are in `third_party/nimble-1.8.0/README.md`
-and verified by `tools/repin.sh`, which runs the whole build:
+and verified by `build/build_codex_ble.sh`, the recipe shared by CI and
+`tools/repin.sh`:
 
 ```sh
 sh tools/repin.sh codex_ble
 ```
 
 Result must be `ELF 32-bit MSB executable, MIPS, MIPS32 rel2`, statically
-linked, stripped, matching `build/pins/codex_ble` (275,768 bytes at the
+linked, stripped, matching `build/pins/codex_ble` (277,176 bytes at the
 time of writing; the W7 size target is ~280-400 KB). The daemon binds
 only `hci1` via `HCI_CHANNEL_USER` and serves `127.0.0.1:8098`.
 

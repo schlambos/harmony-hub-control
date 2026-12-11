@@ -314,8 +314,13 @@ static void handle_client(int client) {
         render_usb_eth_json(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/network-overview") == 0) {
         render_network_overview_json(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/usb-wifi") == 0) {
+        render_usb_wifi_json(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/usb-eth") == 0) {
         if (request_same_origin_json(&req)) render_usb_eth_set_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/usb-wifi") == 0) {
+        if (request_same_origin_json(&req)) render_usb_wifi_set_json(client, &req);
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ir-test-learned") == 0) {
         render_ir_test_learned_json(client, &req);

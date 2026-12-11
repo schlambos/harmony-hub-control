@@ -42,6 +42,7 @@ PINNED_BINARIES = {
     "codex_flash_free": "payload/helpers/codex_flash_free",
     "codex_hal_ltcp": "payload/bin/codex_hal_ltcp",
     "codex_hbus": "payload/bin/codex_hbus",
+    "codex_hubd": "payload/bin/codex_hubd",
     "codex_portal": "payload/bin/codex_portal",
     "codex_usbeth": "payload/bin/codex_usbeth",
     "codex_webos": "payload/bin/codex_webos",

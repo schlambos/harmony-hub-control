@@ -76,6 +76,8 @@ ir-capture|sh tools/ir-capture-test/run.sh
 ir-edit|sh tools/ir-edit-test/run.sh
 pairing-status|sh tools/pairing-status-test/run.sh
 pimento-policy|cc -Wall -Wextra -Werror -I build/kernel6-sprint1/drivers -o $LOGS/pimento_policy_test build/kernel6-sprint1/tests/pimento_policy_test.c && $LOGS/pimento_policy_test
+mtdflash|cc -Wall -Wextra -Werror -o $LOGS/mtdflash_test build/kernel6-sprint1/tests/mtdflash_test.c && $LOGS/mtdflash_test
+k6-unlzma|cc -Wall -Wextra -Werror -I build/kernel6-sprint1/initramfs -o $LOGS/unlzma_test build/kernel6-sprint1/tests/unlzma_test.c && $LOGS/unlzma_test
 night-mode|sh tools/night-mode-test/run.sh
 pairing-engine|sh tools/pairing-engine-test/run.sh
 bt-pairing-record|sh tools/bt-pairing-record-test/run.sh
@@ -84,6 +86,7 @@ device-state|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $
 device-screen-rows|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_device_screen_rows tools/device-screen-rows-test/test_device_screen_rows.c && $LOGS/test_device_screen_rows
 webui-security|sh tools/webui-security-test/run.sh
 wifi3|sh tools/wifi3-test/run.sh
+wifi5g|sh tools/wifi5g-test/run.sh
 backup-restore|sh tools/backup-restore-test/run.sh
 usb-eth-logic|cc -Wall -Wextra -Wno-deprecated-declarations -o $LOGS/test_usbeth_logic tools/usb-eth-test/test_usbeth_logic.c && $LOGS/test_usbeth_logic
 usb-eth-service|PYTHONPATH=tools/usb-eth-test python3 -m unittest test_service.ServiceTests
@@ -93,8 +96,9 @@ activity-json-semantic|sh tools/activity_json_semantic_smoke.sh
 fuzz-corpus|sh tools/fuzz/run_fuzz.sh --corpus-only
 activity-offline-guard|sh tools/activity_offline_guard.sh
 hub-client|python3 tools/hub-client-test/test_hub_clients.py
+hub-broker|python3 tools/hub-broker-test/test_hub_broker.py
 sysread|sh tools/sysread-test/run.sh
-md5|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_md5 tools/md5-test/test_md5.c payload/source/webui/sysread.c payload/source/webui/io.c payload/source/webui/proc.c payload/source/webui/hub_ltcp.c payload/source/webui/hub_hbus.c && $LOGS/test_md5
+md5|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_md5 tools/md5-test/test_md5.c payload/source/webui/sysread.c payload/source/webui/io.c payload/source/webui/proc.c payload/source/webui/hub_broker.c payload/source/webui/hub_ltcp.c payload/source/webui/hub_hbus.c && $LOGS/test_md5
 hbus-notification|cc -std=c99 -O2 -I payload/source/webui -o $LOGS/codex_hbus_host payload/source/codex_hbus.c payload/source/webui/hub_hbus.c && python3 tools/hbus_notification_smoke.py $LOGS/codex_hbus_host
 lua-barrier|luajit $LUA/codexactivity-barrier-test.lua
 lua-fresh-hub|luajit $LUA/codexactivity-fresh-hub-test.lua

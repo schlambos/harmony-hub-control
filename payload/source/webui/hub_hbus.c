@@ -40,6 +40,20 @@
 
 static unsigned char ctrl_buf[HUB_HBUS_CONTROL_BYTES];
 
+/* The one reassembly window, allocated once per process and never per
+   request: a reply and a drain share it. */
+static unsigned char *hbus_message;
+static size_t hbus_message_cap;
+
+static unsigned char *hbus_message_buf(void) {
+    if (!hbus_message) {
+        hbus_message = (unsigned char *)malloc(HUB_HBUS_MAX_RESPONSE_BYTES + 1);
+        if (!hbus_message) return NULL;
+        hbus_message_cap = HUB_HBUS_MAX_RESPONSE_BYTES;
+    }
+    return hbus_message;
+}
+
 long long hub_hbus_now_ms(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -325,19 +339,17 @@ int hub_hbus_recv_reply(struct hub_hbus_conn *conn, const char *request_id,
                         char *out, size_t out_len, long long deadline_ms) {
     /* One reassembly window for the whole call: allocated once per process,
        never per request, and capped at the size codex_hbus always allowed. */
-    static unsigned char *message;
-    static size_t message_cap;
+    unsigned char *message;
+    size_t message_cap;
     size_t message_len = 0;
     int message_open = 0;
     int frame_count;
 
     if (out && out_len) out[0] = 0;
     if (deadline_ms <= 0) deadline_ms = hub_hbus_now_ms() + HUB_HBUS_RESPONSE_TIMEOUT_MS;
-    if (!message) {
-        message = (unsigned char *)malloc(HUB_HBUS_MAX_RESPONSE_BYTES + 1);
-        if (!message) return HUB_HBUS_UNKNOWN;
-        message_cap = HUB_HBUS_MAX_RESPONSE_BYTES;
-    }
+    message = hbus_message_buf();
+    if (!message) return HUB_HBUS_UNKNOWN;
+    message_cap = hbus_message_cap;
 
     for (frame_count = 0; frame_count < HUB_HBUS_MAX_RESPONSE_FRAMES; frame_count++) {
         unsigned char opcode, mask[4];
@@ -411,3 +423,51 @@ int hub_hbus_recv_reply(struct hub_hbus_conn *conn, const char *request_id,
     fprintf(stderr, "timed out waiting for HBus response id %s\n", request_id);
     return HUB_HBUS_UNKNOWN;
 }
+
+int hub_hbus_drain(struct hub_hbus_conn *conn, long long deadline_ms) {
+    unsigned char *scratch;
+    int discarded = 0;
+
+    if (conn->fd < 0) return -1;
+    scratch = hbus_message_buf();
+    if (!scratch) return -1;
+
+    for (;;) {
+        struct pollfd pfd;
+        long long remaining = deadline_ms - hub_hbus_now_ms();
+        long long frame_deadline;
+        unsigned char opcode, mask[4];
+        size_t frame_len = 0;
+        int fin = 0, masked = 0;
+        int n;
+
+        if (remaining <= 0) return discarded;
+        pfd.fd = conn->fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        n = poll(&pfd, 1, (int)(remaining > 200 ? 200 : remaining));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) continue;
+        /* Bytes are here: take the whole frame with a short bound, so a
+           half-sent frame cannot park the drain past its deadline. */
+        frame_deadline = hub_hbus_now_ms() + 1000;
+        if (hbus_recv_ws_header(conn, &fin, &opcode, &frame_len, &masked, mask,
+                frame_deadline) != 0) {
+            return -1;
+        }
+        if (frame_len > hbus_message_cap) return -1;
+        if (hbus_recv_ws_payload(conn, scratch, frame_len, masked, mask,
+                frame_deadline) != 0) {
+            return -1;
+        }
+        if (opcode == 0x8) return -1; /* the engine is closing */
+        if (opcode == 0x9) {
+            if (hbus_send_ws_frame(conn, 0xA, scratch, frame_len) != 0) return -1;
+        }
+        discarded++;
+    }
+}
+

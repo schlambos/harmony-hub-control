@@ -203,6 +203,10 @@ check_zig "OFFICIAL_ZIG" "$OFFICIAL_ZIG" "$OFFICIAL_ZIG_SHA256" "$OFFICIAL_ZIG_F
     -o build/output/codex_hbus \
     payload/source/codex_hbus.c payload/source/webui/hub_hbus.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
+    -I payload/source/webui \
+    -o build/output/codex_hubd \
+    payload/source/codex_hubd.c payload/source/webui/hub_hbus.c payload/source/webui/hub_ltcp.c
+  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_dhcpd \
     payload/source/codex_dhcpd.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
@@ -222,7 +226,7 @@ check_zig "OFFICIAL_ZIG" "$OFFICIAL_ZIG" "$OFFICIAL_ZIG_SHA256" "$OFFICIAL_ZIG_F
     payload/source/plugins/wire.c payload/source/plugins/store.c payload/source/webui/semjson.c
 )
 
-for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free plugin-service; do
+for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_hubd codex_dhcpd codex_portal codex_usbeth codex_flash_free plugin-service; do
   check_pin "$_zig_bin" "$OUT/$_zig_bin"
 done
 
@@ -259,6 +263,10 @@ tar -C "$BUILD" -xzf "$BEARSSL_TARBALL"
 )
 check_pin codex_androidtv "$OUT/codex_androidtv"
 check_pin codex_webos "$OUT/codex_webos"
+
+# codex_ble (USB Bluetooth LE) — the same pinned NimBLE build as repin.sh.
+sh "$SCRIPT_DIR/build_codex_ble.sh" "$OFFICIAL_ZIG" "$OUT/codex_ble"
+check_pin codex_ble "$OUT/codex_ble"
 
 # ---------------------------------------------------------------------------
 # busybox-extra — BusyBox 1.37.0, Official Zig 0.16.0, static. A second
@@ -359,7 +367,7 @@ check_pin dropbearmulti "$OUT/dropbearmulti"
 cd "$OUT"
 ln -sf dropbearmulti dropbear
 ln -sf dropbearmulti dropbearkey
-BIN_LIST="busybox-extra codex_androidtv codex_bt_pair_agent codex_bthid_keyboard codex_dhcpd codex_hal_ltcp codex_hbus codex_portal codex_usbeth codex_webos codex_webui dropbearmulti plugin-service"
+BIN_LIST="busybox-extra codex_androidtv codex_bt_pair_agent codex_bthid_keyboard codex_dhcpd codex_hal_ltcp codex_hbus codex_hubd codex_portal codex_usbeth codex_webos codex_webui dropbearmulti plugin-service"
 # shellcheck disable=SC2086
 md5sum $BIN_LIST > MD5SUMS
 # shellcheck disable=SC2086

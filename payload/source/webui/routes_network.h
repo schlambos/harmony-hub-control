@@ -6,5 +6,7 @@
 void render_usb_eth_json(int fd);
 void render_network_overview_json(int fd);
 void render_usb_eth_set_json(int fd, const struct request *req);
+void render_usb_wifi_json(int fd);
+void render_usb_wifi_set_json(int fd, const struct request *req);
 
 #endif /* WEBUI_ROUTES_NETWORK_H */

@@ -3,6 +3,27 @@
 #include <linux/limits.h>
 #include <linux/magic.h>
 
+#ifndef __NR_mknod
+#define __NR_mknod 4014
+#endif
+#ifndef __NR_lsetxattr
+#define __NR_lsetxattr 4225
+#endif
+#ifndef __NR_lgetxattr
+#define __NR_lgetxattr 4228
+#endif
+#ifndef __NR_llistxattr
+#define __NR_llistxattr 4231
+#endif
+#ifndef __NR_lremovexattr
+#define __NR_lremovexattr 4234
+#endif
+
+#define UNIONFS_WH_PREFIX ".wh."
+#define UNIONFS_WH_OPAQUE ".wh.__dir_opaque"
+#define OVERLAY_XATTR_PREFIX "trusted.overlay."
+#define OVERLAY_XATTR_OPAQUE "trusted.overlay.opaque"
+
 #define MIGRATION_REPORT "/var/k6-data-migration"
 #define MIGRATION_PENDING ".k6-migration-resolve"
 #define MIGRATION_PENDING_TMP MIGRATION_PENDING ".new"
@@ -21,9 +42,14 @@ enum migration_result {
 struct migration {
 	char from[PATH_MAX], to[PATH_MAX];
 	size_t root_len;
-	int report, apply, report_conflicts, failed;
+	int report, apply, report_conflicts, translate_wh, failed;
 	unsigned int need, conflicts, moved;
 };
+
+static int is_overlay_whiteout(const struct statx *st)
+{
+	return S_ISCHR(st->stx_mode) && st->stx_rdev_major == 0 && st->stx_rdev_minor == 0;
+}
 
 /* Use statx without following links, including dangling symlinks and overlay
  * whiteouts. A lookup error other than ENOENT must not authorize a move. */
@@ -99,6 +125,106 @@ static int directory_xattrs(struct migration *m)
 
 static void migrate_directory(struct migration *m, size_t from_len, size_t to_len);
 
+static void migration_did_move(struct migration *m)
+{
+	m->moved++;
+#ifdef K6_MIGRATION_CUT_TEST
+	if (m->moved == 1) {
+		my_syscall0(__NR_sync);
+		log_message("migration fixture: paused after one leaf");
+		for (;;)
+			sleep(60);
+	}
+#endif
+}
+
+/* Translate stock 2.6.31 Unionfs .wh.__dir_opaque -> trusted.overlay.opaque="y"
+ * on the destination upper/ directory, and .wh.<name> -> 0:0 char whiteout <name>,
+ * so stock-deleted files do not silently reappear under Linux 6.18 overlayfs. */
+static void migrate_unionfs_opaque(struct migration *m, size_t to_parent_len)
+{
+	struct statx source;
+
+	if (lookup_entry(m->from, &source) != 1) {
+		migration_error(m, "cannot read unionfs opaque marker: ");
+		return;
+	}
+	if (!S_ISREG(source.stx_mode)) {
+		migration_error(m, "unexpected non-file unionfs opaque marker: ");
+		return;
+	}
+	m->need += 256;
+	if (!m->apply)
+		return;
+	m->to[to_parent_len] = '\0';
+	/* Set xattr before unlinking .wh.__dir_opaque so power loss is idempotent. */
+	if (my_syscall5(__NR_lsetxattr, m->to, OVERLAY_XATTR_OPAQUE, "y", 1, 0) < 0) {
+		migration_error(m, "cannot mark overlayfs opaque directory: ");
+		return;
+	}
+	if (unlink(m->from) < 0) {
+		migration_error(m, "cannot remove unionfs opaque marker: ");
+		return;
+	}
+	migration_did_move(m);
+}
+
+static void migrate_unionfs_whiteout(struct migration *m, size_t from_parent_len,
+				     size_t to_parent_len, const char *target_name)
+{
+	struct statx source, target, flat_sib;
+	char flat_target[PATH_MAX];
+	size_t tlen = strlen(target_name);
+	int found, flat_found;
+
+	if (lookup_entry(m->from, &source) != 1) {
+		migration_error(m, "cannot read unionfs whiteout: ");
+		return;
+	}
+	if (!S_ISREG(source.stx_mode)) {
+		migration_error(m, "unexpected non-file unionfs whiteout: ");
+		return;
+	}
+	if (from_parent_len + tlen + 2 > sizeof(flat_target) ||
+	    to_parent_len + tlen + 2 > sizeof(m->to)) {
+		migration_error(m, "whiteout target exceeds PATH_MAX: ");
+		return;
+	}
+	memcpy(flat_target, m->from, from_parent_len);
+	flat_target[from_parent_len] = '/';
+	memcpy(flat_target + from_parent_len + 1, target_name, tlen + 1);
+
+	m->to[to_parent_len] = '/';
+	memcpy(m->to + to_parent_len + 1, target_name, tlen + 1);
+
+	found = lookup_entry(m->to, &target);
+	flat_found = lookup_entry(flat_target, &flat_sib);
+	if (found < 0 || flat_found < 0) {
+		migration_error(m, "cannot check unionfs whiteout target: ");
+		return;
+	}
+	if (flat_found == 1 || (found == 1 && !is_overlay_whiteout(&target))) {
+		m->conflicts++;
+		if (m->report_conflicts)
+			migration_note(m, "conflict: ", m->from + m->root_len);
+		return;
+	}
+
+	m->need += 256 + 2 * tlen;
+	if (!m->apply)
+		return;
+	/* Create 0:0 char whiteout before unlinking .wh.<name> for power-cut safety. */
+	if (!found && my_syscall3(__NR_mknod, m->to, S_IFCHR | 0, 0) < 0) {
+		migration_error(m, "cannot create overlayfs whiteout: ");
+		return;
+	}
+	if (unlink(m->from) < 0) {
+		migration_error(m, "cannot remove unionfs whiteout: ");
+		return;
+	}
+	migration_did_move(m);
+}
+
 static void migrate_entry(struct migration *m, size_t from_len, size_t to_len,
 			  size_t name_len)
 {
@@ -155,15 +281,7 @@ static void migrate_entry(struct migration *m, size_t from_len, size_t to_len,
 		migration_error(m, "cannot move entry: ");
 		return;
 	}
-	m->moved++;
-#ifdef K6_MIGRATION_CUT_TEST
-	if (m->moved == 1) {
-		my_syscall0(__NR_sync);
-		log_message("migration fixture: paused after one leaf");
-		for (;;)
-			sleep(60);
-	}
-#endif
+	migration_did_move(m);
 }
 
 static void migrate_directory(struct migration *m, size_t from_len, size_t to_len)
@@ -195,7 +313,15 @@ static void migrate_directory(struct migration *m, size_t from_len, size_t to_le
 		m->from[from_len] = m->to[to_len] = '/';
 		memcpy(m->from + from_len + 1, name, len + 1);
 		memcpy(m->to + to_len + 1, name, len + 1);
-		migrate_entry(m, from_len + len + 1, to_len + len + 1, len);
+		if (m->translate_wh && !strcmp(name, UNIONFS_WH_OPAQUE)) {
+			migrate_unionfs_opaque(m, to_len);
+		} else if (m->translate_wh && !strncmp(name, UNIONFS_WH_PREFIX, 4) &&
+			   name[4] != '\0' && strcmp(name + 4, ".") && strcmp(name + 4, "..") &&
+			   strncmp(name + 4, UNIONFS_WH_PREFIX, 4)) {
+			migrate_unionfs_whiteout(m, from_len, to_len, name + 4);
+		} else {
+			migrate_entry(m, from_len + len + 1, to_len + len + 1, len);
+		}
 		m->from[from_len] = m->to[to_len] = '\0';
 		if (m->apply && m->failed)
 			break;
@@ -301,6 +427,7 @@ static int move_data_layout(const char *raw, const char *destination, const char
 	m.report = report;
 	m.root_len = strlen(raw);
 	m.report_conflicts = 1;
+	m.translate_wh = !strcmp(destination, upper);
 	memcpy(m.from, raw, m.root_len + 1);
 	memcpy(m.to, destination, length + 1);
 	m.need = 256 * (!have_upper + !have_work + (strcmp(destination, upper) && !have_dst));

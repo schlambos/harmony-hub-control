@@ -11,7 +11,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends qemu-user python3 curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY build/codex_webui.mips build/codex_hbus.mips build/plugin-service.mips /opt/hub/bin/
+COPY build/codex_webui.mips build/codex_hbus.mips build/codex_hubd.mips build/plugin-service.mips /opt/hub/bin/
 COPY engine-emu.py /opt/hub/engine-emu.py
 COPY stubs/ /opt/hub/stubs/
 COPY seed/resources/ /seed/resources/
