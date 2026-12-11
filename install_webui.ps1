@@ -1026,13 +1026,38 @@ function Test-HubId([string]$Value) {
     return [bool]($Value -match '^[0-9]{4,}$')
 }
 
+function Get-KnownHubsByHost {
+    # Host -> Hub ID for every hub the root tool has handed off on this machine.
+    $found = @{}
+    $knownPath = Join-Path $env:USERPROFILE ".harmony-hub\known_hubs.json"
+    try {
+        $known = Get-Content -LiteralPath $knownPath -Raw | ConvertFrom-Json
+        foreach ($prop in $known.PSObject.Properties) {
+            $id = [string]$prop.Value.hub_id
+            if ((Test-HubId $id) -and -not $found.ContainsKey([string]$prop.Name)) {
+                $found[[string]$prop.Name] = $id
+            }
+        }
+    } catch {}
+    $lastPath = Join-Path $env:USERPROFILE ".harmony-hub\last_root.json"
+    try {
+        $last = Get-Content -LiteralPath $lastPath -Raw | ConvertFrom-Json
+        $id = [string]$last.hub_id
+        $host_ = [string]$last.host
+        if ((Test-HubId $id) -and $host_ -and -not $found.ContainsKey($host_)) { $found[$host_] = $id }
+    } catch {}
+    return $found
+}
+
 function Resolve-SavedHubId([string]$HubHost) {
+    # Only host-scoped records are read. ~/.harmony-hub\hub_id.txt and
+    # harmony_hub_id.txt hold whichever hub was rooted last, with no host and no
+    # hub identity, so a second hub set up from the same machine inherited the
+    # first hub's ID (#428). They are never read here.
     $userRoot = $env:USERPROFILE
     $candidatePaths = @(
         (Join-Path $userRoot ".harmony-hub\known_hubs.json"),
-        (Join-Path $userRoot ".harmony-hub\last_root.json"),
-        (Join-Path $userRoot ".harmony-hub\hub_id.txt"),
-        (Join-Path $ScriptRoot "harmony_hub_id.txt")
+        (Join-Path $userRoot ".harmony-hub\last_root.json")
     )
     foreach ($path in $candidatePaths) {
         if (-not (Test-Path -LiteralPath $path)) { continue }
@@ -1058,12 +1083,141 @@ function Resolve-SavedHubId([string]$HubHost) {
             }
             continue
         }
-        try {
-            $hubId = (Get-Content -LiteralPath $path -Raw).Trim()
-        } catch { continue }
-        if (Test-HubId $hubId) { return @{ HubId = $hubId; Source = $path } }
     }
     return $null
+}
+
+function Get-HubReportedHubIdCommand {
+    # Remote shell snippet that prints what this hub reports as its own ID.
+    return "cat /data/luaworks/provision/preferences 2>/dev/null || true"
+}
+
+function Get-ReportedHubIds([string]$Text) {
+    # Hub IDs the hub itself reports in its provisioning preferences. cloudAuth
+    # is domain;accountId;globalRemoteId;token: only the third field is a Hub
+    # ID, the second is the Logitech account and is left out so an account
+    # number can never be mistaken for this hub's ID.
+    $ids = New-Object System.Collections.Generic.List[string]
+    $add = {
+        param([string]$Value)
+        $v = $Value.Trim()
+        if ((Test-HubId $v) -and -not $ids.Contains($v)) { $ids.Add($v) }
+    }
+    foreach ($m in [regex]::Matches($Text, '(?i)"?cloudAuth"?\s*[,=:]\s*"?([^"\n\r]+)')) {
+        $parts = $m.Groups[1].Value.Split(';')
+        if ($parts.Count -ge 3) { & $add $parts[2].Trim().Trim('"') }
+    }
+    $keys = "activeRemoteId|active_remote_id|remoteId|remote_id|hubId|hub_id|GlobalRemoteId|globalRemoteId|global_remote_id"
+    foreach ($pattern in @('(?i)"(?:' + $keys + ')"\s*:\s*"?(\d{4,})"?', '(?i)\b(?:' + $keys + ')\s*[,=:]\s*"?(\d{4,})"?')) {
+        foreach ($m in [regex]::Matches($Text, $pattern)) { & $add $m.Groups[1].Value }
+    }
+    return $ids.ToArray()
+}
+
+function Test-HubIdForTarget {
+    # Why this Hub ID must not be written to this hub, or $null when it may be.
+    # The hub's own report wins: when this hub reports the ID, it is this hub's
+    # ID even if the known hubs still list it at another address (DHCP moved
+    # the hub). It is refused as another hub's only when this hub does not
+    # report it: it reports a different one, or none and a known hub at
+    # another address has it.
+    param(
+        [string]$HubId,
+        [string]$HubHost,
+        [string]$Source,
+        [string[]]$ReportedIds,
+        [hashtable]$KnownHubs
+    )
+    if ($ReportedIds -contains $HubId) { return $null }
+    if ($ReportedIds) {
+        return "Hub ID $HubId is not this hub's ID: the hub at $HubHost reports $($ReportedIds -join ', '). This run stopped before writing anything. Re-run with -HubId $($ReportedIds[0])."
+    }
+    $otherHosts = @()
+    foreach ($key in $KnownHubs.Keys) {
+        if (($KnownHubs[$key] -eq $HubId) -and ($key -ne $HubHost)) { $otherHosts += $key }
+    }
+    if ($otherHosts.Count -gt 0) {
+        $first = @($otherHosts | Sort-Object)[0]
+        return "Hub ID $HubId already belongs to the hub at $first. Every hub needs its own Hub ID, so this run stopped before writing anything. Set up the hub at $HubHost with the ID that hub reports, or pass -HubId with it."
+    }
+    if ($Source -eq "saved") {
+        return "Hub ID $HubId came from a saved file on this computer, and the hub at $HubHost does not report it, so it cannot be this hub's ID. This run stopped before writing anything. Pass -HubId with the ID this hub reports."
+    }
+    return $null
+}
+
+function Update-KnownHubsForReportedHubId {
+    # Point the host-scoped records at the host that reports this Hub ID. A
+    # hub that DHCP moved still reports its own ID, but known_hubs.json has
+    # that ID at its old address; the hub itself is the authority, so the
+    # stale entries are replaced with one for $HubHost (other hubs' entries
+    # are kept), and a last_root.json naming a stale host gets the new one.
+    # Best effort: a local file problem must not stop an install the hub
+    # itself verified.
+    param(
+        [string]$HubId,
+        [string]$HubHost,
+        [hashtable]$KnownHubs
+    )
+    $staleHosts = @($KnownHubs.Keys | Where-Object { ($KnownHubs[$_] -eq $HubId) -and ($_ -ne $HubHost) } | Sort-Object)
+    if ($staleHosts.Count -eq 0) { return }
+    $configDir = Join-Path $env:USERPROFILE ".harmony-hub"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    try {
+        $knownPath = Join-Path $configDir "known_hubs.json"
+        $known = $null
+        if (Test-Path -LiteralPath $knownPath) {
+            try { $known = Get-Content -LiteralPath $knownPath -Raw | ConvertFrom-Json } catch { $known = $null }
+        }
+        if ($null -eq $known -or $known -isnot [System.Management.Automation.PSCustomObject]) {
+            $known = [PSCustomObject]@{}
+        }
+        $moved = $null
+        foreach ($staleHost in $staleHosts) {
+            $prop = $known.PSObject.Properties[$staleHost]
+            if ($prop) {
+                if ($null -eq $moved) { $moved = $prop.Value }
+                $known.PSObject.Properties.Remove($staleHost)
+            }
+        }
+        if ($null -eq $moved -or $moved -isnot [System.Management.Automation.PSCustomObject]) {
+            $moved = [PSCustomObject]@{ host = $HubHost; hub_id = $HubId }
+        } else {
+            if ($moved.PSObject.Properties["host"]) {
+                $moved.PSObject.Properties["host"].Value = $HubHost
+            } else {
+                $moved | Add-Member -NotePropertyName "host" -NotePropertyValue $HubHost
+            }
+            if ($moved.PSObject.Properties["hub_id"]) {
+                $moved.PSObject.Properties["hub_id"].Value = $HubId
+            } else {
+                $moved | Add-Member -NotePropertyName "hub_id" -NotePropertyValue $HubId
+            }
+        }
+        $existing = $known.PSObject.Properties[$HubHost]
+        if ($existing) {
+            $existing.Value = $moved
+        } else {
+            $known | Add-Member -NotePropertyName $HubHost -NotePropertyValue $moved
+        }
+        if (-not (Test-Path -LiteralPath $configDir)) { New-Item -ItemType Directory -Path $configDir | Out-Null }
+        [System.IO.File]::WriteAllText($knownPath, (($known | ConvertTo-Json -Depth 10) + "`n"), $utf8NoBom)
+
+        $lastPath = Join-Path $configDir "last_root.json"
+        if (Test-Path -LiteralPath $lastPath) {
+            try {
+                $last = Get-Content -LiteralPath $lastPath -Raw | ConvertFrom-Json
+                if (($last -is [System.Management.Automation.PSCustomObject]) -and ([string]$last.hub_id -eq $HubId) -and ($staleHosts -contains [string]$last.host)) {
+                    $last.PSObject.Properties["host"].Value = $HubHost
+                    [System.IO.File]::WriteAllText($lastPath, (($last | ConvertTo-Json -Depth 10) + "`n"), $utf8NoBom)
+                }
+            } catch {}
+        }
+    } catch {
+        Info "could not update the saved hub records for $HubHost ($($_.Exception.Message)); continuing"
+        return
+    }
+    Info "the hub at $HubHost reports hub id $HubId, so the saved hub records now point $HubId at $HubHost (was $($staleHosts -join ', '))"
 }
 
 function Quote-ProcessArg([string]$Arg) {
@@ -2065,6 +2219,7 @@ function Stop-WithValidation([string]$Reason) {
 
 function Resolve-HubIdentity() {
     $hubId = $HubId
+    $source = if ($hubId) { "explicit" } else { "" }
     $existing = (Invoke-Remote "cat /data/codex/hub_id 2>/dev/null || true" $null 30000).Trim()
     if (-not $existing -and -not $CleanInstall) {
         # A hub without /data/codex/hub_id has no configuration of ours to
@@ -2076,11 +2231,13 @@ function Resolve-HubIdentity() {
     if (-not $hubId) {
         if ($existing) {
             $hubId = $existing
+            $source = "hub"
             Info "hub id from existing /data/codex/hub_id: $hubId"
         } else {
             $saved = Resolve-SavedHubId $HubHost
             if ($saved) {
                 $hubId = $saved.HubId
+                $source = "saved"
                 Info "hub id from root-tool handoff: $hubId ($($saved.Source))"
             }
         }
@@ -2090,6 +2247,18 @@ function Resolve-HubIdentity() {
             throw "Invalid Hub ID '$hubId'. Re-run the root tool or pass the numeric Hub ID with -HubId."
         }
         throw "Hub ID is required. Re-run the root tool so it writes the handoff file, or pass -HubId with the numeric value printed as hub_id=..."
+    }
+    # Never write another hub's ID to this hub (#428): the ID has to be this
+    # hub's own, and it cannot already belong to a hub we know about. The
+    # hub's own report wins over a stale known_hubs address (DHCP moved it).
+    $reportedText = Invoke-Remote (Get-HubReportedHubIdCommand) $null 30000
+    $reported = @(Get-ReportedHubIds $reportedText)
+    if ($reported.Count -gt 0) { Info "hub reports its own id: $($reported -join ', ')" }
+    $knownHubs = Get-KnownHubsByHost
+    $reason = Test-HubIdForTarget -HubId $hubId -HubHost $HubHost -Source $source -ReportedIds $reported -KnownHubs $knownHubs
+    if ($reason) { Stop-WithValidation $reason }
+    if (($reported -contains $hubId) -and -not $PreflightOnly) {
+        Update-KnownHubsForReportedHubId -HubId $hubId -HubHost $HubHost -KnownHubs $knownHubs
     }
     $script:ResolvedHubId = $hubId
     Info "using hub id $hubId"

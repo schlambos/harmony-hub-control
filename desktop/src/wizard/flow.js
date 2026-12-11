@@ -43,6 +43,78 @@
     return n;
   }
 
+  function normalizeHostKey(rawHost) {
+    const s = String(rawHost ?? "").trim().toLowerCase();
+    if (!s) return "";
+    // Compare addresses, not "address:port" spellings or trailing dots.
+    const withoutPort = /^\[?[^\]]*\]?:(\d+)$/.test(s) ? s.replace(/:\d+$/, "") : s;
+    return withoutPort.replace(/\.$/, "");
+  }
+
+  // The Hub ID fields belong to one hub. Setting up a second hub in the same
+  // app session used to keep the first hub's ID in them, so the second hub was
+  // installed with the first hub's ID (#428). These helpers tie the fields to
+  // the hub they were filled in for, and check an ID before anything writes it.
+  function hubIdFieldsForTarget(fields, targetHost, seedNumber) {
+    const host = normalizeHostKey(targetHost);
+    const prevHost = normalizeHostKey(fields?.hubIdHost);
+    if (host && host === prevHost) {
+      return {
+        hubIdHost: String(fields?.hubIdHost ?? ""),
+        hubIdEdited: Boolean(fields?.hubIdEdited),
+        provHubIdInput: String(fields?.provHubIdInput ?? ""),
+        remoteIdInput: String(fields?.remoteIdInput ?? ""),
+        detectedHubId: fields?.detectedHubId ?? null,
+      };
+    }
+    return {
+      hubIdHost: String(targetHost ?? "").trim(),
+      hubIdEdited: false,
+      provHubIdInput: "",
+      remoteIdInput: suggestNumericRemoteId(seedNumber),
+      detectedHubId: null,
+    };
+  }
+
+  function applyDetectedHubId(fields, detectedHubId) {
+    const id = parsePositiveIntInput(detectedHubId);
+    if (id === null) return { ...fields, detectedHubId: null };
+    if (fields?.hubIdEdited) return { ...fields, detectedHubId: id };
+    return { ...fields, detectedHubId: id, provHubIdInput: String(id) };
+  }
+
+  function checkHubIdForTarget({ hubId, targetHost, detectedHubId, hubs = [] } = {}) {
+    const id = parsePositiveIntInput(hubId);
+    if (id === null) {
+      return { ok: false, reason: "Enter this hub's Hub ID as a positive whole number." };
+    }
+    const target = normalizeHostKey(targetHost);
+    const reported = parsePositiveIntInput(detectedHubId);
+    if (reported !== null && reported !== id) {
+      return {
+        ok: false,
+        reason: `Hub ID ${id} is not this hub's ID. The hub at ${String(targetHost ?? "").trim() || "this address"} reports ${reported}. Setup stopped before writing anything: use ${reported}, or find the right hub.`,
+      };
+    }
+    // The hub's own report wins: a stale listing of this ID at another
+    // address (the hub DHCP-moved) is not another hub using it.
+    if (reported === id) {
+      return { ok: true, reason: "" };
+    }
+    for (const hub of Array.isArray(hubs) ? hubs : []) {
+      const otherId = parsePositiveIntInput(hub?.hubId);
+      if (otherId === null || otherId !== id) continue;
+      const otherHost = String(hub?.host ?? "").trim();
+      if (!otherHost || !target || normalizeHostKey(otherHost) === target) continue;
+      const label = String(hub?.name ?? "").trim() || `the hub at ${otherHost}`;
+      return {
+        ok: false,
+        reason: `Hub ID ${id} is already in use by ${label} (${otherHost}). Every hub needs its own Hub ID, so setup stopped before writing anything.`,
+      };
+    }
+    return { ok: true, reason: "" };
+  }
+
   function isUnmaskedHost(rawHost) {
     const s = String(rawHost ?? "").trim();
     if (!s || s.startsWith("<") || s === "none" || /\s/.test(s)) return false;
@@ -169,6 +241,10 @@
       wifiConnected: false,
       wifiIpDetectFailed: false,
       remoteIdInput: defaultRemoteId,
+      // Which hub the Hub ID fields above belong to (#428).
+      hubIdHost: "",
+      hubIdEdited: false,
+      detectedHubId: null,
       hubNameInput: "Harmony Hub",
       accountIdInput: "",
       tdeDone: false,
@@ -1457,6 +1533,10 @@
     escapeHtml,
     suggestNumericRemoteId,
     parsePositiveIntInput,
+    normalizeHostKey,
+    hubIdFieldsForTarget,
+    applyDetectedHubId,
+    checkHubIdForTarget,
     isUnmaskedHost,
     extractDetectedHost,
     extractDetectedNumericHubId,

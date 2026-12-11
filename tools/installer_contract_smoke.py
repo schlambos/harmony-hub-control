@@ -176,6 +176,11 @@ class FakeHub:
         # A pairing window is open, and hal's rf.info answer.
         self.rf_pairing = False
         self.rf_info = RF_INFO_ONE_SMART
+        # What this hub reports as its own Hub ID
+        # (/data/luaworks/provision/preferences), and the Hub IDs the root tool
+        # handed off for other hubs on this machine (host -> hub id).
+        self.preferences = ""
+        self.known_hubs: dict[str, str] = {}
         # The pending-restart guard can't be written.
         self.guard_fail = False
         # Short md5sum responses: these paths emit no output line.
@@ -243,6 +248,9 @@ class FakeHub:
         if c == "cat /data/codex/hub_id 2>/dev/null || true":
             entry = self.fs.get("/data/codex/hub_id")
             return 0, entry["data"].decode("utf-8") if entry else "", ""
+
+        if c == INST.hub_reported_hub_id_command():
+            return 0, self.preferences, ""
 
         if c == "cat /proc/meminfo":
             self.events.append(("meminfo",))
@@ -816,11 +824,13 @@ class InstallerHarness:
         old_wait = INST.wait_for_port
         old_sleep = INST.time.sleep
         old_suffix = INST.stage_suffix
+        old_known = INST.known_hubs_by_host
         INST.Installer.run_remote_rc = fake_run_remote_rc
         INST.Installer.run_remote_raw = fake_run_remote_raw
         INST.wait_for_port = fake_wait_for_port
         INST.time.sleep = lambda _seconds: None
         INST.stage_suffix = lambda: FAKE_STAGE[len(INST.STAGE_PREFIX):]
+        INST.known_hubs_by_host = lambda: dict(hub.known_hubs)
         stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
         try:
             with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
@@ -834,6 +844,7 @@ class InstallerHarness:
             INST.wait_for_port = old_wait
             INST.time.sleep = old_sleep
             INST.stage_suffix = old_suffix
+            INST.known_hubs_by_host = old_known
         return code, stdout_buf.getvalue(), stderr_buf.getvalue()
 
 
@@ -1402,8 +1413,9 @@ class PythonInstallerFirstInstall(unittest.TestCase):
 
     def test_fresh_hub_takes_hub_id_from_root_tool_handoff(self):
         """[PYTHON BEHAVIORAL] on a fresh hub the root tool's handoff file is
-        enough: the preflight is ALLOWED and creates the hub id, instead of
-        BLOCKED_CONFIGURATION_UNCERTAINTY."""
+        enough when the hub itself reports that ID: the preflight is ALLOWED and
+        creates the hub id, instead of BLOCKED_CONFIGURATION_UNCERTAINTY."""
+        self.hub.preferences = '{"mode":3,"remoteId":%s}' % FAKE_HUB_ID
         old = INST.resolve_saved_hub_id
         INST.resolve_saved_hub_id = lambda host: (FAKE_HUB_ID, "test handoff")
         self.addCleanup(setattr, INST, "resolve_saved_hub_id", old)
@@ -1445,6 +1457,183 @@ class PythonInstallerFirstInstall(unittest.TestCase):
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--skip-cloud-suppression"))
         self.assertEqual(code, 0, stderr or stdout)
         self.assertNotIn(self.BLOCKER, self.hub.fs)
+
+
+class PythonInstallerHubIdentity(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] a Hub ID is tied to the hub it is written to (#428).
+
+    Setting up two hubs one after another on one computer used to hand the
+    second hub the first hub's ID: the installer fell back to "the last hub"
+    files (~/.harmony-hub/hub_id.txt, harmony_hub_id.txt) and to host-keyed
+    records, and never checked the ID against the hub it was about to write.
+    """
+
+    SECOND_HUB_HOST = "192.0.2.11"
+
+    def setUp(self):
+        self.hub = FakeHub()
+        self.harness = InstallerHarness(self.hub)
+        self.addCleanup(self.harness.close)
+
+    def assert_nothing_written(self):
+        writes = [e[1] for e in self.hub.events if e[0] == "persistent_write"]
+        self.assertEqual(writes, [], f"unexpected persistent writes: {writes}")
+        self.assertFalse(any(e[0] in ("install_file", "new_copy", "handoff", "service") for e in self.hub.events))
+
+    def test_saved_id_for_another_host_is_never_offered(self):
+        """[PYTHON BEHAVIORAL] the host-scoped records are the only saved IDs the
+        installer reads; the "last hub" text files are ignored outright."""
+        with tempfile.TemporaryDirectory() as home:
+            config = Path(home) / ".harmony-hub"
+            config.mkdir()
+            (config / "hub_id.txt").write_text("11112222\n", encoding="utf-8")
+            (config / "last_root.json").write_text(
+                json.dumps({"host": FAKE_HUB_HOST, "hub_id": "11112222"}), encoding="utf-8"
+            )
+            (config / "known_hubs.json").write_text(
+                json.dumps({FAKE_HUB_HOST: {"host": FAKE_HUB_HOST, "hub_id": "11112222"}}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(INST.Path, "home", staticmethod(lambda: Path(home))):
+                self.assertIsNone(INST.resolve_saved_hub_id(self.SECOND_HUB_HOST))
+                self.assertEqual(
+                    INST.resolve_saved_hub_id(FAKE_HUB_HOST),
+                    ("11112222", config / "known_hubs.json"),
+                )
+
+    def test_second_hub_refuses_the_first_hubs_id(self):
+        """[PYTHON BEHAVIORAL] hub 2 is set up right after hub 1 on the same
+        computer: hub 1's ID is in the handoff files, and the installer must
+        stop with a plain message instead of writing it to hub 2."""
+        self.hub.known_hubs = {FAKE_HUB_HOST: "11112222"}
+        old = INST.resolve_saved_hub_id
+        INST.resolve_saved_hub_id = lambda host: ("11112222", "test handoff")
+        self.addCleanup(setattr, INST, "resolve_saved_hub_id", old)
+        code, stdout, stderr = self.harness.run(
+            self.harness.base_argv("--hub-host", self.SECOND_HUB_HOST)
+        )
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn("already belongs to the hub at", stdout + stderr)
+        self.assertIn("11112222", stdout + stderr)
+        self.assert_nothing_written()
+
+    def test_id_the_hub_does_not_report_is_refused(self):
+        """[PYTHON BEHAVIORAL] an explicit --hub-id that the hub itself does not
+        report stops the run before anything is written."""
+        self.hub.preferences = '{"mode":3,"remoteId":33334444,"cloudAuth":"svcs.myharmony.com;99;33334444;tok"}'
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", "11112222"))
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn("is not this hub's ID", stdout + stderr)
+        self.assertIn("33334444", stdout + stderr)
+        self.assert_nothing_written()
+
+    def test_saved_id_the_hub_does_not_report_is_refused(self):
+        """[PYTHON BEHAVIORAL] a handoff ID for this host that the hub does not
+        report is refused too: a hub that reports nothing cannot be given an ID
+        from a file."""
+        old = INST.resolve_saved_hub_id
+        INST.resolve_saved_hub_id = lambda host: ("11112222", "test handoff")
+        self.addCleanup(setattr, INST, "resolve_saved_hub_id", old)
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn("came from a saved file", stdout + stderr)
+        self.assert_nothing_written()
+
+    def test_id_the_hub_reports_is_accepted(self):
+        """[PYTHON BEHAVIORAL] the same run passes when the hub reports the ID."""
+        self.hub.preferences = '{"mode":3,"remoteId":11112222}'
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", "11112222"))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.hub.fs["/data/codex/hub_id"]["data"], b"11112222\n")
+
+    def test_reported_ids_ignore_the_account_number(self):
+        """[PYTHON BEHAVIORAL] cloudAuth's second field is the Logitech account,
+        never a Hub ID, so it must not make a wrong ID look like this hub's."""
+        ids = INST.extract_reported_hub_ids(
+            '{"cloudAuth":"svcs.myharmony.com;55556666;33334444;token","remoteId":33334444}'
+        )
+        self.assertEqual(ids, ["33334444"])
+        self.assertNotIn("55556666", ids)
+
+    def moved_hub_home(self, home: str) -> Path:
+        """A ~/.harmony-hub whose known_hubs.json still lists hub 11112222 at
+        its old address (.30), plus an unrelated hub that must be left alone."""
+        config = Path(home) / ".harmony-hub"
+        config.mkdir(parents=True)
+        (config / "known_hubs.json").write_text(
+            json.dumps(
+                {
+                    "192.0.2.30": {"host": "192.0.2.30", "hub_id": "11112222", "source": "harmony-hub-root"},
+                    "192.0.2.99": {"host": "192.0.2.99", "hub_id": "77778888", "source": "harmony-hub-root"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (config / "last_root.json").write_text(
+            json.dumps({"host": "192.0.2.30", "hub_id": "11112222"}), encoding="utf-8"
+        )
+        self.hub.known_hubs = {"192.0.2.30": "11112222", "192.0.2.99": "77778888"}
+        return config
+
+    def test_dhcp_moved_hub_upgrades_and_known_hubs_is_corrected(self):
+        """[PYTHON BEHAVIORAL] DHCP moved this hub from .30 to .31: it still
+        reports its own ID, so an upgrade with no --hub-id must proceed, and
+        known_hubs.json must be corrected to point at the new address instead
+        of refusing the hub's own ID as another hub's."""
+        with tempfile.TemporaryDirectory() as home:
+            config = self.moved_hub_home(home)
+            prime_upgrade_hub(self.hub)
+            self.hub.fs["/data/codex/hub_id"]["data"] = b"11112222\n"
+            self.hub.preferences = '{"mode":3,"remoteId":11112222}'
+            with mock.patch.object(INST.Path, "home", staticmethod(lambda: Path(home))):
+                code, stdout, stderr = self.harness.run(
+                    self.harness.base_argv("--hub-host", "192.0.2.31")
+                )
+            self.assertEqual(code, 0, stderr or stdout)
+            self.assertEqual(self.hub.fs["/data/codex/hub_id"]["data"], b"11112222\n")
+            known = json.loads((config / "known_hubs.json").read_text(encoding="utf-8"))
+            self.assertNotIn("192.0.2.30", known)
+            self.assertEqual(known["192.0.2.31"]["hub_id"], "11112222")
+            self.assertEqual(known["192.0.2.99"]["hub_id"], "77778888")
+            last_root = json.loads((config / "last_root.json").read_text(encoding="utf-8"))
+            self.assertEqual(last_root["host"], "192.0.2.31")
+
+    def test_explicit_id_matching_the_hub_wins_over_a_stale_known_hub(self):
+        """[PYTHON BEHAVIORAL] --hub-id that matches what this hub reports is
+        its own ID even when known_hubs.json lists that ID at the address the
+        hub used to have."""
+        with tempfile.TemporaryDirectory() as home:
+            config = self.moved_hub_home(home)
+            self.hub.preferences = '{"mode":3,"remoteId":11112222}'
+            with mock.patch.object(INST.Path, "home", staticmethod(lambda: Path(home))):
+                code, stdout, stderr = self.harness.run(
+                    self.harness.base_argv("--hub-host", "192.0.2.31", "--hub-id", "11112222")
+                )
+            self.assertEqual(code, 0, stderr or stdout)
+            known = json.loads((config / "known_hubs.json").read_text(encoding="utf-8"))
+            self.assertNotIn("192.0.2.30", known)
+            self.assertEqual(known["192.0.2.31"]["hub_id"], "11112222")
+
+    def test_clashing_id_is_still_refused_when_the_hub_reports_another_id(self):
+        """[PYTHON BEHAVIORAL] two different hubs, one clashing ID: hub 2 at
+        .11 reports 33334444, so hub 1's 11112222 (known at .10) is still
+        refused and nothing is written."""
+        self.hub.known_hubs = {FAKE_HUB_HOST: "11112222"}
+        self.hub.preferences = '{"mode":3,"remoteId":33334444}'
+        code, stdout, stderr = self.harness.run(
+            self.harness.base_argv("--hub-host", self.SECOND_HUB_HOST, "--hub-id", "11112222")
+        )
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn("11112222", stdout + stderr)
+        self.assert_nothing_written()
+
+    def test_blank_hub_first_setup_still_works(self):
+        """[PYTHON BEHAVIORAL] a blank, never-provisioned hub reports nothing:
+        an explicit fresh Hub ID no known hub uses still installs."""
+        self.assertEqual(self.hub.preferences, "")
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", "20264150"))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.hub.fs["/data/codex/hub_id"]["data"], b"20264150\n")
 
 
 class PythonInstallerNtpServers(unittest.TestCase):
@@ -4788,6 +4977,30 @@ class PowerShellStaticContract(unittest.TestCase):
             # not at Start().
             self.assertLess(body.index("$proc.StandardInput.Close()"),
                             body.index("[Console]::InputEncoding = $restoreInputEncoding"), starter)
+
+    def test_hub_id_is_tied_to_this_hub(self):
+        """[PS1 STATIC] the Windows installer checks a Hub ID against the hub it
+        is about to write it to (#428), and never falls back to the "last hub"
+        files that handed a second hub the first hub's ID."""
+        saved = self.text.split("function Resolve-SavedHubId(", 1)[1].split("\nfunction ", 1)[0]
+        paths = saved.split("$candidatePaths = @(", 1)[1].split("\n    )", 1)[0]
+        self.assertNotIn("hub_id.txt", paths)
+        self.assertNotIn("harmony_hub_id.txt", paths)
+        self.assertIn("known_hubs.json", paths)
+        self.assertIn("last_root.json", paths)
+        self.assertIn("function Get-KnownHubsByHost", self.text)
+        self.assertIn("function Get-HubReportedHubIdCommand", self.text)
+        self.assertIn("function Get-ReportedHubIds", self.text)
+        self.assertIn("function Test-HubIdForTarget", self.text)
+        identity = self.text.split("function Resolve-HubIdentity()", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("Get-HubReportedHubIdCommand", identity)
+        self.assertIn("Test-HubIdForTarget", identity)
+        self.assertIn("Stop-WithValidation $reason", identity)
+        # The check has to run before anything is written.
+        self.assertLess(
+            self.main.index("Resolve-HubIdentity"),
+            self.main.index("Build-Inventory"),
+        )
 
     def test_ssh_key_hint_matches_python(self):
         """[PS1 STATIC] Invoke-Remote appends the same key hint as Python's
