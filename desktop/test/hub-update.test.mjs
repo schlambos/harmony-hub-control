@@ -237,6 +237,12 @@ function makeFakeHub(dir) {
   fs.mkdirSync(path.join(hubRoot, "proc"), { recursive: true });
   fs.writeFileSync(path.join(hubRoot, "data/codex/hub_id"), "1234\n");
   fs.writeFileSync(path.join(hubRoot, "proc/meminfo"), "MemFree: 16384 kB\n");
+  // Intact post-install wiring, as on a hub whose install finished.
+  fs.mkdirSync(path.join(hubRoot, "data/codex/bin"), { recursive: true });
+  fs.writeFileSync(path.join(hubRoot, "data/codex/bin/dropbearmulti"), "dropbearmulti\n", { mode: 0o755 });
+  for (const name of ["dropbear", "dropbearkey"]) {
+    fs.symlinkSync("dropbearmulti", path.join(hubRoot, `data/codex/bin/${name}`));
+  }
   const sshPath = path.join(dir, "fake-ssh.sh");
   fs.writeFileSync(sshPath, [
     "#!/bin/sh",
@@ -326,6 +332,43 @@ test("repairs from a chosen zip with no download: nothing to do, a declined chan
     assert.equal(sent.length, total);
     assert.match(sent[total - 1], / \/data\/codex\/bin\/codex_webui$/);
     assert.ok(!steps.some((s) => s.startsWith("Downloading")));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("every file current but the Dropbear wiring broken: repair runs apply with an empty plan instead of alreadyCurrent", { skip: !mac }, async () => {
+  // The rc2 Hub 1 half-install: all payload files matched the zip, but
+  // the wiring step had died after destroying both Dropbear links. A
+  // repair that only compares md5s answers "already has this software"
+  // forever and never restores SSH.
+  const dir = tmp();
+  try {
+    const payload = await readLocalHubZip(makeHubZip(dir, "9.2.0"));
+    const hub = makeFakeHub(dir);
+    hub.put(payload.files);
+    // Break the wiring the way the full flash did: one link gone.
+    fs.unlinkSync(path.join(hub.hubRoot, "data/codex/bin/dropbearkey"));
+    const asked = [];
+    const result = await updateHub({
+      payload,
+      host: "127.0.0.1",
+      keyPath: hub.keyPath,
+      sshPath: hub.sshPath,
+      fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
+      confirmChange: async (c) => { asked.push(c); return true; },
+      pollMs: 10,
+      versionProbe: async () => ({ version: "9.2.0" }),
+      onStep: (s) => {
+        if (s.startsWith("Installing")) {
+          assert.equal(fs.readFileSync(path.join(hub.realStage, "plan"), "utf8"), "", "wiring-only repair sends an empty plan");
+        }
+      },
+    });
+    assert.deepEqual({ ok: result.ok, alreadyCurrent: result.alreadyCurrent ?? false, replaced: result.replaced }, { ok: true, alreadyCurrent: false, replaced: 0 });
+    assert.deepEqual(asked.map((c) => c.differing), [[]]);
+    assert.ok(hub.commands().includes("hub_update.sh apply"), "apply ran to finish the wiring");
+    assert.ok(!hub.commands().includes("/files/"), "no file needed sending");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

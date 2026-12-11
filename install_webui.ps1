@@ -214,7 +214,7 @@ $HarmonyNgRemovableLinks = @("/usr/sbin/dropbearkey")
 $HarmonyNgChmodFix = "chmod +x /opt/luaworks/luaworks /usr/bin/hal /usr/bin/dbus-daemon /usr/sbin/bluetoothd /usr/bin/watchdog"
 $HarmonyNgBackupPrefix = "/data/codex-backups/harmony-ng-"
 $HarmonyNgScan = @'
-for p in /usr/sbin/dropbear /usr/sbin/dropbearkey /usr/sbin/scp /usr/sbin/dropbearmulti; do if [ -L "$p" ]; then t=$(ls -l "$p" | sed 's/.* -> //'); echo "ng_link path=$p target=$t"; fi; done; for p in /data/dropbearmulti /etc/nowatchdog /etc/profile.d/00-harmony.sh /etc/dropbear/authorized_keys; do [ -f "$p" ] && [ ! -L "$p" ] && echo "ng_file path=$p"; done; for p in /data/harmony /data/harmony-backups /data/stock_backup /data/preserved_config; do [ -d "$p" ] && [ ! -L "$p" ] && echo "ng_dir path=$p"; done; for p in /opt/luaworks/luaworks /usr/bin/hal /usr/bin/dbus-daemon /usr/sbin/bluetoothd /usr/bin/watchdog; do [ -f "$p" ] && [ ! -x "$p" ] && echo "ng_noexec path=$p"; done; [ -f /usr/sbin/dropbear ] && [ ! -L /usr/sbin/dropbear ] && grep -E '/data/dropbearmulti|/data/harmony/' /usr/sbin/dropbear >/dev/null 2>&1 && echo 'ng_wrapper path=/usr/sbin/dropbear'; [ -x /data/harmony/init.sh ] && grep /data/harmony/ /etc/init.d/rcS.local >/dev/null 2>&1 && echo 'ng_running path=/etc/init.d/rcS.local'; grep '^root::' /etc/passwd >/dev/null 2>&1 && echo 'ng_blank_password path=/etc/passwd'; :
+for p in /usr/sbin/dropbear /usr/sbin/dropbearkey /usr/sbin/scp /usr/sbin/dropbearmulti; do if [ -L "$p" ]; then t=$(ls -l "$p" | sed 's/.* -> //'); echo "ng_link path=$p target=$t"; fi; done; for p in /data/dropbearmulti /etc/nowatchdog /etc/profile.d/00-harmony.sh /etc/dropbear/authorized_keys; do [ -f "$p" ] && [ ! -L "$p" ] && echo "ng_file path=$p"; done; for p in /data/harmony /data/harmony-backups /data/stock_backup /data/preserved_config; do [ -d "$p" ] && [ ! -L "$p" ] && echo "ng_dir path=$p"; done; for p in /opt/luaworks/luaworks /usr/bin/hal /usr/bin/dbus-daemon /usr/sbin/bluetoothd /usr/bin/watchdog; do [ -f "$p" ] && [ ! -x "$p" ] && echo "ng_noexec path=$p"; done; [ -f /usr/sbin/dropbear ] && [ ! -L /usr/sbin/dropbear ] && (grep '/data/dropbearmulti' /usr/sbin/dropbear >/dev/null 2>&1 || grep '/data/harmony/' /usr/sbin/dropbear >/dev/null 2>&1) && echo 'ng_wrapper path=/usr/sbin/dropbear'; [ -x /data/harmony/init.sh ] && grep /data/harmony/ /etc/init.d/rcS.local >/dev/null 2>&1 && echo 'ng_running path=/etc/init.d/rcS.local'; grep '^root::' /etc/passwd >/dev/null 2>&1 && echo 'ng_blank_password path=/etc/passwd'; :
 '@
 $script:HarmonyNgRemove = [ordered]@{}
 
@@ -2001,7 +2001,11 @@ function Get-HarmonyNgRemoveCommand($Links) {
     $sorted = @($Links.Keys | Sort-Object)
     $paths = (@($sorted | ForEach-Object { Remote-Quote $_ })) -join " "
     $restore = @("#!/bin/sh", "# Puts back the Harmony-NG links install_webui.py removed.")
-    foreach ($p in $sorted) { $restore += ("ln -sf " + (Remote-Quote $Links[$p]) + " " + (Remote-Quote $p)) }
+    # Temp name + rename, never ln -sf: -sf unlinks the destination first,
+    # so a full flash would destroy the working link (one is /usr/sbin/dropbear).
+    foreach ($p in $sorted) {
+        $restore += ("rm -f " + (Remote-Quote "$p.codex-new-link") + "; ln -s " + (Remote-Quote $Links[$p]) + " " + (Remote-Quote "$p.codex-new-link") + " && mv -f " + (Remote-Quote "$p.codex-new-link") + " " + (Remote-Quote $p))
+    }
     $restoreArgs = (@($restore | ForEach-Object { Remote-Quote $_ })) -join " "
     return 'B=' + $HarmonyNgBackupPrefix + '$(date +%Y%m%d-%H%M%S); ' +
         'mkdir -p "$B" && ls -l ' + $paths + ' > "$B/links.txt" && ' +
@@ -3189,17 +3193,32 @@ function Invoke-PostWiring() {
     Step "Post-install wiring"
     $binNames = Get-BinManifestNames
     $binChmod = ($binNames | ForEach-Object { "/data/codex/bin/$_" }) -join " "
+    # The Dropbear links and the repair flag (read, then deleted, by
+    # codexactivity.lua) are finished by renaming a temp name into place,
+    # never ln -sf (unlinks the working link first) or a bare : > on a
+    # special builtin: on a full flash either could destroy the links SSH
+    # needs after reboot. A link already pointing at dropbearmulti and a
+    # flag already present are left alone. The stock BusyBox has no sync
+    # applet, so there is no sync to call. Same wiring as install_webui.py.
     $post = "mkdir -p /data/codex/bin /data/codex/modules/usb-net /etc/dropbear /home/root/.ssh /data/codexmqtt /pkg/codexactivity /pkg/codexmqtt; " +
-        "ln -sf dropbearmulti /data/codex/bin/dropbear; " +
-        "ln -sf dropbearmulti /data/codex/bin/dropbearkey; " +
+        "ok=1; " +
+        "for d in dropbear dropbearkey; do " +
+        "t=`$(ls -l /data/codex/bin/`$d 2>/dev/null | sed 's/.* -> //'); " +
+        "if [ `"`$t`" != `"dropbearmulti`" ]; then " +
+        "rm -f /data/codex/bin/`$d.codex-new-link; " +
+        "ln -s dropbearmulti /data/codex/bin/`$d.codex-new-link 2>/dev/null && mv -f /data/codex/bin/`$d.codex-new-link /data/codex/bin/`$d 2>/dev/null || { ok=0; rm -f /data/codex/bin/`$d.codex-new-link; }; " +
+        "fi; done; " +
         "chmod 755 $binChmod /data/codex/init.sh /data/codex/offline_egress_guard.sh " +
         "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/usb_eth_service.sh /usr/sbin/dropbear " +
         "/usr/sbin/dropbearkey /etc/init.d/rcS.local; " +
         "chmod 644 /data/codex/modules/usb-net/r8152.ko /data/codex/modules/usb-net/usbnet.ko /data/codex/modules/usb-net/asix.ko /data/codex/modules/usb-net/cdc_ether.ko /data/codex/modules/usb-net/cdc_ncm.ko /data/codex/modules/usb-net/ax88179_178a.ko /data/codex/modules/usb-net/README.md 2>/dev/null || true; " +
         "chmod 600 /data/codexmqtt/config.json 2>/dev/null || true; " +
-        ": > $RepairRemoteMapsFlag; " +
-        "/bin/busybox sync 2>/dev/null || true"
-    Invoke-Remote $post $null 60000 | Out-Null
+        "[ -f $RepairRemoteMapsFlag ] || { cp /dev/null $RepairRemoteMapsFlag.codex-new 2>/dev/null && mv -f $RepairRemoteMapsFlag.codex-new $RepairRemoteMapsFlag 2>/dev/null || ok=0; }; " +
+        "[ `"`$ok`" = `"1`" ] && echo wiring_ok || echo wiring_failed"
+    $out = Invoke-Remote $post $null 60000
+    if ($out -notmatch "wiring_ok") {
+        throw "post-install wiring failed on the hub (the Dropbear SSH links or the repair_remote_maps flag), so SSH might not start after the reboot. Free space on the hub, then run the installer again."
+    }
 }
 
 function Start-Services() {
@@ -3217,7 +3236,10 @@ function Start-Services() {
         "if [ -x /data/codex/usb_eth_service.sh ] && grep '^ENABLED=1`$' /data/codex/usb_eth.conf >/dev/null 2>&1; then " +
         "/data/codex/usb_eth_service.sh restart >/dev/null 2>&1 & fi; " +
         "if ! ps | grep '[d]ropbear' >/dev/null 2>&1; then /usr/sbin/dropbear -R -p 22; fi; " +
-        "mkdir -p /cache/bin; ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard; " +
+        "mkdir -p /cache/bin; rm -f /cache/bin/bthid_keyboard.codex-new-link; " +
+        "ln -s /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard.codex-new-link 2>/dev/null && " +
+        "mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null || " +
+        "rm -f /cache/bin/bthid_keyboard.codex-new-link; " +
         "/data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 & " +
         "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & " +
         "killall codex_androidtv 2>/dev/null || true; " +

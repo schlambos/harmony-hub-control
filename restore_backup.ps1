@@ -188,7 +188,6 @@ fi
 killall codex_webui 2>/dev/null || :
 killall codex_portal 2>/dev/null || :
 killall codex_dhcpd 2>/dev/null || :
-/bin/busybox sync 2>/dev/null || :
 echo "restore done; reboot the hub for boot-script changes to fully apply"
 "@
 

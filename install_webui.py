@@ -190,7 +190,8 @@ HARMONY_NG_SCAN = (
     "for p in " + " ".join(HARMONY_NG_STOCK_PROGRAMS) + "; do "
     '[ -f "$p" ] && [ ! -x "$p" ] && echo "ng_noexec path=$p"; done; '
     "[ -f /usr/sbin/dropbear ] && [ ! -L /usr/sbin/dropbear ] && "
-    "grep -E '/data/dropbearmulti|/data/harmony/' /usr/sbin/dropbear >/dev/null 2>&1 && echo 'ng_wrapper path=/usr/sbin/dropbear'; "
+    # No grep -E on the stock BusyBox (invalid option there): two plain greps.
+    "(grep '/data/dropbearmulti' /usr/sbin/dropbear >/dev/null 2>&1 || grep '/data/harmony/' /usr/sbin/dropbear >/dev/null 2>&1) && echo 'ng_wrapper path=/usr/sbin/dropbear'; "
     "[ -x /data/harmony/init.sh ] && grep /data/harmony/ /etc/init.d/rcS.local >/dev/null 2>&1 && echo 'ng_running path=/etc/init.d/rcS.local'; "
     "grep '^root::' /etc/passwd >/dev/null 2>&1 && echo 'ng_blank_password path=/etc/passwd'; :"
 )
@@ -202,7 +203,14 @@ def harmony_ng_remove_command(links: dict[str, str]) -> str:
     is written; anything still there afterwards is reported as kept=."""
     paths = " ".join(remote_quote(p) for p in sorted(links))
     restore = ["#!/bin/sh", "# Puts back the Harmony-NG links install_webui.py removed."]
-    restore += [f"ln -sf {remote_quote(links[p])} {remote_quote(p)}" for p in sorted(links)]
+    # Temp name + rename, never ln -sf: -sf unlinks the destination first,
+    # so a full flash would destroy the working link (one is /usr/sbin/dropbear).
+    restore += [
+        f"rm -f {remote_quote(p + '.codex-new-link')}; "
+        f"ln -s {remote_quote(links[p])} {remote_quote(p + '.codex-new-link')} && "
+        f"mv -f {remote_quote(p + '.codex-new-link')} {remote_quote(p)}"
+        for p in sorted(links)
+    ]
     restore_args = " ".join(remote_quote(line) for line in restore)
     return (
         f'B={HARMONY_NG_BACKUP_PREFIX}$(date +%Y%m%d-%H%M%S); '
@@ -3327,19 +3335,38 @@ class Installer:
         step("Post-install wiring")
         bin_names = bin_manifest_names()
         bin_chmod = " ".join(f"/data/codex/bin/{n}" for n in bin_names)
+        # The Dropbear links and the repair flag (read, then deleted, by
+        # codexactivity.lua) are finished by renaming a temp name into
+        # place, never `ln -sf` (unlinks the working link first) or a bare
+        # `: >` on a special builtin: on a full flash either could destroy
+        # the links SSH needs after reboot. A link already pointing at
+        # dropbearmulti and a flag already present are left alone. The
+        # stock BusyBox has no sync applet, so there is no sync to call.
+        # Same wiring as desktop hub_update.sh's apply_wiring.
         post = (
             "mkdir -p /data/codex/bin /data/codex/modules/usb-net /etc/dropbear /home/root/.ssh /data/codexmqtt /pkg/codexactivity /pkg/codexmqtt; "
-            "ln -sf dropbearmulti /data/codex/bin/dropbear; "
-            "ln -sf dropbearmulti /data/codex/bin/dropbearkey; "
+            "ok=1; "
+            "for d in dropbear dropbearkey; do "
+            "t=$(ls -l /data/codex/bin/$d 2>/dev/null | sed 's/.* -> //'); "
+            "if [ \"$t\" != \"dropbearmulti\" ]; then "
+            "rm -f /data/codex/bin/$d.codex-new-link; "
+            "ln -s dropbearmulti /data/codex/bin/$d.codex-new-link 2>/dev/null && mv -f /data/codex/bin/$d.codex-new-link /data/codex/bin/$d 2>/dev/null || { ok=0; rm -f /data/codex/bin/$d.codex-new-link; }; "
+            "fi; done; "
             f"chmod 755 {bin_chmod} /data/codex/init.sh /data/codex/offline_egress_guard.sh "
             "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/usb_eth_service.sh /usr/sbin/dropbear "
             "/usr/sbin/dropbearkey /etc/init.d/rcS.local; "
             "chmod 644 /data/codex/modules/usb-net/r8152.ko /data/codex/modules/usb-net/usbnet.ko /data/codex/modules/usb-net/asix.ko /data/codex/modules/usb-net/cdc_ether.ko /data/codex/modules/usb-net/cdc_ncm.ko /data/codex/modules/usb-net/ax88179_178a.ko /data/codex/modules/usb-net/README.md 2>/dev/null || true; "
             "chmod 600 /data/codexmqtt/config.json 2>/dev/null || true; "
-            f": > {REPAIR_REMOTE_MAPS_FLAG}; "
-            "/bin/busybox sync 2>/dev/null || true"
+            f"[ -f {REPAIR_REMOTE_MAPS_FLAG} ] || {{ cp /dev/null {REPAIR_REMOTE_MAPS_FLAG}.codex-new 2>/dev/null && mv -f {REPAIR_REMOTE_MAPS_FLAG}.codex-new {REPAIR_REMOTE_MAPS_FLAG} 2>/dev/null || ok=0; }}; "
+            "[ \"$ok\" = 1 ] && echo wiring_ok || echo wiring_failed"
         )
-        self.run_remote(post, timeout=60, quiet=True)
+        out = self.run_remote(post, timeout=60, quiet=True)
+        if "wiring_ok" not in out:
+            raise RuntimeError(
+                "post-install wiring failed on the hub (the Dropbear SSH links or the "
+                "repair_remote_maps flag), so SSH might not start after the reboot. "
+                "Free space on the hub, then run the installer again."
+            )
 
     def probe_hal_bound(self) -> bool:
         out = self.run_remote(hal_bound_command(), timeout=30, quiet=True).strip()
@@ -3480,7 +3507,10 @@ class Installer:
             # touching the wired path (see usb_eth_service.sh restart).
             + USB_ETH_RESTART
             + "if ! ps | grep '[d]ropbear' >/dev/null 2>&1; then /usr/sbin/dropbear -R -p 22; fi; "
-            "mkdir -p /cache/bin; ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard; "
+            "mkdir -p /cache/bin; rm -f /cache/bin/bthid_keyboard.codex-new-link; "
+            "ln -s /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard.codex-new-link 2>/dev/null && "
+            "mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null || "
+            "rm -f /cache/bin/bthid_keyboard.codex-new-link; "
             "/data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 & "
             "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & "
             # codex_androidtv: kill the running copy; its service loop starts the new one.

@@ -202,6 +202,51 @@ r = apply(stage("f", [{ dest: "/data/codex/bin/codex_hbus", body: newHbus }]));
 root("mv /data/codex/hub_id.qa /data/codex/hub_id");
 check("RESULT refused", r.result.startsWith("RESULT refused"), r.log);
 
+console.log("\n== wiring runs out of flash: links survive, RESULT prints, rerun finishes (Hub 1 rc2)");
+root("mkdir -p /data/codex/bin && printf dropbearmulti > /data/codex/bin/dropbearmulti && chmod 755 /data/codex/bin/dropbearmulti");
+root("ln -sf dropbearmulti /data/codex/bin/dropbear && ln -sf /nonexistent /data/codex/bin/dropbearkey");
+const realLn = root("command -v ln").trim();
+const realMv = root("command -v mv").trim();
+const lnStub = (body) => root(`rm -f /tmp/hubpath/ln && cat > /tmp/hubpath/ln <<'EOF'\n#!/bin/sh\n${body}\nexec ${realLn} "$@"\nEOF\nchmod +x /tmp/hubpath/ln`);
+const mvStub = (body) => root(`rm -f /tmp/hubpath/mv && cat > /tmp/hubpath/mv <<'EOF'\n#!/bin/sh\n${body}\nexec ${realMv} "$@"\nEOF\nchmod +x /tmp/hubpath/mv`);
+const restoreLnMv = () => { root(`rm -f /tmp/hubpath/ln && ln -s ${realLn} /tmp/hubpath/ln`); root(`rm -f /tmp/hubpath/mv && ln -s ${realMv} /tmp/hubpath/mv`); };
+const linkTarget = (n) => root(`ls -l /data/codex/bin/${n} 2>/dev/null | sed 's/.* -> //'`).trim();
+root("printf wiring-old > /data/codex/bin/codex_small");
+// The temp link for dropbearkey cannot be created (flash full): the
+// reserve step must refuse before anything is installed, the existing
+// (wrong) link must survive untouched, and a RESULT must be printed.
+lnStub(`if [ "$3" = "/data/codex/bin/dropbearkey.codex-new-link" ]; then echo "ln: creating symlink: No space left on device" >&2; exit 1; fi`);
+r = apply(stage("w1", [{ dest: "/data/codex/bin/codex_small", body: Buffer.from("wiring-new") }]));
+restoreLnMv();
+check("RESULT nothing-changed, nothing installed, when the wiring cannot be reserved",
+  r.result.startsWith("RESULT nothing-changed") && r.log.includes("setup files"), r.log);
+check("existing links untouched by the failed reserve",
+  linkTarget("dropbear") === "dropbearmulti" && linkTarget("dropbearkey") === "/nonexistent" &&
+  fileMd5("/data/codex/bin/codex_small") === md5(Buffer.from("wiring-old")));
+// Rerunning repair finishes the wiring and installs.
+r = apply(stage("w2", [{ dest: "/data/codex/bin/codex_small", body: Buffer.from("wiring-new") }]));
+check("rerun finishes the wiring", r.result === "RESULT ok restarted" &&
+  linkTarget("dropbearkey") === "dropbearmulti" && linkTarget("dropbear") === "dropbearmulti" &&
+  fileMd5("/data/codex/bin/codex_small") === md5(Buffer.from("wiring-new")), r.log);
+check("status reports wiring ok, then broken when a link goes",
+  /^wiring ok$/m.test(dx("sh /tmp/qa/hub_update.sh status /data/codex/bin/codex_small")) &&
+  (root("rm -f /data/codex/bin/dropbearkey"), /^wiring broken$/m.test(dx("sh /tmp/qa/hub_update.sh status /data/codex/bin/codex_small"))));
+// The rename into place fails: rollback with a RESULT, links intact.
+root("ln -sf /nonexistent /data/codex/bin/dropbearkey; printf wiring-old > /data/codex/bin/codex_small");
+mvStub(`if [ "$2" = "/data/codex/bin/dropbearkey.codex-new-link" ]; then echo "mv: rename: No space left on device" >&2; exit 1; fi`);
+r = apply(stage("w3", [{ dest: "/data/codex/bin/codex_small", body: Buffer.from("wiring-new3") }]));
+restoreLnMv();
+check("wiring rename failure rolls back with a RESULT",
+  r.result.startsWith("RESULT rolled-back") && r.log.includes("Dropbear SSH links"), r.log);
+check("both links and the old file survive the failed wiring",
+  linkTarget("dropbear") === "dropbearmulti" && linkTarget("dropbearkey") === "/nonexistent" &&
+  fileMd5("/data/codex/bin/codex_small") === md5(Buffer.from("wiring-old")));
+r = apply(stage("w4", [{ dest: "/data/codex/bin/codex_small", body: Buffer.from("wiring-new3") }]));
+check("rerun after the rolled-back wiring installs and links correctly",
+  r.result === "RESULT ok restarted" && linkTarget("dropbearkey") === "dropbearmulti" &&
+  fileMd5("/data/codex/bin/codex_small") === md5(Buffer.from("wiring-new3")), r.log);
+root("rm -f /data/codex/bin/codex_small");
+
 execFileSync("curl", ["-s", "-X", "POST", `${CTRL}/reset`]);
 root("rm -rf /var/volatile/codex-update-* /data/codex-backups/webui-handoff-* /pkg/codexactivity /tmp/qa /tmp/hubpath");
 console.log(failed ? `\n${failed} FAILED` : "\nall passed");
