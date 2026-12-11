@@ -343,7 +343,11 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
 
       assert.deepEqual(
         appSnapshot,
-        refSnapshot,
+        {
+          ...refSnapshot,
+          // Only the desktop System panel can offer the shortcut to native Updates.
+          buttonCount: refSnapshot.buttonCount + (r.hash === "#system" ? 1 : 0),
+        },
         `Desktop shell vs prod-preview layout mismatch on ${r.hash}`
       );
 
