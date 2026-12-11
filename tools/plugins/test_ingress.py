@@ -122,7 +122,10 @@ def check(args, root, status_path, port, daemon):
             time.sleep(0.02)
         if before is None:
             raise AssertionError("example.other status never answered")
-        deadline = time.monotonic() + 30
+        # 90s, not 30s: if example.other itself was quarantined after
+        # repeated slow hellos under load, it is not restarted for 60s and
+        # every toggle until then is dropped by design.
+        deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             if (other_sent() or 0) > before:
                 return
