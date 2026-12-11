@@ -440,7 +440,7 @@ class XmppTransport:
         assert self.sock is not None
         deadline = time.monotonic() + timeout
         while True:
-            match = re.search(rb"<iq\b[^>]*(?:/>|>.*?</iq\s*>)", self._incoming, re.S)
+            match = re.search(rb"<iq\b[^>]*?(?:/>|>.*?</iq\s*>)", self._incoming, re.S)
             if match:
                 raw = match.group().decode("utf-8")
                 self._incoming = self._incoming[match.end():]
