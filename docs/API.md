@@ -588,10 +588,10 @@ Melodious's own Home Assistant devices are not in this set: they are ordinary
 
 ## Network TVs
 
-Android TV and Google TV sets the hub controls over the network. codex_androidtv
+Android TV and Google TV sets the hub controls over the network. The `com.melodious.androidtv`
 (127.0.0.1:8095) keeps the TV connections; codex_webui relays these routes to
 it unchanged (`render_androidtv_proxy()`). Every answer is HTTP 200 with JSON, a
-refusal as `{"ok":false,"error":...}`; `503` means codex_androidtv isn't running.
+refusal as `{"ok":false,"error":...}`; `503` means the plugin's worker isn't answering.
 See [ANDROID_TV.md](ANDROID_TV.md).
 
 Every POST takes only a JSON request (`Content-Type: application/json`) whose
@@ -609,7 +609,7 @@ devices. `/api/switch2/devices` follows the same rule.
 | POST | `/api/androidtv/pair-cancel` | `{}` | Stops a pairing. The answer is the pairing state; its `tvId` names the TV when the pairing had already finished, so a caller can tidy up a pairing it no longer wants |
 | POST | `/api/androidtv/forget` | `{"id":"androidtv1a2b3c4d"}` | Unpairs a TV (its pinned certificate is deleted). Remove its device first |
 | POST | `/api/androidtv/devices` | `{"devices":[{"entity":"androidtv1a2b3c4d","name":"Den TV","manufacturer":"Sony","model":"XR-65A80L"}],"dryRun":false}` | Replaces the hub's whole set of network TV devices, like `/api/ha-devices` (same writer, `CommitAndroidTvDevices`, same reply). `entity` is the TV's id from pairing; `manufacturer` and `model` are optional. The commands and power are fixed. A device may also give `inputs` (`[{"name":"Shield","command":"InputHdmi2"}]`, each command an input slot, `InputHdmi1`-`4` or `Input5`-`Input32`; `[]` for no input switching) and `inputDelay` (ms); without `inputs` the TV keeps its current ones (a new TV gets HDMI 1-4). Input5 and up exist while an input uses them |
-| GET | `/api/androidtv/inputs?device=<id>` | | `profile`: how the TV switches inputs, codex_androidtv's `inputs-<id>.tsv` as text ([ANDROID_TV.md](ANDROID_TV.md#what-the-hub-stores)), or `null` for the built-in behaviour |
+| GET | `/api/androidtv/inputs?device=<id>` | | `profile`: how the TV switches inputs, the worker's `inputs-<id>.tsv` as text ([ANDROID_TV.md](ANDROID_TV.md#what-the-hub-stores)), or `null` for the built-in behaviour |
 | POST | `/api/androidtv/inputs` | `{"device":"androidtv1a2b3c4d","profile":"method\tkeys\nslot\t1\t243\tuntested\t-\n"}` | Checks and saves the profile; a refusal says which line. `""` goes back to the built-in behaviour. A JSON request from the hub's own web app only |
 | POST | `/api/androidtv/try` | `{"device":"androidtv1a2b3c4d","method":"link","pattern":"content://…{n}","value":"3","home":"1"}` | Sends one input target now, unsaved: Home first unless `home` is `"0"`, then the input 1.5 s later. `method` `keys`/`link`/`menu` with `value` (and `pattern` or `gap`), all strings; refused when the TV isn't connected or is off, or for links to a TV without app links. `{"method":"power","value":"on"}` turns the TV on. A JSON request from the hub's own web app only |
 | GET | `/api/androidtv/input-presets` | | The brand presets file (`/data/codex/androidtv-input-presets.json`) as it is, or `{"ok":false}` when there is none |
@@ -2395,7 +2395,7 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/update-status"
 
 The response carries `version` and lists each binary with `present`, `size`
 and `md5`: `codex_webui`, `codex_bthid_keyboard`, `codex_bt_pair_agent`,
-`codex_androidtv`, `codex_usbeth`, `codex_hal_ltcp`, `codex_hbus`, `codex_portal` and `codex_dhcpd`.
+`codex_usbeth`, `codex_hal_ltcp`, `codex_hbus`, `codex_portal` and `codex_dhcpd`.
 
 The hub installs software only through the installer (`install_webui.py` or
 `install_webui.ps1`, over SSH). Until 1.2.0 it also had

@@ -33,7 +33,9 @@ order. The hub assigns device instance IDs. Clients render labels as text.
 
 A device type has `id`, `label`, `commands`, `inputs`, `power`, `state` and
 `settings`. Limit four types per plugin; 64 commands, 32 inputs and 32 fields
-per type. A command has `id`, `label`, and `mode`: `once`, `repeatStep` or
+per type. (`com.melodious.androidtv` declares its fixed 51 commands and the four
+HDMI inputs; the engine writer still adds `Input5`-`Input32` per TV, and the
+worker accepts all 32 input slots, which the manifest limit cannot express.) A command has `id`, `label`, and `mode`: `once`, `repeatStep` or
 `phased`. A `phased` command is app-only unless it declares
 `fireFallback: true`. An input has `id`, `label`, and `commandId`. Power's
 `mode` is `none`, `wakeOnly` (with `on`), `discrete` (with `on` and `off`),
@@ -223,8 +225,8 @@ references and button overrides are untouched, so nobody re-pairs a TV.
 
 ### Bundled first-party plugins
 
-`com.melodious.webos` (and, later, `com.melodious.androidtv`) ship inside a
-release and replace a legacy daemon. The installers and the app's hub update
+`com.melodious.webos` and `com.melodious.androidtv` ship inside a release and
+replace a legacy daemon. The installers and the app's hub update
 install them, with these rules.
 
 - **Delivery.** The package is never kept on flash. The installer or the update

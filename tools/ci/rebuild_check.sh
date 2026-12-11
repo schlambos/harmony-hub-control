@@ -120,7 +120,7 @@ fi
 
 echo "== built file against committed file"
 BUILT="codex_webui codex_hubd codex_hbus codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp
-  codex_dhcpd codex_portal codex_usbeth codex_androidtv codex_ble plugin-service busybox-extra
+  codex_dhcpd codex_portal codex_usbeth codex_ble plugin-service busybox-extra
   dropbearmulti"
 #: a payload/bin binary the build doesn't write would otherwise go unchecked
 for path in payload/bin/*; do
@@ -147,13 +147,16 @@ for name in $BUILT codex_flash_free; do
     status=1
   fi
 done
-# The LG webOS TV device plugin is an MPK1, built from the worker and its manifest.
-if [ -f "$OUT/com.melodious.webos.mpk" ] && cmp -s "$OUT/com.melodious.webos.mpk" payload/plugins/com.melodious.webos.mpk; then
-  note ok "payload/plugins/com.melodious.webos.mpk  $(sha256_of payload/plugins/com.melodious.webos.mpk)"
-else
-  note FAIL "payload/plugins/com.melodious.webos.mpk: not what tools/plugins/build_webos_plugin.sh builds from its source"
-  status=1
-fi
+# The first-party device plugins are MPK1 packages, built from their worker and manifest.
+for _plugin in webos androidtv; do
+  _mpk="com.melodious.$_plugin.mpk"
+  if [ -f "$OUT/$_mpk" ] && cmp -s "$OUT/$_mpk" "payload/plugins/$_mpk"; then
+    note ok "payload/plugins/$_mpk  $(sha256_of "payload/plugins/$_mpk")"
+  else
+    note FAIL "payload/plugins/$_mpk: not what tools/plugins/build_${_plugin}_plugin.sh builds from its source"
+    status=1
+  fi
+done
 note skipped "payload/modules/usb-net/*.ko (kernel tree and backport sources are not in the repository)"
 
 if [ "$status" -eq 0 ]; then

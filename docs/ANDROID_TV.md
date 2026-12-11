@@ -101,7 +101,7 @@ asks:
 </tr></table>
 
 Nothing is saved until **Save**, which writes how the TV switches inputs to
-codex_androidtv, then the inputs to the device, and only when the inputs part
+the plugin's worker, then the inputs to the device, and only when the inputs part
 changed: saving power or timing alone leaves a TV with nothing saved on the
 hub's built-in behaviour. Inputs set up before this with other commands (such
 as Home) are listed with the next free input command and "Was the Home
@@ -159,8 +159,8 @@ into it (its own menu greys those out).
 
 ### What the hub stores
 
-codex_androidtv keeps each TV's setting in `inputs-<id>.tsv` beside its other
-files, one setting per line (tab-separated):
+the worker keeps each TV's setting in `inputs-<id>.tsv` in the plugin vault, beside its
+other records, one setting per line (tab-separated):
 
 ```text
 method	link
@@ -236,25 +236,35 @@ on. A DHCP reservation is still the reliable way.
 ## How it works
 
 ```text
-Harmony engine ──HTTP POST 127.0.0.1:8095/cmd──► codex_androidtv ──TLS 6466──► TV
-  {"device":"androidtv1a2b3c4d","command":"VolumeUp"}         Android TV Remote v2
-web app ──/api/androidtv/*──► codex_webui ──proxy──► codex_androidtv ──TLS 6467──► TV (pairing)
+Harmony engine ──HTTP POST 127.0.0.1:8095/cmd──► plugin-service ──IPC──► androidtv_worker ──TLS 6466──► TV
+  {"device":"androidtv1a2b3c4d","command":"VolumeUp"}   (compat ingress)       Android TV Remote v2
+web app ──/api/androidtv/*──► codex_webui ──control socket──► androidtv_worker ──TLS 6467──► TV (pairing)
 ```
 
-- **codex_androidtv** (`payload/source/codex_androidtv.c`) is a small daemon on the hub,
-  listening on 127.0.0.1 only. It keeps one TLS connection to each paired TV
-  (Android TV Remote protocol v2: varint-length protobuf messages, pings every
-  5 s), answers the engine at once, and sends keys as soon as the TV is
-  connected. It pairs new TVs (the "polo" pairing protocol on port 6467), finds
+- **androidtv_worker** (`payload/source/androidtv_worker.c`) is the device plugin
+  `com.melodious.androidtv`, run by `plugin-service` (see [PLUGINS.md](PLUGINS.md)).
+  It keeps one TLS connection to each paired TV (Android TV Remote protocol v2:
+  varint-length protobuf messages, pings every 5 s), sends keys as soon as the TV
+  is connected, pairs new TVs (the "polo" pairing protocol on port 6467), finds
   them with mDNS (`_androidtvremote2._tcp`) and wakes them with Wake-on-LAN.
-  TLS is [BearSSL](https://bearssl.org/) 0.6. About 215 KB on flash and about
-  200 KB of RAM with a TV connected.
-- **Identity.** On first start the hub makes one RSA-2048 key and a self-signed
-  certificate (`/data/codex/androidtv/client.key.der`, `client.crt.der`, mode 0600)
-  in a low-priority background process. Each TV's certificate is pinned when it
-  pairs (`tv-<id>.crt.der`): the code typed from the TV's screen authenticates
-  both ends, and afterwards the hub talks only to that key. Paired TVs are
-  listed in `tvs.tsv` (id, address, MAC, Bluetooth address, name).
+  TLS is [BearSSL](https://bearssl.org/) 0.6. The installed worker is 233,320 bytes
+  (the package with its manifest 238,582) and it uses about 200 KB of RAM with a
+  TV connected.
+- **The engine** still posts `{"device","command"}` to `127.0.0.1:8095/cmd`, which
+  `plugin-service` answers at once and hands to the worker; the web app's
+  `/api/androidtv/...` routes go through the service's control socket. A held key
+  arrives as `press`, `hold` and `release` phases (the engine's own
+  `<Name>:start` / `<Name>:end` still works exactly as before).
+- **Identity.** On first use the hub makes one RSA-2048 key and a self-signed
+  certificate, in small steps between its other work (the worker is not allowed a
+  second process and must answer the hub within 450 ms). Each TV's certificate is
+  pinned when it pairs: the code typed from the TV's screen authenticates both
+  ends, and afterwards the hub talks only to that key. Paired TVs are listed in
+  `tvs.tsv` (id, address, MAC, Bluetooth address, name). All of it
+  (`client.key.der`, `client.crt.der`, `tvs.tsv`, `tv-<id>.crt.der`,
+  `inputs-<id>.tsv`) lives in the plugin's vault, which the hub migrates from
+  `/data/codex/androidtv` when the plugin is installed: **a TV paired on 2.x keeps
+  working, with no new code on the TV.**
 - **Devices.** codexactivity's `CommitAndroidTvDevices` writes them with the same code
   as Home Assistant devices (see [HOME_ASSISTANT.md](HOME_ASSISTANT.md) for the
   engine's rules, each verified on hardware): `TransportType` 64 commands, a
@@ -263,12 +273,13 @@ web app ──/api/androidtv/*──► codex_webui ──proxy──► codex_a
   `AutoDetectedDevice.Id` `melodious-androidtv-<deviceId>`. The command set is fixed,
   so a request names only the TV, its name, manufacturer and model.
 - **Rules it keeps:** the engine drops an IP command that waited more than
-  500 ms and rescans SSDP after a non-200 answer, so codex_androidtv always answers
-  200 at once and acts afterwards. Keys wait for a connection up to 8 s
+  500 ms and rescans SSDP after a non-200 answer, so the compatibility ingress always
+  answers 200 at once and the worker acts afterwards. Keys wait for a connection up to 8 s
   (PowerOn 20 s, long enough for a TV to wake).
-- **Running it.** `init.sh` starts `/data/codex/androidtv_service.sh`, which keeps one
-  codex_androidtv running and restarts it 5 s after it exits. Its log is in RAM:
-  `/var/volatile/codex-androidtv.log`, kept under 64 KB.
+- **Running it.** `plugin-service` starts the worker and keeps it running; the
+  installers and the app's hub update install it with `bundled_plugins.sh`. The old
+  `codex_androidtv` daemon and `androidtv_service.sh` are removed only once the
+  plugin has taken over.
 
 ## Troubleshooting
 
@@ -280,42 +291,31 @@ web app ──/api/androidtv/*──► codex_webui ──proxy──► codex_a
   standby, or a new address). PowerOn still tries Wake-on-LAN.
 - **A TV that was reset forgets its pairings.** Delete the device and add the
   TV again.
-- **Logs:** `ssh root@<hub> cat /var/volatile/codex-androidtv.log`, and
-  `GET /api/androidtv/status`.
+- **Logs:** `GET /api/androidtv/status`, and the worker's own log through
+  `GET /api/plugins/v1/health`.
 
 ## Testing without a TV
 
 `tools/androidtv/fake_tv.py` is a fake Android TV (pairing and remote, standard
-library plus `openssl`). `tools/androidtv/androidtv_smoke.py` runs a native codex_androidtv
-against it and checks pairing, the typo check, keys, the discrete power logic,
-unknown commands and restarts:
+library plus `openssl`). `tools/androidtv/androidtv_worker_test.sh` builds the
+worker for this host and runs it against that TV through a stand-in for the hub
+(`tools/androidtv/worker_hub.py`), checking pairing and the typo check, keys, the
+press/hold/release phases, the 32 input slots, the discrete power logic, Try,
+rename, a restart and forgetting a TV:
 
 ```bash
-python3 tools/androidtv/androidtv_smoke.py --codex-androidtv build/output/codex_androidtv-native
+sh tools/androidtv/androidtv_worker_test.sh
 ```
 
-Build the native binary with the codex_androidtv command in [BUILD.md](BUILD.md),
-using `-target x86_64-linux-musl` (or your host's target) instead of the MIPS
-one.
+`tools/androidtv/migration_test.py` does the same for the upgrade: a vault that
+already holds what 2.x wrote (`client.key.der`, `client.crt.der`, `tvs.tsv`,
+`tv-<id>.crt.der`, `inputs-<id>.tsv`) must reach the same TV with the same pinned
+certificate and no new code on it.
 
-`tools/androidtv/wol_test.sh` tests Wake-on-LAN without sending anything. It
-builds `tools/androidtv/wol_test.c`, which includes `codex_androidtv.c` with
-`getifaddrs()` and `sendto()` replaced by fakes, and checks that:
-
-- the magic packet goes to each interface's own broadcast address (e.g.
-  `192.168.1.255`) as well as to `255.255.255.255`;
-- it still goes when `255.255.255.255` has no route, as when the cloud blocker is on;
-- loopback, down, not running, point-to-point and IPv6 interfaces are skipped;
-- each subnet broadcast is sent bound to its interface, so with Wi-Fi off and a
-  USB adapter on the same subnet it goes out the adapter;
-- PowerOn sends it only for a TV that isn't connected and has a known MAC, at
-  most once every 3 s.
-
-It needs BearSSL unpacked as for the build (or `BEARSSL=<dir>`):
-
-```bash
-sh tools/androidtv/wol_test.sh
-```
+Wake-on-LAN and the ARP lookup are brokered by the hub now (the worker has no
+privileges to send one or read `/proc/net/arp`): `system.wol` goes to every
+interface's own broadcast address as well as `255.255.255.255`, and `system.arp`
+answers with the TV's MAC.
 
 The writer has its own Lua tests:
 `luajit tools/touch-validator/codexactivity-androidtv-devices-test.lua`.

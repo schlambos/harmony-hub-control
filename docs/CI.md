@@ -192,7 +192,7 @@ delegates the power/input diff to the engine with one Help request.
 **Not in CI yet:** Android instrumented smoke tests (future nightly), the desktop
 end-to-end tests (need Electron and a display), `hal_remotes` under Unicorn
 (needs the stock `hal`, which is not in the repository), the Android TV
-smoke tests (need a native `codex_androidtv`), and `ir_database_smoke_test`
+smoke tests (need a native worker), and `ir_database_smoke_test`
 (needs the network).
 
 **The runner.** `ubuntu-24.04`; Node 26 from `actions/setup-node`; `luajit`

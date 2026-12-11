@@ -49,6 +49,7 @@ COPY_PATHS = (
     "tools/ci/install_bun.sh",
     "tools/ci/verify_pins.py",
     "tools/plugins/build_webos_plugin.sh",
+    "tools/plugins/build_androidtv_plugin.sh",
     "tools/plugins/make_mpk.py",
     "tools/webui-sim/public",
 )

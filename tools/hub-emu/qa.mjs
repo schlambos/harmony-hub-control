@@ -851,7 +851,7 @@ check(
   "GET /api/update-status reports the same version and 11 binaries, read-only",
   updateStatus.status === 200 && updateStatus.json?.version === version.json?.version &&
     JSON.stringify((updateStatus.json?.files ?? []).map((file) => file.name)) === JSON.stringify([
-      "codex_webui", "codex_bthid_keyboard", "codex_bt_pair_agent", "codex_androidtv", "codex_ble",
+      "codex_webui", "codex_bthid_keyboard", "codex_bt_pair_agent", "codex_ble",
       "codex_usbeth", "codex_hal_ltcp", "codex_hbus", "codex_hubd",
       "codex_portal", "codex_dhcpd",
     ]) &&

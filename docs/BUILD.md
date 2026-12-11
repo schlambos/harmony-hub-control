@@ -135,37 +135,39 @@ Result must match `build/pins/codex_hbus`.
   -o build/output/codex_hal_ltcp payload/source/codex_hal_ltcp.c
 ```
 
-### codex_androidtv (Official Zig, BearSSL 0.6)
+### Android TV plugin (Official Zig, BearSSL 0.6)
 
-Network control for Android and Google TVs ([ANDROID_TV.md](ANDROID_TV.md)).
-TLS is BearSSL 0.6. Its source isn't in the repository: download
+Network control for Android and Google TVs ([ANDROID_TV.md](ANDROID_TV.md)), shipped as a
+device plugin ([PLUGINS.md](PLUGINS.md)): `payload/source/androidtv_worker.c` linked
+with BearSSL 0.6 and Official Zig 0.16.0, then packed with
+`payload/plugins/com.melodious.androidtv/manifest.json` into an `MPK1`. BearSSL's
+source isn't in the repository: download
 `https://www.bearssl.org/bearssl-0.6.tar.gz` (SHA-256
 `6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14`; bearssl.org
 publishes no checksum, this is the tarball as downloaded on 2026-11-07) and
-unpack it in `build/tmp/`. Build from there, so BearSSL's paths are relative,
-with the file list sorted (the link order, and so the output, depends on it):
+unpack it in `build/tmp/`. One script holds the recipe, and
+`tools/repin.sh androidtv-worker` and `build/build_harmony_tools_kali.sh` both run it:
 
 ```sh
-cd build/tmp
-"$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -Wl,-T,../discard-mips-pdr.ld \
-  -ffunction-sections -fdata-sections -Wl,--gc-sections \
-  -Ibearssl-0.6/inc -Ibearssl-0.6/src \
-  -o ../../payload/bin/codex_androidtv ../../payload/source/codex_androidtv.c \
-  $(find bearssl-0.6/src -name '*.c' | LC_ALL=C sort)
+OFFICIAL_ZIG=/path/to/zig sh tools/plugins/build_androidtv_plugin.sh \
+  build/tmp/bearssl-0.6 payload/plugins/com.melodious.androidtv.mpk
 ```
 
-Result must be `ELF 32-bit MSB executable, MIPS, MIPS32 rel2`, statically
-linked, stripped, matching `build/pins/codex_androidtv`.
-The output doesn't depend on where the tree or BearSSL is unpacked. For the
-fake-TV smoke test, build the same way with `-target x86_64-linux-musl` (or
-your host) into `build/output/codex_androidtv-native`.
+The package must match `build/pins/androidtv-worker`, and
+`payload/plugins/com.melodious.androidtv.stamp` (its MD5) is what an update compares.
+The package is never installed as a file: the installers and the app update send it
+to the hub's RAM and `plugin-service --ensure` installs it.
+
+To run the worker on this host against the fake TV, build it the same way with your
+host's target (the test script does this):
+`sh tools/androidtv/androidtv_worker_test.sh`.
 
 ### LG webOS TV plugin (Official Zig, BearSSL 0.6)
 
 Hub-native LAN control for LG webOS TVs ([WEBOS_TV.md](WEBOS_TV.md)), shipped as a
 device plugin ([PLUGINS.md](PLUGINS.md)): `payload/source/webos_worker.c` linked
-with the same BearSSL 0.6 tarball and Official Zig 0.16.0 invocation as
-`codex_androidtv`, then packed with `payload/plugins/com.melodious.webos/manifest.json`
+with the same BearSSL 0.6 tarball and Official Zig 0.16.0 invocation as the
+Android TV worker, then packed with `payload/plugins/com.melodious.webos/manifest.json`
 into an `MPK1`. One script holds the recipe, and `tools/repin.sh webos-worker` and
 `build/build_harmony_tools_kali.sh` both run it:
 
@@ -295,7 +297,6 @@ the Dropbear build. The Dropbear source tarball is verified against
 | `codex_bt_pair_agent` | EXACT_SOURCE_REPRODUCIBLE (Official Zig 0.16.0) |
 | `codex_bthid_keyboard` | EXACT_SOURCE_REPRODUCIBLE (Official Zig 0.16.0) |
 | `codex_hal_ltcp` | EXACT_SOURCE_REPRODUCIBLE (Official Zig 0.16.0) |
-| `codex_androidtv` | EXACT_SOURCE_REPRODUCIBLE (Official Zig 0.16.0, BearSSL 0.6 tarball pinned by SHA-256) |
 | `codex_usbeth` | EXACT_SOURCE_REPRODUCIBLE (Official Zig 0.16.0) |
 | `codex_dhcpd` | EXACT_SOURCE_REPRODUCIBLE (Official Zig 0.16.0) |
 | `codex_portal` | EXACT_SOURCE_REPRODUCIBLE (Official Zig 0.16.0) |
@@ -439,8 +440,8 @@ for t in barrier device-screens ha-devices androidtv-devices bt-devices touch-co
 done                                              # the hub's writer: barrier, screens, Home Assistant, network TVs, Bluetooth keyboards, press modes, activity outcomes
 sh tools/bluetooth_hid_smoke.sh                   # Bluetooth HID guards (authenticated links, local pairing, GET_REPORT, keyboard self-test, the pair agent's SDP edits against a fake sdpd)
 python3 tools/bt_harmony_webui_smoke.py           # Consumer key reports and the Bluetooth Harmony device set (codex_webui, host build)
-python3 tools/androidtv/androidtv_smoke.py --codex-androidtv build/output/codex_androidtv-native   # codex_androidtv against a fake TV
-sh tools/androidtv/wol_test.sh                    # codex_androidtv's Wake-on-LAN, with fake interfaces (needs BearSSL)
+sh tools/androidtv/androidtv_worker_test.sh      # the Android TV plugin worker against a fake TV, through a stand-in hub (needs BearSSL)
+python3 tools/androidtv/migration_test.py --worker build/output/androidtv_worker-native   # a 2.x store reaches the same TV with no new code
 luajit tools/touch-validator/codexactivity-validate-test.lua tools/webui-sim/fixtures/touch-maplist.json
 luajit tools/touch-validator/netservicestarter-guards-test.lua   # offline sync guards
 luajit tools/touch-validator/netservicestarter-restrictions-test.lua   # activity time restrictions

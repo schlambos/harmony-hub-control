@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""What the LG webOS plugin swap costs on a hub's flash, in raw bytes and as the installer's JFFS2 model
+"""What a first-party plugin swap costs on a hub's flash, in raw bytes and as the installer's JFFS2 model
 estimates it (one zlib node per 4 KiB page, 4-byte aligned; install_webui.flash_estimate).
 
-  python3 tools/plugins/measure_swap.py [--old-daemon PATH]
+  python3 tools/plugins/measure_swap.py [--plugin webos|androidtv] [--old-daemon PATH]
 
-The old daemon is read from PATH, or from `git show origin/next:payload/bin/codex_webos`, or origin/main.
-The swap is: the codex_webos daemon and webos_service.sh go; the installed plugin (worker + manifest), its
-vault record, the stamp and bundled_plugins.sh arrive. plugin-service is the framework itself, not the
+The old daemon is read from PATH, or from `git show origin/next:payload/bin/<daemon>`, or origin/main.
+The swap is: the daemon and its service script go; the installed plugin (worker + manifest), its
+vault records, the stamp and bundled_plugins.sh arrive. plugin-service is the framework itself, not the
 swap, and is listed apart.
 """
 from __future__ import annotations
@@ -30,23 +30,28 @@ def git_blob(ref: str, path: str) -> bytes | None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--old-daemon", type=Path)
+    ap.add_argument("--plugin", choices=("webos", "androidtv"), default="webos")
     args = ap.parse_args()
+    old_bin, old_svc = f"codex_{args.plugin}", f"{args.plugin}_service.sh"
     daemon = args.old_daemon.read_bytes() if args.old_daemon else (
-        git_blob("origin/main", "payload/bin/codex_webos") or git_blob("origin/next", "payload/bin/codex_webos"))
-    service = git_blob("origin/main", "payload/scripts/webos_service.sh") or git_blob("origin/next", "payload/scripts/webos_service.sh")
+        git_blob("origin/main", f"payload/bin/{old_bin}") or git_blob("origin/next", f"payload/bin/{old_bin}"))
+    service = git_blob("origin/main", f"payload/scripts/{old_svc}") or git_blob("origin/next", f"payload/scripts/{old_svc}")
     if daemon is None or service is None:
-        print("measure_swap: the old codex_webos / webos_service.sh are not in git here (fetch origin)", file=sys.stderr)
+        print(f"measure_swap: the old {old_bin} / {old_svc} are not in git here (fetch origin)", file=sys.stderr)
         return 2
-    mpk = (ROOT / "payload/plugins/com.melodious.webos.mpk").read_bytes()
+    mpk = (ROOT / f"payload/plugins/com.melodious.{args.plugin}.mpk").read_bytes()
     mlen = struct.unpack(">I", mpk[4:8])[0]
     manifest, worker = mpk[8:8 + mlen], mpk[8 + mlen:]
+    # The Android TV swap also carries the hub identity and, per TV, its certificate and
+    # input profile into the vault: the vault side of the swap is what the worker stores.
+    vault_bytes = 150 if args.plugin == "webos" else 150 + 1190 + 729 + 1200
     rows = [
-        ("removed  codex_webos", -len(daemon), -inst.flash_estimate(daemon, "codex_webos")),
-        ("removed  webos_service.sh", -len(service), -inst.flash_estimate(service, "webos_service.sh")),
+        (f"removed  {old_bin}", -len(daemon), -inst.flash_estimate(daemon, old_bin)),
+        (f"removed  {old_svc}", -len(service), -inst.flash_estimate(service, old_svc)),
         ("added    plugin slot worker", len(worker), inst.flash_estimate(worker, "worker")),
         ("added    plugin slot manifest.json", len(manifest), inst.flash_estimate(manifest, "manifest.json")),
-        ("added    vault tvs.tsv (one TV)", 150, inst.flash_estimate(b"x" * 150, "tvs.tsv")),
-        ("added    stamp", 33, inst.flash_estimate(b"x" * 33, "com.melodious.webos.stamp")),
+        ("added    vault records (one TV)", vault_bytes, inst.flash_estimate(b"x" * vault_bytes, "tvs.tsv")),
+        ("added    stamp", 33, inst.flash_estimate(b"x" * 33, f"com.melodious.{args.plugin}.stamp")),
     ]
     script = (ROOT / "payload/scripts/bundled_plugins.sh").read_bytes()
     rows.append(("added    bundled_plugins.sh", len(script), inst.flash_estimate(script, "bundled_plugins.sh")))

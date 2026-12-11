@@ -34,7 +34,6 @@ CANONICAL_MTIME = "1970-01-01 00:00"
 #: shipped binaries pinned under build/pins/<name> -> repo-relative path
 PINNED_BINARIES = {
     "busybox-extra": "payload/bin/busybox-extra",
-    "codex_androidtv": "payload/bin/codex_androidtv",
     "codex_ble": "payload/bin/codex_ble",
     "codex_bt_pair_agent": "payload/bin/codex_bt_pair_agent",
     "codex_bthid_keyboard": "payload/bin/codex_bthid_keyboard",
@@ -50,6 +49,7 @@ PINNED_BINARIES = {
     "plugin-service": "payload/bin/plugin-service",
     #: a first-party device plugin: an MPK1 package, not a payload/bin binary
     "webos-worker": "payload/plugins/com.melodious.webos.mpk",
+    "androidtv-worker": "payload/plugins/com.melodious.androidtv.mpk",
 }
 
 #: payload/bin files that are lists, not binaries
@@ -260,7 +260,7 @@ class Checker:
                 continue
             want = hashlib.md5(package.read_bytes()).hexdigest() + "\n"
             if stamp.read_text(encoding="utf-8") != want:
-                self.problems.append(f"{rel}: is not the MD5 of {package.name} (run sh tools/repin.sh webos-worker)")
+                self.problems.append(f"{rel}: is not the MD5 of {package.name} (run sh tools/repin.sh)")
 
     def run(self) -> list[str]:
         self.plugin_stamps()

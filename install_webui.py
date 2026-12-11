@@ -212,15 +212,17 @@ BACKUP_ROOTS = [RESOURCE_BACKUP_ROOT, HANDOFF_ROOT, "/data/codex/update-backups"
 # there is stale only when the hub's own MANIFEST.txt (left by an earlier
 # Melodious install) records it with the MD5 the file still has.
 MANAGED_BIN_FILES = {"dropbear", "dropbearkey", "hal_multiremote", "hal_remotes", "MANIFEST.txt",
-                     # No longer shipped (the LG webOS plugin replaced it) but never swept as dead
-                     # data: bundled_plugins.sh removes it once the plugin has taken over, and not
-                     # before, so a plugin that does not install leaves the TV controlled as it was.
-                     "codex_webos"}
+                     # No longer shipped (the first-party plugins replaced them) but never swept as
+                     # dead data: bundled_plugins.sh removes each once its plugin has taken over, and
+                     # not before, so a plugin that does not install leaves the TV controlled as it was.
+                     "codex_webos", "codex_androidtv"}
 BIN_DIR = "/data/codex/bin"
 # First-party device plugins ride in the staging folder (RAM) and are installed by
 # bundled_plugins.sh; this stamp (the MD5 of the package) says which one the hub has.
-BUNDLED_PLUGIN_STAMP = "/data/codex/plugins/bundled/com.melodious.webos.stamp"
-BUNDLED_PLUGIN_PACKAGES = [PAYLOAD / "plugins" / "com.melodious.webos.mpk"]
+BUNDLED_PLUGIN_STAMPS = ["/data/codex/plugins/bundled/com.melodious.webos.stamp",
+                         "/data/codex/plugins/bundled/com.melodious.androidtv.stamp"]
+BUNDLED_PLUGIN_PACKAGES = [PAYLOAD / "plugins" / "com.melodious.webos.mpk",
+                           PAYLOAD / "plugins" / "com.melodious.androidtv.mpk"]
 # Read-only scan; its VALUE is the parsed stdout, not its exit code. On a freshly
 # erased hub /data/codex/bin is empty, so the `for` glob stays literal and its
 # final `[ -f ]` test is false, making the whole command exit 1. run_remote()
@@ -570,7 +572,6 @@ GATE_SCRIPT_SPECS: list[tuple[str, str, str, Path]] = [
     ),
     ("/data/codex/usb_eth_service.sh", "755", "runtime", PAYLOAD / "scripts" / "usb_eth_service.sh"),
     ("/data/codex/usb_port_service.sh", "755", "runtime", PAYLOAD / "scripts" / "usb_port_service.sh"),
-    ("/data/codex/androidtv_service.sh", "755", "runtime", PAYLOAD / "scripts" / "androidtv_service.sh"),
     ("/data/codex/ble_service.sh", "755", "runtime", PAYLOAD / "scripts" / "ble_service.sh"),
     ("/data/codex/hubd_service.sh", "755", "runtime", PAYLOAD / "scripts" / "hubd_service.sh"),
     ("/data/codex/bundled_plugins.sh", "755", "runtime", PAYLOAD / "scripts" / "bundled_plugins.sh"),
@@ -623,7 +624,7 @@ USB_ETH_CONF=/data/codex/usb_eth.conf
 WIFI_WAIT=${CODEX_WIFI_WAIT:-15}
 
 BOOTSTRAP_ALWAYS="/etc/init.d/rcS.local /opt/luaworks/tasks/connectserver/netservicestarter.lua"
-BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/androidtv_service.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
+BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
 
 die() { echo "error=$*"; exit 1; }
 
@@ -1693,7 +1694,7 @@ class Installer:
 
     def bundled_plugins_pending(self) -> bool:
         """True when this run installs the stamp, i.e. the hub's first-party plugin is not this release's."""
-        return any(c.dest == BUNDLED_PLUGIN_STAMP for c in self.active_candidates())
+        return any(c.dest in BUNDLED_PLUGIN_STAMPS for c in self.active_candidates())
 
     def upload_bundled_plugins(self) -> None:
         """First-party plugin packages go to the staging folder (RAM) only; plugin-service keeps the installed copy."""
@@ -1721,7 +1722,7 @@ class Installer:
             if line.strip():
                 info(line.strip())
         if code != 0:
-            raise RuntimeError("the LG webOS TV plugin was refused; the old software and the old TV daemon are untouched")
+            raise RuntimeError("a first-party device plugin was refused; the old software and the old TV daemon are untouched")
         self.plugins_installed = True
 
     def undo_bundled_plugins(self) -> None:
@@ -1858,13 +1859,15 @@ class Installer:
                     local=PAYLOAD / "scripts" / "codex_breadcrumb.sh",
                 ),
                 Candidate(
-                    "/data/codex/androidtv_service.sh", "755", "runtime", local=PAYLOAD / "scripts" / "androidtv_service.sh"
-                ),
-                Candidate(
                     "/data/codex/bundled_plugins.sh", "755", "runtime", local=PAYLOAD / "scripts" / "bundled_plugins.sh"
                 ),
                 Candidate(
-                    BUNDLED_PLUGIN_STAMP, "644", "runtime", local=PAYLOAD / "plugins" / "com.melodious.webos.stamp"
+                    "/data/codex/plugins/bundled/com.melodious.webos.stamp", "644", "runtime",
+                    local=PAYLOAD / "plugins" / "com.melodious.webos.stamp"
+                ),
+                Candidate(
+                    "/data/codex/plugins/bundled/com.melodious.androidtv.stamp", "644", "runtime",
+                    local=PAYLOAD / "plugins" / "com.melodious.androidtv.stamp"
                 ),
                 Candidate(
                     "/data/codex/ble_service.sh", "755", "runtime", local=PAYLOAD / "scripts" / "ble_service.sh"
@@ -3010,7 +3013,7 @@ class Installer:
             "ln -sf dropbearmulti /data/codex/bin/dropbear; "
             "ln -sf dropbearmulti /data/codex/bin/dropbearkey; "
             f"chmod 755 {bin_chmod} /data/codex/init.sh /data/codex/offline_egress_guard.sh "
-            "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/androidtv_service.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /usr/sbin/dropbear "
+            "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /usr/sbin/dropbear "
             "/usr/sbin/dropbearkey /etc/init.d/rcS.local; "
             "chmod 644 /data/codex/modules/usb-net/r8152.ko /data/codex/modules/usb-net/usbnet.ko /data/codex/modules/usb-net/asix.ko /data/codex/modules/usb-net/cdc_ether.ko /data/codex/modules/usb-net/cdc_ncm.ko /data/codex/modules/usb-net/ax88179_178a.ko /data/codex/modules/usb-net/README.md 2>/dev/null || true; "
             "chmod 600 /data/codexmqtt/config.json 2>/dev/null || true; "
@@ -3161,9 +3164,6 @@ class Installer:
             "mkdir -p /cache/bin; ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard; "
             "/data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 & "
             "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & "
-            # codex_androidtv: kill the running copy; its service loop starts the new one.
-            "killall codex_androidtv 2>/dev/null || true; "
-            "if [ -x /data/codex/androidtv_service.sh ]; then /data/codex/androidtv_service.sh >/dev/null 2>&1 & fi; "
             # codex_hubd: kill the running copy; its service loop starts the new one.
             "killall codex_hubd 2>/dev/null || true; "
             "if [ -x /data/codex/hubd_service.sh ]; then /data/codex/hubd_service.sh >/dev/null 2>&1 & fi; "

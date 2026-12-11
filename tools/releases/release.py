@@ -50,7 +50,6 @@ HUB_FILES = {
     "payload/bin/codex_hal_ltcp": ("/data/codex/bin/codex_hal_ltcp", "755", 1),
     "payload/bin/codex_bthid_keyboard": ("/data/codex/bin/codex_bthid_keyboard", "755", 1),
     "payload/bin/codex_bt_pair_agent": ("/data/codex/bin/codex_bt_pair_agent", "755", 1),
-    "payload/bin/codex_androidtv": ("/data/codex/bin/codex_androidtv", "755", 1),
     "payload/bin/codex_ble": ("/data/codex/bin/codex_ble", "755", 1),
     "payload/bin/codex_hubd": ("/data/codex/bin/codex_hubd", "755", 1),
     "payload/bin/codex_usbeth": ("/data/codex/bin/codex_usbeth", "755", 1),
@@ -66,7 +65,6 @@ HUB_FILES = {
     "payload/scripts/init.sh": ("/data/codex/init.sh", "755", 3),
     "payload/scripts/offline_egress_guard.sh": ("/data/codex/offline_egress_guard.sh", "755", 3),
     "payload/scripts/recovery_ap.sh": ("/data/codex/recovery_ap.sh", "755", 3),
-    "payload/scripts/androidtv_service.sh": ("/data/codex/androidtv_service.sh", "755", 3),
     "payload/scripts/ble_service.sh": ("/data/codex/ble_service.sh", "755", 3),
     "payload/scripts/hubd_service.sh": ("/data/codex/hubd_service.sh", "755", 3),
     "payload/scripts/codex_breadcrumb.sh": ("/data/codex/codex_breadcrumb.sh", "755", 3),
@@ -79,6 +77,7 @@ HUB_FILES = {
     # differs, the update also sends the package(s) in HUB_PLUGIN_PACKAGES to the hub's
     # RAM staging folder and runs bundled_plugins.sh; nothing keeps a copy on flash.
     "payload/plugins/com.melodious.webos.stamp": ("/data/codex/plugins/bundled/com.melodious.webos.stamp", "644", 3),
+    "payload/plugins/com.melodious.androidtv.stamp": ("/data/codex/plugins/bundled/com.melodious.androidtv.stamp", "644", 3),
     "payload/androidtv/input-presets.json": ("/data/codex/androidtv-input-presets.json", "644", 3),
     "payload/scripts/usb_eth_service.sh": ("/data/codex/usb_eth_service.sh", "755", 3),
     "payload/modules/usb-net/r8152.ko": ("/data/codex/modules/usb-net/r8152.ko", "644", 3),
@@ -97,7 +96,8 @@ HUB_INVENTORY_FILES = {"payload/bin/MANIFEST.txt", "payload/bin/FILES"}
 HUB_INSTALLER_HELPERS = {"payload/helpers/codex_flash_free"}
 # First-party device plugins (MPK1). Staged in the hub's RAM, installed by
 # plugin-service --ensure through bundled_plugins.sh, never installed as files.
-HUB_PLUGIN_PACKAGES = {"payload/plugins/com.melodious.webos.mpk"}
+HUB_PLUGIN_PACKAGES = {"payload/plugins/com.melodious.webos.mpk",
+                        "payload/plugins/com.melodious.androidtv.mpk"}
 # Read by install_webui.py when it starts (the hal edits for --multi-remote
 # and --two-screen); never installed. Hub zips carry them from 2.5.0.
 HUB_PATCH_INPUTS = {"payload/helpers/hal_multiremote_patch.json", "payload/helpers/hal_remotes_patch.json"}

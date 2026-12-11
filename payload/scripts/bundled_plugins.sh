@@ -77,12 +77,28 @@ retire_webos() {
   echo "retired=codex_webos"
 }
 
+retire_androidtv() {
+  pidfile=${CODEX_ANDROIDTV_PIDFILE:-/var/run/codex-androidtv-service.pid}
+  if [ -f "$pidfile" ]; then
+    _p=$(cat "$pidfile" 2>/dev/null)
+    case "$_p" in *[!0-9]*|"") ;; *) kill "$_p" 2>/dev/null ;; esac
+  fi
+  killall codex_androidtv 2>/dev/null
+  rm -f "$CODEX_DIR/bin/codex_androidtv" "$CODEX_DIR/androidtv_service.sh"
+  echo "retired=codex_androidtv"
+}
+
 retire() {
   [ -x "$PS" ] || { echo "error=plugin-service is not installed"; return 1; }
   if installed com.melodious.webos; then
     retire_webos
   else
     echo "kept=codex_webos (the webOS plugin is not installed)"
+  fi
+  if installed com.melodious.androidtv; then
+    retire_androidtv
+  else
+    echo "kept=codex_androidtv (the Android TV plugin is not installed)"
   fi
   # Bind the compatibility ports now that nothing else holds them.
   "$PS" --reload >/dev/null 2>&1

@@ -18,7 +18,7 @@ codex_webui
   ├─ codex_hbus ─────────► the hub's activity engine (activities, IR, learning)
   ├─ codexactivity.lua ──► the hub's resource manager (every activity, device,
   │                         Home Assistant and screen save; publishes revisions)
-  ├─ codex_androidtv ────► network Android/Google TVs (127.0.0.1:8095, BearSSL TLS)
+  ├─ plugin-service ─────► network Android/Google TVs (com.melodious.androidtv, compat :8095, BearSSL TLS)
   ├─ codex_hal_ltcp, codex_bthid_keyboard, codex_bt_pair_agent ──► Bluetooth
   └─ JSON files on the hub's flash (/data)
 
@@ -39,7 +39,7 @@ code, a Bluetooth key and a Home Assistant action are all ordinary device comman
 - **Server:** one static Zig-built MIPS binary (:8080, fork per request) with the framework-free web
   app compiled in (`harmony_shell_assets.h`) — one page, one script, one stylesheet.
 - **Plugins:** `codexactivity.lua` (single writer: activities/devices/HA/screens), `codexmqtt.lua`
-  (MQTT), `codex_androidtv` (network TVs, BearSSL :8095), `netservicestarter.lua` (cloud block,
+  (MQTT), `plugin-service` (the network TV plugins, compat :8095/:8096), `netservicestarter.lua` (cloud block,
   sync, clock).
 - **Transactional saves:** validate → back up → write → read back → reload → publish revision;
   failure restores prior files. Backups kept: 5 resource / 3 handoff
