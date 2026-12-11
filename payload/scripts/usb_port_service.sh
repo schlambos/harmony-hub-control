@@ -37,6 +37,18 @@ ROLE_FILE=${USBPORT_ROLE_FILE:-/sys/bus/platform/devices/1b000000.usb/ci_hdrc.0/
 STORE=${USBPORT_STORE:-/mnt/k6-dongle}
 INSMOD=${USBPORT_INSMOD:-/data/codex/bin/k6-insmod}
 STATE=${USBPORT_STATE:-/var/run/codex-usb-port.state}
+# Optional dongle set locations, in priority order. Each is searched for the ONE set ID
+# this image was built with (USBPORT_DONGLE_ID_FILE, written by /init from the value
+# compiled into the image, the same way MODULE_SET_ID is pinned): a set that only agrees
+# with itself, or one from another build, is refused.
+DONGLE_ID_FILE=${USBPORT_DONGLE_ID_FILE:-/ram/codex-dongle-id}
+DONGLE_DATA_ROOT=${USBPORT_DATA_ROOT:-/data/kernel6/dongle}
+DONGLE_USB_ROOT=${USBPORT_USB_ROOT:-/mnt/usb-storage/kernel6/dongle}
+DONGLE_CACHE_ROOT=${USBPORT_CACHE_ROOT:-$STORE/kernel6/dongle}
+# Removable media can change under us between verifying and loading, so a set found on USB
+# is copied here and loaded from RAM: the bytes insmod gets are the bytes that verified.
+DONGLE_RAM_ROOT=${USBPORT_RAM_ROOT:-/var/volatile/k6-dongle}
+SHA256=${USBPORT_SHA256:-sha256sum}
 # the hub's stock BusyBox has no ip applet in PATH; busybox-extra carries it
 if [ -n "${USBPORT_IP:-}" ]; then IP="$USBPORT_IP"
 elif [ -x /data/codex/bin/busybox-extra ]; then IP="/data/codex/bin/busybox-extra ip"; else IP="ip"; fi
@@ -85,25 +97,119 @@ ensure_host() {
   [ -e /sys/bus/usb/devices/usb1 ] && log "host root hub usb1 present" || log "host root hub usb1 not seen"
 }
 
-dongle_dir() {
-  for _d in "$STORE"/kernel6/dongle/*/; do
-    [ -f "${_d}load.list" ] && { echo "${_d%/}"; return 0; }
-  done
-  return 1
+sha_of() { $SHA256 "$1" 2>/dev/null | sed 's/ .*//'; }
+
+# The one dongle set ID this image was built with. Never taken from the set being loaded.
+dongle_id() {
+  _id=$(cat "$DONGLE_ID_FILE" 2>/dev/null) || return 1
+  case "$_id" in
+    *[!0-9a-f]*|"") return 1 ;;
+  esac
+  [ "${#_id}" -eq 64 ] || return 1
+  echo "$_id"
+}
+
+# A manifest path must be relative, must not climb out of the set, and must name a regular
+# file that is not a symlink. Rejects "..", absolute paths, directories and links.
+safe_member() {
+  case "$1" in
+    /*|*..*|"") return 1 ;;
+  esac
+  [ -f "$2/$1" ] && [ ! -L "$2/$1" ]
+}
+
+# verify_member DIR NAME HASH: one consumed file, exactly as the manifest names it.
+verify_member() {
+  safe_member "$2" "$1" || return 1
+  [ "$(sha_of "$1/$2")" = "$3" ]
+}
+
+# verify_set DIR ID: the directory is this build's set and its manifest hashes to ID.
+verify_set() {
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  [ -f "$1/SHA256SUMS" ] && [ ! -L "$1/SHA256SUMS" ] || return 1
+  [ "$(sha_of "$1/SHA256SUMS")" = "$2" ] || return 1
+  _n=0
+  while read -r _h _name _extra; do
+    [ -z "$_extra" ] || return 1
+    safe_member "$_name" "$1" || return 1
+    [ "$(sha_of "$1/$_name")" = "$_h" ] || return 1
+    _n=$((_n + 1))
+  done < "$1/SHA256SUMS"
+  [ "$_n" -gt 0 ]
+}
+
+# manifest_hash DIR NAME: the hash the manifest lists for NAME, or empty.
+manifest_hash() {
+  awk -v n="$2" '$2 == n { print $1; exit }' "$1/SHA256SUMS" 2>/dev/null
 }
 
 mount_store() {
-  dongle_dir >/dev/null 2>&1 && return 0
-  mkdir -p "$STORE" 2>/dev/null
-  mount -t jffs2 -o ro,nodev,nosuid,noexec /dev/mtdblock5 "$STORE" 2>>"$LOG" || { log "dongle store mount failed"; return 1; }
-  dongle_dir >/dev/null 2>&1 || { log "no dongle set on mtd5"; umount "$STORE" 2>/dev/null; return 1; }
+  [ -d "$STORE" ] || mkdir -p "$STORE" 2>/dev/null
+  mount -t jffs2 -o ro,nodev,nosuid,noexec /dev/mtdblock5 "$STORE" 2>>"$LOG" ||
+    { log "dongle store mount failed"; return 1; }
+  return 0
 }
 
-install_firmware() { # $1 = dongle dir: approved blobs (flat fw/), one-time copy-up
+# find_set: echo "<kind> <dir>" for the first location that holds this build's set and
+# verifies. Never echoes an unverified path.
+find_set() {
+  _id=$(dongle_id) || { log "no trusted dongle set ID at $DONGLE_ID_FILE; refusing to load any set"; return 1; }
+  for _kind in data usb cache; do
+    case "$_kind" in
+      data) _root=$DONGLE_DATA_ROOT ;;
+      usb)  _root=$DONGLE_USB_ROOT ;;
+      cache)
+        [ -d "$DONGLE_CACHE_ROOT" ] || mount_store || continue
+        _root=$DONGLE_CACHE_ROOT ;;
+    esac
+    _dir="$_root/$_id"
+    [ -d "$_dir" ] || continue
+    if verify_set "$_dir" "$_id"; then
+      log "dongle set $_id verified on $_kind"
+      echo "$_kind $_dir"
+      return 0
+    fi
+    log "dongle set at $_kind does not verify; trying the next location"
+  done
+  log "no verified dongle set for this build in any location"
+  return 1
+}
+
+# dongle_dir: the verified directory to load from, RAM-backed when it came off USB.
+dongle_dir() {
+  _found=$(find_set) || return 1
+  _kind=${_found%% *}; _src=${_found#* }
+  case "$_kind" in
+    data|cache) echo "$_src"; return 0 ;;
+  esac
+  # USB: copy the verified set to RAM, then verify the copy, and load from the copy.
+  _id=$(dongle_id) || return 1
+  _ram="$DONGLE_RAM_ROOT/$_id"
+  if ! verify_set "$_ram" "$_id" 2>/dev/null; then
+    rm -rf "$_ram" 2>/dev/null
+    mkdir -p "$_ram" 2>/dev/null || { log "cannot create $_ram"; return 1; }
+    while read -r _h _name _extra; do
+      case "$_name" in */*) mkdir -p "$_ram/${_name%/*}" 2>/dev/null ;; esac
+      cp "$_src/$_name" "$_ram/$_name" 2>>"$LOG" || { log "cannot copy $_name to RAM"; return 1; }
+    done < "$_src/SHA256SUMS"
+    cp "$_src/SHA256SUMS" "$_ram/SHA256SUMS" 2>>"$LOG" || return 1
+    verify_set "$_ram" "$_id" || { log "the RAM copy of the dongle set does not verify"; rm -rf "$_ram" 2>/dev/null; return 1; }
+    log "dongle set copied from USB to RAM and re-verified"
+  fi
+  echo "$_ram"
+}
+
+install_firmware() { # $1 = verified dongle dir: approved blobs (flat fw/), one-time copy-up
   for _pair in "fw/mt7610u.bin mediatek/mt7610u.bin" "fw/rtl8761bu_fw.bin rtl_bt/rtl8761bu_fw.bin" \
                "fw/rtl8761bu_config.bin rtl_bt/rtl8761bu_config.bin" "fw/regulatory.db regulatory.db" "fw/rtw8822b_fw.bin rtw88/rtw8822b_fw.bin" "fw/rtl8822b_fw.bin rtl_bt/rtl8822b_fw.bin" "fw/rtl8822b_config.bin rtl_bt/rtl8822b_config.bin"; do
     _src=${_pair%% *}; _dst=${_pair##* }
-    if [ -f "$1/$_src" ] && [ ! -f "/lib/firmware/$_dst" ]; then
+    [ -f "$1/$_src" ] || continue
+    # Only install a blob the verified manifest lists, with the hash it lists.
+    _want=$(manifest_hash "$1" "$_src")
+    [ -n "$_want" ] || { log "firmware $_src is not in the verified manifest; not installing"; continue; }
+    verify_member "$1" "$_src" "$_want" || { log "firmware $_src does not match the manifest; not installing"; continue; }
+    if [ ! -f "/lib/firmware/$_dst" ]; then
       mkdir -p "/lib/firmware/${_dst%/*}" 2>/dev/null
       cp "$1/$_src" "/lib/firmware/$_dst" 2>>"$LOG" && log "firmware installed: $_dst"
     fi
@@ -114,11 +220,13 @@ loaded() { grep -q "^$1 " /proc/modules 2>/dev/null; }
 
 # load_group eth|storage|wifi|ble: load.list is dependency-ordered; group members and
 # their dongle-set dependencies are exactly the modules listed for the group below.
+# Nothing is loaded that the verified manifest does not name with the hash it names.
 load_group() {
   _group=$1
   is_k6 || return 0
-  mount_store || return 1
   _dir=$(dongle_dir) || return 1
+  _mounted=0
+  case "$_dir" in "$STORE"/*) _mounted=1 ;; esac
   install_firmware "$_dir"
   case "$_group" in
     eth)     _want="usbnet mii libphy phylink r8152 asix ax88179_178a cdc_ether cdc_ncm" ;;
@@ -133,7 +241,8 @@ load_group() {
     return 1
   fi
   # expand the group to its dependency closure (dongle.dep: "mod.ko: dep.ko ...")
-  if [ -f "$_dir/dongle.dep" ]; then
+  _dephash=$(manifest_hash "$_dir" dongle.dep)
+  if [ -n "$_dephash" ] && verify_member "$_dir" dongle.dep "$_dephash"; then
     _again=1
     while [ "$_again" = 1 ]; do
       _again=0
@@ -146,15 +255,28 @@ load_group() {
         done
       done < "$_dir/dongle.dep"
     done
+  else
+    log "dongle.dep missing or not in the verified manifest; loading the group as listed"
+  fi
+  _listhash=$(manifest_hash "$_dir" load.list)
+  if [ -z "$_listhash" ] || ! verify_member "$_dir" load.list "$_listhash"; then
+    log "load.list missing or not in the verified manifest; refusing to load anything"
+    return 1
   fi
   while read -r _m; do
     _name=${_m%.ko}
     _mod=$(echo "$_name" | tr '-' '_')
     case " $_want " in *" $_mod "*) ;; *) continue ;; esac
     loaded "$_mod" && continue
+    # The exact bytes that verified are the bytes that load.
+    _mh=$(manifest_hash "$_dir" "$_m")
+    if [ -z "$_mh" ] || ! verify_member "$_dir" "$_m" "$_mh"; then
+      log "load skipped: $_m is not in the verified manifest or does not match it"
+      continue
+    fi
     "$INSMOD" "$_dir/$_m" >> "$LOG" 2>&1 && log "loaded $_m" || log "load failed: $_m"
   done < "$_dir/load.list"
-  umount "$STORE" 2>/dev/null || true
+  [ "$_mounted" = 1 ] && umount "$STORE" 2>/dev/null || true
 }
 
 storage_mount() { # strictly optional sink: logs/backups/crash records; never executed from
@@ -405,14 +527,20 @@ ble_dongle_start() { # kernel side only: hci1 up, hci0 (hal's CSR8811) untouched
   load_group ble || return 1
   _t=0
   while [ "$_t" -lt 15 ] && [ ! -e /sys/class/bluetooth/hci1 ]; do sleep 1; _t=$((_t + 1)); done
-  if [ -e /sys/class/bluetooth/hci1 ]; then
-    hciconfig hci1 down 2>/dev/null || true   # keep bluetoothd 4.101 off it; the NimBLE daemon (later sprint) owns hci1
-    log "ble: dongle present as hci1 (kept down for the future codex_ble); hci0 unaffected"
+  [ -e /sys/class/bluetooth/hci1 ] || { log "ble: no hci1 appeared (dongle absent or firmware refused)"; return 1; }
+  # Keep bluetoothd off hci1: codex_ble binds it with HCI_CHANNEL_USER, and bind() refuses a
+  # device that is up. With -P mgmtops (the 6.18 Write Class fix) bluetoothd uses hciops,
+  # which takes an exclusive HCI_CHANNEL_RAW open of any adapter it enables, so a failed
+  # "down" here means bluetoothd already holds hci1 and codex_ble cannot bind it. That used
+  # to be swallowed; report it instead of leaving a half-claimed dongle.
+  if hciconfig hci1 down 2>>"$LOG"; then
+    log "ble: dongle present as hci1 (kept down for codex_ble); hci0 unaffected"
     echo "hci1 present" > "$STATE.ble" 2>/dev/null || true
-  else
-    log "ble: no hci1 appeared (dongle absent or firmware refused)"
-    return 1
+    return 0
   fi
+  log "ble: could not bring hci1 down (bluetoothd holds it?); codex_ble will not be able to bind it"
+  echo "hci1 busy" > "$STATE.ble" 2>/dev/null || true
+  return 1
 }
 
 case "${1:-status}" in
@@ -427,6 +555,8 @@ case "${1:-status}" in
   wifi-status) wifi_status_lines ;;
   ble) ble_dongle_start ;;
   role) role ;;
-  status) echo "role=$(role)"; wifi_status_lines; dongle_dir 2>/dev/null || echo "dongle set: none mounted/found" ;;
+  status) echo "role=$(role)"; wifi_status_lines
+          echo "dongle_id=$(dongle_id 2>/dev/null || echo none)"
+          dongle_dir 2>/dev/null || echo "dongle set: none verified" ;;
   *) echo "usage: $0 ensure-host|load eth|storage|wifi|wifi-promote|wifi-fallback|wifi-watchdog|wifi-status|ble|role|status" >&2; exit 2 ;;
 esac

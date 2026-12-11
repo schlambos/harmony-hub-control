@@ -275,7 +275,7 @@ init_flags=(-Os -ffreestanding -fno-pic -fno-stack-protector -fno-ident
             -march=mips32r2 -mabi=32 -G0 -mno-abicalls)
 
 build_initramfs() {
-    local b="$1" set_dir="${2:-}" variant="${3:-}" id="" wpa_src="$WORK/wpa_supplicant-$WPAVER/src"
+    local b="$1" set_dir="${2:-}" variant="${3:-}" dongle_id="${4:-}" id="" wpa_src="$WORK/wpa_supplicant-$WPAVER/src"
     local list="$b/sprint1c-initramfs.list" module
     local init_extra=()
     if [ "$variant" = cut ]; then init_extra=(-DK6_MIGRATION_CUT_TEST); fi
@@ -301,7 +301,8 @@ build_initramfs() {
         -c "$wpa_src/crypto/sha256-internal.c" -o "$b/init-sha256.o"
     "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
         -Wl,--build-id=none,--gc-sections -I "$SRC/tools/include/nolibc" -I "$wpa_src/crypto" \
-        "${init_extra[@]}" -DMODULE_SET_ID="\"$id\"" "$HERE/initramfs/init.c" "$b/init-sha256.o" -o "$b/sprint1c-init"
+        "${init_extra[@]}" -DMODULE_SET_ID="\"$id\"" -DDONGLE_SET_ID="\"$dongle_id\"" \
+        "$HERE/initramfs/init.c" "$b/init-sha256.o" -o "$b/sprint1c-init"
 }
 
 package_modules() {
@@ -464,8 +465,18 @@ build_hub() {
         > "$b/build.log" 2>&1 || { grep -n -m 30 -iE "error|warning: .*lzma" "$b/build.log" >&2; exit 1; }
     build_data "$b"
     grep -n "lzma_wrapper" "$b/build.log" | grep -i warn && { echo "Error: warnings in lzma_wrapper.c" >&2; exit 1; }
+    # Package the optional dongle set first: its ID is compiled into /init exactly like
+    # MODULE_SET_ID, so usb_port_service.sh only ever loads the set this image was built
+    # with. A build without a dongle set leaves the ID empty and the dongle stays off.
+    local dongle_dir="$b/data-stage/kernel6-dongle/$KVER-harmony-$TAG"
+    local dongle_id=""
+    if [ -d "$dongle_dir" ]; then
+        fetch_firmware "$dongle_dir"
+        package_dongle "$dongle_dir"
+        dongle_id="$(cat "$OUT_DIR/$TAG-dongle-id")"
+    fi
     package_modules "$set_dir" "$TAG"
-    build_initramfs "$b" "$set_dir"
+    build_initramfs "$b" "$set_dir" "" "$dongle_id"
     "${mk[@]}" vmlinux.bin dtbs modules > "$b/final-link.log" 2>&1 ||
         { tail -n 30 "$b/final-link.log" >&2; exit 1; }
     # Initramfs contents cannot change the module payload. Compare the final
@@ -473,11 +484,6 @@ build_hub() {
     cp "$set_dir/SHA256SUMS" "$b/expected-module-sha256"
     build_data "$b"
     (cd "$set_dir" && sha256sum --quiet -c "$b/expected-module-sha256")
-    local dongle_dir="$b/data-stage/kernel6-dongle/$KVER-harmony-$TAG"
-    if [ -d "$dongle_dir" ]; then
-        fetch_firmware "$dongle_dir"
-        package_dongle "$dongle_dir"
-    fi
     "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
         -Wl,--build-id=none -I "$SRC/tools/include/nolibc" "$HERE/tools/k6-stage.c" \
         -o "$OUT_DIR/k6-stage"

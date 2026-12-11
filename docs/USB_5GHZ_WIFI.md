@@ -37,8 +37,10 @@ own setting.
 
 The dongle drivers (`mt76x0u`, `mt76x2u`, `rtw88_8822bu`), their approved
 firmware (`mt7610u.bin`, `rtw8822b_fw.bin`) and `regulatory.db` ride the
-dongle module set on `mtd5` (kernel Sprint 2); the userspace below is
-chip-agnostic and keys only off the interface that appears.
+optional dongle module set (kernel Sprint 2); the userspace below is
+chip-agnostic and keys only off the interface that appears. Where that set
+lives is described in
+[Where the dongle set lives](#where-the-dongle-set-lives) below.
 
 | Chip | Driver | Validation |
 | --- | --- | --- |
@@ -48,6 +50,66 @@ chip-agnostic and keys only off the interface that appears.
 
 Beware multi-state Realtek dongles (a Windows-driver CD partition that must
 be ejected before the Wi-Fi chip appears): use a single-state unit.
+
+## Where the dongle set lives
+
+The dongle set is optional: the hub boots, associates and reaches recovery
+with it missing, late, removed or corrupt, and core networking never depends
+on it. `usb_port_service.sh` looks for **one** set — the one this image was
+built with, named by the SHA-256 of its `SHA256SUMS` and written by `/init`
+to `/ram/codex-dongle-id` — in three places, in this order:
+
+| # | Location | Partition / medium | Notes |
+| --- | --- | --- | --- |
+| 1 | `/data/kernel6/dongle/<id>` | `mtd4` (`data`) | The one-slot location. `stage-dongle-set.sh --target data` refuses to breach the 1,536 KiB `mtd4` floor. |
+| 2 | `/mnt/usb-storage/kernel6/dongle/<id>` | USB stick on the powered OTG hub | Needs the storage drivers to be loadable *first* — see the chicken-and-egg note below. Copied to RAM and re-verified before it is loaded. |
+| 3 | `/mnt/k6-dongle/kernel6/dongle/<id>` | `mtd5` (`cache`) | Two-slot hubs, and one-slot hubs whose `mtd5` still has room beside stage-2 and the core set. |
+
+Staging, with `k6-stage`:
+
+```sh
+BUSYBOX=/data/codex/bin/busybox-extra ./k6-stage ./stage-dongle-set.sh \
+    --target data --expect "$(cat out/k6s2-dongle-id)" ./<id>
+```
+
+`--expect` defaults to `/ram/codex-dongle-id`. The tool verifies the whole
+set — the directory name, the manifest hash, and the hash of every file the
+manifest names, including `load.list`, `dongle.dep` and the firmware — and
+rejects absolute paths, `..` and symlinks, before it writes anything and
+again after. A set from another build, or one that only agrees with itself,
+is refused: the expected ID never comes from the set being staged and never
+from removable media.
+
+`usb_port_service.sh` then verifies the same way and only ever loads bytes it
+has just verified: every module is checked against the manifest immediately
+before `insmod`, and a set found on USB is copied to
+`/var/volatile/k6-dongle/<id>` and re-verified there, so a stick that changes
+under the hub cannot swap a module between the check and the load.
+
+### The USB chicken-and-egg
+
+A set staged on a USB stick needs `usb-storage`, `sd_mod` and `vfat` already
+loaded to mount `/mnt/usb-storage` — and those drivers are themselves part of
+the dongle set. Measured on the `k6s2` build:
+
+| | raw | JFFS2/zlib estimate |
+| --- | ---: | ---: |
+| `scsi_common` + `scsi_mod` + `usb-storage` + `sd_mod` + `fat` + `vfat` | 478,832 B | 189 KiB |
+| the whole dongle set (41 modules, 3 metadata files, 7 firmware blobs) | 3,117,760 B | 1,251 KiB |
+
+`nls_base`, `nls_cp437`, `nls_iso8859-1` and `crc16` are already in the core
+set. Moving the 189 KiB closure into the core set would take `mtd5` from
+388 KiB free to about 199 KiB on a full hub — less than a replacement core
+set needs beside the running one — and would make core boot depend on modules
+that only matter for an optional dongle. **They stay in the dongle set**, so
+`--target usb` is a second location for a hub that can already load the
+storage drivers (from `data` or `cache`), not a cold-boot location. On a
+one-slot hub the supported place is `--target data`.
+
+`--target data` on Hub 2 is expected to be **refused**: `mtd4` there has about
+2,460 KiB free, the set needs about 1,251 KiB, and the floor is 1,536 KiB.
+That refusal is the gate working, not a bug; use a hub with more `mtd4` free,
+or a two-slot hub with `mtd5`.
 
 ## How to enable or disable
 

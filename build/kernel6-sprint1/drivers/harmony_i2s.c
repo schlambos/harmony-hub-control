@@ -216,32 +216,39 @@ static int hi2s_open(struct inode *inode, struct file *f)
 	bool first;
 	int ret = 0;
 
-	/* one direction per open: the write path uses the TX ring, which O_RDWR would not set up */
-	if ((f->f_mode & FMODE_READ) && (f->f_mode & FMODE_WRITE))
-		return -EINVAL;
-	mutex_lock(&s->lock);
-	if (((f->f_mode & FMODE_READ) && s->rx.open) || ((f->f_mode & FMODE_WRITE) && s->tx.open)) {
+	/* ath_i2s_open (0x100f0) lets the read bit win: an O_RDWR open with the receive side
+	 * free takes the mic ring, an O_WRONLY open takes the speaker ring, and only an
+	 * already-open side is -EBUSY ("I2S mic busy" / "I2S speaker busy"). Rejecting O_RDWR
+	 * outright was a divergence from the stock interface: anything that opens /dev/i2s
+	 * once for both directions failed here and worked on 2.6.31. */
+	if ((f->f_mode & FMODE_READ) && s->rx.open) {
 		ret = -EBUSY;
 		goto out;
 	}
+	if ((f->f_mode & FMODE_WRITE) && !(f->f_mode & FMODE_READ) && s->tx.open) {
+		ret = -EBUSY;
+		goto out;
+	}
+	mutex_lock(&s->lock);
 	first = !s->rx.open && !s->tx.open;
 	if (first)
 		stereo_reset(s);
 	if (f->f_mode & FMODE_READ) {
 		ret = ring_alloc(s, &s->rx, RX_DESCS, true);
 		if (ret)
-			goto out;
+			goto out_unlock;
 		s->rx.open = true;
 	} else {
 		ret = ring_alloc(s, &s->tx, TX_DESCS, false);
 		if (ret)
-			goto out;
+			goto out_unlock;
 		s->tx.open = true;
 	}
 	if (first)
 		writel(98, s->mbox + MBOX_DMA_POLICY);
-out:
+out_unlock:
 	mutex_unlock(&s->lock);
+out:
 	return ret;
 }
 
@@ -250,6 +257,7 @@ static int hi2s_release(struct inode *inode, struct file *f)
 	struct hi2s *s = to_hi2s(f);
 	struct ring *r = (f->f_mode & FMODE_READ) ? &s->rx : &s->tx;
 	unsigned long flags;
+	int i;
 
 	mutex_lock(&s->lock);
 	spin_lock_irqsave(&s->irq_lock, flags);
@@ -261,6 +269,17 @@ static int hi2s_release(struct inode *inode, struct file *f)
 	if (!(f->f_mode & FMODE_READ))
 		gpiod_set_array_value(s->ports->ndescs, s->ports->desc, s->ports->info,
 				      (unsigned long[]){ 0 });
+	/* ath_i2s_close (0x107b8) never frees a ring the engine may still be walking: with the
+	 * DMA running it takes every descriptor back (clears the owner bit) and resumes it, so
+	 * the engine finds nothing to do and stops on its own; with the DMA stopped it waits
+	 * for the last descriptor to come back. This driver went straight from DMA_PAUSE to
+	 * dma_free_coherent(), so a close during an active transmit or capture let the MBOX
+	 * engine keep writing into memory that had already been freed. hal closes /dev/i2s at
+	 * the end of every ir.cap and every ir.loopback, so that is the learn path. */
+	for (i = 0; i < r->n; i++)
+		WRITE_ONCE(r->desc[i].ctrl, READ_ONCE(r->desc[i].ctrl) & ~DESC_OWN);
+	wmb();
+	writel(DMA_RESUME, s->mbox + ((f->f_mode & FMODE_READ) ? MBOX_RX_CTRL : MBOX_TX_CTRL));
 	ring_free(s, r);
 	mutex_unlock(&s->lock);
 	return 0;

@@ -78,6 +78,9 @@ pairing-status|sh tools/pairing-status-test/run.sh
 pimento-policy|cc -Wall -Wextra -Werror -I build/kernel6-sprint1/drivers -o $LOGS/pimento_policy_test build/kernel6-sprint1/tests/pimento_policy_test.c && $LOGS/pimento_policy_test
 mtdflash|cc -Wall -Wextra -Werror -o $LOGS/mtdflash_test build/kernel6-sprint1/tests/mtdflash_test.c && $LOGS/mtdflash_test
 k6-unlzma|cc -Wall -Wextra -Werror -I build/kernel6-sprint1/initramfs -o $LOGS/unlzma_test build/kernel6-sprint1/tests/unlzma_test.c && $LOGS/unlzma_test
+k6-bluetoothd|sh build/kernel6-sprint1/tests/bluetoothd_wrapper_test.sh
+k6-i2s|cc -Wall -Wextra -Werror -Wno-unused-parameter -I build/kernel6-sprint1/tests/host-shim -I build/kernel6-sprint1/drivers -o $LOGS/harmony_i2s_state_test build/kernel6-sprint1/tests/harmony_i2s_state_test.c && $LOGS/harmony_i2s_state_test
+k6-dongle|sh build/kernel6-sprint1/tests/dongle_storage_test.sh
 night-mode|sh tools/night-mode-test/run.sh
 pairing-engine|sh tools/pairing-engine-test/run.sh
 bt-pairing-record|sh tools/bt-pairing-record-test/run.sh
