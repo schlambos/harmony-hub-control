@@ -134,6 +134,7 @@ lua-broadcast-wrap|luajit $LUA/netservicestarter-broadcast-wrap-test.lua
 lua-sandbox-globals|luajit $LUA/netservicestarter-sandbox-globals-test.lua
 lua-repeating-log-guard|luajit $LUA/lua-repeating-log-guard-test.lua
 lua-worker-loop|luajit $LUA/codexactivity-worker-loop-test.lua
+plugin-vault|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/plugin_vault_test tools/plugins/vault_test.c payload/source/plugins/vault.c payload/source/plugins/proto.c payload/source/plugins/wire.c payload/source/webui/semjson.c payload/source/webui/io.c && $LOGS/plugin_vault_test
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua
 engine-boot|sh tools/engine-boot-test/run.sh

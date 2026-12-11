@@ -59,6 +59,11 @@ jobs:
           cc -static -Os -o /tmp/plugin-fixture tools/plugins/fixture_worker.c
           python3 tools/plugins/test_ingress.py --worker /tmp/plugin-fixture --production-layout \
             qemu-mips payload/bin/plugin-service
+      - name: Plugin v1.1 surfaces: compatibility ingress, control socket, vault and leases
+        run: |
+          cc -static -Os -o /tmp/plugin-compat-worker tools/plugins/compat_worker.c
+          python3 tools/plugins/test_compat.py --worker /tmp/plugin-compat-worker \
+            qemu-mips payload/bin/plugin-service
       - name: Cache the toolchain and source tarballs
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

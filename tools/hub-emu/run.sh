@@ -35,7 +35,8 @@ if [ "$REBUILD" = "--rebuild" ] || [ ! -f "$HERE/build/plugin-service.mips" ]; t
         -ffunction-sections -fdata-sections -Wl,--gc-sections \
         -DSEMANTIC_JSON_MAX_NODES=2048 -DSEMANTIC_JSON_MAX_DEPTH=16 -o "$HERE/build/plugin-service.mips" \
         payload/source/plugins/ingress.c payload/source/plugins/supervisor.c payload/source/plugins/package.c \
-        payload/source/plugins/wire.c payload/source/plugins/store.c payload/source/webui/semjson.c)
+        payload/source/plugins/wire.c payload/source/plugins/store.c payload/source/plugins/proto.c \
+        payload/source/plugins/vault.c payload/source/plugins/broker.c payload/source/webui/semjson.c)
 fi
 file "$HERE/build/codex_webui.mips" | grep -q "ELF 32-bit MSB.*MIPS" || {
     echo "codex_webui.mips is not a MIPS32 BE binary" >&2
