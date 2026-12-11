@@ -138,6 +138,7 @@ local function newHarness()
     ["/data/resources/AutomationConfig.json"] = '{"maps":{}}',
   }
   local clockMs = 0
+  local readCounts = {}
   local sleepCalls = {}
   local readyWrites = {}
   local logEntries = {}
@@ -175,6 +176,7 @@ local function newHarness()
         end,
       }
     end
+    readCounts[path] = (readCounts[path] or 0) + 1
     local data = fs[path]
     if not data then return nil, "ENOENT" end
     return {
@@ -349,6 +351,10 @@ local function newHarness()
     readyWrites = readyWrites,
     logEntries = logEntries,
     step = step,
+    readCounts = readCounts,
+    resetReadCounts = function()
+      for path in pairs(readCounts) do readCounts[path] = nil end
+    end,
     nowMs = function() return clockMs end,
     setThrowInSyncCheck = function(msg) throwInSyncCheck = msg end,
     setConfigNewOk = function(v) configNewOk = v end,
@@ -451,6 +457,20 @@ check("A6 configReady mode change publishes within one pass (<= 500 ms << 30 s b
 -- Restore cloud blocker for A5 tests.
 h.fs["/data/codex/cloud_blocker.conf"] = "1\n"
 h.step(1)
+
+-- One read of each mode file per idle pass. A pass asks for the cloud
+-- blocker and the off flag several times (loop condition, readiness
+-- publish, checkAuto gates); reopening them on every ask cost 9 opens an
+-- idle pass on the engine task the hub's own requests share. The answers
+-- are read once per pass and reused (melodiousOff/blockerActive closure).
+h.resetReadCounts()
+h.step(3)
+check("A6 idle pass reads each mode file at most once per pass",
+  (h.readCounts["/data/codex/cloud_blocker.conf"] or 0) <= 3 and
+  (h.readCounts["/etc/melodious-off"] or 0) <= 3,
+  string.format("cloud_blocker=%s melodious-off=%s in 3 passes",
+    tostring(h.readCounts["/data/codex/cloud_blocker.conf"]),
+    tostring(h.readCounts["/etc/melodious-off"])))
 
 -- A5 tests on codexactivity workerLoop: repeating step errors emit notice once,
 -- suppress repeats with a counter, log recovery notice, and never emit crash logs.
