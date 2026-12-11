@@ -1422,6 +1422,78 @@ local function keepActivityConfirmations(params)
   return etag, hetag
 end
 
+-- The remote records its 12/24-hour choice by PUTting the whole Settings
+-- resource with TwelveHourClock (SettingId 3) changed. Keep just that one
+-- entry locally, or every wake-and-sync re-serves the hub's old value and
+-- the choice never sticks (#412); the rest of the put is still discarded,
+-- so a stale remote snapshot cannot clobber hub-side writers (the web
+-- background commit). Settings is the hub's one shared copy for every
+-- screen remote, so the last clock put wins for all of them. Like
+-- keepActivityConfirmations: no offline queue and no hub-sync-conflict
+-- broadcast (stock's mode-3 put queues a backend PUT whose drain would
+-- abort the next offline sync), and nothing is saved while a sync runs
+-- (saveResource would land in the sync's tmp folder). The reply carries
+-- the new etag and hetag, so the remote records the stored version and
+-- the next sync serves it back without another put. Returns the new etag
+-- and hetag when the stored choice changed.
+local function keepRemoteClockSetting(params)
+  local function clockEntry(settings)
+    if type(settings) ~= "table" or type(settings.Settings) ~= "table" then
+      return nil
+    end
+    for _, entry in ipairs(settings.Settings) do
+      if type(entry) == "table" and entry.Name == "TwelveHourClock" and
+          (entry.SettingId == nil or tonumber(entry.SettingId) == 3) then
+        return entry
+      end
+    end
+    return nil
+  end
+  if resMgr.isAnySyncInProgress() then
+    return nil
+  end
+  local body = params.resource
+  if type(body) == "string" then
+    local ok, decoded = pcall(json.decode, body)
+    body = ok and decoded or nil
+  end
+  local putEntry = clockEntry(body)
+  if not putEntry or type(putEntry.Values) ~= "table" or
+      #putEntry.Values ~= 1 or
+      (putEntry.Values[1] ~= "true" and putEntry.Values[1] ~= "false") then
+    return nil
+  end
+  local value = putEntry.Values[1]
+  local status, _, current = resMgr.getResource("Settings")
+  if tostring(status or "") ~= "200" then
+    return nil
+  end
+  local localEntry = clockEntry(current)
+  if localEntry then
+    if type(localEntry.Values) == "table" and #localEntry.Values == 1 and
+        localEntry.Values[1] == value then
+      return nil
+    end
+    localEntry.Values = { value }
+  else
+    localEntry = {}
+    for key, field in pairs(putEntry) do
+      localEntry[key] = field
+    end
+    localEntry.Values = { value }
+    current.Settings[#current.Settings + 1] = localEntry
+  end
+  local etag = newResourceEtag()
+  local hetag = tostring((tonumber(resMgr.getHubEtag("Settings")) or 0) + 1)
+  local ok, detail = resMgr.saveResource("application/json", etag, current, "Settings", nil, hetag)
+  if not ok then
+    log.notice("codex could not keep remote clock setting:", tostring(detail))
+    return nil
+  end
+  log.notice("codex kept remote clock setting", value)
+  return etag, hetag
+end
+
 -- A hub that never finished cloud provisioning can store remoteId as a JSON
 -- string ("remoteId":"20264150" in /data/luaworks/provision/preferences).
 -- Stock hbushttpserverconnector compares tonumber(hubId) ~= prefMgr.remoteId,
@@ -1869,6 +1941,12 @@ local function offlineResourcePut(cmd, verb, params)
   end
   if resourceName == "ActivityList" then
     local keptEtag, keptHetag = keepActivityConfirmations(params)
+    if keptEtag then
+      etag, hetag = keptEtag, keptHetag
+    end
+  end
+  if resourceName == "Settings" then
+    local keptEtag, keptHetag = keepRemoteClockSetting(params)
     if keptEtag then
       etag, hetag = keptEtag, keptHetag
     end
