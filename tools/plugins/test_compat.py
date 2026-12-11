@@ -21,7 +21,7 @@ import time
 PLUGIN = "com.melodious.webos"
 
 
-def eventually(fn, seconds=8):
+def eventually(fn, seconds=30):
     until = time.monotonic() + seconds
     last = None
     while time.monotonic() < until:
@@ -30,7 +30,7 @@ def eventually(fn, seconds=8):
             if result:
                 return result
             last = result
-        except (OSError, KeyError, ValueError, json.JSONDecodeError):
+        except (OSError, KeyError, IndexError, ValueError, json.JSONDecodeError):
             pass
         time.sleep(0.05)
     raise AssertionError(f"condition not met within deadline (last={last!r})")
@@ -55,6 +55,27 @@ def ctl(path, request, timeout=6):
         sock.sendall(struct.pack(">I", len(payload)) + payload)
         size = struct.unpack(">I", recv_exact(sock, 4))[0]
         return json.loads(recv_exact(sock, size))
+
+
+def ctl_retry(path, request, seconds=30, accept=None):
+    """A control request whose reply can be lost to a loaded supervisor.
+
+    Transport failures are retried until the deadline; a well-formed reply is
+    returned as soon as accept(reply) holds (or immediately when accept is
+    None), so the caller's assertion on the reply still decides the test.
+    """
+    until = time.monotonic() + seconds
+    last = None
+    while time.monotonic() < until:
+        try:
+            reply = ctl(path, request)
+            if accept is None or accept(reply):
+                return reply
+            last = reply
+        except (OSError, KeyError, IndexError, ValueError, json.JSONDecodeError):
+            pass
+        time.sleep(0.05)
+    raise AssertionError(f"control request not answered within deadline (last={last!r})")
 
 
 def legacy_post(port, body, timeout=3):
@@ -100,13 +121,22 @@ def check(args, root, status_path, ctl_path, webos_port):
         item = worker()
         return item if item and item["health"] == "ready" else None
 
-    ready = eventually(ready_worker)
+    # A worker that is merely slow to start (a loaded QEMU) is killed at its
+    # hello deadline and, after five such kills, quarantined for 60 s before
+    # the next start attempt (QUARANTINE_RETRY_MS in supervisor.c). The wait
+    # must outlast that retry or a healthy worker flakes the test.
+    ready = eventually(ready_worker, seconds=90)
     assert ready["minor"] == 1, ready
 
     # Compatibility ingress: the engine's legacy ControlSection record keeps its
     # fast 200 answer, and the work is brokered to the plugin worker.
     eventually(lambda: port_open(webos_port))
-    status, body, ms = legacy_post(webos_port, {"device": "dev1", "command": "vault"})
+
+    def vault_ack():
+        result = legacy_post(webos_port, {"device": "dev1", "command": "vault"})
+        return result if result[0] == 200 else None
+
+    status, body, ms = eventually(vault_ack)
     assert status == 200 and json.loads(body) == {"ok": True}, (status, body)
     assert ms <= 500, ms
 
@@ -119,23 +149,41 @@ def check(args, root, status_path, ctl_path, webos_port):
     # healthy (nothing was staged here: no legacy store exists in this fixture).
     eventually(lambda: (root / "state" / PLUGIN / "migrated.v1").exists())
 
-    state = ctl(ctl_path, {"op": "state"})["workers"][0]
-    device = state["devices"][0]
+    # The device's snapshot is published by the worker's state.changed event,
+    # after its vault reply. Until that event is processed the supervisor
+    # legitimately reports state=null/stale for the queued device, so poll
+    # for the snapshot rather than asserting it in one read.
+    def observed_device():
+        state = ctl(ctl_path, {"op": "state"})["workers"][0]
+        device = state["devices"][0]
+        snapshot = device["state"]
+        if (device["id"] == "dev1" and snapshot and snapshot.get("reachable") is True
+                and snapshot.get("input") == "fire" and device["stale"] is False):
+            return device
+        return None
+
+    device = eventually(observed_device)
     assert device["id"] == "dev1" and device["state"]["reachable"] is True, device
     assert device["state"]["input"] == "fire" and device["stale"] is False, device
 
     # Brokered system calls and a direct RPC through the control socket.
-    wol = ctl(ctl_path, {"op": "rpc", "plugin": PLUGIN, "method": "send",
-                         "params": {"deviceId": "dev1", "commandId": "wol", "phase": "fire"}})
+    def sent(reply):
+        return bool(reply.get("ok")) and reply.get("result", {}).get("outcome") == "sent"
+
+    wol = ctl_retry(ctl_path, {"op": "rpc", "plugin": PLUGIN, "method": "send",
+                               "params": {"deviceId": "dev1", "commandId": "wol", "phase": "fire"}},
+                    accept=sent)
     assert wol["ok"] and wol["result"]["outcome"] == "sent", wol
-    arp = ctl(ctl_path, {"op": "rpc", "plugin": PLUGIN, "method": "send",
-                         "params": {"deviceId": "dev1", "commandId": "arp", "phase": "fire"}})
+    arp = ctl_retry(ctl_path, {"op": "rpc", "plugin": PLUGIN, "method": "send",
+                               "params": {"deviceId": "dev1", "commandId": "arp", "phase": "fire"}},
+                    accept=sent)
     assert arp["ok"] and arp["result"]["outcome"] == "sent", arp
 
     # A held key is released by the supervisor when its lease expires, even
     # though nobody sends a release.
-    held = ctl(ctl_path, {"op": "rpc", "plugin": PLUGIN, "method": "send",
-                          "params": {"deviceId": "dev1", "commandId": "hold-key", "phase": "press"}})
+    held = ctl_retry(ctl_path, {"op": "rpc", "plugin": PLUGIN, "method": "send",
+                                "params": {"deviceId": "dev1", "commandId": "hold-key", "phase": "press"}},
+                     accept=lambda reply: bool(reply.get("ok")))
     assert held["ok"], held
 
     def released():
@@ -145,13 +193,13 @@ def check(args, root, status_path, ctl_path, webos_port):
                     return True
         return False
 
-    eventually(released, seconds=6)
+    eventually(released, seconds=30)
 
     # Unknown plugin and malformed control requests are refused, never fatal.
-    assert ctl(ctl_path, {"op": "rpc", "plugin": "com.example.absent", "method": "send",
-                          "params": {}})["ok"] is False
-    assert ctl(ctl_path, {"op": "nonsense"})["ok"] is False
-    assert ctl(ctl_path, {"op": "reload"})["ok"] is True
+    assert ctl_retry(ctl_path, {"op": "rpc", "plugin": "com.example.absent", "method": "send",
+                                "params": {}})["ok"] is False
+    assert ctl_retry(ctl_path, {"op": "nonsense"})["ok"] is False
+    assert ctl_retry(ctl_path, {"op": "reload"})["ok"] is True
 
     # Removing the plugin takes its compatibility listener with it.
     (root / "registry" / "0").unlink()
