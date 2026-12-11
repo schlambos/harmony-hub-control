@@ -2500,10 +2500,33 @@ local function settleSoftwareUpdateStatus()
   log.notice("codex software-update status settled for the offline boot")
 end
 
+-- The stock packagemgr ends its boot check by broadcasting init_ssdp, which
+-- makes connectserver run ssdp onBootup: it restores the saved SSDP/mDNS
+-- scan (or schedules a scan when there is no file). The harmony engine's
+-- ipmanager routes Roku, Sonos and HEOS commands only to devices in those
+-- scan results; with none, every such command fails with 592 "UID is
+-- missing plugin prefix". With the cloud blocker on packagemgr never runs,
+-- so send the message here, once. onBootup makes no cloud call.
+local ssdpBootSent = false
+
+local function sendSsdpBoot()
+  if ssdpBootSent then
+    return
+  end
+  ssdpBootSent = true
+  local ok, err = pcall(system.broadcastMessageExceptMeNoWarning, "init_ssdp", {})
+  if ok then
+    log.notice("codex offline boot: init_ssdp sent")
+  else
+    log.notice("codex offline boot: init_ssdp failed:", tostring(err))
+  end
+end
+
 local function maybeStartCloudTasks()
   if cloudBlockerEnabled() then
     log.notice("codex cloud blocker active: cloudapi, pubnub, and packagemgr background tasks not started")
     settleSoftwareUpdateStatus()
+    sendSsdpBoot()
     return
   end
   if not cloudapi then
