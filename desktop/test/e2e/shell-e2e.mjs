@@ -1013,8 +1013,13 @@ test(
         installs: globalThis.__wizardInstallCalls.splice(0),
         detectHosts: globalThis.__wizardDetectHosts.splice(0),
       }));
+      // The guided LAN install turns XMPP on (enable-xmpp) before each
+      // lan-root-xmpp attempt (#402); the first root attempt is the
+      // simulated transient failure, the second is the successful retry.
       assert.deepEqual(provRecorded.actions.map((a) => a.action), [
+        "enable-xmpp",
         "lan-root-xmpp",
+        "enable-xmpp",
         "lan-root-xmpp",
       ]);
       assert.deepEqual(provRecorded.installs, [
