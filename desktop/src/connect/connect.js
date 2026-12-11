@@ -759,6 +759,8 @@
     const customHubIdEl = document.getElementById("wizardCustomHubIdInput");
     const tsHostEl = document.getElementById("wizardTroubleshootHostInput");
     const tsHubIdEl = document.getElementById("wizardTroubleshootHubIdInput");
+    const tsSsidEl = document.getElementById("wizardTroubleshootSsidInput");
+    const tsPassEl = document.getElementById("wizardTroubleshootWifiPassInput");
     const allowPostEl = document.getElementById("wizardAllowUnprovenPost");
 
     if (wizFreshEl?.checked) wiz.intent = "fresh";
@@ -786,6 +788,8 @@
         wiz.remoteIdInput = customHubIdEl.value;
       }
     }
+    if (tsSsidEl) wiz.wifiSsid = tsSsidEl.value;
+    if (tsPassEl) wiz.wifiPassword = tsPassEl.value;
     if (tsHostEl) {
       wiz.confirmedHost = tsHostEl.value.trim();
     }
@@ -1275,6 +1279,27 @@
             ? "usb-root"
             : "lan-root-xmpp"
           : "usb-root";
+        if (rootAction === "lan-root-xmpp") {
+          // Most provisioned hubs have XMPP off, and the Harmony app that
+          // used to turn it on no longer works. Flip the same 8088 toggle
+          // here so the user never has to find the bundled CLI by hand
+          // (#402). A no-op when port 5222 is already open.
+          const xmppRes = await wizardBridge.runAction({
+            action: "enable-xmpp",
+            confirmAction: "enable-xmpp",
+            host,
+            remoteId: hubIdInt,
+            mask: wiz.maskIds,
+          });
+          applyWedgeFromOutcome(xmppRes);
+          if (!xmppRes?.ok) {
+            failAtStep(
+              2,
+              "Could not turn on the hub's XMPP service over the network. Connect the hub over USB instead and run setup again, or open Troubleshooting and try Enable XMPP there."
+            );
+            return;
+          }
+        }
         const rootRes = await wizardBridge.runAction({
           action: rootAction,
           confirmAction: rootAction,
@@ -1442,6 +1467,12 @@
       "usb-wifi-status",
     ]);
     const isReadonly = readonlyActions.has(action);
+    if (action === "usb-wifi-connect" && !wiz.wifiSsid.trim()) {
+      wiz.error =
+        "Enter the Wi-Fi network name (SSID) above first — Troubleshooting's USB Wi-Fi Connect uses the name and password typed here.";
+      render();
+      return;
+    }
     if (!isReadonly) {
       const extraWarn =
         action === "post-root"

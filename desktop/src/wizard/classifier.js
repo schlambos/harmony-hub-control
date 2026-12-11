@@ -302,10 +302,10 @@ function classifyHubSignals({
     } else if (usbConnected && usbPreflightOk) {
       recommendedNextStep = detectedOverUsbOnly
         ? "Hub is provisioned to an account over USB. Connect it to Wi-Fi (usb-wifi-connect) to root and preserve its setup, or run usb-factory-reset ('1' only) if starting fresh."
-        : "XMPP is closed on 5222, but USB HID is connected and responsive. Root over USB (--action usb-root) or enable XMPP on 8088 if cloud-provisioned.";
+        : "XMPP is closed on 5222, but USB HID is connected and responsive. Root over USB (--action usb-root), or turn XMPP on over 8088 with Enable XMPP (--action enable-xmpp) and root over LAN.";
     } else {
       recommendedNextStep =
-        "Connect the hub over USB to root via --action usb-root (locally provisioned hubs keep port 5222 closed), or if cloud-provisioned, enable XMPP in the Harmony app.";
+        "Turn XMPP on over 8088 with Enable XMPP (--action enable-xmpp) and root over LAN, or connect the hub over USB to root via --action usb-root. (The Harmony app can no longer do this; its servers are gone.)";
     }
   } else if (lanProvisioned === false || usbProvisioned === false) {
     verdict = VERDICTS.FRESH;

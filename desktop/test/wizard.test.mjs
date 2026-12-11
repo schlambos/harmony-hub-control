@@ -179,7 +179,6 @@ test("buildBridgeArgs enforces action allowlist, confirmAction guards, numeric r
     "flash-firmware",
     "lan-root",
     "provision-wifi",
-    "enable-xmpp",
     "rm-rf",
   ]) {
     assert.throws(
@@ -1609,6 +1608,9 @@ test("wizard/flow.js renders jargon-free 4-screen consumer flow, optional sub-sc
   st.troubleshootingOpen = true;
   const tsHtml = wizardFlow.renderWizardPage(st);
   assert.match(tsHtml, /data-wizard-manual-action="usb-tde-enable"/);
+  assert.match(tsHtml, /data-wizard-manual-action="enable-xmpp"/);
+  assert.match(tsHtml, /id="wizardTroubleshootSsidInput"/);
+  assert.match(tsHtml, /id="wizardTroubleshootWifiPassInput"/);
   assert.match(tsHtml, /data-wizard-manual-action="post-root"/);
   assert.match(tsHtml, /Preflight Check Only/);
   assert.match(tsHtml, /Redact IDs/);
@@ -2329,4 +2331,73 @@ test("#302: the erase screen says erasing unpairs the remote", () => {
   assert.match(html, /id="wizardFactoryResetScreen"/);
   assert.match(html, /Erasing also unpairs your Harmony remote\. You can pair it again after setup finishes\./);
   assert.doesNotMatch(html, /remote is safe/);
+});
+
+test("#402: Troubleshooting USB Wi-Fi Connect has its own SSID fields, and a blank SSID gets a plain-language error", () => {
+  // The rejected input from #402 was not an exotic SSID: the Troubleshooting
+  // screen offered "USB Wi-Fi Connect" with no SSID field at all, so the
+  // action always ran with the (empty) Screen-2 state and died in
+  // validateWifiSsid with "must be 1 to 32 UTF-8 bytes".
+  const st = wizardFlow.createInitialWizardState();
+  st.troubleshootingOpen = true;
+  st.wifiSsid = "HomeWiFi-2G";
+  const html = wizardFlow.renderWizardPage(st);
+  assert.match(html, /id="wizardTroubleshootSsidInput"[^>]*value="HomeWiFi-2G"/);
+
+  const connect = fs.readFileSync(new URL("../src/connect/connect.js", import.meta.url), "utf8");
+  assert.match(connect, /wizardTroubleshootSsidInput/);
+  assert.match(connect, /wiz\.wifiSsid = tsSsidEl\.value/);
+  assert.match(connect, /action === "usb-wifi-connect" && !wiz\.wifiSsid\.trim\(\)/);
+  assert.match(connect, /Enter the Wi-Fi network name \(SSID\) above first/);
+});
+
+test("#402: guided LAN install turns XMPP on itself before LAN root", async () => {
+  const connect = fs.readFileSync(new URL("../src/connect/connect.js", import.meta.url), "utf8");
+  assert.match(connect, /rootAction === "lan-root-xmpp"[\s\S]{0,900}action: "enable-xmpp"/);
+  assert.match(connect, /Could not turn on the hub's XMPP service/);
+
+  const captured = {};
+  const fakeBridge = async (opts) => {
+    captured[opts.action] = opts;
+    return { ok: true, exitCode: 0, pythonPath: "python3", events: [], result: { ok: true } };
+  };
+  await assert.rejects(
+    () => runWizardAction({ action: "enable-xmpp", confirmAction: "enable-xmpp", runBridgeImpl: fakeBridge }),
+    /host/i
+  );
+  await runWizardAction({
+    action: "enable-xmpp",
+    confirmAction: "enable-xmpp",
+    host: "192.168.0.235",
+    runBridgeImpl: fakeBridge,
+  });
+  assert.ok(captured["enable-xmpp"].processTimeoutMs >= 300000);
+});
+
+test("#402: a full 32-byte multibyte SSID is accepted, 33 bytes rejected", async () => {
+  const captured = {};
+  const fakeBridge = async (opts) => {
+    captured[opts.action] = opts;
+    return { ok: true, exitCode: 0, pythonPath: "python3", events: [], result: { ok: true } };
+  };
+  // 16 × "é" (2 UTF-8 bytes each) = exactly 32 bytes: the 802.11 maximum.
+  await runWizardAction({
+    action: "usb-wifi-connect",
+    confirmAction: "usb-wifi-connect",
+    ssid: "é".repeat(16),
+    password: "secret-pass",
+    runBridgeImpl: fakeBridge,
+  });
+  assert.equal(captured["usb-wifi-connect"].stdinJson.ssid, "é".repeat(16));
+  await assert.rejects(
+    () =>
+      runWizardAction({
+        action: "usb-wifi-connect",
+        confirmAction: "usb-wifi-connect",
+        ssid: "é".repeat(16) + "x",
+        password: "secret-pass",
+        runBridgeImpl: fakeBridge,
+      }),
+    /Invalid Wi-Fi SSID/
+  );
 });
