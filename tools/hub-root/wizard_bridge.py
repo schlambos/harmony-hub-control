@@ -16,6 +16,7 @@ Provides:
     `usb-tde-enable` (/tde/enable length-mode "1" + 598 fallback),
     `usb-provision-local` (mode 3, strictly positive integer remoteId),
     `usb-seed-automation` (AutomationConfig via proxy.resource?put),
+    `enable-xmpp` (8088 automation-config XMPP toggle),
     `lan-root-xmpp`, `usb-root`, and experimental `post-root`
     (gated behind `--allow-unproven-post`).
 
@@ -60,6 +61,7 @@ READONLY_ACTIONS = (
 )
 
 MUTATING_ACTIONS = (
+    "enable-xmpp",
     "usb-wifi-connect",
     "usb-factory-reset",
     "usb-flash-firmware",
@@ -1976,6 +1978,73 @@ def wait_for_usb_log_writer_ready(
     return False, {"ok": False, "error": msg, "usbWedge": False}
 
 
+def run_enable_xmpp_action(
+    *,
+    host: str,
+    hbus_port: int,
+    xmpp_port: int,
+    xmpp_enable_wait: int,
+    domain: str,
+    hub_id: str,
+    ignore_saved_hub_id: bool,
+    mask: bool,
+    emit: Callable[[dict[str, Any]], None],
+) -> tuple[bool, dict[str, Any]]:
+    """Turn on the hub's XMPP service (port 5222) through the 8088 toggle.
+
+    The LAN root tool already does this inside a root run, but the wizard's
+    detect step used to dead-end a provisioned hub with XMPP off at "enable
+    XMPP in the Harmony app" — an app that no longer works — so users had to
+    find the bundled CLI's `--action enable-xmpp` by hand (#402). This is the
+    same 8088 automation-config write the Harmony app performed, nothing more:
+    it flips enableXMPP and waits for the port. Safe to abandon partway: the
+    hub keeps a standard, user-visible setting either way.
+    """
+    clean_host = (host or "").strip()
+    if not clean_host:
+        emit({"type": "error", "step": "enable-xmpp", "code": "missing_host", "message": "--hub-host is required for --action enable-xmpp."})
+        return False, {"ok": False, "code": "missing_host", "error": "--hub-host is required for --action enable-xmpp."}
+    emit(
+        {
+            "type": "step",
+            "step": "enable-xmpp",
+            "message": f"Enabling the hub's XMPP service (port {xmpp_port}) through the 8088 automation-config toggle",
+        }
+    )
+    hub_ids = [hub_id.strip()] if hub_id.strip() else []
+    try:
+        with silence_library_stdout():
+            hub_ids = lan.collect_xmpp_enable_hub_ids(
+                clean_host,
+                hbus_port,
+                hub_ids,
+                ignore_saved=ignore_saved_hub_id,
+                use_global_saved=False,
+            )
+            ok = lan.enable_xmpp_with_websocket(
+                clean_host,
+                hbus_port,
+                domain,
+                hub_ids,
+                xmpp_port,
+                max(5, xmpp_enable_wait),
+            )
+    except Exception as exc:  # noqa: BLE001
+        msg = mask_free_text(str(exc), mask)
+        emit({"type": "progress", "step": "enable-xmpp", "status": "failed", "error": msg})
+        return False, {"ok": False, "error": msg, "xmppPortOpen": False}
+    port_open = lan.is_port_open(clean_host, xmpp_port, timeout=3.0)
+    summary = {
+        "ok": bool(ok and port_open),
+        "action": "enable-xmpp",
+        "host": mask_ip(clean_host) if mask else clean_host,
+        "xmppPort": xmpp_port,
+        "xmppPortOpen": bool(port_open),
+    }
+    emit({"type": "progress", "step": "enable-xmpp", "status": "ok" if summary["ok"] else "failed", "xmpp": summary})
+    return bool(summary["ok"]), summary
+
+
 def run_root_action(
     *,
     action: str,
@@ -2125,6 +2194,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout-ms", type=int, default=12000)
     parser.add_argument("--hbus-port", type=int, default=8088)
     parser.add_argument("--xmpp-port", type=int, default=5222)
+    parser.add_argument("--xmpp-enable-wait", type=int, default=90)
+    parser.add_argument("--domain", default="svcs.myharmony.com")
     parser.add_argument("--ssh-port", type=int, default=22)
     parser.add_argument("--webui-port", type=int, default=8080)
     parser.add_argument("--ssh-wait", type=int, default=120)
@@ -2433,6 +2504,30 @@ def run_wizard_bridge(
                     "masked": args.mask,
                     "elapsedMs": int((time.time() - started_at) * 1000),
                     "automationConfig": seed_res,
+                }
+            )
+            return 0 if ok else 1
+
+        if args.action == "enable-xmpp":
+            ok, xmpp_res = run_enable_xmpp_action(
+                host=args.hub_host,
+                hbus_port=args.hbus_port,
+                xmpp_port=args.xmpp_port,
+                xmpp_enable_wait=args.xmpp_enable_wait,
+                domain=args.domain,
+                hub_id=args.hub_id or args.remote_id,
+                ignore_saved_hub_id=args.ignore_saved_hub_id,
+                mask=args.mask,
+                emit=emit,
+            )
+            emit(
+                {
+                    "type": "result",
+                    "action": args.action,
+                    "ok": ok,
+                    "masked": args.mask,
+                    "elapsedMs": int((time.time() - started_at) * 1000),
+                    "xmpp": xmpp_res,
                 }
             )
             return 0 if ok else 1

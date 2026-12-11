@@ -42,7 +42,7 @@ class WizardBridgeTests(unittest.TestCase):
         self.addCleanup(self.prompt_guard.stop)
 
     def test_rejects_unknown_actions_and_unconfirmed_mutating_actions(self) -> None:
-        for bad_action in ("factory-reset", "flash-firmware", "lan-root", "provision-wifi", "enable-xmpp"):
+        for bad_action in ("factory-reset", "flash-firmware", "lan-root", "provision-wifi"):
             buf = io.StringIO()
             with self.subTest(action=bad_action), contextlib.redirect_stderr(io.StringIO()):
                 rc = wb.run_wizard_bridge(["--action", bad_action], stream=buf)
@@ -1469,6 +1469,37 @@ class WizardBridgeTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [2.0, 2.0])
         self.assertEqual(len(lan_called), 1)
 
+    def test_enable_xmpp_action_toggles_via_8088_collecting_ids(self) -> None:
+        # #402: users had to find the bundled CLI's `--action enable-xmpp` by
+        # hand. The bridge action runs the same 8088 automation-config
+        # toggle the LAN root tool uses, collecting hub-id candidates itself.
+        buf = io.StringIO()
+        with (
+            patch.object(lan, "collect_xmpp_enable_hub_ids", return_value=["12345678"]) as collect,
+            patch.object(lan, "enable_xmpp_with_websocket", return_value=True) as toggle,
+            patch.object(lan, "is_port_open", return_value=True),
+        ):
+            rc = wb.run_wizard_bridge(
+                ["--action", "enable-xmpp", "--confirm-action", "enable-xmpp", "--hub-host", "192.168.0.235"],
+                stream=buf,
+            )
+        self.assertEqual(rc, 0)
+        collect.assert_called_once()
+        toggle.assert_called_once()
+        self.assertEqual(toggle.call_args.args[3], ["12345678"])
+        events = parse_ndjson(buf.getvalue())
+        result = [e for e in events if e.get("type") == "result"][-1]
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["xmpp"]["xmppPortOpen"])
+
+    def test_enable_xmpp_requires_host(self) -> None:
+        buf = io.StringIO()
+        rc = wb.run_wizard_bridge(
+            ["--action", "enable-xmpp", "--confirm-action", "enable-xmpp"], stream=buf
+        )
+        self.assertEqual(rc, 1)
+        events = parse_ndjson(buf.getvalue())
+        self.assertEqual(events[-1]["xmpp"]["code"], "missing_host")
     def test_usb_log_writer_wait_settles_203_once(self) -> None:
         # A 203 during the readiness wait is the wedged software-update
         # status (#402 usb-root code=203), not a writer still loading: settle

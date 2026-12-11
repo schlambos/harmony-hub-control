@@ -1269,6 +1269,17 @@
           </div>
         </div>
 
+        <div class="setup-grid-2">
+          <div class="m-field">
+            <label for="wizardTroubleshootSsidInput">Wi-Fi network name (for USB Wi-Fi Connect)</label>
+            <input id="wizardTroubleshootSsidInput" type="text" autocomplete="off" spellcheck="false" placeholder="2.4 GHz network name" value="${escapeHtml(wiz.wifiSsid)}" ${wiz.busy ? "disabled" : ""}>
+          </div>
+          <div class="m-field">
+            <label for="wizardTroubleshootWifiPassInput">Wi-Fi password</label>
+            <input id="wizardTroubleshootWifiPassInput" type="password" autocomplete="off" placeholder="Enter Wi-Fi password" value="${escapeHtml(wiz.wifiPassword)}" ${wiz.busy ? "disabled" : ""}>
+          </div>
+        </div>
+
         <label style="display:flex;align-items:center;gap:8px;font-size:var(--fs-body-sm);cursor:pointer">
           <input type="checkbox" id="wizardMaskIds" ${wiz.maskIds ? "checked" : ""} ${wiz.busy ? "disabled" : ""}>
           <span>Redact IDs (mask IP &amp; Hub ID in diagnostic output)</span>
@@ -1285,6 +1296,7 @@
           <button type="button" class="btn btn-tonal btn-sm" data-wizard-manual-action="usb-provision-local" ${wiz.busy ? "disabled" : ""}>USB Provision Local</button>
           <button type="button" class="btn btn-tonal btn-sm" data-wizard-manual-action="usb-seed-automation" ${wiz.busy ? "disabled" : ""}>USB Seed Automation</button>
           <button type="button" class="btn btn-tonal btn-sm" data-wizard-manual-action="usb-root" ${wiz.busy ? "disabled" : ""}>USB Root</button>
+          <button type="button" class="btn btn-tonal btn-sm" data-wizard-manual-action="enable-xmpp" ${wiz.busy ? "disabled" : ""}>Enable XMPP</button>
           <button type="button" class="btn btn-tonal btn-sm" data-wizard-manual-action="lan-root-xmpp" ${wiz.busy ? "disabled" : ""}>LAN Root</button>
           <button type="button" class="btn btn-outlined btn-sm" id="wizardRunPreflightBtn" ${wiz.busy ? "disabled" : ""}>Preflight Check Only</button>
         </div>

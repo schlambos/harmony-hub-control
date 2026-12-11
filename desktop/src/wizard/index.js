@@ -515,6 +515,7 @@ async function runWizardAction({
       validRemoteId = validatePositiveRemoteId(remoteId);
     }
   } else if (
+    cleanAction === "enable-xmpp" ||
     cleanAction === "lan-root-xmpp" ||
     cleanAction === "usb-root" ||
     cleanAction === "post-root"
@@ -561,6 +562,12 @@ async function runWizardAction({
   // that only trips on a genuine stall (no progress for idleTimeoutMs). The
   // Python side emits a heartbeat per batch of chunks and during the SSH wait.
   let effectiveIdleTimeoutMs = null;
+  if (cleanAction === "enable-xmpp") {
+    // The 8088 toggle can spend most of its time waiting for port 5222 to
+    // open (90 s by default) with no progress output; bound it by wall clock
+    // only, generously.
+    effectiveProcessTimeoutMs = Math.max(effectiveProcessTimeoutMs, 300_000);
+  }
   if (cleanAction === "usb-root" || cleanAction === "lan-root-xmpp" || cleanAction === "post-root") {
     effectiveProcessTimeoutMs = Math.max(effectiveProcessTimeoutMs, 1_200_000);
     effectiveIdleTimeoutMs = 120_000;
