@@ -1,0 +1,518 @@
+/*
+ * Remote setup diagnostics, the pure part (remote_diag.c): the redactor, the
+ * capture filter, the saved-state parsers, the capture scanner and the
+ * verdict. The log lines under fixtures/ have the shape a hub's syslog gives
+ * them (taken from a 950's setup trace), with every value replaced by a
+ * placeholder from the documentation ranges. Nothing touches a hub.
+ *
+ *   cc ... test_remote_diag.c payload/source/webui/{remote_diag,json,io}.c
+ *   FIXTURES=tools/remote-diag-test/fixtures ./test_remote_diag
+ */
+#include "config_paths.h"
+#include "remote_diag.h"
+
+static int checks, failures;
+
+#define CHECK(cond, ...) do { \
+    checks++; \
+    if (!(cond)) { \
+        failures++; \
+        printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+        printf(__VA_ARGS__); \
+        printf("\n"); \
+    } \
+} while (0)
+
+static char *slurp(const char *name) {
+    char path[512];
+    FILE *f;
+    char *buf;
+    long n;
+    const char *dir = getenv("FIXTURES");
+    snprintf(path, sizeof(path), "%s/%s", dir ? dir : "tools/remote-diag-test/fixtures", name);
+    f = fopen(path, "rb");
+    if (!f) {
+        printf("FAIL cannot open %s\n", path);
+        exit(2);
+    }
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    rewind(f);
+    buf = (char *)malloc((size_t)n + 1);
+    if (fread(buf, 1, (size_t)n, f) != (size_t)n) exit(2);
+    buf[n] = 0;
+    fclose(f);
+    return buf;
+}
+
+/* What a capture writes: each raw line, if wanted, masked. */
+static char *capture_of(const char *raw) {
+    size_t cap = strlen(raw) * 2 + 64, len = 0;
+    char *out = (char *)calloc(1, cap);
+    const char *p = raw;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p) : strlen(p);
+        char line[RDIAG_RAW_LINE + 1], red[RDIAG_MAX_LINE + 4];
+        if (n > RDIAG_RAW_LINE) n = RDIAG_RAW_LINE;
+        memcpy(line, p, n);
+        line[n] = 0;
+        if (rdiag_line_wanted(line)) {
+            size_t r = rdiag_redact(line, red, sizeof(red) - 1);
+            memcpy(out + len, red, r);
+            len += r;
+            out[len++] = '\n';
+        }
+        p += nl ? (size_t)(nl - p) + 1 : n;
+        if (!nl) break;
+    }
+    return out;
+}
+
+static void good_static(struct rdiag_static *s) {
+    rdiag_static_init(s);
+    s->prefs_read = 1;
+    s->mode = RDIAG_MODE_NUMERIC_3;
+    s->account_id = RDIAG_YES;
+    s->discovery = RDIAG_DISCOVERY_STOCK;
+    s->digest_read = 1;
+    s->setup_complete = RDIAG_YES;
+    s->digest_mode = RDIAG_MODE_NUMERIC_3;
+    s->digest_account_id = RDIAG_YES;
+    s->digest_discovery = RDIAG_DISCOVERY_STOCK;
+    s->context_present = 1;
+    s->context_indexed = 1;
+    s->setup_session_type0 = RDIAG_YES;
+    s->remotes_read = 1;
+    s->screen_remotes = 1;
+}
+
+static const char *has(const char *hay, const char *needle) {
+    return strstr(hay, needle);
+}
+
+/* ---------------------------------------------------------------------- */
+
+static void test_redaction_of_real_lines(void) {
+    char *raw = slurp("redaction_input.log");
+    char out[4096] = "", red[RDIAG_MAX_LINE + 4];
+    const char *p = raw;
+    static const char *const secrets[] = {
+        "02:00:5e:10:20:30", "02-00-5E-10-20-31", "Example Home 5G",
+        "person@example.invalid", "hub2@local", "13279029", "20261111",
+        "192.0.2.44", "198.51.100.7", "203.0.113.250", "fe80::1c2d",
+        "Zt3kQ9mWvXyAbCdEf1234567890", "abcDEF123456", "correct horse battery staple",
+        "battery", "eyJhbGci", "20180726200338-002793", "hass.example.invalid", NULL
+    };
+    int i;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p) : strlen(p);
+        char line[RDIAG_RAW_LINE + 1];
+        memcpy(line, p, n);
+        line[n] = 0;
+        if (n) {
+            rdiag_redact(line, red, sizeof(red) - 1);
+            strncat(out, red, sizeof(out) - strlen(out) - 2);
+            strcat(out, "\n");
+        }
+        p += n + (nl ? 1 : 0);
+        if (!nl) break;
+    }
+    for (i = 0; secrets[i]; i++) {
+        CHECK(!has(out, secrets[i]), "a private value survived the redactor: %s\n%s", secrets[i], out);
+    }
+    /* What the diagnosis and a human need stays. */
+    CHECK(has(out, "127.0.0.1"), "loopback was masked");
+    CHECK(has(out, " ::1 "), "::1 was masked");
+    CHECK(has(out, "SysBuild=4.15.330"), "a firmware version was masked");
+    CHECK(has(out, "1.2.3.4.5"), "a five part version was taken for an address");
+    CHECK(has(out, "time 09:14:51.401"), "a timestamp was taken for an address");
+    CHECK(has(out, "mode=3 accountId=present discoveryServer=stock isSetupComplete=true replyCode=200"),
+        "the hub's own labels were masked:\n%s", out);
+    CHECK(has(out, "<mac>") && has(out, "<ssid>") && has(out, "<ip>") && has(out, "<email>") &&
+        has(out, "<webhook>") && has(out, "<accountId>") && has(out, "<remoteId>") && has(out, "<serial>") &&
+        has(out, "<secret>") && has(out, "<psk>"), "a mask is missing:\n%s", out);
+    CHECK(has(out, "processMessage(req): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ]"),
+        "the request line changed:\n%s", out);
+    free(raw);
+}
+
+static void test_redaction_cases(void) {
+    char out[RDIAG_MAX_LINE + 4], again[RDIAG_MAX_LINE + 4];
+    struct { const char *in, *want; } cases[] = {
+        {"mail a.b+c@example.invalid now", "mail <email> now"},
+        {"mail hub2@local now", "mail <email> now"},
+        {"at-sign alone @ and x@ stay", "at-sign alone @ and x@ stay"},
+        {"ip 10.0.0.256 and 1.2.3 and 1.2.3.4567", "ip 10.0.0.256 and 1.2.3 and 1.2.3.4567"},
+        {"from 10.1.2.3:8088 to 172.16.0.9", "from <ip>:8088 to <ip>"},
+        {"loop 127.0.0.1 127.1.2.3", "loop 127.0.0.1 127.1.2.3"},
+        {"mac 02:00:5E:10:20:30. next", "mac <mac>. next"},
+        {"short 02:00:5e:10:20 stays", "short 02:00:5e:10:20 stays"},
+        {"ssid=Example Home 5G, freq=5180", "ssid=<ssid>, freq=5180"},
+        {"SSID \"My Net\" up", "SSID \"<ssid>\" up"},
+        {"{\"ssid\":\"My Net\",\"x\":1}", "{\"ssid\":\"<ssid>\",\"x\":1}"},
+        {"psk=hunter2 next", "psk=<psk> next"},
+        {"[ accountId: 13279029 ] [ ok ]", "[ accountId: <accountId> ] [ ok ]"},
+        {"accountId=present remoteId=unset", "accountId=present remoteId=unset"},
+        {"accountId=", "accountId="},
+        {"Authorization: Basic dXNlcjpwYXNzd29yZA==", "Authorization: Basic <secret>"},
+        {"unit/ABC123/image", "unit/<serial>/image"},
+        {"https://x.example.invalid/api/webhook/abc123 done", "<webhook> done"},
+        {"webhook/abc-123 done", "webhook/<webhook> done"},
+        {"12345678_5f0dd788-ba13-46ee-87ea-012d9018be0d.png", "<accountId>_5f0dd788-ba13-46ee-87ea-012d9018be0d.png"},
+        {"", ""},
+    };
+    size_t i;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        rdiag_redact(cases[i].in, out, sizeof(out));
+        CHECK(strcmp(out, cases[i].want) == 0, "redact(%s)\n  want %s\n  got  %s", cases[i].in, cases[i].want, out);
+        rdiag_redact(out, again, sizeof(again));
+        CHECK(strcmp(out, again) == 0, "redaction is not idempotent for %s: %s then %s", cases[i].in, out, again);
+    }
+    CHECK(rdiag_redact(NULL, out, sizeof(out)) == 0 && out[0] == 0, "NULL input");
+    CHECK(rdiag_redact("x", NULL, 0) == 0, "NULL output");
+}
+
+static void test_redaction_bounds(void) {
+    char tiny[8], big[4000], out[RDIAG_MAX_LINE + 4];
+    size_t n, i;
+    for (i = 1; i <= sizeof(tiny); i++) {
+        n = rdiag_redact("a@b.invalid 192.0.2.1 02:00:5e:10:20:30 ssid=Home", tiny, i);
+        CHECK(n < i && strlen(tiny) == n, "outlen %zu: length %zu", i, n);
+    }
+    memset(big, 'x', sizeof(big) - 1);
+    big[sizeof(big) - 1] = 0;
+    n = rdiag_redact(big, out, sizeof(out));
+    CHECK(n == RDIAG_MAX_LINE && strlen(out) == RDIAG_MAX_LINE, "a long line is cut to %d, got %zu", RDIAG_MAX_LINE, n);
+    /* Nothing but private values: the expansion of a short match cannot overrun. */
+    for (i = 0; i + 4 < sizeof(big); i += 4) memcpy(big + i, "a@b ", 4);
+    big[sizeof(big) - 1] = 0;
+    n = rdiag_redact(big, out, sizeof(out));
+    CHECK(n <= RDIAG_MAX_LINE && out[n] == 0, "expansion overran: %zu", n);
+}
+
+static void test_filter(void) {
+    struct { const char *line; int want; } cases[] = {
+        {"luaworks[326]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200", 1},
+        {"luaworks[326]: codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=stock isSetupComplete=true replyCode=200", 1},
+        {"luaworks[326]: codexactivity: updateSetUpSession isSetupComplete=true", 1},
+        {"luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 6 ] [ cmd: setup.sync?begin ]", 1},
+        {"luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 5 ] [ cmd: proxy.resource?get ]", 1},
+        {"luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 8 ] [ cmd: setup.firmware?check ] [ errorCode: 500 ]", 1},
+        {"luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource ActivityList", 1},
+        {"luaworks[326]: c.utils [N]: File read failure. more info: /data/luaworks/sync/resourcemanager: No such file or directory", 1},
+        {"hal[342]: libhal_hbus_command: > [cmd : setup.account?getProvisionInfo] [id : 3]", 1},
+        {"hal[342]: libhal_hbus_command: > [cmd : rf.pairing] [id : 7]", 1},
+        {"hal[342]: libhal_hbus_command: > [cmd : rf.skinid] [id : 8]", 1},
+        {"hal[342]: libhal_rf_host_open_lock: Pairing Completed", 1},
+        {"hal[342]: libhal_rf_host: Link Loss", 1},
+        {"hal[342]: libhal_rf_host: Link Established", 1},
+        /* routine noise */
+        {"luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: true ] [ cmd: connect.statedigest?get ]", 0},
+        {"luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: websocket ] [ id: 4 ] [ cmd: connect.statedigest?get ]", 0},
+        {"hal[342]: libhal_hbus_command: > [cmd : connect.statedigest?get] [id : 4]", 0},
+        {"hal[342]: libhal_hbus_command: > [cmd : rf.info] [id : 1]", 0},
+        {"luaworks[326]: hal.c.hbus [11]: [ previous command: <nil> ] [ new command: rf.info ]", 0},
+        {"luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 12 ] [ cmd: control.button?press ]", 0},
+        {"luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 13 ] [ cmd: harmony.automation?getstate ]", 0},
+        {"wpa_supplicant[75]: WPA: Group rekeying completed with 02:00:5e:10:20:30 [GTK=CCMP]", 0},
+        {"luaworks[326]: w.system [N]: codex time sync: clock within 2 s of pool.ntp.org", 0},
+        {"hal[342]: hot_send_data: HOT >TX sending type=489", 0},
+        {"kernel: perf. counters reset", 0},
+        {"", 0},
+    };
+    size_t i;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CHECK(rdiag_line_wanted(cases[i].line) == cases[i].want, "wanted(%s) should be %d", cases[i].line, cases[i].want);
+    }
+    CHECK(rdiag_line_wanted(NULL) == 0, "NULL line");
+}
+
+static void test_saved_state_parsers(void) {
+    struct rdiag_static s;
+    const char *prefs_ok = "{\"accountId\":\"hub2-local-20261111\",\"authToken\":\"local\",\"configStale\":true,\"mode\":3,"
+        "\"name\":\"Hub 2\",\"remoteId\":20261111,\"discoveryServerUri\":\"https://svcs.myharmony.com/Discovery/Discovery.svc\","
+        "\"discoveryServerUriCF\":\"https://svcs.myharmony.com/Discovery/Discovery.svc\",\"email\":\"hub2@local\"}";
+    rdiag_static_init(&s);
+    rdiag_prefs_parse(prefs_ok, &s);
+    CHECK(s.prefs_read && s.mode == RDIAG_MODE_NUMERIC_3 && s.account_id == RDIAG_YES && s.discovery == RDIAG_DISCOVERY_STOCK,
+        "good prefs: %d %d %d %d", s.prefs_read, s.mode, s.account_id, s.discovery);
+    rdiag_static_init(&s);
+    rdiag_prefs_parse("{\"accountId\":123456,\"mode\":\"3\",\"discoveryServerUri\":\"https://example.invalid/disco\"}", &s);
+    CHECK(s.mode == RDIAG_MODE_STRING_3 && s.account_id == RDIAG_YES && s.discovery == RDIAG_DISCOVERY_CUSTOM,
+        "string mode, numeric account, custom discovery: %d %d %d", s.mode, s.account_id, s.discovery);
+    rdiag_static_init(&s);
+    rdiag_prefs_parse("{\"accountId\":\"\",\"mode\":0}", &s);
+    CHECK(s.mode == RDIAG_MODE_OTHER && s.account_id == RDIAG_NO && s.discovery == RDIAG_DISCOVERY_MISSING,
+        "empty account, mode 0, no discovery: %d %d %d", s.mode, s.account_id, s.discovery);
+    rdiag_static_init(&s);
+    rdiag_prefs_parse("{\"name\":\"Hub\",\"accountId\":null}", &s);
+    CHECK(s.mode == RDIAG_MODE_UNSET && s.account_id == RDIAG_NO, "no mode, null account: %d %d", s.mode, s.account_id);
+    rdiag_static_init(&s);
+    rdiag_prefs_parse("not json", &s);
+    rdiag_prefs_parse(NULL, &s);
+    CHECK(!s.prefs_read, "garbage must not count as read");
+
+    rdiag_static_init(&s);
+    rdiag_digest_parse("{\"mode\":3,\"accountId\":\"x\",\"discoveryServer\":\"https://svcs.myharmony.com/Discovery/Discovery.svc\",\"isSetupComplete\":true}", &s);
+    CHECK(s.digest_read && s.setup_complete == RDIAG_YES && s.digest_mode == RDIAG_MODE_NUMERIC_3 && s.digest_account_id == RDIAG_YES,
+        "good digest");
+    rdiag_digest_parse("{\"isSetupComplete\":false}", &s);
+    CHECK(s.setup_complete == RDIAG_NO && s.digest_account_id == RDIAG_NO, "incomplete digest");
+    rdiag_digest_parse("{\"stateVersion\":1}", &s);
+    CHECK(s.setup_complete == RDIAG_UNKNOWN, "a digest with no flag");
+
+    rdiag_static_init(&s);
+    rdiag_context_parse("{\"AccountId-\":1,\"SetupSession\":{\"Type\":0,\"Client\":\"melodious-local\",\"IsStale\":false}}", &s);
+    CHECK(s.context_present && s.setup_session_type0 == RDIAG_YES, "session type 0");
+    rdiag_context_parse("{\"SetupSession\":{\"Type\":2}}", &s);
+    CHECK(s.setup_session_type0 == RDIAG_NO, "session type 2");
+    rdiag_context_parse("{\"AccountId-\":1}", &s);
+    CHECK(s.setup_session_type0 == RDIAG_NO, "no session");
+    rdiag_context_parse("{\"SetupSession\":null}", &s);
+    CHECK(s.setup_session_type0 == RDIAG_NO, "null session");
+    rdiag_context_parse(NULL, &s);
+    CHECK(!s.context_present && s.setup_session_type0 == RDIAG_UNKNOWN, "no Context file");
+
+    CHECK(rdiag_index_has_context("{\"DeviceList\":\"x\",\"Context\":\"{}\"}") == 1, "indexed");
+    CHECK(rdiag_index_has_context("{\"DeviceList\":\"x\",\"Context2\":\"{}\"}") == 0, "not indexed");
+    CHECK(rdiag_index_has_context("{\"Settings\":{\"Context\":1}}") == 0, "only a top level key counts");
+    CHECK(rdiag_index_has_context(NULL) == 0, "no index");
+
+    CHECK(rdiag_discovery_kind("https://svcs.myharmony.com/Discovery/Discovery.svc") == RDIAG_DISCOVERY_STOCK, "stock");
+    CHECK(rdiag_discovery_kind("https://example.invalid/") == RDIAG_DISCOVERY_CUSTOM, "custom");
+    CHECK(rdiag_discovery_kind("") == RDIAG_DISCOVERY_MISSING && rdiag_discovery_kind(NULL) == RDIAG_DISCOVERY_MISSING, "missing");
+
+    CHECK(rdiag_rfinfo_screen_remotes("{\"code\":200,\"data\":{\"Devices\":[{\"DeviceIndex\":\"1\",\"EquadID\":\"16414\",\"RFID\":\"1\",\"SkinId\":\"0\"},"
+        "{\"DeviceIndex\":\"2\",\"EquadID\":\"16417\",\"RFID\":\"2\",\"SkinId\":\"112\"}],\"EquadID\":\"16417\",\"RFID\":\"9\"}}") == 1,
+        "one screen remote, and the hub's own EquadID is not one");
+    CHECK(rdiag_rfinfo_screen_remotes("{\"code\":200,\"data\":{\"Devices\":[{\"DeviceIndex\":\"1\",\"EquadID\":\"16414\"}]}}") == 0, "none");
+    CHECK(rdiag_rfinfo_screen_remotes("{\"code\":200,\"data\":{}}") == 0, "no Devices");
+    CHECK(rdiag_rfinfo_screen_remotes("{\"code\":500}") == -1, "a failed reply");
+    CHECK(rdiag_rfinfo_screen_remotes("") == -1 && rdiag_rfinfo_screen_remotes(NULL) == -1, "no reply");
+}
+
+/* ---------------------------------------------------------------------- */
+
+struct scenario {
+    const char *file;
+    int state;               /* capture state */
+    const char *want;        /* verdict code */
+    const char *detail;      /* a phrase the detail must hold, or NULL */
+};
+
+static void run_scenario(const struct scenario *sc, const struct rdiag_static *st) {
+    char *raw = slurp(sc->file);
+    char *cap = capture_of(raw);
+    struct rdiag_events e, e_raw;
+    struct rdiag_verdict v, v_raw;
+    rdiag_diagnose_text(cap, st, sc->state, &e, &v);
+    CHECK(strcmp(v.code, sc->want) == 0, "%s (state %d): want %s got %s (%s)\ncapture:\n%s", sc->file, sc->state, sc->want, v.code, v.detail, cap);
+    if (sc->detail) CHECK(has(v.detail, sc->detail), "%s: detail lacks '%s': %s", sc->file, sc->detail, v.detail);
+    CHECK(v.title && v.title[0] && v.detail[0], "%s: empty title or detail", sc->file);
+    /* Masking and filtering must not change what the log says. */
+    rdiag_diagnose_text(raw, st, sc->state, &e_raw, &v_raw);
+    CHECK(strcmp(v.code, v_raw.code) == 0, "%s: the masked capture gives %s but the raw log gives %s", sc->file, v.code, v_raw.code);
+    free(cap);
+    free(raw);
+}
+
+static void test_verdicts_from_logs(void) {
+    struct rdiag_static s;
+    size_t i;
+    static const struct scenario scenarios[] = {
+        {"success.log", RDIAG_CAP_DONE, RDIAG_V_COMPLETED, "finished syncing"},
+        {"success.log", RDIAG_CAP_RUNNING, RDIAG_V_COMPLETED, NULL},
+        {"never_asked.log", RDIAG_CAP_DONE, RDIAG_V_NEVER_ASKED, "2 link losses"},
+        {"never_asked.log", RDIAG_CAP_RUNNING, RDIAG_V_WAITING, "15 seconds"},
+        {"stopped_before_sync.log", RDIAG_CAP_DONE, RDIAG_V_STOPPED_BEFORE_SYNC, "1 link loss right around then"},
+        {"stopped_before_sync.log", RDIAG_CAP_RUNNING, RDIAG_V_WAITING_FOR_SYNC, NULL},
+        {"account_conflict_custom_discovery.log", RDIAG_CAP_DONE, RDIAG_V_ACCOUNT_CONFLICT, "discovery server is not the stock address"},
+        {"account_conflict_absent.log", RDIAG_CAP_DONE, RDIAG_V_ACCOUNT_CONFLICT, "refused the remote's state request with error 500"},
+        {"account_conflict_mode_account.log", RDIAG_CAP_DONE, RDIAG_V_ACCOUNT_CONFLICT, "no account id"},
+        {"account_conflict_mode_account.log", RDIAG_CAP_RUNNING, RDIAG_V_ACCOUNT_CONFLICT, "text \"3\""},
+        {"setup_incomplete.log", RDIAG_CAP_DONE, RDIAG_V_HUB_STATE_INVALID, "setup is not complete"},
+        {"fetch_failed.log", RDIAG_CAP_DONE, RDIAG_V_FETCH_FAILED, "ContentUser"},
+        {"fetch_failed.log", RDIAG_CAP_RUNNING, RDIAG_V_FETCH_FAILED, NULL},
+        {"sync_unfinished.log", RDIAG_CAP_DONE, RDIAG_V_SYNC_UNFINISHED, "before it ended the sync"},
+        {"sync_unfinished.log", RDIAG_CAP_RUNNING, RDIAG_V_SYNCING, NULL},
+    };
+    good_static(&s);
+    for (i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) run_scenario(&scenarios[i], &s);
+}
+
+static void classify_static(const struct rdiag_static *s, int state, const char *want, const char *detail, const char *what) {
+    struct rdiag_events e;
+    struct rdiag_verdict v;
+    rdiag_events_init(&e);
+    rdiag_classify(s, &e, state, &v);
+    CHECK(strcmp(v.code, want) == 0, "%s: want %s got %s (%s)", what, want, v.code, v.detail);
+    if (detail) CHECK(has(v.detail, detail), "%s: detail lacks '%s': %s", what, detail, v.detail);
+}
+
+static void test_verdicts_from_saved_state(void) {
+    struct rdiag_static s;
+    good_static(&s);
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_READY, "5 minute check", "a sound hub before any check");
+
+    good_static(&s);
+    s.mode = RDIAG_MODE_STRING_3;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_HUB_STATE_INVALID, "text \"3\"", "mode is the text 3 (#296 shape)");
+    good_static(&s);
+    s.mode = RDIAG_MODE_UNSET;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_HUB_STATE_INVALID, "not set", "mode missing");
+    good_static(&s);
+    s.mode = RDIAG_MODE_OTHER;
+    classify_static(&s, RDIAG_CAP_DONE, RDIAG_V_HUB_STATE_INVALID, "not 3", "mode not 3");
+    good_static(&s);
+    s.setup_complete = RDIAG_NO;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_HUB_STATE_INVALID, "not complete", "isSetupComplete false");
+    good_static(&s);
+    s.setup_complete = RDIAG_UNKNOWN;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_HUB_STATE_INVALID, "no setup complete flag", "isSetupComplete missing");
+    good_static(&s);
+    s.context_present = 0;
+    s.context_indexed = 0;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_HUB_STATE_INVALID, "Context file is missing", "Context missing");
+    good_static(&s);
+    s.context_indexed = 0;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_HUB_STATE_INVALID, "not listed in its resource index", "Context not indexed");
+    good_static(&s);
+    s.setup_session_type0 = RDIAG_NO;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_HUB_STATE_INVALID, "setup session", "SetupSession.Type not 0");
+    good_static(&s);
+    s.mode = RDIAG_MODE_UNSET;
+    s.setup_complete = RDIAG_NO;
+    s.context_indexed = 0;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_HUB_STATE_INVALID, "not complete", "several problems at once");
+
+    good_static(&s);
+    s.account_id = RDIAG_NO;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_ACCOUNT_CONFLICT, "no account id", "no accountId in preferences");
+    good_static(&s);
+    s.discovery = RDIAG_DISCOVERY_CUSTOM;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_ACCOUNT_CONFLICT, "not the stock address", "custom discoveryServer in preferences");
+    good_static(&s);
+    s.discovery = RDIAG_DISCOVERY_MISSING;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_ACCOUNT_CONFLICT, "no discovery server", "no discoveryServer in preferences");
+
+    good_static(&s);
+    s.screen_remotes = 0;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_NO_SCREEN_REMOTE, "Pair it from Remotes", "no remote with a screen");
+    good_static(&s);
+    s.remotes_read = 0;
+    s.screen_remotes = 0;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_READY, NULL, "radio not read must not claim there is no remote");
+
+    /* A hub whose files could not be read says nothing is wrong. */
+    rdiag_static_init(&s);
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_READY, NULL, "nothing read");
+}
+
+static void test_precedence(void) {
+    struct rdiag_static s;
+    struct rdiag_events e;
+    struct rdiag_verdict v;
+    char *raw;
+    char *cap;
+
+    /* A finished sync outranks a saved state that looks wrong now. */
+    good_static(&s);
+    s.setup_complete = RDIAG_NO;
+    s.context_indexed = 0;
+    raw = slurp("success.log");
+    cap = capture_of(raw);
+    rdiag_diagnose_text(cap, &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_COMPLETED) == 0, "a finished sync must win, got %s", v.code);
+    free(cap);
+    free(raw);
+
+    /* A bad saved state outranks what the capture shows of a half done sync. */
+    good_static(&s);
+    s.mode = RDIAG_MODE_UNSET;
+    raw = slurp("stopped_before_sync.log");
+    cap = capture_of(raw);
+    rdiag_diagnose_text(cap, &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_HUB_STATE_INVALID) == 0, "a bad hub state must win, got %s", v.code);
+    free(cap);
+    free(raw);
+
+    /* A remote that clearly synced is not reported as never asking, even if the ask was before the capture. */
+    good_static(&s);
+    rdiag_events_init(&e);
+    rdiag_scan_capture("Dec 11 09:15:03.300 h user.notice luaworks[1]: cs.netservicestarter [3]: codex offline guard served local resource ActivityList\n"
+        "Dec 11 09:15:05.001 h user.notice luaworks[1]: cs.netservicestarter [3]: codex offline guard acknowledged local-only sync setup.sync?end\n", &e);
+    rdiag_classify(&s, &e, RDIAG_CAP_DONE, &v);
+    CHECK(strcmp(v.code, RDIAG_V_COMPLETED) == 0, "a sync with no ask in the capture: %s", v.code);
+
+    /* The web app's own getProvisionInfo (websocket) is not the remote asking. */
+    rdiag_events_init(&e);
+    rdiag_scan_capture("luaworks[1]: cs.c.engine [33]: processMessage(req): [ transport: websocket ] [ id: 4 ] [ cmd: setup.account?getProvisionInfo ]\n", &e);
+    CHECK(!e.asked, "a websocket request counted as the remote asking");
+}
+
+static void test_scanner(void) {
+    struct rdiag_events e;
+    /* No trailing newline, CRLF, blank lines and a very long line. */
+    char *big = (char *)malloc(5000);
+    char text[256];
+    memset(big, 'a', 4999);
+    big[4999] = 0;
+    rdiag_events_init(&e);
+    rdiag_scan_capture("", &e);
+    CHECK(e.lines == 0, "empty capture");
+    rdiag_scan_capture(NULL, &e);
+    rdiag_scan_capture("\n\n\r\n", &e);
+    CHECK(e.lines == 0, "blank and CR only lines are not lines: %d", e.lines);
+    rdiag_events_init(&e);
+    rdiag_scan_capture(big, &e);
+    CHECK(e.lines == 1 && !e.asked, "a long line");
+    free(big);
+    rdiag_events_init(&e);
+    snprintf(text, sizeof(text), "codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200\r\n"
+        "codexactivity: statedigest ltcp mode=\"3\" accountId=present discoveryServer=stock isSetupComplete=false replyCode=200");
+    rdiag_scan_capture(text, &e);
+    CHECK(e.lines == 2 && e.asked && e.answered && e.provision_mode == RDIAG_MODE_NUMERIC_3, "provision line");
+    CHECK(e.digest_seen == 1 && e.digest_mode == RDIAG_MODE_STRING_3 && e.digest_account_id == RDIAG_YES &&
+        e.digest_discovery == RDIAG_DISCOVERY_STOCK && e.digest_complete == RDIAG_NO && e.digest_reply == 200, "digest line");
+    rdiag_events_init(&e);
+    rdiag_scan_capture("codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=none\n", &e);
+    CHECK(e.asked && e.answered && e.provision_reply == 0, "a reply with no code was still an answer");
+    rdiag_events_init(&e);
+    rdiag_scan_capture("codexactivity: getProvisionInfo ltcp mode=invalid isSetupComplete=false replyCode=501\n", &e);
+    CHECK(e.asked && !e.answered && e.provision_reply == 501, "an error reply was not");
+    rdiag_events_init(&e);
+    rdiag_scan_capture("codexactivity: updateSetUpSession isSetupComplete=false; SetupSession.Type is not 0\n", &e);
+    CHECK(e.session_seen && e.session_complete == RDIAG_NO && strcmp(e.session_reason, "SetupSession.Type is not 0") == 0,
+        "setup session note: %s", e.session_reason);
+}
+
+static void test_request_parser(void) {
+    int action, restart;
+    CHECK(rdiag_parse_request("{\"action\":\"start\"}", &action, &restart) == 0 && action == 1 && restart == 0, "start");
+    CHECK(rdiag_parse_request("{\"action\":\"start\",\"restart\":true}", &action, &restart) == 0 && action == 1 && restart == 1, "restart");
+    CHECK(rdiag_parse_request("{\"action\":\"stop\"}", &action, &restart) == 0 && action == 2, "stop");
+    CHECK(rdiag_parse_request("{\"action\":\"restart\"}", &action, &restart) == -1, "an unknown action");
+    CHECK(rdiag_parse_request("{\"action\":3}", &action, &restart) == -1, "a number action");
+    CHECK(rdiag_parse_request("{}", &action, &restart) == -1, "no action");
+    CHECK(rdiag_parse_request("action=start", &action, &restart) == -1, "a form body");
+    CHECK(rdiag_parse_request("", &action, &restart) == -1, "an empty body");
+    CHECK(rdiag_parse_request(NULL, &action, &restart) == -1, "no body");
+    CHECK(rdiag_parse_request("{\"action\":\"startstartstartstartstart\"}", &action, &restart) == -1, "a long action");
+}
+
+int main(void) {
+    test_redaction_of_real_lines();
+    test_redaction_cases();
+    test_redaction_bounds();
+    test_filter();
+    test_saved_state_parsers();
+    test_verdicts_from_logs();
+    test_verdicts_from_saved_state();
+    test_precedence();
+    test_scanner();
+    test_request_parser();
+    printf("remote diagnostics logic: %d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

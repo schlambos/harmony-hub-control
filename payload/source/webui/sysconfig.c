@@ -965,6 +965,7 @@ void render_version_json(int fd) {
         "import-raw",
         "irdb-import",
         "remote-background",
+        "remote-diagnostics",
         "remote-pair",
         "remote-images",
         "switch2-wake"

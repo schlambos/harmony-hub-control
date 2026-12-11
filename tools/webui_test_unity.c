@@ -22,6 +22,8 @@
 #include "../payload/source/webui/html_legacy.c"
 #include "../payload/source/webui/routes_backup.c"
 #include "../payload/source/webui/routes_remotes.c"
+#include "../payload/source/webui/remote_diag.c"
+#include "../payload/source/webui/routes_remote_diag.c"
 #include "../payload/source/webui/routes_network.c"
 #include "../payload/source/webui/routes_bt.c"
 #include "../payload/source/webui/main.c"

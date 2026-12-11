@@ -7,6 +7,10 @@ void render_led_json(int fd, const struct request *req);
 void render_remotes_json(int fd);
 void render_remote_pair_json(int fd, const struct request *req);
 void render_multi_remote_json(int fd);
+/* For the setup diagnostics: 0 with hal's rf.info reply in out, -1 when the
+   radio didn't answer, -2 while a pairing window is open. */
+int remotes_snapshot(char *out, size_t outlen);
+void remotes_multi_remote_state(int *enabled, int *active);
 void send_multi_remote_error(int fd, const char *status, const char *error, const char *field, const char *value);
 void render_multi_remote_set_json(int fd, const struct request *req);
 void render_remote_unpair_json(int fd, const struct request *req);

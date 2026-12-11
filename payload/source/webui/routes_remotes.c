@@ -450,6 +450,26 @@ static void multi_remote_reboot_soon(void) {
     system("(sleep 3; /sbin/reboot) >/dev/null 2>&1 &");
 }
 
+/* For the setup diagnostics (routes_remote_diag.c): the radio's slot table,
+ * read the way GET /api/remotes reads it. 0: out holds hal's reply; -1: the
+ * radio didn't answer; -2: a pairing window is open, and nothing reads rf.info
+ * while one is. */
+int remotes_snapshot(char *out, size_t outlen) {
+    int lock, rc;
+    if (outlen) out[0] = 0;
+    lock = rf_pair_lock();
+    if (lock == -1) return -2;
+    if (lock < 0) return -1;
+    rc = read_rf_info(out, outlen);
+    close(lock);
+    return rc == 0 ? 0 : -1;
+}
+
+void remotes_multi_remote_state(int *enabled, int *active) {
+    *enabled = multi_remote_enabled();
+    *active = multi_remote_active();
+}
+
 void render_multi_remote_json(int fd) {
     char md5[40], reason[512];
     int supported = multi_remote_supported(md5, sizeof(md5), reason, sizeof(reason));
