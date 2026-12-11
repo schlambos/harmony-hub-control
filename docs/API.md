@@ -1710,7 +1710,7 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/remotes/diagnostics" -Method Post `
 ```
 
 ```json
-{"ok":true,"api":1,"melodious":"2.6.0-rc1","firmware":"4.15.600",
+{"ok":true,"api":1,"melodious":"2.6.0-rc2","firmware":"4.15.600",
  "checks":{"remotes":{"read":true,"pairingOpen":false,"paired":[{"slot":2,"equadId":"16417","skinId":"112"}],"screenRemotes":1},
   "multiRemote":{"enabled":false,"active":false},"twoScreen":"off",
   "preferences":{"read":true,"mode":"number3","accountId":"present","discoveryServer":"stock"},
