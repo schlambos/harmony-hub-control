@@ -275,7 +275,8 @@ init_flags=(-Os -ffreestanding -fno-pic -fno-stack-protector -fno-ident
             -march=mips32r2 -mabi=32 -G0 -mno-abicalls)
 
 build_initramfs() {
-    local b="$1" set_dir="${2:-}" variant="${3:-}" dongle_id="${4:-}" id="" wpa_src="$WORK/wpa_supplicant-$WPAVER/src"
+    local b="$1" set_dir="${2:-}" variant="${3:-}" dongle_id="${4:-}" dongle_pack_id="${5:-}"
+    local core_pack_id="${6:-}" id="" wpa_src="$WORK/wpa_supplicant-$WPAVER/src"
     local list="$b/sprint1c-initramfs.list" module
     local init_extra=()
     if [ "$variant" = cut ]; then init_extra=(-DK6_MIGRATION_CUT_TEST); fi
@@ -302,7 +303,27 @@ build_initramfs() {
     "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
         -Wl,--build-id=none,--gc-sections -I "$SRC/tools/include/nolibc" -I "$wpa_src/crypto" \
         "${init_extra[@]}" -DMODULE_SET_ID="\"$id\"" -DDONGLE_SET_ID="\"$dongle_id\"" \
+        -DDONGLE_PACK_ID="\"$dongle_pack_id\"" -DCORE_PACK_ID="\"$core_pack_id\"" \
         "$HERE/initramfs/init.c" "$b/init-sha256.o" -o "$b/sprint1c-init"
+}
+
+# Build a read-only SquashFS-xz pack (128K blocks) from a staged set directory and record
+# its ID: the SHA-256 of the pack file itself, which is what /init (CORE_PACK_ID) and
+# usb_port_service.sh (DONGLE_PACK_ID, from /ram/codex-dongle-pack-id) verify before
+# mounting the pack read-only by loop. REVIEW_FLASH_STORAGE_LAYOUT.md §3C, Option 1.
+package_pack() {  # $1 set dir (with its SHA256SUMS), $2 core|dongle, $3 output prefix
+    local dir="$1" name="$2" prefix="$3" out log id
+    out="$OUT_DIR/$prefix-$name.sqfs"
+    log="$WORK/mksquashfs-$prefix-$name.log"
+    rm -f "$out"
+    # -processors 1 and SOURCE_DATE_EPOCH (exported above; mksquashfs refuses -mkfs-time
+    # alongside it) keep the bytes, and so the ID, reproducible.
+    mksquashfs "$dir" "$out" -b 128K -comp xz -noappend -all-root -no-xattrs -no-exports \
+        -processors 1 > "$log" 2>&1 ||
+        { tail -n 20 "$log" >&2; exit 1; }
+    id="$(sha256sum "$out" | cut -d ' ' -f1)"
+    echo "$id" > "$OUT_DIR/$prefix-$name-pack-id"
+    echo "$prefix-$name.sqfs: $id ($(stat -c %s "$out") bytes)"
 }
 
 package_modules() {
@@ -469,14 +490,18 @@ build_hub() {
     # MODULE_SET_ID, so usb_port_service.sh only ever loads the set this image was built
     # with. A build without a dongle set leaves the ID empty and the dongle stays off.
     local dongle_dir="$b/data-stage/kernel6-dongle/$KVER-harmony-$TAG"
-    local dongle_id=""
+    local dongle_id="" dongle_pack_id="" core_pack_id=""
     if [ -d "$dongle_dir" ]; then
         fetch_firmware "$dongle_dir"
         package_dongle "$dongle_dir"
         dongle_id="$(cat "$OUT_DIR/$TAG-dongle-id")"
+        package_pack "$dongle_dir" dongle "$TAG"
+        dongle_pack_id="$(cat "$OUT_DIR/$TAG-dongle-pack-id")"
     fi
     package_modules "$set_dir" "$TAG"
-    build_initramfs "$b" "$set_dir" "" "$dongle_id"
+    package_pack "$set_dir" core "$TAG"
+    core_pack_id="$(cat "$OUT_DIR/$TAG-core-pack-id")"
+    build_initramfs "$b" "$set_dir" "" "$dongle_id" "$dongle_pack_id" "$core_pack_id"
     "${mk[@]}" vmlinux.bin dtbs modules > "$b/final-link.log" 2>&1 ||
         { tail -n 30 "$b/final-link.log" >&2; exit 1; }
     # Initramfs contents cannot change the module payload. Compare the final
@@ -490,6 +515,11 @@ build_hub() {
     "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
         -Wl,--build-id=none -I "$SRC/tools/include/nolibc" "$HERE/tools/k6-insmod.c" \
         -o "$OUT_DIR/k6-insmod"
+    # usb_port_service.sh attaches a verified dongle pack to a loop device with this
+    # (the hub's BusyBox has no losetup); install it beside k6-insmod.
+    "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
+        -Wl,--build-id=none -I "$SRC/tools/include/nolibc" "$HERE/tools/k6-loop.c" \
+        -o "$OUT_DIR/k6-loop"
 
     # vmlinux.bin + DTB, LZMA like the stock image and Harmony-NG (props 0x5d, 8 MB dictionary,
     # the size in the header: the Atheros U-Boot 1.1.4 decoder reads it), then the uImage
@@ -704,8 +734,9 @@ EOF
         echo "$module.ko" >> "$dir/load.list"
     done
     package_modules "$dir" qemu
+    package_pack "$dir" core qemu
     if [ "$variant" = cut ]; then output="$OUT_DIR/vmlinux-malta-migration-cut"; fi
-    build_initramfs "$b" "$dir" "$variant"
+    build_initramfs "$b" "$dir" "$variant" "" "" "$(cat "$OUT_DIR/qemu-core-pack-id")"
     "${mk[@]}" vmlinux \
         > "$b/build.log" 2>&1 || { grep -n -m 30 -i "error" "$b/build.log" >&2; exit 1; }
     cp "$b/vmlinux" "$output"

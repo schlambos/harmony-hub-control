@@ -30,4 +30,7 @@ fi
 args=(--rm -v "$HERE:/k6s1b" -v "$DL:/dl" -v "${WORKVOL:-k6s1b-work}:/work" -e DL=/dl -e WORK=/work
       -e OUT_DIR=/k6s1b/out -e BACKUP=/backup -e EXTRA_CONFIG="${EXTRA_CONFIG:-}" -e LZMA_EXTRA="${LZMA_EXTRA:-}" -w /k6s1b)
 [ -d "$BACKUP" ] && args+=(-v "$BACKUP:/backup:ro")
+# qemu_test.sh budget measures a second hub's mtd4 (a full Hub 1 configuration). Its flash
+# backup is only mounted when the caller names one; the gate fails loudly without it.
+[ -n "${HUB1_BACKUP:-}" ] && args+=(-v "$HUB1_BACKUP:/hub1backup:ro" -e HUB1_BACKUP=/hub1backup)
 exec docker run "${args[@]}" "$IMAGE" bash "$@"

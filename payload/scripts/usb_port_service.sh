@@ -45,6 +45,21 @@ DONGLE_ID_FILE=${USBPORT_DONGLE_ID_FILE:-/ram/codex-dongle-id}
 DONGLE_DATA_ROOT=${USBPORT_DATA_ROOT:-/data/kernel6/dongle}
 DONGLE_USB_ROOT=${USBPORT_USB_ROOT:-/mnt/usb-storage/kernel6/dongle}
 DONGLE_CACHE_ROOT=${USBPORT_CACHE_ROOT:-$STORE/kernel6/dongle}
+# The read-only SquashFS-xz dongle pack (build.sh package_pack; staged by stage-pack.sh).
+# It is searched first, in the same data -> usb -> cache order, and is only ever mounted
+# read-only by loop after its SHA-256 matched DONGLE_PACK_ID_FILE (written by /init from the
+# value compiled into this image, exactly like the dongle set ID).
+DONGLE_PACK_ID_FILE=${USBPORT_DONGLE_PACK_ID_FILE:-/ram/codex-dongle-pack-id}
+DONGLE_PACK_DATA_ROOT=${USBPORT_DONGLE_PACK_DATA_ROOT:-/data/kernel6/packs}
+DONGLE_PACK_USB_ROOT=${USBPORT_DONGLE_PACK_USB_ROOT:-/mnt/usb-storage/kernel6/packs}
+DONGLE_PACK_CACHE_ROOT=${USBPORT_DONGLE_PACK_CACHE_ROOT:-$STORE/kernel6/packs}
+DONGLE_PACK_MNT=${USBPORT_DONGLE_PACK_MNT:-/mnt/k6-dongle-pack}
+# Removable media can change under us between verifying and mounting, so a pack found on USB
+# is copied here, re-verified, and mounted from the RAM copy.
+DONGLE_PACK_RAM_ROOT=${USBPORT_DONGLE_PACK_RAM_ROOT:-/var/volatile/k6-dongle-pack}
+# The hub's BusyBox has no losetup; k6-loop (build.sh, beside k6-insmod) attaches the
+# verified pack to a free loop device.
+K6LOOP=${USBPORT_K6LOOP:-/data/codex/bin/k6-loop}
 # Removable media can change under us between verifying and loading, so a set found on USB
 # is copied here and loaded from RAM: the bytes insmod gets are the bytes that verified.
 DONGLE_RAM_ROOT=${USBPORT_RAM_ROOT:-/var/volatile/k6-dongle}
@@ -151,8 +166,103 @@ mount_store() {
   return 0
 }
 
-# find_set: echo "<kind> <dir>" for the first location that holds this build's set and
-# verifies. Never echoes an unverified path.
+# The one dongle pack ID this image was built with: the SHA-256 of the pack file itself.
+dongle_pack_id() {
+  _pid=$(cat "$DONGLE_PACK_ID_FILE" 2>/dev/null) || return 1
+  case "$_pid" in
+    *[!0-9a-f]*|"") return 1 ;;
+  esac
+  [ "${#_pid}" -eq 64 ] || return 1
+  echo "$_pid"
+}
+
+# verify_pack FILE ID: a regular file (no symlink) whose SHA-256 is this build's pack ID.
+verify_pack() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  [ "$(sha_of "$1")" = "$2" ]
+}
+
+# find_pack ID: set PACK_KIND and PACK_FILE for the first location, in data -> usb -> cache
+# order, that holds a pack whose SHA-256 is this build's, and succeed. Never selects an
+# unverified path. Call it without a command substitution: it mounts mtd5 for the cache
+# location and records that in WE_MOUNTED_STORE.
+find_pack() {
+  _we=0
+  for _kind in data usb cache; do
+    case "$_kind" in
+      data) _root=$DONGLE_PACK_DATA_ROOT ;;
+      usb)  _root=$DONGLE_PACK_USB_ROOT ;;
+      cache)
+        [ -d "$DONGLE_PACK_CACHE_ROOT" ] || { mount_store && _we=1; } || continue
+        _root=$DONGLE_PACK_CACHE_ROOT ;;
+    esac
+    _file="$_root/$1/dongle.sqfs"
+    [ -f "$_file" ] && [ ! -L "$_file" ] || continue
+    if ! verify_pack "$_file" "$1"; then
+      log "dongle pack at $_kind does not verify; trying the next location"
+      continue
+    fi
+    if [ "$_kind" = usb ]; then
+      _ram="$DONGLE_PACK_RAM_ROOT/$1"
+      mkdir -p "$_ram" 2>/dev/null || { log "cannot create $_ram"; continue; }
+      cp "$_file" "$_ram/dongle.sqfs" 2>>"$LOG" || { log "cannot copy the dongle pack to RAM"; continue; }
+      if ! verify_pack "$_ram/dongle.sqfs" "$1"; then
+        log "the RAM copy of the dongle pack does not verify"
+        rm -f "$_ram/dongle.sqfs" 2>/dev/null
+        continue
+      fi
+      _file="$_ram/dongle.sqfs"
+    fi
+    WE_MOUNTED_STORE=$_we
+    PACK_KIND=$_kind
+    PACK_FILE=$_file
+    echo "$_kind $_file"
+    return 0
+  done
+  # Nothing selected: do not leave a read-only mtd5 mount behind.
+  [ "$_we" = 1 ] && umount "$STORE" 2>/dev/null || true
+  return 1
+}
+
+# pack_dir: mount the verified dongle pack read-only by loop and succeed with it mounted.
+# Nothing is mounted unless the pack's SHA-256 matched the ID compiled into this image.
+PACK_LOOP=
+PACK_MOUNTED=0
+PACK_KIND=
+PACK_FILE=
+WE_MOUNTED_STORE=0
+pack_dir() {
+  _pid=$(dongle_pack_id) || return 1
+  [ -x "$K6LOOP" ] || { log "no $K6LOOP; cannot mount the dongle pack by loop"; return 1; }
+  find_pack "$_pid" > /dev/null || { log "no verified dongle pack for this build in any location"; return 1; }
+  mkdir -p "$DONGLE_PACK_MNT" 2>/dev/null
+  _loop=$("$K6LOOP" attach "$PACK_FILE" 2>>"$LOG") || { log "k6-loop could not attach the verified dongle pack"; return 1; }
+  if ! mount -t squashfs -o ro,nodev,nosuid,noexec "$_loop" "$DONGLE_PACK_MNT" 2>>"$LOG"; then
+    log "the verified dongle pack could not be mounted read-only"
+    "$K6LOOP" detach "$_loop" 2>>"$LOG"
+    return 1
+  fi
+  PACK_LOOP=$_loop
+  PACK_MOUNTED=1
+  log "dongle pack $_pid verified on $PACK_KIND and mounted read-only"
+  return 0
+}
+
+# Undo whatever dongle_dir set up: the pack mount and its loop device, and any mtd5 mount.
+dongle_cleanup() {
+  if [ "$PACK_MOUNTED" = 1 ]; then
+    umount "$DONGLE_PACK_MNT" 2>/dev/null || true
+    [ -n "$PACK_LOOP" ] && "$K6LOOP" detach "$PACK_LOOP" 2>>"$LOG"
+    PACK_MOUNTED=0
+    PACK_LOOP=
+  fi
+  [ "$WE_MOUNTED_STORE" = 1 ] && umount "$STORE" 2>/dev/null || true
+  WE_MOUNTED_STORE=0
+}
+
+# find_set: set SET_KIND and SET_SRC for the first location that holds this build's set and
+# verifies, and succeed. Never selects an unverified path. Call it without a command
+# substitution: it mounts mtd5 for the cache location and records that in WE_MOUNTED_STORE.
 find_set() {
   _id=$(dongle_id) || { log "no trusted dongle set ID at $DONGLE_ID_FILE; refusing to load any set"; return 1; }
   _we_mounted=0
@@ -168,6 +278,9 @@ find_set() {
     [ -d "$_dir" ] || continue
     if verify_set "$_dir" "$_id"; then
       log "dongle set $_id verified on $_kind"
+      WE_MOUNTED_STORE=$_we_mounted
+      SET_KIND=$_kind
+      SET_SRC=$_dir
       echo "$_kind $_dir"
       return 0
     fi
@@ -179,12 +292,21 @@ find_set() {
   return 1
 }
 
-# dongle_dir: the verified directory to load from, RAM-backed when it came off USB.
+# dongle_dir: set DONGLE_SRC to the verified directory to load from and succeed: the pack
+# mounted read-only by loop when this build has one, else the extracted set (RAM-backed when
+# it came off USB). Call dongle_cleanup when done.
+SET_KIND=
+SET_SRC=
+DONGLE_SRC=
 dongle_dir() {
-  _found=$(find_set) || return 1
-  _kind=${_found%% *}; _src=${_found#* }
-  case "$_kind" in
-    data|cache) echo "$_src"; return 0 ;;
+  DONGLE_SRC=
+  if pack_dir; then
+    DONGLE_SRC=$DONGLE_PACK_MNT
+    return 0
+  fi
+  find_set > /dev/null || return 1
+  case "$SET_KIND" in
+    data|cache) DONGLE_SRC=$SET_SRC; return 0 ;;
   esac
   # USB: copy the verified set to RAM, then verify the copy, and load from the copy.
   _id=$(dongle_id) || return 1
@@ -194,13 +316,14 @@ dongle_dir() {
     mkdir -p "$_ram" 2>/dev/null || { log "cannot create $_ram"; return 1; }
     while read -r _h _name _extra; do
       case "$_name" in */*) mkdir -p "$_ram/${_name%/*}" 2>/dev/null ;; esac
-      cp "$_src/$_name" "$_ram/$_name" 2>>"$LOG" || { log "cannot copy $_name to RAM"; return 1; }
-    done < "$_src/SHA256SUMS"
-    cp "$_src/SHA256SUMS" "$_ram/SHA256SUMS" 2>>"$LOG" || return 1
+      cp "$SET_SRC/$_name" "$_ram/$_name" 2>>"$LOG" || { log "cannot copy $_name to RAM"; return 1; }
+    done < "$SET_SRC/SHA256SUMS"
+    cp "$SET_SRC/SHA256SUMS" "$_ram/SHA256SUMS" 2>>"$LOG" || return 1
     verify_set "$_ram" "$_id" || { log "the RAM copy of the dongle set does not verify"; rm -rf "$_ram" 2>/dev/null; return 1; }
     log "dongle set copied from USB to RAM and re-verified"
   fi
-  echo "$_ram"
+  DONGLE_SRC=$_ram
+  return 0
 }
 
 install_firmware() { # $1 = verified dongle dir: approved blobs (flat fw/), one-time copy-up
@@ -227,9 +350,8 @@ loaded() { grep -q "^$1 " /proc/modules 2>/dev/null; }
 load_group() {
   _group=$1
   is_k6 || return 0
-  _dir=$(dongle_dir) || return 1
-  _mounted=0
-  case "$_dir" in "$STORE"/*) _mounted=1 ;; esac
+  dongle_dir || return 1
+  _dir=$DONGLE_SRC
   install_firmware "$_dir"
   case "$_group" in
     eth)     _want="usbnet mii libphy phylink r8152 asix ax88179_178a cdc_ether cdc_ncm" ;;
@@ -279,7 +401,7 @@ load_group() {
     fi
     "$INSMOD" "$_dir/$_m" >> "$LOG" 2>&1 && log "loaded $_m" || log "load failed: $_m"
   done < "$_dir/load.list"
-  [ "$_mounted" = 1 ] && umount "$STORE" 2>/dev/null || true
+  dongle_cleanup
 }
 
 storage_mount() { # strictly optional sink: logs/backups/crash records; never executed from
@@ -560,6 +682,12 @@ case "${1:-status}" in
   role) role ;;
   status) echo "role=$(role)"; wifi_status_lines
           echo "dongle_id=$(dongle_id 2>/dev/null || echo none)"
-          dongle_dir 2>/dev/null || echo "dongle set: none verified" ;;
+          echo "dongle_pack_id=$(dongle_pack_id 2>/dev/null || echo none)"
+          if dongle_dir 2>/dev/null; then
+            echo "dongle set: verified at $DONGLE_SRC"
+            dongle_cleanup
+          else
+            echo "dongle set: none verified"
+          fi ;;
   *) echo "usage: $0 ensure-host|load eth|storage|wifi|wifi-promote|wifi-fallback|wifi-watchdog|wifi-status|ble|role|status" >&2; exit 2 ;;
 esac
