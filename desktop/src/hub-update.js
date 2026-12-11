@@ -311,7 +311,12 @@ async function updateHub({
     for (const m of status.matchAll(/^file (\S+) (\S+)$/gm)) current.set(m[2], m[1]);
     const differing = changedFiles(files, current);
     const changed = force ? [...files] : differing;
-    if (!changed.length) {
+    // Every file can match while the post-install wiring is missing (the
+    // rc2 Hub 1 half-install: files installed, Dropbear links destroyed,
+    // no SSH after reboot). That is not "already current": fall through
+    // and run apply with an empty plan, which finishes the wiring.
+    const wiringBroken = /^wiring broken$/m.test(status);
+    if (!changed.length && !wiringBroken) {
       return { ok: true, alreadyCurrent: true, total: files.length, message: `The hub already has Melodious ${target}'s software.` };
     }
     if (confirmChange && !(await confirmChange({ differing, total: files.length }))) {
@@ -322,7 +327,7 @@ async function updateHub({
 
     onStep(`Sending ${changed.length} file${changed.length === 1 ? "" : "s"} to the hub…`);
     for (const f of changed) await ssh(`cat > ${stage}/files/${f.name}`, { input: f.body });
-    const plan = changed.map((f) => `${f.md5} ${f.mode} ${f.reboot} ${f.name} ${f.dest}`).join("\n") + "\n";
+    const plan = changed.length ? changed.map((f) => `${f.md5} ${f.mode} ${f.reboot} ${f.name} ${f.dest}`).join("\n") + "\n" : "";
     await ssh(`cat > ${stage}/plan`, { input: Buffer.from(plan) });
 
     onStep("Installing on the hub…");
@@ -377,7 +382,9 @@ async function updateHub({
       version: version.version || null,
       total: files.length,
       replaced: changed.length,
-      message: `The hub was updated${rebooted ? " and restarted" : ""}. It reports Melodious ${runs}.`,
+      message: changed.length
+        ? `The hub was updated${rebooted ? " and restarted" : ""}. It reports Melodious ${runs}.`
+        : `The hub's missing setup was finished. It reports Melodious ${runs}.`,
     };
   } finally {
     if (stage && canRemoveStage) {

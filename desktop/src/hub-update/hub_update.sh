@@ -6,11 +6,13 @@
 # transaction (install_webui.py), done on the hub so it finishes even if the
 # phone drops off Wi-Fi:
 #   verify every staged file -> check RAM -> rollback copies in RAM ->
-#   bounded handoff backup in RAM -> replace files one at a time
-#   (<dest>.codex-new, verify, rename; codex_webui last) -> save the handoff
-#   backup to flash if space allows -> wiring -> restart services and
-#   health-check :8080 (roll back on failure), or reboot when boot scripts
-#   or plugins changed.
+#   bounded handoff backup in RAM -> reserve the wiring temp files ->
+#   replace files one at a time (<dest>.codex-new, verify, rename;
+#   codex_webui last) -> save the handoff backup to flash if space
+#   allows -> wiring (rename the reserved temps into place) -> restart
+#   services and health-check :8080 (roll back on failure), or reboot
+#   when boot scripts or plugins changed. Every exit path prints a
+#   RESULT line, including a shell exit trapped at the wiring step.
 # Low-flash hubs (#411): one file at a time keeps the peak at the largest
 # single file, not every new copy at once. If a write runs out of flash,
 # older backup generations are pruned to the newest one of each kind and
@@ -111,6 +113,29 @@ prune_backups_to_one() {
 # cache and reclaimable slab.
 usable_kb() { awk '/^MemFree:|^Inactive\(file\):|^SReclaimable:/ {s += $2} END {print s + 0}' "$R/proc/meminfo"; }
 size_of() { ls -l "$1" 2>/dev/null | awk '{print $5}'; }
+link_target_of() { ls -l "$1" 2>/dev/null | sed 's/.* -> //'; }
+
+# Temp names of the post-install wiring (see reserve_wiring in apply).
+# Swept at apply start and by the cleanup command, never by
+# cleanup_legacy: prune_backups_to_one re-runs that mid-install, after
+# the temps are reserved, and must not delete them.
+wiring_cleanup_temps() {
+  rm -f "$R/data/codex/bin/dropbear.codex-new-link" "$R/data/codex/bin/dropbearkey.codex-new-link" \
+        "$R/data/codex/repair_remote_maps.codex-new"
+}
+
+# Whether the post-install wiring is in place: both Dropbear links point
+# at dropbearmulti and it is executable. init.sh starts SSH only when
+# /data/codex/bin/dropbear is executable, so "broken" here means no SSH
+# after the next reboot even when every payload file is current (the
+# rc2 Hub 1 half-install). The app uses it to rerun apply for wiring
+# alone instead of reporting the hub already current.
+wiring_state() {
+  [ -x "$R/data/codex/bin/dropbearmulti" ] || { echo broken; return; }
+  [ "$(link_target_of "$R/data/codex/bin/dropbear")" = "dropbearmulti" ] || { echo broken; return; }
+  [ "$(link_target_of "$R/data/codex/bin/dropbearkey")" = "dropbearmulti" ] || { echo broken; return; }
+  echo ok
+}
 
 status() {
   cleanup_stale_stages
@@ -118,6 +143,7 @@ status() {
     if [ -f "$R$d" ]; then echo "file $(md5_of "$R$d") $d"; else echo "file absent $d"; fi
   done
   echo "memfree_kb $(usable_kb)"
+  echo "wiring $(wiring_state)"
   if [ -f "$R/data/codex/hub_id" ]; then echo "hub_id yes"; else echo "hub_id no"; fi
   if [ -f "$R/etc/melodious-off" ] || [ -f "$R/data/codex/melodious-off" ]; then echo "melodious off"; fi
 }
@@ -179,11 +205,19 @@ apply() {
   LOG=$S/log
   PLAN=$S/plan
   say() { echo "$*" >> "$LOG"; }
-  result() { say "RESULT $*"; }
+  _result_printed=""
+  result() { say "RESULT $*"; _result_printed=1; }
+  # No path out of apply may end without a RESULT line for the app: a
+  # failed redirection on a special builtin (:, ., exec, set...) exits a
+  # non-interactive shell at once, which is how the Hub 1 install died at
+  # the wiring step with the app waiting on a RESULT that never came. An
+  # EXIT trap still runs on that exit and files the failure. (kill -9
+  # cannot be trapped; a power loss keeps its staging for the rerun.)
+  trap 'if [ -z "$_result_printed" ]; then echo "RESULT failed The hub update stopped unexpectedly. Staging kept at $S for the installer." >> "$LOG" 2>/dev/null; fi' 0
   # The staged files and rollback copies sit in RAM. Drop them once a result
   # is final and nothing needs them, so a refused update doesn't leave them
   # behind (plan and log stay for the app). rollback-failed keeps them.
-  release_staging() { rm -rf "$S/files" "$S/rb" "$S/handoff"; }
+  release_staging() { rm -rf "$S/files" "$S/rb" "$S/handoff"; wiring_cleanup_temps; }
 
   rollback() {
     local ok dest name
@@ -218,7 +252,12 @@ apply() {
     fi
     if ! ps | grep '[d]ropbear' >/dev/null 2>&1; then /usr/sbin/dropbear -R -p 22; fi
     mkdir -p /cache/bin
-    ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard
+    # Temp name + rename, never ln -sf (which unlinks the working link
+    # before recreating it): a full flash keeps the old link.
+    rm -f /cache/bin/bthid_keyboard.codex-new-link
+    ln -s /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard.codex-new-link 2>/dev/null &&
+      mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null ||
+      rm -f /cache/bin/bthid_keyboard.codex-new-link
     /data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 &
     /data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 &
     # codex_androidtv's service loop restarts it with the new binary.
@@ -242,6 +281,51 @@ apply() {
       i=$((i + 1))
     done
     return 1
+  }
+
+  # Post-install wiring: the Dropbear links in /data/codex/bin and the
+  # repair_remote_maps flag codexactivity.lua reads after boot (and then
+  # deletes). Both are finished by renaming a pre-created temp name into
+  # place, so the working link/file is never unlinked first: on a full
+  # flash the old `ln -sf` destroyed both Dropbear links (no SSH after the
+  # next reboot) and the bare `: > flag` after it exited the shell with
+  # no RESULT. A link that is already right needs no temp at all, and a
+  # failed wiring step leaves every existing link and file untouched.
+  # Create the temp wiring files before the install loop: their flash
+  # nodes are the wiring's budget in the low-flash planner. If they do
+  # not fit, the caller prunes backup generations and retries while
+  # nothing is installed yet; the wiring step itself then needs no new
+  # flash nodes, only renames. A flag already present (repair pending)
+  # and links already correct reserve nothing.
+  reserve_wiring() {
+    mkdir -p "$R/data/codex/bin" "$R/etc/dropbear" "$R/home/root/.ssh" \
+             "$R/data/codexmqtt" "$R/pkg/codexactivity" "$R/pkg/codexmqtt" || return 1
+    for d in dropbear dropbearkey; do
+      if [ "$(link_target_of "$R/data/codex/bin/$d")" != "dropbearmulti" ]; then
+        rm -f "$R/data/codex/bin/$d.codex-new-link"
+        ln -s dropbearmulti "$R/data/codex/bin/$d.codex-new-link" || return 1
+      fi
+    done
+    if [ ! -f "$R/data/codex/repair_remote_maps" ]; then
+      rm -f "$R/data/codex/repair_remote_maps.codex-new"
+      cp /dev/null "$R/data/codex/repair_remote_maps.codex-new" || return 1
+    fi
+    return 0
+  }
+
+  # Rename the reserved temps into place. Any failure returns non-zero
+  # with the existing links and flag untouched.
+  apply_wiring() {
+    for d in dropbear dropbearkey; do
+      if [ "$(link_target_of "$R/data/codex/bin/$d")" != "dropbearmulti" ]; then
+        mv -f "$R/data/codex/bin/$d.codex-new-link" "$R/data/codex/bin/$d" || return 1
+      fi
+    done
+    if [ ! -f "$R/data/codex/repair_remote_maps" ]; then
+      mv -f "$R/data/codex/repair_remote_maps.codex-new" "$R/data/codex/repair_remote_maps" || return 1
+    fi
+    chmod 600 "$R/data/codexmqtt/config.json" 2>/dev/null
+    return 0
   }
 
   say "STEP checking"
@@ -333,9 +417,28 @@ apply() {
     fi
   }
 
-  say "STEP installing"
-  : > "$S/done"
+  # Budget the wiring before committing anything: create its temp files
+  # now, while pruning backups can still make room with nothing installed.
+  # Sweep temps a crashed earlier apply left first (cleanup_legacy is not
+  # used for this: it re-runs mid-install when pruning, after the reserve).
+  wiring_cleanup_temps
   pruned=0
+  if ! reserve_wiring; then
+    say "STEP pruning backup generations to the newest one (not enough flash for the setup files)"
+    prune_backups_to_one "$S"
+    pruned=1
+    if ! reserve_wiring; then
+      release_staging
+      result nothing-changed "The hub doesn't have enough free flash for the update's setup files, even after removing older backup generations. Free space on the hub (delete older backup generations, keeping the newest), then try the update again. Nothing changed."
+      return 1
+    fi
+  fi
+
+  say "STEP installing"
+  if ! cp /dev/null "$S/done"; then
+    result failed "Couldn't start the install record on the hub. Staging kept at $S for the installer."
+    return 1
+  fi
   while read md5 mode reboot name dest; do
     mkdir -p "$(dirname "$dest")"
     tier2=0
@@ -399,12 +502,23 @@ apply() {
   fi
   [ "$saved" = 0 ] && say "STEP handoff discarded (not enough flash to keep it on the hub)"
 
-  mkdir -p /data/codex/bin /etc/dropbear /home/root/.ssh /data/codexmqtt /pkg/codexactivity /pkg/codexmqtt
-  ln -sf dropbearmulti /data/codex/bin/dropbear
-  ln -sf dropbearmulti /data/codex/bin/dropbearkey
-  chmod 600 /data/codexmqtt/config.json 2>/dev/null
-  : > /data/codex/repair_remote_maps
-  /bin/busybox sync 2>/dev/null
+  # Finish the wiring from the reserved temp files (renames only, so a
+  # full flash cannot destroy the working Dropbear links). One
+  # prune-and-retry, then roll back with a RESULT either way. There is
+  # no sync to call afterwards: the stock BusyBox has no sync applet.
+  if ! apply_wiring; then
+    say "STEP pruning backup generations to the newest one (not enough flash for the setup files)"
+    prune_backups_to_one "$S"
+    if ! apply_wiring; then
+      if rollback; then
+        release_staging
+        result rolled-back "Couldn't finish setting up the hub software (the Dropbear SSH links), so it went back to its previous software. Free space on the hub, then try the update again."
+      else
+        result rollback-failed "Couldn't finish setting up the hub software and couldn't restore everything. Staging kept at $S for the installer."
+      fi
+      return 1
+    fi
+  fi
 
   if [ -n "$(awk '$3 == 1' "$PLAN")" ]; then
     result ok reboot
@@ -432,6 +546,6 @@ apply() {
 case "${1:-}" in
   status) shift; status "$@" ;;
   apply) apply "$2" ;;
-  cleanup) mkdir -p "$2"; : >> "$2/log"; cleanup_legacy "$2" ;;
+  cleanup) mkdir -p "$2"; [ -f "$2/log" ] || cp /dev/null "$2/log"; cleanup_legacy "$2"; wiring_cleanup_temps ;;
   *) echo "usage: $0 status <dest>... | apply <stage> | cleanup <stage>" >&2; exit 2 ;;
 esac

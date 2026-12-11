@@ -308,7 +308,9 @@ class FakeHub:
             backup = INST.HARMONY_NG_BACKUP_PREFIX + "20260101-000000"
             listing = "".join(f"lrwxrwxrwx 1 root root 18 Jan  1 00:00 {p} -> {t}\n" for p, t in links.items())
             self.set_file(backup + "/links.txt", listing.encode(), "644")
-            restore = "#!/bin/sh\n" + "".join(f"ln -sf '{t}' '{p}'\n" for p, t in links.items())
+            restore = "#!/bin/sh\n" + "".join(
+                f"rm -f '{p}.codex-new-link'; ln -s '{t}' '{p}.codex-new-link' && mv -f '{p}.codex-new-link' '{p}'\n"
+                for p, t in links.items())
             self.set_file(backup + "/restore.sh", restore.encode(), "755")
             for path in links:
                 self.symlinks.discard(path)
@@ -462,13 +464,13 @@ class FakeHub:
             target = shlex.split(c)[3]
             return (1, "", "") if target in self.fs else (0, "", "")
 
-        if c.startswith("mkdir -p") and "ln -sf dropbearmulti" in c:
+        if c.startswith("mkdir -p") and "ln -s dropbearmulti" in c and "wiring_ok" in c:
             if self.fail_wiring:
-                return 1, "", "simulated wiring failure"
+                return 0, "wiring_failed\n", "simulated wiring failure"
             self.events.append(("wiring",))
-            if f": > {INST.REPAIR_REMOTE_MAPS_FLAG}" in c:
+            if INST.REPAIR_REMOTE_MAPS_FLAG in c:
                 self.events.append(("repair_flag", INST.REPAIR_REMOTE_MAPS_FLAG))
-            return 0, "", ""
+            return 0, "wiring_ok\n", ""
 
         if c.startswith("mkdir -p"):
             self.events.append(("mkdir",))
@@ -2654,7 +2656,7 @@ class PythonInstallerHarmonyNg(unittest.TestCase):
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
         backup = INST.HARMONY_NG_BACKUP_PREFIX + "20260101-000000"
         self.assertIn(f"{self.NG_KEY_LINK} -> {self.NG_TARGET}", self.hub.fs[backup + "/links.txt"]["data"].decode())
-        self.assertIn(f"ln -sf '{self.NG_TARGET}' '{self.NG_KEY_LINK}'", self.hub.fs[backup + "/restore.sh"]["data"].decode())
+        self.assertIn(f"ln -s '{self.NG_TARGET}' '{self.NG_KEY_LINK}.codex-new-link' && mv -f '{self.NG_KEY_LINK}.codex-new-link' '{self.NG_KEY_LINK}'", self.hub.fs[backup + "/restore.sh"]["data"].decode())
         self.assertIn(f"harmony_ng_removed path={self.NG_KEY_LINK} target={self.NG_TARGET} backup={backup}", stdout)
         self.assertNotIn(self.NG_KEY_LINK, self.hub.symlinks)
         self.assertEqual(
@@ -4888,7 +4890,12 @@ class PowerShellStaticContract(unittest.TestCase):
         self.assertEqual(self.ps_scalar("VerdictValidation"), INST.VERDICT_VALIDATION)
         self.assertEqual(self.ps_scalar("RepairRemoteMapsFlag"), INST.REPAIR_REMOTE_MAPS_FLAG)
         wiring = self.text.split("function Invoke-PostWiring()", 1)[1].split("\nfunction ", 1)[0]
-        self.assertIn(": > $RepairRemoteMapsFlag;", wiring)
+        # The flag is written via a temp name + rename and the result is
+        # checked, never a bare `: >` on a special builtin (see install_webui.py).
+        self.assertIn("[ -f $RepairRemoteMapsFlag ]", wiring)
+        self.assertIn("wiring_ok", wiring)
+        self.assertNotIn(": > $RepairRemoteMapsFlag", wiring)
+        self.assertNotIn("ln -sf dropbearmulti", wiring)
 
     def test_multi_remote_parity(self):
         """[PS1 STATIC] -MultiRemote on|off mirrors --multi-remote: same
