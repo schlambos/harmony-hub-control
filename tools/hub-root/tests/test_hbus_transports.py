@@ -134,58 +134,99 @@ class HbusTransportTests(unittest.TestCase):
             with self.subTest(payload=junk):
                 self.assertIsNone(lan.parse_fw_status(junk))
 
-    def test_staged_ota_clear_uses_the_ungated_package_remove_command(self):
-        transport = Mock()
-        transport.call.return_value = lan.XmppResponse("", "200", "OK", "")
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertTrue(lan.clear_staged_ota(transport))
+    def test_fw_status_info_reports_wedged_5_and_busy_packages(self):
+        # The #377 field shape: status 5, nothing staged, packages idle.
+        wedged = '{"packageId":"","totalBytes":0,"packages":{"heos":{"status":0},"caseta":{"status":0}},"expectedStages":0,"status":5}'
+        info = lan.parse_fw_status_info(wedged)
+        self.assertEqual(info, {"status": 5, "package": "caseta", "busy_packages": []})
+        busy = '{"status":5,"packages":{"heos":{"status":1},"caseta":{"status":0}}}'
+        self.assertEqual(lan.parse_fw_status_info(busy)["busy_packages"], ["heos"])
+        self.assertIsNone(lan.parse_fw_status_info("not json"))
+
+    def _fw_info(self, status, busy=()):
+        return {"status": status, "package": "caseta", "busy_packages": list(busy)}
+
+    def test_settle_status_5_nothing_staged_uses_retry0_check(self):
+        # Regression for #377/@cascodigital and #402: status 5, packageId "",
+        # totalBytes 0, packageremove policy-denied (401.2). The settle must
+        # not touch packageremove or reboot; one impersonated check with
+        # retryCount 0 makes the engine run resetStatus() (5 -> 0).
+        transport = Mock(spec=lan.XmppTransport)
+        transport.call.return_value = lan.XmppResponse("", "200", "OK", "{\"status\":0}")
+        with patch.object(lan, "read_fw_status_info", side_effect=[self._fw_info(5), self._fw_info(0)]) as read, patch.object(lan, "reopen_xmpp_after_app_restart", side_effect=AssertionError), patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(lan.settle_fw_download_status(transport, "192.0.2.1", 5222))
         transport.call.assert_called_once_with(
-            "harmony.firmware?packageremove", {"name": "../../cache/tempOta*"}, 30
+            "setup.firmware?check",
+            {"caller": "packagemgr", "retryCount": 0, "package": ["caseta"]},
+            lan.FW_SETTLE_TIMEOUT,
         )
-        transport.call.return_value = lan.XmppResponse("", "500", "Error", "")
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertFalse(lan.clear_staged_ota(transport))
-        transport.call.side_effect = TimeoutError("no reply")
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertFalse(lan.clear_staged_ota(transport))
+        self.assertEqual(read.call_count, 2)
+        called_cmds = [c.args[0] for c in transport.call.call_args_list]
+        self.assertNotIn("harmony.firmware?packageremove", called_cmds)
 
-    def test_staged_ota_recovery_clears_and_restarts_for_status_4(self):
-        for status in (4, 5):
-            with self.subTest(status=status), patch.object(lan, "read_fw_status", return_value=status), patch.object(lan, "clear_staged_ota", return_value=True) as clear, patch.object(lan, "reopen_xmpp_after_app_restart") as restart, contextlib.redirect_stdout(io.StringIO()):
-                self.assertTrue(lan.recover_from_fw_download_203(Mock(), "192.0.2.1", 5222))
-            clear.assert_called_once()
-            restart.assert_called_once()
+    def test_settle_status_4_triggers_a_check_first(self):
+        # At 4 the settle call alone only restores 4, so a trigger check
+        # (retryCount 1) runs first; once the status reads 5 the settle lands.
+        transport = Mock(spec=lan.XmppTransport)
+        transport.call.return_value = lan.XmppResponse("", "200", "OK", "")
+        reads = [self._fw_info(4), self._fw_info(5), self._fw_info(0)]
+        with patch.object(lan, "read_fw_status_info", side_effect=reads), patch.object(lan, "reopen_xmpp_after_app_restart", side_effect=AssertionError), patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(lan.settle_fw_download_status(transport, "192.0.2.1", 5222))
+        retry_counts = [c.args[1]["retryCount"] for c in transport.call.call_args_list]
+        self.assertEqual(retry_counts, [1, 0])
 
-    def test_staged_ota_recovery_leaves_a_running_download_alone(self):
-        for status in (2, 0, 1, 3, None):
-            with self.subTest(status=status), patch.object(lan, "read_fw_status", return_value=status), patch.object(lan, "clear_staged_ota", side_effect=AssertionError) as clear, patch.object(lan, "reopen_xmpp_after_app_restart", side_effect=AssertionError), contextlib.redirect_stdout(io.StringIO()):
-                self.assertFalse(lan.recover_from_fw_download_203(Mock(), "192.0.2.1", 5222))
-            clear.assert_not_called()
+    def test_settle_leaves_a_running_download_and_settled_statuses_alone(self):
+        transport = Mock()
+        for status, expected in ((2, False), (0, True), (1, True), (3, True), (None, False)):
+            info = None if status is None else self._fw_info(status)
+            with self.subTest(status=status), patch.object(lan, "read_fw_status_info", return_value=info), patch.object(lan, "fw_firmware_check", side_effect=AssertionError), patch.object(lan, "reopen_xmpp_after_app_restart", side_effect=AssertionError), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(lan.settle_fw_download_status(transport, "192.0.2.1", 5222), expected)
 
-    def test_staged_ota_recovery_does_not_restart_when_the_clear_fails(self):
-        with patch.object(lan, "read_fw_status", return_value=4), patch.object(lan, "clear_staged_ota", return_value=False), patch.object(lan, "reopen_xmpp_after_app_restart", side_effect=AssertionError) as restart, contextlib.redirect_stdout(io.StringIO()):
-            self.assertFalse(lan.recover_from_fw_download_203(Mock(), "192.0.2.1", 5222))
-        restart.assert_not_called()
+    def test_settle_reports_busy_packages_when_resetstatus_cannot_settle(self):
+        adapter = lan.JsonRootTransport(Mock())
+        busy = self._fw_info(5, busy=("heos",))
+        with patch.object(lan, "read_fw_status_info", side_effect=[busy, busy]), patch.object(lan, "fw_firmware_check", return_value=True), patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertFalse(lan.settle_fw_download_status(adapter, "unused", 5222))
+        self.assertIn("heos", out.getvalue())
 
-    def test_persistent_203_clears_the_staged_update_then_opens_the_gate(self):
+    def test_settle_falls_back_to_one_restart_on_xmpp(self):
+        # First settle does not answer (check wedged in its service-discovery
+        # lookup): restart once, then settle while the boot check is in flight.
+        xmpp = Mock(spec=lan.XmppTransport)
+        reads = [self._fw_info(5), self._fw_info(5), self._fw_info(5), self._fw_info(0)]
+        with patch.object(lan, "read_fw_status_info", side_effect=reads), patch.object(lan, "fw_firmware_check", side_effect=[False, True]) as check, patch.object(lan, "reopen_xmpp_after_app_restart") as restart, patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(lan.settle_fw_download_status(xmpp, "192.0.2.1", 5222))
+        restart.assert_called_once()
+        self.assertEqual(check.call_count, 2)
+
+    def test_persistent_203_settles_then_opens_the_gate(self):
         xmpp = Mock(spec=lan.XmppTransport)
         closed = lan.XmppResponse("", "594", "production", "")
         opened = lan.XmppResponse("", "200", "OK", "1")
         err203 = SystemExit("write /etc/tdeenable failed: code=203 error=Firmware download in progress")
-        with patch.object(lan, "tde_readback", side_effect=[(False, closed), (False, closed), (True, opened)]), patch.object(lan, "log_put", side_effect=[err203, err203, None]) as put, patch.object(lan, "read_fw_status", return_value=4), patch.object(lan, "clear_staged_ota", return_value=True) as clear, patch.object(lan, "reopen_xmpp_after_app_restart") as restart, patch.object(lan, "collect_hub_ids", side_effect=AssertionError), patch.object(lan.time, "sleep"), patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 1), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(lan, "tde_readback", side_effect=[(False, closed), (False, closed), (True, opened)]), patch.object(lan, "log_put", side_effect=[err203, err203, None]) as put, patch.object(lan, "settle_fw_download_status", return_value=True) as settle, patch.object(lan, "collect_hub_ids", side_effect=AssertionError), patch.object(lan.time, "sleep"), patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 1), contextlib.redirect_stdout(io.StringIO()):
             lan.open_tde_gate(xmpp, "192.0.2.1", 5222, 8088, "domain", "")
-        clear.assert_called_once()
-        restart.assert_called_once()
+        settle.assert_called_once()
         self.assertEqual(put.call_count, 3)
+
+    def test_persistent_203_on_json_transport_also_settles(self):
+        # USB/POST root (JsonRootTransport) got no 203 recovery at all before;
+        # the settle needs no reboot, so it applies there too (#402 usb-root).
+        adapter = lan.JsonRootTransport(Mock())
+        closed = lan.XmppResponse("", "594", "production", "")
+        opened = lan.XmppResponse("", "200", "OK", "1")
+        err203 = SystemExit("write /etc/tdeenable failed: code=203 error=Firmware download in progress")
+        with patch.object(lan, "tde_readback", side_effect=[(False, closed), (False, closed), (True, opened)]), patch.object(lan, "log_put", side_effect=[err203, err203, None]), patch.object(lan, "settle_fw_download_status", return_value=True) as settle, patch.object(lan.time, "sleep"), patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 1), contextlib.redirect_stdout(io.StringIO()):
+            lan.open_tde_gate(adapter, "unused", 5222, 8088, "domain", "")
+        settle.assert_called_once()
 
     def test_persistent_203_on_a_running_download_keeps_the_old_guidance(self):
         xmpp = Mock(spec=lan.XmppTransport)
         closed = lan.XmppResponse("", "594", "production", "")
         err203 = SystemExit("write /etc/tdeenable failed: code=203 error=Firmware download in progress")
-        with patch.object(lan, "tde_readback", return_value=(False, closed)), patch.object(lan, "log_put", side_effect=err203), patch.object(lan, "read_fw_status", return_value=2), patch.object(lan, "clear_staged_ota", side_effect=AssertionError) as clear, patch.object(lan, "reopen_xmpp_after_app_restart") as restart, patch.object(lan, "collect_hub_ids", return_value=[]), patch.object(lan.time, "sleep"), patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 1), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+        with patch.object(lan, "tde_readback", return_value=(False, closed)), patch.object(lan, "log_put", side_effect=err203), patch.object(lan, "settle_fw_download_status", return_value=False), patch.object(lan, "reopen_xmpp_after_app_restart"), patch.object(lan, "collect_hub_ids", return_value=[]), patch.object(lan.time, "sleep"), patch.object(lan, "FW_DOWNLOAD_WAIT_ATTEMPTS", 1), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx:
             lan.open_tde_gate(xmpp, "192.0.2.1", 5222, 8088, "domain", "")
-        clear.assert_not_called()
-        self.assertIn("no factory reset is needed for 203", str(ctx.exception))
+        self.assertIn("no factory reset is needed for 203", str(ctx.exception).lower())
 
     def test_fw_download_203_marker_write_waits_and_retries(self):
         adapter = lan.JsonRootTransport(Mock())
@@ -207,7 +248,7 @@ class HbusTransportTests(unittest.TestCase):
         self.assertIn("203", msg)
         self.assertIn("setup.firmware?status", msg)
         self.assertIn("tempOta", msg)
-        self.assertIn("no factory reset is needed for 203", msg)
+        self.assertIn("no factory reset is needed for 203", msg.lower())
 
     def test_empty_marker_still_empty_reports_gate_open(self):
         adapter = lan.JsonRootTransport(Mock())
