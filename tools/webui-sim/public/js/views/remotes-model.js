@@ -706,3 +706,245 @@ export function keyComparison(config, remote, others = []) {
       };
     });
 }
+
+/* -- Remote setup diagnostics -------------------------------------------------
+   GET /api/remotes/diagnostics answers with the hub's saved setup (read
+   without ever returning an id or a credential), what the paired remotes are,
+   what the 5-minute capture is doing, and a plain-English verdict the hub works
+   out from both. These turn that answer into rows, a status line, a polling
+   rule and the file people attach to an issue (#422, #380, #278). The hub masks
+   every line before it is kept; buildDiagnosticsReport() masks once more. */
+
+/** What the page tells someone to do, in order. */
+export const DIAGNOSTICS_STEPS = [
+  "Click Start.",
+  "Lift the paired remote off its powered cradle for 15 seconds, then set it back on the cradle near the hub.",
+  "Watch the live status and the verdict. They update by themselves, and the check ends early if you click Stop.",
+];
+
+/** How often the page reads the capture while it runs. */
+export const DIAGNOSTICS_POLL_MS = 2000;
+
+/* Verdict code -> how the page shows it. An unknown code (a newer hub) is
+   shown with the hub's own words and the neutral tone. */
+const VERDICT_TONES = {
+  ready: "info",
+  waiting: "pending",
+  waiting_for_sync: "pending",
+  syncing: "pending",
+  completed: "ok",
+  never_asked: "warn",
+  stopped_before_sync: "warn",
+  sync_unfinished: "warn",
+  no_screen_remote: "warn",
+  account_conflict: "error",
+  hub_state_invalid: "error",
+  fetch_failed: "error",
+};
+
+export const DIAGNOSTICS_VERDICT_CODES = Object.keys(VERDICT_TONES);
+
+/**
+ * The verdict box: { code, tone, title, detail, pending }. `tone` is one of
+ * ok, info, pending, warn, error; `pending` is true while the check is still
+ * waiting on the remote. Null when the hub sent no verdict.
+ */
+export function diagnosticsVerdict(snapshot) {
+  const v = snapshot?.verdict;
+  if (!v || typeof v !== "object" || !v.code) return null;
+  const tone = VERDICT_TONES[v.code] ?? "info";
+  return {
+    code: String(v.code),
+    tone,
+    title: String(v.title || "Result"),
+    detail: String(v.detail || ""),
+    pending: tone === "pending",
+  };
+}
+
+const modeRow = {
+  number3: ["3", "ok"],
+  string3: ["The text \"3\", but a remote needs the number 3", "error"],
+  missing: ["Not set", "error"],
+  other: ["Not 3", "error"],
+};
+
+function remotesRow(checks) {
+  const r = checks?.remotes;
+  if (!r) return { key: "remotes", label: "Paired remotes", value: "Not read", tone: "muted" };
+  if (r.pairingOpen) return { key: "remotes", label: "Paired remotes", value: "A pairing window is open, so the list was not read", tone: "muted" };
+  if (r.skipped) return { key: "remotes", label: "Paired remotes", value: "Not read while the check runs", tone: "muted" };
+  if (!r.read) return { key: "remotes", label: "Paired remotes", value: "The hub's radio did not answer", tone: "warn" };
+  const paired = Array.isArray(r.paired) ? r.paired : [];
+  if (!paired.length) return { key: "remotes", label: "Paired remotes", value: "None", tone: "warn" };
+  const names = paired.map((p) => `${remoteKind(p.equadId, p.skinId).short} (slot ${p.slot})`).join(", ");
+  const screens = paired.filter((p) => remoteKind(p.equadId, p.skinId).role === "screen").length;
+  return {
+    key: "remotes",
+    label: "Paired remotes",
+    value: screens ? names : `${names}. None has a screen, and only a remote with a screen asks for its setup`,
+    tone: screens ? "ok" : "warn",
+  };
+}
+
+/**
+ * The instant checks as rows: { key, label, value, tone } with tone ok, warn,
+ * error or muted (not read). `checks` is the snapshot's `checks` member.
+ */
+export function diagnosticsChecks(snapshot) {
+  const c = snapshot?.checks ?? {};
+  const prefs = c.preferences ?? {};
+  const digest = c.statedigest ?? {};
+  const context = c.context ?? {};
+  const rows = [remotesRow(c)];
+  if (c.multiRemote) {
+    rows.push({ key: "multiRemote", label: "Multiple remotes of one model", value: c.multiRemote.active ? "On" : c.multiRemote.enabled ? "On after a restart" : "Off", tone: "muted" });
+  }
+  if (c.twoScreen) {
+    const text = { on: "On", off: "Off", once: "On for the next start", serial: "On (serial)", "serial-once": "On for the next start (serial)" }[c.twoScreen] ?? String(c.twoScreen);
+    rows.push({ key: "twoScreen", label: "Two remotes with a screen", value: text, tone: "muted" });
+  }
+  if (!prefs.read) {
+    rows.push({ key: "mode", label: "Setup mode", value: "Not read", tone: "muted" });
+  } else {
+    const [text, tone] = modeRow[prefs.mode] ?? ["Unknown", "muted"];
+    rows.push({ key: "mode", label: "Setup mode", value: text, tone });
+    rows.push({
+      key: "accountId", label: "Account id",
+      value: prefs.accountId === "present" ? "Present" : "Missing",
+      tone: prefs.accountId === "present" ? "ok" : "error",
+    });
+    const discovery = { stock: ["Stock address", "ok"], custom: ["Not the stock address", "error"], missing: ["Missing", "error"] }[prefs.discoveryServer] ?? ["Unknown", "muted"];
+    rows.push({ key: "discoveryServer", label: "Discovery server", value: discovery[0], tone: discovery[1] });
+  }
+  if (!digest.read) {
+    rows.push({ key: "setupComplete", label: "Setup complete flag", value: "Not read", tone: "muted" });
+  } else {
+    const ok = digest.isSetupComplete === "true";
+    rows.push({
+      key: "setupComplete", label: "Setup complete flag",
+      value: ok ? "Set" : digest.isSetupComplete === "false" ? "Not set: a remote will not sync" : "Missing: a remote will not sync",
+      tone: ok ? "ok" : "error",
+    });
+  }
+  if (context.present === undefined) {
+    rows.push({ key: "context", label: "Context file", value: "Not read", tone: "muted" });
+  } else if (!context.present) {
+    rows.push({ key: "context", label: "Context file", value: "Missing", tone: "error" });
+  } else {
+    rows.push({
+      key: "context", label: "Context file",
+      value: context.indexed ? "Present and listed in the resource index" : "Present, but not listed in the resource index",
+      tone: context.indexed ? "ok" : "error",
+    });
+    rows.push({
+      key: "setupSession", label: "Setup session",
+      value: context.setupSessionType0 === "yes" ? "Type 0" : context.setupSessionType0 === "no" ? "Not type 0" : "Not read",
+      tone: context.setupSessionType0 === "yes" ? "ok" : context.setupSessionType0 === "no" ? "error" : "muted",
+    });
+  }
+  return rows;
+}
+
+const clock = (seconds) => {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+
+function plural(n, one, many) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+/**
+ * The capture's live status: { running, state, text }. `running` is what the
+ * page keys polling and the Start / Stop buttons on.
+ */
+export function diagnosticsCaptureStatus(snapshot) {
+  const cap = snapshot?.capture;
+  if (!cap) return { running: false, state: "unknown", text: "" };
+  const kept = plural(Number(cap.lines) || 0, "line", "lines");
+  switch (cap.state) {
+    case "running":
+      return { running: true, state: "running", text: `Checking, ${clock(cap.remainingSeconds)} left, ${kept} kept` };
+    case "stopped":
+      return { running: false, state: "stopped", text: `Stopped after ${clock(cap.elapsedSeconds)}, ${kept} kept` };
+    case "timeout":
+      return { running: false, state: "timeout", text: `Finished after ${clock(cap.elapsedSeconds)}, ${kept} kept` };
+    case "done":
+      return { running: false, state: "done", text: `Finished early after ${clock(cap.elapsedSeconds)}, because the remote's sync ended, ${kept} kept` };
+    case "capped":
+      return { running: false, state: "capped", text: `Stopped early: the capture reached its ${Math.round((Number(cap.maxBytes) || 65536) / 1024)} KiB limit, ${kept} kept` };
+    case "error":
+      return { running: false, state: "error", text: `The capture ended early, ${kept} kept` };
+    default:
+      return { running: false, state: "idle", text: "No check has run since the hub started." };
+  }
+}
+
+/** Milliseconds until the page reads the capture again, or null when it need not. */
+export function diagnosticsPollDelay(snapshot) {
+  return snapshot?.capture?.state === "running" ? DIAGNOSTICS_POLL_MS : null;
+}
+
+/* The last line of defence for the file people attach: the hub has already
+   masked every line twice, this masks emails, MAC and IPv4 addresses and
+   link-local IPv6 addresses once more, so a hub that got it wrong still
+   cannot put one into a report. */
+export function maskLine(line) {
+  return String(line ?? "")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/g, "<email>")
+    .replace(/(?<![0-9A-Fa-f:-])[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])/g, "<mac>")
+    .replace(/(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\d|\.\d)/g, (all, a, b, c, d) => {
+      if (Number(a) === 127 || [a, b, c, d].some((o) => Number(o) > 255)) return all;
+      return "<ip>";
+    })
+    .replace(/(?<![0-9A-Fa-f:])fe80:[0-9A-Fa-f:]*/gi, "<ip>");
+}
+
+const pad = (n) => String(n).padStart(2, "0");
+
+/** melodious-remote-setup-YYYYMMDD-HHMMSS.txt, in UTC. */
+export function diagnosticsReportFilename(now = new Date()) {
+  const d = now;
+  return `melodious-remote-setup-${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}.txt`;
+}
+
+/**
+ * The file to attach to a GitHub issue: { filename, text }. Plain text with
+ * the hub version and firmware, the instant checks, the verdict and the
+ * captured lines. `snapshot` is a GET /api/remotes/diagnostics?lines=1 answer.
+ * Nothing in it is an id, a credential, an address or a name: the hub masks
+ * the lines and this masks them again; the checks hold only words.
+ */
+export function buildDiagnosticsReport(snapshot, { now = new Date() } = {}) {
+  const verdict = diagnosticsVerdict(snapshot);
+  const status = diagnosticsCaptureStatus(snapshot);
+  const rows = diagnosticsChecks(snapshot);
+  const lines = (Array.isArray(snapshot?.lines) ? snapshot.lines : []).map(maskLine).filter(Boolean);
+  const out = [
+    "Melodious remote setup diagnostics",
+    `Created: ${now.toISOString()}`,
+    `Melodious on the hub: ${maskLine(snapshot?.melodious ?? "unknown")}`,
+    `Hub firmware: ${maskLine(snapshot?.firmware ?? "unknown")}`,
+    "",
+    `Verdict: ${verdict ? verdict.title : "none"}${verdict ? ` (${verdict.code})` : ""}`,
+  ];
+  if (verdict?.detail) out.push(maskLine(verdict.detail));
+  out.push("", "Hub checks");
+  for (const row of rows) out.push(`  ${row.label}: ${maskLine(row.value)}`);
+  out.push("", "Capture", `  ${status.text || "No capture"}`);
+  const events = snapshot?.events;
+  if (events) {
+    out.push(`  Remote asked for its setup: ${events.asked ? "yes" : "no"}`);
+    out.push(`  Hub answered: ${events.answered ? "yes" : "no"}`);
+    out.push(`  Sync started: ${events.syncStarted ? "yes" : "no"}, ended: ${events.syncEnded ? "yes" : "no"}`);
+    out.push(`  Failed requests: ${Number(events.failed) || 0}, radio link losses: ${Number(events.linkLoss) || 0}`);
+  }
+  out.push(
+    "",
+    "Captured log lines (masked on the hub: email addresses, Wi-Fi names and passwords, MAC and IP addresses, account, remote and webhook ids, serial numbers)",
+    ...(lines.length ? lines : ["(none)"]),
+    "",
+  );
+  return { filename: diagnosticsReportFilename(now), text: out.join("\n") };
+}

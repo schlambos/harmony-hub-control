@@ -2,11 +2,21 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
+  DIAGNOSTICS_POLL_MS,
+  DIAGNOSTICS_STEPS,
+  DIAGNOSTICS_VERDICT_CODES,
   PAIRING_STEPS,
   RF_SLOTS,
   SCREEN_PROVISIONING_STEPS,
   activityButtonsSaveOutcome,
   buildActivityButtonsMapList,
+  buildDiagnosticsReport,
+  diagnosticsCaptureStatus,
+  diagnosticsChecks,
+  diagnosticsPollDelay,
+  diagnosticsReportFilename,
+  diagnosticsVerdict,
+  maskLine,
   keyComparison,
   pairOutcome,
   parseRfInfo,
@@ -454,5 +464,229 @@ describe("pairedMessage", () => {
     assert.match(pairedMessage(pairOutcome({ ...same, pair: pairReply(1, "16414") })), /already paired/);
     assert.equal(pairedMessage(pairOutcome({ ...same, pair: JSON.stringify({ id: 1, code: 500 }) })), "");
     assert.equal(pairedMessage(null), "");
+  });
+});
+
+/* -- Remote setup diagnostics -------------------------------------------------- */
+
+const diagSnapshot = (overrides = {}) => ({
+  ok: true,
+  melodious: "2.6.0-rc1",
+  firmware: "4.15.600",
+  checks: {
+    remotes: { read: true, pairingOpen: false, paired: [{ slot: 1, equadId: "16414", skinId: "0" }, { slot: 2, equadId: "16417", skinId: "112" }], screenRemotes: 1 },
+    multiRemote: { enabled: false, active: false },
+    twoScreen: "off",
+    preferences: { read: true, mode: "number3", accountId: "present", discoveryServer: "stock" },
+    statedigest: { read: true, isSetupComplete: "true", mode: "number3", accountId: "present", discoveryServer: "stock" },
+    context: { present: true, indexed: true, setupSessionType0: "yes" },
+  },
+  capture: { state: "idle", startedAt: 0, elapsedSeconds: 0, maxSeconds: 300, remainingSeconds: 300, bytes: 0, maxBytes: 65536, lines: 0, markerSeen: false },
+  events: { asked: false, answered: false, syncStarted: false, syncEnded: false, failed: 0, linkLoss: 0, linkEstablished: 0 },
+  verdict: { code: "ready", title: "The hub's setup looks right", detail: "Start the check." },
+  ...overrides,
+});
+const withChecks = (patch) => diagSnapshot({ checks: { ...diagSnapshot().checks, ...patch } });
+const row = (snapshot, key) => diagnosticsChecks(snapshot).find((r) => r.key === key);
+
+describe("diagnostics steps", () => {
+  it("tell the person what to do, in order", () => {
+    assert.equal(DIAGNOSTICS_STEPS.length, 3);
+    assert.match(DIAGNOSTICS_STEPS[0], /Start/);
+    assert.match(DIAGNOSTICS_STEPS[1], /15 seconds/);
+    assert.match(DIAGNOSTICS_STEPS[1], /powered cradle/);
+    assert.match(DIAGNOSTICS_STEPS[2], /Stop/);
+  });
+});
+
+describe("diagnosticsVerdict", () => {
+  const tones = {
+    ready: "info",
+    waiting: "pending",
+    waiting_for_sync: "pending",
+    syncing: "pending",
+    completed: "ok",
+    never_asked: "warn",
+    stopped_before_sync: "warn",
+    sync_unfinished: "warn",
+    no_screen_remote: "warn",
+    account_conflict: "error",
+    hub_state_invalid: "error",
+    fetch_failed: "error",
+  };
+  it("has a tone for every verdict the hub can send, and no others", () => {
+    assert.deepEqual([...DIAGNOSTICS_VERDICT_CODES].sort(), Object.keys(tones).sort());
+  });
+  for (const [code, tone] of Object.entries(tones)) {
+    it(`shows ${code} as ${tone} with the hub's own words`, () => {
+      const v = diagnosticsVerdict(diagSnapshot({ verdict: { code, title: `Title for ${code}`, detail: `Detail for ${code}.` } }));
+      assert.deepEqual(v, { code, tone, title: `Title for ${code}`, detail: `Detail for ${code}.`, pending: tone === "pending" });
+    });
+  }
+  it("shows a verdict from a newer hub neutrally, and nothing when there is none", () => {
+    const v = diagnosticsVerdict(diagSnapshot({ verdict: { code: "something_new", title: "New thing", detail: "Words." } }));
+    assert.equal(v.tone, "info");
+    assert.equal(v.title, "New thing");
+    assert.equal(diagnosticsVerdict(diagSnapshot({ verdict: undefined })), null);
+    assert.equal(diagnosticsVerdict(diagSnapshot({ verdict: { title: "No code" } })), null);
+    assert.equal(diagnosticsVerdict(null), null);
+    assert.equal(diagnosticsVerdict(diagSnapshot({ verdict: { code: "ready" } })).title, "Result");
+  });
+});
+
+describe("diagnosticsChecks", () => {
+  it("marks a sound hub ok all the way down", () => {
+    const rows = diagnosticsChecks(diagSnapshot());
+    assert.deepEqual(rows.filter((r) => r.tone === "error" || r.tone === "warn"), []);
+    assert.equal(row(diagSnapshot(), "remotes").value, "Smart Control (slot 1), 950 (slot 2)");
+    assert.equal(row(diagSnapshot(), "mode").value, "3");
+    assert.equal(row(diagSnapshot(), "context").value, "Present and listed in the resource index");
+    assert.equal(row(diagSnapshot(), "setupSession").value, "Type 0");
+  });
+  it("flags each way the saved setup can be wrong", () => {
+    assert.equal(row(withChecks({ preferences: { read: true, mode: "string3", accountId: "present", discoveryServer: "stock" } }), "mode").tone, "error");
+    assert.match(row(withChecks({ preferences: { read: true, mode: "string3", accountId: "present", discoveryServer: "stock" } }), "mode").value, /text "3"/);
+    assert.equal(row(withChecks({ preferences: { read: true, mode: "missing", accountId: "present", discoveryServer: "stock" } }), "mode").value, "Not set");
+    assert.equal(row(withChecks({ preferences: { read: true, mode: "other", accountId: "present", discoveryServer: "stock" } }), "mode").value, "Not 3");
+    assert.deepEqual(row(withChecks({ preferences: { read: true, mode: "number3", accountId: "missing", discoveryServer: "stock" } }), "accountId"),
+      { key: "accountId", label: "Account id", value: "Missing", tone: "error" });
+    assert.equal(row(withChecks({ preferences: { read: true, mode: "number3", accountId: "present", discoveryServer: "custom" } }), "discoveryServer").value, "Not the stock address");
+    assert.equal(row(withChecks({ preferences: { read: true, mode: "number3", accountId: "present", discoveryServer: "missing" } }), "discoveryServer").tone, "error");
+    assert.match(row(withChecks({ statedigest: { read: true, isSetupComplete: "false" } }), "setupComplete").value, /Not set: a remote will not sync/);
+    assert.match(row(withChecks({ statedigest: { read: true, isSetupComplete: "unknown" } }), "setupComplete").value, /Missing/);
+    assert.equal(row(withChecks({ context: { present: false, indexed: false, setupSessionType0: "unknown" } }), "context").value, "Missing");
+    assert.equal(row(withChecks({ context: { present: true, indexed: false, setupSessionType0: "yes" } }), "context").tone, "error");
+    assert.equal(row(withChecks({ context: { present: true, indexed: true, setupSessionType0: "no" } }), "setupSession").tone, "error");
+  });
+  it("says so when a file was not read, instead of calling it fine", () => {
+    const snap = withChecks({ preferences: { read: false }, statedigest: { read: false }, context: {} });
+    assert.equal(row(snap, "mode").tone, "muted");
+    assert.equal(row(snap, "setupComplete").tone, "muted");
+    assert.equal(row(snap, "context").tone, "muted");
+  });
+  it("covers the radio: no remote with a screen, none, not answering, a pairing window, skipped during a check", () => {
+    const only = (paired) => withChecks({ remotes: { read: true, pairingOpen: false, paired, screenRemotes: 0 } });
+    assert.equal(row(only([{ slot: 1, equadId: "16414", skinId: "0" }]), "remotes").tone, "warn");
+    assert.match(row(only([{ slot: 1, equadId: "16414", skinId: "0" }]), "remotes").value, /None has a screen/);
+    assert.equal(row(only([]), "remotes").value, "None");
+    assert.equal(row(withChecks({ remotes: { read: false, pairingOpen: false } }), "remotes").tone, "warn");
+    assert.match(row(withChecks({ remotes: { read: false, pairingOpen: true } }), "remotes").value, /pairing window/);
+    assert.match(row(withChecks({ remotes: { read: false, pairingOpen: false, skipped: true } }), "remotes").value, /while the check runs/);
+    assert.equal(row(diagSnapshot({ checks: {} }), "remotes").value, "Not read");
+  });
+  it("reports multiple remotes and two screen remotes in words", () => {
+    assert.equal(row(diagSnapshot(), "multiRemote").value, "Off");
+    assert.equal(row(withChecks({ multiRemote: { enabled: true, active: true } }), "multiRemote").value, "On");
+    assert.equal(row(withChecks({ multiRemote: { enabled: true, active: false } }), "multiRemote").value, "On after a restart");
+    assert.equal(row(withChecks({ twoScreen: "on" }), "twoScreen").value, "On");
+    assert.equal(row(withChecks({ twoScreen: "once" }), "twoScreen").value, "On for the next start");
+  });
+});
+
+describe("diagnosticsCaptureStatus", () => {
+  const cap = (over) => diagSnapshot({ capture: { ...diagSnapshot().capture, ...over } });
+  it("describes each state of the capture", () => {
+    assert.deepEqual(diagnosticsCaptureStatus(cap({ state: "running", remainingSeconds: 252, lines: 14 })),
+      { running: true, state: "running", text: "Checking, 4:12 left, 14 lines kept" });
+    assert.deepEqual(diagnosticsCaptureStatus(cap({ state: "stopped", elapsedSeconds: 61, lines: 1 })),
+      { running: false, state: "stopped", text: "Stopped after 1:01, 1 line kept" });
+    assert.equal(diagnosticsCaptureStatus(cap({ state: "timeout", elapsedSeconds: 300, lines: 0 })).text, "Finished after 5:00, 0 lines kept");
+    assert.deepEqual(diagnosticsCaptureStatus(cap({ state: "done", elapsedSeconds: 72, lines: 18 })),
+      { running: false, state: "done", text: "Finished early after 1:12, because the remote's sync ended, 18 lines kept" });
+    assert.equal(diagnosticsCaptureStatus(cap({ state: "capped", lines: 480 })).text, "Stopped early: the capture reached its 64 KiB limit, 480 lines kept");
+    assert.equal(diagnosticsCaptureStatus(cap({ state: "error", lines: 3 })).text, "The capture ended early, 3 lines kept");
+    assert.equal(diagnosticsCaptureStatus(cap({ state: "idle" })).running, false);
+    assert.deepEqual(diagnosticsCaptureStatus(undefined), { running: false, state: "unknown", text: "" });
+  });
+});
+
+describe("diagnosticsPollDelay", () => {
+  it("polls only while the capture runs", () => {
+    const cap = (state) => diagSnapshot({ capture: { ...diagSnapshot().capture, state } });
+    assert.equal(diagnosticsPollDelay(cap("running")), DIAGNOSTICS_POLL_MS);
+    for (const state of ["idle", "stopped", "timeout", "done", "capped", "error"]) assert.equal(diagnosticsPollDelay(cap(state)), null, state);
+    assert.equal(diagnosticsPollDelay(null), null);
+    assert.equal(diagnosticsPollDelay(undefined), null);
+  });
+  it("is slow enough not to crowd the hub", () => {
+    assert.ok(DIAGNOSTICS_POLL_MS >= 1500);
+  });
+});
+
+describe("maskLine", () => {
+  it("masks an email, a MAC, an IPv4 and a link-local IPv6 address", () => {
+    assert.equal(maskLine("a person@example.invalid b"), "a <email> b");
+    assert.equal(maskLine("with 02:00:5e:10:20:30 and 02-00-5E-10-20-31."), "with <mac> and <mac>.");
+    assert.equal(maskLine("from 192.0.2.44:8088 to 10.1.2.3"), "from <ip>:8088 to <ip>");
+    assert.equal(maskLine("via fe80::1c2d:3eff:fe4f:5061 up"), "via <ip> up");
+  });
+  it("leaves what is not one alone", () => {
+    for (const keep of ["127.0.0.1", "10.0.0.256", "1.2.3", "4.15.330", "version 1.2.3.4.5", "at 09:15:02.101", "mode=3 accountId=present discoveryServer=stock isSetupComplete=true replyCode=200", "<ip> <mac> <email>"]) {
+      assert.equal(maskLine(keep), keep);
+    }
+    assert.equal(maskLine(undefined), "");
+  });
+});
+
+describe("buildDiagnosticsReport", () => {
+  const now = new Date(Date.UTC(2026, 11, 11, 9, 5, 7));
+  const lines = [
+    "Dec 11 09:15:02.105 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ]",
+    "Dec 11 09:15:02.109 hubhost user.notice luaworks[326]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200",
+  ];
+  const stopped = diagSnapshot({
+    capture: { ...diagSnapshot().capture, state: "stopped", elapsedSeconds: 142, lines: 2 },
+    events: { asked: true, answered: true, syncStarted: false, syncEnded: false, failed: 0, linkLoss: 1, linkEstablished: 1 },
+    verdict: { code: "stopped_before_sync", title: "The hub answered, then the remote stopped", detail: "The remote asked for its setup and the hub answered." },
+    lines,
+  });
+  it("holds the version, firmware, checks, verdict, capture and lines", () => {
+    const { filename, text } = buildDiagnosticsReport(stopped, { now });
+    assert.equal(filename, "melodious-remote-setup-20261211-090507.txt");
+    assert.match(text, /^Melodious remote setup diagnostics\nCreated: 2026-12-11T09:05:07\.000Z\n/);
+    assert.match(text, /Melodious on the hub: 2\.6\.0-rc1\nHub firmware: 4\.15\.600/);
+    assert.match(text, /Verdict: The hub answered, then the remote stopped \(stopped_before_sync\)\nThe remote asked for its setup and the hub answered\./);
+    assert.match(text, /Hub checks\n {2}Paired remotes: Smart Control \(slot 1\), 950 \(slot 2\)\n/);
+    assert.match(text, / {2}Setup mode: 3\n/);
+    assert.match(text, /Capture\n {2}Stopped after 2:22, 2 lines kept\n {2}Remote asked for its setup: yes\n {2}Hub answered: yes\n {2}Sync started: no, ended: no\n {2}Failed requests: 0, radio link losses: 1\n/);
+    for (const line of lines) assert.ok(text.includes(line), line);
+    assert.ok(text.endsWith("\n"));
+  });
+  it("masks a private value even if the hub let one through", () => {
+    const leaked = diagSnapshot({
+      lines: ["wlan0 02:00:5e:10:20:30 from person@example.invalid via 192.0.2.44 and 127.0.0.1", "fe80::1c2d:3eff:fe4f:5061"],
+      firmware: "4.15.600 on 198.51.100.7",
+    });
+    const { text } = buildDiagnosticsReport(leaked, { now });
+    for (const secret of ["02:00:5e:10:20:30", "person@example.invalid", "192.0.2.44", "198.51.100.7", "fe80::1c2d"]) {
+      assert.ok(!text.includes(secret), `${secret} reached the report`);
+    }
+    assert.ok(text.includes("<mac> from <email> via <ip> and 127.0.0.1"));
+  });
+  it("reads only the fields it knows, so a stray id or credential in the answer cannot reach the file", () => {
+    const hostile = diagSnapshot();
+    hostile.checks.remotes.paired[0].rfid = "RFID-1234567";
+    hostile.checks.preferences.authToken = "SECRETTOKEN";
+    hostile.checks.preferences.rawAccountId = "ACCT-987654";
+    hostile.checks.statedigest.discoveryUri = "https://example.invalid/private";
+    hostile.hubId = "HUB-ID-555";
+    hostile.verdict = { ...hostile.verdict, accountId: "ACCT-987654" };
+    const { text } = buildDiagnosticsReport(hostile, { now });
+    for (const secret of ["RFID-1234567", "SECRETTOKEN", "ACCT-987654", "example.invalid/private", "HUB-ID-555"]) {
+      assert.ok(!text.includes(secret), `${secret} reached the report`);
+    }
+  });
+  it("says so when no lines were kept, and when there is no verdict", () => {
+    const { text } = buildDiagnosticsReport(diagSnapshot({ verdict: undefined }), { now });
+    assert.match(text, /Verdict: none\n/);
+    assert.match(text, /\(none\)\n$/);
+  });
+  it("stands up to an empty answer", () => {
+    const { text } = buildDiagnosticsReport({}, { now });
+    assert.match(text, /Melodious on the hub: unknown/);
+    assert.match(text, /No capture/);
+  });
+  it("names the file for the UTC time it was made", () => {
+    assert.equal(diagnosticsReportFilename(new Date(Date.UTC(2027, 0, 2, 3, 4, 5))), "melodious-remote-setup-20270102-030405.txt");
   });
 });

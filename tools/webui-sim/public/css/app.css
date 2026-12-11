@@ -1965,6 +1965,89 @@ details > summary {
   gap: var(--space-2);
 }
 
+/* Remote setup diagnostics (views/remotes.js, views/remote-diagnostics.js):
+   one collapsible card; its rows say what is right and what is not. */
+.remotes-diag > summary {
+  cursor: pointer;
+  color: var(--primary);
+  font-weight: 500;
+}
+
+.remotes-diag-body {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+}
+
+.remotes-diag-body p {
+  margin: 0;
+}
+
+.remotes-diag-body .notice p {
+  margin-top: var(--space-2);
+}
+
+.remotes-diag-rows {
+  display: grid;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-radius: var(--shape-md);
+  overflow: hidden;
+  background: var(--surface-high);
+}
+
+.remotes-diag-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  background: var(--card);
+  border-left: 3px solid transparent;
+  font-size: var(--fs-body-sm);
+}
+
+.remotes-diag-label {
+  color: var(--on-surface-variant);
+}
+
+.remotes-diag-value {
+  text-align: right;
+}
+
+.remotes-diag-ok {
+  border-left-color: var(--live);
+}
+
+.remotes-diag-warn {
+  border-left-color: var(--warning);
+}
+
+.remotes-diag-error {
+  border-left-color: var(--on-power-container);
+}
+
+.remotes-diag-lead {
+  margin: 0;
+  font-weight: 500;
+}
+
+.remotes-diag-steps {
+  margin: 0;
+  padding-left: 22px;
+  display: grid;
+  gap: var(--space-2);
+  list-style: decimal;
+  font-size: var(--fs-body-sm);
+  color: var(--on-surface-variant);
+}
+
+.remotes-diag-status {
+  font-weight: 500;
+}
+
 .remotes-window {
   display: flex;
   align-items: center;

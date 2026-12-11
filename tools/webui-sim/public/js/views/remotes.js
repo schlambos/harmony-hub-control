@@ -24,18 +24,28 @@
    first, and the two share that model's maps, so the page shows one section
    per model. The
    page reads the slot table before and after the window and says exactly
-   what changed. Each slot can be unpaired. */
+   what changed. Each slot can be unpaired.
+
+   Remote setup diagnostics (a collapsible card under the pairing window) check
+   the hub's saved setup and watch what a remote with a screen asks for during
+   a 5-minute capture, then say in plain English where setup stops (#422, #380,
+   #278). Its logic is remote-diagnostics.js; the file people attach to an
+   issue is built in remotes-model.js. */
 
 import * as api from "../api.js";
 import * as hub from "../state.js";
 import { confirmDialog, escapeHtml, iconTile, listRow, sectionLabel, snackbar, spinner } from "../ui/shell.js";
 import {
   ACTIVITY_BUTTONS,
+  DIAGNOSTICS_STEPS,
   PAIRING_STEPS,
   RF_SLOTS,
   SCREEN_PROVISIONING_STEPS,
   SMART_CONTROL_EQUAD,
   buildRemoteActivityMapsMapList,
+  diagnosticsCaptureStatus,
+  diagnosticsChecks,
+  diagnosticsVerdict,
   keyComparison,
   missingRemoteActivityMaps,
   pairOutcome,
@@ -56,6 +66,7 @@ import {
   uploadRequest,
 } from "./remote-background-model.js";
 import { saveMapList } from "./map-save.js";
+import { createDiagnosticsController } from "./remote-diagnostics.js";
 import { hasRemoteMaps } from "./touch-model.js";
 import { COMPANION_EQUAD, SCREEN_EQUAD, hasHomeButtons, homeRemote } from "./home-buttons-model.js";
 
@@ -107,6 +118,23 @@ export function createRemotesView(section) {
      mid-gesture. renderBackground() redraws it when its own state changes.
      The file input sits outside the page so a picked file always arrives. */
   const backgroundHost = document.createElement("div");
+  /* The diagnostics card is kept the same way, and its <details> is made once:
+     only its body is redrawn, on the card's own polling, so a page re-render
+     never closes it and a keyboard user never loses the summary or a button. */
+  const diagHost = document.createElement("div");
+  diagHost.innerHTML = `${sectionLabel("Remote setup diagnostics")}
+    <details class="m-card remotes-diag" data-diag-card>
+      <summary>When a remote with a screen won't finish setting up</summary>
+      <div class="remotes-diag-body" data-diag-body></div>
+    </details>`;
+  const diagDetails = diagHost.querySelector("details");
+  const diagBody = diagHost.querySelector("[data-diag-body]");
+  const diag = createDiagnosticsController({
+    api,
+    pausePolling: hub.pausePolling,
+    resumePolling: hub.resumePolling,
+    onChange: () => renderDiagnostics(),
+  });
   const fileInput = document.createElement("input");
   fileInput.type = "file";
   fileInput.accept = "image/*";
@@ -458,6 +486,126 @@ export function createRemotesView(section) {
     await loadBackground();
   }
 
+  /* -- Remote setup diagnostics ------------------------------------------- */
+
+  const TONE_CLASS = { ok: "notice-ok", info: "notice-info", pending: "notice-info", warn: "notice-warn", error: "notice-error" };
+  const ROW_MARK = { ok: "OK", warn: "Check", error: "Problem", muted: "" };
+
+  function diagnosticsBody() {
+    const snap = diag.state.snapshot;
+    if (snap === undefined) return `<div class="m-center remotes-loading">${spinner("Loading")}</div>`;
+    if (snap === false) {
+      return `<p class="list-note">This hub's software is older than the setup check. Update the hub's Melodious software, then open this again.</p>`;
+    }
+    if (snap === null) {
+      return `<p class="list-note">${escapeHtml(diag.state.error || "The hub didn't answer.")}</p>
+        <div class="actions"><button type="button" class="btn btn-text btn-sm" data-diag="refresh">Try again</button></div>`;
+    }
+    const verdict = diagnosticsVerdict(snap);
+    const status = diagnosticsCaptureStatus(snap);
+    const working = Boolean(diag.state.busy) && diag.state.busy !== "loading";
+    const rows = diagnosticsChecks(snap).map((r) => `<li class="remotes-diag-row remotes-diag-${r.tone}">
+        <span class="remotes-diag-label">${escapeHtml(r.label)}</span>
+        <span class="remotes-diag-value">${ROW_MARK[r.tone] ? `<b>${ROW_MARK[r.tone]}</b> ` : ""}${escapeHtml(r.value)}</span>
+      </li>`).join("");
+    const verdictBox = verdict
+      ? `<div class="notice ${TONE_CLASS[verdict.tone]}" role="${verdict.tone === "error" ? "alert" : "status"}" data-diag-verdict="${escapeHtml(verdict.code)}">
+          <strong>${escapeHtml(verdict.title)}</strong>${verdict.pending ? ` ${spinner("Checking")}` : ""}
+          ${verdict.detail ? `<p>${escapeHtml(verdict.detail)}</p>` : ""}
+        </div>`
+      : "";
+    const start = status.running
+      ? `<button type="button" class="btn btn-filled" data-diag="stop"${working ? " disabled" : ""}>${diag.state.busy === "stopping" ? "Stopping…" : "Stop"}</button>
+         <button type="button" class="btn btn-text" data-diag="restart"${working ? " disabled" : ""}>Start over</button>`
+      : `<button type="button" class="btn btn-filled" data-diag="start"${working ? " disabled" : ""}>${diag.state.busy === "starting" ? "Starting…" : "Start 5-minute check"}</button>`;
+    return `${verdictBox}
+      <ul class="remotes-diag-rows" aria-label="Hub checks">${rows}</ul>
+      <p class="remotes-diag-lead">To run the check</p>
+      <ol class="remotes-diag-steps">${DIAGNOSTICS_STEPS.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ol>
+      <p class="remotes-diag-status" role="status" aria-live="polite" data-diag-status="${escapeHtml(status.state)}">${escapeHtml(status.text)}</p>
+      ${status.running ? `<p class="list-note">This page's own background updates are paused while the check runs, so the hub's log stays clear. Keep this page open.</p>` : ""}
+      ${diag.state.error ? `<div class="notice notice-error" role="alert">${escapeHtml(diag.state.error)}</div>` : ""}
+      <div class="actions">
+        ${status.running ? "" : `<button type="button" class="btn btn-text btn-sm" data-diag="refresh"${working ? " disabled" : ""}>Refresh</button>`}
+        <button type="button" class="btn btn-text" data-diag="download"${working ? " disabled" : ""}>${diag.state.busy === "downloading" ? "Preparing…" : "Download redacted diagnostics"}</button>
+        ${start}
+      </div>
+      <p class="list-note">The download is one text file: the hub's version and firmware, these checks, the verdict and the log lines the check kept. The hub masks email addresses, Wi-Fi names and passwords, MAC and IP addresses and account, remote and webhook ids before a line is kept. Look it over, then attach it to the GitHub issue.</p>`;
+  }
+
+  function diagnosticsCard() {
+    return `<p class="list-note">This reads the setup the hub keeps for its remotes, then watches for five minutes what a remote asks the hub for, and says where setup stops. Nothing leaves your network.</p>
+      ${diagnosticsBody()}`;
+  }
+
+  /* Redrawn only when it would change, and never between a button's press and
+     its release: a poll that lands in between would replace the button and the
+     click would be lost. A button that had the keyboard focus gets it back. */
+  let diagHtml = "";
+  let diagPressed = false;
+  let diagDeferred = false;
+
+  function renderDiagnostics() {
+    if (!diagDetails.open) return;
+    if (diagPressed) {
+      diagDeferred = true;
+      return;
+    }
+    const html = diagnosticsCard();
+    if (html === diagHtml) return;
+    const focused = diagBody.contains(document.activeElement) ? document.activeElement.dataset?.diag : undefined;
+    diagHtml = html;
+    diagBody.innerHTML = html;
+    if (focused) {
+      const again = diagBody.querySelector(`[data-diag="${focused}"]:not([disabled])`);
+      if (again) again.focus();
+    }
+  }
+
+  diagHost.addEventListener("pointerdown", (event) => {
+    if (event.target.closest("[data-diag]")) diagPressed = true;
+  });
+  for (const type of ["pointerup", "pointercancel"]) {
+    document.addEventListener(type, () => {
+      if (!diagPressed) return;
+      diagPressed = false;
+      if (diagDeferred) {
+        diagDeferred = false;
+        setTimeout(renderDiagnostics, 50);
+      }
+    });
+  }
+
+  /* Opening it reads the hub. */
+  diagDetails.addEventListener("toggle", () => {
+    if (!diagDetails.open) return;
+    if (diag.state.snapshot === undefined && !diag.state.busy) diag.load();
+    else renderDiagnostics();
+  });
+
+  async function downloadDiagnostics() {
+    const file = await diag.report();
+    if (!file) return;
+    const url = URL.createObjectURL(new Blob([file.text], { type: "text/plain;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = file.filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    snackbar(`Saved ${file.filename}. Attach it to the GitHub issue.`);
+  }
+
+  diagHost.addEventListener("click", (event) => {
+    const act = event.target.closest("[data-diag]")?.dataset.diag;
+    if (act === "start") diag.start();
+    else if (act === "restart") diag.start({ restart: true });
+    else if (act === "stop") diag.stop();
+    else if (act === "refresh") diag.load();
+    else if (act === "download") downloadDiagnostics();
+  });
+
   /* One section per model: remotes of one model share its maps. */
   function remoteSection(remote) {
     let body;
@@ -475,11 +623,13 @@ export function createRemotesView(section) {
   function render() {
     if (section.hidden) return;
     if (!hub.state.config && !hub.state.configError) {
-      root.innerHTML = `${remotesCard()}${pairCard()}<div class="m-center">${spinner("Loading")}</div>`;
+      root.innerHTML = `${remotesCard()}${pairCard()}<div data-diag-slot></div><div class="m-center">${spinner("Loading")}</div>`;
+      root.querySelector("[data-diag-slot]")?.replaceWith(diagHost);
       return;
     }
     const sections = hub.state.config ? models().map(remoteSection).join("") : "";
-    root.innerHTML = `${remotesCard()}${pairCard()}${sections}`;
+    root.innerHTML = `${remotesCard()}${pairCard()}<div data-diag-slot></div>${sections}`;
+    root.querySelector("[data-diag-slot]")?.replaceWith(diagHost);
     root.querySelector("[data-bg-slot]")?.replaceWith(backgroundHost);
   }
 
@@ -658,6 +808,8 @@ export function createRemotesView(section) {
 
   return {
     onShow() {
+      renderDiagnostics();
+      if (diagDetails.open && !diag.running()) diag.load();
       hub.ensureConfig();
       if (!pairing) {
         remotes = undefined;

@@ -196,6 +196,21 @@ export function getRemotes() {
   return request("/api/remotes");
 }
 
+// Remote setup diagnostics (#422, #380, #278): the hub's saved setup, the
+// paired remotes, what the 5-minute capture is doing and a plain-English
+// verdict. `lines` adds the captured lines, already masked on the hub.
+export function getRemoteDiagnostics({ lines = false } = {}) {
+  return request(`/api/remotes/diagnostics${lines ? "?lines=1" : ""}`);
+}
+
+// action: "start" or "stop". `restart` starts over when a capture is running.
+export function setRemoteDiagnostics(action, { restart = false } = {}) {
+  return request("/api/remotes/diagnostics", {
+    method: "POST",
+    body: restart ? { action, restart: true } : { action },
+  });
+}
+
 // Open the hub's pairing window and wait for it to close (up to `seconds`
 // plus a little). Answers with the slot table from before and after.
 export function pairRemote({ seconds }) {
