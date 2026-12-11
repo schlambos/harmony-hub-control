@@ -178,7 +178,7 @@ describe("netservicestarter.lua activity time restrictions (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /40\/40 checks passed/);
+    assert.match(out, /43\/43 checks passed/);
   });
 });
 
