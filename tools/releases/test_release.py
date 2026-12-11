@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,6 +28,47 @@ TARBALL = b"fake busybox-1.37.0 source\n"
 TARBALL_NAME = "busybox-1.37.0.tar.bz2"
 README = ("| Upstream source | `https://busybox.net/downloads/busybox-1.37.0.tar.bz2`, SHA-256 `"
           + hashlib.sha256(TARBALL).hexdigest() + "` (matches busybox.net's `.sha256`) |\n")
+HARMONY_TARBALL = b"fake Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip\n"
+HARMONY_NAME = "Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip"
+HARMONY_README = ("| Kernel tree | `" + HARMONY_NAME + "`, linked from <https://opensource.logitech.com/wiki/harmony/> | `"
+                  + hashlib.sha256(HARMONY_TARBALL).hexdigest() + "` |\n")
+# Synthetic 6.18 pins: build.sh text generated from these tarball contents,
+# so a mismatch test only has to write different bytes.
+K6_CONTENTS = {
+    "linux-6.18.65.tar.xz": b"fake linux tarball\n",
+    "musl-1.2.5.tar.gz": b"fake musl tarball\n",
+    "wpa_supplicant-2.11.tar.gz": b"fake wpa_supplicant tarball\n",
+    "libnl-tiny-40493a6.tar.gz": b"fake libnl-tiny tarball\n",
+    "wolfssl-5.9.4.tar.gz": b"fake wolfssl tarball\n",
+}
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def kernel6_build_sh(contents: dict | None = None) -> str:
+    c = dict(K6_CONTENTS)
+    c.update(contents or {})
+    # NLCOMMIT's 7-char prefix names the libnl-tiny archive, like build.sh.
+    return "".join([
+        "KVER=6.18.65\n", f"KSHA256={_sha(c['linux-6.18.65.tar.xz'])}\n",
+        "MUSLVER=1.2.5\n", f"MUSLSHA256={_sha(c['musl-1.2.5.tar.gz'])}\n",
+        "WPAVER=2.11\n", f"WPASHA256={_sha(c['wpa_supplicant-2.11.tar.gz'])}\n",
+        "NLCOMMIT=40493a655d8caa2ccf5206dde1e733abe2920432\n",
+        f"NLSHA256={_sha(c['libnl-tiny-40493a6.tar.gz'])}\n",
+        "WOLFVER=5.9.4\n", f"WOLFSHA256={_sha(c['wolfssl-5.9.4.tar.gz'])}\n",
+        "FWCOMMIT=eab06815cb7f4258852e0d7b3934da8e5c43637a\n",
+        "REGDBCOMMIT=412d41068c46d53467135affa1ac9a885af044c7\n",
+    ])
+
+
+def wolfssl_readme(contents: dict | None = None) -> str:
+    c = dict(K6_CONTENTS)
+    c.update(contents or {})
+    return ("| Upstream source | `https://codeload.github.com/wolfSSL/wolfssl/tar.gz/refs/tags/v5.9.4-stable`, "
+            f"SHA-256 `{_sha(c['wolfssl-5.9.4.tar.gz'])}` (vendor zip `wolfssl-5.9.4.zip`, SHA-256 `{'0' * 64}`) |\n"
+            f"| wpa_supplicant source | `https://w1.fi/releases/wpa_supplicant-2.11.tar.gz`, SHA-256 `{_sha(c['wpa_supplicant-2.11.tar.gz'])}` |\n")
 
 
 def fake_apk(_path: Path, version: str = VERSION) -> dict:
@@ -34,7 +78,8 @@ def fake_apk(_path: Path, version: str = VERSION) -> dict:
 
 def write_hub_zip(path: Path, extra: dict | None = None, bad_md5: bool = False, helpers: bool = True,
                   gpl_source: bool = True, gpl_source_omit: str = "", readme: str = README,
-                  patch_inputs: bool = True, version: str = VERSION) -> None:
+                  patch_inputs: bool = True, version: str = VERSION, kernel6: bool = False,
+                  omit: tuple = (), wolf_readme: str | None = None, k6_build: str | None = None) -> None:
     files = {rel: f"content of {rel}\n".encode() for rel in release.HUB_FILES}
     if patch_inputs:
         files.update({rel: b"{}" for rel in release.HUB_PATCH_INPUTS})
@@ -56,8 +101,35 @@ def write_hub_zip(path: Path, extra: dict | None = None, bad_md5: bool = False, 
                     "third_party/busybox-1.37.0/patches/0001-fix.patch"]:
                 if rel != gpl_source_omit:
                     z.writestr(top + rel, readme if rel.endswith("/README.md") else f"source {rel}\n")
+            for rel in sorted(release.HUB_NOTICE_FILES):
+                if rel not in omit:
+                    z.writestr(top + rel, f"notice {rel}\n")
+            for rel in [release.HARMONY_KERNEL_DIR + "/" + f for f in release.HARMONY_KERNEL_FILES] + [
+                    release.HARMONY_KERNEL_DIR + "/patches/0001-asix.patch"]:
+                if rel not in omit:
+                    body = HARMONY_README if rel.endswith("/README.md") else f"source {rel}\n"
+                    z.writestr(top + rel, body)
+            if kernel6:
+                for f in release.KERNEL6_NOTICE_FILES:
+                    rel = "third_party/wolfssl-5.9.4/" + f
+                    if rel not in omit:
+                        body = wolfssl_readme() if (wolf_readme is None and rel.endswith("/README.md")) else \
+                            (wolf_readme if rel.endswith("/README.md") else f"notice {rel}\n")
+                        z.writestr(top + rel, body)
+                k6_files = [release.KERNEL6_SOURCE_DIR + "/" + f for f in sorted(release.KERNEL6_SOURCE_FILES)] + [
+                    release.KERNEL6_SOURCE_DIR + "/patches/0001-x.patch",
+                    release.KERNEL6_SOURCE_DIR + "/initramfs/init.c",
+                    release.KERNEL6_SOURCE_DIR + "/drivers/harmony_x.c",
+                ]
+                for rel in k6_files:
+                    if rel in omit:
+                        continue
+                    body = (k6_build if k6_build is not None else kernel6_build_sh()) \
+                        if rel.endswith("/build.sh") else f"source {rel}\n"
+                    z.writestr(top + rel, body)
         for rel, data in files.items():
-            z.writestr(top + rel, data)
+            if rel not in omit:
+                z.writestr(top + rel, data)
 
 
 class ReleaseToolTest(unittest.TestCase):
@@ -70,19 +142,41 @@ class ReleaseToolTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def make_release(self, series="hub", tarball: bytes | None = TARBALL, version=VERSION, **zip_args):
+    def make_release(self, series="hub", tarball: bytes | None = TARBALL, version=VERSION,
+                     harmony: bytes | None = HARMONY_TARBALL, kernel6: bool = False, dongle: bool = False,
+                     ios: bool = False, k6_tarballs: dict | None = None, k6_omit: tuple = (),
+                     auto_kernel6: bool = False, **zip_args):
         if series == "hub" and tarball is not None:
             (self.dir / TARBALL_NAME).write_bytes(tarball)
+        if series == "hub" and harmony is not None:
+            (self.dir / HARMONY_NAME).write_bytes(harmony)
+        if kernel6:
+            zip_args.setdefault("kernel6", True)
+            for name in release.KERNEL6_REQUIRED_ASSETS:
+                (self.dir / name).write_bytes(f"asset {name}".encode())
+            if dongle:
+                (self.dir / "k6s2-dongle-modules.tar").write_bytes(b"asset dongle\n")
+                for lic in release.KERNEL6_FIRMWARE_LICENCES:
+                    (self.dir / lic).write_bytes(f"licence {lic}\n".encode())
+            contents = dict(K6_CONTENTS)
+            contents.update(k6_tarballs or {})
+            for name, data in contents.items():
+                if name not in k6_omit:
+                    (self.dir / name).write_bytes(data)
+        if ios and series == "hub":
+            (self.dir / f"melodious-ios-{version}.ipa").write_bytes(b"fake ipa\n")
         for name in release.ordered_assets(series, version):
             if name.startswith("melodious-hub-"):
                 write_hub_zip(self.dir / name, version=version, **zip_args)
             else:
                 (self.dir / name).write_bytes(f"asset {name}".encode())
+        k6_arg = None if auto_kernel6 else (True if kernel6 else None)
         manifest = release.build_manifest(self.dir, series, version, "1.2.0",
                                           None if series == "hub" else COMMIT,
-                                          apk_reader=lambda path: fake_apk(path, version))
+                                          apk_reader=lambda path: fake_apk(path, version),
+                                          kernel6=k6_arg)
         (self.dir / release.MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n")
-        release.write_sums(self.dir, release.release_assets(self.dir, series, version) + [release.MANIFEST_NAME])
+        release.write_sums(self.dir, release.release_assets(self.dir, series, version, kernel6=k6_arg) + [release.MANIFEST_NAME])
         return manifest
 
     def verify(self):
@@ -283,6 +377,246 @@ class ReleaseToolTest(unittest.TestCase):
         path.write_text(json.dumps(data, indent=2) + "\n")
         release.write_sums(self.dir, release.release_assets(self.dir, "hub", VERSION) + [release.MANIFEST_NAME])
         self.assertRejected("does not match the assets")
+
+class Kernel6AndSourcesTest(ReleaseToolTest):
+    """3.0 / Linux 6.18 assets, GPL tarballs, IPA, notices (synthetic, offline)."""
+
+    def test_kernel6_release_round_trip(self):
+        manifest = self.make_release(kernel6=True)
+        self.verify()
+        self.assertEqual(manifest["schema"], 1)
+        self.assertEqual(manifest["kernel6"]["assets"], list(release.KERNEL6_REQUIRED_ASSETS))
+        self.assertEqual(manifest["kernel6"]["firmwareLicences"], [])
+        for name, data in K6_CONTENTS.items():
+            self.assertEqual(manifest["sources"][name], _sha(data))
+        self.assertEqual(manifest["sources"][TARBALL_NAME], _sha(TARBALL))
+        self.assertEqual(manifest["sources"][HARMONY_NAME], _sha(HARMONY_TARBALL))
+        sums = release.parse_sums((self.dir / release.SUMS_NAME).read_text())
+        for name in list(release.KERNEL6_REQUIRED_ASSETS) + list(K6_CONTENTS):
+            self.assertIn(name, sums)
+
+    def test_kernel6_auto_detection(self):
+        manifest = self.make_release(kernel6=True, auto_kernel6=True)
+        self.assertIn("kernel6", manifest)
+        self.verify()
+
+    def test_kernel6_with_dongle_and_firmware_licences(self):
+        manifest = self.make_release(kernel6=True, dongle=True)
+        self.verify()
+        self.assertIn("k6s2-dongle-modules.tar", manifest["kernel6"]["assets"])
+        self.assertEqual(manifest["kernel6"]["firmwareLicences"], list(release.KERNEL6_FIRMWARE_LICENCES))
+
+    def test_kernel6_dongle_without_firmware_licences_is_rejected(self):
+        self.make_release(kernel6=True, dongle=True)
+        (self.dir / "LICENCE.mediatek").unlink()
+        with self.assertRaisesRegex(release.ReleaseError, "firmware but its licences are missing"):
+            release.build_manifest(self.dir, "hub", VERSION, "1.2.0", None, apk_reader=fake_apk, kernel6=True)
+
+    def test_kernel6_half_baked_set_is_refused(self):
+        (self.dir / "harmony-hub-loader.uImage").write_bytes(b"loader only\n")
+        with self.assertRaisesRegex(release.ReleaseError, "half-baked Linux 6.18 set"):
+            self.make_release()
+        self.tearDown(); self.setUp()
+        self.make_release()
+        (self.dir / "harmony-hub-loader.uImage").write_bytes(b"loader only\n")
+        with self.assertRaisesRegex(release.ReleaseError, "--kernel6 but missing 6.18 assets"):
+            release.build_manifest(self.dir, "hub", VERSION, "1.2.0", None,
+                                   apk_reader=fake_apk, kernel6=True)
+
+    def test_kernel6_missing_each_gpl_tarball_is_rejected(self):
+        for name in K6_CONTENTS:
+            with self.subTest(missing=name):
+                with self.assertRaisesRegex(release.ReleaseError, rf"missing asset {re.escape(name)}"):
+                    self.make_release(kernel6=True, k6_omit=(name,))
+                self.tearDown(); self.setUp()
+
+    def test_kernel6_wrong_sha256_is_rejected(self):
+        for name in K6_CONTENTS:
+            with self.subTest(wrong=name):
+                with self.assertRaisesRegex(release.ReleaseError, "differs from the pin"):
+                    self.make_release(kernel6=True, k6_tarballs={name: b"swapped\n"})
+                self.tearDown(); self.setUp()
+
+    def test_kernel6_wolfssl_readme_must_agree_with_build_sh(self):
+        wrong = wolfssl_readme({"wolfssl-5.9.4.tar.gz": b"another wolfssl tarball\n"})
+        with self.assertRaisesRegex(release.ReleaseError, "wolfSSL README pin .* differs from build.sh"):
+            self.make_release(kernel6=True, wolf_readme=wrong)
+
+    def test_kernel6_zip_missing_corresponding_source_is_rejected(self):
+        with self.assertRaisesRegex(release.ReleaseError, "missing 6.18 GPL"):
+            self.make_release(kernel6=True, omit=("build/kernel6-sprint1/build.sh",))
+        self.tearDown(); self.setUp()
+        with self.assertRaisesRegex(release.ReleaseError, "missing 6.18 GPL"):
+            self.make_release(kernel6=True, omit=("third_party/wolfssl-5.9.4/LICENSE",))
+
+    def test_kernel6_stray_file_is_rejected(self):
+        self.make_release(kernel6=True)
+        (self.dir / "surprise.bin").write_bytes(b"x")
+        self.assertRejected("not covered")
+
+    def test_kernel6_source_left_out_of_sums_is_rejected(self):
+        self.make_release(kernel6=True)
+        names = [n for n in release.release_assets(self.dir, "hub", VERSION, kernel6=True)
+                 if n != "wolfssl-5.9.4.tar.gz"]
+        release.write_sums(self.dir, names + [release.MANIFEST_NAME])
+        self.assertRejected("not covered")
+
+    def test_harmony_kernel_archive_is_required_with_asix(self):
+        self.make_release()
+        sums = release.parse_sums((self.dir / release.SUMS_NAME).read_text())
+        self.assertEqual(sums[HARMONY_NAME], _sha(HARMONY_TARBALL))
+        self.tearDown(); self.setUp()
+        with self.assertRaisesRegex(release.ReleaseError, rf"missing asset {re.escape(HARMONY_NAME)}"):
+            self.make_release(harmony=None)
+        self.tearDown(); self.setUp()
+        with self.assertRaisesRegex(release.ReleaseError, "differs from the pin"):
+            self.make_release(harmony=b"swapped\n")
+
+    def test_notice_files_are_required_in_the_zip(self):
+        for omit in ("third_party/nimble-1.8.0/LICENSE", "third_party/tinycrypt/README.md",
+                     "third_party/bearssl-0.6/LICENSE",
+                     "third_party/linux-2.6.31-harmony/harmony-hub-4.15.600.config"):
+            with self.subTest(omit=omit):
+                with self.assertRaisesRegex(release.ReleaseError, "missing licence/notice files"):
+                    self.make_release(omit=(omit,))
+                self.tearDown(); self.setUp()
+
+    def test_new_hub_files_have_destinations_and_tiers(self):
+        manifest = self.make_release()
+        by_path = {f["path"]: f for f in manifest["hub"]["files"]}
+        self.assertEqual(by_path["payload/bin/codex_hubd"]["dest"], "/data/codex/bin/codex_hubd")
+        self.assertEqual(by_path["payload/bin/codex_hubd"]["tier"], 1)
+        self.assertEqual(by_path["payload/bin/codex_ble"]["dest"], "/data/codex/bin/codex_ble")
+        self.assertEqual(by_path["payload/bin/codex_ble"]["tier"], 1)
+        for rel in ("payload/scripts/hubd_service.sh", "payload/scripts/ble_service.sh",
+                    "payload/scripts/codex_breadcrumb.sh", "payload/scripts/usb_port_service.sh"):
+            self.assertEqual(by_path[rel]["dest"], "/data/codex/" + rel.rsplit("/", 1)[-1])
+            self.assertEqual(by_path[rel]["mode"], "755")
+            self.assertEqual(by_path[rel]["tier"], 3)
+
+    def test_ios_ipa_is_optional_and_first_class(self):
+        manifest = self.make_release(ios=True)
+        self.verify()
+        self.assertEqual(manifest["ios"], {"asset": f"melodious-ios-{VERSION}.ipa"})
+        sums = release.parse_sums((self.dir / release.SUMS_NAME).read_text())
+        self.assertIn(f"melodious-ios-{VERSION}.ipa", sums)
+        self.tearDown(); self.setUp()
+        manifest = self.make_release()
+        self.assertNotIn("ios", manifest)
+
+    def test_2x_release_without_kernel6_still_passes(self):
+        manifest = self.make_release()
+        self.assertNotIn("kernel6", manifest)
+        self.verify()
+
+
+class HubFilesDriftTest(unittest.TestCase):
+    """release.py HUB_FILES vs install_webui.py and payload_bin_inventory.mjs.
+
+    Installer candidates are parsed from install_webui.py itself: the
+    MANIFEST-driven bin loop, every explicit Candidate(local=...) in
+    build_inventory, and GATE_SCRIPT_SPECS (the turn-off bootstrap list,
+    which is how hubd_service.sh reaches a hub today).
+    """
+
+    # payload/scripts/usb_port_service.sh is launched by init.sh and
+    # usb_eth_service.sh at /data/codex/usb_port_service.sh, but neither
+    # installer lists it as a candidate yet. HUB_FILES ships it (above) so
+    # the manifest never drops it; when an installer gains the candidate,
+    # delete this entry and the equality below must still hold.
+    INSTALLER_GAP_FILES = {"payload/scripts/usb_port_service.sh"}
+
+    def setUp(self):
+        self.root = Path(__file__).resolve().parents[2]
+
+    def inventory_install_names(self):
+        node = shutil.which("node")
+        script = self.root / "tools" / "payload_bin_inventory.mjs"
+        if node:
+            out = subprocess.run([node, str(script)], capture_output=True, text=True, check=True)
+            return json.loads(out.stdout)["install"]
+        # Fallback (same derivation the .mjs documents): MANIFEST md5 lines.
+        names = []
+        for line in (self.root / "payload/bin/MANIFEST.txt").read_text().splitlines():
+            m = re.match(r"^([0-9a-f]{32})\s+(\S+)$", line)
+            if m:
+                names.append(m.group(2))
+        return names
+
+    def installer_payload_files(self):
+        text = (self.root / "install_webui.py").read_text()
+        found = {}
+
+        def payload_of(segments: str) -> str:
+            return "payload/" + "/".join(re.findall(r'"([^"]+)"', segments))
+
+        cand = re.compile(
+            r'Candidate\(\s*"([^"]+)"\s*,\s*"(\d+)"\s*,\s*"[^"]+"\s*,\s*local=PAYLOAD'
+            r'((?:\s*/\s*"[^"]+")+)', re.S)
+        for dest, mode, segments in cand.findall(text):
+            found[payload_of(segments)] = (dest, mode)
+        gate = re.compile(
+            r'\(\s*"([^"]+)"\s*,\s*"(\d+)"\s*,\s*"[^"]+"\s*,\s*PAYLOAD'
+            r'((?:\s*/\s*"[^"]+")+)', re.S)
+        for dest, mode, segments in gate.findall(text):
+            found.setdefault(payload_of(segments), (dest, mode))
+        for name in self.inventory_install_names():
+            found[f"payload/bin/{name}"] = (f"/data/codex/bin/{name}", "755")
+        return found
+
+    def test_hub_files_match_installer_and_inventory(self):
+        installed = self.installer_payload_files()
+        self.assertEqual(set(installed), set(release.HUB_FILES) - self.INSTALLER_GAP_FILES,
+                         "installer/HUB_FILES drift (see INSTALLER_GAP_FILES)")
+        for rel, (dest, mode) in installed.items():
+            want_dest, want_mode, _tier = release.HUB_FILES[rel]
+            self.assertEqual((want_dest, want_mode), (dest, mode), rel)
+        for rel in release.HUB_FILES:
+            self.assertTrue((self.root / rel).is_file(), f"HUB_FILES lists {rel}, not in the repo")
+
+    def test_inventory_bins_match_hub_files(self):
+        inv = set(self.inventory_install_names())
+        hub_bins = {rel.split("/", 2)[-1] for rel in release.HUB_FILES if rel.startswith("payload/bin/")}
+        self.assertEqual(inv, hub_bins)
+
+    def test_installer_gap_is_exactly_the_documented_file(self):
+        gap = set(release.HUB_FILES) - set(self.installer_payload_files())
+        self.assertEqual(gap, self.INSTALLER_GAP_FILES)
+        self.assertEqual(release.HUB_FILES["payload/scripts/usb_port_service.sh"],
+                         ("/data/codex/usb_port_service.sh", "755", 3))
+
+
+class StageGplSourcesTest(unittest.TestCase):
+    """The helper reads the same pins release.py checks; offline only."""
+
+    def test_collect_pins_covers_every_release_asset(self):
+        import stage_gpl_sources
+        pins, _build = stage_gpl_sources.collect_pins()
+        assets = {p["name"] for p in pins if p["release_asset"]}
+        self.assertEqual(assets, {
+            "busybox-1.37.0.tar.bz2", HARMONY_NAME,
+            "linux-6.18.65.tar.xz", "musl-1.2.5.tar.gz", "wpa_supplicant-2.11.tar.gz",
+            "libnl-tiny-40493a6.tar.gz", "wolfssl-5.9.4.tar.gz"})
+        # licences recorded per component, not inferred from a binary
+        by_name = {p["name"]: p for p in pins}
+        self.assertEqual(by_name["musl-1.2.5.tar.gz"]["licence"], "MIT")
+        self.assertEqual(by_name["wolfssl-5.9.4.tar.gz"]["licence"], "GPL-3.0-only")
+
+    def test_repo_pins_cross_check_clean(self):
+        import stage_gpl_sources
+        pins, _build = stage_gpl_sources.collect_pins()
+        self.assertEqual(stage_gpl_sources.cross_checks(pins), [])
+
+    def test_hub_zip_archive_paths(self):
+        plain = release.hub_zip_archive_paths(kernel6=False)
+        self.assertIn("third_party/linux-2.6.31-harmony", plain)
+        self.assertIn("third_party/nimble-1.8.0", plain)
+        self.assertNotIn("build/kernel6-sprint1", plain)
+        k6 = release.hub_zip_archive_paths(kernel6=True)
+        self.assertTrue(any(p.startswith("third_party/wolfssl-") for p in k6))
+        self.assertIn("build/kernel6-sprint1", k6)
+        self.assertIn("payload/scripts", k6)
+
 
 if __name__ == "__main__":
     unittest.main()

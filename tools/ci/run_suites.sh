@@ -60,6 +60,7 @@ busybox-links|python3 tools/busybox_links_smoke.py
 ssh-key-only|python3 tools/ssh_key_only_smoke.py
 restore-backup|python3 tools/restore_backup_smoke.py
 release|python3 -m unittest discover -s tools/releases -p 'test_*.py'
+gpl-pins|python3 tools/releases/stage_gpl_sources.py verify
 docker-manager|python3 -m unittest discover -s docker/tests
 ha-inventory|python3 tools/test_ha_device_inventory.py
 bt-hid-smoke|sh tools/bluetooth_hid_smoke.sh

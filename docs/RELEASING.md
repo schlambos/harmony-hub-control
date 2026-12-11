@@ -7,11 +7,24 @@ A release is a GitHub release `v<version>` ("Melodious <major.minor>") with:
 - the two Windows files (unsigned);
 - the unsigned iOS / iPadOS IPA, `melodious-ios-<v>.ipa` (experimental, sideload-only; see [IOS_APP.md](IOS_APP.md));
 - BusyBox's upstream source tarball, `busybox-<version>.tar.bz2` (hub releases);
-- wolfSSL's upstream source tarball, `wolfssl-5.9.4.tar.gz` (releases whose Linux 6.18 image
-  ships the wolfSSL-backed `wpa_supplicant`; see `third_party/wolfssl-5.9.4/README.md`);
 - the GPL-2.0 hub kernel source archive, `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` (hub releases shipping `asix.ko`; see `third_party/linux-2.6.31-harmony/README.md`);
+- for a 3.0 / Linux 6.18 release (`--kernel6`): `harmony-hub-loader.uImage` (one-slot
+  mtd1 loader), `k6s2-stage2.tar` (stage-2 kernel bundle), `k6s2-modules.tar` (core
+  module set + wolfSSL `wpa_supplicant`), optionally `k6s2-dongle-modules.tar` and
+  `k6s2-staging-tools.tar`, and — when the dongle set ships — its firmware licences
+  `LICENCE.mediatek`, `LICENCE.rtlwifi_firmware.txt`, `LICENSE.wireless-regdb`
+  alongside it;
+- for a 6.18 release, every GPL upstream tarball those binaries need, each pinned
+  twice (the zip's `third_party` README and `build/kernel6-sprint1/build.sh`) and
+  checked by `release.py`: `wolfssl-5.9.4.tar.gz` (GPLv3 — `wpa_supplicant` is not
+  on wolfSSL's exception list, so the combined supplicant is GPLv3 and needs
+  **both** tarballs), `wpa_supplicant-2.11.tar.gz` (BSD-3-Clause),
+  `linux-6.18.65.tar.xz` (GPL-2.0), `musl-1.2.5.tar.gz` (MIT — recorded as musl's
+  own licence, not inferred from the linked binary), and the pinned
+  `libnl-tiny-<short-commit>.tar.gz` (LGPL);
 - `melodious-update.json`;
-- `SHA256SUMS.txt`.
+- `SHA256SUMS.txt` (covers every asset above, the source tarballs and, when
+  present, `melodious-ios-<v>.ipa` included).
 
 An app-only hotfix may go out as `desktop-v<version>` with the Mac and Windows
 files. Untick "Set as latest" on those releases, so GitHub's "latest" stays on
@@ -36,13 +49,25 @@ bug fixes only.
    - `melodious-hub-<v>.zip`;
      build it from the release commit. Include the installer-only HAL patch data with the flash probe. The complete archive command is:
 
+     The path list is generated, not hand-kept — `tools/releases/stage_gpl_sources.py
+     hub-zip-files` (add `--kernel6` for a 3.0 zip) prints exactly the paths
+     `release.py` expects, including the `third_party/` notices
+     (BusyBox, the 2.6.31 hub kernel, BearSSL, NimBLE/TinyCrypt; plus wolfSSL and
+     `build/kernel6-sprint1/` for 6.18). The non-6.18 command is:
+
      ```sh
      git archive --format=zip --prefix="melodious-hub-$v/" -o "$folder/melodious-hub-$v.zip" HEAD \
        Install_Harmony_Control.cmd install_webui.py install_webui.ps1 \
        payload/bin payload/helpers payload/activity payload/mqtt payload/scripts payload/androidtv payload/modules \
-       LICENSE third_party/busybox-1.37.0 build/build_harmony_tools_kali.sh \
+       LICENSE third_party/busybox-1.37.0 third_party/linux-2.6.31-harmony \
+       third_party/bearssl-0.6 third_party/nimble-1.8.0 third_party/tinycrypt \
+       build/build_harmony_tools_kali.sh \
        build/busybox-zig-cc.sh build/busybox-zig-ar.sh build/discard-mips-pdr.ld
      ```
+
+     For a 3.0 zip append `third_party/wolfssl-5.9.4 build/kernel6-sprint1` (the
+     helper's `--kernel6` list says the same; build the list from the helper so a
+     version bump renames the versioned directories in one place).
    - the owner signs the APK with `apksigner` → `melodious-<v>.apk`;
    - `Melodious-<v>-{arm64,x64}.{dmg,zip}`;
    - `Melodious-<v>-win-x64-setup.exe` and `Melodious-<v>-win-x64.zip`, from
@@ -60,32 +85,46 @@ bug fixes only.
      archive `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` (its origin and
      pinned SHA-256 are in `third_party/linux-2.6.31-harmony/README.md`), so
      the complete corresponding kernel source is attached beside the binary;
-   - for a hub release whose Linux 6.18 image ships the wolfSSL-backed
-     `wpa_supplicant`, the GPL-3.0 wolfSSL 5.9.4 tarball named in
-     `third_party/wolfssl-5.9.4/README.md` (pinned SHA-256 there), so the
-     supplicant's complete corresponding source is attached beside the image;
-   - `melodious-ios-<v>.ipa`, built on macOS with Xcode via
+   - for a 3.0 release, the 6.18 assets `harmony-hub-loader.uImage`,
+     `k6s2-stage2.tar` and `k6s2-modules.tar` from `build/kernel6-sprint1/out/`
+     (plus the optional `k6s2-dongle-modules.tar` / `k6s2-staging-tools.tar`),
+     the five pinned tarballs above, and, with the dongle set, the three
+     firmware licences. Stage them with the helper (it lists every pin and
+     URL from the repo, offline, and can download + checksum the tarballs):
+     `python3 tools/releases/stage_gpl_sources.py` /
+     `... verify <folder>` / `... download <folder>`;
+   - `melodious-ios-<v>.ipa` (optional), built on macOS with Xcode via
      `./ios/build-ipa.sh` (unsigned sideload IPA; see [IOS_APP.md](IOS_APP.md)).
+     When present it is a first-class asset: `release.py` checksums it into
+     `SHA256SUMS.txt` and records it in `melodious-update.json` — no
+     move-out-then-back hack.
 2. **Write the manifest and checksums** (the agent runs this):
 
    ```sh
    python3 tools/releases/release.py manifest <folder> --version <v> --min-hub <oldest hub the apps support>
    ```
 
-   *(Note: `tools/releases/release.py` currently generates `melodious-update.json`
-   and `SHA256SUMS.txt` only for the hub zip, APK, macOS and Windows desktop
-   assets, and the BusyBox tarball, and `verify` rejects extra unlisted files
-   in `<folder>`. Keep `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` and
-   `melodious-ios-<v>.ipa` outside `<folder>` until after `release.py verify`
-   passes, check their SHA-256 separately, and upload them alongside the
-   verified assets in step 4.)*
+   Everything in `<folder>` must be a known asset: `verify` rejects extra
+   unlisted files. That includes the Harmony kernel archive, the optional
+   IPA, and (for 3.0) the 6.18 assets, the five GPL tarballs and any dongle
+   firmware licences — all get checksummed by `manifest`, no separate
+   handling needed. For a 3.0 release add `--kernel6` (a complete 6.18 set
+   in the folder is also auto-detected; a partial set is refused):
+
+   ```sh
+   python3 tools/releases/release.py manifest <folder> --version <v> --kernel6 --min-hub <oldest hub the apps support>
+   ```
 
    This writes:
    - `melodious-update.json`: version, the APK's versionCode and certificate,
      the Mac zips, the Windows installer and zip, and each hub payload file
-     with its install destination, tier and SHA-256;
-   - `SHA256SUMS.txt`: every asset, the BusyBox tarball included, plus
-     `melodious-update.json`.
+     with its install destination, tier and SHA-256. Additive-only fields:
+     `sources` (pinned GPL tarball digests) on hub releases, `ios` when the
+     IPA ships, `kernel6` (asset + firmware-licence lists) on 3.0 releases.
+     Schema stays 1, so 2.x updater clients keep parsing it;
+   - `SHA256SUMS.txt`: every asset — BusyBox and Harmony tarballs, the 6.18
+     set and its five GPL tarballs, firmware licences, the IPA when present
+     — plus `melodious-update.json`.
 
    It also checks:
    - the APK is signed with the release key;
@@ -102,7 +141,21 @@ bug fixes only.
      `build/busybox-zig-ar.sh`, `build/discard-mips-pdr.ld`). Add them to the
      `git archive` path list;
    - the BusyBox tarball is in the folder and matches the SHA-256 that README
-     pins.
+     pins, as is the Harmony kernel archive when `asix.ko` ships (pinned in
+     the zip's `third_party/linux-2.6.31-harmony/README.md`);
+   - the zip carries the BearSSL, NimBLE and TinyCrypt licence notices for
+     the binaries that link them (`codex_androidtv`, `codex_webos`,
+     `codex_ble`);
+   - for a 6.18 release: the zip carries `third_party/wolfssl-5.9.4/`
+     (licence, exception list, README) and `build/kernel6-sprint1/`
+     (build/docker scripts, configs, DTS, patches, `initramfs/`, `drivers/`,
+     staging tools, validator), and the folder carries all five pinned
+     tarballs — `linux-6.18.65.tar.xz`, `musl-1.2.5.tar.gz`,
+     `wpa_supplicant-2.11.tar.gz`, `libnl-tiny-<short>.tar.gz`,
+     `wolfssl-5.9.4.tar.gz` — each matching the pin parsed from the zip's
+     own `build.sh`/wolfSSL README (the two must agree with each other).
+     A dongle set without its three firmware licences, or any 6.18 asset
+     without the rest of the set, fails here instead of shipping half-baked.
 3. **Verify** (the agent runs this):
 
    ```sh
@@ -116,6 +169,21 @@ bug fixes only.
    then publish.
 
 For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
+
+## 3.0 / Linux 6.18 checklist
+
+1. Build the hub zip from the release commit with
+   `stage_gpl_sources.py hub-zip-files --kernel6` as the `git archive` path
+   list (wolfSSL notices + `build/kernel6-sprint1/` included).
+2. Copy `harmony-hub-loader.uImage`, `k6s2-stage2.tar`, `k6s2-modules.tar`
+   (and optionally `k6s2-dongle-modules.tar`, `k6s2-staging-tools.tar` with
+   the dongle firmware licences) from `build/kernel6-sprint1/out/` into the
+   folder.
+3. Stage the GPL tarballs: `stage_gpl_sources.py download <folder>` (or by
+   hand from its `list` output), then `stage_gpl_sources.py verify <folder>`.
+4. `release.py manifest <folder> --version <v> --kernel6 --min-hub <...>`,
+   then `release.py verify <folder>`. A missing/mismatched tarball, a
+   missing licence directory in the zip, or a half-baked 6.18 set fails.
 
 ## Hub version
 
