@@ -363,6 +363,7 @@ $GateScriptSpecs = @(
     @("/data/codex/init.sh", "755", "runtime", "scripts/init.sh"),
     @("/data/codex/offline_egress_guard.sh", "755", "runtime", "scripts/offline_egress_guard.sh"),
     @("/data/codex/usb_eth_service.sh", "755", "runtime", "scripts/usb_eth_service.sh"),
+    @("/data/codex/usb_port_service.sh", "755", "runtime", "scripts/usb_port_service.sh"),
     @("/data/codex/androidtv_service.sh", "755", "runtime", "scripts/androidtv_service.sh"),
     @("/data/codex/webos_service.sh", "755", "runtime", "scripts/webos_service.sh"),
     @("/data/codex/ble_service.sh", "755", "runtime", "scripts/ble_service.sh"),
@@ -417,7 +418,7 @@ USB_ETH_CONF=/data/codex/usb_eth.conf
 WIFI_WAIT=${CODEX_WIFI_WAIT:-15}
 
 BOOTSTRAP_ALWAYS="/etc/init.d/rcS.local /opt/luaworks/tasks/connectserver/netservicestarter.lua"
-BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/hubd_service.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
+BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
 
 die() { echo "error=$*"; exit 1; }
 
@@ -577,6 +578,11 @@ report_off() {
      echo "$_ps" | grep '[c]odex_bthid_keyboard' >/dev/null 2>&1 ||
      echo "$_ps" | grep '[c]odex_webos' >/dev/null 2>&1 ||
      echo "$_ps" | grep '[w]ebos_service.sh' >/dev/null 2>&1 ||
+     echo "$_ps" | grep '[c]odex_hubd' >/dev/null 2>&1 ||
+     echo "$_ps" | grep '[h]ubd_service.sh' >/dev/null 2>&1 ||
+     echo "$_ps" | grep '[c]odex_ble' >/dev/null 2>&1 ||
+     echo "$_ps" | grep '[b]le_service.sh' >/dev/null 2>&1 ||
+     echo "$_ps" | grep '[u]sb_port_service.sh' >/dev/null 2>&1 ||
      echo "$_ps" | grep '[r]ecovery_ap.sh' >/dev/null 2>&1 ||
      echo "$_ps" | grep '[c]odex_portal' >/dev/null 2>&1 ||
      echo "$_ps" | grep '[c]odex_dhcpd' >/dev/null 2>&1; then
@@ -1651,8 +1657,10 @@ function Build-Inventory() {
     Add-Candidate (New-Candidate "/data/codex/androidtv_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/androidtv_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/webos_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/webos_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/ble_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/ble_service.sh"))
+    Add-Candidate (New-Candidate "/data/codex/hubd_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/hubd_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/androidtv-input-presets.json" "644" "runtime" -Local (Join-Path $Payload "androidtv/input-presets.json"))
     Add-Candidate (New-Candidate "/data/codex/usb_eth_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/usb_eth_service.sh"))
+    Add-Candidate (New-Candidate "/data/codex/usb_port_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/usb_port_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/modules/usb-net/r8152.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/r8152.ko"))
     Add-Candidate (New-Candidate "/data/codex/modules/usb-net/usbnet.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/usbnet.ko"))
     Add-Candidate (New-Candidate "/data/codex/modules/usb-net/asix.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/asix.ko"))
@@ -2872,7 +2880,7 @@ function Invoke-PostWiring() {
         "ln -sf dropbearmulti /data/codex/bin/dropbear; " +
         "ln -sf dropbearmulti /data/codex/bin/dropbearkey; " +
         "chmod 755 $binChmod /data/codex/init.sh /data/codex/offline_egress_guard.sh " +
-        "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/hubd_service.sh /data/codex/usb_eth_service.sh /usr/sbin/dropbear " +
+        "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /usr/sbin/dropbear " +
         "/usr/sbin/dropbearkey /etc/init.d/rcS.local; " +
         "chmod 644 /data/codex/modules/usb-net/r8152.ko /data/codex/modules/usb-net/usbnet.ko /data/codex/modules/usb-net/asix.ko /data/codex/modules/usb-net/cdc_ether.ko /data/codex/modules/usb-net/cdc_ncm.ko /data/codex/modules/usb-net/ax88179_178a.ko /data/codex/modules/usb-net/README.md 2>/dev/null || true; " +
         "chmod 600 /data/codexmqtt/config.json 2>/dev/null || true; " +
