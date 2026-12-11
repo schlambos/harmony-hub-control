@@ -186,6 +186,14 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(json.loads(lan.extract_payload(reply)), {"ok": True})
         self.assertIn("next", transport.receive_iq("next", 1))
 
+    def test_xmpp_coalesced_self_closing_reply(self):
+        transport = lan.XmppTransport("unused", 5222)
+        transport.sock = FakeSocket(
+            b"<iq id='other'/><iq id='wanted'><oa/></iq>"
+        )
+        reply = transport.receive_iq("wanted", 1)
+        self.assertIn("wanted", reply)
+
     def test_xmpp_truncated_reply_fails(self):
         transport = lan.XmppTransport("unused", 5222)
         transport.sock = FakeSocket(b"<iq id='wanted'>")
