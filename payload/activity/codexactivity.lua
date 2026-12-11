@@ -6607,6 +6607,33 @@ function configReady.state()
   return true, "ready"
 end
 
+-- In LAN-only mode the stock automation task may miss its initialization
+-- event. Start the retained Hue gateway once the engine is ready.
+function configReady.initializeHue()
+  if configReady.hueChecked or not blockerActive() or not configReady.state() or
+      not system.isMessageRegistered("init_plugin") then
+    return
+  end
+  local status, _, config = resources.getResource("AutomationConfig")
+  if tostring(status) ~= "200" or type(config) ~= "table" then
+    configReady.hueChecked = true
+    return
+  end
+  local gateways = type(config.gateways) == "table" and config.gateways or {}
+  for _, gateway in pairs(gateways) do
+    if type(gateway) == "table" and gateway.type == "hue" and gateway.status == "ok" then
+      local automation = require("tasks.automation.apihandler.automation")
+      if not automation.isPluginInitialized("hue") then
+        if system.broadcastMessage("init_plugin", "hue") == false then
+          error("init_plugin broadcast failed")
+        end
+      end
+      break
+    end
+  end
+  configReady.hueChecked = true
+end
+
 -- Replaced with a rename alone, never removed first: codex_webui reads a
 -- missing file as a stopped plugin.
 function configReady.publish()
@@ -6696,6 +6723,8 @@ local function workerLoop()
     end
     local reloaded, reloadError = pcall(reloadRequestedResources)
     reportLoopStep("resourceReload", "codexactivity resource reload failed:", reloaded, reloadError)
+    local hueOk, hueError = pcall(configReady.initializeHue)
+    reportLoopStep("hueInit", "codexactivity Hue initialization failed:", hueOk, hueError)
     local checked, checkError = pcall(remoteMapRepair.checkDeviceMaps)
     reportLoopStep("deviceMaps", "codexactivity device map check failed:", checked, checkError)
     system.sleep(configReady.pollIntervalMs)
