@@ -44,7 +44,7 @@ if [ "${WEBUI:-0}" = 1 ]; then
   chmod 755 "$HUB"/data/codex/bin/codex_hbus.real
 fi
 
-export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203 WEDGE WEDGE_PROBE_SECONDS
+export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203 WEDGE WEDGE_PROBE_SECONDS CLOUD
 exec unshare --user --map-root-user --mount --pid --net --fork sh -c '
 fail() { echo "FAIL $*" >> /out/verdict; }
 
@@ -86,6 +86,23 @@ if [ "${WEDGE:-0}" = 1 ]; then
   FAKE_WIFI_DELAY_S=6 python3 /src/fake_hal.py > /out/fake-hal.log 2>&1 &
   python3 /src/fake_sus.py empty > /out/fake-sus.log 2>&1 &
   python3 /src/fake_discovery_silent.py > /out/fake-discovery.log 2>&1 &
+fi
+if [ -n "${CLOUD:-}" ]; then
+  # A dead Logitech cloud (run.sh --cloud hang|refuse). No cloud name is put
+  # in /etc/hosts: with the blocker on the HTTP guard refuses a cloud URL
+  # before any socket is opened, so no cloud name can reach TCP by name
+  # anyway, and a hosts entry would let gethostbyname_r answer from the files
+  # database (nsswitch.conf has "hosts: files dns") and hide the DNS lookup
+  # this run exists to exercise. Every cloud name therefore has to go to the
+  # fake resolver: hang never answers, refuse says NXDOMAIN at once. The
+  # gateway still listens on the cloud ports for anything that connects by
+  # address.
+  ip addr add 192.168.77.1/24 dev eth0p
+  printf "nameserver 192.168.77.1\n" > "$HUB"/etc/resolv.conf
+  python3 /src/fake_cloud.py "$CLOUD" > /out/fake-cloud.log 2>&1 &
+  # hal answers wifi.status straight away, so isInternetAvailable() gets past
+  # its Wi-Fi checks and reaches the DNS lookup the run is about.
+  FAKE_WIFI_DELAY_S=0 python3 /src/fake_hal.py > /out/fake-hal.log 2>&1 &
 fi
 
 mount -t proc proc "$HUB"/proc 2>/dev/null || mount --rbind /proc "$HUB"/proc
@@ -206,6 +223,14 @@ WRAP
   ENGINE_PID=$ENGINE python3 -I /src/webui_checks.py || fail "codex_webui checks failed (see the report below)"
 fi
 
+# --cloud: ten minutes against a dead Logitech cloud, with Melodious installed
+# and the blocker on. cloud_checks.py drives the engine through the shipped
+# helper and fails on a missed or slow answer, or a stall in the engine log.
+if [ "$ready" -eq 1 ] && [ -n "${CLOUD:-}" ]; then
+  ENGINE_PID=$ENGINE CLOUD="$CLOUD" python3 -I /src/cloud_checks.py \
+    || fail "the engine stalled against a '$CLOUD' cloud (see the report below)"
+fi
+
 # Any Lua error at load or in a task. The engine logs a dead task as
 # "ERROR ... TASK n [ file ] ERROR:file:line: message" plus a traceback.
 ENGINE_LOG_FOR_ERRORS=/out/engine.log
@@ -222,6 +247,8 @@ fi
 for marker in \
     "codex fire-and-forget broadcastEvent installed" \
     "codex cloud HTTP guard installed" \
+    "codex cloud DNS guard installed" \
+    "codex cloud async HTTP guard installed" \
     "codex offline HBus guards registered" \
     "codex activity restrictions installed"; do
   grep -q -F "$marker" /out/engine.log || fail "missing from the engine log: $marker"

@@ -59,6 +59,7 @@ KEEP=""
 WEBUI=0
 FW203=0
 WEDGE=0
+CLOUD=""
 BASELINE=0
 WEBUI_BIN="$REPO_ROOT/payload/bin/codex_webui"
 HBUS_BIN="$REPO_ROOT/payload/bin/codex_hbus"
@@ -69,10 +70,11 @@ while [ "$#" -gt 0 ]; do
     --webui) WEBUI=1; shift ;;
     --fw203) FW203=1; shift ;;
     --discovery-wedge) WEDGE=1; shift ;;
+    --cloud) CLOUD=$2; shift 2 ;;
     --webui-baseline)
       WEBUI=1; BASELINE=1
       WEBUI_BIN="$2/codex_webui"; HBUS_BIN="$2/codex_hbus"; shift 2 ;;
-    *) echo "usage: $0 [--netservicestarter FILE] [--keep DIR] [--webui | --webui-baseline DIR | --fw203 | --discovery-wedge]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--netservicestarter FILE] [--keep DIR] [--webui | --webui-baseline DIR | --fw203 | --discovery-wedge | --cloud hang|refuse]" >&2; exit 2 ;;
   esac
 done
 
@@ -122,6 +124,17 @@ if [ "$WEDGE" -eq 1 ]; then
   cp "$REPO_ROOT/tools/hub-root/harmony_xmpp_root_shell.py" "$WORK/src/harmony_xmpp_root_shell.py"
   cp "$REPO_ROOT/tools/hub-root/harmony_usb_bridge.py" "$WORK/src/harmony_usb_bridge.py"
   cp "$REPO_ROOT/tools/hub-root/dropbearmulti" "$WORK/src/dropbearmulti"
+fi
+if [ -n "$CLOUD" ]; then
+  cp "$HERE/fake_cloud.py" "$WORK/src/fake_cloud.py"
+  cp "$HERE/cloud_checks.py" "$WORK/src/cloud_checks.py"
+  # hal is not in the firmware image the harness can run, so without this the
+  # engine's wifi.status hbus call never answers and
+  # common.isInternetAvailable() returns 500 before it reaches the DNS lookup
+  # this run exists to exercise. The fake answers wifi.status with an ssid,
+  # a gateway and an address, which is what that function checks before it
+  # asks socket.dns.toip(prefMgr.environment or "ping.myharmony.com").
+  cp "$HERE/fw203/fake_hal.py" "$WORK/src/fake_hal.py"
 fi
 if [ "$WEBUI" -eq 1 ]; then
   [ -f "$WEBUI_BIN" ] && [ -f "$HBUS_BIN" ] || { echo "FAIL: $WEBUI_BIN or $HBUS_BIN is missing" >&2; exit 1; }
@@ -179,7 +192,8 @@ docker run --rm --network none \
   --security-opt systempaths=unconfined \
   -e READY_TIMEOUT="${READY_TIMEOUT:-90}" -e SETTLE_SECONDS="${SETTLE_SECONDS:-6}" \
   -e WEBUI="$WEBUI" -e BASELINE="$BASELINE" -e FW203="$FW203" -e WEDGE="$WEDGE" \
-  -e WEDGE_PROBE_SECONDS="${WEDGE_PROBE_SECONDS:-480}" \
+  -e WEDGE_PROBE_SECONDS="${WEDGE_PROBE_SECONDS:-480}" -e CLOUD="$CLOUD" \
+  -e CLOUD_SECONDS="${CLOUD_SECONDS:-600}" -e CLOUD_TICK="${CLOUD_TICK:-20}" \
   -v "$ROOTFS:/rootfs:ro" -v "$WORK/src:/src:ro" -v "$WORK/seed:/seed:ro" -v "$WORK/out:/out" \
   -v "$HERE/boot.sh:/boot.sh:ro" \
   "$IMAGE" sh /boot.sh || rc=$?
@@ -208,6 +222,10 @@ if [ "$rc" -eq 0 ]; then
       echo "ok: codex_webui's in-process engine calls were answered by the real engine, and the fallbacks held"
     fi
   fi
+  if [ -n "$CLOUD" ]; then
+    cat "$WORK/out/cloud-report.txt"
+    echo "ok: the engine stayed responsive for the whole window with the cloud in '$CLOUD' mode"
+  fi
   exit 0
 fi
 echo "engine-boot failed (exit $rc)"
@@ -215,6 +233,10 @@ echo "engine-boot failed (exit $rc)"
 if [ -f "$WORK/out/webui-report.txt" ]; then
   echo "--- codex_webui checks"
   cut -c1-400 "$WORK/out/webui-report.txt"
+fi
+if [ -f "$WORK/out/cloud-report.txt" ]; then
+  echo "--- cloud blocker checks"
+  cut -c1-400 "$WORK/out/cloud-report.txt"
 fi
 if [ -f "$WORK/out/fw.log" ]; then
   echo "--- fw203 probe"

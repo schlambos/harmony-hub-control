@@ -128,6 +128,25 @@ local function cloudBlockerEnabled()
   return not (value == "0" or value == "off" or value == "false" or value == "disabled" or value == "allow" or value == "allowed")
 end
 
+-- A bare host name (no scheme), as socket.dns.toip is given it: lower-cased,
+-- with the root label's trailing dot dropped, since "myharmony.com." and
+-- "myharmony.com" are the same name to a resolver.
+local function isCloudHostName(host)
+  if type(host) ~= "string" or host == "" then
+    return false
+  end
+  host = string.lower(host)
+  if string.sub(host, -1) == "." then
+    host = string.sub(host, 1, -2)
+  end
+  for _, pattern in ipairs(CLOUD_HOST_PATTERNS) do
+    if string.find(host, pattern) then
+      return true
+    end
+  end
+  return false
+end
+
 -- Stock tasks (discovery, TimeManager, crashlog) keep calling Logitech over
 -- HTTPS. Behind the blocker those calls can die inside the TLS client with
 -- "bad argument #1 to '?' (table expected, got number)" and kill the task,
@@ -136,16 +155,7 @@ end
 -- works.http table, so patching it covers every stock caller.
 local function isCloudHost(url)
   local host = type(url) == "string" and string.match(url, "^%a+://([^/:]+)")
-  if not host then
-    return false
-  end
-  host = string.lower(host)
-  for _, pattern in ipairs(CLOUD_HOST_PATTERNS) do
-    if string.find(host, pattern) then
-      return true
-    end
-  end
-  return false
+  return isCloudHostName(host)
 end
 
 -- Offline time zone. The activity engine takes its UTC offset (schedules,
@@ -412,6 +422,73 @@ local function installCloudHttpGuard()
   end
   http.__codexCloudGuard = true
   log.notice("codex cloud HTTP guard installed")
+end
+
+-- The HTTP guard only sees a URL. Stock code also asks for a Logitech host by
+-- name, without any URL: tasks/harmonywebservices/core/common.lua's
+-- isInternetAvailable() calls
+-- socket.dns.toip(prefMgr.environment or "ping.myharmony.com") after hal
+-- answers wifi.status, and works/socket.lua's dns.toip parks the calling task
+-- on system.dnsQueue + system.yieldSocketRecv for up to DNS_POLL_TIMEOUT
+-- (60 s) waiting for a resolver that may never answer. That lookup never
+-- reaches the HTTP guard, so with Logitech's resolvers slow, hanging or gone
+-- every caller of isInternetAvailable() (harmony.engine?gettime before NTP has
+-- set the clock, ipmanager's IP-device fallback, resourcemanager's sync abort
+-- record, the stock discovery proxy, the crashlog uploader, the automation
+-- plugins) waited out the resolver.
+-- socket.dns is the shared LuaSocket dns table works/socket.lua writes its own
+-- toip/resolveip onto, so patching it here covers every stock caller the same
+-- way the HTTP guard covers every stock http caller. Refuse before the lookup
+-- is queued, with the same clean failure the HTTP guard returns.
+local function installCloudDnsGuard()
+  local dns = socket.dns
+  if type(dns) ~= "table" or dns.__codexCloudDnsGuard then
+    return
+  end
+  for _, name in ipairs({"toip", "resolveip"}) do
+    local stock = dns[name]
+    if type(stock) == "function" then
+      dns[name] = function(hostname, ...)
+        if isCloudHostName(hostname) and cloudBlockerEnabled() then
+          log.notice("codex cloud blocker refused dns lookup", tostring(hostname))
+          return nil, "host not found"
+        end
+        return stock(hostname, ...)
+      end
+    end
+  end
+  dns.__codexCloudDnsGuard = true
+  log.notice("codex cloud DNS guard installed")
+end
+
+-- works/http.lua's asyncRequest calls the raw socket.http request it captured
+-- when it loaded, not the works.http.request the guard above wraps, so an
+-- async request to a cloud host went straight to the network. Nothing on an
+-- installed hub calls it with the blocker on (only pubnub does, and the
+-- blocker stops pubnub from starting), but the hole is real: refuse it here
+-- too, answering the way works/http.lua's own failure path does, from a task,
+-- so an onFail callback still runs asynchronously.
+local function installCloudAsyncHttpGuard()
+  if type(http.asyncRequest) ~= "function" or http.__codexCloudAsyncGuard then
+    return
+  end
+  local asyncRequest = http.asyncRequest
+  http.asyncRequest = function(request, body)
+    local url = type(request) == "table" and request.url or request
+    if isCloudHost(url) and cloudBlockerEnabled() then
+      log.notice("codex cloud blocker refused", tostring(url))
+      local onFail = type(request) == "table" and request.onFail
+      if type(onFail) == "function" then
+        system.addTask("asyncRequest-refused", function()
+          onFail("host not found")
+        end)
+      end
+      return true
+    end
+    return asyncRequest(request, body)
+  end
+  http.__codexCloudAsyncGuard = true
+  log.notice("codex cloud async HTTP guard installed")
 end
 
 -- Stock tasks/connectserver/core/utils.lua:broadcastEvent uses
@@ -2435,6 +2512,16 @@ if not melodiousOff() then
     log.notice("codex offline setup seed failed:", tostring(setupErr))
   end
   installCloudHttpGuard()
+  -- pcall'd like the wraps above: a failure here must never stop
+  -- connectserver from booting (#362).
+  local dnsOk, dnsErr = pcall(installCloudDnsGuard)
+  if not dnsOk then
+    log.notice("codex cloud DNS guard failed:", tostring(dnsErr))
+  end
+  local asyncOk, asyncErr = pcall(installCloudAsyncHttpGuard)
+  if not asyncOk then
+    log.notice("codex cloud async HTTP guard failed:", tostring(asyncErr))
+  end
   installOfflineApiGuards()
   installActivityRestrictions()
   installNetworkAttributeOverride()
