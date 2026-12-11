@@ -360,6 +360,52 @@ local function activityListText()
   })
 end
 
+-- A MapList the size of Hub 1's real one (24 maps, 744 buttons, about
+-- 286 KB of JSON on the hub) with home-control and program actions mixed
+-- in, so the per-device planning cost of list() is the Hub 1 cost (#352).
+local function hub1SizedMapListText(deviceIds)
+  local skins = {"16417", "16422", "16414", "16420"}
+  local maps = {}
+  local n = 0
+  for mapIndex = 1, 24 do
+    local buttons = {}
+    for _ = 1, 31 do
+      n = n + 1
+      local action
+      if n % 4 == 0 then
+        action = {
+          __type = "ButtonHomeControlAction", Order = 0, EventType = 1, Id = 0,
+          DeviceId = deviceIds[(math.floor(n / 4) % #deviceIds) + 1],
+          GroupId = NULL, SubDeviceId = NULL, Value = NULL, Property = NULL,
+          ChangeType = NULL, Targets = {},
+        }
+      elseif n % 4 == 1 then
+        action = {
+          __type = "ButtonProgramAction", Order = 0, EventType = 1, Id = 0,
+          ProgramId = deviceIds[(math.floor(n / 4) % #deviceIds) + 1],
+        }
+      else
+        action = {
+          __type = "ButtonCommandAction", Order = 0, EventType = 1, Id = 0,
+          ["DeviceId-"] = 10, CommandName = "PowerToggle",
+        }
+      end
+      buttons[#buttons + 1] = {
+        __type = "HardRemoteButton", FunctionGroupType = 0, ButtonId = n,
+        ButtonState = 1, ButtonKey = "Key" .. n,
+        ButtonAction = action,
+        ButtonLongPressAction = NULL, ButtonDoublePressAction = NULL,
+      }
+    end
+    maps[#maps + 1] = {
+      __type = "RootButtonMap",
+      ButtonMapIdentifier = skins[(mapIndex - 1) % #skins + 1] .. "Root",
+      Sequences = {}, Buttons = buttons,
+    }
+  end
+  return encodeJson({ButtonMaps = maps})
+end
+
 -- One harness per scenario: fresh fake filesystem + resources, plugin loaded
 -- against it, worker started. Returns state plus the op table.
 local function makeHarness(opts)
@@ -383,7 +429,7 @@ local function makeHarness(opts)
   end
   local state = {
     fs = fs, dirs = dirs, index = index,
-    saves = {}, reloads = {}, broadcasts = {},
+    saves = {}, reloads = {}, broadcasts = {}, yields = 0,
     failReloadOnce = opts.failReloadOnce or false,
     failSaveOnce = opts.failSaveOnce or false,
     failSaveNamed = opts.failSaveNamed,
@@ -465,7 +511,7 @@ local function makeHarness(opts)
       uuid = function() uuidN = uuidN + 1 return string.format("00000000-0000-4000-8000-%012d", uuidN) end,
       jiffies = function() return { tomillis = function() return 1000 end } end,
       tiggleWatchDog = function() end,
-      yield = function() end,
+      yield = function() state.yields = state.yields + 1 end,
       blockingSleep = function() end,
       sleep = function() end,
       addTask = function(name, fn)
@@ -770,6 +816,103 @@ do
     #state.saves == 0 and #state.reloads == 0 and
     state.fs["/data/resources/AutomationConfig.json"] == beforeConfig and
     state.fs["/data/resources/MapList.json"] == beforeMaps)
+  state._cleanup()
+end
+
+-- == list() agrees with plan() for every device =============================
+-- The one-pass list must name exactly what the per-device plan names, in
+-- the plan's order, or the confirm sheet and the removal would drift.
+
+do
+  local state, harness = makeHarness({
+    config = fullConfigText(),
+    mapList = fullMapListText(),
+    activityList = activityListText(),
+  })
+  local config = configOf(state.fs)
+  local maps = mapsOf(state.fs)
+  local activities = decodeJson(state.fs["/data/resources/ActivityList.json"])
+  local listed = {}
+  for _, device in ipairs(harness.list().devices or {}) do
+    listed[device.id] = device
+  end
+  local allSame = true
+  local detail = ""
+  for id in pairs(config.devices) do
+    local plan = harness.plan(config, maps, activities, id)
+    local want = {}
+    for _, reference in ipairs(plan.references) do
+      want[#want + 1] = reference.label
+    end
+    local got = listed[id] and listed[id].alsoClears or {}
+    if #got ~= #want then
+      allSame = false
+      detail = id .. ": list has " .. #got .. ", plan has " .. #want
+    else
+      for i = 1, #want do
+        if got[i] ~= want[i] then
+          allSame = false
+          detail = id .. " #" .. i .. ": list " .. tostring(got[i]) ..
+            " != plan " .. tostring(want[i])
+        end
+      end
+    end
+    if listed[id] == nil or listed[id].name ~= plan.name or
+        listed[id].gatewayId ~= plan.gatewayId or
+        listed[id].gatewayLastDevice ~= plan.gatewayLastDevice then
+      allSame = false
+      detail = id .. ": list fields differ from the plan"
+    end
+  end
+  check("list: alsoClears matches plan() for every synthetic device", allSame, detail)
+  state._cleanup()
+end
+
+-- == Hub 1 sized list fits the time budget (#352) ============================
+-- list() used to plan every device separately: 59 scans of a 286 KB
+-- MapList (744 buttons) and the program list, each scan yielding to the
+-- scheduler per button. On Hub 1 that ran past the web UI's 120 s wait
+-- with the writer lock held. The counters here are the budget: no
+-- per-device plan calls, and scheduler yields in the hundreds, not the
+-- tens of thousands. The clock check is a loose backstop only.
+
+do
+  local hub1 = decodeJson(HUB1)
+  local deviceIds = {}
+  for id in pairs(hub1.devices) do
+    deviceIds[#deviceIds + 1] = id
+  end
+  table.sort(deviceIds)
+  local state, harness = makeHarness({
+    mapList = hub1SizedMapListText(deviceIds),
+    activityList = activityListText(),
+  })
+  local planCalls = 0
+  local originalPlan = harness.plan
+  harness.plan = function(...)
+    planCalls = planCalls + 1
+    return originalPlan(...)
+  end
+  -- Inside a coroutine, as the worker runs it on the hub, so keepAlive()
+  -- really yields: each yield is a scheduler turn there, and the old
+  -- per-device planning yielded once per button per device.
+  local res
+  local co = coroutine.create(function() res = harness.list() end)
+  local started = os.clock()
+  local coOk, coErr = coroutine.resume(co)
+  local elapsed = os.clock() - started
+  if not coOk then error(coErr) end
+  check("Hub 1 sized: the list names every device",
+    res.ok == true and #(res.devices or {}) == #deviceIds,
+    tostring(#(res.devices or {})))
+  check("Hub 1 sized: the list plans no device separately",
+    planCalls == 0, tostring(planCalls) .. " plan calls")
+  check("Hub 1 sized: the list yields hundreds of times, not tens of thousands",
+    state.yields < 5000, tostring(state.yields) .. " yields")
+  check("Hub 1 sized: the list is fast on the host clock",
+    elapsed < 2, string.format("%.3fs", elapsed))
+  print(string.format("INFO Hub 1 sized list: %.3fs, %d yields, %d plan calls",
+    elapsed, state.yields, planCalls))
   state._cleanup()
 end
 
