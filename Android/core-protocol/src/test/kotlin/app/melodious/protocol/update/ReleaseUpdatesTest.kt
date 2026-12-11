@@ -143,6 +143,10 @@ class ReleaseUpdatesTest {
         assertTrue(GitHubReleases.hubNote(HubSoftware.Legacy, latest).contains("1.2 or older"))
         assertTrue(GitHubReleases.hubNote(HubSoftware.Known("1.2.5"), latest).contains("runs Melodious 1.2.5"))
         assertTrue(GitHubReleases.hubNote(HubSoftware.Known("1.3.0-rc1"), latest).contains("runs Melodious 1.3.0-rc1"))
+        // #421: name the desktop app's menus, not a bare "Settings → Updates".
+        val note = GitHubReleases.hubNote(HubSoftware.Known("1.2.5"), latest)
+        assertTrue(note.contains("Melodious menu"))
+        assertTrue(note.contains("File menu"))
         assertEquals("", GitHubReleases.hubNote(HubSoftware.Known("1.3.0"), latest))
         assertEquals("", GitHubReleases.hubNote(null, latest))
     }

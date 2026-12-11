@@ -99,7 +99,7 @@ version, hub firmware, remote model and steps.
 Your devices, activities, buttons and settings are kept.
 
 1. **Desktop app.** Install `Melodious-2.6.0-rc1` over the old one.
-2. **Hub.** In the desktop app, open Settings → Updates → Reinstall / repair hub software…, choose
+2. **Hub.** In the desktop app, choose **Reinstall / Repair Hub Software…** (in the Melodious menu on a Mac or the File menu on Windows and Linux), choose
    `melodious-hub-2.6.0-rc1.zip` from this release, and let it run. (Update hub… only offers
    stable releases, so it won't show a release candidate.)
 3. **Android.** Uninstall 2.5.0, then install `melodious-2.6.0-rc1.apk`.
@@ -107,7 +107,7 @@ Your devices, activities, buttons and settings are kept.
 
 No desktop app? Unzip `melodious-hub-2.6.0-rc1.zip` and run its installer instead.
 
-To go back, use Reinstall / repair hub software… with `melodious-hub-2.5.0.zip`, then restore your
+To go back, use **Reinstall / Repair Hub Software…** again with `melodious-hub-2.5.0.zip`, then restore your
 backup.
 
 ## Upgrade notes

@@ -62,8 +62,9 @@ Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
   same tab opens a package made with
   `tools/catalog/harmony_catalog.py` (see
   [its README](../tools/catalog/README.md)).
-- **Update hub…** and **Reinstall / repair hub software…** over SSH are
-  described in [INSTALL.md](INSTALL.md#updating).
+- **Update hub…** (in the desktop app's Settings window) and
+  **Reinstall / Repair Hub Software…** (in that window and in the app's
+  menu) over SSH are described in [INSTALL.md](INSTALL.md#updating).
 
 Limits:
 - Reuse, don't rewrite: the UI is the existing bundle, built by
@@ -386,14 +387,17 @@ bundle copy, catalog package or token is ever committed.
   an update. On macOS, Install and Restart fetches the matching zip and
   `SHA256SUMS.txt` from that release (redirects only within GitHub).
   Windows opens the release page for a new installer; Linux source users
-  update their checkout. Turn checks off in Settings → Updates.
-- **Update hub…** (Settings → Updates, when a newer hub release is out)
+  update their checkout. Turn checks off in the desktop app's Settings
+  window (Settings… in the Melodious menu on macOS or the File menu on
+  Windows/Linux), under Updates.
+- **Update hub…** (in that Settings window, when a newer hub release is out)
   downloads `melodious-hub-<v>.zip` and `SHA256SUMS.txt` from that release.
   It then talks to your hub over SSH with `~/.ssh/harmony_owner_*`, the
   installer's key, using your `~/.ssh/known_hosts`. Nothing about the update
   goes anywhere but GitHub and your hub.
-- **Reinstall / repair hub software…** (Settings → Updates and the menu,
-  whatever version the hub runs) does the same from a source you pick: the
+- **Reinstall / Repair Hub Software…** (in that Settings window and in the
+  Melodious menu on macOS or the File menu on Windows/Linux, whatever
+  version the hub runs) does the same from a source you pick: the
   latest GitHub release, downloaded and checked the same way, or a
   `melodious-hub-<v>.zip` on this computer, which is read locally and
   downloads nothing.

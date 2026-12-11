@@ -420,9 +420,9 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
     await releaseCandidates.click();
     await page.waitForSelector("#updatesReleaseCandidates:not(:checked):not([disabled])");
 
-    // Reinstall / repair is offered whatever version the hub reports: in Settings → Updates and next to Check for Updates… in the menu.
+    // Reinstall / Repair is offered whatever version the hub reports: in the desktop Settings window's Updates section and next to Check for Updates… in the app menu.
     await page.waitForSelector("#updatesReinstallBtn:not([disabled])", { timeout: 10000 });
-    assert.equal((await page.textContent("#updatesReinstallBtn")).trim(), "Reinstall / repair hub software…");
+    assert.equal((await page.textContent("#updatesReinstallBtn")).trim(), "Reinstall / Repair Hub Software…");
     const updateMenuLabels = await electronApp.evaluate(({ Menu }) =>
       Menu.getApplicationMenu().items[0].submenu.items.map((i) => i.label).filter((l) => /Updates|Hub Software/.test(l)));
     assert.deepEqual(updateMenuLabels.sort(), ["Check for Updates…", "Reinstall / Repair Hub Software…"]);

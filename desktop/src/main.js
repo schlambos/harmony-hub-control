@@ -296,7 +296,7 @@ async function askAboutUpdateChecks() {
     detail:
       "Melodious can ask GitHub once a day whether a newer version is out. " +
       "GitHub sees your IP address and this app's version; nothing about your hub or devices is sent. " +
-      "Nothing downloads unless you choose to. You can change this in Settings.",
+      `Nothing downloads unless you choose to. You can change this later in Settings… (in the ${process.platform === "darwin" ? "Melodious" : "File"} menu of this app).`,
     buttons: ["Check daily", "Not now"],
     defaultId: 0,
     cancelId: 1,
@@ -521,7 +521,7 @@ async function reinstallHubFlow() {
       showMessage,
       onStart: () => {
         setDockProgress(2);
-        // Settings → Updates shows the progress.
+        // The desktop Settings window's Updates section shows the progress.
         if (pageMode !== "settings") openSettingsPage();
       },
     });

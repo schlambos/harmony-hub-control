@@ -740,6 +740,10 @@ test("classifyHubSignals covers all five verdicts, offline USB getProvisionInfo 
   assert.equal(melodiousInstalled.verdict, VERDICTS.MELODIOUS_INSTALLED);
   assert.equal(melodiousInstalled.mismatch.hasMismatch, true);
   assert.equal(melodiousInstalled.firmwareGate.passes, true);
+  // #421: point at the desktop app's own menu (Melodious on macOS, File on
+  // Windows/Linux), never the hub web app's Settings → Updates.
+  assert.match(melodiousInstalled.mismatch.message, /Reinstall \/ Repair Hub Software… from the (Melodious|File) menu/);
+  assert.match(melodiousInstalled.recommendedNextStep, /Reinstall \/ Repair Hub Software… from the (Melodious|File) menu/);
 });
 
 test("detectAndClassify, runWizardAction, and wizard:* IPC handlers enforce sender security, isWizardDevAvailable gating, stdin piping, and native .hfw2 dialog", async () => {

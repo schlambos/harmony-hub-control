@@ -107,8 +107,9 @@ object GitHubReleases {
     fun hubNote(hub: HubSoftware?, latestHub: LatestRelease?): String {
         if (hub == null || latestHub == null) return ""
         val latest = ReleaseVersion.parse(latestHub.version) ?: return ""
-        val update = "Hub ${latestHub.versionLabel} is out. Use Update hub… in the Melodious desktop app, " +
-            "or run the installer from the release page if you can't use the desktop app."
+        val update = "Hub ${latestHub.versionLabel} is out. Use Update hub… in the Melodious desktop app's " +
+            "Settings window (Melodious menu → Settings… on a Mac, File menu → Settings… on Windows and Linux; " +
+            "the Updates section there), or run the installer from the release page if you can't use the desktop app."
         return when (hub) {
             HubSoftware.Legacy ->
                 "Your hub runs Melodious 1.2 or older. $update"

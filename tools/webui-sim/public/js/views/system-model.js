@@ -184,7 +184,7 @@ export function missingBinariesRemedy(files) {
     : `${missing.slice(0, 3).join(", ")} and ${missing.length - 3} more`;
   return (
     `${names} ${missing.length === 1 ? "is" : "are"} not on the hub under /data/codex/bin. ` +
-    "Use Reinstall / repair hub software… in the Melodious desktop app to restore the missing files. " +
+    "Use Reinstall / Repair Hub Software… in the Melodious desktop app (in the Melodious menu on a Mac or the File menu on Windows and Linux) to restore the missing files. " +
     "If you can't use the desktop app, run the installer from the release page."
   );
 }
