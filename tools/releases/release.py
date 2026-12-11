@@ -4,10 +4,18 @@
   manifest <dir>  Read the release assets in <dir>, write melodious-update.json
                   (versions, compatibility, and the SHA-256 of every hub payload
                   file) and SHA256SUMS.txt over all assets including that file.
-                  A hub release also carries BusyBox's upstream source tarball,
-                  checked against the pin in the hub zip.
+                  A hub release also carries BusyBox's upstream source tarball
+                  (and, when asix.ko ships, the GPL-2.0 hub kernel archive),
+                  checked against the pins in the hub zip. With --kernel6
+                  (3.0 / Linux 6.18 releases) it also requires the one-slot
+                  loader, stage-2 bundle and core module set, plus every
+                  GPLv3/GPLv2/LGPL upstream tarball those binaries need
+                  (wolfSSL, wpa_supplicant, Linux, musl, libnl-tiny), all
+                  pinned in the zip's third_party READMEs and in
+                  build/kernel6-sprint1/build.sh inside the zip.
   verify <dir>    Check every checksum, that nothing in <dir> is left out, and
-                  that the manifest agrees with the assets.
+                  that the manifest agrees with the assets. A folder holding
+                  only part of the 6.18 set is rejected, never half-shipped.
 
 Releases are not signed: the checksums prove a download is intact, not who
 published it. See docs/RELEASING.md.
@@ -43,6 +51,8 @@ HUB_FILES = {
     "payload/bin/codex_bthid_keyboard": ("/data/codex/bin/codex_bthid_keyboard", "755", 1),
     "payload/bin/codex_bt_pair_agent": ("/data/codex/bin/codex_bt_pair_agent", "755", 1),
     "payload/bin/codex_androidtv": ("/data/codex/bin/codex_androidtv", "755", 1),
+    "payload/bin/codex_ble": ("/data/codex/bin/codex_ble", "755", 1),
+    "payload/bin/codex_hubd": ("/data/codex/bin/codex_hubd", "755", 1),
     "payload/bin/codex_usbeth": ("/data/codex/bin/codex_usbeth", "755", 1),
     "payload/bin/plugin-service": ("/data/codex/bin/plugin-service", "755", 3),
     "payload/activity/codexactivity.lua": ("/pkg/codexactivity/codexactivity.lua", "644", 2),
@@ -57,6 +67,14 @@ HUB_FILES = {
     "payload/scripts/offline_egress_guard.sh": ("/data/codex/offline_egress_guard.sh", "755", 3),
     "payload/scripts/recovery_ap.sh": ("/data/codex/recovery_ap.sh", "755", 3),
     "payload/scripts/androidtv_service.sh": ("/data/codex/androidtv_service.sh", "755", 3),
+    "payload/scripts/ble_service.sh": ("/data/codex/ble_service.sh", "755", 3),
+    "payload/scripts/hubd_service.sh": ("/data/codex/hubd_service.sh", "755", 3),
+    "payload/scripts/codex_breadcrumb.sh": ("/data/codex/codex_breadcrumb.sh", "755", 3),
+    # Launched by init.sh / usb_eth_service.sh (6.18 port policy); the
+    # installers do not yet list it as a candidate (see the drift test's
+    # INSTALLER_GAP_FILES), but the hub zip ships it so a release manifest
+    # never silently drops a file the boot scripts expect.
+    "payload/scripts/usb_port_service.sh": ("/data/codex/usb_port_service.sh", "755", 3),
     "payload/scripts/bundled_plugins.sh": ("/data/codex/bundled_plugins.sh", "755", 3),
     # The stamp says which first-party plugin package this hub has installed. When it
     # differs, the update also sends the package(s) in HUB_PLUGIN_PACKAGES to the hub's
@@ -96,6 +114,49 @@ BUSYBOX_SOURCE_FILES = ("LICENSE", "README.md", "busybox.config")
 # complete source comes from where the binary does (GPLv2 section 3(a)). The
 # README names it and pins its SHA-256.
 BUSYBOX_UPSTREAM = re.compile(r"\b(busybox-([0-9.]+)\.tar\.bz2)`?, SHA-256 `([0-9a-f]{64})`")
+# Licence/notices for binaries that always ship in the hub zip: BearSSL
+# (codex_androidtv/codex_webos TLS) and NimBLE+TinyCrypt (codex_ble). Their
+# directories ride in the zip so the corresponding source is beside the
+# binaries (Apache-2.0 / BSD-3-Clause notices; NimBLE's pin also covers
+# TinyCrypt, which has no separate download).
+HUB_NOTICE_FILES = {
+    "third_party/bearssl-0.6/LICENSE",
+    "third_party/nimble-1.8.0/LICENSE", "third_party/nimble-1.8.0/README.md",
+    "third_party/tinycrypt/LICENSE", "third_party/tinycrypt/README.md",
+}
+# GPL-2.0 hub kernel (asix.ko): its archive is a release asset (below) and
+# this directory is its licence/config/patches inside the zip.
+HARMONY_KERNEL_DIR = "third_party/linux-2.6.31-harmony"
+HARMONY_KERNEL_FILES = (
+    "LICENSE", "README.md", "harmony-hub-4.15.600.config",
+)
+HARMONY_UPSTREAM = re.compile(r"\b(Harmony\.hub\.[^\s`|]+\.tar\.zip)[^\n]*`([0-9a-f]{64})`")
+# Linux 6.18 (Melodious 3.0) release assets beside the hub zip. Required set
+# ships together or not at all; the dongle set and the staging-tools archive
+# are optional, but a dongle set brings its firmware licences with it.
+KERNEL6_REQUIRED_ASSETS = ("harmony-hub-loader.uImage", "k6s2-stage2.tar", "k6s2-modules.tar")
+KERNEL6_OPTIONAL_ASSETS = ("k6s2-dongle-modules.tar", "k6s2-staging-tools.tar")
+KERNEL6_FIRMWARE_LICENCES = ("LICENCE.mediatek", "LICENCE.rtlwifi_firmware.txt", "LICENSE.wireless-regdb")
+# wolfSSL notices ride in the zip for a 6.18 release: wpa_supplicant is not
+# on wolfSSL's GPLv3 exception list, so the combined binary is GPLv3 and
+# both upstream tarballs (wolfSSL and wpa_supplicant) are required assets.
+WOLFSSL_DIR_RE = re.compile(r"^third_party/wolfssl-([0-9.]+)/")
+KERNEL6_NOTICE_FILES = ("LICENSE", "LICENSING", "README.md")
+# build/kernel6-sprint1/ corresponding source that must ride in the zip for
+# a 6.18 release (scripts, configs, DTS, validator, staging tools named in
+# that README's GPL section), plus one-or-more files under each prefix.
+KERNEL6_SOURCE_DIR = "build/kernel6-sprint1"
+KERNEL6_SOURCE_FILES = {
+    "build.sh", "docker.sh", "Dockerfile", "README.md", "validate.py",
+    "ksyms-extmod.txt", "ar9330_logitech_harmony-hub.sprint1.dts",
+    "harmony_hub.harmony-ng-v4.config", "loader.config",
+    "sprint1b.config", "sprint1b-size.config", "sprint1c.config",
+    "sprint1e.config", "sprint2.config",
+    "tools/stage-module-set.sh", "tools/stage-dongle-set.sh",
+    "tools/stage-stage2.sh", "tools/mtdflash.c", "tools/k6-stage.c",
+    "initramfs/wpa.config",
+}
+KERNEL6_SOURCE_PREFIXES = ("patches/", "initramfs/", "drivers/")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 RELEASE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:-rc[1-9]\d*)?")
 
@@ -132,10 +193,93 @@ def asset_names(series: str, version: str) -> dict:
     return {"hub": f"melodious-hub-{version}.zip", "apk": f"melodious-{version}.apk", "mac": mac, "win": win}
 
 
-def source_assets(folder: Path, series: str, version: str) -> dict[str, str]:
+def parse_busybox_pin(text: str, readme: str) -> tuple[str, str]:
+    """(tarball name, SHA-256) from a third_party/busybox-<v>/README.md text."""
+    m = BUSYBOX_UPSTREAM.search(text)
+    if not m:
+        raise ReleaseError(f"{readme} doesn't name the upstream busybox-<version>.tar.bz2 and its SHA-256")
+    if readme != f"third_party/busybox-{m.group(2)}/README.md":
+        raise ReleaseError(f"{readme} names {m.group(1)}, another version")
+    return m.group(1), m.group(3)
+
+
+def parse_harmony_kernel_pin(text: str, readme: str) -> tuple[str, str]:
+    """(archive name, SHA-256) from third_party/linux-2.6.31-harmony/README.md."""
+    m = HARMONY_UPSTREAM.search(text)
+    if not m:
+        raise ReleaseError(f"{readme} doesn't name the upstream Harmony.hub archive and its SHA-256")
+    return m.group(1), m.group(2)
+
+
+def parse_wolfssl_pins(text: str, readme: str) -> dict[str, str]:
+    """wolfSSL and wpa_supplicant pins from third_party/wolfssl-<v>/README.md.
+
+    Returns {"wolfssl": sha, "wpa_supplicant": sha}. The wolfSSL row's first
+    SHA-256 is the GitHub release tarball (the vendor zip on the same line
+    carries a different digest and is not the release asset)."""
+    wolf = re.search(r"Upstream source[^\n]*?SHA-256 `([0-9a-f]{64})`", text)
+    wpa = re.search(r"wpa_supplicant source[^\n]*?SHA-256 `([0-9a-f]{64})`", text)
+    if not wolf or not wpa:
+        raise ReleaseError(f"{readme} doesn't pin both the wolfSSL tarball and wpa_supplicant-2.11.tar.gz SHA-256s")
+    return {"wolfssl": wolf.group(1), "wpa_supplicant": wpa.group(1)}
+
+
+def parse_kernel6_build_pins(text: str, where: str) -> dict[str, str]:
+    """Pinned upstream inputs from build/kernel6-sprint1/build.sh (its header
+    assignments are the single source of truth: KVER/KSHA256, MUSLVER/…,
+    WPAVER/…, NLCOMMIT/…, WOLFVER/… and the firmware commits)."""
+    wanted = ("KVER", "KSHA256", "MUSLVER", "MUSLSHA256", "WPAVER", "WPASHA256",
+              "NLCOMMIT", "NLSHA256", "WOLFVER", "WOLFSHA256", "FWCOMMIT", "REGDBCOMMIT")
+    pins: dict[str, str] = {}
+    for name in wanted:
+        m = re.search(rf"^{name}=\"?([A-Za-z0-9.\-]+)\"?$", text, re.M)
+        if not m:
+            raise ReleaseError(f"{where}: doesn't pin {name} (build/kernel6-sprint1/build.sh header)")
+        pins[name] = m.group(1)
+    for name in ("KSHA256", "MUSLSHA256", "WPASHA256", "NLSHA256", "WOLFSHA256"):
+        if not re.fullmatch(r"[0-9a-f]{64}", pins[name]):
+            raise ReleaseError(f"{where}: {name} is not a SHA-256")
+    return pins
+
+
+def kernel6_source_assets(pins: dict[str, str], wolf_readme_pins: dict[str, str], where: str) -> dict[str, str]:
+    """Release-asset tarball name -> pinned SHA-256 for the 6.18 set.
+
+    Names are derived from the pins exactly as build.sh names its downloads
+    (libnl-tiny keeps build.sh's 7-character short-commit archive name), and
+    the wolfSSL README pins must agree with build.sh or the release stops."""
+    if wolf_readme_pins["wolfssl"] != pins["WOLFSHA256"]:
+        raise ReleaseError(f"{where}: wolfSSL README pin {wolf_readme_pins['wolfssl']} differs from build.sh WOLFSHA256 {pins['WOLFSHA256']}")
+    if wolf_readme_pins["wpa_supplicant"] != pins["WPASHA256"]:
+        raise ReleaseError(f"{where}: wolfSSL README wpa_supplicant pin {wolf_readme_pins['wpa_supplicant']} differs from build.sh WPASHA256 {pins['WPASHA256']}")
+    return {
+        f"linux-{pins['KVER']}.tar.xz": pins["KSHA256"],
+        f"musl-{pins['MUSLVER']}.tar.gz": pins["MUSLSHA256"],
+        f"wpa_supplicant-{pins['WPAVER']}.tar.gz": pins["WPASHA256"],
+        f"libnl-tiny-{pins['NLCOMMIT'][:7]}.tar.gz": pins["NLSHA256"],
+        f"wolfssl-{pins['WOLFVER']}.tar.gz": pins["WOLFSHA256"],
+    }
+
+
+def _zip_rel_readme(names: list[str], top: str, prefix_re, label: str, zip_name: str, required: bool = True) -> str | None:
+    found = [n for n in names
+             if n.startswith(top) and prefix_re.match(n[len(top):])
+             and n[len(top):].count("/") == 2 and n.endswith("/README.md")]
+    if len(found) != 1:
+        if required:
+            raise ReleaseError(f"{zip_name}: expected one {label}, found {len(found)}")
+        return None
+    return found[0][len(top):]
+
+
+def source_assets(folder: Path, series: str, version: str, kernel6: bool = False) -> dict[str, str]:
     """GPL source tarballs a hub release carries beside its zip: name -> pinned SHA-256.
 
-    Read from the hub zip's third_party/busybox-<version>/README.md."""
+    Always BusyBox (from the zip's third_party/busybox-<v>/README.md), plus
+    the GPL-2.0 Harmony hub kernel archive when asix.ko ships in the zip,
+    plus, for a 6.18 release, the five pinned tarballs build/kernel6-sprint1
+    needs (Linux, musl, wpa_supplicant, libnl-tiny, wolfSSL), parsed from
+    the zip's own build.sh and cross-checked against its wolfSSL README."""
     if series != "hub":
         return {}
     zip_path = folder / asset_names(series, version)["hub"]
@@ -143,34 +287,96 @@ def source_assets(folder: Path, series: str, version: str) -> dict[str, str]:
         raise ReleaseError(f"missing asset {zip_path.name} in {folder}")
     top = f"melodious-hub-{version}/"
     with zipfile.ZipFile(zip_path) as z:
-        readmes = [n for n in z.namelist()
-                   if n.startswith(top) and BUSYBOX_SOURCE_DIR.match(n[len(top):])
-                   and n[len(top):].count("/") == 2 and n.endswith("/README.md")]
-        if len(readmes) != 1:
-            raise ReleaseError(f"{zip_path.name}: expected one third_party/busybox-<version>/README.md, found {len(readmes)}")
-        text = z.read(readmes[0]).decode("utf-8", "replace")
-    m = BUSYBOX_UPSTREAM.search(text)
-    readme = readmes[0][len(top):]
-    if not m:
-        raise ReleaseError(f"{zip_path.name}: {readme} doesn't name the upstream busybox-<version>.tar.bz2 and its SHA-256")
-    if readme != f"third_party/busybox-{m.group(2)}/README.md":
-        raise ReleaseError(f"{zip_path.name}: {readme} names {m.group(1)}, another version")
-    return {m.group(1): m.group(3)}
+        names = z.namelist()
+
+        def read(rel: str) -> str:
+            return z.read(top + rel).decode("utf-8", "replace")
+
+        bb_readme = _zip_rel_readme(names, top, BUSYBOX_SOURCE_DIR, "third_party/busybox-<version>/README.md", zip_path.name)
+        sources = dict([parse_busybox_pin(read(bb_readme), bb_readme)])
+        has_asix = any(n == top + "payload/modules/usb-net/asix.ko" for n in names)
+        if has_asix:
+            hk_readme = f"{HARMONY_KERNEL_DIR}/README.md"
+            if top + hk_readme not in names:
+                raise ReleaseError(f"{zip_path.name}: asix.ko ships but {hk_readme} is missing from the zip")
+            sources.update(dict([parse_harmony_kernel_pin(read(hk_readme), hk_readme)]))
+        if kernel6:
+            wolf_readme = _zip_rel_readme(names, top, WOLFSSL_DIR_RE, "third_party/wolfssl-<version>/README.md", zip_path.name)
+            build_rel = f"{KERNEL6_SOURCE_DIR}/build.sh"
+            if top + build_rel not in names:
+                raise ReleaseError(f"{zip_path.name}: 6.18 release but {build_rel} is missing from the zip")
+            pins = parse_kernel6_build_pins(read(build_rel), build_rel)
+            sources.update(kernel6_source_assets(pins, parse_wolfssl_pins(read(wolf_readme), wolf_readme), wolf_readme))
+    return sources
 
 
 def check_source_assets(folder: Path, sources: dict[str, str]) -> None:
     for name, digest in sources.items():
         path = folder / name
         if not path.is_file():
-            raise ReleaseError(f"missing asset {name} in {folder}: BusyBox's upstream source, which a hub "
-                               "release carries for the GPL (download it from busybox.net; see docs/RELEASING.md)")
+            raise ReleaseError(f"missing asset {name} in {folder}: a GPL upstream source tarball a hub "
+                               "release carries beside its binaries with their licence (see docs/RELEASING.md; "
+                               "tools/releases/stage_gpl_sources.py lists every pin and download URL)")
         if sha256_file(path) != digest:
-            raise ReleaseError(f"{name}: SHA-256 differs from the pin in the hub zip's third_party README")
+            raise ReleaseError(f"{name}: SHA-256 differs from the pin in the hub zip (third_party README / build/kernel6-sprint1/build.sh)")
 
 
-def release_assets(folder: Path, series: str, version: str) -> list[str]:
+def kernel6_assets_present(folder: Path) -> list[str]:
+    return [n for n in KERNEL6_REQUIRED_ASSETS + KERNEL6_OPTIONAL_ASSETS if (folder / n).is_file()]
+
+
+def resolve_kernel6(folder: Path, kernel6: bool | None) -> bool:
+    """True when this release ships the 6.18 set. Explicit True/False wins;
+    None auto-detects from the folder and refuses a half-baked mix."""
+    present = kernel6_assets_present(folder)
+    missing = [n for n in KERNEL6_REQUIRED_ASSETS if n not in present]
+    if kernel6 is None:
+        if not present:
+            return False
+        if missing:
+            raise ReleaseError(f"half-baked Linux 6.18 set in {folder}: found {', '.join(present)}, missing "
+                               f"{', '.join(missing)}; ship the complete set (--kernel6) or remove the 6.18 assets")
+        return True
+    if kernel6 and missing:
+        raise ReleaseError(f"--kernel6 but missing 6.18 assets in {folder}: {', '.join(missing)}")
+    if not kernel6 and present:
+        raise ReleaseError(f"6.18 assets in {folder} ({', '.join(present)}) but this is not a --kernel6 release; "
+                           "refusing a half-baked mix")
+    return bool(kernel6)
+
+
+def kernel6_release_assets(folder: Path) -> list[str]:
+    """6.18 assets present in the folder, required first then optional, plus
+    the firmware licences a dongle set must carry alongside it."""
+    out = [n for n in KERNEL6_REQUIRED_ASSETS + KERNEL6_OPTIONAL_ASSETS if (folder / n).is_file()]
+    if "k6s2-dongle-modules.tar" in out:
+        missing = [n for n in KERNEL6_FIRMWARE_LICENCES if not (folder / n).is_file()]
+        if missing:
+            raise ReleaseError(f"k6s2-dongle-modules.tar ships firmware but its licences are missing from "
+                               f"{folder}: {', '.join(missing)} (LICENCE.mediatek and LICENCE.rtlwifi_firmware.txt "
+                               "from linux-firmware at the pinned commit, wireless-regdb's ISC licence)")
+        out += list(KERNEL6_FIRMWARE_LICENCES)
+    return out
+
+
+def ios_asset(folder: Path, version: str) -> str | None:
+    """The optional sideload IPA, handled as a first-class asset when present."""
+    name = f"melodious-ios-{version}.ipa"
+    return name if (folder / name).is_file() else None
+
+
+def release_assets(folder: Path, series: str, version: str, kernel6: bool | None = None) -> list[str]:
     """Every asset SHA256SUMS.txt covers, apart from the manifest."""
-    return ordered_assets(series, version) + sorted(source_assets(folder, series, version))
+    out = ordered_assets(series, version)
+    if series == "hub":
+        ipa = ios_asset(folder, version)
+        if ipa:
+            out.append(ipa)
+        is_k6 = resolve_kernel6(folder, kernel6)
+        if is_k6:
+            out += kernel6_release_assets(folder)
+        out += sorted(source_assets(folder, series, version, kernel6=is_k6))
+    return out
 
 
 def ordered_assets(series: str, version: str) -> list[str]:
@@ -187,8 +393,41 @@ def ordered_assets(series: str, version: str) -> list[str]:
 
 # ---------------------------------------------------------------- hub zip
 
-def hub_zip_files(zip_path: Path, version: str) -> tuple[list[dict], str]:
-    """Per-file entries for the hub payload, and the commit in the zip comment."""
+def hub_zip_archive_paths(kernel6: bool = False, root: Path = ROOT) -> list[str]:
+    """The exact `git archive` path list for the hub zip (docs/RELEASING.md
+    prints the same list built from this; tools/releases/stage_gpl_sources.py
+    `hub-zip-files` prints it). Versioned third_party directories are found
+    by glob so a pin bump renames them in one place."""
+    def one(pattern: str, label: str) -> str:
+        hits = sorted(p.name for p in root.glob(pattern) if p.is_dir())
+        if len(hits) != 1:
+            raise ReleaseError(f"expected one {label} matching {pattern} under {root}, found {hits}")
+        return hits[0]
+
+    paths = [
+        "Install_Harmony_Control.cmd", "install_webui.py", "install_webui.ps1",
+        "payload/bin", "payload/helpers", "payload/activity", "payload/mqtt",
+        "payload/scripts", "payload/androidtv", "payload/modules",
+        "LICENSE",
+        f"third_party/{one('third_party/busybox-*', 'BusyBox third_party directory')}",
+        HARMONY_KERNEL_DIR,
+        "third_party/bearssl-0.6", "third_party/nimble-1.8.0", "third_party/tinycrypt",
+        "build/build_harmony_tools_kali.sh", "build/busybox-zig-cc.sh",
+        "build/busybox-zig-ar.sh", "build/discard-mips-pdr.ld",
+    ]
+    if kernel6:
+        paths += [f"third_party/{one('third_party/wolfssl-*', 'wolfSSL third_party directory')}",
+                  KERNEL6_SOURCE_DIR]
+    return paths
+
+
+def hub_zip_files(zip_path: Path, version: str, kernel6: bool = False) -> tuple[list[dict], str]:
+    """Per-file entries for the hub payload, and the commit in the zip comment.
+
+    Also proves the zip carries every licence/corresponding-source file its
+    binaries need: BusyBox always, the GPL-2.0 hub kernel directory when
+    asix.ko ships, the BearSSL/NimBLE/TinyCrypt notices, and for a 6.18
+    release the wolfSSL notices plus build/kernel6-sprint1/."""
     top = f"melodious-hub-{version}/"
     files = []
     seen = set()
@@ -199,7 +438,11 @@ def hub_zip_files(zip_path: Path, version: str) -> tuple[list[dict], str]:
             if not info.filename.startswith(top):
                 raise ReleaseError(f"{zip_path.name}: {info.filename} is outside {top}")
             rel = info.filename[len(top):]
-            if rel in HUB_GPL_SOURCE or (BUSYBOX_SOURCE_DIR.match(rel) and not info.is_dir()):
+            if not info.is_dir() and (rel in HUB_GPL_SOURCE or rel in HUB_NOTICE_FILES
+                                      or BUSYBOX_SOURCE_DIR.match(rel)
+                                      or rel.startswith(HARMONY_KERNEL_DIR + "/")
+                                      or (kernel6 and (WOLFSSL_DIR_RE.match(rel)
+                                                       or rel.startswith(KERNEL6_SOURCE_DIR + "/")))):
                 contents[rel] = z.read(info)
                 continue
             if info.is_dir() or not rel.startswith("payload/"):
@@ -234,6 +477,30 @@ def hub_zip_files(zip_path: Path, version: str) -> tuple[list[dict], str]:
             missing.append(dirs[0] + "patches/*.patch")
     if missing:
         raise ReleaseError(f"{zip_path.name}: missing BusyBox licence/source files {', '.join(missing)}")
+    missing = sorted(HUB_NOTICE_FILES - set(contents))
+    if "payload/modules/usb-net/asix.ko" in seen:
+        missing += [f"{HARMONY_KERNEL_DIR}/{f}" for f in HARMONY_KERNEL_FILES
+                    if f"{HARMONY_KERNEL_DIR}/{f}" not in contents]
+        if not any(rel.startswith(HARMONY_KERNEL_DIR + "/patches/") and rel.endswith(".patch") for rel in contents):
+            missing.append(HARMONY_KERNEL_DIR + "/patches/*.patch")
+    if missing:
+        raise ReleaseError(f"{zip_path.name}: missing licence/notice files {', '.join(missing)}")
+    if kernel6:
+        wolf_dirs = sorted({WOLFSSL_DIR_RE.match(rel).group(0) for rel in contents if WOLFSSL_DIR_RE.match(rel)})
+        missing = []
+        if len(wolf_dirs) != 1:
+            missing.append("third_party/wolfssl-<version>/ (found %d)" % len(wolf_dirs))
+        else:
+            missing += [wolf_dirs[0] + f for f in KERNEL6_NOTICE_FILES if wolf_dirs[0] + f not in contents]
+        prefix = KERNEL6_SOURCE_DIR + "/"
+        missing += [prefix + f for f in sorted(KERNEL6_SOURCE_FILES) if prefix + f not in contents]
+        for p in KERNEL6_SOURCE_PREFIXES:
+            if not any(rel.startswith(prefix + p) for rel in contents):
+                missing.append(prefix + p + "*")
+        if not any(rel.startswith(prefix + "patches/") and rel.endswith(".patch") for rel in contents):
+            missing.append(prefix + "patches/*.patch")
+        if missing:
+            raise ReleaseError(f"{zip_path.name}: missing 6.18 GPL licence/corresponding-source files {', '.join(missing)}")
     check_bin_manifest(contents, zip_path.name)
     files.sort(key=lambda f: (f["tier"], f["path"]))
     return files, commit
@@ -293,13 +560,18 @@ def check_apk(info: dict, version: str, label: str) -> None:
 # ---------------------------------------------------------------- manifest
 
 def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
-                   commit: str | None, apk_reader=apk_info) -> dict:
+                   commit: str | None, apk_reader=apk_info, kernel6: bool | None = None) -> dict:
     if not RELEASE_VERSION_RE.fullmatch(version):
         raise ReleaseError(f"version {version!r} is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rcN")
     names = asset_names(series, version)
     for name in ordered_assets(series, version):
         if not (folder / name).is_file():
             raise ReleaseError(f"missing asset {name} in {folder}")
+    # Additive only: schema stays 1, kernel6/ios/sources appear only when
+    # the release ships them, so 2.x updater clients keep parsing it.
+    is_k6 = resolve_kernel6(folder, kernel6) if series == "hub" else False
+    if series == "desktop" and kernel6:
+        raise ReleaseError("--kernel6 is only for hub releases")
     manifest = {
         "schema": SCHEMA,
         "product": "melodious",
@@ -327,11 +599,12 @@ def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
     if series == "hub":
         if not min_hub:
             raise ReleaseError("--min-hub is required for a hub release")
-        files, zip_commit = hub_zip_files(folder / names["hub"], version)
+        files, zip_commit = hub_zip_files(folder / names["hub"], version, kernel6=is_k6)
         if commit and zip_commit and commit != zip_commit:
             raise ReleaseError(f"--commit {commit} differs from the hub zip's commit {zip_commit}")
         manifest["commit"] = commit or zip_commit
-        check_source_assets(folder, source_assets(folder, series, version))
+        sources = source_assets(folder, series, version, kernel6=is_k6)
+        check_source_assets(folder, sources)
         info = apk_reader(folder / names["apk"])
         check_apk(info, version, names["apk"])
         manifest["android"] = {
@@ -346,6 +619,16 @@ def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
             "updateProtocol": 0,
             "files": files,
         }
+        manifest["sources"] = dict(sorted(sources.items()))
+        ipa = ios_asset(folder, version)
+        if ipa:
+            manifest["ios"] = {"asset": ipa}
+        if is_k6:
+            k6_assets = kernel6_release_assets(folder)
+            manifest["kernel6"] = {
+                "assets": [a for a in k6_assets if a in KERNEL6_REQUIRED_ASSETS + KERNEL6_OPTIONAL_ASSETS],
+                "firmwareLicences": [a for a in k6_assets if a in KERNEL6_FIRMWARE_LICENCES],
+            }
     if not manifest["commit"]:
         raise ReleaseError("no commit: pass --commit (desktop releases have no hub zip to read it from)")
     return manifest
@@ -372,7 +655,7 @@ def parse_sums(text: str) -> dict[str, str]:
 
 # ---------------------------------------------------------------- verify
 
-def verify_release(folder: Path, apk_reader=apk_info) -> list[str]:
+def verify_release(folder: Path, apk_reader=apk_info, kernel6: bool | None = None) -> list[str]:
     sums = parse_sums((folder / SUMS_NAME).read_text())
     for name, digest in sums.items():
         path = folder / name
@@ -393,11 +676,15 @@ def verify_release(folder: Path, apk_reader=apk_info) -> list[str]:
     series, version = manifest.get("series"), manifest.get("version", "")
     if series not in ("hub", "desktop"):
         raise ReleaseError(f"{MANIFEST_NAME}: unknown series {series!r}")
-    expected = set(release_assets(folder, series, version)) | {MANIFEST_NAME}
+    # A manifest that claims the 6.18 set must ship it whole; one that does
+    # not claim it is rebuilt by auto-detection, so a folder carrying a
+    # complete (or half-baked) 6.18 set without the manifest field fails.
+    k6_mode = True if (kernel6 or manifest.get("kernel6")) else None
+    expected = set(release_assets(folder, series, version, kernel6=k6_mode)) | {MANIFEST_NAME}
     if set(sums) != expected:
         raise ReleaseError(f"{SUMS_NAME} covers {sorted(set(sums))}, expected {sorted(expected)}")
     min_hub = (manifest.get("android") if series == "hub" else manifest.get("macos", {})).get("minHub")
-    rebuilt = build_manifest(folder, series, version, min_hub, manifest.get("commit"), apk_reader=apk_reader)
+    rebuilt = build_manifest(folder, series, version, min_hub, manifest.get("commit"), apk_reader=apk_reader, kernel6=k6_mode)
     if rebuilt != manifest:
         raise ReleaseError(f"{MANIFEST_NAME} does not match the assets it describes")
     return [f"{len(sums)} files match {SUMS_NAME}; {MANIFEST_NAME} matches the assets "
@@ -415,17 +702,26 @@ def main(argv: list[str]) -> int:
     m.add_argument("--series", choices=("hub", "desktop"), default="hub")
     m.add_argument("--min-hub", help="oldest hub software the apps in this release work with")
     m.add_argument("--commit", help="release commit (read from the hub zip comment when omitted)")
+    m.add_argument("--kernel6", action="store_true",
+                   help="3.0 release shipping the Linux 6.18 set (loader, stage-2, module set); "
+                        "without it a complete set in the folder is auto-detected, a partial set is refused")
+    m.add_argument("--no-kernel6", action="store_true",
+                   help="explicitly a non-6.18 release; refuses if any 6.18 asset is in the folder")
     v = sub.add_parser("verify", help="check the checksums and manifest")
     v.add_argument("dir", type=Path)
+    v.add_argument("--kernel6", action="store_true", help="expect the 6.18 set (also read from the manifest)")
     args = parser.parse_args(argv)
     try:
         if args.cmd == "manifest":
-            manifest = build_manifest(args.dir, args.series, args.version, args.min_hub, args.commit)
+            if args.kernel6 and args.no_kernel6:
+                raise ReleaseError("--kernel6 and --no-kernel6 are mutually exclusive")
+            k6 = True if args.kernel6 else (False if args.no_kernel6 else None)
+            manifest = build_manifest(args.dir, args.series, args.version, args.min_hub, args.commit, kernel6=k6)
             (args.dir / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n")
-            write_sums(args.dir, release_assets(args.dir, args.series, args.version) + [MANIFEST_NAME])
+            write_sums(args.dir, release_assets(args.dir, args.series, args.version, kernel6=k6) + [MANIFEST_NAME])
             print(f"wrote {args.dir / MANIFEST_NAME} and {args.dir / SUMS_NAME}")
         else:
-            for line in verify_release(args.dir):
+            for line in verify_release(args.dir, kernel6=True if args.kernel6 else None):
                 print(line)
             print("release verified")
     except ReleaseError as exc:
