@@ -11,6 +11,7 @@
 #include "proc.h"
 #include "routes_ir.h"
 #include "routes_remotes.h"
+#include "routes_ble.h"
 #include "wifi_mode.h"
 
 /* Binaries GET /api/update-status reports. The hub does not install updates
@@ -20,6 +21,7 @@ static const char *UPDATE_FILES[] = {
     "codex_bthid_keyboard",
     "codex_bt_pair_agent",
     "codex_androidtv",
+    "codex_ble",
     "codex_webos",
     "codex_usbeth",
     "codex_hal_ltcp",
@@ -1136,6 +1138,13 @@ void render_version_json(int fd) {
     if (hub_night_mode_supported()) {
         fputc(',', f);
         json_write_string(f, "night-mode");
+    }
+    /* W7: advertised only when codex_ble is bound to the USB BLE dongle
+       (hci1); its service starts only on the 6.18 kernel, so stock 2.6.31
+       hubs omit this and the apps show BLE disabled. */
+    if (ble_daemon_bound()) {
+        fputc(',', f);
+        json_write_string(f, "ble-devices");
     }
     {
         int sae = wifi_sae_supported();

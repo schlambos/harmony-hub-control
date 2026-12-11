@@ -175,6 +175,12 @@ if [ -x /data/codex/webos_service.sh ]; then
   /data/codex/webos_service.sh >/dev/null 2>&1 &
 fi
 
+if [ -x /data/codex/ble_service.sh ]; then
+  # W7 USB BLE dongle (6.18 + ENABLED=1 only; the service exits elsewhere).
+  # Never blocks boot, Wi-Fi, hal or hci0.
+  /data/codex/ble_service.sh >/dev/null 2>&1 &
+fi
+
 if [ -x /data/codex/recovery_ap.sh ]; then
   if [ ! -f /var/run/codex-recovery-monitor.pid ]; then
     /data/codex/recovery_ap.sh monitor >> "$LOG" 2>&1 &

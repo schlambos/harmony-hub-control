@@ -61,6 +61,7 @@ import app.melodious.ui.components.ListGroup
 import app.melodious.ui.components.ListRow
 import app.melodious.ui.components.SectionLabel
 import app.melodious.ui.components.StatusDot
+import app.melodious.ui.components.SwitchRow
 import app.melodious.ui.theme.MelodiousColors
 
 // ============================================================================
@@ -83,6 +84,7 @@ fun BluetoothScreen(state: MelodiousUiState, viewModel: MelodiousViewModel, onBa
     val helper = state.btTextHelperStatus
 
     androidx.compose.runtime.LaunchedEffect(Unit) { viewModel.refreshKeyboardStatus() }
+    androidx.compose.runtime.LaunchedEffect(Unit) { viewModel.refreshBlePanel() }
     androidx.compose.runtime.LaunchedEffect(state.btAdapterStatus.detectedAddress) {
         if (address.isBlank() && state.btAdapterStatus.detectedAddress.isNotBlank()) {
             address = state.btAdapterStatus.detectedAddress
@@ -239,6 +241,82 @@ fun BluetoothScreen(state: MelodiousUiState, viewModel: MelodiousViewModel, onBa
             }
 
             BtStatusBlock(state)
+
+            // USB Bluetooth LE dongle (hci1, W7): shown disabled (never
+            // hidden) on a hub that cannot do it.
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionLabel("Bluetooth LE (USB dongle)")
+                val ble = state.hubBle
+                ListGroup {
+                    SwitchRow(
+                        title = "USB Bluetooth LE dongle",
+                        subtitle = when {
+                            ble == null -> if (state.isConnected) "Checking…" else "Connect to your hub to change this"
+                            ble.supported && ble.enabled && ble.bound -> "On hci1 and ready. The built-in Bluetooth above is untouched."
+                            ble.supported && ble.enabled -> "On, but no dongle is answering on hci1 yet. Check the powered OTG hub and restart the hub."
+                            ble.supported -> "Uses a supported Realtek dongle in a powered OTG hub. Takes effect at the next restart."
+                            else -> "Needs the newer hub kernel"
+                        },
+                        checked = ble?.supported == true && ble.enabled,
+                        enabled = state.isConnected && ble?.supported == true && !state.bleSaving,
+                        onCheckedChange = viewModel::setBleEnabled,
+                    )
+                }
+                if (ble?.supported == true && ble.enabled) {
+                    Button(
+                        onClick = viewModel::scanBleDevices,
+                        enabled = !state.bleBusy,
+                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                    ) { Text(if (state.bleBusy) "Scanning…" else "Scan for BLE devices") }
+                    state.bleScanResults.forEach { dev ->
+                        ListGroup {
+                            ListRow(
+                                title = dev.name.ifBlank { "(no name)" },
+                                subtitle = listOfNotNull(
+                                    dev.address,
+                                    dev.rssi?.let { "$it dBm" },
+                                ).joinToString(" — "),
+                            )
+                            GroupDivider()
+                            ListRow(
+                                title = "Pair",
+                                subtitle = "Bond this device to the hub on hci1",
+                                enabled = !state.bleBusy,
+                                onClick = { viewModel.pairBleDevice(dev) },
+                            )
+                        }
+                    }
+                    if (state.bleBonds.isNotEmpty()) {
+                        Text("Bonded", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        state.bleBonds.forEach { bond ->
+                            ListGroup {
+                                ListRow(
+                                    title = bond.address,
+                                    subtitle = if (bond.secureConnections) "LE Secure Connections" else "Bonded",
+                                )
+                                GroupDivider()
+                                ListRow(
+                                    title = "Add as a Harmony device",
+                                    subtitle = "Creates a Bluetooth LE device you can use in activities",
+                                    onClick = { viewModel.addBleDeviceAsHarmony(bond) },
+                                )
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { viewModel.setBleHogp(true) },
+                            enabled = !state.bleBusy,
+                            modifier = Modifier.weight(1f).height(52.dp),
+                        ) { Text("Start BLE keyboard pairing") }
+                        Button(
+                            onClick = { viewModel.setBleHogp(false) },
+                            enabled = !state.bleBusy,
+                            modifier = Modifier.weight(1f).height(52.dp),
+                        ) { Text("Stop") }
+                    }
+                }
+            }
 
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SectionLabel("Saved on the hub")

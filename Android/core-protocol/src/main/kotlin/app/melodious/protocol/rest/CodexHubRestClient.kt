@@ -747,6 +747,86 @@ class CodexHubRestClient(
         }
     }
 
+    /**
+     * USB BLE dongle (W7): `GET /api/version` must list "ble-devices" (only a 6.18 hub with
+     * codex_ble bound on hci1 does), then `GET /api/ble/enable` says whether the dongle is
+     * switched on. [HubBleEnable.Unsupported] for a hub without it; null when unaskable.
+     */
+    suspend fun getHubBleEnable(endpoint: HubEndpoint): HubBleEnable? = withContext(Dispatchers.IO) {
+        try {
+            val version = try {
+                getJson(endpoint, "/api/version")
+            } catch (e: HubApiException) {
+                if (e.statusCode == 404) return@withContext HubBleEnable.Unsupported
+                return@withContext null
+            }
+            if (!hubSupportsBle(version)) return@withContext HubBleEnable.Unsupported
+            parseHubBleEnable(getJson(endpoint, "/api/ble/enable"))
+        } catch (e: HubApiException) {
+            if (e.statusCode == 404) HubBleEnable.Unsupported else null
+        } catch (e: IOException) {
+            null
+        }
+    }
+
+    /** `POST /api/ble/enable`: switches the USB BLE dongle on or off (next restart). */
+    suspend fun setHubBleEnabled(endpoint: HubEndpoint, enabled: Boolean): HubBleEnable =
+        withContext(Dispatchers.IO) {
+            parseHubBleEnable(
+                postJson(endpoint, "/api/ble/enable", JsonObject(mapOf("enabled" to JsonPrimitive(enabled))))
+            )
+        }
+
+    /** `GET /api/ble/status`: codex_ble's hci1 bound state via codex_webui. */
+    suspend fun getBleStatus(endpoint: HubEndpoint): JsonObject =
+        withContext(Dispatchers.IO) { getJson(endpoint, "/api/ble/status") }
+
+    /** `GET /api/ble/scan`: a bounded discovery on the dongle. */
+    suspend fun scanBleDevices(endpoint: HubEndpoint, secs: Int = 5): List<BleScanDevice> =
+        withContext(Dispatchers.IO) {
+            parseBleScanDevices(getJson(endpoint, "/api/ble/scan?secs=$secs&active=1"))
+        }
+
+    /** `GET /api/ble/bonds`: bonded BLE peers (identities only). */
+    suspend fun getBleBonds(endpoint: HubEndpoint): List<BleBond> =
+        withContext(Dispatchers.IO) { parseBleBonds(getJson(endpoint, "/api/ble/bonds")) }
+
+    /** `POST /api/ble/pair`: connect to and bond a BLE device on hci1. */
+    suspend fun pairBleDevice(endpoint: HubEndpoint, address: String, addrType: Int): JsonObject =
+        withContext(Dispatchers.IO) {
+            postJson(
+                endpoint, "/api/ble/pair",
+                JsonObject(mapOf("address" to JsonPrimitive(address), "addrType" to JsonPrimitive(addrType)))
+            )
+        }
+
+    /** `POST /api/ble/unpair`: drop a bond on hci1. */
+    suspend fun unpairBleDevice(endpoint: HubEndpoint, address: String, addrType: Int): JsonObject =
+        withContext(Dispatchers.IO) {
+            postJson(
+                endpoint, "/api/ble/unpair",
+                JsonObject(mapOf("address" to JsonPrimitive(address), "addrType" to JsonPrimitive(addrType)))
+            )
+        }
+
+    /** `POST /api/ble/hogp/start|stop`: advertise (or stop) as a BLE HID keyboard/remote. */
+    suspend fun setBleHogp(endpoint: HubEndpoint, start: Boolean): JsonObject =
+        withContext(Dispatchers.IO) {
+            postJson(endpoint, if (start) "/api/ble/hogp/start" else "/api/ble/hogp/stop", JsonObject(emptyMap()))
+        }
+
+    /** `POST /api/ble/devices`: commit the whole Bluetooth LE device set (CommitBleDevices). */
+    suspend fun saveBleDevices(endpoint: HubEndpoint, devices: List<Map<String, String>>): JsonObject =
+        withContext(Dispatchers.IO) {
+            val list = devices.map { dev ->
+                JsonObject(dev.mapValues { JsonPrimitive(it.value) })
+            }
+            postJson(
+                endpoint, "/api/ble/devices",
+                JsonObject(mapOf("devices" to kotlinx.serialization.json.JsonArray(list)))
+            )
+        }
+
     /** `POST /api/night-mode`: turns night mode on or off and answers the hub's new state. */
     suspend fun setHubNightMode(endpoint: HubEndpoint, enabled: Boolean): HubNightMode =
         withContext(Dispatchers.IO) {

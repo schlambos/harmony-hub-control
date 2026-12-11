@@ -28,7 +28,7 @@ BEARSSL_VERSION=0.6
 BEARSSL_SHA256=6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
 BUN_VERSION=1.3.14
 
-ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free codex_androidtv codex_webos plugin-service"
+ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free codex_androidtv codex_webos codex_ble plugin-service"
 ALL_BINS="$ZIG_BINS busybox-extra dropbearmulti"
 
 usage() {
@@ -341,6 +341,11 @@ build_one() {
           $(find "bearssl-$BEARSSL_VERSION/src" -name '*.c' | LC_ALL=C sort)
       )
       ;;
+    codex_ble)
+      resolve_zig
+      echo "repin: building codex_ble..."
+      sh build/build_codex_ble.sh "$OFFICIAL_ZIG" "$REPO_ROOT/payload/bin/codex_ble"
+      ;;
     busybox-extra)
       resolve_zig
       echo "repin: building busybox-extra..."
@@ -564,6 +569,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/codex_flash_free.c) add_build codex_flash_free ;;
       payload/source/codex_androidtv.c) add_build codex_androidtv ;;
       payload/source/codex_webos.c) add_build codex_webos ;;
+      payload/source/codex_ble/*|build/build_codex_ble.sh) add_build codex_ble ;;
       build/discard-mips-pdr.ld)
         for _zb in $ZIG_BINS; do add_build "$_zb"; done
         ;;

@@ -63,6 +63,7 @@ release|python3 -m unittest discover -s tools/releases -p 'test_*.py'
 docker-manager|python3 -m unittest discover -s docker/tests
 ha-inventory|python3 tools/test_ha_device_inventory.py
 bt-hid-smoke|sh tools/bluetooth_hid_smoke.sh
+codex-ble|sh tools/codex-ble-test/run.sh
 bt-harmony-smoke|python3 tools/bt_harmony_webui_smoke.py
 hub-root-tests|PYTHONPATH=tools/hub-root python3 -m unittest discover -s tools/hub-root/tests
 hwreg-offline|PYTHONPATH=tools/hw-regression python3 -m unittest discover -s tools/hw-regression/tests
@@ -114,6 +115,7 @@ lua-outcome-e2e|luajit $LUA/codexoutcome-e2e-test.lua
 lua-device-state|luajit $LUA/codexactivity-device-state-test.lua
 lua-ir-output|luajit $LUA/codexactivity-ir-output-test.lua
 lua-switch2-devices|luajit $LUA/codexactivity-switch2-devices-test.lua
+lua-ble-devices|luajit $LUA/codexactivity-ble-devices-test.lua
 lua-webos-devices|luajit $LUA/codexactivity-webos-devices-test.lua
 lua-home-buttons|luajit $LUA/codexactivity-home-buttons-test.lua
 lua-remote-background|luajit $LUA/codexactivity-remote-background-test.lua

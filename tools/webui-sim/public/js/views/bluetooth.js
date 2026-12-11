@@ -12,8 +12,16 @@
    No polling, no auto pair/connect/report on load, and no unpair is offered. */
 
 import { el, clear, notice, viewHead, dangerGuard } from "../setup-kit.js";
-import { getJson, getText, postApiForm, postHubForm } from "../api.js";
+import {
+  getJson, getText, postApiForm, postHubForm,
+  getHubVersion, getBleEnable, setBleEnabled, getBleStatus, scanBle,
+  pairBle, unpairBle, getBleBonds, startBleHogp, stopBleHogp,
+  sendBleHogpKey, saveBleDevices,
+} from "../api.js";
 import * as hub from "../state.js";
+import {
+  bleStatusText, bleControlsEnabled, bleDeviceId, bleScanDevices, bleBonds,
+} from "./ble-model.js";
 import {
   BT_TYPES,
   QUICK_KEYS,
@@ -299,6 +307,196 @@ export function createBluetoothView(section) {
     savedList,
   );
   section.appendChild(saved.node);
+  /* ---- Panel 6: Bluetooth LE on the USB dongle (hci1, W7) --------------
+     The built-in Bluetooth above stays on hci0 for the hub's keyboard.
+     This panel is the separate USB BLE dongle: shown disabled (never
+     hidden) when the hub cannot do it. */
+  const blePanel = panelWithHead("Bluetooth LE (USB dongle)", "Bluetooth LE on the USB dongle");
+  const bleOut = readout();
+  const bleStatusLine = el("p", { className: "setup-field-hint", text: "Checking\u2026" });
+  const bleToggle = el("input", { attrs: { type: "checkbox" } });
+  const bleScanBtn2 = el("button", { type: "button", className: "btn btn-quiet btn-sm", text: "Scan for BLE devices" });
+  const bleHogpStartBtn = el("button", { type: "button", className: "btn btn-secondary", text: "Start BLE keyboard pairing" });
+  const bleHogpStopBtn = el("button", { type: "button", className: "btn btn-secondary", text: "Stop BLE keyboard" });
+  const bleTestKeyBtn = el("button", { type: "button", className: "btn btn-quiet btn-sm", text: "Send a test Select key" });
+  const bleResults = el("div");
+  const bleBondsList = el("div");
+  let bleFeatures = [];
+  let bleEnable = null;
+  let bleStatus = null;
+
+  blePanel.body.append(
+    el("div", {
+      className: "row",
+      children: [
+        labeled("ble-enable", "USB Bluetooth LE dongle", bleToggle,
+          "Needs the newer hub kernel, a supported Realtek dongle and a powered OTG hub. Takes effect at the next restart."),
+      ],
+    }),
+    bleStatusLine,
+    el("div", { className: "setup-actions", children: [bleScanBtn2, bleHogpStartBtn, bleHogpStopBtn, bleTestKeyBtn] }),
+    bleResults,
+    el("h4", { text: "Bonded BLE devices" }),
+    bleBondsList,
+    bleOut.root,
+  );
+  section.appendChild(blePanel.node);
+
+  function renderBlePanel() {
+    const state = { features: bleFeatures, enable: bleEnable, status: bleStatus };
+    bleStatusLine.textContent = bleStatusText(state);
+    const usable = bleControlsEnabled(state);
+    bleToggle.checked = bleEnable?.enabled === true;
+    bleToggle.disabled = !(bleEnable?.supported === true);
+    bleScanBtn2.disabled = !usable;
+    bleHogpStartBtn.disabled = !usable;
+    bleHogpStopBtn.disabled = !usable;
+    bleTestKeyBtn.disabled = !usable;
+  }
+
+  async function loadBlePanel() {
+    try {
+      const version = await getHubVersion();
+      bleFeatures = Array.isArray(version?.features) ? version.features : [];
+    } catch (_) {
+      bleFeatures = [];
+    }
+    try { bleEnable = await getBleEnable(); } catch (_) { bleEnable = null; }
+    try { bleStatus = await getBleStatus(); } catch (_) { bleStatus = null; }
+    renderBlePanel();
+    await renderBleBonds();
+  }
+
+  async function renderBleBonds() {
+    clear(bleBondsList);
+    if (!bleControlsEnabled({ features: bleFeatures, enable: bleEnable })) return;
+    let bonds = [];
+    try { bonds = bleBonds(await getBleBonds()); } catch (_) { bonds = []; }
+    if (!bonds.length) {
+      bleBondsList.appendChild(el("p", { className: "setup-field-hint", text: "No bonded BLE devices yet. Scan, then pair." }));
+      return;
+    }
+    for (const bond of bonds) {
+      const unpairBtn = el("button", { type: "button", className: "btn btn-quiet btn-sm", text: "Unpair" });
+      unpairBtn.addEventListener("click", async () => {
+        await withButton(unpairBtn, async () => {
+          try {
+            await unpairBle({ address: bond.address, addrType: bond.addrType });
+            bleOut.show({ kind: "ok", message: `Unpaired ${bond.address}.` });
+          } catch (err) {
+            bleOut.show({ kind: "error", message: errMsg(err) });
+          }
+          await renderBleBonds();
+        });
+      });
+      const addBtn = el("button", { type: "button", className: "btn btn-quiet btn-sm", text: "Add as a Harmony device" });
+      addBtn.addEventListener("click", async () => {
+        await withButton(addBtn, async () => {
+          const entity = bleDeviceId(bond.address);
+          if (!entity) {
+            bleOut.show({ kind: "error", message: "That address cannot become a Harmony device." });
+            return;
+          }
+          try {
+            await saveBleDevices([{ entity, name: bond.address }]);
+            bleOut.show({ kind: "ok", message: "Added. Find it under Devices as a Bluetooth LE device." });
+            await hub.refreshConfig().catch(() => {});
+          } catch (err) {
+            bleOut.show({ kind: "error", message: errMsg(err) });
+          }
+        });
+      });
+      bleBondsList.appendChild(el("div", {
+        className: "row",
+        children: [el("span", { text: `${bond.address}${bond.secureConnections ? " (secure)" : ""}` }), unpairBtn, addBtn],
+      }));
+    }
+  }
+
+  bleToggle.addEventListener("change", async () => {
+    const want = bleToggle.checked;
+    try {
+      bleEnable = await setBleEnabled(want);
+      bleOut.show({
+        kind: "ok",
+        message: want
+          ? "USB Bluetooth LE is on. Restart the hub with the dongle in its powered OTG hub."
+          : "USB Bluetooth LE is off. It takes effect at the next restart.",
+      });
+    } catch (err) {
+      bleOut.show({ kind: "error", message: errMsg(err) });
+    }
+    renderBlePanel();
+  });
+
+  bleScanBtn2.addEventListener("click", async () => {
+    await withButton(bleScanBtn2, async () => {
+      clear(bleResults);
+      try {
+        const devices = bleScanDevices(await scanBle({ secs: 5, active: true }));
+        if (!devices.length) {
+          bleResults.appendChild(el("p", { className: "setup-field-hint", text: "No BLE devices found. Make sure the target is advertising, then scan again." }));
+          return;
+        }
+        for (const dev of devices) {
+          const pairBtn = el("button", { type: "button", className: "btn btn-quiet btn-sm", text: "Pair" });
+          pairBtn.addEventListener("click", async () => {
+            await withButton(pairBtn, async () => {
+              try {
+                await pairBle({ address: dev.address, addrType: dev.addrType });
+                bleOut.show({ kind: "ok", message: `Paired ${dev.name || dev.address}.` });
+              } catch (err) {
+                bleOut.show({ kind: "error", message: errMsg(err) });
+              }
+              await renderBleBonds();
+            });
+          });
+          bleResults.appendChild(el("div", {
+            className: "row",
+            children: [
+              el("span", { text: `${dev.name || "(no name)"} \u2014 ${dev.address}${dev.rssi != null ? ` \u2014 ${dev.rssi} dBm` : ""}` }),
+              pairBtn,
+            ],
+          }));
+        }
+      } catch (err) {
+        bleOut.show({ kind: "error", message: errMsg(err) });
+      }
+    });
+  });
+
+  bleHogpStartBtn.addEventListener("click", async () => {
+    await withButton(bleHogpStartBtn, async () => {
+      try {
+        await startBleHogp();
+        bleOut.show({ kind: "ok", message: "The hub is now advertising as a BLE keyboard. Pair it from the TV or computer's Bluetooth settings." });
+      } catch (err) {
+        bleOut.show({ kind: "error", message: errMsg(err) });
+      }
+    });
+  });
+  bleHogpStopBtn.addEventListener("click", async () => {
+    await withButton(bleHogpStopBtn, async () => {
+      try {
+        await stopBleHogp();
+        bleOut.show({ kind: "ok", message: "BLE keyboard advertising stopped." });
+      } catch (err) {
+        bleOut.show({ kind: "error", message: errMsg(err) });
+      }
+    });
+  });
+  bleTestKeyBtn.addEventListener("click", async () => {
+    await withButton(bleTestKeyBtn, async () => {
+      try {
+        await sendBleHogpKey("Select");
+        bleOut.show({ kind: "ok", message: "Sent Select to the connected BLE target." });
+      } catch (err) {
+        bleOut.show({ kind: "error", message: errMsg(err) });
+      }
+    });
+  });
+
+
 
   /* ---- State helpers -------------------------------------------------- */
 
@@ -885,6 +1083,7 @@ export function createBluetoothView(section) {
     checkLink();
     loadTextStatus();
     loadInventory();
+    loadBlePanel();
   }
 
   function onHide() {

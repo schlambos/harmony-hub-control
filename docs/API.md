@@ -638,6 +638,40 @@ and same-origin JSON (`Origin`/`Host` + `application/json`). Pairing
 | POST | `/api/webos/cmd` | `{"device":"webos1a2b3c4d","command":"VolumeUp"}` | Sends a command (loopback allowed without Web UI auth; non-loopback requires auth + same-origin JSON) |
 | POST | `/api/webos/devices` | `{"devices":[{"entity":"webos1a2b3c4d","name":"Living Room LG","host":"192.168.1.40","mac":"AA:BB:CC:11:22:33","paired":true}],"dryRun":false}` | Replaces the hub's native LG webOS TV device set (`CommitWebOsDevices`); refuses plaintext `clientKey`/`client-key` |
 
+### Bluetooth LE devices (USB dongle, W7)
+
+BLE devices on the USB dongle follow the same pattern via `codex_ble`
+(`127.0.0.1:8098`, `hci1` only; `hci0` is never touched). See
+[USB_BLUETOOTH_BLE.md](USB_BLUETOOTH_BLE.md). Mutating routes require Web
+UI auth and same-origin JSON. Bond key material is never returned: bonds
+list identities and flags only. `GET /api/version` lists the
+`ble-devices` feature only when `codex_ble` is bound on `hci1` (6.18
+kernel); on stock hubs these routes answer `503` and the apps show the
+settings disabled.
+
+| Method | Path | Body | Answer |
+| --- | --- | --- | --- |
+| GET | `/api/ble/enable` | | `{supported, enabled, bound}` for the dongle switch (`/data/codex/usb_ble_dongle.conf`) |
+| POST | `/api/ble/enable` | `{"enabled":true}` | Saves the switch (next restart); `409` on the stock kernel |
+| GET | `/api/ble/status` | | codex_ble status: `hci`, `bound`, `bonds`, HOGP state, `lastError` |
+| GET | `/api/ble/scan?secs=5&active=1` | | Bounded discovery: `devices` with `address`, `addrType`, `name`, `rssi`, `uuids` |
+| POST | `/api/ble/pair` | `{"address":"AA:BB:CC:DD:EE:FF","addrType":1}` | Connects and starts LE Secure Connections bonding |
+| POST | `/api/ble/unpair` | `{"address":"AA:BB:CC:DD:EE:FF","addrType":1}` | Drops the bond and disconnects |
+| GET | `/api/ble/bonds` | | Bonded peers: `address`, `addrType`, `secureConnections`, `authenticated` |
+| POST | `/api/ble/hogp/start` / `stop` | `{}` | Advertise (or stop) as a BLE HID keyboard/remote (service `0x1812`) |
+| POST | `/api/ble/hogp/key` | `{"key":"Select"}` | One HOGP key press + release |
+| POST | `/api/ble/gatt/connect` / `disconnect` | `{"address":...}` / `{"conn":64}` | GATT central connection control |
+| GET | `/api/ble/gatt/services?conn=64` | | Discovered `services` and `characteristics` (UUID, handle) |
+| POST | `/api/ble/gatt/read` / `write` / `subscribe` | `{"conn":64,"handle":3,"value":"64"}` | ATT read (answers `value` hex), write, or CCCD subscribe (`lastNotify`) |
+| POST | `/api/ble/devices` | `{"devices":[{"entity":"bleaabbccddeeff","name":"BLE remote"}],"dryRun":false}` | Replaces the hub's Bluetooth LE device set (`CommitBleDevices`, `melodious-ble-`, Transport 64) |
+
+BLE devices carry `AutoDetectedDevice.Id` `melodious-ble-<deviceId>`; when
+one runs, the engine posts `{"device":"<id>","command":"<Name>"}` to
+`http://127.0.0.1:8098/cmd`, which answers `{"ok":true,"queued":true}` at
+once. A Switch 2 `Wake` posted to `/api/switch2/cmd` goes out over `hci1`
+through `codex_ble` when the dongle is active, and over the existing
+`hci0` path otherwise.
+
 ## Touch device screens
 
 On the Harmony Touch, Devices then a device opens that device's screen.

@@ -92,6 +92,8 @@ chmod 0755 /data/codex/bin/plugin-service
 /data/codex/bin/plugin-service &
 
 python3 /opt/hub/engine-emu.py &
+# W7: codex_ble stand-in on 127.0.0.1:8098 (the real daemon needs hci1).
+python3 /opt/hub/stubs/codex_ble.py &
 
 # Wait for the HBus gateway before the webui starts taking requests.
 i=0

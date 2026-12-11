@@ -638,7 +638,7 @@ def process_commit_request():
     if request_id == _last_commit_id:
         return
     _last_commit_id = request_id
-    if request.get("op") == "CommitHaDevices":
+    if request.get("op") in ("CommitHaDevices", "CommitBleDevices"):
         process_ha_devices(request_id, request)
     elif request.get("op") == "CommitDeviceScreen":
         process_device_screen(request_id, request)

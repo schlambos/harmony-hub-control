@@ -250,6 +250,7 @@ private fun DeviceRow(device: HubDevice, subtitle: String, onClick: () -> Unit) 
 }
 
 internal fun transportBadgeLabel(device: HubDevice): String = when {
+    device.isBleDevice -> "Bluetooth LE"
     device.isSwitch2Wake -> "BLE Wake"
     device.isBluetoothHid || device.isHubBluetooth -> "Bluetooth"
     device.isWebOsTv -> "LG webOS"
@@ -260,7 +261,7 @@ internal fun transportBadgeLabel(device: HubDevice): String = when {
 
 @Composable
 private fun TransportBadge(device: HubDevice) {
-    val bt = device.isBluetoothHid || device.isSwitch2Wake || device.isHubBluetooth
+    val bt = device.isBluetoothHid || device.isSwitch2Wake || device.isHubBluetooth || device.isBleDevice
     Text(
         transportBadgeLabel(device),
         fontSize = 12.sp,
@@ -502,7 +503,15 @@ private fun CommandsList(
     val commands = device.commands.filter { query.isBlank() || it.name.contains(query.trim(), true) }
     LazyColumn(modifier.fillMaxWidth(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
-            if (device.isSwitch2Wake) {
+            if (device.isBleDevice) {
+                Text(
+                    "Bluetooth LE device on the hub's USB dongle (hci1) — keys go out as BLE HID, or as GATT writes for a custom peripheral. Pair or remove it under Settings › Bluetooth keyboard. The built-in Bluetooth (hci0) is not used for this device.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                )
+            } else if (device.isSwitch2Wake) {
                 Text(
                     "Nintendo Switch 2 wake device — tap Wake to send the 2-second Bluetooth wake burst. Power Off is a no-op (sleep is handled by TV HDMI-CEC standby or the console itself).",
                     fontSize = 13.sp,

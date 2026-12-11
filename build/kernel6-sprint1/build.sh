@@ -632,7 +632,7 @@ HUB_MODULES="overlay phy-ath79-usb ci_hdrc_usb2 gadgetfs harmony_pimento evdev h
 build_malta() {
     prepare_source
     local variant="${1:-}" output="$OUT_DIR/vmlinux-malta"
-    local b="$WORK/build-malta" dir="$WORK/build-malta/module-set"
+    local b="$WORK/build-malta" dir="$WORK/build-malta/module-set" ble_dir="$WORK/build-malta/ble-module-set"
     local mk=(make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS")
     configure "$b" malta_defconfig "$HERE/qemu/malta-test.config"
     build_initramfs "$b"
@@ -650,37 +650,45 @@ build_malta() {
         > "$b/pimento.log" 2>&1 || { tail -n 30 "$b/pimento.log" >&2; exit 1; }
     local st="$b/module-stage" rel
     rel="$(cat "$b/include/config/kernel.release")"
-    rm -rf "$st" "$dir" && mkdir -p "$dir"
+    rm -rf "$st" "$dir" "$ble_dir" && mkdir -p "$dir" "$ble_dir"
     "${mk[@]}" INSTALL_MOD_PATH="$st" INSTALL_MOD_STRIP=1 DEPMOD=true modules_install > /dev/null
     depmod -b "$st" "$rel"
-    python3 - "$st/lib/modules/$rel" "$dir" <<'EOF'
+    python3 - "$st/lib/modules/$rel" "$dir" "$ble_dir" <<'EOF'
 import os, shutil, sys
-root, out = sys.argv[1:]
+root, wifi_out, ble_out = sys.argv[1:]
 deps = {}
 for line in open(os.path.join(root, 'modules.dep')):
     mod, _, rest = line.partition(':')
     deps[mod] = rest.split()
 byname = {os.path.basename(m)[:-3]: m for m in deps}
-order, seen = [], set()
-def visit(module):
-    if module not in seen:
-        seen.add(module)
-        for dependency in deps[module]:
-            visit(dependency)
-        order.append(module)
-for module in ('cryptomgr', 'aes_generic', 'ctr', 'ccm', 'cmac', 'mac80211_hwsim', 'bridge'):
-    if module in byname:
-        visit(byname[module])
-names = [os.path.basename(m) for m in order]
-for required in ('cfg80211.ko', 'mac80211.ko', 'mac80211_hwsim.ko'):
-    if required not in names:
-        sys.exit(f'Error: {required} is not a module in the QEMU kernel')
-for m in order:
-    shutil.copy(os.path.join(root, m), out)
-with open(os.path.join(out, 'load.list'), 'w') as f:
-    f.writelines(n + '\n' for n in names)
-print('qemu modules: ' + ' '.join(names))
+def stage_modules(out, modules, required):
+    order, seen = [], set()
+    def visit(module):
+        if module not in seen:
+            seen.add(module)
+            for dependency in deps[module]:
+                visit(dependency)
+            order.append(module)
+    for module in modules:
+        if module in byname:
+            visit(byname[module])
+    names = [os.path.basename(m) for m in order]
+    for module in required:
+        if module not in names:
+            sys.exit(f'Error: {module} is not a module in the QEMU kernel')
+    for m in order:
+        shutil.copy(os.path.join(root, m), out)
+    with open(os.path.join(out, 'load.list'), 'w') as f:
+        f.writelines(n + '\n' for n in names)
+    print(os.path.basename(out) + ': ' + ' '.join(names))
+
+stage_modules(wifi_out, ('cryptomgr', 'aes_generic', 'ctr', 'ccm', 'cmac', 'mac80211_hwsim', 'bridge'),
+              ('cfg80211.ko', 'mac80211.ko', 'mac80211_hwsim.ko'))
+stage_modules(ble_out, ('bluetooth', 'hci_vhci'), ('bluetooth.ko', 'hci_vhci.ko'))
 EOF
+    # The BLE fixture isn't part of the recovery or one-slot flash payload.
+    tar -C "$ble_dir" --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --sort=name \
+        -cf "$OUT_DIR/qemu-ble-modules.tar" .
     cp "$WORK/sprint1c-wpa_supplicant" "$dir/wpa_supplicant"
     cp "$dir/load.list" "$b/rescue.list"
     # Loaded by /init like the Hub's modules, after the rescue list was taken (the embedded

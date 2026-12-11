@@ -70,7 +70,11 @@ import app.melodious.protocol.rest.CodexHubRestClient
 import app.melodious.protocol.rest.HubApiException
 import app.melodious.protocol.update.GitHubReleaseClient
 import app.melodious.protocol.update.GitHubReleases
+import app.melodious.protocol.rest.BleBond
+import app.melodious.protocol.rest.BleScanDevice
+import app.melodious.protocol.rest.HubBleEnable
 import app.melodious.protocol.rest.HubNightMode
+import app.melodious.protocol.rest.bleDeviceEntity
 import app.melodious.protocol.rest.findHubLedAction
 import app.melodious.protocol.update.HubSoftware
 import app.melodious.protocol.update.LatestRelease
@@ -253,6 +257,12 @@ data class MelodiousUiState(
     /** Night mode for the hub light: null until asked or when the hub can't say; see [HubNightMode]. */
     val hubNightMode: HubNightMode? = null,
     val nightModeSaving: Boolean = false,
+    /** USB BLE dongle (W7): null until asked or when the hub can't say; see [HubBleEnable]. */
+    val hubBle: HubBleEnable? = null,
+    val bleSaving: Boolean = false,
+    val bleScanResults: List<BleScanDevice> = emptyList(),
+    val bleBonds: List<BleBond> = emptyList(),
+    val bleBusy: Boolean = false,
     val updatePrompt: UpdatePrompt? = null,
     val appUpdateProgress: AppUpdateProgress? = null,
     /** Android needs "Install unknown apps" allowed for Melodious before the update can install. */
@@ -386,6 +396,9 @@ internal fun MelodiousUiState.clearedForHubSwitch(): MelodiousUiState = copy(
     hubSoftware = null,
     hubNightMode = null,
     nightModeSaving = false,
+    hubBle = null,
+    bleScanResults = emptyList(),
+    bleBonds = emptyList(),
 )
 
 /** Largest catalog package the file picker reads (the Sony package is ~30 KB). */
@@ -1434,6 +1447,123 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 .onFailure { showMessage("Couldn't change night mode — ${friendlyError(it)}", isError = true) }
             _uiState.update { it.copy(nightModeSaving = false) }
+        }
+    }
+
+    private fun refreshHubBle(endpoint: HubEndpoint) = viewModelScope.launch {
+        val ble = restClient.getHubBleEnable(endpoint) ?: return@launch
+        _uiState.update {
+            if (it.activeEndpoint?.isSameHubAs(endpoint) != true) it
+            else it.copy(hubBle = ble)
+        }
+        if (ble.enabled) refreshBleBonds(endpoint)
+    }
+
+    private fun refreshBleBonds(endpoint: HubEndpoint) = viewModelScope.launch {
+        runCatching { restClient.getBleBonds(endpoint) }
+            .onSuccess { bonds ->
+                _uiState.update {
+                    if (it.activeEndpoint?.isSameHubAs(endpoint) != true) it else it.copy(bleBonds = bonds)
+                }
+            }
+    }
+
+    /** The USB BLE dongle switch in Settings > Bluetooth. Follows the hub's answer. */
+    fun setBleEnabled(enabled: Boolean) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (_uiState.value.hubBle?.supported != true || _uiState.value.bleSaving) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(bleSaving = true) }
+            runCatching { restClient.setHubBleEnabled(endpoint, enabled) }
+                .onSuccess { answer ->
+                    _uiState.update {
+                        if (it.activeEndpoint?.isSameHubAs(endpoint) != true) it else it.copy(hubBle = answer)
+                    }
+                    showMessage(
+                        if (answer.enabled) "USB Bluetooth LE is on. Restart the hub with the dongle in its powered OTG hub."
+                        else "USB Bluetooth LE is off. It takes effect at the next restart."
+                    )
+                }
+                .onFailure { showMessage("Couldn't change Bluetooth LE — ${friendlyError(it)}", isError = true) }
+            _uiState.update { it.copy(bleSaving = false) }
+        }
+    }
+
+    fun refreshBlePanel() {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        refreshHubBle(endpoint)
+    }
+
+    fun scanBleDevices() {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (_uiState.value.bleBusy) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(bleBusy = true) }
+            runCatching { restClient.scanBleDevices(endpoint) }
+                .onSuccess { devices ->
+                    _uiState.update { it.copy(bleScanResults = devices) }
+                    if (devices.isEmpty()) showMessage("No BLE devices found. Make sure the target is advertising.")
+                }
+                .onFailure { showMessage("BLE scan failed — ${friendlyError(it)}", isError = true) }
+            _uiState.update { it.copy(bleBusy = false) }
+        }
+    }
+
+    fun pairBleDevice(device: BleScanDevice) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (_uiState.value.bleBusy) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(bleBusy = true) }
+            runCatching { restClient.pairBleDevice(endpoint, device.address, device.addrType) }
+                .onSuccess {
+                    showMessage("Paired ${device.name.ifBlank { device.address }}")
+                    refreshBleBonds(endpoint)
+                }
+                .onFailure { showMessage("Pairing failed — ${friendlyError(it)}", isError = true) }
+            _uiState.update { it.copy(bleBusy = false) }
+        }
+    }
+
+    /** Starts or stops advertising as a BLE HID keyboard/remote on hci1. */
+    fun setBleHogp(start: Boolean) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        if (_uiState.value.bleBusy) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(bleBusy = true) }
+            runCatching { restClient.setBleHogp(endpoint, start) }
+                .onSuccess {
+                    showMessage(
+                        if (start) "The hub is advertising as a BLE keyboard. Pair it from the TV or computer."
+                        else "BLE keyboard advertising stopped."
+                    )
+                }
+                .onFailure { showMessage("BLE keyboard failed — ${friendlyError(it)}", isError = true) }
+            _uiState.update { it.copy(bleBusy = false) }
+        }
+    }
+
+    /** Adds a bonded BLE peer as a Harmony device (Devices -> Bluetooth LE device). */
+    fun addBleDeviceAsHarmony(bond: BleBond) {
+        val endpoint = _uiState.value.activeEndpoint ?: return
+        val entity = bleDeviceEntity(bond.address) ?: run {
+            showMessage("That address cannot become a Harmony device.", isError = true)
+            return
+        }
+        // CommitBleDevices replaces the whole BLE set: keep the existing
+        // BLE devices (their {d} token is the entity) and add this one.
+        val existing = _uiState.value.devices
+            .filter { it.isBleDevice }
+            .mapNotNull { dev -> dev.haKey?.let { mapOf("entity" to it, "name" to dev.name) } }
+        if (existing.any { it["entity"] == entity }) {
+            showMessage("That BLE device is already a Harmony device.")
+            return
+        }
+        viewModelScope.launch {
+            runCatching {
+                restClient.saveBleDevices(endpoint, existing + mapOf("entity" to entity, "name" to bond.address))
+            }
+                .onSuccess { showMessage("Added ${bond.address} as a Bluetooth LE device.") }
+                .onFailure { showMessage("Couldn't add the BLE device — ${friendlyError(it)}", isError = true) }
         }
     }
 

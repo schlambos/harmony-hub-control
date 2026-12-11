@@ -284,6 +284,51 @@ export function setNightMode({ enabled }) {
 
 // USB Ethernet over a self-powered OTG micro-USB adapter (docs/USB_ETHERNET.md):
 // status, and how the cable is used.
+/* -- USB Bluetooth LE dongle (codex_ble on hci1, W7) ----------------------- */
+export function getBleEnable() {
+  return request("/api/ble/enable");
+}
+
+export function setBleEnabled(enabled) {
+  return request("/api/ble/enable", { method: "POST", body: { enabled: Boolean(enabled) } });
+}
+
+export function getBleStatus() {
+  return request("/api/ble/status");
+}
+
+export function scanBle({ secs = 5, active = true } = {}) {
+  return request(`/api/ble/scan?secs=${encodeURIComponent(secs)}&active=${active ? 1 : 0}`);
+}
+
+export function pairBle({ address, addrType = 0 }) {
+  return request("/api/ble/pair", { method: "POST", body: { address, addrType } });
+}
+
+export function unpairBle({ address, addrType = 0 }) {
+  return request("/api/ble/unpair", { method: "POST", body: { address, addrType } });
+}
+
+export function getBleBonds() {
+  return request("/api/ble/bonds");
+}
+
+export function startBleHogp() {
+  return request("/api/ble/hogp/start", { method: "POST", body: {} });
+}
+
+export function stopBleHogp() {
+  return request("/api/ble/hogp/stop", { method: "POST", body: {} });
+}
+
+export function sendBleHogpKey(key) {
+  return request("/api/ble/hogp/key", { method: "POST", body: { key } });
+}
+
+export function saveBleDevices(devices) {
+  return request("/api/ble/devices", { method: "POST", body: { devices } });
+}
+
 export function getUsbEth() {
   return request("/api/usb-eth");
 }

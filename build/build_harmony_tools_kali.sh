@@ -264,6 +264,10 @@ tar -C "$BUILD" -xzf "$BEARSSL_TARBALL"
 check_pin codex_androidtv "$OUT/codex_androidtv"
 check_pin codex_webos "$OUT/codex_webos"
 
+# codex_ble (USB Bluetooth LE) — the same pinned NimBLE build as repin.sh.
+sh "$SCRIPT_DIR/build_codex_ble.sh" "$OFFICIAL_ZIG" "$OUT/codex_ble"
+check_pin codex_ble "$OUT/codex_ble"
+
 # ---------------------------------------------------------------------------
 # busybox-extra — BusyBox 1.37.0, Official Zig 0.16.0, static. A second
 # BusyBox beside the hub's own (1.13.4, which is left alone) with the

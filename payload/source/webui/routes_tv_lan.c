@@ -1,5 +1,6 @@
 #include "config_paths.h"
 #include "routes_tv_lan.h"
+#include "routes_ble.h"
 #include "engine.h"
 #include "http.h"
 #include "io.h"
@@ -72,7 +73,7 @@ static void device_set_memo_store(const char *path, const char *key, int refused
 /* A whole device set for one of codexactivity's IP device families:
    CommitHaDevices (Home Assistant entities) or CommitAndroidTvDevices (network
    Android/Google TVs driven by codex_androidtv). */
-static void render_device_set_json(int fd, const struct request *req, const char *op, const char *label) {
+void render_device_set_json(int fd, const struct request *req, const char *op, const char *label) {
     const char *start = req->body, *end = NULL, *trail;
     char request_id[96], msg[768], memo_path[96], memo_key[160];
     char *request = NULL, *reply = NULL, *cached = NULL;
@@ -713,6 +714,17 @@ void render_switch2_cmd_json(int fd, const struct request *req) {
     if (switch2_parse_pid(pid_str, pid) != 0) {
         f = send_json_start(fd, "400 Bad Request");
         if (f) { fputs("{\"ok\":false,\"error\":\"invalid controller PID (expected 2 hex bytes, e.g. 66 20)\"}\n", f); fclose(f); }
+        return;
+    }
+    /* W7: when the USB BLE dongle (hci1) is active, route the wake burst
+       through codex_ble for the better external antenna; fall back to the
+       hci0 hcitool burst when codex_ble is absent or refuses. */
+    if (ble_daemon_bound() && ble_try_switch2_wake(req->body)) {
+        f = send_json_start(fd, "200 OK");
+        if (f) {
+            fputs("{\"ok\":true,\"via\":\"hci1\"}\n", f);
+            fclose(f);
+        }
         return;
     }
     if (switch2_execute_wake_burst(s2_mac, ctrl_mac, pid, err, sizeof(err)) != 0) {
