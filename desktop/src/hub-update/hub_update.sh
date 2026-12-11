@@ -6,10 +6,17 @@
 # transaction (install_webui.py), done on the hub so it finishes even if the
 # phone drops off Wi-Fi:
 #   verify every staged file -> check RAM -> rollback copies in RAM ->
-#   bounded handoff backup on flash -> <dest>.codex-new copies (nothing live
-#   changes if flash fills) -> rename into place, codex_webui last -> wiring ->
-#   restart services and health-check :8080 (roll back on failure), or reboot
-#   when boot scripts or plugins changed.
+#   bounded handoff backup in RAM -> replace files one at a time
+#   (<dest>.codex-new, verify, rename; codex_webui last) -> save the handoff
+#   backup to flash if space allows -> wiring -> restart services and
+#   health-check :8080 (roll back on failure), or reboot when boot scripts
+#   or plugins changed.
+# Low-flash hubs (#411): one file at a time keeps the peak at the largest
+# single file, not every new copy at once. If a write runs out of flash,
+# older backup generations are pruned to the newest one of each kind and
+# the write retried; a file whose new copy alone still does not fit is
+# freed first (its verified RAM rollback copy already exists), then
+# written and renamed in. Any failure rolls every touched file back.
 #
 #   sh hub_update.sh status <dest>...  one "file <md5|absent> <dest>" line each,
 #                                      then "memfree_kb N", "hub_id yes|no", and
@@ -30,6 +37,9 @@ R=${HUB_UPDATE_ROOT:-}
 HANDOFF_ROOT=$R/data/codex-backups
 HANDOFF_BUDGET=262144
 HANDOFF_KEEP=3
+# Backup generations kept by cleanup_legacy; lowered to 1 by
+# prune_backups_to_one when an install runs out of flash (#411).
+CLEANUP_KEEP=3
 # :8080 in /proc/net/tcp; tests may point the health check elsewhere.
 HEALTH_PORT_HEX=${HEALTH_PORT_HEX:-1F90}
 HEALTH_WAIT=${HEALTH_WAIT:-60}
@@ -60,7 +70,7 @@ cleanup_legacy() {
     fi
   fi
   for pat in '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]' 'settings_[0-9]*'; do
-    old=$(ls -d "$R/data/codex/resource-backups"/$pat 2>/dev/null | awk -v keep=3 '{ a[NR] = $0 } END {
+    old=$(ls -d "$R/data/codex/resource-backups"/$pat 2>/dev/null | awk -v keep="$CLEANUP_KEEP" '{ a[NR] = $0 } END {
       for (i = 2; i <= NR; i++) { v = a[i]; j = i - 1; while (j > 0 && a[j] > v) { a[j + 1] = a[j]; j-- } a[j + 1] = v }
       for (i = 1; i <= NR - keep; i++) print a[i] }')
     for d in $old; do rm -rf "$d" && say "STEP cleanup removed $d"; done
@@ -70,10 +80,30 @@ cleanup_legacy() {
     rm -rf "$d" && say "STEP cleanup removed $d"
   done
   if [ -f "$S/plan" ]; then
-    while read md5 mode reboot name dest; do
-      rm -f "$R$dest.codex-new" "$R$dest.codex-rb"
-    done < "$S/plan"
+    # fd 3 + t_* names: apply's install loop reads the plan on stdin and
+    # keeps its place in md5/mode/reboot/name/dest across a prune call
+    # from inside that loop; a plain nested read loop would consume the
+    # rest of the plan and clear those variables at EOF.
+    while read t_md5 t_mode t_reboot t_name t_dest <&3; do
+      rm -f "$R$t_dest.codex-new" "$R$t_dest.codex-rb"
+    done 3< "$S/plan"
   fi
+}
+# Low-flash (#411): keep only the newest backup generation of each kind,
+# for when an install write runs out of flash. Re-runs the legacy cleanup
+# with keep=1 (resource/settings generations, incomplete handoffs, temps)
+# and prunes installer handoff generations the same way. The newest
+# generation of each kind always stays.
+prune_backups_to_one() {
+  S=$1
+  CLEANUP_KEEP=1
+  cleanup_legacy "$S"
+  CLEANUP_KEEP=3
+  held=$(ls -d "$HANDOFF_ROOT"/webui-handoff-* 2>/dev/null | grep '/webui-handoff-[0-9]\{8\}-[0-9]\{6\}$' |
+    awk -v keep=1 '{ a[NR] = $0 } END {
+      for (i = 2; i <= NR; i++) { v = a[i]; j = i - 1; while (j > 0 && a[j] > v) { a[j + 1] = a[j]; j-- } a[j + 1] = v }
+      for (i = 1; i <= NR - keep; i++) print a[i] }')
+  for d in $held; do rm -rf "$d" && echo "STEP cleanup removed $d" >> "$S/log"; done
 }
 # Usable RAM in kB, as install_webui.py counts it. The hub's 2.6.31 kernel has
 # no MemAvailable. Cached would also count the tmpfs files this update stages,
@@ -153,7 +183,7 @@ apply() {
   # The staged files and rollback copies sit in RAM. Drop them once a result
   # is final and nothing needs them, so a refused update doesn't leave them
   # behind (plan and log stay for the app). rollback-failed keeps them.
-  release_staging() { rm -rf "$S/files" "$S/rb"; }
+  release_staging() { rm -rf "$S/files" "$S/rb" "$S/handoff"; }
 
   rollback() {
     local ok dest name
@@ -269,47 +299,67 @@ apply() {
     return 1
   done < "$PLAN"
 
-  # Bounded handoff backup on flash, the installer's format, newest 3 kept.
-  stamp=$(date -u +%Y%m%d-%H%M%S)
-  inc=$HANDOFF_ROOT/.incomplete-webui-handoff-$stamp
-  if mkdir -p "$HANDOFF_ROOT" && mkdir "$inc"; then
-    tot=0
-    for p in $HANDOFF_PATHS; do
-      [ -f "$p" ] || continue
-      sz=$(size_of "$p")
-      if [ $((tot + sz)) -le "$HANDOFF_BUDGET" ]; then
-        cp -p "$p" "$inc/$(echo "$p" | sed 's#/#_#g')" && tot=$((tot + sz))
-      fi
-    done
-    if mv "$inc" "$HANDOFF_ROOT/webui-handoff-$stamp"; then
-      say "STEP handoff $HANDOFF_ROOT/webui-handoff-$stamp"
-      # The hub's ls doesn't sort and it has no sort: order the stamps in awk
-      # (oldest first) and list all but the newest HANDOFF_KEEP.
-      old=$(ls -d "$HANDOFF_ROOT"/webui-handoff-* 2>/dev/null | grep '/webui-handoff-[0-9]\{8\}-[0-9]\{6\}$' |
-        awk -v keep="$HANDOFF_KEEP" '{ a[NR] = $0 } END {
-          for (i = 2; i <= NR; i++) { v = a[i]; j = i - 1; while (j > 0 && a[j] > v) { a[j + 1] = a[j]; j-- } a[j + 1] = v }
-          for (i = 1; i <= NR - keep; i++) print a[i] }')
-      for d in $old; do rm -rf "$d"; done
-    else
-      rm -rf "$inc"
+  # Bounded handoff backup in RAM (#411: no flash while the install runs,
+  # so a hub with little free flash is not charged for it; saved to flash
+  # after the install is in place, below). Same paths and budget as flash.
+  mkdir -p "$S/handoff"
+  tot=0
+  for p in $HANDOFF_PATHS; do
+    [ -f "$p" ] || continue
+    sz=$(size_of "$p")
+    if [ $((tot + sz)) -le "$HANDOFF_BUDGET" ]; then
+      cp -p "$p" "$S/handoff/$(echo "$p" | sed 's#/#_#g')" && tot=$((tot + sz))
     fi
-  fi
+  done
 
-  say "STEP writing"
-  while read md5 mode reboot name dest; do
-    mkdir -p "$(dirname "$dest")"
-    if ! cp "$S/files/$name" "$dest.codex-new" || ! chmod "$mode" "$dest.codex-new" ||
-       [ "$(md5_of "$dest.codex-new")" != "$md5" ]; then
-      remove_new_copies
+  # Replace files one at a time (#411): write and verify each
+  # <dest>.codex-new, then rename it in, codex_webui last (plan order).
+  # Peak flash is the largest single step, not every new copy at once.
+  # A write that runs out of flash first prunes backups to the newest
+  # generation and retries; a file whose new copy alone still does not
+  # fit is freed first (verified RAM rollback copy exists), then written
+  # and renamed in. Any failure rolls every touched file back from RAM.
+  write_new() {
+    cp "$S/files/$name" "$dest.codex-new" && chmod "$mode" "$dest.codex-new" &&
+      [ "$(md5_of "$dest.codex-new")" = "$md5" ]
+  }
+  fail_rolled_back() {
+    remove_new_copies
+    if rollback; then
       release_staging
-      result nothing-changed "Couldn't write $dest (is the hub's storage full?). Nothing changed."
-      return 1
+      result rolled-back "The hub ran out of flash while writing $dest, so it went back to its previous software. Free space on the hub (delete older backup generations, keeping the newest, or remove the Extender package if you no longer use one), then try the update again."
+    else
+      result rollback-failed "The hub ran out of flash while writing $dest and the old software couldn't be restored. Staging kept at $S for the installer."
     fi
-  done < "$PLAN"
+  }
 
   say "STEP installing"
   : > "$S/done"
+  pruned=0
   while read md5 mode reboot name dest; do
+    mkdir -p "$(dirname "$dest")"
+    tier2=0
+    if ! write_new; then
+      if [ "$pruned" = 0 ]; then
+        pruned=1
+        say "STEP pruning backup generations to the newest one (not enough flash)"
+        prune_backups_to_one "$S"
+      fi
+      if ! write_new; then
+        if [ -f "$dest" ]; then
+          base=$(echo "$dest" | sed 's#.*/##')
+          killall "$base" 2>/dev/null || true
+          rm -f "$dest" || { fail_rolled_back; return 1; }
+          echo "$dest" >> "$S/done"
+          tier2=1
+          say "STEP freed $dest (previous copy in RAM)"
+          write_new || { fail_rolled_back; return 1; }
+        else
+          fail_rolled_back
+          return 1
+        fi
+      fi
+    fi
     if ! mv -f "$dest.codex-new" "$dest"; then
       remove_new_copies
       if rollback; then
@@ -320,8 +370,34 @@ apply() {
       fi
       return 1
     fi
-    echo "$dest" >> "$S/done"
+    [ "$tier2" = 1 ] || echo "$dest" >> "$S/done"
   done < "$PLAN"
+
+  # Save the RAM handoff backup to flash now the install is in place, in
+  # the installer's format, pruned to the newest HANDOFF_KEEP generations
+  # (1 when this install already pruned backups to free flash). Best
+  # effort: if flash is full it stays discarded and the update stands.
+  hkeep=$HANDOFF_KEEP
+  [ "$pruned" = 1 ] && hkeep=1
+  stamp=$(date -u +%Y%m%d-%H%M%S)
+  inc=$HANDOFF_ROOT/.incomplete-webui-handoff-$stamp
+  saved=0
+  if mkdir -p "$HANDOFF_ROOT" && mkdir "$inc"; then
+    if cp "$S/handoff"/* "$inc"/ 2>/dev/null && mv "$inc" "$HANDOFF_ROOT/webui-handoff-$stamp"; then
+      saved=1
+      say "STEP handoff $HANDOFF_ROOT/webui-handoff-$stamp"
+      # The hub's ls doesn't sort and it has no sort: order the stamps in awk
+      # (oldest first) and list all but the newest $hkeep.
+      old=$(ls -d "$HANDOFF_ROOT"/webui-handoff-* 2>/dev/null | grep '/webui-handoff-[0-9]\{8\}-[0-9]\{6\}$' |
+        awk -v keep="$hkeep" '{ a[NR] = $0 } END {
+          for (i = 2; i <= NR; i++) { v = a[i]; j = i - 1; while (j > 0 && a[j] > v) { a[j + 1] = a[j]; j-- } a[j + 1] = v }
+          for (i = 1; i <= NR - keep; i++) print a[i] }')
+      for d in $old; do rm -rf "$d"; done
+    else
+      rm -rf "$inc"
+    fi
+  fi
+  [ "$saved" = 0 ] && say "STEP handoff discarded (not enough flash to keep it on the hub)"
 
   mkdir -p /data/codex/bin /etc/dropbear /home/root/.ssh /data/codexmqtt /pkg/codexactivity /pkg/codexmqtt
   ln -sf dropbearmulti /data/codex/bin/dropbear

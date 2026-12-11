@@ -104,16 +104,72 @@ check("codex_hbus untouched", fileMd5("/data/codex/bin/codex_hbus") === before);
 check("a refused update keeps its plan and log, not the staged files",
   root("ls /var/volatile/codex-update-b").trim().split(/\s+/).sort().join(" ") === "log plan");
 
-console.log("\n== flash write fails half way (phase 1)");
+console.log("\n== flash write fails half way (sequential install rolls back)");
 root("rm -rf /data/codex/notadir; : > /data/codex/notadir");
 r = apply(stage("c", [
   { dest: "/data/codex/bin/codex_hbus", body: Buffer.from("#!/bin/sh\necho c\n") },
   { dest: "/data/codex/notadir/x", body: Buffer.from("y") },
 ]));
-check("RESULT nothing-changed", r.result.startsWith("RESULT nothing-changed"), r.log);
-check("first file untouched and its .codex-new removed",
+check("RESULT rolled-back with freeing steps", r.result.startsWith("RESULT rolled-back") && r.log.includes("Free space on the hub"), r.log);
+check("first file restored and its .codex-new removed",
   fileMd5("/data/codex/bin/codex_hbus") === before && root("ls /data/codex/bin | grep -c codex-new || true").trim() === "0");
 root("rm -f /data/codex/notadir");
+
+console.log("\n== low flash: prune to newest, free the big file, install proceeds (#411)");
+// A cp stub in the hub PATH reports ENOSPC for the big file's .codex-new
+// while its old copy exists, and delegates otherwise: tier 1 fails, the
+// retry after pruning still fails, tier 2 frees the old copy first.
+const realCp = root("command -v cp").trim();
+// rm the symlink first: writing through it would overwrite the real cp.
+const cpStub = (body) => root(`rm -f /tmp/hubpath/cp && cat > /tmp/hubpath/cp <<'EOF'\n#!/bin/sh\n${body}\nexec ${realCp} "$@"\nEOF\nchmod +x /tmp/hubpath/cp`);
+const restoreCp = () => root(`rm -f /tmp/hubpath/cp && ln -s ${realCp} /tmp/hubpath/cp`);
+root("mkdir -p /data/codex/bin");
+root("printf old-small > /data/codex/bin/codex_small; printf old-big > /data/codex/bin/codex_big");
+for (const s of ["20260101_000000", "20260102_000000", "20260103_000000"]) {
+  root(`mkdir -p /data/codex/resource-backups/${s} && printf '{}' > /data/codex/resource-backups/${s}/MapList.json`);
+  root(`mkdir -p /data/codex-backups/webui-handoff-${s.replace("_", "-")} && printf x > /data/codex-backups/webui-handoff-${s.replace("_", "-")}/part`);
+}
+cpStub(`if [ "$2" = "/data/codex/bin/codex_big.codex-new" ] && [ -e "/data/codex/bin/codex_big" ]; then echo "cp: write error: No space left on device" >&2; exit 1; fi`);
+r = apply(stage("g", [
+  { dest: "/data/codex/bin/codex_small", body: Buffer.from("#!/bin/sh\necho small2\n") },
+  { dest: "/data/codex/bin/codex_big", body: Buffer.from("#!/bin/sh\necho big2\n") },
+]));
+restoreCp();
+check("RESULT ok restarted", r.result === "RESULT ok restarted", r.log);
+check("both files installed", fileMd5("/data/codex/bin/codex_big") === md5(Buffer.from("#!/bin/sh\necho big2\n")) &&
+  fileMd5("/data/codex/bin/codex_small") === md5(Buffer.from("#!/bin/sh\necho small2\n")));
+check("log shows prune then free-first", r.log.includes("STEP pruning backup generations to the newest one") &&
+  r.log.includes("STEP freed /data/codex/bin/codex_big (previous copy in RAM)"), r.log);
+check("resource backups pruned to the newest generation",
+  root("[ -e /data/codex/resource-backups/20260103_000000 ] && [ ! -e /data/codex/resource-backups/20260101_000000 ] && echo y || echo n").trim() === "y");
+const lowFlashHandoffs = root("ls /data/codex-backups").trim().split(/\s+/).filter((n) => n.startsWith("webui-handoff-"));
+check("handoff persisted and pruned to the newest one", lowFlashHandoffs.length === 1 && r.log.includes("STEP handoff /data/codex-backups/"), lowFlashHandoffs.join(" "));
+
+console.log("\n== power loss mid tier-2 write: file absent, never partial, rerun recovers");
+root("printf old-small > /data/codex/bin/codex_small; printf old-big > /data/codex/bin/codex_big");
+cpStub(`if [ "$2" = "/data/codex/bin/codex_big.codex-new" ] && [ -e "/data/codex/bin/codex_big" ]; then echo "cp: write error: No space left on device" >&2; exit 1; fi
+if [ "$2" = "/data/codex/bin/codex_big.codex-new" ]; then kill -9 $PPID 2>/dev/null; exit 137; fi`);
+const crashStage = stage("h", [
+  { dest: "/data/codex/bin/codex_small", body: Buffer.from("#!/bin/sh\necho small3\n") },
+  { dest: "/data/codex/bin/codex_big", body: Buffer.from("#!/bin/sh\necho big3\n") },
+]);
+r = apply(crashStage);
+restoreCp();
+check("apply died mid-write (no RESULT)", r.result === "(none)", r.log);
+check("big file absent, never partial", root("[ -e /data/codex/bin/codex_big ] && echo y || echo n").trim() === "n" &&
+  root("ls /data/codex/bin | grep -c codex_big.codex-new || true").trim() === "0");
+const smallMd5 = fileMd5("/data/codex/bin/codex_small");
+check("small file complete-old or complete-new",
+  smallMd5 === md5(Buffer.from("old-small")) || smallMd5 === md5(Buffer.from("#!/bin/sh\necho small3\n")), smallMd5);
+// Volatile staging (the RAM rollback copies) is gone with the power.
+root(`rm -rf ${crashStage}`);
+r = apply(stage("i", [
+  { dest: "/data/codex/bin/codex_small", body: Buffer.from("#!/bin/sh\necho small3\n") },
+  { dest: "/data/codex/bin/codex_big", body: Buffer.from("#!/bin/sh\necho big3\n") },
+]));
+check("rerun installs cleanly", r.result === "RESULT ok restarted" &&
+  fileMd5("/data/codex/bin/codex_big") === md5(Buffer.from("#!/bin/sh\necho big3\n")), r.log);
+root("rm -f /data/codex/bin/codex_small /data/codex/bin/codex_big");
 
 console.log("\n== new software doesn't come up: roll back");
 r = apply(stage("d", [

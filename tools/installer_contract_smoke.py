@@ -57,6 +57,7 @@ import json
 import importlib.util
 import io
 import os
+import random
 import re
 import shutil
 import shlex
@@ -142,6 +143,10 @@ class FakeHub:
         self.backup_listing = [FAKE_EXISTING_GENERATION]
         self.handoff_stamp = FAKE_HANDOFF_STAMP
         self.fail_rename_dest: str | None = None
+        # Low-flash sequential installs: fail (or "lose power" during) the
+        # .codex-new copy of this destination.
+        self.fail_new_copy_dest: str | None = None
+        self.crash_copy_dest: str | None = None
         self.fail_rollback_restore_dest: str | None = None
         self.corrupt_staged_md5: str | None = None
         # Post-install probe corruption: flip the reported md5 after N renames.
@@ -473,17 +478,58 @@ class FakeHub:
             return 0, "".join(p + "\n" for p in self.backup_listing), ""
 
         if c.startswith("S=$(date"):
-            handoff = f"{INST.HANDOFF_ROOT}/webui-handoff-{self.handoff_stamp}"
-            self.events.append(("handoff", handoff))
-            self.backup_listing.append(handoff)
-            return 0, f"handoff={handoff}\n", ""
+            # Handoff create (flash root, or a RAM staging root for low-flash
+            # installs) and the RAM-to-flash persist copy share this shape:
+            # S=$(date ...); B=<root>; I="$B/.incomplete-webui-handoff-$S"; ...
+            match = re.search(r"B=([^;]+);", c)
+            root = match.group(1) if match else INST.HANDOFF_ROOT
+            created = f"{root}/webui-handoff-{self.handoff_stamp}"
+            if root.startswith(self.stage):
+                # RAM handoff: copy the probe-visible handoff files under
+                # the staging root, charged no flash (it is tmpfs).
+                total = 0
+                for path in INST.HANDOFF_REQUIRED_PATHS:
+                    entry = self.fs.get(path)
+                    if entry is None or path in self.symlinks:
+                        continue
+                    if total + len(entry["data"]) > INST.HANDOFF_BUDGET_BYTES:
+                        continue
+                    total += len(entry["data"])
+                    name = path.replace("/", "_")
+                    self.set_file(f"{created}/{name}", entry["data"], entry["mode"])
+                self.events.append(("handoff_ram", created))
+                return 0, f"handoff={created}\n", ""
+            if "cp -r" in c:
+                # Persist: copy the RAM handoff files to flash, charged per file.
+                src_match = re.search(r"cp -r '?([^' ]+?)'?/\*", c)
+                src_dir = src_match.group(1) if src_match else ""
+                for path in sorted(self.fs):
+                    if not path.startswith(src_dir + "/"):
+                        continue
+                    data = self.fs[path]["data"]
+                    cost = INST.flash_estimate(data, path.rsplit("/", 1)[-1])
+                    if cost > self.available_bytes:
+                        return 1, "", "cp: write error: No space left on device"
+                    self.available_bytes -= cost
+                    self.set_file(f"{created}/{path.rsplit('/', 1)[-1]}", data, self.fs[path]["mode"])
+                self.events.append(("handoff", created))
+                self.backup_listing.append(created)
+                return 0, f"handoff={created}\n", ""
+            self.events.append(("handoff", created))
+            self.backup_listing.append(created)
+            return 0, f"handoff={created}\n", ""
 
-        if c.startswith("killall codex_webui"):
+        if c.startswith("killall codex_webui") and "killall codex_bthid_keyboard" in c:
             self.events.append(("service", "start"))
             if self.fail_service_start_times > 0:
                 self.fail_service_start_times -= 1
                 return 1, "", "simulated service start failure"
             return 0, " 4242 root     codex_webui\n", ""
+
+        if c.startswith("killall "):
+            # A tier-2 low-flash step stopping a running copy (best effort).
+            self.events.append(("killall", shlex.split(c)[1]))
+            return 0, "", ""
 
         if c.startswith("(/bin/sleep 2;"):
             self.events.append(("service", "reboot"))
@@ -575,6 +621,11 @@ class FakeHub:
         mode = shlex.split(segments[1])[1]
         data = self.fs[src]["data"]
         if dst.endswith(INST.NEW_SUFFIX):
+            dest = dst[: -len(INST.NEW_SUFFIX)]
+            if self.crash_copy_dest == dest:
+                raise KeyboardInterrupt("simulated power loss during low-flash copy")
+            if self.fail_new_copy_dest == dest:
+                return 1, "", "cp: write error: No space left on device"
             cost = INST.flash_estimate(data, dst.rsplit("/", 1)[-1])
             if cost > self.available_bytes:
                 # Real cp leaves a truncated file behind on ENOSPC.
@@ -1580,6 +1631,18 @@ class PythonInstallerFlash(unittest.TestCase):
         _code, stdout, _ = harness.run(harness.base_argv("--preflight-only", *extra))
         return int(kv_value(stdout, "flash_required_bytes"))
 
+    def sequential_required(self) -> int:
+        """flash_required_bytes at zero free flash: the low-flash sequential
+        requirement (the planner reports its best-case need when blocked)."""
+        hub = FakeHub(0)
+        hub.fs = {path: dict(entry) for path, entry in self.hub.fs.items()}
+        hub.root_stages = dict(self.hub.root_stages)
+        harness = InstallerHarness(hub)
+        self.addCleanup(harness.close)
+        _code, stdout, _ = harness.run(harness.base_argv("--preflight-only"))
+        self.assertEqual(kv_value(stdout, "install_mode"), "sequential")
+        return int(kv_value(stdout, "flash_required_bytes"))
+
     def persistent_writes(self) -> list[str]:
         return [e[1] for e in self.hub.events if e[0] == "persistent_write"]
 
@@ -1610,15 +1673,20 @@ class PythonInstallerFlash(unittest.TestCase):
         self.assertEqual(self.persistent_writes(), [])
 
     def test_preflight_blocks_when_flash_is_short(self):
-        """[PYTHON BEHAVIORAL] measured free flash below the estimate stops a
-        normal run at the preflight with BLOCKED_CAPACITY: no handoff, no
-        copies, no writes."""
+        """[PYTHON BEHAVIORAL] measured free flash below even the low-flash
+        sequential need stops a normal run at the preflight with
+        BLOCKED_CAPACITY and exact freeing steps: no handoff, no copies,
+        no writes."""
         prime_upgrade_hub(self.hub)
-        self.hub.available_bytes = self.required() - 1
+        self.hub.available_bytes = self.sequential_required() - 1
         code, stdout, _ = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
+        self.assertEqual(kv_value(stdout, "install_mode"), "sequential")
+        self.assertGreaterEqual(int(kv_value(stdout, "flash_shortfall_bytes")), 1)
         self.assertIn("not enough free flash", stdout)
+        self.assertIn("Free at least", stdout)
+        self.assertIn("keeping the newest", stdout)
         self.assertIn("--skip-flash-check", stdout)
         self.assertEqual(self.persistent_writes(), [])
         self.assertFalse(any(e[0] in ("handoff", "new_copy", "service") for e in self.hub.events))
@@ -2107,6 +2175,237 @@ class PythonInstallerFlash(unittest.TestCase):
         probes = self.hub.indices(lambda e: e == ("flash_probe",))
         self.assertEqual(len(probes), 2)
         self.assertLess(probes[-1], self.hub.first_index(lambda e: e == ("rm_rf", self.hub.stage)))
+
+
+def _sized_bytes(seed: int, size: int) -> bytes:
+    """Deterministic filler compressing on jffs2 like JSON text (each 4 KiB
+    page is one 512-byte token repeated, so a page costs ~0.13 of raw)."""
+    rng = random.Random(seed)
+    out = bytearray()
+    while len(out) < size:
+        out += rng.randbytes(512) * 8
+    return bytes(out[:size])
+
+
+class PythonInstallerLowFlash(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] #411: rc1-sized updates on hubs with little free
+    flash. Fixtures seed the 2.5.0 destination files (sizes measured from
+    the 2.5.0 hub zip; contents derived from this payload truncated to
+    those sizes, so jffs2 compression ratios match the real binaries) and
+    backup generations sized like Hub 1's."""
+
+    # 2.5.0 raw sizes per destination, for files rc1 changed.
+    OLD_SIZES = {
+        "/data/codex/bin/codex_androidtv": 233496,
+        "/data/codex/bin/codex_bt_pair_agent": 83160,
+        "/data/codex/bin/codex_bthid_keyboard": 89544,
+        "/data/codex/bin/codex_hal_ltcp": 53848,
+        "/data/codex/bin/codex_hbus": 47160,
+        "/data/codex/bin/codex_webui": 1375080,
+        "/usr/sbin/dropbear": 52,
+        "/data/codex/init.sh": 4606,
+        "/data/codex/offline_egress_guard.sh": 10859,
+        "/data/codex/recovery_ap.sh": 1980,
+        "/data/codex/usb_eth_service.sh": 49933,
+        "/etc/init.d/rcS.local": 8379,
+        "/opt/luaworks/tasks/connectserver/netservicestarter.lua": 56012,
+        "/pkg/codexactivity/codexactivity.lua": 133797,
+        "/pkg/codexmqtt/codexmqtt.lua": 24802,
+    }
+    CREATES = {"/data/codex/bin/codex_webos", "/data/codex/webos_service.sh",
+               "/data/codex/codex_breadcrumb.sh"}
+    HIS_AVAIL = 516096          # @jluc2808's flash_free_bytes (#411)
+    HIS_RAM_FREE_KB = 21319680 // 1024
+    RESOURCE_FILES = {"DeviceList.json": 170024, "MapList.json": 283820,
+                      "AutomationConfig.json": 38975, "FunctionList.json": 31703,
+                      "ProtocolList.json": 8777, "ActivityList.json": 5015}
+
+    def setUp(self):
+        self.hub = FakeHub()
+        self.harness = InstallerHarness(self.hub)
+        self.addCleanup(self.harness.close)
+
+    def seed_hub(self, avail: int, resource_gens: int = 3, handoff_gens: int = 3,
+                 old_sizes: dict[str, int] | None = None) -> dict[str, bytes]:
+        hub = self.hub
+        hub.available_bytes = avail
+        hub.ram_free_kb = self.HIS_RAM_FREE_KB
+        hub.handoff_stamp = "20270101-000000"
+        prime_upgrade_hub(hub)
+        sizes = dict(self.OLD_SIZES)
+        sizes.update(old_sizes or {})
+        inst = INST.Installer.__new__(INST.Installer)
+        inst.args = INST.parse_args(["--hub-host", FAKE_HUB_HOST])
+        inst.hub_id = FAKE_HUB_ID
+        inst.build_inventory()
+        originals: dict[str, bytes] = {}
+        for cand in inst.candidates:
+            if cand.dest in self.CREATES:
+                hub.fs.pop(cand.dest, None)
+                continue
+            if cand.local is None:
+                continue
+            data = cand.data()
+            size = sizes.get(cand.dest)
+            if size is None:
+                old = data
+            else:
+                old = (data * (size // max(len(data), 1) + 1))[:size] if data else _sized_bytes(7, size)
+                if old == data and data:
+                    old = bytes([data[0] ^ 0xFF]) + data[1:]
+            hub.fs[cand.dest] = {"data": old, "mode": cand.mode}
+            originals[cand.dest] = old
+        listing = []
+        stamps = ["20260101", "20260102", "20260103"]
+        for gi in range(resource_gens):
+            gen = f"{stamps[3 - resource_gens + gi]}_000000"
+            listing.append(f"/data/codex/resource-backups/{gen}")
+            for name, size in self.RESOURCE_FILES.items():
+                hub.fs[f"/data/codex/resource-backups/{gen}/{name}"] = {
+                    "data": _sized_bytes(1000 * (gi + 1) + len(name), size), "mode": "644"}
+        for gi in range(handoff_gens):
+            gen = f"{stamps[3 - handoff_gens + gi]}-000000"
+            listing.append(f"{INST.HANDOFF_ROOT}/webui-handoff-{gen}")
+            for path in INST.HANDOFF_REQUIRED_PATHS:
+                entry = hub.fs.get(path)
+                if entry is not None:
+                    hub.fs[f"{INST.HANDOFF_ROOT}/webui-handoff-{gen}/{path.replace('/', '_')}"] = {
+                        "data": entry["data"], "mode": "644"}
+        hub.backup_listing = listing
+        return originals
+
+    def new_bytes(self) -> dict[str, bytes]:
+        inst = INST.Installer.__new__(INST.Installer)
+        inst.args = INST.parse_args(["--hub-host", FAKE_HUB_HOST])
+        inst.hub_id = FAKE_HUB_ID
+        inst.build_inventory()
+        return {c.dest: c.data() for c in inst.candidates if c.local is not None}
+
+    def test_516k_installs_pruning_backups_to_newest(self):
+        """[PYTHON BEHAVIORAL] the #411 fixture (516096 bytes free, three
+        backup generations of each kind, 2.5.0 -> rc1): the install goes
+        sequential, prunes backups to the newest generation (told and
+        logged), frees codex_webui's old copy first (tier 2) because its
+        new copy alone exceeds the free flash, and lands rc1 bytes."""
+        originals = self.seed_hub(self.HIS_AVAIL)
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "install_mode"), "sequential")
+        self.assertEqual(kv_value(stdout, "low_flash_prune_to_one"), "1")
+        self.assertIn(INST.WEBUI_DEST, (kv_value(stdout, "tier2_dests") or "").split(","))
+        self.assertIn(("killall", "codex_webui"), self.hub.events)
+        for dest, data in self.new_bytes().items():
+            self.assertEqual(self.hub.fs[dest]["data"], data, dest)
+        # Newest generations kept, older pruned (user told, in the log).
+        self.assertIn("/data/codex/resource-backups/20260103_000000/MapList.json", self.hub.fs)
+        self.assertNotIn("/data/codex/resource-backups/20260101_000000/MapList.json", self.hub.fs)
+        self.assertNotIn("/data/codex/resource-backups/20260102_000000/MapList.json", self.hub.fs)
+        oldest_handoff = [p for p in self.hub.fs if "webui-handoff-20260101-000000" in p]
+        self.assertEqual(oldest_handoff, [])
+        self.assertIn("keeping only the newest", stdout)
+        self.assertGreater(self.hub.available_bytes, 0)
+        self.assertEqual(self.hub.leftovers(), [])
+        _ = originals
+
+    def test_516k_ram_handoff_when_handoff_itself_is_big(self):
+        """[PYTHON BEHAVIORAL] his numbers again (handoff estimate 447344):
+        with the handoff backup too big for flash, the sequential install
+        keeps it in RAM, writes codex_webui tier-2, and discards the RAM
+        handoff afterwards because the final free flash cannot keep it."""
+        self.seed_hub(self.HIS_AVAIL, old_sizes={
+            "/pkg/codexactivity/codexactivity.lua": 359153,
+            "/opt/luaworks/tasks/connectserver/netservicestarter.lua": 87232,
+        })
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "install_mode"), "sequential")
+        self.assertEqual(kv_value(stdout, "handoff_placement"), "ram")
+        self.assertEqual(kv_value(stdout, "handoff_persisted"), "0")
+        self.assertIn(INST.WEBUI_DEST, (kv_value(stdout, "tier2_dests") or "").split(","))
+        self.assertTrue(any(e[0] == "handoff_ram" for e in self.hub.events))
+        for dest, data in self.new_bytes().items():
+            self.assertEqual(self.hub.fs[dest]["data"], data, dest)
+        # Nothing was pruned: the RAM handoff made pruning unnecessary.
+        self.assertIn("/data/codex/resource-backups/20260101_000000/MapList.json", self.hub.fs)
+        self.assertGreater(self.hub.available_bytes, 0)
+
+    def test_300k_blocked_with_exact_steps(self):
+        """[PYTHON BEHAVIORAL] 307200 bytes free and nothing to prune (one
+        backup generation each kind): rc1's net flash growth alone exceeds
+        the free space, so the run blocks with the exact shortfall and
+        steps, leaving backups and live files untouched."""
+        originals = self.seed_hub(307200, resource_gens=1, handoff_gens=1)
+        code, stdout, _ = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 2, stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
+        self.assertGreater(int(kv_value(stdout, "flash_shortfall_bytes")), 200000)
+        self.assertIn("Free at least", stdout)
+        self.assertIn("short by", stdout)
+        self.assertFalse(any(e[0] == "install_file" for e in self.hub.events))
+        for dest, data in originals.items():
+            if dest in self.hub.fs:
+                self.assertEqual(self.hub.fs[dest]["data"], data, dest)
+        self.assertIn("/data/codex/resource-backups/20260103_000000/MapList.json", self.hub.fs)
+
+    def test_preflight_516k_plans_prune_without_writing(self):
+        """[PYTHON BEHAVIORAL] --preflight-only at 516096 free: ALLOWED with
+        the prune-to-one plan reported as planned, zero persistent writes,
+        backup generations intact."""
+        self.seed_hub(self.HIS_AVAIL)
+        code, stdout, _ = self.harness.run(
+            self.harness.base_argv("--preflight-only", "--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        self.assertEqual(kv_value(stdout, "install_mode"), "sequential")
+        self.assertEqual(kv_value(stdout, "low_flash_prune_to_one"), "planned")
+        self.assertFalse(any(e[0] == "install_file" for e in self.hub.events))
+        self.assertIn("/data/codex/resource-backups/20260101_000000/MapList.json", self.hub.fs)
+        self.assertIn("/data/codex/resource-backups/20260103_000000/MapList.json", self.hub.fs)
+
+    def test_tier2_copy_failure_rolls_back_everything(self):
+        """[PYTHON BEHAVIORAL] flash fills during the tier-2 codex_webui
+        write (its old copy already freed): every touched file is restored
+        from the RAM rollback copies, codex_webui included."""
+        originals = self.seed_hub(self.HIS_AVAIL)
+        self.hub.fail_new_copy_dest = INST.WEBUI_DEST
+        code, stdout, _ = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn(("killall", "codex_webui"), self.hub.events)
+        for dest, data in originals.items():
+            self.assertEqual(self.hub.fs[dest]["data"], data, dest)
+        self.assertEqual(self.hub.leftovers(), [])
+
+    def test_power_loss_mid_tier2_then_rerun_recovers(self):
+        """[PYTHON BEHAVIORAL] power loss while the tier-2 codex_webui copy
+        is written (RAM staging gone): codex_webui is absent (never
+        partial), every other file is complete-old or complete-new, the
+        hub files are otherwise intact, and re-running the installer
+        finishes the install."""
+        originals = self.seed_hub(self.HIS_AVAIL)
+        self.hub.crash_copy_dest = INST.WEBUI_DEST
+        # The fake hub raises KeyboardInterrupt mid-copy; main() turns it
+        # into a cancellation and drops the staging tree — the same end
+        # state as a real power loss (volatile staging gone, no rollback).
+        code, _stdout, _stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertNotEqual(code, 0)
+        # Volatile staging is gone with the power.
+        for path in self.hub.paths_under_stage():
+            self.hub.fs.pop(path, None)
+        self.assertNotIn(INST.WEBUI_DEST, self.hub.fs)
+        new = self.new_bytes()
+        for dest, data in originals.items():
+            if dest == INST.WEBUI_DEST:
+                continue  # asserted absent above: never partial
+            have = self.hub.fs[dest]["data"]
+            self.assertIn(have, (data, new.get(dest, data)), dest)
+        # Re-running the installer (fresh staging) completes the update.
+        self.hub.crash_copy_dest = None
+        self.hub.available_bytes = 1_500_000
+        self.hub.events.clear()
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr or stdout)
+        for dest, data in new.items():
+            self.assertEqual(self.hub.fs[dest]["data"], data, dest)
 
 
 class PythonInstallerLegacyCleanup(unittest.TestCase):
@@ -4926,7 +5225,7 @@ class PowerShellStaticContract(unittest.TestCase):
         ps_loop = "".join(re.findall(
             r"'([^']*)'", self.text.split("function Get-FileStatus(", 1)[1].split("$r = Invoke-RemoteRc", 1)[0]))
         self.assertEqual(ps_loop, loop)
-        handoff = self.text.split("function New-HandoffBackup()", 1)[1].split(
+        handoff = self.text.split("function New-HandoffBackup(", 1)[1].split(
             "function Install-Sequence()", 1
         )[0]
         self.assertNotIn("stat -c", handoff)
@@ -4993,7 +5292,7 @@ class PowerShellStaticContract(unittest.TestCase):
         self.assertEqual(self.ps_here_string("BinDirScan"), INST.BIN_DIR_SCAN)
         self.assertEqual(self.ps_here_string("BackupScan"), INST.BACKUP_SCAN)
         self.assertIn("function Get-LegacyCleanup()", self.text)
-        self.assertIn("function Remove-LegacyData()", self.text)
+        self.assertIn("function Remove-LegacyData(", self.text)
         self.assertIn("removed_legacy class=", self.text)
 
     def test_extender_package_parity(self):
@@ -5043,6 +5342,38 @@ class PowerShellStaticContract(unittest.TestCase):
         self.assertLess(write.index("Add-NewCopyLink"), write.index("cp $(Remote-Quote"))
         probe = self.text.split("function Invoke-DestinationProbe()", 1)[1].split("function Stop-WithValidation(", 1)[0]
         self.assertIn("$RootToolDropbear", probe)
+
+    def test_low_flash_sequential_install_parity(self):
+        """[PS1 STATIC] #411: the PowerShell installer carries the same
+        low-flash plan as Python: sequential install, tier-2 free-first for
+        oversized replacements, RAM handoff saved after verification, and
+        backup pruning to the newest generation only when space is short."""
+        for fn in ("Set-SequentialPlan", "Set-InstallPlan", "Get-PruneToOneItems",
+                   "Get-PruneToOneCredit", "Remove-PruneToOne", "Install-FilesSequentially",
+                   "Restart-AfterRollback", "New-HandoffRam", "Save-RamHandoff"):
+            self.assertIn(f"function {fn}(", self.text, fn)
+        self.assertIn('KV "install_mode=$InstallMode"', self.text)
+        self.assertIn('KV "handoff_placement=', self.text)
+        self.assertIn('KV "tier2_dests=', self.text)
+        self.assertIn('KV "low_flash_prune_to_one=', self.text)
+        self.assertIn('KV "flash_shortfall_bytes=$FlashShortfallBytes"', self.text)
+        main = self.main
+        self.assertLess(main.index("Remove-LegacyData"), main.index("Remove-PruneToOne"))
+        self.assertLess(main.index("Remove-PruneToOne"), main.index("Set-Verdict"))
+        self.assertLess(main.index("Remove-PruneToOne"), main.index("Add-RollbackCopies"))
+        self.assertLess(main.index("New-HandoffRam"), main.index("Install-FilesSequentially"))
+        self.assertLess(main.index("Install-FilesSequentially"), main.index("Save-RamHandoff"))
+        self.assertLess(main.index("Test-Installed"), main.index("Save-RamHandoff"))
+        seq = self.text.split("function Install-FilesSequentially()", 1)[1].split("function Restart-AfterRollback()", 1)[0]
+        self.assertLess(seq.index("killall"), seq.index("rm -f "))
+        self.assertLess(seq.index("rm -f "), seq.index("cp $(Remote-Quote"))
+        self.assertIn("InstallFailure", seq)
+        prunes = self.text.split("function Remove-PruneToOne()", 1)[1].split("function Remove-LegacyData(", 1)[0]
+        self.assertIn("Assert-Removable", self.text.split("function Remove-LegacyData(", 1)[1].split("# Measures /pkg/moosehead", 1)[0])
+        self.assertIn("$LowFlashKeep", self.text.split("function Get-PruneToOneItems()", 1)[1].split("function Get-PruneToOneCredit()", 1)[0])
+        for name in ("install_files_sequentially", "plan_install", "prune_backups_to_one",
+                     "create_handoff_ram", "persist_ram_handoff", "restart_after_rollback"):
+            self.assertIn(f"def {name}(", INST_SOURCE, name)
 
     def test_trap_guarantees_staging_cleanup(self):
         """[PS1 STATIC] unhandled terminating errors remove the owned stage."""

@@ -719,6 +719,96 @@ exec /bin/mv "$@"
   }
 });
 
+test("hub_update.sh low-flash: prunes backups, frees the big file, rolls back when its rename fails", { skip: win }, () => {
+  // #411: the big file's .codex-new write fails while its old copy exists
+  // (stubbed ENOSPC), backups prune to the newest generation, the old copy
+  // is freed (tier 2) and the write then succeeds, but the install rename
+  // is stubbed to fail, so everything touched rolls back from RAM. The
+  // rename stub also keeps the test off the wiring step (absolute hub
+  // paths) on the test host; the successful tier-2 install is covered by
+  // tools/hub-emu/hub-update-qa.mjs.
+  const dir = tmp();
+  try {
+    const { realStage } = makeApplyingHub(dir, { memFreeKb: 16384 });
+    const hubRoot = path.join(dir, "hubroot");
+    const dest1 = path.join(hubRoot, "data/codex/bin/small");
+    const dest2 = path.join(hubRoot, "data/codex/bin/big");
+    const bin = path.join(dir, "bin");
+    fs.mkdirSync(bin);
+    fs.mkdirSync(path.join(realStage, "files"), { recursive: true });
+    fs.mkdirSync(path.dirname(dest1), { recursive: true });
+    fs.writeFileSync(dest1, "old-small");
+    fs.writeFileSync(dest2, "old-big");
+    fs.writeFileSync(path.join(realStage, "files", "small"), "new-small");
+    fs.writeFileSync(path.join(realStage, "files", "big"), "new-big");
+    fs.writeFileSync(path.join(realStage, "plan"),
+      `${md5("new-small")} 755 1 small ${dest1}\n${md5("new-big")} 755 1 big ${dest2}\n`);
+    for (let i = 1; i <= 3; i++) {
+      const res = path.join(hubRoot, `data/codex/resource-backups/2026010${i}_000000`);
+      fs.mkdirSync(res, { recursive: true });
+      fs.writeFileSync(path.join(res, "MapList.json"), "{}");
+      const ho = path.join(hubRoot, `data/codex-backups/webui-handoff-2026010${i}-000000`);
+      fs.mkdirSync(ho, { recursive: true });
+      fs.writeFileSync(path.join(ho, "part"), "x");
+    }
+    fs.writeFileSync(path.join(bin, "cp"), `#!/bin/sh
+if [ "$2" = "${dest2}.codex-new" ] && [ -e "${dest2}" ]; then echo "cp: write error: No space left on device" >&2; exit 1; fi
+exec /bin/cp "$@"
+`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, "mv"), `#!/bin/sh
+if [ "$2" = "${dest2}.codex-new" ]; then exit 1; fi
+exec /bin/mv "$@"
+`, { mode: 0o755 });
+    const script = path.join(ROOT, "desktop/src/hub-update/hub_update.sh");
+    assert.throws(() => execFileSync("/bin/sh", [script, "apply", realStage], {
+      env: { ...process.env, HUB_UPDATE_ROOT: hubRoot, PATH: `${bin}:${process.env.PATH}` }, stdio: "pipe",
+    }), { status: 1 });
+    const log = fs.readFileSync(path.join(realStage, "log"), "utf8");
+    assert.match(log, /STEP pruning backup generations to the newest one/);
+    assert.match(log, new RegExp(`STEP freed ${dest2.replace(/\//g, "\\/")} \\(previous copy in RAM\\)`));
+    assert.match(log, /^RESULT rolled-back Couldn't put .* in place/m);
+    assert.equal(fs.readFileSync(dest1, "utf8"), "old-small");
+    assert.equal(fs.readFileSync(dest2, "utf8"), "old-big");
+    assert.equal(fs.existsSync(path.join(hubRoot, "data/codex/resource-backups/20260101_000000")), false);
+    assert.equal(fs.existsSync(path.join(hubRoot, "data/codex/resource-backups/20260103_000000/MapList.json")), true);
+    assert.equal(fs.existsSync(path.join(hubRoot, "data/codex-backups/webui-handoff-20260101-000000")), false);
+    assert.equal(fs.existsSync(path.join(hubRoot, "data/codex-backups/webui-handoff-20260103-000000/part")), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("hub_update.sh sequential install rolls back earlier files when a later write fails", { skip: win }, () => {
+  // The second destination's directory is a regular file, so its write
+  // fails even after pruning and (dest absent) no tier-2 free is possible:
+  // the first file, already installed, is rolled back from RAM.
+  const dir = tmp();
+  try {
+    const { realStage } = makeApplyingHub(dir, { memFreeKb: 16384 });
+    const hubRoot = path.join(dir, "hubroot");
+    const dest1 = path.join(hubRoot, "data/codex/bin/small");
+    fs.mkdirSync(path.join(realStage, "files"), { recursive: true });
+    fs.mkdirSync(path.dirname(dest1), { recursive: true });
+    fs.writeFileSync(dest1, "old-small");
+    fs.writeFileSync(path.join(hubRoot, "data/codex/notadir"), "x");
+    const dest2 = path.join(hubRoot, "data/codex/notadir/x");
+    fs.writeFileSync(path.join(realStage, "files", "small"), "new-small");
+    fs.writeFileSync(path.join(realStage, "files", "big"), "new-big");
+    fs.writeFileSync(path.join(realStage, "plan"),
+      `${md5("new-small")} 755 1 small ${dest1}\n${md5("new-big")} 755 1 big ${dest2}\n`);
+    const script = path.join(ROOT, "desktop/src/hub-update/hub_update.sh");
+    assert.throws(() => execFileSync("/bin/sh", [script, "apply", realStage], {
+      env: { ...process.env, HUB_UPDATE_ROOT: hubRoot }, stdio: "pipe",
+    }), { status: 1 });
+    const log = fs.readFileSync(path.join(realStage, "log"), "utf8");
+    assert.match(log, /^RESULT rolled-back The hub ran out of flash while writing .*, so it went back to its previous software\. Free space on the hub/m);
+    assert.equal(fs.readFileSync(dest1, "utf8"), "old-small");
+    assert.equal(fs.existsSync(`${dest1}.codex-new`), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // End to end against tools/hub-emu with Dropbear on 127.0.0.1:2222 and a test
 // key (see the Auto-Update notes). Off by default.
 test("updates hub-emu over SSH, then finds nothing left to do", { skip: !process.env.HUB_EMU_SSH }, async () => {

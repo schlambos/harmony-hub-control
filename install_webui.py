@@ -18,12 +18,26 @@ the RAM staging tree and is never installed. The preflight compares it with
 an estimate of what the changed files take on the hub's compressing jffs2 and
 blocks (BLOCKED_CAPACITY) before writing anything when they don't fit.
 
-Changed files install as a two-phase commit:
+Changed files normally install as a two-phase commit:
 
   1. copy each changed file next to its destination as <dest>.codex-new and
      verify it; if flash fills up anyway, every .codex-new is removed and no
      live file has changed (BLOCKED_CAPACITY);
   2. rename each .codex-new over its destination, codex_webui last.
+
+When that peak (every new copy at once) does not fit the free flash, the
+install switches to a sequential low-flash plan (#411): files are replaced
+one at a time (write and verify <dest>.codex-new, rename it in, then the
+next), so the peak is the largest single step, not the sum. The handoff
+backup is kept in RAM during the install and saved to flash afterwards
+only if space then allows. If even one file's new copy alone does not fit,
+the planner frees that file's old copy first (its verified RAM rollback
+copy already exists) and only then writes and renames the new one in:
+the destination is briefly absent, never partial, and a power loss in
+that window leaves the hub booting over SSH with that one file missing
+until the installer is run again. When space is still short the planner
+first prunes Melodious backup generations to the newest one of each kind
+(the user is told, in the report and in removed_legacy lines).
 
 When harmony-hub-root already left its dropbearmulti on the hub (either
 build of our Dropbear: DROPBEAR_BUILDS), phase 1
@@ -203,6 +217,9 @@ def harmony_ng_remove_command(links: dict[str, str]) -> str:
 # older ones are dead weight the installer removes on its own. The handoff
 # this install creates is added after cleanup and kept by prune_handoffs().
 BACKUP_KEEP = 3
+# Low-flash installs (#411) prune backups to the newest generation only,
+# and only when the sequential plan still does not fit without it.
+LOW_FLASH_KEEP = 1
 RESOURCE_BACKUP_ROOT = "/data/codex/resource-backups"
 REPAIR_REMOTE_MAPS_FLAG = "/data/codex/repair_remote_maps"
 BACKUP_ROOTS = [RESOURCE_BACKUP_ROOT, HANDOFF_ROOT, "/data/codex/update-backups"]
@@ -1522,6 +1539,22 @@ class Installer:
         self.flash_required = 0
         self.flash_released = 0
         self.flash_note = ""
+        # Capacity plan chosen by build_plans (see plan_install): the normal
+        # two-phase commit, or the sequential low-flash install. Defaults
+        # keep the historical two-phase behaviour until planning runs.
+        self.install_mode = "two-phase"
+        self.handoff_on_flash = True
+        self.handoff_ram_dir = ""
+        self.tier2_dests: list[str] = []
+        self.plan_fits = True
+        self.plan_prune_credit = 0
+        self.plan_needs_prune = False
+        self.pruned_to_one = False
+        self.flash_shortfall_bytes = 0
+        self.copies_flash = 0
+        # Backup generations by kind from the last scan: kind -> oldest-first
+        # [(path, raw bytes, files)]; update-backups are never listed here.
+        self.backup_gens_by_kind: dict[str, list[tuple[str, int, int]]] = {}
         # "preflight" when the measured check blocked, "phase1" when a copy failed.
         self.capacity_stage = ""
         self.root_tool_stages: list[dict[str, object]] = []
@@ -2206,6 +2239,10 @@ class Installer:
                 by_kind.setdefault((RESOURCE_BACKUP_ROOT, "settings"), []).append(gen)
             # update-backups generations are counted only, never removed:
             # nothing here positively identifies their contents as dead.
+        self.backup_gens_by_kind = {
+            kind: [(gen, gens[gen]["bytes"], gens[gen]["files"]) for gen in sorted(group)]
+            for (_root, kind), group in by_kind.items()
+        }
         for group in by_kind.values():
             for gen in sorted(group)[: max(0, len(group) - BACKUP_KEEP)]:
                 self.legacy_items.append({"class": "old_backup", "path": gen, **gens[gen]})
@@ -2229,13 +2266,59 @@ class Installer:
                 credit += int(item["bytes"]) * 3 // 5
         return credit
 
-    def clean_legacy_data(self) -> int:
+    def prune_to_one_items(self) -> list[dict[str, object]]:
+        """Backup generations beyond the newest one per kind (low-flash only)."""
+        items: list[dict[str, object]] = []
+        for gens in self.backup_gens_by_kind.values():
+            for path, size, files in gens[: max(0, len(gens) - LOW_FLASH_KEEP)]:
+                items.append({"class": "old_backup", "path": path, "bytes": size, "files": files})
+        return items
+
+    def prune_to_one_credit(self) -> int:
+        """Estimated flash pruning backups to the newest generation frees.
+
+        Same conservative three-fifths-of-raw estimate as legacy_credit();
+        a real run re-measures flash after removing them.
+        """
+        return sum(int(i["bytes"]) * 3 // 5 for i in self.prune_to_one_items())
+
+    def prune_backups_to_one(self) -> int:
+        """Remove every backup generation but the newest of each kind.
+
+        Low-flash only (#411): the planner asks for this when the sequential
+        install fits only with the space it frees. The newest generation of
+        each kind stays. Removal goes through clean_legacy_data, so every
+        path is positively identified (assert_removable) and logged.
+        """
+        items = self.prune_to_one_items()
+        if not items:
+            return 0
+        info(
+            "Free flash is short for this install: keeping only the newest "
+            "backup generation of each kind (older generations are removed "
+            "below; download a backup from the web UI first if you need one)."
+        )
+        self.pruned_to_one = True
+        saved = self.legacy_items
+        self.legacy_items = items
+        try:
+            removed = self.clean_legacy_data(
+                "Removing older backup generations (keeping the newest of each kind)"
+            )
+        finally:
+            # clean_legacy_data rescanned; legacy_items is current again.
+            if self.legacy_items is items:
+                self.legacy_items = saved
+        self.handoff_dirs = [p for p, _s, _f in self.backup_gens_by_kind.get("handoff", [])]
+        return removed
+
+    def clean_legacy_data(self, title: str = "Removing dead legacy data (automatic cleanup)") -> int:
         """Remove every positively identified dead-data item; log each one.
 
         Returns the raw bytes removed. Not rolled back: nothing live reads
         these paths. Refuses (assert_removable) anything outside the classes.
         """
-        step("Removing dead legacy data (automatic cleanup)")
+        step(title)
         removed_bytes = 0
         for item in list(self.legacy_items):
             path, kind = str(item["path"]), str(item["class"])
@@ -2353,8 +2436,121 @@ class Installer:
         # Phase 1 writes every new copy before any original goes, after the
         # handoff backup: text the installer hasn't read, assumed to halve.
         handoff = self.handoff_estimate // 2 + 1024 if self.active_candidates() else 0
+        self.copies_flash = copies
         self.flash_written = copies + handoff
         self.flash_required = self.flash_written + (flash_margin(copies) if copies else 0)
+        self.plan_install(copies, handoff)
+
+    def _sequential_steps(self) -> list[tuple[Candidate, int, int]]:
+        """(candidate, new-copy flash, old-copy flash) per changed file, in
+        install order (codex_webui last). A hard-linked copy costs no flash;
+        the replaced original's flash is the same scaled estimate
+        build_plans uses for flash_released."""
+        steps: list[tuple[Candidate, int, int]] = []
+        for cand in self.active_candidates():
+            new_cost = 0 if cand.link_source else cand.flash_bytes
+            old_flash = 0
+            if cand.action == "replace":
+                old = int(self.probe.get(cand.dest, {}).get("size", "0"))
+                old_flash = cand.flash_bytes * old // max(cand.bytes, 1)
+            steps.append((cand, new_cost, old_flash))
+        return steps
+
+    def _plan_sequential(self, avail_at_start: int) -> tuple[bool, list[str], int]:
+        """Greedy tier assignment for the one-file-at-a-time install.
+
+        Tier 1 writes <dest>.codex-new beside the live file, verifies it,
+        then renames it over: free flash must cover the whole new copy plus
+        margin at that step. Tier 2 (replaces only) frees the old copy
+        first, because its verified rollback copy is already in RAM: free
+        flash must cover only the growth plus margin. After each step the
+        replaced original's flash is reclaimable (jffs2 counts dirty space
+        as available), so the cursor moves by old - new.
+
+        Returns (fits, tier2 dests, required start avail). Tiers are always
+        assigned (best effort), so a --skip-flash-check run has a tier for
+        every file even when the plan does not fit.
+        """
+        cursor = avail_at_start
+        net_before = 0
+        required = 0
+        fits = True
+        tier2: list[str] = []
+        for cand, new_cost, old_flash in self._sequential_steps():
+            if new_cost == 0:
+                cursor += old_flash
+                net_before += old_flash
+                continue
+            need1 = new_cost + flash_margin(new_cost)
+            tier2_ok = cand.action == "replace"
+            need2 = max(0, new_cost - old_flash) + flash_margin(new_cost) if tier2_ok else need1
+            if cursor >= need1:
+                need = need1
+            elif tier2_ok and cursor >= need2:
+                tier2.append(cand.dest)
+                need = need2
+            else:
+                fits = False
+                need = need2
+                if tier2_ok:
+                    tier2.append(cand.dest)
+            required = max(required, need - net_before)
+            net_before += old_flash - new_cost
+            cursor += old_flash - new_cost
+        return fits, tier2, required
+
+    def plan_install(self, copies: int, handoff_flash: int) -> None:
+        """Choose the install execution for the measured free flash.
+
+        Preference order, cheapest change first: the two-phase commit as
+        before; then one file at a time with the handoff backup still on
+        flash; then one at a time with the handoff in RAM during the
+        install; then the same with older backup generations pruned to
+        the newest one per kind (estimated here, actually removed and
+        re-measured by a real run before it installs). With no measured
+        flash the two-phase commit stays, exactly as before.
+        """
+        self.install_mode = "two-phase"
+        self.handoff_on_flash = True
+        self.tier2_dests = []
+        self.plan_fits = True
+        self.plan_prune_credit = 0
+        self.plan_needs_prune = False
+        self.flash_shortfall_bytes = 0
+        if self.flash_avail is None or not self.active_candidates():
+            return
+        credit = self.legacy_credit()
+        avail = self.flash_avail
+        if avail + credit >= self.flash_required:
+            return
+        fits, tier2, req = self._plan_sequential(avail + credit - handoff_flash)
+        if fits:
+            self.install_mode = "sequential"
+            self.tier2_dests = tier2
+            self.flash_required = req + handoff_flash
+            self.flash_written = copies + handoff_flash
+            return
+        fits, tier2, req = self._plan_sequential(avail + credit)
+        if fits:
+            self.install_mode = "sequential"
+            self.handoff_on_flash = False
+            self.tier2_dests = tier2
+            self.flash_required = req
+            self.flash_written = copies
+            return
+        prune_credit = self.prune_to_one_credit()
+        fits, tier2, req = self._plan_sequential(avail + credit + prune_credit)
+        self.install_mode = "sequential"
+        self.handoff_on_flash = False
+        self.tier2_dests = tier2
+        self.flash_required = req
+        self.flash_written = copies
+        self.plan_prune_credit = prune_credit
+        if fits:
+            self.plan_needs_prune = prune_credit > 0
+        else:
+            self.plan_fits = False
+            self.flash_shortfall_bytes = max(0, req - (avail + credit + prune_credit))
 
     def flash_after(self) -> int:
         """Estimated free flash once the install (and any opted-in cleanup) is done."""
@@ -2362,15 +2558,23 @@ class Installer:
         return max(0, (self.flash_avail or 0) + credit - self.flash_written + self.flash_released)
 
     def flash_shortfall(self, credit: int = 0) -> int:
-        """Bytes of flash missing for phase 1; 0 when enough or not measured."""
+        """Bytes of flash missing for the chosen plan; 0 when it fits or
+        free flash could not be measured. The planner already counted the
+        automatic-cleanup credit (and any planned prune-to-one credit), so
+        `credit` is accepted for call-site compatibility and not re-added."""
         if self.flash_avail is None:
             return 0
-        return max(0, self.flash_required - self.flash_avail - credit)
+        return 0 if self.plan_fits else max(1, self.flash_shortfall_bytes)
 
     def update_flash_need(self) -> int:
-        """Flash a later codex_webui update needs while both copies exist."""
+        """Free flash a later codex_webui update needs: updates install one
+        file at a time, freeing the old copy first when the new one alone
+        does not fit, so only the growth over the copy on the hub now plus
+        the margin is needed."""
         webui = next(c for c in self.candidates if c.dest == WEBUI_DEST)
-        return webui.flash_bytes + flash_margin(webui.flash_bytes)
+        old = int(self.probe.get(WEBUI_DEST, {}).get("size", "0"))
+        old_flash = webui.flash_bytes * old // max(webui.bytes, 1)
+        return max(0, webui.flash_bytes - old_flash) + flash_margin(webui.flash_bytes)
 
     def count_backup_generations(self) -> None:
         cmd = (
@@ -2412,10 +2616,12 @@ class Installer:
         elif self.flash_shortfall(credit) and not self.args.skip_flash_check:
             self.verdict = VERDICT_CAPACITY
             self.capacity_stage = "preflight"
-            self.verdict_reasons.append(
-                f"free flash {self.flash_avail} < estimated need {self.flash_required}"
-                + (f" (after about {credit} freed by automatic legacy cleanup)" if credit else "")
-            )
+            reason = f"free flash {self.flash_avail} < estimated need {self.flash_required}"
+            freed = credit + self.plan_prune_credit
+            if freed:
+                reason += f" (after about {freed} freed by automatic cleanup)"
+            reason += f"; short by {self.flash_shortfall_bytes} bytes"
+            self.verdict_reasons.append(reason)
         else:
             self.verdict = VERDICT_ALLOWED
 
@@ -2516,6 +2722,15 @@ class Installer:
         kv(f"ram_free_bytes={self.ram_free_bytes}")
         kv(f"ram_required_bytes={self.ram_required_bytes}")
         kv(f"flash_required_bytes={self.flash_required}")
+        kv(f"install_mode={self.install_mode}")
+        kv(f"handoff_placement={'flash' if self.handoff_on_flash else 'ram'}")
+        if self.tier2_dests:
+            kv(f"tier2_dests={','.join(self.tier2_dests)}")
+        if self.pruned_to_one or self.plan_needs_prune:
+            kv(f"low_flash_prune_to_one={1 if self.pruned_to_one else 'planned'}")
+            kv(f"low_flash_prune_credit_bytes={self.plan_prune_credit}")
+        if self.flash_shortfall_bytes:
+            kv(f"flash_shortfall_bytes={self.flash_shortfall_bytes}")
         if self.flash_avail is not None:
             kv(f"flash_total_bytes={self.flash_total}")
             kv(f"flash_free_bytes={self.flash_avail}")
@@ -2540,13 +2755,40 @@ class Installer:
                 "first, and the install stops with no live changes if flash fills up."
             )
         else:
-            info(
-                f"Flash: {kib(self.flash_avail)} free of {kib(self.flash_total)}. The changed files "
-                f"need about {kib(self.flash_required)} while old and new copies both exist "
-                "(an estimate with a safety margin)."
-            )
+            if self.install_mode == "sequential":
+                info(
+                    f"Flash: {kib(self.flash_avail)} free of {kib(self.flash_total)}. The changed files "
+                    f"are replaced one at a time, so the install needs about {kib(self.flash_required)} "
+                    "at its largest step (not every new copy at once)."
+                )
+                if not self.handoff_on_flash:
+                    info(
+                        "The handoff backup is kept in RAM during this install (no flash) and saved "
+                        "to the hub afterwards only if space then allows."
+                    )
+                for dest in self.tier2_dests:
+                    info(
+                        f"{dest}: its new copy alone is larger than the flash free at its step, so its "
+                        "old copy (already verified in RAM) is freed first, then the verified new copy "
+                        "is renamed in. The file is absent only inside that step, never partial; a "
+                        "power loss there leaves the hub running over SSH without it until this "
+                        "installer is run again."
+                    )
+                if self.pruned_to_one:
+                    info("Older backup generations were pruned to the newest one of each kind to free flash for this install (see removed_legacy lines).")
+                elif self.plan_needs_prune:
+                    info(
+                        f"When this install runs it will prune older backup generations to the newest "
+                        f"one of each kind, freeing about {kib(self.plan_prune_credit)}."
+                    )
+            else:
+                info(
+                    f"Flash: {kib(self.flash_avail)} free of {kib(self.flash_total)}. The changed files "
+                    f"need about {kib(self.flash_required)} while old and new copies both exist "
+                    "(an estimate with a safety margin)."
+                )
             if self.flash_shortfall() and self.args.skip_flash_check:
-                info("--skip-flash-check: installing anyway; the install stops with no live changes if flash fills up.")
+                info("--skip-flash-check: installing anyway; the install stops and rolls back if flash fills up.")
             after = self.flash_after()
             info(f"About {kib(after)} will be free afterwards.")
             if after < self.update_flash_need():
@@ -2596,29 +2838,60 @@ class Installer:
                     "no persistent changes or service actions were performed."
                 )
             else:
-                info(
-                    "Persistent install may proceed after this report "
-                    f"({NEW_SUFFIX} copies, then same-directory renames)."
-                )
+                if self.install_mode == "sequential":
+                    info(
+                        "Persistent install may proceed after this report: files are replaced "
+                        f"one at a time ({NEW_SUFFIX} copy, verify, rename; codex_webui last), "
+                        "with verified rollback copies in RAM throughout."
+                    )
+                else:
+                    info(
+                        "Persistent install may proceed after this report "
+                        f"({NEW_SUFFIX} copies, then same-directory renames)."
+                    )
         elif self.verdict == VERDICT_CAPACITY and self.capacity_stage == "preflight":
             info(
                 f"BLOCKED_CAPACITY — not enough free flash: about {kib(self.flash_required)} needed, "
-                f"{kib(self.flash_avail or 0)} free. Nothing was installed."
+                f"{kib(self.flash_avail or 0)} free (short by {kib(self.flash_shortfall_bytes)}). "
+                "Nothing was installed."
             )
             if self.legacy_items:
                 info(
                     f"Automatic cleanup removed {kib(self.legacy_credit())} of dead legacy data "
                     "and it still does not fit."
                 )
+            info(f"Free at least {kib(self.flash_shortfall_bytes)} more flash, then run the installer again:")
+            older = self.prune_to_one_items()
+            if older:
+                info(
+                    " 1. Delete older Melodious backup generations over SSH, keeping the newest "
+                    "generation of each kind. Over SSH that is, for example: "
+                    + "; ".join(f"rm -rf {i['path']}" for i in older[:3])
+                    + ("; ..." if len(older) > 3 else "")
+                    + ". The installer does this itself when an install fits after pruning; "
+                    "while blocked it leaves your backups alone."
+                )
+            else:
+                info(
+                    " 1. Delete older Melodious backup generations over SSH, keeping the newest "
+                    "generation of each kind (under /data/codex/resource-backups and "
+                    "/data/codex-backups), after downloading a backup from the web UI if you "
+                    "want to keep one."
+                )
+            step_no = 2
             if self.moosehead_bytes is not None:
                 info(
-                    f"The Harmony Hub Extender package at {EXTENDER_PACKAGE} ({kib(self.moosehead_bytes)}) is a "
-                    "likely cause of the shortfall. See \"If the hub's flash is full\" in docs/INSTALL.md; "
-                    "don't delete it if you still use an Extender."
+                    f" {step_no}. The Harmony Hub Extender package at {EXTENDER_PACKAGE} "
+                    f"({kib(self.moosehead_bytes)}) is a likely cause of the shortfall. Back it up "
+                    "and remove it yourself only if you no longer use a Harmony Hub Extender "
+                    "(don't delete it if you still use an Extender); see \"If the hub's flash is "
+                    "full\" in docs/INSTALL.md."
                 )
+                step_no += 1
             info(
-                "Otherwise free space on the hub, or pass --skip-flash-check to try anyway: "
-                "the install still stops with no live changes if flash fills up."
+                f" {step_no}. Then run the installer again. Or pass --skip-flash-check to try "
+                "anyway: the install still stops and rolls back to the previous software if "
+                "flash fills up."
             )
         elif self.verdict == VERDICT_CAPACITY:
             info(
@@ -2686,14 +2959,14 @@ class Installer:
                     }
                 )
 
-    def prune_handoffs(self) -> None:
-        """Keep only the newest HANDOFF_KEEP installer handoff generations.
+    def prune_handoffs(self, keep: int = HANDOFF_KEEP) -> None:
+        """Keep only the newest `keep` installer handoff generations.
 
         Only installer-owned webui-handoff-<stamp> directories directly under
         HANDOFF_ROOT are ever removed; other backups are never touched.
         """
-        step(f"Pruning installer handoff backups (keeping newest {HANDOFF_KEEP})")
-        old = sorted(self.handoff_dirs)[: max(0, len(self.handoff_dirs) - HANDOFF_KEEP)]
+        step(f"Pruning installer handoff backups (keeping newest {keep})")
+        old = sorted(self.handoff_dirs)[: max(0, len(self.handoff_dirs) - keep)]
         for path in old:
             if not re.match(rf"^{re.escape(HANDOFF_ROOT)}/webui-handoff-\d{{8}}-\d{{6}}$", path):
                 raise RuntimeError(f"refusing to prune unexpected path {path!r}")
@@ -2705,8 +2978,16 @@ class Installer:
         if not old:
             info("nothing to prune")
 
-    def create_handoff(self) -> None:
-        step("Creating bounded handoff backup")
+    def create_handoff(self, root: str | None = None) -> str:
+        """Create the bounded handoff backup under `root` (default flash).
+
+        With a root under the RAM staging tree this is the low-flash
+        variant (#411): same contents, format, and budget, no flash used;
+        persist_ram_handoff() saves it to flash after a successful install
+        when space allows. Returns the created directory path.
+        """
+        root = root or HANDOFF_ROOT
+        step("Creating bounded handoff backup" + ("" if root == HANDOFF_ROOT else " (RAM, low-flash install)"))
         sized: list[tuple[str, int]] = []
         for path in HANDOFF_REQUIRED_PATHS:
             state = self.probe.get(path, {})
@@ -2714,7 +2995,7 @@ class Installer:
                 sized.append((path, int(state.get("size", "0"))))
         cmd = (
             "S=$(date -u +%Y%m%d-%H%M%S); "
-            f"B={HANDOFF_ROOT}; "
+            f"B={root}; "
             'I="$B/.incomplete-webui-handoff-$S"; '
             'mkdir -p "$B" || exit 1; '
             'mkdir "$I" || exit 1; '
@@ -2739,7 +3020,61 @@ class Installer:
         created = [line[len("handoff="):] for line in out.strip().splitlines() if line.startswith("handoff=")]
         if not created:
             raise RuntimeError("handoff directory rename did not complete")
-        self.handoff_dirs.append(created[-1])
+        if root == HANDOFF_ROOT:
+            self.handoff_dirs.append(created[-1])
+        return created[-1]
+
+    def create_handoff_ram(self) -> None:
+        """Handoff backup in the RAM staging tree (low-flash installs)."""
+        self.handoff_ram_dir = self.create_handoff(f"{self.stage}/handoff-backups")
+        kv(f"handoff_ram={self.handoff_ram_dir}")
+
+    def persist_ram_handoff(self) -> None:
+        """Save the RAM handoff backup to flash after a verified install.
+
+        Best effort: the install has already succeeded and been verified,
+        so failing to keep the backup (flash filled again) only loses the
+        extra manual-recovery copy; it never fails the install.
+        """
+        if not self.handoff_ram_dir:
+            return
+        try:
+            self.measure_flash()
+            est = self.handoff_estimate // 2 + 1024 if self.active_candidates() else 0
+            if est and self.flash_avail is not None and self.flash_avail < est + flash_margin(est):
+                kv("handoff_persisted=0")
+                info(
+                    f"The handoff backup stayed in RAM only: about {kib(est + flash_margin(est))} "
+                    f"of flash would be needed to keep it on the hub and {kib(self.flash_avail)} is "
+                    "free. The verified RAM rollback copies protected the install itself; they are "
+                    "gone now, as staging always is."
+                )
+                return
+            cmd = (
+                "S=$(date -u +%Y%m%d-%H%M%S); "
+                f"B={HANDOFF_ROOT}; "
+                'I="$B/.incomplete-webui-handoff-$S"; '
+                'mkdir -p "$B" || exit 1; '
+                'mkdir "$I" || exit 1; '
+                f'cp -r {remote_quote(self.handoff_ram_dir)}/* "$I"/ || {{ rm -rf "$I"; exit 1; }}; '
+                'mv "$I" "$B/webui-handoff-$S" || { rm -rf "$I"; exit 1; }; '
+                'echo "handoff=$B/webui-handoff-$S"'
+            )
+            out = self.run_remote(cmd, timeout=120)
+            created = [line[len("handoff="):] for line in out.strip().splitlines() if line.startswith("handoff=")]
+            if not created:
+                raise RuntimeError("handoff directory rename did not complete")
+            self.handoff_dirs.append(created[-1])
+            kv(f"handoff_persisted={created[-1]}")
+            info(f"RAM handoff backup saved to the hub at {created[-1]}")
+            keep = LOW_FLASH_KEEP if self.pruned_to_one else HANDOFF_KEEP
+            self.prune_handoffs(keep)
+        except Exception as exc:
+            kv("handoff_persisted=0")
+            info(
+                f"warning: the RAM handoff backup could not be kept on the hub ({exc}); "
+                "the install itself already succeeded and was verified."
+            )
 
     def remove_root_tool_leftovers(self) -> None:
         """Compatibility alias: cleanup is automatic (clean_legacy_data)."""
@@ -2826,6 +3161,76 @@ class Installer:
                 if item["dest"] == cand.dest:
                     item["done"] = True
             info(f"installed dest={cand.dest} mode={cand.mode} bytes={cand.link_bytes if cand.linked else cand.bytes}")
+
+    def install_files_sequentially(self) -> None:
+        """Low-flash install (#411): replace one file at a time, codex_webui last.
+
+        Per file: write and verify <dest>.codex-new beside the destination,
+        then rename it over. The peak flash is the largest single step,
+        not every new copy at once. A tier-2 file (its new copy alone is
+        larger than the flash free at its step) first stops any running
+        copy and frees the old file; its verified rollback copy is in RAM,
+        and the destination is marked done immediately so any failure
+        from here restores it. Every failure raises InstallFailure: the
+        caller rolls back every file touched so far from RAM, leaving the
+        hub on its previous software.
+        """
+        step("Installing files one at a time (low-flash sequential install)")
+        for cand in self.active_candidates():
+            new = cand.dest + NEW_SUFFIX
+            self.new_copies.append(new)
+            if cand.dest in self.tier2_dests:
+                base = cand.dest.rsplit("/", 1)[-1]
+                self.run_remote_rc(f"killall {remote_quote(base)} 2>/dev/null || true", timeout=30)
+                code, _out, err = self.run_remote_rc(f"rm -f {remote_quote(cand.dest)}", timeout=30)
+                if code != 0:
+                    raise InstallFailure(f"could not free {cand.dest} for its replacement: {err.strip()}")
+                for item in self.changed:
+                    if item["dest"] == cand.dest:
+                        item["done"] = True
+                kv(f"tier2_freed={cand.dest}")
+                info(
+                    f"freed {cand.dest} before writing its replacement "
+                    "(previous copy verified in RAM)"
+                )
+            if not (cand.link_source and self.link_new_copy(cand, new)):
+                cmd = (
+                    f"cp {remote_quote(f'{self.stage}/{cand.staged_name}')} {remote_quote(new)} && "
+                    f"chmod {remote_quote(cand.mode)} {remote_quote(new)} && "
+                    f"md5sum {remote_quote(new)}"
+                )
+                code, out, err = self.run_remote_rc(cmd, timeout=180)
+                lines = out.strip().splitlines()
+                match = MD5_LINE_RE.match(lines[-1]) if code == 0 and lines else None
+                if not match or match.group(1) != cand.md5:
+                    reason = err.strip() or "copy verification failed"
+                    raise InstallFailure(f"could not write {new}: {reason}")
+                info(f"staged dest={new} bytes={cand.bytes}")
+            code, _out, err = self.run_remote_rc(
+                f"mv -f {remote_quote(new)} {remote_quote(cand.dest)}", timeout=60
+            )
+            if code != 0:
+                raise InstallFailure(f"rename failed for {cand.dest}: {err.strip()}")
+            self.new_copies.remove(new)
+            for item in self.changed:
+                if item["dest"] == cand.dest:
+                    item["done"] = True
+            info(f"installed dest={cand.dest} mode={cand.mode} bytes={cand.link_bytes if cand.linked else cand.bytes}")
+
+    def restart_after_rollback(self) -> None:
+        """Restart services after a rollback freed a running file (tier 2).
+
+        A tier-2 step stops the running copy (e.g. codex_webui) so its old
+        flash is really reclaimable. If the install then fails and rolls
+        back, the old file is restored but nothing starts it again (init.sh
+        starts services at boot only), so do it here, best effort.
+        """
+        if not self.tier2_dests:
+            return
+        try:
+            self.start_services()
+        except Exception as exc:
+            info(f"warning: could not restart services after rollback ({exc}); reboot the hub or run the installer again")
 
     def verify_installed(self) -> None:
         step("Verifying installed bytes, hashes, and modes")
@@ -3512,6 +3917,13 @@ class Installer:
             # only on what is free afterwards.
             self.clean_legacy_data()
             self.build_plans()
+        if not self.args.preflight_only and self.plan_needs_prune:
+            # Low-flash only (#411): the sequential plan fits only with the
+            # space older backup generations free. Prune to the newest
+            # generation of each kind (told, logged), then re-measure and
+            # re-plan on the measured flash before deciding.
+            self.prune_backups_to_one()
+            self.build_plans()
         self.decide_verdict()
         self.render_preflight_report()
 
@@ -3546,12 +3958,20 @@ class Installer:
             self.read_loaded_modules()
         try:
             self.stage_rollback_copies()
-            self.create_handoff()
-            self.prune_handoffs()
+            if self.install_mode == "sequential" and not self.handoff_on_flash:
+                self.create_handoff_ram()
+            else:
+                self.create_handoff()
+                self.prune_handoffs()
             self.ensure_parent_dirs()
-            self.write_new_copies()
-            self.install_sequence()
+            if self.install_mode == "sequential":
+                self.install_files_sequentially()
+            else:
+                self.write_new_copies()
+                self.install_sequence()
             self.verify_installed()
+            if self.install_mode == "sequential" and not self.handoff_on_flash:
+                self.persist_ram_handoff()
         except CapacityAbort as exc:
             self.verdict = VERDICT_CAPACITY
             self.capacity_stage = "phase1"
@@ -3565,6 +3985,7 @@ class Installer:
                 self.rollback_changes(str(exc))
             except RuntimeError as rb_exc:
                 fail(str(rb_exc))
+            self.restart_after_rollback()
             fail(f"install failed and was rolled back: {exc}")
         except Exception as exc:
             # Transport-level failures (subprocess.TimeoutExpired, OSError,
@@ -3575,6 +3996,7 @@ class Installer:
                     self.rollback_changes(str(exc))
                 except RuntimeError as rb_exc:
                     fail(str(rb_exc))
+                self.restart_after_rollback()
                 fail(f"install failed and was rolled back: {exc}")
             self.cleanup_stage()
             raise
