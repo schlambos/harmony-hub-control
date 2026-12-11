@@ -19,6 +19,7 @@
 #   sh tools/engine-boot-test/run.sh --netservicestarter FILE   # boot another copy
 #   sh tools/engine-boot-test/run.sh --keep DIR                 # keep the logs
 #   sh tools/engine-boot-test/run.sh --webui                    # also drive codex_webui
+#   sh tools/engine-boot-test/run.sh --fw203                    # stock-boot 203 wedge + settle (#402/#377)
 #   sh tools/engine-boot-test/run.sh --webui-baseline DIR       # measure another build
 #
 # --webui starts the shipped MIPS codex_webui in the same sandbox, pointed at
@@ -55,6 +56,7 @@ IMAGE=melodious-engine-boot:2
 NETSERVICESTARTER="$REPO_ROOT/payload/scripts/netservicestarter.lua"
 KEEP=""
 WEBUI=0
+FW203=0
 BASELINE=0
 WEBUI_BIN="$REPO_ROOT/payload/bin/codex_webui"
 HBUS_BIN="$REPO_ROOT/payload/bin/codex_hbus"
@@ -63,10 +65,11 @@ while [ "$#" -gt 0 ]; do
     --netservicestarter) NETSERVICESTARTER=$2; shift 2 ;;
     --keep) KEEP=$2; shift 2 ;;
     --webui) WEBUI=1; shift ;;
+    --fw203) FW203=1; shift ;;
     --webui-baseline)
       WEBUI=1; BASELINE=1
       WEBUI_BIN="$2/codex_webui"; HBUS_BIN="$2/codex_hbus"; shift 2 ;;
-    *) echo "usage: $0 [--netservicestarter FILE] [--keep DIR] [--webui | --webui-baseline DIR]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--netservicestarter FILE] [--keep DIR] [--webui | --webui-baseline DIR | --fw203]" >&2; exit 2 ;;
   esac
 done
 
@@ -105,6 +108,10 @@ cp "$NETSERVICESTARTER" "$WORK/src/netservicestarter.lua"
 cp "$REPO_ROOT/payload/activity/codexactivity.lua" "$WORK/src/codexactivity.lua"
 cp "$REPO_ROOT/payload/mqtt/codexmqtt.lua" "$WORK/src/codexmqtt.lua"
 cp "$HBUS_BIN" "$WORK/src/codex_hbus"
+if [ "$FW203" -eq 1 ]; then
+  cp "$HERE/fw203/fake_hal.py" "$WORK/src/fake_hal.py"
+  cp "$HERE/fw203/fake_sus.py" "$WORK/src/fake_sus.py"
+fi
 if [ "$WEBUI" -eq 1 ]; then
   [ -f "$WEBUI_BIN" ] && [ -f "$HBUS_BIN" ] || { echo "FAIL: $WEBUI_BIN or $HBUS_BIN is missing" >&2; exit 1; }
   cp "$WEBUI_BIN" "$WORK/src/codex_webui"
@@ -128,7 +135,16 @@ cp "$REPO_ROOT"/tools/hub-emu/seed/resources/*.json "$WORK/seed/resources/"
   printf '}\n'
 } > "$WORK/seed/resources/index.json"
 echo "$HUB_ID" > "$WORK/seed/codex/hub_id"
-echo 1 > "$WORK/seed/codex/cloud_blocker.conf"
+if [ "$FW203" -eq 1 ]; then
+  # Stock-like boot for the 203 wedge: no cloud blocker, so packagemgr runs,
+  # plus the discovery cache a hub that was online while Logitech's cloud
+  # lived still carries (every identifier pointing at the fake SUS).
+  echo 0 > "$WORK/seed/codex/cloud_blocker.conf"
+  mkdir -p "$WORK/seed/discovery"
+  cp "$HERE/fw203/RuntimeConfig.json" "$WORK/seed/discovery/RuntimeConfig.json"
+else
+  echo 1 > "$WORK/seed/codex/cloud_blocker.conf"
+fi
 printf '{"remoteId":%s,"mode":3,"name":"Engine Boot Test","accountId":"1","configStale":false,"language":"en-US","discoveryServerUri":"https://svcs.myharmony.com/Discovery/Discovery.svc"}\n' \
   "$HUB_ID" > "$WORK/seed/luaworks/provision/preferences"
 
@@ -140,7 +156,7 @@ docker run --rm --network none \
   --cap-add SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
   --security-opt systempaths=unconfined \
   -e READY_TIMEOUT="${READY_TIMEOUT:-90}" -e SETTLE_SECONDS="${SETTLE_SECONDS:-6}" \
-  -e WEBUI="$WEBUI" -e BASELINE="$BASELINE" \
+  -e WEBUI="$WEBUI" -e BASELINE="$BASELINE" -e FW203="$FW203" \
   -v "$ROOTFS:/rootfs:ro" -v "$WORK/src:/src:ro" -v "$WORK/seed:/seed:ro" -v "$WORK/out:/out" \
   -v "$HERE/boot.sh:/boot.sh:ro" \
   "$IMAGE" sh /boot.sh || rc=$?
@@ -152,6 +168,10 @@ fi
 
 if [ "$rc" -eq 0 ]; then
   sed -n 1p "$WORK/out/verdict"
+  if [ "$FW203" -eq 1 ]; then
+    echo "ok: fw203: the stock check wedged at status 5 offline (203), and the local settle check returned it to 0 (marker write 200)"
+    cat "$WORK/out/fw.log" 2>/dev/null | grep "^---" || true
+  fi
   echo "ok: the stock engine booted with our Lua, loaded codexactivity and codexmqtt, and answered"
   if [ "$WEBUI" -eq 1 ]; then
     cat "$WORK/out/webui-report.txt"
@@ -168,6 +188,10 @@ echo "engine-boot failed (exit $rc)"
 if [ -f "$WORK/out/webui-report.txt" ]; then
   echo "--- codex_webui checks"
   cut -c1-400 "$WORK/out/webui-report.txt"
+fi
+if [ -f "$WORK/out/fw.log" ]; then
+  echo "--- fw203 probe"
+  cut -c1-300 "$WORK/out/fw.log"
 fi
 if [ -f "$WORK/out/hbus.log" ]; then
   echo "--- codex_hbus"

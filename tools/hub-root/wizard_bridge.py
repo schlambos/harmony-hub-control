@@ -1879,6 +1879,7 @@ def wait_for_usb_log_writer_ready(
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     last_code = ""
     last_exc: Exception | None = None
+    settle_attempted = False
     while True:
         try:
             with silence_library_stdout():
@@ -1895,6 +1896,45 @@ def wait_for_usb_log_writer_ready(
                 return True, None
             last_code = code
             last_exc = None
+            if code == "203" and not settle_attempted:
+                # 203 here is the stock software-update gate, not a writer
+                # that is still loading: the hub's update check is wedged or
+                # still in flight against Logitech's dead cloud and can sit
+                # at status 5 for the whole boot (#402: usb-root code=203
+                # until ~20 minutes had passed). Settle it locally over the
+                # same USB transport instead of waiting it out.
+                settle_attempted = True
+                emit(
+                    {
+                        "type": "step",
+                        "step": "usb-log-writer-ready",
+                        "message": "Hub answered 203 (software-update check in progress); settling its update status locally over USB",
+                    }
+                )
+                try:
+                    with silence_library_stdout():
+                        settle_transport = lan.JsonRootTransport(usb.UsbHbusTransport(usb_args))
+                        settled = lan.settle_fw_download_status(settle_transport, "", 0)
+                    emit(
+                        {
+                            "type": "progress",
+                            "step": "usb-log-writer-ready",
+                            "status": "settled" if settled else "settle_incomplete",
+                        }
+                    )
+                except Exception as settle_exc:  # noqa: BLE001
+                    emit(
+                        {
+                            "type": "progress",
+                            "step": "usb-log-writer-ready",
+                            "status": "settle_failed",
+                            "error": mask_free_text(str(settle_exc), mask),
+                        }
+                    )
+                # The settle can legitimately take minutes on a hub whose
+                # check is still in flight; do not let the original 60 s
+                # readiness deadline cut the verification short.
+                deadline = max(deadline, time.monotonic() + 60.0)
         except Exception as exc:
             if is_usb_wedge_error(str(exc)):
                 msg = mask_free_text(str(exc), mask)
@@ -1919,10 +1959,19 @@ def wait_for_usb_log_writer_ready(
         if last_exc is not None
         else f"code={last_code or '?'}"
     )
-    msg = (
-        f"Mode-3 harmony.log?put writer is not ready over USB ({detail}). "
-        "Ensure local mode-3 provisioning succeeded and the hub has finished booting."
-    )
+    if last_code == "203":
+        msg = (
+            "Mode-3 harmony.log?put writer is not ready over USB (code=203): the hub's "
+            "software-update check is still in flight or wedged against Logitech's "
+            "defunct update service. Block the hub's internet access at your router "
+            "(or DNS-block *.myharmony.com), power-cycle the hub, and run this again "
+            "while it stays blocked. No factory reset is needed for 203."
+        )
+    else:
+        msg = (
+            f"Mode-3 harmony.log?put writer is not ready over USB ({detail}). "
+            "Ensure local mode-3 provisioning succeeded and the hub has finished booting."
+        )
     emit({"type": "progress", "step": "usb-log-writer-ready", "status": "failed", "error": msg})
     return False, {"ok": False, "error": msg, "usbWedge": False}
 
