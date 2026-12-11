@@ -639,10 +639,11 @@ export function createSystemView(section) {
       els.versionSummary,
       els.binList,
       el("p", {
+        attrs: { id: "hubSoftwareUpdateHint" },
         className: "setup-field-hint",
         text:
-          "To update the hub, download the latest Melodious release on a computer on this network and run its " +
-          "installer (install_webui.py or install_webui.ps1). The hub never downloads or installs software by itself.",
+          "In the Melodious desktop app, open Settings → Updates. Use Update hub… to upgrade or Reinstall / repair hub software… to repair. " +
+          "If you can't use the desktop app, run the installer from the release page.",
       }),
     ]),
   );

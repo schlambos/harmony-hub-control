@@ -184,7 +184,8 @@ export function missingBinariesRemedy(files) {
     : `${missing.slice(0, 3).join(", ")} and ${missing.length - 3} more`;
   return (
     `${names} ${missing.length === 1 ? "is" : "are"} not on the hub under /data/codex/bin. ` +
-    "Re-run the host installer (install_webui.py / install_webui.ps1) so every MANIFEST.txt binary is uploaded."
+    "Use Reinstall / repair hub software… in the Melodious desktop app to restore the missing files. " +
+    "If you can't use the desktop app, run the installer from the release page."
   );
 }
 

@@ -162,14 +162,13 @@ describe("B7 remedies", () => {
     assert.equal(textHelperRemedy({ live: true }), "");
   });
 
-  it("missing binaries remedy names reinstall and MANIFEST", () => {
+  it("missing binaries remedy points to desktop repair and the installer fallback", () => {
     const r = missingBinariesRemedy([
       { name: "codex_webui", present: false },
       { name: "codex_hbus", present: true },
     ]);
     assert.match(r, /codex_webui/);
-    assert.match(r, /install_webui/);
-    assert.match(r, /MANIFEST/);
+    assert.match(r, /Reinstall \/ repair hub software….*installer from the release page/);
     assert.equal(missingBinariesRemedy([{ name: "x", present: true }]), "");
   });
 });

@@ -343,7 +343,11 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
 
       assert.deepEqual(
         appSnapshot,
-        refSnapshot,
+        {
+          ...refSnapshot,
+          // Only the desktop System panel can offer the shortcut to native Updates.
+          buttonCount: refSnapshot.buttonCount + (r.hash === "#system" ? 1 : 0),
+        },
         `Desktop shell vs prod-preview layout mismatch on ${r.hash}`
       );
 
@@ -397,17 +401,24 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
     assert.ok(bundleData, "the download is saved whole");
     assert.equal(bundleData.format, "harmony-owner-bundle-v3");
 
-    // 4. Desktop Settings (⌘, / Menu -> Settings…)
-    await electronApp.evaluate(({ Menu }) => {
-      const menu = Menu.getApplicationMenu();
-      const appSubmenu = menu.items[0]?.submenu;
-      const settingsItem = appSubmenu?.items.find((i) => i.label === "Settings…");
-      settingsItem?.click();
-    });
+    // 4. Open desktop Updates from the Software panel in the shell.
+    await page.evaluate(() => { window.location.hash = "#system"; });
+    await page.getByRole("button", { name: "Open desktop Updates" }).click();
     await page.waitForSelector("#connectRoot", { timeout: 10000 });
     assert.equal(await page.title(), "Settings · Melodious");
+    assert.equal(new URL(page.url()).hash, "#updates");
     assert.ok(await page.isVisible("#forgetHubBtn"));
     assert.ok(await page.isVisible("#clientIdInput"));
+
+    const releaseCandidates = page.getByRole("checkbox", { name: "Release candidates" });
+    await page.waitForSelector("#updatesReleaseCandidates:not([disabled])");
+    assert.equal(await releaseCandidates.isChecked(), false);
+    await releaseCandidates.click();
+    await page.waitForSelector("#updatesReleaseCandidates:checked:not([disabled])");
+    await page.reload();
+    await page.waitForSelector("#updatesReleaseCandidates:checked:not([disabled])");
+    await releaseCandidates.click();
+    await page.waitForSelector("#updatesReleaseCandidates:not(:checked):not([disabled])");
 
     // Reinstall / repair is offered whatever version the hub reports: in Settings → Updates and next to Check for Updates… in the menu.
     await page.waitForSelector("#updatesReinstallBtn:not([disabled])", { timeout: 10000 });

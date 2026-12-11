@@ -38,14 +38,14 @@ function release(tag, assets, extra = {}) {
   };
 }
 
-function fullRelease(v) {
+function fullRelease(v, extra) {
   return release(`v${v}`, [
     `melodious-hub-${v}.zip`,
     `melodious-${v}.apk`,
     `Melodious-${v}-arm64.zip`,
     `Melodious-${v}-x64.zip`,
     "SHA256SUMS.txt",
-  ]);
+  ], extra);
 }
 
 function tmpDir() {
@@ -206,6 +206,50 @@ test("checker: up to date, rate limited, offline", async () => {
   assert.equal(offline.state, "error");
   assert.match(offline.error, /Couldn't reach GitHub/);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("checker only offers candidates after opt-in, including the latest GitHub hub release used for repair", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // A cache from before the setting existed has an ETag but only stable picks.
+  fs.writeFileSync(path.join(dir, "updates.json"), JSON.stringify({ lastCheckedAt: 1, etag: 'W/"old"' }));
+  const releases = [
+    fullRelease("2.6.0-rc1", { prerelease: true }),
+    fullRelease("2.5.0"),
+    fullRelease("2.7.0-rc1", { prerelease: true, draft: true }),
+    fullRelease("2.8.0-beta1", { prerelease: true }),
+  ];
+  const makeChecker = () => createUpdateChecker({
+    store: createUpdateStore({ dir }),
+    appVersion: "2.5.0",
+    arch: "arm64",
+    platform: "darwin",
+    getHubVersion: async () => ({ version: "2.5.0" }),
+    fetchImpl: async (_url, { headers }) => headers["If-None-Match"]
+      ? fakeResponse(304, null)
+      : fakeResponse(200, releases, { etag: 'W/"current"' }),
+  });
+  const checker = makeChecker();
+  const stable = await checker.check();
+  assert.equal(stable.releaseCandidates, false);
+  assert.equal(stable.latestHub.version, "2.5.0", "repair picks the latest stable release");
+  assert.equal(stable.hubNote, "", "no hub update from 2.5.0");
+  assert.equal(stable.app, null);
+
+  checker.setReleaseCandidates(true);
+  const restarted = makeChecker();
+  const candidate = await restarted.check();
+  assert.equal(candidate.releaseCandidates, true);
+  assert.equal(candidate.latestHub.version, "2.6.0-rc1", "repair can use the candidate");
+  assert.match(candidate.hubNote, /Hub 2\.6\.0-rc1 \(release candidate\) is out/);
+  assert.equal(candidate.app.version, "2.6.0-rc1");
+
+  restarted.setReleaseCandidates(false);
+  for (const stableAgain of [await restarted.status(), await restarted.check()]) {
+    assert.equal(stableAgain.latestHub.version, "2.5.0", "an opt-out applies even to cached picks");
+    assert.equal(stableAgain.hubNote, "");
+    assert.equal(stableAgain.app, null);
+  }
 });
 
 test("store: the user's choice and the dismissed version survive a restart", () => {

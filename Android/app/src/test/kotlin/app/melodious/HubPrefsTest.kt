@@ -2,8 +2,10 @@ package app.melodious
 
 import android.content.Context
 import app.melodious.protocol.model.HubEndpoint
+import app.melodious.protocol.update.LatestRelease
 import app.melodious.system.HubPrefs
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -25,6 +27,27 @@ class HubPrefsTest {
         assertTrue(prefs.savedHubs().isEmpty())
         assertNull(prefs.activeHub())
         assertNull(prefs.savedEndpoint())
+    }
+
+    @Test fun releaseCandidatesAreOffByDefaultAndSwitchBetweenCachedPicks() {
+        val prefs = prefs()
+        val stable = LatestRelease("2.5.0", "v2.5.0", "https://github.com/stable")
+        val candidate = LatestRelease("2.6.0-rc1", "v2.6.0-rc1", "https://github.com/candidate", prerelease = true)
+        prefs.saveUpdatePicks("etag", 42, stable, stable, candidate, candidate)
+        assertFalse(prefs.updateReleaseCandidates)
+        assertEquals(stable, prefs.updateLatestApp)
+        assertEquals(stable, prefs.updateLatestHub)
+
+        prefs.updateReleaseCandidates = true
+        val reopened = prefs()
+        assertTrue(reopened.updateReleaseCandidates)
+        assertEquals(candidate, reopened.updateLatestApp)
+        assertEquals(candidate, reopened.updateLatestHub)
+
+        reopened.updateReleaseCandidates = false
+        assertEquals(stable, reopened.updateLatestApp)
+        assertEquals(stable, reopened.updateLatestHub)
+        assertEquals("etag", reopened.updateEtag)
     }
 
     @Test fun rememberHubNamesActivatesAndSwitches() {

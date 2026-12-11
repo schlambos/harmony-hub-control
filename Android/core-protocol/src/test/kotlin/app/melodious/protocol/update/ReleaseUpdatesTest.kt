@@ -112,6 +112,22 @@ class ReleaseUpdatesTest {
     }
 
     @Test
+    fun candidatesAreOptInForBothTheApkAndHubZip() {
+        val list = releases(
+            full("2.6.0-rc2", mapOf("prerelease" to true)),
+            full("2.6.0-rc10", mapOf("prerelease" to true)),
+            full("2.7.0-rc1", mapOf("draft" to true)),
+            full("2.5.0"),
+        )
+        assertEquals("2.5.0", GitHubReleases.latestAndroid(list)?.version)
+        assertEquals("2.5.0", GitHubReleases.latestHub(list)?.version)
+        assertEquals("2.6.0-rc10", GitHubReleases.latestAndroid(list, releaseCandidates = true)?.version)
+        val hub = GitHubReleases.latestHub(list, releaseCandidates = true)
+        assertEquals("2.6.0-rc10", hub?.version)
+        assertTrue(GitHubReleases.hubNote(HubSoftware.Known("2.5.0"), hub).contains("(release candidate)"))
+    }
+
+    @Test
     fun releasesWhoseLinksLeaveTheRepoAreIgnored() {
         val list = releases(
             full("9.0.0", mapOf("html_url" to "https://github.com/someone-else/harmony-hub-control/releases/tag/v9.0.0")),
