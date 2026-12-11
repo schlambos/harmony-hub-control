@@ -11,6 +11,22 @@ DL="${DL:-$HOME/kbuild6}"
 BACKUP="${BACKUP:-$HOME/Repos/harmony/hub2-flash-backup-2026-12-05}"
 docker image inspect "$IMAGE" > /dev/null 2>&1 || docker build -t "$IMAGE" "$HERE"
 mkdir -p "$DL" "$HERE/out"
+# Stage the payload inputs the QEMU gates read from out/ (ble's codex_ble and
+# wifi5g's two product scripts). Only this tree is mounted at /k6s1b, so a
+# repo-relative payload/ path does not exist inside the container; docker.sh
+# runs on the host, where payload/ is two levels up. Fail loudly here if a
+# payload script is missing, rather than let a gate discover it inside. A
+# standalone copy of this tree (no payload/ beside it) skips staging, and
+# the gates then fail loudly on the missing staged input.
+REPO_ROOT="$(cd "$HERE/../.." && pwd)"
+if [ -d "$REPO_ROOT/payload/scripts" ]; then
+    for f in usb_port_service.sh recovery_ap.sh; do
+        [ -f "$REPO_ROOT/payload/scripts/$f" ] || { echo "docker.sh: missing staged input $REPO_ROOT/payload/scripts/$f" >&2; exit 1; }
+        cp "$REPO_ROOT/payload/scripts/$f" "$HERE/out/$f"
+    done
+    [ -f "$REPO_ROOT/payload/bin/codex_ble" ] || { echo "docker.sh: missing staged input $REPO_ROOT/payload/bin/codex_ble" >&2; exit 1; }
+    cp "$REPO_ROOT/payload/bin/codex_ble" "$HERE/out/codex_ble"
+fi
 args=(--rm -v "$HERE:/k6s1b" -v "$DL:/dl" -v "${WORKVOL:-k6s1b-work}:/work" -e DL=/dl -e WORK=/work
       -e OUT_DIR=/k6s1b/out -e BACKUP=/backup -e EXTRA_CONFIG="${EXTRA_CONFIG:-}" -e LZMA_EXTRA="${LZMA_EXTRA:-}" -w /k6s1b)
 [ -d "$BACKUP" ] && args+=(-v "$BACKUP:/backup:ro")
