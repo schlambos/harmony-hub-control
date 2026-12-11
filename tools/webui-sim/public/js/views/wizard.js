@@ -973,7 +973,9 @@ export function createWizardView(section) {
 
   /* One key: Press and Hold tabs, any device (members first, HA grouped),
      then that device's commands. Toggles default to one-shot self-long (P11).
-     Picking a command sets it and closes the sheet. */
+     Picking a command sets it and closes the sheet, except on a key's first
+     press: the Hold tab and the press-type chips only exist once the key has a
+     press, so closing there made Hold impossible on the first try (#384). */
   function openKeySheet(key) {
     closeSheet();
     const roleIds = draft.roles.map((r) => String(r.deviceId));
@@ -1004,6 +1006,7 @@ export function createWizardView(section) {
         content.innerHTML = `<div class="pick-head">
             <h2 class="sheet-title" tabindex="-1" autofocus>“${escapeHtml(label)}” button</h2>
             <span data-pick-clear></span>
+            <button type="button" class="btn btn-filled btn-sm" data-pick="done">Done</button>
           </div>
           <div class="pick-scroll" data-pick-scroll-area>
             <div class="pick-meta">
@@ -1136,6 +1139,18 @@ export function createWizardView(section) {
           const modeBtn = event.target.closest("[data-pick-modebtn]");
           if (modeBtn) {
             const mode = modeBtn.dataset.pickModebtn;
+            if (mode === "custom") {
+              // "Hold is different" needs a hold action: stay open on the Hold
+              // tab instead of closing with nothing to hold (#384).
+              setPressMode(key, mode);
+              changed();
+              tab = "hold";
+              deviceId = startDevice();
+              drawTop();
+              drawList();
+              showCurrent();
+              return;
+            }
             finish(() => setPressMode(key, mode));
             return;
           }
@@ -1164,7 +1179,17 @@ export function createWizardView(section) {
           const seqRow = event.target.closest("[data-pick-sequence]");
           if (seqRow) {
             const seq = sequences.find((s) => String(s.sequenceId) === seqRow.dataset.pickSequence);
-            if (seq) finish(() => (tab === "hold" ? setHoldSequence(key, seq) : setPressSequence(key, seq)));
+            if (seq) {
+              if (!mapping() && tab === "press") {
+                setPressSequence(key, seq);
+                changed();
+                drawTop();
+                drawList();
+                showCurrent();
+                return;
+              }
+              finish(() => (tab === "hold" ? setHoldSequence(key, seq) : setPressSequence(key, seq)));
+            }
             return;
           }
           const row = event.target.closest("[data-pick-command]");
@@ -1172,7 +1197,19 @@ export function createWizardView(section) {
             const targetId = row.dataset.pickChip ?? deviceId;
             const device = devices.find((d) => d.id === targetId);
             const command = device?.commands[Number(row.dataset.pickCommand)];
-            if (command) finish(() => (tab === "hold" ? setHold(key, device, command) : setPress(key, device, command)));
+            if (command) {
+              if (!mapping() && tab === "press") {
+                // First press on this key: keep the sheet open so the press
+                // type and the Hold action can be chosen now (#384).
+                setPress(key, device, command);
+                changed();
+                drawTop();
+                drawList();
+                showCurrent();
+                return;
+              }
+              finish(() => (tab === "hold" ? setHold(key, device, command) : setPress(key, device, command)));
+            }
             return;
           }
           if (event.target.closest("[data-pick-none]")) {
@@ -1180,7 +1217,9 @@ export function createWizardView(section) {
             return;
           }
           const act = event.target.closest("[data-pick]")?.dataset.pick;
-          if (act === "clear") {
+          if (act === "done") {
+            close();
+          } else if (act === "clear") {
             finish(() => {
               delete draft.buttons[key];
               cleared.add(key);
