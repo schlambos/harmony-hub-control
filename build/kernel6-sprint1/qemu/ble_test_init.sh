@@ -8,8 +8,7 @@ export PATH=/bin
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
-mkdir -p /tmp/ble /data/codex/ble
-chmod 700 /data/codex/ble
+mkdir -p /tmp/ble /data/codex
 ifconfig lo up 2>/dev/null || ip link set lo up 2>/dev/null
 
 fail=0
@@ -20,10 +19,7 @@ result() { # name, 0 ok
 # bluetooth.ko + hci_vhci.ko plus their staged dependency closure, in
 # load.list order (the QEMU module set built by build.sh malta).
 for _m in $(cat /fixture/load.list); do
-  case "$_m" in
-    bluetooth.ko|hci_vhci.ko|rfkill.ko|ecc.ko|ecdh_generic.ko|cmac.ko|aes_generic.ko|ecb.ko|crypto_hash.ko|crypto_acompress.ko)
-      insmod "/fixture/$_m" 2>/dev/null || echo "insmod $_m failed" ;;
-  esac
+  insmod "/fixture/$_m" || result "load_$_m" 1
 done
 [ -e /dev/vhci ] || mknod /dev/vhci c 10 137 2>/dev/null
 [ -e /dev/vhci ] && echo "RESULT vhci_dev=OK" || result vhci_dev 1
@@ -49,7 +45,8 @@ BLE_PID=$!
 _t=0
 STATUS=""
 while [ "$_t" -lt 30 ]; do
-  STATUS=$(wget -q -O - http://127.0.0.1:8098/status 2>/dev/null) && break
+  STATUS=$(wget -q -O - http://127.0.0.1:8098/status 2>/dev/null)
+  case "$STATUS" in *'"bound":true'*) break ;; esac
   sleep 1; _t=$((_t + 1))
 done
 echo "status: $STATUS"
@@ -79,6 +76,8 @@ case "$BONDS" in
   *) result bonds_listed 1 ;;
 esac
 [ -f /data/codex/ble/bonds.tsv ]; result bonds_file $?
+_mode=$(stat -c %a /data/codex/ble 2>/dev/null || echo none)
+[ "$_mode" = 700 ]; result bonds_dir_mode_700 $?
 _mode=$(stat -c %a /data/codex/ble/bonds.tsv 2>/dev/null || echo none)
 [ "$_mode" = 600 ]; result bonds_mode_600 $?
 
