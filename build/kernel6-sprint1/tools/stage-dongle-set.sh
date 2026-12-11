@@ -1,13 +1,43 @@
 #!/bin/sh
-# Stage the Sprint 2 dongle set (USB Ethernet, storage, MT76 Wi-Fi, btusb + approved
-# firmware) on mtd5, beside the core module sets, with k6-stage. The hub boots and
-# networks without this set; userland services load it after stock init is up.
-# Input: an unpacked dongle set directory named after its SHA256SUMS hash.
+# Stage the Sprint 2 dongle set (USB Ethernet, storage, MT76/RTW88 Wi-Fi, btusb + approved
+# firmware) for the 6.18 hub. The hub boots and networks without this set; userland services
+# load it after stock init is up.
+#
+#   stage-dongle-set.sh [--target cache|data|usb] [--expect ID] DIR
+#
+#   DIR     an unpacked dongle set directory, named after its SHA256SUMS hash
+#   --target cache  mtd5  -> /kernel6/dongle/<id>          (two-slot hubs, and one-slot
+#                                                            hubs whose mtd5 still has room)
+#   --target data   mtd4  -> /data/kernel6/dongle/<id>     (one-slot hubs; gated by the
+#                                                            1,536 KiB mtd4 floor)
+#   --target usb    a mounted USB filesystem -> /mnt/usb-storage/kernel6/dongle/<id>
+#   --expect ID     the trusted dongle set ID of the matching build. Default: read
+#                   /ram/codex-dongle-id, which /init writes from the value compiled into
+#                   this image (the same way it pins MODULE_SET_ID). Never taken from the
+#                   set being staged, and never from removable media.
+#
+# Every target verifies the whole set before it writes a byte and after it writes one:
+# the directory name, the manifest hash, every file named in the manifest (modules, the
+# load.list and dongle.dep the loader consumes, and the firmware), and rejects absolute
+# paths, "..", symlinks and anything that is not a regular file. A missing, incompatible,
+# corrupt or interrupted staging leaves the previous set in place and never touches core
+# boot or networking.
 set -eu
 umask 077
 export LC_ALL=C
 bb=${BUSYBOX:-/data/codex/bin/busybox-extra}
 device=/dev/mtdblock5
+target=cache
+expect=
+
+# mtd4 ("data") must keep this much free: 512 KiB for a larger configuration and 1 MiB for
+# updates and filesystem churn (README "Space and stock behavior").
+DATA_FLOOR_KIB=1536
+# mtd5 holds stage-2 + the core module set; a dongle set here must leave room to stage a
+# replacement core set beside the running one.
+CACHE_FLOOR_KIB=512
+# Headroom for JFFS2 node overhead and directory entries, on top of the file bytes.
+OVERHEAD_KIB=128
 
 fail() {
     echo "Dongle staging stopped: $*" >&2
@@ -19,31 +49,150 @@ checksum() {
     echo "${result%% *}"
 }
 
+# A manifest entry is "<64 hex> <path>" and nothing else. The path must be relative, must
+# not climb out of the set with "..", and must name a regular file that is not a symlink.
+safe_name() {
+    case "$1" in
+        /*) return 1 ;;
+        *..*) return 1 ;;
+        '') return 1 ;;
+    esac
+    return 0
+}
+
+# verify_manifest DIR: every file DIR/SHA256SUMS names exists, is a regular non-symlink file
+# inside DIR, and hashes to the listed value. Also requires the files the loader consumes.
+verify_manifest() {
+    _dir=$1
+    _count=0
+    _have_list=0
+    _have_dep=0
+    while read -r hash name extra; do
+        [ -z "$extra" ] || return 1
+        safe_name "$name" || return 1
+        [ -f "$_dir/$name" ] && [ ! -L "$_dir/$name" ] || return 1
+        [ "$(checksum "$_dir/$name")" = "$hash" ] || return 1
+        case "$name" in
+            load.list) _have_list=1 ;;
+            dongle.dep) _have_dep=1 ;;
+        esac
+        _count=$((_count + 1))
+    done < "$_dir/SHA256SUMS"
+    [ "$_count" -gt 0 ] || return 1
+    [ "$_have_list" = 1 ] || return 1
+    [ "$_have_dep" = 1 ] || return 1
+    return 0
+}
+
+# need_kib DIR: the bytes this set will occupy, as JFFS2/zlib would store them. gzip -9 per
+# file is the closest portable stand-in for JFFS2's per-inode zlib compression.
+need_kib() {
+    _total=0
+    while read -r _hash _name _extra; do
+        _sz=$("$bb" gzip -9 -c "$1/$_name" 2>/dev/null | wc -c) || return 1
+        _total=$((_total + _sz))
+    done < "$1/SHA256SUMS"
+    echo $(( (_total + 1023) / 1024 + OVERHEAD_KIB ))
+}
+
+free_kib() {
+    "$bb" df -k "$1" | awk 'NR == 2 { print $4 }'
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --target) [ "$#" -ge 2 ] || fail "--target needs cache, data or usb"; target=$2; shift 2 ;;
+        --expect) [ "$#" -ge 2 ] || fail "--expect needs a set ID"; expect=$2; shift 2 ;;
+        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        --) shift; break ;;
+        -*) fail "unknown option $1" ;;
+        *) break ;;
+    esac
+done
 [ "$#" -eq 1 ] || fail "expected the directory of an unpacked dongle set"
+case "$target" in
+    cache|data|usb) ;;
+    *) fail "--target must be cache, data or usb" ;;
+esac
+
+# The trusted ID: an explicit --expect, else what /init wrote from this image's own build.
+if [ -z "$expect" ]; then
+    [ -r /ram/codex-dongle-id ] || fail "no --expect and no /ram/codex-dongle-id; pass the dongle set ID of the matching build"
+    expect=$(cat /ram/codex-dongle-id)
+fi
+case "$expect" in
+    *[!0-9a-f]*|"") fail "--expect is not a SHA-256" ;;
+esac
+[ "${#expect}" -eq 64 ] || fail "--expect is not a SHA-256"
+
 source=$("$bb" realpath "$1")
 id=${source##*/}
 [ -f "$source/SHA256SUMS" ] && [ ! -L "$source/SHA256SUMS" ] ||
     fail "no SHA256SUMS in $source"
-[ "$id" = "$(checksum "$source/SHA256SUMS")" ] ||
-    fail "directory name does not match the manifest hash"
-# verify every listed file (flat .ko files, load.list, firmware/... paths)
-verified=0
-while read -r hash name extra; do
-    name=${name#./}
-    [ -z "$extra" ] && [ -f "$source/$name" ] && [ ! -L "$source/$name" ] || fail "invalid entry $name"
-    [ "$(checksum "$source/$name")" = "$hash" ] || fail "hash mismatch for $name"
-    verified=$((verified + 1))
-done < "$source/SHA256SUMS"
-[ "$verified" -gt 0 ] || fail "empty set"
+# The directory name must be the expected ID and the manifest must hash to it: a set staged
+# from a different build, or one that only agrees with itself, is refused.
+[ "$id" = "$expect" ] ||
+    fail "directory $id is not this build's dongle set $expect"
+[ "$expect" = "$(checksum "$source/SHA256SUMS")" ] ||
+    fail "the manifest does not hash to $expect"
+verify_manifest "$source" || fail "the set does not verify (hash, path, symlink or missing load.list/dongle.dep)"
 
+need=$(need_kib "$source") || fail "cannot size the set"
+echo "Dongle set $id verified: needs about ${need} KiB on the target"
+
+# --- target: usb -------------------------------------------------------------
+# No flash is touched and no private namespace is needed: this writes to a filesystem the
+# user already mounted. It is still verified before and after.
+if [ "$target" = usb ]; then
+    root=${USBPORT_STORAGE:-/mnt/usb-storage}
+    "$bb" grep -q " $root " /proc/mounts || fail "$root is not mounted; mount the USB stick first"
+    case "$("$bb" grep " $root " /proc/mounts)" in
+        *noexec*|*ro,*) : ;;
+    esac
+    sets="$root/kernel6/dongle"
+    [ ! -L "$root/kernel6" ] && [ ! -L "$sets" ] || fail "unexpected symlink under $root"
+    mkdir -p "$sets" || fail "cannot create $sets"
+    dest="$sets/$id"
+    [ ! -L "$dest" ] || fail "unexpected symlink at $dest"
+    if [ -f "$dest/SHA256SUMS" ] && [ ! -L "$dest/SHA256SUMS" ] &&
+       [ "$id" = "$(checksum "$dest/SHA256SUMS")" ] && verify_manifest "$dest"; then
+        echo "Dongle set $id already verified on USB storage"
+        exit 0
+    fi
+    [ ! -d "$dest" ] || rm -rf "$dest" || fail "cannot remove the incomplete set $id"
+    mkdir -p "$dest/fw" || fail "cannot create $dest"
+    while read -r hash name extra; do
+        case "$name" in
+            */*) mkdir -p "$dest/${name%/*}" ;;
+        esac
+        cp "$source/$name" "$dest/$name" || fail "cannot copy $name"
+    done < "$source/SHA256SUMS"
+    verify_manifest "$dest" || fail "the staged set does not verify"
+    cp "$source/SHA256SUMS" "$dest/SHA256SUMS" || fail "cannot write the manifest"
+    [ "$id" = "$(checksum "$dest/SHA256SUMS")" ] || fail "manifest readback differs"
+    "$bb" sync || fail "sync failed"
+    echo "Dongle set $id staged and verified on $root"
+    exit 0
+fi
+
+# --- targets that write flash: k6-stage's private namespace -------------------
 if [ -r /proc/self/ns/mnt ]; then
     [ "$("$bb" readlink /proc/self/ns/mnt)" != "$("$bb" readlink /proc/1/ns/mnt)" ] ||
         fail "run this script with k6-stage"
 else
     [ "${K6_STAGE_NS:-}" = 1 ] || fail "run this script with k6-stage"
 fi
-[ "$(cat /sys/class/mtd/mtd5/name)" = cache ] &&
-    [ "$(cat /sys/class/mtd/mtd5/size)" = 5242880 ] || fail "mtd5 is not the stock cache partition"
+
+if [ "$target" = data ]; then
+    device=/dev/mtdblock4
+    [ "$(cat /sys/class/mtd/mtd4/name)" = data ] &&
+        [ "$(cat /sys/class/mtd/mtd4/size)" = 5242880 ] || fail "mtd4 is not the stock data partition"
+    rel=data/kernel6/dongle
+else
+    [ "$(cat /sys/class/mtd/mtd5/name)" = cache ] &&
+        [ "$(cat /sys/class/mtd/mtd5/size)" = 5242880 ] || fail "mtd5 is not the stock cache partition"
+    rel=kernel6/dongle
+fi
 
 exec 9</tmp
 "$bb" flock -n 9 || fail "another staging operation is running"
@@ -63,14 +212,27 @@ trap 'exit 1' HUP INT TERM
 store=$("$bb" realpath "$store") || fail "cannot resolve the mount point"
 mount -t jffs2 -o rw,nodev,nosuid,noexec "$device" "$store" || fail "cannot mount $device"
 mounted=1
-"$bb" grep -q "^$device $store jffs2 rw," /proc/mounts || fail "cache mount is not writable"
+"$bb" grep -q "^$device $store jffs2 rw," /proc/mounts || fail "the mount is not writable"
 
-sets="$store/kernel6/dongle"
-[ ! -L "$store/kernel6" ] && [ ! -L "$sets" ] || fail "unexpected symlink in the cache store"
+# Strict free-space gate, before anything is written.
+avail=$(free_kib "$store") || fail "cannot read the free space"
+if [ "$target" = data ]; then
+    floor=$DATA_FLOOR_KIB
+    [ "$avail" -gt "$((need + floor))" ] ||
+        fail "mtd4 has ${avail} KiB free; this set needs about ${need} KiB and mtd4 must keep ${floor} KiB free"
+else
+    floor=$CACHE_FLOOR_KIB
+    [ "$avail" -gt "$((need + floor))" ] ||
+        fail "mtd5 has ${avail} KiB free; this set needs about ${need} KiB and mtd5 must keep ${floor} KiB free"
+fi
+
+sets="$store/$rel"
+[ ! -L "${sets%/*}" ] && [ ! -L "$sets" ] || fail "unexpected symlink in the store"
 mkdir -p "$sets" || fail "cannot create $sets"
 dest="$sets/$id"
 [ ! -L "$dest" ] || fail "unexpected symlink at $id"
-if [ -f "$dest/SHA256SUMS" ] && [ "$id" = "$(checksum "$dest/SHA256SUMS")" ]; then
+if [ -f "$dest/SHA256SUMS" ] && [ ! -L "$dest/SHA256SUMS" ] &&
+   [ "$id" = "$(checksum "$dest/SHA256SUMS")" ] && verify_manifest "$dest"; then
     echo "Dongle set $id already verified"
     "$bb" df -k "$store"
     exit 0
@@ -79,20 +241,15 @@ fi
 mkdir -p "$dest/fw" || fail "cannot create $dest"
 # copy in manifest order; firmware paths keep their /lib/firmware layout
 while read -r hash name extra; do
-    name=${name#./}
     case "$name" in
         */*) mkdir -p "$dest/${name%/*}" ;;
     esac
     cp "$source/$name" "$dest/$name" || fail "cannot copy $name"
 done < "$source/SHA256SUMS"
-while read -r hash name extra; do
-    name=${name#./}
-    [ "$(checksum "$dest/$name")" = "$hash" ] || fail "staged file differs: $name"
-done < "$source/SHA256SUMS"
-echo "$verified files verified on the cache"
+verify_manifest "$dest" || fail "the staged set does not verify"
 "$bb" sync || fail "sync failed"
 cp "$source/SHA256SUMS" "$dest/SHA256SUMS" || fail "cannot write the manifest"
 "$bb" sync || fail "sync failed"
-[ "$(checksum "$dest/SHA256SUMS")" = "$id" ] || fail "manifest readback differs"
+[ "$id" = "$(checksum "$dest/SHA256SUMS")" ] || fail "manifest readback differs"
 "$bb" df -k "$store"
-echo "Dongle set $id staged and verified"
+echo "Dongle set $id staged and verified on $target"

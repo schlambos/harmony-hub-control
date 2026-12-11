@@ -120,14 +120,51 @@ One image (`harmony-hub-k6s2.uImage`, TAG `k6s2`) with:
 **Dongle set.** USB Ethernet (`r8152`, `asix`, `ax88179_178a`, `cdc_ether`,
 `cdc_ncm`), USB storage (`sd_mod`, `usb_storage`, VFAT + ext4), the MT7610U/
 MT7612U 5 GHz driver (`mt76x0u`/`mt76x2u`) and `btusb` (Realtek only) are a
-second, optional set: `out/k6s2-dongle-modules.tar`, staged on `mtd5` under
-`/kernel6/dongle/<id>` with `tools/stage-dongle-set.sh`. It carries the
+second, optional set: `out/k6s2-dongle-modules.tar`. It carries the
 owner-approved firmware (`mediatek/mt7610u.bin`, `regulatory.db`,
 `rtl_bt/rtl8761bu_fw.bin`, `rtl_bt/rtl8761bu_config.bin`; pinned commits and
 SHA-256 in `build.sh`). The hub boots, associates and reaches recovery with
 the dongle set missing, late, removed or corrupt; core networking never
 depends on it. Modules shared with the core set (mac80211, usbcore) stay in
 the core set.
+
+**Where the dongle set lives (one-slot hubs).** PR `#409` proved `mtd5`
+holds stage-2 + the core module set but not core + stage-2 + the dongle set
+together, so the dongle set can be staged in three places and
+`usb_port_service.sh` searches them in this order:
+
+1. `/data/kernel6/dongle/<id>` — `mtd4`. `stage-dongle-set.sh --target data`
+   refuses to breach the 1,536 KiB `mtd4` floor.
+2. `/mnt/usb-storage/kernel6/dongle/<id>` — a USB stick on the powered OTG
+   hub. Verified by SHA-256 with regular-file / no-symlink checks, then
+   **copied to `/var/volatile/k6-dongle/<id>` and re-verified** so the bytes
+   `insmod` gets are the bytes that verified.
+3. `/mnt/k6-dongle/kernel6/dongle/<id>` — `mtd5`, for two-slot hubs and for
+   one-slot hubs whose `mtd5` still has room.
+
+The ID is the SHA-256 of the set's `SHA256SUMS` and is compiled into the
+image exactly like `MODULE_SET_ID`: `/init` writes it to
+`/ram/codex-dongle-id`, and both `stage-dongle-set.sh` (`--expect`, defaulting
+to that file) and `usb_port_service.sh` refuse any set that does not hash to
+it. A set that only agrees with itself, or one from another build, is never
+loaded. Every consumed file — `load.list`, `dongle.dep`, each module and each
+firmware blob — is checked against the manifest immediately before it is
+used, and absolute paths, `..` and symlinks are rejected. On stock 2.6.31
+none of this runs.
+
+*Measured on the `k6s2` build* (JFFS2/zlib estimate = per-file `gzip -9`):
+the whole set is 3,117,760 B raw / **1,251 KiB**; the closure needed to mount
+`/mnt/usb-storage` (`scsi_common`, `scsi_mod`, `usb-storage`, `sd_mod`,
+`fat`, `vfat`) is 478,832 B raw / **189 KiB**. `nls_base`, `nls_cp437`,
+`nls_iso8859-1` and `crc16` are already in the core set. Moving that 189 KiB
+into the core set would leave `mtd5` only about 199 KiB free on a full hub —
+less than a replacement core set needs beside the running one — and would
+make core boot depend on optional-dongle modules, so the storage drivers
+**stay in the dongle set**. `--target usb` is therefore a second location for
+a hub that can already load them, not a cold-boot one; on a one-slot hub the
+supported place is `--target data`. On Hub 2 that is expected to be refused
+(2,460 KiB free, 1,251 KiB needed, 1,536 KiB floor): the gate working, not a
+bug. Host tests: `tests/dongle_storage_test.sh`.
 
 **Port service** (`payload/scripts/usb_port_service.sh`, 6.18 only):
 `ensure-host` applies the port policy (gadget by default; host only in
@@ -140,8 +177,25 @@ partition at `/mnt/usb-storage` (`noexec,nosuid,nodev`, never auto-executed).
 `wifi` promotes the dongle to `ath0` and renames the built-in radio `ath9`
 (fallback/recovery AP; `recovery_ap.sh` prefers `ath9` when present).
 `ble` loads `btusb` only after `hci0` exists, so the dongle comes up as
-`hci1` and is kept down for the future NimBLE daemon; `hal`'s `hci0` is
-untouched. The NimBLE `codex_ble` daemon is a later sprint.
+`hci1` and is kept down for `codex_ble`; `hal`'s `hci0` is
+untouched. It now fails loudly if `hciconfig hci1 down` cannot bring `hci1`
+down, which under `hciops` would mean `bluetoothd` already holds it and
+`codex_ble` could not bind it.
+
+**BlueZ `Write Class` (`bluetoothd -P mgmtops`, 6.18 only).** Stock
+`/etc/init.d/rcS` runs `/usr/sbin/bluetoothd` with no arguments one second
+before `hal`. On 6.18 (`MGMT ver 1.23`) BlueZ 4.101's `mgmtops` plugin
+reverts hal's `Write Class` `0x002540` (HID keyboard) to `0x000100`
+(computer) on every write; with the plugin disabled (`-P` is BlueZ 4.101's
+`--noplugin`, verified against the stock binary's option table) `bluetoothd`
+uses `hciops`, the 2.6.31 behaviour, and the class sticks. `/init` never
+modifies the squashfs: it bind-mounts the real binary to
+`/ram/bluetoothd.real`, then bind-mounts a three-line `/bin/sh` wrapper
+(`initramfs/bluetoothd-wrapper.h`) over `/usr/sbin/bluetoothd` that execs it
+with `-P mgmtops "$@"`. `bluetoothd` therefore never starts in `mgmtops`
+mode and never races `hal`; stock 2.6.31 does not run this initramfs and is
+untouched. Host test: `tests/bluetoothd_wrapper_test.sh`.
+
 
 **GPL (H).** A release carrying this image must ship, for the exact build:
 the Linux 6.18.65 tarball and notices, patches 0001-0009, `drivers/`
@@ -324,6 +378,17 @@ Melodious 2.5.0. The earlier `62b5f331` image used a RAM upper.
   (`0x258000`). The last change (the clock ioctl no longer resumes an idle transmit DMA) is
   untested. Open: whether the receive DMA or the stereo block's receive side has to be set up the
   way `ath_i2s.ko` does after a transmit; where the sensor actually faces.
+  **2026-12-11: audited register-by-register against the stock module — see
+  `drivers/ATH_I2S_AUDIT.md`.** Two provable defects were fixed (`hi2s_open` rejected `O_RDWR`,
+  which stock accepts on the mic ring; `hi2s_release` freed DMA memory the MBOX engine could
+  still be writing, which is on the `ir.cap`/`ir.loopback` close path). The register and
+  descriptor sequences otherwise match stock. The audit shows *when* the loopback fails — the
+  two runs differ only in whether `I2S_FREQ` actually changes the divider, and therefore whether
+  `i2s_reset()` runs under a running RX capture — but not *why*, and that path is identical in
+  stock. The 1500 ns learn case cannot be the reset at all: hal sets the clock before the first
+  read, so the RX DMA is not running yet. **No driver change was made for either symptom**;
+  `ATH_I2S_AUDIT.md` §6 is a five-step hardware test to hand back. A host state-machine test
+  (`tests/harmony_i2s_state_test.c`) now pins the register sequence so it cannot regress.
 - **IR send works; hold needed driver fixes.** Single sends moved an LG TV's volume, on both the
   Harmony-NG driver and the fixed one. On the Harmony-NG driver a hold ended with `I2S_DRAIN`
   timing out after 10 s (`hornet_i2s_write_complete: can't complete ir`, the next command waited
@@ -348,6 +413,11 @@ Melodious 2.5.0. The earlier `62b5f331` image used a RAM upper.
   (`MGMT ver 1.23`); with it, hal's Write Class did not stick (0x000100); with `-P mgmtops` (the
   2.6.31 behaviour) it did (0x002540). The phone still paired with the class written by hand, so
   this one is open, not a blocker.
+  **2026-12-11: `/init` now bind-mounts a wrapper over `/usr/sbin/bluetoothd` that execs the real
+  binary with `-P mgmtops "$@"` (see "BlueZ `Write Class`" above).** Not yet exercised on Hub 2:
+  that a phone still pairs and types with the class `0x002540` written by `hal` rather than by
+  hand, and that `codex_ble` still binds `hci1` (`usb_port_service.sh ble` now reports a failed
+  `hciconfig hci1 down` instead of swallowing it).
 - **`/proc/net/wireless` is missing** (`CONFIG_CFG80211_WEXT` is not set). hal logs two errors
   every 5 s (`wifi_signal_strength_status: Can't open /proc/net/wireless`, about 35,000 lines a
   day into a 256 KB syslog ring) and the web app shows no Wi-Fi signal. Fix in `sprint1e.config`:
