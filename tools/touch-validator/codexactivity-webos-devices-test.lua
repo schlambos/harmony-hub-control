@@ -349,6 +349,13 @@ for _, e in ipairs(dl.DevicesWithFeatures) do
   if tostring(e.Device["Id-"]) == tostring(tvId) then tvEntry = e end
 end
 check("webOS TV written to DeviceList", tvEntry ~= nil)
+-- tools/hub-emu uses what the real writer just produced as its 2.x device record
+-- fixture: WEBOS_RECORD_OUT=<file> luajit tools/touch-validator/codexactivity-webos-devices-test.lua
+if os.getenv("WEBOS_RECORD_OUT") then
+  local out = assert(io.open(os.getenv("WEBOS_RECORD_OUT"), "w"))
+  out:write(encodeJson({ tvId = tvId, DeviceList = dl, ProtocolList = getResource("ProtocolList") }))
+  out:close()
+end
 check("DeviceType is Television (1)", tvEntry.Device.DeviceType == 1 and tvEntry.Device.DeviceTypeDisplayName == "Television")
 check("Transport is 64", tvEntry.Device.Transport == 64)
 check("AutoDetectedDevice.Id carries melodious-webos- tag", tvEntry.Device.AutoDetectedDevice.Id == "melodious-webos-" .. tvId)

@@ -177,6 +177,33 @@ accounting, family/global budgets, protected minima, idempotence, unknown and
 symlink safety, copy-failure rollback preservation, and reset cleanup through
 the real MIPS binary.
 
+## LG webOS plugin QA
+
+`webos-qa.mjs` runs the shipped webOS plugin (the real MIPS worker from
+`payload/plugins/com.melodious.webos.mpk`) under the real `plugin-service`
+supervisor, behind the real `codex_webui`, against `tools/webos/fake_webos_tv.py`
+(wss, ws and the pointer socket), with a UDP listener for Wake-on-LAN. It covers the
+`/api/webos/*` shapes, the cutover from the 2.x `codex_webos` daemon (port 8096 in
+both orders with a crash in each, a paired TV migrated with no re-pair and no TV
+prompt, a failed migration leaving the daemon serving, a TV paired after the
+migration), the flash-tight cases through the desktop app's own
+`desktop/src/hub-update.js` and `hub_update.sh`, and the engine-facing latency under
+worker crashes, hangs and malformed requests. The engine fixture
+(`/legacy-engine/*` on the control plane) replays the ControlSection of a record the
+real 2.x writer produced (`fixtures/webos-2x-record.json`).
+
+`qemu-user` can only run a MIPS worker through `binfmt_misc`, which a plain
+container lacks, so `run.sh` builds `plugin-service.mips` with
+`-DPLUGIN_TEST_NO_CHROOT` (`tools/plugins/build_test_service.sh`) and the container
+tells it which emulator to run workers under. That switch exists only here: the
+shipped `plugin-service` never contains it (`tools/plugins/test_no_test_switch.py`).
+Use `run.sh --rebuild`, not `--pinned`, for this QA.
+
+```sh
+HUB_EMU_NAME=w5-hub-emu HUB_EMU_API=8798 HUB_EMU_CTRL=8799 tools/hub-emu/run.sh --rebuild
+HUB_EMU_NAME=w5-hub-emu API=http://127.0.0.1:8798 CTRL=http://127.0.0.1:8799 node tools/hub-emu/webos-qa.mjs
+```
+
 ## What is genuinely real vs emulated
 
 Real (compiled from `payload/source`, unmodified): `codex_webui.c`,

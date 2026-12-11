@@ -10,7 +10,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const { DROPBEAR_BUILDS, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, changedFiles, defaultSshPath, findHubKey, readHubPayload, readLocalHubZip, unzipCommand, updateHub } = require("../src/hub-update.js");
+const { DROPBEAR_BUILDS, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HUB_PLUGIN_PACKAGES, changedFiles, defaultSshPath, findHubKey, readHubPayload, readLocalHubZip, unzipCommand, updateHub } = require("../src/hub-update.js");
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const mac = process.platform === "darwin";
 const win = process.platform === "win32";
@@ -25,7 +25,7 @@ function tmp() {
 /** A hub zip like the release's: melodious-hub-<v>/payload/... plus MANIFEST.txt. */
 function makeHubZip(dir, version, { extra = {}, badManifest = false, folder = `melodious-hub-${version}` } = {}) {
   const top = path.join(dir, folder);
-  const files = { ...Object.fromEntries(Object.keys(HUB_FILES).map((rel) => [rel, Buffer.from(`${rel} ${version}\n`)])), ...extra };
+  const files = { ...Object.fromEntries([...Object.keys(HUB_FILES), ...HUB_PLUGIN_PACKAGES].map((rel) => [rel, Buffer.from(`${rel} ${version}\n`)])), ...extra };
   let manifest = "";
   for (const [rel, body] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(top, rel)), { recursive: true });
@@ -170,7 +170,7 @@ test("keeps refusing an older hub zip missing required files, with a clear older
   try {
     makeHubZip(dir, "2.1.0");
     const top = path.join(dir, "melodious-hub-2.1.0");
-    fs.rmSync(path.join(top, "payload/bin/codex_webos"));
+    fs.rmSync(path.join(top, "payload/bin/codex_hbus"));
     fs.rmSync(path.join(top, "payload/bin/codex_usbeth"));
     const olderZip = path.join(dir, "melodious-hub-2.1.0-older.zip");
     if (win) execFileSync(unzipCommand(olderZip, dir)[0], ["-a", "-c", "-f", olderZip, "-C", dir, "melodious-hub-2.1.0"]);
@@ -180,7 +180,7 @@ test("keeps refusing an older hub zip missing required files, with a clear older
     for (const call of [() => readLocalHubZip(olderZip), () => readHubPayload(olderZip, "2.1.0")]) {
       await assert.rejects(call, (err) => {
         assert.match(err.message, /older than this app/i);
-        assert.match(err.message, /payload\/bin\/codex_webos/);
+        assert.match(err.message, /payload\/bin\/codex_hbus/);
         assert.match(err.message, /payload\/bin\/codex_usbeth/);
         assert.doesNotMatch(err.message, /USB cable/i);
         return true;
@@ -225,6 +225,7 @@ function makeFakeHub(dir) {
     "case \"$cmd\" in",
     `  S=/var/volatile/codex-update-*) mkdir -p "${realStage}/files" && echo "${fakeStage}" ;;`,
     `  "sh ${fakeStage}/hub_update.sh status "*) HUB_UPDATE_ROOT="${hubRoot}" /bin/sh "${realStage}/hub_update.sh" status \${cmd#* status } ;;`,
+    `  "mkdir ${fakeStage}/plugins") mkdir -p "${realStage}/plugins" ;;`,
     `  "cat > ${fakeStage}/"*) cat > "${realStage}/\${cmd#cat > ${fakeStage}/}" ;;`,
     `  *"hub_update.sh apply ${fakeStage}"*) echo "RESULT ok restarted" > "${realStage}/log" ;;`,
     `  "cat ${fakeStage}/log "*) cat "${realStage}/log" ;;`,
@@ -285,6 +286,8 @@ test("repairs from a chosen zip with no download: nothing to do, a declined chan
     const repaired = await updateHub(common);
     assert.deepEqual({ ok: repaired.ok, replaced: repaired.replaced, version: repaired.version }, { ok: true, replaced: 1, version: "9.2.0" });
     assert.equal(fs.existsSync(hub.realStage), false);
+    // The plugin stamp is unchanged, so the hub's first-party plugin packages are not sent.
+    assert.ok(!hub.commands().includes("codex-update-1700000000/plugins"), "no plugin package travels with an update that leaves the stamp alone");
 
     // Reinstall All Files sends every file, byte for byte, codex_webui last.
     hub.put(payload.files);
@@ -297,6 +300,11 @@ test("repairs from a chosen zip with no download: nothing to do, a declined chan
         steps.push(s);
         if (s.startsWith("Installing")) {
           for (const f of payload.files) assert.ok(fs.readFileSync(path.join(hub.realStage, "files", f.name)).equals(f.body), f.name);
+          // A changed stamp sends the first-party plugin packages to the staging folder (RAM), never as plan files.
+          for (const p of payload.plugins) {
+            assert.ok(fs.readFileSync(path.join(hub.realStage, "plugins", p.name)).equals(p.body), p.name);
+            assert.ok(!fs.readFileSync(path.join(hub.realStage, "plan"), "utf8").includes(p.name), `${p.name} is not a plan file`);
+          }
           sent.push(...fs.readFileSync(path.join(hub.realStage, "plan"), "utf8").trim().split("\n"));
         }
       },

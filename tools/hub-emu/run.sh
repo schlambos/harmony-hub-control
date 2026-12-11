@@ -7,6 +7,11 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 NODE=${NODE:-$(command -v node || echo node)}
 REBUILD=${1:-}
+# A second copy can run beside the first (other work may be using "hub-emu"):
+#   HUB_EMU_NAME=w5-hub-emu HUB_EMU_API=8798 HUB_EMU_CTRL=8799 tools/hub-emu/run.sh
+NAME=${HUB_EMU_NAME:-hub-emu}
+API_PORT=${HUB_EMU_API:-8788}
+CTRL_PORT=${HUB_EMU_CTRL:-8789}
 
 echo "== seed from webui-sim fixture =="
 "$NODE" "$HERE/make-seed.mjs"
@@ -31,37 +36,39 @@ elif [ ! -f "$HERE/build/codex_webui.mips" ] || [ "$REBUILD" = "--rebuild" ]; th
         payload/source/webui/hub_ltcp.c)
 fi
 if [ "$REBUILD" = "--rebuild" ] || [ ! -f "$HERE/build/plugin-service.mips" ]; then
-    (cd "$REPO" && zig cc -target mips-linux-musleabi -Os -static -s -Wl,-T,build/discard-mips-pdr.ld \
-        -ffunction-sections -fdata-sections -Wl,--gc-sections \
-        -DSEMANTIC_JSON_MAX_NODES=2048 -DSEMANTIC_JSON_MAX_DEPTH=16 -o "$HERE/build/plugin-service.mips" \
-        payload/source/plugins/ingress.c payload/source/plugins/supervisor.c payload/source/plugins/package.c \
-        payload/source/plugins/wire.c payload/source/plugins/store.c payload/source/plugins/proto.c \
-        payload/source/plugins/vault.c payload/source/plugins/broker.c payload/source/webui/semjson.c)
+    # The TEST build (-DPLUGIN_TEST_NO_CHROOT): qemu-user cannot execve a MIPS worker
+    # inside the production chroot, so hub-emu starts workers in the same root. The
+    # shipped plugin-service has no such switch (tools/plugins/test_no_test_switch.py).
+    OFFICIAL_ZIG=${OFFICIAL_ZIG:-zig} sh "$REPO/tools/plugins/build_test_service.sh" "$HERE/build/plugin-service.mips"
 fi
+# What the LG webOS plugin test needs beside the stack: the shipped package, the fake TV, and
+# the record the real 2.x writer made for a webOS TV.
+cp "$REPO/payload/plugins/com.melodious.webos.mpk" "$HERE/build/com.melodious.webos.mpk"
+cp "$REPO/tools/webos/fake_webos_tv.py" "$HERE/build/fake_webos_tv.py"
 file "$HERE/build/codex_webui.mips" | grep -q "ELF 32-bit MSB.*MIPS" || {
     echo "codex_webui.mips is not a MIPS32 BE binary" >&2
     exit 1
 }
 
 echo "== docker image =="
-docker build -t hub-emu -f "$HERE/docker/Dockerfile" "$HERE"
+docker build -t "$NAME" -f "$HERE/docker/Dockerfile" "$HERE"
 
 echo "== container =="
-docker rm -f hub-emu >/dev/null 2>&1 || true
+docker rm -f "$NAME" >/dev/null 2>&1 || true
 # Docker provisions the small fixed-size /mnt/data tmpfs; --cap-add SYS_ADMIN
 # lets the entrypoint bind-mount /data over it (Step 4A QA only).
-docker run -d --name hub-emu \
+docker run -d --name "$NAME" \
     --cap-add SYS_ADMIN \
     --security-opt apparmor=unconfined \
     --tmpfs /mnt/data:rw,exec,size=16m,mode=0755 \
-    -p 127.0.0.1:8788:8080 \
-    -p 127.0.0.1:8789:8089 \
-    hub-emu >/dev/null
+    -p "127.0.0.1:$API_PORT:8080" \
+    -p "127.0.0.1:$CTRL_PORT:8089" \
+    "$NAME" >/dev/null
 
 printf "waiting for the real backend"
 i=0
 while [ "$i" -lt 60 ]; do
-    if curl -sf -o /dev/null http://127.0.0.1:8788/api/activity-state; then
+    if curl -sf -o /dev/null http://127.0.0.1:$API_PORT/api/activity-state; then
         echo " — up."
         echo
         echo "1:1 hub API : http://127.0.0.1:8788 (real codex_webui, MIPS under qemu)"
@@ -74,5 +81,5 @@ while [ "$i" -lt 60 ]; do
     sleep 1
 done
 echo " backend did not come up; container logs:" >&2
-docker logs hub-emu >&2
+docker logs "$NAME" >&2
 exit 1

@@ -17,8 +17,8 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, "..", "..", "desktop", "src", "hub-update", "hub_update.sh");
-const C = "hub-emu";
-const CTRL = "http://127.0.0.1:8789";
+const C = process.env.HUB_EMU_NAME ?? "hub-emu";
+const CTRL = process.env.CTRL ?? "http://127.0.0.1:8789";
 const HUB_APPLETS = ["[", "awk", "cat", "chmod", "cp", "cut", "date", "dirname", "echo", "expr", "grep", "kill", "killall",
   "ln", "ls", "md5sum", "mkdir", "mv", "ps", "reboot", "rm", "sed", "sh", "sleep", "test", "touch", "tr", "uname"];
 

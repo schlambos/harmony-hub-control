@@ -102,7 +102,6 @@ INSTALL_DESTINATIONS = {
     "/data/codex/bin/codex_bthid_keyboard": 0o755,
     "/data/codex/bin/codex_bt_pair_agent": 0o755,
     "/data/codex/bin/codex_androidtv": 0o755,
-    "/data/codex/bin/codex_webos": 0o755,
     "/data/codex/bin/codex_usbeth": 0o755,
     "/data/codex/bin/codex_hal_ltcp": 0o755,
     "/data/codex/bin/codex_hbus": 0o755,
@@ -115,7 +114,6 @@ INSTALL_DESTINATIONS = {
     "/data/codex/offline_egress_guard.sh": 0o755,
     "/data/codex/recovery_ap.sh": 0o755,
     "/data/codex/androidtv_service.sh": 0o755,
-    "/data/codex/webos_service.sh": 0o755,
     "/data/codex/usb_eth_service.sh": 0o755,
     "/data/codex/modules/usb-net/r8152.ko": 0o644,
     "/data/codex/modules/usb-net/usbnet.ko": 0o644,
@@ -260,6 +258,44 @@ def emulate_plugin_post(action):
             return
     except (OSError, ValueError, KeyError, AttributeError, TypeError, http.client.HTTPException):
         add_event("plugin-post-failed")
+
+
+def legacy_engine_send(record, device_id, command):
+    """Send one command the way the stock engine's ipmanager does for a transport-64
+    device whose record came from the real 2.x writer (tools/hub-emu/fixtures/
+    webos-2x-record.json: DeviceList + ProtocolList, as codexactivity wrote them).
+    The command row names its protocol; the protocol's ControlSection is an HTTP
+    request template; {d} comes from the device's tokens, {c} from the command's
+    parameters. Returns what the engine would see: the HTTP status and how long it took."""
+    entry = next(e for e in record["DeviceList"]["DevicesWithFeatures"]
+                 if str(e["Device"]["Id-"]) == str(device_id))
+    row = next(c for c in entry["Commands"] if c["Name"] == command)
+    protocol = next(p for p in record["ProtocolList"]["Protocols"] if p["Id-"] == row["ProtocolId"])
+    section = protocol["ControlSection"]
+    tokens = {t["Key"]: t["Value"] for t in entry["Device"]["Tokens"]["Parameters"]}
+    tokens.update({t["Key"]: t["Value"] for t in row["Parameters"]})
+    body = section["Body"]
+    for key, value in tokens.items():
+        body = body.replace(key, value)
+    headers = json.loads(section["Header"])
+    url = urlsplit(section["Url"])
+    start = time.monotonic()
+    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=float(section["Timeout"]))
+    try:
+        connection.request(section["Method"], url.path, body, headers)
+        with connection.getresponse() as response:
+            reply = response.read().decode("utf-8", "replace")
+            status = response.status
+    except (OSError, http.client.HTTPException) as error:
+        return {"ok": False, "error": str(error), "elapsedMs": (time.monotonic() - start) * 1000,
+                "sent": {"url": section["Url"], "body": body}}
+    finally:
+        connection.close()
+    return {"ok": True, "status": status, "reply": reply, "elapsedMs": (time.monotonic() - start) * 1000,
+            "sent": {"url": section["Url"], "body": body}}
+
+
+_legacy_record = {}
 
 
 def handle_hbus_message(text):
@@ -1114,7 +1150,6 @@ STEP4A_SEED_SIZES = {
     "/data/codex/bin/codex_bthid_keyboard": 8 * 1024,
     "/data/codex/bin/codex_bt_pair_agent": 8 * 1024,
     "/data/codex/bin/codex_androidtv": 8 * 1024,
-    "/data/codex/bin/codex_webos": 8 * 1024,
     "/data/codex/bin/codex_usbeth": 8 * 1024,
     "/data/codex/bin/codex_portal": 8 * 1024,
     "/data/codex/bin/codex_dhcpd": 8 * 1024,
@@ -1125,7 +1160,6 @@ STEP4A_SEED_SIZES = {
     "/data/codex/offline_egress_guard.sh": 2 * 1024,
     "/data/codex/recovery_ap.sh": 2 * 1024,
     "/data/codex/androidtv_service.sh": 2 * 1024,
-    "/data/codex/webos_service.sh": 2 * 1024,
     "/data/codex/usb_eth_service.sh": 2 * 1024,
     "/data/codex/modules/usb-net/r8152.ko": 8 * 1024,
     "/data/codex/modules/usb-net/usbnet.ko": 8 * 1024,
@@ -2123,6 +2157,16 @@ class ControlHandler(BaseHTTPRequestHandler):
             elif parsed.path == "/step4a/reset":
                 reset_step4a_artifacts()
                 self._json(200, {"ok": True})
+            elif parsed.path == "/legacy-engine/load":
+                _legacy_record.clear()
+                _legacy_record.update(self._body())
+                self._json(200, {"ok": True, "tvId": _legacy_record.get("tvId")})
+            elif parsed.path == "/legacy-engine/send":
+                body = self._body()
+                if not _legacy_record:
+                    self._json(409, {"ok": False, "error": "no legacy device record loaded"})
+                else:
+                    self._json(200, legacy_engine_send(_legacy_record, body["deviceId"], body["command"]))
             else:
                 self._json(404, {"ok": False, "error": "not found"})
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

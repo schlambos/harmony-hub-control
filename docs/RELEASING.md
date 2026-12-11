@@ -39,7 +39,7 @@ bug fixes only.
      ```sh
      git archive --format=zip --prefix="melodious-hub-$v/" -o "$folder/melodious-hub-$v.zip" HEAD \
        Install_Harmony_Control.cmd install_webui.py install_webui.ps1 \
-       payload/bin payload/helpers payload/activity payload/mqtt payload/scripts payload/androidtv payload/modules \
+       payload/bin payload/helpers payload/activity payload/mqtt payload/scripts payload/androidtv payload/modules payload/plugins \
        LICENSE third_party/busybox-1.37.0 build/build_harmony_tools_kali.sh \
        build/busybox-zig-cc.sh build/busybox-zig-ar.sh build/discard-mips-pdr.ld
      ```

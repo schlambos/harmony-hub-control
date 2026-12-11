@@ -7,6 +7,17 @@
 #define PLUGIN_VAULT_RECORD_MAX 16384
 #define PLUGIN_VAULT_QUOTA_MAX (128 * 1024)
 #define PLUGIN_FLASH_FLOOR (1536ULL * 1024ULL)
+/* A first-party plugin that replaces a legacy daemon is a swap, not growth: the
+ * daemon's files go once the plugin is installed, and the daemon always wrote its
+ * own store with no floor at all. Such a plugin is held to a transient margin
+ * instead of PLUGIN_FLASH_FLOOR: its package size plus PLUGIN_SWAP_MARGIN while
+ * both exist at install, and PLUGIN_VAULT_SWAP_MARGIN beyond each record it saves.
+ * Third-party plugins keep the floor unchanged. */
+#define PLUGIN_SWAP_MARGIN (128ULL * 1024ULL)
+#define PLUGIN_VAULT_SWAP_MARGIN (32ULL * 1024ULL)
+
+/** 1 for the bundled first-party plugins that replace a legacy daemon (webOS, Android TV). */
+int plugin_replaces_legacy_daemon(const char *plugin);
 
 /** Validate a vault record key (`[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`, no `".."`). */
 int plugin_vault_key_valid(const char *key);

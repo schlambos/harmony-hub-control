@@ -151,6 +151,43 @@ static int limit(int resource, rlim_t value)
     return setrlimit(resource, &cap) == 0;
 }
 
+#ifdef PLUGIN_TEST_NO_CHROOT
+/* TEST BUILDS ONLY, and only ever compiled by tools/hub-emu (see
+ * tools/plugins/build_test_service.sh). qemu-user cannot execve a MIPS program
+ * from inside a chroot (it re-executes its own binary by path, and /proc, both
+ * gone there), and its address space limit would apply to the emulator itself.
+ * So this build starts the worker in the same root, as the same user, without
+ * the limits. Everything else, the sockets, the descriptors, the registry and
+ * the IPC, is the production code. The shipped plugin-service never defines
+ * this macro: tools/plugins/test_no_test_switch.py proves it from the binary,
+ * by looking for this marker string. */
+ /* The worker sees it too, so a test can tell which service started it. */
+static char test_switch_marker[] = "MELODIOUS_TEST_ONLY=PLUGIN_TEST_NO_CHROOT";
+
+static void run_worker(int fd, const char *jail, uid_t uid, pid_t parent)
+{
+    char path[320];
+    (void)uid;
+    int null = open("/dev/null", O_RDWR);
+    if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0 || dup2(null, 2) < 0 ||
+        dup2(fd, 3) < 0 || fcntl(3, F_SETFD, 0) < 0 ||
+        snprintf(path, sizeof(path), "%s/worker", jail) >= (int)sizeof(path)) _exit(125);
+    close_other_fds();
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) < 0 || getppid() != parent) _exit(125);
+    char *const env[] = {"LANG=C", test_switch_marker, NULL};
+    /* qemu-user runs a foreign binary only through binfmt_misc, which a plain
+     * container does not have. Name the emulator and run the worker under it. */
+    const char *emulator = getenv("MELODIOUS_TEST_EXEC_WRAPPER");
+    if (emulator && emulator[0]) {
+        char *const wrapped[] = {(char *)emulator, path, NULL};
+        execve(emulator, wrapped, env);
+    } else {
+        char *const argv[] = {path, NULL};
+        execve(path, argv, env);
+    }
+    _exit(126);
+}
+#else
 static void run_worker(int fd, const char *jail, uid_t uid, pid_t parent)
 {
     int null = open("/dev/null", O_RDWR);
@@ -167,6 +204,7 @@ static void run_worker(int fd, const char *jail, uid_t uid, pid_t parent)
     execve(argv[0], argv, env);
     _exit(126);
 }
+#endif
 
 static void free_ctl_client(struct ctl_client *c)
 {
@@ -855,6 +893,14 @@ static int worker_tick(struct worker *w, unsigned index, const char *root,
         w->pid = 0;
         forget_link(w, ctls);
         if (!w->stopping) retry_worker(w, now);
+    }
+    /* A stop the refresh below asked for is complete once the worker is reaped. If the
+       plugin was removed and put back at the same generation before the next refresh
+       (so the refresh sees no change), a flag left set here would keep it stopped for
+       good. The refresh decides next whether the plugin is still installed. */
+    if (!w->pid && w->stopping) {
+        w->stopping = 0;
+        w->restart_at = now;
     }
     if (w->ready && now - w->started >= STABLE_MS) w->crashes = 0;
     if (refresh) {

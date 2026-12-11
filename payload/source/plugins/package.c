@@ -448,13 +448,26 @@ static void notify_daemon_reload(void)
     (void)plugin_ctl_call(PLUGIN_CONTROL_SOCKET, req, sizeof(req) - 1, reply, sizeof(reply), NULL, 500);
 }
 
+/* What a refused install needed and found, so the refusal says how much room to make. */
+static uint64_t low_flash_required, low_flash_available;
+
 static const char *install(const char *root, const struct paths *paths, struct package *p,
-                           unsigned active, unsigned previous)
+                           unsigned active, unsigned previous, int swap)
 {
     struct statvfs space;
     if (statvfs(root, &space) != 0) return "capacity_unknown";
     uint64_t free_bytes = (uint64_t)space.f_bavail * space.f_frsize;
-    if (free_bytes < FLASH_FLOOR + STAGE_MARGIN + p->size) return "low_flash";
+    /* A bundled first-party package that replaces a legacy daemon (--ensure) needs
+       only the transient room while both exist: its own size plus a margin. The
+       daemon it replaces is deleted afterwards, so the swap shrinks flash. Anything
+       else, including every third-party upload, keeps the 1,536 KiB floor. */
+    uint64_t need = swap ? (uint64_t)p->size + PLUGIN_SWAP_MARGIN
+                         : (uint64_t)FLASH_FLOOR + STAGE_MARGIN + p->size;
+    if (free_bytes < need) {
+        low_flash_required = need;
+        low_flash_available = free_bytes;
+        return "low_flash";
+    }
     if (!make_directory(paths->registry) || !make_directory(paths->slots) ||
         !make_directory(paths->owner) || !sync_dir(root) || !sync_dir(paths->slots))
         return "staging_failed";
@@ -481,6 +494,73 @@ static const char *install(const char *root, const struct paths *paths, struct p
             remove_slot(candidate);
     }
     return error;
+}
+
+/* --ensure: install a first-party package only when the hub does not already
+ * run exactly these bytes (or a newer version of it). The updater and the
+ * installers run it on every update, so it must cost nothing and write nothing
+ * when there is nothing to do. */
+static int file_equals(const char *path, const unsigned char *bytes, size_t size)
+{
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return 0;
+    struct stat st;
+    int same = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (size_t)st.st_size == size;
+    unsigned char buf[4096];
+    size_t done = 0;
+    while (same && done < size) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0 || done + (size_t)n > size || memcmp(buf, bytes + done, (size_t)n) != 0) same = 0;
+        else done += (size_t)n;
+    }
+    close(fd);
+    return same && done == size;
+}
+
+/* Dotted decimal version compare: <0, 0, >0. Anything else compares as 0. */
+static int version_compare(const char *a, const char *b)
+{
+    for (;;) {
+        char *ea, *eb;
+        unsigned long x = strtoul(a, &ea, 10), y = strtoul(b, &eb, 10);
+        if (ea == a || eb == b) return 0;
+        if (x != y) return x < y ? -1 : 1;
+        if (*ea != '.' || *eb != '.') return *ea == '.' ? 1 : (*eb == '.' ? -1 : 0);
+        a = ea + 1;
+        b = eb + 1;
+    }
+}
+
+static int manifest_version(const unsigned char *manifest, size_t len, char *out, size_t cap)
+{
+    return plugin_json_text((const char *)manifest, len, "version", out, cap) == 0;
+}
+
+/* 1 when the hub already has this package (same bytes, or a newer version). */
+static int already_installed(const char *root, const struct paths *paths, const struct package *p,
+                             unsigned active)
+{
+    char jail[PATH_CAP], path[PATH_CAP], have[40], want[40];
+    if (!active || !generation_path(jail, sizeof(jail), paths, active)) return 0;
+    if (snprintf(path, sizeof(path), "%s/worker", jail) >= (int)sizeof(path)) return 0;
+    size_t offset = p->manifest_len + 8;
+    int same_worker = file_equals(path, p->bytes + offset, p->size - offset);
+    if (snprintf(path, sizeof(path), "%s/manifest.json", jail) >= (int)sizeof(path)) return 0;
+    if (same_worker && file_equals(path, p->bytes + 8, p->manifest_len)) return 1;
+    /* Not the same bytes: only a strictly newer installed version is left alone. */
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    unsigned char *manifest = malloc(PLUGIN_MANIFEST_MAX + 1);
+    size_t n = manifest ? fread(manifest, 1, PLUGIN_MANIFEST_MAX + 1, f) : 0;
+    fclose(f);
+    int newer = 0;
+    if (manifest && n > 0 && n <= PLUGIN_MANIFEST_MAX && manifest_version(manifest, n, have, sizeof(have)) &&
+        manifest_version(p->bytes + 8, p->manifest_len, want, sizeof(want)))
+        newer = version_compare(have, want) > 0;
+    free(manifest);
+    (void)root;
+    return newer;
 }
 
 static int list_packages(const char *root)
@@ -516,13 +596,20 @@ static int list_packages(const char *root)
     return 0;
 }
 
+static int ensure_unchanged;
+
 static int response(const char *error)
 {
     if (error) {
-        printf("{\"ok\":false,\"error\":\"%s\"}\n", error);
+        if (low_flash_required && !strcmp(error, "low_flash"))
+            printf("{\"ok\":false,\"error\":\"low_flash\",\"required\":%llu,\"available\":%llu}\n",
+                   (unsigned long long)low_flash_required, (unsigned long long)low_flash_available);
+        else
+            printf("{\"ok\":false,\"error\":\"%s\"}\n", error);
         return 1;
     }
-    puts("{\"ok\":true}");
+    if (ensure_unchanged) puts("{\"ok\":true,\"changed\":false}");
+    else puts("{\"ok\":true}");
     return 0;
 }
 
@@ -532,13 +619,14 @@ int plugin_package_main(int argc, char **argv, const char *root, int memory_ok)
     if (argc != 3 || geteuid() != 0) return response("invalid_operation");
     int inspect = !strcmp(argv[1], "--inspect");
     int installing = !strcmp(argv[1], "--install");
+    int ensuring = !strcmp(argv[1], "--ensure");
     int rollback = !strcmp(argv[1], "--rollback");
     int removing = !strcmp(argv[1], "--remove");
-    if (!inspect && !installing && !rollback && !removing) return response("invalid_operation");
+    if (!inspect && !installing && !ensuring && !rollback && !removing) return response("invalid_operation");
 
     struct package p = {0};
     const char *error = NULL;
-    if (installing || inspect) {
+    if (installing || ensuring || inspect) {
         error = read_package(argv[2], &p);
         if (error || inspect) {
             if (!error) printf("{\"ok\":true,\"size\":%zu,\"manifest\":%.*s}\n", p.size,
@@ -551,7 +639,7 @@ int plugin_package_main(int argc, char **argv, const char *root, int memory_ok)
     } else {
         return response("invalid_plugin_id");
     }
-    int lock = -1;
+    int lock = -1, reloaded = 0;
     char path[PATH_CAP];
     if (!memory_ok) error = "insufficient_memory";
     else if ((lock = open(PLUGIN_INSTALL_LOCK,
@@ -564,7 +652,9 @@ int plugin_package_main(int argc, char **argv, const char *root, int memory_ok)
         struct paths paths;
         if (index >= PLUGIN_WORKERS) error = "plugin_limit";
         else if (!package_paths(&paths, root, p.id, index)) error = "storage_unavailable";
-        else if (installing) error = install(root, &paths, &p, active, previous);
+        else if (ensuring && already_installed(root, &paths, &p, active)) ensure_unchanged = 1;
+        else if (installing || ensuring)
+            error = install(root, &paths, &p, active, previous, ensuring && plugin_replaces_legacy_daemon(p.id));
         else if (!active) error = "not_installed";
         else if (rollback) {
             if (!previous || !generation_path(path, sizeof(path), &paths, previous))
@@ -574,6 +664,11 @@ int plugin_package_main(int argc, char **argv, const char *root, int memory_ok)
         } else if (unlink(paths.record) < 0) {
             error = "removal_failed";
         } else {
+            /* Stop the worker first. The supervisor only notices a missing record on
+               its next refresh, and until then a running worker can still save to its
+               vault: removing the state tree under it would just see it recreated. */
+            notify_daemon_reload();
+            reloaded = 1;
             if (sync_dir(paths.registry)) {
                 for (unsigned slot = 1; slot <= 3; slot++) {
                     if (generation_path(path, sizeof(path), &paths, slot)) remove_slot(path);
@@ -588,6 +683,6 @@ int plugin_package_main(int argc, char **argv, const char *root, int memory_ok)
     }
     if (lock >= 0) close(lock);
     free(p.bytes);
-    if (!error) notify_daemon_reload();
+    if (!error && !ensure_unchanged && !reloaded) notify_daemon_reload();
     return response(error);
 }

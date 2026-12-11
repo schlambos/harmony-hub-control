@@ -39,6 +39,7 @@ COPY_PATHS = (
     "payload/bin",
     "payload/helpers/codex_flash_free",
     "payload/modules/usb-net",
+    "payload/plugins",
     "payload/source",
     "payload/web",
     "tools/absorb_main.sh",
@@ -47,6 +48,8 @@ COPY_PATHS = (
     "tools/repin.sh",
     "tools/ci/install_bun.sh",
     "tools/ci/verify_pins.py",
+    "tools/plugins/build_webos_plugin.sh",
+    "tools/plugins/make_mpk.py",
     "tools/webui-sim/public",
 )
 

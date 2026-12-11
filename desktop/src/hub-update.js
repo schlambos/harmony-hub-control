@@ -30,7 +30,6 @@ const HUB_FILES = {
   "payload/bin/codex_bthid_keyboard": ["/data/codex/bin/codex_bthid_keyboard", "755", 0],
   "payload/bin/codex_bt_pair_agent": ["/data/codex/bin/codex_bt_pair_agent", "755", 0],
   "payload/bin/codex_androidtv": ["/data/codex/bin/codex_androidtv", "755", 0],
-  "payload/bin/codex_webos": ["/data/codex/bin/codex_webos", "755", 0],
   "payload/bin/codex_usbeth": ["/data/codex/bin/codex_usbeth", "755", 0],
   "payload/bin/plugin-service": ["/data/codex/bin/plugin-service", "755", 1],
   "payload/activity/codexactivity.lua": ["/pkg/codexactivity/codexactivity.lua", "644", 1],
@@ -45,7 +44,8 @@ const HUB_FILES = {
   "payload/scripts/offline_egress_guard.sh": ["/data/codex/offline_egress_guard.sh", "755", 1],
   "payload/scripts/recovery_ap.sh": ["/data/codex/recovery_ap.sh", "755", 1],
   "payload/scripts/androidtv_service.sh": ["/data/codex/androidtv_service.sh", "755", 1],
-  "payload/scripts/webos_service.sh": ["/data/codex/webos_service.sh", "755", 1],
+  "payload/scripts/bundled_plugins.sh": ["/data/codex/bundled_plugins.sh", "755", 1],
+  "payload/plugins/com.melodious.webos.stamp": ["/data/codex/plugins/bundled/com.melodious.webos.stamp", "644", 1],
   "payload/androidtv/input-presets.json": ["/data/codex/androidtv-input-presets.json", "644", 1],
   "payload/scripts/usb_eth_service.sh": ["/data/codex/usb_eth_service.sh", "755", 1],
   "payload/modules/usb-net/r8152.ko": ["/data/codex/modules/usb-net/r8152.ko", "644", 1],
@@ -62,6 +62,13 @@ const HUB_INVENTORY_FILES = new Set(["payload/bin/MANIFEST.txt", "payload/bin/FI
 // Run by the installers from the hub's RAM staging folder; never installed
 // and not used here. Must match HUB_INSTALLER_HELPERS in tools/releases/release.py.
 const HUB_INSTALLER_HELPERS = new Set(["payload/helpers/codex_flash_free"]);
+// First-party device plugins (MPK1). Not installed as files: when a stamp in
+// HUB_FILES changes, the update sends these to the hub's RAM staging folder and
+// runs bundled_plugins.sh, which installs them with plugin-service --ensure and
+// retires the daemon they replace. Must match HUB_PLUGIN_PACKAGES in
+// tools/releases/release.py.
+const HUB_PLUGIN_PACKAGES = new Set(["payload/plugins/com.melodious.webos.mpk"]);
+const PLUGIN_STAMP_SUFFIX = ".stamp";
 // Build-time patch inputs that release.py ships inside the hub zip (used by
 // install_webui.py to patch hal; the desktop path installs the prebuilt hal
 // binaries from HUB_FILES and does not consume these). They must be accepted,
@@ -162,11 +169,12 @@ async function unpackHubZip(zipPath, version) {
     const contents = {};
     for (const rel of files) contents[rel] = fs.readFileSync(path.join(top, rel));
     for (const rel of files) {
-      if (!HUB_FILES[rel] && !HUB_INVENTORY_FILES.has(rel) && !HUB_INSTALLER_HELPERS.has(rel) && !HUB_PATCH_INPUTS.has(rel)) {
+      if (!HUB_FILES[rel] && !HUB_INVENTORY_FILES.has(rel) && !HUB_INSTALLER_HELPERS.has(rel) && !HUB_PATCH_INPUTS.has(rel) &&
+          !HUB_PLUGIN_PACKAGES.has(rel)) {
         throw new HubUpdateError(`The hub zip has ${rel}, which this app doesn't know how to install. Update this app first.`);
       }
     }
-    const missing = Object.keys(HUB_FILES).filter((rel) => !contents[rel]);
+    const missing = [...Object.keys(HUB_FILES), ...HUB_PLUGIN_PACKAGES].filter((rel) => !contents[rel]);
     if (missing.length) {
       throw new HubUpdateError(
         `This hub zip is older than this app (or incomplete) and is missing files this version requires: ${missing.join(", ")}. Use a hub zip matching this app's version.`
@@ -185,6 +193,7 @@ async function unpackHubZip(zipPath, version) {
         const [dest, mode, reboot] = HUB_FILES[rel];
         return { rel, dest, mode, reboot, body: contents[rel], md5: md5(contents[rel]), name: rel.replace(/\//g, "_") };
       }),
+      plugins: [...HUB_PLUGIN_PACKAGES].map((rel) => ({ rel, name: path.posix.basename(rel), body: contents[rel] })),
     };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -274,12 +283,16 @@ async function updateHub({
   let canRemoveStage = true;
   try {
     let files;
+    let plugins = [];
     if (payload) {
       files = payload.files;
+      plugins = payload.plugins || [];
     } else {
       onStep("Downloading the hub software from GitHub…");
       const zip = await downloadVerified({ release, name: `melodious-hub-${target}.zip`, dir: work, fetchImpl, allowUrl, userAgent });
-      files = await readHubPayload(zip, target);
+      const unpacked = await unpackHubZip(zip, target);
+      files = unpacked.files;
+      plugins = unpacked.plugins;
     }
 
     onStep("Connecting to the hub…");
@@ -318,6 +331,12 @@ async function updateHub({
 
     onStep(`Sending ${changed.length} file${changed.length === 1 ? "" : "s"} to the hub…`);
     for (const f of changed) await ssh(`cat > ${stage}/files/${f.name}`, { input: f.body });
+    // A changed stamp means the hub's first-party plugin is not this release's: send the
+    // package(s) to RAM for bundled_plugins.sh (they are never written to flash).
+    if (changed.some((f) => f.rel.endsWith(PLUGIN_STAMP_SUFFIX))) {
+      await ssh(`mkdir ${stage}/plugins`);
+      for (const pkg of plugins) await ssh(`cat > ${stage}/plugins/${pkg.name}`, { input: pkg.body });
+    }
     const plan = changed.map((f) => `${f.md5} ${f.mode} ${f.reboot} ${f.name} ${f.dest}`).join("\n") + "\n";
     await ssh(`cat > ${stage}/plan`, { input: Buffer.from(plan) });
 
@@ -383,4 +402,4 @@ async function updateHub({
   }
 }
 
-module.exports = { DROPBEAR_BUILDS, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, findHubKey, readHubPayload, readLocalHubZip, unzipCommand, updateHub };
+module.exports = { DROPBEAR_BUILDS, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HUB_PLUGIN_PACKAGES, HubUpdateError, changedFiles, defaultSshPath, findHubKey, readHubPayload, readLocalHubZip, unzipCommand, updateHub };

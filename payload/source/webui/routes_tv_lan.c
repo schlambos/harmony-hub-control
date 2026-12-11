@@ -1,6 +1,8 @@
 #include "config_paths.h"
 #include "routes_tv_lan.h"
 #include "routes_ble.h"
+#include "../plugins/proto.h"
+#include "../plugins/wire.h"
 #include "engine.h"
 #include "http.h"
 #include "io.h"
@@ -913,69 +915,132 @@ void render_androidtv_presets(int fd) {
     free(buf);
 }
 
-/* codex_webos: native LG webOS TV daemon, on 127.0.0.1:8096 only. The web app's
-   /api/webos/... routes are relayed to it; pairing client-keys never leave the daemon. */
-#define WEBOS_DAEMON_PORT 8096
+/* The LG webOS TV worker is the device plugin com.melodious.webos, run by
+   plugin-service. The web app's /api/webos/... routes keep the request and
+   response shapes they always had; each is one RPC on the service's root-only
+   control socket. Pairing client-keys never leave the plugin vault: the worker
+   answers with paired: true|false only. The engine's own commands never come
+   through here: they POST to plugin-service's compatibility port. */
+#define WEBOS_PLUGIN_ID "com.melodious.webos"
 #define WEBOS_REPLY_MAX 32768
+#define WEBOS_PARAMS_MAX 4096
 
-static void webos_relay(int fd, const char *method, const char *path, const char *req_body, size_t body_len) {
-    struct sockaddr_in addr;
-    struct timeval tv = {4, 0};
-    char head[384], *reply = NULL, *body;
-    size_t got = 0;
-    int sock = -1, n;
-    FILE *f;
-    reply = (char *)malloc(WEBOS_REPLY_MAX + 1);
-    if (!reply) goto unavailable;
-    sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) goto unavailable;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(WEBOS_DAEMON_PORT);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) goto unavailable;
-    n = snprintf(head, sizeof(head),
-        "%s %s HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
-        "Content-Length: %u\r\n\r\n", method, path, (unsigned)body_len);
-    if (n <= 0 || (size_t)n >= sizeof(head)) goto unavailable;
-    if (send(sock, head, (size_t)n, MSG_NOSIGNAL) != n) goto unavailable;
-    if (body_len && send(sock, req_body, body_len, MSG_NOSIGNAL) != (ssize_t)body_len) goto unavailable;
-    for (;;) {
-        ssize_t r = recv(sock, reply + got, WEBOS_REPLY_MAX - got, 0);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        got += (size_t)r;
-        if (got >= WEBOS_REPLY_MAX) break;
-    }
-    reply[got] = 0;
-    body = strstr(reply, "\r\n\r\n");
-    if (!body || body[4] != '{') goto unavailable;
-    f = send_json_start(fd, "200 OK");
+static void webos_unavailable(int fd) {
+    FILE *f = send_json_start(fd, "503 Service Unavailable");
     if (f) {
-        fputs(body + 4, f);
-        fputc('\n', f);
-        fclose(f);
-    }
-    close(sock);
-    free(reply);
-    return;
-unavailable:
-    if (sock >= 0) close(sock);
-    free(reply);
-    f = send_json_start(fd, "503 Service Unavailable");
-    if (f) {
-        fputs("{\"ok\":false,\"error\":\"The hub's LG webOS TV service (codex_webos) isn't answering. "
+        fputs("{\"ok\":false,\"error\":\"The hub's LG webOS TV plugin isn't answering. "
             "Restart the hub; if it keeps happening, reinstall Melodious.\"}\n", f);
         fclose(f);
     }
 }
 
+/* Run one RPC and write the legacy reply. A worker result {...} becomes
+   {"ok":true,...}; a worker error becomes {"ok":false,"error":"<message>"}.
+   cmd_only collapses a success to exactly {"ok":true}. */
+static void webos_rpc(int fd, const char *method, const char *params, unsigned timeout_ms, int cmd_only) {
+    char *request = malloc(WEBOS_PARAMS_MAX + 512), *reply = malloc(WEBOS_REPLY_MAX + 1);
+    size_t reply_len = 0, rlen = 0;
+    const char *raw = NULL;
+    FILE *f;
+    int n;
+    if (!request || !reply) goto unavailable;
+    n = snprintf(request, WEBOS_PARAMS_MAX + 512,
+        "{\"op\":\"rpc\",\"plugin\":\"%s\",\"method\":\"%s\",\"params\":%s,\"timeoutMs\":%u}",
+        WEBOS_PLUGIN_ID, method, params, timeout_ms);
+    if (n <= 0 || n >= WEBOS_PARAMS_MAX + 512) goto unavailable;
+    if (plugin_ctl_call(PLUGIN_CONTROL_SOCKET, request, (size_t)n, reply, WEBOS_REPLY_MAX,
+                        &reply_len, (int)timeout_ms + 1000) != 0) goto unavailable;
+    if (plugin_json_raw_field(reply, reply_len, "result", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        if (cmd_only || rlen == 2) fputs("{\"ok\":true}", f);
+        else {
+            fputs("{\"ok\":true,", f);
+            fwrite(raw + 1, 1, rlen - 1, f);
+        }
+        fputc('\n', f);
+        fclose(f);
+    } else if (plugin_json_raw_field(reply, reply_len, "error", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        char message[200] = "";
+        if (plugin_json_text(raw, rlen, "message", message, sizeof(message)) != 0 || !message[0]) goto unavailable;
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        fputs("{\"ok\":false,\"error\":", f);
+        json_write_string(f, message);
+        fputs("}\n", f);
+        fclose(f);
+    } else {
+        goto unavailable;
+    }
+    goto done;
+unavailable:
+    webos_unavailable(fd);
+done:
+    free(request);
+    free(reply);
+}
+
+/* A client-supplied string as a quoted JSON value for a request we build. */
+static int webos_quote(char *out, size_t cap, size_t *pos, const char *text) {
+    return plugin_json_append_str(out, cap, pos, text);
+}
+
 void render_webos_proxy(int fd, const struct request *req, const char *method, const char *path) {
     size_t body_len = req->body ? req->body_len : 0;
-    if (body_len > 4096) body_len = 4096;
-    webos_relay(fd, method, path, req->body, body_len);
+    char params[WEBOS_PARAMS_MAX + 1], a[80], b[200];
+    size_t pos = 0;
+    (void)method;
+    if (body_len > WEBOS_PARAMS_MAX) body_len = WEBOS_PARAMS_MAX;
+    if (!strcmp(path, "/status")) {
+        webos_rpc(fd, "state.get", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/status")) {
+        webos_rpc(fd, "pair.status", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/cancel")) {
+        webos_rpc(fd, "pair.cancel", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/start") || !strcmp(path, "/save")) {
+        /* The request body is the worker's own parameter object: id, host, mac,
+           name, proto, wsPort, wssPort. A body that isn't an object is an empty one. */
+        const char *p = req->body;
+        while (body_len && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) { p++; body_len--; }
+        if (!body_len || *p != '{') { memcpy(params, "{}", 3); }
+        else { memcpy(params, p, body_len); params[body_len] = '\0'; }
+        webos_rpc(fd, !strcmp(path, "/save") ? "settings.apply" : "pair.start", params, 4000, 0);
+    } else if (!strcmp(path, "/cmd")) {
+        a[0] = b[0] = '\0';
+        if (req->body) {
+            (void)plugin_json_text(req->body, body_len, "device", a, sizeof(a));
+            (void)plugin_json_text(req->body, body_len, "command", b, sizeof(b));
+        }
+        if (plugin_buf_printf(params, sizeof(params), &pos, "{\"deviceId\":") != 0 ||
+            webos_quote(params, sizeof(params), &pos, a) != 0 ||
+            plugin_buf_printf(params, sizeof(params), &pos, ",\"commandId\":") != 0 ||
+            webos_quote(params, sizeof(params), &pos, b) != 0 ||
+            plugin_buf_printf(params, sizeof(params), &pos,
+                ",\"phase\":\"fire\",\"deadlineMs\":1500,\"configuration\":{}}") != 0) {
+            webos_unavailable(fd);
+            return;
+        }
+        webos_rpc(fd, "send", params, 1500, 1);
+    } else if (!strcmp(path, "/refresh") || !strcmp(path, "/forget")) {
+        a[0] = '\0';
+        if (req->body) (void)plugin_json_text(req->body, body_len, "id", a, sizeof(a));
+        if (plugin_buf_printf(params, sizeof(params), &pos, "{") != 0 ||
+            (!strcmp(path, "/refresh") &&
+             plugin_buf_printf(params, sizeof(params), &pos, "\"action\":\"refresh_choices\",") != 0) ||
+            plugin_buf_printf(params, sizeof(params), &pos, "\"deviceId\":") != 0 ||
+            webos_quote(params, sizeof(params), &pos, a) != 0 ||
+            plugin_buf_printf(params, sizeof(params), &pos, "}") != 0) {
+            webos_unavailable(fd);
+            return;
+        }
+        webos_rpc(fd, !strcmp(path, "/refresh") ? "action" : "unpair", params, 4000, 0);
+    } else {
+        FILE *f = send_json_start(fd, "200 OK");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"unknown request\"}\n", f);
+            fclose(f);
+        }
+    }
 }
 
 /* One device's Touch screen: deviceId, remove/dryRun, and optional hardKeys

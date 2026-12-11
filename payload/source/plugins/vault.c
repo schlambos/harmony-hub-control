@@ -58,19 +58,25 @@ int plugin_vault_dir(const char *root, const char *plugin, char *out, size_t cap
     return 0;
 }
 
-static int check_flash_floor(const char *dir, size_t incoming)
+int plugin_replaces_legacy_daemon(const char *plugin)
+{
+    return plugin && (strcmp(plugin, "com.melodious.webos") == 0 ||
+                      strcmp(plugin, "com.melodious.androidtv") == 0);
+}
+
+static int check_flash_floor(const char *dir, size_t incoming, uint64_t floor)
 {
     const char *env = getenv("MELODIOUS_TEST_FLASH_FREE");
     struct statvfs vfs;
     uint64_t avail;
     if (env && env[0]) {
         uint64_t mocked = strtoull(env, NULL, 10);
-        if (mocked < PLUGIN_FLASH_FLOOR + incoming) return -ENOSPC;
+        if (mocked < floor + incoming) return -ENOSPC;
         return 0;
     }
     if (statvfs(dir, &vfs) != 0) return -errno;
     avail = (uint64_t)vfs.f_bavail * (uint64_t)(vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize);
-    if (avail < PLUGIN_FLASH_FLOOR + (uint64_t)incoming) return -ENOSPC;
+    if (avail < floor + (uint64_t)incoming) return -ENOSPC;
     return 0;
 }
 
@@ -177,7 +183,9 @@ int plugin_vault_set(const char *root, const char *plugin, const char *key,
     if ((rc = ensure_parents_for_vault(root, plugin, vdir, sizeof(vdir))) != 0) return rc;
     used = vault_usage_excluding(vdir, key);
     if (used + len > PLUGIN_VAULT_QUOTA_MAX) return -EFBIG;
-    if ((rc = check_flash_floor(vdir, len)) != 0) return rc;
+    if ((rc = check_flash_floor(vdir, len,
+                                plugin_replaces_legacy_daemon(plugin) ? PLUGIN_VAULT_SWAP_MARGIN
+                                                                      : PLUGIN_FLASH_FLOOR)) != 0) return rc;
     if (snprintf(path, sizeof(path), "%s/%s", vdir, key) >= (int)sizeof(path)) return -ENAMETOOLONG;
     return atomic_write_file(vdir, path, data ? data : (const unsigned char *)"", len, 0600);
 }

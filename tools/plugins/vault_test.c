@@ -96,7 +96,21 @@ int main(void)
     setenv("MELODIOUS_TEST_FLASH_FREE", "1024", 1);
     rc = plugin_vault_set(root, "com.example.one", "refused", (const unsigned char *)"x", 1);
     CHECK(rc == -ENOSPC, "a hub below the flash floor refuses new records");
+    /* Hub 1 had about 1,272 KiB free. A third-party plugin is held to the 1,536 KiB
+     * floor there; the first-party plugins that replace a legacy daemon are not,
+     * because the daemon they replace always saved its own store with no floor. */
+    setenv("MELODIOUS_TEST_FLASH_FREE", "1302528", 1); /* 1,272 KiB */
+    rc = plugin_vault_set(root, "com.example.one", "tight", (const unsigned char *)"x", 1);
+    CHECK(rc == -ENOSPC, "a third-party plugin still needs the floor at 1,272 KiB free");
+    CHECK(!plugin_replaces_legacy_daemon("com.example.one") && plugin_replaces_legacy_daemon("com.melodious.webos") &&
+          plugin_replaces_legacy_daemon("com.melodious.androidtv"), "only the two bundled replacements are exempt");
+    rc = plugin_vault_set(root, "com.melodious.webos", "tvs.tsv", (const unsigned char *)"tv\tdata\n", 8);
+    CHECK(rc == 0, "the webOS plugin saves its TVs at 1,272 KiB free");
+    setenv("MELODIOUS_TEST_FLASH_FREE", "20000", 1); /* under the 32 KiB margin */
+    rc = plugin_vault_set(root, "com.melodious.webos", "tvs.tsv", (const unsigned char *)"tv\tdata\n", 8);
+    CHECK(rc == -ENOSPC, "even the webOS plugin refuses when almost nothing is left");
     unsetenv("MELODIOUS_TEST_FLASH_FREE");
+    plugin_vault_delete(root, "com.melodious.webos", "tvs.tsv");
     plugin_vault_delete(root, "com.example.one", "big");
 
     /* -- webOS legacy migration -------------------------------------------------- */
