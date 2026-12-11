@@ -70,10 +70,9 @@ HUB_FILES = {
     "payload/scripts/ble_service.sh": ("/data/codex/ble_service.sh", "755", 3),
     "payload/scripts/hubd_service.sh": ("/data/codex/hubd_service.sh", "755", 3),
     "payload/scripts/codex_breadcrumb.sh": ("/data/codex/codex_breadcrumb.sh", "755", 3),
-    # Launched by init.sh / usb_eth_service.sh (6.18 port policy); the
-    # installers do not yet list it as a candidate (see the drift test's
-    # INSTALLER_GAP_FILES), but the hub zip ships it so a release manifest
-    # never silently drops a file the boot scripts expect.
+    # Launched by init.sh / usb_eth_service.sh (6.18 port policy) at
+    # /data/codex/usb_port_service.sh; both installers install it, and the
+    # drift test requires that of every entry here.
     "payload/scripts/usb_port_service.sh": ("/data/codex/usb_port_service.sh", "755", 3),
     "payload/scripts/bundled_plugins.sh": ("/data/codex/bundled_plugins.sh", "755", 3),
     # The stamp says which first-party plugin package this hub has installed. When it

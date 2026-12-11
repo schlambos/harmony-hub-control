@@ -1537,6 +1537,58 @@ class PythonInstallerFirstInstall(unittest.TestCase):
         self.assertNotIn(self.BLOCKER, self.hub.fs)
 
 
+class PythonInstallerUsbPortService(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] a fresh install puts /data/codex/usb_port_service.sh
+    on the hub, executable, so init.sh's `-x` guard runs it.
+
+    Without it a hub installed from next has no USB port service at all: on
+    Linux 6.18 that silently disables USB host mode, the 5 GHz dongle, the
+    BLE dongle and 6.18 USB Ethernet (hub-update.js shipped the script; the
+    installers did not)."""
+
+    DEST = "/data/codex/usb_port_service.sh"
+
+    def setUp(self):
+        self.hub = FakeHub()
+        self.harness = InstallerHarness(self.hub)
+        self.addCleanup(self.harness.close)
+
+    def test_fresh_install_writes_the_script_executable(self):
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr or stdout)
+        entry = self.hub.fs[self.DEST]
+        self.assertEqual(entry["mode"], "755")
+        self.assertEqual(
+            md5_bytes(entry["data"]),
+            md5_bytes((INST.PAYLOAD / "scripts" / "usb_port_service.sh").read_bytes()),
+        )
+        self.assertIn(self.DEST, install_file_dests(self.hub, rollback=False))
+
+    def test_installed_mode_passes_init_sh_executable_check(self):
+        """init.sh starts the service only when the installed file is -x."""
+        code, _stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr)
+        entry = self.hub.fs[self.DEST]
+        init = (INST.PAYLOAD / "scripts" / "init.sh").read_text(encoding="utf-8")
+        self.assertIn(f"[ -x {self.DEST} ]", init)
+        with tempfile.TemporaryDirectory() as tmp:
+            installed = Path(tmp) / "usb_port_service.sh"
+            installed.write_bytes(entry["data"])
+            installed.chmod(int(entry["mode"], 8))
+            probe = subprocess.run(
+                ["/bin/sh", "-c", 'if [ -x "$1" ]; then echo executable; else echo not-executable; fi',
+                 "sh", str(installed)],
+                capture_output=True, text=True, check=True,
+            )
+        self.assertEqual(probe.stdout.strip(), "executable")
+
+    def test_payload_copy_is_executable_in_the_repo(self):
+        """The shipped script carries its own execute bit (git 100755)."""
+        script = INST.PAYLOAD / "scripts" / "usb_port_service.sh"
+        self.assertTrue(os.access(script, os.X_OK))
+        self.assertTrue(os.access(INST.PAYLOAD / "scripts" / "ble_service.sh", os.X_OK))
+
+
 class PythonInstallerSavedHubId(unittest.TestCase):
     """[PYTHON BEHAVIORAL] resolve_saved_hub_id takes only the ID saved for this host.
 

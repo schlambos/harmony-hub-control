@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -512,20 +513,16 @@ class Kernel6AndSourcesTest(ReleaseToolTest):
 
 
 class HubFilesDriftTest(unittest.TestCase):
-    """release.py HUB_FILES vs install_webui.py and payload_bin_inventory.mjs.
+    """release.py HUB_FILES vs install_webui.py, install_webui.ps1 and
+    payload_bin_inventory.mjs.
 
-    Installer candidates are parsed from install_webui.py itself: the
-    MANIFEST-driven bin loop, every explicit Candidate(local=...) in
-    build_inventory, and GATE_SCRIPT_SPECS (the turn-off bootstrap list,
-    which is how hubd_service.sh reaches a hub today).
+    Every HUB_FILES entry must be a file build_inventory installs on a normal
+    run: the MANIFEST-driven bin loop or an explicit Candidate(local=...).
+    GATE_SCRIPT_SPECS is deliberately NOT counted as coverage: it only
+    uploads a script on the --turn-off bootstrap path, so a file listed
+    there alone never reaches a freshly installed hub (that is how
+    hubd_service.sh and usb_port_service.sh were both missed).
     """
-
-    # payload/scripts/usb_port_service.sh is launched by init.sh and
-    # usb_eth_service.sh at /data/codex/usb_port_service.sh, but neither
-    # installer lists it as a candidate yet. HUB_FILES ships it (above) so
-    # the manifest never drops it; when an installer gains the candidate,
-    # delete this entry and the equality below must still hold.
-    INSTALLER_GAP_FILES = {"payload/scripts/usb_port_service.sh"}
 
     def setUp(self):
         self.root = Path(__file__).resolve().parents[2]
@@ -544,13 +541,14 @@ class HubFilesDriftTest(unittest.TestCase):
                 names.append(m.group(2))
         return names
 
-    def installer_payload_files(self):
+    @staticmethod
+    def _payload_of(segments: str) -> str:
+        return "payload/" + "/".join(re.findall(r'"([^"]+)"', segments))
+
+    def py_candidates(self):
+        """{payload rel: (dest, mode)} for every explicit build_inventory Candidate."""
         text = (self.root / "install_webui.py").read_text()
         found = {}
-
-        def payload_of(segments: str) -> str:
-            return "payload/" + "/".join(re.findall(r'"([^"]+)"', segments))
-
         # A destination may be a module-level string constant (for example
         # BUNDLED_PLUGIN_STAMP) instead of a literal: resolve it from the file.
         consts = dict(re.findall(r'^([A-Z][A-Z0-9_]*) = "([^"]+)"$', text, re.M))
@@ -560,20 +558,36 @@ class HubFilesDriftTest(unittest.TestCase):
         for literal, const, mode, segments in cand.findall(text):
             dest = literal or consts.get(const)
             self.assertIsNotNone(dest, f"installer constant {const} not found")
-            found[payload_of(segments)] = (dest, mode)
-        gate = re.compile(
-            r'\(\s*"([^"]+)"\s*,\s*"(\d+)"\s*,\s*"[^"]+"\s*,\s*PAYLOAD'
-            r'((?:\s*/\s*"[^"]+")+)', re.S)
-        for dest, mode, segments in gate.findall(text):
-            found.setdefault(payload_of(segments), (dest, mode))
+            found[self._payload_of(segments)] = (dest, mode)
+        return found
+
+    def ps1_candidates(self):
+        """The same map parsed from install_webui.ps1's Build-Inventory."""
+        text = (self.root / "install_webui.ps1").read_text()
+        found = {}
+        # Same constant resolution as py_candidates, for $BundledPluginStamp.
+        consts = dict(re.findall(r'^\$([A-Za-z][A-Za-z0-9_]*) = "([^"]+)"\r?$', text, re.M))
+        cand = re.compile(
+            r'New-Candidate\s+(?:"([^"]+)"|\$([A-Za-z][A-Za-z0-9_]*))\s+"(\d+)"\s+"[^"]+"\s+-Local\s+\(Join-Path \$Payload\s+"([^"]+)"\)')
+        for literal, var, mode, rel in cand.findall(text):
+            dest = literal or consts.get(var)
+            self.assertIsNotNone(dest, f"installer constant ${var} not found")
+            if "$" in dest or "$" in rel:
+                continue  # the MANIFEST-driven bin loop, covered by the inventory
+            found["payload/" + rel] = (dest, mode)
+        return found
+
+    def installer_payload_files(self):
+        found = dict(self.py_candidates())
         for name in self.inventory_install_names():
             found[f"payload/bin/{name}"] = (f"/data/codex/bin/{name}", "755")
         return found
 
     def test_hub_files_match_installer_and_inventory(self):
         installed = self.installer_payload_files()
-        self.assertEqual(set(installed), set(release.HUB_FILES) - self.INSTALLER_GAP_FILES,
-                         "installer/HUB_FILES drift (see INSTALLER_GAP_FILES)")
+        self.assertEqual(set(installed), set(release.HUB_FILES),
+                         "installer/HUB_FILES drift: a shipped file is not installed, "
+                         "or an installed file is not shipped")
         for rel, (dest, mode) in installed.items():
             want_dest, want_mode, _tier = release.HUB_FILES[rel]
             self.assertEqual((want_dest, want_mode), (dest, mode), rel)
@@ -585,11 +599,50 @@ class HubFilesDriftTest(unittest.TestCase):
         hub_bins = {rel.split("/", 2)[-1] for rel in release.HUB_FILES if rel.startswith("payload/bin/")}
         self.assertEqual(inv, hub_bins)
 
-    def test_installer_gap_is_exactly_the_documented_file(self):
-        gap = set(release.HUB_FILES) - set(self.installer_payload_files())
-        self.assertEqual(gap, self.INSTALLER_GAP_FILES)
-        self.assertEqual(release.HUB_FILES["payload/scripts/usb_port_service.sh"],
-                         ("/data/codex/usb_port_service.sh", "755", 3))
+    def test_powershell_installer_installs_the_same_files(self):
+        """install_webui.ps1's candidate list is the same set, dest and mode."""
+        self.assertEqual(self.ps1_candidates(), self.py_candidates())
+
+    def test_gate_script_specs_are_installed_by_the_normal_run(self):
+        """The --turn-off bootstrap list only refreshes files the installer ships."""
+        text = (self.root / "install_webui.py").read_text()
+        gate = re.compile(
+            r'\(\s*"([^"]+)"\s*,\s*"(\d+)"\s*,\s*"[^"]+"\s*,\s*PAYLOAD'
+            r'((?:\s*/\s*"[^"]+")+)', re.S)
+        specs = {self._payload_of(segments): (dest, mode)
+                 for dest, mode, segments in gate.findall(text)}
+        self.assertTrue(specs)
+        installed = self.installer_payload_files()
+        for rel, (dest, mode) in specs.items():
+            self.assertIn(rel, installed, f"GATE_SCRIPT_SPECS uploads {rel}, which no install run ships")
+            self.assertEqual(installed[rel], (dest, mode), rel)
+
+    def test_turn_off_bootstrap_paths_are_installed(self):
+        """Every path the turn-off helper bootstraps is a destination the installer writes."""
+        text = (self.root / "install_webui.py").read_text()
+        for name in ("BOOTSTRAP_ALWAYS", "BOOTSTRAP_IF_PRESENT"):
+            match = re.search(rf'^{name}="([^"]*)"', text, re.M)
+            self.assertIsNotNone(match, name)
+            dests = {dest for dest, _mode in self.installer_payload_files().values()}
+            for path in match.group(1).split():
+                self.assertIn(path, dests, f"{name} lists {path}, which no install run writes")
+
+    def test_every_installed_service_script_is_turn_off_gated(self):
+        """Each payload/scripts/*.sh the installers ship is in the turn-off
+        bootstrap list (ble_service.sh was missing, so the gate check never
+        refreshed it), and lands 755 under the post-install wiring."""
+        text = (self.root / "install_webui.py").read_text()
+        listed = set()
+        for name in ("BOOTSTRAP_ALWAYS", "BOOTSTRAP_IF_PRESENT"):
+            listed.update(re.search(rf'^{name}="([^"]*)"', text, re.M).group(1).split())
+        wiring = text.split("def post_install_wiring(self)", 1)[1].split("\n    def ", 1)[0]
+        for rel, (dest, mode) in self.installer_payload_files().items():
+            if not rel.startswith("payload/scripts/") or not rel.endswith(".sh"):
+                continue
+            self.assertIn(dest, listed, f"{rel} is installed but the turn-off helper never gates it")
+            self.assertEqual(mode, "755", rel)
+            self.assertIn(dest, wiring, f"{rel} is not chmod'ed by the post-install wiring")
+            self.assertTrue(os.access(self.root / rel, os.X_OK), f"{rel} has no execute bit in the repo")
 
 
 class StageGplSourcesTest(unittest.TestCase):
