@@ -34,6 +34,9 @@
 #   qemu_test.sh oneslot  one-slot mtd1 kexec trampoline -> SHA-256 stage-2 -> stock init (rw +
 #                         night mode + mtd2 stock untouched), missing/corrupt stage-2 no-panic
 #                         fault halt, previous fallback, and mtdflash header-last write
+#   qemu_test.sh factoryreset  Pair-held factory reset erases mtd4 only: the store on mtd5
+#                         (stage-2, module sets, boot pointers) survives and the next boot is
+#                         an ordinary 6.18 boot on a fresh data partition
 #   qemu_test.sh all      fs and rw; the recovery mode also needs the test-only binaries below
 #
 # BACKUP (read-only mount in docker.sh) holds mtd0.bin..mtd6.bin and SHA256SUMS.txt.
@@ -1104,8 +1107,96 @@ INIT
     echo 'RESULT oneslot_all=OK'
 }
 
-test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs legacy mmap layout
-    initramfs "$T/initramfs-hal" "$HERE/hal_test_init.sh" "$T/hal-initrd.cpio" \
+# Factory reset (Pair held at power-on): /init must erase mtd4 ONLY. Since #409 the stage-2
+# 6.18 kernel, the module sets and the boot pointers live on mtd5, so erasing mtd5 as Sprint 2
+# did left the one-slot loader with no stage-2: fault_halt (solid red LED), mtd1 still valid,
+# so U-Boot never fell back to mtd2, and the hub needed serial. Boot 1 runs the reset; boot 2
+# is an ordinary reboot that must come up in a fresh 6.18 install.
+test_factoryreset() {
+    local loader="$OUT_DIR/vmlinux-malta-loader" stage2_tar="$OUT_DIR/qemu-stage2.tar"
+    local base="$T/fr-base.bin" staged="$T/fr-staged.bin"
+    local after1="$T/fr-boot1.after" stage2_id dir cpio
+    local loader_qemu=("${QEMU[@]}")
+    local kargs="mem=64M console=ttyS1 $MTD_DATA_RW rdinit=/init"
+    local kargs_reset="$kargs factoryreset"
+    local secs="${BOOT_SECONDS:-110}"
+    # The marker is planted at the top level of mtd4, so after migration it would show up as
+    # /k6-factory-reset-marker, /data/... or /data/upper/... in the running system.
+    local gone='test ! -e /k6-factory-reset-marker && test ! -e /data/k6-factory-reset-marker && test ! -e /data/upper/k6-factory-reset-marker'
+
+    # Loud prerequisites, never a skip dressed as success (the #437 pattern).
+    [ -s "$KERNEL" ] || { echo "factoryreset: $KERNEL missing (run build.sh malta first)" >&2; return 1; }
+    [ -s "$BUSYBOX" ] || { echo "factoryreset: $BUSYBOX missing (run build.sh busybox first)" >&2; return 1; }
+    [ -s "$loader" ] || { echo "factoryreset: $loader missing (run build.sh malta-loader first)" >&2; return 1; }
+    [ -s "$stage2_tar" ] || { echo "factoryreset: $stage2_tar missing (run build.sh malta first)" >&2; return 1; }
+    [ -s "$OUT_DIR/qemu-modules.tar" ] || { echo "factoryreset: $OUT_DIR/qemu-modules.tar missing (run build.sh malta first)" >&2; return 1; }
+    [ -s "$OUT_DIR/k6-stage" ] || { echo "factoryreset: $OUT_DIR/k6-stage missing (run build.sh hub first)" >&2; return 1; }
+    stage2_id=$(cat "$OUT_DIR/qemu-stage2-id")
+    loader_qemu[${#loader_qemu[@]}-1]="$loader"
+    flash_image "$base"
+
+    # 1. A normal one-slot hub: module set + stage-2 on mtd5, and a marker on mtd4.
+    dir="$T/fr-prep" cpio="$T/fr-prep.cpio"
+    initramfs "$dir" "$HERE/factoryreset_fixture.sh" "$cpio" \
+        sh mount umount mkdir rm cp cat grep awk df sync sleep ln realpath mktemp flock rmdir mv printf
+    mkdir -p "$dir/fixture/sets" "$dir/fixture/stage2"
+    cp "$OUT_DIR/k6-stage" "$HERE/../tools/stage-module-set.sh" "$HERE/../tools/stage-stage2.sh" "$dir/fixture/"
+    tar -C "$dir/fixture/sets" -xf "$OUT_DIR/qemu-modules.tar"
+    tar -C "$dir/fixture/stage2" -xf "$stage2_tar"
+    (cd "$dir" && find . | cpio -o -H newc --quiet) > "$cpio"
+    rm -f "$staged"
+    python3 "$HERE/qemu_run.py" --log "$R/fr-prep.log" --seconds 120 \
+        --finish-on "RESULT factoryreset_fixture=OK" --pmemsave "$FLASH_ADDR:0x1000000:$staged" -- \
+        "${QEMU[@]}" -serial null -serial stdio -initrd "$cpio" \
+        -device loader,file="$base",addr=$FLASH_ADDR,force-raw=on -append "$MEMORY $MTD_BOTH_RW"
+    guest_result factoryreset_fixture "$R/fr-prep.log"
+
+    # 2. Boot 1: the reset itself. It must erase the data partition and still hand over to
+    #    stock init; before the fix it erased mtd5 too and stopped in recovery.
+    rm -f "$after1"
+    python3 "$HERE/qemu_run.py" --log "$R/fr-boot1.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT fr_boot1_done=OK" \
+        --send '+18:\r' \
+        --send "+22:$gone && echo RESULT fr_data_erased=O\"\"K\r" \
+        --send "+26:echo RESULT fr_boot1_done=O\"\"K\r" \
+        --pmemsave "$FLASH_ADDR:0x1000000:$after1" -- \
+        "${loader_qemu[@]}" -serial null -serial stdio \
+        -device loader,file="$staged",addr=$FLASH_ADDR,force-raw=on -append "$kargs_reset"
+    grep -aF 'factory reset requested at boot: erasing data (mtd4) only' "$R/fr-boot1.log"
+    grep -aF 'factory reset done; booting into a fresh 6.18 install' "$R/fr-boot1.log"
+    grep -aF "k6-loader: verified active stage-2 $stage2_id" "$R/fr-boot1.log"
+    guest_result fr_data_erased "$R/fr-boot1.log"
+    guest_result fr_boot1_done "$R/fr-boot1.log"
+    # mtd5 (the store) must be byte-identical to the staged image: only mtd4 may change.
+    python3 - "$staged" "$after1" <<'PY' | tee -a "$R/fr-boot1.log"
+import sys
+a, b = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
+parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0xf0000), (0x1f0000, 0x400000),
+         (0x5f0000, 0x500000), (0xaf0000, 0x500000), (0xff0000, 0x10000)]
+changed = [i for i, (o, s) in enumerate(parts) if a[o:o + s] != b[o:o + s]]
+print(f"RESULT fr_changed_partitions={','.join(f'mtd{i}' for i in changed) or 'none'}")
+print(f"RESULT fr_only_data_changed={'OK' if changed == [4] else 'NO ' + str(changed)}")
+PY
+    grep -aq '^RESULT fr_only_data_changed=OK' "$R/fr-boot1.log"
+
+    # 3. Boot 2: an ordinary reboot. The loader must still verify stage-2 from mtd5 and the
+    #    hub must boot 6.18 on the fresh data partition (before the fix: safe fault halt).
+    python3 "$HERE/qemu_run.py" --log "$R/fr-boot2.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT fr_boot2_done=OK" \
+        --send '+18:\r' \
+        --send "+22:$gone && echo RESULT fr_still_fresh=O\"\"K\r" \
+        --send "+26:echo RESULT fr_boot2_done=O\"\"K\r" -- \
+        "${loader_qemu[@]}" -serial null -serial stdio \
+        -device loader,file="$after1",addr=$FLASH_ADDR,force-raw=on -append "$kargs"
+    grep -aF "k6-loader: verified active stage-2 $stage2_id" "$R/fr-boot2.log"
+    ! grep -aq 'entering safe fault halt' "$R/fr-boot2.log"
+    ! grep -aq 'Kernel panic' "$R/fr-boot1.log" "$R/fr-boot2.log"
+    guest_result fr_still_fresh "$R/fr-boot2.log"
+    guest_result fr_boot2_done "$R/fr-boot2.log"
+    echo 'RESULT factoryreset_all=OK'
+}
+
+test_hal() {  # stock hal with/without the libcrashlog preload, top-down vs legacy mmap layout    initramfs "$T/initramfs-hal" "$HERE/hal_test_init.sh" "$T/hal-initrd.cpio" \
         sh mount umount ls cat grep wc head tail dmesg uname sleep kill chroot mkdir pidof poweroff
     flash_image "$T/flash-hal.bin"
     timeout 600 "${QEMU[@]}" -serial stdio -initrd "$T/hal-initrd.cpio" \
@@ -1164,6 +1255,7 @@ case "${1:-all}" in
     wifi3) test_wifi3 ;;
     wifi5g) test_wifi5g ;;
     oneslot) test_oneslot ;;
+    factoryreset) test_factoryreset ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|factoryreset|all" >&2; exit 1 ;;
 esac

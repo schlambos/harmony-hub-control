@@ -538,16 +538,25 @@ static void load_recovery_serial(void)
 	usb_role_gadget();
 }
 
-/* Sprint 2 (A5): factory reset, the stock way. U-Boot appends "factoryreset" to the
- * command line while Pair is held at power-on; with CMDLINE_DTB_EXTEND that flag now
- * reaches us. Erase data (mtd4) and cache (mtd5) exactly as stock does, then stop in
- * recovery so the module store can be staged again before anything else boots. */
+/* Sprint 2 (A5) factory reset, scoped to the data partition.
+ *
+ * U-Boot appends "factoryreset" to the command line while Pair is held at power-on; with
+ * CMDLINE_DTB_EXTEND that flag reaches us. Sprint 2 erased mtd4 AND mtd5, the stock way.
+ * That was safe on the two-slot image, where the kernel lived in mtd1 and mtd2. Since
+ * #409 the one-slot loader (mtd1) finds the stage-2 6.18 kernel, the module sets and the
+ * boot pointers on mtd5: erasing mtd5 here leaves the loader with no stage-2, so it calls
+ * fault_halt() (solid red LED) and, because mtd1 is still valid, U-Boot never falls back
+ * to mtd2. The hub then needs serial to recover.
+ *
+ * So a factory reset erases mtd4 ONLY. mtd5 keeps the stage-2 kernel, the module sets
+ * and the boot pointers, and the caller mounts the fresh data partition and boots
+ * straight back into a fresh 6.18 install (see main()). */
 static void factory_reset(void)
 {
-	static const char *const parts[] = { "/dev/mtd4", "/dev/mtd5", NULL };
+	static const char *const parts[] = { "/dev/mtd4", NULL };
 	unsigned int i;
 
-	log_message("factory reset requested at boot: erasing data and cache (stock behaviour)");
+	log_message("factory reset requested at boot: erasing data (mtd4) only; mtd5 keeps stage-2 and the module sets");
 	umount2("/data", 0);
 	for (i = 0; parts[i]; i++) {
 		mtd_info_t info;
@@ -555,7 +564,7 @@ static void factory_reset(void)
 		int fd = open(parts[i], O_RDWR | O_CLOEXEC);
 
 		if (fd < 0 || ioctl(fd, MEMGETINFO, &info) < 0) {
-			log_message("factory reset: cannot open a partition; reset incomplete");
+			log_message("factory reset: cannot open the data partition; reset incomplete");
 			if (fd >= 0)
 				close(fd);
 			continue;
@@ -563,10 +572,10 @@ static void factory_reset(void)
 		erase.start = 0;
 		erase.length = info.size;
 		if (ioctl(fd, MEMERASE, &erase) < 0)
-			log_message("factory reset: erase failed on a partition");
+			log_message("factory reset: erase failed on the data partition");
 		close(fd);
 	}
-	log_message("factory reset done; stopping in recovery (stage the module set again)");
+	log_message("factory reset done; booting into a fresh 6.18 install");
 }
 
 static void mount_pstore(void)
@@ -784,7 +793,13 @@ int main(int argc, char **argv)
 	}
 	if (data_rw && boot_option("factoryreset")) {
 		factory_reset();
-		recovery_root(0, 0, 0, malta, cache_failed);
+		/* mtd4 is blank now: mount the fresh JFFS2 and carry on with the normal boot,
+		 * with the stage-2 kernel, the module sets and the boot pointers still on mtd5. */
+		data_mounted = data_rw = mount_data_rw();
+		if (!data_rw) {
+			log_message("factory reset: cannot mount the erased data partition; entering recovery");
+			recovery_root(0, 0, 0, malta, cache_failed);
+		}
 	}
 	restore = serial_restore || (data_rw && exists("/data/" RESTORE_REQUEST));
 	mount_required("tmpfs", "/ram", "tmpfs", 0, "mode=0700,size=12m");

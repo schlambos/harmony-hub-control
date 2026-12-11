@@ -105,8 +105,16 @@ One image (`harmony-hub-k6s2.uImage`, TAG `k6s2`) with:
   with `K6_STAGE_NS=1`, and an already-mounted stock `/cache` no longer
   aborts staging.
 - **A5 factory reset:** with U-Boot's `factoryreset` flag now reaching `/init`
-  (Pair held at power-on), it erases `mtd4` and `mtd5` the stock way and stops
-  in recovery so the module store can be staged again.
+  (Pair held at power-on), it erases **`mtd4` (`data`) only** and boots straight
+  back into a fresh 6.18 install. Sprint 2 erased `mtd4` *and* `mtd5` the stock
+  way; that was safe on the two-slot image, where the kernel lived in `mtd1` and
+  `mtd2`. Since #409 the stage-2 6.18 kernel, the module sets and the boot
+  pointers live on `mtd5`, so a Pair-hold factory reset on a one-slot hub erased
+  the running kernel: the loader found no stage-2 and called `fault_halt()` (red
+  LED), `mtd1` was still valid so U-Boot never fell back to `mtd2`, and the hub
+  needed serial to recover. QEMU: `qemu/qemu_test.sh factoryreset` (the reset,
+  then an ordinary reboot into 6.18 on a fresh data partition; it fails on the
+  Sprint 2 behaviour).
 - **A6 `/cache` in RAM:** `/init` mounts a tmpfs at `/cache` in the running
   system, so crash logs and OTA staging never write `mtd4`. USB storage, when
   present, is an additional sink offered by the storage service.
