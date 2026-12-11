@@ -305,6 +305,41 @@ static void test_killed_capture_takes_logread_with_it(void) {
 }
 #endif
 
+/* A daemon that cannot act on SIGTERM (here: stopped, so the signal stays
+ * pending) must still be force-stopped: no daemon, no logread, lock free,
+ * state at error. */
+static void test_forced_stop_kills_a_stuck_capture(void) {
+    struct remote_diag_capture c;
+    pid_t fake, daemon;
+    setenv("FAKE_LOGREAD_MODE", "silent", 1);
+    forget_run();
+    CHECK(remote_diag_capture_start(0) == 0, "start (forced-stop test)");
+    msleep(500);
+    fake = read_pid_file(fake_pid_file());
+    daemon = read_pid_file(REMOTE_DIAG_PID);
+    CHECK(alive(fake) && alive(daemon), "capture not running (forced-stop test)");
+    kill(daemon, SIGSTOP);
+    CHECK(remote_diag_capture_stop() == 0, "a stuck capture must be force-stopped");
+    CHECK(wait_dead(daemon, 3000), "the stuck capture is still running after a forced stop");
+    CHECK(wait_dead(fake, 3000), "logread is still running after a forced stop");
+    remote_diag_capture_status(&c);
+    CHECK(!c.running && strcmp(c.result, "error") == 0, "after a forced stop: running %d result %s", c.running, c.result);
+    CHECK(access(REMOTE_DIAG_PID, F_OK) != 0, "the pid file was left behind after a forced stop");
+    CHECK(wait_idle(1000), "the lock is still held after a forced stop");
+    /* Clean up after a failure above, so later tests start from nothing. */
+    if (alive(daemon)) {
+        kill(-daemon, SIGKILL);
+        kill(daemon, SIGCONT);
+        kill(daemon, SIGKILL);
+        wait_dead(daemon, 2000);
+    }
+    if (alive(fake)) {
+        kill(fake, SIGKILL);
+        wait_dead(fake, 2000);
+    }
+    unlink(REMOTE_DIAG_PID);
+}
+
 /* ---------------------------------------------------------------------- */
 /* The route                                                               */
 /* ---------------------------------------------------------------------- */
@@ -568,6 +603,7 @@ int main(void) {
 #ifdef __linux__
     test_killed_capture_takes_logread_with_it();
 #endif
+    test_forced_stop_kills_a_stuck_capture();
     test_route_idle();
     test_route_states();
     test_route_capture_roundtrip();

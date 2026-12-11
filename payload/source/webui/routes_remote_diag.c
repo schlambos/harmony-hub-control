@@ -342,8 +342,10 @@ int remote_diag_capture_stop(void) {
     if (pid) kill(pid, SIGTERM);
     rc = diag_wait_unlocked(lock_fd, 60);
     if (rc != 0 && pid) {
-        /* Its process group is the capture and its logread. */
+        /* Its process group is the capture and its logread; signal the
+           capture itself too, in case it is not its group's leader. */
         kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
         rc = diag_wait_unlocked(lock_fd, 40);
         if (rc == 0) {
             unlink(REMOTE_DIAG_PID);
@@ -392,6 +394,10 @@ int remote_diag_capture_start(int restart) {
         signal(SIGCHLD, SIG_DFL);
         grand = fork();
         if (grand != 0) _exit(grand < 0 ? 1 : 0);
+        /* Own process group (led by this pid, the one the pid file holds), so
+           the forced stop's kill(-pid, …) reaches the capture and its logread,
+           not the exited session leader's group. */
+        setpgid(0, 0);
         for (fd = 3; fd < 64; fd++) {
             if (fd != lock_fd) close(fd);
         }
