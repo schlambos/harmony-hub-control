@@ -17,10 +17,15 @@
   payload/helpers/codex_flash_free, run from the RAM staging tree and never
   installed; the preflight blocks (BLOCKED_CAPACITY) before writing anything
   when the changed files won't fit on the hub's compressing jffs2.
-  Changed files install as a two-phase commit: each is first written and
-  verified beside its destination as <dest>.codex-new (if flash fills up
+  Changed files normally install as a two-phase commit: each is first written
+  and verified beside its destination as <dest>.codex-new (if flash fills up
   anyway, every copy is removed and nothing live changed), then renamed into
-  place, codex_webui last. Unchanged files are left alone. Originals are
+  place, codex_webui last. When that peak does not fit the free flash, the
+  install switches to a sequential low-flash plan (#411): one file at a time
+  (write, verify, rename), the handoff backup in RAM during the install,
+  older backup generations pruned to the newest when still short, and a
+  file whose new copy alone does not fit freed first (its verified RAM
+  rollback copy already exists). Unchanged files are left alone. Originals are
   copied into RAM first so any later failure restores them with their
   observed modes. The dropbearmulti harmony-hub-root leaves (either build of
   our Dropbear) is hard-linked instead of copied.
@@ -215,6 +220,9 @@ $script:HarmonyNgRemove = [ordered]@{}
 
 # Dead legacy data cleanup, same constants and hub commands as install_webui.py.
 $BackupKeep = 3
+# Low-flash installs (#411) prune backups to the newest generation only,
+# and only when the sequential plan still does not fit without it.
+$LowFlashKeep = 1
 $ResourceBackupRoot = "/data/codex/resource-backups"
 $RepairRemoteMapsFlag = "/data/codex/repair_remote_maps"
 $BinDir = "/data/codex/bin"
@@ -1371,6 +1379,21 @@ $FlashWritten = 0
 $FlashRequired = 0
 $FlashReleased = 0
 $FlashNote = ""
+# Capacity plan chosen by Build-Plans (Set-InstallPlan): the normal
+# two-phase commit, or the sequential low-flash install (#411).
+$InstallMode = "two-phase"
+$HandoffOnFlash = $true
+$HandoffRamDir = ""
+$Tier2Dests = @()
+$PlanFits = $true
+$PlanPruneCredit = [long]0
+$PlanNeedsPrune = $false
+$PrunedToOne = $false
+$FlashShortfallBytes = [long]0
+$CopiesFlash = [long]0
+# Backup generations by kind from the last scan: kind -> oldest-first
+# (@{Path; Bytes; Files}); update-backups are never listed here.
+$BackupGensByKind = @{}
 # "preflight" when the measured check blocked, "phase1" when a copy failed.
 $CapacityStage = ""
 $RootToolStages = [System.Collections.ArrayList]::new()
@@ -2192,8 +2215,10 @@ function Get-LegacyCleanup() {
         }
         # update-backups generations are counted only, never removed.
     }
+    $script:BackupGensByKind = @{}
     foreach ($kind in $byKind.Keys) {
         $group = @($byKind[$kind] | Sort-Object)
+        $BackupGensByKind[$kind] = @($group | ForEach-Object { @{ Path = $_; Bytes = [long]$gens[$_].Bytes; Files = [long]$gens[$_].Files } })
         for ($i = 0; $i -lt [Math]::Max(0, $group.Count - $BackupKeep); $i++) {
             $gen = $group[$i]
             $LegacyItems.Add(@{ Class = "old_backup"; Path = $gen; Bytes = [long]$gens[$gen].Bytes; Files = [long]$gens[$gen].Files }) | Out-Null
@@ -2220,9 +2245,47 @@ function Get-LegacyCredit() {
     return $credit
 }
 
-function Remove-LegacyData() {
+function Get-PruneToOneItems() {
+    # Backup generations beyond the newest one per kind (low-flash only).
+    $items = @()
+    foreach ($kind in $BackupGensByKind.Keys) {
+        $gens = @($BackupGensByKind[$kind])
+        for ($i = 0; $i -lt [Math]::Max(0, $gens.Count - $LowFlashKeep); $i++) {
+            $items += @{ Class = "old_backup"; Path = [string]$gens[$i].Path; Bytes = [long]$gens[$i].Bytes; Files = [long]$gens[$i].Files }
+        }
+    }
+    return $items
+}
+
+function Get-PruneToOneCredit() {
+    # Estimated flash pruning backups to the newest generation frees; same
+    # conservative three-fifths-of-raw estimate as Get-LegacyCredit. A real
+    # run re-measures flash after removing them.
+    $credit = [long]0
+    foreach ($item in @(Get-PruneToOneItems)) { $credit += [long][Math]::Floor([long]$item.Bytes * 3 / 5) }
+    return $credit
+}
+
+function Remove-PruneToOne() {
+    # Remove every backup generation but the newest of each kind. Low-flash
+    # only (#411): the planner asks for this when the sequential install
+    # fits only with the space it frees. Goes through Remove-LegacyData,
+    # so every path is positively identified (Assert-Removable) and logged.
+    $items = @(Get-PruneToOneItems)
+    if ($items.Count -eq 0) { return [long]0 }
+    Info "Free flash is short for this install: keeping only the newest backup generation of each kind (older generations are removed below; download a backup from the web UI first if you need one)."
+    $script:PrunedToOne = $true
+    $script:LegacyItems = [System.Collections.ArrayList]::new()
+    foreach ($item in $items) { $LegacyItems.Add($item) | Out-Null }
+    # Remove-LegacyData rescans at the end, leaving $LegacyItems current.
+    Remove-LegacyData "Removing older backup generations (keeping the newest of each kind)"
+    $script:HandoffDirs.Clear()
+    foreach ($g in @($BackupGensByKind["handoff"])) { $HandoffDirs.Add([string]$g.Path) | Out-Null }
+}
+
+function Remove-LegacyData([string]$Title = "Removing dead legacy data (automatic cleanup)") {
     # Remove every positively identified dead-data item; log each one.
-    Step "Removing dead legacy data (automatic cleanup)"
+    Step $Title
     $removedBytes = [long]0
     foreach ($item in @($LegacyItems)) {
         $path = [string]$item.Path
@@ -2369,6 +2432,99 @@ function Build-Plans() {
     $margin = [long]0
     if ($copies -gt 0) { $margin = Get-FlashMargin $copies }
     $script:FlashRequired = $FlashWritten + $margin
+    $script:CopiesFlash = [long]$copies
+    Set-InstallPlan $copies $handoff
+}
+
+function Set-SequentialPlan([long]$AvailAtStart) {
+    # Greedy tier assignment for the one-file-at-a-time install, like
+    # install_webui.py: tier 1 writes the .codex-new beside the live file;
+    # tier 2 (replaces only) frees the old copy first (verified RAM
+    # rollback exists). Sets $SeqFits, $SeqTier2, $SeqRequired.
+    $script:SeqFits = $true
+    $script:SeqTier2 = @()
+    $script:SeqRequired = [long]0
+    $cursor = [long]$AvailAtStart
+    $netBefore = [long]0
+    foreach ($cand in (Get-ActiveCandidates)) {
+        $newCost = [long]0
+        if (-not $cand.LinkSource) { $newCost = [long]$cand.FlashBytes }
+        $oldFlash = [long]0
+        if ($cand.Action -eq "replace") {
+            $old = [long]$Probe[$cand.Dest]["size"]
+            $oldFlash = [long][Math]::Floor($cand.FlashBytes * $old / [Math]::Max($cand.Bytes, 1))
+        }
+        if ($newCost -eq 0) { $cursor += $oldFlash; $netBefore += $oldFlash; continue }
+        $need1 = $newCost + (Get-FlashMargin $newCost)
+        $tier2Ok = ($cand.Action -eq "replace")
+        $need2 = $need1
+        if ($tier2Ok) { $need2 = [Math]::Max(0, $newCost - $oldFlash) + (Get-FlashMargin $newCost) }
+        if ($cursor -ge $need1) {
+            $need = $need1
+        } elseif ($tier2Ok -and $cursor -ge $need2) {
+            $script:SeqTier2 += $cand.Dest
+            $need = $need2
+        } else {
+            $script:SeqFits = $false
+            $need = $need2
+            if ($tier2Ok) { $script:SeqTier2 += $cand.Dest }
+        }
+        $script:SeqRequired = [Math]::Max($SeqRequired, $need - $netBefore)
+        $netBefore += $oldFlash - $newCost
+        $cursor += $oldFlash - $newCost
+    }
+}
+
+function Set-InstallPlan([long]$Copies, [long]$HandoffFlash) {
+    # Choose the install execution for the measured free flash, like
+    # install_webui.py: two-phase as before; then sequential with the
+    # handoff on flash; then sequential with the handoff in RAM; then the
+    # same with older backups pruned to the newest generation (estimated
+    # here, actually removed and re-measured by a real run). No measured
+    # flash keeps the two-phase commit, exactly as before.
+    $script:InstallMode = "two-phase"
+    $script:HandoffOnFlash = $true
+    $script:Tier2Dests = @()
+    $script:PlanFits = $true
+    $script:PlanPruneCredit = [long]0
+    $script:PlanNeedsPrune = $false
+    $script:FlashShortfallBytes = [long]0
+    if ($null -eq $FlashAvail) { return }
+    if ((Get-ActiveCandidates).Count -eq 0) { return }
+    $credit = Get-LegacyCredit
+    $avail = [long]$FlashAvail
+    if (($avail + $credit) -ge $FlashRequired) { return }
+    Set-SequentialPlan ($avail + $credit - $HandoffFlash)
+    if ($SeqFits) {
+        $script:InstallMode = "sequential"
+        $script:Tier2Dests = @($SeqTier2)
+        $script:FlashRequired = $SeqRequired + $HandoffFlash
+        $script:FlashWritten = $Copies + $HandoffFlash
+        return
+    }
+    Set-SequentialPlan ($avail + $credit)
+    if ($SeqFits) {
+        $script:InstallMode = "sequential"
+        $script:HandoffOnFlash = $false
+        $script:Tier2Dests = @($SeqTier2)
+        $script:FlashRequired = $SeqRequired
+        $script:FlashWritten = $Copies
+        return
+    }
+    $pruneCredit = Get-PruneToOneCredit
+    Set-SequentialPlan ($avail + $credit + $pruneCredit)
+    $script:InstallMode = "sequential"
+    $script:HandoffOnFlash = $false
+    $script:Tier2Dests = @($SeqTier2)
+    $script:FlashRequired = $SeqRequired
+    $script:FlashWritten = $Copies
+    $script:PlanPruneCredit = $pruneCredit
+    if ($SeqFits) {
+        $script:PlanNeedsPrune = ($pruneCredit -gt 0)
+    } else {
+        $script:PlanFits = $false
+        $script:FlashShortfallBytes = [Math]::Max(0, $SeqRequired - ($avail + $credit + $pruneCredit))
+    }
 }
 
 function Get-FlashAfter() {
@@ -2380,15 +2536,23 @@ function Get-FlashAfter() {
 }
 
 function Get-FlashShortfall([long]$Credit = 0) {
-    # Bytes of flash missing for phase 1; 0 when enough or not measured.
+    # Bytes of flash missing for the chosen plan; 0 when it fits or free
+    # flash could not be measured. The planner already counted credits.
     if ($null -eq $FlashAvail) { return [long]0 }
-    return [long][Math]::Max(0, $FlashRequired - $FlashAvail - $Credit)
+    if ($PlanFits) { return [long]0 }
+    return [long][Math]::Max(1, $FlashShortfallBytes)
 }
 
 function Get-UpdateFlashNeed() {
-    # Flash a later codex_webui update needs while both copies exist.
+    # Flash a later codex_webui update needs: updates install one file at
+    # a time, freeing the old copy first when the new one alone does not
+    # fit, so only the growth over the copy on the hub now plus the
+    # margin is needed.
     $webui = $Candidates | Where-Object { $_.Dest -eq $WebuiDest } | Select-Object -First 1
-    return [long]($webui.FlashBytes + (Get-FlashMargin $webui.FlashBytes))
+    $old = [long]0
+    if ($Probe.Contains($WebuiDest)) { $old = [long]$Probe[$WebuiDest]["size"] }
+    $oldFlash = [long][Math]::Floor($webui.FlashBytes * $old / [Math]::Max($webui.Bytes, 1))
+    return [long]([Math]::Max(0, $webui.FlashBytes - $oldFlash) + (Get-FlashMargin $webui.FlashBytes))
 }
 
 function Count-BackupGenerations() {
@@ -2428,7 +2592,9 @@ function Set-Verdict() {
         $script:Verdict = $VerdictCapacity
         $script:CapacityStage = "preflight"
         $reason = "free flash $FlashAvail < estimated need $FlashRequired"
-        if ($credit -gt 0) { $reason += " (after about $credit freed by automatic legacy cleanup)" }
+        $freed = $credit + $PlanPruneCredit
+        if ($freed -gt 0) { $reason += " (after about $freed freed by automatic cleanup)" }
+        $reason += "; short by $FlashShortfallBytes bytes"
         $VerdictReasons.Add($reason) | Out-Null
     } else {
         $script:Verdict = $VerdictAllowed
@@ -2496,6 +2662,18 @@ function Show-PreflightReport() {
     KV "ram_free_bytes=$RamFreeBytes"
     KV "ram_required_bytes=$RamRequiredBytes"
     KV "flash_required_bytes=$FlashRequired"
+    KV "install_mode=$InstallMode"
+    $placement = "flash"
+    if (-not $HandoffOnFlash) { $placement = "ram" }
+    KV "handoff_placement=$placement"
+    if ($Tier2Dests.Count -gt 0) { KV "tier2_dests=$($Tier2Dests -join ',')" }
+    if ($PrunedToOne -or $PlanNeedsPrune) {
+        $p1 = "planned"
+        if ($PrunedToOne) { $p1 = "1" }
+        KV "low_flash_prune_to_one=$p1"
+        KV "low_flash_prune_credit_bytes=$PlanPruneCredit"
+    }
+    if ($FlashShortfallBytes -gt 0) { KV "flash_shortfall_bytes=$FlashShortfallBytes" }
     if ($null -ne $FlashAvail) {
         KV "flash_total_bytes=$FlashTotal"
         KV "flash_free_bytes=$FlashAvail"
@@ -2515,6 +2693,28 @@ function Show-FlashReport() {
     # stable contract.
     if ($null -eq $FlashAvail) {
         Info "Free flash couldn't be measured ($FlashNote): changed files (about $(Format-KB $FlashWritten) on flash) are written as $NewSuffix copies first, and the install stops with no live changes if flash fills up."
+    } elseif ($InstallMode -eq "sequential") {
+        Info "Flash: $(Format-KB $FlashAvail) free of $(Format-KB $FlashTotal). The changed files are replaced one at a time, so the install needs about $(Format-KB $FlashRequired) at its largest step (not every new copy at once)."
+        if (-not $HandoffOnFlash) {
+            Info "The handoff backup is kept in RAM during this install (no flash) and saved to the hub afterwards only if space then allows."
+        }
+        foreach ($dest in $Tier2Dests) {
+            Info "${dest}: its new copy alone is larger than the flash free at its step, so its old copy (already verified in RAM) is freed first, then the verified new copy is renamed in. The file is absent only inside that step, never partial; a power loss there leaves the hub running over SSH without it until this installer is run again."
+        }
+        if ($PrunedToOne) {
+            Info "Older backup generations were pruned to the newest one of each kind to free flash for this install (see removed_legacy lines)."
+        } elseif ($PlanNeedsPrune) {
+            Info "When this install runs it will prune older backup generations to the newest one of each kind, freeing about $(Format-KB $PlanPruneCredit)."
+        }
+        if ((Get-FlashShortfall) -gt 0 -and $SkipFlashCheck) {
+            Info "-SkipFlashCheck: installing anyway; the install stops and rolls back if flash fills up."
+        }
+        $after = Get-FlashAfter
+        Info "About $(Format-KB $after) will be free afterwards."
+        $updateNeed = Get-UpdateFlashNeed
+        if ($after -lt $updateNeed) {
+            Info "That is less than the $(Format-KB $updateNeed) a later web UI update needs. Free some space before updating (see the README)."
+        }
     } else {
         Info "Flash: $(Format-KB $FlashAvail) free of $(Format-KB $FlashTotal). The changed files need about $(Format-KB $FlashRequired) while old and new copies both exist (an estimate with a safety margin)."
         if ((Get-FlashShortfall) -gt 0 -and $SkipFlashCheck) {
@@ -2562,20 +2762,35 @@ function Show-Verdict() {
         Info "ALLOWED - validation and RAM headroom are sufficient for the selected mode."
         if ($PreflightOnly) {
             Info "Preflight-only complete: volatile staging will be removed; no persistent changes or service actions were performed."
+        } elseif ($InstallMode -eq "sequential") {
+            Info "Persistent install may proceed after this report: files are replaced one at a time ($NewSuffix copy, verify, rename; codex_webui last), with verified rollback copies in RAM throughout."
         } else {
             Info "Persistent install may proceed after this report ($NewSuffix copies, then same-directory renames)."
         }
     } elseif ($Verdict -eq $VerdictCapacity -and $CapacityStage -eq "preflight") {
         $free = [long]0
         if ($null -ne $FlashAvail) { $free = $FlashAvail }
-        Info "BLOCKED_CAPACITY - not enough free flash: about $(Format-KB $FlashRequired) needed, $(Format-KB $free) free. Nothing was installed."
+        Info "BLOCKED_CAPACITY - not enough free flash: about $(Format-KB $FlashRequired) needed, $(Format-KB $free) free (short by $(Format-KB $FlashShortfallBytes)). Nothing was installed."
         if ($LegacyItems.Count -gt 0) {
             Info "Automatic cleanup removed $(Format-KB (Get-LegacyCredit)) of dead legacy data and it still does not fit."
         }
-        if ($null -ne $MooseheadBytes) {
-            Info "The Harmony Hub Extender package at $ExtenderPackage ($(Format-KB $MooseheadBytes)) is a likely cause of the shortfall. See ""If the hub's flash is full"" in docs/INSTALL.md; don't delete it if you still use an Extender."
+        Info "Free at least $(Format-KB $FlashShortfallBytes) more flash, then run the installer again:"
+        $older = @(Get-PruneToOneItems)
+        $stepNo = 1
+        if ($older.Count -gt 0) {
+            $examples = ($older | Select-Object -First 3 | ForEach-Object { "rm -rf $($_.Path)" }) -join "; "
+            $more = ""
+            if ($older.Count -gt 3) { $more = "; ..." }
+            Info " $stepNo. Delete older Melodious backup generations over SSH, keeping the newest generation of each kind. Over SSH that is, for example: $examples$more. The installer does this itself when an install fits after pruning; while blocked it leaves your backups alone."
+        } else {
+            Info " $stepNo. Delete older Melodious backup generations over SSH, keeping the newest generation of each kind (under /data/codex/resource-backups and /data/codex-backups), after downloading a backup from the web UI if you want to keep one."
         }
-        Info "Otherwise free space on the hub, or pass -SkipFlashCheck to try anyway: the install still stops with no live changes if flash fills up."
+        $stepNo++
+        if ($null -ne $MooseheadBytes) {
+            Info " $stepNo. The Harmony Hub Extender package at $ExtenderPackage ($(Format-KB $MooseheadBytes)) is a likely cause of the shortfall. Back it up and remove it yourself only if you no longer use a Harmony Hub Extender (don't delete it if you still use an Extender); see ""If the hub's flash is full"" in docs/INSTALL.md."
+            $stepNo++
+        }
+        Info " $stepNo. Then run the installer again. Or pass -SkipFlashCheck to try anyway: the install still stops and rolls back to the previous software if flash fills up."
     } elseif ($Verdict -eq $VerdictCapacity) {
         Info "BLOCKED_CAPACITY - flash filled up while writing the new copies; they were removed and no live file changed."
     } elseif ($Verdict -eq $VerdictRollbackCapacity) {
@@ -2629,13 +2844,13 @@ function Add-RollbackCopies() {
     }
 }
 
-function Invoke-HandoffPrune() {
-    # Keep only the newest $HandoffKeep installer handoff generations. Only
+function Invoke-HandoffPrune([int]$Keep = $HandoffKeep) {
+    # Keep only the newest $Keep installer handoff generations. Only
     # installer-owned webui-handoff-<stamp> directories directly under
     # $HandoffRoot are ever removed; other backups are never touched.
-    Step "Pruning installer handoff backups (keeping newest $HandoffKeep)"
+    Step "Pruning installer handoff backups (keeping newest $Keep)"
     $sorted = @($HandoffDirs | Sort-Object)
-    $count = [Math]::Max(0, $sorted.Count - $HandoffKeep)
+    $count = [Math]::Max(0, $sorted.Count - $Keep)
     $pattern = '^' + [regex]::Escape($HandoffRoot) + '/webui-handoff-\d{8}-\d{6}$'
     for ($i = 0; $i -lt $count; $i++) {
         $path = $sorted[$i]
@@ -2646,10 +2861,19 @@ function Invoke-HandoffPrune() {
     if ($count -eq 0) { Info "nothing to prune" }
 }
 
-function New-HandoffBackup() {
-    Step "Creating bounded handoff backup"
+function New-HandoffBackup([string]$Root = $HandoffRoot) {
+    # Bounded handoff backup under $Root (default flash). With a root under
+    # the RAM staging tree this is the low-flash variant (#411): same
+    # contents, format, and budget, no flash used; Save-RamHandoff saves it
+    # to flash after a successful install when space allows. Returns the
+    # created directory path.
+    if ($Root -eq $HandoffRoot) {
+        Step "Creating bounded handoff backup"
+    } else {
+        Step "Creating bounded handoff backup (RAM, low-flash install)"
+    }
     # Sizes come from the BusyBox probe; the budget guard runs on the hub.
-    $cmd = "S=`$(date -u +%Y%m%d-%H%M%S); B=$HandoffRoot; " +
+    $cmd = "S=`$(date -u +%Y%m%d-%H%M%S); B=$Root; " +
         'I="$B/.incomplete-webui-handoff-$S"; ' +
         'mkdir -p "$B" || exit 1; mkdir "$I" || exit 1; tot=0; '
     foreach ($path in $HandoffRequiredPaths) {
@@ -2671,7 +2895,52 @@ function New-HandoffBackup() {
         if ($line.StartsWith("handoff=")) { $created = $line.Substring(8).Trim() }
     }
     if (-not $created) { throw "handoff directory rename did not complete" }
-    $HandoffDirs.Add($created) | Out-Null
+    if ($Root -eq $HandoffRoot) { $HandoffDirs.Add($created) | Out-Null }
+    return $created
+}
+
+function New-HandoffRam() {
+    # Handoff backup in the RAM staging tree (low-flash installs).
+    $script:HandoffRamDir = New-HandoffBackup "$Stage/handoff-backups"
+    KV "handoff_ram=$HandoffRamDir"
+}
+
+function Save-RamHandoff() {
+    # Save the RAM handoff backup to flash after a verified install. Best
+    # effort: the install has already succeeded, so failing to keep the
+    # backup only loses the extra manual-recovery copy.
+    if (-not $HandoffRamDir) { return }
+    try {
+        Measure-Flash
+        $est = [long]0
+        if ((Get-ActiveCandidates).Count -gt 0) { $est = [long][Math]::Floor($HandoffEstimate / 2) + 1024 }
+        if ($est -gt 0 -and $null -ne $FlashAvail -and $FlashAvail -lt ($est + (Get-FlashMargin $est))) {
+            KV "handoff_persisted=0"
+            Info "The handoff backup stayed in RAM only: about $(Format-KB ($est + (Get-FlashMargin $est))) of flash would be needed to keep it on the hub and $(Format-KB $FlashAvail) is free. The verified RAM rollback copies protected the install itself; they are gone now, as staging always is."
+            return
+        }
+        $cmd = "S=`$(date -u +%Y%m%d-%H%M%S); B=$HandoffRoot; " +
+            'I="$B/.incomplete-webui-handoff-$S"; ' +
+            'mkdir -p "$B" || exit 1; mkdir "$I" || exit 1; ' +
+            "cp -r $(Remote-Quote $HandoffRamDir)/* `"`$I/`" || { rm -rf `"`$I`"; exit 1; }; " +
+            'mv "$I" "$B/webui-handoff-$S" || { rm -rf "$I"; exit 1; }; ' +
+            'echo "handoff=$B/webui-handoff-$S"'
+        $out = Invoke-Remote $cmd $null 120000
+        $created = $null
+        foreach ($line in ($out.Trim() -split "`n")) {
+            if ($line.StartsWith("handoff=")) { $created = $line.Substring(8).Trim() }
+        }
+        if (-not $created) { throw "handoff directory rename did not complete" }
+        $HandoffDirs.Add($created) | Out-Null
+        KV "handoff_persisted=$created"
+        Info "RAM handoff backup saved to the hub at $created"
+        $keep = $HandoffKeep
+        if ($PrunedToOne) { $keep = $LowFlashKeep }
+        Invoke-HandoffPrune $keep
+    } catch {
+        KV "handoff_persisted=0"
+        Info "warning: the RAM handoff backup could not be kept on the hub ($($_.Exception.Message)); the install itself already succeeded and was verified."
+    }
 }
 
 function Remove-RootToolLeftovers() {
@@ -2756,6 +3025,62 @@ function Install-Sequence() {
         $shown = $cand.Bytes
         if ($cand.Linked) { $shown = $cand.LinkBytes }
         Info "installed dest=$($cand.Dest) mode=$($cand.Mode) bytes=$shown"
+    }
+}
+
+function Install-FilesSequentially() {
+    # Low-flash install (#411): replace one file at a time, codex_webui
+    # last. Per file: write and verify <dest>.codex-new, then rename it
+    # over. A tier-2 file first stops any running copy and frees the old
+    # file (its verified rollback copy is in RAM) and is marked done
+    # immediately, so any failure rolls every touched file back.
+    Step "Installing files one at a time (low-flash sequential install)"
+    foreach ($cand in (Get-ActiveCandidates)) {
+        $new = $cand.Dest + $NewSuffix
+        $NewCopies.Add($new) | Out-Null
+        if ($Tier2Dests -ccontains $cand.Dest) {
+            $base = $cand.Dest.Split('/')[-1]
+            Invoke-RemoteRc ("killall " + (Remote-Quote $base) + " 2>/dev/null || true") $null 30000 | Out-Null
+            $r = Invoke-RemoteRc ("rm -f " + (Remote-Quote $cand.Dest)) $null 30000
+            if ($r.Code -ne 0) { throw (New-Object InstallFailure "could not free $($cand.Dest) for its replacement: $($r.Err.Trim())") }
+            foreach ($item in $Changed) { if ($item.Dest -eq $cand.Dest) { $item.Done = $true } }
+            KV "tier2_freed=$($cand.Dest)"
+            Info "freed $($cand.Dest) before writing its replacement (previous copy verified in RAM)"
+        }
+        $linked = $false
+        if ($cand.LinkSource) { $linked = Add-NewCopyLink $cand $new }
+        if (-not $linked) {
+            $cmd = "cp $(Remote-Quote "$Stage/$($cand.StagedName)") $(Remote-Quote $new) && " +
+                "chmod $(Remote-Quote $cand.Mode) $(Remote-Quote $new) && md5sum $(Remote-Quote $new)"
+            $r = Invoke-RemoteRc $cmd $null 180000
+            $last = ($r.Out.Trim() -split "`n")[-1].Trim()
+            $ok = ($r.Code -eq 0) -and ($last -cmatch '^[0-9a-f]{32}  .+$') -and (($last -split "  ", 2)[0] -ceq $cand.Md5)
+            if (-not $ok) {
+                $reason = $r.Err.Trim()
+                if (-not $reason) { $reason = "copy verification failed" }
+                throw (New-Object InstallFailure "could not write ${new}: $reason")
+            }
+            Info "staged dest=$new bytes=$($cand.Bytes)"
+        }
+        $r = Invoke-RemoteRc ("mv -f " + (Remote-Quote $new) + " " + (Remote-Quote $cand.Dest)) $null 60000
+        if ($r.Code -ne 0) { throw (New-Object InstallFailure "rename failed for $($cand.Dest): $($r.Err.Trim())") }
+        $NewCopies.Remove($new)
+        foreach ($item in $Changed) { if ($item.Dest -eq $cand.Dest) { $item.Done = $true } }
+        $shown = $cand.Bytes
+        if ($cand.Linked) { $shown = $cand.LinkBytes }
+        Info "installed dest=$($cand.Dest) mode=$($cand.Mode) bytes=$shown"
+    }
+}
+
+function Restart-AfterRollback() {
+    # Restart services after a rollback freed a running file (tier 2): the
+    # old file is restored but nothing starts it again (init runs at boot
+    # only), so do it here, best effort. Like install_webui.py.
+    if ($Tier2Dests.Count -eq 0) { return }
+    try {
+        Start-Services
+    } catch {
+        Info "warning: could not restart services after rollback ($($_.Exception.Message)); reboot the hub or run the installer again"
     }
 }
 
@@ -3424,6 +3749,12 @@ if (-not $PreflightOnly -and $LegacyItems.Count -gt 0) {
     Remove-LegacyData
     Build-Plans
 }
+if (-not $PreflightOnly -and $PlanNeedsPrune) {
+    # Low-flash only (#411): prune backups to the newest generation, then
+    # re-measure and re-plan on the measured flash before deciding.
+    Remove-PruneToOne
+    Build-Plans
+}
 Set-Verdict
 Show-PreflightReport
 
@@ -3458,12 +3789,21 @@ if ((Get-ActiveCandidates).Count -eq 0) {
 if (-not $NoApplyCloudRestart) { Read-LoadedModules }
 try {
     Add-RollbackCopies
-    New-HandoffBackup
-    Invoke-HandoffPrune
+    if ($InstallMode -eq "sequential" -and -not $HandoffOnFlash) {
+        New-HandoffRam
+    } else {
+        New-HandoffBackup
+        Invoke-HandoffPrune
+    }
     Ensure-ParentDirs
-    Write-NewCopies
-    Install-Sequence
+    if ($InstallMode -eq "sequential") {
+        Install-FilesSequentially
+    } else {
+        Write-NewCopies
+        Install-Sequence
+    }
     Test-Installed
+    if ($InstallMode -eq "sequential" -and -not $HandoffOnFlash) { Save-RamHandoff }
 } catch [CapacityAbort] {
     $script:Verdict = $VerdictCapacity
     $script:CapacityStage = "phase1"
@@ -3481,6 +3821,7 @@ try {
         } catch {
             throw $_.Exception.Message
         }
+        Restart-AfterRollback
         throw "install failed and was rolled back: $err"
     }
     Remove-StagingTree

@@ -1016,7 +1016,9 @@
         return "Your hub's security key changed (which is normal after a reset) and wasn't trusted yet. Click Try Again and choose Trust & Continue if you reset this hub yourself.";
       }
       if (/BLOCKED_CAPACITY|not enough free|flash/i.test(rawErr)) {
-        return "Your hub doesn't have enough free space to install Melodious right now. Open Show technical details to see what's using space on the hub.";
+        const shortfall = /flash_shortfall_bytes=(\d+)/.exec(rawErr)?.[1];
+        const shortBy = shortfall ? ` It is short by about ${Math.ceil(Number(shortfall) / 1024)} KB.` : "";
+        return `Your hub doesn't have enough free space to install Melodious right now (BLOCKED_CAPACITY: not enough free flash).${shortBy} The installer already removes dead data and, when space is short, keeps only the newest backup generation of each kind while replacing files one at a time. Open Show technical details for the exact steps, free that space on the hub, then click Try Again.`;
       }
       if (/Installer preflight blocked/i.test(rawErr)) {
         return "The installer paused at a safety check before changing your hub. Open Show technical details to see why, then click Try Again.";
