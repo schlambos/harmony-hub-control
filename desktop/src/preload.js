@@ -679,10 +679,39 @@ ipcRenderer.on("desktop:hub-unreachable", (_event, info) => {
   }
 });
 
+function injectUpdatesShortcut() {
+  const systemView = document.getElementById("view-system");
+  if (!systemView) return;
+  // The shell builds System on its first visit. Wait for the Software panel.
+  const observer = new MutationObserver(insertShortcut);
+  observer.observe(systemView, { childList: true, subtree: true });
+  insertShortcut();
+
+  function insertShortcut() {
+    const hint = systemView.querySelector("#hubSoftwareUpdateHint");
+    if (!hint) return;
+    observer.disconnect();
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-quiet";
+    button.textContent = "Open desktop Updates";
+    button.addEventListener("click", async (event) => {
+      if (!event.isTrusted || !(await ipcRenderer.invoke("desktop:open-settings"))?.ok) return;
+      window.history.replaceState(null, "", "#updates");
+      window.location.reload();
+    });
+    hint.after(button);
+  }
+}
+
 if (typeof window !== "undefined" && typeof document !== "undefined") {
-  if (document.readyState === "loading") {
-    window.addEventListener("DOMContentLoaded", injectHubSwitcher, { once: true });
-  } else {
+  const injectDesktopControls = () => {
     injectHubSwitcher();
+    injectUpdatesShortcut();
+  };
+  if (document.readyState === "loading") {
+    window.addEventListener("DOMContentLoaded", injectDesktopControls, { once: true });
+  } else {
+    injectDesktopControls();
   }
 }
