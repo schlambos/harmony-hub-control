@@ -155,12 +155,13 @@ mount_store() {
 # verifies. Never echoes an unverified path.
 find_set() {
   _id=$(dongle_id) || { log "no trusted dongle set ID at $DONGLE_ID_FILE; refusing to load any set"; return 1; }
+  _we_mounted=0
   for _kind in data usb cache; do
     case "$_kind" in
       data) _root=$DONGLE_DATA_ROOT ;;
       usb)  _root=$DONGLE_USB_ROOT ;;
       cache)
-        [ -d "$DONGLE_CACHE_ROOT" ] || mount_store || continue
+        [ -d "$DONGLE_CACHE_ROOT" ] || { mount_store && _we_mounted=1; } || continue
         _root=$DONGLE_CACHE_ROOT ;;
     esac
     _dir="$_root/$_id"
@@ -172,6 +173,8 @@ find_set() {
     fi
     log "dongle set at $_kind does not verify; trying the next location"
   done
+  # Nothing selected: do not leave a read-only mtd5 mount behind.
+  [ "$_we_mounted" = 1 ] && umount "$STORE" 2>/dev/null || true
   log "no verified dongle set for this build in any location"
   return 1
 }
