@@ -1,5 +1,6 @@
 #include "ble_bonds.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -89,17 +90,32 @@ int ble_bonds_load(struct ble_bond_store *store, const char *path) {
     return 0;
 }
 
+static int ensure_bond_dir(const struct ble_bond_store *store) {
+    char dir[sizeof(store->path)];
+    char *slash;
+    struct stat st;
+
+    snprintf(dir, sizeof(dir), "%s", store->path);
+    slash = strrchr(dir, '/');
+    if (!slash || slash == dir) return 0; /* current directory or / */
+    *slash = '\0';
+    if (strcmp(dir, ".") == 0) return 0;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return -1;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
+    if ((st.st_mode & 07777) != 0700 && chmod(dir, 0700) != 0) return -1;
+    return 0;
+}
+
 int ble_bonds_save(struct ble_bond_store *store) {
     char tmp[280];
     size_t i;
     int fd;
     FILE *f;
+    if (ensure_bond_dir(store) != 0) return -1;
     snprintf(tmp, sizeof(tmp), "%s.tmp", store->path);
     fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return -1;
-    (void)fchmod(fd, 0600); /* even if a looser tmp already existed */
-    f = fdopen(fd, "w");
-    if (!f) {
+    if (fchmod(fd, 0600) != 0 || !(f = fdopen(fd, "w"))) {
         close(fd);
         unlink(tmp);
         return -1;
@@ -118,7 +134,6 @@ int ble_bonds_save(struct ble_bond_store *store) {
         unlink(tmp);
         return -1;
     }
-    (void)chmod(store->path, 0600);
     return 0;
 }
 

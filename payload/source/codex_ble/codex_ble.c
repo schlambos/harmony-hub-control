@@ -1505,12 +1505,6 @@ int main(int argc, char **argv) {
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);
-    {
-        char dir[256];
-        snprintf(dir, sizeof(dir), "%s", opt_bonds_path);
-        char *slash = strrchr(dir, '/');
-        if (slash) { *slash = 0; mkdir(dir, 0700); }
-    }
     ble_bonds_load(&bond_store, opt_bonds_path);
     for (i = 0; i < MAX_CONNS; i++) conns[i].handle = BLE_HS_CONN_HANDLE_NONE;
 

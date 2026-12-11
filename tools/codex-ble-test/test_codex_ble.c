@@ -8,6 +8,7 @@
  * Built for the host by run.sh and, when qemu-mips is available, cross-built
  * for MIPS and run under qemu-mips user mode (true BE execution).
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,11 +76,12 @@ static void test_addr(void) {
 }
 
 static void test_bonds(const char *dir) {
-    char path[256];
+    char parent[240], path[256];
     struct ble_bond_store store;
     struct ble_bond bond;
     struct stat st;
-    snprintf(path, sizeof(path), "%s/bonds.tsv", dir);
+    snprintf(parent, sizeof(parent), "%s/ble", dir);
+    snprintf(path, sizeof(path), "%s/bonds.tsv", parent);
     memset(&bond, 0, sizeof(bond));
     CHECK(ble_addr_parse("11:22:33:44:55:66", bond.peer_addr) == 0);
     bond.addr_type = 1;
@@ -94,9 +96,16 @@ static void test_bonds(const char *dir) {
     bond.authenticated = 1;
     CHECK(ble_bonds_load(&store, path) == 0);
     CHECK(store.count == 0);
+    CHECK(stat(parent, &st) == -1 && errno == ENOENT);
+    CHECK(ble_bonds_save(&store) == 0);
+    CHECK(stat(parent, &st) == 0 && (st.st_mode & 0777) == 0700);
+    CHECK(stat(path, &st) == 0 && (st.st_mode & 0777) == 0600);
+
+    /* A parent directory left by a previous install is made private too. */
+    CHECK(chmod(parent, 0755) == 0);
     CHECK(ble_bonds_upsert(&store, &bond) == 0);
-    CHECK(stat(path, &st) == 0);
-    CHECK((st.st_mode & 0777) == 0600); /* secret material: owner only */
+    CHECK(stat(parent, &st) == 0 && (st.st_mode & 0777) == 0700);
+    CHECK(stat(path, &st) == 0 && (st.st_mode & 0777) == 0600);
     {
         struct ble_bond_store back;
         struct ble_bond *found;

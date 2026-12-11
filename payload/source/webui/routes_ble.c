@@ -17,10 +17,10 @@
 
 /* Relay method+path (and body) to codex_ble; 0 when it answered JSON. */
 static int ble_relay_raw(const char *method, const char *path,
-                         const char *req_body, size_t body_len,
+                         const char *req_body, size_t body_len, int timeout_s,
                          char *reply, size_t reply_cap, size_t *reply_len) {
     struct sockaddr_in addr;
-    struct timeval tv = {2, 0};
+    struct timeval tv = {timeout_s, 0};
     char head[384];
     size_t got = 0;
     int sock = -1, n;
@@ -62,6 +62,18 @@ static int ble_relay_raw(const char *method, const char *path,
     return 0;
 }
 
+static int ble_proxy_timeout_s(const char *path) {
+    /* Leave headroom for codex_ble's job timeout plus any callback waits.
+     * Scan and service discovery may include a query string. */
+    if (strncmp(path, "/scan", 5) == 0) return 17; /* 3 + 10 + 2 s */
+    if (strcmp(path, "/pair") == 0 || strcmp(path, "/gatt/connect") == 0)
+        return 22; /* 5 + 10 + 5 s */
+    if (strncmp(path, "/gatt/services", 14) == 0) return 27; /* 5 + 6 + 8 + 6 s */
+    if (strcmp(path, "/gatt/read") == 0) return 13; /* 5 + 6 s */
+    if (strcmp(path, "/status") == 0 || strcmp(path, "/bonds") == 0) return 3;
+    return 8; /* unpair, other GATT operations, and HOGP */
+}
+
 void render_ble_proxy(int fd, const struct request *req, const char *method, const char *path) {
     char *reply = (char *)malloc(BLE_REPLY_MAX + 1);
     size_t reply_len = 0;
@@ -73,7 +85,8 @@ void render_ble_proxy(int fd, const struct request *req, const char *method, con
         return;
     }
     if (body_len > 4096) body_len = 4096;
-    if (ble_relay_raw(method, path, req->body, body_len, reply, BLE_REPLY_MAX, &reply_len) != 0) {
+    if (ble_relay_raw(method, path, req->body, body_len, ble_proxy_timeout_s(path),
+                      reply, BLE_REPLY_MAX, &reply_len) != 0) {
         free(reply);
         f = send_json_start(fd, "503 Service Unavailable");
         if (f) {
@@ -99,7 +112,7 @@ void render_ble_proxy(int fd, const struct request *req, const char *method, con
 int ble_daemon_bound(void) {
     static char reply[1024];
     size_t reply_len = 0;
-    if (ble_relay_raw("GET", "/status", NULL, 0, reply, sizeof(reply), &reply_len) != 0)
+    if (ble_relay_raw("GET", "/status", NULL, 0, 2, reply, sizeof(reply), &reply_len) != 0)
         return 0;
     {
         const char *b = strstr(reply, "\"bound\"");
@@ -118,7 +131,7 @@ int ble_try_switch2_wake(const char *json_body) {
     static char reply[512];
     size_t reply_len = 0;
     if (!json_body) return 0;
-    if (ble_relay_raw("POST", "/cmd", json_body, strlen(json_body),
+    if (ble_relay_raw("POST", "/cmd", json_body, strlen(json_body), 2,
                       reply, sizeof(reply), &reply_len) != 0)
         return 0;
     return strstr(reply, "\"ok\":true") != NULL;
@@ -130,7 +143,8 @@ void render_ble_devices_json(int fd, const struct request *req) {
 
 /* --- USB BLE dongle enable (Settings toggle) --------------------------
  * /data/codex/usb_ble_dongle.conf ENABLED=1 is what ble_service.sh and
- * usb_port_service.sh read at boot. Supported only on the 6.18 kernel;
+ * usb_port_service.sh read at boot. POST saves the setting for the next
+ * restart, with the dongle already plugged in. Supported only on the 6.18 kernel;
  * on stock 2.6.31 the setting is reported unsupported and never written
  * as something the hub could act on. */
 #define BLE_DONGLE_CONF "/data/codex/usb_ble_dongle.conf"
