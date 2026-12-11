@@ -1500,6 +1500,36 @@ class WizardBridgeTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         events = parse_ndjson(buf.getvalue())
         self.assertEqual(events[-1]["xmpp"]["code"], "missing_host")
+    def test_usb_log_writer_wait_settles_203_once(self) -> None:
+        # A 203 during the readiness wait is the wedged software-update
+        # status (#402 usb-root code=203), not a writer still loading: settle
+        # it locally once over USB, then keep verifying.
+        calls = {"probe": 0}
+
+        class Wedged203Hbus:
+            def __init__(self, _args):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                calls["probe"] += 1
+                if calls["probe"] == 1:
+                    return {"id": "1", "code": 200, "data": {"errorCode": "203", "errorString": "Firmware download in progress"}}
+                return {"id": "2", "code": 200, "data": {"errorCode": "200", "resource": []}}
+
+        events: list[dict] = []
+        with (
+            patch.object(usb, "UsbHbusTransport", side_effect=Wedged203Hbus),
+            patch.object(lan, "settle_fw_download_status", return_value=True) as settle,
+            patch.object(wb.time, "sleep"),
+        ):
+            ready, err = wb.wait_for_usb_log_writer_ready(
+                usb.parse_args([]), timeout_s=30.0, mask=True, emit=events.append
+            )
+        self.assertTrue(ready)
+        self.assertIsNone(err)
+        settle.assert_called_once()
+        self.assertIsInstance(settle.call_args.args[0], lan.JsonRootTransport)
+        self.assertEqual(calls["probe"], 2)
 
 
 if __name__ == "__main__":

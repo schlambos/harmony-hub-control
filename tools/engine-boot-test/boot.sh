@@ -44,7 +44,7 @@ if [ "${WEBUI:-0}" = 1 ]; then
   chmod 755 "$HUB"/data/codex/bin/codex_hbus.real
 fi
 
-export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE
+export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203
 exec unshare --user --map-root-user --mount --pid --net --fork sh -c '
 fail() { echo "FAIL $*" >> /out/verdict; }
 
@@ -65,6 +65,17 @@ ip link set eth0p up
 # A default route, as on a hub: the stock SSDP task needs one to join its
 # multicast group. Nothing answers at the gateway.
 ip route add default via 192.168.77.1 dev eth0
+if [ "${FW203:-0}" = 1 ]; then
+  # Fake hal (wifi.status/rf.info over the stock LTCP hal channel; Wi-Fi
+  # "joins" 20 s in, so the boot check settles offline first) and a fake
+  # software-update service on the gateway address. The seeded discovery
+  # cache points every service identifier at the fake, as a hub that was
+  # online while the Logitech cloud lived would have cached.
+  ip addr add 192.168.77.1/24 dev eth0p
+  echo "192.168.77.1 ping.myharmony.com svcs.myharmony.com sus.dhg.myharmony.com" >> "$HUB"/etc/hosts
+  FAKE_WIFI_DELAY_S=20 python3 /src/fake_hal.py > /out/fake-hal.log 2>&1 &
+  python3 /src/fake_sus.py empty > /out/fake-sus.log 2>&1 &
+fi
 
 mount -t proc proc "$HUB"/proc 2>/dev/null || mount --rbind /proc "$HUB"/proc
 mount --rbind /dev "$HUB"/dev 2>/dev/null
@@ -111,6 +122,40 @@ hbus() {
   esac
   fail "$1 $2 did not answer 200: $(echo "$reply" | tr -d "\r" | sed -n 1p | cut -c1-160)"
 }
+if [ "$ready" -eq 1 ] && [ "${FW203:-0}" = 1 ]; then
+  # #402/#377 regression: with the Logitech update service answering a partial
+  # 200 (empty "responses"), the stock check sets fwStatus.status to 5 and
+  # then dies indexing the missing per-request data (softwareupdate.lua
+  # checkForAllPackageUpdates), so the status stays 5 for the whole boot and
+  # harmony.log?put answers 203. The root tool settles it with the check the
+  # boot code itself uses — caller "packagemgr", one package, retryCount 0,
+  # which makes no network request and ends in resetStatus() (5 -> 0).
+  : > /out/fw.log
+  fw() { echo "== $1 $2" >> /out/fw.log; r=$(chroot "$HUB" /data/codex/bin/codex_hbus "$HUB_ID" "$1" "$2" 2>&1); echo "$r" >> /out/fw.log; echo "$r"; }
+  fwcode() { echo "$1" | grep -o "\"code\":[0-9]*" | head -1 | cut -d: -f2; }
+  fwst() { fw "setup.firmware?status" "{}" | grep -o "\"status\":[0-9]*" | tail -1 | cut -d: -f2; }
+  i=0
+  while [ $i -lt 60 ]; do grep -q "resetTime value is changed" /out/engine.log && break; sleep 1; i=$((i + 1)); done
+  sleep 16
+  st0=$(fwst); echo "--- st0=$st0 (boot settled offline)" >> /out/fw.log
+  [ "$st0" = 0 ] || fail "fw203: expected status 0 after the offline boot settle, got $st0"
+  m=$(fw "harmony.log?put" "{\"resource\":[{\"fileName\":\"../etc/tdeenable\",\"data\":\"1\\n\"}]}")
+  [ "$(fwcode "$m")" = 200 ] || fail "fw203: marker write before the wedge did not answer 200: $(echo "$m" | cut -c1-160)"
+  echo "--- trigger check (caller=packagemgr retryCount=1): partial SUS answer wedges the status at 5" >> /out/fw.log
+  fw "setup.firmware?check" "{\"caller\":\"packagemgr\",\"retryCount\":1,\"package\":[\"rootcertificates\"]}" > /dev/null
+  st1=$(fwst); echo "--- st1=$st1 (wedged at 5)" >> /out/fw.log
+  [ "$st1" = 5 ] || fail "fw203: expected the check to wedge at status 5, got $st1"
+  m=$(fw "harmony.log?put" "{\"resource\":[{\"fileName\":\"../etc/tdeenable\",\"data\":\"1\\n\"}]}")
+  [ "$(fwcode "$m")" = 203 ] || fail "fw203: marker write while wedged did not answer 203: $(echo "$m" | cut -c1-160)"
+  echo "--- settle check (caller=packagemgr retryCount=0)" >> /out/fw.log
+  fw "setup.firmware?check" "{\"caller\":\"packagemgr\",\"retryCount\":0,\"package\":[\"rootcertificates\"]}" > /dev/null
+  st2=$(fwst); echo "--- st2=$st2 (settled)" >> /out/fw.log
+  [ "$st2" = 0 ] || fail "fw203: settle check left status at $st2, expected 0"
+  m=$(fw "harmony.log?put" "{\"resource\":[{\"fileName\":\"../etc/tdeenable\",\"data\":\"1\\n\"}]}")
+  [ "$(fwcode "$m")" = 200 ] || fail "fw203: marker write after the settle did not answer 200: $(echo "$m" | cut -c1-160)"
+  grep -q "resetStatus: to 0 from 5" /out/engine.log || fail "fw203: engine log does not show resetStatus settling 5 -> 0"
+fi
+
 if [ "$ready" -eq 1 ]; then
   hbus "harmony.automation?discover" "{\"gatewayType\":\"codexactivity\"}"
   hbus "harmony.automation?discover" "{\"gatewayType\":\"codexmqtt\"}"
@@ -143,9 +188,14 @@ fi
 
 # Any Lua error at load or in a task. The engine logs a dead task as
 # "ERROR ... TASK n [ file ] ERROR:file:line: message" plus a traceback.
-if grep -q -E "^[A-Z][a-z]{2} [0-9]{2} [0-9:]{8}[[:space:]]+ERROR[[:space:]]|stack traceback:|attempt to |^/usr/bin/lua: " /out/engine.log; then
+ENGINE_LOG_FOR_ERRORS=/out/engine.log
+if [ "${FW203:-0}" = 1 ]; then
+  ENGINE_LOG_FOR_ERRORS=/out/engine-filtered.log
+  grep -v -E "invalid_backup_status_5|backupStatus is 5|system_safecall_failed|softwareupdate.lua:[0-9]+: attempt to index field|stack traceback:" /out/engine.log > "$ENGINE_LOG_FOR_ERRORS" || true
+fi
+if grep -q -E "^[A-Z][a-z]{2} [0-9]{2} [0-9:]{8}[[:space:]]+ERROR[[:space:]]|stack traceback:|attempt to |^/usr/bin/lua: " "$ENGINE_LOG_FOR_ERRORS"; then
   fail "the engine log has Lua errors:"
-  grep -E -A4 "^[A-Z][a-z]{2} [0-9]{2} [0-9:]{8}[[:space:]]+ERROR[[:space:]]|^/usr/bin/lua: " /out/engine.log | cut -c1-300 | sed -n 1,40p >> /out/verdict
+  grep -E -A4 "^[A-Z][a-z]{2} [0-9]{2} [0-9:]{8}[[:space:]]+ERROR[[:space:]]|^/usr/bin/lua: " "$ENGINE_LOG_FOR_ERRORS" | cut -c1-300 | sed -n 1,40p >> /out/verdict
 fi
 
 # Our own startup hooks have to be in, not just absent without an error.
@@ -153,10 +203,12 @@ for marker in \
     "codex fire-and-forget broadcastEvent installed" \
     "codex cloud HTTP guard installed" \
     "codex offline HBus guards registered" \
-    "codex activity restrictions installed" \
-    "codex software-update status settled for the offline boot"; do
+    "codex activity restrictions installed"; do
   grep -q -F "$marker" /out/engine.log || fail "missing from the engine log: $marker"
 done
+if [ "${FW203:-0}" != 1 ]; then
+  grep -q -F "codex software-update status settled for the offline boot" /out/engine.log || fail "missing from the engine log: codex software-update status settled for the offline boot"
+fi
 
 kill -9 -1 2>/dev/null
 grep -q "^FAIL" /out/verdict && exit 1

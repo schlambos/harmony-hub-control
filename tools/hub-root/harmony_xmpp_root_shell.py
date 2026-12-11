@@ -1246,51 +1246,112 @@ def tde_readback(xmpp: XmppTransport, label: str) -> tuple[bool, XmppResponse]:
 
 # harmony.log?put is gated by the stock firmware-download verifier: while the
 # software-update status is 2 (downloading), 4 (initial/check pending) or 5
-# (checking packages) it answers 203 "Firmware download in progress". The
-# status boots at 4 and only settles to 0/1/3 when the boot package check
-# (packagemgr) runs; a staged /cache/tempOta*.zip keeps it at 4 until the
-# pending update is installed. Waiting covers the normal boot window.
+# (checking packages) it answers 203 "Firmware download in progress" (stock
+# softwareupdate.lua IsFWDownloadComplete). The status boots at 4. It does
+# NOT reliably settle offline: checkForAllPackageUpdates sets the status to
+# 5, then asks Logitech's update service over the network, and only restores
+# or resets the status when that call comes back. With the cloud gone the
+# call can hang for minutes or die on a partial answer (an empty "responses"
+# list leaves request.data unset and the restore path indexes it, killing
+# the check), so the status can stay at 5 for the whole boot — packageId "",
+# totalBytes 0, nothing staged. packagemgr is the only other caller of
+# resetStatus(), and it only runs its check from status 4, skipping entirely
+# when a /cache/tempOta*.zip is staged. Waiting covers a slow-but-healthy
+# boot check; settle_fw_download_status below covers the wedged cases.
 FW_DOWNLOAD_WAIT_SECONDS = 15
-FW_DOWNLOAD_WAIT_ATTEMPTS = 10
-# After clearing a staged update and restarting the hub the boot check runs
-# within seconds, so the retry after that does not need the full boot window.
+FW_DOWNLOAD_WAIT_ATTEMPTS = 4
+# After the settle the marker write does not need the full boot window.
 FW_DOWNLOAD_RETRY_ATTEMPTS = 4
 
-# harmony.firmware?packageremove has no verifier and runs
-# "/bin/busybox rm -rf /pkg/<name>" through a shell, so this name removes a
-# staged OTA package from the persistent /cache partition (mtd5) without root.
-STAGED_OTA_REMOVE_NAME = "../../cache/tempOta*"
+# Settled means harmony.log?put is no longer gated: 0 (no update), 1 (update
+# available) or 3 (downloaded). 2 is a real download and is left alone.
+FW_SETTLED_STATUSES = (0, 1, 3)
+# The settle calls setup.firmware?check the way the stock boot check does:
+# caller "packagemgr" (which also keeps our parameters and skips the
+# canUpdateOta early-return that makes a client check a no-op at 2/4/5),
+# one package, and retryCount 0 so the engine makes no network request at
+# all — makeRequest with retry 0 runs zero iterations and fails at once.
+# Entered at status 5, checkForAllPackageUpdates records 5 as the backup
+# status, and its failure path then calls resetStatus(), which is the stock
+# reset the boot check itself ends with: 5 -> 0 when no package is mid
+# download/install. At status 4 the same call only restores 4, so a trigger
+# check (retryCount 1) first puts a check in flight — the status reads 5
+# for the whole attempt, and if the attempt wedges it stays 5 — and the
+# settle check runs once 5 is observed. Nothing on disk is touched: the
+# status is in-memory, so an abandoned root leaves a stock hub.
+FW_SETTLE_TRIGGER_TIMEOUT = 45
+FW_SETTLE_TRIGGER_TIMEOUT_USB = 150
+FW_SETTLE_TIMEOUT = 120
+FW_SETTLE_POLL_SECONDS = 3
+FW_SETTLE_POLL_ATTEMPTS = 30
+FW_SETTLE_BOOT_POLL_ATTEMPTS = 40
+FW_SETTLE_FALLBACK_PACKAGE = "rootcertificates"
 
 FW_DOWNLOAD_203_GUIDANCE = (
     "203 means the stock software-update status (setup.firmware?status fwStatus.status) "
-    "is still 2, 4 or 5: the boot package check has not settled, a download/check is "
-    "running, or a staged /cache/tempOta*.zip update is waiting to be installed (that "
-    "keeps the status at 4). The check itself needs no cloud: it resets the status "
-    "whether or not the internet answers. Wait a few minutes after boot with Wi-Fi up, "
-    "or install the pending update in the Harmony app, then run this again; no factory "
-    "reset is needed for 203."
+    "is still 2, 4 or 5: the hub's update check is in flight or wedged against "
+    "Logitech's defunct update service (status 5 with packageId \"\" and totalBytes 0 "
+    "is the wedged check, not a download), or a staged /cache/tempOta*.zip update is "
+    "waiting to be installed (that keeps the status at 4). This tool settles the "
+    "status locally with no cloud and no files changed; if it still cannot, block the "
+    "hub's internet access at your router (or DNS-block *.myharmony.com, not just "
+    "sus.dhg.myharmony.com), power-cycle the hub, and run this again while it stays "
+    "blocked — with no route out, the hub's own boot check settles the status in "
+    "seconds. No factory reset is needed for 203."
 )
 
 
-def parse_fw_status(payload: str) -> int | None:
-    """Pull fwStatus.status out of a setup.firmware?status answer."""
+def _fw_status_value(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return None
+
+
+def parse_fw_status_info(payload: str) -> dict[str, Any] | None:
+    """Pull fwStatus facts out of a setup.firmware?status answer.
+
+    Returns {"status", "package", "busy_packages"} or None when the answer
+    does not parse. `package` is a real package name from the hub's own
+    package table (used to aim the settle check at one package), and
+    `busy_packages` lists packages whose own status is > 0 — resetStatus()
+    will not settle while any of those exist.
+    """
     text = payload or ""
     data: Any = parse_json_maybe(text)
     if isinstance(data, str):
         data = parse_json_maybe(data)
-    if isinstance(data, dict):
-        status = data.get("status")
-        if isinstance(status, bool):
-            return None
-        if isinstance(status, (int, float)):
-            return int(status)
-        if isinstance(status, str) and status.strip().isdigit():
-            return int(status.strip())
-    return None
+    if not isinstance(data, dict):
+        return None
+    status = _fw_status_value(data.get("status"))
+    if status is None:
+        return None
+    packages = data.get("packages")
+    package = ""
+    busy: list[str] = []
+    if isinstance(packages, dict):
+        for name in sorted(packages):
+            entry = packages[name]
+            if not package:
+                package = str(name)
+            if isinstance(entry, dict):
+                entry_status = _fw_status_value(entry.get("status"))
+                if entry_status is not None and entry_status > 0:
+                    busy.append(str(name))
+    return {"status": status, "package": package, "busy_packages": busy}
 
 
-def read_fw_status(xmpp: XmppTransport) -> int | None:
-    """Read the stock software-update status. setup.firmware?status has no verifier."""
+def parse_fw_status(payload: str) -> int | None:
+    """Pull fwStatus.status out of a setup.firmware?status answer."""
+    info = parse_fw_status_info(payload)
+    return info["status"] if info else None
+
+
+def read_fw_status_info(xmpp: XmppTransport) -> dict[str, Any] | None:
+    """Read the stock software-update status (setup.firmware?status)."""
     try:
         resp = xmpp.call("setup.firmware?status", {}, 20)
     except Exception as exc:  # noqa: BLE001
@@ -1299,54 +1360,116 @@ def read_fw_status(xmpp: XmppTransport) -> int | None:
     print_xmpp("setup.firmware?status", resp)
     if resp.code not in ("200", ""):
         return None
-    return parse_fw_status(resp.payload)
+    return parse_fw_status_info(resp.payload)
 
 
-def clear_staged_ota(xmpp: XmppTransport) -> bool:
-    """Delete a staged /cache/tempOta*.zip through the ungated package-remove command.
+def read_fw_status(xmpp: XmppTransport) -> int | None:
+    """Read the stock software-update status. setup.firmware?status has no verifier."""
+    info = read_fw_status_info(xmpp)
+    return info["status"] if info else None
 
-    The file lives on the persistent /cache partition, so it survives power
-    cycles and keeps the boot package check from running (and the status at 4)
-    until the pending update is installed. Removing it only makes the hub check
-    again on the next boot; it is not a factory reset and touches nothing in
-    /data.
+
+def fw_settled(status: Any) -> bool:
+    return status in FW_SETTLED_STATUSES
+
+
+def fw_firmware_check(xmpp: XmppTransport, package: str, retry_count: int, timeout: int, label: str) -> bool:
+    """Send one impersonated-packagemgr setup.firmware?check. False if it did not complete.
+
+    A timeout is not an error by itself: for the trigger check it usually
+    means the hub's check is still in flight (the status reads 5 for the
+    whole attempt), which is exactly the window the settle check needs.
     """
+    params = {"caller": "packagemgr", "retryCount": retry_count, "package": [package]}
     try:
-        resp = xmpp.call("harmony.firmware?packageremove", {"name": STAGED_OTA_REMOVE_NAME}, 30)
+        resp = xmpp.call("setup.firmware?check", params, timeout)
     except Exception as exc:  # noqa: BLE001
-        print(f"harmony.firmware?packageremove did not complete: {exc}")
+        print(f"{label} did not complete: {exc}")
         return False
-    print_xmpp("harmony.firmware?packageremove (staged /cache/tempOta*)", resp)
-    return resp.code in ("200", "")
+    print_xmpp(label, resp)
+    return True
 
 
-def recover_from_fw_download_203(xmpp: XmppTransport, host: str, xmpp_port: int) -> bool:
-    """Get past a 203 that outlived the boot window, without a factory reset.
+def settle_fw_download_status(xmpp: XmppTransport, host: str, xmpp_port: int) -> bool:
+    """Settle the stock software-update status locally so harmony.log?put stops answering 203.
 
-    Two things keep the status at 4 for a whole boot: a staged
-    /cache/tempOta*.zip (the boot package check skips when it finds one), and a
-    hub that never runs that check at all. Neither needs Logitech's cloud.
-    Clear the staged file and restart the hub so the check runs and settles.
+    Covers the wedged status 5 (nothing staged, packageId "", totalBytes 0)
+    that #377's packageremove path could not: on a provisioned stock hub
+    harmony.firmware?packageremove is apiLevel 5 and the engine's Default
+    verifier denies it (401.2), and there is nothing staged to remove anyway.
+    The settle check (caller "packagemgr", retryCount 0) makes the engine run
+    its own resetStatus() with no network request at all. At status 4 a
+    trigger check first puts a check in flight so the status reads 5. When
+    the hub's check is wedged inside its discovery lookup, no check call can
+    complete; a hub restart (XMPP transport only) is the fallback, and the
+    settle is retried while the boot check is in flight. Status 2 is a real
+    download and is left alone. Returns True when the status is 0/1/3.
     """
-    status = read_fw_status(xmpp)
+    fw_info = read_fw_status_info(xmpp)
+    status = fw_info["status"] if fw_info else None
     print(f"software-update status (fwStatus.status): {status if status is not None else 'unreadable'}")
+    if fw_settled(status):
+        return True
     if status == 2:
-        print("a firmware download is really running (status 2); leaving /cache alone.")
+        print("a firmware download is really running (status 2); leaving the hub alone.")
         return False
     if status not in (4, 5):
-        print("the software-update status is not one a staged update explains; leaving the hub alone.")
+        print("the software-update status is not one the settle check explains; leaving the hub alone.")
         return False
-    info("Clearing any staged /cache/tempOta*.zip so the boot package check can run.")
-    if not clear_staged_ota(xmpp):
-        print("could not clear a staged update; leaving the hub alone.")
-        return False
-    reopen_xmpp_after_app_restart(
-        xmpp,
-        host,
-        xmpp_port,
-        "staged update cleared; restarting the hub so the boot package check runs",
-    )
-    return True
+    package = (fw_info or {}).get("package") or FW_SETTLE_FALLBACK_PACKAGE
+    busy = (fw_info or {}).get("busy_packages") or []
+    if busy:
+        print(f"packages with an update in progress: {', '.join(busy)} (resetStatus will not settle until they finish)")
+    trigger_timeout = FW_SETTLE_TRIGGER_TIMEOUT_USB if isinstance(xmpp, JsonRootTransport) else FW_SETTLE_TRIGGER_TIMEOUT
+    for round_no in range(2):
+        if status == 4:
+            info("Starting the hub's own update check so its status reaches the settle point (5)...")
+            fw_firmware_check(xmpp, package, 1, trigger_timeout, "setup.firmware?check (trigger, retryCount=1)")
+            for _ in range(FW_SETTLE_POLL_ATTEMPTS):
+                fw_info = read_fw_status_info(xmpp)
+                status = fw_info["status"] if fw_info else None
+                if fw_settled(status):
+                    return True
+                if status == 5:
+                    break
+                if status != 4:
+                    break
+                time.sleep(FW_SETTLE_POLL_SECONDS)
+        if status == 5:
+            info("Settling the hub's software-update status locally (no cloud, no files changed)...")
+            completed = fw_firmware_check(xmpp, package, 0, FW_SETTLE_TIMEOUT, "setup.firmware?check (settle, retryCount=0)")
+            if not completed:
+                print("the settle check did not answer; the hub's check may be wedged inside its service-discovery lookup.")
+            fw_info = read_fw_status_info(xmpp)
+            status = fw_info["status"] if fw_info else None
+            print(f"software-update status after the settle check: {status if status is not None else 'unreadable'}")
+            if fw_settled(status):
+                return True
+            busy = (fw_info or {}).get("busy_packages") or []
+            if busy:
+                print(f"still not settled; packages with an update in progress: {', '.join(busy)}")
+        if round_no == 0 and isinstance(xmpp, XmppTransport) and status in (4, 5):
+            info("Restarting the hub once and settling while its boot check is in flight...")
+            reopen_xmpp_after_app_restart(
+                xmpp,
+                host,
+                xmpp_port,
+                "software-update status did not settle; restarting the hub",
+            )
+            status = None
+            for _ in range(FW_SETTLE_BOOT_POLL_ATTEMPTS):
+                fw_info = read_fw_status_info(xmpp)
+                status = fw_info["status"] if fw_info else None
+                if fw_settled(status):
+                    return True
+                if status in (4, 5):
+                    break
+                time.sleep(FW_SETTLE_POLL_SECONDS)
+            if status not in (4, 5):
+                break
+            continue
+        break
+    return fw_settled(status)
 
 
 def tde_marker_is_empty(resp: XmppResponse) -> bool:
@@ -1592,15 +1715,16 @@ def open_tde_gate(
         info("TDE gate is open (empty marker filled).")
         return
 
-    if saw_fw_download_203 and not isinstance(xmpp, JsonRootTransport):
-        # A 203 that outlived the boot window is not a cloud problem: the boot
-        # package check settles the status offline. Clear a staged OTA package
-        # and restart so that check runs, then write the marker again.
-        step("Clearing the software-update state that answers 203")
-        if recover_from_fw_download_203(xmpp, host, xmpp_port):
+    if saw_fw_download_203:
+        # A 203 that outlived the boot window means the hub's own update check
+        # never settled: it talks to Logitech's dead cloud, and while that
+        # check is wedged or still in flight the status sits at 5 (or at the
+        # 4 it boots with). Settle it locally, then write the marker again.
+        step("Settling the software-update status that answers 203")
+        if settle_fw_download_status(xmpp, host, xmpp_port):
             log_put_tde_marker(xmpp, attempts=FW_DOWNLOAD_RETRY_ATTEMPTS)
             time.sleep(1)
-            ok, resp = tde_readback(xmpp, "verify /etc/tdeenable after clearing the staged update")
+            ok, resp = tde_readback(xmpp, "verify /etc/tdeenable after settling the software-update status")
             if ok:
                 info("TDE gate is open.")
                 return
@@ -1608,10 +1732,8 @@ def open_tde_gate(
                 info("TDE gate is open (empty marker filled).")
                 return
             print(
-                "the hub still answers 203 after clearing a staged update and restarting: "
-                "its boot package check is not running at all (a Melodious install made "
-                "before this fix never starts it while the cloud blocker is on). Update "
-                "Melodious on that hub, or use the USB path (--action usb-tde-enable)."
+                "the software-update status settled but the marker write is still not "
+                "landing; continuing with the remaining fallbacks below."
             )
 
     if isinstance(xmpp, JsonRootTransport):

@@ -318,20 +318,34 @@ result.
   evidence that the TDE gate opened.
 - `203 Firmware download in progress` on the marker write: the stock
   software-update status (`setup.firmware?status`, `fwStatus.status`) is still
-  2, 4 or 5. It boots at 4 and settles to 0/1/3 when the boot package check
-  runs; a staged `/cache/tempOta*.zip` update keeps it at 4 until that update
-  is installed. The check needs no cloud: it resets the status whether or not
-  the internet answers. The tool waits and retries for a bounded period. If
-  the 203 persists it reads the status, and when it is 4 or 5 it removes any
-  staged `/cache/tempOta*.zip` (through the ungated
-  `harmony.firmware?packageremove`), restarts the hub so the boot check runs,
-  and writes the marker again. A status of 2 is a real download in progress
-  and is left alone. No factory reset is needed for 203, and the WebSocket
-  transport sees the same 203 because the gate is in the hub's engine, not the
-  transport. On a hub running a Melodious build that predates the offline
-  settle, the boot check never starts at all while the cloud blocker is on, so
-  a restart does not clear it: update Melodious there, or use
-  `--action usb-tde-enable`.
+  2, 4 or 5. It boots at 4. While checking, the hub sets it to 5 and asks
+  Logitech's update service over the network; the status only comes back down
+  to 0/1/3 when that check returns and the engine runs its own reset. With
+  Logitech's cloud gone the check can hang for minutes or die on a partial
+  answer before the reset, leaving the status at 5 for the whole boot
+  (`packageId ""`, `totalBytes 0`, nothing staged — that is the wedged check,
+  not a download). A staged `/cache/tempOta*.zip` instead keeps it at 4,
+  because the boot check skips. The tool waits out a healthy boot check, then
+  settles the status locally on every transport: it runs the stock check the
+  way the boot check itself does (`setup.firmware?check` as caller
+  `packagemgr`, one package, zero retries, so the engine makes no network
+  request at all), which ends in the engine's own `resetStatus()` — 5 back to
+  0 when no package is mid-update. At 4 it first puts a check in flight so
+  the status reaches 5, and on XMPP it restarts the hub once if the check is
+  wedged inside its service-discovery lookup and settles during the next boot
+  check. Nothing on disk is changed, so abandoning root leaves a stock hub
+  (the earlier approach of deleting the staged OTA through
+  `harmony.firmware?packageremove` was wrong: that command is apiLevel 5 and
+  a provisioned hub denies it with `401.2`). A status of 2 is a real download
+  in progress and is left alone. If it still will not settle, block the hub's
+  internet access at your router (or DNS-block `*.myharmony.com`, not just
+  `sus.dhg.myharmony.com`), power-cycle the hub, and run this again while it
+  stays blocked — with no route out, the boot check settles in seconds. No
+  factory reset is needed for 203, and the WebSocket transport sees the same
+  203 because the gate is in the hub's engine, not the transport. On a hub
+  running a Melodious build that predates the offline settle, the boot check
+  never starts at all while the cloud blocker is on, so a restart does not
+  clear it: update Melodious there, or use `--action usb-tde-enable`.
 - `598 Empty file` when reading `/etc/tdeenable`: the TDE gate is open (the
   file exists, which is all the stock gate checks) but hal created the marker
   empty. The tool fills it with content `1` through
