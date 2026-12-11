@@ -285,8 +285,9 @@ For a new hub, do these three things:
 use Home Assistant devices on your remote, see
 [Set up Home Assistant](HOME_ASSISTANT.md#setup).
 
-**Updates.** When a newer Melodious is out, **Settings → Updates → Update
-hub…** in the desktop app installs it. It uses the key the wizard created on
+**Updates.** When a newer Melodious is out, **Update hub…** in the desktop
+app's Settings window (Melodious menu → Settings… on a Mac, File menu →
+Settings… on Windows and Linux) installs it. It uses the key the wizard created on
 your computer (`~/.ssh/harmony_owner_ed25519`, or
 `%USERPROFILE%\.ssh\harmony_owner_ed25519` on Windows), so keep that file.
 

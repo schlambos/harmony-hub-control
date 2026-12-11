@@ -168,7 +168,7 @@ describe("B7 remedies", () => {
       { name: "codex_hbus", present: true },
     ]);
     assert.match(r, /codex_webui/);
-    assert.match(r, /Reinstall \/ repair hub software….*installer from the release page/);
+    assert.match(r, /Reinstall \/ Repair Hub Software….*Melodious menu.*File menu.*installer from the release page/);
     assert.equal(missingBinariesRemedy([{ name: "x", present: true }]), "");
   });
 });

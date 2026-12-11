@@ -22,7 +22,7 @@ Needs macOS 13 or later and a hub running Melodious 1.2.0 or newer. The app carr
 
 ## What's new in 1.3
 
-- **Update checks (opt-in):** the app asks once whether to check GitHub for new releases. If you say yes, it checks once a day and tells you when a newer app or hub is out. **Check now** in Settings → Updates checks right away.
+- **Update checks (opt-in):** the app asks once whether to check GitHub for new releases. If you say yes, it checks once a day and tells you when a newer app or hub is out. **Check now** in the desktop app's Settings window (Melodious menu → Settings… → Updates) checks right away — or use **Check for Updates…** in the Melodious menu itself.
 - **Install and Restart:** the app downloads a new version from this repository's GitHub releases, checks it against the release's `SHA256SUMS.txt`, replaces itself and relaunches. Your settings and sign-ins stay.
 - **Update hub…:** when a newer hub release is out, the app updates the hub for you over SSH with the installer's key (the newest `~/.ssh/harmony_owner_*`) and your `~/.ssh/known_hosts`. It sends only the files that changed and does the installer's steps on the hub: copies in RAM, a handoff backup, a health check, and the old files put back if the check fails.
 - **The web app from hub 1.3.0:** System shows the hub's Melodious version and points to the installer for updates.

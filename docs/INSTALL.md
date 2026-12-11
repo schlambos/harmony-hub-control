@@ -223,13 +223,15 @@ release whose new files total far more than that.
 ## Updating
 
 Get the latest release or the latest copy of this repository, and run
-the installer again. Or let the macOS app do it: when a newer hub
-release is out, Settings → Updates offers **Update hub…**. The Android
+the installer again. Or let the desktop app do it: when a newer hub
+release is out, the Updates section of its Settings window (Settings… in
+the Melodious menu on a Mac or the File menu on Windows and Linux)
+offers **Update hub…**. The Android
 app only tells you a hub update is out; it never holds the hub's SSH
 key.
 
-**Reinstall / repair hub software…** (Settings → Updates, and the
-Melodious menu on a Mac or the File menu on Windows and Linux) puts hub
+**Reinstall / Repair Hub Software…** (in that Settings window, and in
+the Melodious menu on a Mac or the File menu on Windows and Linux) puts hub
 software back on the hub whatever version it runs:
 
 - You pick the source: the latest GitHub release, or a

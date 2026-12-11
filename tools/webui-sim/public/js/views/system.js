@@ -642,7 +642,7 @@ export function createSystemView(section) {
         attrs: { id: "hubSoftwareUpdateHint" },
         className: "setup-field-hint",
         text:
-          "In the Melodious desktop app, open Settings → Updates. Use Update hub… to upgrade or Reinstall / repair hub software… to repair. " +
+          "In the Melodious desktop app, open Settings… from the Melodious menu (Mac) or the File menu (Windows and Linux): use Update hub… there to upgrade or Reinstall / Repair Hub Software… to repair. Check for Updates… is in that same menu. " +
           "If you can't use the desktop app, run the installer from the release page.",
       }),
     ]),
