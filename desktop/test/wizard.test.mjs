@@ -2429,3 +2429,75 @@ test("Screen 3 discovery-wedge failure shows plain Logitech-server message witho
     assert.doesNotMatch(notice, /router|dns|firewall|power-cycle|power cycle|unplug|myharmony/i);
   }
 });
+
+test("a second hub never inherits the first hub's Hub ID (#428)", () => {
+  // Hub 1: the wizard detected 11112222 and kept it.
+  let fields = {
+    hubIdHost: "192.168.1.10",
+    hubIdEdited: false,
+    provHubIdInput: "11112222",
+    remoteIdInput: "20264150",
+    detectedHubId: 11112222,
+  };
+
+  // Hub 2, same app session: the fields start clean and get hub 2's own ID.
+  fields = wizardFlow.hubIdFieldsForTarget(fields, "192.168.1.11");
+  assert.equal(fields.provHubIdInput, "");
+  assert.equal(fields.hubIdEdited, false);
+  assert.notEqual(fields.remoteIdInput, "20264150");
+  fields = wizardFlow.applyDetectedHubId(fields, 33334444);
+  assert.equal(fields.provHubIdInput, "33334444");
+  assert.equal(fields.detectedHubId, 33334444);
+
+  // The same hub keeps what the user typed.
+  const typed = wizardFlow.applyDetectedHubId(
+    { ...fields, hubIdEdited: true, provHubIdInput: "99998888" },
+    33334444
+  );
+  assert.equal(typed.provHubIdInput, "99998888");
+});
+
+test("setup stops before writing a Hub ID that is not this hub's (#428)", () => {
+  const hubs = [{ host: "192.168.1.10", hubId: "11112222", name: "Living room" }];
+
+  // The hub being set up reports its own ID: another ID is refused.
+  const wrong = wizardFlow.checkHubIdForTarget({
+    hubId: 11112222,
+    targetHost: "192.168.1.11",
+    detectedHubId: 33334444,
+    hubs,
+  });
+  assert.equal(wrong.ok, false);
+  assert.match(wrong.reason, /is not this hub's ID/);
+  assert.match(wrong.reason, /33334444/);
+
+  // Another hub on the network already uses it: refused.
+  const taken = wizardFlow.checkHubIdForTarget({
+    hubId: 11112222,
+    targetHost: "192.168.1.11",
+    detectedHubId: null,
+    hubs,
+  });
+  assert.equal(taken.ok, false);
+  assert.match(taken.reason, /already in use by Living room/);
+
+  // Its own ID is fine, including when the hub itself is on the list.
+  const own = wizardFlow.checkHubIdForTarget({
+    hubId: 33334444,
+    targetHost: "192.168.1.11",
+    detectedHubId: 33334444,
+    hubs: [...hubs, { host: "192.168.1.11", hubId: "33334444" }],
+  });
+  assert.equal(own.ok, true);
+
+  // A fresh hub that reports nothing may take an ID no other hub uses.
+  const fresh = wizardFlow.checkHubIdForTarget({
+    hubId: 20264150,
+    targetHost: "192.168.1.11",
+    detectedHubId: null,
+    hubs,
+  });
+  assert.equal(fresh.ok, true);
+
+  assert.equal(wizardFlow.checkHubIdForTarget({ hubId: "abc", targetHost: "x" }).ok, false);
+});

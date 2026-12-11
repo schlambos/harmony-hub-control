@@ -791,6 +791,8 @@
       wiz.installSource = useLocalZipEl.checked ? "local" : "latest";
     }
     if (customHubIdEl) {
+      const prevCustom = wiz.flowPath === "provisioned" ? wiz.provHubIdInput : wiz.remoteIdInput;
+      if (customHubIdEl.value !== prevCustom) wiz.hubIdEdited = true;
       if (wiz.flowPath === "provisioned") {
         wiz.provHubIdInput = customHubIdEl.value;
       } else {
@@ -803,6 +805,8 @@
       wiz.confirmedHost = tsHostEl.value.trim();
     }
     if (tsHubIdEl) {
+      const prevTs = wiz.flowPath === "provisioned" ? wiz.provHubIdInput : wiz.remoteIdInput;
+      if (tsHubIdEl.value !== prevTs) wiz.hubIdEdited = true;
       if (wiz.flowPath === "provisioned") {
         wiz.provHubIdInput = tsHubIdEl.value;
       } else {
@@ -877,10 +881,15 @@
       } else if (detectedHost) {
         wiz.confirmedHost = detectedHost;
       }
+      // The Hub ID fields belong to the hub being set up: a second hub in the
+      // same app session starts from a clean slate, never from the first hub's
+      // ID (#428).
+      Object.assign(
+        wiz,
+        wizardFlow.hubIdFieldsForTarget(wiz, wiz.confirmedHost || wiz.hostInput)
+      );
       const detectedHubId = wizardFlow.extractDetectedNumericHubId(res);
-      if (detectedHubId !== null && !wiz.provHubIdInput.trim()) {
-        wiz.provHubIdInput = String(detectedHubId);
-      }
+      Object.assign(wiz, wizardFlow.applyDetectedHubId(wiz, detectedHubId));
       wiz.stepText = "";
     } catch (err) {
       wiz.error = err?.message || String(err);
@@ -1179,6 +1188,20 @@
     }
   }
 
+  // Refuse to write a Hub ID that is not this hub's, or that another hub on
+  // the network already uses (#428). Returns a plain reason, or "".
+  function hubIdBlockReason(hubIdInt, host) {
+    if (!wizardFlow?.checkHubIdForTarget) return "";
+    const hubs = [...(Array.isArray(state.hubs) ? state.hubs : []), ...(Array.isArray(discovered) ? discovered : [])];
+    const verdict = wizardFlow.checkHubIdForTarget({
+      hubId: hubIdInt,
+      targetHost: host,
+      detectedHubId: wiz.detectedHubId,
+      hubs,
+    });
+    return verdict.ok ? "" : verdict.reason;
+  }
+
   async function handleInstallMelodious() {
     if (!wizardBridge || !wizardFlow || wiz.busy) return;
     syncInputsFromDom();
@@ -1198,6 +1221,15 @@
     const hubIdInt = wizardFlow.parsePositiveIntInput(rawHubId);
     if (hubIdInt === null) {
       wiz.error = "Custom Hub ID must be a positive whole number (for example, 20264150).";
+      wiz.advancedOpen = true;
+      wiz.installChecklistFailedStep = 1;
+      render();
+      return;
+    }
+
+    const hubIdBlock = hubIdBlockReason(hubIdInt, host);
+    if (hubIdBlock) {
+      wiz.error = hubIdBlock;
       wiz.advancedOpen = true;
       wiz.installChecklistFailedStep = 1;
       render();
@@ -1432,6 +1464,12 @@
       render();
       return;
     }
+    const hubIdBlock = hubIdBlockReason(hubIdInt, host);
+    if (hubIdBlock) {
+      wiz.error = hubIdBlock;
+      render();
+      return;
+    }
 
     wiz.busy = true;
     wiz.busyAction = "preflight-only";
@@ -1515,6 +1553,14 @@
             ? wiz.provHubIdInput || wiz.remoteIdInput
             : wiz.remoteIdInput;
         const ridInt = wizardFlow.parsePositiveIntInput(rawRid);
+        if (!isReadonly) {
+          const ridBlock = hubIdBlockReason(ridInt, (wiz.confirmedHost || wiz.hostInput).trim());
+          if (ridBlock) {
+            wiz.error = ridBlock;
+            render();
+            return;
+          }
+        }
         res = await wizardBridge.runAction({
           action,
           confirmAction: isReadonly ? "" : action,
@@ -1617,6 +1663,8 @@
       wiz.returnMode = "connect";
       wiz.troubleshootingOpen = false;
       wiz.subScreen = null;
+      // A new setup starts from a clean Hub ID slate (#428).
+      Object.assign(wiz, wizardFlow.hubIdFieldsForTarget(wiz, wiz.confirmedHost || wiz.hostInput));
       render();
       return;
     }
@@ -1631,6 +1679,7 @@
         wiz.hostInput = formHost;
         wiz.confirmedHost = formHost.trim();
       }
+      Object.assign(wiz, wizardFlow.hubIdFieldsForTarget(wiz, wiz.confirmedHost || wiz.hostInput));
       render();
       return;
     }
