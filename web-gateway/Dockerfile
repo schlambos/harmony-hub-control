@@ -18,7 +18,7 @@ RUN python -c "import sys; assert sys.version_info[:2] == (3, 15)"     && python
 FROM ${PYTHON_IMAGE} AS runtime
 ARG SOURCE_URL=""
 ARG VCS_REF="working-tree"
-ARG IMAGE_VERSION="0.1.0-test.1"
+ARG IMAGE_VERSION="dev"
 
 LABEL org.opencontainers.image.title="Melodious web gateway"       org.opencontainers.image.description="Optional browser remote with one shared HBus connection to a Harmony Hub"       org.opencontainers.image.authors="donpablo1010"       org.opencontainers.image.source="${SOURCE_URL}"       org.opencontainers.image.revision="${VCS_REF}"       org.opencontainers.image.version="${IMAGE_VERSION}"
 
