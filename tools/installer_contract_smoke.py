@@ -1555,6 +1555,86 @@ class PythonInstallerHubIdentity(unittest.TestCase):
         self.assertEqual(ids, ["33334444"])
         self.assertNotIn("55556666", ids)
 
+    def moved_hub_home(self, home: str) -> Path:
+        """A ~/.harmony-hub whose known_hubs.json still lists hub 11112222 at
+        its old address (.30), plus an unrelated hub that must be left alone."""
+        config = Path(home) / ".harmony-hub"
+        config.mkdir(parents=True)
+        (config / "known_hubs.json").write_text(
+            json.dumps(
+                {
+                    "192.0.2.30": {"host": "192.0.2.30", "hub_id": "11112222", "source": "harmony-hub-root"},
+                    "192.0.2.99": {"host": "192.0.2.99", "hub_id": "77778888", "source": "harmony-hub-root"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (config / "last_root.json").write_text(
+            json.dumps({"host": "192.0.2.30", "hub_id": "11112222"}), encoding="utf-8"
+        )
+        self.hub.known_hubs = {"192.0.2.30": "11112222", "192.0.2.99": "77778888"}
+        return config
+
+    def test_dhcp_moved_hub_upgrades_and_known_hubs_is_corrected(self):
+        """[PYTHON BEHAVIORAL] DHCP moved this hub from .30 to .31: it still
+        reports its own ID, so an upgrade with no --hub-id must proceed, and
+        known_hubs.json must be corrected to point at the new address instead
+        of refusing the hub's own ID as another hub's."""
+        with tempfile.TemporaryDirectory() as home:
+            config = self.moved_hub_home(home)
+            prime_upgrade_hub(self.hub)
+            self.hub.fs["/data/codex/hub_id"]["data"] = b"11112222\n"
+            self.hub.preferences = '{"mode":3,"remoteId":11112222}'
+            with mock.patch.object(INST.Path, "home", staticmethod(lambda: Path(home))):
+                code, stdout, stderr = self.harness.run(
+                    self.harness.base_argv("--hub-host", "192.0.2.31")
+                )
+            self.assertEqual(code, 0, stderr or stdout)
+            self.assertEqual(self.hub.fs["/data/codex/hub_id"]["data"], b"11112222\n")
+            known = json.loads((config / "known_hubs.json").read_text(encoding="utf-8"))
+            self.assertNotIn("192.0.2.30", known)
+            self.assertEqual(known["192.0.2.31"]["hub_id"], "11112222")
+            self.assertEqual(known["192.0.2.99"]["hub_id"], "77778888")
+            last_root = json.loads((config / "last_root.json").read_text(encoding="utf-8"))
+            self.assertEqual(last_root["host"], "192.0.2.31")
+
+    def test_explicit_id_matching_the_hub_wins_over_a_stale_known_hub(self):
+        """[PYTHON BEHAVIORAL] --hub-id that matches what this hub reports is
+        its own ID even when known_hubs.json lists that ID at the address the
+        hub used to have."""
+        with tempfile.TemporaryDirectory() as home:
+            config = self.moved_hub_home(home)
+            self.hub.preferences = '{"mode":3,"remoteId":11112222}'
+            with mock.patch.object(INST.Path, "home", staticmethod(lambda: Path(home))):
+                code, stdout, stderr = self.harness.run(
+                    self.harness.base_argv("--hub-host", "192.0.2.31", "--hub-id", "11112222")
+                )
+            self.assertEqual(code, 0, stderr or stdout)
+            known = json.loads((config / "known_hubs.json").read_text(encoding="utf-8"))
+            self.assertNotIn("192.0.2.30", known)
+            self.assertEqual(known["192.0.2.31"]["hub_id"], "11112222")
+
+    def test_clashing_id_is_still_refused_when_the_hub_reports_another_id(self):
+        """[PYTHON BEHAVIORAL] two different hubs, one clashing ID: hub 2 at
+        .11 reports 33334444, so hub 1's 11112222 (known at .10) is still
+        refused and nothing is written."""
+        self.hub.known_hubs = {FAKE_HUB_HOST: "11112222"}
+        self.hub.preferences = '{"mode":3,"remoteId":33334444}'
+        code, stdout, stderr = self.harness.run(
+            self.harness.base_argv("--hub-host", self.SECOND_HUB_HOST, "--hub-id", "11112222")
+        )
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn("11112222", stdout + stderr)
+        self.assert_nothing_written()
+
+    def test_blank_hub_first_setup_still_works(self):
+        """[PYTHON BEHAVIORAL] a blank, never-provisioned hub reports nothing:
+        an explicit fresh Hub ID no known hub uses still installs."""
+        self.assertEqual(self.hub.preferences, "")
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", "20264150"))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.hub.fs["/data/codex/hub_id"]["data"], b"20264150\n")
+
 
 class PythonInstallerNtpServers(unittest.TestCase):
     """[PYTHON BEHAVIORAL] --ntp-server writes the custom NTP servers the hub's clock

@@ -2499,5 +2499,15 @@ test("setup stops before writing a Hub ID that is not this hub's (#428)", () => 
   });
   assert.equal(fresh.ok, true);
 
+  // DHCP moved this hub from .10 to .31: it reports its own ID, so the stale
+  // listing of that ID at the old address must not block it.
+  const moved = wizardFlow.checkHubIdForTarget({
+    hubId: 11112222,
+    targetHost: "192.168.1.31",
+    detectedHubId: 11112222,
+    hubs,
+  });
+  assert.equal(moved.ok, true, moved.reason);
+
   assert.equal(wizardFlow.checkHubIdForTarget({ hubId: "abc", targetHost: "x" }).ok, false);
 });

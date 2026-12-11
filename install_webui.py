@@ -1395,19 +1395,27 @@ def verify_hub_id_for_target(
 
     ``source`` is ``"explicit"``, ``"hub"`` (already on the hub) or ``"saved"``
     (a root-tool handoff file).
+
+    The hub's own report wins: when this hub reports the ID, it is this hub's
+    ID even if ``known_hubs`` still lists it at another address (DHCP moved
+    the hub). The ID is refused as another hub's only when this hub does not
+    report it: it reports a different one, or it reports none and a known hub
+    at another address has it.
     """
+    if hub_id in reported_ids:
+        return None
+    if reported_ids:
+        return (
+            f"Hub ID {hub_id} is not this hub's ID: the hub at {hub_host} reports "
+            f"{', '.join(reported_ids)}. This run stopped before writing anything. "
+            f"Re-run with --hub-id {reported_ids[0]}."
+        )
     other_hosts = sorted(h for h, other in known_hubs.items() if other == hub_id and h != hub_host)
     if other_hosts:
         return (
             f"Hub ID {hub_id} already belongs to the hub at {other_hosts[0]}. "
             "Every hub needs its own Hub ID, so this run stopped before writing anything. "
             f"Set up the hub at {hub_host} with the ID that hub reports, or pass --hub-id with it."
-        )
-    if reported_ids and hub_id not in reported_ids:
-        return (
-            f"Hub ID {hub_id} is not this hub's ID: the hub at {hub_host} reports "
-            f"{', '.join(reported_ids)}. This run stopped before writing anything. "
-            f"Re-run with --hub-id {reported_ids[0]}."
         )
     if source == "saved" and not reported_ids:
         return (
@@ -1416,6 +1424,61 @@ def verify_hub_id_for_target(
             "anything. Pass --hub-id with the ID this hub reports."
         )
     return None
+
+
+def update_known_hubs_for_reported_hub_id(
+    *,
+    hub_host: str,
+    hub_id: str,
+    known_hubs: dict[str, str],
+) -> list[str]:
+    """Point the host-scoped records at the host that reports this Hub ID.
+
+    A hub that DHCP moved still reports its own ID, but ``known_hubs.json``
+    has that ID at its old address. The hub itself is the authority, so the
+    stale entries are replaced with one for ``hub_host`` (other hubs' entries
+    are kept), and a ``last_root.json`` naming a stale host gets the new one.
+    Best-effort: a local file problem must not stop an install the hub itself
+    verified. Returns the stale hosts that were corrected.
+    """
+    stale_hosts = sorted(h for h, other in known_hubs.items() if other == hub_id and h != hub_host)
+    if not stale_hosts:
+        return []
+    config_dir = Path.home() / ".harmony-hub"
+    try:
+        known_path = config_dir / "known_hubs.json"
+        known = read_json_file(known_path)
+        if not isinstance(known, dict):
+            known = {}
+        moved_entry: dict[str, object] = {}
+        for host in stale_hosts:
+            entry = known.get(host)
+            if not moved_entry and isinstance(entry, dict):
+                moved_entry = dict(entry)
+            known.pop(host, None)
+        moved_entry["host"] = hub_host
+        moved_entry["hub_id"] = hub_id
+        known[hub_host] = moved_entry
+        config_dir.mkdir(parents=True, exist_ok=True)
+        known_path.write_text(json.dumps(known, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        last_path = config_dir / "last_root.json"
+        last = read_json_file(last_path)
+        if (
+            isinstance(last, dict)
+            and str(last.get("hub_id", "")).strip() == hub_id
+            and str(last.get("host", "")).strip() in stale_hosts
+        ):
+            last["host"] = hub_host
+            last_path.write_text(json.dumps(last, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError as exc:
+        info(f"could not update the saved hub records for {hub_host} ({exc}); continuing")
+        return []
+    info(
+        f"the hub at {hub_host} reports hub id {hub_id}, so the saved hub records "
+        f"now point {hub_id} at {hub_host} (was {', '.join(stale_hosts)})"
+    )
+    return stale_hosts
 
 
 def remote_quote(value: str) -> str:
@@ -2212,18 +2275,26 @@ class Installer:
             )
         # Never write another hub's ID to this hub (#428): the ID has to be
         # this hub's own, and it cannot already belong to a hub we know about.
+        # The hub's own report wins over a stale known_hubs address (DHCP).
         reported = extract_reported_hub_ids(self.run_remote(hub_reported_hub_id_command(), timeout=30))
         if reported:
             info(f"hub reports its own id: {', '.join(reported)}")
+        known_hubs = known_hubs_by_host()
         reason = verify_hub_id_for_target(
             hub_id=hub_id,
             hub_host=self.args.hub_host,
             source=source,
             reported_ids=reported,
-            known_hubs=known_hubs_by_host(),
+            known_hubs=known_hubs,
         )
         if reason:
             self.fail_validation(reason)
+        if hub_id in reported and not self.args.preflight_only:
+            update_known_hubs_for_reported_hub_id(
+                hub_host=self.args.hub_host,
+                hub_id=hub_id,
+                known_hubs=known_hubs,
+            )
         self.hub_id = hub_id
         info(f"using hub id {hub_id}")
 

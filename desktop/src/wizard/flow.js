@@ -96,6 +96,11 @@
         reason: `Hub ID ${id} is not this hub's ID. The hub at ${String(targetHost ?? "").trim() || "this address"} reports ${reported}. Setup stopped before writing anything: use ${reported}, or find the right hub.`,
       };
     }
+    // The hub's own report wins: a stale listing of this ID at another
+    // address (the hub DHCP-moved) is not another hub using it.
+    if (reported === id) {
+      return { ok: true, reason: "" };
+    }
     for (const hub of Array.isArray(hubs) ? hubs : []) {
       const otherId = parsePositiveIntInput(hub?.hubId);
       if (otherId === null || otherId !== id) continue;

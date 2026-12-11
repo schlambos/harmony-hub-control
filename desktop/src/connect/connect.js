@@ -1189,7 +1189,10 @@
   }
 
   // Refuse to write a Hub ID that is not this hub's, or that another hub on
-  // the network already uses (#428). Returns a plain reason, or "".
+  // the network already uses (#428). The hub's own detected ID wins over a
+  // stale listing at its old address (DHCP moved it): wiz.detectedHubId is
+  // this hub's report, and checkHubIdForTarget lets it through. Returns a
+  // plain reason, or "".
   function hubIdBlockReason(hubIdInt, host) {
     if (!wizardFlow?.checkHubIdForTarget) return "";
     const hubs = [...(Array.isArray(state.hubs) ? state.hubs : []), ...(Array.isArray(discovered) ? discovered : [])];
