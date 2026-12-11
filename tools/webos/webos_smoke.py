@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Comprehensive Phase B integration tests for codex_webos against fake_webos_tv.py.
+"""Behaviour tests for the webOS plugin worker against fake_webos_tv.py.
+
+The worker (payload/source/webos_worker.c) replaced the codex_webos daemon. This
+suite is the daemon's original behaviour suite, driven through tools/webos/
+worker_hub.py (a stand-in for plugin-service) instead of the daemon's HTTP port,
+so it still proves the behaviour did not change.
 
 Tests:
   - Strict input validation (host IPv4, MAC, proto, TV id)
@@ -16,7 +21,7 @@ Tests:
   - Forget removes TV and erases key
 
 Usage:
-    python3 tools/webos/webos_smoke.py --codex-webos build/output/codex_webos-native
+    python3 tools/webos/webos_smoke.py --webos-worker build/output/webos_worker-native
 """
 from __future__ import annotations
 
@@ -33,6 +38,8 @@ import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from worker_hub import WorkerHub  # noqa: E402
 
 
 def free_port() -> int:
@@ -83,17 +90,8 @@ class FakeTV:
             self.proc.kill()
 
 
-def call(port: int, path: str, body: dict | None = None) -> dict:
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        data=data,
-        method="POST" if data is not None else "GET",
-        headers={"Content-Type": "application/json"} if data is not None else {},
-    )
-    with urllib.request.urlopen(req, timeout=5) as r:
-        assert r.status == 200, f"{path} returned {r.status}"
-        return json.loads(r.read().decode("utf-8"))
+def call(hub: WorkerHub, path: str, body: dict | None = None) -> dict:
+    return hub.call(path, body)
 
 
 def wait_pair(port: int, states: tuple[str, ...], timeout: float = 8.0) -> dict:
@@ -128,16 +126,16 @@ def wait_tv(port: int, tv_id: str, connected: bool, pointer: bool = False, timeo
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--codex-webos", required=True)
+    ap.add_argument("--webos-worker", required=True)
     args = ap.parse_args()
 
     tmp = tempfile.mkdtemp(prefix="webos-smoke-")
-    state = os.path.join(tmp, "webos")
+    state = os.path.join(tmp, "vault")
     mode_file = os.path.join(tmp, "mode")
-    log_path = os.path.join(tmp, "codex-webos.log")
+    log_path = os.path.join(tmp, "webos-worker.log")
     ws_port = free_port()
     wss_port = free_port()
-    daemon_port = free_port()
+    PORTS = {"wsPort": ws_port, "wssPort": wss_port}  # per-TV settings (and the worker's test defaults)
 
     def set_mode(m: str) -> None:
         with open(mode_file, "w", encoding="utf-8") as f:
@@ -153,18 +151,10 @@ def main() -> int:
         "--prompt-delay", "0.05",
     ])
 
-    def start_daemon() -> subprocess.Popen:
-        return subprocess.Popen([
-            args.codex_webos,
-            "--dir", state,
-            "--port", str(daemon_port),
-            "--ws-port", str(ws_port),
-            "--wss-port", str(wss_port),
-            "--log", log_path,
-            "-v",
-        ])
-
-    daemon = start_daemon()
+    hub = WorkerHub(args.webos_worker, state, log_path, ws_port=ws_port, wss_port=wss_port)
+    hub.arp = {}
+    hub.start()
+    daemon_port = hub
     try:
         fake.wait_for("listening", scheme="wss")
         time.sleep(0.2)
@@ -179,7 +169,7 @@ def main() -> int:
         assert not call(daemon_port, "/save", {"id": "../evil", "host": "127.0.0.1"})["ok"]
 
         # 2. Save unpaired TV (without MAC first), verify commands fail clearly before pairing
-        saved = call(daemon_port, "/save", {"host": "127.0.0.1", "name": "Theater LG"})
+        saved = call(daemon_port, "/save", {"host": "127.0.0.1", "name": "Theater LG", **PORTS})
         assert saved["ok"] and saved["tv"]["paired"] is False, saved
         tv_id = saved["tv"]["id"]
         unpaired_cmd = call(daemon_port, "/cmd", {"device": tv_id, "command": "VolumeUp"})
@@ -201,13 +191,13 @@ def main() -> int:
         assert c["ok"] and c["state"] == "idle", c
 
         # 5. Pairing ACCEPT path + MAC configured
-        assert call(daemon_port, "/save", {"id": tv_id, "host": "127.0.0.1", "mac": "aa-bb-cc-11-22-33", "name": "Theater LG"})["ok"]
+        assert call(daemon_port, "/save", {"id": tv_id, "host": "127.0.0.1", "mac": "aa-bb-cc-11-22-33", "name": "Theater LG", **PORTS})["ok"]
         assert call(daemon_port, "/pair/start", {"id": tv_id})["ok"]
         ps = wait_pair(daemon_port, ("paired", "denied", "failed"))
         assert ps["state"] == "paired" and ps["paired"] is True and ps["tvId"] == tv_id, ps
 
         tsv_path = os.path.join(state, "tvs.tsv")
-        assert (os.stat(tsv_path).st_mode & 0o777) == 0o600
+        assert (os.stat(tsv_path).st_mode & 0o777) == 0o600  # the hub vault keeps it private
         with open(tsv_path, "r", encoding="utf-8") as f:
             cols = f.readline().strip().split("\t")
         assert cols[2] == "AA:BB:CC:11:22:33", cols
@@ -280,6 +270,16 @@ def main() -> int:
         fake.wait_for("turn_off", since=m)
         set_mode("offline")
         wait_tv(daemon_port, tv_id, connected=False)
+        # PowerOff marks the TV standby at once, which also reads as "not connected"; the session is
+        # only really gone when the TV has dropped it (standby clears, the error says why).
+        end = time.time() + 10
+        while time.time() < end:
+            t_now = call(daemon_port, "/status")["tvs"][0]
+            if not t_now["connected"] and not t_now["standby"]:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"the TV's session never dropped: {t_now}")
 
         # Unreachable TV MUST fail non-PowerOn commands (no silent success!)
         for cmd in ("VolumeUp", "Input HDMI 1", "App Netflix", "DirectionUp", "PowerOff"):
@@ -289,6 +289,10 @@ def main() -> int:
 
         # PowerOn with MAC succeeds via WoL and reconnects once TV comes back
         assert call(daemon_port, "/cmd", {"device": tv_id, "command": "PowerOn"})["ok"]
+        end = time.time() + 3
+        while not hub.wol and time.time() < end:
+            time.sleep(0.02)
+        assert hub.wol and set(hub.wol) == {"AA:BB:CC:11:22:33"}, hub.wol  # brokered, configured MAC only
         # An activity sends its input right after PowerOn: held, sent once on.
         assert call(daemon_port, "/cmd", {"device": tv_id, "command": "Input HDMI 2"})["ok"]
         m = fake.mark()
@@ -329,18 +333,14 @@ def main() -> int:
         fake.wait_for("volume", since=m, action="up")
 
         # 9. Daemon restart persistence: saved client-key reconnects without prompt
-        daemon.terminate()
-        daemon.wait(timeout=3)
         m = fake.mark()
-        daemon = start_daemon()
+        hub.restart()
         wait_tv(daemon_port, tv_id, connected=True, pointer=True)
         fake.wait_for("registered", since=m, reused=True)
 
         # 10. Pointer socket unavailable: SSAP works, pointer key fails clearly (not faked)
         set_mode("no-pointer")
-        daemon.terminate()
-        daemon.wait(timeout=3)
-        daemon = start_daemon()
+        hub.restart()
         tv_np = wait_tv(daemon_port, tv_id, connected=True, pointer=False)
         time.sleep(0.25)
         assert call(daemon_port, "/cmd", {"device": tv_id, "command": "VolumeUp"})["ok"]
@@ -349,10 +349,8 @@ def main() -> int:
 
         # 10b. An oversized frame from the TV is dropped; the session survives
         set_mode("oversized")
-        daemon.terminate()
-        daemon.wait(timeout=3)
         m = fake.mark()
-        daemon = start_daemon()
+        hub.restart()
         wait_tv(daemon_port, tv_id, connected=True, pointer=True)
         fake.wait_for("oversized_push", since=m)
         time.sleep(1.5)
@@ -371,10 +369,8 @@ def main() -> int:
         # and commands still work; a later refresh with a normal reply
         # discovers the apps without reconnecting.
         set_mode("big-launchpoints")
-        daemon.terminate()
-        daemon.wait(timeout=3)
         m = fake.mark()
-        daemon = start_daemon()
+        hub.restart()
         # wait_tv would insist on apps; here the point is there are none yet.
         end = time.time() + 10
         tv = {}
@@ -430,11 +426,7 @@ def main() -> int:
         print("webos_smoke: ALL CHECKS PASSED")
         return 0
     finally:
-        daemon.terminate()
-        try:
-            daemon.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            daemon.kill()
+        hub.stop(graceful=False)
         fake.stop()
         shutil.rmtree(tmp, ignore_errors=True)
 

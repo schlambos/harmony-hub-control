@@ -660,6 +660,89 @@ static void recovery_root(int data_mounted, int restore, int serial_only, int ma
 }
 
 #include "restore-stock-data.h"
+#include "bluetoothd-wrapper.h"
+
+/* BlueZ 4.101 "Write Class" on 6.18 (README "Hub 2 validation", KERNEL_ADVERSARIAL_REVIEW Area 6).
+ *
+ * Stock /etc/init.d/rcS runs "/usr/sbin/bluetoothd" with no arguments as soon as
+ * /sys/class/bluetooth/hci0 exists, one second before hal starts. On 6.18 (MGMT ver 1.23)
+ * bluetoothd 4.101 loads its mgmtops plugin, which reverts hal's HID keyboard class
+ * 0x002540 back to 0x000100 (computer) on every Write Class; with the mgmtops plugin
+ * disabled (-P noplugin) bluetoothd uses hciops, the 2.6.31 behaviour, and the class
+ * sticks. Proven by hand on Hub 2 (README:347-350).
+ *
+ * The stock squashfs is never modified. Instead, before stock init runs:
+ *   1. the real binary is bind-mounted to a second path on the /ram tmpfs, so it stays
+ *      reachable once the wrapper shadows it (no copy, so the bytes are the stock ones);
+ *   2. a two-line /bin/sh wrapper that execs that path with "-P mgmtops \"$@\"" is
+ *      bind-mounted over /usr/sbin/bluetoothd.
+ * bluetoothd therefore never starts in mgmtops mode at all, and never races hal.
+ * Stock 2.6.31 does not run this initramfs, so it is untouched; a hub without
+ * /usr/sbin/bluetoothd (QEMU/malta) skips it. */
+#define BT_TARGET	"/newroot/usr/sbin/bluetoothd"
+#define BT_REAL		"/ram/bluetoothd.real"
+#define BT_WRAPPER	"/ram/bluetoothd"
+
+static void bind_bluetoothd_mgmtops(int malta)
+{
+	int fd;
+
+	if (malta)
+		return;
+	if (access(BT_TARGET, F_OK)) {
+		log_message("no /usr/sbin/bluetoothd in this root; skipping the mgmtops wrapper");
+		return;
+	}
+	/* The bind target only has to exist; the mount replaces its contents. */
+	fd = open(BT_REAL, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	if (fd < 0) {
+		log_errno("create the real bluetoothd bind target");
+		return;
+	}
+	close(fd);
+	if (mount(BT_TARGET, BT_REAL, NULL, MS_BIND, NULL)) {
+		log_errno("bind the real bluetoothd");
+		return;
+	}
+	fd = open(BT_WRAPPER, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	if (fd < 0) {
+		log_errno("create the bluetoothd wrapper");
+		return;
+	}
+	if (write(fd, BT_WRAPPER_SCRIPT, sizeof(BT_WRAPPER_SCRIPT) - 1) !=
+	    (int)(sizeof(BT_WRAPPER_SCRIPT) - 1))
+		log_errno("write the bluetoothd wrapper");
+	close(fd);
+	if (mount(BT_WRAPPER, BT_TARGET, NULL, MS_BIND, NULL)) {
+		log_errno("bind the bluetoothd wrapper");
+		return;
+	}
+	log_message("bluetoothd runs with -P mgmtops (hciops): hal's Write Class 0x002540 sticks");
+}
+
+/* The dongle set ID of this build, on the /ram tmpfs. usb_port_service.sh reads it as the
+ * only trusted ID; nothing on removable media can influence it. */
+#ifndef DONGLE_SET_ID
+#define DONGLE_SET_ID ""
+#endif
+
+static void write_dongle_id(void)
+{
+	int fd;
+
+	if (!DONGLE_SET_ID[0]) {
+		log_message("no dongle set ID in this build; the optional USB dongle set stays off");
+		return;
+	}
+	fd = open("/ram/codex-dongle-id", O_WRONLY | O_CREAT | O_TRUNC, 0444);
+	if (fd < 0) {
+		log_errno("create /ram/codex-dongle-id");
+		return;
+	}
+	if (write(fd, DONGLE_SET_ID "\n", sizeof(DONGLE_SET_ID)) != (int)sizeof(DONGLE_SET_ID))
+		log_errno("write /ram/codex-dongle-id");
+	close(fd);
+}
 
 int main(int argc, char **argv)
 {
@@ -738,6 +821,12 @@ int main(int argc, char **argv)
 	name_bt_uart();
 
 	prepare_wifi();
+	/* /ram has to be visible in the new root for the WPA3 marker and for the bluetoothd
+	 * wrapper below, so bind it unconditionally. It is a 12 MiB tmpfs: never flash. */
+	if (mkdir("/newroot/ram", 0755) && errno != EEXIST)
+		log_message("could not create /ram in the new root");
+	else if (mount("/ram", "/newroot/ram", NULL, MS_BIND, NULL))
+		log_message("could not bind /ram into the new root; WPA3 options stay greyed out");
 	/* rcS.local invokes this absolute path. Keep its arguments and the
 	 * stock config file; serve a supplicant that speaks nl80211 from RAM.
 	 */
@@ -757,14 +846,16 @@ int main(int argc, char **argv)
 			if (write(marker, "sae\n", 4) < 0)
 				log_message("could not write the WPA3 capability marker");
 			close(marker);
-		}
-		if (mkdir("/newroot/ram", 0755) && errno != EEXIST)
-			log_message("could not create /ram in the new root for the WPA3 marker");
-		else if (mount("/ram", "/newroot/ram", NULL, MS_BIND, NULL))
-			log_message("could not bind /ram into the new root; WPA3 options stay greyed out");
-		else
 			log_message("WPA3-capable supplicant bound; capability marker at /ram/codex-wpa3-capable");
+		}
 	}
+	/* BlueZ 4.101 Write Class: run bluetoothd with the mgmtops plugin disabled. */
+	bind_bluetoothd_mgmtops(malta);
+	/* The optional USB dongle set is pinned the same way the core module set is: the ID
+	 * compiled into this image, written to RAM. usb_port_service.sh refuses any set whose
+	 * manifest does not hash to it, so a set from another build, or one that only agrees
+	 * with itself on removable media, is never loaded. */
+	write_dongle_id();
 	mount_required("/dev", "/newroot/dev", NULL, MS_MOVE, NULL);
 	require(mkdir("/newroot/dev/pts", 0755), "mkdir devpts mountpoint");
 	mount_required("/sys", "/newroot/sys", NULL, MS_MOVE, NULL);

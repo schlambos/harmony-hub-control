@@ -33,6 +33,16 @@ Bluetooth cannot talk to.
   directly (`HCI_CHANNEL_USER`), which removes it from the stock
   Bluetooth stack's view: the old stack never sees the dongle and
   cannot interfere with it.
+- On Linux 6.18 the hub runs the stock BlueZ 4.101 `bluetoothd` with its
+  `mgmtops` plugin disabled (`-P mgmtops`), so it uses `hciops` — the
+  2.6.31 behaviour. That is what makes the hub keyboard's device class
+  (`0x002540`) stick instead of being reverted to `0x000100`. `hciops`
+  takes an exclusive `HCI_CHANNEL_RAW` open of any adapter it *enables*,
+  and it only enables adapters that are already up, so `usb_port_service.sh
+  ble` brings `hci1` down as soon as it appears and `codex_ble` binds it.
+  If `hciconfig hci1 down` fails — which would mean `bluetoothd` already
+  holds `hci1` — the service now **reports it** and returns an error
+  instead of leaving a half-claimed dongle.
 - `codex_ble` speaks BLE itself (Apache Mynewt NimBLE): scanning,
   LE Secure Connections bonding, resolvable private addresses, a BLE
   HID keyboard/remote (HOGP, service `0x1812`), and GATT client

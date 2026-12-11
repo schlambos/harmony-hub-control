@@ -86,6 +86,7 @@ def write_hub_zip(path: Path, extra: dict | None = None, bad_md5: bool = False, 
         files.update({rel: b"{}" for rel in release.HUB_PATCH_INPUTS})
     if helpers:
         files.update({rel: f"helper {rel}\n".encode() for rel in release.HUB_INSTALLER_HELPERS})
+    files.update({rel: f"plugin {rel}\n".encode() for rel in release.HUB_PLUGIN_PACKAGES})
     files.update(extra or {})
     manifest = "".join(
         f"{hashlib.md5(data).hexdigest() if not bad_md5 else '0' * 32}  {rel.split('/')[-1]}\n"
@@ -548,10 +549,15 @@ class HubFilesDriftTest(unittest.TestCase):
         """{payload rel: (dest, mode)} for every explicit build_inventory Candidate."""
         text = (self.root / "install_webui.py").read_text()
         found = {}
+        # A destination may be a module-level string constant (for example
+        # BUNDLED_PLUGIN_STAMP) instead of a literal: resolve it from the file.
+        consts = dict(re.findall(r'^([A-Z][A-Z0-9_]*) = "([^"]+)"$', text, re.M))
         cand = re.compile(
-            r'Candidate\(\s*"([^"]+)"\s*,\s*"(\d+)"\s*,\s*"[^"]+"\s*,\s*local=PAYLOAD'
+            r'Candidate\(\s*(?:"([^"]+)"|([A-Z][A-Z0-9_]*))\s*,\s*"(\d+)"\s*,\s*"[^"]+"\s*,\s*local=PAYLOAD'
             r'((?:\s*/\s*"[^"]+")+)', re.S)
-        for dest, mode, segments in cand.findall(text):
+        for literal, const, mode, segments in cand.findall(text):
+            dest = literal or consts.get(const)
+            self.assertIsNotNone(dest, f"installer constant {const} not found")
             found[self._payload_of(segments)] = (dest, mode)
         return found
 
@@ -559,9 +565,13 @@ class HubFilesDriftTest(unittest.TestCase):
         """The same map parsed from install_webui.ps1's Build-Inventory."""
         text = (self.root / "install_webui.ps1").read_text()
         found = {}
+        # Same constant resolution as py_candidates, for $BundledPluginStamp.
+        consts = dict(re.findall(r'^\$([A-Za-z][A-Za-z0-9_]*) = "([^"]+)"\r?$', text, re.M))
         cand = re.compile(
-            r'New-Candidate\s+"([^"]+)"\s+"(\d+)"\s+"[^"]+"\s+-Local\s+\(Join-Path \$Payload\s+"([^"]+)"\)')
-        for dest, mode, rel in cand.findall(text):
+            r'New-Candidate\s+(?:"([^"]+)"|\$([A-Za-z][A-Za-z0-9_]*))\s+"(\d+)"\s+"[^"]+"\s+-Local\s+\(Join-Path \$Payload\s+"([^"]+)"\)')
+        for literal, var, mode, rel in cand.findall(text):
+            dest = literal or consts.get(var)
+            self.assertIsNotNone(dest, f"installer constant ${var} not found")
             if "$" in dest or "$" in rel:
                 continue  # the MANIFEST-driven bin loop, covered by the inventory
             found["payload/" + rel] = (dest, mode)

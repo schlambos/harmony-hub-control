@@ -46,8 +46,8 @@ added, matching the Android TV workflow).
 5. On the LG TV screen, choose **Accept** using the LG remote.
    - If you choose **Deny** (or cancel), Melodious reports the refusal clearly and
      stores no credential; tap **Pair with TV** to try again.
-   - Once accepted, the TV returns a pairing `client-key` that `codex_webos` saves
-     privately on the hub (`/data/codex/webos/tvs.tsv`, mode `0600`). The key is
+   - Once accepted, the TV returns a pairing `client-key` that the webOS plugin saves
+     privately on the hub (a vault record, mode `0600`, in `/data/codex/plugins/state/com.melodious.webos/vault/`). The key is
      never logged, never written to `DeviceList.json`, and never returned in API
      responses (only `paired: true|false` is exposed).
 6. Tap **Refresh inputs & apps** (or let pairing finish populating them) to import
@@ -70,18 +70,18 @@ HA-bridged LG devices feel identical in activities:
 
 When the TV is unreachable or turned off, non-power commands fail immediately with
 a clear error rather than succeeding silently. Newer TVs with Quick Start+ keep
-the network session open in standby, so `codex_webos` subscribes to the TV's
+the network session open in standby, so the webOS plugin subscribes to the TV's
 power state (`com.webos.service.tvpower/power/getPowerState`) and treats
 `Active Standby`, `Suspend` and `Power Off` as off: commands fail with "off
 (standby)" and `PowerOn` still sends Wake-on-LAN. Once the TV wakes or comes back on
-the LAN, `codex_webos` reconnects automatically using the stored `client-key`.
+the LAN, the plugin reconnects automatically using the stored `client-key`.
 
 ## Native vs Home Assistant webOS bridge
 
 Both paths coexist independently — you can run a native LG webOS TV and an
 HA-bridged LG webOS TV on the same hub (with distinct names) without conflict.
 
-| Capability | Hub-native (`codex_webos`) | HA-bridged (`ha-melodious` + HA `webostv`) |
+| Capability | Hub-native (webOS plugin) | HA-bridged (`ha-melodious` + HA `webostv`) |
 | --- | --- | --- |
 | Requires Home Assistant | **No** (hub talks directly to TV on LAN) | Yes |
 | Power On (WoL) & Power Off (`turnOff`) | Yes | Yes |
@@ -96,7 +96,7 @@ Modern LG webOS TVs (webOS 6 / 2022+) require TLS WebSocket (`wss://<tv>:3001`
 with a self-signed TV certificate) and reject or redirect plaintext port 3000.
 Older LG webOS TVs (webOS 3–5) serve plaintext `ws://<tv>:3000`.
 
-`codex_webos` links BearSSL 0.6 (already vendored for `codex_androidtv`) and
+The plugin's worker links BearSSL 0.6 (already vendored for `codex_androidtv`) and
 defaults to `auto` transport: it tries `wss://<tv>:3001` first (accepting the
 TV's self-signed RSA or ECDSA certificate while authenticating with the paired
 `client-key`), automatically falls back to `ws://<tv>:3000` if port 3001 refuses
@@ -104,24 +104,66 @@ or fails, and remembers whichever transport succeeded.
 
 ## How it works on the hub
 
+LG webOS control is a first-party device plugin, `com.melodious.webos`
+([PLUGINS.md](PLUGINS.md)). It replaced the `codex_webos` daemon: the same SSAP,
+pointer-socket and Wake-on-LAN behaviour, now as a supervised worker.
+
 ```text
-Harmony engine ──HTTP POST 127.0.0.1:8096/cmd──► codex_webos ──wss:3001 / ws:3000──► LG TV
-                                                     │   └──pointer WebSocket──────► LG TV
-                                                     └──UDP Wake-on-LAN (ports 7/9)► LAN
-web/desktop app ──/api/webos/*──► codex_webui ──proxy──► codex_webos (127.0.0.1:8096)
+Harmony engine ──HTTP POST 127.0.0.1:8096/cmd──► plugin-service ──fd 3──► webOS worker ──wss:3001 / ws:3000──► LG TV
+ (the record the 2.x writer made, unchanged)      (answers 200 at once)       │   └──pointer WebSocket──────► LG TV
+                                                                              └─ system.wol / system.arp ──► plugin-service ──UDP WoL──► LAN
+web/desktop app ──/api/webos/*──► codex_webui ──control socket RPC──► plugin-service ──► webOS worker
 ```
 
-- **`codex_webos`** (`payload/source/codex_webos.c`, BearSSL 0.6) listens on
-  `127.0.0.1:8096` only and is kept running by `/data/codex/webos_service.sh`.
-- **Storage:** `/data/codex/webos/tvs.tsv` (mode `0600`, atomic write-and-rename)
-  stores each TV's id, host, MAC, transport preference, name, and `client-key`.
-- **Devices:** `codexactivity`'s `CommitWebOsDevices` creates `Television`
-  (`Transport = 64`) devices with `AutoDetectedDevice.Id = melodious-webos-<id>`
-  and `{d}`, `{host}`, `{mac}`, `{keySlot}` tokens — never the `client-key`.
+- **The worker** (`payload/source/webos_worker.c`, BearSSL 0.6, 197,240 bytes) runs as
+  an unprivileged user in an empty chroot. It never opens a file or a raw
+  socket: its TV list and pairing keys go through the hub's vault, and
+  Wake-on-LAN and ARP lookups are requests the hub makes for it. Packaged as an
+  `MPK1` (201,036 bytes of the 262,144-byte cap).
+- **Port 8096** belongs to `plugin-service` while the plugin is installed. It
+  answers the engine's `{"device","command"}` POST with `200 {"ok":true}` at once
+  and hands the command to the worker, so a restarting worker never stalls the
+  engine. It never takes the port from a legacy daemon that still holds it.
+- **Storage:** the vault record `tvs.tsv` (mode `0600`) holds each TV's id,
+  host, MAC, transport preference, name and `client-key`. Nothing else holds a key.
+- **Devices:** `codexactivity`'s `CommitWebOsDevices` is unchanged. It creates
+  `Television` (`Transport = 64`) devices with
+  `AutoDetectedDevice.Id = melodious-webos-<id>` and `{d}`, `{host}`, `{mac}`,
+  `{keySlot}` tokens, never the `client-key`. Existing devices, activities and
+  button maps keep working with no change.
+- **`/api/webos/*`** keep their request and response shapes; each is one RPC on
+  the plugin service's root-only control socket.
 - **Android gap:** Adding, editing network host/MAC, and pairing native LG webOS
   TVs is currently Web/Desktop-only (same as Android TV). Once added, Android
   fully supports the TV in activities, remote/command screens, badges, and
   Device Settings.
+
+### Upgrading from the `codex_webos` daemon (2.x)
+
+Releases install the plugin themselves, the installers and the app's hub update
+alike. On an upgrade the hub copies `/data/codex/webos/tvs.tsv` into the plugin's
+vault, starts the worker, and only after the new software has started and
+answered does it stop and delete `codex_webos` and `webos_service.sh`. A paired
+TV is **not** re-paired and is not asked to accept anything: the worker
+reconnects with the stored key.
+
+- **If the plugin cannot be installed** (no room, a worker that will not start)
+  the whole update is rolled back: the previous software, `codex_webos` and
+  `webos_service.sh` are exactly as they were, still running, and the TV still
+  answers.
+- **Flash:** the swap shrinks flash (the plugin's installed files, 201,036
+  bytes, replace the 218,600-byte daemon). A hub with as little as about 1,272
+  KiB free can take it: this package needs only its own size plus a 128 KiB
+  margin while both exist, not the 1,536 KiB floor that third-party plugins
+  need. Measured numbers are in [PLUGINS.md](PLUGINS.md#bundled-first-party-plugins).
+- **The 2.x store stays** at `/data/codex/webos/tvs.tsv`, untouched, as it was
+  at the moment of the upgrade.
+- **A TV paired after the upgrade lives only in the plugin.** If the plugin is
+  later removed (Settings, Plugins), its state is deleted with it, every TV
+  paired through it, the migrated ones included. Reinstalling re-migrates the
+  2.x store, so only the TVs that were paired before the upgrade come back; any
+  TV paired afterwards must be paired again. There is no write-back to the 2.x
+  store.
 
 ## Limitations and out of scope
 
@@ -136,15 +178,17 @@ web/desktop app ──/api/webos/*──► codex_webui ──proxy──► cod
 
 ## Testing without a real TV
 
-Build the native host binary with BearSSL 0.6 and run the mock-TV protocol spike,
-integration suite, and Wake-on-LAN unit tests:
+Build the worker for your host with BearSSL 0.6 and run the unit tests and the
+behaviour suites against the mock TV. The worker needs the hub's supervisor, so
+the suites use `tools/webos/worker_hub.py`, a stand-in that speaks the same
+protocol, brokers the vault, ARP and Wake-on-LAN calls (nothing is sent on a
+network), and returns the replies `/api/webos/*` returns:
 
 ```sh
-cc -O2 -Ibuild/tmp/bearssl-0.6/inc -Ibuild/tmp/bearssl-0.6/src \
-  -o build/output/codex_webos-native payload/source/codex_webos.c \
-  $(find build/tmp/bearssl-0.6/src -name '*.c' | LC_ALL=C sort)
-
-python3 tools/webos/webos_spike_test.py --codex-webos build/output/codex_webos-native
-python3 tools/webos/webos_smoke.py --codex-webos build/output/codex_webos-native
-sh tools/webos/wol_test.sh
+sh tools/webos/wol_test.sh            # MAC, SSRF guard, PowerOn honesty, brokered WoL
+sh tools/webos/webos_worker_test.sh   # builds the worker, runs the protocol spike and the full behaviour suite
+sh tools/ci/run_suites.sh plugin-broker plugin-vault plugin-test-switch
 ```
+
+The real MIPS worker, the real supervisor and the real `codex_webui`, together,
+are exercised by `tools/hub-emu/webos-qa.mjs` (see `tools/hub-emu/README.md`).

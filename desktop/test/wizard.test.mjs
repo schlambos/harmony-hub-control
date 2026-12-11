@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { HUB_FILES, unzipCommand } = require("../src/hub-update.js");
+const { HUB_FILES, HUB_PLUGIN_PACKAGES, unzipCommand } = require("../src/hub-update.js");
 const {
   WIZARD_CHANNELS,
   READONLY_BRIDGE_ACTIONS,
@@ -1222,6 +1222,10 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
             }
           }
           fs.writeFileSync(path.join(top, "payload/bin/MANIFEST.txt"), manifest);
+          for (const rel of HUB_PLUGIN_PACKAGES) {
+            fs.mkdirSync(path.dirname(path.join(top, rel)), { recursive: true });
+            fs.writeFileSync(path.join(top, rel), "plugin package\n");
+          }
           const realZip = path.join(zipBuildDir, "melodious-hub-2.2.0.zip");
           if (process.platform === "win32") {
             execFileSync(unzipCommand(realZip, zipBuildDir)[0], ["-a", "-c", "-f", realZip, "-C", zipBuildDir, "melodious-hub-2.2.0"]);

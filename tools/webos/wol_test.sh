@@ -1,7 +1,7 @@
 #!/bin/sh
-# Builds and runs tools/webos/wol_test.c: unit tests for codex_webos's
-# Wake-on-LAN, MAC validation, SSRF guard, and discrete PowerOn honesty.
-# Zero packets are sent on the network.
+# Builds and runs tools/webos/wol_test.c: unit tests for the webOS plugin
+# worker's MAC validation, SSRF guard, discrete PowerOn honesty and brokered
+# Wake-on-LAN request. Zero packets are sent on the network.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)

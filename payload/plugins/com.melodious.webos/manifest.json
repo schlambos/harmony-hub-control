@@ -1,0 +1,367 @@
+{
+ "id": "com.melodious.webos",
+ "name": "LG webOS TV",
+ "publisher": "Melodious",
+ "version": "1.0.0",
+ "target": "mips-linux-musleabi",
+ "protocol": {
+  "major": 1,
+  "minMinor": 1,
+  "maxMinor": 1
+ },
+ "capabilities": [
+  "lan",
+  "pairing",
+  "wol",
+  "vault",
+  "state",
+  "compat"
+ ],
+ "types": [
+  {
+   "id": "tv",
+   "label": "LG webOS TV",
+   "commands": [
+    {
+     "id": "poweron",
+     "label": "Power On",
+     "mode": "once"
+    },
+    {
+     "id": "poweroff",
+     "label": "Power Off",
+     "mode": "once"
+    },
+    {
+     "id": "powertoggle",
+     "label": "Power Toggle",
+     "mode": "once"
+    },
+    {
+     "id": "volumeup",
+     "label": "Volume Up",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "volumedown",
+     "label": "Volume Down",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "mute",
+     "label": "Mute",
+     "mode": "once"
+    },
+    {
+     "id": "play",
+     "label": "Play",
+     "mode": "once"
+    },
+    {
+     "id": "pause",
+     "label": "Pause",
+     "mode": "once"
+    },
+    {
+     "id": "playpause",
+     "label": "Play Pause",
+     "mode": "once"
+    },
+    {
+     "id": "stop",
+     "label": "Stop",
+     "mode": "once"
+    },
+    {
+     "id": "directionup",
+     "label": "Direction Up",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "directiondown",
+     "label": "Direction Down",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "directionleft",
+     "label": "Direction Left",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "directionright",
+     "label": "Direction Right",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "select",
+     "label": "Select",
+     "mode": "once"
+    },
+    {
+     "id": "back",
+     "label": "Back",
+     "mode": "once"
+    },
+    {
+     "id": "home",
+     "label": "Home",
+     "mode": "once"
+    },
+    {
+     "id": "exit",
+     "label": "Exit",
+     "mode": "once"
+    },
+    {
+     "id": "menu",
+     "label": "Menu",
+     "mode": "once"
+    },
+    {
+     "id": "info",
+     "label": "Info",
+     "mode": "once"
+    },
+    {
+     "id": "guide",
+     "label": "Guide",
+     "mode": "once"
+    },
+    {
+     "id": "channelup",
+     "label": "Channel Up",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "channeldown",
+     "label": "Channel Down",
+     "mode": "repeatStep"
+    },
+    {
+     "id": "red",
+     "label": "Red",
+     "mode": "once"
+    },
+    {
+     "id": "green",
+     "label": "Green",
+     "mode": "once"
+    },
+    {
+     "id": "yellow",
+     "label": "Yellow",
+     "mode": "once"
+    },
+    {
+     "id": "blue",
+     "label": "Blue",
+     "mode": "once"
+    },
+    {
+     "id": "dash",
+     "label": "Dash",
+     "mode": "once"
+    },
+    {
+     "id": "record",
+     "label": "Record",
+     "mode": "once"
+    },
+    {
+     "id": "number0",
+     "label": "Number 0",
+     "mode": "once"
+    },
+    {
+     "id": "number1",
+     "label": "Number 1",
+     "mode": "once"
+    },
+    {
+     "id": "number2",
+     "label": "Number 2",
+     "mode": "once"
+    },
+    {
+     "id": "number3",
+     "label": "Number 3",
+     "mode": "once"
+    },
+    {
+     "id": "number4",
+     "label": "Number 4",
+     "mode": "once"
+    },
+    {
+     "id": "number5",
+     "label": "Number 5",
+     "mode": "once"
+    },
+    {
+     "id": "number6",
+     "label": "Number 6",
+     "mode": "once"
+    },
+    {
+     "id": "number7",
+     "label": "Number 7",
+     "mode": "once"
+    },
+    {
+     "id": "number8",
+     "label": "Number 8",
+     "mode": "once"
+    },
+    {
+     "id": "number9",
+     "label": "Number 9",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi1",
+     "label": "Input HDMI 1",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi2",
+     "label": "Input HDMI 2",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi3",
+     "label": "Input HDMI 3",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi4",
+     "label": "Input HDMI 4",
+     "mode": "once"
+    }
+   ],
+   "inputs": [
+    {
+     "id": "hdmi1",
+     "label": "HDMI 1",
+     "commandId": "inputhdmi1"
+    },
+    {
+     "id": "hdmi2",
+     "label": "HDMI 2",
+     "commandId": "inputhdmi2"
+    },
+    {
+     "id": "hdmi3",
+     "label": "HDMI 3",
+     "commandId": "inputhdmi3"
+    },
+    {
+     "id": "hdmi4",
+     "label": "HDMI 4",
+     "commandId": "inputhdmi4"
+    }
+   ],
+   "power": {
+    "mode": "discrete",
+    "on": "poweron",
+    "off": "poweroff"
+   },
+   "state": [
+    {
+     "id": "power",
+     "label": "Power",
+     "kind": "readOnly"
+    },
+    {
+     "id": "volume",
+     "label": "Volume",
+     "kind": "number",
+     "min": 0,
+     "max": 100
+    },
+    {
+     "id": "muted",
+     "label": "Muted",
+     "kind": "boolean"
+    },
+    {
+     "id": "input",
+     "label": "Input",
+     "kind": "readOnly"
+    },
+    {
+     "id": "paired",
+     "label": "Paired",
+     "kind": "boolean"
+    },
+    {
+     "id": "connected",
+     "label": "Connected",
+     "kind": "boolean"
+    }
+   ],
+   "settings": [
+    {
+     "id": "host",
+     "label": "TV IPv4 address",
+     "kind": "ip",
+     "required": true,
+     "maxLength": 15
+    },
+    {
+     "id": "mac",
+     "label": "MAC address (for Wake-on-LAN)",
+     "kind": "mac",
+     "maxLength": 17
+    },
+    {
+     "id": "name",
+     "label": "Name",
+     "kind": "text",
+     "maxLength": 64
+    },
+    {
+     "id": "proto",
+     "label": "Connection",
+     "kind": "enum",
+     "choices": [
+      {
+       "id": "auto",
+       "label": "Automatic"
+      },
+      {
+       "id": "wss",
+       "label": "Secure (wss, port 3001)"
+      },
+      {
+       "id": "ws",
+       "label": "Plain (ws, port 3000)"
+      }
+     ]
+    },
+    {
+     "id": "ws_port",
+     "label": "ws port",
+     "kind": "number",
+     "min": 1,
+     "max": 65535
+    },
+    {
+     "id": "wss_port",
+     "label": "wss port",
+     "kind": "number",
+     "min": 1,
+     "max": 65535
+    }
+   ],
+   "actions": [
+    {
+     "id": "refresh_choices",
+     "label": "Refresh inputs and apps"
+    }
+   ],
+   "pairing": {
+    "mode": "prompt"
+   }
+  }
+ ]
+}

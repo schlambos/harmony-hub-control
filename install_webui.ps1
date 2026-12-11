@@ -218,7 +218,15 @@ $BackupKeep = 3
 $ResourceBackupRoot = "/data/codex/resource-backups"
 $RepairRemoteMapsFlag = "/data/codex/repair_remote_maps"
 $BinDir = "/data/codex/bin"
-$ManagedBinFiles = @("dropbear", "dropbearkey", "hal_multiremote", "hal_remotes", "MANIFEST.txt")
+# codex_webos is no longer shipped (the LG webOS plugin replaced it) but is never swept as dead data:
+# bundled_plugins.sh removes it once the plugin has taken over, and not before.
+$ManagedBinFiles = @("dropbear", "dropbearkey", "hal_multiremote", "hal_remotes", "MANIFEST.txt", "codex_webos")
+# First-party device plugins ride in the staging folder (RAM) and are installed by bundled_plugins.sh;
+# this stamp (the MD5 of the package) says which one the hub has.
+$BundledPluginStamp = "/data/codex/plugins/bundled/com.melodious.webos.stamp"
+$BundledPluginPackages = @("plugins/com.melodious.webos.mpk")
+$script:PluginsStaged = $false
+$script:PluginsInstalled = $false
 $BinDirScan = @'
 ls -l /data/codex/bin 2>/dev/null | awk '/^-/ {print "bin_file bytes="$5" name="$NF}'; awk '$1 ~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]/ && length($1) == 32 {print "old_manifest md5="$1" name="$2}' /data/codex/bin/MANIFEST.txt 2>/dev/null; for f in /data/codex/bin/*; do [ -f "$f" ] && [ ! -L "$f" ] && md5sum "$f"; done; :
 '@
@@ -365,9 +373,9 @@ $GateScriptSpecs = @(
     @("/data/codex/usb_eth_service.sh", "755", "runtime", "scripts/usb_eth_service.sh"),
     @("/data/codex/usb_port_service.sh", "755", "runtime", "scripts/usb_port_service.sh"),
     @("/data/codex/androidtv_service.sh", "755", "runtime", "scripts/androidtv_service.sh"),
-    @("/data/codex/webos_service.sh", "755", "runtime", "scripts/webos_service.sh"),
     @("/data/codex/ble_service.sh", "755", "runtime", "scripts/ble_service.sh"),
     @("/data/codex/hubd_service.sh", "755", "runtime", "scripts/hubd_service.sh"),
+    @("/data/codex/bundled_plugins.sh", "755", "runtime", "scripts/bundled_plugins.sh"),
     @("/data/codex/recovery_ap.sh", "755", "runtime", "scripts/recovery_ap.sh"),
     @("/data/codex/codex_breadcrumb.sh", "755", "runtime", "scripts/codex_breadcrumb.sh"),
     @("/pkg/codexactivity/codexactivity.lua", "644", "plugin", "activity/codexactivity.lua"),
@@ -418,7 +426,7 @@ USB_ETH_CONF=/data/codex/usb_eth.conf
 WIFI_WAIT=${CODEX_WIFI_WAIT:-15}
 
 BOOTSTRAP_ALWAYS="/etc/init.d/rcS.local /opt/luaworks/tasks/connectserver/netservicestarter.lua"
-BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
+BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/androidtv_service.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
 
 die() { echo "error=$*"; exit 1; }
 
@@ -1655,7 +1663,8 @@ function Build-Inventory() {
     Add-Candidate (New-Candidate "/data/codex/recovery_ap.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/recovery_ap.sh"))
     Add-Candidate (New-Candidate "/data/codex/codex_breadcrumb.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/codex_breadcrumb.sh"))
     Add-Candidate (New-Candidate "/data/codex/androidtv_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/androidtv_service.sh"))
-    Add-Candidate (New-Candidate "/data/codex/webos_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/webos_service.sh"))
+    Add-Candidate (New-Candidate "/data/codex/bundled_plugins.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/bundled_plugins.sh"))
+    Add-Candidate (New-Candidate $BundledPluginStamp "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.webos.stamp"))
     Add-Candidate (New-Candidate "/data/codex/ble_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/ble_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/hubd_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/hubd_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/androidtv-input-presets.json" "644" "runtime" -Local (Join-Path $Payload "androidtv/input-presets.json"))
@@ -1784,6 +1793,52 @@ function Send-FlashHelper() {
     Invoke-Remote "cat > $(Remote-Quote $remote) && chmod 700 $(Remote-Quote $remote)" ([IO.File]::ReadAllBytes($local)) 90000 | Out-Null
     $script:FlashHelperRemote = $remote
     Info "staged flash probe $remote (RAM only, never installed)"
+}
+
+function Test-BundledPluginsPending() {
+    # True when this run installs the stamp: the hub's first-party plugin is not this release's.
+    return [bool](Get-ActiveCandidates | Where-Object { $_.Dest -eq $BundledPluginStamp })
+}
+
+function Send-BundledPlugins() {
+    # First-party plugin packages go to the staging folder (RAM) only; plugin-service keeps the installed copy.
+    $script:PluginsStaged = $false
+    if (-not (Test-BundledPluginsPending)) { return }
+    Invoke-Remote "mkdir $(Remote-Quote "$Stage/plugins") && chmod 700 $(Remote-Quote "$Stage/plugins")" $null 30000 | Out-Null
+    foreach ($rel in $BundledPluginPackages) {
+        $local = Join-Path $Payload $rel
+        $name = Split-Path -Leaf $rel
+        $remote = "$Stage/plugins/$name"
+        Invoke-Remote "cat > $(Remote-Quote $remote) && chmod 600 $(Remote-Quote $remote)" ([IO.File]::ReadAllBytes($local)) 90000 | Out-Null
+        KV "staged_plugin=$name bytes=$((Get-Item -LiteralPath $local).Length) (RAM only, never installed as a file)"
+    }
+    $script:PluginsStaged = $true
+}
+
+function Install-BundledPlugins() {
+    # The old daemon a plugin replaces keeps serving until Remove-LegacyDaemons.
+    $script:PluginsInstalled = $false
+    if (-not $script:PluginsStaged) { return }
+    Step "Installing first-party device plugins"
+    $r = Invoke-RemoteRc "sh /data/codex/bundled_plugins.sh ensure $(Remote-Quote "$Stage/plugins")" $null 180000
+    foreach ($line in (($r.Out + $r.Err) -split "`n")) { if ($line.Trim()) { Info $line.Trim() } }
+    if ($r.Code -ne 0) {
+        throw "the LG webOS TV plugin was refused; the old software and the old TV daemon are untouched"
+    }
+    $script:PluginsInstalled = $true
+}
+
+function Undo-BundledPlugins() {
+    if (-not $script:PluginsInstalled) { return }
+    Invoke-Remote "sh /data/codex/bundled_plugins.sh undo $(Remote-Quote "$Stage/plugins")" $null 60000 | Out-Null
+    $script:PluginsInstalled = $false
+}
+
+function Remove-LegacyDaemons() {
+    # Last of all, once the new software has started and answered: the daemon a plugin replaced goes.
+    if (-not $script:PluginsInstalled) { return }
+    $out = Invoke-Remote "sh /data/codex/bundled_plugins.sh retire" $null 60000
+    foreach ($line in ($out -split "`n")) { if ($line.Trim()) { Info $line.Trim() } }
 }
 
 function Measure-Flash() {
@@ -2880,7 +2935,7 @@ function Invoke-PostWiring() {
         "ln -sf dropbearmulti /data/codex/bin/dropbear; " +
         "ln -sf dropbearmulti /data/codex/bin/dropbearkey; " +
         "chmod 755 $binChmod /data/codex/init.sh /data/codex/offline_egress_guard.sh " +
-        "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/androidtv_service.sh /data/codex/webos_service.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /usr/sbin/dropbear " +
+        "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/androidtv_service.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /usr/sbin/dropbear " +
         "/usr/sbin/dropbearkey /etc/init.d/rcS.local; " +
         "chmod 644 /data/codex/modules/usb-net/r8152.ko /data/codex/modules/usb-net/usbnet.ko /data/codex/modules/usb-net/asix.ko /data/codex/modules/usb-net/cdc_ether.ko /data/codex/modules/usb-net/cdc_ncm.ko /data/codex/modules/usb-net/ax88179_178a.ko /data/codex/modules/usb-net/README.md 2>/dev/null || true; " +
         "chmod 600 /data/codexmqtt/config.json 2>/dev/null || true; " +
@@ -2909,8 +2964,6 @@ function Start-Services() {
         "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & " +
         "killall codex_androidtv 2>/dev/null || true; " +
         "if [ -x /data/codex/androidtv_service.sh ]; then /data/codex/androidtv_service.sh >/dev/null 2>&1 & fi; " +
-        "killall codex_webos 2>/dev/null || true; " +
-        "if [ -x /data/codex/webos_service.sh ]; then /data/codex/webos_service.sh >/dev/null 2>&1 & fi; " +
         "killall codex_hubd 2>/dev/null || true; " +
         "if [ -x /data/codex/hubd_service.sh ]; then /data/codex/hubd_service.sh >/dev/null 2>&1 & fi; " +
         "sleep 1; " +
@@ -3506,6 +3559,8 @@ try {
 
 try {
     Invoke-PostWiring
+    Send-BundledPlugins
+    Install-BundledPlugins
     Step "Restarting services"
     Start-Services
 } catch {
@@ -3513,6 +3568,7 @@ try {
     # reverse-roll back; the rollback material stays intact.
     $err = $_.Exception.Message
     try {
+        Undo-BundledPlugins
         Invoke-Rollback "post-install wiring/start failed: $err"
         Start-Services
     } catch {
@@ -3525,6 +3581,7 @@ try {
 } catch {
     $err = $_.Exception.Message
     try {
+        Undo-BundledPlugins
         Invoke-Rollback "smoke test failed: $err"
         Start-Services
     } catch {
@@ -3532,6 +3589,8 @@ try {
     }
     throw "smoke test failed and changes were rolled back: $err"
 }
+
+Remove-LegacyDaemons
 
 Show-FlashAfterInstall
 Remove-StagingTree

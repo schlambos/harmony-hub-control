@@ -22,8 +22,8 @@ The manifest is a UTF-8 JSON object:
 | --- | --- |
 | `id`, `name`, `publisher`, `version` | Immutable namespaced ID, display name, self-reported publisher, release version. |
 | `target` | `mips-linux-musleabi` (ABI, not a requirement to use a specific C runtime). |
-| `protocol` | `{ "major": 1, "minMinor": 0, "maxMinor": 0 }` for this revision. |
-| `capabilities` | Array drawn from `lan`, `discovery`, `pairing`. `lan` documents intent; stock Linux doesn't restrict connections to declared targets. |
+| `protocol` | `{ "major": 1, "minMinor": 0, "maxMinor": 1 }` for this revision. Minor 1 is additive: brokered syscalls, `hello` entropy, lease-carrying sends and the extra capabilities below. A 1.0 worker and a 1.0 manifest are still accepted. |
+| `capabilities` | Array drawn from `lan`, `discovery`, `pairing`, `wol`, `mdns`, `vault`, `state`, `compat`. `lan` documents intent; stock Linux doesn't restrict connections to declared targets. `vault` and `wol` declare use of the hub's brokered credentials and Wake-on-LAN; `compat` marks a first-party plugin that keeps a legacy loopback port. |
 | `types` | Nonempty array of device type descriptors. |
 
 IDs are 1–48 ASCII bytes: lowercase letters, digits, `_` and `-`, starting
@@ -32,7 +32,7 @@ nonempty components. IDs never derive from labels, addresses or discovery
 order. The hub assigns device instance IDs. Clients render labels as text.
 
 A device type has `id`, `label`, `commands`, `inputs`, `power`, `state` and
-`settings`. Limit four types per plugin; 64 commands, 16 inputs and 32 fields
+`settings`. Limit four types per plugin; 64 commands, 32 inputs and 32 fields
 per type. A command has `id`, `label`, and `mode`: `once`, `repeatStep` or
 `phased`. A `phased` command is app-only unless it declares
 `fireFallback: true`. An input has `id`, `label`, and `commandId`. Power's
@@ -40,6 +40,14 @@ per type. A command has `id`, `label`, and `mode`: `once`, `repeatStep` or
 or `toggle` (with `toggle`). Power and input mappings reference declared
 commands that support `fire`. Per-device capabilities can narrow the
 declared set or populate bounded choices.
+
+A type may also declare three optional members. `actions` is an array of
+`{id,label,params?}` (at most 16) naming the `action` field IDs the type
+offers, such as `refresh_choices` or `try_input`; `params` uses the field
+schema below without secrets. `discovery` is `{"mode":"lan"|"mdns"|"ssdp"}`
+and tells the app which search to run. `pairing` is
+`{"mode":"none"|"prompt"|"pin"|"confirm","fields"?}` and tells the app which
+pairing steps to expect. Omit all three for a manually configured device.
 
 ### Forms
 
@@ -71,11 +79,15 @@ outstanding work, reject duplicate keys, and page large catalogs. Use ASCII
 object keys without escapes and at most 16 levels of nesting.
 
 ```json
-{"id":1,"method":"hello","params":{"major":1,"minMinor":0,"maxMinor":0}}
-{"id":1,"result":{"major":1,"minor":0}}
+{"id":1,"method":"hello","params":{"major":1,"minMinor":0,"maxMinor":1,"entropy":"<64 hex>"}}
+{"id":1,"result":{"major":1,"minor":1}}
 {"id":2,"error":{"code":"unavailable"}}
 {"event":"state.changed","params":{"deviceId":"dev1","reachable":true,"level":50}}
 ```
+
+`hello` may carry `entropy`: 32 bytes of hub-generated seed material in
+lowercase hex. Use it to seed your own PRNG; a worker that ignores it must
+still work. A worker that negotiated minor 0 never receives it.
 
 Replies echo the positive request ID with exactly one of `result` or `error`.
 Events never have request IDs. `error.code` is a stable token such as
@@ -86,14 +98,47 @@ minor changes are additive and optional; incompatible changes use a new major.
 
 | Method | Contract |
 | --- | --- |
-| `health` | Empty parameters; success is `{"ready":true}`. Report worker readiness independently of device reachability. |
+| `health` | Empty parameters; success is `{"ready":true}`. Report worker readiness independently of device reachability. The hub asks once and waits a second before asking again, and an install-time probe allows little more than that, so a worker that still has startup work to finish should hold its first reply for a short time (a few hundred milliseconds) rather than answer `ready:false`. |
 | `stop` | Stop accepting work, reply and exit. The hub reaps the worker and enforces a deadline. |
 | `discover.start/status/cancel` | An explicit bounded session returning typed candidates with opaque candidate IDs. Support manual setup where the type allows it. |
 | `pair.start/status/submit/cancel` | Start with type and candidate or manual settings; later calls carry `sessionId`. `submit` provides responses to a prompt. Next steps: `waiting_for_tv`, `enter_code`, `confirm_on_device`, `success` and `error`. Success stages settings/credentials for publication by the hub. |
 | `settings.get/validate/apply` | Read by `deviceId`. Validate and stage resulting capabilities; apply using the expected `revision`. Do not return secrets. |
 | `unpair` | Idempotent local forget after hub ownership/reference checks. Remote revocation is best effort, with a separate outcome. |
-| `send` | `{deviceId,commandId,phase,gestureId?,deadlineMs}`. Phases: `fire`, `press`, `hold`, `release`. `deadlineMs` is the remaining time at dispatch, measured with a monotonic clock. |
+| `send` | `{deviceId,commandId,phase,leaseMs?,gestureId?,deadlineMs,configuration}`. Phases: `fire`, `press`, `hold`, `release`. `deadlineMs` is the remaining time at dispatch, measured with a monotonic clock. A `press` or `hold` may carry `leaseMs` (250–3000, default 1200); the hub then sends a `release` for the same device and command when the lease expires, so a lost app, a dropped connection or a crashed worker never leaves a key down. |
 | `state.get` | Typed snapshot by `deviceId`: `reachable`, `power` (`on`, `standby`, `off`, `unknown`), and optional declared values such as input, volume or level. `state.changed` supplies deltas. |
+
+### Brokered calls (minor 1)
+
+A worker never touches `/data/codex` and never needs a privilege it does not
+have. It asks the hub on the same descriptor with its own request IDs
+(`{"id":…,"method":"…","params":{…}}`); the hub answers with the matching
+`result` or `error`. Keep those IDs distinct from the ones the hub sends you,
+and keep handling hub requests while you wait for a reply.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `vault.get` | `key`, optional `encoding` (`base64`) | `{"found":true,"encoding":"utf8"\|"base64","data":"…"}` or `{"found":false}` |
+| `vault.set` | `key`, `data`, `encoding` | `{"ok":true}`; `low_flash`, `quota_exceeded`, `storage_error` |
+| `vault.delete` | `key` | `{"ok":true}` (idempotent) |
+| `vault.list` | optional `prefix` | `{"keys":[…]}` |
+| `system.arp` | `ip` | `{"found":true,"mac":"aa:bb:cc:dd:ee:ff"}` or `{"found":false}` |
+| `system.wol` | `mac` | `{"ok":true,"sent":N}`; `rate_limited`, `invalid_mac`, `wol_failed` |
+
+Vault keys are 1–64 characters of `[A-Za-z0-9_.-]`, start alphanumerically and
+never contain `..`. A record is at most 16 KiB and a plugin's whole vault at
+most 128 KiB; the hub refuses a write that would take logical `/data` below its
+1,536 KiB floor. The hub is the only writer and keeps records 0600 under its
+own state directory, so a worker running as an install-time health probe may
+read but not write. `system.wol` is rate limited per worker: treat
+`rate_limited` as "already waking it".
+
+The hub keeps the last snapshot per device in RAM and marks it stale after
+30 seconds or whenever the worker is unavailable. It records `reachable`,
+`fresh`, the booleans `on`, `mute`, `muted`, `paired`, `connected`,
+`quickStart` and `appLinks`, the numbers `volume`, `volumeMax`, `level`,
+`appCount`, `keysSent` and `connects`, and the strings `power`, `input`, `app`,
+`vendor`, `model`, `host`, `mac`, `proto`, `error` and `name`. Other fields are
+dropped, so declare what the app should show.
 
 Sessions belong to the initiating admin and plugin/device, expire, and are
 cancelable. Cancelling, timing out or restarting discards a staged pairing
@@ -152,6 +197,72 @@ interruption. Budget for both slots and staging overhead above a 1,536 KiB
 floor on logical `/data`. Worker failure or package removal never removes
 devices or maps; deliberate device removal checks references.
 
+### Compatibility ingress and legacy migration
+
+The hub owns the loopback ports a first-party plugin replaces. While such a
+plugin is installed, `plugin-service` binds the legacy port and answers the
+engine's `{"device","command"}` record itself — HTTP 200 with
+`{"ok":true}` — then hands the work to the worker, so `ipmanager` never stalls
+while a worker restarts, rolls back or is quarantined. The listener follows
+the registry: it appears when the plugin is installed and disappears when it
+is removed, and the legacy daemon must not be running at the same time. The
+service only binds the port when nothing else holds it, retrying every half
+second, so a legacy daemon that is still running keeps serving until it exits
+or is retired, and a daemon started later cannot bind: at no moment do two
+processes answer. Nothing in this framework starts the legacy daemon again.
+
+Installing one of those plugins also migrates its old store in place. The hub
+copies `/data/codex/webos/tvs.tsv` and the Android TV files
+(`client.key.der`, `client.crt.der`, `tvs.tsv`, `tv-<id>.crt.der`,
+`inputs-<id>.tsv`) into the plugin's vault **without touching the originals**,
+probes the candidate worker, and only then writes a `migrated.v1` marker. A
+failed probe or a refused install removes the staged copies and leaves the
+legacy store exactly as it was; once committed, the legacy files are never
+read again. Existing device IDs, ownership tags, input maps, activity
+references and button overrides are untouched, so nobody re-pairs a TV.
+
+### Bundled first-party plugins
+
+`com.melodious.webos` (and, later, `com.melodious.androidtv`) ship inside a
+release and replace a legacy daemon. The installers and the app's hub update
+install them, with these rules.
+
+- **Delivery.** The package is never kept on flash. The installer or the update
+  sends it to the hub's RAM staging folder and runs
+  `/data/codex/bundled_plugins.sh ensure <dir>`, which calls
+  `plugin-service --ensure FILE`. A small stamp file
+  (`/data/codex/plugins/bundled/<id>.stamp`, the package's MD5) is what an update
+  compares: only when it differs are the packages sent and `ensure` run, so a
+  plugin the owner removed stays removed.
+- **`--ensure FILE`** installs a package only when the hub does not already run
+  exactly those bytes (or a newer version); it writes nothing when there is nothing
+  to do and prints `{"ok":true,"changed":false}`. Otherwise it is `--install`: stage
+  a copy of the old store in the vault, probe the new worker, publish, commit the
+  migration marker.
+- **The old daemon is touched last.** `bundled_plugins.sh retire` stops its service
+  loop and itself, and deletes its files, only after the update has otherwise
+  succeeded (after the restart and the health check, or just before the reboot).
+  A refused `ensure`, or any later failure, rolls the whole update back with the
+  daemon and its store exactly as they were. `bundled_plugins.sh undo` removes a
+  plugin the update installed fresh, or steps an upgraded one back one generation,
+  before the files are restored.
+- **Flash.** Installing replaces a daemon, so it is a swap, not growth. A bundled
+  replacement installed through `--ensure` needs `package size + 128 KiB` free
+  while both exist (`PLUGIN_SWAP_MARGIN`), and each vault write it makes needs
+  32 KiB beyond the record (`PLUGIN_VAULT_SWAP_MARGIN`), instead of the 1,536 KiB
+  floor. Third-party plugins, and `--install` of anything, keep the floor. A
+  refusal reports `{"error":"low_flash","required":N,"available":M}`. Measured for
+  the webOS swap (`tools/plugins/measure_swap.py`): removed `codex_webos` 218,600
+  bytes and `webos_service.sh` 947; added the installed worker 197,240, its
+  manifest 3,788, the vault record about 150, the stamp 33 and
+  `bundled_plugins.sh` 4,144: **net -14,192 bytes raw, about -10,024 bytes in the
+  JFFS2 model**. `plugin-service` itself (150,088 bytes) is the framework, not the swap.
+- **Removing a plugin** stops its worker first (the supervisor is told before the
+  state is deleted), then deletes its slots and its state tree: the vault, the
+  migration marker and every credential saved through it. Reinstalling a plugin
+  that replaced a legacy daemon migrates the legacy store again, as it was when the
+  daemon was retired.
+
 ### Management routes
 
 Paths below are relative to `/api/plugins/v1`. Use the normal hub sign-in
@@ -167,7 +278,7 @@ credentials if configured.
 | `GET /devices?pluginId=example.dimmer` | Registered devices, current settings revisions and redacted values. |
 | `POST /devices` | `pluginId`, `deviceId`, `typeId`, `name`, `values` and, when editing, the current `revision`. Retry a create with the same opaque device ID; never generate one per attempt. |
 
-From SSH, `plugin-service --inspect FILE`, `--install FILE`, `--list`,
+From SSH, `plugin-service --inspect FILE`, `--install FILE`, `--ensure FILE`, `--list`,
 `--rollback ID` and `--remove ID` use the same package store. The app's initial
 control path supports manual device setup and engine `fire`. Discovery,
 pairing, live schema actions and app gesture leases in the contract are
@@ -178,6 +289,10 @@ extension points without a management implementation in this cut.
 The conformance fixtures are in `tools/plugins/fixtures/`.
 `tools/plugins/test_ingress.py` drives the pinned MIPS service under QEMU
 user mode in a disposable Linux container, with a fault fixture worker.
-`tools/plugins/malta-init.sh` runs the storage and RAM checks in a full
-MIPS guest, using real MIPS workers. The test capacity mount is tmpfs.
+`tools/plugins/test_compat.py` drives the same service with
+`tools/plugins/compat_worker.c`: compatibility ingress, the control socket,
+brokered vault and system calls, and lease-expiry releases.
+`tools/plugins/vault_test.c` is a host unit test for the vault and the legacy
+migration. `tools/plugins/malta-init.sh` runs the storage and RAM checks in a
+full MIPS guest, using real MIPS workers. The test capacity mount is tmpfs.
 These checks don't establish exact stock JFFS2 or physical remote behavior.

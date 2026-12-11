@@ -79,6 +79,9 @@ pairing-status|sh tools/pairing-status-test/run.sh
 pimento-policy|cc -Wall -Wextra -Werror -I build/kernel6-sprint1/drivers -o $LOGS/pimento_policy_test build/kernel6-sprint1/tests/pimento_policy_test.c && $LOGS/pimento_policy_test
 mtdflash|cc -Wall -Wextra -Werror -o $LOGS/mtdflash_test build/kernel6-sprint1/tests/mtdflash_test.c && $LOGS/mtdflash_test
 k6-unlzma|cc -Wall -Wextra -Werror -I build/kernel6-sprint1/initramfs -o $LOGS/unlzma_test build/kernel6-sprint1/tests/unlzma_test.c && $LOGS/unlzma_test
+k6-bluetoothd|sh build/kernel6-sprint1/tests/bluetoothd_wrapper_test.sh
+k6-i2s|cc -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I build/kernel6-sprint1/tests/host-shim -I build/kernel6-sprint1/drivers -o $LOGS/harmony_i2s_state_test build/kernel6-sprint1/tests/harmony_i2s_state_test.c && $LOGS/harmony_i2s_state_test
+k6-dongle|sh build/kernel6-sprint1/tests/dongle_storage_test.sh
 night-mode|sh tools/night-mode-test/run.sh
 pairing-engine|sh tools/pairing-engine-test/run.sh
 bt-pairing-record|sh tools/bt-pairing-record-test/run.sh
@@ -135,6 +138,9 @@ lua-broadcast-wrap|luajit $LUA/netservicestarter-broadcast-wrap-test.lua
 lua-sandbox-globals|luajit $LUA/netservicestarter-sandbox-globals-test.lua
 lua-repeating-log-guard|luajit $LUA/lua-repeating-log-guard-test.lua
 lua-worker-loop|luajit $LUA/codexactivity-worker-loop-test.lua
+plugin-vault|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/plugin_vault_test tools/plugins/vault_test.c payload/source/plugins/vault.c payload/source/plugins/proto.c payload/source/plugins/wire.c payload/source/webui/semjson.c payload/source/webui/io.c && $LOGS/plugin_vault_test
+plugin-broker|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/plugin_broker_test tools/plugins/broker_test.c && $LOGS/plugin_broker_test
+plugin-test-switch|python3 tools/plugins/test_no_test_switch.py
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua
 engine-boot|sh tools/engine-boot-test/run.sh

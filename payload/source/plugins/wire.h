@@ -6,19 +6,26 @@
 #include "../webui/semjson.h"
 
 #define PLUGIN_ID_SIZE 49
+#define PLUGIN_COMMAND_SIZE 256
+#define PLUGIN_PHASE_SIZE 16
 #define PLUGIN_FRAME_MAX 32768
 #define PLUGIN_COMMAND_MS 350
+#define PLUGIN_ANDROIDTV_PORT 8095
+#define PLUGIN_WEBOS_PORT 8096
 #define PLUGIN_PORT 8097
 #define PLUGIN_ROOT "/data/codex/plugins"
 #define PLUGIN_STATUS_SOCKET "/var/volatile/melodious-plugins.sock"
+#define PLUGIN_CONTROL_SOCKET "/var/volatile/melodious-plugins-ctl.sock"
 #define PLUGIN_STATUS_MAX 24000
 
 struct plugin_command {
     uint64_t deadline;
+    uint32_t lease_ms;
     char plugin[PLUGIN_ID_SIZE];
     char device[PLUGIN_ID_SIZE];
-    char command[PLUGIN_ID_SIZE];
+    char command[PLUGIN_COMMAND_SIZE];
     char revision[PLUGIN_ID_SIZE];
+    char phase[PLUGIN_PHASE_SIZE];
 };
 
 struct plugin_frame {
