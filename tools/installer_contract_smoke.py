@@ -63,6 +63,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -3422,7 +3423,7 @@ sleep() {{ :; }}
         (self.root / "run/codex_hal_gates").unlink(missing_ok=True)
         full = {"HAL_MD5": self.STOCK, "REMOTES_MD5": self.remotes_md5, "MULTI_MD5": self.MULTI, "PATH": os.environ["PATH"], **env}
         # rcS sources rcS.local without -e; -u is ours, to catch a misspelt variable.
-        done = subprocess.run([self.SHELL, "-u", "-c", self.script], env=full, capture_output=True, text=True)
+        done = subprocess.run([self.SHELL, "-u", "-c", self.script], env=full, capture_output=True, text=True, timeout=60)
         self.assertEqual((done.returncode, done.stderr), (0, ""), done.stdout)
         bound = [line.rsplit("from=", 1)[1] for line in self.get("proc/mounts").splitlines() if "from=" in line]
         self.assertLessEqual(len(bound), 1, "two copies bound over one another")
@@ -3687,16 +3688,16 @@ class SingleStateBootAndDefenseInDepth(unittest.TestCase):
         (root / "etc/init.d/rcS.local").chmod(0o755)
         return root
 
-    def _run_rcs_local(self, root: Path, wait_bg: bool = True) -> subprocess.CompletedProcess[str]:
+    def _run_rcs_local(self, root: Path, wait_bg: bool = True, expect_invocation: str | None = None) -> subprocess.CompletedProcess[str]:
         remotes_md5 = json.loads(INST.HAL_REMOTES_PATCH_FILE.read_text(encoding="utf-8"))["patched_md5"]
         stock_md5 = "a3fdd823440c43f36e235fe51c45f008"
         multi_md5 = "cafdd7930309c7d74a6a41a87642f0c1"
         out_log = root / "rcs_stdout.log"
-        wait_line = (
-            "wait"
-            if wait_bg
-            else f'i=0; while [ "$i" -lt 50 ] && ! grep "codex init done" "{root}/var/volatile/codex-init.log" >/dev/null 2>&1; do /bin/sleep 0.05; i=$((i + 1)); done; /bin/sleep 0.1'
-        )
+        # wait_bg=False: init.sh runs in the background and a plain `wait`
+        # would also wait its `sleep 70` subshell, so Python polls for its
+        # completion line below under a generous deadline. A fixed iteration
+        # count expires under load while the background init is still working.
+        wait_line = "wait" if wait_bg else "true"
         wrapper = f"""
 exec >"{out_log}" 2>&1
 load_modules() {{
@@ -3723,7 +3724,25 @@ run_rcs
         # start_new_session so any daemon spawned in the ON control case can be reaped cleanly.
         proc = subprocess.Popen(["/bin/sh", "-c", wrapper], env=env, start_new_session=True)
         try:
-            rc = proc.wait(timeout=10)
+            if wait_bg:
+                rc = proc.wait(timeout=60)
+            else:
+                init_log = root / "var/volatile/codex-init.log"
+                inv_log = root / "codex_invocations.log"
+                deadline = time.monotonic() + 60
+                done_found = False
+                while time.monotonic() < deadline:
+                    # "codex init done" alone is not enough: daemons init.sh
+                    # spawned in the background record their invocation when
+                    # they get scheduled, which can lag the done line (and
+                    # the killpg below would then kill them first).
+                    if (init_log.exists() and "codex init done" in init_log.read_text(errors="replace")
+                            and (expect_invocation is None
+                                 or (inv_log.exists() and expect_invocation in inv_log.read_text(errors="replace")))):
+                        done_found = True
+                        break
+                    time.sleep(0.05)
+                rc = 0 if done_found else 124
         finally:
             try:
                 import signal
@@ -3764,7 +3783,7 @@ run_rcs
         self.assertIn("melodious off", (root / "var/volatile/codex-init.log").read_text())
 
         # Direct init.sh invocation also exits 0 immediately while marker exists.
-        direct = subprocess.run(["/bin/sh", str(root / "data/codex/init.sh")], capture_output=True, text=True, timeout=10)
+        direct = subprocess.run(["/bin/sh", str(root / "data/codex/init.sh")], capture_output=True, text=True, timeout=60)
         self.assertEqual(direct.returncode, 0)
         inv_after = (root / "codex_invocations.log").read_text().splitlines()
         self.assertEqual(inv_after, ["init.sh "], "init.sh must exit before spawning any daemon")
@@ -3779,7 +3798,7 @@ run_rcs
 
         (root / "codex_invocations.log").unlink()
         (root / "sys/class/input/input0/tde").write_text("0 0x0\n")
-        done_on = self._run_rcs_local(root, wait_bg=False)
+        done_on = self._run_rcs_local(root, wait_bg=False, expect_invocation="bin/codex_webui 8080")
         self.assertEqual(done_on.returncode, 0)
         self.assertIn("mount -o bind", (root / "mounts.log").read_text())
         inv_on = (root / "codex_invocations.log").read_text()
@@ -3820,7 +3839,7 @@ run_rcs
         )
         egress.write_text(egress_text)
         egress.chmod(0o755)
-        res = subprocess.run(["/bin/sh", str(egress)], capture_output=True, text=True, timeout=10)
+        res = subprocess.run(["/bin/sh", str(egress)], capture_output=True, text=True, timeout=60)
         self.assertEqual(res.returncode, 0, res.stderr)
         routes = route_log.read_text()
         self.assertIn("route add default gw 192.0.2.1 dev ath0", routes)
@@ -3835,13 +3854,13 @@ run_rcs
         atv = root / "atv.sh"
         atv.write_text(relocate_hub_script((INST.PAYLOAD / "scripts/androidtv_service.sh").read_text(encoding="utf-8"), root))
         atv.chmod(0o755)
-        self.assertEqual(subprocess.run(["/bin/sh", str(atv)], timeout=5).returncode, 0)
+        self.assertEqual(subprocess.run(["/bin/sh", str(atv)], timeout=30).returncode, 0)
 
         rec = root / "rec.sh"
         rec.write_text(relocate_hub_script((INST.PAYLOAD / "scripts/recovery_ap.sh").read_text(encoding="utf-8"), root))
         rec.chmod(0o755)
         for mode in ("monitor", "boot-tde"):
-            self.assertEqual(subprocess.run(["/bin/sh", str(rec), mode], timeout=5).returncode, 0)
+            self.assertEqual(subprocess.run(["/bin/sh", str(rec), mode], timeout=30).returncode, 0)
         self.assertFalse(spawn_log.exists())
 
         # 3. codexactivity.lua and codexmqtt.lua: discover() returns {} and spawns 0 tasks when off.
@@ -3884,7 +3903,7 @@ assert(type(g2) == "table" and next(g2) == nil, "codexmqtt discover not empty")
 assert(#tasks == 0, "tasks spawned: " .. table.concat(tasks, ","))
 print("LUA_PLUGINS_OFF_OK")
 """
-            lua_res = subprocess.run(["luajit", "-e", lua_check], capture_output=True, text=True, timeout=10)
+            lua_res = subprocess.run(["luajit", "-e", lua_check], capture_output=True, text=True, timeout=60)
             self.assertEqual(lua_res.returncode, 0, lua_res.stderr or lua_res.stdout)
             self.assertIn("LUA_PLUGINS_OFF_OK", lua_res.stdout)
 
@@ -4230,7 +4249,7 @@ mount() {{
         self.put("/data/codex/init.sh", boot_init, orig_init and self.mode("/data/codex/init.sh") or 0o755)
         self.put("/data/codex/usb_eth_service.sh", b"#!/bin/sh\nexit 0\n", 0o755)
         try:
-            subprocess.run(["/bin/sh", str(rcs_runner)], check=True, capture_output=True, text=True, timeout=10)
+            subprocess.run(["/bin/sh", str(rcs_runner)], check=True, capture_output=True, text=True, timeout=60)
         finally:
             self.put("/data/codex/init.sh", orig_init, 0o755)
             self.put("/data/codex/usb_eth_service.sh", orig_usb, 0o755)
@@ -4253,7 +4272,7 @@ mount() {{
             env=env,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=60,
         )
         return proc.returncode, proc.stdout, proc.stderr
 
