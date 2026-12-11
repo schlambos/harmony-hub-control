@@ -37,6 +37,7 @@ const {
   fetchHubVersion,
   isGitHubUrl,
   osLabel,
+  releaseVersionLabel,
 } = require("./updates");
 const {
   bundlePathFromExec,
@@ -310,7 +311,7 @@ async function announceUpdate(result, { manual }) {
   if (result.app && (manual || result.app.version !== result.dismissed)) {
     const { response } = await showMessage({
       type: "info",
-      message: `Melodious ${result.app.version} is available`,
+      message: `Melodious ${releaseVersionLabel(result.app)} is available`,
       detail:
         `You have ${result.appVersion}. Install and Restart downloads it from GitHub, checks it, ` +
         `replaces this app and opens the new version.${hubLine}`,
@@ -327,7 +328,7 @@ async function announceUpdate(result, { manual }) {
   if (result.hubNote && (manual || updateStore.read().dismissedHub !== hubVersion)) {
     const { response } = await showMessage({
       type: "info",
-      message: `Hub software ${hubVersion} is available`,
+      message: `Hub software ${releaseVersionLabel(result.latestHub)} is available`,
       detail: `${result.hubNote} Melodious can update the hub for you over SSH, the way the installer does.`,
       buttons: ["Update Hub…", "Release Page", "Later"],
       defaultId: 0,
@@ -430,7 +431,7 @@ async function updateHubFlow(release) {
   if (!keyPath) return { ok: false, error: "no key" };
   const { response } = await showMessage({
     type: "question",
-    message: `Update the hub to Melodious ${release.version}?`,
+    message: `Update the hub to Melodious ${releaseVersionLabel(release)}?`,
     detail:
       `Melodious downloads the hub software from GitHub, checks it, and installs it on ${hub.host} over SSH with ` +
       `${keyPath.replace(os.homedir(), "~")}, the way the installer does. Remotes and activities ` +
@@ -923,6 +924,12 @@ function registerIpcHandlers() {
   ipcMain.handle("desktop:updates-set-enabled", (event, args = {}) => {
     checkSender(event);
     updateChecker.setEnabled(Boolean(args.enabled));
+    return { ok: true };
+  });
+
+  ipcMain.handle("desktop:updates-set-release-candidates", (event, args = {}) => {
+    checkSender(event);
+    updateChecker.setReleaseCandidates(args.enabled);
     return { ok: true };
   });
 

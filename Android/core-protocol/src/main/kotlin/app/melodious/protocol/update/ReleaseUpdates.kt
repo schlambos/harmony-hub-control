@@ -55,22 +55,25 @@ object GitHubReleases {
     fun parse(body: String): JsonArray? = runCatching { json.parseToJsonElement(body).jsonArray }.getOrNull()
 
     /**
-     * Newest published `v<x.y.z>` release that carries [assetFor]'s asset on GitHub.
-     * Drafts and prereleases never count.
+     * Newest published release that carries [assetFor]'s asset on GitHub.
+     * Drafts and unsupported tags are skipped. Prereleases are opt-in.
      */
     fun latest(
         releases: JsonArray,
         allowUrl: (String) -> Boolean = ::isGitHubUrl,
+        releaseCandidates: Boolean = false,
         assetFor: (String) -> String,
     ): LatestRelease? {
         var best: LatestRelease? = null
         for (element in releases) {
             val rel = element as? JsonObject ?: continue
-            if (rel.bool("draft") || rel.bool("prerelease")) continue
+            if (rel.bool("draft")) continue
             val tag = rel.str("tag_name") ?: continue
             if (!tag.startsWith("v")) continue
             val version = tag.removePrefix("v")
-            val parsed = ReleaseVersion.parse(version)?.takeIf { it.rc == null } ?: continue
+            val parsed = ReleaseVersion.parse(version) ?: continue
+            val prerelease = rel.bool("prerelease") || parsed.rc != null
+            if (prerelease && !releaseCandidates) continue
             val wanted = assetFor(version)
             val assets = (rel["assets"] as? JsonArray).orEmpty().mapNotNull {
                 val asset = it as? JsonObject ?: return@mapNotNull null
@@ -83,28 +86,36 @@ object GitHubReleases {
             if (!url.startsWith(RELEASE_PAGE_PREFIX) || !isGitHubUrl(url)) continue
             val current = best?.let { ReleaseVersion.parse(it.version) }
             if (current != null && parsed <= current) continue
-            best = LatestRelease(version, tag, url, rel.str("published_at").orEmpty(), assets)
+            best = LatestRelease(version, tag, url, rel.str("published_at").orEmpty(), assets, prerelease)
         }
         return best
     }
 
-    fun latestAndroid(releases: JsonArray, allowUrl: (String) -> Boolean = ::isGitHubUrl): LatestRelease? =
-        latest(releases, allowUrl) { "melodious-$it.apk" }
+    fun latestAndroid(
+        releases: JsonArray,
+        allowUrl: (String) -> Boolean = ::isGitHubUrl,
+        releaseCandidates: Boolean = false,
+    ): LatestRelease? = latest(releases, allowUrl, releaseCandidates) { "melodious-$it.apk" }
 
-    fun latestHub(releases: JsonArray, allowUrl: (String) -> Boolean = ::isGitHubUrl): LatestRelease? =
-        latest(releases, allowUrl) { "melodious-hub-$it.zip" }
+    fun latestHub(
+        releases: JsonArray,
+        allowUrl: (String) -> Boolean = ::isGitHubUrl,
+        releaseCandidates: Boolean = false,
+    ): LatestRelease? = latest(releases, allowUrl, releaseCandidates) { "melodious-hub-$it.zip" }
 
     /** One line about the hub, or "" when there is nothing to say. */
     fun hubNote(hub: HubSoftware?, latestHub: LatestRelease?): String {
         if (hub == null || latestHub == null) return ""
         val latest = ReleaseVersion.parse(latestHub.version) ?: return ""
+        val update = "Hub ${latestHub.versionLabel} is out. Use Update hub… in the Melodious desktop app, " +
+            "or run the installer from the release page if you can't use the desktop app."
         return when (hub) {
             HubSoftware.Legacy ->
-                "Your hub runs Melodious 1.2 or older. Hub ${latestHub.version} is out; update it from Melodious for Mac or with the installer from the release page."
+                "Your hub runs Melodious 1.2 or older. $update"
             is HubSoftware.Known -> {
                 val running = ReleaseVersion.parse(hub.version)
                 if (running != null && latest > running)
-                    "Your hub runs Melodious ${hub.version}. Hub ${latestHub.version} is out; update it from Melodious for Mac or with the installer from the release page."
+                    "Your hub runs Melodious ${hub.version}. $update"
                 else ""
             }
         }
@@ -141,7 +152,10 @@ data class LatestRelease(
     val publishedAt: String = "",
     /** Asset name to its GitHub download link (only links on GitHub are kept). */
     val assets: Map<String, String> = emptyMap(),
-)
+    val prerelease: Boolean = false,
+) {
+    val versionLabel: String get() = if (prerelease) "$version (release candidate)" else version
+}
 
 /** What the hub says about its own software (`GET /api/version`). */
 sealed interface HubSoftware {

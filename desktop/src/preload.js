@@ -478,6 +478,7 @@ contextBridge.exposeInMainWorld("melodiousDesktop", {
   updates: {
     get: () => ipcRenderer.invoke("desktop:updates-get"),
     setEnabled: (enabled) => ipcRenderer.invoke("desktop:updates-set-enabled", { enabled }),
+    setReleaseCandidates: (enabled) => ipcRenderer.invoke("desktop:updates-set-release-candidates", { enabled }),
     check: () => ipcRenderer.invoke("desktop:updates-check"),
     install: () => ipcRenderer.invoke("desktop:updates-install"),
     updateHub: () => ipcRenderer.invoke("desktop:updates-update-hub"),

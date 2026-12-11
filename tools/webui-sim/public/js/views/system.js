@@ -634,6 +634,17 @@ export function createSystemView(section) {
   /* Software */
   els.versionSummary = el("div", {});
   els.binList = el("div", {});
+  const desktop = window.melodiousDesktop?.hub;
+  const openUpdates = el("button", {
+    className: "btn btn-quiet",
+    text: "Open desktop Updates",
+    attrs: { type: "button" },
+  });
+  openUpdates.addEventListener("click", async () => {
+    if (!(await desktop.openSettings())?.ok) return;
+    window.history.replaceState(null, "", "#updates");
+    window.location.reload();
+  });
   section.appendChild(
     panel("Software", null, [
       els.versionSummary,
@@ -641,9 +652,10 @@ export function createSystemView(section) {
       el("p", {
         className: "setup-field-hint",
         text:
-          "To update the hub, download the latest Melodious release on a computer on this network and run its " +
-          "installer (install_webui.py or install_webui.ps1). The hub never downloads or installs software by itself.",
+          "In the Melodious desktop app, open Settings → Updates. Use Update hub… to upgrade or Reinstall / repair hub software… to repair. " +
+          "If you can't use the desktop app, run the installer from the release page.",
       }),
+      ...(desktop ? [openUpdates] : []),
     ]),
   );
 

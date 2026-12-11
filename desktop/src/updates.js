@@ -57,20 +57,22 @@ function isGitHubUrl(rawUrl) {
 }
 
 /**
- * Newest published release whose tag is `<prefix><x.y.z>` for one of the
+ * Newest published release whose tag matches a supported version for one of the
  * prefixes and which carries the asset `assetFor(version)` names. Drafts and
- * prereleases never count.
+ * unsupported tags never count. Prereleases are opt-in.
  */
-function latestRelease(releases, { prefixes, assetFor, allowUrl = isGitHubUrl }) {
+function latestRelease(releases, { prefixes, assetFor, allowUrl, releaseCandidates }) {
   let best = null;
   for (const rel of Array.isArray(releases) ? releases : []) {
-    if (!rel || rel.draft || rel.prerelease) continue;
+    if (!rel || rel.draft) continue;
     const tag = String(rel.tag_name ?? "");
     const prefix = prefixes.find((p) => tag.startsWith(p));
     if (prefix === undefined) continue;
     const version = tag.slice(prefix.length);
     const parsed = parseVersion(version);
-    if (!parsed || parsed.rc !== null) continue;
+    if (!parsed) continue;
+    const prerelease = Boolean(rel.prerelease) || parsed.rc !== null;
+    if (prerelease && !releaseCandidates) continue;
     const assets = {};
     for (const a of rel.assets ?? []) {
       if (a && typeof a.name === "string" && allowUrl(a.browser_download_url)) assets[a.name] = a.browser_download_url;
@@ -79,7 +81,7 @@ function latestRelease(releases, { prefixes, assetFor, allowUrl = isGitHubUrl })
     const url = String(rel.html_url ?? "");
     if (!url.startsWith(RELEASE_PAGE_PREFIX) || !isGitHubUrl(url)) continue;
     if (best && compareVersions(version, best.version) <= 0) continue;
-    best = { version, tag, url, publishedAt: String(rel.published_at ?? ""), assets };
+    best = { version, tag, url, publishedAt: String(rel.published_at ?? ""), assets, prerelease };
   }
   return best;
 }
@@ -90,11 +92,12 @@ function appAssetName(version, arch, platform = process.platform) {
 }
 
 /** The app's newest release for a platform: a full `v*` release or an app-only `desktop-v*`. */
-function latestAppRelease(releases, arch, platform = process.platform, allowUrl = isGitHubUrl) {
+function latestAppRelease(releases, arch, platform = process.platform, allowUrl = isGitHubUrl, releaseCandidates = false) {
   return latestRelease(releases, {
     prefixes: ["desktop-v", "v"],
     assetFor: (v) => appAssetName(v, arch, platform),
     allowUrl,
+    releaseCandidates,
   });
 }
 
@@ -109,12 +112,17 @@ function osLabel(platform = process.platform) {
 }
 
 /** The hub's newest release: only full `v*` releases carry the hub zip. */
-function latestHubRelease(releases, allowUrl = isGitHubUrl) {
+function latestHubRelease(releases, allowUrl = isGitHubUrl, releaseCandidates = false) {
   return latestRelease(releases, {
     prefixes: ["v"],
     assetFor: (v) => `melodious-hub-${v}.zip`,
     allowUrl,
+    releaseCandidates,
   });
+}
+
+function releaseVersionLabel(release) {
+  return `${release.version}${release.prerelease ? " (release candidate)" : ""}`;
 }
 
 /** One line about the hub, or "" when there is nothing to say. `hub` is
@@ -123,10 +131,10 @@ function latestHubRelease(releases, allowUrl = isGitHubUrl) {
 function hubUpdateNote(hub, latestHub) {
   if (!hub || !latestHub) return "";
   if (hub.legacy) {
-    return `Your hub runs Melodious 1.2 or older. Hub ${latestHub.version} is out.`;
+    return `Your hub runs Melodious 1.2 or older. Hub ${releaseVersionLabel(latestHub)} is out.`;
   }
   if (parseVersion(hub.version) && compareVersions(latestHub.version, hub.version) > 0) {
-    return `Your hub runs Melodious ${hub.version}. Hub ${latestHub.version} is out.`;
+    return `Your hub runs Melodious ${hub.version}. Hub ${releaseVersionLabel(latestHub)} is out.`;
   }
   return "";
 }
@@ -135,10 +143,12 @@ function createUpdateStore({ dir }) {
   const file = path.join(dir, UPDATES_FILE);
   const empty = () => ({
     checks: null,
+    releaseCandidates: false,
     lastCheckedAt: 0,
     etag: "",
     latestApp: null,
     latestHub: null,
+    withCandidates: null,
     dismissed: "",
     dismissedHub: "",
   });
@@ -149,10 +159,12 @@ function createUpdateStore({ dir }) {
       return {
         ...empty(),
         checks: typeof parsed.checks === "boolean" ? parsed.checks : null,
+        releaseCandidates: parsed.releaseCandidates === true,
         lastCheckedAt: Number(parsed.lastCheckedAt) || 0,
         etag: typeof parsed.etag === "string" ? parsed.etag : "",
         latestApp: parsed.latestApp && typeof parsed.latestApp === "object" ? parsed.latestApp : null,
         latestHub: parsed.latestHub && typeof parsed.latestHub === "object" ? parsed.latestHub : null,
+        withCandidates: parsed.withCandidates && typeof parsed.withCandidates === "object" ? parsed.withCandidates : null,
         dismissed: typeof parsed.dismissed === "string" ? parsed.dismissed : "",
         dismissedHub: typeof parsed.dismissedHub === "string" ? parsed.dismissedHub : "",
       };
@@ -220,17 +232,21 @@ function createUpdateChecker({
   }
 
   function summarize(s, hub, extra = {}) {
-    const app = s.latestApp && parseVersion(s.latestApp.version) && compareVersions(s.latestApp.version, appVersion) > 0
-      ? s.latestApp
+    const picks = s.releaseCandidates && s.withCandidates;
+    const latestApp = picks ? picks.app : s.latestApp;
+    const latestHub = picks ? picks.hub : s.latestHub;
+    const app = latestApp && parseVersion(latestApp.version) && compareVersions(latestApp.version, appVersion) > 0
+      ? latestApp
       : null;
     return {
       checks: s.checks,
+      releaseCandidates: s.releaseCandidates,
       lastCheckedAt: s.lastCheckedAt,
       appVersion,
       app,
-      latestHub: s.latestHub,
+      latestHub,
       hub,
-      hubNote: hubUpdateNote(hub, s.latestHub),
+      hubNote: hubUpdateNote(hub, latestHub),
       dismissed: s.dismissed,
       ...extra,
     };
@@ -242,14 +258,14 @@ function createUpdateChecker({
       Accept: "application/vnd.github+json",
       "User-Agent": `Melodious/${appVersion} (${osLabel(platform)})`,
     };
-    // A 304 reuses the release picks saved with this ETag.
-    if (before.etag && before.lastCheckedAt) headers["If-None-Match"] = before.etag;
+    // A 304 reuses both sets of picks. Older caches only have stable picks.
+    if (before.withCandidates && before.etag && before.lastCheckedAt) headers["If-None-Match"] = before.etag;
     const hub = await getHubVersion();
     let res;
     try {
       res = await fetchImpl(releasesUrl, { headers, redirect: "error" });
     } catch (err) {
-      return summarize(before, hub, { state: "error", error: "Couldn't reach GitHub." });
+      return summarize(store.read(), hub, { state: "error", error: "Couldn't reach GitHub." });
     }
     if (res.status === 304) {
       const s = store.write({ lastCheckedAt: now() });
@@ -259,31 +275,41 @@ function createUpdateChecker({
       const reset = Number(res.headers.get("x-ratelimit-reset")) * 1000;
       const retry = Number(res.headers.get("retry-after")) * 1000;
       const until = reset > 0 ? reset : now() + (retry > 0 ? retry : 60 * 60 * 1000);
-      return summarize(before, hub, { state: "rate-limited", until });
+      return summarize(store.read(), hub, { state: "rate-limited", until });
     }
     if (!res.ok) {
-      return summarize(before, hub, { state: "error", error: `GitHub answered ${res.status}.` });
+      return summarize(store.read(), hub, { state: "error", error: `GitHub answered ${res.status}.` });
     }
     let releases;
     try {
       releases = await res.json();
     } catch {
-      return summarize(before, hub, { state: "error", error: "GitHub sent something that isn't a release list." });
+      return summarize(store.read(), hub, { state: "error", error: "GitHub sent something that isn't a release list." });
     }
     const s = store.write({
       lastCheckedAt: now(),
       etag: res.headers.get("etag") || "",
       latestApp: latestAppRelease(releases, arch, platform, allowUrl),
       latestHub: latestHubRelease(releases, allowUrl),
+      withCandidates: {
+        app: latestAppRelease(releases, arch, platform, allowUrl, true),
+        hub: latestHubRelease(releases, allowUrl, true),
+      },
     });
     return summarize(s, hub, { state: "checked" });
   }
 
   return {
     isDue,
-    status: async () => summarize(store.read(), await getHubVersion(), { state: "idle" }),
+    async status() {
+      const hub = await getHubVersion();
+      return summarize(store.read(), hub, { state: "idle" });
+    },
     setEnabled(enabled) {
       return store.write({ checks: Boolean(enabled) });
+    },
+    setReleaseCandidates(enabled) {
+      return store.write({ releaseCandidates: enabled === true });
     },
     dismiss(version) {
       store.write({ dismissed: String(version ?? "") });
@@ -311,4 +337,5 @@ module.exports = {
   latestMacRelease,
   osLabel,
   parseVersion,
+  releaseVersionLabel,
 };

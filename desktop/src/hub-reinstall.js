@@ -11,7 +11,7 @@
 // starts this passes nothing in and learns only the outcome.
 
 const path = require("node:path");
-const { compareVersions, parseVersion } = require("./updates");
+const { compareVersions, parseVersion, releaseVersionLabel } = require("./updates");
 
 /**
  * How the source's version sits against the hub's. `hub` is { version },
@@ -94,6 +94,7 @@ async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, g
   }
 
   const verdict = sourceVerdict(hubVersion, source.version);
+  const versionLabel = releaseVersionLabel(source.release || source);
   const how =
     `Melodious installs it on ${hub.host} over SSH with ${keyLabel}, the way the installer does. ` +
     (source.payload
@@ -107,7 +108,7 @@ async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, g
     const older = verdict === "older";
     const { response } = await showMessage({
       type: "warning",
-      message: older ? `Downgrade the hub to Melodious ${source.version}?` : `Install Melodious ${source.version} on the hub?`,
+      message: older ? `Downgrade the hub to Melodious ${versionLabel}?` : `Install Melodious ${versionLabel} on the hub?`,
       detail:
         (older
           ? `${runs} ${source.label} is Melodious ${source.version}, which is older. Downgrading takes away the ` +
@@ -123,7 +124,7 @@ async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, g
     const newer = verdict === "newer";
     const { response } = await showMessage({
       type: "question",
-      message: newer ? `Update the hub to Melodious ${source.version}?` : `Reinstall Melodious ${source.version} on the hub?`,
+      message: newer ? `Update the hub to Melodious ${versionLabel}?` : `Reinstall Melodious ${versionLabel} on the hub?`,
       detail:
         `${runs} ${source.label} is Melodious ${source.version}, ${newer ? "which is newer" : "the same version"}.` +
         (newer && !hubVersion.legacy

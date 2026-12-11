@@ -320,22 +320,39 @@ class HubPrefs(context: Context) {
             if (value == null) remove(KEY_UPDATE_CHECKS) else putBoolean(KEY_UPDATE_CHECKS, value)
         }.apply()
 
+    var updateReleaseCandidates: Boolean
+        get() = prefs.getBoolean(KEY_UPDATE_RELEASE_CANDIDATES, false)
+        set(value) = prefs.edit().putBoolean(KEY_UPDATE_RELEASE_CANDIDATES, value).apply()
+
     var updateLastChecked: Long
         get() = prefs.getLong(KEY_UPDATE_LAST, 0L)
         set(value) = prefs.edit().putLong(KEY_UPDATE_LAST, value).apply()
 
-    /** ETag of the last release list; a 304 reuses the picks below. */
-    var updateEtag: String
-        get() = prefs.getString(KEY_UPDATE_ETAG, "").orEmpty()
-        set(value) = prefs.edit().putString(KEY_UPDATE_ETAG, value).apply()
+    /** A 304 reuses both sets of picks. The old ETag key only had stable picks. */
+    val updateEtag: String
+        get() = prefs.getString(KEY_UPDATE_PICKS_ETAG, "").orEmpty()
 
-    var updateLatestApp: LatestRelease?
-        get() = readRelease(KEY_UPDATE_APP)
-        set(value) = writeRelease(KEY_UPDATE_APP, value)
+    val updateLatestApp: LatestRelease?
+        get() = readUpdatePick(KEY_UPDATE_APP, KEY_UPDATE_CANDIDATE_APP)
 
-    var updateLatestHub: LatestRelease?
-        get() = readRelease(KEY_UPDATE_HUB)
-        set(value) = writeRelease(KEY_UPDATE_HUB, value)
+    val updateLatestHub: LatestRelease?
+        get() = readUpdatePick(KEY_UPDATE_HUB, KEY_UPDATE_CANDIDATE_HUB)
+
+    fun saveUpdatePicks(
+        etag: String,
+        checkedAt: Long,
+        stableApp: LatestRelease?,
+        stableHub: LatestRelease?,
+        candidateApp: LatestRelease?,
+        candidateHub: LatestRelease?,
+    ) = prefs.edit().apply {
+        writeRelease(KEY_UPDATE_APP, stableApp)
+        writeRelease(KEY_UPDATE_HUB, stableHub)
+        writeRelease(KEY_UPDATE_CANDIDATE_APP, candidateApp)
+        writeRelease(KEY_UPDATE_CANDIDATE_HUB, candidateHub)
+        putString(KEY_UPDATE_PICKS_ETAG, etag)
+        putLong(KEY_UPDATE_LAST, checkedAt)
+    }.apply()
 
     /** App version the user already said "Later" to; scheduled checks stay quiet about it. */
     var updateDismissed: String
@@ -353,12 +370,15 @@ class HubPrefs(context: Context) {
     val updateTestBase: String
         get() = prefs.getString(KEY_UPDATE_TEST_BASE, "").orEmpty()
 
+    private fun readUpdatePick(stableKey: String, candidateKey: String): LatestRelease? =
+        (if (updateReleaseCandidates) readRelease(candidateKey) else null) ?: readRelease(stableKey)
+
     private fun readRelease(key: String): LatestRelease? =
         prefs.getString(key, null)?.let { runCatching { Json.decodeFromString(LatestRelease.serializer(), it) }.getOrNull() }
 
-    private fun writeRelease(key: String, value: LatestRelease?) = prefs.edit().apply {
+    private fun SharedPreferences.Editor.writeRelease(key: String, value: LatestRelease?) {
         if (value == null) remove(key) else putString(key, Json.encodeToString(LatestRelease.serializer(), value))
-    }.apply()
+    }
 
     @Serializable
     private data class HubList(val hubs: List<SavedHub> = emptyList())
@@ -380,10 +400,13 @@ class HubPrefs(context: Context) {
         const val KEY_CURRENT = "cached_current_activity"
         const val KEY_WIDGET_PENDING = "widget_pending_activity"
         const val KEY_UPDATE_CHECKS = "update_checks"
+        const val KEY_UPDATE_RELEASE_CANDIDATES = "update_release_candidates"
         const val KEY_UPDATE_LAST = "update_last_checked"
-        const val KEY_UPDATE_ETAG = "update_etag"
+        const val KEY_UPDATE_PICKS_ETAG = "update_picks_etag"
         const val KEY_UPDATE_APP = "update_latest_app"
         const val KEY_UPDATE_HUB = "update_latest_hub"
+        const val KEY_UPDATE_CANDIDATE_APP = "update_latest_app_with_candidates"
+        const val KEY_UPDATE_CANDIDATE_HUB = "update_latest_hub_with_candidates"
         const val KEY_UPDATE_DISMISSED = "update_dismissed"
         const val KEY_UPDATE_DISMISSED_HUB = "update_dismissed_hub"
         const val KEY_UPDATE_TEST_BASE = "update_test_base"

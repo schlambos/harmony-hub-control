@@ -226,7 +226,7 @@ private fun UpdatesSection(state: MelodiousUiState, viewModel: MelodiousViewMode
         ListGroup {
             val app = state.latestApp
             ListRow(
-                title = if (app != null) "Melodious ${app.version} is available" else "Melodious ${state.appVersion}",
+                title = if (app != null) "Melodious ${app.versionLabel} is available" else "Melodious ${state.appVersion}",
                 subtitle = if (app != null) "You have ${state.appVersion}. Install downloads it from GitHub and updates this app."
                 else lastChecked,
                 trailing = if (app != null) {
@@ -257,6 +257,13 @@ private fun UpdatesSection(state: MelodiousUiState, viewModel: MelodiousViewMode
                 subtitle = "Asks GitHub for Melodious's releases. GitHub sees your IP address and this app's version; nothing about your hub is sent.",
                 checked = state.updateChecks == true,
                 onCheckedChange = viewModel::setUpdateChecks,
+            )
+            GroupDivider()
+            SwitchRow(
+                title = "Release candidates",
+                subtitle = "Include release candidates when checking for app or hub updates.",
+                checked = state.updateReleaseCandidates,
+                onCheckedChange = viewModel::setUpdateReleaseCandidates,
             )
             GroupDivider()
             ListRow(

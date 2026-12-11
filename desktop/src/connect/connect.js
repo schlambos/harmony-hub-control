@@ -296,7 +296,7 @@
     const appTitle = !u
       ? "Checking…"
       : u.app
-        ? `Melodious ${u.app.version} is available`
+        ? `Melodious ${u.app.version}${u.app.prerelease ? " (release candidate)" : ""} is available`
         : `Melodious ${u.appVersion}`;
     const appSub = !u
       ? ""
@@ -324,7 +324,7 @@
         </div>`;
     }
     return `
-      <h3 class="m-section">Updates</h3>
+      <h3 class="m-section" id="updates">Updates</h3>
       <div class="m-list">
         <div class="m-row">
           <span class="m-row-text">
@@ -341,6 +341,15 @@
           }
         </div>
         ${hubRow}
+        <div class="m-row">
+          <label class="m-row-text" for="updatesReleaseCandidates">
+            <span class="m-row-title" id="updatesReleaseCandidatesLabel">Release candidates</span>
+            <span class="m-row-sub" id="updatesReleaseCandidatesHint">Include release candidates when checking for app or hub updates and when choosing the latest GitHub release for repair.</span>
+          </label>
+          <input type="checkbox" id="updatesReleaseCandidates" aria-labelledby="updatesReleaseCandidatesLabel"
+            aria-describedby="updatesReleaseCandidatesHint"
+            ${u?.releaseCandidates ? "checked" : ""} ${!u || updatesBusy ? "disabled" : ""}>
+        </div>
       </div>
       <div style="display:flex;gap:var(--space-2);flex-wrap:wrap;margin-top:var(--space-3)">
         <button type="button" class="btn btn-tonal" id="updatesCheckBtn" ${updatesBusy ? "disabled" : ""}>
@@ -1561,11 +1570,26 @@
     }
   });
 
-  root.addEventListener("change", (event) => {
+  root.addEventListener("change", async (event) => {
     const prevIntent = wiz.intent;
     syncInputsFromDom();
     const id = event.target?.id || "";
     const name = event.target?.name || "";
+    if (id === "updatesReleaseCandidates" && updatesBridge && updates && !updatesBusy) {
+      const enabled = event.target.checked;
+      updatesBusy = true;
+      render();
+      try {
+        await updatesBridge.setReleaseCandidates(enabled);
+      } catch (err) {
+        showSnackbar(err?.message || "Couldn't save the release candidates setting.", true);
+      } finally {
+        updatesBusy = false;
+        await loadUpdates();
+        document.getElementById(id)?.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (name === "wizardIntent") {
       if (wiz.intent !== prevIntent) {
         wiz.classifyResult = null;
@@ -2274,6 +2298,7 @@
     }
     render();
     if (state.mode === "settings") {
+      if (window.location.hash === "#updates") document.getElementById("updates")?.scrollIntoView();
       loadUpdates();
       loadUserImages();
     }
