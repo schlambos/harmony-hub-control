@@ -29,6 +29,9 @@ ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_NAME = "melodious-update.json"
 SUMS_NAME = "SHA256SUMS.txt"
 SCHEMA = 1
+REPOSITORY_ID = 1313194597
+REPOSITORY_NAMES = ("schlambos/harmony-hub-control", "schlambos/Melodious")
+RELEASES_URL = f"https://api.github.com/repositories/{REPOSITORY_ID}/releases?per_page=20"
 HUB_BREADCRUMB = "payload/scripts/codex_breadcrumb.sh"
 
 # Certificate SHA-256 of the Android release key (~/.android/melodious-release.jks).
@@ -320,6 +323,11 @@ def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
         "version": version,
         "tag": f"v{version}" if series == "hub" else f"desktop-v{version}",
         "commit": commit or "",
+        "repository": {
+            "id": REPOSITORY_ID,
+            "names": list(REPOSITORY_NAMES),
+            "releasesUrl": RELEASES_URL,
+        },
         "macos": {
             "assets": dict(names["mac"]["zip"]),
             "minSystem": "13.0",

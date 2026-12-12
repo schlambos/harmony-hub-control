@@ -170,6 +170,15 @@ class ReleaseToolTest(unittest.TestCase):
         self.assertFalse(release.RELEASE_VERSION_RE.fullmatch("2.6.0-rc2.1.2"))
         self.assertFalse(release.RELEASE_VERSION_RE.fullmatch("2.6.0.1"))
 
+    def test_manifest_records_repository_id_and_both_names(self):
+        manifest = self.make_release()
+        self.assertEqual(manifest["repository"], {
+            "id": 1313194597,
+            "names": ["schlambos/harmony-hub-control", "schlambos/Melodious"],
+            "releasesUrl": "https://api.github.com/repositories/1313194597/releases?per_page=20",
+        })
+        self.verify()
+
     def test_breadcrumb_is_required_from_first_2_6_candidate(self):
         stable = self.make_release(version="2.5.0", breadcrumb=False)
         self.assertFalse(any(f["path"] == release.HUB_BREADCRUMB for f in stable["hub"]["files"]))

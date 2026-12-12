@@ -173,3 +173,21 @@ saved hubs in the app are cleared.
 software belongs to. `GET /api/version` reports it. Bump it in the release
 commit and rebuild `codex_webui` (`docs/BUILD.md`), even if nothing else in
 the hub changed.
+
+## Renaming the repo later
+
+Desktop and Android builds with dual-name support fetch the release list by
+numeric repository id (`https://api.github.com/repositories/1313194597/releases?per_page=20`)
+and accept release pages and downloads under both
+`schlambos/harmony-hub-control` and `schlambos/Melodious`, case-insensitively,
+including the id-based API path. New `melodious-update.json` files record the
+repository id, both names, and that id-based releases URL. GitHub forwards
+the old web and download URLs after a rename, so display-only links (the hub
+`repo` string, docs and iOS links, the Gentoo metadata unless its source URL
+stops forwarding, the Docker source label, and the unRAID project link) still
+resolve.
+
+Apps older than this version fetch by the old repository name with redirects
+refused and accept only old-name GitHub URLs, so after a rename they lose
+in-app update notices and downloads. Users on those builds can still reach
+the forwarded release page manually and install a newer build from there.

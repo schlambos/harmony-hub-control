@@ -122,6 +122,39 @@ test("download: follows allowed redirects, checks the sum, refuses other hosts a
   }
 });
 
+test("download refuses a redirect hop to a non-GitHub host", async () => {
+  const dir = tmp();
+  let calls = 0;
+  const renamedRelease = {
+    version: "1.4.0",
+    url: "https://github.com/schlambos/Melodious/releases/tag/v1.4.0",
+    assets: {
+      "M.zip": "https://github.com/schlambos/Melodious/releases/download/v1.4.0/M.zip",
+      "SHA256SUMS.txt": "https://github.com/schlambos/Melodious/releases/download/v1.4.0/SHA256SUMS.txt",
+    },
+  };
+  try {
+    await assert.rejects(downloadVerified({
+      release: renamedRelease,
+      name: "M.zip",
+      dir,
+      fetchImpl: async (_url, opts) => {
+        calls += 1;
+        assert.equal(opts.redirect, "manual");
+        return {
+          status: 302,
+          ok: false,
+          headers: { get: (name) => name.toLowerCase() === "location" ? "https://evil.example/M.zip" : null },
+          text: async () => "",
+        };
+      },
+    }), /outside GitHub/);
+    assert.equal(calls, 1, "the allowed GitHub start was fetched before its redirect was refused");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("prepare + swap replaces the installed app; wrong bundle id and failed swap leave it unchanged", { skip: !mac }, async () => {
   const root = tmp();
   try {
