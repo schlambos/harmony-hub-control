@@ -189,6 +189,10 @@ class FakeHub:
         # old copy is still in place (tier 1), whatever the free flash says.
         self.no_space_beside: dict[str, int] = {}
         self.corrupt_staged_md5: str | None = None
+        # #456: the next N candidate uploads (stage/NN-<name>) stall and time
+        # out, and md5sum answers that lie once per path.
+        self.upload_timeout_times = 0
+        self.md5_corrupt_once: set[str] = set()
         # Post-install probe corruption: flip the reported md5 after N renames.
         self.file_status_corrupt_md5_after: int | None = None
         self.file_status_wrong_mode: dict[str, str] = {}
@@ -361,6 +365,10 @@ class FakeHub:
             segments = c.split(" && ")
             path = shlex.split(segments[0])[2]
             mode = shlex.split(segments[1])[1] if len(segments) > 1 else ""
+            if self.upload_timeout_times > 0 and re.search(r"/\d\d-", path):
+                self.upload_timeout_times -= 1
+                self.events.append(("upload_timeout", path))
+                raise subprocess.TimeoutExpired(c, 90)
             self.set_file(path, input_bytes or b"", mode)
             self.events.append(("staged_upload", path, mode))
             return 0, "", ""
@@ -755,6 +763,9 @@ class FakeHub:
             digest = md5_bytes(entry["data"])
             if self.corrupt_staged_md5 == path:
                 digest = flip_digest(digest)
+            if path in self.md5_corrupt_once:
+                self.md5_corrupt_once.discard(path)
+                digest = flip_digest(digest)
             lines.append(f"{digest}  {path}")
         return 0, "\n".join(lines) + "\n", ""
 
@@ -1046,7 +1057,10 @@ class PythonInstallerPreflight(unittest.TestCase):
         self.assertEqual(writes, [], f"unexpected persistent writes: {writes}")
         self.assertFalse(any(e[0] in ("install_file", "new_copy", "handoff") for e in self.hub.events))
         self.assertFalse(any(e[0] == "service" for e in self.hub.events))
-        self.assertFalse(any(e[0] == "rm" for e in self.hub.events))
+        # Removing a partial staged upload (#456 retry) is staging hygiene,
+        # not a persistent mutation; removing anything else is.
+        rms = [e[1] for e in self.hub.events if e[0] == "rm" and not self.hub.is_staged(e[1])]
+        self.assertEqual(rms, [], f"unexpected removals: {rms}")
         self.assertEqual(self.hub.fs, {k: v for k, v in self.hub.fs.items()
                                        if not k.startswith(self.hub.stage)})
 
@@ -1215,6 +1229,64 @@ class PythonInstallerPreflight(unittest.TestCase):
         self.assertIn("sensitive candidate failed md5 verification", stderr)
         self.assert_no_persistent_mutation()
         self.assert_stage_removed_only()
+
+    def test_ssh_keepalives_bound_a_dead_link(self):
+        """#456: ssh notices a dead link in seconds (keepalive probes), not
+        at the 90 s upload timeout."""
+        installer = object.__new__(INST.Installer)
+        installer.args = INST.parse_args(["--hub-host", FAKE_HUB_HOST])
+        installer.key_path = self.harness.key_path
+        args = installer.ssh_base_args()
+        self.assertIn("ServerAliveInterval=10", args)
+        self.assertIn("ServerAliveCountMax=3", args)
+
+    def test_upload_timeout_once_then_succeeds(self):
+        """#456: a candidate upload that stalls partway and times out is
+        removed and resent, the install continues, and the throughput
+        (bytes and seconds) is logged."""
+        self.hub.upload_timeout_times = 1
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        self._stdout = stdout
+        self.assertEqual(code, 0, stderr or stdout)
+        timeouts = [e for e in self.hub.events if e[0] == "upload_timeout"]
+        self.assertEqual(len(timeouts), 1)
+        path = timeouts[0][1]
+        rm_at = self.hub.first_index(lambda e: e == ("rm", path))
+        staged_at = [
+            i for i, e in enumerate(self.hub.events)
+            if e[0] == "staged_upload" and e[1] == path
+        ]
+        self.assertEqual(len(staged_at), 1, "the stalled file is uploaded exactly once more")
+        self.assertLess(rm_at, staged_at[0], "the partial file is removed before the retry")
+        self.assertRegex(stdout, r"staged index=\d+ .*bytes=\d+ .*secs=\d+\.\d\d")
+
+    def test_upload_failing_three_times_stops_with_link_message(self):
+        """#456: a file whose upload keeps dropping stops the install after
+        3 attempts with the plain link-dropping message, changing nothing."""
+        self.hub.upload_timeout_times = 3
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        self._stdout = stdout
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("link to the hub keeps dropping", stderr)
+        self.assertIn("move the hub closer to the router or use a wired computer", stderr)
+        self.assertIn("Nothing changed on the hub", stderr)
+        self.assertIn("kept dropping while files were being sent", stderr)
+        self.assertEqual(len([e for e in self.hub.events if e[0] == "upload_timeout"]), 3)
+        self.assert_no_persistent_mutation()
+        self.assert_stage_removed_only()
+
+    def test_upload_md5_mismatch_once_retries(self):
+        """#456: a staged file whose md5 doesn't match right after upload is
+        removed and resent instead of aborting the install."""
+        first_binary = next(n for n in INST.bin_manifest_names() if n != "codex_webui")
+        staged_path = f"{self.hub.stage}/00-{first_binary}"
+        self.hub.md5_corrupt_once = {staged_path}
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        self._stdout = stdout
+        self.assertEqual(code, 0, stderr or stdout)
+        uploads = [e for e in self.hub.events if e[0] == "staged_upload" and e[1] == staged_path]
+        self.assertEqual(len(uploads), 2, "the mismatched file is uploaded again")
+        self.assertIn(("rm", staged_path), self.hub.events)
 
 
 class PythonInstallerMutating(unittest.TestCase):
@@ -5586,6 +5658,28 @@ class PowerShellStaticContract(unittest.TestCase):
         invoke = self.text.split("function Invoke-Remote(", 1)[1].split("function Get-RemoteBytes", 1)[0]
         self.assertIn('"*Permission denied*"', invoke)
         self.assertIn("$SshKeyHint", invoke)
+
+    def test_candidate_upload_retries_like_python(self):
+        """#456: Send-CandidatesToStage retries each upload up to 3 attempts
+        (partial removed, md5 verified after upload, throughput logged),
+        ssh carries keepalives like Python's, and giving up uses the shared
+        plain link-dropping wording."""
+        self.assertIn('"ServerAliveInterval=10"', self.text)
+        self.assertIn('"ServerAliveCountMax=3"', self.text)
+        body = self.text.split("function Send-CandidatesToStage()", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("for ($attempt = 1; $attempt -le 3; $attempt++)", body)
+        self.assertIn('Invoke-RemoteRc "rm -f $(Remote-Quote $remote)"', body)
+        self.assertIn("Get-RemoteMd5 $remote", body)
+        self.assertIn("staged md5 mismatch", body)
+        self.assertIn(
+            "link to the hub keeps dropping, so move the hub closer to the router "
+            "or use a wired computer, then try again. Nothing changed on the hub.",
+            body,
+        )
+        self.assertIn("secs=", body)
+        plain = next(e for e in INST.PLAIN_ERRORS if e[0] == "ssh_upload_dropped")
+        self.assertIn(plain[2], self.text)
+        self.assertIn(plain[3], self.text)
 
     def test_dropbear_builds_match_python(self):
         """[PS1 STATIC] $DropbearBuilds lists the same builds as DROPBEAR_BUILDS."""

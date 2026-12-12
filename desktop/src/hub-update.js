@@ -227,20 +227,24 @@ function readLocalHubZip(zipPath) {
 /** One SSH command, as install_webui.py runs them; `input` goes to its stdin. */
 function createSsh({ host, keyPath, port = 22, sshPath = defaultSshPath(), knownHosts = null }) {
   const base = ["-p", String(port), "-i", keyPath, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-    "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10"];
+    "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
+    "-o", "ServerAliveCountMax=3"];
   if (knownHosts) base.push("-o", `UserKnownHostsFile=${knownHosts}`);
   return (command, { input = null, timeoutMs = 120000 } = {}) =>
     new Promise((resolve, reject) => {
       const child = spawn(sshPath, [...base, `root@${host}`, command], { stdio: ["pipe", "pipe", "pipe"] });
       let out = "";
       let err = "";
-      const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
       child.stdout.on("data", (d) => { out += d; });
       child.stderr.on("data", (d) => { err += d; });
+      child.stdin.on("error", () => {}); // a dead ssh must not crash the app with EPIPE; close reports it
       child.on("error", (e) => { clearTimeout(timer); reject(new HubUpdateError(`ssh: ${e.message}`)); });
       child.on("close", (code) => {
         clearTimeout(timer);
         if (code === 0) resolve(out);
+        else if (timedOut) reject(new HubUpdateError(`ssh timed out after ${timeoutMs} ms running: ${command}`));
         else reject(new HubUpdateError(err.trim() || `ssh exited with ${code}`));
       });
       child.stdin.end(input ?? undefined);
@@ -415,6 +419,7 @@ async function updateHub({
   onStep = () => {},
   pollMs = 2000,
   rebootWaitMs = 20000,
+  uploadRetryWaitMs = 2000,
   versionProbe = () => fetchHubVersion({ host, port: httpPort, authHeader }),
 }) {
   if (!keyPath) throw new HubUpdateError("No hub SSH key found. Melodious uses the installer's key, ~/.ssh/harmony_owner_….");
@@ -531,7 +536,39 @@ async function updateHub({
       onStep(batches.length > 1
         ? `Sending batch ${index + 1} of ${batches.length} (${batch.length} file${batch.length === 1 ? "" : "s"}) to the hub…`
         : `Sending ${batch.length} file${batch.length === 1 ? "" : "s"} to the hub…`);
-      for (const f of batch) await ssh(`cat > ${stage}/files/${f.name}`, { input: f.body });
+      for (const f of batch) {
+        // #456: resend just this file when the link stalls (partial removed
+        // first, md5 checked after each try) instead of aborting the whole
+        // update; only a link that keeps dropping stops it, saying so plainly.
+        const timeoutMs = Math.max(90000, 45000 + Math.floor(f.body.length / 12));
+        let lastError = null;
+        const started = Date.now();
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            await ssh(`cat > ${stage}/files/${f.name}`, { input: f.body, timeoutMs });
+            const out = await ssh(`md5sum ${stage}/files/${f.name}`, { timeoutMs: 30000 });
+            const got = /^([0-9a-f]{32})  /m.exec(out)?.[1];
+            if (got !== f.md5) throw new HubUpdateError(`staged md5 mismatch for ${f.name} after upload`);
+          } catch (err) {
+            lastError = err;
+            if (attempt < 3) {
+              onStep(`Sending ${f.name} didn't finish (attempt ${attempt} of 3); removing the partial file and retrying…`);
+              await ssh(`rm -f ${stage}/files/${f.name}`).catch(() => {});
+              await sleep(uploadRetryWaitMs);
+            }
+            continue;
+          }
+          lastError = null;
+          onStep(`Sent ${f.name} (${f.body.length} bytes in ${((Date.now() - started) / 1000).toFixed(2)}s)`);
+          break;
+        }
+        if (lastError) {
+          throw new HubUpdateError(
+            `Sending ${f.name} to the hub failed after 3 attempts: ${lastError.message}. ` +
+            "The link to the hub keeps dropping, so move the hub closer to the router or use a wired computer, then try again. Nothing changed on the hub."
+          );
+        }
+      }
       // Only the last batch reboots, so a batched install restarts the hub once.
       const plan = batch.map((f) => `${f.md5} ${f.mode} ${last && anyReboot ? 1 : 0} ${f.name} ${f.dest}`).join("\n") + (batch.length ? "\n" : "");
       await ssh(`cat > ${stage}/plan`, { input: Buffer.from(plan) });
