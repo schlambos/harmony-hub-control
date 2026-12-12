@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Harmony Hub Recovery</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;background:#111;color:#eee}
+h1,h2{color:#fff}
+.card{background:#1c1c1c;border:1px solid #333;border-radius:8px;padding:16px;margin:16px 0}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #333}
+input,select,button{padding:8px 10px;border-radius:4px;border:1px solid #444;background:#222;color:#eee;margin:4px 0}
+button{background:#2563eb;border-color:#2563eb;cursor:pointer}
+button.danger{background:#b91c1c;border-color:#b91c1c}
+pre{background:#0a0a0a;padding:10px;border-radius:4px;overflow:auto;font-size:13px}
+</style>
+</head>
+<body>
+<h1>Harmony Hub USB Recovery</h1>
+<div class="card">
+  <h2>Status</h2>
+  <div id="info">Loading...</div>
+  <table><thead><tr><th>MTD</th><th>Label</th><th>Offset</th><th>Size</th><th>Mode</th></tr></thead><tbody id="parts"></tbody></table>
+</div>
+<div class="card">
+  <h2>Flash Partition / Pack</h2>
+  <label>Target:
+    <select id="part">
+      <option value="stage2">stage2 (Linux 6.18 stage-2 uImage or tar)</option>
+      <option value="core">core (core.sqfs pack)</option>
+      <option value="dongle">dongle (dongle.sqfs pack)</option>
+      <option value="root">root (mtd3 SquashFS-xz slim root)</option>
+      <option value="loader">loader (mtd1 6.18 loader uImage)</option>
+      <option value="recovery">recovery (mtd2 6.18 recovery uImage)</option>
+      <option value="data">data (mtd4 JFFS2 image)</option>
+      <option value="store">store (mtd5 JFFS2 image)</option>
+    </select>
+  </label><br>
+  <input type="file" id="file"><br>
+  <input type="text" id="sha" placeholder="SHA-256 (auto-computed if blank, required for SquashFS/JFFS2)" style="width:100%"><br>
+  <button onclick="doFlash()">Verify &amp; Flash</button>
+</div>
+<div class="card">
+  <h2>Restore Stock 2.6.31</h2>
+  <p>Upload a ustar tar containing <code>mtd1.bin</code>, <code>mtd2.bin</code>, <code>mtd3.bin</code> (and optional <code>mtd4.bin</code>, <code>mtd5.bin</code>).</p>
+  <input type="file" id="stockfile"><br>
+  <input type="text" id="stocksha" placeholder="Tar SHA-256 (auto-computed if blank)" style="width:100%"><br>
+  <button class="danger" onclick="doRestore()">Verify &amp; Restore Stock</button>
+</div>
+<div class="card">
+  <h2>Control</h2>
+  <button onclick="doReboot()">Reboot Hub</button>
+  <pre id="out">Ready.</pre>
+</div>
+<script>
+const log = s => document.getElementById('out').textContent = s;
+async function sha256Hex(buf) {
+  if (!crypto.subtle) return '';
+  const h = await crypto.subtle.digest('SHA-256', buf);
+  return Array.from(new Uint8Array(h)).map(b => b.toString(16).padStart(2,'0')).join('');
+}
+async function refresh() {
+  try {
+    const r = await fetch('/status');
+    const d = await r.json();
+    document.getElementById('info').textContent =
+      `Layout: ${d.layout} | IP: ${d.ip} | SSH: ${d.ssh} (keys: ${d.ssh_key_source})`;
+    document.getElementById('parts').innerHTML = d.partitions.map(p =>
+      `<tr><td>${p.mtd}</td><td>${p.label}</td><td>${p.offset}</td><td>${(p.size/1024).toFixed(0)} KiB</td><td>${p.writable?'rw':'ro'}</td></tr>`
+    ).join('');
+  } catch (e) { log('Status error: ' + e); }
+}
+async function doFlash() {
+  const f = document.getElementById('file').files[0];
+  if (!f) return log('Select a file first.');
+  const part = document.getElementById('part').value;
+  log('Reading & hashing...');
+  const buf = await f.arrayBuffer();
+  let sha = document.getElementById('sha').value.trim();
+  if (!sha) sha = await sha256Hex(buf);
+  const headers = sha ? {'X-Sha256': sha} : {};
+  log(`Uploading ${f.size} bytes to /flash/${part}...`);
+  const r = await fetch('/flash/' + part, {method:'POST', headers, body: buf});
+  log(`HTTP ${r.status}: ` + await r.text());
+  refresh();
+}
+async function doRestore() {
+  const f = document.getElementById('stockfile').files[0];
+  if (!f) return log('Select stock backup tar first.');
+  log('Hashing stock backup...');
+  const buf = await f.arrayBuffer();
+  let sha = document.getElementById('stocksha').value.trim();
+  if (!sha) sha = await sha256Hex(buf);
+  log(`Uploading ${f.size} bytes to /restore-stock...`);
+  const r = await fetch('/restore-stock', {method:'POST', headers:{'X-Sha256': sha}, body: buf});
+  log(`HTTP ${r.status}: ` + await r.text());
+}
+async function doReboot() {
+  const r = await fetch('/reboot', {method:'POST'});
+  log(`HTTP ${r.status}: ` + await r.text());
+}
+refresh();
+</script>
+</body>
+</html>
