@@ -182,6 +182,10 @@ test("reads a local candidate zip and requires its breadcrumb script starting at
     assert.ok(!stable.files.some((f) => f.rel === breadcrumb));
     const incomplete = makeHubZip(dir, "2.6.0-rc2", { omit: [breadcrumb] });
     await assert.rejects(readLocalHubZip(incomplete), /missing files .*codex_breadcrumb\.sh/);
+
+    // A candidate fix release is still a candidate: its folder name parses.
+    const fix = await readLocalHubZip(makeHubZip(dir, "2.6.0-rc2.1"));
+    assert.equal(fix.version, "2.6.0-rc2.1");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -80,8 +80,13 @@ class ReleaseUpdatesTest {
         assertTrue(ReleaseVersion.parse("1.10.0")!! > ReleaseVersion.parse("1.9.9")!!)
         assertTrue(ReleaseVersion.parse("2.6.0-rc1")!! > ReleaseVersion.parse("2.5.0")!!)
         assertTrue(ReleaseVersion.parse("2.6.0-rc10")!! > ReleaseVersion.parse("2.6.0-rc2")!!)
+        assertTrue(ReleaseVersion.parse("2.6.0-rc2.1")!! > ReleaseVersion.parse("2.6.0-rc2")!!)
+        assertTrue(ReleaseVersion.parse("2.6.0-rc2.1")!! < ReleaseVersion.parse("2.6.0-rc3")!!)
+        assertTrue(ReleaseVersion.parse("2.6.0-rc2.1")!! < ReleaseVersion.parse("2.6.0")!!)
+        assertEquals("2.6.0-rc2.1", ReleaseVersion.parse("2.6.0-rc2.1").toString())
+        assertEquals("2.6.0-rc2", ReleaseVersion.parse("2.6.0-rc2").toString())
+        assertNull(ReleaseVersion.parse("2.6.0.1"))
         assertTrue(ReleaseVersion.parse("2.6.0")!! > ReleaseVersion.parse("2.6.0-rc1")!!)
-        assertEquals("2.6.0-rc1", ReleaseVersion.parse("2.6.0-rc1").toString())
         assertNull(ReleaseVersion.parse("1.2"))
         assertNull(ReleaseVersion.parse("v1.2.0"))
     }
@@ -125,6 +130,23 @@ class ReleaseUpdatesTest {
         val hub = GitHubReleases.latestHub(list, releaseCandidates = true)
         assertEquals("2.6.0-rc10", hub?.version)
         assertTrue(GitHubReleases.hubNote(HubSoftware.Known("2.5.0"), hub).contains("(release candidate)"))
+    }
+
+    @Test
+    fun candidateFixReleaseOffersItsOwnApkOnlyWhenItHasOne() {
+        // The rc2.1 release re-attaches the unchanged rc2 APK, so it has
+        // melodious-2.6.0-rc2.apk and no 2.6.0-rc2.1.apk. An rc2 app must
+        // not be offered that same build again.
+        val list = releases(
+            full("2.6.0-rc2", mapOf("prerelease" to true)),
+            Triple(
+                "v2.6.0-rc2.1",
+                listOf("melodious-hub-2.6.0-rc2.1.zip", "melodious-2.6.0-rc2.apk", "Melodious-2.6.0-rc2.1-arm64.zip"),
+                mapOf("prerelease" to true),
+            ),
+        )
+        assertEquals("2.6.0-rc2", GitHubReleases.latestAndroid(list, releaseCandidates = true)?.version)
+        assertEquals("2.6.0-rc2.1", GitHubReleases.latestHub(list, releaseCandidates = true)?.version)
     }
 
     @Test

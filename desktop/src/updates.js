@@ -25,8 +25,16 @@ const GITHUB_HOSTS = new Set([
 ]);
 
 function parseVersion(value) {
-  const m = /^(\d+)\.(\d+)\.(\d+)(?:-rc([1-9]\d*))?$/.exec(String(value ?? "").trim());
-  return m ? { numbers: m.slice(1, 4).map(Number), rc: m[4] ? Number(m[4]) : null } : null;
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-rc([1-9]\d*)(?:\.(\d+))?)?$/.exec(String(value ?? "").trim());
+  return m
+    ? {
+        numbers: m.slice(1, 4).map(Number),
+        rc: m[4] ? Number(m[4]) : null,
+        // A candidate's fix release: 2.6.0-rc2.1 comes after 2.6.0-rc2 and
+        // before 2.6.0-rc3. No suffix means .0.
+        rcFix: m[5] ? Number(m[5]) : 0,
+      }
+    : null;
 }
 
 function compareVersions(a, b) {
@@ -36,7 +44,7 @@ function compareVersions(a, b) {
   for (let i = 0; i < 3; i++) {
     if (x.numbers[i] !== y.numbers[i]) return x.numbers[i] - y.numbers[i];
   }
-  if (x.rc === y.rc) return 0;
+  if (x.rc === y.rc) return x.rc === null ? 0 : x.rcFix - y.rcFix;
   return (x.rc ?? Infinity) - (y.rc ?? Infinity);
 }
 

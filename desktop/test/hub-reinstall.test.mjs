@@ -48,6 +48,10 @@ test("compares the source's version with the hub's", () => {
   assert.equal(sourceVerdict({ version: "2.0.0" }, "2.0.0"), "same");
   assert.equal(sourceVerdict({ version: "2.0.0" }, "2.1.0"), "newer");
   assert.equal(sourceVerdict({ version: "2.10.0" }, "2.9.0"), "older");
+  assert.equal(sourceVerdict({ version: "2.6.0-rc2" }, "2.6.0-rc2.1"), "newer");
+  assert.equal(sourceVerdict({ version: "2.6.0-rc2.1" }, "2.6.0-rc2.1"), "same");
+  assert.equal(sourceVerdict({ version: "2.6.0-rc3" }, "2.6.0-rc2.1"), "older");
+  assert.equal(sourceVerdict({ version: "2.6.0" }, "2.6.0-rc2.1"), "older");
   assert.equal(sourceVerdict({ legacy: true }, "2.1.0"), "newer");
   assert.equal(sourceVerdict(null, "2.1.0"), "unknown");
   assert.equal(sourceVerdict({ version: "2.0.0" }, "dev"), "unknown");

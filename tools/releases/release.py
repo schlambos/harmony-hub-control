@@ -92,7 +92,7 @@ BUSYBOX_SOURCE_FILES = ("LICENSE", "README.md", "busybox.config")
 # README names it and pins its SHA-256.
 BUSYBOX_UPSTREAM = re.compile(r"\b(busybox-([0-9.]+)\.tar\.bz2)`?, SHA-256 `([0-9a-f]{64})`")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
-RELEASE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:-rc[1-9]\d*)?")
+RELEASE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:-rc[1-9]\d*(?:\.\d+)?)?")
 
 
 class ReleaseError(Exception):
@@ -111,7 +111,12 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def asset_names(series: str, version: str) -> dict:
+def asset_names(series: str, version: str, platform_versions: dict[str, str] | None = None) -> dict:
+    """Asset file names for a release. `platform_versions` lets a re-attached,
+    unchanged app keep its own version (and file name) while hub and desktop
+    move on: {"android": "2.6.0-rc2"} in a 2.6.0-rc2.1 release."""
+    platform_versions = platform_versions or {}
+    android_version = platform_versions.get("android", version)
     mac = {
         "dmg": {arch: f"Melodious-{version}-{arch}.dmg" for arch in ("arm64", "x64")},
         "zip": {arch: f"Melodious-{version}-{arch}.zip" for arch in ("arm64", "x64")},
@@ -124,7 +129,8 @@ def asset_names(series: str, version: str) -> dict:
     }
     if series == "desktop":
         return {"mac": mac, "win": win}
-    return {"hub": f"melodious-hub-{version}.zip", "apk": f"melodious-{version}.apk", "mac": mac, "win": win}
+    return {"hub": f"melodious-hub-{version}.zip",
+            "apk": f"melodious-{android_version}.apk", "mac": mac, "win": win}
 
 
 def source_assets(folder: Path, series: str, version: str) -> dict[str, str]:
@@ -163,14 +169,15 @@ def check_source_assets(folder: Path, sources: dict[str, str]) -> None:
             raise ReleaseError(f"{name}: SHA-256 differs from the pin in the hub zip's third_party README")
 
 
-def release_assets(folder: Path, series: str, version: str) -> list[str]:
+def release_assets(folder: Path, series: str, version: str,
+                  platform_versions: dict[str, str] | None = None) -> list[str]:
     """Every asset SHA256SUMS.txt covers, apart from the manifest."""
-    return ordered_assets(series, version) + sorted(source_assets(folder, series, version))
+    return ordered_assets(series, version, platform_versions) + sorted(source_assets(folder, series, version))
 
 
-def ordered_assets(series: str, version: str) -> list[str]:
+def ordered_assets(series: str, version: str, platform_versions: dict[str, str] | None = None) -> list[str]:
     """SHA256SUMS order used since 1.0: hub, apk, dmgs, zips; then the Windows installer and zip."""
-    names = asset_names(series, version)
+    names = asset_names(series, version, platform_versions)
     out = []
     if series == "hub":
         out += [names["hub"], names["apk"]]
@@ -291,11 +298,19 @@ def check_apk(info: dict, version: str, label: str) -> None:
 # ---------------------------------------------------------------- manifest
 
 def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
-                   commit: str | None, apk_reader=apk_info) -> dict:
+                   commit: str | None, apk_reader=apk_info,
+                   platform_versions: dict[str, str] | None = None) -> dict:
     if not RELEASE_VERSION_RE.fullmatch(version):
-        raise ReleaseError(f"version {version!r} is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rcN")
-    names = asset_names(series, version)
-    for name in ordered_assets(series, version):
+        raise ReleaseError(f"version {version!r} is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rcN[.N]")
+    platform_versions = dict(platform_versions or {})
+    unknown = sorted(set(platform_versions) - {"hub", "desktop", "android", "ios"})
+    if unknown:
+        raise ReleaseError(f"unknown platform version(s) {', '.join(unknown)}; use hub, desktop, android, ios")
+    for platform, platform_version in platform_versions.items():
+        if not RELEASE_VERSION_RE.fullmatch(platform_version):
+            raise ReleaseError(f"{platform} version {platform_version!r} is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-rcN[.N]")
+    names = asset_names(series, version, platform_versions)
+    for name in ordered_assets(series, version, platform_versions):
         if not (folder / name).is_file():
             raise ReleaseError(f"missing asset {name} in {folder}")
     manifest = {
@@ -317,6 +332,14 @@ def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
             "minSystem": "10.0",
         },
     }
+    if platform_versions:
+        # A release may re-attach unchanged app builds (2.6.0-rc2.1 keeps the
+        # rc2 Android APK and iOS IPA). Say each platform's own version so an
+        # app can tell that build is not newer than the one it already has.
+        manifest["versions"] = {
+            platform: platform_versions.get(platform, version)
+            for platform in ("hub", "desktop", "android", "ios")
+        }
     if min_hub:
         if not VERSION_RE.match(min_hub):
             raise ReleaseError(f"--min-hub {min_hub!r} is not MAJOR.MINOR.PATCH")
@@ -331,7 +354,8 @@ def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
         manifest["commit"] = commit or zip_commit
         check_source_assets(folder, source_assets(folder, series, version))
         info = apk_reader(folder / names["apk"])
-        check_apk(info, version, names["apk"])
+        android_version = platform_versions.get("android", version)
+        check_apk(info, android_version, names["apk"])
         manifest["android"] = {
             "asset": names["apk"],
             "package": "app.melodious",
@@ -391,11 +415,15 @@ def verify_release(folder: Path, apk_reader=apk_info) -> list[str]:
     series, version = manifest.get("series"), manifest.get("version", "")
     if series not in ("hub", "desktop"):
         raise ReleaseError(f"{MANIFEST_NAME}: unknown series {series!r}")
-    expected = set(release_assets(folder, series, version)) | {MANIFEST_NAME}
+    platform_versions = manifest.get("versions")
+    if platform_versions is not None and not isinstance(platform_versions, dict):
+        raise ReleaseError(f"{MANIFEST_NAME}: versions is not an object")
+    expected = set(release_assets(folder, series, version, platform_versions)) | {MANIFEST_NAME}
     if set(sums) != expected:
         raise ReleaseError(f"{SUMS_NAME} covers {sorted(set(sums))}, expected {sorted(expected)}")
     min_hub = (manifest.get("android") if series == "hub" else manifest.get("macos", {})).get("minHub")
-    rebuilt = build_manifest(folder, series, version, min_hub, manifest.get("commit"), apk_reader=apk_reader)
+    rebuilt = build_manifest(folder, series, version, min_hub, manifest.get("commit"),
+                             apk_reader=apk_reader, platform_versions=platform_versions)
     if rebuilt != manifest:
         raise ReleaseError(f"{MANIFEST_NAME} does not match the assets it describes")
     return [f"{len(sums)} files match {SUMS_NAME}; {MANIFEST_NAME} matches the assets "
@@ -413,14 +441,27 @@ def main(argv: list[str]) -> int:
     m.add_argument("--series", choices=("hub", "desktop"), default="hub")
     m.add_argument("--min-hub", help="oldest hub software the apps in this release work with")
     m.add_argument("--commit", help="release commit (read from the hub zip comment when omitted)")
+    m.add_argument("--platform-version", action="append", default=[], metavar="PLATFORM=VERSION",
+                   help="an unchanged re-attached app's own version, e.g. android=2.6.0-rc2 "
+                        "or ios=2.6.0-rc2 (repeatable)")
     v = sub.add_parser("verify", help="check the checksums and manifest")
     v.add_argument("dir", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.cmd == "manifest":
-            manifest = build_manifest(args.dir, args.series, args.version, args.min_hub, args.commit)
+            platform_versions = {}
+            for item in args.platform_version:
+                platform, sep, platform_version = item.partition("=")
+                if not sep or not platform or not platform_version:
+                    raise ReleaseError(f"--platform-version {item!r} must be PLATFORM=VERSION")
+                if platform in platform_versions:
+                    raise ReleaseError(f"--platform-version {platform} given twice")
+                platform_versions[platform] = platform_version
+            manifest = build_manifest(args.dir, args.series, args.version, args.min_hub,
+                                      args.commit, platform_versions=platform_versions)
             (args.dir / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n")
-            write_sums(args.dir, release_assets(args.dir, args.series, args.version) + [MANIFEST_NAME])
+            write_sums(args.dir, release_assets(args.dir, args.series, args.version,
+                                                platform_versions) + [MANIFEST_NAME])
             print(f"wrote {args.dir / MANIFEST_NAME} and {args.dir / SUMS_NAME}")
         else:
             for line in verify_release(args.dir):

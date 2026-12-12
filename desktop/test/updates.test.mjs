@@ -19,6 +19,7 @@ const {
   latestHubRelease,
   latestAppRelease,
   latestMacRelease,
+  parseVersion,
 } = require("../src/updates.js");
 
 const REPO_URL = "https://github.com/schlambos/harmony-hub-control";
@@ -69,6 +70,17 @@ test("versions compare numerically", () => {
   assert.ok(compareVersions("2.6.0-rc1", "2.5.0") > 0);
   assert.ok(compareVersions("2.6.0-rc10", "2.6.0-rc2") > 0);
   assert.ok(compareVersions("2.6.0-rc1", "2.6.0") < 0);
+  // Fix release of one candidate: after that candidate, before the next.
+  assert.ok(compareVersions("2.6.0-rc2.1", "2.6.0-rc2") > 0);
+  assert.ok(compareVersions("2.6.0-rc2.1", "2.6.0-rc2.0") > 0);
+  assert.equal(compareVersions("2.6.0-rc2.0", "2.6.0-rc2"), 0);
+  assert.ok(compareVersions("2.6.0-rc2.1", "2.6.0-rc3") < 0);
+  assert.ok(compareVersions("2.6.0-rc2.1", "2.6.0") < 0);
+  assert.ok(compareVersions("2.6.0-rc10", "2.6.0-rc2.1") > 0);
+  assert.equal(parseVersion("2.6.0-rc2.1").rcFix, 1);
+  assert.equal(parseVersion("2.6.0-rc2").rcFix, 0);
+  assert.equal(parseVersion("2.6.0-rc2.1").rc, 2);
+  assert.equal(parseVersion("2.6.0.1"), null);
   assert.throws(() => compareVersions("1.2", "1.2.0"));
 });
 
@@ -250,6 +262,35 @@ test("checker only offers candidates after opt-in, including the latest GitHub h
     assert.equal(stableAgain.hubNote, "");
     assert.equal(stableAgain.app, null);
   }
+});
+
+test("a candidate fix release is newer than its candidate, but an unchanged app build is not", async () => {
+  const dir = tmpDir();
+  const releases = [
+    fullRelease("2.6.0-rc2.1", { prerelease: true }),
+    fullRelease("2.6.0-rc2", { prerelease: true }),
+  ];
+  const makeChecker = (appVersion) => createUpdateChecker({
+    store: createUpdateStore({ dir }),
+    appVersion,
+    arch: "arm64",
+    platform: "darwin",
+    getHubVersion: async () => ({ version: "2.6.0-rc2" }),
+    fetchImpl: async () => fakeResponse(200, releases),
+  });
+  createUpdateStore({ dir }).write({ checks: true, releaseCandidates: true });
+  // The rc2 desktop app sees the rc2.1 release and is offered both updates.
+  const fromRc2 = await makeChecker("2.6.0-rc2").check();
+  assert.equal(fromRc2.app.version, "2.6.0-rc2.1");
+  assert.equal(fromRc2.latestHub.version, "2.6.0-rc2.1");
+  assert.match(fromRc2.hubNote, /Hub 2\.6\.0-rc2\.1 \(release candidate\) is out/);
+  // The rc2.1 desktop app is up to date on the app, but still points the hub
+  // at rc2.1 when the hub is on rc2.
+  const fromRc21 = await makeChecker("2.6.0-rc2.1").check();
+  assert.equal(fromRc21.app, null);
+  assert.equal(fromRc21.latestHub.version, "2.6.0-rc2.1");
+  assert.match(fromRc21.hubNote, /Hub 2\.6\.0-rc2\.1/);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test("store: the user's choice and the dismissed version survive a restart", () => {

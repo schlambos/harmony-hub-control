@@ -771,7 +771,7 @@ const version = await req(API, "/api/version");
 check(
   "GET /api/version -> 200 melodious version, api level and features",
   version.status === 200 && version.json?.ok === true && version.json?.product === "melodious" &&
-    /^\d+\.\d+\.\d+(?:-rc[1-9]\d*)?$/.test(version.json?.version ?? "") && version.json?.api >= 1 &&
+    /^\d+\.\d+\.\d+(?:-rc[1-9]\d*(?:\.\d+)?)?$/.test(version.json?.version ?? "") && version.json?.api >= 1 &&
     version.json?.update?.protocol === 0 && version.json?.features?.includes("activity-save"),
   version.text.slice(0, 200),
 );
