@@ -25,7 +25,7 @@
 set -eu
 umask 077
 export LC_ALL=C
-bb=${BUSYBOX:-/data/codex/bin/busybox-extra}
+bb=${BUSYBOX:-/bin/busybox}
 # k6-stage passes exactly one argument to the script it runs, so the options can also come
 # from the environment; a flag wins over its variable.
 target=${PACK_TARGET:-cache}

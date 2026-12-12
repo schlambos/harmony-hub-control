@@ -16,8 +16,7 @@ esac
 # that only writes through its inherited stdout cannot grow it without bound.
 rotate_log() {
   [ -f "$LOG" ] || return 0
-  # The stock BusyBox has no wc; ls -l puts the size in field 5.
-  _n=$(ls -l "$LOG" 2>/dev/null | awk '{print $5}')
+  _n=$(wc -c < "$LOG" 2>/dev/null | tr -d "[:space:]")
   case "$_n" in ''|*[!0-9]*) return 0 ;; esac
   [ "$_n" -gt "$LOG_MAX_BYTES" ] || return 0
   rm -f "$LOG.1"
@@ -26,6 +25,11 @@ rotate_log() {
 
 rotate_log
 echo "$(date) codex init start" >> "$LOG"
+
+# 3.0 retired these. An upgraded 2.x install may still carry them on mtd4;
+# removing them frees the 422 KiB busybox-extra cost and leaves no shadow
+# BusyBox that PATH or an old script could pick up.
+rm -f /data/codex/bin/busybox-extra /data/codex/bin/k6-insmod /data/codex/bin/k6-loop
 
 # Command ingress is independent of the network and the Harmony engine.
 # Bind failure is also the singleton guard if init is called again.
@@ -93,18 +97,6 @@ if [ -x /data/codex/bin/dropbear ]; then
   elif ! ps | grep '[d]ropbear' >/dev/null 2>&1; then
     /usr/sbin/dropbear
   fi
-fi
-
-if [ -x /data/codex/bin/busybox-extra ]; then
-  # A newer BusyBox with the commands the hub's own 1.13.4 lacks (head, tail,
-  # timeout, flock, ip, tar, ...). Its applet links live in RAM: nothing on
-  # flash, and an empty directory if the binary is missing or won't run.
-  # Nothing uses them by default. Append the directory to PATH to use them
-  # (PATH=$PATH:/var/volatile/codex-bb): the stock commands still come first.
-  rm -rf /var/volatile/codex-bb
-  mkdir -p /var/volatile/codex-bb
-  /data/codex/bin/busybox-extra --install -s /var/volatile/codex-bb >/dev/null 2>&1 ||
-    { rotate_log; echo "$(date) busybox-extra --install failed; no extra commands this boot" >> "$LOG"; }
 fi
 
 if [ -x /data/codex/bin/codex_bt_pair_agent ]; then
@@ -213,16 +205,16 @@ if [ -x /data/codex/usb_port_service.sh ]; then
   # dongle drivers, only for features switched on in their conf files.
   # setsid: a plain & job dies with this shell's session before its 15 s gadget
   # window ends (seen on Hub 2); the daemon-style services survive, one-shots don't.
-  /data/codex/bin/busybox-extra setsid /data/codex/usb_port_service.sh ensure-host >> "$LOG" 2>&1 < /dev/null &
+  setsid /data/codex/usb_port_service.sh ensure-host >> "$LOG" 2>&1 < /dev/null &
   if grep -q '^ENABLED=1$' /data/codex/usb_wifi_dongle.conf 2>/dev/null; then
     # Promotion (dongle -> ath0, built-in -> ath9) plus the fallback watchdog:
     # unplugging the dongle renames ath9 back to ath0 and restarts the client.
     # COUNTRY= in the same conf is picked up by save_wifi (web UI / portal).
-    /data/codex/bin/busybox-extra setsid /data/codex/usb_port_service.sh wifi >> "$LOG" 2>&1 < /dev/null &
-    /data/codex/bin/busybox-extra setsid /data/codex/usb_port_service.sh wifi-watchdog >> "$LOG" 2>&1 < /dev/null &
+    setsid /data/codex/usb_port_service.sh wifi >> "$LOG" 2>&1 < /dev/null &
+    setsid /data/codex/usb_port_service.sh wifi-watchdog >> "$LOG" 2>&1 < /dev/null &
   fi
   if grep -q '^ENABLED=1$' /data/codex/usb_ble_dongle.conf 2>/dev/null; then
-    /data/codex/bin/busybox-extra setsid /data/codex/usb_port_service.sh ble >> "$LOG" 2>&1 < /dev/null &
+    setsid /data/codex/usb_port_service.sh ble >> "$LOG" 2>&1 < /dev/null &
   fi
 fi
 
@@ -230,5 +222,5 @@ fi
 # attempt at the verified USB pack. It never blocks boot and starts nothing
 # from the pack yet (step 2 installs /data/codex/matter_hook.sh).
 if [ -x /data/codex/matter_usb.sh ]; then
-  /data/codex/bin/busybox-extra setsid /data/codex/matter_usb.sh boot >> "$LOG" 2>&1 < /dev/null &
+  setsid /data/codex/matter_usb.sh boot >> "$LOG" 2>&1 < /dev/null &
 fi

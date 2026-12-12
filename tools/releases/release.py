@@ -63,7 +63,6 @@ HUB_FILES = {
     "payload/bin/codex_portal": ("/data/codex/bin/codex_portal", "755", 3),
     "payload/bin/codex_dhcpd": ("/data/codex/bin/codex_dhcpd", "755", 3),
     "payload/bin/dropbearmulti": ("/data/codex/bin/dropbearmulti", "755", 3),
-    "payload/bin/busybox-extra": ("/data/codex/bin/busybox-extra", "755", 3),
     "payload/scripts/dropbear": ("/usr/sbin/dropbear", "755", 3),
     "payload/scripts/dropbearkey": ("/usr/sbin/dropbearkey", "755", 3),
     "payload/scripts/init.sh": ("/data/codex/init.sh", "755", 3),
@@ -106,14 +105,15 @@ HUB_PLUGIN_PACKAGES = {"payload/plugins/com.melodious.webos.mpk",
 # Read by install_webui.py when it starts (the hal edits for --multi-remote
 # and --two-screen); never installed. Hub zips carry them from 2.5.0.
 HUB_PATCH_INPUTS = {"payload/helpers/hal_multiremote_patch.json", "payload/helpers/hal_remotes_patch.json"}
-# GPL-2.0 BusyBox ships as payload/bin/busybox-extra, so the hub zip must
-# carry its licence and the corresponding source this repository holds: the
-# build scripts, and one third_party/busybox-<version>/ folder with LICENSE,
-# README.md (which names the upstream tarball), busybox.config and patches/.
+# GPL-2.0 BusyBox is the slim root's /bin/busybox in a 3.0 image, so the hub
+# zip must carry its licence and the corresponding source this repository
+# holds: the build scripts, and one third_party/busybox-<version>/ folder with
+# LICENSE, README.md (which names the upstream tarball), busybox.config,
+# applets.txt (the applet link list) and patches/.
 HUB_GPL_SOURCE = {"LICENSE", "build/build_harmony_tools_kali.sh", "build/busybox-zig-cc.sh",
                   "build/busybox-zig-ar.sh", "build/discard-mips-pdr.ld"}
 BUSYBOX_SOURCE_DIR = re.compile(r"^third_party/busybox-[0-9.]+/")
-BUSYBOX_SOURCE_FILES = ("LICENSE", "README.md", "busybox.config")
+BUSYBOX_SOURCE_FILES = ("LICENSE", "README.md", "busybox.config", "applets.txt")
 # The upstream tarball itself is a release asset beside the hub zip, so the
 # complete source comes from where the binary does (GPLv2 section 3(a)). The
 # README names it and pins its SHA-256.

@@ -33,9 +33,10 @@ WORKDIR /app
 
 COPY install_webui.py /app/install_webui.py
 COPY payload/ /app/payload/
-# The payload's third-party licences, and for the GPL-2.0
-# payload/bin/busybox-extra the corresponding source this repository holds
-# (third_party/busybox-*/ names the upstream tarball; build/ has the scripts).
+# The payload's third-party licences, and for the GPL-2.0 BusyBox that is
+# the 3.0 slim root's /bin/busybox the corresponding source this repository
+# holds (third_party/busybox-*/ names the upstream tarball; build/ has the
+# scripts and the built binary).
 COPY LICENSE /app/LICENSE
 COPY third_party/ /app/third_party/
 COPY build/*.sh build/*.ld /app/build/

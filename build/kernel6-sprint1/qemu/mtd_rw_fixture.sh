@@ -18,11 +18,11 @@ case "$(cat /fixture/mode)" in
         before=$(flags)
         echo "flags before: $before"
         ! writable 5
-        if /fixture/k6-insmod /fixture/mtd-rw-corrupt.ko; then exit 1; fi
+        if insmod /fixture/mtd-rw-corrupt.ko; then exit 1; fi
         dmesg | grep 'mtd-rw: get_mtd_device at 0x.* differs'
         test "$(flags)" = "$before"
         echo 'RESULT mismatch_refused=OK'
-        /fixture/k6-insmod /fixture/mtd-rw.ko
+        insmod /fixture/mtd-rw.ko
         dmesg | grep 'mtd-rw: kernel code matches'
         dmesg | grep 'mtd-rw: mtd5 (cache): writable until the next reboot'
         after=$(flags)
@@ -32,8 +32,8 @@ case "$(cat /fixture/mode)" in
         done
         writable 5
         echo 'RESULT only_mtd5_unlocked=OK'
-        # Stage as on Hub 2: the stock root's BusyBox 1.13 ash runs the stager, with the
-        # hub's busybox-extra (no sha256sum -c).
+        # Stage as on Hub 2: the stock root's ash runs the stager, with the complete
+        # BusyBox 1.37 (sha256sum -c, sed, ...) supplied as /mnt/busybox.
         r=/mnt/root
         mount -t squashfs -o ro /dev/mtdblock3 "$r"
         mount -t tmpfs tmpfs "$r/var/volatile"
@@ -47,7 +47,7 @@ case "$(cat /fixture/mode)" in
         cp -a "/fixture/sets/$id" "$r/mnt/bad/$id"
         printf 'X' | dd of="$r/mnt/bad/$id/mac80211.ko" bs=1 seek=100 conv=notrunc 2>/dev/null
         stage() {
-            chroot "$r" /bin/sh -c "BUSYBOX=/mnt/busybox-extra exec /mnt/k6-stage /mnt/stage-module-set.sh $1"
+            chroot "$r" /bin/sh -c "BUSYBOX=/mnt/busybox exec /mnt/k6-stage /mnt/stage-module-set.sh $1"
         }
         chroot "$r" /bin/sh -c 'echo "stager shell: $(/bin/busybox 2>&1 | sed -n 1p)"'
         cache=$(md5sum /dev/mtd5 | cut -d ' ' -f1)

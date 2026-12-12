@@ -1,4 +1,3 @@
--rwxr-xr-x 1 codex codex 432176 1970-01-01 00:00 busybox-extra
 -rwxr-xr-x 1 codex codex 277176 1970-01-01 00:00 codex_ble
 -rwxr-xr-x 1 codex codex 103352 1970-01-01 00:00 codex_bt_pair_agent
 -rwxr-xr-x 1 codex codex 89560 1970-01-01 00:00 codex_bthid_keyboard
@@ -11,7 +10,6 @@
 -rwxr-xr-x 1 codex codex 1927272 1970-01-01 00:00 codex_webui
 -rwxr-xr-x 1 codex codex 535652 1970-01-01 00:00 dropbearmulti
 -rwxr-xr-x 1 codex codex 150136 1970-01-01 00:00 plugin-service
-686d3e24282051bf8defe4c7b75edd55  busybox-extra
 ce51a9387019f0659dad834e33871c8d  codex_ble
 2629f4bbb5660e4598c00d48c6fa7d29  codex_bt_pair_agent
 580590afc37c07a336570727c1894e92  codex_bthid_keyboard
