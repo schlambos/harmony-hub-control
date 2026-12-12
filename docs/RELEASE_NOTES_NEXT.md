@@ -8,3 +8,4 @@ Collected here for the next release notes.
   Dropbear from the same release, checks it, and sends it to the hub without
   saving it on the PC. Offline, choose a local `dropbearmulti` file
   ([ANTIVIRUS.md](ANTIVIRUS.md)).
+- Update the desktop app first: older apps can't install this hub zip because Dropbear is no longer inside it.
