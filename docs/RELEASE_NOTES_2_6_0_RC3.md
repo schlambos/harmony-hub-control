@@ -44,6 +44,7 @@ Third release candidate for 2.6.0, with bug fixes since [2.6.0-rc2](https://gith
 
 - Android notification icons are readable in dark mode (#476, #488).
 - The activity's MQTT state shows the activity it is starting during transitions (@MiQ71, #474).
+- The README now lists the community Web Gateway (Docker), a browser remote maintained by @DonPablo1010.
 
 ### Behind the scenes
 

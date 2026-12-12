@@ -125,6 +125,7 @@ One hub, four apps, one design ([DESIGN.md](DESIGN.md)):
   [desktop/README.md](desktop/README.md).
 - **iOS / iPadOS app (experimental)** — native SwiftUI remote for iPhone and iPad, sideloaded via
   AltStore/SideStore (`melodious-ios-<version>.ipa`) or Xcode: [IOS_APP.md](docs/IOS_APP.md).
+- **Web Gateway (Docker, community)** — a browser remote for phones, tablets and computers that shares one connection to the hub. Maintained by [@DonPablo1010](https://github.com/DonPablo1010) as a container distribution: [melodious-web-gateway](https://github.com/DonPablo1010/melodious-web-gateway).
 
 ## Install, update and roll back
 
