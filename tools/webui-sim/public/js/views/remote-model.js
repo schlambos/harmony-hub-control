@@ -653,8 +653,8 @@ export function humanizeLabel(raw) {
   return text.includes(" ") ? text : text.replace(/([a-z])([A-Z])/g, "$1 $2");
 }
 
-/* On-screen (touch screen) buttons that send one command, in menu order.
-   Sequences are skipped: the web does not run them yet.
+/* On-screen (touch screen) buttons that send one command or run a sequence
+   (#465), in menu order.
    FunctionGroupType 2 entries are the remote's 123 number pad; an ordinary
    FunctionGroupType 0 on-screen button (even one whose press sends a digit
    command for hold/Quick Access, #190) stays an on-screen button. */
@@ -665,8 +665,25 @@ function touchButtons(config, activityId) {
   for (const map of mapsOf(config)) {
     if (String(map?.["ActivityId-"]) !== id) continue;
     if (!String(map?.ButtonMapIdentifier ?? "").startsWith("16417")) continue;
+    const sequencesById = new Map((map.Sequences ?? []).map((s) => [String(s?.SequenceId), s]));
     for (const button of map.Buttons ?? []) {
       if (button?.__type !== "SoftRemoteButton") continue;
+      if (button.ButtonAction?.__type === "ButtonSequenceAction") {
+        const sequenceId = String(button.ButtonAction.SequenceId ?? "");
+        const sequence = sequencesById.get(sequenceId);
+        if (!sequenceId || !sequence) continue;
+        const dedupe = `seq:${sequenceId}`;
+        if (seen.has(dedupe)) continue;
+        seen.add(dedupe);
+        out.push({
+          label: humanizeLabel(String(button.TextOnRemote || sequence.Name || "Sequence").trim()),
+          action: { kind: "sequence", sequenceId, name: String(sequence.Name ?? "") },
+          hold: null,
+          order: Number(button.MenuItem?.IndexInMenu ?? Number.MAX_SAFE_INTEGER),
+          digit: null,
+        });
+        continue;
+      }
       if (button.ButtonAction?.__type !== "ButtonCommandAction") continue;
       const action = actionOf(button.ButtonAction);
       if (!action) continue;
