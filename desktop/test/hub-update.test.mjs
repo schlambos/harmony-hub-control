@@ -232,6 +232,19 @@ test("refuses a hub zip with a link in its payload", { skip: !mac }, async () =>
   }
 });
 
+/** A tiny md5sum stand-in for the fake hubs: `md5fake.cjs <real> <shown> [flip]`. */
+function writeMd5Helper(dir) {
+  const helper = path.join(dir, "md5fake.cjs");
+  fs.writeFileSync(helper, [
+    'const c = require("crypto"), f = require("fs");',
+    'let d = c.createHash("md5").update(f.readFileSync(process.argv[2])).digest("hex");',
+    'if (process.argv[4] === "flip") d = (d[0] === "0" ? "1" : "0") + d.slice(1);',
+    'console.log(d + "  " + process.argv[3]);',
+    "",
+  ].join("\n"));
+  return helper;
+}
+
 /** A stand-in ssh: the real hub_update.sh answers `status` from hubRoot; `apply` only records a result. */
 function makeFakeHub(dir, { memFreeKb = 16384, cacheAvail = null, cacheOta = [], cacheOtaProbeFails = false } = {}) {
   const hubRoot = path.join(dir, "hubroot");
@@ -251,6 +264,7 @@ function makeFakeHub(dir, { memFreeKb = 16384, cacheAvail = null, cacheOta = [],
   for (const name of ["dropbear", "dropbearkey"]) {
     fs.symlinkSync("dropbearmulti", path.join(hubRoot, `data/codex/bin/${name}`));
   }
+  const md5helper = writeMd5Helper(dir);
   const sshPath = path.join(dir, "fake-ssh.sh");
   fs.writeFileSync(sshPath, [
     "#!/bin/sh",
@@ -260,6 +274,10 @@ function makeFakeHub(dir, { memFreeKb = 16384, cacheAvail = null, cacheOta = [],
     "case \"$cmd\" in",
     `  S=/var/volatile/codex-update-*) mkdir -p "${realStage}/files" && echo "${fakeStage}" ;;`,
     `  S=/cache/codex-update-*) mkdir -p "${realCacheStage}/files" && echo "${fakeCacheStage}" ;;`,
+    `  "md5sum ${fakeStage}/"*) node "${md5helper}" "${realStage}/\${cmd#md5sum ${fakeStage}/}" "\${cmd#md5sum }" ;;`,
+    `  "md5sum ${fakeCacheStage}/"*) node "${md5helper}" "${realCacheStage}/\${cmd#md5sum ${fakeCacheStage}/}" "\${cmd#md5sum }" ;;`,
+    `  "rm -f ${fakeStage}/"*) rm -f "${realStage}/\${cmd#rm -f ${fakeStage}/}" ;;`,
+    `  "rm -f ${fakeCacheStage}/"*) rm -f "${realCacheStage}/\${cmd#rm -f ${fakeCacheStage}/}" ;;`,
     `  "sh ${fakeStage}/hub_update.sh status "*) HUB_UPDATE_ROOT="${hubRoot}" /bin/sh "${realStage}/hub_update.sh" status \${cmd#* status } ;;`,
     `  "sh ${fakeCacheStage}/hub_update.sh status "*) HUB_UPDATE_ROOT="${hubRoot}" /bin/sh "${realCacheStage}/hub_update.sh" status \${cmd#* status } ;;`,
     `  "${fakeStage}/codex_flash_free /cache") ${cacheAvail === null ? "exit 1" : `echo "flash type=0x72b6 total_bytes=5242880 free_bytes=${cacheAvail} avail_bytes=${cacheAvail} path=/cache"`} ;;`,
@@ -541,7 +559,7 @@ test("hub_update.sh cleanup removes dead legacy data and keeps the protected lis
 });
 
 /** A stand-in ssh whose `apply` runs the real hub_update.sh against hubRoot, or writes `result` as its log. */
-function makeApplyingHub(dir, { memFreeKb, result = null, loseLaunchReply = false }) {
+function makeApplyingHub(dir, { memFreeKb, result = null, loseLaunchReply = false, uploadFailTimes = {}, md5CorruptOnce = [] }) {
   const hubRoot = path.join(dir, "hubroot");
   const realStage = path.join(hubRoot, "var/volatile/codex-update-1700000000");
   const fakeStage = "/var/volatile/codex-update-1700000000";
@@ -552,15 +570,30 @@ function makeApplyingHub(dir, { memFreeKb, result = null, loseLaunchReply = fals
   const apply = result
     ? `echo "RESULT ${result}" > "${realStage}/log"`
     : `sed "s#${fakeStage}#${realStage}#" "${realStage}/plan" > "${realStage}/plan.real" && mv "${realStage}/plan.real" "${realStage}/plan"; HUB_UPDATE_ROOT="${hubRoot}" /bin/sh "${realStage}/hub_update.sh" apply "${realStage}" || true`; // the app runs it in the background and reads only its log
+  // #456: a flaky link, on cue: uploadFailTimes[name] stalls that many sends
+  // of stage/files/<name> (partial file left behind, ssh dies), and
+  // md5CorruptOnce lists stage files whose first md5sum answer lies.
+  const failsDir = path.join(dir, "uploadfails");
+  fs.mkdirSync(failsDir, { recursive: true });
+  for (const [name, times] of Object.entries(uploadFailTimes)) fs.writeFileSync(path.join(failsDir, name), `${times}\n`);
+  const corruptDir = path.join(dir, "md5corrupt");
+  fs.mkdirSync(corruptDir, { recursive: true });
+  for (const name of md5CorruptOnce) fs.writeFileSync(path.join(corruptDir, name), "1\n");
+  const md5helper = writeMd5Helper(dir);
+  const log = path.join(dir, "ssh.log");
   const sshPath = path.join(dir, "fake-ssh.sh");
   fs.writeFileSync(sshPath, [
     "#!/bin/sh",
     "shift $(( $# - 1 ))",
     "cmd=$1",
+    `printf '%s\\n' "$cmd" >> "${log}"`,
     "case \"$cmd\" in",
     `  S=/var/volatile/codex-update-*) mkdir -p "${realStage}/files" && echo "${fakeStage}" ;;`,
     `  "sh ${fakeStage}/hub_update.sh status "*) HUB_UPDATE_ROOT="${hubRoot}" /bin/sh "${realStage}/hub_update.sh" status \${cmd#* status } ;;`,
+    `  "md5sum ${fakeStage}/"*) rel=\${cmd#md5sum ${fakeStage}/}; marker="${corruptDir}/$(basename "$rel")"; if [ -f "$marker" ]; then rm -f "$marker"; node "${md5helper}" "${realStage}/$rel" "\${cmd#md5sum }" flip; else node "${md5helper}" "${realStage}/$rel" "\${cmd#md5sum }"; fi ;;`,
+    `  "rm -f ${fakeStage}/"*) rm -f "${realStage}/\${cmd#rm -f ${fakeStage}/}" ;;`,
     `  "cat > ${fakeStage}/codex_flash_free"*) cat > "${realStage}/codex_flash_free"; chmod 700 "${realStage}/codex_flash_free" ;;`,
+    `  "cat > ${fakeStage}/files/"*) rel=\${cmd#cat > ${fakeStage}/files/}; cf="${failsDir}/$rel"; n=$(cat "$cf" 2>/dev/null || echo 0); if [ "$n" -gt 0 ]; then echo $((n-1)) > "$cf"; printf partial > "${realStage}/files/$rel"; echo "ssh: connect to host 127.0.0.1 port 22: Operation timed out" >&2; exit 255; fi; cat > "${realStage}/files/$rel" ;;`,
     `  "cat > ${fakeStage}/"*) cat > "${realStage}/\${cmd#cat > ${fakeStage}/}" ;;`,
     `  *"hub_update.sh apply ${fakeStage}"*) ${loseLaunchReply ? `echo "STEP writing" > "${realStage}/log"; echo "SSH reply lost" >&2; exit 255` : apply} ;;`,
     `  "cat ${fakeStage}/log "*) cat "${realStage}/log" ;;`,
@@ -570,7 +603,10 @@ function makeApplyingHub(dir, { memFreeKb, result = null, loseLaunchReply = fals
   ].join("\n"), { mode: 0o755 });
   const keyPath = path.join(dir, "key");
   fs.writeFileSync(keyPath, "fake-key\n");
-  return { realStage, sshPath, keyPath };
+  return {
+    realStage, sshPath, keyPath,
+    commands: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8") : ""),
+  };
 }
 
 function oneFilePayload() {
@@ -741,6 +777,85 @@ test("a lost SSH launch reply keeps staging that the updater may still be using"
     }), /SSH reply lost/);
     assert.ok(fs.existsSync(path.join(hub.realStage, "plan")));
     assert.deepEqual(fs.readFileSync(path.join(hub.realStage, "files", payload.files[0].name)), payload.files[0].body);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// #456: one stalled file upload used to abort the whole update. Each file is
+// now resent (partial removed first, md5 checked after) up to 3 attempts,
+// and only a link that keeps dropping stops the update, saying so plainly.
+test("a file upload that stalls once is resent and the update continues (#456)", { skip: win }, async () => {
+  const dir = tmp();
+  try {
+    const hub = makeApplyingHub(dir, { memFreeKb: 16384, result: "ok restarted", uploadFailTimes: { payload_bin_codex_webui: 1 } });
+    const steps = [];
+    const result = await updateHub({
+      payload: oneFilePayload(),
+      host: "127.0.0.1",
+      keyPath: hub.keyPath,
+      sshPath: hub.sshPath,
+      fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
+      pollMs: 10,
+      uploadRetryWaitMs: 10,
+      versionProbe: async () => ({ version: "9.5.0" }),
+      onStep: (s) => steps.push(s),
+    });
+    assert.equal(result.ok, true);
+    const commands = hub.commands();
+    assert.ok(commands.includes("rm -f /var/volatile/codex-update-1700000000/files/payload_bin_codex_webui"), commands);
+    assert.equal(commands.split("cat > /var/volatile/codex-update-1700000000/files/payload_bin_codex_webui").length - 1, 2, commands);
+    assert.ok(steps.some((s) => /Sent payload_bin_codex_webui \(\d+ bytes in \d+\.\d\d?s\)/.test(s)), steps.join("\n"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a file upload that keeps dropping stops after 3 attempts with the plain link message (#456)", { skip: win }, async () => {
+  const dir = tmp();
+  try {
+    const hub = makeApplyingHub(dir, { memFreeKb: 16384, result: "ok restarted", uploadFailTimes: { payload_bin_codex_webui: 3 } });
+    const err = await updateHub({
+      payload: oneFilePayload(),
+      host: "127.0.0.1",
+      keyPath: hub.keyPath,
+      sshPath: hub.sshPath,
+      fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
+      pollMs: 10,
+      uploadRetryWaitMs: 10,
+      versionProbe: async () => ({ version: "9.5.0" }),
+    }).then(() => null, (e) => e);
+    assert.ok(err, "rejects");
+    assert.match(err.message, /link to the hub keeps dropping/);
+    assert.match(err.message, /move the hub closer to the router or use a wired computer/);
+    assert.match(err.message, /Nothing changed on the hub/);
+    const commands = hub.commands();
+    assert.equal(commands.split("cat > /var/volatile/codex-update-1700000000/files/payload_bin_codex_webui").length - 1, 3, commands);
+    assert.ok(!commands.includes("hub_update.sh apply"), "apply never ran");
+    assert.equal(fs.existsSync(hub.realStage), false, "staging cleaned up");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a staged file whose md5 doesn't match after upload is resent (#456)", { skip: win }, async () => {
+  const dir = tmp();
+  try {
+    const hub = makeApplyingHub(dir, { memFreeKb: 16384, result: "ok restarted", md5CorruptOnce: ["payload_bin_codex_webui"] });
+    const result = await updateHub({
+      payload: oneFilePayload(),
+      host: "127.0.0.1",
+      keyPath: hub.keyPath,
+      sshPath: hub.sshPath,
+      fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
+      pollMs: 10,
+      uploadRetryWaitMs: 10,
+      versionProbe: async () => ({ version: "9.5.0" }),
+    });
+    assert.equal(result.ok, true);
+    const commands = hub.commands();
+    assert.equal(commands.split("cat > /var/volatile/codex-update-1700000000/files/payload_bin_codex_webui").length - 1, 2, commands);
+    assert.ok(commands.includes("rm -f /var/volatile/codex-update-1700000000/files/payload_bin_codex_webui"), commands);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1185,6 +1300,7 @@ function makeRebootingHub(dir, { installed, persistent }) {
     fs.symlinkSync("dropbearmulti", path.join(hubRoot, `data/codex/bin/${name}`));
   }
   fs.writeFileSync(path.join(hubRoot, "data/codex/bin/testfile"), "old\n");
+  const md5helper = writeMd5Helper(dir);
   const sshPath = path.join(dir, "fake-ssh.sh");
   fs.writeFileSync(sshPath, [
     "#!/bin/sh",
@@ -1194,6 +1310,8 @@ function makeRebootingHub(dir, { installed, persistent }) {
     "case \"$cmd\" in",
     `  S=/var/volatile/codex-update-*) mkdir -p "${realStage}/files" && echo "${fakeStage}" ;;`,
     `  "sh ${fakeStage}/hub_update.sh status "*) HUB_UPDATE_ROOT="${hubRoot}" /bin/sh "${realStage}/hub_update.sh" status \${cmd#* status } ;;`,
+    `  "md5sum ${fakeStage}/"*) node "${md5helper}" "${realStage}/\${cmd#md5sum ${fakeStage}/}" "\${cmd#md5sum }" ;;`,
+    `  "rm -f ${fakeStage}/"*) rm -f "${realStage}/\${cmd#rm -f ${fakeStage}/}" ;;`,
     `  "cat > ${fakeStage}/"*) mkdir -p "${realStage}"; cat > "${realStage}/\${cmd#cat > ${fakeStage}/}" ;;`,
     `  *"hub_update.sh apply ${fakeStage}"*)`,
     `     printf '%s' "${installed}" > "${hubRoot}${dest}"`,
