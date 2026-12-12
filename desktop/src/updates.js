@@ -148,6 +148,28 @@ function latestHubRelease(releases, allowUrl = isGitHubUrl, releaseCandidates = 
   });
 }
 
+/**
+ * The hub release carrying exactly `version` — the release this app itself
+ * shipped in — or null. A first-time setup must install the hub software
+ * that matches the app doing the setup, never an older stable.
+ */
+function hubReleaseForVersion(releases, version, allowUrl = isGitHubUrl) {
+  const wanted = String(version ?? "").trim();
+  if (!parseVersion(wanted)) return null;
+  const sameVersion = (Array.isArray(releases) ? releases : []).filter((rel) => {
+    const tag = String(rel?.tag_name ?? "");
+    if (!tag.startsWith("v")) return false;
+    const v = tag.slice(1);
+    return parseVersion(v) !== null && compareVersions(v, wanted) === 0;
+  });
+  return latestRelease(sameVersion, {
+    prefixes: ["v"],
+    assetFor: (v) => `melodious-hub-${v}.zip`,
+    allowUrl,
+    releaseCandidates: true,
+  });
+}
+
 function releaseVersionLabel(release) {
   return `${release.version}${release.prerelease ? " (release candidate)" : ""}`;
 }
@@ -357,6 +379,7 @@ module.exports = {
   createUpdateChecker,
   createUpdateStore,
   fetchHubVersion,
+  hubReleaseForVersion,
   hubUpdateNote,
   isGitHubUrl,
   latestAppRelease,

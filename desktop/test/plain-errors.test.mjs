@@ -38,6 +38,7 @@ const KNOWN = [
   ["write EPIPE", "ssh_ended"],
   ["REMOTE HOST IDENTIFICATION HAS CHANGED", "host_key_changed"],
   ["Permission denied (publickey)", "ssh_key_refused"],
+  ["SSH private key path for root login is required", "ssh_key_missing"],
   ["Couldn't reach the hub over SSH (port 22).", "ssh_unreachable"],
   ["spawn ssh ENOENT", "no_ssh_client"],
   ["No Harmony Hub USB HID device (046D:C129) found.", "no_usb_hid"],
@@ -116,6 +117,12 @@ test("the wizard hint shows the plain text and keeps the raw error in technical 
 
   st.error = "Invalid Wi-Fi SSID.";
   assert.match(wizardFlow.getInstallErrorHint(st), /Wi-Fi network name is not valid/);
+
+  st.error = "SSH private key path for root login is required";
+  const keyHint = wizardFlow.getInstallErrorHint(st);
+  assert.match(keyHint, /no SSH key for signing in to your hub/);
+  assert.match(keyHint, /root step again/);
+  assert.doesNotMatch(keyHint, /SSH private key path for root login is required/);
 
   st.error = "Hub ID is required. Re-run the root tool.";
   assert.match(wizardFlow.getInstallErrorHint(st), /Do not guess the Hub ID/);

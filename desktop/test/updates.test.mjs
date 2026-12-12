@@ -14,6 +14,7 @@ const {
   createUpdateChecker,
   createUpdateStore,
   fetchHubVersion,
+  hubReleaseForVersion,
   hubUpdateNote,
   isGitHubUrl,
   latestHubRelease,
@@ -145,6 +146,27 @@ test("an RC tag stays out of Mac, Windows and hub offers even without the prerel
   assert.equal(latestMacRelease(releases, "arm64").version, "2.5.0");
   assert.equal(latestAppRelease(releases, "x64", "win32").version, "2.5.0");
   assert.equal(latestHubRelease(releases).version, "2.5.0");
+});
+
+test("#509: the hub release for one exact version (an rc app gets its rc, a stable app its stable)", () => {
+  const releases = [
+    fullRelease("2.5.0"),
+    fullRelease("2.6.0-rc3", { prerelease: true }),
+    fullRelease("2.6.0-rc2", { prerelease: true }),
+  ];
+  assert.equal(hubReleaseForVersion(releases, "2.6.0-rc3").version, "2.6.0-rc3", "rc app gets its own rc hub, never the older stable");
+  assert.equal(hubReleaseForVersion(releases, "2.5.0").version, "2.5.0", "stable app gets its own stable hub, never a newer rc");
+  assert.equal(hubReleaseForVersion(releases, "2.6.0-rc9"), null, "an unpublished version has no hub release");
+  assert.equal(hubReleaseForVersion(releases, "dev"), null, "an unparseable version matches nothing");
+
+  const draftOnly = [fullRelease("2.6.0-rc3", { draft: true, prerelease: true })];
+  assert.equal(hubReleaseForVersion(draftOnly, "2.6.0-rc3"), null, "drafts never count");
+
+  const appOnly = [release("desktop-v2.6.0-rc3", ["melodious-hub-2.6.0-rc3.zip"], { prerelease: true })];
+  assert.equal(hubReleaseForVersion(appOnly, "2.6.0-rc3"), null, "desktop-v releases carry no hub zip");
+
+  const noAsset = [release("v2.6.0-rc3", ["Melodious-2.6.0-rc3-arm64.zip"], { prerelease: true })];
+  assert.equal(hubReleaseForVersion(noAsset, "2.6.0-rc3"), null, "a release without the hub zip never counts");
 });
 
 test("releases whose links leave the repository are ignored", () => {

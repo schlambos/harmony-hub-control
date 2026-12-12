@@ -41,6 +41,8 @@ function plural(n, word) {
  * cancelled: true } when the user backs out, or { ok: false, error }.
  *
  *   hub               { host, port } of the connected hub
+ *   appVersion        this app's version; a source older than it is called
+ *                     out even when it is newer than the hub (#509)
  *   keyPath           the hub SSH key (hub-update.js findHubKey)
  *   keyLabel          how to show that path
  *   getHubVersion     async () => { version } | { legacy: true } | null
@@ -51,7 +53,7 @@ function plural(n, word) {
  *   showMessage       async (options) => { response }
  *   onStart           called once the user has confirmed and work begins
  */
-async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, getLatestRelease, pickZip, readZip, update, showMessage, onStart = () => {} }) {
+async function reinstallHub({ hub, appVersion = "", keyPath, keyLabel = keyPath, getHubVersion, getLatestRelease, pickZip, readZip, update, showMessage, onStart = () => {} }) {
   const cancelled = { ok: false, cancelled: true };
   const fail = async (message, err) => {
     const error = err?.message || String(err);
@@ -96,6 +98,16 @@ async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, g
 
   const verdict = sourceVerdict(hubVersion, source.version);
   const versionLabel = releaseVersionLabel(source.release || source);
+  // The "latest" source honours the Release candidates setting, so it can
+  // still sit behind this app (an rc app with candidates off gets the last
+  // stable). Say so plainly before anything goes on the hub (#509).
+  const olderThanApp =
+    parseVersion(appVersion) !== null &&
+    parseVersion(source.version) !== null &&
+    compareVersions(source.version, appVersion) < 0;
+  const appNote = olderThanApp
+    ? ` This is older than this app (Melodious ${appVersion}), so the hub software will not match the app that set it up.`
+    : "";
   const how =
     `Melodious installs it on ${hub.host} over SSH with ${keyLabel}, the way the installer does. ` +
     (source.payload
@@ -115,7 +127,7 @@ async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, g
           ? `${runs} ${source.label} is Melodious ${source.version}, which is older. Downgrading takes away the ` +
             `features and fixes added since ${source.version}, and the older software may not understand settings the newer one saved.`
           : `${runs} ${source.label} is Melodious ${source.version}. If the hub runs something newer, this is a downgrade.`) +
-        `\n\n${how}`,
+        `${appNote}\n\n${how}`,
       buttons: ["Cancel", older ? "Downgrade" : "Install"],
       defaultId: 0,
       cancelId: 0,
@@ -131,7 +143,7 @@ async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, g
         (newer && !hubVersion.legacy
           ? ` If the hub runs a build made from source after ${hubVersion.version}, this replaces it with the release.`
           : "") +
-        `\n\n${newer ? "Update" : "Repair"} checks every file on the hub and replaces only the ones that differ. ` +
+        `${appNote}\n\n${newer ? "Update" : "Repair"} checks every file on the hub and replaces only the ones that differ. ` +
         "Reinstall All Files sends and rewrites every file, then restarts the hub." +
         `\n\n${how}`,
       buttons: [newer ? "Update" : "Repair", "Reinstall All Files", "Cancel"],

@@ -684,6 +684,12 @@ PLAIN_ERRORS = [
         "If you reset this hub yourself, trust the new key and try again. Otherwise, stop and check that you are connected to your own hub.",
     ),
     (
+        "ssh_key_missing",
+        r"SSH private key|no SSH key|SSH key (was )?not found",
+        "This computer has no SSH key for signing in to your hub.",
+        "Run the root step again so it creates the key in the .ssh folder on this computer, then try again.",
+    ),
+    (
         "ssh_key_refused",
         r"Permission denied",
         "The hub refused the SSH key.",
