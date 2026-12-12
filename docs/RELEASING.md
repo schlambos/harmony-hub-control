@@ -129,6 +129,23 @@ APK's own versionCode, and the rc2 APK's file name.
    assets.
 4. **Upload everything in the folder**, including `melodious-update.json`,
    then publish.
+5. **Before publishing, run the hub-type matrix** on the spare hub
+   (Hub 1, `192.168.0.123`) from the release commit:
+
+   ```sh
+   python3 tools/hub1-matrix/run_matrix.py --apply
+   ```
+
+   It puts the hub into each user hub type in turn (flash filled to about
+   260 KB free, RAM filled to about 5 MB free, a dummy Extender package,
+   a Harmony-NG leftover link, and a clean upgrade), runs the Python
+   installer and the desktop Update path against each, and undoes every
+   simulation afterwards, verifying each undo. It never rolls back the
+   installed software. Every write it makes goes to
+   `../onboarding-matrix/WRITES.md` beside the repo; keep that log and
+   the run outputs with the release evidence. See
+   [`tools/hub1-matrix/README.md`](../tools/hub1-matrix/README.md). Do
+   not publish with an unexplained FAIL in the summary.
 
 For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
 
