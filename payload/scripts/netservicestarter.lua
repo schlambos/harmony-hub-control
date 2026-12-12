@@ -1422,32 +1422,65 @@ local function keepActivityConfirmations(params)
   return etag, hetag
 end
 
--- The remote records its 12/24-hour choice by PUTting the whole Settings
--- resource with TwelveHourClock (SettingId 3) changed. Keep just that one
--- entry locally, or every wake-and-sync re-serves the hub's old value and
--- the choice never sticks (#412); the rest of the put is still discarded,
--- so a stale remote snapshot cannot clobber hub-side writers (the web
--- background commit). Settings is the hub's one shared copy for every
--- screen remote, so the last clock put wins for all of them. Like
+-- The remote records its own choices (12/24-hour clock, brightness, screen
+-- timeout and the like) by PUTting the whole Settings resource with one of
+-- them changed. Keep those
+-- entries locally, or every wake-and-sync re-serves the hub's old values
+-- and the choices never stick: TwelveHourClock (3) since #446, and
+-- ScreenBrightness (4), ScreenTimeout (5), ScreenLockFlag (11), EditLock
+-- (12), KeyBrightness (13), AccelFlag (16) and TimeZoneFlag (17) since
+-- #473. The rest of the put is still discarded, so a stale remote snapshot
+-- cannot clobber hub-side writers (the web background commit):
+-- UserImages (1) and BackgroundImage (2) are the hub's, and IsWiFiEnabled
+-- (6) stays out too. Settings is the hub's one shared copy for every
+-- screen remote, so the last put wins for all of them. Like
 -- keepActivityConfirmations: no offline queue and no hub-sync-conflict
 -- broadcast (stock's mode-3 put queues a backend PUT whose drain would
 -- abort the next offline sync), and nothing is saved while a sync runs
 -- (saveResource would land in the sync's tmp folder). The reply carries
 -- the new etag and hetag, so the remote records the stored version and
 -- the next sync serves it back without another put. Returns the new etag
--- and hetag when the stored choice changed.
-local function keepRemoteClockSetting(params)
-  local function clockEntry(settings)
+-- and hetag when a stored choice changed.
+local function keepRemoteOwnSettings(params)
+  local ownSettings = {
+    TwelveHourClock = 3,
+    ScreenBrightness = 4,
+    ScreenTimeout = 5,
+    ScreenLockFlag = 11,
+    EditLock = 12,
+    KeyBrightness = 13,
+    AccelFlag = 16,
+    TimeZoneFlag = 17,
+  }
+  local function ownEntry(settings, name)
     if type(settings) ~= "table" or type(settings.Settings) ~= "table" then
       return nil
     end
     for _, entry in ipairs(settings.Settings) do
-      if type(entry) == "table" and entry.Name == "TwelveHourClock" and
-          (entry.SettingId == nil or tonumber(entry.SettingId) == 3) then
+      if type(entry) == "table" and entry.Name == name and
+          (entry.SettingId == nil or tonumber(entry.SettingId) == ownSettings[name]) then
         return entry
       end
     end
     return nil
+  end
+  -- The one value a put may set this entry to, or nil when the put holds
+  -- nothing usable for it. The clock stays strict ("true"/"false" only,
+  -- as since #412); the other choices are short plain tokens the remote
+  -- itself wrote, so any printable string of at most 64 bytes is kept.
+  local function usableValue(name, entry)
+    if not entry or type(entry.Values) ~= "table" or #entry.Values ~= 1 then
+      return nil
+    end
+    local value = entry.Values[1]
+    if type(value) ~= "string" or value == "" or #value > 64 or
+        string.find(value, "%c") then
+      return nil
+    end
+    if name == "TwelveHourClock" and value ~= "true" and value ~= "false" then
+      return nil
+    end
+    return value
   end
   if resMgr.isAnySyncInProgress() then
     return nil
@@ -1457,40 +1490,44 @@ local function keepRemoteClockSetting(params)
     local ok, decoded = pcall(json.decode, body)
     body = ok and decoded or nil
   end
-  local putEntry = clockEntry(body)
-  if not putEntry or type(putEntry.Values) ~= "table" or
-      #putEntry.Values ~= 1 or
-      (putEntry.Values[1] ~= "true" and putEntry.Values[1] ~= "false") then
-    return nil
-  end
-  local value = putEntry.Values[1]
   local status, _, current = resMgr.getResource("Settings")
   if tostring(status or "") ~= "200" then
     return nil
   end
-  local localEntry = clockEntry(current)
-  if localEntry then
-    if type(localEntry.Values) == "table" and #localEntry.Values == 1 and
-        localEntry.Values[1] == value then
-      return nil
+  local changed = {}
+  for name in pairs(ownSettings) do
+    local value = usableValue(name, ownEntry(body, name))
+    if value ~= nil then
+      local localEntry = ownEntry(current, name)
+      if localEntry then
+        if not (type(localEntry.Values) == "table" and #localEntry.Values == 1 and
+            localEntry.Values[1] == value) then
+          localEntry.Values = { value }
+          changed[#changed + 1] = name
+        end
+      else
+        localEntry = {}
+        for key, field in pairs(ownEntry(body, name)) do
+          localEntry[key] = field
+        end
+        localEntry.Values = { value }
+        current.Settings[#current.Settings + 1] = localEntry
+        changed[#changed + 1] = name
+      end
     end
-    localEntry.Values = { value }
-  else
-    localEntry = {}
-    for key, field in pairs(putEntry) do
-      localEntry[key] = field
-    end
-    localEntry.Values = { value }
-    current.Settings[#current.Settings + 1] = localEntry
+  end
+  if #changed == 0 then
+    return nil
   end
   local etag = newResourceEtag()
   local hetag = tostring((tonumber(resMgr.getHubEtag("Settings")) or 0) + 1)
   local ok, detail = resMgr.saveResource("application/json", etag, current, "Settings", nil, hetag)
   if not ok then
-    log.notice("codex could not keep remote clock setting:", tostring(detail))
+    log.notice("codex could not keep remote settings:", tostring(detail))
     return nil
   end
-  log.notice("codex kept remote clock setting", value)
+  table.sort(changed)
+  log.notice("codex kept remote settings", table.concat(changed, ", "))
   return etag, hetag
 end
 
@@ -1946,7 +1983,7 @@ local function offlineResourcePut(cmd, verb, params)
     end
   end
   if resourceName == "Settings" then
-    local keptEtag, keptHetag = keepRemoteClockSetting(params)
+    local keptEtag, keptHetag = keepRemoteOwnSettings(params)
     if keptEtag then
       etag, hetag = keptEtag, keptHetag
     end
