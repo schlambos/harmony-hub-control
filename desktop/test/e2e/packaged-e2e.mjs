@@ -114,7 +114,9 @@ function checkBundle(appDir, arch) {
     "hid.cpython-312-darwin.so"
   );
   const bundledBridge = path.join(resources, "hub-root", "wizard_bridge.py");
-  const bundledDropbear = path.join(resources, "hub-root", "dropbearmulti");
+  // Dropbear is never bundled (antivirus quarantines it in downloads): the
+  // app bundles dropbear_source.py and fetches the pinned build in memory.
+  const bundledDropbearSource = path.join(resources, "hub-root", "dropbear_source.py");
   const bundledInstaller = path.join(resources, "installer", "install_webui.py");
 
   for (const requiredRes of [
@@ -135,8 +137,9 @@ function checkBundle(appDir, arch) {
     bundledBridge,
     path.join(resources, "hub-root", "harmony_usb_bridge.py"),
     path.join(resources, "hub-root", "harmony_xmpp_root_shell.py"),
-    bundledDropbear,
+    bundledDropbearSource,
     bundledInstaller,
+    path.join(resources, "installer", "dropbear_source.py"),
     path.join(resources, "installer", "payload", "helpers", "codex_flash_free"),
     path.join(resources, "installer", "payload", "helpers", "hal_multiremote_patch.json"),
     path.join(resources, "installer", "payload", "helpers", "hal_remotes_patch.json"),
@@ -150,6 +153,7 @@ function checkBundle(appDir, arch) {
     ".pytest_cache",
     "harmony_hub_id.txt",
     "harmony_hub_id.json",
+    "dropbearmulti",
   ]) {
     assert.equal(
       fs.existsSync(path.join(resources, "hub-root", excluded)),
