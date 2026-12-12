@@ -408,7 +408,7 @@ static void record_state(struct worker *w, const struct semantic_json_doc *doc, 
         }
     }
 
-    static const char *const num_fields[] = {"volume", "volumeMax", "level", "appCount", "keysSent", "connects"};
+    static const char *const num_fields[] = {"volume", "volumeMax", "level", "appCount", "keysSent", "keys_sent", "connects"};
     for (size_t i = 0; i < sizeof(num_fields) / sizeof(*num_fields); i++) {
         unsigned v = plugin_json_uint(doc, plugin_field(doc, params, num_fields[i]), 1000000U);
         if (v < 1000000U) {

@@ -4111,7 +4111,7 @@ async function handleApi(req, res, pathname, url) {
         ok: true, version: "1.0.0", identity: "ready",
         tvs: [...simFireTv.tvs.values()].map((tv) => ({
           id: tv.id, name: tv.name, host: tv.host, mac: "", connected: true,
-          on: tv.on, power: tv.on ? "on" : "standby", paired: true, keysSent: 0, connects: 1, error: ""
+          on: tv.on, power: tv.on ? "on" : "standby", paired: true, keys_sent: 0, connects: 1, error: ""
         }))
       });
       return;

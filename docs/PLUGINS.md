@@ -138,7 +138,7 @@ The hub keeps the last snapshot per device in RAM and marks it stale after
 30 seconds or whenever the worker is unavailable. It records `reachable`,
 `fresh`, the booleans `on`, `mute`, `muted`, `paired`, `connected`,
 `quickStart` and `appLinks`, the numbers `volume`, `volumeMax`, `level`,
-`appCount`, `keysSent` and `connects`, and the strings `power`, `input`, `app`,
+`appCount`, `keysSent`, `keys_sent` and `connects`, and the strings `power`, `input`, `app`,
 `vendor`, `model`, `host`, `mac`, `proto`, `error` and `name`. Other fields are
 dropped, so declare what the app should show.
 

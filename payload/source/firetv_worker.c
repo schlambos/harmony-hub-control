@@ -2102,7 +2102,7 @@ static void sb_tv(struct sbuf *s, const struct tv *t) {
 	sb(s, "{\"id\":\"%s\",\"name\":", t->id);
 	sb_str(s, t->name);
 	sb(s, ",\"host\":\"%s\",\"mac\":\"%s\",\"connected\":%s,\"on\":%s,\"power\":\"%s\","
-	       "\"paired\":true,\"keysSent\":%lu,\"connects\":%lu,\"error\":",
+	       "\"paired\":true,\"keys_sent\":%lu,\"connects\":%lu,\"error\":",
 	   t->host, t->mac, tv_reachable(t) ? "true" : "false",
 	   tv_reachable(t) && t->on ? "true" : "false", power_of(t), t->keys, t->connects);
 	sb_str(s, t->error);
@@ -2480,7 +2480,7 @@ static void emit_states(long long now) {
 		char buf[640];
 		struct sbuf s = { buf, 0, sizeof buf, 0 };
 		sb(&s, "{\"event\":\"state.changed\",\"params\":{\"deviceId\":\"%s\",\"reachable\":%s,\"fresh\":%s,"
-		       "\"on\":%s,\"paired\":true,\"connected\":%s,\"power\":\"%s\",\"keysSent\":%lu,\"connects\":%lu,\"host\":\"%s\"",
+		       "\"on\":%s,\"paired\":true,\"connected\":%s,\"power\":\"%s\",\"keys_sent\":%lu,\"connects\":%lu,\"host\":\"%s\"",
 		   t->id, tv_reachable(t) ? "true" : "false", tv_reachable(t) ? "true" : "false",
 		   tv_reachable(t) && t->on ? "true" : "false", tv_reachable(t) ? "true" : "false",
 		   power_of(t), t->keys, t->connects, t->host);

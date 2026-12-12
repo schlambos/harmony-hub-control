@@ -68,7 +68,7 @@
      { "id": "power", "label": "Power", "kind": "readOnly" },
      { "id": "paired", "label": "Paired", "kind": "boolean" },
      { "id": "connected", "label": "Connected", "kind": "boolean" },
-     { "id": "keysSent", "label": "Keys sent", "kind": "number", "min": 0, "max": 999999 },
+     { "id": "keys_sent", "label": "Keys sent", "kind": "number", "min": 0, "max": 999999 },
      { "id": "connects", "label": "Connections", "kind": "number", "min": 0, "max": 999999 },
      { "id": "host", "label": "Address", "kind": "readOnly" },
      { "id": "mac", "label": "MAC address", "kind": "readOnly" },
