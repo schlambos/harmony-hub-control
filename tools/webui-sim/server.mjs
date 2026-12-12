@@ -3886,7 +3886,7 @@ async function handleApi(req, res, pathname, url) {
         tvs: [...simAndroidTv.tvs.values()].map((tv) => ({
           id: tv.id, name: tv.name, vendor: tv.asleep ? "" : process.env.SIM_ANDROIDTV_VENDOR || "Sim", model: tv.asleep ? "" : "Sim TV",
           host: tv.host, mac: "02:00:00:00:00:60", connected: !tv.asleep,
-          on: tv.on, volume: 12, volumeMax: 100, muted: false, keysSent: 0, connects: 1, appLinks: true,
+          on: tv.on, volume: 12, volume_max: 100, muted: false, keys_sent: 0, connects: 1, app_links: true,
           inputs: parseProfile(simAndroidTv.profiles.get(tv.id) ?? "")?.method ?? "builtin", error: ""
         }))
       });
