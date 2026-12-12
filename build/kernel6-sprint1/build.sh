@@ -1023,7 +1023,7 @@ byname = {os.path.basename(m)[:-3]: m for m in deps}
 want = ('zram', 'zsmalloc', 'lz4_compress', 'lz4_decompress', 'usb-storage', 'usbcore',
         'usb-common', 'ehci-hcd', 'ohci-hcd', 'uhci-hcd', 'scsi_mod', 'scsi_common',
         'sd_mod', 'ext4', 'jbd2', 'mbcache', 'crc16', 'fat', 'vfat', 'nls_base',
-        'nls_cp437', 'nls_iso8859_1')
+        'nls_cp437', 'nls_iso8859_1', 'pcnet32')
 order, seen = [], set()
 def visit(name):
     if name in seen or name not in byname:
