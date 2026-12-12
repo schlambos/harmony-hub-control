@@ -44,6 +44,10 @@ echo "=== kernel messages (squashfs, jffs2, mtd, errors)"
 dmesg | grep -iE "squashfs|jffs2|mtd|phram|error|fail|warn|bug|oops" | grep -v "Unknown kernel command line"
 echo "RESULT dmesg_squashfs_jffs2_errors=$(dmesg | grep -iE '(squashfs|jffs2).*(error|fail)|Failed to read block' | wc -l)"
 
+# sd_mod is a module in the Malta test kernel; load it so the IDE disk is
+# /dev/sda (without it tar would silently write a regular file in devtmpfs).
+insmod /fixture/sd_mod.ko 2>/dev/null
+sleep 1
 tar -cf /dev/sda -C /mnt root data cache && echo "RESULT tar=OK"
 umount /mnt/cache /mnt/data /mnt/root
 sync

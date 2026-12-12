@@ -373,6 +373,7 @@ $GateScriptSpecs = @(
     @("/data/codex/offline_egress_guard.sh", "755", "runtime", "scripts/offline_egress_guard.sh"),
     @("/data/codex/usb_eth_service.sh", "755", "runtime", "scripts/usb_eth_service.sh"),
     @("/data/codex/usb_port_service.sh", "755", "runtime", "scripts/usb_port_service.sh"),
+    @("/data/codex/matter_usb.sh", "755", "runtime", "scripts/matter_usb.sh"),
     @("/data/codex/ble_service.sh", "755", "runtime", "scripts/ble_service.sh"),
     @("/data/codex/hubd_service.sh", "755", "runtime", "scripts/hubd_service.sh"),
     @("/data/codex/bundled_plugins.sh", "755", "runtime", "scripts/bundled_plugins.sh"),
@@ -426,7 +427,7 @@ USB_ETH_CONF=/data/codex/usb_eth.conf
 WIFI_WAIT=${CODEX_WIFI_WAIT:-15}
 
 BOOTSTRAP_ALWAYS="/etc/init.d/rcS.local /opt/luaworks/tasks/connectserver/netservicestarter.lua"
-BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
+BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/matter_usb.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
 
 die() { echo "error=$*"; exit 1; }
 
@@ -1670,6 +1671,7 @@ function Build-Inventory() {
     Add-Candidate (New-Candidate "/data/codex/androidtv-input-presets.json" "644" "runtime" -Local (Join-Path $Payload "androidtv/input-presets.json"))
     Add-Candidate (New-Candidate "/data/codex/usb_eth_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/usb_eth_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/usb_port_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/usb_port_service.sh"))
+    Add-Candidate (New-Candidate "/data/codex/matter_usb.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/matter_usb.sh"))
     Add-Candidate (New-Candidate "/data/codex/modules/usb-net/r8152.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/r8152.ko"))
     Add-Candidate (New-Candidate "/data/codex/modules/usb-net/usbnet.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/usbnet.ko"))
     Add-Candidate (New-Candidate "/data/codex/modules/usb-net/asix.ko" "644" "runtime" -Local (Join-Path $Payload "modules/usb-net/asix.ko"))
@@ -2932,10 +2934,11 @@ function Invoke-PostWiring() {
     $binNames = Get-BinManifestNames
     $binChmod = ($binNames | ForEach-Object { "/data/codex/bin/$_" }) -join " "
     $post = "mkdir -p /data/codex/bin /data/codex/modules/usb-net /etc/dropbear /home/root/.ssh /data/codexmqtt /pkg/codexactivity /pkg/codexmqtt; " +
+        "mkdir -p /data/codex/matter; chmod 700 /data/codex/matter; " +
         "ln -sf dropbearmulti /data/codex/bin/dropbear; " +
         "ln -sf dropbearmulti /data/codex/bin/dropbearkey; " +
         "chmod 755 $binChmod /data/codex/init.sh /data/codex/offline_egress_guard.sh " +
-        "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /usr/sbin/dropbear " +
+        "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/matter_usb.sh /usr/sbin/dropbear " +
         "/usr/sbin/dropbearkey /etc/init.d/rcS.local; " +
         "chmod 644 /data/codex/modules/usb-net/r8152.ko /data/codex/modules/usb-net/usbnet.ko /data/codex/modules/usb-net/asix.ko /data/codex/modules/usb-net/cdc_ether.ko /data/codex/modules/usb-net/cdc_ncm.ko /data/codex/modules/usb-net/ax88179_178a.ko /data/codex/modules/usb-net/README.md 2>/dev/null || true; " +
         "chmod 600 /data/codexmqtt/config.json 2>/dev/null || true; " +

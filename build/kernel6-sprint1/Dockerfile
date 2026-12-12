@@ -7,6 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         autoconf automake libtool unzip \
         patch bzip2 \
         ca-certificates curl file kmod device-tree-compiler squashfs-tools \
+        e2fsprogs dosfstools fdisk util-linux \
         gcc-13-mips-linux-gnu=13.3.0-6ubuntu2~24.04cross1 libc6-dev-mips-cross \
         u-boot-tools=2025.10-0ubuntu0.24.04.4 \
         qemu-system-mips=1:8.2.2+ds-0ubuntu1.20 \

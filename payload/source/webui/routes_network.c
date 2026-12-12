@@ -811,3 +811,57 @@ void render_usb_eth_set_json(int fd, const struct request *req) {
         (void)spawn_detached("sleep 2; " USB_ETH_SERVICE " stop-if-disabled");
 }
 
+
+/* -------------------------------------------------------------------------
+ * Matter USB pack safe eject (BUILD_MATTER_1_KERNEL_USB_PLUMBING_PROMPT).
+ * API only: the UI arrives in step 3. The helper stops the step-2 hook,
+ * unmounts the verified pack, swaps off only the USB swap partition (zram
+ * stays up) and unmounts the drive.
+ * ------------------------------------------------------------------------- */
+#define MATTER_USB_HELPER "/data/codex/matter_usb.sh"
+
+/* GET /api/matter: the step-1 plumbing state, for the step-3 UI. */
+void render_matter_status_json(int fd) {
+    char out[768];
+    FILE *f;
+    int rc;
+    if (access(MATTER_USB_HELPER, X_OK) != 0) {
+        send_multi_remote_error(fd, "409 Conflict",
+            "Matter needs the newer hub kernel.", "supported", "false");
+        return;
+    }
+    rc = run_cmd_timed(MATTER_USB_HELPER " status 2>/dev/null", out, sizeof(out), 5000);
+    f = send_json_start(fd, "200 OK");
+    if (!f) return;
+    if (rc == 0 && strstr(out, "\"ok\":true") != NULL) {
+        fputs(out, f);
+        if (!out[0] || out[strlen(out) - 1] != '\n') fputc('\n', f);
+    } else {
+        fputs("{\"ok\":true,\"supported\":true,\"status_unavailable\":true}\n", f);
+    }
+    fclose(f);
+}
+
+/* POST /api/matter/eject: stop the hook, unmount the pack, swap off, unmount.
+ * The reply is sent before the helper's final unmount so a browser that is
+ * connected over the USB Ethernet path (which goes away) still gets it. */
+void render_matter_eject_json(int fd) {
+    char out[512];
+    int rc;
+    if (access(MATTER_USB_HELPER, X_OK) != 0) {
+        send_multi_remote_error(fd, "409 Conflict",
+            "Matter needs the newer hub kernel.", "supported", "false");
+        return;
+    }
+    rc = run_cmd_timed(MATTER_USB_HELPER " eject 2>/dev/null", out, sizeof(out), 30000);
+    if (rc == 0 && strstr(out, "\"ok\":true") != NULL) {
+        FILE *f = send_json_start(fd, "200 OK");
+        if (!f) return;
+        fputs(out, f);
+        if (!out[0] || out[strlen(out) - 1] != '\n') fputc('\n', f);
+        fclose(f);
+        return;
+    }
+    send_multi_remote_error(fd, "409 Conflict",
+        "The USB pack could not be ejected cleanly.", "detail", out[0] ? out : "helper failed");
+}

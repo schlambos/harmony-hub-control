@@ -1010,6 +1010,39 @@ EOF
     # The BLE fixture isn't part of the recovery or one-slot flash payload.
     tar -C "$ble_dir" --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" --sort=name \
         -cf "$OUT_DIR/qemu-ble-modules.tar" .
+    # Extra modules for the step-1 Matter plumbing proof (zram + USB storage). They are
+    # test-fixture only: the production Hub loads these from its core/dongle sets.
+    python3 - "$st/lib/modules/$rel" "$OUT_DIR/qemu-test-modules" <<'MATTER_TEST_MODULES_PY'
+import os, shutil, sys
+root, out = sys.argv[1:]
+deps = {}
+for line in open(os.path.join(root, 'modules.dep')):
+    mod, _, rest = line.partition(':')
+    deps[mod] = rest.split()
+byname = {os.path.basename(m)[:-3]: m for m in deps}
+want = ('zram', 'zsmalloc', 'lz4_compress', 'lz4_decompress', 'usb-storage', 'usbcore',
+        'usb-common', 'ehci-hcd', 'ohci-hcd', 'uhci-hcd', 'scsi_mod', 'scsi_common',
+        'sd_mod', 'ext4', 'jbd2', 'mbcache', 'crc16', 'fat', 'vfat', 'nls_base',
+        'nls_cp437', 'nls_iso8859_1', 'pcnet32')
+order, seen = [], set()
+def visit(name):
+    if name in seen or name not in byname:
+        return
+    seen.add(name)
+    for d in deps[byname[name]]:
+        visit(os.path.basename(d)[:-3])
+    order.append(name)
+for w in want:
+    if w in byname:
+        visit(w)
+os.makedirs(out, exist_ok=True)
+for name in order:
+    shutil.copy(os.path.join(root, byname[name]), os.path.join(out, os.path.basename(byname[name])))
+with open(os.path.join(out, 'load.list'), 'w') as f:
+    for name in order:
+        f.write(os.path.basename(byname[name]) + '\n')
+print('test modules: ' + ' '.join(os.path.basename(byname[n]) for n in order))
+MATTER_TEST_MODULES_PY
     cp "$WORK/sprint1c-wpa_supplicant" "$dir/wpa_supplicant"
     cp "$dir/load.list" "$b/rescue.list"
     # Loaded by /init like the Hub's modules, after the rescue list was taken (the embedded
@@ -1033,7 +1066,7 @@ EOF
         local mload mentry
         "${CROSS}objcopy" -O binary -R .reginfo -R .notes -R .note -R .comment -R .mdebug \
             -R .note.gnu.build-id -S "$b/vmlinux" "$b/vmlinux.bin"
-        xz --format=lzma --lzma1=preset=6,dict=8MiB -c "$b/vmlinux.bin" > "$b/vmlinux.lzma"
+        xz --format=lzma --lzma1=preset=9e,dict=8MiB -c "$b/vmlinux.bin" > "$b/vmlinux.lzma"
         python3 - "$b/vmlinux.bin" "$b/vmlinux.lzma" <<'EOF'
 import os, struct, sys
 with open(sys.argv[2], 'r+b') as f:
@@ -1053,8 +1086,33 @@ build_busybox() {
     fetch "$BBURL" "$tar" "$BBSHA256"
     rm -rf "$b" && mkdir -p "$b" && tar -xjf "$tar" -C "$b" --strip-components=1
     make -C "$b" CROSS_COMPILE="$CROSS" defconfig > /dev/null
-    # static; tc does not build against Linux >= 6.8 headers (CBQ removed), not needed here
+    # static; tc does not build against Linux >= 6.8 headers (CBQ removed), not needed here.
+    # The Matter plumbing QEMU gate also needs IPv6 addresses/routes and the
+    # swap/loop applets the hub's busybox-extra carries in production.
     sed -i -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' -e 's/^CONFIG_TC=y/# CONFIG_TC is not set/' \
+        -e 's/^# CONFIG_FEATURE_IPV6 is not set/CONFIG_FEATURE_IPV6=y/' \
+        -e 's/^# CONFIG_IPADDR is not set/CONFIG_IPADDR=y/' \
+        -e 's/^# CONFIG_IPLINK is not set/CONFIG_IPLINK=y/' \
+        -e 's/^# CONFIG_IPROUTE is not set/CONFIG_IPROUTE=y/' \
+        -e 's/^# CONFIG_MKSWAP is not set/CONFIG_MKSWAP=y/' \
+        -e 's/^# CONFIG_SWAPON is not set/CONFIG_SWAPON=y/' \
+        -e 's/^# CONFIG_SWAPOFF is not set/CONFIG_SWAPOFF=y/' \
+        -e 's/^# CONFIG_FEATURE_SWAPON_PRI is not set/CONFIG_FEATURE_SWAPON_PRI=y/' \
+        -e 's/^# CONFIG_BLKID is not set/CONFIG_BLKID=y/' \
+        -e 's/^# CONFIG_FEATURE_BLKID_TYPE is not set/CONFIG_FEATURE_BLKID_TYPE=y/' \
+        -e 's/^# CONFIG_VOLUMEID is not set/CONFIG_VOLUMEID=y/' \
+        -e 's/^# CONFIG_FEATURE_VOLUMEID_LINUXSWAP is not set/CONFIG_FEATURE_VOLUMEID_LINUXSWAP=y/' \
+        -e 's/^# CONFIG_MOUNT is not set/CONFIG_MOUNT=y/' \
+        -e 's/^# CONFIG_FEATURE_MOUNT_FLAGS is not set/CONFIG_FEATURE_MOUNT_FLAGS=y/' \
+        -e 's/^# CONFIG_UMOUNT is not set/CONFIG_UMOUNT=y/' \
+        -e 's/^# CONFIG_ROUTE is not set/CONFIG_ROUTE=y/' \
+        "$b/.config"
+    make -C "$b" CROSS_COMPILE="$CROSS" oldconfig < /dev/null > /dev/null
+    # VOLUMEID=y above makes oldconfig default every filesystem driver on;
+    # the matter gate needs only the swap signature. Turning the rest off
+    # keeps the test busybox (embedded in vmlinux-malta's initramfs) lean.
+    sed -i \
+        -e 's/^CONFIG_FEATURE_VOLUMEID_\(BCACHE\|BTRFS\|CRAMFS\|EROFS\|EXFAT\|EXT\|F2FS\|FAT\|HFS\|ISO9660\|JFS\|LFS\|LINUXRAID\|LUKS\|MINIX\|NILFS\|NTFS\|OCFS2\|REISERFS\|ROMFS\|SQUASHFS\|SYSV\|UBIFS\|UDF\|XFS\)=y/# CONFIG_FEATURE_VOLUMEID_\1 is not set/' \
         "$b/.config"
     make -C "$b" CROSS_COMPILE="$CROSS" oldconfig < /dev/null > /dev/null
     make -C "$b" CROSS_COMPILE="$CROSS" -j"$JOBS" busybox > "$b/build.log" 2>&1 \
