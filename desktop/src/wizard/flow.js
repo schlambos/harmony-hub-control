@@ -1231,6 +1231,12 @@
       next: "If you reset this hub yourself, trust the new key and try again. Otherwise, stop and check that you are connected to your own hub.",
     },
     {
+      key: "ssh_key_missing",
+      pattern: /SSH private key|no SSH key|SSH key (was )?not found/i,
+      what: "This computer has no SSH key for signing in to your hub.",
+      next: "Run the root step again so it creates the key in the .ssh folder on this computer, then try again.",
+    },
+    {
       key: "ssh_key_refused",
       pattern: /Permission denied/i,
       what: "The hub refused the SSH key.",

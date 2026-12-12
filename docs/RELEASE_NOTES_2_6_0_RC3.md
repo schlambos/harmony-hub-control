@@ -12,6 +12,7 @@ Third release candidate for 2.6.0, with bug fixes since [2.6.0-rc2](https://gith
 - Hubs with 32 MB of memory can update by staging on spare flash or in smaller batches (#453, #456, #466, #502, #460).
 - A dropped Wi-Fi link during hub uploads retries instead of failing (#456, #503).
 - Setup Wizard, desktop updater and installers show plain-English errors with a next step (#479, #505).
+- The Setup Wizard now installs the hub software from its own release and always passes the SSH key from the root step, instead of stopping before the install starts (#509).
 - Before-you-start checks in the Setup Wizard show detected hubs and power or cable steps upfront (#480).
 - Setup no longer gets stuck when a hub stops at firmware update status 4 (#402, #497).
 

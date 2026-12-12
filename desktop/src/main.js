@@ -487,6 +487,7 @@ async function reinstallHubFlow() {
     const authHeader = settingsStore.getHubAuthHeader();
     return await reinstallHub({
       hub,
+      appVersion: app.getVersion(),
       keyPath,
       keyLabel: keyPath.replace(os.homedir(), "~"),
       getHubVersion: () => fetchHubVersion({ host: hub.host, port: hub.port, authHeader }),
@@ -972,6 +973,7 @@ function registerIpcHandlers() {
     getMainWindow: () => mainWindow,
     getSavedAuthHeader: (hub) => settingsStore.getHubAuthHeader(hub),
     isWizardAvailable: () => getWizardDevAvailable(),
+    appVersion: app.getVersion(),
     userAgent: `Melodious/${app.getVersion()} (${osLabel()})`,
     pickFirmwareFile: async (win) => {
       if (E2E && typeof globalThis.__melodiousWizardOverrides?.pickFirmwareFile === "function") {

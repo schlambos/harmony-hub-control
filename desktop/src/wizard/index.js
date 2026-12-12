@@ -613,6 +613,7 @@ function createWizardIpcHandlers({
   isWizardAvailable = () => true,
   pickFirmwareFile = async () => null,
   pickHubZip = async () => null,
+  appVersion = "",
   userAgent = "Melodious",
   detectAndClassifyImpl = detectAndClassify,
   runUsbProbeImpl = runUsbProbe,
@@ -762,6 +763,11 @@ function createWizardIpcHandlers({
         hubZipPath: selectedHubZip,
         host: targetHost,
         hubId: validHubId,
+        // The running app's own version: a first-time install must put this
+        // app's matching hub release on the hub, never an older stable (#509).
+        // The SSH key is likewise resolved in the main process by the
+        // installer (renderer-supplied key paths stay forbidden above).
+        appVersion: String(appVersion ?? "").trim(),
         preflightOnly: args.preflightOnly === true,
         removeRootToolLeftovers: args.removeRootToolLeftovers !== false,
         replaceStaleHostKey: args.replaceStaleHostKey === true,
@@ -780,6 +786,7 @@ function registerWizardIpcHandlers({
   isWizardAvailable,
   pickFirmwareFile,
   pickHubZip,
+  appVersion,
   userAgent,
   detectAndClassifyImpl,
   runUsbProbeImpl,
@@ -792,6 +799,7 @@ function registerWizardIpcHandlers({
     isWizardAvailable,
     pickFirmwareFile,
     pickHubZip,
+    appVersion,
     userAgent,
     detectAndClassifyImpl,
     runUsbProbeImpl,

@@ -980,6 +980,8 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
   assert.ok(preflightNoCleanupArgs.includes("2222"));
 
   const tmpRootDir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-wiz-inst-test-"));
+  const fakeKeyPath = path.join(os.tmpdir(), `melodious-wiz-key-${process.pid}`);
+  fs.writeFileSync(fakeKeyPath, "fake-private-key", { mode: 0o600 });
   const server = http.createServer();
   try {
     const fakeZipBytes = Buffer.from("PK-synthetic-hub-zip", "utf8");
@@ -1038,6 +1040,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
       source: "latest",
       host: "192.168.0.235",
       hubId: 20264150,
+      keyPath: fakeKeyPath,
       releasesUrl: `${baseUrl}/repos/schlambos/harmony-hub-control/releases`,
       allowUrl: (u) => u.startsWith(baseUrl) || u.startsWith("https://github.com/schlambos/harmony-hub-control/"),
       readLocalHubZipImpl: async (zipPath) => {
@@ -1112,6 +1115,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
         hubZipPath: localZipPlaceholder,
         host: "192.168.0.235",
         hubId: 20264150,
+        keyPath: fakeKeyPath,
         preflightOnly: true,
         removeRootToolLeftovers: false,
         readLocalHubZipImpl: async () => makeSyntheticVerifiedPayload("2.1.0"),
@@ -1143,6 +1147,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
         hubZipPath: localZipPlaceholder,
         host: "192.168.0.235",
         hubId: 20264150,
+        keyPath: fakeKeyPath,
         readLocalHubZipImpl: async () => makeSyntheticVerifiedPayload("2.1.0"),
         spawnImpl: () => {
           const child = new EventEmitter();
@@ -1172,6 +1177,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
         hubZipPath: localZipPlaceholder,
         host: "192.168.0.235",
         hubId: 20264150,
+        keyPath: fakeKeyPath,
         readLocalHubZipImpl: async () => makeSyntheticVerifiedPayload("2.1.0"),
         spawnImpl: () => {
           const child = new EventEmitter();
@@ -1201,6 +1207,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
             hubZipPath: localZipPlaceholder,
             host: "192.168.0.235",
             hubId: 20264150,
+            keyPath: fakeKeyPath,
             readLocalHubZipImpl: async () => {
               throw new Error("That isn't a Melodious hub zip");
             },
@@ -1238,6 +1245,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
             hubZipPath: realZip,
             host: "192.168.0.235",
             hubId: 20264150,
+            keyPath: fakeKeyPath,
             preflightOnly: true,
             spawnImpl: () => {
               const child = new EventEmitter();
@@ -1265,8 +1273,175 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
     }
   } finally {
     server.close();
+    fs.rmSync(fakeKeyPath, { force: true });
     fs.rmSync(tmpRootDir, { recursive: true, force: true });
   }
+});
+
+test("#509: installFreshHub installs the running app's own hub release and always hands over the SSH key", async () => {
+  const tmpRootDir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-wiz-509-test-"));
+  const fakeKeyPath = path.join(os.tmpdir(), `melodious-wiz-509-key-${process.pid}`);
+  fs.writeFileSync(fakeKeyPath, "fake-private-key", { mode: 0o600 });
+  const server = http.createServer();
+  let releaseFetches = 0;
+  const hubReleaseJson = (v, prerelease) => ({
+    tag_name: `v${v}`,
+    draft: false,
+    prerelease,
+    published_at: "2026-12-01T00:00:00Z",
+    html_url: `https://github.com/schlambos/harmony-hub-control/releases/tag/v${v}`,
+    assets: [
+      {
+        name: `melodious-hub-${v}.zip`,
+        browser_download_url: `https://github.com/schlambos/harmony-hub-control/releases/download/v${v}/melodious-hub-${v}.zip`,
+      },
+    ],
+  });
+  try {
+    server.on("request", (req, res) => {
+      if (req.url === "/repos/schlambos/harmony-hub-control/releases") {
+        releaseFetches += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([
+          hubReleaseJson("2.5.0", false),
+          hubReleaseJson("2.6.0-rc3", true),
+          hubReleaseJson("2.6.0-rc2", true),
+        ]));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const releasesUrl = `${baseUrl}/repos/schlambos/harmony-hub-control/releases`;
+    const allowUrl = (u) => u.startsWith(baseUrl) || u.startsWith("https://github.com/schlambos/harmony-hub-control/");
+
+    const allowedChild = (capture) => (_py, args) => {
+      capture.args = args;
+      const child = new EventEmitter();
+      child.stdin = { on() {}, end() {} };
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      setImmediate(() => {
+        child.stdout.emit("data", Buffer.from("verdict=ALLOWED\n"));
+        child.emit("close", 0);
+      });
+      return child;
+    };
+    const payloadFor = async (zipPath) => {
+      const m = /melodious-hub-(.+)\.zip$/.exec(path.basename(String(zipPath)));
+      return makeSyntheticVerifiedPayload(m[1]);
+    };
+    const runInstall = (extra) => {
+      const capture = { downloads: [], args: null, zips: [] };
+      return {
+        capture,
+        promise: installFreshHub({
+          source: "latest",
+          host: "192.168.0.235",
+          hubId: 20264150,
+          releasesUrl,
+          allowUrl,
+          downloadVerifiedImpl: async ({ name, dir }) => {
+            capture.downloads.push(name);
+            const p = path.join(dir, name);
+            fs.writeFileSync(p, "PK-fake");
+            return p;
+          },
+          readLocalHubZipImpl: async (zipPath) => {
+            capture.zips.push(String(zipPath));
+            return payloadFor(zipPath);
+          },
+          spawnImpl: allowedChild(capture),
+          probeHubImpl: async ({ host, port }) => ({ host, port }),
+          probeWaitMs: 100,
+          probePollMs: 1,
+          tmpRootDir,
+          ...extra,
+        }),
+      };
+    };
+
+    // An rc app installs its own rc hub release, never the older stable.
+    const rc = runInstall({ appVersion: "2.6.0-rc3", keyPath: fakeKeyPath });
+    const rcRes = await rc.promise;
+    assert.equal(rcRes.ok, true);
+    assert.equal(rcRes.version, "2.6.0-rc3");
+    assert.deepEqual(rc.capture.downloads, ["melodious-hub-2.6.0-rc3.zip"]);
+    assert.ok(rc.capture.args.includes("--key-path"), "the exact SSH key is always handed to the installer");
+    assert.equal(rc.capture.args[rc.capture.args.indexOf("--key-path") + 1], fakeKeyPath);
+    assert.deepEqual(fs.readdirSync(tmpRootDir), []);
+
+    // A stable app installs its own stable hub release.
+    const stable = runInstall({ appVersion: "2.5.0", keyPath: fakeKeyPath });
+    const stableRes = await stable.promise;
+    assert.equal(stableRes.ok, true);
+    assert.deepEqual(stable.capture.downloads, ["melodious-hub-2.5.0.zip"]);
+
+    // No fallback to an older stable when this app's release is not published.
+    const missing = runInstall({ appVersion: "2.6.0-rc9", keyPath: fakeKeyPath });
+    await assert.rejects(missing.promise, /needs Melodious hub 2\.6\.0-rc9/);
+    assert.deepEqual(missing.capture.downloads, [], "never downloads a different version");
+    assert.equal(missing.capture.args, null, "installer never runs");
+
+    // A hub payload bundled with the app is used when the release cannot be fetched.
+    const bundledZip = path.join(tmpRootDir, "..", `melodious-hub-2.6.0-rc9-${process.pid}.zip`);
+    fs.writeFileSync(bundledZip, "PK-bundled");
+    try {
+      const bundled = runInstall({ appVersion: "2.6.0-rc9", keyPath: fakeKeyPath, bundledHubZipPath: bundledZip });
+      const bundledRes = await bundled.promise;
+      assert.equal(bundledRes.ok, true);
+      assert.deepEqual(bundled.capture.downloads, [], "bundled zip needs no download");
+      assert.deepEqual(bundled.capture.zips, [bundledZip]);
+      assert.deepEqual(fs.readdirSync(tmpRootDir), []);
+    } finally {
+      fs.rmSync(bundledZip, { force: true });
+    }
+
+    // With no keyPath passed, the root key is resolved and handed over.
+    const resolved = runInstall({ appVersion: "2.6.0-rc3", resolveSshKeyPathImpl: () => fakeKeyPath });
+    const resolvedRes = await resolved.promise;
+    assert.equal(resolvedRes.ok, true);
+    assert.equal(resolved.capture.args[resolved.capture.args.indexOf("--key-path") + 1], fakeKeyPath);
+
+    // A missing key fails with the plain message before anything is fetched or run.
+    const fetchesBefore = releaseFetches;
+    const noKey = runInstall({ appVersion: "2.6.0-rc3", resolveSshKeyPathImpl: () => null });
+    await assert.rejects(noKey.promise, /no SSH key for signing in to your hub/);
+    assert.equal(noKey.capture.args, null);
+    assert.equal(releaseFetches, fetchesBefore, "no release is fetched before the key check");
+
+    // An explicit key path that does not exist fails the same plain way.
+    const staleKey = runInstall({ appVersion: "2.6.0-rc3", keyPath: "/nonexistent/.ssh/harmony_owner_ed25519" });
+    await assert.rejects(staleKey.promise, /no SSH key for signing in to your hub/);
+    assert.equal(releaseFetches, fetchesBefore, "no release is fetched before the key check");
+    assert.deepEqual(fs.readdirSync(tmpRootDir), []);
+  } finally {
+    server.close();
+    fs.rmSync(fakeKeyPath, { force: true });
+    fs.rmSync(tmpRootDir, { recursive: true, force: true });
+  }
+
+  // The wizard IPC handler tells the installer which app version is running.
+  const mainFrame = { url: "melodious://app/" };
+  const mainWin = { isDestroyed: () => false, webContents: { mainFrame, send() {} } };
+  let seenOpts = null;
+  const handlers = createWizardIpcHandlers({
+    getMainWindow: () => mainWin,
+    isWizardAvailable: () => true,
+    appVersion: "2.6.0-rc3",
+    installFreshHubImpl: async (opts) => {
+      seenOpts = opts;
+      return { ok: true, version: "2.6.0-rc3" };
+    },
+  });
+  await handlers[WIZARD_CHANNELS.installHub](
+    { sender: mainWin.webContents, senderFrame: mainFrame },
+    { source: "latest", host: "192.168.0.235", hubId: 20264150 }
+  );
+  assert.equal(seenOpts.appVersion, "2.6.0-rc3");
 });
 
 test("wizard:install-hub IPC enforces sender check, isWizardAvailable, native zip dialog, and numeric hubId", async () => {
@@ -2037,6 +2212,8 @@ test("detectHostKeyChanged, clearKnownHost, installFreshHub, and wizard:install-
   const tmpRootDir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-wiz-kh-test-"));
   const localZip = path.join(tmpRootDir, "fake-hub.zip");
   fs.writeFileSync(localZip, Buffer.from("PK-fake", "utf8"));
+  const fakeKeyPath = path.join(tmpRootDir, "harmony_owner_ed25519");
+  fs.writeFileSync(fakeKeyPath, "fake-private-key", { mode: 0o600 });
   try {
     let clearCalls = 0;
     const mismatchRes = await installFreshHub({
@@ -2044,6 +2221,7 @@ test("detectHostKeyChanged, clearKnownHost, installFreshHub, and wizard:install-
       hubZipPath: localZip,
       host: "192.168.0.235",
       hubId: 20266868,
+      keyPath: fakeKeyPath,
       readLocalHubZipImpl: async () => makeSyntheticVerifiedPayload("2.0.0"),
       clearKnownHostImpl: async () => {
         clearCalls += 1;
@@ -2084,6 +2262,7 @@ test("detectHostKeyChanged, clearKnownHost, installFreshHub, and wizard:install-
       hubZipPath: localZip,
       host: "192.168.0.235",
       hubId: 20266868,
+      keyPath: fakeKeyPath,
       replaceStaleHostKey: true,
       preflightOnly: true,
       readLocalHubZipImpl: async () => makeSyntheticVerifiedPayload("2.0.0"),
