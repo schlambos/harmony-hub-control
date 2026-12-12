@@ -132,6 +132,9 @@ data class HubDevice(
     /** A native LG webOS TV the hub drives directly over the LAN via codex_webos. */
     val isWebOsTv: Boolean get() = autoDetectedId.startsWith("melodious-webos-")
 
+    /** A Samsung Tizen TV the hub drives directly over the LAN (com.melodious.samsung plugin). */
+    val isSamsungTv: Boolean get() = autoDetectedId.startsWith("melodious-plugin-com.melodious.samsung:")
+
     /** A Nintendo Switch 2 BLE wake device (Option C; Power Off is a documented no-op). */
     val isSwitch2Wake: Boolean get() = autoDetectedId.startsWith("melodious-switch2-")
 

@@ -226,8 +226,9 @@ references and button overrides are untouched, so nobody re-pairs a TV.
 ### Bundled first-party plugins
 
 `com.melodious.webos` and `com.melodious.androidtv` ship inside a release and
-replace a legacy daemon. The installers and the app's hub update
-install them, with these rules.
+replace a legacy daemon. `com.melodious.samsung` (Samsung Tizen TVs,
+`docs/SAMSUNG_TV.md`) also ships inside a release but replaces nothing.
+The installers and the app's hub update install them, with these rules.
 
 - **Delivery.** The package is never kept on flash. The installer or the update
   sends it to the hub's RAM staging folder and runs

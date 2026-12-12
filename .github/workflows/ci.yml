@@ -80,6 +80,9 @@ jobs:
         run: |
           sh tools/webos/wol_test.sh
           sh tools/webos/webos_worker_test.sh
+      - name: "Samsung Tizen plugin worker: behaviour suite against the fake TV"
+        run: |
+          sh tools/samsung/samsung_worker_test.sh
       - name: "LG webOS plugin worker under the production jail: chroot, unprivileged UID, no /dev, the shipped plugin-service"
         run: |
           (cd build/tmp && cc -static -Os -w -Ibearssl-0.6/inc -Ibearssl-0.6/src -o /tmp/webos-worker \
