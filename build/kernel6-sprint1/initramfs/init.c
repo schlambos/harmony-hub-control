@@ -171,6 +171,67 @@ static int exists(const char *path)
 
 #include "data-migration.h"
 
+/* Locate an MTD partition by its label in /proc/mtd so the same /init works on both the
+ * stock partition map ("cache") and Layout R ("store") without hardcoding fixed indices. */
+static int find_mtd_by_label(const char *label, char *chr_dev, size_t csz,
+			     char *blk_dev, size_t bsz)
+{
+	char buf[1024], needle[40];
+	int fd = open("/proc/mtd", O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+	char *line, *nl;
+
+	if (fd < 0)
+		return -1;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return -1;
+	buf[n] = '\0';
+	snprintf(needle, sizeof(needle), "\"%s\"", label);
+	for (line = buf; *line; line = nl ? nl + 1 : line + strlen(line)) {
+		char *colon, idx[8];
+		size_t idx_len;
+
+		nl = strchr(line, '\n');
+		if (nl)
+			*nl = '\0';
+		if (strncmp(line, "mtd", 3) != 0 || !strstr(line, needle))
+			continue;
+		colon = strchr(line, ':');
+		if (!colon || colon <= line + 3)
+			continue;
+		idx_len = (size_t)(colon - (line + 3));
+		if (idx_len == 0 || idx_len > 4)
+			continue;
+		memcpy(idx, line + 3, idx_len);
+		idx[idx_len] = '\0';
+		if (chr_dev && csz)
+			snprintf(chr_dev, csz, "/dev/mtd%s", idx);
+		if (blk_dev && bsz)
+			snprintf(blk_dev, bsz, "/dev/mtdblock%s", idx);
+		return 0;
+	}
+	return -1;
+}
+
+static int find_store_mtd(char *chr_dev, size_t csz, char *blk_dev, size_t bsz)
+{
+	if (find_mtd_by_label("store", chr_dev, csz, blk_dev, bsz) == 0)
+		return 0;
+	return find_mtd_by_label("cache", chr_dev, csz, blk_dev, bsz);
+}
+
+static int find_data_mtd(char *chr_dev, size_t csz, char *blk_dev, size_t bsz)
+{
+	return find_mtd_by_label("data", chr_dev, csz, blk_dev, bsz);
+}
+
+static int find_root_mtd(char *chr_dev, size_t csz, char *blk_dev, size_t bsz)
+{
+	return find_mtd_by_label("root", chr_dev, csz, blk_dev, bsz);
+}
+
 /* Wait up to `seconds` for child; kill it if it is still running. Returns its wait status
  * (0 = exited 0), -1 if it had to be killed. */
 static int wait_or_kill(pid_t child, int seconds)
@@ -482,16 +543,20 @@ static void apply_night_mode(void)
 
 static int mount_data_rw(void)
 {
+	char cdev[24], bdev[24];
 	mtd_info_t info;
-	int fd = open("/dev/mtd4", O_RDONLY | O_CLOEXEC), result;
+	int fd, result;
 
+	if (find_data_mtd(cdev, sizeof(cdev), bdev, sizeof(bdev)) < 0)
+		return 0;
+	fd = open(cdev, O_RDONLY | O_CLOEXEC);
 	/* JFFS2 can accept an rw mount of a partition whose MTD flags forbid writes. */
 	if (fd < 0)
 		return 0;
 	result = ioctl(fd, MEMGETINFO, &info);
 	close(fd);
 	return result == 0 && (info.flags & MTD_WRITEABLE) &&
-	       mount("/dev/mtdblock4", "/data", "jffs2", 0, NULL) == 0;
+	       mount(bdev, "/data", "jffs2", 0, NULL) == 0;
 }
 
 
@@ -524,11 +589,12 @@ static void load_recovery_serial(void)
 		"libcomposite.ko", "u_serial.ko", "usb_f_acm.ko", "usb_f_obex.ko",
 		"usb_f_serial.ko", "g_serial.ko", NULL
 	};
-	char loopdev[16] = "";
+	char loopdev[16] = "", store_blk[24];
 	unsigned int i;
 	int packed;
 
-	if (mount("/dev/mtdblock5", CACHE_ROOT, "jffs2",
+	if (find_store_mtd(NULL, 0, store_blk, sizeof(store_blk)) < 0 ||
+	    mount(store_blk, CACHE_ROOT, "jffs2",
 		  MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL) < 0) {
 		/* The embedded rescue set already loaded the same modules. */
 		log_message("recovery serial: module store not mountable; using embedded set");
@@ -559,28 +625,29 @@ static void load_recovery_serial(void)
  * straight back into a fresh 6.18 install (see main()). */
 static void factory_reset(void)
 {
-	static const char *const parts[] = { "/dev/mtd4", NULL };
-	unsigned int i;
+	char data_chr[24];
+	mtd_info_t info;
+	struct erase_info_user erase;
+	int fd;
 
 	log_message("factory reset requested at boot: erasing data (mtd4) only; mtd5 keeps stage-2 and the module sets");
 	umount2("/data", 0);
-	for (i = 0; parts[i]; i++) {
-		mtd_info_t info;
-		struct erase_info_user erase;
-		int fd = open(parts[i], O_RDWR | O_CLOEXEC);
-
-		if (fd < 0 || ioctl(fd, MEMGETINFO, &info) < 0) {
-			log_message("factory reset: cannot open the data partition; reset incomplete");
-			if (fd >= 0)
-				close(fd);
-			continue;
-		}
-		erase.start = 0;
-		erase.length = info.size;
-		if (ioctl(fd, MEMERASE, &erase) < 0)
-			log_message("factory reset: erase failed on the data partition");
-		close(fd);
+	if (find_data_mtd(data_chr, sizeof(data_chr), NULL, 0) < 0) {
+		log_message("factory reset: data partition label not found; reset incomplete");
+		return;
 	}
+	fd = open(data_chr, O_RDWR | O_CLOEXEC);
+	if (fd < 0 || ioctl(fd, MEMGETINFO, &info) < 0) {
+		log_message("factory reset: cannot open the data partition; reset incomplete");
+		if (fd >= 0)
+			close(fd);
+		return;
+	}
+	erase.start = 0;
+	erase.length = info.size;
+	if (ioctl(fd, MEMERASE, &erase) < 0)
+		log_message("factory reset: erase failed on the data partition");
+	close(fd);
 	log_message("factory reset done; booting into a fresh 6.18 install");
 }
 
@@ -803,14 +870,20 @@ int main(int argc, char **argv)
 	malta = boot_option("console=ttyS1");
 	serial_restore = boot_option("sprint1f.restore=1");
 
-	mount_required("/dev/mtdblock3", "/root", "squashfs", MS_RDONLY, NULL);
-	/* The data partition is the writable layer, as on the stock kernel: the overlay's upper
-	 * directory is on it, so every write goes to flash. */
-	data_mounted = data_rw = mount_data_rw();
-	if (!data_rw) {
-		log_message("ERROR: cannot mount mtd4 read-write; entering recovery");
-		/* Read credentials and boot resources if possible; never layer mtd4 over root. */
-		data_mounted = mount("/dev/mtdblock4", "/data", "jffs2", MS_RDONLY, NULL) == 0;
+	{
+		char root_blk[24], data_blk[24];
+
+		require(find_root_mtd(NULL, 0, root_blk, sizeof(root_blk)), "find root MTD");
+		mount_required(root_blk, "/root", "squashfs", MS_RDONLY, NULL);
+		/* The data partition is the writable layer, as on the stock kernel: the overlay's
+		 * upper directory is on it, so every write goes to flash. */
+		data_mounted = data_rw = mount_data_rw();
+		if (!data_rw) {
+			log_message("ERROR: cannot mount mtd4 read-write; entering recovery");
+			/* Read credentials and boot resources if possible; never layer data over root. */
+			data_mounted = find_data_mtd(NULL, 0, data_blk, sizeof(data_blk)) == 0 &&
+				       mount(data_blk, "/data", "jffs2", MS_RDONLY, NULL) == 0;
+		}
 	}
 	if (data_rw && boot_option("factoryreset")) {
 		factory_reset();
@@ -865,7 +938,15 @@ int main(int argc, char **argv)
 		log_message("could not bind /ram into the new root; WPA3 options stay greyed out");
 	/* rcS.local invokes this absolute path. Keep its arguments and the
 	 * stock config file; serve a supplicant that speaks nl80211 from RAM.
+	 * Under Layout R's slim root, the 427 KB stock WEXT wpa_supplicant is
+	 * removed, so create the empty mountpoint on the overlay if absent.
 	 */
+	if (access("/newroot/usr/sbin/wpa_supplicant", F_OK) != 0) {
+		int stub = open("/newroot/usr/sbin/wpa_supplicant",
+				O_WRONLY | O_CREAT | O_TRUNC, 0755);
+		if (stub >= 0)
+			close(stub);
+	}
 	if (mount("/ram/wpa_supplicant", "/newroot/usr/sbin/wpa_supplicant", NULL, MS_BIND, NULL)) {
 		log_message("failed to bind the nl80211 supplicant: Wi-Fi will not associate");
 	} else {

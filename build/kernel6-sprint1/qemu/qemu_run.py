@@ -24,6 +24,7 @@ def main():
     ap.add_argument('--seconds', type=float, required=True)
     ap.add_argument('--send', action='append', default=[])
     ap.add_argument('--expect')
+    ap.add_argument('--exec-on-expect', help='Run shell command once --expect is seen; fail if non-zero.')
     ap.add_argument('--finish-on', help='Stop at this serial output, saving flash first if requested.')
     ap.add_argument('--pmemsave')
     ap.add_argument('qemu', nargs=argparse.REMAINDER)
@@ -44,6 +45,8 @@ def main():
     start = time.time()
     seen_at = None
     finished = False
+    exec_proc = None
+    exec_rc = 0
     buf = b''
     with open(a.log, 'wb') as log:
         while time.time() - start < a.seconds and p.poll() is None:
@@ -57,9 +60,17 @@ def main():
                 buf = (buf + data)[-65536:]
                 if a.expect and seen_at is None and a.expect.encode() in buf:
                     seen_at = time.time()
+                    if a.exec_on_expect:
+                        exec_proc = subprocess.Popen(a.exec_on_expect, shell=True)
                 if a.finish_on and a.finish_on.encode() in buf:
                     finished = True
                     break
+            if exec_proc is not None and exec_proc.poll() is not None:
+                exec_rc = exec_proc.returncode
+                if not a.finish_on:
+                    finished = (exec_rc == 0)
+                    break
+                exec_proc = None
             now = time.time()
             for s in sends:
                 when, text = s
@@ -91,12 +102,26 @@ def main():
         except subprocess.TimeoutExpired:
             p.kill()
         rest = p.stdout.read() or b''
+        if rest and buf and not buf.endswith(b'\n'):
+            # QEMU's shutdown message would otherwise land on the last guest
+            # line, and a line-anchored grep ("^RESULT ...=OK$") would miss it.
+            log.write(b'\n')
         log.write(rest)
+    if exec_proc is not None:
+        if exec_proc.poll() is None:
+            exec_proc.terminate()
+            try:
+                exec_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                exec_proc.kill()
+        exec_rc = exec_proc.returncode
     print(f'qemu_run: {time.time() - start:.0f} s, expect {"seen" if seen_at else "not seen"}')
     if mon:
         monitor_dir.cleanup()
         if not os.path.isfile(a.pmemsave.split(':', 2)[2]):
             return 1
+    if exec_rc != 0:
+        return exec_rc
     return int(bool((a.expect and seen_at is None) or (a.finish_on and not finished)))
 
 

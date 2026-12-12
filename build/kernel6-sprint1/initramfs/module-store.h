@@ -233,11 +233,12 @@ static void pack_unmount(const char *loopdev)
 
 static int load_module_store(void)
 {
-	char loopdev[16] = "";
+	char loopdev[16] = "", store_blk[24];
 	int status, packed;
 
 	/* No stock process sees this mount. Never remount it writable here. */
-	if (mount("/dev/mtdblock5", CACHE_ROOT, "jffs2",
+	if (find_store_mtd(NULL, 0, store_blk, sizeof(store_blk)) < 0 ||
+	    mount(store_blk, CACHE_ROOT, "jffs2",
 		  MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL) < 0) {
 		log_message("cannot mount module store on mtd5 read-only");
 		return -1;
@@ -289,48 +290,53 @@ static void load_embedded_recovery(void)
 	 * rescue modules is stable across these builds. From the core pack only when the
 	 * pack's SHA-256 is this build's ID (nothing unverified is ever executed); from
 	 * an extracted set as before. */
-	if (mount("/dev/mtdblock5", CACHE_ROOT, "jffs2",
-		  MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL) == 0) {
-		int packed = pack_mount(loopdev);
+	{
+		char store_blk[24];
 
-		if (packed == 0) {
-			if (copy_resource(PACK_MNT "/wpa_supplicant", RAM_SUPPLICANT, 0755) == 0)
-				log_message("recovery: WPA2 supplicant borrowed from the verified core pack");
-			pack_unmount(loopdev);
-		} else {
-			DIR *sets = opendir(CACHE_ROOT "/kernel6/sets");
-			struct dirent entry, *result;
+		if (find_store_mtd(NULL, 0, store_blk, sizeof(store_blk)) == 0 &&
+		    mount(store_blk, CACHE_ROOT, "jffs2",
+			  MS_RDONLY | MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL) == 0) {
+			int packed = pack_mount(loopdev);
 
-			while (sets && !readdir_r(sets, &entry, &result) && result) {
-				if (entry.d_name[0] == '.')
-					continue;
-				snprintf(path, sizeof(path), CACHE_ROOT "/kernel6/sets/%s/wpa_supplicant",
-					 entry.d_name);
-				/* A damaged set's file copies fine but cannot run; only borrow
-				 * a file that is at least an ELF image, and keep looking. */
-				{
-					char magic[4];
-					int fd = open(path, O_RDONLY | O_CLOEXEC);
+			if (packed == 0) {
+				if (copy_resource(PACK_MNT "/wpa_supplicant", RAM_SUPPLICANT, 0755) == 0)
+					log_message("recovery: WPA2 supplicant borrowed from the verified core pack");
+				pack_unmount(loopdev);
+			} else {
+				DIR *sets = opendir(CACHE_ROOT "/kernel6/sets");
+				struct dirent entry, *result;
 
-					if (fd < 0 || read(fd, magic, sizeof(magic)) != (int)sizeof(magic) ||
-					    magic[0] != 0x7f || magic[1] != 'E' || magic[2] != 'L' ||
-					    magic[3] != 'F') {
-						if (fd >= 0)
-							close(fd);
+				while (sets && !readdir_r(sets, &entry, &result) && result) {
+					if (entry.d_name[0] == '.')
 						continue;
+					snprintf(path, sizeof(path), CACHE_ROOT "/kernel6/sets/%s/wpa_supplicant",
+						 entry.d_name);
+					/* A damaged set's file copies fine but cannot run; only borrow
+					 * a file that is at least an ELF image, and keep looking. */
+					{
+						char magic[4];
+						int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+						if (fd < 0 || read(fd, magic, sizeof(magic)) != (int)sizeof(magic) ||
+						    magic[0] != 0x7f || magic[1] != 'E' || magic[2] != 'L' ||
+						    magic[3] != 'F') {
+							if (fd >= 0)
+								close(fd);
+							continue;
+						}
+						close(fd);
 					}
-					close(fd);
+					if (copy_resource(path, RAM_SUPPLICANT, 0755) == 0) {
+						log_message("recovery: WPA2 supplicant borrowed from a staged set on mtd5");
+						break;
+					}
 				}
-				if (copy_resource(path, RAM_SUPPLICANT, 0755) == 0) {
-					log_message("recovery: WPA2 supplicant borrowed from a staged set on mtd5");
-					break;
-				}
+				if (sets)
+					closedir(sets);
 			}
-			if (sets)
-				closedir(sets);
+			if (umount2(CACHE_ROOT, 0) < 0)
+				log_message("recovery: could not unmount the module store");
 		}
-		if (umount2(CACHE_ROOT, 0) < 0)
-			log_message("recovery: could not unmount the module store");
 	}
 	if (access(RAM_SUPPLICANT, X_OK) < 0)
 		log_message("recovery: no WPA2 supplicant available (mtd5 has no staged set)");

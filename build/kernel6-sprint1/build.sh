@@ -51,11 +51,14 @@ FWBASE="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.
 REGDBCOMMIT=412d41068c46d53467135affa1ac9a885af044c7
 REGDBBASE="https://git.kernel.org/pub/scm/linux/kernel/git/wens/wireless-regdb.git/plain"
 SLOT_SIZE=$((0x1E0000))  # mtd1 "kernel" + mtd2 "kernel2", stock /proc/mtd
-ONE_SLOT=$((0xF0000))    # mtd1 "kernel" alone
+ONE_SLOT=$((0xF0000))    # mtd1 "kernel" / "loader" alone (960 KiB)
+RECOVERY_SLOT=$((0x1B0000))  # Layout R mtd2 "recovery" (1,728 KiB)
 LOADADDR=0x80060000      # bootm unpacks the kernel here on this U-Boot
 TAG=k6s2
 IMAGE_NAME="Linux-$KVER-$TAG"
 DTS=ar9330_logitech_harmony-hub
+DTS_LAYOUT_R="${DTS}.layout-r"
+DTS_RECOVERY="${DTS}.recovery"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DL="${DL:-$HOME/kbuild6}"
@@ -95,11 +98,18 @@ prepare_source() {
         for p in "$HERE"/patches/*.patch; do
             patch -d "$SRC" -p1 --forward --quiet < "$p" || { echo "Error: $p does not apply" >&2; exit 1; }
         done
-        echo "dtb-\$(CONFIG_ATH79) += $DTS.dtb" >> "$SRC/arch/mips/boot/dts/qca/Makefile"
+        echo "dtb-\$(CONFIG_ATH79) += $DTS.dtb $DTS_LAYOUT_R.dtb $DTS_RECOVERY.dtb" >> "$SRC/arch/mips/boot/dts/qca/Makefile"
         echo "$stamp" > "$SRC/.k6s1b-prepared"
     fi
     cmp -s "$HERE/$DTS.sprint1.dts" "$SRC/arch/mips/boot/dts/qca/$DTS.dts" ||
         cp "$HERE/$DTS.sprint1.dts" "$SRC/arch/mips/boot/dts/qca/$DTS.dts"
+    cmp -s "$HERE/$DTS_LAYOUT_R.dts" "$SRC/arch/mips/boot/dts/qca/$DTS_LAYOUT_R.dts" ||
+        cp "$HERE/$DTS_LAYOUT_R.dts" "$SRC/arch/mips/boot/dts/qca/$DTS_LAYOUT_R.dts"
+    cmp -s "$HERE/$DTS_RECOVERY.dts" "$SRC/arch/mips/boot/dts/qca/$DTS_RECOVERY.dts" ||
+        cp "$HERE/$DTS_RECOVERY.dts" "$SRC/arch/mips/boot/dts/qca/$DTS_RECOVERY.dts"
+    # Ensure existing prepared worktrees also build the Layout R + recovery DTBs.
+    grep -qF "$DTS_LAYOUT_R.dtb" "$SRC/arch/mips/boot/dts/qca/Makefile" ||
+        echo "dtb-\$(CONFIG_ATH79) += $DTS_LAYOUT_R.dtb $DTS_RECOVERY.dtb" >> "$SRC/arch/mips/boot/dts/qca/Makefile"
 }
 
 # $1 build dir, $2 defconfig, then fragments merged in order; the ones after "--" are this
@@ -285,18 +295,20 @@ build_initramfs() {
     cp "$HERE/initramfs/recovery.sh" "$b/sprint1f-recovery.sh"
     if [ -n "$set_dir" ]; then
         id="$(sha256sum "$set_dir/SHA256SUMS" | cut -d ' ' -f1)"
-        # All of these modules come from the same build as the cache set. Keep
-        # the fallback in the uImage so neither flash filesystem supplies its code.
-        echo "dir /rescue 0700 0 0" >> "$list"
-        echo "file /rescue/load.list rescue.list 0400 0 0" >> "$list"
-        # Sprint 2 (G): no supplicant binary in the image (~512 KB). Recovery borrows
-        # the userspace supplicant from any staged set on mtd5 (no vermagic on a
-        # userspace binary); the embedded rescue modules are this build's own.
-        mkdir -p "$b/rescue-modules"
-        while IFS= read -r module; do
-            cp "$set_dir/$module" "$b/rescue-modules/$module"
-            echo "file /rescue/$module rescue-modules/$module 0400 0 0" >> "$list"
-        done < "$b/rescue.list"
+        if [ "$variant" != norescue ]; then
+            # All of these modules come from the same build as the cache set. Keep
+            # the fallback in the uImage so neither flash filesystem supplies its code.
+            echo "dir /rescue 0700 0 0" >> "$list"
+            echo "file /rescue/load.list rescue.list 0400 0 0" >> "$list"
+            # Sprint 2 (G): no supplicant binary in the image (~512 KB). Recovery borrows
+            # the userspace supplicant from any staged set on mtd5 (no vermagic on a
+            # userspace binary); the embedded rescue modules are this build's own.
+            mkdir -p "$b/rescue-modules"
+            while IFS= read -r module; do
+                cp "$set_dir/$module" "$b/rescue-modules/$module"
+                echo "file /rescue/$module rescue-modules/$module 0400 0 0" >> "$list"
+            done < "$b/rescue.list"
+        fi
     fi
     "${CROSS}gcc" "${init_flags[@]}" -ffunction-sections -I "$wpa_src/utils" \
         -c "$wpa_src/crypto/sha256-internal.c" -o "$b/init-sha256.o"
@@ -390,7 +402,7 @@ package_stage2() {  # $1 uImage path, $2 bundle prefix (e.g. k6s2 or qemu)
 }
 
 build_loader_init() {
-    local b="$1" wpa_src="$WORK/wpa_supplicant-$WPAVER/src"
+    local b="$1" extra="${2:-}" wpa_src="$WORK/wpa_supplicant-$WPAVER/src"
     if [ ! -d "$wpa_src" ]; then
         local w_tar="$DL/wpa_supplicant-$WPAVER.tar.gz"
         fetch "https://w1.fi/releases/wpa_supplicant-$WPAVER.tar.gz" "$w_tar" "$WPASHA256"
@@ -401,7 +413,23 @@ build_loader_init() {
         -c "$wpa_src/crypto/sha256-internal.c" -o "$b/loader-sha256.o"
     "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
         -Wl,--build-id=none,--gc-sections -I "$SRC/tools/include/nolibc" -I "$wpa_src/crypto" \
-        -I "$HERE/initramfs" "$HERE/initramfs/loader-init.c" "$b/loader-sha256.o" -o "$b/loader-init"
+        -I "$HERE/initramfs" $extra "$HERE/initramfs/loader-init.c" "$b/loader-sha256.o" -o "$b/loader-init"
+}
+
+pack_hub_uimage() { # $1 vmlinux.bin, $2 dtb, $3 System.map, $4 uImage name, $5 output uImage, $6 work prefix
+    local vmb="$1" dtb="$2" smap="$3" iname="$4" out="$5" wp="$6"
+    cat "$vmb" "$dtb" > "$wp.bin"
+    xz --format=lzma --lzma1=preset=9e,dict=8MiB${LZMA_EXTRA:-} -c "$wp.bin" > "$wp.lzma"
+    python3 - "$wp.bin" "$wp.lzma" <<'EOF'
+import os, struct, sys
+with open(sys.argv[2], 'r+b') as f:
+    f.seek(5)
+    f.write(struct.pack('<Q', os.path.getsize(sys.argv[1])))
+EOF
+    local entry
+    entry="0x$(awk '$3 == "kernel_entry" { print $1 }' "$smap")"
+    mkimage -A mips -O linux -T kernel -C lzma -a "$LOADADDR" -e "$entry" -n "$iname" \
+        -d "$wp.lzma" "$out" > /dev/null
 }
 
 build_loader() {
@@ -412,41 +440,60 @@ build_loader() {
     build_loader_init "$b"
     "${mk[@]}" vmlinux.bin dtbs > "$b/build.log" 2>&1 ||
         { grep -n -m 30 -i "error" "$b/build.log" >&2; exit 1; }
-    cat "$b/arch/mips/boot/vmlinux.bin" "$b/arch/mips/boot/dts/qca/$DTS.dtb" > "$b/kernel-dtb.bin"
-    xz --format=lzma --lzma1=preset=9e,dict=8MiB${LZMA_EXTRA:-} -c "$b/kernel-dtb.bin" > "$b/kernel-dtb.lzma"
-    python3 - "$b/kernel-dtb.bin" "$b/kernel-dtb.lzma" <<'EOF'
-import os, struct, sys
-with open(sys.argv[2], 'r+b') as f:
-    f.seek(5)
-    f.write(struct.pack('<Q', os.path.getsize(sys.argv[1])))
-EOF
-    local entry size vm
+    local entry size vm rsize rvm
     entry="0x$(awk '$3 == "kernel_entry" { print $1 }' "$b/System.map")"
-    mkimage -A mips -O linux -T kernel -C lzma -a "$LOADADDR" -e "$entry" -n "Linux-$KVER-loader" \
-        -d "$b/kernel-dtb.lzma" "$OUT_DIR/harmony-hub-loader.uImage" > /dev/null
+    # Stock-map loader (mtd1 <= 960 KiB, keeps stock mtd2 untouched)
+    pack_hub_uimage "$b/arch/mips/boot/vmlinux.bin" "$b/arch/mips/boot/dts/qca/$DTS.dtb" \
+        "$b/System.map" "Linux-$KVER-loader" "$OUT_DIR/harmony-hub-loader.uImage" "$b/kernel-dtb"
+    # Layout R loader (same vmlinux + loader-init, Layout R DTB: mtd2=recovery, mtd5=store)
+    pack_hub_uimage "$b/arch/mips/boot/vmlinux.bin" "$b/arch/mips/boot/dts/qca/$DTS_LAYOUT_R.dtb" \
+        "$b/System.map" "Linux-$KVER-loader-r" "$OUT_DIR/harmony-hub-loader-layout-r.uImage" "$b/kernel-dtb-r"
     cp "$b/.config" "$OUT_DIR/harmony-hub-loader.config"
     cp "$b/System.map" "$OUT_DIR/harmony-hub-loader.System.map"
     cp "$b/arch/mips/boot/dts/qca/$DTS.dtb" "$OUT_DIR/$DTS.loader.dtb"
+    cp "$b/arch/mips/boot/dts/qca/$DTS_LAYOUT_R.dtb" "$OUT_DIR/$DTS_LAYOUT_R.loader.dtb"
     size=$(stat -c %s "$OUT_DIR/harmony-hub-loader.uImage")
     vm=$(stat -c %s "$b/kernel-dtb.bin")
+    rsize=$(stat -c %s "$OUT_DIR/harmony-hub-loader-layout-r.uImage")
+    rvm=$(stat -c %s "$b/kernel-dtb-r.bin")
     echo "harmony-hub-loader.uImage: $size bytes; mtd1 holds $ONE_SLOT ($((ONE_SLOT - size)) free); vmlinux+dtb $vm bytes, entry $entry"
-    if [ "$size" -gt "$ONE_SLOT" ]; then
-        echo "Error: one-slot loader exceeds mtd1 ($size > $ONE_SLOT)" >&2
+    echo "harmony-hub-loader-layout-r.uImage: $rsize bytes; mtd1 holds $ONE_SLOT ($((ONE_SLOT - rsize)) free); vmlinux+dtb $rvm bytes, entry $entry"
+    if [ "$size" -gt "$ONE_SLOT" ] || [ "$rsize" -gt "$ONE_SLOT" ]; then
+        echo "Error: one-slot loader exceeds mtd1 ($size / $rsize > $ONE_SLOT)" >&2
         exit 2
     fi
-    echo "FITS ONE SLOT (mtd1); mtd2 keeps stock 2.6.31 fallback untouched"
+    echo "FITS ONE SLOT (mtd1)"
 }
 
 build_malta_loader() {
     prepare_source
     local b="$WORK/build-malta-loader"
     local mk=(make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS")
-    configure "$b" malta_defconfig -- "$HERE/qemu/malta-loader.config"
-    build_loader_init "$b"
+    mkdir -p "$b"
+    sed -n -E 's/^(CONFIG_[A-Z0-9_]+)=m$/# \1 is not set/p' \
+        "$SRC/arch/mips/configs/malta_defconfig" > "$b/no-modules.config"
+    configure "$b" malta_defconfig "$b/no-modules.config" -- "$HERE/qemu/malta-loader.config"
+    build_loader_init "$b" "-DK6_MALTA_TEST"
     "${mk[@]}" vmlinux > "$b/build.log" 2>&1 ||
         { grep -n -m 30 -i "error" "$b/build.log" >&2; exit 1; }
     cp "$b/vmlinux" "$OUT_DIR/vmlinux-malta-loader"
     echo "vmlinux-malta-loader: $(stat -c %s "$OUT_DIR/vmlinux-malta-loader") bytes"
+    # Also package a Malta loader uImage for the cut-mtd1 U-Boot fallback simulation.
+    local mload mentry
+    "${CROSS}objcopy" -O binary -R .reginfo -R .notes -R .note -R .comment -R .mdebug \
+        -R .note.gnu.build-id -S "$b/vmlinux" "$b/vmlinux.bin"
+    xz --format=lzma --lzma1=preset=6,dict=8MiB -c "$b/vmlinux.bin" > "$b/vmlinux.lzma"
+    python3 - "$b/vmlinux.bin" "$b/vmlinux.lzma" <<'EOF'
+import os, struct, sys
+with open(sys.argv[2], 'r+b') as f:
+    f.seek(5)
+    f.write(struct.pack('<Q', os.path.getsize(sys.argv[1])))
+EOF
+    mload="0x$(awk '$3 == "_text" { print $1 }' "$b/System.map")"
+    mentry="0x$(awk '$3 == "kernel_entry" { print $1 }' "$b/System.map")"
+    mkimage -A mips -O linux -T kernel -C lzma -a "$mload" -e "$mentry" -n "Linux-$KVER-malta-loader" \
+        -d "$b/vmlinux.lzma" "$OUT_DIR/vmlinux-malta-loader.uImage" > /dev/null
+    echo "vmlinux-malta-loader.uImage: $(stat -c %s "$OUT_DIR/vmlinux-malta-loader.uImage") bytes"
 }
 
 build_mtdflash() {
@@ -458,6 +505,228 @@ build_mtdflash() {
         "$HERE/tools/mtdflash.c" -lc -lgcc -o "$OUT_DIR/mtdflash"
     "${CROSS}strip" "$OUT_DIR/mtdflash"
     echo "mtdflash: $(stat -c %s "$OUT_DIR/mtdflash") bytes"
+}
+
+# Minimal static MIPS musl BusyBox 1.36.1 for the Layout R mtd2 recovery initramfs:
+# includes httpd (with CGI + reverse proxy for /status, /flash/*, /restore-stock, /reboot),
+# udhcpd, ifconfig, mount/umount, ash, and core file/hash tools (~250-350 KiB static).
+build_recovery_busybox() {
+    ensure_musl_sysroot
+    local tar="$DL/busybox-$BBVER.tar.bz2" b="$WORK/busybox-recovery-$BBVER"
+    local sys="$WORK/musl-sysroot" out="$WORK/recovery-busybox"
+    local stamp="$BBSHA256:musl-recovery-v3"
+    if [ -x "$out" ] && [ "$(cat "$out.stamp" 2>/dev/null)" = "$stamp" ]; then
+        return 0
+    fi
+    fetch "$BBURL" "$tar" "$BBSHA256"
+    rm -rf "$b" && mkdir -p "$b" && tar -xjf "$tar" -C "$b" --strip-components=1
+    local ccwrap="$b/musl-cc.sh"
+    local gcc_inc="$("${CROSS}gcc" -print-file-name=include)"
+    cat > "$ccwrap" <<EOF
+#!/bin/sh
+mode=link
+for a in "\$@"; do
+    case "\$a" in
+        -dumpversion|-dumpmachine|--version|-v|-print-*) exec ${CROSS}gcc "\$@" ;;
+        -c|-E|-S|-M|-MM) mode=compile ;;
+    esac
+done
+if [ "\$mode" = compile ]; then
+    exec ${CROSS}gcc -Os -ffunction-sections -fdata-sections -nostdinc \
+        -isystem "$sys/include" -isystem "$gcc_inc" -idirafter /usr/mips-linux-gnu/include "\$@"
+else
+    exec ${CROSS}gcc -Os -static -no-pie -nostdlib -Wl,--gc-sections \
+        -L"$sys/lib" "$sys/lib/crt1.o" "\$@" -lc -lgcc
+fi
+EOF
+    chmod 755 "$ccwrap"
+    make -C "$b" allnoconfig > /dev/null
+    python3 - "$b/.config" <<'PY'
+import re, sys
+p = sys.argv[1]
+enable = {
+    'CONFIG_STATIC', 'CONFIG_LFS', 'CONFIG_LONG_OPTS', 'CONFIG_FEATURE_PREFER_APPLETS',
+    'CONFIG_ASH', 'CONFIG_SH_IS_ASH', 'CONFIG_ASH_OPTIMIZE_FOR_SIZE', 'CONFIG_ASH_INTERNAL_GLOB',
+    'CONFIG_ASH_BASH_COMPAT', 'CONFIG_ASH_TEST', 'CONFIG_ASH_ECHO', 'CONFIG_ASH_PRINTF',
+    'CONFIG_TEST', 'CONFIG_TEST1', 'CONFIG_TEST2', 'CONFIG_ECHO', 'CONFIG_PRINTF',
+    'CONFIG_TRUE', 'CONFIG_FALSE', 'CONFIG_CAT', 'CONFIG_CP', 'CONFIG_MV', 'CONFIG_RM',
+    'CONFIG_MKDIR', 'CONFIG_RMDIR', 'CONFIG_LN', 'CONFIG_LS', 'CONFIG_CHMOD', 'CONFIG_DD',
+    'CONFIG_OD', 'CONFIG_CUT', 'CONFIG_TR', 'CONFIG_HEAD', 'CONFIG_TAIL', 'CONFIG_GREP',
+    'CONFIG_SED', 'CONFIG_AWK', 'CONFIG_WC', 'CONFIG_STAT', 'CONFIG_SHA256SUM', 'CONFIG_SYNC',
+    'CONFIG_SLEEP', 'CONFIG_MOUNT', 'CONFIG_FEATURE_MOUNT_FLAGS', 'CONFIG_UMOUNT', 'CONFIG_DF', 'CONFIG_PS', 'CONFIG_KILL',
+    'CONFIG_PIDOF', 'CONFIG_DMESG', 'CONFIG_SETSID', 'CONFIG_REBOOT', 'CONFIG_HALT',
+    'CONFIG_IFCONFIG', 'CONFIG_FEATURE_IFCONFIG_STATUS',
+    'CONFIG_HTTPD', 'CONFIG_FEATURE_HTTPD_CGI', 'CONFIG_FEATURE_HTTPD_CONFIG_WITH_SCRIPT_INTERPR',
+    # BASIC_AUTH is not used (no auth rules), but BusyBox 1.36.1 only restores the
+    # index_page it appended to a directory URL when this is compiled in: with CGI
+    # alone, httpd truncates urlcopy back at the appended name and then opens the
+    # directory path, so "/" answered 404 and "/sub/" answered 200 with no body.
+    'CONFIG_FEATURE_HTTPD_BASIC_AUTH',
+    'CONFIG_FEATURE_HTTPD_PROXY', 'CONFIG_FEATURE_HTTPD_SET_REMOTE_PORT_TO_ENV',
+    'CONFIG_UDHCPD', 'CONFIG_WGET', 'CONFIG_FEATURE_WGET_LONG_OPTIONS', 'CONFIG_NC',
+}
+disable = {'CONFIG_SH_IS_NONE', 'CONFIG_FEATURE_WGET_STATUSBAR'}
+out = []
+for line in open(p):
+    m = re.match(r'^# (CONFIG_\w+) is not set$', line.strip()) or re.match(r'^(CONFIG_\w+)=', line.strip())
+    if m:
+        k = m.group(1)
+        if k in enable:
+            out.append(f'{k}=y\n'); continue
+        if k in disable:
+            out.append(f'# {k} is not set\n'); continue
+    out.append(line)
+open(p, 'w').writelines(out)
+PY
+    yes "" | make -C "$b" CC="$ccwrap" AR="${CROSS}ar" STRIP="${CROSS}strip" oldconfig > /dev/null || true
+    make -C "$b" CC="$ccwrap" AR="${CROSS}ar" STRIP="${CROSS}strip" -j"$JOBS" busybox \
+        > "$b/build.log" 2>&1 || { tail -n 40 "$b/build.log" >&2; exit 1; }
+    "${CROSS}strip" -o "$out" "$b/busybox"
+    echo "$stamp" > "$out.stamp"
+    echo "recovery-busybox: $(stat -c %s "$out") bytes"
+}
+
+build_recovery_initramfs() { # $1 build dir, $2 hub|malta
+    local b="$1" mode="$2"
+    local sys="$WORK/musl-sysroot" cc="${CROSS}gcc"
+    local includes="-nostdinc -isystem $sys/include -isystem $("$cc" -print-file-name=include) -idirafter /usr/mips-linux-gnu/include"
+    local dropbear_src="$OUT_DIR/dropbearmulti"
+    [ -f "$dropbear_src" ] || dropbear_src="$OUT_DIR/qemu-dropbearmulti"
+    [ -f "$dropbear_src" ] || dropbear_src="$HERE/../../payload/bin/dropbearmulti"
+    [ -f "$dropbear_src" ] || { echo "Error: dropbearmulti missing (run via docker.sh)" >&2; exit 1; }
+
+    build_recovery_busybox
+    # Build recovery HTTP API CGI binary (static MIPS musl)
+    "$cc" -Os -ffunction-sections -fdata-sections -Wall -Wextra -Werror \
+        $includes -static -no-pie -nostdlib -Wl,--gc-sections \
+        -L"$sys/lib" "$sys/lib/crt1.o" \
+        "$HERE/initramfs/recovery-api.c" -lc -lgcc -o "$b/recovery-api"
+    "${CROSS}strip" "$b/recovery-api"
+    # Build mtdflash (strict NOR for Hub; Malta test build also allows phram MTD_RAM)
+    local mf_extra=""
+    [ "$mode" = malta ] && mf_extra="-DK6_MALTA_TEST"
+    "$cc" -Os -ffunction-sections -fdata-sections -Wall -Wextra -Werror \
+        $includes $mf_extra -static -no-pie -nostdlib -Wl,--gc-sections \
+        -L"$sys/lib" "$sys/lib/crt1.o" \
+        "$HERE/tools/mtdflash.c" -lc -lgcc -o "$b/recovery-mtdflash"
+    "${CROSS}strip" "$b/recovery-mtdflash"
+
+    cp "$WORK/recovery-busybox" "$b/recovery-busybox"
+    cp "$dropbear_src" "$b/recovery-dropbearmulti"
+    cp "$HERE/initramfs/recovery-init.sh" "$b/recovery-init.sh"
+    cp "$HERE/initramfs/recovery-index.html" "$b/recovery-index.html"
+    printf 'root:x:0:0:root:/root:/bin/sh\n' > "$b/recovery-passwd"
+    printf 'root:x:0:\n' > "$b/recovery-group"
+    printf '/bin/sh\n' > "$b/recovery-shells"
+
+    local list="$b/recovery-initramfs.list"
+    cat > "$list" <<'EOF'
+dir /bin 0755 0 0
+dir /sbin 0755 0 0
+dir /usr 0755 0 0
+dir /usr/bin 0755 0 0
+dir /usr/sbin 0755 0 0
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+nod /dev/null 0666 0 0 c 1 3
+dir /proc 0755 0 0
+dir /sys 0755 0 0
+dir /tmp 0755 0 0
+dir /etc 0755 0 0
+dir /etc/dropbear 0700 0 0
+dir /var 0755 0 0
+dir /var/run 0755 0 0
+dir /root 0700 0 0
+dir /root/.ssh 0700 0 0
+dir /mnt 0755 0 0
+dir /mnt/ro 0755 0 0
+dir /www 0755 0 0
+dir /www/cgi-bin 0755 0 0
+file /init recovery-init.sh 0755 0 0
+file /bin/busybox recovery-busybox 0755 0 0
+file /sbin/mtdflash recovery-mtdflash 0755 0 0
+file /sbin/dropbearmulti recovery-dropbearmulti 0755 0 0
+file /www/index.html recovery-index.html 0644 0 0
+file /www/cgi-bin/api recovery-api 0755 0 0
+file /etc/passwd recovery-passwd 0644 0 0
+file /etc/group recovery-group 0644 0 0
+file /etc/shells recovery-shells 0644 0 0
+EOF
+    local a
+    for a in sh ash test [ echo printf true false cat cp mv rm mkdir rmdir ln ls chmod dd od cut tr head tail grep sed awk wc stat sha256sum sync sleep mount umount df ps kill pidof dmesg setsid wget nc; do
+        echo "slink /bin/$a busybox 0777 0 0" >> "$list"
+    done
+    for a in ifconfig httpd udhcpd reboot halt; do
+        echo "slink /sbin/$a /bin/busybox 0777 0 0" >> "$list"
+    done
+    echo "slink /sbin/dropbear dropbearmulti 0777 0 0" >> "$list"
+    echo "slink /sbin/dropbearkey dropbearmulti 0777 0 0" >> "$list"
+    if [ "$mode" = malta ]; then
+        printf 'malta\n' > "$b/k6-malta-recovery"
+        echo "file /etc/k6-malta-recovery k6-malta-recovery 0444 0 0" >> "$list"
+    fi
+    echo "recovery userspace: busybox=$(stat -c %s "$b/recovery-busybox")B api=$(stat -c %s "$b/recovery-api")B mtdflash=$(stat -c %s "$b/recovery-mtdflash")B dropbear=$(stat -c %s "$b/recovery-dropbearmulti")B"
+}
+
+build_recovery() {
+    prepare_source
+    local b="$WORK/build-recovery"
+    local mk=(make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS")
+    configure "$b" ath79_defconfig -- "$HERE/recovery.config"
+    build_recovery_initramfs "$b" hub
+    "${mk[@]}" vmlinux.bin dtbs > "$b/build.log" 2>&1 ||
+        { grep -n -m 30 -i "error" "$b/build.log" >&2; exit 1; }
+    pack_hub_uimage "$b/arch/mips/boot/vmlinux.bin" "$b/arch/mips/boot/dts/qca/$DTS_RECOVERY.dtb" \
+        "$b/System.map" "Linux-$KVER-recovery" "$OUT_DIR/harmony-hub-recovery.uImage" "$b/kernel-dtb"
+    cp "$b/.config" "$OUT_DIR/harmony-hub-recovery.config"
+    cp "$b/System.map" "$OUT_DIR/harmony-hub-recovery.System.map"
+    cp "$b/arch/mips/boot/dts/qca/$DTS_RECOVERY.dtb" "$OUT_DIR/$DTS_RECOVERY.dtb"
+    local entry size vm
+    entry="0x$(awk '$3 == "kernel_entry" { print $1 }' "$b/System.map")"
+    size=$(stat -c %s "$OUT_DIR/harmony-hub-recovery.uImage")
+    vm=$(stat -c %s "$b/kernel-dtb.bin")
+    echo "harmony-hub-recovery.uImage: $size bytes ($(( (size + 1023) / 1024 )) KiB); mtd2 holds $RECOVERY_SLOT ($((RECOVERY_SLOT - size)) free); vmlinux+dtb $vm bytes, entry $entry"
+    if [ "$size" -gt "$RECOVERY_SLOT" ]; then
+        echo "Error: recovery image exceeds mtd2 ($size > $RECOVERY_SLOT)" >&2
+        exit 2
+    fi
+    echo "FITS Layout R mtd2 (1,728 KiB)"
+}
+
+build_malta_recovery() {
+    prepare_source
+    local b="$WORK/build-malta-recovery"
+    local mk=(make -C "$SRC" O="$b" ARCH=mips CROSS_COMPILE="$CROSS" -j"$JOBS")
+    mkdir -p "$b"
+    # With MODULES=n, Kconfig promotes malta_defconfig's 287 =m entries to =y.
+    # Drop them first so vmlinux-malta-recovery.uImage stays well under mtd2 (1,728 KiB).
+    sed -n -E 's/^(CONFIG_[A-Z0-9_]+)=m$/# \1 is not set/p' \
+        "$SRC/arch/mips/configs/malta_defconfig" > "$b/no-modules.config"
+    configure "$b" malta_defconfig "$b/no-modules.config" -- "$HERE/qemu/malta-recovery.config"
+    build_recovery_initramfs "$b" malta
+    "${mk[@]}" vmlinux > "$b/build.log" 2>&1 ||
+        { grep -n -m 30 -i "error" "$b/build.log" >&2; exit 1; }
+    cp "$b/vmlinux" "$OUT_DIR/vmlinux-malta-recovery"
+    local mload mentry size
+    "${CROSS}objcopy" -O binary -R .reginfo -R .notes -R .note -R .comment -R .mdebug \
+        -R .note.gnu.build-id -S "$b/vmlinux" "$b/vmlinux.bin"
+    xz --format=lzma --lzma1=preset=9e,dict=8MiB -c "$b/vmlinux.bin" > "$b/vmlinux.lzma"
+    python3 - "$b/vmlinux.bin" "$b/vmlinux.lzma" <<'EOF'
+import os, struct, sys
+with open(sys.argv[2], 'r+b') as f:
+    f.seek(5)
+    f.write(struct.pack('<Q', os.path.getsize(sys.argv[1])))
+EOF
+    mload="0x$(awk '$3 == "_text" { print $1 }' "$b/System.map")"
+    mentry="0x$(awk '$3 == "kernel_entry" { print $1 }' "$b/System.map")"
+    mkimage -A mips -O linux -T kernel -C lzma -a "$mload" -e "$mentry" -n "Linux-$KVER-malta-recovery" \
+        -d "$b/vmlinux.lzma" "$OUT_DIR/vmlinux-malta-recovery.uImage" > /dev/null
+    size=$(stat -c %s "$OUT_DIR/vmlinux-malta-recovery.uImage")
+    echo "vmlinux-malta-recovery.uImage: $size bytes; mtd2 holds $RECOVERY_SLOT ($((RECOVERY_SLOT - size)) free)"
+    if [ "$size" -gt "$RECOVERY_SLOT" ]; then
+        echo "Error: Malta recovery uImage exceeds mtd2 ($size > $RECOVERY_SLOT)" >&2
+        exit 2
+    fi
 }
 
 build_hub() {
@@ -551,6 +820,22 @@ EOF
         exit 2
     fi
     package_stage2 "$OUT_DIR/harmony-hub-$TAG.uImage" "$TAG"
+
+    # Also build the Layout R stage-2 uImage from the exact same kernel & verified packs:
+    # drops embedded /rescue/*.ko (mtd2 holds the NCM recovery image) and appends the Layout R DTB.
+    cp "$b/expected-module-sha256" "$set_dir/SHA256SUMS"
+    build_initramfs "$b" "$set_dir" norescue "$dongle_id" "$dongle_pack_id" "$core_pack_id"
+    "${mk[@]}" vmlinux.bin dtbs > "$b/final-link-layout-r.log" 2>&1 ||
+        { tail -n 30 "$b/final-link-layout-r.log" >&2; exit 1; }
+    pack_hub_uimage "$b/arch/mips/boot/vmlinux.bin" "$b/arch/mips/boot/dts/qca/$DTS_LAYOUT_R.dtb" \
+        "$b/System.map" "Linux-$KVER-$TAG-r" "$OUT_DIR/harmony-hub-$TAG-layout-r.uImage" "$b/kernel-dtb-layout-r"
+    cp "$b/arch/mips/boot/dts/qca/$DTS_LAYOUT_R.dtb" "$OUT_DIR/$DTS_LAYOUT_R.$TAG.dtb"
+    dtc -I dtb -O dts -o "$OUT_DIR/$DTS_LAYOUT_R.$TAG.decompiled.dts" "$OUT_DIR/$DTS_LAYOUT_R.$TAG.dtb" 2>/dev/null
+    local rsize rvm
+    rsize=$(stat -c %s "$OUT_DIR/harmony-hub-$TAG-layout-r.uImage")
+    rvm=$(stat -c %s "$b/kernel-dtb-layout-r.bin")
+    echo "harmony-hub-$TAG-layout-r.uImage (norescue): $rsize bytes ($(( (rsize + 1023) / 1024 )) KiB); vmlinux+dtb $rvm bytes"
+    package_stage2 "$OUT_DIR/harmony-hub-$TAG-layout-r.uImage" "$TAG-layout-r"
 }
 
 # Collect stripped modules and the normal supplicant, and identify the
@@ -766,7 +1051,7 @@ EOF
 build_busybox() {
     local tar="$DL/busybox-$BBVER.tar.bz2" b="$WORK/busybox-$BBVER"
     fetch "$BBURL" "$tar" "$BBSHA256"
-    rm -rf "$b" && tar -xjf "$tar" -C "$WORK"
+    rm -rf "$b" && mkdir -p "$b" && tar -xjf "$tar" -C "$b" --strip-components=1
     make -C "$b" CROSS_COMPILE="$CROSS" defconfig > /dev/null
     # static; tc does not build against Linux >= 6.8 headers (CBQ removed), not needed here
     sed -i -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' -e 's/^CONFIG_TC=y/# CONFIG_TC is not set/' \
@@ -781,13 +1066,17 @@ build_busybox() {
 case "${1:-all}" in
     hub) build_supplicant; build_hub; build_mtdflash ;;
     loader|trampoline) build_loader ;;
+    recovery) build_recovery ;;
     malta) build_supplicant; build_malta ;;
     malta-loader) build_malta_loader ;;
+    malta-recovery) build_malta_recovery ;;
     malta-cut) build_supplicant; build_malta cut ;;
     busybox) build_busybox ;;
     mtdflash) build_mtdflash ;;
+    slim-root) bash "$HERE/tools/build-slim-root.sh" ;;
     supplicant) build_supplicant ;;
     qemu-ap) build_supplicant ap ;;
-    all) build_supplicant; build_hub; build_loader; build_malta; build_malta_loader; build_busybox; build_mtdflash ;;
-    *) echo "usage: $0 hub|loader|trampoline|malta|malta-loader|malta-cut|busybox|mtdflash|supplicant|qemu-ap|all" >&2; exit 1 ;;
+    layout-r) build_supplicant; build_hub; build_loader; build_recovery; build_mtdflash; build_malta; build_malta_loader; build_malta_recovery; build_busybox ;;
+    all) build_supplicant; build_hub; build_loader; build_recovery; build_malta; build_malta_loader; build_malta_recovery; build_busybox; build_mtdflash ;;
+    *) echo "usage: $0 hub|loader|trampoline|recovery|malta|malta-loader|malta-recovery|malta-cut|busybox|mtdflash|slim-root|supplicant|qemu-ap|layout-r|all" >&2; exit 1 ;;
 esac

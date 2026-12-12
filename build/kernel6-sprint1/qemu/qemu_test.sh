@@ -1380,6 +1380,409 @@ test_ble() {
     guest_result ble_done "$R/ble-test.log"
 }
 
+# Layout R full-image end-to-end offline proof (REVIEW_FLASH_STORAGE_LAYOUT.md, D6-D8):
+#   mtd0 u-boot   0x000000  64 KiB ro
+#   mtd1 loader   0x010000 960 KiB rw  (6.18 kexec trampoline + 2s button window + mtd2 fallback)
+#   mtd2 recovery 0x100000 1728 KiB rw (6.18 USB CDC-NCM WINNCM + DHCP + httpd API + key-only SSH)
+#   mtd3 root     0x2b0000 2944 KiB rw/ro (slim_root_extra squashfs-xz -b 256K)
+#   mtd4 data     0x590000 5888 KiB rw (JFFS2 persistent overlay upper + Melodious)
+#   mtd5 store    0xb50000 4736 KiB rw (JFFS2 stage-2 norescue + core.sqfs + dongle.sqfs, 512 KiB floor)
+#   mtd6 mfg      0xff0000  64 KiB ro
+test_layout_r() {
+    local loader="$OUT_DIR/vmlinux-malta-loader"
+    local loader_uimg="$OUT_DIR/vmlinux-malta-loader.uImage"
+    local rec_elf="$OUT_DIR/vmlinux-malta-recovery"
+    local rec_uimg="$OUT_DIR/vmlinux-malta-recovery.uImage"
+    local stage2_uimg="$OUT_DIR/vmlinux-malta.uImage"
+    local stage2_tar="$OUT_DIR/qemu-stage2.tar"
+    local slim_root="$OUT_DIR/slim-root-extra.sqfs"
+    local stock_tar="$R/stock-fs.tar"
+    local hub_loader="$OUT_DIR/harmony-hub-loader-layout-r.uImage"
+    local hub_rec="$OUT_DIR/harmony-hub-recovery.uImage"
+    local hub_stage2_tar="$OUT_DIR/k6s2-layout-r-stage2.tar"
+    local hub_core="$OUT_DIR/k6s2-core.sqfs"
+    local hub_dongle="$OUT_DIR/k6s2-dongle.sqfs"
+    local secs="${BOOT_SECONDS:-130}"
+    local stage2_id core_pack_id
+    local MTD_LR="phram.phram=nor,$FLASH_ADDR,16Mi,64ki mtdparts=nor:64k(u-boot)ro,960k(loader),1728k(recovery),2944k(root),5888k(data),4736k(store),64k(mfg)ro"
+    local KARGS_LR="mem=64M console=ttyS1 $MTD_LR rdinit=/init"
+    local KARGS_LR_PREP="$MEMORY $MTD_LR"
+    local LR_LOADER_QEMU=(qemu-system-mips -M malta -cpu 24Kc -m 256 -display none -monitor none
+                          -no-reboot -vga none -kernel "$loader")
+    local LR_REC_QEMU=(qemu-system-mips -M malta -cpu 24Kc -m 256 -display none -monitor none
+                       -no-reboot -vga none -kernel "$rec_elf")
+
+    # Loud prerequisites (never skip)
+    local req
+    for req in "$KERNEL" "$BUSYBOX" "$loader" "$loader_uimg" "$rec_elf" "$rec_uimg" \
+               "$stage2_uimg" "$stage2_tar" "$OUT_DIR/qemu-stage2-id" \
+               "$OUT_DIR/qemu-core.sqfs" "$OUT_DIR/qemu-core-pack-id" \
+               "$slim_root" "$stock_tar" "$OUT_DIR/k6-stage" "$OUT_DIR/mtdflash" \
+               "$hub_loader" "$hub_rec" "$hub_stage2_tar" "$hub_core" "$hub_dongle" \
+               "$OUT_DIR/k6s2-core-pack-id" "$OUT_DIR/k6s2-dongle-pack-id" \
+               "$OUT_DIR/rcS.local" "$OUT_DIR/init.sh" "$OUT_DIR/dropbearmulti" \
+               "$OUT_DIR/busybox-extra" "$OUT_DIR/codex_webui" "$OUT_DIR/plugin-service" \
+               "$OUT_DIR/codex_ble" "$OUT_DIR/usb_port_service.sh" "$OUT_DIR/recovery_ap.sh"; do
+        [ -s "$req" ] || { echo "layout-r: missing prerequisite $req" >&2; return 1; }
+    done
+    [ -n "${HUB1_BACKUP:-}" ] && [ -f "$HUB1_BACKUP/mtd4.bin" ] ||
+        { echo "layout-r: set HUB1_BACKUP to a full Hub 1 flash backup" >&2; return 1; }
+    (cd "$BACKUP" && sha256sum -c --quiet SHA256SUMS.txt) || { echo "layout-r: Hub 2 backup SHA256 mismatch" >&2; exit 1; }
+
+    stage2_id=$(cat "$OUT_DIR/qemu-stage2-id")
+    core_pack_id=$(cat "$OUT_DIR/qemu-core-pack-id")
+
+    local lr_blank="$T/lr-blank.bin" lr_hub_base="$T/lr-hub-base.bin"
+    local lr_staged="$T/lr-staged.bin" lr_boot1="$T/lr-boot1.after"
+    local lr_corrupt="$T/lr-corrupt.bin" lr_missing="$T/lr-missing.bin"
+    local lr_dblcorrupt="$T/lr-dblcorrupt.bin" lr_reflashed="$T/lr-reflashed.bin"
+    local lr_cut_malta="$T/lr-cut-malta.bin" lr_cut_hub="$T/lr-cut-hub.bin"
+    local lr_fr1="$T/lr-fr1.after" hub2_data_tar="$T/lr-hub2-data.tar"
+    local hub1_flash="$T/lr-hub1-stock.bin" hub1_data_img="$T/lr-hub1-data.img"
+    local hub1_data_tar="$T/lr-hub1-data.tar" lr_hub1_out="$T/lr-hub1-budget.bin"
+
+    # 0. Assemble clean 16 MiB Layout R flash images (Malta + real Hub) and Hub 2 data tar.
+    # mtd1 holds harmony-hub-loader-layout-r.uImage (<= 960 KiB) in both images; Malta QEMU boots
+    # vmlinux-malta-loader ELF directly, while Proof 4 verifies U-Boot bootm fallback from a cut
+    # mtd1 into mtd2 on both the real Hub recovery uImage and vmlinux-malta-recovery.uImage.
+    python3 - "$BACKUP" "$hub_loader" "$rec_uimg" "$slim_root" "$lr_blank" \
+               "$hub_loader" "$hub_rec" "$lr_hub_base" "$stock_tar" "$hub2_data_tar" <<'PY'
+import os, sys, tarfile
+
+(backup, m_loader, m_rec, slim_root, out_malta,
+ h_loader, h_rec, out_hub, stock_tar, hub2_data_tar) = sys.argv[1:11]
+
+PARTS = [
+    ('u-boot',   0x000000, 0x010000),
+    ('loader',   0x010000, 0x0f0000),
+    ('recovery', 0x100000, 0x1b0000),
+    ('root',     0x2b0000, 0x2e0000),
+    ('data',     0x590000, 0x5c0000),
+    ('store',    0xb50000, 0x4a0000),
+    ('mfg',      0xff0000, 0x010000),
+]
+assert sum(s for _, _, s in PARTS) == 0x1000000
+for i in range(len(PARTS) - 1):
+    assert PARTS[i][1] + PARTS[i][2] == PARTS[i+1][1], f'gap at {PARTS[i][0]}'
+
+def build_img(loader_path, rec_path, out_path):
+    img = bytearray(b'\xff' * 0x1000000)
+    slots = [
+        ('u-boot',   0x000000, 0x010000, os.path.join(backup, 'mtd0.bin')),
+        ('loader',   0x010000, 0x0f0000, loader_path),
+        ('recovery', 0x100000, 0x1b0000, rec_path),
+        ('root',     0x2b0000, 0x2e0000, slim_root),
+        ('mfg',      0xff0000, 0x010000, os.path.join(backup, 'mtd6.bin')),
+    ]
+    for name, off, limit, path in slots:
+        data = open(path, 'rb').read()
+        assert len(data) <= limit, f'{name}: {len(data)} > {limit}'
+        img[off:off + len(data)] = data
+    with open(out_path, 'wb') as f:
+        f.write(img)
+
+build_img(m_loader, m_rec, out_malta)
+build_img(h_loader, h_rec, out_hub)
+
+# Extract Hub 2's stock data/ tree from stock-fs.tar with leading "data/" stripped.
+with tarfile.open(stock_tar, 'r') as src, tarfile.open(hub2_data_tar, 'w') as dst:
+    for m in src:
+        if m.name == 'data' or not m.name.startswith('data/'):
+            continue
+        rel = m.name[len('data/'):]
+        if not rel:
+            continue
+        fobj = src.extractfile(m) if m.isfile() else None
+        m2 = tarfile.TarInfo(name=rel)
+        m2.type = m.type
+        m2.mode = m.mode
+        m2.uid = m.uid
+        m2.gid = m.gid
+        m2.size = m.size if m.isfile() else 0
+        m2.mtime = m.mtime
+        m2.linkname = m.linkname
+        dst.addfile(m2, fobj)
+print('RESULT lr_images_assembled=OK')
+PY
+
+    lr_fixture_run() { # $1 mode, $2 in_flash, $3 out_flash, $4 name, $5 kargs
+        local mode="$1" inf="$2" outf="$3" name="$4" fkargs="$5"
+        local dir="$T/$name" cpio="$T/$name.cpio"
+        initramfs "$dir" "$HERE/layout_r_fixture.sh" "$cpio" \
+            sh mount umount mkdir rm cp cat grep awk df sync sleep ln realpath mktemp flock \
+            rmdir mv wc sed printf dd sha256sum tar chmod poweroff
+        mkdir -p "$dir/fixture/payload" "$dir/fixture/stage2" "$dir/fixture/packs"
+        printf '%s\n' "$mode" > "$dir/fixture/mode"
+        cp "$OUT_DIR/k6-stage" "$HERE/../tools/stage-stage2.sh" "$HERE/../tools/stage-pack.sh" \
+           "$dir/fixture/"
+        if [ "$mode" = prep-hub2 ]; then
+            cp "$hub2_data_tar" "$dir/fixture/hub2-data.tar"
+            cp "$OUT_DIR/qemu-core.sqfs" "$dir/fixture/packs/core.sqfs"
+            cp "$OUT_DIR/qemu-core-pack-id" "$dir/fixture/expected-pack-id"
+            tar -C "$dir/fixture/stage2" -xf "$stage2_tar"
+            for f in rcS.local init.sh codex_breadcrumb.sh offline_egress_guard.sh hubd_service.sh \
+                     usb_port_service.sh recovery_ap.sh dropbear dropbearkey dropbearmulti \
+                     busybox-extra codex_webui plugin-service codex_ble; do
+                cp "$OUT_DIR/$f" "$dir/fixture/payload/$f"
+            done
+        elif [ "$mode" = budget-hub1 ]; then
+            cp "$hub1_data_tar" "$dir/fixture/hub1-data.tar"
+            cp "$hub_core" "$dir/fixture/packs/core.sqfs"
+            cp "$hub_dongle" "$dir/fixture/packs/dongle.sqfs"
+            cp "$OUT_DIR/k6s2-core-pack-id" "$dir/fixture/expected-core-pack-id"
+            cp "$OUT_DIR/k6s2-dongle-pack-id" "$dir/fixture/expected-dongle-pack-id"
+            tar -C "$dir/fixture/stage2" -xf "$hub_stage2_tar"
+        fi
+        (cd "$dir" && find . | cpio -o -H newc --quiet) > "$cpio"
+        rm -f "$outf"
+        python3 "$HERE/qemu_run.py" --log "$R/$name.log" --seconds 180 \
+            --finish-on "RESULT lr_${mode//-/_}=OK" --pmemsave "$FLASH_ADDR:0x1000000:$outf" -- \
+            "${QEMU[@]}" -serial null -serial stdio -initrd "$cpio" \
+            -device loader,file="$inf",addr=$FLASH_ADDR,force-raw=on -append "$fkargs"
+        guest_result "lr_${mode//-/_}" "$R/$name.log"
+    }
+
+    # Populate Hub 2 Layout R mtd4 (stock data + Melodious + SSH keys) and mtd5 (stage-2 + core.sqfs)
+    lr_fixture_run prep-hub2 "$lr_blank" "$lr_staged" lr-prep-hub2 "$KARGS_LR_PREP"
+
+    # ---- Proof 1: Normal boot (loader -> stage-2 -> slim_root_extra -> Melodious from mtd4) ----
+    rm -f "$lr_boot1"
+    local p1_wait='for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do grep -q "codex init done" /var/volatile/codex-init.log 2>/dev/null && break; sleep 2; done'
+    local p1_slim='test ! -d /lib/modules/2.6.31-g89d565c && test -x /usr/sbin/wpa_supplicant && grep -q " /usr/sbin/wpa_supplicant " /proc/mounts && test -f /ram/codex-wpa3-capable && test -x /usr/bin/hal && test -x /usr/sbin/bluetoothd && test -x /usr/sbin/bccmd && test -x /usr/sbin/hciattach && test -s /lib/firmware/csr8811-a08.psr && test -x /opt/luaworks/luaworks && test -f /opt/lib/luaworks.so && echo RESULT lr_slim_userland=O""K'
+    local p1_mel='grep -q "^overlay / overlay .*upperdir=/data/upper" /proc/mounts && grep -q "codex init done" /var/volatile/codex-init.log && pidof codex_webui >/dev/null && pidof plugin-service >/dev/null && pidof dropbear >/dev/null && /data/codex/bin/busybox-extra wget -q -O - http://127.0.0.1:8080/ >/dev/null && echo RESULT lr_melodious_running=O""K'
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof1-normal.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT lr_proof1_done=OK" \
+        --send '+18:\r' \
+        --send "+20:$p1_wait; $p1_slim\r" \
+        --send "+24:$p1_mel; echo RESULT lr_proof1_done=O\"\"K\r" \
+        --pmemsave "$FLASH_ADDR:0x1000000:$lr_boot1" -- \
+        "${LR_LOADER_QEMU[@]}" -nic none -serial null -serial stdio \
+        -device loader,file="$lr_staged",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+    grep -aF "k6-loader: verified active stage-2 $stage2_id" "$R/lr-proof1-normal.log"
+    grep -aF "core pack $core_pack_id verified by SHA-256 and mounted read-only" "$R/lr-proof1-normal.log"
+    grep -aF "handing over to stock /sbin/init" "$R/lr-proof1-normal.log"
+    guest_result lr_slim_userland "$R/lr-proof1-normal.log"
+    guest_result lr_melodious_running "$R/lr-proof1-normal.log"
+    guest_result lr_proof1_done "$R/lr-proof1-normal.log"
+    python3 - "$lr_staged" "$lr_boot1" <<'PY' | tee -a "$R/lr-proof1-normal.log"
+import sys
+a, b = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
+parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0x1b0000), (0x2b0000, 0x2e0000),
+         (0x590000, 0x5c0000), (0xb50000, 0x4a0000), (0xff0000, 0x10000)]
+changed = [i for i, (o, s) in enumerate(parts) if a[o:o+s] != b[o:o+s]]
+assert changed == [4], f'Proof 1 changed unexpected partitions: {changed}'
+print('RESULT lr_proof1_only_mtd4_changed=OK')
+PY
+
+    # ---- Proof 2: Corrupt / Missing stage-2 + 2s button window -> mtd2 recovery; double-corrupt -> fault_halt ----
+    lr_fixture_run corrupt-stage2 "$lr_boot1" "$lr_corrupt" lr-corrupt-stage2 "$KARGS_LR_PREP"
+    lr_fixture_run missing-stage2 "$lr_boot1" "$lr_missing" lr-missing-stage2 "$KARGS_LR_PREP"
+
+    # 2a. Corrupt stage-2 -> loader kexecs mtd2 recovery; verify configfs WINNCM, 192.168.76.1,
+    #     udhcpd, httpd, zero MTD mounts, and key-only Dropbear SSH login (and refusal without key).
+    local p2_chk='! grep -q "mtdblock" /proc/mounts && echo RESULT lr_rec_zero_mtd=O""K; G=/sys/kernel/config/usb_gadget/harmony; [ "$(cat $G/os_desc/use)" = "1" ] && [ "$(cat $G/os_desc/qw_sign)" = "MSFT100" ] && [ "$(cat $G/functions/ncm.usb0/os_desc/interface.ncm/compatible_id)" = "WINNCM" ] && echo RESULT lr_rec_winncm=O""K; ifconfig eth0 | grep -q "192.168.76.1" && pidof udhcpd >/dev/null && pidof httpd >/dev/null && pidof dropbearmulti >/dev/null && ps | grep -q "[d]ropbear -s -g" && echo RESULT lr_rec_services=O""K; mount -t jffs2 -o ro /dev/mtdblock4 /mnt/ro && ([ -f /mnt/ro/upper/.qemu-client-key ] && cp /mnt/ro/upper/.qemu-client-key /tmp/ck || cp /mnt/ro/.qemu-client-key /tmp/ck) && umount /mnt/ro && /sbin/dropbearmulti dbclient -y -y -i /tmp/ck root@192.168.76.1 "echo RESULT lr_rec_ssh_key=O\"\"K"; /sbin/dropbearmulti dropbearkey -t ed25519 -f /tmp/badk >/dev/null 2>&1 && ! /sbin/dropbearmulti dbclient -y -y -i /tmp/badk root@192.168.76.1 true </dev/null >/dev/null 2>&1 && echo RESULT lr_rec_ssh_badkey_refused=O""K; echo RESULT lr_proof2a_done=O""K'
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof2a-corrupt.log" --seconds 90 \
+        --expect "recovery ready" --finish-on "RESULT lr_proof2a_done=OK" \
+        --send '+2:\r' --send "+4:$p2_chk\r" -- \
+        "${LR_LOADER_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2 -device pcnet,netdev=n0,romfile= \
+        -serial null -serial stdio \
+        -device loader,file="$lr_corrupt",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+    grep -aF "no valid stage-2 kernel on store; falling back to mtd2 recovery" "$R/lr-proof2a-corrupt.log"
+    grep -aF "k6-recovery: Layout R mtd2 USB CDC-NCM recovery starting" "$R/lr-proof2a-corrupt.log"
+    grep -aF "k6-recovery: key-only Dropbear SSH listening on :22 (keys from mtd4)" "$R/lr-proof2a-corrupt.log"
+    guest_result lr_rec_zero_mtd "$R/lr-proof2a-corrupt.log"
+    guest_result lr_rec_winncm "$R/lr-proof2a-corrupt.log"
+    guest_result lr_rec_services "$R/lr-proof2a-corrupt.log"
+    guest_result lr_rec_ssh_key "$R/lr-proof2a-corrupt.log"
+    guest_result lr_rec_ssh_badkey_refused "$R/lr-proof2a-corrupt.log"
+
+    # 2b. Missing stage-2 -> loader kexecs mtd2 recovery
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof2b-missing.log" --seconds 60 \
+        --finish-on "recovery ready" -- \
+        "${LR_LOADER_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2 -device pcnet,netdev=n0,romfile= \
+        -serial null -serial stdio \
+        -device loader,file="$lr_missing",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+    grep -aF "falling back to mtd2 recovery" "$R/lr-proof2b-missing.log"
+    grep -aF "k6-recovery: Layout R mtd2 USB CDC-NCM recovery starting" "$R/lr-proof2b-missing.log"
+    echo "RESULT lr_proof2b_missing_to_recovery=OK"
+
+    # 2c. 2-second button window (on healthy flash) -> loader kexecs mtd2 recovery
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof2c-button.log" --seconds 60 \
+        --finish-on "recovery ready" -- \
+        "${LR_LOADER_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2 -device pcnet,netdev=n0,romfile= \
+        -serial null -serial stdio \
+        -device loader,file="$lr_boot1",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR k6.test_button=1"
+    grep -aF "Pair button pressed during 2 s loader window" "$R/lr-proof2c-button.log"
+    grep -aF "k6-recovery: Layout R mtd2 USB CDC-NCM recovery starting" "$R/lr-proof2c-button.log"
+    echo "RESULT lr_proof2c_button_window=OK"
+
+    # 2d. Double-corrupt (corrupt stage-2 + bit flip in mtd2 recovery) -> red-LED fault_halt, zero panic
+    python3 - "$lr_corrupt" "$lr_dblcorrupt" <<'PY'
+import sys
+d = bytearray(open(sys.argv[1], 'rb').read())
+d[0x100000 + 256] ^= 0xFF
+open(sys.argv[2], 'wb').write(d)
+PY
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof2d-doublecorrupt.log" --seconds 20 \
+        --expect "entering safe fault halt" -- \
+        "${LR_LOADER_QEMU[@]}" -nic none -serial null -serial stdio \
+        -device loader,file="$lr_dblcorrupt",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+    grep -aF "ERROR: both stage-2 and mtd2 recovery failed verification" "$R/lr-proof2d-doublecorrupt.log"
+    grep -aF "entering safe fault halt" "$R/lr-proof2d-doublecorrupt.log"
+    ! grep -aq "Kernel panic" "$R/lr-proof2d-doublecorrupt.log"
+    echo "RESULT lr_proof2d_doublecorrupt_halt=OK"
+
+    # ---- Proof 3: Recovery HTTP API flashes stage-2 -> normal boot; blank mtd4 HTTP works + /reboot ----
+    rm -f "$lr_reflashed"
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof3a-http-flash.log" --seconds 120 \
+        --expect "recovery ready" \
+        --exec-on-expect "python3 '$HERE/layout_r_http_client.py' --port 18080 --mode full --no-reboot --stage2 '$stage2_uimg' --sqfs '$slim_root' | tee '$R/lr-proof3a-client.log'" \
+        --pmemsave "$FLASH_ADDR:0x1000000:$lr_reflashed" -- \
+        "${LR_LOADER_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2,hostfwd=tcp:127.0.0.1:18080-192.168.76.1:80 \
+        -device pcnet,netdev=n0,romfile= -serial null -serial stdio \
+        -device loader,file="$lr_corrupt",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+    guest_result rec_http_page "$R/lr-proof3a-client.log"
+    guest_result rec_http_status "$R/lr-proof3a-client.log"
+    guest_result rec_http_guards "$R/lr-proof3a-client.log"
+    guest_result rec_http_flash_stage2 "$R/lr-proof3a-client.log"
+
+    # 3b. Cold-boot loader on the recovery-flashed image -> normal boot + Melodious running!
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof3b-postflash.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT lr_proof3b_done=OK" \
+        --send '+18:\r' \
+        --send "+20:$p1_wait; $p1_mel; echo RESULT lr_proof3b_done=O\"\"K\r" -- \
+        "${LR_LOADER_QEMU[@]}" -nic none -serial null -serial stdio \
+        -device loader,file="$lr_reflashed",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+    grep -aF "k6-loader: verified active stage-2 $stage2_id" "$R/lr-proof3b-postflash.log"
+    guest_result lr_melodious_running "$R/lr-proof3b-postflash.log"
+    guest_result lr_proof3b_done "$R/lr-proof3b-postflash.log"
+
+    # 3c. Blank mtd4 & mtd5 (no SSH keys anywhere): SSH disabled_no_keys, HTTP 200, POST /reboot works!
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof3c-nokeys.log" --seconds 60 \
+        --expect "recovery ready" \
+        --exec-on-expect "python3 '$HERE/layout_r_http_client.py' --port 18081 --mode no-keys | tee '$R/lr-proof3c-client.log'" \
+        --finish-on "reboot: Restarting system" -- \
+        "${LR_LOADER_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2,hostfwd=tcp:127.0.0.1:18081-192.168.76.1:80 \
+        -device pcnet,netdev=n0,romfile= -serial null -serial stdio \
+        -device loader,file="$lr_blank",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+    guest_result rec_nokeys_http_ok "$R/lr-proof3c-client.log"
+    guest_result rec_http_reboot "$R/lr-proof3c-client.log"
+    grep -aF "reboot: Restarting system" "$R/lr-proof3c-nokeys.log"
+    echo "RESULT lr_proof3c_reboot_verified=OK"
+
+    # ---- Proof 4: Cut mtd1 write -> U-Boot bootm 0x9f010000 ; bootm 0x9f100000 falls into mtd2 recovery ----
+    python3 - "$lr_boot1" "$lr_cut_malta" "$lr_hub_base" "$lr_cut_hub" <<'PY'
+import sys
+for src, dst in ((sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])):
+    d = bytearray(open(src, 'rb').read())
+    # Cut header-last mtd1 write: eraseblock 0 (0x010000..0x020000) erased to 0xFF, tail intact.
+    d[0x010000:0x020000] = b'\xff' * 0x10000
+    open(dst, 'wb').write(d)
+PY
+    echo "=== U-Boot bootm fallback simulation on REAL Hub 16 MiB Layout R image (cut mtd1) ==="
+    python3 "$HERE/uboot_bootm_sim.py" --flash "$lr_cut_hub" --expect-slot 2 | tee "$R/lr-proof4-uboot-hub.log"
+    guest_result uboot_sim "$R/lr-proof4-uboot-hub.log"
+    echo "=== U-Boot bootm fallback simulation on Malta 16 MiB Layout R image (cut mtd1) ==="
+    python3 "$HERE/uboot_bootm_sim.py" --flash "$lr_cut_malta" --expect-slot 2 | tee "$R/lr-proof4-uboot-malta.log"
+    guest_result uboot_sim "$R/lr-proof4-uboot-malta.log"
+    # Boot the winning mtd2 recovery kernel directly on the cut-mtd1 16 MiB flash image.
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof4-recboot.log" --seconds 60 \
+        --finish-on "recovery ready" -- \
+        "${LR_REC_QEMU[@]}" -netdev user,id=n0,net=192.168.76.0/24,host=192.168.76.2 -device pcnet,netdev=n0,romfile= \
+        -serial null -serial stdio \
+        -device loader,file="$lr_cut_malta",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+    grep -aF "k6-recovery: Layout R mtd2 USB CDC-NCM recovery starting" "$R/lr-proof4-recboot.log"
+    echo "RESULT lr_proof4_cut_mtd1_to_recovery=OK"
+
+    # ---- Proof 5: Factory reset erases ONLY mtd4, zero collision with 2s loader button window ----
+    rm -f "$lr_fr1"
+    local gone='test ! -e /k6-factory-reset-marker && test ! -e /data/k6-factory-reset-marker && test ! -e /data/upper/k6-factory-reset-marker'
+    # Include k6.test_button=1 alongside factoryreset to prove cold-boot Pair hold stays factoryreset
+    # and NEVER triggers the 2s loader recovery window.
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof5-fr1.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT lr_fr1_done=OK" \
+        --send '+18:\r' \
+        --send "+20:$gone && echo RESULT lr_fr1_done=O\"\"K\r" \
+        --pmemsave "$FLASH_ADDR:0x1000000:$lr_fr1" -- \
+        "${LR_LOADER_QEMU[@]}" -nic none -serial null -serial stdio \
+        -device loader,file="$lr_boot1",addr=$FLASH_ADDR,force-raw=on \
+        -append "$KARGS_LR factoryreset k6.test_button=1"
+    grep -aF "factory reset requested at boot: erasing data (mtd4) only" "$R/lr-proof5-fr1.log"
+    grep -aF "factory reset done; booting into a fresh 6.18 install" "$R/lr-proof5-fr1.log"
+    ! grep -aq "booting mtd2 recovery" "$R/lr-proof5-fr1.log"
+    guest_result lr_fr1_done "$R/lr-proof5-fr1.log"
+    python3 - "$lr_boot1" "$lr_fr1" <<'PY' | tee -a "$R/lr-proof5-fr1.log"
+import sys
+a, b = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
+parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0x1b0000), (0x2b0000, 0x2e0000),
+         (0x590000, 0x5c0000), (0xb50000, 0x4a0000), (0xff0000, 0x10000)]
+changed = [i for i, (o, s) in enumerate(parts) if a[o:o+s] != b[o:o+s]]
+assert changed == [4], f'Factory reset changed unexpected partitions: {changed}'
+print('RESULT lr_proof5_only_mtd4_changed=OK')
+PY
+    # Ordinary reboot after factory reset must boot cleanly into fresh 6.18.
+    python3 "$HERE/qemu_run.py" --log "$R/lr-proof5-fr2.log" --seconds "$secs" \
+        --expect "handing over to stock /sbin/init" --finish-on "RESULT lr_fr2_done=OK" \
+        --send '+18:\r' --send "+20:$gone && echo RESULT lr_fr2_done=O\"\"K\r" -- \
+        "${LR_LOADER_QEMU[@]}" -nic none -serial null -serial stdio \
+        -device loader,file="$lr_fr1",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
+    grep -aF "k6-loader: verified active stage-2 $stage2_id" "$R/lr-proof5-fr2.log"
+    ! grep -aq "booting mtd2 recovery\|entering safe fault halt\|Kernel panic" "$R/lr-proof5-fr2.log"
+    guest_result lr_fr2_done "$R/lr-proof5-fr2.log"
+
+    # ---- Proof 6: Full Hub 1 free-space budget across ALL 7 partitions + real 512 KiB reserve ----
+    cat "$HUB1_BACKUP"/mtd{0,1,2,3,4,5,6}.bin > "$hub1_flash"
+    [ "$(stat -c %s "$hub1_flash")" = 16777216 ] || { echo "Error: Hub 1 flash image is not 16 MB" >&2; return 1; }
+    local h1dir="$T/lr-h1-ext" h1cpio="$T/lr-h1-ext.cpio"
+    initramfs "$h1dir" "$HERE/layout_r_fixture.sh" "$h1cpio" \
+        sh mount umount mkdir rm cp cat grep awk df sync sleep tar poweroff
+    mkdir -p "$h1dir/fixture"
+    printf 'extract-hub1-data\n' > "$h1dir/fixture/mode"
+    (cd "$h1dir" && find . | cpio -o -H newc --quiet) > "$h1cpio"
+    rm -f "$hub1_data_img" "$hub1_data_tar" && truncate -s 16M "$hub1_data_img"
+    timeout 180 "${QEMU[@]}" -serial stdio -initrd "$h1cpio" \
+        -device loader,file="$hub1_flash",addr=$FLASH_ADDR,force-raw=on \
+        -drive file="$hub1_data_img",format=raw,if=ide,index=0 \
+        -append "$KARGS rdinit=/init" < /dev/null | tee "$R/lr-hub1-extract.log"
+    guest_result lr_extract_hub1 "$R/lr-hub1-extract.log"
+    python3 - "$hub1_data_img" "$hub1_data_tar" <<'PY'
+import sys, tarfile
+with tarfile.open(sys.argv[1]) as src, tarfile.open(sys.argv[2], 'w') as dst:
+    for m in src:
+        dst.addfile(m, src.extractfile(m) if m.isfile() else None)
+PY
+
+    lr_fixture_run budget-hub1 "$lr_hub_base" "$lr_hub1_out" lr-budget-hub1 "$KARGS_LR_PREP"
+    guest_result hub1_lr_dongle_on_store "$R/lr-budget-hub1.log"
+    python3 - "$BACKUP" "$HUB1_BACKUP" "$hub_loader" "$hub_rec" "$slim_root" "$R/lr-budget-hub1.log" <<'PY' | tee "$R/lr-hub1-budget-summary.txt"
+import os, re, sys
+b2, b1, loader, rec, root, logp = sys.argv[1:7]
+log = open(logp, errors='replace').read()
+def getv(k):
+    m = re.search(rf'^RESULT {k}=([0-9]+)', log, re.M)
+    return int(m.group(1)) if m else -1
+mtd0_used = os.path.getsize(os.path.join(b1, 'mtd0.bin'))
+mtd1_used = os.path.getsize(loader)
+mtd2_used = os.path.getsize(rec)
+mtd3_used = os.path.getsize(root)
+mtd6_used = os.path.getsize(os.path.join(b1, 'mtd6.bin'))
+m4_used, m4_avail = getv('hub1_lr_mtd4_used_kib'), getv('hub1_lr_mtd4_avail_kib')
+m5_clean = getv('lr_mtd5_clean_avail_kib')
+m5_s2_u, m5_s2_a = getv('lr_mtd5_after_stage2_used_kib'), getv('lr_mtd5_after_stage2_avail_kib')
+m5_c_u, m5_c_a = getv('lr_mtd5_after_core_used_kib'), getv('lr_mtd5_after_core_avail_kib')
+m5_d_u, m5_d_a = getv('lr_mtd5_with_dongle_used_kib'), getv('lr_mtd5_with_dongle_avail_kib')
+print("=== Layout R Full Hub 1 Free-Space Budget (all 7 partitions) ===")
+print(f"mtd0 u-boot    64 KiB (0x000000): {mtd0_used:7d} B used, {65536 - mtd0_used:7d} B free (stock ro)")
+print(f"mtd1 loader   960 KiB (0x010000): {mtd1_used:7d} B used, {983040 - mtd1_used:7d} B free ({(983040 - mtd1_used)/1024:.1f} KiB)")
+print(f"mtd2 recovery 1728 KiB (0x100000): {mtd2_used:7d} B used, {1769472 - mtd2_used:7d} B free ({(1769472 - mtd2_used)/1024:.1f} KiB)")
+print(f"mtd3 root     2944 KiB (0x2b0000): {mtd3_used:7d} B used, {3014656 - mtd3_used:7d} B free ({(3014656 - mtd3_used)/1024:.1f} KiB)")
+print(f"mtd4 data     5888 KiB (0x590000): {m4_used:4d} KiB used, {m4_avail:4d} KiB free (Hub 1 full config)")
+print(f"mtd5 store    4736 KiB (0xb50000): clean {m5_clean} KiB -> +stage2 {m5_s2_u}/{m5_s2_a} KiB -> +core {m5_c_u}/{m5_c_a} KiB -> +dongle {m5_d_u}/{m5_d_a} KiB free")
+print(f"mtd6 mfg       64 KiB (0xff0000): {mtd6_used:7d} B used, {65536 - mtd6_used:7d} B free (stock ro)")
+PY
+    echo "RESULT layout_r_all=OK"
+}
+
 case "${1:-all}" in
     ble) test_ble ;;
     hal) test_hal ;;
@@ -1398,6 +1801,7 @@ case "${1:-all}" in
     factoryreset) test_factoryreset ;;
     pack) test_pack ;;
     budget) test_budget ;;
+    layout-r) test_layout_r ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|factoryreset|pack|budget|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|factoryreset|pack|budget|layout-r|all" >&2; exit 1 ;;
 esac
