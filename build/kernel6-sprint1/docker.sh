@@ -21,7 +21,7 @@ mkdir -p "$DL" "$HERE/out"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 if [ -d "$REPO_ROOT/payload/scripts" ]; then
     for f in usb_port_service.sh recovery_ap.sh init.sh rcS.local dropbear dropbearkey \
-             codex_breadcrumb.sh offline_egress_guard.sh hubd_service.sh; do
+             codex_breadcrumb.sh offline_egress_guard.sh hubd_service.sh matter_usb.sh; do
         [ -f "$REPO_ROOT/payload/scripts/$f" ] || { echo "docker.sh: missing staged input $REPO_ROOT/payload/scripts/$f" >&2; exit 1; }
         cp "$REPO_ROOT/payload/scripts/$f" "$HERE/out/$f"
     done
