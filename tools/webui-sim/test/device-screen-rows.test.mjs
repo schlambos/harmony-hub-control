@@ -4,11 +4,13 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { saveDeviceScreenRows } from "../public/js/api.js";
 import {
   deviceScreenRowEdits,
   deviceScreenRowError,
   deviceScreenRows,
+  touchScreenState,
 } from "../public/js/views/ir-model.js";
 import {
   SCREEN_ICONS,
@@ -92,6 +94,20 @@ describe("device-screen rows", () => {
     assert.match(deviceScreenRowError([{ ...rows[0], text: "a\nb" }]), /can't show/);
   });
 
+  /* A Home Assistant device's screen is "managed" (it follows the HA push),
+     but the hub accepts row edits for it (#310 finding 2), so the device
+     menu offers Remote screen rows whenever such a device has a screen. */
+  it("a managed HA device with a screen offers its rows to the menu", () => {
+    const c = config();
+    c.deviceList.DevicesWithFeatures[0].Device.AutoDetectedDevice = { Id: "melodious-ha-100" };
+    assert.equal(touchScreenState(c, "100"), "managed");
+    assert.ok(deviceScreenRows(c, "100").length > 0);
+    const view = readFileSync(new URL("../public/js/views/devices.js", import.meta.url), "utf8");
+    const items = view.slice(view.indexOf("function touchScreenItems"), view.indexOf("async function openDeviceMenu"));
+    assert.match(items, /screen === "managed" && deviceScreenRows\(hub\.state\.config, d\.id\)\.length/);
+    assert.match(items, /id: "screen-rows", label: "Remote screen rows"/);
+  });
+
   it("posts the rows and detects an older hub", async (t) => {
     const posts = [];
     let reply = { ok: true, rowsEdited: true, changed: true };
@@ -119,6 +135,10 @@ describe("on-screen button icons", () => {
     assert.equal(screenIcon(195).mark, "HOME");
     assert.equal(screenIcon(238), null);
     assert.equal(screenIcon(999), null);
+    // 215 corrected by its maker (#310): an open clapperboard behind a pair
+    // of music notes, not notes with rays.
+    assert.equal(screenIcon(215).name, "Clapperboard and music notes");
+    assert.match(screenIconTile(215), /rotate\(-28 17 24\)/);
   });
 
   it("searches by id and by name", () => {
