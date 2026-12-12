@@ -18,6 +18,8 @@
 # IPv6 is handled by offline_egress_guard.sh (link-local/multicast only), not
 # here.
 
+OFF_MARKER=${MATTER_OFF_MARKER:-/etc/melodious-off}
+[ -f "$OFF_MARKER" ] && exit 0
 PATH=${MATTER_PATH:-/data/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
 export PATH
 LOG=${MATTER_LOG:-/var/volatile/codex-init.log}
