@@ -88,6 +88,96 @@ export const SCREEN_PROVISIONING_STEPS = [
   "If it still stays on the setup screen, typically a remote set up with another hub or flashed with other firmware and reverted, factory-reset it: hold Off and Menu together for about 20 seconds until the reset screen, restart it with the 15-second Off hold, pair again, then put it on the charger.",
 ];
 
+/* The skins the shared screen-remote firmware ships, and the one step a
+   newly paired screen remote cannot skip: it only asks the hub for its
+   setup a few seconds after charger power arrives. The pairing flow shows
+   CRADLE_STEP at the moment the remote pairs, not behind a page of help
+   text most people never open (#296, #422, #278). */
+export const SCREEN_SKIN_IDS = [99, 100, 102, 105, 108, 111, 112];
+export const CRADLE_STEP =
+  "Put the remote on its charging cradle now. It asks the hub for its setup a few seconds after it feels charger power. If the remote is already on the charger, lift it off first, then set it back on so it feels the power arrive.";
+export const ACCOUNT_CONFLICT_STEP =
+  "If the remote shows \"An account conflict between your Harmony Remote and hub has been detected\", factory-reset it: hold Off and Menu together for about 20 seconds until the reset screen, restart it with the 15-second Off hold, pair it again, then set it on the charger.";
+export const REMOTE_FIRMWARE_NOTE =
+  "Melodious does not update remote firmware. Old remote firmware can stop the first sync, and only Logitech software can update it.";
+
+/** A parsed remote that takes its setup from the hub only on charger power. */
+export function isScreenRemote(remote) {
+  return remote?.role === "screen";
+}
+
+/** Screen remotes a pairing window just added. */
+export function addedScreenRemotes(outcome) {
+  return (outcome?.added ?? []).filter(isScreenRemote);
+}
+
+/** Screen remotes whose first sync this page should walk the user through. */
+function syncRemotes(outcome) {
+  const added = addedScreenRemotes(outcome);
+  if (added.length) return added;
+  if (outcome?.status === "already") return (outcome.remotes ?? []).filter(isScreenRemote);
+  return added;
+}
+
+/**
+ * What to show right after a screen remote pairs, from the diagnostics
+ * verdict the hub computes while its capture runs (#427), or null when no
+ * screen remote just paired. Kinds: "cradle" (put it on the cradle),
+ * "waiting" (capture running, no request seen yet), "syncing", "done",
+ * "conflict" (account conflict), "next" (never asked or stopped early)
+ * and "error" (the hub's own verdict text, already plain).
+ */
+export function firstSyncGuidance(outcome, snapshot) {
+  if (!syncRemotes(outcome).length) return null;
+  const code = snapshot?.verdict?.code;
+  switch (code) {
+    case "completed":
+      return {
+        kind: "done",
+        title: "Setup and sync completed",
+        text: "The remote asked the hub for its setup, received it and finished syncing. It is ready to use.",
+      };
+    case "syncing":
+      return {
+        kind: "syncing",
+        title: "Syncing…",
+        text: "The remote asked the hub for its setup and is syncing now. Leave it on the cradle near the hub.",
+      };
+    case "waiting":
+    case "waiting_for_sync":
+      return {
+        kind: "waiting",
+        title: "Waiting for the remote",
+        text: `${CRADLE_STEP} This page watches for its setup request and updates by itself.`,
+      };
+    case "account_conflict":
+      return { kind: "conflict", title: "Account conflict", text: ACCOUNT_CONFLICT_STEP };
+    case "never_asked":
+      return {
+        kind: "next",
+        title: "The remote has not asked yet",
+        text: `Make sure the cradle has power and the remote is close to the hub. Hold Off for about 15 seconds to restart the remote, then set it back on the cradle. ${REMOTE_FIRMWARE_NOTE}`,
+      };
+    case "stopped_before_sync":
+    case "sync_unfinished":
+      return {
+        kind: "next",
+        title: "The sync did not finish",
+        text: `Keep the remote close to the hub, hold Off for about 15 seconds to restart it, then set it back on the cradle. ${REMOTE_FIRMWARE_NOTE}`,
+      };
+    case "hub_state_invalid":
+    case "fetch_failed":
+    case "no_screen_remote":
+      return {
+        kind: "error",
+        title: String(snapshot?.verdict?.title || "Setup did not finish"),
+        text: String(snapshot?.verdict?.detail || ""),
+      };
+    default:
+      return { kind: "cradle", title: "Put the remote on its cradle", text: CRADLE_STEP };
+  }
+}
+
 function remoteKind(equadId, skinId = "") {
   const id = String(equadId ?? "");
   const kind = KINDS[id] ?? { name: `Unknown remote (EquadID ${id || "?"})`, short: "remote", role: "other" };
@@ -258,6 +348,7 @@ export function pairedMessage(outcome) {
   if (outcome.replaced?.length) {
     lines.push(`It replaced the older ${outcome.replaced.map((r) => `${r.short} in slot ${r.slot}`).join(", ")}.`);
   }
+  if (addedScreenRemotes(outcome).length) lines.push(CRADLE_STEP);
   return lines.join(" ");
 }
 

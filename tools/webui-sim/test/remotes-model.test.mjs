@@ -8,6 +8,13 @@ import {
   PAIRING_STEPS,
   RF_SLOTS,
   SCREEN_PROVISIONING_STEPS,
+  SCREEN_SKIN_IDS,
+  ACCOUNT_CONFLICT_STEP,
+  CRADLE_STEP,
+  REMOTE_FIRMWARE_NOTE,
+  addedScreenRemotes,
+  firstSyncGuidance,
+  isScreenRemote,
   activityButtonsSaveOutcome,
   buildActivityButtonsMapList,
   buildDiagnosticsReport,
@@ -464,6 +471,86 @@ describe("pairedMessage", () => {
     assert.match(pairedMessage(pairOutcome({ ...same, pair: pairReply(1, "16414") })), /already paired/);
     assert.equal(pairedMessage(pairOutcome({ ...same, pair: JSON.stringify({ id: 1, code: 500 }) })), "");
     assert.equal(pairedMessage(null), "");
+  });
+  it("tells a screen remote to go on its cradle right away", () => {
+    const outcome = pairOutcome({ before: rfInfo([SMART]), after: rfInfo([SMART, TOUCH]), pair: pairReply(2, "16417") });
+    const message = pairedMessage(outcome);
+    assert.match(message, /Harmony Touch paired in slot 2\./);
+    assert.match(message, /Put the remote on its charging cradle now\./);
+    assert.match(message, /asks the hub for its setup a few seconds after it feels charger power/);
+  });
+});
+
+describe("first sync guidance", () => {
+  const screenOutcome = () => pairOutcome({ before: rfInfo([SMART]), after: rfInfo([SMART, TOUCH]), pair: pairReply(2, "16417") });
+  const noScreenOutcome = () => pairOutcome({ before: rfInfo([TOUCH]), after: rfInfo([TOUCH, NEW_SMART]), pair: pairReply(3, "16414") });
+  const snap = (code) => ({ verdict: { code, title: "Hub title", detail: "Hub detail." }, capture: { state: code ? "running" : "idle" } });
+
+  it("knows the seven screen skins", () => {
+    assert.deepEqual(SCREEN_SKIN_IDS, [99, 100, 102, 105, 108, 111, 112]);
+    assert.equal(isScreenRemote({ role: "screen", skinId: "111" }), true);
+    assert.equal(isScreenRemote({ role: "no-screen", skinId: "0" }), false);
+    assert.deepEqual(addedScreenRemotes(screenOutcome()).map((r) => r.short), ["Touch"]);
+    assert.deepEqual(addedScreenRemotes(noScreenOutcome()), []);
+  });
+
+  it("stays quiet when no screen remote just paired", () => {
+    assert.equal(firstSyncGuidance(noScreenOutcome(), snap("syncing")), null);
+    assert.equal(firstSyncGuidance(null, null), null);
+    assert.equal(firstSyncGuidance({}, null), null);
+  });
+
+  it("starts with the cradle step before any capture verdict", () => {
+    for (const snapshot of [null, undefined, {}, snap("ready")]) {
+      const guidance = firstSyncGuidance(screenOutcome(), snapshot);
+      assert.equal(guidance.kind, "cradle");
+      assert.match(guidance.text, /^Put the remote on its charging cradle now\./);
+      assert.match(guidance.text, /lift it off first/);
+    }
+  });
+
+  it("follows the diagnostics verdict while the capture runs", () => {
+    assert.equal(firstSyncGuidance(screenOutcome(), snap("waiting")).kind, "waiting");
+    assert.equal(firstSyncGuidance(screenOutcome(), snap("waiting_for_sync")).kind, "waiting");
+    const syncing = firstSyncGuidance(screenOutcome(), snap("syncing"));
+    assert.equal(syncing.kind, "syncing");
+    assert.equal(syncing.title, "Syncing…");
+    assert.match(syncing.text, /is syncing now/);
+    assert.equal(firstSyncGuidance(screenOutcome(), snap("completed")).kind, "done");
+  });
+
+  it("says what to do for an account conflict", () => {
+    const guidance = firstSyncGuidance(screenOutcome(), snap("account_conflict"));
+    assert.equal(guidance.kind, "conflict");
+    assert.match(guidance.text, /account conflict between your Harmony Remote and hub/);
+    assert.match(guidance.text, /Factory-reset it|factory-reset it/);
+    assert.match(guidance.text, /Off and Menu together for about 20 seconds/);
+    assert.match(ACCOUNT_CONFLICT_STEP, /pair it again/);
+  });
+
+  it("gives the next step and the firmware note when the remote never asks", () => {
+    for (const code of ["never_asked", "stopped_before_sync", "sync_unfinished"]) {
+      const guidance = firstSyncGuidance(screenOutcome(), snap(code));
+      assert.equal(guidance.kind, "next", code);
+      assert.match(guidance.text, /cradle/);
+      assert.match(guidance.text, /Melodious does not update remote firmware/);
+    }
+    assert.match(REMOTE_FIRMWARE_NOTE, /does not update remote firmware/);
+    assert.match(CRADLE_STEP, /charging cradle now/);
+  });
+
+  it("passes hub verdict text through for hub-side failures", () => {
+    const guidance = firstSyncGuidance(screenOutcome(), snap("hub_state_invalid"));
+    assert.equal(guidance.kind, "error");
+    assert.equal(guidance.title, "Hub title");
+    assert.equal(guidance.text, "Hub detail.");
+  });
+
+  it("also guides a screen remote that kept its slot", () => {
+    const same = { before: rfInfo([TOUCH]), after: rfInfo([TOUCH]), pair: pairReply(2, "16417") };
+    const outcome = pairOutcome(same);
+    assert.equal(outcome.status, "already");
+    assert.equal(firstSyncGuidance(outcome, null).kind, "cradle");
   });
 });
 
