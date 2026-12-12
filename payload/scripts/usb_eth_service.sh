@@ -79,23 +79,14 @@ WIFI_METRIC=20
 # flash breadcrumb (codex_breadcrumb.sh) keeps what has to survive a reboot.
 rotate_log() {
   [ -f "$LOG" ] || return 0
-  # The stock BusyBox has no wc; ls -l puts the size in field 5.
-  _n=$(ls -l "$LOG" 2>/dev/null | awk '{print $5}')
+  _n=$(wc -c < "$LOG" 2>/dev/null | tr -d "[:space:]")
   case "$_n" in ''|*[!0-9]*) return 0 ;; esac
   [ "$_n" -gt "$LOG_MAX_BYTES" ] || return 0
   rm -f "$LOG.1"
   mv "$LOG" "$LOG.1"
 }
 
-# The stock BusyBox has no readlink; busybox-extra carries one, and ls -l
-# names the target (`path -> target`) when busybox-extra is not installed.
-link_target() {
-  if [ -x /data/codex/bin/busybox-extra ]; then
-    /data/codex/bin/busybox-extra readlink "$1" 2>/dev/null
-  else
-    ls -l "$1" 2>/dev/null | sed -n 's/.* -> //p'
-  fi
-}
+link_target() { readlink "$1" 2>/dev/null; }
 
 _log_calls=0
 log() {

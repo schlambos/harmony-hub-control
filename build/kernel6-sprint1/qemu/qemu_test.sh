@@ -61,7 +61,8 @@ WORK="${WORK:-/tmp}"
 T="$WORK/qemu"
 R="$OUT_DIR/qemu"
 KERNEL="$OUT_DIR/vmlinux-malta"
-BUSYBOX="$OUT_DIR/busybox-mips-static"
+BUSYBOX="$OUT_DIR/busybox-mips-static"       # recovery-only applets (httpd, udhcpd, ...)
+SLIM_BUSYBOX="$OUT_DIR/busybox"              # the complete 1.37 in the slim root's /bin/busybox
 FLASH_ADDR=0x8000000
 # QEMU malta passes at most 255 characters of command line: a short MTD name (the partition
 # names, offsets and sizes are the stock mtdparts)
@@ -99,7 +100,30 @@ for i, (n, o, s) in enumerate(parts):
 EOF
 }
 
-initramfs() {  # $1 staging dir, $2 init script, $3 output cpio, applets...
+initramfs() {  # $1 staging dir, $2 init script, $3 output cpio
+    # The fixture runs on the slim root's own BusyBox, not the recovery BusyBox
+    # and not a test-staged busybox-extra: /init installs every applet link the
+    # built binary carries, then runs the fixture script under its ash.
+    local st="$1" init="$2" out="$3"; shift 3
+    [ -s "$SLIM_BUSYBOX" ] || { echo "initramfs: $SLIM_BUSYBOX missing (build the complete BusyBox 1.37)" >&2; return 1; }
+    rm -rf "$st" && mkdir -p "$st"/{bin,dev,proc,sys,tmp,mnt/root,mnt/data,mnt/cache}
+    cp "$SLIM_BUSYBOX" "$st/bin/busybox"
+    ln -sf busybox "$st/bin/sh"
+    for a in "$@"; do ln -sf busybox "$st/bin/$a"; done
+    cat > "$st/init" <<'EOF'
+#!/bin/sh
+/bin/busybox --install -s /bin >/dev/null 2>&1
+exec /bin/busybox sh /init.real
+EOF
+    cp "$init" "$st/init.real"
+    chmod 755 "$st/init" "$st/init.real"
+    (cd "$st" && find . | cpio -o -H newc --quiet) > "$out"
+}
+
+initramfs_recovery() {  # $1 staging dir, $2 init script, $3 output cpio, applets...
+    # The recovery BusyBox (build.sh busybox) for the gates that need its
+    # servers (udhcpd, httpd) or wireless tools (brctl, iwconfig). The 3.0
+    # gates that run hub scripts use initramfs() and the slim root's binary.
     local st="$1" init="$2" out="$3"; shift 3
     rm -rf "$st" && mkdir -p "$st"/{bin,dev,proc,sys,tmp,mnt/root,mnt/data,mnt/cache}
     cp "$BUSYBOX" "$st/bin/busybox"
@@ -417,7 +441,7 @@ test_migration() {
 test_recovery_ap() {
     local base="$T/recovery-ap-base.bin" prepared="$T/recovery-ap-prepared.bin"
     local fixture="$T/recovery-ap-fixture" initrd="$T/recovery-ap-fixture.cpio"
-    local check='cp /data/codex/recovery_ap.sh /tmp/recovery_ap.sh && sh /tmp/recovery_ap.sh start; sleep 10; /usr/sbin/wpa_cli -p /var/run/codex_wpa_ap -i ath0 status; ifconfig ath0; pidof codex_dhcpd; pidof codex_portal; cat /cache/codex-recovery.log; /data/codex/bin/busybox-extra wget -q -O - http://192.168.76.1/ | grep -q "Harmony" && /usr/sbin/wpa_cli -p /var/run/codex_wpa_ap -i ath0 status | grep -q "^mode=AP" && ifconfig ath0 | grep -q "inet addr:192.168.76.1" && pidof codex_dhcpd >/dev/null && pidof codex_portal >/dev/null && echo RESULT recovery_ap_runtime=O""K'
+    local check='cp /data/codex/recovery_ap.sh /tmp/recovery_ap.sh && sh /tmp/recovery_ap.sh start; sleep 10; /usr/sbin/wpa_cli -p /var/run/codex_wpa_ap -i ath0 status; ifconfig ath0; pidof codex_dhcpd; pidof codex_portal; cat /cache/codex-recovery.log; /bin/busybox wget -q -O - http://192.168.76.1/ | grep -q "Harmony" && /usr/sbin/wpa_cli -p /var/run/codex_wpa_ap -i ath0 status | grep -q "^mode=AP" && ifconfig ath0 | grep -q "inet addr:192.168.76.1" && pidof codex_dhcpd >/dev/null && pidof codex_portal >/dev/null && echo RESULT recovery_ap_runtime=O""K'
     flash_image "$base"
     cache_fixture recovery-ap-cache "$base" "$prepared" credentials "$OUT_DIR/qemu-modules.tar"
     initramfs "$fixture" "$HERE/migration_fixture.sh" "$initrd" \
@@ -427,17 +451,19 @@ test_recovery_ap() {
     printf '%s\n' 0 > "$fixture/fixture/migration-free-kib"
     script_path="${RECOVERY_AP_SCRIPT:-$HERE/../../payload/scripts/recovery_ap.sh}"
     cp "$script_path" "$fixture/fixture/recovery_ap.sh"
-    cp "$(dirname "$script_path")/../bin/codex_dhcpd" "$(dirname "$script_path")/../bin/codex_portal" "$(dirname "$script_path")/../bin/busybox-extra" "$fixture/fixture/"
+    cp "$(dirname "$script_path")/../bin/codex_dhcpd" "$(dirname "$script_path")/../bin/codex_portal" "$fixture/fixture/"
+    cp "$SLIM_BUSYBOX" "$fixture/fixture/busybox"
     # migration_fixture only stages data; insert the script copy before its
     # final sleep loop, or it would never run.
-    python3 - "$fixture/init" <<'EOF'
+    python3 - "$fixture/init.real" <<'EOF'
 import sys
 path = sys.argv[1]
 text = open(path).read()
 insert = ("mkdir -p /mnt/data/upper/data/codex/bin\n"
           "cp /fixture/recovery_ap.sh /mnt/data/upper/data/codex/recovery_ap.sh\n"
-          "cp /fixture/codex_dhcpd /fixture/codex_portal /fixture/busybox-extra /mnt/data/upper/data/codex/bin/\n"
-          "chmod 755 /mnt/data/upper/data/codex/recovery_ap.sh /mnt/data/upper/data/codex/bin/codex_dhcpd /mnt/data/upper/data/codex/bin/codex_portal /mnt/data/upper/data/codex/bin/busybox-extra\n")
+          "cp /fixture/codex_dhcpd /fixture/codex_portal /mnt/data/upper/data/codex/bin/\n"
+          "mkdir -p /mnt/data/upper/bin && cp /fixture/busybox /mnt/data/upper/bin/busybox && chmod 755 /mnt/data/upper/bin/busybox\n"
+          "chmod 755 /mnt/data/upper/data/codex/recovery_ap.sh /mnt/data/upper/data/codex/bin/codex_dhcpd /mnt/data/upper/data/codex/bin/codex_portal\n")
 anchor = "cd /\numount /mnt/data"
 assert anchor in text
 open(path, "w").write(text.replace(anchor, insert + anchor))
@@ -557,11 +583,10 @@ test_mtd_rw() {  # tools/mtd-rw (malta build, tools/mtd-rw/build.sh malta) on re
         mkdir -p "$fixture/fixture/sets"
         printf '%s\n' "$mode" > "$fixture/fixture/mode"
         cp "$OUT_DIR/qemu-module-id" "$fixture/fixture/expected-id"
-        cp "$OUT_DIR/k6-stage" "$OUT_DIR/k6-insmod" "$HERE/../tools/stage-module-set.sh" "$fixture/fixture/"
+        cp "$OUT_DIR/k6-stage" "$HERE/../tools/stage-module-set.sh" "$fixture/fixture/"
         cp "$m/mtd-rw-malta.ko" "$fixture/fixture/mtd-rw.ko"
         cp "$m/mtd-rw-malta-corrupt.ko" "$fixture/fixture/mtd-rw-corrupt.ko"
-        # Hub 2's busybox-extra (payload/bin/busybox-extra, copied to out/ by the caller)
-        cp "$OUT_DIR/hub-busybox-extra" "$fixture/fixture/busybox-extra"
+        cp "$SLIM_BUSYBOX" "$fixture/fixture/busybox"
         tar -C "$fixture/fixture/sets" -xf "$OUT_DIR/qemu-modules.tar"
         (cd "$fixture" && find . | cpio -o -H newc --quiet) > "$initrd"
         in="$base" out="$staged"
@@ -673,7 +698,7 @@ test_wifi3() {  # WPA3/PMF on mac80211_hwsim with the wolfSSL supplicant from th
     # (2.11 has no argv0 multi-call); the shipped module-store binary is
     # the same supplicant code without the CLI binary beside it.
     [ -x "$OUT_DIR/qemu-wpa-ap" ] && [ -x "$OUT_DIR/qemu-wpa-cli" ] || { echo "Run build.sh qemu-ap first (needs $OUT_DIR/qemu-wpa-ap and qemu-wpa-cli)" >&2; return 1; }
-    initramfs "$fixture" "$HERE/wifi3_check.sh" "$initrd" \
+    initramfs_recovery "$fixture" "$HERE/wifi3_check.sh" "$initrd" \
         sh mount mkdir cat chmod sleep insmod ifconfig grep killall ping udhcpc udhcpd rm seq poweroff ip arp tail iwconfig brctl sed nc wget printf
     mkdir -p "$fixture/fixture"
     cp "$OUT_DIR/qemu-wpa-ap" "$fixture/fixture/wpa_supplicant"
@@ -847,7 +872,7 @@ test_wifi5g() {  # Two-radio proof for the 5 GHz USB Wi-Fi userspace
     rec_src="$OUT_DIR/recovery_ap.sh"
     [ -f "$rec_src" ] || rec_src="$repo_root/payload/scripts/recovery_ap.sh"
     [ -f "$rec_src" ] || { echo "wifi5g: recovery_ap.sh missing (staged $OUT_DIR/recovery_ap.sh and repo $repo_root/payload/scripts/recovery_ap.sh both absent; run via docker.sh, which stages it into out/ on the host)" >&2; return 1; }
-    initramfs "$fixture" "$HERE/wifi5g_check.sh" "$initrd" \
+    initramfs_recovery "$fixture" "$HERE/wifi5g_check.sh" "$initrd" \
         sh mount mkdir cat chmod sleep insmod ifconfig grep killall udhcpc udhcpd rm seq poweroff ip pidof date wc tr cut awk sed brctl iwconfig cp mv ln sync true dirname basename readlink expr
     mkdir -p "$fixture/fixture"
     cp "$OUT_DIR/qemu-wpa-ap" "$fixture/fixture/wpa_supplicant"
@@ -1395,8 +1420,8 @@ test_ble() {
 #   mtd0 u-boot   0x000000  64 KiB ro
 #   mtd1 loader   0x010000 960 KiB rw  (6.18 kexec trampoline + 2s button window + mtd2 fallback)
 #   mtd2 recovery 0x100000 1728 KiB rw (6.18 USB CDC-NCM WINNCM + DHCP + httpd API + key-only SSH)
-#   mtd3 root     0x2b0000 2944 KiB rw/ro (slim_root_extra squashfs-xz -b 256K)
-#   mtd4 data     0x590000 5888 KiB rw (JFFS2 persistent overlay upper + Melodious)
+#   mtd3 root     0x2b0000 3264 KiB rw/ro (slim root + complete BusyBox 1.37, squashfs-xz -b 256K)
+#   mtd4 data     0x5e0000 5568 KiB rw (JFFS2 persistent overlay upper + Melodious)
 #   mtd5 store    0xb50000 4736 KiB rw (JFFS2 stage-2 norescue + core.sqfs + dongle.sqfs, 512 KiB floor)
 #   mtd6 mfg      0xff0000  64 KiB ro
 test_layout_r() {
@@ -1415,7 +1440,7 @@ test_layout_r() {
     local hub_dongle="$OUT_DIR/k6s2-dongle.sqfs"
     local secs="${BOOT_SECONDS:-130}"
     local stage2_id core_pack_id
-    local MTD_LR="phram.phram=nor,$FLASH_ADDR,16Mi,64ki mtdparts=nor:64k(u-boot)ro,960k(loader),1728k(recovery),2944k(root),5888k(data),4736k(store),64k(mfg)ro"
+    local MTD_LR="phram.phram=nor,$FLASH_ADDR,16Mi,64ki mtdparts=nor:64k(u-boot)ro,960k(loader),1728k(recovery),3264k(root),5568k(data),4736k(store),64k(mfg)ro"
     local KARGS_LR="mem=64M console=ttyS1 $MTD_LR rdinit=/init"
     local KARGS_LR_PREP="$MEMORY $MTD_LR"
     local LR_LOADER_QEMU=(qemu-system-mips -M malta -cpu 24Kc -m 256 -display none -monitor none
@@ -1432,7 +1457,7 @@ test_layout_r() {
                "$hub_loader" "$hub_rec" "$hub_stage2_tar" "$hub_core" "$hub_dongle" \
                "$OUT_DIR/k6s2-core-pack-id" "$OUT_DIR/k6s2-dongle-pack-id" \
                "$OUT_DIR/rcS.local" "$OUT_DIR/init.sh" "$OUT_DIR/dropbearmulti" \
-               "$OUT_DIR/busybox-extra" "$OUT_DIR/codex_webui" "$OUT_DIR/plugin-service" \
+               "$OUT_DIR/busybox" "$OUT_DIR/codex_webui" "$OUT_DIR/plugin-service" \
                "$OUT_DIR/codex_ble" "$OUT_DIR/usb_port_service.sh" "$OUT_DIR/recovery_ap.sh"; do
         [ -s "$req" ] || { echo "layout-r: missing prerequisite $req" >&2; return 1; }
     done
@@ -1467,8 +1492,8 @@ PARTS = [
     ('u-boot',   0x000000, 0x010000),
     ('loader',   0x010000, 0x0f0000),
     ('recovery', 0x100000, 0x1b0000),
-    ('root',     0x2b0000, 0x2e0000),
-    ('data',     0x590000, 0x5c0000),
+    ('root',     0x2b0000, 0x330000),
+    ('data',     0x5e0000, 0x570000),
     ('store',    0xb50000, 0x4a0000),
     ('mfg',      0xff0000, 0x010000),
 ]
@@ -1482,7 +1507,7 @@ def build_img(loader_path, rec_path, out_path):
         ('u-boot',   0x000000, 0x010000, os.path.join(backup, 'mtd0.bin')),
         ('loader',   0x010000, 0x0f0000, loader_path),
         ('recovery', 0x100000, 0x1b0000, rec_path),
-        ('root',     0x2b0000, 0x2e0000, slim_root),
+        ('root',     0x2b0000, 0x330000, slim_root),
         ('mfg',      0xff0000, 0x010000, os.path.join(backup, 'mtd6.bin')),
     ]
     for name, off, limit, path in slots:
@@ -1533,7 +1558,7 @@ PY
             tar -C "$dir/fixture/stage2" -xf "$stage2_tar"
             for f in rcS.local init.sh codex_breadcrumb.sh offline_egress_guard.sh hubd_service.sh \
                      usb_port_service.sh recovery_ap.sh dropbear dropbearkey dropbearmulti \
-                     busybox-extra codex_webui plugin-service codex_ble; do
+                     codex_webui plugin-service codex_ble; do
                 cp "$OUT_DIR/$f" "$dir/fixture/payload/$f"
             done
         elif [ "$mode" = budget-hub1 ]; then
@@ -1559,8 +1584,8 @@ PY
     # ---- Proof 1: Normal boot (loader -> stage-2 -> slim_root_extra -> Melodious from mtd4) ----
     rm -f "$lr_boot1"
     local p1_wait='for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do grep -q "codex init done" /var/volatile/codex-init.log 2>/dev/null && break; sleep 2; done'
-    local p1_slim='test ! -d /lib/modules/2.6.31-g89d565c && test -x /usr/sbin/wpa_supplicant && grep -q " /usr/sbin/wpa_supplicant " /proc/mounts && test -f /ram/codex-wpa3-capable && test -x /usr/bin/hal && test -x /usr/sbin/bluetoothd && test -x /usr/sbin/bccmd && test -x /usr/sbin/hciattach && test -s /lib/firmware/csr8811-a08.psr && test -x /opt/luaworks/luaworks && test -f /opt/lib/luaworks.so && echo RESULT lr_slim_userland=O""K'
-    local p1_mel='grep -q "^overlay / overlay .*upperdir=/data/upper" /proc/mounts && grep -q "codex init done" /var/volatile/codex-init.log && pidof codex_webui >/dev/null && pidof plugin-service >/dev/null && pidof dropbear >/dev/null && /data/codex/bin/busybox-extra wget -q -O - http://127.0.0.1:8080/ >/dev/null && echo RESULT lr_melodious_running=O""K'
+    local p1_slim='test ! -d /lib/modules/2.6.31-g89d565c && test -x /usr/sbin/wpa_supplicant && grep -q " /usr/sbin/wpa_supplicant " /proc/mounts && test -f /ram/codex-wpa3-capable && test -x /usr/bin/hal && test -x /usr/sbin/bluetoothd && test -x /usr/sbin/bccmd && test -x /usr/sbin/hciattach && test -s /lib/firmware/csr8811-a08.psr && test -x /opt/luaworks/luaworks && test -f /opt/lib/luaworks.so && /bin/busybox 2>&1 | grep -q "BusyBox v1.37.0" && test ! -e /data/codex/bin/busybox-extra && echo RESULT lr_slim_userland=O""K'
+    local p1_mel='grep -q "^overlay / overlay .*upperdir=/data/upper" /proc/mounts && grep -q "codex init done" /var/volatile/codex-init.log && pidof codex_webui >/dev/null && pidof plugin-service >/dev/null && pidof dropbear >/dev/null && wget -q -O - http://127.0.0.1:8080/ >/dev/null && echo RESULT lr_melodious_running=O""K'
     python3 "$HERE/qemu_run.py" --log "$R/lr-proof1-normal.log" --seconds "$secs" \
         --expect "handing over to stock /sbin/init" --finish-on "RESULT lr_proof1_done=OK" \
         --send '+18:\r' \
@@ -1578,8 +1603,8 @@ PY
     python3 - "$lr_staged" "$lr_boot1" <<'PY' | tee -a "$R/lr-proof1-normal.log"
 import sys
 a, b = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
-parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0x1b0000), (0x2b0000, 0x2e0000),
-         (0x590000, 0x5c0000), (0xb50000, 0x4a0000), (0xff0000, 0x10000)]
+parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0x1b0000), (0x2b0000, 0x330000),
+         (0x5e0000, 0x570000), (0xb50000, 0x4a0000), (0xff0000, 0x10000)]
 changed = [i for i, (o, s) in enumerate(parts) if a[o:o+s] != b[o:o+s]]
 assert changed == [4], f'Proof 1 changed unexpected partitions: {changed}'
 print('RESULT lr_proof1_only_mtd4_changed=OK')
@@ -1725,8 +1750,8 @@ PY
     python3 - "$lr_boot1" "$lr_fr1" <<'PY' | tee -a "$R/lr-proof5-fr1.log"
 import sys
 a, b = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
-parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0x1b0000), (0x2b0000, 0x2e0000),
-         (0x590000, 0x5c0000), (0xb50000, 0x4a0000), (0xff0000, 0x10000)]
+parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0x1b0000), (0x2b0000, 0x330000),
+         (0x5e0000, 0x570000), (0xb50000, 0x4a0000), (0xff0000, 0x10000)]
 changed = [i for i, (o, s) in enumerate(parts) if a[o:o+s] != b[o:o+s]]
 assert changed == [4], f'Factory reset changed unexpected partitions: {changed}'
 print('RESULT lr_proof5_only_mtd4_changed=OK')
@@ -1745,7 +1770,7 @@ PY
     cat "$HUB1_BACKUP"/mtd{0,1,2,3,4,5,6}.bin > "$hub1_flash"
     [ "$(stat -c %s "$hub1_flash")" = 16777216 ] || { echo "Error: Hub 1 flash image is not 16 MB" >&2; return 1; }
     local h1dir="$T/lr-h1-ext" h1cpio="$T/lr-h1-ext.cpio"
-    initramfs "$h1dir" "$HERE/layout_r_fixture.sh" "$h1cpio" \
+    initramfs_recovery "$h1dir" "$HERE/layout_r_fixture.sh" "$h1cpio" \
         sh mount umount mkdir rm cp cat grep awk df sync sleep tar poweroff
     mkdir -p "$h1dir/fixture"
     printf 'extract-hub1-data\n' > "$h1dir/fixture/mode"
@@ -1764,7 +1789,15 @@ with tarfile.open(sys.argv[1]) as src, tarfile.open(sys.argv[2], 'w') as dst:
 PY
 
     lr_fixture_run budget-hub1 "$lr_hub_base" "$lr_hub1_out" lr-budget-hub1 "$KARGS_LR_PREP"
-    guest_result hub1_lr_dongle_on_store "$R/lr-budget-hub1.log"
+    if grep -aq '^RESULT hub1_lr_dongle_on_store=OK' "$R/lr-budget-hub1.log"; then
+        avail=$(sed -n 's/^RESULT lr_mtd5_with_dongle_avail_kib=//p' "$R/lr-budget-hub1.log" | tr -d '\r' | tail -1)
+        [ "${avail:-0}" -ge 512 ] || { echo "layout-r: dongle pack fit but left $avail KiB, below the 512 KiB reserve" >&2; return 1; }
+    elif grep -aq '^RESULT hub1_lr_dongle_on_store=REFUSED_BY_FLOOR' "$R/lr-budget-hub1.log"; then
+        grep -aq 'must keep 512 KiB free' "$R/lr-budget-hub1.log" ||
+            { echo "layout-r: dongle pack was refused without the 512 KiB reserve explanation" >&2; return 1; }
+    else
+        echo "layout-r: no dongle-reserve result in $R/lr-budget-hub1.log" >&2; return 1
+    fi
     python3 - "$BACKUP" "$HUB1_BACKUP" "$hub_loader" "$hub_rec" "$slim_root" "$R/lr-budget-hub1.log" <<'PY' | tee "$R/lr-hub1-budget-summary.txt"
 import os, re, sys
 b2, b1, loader, rec, root, logp = sys.argv[1:7]
@@ -1786,8 +1819,8 @@ print("=== Layout R Full Hub 1 Free-Space Budget (all 7 partitions) ===")
 print(f"mtd0 u-boot    64 KiB (0x000000): {mtd0_used:7d} B used, {65536 - mtd0_used:7d} B free (stock ro)")
 print(f"mtd1 loader   960 KiB (0x010000): {mtd1_used:7d} B used, {983040 - mtd1_used:7d} B free ({(983040 - mtd1_used)/1024:.1f} KiB)")
 print(f"mtd2 recovery 1728 KiB (0x100000): {mtd2_used:7d} B used, {1769472 - mtd2_used:7d} B free ({(1769472 - mtd2_used)/1024:.1f} KiB)")
-print(f"mtd3 root     2944 KiB (0x2b0000): {mtd3_used:7d} B used, {3014656 - mtd3_used:7d} B free ({(3014656 - mtd3_used)/1024:.1f} KiB)")
-print(f"mtd4 data     5888 KiB (0x590000): {m4_used:4d} KiB used, {m4_avail:4d} KiB free (Hub 1 full config)")
+print(f"mtd3 root     3264 KiB (0x2b0000): {mtd3_used:7d} B used, {3342336 - mtd3_used:7d} B free ({(3342336 - mtd3_used)/1024:.1f} KiB)")
+print(f"mtd4 data     5568 KiB (0x5e0000): {m4_used:4d} KiB used, {m4_avail:4d} KiB free (Hub 1 full config)")
 print(f"mtd5 store    4736 KiB (0xb50000): clean {m5_clean} KiB -> +stage2 {m5_s2_u}/{m5_s2_a} KiB -> +core {m5_c_u}/{m5_c_a} KiB -> +dongle {m5_d_u}/{m5_d_a} KiB free")
 print(f"mtd6 mfg       64 KiB (0xff0000): {mtd6_used:7d} B used, {65536 - mtd6_used:7d} B free (stock ro)")
 PY
@@ -1803,8 +1836,7 @@ test_matter() {
     local cross_gcc
     repo_root="$(cd "$HERE/../../.." && pwd)"
     [ -s "$KERNEL" ] || { echo "matter: $KERNEL missing (run build.sh malta first)" >&2; return 1; }
-    [ -s "$BUSYBOX" ] || { echo "matter: $BUSYBOX missing (run build.sh busybox first)" >&2; return 1; }
-    [ -s "$OUT_DIR/k6-loop" ] || { echo "matter: $OUT_DIR/k6-loop missing (run build.sh hub or malta first)" >&2; return 1; }
+    [ -s "$SLIM_BUSYBOX" ] || { echo "matter: $SLIM_BUSYBOX missing (build the complete BusyBox 1.37)" >&2; return 1; }
     [ -d "$OUT_DIR/qemu-test-modules" ] || { echo "matter: $OUT_DIR/qemu-test-modules missing (run build.sh malta first)" >&2; return 1; }
     [ -s "$OUT_DIR/qemu-test-modules/load.list" ] || { echo "matter: qemu-test-modules has no load.list" >&2; return 1; }
     matter_src="$OUT_DIR/matter_usb.sh"
@@ -1860,12 +1892,11 @@ test_matter() {
         cp "$matter_src" "$stage/fixture/matter_usb.sh"
         cp "$guard_src" "$stage/fixture/offline_egress_guard.sh"
         cp "$usbport_src" "$stage/fixture/usb_port_service.sh"
-        cp "$OUT_DIR/k6-loop" "$stage/fixture/k6-loop"
         cp "$T/memhog" "$stage/fixture/memhog"
         cp "$T/matter-bridge.sqfs" "$stage/fixture/good.sqfs"
         printf '%s %s\n' "$pack_sha" "matter-bridge.sqfs" > "$stage/fixture/expected.sha256"
         printf '%s\n' "$mode" > "$stage/fixture/mode"
-        chmod 755 "$stage/fixture/k6-loop" "$stage/fixture/memhog" \
+        chmod 755 "$stage/fixture/memhog" \
             "$stage/fixture/matter_usb.sh" "$stage/fixture/offline_egress_guard.sh" "$stage/fixture/usb_port_service.sh"
         (cd "$stage" && find . | cpio -o -H newc --quiet) > "$T/matter-$mode.cpio"
     done

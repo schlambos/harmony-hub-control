@@ -151,7 +151,7 @@ raw=/var/volatile/stock-restore
 mkdir "$raw"
 mount -t jffs2 /dev/mtdblock4 "$raw"
 : > "$raw/.restore-stock-data"
-/data/codex/bin/busybox-extra sync
+/bin/busybox sync
 umount "$raw"
 /sbin/reboot
 ```

@@ -68,7 +68,7 @@ to `/ram/codex-dongle-id` — in three places, in this order:
 Staging, with `k6-stage`:
 
 ```sh
-BUSYBOX=/data/codex/bin/busybox-extra ./k6-stage ./stage-dongle-set.sh \
+BUSYBOX=/bin/busybox ./k6-stage ./stage-dongle-set.sh \
     --target data --expect "$(cat out/k6s2-dongle-id)" ./<id>
 ```
 

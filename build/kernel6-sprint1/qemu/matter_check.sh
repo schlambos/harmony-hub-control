@@ -23,7 +23,6 @@ ifconfig lo up 2>/dev/null || true
 cp /fixture/matter_usb.sh /data/codex/matter_usb.sh && chmod 755 /data/codex/matter_usb.sh
 cp /fixture/offline_egress_guard.sh /data/codex/offline_egress_guard.sh && chmod 755 /data/codex/offline_egress_guard.sh
 cp /fixture/usb_port_service.sh /data/codex/usb_port_service.sh && chmod 755 /data/codex/usb_port_service.sh
-cp /fixture/k6-loop /data/codex/bin/k6-loop && chmod 755 /data/codex/bin/k6-loop
 cp /fixture/expected.sha256 /data/codex/matter-pack.sha256
 mode=$(cat /fixture/mode 2>/dev/null || echo full)
 

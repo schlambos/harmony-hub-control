@@ -66,7 +66,6 @@ if [ "$mode" = capacity ]; then
     mount -t jffs2 /dev/mtdblock4 /mnt/data
     legacy=/mnt/data/upper/data/kernel6/6.18.65-harmony-k6s1e
     test -f "$legacy/load.list"
-    test -x /mnt/data/upper/data/codex/bin/busybox-extra
     echo 'mtd4 before removing the legacy set:'
     df -k /mnt/data
     rm -r "$legacy"
@@ -75,7 +74,6 @@ if [ "$mode" = capacity ]; then
     df -k /mnt/data
     free=$(df -k /mnt/data | awk 'NR == 2 { print $4 }')
     test "$free" -ge 1536
-    test -x /mnt/data/upper/data/codex/bin/busybox-extra
     umount /mnt/data
     echo 'RESULT data_has_1536_KiB_free=OK'
 fi

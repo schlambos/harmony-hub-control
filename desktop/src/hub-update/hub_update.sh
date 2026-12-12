@@ -155,8 +155,8 @@ prune_backups_to_one() {
 # so credit only free memory plus what the kernel can reclaim: inactive file
 # cache and reclaimable slab.
 usable_kb() { awk '/^MemFree:|^Inactive\(file\):|^SReclaimable:/ {s += $2} END {print s + 0}' "$R/proc/meminfo"; }
-size_of() { ls -l "$1" 2>/dev/null | awk '{print $5}'; }
-link_target_of() { ls -l "$1" 2>/dev/null | sed 's/.* -> //'; }
+size_of() { wc -c < "$1" 2>/dev/null | tr -d "[:space:]"; }
+link_target_of() { readlink "$1" 2>/dev/null; }
 
 # Temp names of the post-install wiring (see reserve_wiring in apply).
 # Swept at apply start and by the cleanup command, never by

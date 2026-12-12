@@ -17,9 +17,7 @@ USBETH_SERVICE=${GUARD_USBETH_SERVICE:-/data/codex/usb_eth_service.sh}
 # The cloud blocker is IPv4-only, so an IPv6 default route would route
 # straight around it. All knobs are here so the guard can be exercised off-hub.
 IPV6_SYS=${GUARD_IPV6_SYS:-/proc/sys/net/ipv6}
-if [ -n "${GUARD_IP6:-}" ]; then IP6=$GUARD_IP6
-elif [ -x /data/codex/bin/busybox-extra ]; then IP6="/data/codex/bin/busybox-extra ip"
-else IP6=ip; fi
+IP6=${GUARD_IP6:-ip}
 # Tells usb_eth_service.sh this running guard has wifi_watchdog. A guard from
 # before it keeps running its old code after an upgrade until the hub
 # restarts, and usb_eth_service.sh won't turn Wi-Fi off without the watchdog.
@@ -42,8 +40,7 @@ PRIVATE_ROUTES="10.0.0.0/255.0.0.0 172.16.0.0/255.240.0.0 192.168.0.0/255.255.0.
 # Keep the log at 32 KB plus one rotation, before each of our own appends.
 rotate_log() {
   [ -f "$LOG" ] || return 0
-  # The stock BusyBox has no wc; ls -l puts the size in field 5.
-  _n=$(ls -l "$LOG" 2>/dev/null | awk '{print $5}')
+  _n=$(wc -c < "$LOG" 2>/dev/null | tr -d "[:space:]")
   case "$_n" in ''|*[!0-9]*) return 0 ;; esac
   [ "$_n" -gt "$LOG_MAX_BYTES" ] || return 0
   rm -f "$LOG.1"

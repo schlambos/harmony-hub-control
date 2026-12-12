@@ -32,9 +32,9 @@ sh -n "$STAGE"; check $? "stage-dongle-set.sh parses"
 sh -n "$STAGEPACK"; check $? "stage-pack.sh parses"
 sh -n "$SVC"; check $? "usb_port_service.sh parses"
 
-# --- a stand-in for busybox-extra ---------------------------------------------
-# stage-dongle-set.sh runs under the hub's busybox-extra. Map the applets it uses onto the
-# host's tools so the same script runs here unchanged.
+# --- a stand-in for the hub's BusyBox ----------------------------------------
+# stage-dongle-set.sh runs under the slim root's BusyBox 1.37. Map the applets it uses
+# onto the host's tools so the same script runs here unchanged.
 cat > "$T/bb" <<'BB'
 #!/bin/sh
 case "$1" in
@@ -197,7 +197,7 @@ grep -q 'DONGLE_RAM_ROOT' "$SVC"
 check $? "a USB set is copied to RAM before it is loaded"
 grep -q 'the RAM copy of the dongle set does not verify' "$SVC"
 check $? "the RAM copy is verified again before it is used"
-grep -q '"\$INSMOD" "\$_dir/\$_m"' "$SVC"
+grep -q 'insmod "$_dir/$_m"' "$SVC"
 check $? "insmod is given the verified directory, not the raw source"
 
 # --- a missing or bad set must never break boot ------------------------------

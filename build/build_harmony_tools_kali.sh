@@ -261,13 +261,14 @@ sh "$SCRIPT_DIR/build_codex_ble.sh" "$OFFICIAL_ZIG" "$OUT/codex_ble"
 check_pin codex_ble "$OUT/codex_ble"
 
 # ---------------------------------------------------------------------------
-# busybox-extra — BusyBox 1.37.0, Official Zig 0.16.0, static. A second
-# BusyBox beside the hub's own (1.13.4, which is left alone) with the
-# commands the stock one lacks. Not named "busybox", so a PATH that puts
-# /data/codex/bin first still finds the stock one; BusyBox answers to any
-# name that starts with "busybox". The complete corresponding source is the pinned upstream
-# tarball plus third_party/busybox-$BUSYBOX_VERSION/ (patches, the exact
-# .config, LICENSE) and this section. Needs a host C compiler for kconfig
+# busybox — the complete BusyBox 1.37.0 for 3.0's slim root (mtd3), Official
+# Zig 0.16.0, static. It replaces both the stock 1.13.4 and busybox-extra:
+# one BusyBox is PID 1's shell, the stock rcS/inittab/udhcpc scripts and
+# every Melodious script. The applet link list built with it is committed
+# beside it as third_party/busybox-$BUSYBOX_VERSION/applets.txt. The complete
+# corresponding source is the pinned upstream tarball plus
+# third_party/busybox-$BUSYBOX_VERSION/ (patches, the exact .config,
+# applets.txt, LICENSE) and this section. Needs a host C compiler for kconfig
 # (HOSTCC, default cc) and GNU make.
 # ---------------------------------------------------------------------------
 BUSYBOX_TARBALL="$BUILD/busybox-$BUSYBOX_VERSION.tar.bz2"
@@ -305,8 +306,23 @@ cp "$BUSYBOX_THIRD_PARTY/busybox.config" "$BUILD/busybox-out/.config"
     CC="$SCRIPT_DIR/busybox-zig-cc.sh" AR="$SCRIPT_DIR/busybox-zig-ar.sh" \
     HOSTCC="${HOSTCC:-cc}" EXTRA_LDFLAGS="-s $PDR_LDFLAGS" SKIP_STRIP=y busybox
 )
-cp "$BUILD/busybox-out/busybox" "$OUT/busybox-extra"
-check_pin busybox-extra "$OUT/busybox-extra"
+cp "$BUILD/busybox-out/busybox" "$OUT/busybox"
+check_pin busybox "$OUT/busybox"
+# The committed applet link list must be what this build installs. Generate it
+# the way the slim-root builder consumes it and fail closed on any drift.
+rm -rf "$BUILD/busybox-install"
+(
+  export BUSYBOX_ZIG="$OFFICIAL_ZIG" SOURCE_DATE_EPOCH=1727395200 TZ=UTC LC_ALL=C
+  make -s -C "$BUILD/busybox-$BUSYBOX_VERSION" O="$BUILD/busybox-out" \
+    CONFIG_PREFIX="$BUILD/busybox-install" \
+    CC="$SCRIPT_DIR/busybox-zig-cc.sh" AR="$SCRIPT_DIR/busybox-zig-ar.sh" \
+    HOSTCC="${HOSTCC:-cc}" EXTRA_LDFLAGS="-s $PDR_LDFLAGS" SKIP_STRIP=y install
+)
+(cd "$BUILD/busybox-install" && find . -type l | sed 's|^\.||' | LC_ALL=C sort) > "$BUILD/applets.txt"
+if ! cmp -s "$BUILD/applets.txt" "$BUSYBOX_THIRD_PARTY/applets.txt"; then
+  echo "error: BusyBox applet list changed; copy $BUILD/applets.txt to $BUSYBOX_THIRD_PARTY/applets.txt" >&2
+  exit 1
+fi
 
 DROPBEAR_VERSION=2025.89
 DROPBEAR_TARBALL="$BUILD/dropbear-$DROPBEAR_VERSION.tar.bz2"
@@ -359,7 +375,7 @@ check_pin dropbearmulti "$OUT/dropbearmulti"
 cd "$OUT"
 ln -sf dropbearmulti dropbear
 ln -sf dropbearmulti dropbearkey
-BIN_LIST="busybox-extra codex_bt_pair_agent codex_bthid_keyboard codex_dhcpd codex_hal_ltcp codex_hbus codex_hubd codex_portal codex_usbeth codex_webui dropbearmulti plugin-service"
+BIN_LIST="codex_bt_pair_agent codex_bthid_keyboard codex_dhcpd codex_hal_ltcp codex_hbus codex_hubd codex_portal codex_usbeth codex_webui dropbearmulti plugin-service"
 # shellcheck disable=SC2086
 md5sum $BIN_LIST > MD5SUMS
 # shellcheck disable=SC2086

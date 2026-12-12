@@ -1,5 +1,27 @@
 # Linux 6.18 for Hub 2 with stock userland
 
+## 3.0 Layout R: one complete BusyBox and the partition line
+
+Layout R (`ar9330_logitech_harmony-hub.layout-r.dts`) now makes `mtd3` a
+3,264 KiB slim root (51 x 64 KiB erase blocks) and `mtd4` a 5,568 KiB data
+partition (87 EBs); `mtd1` (960 KiB), `mtd2` (1,728 KiB), `mtd5` (4,736 KiB)
+and `mtd6` (64 KiB) are unchanged. mtd3 grew by 5 EBs for the complete
+BusyBox 1.37 build (924,520 B, 135 applets), which replaces the stock
+BusyBox 1.13.4 (332,108 B) and the retired `busybox-extra`. The slim root
+image measures **3,186,688 B (3,112 KiB)** with the new binary (vs
+2,961,408 B with the stock binary in the same tree): +225,280 B, so 4 EBs
+would fit and the fifth is the required margin. `tools/build-slim-root.sh`
+fails closed above 3,342,336 B and proves the new binary, every applet link
+and the absence of `busybox-extra`.
+
+Hub 1's projected `mtd4` free space: it is flashed at 3,848 KiB used on the
+stock 5,120 KiB partition; `busybox-extra` (432,176 B = 422 KiB) is removed
+with this change, so 3,848 - 422 = 3,426 KiB used. On Layout R's 5,568 KiB
+`mtd4` that is **2,142 KiB free**, 606 KiB above the 1,536 KiB floor. The
+dongle pack (932 KiB) still does not fit on `data` under the floor
+(2,142 - 932 = 1,210 KiB), so it stays a USB/`mtd5` set unless `/rescue` is
+dropped. The QEMU `budget` gate measures both partitions.
+
 ## One-slot 6.18 `kexec` loader (`mtd1`) and 3.0 recovery hardening
 
 Instead of flashing a ~1.80 MB two-slot image across `mtd1` + `mtd2` (which
@@ -207,9 +229,9 @@ records each pack's ID: **the SHA-256 of the pack file itself**
   `/mnt/usb-storage/kernel6/packs/<id>/dongle.sqfs`,
   `/mnt/k6-dongle/kernel6/packs/<id>/dongle.sqfs`). A USB pack is copied to
   `/var/volatile/k6-dongle-pack/<id>` and **re-verified** before it is mounted, so
-  the bytes that mount are the bytes that verified. `k6-loop` (built by `build.sh`
-  beside `k6-insmod`; the hub's BusyBox has no `losetup`) attaches it, and it is
-  mounted `ro,nodev,nosuid,noexec`. `dongle_cleanup` unmounts the pack, releases
+  the bytes that mount are the bytes that verified. The slim root's BusyBox
+  `losetup` applet attaches it (`losetup -f`, then `losetup DEV FILE`), and it is
+  mounted `ro,nodev,nosuid,noexec`; cleanup releases it with `losetup -d`. `dongle_cleanup` unmounts the pack, releases
   the loop device and drops any `mtd5` mount. With no pack the extracted dongle
   set is still used, so nothing regresses on a hub staged before packs existed.
 - **Staging.** `tools/stage-pack.sh [--target cache|data|usb] [--expect ID]
@@ -245,8 +267,9 @@ records each pack's ID: **the SHA-256 of the pack file itself**
 | `mtd5` after stage-2 | `3,044 KiB` free |
 | `mtd5` after `core.sqfs` | `1,412 KiB` free |
 | `mtd5` with `dongle.sqfs` as well | `480 KiB` free — **the 512 KiB floor refuses it** |
-| Hub 1 `mtd4` as flashed (2026-12-07) | `3,848 KiB` used, `1,272 KiB` free |
-| Hub 1 `mtd4` with the dongle pack (`--target data`) | refused: `1,272 KiB` free is already under the `1,536 KiB` floor |
+| Hub 1 `mtd4` as flashed (2026-12-07) | `3,848 KiB` used, `1,272 KiB` free on the stock 5,120 KiB data partition |
+| Hub 1 Layout R `mtd4` (5,568 KiB), busybox-extra removed | `5,568 - 3,426 = 2,142 KiB` free; **606 KiB above the 1,536 KiB floor** |
+| Hub 1 `mtd4` with the dongle pack (`--target data`, 932 KiB) | `2,142 - 932 = 1,210 KiB` free — the `1,536 KiB` floor still refuses it |
 
 The review's `3,826.9 KiB` / `~989 KiB free` used the **`-norescue`** stage-2
 (`1,272,965 B`); this build's stage-2 keeps `/rescue` and is `542 KiB` larger, so
@@ -422,11 +445,11 @@ strict-WPA3-must-not-downgrade on `mac80211_hwsim`.
 Copy the uImage, `out/k6-stage`, `tools/stage-module-set.sh` and the
 archive to a RAM-backed directory on the hub. Verify the uploaded image and
 archive against the Mac. Set `id` to the contents of `out/k6s1e-module-id`.
-In recovery, set `bb` to the existing
-`/mnt/mtd4/upper/data/codex/bin/busybox-extra` (or bring it into RAM).
+In recovery, set `bb` to the running root's `/bin/busybox` (the complete
+1.37; the stock 2.6.31 root has no wc/readlink and cannot run these tools).
 
 ```sh
-: "${bb:=/data/codex/bin/busybox-extra}"
+: "${bb:=/bin/busybox}"
 "$bb" tar -xf k6s1e-modules.tar
 BUSYBOX="$bb" ./k6-stage ./stage-module-set.sh "./$id"
 ```
@@ -452,7 +475,7 @@ in RAM; `ce123215` has no module unloading, so a reboot clears it.
 # on the Mac: the expected bytes come from the installed uImage itself
 ./docker.sh tools/mtd-rw/build.sh hub UIMAGE CONFIG SYSTEM_MAP /k6s1b/out/sprint1g/mtd-rw
 # on the hub, before staging
-./k6-insmod ./mtd-rw-ce123215.ko
+insmod ./mtd-rw-ce123215.ko
 ```
 
 `qemu_test.sh mtd-rw` proves it on the malta kernel with read-only data and

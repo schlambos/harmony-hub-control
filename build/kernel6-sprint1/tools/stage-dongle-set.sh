@@ -25,7 +25,7 @@
 set -eu
 umask 077
 export LC_ALL=C
-bb=${BUSYBOX:-/data/codex/bin/busybox-extra}
+bb=${BUSYBOX:-/bin/busybox}
 device=
 target=cache
 expect=

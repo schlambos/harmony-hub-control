@@ -54,7 +54,7 @@ case "$mode" in
             cp "/fixture/payload/$b" "/mnt/data/usr/sbin/$b"
             chmod 755 "/mnt/data/usr/sbin/$b"
         done
-        for b in dropbearmulti busybox-extra codex_webui plugin-service codex_ble; do
+        for b in dropbearmulti codex_webui plugin-service codex_ble; do
             cp "/fixture/payload/$b" "/mnt/data/data/codex/bin/$b"
             chmod 755 "/mnt/data/data/codex/bin/$b"
         done

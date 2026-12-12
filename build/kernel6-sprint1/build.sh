@@ -781,14 +781,8 @@ build_hub() {
     "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
         -Wl,--build-id=none -I "$SRC/tools/include/nolibc" "$HERE/tools/k6-stage.c" \
         -o "$OUT_DIR/k6-stage"
-    "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
-        -Wl,--build-id=none -I "$SRC/tools/include/nolibc" "$HERE/tools/k6-insmod.c" \
-        -o "$OUT_DIR/k6-insmod"
-    # usb_port_service.sh attaches a verified dongle pack to a loop device with this
-    # (the hub's BusyBox has no losetup); install it beside k6-insmod.
-    "${CROSS}gcc" "${init_flags[@]}" -Wall -Wextra -Werror -static -nostdlib -no-pie -s \
-        -Wl,--build-id=none -I "$SRC/tools/include/nolibc" "$HERE/tools/k6-loop.c" \
-        -o "$OUT_DIR/k6-loop"
+    # Module loading and loop attachment use the complete BusyBox 1.37 in the
+    # slim root (insmod, losetup); there are no host-built helpers for them.
 
     # vmlinux.bin + DTB, LZMA like the stock image and Harmony-NG (props 0x5d, 8 MB dictionary,
     # the size in the header: the Atheros U-Boot 1.1.4 decoder reads it), then the uImage
@@ -1088,7 +1082,7 @@ build_busybox() {
     make -C "$b" CROSS_COMPILE="$CROSS" defconfig > /dev/null
     # static; tc does not build against Linux >= 6.8 headers (CBQ removed), not needed here.
     # The Matter plumbing QEMU gate also needs IPv6 addresses/routes and the
-    # swap/loop applets the hub's busybox-extra carries in production.
+    # swap/loop applets the complete BusyBox 1.37 in the slim root carries in production.
     sed -i -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' -e 's/^CONFIG_TC=y/# CONFIG_TC is not set/' \
         -e 's/^# CONFIG_FEATURE_IPV6 is not set/CONFIG_FEATURE_IPV6=y/' \
         -e 's/^# CONFIG_IPADDR is not set/CONFIG_IPADDR=y/' \

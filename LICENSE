@@ -65,7 +65,7 @@ These keep their own licences:
 
 - Dropbear SSH 2025.89, built into payload/bin/dropbearmulti:
   third_party/dropbear-2025.89/LICENSE.
-- BusyBox 1.37.0, built into payload/bin/busybox-extra: GNU General Public
+- BusyBox 1.37.0, built into the 3.0 slim root as /bin/busybox: GNU General Public
   License version 2, third_party/busybox-1.37.0/LICENSE. Its corresponding
   source (the upstream release, our patch and configuration, and the build
   scripts) is described in third_party/busybox-1.37.0/README.md. The GPL

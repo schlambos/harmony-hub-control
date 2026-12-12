@@ -25,10 +25,17 @@ if [ -d "$REPO_ROOT/payload/scripts" ]; then
         [ -f "$REPO_ROOT/payload/scripts/$f" ] || { echo "docker.sh: missing staged input $REPO_ROOT/payload/scripts/$f" >&2; exit 1; }
         cp "$REPO_ROOT/payload/scripts/$f" "$HERE/out/$f"
     done
-    for b in codex_ble dropbearmulti busybox-extra codex_webui plugin-service; do
+    for b in codex_ble dropbearmulti codex_webui plugin-service; do
         [ -f "$REPO_ROOT/payload/bin/$b" ] || { echo "docker.sh: missing staged input $REPO_ROOT/payload/bin/$b" >&2; exit 1; }
         cp "$REPO_ROOT/payload/bin/$b" "$HERE/out/$b"
     done
+    # The slim root's own BusyBox: the complete 1.37 build, with its applet
+    # link list. The QEMU gates run hub scripts on this binary, never on the
+    # recovery BusyBox or a test-staged busybox-extra.
+    [ -f "$REPO_ROOT/build/output/busybox" ] || {
+        echo "docker.sh: missing $REPO_ROOT/build/output/busybox (run build/build_harmony_tools_kali.sh first)" >&2; exit 1; }
+    cp "$REPO_ROOT/build/output/busybox" "$HERE/out/busybox"
+    cp "$REPO_ROOT/third_party/busybox-1.37.0/applets.txt" "$HERE/out/applets.txt"
     cp "$REPO_ROOT/payload/bin/dropbearmulti" "$HERE/out/qemu-dropbearmulti"
 fi
 args=(--rm -v "$HERE:/k6s1b" -v "$DL:/dl" -v "${WORKVOL:-k6s1b-work}:/work" -e DL=/dl -e WORK=/work

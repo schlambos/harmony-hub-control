@@ -7,9 +7,16 @@
 #   - /usr/sbin/wpa_supplicant (427 KiB stock WEXT-only binary; 6.18 /init
 #     bind-mounts the verified nl80211 wolfSSL 2.11 supplicant from RAM over it)
 #
-# Also proves statically that every binary, script, firmware blob and shared
-# library needed by the 6.18 userland (hal, Lua engine, BlueZ, wpa_supplicant
-# bind, Melodious init.sh and services) remains present and resolvable.
+# It also replaces the stock BusyBox 1.13.4 with the complete BusyBox 1.37
+# (payload/bin/busybox-extra's successor, built from third_party/busybox-1.37.0)
+# and installs every applet link the stock image does not already have, using
+# the stock link locations. 3.0 has one BusyBox: PID 1, the stock rcS/inittab/
+# udhcpc scripts and every Melodious script use it.
+#
+# Finally it proves statically that every binary, script, firmware blob and
+# shared library needed by the 6.18 userland (hal, Lua engine, BlueZ,
+# wpa_supplicant bind, Melodious init.sh and services) remains present and
+# resolvable, and that the new BusyBox is the only one.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,10 +25,17 @@ OUT_DIR="${OUT_DIR:-$K6DIR/out}"
 STOCK_TAR="${1:-$OUT_DIR/qemu/stock-fs.tar}"
 OUT_SQFS="${2:-$OUT_DIR/slim-root-extra.sqfs}"
 BS="${SLIM_ROOT_BS:-256K}"
-MAX_BYTES="${SLIM_ROOT_MAX_BYTES:-3014656}"  # 2,944 KiB (46 EBs); <= 3,072 KiB (48 EBs)
+# Layout R mtd3 is 3,264 KiB (51 x 64 KiB erase blocks): 2,944 KiB + 5 blocks
+# (the BusyBox 1.37 build needs about 215 KiB compressed, plus one block of
+# margin). mtd4 keeps 5,568 KiB (87 EBs) and stays above the 1,536 KiB floor.
+MAX_BYTES="${SLIM_ROOT_MAX_BYTES:-3342336}"  # 3,264 KiB (51 EBs)
+BUSYBOX="${SLIM_ROOT_BUSYBOX:-$OUT_DIR/busybox}"
+APPLETS="${SLIM_ROOT_APPLETS:-$(dirname "$BUSYBOX")/applets.txt}"
 WORK_DIR="${WORK:-/tmp}/slim-root-build"
 
 [ -f "$STOCK_TAR" ] || { echo "Error: $STOCK_TAR missing (run qemu/qemu_test.sh fs first)" >&2; exit 1; }
+[ -f "$BUSYBOX" ] || { echo "Error: $BUSYBOX missing (build the complete BusyBox 1.37: build/build_harmony_tools_kali.sh)" >&2; exit 1; }
+[ -f "$APPLETS" ] || { echo "Error: $APPLETS missing (the applet link list that ships with the BusyBox build)" >&2; exit 1; }
 command -v mksquashfs >/dev/null || { echo "Error: mksquashfs not found" >&2; exit 1; }
 
 rm -rf "$WORK_DIR" && mkdir -p "$WORK_DIR"
@@ -55,19 +69,64 @@ fi
 
 REMOVED_COUNT=$(wc -l < "$REMOVED_LOG" | tr -d ' ')
 REMOVED_BYTES=$(awk '{s+=$1} END{print s+0}' "$REMOVED_LOG")
+
+# The image size before the BusyBox swap, for the report: the same removals,
+# the same mksquashfs options, the stock /bin/busybox still in place.
+BEFORE_SQFS="$WORK_DIR/before-busybox.sqfs"
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1796428800}"
+mksquashfs "$ROOT" "$BEFORE_SQFS" -b "$BS" -comp xz -noappend -all-root -no-xattrs -no-exports \
+    -processors 1 > "$WORK_DIR/mksquashfs-before.log" 2>&1 || {
+        tail -n 20 "$WORK_DIR/mksquashfs-before.log" >&2; exit 1; }
+BEFORE_IMAGE_BYTES=$(stat -c %s "$BEFORE_SQFS")
+rm -f "$BEFORE_SQFS"
+
+# Replace the stock BusyBox 1.13.4 with the complete BusyBox 1.37, then add
+# every applet link the stock image does not already have. The link list is
+# generated from the built binary (make install CONFIG_PREFIX=...), so the
+# script never guesses an applet name or its stock location.
+python3 - "$ROOT" "$BUSYBOX" "$APPLETS" <<'PY'
+import os, shutil, sys
+
+root, busybox, applets = sys.argv[1:4]
+dst = os.path.join(root, 'bin/busybox')
+if not os.path.exists(dst):
+    sys.exit("FAIL: the stock root has no /bin/busybox to replace")
+shutil.copyfile(busybox, dst)
+os.chmod(dst, 0o755)
+
+added = kept = 0
+for line in open(applets):
+    rel = line.strip()
+    if not rel:
+        continue
+    if not rel.startswith('/'):
+        sys.exit(f"FAIL: applet list entry is not an absolute path: {rel!r}")
+    p = os.path.join(root, rel.lstrip('/'))
+    if os.path.lexists(p):
+        kept += 1
+        continue
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    target = os.path.relpath(dst, os.path.dirname(p))
+    os.symlink(target, p)
+    added += 1
+print(f"  [ok] BusyBox 1.37 installed as /bin/busybox ({os.path.getsize(dst)} B); "
+      f"{added} applet links added, {kept} stock links kept")
+PY
+
 AFTER_COUNT=$(find "$ROOT" -type f | wc -l | tr -d ' ')
 AFTER_BYTES=$(find "$ROOT" -type f -exec stat -c %s {} + | awk '{s+=$1} END{print s}')
 
 echo "=== Slim root (slim_root_extra) removed files ($REMOVED_COUNT files, $REMOVED_BYTES B) ==="
 cat "$REMOVED_LOG"
-echo "=== Before: $BEFORE_COUNT files ($BEFORE_BYTES B); After: $AFTER_COUNT files ($AFTER_BYTES B) ==="
+echo "=== Files before: $BEFORE_COUNT ($BEFORE_BYTES B); after: $AFTER_COUNT ($AFTER_BYTES B) ==="
+echo "=== Slim-root image before the BusyBox swap: $BEFORE_IMAGE_BYTES B; after it will be reported below ==="
 
 # Static completeness proof: verify every required 6.18 userland binary, script,
 # firmware file, and ELF DT_NEEDED shared library is intact in the slim root.
-python3 - "$ROOT" "$REMOVED_LOG" <<'PY'
-import os, re, subprocess, sys
+python3 - "$ROOT" "$REMOVED_LOG" "$APPLETS" <<'PY'
+import os, re, struct, subprocess, sys
 
-root, removed_log = sys.argv[1:3]
+root, removed_log, applets = sys.argv[1:4]
 
 def must_exist(rel, desc):
     p = os.path.join(root, rel.lstrip('/'))
@@ -79,8 +138,8 @@ def must_exist(rel, desc):
 print("=== Verifying 6.18 userland completeness in slim_root_extra ===")
 required = [
     ('/sbin/init', 'stock init'),
-    ('/bin/busybox', 'stock BusyBox 1.13'),
-    ('/bin/sh', 'shell'),
+    ('/bin/busybox', 'complete BusyBox 1.37'),
+    ('/bin/sh', 'shell (BusyBox ash)'),
     ('/etc/init.d/rcS', 'boot rcS'),
     ('/usr/bin/hal', 'Logitech HAL'),
     ('/usr/bin/netmonitor', 'Wi-Fi netmonitor'),
@@ -94,6 +153,51 @@ required = [
 ]
 for rel, desc in required:
     must_exist(rel, desc)
+
+# The one BusyBox: the binary is a static MIPS ELF, every applet link in the
+# build's list exists and resolves to it, and the retired busybox-extra is
+# gone from the image.
+bb = os.path.join(root, 'bin/busybox')
+with open(bb, 'rb') as f:
+    hdr = f.read(20)
+if hdr[:4] != b'\x7fELF' or len(hdr) < 20:
+    sys.exit("FAIL: /bin/busybox is not an ELF binary")
+e_machine = struct.unpack('>H', hdr[18:20])[0]
+if e_machine != 8:  # EM_MIPS
+    sys.exit(f"FAIL: /bin/busybox is not a MIPS ELF (e_machine={e_machine})")
+print(f"  [ok] /bin/busybox is a MIPS ELF ({os.path.getsize(bb)} B)")
+
+missing_links = []
+def resolve_in_root(rel):
+    import posixpath
+    seen = 0
+    cur = rel
+    while seen < 8:
+        p = os.path.join(root, cur.lstrip('/'))
+        if not os.path.islink(p):
+            return cur
+        t = os.readlink(p)
+        cur = t if t.startswith('/') else posixpath.normpath(posixpath.join(posixpath.dirname(cur), t))
+        seen += 1
+    return None
+
+for line in open(applets):
+    rel = line.strip()
+    if not rel:
+        continue
+    p = os.path.join(root, rel.lstrip('/'))
+    if not os.path.lexists(p):
+        missing_links.append(rel)
+    elif resolve_in_root(rel) != '/bin/busybox':
+        missing_links.append(f"{rel} -> {os.readlink(p)}")
+if missing_links:
+    sys.exit(f"FAIL: applet links missing or not pointing at /bin/busybox: {missing_links[:10]}")
+print(f"  [ok] applet links resolve to /bin/busybox: {sum(1 for l in open(applets) if l.strip())} checked")
+
+for extra in ('/data/codex/bin/busybox-extra', '/bin/busybox-extra'):
+    if os.path.lexists(os.path.join(root, extra.lstrip('/'))):
+        sys.exit(f"FAIL: retired {extra} is still in the slim root")
+print("  [ok] busybox-extra is absent from the slim root")
 
 # Verify Lua engine (luaworks / opt/logitech) and CSR Bluetooth PSKEY firmware exist
 lua_hits = []
@@ -159,7 +263,7 @@ mksquashfs "$ROOT" "$OUT_SQFS" -b "$BS" -comp xz -noappend -all-root -no-xattrs 
 SIZE=$(stat -c %s "$OUT_SQFS")
 SHA=$(sha256sum "$OUT_SQFS" | awk '{print $1}')
 echo "$SHA" > "${OUT_SQFS}.sha256"
-echo "slim-root-extra.sqfs (-b $BS): $SIZE bytes ($(( (SIZE + 1023) / 1024 )) KiB), limit $MAX_BYTES bytes ($((MAX_BYTES - SIZE)) B spare), sha256=$SHA"
+echo "slim-root-extra.sqfs (-b $BS): before the BusyBox swap $BEFORE_IMAGE_BYTES bytes ($(( (BEFORE_IMAGE_BYTES + 1023) / 1024 )) KiB); after $SIZE bytes ($(( (SIZE + 1023) / 1024 )) KiB), +$(( SIZE - BEFORE_IMAGE_BYTES )) B; limit $MAX_BYTES bytes ($((MAX_BYTES - SIZE)) B spare), sha256=$SHA"
 if [ "$SIZE" -gt "$MAX_BYTES" ]; then
     echo "Error: slim-root-extra.sqfs exceeds mtd3 limit ($SIZE > $MAX_BYTES)" >&2
     exit 2

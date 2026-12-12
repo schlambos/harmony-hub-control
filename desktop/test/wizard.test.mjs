@@ -2360,7 +2360,7 @@ test("Screen 3 Step 3 non-USB failures match the real error instead of blaming t
 
   // 1. Older hub zip (missing files required by this app — raw, friendly, or Electron IPC-wrapped)
   for (const err of [
-    "The hub zip is missing payload/bin/codex_webos, payload/bin/codex_usbeth, payload/bin/busybox-extra.",
+    "The hub zip is missing payload/bin/codex_webos, payload/bin/codex_usbeth, payload/bin/codex_dhcpd.",
     "Error invoking remote method 'wizard:install-hub': Error: The hub zip is missing payload/bin/codex_webos, payload/bin/codex_usbeth.",
     "This hub zip is older than this app (or incomplete) and is missing files this version requires: payload/bin/codex_webos. Use a hub zip matching this app's version.",
   ]) {

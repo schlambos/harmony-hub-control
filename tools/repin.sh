@@ -29,7 +29,7 @@ BEARSSL_SHA256=6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
 BUN_VERSION=1.3.14
 
 ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker codex_ble plugin-service"
-ALL_BINS="$ZIG_BINS busybox-extra dropbearmulti"
+ALL_BINS="$ZIG_BINS busybox dropbearmulti"
 
 usage() {
   cat <<'EOF'
@@ -194,6 +194,7 @@ resolve_bun() {
 binary_path() {
   case "$1" in
     codex_flash_free) echo "payload/helpers/codex_flash_free" ;;
+    busybox) echo "third_party/busybox-1.37.0/busybox" ;;
     webos-worker) echo "payload/plugins/com.melodious.webos.mpk" ;;
     androidtv-worker) echo "payload/plugins/com.melodious.androidtv.mpk" ;;
     *) echo "payload/bin/$1" ;;
@@ -250,7 +251,7 @@ ensure_bearssl() {
 build_one() {
   _name="$1"
   case "$_name" in
-    busybox-extra|dropbearmulti)
+    dropbearmulti)
       if [ "$(uname -s)" != Linux ]; then
         echo "error: $_name cannot be rebuilt on $(uname -s) (needs Linux / GNU make / Bootlin toolchain; run 'sh tools/ci/rebuild_in_docker.sh' or build on Linux)" >&2
         exit 1
@@ -358,9 +359,9 @@ build_one() {
       echo "repin: building codex_ble..."
       sh build/build_codex_ble.sh "$OFFICIAL_ZIG" "$REPO_ROOT/payload/bin/codex_ble"
       ;;
-    busybox-extra)
+    busybox)
       resolve_zig
-      echo "repin: building busybox-extra..."
+      echo "repin: building the complete BusyBox 1.37..."
       _bb_ver=1.37.0
       _bb_sha=3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
       _bb_tar="$REPO_ROOT/build/tmp/busybox-$_bb_ver.tar.bz2"
@@ -386,8 +387,15 @@ build_one() {
         make -s -C "$REPO_ROOT/build/tmp/busybox-$_bb_ver" O="$REPO_ROOT/build/tmp/busybox-out" -j"$(nproc)" \
           CC="$REPO_ROOT/build/busybox-zig-cc.sh" AR="$REPO_ROOT/build/busybox-zig-ar.sh" \
           HOSTCC="${HOSTCC:-cc}" EXTRA_LDFLAGS="-s $_pdr" SKIP_STRIP=y busybox
+        rm -rf "$REPO_ROOT/build/tmp/busybox-install"
+        make -s -C "$REPO_ROOT/build/tmp/busybox-$_bb_ver" O="$REPO_ROOT/build/tmp/busybox-out" \
+          CONFIG_PREFIX="$REPO_ROOT/build/tmp/busybox-install" \
+          CC="$REPO_ROOT/build/busybox-zig-cc.sh" AR="$REPO_ROOT/build/busybox-zig-ar.sh" \
+          HOSTCC="${HOSTCC:-cc}" EXTRA_LDFLAGS="-s $_pdr" SKIP_STRIP=y install
       )
-      cp "$REPO_ROOT/build/tmp/busybox-out/busybox" "$REPO_ROOT/payload/bin/busybox-extra"
+      cp "$REPO_ROOT/build/tmp/busybox-out/busybox" "$REPO_ROOT/third_party/busybox-1.37.0/busybox"
+      (cd "$REPO_ROOT/build/tmp/busybox-install" && find . -type l | sed 's|^\.||' | LC_ALL=C sort) \
+        > "$REPO_ROOT/third_party/busybox-1.37.0/applets.txt"
       ;;
     dropbearmulti)
       echo "repin: building dropbearmulti..."
