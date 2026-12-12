@@ -1152,8 +1152,13 @@ local function remoteImageKeepAlive()
     if type(system.tiggleWatchDog) == "function" then
       pcall(system.tiggleWatchDog)
     end
-    if type(system.yield) == "function" and coroutine and coroutine.running and
-        coroutine.running() ~= nil then
+    -- The task sandbox has no `coroutine` global: works/sandbox.lua gives
+    -- tasks only a few names, and system.yield() is the API it provides for
+    -- yielding. This handler runs in a luaworks task like stock socket and
+    -- netlink code, so call it directly (as line 2844 already does) rather
+    -- than testing coroutine.running(), which would raise a nil-global error
+    -- the moment a picture is served and take the task down.
+    if type(system.yield) == "function" then
       pcall(system.yield)
     end
   end

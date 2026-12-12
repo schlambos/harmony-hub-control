@@ -33,6 +33,13 @@ cp -a /seed/. "$HUB"/data/
 cp /src/netservicestarter.lua "$HUB"/opt/luaworks/tasks/connectserver/netservicestarter.lua
 cp /src/codexactivity.lua "$HUB"/pkg/codexactivity/codexactivity.lua
 cp /src/codexmqtt.lua "$HUB"/pkg/codexmqtt/codexmqtt.lua
+# A stored background fixture for the remote-image probe. A real 240x320
+# 8-bit RGBA PNG, over the 8 KiB read chunk, so the handler has to yield
+# between chunks (#463). The index marks it as an image, as
+# codexactivity CommitRemoteBackground does.
+if [ -f /seed/bg_engineboot.png ]; then
+  cp /seed/bg_engineboot.png "$HUB"/data/resources/bg_engineboot.png
+fi
 printf '{"plugin":"codexactivity"}\n' > "$HUB"/pkg/codexactivity/manifest.json
 printf '{"plugin":"codexmqtt"}\n' > "$HUB"/pkg/codexmqtt/manifest.json
 cp /src/codex_hbus "$HUB"/data/codex/bin/codex_hbus
@@ -44,7 +51,7 @@ if [ "${WEBUI:-0}" = 1 ]; then
   chmod 755 "$HUB"/data/codex/bin/codex_hbus.real
 fi
 
-export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203 WEDGE WEDGE_PROBE_SECONDS CLOUD
+export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203 WEDGE WEDGE_PROBE_SECONDS CLOUD REMOTE_IMAGE
 exec unshare --user --map-root-user --mount --pid --net --fork sh -c '
 fail() { echo "FAIL $*" >> /out/verdict; }
 
@@ -221,6 +228,22 @@ WRAP
   chmod 755 "$HUB"/data/codex/bin/codex_hbus
   : > "$HUB"/data/codex/helper-execs.log
   ENGINE_PID=$ENGINE python3 -I /src/webui_checks.py || fail "codex_webui checks failed (see the report below)"
+fi
+
+# --remote-image: fetch a stored multi-chunk background through the stock
+# engine LTCP server, the way a screen remote does. The response is raw JSON
+# plus the picture binary tail, checked byte for byte. Probe counters in the
+# response prove the handler tickles the watchdog and yields between read
+# chunks. The old coroutine.running() access died in the task sandbox first.
+if [ "$ready" -eq 1 ] && [ "${REMOTE_IMAGE:-0}" = 1 ]; then
+  if REMOTE_IMAGE_FILE="$HUB/data/resources/bg_engineboot.png" \
+      python3 -I /src/remote_image_probe.py > /out/remote-image.log 2>&1; then
+    cat /out/remote-image.log >> /out/verdict
+  else
+    [ ! -f /out/remote-image.log ] || cat /out/remote-image.log >> /out/verdict
+    fail "remote image was not served through the engine"
+  fi
+  echo "remote-image probe ran" >> /out/verdict
 fi
 
 # --cloud: ten minutes against a dead Logitech cloud, with Melodious installed
