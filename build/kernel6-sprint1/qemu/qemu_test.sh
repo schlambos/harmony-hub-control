@@ -1420,8 +1420,8 @@ test_ble() {
 #   mtd0 u-boot   0x000000  64 KiB ro
 #   mtd1 loader   0x010000 960 KiB rw  (6.18 kexec trampoline + 2s button window + mtd2 fallback)
 #   mtd2 recovery 0x100000 1728 KiB rw (6.18 USB CDC-NCM WINNCM + DHCP + httpd API + key-only SSH)
-#   mtd3 root     0x2b0000 3264 KiB rw/ro (slim root + complete BusyBox 1.37, squashfs-xz -b 256K)
-#   mtd4 data     0x5e0000 5568 KiB rw (JFFS2 persistent overlay upper + Melodious)
+#   mtd3 root     0x2b0000 3136 KiB rw/ro (slim root + complete BusyBox 1.37, squashfs-xz -b 256K)
+#   mtd4 data     0x5c0000 5696 KiB rw (JFFS2 persistent overlay upper + Melodious)
 #   mtd5 store    0xb50000 4736 KiB rw (JFFS2 stage-2 norescue + core.sqfs + dongle.sqfs, 512 KiB floor)
 #   mtd6 mfg      0xff0000  64 KiB ro
 test_layout_r() {
@@ -1440,7 +1440,7 @@ test_layout_r() {
     local hub_dongle="$OUT_DIR/k6s2-dongle.sqfs"
     local secs="${BOOT_SECONDS:-130}"
     local stage2_id core_pack_id
-    local MTD_LR="phram.phram=nor,$FLASH_ADDR,16Mi,64ki mtdparts=nor:64k(u-boot)ro,960k(loader),1728k(recovery),3264k(root),5568k(data),4736k(store),64k(mfg)ro"
+    local MTD_LR="phram.phram=nor,$FLASH_ADDR,16Mi,64ki mtdparts=nor:64k(u-boot)ro,960k(loader),1728k(recovery),3136k(root),5696k(data),4736k(store),64k(mfg)ro"
     local KARGS_LR="mem=64M console=ttyS1 $MTD_LR rdinit=/init"
     local KARGS_LR_PREP="$MEMORY $MTD_LR"
     local LR_LOADER_QEMU=(qemu-system-mips -M malta -cpu 24Kc -m 256 -display none -monitor none
@@ -1458,7 +1458,8 @@ test_layout_r() {
                "$OUT_DIR/k6s2-core-pack-id" "$OUT_DIR/k6s2-dongle-pack-id" \
                "$OUT_DIR/rcS.local" "$OUT_DIR/init.sh" "$OUT_DIR/dropbearmulti" \
                "$OUT_DIR/busybox" "$OUT_DIR/codex_webui" "$OUT_DIR/plugin-service" \
-               "$OUT_DIR/codex_ble" "$OUT_DIR/usb_port_service.sh" "$OUT_DIR/recovery_ap.sh"; do
+               "$OUT_DIR/codex_ble" "$OUT_DIR/usb_port_service.sh" "$OUT_DIR/recovery_ap.sh" \
+               "$OUT_DIR/qemu-test-modules/sd_mod.ko"; do
         [ -s "$req" ] || { echo "layout-r: missing prerequisite $req" >&2; return 1; }
     done
     [ -n "${HUB1_BACKUP:-}" ] && [ -f "$HUB1_BACKUP/mtd4.bin" ] ||
@@ -1492,8 +1493,8 @@ PARTS = [
     ('u-boot',   0x000000, 0x010000),
     ('loader',   0x010000, 0x0f0000),
     ('recovery', 0x100000, 0x1b0000),
-    ('root',     0x2b0000, 0x330000),
-    ('data',     0x5e0000, 0x570000),
+    ('root',     0x2b0000, 0x310000),
+    ('data',     0x5c0000, 0x590000),
     ('store',    0xb50000, 0x4a0000),
     ('mfg',      0xff0000, 0x010000),
 ]
@@ -1507,7 +1508,7 @@ def build_img(loader_path, rec_path, out_path):
         ('u-boot',   0x000000, 0x010000, os.path.join(backup, 'mtd0.bin')),
         ('loader',   0x010000, 0x0f0000, loader_path),
         ('recovery', 0x100000, 0x1b0000, rec_path),
-        ('root',     0x2b0000, 0x330000, slim_root),
+        ('root',     0x2b0000, 0x310000, slim_root),
         ('mfg',      0xff0000, 0x010000, os.path.join(backup, 'mtd6.bin')),
     ]
     for name, off, limit, path in slots:
@@ -1568,6 +1569,31 @@ PY
             cp "$OUT_DIR/k6s2-core-pack-id" "$dir/fixture/expected-core-pack-id"
             cp "$OUT_DIR/k6s2-dongle-pack-id" "$dir/fixture/expected-dongle-pack-id"
             tar -C "$dir/fixture/stage2" -xf "$hub_stage2_tar"
+            # This PR's payload (the update's mtd4 footprint: every binary,
+            # script and Lua file the installer writes into the overlay
+            # upper) and the plugin waves the budget measures after.
+            mkdir -p "$dir/fixture/payload-bin"
+            for b in codex_ble codex_bt_pair_agent codex_bthid_keyboard codex_dhcpd \
+                     codex_hal_ltcp codex_hbus codex_hubd codex_portal codex_usbeth \
+                     codex_webui dropbearmulti plugin-service; do
+                cp "$OUT_DIR/$b" "$dir/fixture/payload-bin/$b"
+            done
+            for s in init.sh ble_service.sh bundled_plugins.sh codex_breadcrumb.sh \
+                     hubd_service.sh matter_usb.sh offline_egress_guard.sh recovery_ap.sh \
+                     usb_eth_service.sh usb_port_service.sh dropbear dropbearkey rcS.local \
+                     netservicestarter.lua codexactivity.lua codexmqtt.lua; do
+                cp "$OUT_DIR/$s" "$dir/fixture/payload/$s"
+            done
+            mkdir -p "$dir/fixture/plugins1" "$dir/fixture/plugins2" "$dir/fixture/plugins3"
+            cp "$OUT_DIR"/plugins-budget-bundled/*.mpk "$dir/fixture/plugins1/" 2>/dev/null || true
+            if [ -d "$OUT_DIR/plugins-budget-extra" ]; then
+                # Largest pair first (the reported worst pair), the rest last.
+                local mpk n=0
+                while read -r mpk; do
+                    n=$((n + 1))
+                    cp "$mpk" "$dir/fixture/plugins$((n < 3 ? 2 : 3))/"
+                done < <(ls -S "$OUT_DIR"/plugins-budget-extra/*.mpk 2>/dev/null || true)
+            fi
         fi
         (cd "$dir" && find . | cpio -o -H newc --quiet) > "$cpio"
         rm -f "$outf"
@@ -1603,8 +1629,8 @@ PY
     python3 - "$lr_staged" "$lr_boot1" <<'PY' | tee -a "$R/lr-proof1-normal.log"
 import sys
 a, b = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
-parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0x1b0000), (0x2b0000, 0x330000),
-         (0x5e0000, 0x570000), (0xb50000, 0x4a0000), (0xff0000, 0x10000)]
+parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0x1b0000), (0x2b0000, 0x310000),
+         (0x5c0000, 0x590000), (0xb50000, 0x4a0000), (0xff0000, 0x10000)]
 changed = [i for i, (o, s) in enumerate(parts) if a[o:o+s] != b[o:o+s]]
 assert changed == [4], f'Proof 1 changed unexpected partitions: {changed}'
 print('RESULT lr_proof1_only_mtd4_changed=OK')
@@ -1750,8 +1776,8 @@ PY
     python3 - "$lr_boot1" "$lr_fr1" <<'PY' | tee -a "$R/lr-proof5-fr1.log"
 import sys
 a, b = open(sys.argv[1], 'rb').read(), open(sys.argv[2], 'rb').read()
-parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0x1b0000), (0x2b0000, 0x330000),
-         (0x5e0000, 0x570000), (0xb50000, 0x4a0000), (0xff0000, 0x10000)]
+parts = [(0x0, 0x10000), (0x10000, 0xf0000), (0x100000, 0x1b0000), (0x2b0000, 0x310000),
+         (0x5c0000, 0x590000), (0xb50000, 0x4a0000), (0xff0000, 0x10000)]
 changed = [i for i, (o, s) in enumerate(parts) if a[o:o+s] != b[o:o+s]]
 assert changed == [4], f'Factory reset changed unexpected partitions: {changed}'
 print('RESULT lr_proof5_only_mtd4_changed=OK')
@@ -1770,10 +1796,15 @@ PY
     cat "$HUB1_BACKUP"/mtd{0,1,2,3,4,5,6}.bin > "$hub1_flash"
     [ "$(stat -c %s "$hub1_flash")" = 16777216 ] || { echo "Error: Hub 1 flash image is not 16 MB" >&2; return 1; }
     local h1dir="$T/lr-h1-ext" h1cpio="$T/lr-h1-ext.cpio"
-    initramfs_recovery "$h1dir" "$HERE/layout_r_fixture.sh" "$h1cpio" \
-        sh mount umount mkdir rm cp cat grep awk df sync sleep tar poweroff
+    # The slim root's own BusyBox (like every layout-r fixture); sd_mod is a
+    # module in the trimmed Malta test kernel and the extract needs the IDE
+    # disk as /dev/sda (see the fixture's comment).
+    initramfs "$h1dir" "$HERE/layout_r_fixture.sh" "$h1cpio" \
+        sh mount umount mkdir rm cp cat grep awk df sync sleep ln realpath mktemp flock \
+        rmdir mv wc sed printf dd sha256sum tar chmod insmod poweroff
     mkdir -p "$h1dir/fixture"
     printf 'extract-hub1-data\n' > "$h1dir/fixture/mode"
+    cp "$OUT_DIR/qemu-test-modules/sd_mod.ko" "$h1dir/fixture/sd_mod.ko"
     (cd "$h1dir" && find . | cpio -o -H newc --quiet) > "$h1cpio"
     rm -f "$hub1_data_img" "$hub1_data_tar" && truncate -s 16M "$hub1_data_img"
     timeout 180 "${QEMU[@]}" -serial stdio -initrd "$h1cpio" \
@@ -1789,6 +1820,13 @@ with tarfile.open(sys.argv[1]) as src, tarfile.open(sys.argv[2], 'w') as dst:
 PY
 
     lr_fixture_run budget-hub1 "$lr_hub_base" "$lr_hub1_out" lr-budget-hub1 "$KARGS_LR_PREP"
+    # The mtd4 floor (1,536 KiB) on the last plugin wave: the worst measured
+    # case must stay above it. The gate fails loudly when no wave reported.
+    local last_avail
+    last_avail=$(sed -n 's/^RESULT hub1_lr_mtd4_avail_p[0-9]_kib=\([0-9]*\).*$/\1/p' "$R/lr-budget-hub1.log" | tail -1)
+    [ -n "$last_avail" ] || { echo "layout-r: no mtd4 budget wave in $R/lr-budget-hub1.log" >&2; return 1; }
+    [ "$last_avail" -ge 1536 ] ||
+        { echo "layout-r: Hub 1 mtd4 fell to ${last_avail} KiB free, below the 1,536 KiB floor" >&2; return 1; }
     if grep -aq '^RESULT hub1_lr_dongle_on_store=OK' "$R/lr-budget-hub1.log"; then
         avail=$(sed -n 's/^RESULT lr_mtd5_with_dongle_avail_kib=//p' "$R/lr-budget-hub1.log" | tr -d '\r' | tail -1)
         [ "${avail:-0}" -ge 512 ] || { echo "layout-r: dongle pack fit but left $avail KiB, below the 512 KiB reserve" >&2; return 1; }
@@ -1810,17 +1848,27 @@ mtd1_used = os.path.getsize(loader)
 mtd2_used = os.path.getsize(rec)
 mtd3_used = os.path.getsize(root)
 mtd6_used = os.path.getsize(os.path.join(b1, 'mtd6.bin'))
-m4_used, m4_avail = getv('hub1_lr_mtd4_used_kib'), getv('hub1_lr_mtd4_avail_kib')
-m5_clean = getv('lr_mtd5_clean_avail_kib')
-m5_s2_u, m5_s2_a = getv('lr_mtd5_after_stage2_used_kib'), getv('lr_mtd5_after_stage2_avail_kib')
-m5_c_u, m5_c_a = getv('lr_mtd5_after_core_used_kib'), getv('lr_mtd5_after_core_avail_kib')
-m5_d_u, m5_d_a = getv('lr_mtd5_with_dongle_used_kib'), getv('lr_mtd5_with_dongle_avail_kib')
+WAVES = [
+    ('p0', 'payload only'),
+    ('p1', '+ bundled plugins'),
+    ('p2', '+ 2 largest TV plugins'),
+    ('p3', '+ all TV plugins'),
+]
 print("=== Layout R Full Hub 1 Free-Space Budget (all 7 partitions) ===")
 print(f"mtd0 u-boot    64 KiB (0x000000): {mtd0_used:7d} B used, {65536 - mtd0_used:7d} B free (stock ro)")
 print(f"mtd1 loader   960 KiB (0x010000): {mtd1_used:7d} B used, {983040 - mtd1_used:7d} B free ({(983040 - mtd1_used)/1024:.1f} KiB)")
 print(f"mtd2 recovery 1728 KiB (0x100000): {mtd2_used:7d} B used, {1769472 - mtd2_used:7d} B free ({(1769472 - mtd2_used)/1024:.1f} KiB)")
-print(f"mtd3 root     3264 KiB (0x2b0000): {mtd3_used:7d} B used, {3342336 - mtd3_used:7d} B free ({(3342336 - mtd3_used)/1024:.1f} KiB)")
-print(f"mtd4 data     5568 KiB (0x5e0000): {m4_used:4d} KiB used, {m4_avail:4d} KiB free (Hub 1 full config)")
+print(f"mtd3 root     3136 KiB (0x2b0000): {mtd3_used:7d} B used, {3211264 - mtd3_used:7d} B free ({(3211264 - mtd3_used)/1024:.1f} KiB)")
+for wave, label in WAVES:
+    u, a = getv(f'hub1_lr_mtd4_used_{wave}_kib'), getv(f'hub1_lr_mtd4_avail_{wave}_kib')
+    if u < 0:
+        continue
+    floor = 'above' if a >= 1536 else 'BELOW'
+    print(f"mtd4 data     5696 KiB (0x5c0000): {u:4d} KiB used, {a:4d} KiB free ({label}; {floor} the 1,536 KiB floor)")
+m5_clean = getv('lr_mtd5_clean_avail_kib')
+m5_s2_u, m5_s2_a = getv('lr_mtd5_after_stage2_used_kib'), getv('lr_mtd5_after_stage2_avail_kib')
+m5_c_u, m5_c_a = getv('lr_mtd5_after_core_used_kib'), getv('lr_mtd5_after_core_avail_kib')
+m5_d_u, m5_d_a = getv('lr_mtd5_with_dongle_used_kib'), getv('lr_mtd5_with_dongle_avail_kib')
 print(f"mtd5 store    4736 KiB (0xb50000): clean {m5_clean} KiB -> +stage2 {m5_s2_u}/{m5_s2_a} KiB -> +core {m5_c_u}/{m5_c_a} KiB -> +dongle {m5_d_u}/{m5_d_a} KiB free")
 print(f"mtd6 mfg       64 KiB (0xff0000): {mtd6_used:7d} B used, {65536 - mtd6_used:7d} B free (stock ro)")
 PY

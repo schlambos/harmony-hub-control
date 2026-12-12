@@ -13,7 +13,11 @@ replaces both the stock Logitech BusyBox 1.13.4 and the old gap-filling
   `ash`;
 - every Melodious script (`init.sh`, `usb_port_service.sh`, `matter_usb.sh`,
   the services and the desktop updater) uses the plain commands, with no
-  `$BB`, `ls -l` size tricks or `which` workarounds.
+  `$BB`, `ls -l` size tricks or `which` workarounds. One exception: the
+  updater's hub-side `hub_update.sh` also runs over SSH on 2.x hubs, where
+  only the stock 1.13 applets exist, so its `size_of`/`link_target_of`
+  helpers keep the `ls -l` forms (`wc`/`readlink` are busybox-extra applets,
+  retired here).
 
 The applet list is [`third_party/busybox-1.37.0/applets.txt`](../third_party/busybox-1.37.0/applets.txt)
 (135 applets, generated from the built binary). It includes `ash`/`sh`,
@@ -26,9 +30,13 @@ client only (no `-l`, no `-e`).
 The binary is static MIPS32 big-endian, built reproducibly with the pinned
 Zig 0.16.0 (musl) and one patch; the configuration is
 [`busybox.config`](../third_party/busybox-1.37.0/busybox.config). It replaces
-the stock 332 KB binary with about 924 KB in the read-only squashfs-xz image;
-mtd3 grew by 5 erase blocks (2,944 -> 3,264 KiB) for it, and removing
-`busybox-extra` from mtd4 more than pays that back on Hub 1 (see
+the stock 332 KB binary with 779,224 B (924,520 B untrimmed) in the read-only
+squashfs-xz image: 135 feature options nothing uses are off (unicode, xz/lzma/
+bzip2 archive autodetect, the TLS/wget-https stack, volumeid probes except the
+swap signature `matter_usb.sh` reads, vi/less/top/editing extras) while every
+applet and the stock scripts' behaviour is kept. mtd3 carries it in 3,136 KiB
+(2,944 + 3 erase blocks), and removing `busybox-extra` from mtd4 more than
+pays that back on Hub 1 (see
 [`build/kernel6-sprint1/README.md`](../build/kernel6-sprint1/README.md)).
 
 ## Source and licence

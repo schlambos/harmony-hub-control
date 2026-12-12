@@ -155,8 +155,11 @@ prune_backups_to_one() {
 # so credit only free memory plus what the kernel can reclaim: inactive file
 # cache and reclaimable slab.
 usable_kb() { awk '/^MemFree:|^Inactive\(file\):|^SReclaimable:/ {s += $2} END {print s + 0}' "$R/proc/meminfo"; }
-size_of() { wc -c < "$1" 2>/dev/null | tr -d "[:space:]"; }
-link_target_of() { readlink "$1" 2>/dev/null; }
+# Sized and linked with applets the stock 2.x hub's BusyBox 1.13 also has
+# (no wc, no readlink there; they arrive with 3.0's slim root, but this
+# script must also update hubs still on 2.x).
+size_of() { ls -l "$1" 2>/dev/null | awk '{print $5}'; }
+link_target_of() { ls -l "$1" 2>/dev/null | sed 's/.* -> //'; }
 
 # Temp names of the post-install wiring (see reserve_wiring in apply).
 # Swept at apply start and by the cleanup command, never by

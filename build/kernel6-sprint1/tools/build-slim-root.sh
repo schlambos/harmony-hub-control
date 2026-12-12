@@ -25,10 +25,11 @@ OUT_DIR="${OUT_DIR:-$K6DIR/out}"
 STOCK_TAR="${1:-$OUT_DIR/qemu/stock-fs.tar}"
 OUT_SQFS="${2:-$OUT_DIR/slim-root-extra.sqfs}"
 BS="${SLIM_ROOT_BS:-256K}"
-# Layout R mtd3 is 3,264 KiB (51 x 64 KiB erase blocks): 2,944 KiB + 5 blocks
-# (the BusyBox 1.37 build needs about 215 KiB compressed, plus one block of
-# margin). mtd4 keeps 5,568 KiB (87 EBs) and stays above the 1,536 KiB floor.
-MAX_BYTES="${SLIM_ROOT_MAX_BYTES:-3342336}"  # 3,264 KiB (51 EBs)
+# Layout R mtd3 is 3,136 KiB (49 x 64 KiB erase blocks): 2,944 KiB + 3 blocks
+# (the trimmed BusyBox 1.37 build needs about 160 KiB compressed, plus one
+# block of margin). mtd4 keeps 5,696 KiB (89 EBs); the measured Hub 1 budget
+# still falls below the 1,536 KiB floor even before plugins (README).
+MAX_BYTES="${SLIM_ROOT_MAX_BYTES:-3211264}"  # 3,136 KiB (49 EBs)
 BUSYBOX="${SLIM_ROOT_BUSYBOX:-$OUT_DIR/busybox}"
 APPLETS="${SLIM_ROOT_APPLETS:-$(dirname "$BUSYBOX")/applets.txt}"
 WORK_DIR="${WORK:-/tmp}/slim-root-build"

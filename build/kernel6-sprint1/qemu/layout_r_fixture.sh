@@ -32,6 +32,26 @@ report_store() { # $1 = label, $2 = mtd index
     umount /mnt/cache
 }
 
+report_data() { # $1 = wave label; mtd4 must be mounted at /mnt/data
+    echo "=== Layout R mtd4 (full Hub 1 configuration, wave $1) ==="
+    df -k /mnt/data
+    echo "RESULT hub1_lr_mtd4_total_${1}_kib=$(df -k /mnt/data | awk 'NR == 2 { print $2 }')"
+    echo "RESULT hub1_lr_mtd4_used_${1}_kib=$(df -k /mnt/data | awk 'NR == 2 { print $3 }')"
+    echo "RESULT hub1_lr_mtd4_avail_${1}_kib=$(df -k /mnt/data | awk 'NR == 2 { print $4 }')"
+}
+
+install_plugins() { # $1 = wave label, $2 = package dir (absent or empty: nothing to do)
+    [ -d "$2" ] || return 0
+    for p in "$2"/*.mpk; do
+        [ -f "$p" ] || continue
+        id=$(basename "$p" .mpk)
+        mkdir -p "/mnt/data/data/codex/plugins/$id/1"
+        cp "$p" "/mnt/data/data/codex/plugins/$id/1/pkg.mpk"
+    done
+    echo "RESULT hub1_lr_plugins_${1}=$(ls "$2"/*.mpk 2>/dev/null | wc -l)"
+    return 0
+}
+
 case "$mode" in
     prep-hub2)
         data_idx=$(find_mtd data)
@@ -115,6 +135,13 @@ case "$mode" in
         data_idx=$(find_mtd data)
         mount -t jffs2 -o ro "/dev/mtdblock${data_idx}" /mnt/data
         df -k /mnt/data
+        # sd_mod is a module in the Malta test kernel. Without it /dev/sda is
+        # absent and tar -cf /dev/sda would silently create a regular file on
+        # devtmpfs: the archive would die with the VM and the host would read
+        # an all-zero image back (an empty tar). Load it, then refuse loudly
+        # if the disk is still not a block device.
+        insmod /fixture/sd_mod.ko 2>/dev/null
+        [ -b /dev/sda ] || { echo "extract-hub1-data: no /dev/sda block device (sd_mod?)" >&2; exit 1; }
         tar -cf /dev/sda -C /mnt/data .
         umount /mnt/data
         sync
@@ -127,14 +154,53 @@ case "$mode" in
         store_idx=$(find_mtd store cache)
         mount -t jffs2 -o rw "/dev/mtdblock${data_idx}" /mnt/data
         tar -xf /fixture/hub1-data.tar -C /mnt/data
+        # This PR's payload replaces the hub's copies (the update's mtd4
+        # footprint): init.sh's exact retirement list, the payload binaries
+        # and scripts, and the same /etc, /usr, /opt and /pkg files the
+        # installer writes into the overlay upper.
+        rm -f /mnt/data/data/codex/bin/busybox-extra \
+              /mnt/data/data/codex/bin/k6-insmod /mnt/data/data/codex/bin/k6-loop
+        for b in codex_ble codex_bt_pair_agent codex_bthid_keyboard codex_dhcpd \
+                 codex_hal_ltcp codex_hbus codex_hubd codex_portal codex_usbeth \
+                 codex_webui dropbearmulti plugin-service; do
+            cp "/fixture/payload-bin/$b" "/mnt/data/data/codex/bin/$b"
+            chmod 755 "/mnt/data/data/codex/bin/$b"
+        done
+        for s in init.sh ble_service.sh bundled_plugins.sh codex_breadcrumb.sh \
+                 hubd_service.sh matter_usb.sh offline_egress_guard.sh recovery_ap.sh \
+                 usb_eth_service.sh usb_port_service.sh; do
+            cp "/fixture/payload/$s" "/mnt/data/data/codex/$s"
+            chmod 755 "/mnt/data/data/codex/$s"
+        done
+        cp /fixture/payload/dropbear /fixture/payload/dropbearkey /mnt/data/usr/sbin/
+        chmod 755 /mnt/data/usr/sbin/dropbear /mnt/data/usr/sbin/dropbearkey
+        cp /fixture/payload/rcS.local /mnt/data/etc/init.d/rcS.local
+        chmod 755 /mnt/data/etc/init.d/rcS.local
+        mkdir -p /mnt/data/opt/luaworks/tasks/connectserver
+        cp /fixture/payload/netservicestarter.lua /mnt/data/opt/luaworks/tasks/connectserver/
+        mkdir -p /mnt/data/pkg/codexactivity /mnt/data/pkg/codexmqtt
+        cp /fixture/payload/codexactivity.lua /mnt/data/pkg/codexactivity/
+        cp /fixture/payload/codexmqtt.lua /mnt/data/pkg/codexmqtt/
         sync
-        umount /mnt/data
-        mount -t jffs2 -o ro "/dev/mtdblock${data_idx}" /mnt/data
-        echo "=== Layout R mtd4 (full Hub 1 configuration) ==="
-        df -k /mnt/data
-        echo "RESULT hub1_lr_mtd4_total_kib=$(df -k /mnt/data | awk 'NR == 2 { print $2 }')"
-        echo "RESULT hub1_lr_mtd4_used_kib=$(df -k /mnt/data | awk 'NR == 2 { print $3 }')"
-        echo "RESULT hub1_lr_mtd4_avail_kib=$(df -k /mnt/data | awk 'NR == 2 { print $4 }')"
+        report_data p0
+        # The update installs the first-party plugins (bundled_plugins.sh
+        # ensure) and retires the daemons they replace (bundled_plugins.sh
+        # retire). The packages are copied into the plugin's first
+        # generation slot; on JFFS2 an installed generation costs about the
+        # package's own (compressed) size.
+        install_plugins p1 /fixture/plugins1
+        rm -f /mnt/data/data/codex/bin/codex_webos /mnt/data/data/codex/webos_service.sh \
+              /mnt/data/data/codex/bin/codex_androidtv /mnt/data/data/codex/androidtv_service.sh
+        sync
+        report_data p1
+        # Extra (TV) plugin waves, largest pair first: the worst realistic
+        # cases for the mtd4 floor.
+        install_plugins p2 /fixture/plugins2
+        sync
+        report_data p2
+        install_plugins p3 /fixture/plugins3
+        sync
+        report_data p3
         umount /mnt/data
 
         echo "=== Layout R mtd5 (clean -> stage-2 norescue -> core.sqfs -> dongle.sqfs) ==="
