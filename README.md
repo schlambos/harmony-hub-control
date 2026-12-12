@@ -139,6 +139,11 @@ python3 install_webui.py --hub-host <hub-ip> --hub-id <hub-id>
 On Windows, double-click `Install_Harmony_Control.cmd` or run
 `.\install_webui.ps1 -HubHost <hub-ip> -HubId <hub-id>`.
 
+On Windows, your antivirus may flag or quarantine the download. The flagged
+file is the bundled Dropbear SSH server. Read
+[Antivirus detections](docs/ANTIVIRUS.md) before you allow a flagged file:
+it lists what is detected and how to check a download against its checksum.
+
 Re-run the installer (or use the desktop app's **Update hub…**) to update.
 **[INSTALL.md](docs/INSTALL.md)** covers every flag, a full flash, `--turn-off`/`--turn-on`
 (experimental), rolling back and Docker/Unraid. The

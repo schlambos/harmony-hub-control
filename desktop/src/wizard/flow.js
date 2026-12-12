@@ -523,6 +523,114 @@
     return { kind: "not-found" };
   }
 
+  // Before-you-start checks, shown before rooting or installing. Each row
+  // says what this wizard could detect and what to do about the rest.
+  // Power and the install-time checks (Harmony-NG leftovers, free flash,
+  // free memory, the Extender package) cannot be read before the hub is
+  // rooted, so those rows say up front what will happen instead.
+  const USB_CABLE_ADVICE =
+    "Use a USB cable that carries data, not a charge-only cable. Plug the hub straight into this computer, not through a monitor or a USB hub. Try another USB port. On Windows, try running the app as administrator.";
+
+  function computeBeforeYouStartChecks(wiz) {
+    const signals = wiz?.classifyResult?.signals || null;
+    const hasClassify = Boolean(wiz?.classifyResult);
+    const usbConnected = Boolean(signals?.usb?.connected);
+    const lanAnswers = Boolean(
+      signals?.lan?.ports?.["8088"] ||
+        signals?.lan?.ports?.["8080"] ||
+        signals?.lan?.provisionInfo8088?.ok ||
+        signals?.lan?.webUi8080?.reachable ||
+        signals?.ssdp?.found
+    );
+
+    const checks = [];
+    if (usbConnected) {
+      checks.push({
+        key: "usb",
+        status: "ok",
+        title: "USB cable: found",
+        text: "This computer can see the hub over USB.",
+      });
+    } else if (hasClassify) {
+      checks.push({
+        key: "usb",
+        status: "warn",
+        title: "USB cable: not seen yet",
+        text: USB_CABLE_ADVICE,
+      });
+    } else {
+      checks.push({
+        key: "usb",
+        status: "todo",
+        title: "USB cable",
+        text: USB_CABLE_ADVICE,
+      });
+    }
+
+    checks.push({
+      key: "power",
+      status: "todo",
+      title: "Power: use the hub wall adapter",
+      text: "Use the hub's own wall adapter for setup and install. Do not power the hub from a laptop or monitor USB port. Laptop power may not carry the hub through a flash write.",
+    });
+
+    if (lanAnswers) {
+      checks.push({
+        key: "network",
+        status: "ok",
+        title: "Network: hub answers",
+        text: "This computer can reach the hub on the network.",
+      });
+    } else if (hasClassify && usbConnected) {
+      checks.push({
+        key: "network",
+        status: "todo",
+        title: "Network",
+        text: "The hub does not need Wi-Fi for the first USB steps. It joins your Wi-Fi in the next step.",
+      });
+    } else if (hasClassify) {
+      checks.push({
+        key: "network",
+        status: "warn",
+        title: "Network: hub not seen yet",
+        text: "Put the hub on the same Wi-Fi network as this computer, or connect it over USB. Wait a few minutes after the hub starts, then check again.",
+      });
+    } else {
+      checks.push({
+        key: "network",
+        status: "todo",
+        title: "Network",
+        text: "The hub should be on the same Wi-Fi network as this computer, or plugged into this computer over USB.",
+      });
+    }
+
+    checks.push({
+      key: "install_checks",
+      status: "todo",
+      title: "Install checks",
+      text: "Before it changes anything, the installer checks for Harmony-NG leftovers, free flash, free memory, and the Extender package. Harmony-NG leftovers that block the install are backed up first. If flash or memory is short, nothing is installed and the next screen says how much space to free. The installer never removes the Extender package.",
+    });
+    return checks;
+  }
+
+  function renderBeforeYouStartCard(wiz, id = "wizardBeforeYouStart") {
+    const checks = computeBeforeYouStartChecks(wiz);
+    return `
+      <div class="setup-focus-card" id="${escapeHtml(id)}">
+        <strong style="font-size:var(--fs-body-lg)">Before you start</strong>
+        <ul style="margin:var(--space-2) 0 0;padding-left:20px;display:grid;gap:6px;font-size:var(--fs-body-sm)">
+          ${checks
+            .map(
+              (check) => `<li data-before-check="${escapeHtml(check.key)}" data-before-status="${escapeHtml(check.status)}">
+                <strong>${escapeHtml(check.title)}.</strong> ${escapeHtml(check.text)}
+              </li>`
+            )
+            .join("")}
+        </ul>
+      </div>
+    `;
+  }
+
   function renderScreen1StatusCard(wiz, outcome) {
     if (!outcome) return "";
 
@@ -721,6 +829,8 @@
       </div>
 
       ${renderWedgeBanner(wiz)}
+
+      ${renderBeforeYouStartCard(wiz)}
 
       <div class="setup-focus-card" id="wizardStep1Controls">
         <fieldset class="wiz-choices">
@@ -1301,6 +1411,8 @@
 
       ${wiz.installChecklistFailedStep >= 3 ? "" : renderWedgeBanner(wiz)}
 
+      ${renderBeforeYouStartCard(wiz, "wizardBeforeYouStartInstall")}
+
       <div class="setup-focus-card" id="wizardStep3Install">
         <p class="muted" style="margin:0;font-size:var(--fs-body-sm)">
           ${escapeHtml(restartNote)}
@@ -1677,6 +1789,7 @@
     computeInstallChecklistItems,
     classifyScreen1Outcome,
     explainPlainError,
+    computeBeforeYouStartChecks,
     getInstallErrorHint,
     screen1ErrorText,
     renderWizardConnectEntry,
