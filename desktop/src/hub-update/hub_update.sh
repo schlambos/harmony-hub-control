@@ -36,7 +36,11 @@
 #   sh hub_update.sh apply <stage>     <stage>/plan lines:
 #                                      "<md5> <mode> <reboot 0|1> <name> <dest>",
 #                                      files in <stage>/files/<name>; progress and
-#                                      the final "RESULT ..." line go to <stage>/log
+#                                      the final "RESULT ..." line go to <stage>/log.
+#                                      A reboot wipes that RAM log before the app
+#                                      can read it, so the ok-reboot result is also
+#                                      written to /data/codex/.hub-update-result with
+#                                      this stage's name before the reboot.
 #
 # BusyBox 1.13 on the hub: only cat cp mv rm chmod mkdir ln ls md5sum grep sed
 # awk cut date dirname sleep ps killall reboot (no stat, mktemp, df, head, tail,
@@ -179,7 +183,14 @@ wiring_state() {
 status() {
   cleanup_stale_stages
   for d in "$@"; do
-    if [ -f "$R$d" ]; then echo "file $(md5_of "$R$d") $d"; else echo "file absent $d"; fi
+    if [ -f "$R$d" ]; then
+      echo "file $(md5_of "$R$d") $d"
+      # #453: the app needs the size of what it would roll back, to decide
+      # before uploading whether RAM or /cache flash can hold this update.
+      echo "file_size $(size_of "$R$d") $d"
+    else
+      echo "file absent $d"
+    fi
   done
   echo "memfree_kb $(usable_kb)"
   echo "wiring $(wiring_state)"
@@ -210,29 +221,43 @@ stage_apply_running() {
 # above) removing it frees RAM without changing anything on the hub.
 cleanup_stale_stages() {
   own=$(cd -P "$(dirname "$0")" 2>/dev/null && pwd -P)
-  for d in "$R/var/volatile"/codex-update-*; do
-    [ -d "$d" ] || continue
-    valid_update_stage "$d" || continue
-    [ "$d" = "$own" ] && continue
-    stage_apply_running "$d" && continue
-    if [ -f "$d/log" ]; then
-      grep -q '^RESULT rollback-failed' "$d/log" 2>/dev/null && continue
-      grep -q '^RESULT ' "$d/log" 2>/dev/null || continue
-    fi
-    rm -rf "$d"
+  for root in "$R/var/volatile" "$R/cache"; do
+    for d in "$root"/codex-update-*; do
+      [ -d "$d" ] || continue
+      valid_update_stage "$d" || continue
+      [ "$d" = "$own" ] && continue
+      stage_apply_running "$d" && continue
+      if [ -f "$d/log" ]; then
+        grep -q '^RESULT rollback-failed' "$d/log" 2>/dev/null && continue
+        grep -q '^RESULT ' "$d/log" 2>/dev/null || continue
+      fi
+      rm -rf "$d"
+    done
   done
 }
 
+# A stage is one of the app's own codex-update-<stamp> folders, in RAM
+# (/var/volatile) or, on a RAM-short hub (#453), on /cache flash.
 valid_update_stage() {
   case "$1" in
-    "$R/var/volatile/codex-update-"*) ;;
+    "$R/var/volatile/codex-update-"*) name=${1#"$R/var/volatile/codex-update-"} ;;
+    "$R/cache/codex-update-"*) name=${1#"$R/cache/codex-update-"} ;;
     *) return 1 ;;
   esac
-  case "${1#"$R/var/volatile/codex-update-"}" in
+  case "$name" in
     ''|*[!a-zA-Z0-9_-]*) return 1 ;;
   esac
   # Physical paths reject both a symlink at the stage and one in its parents.
   [ "$(cd -P "$1" 2>/dev/null && pwd -P)" = "$1" ]
+}
+
+# Whether this stage is on flash (/cache) rather than in RAM: its rollback
+# copies then cost the hub no memory at all.
+stage_on_flash() {
+  case "$1" in
+    "$R/cache/codex-update-"*) return 0 ;;
+  esac
+  return 1
 }
 
 apply() {
@@ -243,9 +268,22 @@ apply() {
   fi
   LOG=$S/log
   PLAN=$S/plan
+  # The app reads this from /data after a reboot: the RAM staging log is
+  # gone by then. It carries this stage's name so a result left by an
+  # earlier update can never be mistaken for this run's.
+  RESULT_FILE=$R/data/codex/.hub-update-result
   say() { echo "$*" >> "$LOG"; }
   _result_printed=""
-  result() { say "RESULT $*"; _result_printed=1; }
+  result() {
+    say "RESULT $*"
+    _result_printed=1
+    if [ "${1:-}" = ok ] && [ "${2:-}" = reboot ]; then
+      # Best effort: the app also verifies the files after the reboot, so a
+      # full /data cannot turn an installed update into a false success.
+      ( umask 077; echo "RESULT $*"; echo "stage ${S##*/}" ) > "$RESULT_FILE.tmp" 2>/dev/null &&
+        mv -f "$RESULT_FILE.tmp" "$RESULT_FILE" 2>/dev/null
+    fi
+  }
   # No path out of apply may end without a RESULT line for the app: a
   # failed redirection on a special builtin (:, ., exec, set...) exits a
   # non-interactive shell at once, which is how the Hub 1 install died at
@@ -386,15 +424,19 @@ apply() {
     fi
   done < "$PLAN"
 
-  # Rollback copies live in RAM next to the staged files: keep 4 MiB spare.
+  # Rollback copies live next to the staged files: in RAM for a /var/volatile
+  # stage, on flash for a /cache stage (#453), where they cost no memory. Keep
+  # 4 MiB of RAM spare either way, so the hub never stalls.
   need=0
   while read md5 mode reboot name dest; do
     [ -f "$dest" ] && need=$((need + $(size_of "$dest")))
   done < "$PLAN"
   free=$(usable_kb)
-  if [ $((need / 1024 + 4096)) -gt "$free" ]; then
+  ram_need=4096
+  stage_on_flash "$S" || ram_need=$((need / 1024 + 4096))
+  if [ "$ram_need" -gt "$free" ]; then
     release_staging
-    result nothing-changed "The hub doesn't have enough free memory for a safe update (${free} kB free). Nothing changed."
+    result nothing-changed "The hub doesn't have enough free memory for a safe update (${free} kB free, ${ram_need} kB needed). Nothing changed."
     return 1
   fi
 

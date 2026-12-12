@@ -11,6 +11,15 @@ under /var/volatile/codex-install-* (RAM), verified against locally computed
 MD5 sums using strict BusyBox md5sum output, and compared with the hub's
 current files. Candidates that already match are left alone.
 
+RAM is measured, and the staging placement chosen, BEFORE anything is
+uploaded (#453): only the files that actually change are sent, and when the
+hub's free RAM cannot hold the staged files plus the rollback copies plus
+the safety margin, they are staged on flash at /cache/codex-install-*
+instead (or, when /cache cannot hold them either, installed in batches that
+each fit, each with its own verified rollback). A hub that cannot hold even
+one file anywhere is refused before anything is written, with the real
+numbers.
+
 The hub's BusyBox has no mktemp, stat, df, or sync applets, so everything
 here uses only cat, cp, ln, mv, rm, chmod, mkdir, ls -l, awk, and md5sum.
 Free flash is measured by payload/helpers/codex_flash_free, which runs from
@@ -87,6 +96,28 @@ ROOT = Path(__file__).resolve().parent
 PAYLOAD = ROOT / "payload"
 
 STAGE_PREFIX = "/var/volatile/codex-install-"
+# #453: a 32 MB hub cannot hold the staged candidates and the rollback copies
+# in RAM, and it stalls when /var/volatile fills. /cache is the stock mtd5
+# jffs2 partition (the hub's own crash logs live there and Melodious already
+# writes /cache/bin); it is not the install's /data flash budget. When RAM is
+# short the candidates and the rollback copies are staged there instead, in
+# one private 0700 folder that is removed when the install ends.
+CACHE_PATH = "/cache"
+CACHE_STAGE_PREFIX = "/cache/codex-install-"
+# #460: stock's software update writes into /cache too. A firmware download
+# starts with system.clearCache() (it deletes everything in /cache) and then
+# writes /cache/tempOta, /cache/tempOta<version>.zip and, at install time,
+# /cache/ota-update.zip. Staging over one of those would delete a download in
+# progress, and a download starting would delete the staging tree. An OTA
+# artifact already there means /cache is not ours to use. Stock clears /cache
+# before it downloads, so the free space to leave is not a firmware image;
+# keep CACHE_MIN_FREE_BYTES spare for its crash logs and normal writes.
+CACHE_OTA_PROBE = (
+    'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip '
+    '/cache/ota-update-complete.zip /cache/factoryreset; do '
+    '[ -e "$p" ] && echo "ota=$p"; done'
+)
+CACHE_MIN_FREE_BYTES = 1024 * 1024
 HANDOFF_ROOT = "/data/codex-backups"
 HANDOFF_BUDGET_BYTES = 256 * 1024
 HANDOFF_KEEP = 3
@@ -1724,6 +1755,23 @@ class Installer:
         self.staged_total = 0
         self.ram_free_bytes = 0
         self.ram_required_bytes = 0
+        # #453: where the candidates and the rollback copies are staged
+        # ("ram" under /var/volatile, or "cache" on the mtd5 flash), the
+        # batches the install is split into, and the numbers behind both.
+        self.work_root = ""
+        self.stage_placement = "ram"
+        self.cache_avail: int | None = None
+        self.cache_total = 0
+        self.cache_note = ""
+        self.cache_ota_note = ""
+        self.cache_space_note = ""
+        self.batches: list[list[Candidate]] = []
+        self.batch_placements: list[str] = []
+        self.batch_index = 0
+        # The batch being installed right now (None before the install starts).
+        self.current_batch: list[Candidate] | None = None
+        self.placement_shortfall = 0
+        self.placement_reason = ""
         self.verdict = VERDICT_VALIDATION
         self.verdict_reasons: list[str] = []
         self.generations = {"handoff": 0, "resource": 0, "settings": 0, "update": 0}
@@ -1876,15 +1924,51 @@ class Installer:
         if out != stage:
             raise RuntimeError(f"staging tree creation echoed {out!r}, expected {stage!r}")
         self.stage = stage
+        self.work_root = stage
         kv(f"staging_dir={self.stage}")
         info("mode=0700 owner-only volatile staging; deleted before exit unless rollback needs it")
 
-    def upload_candidates(self) -> None:
+    def create_cache_stage(self) -> None:
+        """The same private 0700 tree on /cache flash, for a RAM-short hub."""
+        step("Creating private staging tree on flash (/cache)")
+        root = f"{CACHE_STAGE_PREFIX}{stage_suffix()}"
+        if not re.match(r"^/cache/codex-install-[0-9a-z]+$", root):
+            raise RuntimeError(f"unsafe staging path: {root!r}")
+        cmd = f"mkdir {remote_quote(root)} && chmod 700 {remote_quote(root)} && echo {remote_quote(root)}"
+        out = self.run_remote(cmd, timeout=30).strip()
+        if out != root:
+            raise RuntimeError(f"staging tree creation echoed {out!r}, expected {root!r}")
+        self.work_root = root
+        self.stage_placement = "cache"
+        kv(f"staging_dir_flash={root}")
+        info("mode=0700 owner-only staging on /cache flash; removed when the install ends")
+
+    def sweep_cache_stages(self) -> None:
+        """Remove /cache staging trees an earlier, crashed install left behind.
+
+        Only this installer's own /cache/codex-install-<hex> folders, by exact
+        name shape; nothing else on /cache is ever touched (the hub's own
+        crash logs and Melodious's /cache/bin live there)."""
+        code, out, _err = self.run_remote_rc(
+            "for d in /cache/codex-install-*; do "
+            '[ -d "$d" ] || continue; '
+            'case "$d" in /cache/codex-install-*) ;; *) continue ;; esac; '
+            'case "${d#/cache/codex-install-}" in ""|*[!a-z0-9]*) continue ;; esac; '
+            'rm -rf "$d" && echo "swept=$d"; done',
+            timeout=60,
+        )
+        if code != 0:
+            return
+        for line in out.splitlines():
+            if line.startswith("swept="):
+                kv(f"cache_stage_swept={line[len('swept='):]}")
+
+    def upload_candidates(self, cands: list[Candidate] | None = None) -> None:
         step("Uploading candidates to staging")
-        for index, cand in enumerate(self.candidates):
+        for index, cand in enumerate(cands if cands is not None else self.active_candidates()):
             name = f"{index:02d}-{cand.dest.rsplit('/', 1)[-1]}"
             cand.staged_name = name
-            remote = f"{self.stage}/{name}"
+            remote = f"{self.work_root}/{name}"
             command = (
                 f"cat > {remote_quote(remote)} && "
                 f"chmod 600 {remote_quote(remote)}"
@@ -1930,12 +2014,86 @@ class Installer:
         self.flash_avail = avail
         self.flash_note = ""
 
-    def verify_stage_md5(self) -> None:
+    def measure_cache(self) -> None:
+        """Free flash on /cache (mtd5), where a RAM-short hub stages instead.
+
+        Same probe, same doubts: None means "do not stage on /cache"."""
+        self.cache_avail = None
+        self.cache_total = 0
+        self.cache_ota_note = ""
+        self.cache_space_note = ""
+        if not self.flash_helper:
+            self.cache_note = "no flash probe was staged"
+            return
+        code, out, err = self.run_remote_rc(f"{remote_quote(self.flash_helper)} {CACHE_PATH}", timeout=30)
+        match = re.search(
+            r"^flash type=(0x[0-9a-f]+) total_bytes=(\d+) free_bytes=(\d+) avail_bytes=(\d+) path=(\S+)$",
+            out.strip(),
+            re.M,
+        )
+        if code != 0 or not match or match.group(5) != CACHE_PATH:
+            self.cache_note = (
+                f"the flash probe didn't answer for {CACHE_PATH} "
+                f"({(err or out).strip()[:120] or f'exit {code}'})"
+            )
+            return
+        total, avail = int(match.group(2)), int(match.group(4))
+        if not (1048576 <= total <= 64 * 1048576) or avail > total:
+            self.cache_note = f"the flash probe reported an unlikely /cache size (total {total}, available {avail})"
+            return
+        self.cache_total = total
+        self.cache_avail = avail
+        self.cache_note = ""
+        self.check_cache_ota()
+        self.check_cache_space()
+
+    def check_cache_ota(self) -> None:
+        """A staged Logitech firmware download makes /cache unsafe to use.
+
+        Stock writes /cache/tempOta, /cache/tempOta<version>.zip and
+        /cache/ota-update.zip, and clears /cache before each download, so an
+        artifact already there (or a download in progress) must keep this
+        installer out of /cache. None means "do not stage on /cache".
+        """
+        self.cache_ota_note = ""
+        if self.cache_avail is None:
+            self.cache_ota_note = ""
+            return
+        code, out, err = self.run_remote_rc(CACHE_OTA_PROBE, timeout=30)
+        found = [line[4:] for line in out.splitlines() if line.startswith("ota=")]
+        if code == 0 and found:
+            self.cache_ota_note = "a Logitech firmware update is staged there (" + ", ".join(found) + ")"
+            self.cache_avail = None
+            return
+        if code != 0:
+            # A probe that cannot answer is not proof that /cache is safe.
+            self.cache_ota_note = f"the /cache update check didn't answer ({(err or out).strip()[:120] or f'exit {code}'})"
+            self.cache_avail = None
+
+    def check_cache_space(self) -> None:
+        """Leave stock room to work: its crash logs and firmware writes need
+        /cache too, and a full /cache makes the hub's own software fail.
+        Placement also keeps CACHE_MIN_FREE_BYTES free (see fits_cache)."""
+        self.cache_space_note = ""
+        if self.cache_avail is None:
+            return
+        if self.cache_avail < CACHE_MIN_FREE_BYTES:
+            self.cache_space_note = (
+                f"only {self.cache_avail} bytes are free there; at least {CACHE_MIN_FREE_BYTES} are "
+                "left for the hub's own logs and firmware updates"
+            )
+            self.cache_avail = None
+
+    def verify_stage_md5(self, cands: list[Candidate] | None = None) -> None:
         step("Verifying staged candidate MD5 (strict BusyBox format)")
-        entries = [(c.staged_name, c.md5, c.dest) for c in self.candidates if not c.sensitive]
-        paths = " ".join(remote_quote(f"{self.stage}/{name}") for name, _, _ in entries)
+        entries = [
+            (c.staged_name, c.md5, c.dest)
+            for c in (cands if cands is not None else self.active_candidates())
+            if not c.sensitive
+        ]
+        paths = " ".join(remote_quote(f"{self.work_root}/{name}") for name, _, _ in entries)
         out = self.run_remote(f"md5sum {paths}", timeout=120)
-        expected = {f"{self.stage}/{name}": md5 for name, md5, _ in entries}
+        expected = {f"{self.work_root}/{name}": md5 for name, md5, _ in entries}
         seen: set[str] = set()
         for line in out.splitlines():
             match = MD5_LINE_RE.match(line.strip())
@@ -1950,10 +2108,18 @@ class Installer:
         missing = set(expected) - seen
         if missing:
             raise RuntimeError(f"md5sum output missing entries: {sorted(missing)}")
-        sensitive_paths = [f"{self.stage}/{c.staged_name}" for c in self.candidates if c.sensitive]
+        sensitive_paths = [
+            f"{self.work_root}/{c.staged_name}"
+            for c in (cands if cands is not None else self.active_candidates())
+            if c.sensitive
+        ]
         if sensitive_paths:
             out = self.run_remote("md5sum " + " ".join(remote_quote(p) for p in sensitive_paths), timeout=60)
-            expected_s = {f"{self.stage}/{c.staged_name}": c.md5 for c in self.candidates if c.sensitive}
+            expected_s = {
+                f"{self.work_root}/{c.staged_name}": c.md5
+                for c in (cands if cands is not None else self.active_candidates())
+                if c.sensitive
+            }
             seen_s: set[str] = set()
             for line in out.splitlines():
                 match = MD5_LINE_RE.match(line.strip())
@@ -2619,14 +2785,17 @@ class Installer:
         return credit
 
     def active_candidates(self) -> list[Candidate]:
+        if self.current_batch is not None:
+            return self.current_batch
         return [c for c in self.candidates if c.action in ("replace", "create")]
 
     def ram_status(self) -> None:
-        """Usable RAM from /proc/meminfo; staging and rollback copies live in tmpfs.
+        """Usable RAM from /proc/meminfo, read BEFORE anything is uploaded.
 
-        The hub kernel has no MemAvailable, so credit what the kernel reclaims for
-        tmpfs on demand: inactive file cache and reclaimable slab. On a 32 MB hub
-        MemFree alone is about 1 MiB after staging while about 8 MiB is reclaimable.
+        The hub kernel has no MemAvailable, so credit what the kernel reclaims
+        for tmpfs on demand: inactive file cache and reclaimable slab. It is
+        read before staging (#453): afterwards the staged files' own tmpfs
+        pages are counted as reclaimable file cache when they are not.
         """
         out = self.run_remote("cat /proc/meminfo", timeout=30, quiet=True)
         fields = dict(re.findall(r"^(\S+):\s+(\d+) kB$", out, re.M))
@@ -2635,11 +2804,110 @@ class Installer:
         kb = sum(int(fields.get(name, 0)) for name in ("MemFree", "Inactive(file)", "SReclaimable"))
         self.ram_free_bytes = kb * 1024
 
+    def batch_costs(self, cands: list[Candidate]) -> tuple[int, int, int]:
+        """(staged bytes, rollback bytes, flash bytes on /cache) for a set of files."""
+        staged = sum(c.bytes for c in cands)
+        rollback = 0
+        cache = 0
+        for cand in cands:
+            old = int(self.probe.get(cand.dest, {}).get("size", "0"))
+            if cand.action == "replace":
+                rollback += old
+                cache += cand.flash_bytes * old // max(cand.bytes, 1)
+            if not cand.link_source:
+                cache += cand.flash_bytes
+        return staged, rollback, cache
+
+    def fits_ram(self, staged: int, rollback: int) -> bool:
+        """Whether RAM holds this much staging plus the margin that keeps the
+        hub from stalling (the handoff backup, when it is kept in RAM, is
+        inside that margin's budget: it is at most HANDOFF_BUDGET_BYTES)."""
+        return self.ram_free_bytes >= staged + rollback + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES
+
+    def fits_cache(self, cache_bytes: int) -> bool:
+        # Keep stock's reserve free: a full /cache breaks its crash logs and
+        # firmware download, so staging may never fill the partition.
+        return (
+            self.cache_avail is not None
+            and self.cache_avail >= cache_bytes + flash_margin(cache_bytes) + CACHE_MIN_FREE_BYTES
+        )
+
+    def plan_placement(self) -> None:
+        """Where the candidates and the rollback copies are staged (#453).
+
+        Preference order: RAM (as before); then /cache flash, which costs the
+        hub no RAM at all; then batches small enough to fit one of those two,
+        each installed and verified on its own. A file that fits nowhere is
+        refused here, before anything is written.
+        """
+        active = self.active_candidates()
+        self.batches = []
+        self.batch_placements: list[str] = []
+        self.placement_shortfall = 0
+        self.placement_reason = ""
+        if not active:
+            self.stage_placement = "ram"
+            return
+        staged, rollback, cache = self.batch_costs(active)
+        if self.fits_ram(staged, rollback):
+            self.stage_placement = "ram"
+            self.batches = [active]
+            self.batch_placements = ["ram"]
+            return
+        if self.fits_cache(cache + HANDOFF_BUDGET_BYTES):
+            self.stage_placement = "cache"
+            self.batches = [active]
+            self.batch_placements = ["cache"]
+            return
+        batch: list[Candidate] = []
+        placement = ""
+        for cand in active:
+            trial = batch + [cand]
+            t_staged, t_rollback, t_cache = self.batch_costs(trial)
+            if self.fits_ram(t_staged, t_rollback):
+                batch, placement = trial, "ram"
+                continue
+            if self.fits_cache(t_cache + HANDOFF_BUDGET_BYTES):
+                batch, placement = trial, "cache"
+                continue
+            # It does not fit beside what is already in the batch: close the
+            # batch and try this file on its own.
+            if batch:
+                self.batches.append(batch)
+                self.batch_placements.append(placement)
+                batch, placement = [], ""
+                s1, r1, c1 = self.batch_costs([cand])
+                if self.fits_ram(s1, r1):
+                    batch, placement = [cand], "ram"
+                    continue
+                if self.fits_cache(c1 + HANDOFF_BUDGET_BYTES):
+                    batch, placement = [cand], "cache"
+                    continue
+            # Alone, and it fits nowhere: refuse before anything is written.
+            s1, r1, c1 = self.batch_costs([cand])
+            ram_need = s1 + r1 + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES
+            cache_need = c1 + HANDOFF_BUDGET_BYTES + flash_margin(c1 + HANDOFF_BUDGET_BYTES)
+            self.placement_shortfall = max(1, ram_need - self.ram_free_bytes)
+            self.placement_reason = (
+                f"{cand.dest} alone needs {ram_need} bytes of RAM ({s1} staged + {r1} rollback + "
+                f"{HANDOFF_BUDGET_BYTES} handoff + {RAM_MARGIN_BYTES} margin; {self.ram_free_bytes} usable) "
+                f"or {cache_need} bytes of /cache flash ({self.cache_avail if self.cache_avail is not None else 'unknown'} free)"
+            )
+            self.batches = []
+            self.batch_placements = []
+            return
+        if batch:
+            self.batches.append(batch)
+            self.batch_placements.append(placement)
+        self.stage_placement = self.batch_placements[0] if self.batch_placements else "ram"
+
     def build_plans(self) -> None:
         step("Planning changed destinations")
         self.forward_total = 0
         self.rollback_total = 0
-        self.staged_total = sum(c.bytes for c in self.candidates)
+        # Only the files that change are uploaded (#453): an unchanged
+        # candidate never takes a byte of the hub's RAM.
+        self.staged_total = sum(c.bytes for c in self.active_candidates())
         copies = 0
         self.flash_released = 0
         for cand in self.candidates:
@@ -2842,12 +3110,15 @@ class Installer:
         if self.verdict == VERDICT_CONFIG_UNCERTAIN:
             return
         credit = self.legacy_credit()
-        if self.ram_free_bytes < self.ram_required_bytes:
-            self.verdict = VERDICT_ROLLBACK_CAPACITY
-            self.verdict_reasons.append(
-                f"free RAM {self.ram_free_bytes} < rollback copies + margin {self.ram_required_bytes}"
-            )
-        elif self.flash_shortfall(credit) and not self.args.skip_flash_check:
+        if self.placement_shortfall or not self.batches:
+            if self.active_candidates():
+                self.verdict = VERDICT_ROLLBACK_CAPACITY
+                self.verdict_reasons.append(
+                    self.placement_reason
+                    or f"free RAM {self.ram_free_bytes} < rollback copies + margin {self.ram_required_bytes}"
+                )
+                return
+        if self.flash_shortfall(credit) and not self.args.skip_flash_check:
             self.verdict = VERDICT_CAPACITY
             self.capacity_stage = "preflight"
             reason = f"free flash {self.flash_avail} < estimated need {self.flash_required}"
@@ -2955,6 +3226,11 @@ class Installer:
         kv(f"staged_total_bytes={self.staged_total}")
         kv(f"ram_free_bytes={self.ram_free_bytes}")
         kv(f"ram_required_bytes={self.ram_required_bytes}")
+        kv(f"cache_free_bytes={self.cache_avail if self.cache_avail is not None else 'unknown'}")
+        kv(f"stage_placement={self.stage_placement}")
+        kv(f"batch_count={len(self.batches)}")
+        if self.placement_shortfall:
+            kv(f"placement_shortfall_bytes={self.placement_shortfall}")
         kv(f"flash_required_bytes={self.flash_required}")
         kv(f"install_mode={self.install_mode}")
         kv(f"handoff_placement={'flash' if self.handoff_on_flash else 'ram'}")
@@ -2974,6 +3250,29 @@ class Installer:
             f"RAM: free={self.ram_free_bytes} required={self.ram_required_bytes} "
             f"(rollback copies {self.rollback_total} + margin {RAM_MARGIN_BYTES})"
         )
+        staged, rollback, cache = self.batch_costs(self.active_candidates())
+        if self.stage_placement == "cache":
+            info(
+                f"Not enough free RAM for the staged files and their rollback copies "
+                f"({staged + rollback + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES} bytes needed, "
+                f"{self.ram_free_bytes} usable), so they are staged on /cache flash instead "
+                f"({kib(self.cache_avail or 0)} free of {kib(self.cache_total)}). The hub's RAM is "
+                "left alone; the /cache folder is removed when the install ends."
+            )
+        elif len(self.batches) > 1:
+            info(
+                f"Neither RAM ({self.ram_free_bytes} usable) nor /cache flash "
+                f"({kib(self.cache_avail or 0) if self.cache_avail is not None else 'unknown'} free) "
+                f"can hold all {len(self.active_candidates())} changed files at once, so the install runs in "
+                f"{len(self.batches)} batches. Each batch is staged, installed and verified on its own, with "
+                "its own verified rollback copies; a batch that fails rolls back only that batch."
+            )
+        if self.cache_avail is None and self.cache_note:
+            info(f"/cache could not be measured ({self.cache_note}); staging stays in RAM.")
+        if self.cache_avail is None and self.cache_ota_note:
+            info(f"/cache is not used: {self.cache_ota_note}. Staging stays in RAM.")
+        if self.cache_avail is None and self.cache_space_note:
+            info(f"/cache is not used: {self.cache_space_note}. Staging stays in RAM.")
         for reason in self.verdict_reasons:
             kv(f"verdict_reason={reason}")
             info(f"verdict_reason: {reason}")
@@ -3134,8 +3433,16 @@ class Installer:
             )
         elif self.verdict == VERDICT_ROLLBACK_CAPACITY:
             info(
-                "BLOCKED_ROLLBACK_CAPACITY — not enough free RAM to hold rollback "
-                "copies of the files being replaced. No persistent changes."
+                "BLOCKED_ROLLBACK_CAPACITY — this hub cannot hold the files this update "
+                "needs to stage, in RAM or on /cache flash, even one file at a time. "
+                "Nothing was written."
+            )
+            if self.placement_reason:
+                info(self.placement_reason)
+            info(
+                "What to do: free memory on the hub (reboot it, or stop what else is running), "
+                "and free space on /cache (old crashlog-*.json files and Melodious logs live there). "
+                "Then run the installer again."
             )
         elif self.verdict == VERDICT_CONFIG_UNCERTAIN:
             info(
@@ -3152,14 +3459,14 @@ class Installer:
 
     # -------------------------------------------------------------- mutate
 
-    def stage_rollback_copies(self) -> None:
+    def stage_rollback_copies(self, cands: list[Candidate] | None = None) -> None:
         step("Preparing volatile rollback copies")
         # Build rollback records in candidate install order (replaces and
         # creates interleaved) so reversed() rollback is true reverse order.
-        for index, cand in enumerate(self.candidates):
+        for index, cand in enumerate(cands if cands is not None else self.active_candidates()):
             if cand.action == "replace":
                 state = self.probe[cand.dest]
-                rb = f"{self.stage}/rb-{index:02d}-{cand.dest.rsplit('/', 1)[-1]}"
+                rb = f"{self.work_root}/rb-{index:02d}-{cand.dest.rsplit('/', 1)[-1]}"
                 cmd = (
                     f"cp -p {remote_quote(cand.dest)} {remote_quote(rb)} && "
                     f"chmod 600 {remote_quote(rb)} && "
@@ -3259,7 +3566,10 @@ class Installer:
         return created[-1]
 
     def create_handoff_ram(self) -> None:
-        """Handoff backup in the RAM staging tree (low-flash installs)."""
+        """Handoff backup in the RAM staging tree (low-flash installs).
+
+        It stays in self.stage for the whole run, so a batched install can
+        still save it to flash after the last batch."""
         self.handoff_ram_dir = self.create_handoff(f"{self.stage}/handoff-backups")
         kv(f"handoff_ram={self.handoff_ram_dir}")
 
@@ -3363,7 +3673,7 @@ class Installer:
             if cand.link_source and self.link_new_copy(cand, new):
                 continue
             cmd = (
-                f"cp {remote_quote(f'{self.stage}/{cand.staged_name}')} {remote_quote(new)} && "
+                f"cp {remote_quote(f'{self.work_root}/{cand.staged_name}')} {remote_quote(new)} && "
                 f"chmod {remote_quote(cand.mode)} {remote_quote(new)} && "
                 f"md5sum {remote_quote(new)}"
             )
@@ -3421,7 +3731,7 @@ class Installer:
         if cand.link_source and self.link_new_copy(cand, new):
             return ""
         cmd = (
-            f"cp {remote_quote(f'{self.stage}/{cand.staged_name}')} {remote_quote(new)} && "
+            f"cp {remote_quote(f'{self.work_root}/{cand.staged_name}')} {remote_quote(new)} && "
             f"chmod {remote_quote(cand.mode)} {remote_quote(new)} && "
             f"md5sum {remote_quote(new)}"
         )
@@ -3544,6 +3854,69 @@ class Installer:
                     item["done"] = True
             info(f"installed dest={cand.dest} mode={cand.mode} bytes={cand.link_bytes if cand.linked else cand.bytes}")
 
+    def install_batch(self, index: int, batch: list[Candidate], placement: str) -> None:
+        """Stage, install and verify one batch (#453).
+
+        Everything a batch needs (its candidates and its rollback copies) is
+        staged first, in RAM or on /cache flash, and freed again once the
+        batch is verified, so a hub that cannot hold the whole update at once
+        still gets through it. A batch that fails rolls back only itself; the
+        batches before it are already installed and verified. The last batch
+        keeps its rollback copies until the install has finished wiring and
+        the smoke test, exactly as a single-batch install always has.
+        """
+        self.batch_index = index
+        self.current_batch = batch
+        self.changed = []
+        self.new_copies = []
+        if placement == "cache":
+            self.create_cache_stage()
+        else:
+            self.work_root = self.stage
+            self.stage_placement = "ram"
+        if len(self.batches) > 1:
+            step(f"Batch {index + 1} of {len(self.batches)} ({len(batch)} file(s), staged on {placement})")
+        self.upload_candidates(batch)
+        self.verify_stage_md5(batch)
+        if index == 0:
+            # The handoff backup is taken once, after the first batch has been
+            # verified on the hub and before anything is installed.
+            if self.install_mode == "sequential" and not self.handoff_on_flash:
+                self.create_handoff_ram()
+            else:
+                self.create_handoff()
+                self.prune_handoffs()
+        self.stage_rollback_copies(batch)
+        if self.install_mode == "sequential":
+            self.install_files_sequentially()
+        else:
+            self.write_new_copies()
+            self.install_sequence()
+        self.verify_installed()
+        if index < len(self.batches) - 1:
+            self.release_batch()
+        else:
+            self.current_batch = None
+
+    def release_batch(self) -> None:
+        """Free a verified batch's staged files and rollback copies."""
+        batch = self.current_batch or []
+        if self.work_root and self.work_root != self.stage:
+            code, out, _err = self.run_remote_rc(f"rm -rf {remote_quote(self.work_root)}", timeout=60)
+            if code != 0:
+                info(f"warning: could not remove the /cache staging tree {self.work_root}: {out.strip()}")
+            else:
+                kv(f"staging_removed={self.work_root}")
+            self.work_root = self.stage
+        else:
+            paths = [f"{self.work_root}/{cand.staged_name}" for cand in batch]
+            paths += [str(item["rb"]) for item in self.changed if item["rb"]]
+            if paths:
+                self.run_remote_rc(
+                    "rm -f " + " ".join(remote_quote(p) for p in paths), timeout=60
+                )
+        self.current_batch = None
+
     def restart_after_rollback(self) -> None:
         """Restart services after a rollback freed a running file (tier 2).
 
@@ -3586,6 +3959,11 @@ class Installer:
     def rollback_changes(self, trigger: str) -> None:
         step("Rolling back changed paths")
         info(f"trigger: {trigger}")
+        if len(self.batches) > 1:
+            info(
+                f"Only batch {self.batch_index + 1} of {len(self.batches)} is rolled back; the batches "
+                "before it were installed and verified and stay as they are."
+            )
         incomplete = False
         for path in self.remove_new_copies():
             incomplete = True
@@ -3639,14 +4017,18 @@ class Installer:
         if not self.stage or self.preserve_stage:
             return
         step("Cleaning owned staging tree")
-        code, out, _err = self.run_remote_rc(
-            f"rm -rf {remote_quote(self.stage)}", timeout=60
-        )
-        if code != 0:
-            info(f"warning: could not remove staging tree {self.stage}: {out.strip()}")
-        else:
-            kv(f"staging_removed={self.stage}")
-            self.stage = ""
+        for path in dict.fromkeys([self.stage, self.work_root]):
+            if not path:
+                continue
+            code, out, _err = self.run_remote_rc(
+                f"rm -rf {remote_quote(path)}", timeout=60
+            )
+            if code != 0:
+                info(f"warning: could not remove staging tree {path}: {out.strip()}")
+            else:
+                kv(f"staging_removed={path}")
+        self.stage = ""
+        self.work_root = ""
 
     # -------------------------------------------------------------- finish
 
@@ -4237,18 +4619,22 @@ class Installer:
         info(f"candidates={len(self.candidates)} (codex_webui installed last)")
 
         self.scan_harmony_ng()
+        self.sweep_cache_stages()
         self.create_stage()
-        self.upload_candidates()
         self.upload_flash_helper()
-        self.verify_stage_md5()
 
         if not self.args.preflight_only:
             self.clean_harmony_ng()
         self.probe_destinations()
         self.apply_upgrade_gates()
         self.plan_dropbear_link()
+        # #453: RAM is measured, and where the candidates and rollback copies
+        # are staged is chosen, before a single candidate byte is uploaded.
+        # The old order uploaded every candidate into /var/volatile first and
+        # only then checked RAM, which is how a 32 MB hub stalled mid-upload.
         self.ram_status()
         self.measure_flash()
+        self.measure_cache()
         self.scan_root_tool_leftovers()
         self.scan_extender_package()
 
@@ -4273,6 +4659,7 @@ class Installer:
             # re-plan on the measured flash before deciding.
             self.prune_backups_to_one()
             self.build_plans()
+        self.plan_placement()
         self.decide_verdict()
         self.render_preflight_report()
 
@@ -4306,19 +4693,9 @@ class Installer:
         if not self.args.no_apply_cloud_restart:
             self.read_loaded_modules()
         try:
-            self.stage_rollback_copies()
-            if self.install_mode == "sequential" and not self.handoff_on_flash:
-                self.create_handoff_ram()
-            else:
-                self.create_handoff()
-                self.prune_handoffs()
             self.ensure_parent_dirs()
-            if self.install_mode == "sequential":
-                self.install_files_sequentially()
-            else:
-                self.write_new_copies()
-                self.install_sequence()
-            self.verify_installed()
+            for index, batch in enumerate(self.batches):
+                self.install_batch(index, batch, self.batch_placements[index])
             if self.install_mode == "sequential" and not self.handoff_on_flash:
                 self.persist_ram_handoff()
         except CapacityAbort as exc:
