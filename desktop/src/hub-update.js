@@ -281,8 +281,72 @@ const FLASH_MARGIN_BYTES = 128 * 1024;
 const FLASH_MARGIN_PERCENT = 10;
 const RAM_ROOT = "/var/volatile";
 const CACHE_ROOT = "/cache";
+// Written by hub_update.sh just before it reboots, so the app can tell a
+// reboot from a stall after the RAM staging log is gone. The token is the
+// stage folder's name, so a result left by an earlier update is ignored.
+const UPDATE_RESULT = "/data/codex/.hub-update-result";
+const RESULT_MARK = "@@codex-update-result@@";
+const STAGE_GONE = "@@codex-update-stage-gone@@";
+// #460: stock's software update uses /cache too. It clears /cache before a
+// firmware download and writes /cache/tempOta, /cache/tempOta<version>.zip,
+// then /cache/ota-update.zip. An artifact there means /cache is not ours to
+// stage in, and stock's own crash logs and writes need room left afterwards.
+const CACHE_MIN_FREE_BYTES = 1024 * 1024;
+const CACHE_OTA_PROBE =
+  'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip /cache/ota-update-complete.zip /cache/factoryreset; do '
+  + '[ -e "$p" ] && echo "ota=$p"; done';
 
 const flashMargin = (estimate) => FLASH_MARGIN_BYTES + Math.floor((estimate * FLASH_MARGIN_PERCENT) / 100);
+
+/** A RESULT line from the hub script's log. */
+function parseResult(text) {
+  const m = /^RESULT (\S+) ?(.*)$/m.exec(text);
+  return m ? { code: m[1], text: m[2] } : null;
+}
+
+/**
+ * The persistent copy hub_update.sh leaves at /data/codex/.hub-update-result
+ * just before a reboot. It counts only for the staging folder this run made:
+ * a result left by an earlier update must never be read as this one's.
+ */
+function parsePersistentResult(text, stageToken) {
+  const token = /^stage (\S+)$/m.exec(text)?.[1];
+  if (!token || token !== stageToken) return null;
+  return parseResult(text);
+}
+
+/**
+ * One poll of a running apply. A reboot clears /var/volatile, so the answer
+ * also says whether the staging folder still exists and carries the result
+ * hub_update.sh writes to /data just before rebooting.
+ */
+function parseUpdateProbe(out, stageToken) {
+  const at = out.indexOf(RESULT_MARK);
+  const log = at >= 0 ? out.slice(0, at) : out;
+  const rest = at >= 0 ? out.slice(at + RESULT_MARK.length) : "";
+  return {
+    log,
+    logResult: parseResult(log),
+    persistentResult: parsePersistentResult(rest, stageToken),
+    stageGone: rest.includes(STAGE_GONE),
+  };
+}
+
+/**
+ * A fresh `hub_update.sh status` read from the hub: md5s of every payload
+ * destination, usable RAM, wiring and hub id. Used to confirm the files
+ * really match after a reboot wiped the staging log.
+ */
+async function readHubStatus(ssh, script, files, stages = null) {
+  const stage = await makeStage(ssh, RAM_ROOT);
+  if (stages) stages.push(stage);
+  try {
+    await ssh(`cat > ${stage}/hub_update.sh`, { input: script });
+    return await ssh(`sh ${stage}/hub_update.sh status ${files.map((f) => f.dest).join(" ")}`);
+  } finally {
+    await ssh(`if [ "$(cd -P ${stage} 2>/dev/null && pwd -P)" = ${stage} ]; then rm -rf ${stage}; fi`).catch(() => {});
+  }
+}
 
 /**
  * Where a set of changed files can be staged, in preference order:
@@ -297,7 +361,9 @@ function placementFor(files, { memfreeBytes, cacheAvail, estimates, sizes }) {
     const onFlash = files.reduce((n, f) => n + estimates.get(f.dest), 0) +
       files.reduce((n, f) => n + Math.floor((estimates.get(f.dest) * (sizes.get(f.dest) || 0)) / Math.max(f.body.length, 1)), 0) +
       HANDOFF_BYTES;
-    if (cacheAvail >= onFlash + flashMargin(onFlash)) return "cache";
+    // Leave stock room for its own crash logs and firmware writes: a full
+    // /cache breaks the hub's own software (#460).
+    if (cacheAvail >= onFlash + flashMargin(onFlash) + CACHE_MIN_FREE_BYTES) return "cache";
   }
   return null;
 }
@@ -413,11 +479,31 @@ async function updateHub({
     // probe runs from the RAM staging folder and is never installed.
     const estimates = new Map(changed.map((f) => [f.dest, flashEstimate(f.body, `${path.posix.basename(f.dest)}.codex-new`)]));
     let cacheAvail = null;
+    let cacheNote = "";
     if (files.flashProbe && changed.length) {
       await ssh(`cat > ${statusStage}/codex_flash_free && chmod 700 ${statusStage}/codex_flash_free`, { input: files.flashProbe });
       const out = await ssh(`${statusStage}/codex_flash_free ${CACHE_ROOT}`).catch(() => "");
       const m = /^flash type=\S+ total_bytes=(\d+) free_bytes=(\d+) avail_bytes=(\d+) path=\/cache$/m.exec(out.trim());
       if (m) cacheAvail = Number(m[3]);
+      else cacheNote = "the flash probe didn't answer for /cache";
+    }
+    // #460: /cache is stock's firmware-update scratch space too. A staged
+    // Logitech download (or one in progress) means /cache is not ours: stock
+    // clears it before every download, which would delete the staging tree.
+    // Leave stock room after staging as well (crash logs, its own writes).
+    if (cacheAvail !== null) {
+      const probe = await ssh(CACHE_OTA_PROBE).catch(() => null);
+      const found = probe === null ? null : [...probe.matchAll(/^ota=(.+)$/gm)].map((m) => m[1]);
+      if (found === null) {
+        cacheNote = "the /cache update check didn't answer";
+        cacheAvail = null;
+      } else if (found.length) {
+        cacheNote = `a Logitech firmware update is staged there (${found.join(", ")})`;
+        cacheAvail = null;
+      } else if (cacheAvail < CACHE_MIN_FREE_BYTES) {
+        cacheNote = `only ${cacheAvail} bytes are free there; at least ${CACHE_MIN_FREE_BYTES} stay for the hub's own logs and firmware updates`;
+        cacheAvail = null;
+      }
     }
     const ctx = { memfreeBytes: memfreeKb * 1024, cacheAvail, estimates, sizes };
     const batches = changed.length ? planBatches(changed, ctx) : [[]];
@@ -426,7 +512,7 @@ async function updateHub({
       const rollback = changed.reduce((n, f) => n + (sizes.get(f.dest) || 0), 0);
       throw new HubUpdateError(
         `This hub can't hold this update: it needs about ${Math.ceil((staged + rollback + HANDOFF_BYTES + RAM_MARGIN_BYTES) / 1024)} kB of free memory ` +
-        `(${memfreeKb} kB free) or ${cacheAvail === null ? "an unknown amount of" : Math.ceil(cacheAvail / 1024) + " kB of free"} /cache flash, ` +
+        `(${memfreeKb} kB free) or ${cacheAvail === null ? `an unknown amount of /cache flash (${cacheNote || "no /cache"})` : Math.ceil(cacheAvail / 1024) + " kB of free /cache flash"}, ` +
         "even one file at a time. Nothing was changed. Free memory on the hub (reboot it) and space on /cache, then try again."
       );
     }
@@ -463,30 +549,49 @@ async function updateHub({
       // The launch may already have reached the hub even if SSH reports an error.
       canRemoveStages = false;
       await ssh(`sh -c "trap '' HUP; sh ${stage}/hub_update.sh apply ${stage}" </dev/null >/dev/null 2>&1 &`);
+      const stageToken = stage.slice(stage.lastIndexOf("/") + 1);
       let result = null;
       let lastStep = "";
       const deadline = Date.now() + 6 * 60 * 1000;
       while (!result && Date.now() < deadline) {
         await sleep(pollMs);
-        let log = "";
+        let out = "";
         try {
-          log = await ssh(`cat ${stage}/log 2>/dev/null || true`, { timeoutMs: 20000 });
+          // A RAM staging log vanishes with the reboot it asked for, so the
+          // same poll also asks for the persistent result hub_update.sh
+          // leaves in /data and whether the staging folder still exists.
+          out = await ssh(
+            `cat ${stage}/log 2>/dev/null || true; echo ${RESULT_MARK}; cat ${UPDATE_RESULT} 2>/dev/null || true; ` +
+            `if [ -d ${stage} ]; then :; else echo ${STAGE_GONE}; fi`,
+            { timeoutMs: 20000 },
+          );
         } catch {
           continue; // the hub keeps going on its own; try again
         }
-        const step = [...log.matchAll(/^STEP (\S+)/gm)].pop()?.[1];
+        const probe = parseUpdateProbe(out, stageToken);
+        const step = [...probe.log.matchAll(/^STEP (\S+)/gm)].pop()?.[1];
         if (step && step !== lastStep) {
           lastStep = step;
           if (step === "restarting") onStep("Restarting the hub's services…");
         }
-        const m = /^RESULT (\S+) ?(.*)$/m.exec(log);
-        if (m) result = { code: m[1], text: m[2] };
+        if (probe.logResult) {
+          result = probe.logResult;
+        } else if (probe.persistentResult) {
+          // The RAM log is already gone (the hub rebooted); this is the
+          // result written to flash just before it.
+          result = probe.persistentResult;
+        } else if (probe.stageGone) {
+          // The staging folder is gone but the log left no result behind:
+          // it was wiped by the reboot. The files decide below, after the
+          // hub is back.
+          result = { code: "rebooted", text: "reboot" };
+        }
       }
       if (!result) throw new HubUpdateError("The hub didn't finish the update in 6 minutes. Check it with the installer.");
       // A reboot clears RAM. A failed rollback needs its files for recovery.
       canRemoveStages = (result.code === "ok" && result.text === "restarted") ||
         ["refused", "nothing-changed", "rolled-back"].includes(result.code);
-      if (result.code !== "ok") {
+      if (result.code !== "ok" && result.code !== "rebooted") {
         throw new HubUpdateError(result.text || `The hub update ended with ${result.code}.`);
       }
       if (result.text === "reboot") {
@@ -504,6 +609,45 @@ async function updateHub({
         if (!back) {
           return { ok: false, rebooted, total: files.length, replaced: changed.length, message: "The update was installed, but the hub hasn't answered since. Give it a minute, then check it." };
         }
+        // The log that said "ok reboot" lived in RAM and is gone. The
+        // persistent result says the install reached its reboot, but the
+        // owner's rule is to show "updated" only when the files really
+        // match. Read them from the hub now that it is back.
+        let verified = null;
+        const verifyUntil = Date.now() + 4 * 60 * 1000;
+        while (Date.now() < verifyUntil) {
+          let status = null;
+          try {
+            status = await readHubStatus(ssh, script, files);
+          } catch {
+            status = null; // SSH may be a moment behind the Web UI
+          }
+          if (status && /^hub_id yes$/m.test(status)) {
+            const current = new Map();
+            for (const m of status.matchAll(/^file (\S+) (\S+)$/gm)) current.set(m[2], m[1]);
+            verified = { mismatched: changedFiles(files, current), wiringBroken: /^wiring broken$/m.test(status) };
+            break;
+          }
+          await sleep(pollMs);
+        }
+        if (!verified) {
+          return { ok: false, rebooted, total: files.length, replaced: changed.length, message: "The update was installed, but the hub's files couldn't be checked after it restarted. Check it with the installer." };
+        }
+        if (verified.mismatched.length || verified.wiringBroken) {
+          const names = verified.mismatched.map((f) => f.dest).join(", ");
+          throw new HubUpdateError(
+            "The hub restarted, but " +
+            (verified.mismatched.length ? `these files don't match the update: ${names}` : "its Dropbear SSH links are not in place") +
+            ". It wasn't reported as updated. Check it with the installer."
+          );
+        }
+        // Verified: the staging folders (including a /cache one, which the
+        // reboot did not clear) are no longer needed. The persistent result
+        // has done its job too; leaving it would let the next run read this
+        // run's answer if its own stage token ever matched.
+        canRemoveStages = true;
+        await ssh(`rm -f ${UPDATE_RESULT} ${UPDATE_RESULT}.tmp`).catch(() => {});
+        onStep("The hub's files match the update.");
       }
     }
 

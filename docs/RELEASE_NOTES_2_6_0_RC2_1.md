@@ -9,10 +9,7 @@ the stable release.
 
 - Updating a hub that is almost out of flash no longer fails partway and rolls back, and if there
   truly isn't room, the update says so before changing anything (#452).
-
-## Known issue
-
-- Hubs with 32 MB of memory can't update to rc2 or rc2.1 yet: the installer refuses for lack of memory (#453).
+- Hubs with 32 MB of memory can update again: the installer checks memory before sending anything, and uses spare flash when memory is short (#453).
 
 ## How to update
 

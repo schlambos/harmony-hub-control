@@ -144,6 +144,16 @@ $StagePrefix = "/var/volatile/codex-install-"
 # writes /cache/bin); it is not the install's /data flash budget.
 $CachePath = "/cache"
 $CacheStagePrefix = "/cache/codex-install-"
+# #460: stock's software update writes into /cache too. A firmware download
+# starts with clearCache (it deletes everything in /cache) and then writes
+# /cache/tempOta, /cache/tempOta<version>.zip and, at install time,
+# /cache/ota-update.zip. Staging over one of those would delete a download in
+# progress, and a download starting would delete the staging tree. An OTA
+# artifact already there means /cache is not ours to use. Stock clears /cache
+# before it downloads, so the free space to leave is not a firmware image;
+# keep $CacheMinFreeBytes spare for its crash logs and normal writes.
+$CacheOtaProbe = 'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip /cache/ota-update-complete.zip /cache/factoryreset; do [ -e "$p" ] && echo "ota=$p"; done'
+$CacheMinFreeBytes = 1024 * 1024
 $HandoffRoot = "/data/codex-backups"
 $HandoffBudgetBytes = 256 * 1024
 $HandoffKeep = 3
@@ -1546,6 +1556,8 @@ $StagePlacement = "ram"
 $CacheAvail = $null
 $CacheTotal = 0
 $CacheNote = ""
+$CacheOtaNote = ""
+$CacheSpaceNote = ""
 $PlacementShortfall = 0
 $PlacementReason = ""
 $Verdict = $VerdictValidation
@@ -1996,6 +2008,36 @@ function Measure-Cache() {
     $script:CacheTotal = $total
     $script:CacheAvail = $avail
     $script:CacheNote = ""
+    # #460: stock's software update uses /cache too: it clears /cache before
+    # a firmware download, writes /cache/tempOta(.zip) and
+    # /cache/ota-update.zip, and its crash logs need room afterwards. A
+    # staged artifact means /cache is not ours to stage in.
+    $script:CacheOtaNote = ""
+    $script:CacheSpaceNote = ""
+    $probe = Invoke-RemoteRc $CacheOtaProbe $null 30000
+    $found = @()
+    if ($probe.Code -eq 0) {
+        foreach ($line in ($probe.Out -split "`n")) {
+            if ($line -cmatch '^ota=(.+)$') { $found += $Matches[1] }
+        }
+    }
+    if ($probe.Code -ne 0) {
+        $why = ($probe.Err + $probe.Out).Trim()
+        if ($why.Length -gt 120) { $why = $why.Substring(0, 120) }
+        if (-not $why) { $why = "exit $($probe.Code)" }
+        $script:CacheOtaNote = "the /cache update check didn't answer ($why)"
+        $script:CacheAvail = $null
+        return
+    }
+    if ($found.Count -gt 0) {
+        $script:CacheOtaNote = "a Logitech firmware update is staged there (" + ($found -join ", ") + ")"
+        $script:CacheAvail = $null
+        return
+    }
+    if ($avail -lt $CacheMinFreeBytes) {
+        $script:CacheSpaceNote = "only $avail bytes are free there; at least $CacheMinFreeBytes are left for the hub's own logs and firmware updates"
+        $script:CacheAvail = $null
+    }
 }
 
 function Get-PlacementCosts($Cands) {
@@ -2020,7 +2062,9 @@ function Test-FitsRam([long]$Staged, [long]$Rollback) {
 
 function Test-FitsCache([long]$CacheBytes) {
     if ($null -eq $CacheAvail) { return $false }
-    return $CacheAvail -ge ($CacheBytes + (Get-FlashMargin $CacheBytes))
+    # Keep stock's reserve free: a full /cache breaks its crash logs and
+    # firmware download, so staging may never fill the partition (#460).
+    return $CacheAvail -ge ($CacheBytes + (Get-FlashMargin $CacheBytes) + $CacheMinFreeBytes)
 }
 
 function Set-Placement() {

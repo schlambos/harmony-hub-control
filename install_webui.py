@@ -104,6 +104,20 @@ STAGE_PREFIX = "/var/volatile/codex-install-"
 # one private 0700 folder that is removed when the install ends.
 CACHE_PATH = "/cache"
 CACHE_STAGE_PREFIX = "/cache/codex-install-"
+# #460: stock's software update writes into /cache too. A firmware download
+# starts with system.clearCache() (it deletes everything in /cache) and then
+# writes /cache/tempOta, /cache/tempOta<version>.zip and, at install time,
+# /cache/ota-update.zip. Staging over one of those would delete a download in
+# progress, and a download starting would delete the staging tree. An OTA
+# artifact already there means /cache is not ours to use. Stock clears /cache
+# before it downloads, so the free space to leave is not a firmware image;
+# keep CACHE_MIN_FREE_BYTES spare for its crash logs and normal writes.
+CACHE_OTA_PROBE = (
+    'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip '
+    '/cache/ota-update-complete.zip /cache/factoryreset; do '
+    '[ -e "$p" ] && echo "ota=$p"; done'
+)
+CACHE_MIN_FREE_BYTES = 1024 * 1024
 HANDOFF_ROOT = "/data/codex-backups"
 HANDOFF_BUDGET_BYTES = 256 * 1024
 HANDOFF_KEEP = 3
@@ -1749,6 +1763,8 @@ class Installer:
         self.cache_avail: int | None = None
         self.cache_total = 0
         self.cache_note = ""
+        self.cache_ota_note = ""
+        self.cache_space_note = ""
         self.batches: list[list[Candidate]] = []
         self.batch_placements: list[str] = []
         self.batch_index = 0
@@ -2004,6 +2020,8 @@ class Installer:
         Same probe, same doubts: None means "do not stage on /cache"."""
         self.cache_avail = None
         self.cache_total = 0
+        self.cache_ota_note = ""
+        self.cache_space_note = ""
         if not self.flash_helper:
             self.cache_note = "no flash probe was staged"
             return
@@ -2026,6 +2044,45 @@ class Installer:
         self.cache_total = total
         self.cache_avail = avail
         self.cache_note = ""
+        self.check_cache_ota()
+        self.check_cache_space()
+
+    def check_cache_ota(self) -> None:
+        """A staged Logitech firmware download makes /cache unsafe to use.
+
+        Stock writes /cache/tempOta, /cache/tempOta<version>.zip and
+        /cache/ota-update.zip, and clears /cache before each download, so an
+        artifact already there (or a download in progress) must keep this
+        installer out of /cache. None means "do not stage on /cache".
+        """
+        self.cache_ota_note = ""
+        if self.cache_avail is None:
+            self.cache_ota_note = ""
+            return
+        code, out, err = self.run_remote_rc(CACHE_OTA_PROBE, timeout=30)
+        found = [line[4:] for line in out.splitlines() if line.startswith("ota=")]
+        if code == 0 and found:
+            self.cache_ota_note = "a Logitech firmware update is staged there (" + ", ".join(found) + ")"
+            self.cache_avail = None
+            return
+        if code != 0:
+            # A probe that cannot answer is not proof that /cache is safe.
+            self.cache_ota_note = f"the /cache update check didn't answer ({(err or out).strip()[:120] or f'exit {code}'})"
+            self.cache_avail = None
+
+    def check_cache_space(self) -> None:
+        """Leave stock room to work: its crash logs and firmware writes need
+        /cache too, and a full /cache makes the hub's own software fail.
+        Placement also keeps CACHE_MIN_FREE_BYTES free (see fits_cache)."""
+        self.cache_space_note = ""
+        if self.cache_avail is None:
+            return
+        if self.cache_avail < CACHE_MIN_FREE_BYTES:
+            self.cache_space_note = (
+                f"only {self.cache_avail} bytes are free there; at least {CACHE_MIN_FREE_BYTES} are "
+                "left for the hub's own logs and firmware updates"
+            )
+            self.cache_avail = None
 
     def verify_stage_md5(self, cands: list[Candidate] | None = None) -> None:
         step("Verifying staged candidate MD5 (strict BusyBox format)")
@@ -2768,7 +2825,12 @@ class Installer:
         return self.ram_free_bytes >= staged + rollback + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES
 
     def fits_cache(self, cache_bytes: int) -> bool:
-        return self.cache_avail is not None and self.cache_avail >= cache_bytes + flash_margin(cache_bytes)
+        # Keep stock's reserve free: a full /cache breaks its crash logs and
+        # firmware download, so staging may never fill the partition.
+        return (
+            self.cache_avail is not None
+            and self.cache_avail >= cache_bytes + flash_margin(cache_bytes) + CACHE_MIN_FREE_BYTES
+        )
 
     def plan_placement(self) -> None:
         """Where the candidates and the rollback copies are staged (#453).
@@ -3207,6 +3269,10 @@ class Installer:
             )
         if self.cache_avail is None and self.cache_note:
             info(f"/cache could not be measured ({self.cache_note}); staging stays in RAM.")
+        if self.cache_avail is None and self.cache_ota_note:
+            info(f"/cache is not used: {self.cache_ota_note}. Staging stays in RAM.")
+        if self.cache_avail is None and self.cache_space_note:
+            info(f"/cache is not used: {self.cache_space_note}. Staging stays in RAM.")
         for reason in self.verdict_reasons:
             kv(f"verdict_reason={reason}")
             info(f"verdict_reason: {reason}")

@@ -129,6 +129,10 @@ class FakeHub:
         self.cache_total = 5_242_880
         self.cache_stage = ""
         self.cache_stale: list[str] = []
+        # #460: stock firmware-download artifacts already on /cache, and
+        # whether the probe answers.
+        self.cache_ota: list[str] = []
+        self.cache_ota_probe_fail = False
         # A unionfs that refuses hard links.
         self.fail_link = False
         # harmony-hub-root staging folders: path -> (bytes, files).
@@ -331,6 +335,13 @@ class FakeHub:
             swept = list(self.cache_stale)
             self.cache_stale = []
             return 0, "".join(f"swept={p}\n" for p in swept), ""
+
+        if c == INST.CACHE_OTA_PROBE:
+            # #460: stock's firmware-download probe of /cache.
+            self.events.append(("cache_ota_probe",))
+            if self.cache_ota_probe_fail:
+                return 1, "", "probe failed"
+            return 0, "".join(f"ota={p}\n" for p in self.cache_ota), ""
 
         if c.startswith("cat > "):
             segments = c.split(" && ")
@@ -1601,7 +1612,9 @@ class PythonInstallerLowRam(unittest.TestCase):
         """[PYTHON BEHAVIORAL] a hub too small for the whole update anywhere
         installs it in batches, each with its own verified rollback copies."""
         self.hub.ram_free_kb = 6000
-        self.hub.cache_available_bytes = 1_500_000
+        # #460: the reserve leaves /cache usable for one big file but not the
+        # whole update, so the installer still batches.
+        self.hub.cache_available_bytes = 3_000_000
         code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 0, stderr or stdout)
         self.assertGreater(int(kv_value(stdout, "batch_count")), 1)
@@ -1624,6 +1637,44 @@ class PythonInstallerLowRam(unittest.TestCase):
         writes = [e[1] for e in self.hub.events if e[0] == "persistent_write"]
         self.assertEqual(writes, [])
         self.assertFalse(any(e[0] in ("install_file", "handoff", "service") for e in self.hub.events))
+
+    def test_cache_is_not_used_while_a_logitech_firmware_download_is_staged(self):
+        """[PYTHON BEHAVIORAL] #460: stock's software update writes into
+        /cache too (tempOta*, ota-update.zip), and clears /cache before a
+        download. A staged artifact must keep the installer out of /cache,
+        so a download starting cannot delete its staging tree (and the
+        installer never deletes a download in progress)."""
+        self.hub.ram_free_kb = 1024
+        self.hub.cache_ota = ["/cache/tempOta4.15.600.zip"]
+        code, stdout, _ = self.harness.run(self.harness.base_argv("--preflight-only"))
+        self.assertEqual(code, 2, stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ROLLBACK_CAPACITY)
+        self.assertIn("a Logitech firmware update is staged there", stdout)
+        self.assertIn("tempOta4.15.600.zip", stdout)
+        self.assertEqual(self.candidate_uploads(), [])
+        self.assertFalse(any(e[0] == "cache_staging_create" for e in self.hub.events))
+
+    def test_cache_is_not_used_when_its_update_probe_cannot_answer(self):
+        """[PYTHON BEHAVIORAL] #460: an unanswered /cache check is not proof
+        that /cache is safe, so the installer stays in RAM rather than
+        guessing."""
+        self.hub.ram_free_kb = 1024
+        self.hub.cache_ota_probe_fail = True
+        code, stdout, _ = self.harness.run(self.harness.base_argv("--preflight-only"))
+        self.assertEqual(code, 2, stdout)
+        self.assertIn("the /cache update check didn't answer", stdout)
+        self.assertFalse(any(e[0] == "cache_staging_create" for e in self.hub.events))
+
+    def test_cache_keeps_stock_reserve_free(self):
+        """[PYTHON BEHAVIORAL] #460: staging leaves at least
+        CACHE_MIN_FREE_BYTES of /cache free for the hub's own crash logs and
+        firmware writes; a near-full /cache is not used at all."""
+        self.hub.ram_free_kb = 1024
+        self.hub.cache_available_bytes = INST.CACHE_MIN_FREE_BYTES - 1
+        code, stdout, _ = self.harness.run(self.harness.base_argv("--preflight-only"))
+        self.assertEqual(code, 2, stdout)
+        self.assertIn("left for the hub's own logs and firmware updates", stdout)
+        self.assertFalse(any(e[0] == "cache_staging_create" for e in self.hub.events))
 
     def test_only_changed_files_are_uploaded(self):
         """[PYTHON BEHAVIORAL] an unchanged destination costs no RAM: only the

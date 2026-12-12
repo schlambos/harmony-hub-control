@@ -36,7 +36,11 @@
 #   sh hub_update.sh apply <stage>     <stage>/plan lines:
 #                                      "<md5> <mode> <reboot 0|1> <name> <dest>",
 #                                      files in <stage>/files/<name>; progress and
-#                                      the final "RESULT ..." line go to <stage>/log
+#                                      the final "RESULT ..." line go to <stage>/log.
+#                                      A reboot wipes that RAM log before the app
+#                                      can read it, so the ok-reboot result is also
+#                                      written to /data/codex/.hub-update-result with
+#                                      this stage's name before the reboot.
 #
 # BusyBox 1.13 on the hub: only cat cp mv rm chmod mkdir ln ls md5sum grep sed
 # awk cut date dirname sleep ps killall reboot (no stat, mktemp, df, head, tail,
@@ -264,9 +268,22 @@ apply() {
   fi
   LOG=$S/log
   PLAN=$S/plan
+  # The app reads this from /data after a reboot: the RAM staging log is
+  # gone by then. It carries this stage's name so a result left by an
+  # earlier update can never be mistaken for this run's.
+  RESULT_FILE=$R/data/codex/.hub-update-result
   say() { echo "$*" >> "$LOG"; }
   _result_printed=""
-  result() { say "RESULT $*"; _result_printed=1; }
+  result() {
+    say "RESULT $*"
+    _result_printed=1
+    if [ "${1:-}" = ok ] && [ "${2:-}" = reboot ]; then
+      # Best effort: the app also verifies the files after the reboot, so a
+      # full /data cannot turn an installed update into a false success.
+      ( umask 077; echo "RESULT $*"; echo "stage ${S##*/}" ) > "$RESULT_FILE.tmp" 2>/dev/null &&
+        mv -f "$RESULT_FILE.tmp" "$RESULT_FILE" 2>/dev/null
+    fi
+  }
   # No path out of apply may end without a RESULT line for the app: a
   # failed redirection on a special builtin (:, ., exec, set...) exits a
   # non-interactive shell at once, which is how the Hub 1 install died at
