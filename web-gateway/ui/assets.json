@@ -44,6 +44,7 @@
     "js/views/screen-icon-art.js",
     "js/views/screen-icons.js",
     "js/views/send-problem-model.js",
+    "js/views/sequence-model.js",
     "js/views/switch2-model.js",
     "js/views/switch2-sheet.js",
     "js/views/webos-model.js",
