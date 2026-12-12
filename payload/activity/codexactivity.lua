@@ -4106,6 +4106,66 @@ local WEBOS_FAMILY = {
   commandNames = WEBOS_BASE_COMMAND_NAMES, inputs = WEBOS_INPUTS, webos = true
 }
 
+-- Roku players and Roku TVs (com.melodious.roku): a fixed command set driven
+-- over ECP by the plugin worker, projected like the generic plugin family
+-- (8097 ingress, revision-free body) but with the Roku tag, fixed commands,
+-- discrete inputs and one command per installed app. On the module table for
+-- the same 200-local reason as the plugin family below.
+HA_FAMILY.roku = {
+  label = "Roku", tag = "melodious-roku-", protocolName = "Melodious Roku",
+  defaultManufacturer = "Roku", defaultModel = "Roku",
+  deviceType = 1, typeName = "Television", icon = 1,
+  idPattern = "^roku[0-9a-f]+$", idHint = "a Roku id such as roku1a2b3c4d",
+  webhook = "http://127.0.0.1:8097/cmd",
+  protocolBody = '{"plugin":"com.melodious.roku","device":"{d}","command":"{c}"}',
+  commandNames = {
+    "PowerOn", "PowerOff", "Home", "Back", "DirectionUp", "DirectionDown",
+    "DirectionLeft", "DirectionRight", "Select", "Info", "Search",
+    "InstantReplay", "Backspace", "Enter", "PlayPause", "FastForward",
+    "Rewind", "ChannelUp", "ChannelDown", "VolumeUp", "VolumeDown", "Mute",
+    "FindRemote", "Input Tuner", "Input HDMI 1", "Input HDMI 2",
+    "Input HDMI 3", "Input HDMI 4", "Input AV 1"
+  },
+  inputs = {
+    {name = "Tuner", command = "Input Tuner"},
+    {name = "HDMI 1", command = "Input HDMI 1"}, {name = "HDMI 2", command = "Input HDMI 2"},
+    {name = "HDMI 3", command = "Input HDMI 3"}, {name = "HDMI 4", command = "Input HDMI 4"},
+    {name = "AV 1", command = "Input AV 1"}
+  },
+  power = {on = "PowerOn", off = "PowerOff"},
+  roku = true
+}
+
+-- Keep a Roku's existing app commands when a re-commit omits apps, and add
+-- one command per listed app (bounded by the shared command cap).
+function HA_FAMILY.rokuResolveApps(spec, old)
+  if spec.apps == nil and old then
+    spec.apps = {}
+    for _, command in ipairs(type(old.Commands) == "table" and old.Commands or {}) do
+      if type(command) == "table" and type(command.Name) == "string" and string.sub(command.Name, 1, 4) == "App " then
+        local val = command.Name
+        for _, p in ipairs(type(command.Parameters) == "table" and command.Parameters or {}) do
+          if type(p) == "table" and p.Key == "{c}" and type(p.Value) == "string" and p.Value ~= "" then
+            val = p.Value
+            break
+          end
+        end
+        spec.apps[#spec.apps + 1] = {name = command.Name, value = val}
+      end
+    end
+  end
+  local have = {}
+  for _, command in ipairs(spec.commands) do
+    have[string.lower(command.name)] = true
+  end
+  for _, app in ipairs(spec.apps or {}) do
+    if not have[string.lower(app.name)] and #spec.commands < HA_MAX_COMMANDS then
+      spec.commands[#spec.commands + 1] = {name = app.name, value = app.value}
+      have[string.lower(app.name)] = true
+    end
+  end
+end
+
 -- Strict IPv4 validator -> canonical dotted-quad string, or nil.
 local function webosHostFrom(value)
   if type(value) ~= "string" then
@@ -4463,6 +4523,40 @@ local function webosAppsFrom(raw, label)
   return apps
 end
 
+-- A Roku's installed apps: {name = "App Netflix", id = "12"} from the worker's
+-- app list; the command value the engine sends is "app:12". Returns nil (keep
+-- the device's current app commands) when the request omits apps.
+function HA_FAMILY.rokuAppsFrom(raw, label)
+  if raw == nil or raw == json.null then
+    return nil
+  end
+  local list = haList(raw)
+  if not list or #list > 96 then
+    return nil, label .. ": apps must list at most 96 apps"
+  end
+  local apps, seen = {}, {}
+  for i, item in ipairs(list) do
+    if type(item) ~= "table" then
+      return nil, label .. ": app " .. i .. " must be an object"
+    end
+    local name = haLabel(item.name, 48)
+    if not name or not string.match(name, "^App [%w][%w _%.%+%-]*$") then
+      return nil, label .. ": app " .. i .. " needs a name like 'App Netflix'"
+    end
+    if seen[string.lower(name)] then
+      return nil, label .. ": app " .. name .. " is listed twice"
+    end
+    seen[string.lower(name)] = true
+    local aid = haValue(item.id, 90)
+    if not aid or not string.match(aid, "^[%w_-]+$") then
+      return nil, label .. ": app " .. name .. " has an invalid app id"
+    end
+    apps[i] = {name = name, value = "app:" .. aid}
+  end
+  return apps
+end
+
+
 local function haDeviceSpecFrom(raw, index, family)
   family = family or HA_FAMILY
   local label = "device " .. index
@@ -4625,6 +4719,13 @@ local function haDeviceSpecFrom(raw, index, family)
       for i, input in ipairs(family.inputs) do
         spec.inputs[i] = {name = input.name, command = input.command}
       end
+    end
+    if family.roku then
+      local apps, appsError = HA_FAMILY.rokuAppsFrom(raw.apps, label)
+      if appsError then
+        return nil, appsError
+      end
+      spec.apps = apps
     end
     return spec
   end
@@ -5279,6 +5380,8 @@ local function commitHaDevices(request, family)
       androidTvResolveInputs(spec, family, old)
     elseif family.webos then
       webosResolveInputsAndApps(spec, family, old)
+    elseif family.roku then
+      HA_FAMILY.rokuResolveApps(spec, old)
     elseif old and family.plugin and not HA_FAMILY.plugins.keepCommandLabels(spec, old) then
       return {ok = false, localOnly = true, error = "an existing command label belongs to another plugin command"}
     end
@@ -6571,6 +6674,8 @@ local function processRequest(raw)
     response = commitHaDevices(request, SWITCH2_FAMILY)
   elseif request.op == "CommitWebOsDevices" then
     response = commitHaDevices(request, WEBOS_FAMILY)
+  elseif request.op == "CommitRokuDevices" then
+    response = commitHaDevices(request, HA_FAMILY.roku)
   elseif request.op == "CommitPluginDevices" then
     local family = HA_FAMILY.plugins.family(request.set)
     response = family and commitHaDevices(request, family) or

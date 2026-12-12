@@ -14,6 +14,7 @@ import { LIMITS, analyzeCapture, deviceTypeOptions, isSafeLabel, normalizeSignal
 import { openAndroidTvSheet } from "./androidtv-sheet.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { openWebOsSheet } from "./webos-sheet.js";
+import { openRokuSheet } from "./roku-sheet.js";
 
 /* -- the hub's /ir/* forms --------------------------------------------------- */
 
@@ -126,6 +127,12 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
             chevron: true,
             attrs: 'data-act="webos"',
           })}${listRow({
+            title: "Roku on the network",
+            subtitle: "Direct LAN control (players and Roku TVs): every key, inputs and one command per app",
+            leading: iconTile("tv", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="roku"',
+          })}${listRow({
             title: "Nintendo Switch 2 (Bluetooth wake)",
             subtitle: "Wake only via 2-second BLE beacon; Power Off is a no-op",
             leading: iconTile("sports_esports", { size: 40 }),
@@ -169,6 +176,11 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
         if (event.target.closest("[data-act='webos']")) {
           close();
           openWebOsSheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='roku']")) {
+          close();
+          openRokuSheet({ onDone });
           return;
         }
         if (event.target.closest("[data-act='switch2']")) {

@@ -1,0 +1,102 @@
+{
+  "id": "com.melodious.roku",
+  "name": "Roku",
+  "publisher": "Melodious",
+  "version": "1.0.0",
+  "target": "mips-linux-musleabi",
+  "protocol": {
+   "major": 1,
+   "minMinor": 1,
+   "maxMinor": 1
+  },
+  "capabilities": [
+   "lan",
+   "discovery",
+   "pairing",
+   "wol",
+   "vault",
+   "state"
+  ],
+  "types": [
+   {
+    "id": "tv",
+    "label": "Roku",
+    "commands": [
+     { "id": "poweron", "label": "Power On", "mode": "once" },
+     { "id": "poweroff", "label": "Power Off", "mode": "once" },
+     { "id": "home", "label": "Home", "mode": "once" },
+     { "id": "back", "label": "Back", "mode": "once" },
+     { "id": "directionup", "label": "Direction Up", "mode": "phased", "fireFallback": true },
+     { "id": "directiondown", "label": "Direction Down", "mode": "phased", "fireFallback": true },
+     { "id": "directionleft", "label": "Direction Left", "mode": "phased", "fireFallback": true },
+     { "id": "directionright", "label": "Direction Right", "mode": "phased", "fireFallback": true },
+     { "id": "select", "label": "Select", "mode": "phased", "fireFallback": true },
+     { "id": "info", "label": "Info", "mode": "once" },
+     { "id": "search", "label": "Search", "mode": "once" },
+     { "id": "instantreplay", "label": "Instant Replay", "mode": "once" },
+     { "id": "backspace", "label": "Backspace", "mode": "once" },
+     { "id": "enter", "label": "Enter", "mode": "once" },
+     { "id": "playpause", "label": "Play Pause", "mode": "once" },
+     { "id": "fastforward", "label": "Fast Forward", "mode": "phased", "fireFallback": true },
+     { "id": "rewind", "label": "Rewind", "mode": "phased", "fireFallback": true },
+     { "id": "channelup", "label": "Channel Up", "mode": "phased", "fireFallback": true },
+     { "id": "channeldown", "label": "Channel Down", "mode": "phased", "fireFallback": true },
+     { "id": "volumeup", "label": "Volume Up", "mode": "phased", "fireFallback": true },
+     { "id": "volumedown", "label": "Volume Down", "mode": "phased", "fireFallback": true },
+     { "id": "mute", "label": "Mute", "mode": "once" },
+     { "id": "findremote", "label": "Find Remote", "mode": "once" },
+     { "id": "inputtuner", "label": "Input Tuner", "mode": "once" },
+     { "id": "inputhdmi1", "label": "Input HDMI 1", "mode": "once" },
+     { "id": "inputhdmi2", "label": "Input HDMI 2", "mode": "once" },
+     { "id": "inputhdmi3", "label": "Input HDMI 3", "mode": "once" },
+     { "id": "inputhdmi4", "label": "Input HDMI 4", "mode": "once" },
+     { "id": "inputav1", "label": "Input AV 1", "mode": "once" }
+    ],
+    "inputs": [
+     { "id": "tuner", "label": "Tuner", "commandId": "inputtuner" },
+     { "id": "hdmi1", "label": "HDMI 1", "commandId": "inputhdmi1" },
+     { "id": "hdmi2", "label": "HDMI 2", "commandId": "inputhdmi2" },
+     { "id": "hdmi3", "label": "HDMI 3", "commandId": "inputhdmi3" },
+     { "id": "hdmi4", "label": "HDMI 4", "commandId": "inputhdmi4" },
+     { "id": "av1", "label": "AV 1", "commandId": "inputav1" }
+    ],
+    "power": {
+     "mode": "discrete",
+     "on": "poweron",
+     "off": "poweroff"
+    },
+    "state": [
+     { "id": "power", "label": "Power", "kind": "readOnly" },
+     { "id": "paired", "label": "Paired", "kind": "boolean" },
+     { "id": "connected", "label": "Connected", "kind": "boolean" },
+     { "id": "istv", "label": "Roku TV", "kind": "boolean" },
+     { "id": "app", "label": "Current app", "kind": "readOnly" },
+     { "id": "appcount", "label": "Installed apps", "kind": "number", "min": 0, "max": 999 },
+     { "id": "keyssent", "label": "Keys sent", "kind": "number", "min": 0, "max": 999999 },
+     { "id": "vendor", "label": "Manufacturer", "kind": "readOnly" },
+     { "id": "model", "label": "Model", "kind": "readOnly" },
+     { "id": "host", "label": "Address", "kind": "readOnly" },
+     { "id": "mac", "label": "MAC address", "kind": "readOnly" },
+     { "id": "name", "label": "Name", "kind": "readOnly" },
+     { "id": "error", "label": "Last error", "kind": "readOnly" }
+    ],
+    "settings": [
+     { "id": "host", "label": "Roku IPv4 address", "kind": "ip", "required": true, "maxLength": 15 },
+     { "id": "mac", "label": "MAC address (for waking a Roku TV)", "kind": "mac", "maxLength": 17 },
+     { "id": "name", "label": "Name", "kind": "text", "maxLength": 64 }
+    ],
+    "actions": [
+     {
+      "id": "refresh_choices",
+      "label": "Refresh apps"
+     }
+    ],
+    "discovery": {
+     "mode": "ssdp"
+    },
+    "pairing": {
+     "mode": "none"
+    }
+   }
+  ]
+}

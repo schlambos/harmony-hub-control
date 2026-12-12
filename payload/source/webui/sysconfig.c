@@ -1106,6 +1106,7 @@ void render_version_json(int fd) {
         "activity-sync",
         "androidtv-devices",
         "androidtv-inputs",
+        "roku-devices",
         "catalog-import",
         "device-commands",
         "device-screen",

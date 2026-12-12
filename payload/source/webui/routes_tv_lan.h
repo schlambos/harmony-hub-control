@@ -8,6 +8,7 @@ void render_ha_devices_json(int fd, const struct request *req);
 void render_androidtv_devices_json(int fd, const struct request *req);
 void render_switch2_devices_json(int fd, const struct request *req);
 void render_webos_devices_json(int fd, const struct request *req);
+void render_roku_devices_json(int fd, const struct request *req);
 void render_home_control_devices_json(int fd);
 void render_home_control_remove_json(int fd, const struct request *req);
 void render_home_control_restore_json(int fd, const struct request *req);
@@ -17,6 +18,7 @@ void render_androidtv_inputs_get(int fd, const struct request *req);
 void render_androidtv_inputs_set(int fd, const struct request *req);
 void render_androidtv_presets(int fd);
 void render_webos_proxy(int fd, const struct request *req, const char *method, const char *path);
+void render_roku_proxy(int fd, const struct request *req, const char *method, const char *path);
 void read_ha_state_snapshot(
     long *out_version,
     int *out_stale,

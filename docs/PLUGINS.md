@@ -226,7 +226,9 @@ references and button overrides are untouched, so nobody re-pairs a TV.
 ### Bundled first-party plugins
 
 `com.melodious.webos` and `com.melodious.androidtv` ship inside a release and
-replace a legacy daemon. The installers and the app's hub update
+replace a legacy daemon; `com.melodious.roku` ships the same way and replaces
+nothing (it is how Melodious adds a new Roku, which the stock engine could
+only ever route to one already in a hub's setup). The installers and the app's hub update
 install them, with these rules.
 
 - **Delivery.** The package is never kept on flash. The installer or the update

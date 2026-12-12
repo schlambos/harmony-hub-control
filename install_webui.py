@@ -298,9 +298,11 @@ BIN_DIR = "/data/codex/bin"
 # First-party device plugins ride in the staging folder (RAM) and are installed by
 # bundled_plugins.sh; this stamp (the MD5 of the package) says which one the hub has.
 BUNDLED_PLUGIN_STAMPS = ["/data/codex/plugins/bundled/com.melodious.webos.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.androidtv.stamp"]
+                         "/data/codex/plugins/bundled/com.melodious.androidtv.stamp",
+                         "/data/codex/plugins/bundled/com.melodious.roku.stamp"]
 BUNDLED_PLUGIN_PACKAGES = [PAYLOAD / "plugins" / "com.melodious.webos.mpk",
-                           PAYLOAD / "plugins" / "com.melodious.androidtv.mpk"]
+                           PAYLOAD / "plugins" / "com.melodious.androidtv.mpk",
+                           PAYLOAD / "plugins" / "com.melodious.roku.mpk"]
 # Read-only scan; its VALUE is the parsed stdout, not its exit code. On a freshly
 # erased hub /data/codex/bin is empty, so the `for` glob stays literal and its
 # final `[ -f ]` test is false, making the whole command exit 1. run_remote()
@@ -2482,6 +2484,10 @@ class Installer:
                 Candidate(
                     "/data/codex/plugins/bundled/com.melodious.androidtv.stamp", "644", "runtime",
                     local=PAYLOAD / "plugins" / "com.melodious.androidtv.stamp"
+                ),
+                Candidate(
+                    "/data/codex/plugins/bundled/com.melodious.roku.stamp", "644", "runtime",
+                    local=PAYLOAD / "plugins" / "com.melodious.roku.stamp"
                 ),
                 Candidate(
                     "/data/codex/ble_service.sh", "755", "runtime", local=PAYLOAD / "scripts" / "ble_service.sh"
