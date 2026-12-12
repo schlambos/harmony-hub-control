@@ -6,7 +6,10 @@ Subjects under test (repo root):
 * ``install_webui.py``  -- Python installer.
   [PYTHON BEHAVIORAL] coverage: the real installer code is executed through a
   fake SSH/transport harness (a simulated BusyBox hub that answers the
-  installer's shell commands). No network, no real ssh, no subprocesses.
+  installer's shell commands). No network, no real ssh. One exception: the
+  /cache OTA probe is executed for real under /bin/sh against fixture
+  directories (ProbeRealSh), because its exit code is the behavior
+  and a faked exit code hid exactly that bug.
 
 * ``install_webui.ps1`` -- PowerShell installer.
   [PS1 STATIC] coverage: structured assertions on flags, constants, path
@@ -56,6 +59,7 @@ Python stdlib only. The Python behavioral suite does NOT require pwsh.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import fnmatch
@@ -116,6 +120,21 @@ def md5_bytes(data: bytes) -> str:
 
 def flip_digest(digest: str) -> str:
     return digest[:-1] + ("0" if digest[-1] != "0" else "1")
+
+
+def run_probe_against_fixture(probe: str, replacements: dict[str, str]) -> tuple[int, str, str]:
+    """Run a hub shell probe string under the host's real /bin/sh.
+
+    Absolute hub paths in the probe are rewritten to fixture directories
+    (``replacements`` maps hub prefix -> fixture path); everything else --
+    including the probe's exit code, the thing a fake can hide -- is the
+    actual string's real behavior. POSIX only; callers skip elsewhere.
+    """
+    cmd = probe
+    for hub_path, fixture in replacements.items():
+        cmd = re.sub(re.escape(hub_path) + r"(?=[/\s;\]]|$)", fixture, cmd)
+    run = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=30)
+    return run.returncode, run.stdout, run.stderr
 
 
 class FakeHub:
@@ -299,6 +318,26 @@ class FakeHub:
     def leftovers(self) -> list[str]:
         return sorted(p for p in self.fs if p.endswith((INST.NEW_SUFFIX, INST.RESTORE_SUFFIX)))
 
+    def real_cache_ota_probe(self) -> tuple[int, str, str]:
+        """#460: run the installer's actual CACHE_OTA_PROBE under a real sh
+        against a fixture /cache holding this hub's staged artifacts. The
+        probe's exit code is part of the behavior -- when the test faked it
+        (always 0 with invented output) it hid that the loop exited 1 with
+        nothing staged, which turned /cache staging off on every hub.
+        cache_ota_probe_fail leaves the fixture dir missing so the real
+        probe exits non-zero. Windows has no hub /bin/sh: fabricate there."""
+        if os.name != "posix":
+            if self.cache_ota_probe_fail:
+                return 1, "", "probe failed"
+            return 0, "".join(f"ota={p}\n" for p in self.cache_ota), ""
+        with tempfile.TemporaryDirectory(prefix="fake-cache-") as td:
+            cache_dir = Path(td) / "cache"
+            if not self.cache_ota_probe_fail:
+                cache_dir.mkdir()
+                for p in self.cache_ota:
+                    (cache_dir / Path(p).name).touch()
+            return run_probe_against_fixture(INST.CACHE_OTA_PROBE, {"/cache": str(cache_dir)})
+
     # ------------------------------------------------------------ dispatch
 
     def dispatch(self, command: str, input_bytes: bytes | None = None) -> tuple[int, str, str]:
@@ -355,11 +394,10 @@ class FakeHub:
             return 0, "".join(f"swept={p}\n" for p in swept), ""
 
         if c == INST.CACHE_OTA_PROBE:
-            # #460: stock's firmware-download probe of /cache.
+            # #460: stock's firmware-download probe of /cache -- the actual
+            # string, really executed (see real_cache_ota_probe).
             self.events.append(("cache_ota_probe",))
-            if self.cache_ota_probe_fail:
-                return 1, "", "probe failed"
-            return 0, "".join(f"ota={p}\n" for p in self.cache_ota), ""
+            return self.real_cache_ota_probe()
 
         if c.startswith("cat > "):
             segments = c.split(" && ")
@@ -6965,6 +7003,210 @@ class InstallerParityContract(unittest.TestCase):
         self.assertIn("result nothing-changed", self.sh)
         self.assertIn("result refused", self.sh)
         self.assertIn("result rolled-back", self.sh)
+
+
+def _eval_string_expr(node: ast.AST) -> str:
+    """Evaluate a string literal/concatenation AST node (probe cmd built
+    from pieces in install_webui.py) without executing installer code."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _eval_string_expr(node.left) + _eval_string_expr(node.right)
+    raise AssertionError(f"not a plain string expression: {ast.dump(node)[:120]}")
+
+
+def _string_in_function(func_name: str, *, assign_target: str | None = None, call_attr: str | None = None) -> str:
+    """The exact remote-command string built inside an install_webui.py
+    function: an assignment to `assign_target`, or the first argument of a
+    `.<call_attr>(...)` call."""
+    for node in ast.walk(ast.parse(INST_SOURCE)):
+        if not (isinstance(node, ast.FunctionDef) and node.name == func_name):
+            continue
+        for sub in ast.walk(node):
+            if assign_target and isinstance(sub, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == assign_target for t in sub.targets
+            ):
+                return _eval_string_expr(sub.value)
+            if (
+                call_attr
+                and isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == call_attr
+                and sub.args
+            ):
+                return _eval_string_expr(sub.args[0])
+    raise AssertionError(f"string not found in {func_name}()")
+
+
+@POSIX_HUB_SHELL
+class ProbeRealSh(unittest.TestCase):
+    """[REAL SH] Remote shell probes executed under a real /bin/sh against
+    fixture directories -- actual strings, actual exit codes.
+
+    Regression cover for the exit-code trap: a probe whose last command is
+    a conditional test exits 1 exactly when the thing it looks for is
+    absent, and consumers read non-zero as "didn't answer". CACHE_OTA_PROBE
+    did that whenever /cache/factoryreset was missing, turning /cache
+    staging off on every hub; the fake hub used to invent the probe's exit
+    code, so nothing caught it. The same trap shape (unpinned loop exit)
+    was audited and pinned in the scans and count/sweep commands below.
+    Host /bin/sh is bash-as-sh or dash, not BusyBox ash; loop-exit semantics
+    are POSIX, and the hub-vm run covers the hub's own ash.
+    """
+
+    OTA_FILES = (
+        "tempOta",
+        "tempOta4.15.600.zip",
+        "ota-update.zip",
+        "ota-update-complete.zip",
+        "factoryreset",
+    )
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.ps1 = INSTALLER_PS1.read_text(encoding="utf-8")
+        cls.js = (REPO_ROOT / "desktop/src/hub-update.js").read_text(encoding="utf-8")
+        ps1_probe = re.search(r"\$CacheOtaProbe = '([^']*)'", cls.ps1)
+        assert ps1_probe, "$CacheOtaProbe not found in install_webui.ps1"
+        js_match = re.search(r"const CACHE_OTA_PROBE =\s*((?:'[^']*'\s*\+?\s*)+);", cls.js)
+        assert js_match, "CACHE_OTA_PROBE not found in hub-update.js"
+        js_probe = "".join(re.findall(r"'([^']*)'", js_match.group(1)))
+        cls.ota_probes = {
+            "install_webui.py": INST.CACHE_OTA_PROBE,
+            "install_webui.ps1": ps1_probe.group(1),
+            "desktop hub-update.js": js_probe,
+        }
+
+    def run_ota(self, probe: str, files: tuple[str, ...] = (), *, present: bool = True, mode: int | None = None) -> tuple[int, str, Path]:
+        with tempfile.TemporaryDirectory(prefix="probe-cache-") as td:
+            cache = Path(td) / "cache"
+            if present:
+                cache.mkdir()
+                for name in files:
+                    (cache / name).touch()
+                if mode is not None:
+                    cache.chmod(mode)
+            try:
+                code, out, _err = run_probe_against_fixture(probe, {"/cache": str(cache)})
+            finally:
+                if mode is not None and present:
+                    cache.chmod(0o755)
+            return code, out, cache
+
+    def test_ota_probe_copies_are_byte_identical(self):
+        """[PARITY] one probe string in all three installers."""
+        values = set(self.ota_probes.values())
+        self.assertEqual(len(values), 1, self.ota_probes)
+
+    def test_ota_probe_real_sh(self):
+        """[REAL SH] exit 0 with ota= lines for whatever is staged (each
+        artifact alone, factoryreset included), exit 0 when nothing is,
+        non-zero only when /cache cannot be probed at all."""
+        for source, probe in self.ota_probes.items():
+            with self.subTest(source=source):
+                code, out, _ = self.run_ota(probe)
+                self.assertEqual((code, out), (0, ""), "empty /cache must exit 0")
+                for name in self.OTA_FILES:
+                    code, out, cache = self.run_ota(probe, (name,))
+                    self.assertEqual(code, 0, name)
+                    self.assertEqual(out.strip(), f"ota={cache / name}", name)
+                code, out, cache = self.run_ota(probe, self.OTA_FILES)
+                self.assertEqual(code, 0)
+                self.assertEqual(
+                    [line[4:] for line in out.splitlines()],
+                    [str(cache / n) for n in self.OTA_FILES],
+                )
+                code, _out, _ = self.run_ota(probe, present=False)
+                self.assertNotEqual(code, 0, "a missing /cache must not read as safe")
+
+    def test_ota_probe_unreadable_cache_real_sh(self):
+        """[REAL SH] an unsearchable /cache exits non-zero (root ignores
+        permission bits, so there is nothing to test as euid 0)."""
+        if os.geteuid() == 0:  # type: ignore[attr-defined]
+            self.skipTest("root bypasses directory permissions")
+        for source, probe in self.ota_probes.items():
+            with self.subTest(source=source):
+                code, out, _ = self.run_ota(probe, mode=0o000)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(out, "")
+
+    def test_backup_generation_listing_real_sh(self):
+        """[REAL SH] count_backup_generations' inline listing (and its PS1
+        twin) exits 0 with the backup roots absent or empty -- on the old
+        string, all roots present but empty exited 1 (last inner test
+        false) and run_remote() failed the whole install."""
+        cmd = _string_in_function("count_backup_generations", assign_target="cmd")
+        ps1_cmd = re.search(r"'(for d in /data/codex-backups[^']*)'", self.ps1)
+        self.assertIsNotNone(ps1_cmd, "PS1 backup listing not found")
+        self.assertEqual(ps1_cmd.group(1), cmd)
+        with tempfile.TemporaryDirectory(prefix="probe-data-") as td:
+            data = Path(td) / "data"
+            data.mkdir()
+            code, out, _ = run_probe_against_fixture(cmd, {"/data": str(data)})
+            self.assertEqual((code, out), (0, ""), "roots absent")
+            for root in ("codex-backups", "codex/resource-backups", "codex/update-backups"):
+                (data / root).mkdir(parents=True)
+            code, out, _ = run_probe_against_fixture(cmd, {"/data": str(data)})
+            self.assertEqual((code, out), (0, ""), "roots present but empty")
+            entry = data / "codex/update-backups" / "webui-handoff-20260101-000000"
+            entry.mkdir()
+            code, out, _ = run_probe_against_fixture(cmd, {"/data": str(data)})
+            self.assertEqual(code, 0)
+            self.assertEqual(out.strip(), str(entry))
+
+    def test_scans_real_sh(self):
+        """[REAL SH] ROOT_TOOL_SCAN and BACKUP_SCAN exit 0 on an empty hub
+        (their value is stdout; the trailing ':' pins it instead of
+        resting on loop-exit semantics) and still report what they find."""
+        with tempfile.TemporaryDirectory(prefix="probe-data-") as td:
+            data = Path(td) / "data"
+            data.mkdir()
+            for name, cmd in (("ROOT_TOOL_SCAN", INST.ROOT_TOOL_SCAN), ("BACKUP_SCAN", INST.BACKUP_SCAN)):
+                code, out, _ = run_probe_against_fixture(cmd, {"/data": str(data)})
+                self.assertEqual((code, out), (0, ""), name)
+            stage = data / "codexssh_cache1_stage" / "chunks"
+            stage.mkdir(parents=True)
+            (data / "codexssh_cache1_stage" / "dropbearmulti").write_bytes(b"x" * 10)
+            (stage / "f1.1").write_bytes(b"y" * 5)
+            code, out, _ = run_probe_against_fixture(INST.ROOT_TOOL_SCAN, {"/data": str(data)})
+            self.assertEqual(code, 0)
+            self.assertIn("root_tool_stage bytes=15 files=2", out)
+            gen = data / "codex-backups" / "webui-handoff-20260101-000000"
+            gen.mkdir(parents=True)
+            (gen / "file").write_bytes(b"z" * 7)
+            code, out, _ = run_probe_against_fixture(INST.BACKUP_SCAN, {"/data": str(data)})
+            self.assertEqual(code, 0)
+            self.assertIn(f"backup_file bytes=7 path={gen / 'file'}", out)
+
+    def test_cache_stage_sweep_real_sh(self):
+        """[REAL SH] sweep_cache_stages' command exits 0 when there is
+        nothing to sweep and when a sweep target cannot be removed (the
+        swept= lines are the value; a failed rm must not read as a failed
+        probe and discard the report)."""
+        cmd = _string_in_function("sweep_cache_stages", call_attr="run_remote_rc")
+        with tempfile.TemporaryDirectory(prefix="probe-cache-") as td:
+            cache = Path(td) / "cache"
+            cache.mkdir()
+            code, out, _ = run_probe_against_fixture(cmd, {"/cache": str(cache)})
+            self.assertEqual((code, out), (0, ""), "nothing staged")
+            kept = cache / "codex-install-XYZ"
+            kept.mkdir()
+            swept = cache / "codex-install-abc123"
+            swept.mkdir()
+            code, out, _ = run_probe_against_fixture(cmd, {"/cache": str(cache)})
+            self.assertEqual(code, 0)
+            self.assertEqual(out.strip(), f"swept={swept}")
+            self.assertFalse(swept.exists())
+            self.assertTrue(kept.exists())
+            if os.geteuid() != 0:  # type: ignore[attr-defined]
+                stuck = cache / "codex-install-def456"
+                stuck.mkdir()
+                cache.chmod(0o555)
+                try:
+                    code, out, _ = run_probe_against_fixture(cmd, {"/cache": str(cache)})
+                finally:
+                    cache.chmod(0o755)
+                self.assertEqual(code, 0, "an undeletable stage must not fail the sweep")
 
 
 if __name__ == "__main__":

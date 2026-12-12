@@ -118,10 +118,18 @@ CACHE_STAGE_PREFIX = "/cache/codex-install-"
 # artifact already there means /cache is not ours to use. Stock clears /cache
 # before it downloads, so the free space to leave is not a firmware image;
 # keep CACHE_MIN_FREE_BYTES spare for its crash logs and normal writes.
+# /cache/factoryreset stays on the list: stock hal creates it (empty) on
+# sys.factoryreset "1"/"all", and the initramfs at the next boot erases
+# mtd:data and mtd:cache while it is there (unless an ota-update.zip boot
+# intervenes) -- staging in /cache would be erased under the install.
+# The trailing `:` pins the exit to 0 when nothing is found (the loop's last
+# test would otherwise exit 1 and read as "didn't answer"); the leading test
+# keeps a missing/unsearchable /cache a genuine non-zero.
 CACHE_OTA_PROBE = (
+    '[ -d /cache ] && [ -x /cache ] || exit 1; '
     'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip '
     '/cache/ota-update-complete.zip /cache/factoryreset; do '
-    '[ -e "$p" ] && echo "ota=$p"; done'
+    '[ -e "$p" ] && echo "ota=$p"; done; :'
 )
 CACHE_MIN_FREE_BYTES = 1024 * 1024
 HANDOFF_ROOT = "/data/codex-backups"
@@ -188,13 +196,15 @@ DROPBEAR_BUILDS = {
     "ceabc15471be6f67f1e13fccd20a9508": "2025.89",  # .pdr stripped (current), 535652 bytes
 }
 # The hub's ls has no -R; a root-tool stage holds files and a chunks/ folder.
+# Read-only; its VALUE is the parsed stdout, so the trailing `:` pins the exit
+# to 0 (as BIN_DIR_SCAN) instead of resting on loop-exit semantics.
 ROOT_TOOL_SCAN = (
     'for d in /data/codexssh_*_stage; do [ -d "$d" ] || continue; '
     "set -- $(ls -l \"$d\" \"$d/chunks\" 2>/dev/null | awk '/^-/ {s += $5; n++} END {print s + 0, n + 0}'); "
     'echo "root_tool_stage bytes=$1 files=$2 path=$d"; done; '
     "for f in /data/rootssh/bin/dropbearmulti /data/codex/bin/dropbearmulti; do "
     '[ -f "$f" ] && [ ! -L "$f" ] || continue; set -- $(ls -il "$f"); '
-    'echo "dropbear_copy inode=$1 links=$3 path=$f"; done'
+    'echo "dropbear_copy inode=$1 links=$3 path=$f"; done; :'
 )
 # Logitech's runtime for the Harmony Hub Extender (Zigbee/Z-Wave), installed
 # once an Extender has been connected: about 5 MB. Only measured and reported:
@@ -308,7 +318,8 @@ BIN_DIR_SCAN = (
 )
 # Every regular file under the backup roots, one line each; the installer
 # aggregates them into generations and prunes past BACKUP_KEEP. The walk
-# never follows a symlink (same shape as EXTENDER_SCAN).
+# never follows a symlink (same shape as EXTENDER_SCAN). Trailing `:` pins
+# the exit to 0 as BIN_DIR_SCAN: the value is stdout, not the exit code.
 BACKUP_SCAN = (
     "for r in /data/codex/resource-backups /data/codex-backups /data/codex/update-backups; do "
     '[ -d "$r" ] && [ ! -L "$r" ] || continue; set -- "$r"; '
@@ -316,7 +327,7 @@ BACKUP_SCAN = (
     'for e in "$d"/* "$d"/.[!.]*; do '
     'if [ -d "$e" ] && [ ! -L "$e" ]; then set -- "$@" "$e"; '
     'elif [ -f "$e" ]; then sz=$(ls -l "$e" | awk \'{print $5}\'); '
-    'echo "backup_file bytes=$sz path=$e"; fi; done; done; done'
+    'echo "backup_file bytes=$sz path=$e"; fi; done; done; done; :'
 )
 HANDOFF_DIR_RE = re.compile(rf"^{re.escape(HANDOFF_ROOT)}/webui-handoff-\d{{8}}-\d{{6}}$")
 INCOMPLETE_HANDOFF_RE = re.compile(rf"^{re.escape(HANDOFF_ROOT)}/\.incomplete-webui-handoff-\d{{8}}-\d{{6}}$")
@@ -2176,7 +2187,7 @@ class Installer:
             '[ -d "$d" ] || continue; '
             'case "$d" in /cache/codex-install-*) ;; *) continue ;; esac; '
             'case "${d#/cache/codex-install-}" in ""|*[!a-z0-9]*) continue ;; esac; '
-            'rm -rf "$d" && echo "swept=$d"; done',
+            'rm -rf "$d" && echo "swept=$d"; done; :',
             timeout=60,
         )
         if code != 0:
@@ -3373,9 +3384,11 @@ class Installer:
         return max(0, webui.flash_bytes - old_flash) + flash_margin(webui.flash_bytes)
 
     def count_backup_generations(self) -> None:
+        # Trailing `:` pins the exit to 0: with the last root present but
+        # empty the loop otherwise exits 1 and run_remote() fails the install.
         cmd = (
             "for d in /data/codex-backups /data/codex/resource-backups /data/codex/update-backups; do "
-            '[ -d "$d" ] || continue; for n in "$d"/*; do [ -e "$n" ] && echo "$n"; done; done'
+            '[ -d "$d" ] || continue; for n in "$d"/*; do [ -e "$n" ] && echo "$n"; done; done; :'
         )
         out = self.run_remote(cmd, timeout=30, quiet=True)
         stamp_re = re.compile(r"^\d{8}-\d{6}$")

@@ -345,10 +345,17 @@ const STAGE_GONE = "@@codex-update-stage-gone@@";
 // firmware download and writes /cache/tempOta, /cache/tempOta<version>.zip,
 // then /cache/ota-update.zip. An artifact there means /cache is not ours to
 // stage in, and stock's own crash logs and writes need room left afterwards.
+// /cache/factoryreset stays on the list: stock hal creates it on
+// sys.factoryreset "1"/"all", and the initramfs erases mtd:data and mtd:cache
+// at the next boot while it is there. The trailing `:` pins the exit to 0
+// when nothing is found (the loop's last test would otherwise exit 1 and read
+// as "didn't answer"); the leading test keeps a missing/unsearchable /cache
+// a genuine non-zero. Same probe string as install_webui.py.
 const CACHE_MIN_FREE_BYTES = 1024 * 1024;
 const CACHE_OTA_PROBE =
-  'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip /cache/ota-update-complete.zip /cache/factoryreset; do '
-  + '[ -e "$p" ] && echo "ota=$p"; done';
+  '[ -d /cache ] && [ -x /cache ] || exit 1; '
+  + 'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip /cache/ota-update-complete.zip /cache/factoryreset; do '
+  + '[ -e "$p" ] && echo "ota=$p"; done; :';
 
 const flashMargin = (estimate) => FLASH_MARGIN_BYTES + Math.floor((estimate * FLASH_MARGIN_PERCENT) / 100);
 
