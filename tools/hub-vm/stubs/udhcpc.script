@@ -1,0 +1,20 @@
+#!/bin/sh
+# hub-vm: udhcpc bound/renew hook for the pivot helper's DHCP lease.
+# The stock hub rootfs ships no udhcpc default script (the hub's network
+# comes up through ifup/wpa_supplicant on ath0), so a bare udhcpc leases
+# an address it never assigns to the interface. This applies the lease
+# the standard way: address/netmask/broadcast on $interface, default
+# route via $router. BusyBox udhcpc exports ip/subnet/router/broadcast/
+# interface in the environment.
+case "$1" in
+	deconfig)
+		ifconfig "$interface" 0.0.0.0
+		;;
+	bound|renew)
+		ifconfig "$interface" "$ip" netmask "$subnet" broadcast "$broadcast"
+		if [ -n "$router" ]; then
+			route add default gw "$router" dev "$interface"
+		fi
+		;;
+esac
+exit 0
