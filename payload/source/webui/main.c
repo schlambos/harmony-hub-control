@@ -152,6 +152,27 @@ static void handle_client(int client) {
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/androidtv/input-presets") == 0) {
         render_androidtv_presets(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/xbox/devices") == 0) {
+        if (request_same_origin_json(&req)) render_xbox_devices_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/xbox/status") == 0) {
+        render_xbox_proxy(client, &req, "GET", "/status");
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/xbox/discover") == 0) {
+        render_xbox_proxy(client, &req, "GET", "/discover");
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/xbox/pair-start") == 0) {
+        if (request_same_origin_json(&req)) render_xbox_proxy(client, &req, "POST", "/pair/start");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/xbox/pair-status") == 0) {
+        render_xbox_proxy(client, &req, "GET", "/pair/status");
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/xbox/pair-cancel") == 0) {
+        if (request_same_origin_json(&req)) render_xbox_proxy(client, &req, "POST", "/pair/cancel");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/xbox/forget") == 0) {
+        if (request_same_origin_json(&req)) render_xbox_proxy(client, &req, "POST", "/forget");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/xbox/rename") == 0) {
+        if (request_same_origin_json(&req)) render_xbox_proxy(client, &req, "POST", "/rename");
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/ble/enable") == 0) {
         render_ble_enable_json(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/ble/enable") == 0) {

@@ -502,6 +502,37 @@ export function saveAndroidTvDevices({ devices, dryRun = false }) {
   return request("/api/androidtv/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+/* -- Xbox consoles (com.melodious.xbox plugin, proxied by codex_webui) ----- */
+
+export function getXboxStatus() {
+  return request("/api/xbox/status");
+}
+
+export function discoverXboxConsoles() {
+  return request("/api/xbox/discover");
+}
+
+export function startXboxPairing({ host, name }) {
+  return request("/api/xbox/pair-start", { method: "POST", body: { host, name } });
+}
+
+export function getXboxPairing() {
+  return request("/api/xbox/pair-status");
+}
+
+export function cancelXboxPairing() {
+  return request("/api/xbox/pair-cancel", { method: "POST", body: {} });
+}
+
+export function forgetXbox({ id }) {
+  return request("/api/xbox/forget", { method: "POST", body: { id } });
+}
+
+/** The hub's whole set of Xbox devices (codexactivity CommitXboxDevices). */
+export function saveXboxDevices({ devices, dryRun = false }) {
+  return request("/api/xbox/devices", { method: "POST", body: { devices, dryRun } });
+}
+
 /** The hub's whole set of Nintendo Switch 2 wake devices (codexactivity CommitSwitch2Devices). */
 export function saveSwitch2Devices({ devices, dryRun = false }) {
   return request("/api/switch2/devices", { method: "POST", body: { devices, dryRun } });

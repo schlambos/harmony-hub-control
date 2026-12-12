@@ -255,6 +255,9 @@ check_pin androidtv-worker "$OUT/com.melodious.androidtv.mpk"
 OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
   sh "$SCRIPT_DIR/../tools/plugins/build_webos_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.webos.mpk"
 check_pin webos-worker "$OUT/com.melodious.webos.mpk"
+OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
+  sh "$SCRIPT_DIR/../tools/plugins/build_xbox_plugin.sh" "$BUILD/bearssl-$BEARSSL_VERSION" "$OUT/com.melodious.xbox.mpk"
+check_pin xbox-worker "$OUT/com.melodious.xbox.mpk"
 
 # codex_ble (USB Bluetooth LE) — the same pinned NimBLE build as repin.sh.
 sh "$SCRIPT_DIR/build_codex_ble.sh" "$OFFICIAL_ZIG" "$OUT/codex_ble"

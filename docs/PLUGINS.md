@@ -225,8 +225,9 @@ references and button overrides are untouched, so nobody re-pairs a TV.
 
 ### Bundled first-party plugins
 
-`com.melodious.webos` and `com.melodious.androidtv` ship inside a release and
-replace a legacy daemon. The installers and the app's hub update
+`com.melodious.webos`, `com.melodious.androidtv` and `com.melodious.xbox`
+ship inside a release and replace a legacy daemon (the Xbox plugin never had
+one — it is wake and status only, new in 3.0; see `docs/XBOX.md`). The installers and the app's hub update
 install them, with these rules.
 
 - **Delivery.** The package is never kept on flash. The installer or the update

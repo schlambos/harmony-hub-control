@@ -50,6 +50,7 @@ PINNED_BINARIES = {
     #: a first-party device plugin: an MPK1 package, not a payload/bin binary
     "webos-worker": "payload/plugins/com.melodious.webos.mpk",
     "androidtv-worker": "payload/plugins/com.melodious.androidtv.mpk",
+    "xbox-worker": "payload/plugins/com.melodious.xbox.mpk",
 }
 
 #: payload/bin files that are lists, not binaries
