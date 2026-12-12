@@ -201,8 +201,16 @@ void render_webos_devices_json(int fd, const struct request *req) {
    asks for can never disagree: codexactivity's ListAutomationDevices and
    CommitRemoveAutomationDevice read the same files and share one scan.
    The writer's own reply is the response body. Its reply file is read with a
-   32 KB cap, so a truncated answer is refused rather than sent as JSON. */
-#define MAX_AUTOMATION_REPLY 32768
+   cap, so a truncated answer is refused rather than sent as JSON.
+
+   The cap is 256 KB, not the 32 KB every other writer reply uses: a hub with
+   many lights and scenes answers with one entry per device, and Hub 1's 57
+   devices already fill 22 KB of it. At 32 KB a hub with about 85 home-control
+   devices got no answer at all (the reader skips a file over the cap), so the
+   Devices page waited two minutes and then showed no group at all (#352). */
+#define MAX_AUTOMATION_REPLY 262144
+/* A removal's answer is small: it names what it cleared, not every device. */
+#define MAX_AUTOMATION_REMOVE_REPLY 32768
 
 /* An AutomationConfig device id as a client may send it: 1 to 128 printable
    bytes with no quote and no backslash, so it can go into the writer request
@@ -247,7 +255,7 @@ void render_home_control_devices_json(int fd) {
     char *reply = NULL;
     int written, rc;
     FILE *f;
-    reply = (char *)malloc(MAX_AUTOMATION_REPLY);
+    reply = (char *)malloc(MAX_AUTOMATION_REPLY + 1);
     if (!reply) {
         send_automation_unavailable(fd, "not enough memory for the home-control device list");
         return;
@@ -264,8 +272,9 @@ void render_home_control_devices_json(int fd) {
     reply[0] = 0;
     msg[0] = 0;
     /* A read: no backup, and the writer takes the shared lock anyway. */
-    rc = offline_writer_request(request, (size_t)written, request_id,
-        reply, MAX_AUTOMATION_REPLY, msg, sizeof(msg));
+    rc = offline_writer_request_sized(request, (size_t)written, request_id,
+        reply, MAX_AUTOMATION_REPLY + 1, MAX_AUTOMATION_REPLY,
+        msg, sizeof(msg));
     if (rc == 0 && automation_reply_truncated(reply, MAX_AUTOMATION_REPLY)) {
         free(reply);
         send_automation_unavailable(fd,
@@ -289,8 +298,12 @@ void render_home_control_devices_json(int fd) {
 /* POST /api/home-control/remove {"deviceId":"hue-..","dryRun":false}. Removes
    the device and every reference to it, and the bridge or account entry when
    nothing is left on it. codexactivity backs the resources up itself and
-   refuses when it cannot, so no backup is taken here. */
-void render_home_control_remove_json(int fd, const struct request *req) {
+   refuses when it cannot, so no backup is taken here.
+   POST /api/home-control/restore {"deviceId":"hue-.."} (#504). Adds a removed
+   device back: clears its recorded removal, so a bridge that still reports
+   it keeps it instead of having it swept out again. */
+static void render_home_control_change_json(int fd, const struct request *req,
+    const char *op, int include_dry_run) {
     char device_id[160], request_id[96], msg[768], request[512];
     char *reply = NULL;
     int written, rc, dry_run;
@@ -306,31 +319,32 @@ void render_home_control_remove_json(int fd, const struct request *req) {
         }
         return;
     }
-    dry_run = req->body ? json_bool(req->body, "dryRun", 0) : 0;
+    dry_run = include_dry_run && req->body ? json_bool(req->body, "dryRun", 0) : 0;
     device_len = strlen(device_id);
     snprintf(request_id, sizeof(request_id), "%ld-%ld-%08x",
         (long)getpid(), (long)time(NULL), resource_hash(device_id, device_len));
     written = snprintf(request, sizeof(request),
-        "{\"id\":\"%s\",\"op\":\"CommitRemoveAutomationDevice\","
+        "{\"id\":\"%s\",\"op\":\"%s\","
         "\"deviceId\":\"%s\",\"dryRun\":%s}",
-        request_id, device_id, dry_run ? "true" : "false");
+        request_id, op, device_id, dry_run ? "true" : "false");
     if (written < 0 || (size_t)written >= sizeof(request)) {
-        send_automation_unavailable(fd, "the home-control removal request was too large");
+        send_automation_unavailable(fd, "the home-control request was too large");
         return;
     }
-    reply = (char *)malloc(MAX_AUTOMATION_REPLY);
+    /* A removal or restore answers with what it changed, not the whole list. */
+    reply = (char *)malloc(MAX_AUTOMATION_REMOVE_REPLY);
     if (!reply) {
-        send_automation_unavailable(fd, "not enough memory for the home-control removal");
+        send_automation_unavailable(fd, "not enough memory for the home-control change");
         return;
     }
     reply[0] = 0;
     msg[0] = 0;
     rc = offline_writer_request(request, (size_t)written, request_id,
-        reply, MAX_AUTOMATION_REPLY, msg, sizeof(msg));
-    if (rc == 0 && automation_reply_truncated(reply, MAX_AUTOMATION_REPLY)) {
+        reply, MAX_AUTOMATION_REMOVE_REPLY, msg, sizeof(msg));
+    if (rc == 0 && automation_reply_truncated(reply, MAX_AUTOMATION_REMOVE_REPLY)) {
         free(reply);
         send_automation_unavailable(fd,
-            "the hub's answer to the home-control removal is too large to send");
+            "the hub's answer to the home-control change is too large to send");
         return;
     }
     if (reply[0] == '{') {
@@ -342,9 +356,17 @@ void render_home_control_remove_json(int fd, const struct request *req) {
         }
     } else {
         send_automation_unavailable(fd,
-            msg[0] ? msg : "The home-control device was not removed.");
+            msg[0] ? msg : "The home-control device was not changed.");
     }
     free(reply);
+}
+
+void render_home_control_remove_json(int fd, const struct request *req) {
+    render_home_control_change_json(fd, req, "CommitRemoveAutomationDevice", 1);
+}
+
+void render_home_control_restore_json(int fd, const struct request *req) {
+    render_home_control_change_json(fd, req, "CommitRestoreAutomationDevice", 0);
 }
 
 /* Nintendo Switch 2 BLE wake beacon (Option C).

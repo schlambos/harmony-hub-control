@@ -144,7 +144,7 @@ Each run:
 | `--preflight-only` | `-PreflightOnly` | Stages and compares in RAM, prints what would change and a verdict, and writes nothing to flash. |
 | `--clean-install` | `-CleanInstall` | Writes the configuration from scratch. |
 | `--hub-host` (`--host`), `--key-path`, `--port`, `--ssh-user` | `-HubHost`, `-KeyPath`, `-Port`, `-SshUser` | How to reach the hub over SSH: its address, the private key (default `~/.ssh/harmony_owner_*`), port and user. |
-| `--hub-id` | `-HubId` | The Hub ID. Without it, the installer reads it from the hub, then from the root tool's files in `~/.harmony-hub/`. |
+| `--hub-id` | `-HubId` | The Hub ID. Without it, the installer reads it from the hub, then from the root tool's host-scoped records in `~/.harmony-hub/` (`known_hubs.json`, `last_root.json`). A saved ID is only used when this hub reports it, and an ID that another hub already uses stops the run before anything is written (#428) — unless this hub itself reports that ID, in which case its own report wins (it may simply have a new address) and the saved records are corrected to point at it. |
 | `--no-prompt` | `-NoPrompt` | Fails instead of asking for a missing value. |
 | `--mqtt-broker`, `--mqtt-port`, `--mqtt-user`, `--mqtt-password`, `--mqtt-base-topic`, `--mqtt-discovery-prefix`, `--mqtt-client-id`, `--mqtt-disabled` | `-MqttBroker` … `-MqttDisabled` | Set up the MQTT bridge. Without them, an upgrade keeps the hub's MQTT settings. |
 | `--no-apply-cloud-restart` | `-NoApplyCloudRestart` | Skips the reboot after the cloud-blocker files or an engine plugin (`codexactivity.lua`, `codexmqtt.lua`) change. Without that reboot the engine keeps running the old plugin. |
@@ -168,7 +168,24 @@ Everything Melodious writes, and everything the hub keeps, shares one
 5 MB flash partition. The preflight report shows the free flash
 (`flash_free_bytes`) and the estimate for this run
 (`flash_required_bytes`). If the estimate doesn't fit, the run stops
-with `BLOCKED_CAPACITY` before writing anything.
+with `BLOCKED_CAPACITY` before writing anything, and the report says
+exactly how many bytes short it is (`flash_shortfall_bytes`) and how
+to free them.
+
+When every new copy at once won't fit but one file at a time will, the
+install switches to a sequential low-flash plan (`install_mode=sequential`):
+files are replaced one at a time, verified rollback copies stay in RAM,
+and the handoff backup stays in RAM during the install (it is saved to
+the hub afterwards only if space then allows). For a file whose new
+copy alone is larger than the flash free at its step, the verified old
+copy in RAM is freed first, then the new copy is written and renamed
+in; that file is absent only inside the step, never partial, so a power
+loss there leaves the hub running over SSH without it until you run
+the installer again. If space is still short, older backup generations
+are pruned to the newest one of each kind first (the report and the
+`removed_legacy` lines say so; download a backup from the web UI first
+if you need one). This is how a hub with about 500 KB free installs a
+release whose new files total far more than that.
 
 - **Dead legacy data (removed automatically).** Before the capacity
   check, every install removes what Melodious or its rooting tools left
@@ -195,22 +212,26 @@ with `BLOCKED_CAPACITY` before writing anything.
 - **Old backups.** `/data/codex-backups` and
   `/data/codex/resource-backups` hold older copies. Download a backup
   first, then delete the ones you don't need over SSH.
-- **Updates need room too.** Replacing the web app needs about 0.65 MB
-  free while the old and new copies both exist. The installer warns
-  when less than that will be left. The macOS app's **Update hub…**
-  doesn't measure flash; if it runs out, it stops with nothing in use
-  changed.
+- **Updates need room too.** A later web UI update replaces files one
+  at a time when flash is short, so it needs only the growth of the web
+  app plus a margin free (the installer warns when less than that will
+  be left). The macOS app's **Update hub…** installs the same
+  one-file-at-a-time way on the hub; if it runs out of flash mid-write
+  it prunes backups to the newest generation, retries, and otherwise
+  puts the previous software back.
 
 ## Updating
 
 Get the latest release or the latest copy of this repository, and run
-the installer again. Or let the macOS app do it: when a newer hub
-release is out, Settings → Updates offers **Update hub…**. The Android
+the installer again. Or let the desktop app do it: when a newer hub
+release is out, the Updates section of its Settings window (Settings… in
+the Melodious menu on a Mac or the File menu on Windows and Linux)
+offers **Update hub…**. The Android
 app only tells you a hub update is out; it never holds the hub's SSH
 key.
 
-**Reinstall / repair hub software…** (Settings → Updates, and the
-Melodious menu on a Mac or the File menu on Windows and Linux) puts hub
+**Reinstall / Repair Hub Software…** (in that Settings window, and in
+the Melodious menu on a Mac or the File menu on Windows and Linux) puts hub
 software back on the hub whatever version it runs:
 
 - You pick the source: the latest GitHub release, or a

@@ -149,23 +149,39 @@ void render_device_state_json(int fd, const struct request *req) {
     }
 }
 
+/* The tracked-state answer: one entry per device the hub tracks, each a
+   short id and an input name. Sized for the writer's file plus every live
+   device reported as null, never a stack buffer. */
+#define MAX_TRACKED_STATE_REPLY 131072
+
 /* GET /api/device-state: {"ok":true,"localOnly":true,"trackedInputs":{...}}
-   with one entry per device the hub tracks, its input or null. Only that
-   member of the writer's Status answer is passed on, so a hub whose other
-   status fields are unhappy still answers the question. */
+   with one entry per device the hub tracks, its input or null. The writer
+   answers a dedicated TrackedState op holding only that member, so this
+   route never depends on a larger Status reply fitting a fixed buffer
+   (#307). */
 void render_device_state_get_json(int fd) {
-    char request_id[96], msg[768], reply[16384];
+    char request_id[96], msg[768];
     char request[160];
+    char *reply = NULL;
     const char *member = NULL, *end = NULL;
     int written, rc;
     FILE *f;
-    snprintf(request_id, sizeof(request_id), "%ld-%ld-status",
+    reply = (char *)malloc(MAX_TRACKED_STATE_REPLY + 1);
+    if (!reply) {
+        f = send_json_start(fd, "503 Service Unavailable");
+        if (f) {
+            fputs("{\"ok\":false,\"localOnly\":true,\"error\":\"not enough memory for the tracked device state\"}\n", f);
+            fclose(f);
+        }
+        return;
+    }
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-tracked-state",
         (long)getpid(), (long)time(NULL));
-    written = snprintf(request, sizeof(request), "{\"id\":\"%s\",\"op\":\"Status\"}", request_id);
+    written = snprintf(request, sizeof(request), "{\"id\":\"%s\",\"op\":\"TrackedState\"}", request_id);
     reply[0] = 0;
     msg[0] = 0;
-    rc = offline_writer_request(request, (size_t)written, request_id,
-        reply, sizeof(reply), msg, sizeof(msg));
+    rc = offline_writer_request_sized(request, (size_t)written, request_id,
+        reply, MAX_TRACKED_STATE_REPLY + 1, MAX_TRACKED_STATE_REPLY, msg, sizeof(msg));
     if (reply[0] == '{') {
         member = json_top_member(reply, "trackedInputs");
         if (member && *member == '{') end = find_matching_json(member, '{', '}');
@@ -178,16 +194,19 @@ void render_device_state_get_json(int fd) {
             fputs("}\n", f);
             fclose(f);
         }
+        free(reply);
         return;
     }
     if (rc == 0 || reply[0] == '{') {
-        /* The writer answered, but not with tracked inputs (an older hub).
-           Say so with an empty map: no device is corrected by this hub. */
+        /* The writer answered, but not with tracked inputs (an older hub
+           that does not know the TrackedState op). Say so with an empty
+           map: no device is corrected by this hub. */
         f = send_json_start(fd, "200 OK");
         if (f) {
             fputs("{\"ok\":true,\"localOnly\":true,\"trackedInputs\":{}}\n", f);
             fclose(f);
         }
+        free(reply);
         return;
     }
     f = send_json_start(fd, "503 Service Unavailable");
@@ -197,6 +216,7 @@ void render_device_state_get_json(int fd) {
         fputs("}\n", f);
         fclose(f);
     }
+    free(reply);
 }
 
 /* Row edits for a device's screen (POST /api/device-screen "rows", #310): a

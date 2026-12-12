@@ -248,6 +248,7 @@ data class MelodiousUiState(
     val appVersion: String = "",
     /** Null until the user answers "Check for updates?". */
     val updateChecks: Boolean? = null,
+    val updateReleaseCandidates: Boolean = false,
     val updateChecking: Boolean = false,
     val updateLastChecked: Long = 0L,
     /** Newer than this app, or null. */
@@ -506,6 +507,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
             logitechClientId = prefs.logitechClientId,
             appVersion = appVersion,
             updateChecks = prefs.updateChecks,
+            updateReleaseCandidates = prefs.updateReleaseCandidates,
             updateLastChecked = prefs.updateLastChecked,
             latestApp = newerThanThisApp(prefs.updateLatestApp),
             latestHub = prefs.updateLatestHub,
@@ -1301,6 +1303,18 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         if (enabled) checkForUpdatesIfDue()
     }
 
+    fun setUpdateReleaseCandidates(enabled: Boolean) {
+        prefs.updateReleaseCandidates = enabled
+        _uiState.update {
+            it.copy(
+                updateReleaseCandidates = enabled,
+                latestApp = newerThanThisApp(prefs.updateLatestApp),
+                latestHub = prefs.updateLatestHub,
+                updatePrompt = null,
+            )
+        }
+    }
+
     private fun checkForUpdatesIfDue() {
         if (prefs.updateChecks != true) return
         if (System.currentTimeMillis() - prefs.updateLastChecked < GitHubReleases.CHECK_INTERVAL_MS) return
@@ -1315,12 +1329,14 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
             val etag = prefs.updateEtag.takeIf { prefs.updateLastChecked > 0 }
             val result = releaseClient.fetch(etag, "Melodious/$appVersion (Android)")
             when (result) {
-                is ReleaseFetch.Fresh -> {
-                    prefs.updateLatestApp = GitHubReleases.latestAndroid(result.releases, allowUpdateUrl)
-                    prefs.updateLatestHub = GitHubReleases.latestHub(result.releases, allowUpdateUrl)
-                    prefs.updateEtag = result.etag
-                    prefs.updateLastChecked = System.currentTimeMillis()
-                }
+                is ReleaseFetch.Fresh -> prefs.saveUpdatePicks(
+                    etag = result.etag,
+                    checkedAt = System.currentTimeMillis(),
+                    stableApp = GitHubReleases.latestAndroid(result.releases, allowUpdateUrl),
+                    stableHub = GitHubReleases.latestHub(result.releases, allowUpdateUrl),
+                    candidateApp = GitHubReleases.latestAndroid(result.releases, allowUpdateUrl, releaseCandidates = true),
+                    candidateHub = GitHubReleases.latestHub(result.releases, allowUpdateUrl, releaseCandidates = true),
+                )
                 ReleaseFetch.NotModified -> prefs.updateLastChecked = System.currentTimeMillis()
                 is ReleaseFetch.RateLimited ->
                     if (manual) showMessage("GitHub is limiting requests from this network. Try again later.", isError = true)
@@ -1340,7 +1356,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
             val state = _uiState.value
             val prompt = when {
                 latestApp != null && (manual || latestApp.version != prefs.updateDismissed) -> UpdatePrompt(
-                    title = "Melodious ${latestApp.version} is available",
+                    title = "Melodious ${latestApp.versionLabel} is available",
                     text = "You have $appVersion. Install downloads it from GitHub, checks it, and updates this app; your settings stay." +
                         state.hubUpdateNote.takeIf { it.isNotEmpty() }?.let { "\n\n$it" }.orEmpty(),
                     url = latestApp.url,
@@ -1349,7 +1365,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                 )
                 latestHub != null && state.hubUpdateNote.isNotEmpty() &&
                     (manual || latestHub.version != prefs.updateDismissedHub) -> UpdatePrompt(
-                    title = "Hub software ${latestHub.version} is available",
+                    title = "Hub software ${latestHub.versionLabel} is available",
                     text = state.hubUpdateNote,
                     url = latestHub.url,
                     version = latestHub.version,
@@ -2084,6 +2100,31 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
                     if (_uiState.value.activeEndpoint != endpoint) return@onFailure
                     _uiState.update { it.copy(homeControlRemoving = false) }
                     showMessage("Hub didn't remove $name — ${friendlyError(err)}", isError = true)
+                }
+        }
+    }
+
+    /** Adds a removed home-control device back (#504) by clearing its recorded removal, so a
+     *  bridge that still reports it keeps it. References its removal cleared stay cleared. */
+    fun restoreHomeControlDevice(deviceId: String) {
+        val state = _uiState.value
+        val endpoint = state.activeEndpoint ?: return
+        if (state.homeControlRemoving) return
+        val name = state.homeControlDevices?.firstOrNull { it.id == deviceId }?.name ?: "the device"
+        _uiState.update { it.copy(homeControlRemoving = true) }
+        viewModelScope.launch {
+            runCatching { restClient.restoreHomeControlDevice(endpoint, deviceId) }
+                .onSuccess {
+                    if (_uiState.value.activeEndpoint != endpoint) return@onSuccess
+                    _uiState.update { it.copy(homeControlRemoving = false) }
+                    showMessage("Added $name back")
+                    refreshHomeControlDevices()
+                    reloadConfig(endpoint)
+                }
+                .onFailure { err ->
+                    if (_uiState.value.activeEndpoint != endpoint) return@onFailure
+                    _uiState.update { it.copy(homeControlRemoving = false) }
+                    showMessage("Hub didn't add $name back — ${friendlyError(err)}", isError = true)
                 }
         }
     }

@@ -33,7 +33,7 @@ from harmony_catalog import (  # noqa: E402
     client_id,
     ensure_session,
     is_valid_protocol_record,
-    load_balancer_address,
+    preferred_catalog_address,
     redact,
     search_matches,
 )
@@ -100,7 +100,7 @@ def attempts(operations: dict, account_id: str, global_id) -> list[tuple[str, st
         if op is None:
             continue
         for json2 in (True, False):
-            shown = load_balancer_address(op.endpoint(json2=json2))
+            shown = preferred_catalog_address(op.endpoint(json2=json2))
             plan.append((identifier, "GET", shown, _account_url(shown, account_id), None))
     op = operations.get(BY_ACCOUNT_AND_GLOBAL_ID)
     if op is not None:
@@ -108,7 +108,7 @@ def attempts(operations: dict, account_id: str, global_id) -> list[tuple[str, st
         # (".../json/GetGlobalDevicesByAccountAndGlobalDeviceID?accountId={accountId}"),
         # so the Name is not appended. The body shape is unknown (no stock
         # client calls it); try the shapes the sibling Get operations take.
-        base = load_balancer_address(op.address)
+        base = preferred_catalog_address(op.address)
         for shown in (base, base.replace("/json/", "/json2/")):
             real = _account_url(shown, account_id)
             plan.append((BY_ACCOUNT_AND_GLOBAL_ID, "POST", shown, real, [global_id]))

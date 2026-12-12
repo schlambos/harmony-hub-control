@@ -1769,7 +1769,9 @@ end
 -- with default rows, and rows whose command is gone are dropped. A row the
 -- user hid stays off the screen, recorded on the map itself in
 -- MelodiousDeviceHiddenRows so it survives a Home Assistant push. A screen
--- nobody edited is built exactly as before.
+-- nobody edited is built exactly as before. The first row edit is the one
+-- exception: commands that were never on the screen start hidden (below),
+-- so editing a row doesn't suddenly fill the screen with the rest.
 --
 -- rowEdits, when given, is the editor's own list of changes, each
 -- {commandName, text, functionId, hidden, index}: known fields only, text 1
@@ -1992,6 +1994,16 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
         if edit.text ~= nil then look.text = edit.text end
         if edit.functionId ~= nil then look.functionId = edit.functionId end
         if edit.index ~= nil then look.index = edit.index end
+      end
+      -- The first row edit keeps the screen's rows as they are (#310
+      -- finding 3): a command that was never on this screen (not a row
+      -- now, not already hidden) starts hidden instead of being appended
+      -- on screen by the rebuild, unless this edit says to show it. A
+      -- plain rebuild (no rowEdits) still adds new commands on screen,
+      -- and a command forced on screen as the only soft row is exempt.
+      if rowEdits ~= nil and not onKey[command] and not oldLooks["soft:" .. lower] and
+          not hiddenFlags[lower] and not (edit and edit.hidden == false) then
+        hiddenFlags[lower] = true
       end
       if hiddenFlags[lower] then
         hiddenRows[lower] = {hidden = true, text = look.text, functionId = look.functionId, index = look.index}
@@ -2463,12 +2475,18 @@ end
 -- far) and makes it the background. A picture that drops off the list loses
 -- its files. "select" switches to a picture already in the list; "default"
 -- goes back to Logitech's default background. Nothing reloads the engine:
--- publishing a revision is enough for the remote to sync its settings.
+-- publishing a revision with a new contentVersion is enough for the remote
+-- to sync its settings and fetch the picture (#462).
 local REMOTE_BACKGROUND_FILE = "^/var/volatile/codex%-remote%-background%-%d+%.png$"
 local REMOTE_BACKGROUND_SMALL_FILE = "^/var/volatile/codex%-remote%-background%-%d+%-small%.png$"
 local REMOTE_BACKGROUND_SIZE = {width = 240, height = 320}
 local REMOTE_BACKGROUND_SMALL_SIZE = {width = 60, height = 80}
-local REMOTE_BACKGROUND_MAX_BYTES = 512 * 1024
+-- An exact-size picture (a background, an activity icon) is stored small
+-- enough for a screen remote to fetch it well inside the hub watchdog's
+-- 15 s: remotes pull pictures at about 7 KB/s, so 32 KB is a few seconds'
+-- transfer (#463). Pictures of any size (favorite logos synced from
+-- Logitech) keep the wider limit.
+local REMOTE_BACKGROUND_MAX_BYTES = 32 * 1024
 local REMOTE_IMAGE_NAME = "^[%w_%-]+%.png$"
 
 local function uint32At(data, offset)
@@ -2488,14 +2506,25 @@ local function stagedPng(path, pattern, size, what)
   if not data or #data == 0 then
     return nil, "the " .. what .. " wasn't received"
   end
-  if #data > REMOTE_BACKGROUND_MAX_BYTES then
-    return nil, "the " .. what .. " is larger than 512 KB"
+  -- Not a new top-level local: this chunk is at Lua's 200-locals limit.
+  local limit = size and REMOTE_BACKGROUND_MAX_BYTES or (512 * 1024)
+  if #data > limit then
+    return nil, string.format("the %s is larger than %d KB", what, limit / 1024)
   end
   if string.sub(data, 1, 8) ~= "\137PNG\r\n\26\n" or string.sub(data, 13, 16) ~= "IHDR" then
     return nil, "the " .. what .. " isn't a PNG"
   end
   if size and (uint32At(data, 17) ~= size.width or uint32At(data, 21) ~= size.height) then
     return nil, string.format("the %s must be %dx%d", what, size.width, size.height)
+  end
+  -- A screen remote shows only some PNG kinds: 8-bit RGBA (what a browser
+  -- canvas writes) and 8-bit palette (what an Elite shows); an RGB picture
+  -- stays blank on an Ultimate (#238, #462). Exact-size pictures only, the
+  -- same check codex_webui makes; pictures of any size (Logitech's own
+  -- logos and icons) keep whatever kind Logitech sent.
+  if size and (string.byte(data, 25) ~= 8 or
+      (string.byte(data, 26) ~= 6 and string.byte(data, 26) ~= 3)) then
+    return nil, "the " .. what .. " must be an 8-bit RGBA or palette PNG"
   end
   return data
 end
@@ -2689,8 +2718,13 @@ local function commitRemoteBackground(request)
       deleteRemoteImage(value)
     end
   end
-  bumpRevision()
+  -- Pictures changed too, so the revision must move contentVersion: a
+  -- screen remote fetches its background only when it moves, and without
+  -- it the remote learned the new picture's name but never asked for the
+  -- picture itself, leaving the screen black (#462).
+  bumpRevision(true)
   result.configVersion = digest.configVersion
+  result.contentVersion = digest.contentVersion
   result.settingsEtag = settingsEtag
   return result
 end
@@ -3197,6 +3231,32 @@ do
     return "that device isn't on this hub"
   end
 
+  -- Station names from the lineup of a favorites service (CS_<serviceId>
+  -- channels[].station): station id -> its full name (or short name),
+  -- trimmed and cut to the bytes CommitFavorites accepts. Favorites made
+  -- in the Harmony app carry no name of their own (#310), so without this
+  -- the list came back nameless and the whole list was refused on save.
+  -- A module field, not a local: this chunk is at Lua's 200-locals limit.
+  remoteImages.stationNames = function(serviceId)
+    local names = {}
+    local lineup = serviceId and resourceSnapshot("CS_" .. serviceId)
+    local channels = lineup and type(lineup.resource) == "table" and
+      type(lineup.resource.channels) == "table" and lineup.resource.channels or {}
+    for _, channel in ipairs(channels) do
+      local station = type(channel) == "table" and channel.station
+      if type(station) == "table" and type(station.id) == "string" then
+        local name = station.fullName or station.shortName
+        if type(name) == "string" then
+          name = string.match(name, "^%s*(.-)%s*$") or ""
+          if name ~= "" then
+            names[station.id] = string.sub(name, 1, FAVORITE_NAME_BYTES)
+          end
+        end
+      end
+    end
+    return names
+  end
+
   -- {deviceId}: the device's favorites as the remote shows them.
   local function favoritesStatus(request)
     local deviceId = favoriteDeviceId(request and request.deviceId)
@@ -3220,15 +3280,20 @@ do
     local serviceId = favoriteService(snapshot.resource)
     result.serviceId = serviceId
     if serviceId then
+      local stationNames = remoteImages.stationNames(serviceId)
       -- An empty list is left out: json.encode would send it as an object.
       local positions = {}
       for _, position in ipairs(snapshot.resource.services[serviceId].dialPositions) do
         if type(position) == "table" then
           local uuid = logoUuid(position.image)
+          local given = type(position.name) == "string" and position.name or ""
           local listed = {
             number = type(position.number) == "string" and position.number or
               (type(position.number) == "number" and tostring(position.number) or ""),
-            name = type(position.name) == "string" and position.name or "",
+            -- A favorite with no name of its own (Harmony-app favorites)
+            -- takes its station's lineup name, cut to 64 bytes (#310).
+            name = given:match("^%s*$") == nil and given or
+              (type(position.station) == "string" and stationNames[position.station]) or "",
             station = type(position.station) == "string" and position.station or nil
           }
           if uuid then
@@ -3767,6 +3832,217 @@ function HA_FAMILY.callLog.install()
   ip.codexHaCallLog = true
   return true
 end
+
+-- Firmware 4.11.6 cannot send a command for a network device this file writes.
+-- Its ipmanager only routes to SSDP plugins (Roku, Sonos, Hopper): a
+-- TransportType 64 command is queued, answered 200, and then dropped with
+-- "no matching plugin found", so nothing reaches the webhook. Its
+-- userconfigreader also drops the device Tokens, the command Parameters and
+-- the protocol ControlSection that 4.15.600's ipmanager renders into the HTTP
+-- request (sendDeviceCommand and getRequest). This installs that path for the
+-- devices this file owns when the engine has none, and nothing at all when it
+-- has one. The raw resources are read here rather than the engine's device
+-- objects, because 4.11.6 has already dropped those fields by the time this
+-- plugin loads.
+HA_FAMILY.ipSend = (function()
+  local cache
+
+  local function tokensInto(list, out)
+    if type(list) == "table" then
+      for _, item in pairs(list) do
+        if type(item) == "table" and type(item.Key) == "string" then
+          out[#out + 1] = {Key = item.Key, Value = tostring(item.Value or "")}
+        end
+      end
+    end
+    return out
+  end
+
+  -- The stock engine fills a placeholder with string.gsub(data, Key, Value);
+  -- the function form keeps a value holding a % out of gsub's replacement.
+  local function fill(text, list)
+    if type(text) ~= "string" then
+      return nil
+    end
+    for _, item in ipairs(list) do
+      text = string.gsub(text, item.Key, function() return item.Value end)
+    end
+    return text
+  end
+
+  local function snapshot(name)
+    local ok, snap = pcall(resourceSnapshot, name)
+    if ok and type(snap) == "table" and type(snap.resource) == "table" then
+      return snap.resource
+    end
+    local text = readFile("/data/resources/" .. name .. ".json")
+    if type(text) ~= "string" then
+      return nil
+    end
+    local decoded, value = pcall(json.decode, text)
+    return decoded and type(value) == "table" and value or nil
+  end
+
+  local function hubEtag(name)
+    local ok, value = pcall(resources.getHubEtag, name)
+    return ok and value or nil
+  end
+
+  -- deviceId -> {tokens = Device.Tokens, commands = [lower name] = Parameters}
+  -- protocolId -> the raw protocol, ControlSection included.
+  local function load()
+    local deviceEtag, protocolEtag = hubEtag("DeviceList"), hubEtag("ProtocolList")
+    if cache and cache.deviceEtag == deviceEtag and cache.protocolEtag == protocolEtag then
+      return cache
+    end
+    local devices, protocols = {}, {}
+    local deviceList = snapshot("DeviceList")
+    for _, entry in ipairs(type(deviceList) == "table" and deviceList.DevicesWithFeatures or {}) do
+      local device = type(entry) == "table" and type(entry.Device) == "table" and entry.Device or nil
+      local id = device and tostring(device["Id-"] or "") or ""
+      if id ~= "" then
+        local commands = {}
+        for _, command in ipairs(type(entry.Commands) == "table" and entry.Commands or {}) do
+          if type(command) == "table" and type(command.Name) == "string" then
+            commands[string.lower(command.Name)] = command.Parameters
+          end
+        end
+        devices[id] = {tokens = device.Tokens, commands = commands}
+      end
+    end
+    local protocolList = snapshot("ProtocolList")
+    for _, protocol in ipairs(type(protocolList) == "table" and protocolList.Protocols or {}) do
+      if type(protocol) == "table" and protocol["Id-"] ~= nil then
+        protocols[tostring(protocol["Id-"])] = protocol
+      end
+    end
+    cache = {
+      deviceEtag = deviceEtag, protocolEtag = protocolEtag,
+      devices = devices, protocols = protocols
+    }
+    return cache
+  end
+
+  -- What 4.15.600's ipmanager sendDeviceCommand does: fill the protocol's
+  -- ControlSection from the device Tokens and the command Parameters, and
+  -- post it. Never logs the URL: a webhook path is a secret.
+  local function render(params)
+    local section = type(params) == "table" and type(params.protocol) == "table" and
+      params.protocol.controlSection
+    if type(section) ~= "table" then
+      return false, 593, "Failed to send Command / Code for IP device"
+    end
+    local list = {}
+    tokensInto(type(params.tokens) == "table" and params.tokens.Parameters, list)
+    tokensInto(params.parameters, list)
+    local headers = {}
+    local headerText = fill(section.Header, list)
+    if type(headerText) == "string" then
+      local ok, decoded = pcall(json.decode, headerText)
+      if not ok or type(decoded) ~= "table" then
+        return false, 607, "sendDeviceCommand json decode failed"
+      end
+      headers = decoded
+    end
+    local body = fill(section.Body, list)
+    if type(body) == "string" then
+      headers["content-length"] = tostring(string.len(body))
+    end
+    local httpOk, http = pcall(require, "socket.http")
+    local ltnOk, ltn12 = pcall(require, "ltn12")
+    if not httpOk or not ltnOk or type(http) ~= "table" or type(http.request) ~= "function" or
+        type(ltn12) ~= "table" then
+      return false, 607, "sendDeviceCommand http unavailable"
+    end
+    local response = {}
+    local request = {
+      url = fill(section.Url, list),
+      method = fill(section.Method, list) or "POST",
+      headers = headers,
+      redirect = true,
+      timeout = tonumber(section.Timeout) or 2,
+      sink = ltn12.sink.table(response)
+    }
+    if type(body) == "string" then
+      request.source = ltn12.source.string(body)
+    end
+    local ok, code = http.request(request)
+    code = tonumber(code) or 593
+    if code == 200 then
+      return true, 200, "OK"
+    end
+    local device = type(params.device) == "table" and params.device or {}
+    log.notice("codexactivity: network device call failed: device " .. tostring(device.id or "?") ..
+      " command " .. tostring(params.name or "?") .. " status " .. tostring(code))
+    return false, code, "Failed to send Command / Code for IP device"
+  end
+
+  -- Only the devices this file writes: every one of them carries a
+  -- "melodious-" AutoDetectedDevice id. Anything else keeps stock behaviour.
+  local function ours(uid)
+    return type(uid) == "string" and string.sub(uid, 1, 10) == "melodious-"
+  end
+
+  local function install()
+    local ipOk, ip = pcall(require, "tasks.harmonyengine.core.ipmanager")
+    if not ipOk or type(ip) ~= "table" or type(ip.sendDeviceCommand) == "function" or
+        type(ip.ipProcessCommand) ~= "function" or type(ip.ipManagerQueue) ~= "function" then
+      return false
+    end
+    local deviceOk, deviceClass = pcall(require, "tasks.harmonyengine.model.device")
+    if not deviceOk or type(deviceClass) ~= "table" or deviceClass.codexIpSendHook or
+        type(deviceClass.sendIpCommand) ~= "function" then
+      return false
+    end
+    local stockProcess = ip.ipProcessCommand
+    ip.sendDeviceCommand = function(params)
+      return render(params)
+    end
+    ip.ipProcessCommand = function(params)
+      -- Stock first: it keeps the dummy-activity check, the 500 ms queue
+      -- discard and plugin routing, and it is what answers a real plugin.
+      local ok, code, message = stockProcess(params)
+      if ok == true or tonumber(code) ~= 592 or type(params) ~= "table" or
+          type(params.protocol) ~= "table" or type(params.protocol.controlSection) ~= "table" then
+        return ok, code, message
+      end
+      if params.action == "release" then
+        return true, 200, "OK"
+      end
+      return render(params)
+    end
+    deviceClass.sendIpCommand = function(self, command, modifier)
+      local uid = type(self) == "table" and type(self.properties) == "table" and self.properties.uId
+      if not ours(uid) or type(command) ~= "table" then
+        return ip.ipManagerQueue({
+          uid = uid, command = command and command.code, action = modifier
+        })
+      end
+      local data = load()
+      local entry = data.devices[tostring(self.id or "")]
+      local protocol = data.protocols[tostring(command.protocolId or "")]
+      local params = {
+        name = command.name,
+        uid = uid,
+        command = command.code,
+        action = modifier,
+        device = self,
+        tokens = entry and entry.tokens or nil,
+        parameters = (entry and entry.commands[string.lower(tostring(command.name or ""))]) or
+          command.parameters
+      }
+      if type(protocol) == "table" and type(protocol.ControlSection) == "table" then
+        params.protocol = {name = protocol.Name, controlSection = protocol.ControlSection}
+      end
+      return ip.ipManagerQueue(params)
+    end
+    deviceClass.codexIpSendHook = true
+    return true
+  end
+
+  return {install = install, render = render}
+end)()
+
 local ANDROIDTV_FAMILY = {
   label = "Android TV", tag = "melodious-androidtv-", protocolName = "Melodious Android TV",
   defaultManufacturer = "Android TV", defaultModel = "Android TV",
@@ -5986,7 +6262,8 @@ function remoteMapRepair.appendInitLog(message)
   -- RAM, capped, one rotation: on 6.18 every /cache write lands on mtd4, and
   -- an uncapped log there eventually fills the partition the hub boots from.
   local path = remoteMapRepair.INIT_LOG
-  if lfs and lfs.attributes then
+  local lfsOk, lfs = pcall(require, "lfs")
+  if lfsOk and type(lfs) == "table" and lfs.attributes then
     local size = lfs.attributes(path, "size")
     if size and size > remoteMapRepair.INIT_LOG_MAX_BYTES then
       os.remove(path .. ".1")
@@ -6322,8 +6599,13 @@ local function processRequest(raw)
     response = remoteMapRepair.automationDevices.list()
   elseif request.op == "CommitRemoveAutomationDevice" then
     response = remoteMapRepair.automationDevices.remove(request)
+  elseif request.op == "CommitRestoreAutomationDevice" then
+    response = remoteMapRepair.automationDevices.restore(request)
   elseif request.op == "SetTrackedState" then
     response = remoteMapRepair.trackedState.set(request)
+  elseif request.op == "TrackedState" then
+    response = {ok = true, localOnly = true,
+      trackedInputs = remoteMapRepair.trackedState.status()}
   elseif request.op == "Status" then
     response = statusResponse()
     response.trackedInputs = remoteMapRepair.trackedState.status()
@@ -6544,6 +6826,33 @@ function configReady.state()
   return true, "ready"
 end
 
+-- In LAN-only mode the stock automation task may miss its initialization
+-- event. Start the retained Hue gateway once the engine is ready.
+function configReady.initializeHue()
+  if configReady.hueChecked or not blockerActive() or not configReady.state() or
+      not system.isMessageRegistered("init_plugin") then
+    return
+  end
+  local status, _, config = resources.getResource("AutomationConfig")
+  if tostring(status) ~= "200" or type(config) ~= "table" then
+    configReady.hueChecked = true
+    return
+  end
+  local gateways = type(config.gateways) == "table" and config.gateways or {}
+  for _, gateway in pairs(gateways) do
+    if type(gateway) == "table" and gateway.type == "hue" and gateway.status == "ok" then
+      local automation = require("tasks.automation.apihandler.automation")
+      if not automation.isPluginInitialized("hue") then
+        if system.broadcastMessage("init_plugin", "hue") == false then
+          error("init_plugin broadcast failed")
+        end
+      end
+      break
+    end
+  end
+  configReady.hueChecked = true
+end
+
 -- Replaced with a rename alone, never removed first: codex_webui reads a
 -- missing file as a stopped plugin.
 function configReady.publish()
@@ -6633,6 +6942,14 @@ local function workerLoop()
     end
     local reloaded, reloadError = pcall(reloadRequestedResources)
     reportLoopStep("resourceReload", "codexactivity resource reload failed:", reloaded, reloadError)
+    local hueOk, hueError = pcall(configReady.initializeHue)
+    reportLoopStep("hueInit", "codexactivity Hue initialization failed:", hueOk, hueError)
+    -- After the Hue plugin's re-discovery has had its pass: a bridge that
+    -- still reports a removed light puts it straight back into
+    -- AutomationConfig and LIGHTS, and this sweep removes it again (#504).
+    -- With no ignored devices recorded it is one small file read.
+    local sweptIgnored, sweepError = pcall(remoteMapRepair.automationDevices.checkIgnored)
+    reportLoopStep("hueIgnored", "codexactivity ignored home-control device sweep failed:", sweptIgnored, sweepError)
     local checked, checkError = pcall(remoteMapRepair.checkDeviceMaps)
     reportLoopStep("deviceMaps", "codexactivity device map check failed:", checked, checkError)
     system.sleep(configReady.pollIntervalMs)
@@ -6670,6 +6987,14 @@ local HOME_REMOTES = {
     rockers = {RockerUp = "Up", RockerDown = "Down"},
     swallowNothing = true,
   },
+  -- The other Companion equad: the stock AutomationConfig pass treats it
+  -- exactly like the 16422 (userconfigreader guinessEquadId), with the same
+  -- Ha1-Ha4 and rocker key names.
+  ["16423"] = {
+    keys = {Ha1 = true, Ha2 = true, Ha3 = true, Ha4 = true},
+    rockers = {RockerUp = "Up", RockerDown = "Down"},
+    swallowNothing = true,
+  },
   ["16417"] = {
     keys = {HomeControl1 = true, HomeControl2 = true, HomeControl3 = true, HomeControl4 = true},
     rockers = {HomeControlPlus = "Up", HomeControlMinus = "Down"},
@@ -6694,9 +7019,9 @@ local function requestResourceReload(name)
   return writeFileAtomic(RESOURCE_RELOAD_FLAG, pending .. "\n" .. name)
 end
 
-local function rootButtons(account)
+local function rootButtons(account, rootMapId)
   local root = type(account) == "table" and type(account.buttonMaps) == "table" and
-    account.buttonMaps[HOME_ROOT_MAP] or nil
+    account.buttonMaps[rootMapId or HOME_ROOT_MAP] or nil
   return root and type(root.buttons) == "table" and root.buttons or nil
 end
 
@@ -6709,45 +7034,54 @@ local function isAutomationBinding(button)
 end
 
 -- After every MapList load the engine's reader removes Ha1-Ha4 from the
--- Companion's root map and rebuilds them from AutomationConfig only. Put
--- back the MapList's own keys it removed. When a key has a Melodious
+-- Companion's root map (whichever equad, 16422 or 16423, its RF info lists
+-- first) and rebuilds them from AutomationConfig only. Put back the
+-- MapList's own keys it removed, on either root. When a key has a Melodious
 -- assignment in MapList, that wins over an AutomationConfig rebuild for the
--- same key (leftover Logitech/Hue bindings, #301): the press must do what
--- the user set. A key with no MapList assignment keeps its AutomationConfig
--- binding, which keeps working. The account it gets is remembered for the
--- key hook below.
+-- same key (leftover Logitech/Hue bindings, #301, #468): the press must do
+-- what the user set. A key with no MapList assignment keeps its
+-- AutomationConfig binding, which keeps working. The account it gets is
+-- remembered for the key hook below.
 local function keepRootHomeKeys(original)
   return function(jsonData, account)
     if type(account) == "table" then
       engineAccount = account
     end
+    local roots = {HOME_ROOT_MAP, "16423Root"}
     local kept = {}
-    local before = rootButtons(account)
-    if before then
-      for _, key in ipairs(HOME_KEYS) do
-        if type(before[key]) == "table" and not isAutomationBinding(before[key]) then
-          kept[key] = before[key]
+    for _, rootMapId in ipairs(roots) do
+      local before = rootButtons(account, rootMapId)
+      if before then
+        local keptHere = {}
+        for _, key in ipairs(HOME_KEYS) do
+          if type(before[key]) == "table" and not isAutomationBinding(before[key]) then
+            keptHere[key] = before[key]
+          end
         end
+        kept[rootMapId] = keptHere
       end
     end
     local result = original(jsonData, account)
-    local after = rootButtons(account)
-    if after then
-      local restored = {}
-      for _, key in ipairs(HOME_KEYS) do
-        -- `before` was captured pre-wipe, so `kept[key]` is the MapList
-        -- button (nil unless MapList has that key, because on a first load
-        -- the map came from MapList and on later loads from the previous
-        -- pass, which only holds restored or automation buttons). When the
-        -- pass rebuilt the key from AutomationConfig, replace that binding
-        -- with the user's assignment.
-        if kept[key] and after[key] ~= kept[key] then
-          after[key] = kept[key]
-          restored[#restored + 1] = key
+    for _, rootMapId in ipairs(roots) do
+      local after = rootButtons(account, rootMapId)
+      local keptHere = kept[rootMapId]
+      if after and keptHere then
+        local restored = {}
+        for _, key in ipairs(HOME_KEYS) do
+          -- `before` was captured pre-wipe, so `keptHere[key]` is the MapList
+          -- button (nil unless MapList has that key, because on a first load
+          -- the map came from MapList and on later loads from the previous
+          -- pass, which only holds restored or automation buttons). When the
+          -- pass rebuilt the key from AutomationConfig, replace that binding
+          -- with the user's assignment.
+          if keptHere[key] and after[key] ~= keptHere[key] then
+            after[key] = keptHere[key]
+            restored[#restored + 1] = key
+          end
         end
-      end
-      if #restored > 0 then
-        log.notice("codexactivity: kept home-control keys", table.concat(restored, " "))
+        if #restored > 0 then
+          log.notice("codexactivity: kept home-control keys", table.concat(restored, " "))
+        end
       end
     end
     return result
@@ -6918,11 +7252,13 @@ local function installButtonCommandHook()
   return true
 end
 
--- Whether the hub's MapList gives the Companion's root map home keys.
+-- Whether the hub's MapList gives a Companion root map (16422 or 16423)
+-- home keys.
 local function hasRootHomeKeys()
   local text = readFile(MAP_LIST_FILE) or ""
-  return text:find(HOME_ROOT_MAP, 1, true) ~= nil and
-    text:find('"ButtonKey"%s*:%s*"Ha[1-4]"') ~= nil
+  local hasRoot = text:find(HOME_ROOT_MAP, 1, true) ~= nil or
+    text:find("16423Root", 1, true) ~= nil
+  return hasRoot and text:find('"ButtonKey"%s*:%s*"Ha[1-4]"') ~= nil
 end
 
 -- Action tiles (#310, the hook is @HGBaum's design). A favorite on a screen
@@ -7123,20 +7459,35 @@ function remoteMapRepair.homeControlAutomation.nothingSequence(sequence)
     step.Duration == 0 and step.Order == 1
 end
 
--- The Ha keys with a Melodious assignment in 16422Root, in the web editor's
--- terms (tools/webui-sim home-buttons-model readEntry): the press is a
--- Melodious-owned action and the long press is absent or owned. A
+-- The Ha keys with a Melodious assignment in any Companion map, in the web
+-- editor's terms (tools/webui-sim home-buttons-model readEntry): the press
+-- is a Melodious-owned action and the long press is absent or owned. A
 -- ButtonHomeControlAction (legacy Logitech, "set up elsewhere") or any other
 -- unowned action means no Melodious assignment, so nothing is repaired for
 -- that key.
+--
+-- Every Companion map counts, not just 16422Root (#468): the editor saves
+-- the global assignment in the root map and per-activity assignments in
+-- <equad>Activity<id> maps, and the stock AutomationConfig pass rebuilds
+-- the root of whichever Companion equad it pairs (16422 or 16423). An
+-- assignment in any of those maps conflicts with the leftover
+-- AutomationConfig binding for the same key, so saving or repairing must
+-- clear it. A lone owned long press also counts: the engine's reader
+-- promotes it to the press when the press is absent (getButtonMaps).
+-- "Nothing" in one activity does not count: turning a button off there is
+-- not an assignment.
 function remoteMapRepair.homeControlAutomation.melodiousKeys(mapList)
   local assigned = {}
   if type(mapList) ~= "table" or type(mapList.ButtonMaps) ~= "table" then
     return assigned
   end
+  local harness = remoteMapRepair.homeControlAutomation
   for _, map in ipairs(mapList.ButtonMaps) do
-    if type(map) == "table" and map.ButtonMapIdentifier == HOME_ROOT_MAP and
-        type(map.Buttons) == "table" then
+    local identifier = type(map) == "table" and map.ButtonMapIdentifier or nil
+    local equad = type(identifier) == "string" and identifier:sub(1, 5) or nil
+    local companionMap = (equad == "16422" or equad == "16423") and
+      (identifier:sub(6) == "Root" or identifier:sub(6, 13) == "Activity")
+    if companionMap and type(map.Buttons) == "table" then
       local sequences = type(map.Sequences) == "table" and map.Sequences or {}
       for _, button in ipairs(map.Buttons) do
         if type(button) == "table" and button.__type == "HardRemoteButton" then
@@ -7147,16 +7498,25 @@ function remoteMapRepair.homeControlAutomation.melodiousKeys(mapList)
           end
           if home and assigned[key] == nil then
             local press, long = button.ButtonAction, button.ButtonLongPressAction
-            local pressOwned = press ~= nil and remoteMapRepair.homeControlAutomation.actionType(press) ~= ""
-            local longOwned = long == nil or long == json.null or remoteMapRepair.homeControlAutomation.actionType(long) ~= ""
-            if pressOwned and longOwned then
+            local pressAbsent = press == nil or press == json.null
+            local longAbsent = long == nil or long == json.null
+            local longOwned = longAbsent or harness.actionType(long) ~= ""
+            -- The action the engine will run for a press: the press, or the
+            -- lone long press it promotes when the press is absent.
+            local effective = nil
+            if not pressAbsent and harness.actionType(press) ~= "" then
+              effective = press
+            elseif pressAbsent and not longAbsent and harness.actionType(long) ~= "" then
+              effective = long
+            end
+            if effective ~= nil and longOwned then
               local nothing = false
-              if remoteMapRepair.homeControlAutomation.actionType(press) == "ButtonSequenceAction" and
-                  press.SequenceId ~= nil and press.SequenceId ~= json.null then
+              if harness.actionType(effective) == "ButtonSequenceAction" and
+                  effective.SequenceId ~= nil and effective.SequenceId ~= json.null then
                 for _, sequence in ipairs(sequences) do
                   if type(sequence) == "table" and
-                      tostring(sequence.SequenceId) == tostring(press.SequenceId) and
-                      remoteMapRepair.homeControlAutomation.nothingSequence(sequence) then
+                      tostring(sequence.SequenceId) == tostring(effective.SequenceId) and
+                      harness.nothingSequence(sequence) then
                     nothing = true
                     break
                   end
@@ -7372,10 +7732,39 @@ end
 -- too shallow for the shape the stock reader actually reads (it tests
 -- events[event].targetId where the target sits at events[event].press.targetId)
 -- and it clears aC[skinId] instead of aC.maps[skinId], so it removes nothing.
+--
+-- A removal must also survive the bridge plugin's next start (#504): the
+-- stock Hue plugin re-adds every lamp the bridge reports
+-- (hue.lua getAllDevicesAndStates -> addToAutomationConfig ->
+-- common.lua addDevice, which seats the lamp in LIGHTS), and
+-- automation/main.lua upgradeAutomationConfig rebuilds LIGHTS from whatever
+-- lamps are in the config, so a deleted entry simply came back at reboot.
+-- remove() therefore also records the device on a persisted ignore list, a
+-- worker pass after the plugin's re-discovery sweeps ignored devices back
+-- out (checkIgnored below), and restore() clears the record and puts the
+-- device back. Removing the last device on a bridge still removes the
+-- bridge entry, exactly as before.
 remoteMapRepair.automationDevices = {
   RESOURCE_DIR = "/data/resources/",
   AUTOMATION_FILE = "AutomationConfig.json",
   MAP_LIST_FILE = "MapList.json",
+  -- Every device a removal recorded, with the snapshot restore() needs to
+  -- put it back. Persisted beside the other local codex state in /data/codex.
+  IGNORED_FILE = "/data/codex/home-control-ignored.json",
+  -- tasks/automation/core/common.lua groupName, for the auto group a
+  -- restored device lands in when its old groups are gone.
+  GROUP_NAMES = {
+    lamp = "LIGHTS",
+    plug = "PLUGS",
+    thermostat = "THERMOSTATS",
+    alarm = "ALARMS",
+    lock = "LOCKS",
+    sensor = "SENSORS",
+    covering = "BLINDS",
+    waterheater = "WATER HEATERS",
+    extScene = "SCENES",
+    keypad = "KEYPADS"
+  },
   BUTTON_FIELDS = {
     "ButtonAction",
     "ButtonLongPressAction",
@@ -7787,6 +8176,354 @@ function remoteMapRepair.automationDevices.plan(config, mapList, activityList, i
   return plan
 end
 
+-- The plans for every device at once, for list(): one scan of each
+-- structure instead of one plan() per device. plan() over the whole
+-- MapList for each of 59 devices took over two minutes on Hub 1 (the
+-- writer lock was held the whole time, #352); the references found here
+-- are the same pairs plan() returns, sorted the same way. remove()
+-- still plans its single device, so the confirm text and the removal
+-- itself always agree.
+function remoteMapRepair.automationDevices.plans(config, mapList, activityList)
+  local harness = remoteMapRepair.automationDevices
+  local plans = {}
+  if type(config) ~= "table" or type(config.devices) ~= "table" then
+    return plans
+  end
+  local function addRef(id, kind, label)
+    local refs = plans[id].references
+    refs[#refs + 1] = {kind = kind, label = label}
+  end
+  local function memberId(member)
+    if type(member) == "string" or type(member) == "number" then
+      return tostring(member)
+    end
+    return nil
+  end
+  for rawId, device in pairs(config.devices) do
+    if type(device) == "table" then
+      local id = tostring(rawId)
+      plans[id] = {
+        id = id,
+        references = {},
+        name = type(device.name) == "string" and device.name or id,
+        type = type(device.type) == "string" and device.type or "",
+        manufacturer = type(device.manufacturer) == "string" and device.manufacturer or "",
+        model = type(device.model) == "string" and device.model or "",
+        gatewayId = nil,
+        gatewayName = nil,
+        gatewayLastDevice = false
+      }
+    end
+  end
+
+  -- Groups: who sits where, and who empties a group by leaving it.
+  local emptiedGroups = {}
+  local groupMembers = {}
+  if type(config.groups) == "table" then
+    for rawGroupId, group in pairs(config.groups) do
+      local groupId = tostring(rawGroupId)
+      if type(group) == "table" then
+        local distinct, unmatchable, total = {}, false, 0
+        for _, field in ipairs({"deviceIds", "sceneIds"}) do
+          local list = type(group[field]) == "table" and group[field] or nil
+          if list then
+            for _, member in ipairs(list) do
+              total = total + 1
+              local mid = memberId(member)
+              if mid then
+                distinct[mid] = (distinct[mid] or 0) + 1
+              else
+                unmatchable = true
+              end
+            end
+          end
+        end
+        groupMembers[groupId] = {distinct = distinct, unmatchable = unmatchable, total = total}
+        for mid in pairs(distinct) do
+          if plans[mid] then
+            addRef(mid, "group", harness.groupName(group, rawGroupId))
+          end
+        end
+        local sole, soleCount = nil, 0
+        for mid in pairs(distinct) do
+          sole, soleCount = mid, soleCount + 1
+        end
+        if soleCount == 1 and not unmatchable and
+            not harness.KEPT_GROUPS[groupId] and plans[sole] then
+          emptiedGroups[sole] = emptiedGroups[sole] or {}
+          emptiedGroups[sole][groupId] = true
+        end
+      end
+      keepAlive()
+    end
+    -- removeDevice() drops LIGHTS and PLUGS together once both are empty.
+    local function emptyFor(groupId, id)
+      local info = groupMembers[groupId]
+      if not info or info.unmatchable then
+        return false
+      end
+      for mid in pairs(info.distinct) do
+        if mid ~= id then
+          return false
+        end
+      end
+      return true
+    end
+    if type(config.groups["all-lamps-group"]) == "table" and
+        type(config.groups["all-plugs-group"]) == "table" then
+      for id in pairs(plans) do
+        if emptyFor("all-lamps-group", id) and emptyFor("all-plugs-group", id) then
+          emptiedGroups[id] = emptiedGroups[id] or {}
+          emptiedGroups[id]["all-lamps-group"] = true
+          emptiedGroups[id]["all-plugs-group"] = true
+        end
+      end
+    end
+  end
+  local emptiedByGroup = {}
+  for id, groups in pairs(emptiedGroups) do
+    for groupId in pairs(groups) do
+      emptiedByGroup[groupId] = emptiedByGroup[groupId] or {}
+      emptiedByGroup[groupId][id] = true
+    end
+  end
+  local function addGroupHits(hits, groupId)
+    local devices = emptiedByGroup[groupId]
+    if devices then
+      for id in pairs(devices) do
+        hits[id] = true
+      end
+    end
+  end
+
+  -- AutomationConfig "maps": the Ha1-Ha4 bindings.
+  if type(config.maps) == "table" then
+    for skinId, entry in pairs(config.maps) do
+      local buttons = type(entry) == "table" and entry.buttons or nil
+      if type(buttons) == "table" then
+        for bmapKey, events in pairs(buttons) do
+          if type(events) == "table" then
+            local hits, groupTargets = {}, {}
+            local function visit(target)
+              if type(target) ~= "table" then
+                return
+              end
+              local tid = memberId(target.targetId)
+              if tid then
+                hits[tid] = true
+                if target.targetType == "group" then
+                  groupTargets[tostring(target.targetId)] = true
+                end
+              end
+            end
+            visit(events)
+            for _, target in pairs(events) do
+              visit(target)
+            end
+            for groupId in pairs(groupTargets) do
+              addGroupHits(hits, groupId)
+            end
+            local label = (harness.KEY_MAP[bmapKey] or tostring(bmapKey)) ..
+              " on " .. harness.remoteName(skinId)
+            for id in pairs(hits) do
+              if plans[id] then
+                addRef(id, "maps", label)
+              end
+            end
+          end
+          keepAlive()
+        end
+      end
+    end
+  end
+
+  -- Activity names, once: plan() rescanned the activity list per program.
+  local activityNames = {}
+  if type(activityList) == "table" and type(activityList.Activities) == "table" then
+    for _, activity in ipairs(activityList.Activities) do
+      if type(activity) == "table" then
+        local key = memberId(activity["Id-"])
+        if key and activityNames[key] == nil then
+          if type(activity.Name) == "string" and activity.Name ~= "" then
+            activityNames[key] = activity.Name
+          elseif type(activity.ActivityDisplayName) == "string" and
+              activity.ActivityDisplayName ~= "" then
+            activityNames[key] = activity.ActivityDisplayName
+          end
+        end
+      end
+    end
+  end
+
+  -- Activity start and end steps and triggers. A program's own device
+  -- list adds no alsoClears label in plan(), so it is not collected here.
+  if type(config.programs) == "table" then
+    for programId, program in pairs(config.programs) do
+      if type(program) == "table" then
+        local rules = type(program["start-end-1"]) == "table" and
+          program["start-end-1"] or nil
+        if rules then
+          local activityId = program.activityId or programId
+          local activity = activityNames[tostring(activityId)] or
+            ("activity " .. tostring(activityId or "unknown"))
+          local function addTriggers(triggers, labelFor)
+            if type(triggers) ~= "table" then
+              return
+            end
+            local added = {}
+            for _, trigger in ipairs(triggers) do
+              if type(trigger) == "table" then
+                local named = {}
+                local state = type(trigger.state) == "table" and trigger.state or nil
+                if state then
+                  local namedId = memberId(state.deviceId)
+                  if namedId then named[namedId] = true end
+                end
+                local timer = type(trigger.timer) == "table" and trigger.timer or nil
+                local when = timer and type(timer.when) == "table" and timer.when or nil
+                local timerState = when and type(when.state) == "table" and when.state or nil
+                if timerState then
+                  local namedId = memberId(timerState.deviceId)
+                  if namedId then named[namedId] = true end
+                end
+                for id in pairs(named) do
+                  if plans[id] and not added[id] then
+                    added[id] = true
+                    addRef(id, "trigger", labelFor(activity, plans[id].name))
+                  end
+                end
+              end
+            end
+          end
+          for _, ruleId in ipairs({"start", "end"}) do
+            local rule = type(rules[ruleId]) == "table" and rules[ruleId] or nil
+            if rule then
+              for key, step in pairs(rule) do
+                if key ~= "triggers" and key ~= "when" and type(step) == "table" then
+                  local id = tostring(key)
+                  if plans[id] then
+                    addRef(id, "activity", "the " .. activity .. " " .. ruleId ..
+                      " step that " .. harness.verb(step) .. " " .. plans[id].name)
+                  end
+                end
+              end
+              addTriggers(rule.triggers, function(name, deviceName)
+                return "the " .. name .. " " .. ruleId ..
+                  " trigger that watches " .. deviceName
+              end)
+            end
+          end
+          addTriggers(rules.triggers, function(name, deviceName)
+            return "the " .. name .. " trigger that watches " .. deviceName
+          end)
+        end
+      end
+      keepAlive()
+    end
+  end
+
+  -- MapList home-control and program buttons.
+  if type(mapList) == "table" and type(mapList.ButtonMaps) == "table" then
+    for _, map in ipairs(mapList.ButtonMaps) do
+      if type(map) == "table" and type(map.Buttons) == "table" then
+        local remote = harness.remoteName(
+          string.match(tostring(map.ButtonMapIdentifier or ""), "^(%d+)")
+        )
+        for _, button in ipairs(map.Buttons) do
+          if type(button) == "table" then
+            for _, field in ipairs(harness.BUTTON_FIELDS) do
+              local action = button[field]
+              if type(action) == "table" then
+                local actionType = type(action.__type) == "string" and action.__type or ""
+                if string.find(actionType, "ButtonHomeControlAction", 1, true) or
+                    string.find(actionType, "ButtonProgramAction", 1, true) then
+                  local hits, groupRefs = {}, {}
+                  local function collect(value)
+                    local refId = memberId(value)
+                    if refId then
+                      hits[refId] = true
+                    end
+                  end
+                  collect(action.DeviceId)
+                  collect(action.GroupId)
+                  collect(action.ProgramId)
+                  collect(action.SubDeviceId)
+                  local groupId = memberId(action.GroupId)
+                  if groupId then groupRefs[groupId] = true end
+                  if type(action.Targets) == "table" then
+                    for _, target in ipairs(action.Targets) do
+                      if type(target) == "table" then
+                        collect(target.DeviceId)
+                        collect(target.GroupId)
+                        collect(target.Id)
+                        local targetGroup = memberId(target.GroupId)
+                        if targetGroup then groupRefs[targetGroup] = true end
+                      end
+                    end
+                  end
+                  for gid in pairs(groupRefs) do
+                    addGroupHits(hits, gid)
+                  end
+                  local label = tostring(button.ButtonKey or "a button") ..
+                    " on " .. remote
+                  for id in pairs(hits) do
+                    if plans[id] then
+                      addRef(id, "button", label)
+                    end
+                  end
+                end
+              end
+            end
+          end
+          keepAlive()
+        end
+      end
+    end
+  end
+
+  -- The bridge or account entry goes when nothing is left on it.
+  local gatewayCounts = {}
+  for id, plan in pairs(plans) do
+    local device = config.devices[id]
+    local gatewayId = type(device) == "table" and
+      type(device.gatewayId) == "string" and device.gatewayId or nil
+    if gatewayId then
+      gatewayCounts[gatewayId] = (gatewayCounts[gatewayId] or 0) + 1
+    end
+  end
+  for id, plan in pairs(plans) do
+    local device = config.devices[id]
+    local gatewayId = type(device) == "table" and
+      type(device.gatewayId) == "string" and device.gatewayId or nil
+    if gatewayId and type(config.gateways) == "table" and
+        type(config.gateways[gatewayId]) == "table" then
+      local gateway = config.gateways[gatewayId]
+      plan.gatewayId = gatewayId
+      plan.gatewayName = type(gateway.name) == "string" and gateway.name or gatewayId
+      plan.gatewayLastDevice = gatewayCounts[gatewayId] == 1
+      if plan.gatewayLastDevice then
+        addRef(id, "gateway",
+          "the " .. plan.gatewayName .. " bridge, which has no other device")
+      end
+    end
+  end
+
+  local order = {
+    maps = 1, button = 2, activity = 3, trigger = 4, group = 5, gateway = 6
+  }
+  for _, plan in pairs(plans) do
+    table.sort(plan.references, function(left, right)
+      local leftRank = order[left.kind] or 99
+      local rightRank = order[right.kind] or 99
+      if leftRank ~= rightRank then
+        return leftRank < rightRank
+      end
+      return tostring(left.label) < tostring(right.label)
+    end)
+  end
+  return plans
+end
+
 -- Clear one device and every reference the plan found. Mutates the copies it
 -- is handed; the caller snapshots and restores.
 function remoteMapRepair.automationDevices.apply(config, mapList, id)
@@ -7994,6 +8731,187 @@ function remoteMapRepair.automationDevices.apply(config, mapList, id)
   return removed
 end
 
+-- The ignore list (#504): the devices removals recorded, keyed by id. The
+-- parsed file is cached by its raw text so the worker loop's sweep can ask
+-- every pass without re-decoding it; writers clear the cache after saving.
+-- A missing or unreadable file reads as an empty list (and says so once per
+-- distinct bad text), so a corrupt record can never wedge the sweep.
+function remoteMapRepair.automationDevices.loadIgnored()
+  local harness = remoteMapRepair.automationDevices
+  local raw = readFile(harness.IGNORED_FILE)
+  if raw == nil then
+    harness.ignoredRaw = nil
+    harness.ignoredCache = nil
+    return {}
+  end
+  if harness.ignoredRaw == raw and harness.ignoredCache ~= nil then
+    return harness.ignoredCache
+  end
+  harness.ignoredRaw = raw
+  local ok, decoded = pcall(json.decode, raw)
+  local devices = ok and type(decoded) == "table" and
+    type(decoded.devices) == "table" and decoded.devices or nil
+  if not devices then
+    log.notice("codexactivity: home-control ignore list " ..
+      harness.IGNORED_FILE .. " is unreadable; treating it as empty")
+    devices = {}
+  end
+  harness.ignoredCache = devices
+  return devices
+end
+
+function remoteMapRepair.automationDevices.saveIgnored(ignored)
+  local harness = remoteMapRepair.automationDevices
+  local ok, encoded = pcall(json.encode, {version = 1, devices = ignored})
+  if not ok or type(encoded) ~= "string" then
+    return nil, "could not encode the home-control ignore list"
+  end
+  local written, writeError = writeFileAtomic(harness.IGNORED_FILE, encoded)
+  if not written then
+    return nil, tostring(writeError or "could not write the home-control ignore list")
+  end
+  harness.ignoredRaw = nil
+  harness.ignoredCache = nil
+  return true
+end
+
+-- What restore() needs to put this device back exactly as it was: the device
+-- entry itself, its bridge entry, the groups it sat in (with the list each
+-- used), and an extScene's own scene and program.
+function remoteMapRepair.automationDevices.ignoreEntry(config, id)
+  local harness = remoteMapRepair.automationDevices
+  local clone = remoteMapRepair.homeControlAutomation.cloneJson
+  local device = config.devices[id]
+  local entry = {
+    name = type(device.name) == "string" and device.name or id,
+    type = type(device.type) == "string" and device.type or "",
+    manufacturer = type(device.manufacturer) == "string" and device.manufacturer or "",
+    model = type(device.model) == "string" and device.model or "",
+    gatewayId = type(device.gatewayId) == "string" and device.gatewayId or nil,
+    device = clone(device),
+    groups = {}
+  }
+  if entry.gatewayId and type(config.gateways) == "table" and
+      type(config.gateways[entry.gatewayId]) == "table" then
+    entry.gateway = clone(config.gateways[entry.gatewayId])
+    entry.gatewayName = type(entry.gateway.name) == "string" and
+      entry.gateway.name or entry.gatewayId
+  end
+  if type(config.groups) == "table" then
+    for groupId, group in pairs(config.groups) do
+      if type(group) == "table" then
+        for _, field in ipairs({"deviceIds", "sceneIds"}) do
+          local list = type(group[field]) == "table" and group[field] or nil
+          if list then
+            for _, member in ipairs(list) do
+              if harness.sameId(member, id) then
+                entry.groups[#entry.groups + 1] = {id = tostring(groupId), field = field}
+                break
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  if device.type == "extScene" then
+    if type(config.scenes2) == "table" and type(config.scenes2[id]) == "table" then
+      entry.scenes2 = clone(config.scenes2[id])
+    end
+    if type(config.programs) == "table" and type(config.programs[id]) == "table" then
+      entry.program = clone(config.programs[id])
+    end
+  end
+  return entry
+end
+
+-- One ignored device as list() reports it: present in the list so it can be
+-- added back, but absent from AutomationConfig, so it has no alsoClears.
+function remoteMapRepair.automationDevices.ignoredListEntry(id, entry)
+  if type(entry) ~= "table" then
+    entry = {}
+  end
+  return {
+    id = id,
+    name = type(entry.name) == "string" and entry.name or id,
+    type = type(entry.type) == "string" and entry.type or "",
+    manufacturer = type(entry.manufacturer) == "string" and entry.manufacturer or "",
+    model = type(entry.model) == "string" and entry.model or "",
+    gatewayId = entry.gatewayId,
+    gatewayName = entry.gatewayName,
+    gatewayLastDevice = false,
+    alsoClears = {},
+    ignored = true
+  }
+end
+
+-- The auto group stock common.lua addDevice would seat this device in,
+-- creating it (and its LIGHTS/PLUGS companion) when it no longer exists.
+-- Used only when none of the groups recorded at removal time survives.
+function remoteMapRepair.automationDevices.addToAutoGroup(config, device, id)
+  local harness = remoteMapRepair.automationDevices
+  if type(device) ~= "table" or type(device.type) ~= "string" then
+    return
+  end
+  if type(config.groups) ~= "table" then
+    config.groups = {}
+  end
+  local groupType = device.type
+  if string.find(groupType, "sensor$") then
+    groupType = "sensor"
+  end
+  if groupType == "multi" then
+    -- A multidevice's group comes from its plugin (Hue passes "lamp"); with
+    -- no recorded group left there is nothing sound to guess here.
+    return
+  end
+  if groupType == "lamp" and type(device.capabilities) == "table" and
+      not device.capabilities.dimLevel then
+    groupType = "plug"
+  end
+  local foundGroup
+  for _, group in pairs(config.groups) do
+    if type(group) == "table" and group.auto and group.all and
+        group.groupType == groupType then
+      foundGroup = group
+      break
+    end
+  end
+  if not foundGroup then
+    local uid = "all-" .. groupType .. "s-group"
+    config.groups[uid] = {
+      name = harness.GROUP_NAMES[groupType] or "PLACEHOLDER",
+      type = groupType,
+      groupType = groupType,
+      all = true,
+      auto = true,
+      deviceIds = {},
+      sceneIds = {}
+    }
+    foundGroup = config.groups[uid]
+    if uid == "all-lamps-group" and type(config.groups["all-plugs-group"]) ~= "table" then
+      config.groups["all-plugs-group"] = {
+        name = "PLUGS", type = "lamp", groupType = "plug",
+        all = true, auto = true, deviceIds = {}, sceneIds = {}
+      }
+    elseif uid == "all-plugs-group" and type(config.groups["all-lamps-group"]) ~= "table" then
+      config.groups["all-lamps-group"] = {
+        name = "LIGHTS", type = "lamp", groupType = "lamp",
+        all = true, auto = true, deviceIds = {}, sceneIds = {}
+      }
+    end
+  end
+  if type(foundGroup.deviceIds) ~= "table" then
+    foundGroup.deviceIds = {}
+  end
+  for _, member in ipairs(foundGroup.deviceIds) do
+    if harness.sameId(member, id) then
+      return
+    end
+  end
+  table.insert(foundGroup.deviceIds, id)
+end
+
 -- The devices the Logitech app added, each with what a removal would clear.
 -- Read-only: nothing is written, so the apps can show the list and the
 -- confirm sheet before anything changes.
@@ -8002,12 +8920,27 @@ function remoteMapRepair.automationDevices.list()
   local config, configError = resourceSnapshot("AutomationConfig")
   if not config then
     if readFile(harness.RESOURCE_DIR .. harness.AUTOMATION_FILE) == nil then
-      return {ok = true, localOnly = true, devices = {}}
+      local absent, absentIds = {}, {}
+      for ignoredId in pairs(harness.loadIgnored()) do
+        absentIds[#absentIds + 1] = tostring(ignoredId)
+      end
+      table.sort(absentIds)
+      local ignored = harness.loadIgnored()
+      for _, ignoredId in ipairs(absentIds) do
+        absent[#absent + 1] = harness.ignoredListEntry(ignoredId, ignored[ignoredId])
+      end
+      return {ok = true, localOnly = true, devices = absent}
     end
     return {ok = false, localOnly = true, error = configError}
   end
   local maps = resourceSnapshot("MapList")
   local activities = resourceSnapshot("ActivityList")
+  -- One pass for every device (#352): planning per device rescanned the
+  -- whole MapList and program list once per device, which on Hub 1 ran
+  -- past the web UI's wait while holding the writer lock.
+  local plans = harness.plans(
+    config.resource, maps and maps.resource or nil,
+    activities and activities.resource or nil)
   local devices = {}
   local ids = {}
   for id in pairs(type(config.resource.devices) == "table" and
@@ -8016,14 +8949,17 @@ function remoteMapRepair.automationDevices.list()
   end
   table.sort(ids)
   for _, id in ipairs(ids) do
-    local plan = harness.plan(
-      config.resource, maps and maps.resource or nil,
-      activities and activities.resource or nil, id)
+    local plan = plans[id]
+    if not plan then
+      plan = harness.plan(
+        config.resource, maps and maps.resource or nil,
+        activities and activities.resource or nil, id)
+    end
     local labels = {}
     for _, reference in ipairs(plan.references) do
       labels[#labels + 1] = reference.label
     end
-    devices[#devices + 1] = {
+    local entry = {
       id = id,
       name = plan.name,
       type = plan.type,
@@ -8034,7 +8970,29 @@ function remoteMapRepair.automationDevices.list()
       gatewayLastDevice = plan.gatewayLastDevice,
       alsoClears = labels
     }
+    devices[#devices + 1] = entry
     keepAlive()
+  end
+  -- Ignored devices (#504) stay listed so they can be added back: ones the
+  -- bridge has just re-added are flagged in place, and ones still absent
+  -- from the config are appended from the ignore list itself.
+  local ignored = harness.loadIgnored()
+  local listed = {}
+  for _, entry in ipairs(devices) do
+    listed[entry.id] = true
+    if ignored[entry.id] ~= nil then
+      entry.ignored = true
+    end
+  end
+  local absentIds = {}
+  for ignoredId in pairs(ignored) do
+    if not listed[tostring(ignoredId)] then
+      absentIds[#absentIds + 1] = tostring(ignoredId)
+    end
+  end
+  table.sort(absentIds)
+  for _, ignoredId in ipairs(absentIds) do
+    devices[#devices + 1] = harness.ignoredListEntry(ignoredId, ignored[ignoredId])
   end
   return {ok = true, localOnly = true, devices = devices}
 end
@@ -8122,6 +9080,35 @@ function remoteMapRepair.automationDevices.remove(request)
       error = "could not back up current resources before removing the home-control device"
     }
   end
+  -- Record the removal on the ignore list before any resource is saved
+  -- (#504), so a bridge that still reports this device cannot re-add it at
+  -- the next plugin start. The previous list text is put back on every
+  -- rollback path below, so a failed removal records nothing.
+  local previousIgnoredRaw = readFile(harness.IGNORED_FILE)
+  local ignored = {}
+  for ignoredId, entry in pairs(harness.loadIgnored()) do
+    ignored[ignoredId] = entry
+  end
+  ignored[id] = harness.ignoreEntry(oldConfig.resource, id)
+  local ignoredOk, ignoredError = harness.saveIgnored(ignored)
+  if not ignoredOk then
+    return {
+      ok = false,
+      localOnly = true,
+      error = "could not record the removal so it would stick across a restart: " ..
+        tostring(ignoredError)
+    }
+  end
+  local function restoreIgnored()
+    if previousIgnoredRaw == nil then
+      os.remove(harness.IGNORED_FILE)
+    else
+      writeFileAtomic(harness.IGNORED_FILE, previousIgnoredRaw)
+    end
+    harness.ignoredRaw = nil
+    harness.ignoredCache = nil
+  end
+
   local previousConfigVersion = tonumber(digest.configVersion) or 0
   local nextConfig = remoteMapRepair.homeControlAutomation.cloneJson(oldConfig.resource)
   local nextMaps = remoteMapRepair.homeControlAutomation.cloneJson(oldMaps.resource)
@@ -8134,6 +9121,7 @@ function remoteMapRepair.automationDevices.remove(request)
     local mapsOk = not mapsChanged or saveResource(
       "MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag, mapText)
     pcall(system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+    restoreIgnored()
     digest.configVersion = previousConfigVersion
     pcall(function()
       digest:saveStateDigest()
@@ -8152,6 +9140,7 @@ function remoteMapRepair.automationDevices.remove(request)
   end
   if not saved then
     if stale then
+      restoreIgnored()
       return {ok = false, localOnly = true, deferred = true, error = saveError}
     end
     local restored = restore()
@@ -8183,12 +9172,443 @@ function remoteMapRepair.automationDevices.remove(request)
     ok = true,
     localOnly = true,
     reloaded = true,
+    ignored = true,
     deviceId = id,
     name = plan.name,
     removed = removed,
     references = plan.references,
     alsoClears = labels,
     gatewayRemoved = removed.gateway,
+    activityEngineReady = engineReady,
+    backupDir = backupDir,
+    configVersion = digest.configVersion
+  }
+end
+
+-- Add a removed device back (#504): clear its ignore record and, when the
+-- snapshot taken at removal time is still there, put the device straight
+-- back into AutomationConfig with its bridge and group seats, so it returns
+-- without waiting for the bridge plugin's next discovery. A device the
+-- plugin has already re-added simply keeps its place once the record is
+-- cleared. References a removal cleared (buttons, activity steps) are not
+-- recreated: those were the user's own assignments, not the device's.
+function remoteMapRepair.automationDevices.restore(request)
+  local harness = remoteMapRepair.automationDevices
+  local clone = remoteMapRepair.homeControlAutomation.cloneJson
+  if not blockerActive() then
+    return {
+      ok = false,
+      localOnly = true,
+      error = "home-control device restore refused to run because the cloud blocker is not active"
+    }
+  end
+  local id = type(request) == "table" and request.deviceId or nil
+  if type(id) ~= "string" or id == "" then
+    return {ok = false, localOnly = true, error = "deviceId is required"}
+  end
+  local ignoredLoaded = harness.loadIgnored()
+  local entry = ignoredLoaded[id]
+  if type(entry) ~= "table" then
+    return {
+      ok = true, localOnly = true, noOp = true, restored = false,
+      deviceId = id, removed = {}, references = {}, alsoClears = {}
+    }
+  end
+  local name = type(entry.name) == "string" and entry.name or id
+  local configPath = harness.RESOURCE_DIR .. harness.AUTOMATION_FILE
+  local mapPath = harness.RESOURCE_DIR .. harness.MAP_LIST_FILE
+  local configText, mapText = readFile(configPath), readFile(mapPath)
+  local oldConfig, configError = resourceSnapshot("AutomationConfig")
+  if not oldConfig and configText ~= nil then
+    return {ok = false, localOnly = true, error = configError}
+  end
+
+  local previousIgnoredRaw = readFile(harness.IGNORED_FILE)
+  local ignored = {}
+  for ignoredId, kept in pairs(ignoredLoaded) do
+    if tostring(ignoredId) ~= id then
+      ignored[ignoredId] = kept
+    end
+  end
+  -- The record is the only thing that keeps the bridge plugin from re-adding
+  -- the device, so it must survive every failure below. It is cleared only
+  -- after the device is back in AutomationConfig (restoreIgnored puts it
+  -- back if the write itself fails).
+  local function restoreIgnored()
+    if previousIgnoredRaw == nil then
+      os.remove(harness.IGNORED_FILE)
+    else
+      writeFileAtomic(harness.IGNORED_FILE, previousIgnoredRaw)
+    end
+    harness.ignoredRaw = nil
+    harness.ignoredCache = nil
+  end
+  local function clearIgnored()
+    local cleared, clearError = harness.saveIgnored(ignored)
+    if not cleared then
+      restoreIgnored()
+      return false, "could not clear the recorded removal: " .. tostring(clearError)
+    end
+    return true
+  end
+
+  if not oldConfig then
+    -- No AutomationConfig to put the device into; clearing the record is
+    -- the whole restore, and the next discovery recreates the rest.
+    local cleared, clearError = clearIgnored()
+    if not cleared then
+      return {ok = false, localOnly = true, error = clearError}
+    end
+    return {
+      ok = true, localOnly = true, restored = true, reloaded = false,
+      deviceId = id, name = name, removed = {}, references = {}, alsoClears = {}
+    }
+  end
+  if resources.isAnySyncInProgress() then
+    return {
+      ok = false,
+      localOnly = true,
+      deferred = true,
+      error = "a Harmony sync is in progress; try again when it finishes"
+    }
+  end
+  local devicePresent = type(oldConfig.resource.devices) == "table" and
+    type(oldConfig.resource.devices[id]) == "table"
+  local snapshot = type(entry.device) == "table" and entry.device or nil
+  local changed = not devicePresent and snapshot ~= nil
+  local nextConfig = clone(oldConfig.resource)
+  if changed then
+    -- Build the whole restored config first: an error in here (a bad
+    -- snapshot, a group that cannot be recreated) must not cost the ignore
+    -- record, so the record is still cleared only after the save below.
+    local built, buildError = pcall(function()
+      if type(nextConfig.devices) ~= "table" then
+        nextConfig.devices = {}
+      end
+      local device = clone(snapshot)
+      nextConfig.devices[id] = device
+      -- The bridge entry goes back too when the removal took the last device
+      -- on it, so the plugin finds its gateway again at the next start.
+      local gatewayId = type(device.gatewayId) == "string" and device.gatewayId or
+        (type(entry.gatewayId) == "string" and entry.gatewayId or nil)
+      if gatewayId and type(entry.gateway) == "table" then
+        if type(nextConfig.gateways) ~= "table" then
+          nextConfig.gateways = {}
+        end
+        if type(nextConfig.gateways[gatewayId]) ~= "table" then
+          nextConfig.gateways[gatewayId] = clone(entry.gateway)
+        end
+      end
+      if device.type == "extScene" then
+        if type(nextConfig.scenes2) ~= "table" then
+          nextConfig.scenes2 = {}
+        end
+        if type(entry.scenes2) == "table" then
+          nextConfig.scenes2[id] = clone(entry.scenes2)
+        else
+          nextConfig.scenes2[id] = {name = name, type = "external"}
+        end
+        if type(nextConfig.programs) ~= "table" then
+          nextConfig.programs = {}
+        end
+        if type(entry.program) == "table" then
+          nextConfig.programs[id] = clone(entry.program)
+        else
+          nextConfig.programs[id] = {
+            activityId = id,
+            disabled = false,
+            devices = {id},
+            ["start-end-1"] = {
+              start = {[id] = {on = true}},
+              ["end"] = {[id] = {on = false}},
+              triggers = {}
+            }
+          }
+        end
+      end
+      -- Its recorded group seats first, in the lists they were taken from;
+      -- a group that no longer exists falls back to the stock auto group.
+      local seated = false
+      if type(entry.groups) == "table" and type(nextConfig.groups) == "table" then
+        for _, seat in ipairs(entry.groups) do
+          if type(seat) == "table" and
+              (seat.field == "deviceIds" or seat.field == "sceneIds") then
+            local group = nextConfig.groups[tostring(seat.id or "")]
+            if type(group) == "table" then
+              if type(group[seat.field]) ~= "table" then
+                group[seat.field] = {}
+              end
+              local listed = false
+              for _, member in ipairs(group[seat.field]) do
+                if harness.sameId(member, id) then
+                  listed = true
+                  break
+                end
+              end
+              if not listed then
+                table.insert(group[seat.field], id)
+              end
+              seated = true
+            end
+          end
+        end
+      end
+      if not seated then
+        harness.addToAutoGroup(nextConfig, device, id)
+      end
+    end)
+    if not built then
+      return {
+        ok = false,
+        localOnly = true,
+        error = "could not restore the device into the home-control configuration: " ..
+          tostring(buildError)
+      }
+    end
+  end
+  if not changed then
+    return {
+      ok = true, localOnly = true, restored = true, reloaded = false,
+      deviceId = id, name = name, removed = {}, references = {}, alsoClears = {}
+    }
+  end
+  if not system.isMessageRegistered("config_new") then
+    restoreIgnored()
+    return {
+      ok = false,
+      localOnly = true,
+      error = "Harmony activity engine reload handler is unavailable"
+    }
+  end
+  local function stillCurrent()
+    return not resources.isAnySyncInProgress() and blockerActive()
+  end
+  local function configCurrent()
+    return stillCurrent() and readFile(configPath) == configText
+  end
+  local backupDir = configText and stillCurrent() and
+    remoteMapRepair.backupResources(mapText)
+  if not backupDir then
+    restoreIgnored()
+    return {
+      ok = false,
+      localOnly = true,
+      deferred = not stillCurrent(),
+      error = "could not back up current resources before restoring the home-control device"
+    }
+  end
+  local previousConfigVersion = tonumber(digest.configVersion) or 0
+  local function restoreResources()
+    local configOk = saveResource(
+      "AutomationConfig", oldConfig.resource, oldConfig.etag, oldConfig.hetag, configText)
+    pcall(system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+    restoreIgnored()
+    digest.configVersion = previousConfigVersion
+    pcall(function()
+      digest:saveStateDigest()
+      notifyLocalClients()
+    end)
+    return configOk
+  end
+  local saved, saveError, stale = saveResource(
+    "AutomationConfig", nextConfig, localEtag(), localHetag(), nil, configCurrent)
+  if not saved then
+    if stale then
+      return {ok = false, localOnly = true, deferred = true, error = saveError}
+    end
+    local restored = restoreResources()
+    return {
+      ok = false,
+      localOnly = true,
+      rolledBack = restored and true or false,
+      error = saveError
+    }
+  end
+  -- The device is in AutomationConfig now, so the record that kept the
+  -- bridge plugin from re-adding it can go. If that write fails, put the
+  -- config back too: a record left behind would sweep the restored device
+  -- out again on the next pass.
+  local cleared, clearError = clearIgnored()
+  if not cleared then
+    local restored = restoreResources()
+    return {
+      ok = false,
+      localOnly = true,
+      rolledBack = restored and true or false,
+      error = clearError
+    }
+  end
+  local sent, reloaded = pcall(
+    system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+  if not sent or reloaded ~= true then
+    local restored = restoreResources()
+    return {
+      ok = false,
+      localOnly = true,
+      rolledBack = restored and true or false,
+      error = "Harmony engine rejected the home-control device reload"
+    }
+  end
+  local engineReady = publishLocalRevision()
+  log.notice("codexactivity: restored home-control device " .. tostring(name) ..
+    " (" .. id .. ") [backup: " .. backupDir .. "]")
+  return {
+    ok = true,
+    localOnly = true,
+    restored = true,
+    reloaded = true,
+    deviceId = id,
+    name = name,
+    removed = {},
+    references = {},
+    alsoClears = {},
+    activityEngineReady = engineReady,
+    backupDir = backupDir,
+    configVersion = digest.configVersion
+  }
+end
+
+-- Keep removed devices removed (#504): whenever an ignored device is back
+-- in AutomationConfig -- the Hue plugin re-adds every lamp its bridge
+-- reports at each start and seats it in LIGHTS -- clear it and every
+-- reference again. Runs from the worker loop, so it also catches a plugin
+-- refresh between boots; its own writes land first and the next pass finds
+-- nothing to do. The bridge entry is left in place even when the swept
+-- device was its last: hiding a light is not removing the bridge, and
+-- remove() already handles that case when the user removes the last device
+-- itself. Returns nil when there was nothing to sweep.
+function remoteMapRepair.automationDevices.checkIgnored()
+  local harness = remoteMapRepair.automationDevices
+  if (harness.sweepCooldownTicks or 0) > 0 then
+    harness.sweepCooldownTicks = harness.sweepCooldownTicks - 1
+    return nil
+  end
+  if not blockerActive() then
+    return nil
+  end
+  local ignored = harness.loadIgnored()
+  if next(ignored) == nil then
+    return nil
+  end
+  if resources.isAnySyncInProgress() or
+      not system.isMessageRegistered("config_new") then
+    return nil
+  end
+  local configPath = harness.RESOURCE_DIR .. harness.AUTOMATION_FILE
+  local mapPath = harness.RESOURCE_DIR .. harness.MAP_LIST_FILE
+  local configText, mapText = readFile(configPath), readFile(mapPath)
+  local oldConfig = resourceSnapshot("AutomationConfig")
+  if not oldConfig or type(oldConfig.resource.devices) ~= "table" then
+    return nil
+  end
+  local present = {}
+  for id in pairs(ignored) do
+    if type(oldConfig.resource.devices[id]) == "table" then
+      present[#present + 1] = tostring(id)
+    end
+  end
+  if #present == 0 then
+    return nil
+  end
+  table.sort(present)
+  local function stillCurrent()
+    return not resources.isAnySyncInProgress() and blockerActive()
+  end
+  local function configCurrent()
+    return stillCurrent() and readFile(configPath) == configText
+  end
+  local function mapCurrent()
+    return stillCurrent() and readFile(mapPath) == mapText
+  end
+  local function defer(error)
+    harness.sweepCooldownTicks = 40
+    log.notice("codexactivity: ignored home-control device sweep deferred: " ..
+      tostring(error))
+    return {ok = false, localOnly = true, deferred = true, error = error}
+  end
+  local backupDir = configText and stillCurrent() and
+    remoteMapRepair.backupResources(mapText)
+  if not backupDir then
+    return defer("could not back up current resources before sweeping ignored home-control devices")
+  end
+  local previousConfigVersion = tonumber(digest.configVersion) or 0
+  local clone = remoteMapRepair.homeControlAutomation.cloneJson
+  local nextConfig = clone(oldConfig.resource)
+  local oldMaps = resourceSnapshot("MapList")
+  local nextMaps = oldMaps and clone(oldMaps.resource) or nil
+  local swept = {}
+  for _, id in ipairs(present) do
+    if type(nextConfig.devices) == "table" and
+        type(nextConfig.devices[id]) == "table" then
+      local gatewayId = type(nextConfig.devices[id].gatewayId) == "string" and
+        nextConfig.devices[id].gatewayId or nil
+      local gatewayCopy = gatewayId and type(nextConfig.gateways) == "table" and
+        type(nextConfig.gateways[gatewayId]) == "table" and
+        clone(nextConfig.gateways[gatewayId]) or nil
+      local removed = harness.apply(nextConfig, nextMaps, id)
+      if removed.gateway and gatewayCopy and type(nextConfig.gateways) == "table" then
+        nextConfig.gateways[gatewayId] = gatewayCopy
+      end
+      swept[#swept + 1] = id
+    end
+    keepAlive()
+  end
+  local mapsChanged = nextMaps ~= nil and not sameValue(oldMaps.resource, nextMaps)
+  local function restore()
+    local configOk = saveResource(
+      "AutomationConfig", oldConfig.resource, oldConfig.etag, oldConfig.hetag, configText)
+    local mapsOk = not mapsChanged or saveResource(
+      "MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag, mapText)
+    pcall(system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+    digest.configVersion = previousConfigVersion
+    pcall(function()
+      digest:saveStateDigest()
+      notifyLocalClients()
+    end)
+    return configOk and mapsOk
+  end
+  local function fail(error, rolledBack)
+    harness.sweepCooldownTicks = 40
+    log.notice("codexactivity: ignored home-control device sweep failed: " ..
+      tostring(error))
+    return {
+      ok = false, localOnly = true, rolledBack = rolledBack and true or false,
+      error = error
+    }
+  end
+  local saved, saveError, stale = saveResource(
+    "AutomationConfig", nextConfig, localEtag(), localHetag(), nil, configCurrent)
+  if not saved then
+    if stale then
+      return defer(saveError)
+    end
+    return fail(saveError, restore())
+  end
+  if mapsChanged then
+    tokenCounter = tokenCounter + 1
+    saved, saveError, stale = saveResource(
+      "MapList", nextMaps, localEtag(), localHetag(), nil, mapCurrent)
+    if not saved then
+      if stale then
+        return defer(saveError)
+      end
+      return fail(saveError, restore())
+    end
+  end
+  local sent, reloaded = pcall(
+    system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+  if not sent or reloaded ~= true then
+    return fail("Harmony engine rejected the home-control device reload", restore())
+  end
+  local engineReady = publishLocalRevision()
+  log.notice("codexactivity: kept removed home-control device(s) " ..
+    table.concat(swept, ", ") ..
+    " out after a bridge re-discovery [backup: " .. backupDir .. "]")
+  return {
+    ok = true,
+    localOnly = true,
+    removed = swept,
+    reloaded = true,
     activityEngineReady = engineReady,
     backupDir = backupDir,
     configVersion = digest.configVersion
@@ -8517,6 +9937,23 @@ function remoteMapRepair.activitySteps.fireCommands(original)
   return function(commandsList, devices, params, protocols, args)
     if type(original) ~= "function" or type(commandsList) ~= "table" then
       return original(commandsList, devices, params, protocols, args)
+    end
+    -- #464: stock's leave pass (and its sequence pass) calls fireCommandsList
+    -- with no protocols, so a network device's sendIpCommand gets
+    -- protocol=nil and ipmanager drops the command ("no matching plugin
+    -- found") instead of rendering its ControlSection. IR and Bluetooth
+    -- never read the protocol, which is why only transport-64 devices
+    -- (Home Assistant, Android TV, webOS, ...) lost their end steps while IR
+    -- end steps and every start step worked. Dispatch a protocols-less call
+    -- exactly like a start: the engine account's protocols, captured at
+    -- config load, else the last table a caller handed us (a start always
+    -- precedes the leave pass that ends it).
+    if protocols ~= nil then
+      remoteMapRepair.activitySteps.lastProtocols = protocols
+    elseif type(engineAccount) == "table" and type(engineAccount.protocols) == "table" then
+      protocols = engineAccount.protocols
+    else
+      protocols = remoteMapRepair.activitySteps.lastProtocols
     end
     if params ~= nil then
       -- Button-press path: stock fires one command and returns. Pass the
@@ -8964,7 +10401,9 @@ end
 function remoteMapRepair.trackedState.prune()
   local ts = remoteMapRepair.trackedState
   local devices = ts.liveDevices()
-  if not devices then
+  if not devices or next(devices) == nil then
+    -- An empty table is a not-yet-loaded account, not a hub with no
+    -- devices: pruning against it would forget every saved input.
     return
   end
   for id in pairs(ts.tracked) do
@@ -9093,7 +10532,15 @@ function remoteMapRepair.trackedState.status()
   ts.load()
   local out = {}
   local devices = ts.liveDevices()
-  if not devices then
+  if not devices or next(devices) == nil then
+    -- No device table has been handed over yet: on the usual boot order
+    -- the engine loads its devices before this plugin starts, so neither
+    -- capture fires until the next config reload. The file's entries are
+    -- the belief restored into each device before its first state command,
+    -- so they are the answer until then (#307).
+    for id, entry in pairs(ts.tracked) do
+      out[id] = entry[ts.stateId]
+    end
     return out
   end
   for id, device in pairs(devices) do
@@ -9125,8 +10572,26 @@ function remoteMapRepair.trackedState.set(request)
     return {ok = false, localOnly = true, error = "value must be the name of an input"}
   end
   local devices = ts.liveDevices()
-  if not devices then
-    return {ok = false, localOnly = true, error = "the hub's engine has not loaded its devices yet"}
+  if not devices or next(devices) == nil then
+    -- No device table has been handed over yet (the usual boot order, see
+    -- status()): there is no live object to validate or set, so the
+    -- correction is recorded in the file only. It is put on the device
+    -- before its first state command, and dropped there if the device
+    -- turns out to have no such input. Deliberately not marked restored:
+    -- the live object still holds its old belief until that restore.
+    ts.load()
+    ts.tracked[id] = {[ts.stateId] = value}
+    ts.persist()
+    log.notice("codexactivity: device " .. id .. " is now tracked on " .. value ..
+      " (saved for the next activity start, nothing sent)")
+    return {
+      ok = true,
+      localOnly = true,
+      deviceId = id,
+      state = ts.stateId,
+      value = value,
+      sent = false
+    }
   end
   local device = devices[id]
   if type(device) ~= "table" then
@@ -9251,6 +10716,13 @@ local function start()
   end
   stopRequested = false
   installHomeControlHooks()
+  -- Before the call logging, which wraps what this installs.
+  local ipSendOk, ipSendInstalled = pcall(HA_FAMILY.ipSend.install)
+  if not ipSendOk then
+    log.notice("codexactivity: network device send path failed:", tostring(ipSendInstalled))
+  elseif ipSendInstalled then
+    log.notice("codexactivity: network device send path installed for this firmware")
+  end
   local haLogOk, haLogInstalled = pcall(HA_FAMILY.callLog.install)
   if not haLogOk then
     -- Warnings and errors write crash logs on the hub.

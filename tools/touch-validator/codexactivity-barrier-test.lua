@@ -144,9 +144,11 @@ check("an oversleeping blockingSleep still ends by the clock",
   "clock=" .. clock .. " limit=" .. tostring(limitMs))
 
 -- codex_webui's whole-transaction wait, read from its source, must leave room
--- for the resource writes and the engine reload on top of this wait.
+-- for the resource writes and the engine reload on top of this wait. The poll
+-- loop that holds that budget lives in offline_writer_request_sized(); the
+-- plain offline_writer_request() is the wrapper that passes it the usual cap.
 local source = assert(io.open(repoRoot .. "/payload/source/webui/engine.c", "rb")):read("*a")
-local body = source:match("int offline_writer_request%((.-)\nout:")
+local body = source:match("int offline_writer_request_sized%((.-)\nout:")
 local attempts = body and tonumber(body:match("attempt < (%d+);"))
 local stepMs = body and tonumber(body:match("usleep%((%d+) %* 1000%)"))
 local webuiMs = attempts and stepMs and attempts * stepMs

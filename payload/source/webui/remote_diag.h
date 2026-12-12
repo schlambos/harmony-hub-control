@@ -1,0 +1,156 @@
+#ifndef WEBUI_REMOTE_DIAG_H
+#define WEBUI_REMOTE_DIAG_H
+
+/*
+ * Remote setup diagnostics (#422, #380, #278): the pure part. Nothing here
+ * opens a file, forks or talks to the hub, so the unit tests and the fuzz
+ * target link it alone. routes_remote_diag.c reads the hub's files, runs the
+ * live capture and sends the answer.
+ *
+ *   rdiag_redact / rdiag_line_wanted   what a capture keeps and how it is masked
+ *   rdiag_*_parse                      the hub's saved provisioning state
+ *   rdiag_scan_capture                 what a captured log shows happened
+ *   rdiag_classify                     the plain-English verdict
+ */
+
+#include <stddef.h>
+
+/* A captured line is cut to this many bytes after masking. */
+#define RDIAG_MAX_LINE 400
+/* The longest raw line looked at; the rest of a longer one is dropped. */
+#define RDIAG_RAW_LINE 1024
+
+/* Masks the private parts of one log line into out (always NUL-terminated,
+   never longer than outlen) and returns the length written. Masked: emails,
+   Wi-Fi names and passphrases, MAC addresses, IP addresses other than
+   loopback, account, remote and hub ids, tokens, webhook ids and URLs, and a
+   remote's serial number. The words present, missing, absent, unset, true and
+   false after an id key are the hub's own labels and are kept: the verdict
+   reads them. */
+size_t rdiag_redact(const char *in, char *out, size_t outlen);
+
+/* 1 when a capture keeps this line: the remote's setup and sync traffic, the
+   hub's own notes about it, and the radio's pairing and link events. The
+   routine status poll (connect.statedigest?get) and rf.info are dropped. */
+int rdiag_line_wanted(const char *line);
+
+enum rdiag_tri { RDIAG_UNKNOWN = -1, RDIAG_NO = 0, RDIAG_YES = 1 };
+
+/* provision/preferences "mode", and the same label in the hub's own notes. */
+enum rdiag_mode {
+    RDIAG_MODE_UNSEEN = 0,
+    RDIAG_MODE_NUMERIC_3,
+    RDIAG_MODE_STRING_3,
+    RDIAG_MODE_UNSET,
+    RDIAG_MODE_OTHER
+};
+
+enum rdiag_discovery {
+    RDIAG_DISCOVERY_UNSEEN = 0,
+    RDIAG_DISCOVERY_STOCK,
+    RDIAG_DISCOVERY_CUSTOM,
+    RDIAG_DISCOVERY_MISSING
+};
+
+/* The hub's saved state, read without ever keeping a credential or an id. */
+struct rdiag_static {
+    int prefs_read;                /* provision/preferences was readable */
+    int mode;                      /* enum rdiag_mode */
+    int account_id;                /* RDIAG_YES present, RDIAG_NO missing */
+    int discovery;                 /* enum rdiag_discovery */
+    int digest_read;               /* statedigest was readable */
+    int setup_complete;            /* statedigest isSetupComplete: tri-state */
+    int digest_mode;               /* enum rdiag_mode, from statedigest */
+    int digest_account_id;         /* tri-state */
+    int digest_discovery;          /* enum rdiag_discovery */
+    int context_present;           /* Context.json exists */
+    int context_indexed;           /* index.json lists Context */
+    int setup_session_type0;       /* Context SetupSession.Type == 0, tri-state */
+    int remotes_read;              /* rf.info answered */
+    int screen_remotes;            /* paired remotes with a screen (EquadID 16417) */
+};
+
+void rdiag_static_init(struct rdiag_static *s);
+void rdiag_prefs_parse(const char *text, struct rdiag_static *s);
+void rdiag_digest_parse(const char *text, struct rdiag_static *s);
+void rdiag_context_parse(const char *text, struct rdiag_static *s);
+int rdiag_index_has_context(const char *text);
+/* Counts the paired remotes with a screen in hal's rf.info reply; -1 when the
+   reply is not a successful one. */
+int rdiag_rfinfo_screen_remotes(const char *reply);
+/* "stock", "custom" or "missing" for a discovery server address. */
+int rdiag_discovery_kind(const char *uri);
+
+/* What a captured log shows. Order numbers are the line number of the last
+   time the thing happened, so "after" can be told. */
+struct rdiag_events {
+    int lines;
+    int asked;                     /* the remote asked for getProvisionInfo */
+    int ask_at;
+    int answered;                  /* the hub answered it with 200 */
+    int provision_reply;           /* the last getProvisionInfo reply code, 0 none */
+    int provision_mode;            /* enum rdiag_mode in the last answer */
+    int digest_seen;               /* statedigest answers to the remote */
+    int digest_absent;             /* the last one had no digest */
+    int digest_mode;               /* enum rdiag_mode */
+    int digest_account_id;         /* tri-state: present / missing */
+    int digest_discovery;          /* enum rdiag_discovery */
+    int digest_complete;           /* tri-state: isSetupComplete */
+    int digest_reply;              /* the last reply code, 0 none */
+    int session_seen;
+    int session_complete;          /* tri-state */
+    char session_reason[96];
+    int sync_started;              /* the remote began pulling resources */
+    int sync_at;
+    int sync_end;                  /* the remote ended its sync */
+    int end_at;
+    int fetch_failed;              /* requests the hub could not serve or answered with an error */
+    int fail_at;
+    char failed_what[64];          /* the first thing that failed */
+    int link_loss;
+    int link_established;
+    int pairing_completed;
+    int pairing_failed;
+};
+
+void rdiag_events_init(struct rdiag_events *e);
+void rdiag_scan_capture(const char *text, struct rdiag_events *e);
+
+enum rdiag_capture_state {
+    RDIAG_CAP_NONE = 0,            /* no capture was run since the hub started */
+    RDIAG_CAP_RUNNING,
+    RDIAG_CAP_DONE                 /* stopped, timed out, full or ended */
+};
+
+struct rdiag_verdict {
+    const char *code;              /* stable: the web UI and the tests key on it */
+    const char *title;
+    char detail[640];              /* plain English: what it means and what to do */
+};
+
+/* The verdict codes. */
+#define RDIAG_V_READY "ready"
+#define RDIAG_V_NO_SCREEN_REMOTE "no_screen_remote"
+#define RDIAG_V_HUB_STATE_INVALID "hub_state_invalid"
+#define RDIAG_V_WAITING "waiting"
+#define RDIAG_V_WAITING_FOR_SYNC "waiting_for_sync"
+#define RDIAG_V_SYNCING "syncing"
+#define RDIAG_V_NEVER_ASKED "never_asked"
+#define RDIAG_V_STOPPED_BEFORE_SYNC "stopped_before_sync"
+#define RDIAG_V_ACCOUNT_CONFLICT "account_conflict"
+#define RDIAG_V_FETCH_FAILED "fetch_failed"
+#define RDIAG_V_SYNC_UNFINISHED "sync_unfinished"
+#define RDIAG_V_COMPLETED "completed"
+
+void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
+        int capture_state, struct rdiag_verdict *v);
+
+/* One run over a capture: scan, then classify. The fuzz target's entry. */
+void rdiag_diagnose_text(const char *capture, const struct rdiag_static *s,
+        int capture_state, struct rdiag_events *e, struct rdiag_verdict *v);
+
+/* The one request this route takes: {"action":"start"|"stop","restart":bool}.
+   0 and *action set to 1 (start) or 2 (stop), else -1. */
+int rdiag_parse_request(const char *body, int *action, int *restart);
+
+#endif /* WEBUI_REMOTE_DIAG_H */

@@ -62,8 +62,9 @@ Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
   same tab opens a package made with
   `tools/catalog/harmony_catalog.py` (see
   [its README](../tools/catalog/README.md)).
-- **Update hub…** and **Reinstall / repair hub software…** over SSH are
-  described in [INSTALL.md](INSTALL.md#updating).
+- **Update hub…** (in the desktop app's Settings window) and
+  **Reinstall / Repair Hub Software…** (in that window and in the app's
+  menu) over SSH are described in [INSTALL.md](INSTALL.md#updating).
 
 Limits:
 - Reuse, don't rewrite: the UI is the existing bundle, built by
@@ -186,8 +187,8 @@ refused.
 | PKCE | 48 random bytes → base64url verifier; S256 challenge; 24-byte state |
 | Authorize | `accounts.logi.com/identity/oauth2/authorize`, `scope=openid`, `redirect_uri=com.logitech.harmony://lidsoauth` |
 | Code exchange, refresh | `POST accounts.logi.com/identity/oauth2/token`, form-encoded |
-| Harmony session | `POST lb-svcs…/Security.svc/json2/signin` with `{access_token,id_token}` and the bearer → `AccountId` |
-| Operation table | `POST cf-svcs…/Discovery.svc/json/GetJsonOperations` `{"clientTypeId":"Redbull 1.0"}`, cached for the session; addresses moved to `lb-svcs` as the helper does |
+| Harmony session | `POST svcs…/Security.svc/json2/signin` with `{access_token,id_token}` and the bearer → `AccountId` |
+| Operation table | `POST cf-svcs…/Discovery.svc/json/GetJsonOperations` `{"clientTypeId":"Redbull 1.0"}`, cached for the session; addresses used as Discovery hands them out (`svcs…` today) |
 | Model check (anonymous) | `GET svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchDevice/manf/<m>/model/<n>/iface/IR` → found or not, and the canonical spelling |
 | Search | `DeviceManager/SearchGlobalDevices` (json2) `{manufacturer, modelNumber, deviceType:0, searchType:2, maxResults:50}` |
 | Download | `GetGlobalDevices([id])`, then `GetGlobalLanguageCommands({globalLanguageVersionId:{Value}})`, then the account's `UserAccountDirector/ProtocolList` filtered to the protocols the device's KeyCodes need |
@@ -196,6 +197,13 @@ refused.
 Session handling follows `ensure_session`. It tries the saved tokens first,
 then one silent refresh, and only then asks the user to sign in. A refused
 catalog call ("Access is denied") gets one refresh-and-retry, never a loop.
+
+Catalog hosts (#470): `lb-svcs.myharmony.com` no longer resolves to any
+address. Requests use the host Discovery hands out (`svcs…` today) first,
+then the other Logitech catalog hosts (`cf-svcs…`, then `lb-svcs…` last),
+falling through only on transport failures; if no host answers, the app says
+plainly that Logitech has switched off the service used to fetch device
+codes.
 
 Etiquette, as for the helper:
 - The Logitech account is changed only when the device needs an IR protocol
@@ -380,20 +388,23 @@ bundle copy, catalog package or token is ever committed.
 - Update checks happen only if you choose "Check daily" (asked once) or
   click Check now / File → Check for Updates… (Windows/Linux) or
   Melodious → Check for Updates… (macOS). A check is one request
-  to `api.github.com/repos/schlambos/harmony-hub-control/releases`, which
+  to `api.github.com/repositories/1313194597/releases`, which
   shows GitHub your IP address and the app's version, plus
   `GET /api/version` on your hub. Nothing downloads until you choose
   an update. On macOS, Install and Restart fetches the matching zip and
   `SHA256SUMS.txt` from that release (redirects only within GitHub).
   Windows opens the release page for a new installer; Linux source users
-  update their checkout. Turn checks off in Settings → Updates.
-- **Update hub…** (Settings → Updates, when a newer hub release is out)
+  update their checkout. Turn checks off in the desktop app's Settings
+  window (Settings… in the Melodious menu on macOS or the File menu on
+  Windows/Linux), under Updates.
+- **Update hub…** (in that Settings window, when a newer hub release is out)
   downloads `melodious-hub-<v>.zip` and `SHA256SUMS.txt` from that release.
   It then talks to your hub over SSH with `~/.ssh/harmony_owner_*`, the
   installer's key, using your `~/.ssh/known_hosts`. Nothing about the update
   goes anywhere but GitHub and your hub.
-- **Reinstall / repair hub software…** (Settings → Updates and the menu,
-  whatever version the hub runs) does the same from a source you pick: the
+- **Reinstall / Repair Hub Software…** (in that Settings window and in the
+  Melodious menu on macOS or the File menu on Windows/Linux, whatever
+  version the hub runs) does the same from a source you pick: the
   latest GitHub release, downloaded and checked the same way, or a
   `melodious-hub-<v>.zip` on this computer, which is read locally and
   downloads nothing.

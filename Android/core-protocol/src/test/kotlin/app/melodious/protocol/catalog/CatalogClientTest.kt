@@ -59,20 +59,26 @@ class CatalogClientTest {
     private val fixtures = loadCatalogFixtures()
 
     @Test
-    fun `parseOperations keeps valid entries, swaps hosts, and builds endpoints`() {
+    fun `parseOperations keeps valid entries, uses Discovery hosts as given, and builds endpoints`() {
         val ops = parseOperations(fixture(fixtures, "discovery"))
         assertEquals(4, ops.size)
         val search = ops.getValue(SEARCH_OPERATION)
         assertEquals(
-            "https://cf-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices",
+            "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices",
             search.endpoint(json2 = true),
         )
         assertEquals(
-            "https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices",
+            "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices",
             loadBalancerAddress(search.endpoint(json2 = true)),
         )
         assertEquals(
-            "https://cf-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json/SearchGlobalDevices",
+            "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices",
+            preferredCatalogAddress(
+                "https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices"
+            ),
+        )
+        assertEquals(
+            "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json/SearchGlobalDevices",
             search.endpoint(),
         )
     }
@@ -122,7 +128,7 @@ class CatalogClientTest {
         assertEquals(5, (commands as JsonArray).size)
         val commandUrl = posts.last().first
         assertEquals(
-            "https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json/GetGlobalLanguageCommands",
+            "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json/GetGlobalLanguageCommands",
             commandUrl,
         )
         val body = posts.last().second as JsonObject

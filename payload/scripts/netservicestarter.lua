@@ -128,6 +128,25 @@ local function cloudBlockerEnabled()
   return not (value == "0" or value == "off" or value == "false" or value == "disabled" or value == "allow" or value == "allowed")
 end
 
+-- A bare host name (no scheme), as socket.dns.toip is given it: lower-cased,
+-- with the root label's trailing dot dropped, since "myharmony.com." and
+-- "myharmony.com" are the same name to a resolver.
+local function isCloudHostName(host)
+  if type(host) ~= "string" or host == "" then
+    return false
+  end
+  host = string.lower(host)
+  if string.sub(host, -1) == "." then
+    host = string.sub(host, 1, -2)
+  end
+  for _, pattern in ipairs(CLOUD_HOST_PATTERNS) do
+    if string.find(host, pattern) then
+      return true
+    end
+  end
+  return false
+end
+
 -- Stock tasks (discovery, TimeManager, crashlog) keep calling Logitech over
 -- HTTPS. Behind the blocker those calls can die inside the TLS client with
 -- "bad argument #1 to '?' (table expected, got number)" and kill the task,
@@ -136,16 +155,7 @@ end
 -- works.http table, so patching it covers every stock caller.
 local function isCloudHost(url)
   local host = type(url) == "string" and string.match(url, "^%a+://([^/:]+)")
-  if not host then
-    return false
-  end
-  host = string.lower(host)
-  for _, pattern in ipairs(CLOUD_HOST_PATTERNS) do
-    if string.find(host, pattern) then
-      return true
-    end
-  end
-  return false
+  return isCloudHostName(host)
 end
 
 -- Offline time zone. The activity engine takes its UTC offset (schedules,
@@ -412,6 +422,67 @@ local function installCloudHttpGuard()
   end
   http.__codexCloudGuard = true
   log.notice("codex cloud HTTP guard installed")
+end
+
+-- The HTTP guard only sees a URL. Stock code can also ask for a Logitech host
+-- by name, without any URL: works/socket.lua's dns.toip/resolveip parks the
+-- calling task on system.dnsQueue + system.yieldSocketRecv for up to
+-- DNS_POLL_TIMEOUT (60 s) waiting for a resolver that may never answer.
+-- socket.dns is the shared LuaSocket dns table works/socket.lua writes its own
+-- toip/resolveip onto, so patching it here refuses any cloud-name lookup
+-- before it is queued, with the same clean failure the HTTP guard returns.
+-- common.isInternetAvailable() is handled separately by
+-- installOfflineInternetCheck() so LAN callers (Hue, Roku, Hunter Douglas,
+-- ipmanager) still see working Wi-Fi as available without any DNS dependency.
+local function installCloudDnsGuard()
+  local dns = socket.dns
+  if type(dns) ~= "table" or dns.__codexCloudDnsGuard then
+    return
+  end
+  for _, name in ipairs({"toip", "resolveip"}) do
+    local stock = dns[name]
+    if type(stock) == "function" then
+      dns[name] = function(hostname, ...)
+        if isCloudHostName(hostname) and cloudBlockerEnabled() then
+          log.notice("codex cloud blocker refused dns lookup", tostring(hostname))
+          return nil, "host not found"
+        end
+        return stock(hostname, ...)
+      end
+    end
+  end
+  dns.__codexCloudDnsGuard = true
+  log.notice("codex cloud DNS guard installed")
+end
+
+-- works/http.lua's asyncRequest calls the raw socket.http request it captured
+-- when it loaded, not the works.http.request the guard above wraps, so an
+-- async request to a cloud host went straight to the network. Nothing on an
+-- installed hub calls it with the blocker on (only pubnub does, and the
+-- blocker stops pubnub from starting), but the hole is real: refuse it here
+-- too, answering the way works/http.lua's own failure path does, from a task,
+-- so an onFail callback still runs asynchronously.
+local function installCloudAsyncHttpGuard()
+  if type(http.asyncRequest) ~= "function" or http.__codexCloudAsyncGuard then
+    return
+  end
+  local asyncRequest = http.asyncRequest
+  http.asyncRequest = function(request, body)
+    local url = type(request) == "table" and request.url or request
+    if isCloudHost(url) and cloudBlockerEnabled() then
+      log.notice("codex cloud blocker refused", tostring(url))
+      local onFail = type(request) == "table" and request.onFail
+      if type(onFail) == "function" then
+        system.addTask("asyncRequest-refused", function()
+          onFail("host not found")
+        end)
+      end
+      return true
+    end
+    return asyncRequest(request, body)
+  end
+  http.__codexCloudAsyncGuard = true
+  log.notice("codex cloud async HTTP guard installed")
 end
 
 -- Stock tasks/connectserver/core/utils.lua:broadcastEvent uses
@@ -1066,7 +1137,32 @@ end
 -- * favorite channel logos: content-image://1.0/image/<uuid>.png;maxX=..;maxY=..
 --   (a dialPositions "image" in CD_<deviceId>.json), stored as ci_<uuid>.png.
 --   One stored logo answers every requested size.
-local REMOTE_IMAGE_MAX_BYTES = 512 * 1024
+-- A screen remote pulls pictures at about 7 KB/s, one at a time, and
+-- re-downloads every one on each sync (#463). Serving must not starve
+-- /usr/bin/watchdog (15 s without a tickle reboots the hub): the picture is
+-- read in chunks with a tickle and a yield between them, and anything over
+-- 64 KiB is not sent at all — at 7 KB/s that is about 9 s of transfer, well
+-- inside the watchdog even if the send itself then blocks. Pictures the
+-- hub stores now (backgrounds, icons, logos) are far smaller.
+local REMOTE_IMAGE_MAX_BYTES = 64 * 1024
+local REMOTE_IMAGE_READ_CHUNK = 8 * 1024
+
+local function remoteImageKeepAlive()
+  if type(system) == "table" then
+    if type(system.tiggleWatchDog) == "function" then
+      pcall(system.tiggleWatchDog)
+    end
+    -- The task sandbox has no `coroutine` global: works/sandbox.lua gives
+    -- tasks only a few names, and system.yield() is the API it provides for
+    -- yielding. This handler runs in a luaworks task like stock socket and
+    -- netlink code, so call it directly (as line 2844 already does) rather
+    -- than testing coroutine.running(), which would raise a nil-global error
+    -- the moment a picture is served and take the task down.
+    if type(system.yield) == "function" then
+      pcall(system.yield)
+    end
+  end
+end
 
 local function remoteImageName(uri)
   local name = string.match(uri, "^https?://[^/]+/UserImages/%d+/([%w_%-]+)%.png$") or
@@ -1101,11 +1197,23 @@ local function localRemoteImage(cmd, uri, imageName)
     return nil
   end
   f:seek("set", 0)
-  local bytes = f:read("*a")
+  local chunks, readBytes = {}, 0
+  while readBytes < size do
+    local chunk = f:read(math.min(REMOTE_IMAGE_READ_CHUNK, size - readBytes))
+    if not chunk or #chunk == 0 then
+      f:close()
+      return nil
+    end
+    chunks[#chunks + 1] = chunk
+    readBytes = readBytes + #chunk
+    remoteImageKeepAlive()
+  end
   f:close()
-  if not bytes or #bytes ~= size then
+  local bytes = table.concat(chunks)
+  if #bytes ~= size then
     return nil
   end
+  remoteImageKeepAlive()
   log.notice("codex offline guard served local remote image", imageName, size)
   return connectUtils.createResponse(cmd, "200", "OK", {
     code = "200",
@@ -1348,6 +1456,115 @@ local function keepActivityConfirmations(params)
     return nil
   end
   log.notice("codex kept activity confirmation for", table.concat(changed, ", "))
+  return etag, hetag
+end
+
+-- The remote records its own choices (12/24-hour clock, brightness, screen
+-- timeout and the like) by PUTting the whole Settings resource with one of
+-- them changed. Keep those
+-- entries locally, or every wake-and-sync re-serves the hub's old values
+-- and the choices never stick: TwelveHourClock (3) since #446, and
+-- ScreenBrightness (4), ScreenTimeout (5), ScreenLockFlag (11), EditLock
+-- (12), KeyBrightness (13), AccelFlag (16) and TimeZoneFlag (17) since
+-- #473. The rest of the put is still discarded, so a stale remote snapshot
+-- cannot clobber hub-side writers (the web background commit):
+-- UserImages (1) and BackgroundImage (2) are the hub's, and IsWiFiEnabled
+-- (6) stays out too. Settings is the hub's one shared copy for every
+-- screen remote, so the last put wins for all of them. Like
+-- keepActivityConfirmations: no offline queue and no hub-sync-conflict
+-- broadcast (stock's mode-3 put queues a backend PUT whose drain would
+-- abort the next offline sync), and nothing is saved while a sync runs
+-- (saveResource would land in the sync's tmp folder). The reply carries
+-- the new etag and hetag, so the remote records the stored version and
+-- the next sync serves it back without another put. Returns the new etag
+-- and hetag when a stored choice changed.
+local function keepRemoteOwnSettings(params)
+  local ownSettings = {
+    TwelveHourClock = 3,
+    ScreenBrightness = 4,
+    ScreenTimeout = 5,
+    ScreenLockFlag = 11,
+    EditLock = 12,
+    KeyBrightness = 13,
+    AccelFlag = 16,
+    TimeZoneFlag = 17,
+  }
+  local function ownEntry(settings, name)
+    if type(settings) ~= "table" or type(settings.Settings) ~= "table" then
+      return nil
+    end
+    for _, entry in ipairs(settings.Settings) do
+      if type(entry) == "table" and entry.Name == name and
+          (entry.SettingId == nil or tonumber(entry.SettingId) == ownSettings[name]) then
+        return entry
+      end
+    end
+    return nil
+  end
+  -- The one value a put may set this entry to, or nil when the put holds
+  -- nothing usable for it. The clock stays strict ("true"/"false" only,
+  -- as since #412); the other choices are short plain tokens the remote
+  -- itself wrote, so any printable string of at most 64 bytes is kept.
+  local function usableValue(name, entry)
+    if not entry or type(entry.Values) ~= "table" or #entry.Values ~= 1 then
+      return nil
+    end
+    local value = entry.Values[1]
+    if type(value) ~= "string" or value == "" or #value > 64 or
+        string.find(value, "%c") then
+      return nil
+    end
+    if name == "TwelveHourClock" and value ~= "true" and value ~= "false" then
+      return nil
+    end
+    return value
+  end
+  if resMgr.isAnySyncInProgress() then
+    return nil
+  end
+  local body = params.resource
+  if type(body) == "string" then
+    local ok, decoded = pcall(json.decode, body)
+    body = ok and decoded or nil
+  end
+  local status, _, current = resMgr.getResource("Settings")
+  if tostring(status or "") ~= "200" then
+    return nil
+  end
+  local changed = {}
+  for name in pairs(ownSettings) do
+    local value = usableValue(name, ownEntry(body, name))
+    if value ~= nil then
+      local localEntry = ownEntry(current, name)
+      if localEntry then
+        if not (type(localEntry.Values) == "table" and #localEntry.Values == 1 and
+            localEntry.Values[1] == value) then
+          localEntry.Values = { value }
+          changed[#changed + 1] = name
+        end
+      else
+        localEntry = {}
+        for key, field in pairs(ownEntry(body, name)) do
+          localEntry[key] = field
+        end
+        localEntry.Values = { value }
+        current.Settings[#current.Settings + 1] = localEntry
+        changed[#changed + 1] = name
+      end
+    end
+  end
+  if #changed == 0 then
+    return nil
+  end
+  local etag = newResourceEtag()
+  local hetag = tostring((tonumber(resMgr.getHubEtag("Settings")) or 0) + 1)
+  local ok, detail = resMgr.saveResource("application/json", etag, current, "Settings", nil, hetag)
+  if not ok then
+    log.notice("codex could not keep remote settings:", tostring(detail))
+    return nil
+  end
+  table.sort(changed)
+  log.notice("codex kept remote settings", table.concat(changed, ", "))
   return etag, hetag
 end
 
@@ -1620,19 +1837,57 @@ local function provisionModeLabel(mode)
   return "invalid"
 end
 
+local function replyCodeText(reply)
+  local data = type(reply) == "table" and reply.data or nil
+  local code = type(data) == "table" and data.errorCode or nil
+  local codeText = (type(code) == "number" or type(code) == "string") and tostring(code) or ""
+  if not codeText:match("^%d%d%d$") and not codeText:match("^%d%d%d%.%d$") then
+    return "none"
+  end
+  return codeText
+end
+
 local function logProvisionReply(reply)
   local data = type(reply) == "table" and reply.data or nil
   local body = type(data) == "table" and data.body or nil
   local mode = type(body) == "table" and body.mode or nil
-  local code = type(data) == "table" and data.errorCode or nil
-  local codeText = (type(code) == "number" or type(code) == "string") and tostring(code) or ""
-  if not codeText:match("^%d%d%d$") and not codeText:match("^%d%d%d%.%d$") then
-    codeText = "none"
-  end
   -- getProvisionInfo sends mode; the remote checks isSetupComplete in the
   -- statedigest before syncing. Log the current flag without adding it to the reply.
   log.notice("codexactivity: getProvisionInfo ltcp mode=" .. provisionModeLabel(mode) ..
-    " isSetupComplete=" .. setupCompleteLabel() .. " replyCode=" .. codeText)
+    " isSetupComplete=" .. setupCompleteLabel() .. " replyCode=" .. replyCodeText(reply))
+end
+
+-- A screen remote compares the hub's statedigest against its own stored
+-- provisioning (accountId, discoveryServer, and a numeric mode 3) and shows
+-- "An account conflict between your Harmony Remote and hub has been detected"
+-- when they differ (#380). Log the three things it compares, never their
+-- values: an account id and a discovery URI are the hub's own credentials.
+local function logStateDigestReply(reply)
+  local data = type(reply) == "table" and reply.data or nil
+  local digest = type(data) == "table" and data.body or nil
+  if type(digest) == "string" then
+    local ok, decoded = pcall(json.decode, digest)
+    digest = ok and decoded or nil
+  end
+  if type(digest) ~= "table" then
+    log.notice("codexactivity: statedigest ltcp digest=absent replyCode=" .. replyCodeText(reply))
+    return
+  end
+  local accountId = digest.accountId
+  local accountLabel = "missing"
+  if type(accountId) == "number" or (type(accountId) == "string" and accountId ~= "") then
+    accountLabel = "present"
+  end
+  local discovery = tostring(digest.discoveryServer or "")
+  local discoveryLabel = "missing"
+  if discovery ~= "" then
+    discoveryLabel = discovery:match("/Discovery/Discovery%.svc$") and "stock" or "custom"
+  end
+  local complete = digest.isSetupComplete
+  local completeLabel = type(complete) == "boolean" and tostring(complete) or setupCompleteLabel()
+  log.notice("codexactivity: statedigest ltcp mode=" .. provisionModeLabel(digest.mode) ..
+    " accountId=" .. accountLabel .. " discoveryServer=" .. discoveryLabel ..
+    " isSetupComplete=" .. completeLabel .. " replyCode=" .. replyCodeText(reply))
 end
 
 local function setupSessionReason()
@@ -1678,15 +1933,19 @@ end
 local function installProvisionLogging()
   if type(engine.processMessage) == "function" and not engine.__codexProvisionLog then
     local original = engine.processMessage
-    local function observeReply(...)
+    local function observeReply(logger, ...)
       local _, reply = ...
-      pcall(logProvisionReply, reply)
+      pcall(logger, reply)
       return ...
     end
     engine.processMessage = function(message, ...)
-      if type(message) == "table" and message.transport == "ltcp" and
-          type(message.cmd) == "string" and message.cmd:lower() == "setup.account?getprovisioninfo" then
-        return observeReply(original(message, ...))
+      if type(message) == "table" and message.transport == "ltcp" and type(message.cmd) == "string" then
+        local cmd = message.cmd:lower()
+        if cmd == "setup.account?getprovisioninfo" then
+          return observeReply(logProvisionReply, original(message, ...))
+        elseif cmd == "connect.statedigest?get" then
+          return observeReply(logStateDigestReply, original(message, ...))
+        end
       end
       return original(message, ...)
     end
@@ -1756,6 +2015,12 @@ local function offlineResourcePut(cmd, verb, params)
   end
   if resourceName == "ActivityList" then
     local keptEtag, keptHetag = keepActivityConfirmations(params)
+    if keptEtag then
+      etag, hetag = keptEtag, keptHetag
+    end
+  end
+  if resourceName == "Settings" then
+    local keptEtag, keptHetag = keepRemoteOwnSettings(params)
     if keptEtag then
       etag, hetag = keptEtag, keptHetag
     end
@@ -1896,8 +2161,144 @@ local function consumeUltimateFwCheck(params)
   return true
 end
 
+-- Stock tasks/harmonywebservices/core/common.lua's isInternetAvailable() checks
+-- Wi-Fi status via hal and then resolves a Logitech hostname
+-- (prefMgr.environment or "ping.myharmony.com") via socket.dns.toip(). With the
+-- DNS guard refusing cloud names (or on a dead resolver), stock
+-- isInternetAvailable() turns permanently false, which traps LAN plugins that
+-- loop until it is true (hue.lua:826 eventListener, hue.lua:1411 getInfo —
+-- undoing #415) and skips SSDP IP refresh in Hue, Roku and Hunter Douglas.
+-- When the cloud blocker is on, answer mode-3/default (donotresolve == 1)
+-- checks from Wi-Fi + gateway status alone, with no DNS lookup, so the answer
+-- is identical whether DNS works or is dead and never parks for 60 s.
+-- offline_egress_guard.sh removes the default route and records the gateway in
+-- GATEWAY_STATE, so fall back to that saved gateway when hal reports 0.0.0.0
+-- while Wi-Fi SSID and IP are up.
+local function installOfflineInternetCheck()
+  local ok, hwsCommon = pcall(require, "tasks.harmonywebservices.core.common")
+  if not ok or type(hwsCommon) ~= "table" or
+      type(hwsCommon.isInternetAvailable) ~= "function" or
+      hwsCommon.__codexOfflineInternetCheck then
+    return
+  end
+  local stockCheck = hwsCommon.isInternetAvailable
+  hwsCommon.isInternetAvailable = function(mode, dnresolve)
+    if not cloudBlockerEnabled() then
+      return stockCheck(mode, dnresolve)
+    end
+    local donotresolve = dnresolve or 1
+    mode = mode or 0
+    if mode == 4 or donotresolve ~= 1 then
+      return stockCheck(mode, dnresolve)
+    end
+    if not session.getIp() then
+      return nil, "506", "Wi-Fi is not available"
+    end
+    local response = hbus:command("wifi.status", {donotresolve = 1})
+    if not response then
+      return nil, "500", "HBus communication error. Try again!"
+    end
+    if response.code == 200 and response.data then
+      local wlan = response.data.wlan
+      local wifiSsid = (wlan and wlan.ssid) or ""
+      if #wifiSsid == 0 then
+        return nil, "506", "Wi-Fi is not available"
+      end
+      local gateway = wlan and wlan.gateway
+      local ip = wlan and wlan.address
+      if not gateway or gateway == "" or gateway == "0.0.0.0" then
+        local saved = readFirstLine(GATEWAY_STATE)
+        if isIpv4(saved) and saved ~= "0.0.0.0" then
+          gateway = saved
+        end
+      end
+      if not (gateway and ip) or gateway == "0.0.0.0" or ip == "0.0.0.0" or ip == gateway then
+        return nil, "506", "Wi-Fi is not available"
+      end
+      if not session.getIp() then
+        return nil, "506", "Wi-Fi is not available"
+      end
+      if type(hwsCommon.connectInternet) == "function" then
+        pcall(hwsCommon.connectInternet)
+      end
+      return true, "200", "Internet is available"
+    end
+    if type(hwsCommon.disconnectInternet) == "function" then
+      pcall(hwsCommon.disconnectInternet)
+    end
+    return nil, "507", "Internet is not available"
+  end
+  hwsCommon.__codexOfflineInternetCheck = true
+  log.notice("codex offline internet check installed")
+end
+
+-- Stock discovery.populateServiceUrl() only ever fetches GetRunTimeConfig from
+-- svcs.myharmony.com. With the blocker on and isInternetAvailable() answering
+-- true for working Wi-Fi, callers passing retryCount=nil (crashlog, timemanager,
+-- account) would otherwise sleep 1+4+6=11 s retrying "host not found" from the
+-- HTTP guard and return 1001. Failing immediately with stock 506 avoids those
+-- retry sleeps and preserves the 506 Touch/Elite/950 expect on
+-- setup.firmware?check (#219). Cached lookups (useCacheOnly or unexpired
+-- RuntimeConfig) do not go through populateServiceUrl().
+local function installOfflineDiscoveryGuard()
+  local ok, disc = pcall(require, "tasks.harmonywebservices.proxy.discovery")
+  if not ok or type(disc) ~= "table" or
+      type(disc.populateServiceUrl) ~= "function" or
+      disc.__codexOfflineDiscoveryGuard then
+    return
+  end
+  local stockPopulate = disc.populateServiceUrl
+  disc.populateServiceUrl = function(serverUri, retryCount)
+    if cloudBlockerEnabled() then
+      log.notice("codex cloud blocker refused discovery populateServiceUrl")
+      return {
+        status = nil,
+        errorCode = "506",
+        messages = { "Wi-Fi is not available" }
+      }
+    end
+    return stockPopulate(serverUri, retryCount)
+  end
+  disc.__codexOfflineDiscoveryGuard = true
+  log.notice("codex offline discovery guard installed")
+end
+
+-- Stock softwareupdate.checkForPackage() only ever queries Logitech's SUS. Even
+-- when an unexpired RuntimeConfig.json is cached on disk (so discovery returns
+-- a cached URL without calling populateServiceUrl), checkForPackage would call
+-- common.makeJsonRequest with retryCount=nil (4 tries, 11 s of sleeps per call;
+-- 22 s across checkForFirmware + checkForAllPackageUpdates) against the HTTP
+-- guard. Failing immediately with stock 506 keeps Touch/Elite/950
+-- setup.firmware?check fast and consistent across cache states while Ultimate
+-- still gets 200 status=0 from offlineFirmwareCheck (#219).
+local function installOfflineSoftwareUpdateGuard()
+  local ok, swUpdate = pcall(require, "tasks.harmonywebservices.proxy.softwareupdate")
+  if not ok or type(swUpdate) ~= "table" or
+      type(swUpdate.checkForPackage) ~= "function" or
+      swUpdate.__codexOfflineSwUpdateGuard then
+    return
+  end
+  local stockCheck = swUpdate.checkForPackage
+  swUpdate.checkForPackage = function(params, retryCount)
+    if cloudBlockerEnabled() then
+      log.notice("codex cloud blocker refused softwareupdate checkForPackage")
+      return {
+        status = nil,
+        errorCode = "506",
+        messages = { "Wi-Fi is not available" }
+      }
+    end
+    return stockCheck(params, retryCount)
+  end
+  swUpdate.__codexOfflineSwUpdateGuard = true
+  log.notice("codex offline software-update guard installed")
+end
+
 local function offlineFirmwareCheck(cmd, verb, params)
   if not cloudBlockerEnabled() or not consumeUltimateFwCheck(params) then
+    if cloudBlockerEnabled() then
+      pcall(installOfflineSoftwareUpdateGuard)
+    end
     local native = require("tasks.setup.apihandler.firmware")
     return native.processCmdDefault(cmd, verb, params)
   end
@@ -2149,6 +2550,28 @@ local function guardedStartActivity(cmd, verb, params)
   return native.processStartActivity(cmd, verb, params)
 end
 
+-- The stock Bluetooth command path suppresses reports during a dummy
+-- activity, but Device:sendKbdHidReport bypasses that guard.
+local function installDummyBluetoothGuard()
+  local device = require("tasks.harmonyengine.model.device")
+  if device.__codexDummyBluetoothGuard or type(device.sendKbdHidReport) ~= "function" then
+    return
+  end
+  local digest = require("tasks.harmonywebservices.core.statedigest"):instance()
+  if type(digest.isDummyActivitySet) ~= "function" then
+    return
+  end
+  local send = device.sendKbdHidReport
+  device.sendKbdHidReport = function(self, command, ...)
+    if type(command) == "table" and command.transport == 32 and digest.isDummyActivitySet() then
+      log.notice("Dummy activity: skipping Bluetooth HID report")
+      return true, 200, "OK", self.id
+    end
+    return send(self, command, ...)
+  end
+  device.__codexDummyBluetoothGuard = true
+end
+
 local function installActivityRestrictions()
   if activityRestrictionTask and system.taskStatus(activityRestrictionTask) ~= "dead" then
     return
@@ -2158,6 +2581,10 @@ local function installActivityRestrictions()
     -- the activity engine loads the module before it registers this
     while not system.isMessageRegistered("process_activity") do
       system.sleep(1000)
+    end
+    local guardOk, guardErr = pcall(installDummyBluetoothGuard)
+    if not guardOk then
+      log.notice("codex dummy Bluetooth guard failed:", tostring(guardErr))
     end
     local heactivity = require("tasks.harmonyengine.apihandler.activity")
     if heactivity.__codexTimeRestrictions then
@@ -2196,9 +2623,62 @@ local function startCloudModule(label, moduleName)
   return task
 end
 
+-- The stock boot package check (packagemgr) is the only thing that moves the
+-- software-update status off the 4 it is created with, and harmony.log?put
+-- answers 203 "Firmware download in progress" while it is 2, 4 or 5. With the
+-- cloud blocker on we never start packagemgr, so on a hub that was already
+-- provisioned the status stays 4 for the whole boot and the hub cannot be
+-- rooted over LAN (#377). The stock check needs no cloud to finish: it resets
+-- the status whether or not the internet answers. Do that offline half here,
+-- once, with no network call of our own.
+local softwareUpdateSettled = false
+
+local function settleSoftwareUpdateStatus()
+  if softwareUpdateSettled then
+    return
+  end
+  softwareUpdateSettled = true
+  local ok, swUpdate = pcall(require, "tasks.harmonywebservices.proxy.softwareupdate")
+  if not ok or type(swUpdate) ~= "table" or type(swUpdate.resetStatus) ~= "function" then
+    log.notice("codex software-update settle skipped:", tostring(swUpdate))
+    return
+  end
+  local settled, err = pcall(swUpdate.resetStatus)
+  if not settled then
+    log.notice("codex software-update settle failed:", tostring(err))
+    return
+  end
+  pcall(installOfflineSoftwareUpdateGuard)
+  log.notice("codex software-update status settled for the offline boot")
+end
+
+-- The stock packagemgr ends its boot check by broadcasting init_ssdp, which
+-- makes connectserver run ssdp onBootup: it restores the saved SSDP/mDNS
+-- scan (or schedules a scan when there is no file). The harmony engine's
+-- ipmanager routes Roku, Sonos and HEOS commands only to devices in those
+-- scan results; with none, every such command fails with 592 "UID is
+-- missing plugin prefix". With the cloud blocker on packagemgr never runs,
+-- so send the message here, once. onBootup makes no cloud call.
+local ssdpBootSent = false
+
+local function sendSsdpBoot()
+  if ssdpBootSent then
+    return
+  end
+  ssdpBootSent = true
+  local ok, err = pcall(system.broadcastMessageExceptMeNoWarning, "init_ssdp", {})
+  if ok then
+    log.notice("codex offline boot: init_ssdp sent")
+  else
+    log.notice("codex offline boot: init_ssdp failed:", tostring(err))
+  end
+end
+
 local function maybeStartCloudTasks()
   if cloudBlockerEnabled() then
     log.notice("codex cloud blocker active: cloudapi, pubnub, and packagemgr background tasks not started")
+    settleSoftwareUpdateStatus()
+    sendSsdpBoot()
     return
   end
   if not cloudapi then
@@ -2338,6 +2818,24 @@ if not melodiousOff() then
     log.notice("codex offline setup seed failed:", tostring(setupErr))
   end
   installCloudHttpGuard()
+  -- pcall'd like the wraps above: a failure here must never stop
+  -- connectserver from booting (#362).
+  local dnsOk, dnsErr = pcall(installCloudDnsGuard)
+  if not dnsOk then
+    log.notice("codex cloud DNS guard failed:", tostring(dnsErr))
+  end
+  local asyncOk, asyncErr = pcall(installCloudAsyncHttpGuard)
+  if not asyncOk then
+    log.notice("codex cloud async HTTP guard failed:", tostring(asyncErr))
+  end
+  local inetOk, inetErr = pcall(installOfflineInternetCheck)
+  if not inetOk then
+    log.notice("codex offline internet check failed:", tostring(inetErr))
+  end
+  local discOk, discErr = pcall(installOfflineDiscoveryGuard)
+  if not discOk then
+    log.notice("codex offline discovery guard failed:", tostring(discErr))
+  end
   installOfflineApiGuards()
   installActivityRestrictions()
   installNetworkAttributeOverride()

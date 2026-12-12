@@ -8,7 +8,7 @@
 -rwxr-xr-x 1 codex codex 84184 1970-01-01 00:00 codex_hubd
 -rwxr-xr-x 1 codex codex 54248 1970-01-01 00:00 codex_portal
 -rwxr-xr-x 1 codex codex 57752 1970-01-01 00:00 codex_usbeth
--rwxr-xr-x 1 codex codex 1855512 1970-01-01 00:00 codex_webui
+-rwxr-xr-x 1 codex codex 1926136 1970-01-01 00:00 codex_webui
 -rwxr-xr-x 1 codex codex 535652 1970-01-01 00:00 dropbearmulti
 -rwxr-xr-x 1 codex codex 150088 1970-01-01 00:00 plugin-service
 132ede57c5fc479a2bf94069a7f91f1c  busybox-extra
@@ -21,6 +21,6 @@ ce51a9387019f0659dad834e33871c8d  codex_ble
 cb4128b229f323e25549a6fc6b917b50  codex_hubd
 a777710d06827b5327daf5830fcb7764  codex_portal
 bd1ec83e8ea73befe10ba132025d1452  codex_usbeth
-aa9723dd678f397b6359e7660fe25314  codex_webui
+09226adf9fe5b8c080d1029934917610  codex_webui
 ceabc15471be6f67f1e13fccd20a9508  dropbearmulti
 2f9e79c8e072a2fdf6c7ee3d545bd85c  plugin-service

@@ -37,6 +37,21 @@ int offline_writer_request(
     char *msg,
     size_t msg_len
 );
+/* The same, for a route whose answer can be larger than the 32 KB every
+   other writer reply fits in. `max_response` caps the response file this
+   reads; a larger file is not read at all (it would come back truncated),
+   so the caller waits for the plugin's next answer and then gives up.
+   `reply_len` must be at least `max_response`. */
+int offline_writer_request_sized(
+    const char *request,
+    size_t request_len,
+    const char *request_id,
+    char *reply,
+    size_t reply_len,
+    size_t max_response,
+    char *msg,
+    size_t msg_len
+);
 int offline_writer_request_locked(
     const char *request,
     size_t request_len,

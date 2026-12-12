@@ -17,8 +17,8 @@
 # the file when it has a line to add (or the file is over its cap). Nothing on
 # the IR-send or state-poll path calls this.
 #
-# BusyBox 1.13 on the hub: no sort, head, tail, mktemp, stat or grep -E, so
-# ordering is done with awk and alternation is written with \| in a BRE.
+# BusyBox 1.13 on the hub: no wc, sort, head, tail, mktemp, stat or
+# grep -E, so sizes come from ls -l and ordering is done with awk.
 
 # Melodious off: init.sh exits before it ever starts this, and a manual call
 # must not write flash either.
@@ -40,6 +40,13 @@ TMP_KEEP=$VOLATILE/codex-breadcrumb.keep
 # "exited", "skipped" and "not bound" are the words the project's own
 # hw-regression checks already treat as warnings, so the breadcrumb keeps the
 # same lines they look for.
+#
+# The words are matched against a copy of the line with the engine-answer
+# field names and request ids removed (see gather): every successful state
+# poll carries "errorCode: 304" and "errorString: OK", and its request id is
+# "codex-<epoch>-<n>-<n>". Matching the raw line filed every poll as an
+# error (1769 of 1988 lines on Hub 1). An errorCode of 400 or more still
+# counts as an error in its own right.
 ERR_RE='error|failed|failure|fatal|refused|denied|timeout|timed out|unavailable|did not|could not|cannot|panic|exited|skipped|not bound'
 MEL_RE='codex|melodious|mqtt'
 
@@ -65,12 +72,13 @@ keep_newest() {
 }
 
 file_bytes() {
-  # wc may pad the count with spaces; word splitting drops them.
-  _n=$(wc -c < "$1" 2>/dev/null) || return 1
-  set -- $_n
-  [ "$#" -ge 1 ] || return 1
-  case "$1" in ''|*[!0-9]*) return 1 ;; esac
-  echo "$1"
+  # The stock BusyBox has no wc. ls -l puts the size in field 5 (field 7
+  # for ls -ln, which adds two zero columns); hub_update.sh sizes files
+  # the same way. This must not rely on busybox-extra: it may not be on
+  # the hub yet when the breadcrumb first runs.
+  _n=$(ls -l "$1" 2>/dev/null | awk '{print $5}')
+  case "$_n" in ''|*[!0-9]*) return 1 ;; esac
+  echo "$_n"
 }
 
 # Rewrite the breadcrumb in place only when it is over the cap: an idle hub
@@ -80,22 +88,53 @@ trim() {
   _size=$(file_bytes "$BREADCRUMB") || return 0
   [ "$_size" -gt "$MAX_BYTES" ] || return 0
   keep_newest "$BREADCRUMB" "$MAX_BYTES" > "$TMP_KEEP" || return 0
-  cat "$TMP_KEEP" > "$BREADCRUMB"
+  cat "$TMP_KEEP" > "$BREADCRUMB" || return 0
   rm -f "$TMP_KEEP"
 }
 
 # Candidate error lines from the RAM logs and the hub's syslog ring, written to
 # $TMP_NEW. The RAM logs are ours by construction; a syslog line has to name
-# Melodious as well as carry a level word.
+# Melodious as well as carry a level word. Both are tested on a copy with
+# the engine-answer field names (errorCode:/errorString:), whose "error"
+# made every successful poll (errorCode: 304, "OK") look like an error, and
+# the codex-<epoch>-... request ids, whose "codex" made every poll look
+# Melodious, stripped out. The original line is what gets filed. A numeric
+# errorCode of 400+ counts as an error even with no other level word.
+# $TMP_NEW is removed, not truncated with `: >`: a failed redirection on
+# that special builtin would exit the shell and kill the flush loop.
 gather() {
-  : > "$TMP_NEW"
+  rm -f "$TMP_NEW"
   for _f in "$VOLATILE"/codex-init.log "$VOLATILE"/codex-recovery.log \
             "$VOLATILE"/codex-bthid-keyboard.log "$VOLATILE"/codex-ir-events.log; do
     [ -f "$_f" ] || continue
-    awk -v re="$ERR_RE" 'tolower($0) ~ re { print }' "$_f" >> "$TMP_NEW"
+    awk -v re="$ERR_RE" -v mel="" '
+      {
+        stripped = $0
+        gsub(/errorCode:/, "ec", stripped)
+        gsub(/errorString:/, "es", stripped)
+        gsub(/codex-[0-9]+-[0-9]+-[0-9]+/, "req", stripped)
+        low = tolower(stripped)
+        iserr = (low ~ re)
+        if (!iserr && $0 ~ /errorCode: [4-9][0-9][0-9]/) iserr = 1
+        if (!iserr) next
+        if (mel != "" && !(low ~ mel)) next
+        print
+      }' "$_f" >> "$TMP_NEW"
   done
   logread 2>/dev/null |
-    awk -v re="$ERR_RE" -v mel="$MEL_RE" 'tolower($0) ~ re && tolower($0) ~ mel { print }' >> "$TMP_NEW"
+    awk -v re="$ERR_RE" -v mel="$MEL_RE" '
+      {
+        stripped = $0
+        gsub(/errorCode:/, "ec", stripped)
+        gsub(/errorString:/, "es", stripped)
+        gsub(/codex-[0-9]+-[0-9]+-[0-9]+/, "req", stripped)
+        low = tolower(stripped)
+        iserr = (low ~ re)
+        if (!iserr && $0 ~ /errorCode: [4-9][0-9][0-9]/) iserr = 1
+        if (!iserr) next
+        if (mel != "" && !(low ~ mel)) next
+        print
+      }' >> "$TMP_NEW"
 }
 
 # The lines in $TMP_NEW that the breadcrumb does not already hold. The file is
@@ -130,7 +169,7 @@ migrate() {
   done
   [ "$_found" = 1 ] || return 0
 
-  : > "$TMP_NEW"
+  rm -f "$TMP_NEW"
   _count=0
   # ls -t is newest first; walk it backwards so the oldest content is appended
   # first and the newest ends up at the tail the trim keeps.

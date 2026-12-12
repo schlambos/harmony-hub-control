@@ -70,6 +70,7 @@ const READONLY_BRIDGE_ACTIONS = new Set([
 ]);
 
 const MUTATING_BRIDGE_ACTIONS = new Set([
+  "enable-xmpp",
   "usb-wifi-connect",
   "usb-factory-reset",
   "usb-flash-firmware",

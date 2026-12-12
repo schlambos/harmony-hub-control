@@ -125,6 +125,7 @@ One hub, four apps, one design ([DESIGN.md](DESIGN.md)):
   [desktop/README.md](desktop/README.md).
 - **iOS / iPadOS app (experimental)** — native SwiftUI remote for iPhone and iPad, sideloaded via
   AltStore/SideStore (`melodious-ios-<version>.ipa`) or Xcode: [IOS_APP.md](docs/IOS_APP.md).
+- **Web Gateway (Docker, community)** — a browser remote for phones, tablets and computers that shares one connection to the hub. Maintained by [@DonPablo1010](https://github.com/DonPablo1010) as a container distribution: [melodious-web-gateway](https://github.com/DonPablo1010/melodious-web-gateway).
 
 ## Install, update and roll back
 
@@ -139,11 +140,16 @@ python3 install_webui.py --hub-host <hub-ip> --hub-id <hub-id>
 On Windows, double-click `Install_Harmony_Control.cmd` or run
 `.\install_webui.ps1 -HubHost <hub-ip> -HubId <hub-id>`.
 
+On Windows, your antivirus may flag or quarantine the download. The flagged
+file is the bundled Dropbear SSH server. Read
+[Antivirus detections](docs/ANTIVIRUS.md) before you allow a flagged file:
+it lists what is detected and how to check a download against its checksum.
+
 Re-run the installer (or use the desktop app's **Update hub…**) to update.
 **[INSTALL.md](docs/INSTALL.md)** covers every flag, a full flash, `--turn-off`/`--turn-on`
 (experimental), rolling back and Docker/Unraid. The
 **[2.5 release notes](docs/RELEASE_NOTES_2_5.md)** list what changed and what to check after
-updating. To test the next release, see the **[2.6.0-rc1 release notes](docs/RELEASE_NOTES_2_6_0_RC1.md)**.
+updating. To test the next release, see the **[2.6.0-rc3 release notes](docs/RELEASE_NOTES_2_6_0_RC3.md)**.
 
 ## Guides and reference
 

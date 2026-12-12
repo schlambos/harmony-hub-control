@@ -12,6 +12,7 @@
 #include "routes_network.h"
 #include "routes_pairing.h"
 #include "routes_plugins.h"
+#include "routes_remote_diag.h"
 #include "routes_remotes.h"
 #include "routes_tv_lan.h"
 #include "sysconfig.h"
@@ -215,6 +216,9 @@ static void handle_client(int client) {
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/home-control/remove") == 0) {
         if (request_same_origin_json(&req)) render_home_control_remove_json(client, &req);
         else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/home-control/restore") == 0) {
+        if (request_same_origin_json(&req)) render_home_control_restore_json(client, &req);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/webos/cmd") == 0) {
         if (webos_loopback || request_same_origin_json(&req)) render_webos_proxy(client, &req, "POST", "/cmd");
         else send_cross_site_refused(client);
@@ -267,6 +271,11 @@ static void handle_client(int client) {
         render_led_json(client, &req);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/remotes") == 0) {
         render_remotes_json(client);
+    } else if (strcmp(req.method, "GET") == 0 && path_is(req.path, "/api/remotes/diagnostics")) {
+        render_remote_diag_json(client, &req);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/remotes/diagnostics") == 0) {
+        if (request_same_origin_json(&req)) render_remote_diag_set_json(client, &req);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/remote-pair") == 0) {
         render_remote_pair_json(client, &req);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/remote-unpair") == 0) {

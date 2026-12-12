@@ -344,8 +344,10 @@ GET /api/device-state
 `trackedInputs` has one entry per device the hub tracks: its input, or
 `null` when the hub has no input for it yet. Devices that report their own
 state (Home Assistant, network TVs, anything on transport 64) are not in it.
-The answer comes from the offline writer's `Status` operation; a hub whose
-plugin has no such field answers with an empty map.
+Before the engine has handed the plugin its device table, the saved file's
+entries are the answer. The route asks the offline writer's dedicated
+`TrackedState` operation; an older hub whose plugin does not know it
+answers with an empty map.
 
 Correct it without sending anything (`render_device_state_json()`):
 
@@ -363,6 +365,9 @@ offline writer as `SetTrackedState`, which sets the engine's tracked input
 and saves it. **No infrared, Bluetooth or network command is sent.**
 A device that is unknown, has no inputs, or reports its own state is
 refused with `422` and the writer's reason; a malformed body gives `400`.
+Before the engine has handed the plugin its device table there is no live
+device to check against, so the correction is saved to the file unchecked
+and validated when the device is next asked for its state commands.
 
 ## Home Assistant devices
 
@@ -528,11 +533,13 @@ Smart-home devices the Logitech app added (Hue lamps and scenes, SmartThings
 plugs, and emulated Hue devices from Home Assistant) live in
 `/data/resources/AutomationConfig.json`, not in `DeviceList`. Melodious lists
 them and removes one with every reference to it
-(`render_home_control_devices_json()`, `render_home_control_remove_json()`):
+(`render_home_control_devices_json()`, `render_home_control_remove_json()`),
+and adds a removed one back (`render_home_control_restore_json()`):
 
 ```text
 GET  /api/home-control/devices
 POST /api/home-control/remove
+POST /api/home-control/restore
 Content-Type: application/json
 ```
 
@@ -577,11 +584,28 @@ nothing; a body without a usable `deviceId` gives `400`.
 
 The stock engine keeps no matching cloud record for these devices: the hub
 reads `AutomationConfig.json` from disk and the local save is all the removal
-needs. A device the bridge still reports is re-imported by the stock plugin
-the next time the hub re-initialises that bridge's plugin, so removing one of
-several devices on a bridge lasts until the next reboot or an explicit
-`harmony.automation?refresh`. Removing the last device on a bridge removes the
-bridge too, which is durable.
+needs. A device the bridge still reports would be re-imported by the stock
+plugin the next time the hub re-initialises that bridge's plugin (at reboot,
+or on an explicit `harmony.automation?refresh`), back into the LIGHTS group
+(#504). So the removal also records the device on a small
+persisted ignore list (`/data/codex/home-control-ignored.json`, written in
+the same step and rolled back with the resources if the removal fails), and
+the offline writer sweeps any ignored device the plugin has put back out of
+`AutomationConfig.json` again — device, group seats and references — leaving
+the bridge entry in place. Removing the last device on a bridge still
+removes the bridge too.
+
+`POST /api/home-control/restore` takes one `deviceId` and goes to the writer
+as `CommitRestoreAutomationDevice`: it clears the device's ignore record and
+puts the snapshot from removal time back (device entry, bridge entry when
+the removal took it, and its group seats, recreating the stock auto group
+when none survive). A device the plugin has already re-added simply keeps
+its place. References the removal cleared (home-control buttons, activity
+steps) are not recreated. An unknown `deviceId` is a quiet no-op, like the
+removal's. In the `GET` answer a removed device stays listed with
+`"ignored":true` and an empty `alsoClears`, so an app can offer to add it
+back; a device the plugin has just re-added carries the flag until the
+sweep takes it out again.
 
 Melodious's own Home Assistant devices are not in this set: they are ordinary
 `DeviceList` devices managed by `/api/ha-devices`.
@@ -1765,6 +1789,73 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/remote-unpair" -Method Post `
   web page can't send it from a browser while sign-in is off. The same goes
   for `POST /api/multi-remote`.
 
+### Remote setup diagnostics
+
+Why a remote with a screen is stuck on its setup screen (#422, #380, #278),
+answered by the hub in one request: the hub's saved setup, the paired remotes,
+a 5 minute capture of what the remote asks the hub for, and a plain-English
+verdict (`render_remote_diag_json()`, `render_remote_diag_set_json()`,
+`/api/version` feature `remote-diagnostics`). Settings, then Remotes, in the web
+app and the desktop app has the page for it.
+
+```powershell
+Invoke-RestMethod "http://<hub-ip>:8080/api/remotes/diagnostics"
+Invoke-RestMethod "http://<hub-ip>:8080/api/remotes/diagnostics?lines=1"
+Invoke-RestMethod "http://<hub-ip>:8080/api/remotes/diagnostics" -Method Post `
+  -ContentType "application/json" -Body '{"action":"start"}'
+```
+
+```json
+{"ok":true,"api":1,"melodious":"2.6.0-rc3","firmware":"4.15.600",
+ "checks":{"remotes":{"read":true,"pairingOpen":false,"paired":[{"slot":2,"equadId":"16417","skinId":"112"}],"screenRemotes":1},
+  "multiRemote":{"enabled":false,"active":false},"twoScreen":"off",
+  "preferences":{"read":true,"mode":"number3","accountId":"present","discoveryServer":"stock"},
+  "statedigest":{"read":true,"isSetupComplete":"true","mode":"number3","accountId":"present","discoveryServer":"stock"},
+  "context":{"present":true,"indexed":true,"setupSessionType0":"yes"}},
+ "capture":{"state":"idle","startedAt":0,"elapsedSeconds":0,"maxSeconds":300,"remainingSeconds":300,"bytes":0,"maxBytes":65536,"lines":0,"markerSeen":false},
+ "events":{"asked":false,"answered":false,"syncStarted":false,"syncEnded":false,"failed":0,"linkLoss":0,"linkEstablished":0},
+ "verdict":{"code":"ready","title":"The hub's setup looks right","detail":"…"}}
+```
+
+- `GET` reads files, so it is cheap: `checks` come from
+  `/data/luaworks/provision/preferences`, the `statedigest` file,
+  `/data/resources/Context.json` and `index.json`, and the radio's slot table.
+  Only words come back (`present`, `missing`, `number3`, `stock`, `custom`),
+  never an account id, a token, an address or a radio id. While a pairing window
+  is open the slot table is not read (`pairingOpen`), and while a capture runs
+  it is skipped too (`"skipped":true`), because every `rf.info` writes lines
+  into the log being followed.
+- `POST` takes JSON only (`{"action":"start"}` or `{"action":"stop"}`) and the
+  same Origin rule as the other writes. `start` with a capture running answers
+  `"alreadyRunning":true` and changes nothing; `"restart":true` stops the
+  running capture cleanly and starts over, replacing the file.
+- The capture is one process that follows `logread -f` (it skips everything
+  already in the log when it starts, found by a marker line it writes), keeps
+  only lines about a remote's setup (`getProvisionInfo`, `statedigest`,
+  `updateSetUpSession`, `setup.account`, `setup.firmware`, `setup.sync`,
+  `harmony.resourcemanager`, the remote's own `transport: ltcp` setup
+  requests) and the radio (`rf.`, pairing, link events), and drops the status
+  poll (`connect.statedigest?get`) and `rf.info`. Every line is masked on the
+  hub before it is written: email addresses, Wi-Fi names and passwords, MAC and
+  IP addresses other than loopback, account, remote, hub and webhook ids,
+  tokens and a remote's serial number. It writes into RAM
+  (`/var/volatile/codex-remote-diag.log`), at most 64 KiB (`maxBytes`), holds
+  `/var/run/codex-remote-diag.lock` while it runs (one at a time) and ends by
+  itself after 5 minutes, about 3 seconds after the remote ends its sync, or when
+  the file is full, taking its `logread` with it.
+- `capture.state` is `idle`, `running`, `stopped`, `timeout`, `done` (the
+  remote's sync ended), `capped` (the file filled) or `error`. `?lines=1` adds
+  `lines`: the kept lines, masked a second time on the way out.
+- `verdict.code` is one of `ready`, `no_screen_remote`, `hub_state_invalid`
+  (setup mode not the number 3, setup complete flag not set, `Context` missing
+  or not in the index, setup session not type 0), `waiting`, `waiting_for_sync`,
+  `syncing`, `never_asked`, `stopped_before_sync`, `account_conflict`
+  (the live `statedigest` answer was missing, refused, had another mode, no
+  account id or a custom discovery server, which makes the remote show "An
+  account conflict between your Harmony Remote and hub has been detected"),
+  `fetch_failed`, `sync_unfinished` and `completed`. `title` and `detail` are
+  the words to show.
+
 ### Remote background
 
 The paired remote with a screen keeps its own settings on the hub (the
@@ -1801,10 +1892,15 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/remote-background" -Method Post `
 ```
 
 - `{"action":"upload","image":<PNG>,"thumbnail":<PNG>}`: base64 or `data:`
-  URLs of a 240x320 PNG and its 60x80 thumbnail, at most 512 KB each. The hub
+  URLs of a 240x320 PNG and its 60x80 thumbnail, at most 32 KB each (a
+  screen remote fetches pictures at about 7 KB/s; see
+  [REMOTE_BACKGROUNDS.md](REMOTE_BACKGROUNDS.md)). Each must be an 8-bit
+  RGBA or palette PNG: those are the kinds a screen remote shows (an RGB PNG
+  stays blank). The hub
   checks both, saves them as `<name>.png` and `<name>_small.png`, makes the
   picture the background and puts it first in `UserImages`; a picture that
-  drops off the list (past `MaxCount`) is deleted.
+  drops off the list (past `MaxCount`) is deleted. The change moves
+  `contentVersion`, which is what makes the remote fetch the picture.
 - `{"action":"select","image":"<name>.png"}` makes a picture already in
   `UserImages` the background; `{"action":"default"}` goes back to Logitech's
   default.
@@ -2467,6 +2563,7 @@ carries.
 | GET, POST | `/api/ha-state` | `render_ha_state_get_json()`, `render_ha_state_post_json()` |
 | GET | `/api/home-control/devices` | `render_home_control_devices_json()` |
 | POST | `/api/home-control/remove` | `render_home_control_remove_json()` |
+| POST | `/api/home-control/restore` | `render_home_control_restore_json()` |
 | POST | `/api/androidtv/devices` | `render_androidtv_devices_json()` |
 | GET | `/api/androidtv/status`, `/api/androidtv/discover`, `/api/androidtv/pair-status` | `render_androidtv_proxy()` |
 | POST | `/api/androidtv/pair-start`, `/api/androidtv/pair-finish`, `/api/androidtv/pair-cancel`, `/api/androidtv/forget`, `/api/androidtv/rename`, `/api/androidtv/try` | `render_androidtv_proxy()` |
@@ -2490,6 +2587,7 @@ carries.
 | POST | `/api/led` | `render_led_json()` |
 | GET, POST | `/api/night-mode` | `render_night_mode_json()`, `render_night_mode_set_json()` |
 | GET | `/api/remotes` | `render_remotes_json()` |
+| GET, POST | `/api/remotes/diagnostics` | `render_remote_diag_json()`, `render_remote_diag_set_json()` |
 | POST | `/api/remote-pair` | `render_remote_pair_json()` |
 | GET, POST | `/api/remote-background` | `render_remote_background_json()`, `render_remote_background_set_json()` |
 | GET | `/api/remote-background/image` | `render_remote_background_image()` |

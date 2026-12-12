@@ -33,9 +33,9 @@ const SHELL_FILES = ["index.html", "harmony-shell.js", "harmony-shell.css", "act
 const SRC_FILES = [
   "src/main.js", "src/preload.js", "src/scheme.js", "src/security.js", "src/settings.js",
   "src/discovery.js", "src/ipc.js", "src/updates.js", "src/self-update.js",
-  "src/hub-update.js", "src/hub-update/hub_update.sh", "src/hub-reinstall.js",
-  "src/catalog/oauth.js", "src/catalog/client.js", "src/catalog/signin-window.js",
-  "src/connect/index.html", "src/connect/connect.js",
+  "src/hub-update.js", "src/hub-update/hub_update.sh", "src/hub-reinstall.js", "src/hub-names.js",
+  "src/catalog/oauth.js", "src/catalog/client.js", "src/catalog/signin-window.js", "src/catalog/images.js",
+  "src/connect/index.html", "src/connect/connect.js", "src/connect/images.js",
   "src/wizard/index.js", "src/wizard/bridge.js", "src/wizard/classifier.js",
   "src/wizard/flow.js", "src/wizard/installer.js",
 ];

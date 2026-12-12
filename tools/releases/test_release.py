@@ -80,8 +80,11 @@ def fake_apk(_path: Path, version: str = VERSION) -> dict:
 def write_hub_zip(path: Path, extra: dict | None = None, bad_md5: bool = False, helpers: bool = True,
                   gpl_source: bool = True, gpl_source_omit: str = "", readme: str = README,
                   patch_inputs: bool = True, version: str = VERSION, kernel6: bool = False,
-                  omit: tuple = (), wolf_readme: str | None = None, k6_build: str | None = None) -> None:
+                  omit: tuple = (), wolf_readme: str | None = None, k6_build: str | None = None,
+                  breadcrumb: bool = True) -> None:
     files = {rel: f"content of {rel}\n".encode() for rel in release.HUB_FILES}
+    if not breadcrumb:
+        del files[release.HUB_BREADCRUMB]
     if patch_inputs:
         files.update({rel: b"{}" for rel in release.HUB_PATCH_INPUTS})
     if helpers:
@@ -147,7 +150,7 @@ class ReleaseToolTest(unittest.TestCase):
     def make_release(self, series="hub", tarball: bytes | None = TARBALL, version=VERSION,
                      harmony: bytes | None = HARMONY_TARBALL, kernel6: bool = False, dongle: bool = False,
                      ios: bool = False, k6_tarballs: dict | None = None, k6_omit: tuple = (),
-                     auto_kernel6: bool = False, **zip_args):
+                     auto_kernel6: bool = False, platform_versions: dict[str, str] | None = None, **zip_args):
         if series == "hub" and tarball is not None:
             (self.dir / TARBALL_NAME).write_bytes(tarball)
         if series == "hub" and harmony is not None:
@@ -166,8 +169,9 @@ class ReleaseToolTest(unittest.TestCase):
                 if name not in k6_omit:
                     (self.dir / name).write_bytes(data)
         if ios and series == "hub":
-            (self.dir / f"melodious-ios-{version}.ipa").write_bytes(b"fake ipa\n")
-        for name in release.ordered_assets(series, version):
+            ios_version = (platform_versions or {}).get("ios", version)
+            (self.dir / f"melodious-ios-{ios_version}.ipa").write_bytes(b"fake ipa\n")
+        for name in release.ordered_assets(series, version, platform_versions):
             if name.startswith("melodious-hub-"):
                 write_hub_zip(self.dir / name, version=version, **zip_args)
             else:
@@ -175,14 +179,19 @@ class ReleaseToolTest(unittest.TestCase):
         k6_arg = None if auto_kernel6 else (True if kernel6 else None)
         manifest = release.build_manifest(self.dir, series, version, "1.2.0",
                                           None if series == "hub" else COMMIT,
-                                          apk_reader=lambda path: fake_apk(path, version),
+                                          apk_reader=lambda path: fake_apk(
+                                              path, (platform_versions or {}).get("android", version)),
+                                          platform_versions=platform_versions,
                                           kernel6=k6_arg)
         (self.dir / release.MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n")
-        release.write_sums(self.dir, release.release_assets(self.dir, series, version, kernel6=k6_arg) + [release.MANIFEST_NAME])
+        release.write_sums(self.dir, release.release_assets(self.dir, series, version,
+                                                            platform_versions, kernel6=k6_arg) + [release.MANIFEST_NAME])
         return manifest
 
-    def verify(self):
-        return release.verify_release(self.dir, apk_reader=fake_apk)
+    def verify(self, platform_versions: dict[str, str] | None = None):
+        return release.verify_release(
+            self.dir,
+            apk_reader=lambda path: fake_apk(path, (platform_versions or {}).get("android", VERSION)))
 
     def assertRejected(self, pattern):
         with self.assertRaisesRegex(release.ReleaseError, pattern):
@@ -215,6 +224,63 @@ class ReleaseToolTest(unittest.TestCase):
         self.assertEqual(manifest["hub"]["asset"], f"melodious-hub-{version}.zip")
         self.assertEqual(manifest["android"]["asset"], f"melodious-{version}.apk")
         release.verify_release(self.dir, apk_reader=lambda path: fake_apk(path, version))
+
+    def test_candidate_fix_release_keeps_the_unchanged_android_apk(self):
+        # 2.6.0-rc2.1 only changes the hub installers. The rc2 APK is attached
+        # exactly as built, so the manifest must name its own version.
+        version = "2.6.0-rc2.1"
+        platforms = {"hub": version, "desktop": version, "android": "2.6.0-rc2", "ios": "2.6.0-rc2"}
+        manifest = self.make_release(version=version, platform_versions=platforms)
+        self.assertEqual(manifest["tag"], "v2.6.0-rc2.1")
+        self.assertEqual(manifest["version"], "2.6.0-rc2.1")
+        self.assertEqual(manifest["versions"], platforms)
+        self.assertEqual(manifest["hub"]["asset"], "melodious-hub-2.6.0-rc2.1.zip")
+        self.assertEqual(manifest["android"]["asset"], "melodious-2.6.0-rc2.apk")
+        self.assertEqual(manifest["android"]["versionCode"], 42)
+        self.assertNotIn("version", manifest["android"])
+        self.assertEqual(manifest["macos"]["assets"]["arm64"], "Melodious-2.6.0-rc2.1-arm64.zip")
+        self.assertEqual(manifest["windows"]["assets"]["x64"], "Melodious-2.6.0-rc2.1-win-x64-setup.exe")
+        self.verify(platform_versions=platforms)
+        sums = release.parse_sums((self.dir / release.SUMS_NAME).read_text())
+        self.assertIn("melodious-2.6.0-rc2.apk", sums)
+        self.assertNotIn("melodious-2.6.0-rc2.1.apk", sums)
+
+    def test_platform_versions_are_validated(self):
+        with self.assertRaisesRegex(release.ReleaseError, "unknown platform version"):
+            self.make_release(version="2.6.0-rc2.1",
+                              platform_versions={"windows": "2.6.0-rc2.1"})
+        with self.assertRaisesRegex(release.ReleaseError, "android version '2.6.0rc2'"):
+            self.make_release(version="2.6.0-rc2.1",
+                              platform_versions={"android": "2.6.0rc2"})
+
+    def test_apk_must_match_the_platforms_own_version(self):
+        # The unchanged APK must really be the rc2 build, not a renamed rc2.1.
+        self.make_release(version="2.6.0-rc2.1", platform_versions={"android": "2.6.0-rc2"})
+        with self.assertRaisesRegex(release.ReleaseError, "versionName is 2.6.0-rc2.1"):
+            release.build_manifest(self.dir, "hub", "2.6.0-rc2.1", "1.2.0", None,
+                                   apk_reader=lambda path: fake_apk(path, "2.6.0-rc2.1"),
+                                   platform_versions={"android": "2.6.0-rc2"})
+
+    def test_release_version_accepts_candidate_fix_numbers(self):
+        self.assertTrue(release.RELEASE_VERSION_RE.fullmatch("2.6.0-rc2.1"))
+        self.assertTrue(release.RELEASE_VERSION_RE.fullmatch("2.6.0-rc10.12"))
+        self.assertFalse(release.RELEASE_VERSION_RE.fullmatch("2.6.0-rc2.1.2"))
+        self.assertFalse(release.RELEASE_VERSION_RE.fullmatch("2.6.0.1"))
+
+    def test_manifest_records_repository_id_and_both_names(self):
+        manifest = self.make_release()
+        self.assertEqual(manifest["repository"], {
+            "id": 1313194597,
+            "names": ["schlambos/harmony-hub-control", "schlambos/Melodious"],
+            "releasesUrl": "https://api.github.com/repositories/1313194597/releases?per_page=20",
+        })
+        self.verify()
+
+    def test_breadcrumb_is_required_from_first_2_6_candidate(self):
+        stable = self.make_release(version="2.5.0", breadcrumb=False)
+        self.assertFalse(any(f["path"] == release.HUB_BREADCRUMB for f in stable["hub"]["files"]))
+        with self.assertRaisesRegex(release.ReleaseError, r"missing payload files .*codex_breadcrumb\.sh"):
+            self.make_release(version="2.6.0-rc1", breadcrumb=False)
 
     def assertWindows(self, manifest):
         self.assertEqual(manifest["windows"], {
