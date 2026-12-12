@@ -43,12 +43,25 @@ export function nextActionNumber(list) {
 /** A whole save may be 1 MB; leave room for the list itself. */
 export const REQUEST_MAX_BYTES = 1000 * 1000;
 
-/** The device an activity changes channels on, or "" when it has none: the
-    remote lists that device's favorites in the activity. */
-export function channelDeviceId(activity) {
+/** The device an activity shows favorites for: the tuning device, or an
+    IP device whose list is its apps or favorites (Roku, Sonos, HEOS).
+    Stock: appscommon/favoritesmanager.lua updateInfoFromActivity in the
+    Touch/Ultimate remote software. */
+export const FAVORITE_ROLES = [
+  "ChannelChangingActivityRole",
+  "ControlsRokuActivityRole",
+  "ControlsSonosActivityRole",
+  "ControlsSpeakerActivityRole",
+];
+
+export function favoritesRole(activity) {
   const role = (activity?.Roles ?? []).find((r) =>
-    r?.__type === "ChannelChangingActivityRole" && r["DeviceId-"] != null);
-  return role ? String(role["DeviceId-"]) : "";
+    FAVORITE_ROLES.includes(r?.__type) && r["DeviceId-"] != null);
+  return role ? { role: role.__type, deviceId: String(role["DeviceId-"]) } : null;
+}
+
+export function channelDeviceId(activity) {
+  return favoritesRole(activity)?.deviceId ?? "";
 }
 
 /** Names of the other activities that list the same device's favorites. */

@@ -386,7 +386,9 @@ r = call("Favorites", { deviceId = "888" })
 check("list: a device made on the hub can't", r.ok == true and r.exists == false and r.canCreate == false and
   type(r.reason) == "string" and r.reason:find("made on the hub", 1, true), encodeJson(r))
 r = call("Favorites", { deviceId = "999" })
-check("list: nor one that keeps favorites under another device", r.canCreate == false, encodeJson(r))
+check("list: a device whose ContentProfileKey is another device's id reads that device's list",
+  r.canCreate == true and r.exists == true and r.count == 3 and r.serviceId == "{svc}" and
+  r.positions[1].station == "s1", encodeJson(r))
 r = call("Favorites", { deviceId = "1" })
 check("list: nor a device the hub doesn't have", r.ok == true and r.canCreate == false, encodeJson(r))
 for _, bad in ipairs({ "", "12a", "../x", "1234567890123" }) do
@@ -407,6 +409,9 @@ seed({
     { number = "3", station = "st3", name = "Given" },
     { number = "4", station = "unknown" },
   } } } },
+  ContentUser = { id = "user", preferences = {
+    ["555"] = { ["{svc}"] = { stations = { { id = "st1" }, { id = "st2" }, { id = "st3" }, { id = "unknown" } } } },
+  } },
   ["CS_{svc}"] = { id = "{svc}", channels = {
     { number = "1", station = { id = "st1", fullName = longName, shortName = "LS" } },
     { number = "2", station = { id = "st2", shortName = "Shorty" } },
@@ -839,6 +844,121 @@ answer = handler.processChangeChannel("harmony.engine?changeChannel", "changecha
 check("hook: a request with no channel goes straight to the engine", answer == "tuned" and #pressed == 0)
 answer = handler.processChangeChannel("harmony.engine?changeChannel", "changechannel", nil)
 check("hook: a request with no parameters goes straight to the engine", answer == "tuned" and #pressed == 0)
+
+
+-- #516: Logitech-shaped data. The stock remote reads CD_<ContentProfileKey>
+-- and the service and station list ContentUser names, not the first service
+-- of CD_<deviceId> and not every dialPosition.
+seed({
+  DeviceList = { DevicesWithFeatures = {
+    { Device = { ["Id-"] = 555, Name = "PVR", ContentProfileKey = 424242, DeviceProfileUri = "profiles.example.invalid/pvr" } },
+    { Device = { ["Id-"] = 556, Name = "Roku", ContentProfileKey = 556, DeviceProfileUri = "" } },
+  } },
+  CD_555 = { id = "stale", services = { ["{old}"] = { dialPositions = {
+    { number = "1", name = "Stale one", station = "old-1" },
+    { number = "2", name = "Stale two", station = "old-2" },
+  } } } },
+  CD_424242 = { id = "real", services = {
+    ["{aaa-first-by-id}"] = { dialPositions = { { number = "9", name = "Wrong service", station = "w" } } },
+    ["{zzz-remote-service}"] = { dialPositions = {
+      { number = "11", name = "Channel 11", station = "s11" },
+      { number = "12", name = "Channel 12", station = "s12" },
+    } },
+  } },
+  ContentUser = { id = "user", preferences = {
+    ["424242"] = { ["{zzz-remote-service}"] = { stations = { { id = "s12" }, { id = "s11" } } } },
+  } },
+})
+r = call("Favorites", { deviceId = "555" })
+check("#516 list: reads CD_<ContentProfileKey>, not the stale CD_<deviceId>",
+  r.ok == true and r.exists == true and r.count == 2 and r.positions[1].name == "Channel 12" and
+  r.positions[2].name == "Channel 11", encodeJson(r))
+check("#516 list: follows ContentUser's service, not the first service by id",
+  r.serviceId == "{zzz-remote-service}", encodeJson(r))
+local savedBefore = hub.files.CD_555.text
+local userBefore = hub.files.ContentUser.text
+r = call("CommitFavorites", { deviceId = "555", etag = r.etag, positions = {
+  { number = "12", name = "Channel 12", station = "s12" },
+  { number = "13", name = "Channel 13", station = "s11" },
+} })
+local real = fileJson("CD_424242")
+local stale = fileJson("CD_555")
+check("#516 commit: writes CD_<ContentProfileKey> and leaves CD_<deviceId> stale and untouched",
+  r.ok == true and stale.id == "stale" and #real.services["{zzz-remote-service}"].dialPositions == 2 and
+  real.services["{aaa-first-by-id}"].dialPositions[1].station == "w",
+  hub.files.CD_424242.text)
+local user = fileJson("ContentUser")
+check("#516 commit: stations are written in the shown order under the profile key and the device id",
+  #user.preferences["424242"]["{zzz-remote-service}"].stations == 2 and
+  user.preferences["424242"]["{zzz-remote-service}"].stations[1].id == "s12" and
+  user.preferences["424242"]["{zzz-remote-service}"].stations[2].id == "s11" and
+  user.preferences["555"]["{zzz-remote-service}"].stations[2].id == "s11",
+  hub.files.ContentUser.text)
+check("#516 commit: the stale CD_<deviceId> and the user record before are not rewritten on a failed save",
+  savedBefore == hub.files.CD_555.text and userBefore ~= hub.files.ContentUser.text, "sanity")
+
+-- A service with several dialPositions, of which the user's stations are a
+-- subset in another order: the editor must show the remote's list, and a
+-- save must keep the entries the remote does not show.
+seed({
+  CD_555 = { id = "rec-555", services = { ["{svc}"] = { dialPositions = {
+    { number = "1", name = "One", station = "s1" },
+    { number = "2", name = "Two", station = "s2" },
+    { number = "3", name = "Three", station = "s3" },
+    { number = "900", name = "Tile", station = "a1", action = { deviceId = "777", command = "PowerOn" } },
+  } } } },
+  ContentUser = { id = "user", preferences = {
+    ["555"] = { ["{svc}"] = { stations = { { id = "s3" }, { id = "a1" } } } },
+  } },
+})
+r = call("Favorites", { deviceId = "555" })
+check("#516 stations: only the stations the user's list names, in its order",
+  r.count == 2 and r.positions[1].station == "s3" and r.positions[2].station == "a1" and
+  r.positions[1].name == "Three", encodeJson(r))
+r = call("CommitFavorites", { deviceId = "555", positions = {
+  { number = "3", name = "Three", station = "s3" },
+  { number = "900", name = "Tile", station = "a1", action = { deviceId = "777", command = "PowerOn" } },
+} })
+local savedList = fileJson("CD_555").services["{svc}"].dialPositions
+check("#516 stations: a save keeps the entries the remote wasn't showing",
+  r.ok == true and #savedList == 4 and savedList[1].station == "s3" and savedList[2].station == "a1" and
+  savedList[3].station == "s1" and savedList[4].station == "s2", encodeJson(savedList))
+check("#516 stations: the answer is the shown list only", r.count == 2 and r.positions[1].station == "s3" and
+  r.positions[2].station == "a1", encodeJson(r))
+
+-- RokuApps: the hub's syncChannels stores every app in dialPositions, and the
+-- user's ContentUser stations pick the apps the remote shows.
+seed({
+  DeviceList = { DevicesWithFeatures = {
+    { Device = { ["Id-"] = 556, Name = "Roku", ContentProfileKey = 556, DeviceProfileUri = "" } },
+  } },
+  CD_556 = { id = "roku", services = { RokuApps = { dialPositions = {
+    { number = "12", name = "Netflix", station = "RokuApps-12", added = false },
+    { number = "13", name = "YouTube", station = "RokuApps-13", added = false },
+    { number = "14", name = "Hidden app", station = "RokuApps-14", added = false },
+  } } } },
+  ContentUser = { id = "user", preferences = {
+    ["556"] = { RokuApps = { stations = { { id = "RokuApps-13" }, { id = "RokuApps-12" } } } },
+  } },
+})
+r = call("Favorites", { deviceId = "556" })
+check("#516 Roku: the apps the remote shows, in ContentUser order",
+  r.ok == true and r.exists == true and r.serviceId == "RokuApps" and r.count == 2 and
+  r.positions[1].name == "YouTube" and r.positions[2].name == "Netflix" and
+  r.positions[1].station == "RokuApps-13", encodeJson(r))
+r = call("CommitFavorites", { deviceId = "556", positions = {
+  { number = "13", name = "YouTube", station = "RokuApps-13" },
+} })
+local roku = fileJson("CD_556")
+check("#516 Roku: editing names/order does not delete apps not shown",
+  r.ok == true and #roku.services.RokuApps.dialPositions == 3 and
+  roku.services.RokuApps.dialPositions[1].station == "RokuApps-12" and
+  roku.services.RokuApps.dialPositions[2].station == "RokuApps-13" and
+  roku.services.RokuApps.dialPositions[3].station == "RokuApps-14", encodeJson(roku))
+check("#516 Roku: ContentUser follows, under the device id",
+  fileJson("ContentUser").preferences["556"].RokuApps.stations[1].id == "RokuApps-13" and
+  #fileJson("ContentUser").preferences["556"].RokuApps.stations == 1, fileJson("ContentUser") and
+  hub.files.ContentUser.text)
 
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

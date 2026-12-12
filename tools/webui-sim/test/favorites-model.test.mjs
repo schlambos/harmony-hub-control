@@ -10,6 +10,7 @@ import {
   cleanAction,
   favoriteErrors,
   favoritesFromReply,
+  favoritesRole,
   favoritesSaveBody,
   favoritesSignature,
   fitRect,
@@ -29,6 +30,9 @@ const tv = { "Id-": 1, Name: "TV", Roles: [
 const film = { "Id-": 2, Name: "Film", Roles: [{ __type: "DisplayActivityRole", "DeviceId-": 10 }] };
 const guest = { "Id-": 3, Name: "Guest TV", Roles: [{ __type: "ChannelChangingActivityRole", "DeviceId-": 20 }] };
 const other = { "Id-": 4, Name: "Radio", Roles: [{ __type: "ChannelChangingActivityRole", "DeviceId-": 30 }] };
+const roku = { "Id-": 5, Name: "Watch using Roku", IsTuningDefault: true,
+  Roles: [{ __type: "ControlsRokuActivityRole", "DeviceId-": 40 }] };
+const sonos = { "Id-": 6, Name: "Listen", Roles: [{ __type: "ControlsSonosActivityRole", "DeviceId-": 41 }] };
 
 const reply = { ok: true, etag: "\"e1\"", positions: [
   { number: "2", name: "Kids", station: "s1", image: "aa-01.png", logo: "ci_aa-01", stored: true },
@@ -36,11 +40,16 @@ const reply = { ok: true, etag: "\"e1\"", positions: [
 ] };
 
 describe("favorites model", () => {
-  it("finds the device an activity changes channels on", () => {
+  it("finds the device an activity shows favorites for: tuning or an IP role", () => {
     assert.equal(channelDeviceId(tv), "20");
     assert.equal(channelDeviceId(film), "");
     assert.equal(channelDeviceId(null), "");
     assert.equal(channelDeviceId({ Roles: [{ __type: "ChannelChangingActivityRole" }] }), "");
+    assert.deepEqual(favoritesRole(roku), { role: "ControlsRokuActivityRole", deviceId: "40" });
+    assert.deepEqual(favoritesRole(sonos), { role: "ControlsSonosActivityRole", deviceId: "41" });
+    assert.equal(channelDeviceId(roku), "40", "a Roku activity has no channel changing role");
+    assert.equal(channelDeviceId(sonos), "41");
+    assert.equal(channelDeviceId({ Roles: [{ __type: "ControlsRokuActivityRole" }] }), "");
   });
 
   it("names the other activities that show the same list", () => {
@@ -210,7 +219,12 @@ describe("the favorites page", () => {
     assert.ok(view.includes("Update the hub to add action tiles"));
   });
 
-  it("says that a remote shows favorites only in the tuning default activity", () => {
+  it("explains Roku/Sonos editing: order, names and visibility, not deleting apps", () => {
+    assert.ok(view.includes("Their order, names and which ones are shown are saved on the hub."));
+    assert.ok(view.includes("Apps and channels the device reports stay in its list, so a refresh brings back any you remove here."));
+  });
+
+  it("tells a non-tuning activity when the remote won't list these there", () => {
     assert.ok(view.includes("A remote shows favorites in one activity only: the one set as the hub's default for watching TV."));
     assert.ok(view.includes("isn't that activity, so the remote won't list these in it."));
   });

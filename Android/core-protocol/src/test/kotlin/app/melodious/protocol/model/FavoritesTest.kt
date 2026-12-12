@@ -137,7 +137,8 @@ class FavoritesTest {
                 """{"activityList":{"Activities":[
                   {"Id-":1,"Name":"TV","IsTuningDefault":true,"Roles":[{"Id-":1,"DeviceId-":10,"__type":"DisplayActivityRole"},{"Id-":2,"DeviceId-":20,"__type":"ChannelChangingActivityRole"}]},
                   {"Id-":2,"Name":"Film","Roles":[{"Id-":3,"DeviceId-":10,"__type":"DisplayActivityRole"}]},
-                  {"Id-":3,"Name":"Guest TV","IsTuningDefault":false,"Roles":[{"Id-":4,"DeviceId-":20,"__type":"ChannelChangingActivityRole"}]}
+                  {"Id-":3,"Name":"Guest TV","IsTuningDefault":false,"Roles":[{"Id-":4,"DeviceId-":20,"__type":"ChannelChangingActivityRole"}]},
+                  {"Id-":4,"Name":"Roku","IsTuningDefault":true,"Roles":[{"Id-":5,"DeviceId-":30,"__type":"ControlsRokuActivityRole"}]}
                 ]},"mapList":{"ButtonMaps":[]},"functionList":{"FunctionMaps":[]},"deviceList":{"DevicesWithFeatures":[]}}""",
             ).jsonObject,
         )
@@ -145,6 +146,8 @@ class FavoritesTest {
         assertEquals("20", Favorites.channelDeviceId(byId["1"]))
         assertEquals("", Favorites.channelDeviceId(byId["2"]))
         assertEquals("", Favorites.channelDeviceId(null))
+        assertEquals("30", Favorites.channelDeviceId(byId["4"]))
+        assertEquals("ControlsRokuActivityRole", Favorites.favoritesRole(byId["4"])?.first)
         assertEquals(listOf("Guest TV"), Favorites.sharingActivities(snapshot.activities, "20", "1"))
         assertEquals(true, Favorites.isTuningDefault(snapshot, "1"))
         assertEquals(false, Favorites.isTuningDefault(snapshot, "3"))

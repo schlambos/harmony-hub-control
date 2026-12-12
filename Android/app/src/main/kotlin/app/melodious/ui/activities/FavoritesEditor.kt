@@ -108,10 +108,13 @@ fun FavoritesEditor(state: MelodiousUiState, viewModel: MelodiousViewModel) {
         if (uri != null && done != null) scope.launch { done(viewModel.logoFromPicture(uri)) }
     }
 
+    val role = Favorites.favoritesRole(activity)
+    val ipFavorites = role != null && role.first != "ChannelChangingActivityRole"
     FavoritesContent(
         open = open,
         activityName = activity?.name.orEmpty(),
         deviceName = state.device(open.deviceId)?.name ?: "the channel device",
+        ipFavorites = ipFavorites,
         sharing = Favorites.sharingActivities(state.activities, open.deviceId, open.activityId),
         tuningDefault = Favorites.isTuningDefault(state.configSnapshot, open.activityId),
         devices = state.devices.filter { it.commands.isNotEmpty() },
@@ -140,6 +143,7 @@ fun FavoritesContent(
     open: FavoritesUiState,
     activityName: String,
     deviceName: String,
+    ipFavorites: Boolean = false,
     sharing: List<String>,
     tuningDefault: Boolean?,
     devices: List<HubDevice>,
@@ -191,11 +195,20 @@ fun FavoritesContent(
                     fontSize = 14.sp, lineHeight = 20.sp, color = muted, modifier = Modifier.padding(horizontal = 4.dp),
                 )
                 // @HGBaum's finding on an Elite (#310): one grid at a time, the tuning default's.
-                Text(
-                    "A remote shows favorites in one activity only: the one set as the hub's default for watching TV." +
-                        if (tuningDefault == false) " “$activityName” isn't that activity, so the remote won't list these in it." else "",
-                    fontSize = 13.sp, lineHeight = 18.sp, color = muted, modifier = Modifier.padding(horizontal = 4.dp),
-                )
+                if (ipFavorites) {
+                    Text(
+                        "The remote lists these favorites in this activity because it controls $deviceName. " +
+                            "Their order, names and which ones are shown are saved on the hub. Apps and channels " +
+                            "the device reports stay in its list, so a refresh brings back any you remove here.",
+                        fontSize = 13.sp, lineHeight = 18.sp, color = muted, modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                } else {
+                    Text(
+                        "A remote shows favorites in one activity only: the one set as the hub's default for watching TV." +
+                            if (tuningDefault == false) " \u201c$activityName\u201d isn't that activity, so the remote won't list these in it." else "",
+                        fontSize = 13.sp, lineHeight = 18.sp, color = muted, modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
 
                 if (list.isEmpty()) {
                     Text("No favorite channels yet.", fontSize = 14.sp, color = MaterialTheme.colorScheme.outline, modifier = Modifier.padding(4.dp))

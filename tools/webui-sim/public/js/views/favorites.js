@@ -40,6 +40,7 @@ import {
   fitsOneRequest,
   logoUrl,
   moveFavorite,
+  favoritesRole,
   newActionTile,
   newFavorite,
   sharingActivities,
@@ -131,14 +132,16 @@ export function createFavoritesView(section) {
 
   function introMarkup() {
     const others = sharingActivities(hub.activities(), deviceId, activityId);
+    const role = favoritesRole(hub.activityById(activityId));
     const shared = others.length
       ? ` ${others.map((n) => `“${n}”`).join(", ")} ${others.length === 1 ? "changes" : "change"} channels on the same device and ${others.length === 1 ? "shows" : "show"} the same list.`
       : "";
-    // @HGBaum's finding on an Elite (#310): one grid at a time, the tuning default's.
-    const tuning = `<p class="wiz-hint">A remote shows favorites in one activity only: the one set as the hub's default for watching TV.${
-      hub.activityById(activityId)?.IsTuningDefault === false
-        ? ` “${escapeHtml(activityName())}” isn't that activity, so the remote won't list these in it.`
-        : ""}</p>`;
+    const tuning = role && role.role !== "ChannelChangingActivityRole"
+      ? `<p class="wiz-hint">The remote lists these favorites in this activity because it controls ${escapeHtml(deviceName())}. Their order, names and which ones are shown are saved on the hub. Apps and channels the device reports stay in its list, so a refresh brings back any you remove here.</p>`
+      : `<p class="wiz-hint">A remote shows favorites in one activity only: the one set as the hub's default for watching TV.${
+        hub.activityById(activityId)?.IsTuningDefault === false
+          ? ` “${escapeHtml(activityName())}” isn't that activity, so the remote won't list these in it.`
+          : ""}</p>`;
     return `<div class="wiz-intro">
         <h2 tabindex="-1">${escapeHtml(activityName())}</h2>
         <p>${escapeHtml(`The remote lists these channels in this activity. Choosing one sends its number to ${deviceName()}.${shared}`)}</p>

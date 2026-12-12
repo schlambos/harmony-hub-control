@@ -3179,8 +3179,42 @@ do
     return nil
   end
 
+  -- The device's record in DeviceList.
+  remoteImages.favoriteDevice = function(deviceId)
+    local devices = resourceSnapshot("DeviceList")
+    local list = devices and type(devices.resource) == "table" and
+      devices.resource.DevicesWithFeatures
+    if type(list) ~= "table" then
+      return nil
+    end
+    for _, entry in ipairs(list) do
+      local device = type(entry) == "table" and entry.Device
+      if type(device) == "table" and tostring(device["Id-"]) == deviceId then
+        return device
+      end
+    end
+    return nil
+  end
+
+  -- The resource the stock remote and hub use for this device's favorites:
+  -- CD_<ContentProfileKey>, not CD_<deviceId> (sync.getContentProfileKey).
+  -- A device made on this hub has no key and keeps its own name.
+  remoteImages.favoriteContentKey = function(deviceId)
+    local device = remoteImages.favoriteDevice(deviceId)
+    if not device then
+      return nil
+    end
+    local key = device.ContentProfileKey
+    if (type(key) ~= "string" and type(key) ~= "number") or
+        not string.match(tostring(key), "^%d+$") then
+      key = deviceId
+    end
+    return tostring(key), device
+  end
+
   -- The service whose dialPositions are the device's favorites: the first
-  -- one, by id, that has a list.
+  -- one, by id, that has a list. Used only where the remote has no
+  -- ContentUser service to name it (a new list, or another device's record).
   local function favoriteService(content)
     local services = type(content) == "table" and content.services
     if type(services) ~= "table" then
@@ -3197,32 +3231,85 @@ do
     return ids[1]
   end
 
+  -- The service the stock remote shows: ContentUser names it by the device's
+  -- ContentProfileKey (favoritesmanager.updateInfoFromContentUser). Without
+  -- that record the remote has no service and shows no list.
+  remoteImages.favoriteServiceFor = function(contentUser, contentKey)
+    local preferences = contentUser and type(contentUser.resource) == "table" and
+      contentUser.resource.preferences
+    local entry = type(preferences) == "table" and preferences[tostring(contentKey)]
+    if type(entry) ~= "table" then
+      return nil
+    end
+    -- The stock remote takes the first service pairs() yields, so do the same.
+    for id in pairs(entry) do
+      if type(id) == "string" then
+        return id
+      end
+    end
+    return nil
+  end
+
+  -- The station ids the remote lists, in its order. The remote draws this
+  -- list, not every dialPositions entry: Roku syncs all apps into
+  -- dialPositions, and a user's stations are the ones they kept.
+  remoteImages.favoriteStations = function(contentUser, contentKey, serviceId)
+    local preferences = contentUser and type(contentUser.resource) == "table" and
+      contentUser.resource.preferences
+    local services = type(preferences) == "table" and preferences[tostring(contentKey)]
+    local service = type(services) == "table" and services[serviceId]
+    local stations = type(service) == "table" and service.stations
+    return type(stations) == "table" and stations or {}
+  end
+
+  remoteImages.favoriteStationKey = function(value)
+    if type(value) == "string" then
+      return value
+    end
+    if type(value) == "number" then
+      return tostring(value)
+    end
+    if type(value) == "table" then
+      return remoteImages.favoriteStationKey(value.id)
+    end
+    return nil
+  end
+
+  -- Services whose dialPositions come from an IP device (Roku apps, Sonos
+  -- and HEOS favorites). The remote edits which of them it shows, in
+  -- ContentUser stations; it never removes one from dialPositions
+  -- (favoritechannel.lua removeIPDevFavoriteChannel), because the next
+  -- sync from the device rebuilds that list anyway.
+  remoteImages.favoriteAppService = function(serviceId)
+    return serviceId == "RokuApps" or serviceId == "SonosFavorites" or
+      serviceId == "HeosFavorites"
+  end
+
   local function logoUuid(image)
     return type(image) == "string" and string.match(image, "^([%w%-]+)%.png$") or nil
   end
 
   -- Why this device can't be given a favorites resource, or nil and the
-  -- profile address the resource names. A device made on this hub has none.
+  -- profile address the resource names, plus its ContentProfileKey. A
+  -- device made on this hub has none. A device whose key is another device's
+  -- id uses that device's profile and resource.
   local function favoritesProfile(deviceId)
-    local devices = resourceSnapshot("DeviceList")
-    local list = devices and devices.resource.DevicesWithFeatures
-    if type(list) == "table" then
-      for _, entry in ipairs(list) do
-        local device = type(entry) == "table" and entry.Device
-        if type(device) == "table" and tostring(device["Id-"]) == deviceId then
-          local key = device.ContentProfileKey
-          if key ~= nil and key ~= json.null and tostring(key) ~= deviceId then
-            return "this device keeps its favorites under another device's name"
-          end
-          local profile = device.DeviceProfileUri
-          if type(profile) ~= "string" or profile == "" then
-            return "this device was made on the hub and has no channel list to add favorites to"
-          end
-          return nil, profile
-        end
+    local key, device = remoteImages.favoriteContentKey(deviceId)
+    if not device then
+      return "that device isn't on this hub"
+    end
+    local profile = device.DeviceProfileUri
+    if key ~= deviceId then
+      local owner = remoteImages.favoriteDevice(key)
+      local ownerProfile = owner and owner.DeviceProfileUri
+      if type(ownerProfile) == "string" and ownerProfile ~= "" then
+        profile = ownerProfile
       end
     end
-    return "that device isn't on this hub"
+    if type(profile) ~= "string" or profile == "" then
+      return "this device was made on the hub and has no channel list to add favorites to", nil, key
+    end
+    return nil, profile, key
   end
 
   -- Station names from the lineup of a favorites service (CS_<serviceId>
@@ -3251,7 +3338,8 @@ do
     return names
   end
 
-  -- {deviceId}: the device's favorites as the remote shows them.
+  -- {deviceId}: the device's favorites as the remote shows them: the
+  -- dialPositions the ContentUser service names, in the order of its stations.
   local function favoritesStatus(request)
     local deviceId = favoriteDeviceId(request and request.deviceId)
     if not deviceId then
@@ -3260,7 +3348,9 @@ do
     local result = {ok = true, localOnly = true, deviceId = deviceId, max = FAVORITES_MAX, count = 0}
     -- This hub runs action tiles, so an app may offer them.
     result.actionTiles = true
-    local snapshot = resourceSnapshot("CD_" .. deviceId)
+    local contentKey = remoteImages.favoriteContentKey(deviceId)
+    local resourceName = contentKey and ("CD_" .. contentKey) or ("CD_" .. deviceId)
+    local snapshot = resourceSnapshot(resourceName)
     if not snapshot then
       local problem = favoritesProfile(deviceId)
       result.exists = false
@@ -3271,13 +3361,32 @@ do
     result.exists = true
     result.canCreate = true
     result.etag = snapshot.etag
-    local serviceId = favoriteService(snapshot.resource)
+    local contentUser = resourceSnapshot("ContentUser")
+    local serviceId = remoteImages.favoriteServiceFor(contentUser, contentKey)
     result.serviceId = serviceId
     if serviceId then
+      local service = type(snapshot.resource.services) == "table" and
+        snapshot.resource.services[serviceId]
+      if type(service) ~= "table" or type(service.dialPositions) ~= "table" then
+        return result
+      end
       local stationNames = remoteImages.stationNames(serviceId)
+      -- The remote draws the ContentUser station list; dialPositions entries
+      -- it does not name are hidden (Roku's other apps, for example).
+      local byStation = {}
+      for _, position in ipairs(service.dialPositions) do
+        if type(position) == "table" then
+          local station = position.station
+          if station ~= nil and byStation[tostring(station)] == nil then
+            byStation[tostring(station)] = position
+          end
+        end
+      end
       -- An empty list is left out: json.encode would send it as an object.
       local positions = {}
-      for _, position in ipairs(snapshot.resource.services[serviceId].dialPositions) do
+      for _, item in ipairs(remoteImages.favoriteStations(contentUser, contentKey, serviceId)) do
+        local station = remoteImages.favoriteStationKey(item)
+        local position = station and byStation[station]
         if type(position) == "table" then
           local uuid = logoUuid(position.image)
           local given = type(position.name) == "string" and position.name or ""
@@ -3307,11 +3416,17 @@ do
     return result
   end
 
-  -- The lineup id a device's first favorites go under: the one its
-  -- preferences already name, else the household's (any other device's),
-  -- else a new one.
+  -- The service a device's favorites go under. ContentUser's service for
+  -- its ContentProfileKey when there is one, else one its own preferences
+  -- name, else the household's, else a new one.
   local function favoriteLineupId(deviceId, contentUser)
-    local preferences = contentUser and contentUser.resource.preferences
+    local contentKey = remoteImages.favoriteContentKey(deviceId) or deviceId
+    local named = remoteImages.favoriteServiceFor(contentUser, contentKey)
+    if named then
+      return named
+    end
+    local preferences = contentUser and type(contentUser.resource) == "table" and
+      contentUser.resource.preferences
     if type(preferences) == "table" then
       local function firstKey(entry)
         local ids = {}
@@ -3324,10 +3439,6 @@ do
         end
         table.sort(ids)
         return ids[1]
-      end
-      local own = firstKey(preferences[deviceId])
-      if own then
-        return own
       end
       local devices = {}
       for id in pairs(preferences) do
@@ -3399,15 +3510,20 @@ do
       return refuse("a device can have at most " .. FAVORITES_MAX .. " favorites")
     end
 
-    local resourceName = "CD_" .. deviceId
+    local resourceName = "CD_" .. (remoteImages.favoriteContentKey(deviceId) or deviceId)
     local snapshot = resourceSnapshot(resourceName)
+    local contentUser = resourceSnapshot("ContentUser")
+    local contentKey = remoteImages.favoriteContentKey(deviceId) or deviceId
     local content, serviceId
     if snapshot then
       if request.etag ~= nil and request.etag ~= json.null and request.etag ~= snapshot.etag then
         return refuse("the favorites changed on the hub; reload and try again")
       end
       content = snapshot.resource
-      serviceId = favoriteService(content)
+      serviceId = remoteImages.favoriteServiceFor(contentUser, contentKey)
+      if not serviceId then
+        serviceId = favoriteService(content)
+      end
     else
       local problem, profile = favoritesProfile(deviceId)
       if problem then
@@ -3415,7 +3531,6 @@ do
       end
       content = {id = freshUuid(), device_profile_uri = profile, services = {}}
     end
-    local contentUser = resourceSnapshot("ContentUser")
     if type(content.services) ~= "table" then
       content.services = {}
     end
@@ -3426,9 +3541,16 @@ do
       end
     end
     local service = content.services[serviceId]
+    if type(service) ~= "table" then
+      service = {}
+      content.services[serviceId] = service
+    end
     local oldPositions = type(service.dialPositions) == "table" and service.dialPositions or {}
 
     local oldByStation, oldImages = {}, {}
+    -- Keep, in order, the dialPositions the remote does not show (Roku apps
+    -- the user removed from ContentUser): saving must not delete them.
+    local oldShown, kept = {}, {}
     for _, position in ipairs(oldPositions) do
       if type(position) == "table" then
         if type(position.station) == "string" and not oldByStation[position.station] then
@@ -3437,6 +3559,18 @@ do
         if logoUuid(position.image) then
           oldImages[position.image] = true
         end
+      end
+    end
+    for _, station in ipairs(remoteImages.favoriteStations(contentUser, contentKey, serviceId)) do
+      local id = remoteImages.favoriteStationKey(station)
+      if id then
+        oldShown[id] = true
+      end
+    end
+    for _, position in ipairs(oldPositions) do
+      local station = type(position) == "table" and position.station
+      if type(station) ~= "string" or not oldShown[station] then
+        kept[#kept + 1] = position
       end
     end
 
@@ -3549,7 +3683,40 @@ do
       )
       return ok and true or false
     end
-    service.dialPositions = positions
+    -- The saved list is the editor's entries, then the dialPositions the
+    -- remote wasn't showing. App services are different: the remote keeps
+    -- every app the device reported in dialPositions (it only edits the
+    -- ContentUser stations), so a save leaves those records alone.
+    local savedPositions = {}
+    if remoteImages.favoriteAppService(serviceId) then
+      local replacement = {}
+      for _, position in ipairs(positions) do
+        local station = type(position) == "table" and position.station
+        if type(station) == "string" then
+          replacement[station] = position
+        end
+      end
+      for _, position in ipairs(oldPositions) do
+        local station = type(position) == "table" and position.station
+        savedPositions[#savedPositions + 1] =
+          (type(station) == "string" and replacement[station]) or position
+        replacement[station] = nil
+      end
+      for _, position in ipairs(positions) do
+        local station = type(position) == "table" and position.station
+        if type(station) ~= "string" or not oldByStation[station] then
+          savedPositions[#savedPositions + 1] = position
+        end
+      end
+    else
+      for _, position in ipairs(positions) do
+        savedPositions[#savedPositions + 1] = position
+      end
+      for _, position in ipairs(kept) do
+        savedPositions[#savedPositions + 1] = position
+      end
+    end
+    service.dialPositions = savedPositions
     local etag = localEtag()
     local ok, saveError = saveFavoritesResource(resourceName, content, etag, localHetag())
     if not ok then
@@ -3566,19 +3733,24 @@ do
       if type(user.preferences) ~= "table" then
         user.preferences = {}
       end
-      if type(user.preferences[deviceId]) ~= "table" then
-        user.preferences[deviceId] = {}
-      end
       local stations = {}
       for _, position in ipairs(positions) do
         stations[#stations + 1] = {id = position.station}
       end
-      local preference = user.preferences[deviceId][serviceId]
-      if type(preference) ~= "table" then
-        preference = {}
-        user.preferences[deviceId][serviceId] = preference
+      -- syncChannels writes both the device's own id and its
+      -- ContentProfileKey, so the stock remote and the Logitech app see the
+      -- same list (content.lua:97-104).
+      for _, key in ipairs({deviceId, contentKey}) do
+        if type(user.preferences[key]) ~= "table" then
+          user.preferences[key] = {}
+        end
+        local preference = user.preferences[key][serviceId]
+        if type(preference) ~= "table" then
+          preference = {}
+          user.preferences[key][serviceId] = preference
+        end
+        preference.stations = stations
       end
-      preference.stations = stations
       ok, saveError = saveFavoritesResource("ContentUser", user, localEtag(), localHetag())
       if not ok then
         resources.saveResource(
@@ -3649,12 +3821,19 @@ do
   -- action; false when it is a plain channel; nil when the list has no such
   -- favorite (or the device has no list).
   function remoteImages.favoriteActions.inList(deviceId, channel)
-    local snapshot = resourceSnapshot("CD_" .. deviceId)
-    local serviceId = snapshot and favoriteService(snapshot.resource)
+    local contentKey = remoteImages.favoriteContentKey(deviceId) or deviceId
+    local snapshot = resourceSnapshot("CD_" .. contentKey)
+    local contentUser = resourceSnapshot("ContentUser")
+    local serviceId = remoteImages.favoriteServiceFor(contentUser, contentKey)
     if not serviceId then
+      serviceId = snapshot and favoriteService(snapshot.resource)
+    end
+    local service = snapshot and type(snapshot.resource.services) == "table" and
+      snapshot.resource.services[serviceId]
+    if type(service) ~= "table" or type(service.dialPositions) ~= "table" then
       return nil
     end
-    for _, position in ipairs(snapshot.resource.services[serviceId].dialPositions) do
+    for _, position in ipairs(service.dialPositions) do
       if type(position) == "table" and position.number ~= nil and tostring(position.number) == channel then
         return remoteImages.favoriteActions.clean(position.action) or false
       end

@@ -53,6 +53,12 @@ object Favorites {
     /** Where action tiles' numbers start: above any channel a tuner has. */
     const val ACTION_NUMBER_START = 900
 
+    /** Roles the stock screen remote shows a favorites grid for. */
+    val FAVORITE_ROLES = setOf(
+        "ChannelChangingActivityRole", "ControlsRokuActivityRole",
+        "ControlsSonosActivityRole", "ControlsSpeakerActivityRole",
+    )
+
     /** Side of the square an uploaded logo is drawn into, in pixels (the web's LOGO_SIZE). */
     const val LOGO_SIZE = 108
 
@@ -62,9 +68,16 @@ object Favorites {
     private fun JsonObject.text(name: String): String? = (this[name] as? JsonPrimitive)?.contentOrNull
 
     /** The device an activity changes channels on, or "" when it has none. */
-    fun channelDeviceId(activity: HubActivity?): String =
-        activity?.roles?.firstOrNull { it.roleType == "ChannelChangingActivityRole" && it.deviceId.isNotBlank() }
-            ?.deviceId.orEmpty()
+    fun channelDeviceId(activity: HubActivity?): String = favoritesRole(activity)?.second.orEmpty()
+
+    /** The role and device an activity lists favorites for, or null. */
+    fun favoritesRole(activity: HubActivity?): Pair<String, String>? {
+        val role = activity?.roles?.firstOrNull {
+            it.roleType in FAVORITE_ROLES &&
+                (it.roleType == "ChannelChangingActivityRole" || it.deviceId.isNotBlank())
+        } ?: return null
+        return role.roleType to role.deviceId
+    }
 
     /** Names of the other activities that list the same device's favorites. */
     fun sharingActivities(activities: List<HubActivity>, deviceId: String, activityId: String): List<String> =
