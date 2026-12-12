@@ -83,6 +83,9 @@ host_feature_enabled() {
   grep -q '^ENABLED=1$' /data/codex/usb_eth.conf 2>/dev/null && return 0
   grep -q '^ENABLED=1$' "$WIFI_CONF" 2>/dev/null && return 0
   grep -q '^ENABLED=1$' /data/codex/usb_ble_dongle.conf 2>/dev/null && return 0
+  # A configured Matter pack is a USB host feature too: the hub must reach the
+  # stick even with no USB Ethernet / Wi-Fi / BLE dongle enabled.
+  [ -s /data/codex/matter-pack.sha256 ] && return 0
   return 1
 }
 

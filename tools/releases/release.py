@@ -76,6 +76,7 @@ HUB_FILES = {
     # /data/codex/usb_port_service.sh; both installers install it, and the
     # drift test requires that of every entry here.
     "payload/scripts/usb_port_service.sh": ("/data/codex/usb_port_service.sh", "755", 3),
+    "payload/scripts/matter_usb.sh": ("/data/codex/matter_usb.sh", "755", 3),
     "payload/scripts/bundled_plugins.sh": ("/data/codex/bundled_plugins.sh", "755", 3),
     # The stamp says which first-party plugin package this hub has installed. When it
     # differs, the update also sends the package(s) in HUB_PLUGIN_PACKAGES to the hub's

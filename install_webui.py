@@ -807,6 +807,7 @@ GATE_SCRIPT_SPECS: list[tuple[str, str, str, Path]] = [
     ),
     ("/data/codex/usb_eth_service.sh", "755", "runtime", PAYLOAD / "scripts" / "usb_eth_service.sh"),
     ("/data/codex/usb_port_service.sh", "755", "runtime", PAYLOAD / "scripts" / "usb_port_service.sh"),
+    ("/data/codex/matter_usb.sh", "755", "runtime", PAYLOAD / "scripts" / "matter_usb.sh"),
     ("/data/codex/ble_service.sh", "755", "runtime", PAYLOAD / "scripts" / "ble_service.sh"),
     ("/data/codex/hubd_service.sh", "755", "runtime", PAYLOAD / "scripts" / "hubd_service.sh"),
     ("/data/codex/bundled_plugins.sh", "755", "runtime", PAYLOAD / "scripts" / "bundled_plugins.sh"),
@@ -859,7 +860,7 @@ USB_ETH_CONF=/data/codex/usb_eth.conf
 WIFI_WAIT=${CODEX_WIFI_WAIT:-15}
 
 BOOTSTRAP_ALWAYS="/etc/init.d/rcS.local /opt/luaworks/tasks/connectserver/netservicestarter.lua"
-BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
+BOOTSTRAP_IF_PRESENT="/data/codex/init.sh /data/codex/offline_egress_guard.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/matter_usb.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /pkg/codexactivity/codexactivity.lua /pkg/codexmqtt/codexmqtt.lua"
 
 die() { echo "error=$*"; exit 1; }
 
@@ -2500,6 +2501,12 @@ class Installer:
                     "755",
                     "runtime",
                     local=PAYLOAD / "scripts" / "usb_port_service.sh",
+                ),
+                Candidate(
+                    "/data/codex/matter_usb.sh",
+                    "755",
+                    "runtime",
+                    local=PAYLOAD / "scripts" / "matter_usb.sh",
                 ),
                 Candidate(
                     "/data/codex/modules/usb-net/r8152.ko", "644", "runtime", local=PAYLOAD / "modules" / "usb-net" / "r8152.ko"
@@ -4359,6 +4366,7 @@ class Installer:
         # Same wiring as desktop hub_update.sh's apply_wiring.
         post = (
             "mkdir -p /data/codex/bin /data/codex/modules/usb-net /etc/dropbear /home/root/.ssh /data/codexmqtt /pkg/codexactivity /pkg/codexmqtt; "
+            "mkdir -p /data/codex/matter; chmod 700 /data/codex/matter; "
             "ok=1; "
             "for d in dropbear dropbearkey; do "
             "t=$(ls -l /data/codex/bin/$d 2>/dev/null | sed 's/.* -> //'); "
@@ -4367,7 +4375,7 @@ class Installer:
             "ln -s dropbearmulti /data/codex/bin/$d.codex-new-link 2>/dev/null && mv -f /data/codex/bin/$d.codex-new-link /data/codex/bin/$d 2>/dev/null || { ok=0; rm -f /data/codex/bin/$d.codex-new-link; }; "
             "fi; done; "
             f"chmod 755 {bin_chmod} /data/codex/init.sh /data/codex/offline_egress_guard.sh "
-            "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /usr/sbin/dropbear "
+            "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/matter_usb.sh /usr/sbin/dropbear "
             "/usr/sbin/dropbearkey /etc/init.d/rcS.local; "
             "chmod 644 /data/codex/modules/usb-net/r8152.ko /data/codex/modules/usb-net/usbnet.ko /data/codex/modules/usb-net/asix.ko /data/codex/modules/usb-net/cdc_ether.ko /data/codex/modules/usb-net/cdc_ncm.ko /data/codex/modules/usb-net/ax88179_178a.ko /data/codex/modules/usb-net/README.md 2>/dev/null || true; "
             "chmod 600 /data/codexmqtt/config.json 2>/dev/null || true; "

@@ -12,6 +12,14 @@ SYS=${GUARD_SYS:-/sys}
 USBETH_WIFI_OFF=${GUARD_USBETH_WIFI_OFF:-/var/run/codex-usb-eth-wifi-off}
 USBETH_PID=${GUARD_USBETH_PID:-/var/run/codex-usb-eth-worker.pid}
 USBETH_SERVICE=${GUARD_USBETH_SERVICE:-/data/codex/usb_eth_service.sh}
+# IPv6 is local-only: link-local (and its multicast) for Matter on-network
+# commissioning, never a global SLAAC/DHCPv6 address or an off-link route.
+# The cloud blocker is IPv4-only, so an IPv6 default route would route
+# straight around it. All knobs are here so the guard can be exercised off-hub.
+IPV6_SYS=${GUARD_IPV6_SYS:-/proc/sys/net/ipv6}
+if [ -n "${GUARD_IP6:-}" ]; then IP6=$GUARD_IP6
+elif [ -x /data/codex/bin/busybox-extra ]; then IP6="/data/codex/bin/busybox-extra ip"
+else IP6=ip; fi
 # Tells usb_eth_service.sh this running guard has wifi_watchdog. A guard from
 # before it keeps running its old code after an upgrade until the hub
 # restarts, and usb_eth_service.sh won't turn Wi-Fi off without the watchdog.
@@ -199,6 +207,68 @@ clear_private_routes() {
 # ignores codex-lan-dev without a worker. If recover can't run or finish,
 # at least reconnect Wi-Fi here; the next tick tries again. This guard is
 # always running (init.sh respawns it).
+
+# IPv6 stays on the local link. The hub's cloud blocker is IPv4-only, so a
+# global SLAAC/DHCPv6 address or an IPv6 default route would be a way
+# around it. Matter on-network commissioning needs only link-local IPv6
+# and its multicast (ff02::fb mDNS, ff02::1), so the guard refuses router
+# advertisements (no SLAAC global addresses or RA default routes), removes any
+# global unicast addresses/routes that exist, and never forwards IPv6.
+# Autoconfiguration itself stays ON: the kernel forms the link-local address
+# only under autoconf, and an interface brought up after the guard started
+# would get none at all with it off; with RAs refused it forms link-local
+# only. The defaults also apply to interfaces created later. On stock
+# 2.6.31 there is no IPv6 and this is a no-op.
+ipv6_local_only() {
+  [ -d "$IPV6_SYS" ] || return 0
+  _f=""
+  for _f in accept_ra forwarding accept_redirects accept_source_route; do
+    for _d in all default; do
+      _p="$IPV6_SYS/conf/$_d/$_f"
+      [ -w "$_p" ] && echo 0 > "$_p" 2>/dev/null || true
+    done
+  done
+  for _if in "$SYS"/class/net/*; do
+    [ -d "$_if" ] || continue
+    _n=${_if##*/}
+    for _p in "$IPV6_SYS/conf/$_n/accept_ra" \
+              "$IPV6_SYS/conf/$_n/forwarding"; do
+      [ -w "$_p" ] && echo 0 > "$_p" 2>/dev/null || true
+    done
+  done
+  # No global unicast address, whatever put it there (SLAAC, DHCPv6, manual).
+  # Filtered by prefix here, not by "scope global": busybox ip may ignore the
+  # scope argument, and deleting the link-local address would break Matter
+  # commissioning. Link-local is fe80::/10 (fe8*/fe9*/fea*/feb*), multicast
+  # ff00::/8, loopback ::1: those stay.
+  $IP6 -6 -o addr show 2>/dev/null | while read -r _idx _name _fam _addr _rest; do
+    [ -n "$_addr" ] || continue
+    case "$_addr" in
+      fe8*|fe9*|fea*|feb*|ff*|::1*) ;;
+      *) $IP6 -6 addr del "$_addr" dev "$_name" >/dev/null 2>&1 || true ;;
+    esac
+  done
+  # No IPv6 default route (and no global route left behind by a router
+  # advertisement). Link-local fe80::/10, multicast ff00::/8 and ::1 stay.
+  $IP6 -6 route show 2>/dev/null | while read -r _dst _rest; do
+    case "$_dst" in
+      default|*:*) ;; # examined below
+      *) continue ;;
+    esac
+    case "$_dst" in
+      default)
+        _n=0
+        while [ "$_n" -lt 8 ] && $IP6 -6 route del default >/dev/null 2>&1; do
+          _n=$((_n + 1))
+        done
+        ;;
+      fe8*|fe9*|fea*|feb*|ff*|::1|::) ;;
+      *) $IP6 -6 route del "$_dst" >/dev/null 2>&1 || true ;;
+    esac
+  done
+  return 0
+}
+
 wifi_watchdog() {
   [ -f "$USBETH_WIFI_OFF" ] || [ -f "$LAN_DEV_FILE" ] || return 0
   usbeth_worker_alive && return 0
@@ -268,6 +338,7 @@ enforce_once() {
   wifi_watchdog
   LAN=$(lan_dev)
   ensure_multicast_route
+  ipv6_local_only
   CURRENT_GATEWAY=$(default_gateway "$LAN")
   if blocker_enabled; then
     [ -n "$CURRENT_GATEWAY" ] && echo "$CURRENT_GATEWAY" > "$GATEWAY_STATE"

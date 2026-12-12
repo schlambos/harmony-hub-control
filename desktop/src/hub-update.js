@@ -50,6 +50,7 @@ const HUB_FILES = {
   "payload/scripts/hubd_service.sh": ["/data/codex/hubd_service.sh", "755", 1],
   "payload/scripts/codex_breadcrumb.sh": ["/data/codex/codex_breadcrumb.sh", "755", 1],
   "payload/scripts/usb_port_service.sh": ["/data/codex/usb_port_service.sh", "755", 1],
+  "payload/scripts/matter_usb.sh": ["/data/codex/matter_usb.sh", "755", 1],
   "payload/scripts/bundled_plugins.sh": ["/data/codex/bundled_plugins.sh", "755", 1],
   "payload/plugins/com.melodious.webos.stamp": ["/data/codex/plugins/bundled/com.melodious.webos.stamp", "644", 1],
   "payload/plugins/com.melodious.androidtv.stamp": ["/data/codex/plugins/bundled/com.melodious.androidtv.stamp", "644", 1],
