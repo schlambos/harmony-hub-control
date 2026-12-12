@@ -2601,14 +2601,16 @@ const simHomeControl = [
 ];
 
 function simHomeControlPublic(device) {
-  return { ...device, alsoClears: [...device.alsoClears] };
+  // A removed device stays listed as ignored (#504), with nothing left for a
+  // further removal to clear.
+  return { ...device, alsoClears: device.ignored ? [] : [...device.alsoClears] };
 }
 
 function handleHomeControlRemove(res, params) {
   const id = String(params.deviceId ?? "");
   const index = simHomeControl.findIndex((d) => d.id === id);
-  if (!id || index < 0) {
-    // An unknown id is a quiet no-op, like the hub's.
+  if (!id || index < 0 || simHomeControl[index].ignored) {
+    // An unknown or already-removed id is a quiet no-op, like the hub's.
     sendJson(res, 200, { ok: true, localOnly: true, noOp: true, removed: {}, references: [] });
     return;
   }
@@ -2621,13 +2623,28 @@ function handleHomeControlRemove(res, params) {
     });
     return;
   }
-  simHomeControl.splice(index, 1);
+  device.ignored = true;
   sendJson(res, 200, {
-    ok: true, localOnly: true, reloaded: true,
+    ok: true, localOnly: true, reloaded: true, ignored: true,
     deviceId: id, name: device.name,
     removed: { groups: [], maps: [], buttons: [], programs: [] },
     references: [], alsoClears: device.alsoClears,
     gatewayRemoved: device.gatewayLastDevice ? device.gatewayId : null,
+  });
+}
+
+function handleHomeControlRestore(res, params) {
+  const id = String(params.deviceId ?? "");
+  const device = simHomeControl.find((d) => d.id === id);
+  if (!id || !device || !device.ignored) {
+    sendJson(res, 200, { ok: true, localOnly: true, noOp: true, restored: false, removed: {}, references: [] });
+    return;
+  }
+  delete device.ignored;
+  sendJson(res, 200, {
+    ok: true, localOnly: true, restored: true, reloaded: true,
+    deviceId: id, name: device.name,
+    removed: {}, references: [], alsoClears: [],
   });
 }
 
@@ -3582,7 +3599,7 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/webos/devices", "POST /api/webos/save", "POST /api/webos/pair-start", "POST /api/webos/pair-cancel",
   "POST /api/webos/refresh", "POST /api/webos/forget",
   // Home-control devices added in the Logitech app.
-  "POST /api/home-control/remove",
+  "POST /api/home-control/remove", "POST /api/home-control/restore",
 ]);
 const SAME_ORIGIN_JSON_ERROR =
   "This change takes a JSON request (Content-Type: application/json) from the hub's own web app.";
@@ -3915,6 +3932,9 @@ async function handleApi(req, res, pathname, url) {
       return;
     case "POST /api/home-control/remove":
       handleHomeControlRemove(res, params);
+      return;
+    case "POST /api/home-control/restore":
+      handleHomeControlRestore(res, params);
       return;
     case "GET /api/webos/status":
       sendJson(res, 200, { ok: true, version: "1.0.0", tvs: [...simWebOs.tvs.values()].map(simWebOsPublicTv) });

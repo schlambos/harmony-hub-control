@@ -26,6 +26,9 @@ data class HomeControlDevice(
     /** True when this is the last device on its bridge or account, so the removal takes that too. */
     val gatewayLastDevice: Boolean,
     val alsoClears: List<String>,
+    /** True when the hub has this device on its removed list (#504): it stays listed so it can be
+     *  added back, but it is out of the hub's home-control config and its LIGHTS group. */
+    val ignored: Boolean = false,
 ) {
     /** What it is and which bridge or account it is on. */
     val subtitle: String
@@ -35,13 +38,14 @@ data class HomeControlDevice(
             val made = listOf(manufacturer, model).filter { it.isNotBlank() }
             if (made.isNotEmpty()) parts += made.joinToString(" ")
             if (gatewayName.isNotBlank()) parts += "on $gatewayName"
+            if (ignored) parts += "removed"
             return parts.joinToString(" · ")
         }
 
     /** The confirm sheet's text: what goes, and what else goes with it. */
     val confirmText: String
         get() {
-            val lead = "Remove $name from this hub? This cannot be undone."
+            val lead = "Remove $name from this hub? You can add it back from this list afterwards."
             return if (alsoClears.isEmpty()) "$lead Nothing else refers to it."
             else "$lead Also clears: ${alsoClears.joinToString(", ")}."
         }
@@ -59,14 +63,14 @@ data class HomeControlDevice(
             "keypad" to "Keypad",
         )
 
-        /** One group note for the whole list: what a removal does, and what a bridge that still
-         *  reports a device does about it. */
+        /** One group note for the whole list: what a removal does, and that it now sticks (#504)
+         *  even when the bridge reports the device again after a restart. */
         fun groupNote(devices: List<HomeControlDevice>): String {
             if (devices.isEmpty()) return ""
-            val base = "These were added in the Logitech app. Removing one clears every reference to it, " +
-                "including its home-control buttons and any activity step that sets it."
-            return if (devices.any { it.gatewayLastDevice }) base
-            else "$base A bridge that still reports a device adds it back the next time the hub restarts that bridge's plugin."
+            return "These were added in the Logitech app. Removing one clears every reference to it, " +
+                "including its home-control buttons and any activity step that sets it, and keeps it " +
+                "removed even when its bridge reports it again after a restart. Add back brings a removed " +
+                "device back; references a removal cleared stay cleared."
         }
 
         /** The devices the hub reported, in the hub's order. Anything without an id is dropped
@@ -92,6 +96,7 @@ data class HomeControlDevice(
                     ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull }
                     ?.filter { it.isNotBlank() }
                     .orEmpty(),
+                ignored = (get("ignored") as? JsonPrimitive)?.booleanOrNull == true,
             )
         }
 
