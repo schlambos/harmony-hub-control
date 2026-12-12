@@ -2457,7 +2457,8 @@ end
 -- far) and makes it the background. A picture that drops off the list loses
 -- its files. "select" switches to a picture already in the list; "default"
 -- goes back to Logitech's default background. Nothing reloads the engine:
--- publishing a revision is enough for the remote to sync its settings.
+-- publishing a revision with a new contentVersion is enough for the remote
+-- to sync its settings and fetch the picture (#462).
 local REMOTE_BACKGROUND_FILE = "^/var/volatile/codex%-remote%-background%-%d+%.png$"
 local REMOTE_BACKGROUND_SMALL_FILE = "^/var/volatile/codex%-remote%-background%-%d+%-small%.png$"
 local REMOTE_BACKGROUND_SIZE = {width = 240, height = 320}
@@ -2490,6 +2491,15 @@ local function stagedPng(path, pattern, size, what)
   end
   if size and (uint32At(data, 17) ~= size.width or uint32At(data, 21) ~= size.height) then
     return nil, string.format("the %s must be %dx%d", what, size.width, size.height)
+  end
+  -- A screen remote shows only some PNG kinds: 8-bit RGBA (what a browser
+  -- canvas writes) and 8-bit palette (what an Elite shows); an RGB picture
+  -- stays blank on an Ultimate (#238, #462). Exact-size pictures only, the
+  -- same check codex_webui makes; pictures of any size (Logitech's own
+  -- logos and icons) keep whatever kind Logitech sent.
+  if size and (string.byte(data, 25) ~= 8 or
+      (string.byte(data, 26) ~= 6 and string.byte(data, 26) ~= 3)) then
+    return nil, "the " .. what .. " must be an 8-bit RGBA or palette PNG"
   end
   return data
 end
@@ -2683,8 +2693,13 @@ local function commitRemoteBackground(request)
       deleteRemoteImage(value)
     end
   end
-  bumpRevision()
+  -- Pictures changed too, so the revision must move contentVersion: a
+  -- screen remote fetches its background only when it moves, and without
+  -- it the remote learned the new picture's name but never asked for the
+  -- picture itself, leaving the screen black (#462).
+  bumpRevision(true)
   result.configVersion = digest.configVersion
+  result.contentVersion = digest.contentVersion
   result.settingsEtag = settingsEtag
   return result
 end

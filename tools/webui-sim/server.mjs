@@ -1017,6 +1017,11 @@ function simBgPng(text, width, height, what) {
   }
   const w = bytes.readUInt32BE(16), h = bytes.readUInt32BE(20);
   if (w !== width || h !== height) return { error: `The ${what} must be ${width}x${height} pixels, not ${w}x${h}.` };
+  // Only 8-bit RGBA or palette PNGs show on a screen remote (#238, #462);
+  // the hub checks the same in stage_png_text and stagedPng.
+  if (bytes[24] !== 8 || (bytes[25] !== 6 && bytes[25] !== 3)) {
+    return { error: `The ${what} must be an 8-bit RGBA or palette PNG.` };
+  }
   return { bytes };
 }
 

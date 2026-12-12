@@ -36,7 +36,9 @@ large photo never leaves your phone or computer at full size.
   240×320, and its 60×80 thumbnail) and hands it to `codexactivity`
   (`CommitRemoteBackground`), which saves both as images in the hub's resource
   store (`<name>.png`, `<name>_small.png`), makes the picture the background,
-  puts it first in `UserImages` and publishes a new revision. A picture that
+  puts it first in `UserImages` and publishes a new revision. The web app
+  sends 8-bit RGBA or palette PNGs, which are the kinds a screen remote
+  shows; an RGB PNG stays blank, so the hub refuses one. A picture that
   drops off the list loses its files. Names follow Logitech's form,
   `<account id>_<uuid>.png`, or the uuid alone on a hub that doesn't know its
   account.
