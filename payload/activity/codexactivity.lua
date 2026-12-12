@@ -6765,6 +6765,14 @@ local HOME_REMOTES = {
     rockers = {RockerUp = "Up", RockerDown = "Down"},
     swallowNothing = true,
   },
+  -- The other Companion equad: the stock AutomationConfig pass treats it
+  -- exactly like the 16422 (userconfigreader guinessEquadId), with the same
+  -- Ha1-Ha4 and rocker key names.
+  ["16423"] = {
+    keys = {Ha1 = true, Ha2 = true, Ha3 = true, Ha4 = true},
+    rockers = {RockerUp = "Up", RockerDown = "Down"},
+    swallowNothing = true,
+  },
   ["16417"] = {
     keys = {HomeControl1 = true, HomeControl2 = true, HomeControl3 = true, HomeControl4 = true},
     rockers = {HomeControlPlus = "Up", HomeControlMinus = "Down"},
@@ -6789,9 +6797,9 @@ local function requestResourceReload(name)
   return writeFileAtomic(RESOURCE_RELOAD_FLAG, pending .. "\n" .. name)
 end
 
-local function rootButtons(account)
+local function rootButtons(account, rootMapId)
   local root = type(account) == "table" and type(account.buttonMaps) == "table" and
-    account.buttonMaps[HOME_ROOT_MAP] or nil
+    account.buttonMaps[rootMapId or HOME_ROOT_MAP] or nil
   return root and type(root.buttons) == "table" and root.buttons or nil
 end
 
@@ -6804,45 +6812,54 @@ local function isAutomationBinding(button)
 end
 
 -- After every MapList load the engine's reader removes Ha1-Ha4 from the
--- Companion's root map and rebuilds them from AutomationConfig only. Put
--- back the MapList's own keys it removed. When a key has a Melodious
+-- Companion's root map (whichever equad, 16422 or 16423, its RF info lists
+-- first) and rebuilds them from AutomationConfig only. Put back the
+-- MapList's own keys it removed, on either root. When a key has a Melodious
 -- assignment in MapList, that wins over an AutomationConfig rebuild for the
--- same key (leftover Logitech/Hue bindings, #301): the press must do what
--- the user set. A key with no MapList assignment keeps its AutomationConfig
--- binding, which keeps working. The account it gets is remembered for the
--- key hook below.
+-- same key (leftover Logitech/Hue bindings, #301, #468): the press must do
+-- what the user set. A key with no MapList assignment keeps its
+-- AutomationConfig binding, which keeps working. The account it gets is
+-- remembered for the key hook below.
 local function keepRootHomeKeys(original)
   return function(jsonData, account)
     if type(account) == "table" then
       engineAccount = account
     end
+    local roots = {HOME_ROOT_MAP, "16423Root"}
     local kept = {}
-    local before = rootButtons(account)
-    if before then
-      for _, key in ipairs(HOME_KEYS) do
-        if type(before[key]) == "table" and not isAutomationBinding(before[key]) then
-          kept[key] = before[key]
+    for _, rootMapId in ipairs(roots) do
+      local before = rootButtons(account, rootMapId)
+      if before then
+        local keptHere = {}
+        for _, key in ipairs(HOME_KEYS) do
+          if type(before[key]) == "table" and not isAutomationBinding(before[key]) then
+            keptHere[key] = before[key]
+          end
         end
+        kept[rootMapId] = keptHere
       end
     end
     local result = original(jsonData, account)
-    local after = rootButtons(account)
-    if after then
-      local restored = {}
-      for _, key in ipairs(HOME_KEYS) do
-        -- `before` was captured pre-wipe, so `kept[key]` is the MapList
-        -- button (nil unless MapList has that key, because on a first load
-        -- the map came from MapList and on later loads from the previous
-        -- pass, which only holds restored or automation buttons). When the
-        -- pass rebuilt the key from AutomationConfig, replace that binding
-        -- with the user's assignment.
-        if kept[key] and after[key] ~= kept[key] then
-          after[key] = kept[key]
-          restored[#restored + 1] = key
+    for _, rootMapId in ipairs(roots) do
+      local after = rootButtons(account, rootMapId)
+      local keptHere = kept[rootMapId]
+      if after and keptHere then
+        local restored = {}
+        for _, key in ipairs(HOME_KEYS) do
+          -- `before` was captured pre-wipe, so `keptHere[key]` is the MapList
+          -- button (nil unless MapList has that key, because on a first load
+          -- the map came from MapList and on later loads from the previous
+          -- pass, which only holds restored or automation buttons). When the
+          -- pass rebuilt the key from AutomationConfig, replace that binding
+          -- with the user's assignment.
+          if keptHere[key] and after[key] ~= keptHere[key] then
+            after[key] = keptHere[key]
+            restored[#restored + 1] = key
+          end
         end
-      end
-      if #restored > 0 then
-        log.notice("codexactivity: kept home-control keys", table.concat(restored, " "))
+        if #restored > 0 then
+          log.notice("codexactivity: kept home-control keys", table.concat(restored, " "))
+        end
       end
     end
     return result
@@ -7013,11 +7030,13 @@ local function installButtonCommandHook()
   return true
 end
 
--- Whether the hub's MapList gives the Companion's root map home keys.
+-- Whether the hub's MapList gives a Companion root map (16422 or 16423)
+-- home keys.
 local function hasRootHomeKeys()
   local text = readFile(MAP_LIST_FILE) or ""
-  return text:find(HOME_ROOT_MAP, 1, true) ~= nil and
-    text:find('"ButtonKey"%s*:%s*"Ha[1-4]"') ~= nil
+  local hasRoot = text:find(HOME_ROOT_MAP, 1, true) ~= nil or
+    text:find("16423Root", 1, true) ~= nil
+  return hasRoot and text:find('"ButtonKey"%s*:%s*"Ha[1-4]"') ~= nil
 end
 
 -- Action tiles (#310, the hook is @HGBaum's design). A favorite on a screen
@@ -7218,20 +7237,35 @@ function remoteMapRepair.homeControlAutomation.nothingSequence(sequence)
     step.Duration == 0 and step.Order == 1
 end
 
--- The Ha keys with a Melodious assignment in 16422Root, in the web editor's
--- terms (tools/webui-sim home-buttons-model readEntry): the press is a
--- Melodious-owned action and the long press is absent or owned. A
+-- The Ha keys with a Melodious assignment in any Companion map, in the web
+-- editor's terms (tools/webui-sim home-buttons-model readEntry): the press
+-- is a Melodious-owned action and the long press is absent or owned. A
 -- ButtonHomeControlAction (legacy Logitech, "set up elsewhere") or any other
 -- unowned action means no Melodious assignment, so nothing is repaired for
 -- that key.
+--
+-- Every Companion map counts, not just 16422Root (#468): the editor saves
+-- the global assignment in the root map and per-activity assignments in
+-- <equad>Activity<id> maps, and the stock AutomationConfig pass rebuilds
+-- the root of whichever Companion equad it pairs (16422 or 16423). An
+-- assignment in any of those maps conflicts with the leftover
+-- AutomationConfig binding for the same key, so saving or repairing must
+-- clear it. A lone owned long press also counts: the engine's reader
+-- promotes it to the press when the press is absent (getButtonMaps).
+-- "Nothing" in one activity does not count: turning a button off there is
+-- not an assignment.
 function remoteMapRepair.homeControlAutomation.melodiousKeys(mapList)
   local assigned = {}
   if type(mapList) ~= "table" or type(mapList.ButtonMaps) ~= "table" then
     return assigned
   end
+  local harness = remoteMapRepair.homeControlAutomation
   for _, map in ipairs(mapList.ButtonMaps) do
-    if type(map) == "table" and map.ButtonMapIdentifier == HOME_ROOT_MAP and
-        type(map.Buttons) == "table" then
+    local identifier = type(map) == "table" and map.ButtonMapIdentifier or nil
+    local equad = type(identifier) == "string" and identifier:sub(1, 5) or nil
+    local companionMap = (equad == "16422" or equad == "16423") and
+      (identifier:sub(6) == "Root" or identifier:sub(6, 13) == "Activity")
+    if companionMap and type(map.Buttons) == "table" then
       local sequences = type(map.Sequences) == "table" and map.Sequences or {}
       for _, button in ipairs(map.Buttons) do
         if type(button) == "table" and button.__type == "HardRemoteButton" then
@@ -7242,16 +7276,25 @@ function remoteMapRepair.homeControlAutomation.melodiousKeys(mapList)
           end
           if home and assigned[key] == nil then
             local press, long = button.ButtonAction, button.ButtonLongPressAction
-            local pressOwned = press ~= nil and remoteMapRepair.homeControlAutomation.actionType(press) ~= ""
-            local longOwned = long == nil or long == json.null or remoteMapRepair.homeControlAutomation.actionType(long) ~= ""
-            if pressOwned and longOwned then
+            local pressAbsent = press == nil or press == json.null
+            local longAbsent = long == nil or long == json.null
+            local longOwned = longAbsent or harness.actionType(long) ~= ""
+            -- The action the engine will run for a press: the press, or the
+            -- lone long press it promotes when the press is absent.
+            local effective = nil
+            if not pressAbsent and harness.actionType(press) ~= "" then
+              effective = press
+            elseif pressAbsent and not longAbsent and harness.actionType(long) ~= "" then
+              effective = long
+            end
+            if effective ~= nil and longOwned then
               local nothing = false
-              if remoteMapRepair.homeControlAutomation.actionType(press) == "ButtonSequenceAction" and
-                  press.SequenceId ~= nil and press.SequenceId ~= json.null then
+              if harness.actionType(effective) == "ButtonSequenceAction" and
+                  effective.SequenceId ~= nil and effective.SequenceId ~= json.null then
                 for _, sequence in ipairs(sequences) do
                   if type(sequence) == "table" and
-                      tostring(sequence.SequenceId) == tostring(press.SequenceId) and
-                      remoteMapRepair.homeControlAutomation.nothingSequence(sequence) then
+                      tostring(sequence.SequenceId) == tostring(effective.SequenceId) and
+                      harness.nothingSequence(sequence) then
                     nothing = true
                     break
                   end
@@ -8969,6 +9012,23 @@ function remoteMapRepair.activitySteps.fireCommands(original)
   return function(commandsList, devices, params, protocols, args)
     if type(original) ~= "function" or type(commandsList) ~= "table" then
       return original(commandsList, devices, params, protocols, args)
+    end
+    -- #464: stock's leave pass (and its sequence pass) calls fireCommandsList
+    -- with no protocols, so a network device's sendIpCommand gets
+    -- protocol=nil and ipmanager drops the command ("no matching plugin
+    -- found") instead of rendering its ControlSection. IR and Bluetooth
+    -- never read the protocol, which is why only transport-64 devices
+    -- (Home Assistant, Android TV, webOS, ...) lost their end steps while IR
+    -- end steps and every start step worked. Dispatch a protocols-less call
+    -- exactly like a start: the engine account's protocols, captured at
+    -- config load, else the last table a caller handed us (a start always
+    -- precedes the leave pass that ends it).
+    if protocols ~= nil then
+      remoteMapRepair.activitySteps.lastProtocols = protocols
+    elseif type(engineAccount) == "table" and type(engineAccount.protocols) == "table" then
+      protocols = engineAccount.protocols
+    else
+      protocols = remoteMapRepair.activitySteps.lastProtocols
     end
     if params ~= nil then
       -- Button-press path: stock fires one command and returns. Pass the

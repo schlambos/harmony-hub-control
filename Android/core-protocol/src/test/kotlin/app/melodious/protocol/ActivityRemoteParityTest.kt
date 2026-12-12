@@ -165,6 +165,85 @@ class ActivityRemoteParityTest {
         error("tools/webui-sim/fixtures/activity-config.json not found above ${System.getProperty("user.dir")}")
     }
 
+    // #461: a Bluetooth Shield in a streamer activity. Its Touch map spells
+    // the D-pad keys "Up"/"OK", and the activity maps carry no Direction or
+    // Select hard keys at all in some setups — the device page's arrows work
+    // (matched by alias against the device's own commands), so the activity
+    // remote must resolve the same keys the same way.
+    private fun shieldFixture(spellArrowsOnTouch: Boolean): JsonObject = Json.parseToJsonElement(
+        """
+        {
+          "revision": "r",
+          "activityList": {"Activities": [
+            {"Id-": 7, "Name": "Watch Shield TV", "Roles": [
+              {"__type": "DisplayActivityRole", "DeviceId-": 12},
+              {"__type": "PlayMovieActivityRole", "DeviceId-": 11},
+              {"__type": "VolumeActivityRole", "DeviceId-": 13}
+            ]}
+          ]},
+          "functionList": {},
+          "deviceList": {"DevicesWithFeatures": [
+            {"Device": {"Id-": 11, "Name": "NVIDIA SHIELD TV Pro"},
+             "Commands": [
+               {"Name": "DirectionUp", "FunctionId-": 65}, {"Name": "DirectionDown", "FunctionId-": 62},
+               {"Name": "DirectionLeft", "FunctionId-": 63}, {"Name": "DirectionRight", "FunctionId-": 64},
+               {"Name": "Select", "FunctionId": 139}, {"Name": "Play"}, {"Name": "Home"}
+             ]},
+            {"Device": {"Id-": 12, "Name": "Sony TV"},
+             "Commands": [{"Name": "Play"}, {"Name": "VolumeUp"}, {"Name": "VolumeDown"}]},
+            {"Device": {"Id-": 13, "Name": "Soundbar"},
+             "Commands": [{"Name": "VolumeUp"}, {"Name": "VolumeDown"}, {"Name": "Mute"}]}
+          ]},
+          "mapList": {"ButtonMaps": [
+            {"ActivityId-": 7, "ButtonMapIdentifier": "16414Activity7", "__type": "ActivityButtonMap", "Buttons": [
+              {"__type": "HardRemoteButton", "ButtonKey": "Play",
+               "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 12, "CommandName": "Play", "FunctionId-": 1}},
+              {"__type": "HardRemoteButton", "ButtonKey": "VolumeUp",
+               "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 13, "CommandName": "VolumeUp", "FunctionId-": 2}}
+            ]},
+            {"ActivityId-": 7, "ButtonMapIdentifier": "16417Activity7", "__type": "ActivityButtonMap", "Buttons": [
+              ${if (spellArrowsOnTouch) """
+              {"__type": "HardRemoteButton", "ButtonKey": "Up",
+               "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 11, "CommandName": "DirectionUp", "FunctionId-": 65}},
+              {"__type": "HardRemoteButton", "ButtonKey": "OK",
+               "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 11, "CommandName": "Select", "FunctionId-": 139}},
+              """ else ""}
+              {"__type": "HardRemoteButton", "ButtonKey": "Menu",
+               "ButtonAction": {"__type": "ButtonCommandAction", "DeviceId-": 11, "CommandName": "Menu", "FunctionId-": 3}}
+            ]}
+          ]}
+        }
+        """.trimIndent(),
+    ).jsonObject
+
+    @Test
+    fun `Touch label spellings of the D-pad keys resolve on the activity remote`() {
+        val keys = ActivityGraphBuilder.resolveActivityRemoteKeyMap(
+            ActivityGraphBuilder.parseConfigSnapshot(shieldFixture(spellArrowsOnTouch = true)), "7",
+        )
+
+        assertEquals("11", keys.getValue("DirectionUp").pressDeviceId)
+        assertEquals("DirectionUp", keys.getValue("DirectionUp").pressCommand)
+        assertEquals("Select", keys.getValue("Select").pressCommand)
+    }
+
+    @Test
+    fun `missing navigation keys are filled from the activity streamer like the device page`() {
+        val keys = ActivityGraphBuilder.resolveActivityRemoteKeyMap(
+            ActivityGraphBuilder.parseConfigSnapshot(shieldFixture(spellArrowsOnTouch = false)), "7",
+        )
+
+        for (key in listOf("DirectionUp", "DirectionDown", "DirectionLeft", "DirectionRight")) {
+            assertEquals("$key fills from the Shield", "11", keys.getValue(key).pressDeviceId)
+            assertEquals("$key sends the Shield command of the same name", key, keys.getValue(key).pressCommand)
+        }
+        assertEquals("Select", keys.getValue("Select").pressCommand)
+        assertEquals("11", keys.getValue("Select").pressDeviceId)
+        // Keys the maps do set keep their mapped device.
+        assertEquals("12", keys.getValue("Play").pressDeviceId)
+        assertEquals("13", keys.getValue("VolumeUp").pressDeviceId)
+    }
+
     @Test
     fun `unknown activity has no keys and no number pad`() {
         val keys = ActivityGraphBuilder.resolveActivityRemoteKeyMap(snapshot(), "999")

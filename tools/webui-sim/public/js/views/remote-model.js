@@ -467,6 +467,12 @@ export const KEY_LABELS = Object.freeze({
 const CANONICAL = new Map([
   ["dash", "NumberPlus"],
   ["enter", "NumberEnter"],
+  // The Touch and HID maps spell the D-pad and OK keys by their labels (#461).
+  ["up", "DirectionUp"],
+  ["down", "DirectionDown"],
+  ["left", "DirectionLeft"],
+  ["right", "DirectionRight"],
+  ["ok", "Select"],
   ...Object.keys(KEY_LABELS).map((k) => [k.toLowerCase(), k]),
 ]);
 
@@ -729,7 +735,61 @@ export function activityKeys(config, activityId) {
     if (!key || keys.has(key)) continue;
     keys.set(key, { key, label: KEY_LABELS[key], press: button.action, hold: null });
   }
+  fillMissingNavigation(keys, config, activityId);
   return keys;
+}
+
+/* Navigation keys the activity maps never set (#461): a Bluetooth streamer
+   activity can carry no resolvable Direction/Select hard keys at all, which
+   left the activity remote's D-pad and touchpad dead while the same device
+   page worked (it matches the device's own commands by alias). Fill only
+   those keys, from the activity's control device by the wizard's role chain
+   and the device page's alias matching; keys the maps set are untouched. */
+const NAV_FALLBACK_KEYS = ["DirectionUp", "DirectionDown", "DirectionLeft", "DirectionRight", "Select"];
+const NAV_ROLE_CHAIN = [
+  "PlayGameActivityRole",
+  "PlayMovieActivityRole",
+  "PlayMediaActivityRole",
+  "ChannelChangingActivityRole",
+  "KeyboardTextEntryActivityRole",
+  "DisplayActivityRole",
+];
+
+function fillMissingNavigation(keys, config, activityId) {
+  if (NAV_FALLBACK_KEYS.every((k) => keys.has(k))) return;
+  const activity = (config?.activityList?.Activities ?? [])
+    .find((a) => String(a?.["Id-"]) === String(activityId));
+  const roles = activityRoles(activity);
+  if (!roles.length) return;
+  const orderedIds = [...new Set(
+    NAV_ROLE_CHAIN.flatMap((t) => roles.filter((r) => r.roleType.includes(t)).map((r) => r.deviceId)),
+  )];
+  const devicesById = new Map(
+    (config?.deviceList?.DevicesWithFeatures ?? []).map((entry) => [
+      String(entry?.Device?.["Id-"] ?? ""),
+      {
+        id: String(entry?.Device?.["Id-"] ?? ""),
+        commands: (entry?.Commands ?? []).map((c) => ({ name: String(c?.Name ?? c?.name ?? ""), functionId: c?.["FunctionId-"] ?? c?.functionId ?? null })),
+      },
+    ]),
+  );
+  for (const key of NAV_FALLBACK_KEYS) {
+    if (keys.has(key)) continue;
+    const hotspot = REMOTE_BUTTONS.find((b) => BUTTON_KEY_BY_LABEL[b.label] === key);
+    if (!hotspot) continue;
+    for (const id of orderedIds) {
+      const device = devicesById.get(id);
+      const command = device ? matchCommand(device.commands, hotspot.aliases) : null;
+      if (!command?.name) continue;
+      keys.set(key, {
+        key,
+        label: KEY_LABELS[key],
+        press: { deviceId: device.id, command: command.name, functionId: command.functionId ?? null },
+        hold: null,
+      });
+      break;
+    }
+  }
 }
 
 /* Keypad keys for driving one device directly, matched by command name

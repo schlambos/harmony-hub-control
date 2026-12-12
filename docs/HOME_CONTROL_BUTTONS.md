@@ -117,8 +117,10 @@ Every other key, map, sequence and field is carried through untouched.
   `ButtonKey`.
 - After every MapList load, the AutomationConfig pass
   (`userconfigreader.getAutomationConfiguration`) removes `Ha1`–`Ha4` from
-  `16422Root`, rebuilds them from `AutomationConfig.json` only, and adds
-  `RockerUp` and `RockerDown`. Activity maps keep their keys.
+  the Companion's root map — `16422Root`, or `16423Root` on a hub whose
+  paired Companion reports that equad — rebuilds them from
+  `AutomationConfig.json` only, and adds `RockerUp` and `RockerDown`.
+  Activity maps keep their keys.
 - `processButtonCommand` hands every key with "Rocker" in its name to the home
   automation manager before it reads any button map.
 - A key without a long press is sent again on every `hold`, which flips a
@@ -140,7 +142,7 @@ MapList has Companion home keys.
   - A key with no MapList assignment keeps its AutomationConfig binding,
     which keeps working. The account it gets is remembered for the key
     hook below.
-- **Keys**, around `processButtonCommand`, for `equadId` 16422 only:
+- **Keys**, around `processButtonCommand`, for `equadId` 16422 and 16423:
   - A home key press is remembered as the last home key.
   - A home key that does nothing in the running activity (all its actions are
     delays) is answered `200` for press, hold and release; the engine never
@@ -157,10 +159,14 @@ MapList has Companion home keys.
   same safety rules as the remote-map repair: backup first, only the
   conflicting button's entries, watchdog-fed, engine reload with rollback):
   - On boot, after install, and after the next save of the home buttons,
-    any `AutomationConfig.json` "maps" entry that binds a key the hub's
-    `16422Root` MapList assigns to Melodious is deleted, and `AutomationConfig`
-    is reloaded. A clear in Melodious cannot resurrect the old binding,
-    because the entry is already gone.
+    any `AutomationConfig.json` "maps" entry that binds a key a Companion
+    map assigns to Melodious is deleted, and `AutomationConfig` is
+    reloaded. That is any of `16422Root`/`16423Root` and every
+    `16422Activity<id>`/`16423Activity<id>` override (#468: an assignment
+    saved for one activity, or on the 16423 equad, conflicted just the
+    same but was missed when only `16422Root` was scanned). A clear in
+    Melodious cannot resurrect the old binding, because the entry is
+    already gone.
   - A key with only an AutomationConfig binding (no Melodious assignment,
     including a legacy Logitech `ButtonHomeControlAction` shown as **Set up
     elsewhere**) is never touched and keeps working. Deleting one is only

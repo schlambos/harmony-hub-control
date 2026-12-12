@@ -69,6 +69,34 @@ describe("activityKeys", () => {
   it("is empty for an unknown activity", () => {
     assert.equal(activityKeys(config, "123").size, 0);
   });
+
+  it("folds the Touch's label spellings of the D-pad keys (#461)", () => {
+    assert.equal(canonicalKey("Up"), "DirectionUp");
+    assert.equal(canonicalKey("down"), "DirectionDown");
+    assert.equal(canonicalKey("Left"), "DirectionLeft");
+    assert.equal(canonicalKey("Right"), "DirectionRight");
+    assert.equal(canonicalKey("OK"), "Select");
+  });
+
+  it("fills missing navigation keys from the activity's streamer, like the device page (#461)", () => {
+    // A Bluetooth Shield in a streamer activity: its activity maps carry no
+    // Direction/Select hard keys in a form the remote resolves (the device
+    // page's arrows work, the activity remote's were dimmed and dead).
+    const clone = structuredClone(config);
+    for (const map of clone.mapList.ButtonMaps) {
+      if (String(map["ActivityId-"]) !== SHIELD) continue;
+      map.Buttons = (map.Buttons ?? []).filter((b) => !["DirectionUp", "DirectionDown", "DirectionLeft", "DirectionRight", "Select"].includes(b.ButtonKey));
+    }
+    const filled = activityKeys(clone, SHIELD);
+    for (const key of ["DirectionUp", "DirectionDown", "DirectionLeft", "DirectionRight"]) {
+      assert.equal(filled.get(key)?.press.deviceId, "66690268", key);
+      assert.equal(filled.get(key)?.press.command, key, key);
+    }
+    assert.equal(filled.get("Select")?.press.deviceId, "66690268");
+    assert.equal(filled.get("Select")?.press.command, "Select");
+    // Keys the maps do set are untouched by the fill.
+    assert.equal(filled.get("Exit").press.command, "Back");
+  });
 });
 
 describe("softButtons", () => {

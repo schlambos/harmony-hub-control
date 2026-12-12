@@ -135,7 +135,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /44\/44 checks passed/);
+    assert.match(out, /47\/47 checks passed/);
   });
 });
 
