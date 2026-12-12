@@ -155,9 +155,26 @@ $FlashPath = "/data"
 $Jffs2Page = 4096
 $Jffs2NodeHeader = 68
 $Jffs2DirentHeader = 40
-# Flash kept spare on top of the estimate: one 64 KiB erase block plus 5%.
-$FlashMarginBytes = 64 * 1024
-$FlashMarginPercent = 5
+# Flash kept spare on top of the estimate (#452), as install_webui.py. The
+# free figure the hub reports counts space jffs2 will not give to a write:
+# once fewer than its reserved erase blocks are free, a write is refused as
+# soon as the dirty space left to reclaim drops under one erase block plus
+# 1% of the partition (117,964 bytes on the hub's 5 MiB /data with 64 KiB
+# blocks). Measured on a real hub: with 106,496 bytes still reported free
+# not even a 2-byte file could be written, and codexactivity.lua (139,568
+# estimated, about 145,000 real) needed 262,144 reported free to be written
+# beside itself. So keep 128 KiB the hub reports but cannot write, plus 10%
+# for the estimate itself (codex_webui took 954,368 bytes against 884,364
+# estimated).
+$FlashMarginBytes = 128 * 1024
+$FlashMarginPercent = 10
+# Free flash reads low for a few seconds after files are removed (erase
+# blocks waiting to be erased are not counted yet). Before a step gives up
+# on writing the new copy beside the old one, it re-reads up to this many
+# times, this far apart, while the figure is still rising.
+$FlashSettleReads = 3
+$FlashSettleSeconds = 2
+$NoSpaceText = "No space left on device"
 
 # What harmony-hub-root leaves behind. Its dropbearmulti is our Dropbear
 # ($DropbearBuilds), and its staging folders hold about 0.5 MB of base64
@@ -1539,6 +1556,9 @@ $InstallMode = "two-phase"
 $HandoffOnFlash = $true
 $HandoffRamDir = ""
 $Tier2Dests = @()
+# Destinations whose old copy this run really freed before writing the new
+# one: planned tier 2, or tier 1 that ran out of flash.
+$Tier2Used = [System.Collections.ArrayList]::new()
 $PlanFits = $true
 $PlanPruneCredit = [long]0
 $PlanNeedsPrune = $false
@@ -3201,40 +3221,131 @@ function Install-Sequence() {
     }
 }
 
+function Measure-StepFlash([long]$Need) {
+    # Free flash right now, for one sequential step that wants $Need. A
+    # reading under $Need is taken again ($FlashSettleReads times at most,
+    # while it keeps rising): space freed by the previous step is reported
+    # only once its erase blocks have been erased. $null when the probe
+    # gives no answer; the step then follows the preflight plan.
+    Measure-Flash
+    $avail = $FlashAvail
+    $reads = 0
+    while (($null -ne $avail) -and ($avail -lt $Need) -and ($reads -lt $FlashSettleReads)) {
+        Start-Sleep -Seconds $FlashSettleSeconds
+        Measure-Flash
+        $reads++
+        if (($null -eq $FlashAvail) -or ($FlashAvail -le $avail)) { break }
+        $avail = $FlashAvail
+    }
+    return $avail
+}
+
+function Write-NewCopy($Cand, [string]$New) {
+    # Write and verify <dest>.codex-new; returns "" or the failure reason.
+    if ($Cand.LinkSource) {
+        if (Add-NewCopyLink $Cand $New) { return "" }
+    }
+    $cmd = "cp $(Remote-Quote "$Stage/$($Cand.StagedName)") $(Remote-Quote $New) && " +
+        "chmod $(Remote-Quote $Cand.Mode) $(Remote-Quote $New) && md5sum $(Remote-Quote $New)"
+    $r = Invoke-RemoteRc $cmd $null 180000
+    $last = ($r.Out.Trim() -split "`n")[-1].Trim()
+    $ok = ($r.Code -eq 0) -and ($last -cmatch '^[0-9a-f]{32}  .+$') -and (($last -split "  ", 2)[0] -ceq $Cand.Md5)
+    if (-not $ok) {
+        $reason = $r.Err.Trim()
+        if (-not $reason) { $reason = "copy verification failed" }
+        return $reason
+    }
+    Info "staged dest=$New bytes=$($Cand.Bytes)"
+    return ""
+}
+
+function Invoke-PruneForStep([string]$Dest) {
+    # A write ran out of flash: prune backups to the newest generation of
+    # each kind, once per run. $true when there was something to prune.
+    if ($PrunedToOne) { return $false }
+    if (@(Get-PruneToOneItems).Count -eq 0) { return $false }
+    KV "low_flash_prune_for=$Dest"
+    Remove-PruneToOne | Out-Null
+    return $true
+}
+
+function Clear-OldCopy($Cand) {
+    # Tier 2: stop any running copy and free the old file, whose verified
+    # rollback copy is in RAM. Marked done at once, so any failure from
+    # here restores it.
+    $base = $Cand.Dest.Split('/')[-1]
+    Invoke-RemoteRc ("killall " + (Remote-Quote $base) + " 2>/dev/null || true") $null 30000 | Out-Null
+    $r = Invoke-RemoteRc ("rm -f " + (Remote-Quote $Cand.Dest)) $null 30000
+    if ($r.Code -ne 0) { throw (New-Object InstallFailure "could not free $($Cand.Dest) for its replacement: $($r.Err.Trim())") }
+    foreach ($item in $Changed) { if ($item.Dest -eq $Cand.Dest) { $item.Done = $true } }
+    $Tier2Used.Add($Cand.Dest) | Out-Null
+    KV "tier2_freed=$($Cand.Dest)"
+    Info "freed $($Cand.Dest) before writing its replacement (previous copy verified in RAM)"
+}
+
 function Install-FilesSequentially() {
-    # Low-flash install (#411): replace one file at a time, codex_webui
-    # last. Per file: write and verify <dest>.codex-new, then rename it
-    # over. A tier-2 file first stops any running copy and frees the old
-    # file (its verified rollback copy is in RAM) and is marked done
-    # immediately, so any failure rolls every touched file back.
+    # Low-flash install (#411, #452): replace one file at a time,
+    # codex_webui last, like install_webui.py. Per file: measure free flash
+    # again, then write and verify <dest>.codex-new beside the destination
+    # and rename it over (tier 1). When the measured free flash does not
+    # cover the new copy plus the margin, or the write runs out of flash
+    # anyway, a file being replaced goes tier 2 instead of failing the
+    # install: any running copy is stopped and the old file freed first
+    # (its verified rollback copy is in RAM; marked done immediately, so
+    # any failure restores it), then the new copy is written and renamed
+    # in. A write that still runs out of flash prunes backups to the
+    # newest generation and tries once more. Only then does the step
+    # throw, and every touched file is rolled back from RAM.
     Step "Installing files one at a time (low-flash sequential install)"
     foreach ($cand in (Get-ActiveCandidates)) {
         $new = $cand.Dest + $NewSuffix
         $NewCopies.Add($new) | Out-Null
-        if ($Tier2Dests -ccontains $cand.Dest) {
-            $base = $cand.Dest.Split('/')[-1]
-            Invoke-RemoteRc ("killall " + (Remote-Quote $base) + " 2>/dev/null || true") $null 30000 | Out-Null
-            $r = Invoke-RemoteRc ("rm -f " + (Remote-Quote $cand.Dest)) $null 30000
-            if ($r.Code -ne 0) { throw (New-Object InstallFailure "could not free $($cand.Dest) for its replacement: $($r.Err.Trim())") }
-            foreach ($item in $Changed) { if ($item.Dest -eq $cand.Dest) { $item.Done = $true } }
-            KV "tier2_freed=$($cand.Dest)"
-            Info "freed $($cand.Dest) before writing its replacement (previous copy verified in RAM)"
+        $replace = ($cand.Action -eq "replace")
+        $newCost = [long]$cand.FlashBytes
+        if ($cand.LinkSource) { $newCost = [long]0 }
+        $need1 = [long]0
+        if ($newCost -gt 0) { $need1 = $newCost + (Get-FlashMargin $newCost) }
+        $avail = Measure-StepFlash $need1
+        if ($null -eq $avail) {
+            $tier2 = ($Tier2Dests -ccontains $cand.Dest)
+        } else {
+            $tier2 = ($replace -and ($avail -lt $need1))
+            $tierShown = 1
+            if ($tier2) { $tierShown = 2 }
+            KV "step_flash dest=$($cand.Dest) free=$avail need=$need1 tier=$tierShown"
         }
-        $linked = $false
-        if ($cand.LinkSource) { $linked = Add-NewCopyLink $cand $new }
-        if (-not $linked) {
-            $cmd = "cp $(Remote-Quote "$Stage/$($cand.StagedName)") $(Remote-Quote $new) && " +
-                "chmod $(Remote-Quote $cand.Mode) $(Remote-Quote $new) && md5sum $(Remote-Quote $new)"
-            $r = Invoke-RemoteRc $cmd $null 180000
-            $last = ($r.Out.Trim() -split "`n")[-1].Trim()
-            $ok = ($r.Code -eq 0) -and ($last -cmatch '^[0-9a-f]{32}  .+$') -and (($last -split "  ", 2)[0] -ceq $cand.Md5)
-            if (-not $ok) {
-                $reason = $r.Err.Trim()
-                if (-not $reason) { $reason = "copy verification failed" }
+        $reason = ""
+        if (-not $tier2) {
+            $reason = Write-NewCopy $cand $new
+            if ($reason -and $reason.Contains($NoSpaceText)) {
+                # Out of flash with the old copy still in place. Nothing
+                # live has changed in this step: drop the partial copy and
+                # go on to tier 2 (a new file has no old copy to free, so
+                # it gets the backup prune and one more try).
+                Invoke-RemoteRc ("rm -f " + (Remote-Quote $new)) $null 30000 | Out-Null
+                KV "step_no_space dest=$($cand.Dest) tier=1"
+                Info "$($cand.Dest): not enough flash to write the new copy beside the old one ($reason)"
+                if ($replace) {
+                    $tier2 = $true
+                } elseif (Invoke-PruneForStep $cand.Dest) {
+                    $reason = Write-NewCopy $cand $new
+                }
+            } elseif ($reason) {
                 throw (New-Object InstallFailure "could not write ${new}: $reason")
             }
-            Info "staged dest=$new bytes=$($cand.Bytes)"
         }
+        if ($tier2) {
+            Clear-OldCopy $cand
+            $reason = Write-NewCopy $cand $new
+            if ($reason -and $reason.Contains($NoSpaceText)) {
+                Invoke-RemoteRc ("rm -f " + (Remote-Quote $new)) $null 30000 | Out-Null
+                KV "step_no_space dest=$($cand.Dest) tier=2"
+                if (Invoke-PruneForStep $cand.Dest) {
+                    $reason = Write-NewCopy $cand $new
+                }
+            }
+        }
+        if ($reason) { throw (New-Object InstallFailure "could not write ${new}: $reason") }
         $r = Invoke-RemoteRc ("mv -f " + (Remote-Quote $new) + " " + (Remote-Quote $cand.Dest)) $null 60000
         if ($r.Code -ne 0) { throw (New-Object InstallFailure "rename failed for $($cand.Dest): $($r.Err.Trim())") }
         $NewCopies.Remove($new)
@@ -3249,7 +3360,7 @@ function Restart-AfterRollback() {
     # Restart services after a rollback freed a running file (tier 2): the
     # old file is restored but nothing starts it again (init runs at boot
     # only), so do it here, best effort. Like install_webui.py.
-    if ($Tier2Dests.Count -eq 0) { return }
+    if ($Tier2Used.Count -eq 0) { return }
     try {
         Start-Services
     } catch {

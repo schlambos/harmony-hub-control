@@ -6,11 +6,12 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import zlib from "node:zlib";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const { DROPBEAR_BUILDS, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, changedFiles, defaultSshPath, findHubKey, readHubPayload, readLocalHubZip, unzipCommand, updateHub } = require("../src/hub-update.js");
+const { DROPBEAR_BUILDS, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, changedFiles, defaultSshPath, findHubKey, flashEstimate, readHubPayload, readLocalHubZip, unzipCommand, updateHub } = require("../src/hub-update.js");
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const mac = process.platform === "darwin";
 const win = process.platform === "win32";
@@ -850,6 +851,104 @@ test("hub_update.sh sequential install rolls back earlier files when a later wri
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// #452: a stage as the app sends it since then, with the flash probe (here a
+// stub printing what `avail` holds) and the per-file flash estimates.
+function flashStage(dir, { avail, files }) {
+  const { realStage } = makeApplyingHub(dir, { memFreeKb: 16384 });
+  const hubRoot = path.join(dir, "hubroot");
+  fs.mkdirSync(path.join(realStage, "files"), { recursive: true });
+  fs.mkdirSync(path.join(hubRoot, "data/codex/bin"), { recursive: true });
+  const plan = [];
+  const flash = [];
+  for (const f of files) {
+    f.dest = path.join(hubRoot, "data/codex/bin", f.name);
+    fs.writeFileSync(f.dest, `old-${f.name}`);
+    fs.writeFileSync(path.join(realStage, "files", f.name), `new-${f.name}`);
+    plan.push(`${md5(`new-${f.name}`)} 755 1 ${f.name} ${f.dest}`);
+    flash.push(`${f.name} ${f.flash}`);
+  }
+  fs.writeFileSync(path.join(realStage, "plan"), plan.join("\n") + "\n");
+  fs.writeFileSync(path.join(realStage, "flash"), flash.join("\n") + "\n");
+  fs.writeFileSync(path.join(realStage, "avail"), `${avail}\n`);
+  fs.writeFileSync(path.join(realStage, "codex_flash_free"), `#!/bin/sh
+echo "flash type=0xf15f083d total_bytes=5242880 free_bytes=$(cat "${realStage}/avail") avail_bytes=$(cat "${realStage}/avail") path=$1"
+`, { mode: 0o700 });
+  return { realStage, hubRoot };
+}
+
+test("hub_update.sh measures free flash before each file and frees the old copy first when the new one won't fit beside it (#452)", { skip: win }, () => {
+  // codexactivity.lua's numbers: 139,568 bytes on flash, 200,000 reported
+  // free. rc2 wrote the new copy beside the old one and ran out of flash.
+  // Now the step measures, sees 200,000 < 139,568 + margin, and never
+  // attempts that write: the old copy is freed first. The small file
+  // before it fits and is written beside its old copy as usual. (The
+  // rename stub ends the run before the wiring step, which uses absolute
+  // hub paths; the finished install is the Hub 1 run.)
+  const dir = tmp();
+  try {
+    const files = [{ name: "small", flash: 3368 }, { name: "big", flash: 139568 }];
+    const { realStage, hubRoot } = flashStage(dir, { avail: 200000, files });
+    const [small, big] = files;
+    const bin = path.join(dir, "bin");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "cp"), `#!/bin/sh
+if [ "$2" = "${big.dest}.codex-new" ] && [ -e "${big.dest}" ]; then echo beside >> "${dir}/wrote-beside"; fi
+exec /bin/cp "$@"
+`, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, "mv"), `#!/bin/sh
+if [ "$2" = "${big.dest}.codex-new" ]; then exit 1; fi
+exec /bin/mv "$@"
+`, { mode: 0o755 });
+    const script = path.join(ROOT, "desktop/src/hub-update/hub_update.sh");
+    assert.throws(() => execFileSync("/bin/sh", [script, "apply", realStage], {
+      env: { ...process.env, HUB_UPDATE_ROOT: hubRoot, HUB_FLASH_SETTLE: "0", PATH: `${bin}:${process.env.PATH}` }, stdio: "pipe",
+    }), { status: 1 });
+    const log = fs.readFileSync(path.join(realStage, "log"), "utf8");
+    assert.ok(log.includes(`FLASH ${small.dest} free=200000 need=${3368 + 131072 + 336} tier=1`), log);
+    assert.ok(log.includes(`FLASH ${big.dest} free=200000 need=${139568 + 131072 + 13956} tier=2`), log);
+    assert.ok(log.includes(`STEP freed ${big.dest} (previous copy in RAM)`), log);
+    assert.equal(fs.existsSync(path.join(dir, "wrote-beside")), false, "the new copy was written beside the old one");
+    assert.doesNotMatch(log, /STEP pruning/);
+    assert.match(log, /^RESULT rolled-back Couldn't put .* in place/m);
+    assert.equal(fs.readFileSync(small.dest, "utf8"), "old-small");
+    assert.equal(fs.readFileSync(big.dest, "utf8"), "old-big");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("hub_update.sh refuses before writing anything when the update can't fit even with old copies freed first, and says how short (#452)", { skip: win }, () => {
+  const dir = tmp();
+  try {
+    const files = [{ name: "big", flash: 139568 }];
+    const { realStage, hubRoot } = flashStage(dir, { avail: 100000, files });
+    const script = path.join(ROOT, "desktop/src/hub-update/hub_update.sh");
+    assert.throws(() => execFileSync("/bin/sh", [script, "apply", realStage], {
+      env: { ...process.env, HUB_UPDATE_ROOT: hubRoot, HUB_FLASH_SETTLE: "0" }, stdio: "pipe",
+    }), { status: 1 });
+    const log = fs.readFileSync(path.join(realStage, "log"), "utf8");
+    // Same size as the old copy, so the need is the margin alone:
+    // 131,072 + 10% of 139,568 = 145,028; 45,028 short of 100,000.
+    assert.match(log, /^RESULT nothing-changed The hub doesn't have enough free flash for this update: it is about 44 KB short \(97 KB free\), even with older backup generations removed\..* Nothing changed\.$/m);
+    assert.doesNotMatch(log, /STEP backing up|STEP installing/);
+    assert.equal(fs.readFileSync(files[0].dest, "utf8"), "old-big");
+    assert.equal(fs.existsSync(`${files[0].dest}.codex-new`), false);
+    assert.equal(fs.existsSync(path.join(realStage, "rb")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the app's flash estimate is the installer's (install_webui.py flash_estimate)", () => {
+  // 40-byte directory entry + name, then one 68-byte node header per 4 KiB
+  // page holding the smaller of the page and its zlib level-3 stream.
+  assert.equal(flashEstimate(Buffer.alloc(0), "x.codex-new"), 52);
+  const zeros = flashEstimate(Buffer.alloc(8192), "x.codex-new");
+  assert.equal(zeros, 52 + 2 * ((68 + zlib.deflateSync(Buffer.alloc(4096), { level: 3 }).length + 3) & ~3));
+  const noise = crypto.randomBytes(4096);
+  assert.equal(flashEstimate(noise, "x.codex-new"), 52 + 68 + 4096);
 });
 
 // End to end against tools/hub-emu with Dropbear on 127.0.0.1:2222 and a test
