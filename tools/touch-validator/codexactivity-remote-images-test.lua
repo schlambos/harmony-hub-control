@@ -134,8 +134,10 @@ local function be32(n)
     math.floor(n / 256) % 256, n % 256)
 end
 local function png(width, height, tag)
+  -- 8-bit RGBA, as a browser canvas writes the icon the editor uploads
+  -- (exact-size pictures must be a kind a screen remote shows, #462).
   return "\137PNG\r\n\26\n" .. "\0\0\0\13IHDR" .. be32(width) .. be32(height) ..
-    "\8\2\0\0\0" .. (tag or "pixels")
+    "\8\6\0\0\0" .. (tag or "pixels")
 end
 
 -- The fake hub: JSON resources and images with etags, the staged upload, and
