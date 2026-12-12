@@ -266,7 +266,7 @@ apply() {
     for dest in $(sed -n '1!G;h;$p' "$S/done" 2>/dev/null); do
       name=$(grep " $dest\$" "$PLAN" | awk '{print $4}')
       if [ -f "$S/rb/$name" ]; then
-        cp -p "$S/rb/$name" "$dest.codex-rb" && mv -f "$dest.codex-rb" "$dest" || ok=0
+        cp -p "$S/rb/$name" "$dest.codex-rb" && mv -f "$dest.codex-rb" "$dest" || { rm -f "$dest.codex-rb"; ok=0; }
         [ "$(md5_of "$dest")" = "$(cat "$S/rb/$name.md5")" ] || ok=0
       elif [ -f "$S/rb/$name.absent" ]; then
         rm -f "$dest" || ok=0
@@ -486,9 +486,39 @@ apply() {
     cp "$S/files/$name" "$dest.codex-new" && chmod "$mode" "$dest.codex-new" &&
       [ "$(md5_of "$dest.codex-new")" = "$md5" ]
   }
+  # Free the old copy of $dest before its new copy is written (tier 2).
+  # Stop what runs it, then empty the file before removing it. Emptying
+  # gives the flash back even while something still has the file open,
+  # which removing alone does not (on Hub 1 a removed codex_webui kept its
+  # 892 KB until the update ended, and the new copy ran out of flash).
+  # While the old copy is still executing, emptying is refused ("Text
+  # file busy"): wait for it to go, at most 15 s, killing it outright
+  # after 5. If it never goes, nothing has been changed for this file.
+  freed_any=0
+  free_old_copy() {
+    base=$(echo "$dest" | sed 's#.*/##')
+    freed_any=1
+    killall "$base" 2>/dev/null || true
+    n=0
+    until cp /dev/null "$dest" 2>/dev/null; do
+      n=$((n + 1))
+      [ "$n" -ge 15 ] && return 1
+      [ "$n" -ge 5 ] && killall -9 "$base" 2>/dev/null
+      sleep 1
+    done
+    echo "$dest" >> "$S/done"
+    rm -f "$dest" || return 1
+    say "STEP freed $dest (previous copy in RAM)"
+    now=$(flash_avail "$S")
+    [ -n "$now" ] && say "FLASH $dest freed free=$now"
+    return 0
+  }
   fail_rolled_back() {
     remove_new_copies
     if rollback; then
+      # A freed file's program was stopped: start the services again on
+      # the restored software (on the hub only; tests run under a root).
+      if [ "$freed_any" = 1 ] && [ -z "$R" ]; then start_services; fi
       release_staging
       result rolled-back "The hub ran out of flash while writing $dest, so it went back to its previous software. Free space on the hub (delete older backup generations, keeping the newest, or remove the Extender package if you no longer use one), then try the update again."
     else
@@ -550,12 +580,8 @@ apply() {
     fi
     if [ "$ok" = 0 ]; then
       if [ -f "$dest" ]; then
-        base=$(echo "$dest" | sed 's#.*/##')
-        killall "$base" 2>/dev/null || true
-        rm -f "$dest" || { fail_rolled_back; return 1; }
-        echo "$dest" >> "$S/done"
+        free_old_copy || { fail_rolled_back; return 1; }
         tier2=1
-        say "STEP freed $dest (previous copy in RAM)"
         if ! write_new; then
           rm -f "$dest.codex-new"
           if ! prune_once || ! write_new; then fail_rolled_back; return 1; fi

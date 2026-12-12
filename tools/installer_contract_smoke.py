@@ -157,6 +157,8 @@ class FakeHub:
         # (killall <name>, the services restart, or a reboot).
         self.held_open: set[str] = set()
         self.held_flash: dict[str, int] = {}
+        # Files still executing after 15 s: emptying them is refused.
+        self.busy_text: set[str] = set()
         # Charge the handoff backup written to flash (off: free, as before).
         self.charge_handoff = False
         # ENOSPC the first N .codex-new writes of this destination while its
@@ -577,10 +579,27 @@ class FakeHub:
             return 0, " 4242 root     codex_webui\n", ""
 
         if c.startswith("killall "):
-            # A tier-2 low-flash step stopping a running copy (best effort).
-            self.events.append(("killall", shlex.split(c)[1]))
-            self.stop_holding(shlex.split(c)[1])
-            return 0, "", ""
+            # A tier-2 low-flash step stopping a running copy, then emptying
+            # the old file: its flash comes back whoever still has it open.
+            name = shlex.split(c)[1]
+            self.events.append(("killall", name))
+            self.stop_holding(name)
+            match = re.search(r"until cp /dev/null '?([^' ]+)'? 2>/dev/null", c)
+            if not match:
+                return 0, "", ""
+            if c != INST.free_old_copy_command(match.group(1)):
+                raise AssertionError(f"unexpected free-old-copy command: {c!r}")
+            path = match.group(1)
+            if path in self.busy_text:
+                return 1, "", ""
+            entry = self.fs.get(path)
+            if entry is not None:
+                self.available_bytes += self.held_flash.pop(path, 0)
+                self.held_open.discard(path)
+                self.release(path)
+                self.fs[path] = {"data": b"", "mode": entry["mode"], "flash": 0}
+                self.events.append(("emptied", path))
+            return 0, "emptied\n", ""
 
         if c.startswith("(/bin/sleep 2;"):
             self.events.append(("service", "reboot"))
@@ -2826,6 +2845,34 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         self.assertEqual([e[1] for e in self.hub.events if e[0] == "persistent_write"], [])
         for dest, data in originals.items():
             self.assertEqual(self.hub.fs[dest]["data"], data, dest)
+
+    def test_old_copy_that_keeps_running_is_left_untouched(self):
+        """[PYTHON BEHAVIORAL] the old codex_webui is emptied before it is
+        removed, so its flash comes back even if something still has it
+        open. If it is still executing after the wait, the hub refuses to
+        empty it: the file is left exactly as it was, the files already
+        replaced are rolled back, and the services are started again."""
+        originals = self.seed_rc1_hub(self.HUB1_FAILED_AT)
+        self.hub.busy_text = {INST.WEBUI_DEST}
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn("codex_webui is still running", stderr + stdout)
+        self.assertFalse([e for e in self.hub.events if e[0] in ("rm", "emptied") and e[1] == INST.WEBUI_DEST])
+        for dest, data in originals.items():
+            self.assertEqual(self.hub.fs[dest]["data"], data, dest)
+        self.assertEqual(self.hub.leftovers(), [])
+        self.assertIn(("service", "start"), self.hub.events)
+
+    def test_freed_old_copy_is_emptied_before_it_is_removed(self):
+        """[PYTHON BEHAVIORAL] tier 2 empties the old file, then removes it,
+        then writes the new copy, in that order."""
+        self.seed_rc1_hub(self.HUB1_FAILED_AT)
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr or stdout)
+        order = [e[0] for e in self.hub.events
+                 if e[0] in ("killall", "emptied", "rm", "new_copy") and "codex_webui" in str(e[1])
+                 and not str(e[1]).endswith(INST.NEW_SUFFIX)]
+        self.assertEqual(order, ["killall", "emptied", "rm", "new_copy"])
 
     def test_new_file_out_of_flash_prunes_backups_and_tries_again(self):
         """[PYTHON BEHAVIORAL] a file that is new on the hub has no old copy
@@ -5839,7 +5886,12 @@ class PowerShellStaticContract(unittest.TestCase):
         self.assertLess(main.index("Test-Installed"), main.index("Save-RamHandoff"))
         seq = self.text.split("function Install-FilesSequentially()", 1)[1].split("function Restart-AfterRollback()", 1)[0]
         free = self.text.split("function Clear-OldCopy(", 1)[1].split("function Install-FilesSequentially()", 1)[0]
-        self.assertLess(free.index("killall"), free.index("rm -f "))
+        self.assertLess(free.index("killall"), free.index("cp /dev/null"))
+        self.assertLess(free.index("cp /dev/null"), free.index("rm -f "))
+        self.assertLess(free.index("$item.Done = $true"), free.index("rm -f "))
+        ps_cmd = "".join(re.findall(r'"((?:[^"`]|`.)*)"', free.split("$cmd = ", 1)[1].split("$r = Invoke-RemoteRc", 1)[0]))
+        ps_cmd = ps_cmd.replace("`$", "$").replace("$base", "codex_webui").replace("$(Remote-Quote $Cand.Dest)", INST.WEBUI_DEST)
+        self.assertEqual(ps_cmd, INST.free_old_copy_command(INST.WEBUI_DEST))
         self.assertLess(seq.index("Clear-OldCopy $cand"), seq.rindex("Write-NewCopy $cand $new"))
         self.assertIn("InstallFailure", seq)
         prunes = self.text.split("function Remove-PruneToOne()", 1)[1].split("function Remove-LegacyData(", 1)[0]
@@ -6094,7 +6146,16 @@ function Remove-PruneToOne() {
 function Invoke-RemoteRc($Command, $InputBytes, $Timeout) {
     $c = [string]$Command
     $ok = @{ Code = 0; Out = ""; Err = "" }
-    if ($c.StartsWith("killall ")) { $Hub.Events.Add("killall " + $c.Split(' ')[1]) | Out-Null; return $ok }
+    if ($c.StartsWith("killall ")) {
+        $Hub.Events.Add("killall " + $c.Split(' ')[1]) | Out-Null
+        $m = [regex]::Match($c, "until cp /dev/null (\S+) 2>/dev/null")
+        if (-not $m.Success) { return $ok }
+        $p = $m.Groups[1].Value
+        if ($Hub.Busy -contains $p) { return @{ Code = 1; Out = ""; Err = "" } }
+        if ($Hub.Files.ContainsKey($p)) { $Hub.Avail += [long]$Hub.Files[$p]; $Hub.Files[$p] = [long]0 }
+        $Hub.Events.Add("emptied $p") | Out-Null
+        return @{ Code = 0; Out = "emptied`n"; Err = "" }
+    }
     if ($c.StartsWith("rm -f ")) {
         $p = $c.Substring(6)
         if ($Hub.Files.ContainsKey($p)) { $Hub.Avail += [long]$Hub.Files[$p]; $Hub.Files.Remove($p) }
@@ -6133,8 +6194,8 @@ function New-Cand($Dest, $Action, [long]$Flash, [long]$OldFlash) {
     return @{ Dest = $Dest; Action = $Action; FlashBytes = $Flash; OldFlash = $OldFlash; LinkSource = ""; Linked = $false
               LinkBytes = 0; StagedName = "00-x"; Mode = "644"; Bytes = $Flash * 2; Md5 = ("ab" * 16) }
 }
-function Invoke-Scenario($Name, [long]$Avail, $Cands, $Fail, [long]$PruneFrees, $Planned) {
-    $script:Hub = @{ Avail = $Avail; Floor = [long]106496; Files = @{}; Fail = $Fail; Events = [System.Collections.ArrayList]::new() }
+function Invoke-Scenario($Name, [long]$Avail, $Cands, $Fail, [long]$PruneFrees, $Planned, $Busy = @()) {
+    $script:Hub = @{ Avail = $Avail; Floor = [long]106496; Files = @{}; Fail = $Fail; Busy = @($Busy); Events = [System.Collections.ArrayList]::new() }
     $script:Cands = @($Cands)
     $script:Log = [System.Collections.ArrayList]::new()
     $script:Sleeps = 0
@@ -6164,6 +6225,7 @@ $results += Invoke-Scenario "tier1_no_space" 900000 @((New-Cand $A replace 3368 
 $results += Invoke-Scenario "tier2_prunes" 250000 @(,(New-Cand $W replace 884364 700000)) @{} 100000 @($W)
 $results += Invoke-Scenario "nothing_helps" 250000 @((New-Cand $A replace 3368 3368), (New-Cand $W replace 884364 700000)) @{} 0 @($W)
 $results += Invoke-Scenario "new_file_prunes" 150000 @(,(New-Cand $N create 50000 0)) @{} 100000 @()
+$results += Invoke-Scenario "still_running" 250000 @((New-Cand $A replace 3368 3368), (New-Cand $W replace 884364 884364)) @{} 0 @($W) @($W)
 ConvertTo-Json -InputObject $results -Depth 6 -Compress
 """
 
@@ -6210,8 +6272,8 @@ class PowerShellRuntimeSequential452(unittest.TestCase):
         self.assertEqual(r["error"], "")
         self.assertIn(f"step_no_space dest={self.B} tier=1", r["log"])
         b_events = [e for e in r["events"] if self.B in e]
-        self.assertEqual(b_events, [f"nospace {self.B}", f"rm {self.B}.codex-new", f"rm {self.B}",
-                                    f"cp {self.B}", f"mv {self.B}"])
+        self.assertEqual(b_events, [f"nospace {self.B}", f"rm {self.B}.codex-new", f"emptied {self.B}",
+                                    f"rm {self.B}", f"cp {self.B}", f"mv {self.B}"])
         self.assertEqual(r["tier2"], [self.B])
         self.assertEqual([e for e in r["events"] if self.A in e], [f"cp {self.A}", f"mv {self.A}"])
 
@@ -6220,8 +6282,9 @@ class PowerShellRuntimeSequential452(unittest.TestCase):
         self.assertEqual(r["error"], "")
         self.assertTrue(r["pruned"])
         self.assertIn(f"low_flash_prune_for={self.W}", r["log"])
-        self.assertEqual(r["events"], ["killall codex_webui", f"rm {self.W}", f"nospace {self.W}",
-                                       f"rm {self.W}.codex-new", "prune", f"cp {self.W}", f"mv {self.W}"])
+        self.assertEqual(r["events"], ["killall codex_webui", f"emptied {self.W}", f"rm {self.W}",
+                                       f"nospace {self.W}", f"rm {self.W}.codex-new", "prune",
+                                       f"cp {self.W}", f"mv {self.W}"])
 
     def test_when_nothing_helps_it_fails_with_the_file_marked_for_rollback(self):
         r = self.results["nothing_helps"]
@@ -6230,6 +6293,14 @@ class PowerShellRuntimeSequential452(unittest.TestCase):
         self.assertEqual(r["done"], [self.A, self.W])        # both restored by the rollback
         self.assertEqual(r["left"], [self.W + ".codex-new"])  # removed by the rollback
         self.assertEqual(r["tier2"], [self.W])                # services restarted after it
+
+    def test_old_copy_still_running_is_left_untouched(self):
+        r = self.results["still_running"]
+        self.assertTrue(r["error"].startswith("InstallFailure: could not free"), r["error"])
+        self.assertIn("codex_webui is still running", r["error"])
+        self.assertEqual(r["done"], [self.A])                 # codex_webui was never touched
+        self.assertFalse([e for e in r["events"] if e in (f"rm {self.W}", f"emptied {self.W}")], r["events"])
+        self.assertEqual(r["tier2"], [self.W])                # so the services are started again
 
     def test_new_file_out_of_flash_prunes_backups_and_tries_again(self):
         r = self.results["new_file_prunes"]

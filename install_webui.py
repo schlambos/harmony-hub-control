@@ -1530,6 +1530,18 @@ def flash_estimate(data: bytes, name: str) -> int:
     return total
 
 
+def free_old_copy_command(dest: str) -> str:
+    """Hub shell for tier 2: stop what runs `dest`, then empty it (see
+    Installer.free_old_copy). Prints "emptied" once the file is empty."""
+    base = remote_quote(dest.rsplit("/", 1)[-1])
+    return (
+        f"killall {base} 2>/dev/null; n=0; "
+        f"until cp /dev/null {remote_quote(dest)} 2>/dev/null; do n=$((n+1)); "
+        f"[ $n -ge 15 ] && exit 1; [ $n -ge 5 ] && killall -9 {base} 2>/dev/null; sleep 1; done; "
+        "echo emptied"
+    )
+
+
 def flash_margin(estimate: int) -> int:
     return FLASH_MARGIN_BYTES + estimate * FLASH_MARGIN_PERCENT // 100
 
@@ -3432,17 +3444,31 @@ class Installer:
 
     def free_old_copy(self, cand: Candidate) -> None:
         """Tier 2: stop any running copy and free the old file, whose
-        verified rollback copy is in RAM. Marked done at once, so any
-        failure from here restores it."""
+        verified rollback copy is in RAM.
+
+        The file is emptied before it is removed. Emptying gives the flash
+        back even while something still has the file open, which removing
+        alone does not (on Hub 1 a removed codex_webui kept its 892 KB
+        until the update ended, and the new copy ran out of flash). While
+        the old copy is still executing the hub refuses to empty it
+        ("Text file busy"), so this waits for it to go, at most 15 s,
+        killing it outright after 5. If it never goes, the file is
+        untouched. Once emptied it is marked done, so any failure from
+        there restores it.
+        """
         base = cand.dest.rsplit("/", 1)[-1]
-        self.run_remote_rc(f"killall {remote_quote(base)} 2>/dev/null || true", timeout=30)
-        code, _out, err = self.run_remote_rc(f"rm -f {remote_quote(cand.dest)}", timeout=30)
-        if code != 0:
-            raise InstallFailure(f"could not free {cand.dest} for its replacement: {err.strip()}")
+        self.tier2_used.append(cand.dest)
+        code, out, err = self.run_remote_rc(free_old_copy_command(cand.dest), timeout=60)
+        if code != 0 or "emptied" not in out:
+            raise InstallFailure(
+                f"could not free {cand.dest} for its replacement: {base} is still running ({err.strip() or 'no answer'})"
+            )
         for item in self.changed:
             if item["dest"] == cand.dest:
                 item["done"] = True
-        self.tier2_used.append(cand.dest)
+        code, _out, err = self.run_remote_rc(f"rm -f {remote_quote(cand.dest)}", timeout=30)
+        if code != 0:
+            raise InstallFailure(f"could not free {cand.dest} for its replacement: {err.strip()}")
         kv(f"tier2_freed={cand.dest}")
         info(
             f"freed {cand.dest} before writing its replacement "

@@ -3271,14 +3271,29 @@ function Invoke-PruneForStep([string]$Dest) {
 
 function Clear-OldCopy($Cand) {
     # Tier 2: stop any running copy and free the old file, whose verified
-    # rollback copy is in RAM. Marked done at once, so any failure from
-    # here restores it.
-    $base = $Cand.Dest.Split('/')[-1]
-    Invoke-RemoteRc ("killall " + (Remote-Quote $base) + " 2>/dev/null || true") $null 30000 | Out-Null
+    # rollback copy is in RAM, like install_webui.py. The file is emptied
+    # before it is removed: emptying gives the flash back even while
+    # something still has the file open, which removing alone does not (on
+    # Hub 1 a removed codex_webui kept its 892 KB until the update ended).
+    # While the old copy is still executing the hub refuses to empty it
+    # ("Text file busy"), so the command waits for it to go, at most 15 s,
+    # killing it outright after 5. If it never goes, the file is untouched.
+    # Once emptied it is marked done, so any failure restores it.
+    $base = Remote-Quote ($Cand.Dest.Split('/')[-1])
+    $Tier2Used.Add($Cand.Dest) | Out-Null
+    $cmd = "killall $base 2>/dev/null; n=0; " +
+        "until cp /dev/null $(Remote-Quote $Cand.Dest) 2>/dev/null; do n=`$((n+1)); " +
+        "[ `$n -ge 15 ] && exit 1; [ `$n -ge 5 ] && killall -9 $base 2>/dev/null; sleep 1; done; " +
+        "echo emptied"
+    $r = Invoke-RemoteRc $cmd $null 60000
+    if (($r.Code -ne 0) -or (-not $r.Out.Contains("emptied"))) {
+        $why = $r.Err.Trim()
+        if (-not $why) { $why = "no answer" }
+        throw (New-Object InstallFailure "could not free $($Cand.Dest) for its replacement: $($Cand.Dest.Split('/')[-1]) is still running ($why)")
+    }
+    foreach ($item in $Changed) { if ($item.Dest -eq $Cand.Dest) { $item.Done = $true } }
     $r = Invoke-RemoteRc ("rm -f " + (Remote-Quote $Cand.Dest)) $null 30000
     if ($r.Code -ne 0) { throw (New-Object InstallFailure "could not free $($Cand.Dest) for its replacement: $($r.Err.Trim())") }
-    foreach ($item in $Changed) { if ($item.Dest -eq $Cand.Dest) { $item.Done = $true } }
-    $Tier2Used.Add($Cand.Dest) | Out-Null
     KV "tier2_freed=$($Cand.Dest)"
     Info "freed $($Cand.Dest) before writing its replacement (previous copy verified in RAM)"
 }
