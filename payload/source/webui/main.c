@@ -316,6 +316,11 @@ static void handle_client(int client) {
         render_network_overview_json(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/usb-wifi") == 0) {
         render_usb_wifi_json(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/matter") == 0) {
+        render_matter_status_json(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/matter/eject") == 0) {
+        if (request_same_origin_json(&req)) render_matter_eject_json(client);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/usb-eth") == 0) {
         if (request_same_origin_json(&req)) render_usb_eth_set_json(client, &req);
         else send_cross_site_refused(client);
