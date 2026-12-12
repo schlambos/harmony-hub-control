@@ -69,7 +69,7 @@ async function applyTvInputPreset(tvId, manufacturer, model) {
     if (!draft.preset?.vendor || draft.preset.untestedPattern) return;
     applyPreset(draft);
     if (JSON.stringify(writerInputs(draft).inputs) !== JSON.stringify(hdmi)) return;
-    if (tvInputProblems(draft, { appLinks: !tv.connected || tv.appLinks !== false }).length) return;
+    if (tvInputProblems(draft, { app_links: !tv.connected || tv.app_links !== false }).length) return;
     await saveTvInputs(tvId, profileText(draft));
   } catch {
     // Settings → Inputs offers the same suggestion.

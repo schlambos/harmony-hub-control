@@ -150,6 +150,7 @@ lua-worker-loop|luajit $LUA/codexactivity-worker-loop-test.lua
 plugin-vault|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/plugin_vault_test tools/plugins/vault_test.c payload/source/plugins/vault.c payload/source/plugins/proto.c payload/source/plugins/wire.c payload/source/webui/semjson.c payload/source/webui/io.c && $LOGS/plugin_vault_test
 plugin-broker|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/plugin_broker_test tools/plugins/broker_test.c && $LOGS/plugin_broker_test
 plugin-test-switch|python3 tools/plugins/test_no_test_switch.py
+plugin-mpk-validate|sh tools/plugins/validate_mpks.sh
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua
 lua-settings-put|luajit $LUA/netservicestarter-settings-put-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua

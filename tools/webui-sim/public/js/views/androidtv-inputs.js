@@ -49,7 +49,7 @@ function methodRows(draft, tv, stepper) {
           <span class="ds-pick-value">${escapeHtml(patternLabel(draft))}</span>
           ${icon("keyboard_arrow_down", { cls: "ds-caret" })}
         </button>`;
-      if (tv.status && tv.status.connected && tv.status.appLinks === false) {
+      if (tv.status && tv.status.connected && tv.status.app_links === false) {
         sub += `<p class="ds-hint ds-tv-sub">This TV doesn't accept input links. Choose another way.</p>`;
       }
     }

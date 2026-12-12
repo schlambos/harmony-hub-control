@@ -97,7 +97,7 @@ export function tvStatusText(tv) {
   if (!tv) return "Not paired with the hub's network TV service.";
   if (tv.connected) {
     const power = tv.on ? "On" : "In standby";
-    const volume = Number(tv.volume) >= 0 && Number(tv.volumeMax) > 0 ? ` · Volume ${tv.volume}` : "";
+    const volume = Number(tv.volume) >= 0 && Number(tv.volume_max) > 0 ? ` · Volume ${tv.volume}` : "";
     return `Connected · ${power}${volume} · ${tv.host}`;
   }
   const why = tv.error ? ` (${tv.error})` : "";
