@@ -81,6 +81,25 @@ describe("softButtons", () => {
     assert.deepEqual(aspect.action, { deviceId: "74521691", command: "Aspect", functionId: 36 });
   });
 
+  it("resolves an on-screen button that runs a sequence (#465)", () => {
+    const clone = structuredClone(config);
+    const map = clone.mapList.ButtonMaps.find((m) => m.ButtonMapIdentifier === `16417Activity${SHIELD}`);
+    map.Sequences = [...(map.Sequences ?? []), {
+      SequenceId: 501, Name: "TurnOnAmp",
+      Actions: [{ __type: "ButtonCommandAction", "DeviceId-": 66690268, CommandName: "PowerOn", Order: 1, EventType: 0, Id: 0 }],
+    }];
+    map.Buttons.push({
+      __type: "SoftRemoteButton", FunctionGroupType: 0, ButtonId: 1999999002, ButtonState: 1,
+      TextOnRemote: "Amp on",
+      MenuItem: { IndexInMenu: 18, MenuName: `Activity.${SHIELD}` },
+      ButtonAction: { __type: "ButtonSequenceAction", SequenceId: 501, Order: 0, EventType: 0, Id: 0 },
+      ButtonLongPressAction: null, ButtonDoublePressAction: null,
+    });
+    const found = softButtons(clone, SHIELD).find((b) => b.label === "Amp on");
+    assert.ok(found, "the sequence button is offered on the remote");
+    assert.deepEqual(found.action, { kind: "sequence", sequenceId: "501", name: "TurnOnAmp" });
+  });
+
   it("keeps an ordinary FGT0 on-screen digit button visible instead of swallowing it into the FGT2 number pad (#190)", () => {
     const clone = structuredClone(config);
     const map = clone.mapList.ButtonMaps.find((m) => m.ButtonMapIdentifier === `16417Activity${SHIELD}`);
