@@ -164,8 +164,12 @@ EOF
 }
 
 test_fs() {
+    [ -s "$OUT_DIR/qemu-test-modules/sd_mod.ko" ] || { echo "fs: $OUT_DIR/qemu-test-modules/sd_mod.ko missing (run build.sh malta first)" >&2; return 1; }
     initramfs "$T/initramfs" "$HERE/fs_test_init.sh" "$T/fs-initrd.cpio" \
-        sh mount umount ls cat find grep wc md5sum dmesg tar uname sync poweroff
+        sh mount umount ls cat find grep wc md5sum dmesg tar uname sync poweroff insmod sleep
+    mkdir -p "$T/initramfs/fixture"
+    cp "$OUT_DIR/qemu-test-modules/sd_mod.ko" "$T/initramfs/fixture/sd_mod.ko"
+    (cd "$T/initramfs" && find . | cpio -o -H newc --quiet) > "$T/fs-initrd.cpio"
     flash_image "$T/flash-fs.bin"
     part_sums "$T/flash-fs.bin" > "$R/fs-parts-backup.txt"
     rm -f "$T/out.img" && truncate -s 64M "$T/out.img"

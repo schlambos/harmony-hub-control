@@ -1066,7 +1066,7 @@ MATTER_TEST_MODULES_PY
         local mload mentry
         "${CROSS}objcopy" -O binary -R .reginfo -R .notes -R .note -R .comment -R .mdebug \
             -R .note.gnu.build-id -S "$b/vmlinux" "$b/vmlinux.bin"
-        xz --format=lzma --lzma1=preset=6,dict=8MiB -c "$b/vmlinux.bin" > "$b/vmlinux.lzma"
+        xz --format=lzma --lzma1=preset=9e,dict=8MiB -c "$b/vmlinux.bin" > "$b/vmlinux.lzma"
         python3 - "$b/vmlinux.bin" "$b/vmlinux.lzma" <<'EOF'
 import os, struct, sys
 with open(sys.argv[2], 'r+b') as f:
@@ -1094,8 +1094,6 @@ build_busybox() {
         -e 's/^# CONFIG_IPADDR is not set/CONFIG_IPADDR=y/' \
         -e 's/^# CONFIG_IPLINK is not set/CONFIG_IPLINK=y/' \
         -e 's/^# CONFIG_IPROUTE is not set/CONFIG_IPROUTE=y/' \
-        -e 's/^# CONFIG_IPRULE is not set/CONFIG_IPRULE=y/' \
-        -e 's/^# CONFIG_IPNEIGH is not set/CONFIG_IPNEIGH=y/' \
         -e 's/^# CONFIG_MKSWAP is not set/CONFIG_MKSWAP=y/' \
         -e 's/^# CONFIG_SWAPON is not set/CONFIG_SWAPON=y/' \
         -e 's/^# CONFIG_SWAPOFF is not set/CONFIG_SWAPOFF=y/' \
@@ -1104,12 +1102,17 @@ build_busybox() {
         -e 's/^# CONFIG_FEATURE_BLKID_TYPE is not set/CONFIG_FEATURE_BLKID_TYPE=y/' \
         -e 's/^# CONFIG_VOLUMEID is not set/CONFIG_VOLUMEID=y/' \
         -e 's/^# CONFIG_FEATURE_VOLUMEID_LINUXSWAP is not set/CONFIG_FEATURE_VOLUMEID_LINUXSWAP=y/' \
-        -e 's/^# CONFIG_LOSETUP is not set/CONFIG_LOSETUP=y/' \
         -e 's/^# CONFIG_MOUNT is not set/CONFIG_MOUNT=y/' \
         -e 's/^# CONFIG_FEATURE_MOUNT_FLAGS is not set/CONFIG_FEATURE_MOUNT_FLAGS=y/' \
         -e 's/^# CONFIG_UMOUNT is not set/CONFIG_UMOUNT=y/' \
         -e 's/^# CONFIG_ROUTE is not set/CONFIG_ROUTE=y/' \
-        -e 's/^# CONFIG_SETSID is not set/CONFIG_SETSID=y/' \
+        "$b/.config"
+    make -C "$b" CROSS_COMPILE="$CROSS" oldconfig < /dev/null > /dev/null
+    # VOLUMEID=y above makes oldconfig default every filesystem driver on;
+    # the matter gate needs only the swap signature. Turning the rest off
+    # keeps the test busybox (embedded in vmlinux-malta's initramfs) lean.
+    sed -i \
+        -e 's/^CONFIG_FEATURE_VOLUMEID_\(BCACHE\|BTRFS\|CRAMFS\|EROFS\|EXFAT\|EXT\|F2FS\|FAT\|HFS\|ISO9660\|JFS\|LFS\|LINUXRAID\|LUKS\|MINIX\|NILFS\|NTFS\|OCFS2\|REISERFS\|ROMFS\|SQUASHFS\|SYSV\|UBIFS\|UDF\|XFS\)=y/# CONFIG_FEATURE_VOLUMEID_\1 is not set/' \
         "$b/.config"
     make -C "$b" CROSS_COMPILE="$CROSS" oldconfig < /dev/null > /dev/null
     make -C "$b" CROSS_COMPILE="$CROSS" -j"$JOBS" busybox > "$b/build.log" 2>&1 \
