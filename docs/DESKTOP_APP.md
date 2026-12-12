@@ -187,8 +187,8 @@ refused.
 | PKCE | 48 random bytes → base64url verifier; S256 challenge; 24-byte state |
 | Authorize | `accounts.logi.com/identity/oauth2/authorize`, `scope=openid`, `redirect_uri=com.logitech.harmony://lidsoauth` |
 | Code exchange, refresh | `POST accounts.logi.com/identity/oauth2/token`, form-encoded |
-| Harmony session | `POST lb-svcs…/Security.svc/json2/signin` with `{access_token,id_token}` and the bearer → `AccountId` |
-| Operation table | `POST cf-svcs…/Discovery.svc/json/GetJsonOperations` `{"clientTypeId":"Redbull 1.0"}`, cached for the session; addresses moved to `lb-svcs` as the helper does |
+| Harmony session | `POST svcs…/Security.svc/json2/signin` with `{access_token,id_token}` and the bearer → `AccountId` |
+| Operation table | `POST cf-svcs…/Discovery.svc/json/GetJsonOperations` `{"clientTypeId":"Redbull 1.0"}`, cached for the session; addresses used as Discovery hands them out (`svcs…` today) |
 | Model check (anonymous) | `GET svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchDevice/manf/<m>/model/<n>/iface/IR` → found or not, and the canonical spelling |
 | Search | `DeviceManager/SearchGlobalDevices` (json2) `{manufacturer, modelNumber, deviceType:0, searchType:2, maxResults:50}` |
 | Download | `GetGlobalDevices([id])`, then `GetGlobalLanguageCommands({globalLanguageVersionId:{Value}})`, then the account's `UserAccountDirector/ProtocolList` filtered to the protocols the device's KeyCodes need |
@@ -197,6 +197,13 @@ refused.
 Session handling follows `ensure_session`. It tries the saved tokens first,
 then one silent refresh, and only then asks the user to sign in. A refused
 catalog call ("Access is denied") gets one refresh-and-retry, never a loop.
+
+Catalog hosts (#470): `lb-svcs.myharmony.com` no longer resolves to any
+address. Requests use the host Discovery hands out (`svcs…` today) first,
+then the other Logitech catalog hosts (`cf-svcs…`, then `lb-svcs…` last),
+falling through only on transport failures; if no host answers, the app says
+plainly that Logitech has switched off the service used to fetch device
+codes.
 
 Etiquette, as for the helper:
 - The Logitech account is changed only when the device needs an IR protocol
