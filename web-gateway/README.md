@@ -153,6 +153,8 @@ not slowed down.
 
 ## Run
 
+For the maintained Docker images instead of running from source, see [DonPablo1010/melodious-web-gateway](https://github.com/DonPablo1010/melodious-web-gateway).
+
 ```sh
 cd web-gateway
 python3.15 -m venv .venv
