@@ -1111,6 +1111,7 @@ void render_version_json(int fd) {
         "device-screen",
         "device-settings",
         "favorites",
+        "firetv-devices",
         "ha-devices",
         "ha-devices-v2",
         "ha-state",
