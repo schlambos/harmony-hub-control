@@ -976,7 +976,7 @@ let captureArmed = false;
    dropped one's files deleted), "select" for a listed picture and "default"
    for Logitech's. Picture names here are made up. */
 const SIM_BG_DEFAULT = "00000000-0000-4000-8000-0000000000d1.png";
-const SIM_BG_MAX_BYTES = 512 * 1024;
+const SIM_BG_MAX_BYTES = 32 * 1024;
 let simBgSettings = null;
 const simBgImages = new Map(); // base name -> PNG bytes
 let simBgNext = 1;
@@ -1010,13 +1010,18 @@ function simBgPng(text, width, height, what) {
     b64 = b64.slice(comma + 1);
   }
   const bytes = Buffer.from(b64, "base64");
-  if (!bytes.length || bytes.length > SIM_BG_MAX_BYTES) return { error: `The ${what} isn't base64, or is larger than 512 KB.` };
+  if (!bytes.length || bytes.length > SIM_BG_MAX_BYTES) return { error: `The ${what} isn't base64, or is larger than 32 KB.` };
   const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   if (bytes.length < 24 || !bytes.subarray(0, 8).equals(sig) || bytes.toString("latin1", 12, 16) !== "IHDR") {
     return { error: `The ${what} isn't a PNG.` };
   }
   const w = bytes.readUInt32BE(16), h = bytes.readUInt32BE(20);
   if (w !== width || h !== height) return { error: `The ${what} must be ${width}x${height} pixels, not ${w}x${h}.` };
+  // Only 8-bit RGBA or palette PNGs show on a screen remote (#238, #462);
+  // the hub checks the same in stage_png_text and stagedPng.
+  if (bytes[24] !== 8 || (bytes[25] !== 6 && bytes[25] !== 3)) {
+    return { error: `The ${what} must be an 8-bit RGBA or palette PNG.` };
+  }
   return { bytes };
 }
 

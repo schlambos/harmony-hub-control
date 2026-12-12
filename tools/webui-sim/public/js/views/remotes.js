@@ -46,6 +46,7 @@ import {
   diagnosticsCaptureStatus,
   diagnosticsChecks,
   diagnosticsVerdict,
+  firstSyncGuidance,
   keyComparison,
   missingRemoteActivityMaps,
   pairOutcome,
@@ -58,8 +59,10 @@ import {
 import {
   SCREEN,
   THUMBNAIL,
+  backgroundPicture,
   cropRect,
   dragPan,
+  pictureTooLargeMessage,
   pictureUrl,
   readBackground,
   savedMessage,
@@ -133,7 +136,12 @@ export function createRemotesView(section) {
     api,
     pausePolling: hub.pausePolling,
     resumePolling: hub.resumePolling,
-    onChange: () => renderDiagnostics(),
+    onChange: () => {
+      renderDiagnostics();
+      /* While a first sync is being watched, the pairing card's guidance
+         changes with each diagnostics read. */
+      if (!pairing && firstSyncGuidance(outcome, diag.state.snapshot)) render();
+    },
   });
   const fileInput = document.createElement("input");
   fileInput.type = "file";
@@ -210,6 +218,26 @@ export function createRemotesView(section) {
     }
   }
 
+  /* The first-sync guidance right where the pairing outcome shows: open,
+     not behind a summary, and updated from the diagnostics capture the
+     page starts when a screen remote pairs. */
+  function firstSyncCard() {
+    const guidance = firstSyncGuidance(outcome, diag.state.snapshot);
+    if (!guidance) return "";
+    const classes = {
+      done: "notice-ok",
+      syncing: "notice-info",
+      waiting: "notice-info",
+      cradle: "notice-info",
+      next: "notice-warn",
+      conflict: "notice-error",
+      error: "notice-error",
+    };
+    return `<div class="notice ${classes[guidance.kind] || "notice-info"}" role="status" data-first-sync="${escapeHtml(guidance.kind)}">
+        <strong>${escapeHtml(guidance.title)}.</strong> ${escapeHtml(guidance.text)}
+      </div>`;
+  }
+
   function pairCard() {
     if (pairing) {
       const left = Math.max(0, Math.ceil((pairing.endsAt - Date.now()) / 1000));
@@ -231,6 +259,7 @@ export function createRemotesView(section) {
           : "The hub keeps one remote of each kind: a new remote replaces an older one of the same kind, and remotes of other kinds stay paired."} The radio has ${RF_SLOTS} slots. Nothing goes through Logitech's servers.</p>
         ${multiRemote ? "" : `<p class="list-note">To pair two remotes of the same model, turn on <a href="#settings">Multiple remotes of one model</a> in Settings (experimental).</p>`}
         ${outcomeNotice()}
+        ${firstSyncCard()}
         ${screenProvisioningCard()}
         <div class="actions">
           <label class="remotes-window">Window <select data-window${busy() ? " disabled" : ""}>${options}</select></label>
@@ -459,6 +488,12 @@ export function createRemotesView(section) {
     drag = null;
   }
 
+  /* The framed picture as the hub stores it: a small palette PNG under the
+     hub's cap, made from the canvas pixels (remote-background-model.js).
+     The canvas's own PNG is RGBA and a photo makes it 100 KB or more; at
+     the ~7 KB/s a screen remote pulls pictures at, that fetch outlasts the
+     hub watchdog and reboots the hub (#463). Null when even 16 colours are
+     still too big: the card refuses it in plain words. */
   function pngOf(size) {
     const canvas = document.createElement("canvas");
     canvas.width = size.width;
@@ -467,7 +502,18 @@ export function createRemotesView(section) {
     const ctx = canvas.getContext("2d");
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(framing.image, r.x, r.y, r.width, r.height, 0, 0, size.width, size.height);
-    return canvas.toDataURL("image/png");
+    const pixels = ctx.getImageData(0, 0, size.width, size.height).data;
+    return backgroundPicture(size.width, size.height, pixels);
+  }
+
+  function uploadBackground() {
+    const image = pngOf(SCREEN);
+    const thumbnail = image && pngOf(THUMBNAIL);
+    if (!image || !thumbnail) {
+      snackbar(pictureTooLargeMessage(), { error: true });
+      return;
+    }
+    saveBackground(uploadRequest(image.dataUrl, thumbnail.dataUrl));
   }
 
   async function saveBackground(body) {
@@ -696,6 +742,15 @@ export function createRemotesView(section) {
     if (pairedText && !section.hidden) {
       await confirmDialog({ title: "Remote paired", text: pairedText, confirmLabel: "OK", cancel: false });
     }
+    /* A screen remote only asks the hub for its setup on charger power, so
+       watch for that request from now on instead of leaving the user to
+       find the diagnostics card themselves. The capture holds the page's
+       own polling still and ends by itself after five minutes. */
+    if (!section.hidden && firstSyncGuidance(outcome, null)) {
+      diagDetails.open = true;
+      void diag.start({ restart: true });
+      render();
+    }
   }
 
   async function unpair(slot) {
@@ -787,7 +842,7 @@ export function createRemotesView(section) {
     else if (act === "add-keys") addMissingKeys();
     else if (act === "bg-choose" && !backgroundBusy) fileInput.click();
     else if (act === "bg-cancel") { stopFraming(); renderBackground(); }
-    else if (act === "bg-upload" && framing) saveBackground(uploadRequest(pngOf(SCREEN), pngOf(THUMBNAIL)));
+    else if (act === "bg-upload" && framing) uploadBackground();
     else if (act === "bg-default") saveBackground({ action: "default" });
     const picture = event.target.closest("[data-bg-select]")?.dataset.bgSelect;
     if (picture && picture !== background?.current) saveBackground({ action: "select", image: picture });

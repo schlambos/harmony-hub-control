@@ -108,7 +108,7 @@ object ScreenIcons {
         ScreenIcon(207, "Globe", "WEB"),
         ScreenIcon(209, "Two gears", "SET"),
         ScreenIcon(212, "Clapperboard with play", "CLIP"),
-        ScreenIcon(215, "Music notes with rays", "NOTE"),
+        ScreenIcon(215, "Clapperboard and music notes", "NOTE"),
         ScreenIcon(223, "Green handset (answer)", "CALL", tint = "green"),
         ScreenIcon(225, "Red handset (hang up)", "END", tint = "red"),
         ScreenIcon(226, "Magnifier with plus (zoom in)", "Z+"),

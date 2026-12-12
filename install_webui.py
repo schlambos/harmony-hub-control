@@ -612,16 +612,40 @@ PLAIN_ERRORS = [
         "Nothing on the hub was changed. Wait a few minutes, then run setup again later. Keep the hub on its wall adapter while setup runs.",
     ),
     (
+        "ram_short_staging",
+        r"Not enough free RAM for the staged files|staged on /cache flash instead",
+        "The hub does not have enough free memory to hold the whole update at once.",
+        "The installer puts the files on the hub's /cache flash instead, which uses no hub memory, and removes them when it finishes. Keep the hub on its wall adapter.",
+    ),
+    (
+        "batch_install",
+        r"so the install runs in [0-9]+ batches|Sending batch [0-9]+ of [0-9]+|installed in smaller batches",
+        "The hub cannot hold the whole update at once, so the installer sends it in smaller batches.",
+        "Keep the hub on its wall adapter and this computer connected until every batch finishes.",
+    ),
+    (
+        "cache_firmware_guard",
+        r"Logitech firmware update is staged there|the /cache update check didn't answer|firmware-download guard",
+        "Melodious did not use the hub's /cache space because a Logitech firmware update may be using it.",
+        "Wait for any firmware update to finish, then restart the hub and run the installer again.",
+    ),
+    (
+        "cache_space",
+        r"only [0-9]+ bytes are free there|at least [0-9]+ (?:are left|stay) for the hub's own logs",
+        "The hub's /cache space is too full for a safe update.",
+        "Free space on /cache, then run the installer again. The hub keeps some /cache space for its own logs and firmware updates.",
+    ),
+    (
         "rollback_capacity",
-        r"BLOCKED_ROLLBACK_CAPACITY|not enough free RAM|enough free memory for a safe update|rollback copies of the files",
-        "The hub does not have enough free memory to make safe copies before updating.",
-        "Restart the hub, keep it on its wall adapter, then run the installer again. Nothing was changed.",
+        r"BLOCKED_ROLLBACK_CAPACITY|not enough free RAM|enough free memory for a safe update|rollback copies of the files|free RAM [^\n]*rollback copies \+ margin|this update needs [^\n]*bytes of RAM|can't hold this update|cannot hold the files|even one file at a time|alone needs [^\n]*bytes of RAM",
+        "The hub does not have enough free memory or /cache space to hold even one of the update's files safely.",
+        "Restart the hub to free memory, free space on /cache, then run the installer again. Nothing was changed.",
     ),
     (
         "capacity_flash",
-        r"BLOCKED_CAPACITY|not enough free flash|insufficient free flash",
+        r"BLOCKED_CAPACITY|not enough free flash|insufficient free flash|even with older backup generations removed|short by [^\n]*bytes",
         "The hub does not have enough free space on flash for Melodious.",
-        "Free flash space on the hub, then run the installer again. The installer already removes dead data and keeps only the newest backup of each kind when space is short.",
+        "Free flash space on the hub, then run the installer again. If you no longer use a Harmony Hub Extender, back up and remove its package too. Nothing was changed.",
     ),
     (
         "config_uncertain",
@@ -717,6 +741,14 @@ def plain_error_for(text: str) -> tuple[str, str, str] | None:
         if pattern.search(text or ""):
             return key, what, nxt
     return None
+
+
+def plain_text_for_key(key: str) -> str:
+    """The plain sentence and next step for a catalog key."""
+    for entry_key, _pattern, what, nxt in PLAIN_ERROR_RES:
+        if entry_key == key:
+            return f"{what} {nxt}"
+    raise KeyError(key)
 
 MD5_LINE_RE = re.compile(r"^([0-9a-f]{32})  (.+)$")
 
@@ -3415,14 +3447,13 @@ class Installer:
         staged, rollback, cache = self.batch_costs(self.active_candidates())
         if self.stage_placement == "cache":
             info(
-                f"Not enough free RAM for the staged files and their rollback copies "
+                f"{plain_text_for_key('ram_short_staging')} "
                 f"({staged + rollback + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES} bytes needed, "
-                f"{self.ram_free_bytes} usable), so they are staged on /cache flash instead "
-                f"({kib(self.cache_avail or 0)} free of {kib(self.cache_total)}). The hub's RAM is "
-                "left alone; the /cache folder is removed when the install ends."
+                f"{self.ram_free_bytes} usable; {kib(self.cache_avail or 0)} free of {kib(self.cache_total)})."
             )
         elif len(self.batches) > 1:
             info(
+                f"{plain_text_for_key('batch_install')} "
                 f"Neither RAM ({self.ram_free_bytes} usable) nor /cache flash "
                 f"({kib(self.cache_avail or 0) if self.cache_avail is not None else 'unknown'} free) "
                 f"can hold all {len(self.active_candidates())} changed files at once, so the install runs in "
@@ -3432,9 +3463,9 @@ class Installer:
         if self.cache_avail is None and self.cache_note:
             info(f"/cache could not be measured ({self.cache_note}); staging stays in RAM.")
         if self.cache_avail is None and self.cache_ota_note:
-            info(f"/cache is not used: {self.cache_ota_note}. Staging stays in RAM.")
+            info(f"{plain_text_for_key('cache_firmware_guard')} ({self.cache_ota_note}) Staging stays in RAM.")
         if self.cache_avail is None and self.cache_space_note:
-            info(f"/cache is not used: {self.cache_space_note}. Staging stays in RAM.")
+            info(f"{plain_text_for_key('cache_space')} ({self.cache_space_note}) Staging stays in RAM.")
         for reason in self.verdict_reasons:
             kv(f"verdict_reason={reason}")
             info(f"verdict_reason: {reason}")
@@ -3601,14 +3632,14 @@ class Installer:
             )
         elif self.verdict == VERDICT_ROLLBACK_CAPACITY:
             info(
-                "BLOCKED_ROLLBACK_CAPACITY — this hub cannot hold the files this update "
-                "needs to stage, in RAM or on /cache flash, even one file at a time. "
-                "Nothing was written."
+                f"{plain_text_for_key('rollback_capacity')} "
+                "The hub cannot hold the files this update needs to stage, in RAM or on /cache flash, "
+                "even one file at a time. Nothing was written."
             )
             if self.placement_reason:
                 info(self.placement_reason)
             info(
-                "What to do: free memory on the hub (reboot it, or stop what else is running), "
+                "Free memory on the hub (reboot it, or stop what else is running), "
                 "and free space on /cache (old crashlog-*.json files and Melodious logs live there). "
                 "Then run the installer again."
             )

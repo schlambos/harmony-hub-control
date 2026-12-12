@@ -59,6 +59,7 @@ KEEP=""
 WEBUI=0
 FW203=0
 WEDGE=0
+REMOTE_IMAGE=0
 CLOUD=""
 BASELINE=0
 WEBUI_BIN="$REPO_ROOT/payload/bin/codex_webui"
@@ -68,6 +69,7 @@ while [ "$#" -gt 0 ]; do
     --netservicestarter) NETSERVICESTARTER=$2; shift 2 ;;
     --keep) KEEP=$2; shift 2 ;;
     --webui) WEBUI=1; shift ;;
+    --remote-image) REMOTE_IMAGE=1; shift ;;
     --fw203) FW203=1; shift ;;
     --discovery-wedge) WEDGE=1; shift ;;
     --cloud) CLOUD=$2; shift 2 ;;
@@ -120,6 +122,39 @@ mkdir -p "$WORK/src" "$WORK/seed" "$WORK/out"
 chmod 1777 "$WORK/out"
 
 cp "$NETSERVICESTARTER" "$WORK/src/netservicestarter.lua"
+if [ "$REMOTE_IMAGE" -eq 1 ]; then
+  # Probe-only instrumentation, never shipped: count entries into the
+  # keep-alive (which the buggy `coroutine` guard also reaches) and actual
+  # yields, and return both in the response. That makes the check independent
+  # of the engine's buffered log.
+  python3 - "$WORK/src/netservicestarter.lua" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path) as f:
+    text = f.read()
+old = "local function remoteImageKeepAlive()\n  if type(system) == \"table\" then"
+new = ("local function remoteImageKeepAlive()\n"
+       "  REMOTE_IMAGE_TICKS = (REMOTE_IMAGE_TICKS or 0) + 1\n"
+       "  if type(system) == \"table\" then")
+assert text.count(old) == 1, "keep-alive entry not found"
+text = text.replace(old, new)
+old = "      pcall(system.yield)\n    end"
+new = ("      pcall(system.yield)\n"
+       "      REMOTE_IMAGE_YIELDS = (REMOTE_IMAGE_YIELDS or 0) + 1\n"
+       "    end")
+assert text.count(old) == 1, "yield site not found"
+text = text.replace(old, new)
+old = "    maxAge = 86400\n  }, nil, bytes)"
+new = ("    maxAge = 86400,\n"
+       "    probeTicks = REMOTE_IMAGE_TICKS or 0,\n"
+       "    probeYields = REMOTE_IMAGE_YIELDS or 0\n"
+       "  }, nil, bytes)")
+assert text.count(old) == 1, "response body not found"
+text = text.replace(old, new)
+with open(path, "w") as f:
+    f.write(text)
+PY
+fi
 cp "$REPO_ROOT/payload/activity/codexactivity.lua" "$WORK/src/codexactivity.lua"
 cp "$REPO_ROOT/payload/mqtt/codexmqtt.lua" "$WORK/src/codexmqtt.lua"
 cp "$HBUS_BIN" "$WORK/src/codex_hbus"
@@ -146,6 +181,42 @@ if [ -n "$CLOUD" ]; then
   # asks socket.dns.toip(prefMgr.environment or "ping.myharmony.com").
   cp "$HERE/fw203/fake_hal.py" "$WORK/src/fake_hal.py"
 fi
+if [ "$REMOTE_IMAGE" -eq 1 ]; then
+  cp "$HERE/remote_image_probe.py" "$WORK/src/remote_image_probe.py"
+  # A real 240x320 8-bit palette PNG (what remote-background-model.js
+  # writes for a picture an Elite shows), made to compress into several
+  # 8 KiB read chunks but stay under the 64 KiB serving cap.
+  python3 - "$WORK/seed/bg_engineboot.png" <<'PY'
+import random
+import struct
+import sys
+import zlib
+
+width, height = 240, 320
+palette = []
+for i in range(64):
+    palette.append(bytes((i * 37 % 256, i * 73 % 256, i * 109 % 256)))
+rows = []
+rng = random.Random(12345)
+for y in range(height):
+    row = bytearray([0])
+    row += bytes(rng.randrange(64) for _ in range(width))
+    rows.append(bytes(row))
+
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(
+        ">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+png = (b"\x89PNG\r\n\x1a\n" +
+       chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 3, 0, 0, 0)) +
+       chunk(b"PLTE", b"".join(palette)) +
+       chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) +
+       chunk(b"IEND", b""))
+with open(sys.argv[1], "wb") as f:
+    f.write(png)
+PY
+fi
+
 if [ "$WEBUI" -eq 1 ]; then
   [ -f "$WEBUI_BIN" ] && [ -f "$HBUS_BIN" ] || { echo "FAIL: $WEBUI_BIN or $HBUS_BIN is missing" >&2; exit 1; }
   cp "$WEBUI_BIN" "$WORK/src/codex_webui"
@@ -169,6 +240,9 @@ fi
     printf '%s"%s":"{\\"hetag\\":\\"1\\",\\"etag\\":\\"\\\\\\"engine-boot-%s\\\\\\"\\",\\"type\\":\\"application\\\\/json\\"}"' "$sep" "$name" "$name"
     sep=","
   done
+  if [ "$REMOTE_IMAGE" -eq 1 ]; then
+    printf '%s"bg_engineboot":"{\\"hetag\\":\\"1\\",\\"etag\\":\\"engine-boot-bg\\",\\"type\\":\\"image/png\\"}"' "$sep"
+  fi
   printf '}\n'
 } > "$WORK/seed/resources/index.json"
 echo "$HUB_ID" > "$WORK/seed/codex/hub_id"
@@ -203,6 +277,7 @@ docker run --rm --network none \
   -e READY_TIMEOUT="${READY_TIMEOUT:-90}" -e SETTLE_SECONDS="${SETTLE_SECONDS:-6}" \
   -e WEBUI="$WEBUI" -e BASELINE="$BASELINE" -e FW203="$FW203" -e WEDGE="$WEDGE" \
   -e WEDGE_PROBE_SECONDS="${WEDGE_PROBE_SECONDS:-480}" -e CLOUD="$CLOUD" \
+  -e REMOTE_IMAGE="$REMOTE_IMAGE" \
   -e CLOUD_SECONDS="${CLOUD_SECONDS:-600}" -e CLOUD_TICK="${CLOUD_TICK:-20}" \
   -v "$ROOTFS:/rootfs:ro" -v "$WORK/src:/src:ro" -v "$WORK/seed:/seed:ro" -v "$WORK/out:/out" \
   -v "$HERE/boot.sh:/boot.sh:ro" \

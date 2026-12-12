@@ -51,7 +51,7 @@ import {
   homeControlGroupNote,
   homeControlSubtitle,
 } from "./home-control-model.js";
-import { LIMITS, deviceScreenRowEdits, deviceScreenRowError, deviceScreenRows, deviceUsage, hasPairedScreenRemote, touchScreenKeyRows, touchScreenState, withoutDeviceMaps } from "./ir-model.js";
+import { LIMITS, deviceScreenRowEdits, deviceScreenRowError, deviceScreenRows, deviceUsage, hasPairedScreenRemote, touchScreenKeyRows, touchScreenState, withoutDeviceReferences } from "./ir-model.js";
 import { describeHaDeviceState, describeTheaterLink, deviceIconName, deviceKeys, isHaCommandRedundant, isHaDevice } from "./remote-model.js";
 import { openScreenIconPicker, screenIcon, screenIconTile } from "./screen-icons.js";
 import {
@@ -749,24 +749,28 @@ export function createDevicesView(section) {
   function stillUsed(d, uses) {
     return confirmDialog({
       title: `${d.name} is still in use`,
-      text: `This device is still used by ${uses.join(", ")}. Remove it from there first, then delete it.`,
+      text: `This device is still used by ${uses.join(", ")}. Remove it from there first — in the activity's devices or buttons, or the home-control buttons — then delete it.`,
       confirmLabel: "OK",
       cancel: false,
     });
   }
 
   /* The hub refuses to delete a device that activities or button maps still
-     name (their later saves would fail validation). Say where it is used, or
-     first drop the device's own remote screens through the activity save. */
+     name (their later saves would fail validation). Say plainly where a real
+     use is, or first drop the references nobody can see in an editor — the
+     device's own remote screens, start/end steps and sequence steps naming
+     it (#469) — through the activity save. */
   async function deleteDevice(d) {
     const early = deviceUsage(hub.state.config, d.id);
     if (early.uses.length) {
       await stillUsed(d, early.uses);
       return;
     }
+    const cleansUp = early.ownMaps > 0 || early.cleanable.length > 0;
     const ok = await confirmDialog({
       title: `Delete ${d.name}?`,
-      text: `Permanently removes “${d.name}”, all of its learned commands and its device screen on the remote from the hub.`,
+      text: `Permanently removes “${d.name}”, all of its learned commands and its device screen on the remote from the hub.` +
+        (cleansUp ? " Start/end steps and sequence steps that send it commands are removed too." : ""),
       confirmLabel: "Delete",
       destructive: true,
     });
@@ -781,13 +785,15 @@ export function createDevicesView(section) {
         return;
       }
       let saved = null;
-      if (usage.ownMaps) {
-        const { mapList, functionList } = withoutDeviceMaps(config, d.id);
+      const stripped = withoutDeviceReferences(config, d.id);
+      const listsChanged = JSON.stringify([stripped.activityList, stripped.mapList, stripped.functionList]) !==
+        JSON.stringify([config.activityList, config.mapList, config.functionList]);
+      if (listsChanged) {
         saved = await saveActivity({
           baseRevision: config.revision,
-          activityList: config.activityList,
-          mapList,
-          functionList,
+          activityList: stripped.activityList,
+          mapList: stripped.mapList,
+          functionList: stripped.functionList,
         });
       }
       try {
@@ -806,7 +812,7 @@ export function createDevicesView(section) {
           await postHubForm("/ir/delete-device", { deviceId: d.id });
         }
       } catch (error) {
-        // The device stays: give it back the remote screens taken off it.
+        // The device stays: give it back the screens and steps taken off it.
         if (saved) {
           const back = await saveActivity({
             baseRevision: saved.revision,
@@ -815,8 +821,8 @@ export function createDevicesView(section) {
             functionList: config.functionList,
           }).then(() => true, () => false);
           error.message = `${error.message} ${back
-            ? "Its remote screens are back as they were."
-            : "Its remote screens were removed and couldn't be put back."}`;
+            ? "The steps and screens removed for the delete are back as they were."
+            : "Those steps and screens were removed and couldn't be put back."}`;
         }
         throw error;
       } finally {
@@ -1168,6 +1174,12 @@ export function createDevicesView(section) {
   function touchScreenItems(d) {
     const screen = touchScreenState(hub.state.config, d.id, { screenRemotePaired });
     if (screen === "none") return [{ id: "screen-make", label: "Make remote screen", icon: "settings_remote_outlined" }];
+    /* A managed device (Home Assistant and friends) keeps its screen from
+       the integration push, but the hub accepts row edits for it (#310):
+       offer them whenever the device has a screen with rows. */
+    if (screen === "managed" && deviceScreenRows(hub.state.config, d.id).length) {
+      return [{ id: "screen-rows", label: "Remote screen rows", icon: "menu" }];
+    }
     if (screen === "made") {
       return [
         { id: "screen-make", label: "Rebuild remote screen", icon: "refresh" },

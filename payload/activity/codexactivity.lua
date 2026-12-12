@@ -1763,7 +1763,9 @@ end
 -- with default rows, and rows whose command is gone are dropped. A row the
 -- user hid stays off the screen, recorded on the map itself in
 -- MelodiousDeviceHiddenRows so it survives a Home Assistant push. A screen
--- nobody edited is built exactly as before.
+-- nobody edited is built exactly as before. The first row edit is the one
+-- exception: commands that were never on the screen start hidden (below),
+-- so editing a row doesn't suddenly fill the screen with the rest.
 --
 -- rowEdits, when given, is the editor's own list of changes, each
 -- {commandName, text, functionId, hidden, index}: known fields only, text 1
@@ -1986,6 +1988,16 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
         if edit.text ~= nil then look.text = edit.text end
         if edit.functionId ~= nil then look.functionId = edit.functionId end
         if edit.index ~= nil then look.index = edit.index end
+      end
+      -- The first row edit keeps the screen's rows as they are (#310
+      -- finding 3): a command that was never on this screen (not a row
+      -- now, not already hidden) starts hidden instead of being appended
+      -- on screen by the rebuild, unless this edit says to show it. A
+      -- plain rebuild (no rowEdits) still adds new commands on screen,
+      -- and a command forced on screen as the only soft row is exempt.
+      if rowEdits ~= nil and not onKey[command] and not oldLooks["soft:" .. lower] and
+          not hiddenFlags[lower] and not (edit and edit.hidden == false) then
+        hiddenFlags[lower] = true
       end
       if hiddenFlags[lower] then
         hiddenRows[lower] = {hidden = true, text = look.text, functionId = look.functionId, index = look.index}
@@ -2457,12 +2469,18 @@ end
 -- far) and makes it the background. A picture that drops off the list loses
 -- its files. "select" switches to a picture already in the list; "default"
 -- goes back to Logitech's default background. Nothing reloads the engine:
--- publishing a revision is enough for the remote to sync its settings.
+-- publishing a revision with a new contentVersion is enough for the remote
+-- to sync its settings and fetch the picture (#462).
 local REMOTE_BACKGROUND_FILE = "^/var/volatile/codex%-remote%-background%-%d+%.png$"
 local REMOTE_BACKGROUND_SMALL_FILE = "^/var/volatile/codex%-remote%-background%-%d+%-small%.png$"
 local REMOTE_BACKGROUND_SIZE = {width = 240, height = 320}
 local REMOTE_BACKGROUND_SMALL_SIZE = {width = 60, height = 80}
-local REMOTE_BACKGROUND_MAX_BYTES = 512 * 1024
+-- An exact-size picture (a background, an activity icon) is stored small
+-- enough for a screen remote to fetch it well inside the hub watchdog's
+-- 15 s: remotes pull pictures at about 7 KB/s, so 32 KB is a few seconds'
+-- transfer (#463). Pictures of any size (favorite logos synced from
+-- Logitech) keep the wider limit.
+local REMOTE_BACKGROUND_MAX_BYTES = 32 * 1024
 local REMOTE_IMAGE_NAME = "^[%w_%-]+%.png$"
 
 local function uint32At(data, offset)
@@ -2482,14 +2500,25 @@ local function stagedPng(path, pattern, size, what)
   if not data or #data == 0 then
     return nil, "the " .. what .. " wasn't received"
   end
-  if #data > REMOTE_BACKGROUND_MAX_BYTES then
-    return nil, "the " .. what .. " is larger than 512 KB"
+  -- Not a new top-level local: this chunk is at Lua's 200-locals limit.
+  local limit = size and REMOTE_BACKGROUND_MAX_BYTES or (512 * 1024)
+  if #data > limit then
+    return nil, string.format("the %s is larger than %d KB", what, limit / 1024)
   end
   if string.sub(data, 1, 8) ~= "\137PNG\r\n\26\n" or string.sub(data, 13, 16) ~= "IHDR" then
     return nil, "the " .. what .. " isn't a PNG"
   end
   if size and (uint32At(data, 17) ~= size.width or uint32At(data, 21) ~= size.height) then
     return nil, string.format("the %s must be %dx%d", what, size.width, size.height)
+  end
+  -- A screen remote shows only some PNG kinds: 8-bit RGBA (what a browser
+  -- canvas writes) and 8-bit palette (what an Elite shows); an RGB picture
+  -- stays blank on an Ultimate (#238, #462). Exact-size pictures only, the
+  -- same check codex_webui makes; pictures of any size (Logitech's own
+  -- logos and icons) keep whatever kind Logitech sent.
+  if size and (string.byte(data, 25) ~= 8 or
+      (string.byte(data, 26) ~= 6 and string.byte(data, 26) ~= 3)) then
+    return nil, "the " .. what .. " must be an 8-bit RGBA or palette PNG"
   end
   return data
 end
@@ -2683,8 +2712,13 @@ local function commitRemoteBackground(request)
       deleteRemoteImage(value)
     end
   end
-  bumpRevision()
+  -- Pictures changed too, so the revision must move contentVersion: a
+  -- screen remote fetches its background only when it moves, and without
+  -- it the remote learned the new picture's name but never asked for the
+  -- picture itself, leaving the screen black (#462).
+  bumpRevision(true)
   result.configVersion = digest.configVersion
+  result.contentVersion = digest.contentVersion
   result.settingsEtag = settingsEtag
   return result
 end
@@ -3191,6 +3225,32 @@ do
     return "that device isn't on this hub"
   end
 
+  -- Station names from the lineup of a favorites service (CS_<serviceId>
+  -- channels[].station): station id -> its full name (or short name),
+  -- trimmed and cut to the bytes CommitFavorites accepts. Favorites made
+  -- in the Harmony app carry no name of their own (#310), so without this
+  -- the list came back nameless and the whole list was refused on save.
+  -- A module field, not a local: this chunk is at Lua's 200-locals limit.
+  remoteImages.stationNames = function(serviceId)
+    local names = {}
+    local lineup = serviceId and resourceSnapshot("CS_" .. serviceId)
+    local channels = lineup and type(lineup.resource) == "table" and
+      type(lineup.resource.channels) == "table" and lineup.resource.channels or {}
+    for _, channel in ipairs(channels) do
+      local station = type(channel) == "table" and channel.station
+      if type(station) == "table" and type(station.id) == "string" then
+        local name = station.fullName or station.shortName
+        if type(name) == "string" then
+          name = string.match(name, "^%s*(.-)%s*$") or ""
+          if name ~= "" then
+            names[station.id] = string.sub(name, 1, FAVORITE_NAME_BYTES)
+          end
+        end
+      end
+    end
+    return names
+  end
+
   -- {deviceId}: the device's favorites as the remote shows them.
   local function favoritesStatus(request)
     local deviceId = favoriteDeviceId(request and request.deviceId)
@@ -3214,15 +3274,20 @@ do
     local serviceId = favoriteService(snapshot.resource)
     result.serviceId = serviceId
     if serviceId then
+      local stationNames = remoteImages.stationNames(serviceId)
       -- An empty list is left out: json.encode would send it as an object.
       local positions = {}
       for _, position in ipairs(snapshot.resource.services[serviceId].dialPositions) do
         if type(position) == "table" then
           local uuid = logoUuid(position.image)
+          local given = type(position.name) == "string" and position.name or ""
           local listed = {
             number = type(position.number) == "string" and position.number or
               (type(position.number) == "number" and tostring(position.number) or ""),
-            name = type(position.name) == "string" and position.name or "",
+            -- A favorite with no name of its own (Harmony-app favorites)
+            -- takes its station's lineup name, cut to 64 bytes (#310).
+            name = given:match("^%s*$") == nil and given or
+              (type(position.station) == "string" and stationNames[position.station]) or "",
             station = type(position.station) == "string" and position.station or nil
           }
           if uuid then
