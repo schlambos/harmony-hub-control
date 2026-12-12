@@ -831,8 +831,6 @@ int stage_png_text(
         snprintf(msg, msg_len, "The %s is larger than 32 KB.", what);
         goto out;
     }
-        goto out;
-    }
     if (!want_w && (w < 1 || h < 1 || w > MAX_REMOTE_IMAGE_SIDE || h > MAX_REMOTE_IMAGE_SIDE)) {
         snprintf(msg, msg_len, "The %s must be at most %lux%lu pixels, not %lux%lu.", what,
             MAX_REMOTE_IMAGE_SIDE, MAX_REMOTE_IMAGE_SIDE, w, h);
