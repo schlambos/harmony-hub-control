@@ -173,9 +173,11 @@ MapList has Companion home keys.
 The Elite and the 950 have the same six buttons: four silkscreened with dots
 (`•`, `••`, `•••`, `••••`) instead of Light/Plug text, and a **+ / −** rocker.
 This part is built from the remote's firmware (4.15.330) and the hub's engine
-as read, and was run on a Harmony 950 (skin 112) on 2026-11-13. The Harmony
-Elite (skin 111) shares the firmware and dot cluster and is expected to match,
-but is not hardware-verified here.
+as read, and was run on a Harmony 950 (skin 112) on 2026-11-13. It is also
+hardware-confirmed on a Harmony Elite (skin 111): @StreneSaco tested all four
+dot buttons and + / − on an Elite (#154), and @MiQ71 confirmed the assignment,
+the sync to the physical remote and operation, including with no activity
+running (#445).
 
 <p align="center"><img src="screenshots/web/home-control-buttons.png" alt="Home control buttons for a Harmony Elite or 950: the four dot buttons and the + and − rocker, with what each sends" width="260"><br><sub>Settings → Remotes → Home control buttons on a 950</sub></p>
 
