@@ -129,8 +129,8 @@ A Kotlin port of `desktop/src/catalog/{oauth,client}.js`, which ports
 | PKCE | 48 random bytes (`SecureRandom`) → base64url verifier; S256 challenge; 24-byte state |
 | Authorize | `accounts.logi.com/identity/oauth2/authorize`, `response_type=code`, `scope=openid`, `redirect_uri=com.logitech.harmony://lidsoauth`, the client_id |
 | Code exchange, refresh | `POST accounts.logi.com/identity/oauth2/token`, form-encoded. A refresh answer without a new refresh or id token keeps the old one. |
-| Harmony session | `POST lb-svcs…/CompositeSecurityServices/Security.svc/json2/signin` with `{access_token, id_token}` and the bearer → `AccountId` (kept in memory only; a locked account is refused) |
-| Operation table | `POST cf-svcs…/Discovery/Discovery.svc/json/GetJsonOperations` `{"clientTypeId":"Redbull 1.0"}`, header `x-logitech-api-version: 1`; cached for the session; `svcs`/`cf-svcs` addresses moved to `lb-svcs`, `json` → `json2` where the Mac does it; `GetGlobalLanguageCommands` falls back to the `GetCommands` sibling's address |
+| Harmony session | `POST svcs…/CompositeSecurityServices/Security.svc/json2/signin` with `{access_token, id_token}` and the bearer → `AccountId` (kept in memory only; a locked account is refused) |
+| Operation table | `POST cf-svcs…/Discovery/Discovery.svc/json/GetJsonOperations` `{"clientTypeId":"Redbull 1.0"}`, header `x-logitech-api-version: 1`; cached for the session; addresses used as Discovery hands them out (`svcs…` today), `json` → `json2` where the Mac does it; `GetGlobalLanguageCommands` falls back to the `GetCommands` sibling's address |
 | Model check (anonymous) | `GET svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchDevice/manf/<m>/model/<n>/iface/IR` → found or not, and the canonical spelling. No bearer, no cookies. |
 | Search | `SearchGlobalDevices` (json2) `{manufacturer, modelNumber, deviceType:0, searchType:2, maxResults:50}`. Each match becomes `{id (Id-), manufacturer, model (DeviceModel or Model), displayText (DisplayText or SelectedText), deviceType (the Mac's label table), description}`. |
 | Download | `GetGlobalDevices([id])` (exactly one device, with that id), then `GetGlobalLanguageCommands({globalLanguageVersionId:{Value: DefaultGlobalLanguageVersionId}})`, then the account's `UserAccountDirector/ProtocolList` filtered to the valid `IrProtocol` records the device's KeyCodes need; for any the account lacks that the hub doesn't have built in: `AccountManager/GetMyHousehold` (stop if the account has no hub or remote), the user's OK, `SimpleRestGetDeviceList`, `SimpleRestSaveDeviceAndFeatures` (the device, named `Melodious temp <maker> <model>`), up to three ProtocolList reads, then `DeletionManager/DeleteDevices` for only the devices that save added |
@@ -143,8 +143,12 @@ Transport, as on the Mac:
   `followSslRedirects(false)`); a 3xx is an error.
 - An allowlist of exactly the Mac's endpoints: the token URL, discovery,
   Harmony signin, `SearchDevice/manf/…` (GET only), and the three
-  `lb-svcs…/DeviceManager.svc/` operations. Anything else is refused
-  before it's sent.
+  `DeviceManager.svc/` operations on any Logitech catalog host (`svcs…`,
+  `cf-svcs…`, or `lb-svcs…` last). Anything else is refused before it's sent.
+  `lb-svcs.myharmony.com` no longer resolves (#470); requests try their own
+  host first, then the other catalog hosts, and if none answers they say
+  plainly that Logitech has switched off the service used to fetch device
+  codes.
 - `Accept: application/json` and the Mac's `User-Agent`
   (`melodious-catalog/1.0`).
 - An in-memory cookie jar with the Mac's rules: only `myharmony.com`
