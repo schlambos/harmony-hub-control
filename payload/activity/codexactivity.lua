@@ -8970,6 +8970,23 @@ function remoteMapRepair.activitySteps.fireCommands(original)
     if type(original) ~= "function" or type(commandsList) ~= "table" then
       return original(commandsList, devices, params, protocols, args)
     end
+    -- #464: stock's leave pass (and its sequence pass) calls fireCommandsList
+    -- with no protocols, so a network device's sendIpCommand gets
+    -- protocol=nil and ipmanager drops the command ("no matching plugin
+    -- found") instead of rendering its ControlSection. IR and Bluetooth
+    -- never read the protocol, which is why only transport-64 devices
+    -- (Home Assistant, Android TV, webOS, ...) lost their end steps while IR
+    -- end steps and every start step worked. Dispatch a protocols-less call
+    -- exactly like a start: the engine account's protocols, captured at
+    -- config load, else the last table a caller handed us (a start always
+    -- precedes the leave pass that ends it).
+    if protocols ~= nil then
+      remoteMapRepair.activitySteps.lastProtocols = protocols
+    elseif type(engineAccount) == "table" and type(engineAccount.protocols) == "table" then
+      protocols = engineAccount.protocols
+    else
+      protocols = remoteMapRepair.activitySteps.lastProtocols
+    end
     if params ~= nil then
       -- Button-press path: stock fires one command and returns. Pass the
       -- whole list through untouched, logging only the outcome.
