@@ -183,6 +183,12 @@ describe("palette background encoding", () => {
     assert.ok(picture.colors <= 256);
     assert.match(picture.dataUrl, /^data:image\/png;base64,/);
     assert.deepEqual(Buffer.from(picture.dataUrl.slice(22), "base64"), Buffer.from(picture.bytes));
+    // btoa pads each call it gets, so the encoder must not split the bytes
+    // inside a 3-byte group. Every "=" belongs to the one final chunk.
+    const encoded = picture.dataUrl.slice(22);
+    for (let i = 0; i < encoded.length - 4; i += 6144) {
+      assert.ok(!encoded.slice(i, i + 6144).includes("="), `padding inside chunk at ${i}`);
+    }
     const rows = inflateRows(picture.bytes, width, height);
     assert.equal(rows.length, height);
     for (const row of rows) for (const v of row) assert.ok(v < picture.colors);

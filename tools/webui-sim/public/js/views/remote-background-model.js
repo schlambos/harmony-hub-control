@@ -407,8 +407,11 @@ export function encodePalettePng(width, height, rgba, maxColors = 256) {
 
 function base64(bytes) {
   let text = "";
-  for (let i = 0; i < bytes.length; i += 0x2000) {
-    text += btoa(String.fromCharCode(...bytes.subarray(i, i + 0x2000)));
+  // A chunk must be a whole number of 3-byte groups: btoa pads the end of
+  // every call, and the hub's decoder stops at the first '=' (#463). 6144 is
+  // 3 * 2048, so only the final chunk can carry padding.
+  for (let i = 0; i < bytes.length; i += 6144) {
+    text += btoa(String.fromCharCode(...bytes.subarray(i, i + 6144)));
   }
   return text;
 }
