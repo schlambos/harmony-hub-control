@@ -1848,7 +1848,8 @@ test_matter() {
         initramfs "$stage" "$HERE/matter_check.sh" "$T/matter-$mode.cpio" \
             sh mount umount mkdir cat chmod sleep insmod ifconfig grep killall rm cp mv ln sync \
             poweroff ip route sed awk wc dd mknod date ls stat df tr cut head tail dmesg \
-            mkswap swapon swapoff blkid sha256sum setsid ping
+            mkswap swapon swapoff blkid sha256sum setsid ping \
+            uname ps pidof readlink expr basename dirname hostname free
         mkdir -p "$stage/fixture/modules"
         cp "$OUT_DIR/qemu-test-modules/load.list" "$stage/fixture/modules/"
         while read -r _m; do cp "$OUT_DIR/qemu-test-modules/$_m" "$stage/fixture/modules/"; done < "$OUT_DIR/qemu-test-modules/load.list"
@@ -1865,7 +1866,9 @@ test_matter() {
         (cd "$stage" && find . | cpio -o -H newc --quiet) > "$T/matter-$mode.cpio"
     done
 
-    local qemu_matter=("${QEMU[@]}" -m 64 -device pcnet,netdev=n0 -netdev user,id=n0)
+    # romfile= empty: the container's QEMU has no efi-pcnet.rom option ROM, and
+    # the guest never boots from the NIC.
+    local qemu_matter=("${QEMU[@]}" -m 64 -device pcnet,netdev=n0,romfile= -netdev user,id=n0)
     log="$R/matter-full.log"
     python3 "$HERE/qemu_run.py" --log "$log" --seconds 900 --finish-on "RESULT matter_done=" -- \
         "${qemu_matter[@]}" -serial null -serial stdio -initrd "$T/matter-full.cpio" \

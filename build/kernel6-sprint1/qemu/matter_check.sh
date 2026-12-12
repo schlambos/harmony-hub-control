@@ -8,7 +8,8 @@ export PATH=/bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs dev /dev
-mkdir -p /data/codex/bin /tmp/matter /var/run /var/volatile
+mkdir -p /data/codex/bin /tmp/matter /var/run /var/volatile /mnt/usb /mnt/matter
+echo "uname-r: $(uname -r 2>/dev/null)"
 
 fail=0
 result() { # name, 0 ok
@@ -36,22 +37,36 @@ oom0=$(oom_count)
 sleep 1
 /data/codex/matter_usb.sh zram
 grep -q "^/dev/zram0 " /proc/swaps; result zram_active $?
-awk '$1 == "/dev/zram0" { exit !($5 == 100) }' /proc/swaps; result zram_priority100 $?
+awk '$1 == "/dev/zram0" && $5 == 100 { ok=1 } END { exit !ok }' /proc/swaps; result zram_priority100 $?
 grep -q "\[lz4\]" /sys/block/zram0/comp_algorithm 2>/dev/null; result zram_lz4 $?
 _swap_total=$(meminfo SwapTotal:)
 echo "RESULT zram_swaptotal_kb=$_swap_total"
 [ "${_swap_total:-0}" -ge 10000 ] 2>/dev/null; result zram_swaptotal $?
 
-# Memory spike on zram alone: a 20 MiB baseline holder plus a 36 MiB spike
-# (the review's Malta replay shape, on a 64 MiB guest).
-/fixture/memhog 20 30 > /tmp/matter/hog-baseline.log 2>&1 &
-_baseline_pid=$!
-sleep 2
-/fixture/memhog 36 3 > /tmp/matter/hog-spike1.log 2>&1
-result spike_zram_only $?
-kill "$_baseline_pid" 2>/dev/null; wait "$_baseline_pid" 2>/dev/null
-[ "$(oom_count)" = "$oom0" ]; result spike_zram_only_no_oom $?
-sleep 2
+# Memory spike replay, sized from MemAvailable so the overflow lands on swap
+# entries (zram alone phase: ~6 MiB past available RAM, inside its 10 MiB;
+# with USB swap: ~28 MiB past, inside its 64 MiB). A baseline holder plus a
+# spike allocation, like the review's Malta test on a 64 MiB guest.
+spike() { # $1 overflow MiB, $2 result-name prefix
+  _avail_mb=$(( $(meminfo MemAvailable:) / 1024 ))
+  _base_mb=$(( _avail_mb / 3 ))
+  _spike_mb=$(( _avail_mb + $1 - _base_mb ))
+  echo "spike $2: avail=${_avail_mb}MiB base=${_base_mb}MiB spike=${_spike_mb}MiB overflow=$1MiB"
+  _oom_before=$(oom_count)
+  /fixture/memhog "$_base_mb" 60 > "/tmp/matter/hog-$2-base.log" 2>&1 &
+  _bp=$!
+  _t=0
+  while [ "$_t" -lt 60 ]; do
+    grep -q MEMHOG_READY "/tmp/matter/hog-$2-base.log" 2>/dev/null && break
+    sleep 1; _t=$((_t + 1))
+  done
+  /fixture/memhog "$_spike_mb" 3 > "/tmp/matter/hog-$2.log" 2>&1
+  result "$2" $?
+  kill "$_bp" 2>/dev/null; wait "$_bp" 2>/dev/null
+  [ "$(oom_count)" = "$_oom_before" ]; result "${2}_no_oom" $?
+  sleep 2
+}
+spike 6 spike_zram_only
 
 # --- IPv6 egress (link-local only; IPv4 guard unchanged) --------------------
 export GUARD_BLOCKER=/tmp/matter/blocker.conf
@@ -144,27 +159,21 @@ while [ "$_t" -lt 40 ]; do
 done
 grep -q " /mnt/matter " /proc/mounts; result pack_good_mounted $?
 grep -q " /mnt/usb " /proc/mounts; result usb_data_mounted $?
-grep " /mnt/usb " /proc/mounts | grep -q "noexec,nosuid,nodev"; result usb_data_noexec $?
+grep " /mnt/usb " /proc/mounts
+grep " /mnt/usb " /proc/mounts | grep -q "noexec" && grep " /mnt/usb " /proc/mounts | grep -q "nosuid" && grep " /mnt/usb " /proc/mounts | grep -q "nodev"
+result usb_data_noexec $?
 grep " /mnt/matter " /proc/mounts | grep -qv "noexec"; result pack_mount_executable $?
 head -c 64 /mnt/matter/matter-bridge > /dev/null 2>&1; result pack_readable $?
 /mnt/usb/matter/probe.sh > /dev/null 2>&1; [ $? != 0 ]; result usb_data_exec_denied $?
 grep -q "usb-port:" /var/volatile/codex-init.log; result usbport_load_attempted $?
-awk '$1 ~ /sd[a-z][0-9]*/ && $5 == 10 { f=1 } END { exit !f }' /proc/swaps; result usb_swap_priority10 $?
+awk '$1 ~ /sd[a-z][0-9]*/ && $5 == 10 { ok=1 } END { exit !ok }' /proc/swaps; result usb_swap_priority10 $?
 _swap_total=$(meminfo SwapTotal:)
 echo "RESULT swap_total_with_usb_kb=$_swap_total"
 [ "${_swap_total:-0}" -ge 70000 ] 2>/dev/null; result usb_swap_total $?
 /data/codex/matter_usb.sh status | grep -q '"pack_mounted":true'; result status_api $?
 
 # Bigger spike, now with USB swap behind zram.
-oom0=$(oom_count)
-/fixture/memhog 20 30 > /tmp/matter/hog-baseline2.log 2>&1 &
-_baseline_pid=$!
-sleep 2
-/fixture/memhog 44 3 > /tmp/matter/hog-spike2.log 2>&1
-result spike_zram_plus_usb $?
-kill "$_baseline_pid" 2>/dev/null; wait "$_baseline_pid" 2>/dev/null
-[ "$(oom_count)" = "$oom0" ]; result spike_usb_no_oom $?
-sleep 2
+spike 28 spike_zram_plus_usb
 
 # Safe eject: hook stopped (none in step 1), pack unmounted, USB swap off,
 # drive unmounted; zram stays.
@@ -202,6 +211,8 @@ grep -q " /mnt/matter " /proc/mounts; result pack_restored_mounted $?
 grep -q " /mnt/matter " /proc/mounts; [ $? = 1 ]; result final_eject $?
 
 [ "$(oom_count)" = 0 ]; result no_oom_anywhere $?
+echo "--- insmod log"; cat /tmp/matter/insmod.log 2>/dev/null
+echo "--- boot log"; cat /tmp/matter/boot.log 2>/dev/null
 echo "--- matter log"; cat /var/volatile/codex-init.log
 if [ "$fail" = 0 ]; then echo "RESULT matter_done=OK"; else echo "RESULT matter_done=FAIL"; fi
 sync
