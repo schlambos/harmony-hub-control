@@ -148,7 +148,7 @@ Re-run the installer (or use the desktop app's **Update hub…**) to update.
 **[INSTALL.md](docs/INSTALL.md)** covers every flag, a full flash, `--turn-off`/`--turn-on`
 (experimental), rolling back and Docker/Unraid. The
 **[2.5 release notes](docs/RELEASE_NOTES_2_5.md)** list what changed and what to check after
-updating. To test the next release, see the **[2.6.0-rc2.1 release notes](docs/RELEASE_NOTES_2_6_0_RC2_1.md)**.
+updating. To test the next release, see the **[2.6.0-rc3 release notes](docs/RELEASE_NOTES_2_6_0_RC3.md)**.
 
 ## Guides and reference
 
