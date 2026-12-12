@@ -889,6 +889,10 @@ def prime_upgrade_hub(hub: FakeHub, pre_modes: dict[str, str] | None = None) -> 
     for name in INST.bin_manifest_names():
         put(f"/data/codex/bin/{name}", f"fake-original-binary {name} v0\n".encode() * 4,
             pre_modes.get(f"/data/codex/bin/{name}", "755"))
+    # The pinned build, as an installed Melodious hub has it (Dropbear is no
+    # longer in payload/bin/MANIFEST.txt, so bin_manifest_names() misses it).
+    put(INST.DROPBEAR_DEST, (INST.PAYLOAD / "bin" / "dropbearmulti").read_bytes(),
+        pre_modes.get(INST.DROPBEAR_DEST, "755"))
     for path in ("/usr/sbin/dropbear", "/usr/sbin/dropbearkey"):
         put(path, f"fake-original {path}\n".encode() * 3, pre_modes.get(path, "755"))
     for path in (
@@ -933,7 +937,8 @@ def prime_current_hub(hub: FakeHub) -> None:
     installer.hub_id = FAKE_HUB_ID
     installer.build_inventory()
     for cand in installer.candidates:
-        hub.fs[cand.dest] = {"data": cand.data(), "mode": cand.mode}
+        data = cand.data() if cand.local is not None else (INST.PAYLOAD / "bin" / "dropbearmulti").read_bytes()
+        hub.fs[cand.dest] = {"data": data, "mode": cand.mode}
 
 
 class InstallerHarness:
@@ -947,6 +952,11 @@ class InstallerHarness:
 
     def __init__(self, hub: FakeHub) -> None:
         self.hub = hub
+        # Dropbear is fetched, not bundled; tests answer from the pinned build
+        # and count the calls (a hub that already has it must download nothing).
+        self.dropbear_fetches = 0
+        self.dropbear_body = (INST.PAYLOAD / "bin" / "dropbearmulti").read_bytes()
+        self.dropbear_raises: Exception | None = None
         self._tmpdir = tempfile.mkdtemp(prefix="installer-contract-")
         self.key_path = os.path.join(self._tmpdir, "fake_id_ed25519")
         with open(self.key_path, "w", encoding="utf-8") as handle:
@@ -994,6 +1004,15 @@ class InstallerHarness:
         old_sleep = INST.time.sleep
         old_suffix = INST.stage_suffix
         old_known = INST.known_hubs_by_host
+        old_fetch = INST.dropbear_source.fetch
+
+        def fake_dropbear_fetch(tag="", *args, **kwargs):
+            self.dropbear_fetches += 1
+            if self.dropbear_raises is not None:
+                raise self.dropbear_raises
+            return self.dropbear_body
+
+        INST.dropbear_source.fetch = fake_dropbear_fetch
         INST.Installer.run_remote_rc = fake_run_remote_rc
         INST.Installer.run_remote_raw = fake_run_remote_raw
         INST.wait_for_port = fake_wait_for_port
@@ -2200,6 +2219,78 @@ class PythonInstallerUsbNetModules(unittest.TestCase):
         self.assertNotIn(("proc_modules",), self.hub.events)
         self.assertNotIn(("service", "reboot"), self.hub.events)
         self.assertIn("reboot the hub to load it", stdout)
+
+
+class PythonInstallerDropbearOnDemand(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] Dropbear is fetched from the release, in memory,
+    only when the hub needs it; a hub that already runs it downloads nothing."""
+
+    DROPBEAR = (INST.PAYLOAD / "bin" / "dropbearmulti").read_bytes()
+
+    def setUp(self):
+        self.hub = FakeHub()
+        self.harness = InstallerHarness(self.hub)
+        self.addCleanup(self.harness.close)
+        prime_upgrade_hub(self.hub)
+
+    def run_install(self, *extra: str):
+        return self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID, *extra))
+
+    def test_a_hub_without_it_fetches_the_pinned_build_in_memory(self):
+        self.hub.fs.pop(INST.DROPBEAR_DEST, None)
+        before = sorted(os.listdir(self.harness._tmpdir))
+        code, stdout, stderr = self.run_install()
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.harness.dropbear_fetches, 1)
+        self.assertEqual(self.hub.fs[INST.DROPBEAR_DEST]["data"], self.DROPBEAR)
+        after = sorted(os.listdir(self.harness._tmpdir))
+        self.assertEqual(before, after, "nothing was written beside the installer")
+
+    def test_a_hub_that_already_has_it_downloads_nothing(self):
+        code, stdout, stderr = self.run_install()
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.harness.dropbear_fetches, 0)
+        self.assertEqual(self.hub.fs[INST.DROPBEAR_DEST]["data"], self.DROPBEAR)
+
+    def test_the_root_tools_copy_is_linked_without_downloading(self):
+        self.hub.fs.pop(INST.DROPBEAR_DEST, None)
+        self.hub.fs[INST.ROOT_TOOL_DROPBEAR] = {"data": self.DROPBEAR, "mode": "755"}
+        self.hub.fs["/usr/sbin/dropbear"] = {"data": ROOT_TOOL_WRAPPER, "mode": "755"}
+        code, stdout, stderr = self.run_install()
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.harness.dropbear_fetches, 0)
+        self.assertEqual(self.hub.fs[INST.DROPBEAR_DEST]["data"], self.DROPBEAR)
+
+    def test_a_tampered_download_is_refused_with_a_plain_message(self):
+        self.hub.fs.pop(INST.DROPBEAR_DEST, None)
+        self.harness.dropbear_raises = INST.dropbear_source.DropbearSourceError(
+            INST.dropbear_source.CHECKSUM_MISMATCH)
+        code, stdout, stderr = self.run_install()
+        self.assertNotEqual(code, 0)
+        self.assertIn("SHA-256 mismatch", stderr + stdout)
+        self.assertIn("Nothing was used", stderr + stdout)
+        self.assertNotIn(INST.DROPBEAR_DEST, self.hub.fs)
+        self.assertEqual(install_file_dests(self.hub), [])
+
+    def test_a_local_file_is_the_offline_fallback(self):
+        self.hub.fs.pop(INST.DROPBEAR_DEST, None)
+        local = os.path.join(self.harness._tmpdir, "chosen-dropbearmulti")
+        with open(local, "wb") as handle:
+            handle.write(self.DROPBEAR)
+        code, stdout, stderr = self.run_install("--dropbearmulti", local)
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(self.harness.dropbear_fetches, 0)
+        self.assertEqual(self.hub.fs[INST.DROPBEAR_DEST]["data"], self.DROPBEAR)
+
+    def test_a_local_file_with_another_build_is_refused(self):
+        self.hub.fs.pop(INST.DROPBEAR_DEST, None)
+        local = os.path.join(self.harness._tmpdir, "wrong-dropbearmulti")
+        with open(local, "wb") as handle:
+            handle.write(b"not the pinned build")
+        code, stdout, stderr = self.run_install("--dropbearmulti", local)
+        self.assertNotEqual(code, 0)
+        self.assertIn("SHA-256 mismatch", stderr + stdout)
+        self.assertEqual(install_file_dests(self.hub), [])
 
 
 class PythonInstallerFlash(unittest.TestCase):
@@ -5987,8 +6078,10 @@ class PowerShellStaticContract(unittest.TestCase):
                 continue
             longs = [ast.literal_eval(arg) for arg in node.args]
             kw = {k.arg: k.value for k in node.keywords if k.arg}
-            primary = kebab_to_pascal(longs[0])
-            aliases = [kebab_to_pascal(o) for o in longs[1:]]
+            # PowerShell's own spelling of the two Dropbear options.
+            special = {"--dropbearmulti": "DropbearMulti", "--dropbear-release": "DropbearRelease"}
+            primary = special.get(longs[0], kebab_to_pascal(longs[0]))
+            aliases = [special.get(o, kebab_to_pascal(o)) for o in longs[1:]]
             is_switch = "action" in kw and ast.literal_eval(kw["action"]) == "store_true"
             choices = eval_choices(kw["choices"]) if "choices" in kw else None
             py_params[primary] = {"aliases": aliases, "switch": is_switch, "choices": choices}

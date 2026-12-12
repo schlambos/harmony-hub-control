@@ -1273,6 +1273,18 @@
       next: "Run the root tool again so it writes the Hub ID, or pass the numeric Hub ID that the root tool printed. Do not guess the Hub ID.",
     },
     {
+      key: "dropbear_download",
+      pattern: /Couldn't download the Dropbear|no Dropbear SSH server to download/i,
+      what: "Melodious could not download the small SSH server the hub needs.",
+      next: "Check this computer's internet connection, then try again. If it stays offline, choose a local dropbearmulti file instead.",
+    },
+    {
+      key: "dropbear_checksum",
+      pattern: /Dropbear SSH server[^\n]*SHA-256 mismatch|not the build Melodious ships/i,
+      what: "The SSH server file Melodious received is not the build it expects, so it was not used.",
+      next: "Download Melodious again from GitHub, or choose a local dropbearmulti file instead.",
+    },
+    {
       key: "timeout",
       pattern: /timed out|timeout|didn't finish the update in|did not finish in time/i,
       what: "The update took too long and was stopped.",

@@ -39,6 +39,11 @@ from xml.sax.saxutils import escape
 
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+try:
+    import dropbear_source
+except ImportError:  # a source checkout: the module is beside tools/hub-root
+    sys.path.insert(0, str(SCRIPT_DIR.parent.parent))
+    import dropbear_source
 DEFAULT_XMPP_PORT = 5222
 DEFAULT_HBUS_PORT = 8088
 DEFAULT_SSH_PORT = 22
@@ -1149,7 +1154,11 @@ def sha256_file(path: pathlib.Path) -> str:
 
 
 def elf_machine(path: pathlib.Path) -> tuple[int, str] | None:
-    header = path.read_bytes()[:20]
+    return elf_machine_bytes(path.read_bytes())
+
+
+def elf_machine_bytes(data: bytes) -> tuple[int, str] | None:
+    header = data[:20]
     if len(header) < 20 or header[:4] != b"\x7fELF":
         return None
     endian = "<" if header[5] == 1 else ">" if header[5] == 2 else ""
@@ -1219,9 +1228,9 @@ def split_text(text: str, chunk_size: int) -> list[str]:
     return [text[index:index + chunk_size] for index in range(0, len(text), chunk_size)]
 
 
-def build_payload(dropbearmulti: pathlib.Path, pubkey: pathlib.Path, chunk_size: int) -> tuple[dict[str, Any], dict[str, str]]:
+def build_payload(dropbearmulti: bytes, pubkey: pathlib.Path, chunk_size: int) -> tuple[dict[str, Any], dict[str, str]]:
     public_key = pubkey.read_text(encoding="utf-8").strip() + "\n"
-    dbmulti = dropbearmulti.read_bytes()
+    dbmulti = dropbearmulti
     dropbear_wrapper = b'#!/bin/sh\nexec /data/rootssh/bin/dropbear -s -g -K 300 "$@"\n'
     dropbearkey_wrapper = b'#!/bin/sh\nexec /data/rootssh/bin/dropbearkey "$@"\n'
     files = [
@@ -2809,7 +2818,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ignore-saved-hub-id", action="store_true", help="do not use cached Hub IDs; useful after factory reset or when moving between hubs")
     parser.add_argument("--use-global-saved-hub-id", action="store_true", help="also load legacy global hub_id.txt handoff files that are not tied to this host")
     parser.add_argument("--clear-saved-hub-id", action="store_true", help="remove cached Hub ID handoff files before running")
-    parser.add_argument("--dropbearmulti", default=str(SCRIPT_DIR / "dropbearmulti"))
+    parser.add_argument("--dropbearmulti", default="", help="Local dropbearmulti file (the offline fallback); default: fetch the pinned build from the release")
+    parser.add_argument("--dropbear-release", default="", help="Release tag to fetch Dropbear from, e.g. v2.6.0 or desktop-v2.6.0; default: newest")
     parser.add_argument("--private-key", default=str(default_key_path()))
     parser.add_argument("--pubkey", help="Public key to install. Default: <private-key>.pub")
     parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
@@ -2893,46 +2903,70 @@ def main(argv: list[str] | None = None) -> None:
         info("XMPP enable-only run complete.")
         return
 
-    dropbearmulti = resolve_input_path(args.dropbearmulti)
+    dropbearmulti = resolve_input_path(args.dropbearmulti) if args.dropbearmulti else None
     private_key = pathlib.Path(args.private_key).expanduser()
     public_key = pathlib.Path(args.pubkey).expanduser() if args.pubkey else pathlib.Path(str(private_key) + ".pub")
     package_name = validate_package_name(args.package_name or fresh_package_name())
     stage_path = f"/data/{package_name}_stage"
 
     step("Local Payload Checks")
-    info("Checking bundled Dropbear binary, SSH key, package name, and chunk limits before touching the hub.")
-    if not dropbearmulti.is_file():
-        raise SystemExit(f"dropbearmulti not found: {dropbearmulti}")
-    machine = elf_machine(dropbearmulti)
-    if machine is None:
-        raise SystemExit("dropbearmulti is not an ELF binary")
-    if machine[0] != 8:
-        raise SystemExit(f"expected MIPS dropbearmulti, got {machine[1]} machine={machine[0]}")
+    info("Checking the Dropbear binary, SSH key, package name, and chunk limits before touching the hub.")
+    bundled = SCRIPT_DIR / "dropbearmulti"
+    source = ""
+    dropbear_bytes: bytes | None = None
+    if dropbearmulti is not None:
+        try:
+            dropbear_bytes = dropbear_source.load_local(dropbearmulti)
+        except dropbear_source.DropbearSourceError as exc:
+            raise SystemExit(str(exc)) from exc
+        source = str(dropbearmulti)
+    elif bundled.is_file():
+        try:
+            dropbear_bytes = dropbear_source.load_local(bundled)
+        except dropbear_source.DropbearSourceError as exc:
+            raise SystemExit(str(exc)) from exc
+        source = str(bundled)
+    elif args.dry_run:
+        info(f"Dropbear would be fetched from {args.dropbear_release or 'the newest release'} and checked against SHA-256 {dropbear_source.DROPBEAR_SHA256}.")
+    else:
+        try:
+            dropbear_bytes, source = dropbear_source.load(tag=args.dropbear_release)
+        except dropbear_source.DropbearSourceError as exc:
+            raise SystemExit(str(exc)) from exc
+    if dropbear_bytes is not None:
+        machine = elf_machine_bytes(dropbear_bytes)
+        if machine is None:
+            raise SystemExit("dropbearmulti is not an ELF binary")
+        if machine[0] != 8:
+            raise SystemExit(f"expected MIPS dropbearmulti, got {machine[1]} machine={machine[0]}")
     if args.chunk_size < 256 or args.chunk_size > 1500:
         raise SystemExit("--chunk-size must be between 256 and 1500 for this firmware's log-write size limit")
 
     if args.dry_run:
-        print(f"dropbearmulti={dropbearmulti}")
-        print(f"dropbearmulti_sha256={sha256_file(dropbearmulti)}")
-        print(f"dropbearmulti_elf_machine={machine[0]} ({machine[1]})")
-        if public_key.is_file():
-            manifest, chunks = build_payload(dropbearmulti, public_key, args.chunk_size)
-            print(f"payload_files={len(manifest['files'])} payload_chunks={len(chunks)}")
+        if dropbear_bytes is not None:
+            print(f"dropbearmulti={source}")
+            print(f"dropbearmulti_sha256={hashlib.sha256(dropbear_bytes).hexdigest()}")
+            print(f"dropbearmulti_elf_machine={machine[0]} ({machine[1]})")
+            if public_key.is_file():
+                manifest, chunks = build_payload(dropbear_bytes, public_key, args.chunk_size)
+                print(f"payload_files={len(manifest['files'])} payload_chunks={len(chunks)}")
         else:
-            info("SSH key/payload preparation deferred to the real run; no files were created.")
+            print("dropbearmulti=release (not downloaded in a dry run)")
         print("dry_run=true")
         info("Dry run complete: no network calls or local changes were made. SSH key matching was not tested.")
         return
 
+    if dropbear_bytes is None:
+        raise SystemExit("Dropbear was not prepared; run again without --dry-run.")
     if not args.no_shell:
         require_tool("ssh")
     ensure_keypair(private_key, public_key)
     if not public_key.is_file():
         raise SystemExit(f"public key not found: {public_key}")
 
-    manifest, chunks = build_payload(dropbearmulti, public_key, args.chunk_size)
-    print(f"dropbearmulti={dropbearmulti}")
-    print(f"dropbearmulti_sha256={sha256_file(dropbearmulti)}")
+    manifest, chunks = build_payload(dropbear_bytes, public_key, args.chunk_size)
+    print(f"dropbearmulti={source}")
+    print(f"dropbearmulti_sha256={hashlib.sha256(dropbear_bytes).hexdigest()}")
     print(f"dropbearmulti_elf_machine={machine[0]} ({machine[1]})")
     print(f"pubkey={public_key}")
     print(f"temporary_package={package_name}")

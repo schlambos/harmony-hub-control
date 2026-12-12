@@ -2106,6 +2106,8 @@ def run_root_action(
     ignore_saved_hub_id: bool,
     mask: bool,
     emit: Callable[[dict[str, Any]], None],
+    dropbear_multi: str = "",
+    dropbear_release: str = "",
 ) -> tuple[bool, dict[str, Any]]:
     clean_host = (host or "").strip()
     if not clean_host:
@@ -2151,8 +2153,6 @@ def run_root_action(
 
     priv_path = pathlib.Path(private_key).expanduser() if private_key.strip() else lan.default_key_path()
     pub_path = pathlib.Path(pubkey).expanduser() if pubkey.strip() else pathlib.Path(str(priv_path) + ".pub")
-    dropbear_path = SCRIPT_DIR / "dropbearmulti"
-
     lan_argv = [
         "--host",
         clean_host,
@@ -2166,8 +2166,6 @@ def run_root_action(
         str(xmpp_port),
         "--hbus-port",
         str(hbus_port),
-        "--dropbearmulti",
-        str(dropbear_path),
         "--private-key",
         str(priv_path),
         "--pubkey",
@@ -2176,6 +2174,13 @@ def run_root_action(
         str(max(5, ssh_wait)),
         "--no-shell",
     ]
+    chosen_dropbear = dropbear_multi.strip()
+    if chosen_dropbear:
+        lan_argv.extend(["--dropbearmulti", chosen_dropbear])
+    elif (SCRIPT_DIR / "dropbearmulti").is_file():
+        lan_argv.extend(["--dropbearmulti", str(SCRIPT_DIR / "dropbearmulti")])
+    if dropbear_release.strip():
+        lan_argv.extend(["--dropbear-release", dropbear_release.strip()])
     if transport_mode in ("usb", "post") or ignore_saved_hub_id:
         lan_argv.append("--ignore-saved-hub-id")
     if hub_id.strip():
@@ -2268,6 +2273,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-reboot", action="store_true")
     parser.add_argument("--private-key", default="")
     parser.add_argument("--pubkey", default="")
+    parser.add_argument("--dropbear-multi", default="", help="Local dropbearmulti file (offline fallback)")
+    parser.add_argument("--dropbear-release", default="", help="Release tag to fetch Dropbear from, e.g. desktop-v2.6.0")
     parser.add_argument("--hub-id", default="")
     parser.add_argument("--ignore-saved-hub-id", action="store_true")
 
@@ -2596,6 +2603,8 @@ def run_wizard_bridge(
                 ignore_saved_hub_id=args.ignore_saved_hub_id,
                 mask=args.mask,
                 emit=emit,
+                dropbear_multi=args.dropbear_multi,
+                dropbear_release=args.dropbear_release,
             )
             emit(
                 {

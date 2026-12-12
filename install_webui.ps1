@@ -95,6 +95,12 @@ param(
     [int]$Port = 22,
     [string]$SshUser = "root",
     [string]$HubId,
+    # -DropbearMulti <path>: local dropbearmulti file (the offline fallback);
+    # omitted fetches the pinned build from this release, in memory only.
+    [string]$DropbearMulti = "",
+    # -DropbearRelease <tag>: release to fetch Dropbear from, e.g. v2.6.0;
+    # omitted uses this hub zip's version, then the newest release.
+    [string]$DropbearRelease = "",
     [string]$MqttBroker = "",
     [int]$MqttPort = 1883,
     [string]$MqttUser = "",
@@ -209,6 +215,94 @@ $DropbearBuilds = @{
     "3733327fd04bca282dbf06f33da0bf6c" = "2025.89"  # plain strip (older), 577296 bytes
     "ceabc15471be6f67f1e13fccd20a9508" = "2025.89"  # .pdr stripped (current), 535652 bytes
 }
+# Same pin as dropbear_source.py and build/pins/dropbearmulti. Dropbear is no
+# longer inside the hub zip (antivirus products quarantine it there): it is
+# fetched from the release when the hub needs it, kept in memory, and checked
+# against this SHA-256. Nothing is written to this computer's disk.
+$DropbearSha256 = "3403183654a48993dcf66d7180954c88664b7044747276b617640aebe7a43ff2"
+$DropbearSize = 535652
+# Bytes it takes on the hub as dropbearmulti.codex-new (same pin as Python).
+$DropbearFlashBytes = 317624
+$DropbearPinMd5 = "ceabc15471be6f67f1e13fccd20a9508"
+$DropbearRepoId = 1313194597
+$DropbearRepoNames = @("schlambos/harmony-hub-control", "schlambos/Melodious")
+$DropbearDownloadFailed = "Couldn't download the Dropbear SSH server from the Melodious release. Check this computer's internet connection, then try again. You can also choose a local dropbearmulti file."
+$DropbearChecksumMismatch = "The Dropbear SSH server that was downloaded is not the build Melodious ships (SHA-256 mismatch). Nothing was used. Download Melodious again, or choose a local dropbearmulti file."
+$DropbearMissingAsset = "The Melodious release has no Dropbear SSH server to download. Download Melodious again, or choose a local dropbearmulti file."
+$script:CandidateDropbearBytes = $null
+
+function Test-DropbearUrl([string]$Url) {
+    try { $u = [Uri]$Url } catch { throw $DropbearDownloadFailed }
+    if ($u.Scheme -cne "https" -or $u.Port -ne 443 -or $u.UserInfo) { throw $DropbearDownloadFailed }
+    $hostName = $u.Host.ToLowerInvariant()
+    $path = $u.AbsolutePath.ToLowerInvariant()
+    if ($hostName -eq "github.com") {
+        $ok = $false
+        foreach ($name in $DropbearRepoNames) { if ($path.StartsWith("/$($name.ToLowerInvariant())/")) { $ok = $true } }
+        if (-not $ok) { throw $DropbearDownloadFailed }
+    } elseif ($hostName -eq "api.github.com") {
+        $ok = $path.StartsWith("/repositories/$DropbearRepoId/")
+        foreach ($name in $DropbearRepoNames) { if ($path.StartsWith("/repos/$($name.ToLowerInvariant())/")) { $ok = $true } }
+        if (-not $ok) { throw $DropbearDownloadFailed }
+    } elseif (@("objects.githubusercontent.com", "raw.githubusercontent.com") -notcontains $hostName) {
+        throw $DropbearDownloadFailed
+    }
+    return $Url
+}
+
+function Find-DropbearAssetUrl([string]$Tag) {
+    # GitHub requires TLS 1.2; Windows PowerShell 5.1 defaults lower.
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+    $base = "https://api.github.com/repositories/$DropbearRepoId/releases"
+    $url = if ($Tag) { "$base/tags/$([Uri]::EscapeDataString($Tag))" } else { "$base?per_page=20" }
+    try {
+        $answer = Invoke-RestMethod -Uri $url -Headers @{ "User-Agent" = "Melodious"; "Accept" = "application/vnd.github+json" } -TimeoutSec 30
+    } catch {
+        throw "$DropbearDownloadFailed ($($_.Exception.Message))"
+    }
+    $releases = if ($answer -is [System.Array]) { $answer } else { @($answer) }
+    foreach ($release in $releases) {
+        foreach ($asset in @($release.assets)) {
+            if ($asset -and $asset.name -ceq "dropbearmulti") {
+                return (Test-DropbearUrl ([string]$asset.browser_download_url))
+            }
+        }
+    }
+    throw $DropbearMissingAsset
+}
+
+function Test-DropbearBytes([byte[]]$Data, [string]$Label) {
+    if (-not $Data -or $Data.Length -eq 0) { throw $DropbearChecksumMismatch }
+    $sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($Data)
+    $digest = [BitConverter]::ToString($sha).Replace("-", "").ToLowerInvariant()
+    if ($digest -cne $DropbearSha256) { throw $DropbearChecksumMismatch }
+    return $Data
+}
+
+function Resolve-DropbearBytes() {
+    if ($null -ne $script:CandidateDropbearBytes) { return ,$script:CandidateDropbearBytes }
+    if ($DropbearMulti) {
+        if (-not (Test-Path -LiteralPath $DropbearMulti)) {
+            throw "Couldn't read that dropbearmulti file. Choose the file again, or let Melodious download the one it ships."
+        }
+        $script:CandidateDropbearBytes = Test-DropbearBytes ([IO.File]::ReadAllBytes($DropbearMulti)) $DropbearMulti
+        return ,$script:CandidateDropbearBytes
+    }
+    $version = ""
+    $folder = Split-Path -Leaf (Split-Path -Parent $PSCommandPath)
+    if ($folder -match '^melodious-hub-(\d+\.\d+\.\d+(?:-rc[1-9]\d*(?:\.\d+)?)?)$') { $version = $Matches[1] }
+    $tag = if ($DropbearRelease) { $DropbearRelease } elseif ($version) { "v$version" } else { "" }
+    $url = Find-DropbearAssetUrl $tag
+    try {
+        $client = [System.Net.WebClient]::new()
+        $client.Headers.Add("User-Agent", "Melodious")
+        $data = $client.DownloadData($url)
+    } catch {
+        throw "$DropbearDownloadFailed ($($_.Exception.Message))"
+    }
+    $script:CandidateDropbearBytes = Test-DropbearBytes $data $url
+    return ,$script:CandidateDropbearBytes
+}
 
 function Test-HubCopyCurrent([string]$Dest, [string]$Have, [string]$Want) {
     # True when a file with MD5 $Have on the hub can stand for ours ($Want) at
@@ -259,7 +353,7 @@ $LowFlashKeep = 1
 $ResourceBackupRoot = "/data/codex/resource-backups"
 $RepairRemoteMapsFlag = "/data/codex/repair_remote_maps"
 $BinDir = "/data/codex/bin"
-$ManagedBinFiles = @("dropbear", "dropbearkey", "hal_multiremote", "hal_remotes", "MANIFEST.txt")
+$ManagedBinFiles = @("dropbear", "dropbearkey", "dropbearmulti", "hal_multiremote", "hal_remotes", "MANIFEST.txt")
 $BinDirScan = @'
 ls -l /data/codex/bin 2>/dev/null | awk '/^-/ {print "bin_file bytes="$5" name="$NF}'; awk '$1 ~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]/ && length($1) == 32 {print "old_manifest md5="$1" name="$2}' /data/codex/bin/MANIFEST.txt 2>/dev/null; for f in /data/codex/bin/*; do [ -f "$f" ] && [ ! -L "$f" ] && md5sum "$f"; done; :
 '@
@@ -407,6 +501,8 @@ $PlainErrors = @(
     @{ Key = "no_usb_hid"; Pattern = "No Harmony Hub USB HID|No Harmony Hub[^\n]*USB"; What = "This computer cannot see a Harmony Hub over USB."; Next = "Use a USB cable that carries data, not a charge-only cable. Plug the hub straight into this computer, not through a monitor or a USB hub. Try another USB port. On Windows, try running the app as administrator." }
     @{ Key = "invalid_ssid"; Pattern = "Invalid Wi-Fi SSID|invalid_ssid"; What = "The Wi-Fi network name is not valid."; Next = "Enter the Wi-Fi network name exactly as it appears on the router, then try again." }
     @{ Key = "hub_id"; Pattern = "Invalid Hub ID|Hub ID is required|Hub ID[^\n]*(missing|not found|required)|no Hub ID|hub_id[^\n]*(missing|required|not found)"; What = "The hub has no valid Hub ID, so Melodious cannot address it."; Next = "Run the root tool again so it writes the Hub ID, or pass the numeric Hub ID that the root tool printed. Do not guess the Hub ID." }
+    @{ Key = "dropbear_download"; Pattern = "Couldn't download the Dropbear|no Dropbear SSH server to download"; What = "Melodious could not download the small SSH server the hub needs."; Next = "Check this computer's internet connection, then try again. If it stays offline, choose a local dropbearmulti file instead." }
+    @{ Key = "dropbear_checksum"; Pattern = "Dropbear SSH server[^\n]*SHA-256 mismatch|not the build Melodious ships"; What = "The SSH server file Melodious received is not the build it expects, so it was not used."; Next = "Download Melodious again from GitHub, or choose a local dropbearmulti file instead." }
     @{ Key = "timeout"; Pattern = "timed out|timeout|didn't finish the update in|did not finish in time"; What = "The update took too long and was stopped."; Next = "Keep the hub plugged in and this computer on the same network, then try again. The full log for this run is saved on this computer." }
 )
 $VerdictPlainKey = @{
@@ -1677,7 +1773,8 @@ $MqttExplicitSupplied = ($PSBoundParameters.ContainsKey("MqttBroker") -or
 
 function New-Candidate([string]$Dest, [string]$Mode, [string]$Kind,
     [string]$Local = $null, [string]$Text = $null,
-    [switch]$Sensitive, [string]$Condition = "always", [byte[]]$Blob = $null) {
+    [switch]$Sensitive, [string]$Condition = "always", [byte[]]$Blob = $null,
+    [scriptblock]$Fetcher = $null, [int]$KnownBytes = 0, [string]$KnownMd5 = "", [int]$KnownFlash = 0) {
     return [PSCustomObject]@{
         Dest = $Dest
         Mode = $Mode
@@ -1686,6 +1783,11 @@ function New-Candidate([string]$Dest, [string]$Mode, [string]$Kind,
         Text = $Text
         # bytes built at install time (the multi-remote hal)
         Blob = $Blob
+        # Fetched at upload time, in memory (Dropbear); Known* plan without it.
+        Fetcher = $Fetcher
+        KnownBytes = $KnownBytes
+        KnownMd5 = $KnownMd5
+        KnownFlash = $KnownFlash
         Sensitive = [bool]$Sensitive
         Condition = $Condition
         Bytes = 0
@@ -1700,13 +1802,28 @@ function New-Candidate([string]$Dest, [string]$Mode, [string]$Kind,
         LinkBytes = 0
         # phase 1 linked it rather than copying the payload
         Linked = $false
+        Staged = $false
     }
 }
 
 function Get-CandidateData($Cand) {
     if ($null -ne $Cand.Blob) { return ,$Cand.Blob }
+    if ($Cand.Fetcher) {
+        $Cand.Blob = & $Cand.Fetcher
+        return ,$Cand.Blob
+    }
     if ($Cand.Local) { return [IO.File]::ReadAllBytes($Cand.Local) }
     return [Text.Encoding]::UTF8.GetBytes([string]$Cand.Text)
+}
+
+function Get-FlashEstimateSize([long]$Size, [string]$Name) {
+    # Safe upper bound before the bytes are fetched: every page stored raw.
+    $total = [long](($Jffs2DirentHeader + [Text.Encoding]::UTF8.GetByteCount($Name) + 3) -band -bnot 3)
+    for ($done = 0; $done -lt $Size; $done += $Jffs2Page) {
+        $page = [Math]::Min($Jffs2Page, $Size - $done)
+        $total += ($Jffs2NodeHeader + $page + 3) -band -bnot 3
+    }
+    return $total
 }
 
 function Get-FlashEstimate([byte[]]$Data, [string]$Name) {
@@ -1738,11 +1855,21 @@ function Format-KB([long]$Value) {
 }
 
 function Add-Candidate($Cand) {
-    $data = Get-CandidateData $Cand
-    $Cand.Bytes = $data.Length
-    $md5 = [System.Security.Cryptography.MD5]::Create()
-    $Cand.Md5 = [BitConverter]::ToString($md5.ComputeHash($data)).Replace("-", "").ToLowerInvariant()
-    $Cand.FlashBytes = Get-FlashEstimate $data (($Cand.Dest.Split('/')[-1]) + $NewSuffix)
+    if ($Cand.KnownBytes -gt 0 -and $Cand.KnownMd5) {
+        $Cand.Bytes = [long]$Cand.KnownBytes
+        $Cand.Md5 = [string]$Cand.KnownMd5
+        if ($Cand.KnownFlash -gt 0) {
+            $Cand.FlashBytes = [long]$Cand.KnownFlash
+        } else {
+            $Cand.FlashBytes = Get-FlashEstimateSize $Cand.Bytes (($Cand.Dest.Split('/')[-1]) + $NewSuffix)
+        }
+    } else {
+        $data = Get-CandidateData $Cand
+        $Cand.Bytes = $data.Length
+        $md5 = [System.Security.Cryptography.MD5]::Create()
+        $Cand.Md5 = [BitConverter]::ToString($md5.ComputeHash($data)).Replace("-", "").ToLowerInvariant()
+        $Cand.FlashBytes = Get-FlashEstimate $data (($Cand.Dest.Split('/')[-1]) + $NewSuffix)
+    }
     $Candidates.Add($Cand) | Out-Null
 }
 
@@ -1916,6 +2043,10 @@ function Build-Inventory() {
     }
     Add-Candidate (New-Candidate "/usr/sbin/dropbear" "755" "binary" -Local (Join-Path $Payload "scripts/dropbear"))
     Add-Candidate (New-Candidate "/usr/sbin/dropbearkey" "755" "binary" -Local (Join-Path $Payload "scripts/dropbearkey"))
+    # Dropbear itself is fetched from the release, in memory, only when the
+    # hub does not already run one of our builds or the root tool's copy can't
+    # be linked. The hub zip no longer carries it (antivirus false positives).
+    Add-Candidate (New-Candidate $DropbearDest "755" "binary" -Fetcher { Resolve-DropbearBytes } -KnownBytes $DropbearSize -KnownMd5 $DropbearPinMd5 -KnownFlash $DropbearFlashBytes)
 
     Add-Candidate (New-Candidate "/data/codex/init.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/init.sh"))
     Add-Candidate (New-Candidate "/data/codex/offline_egress_guard.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/offline_egress_guard.sh"))
@@ -2147,6 +2278,10 @@ function Send-CandidatesToStage() {
     $active = @(Get-ActiveCandidates)
     for ($i = 0; $i -lt $active.Count; $i++) {
         $cand = $active[$i]
+        if ($cand.LinkSource -and -not $cand.Staged) {
+            Info "not uploading $($cand.Dest): reusing $($cand.LinkSource)"
+            continue
+        }
         $name = "{0:D2}-{1}" -f $i, ($cand.Dest.Split('/')[-1])
         $cand.StagedName = $name
         $remote = "$WorkRoot/$name"
@@ -2179,6 +2314,7 @@ function Send-CandidatesToStage() {
                 continue
             }
             $lastError = $null
+            $cand.Staged = $true
             $watch.Stop()
             KV "staged index=$i dest=$($cand.Dest) bytes=$($cand.Bytes) md5=$shown secs=$([Math]::Round($watch.Elapsed.TotalSeconds, 2))"
             break
@@ -2232,10 +2368,11 @@ function Test-StagedMd5() {
     $paths = @()
     foreach ($cand in (Get-ActiveCandidates)) {
         if ($cand.Sensitive) { continue }
+        if ($cand.LinkSource -and -not $cand.Staged) { continue }
         $entries["$WorkRoot/$($cand.StagedName)"] = $cand.Md5
         $paths += Remote-Quote "$WorkRoot/$($cand.StagedName)"
     }
-    $out = Invoke-Remote ("md5sum " + ($paths -join " ")) $null 120000
+    $out = if ($paths.Count -gt 0) { Invoke-Remote ("md5sum " + ($paths -join " ")) $null 120000 } else { "" }
     $seen = @{}
     foreach ($line in ($out -split "`n")) {
         $line = $line.Trim()
@@ -2255,6 +2392,7 @@ function Test-StagedMd5() {
     # exactly one matched line per expected path; a short response fails.
     foreach ($cand in (Get-ActiveCandidates)) {
         if (-not $cand.Sensitive) { continue }
+        if ($cand.LinkSource -and -not $cand.Staged) { continue }
         $remote = "$WorkRoot/$($cand.StagedName)"
         $r = Invoke-RemoteRc ("md5sum " + (Remote-Quote $remote)) $null 60000
         if ($r.Code -ne 0) { throw "staged sensitive candidate failed md5 verification: $($cand.Dest)" }
@@ -3435,6 +3573,18 @@ function Add-NewCopyLink($Cand, [string]$New) {
     $why = $r.Err.Trim()
     if (-not $why) { $why = "verification failed" }
     Info "could not link $($Cand.LinkSource) ($why); copying instead"
+    # Its bytes were not staged (the link was expected): fetch and stage this
+    # one file now so the copy below has something to copy.
+    $Cand.LinkSource = ""
+    $Cand.LinkMd5 = ""
+    $Cand.LinkBytes = 0
+    $name = "00-" + ($Cand.Dest.Split('/')[-1])
+    $Cand.StagedName = $name
+    $remote = "$WorkRoot/$name"
+    $data = Get-CandidateData $Cand
+    Invoke-Remote "cat > $(Remote-Quote $remote) && chmod 600 $(Remote-Quote $remote)" $data 180000 | Out-Null
+    if ((Get-RemoteMd5 $remote) -cne $Cand.Md5) { throw "staged md5 mismatch for $remote after upload" }
+    $Cand.Staged = $true
     return $false
 }
 

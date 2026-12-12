@@ -17,7 +17,7 @@ const path = require("node:path");
 const zlib = require("node:zlib");
 const { execFile, spawn } = require("node:child_process");
 const { downloadVerified } = require("./self-update");
-const { compareVersions, fetchHubVersion } = require("./updates");
+const { compareVersions, fetchHubVersion, isGitHubUrl } = require("./updates");
 
 const SCRIPT_PATH = path.join(__dirname, "hub-update", "hub_update.sh");
 const HUB_BREADCRUMB = "payload/scripts/codex_breadcrumb.sh";
@@ -38,7 +38,6 @@ const HUB_FILES = {
   "payload/mqtt/codexmqtt.lua": ["/pkg/codexmqtt/codexmqtt.lua", "644", 1],
   "payload/bin/codex_portal": ["/data/codex/bin/codex_portal", "755", 0],
   "payload/bin/codex_dhcpd": ["/data/codex/bin/codex_dhcpd", "755", 0],
-  "payload/bin/dropbearmulti": ["/data/codex/bin/dropbearmulti", "755", 0],
   "payload/bin/busybox-extra": ["/data/codex/bin/busybox-extra", "755", 0],
   "payload/scripts/dropbear": ["/usr/sbin/dropbear", "755", 0],
   "payload/scripts/dropbearkey": ["/usr/sbin/dropbearkey", "755", 0],
@@ -82,7 +81,23 @@ const DROPBEAR_BUILDS = new Map([
   ["ceabc15471be6f67f1e13fccd20a9508", "2025.89"],
 ]);
 
-const DROPBEAR_DEST = HUB_FILES["payload/bin/dropbearmulti"][0];
+// Dropbear is not in the hub zip (antivirus products quarantine it there). It
+// is fetched from the same release into memory, checked against the SHA-256
+// pinned here, and staged on the hub only when the hub does not already run
+// one of our builds. Same pin as dropbear_source.py and
+// build/pins/dropbearmulti; nothing is written to this computer's disk.
+const DROPBEAR_DEST = "/data/codex/bin/dropbearmulti";
+const DROPBEAR_ZIP_REL = "payload/bin/dropbearmulti";
+const DROPBEAR_ASSET = "dropbearmulti";
+const DROPBEAR_SHA256 = "3403183654a48993dcf66d7180954c88664b7044747276b617640aebe7a43ff2";
+const DROPBEAR_SIZE = 535652;
+const DROPBEAR_PIN_MD5 = "ceabc15471be6f67f1e13fccd20a9508";
+const DROPBEAR_DOWNLOAD_FAILED =
+  "Couldn't download the Dropbear SSH server from the Melodious release. Check this computer's internet connection, then try again. You can also choose a local dropbearmulti file.";
+const DROPBEAR_CHECKSUM_MISMATCH =
+  "The Dropbear SSH server that was downloaded is not the build Melodious ships (SHA-256 mismatch). Nothing was used. Download Melodious again, or choose a local dropbearmulti file.";
+const DROPBEAR_MISSING_ASSET =
+  "The Melodious release has no Dropbear SSH server to download. Download Melodious again, or choose a local dropbearmulti file.";
 
 /** The payload files whose copy on the hub (md5 by destination) differs. */
 function changedFiles(files, current) {
@@ -96,6 +111,32 @@ function changedFiles(files, current) {
 class HubUpdateError extends Error {}
 
 const md5 = (buf) => crypto.createHash("md5").update(buf).digest("hex");
+const sha256 = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+
+/** Verify the pinned Dropbear bytes; refuse anything else with a plain message. */
+function verifyDropbear(body) {
+  if (!Buffer.isBuffer(body) || body.length !== DROPBEAR_SIZE || sha256(body) !== DROPBEAR_SHA256) {
+    throw new HubUpdateError(DROPBEAR_CHECKSUM_MISMATCH);
+  }
+  return body;
+}
+
+/** Fetch the pinned Dropbear from the same release, in memory. */
+async function fetchDropbear({ release, fetchImpl = globalThis.fetch, allowUrl = isGitHubUrl, userAgent = "Melodious" }) {
+  const url = release?.assets?.[DROPBEAR_ASSET];
+  if (!url) throw new HubUpdateError(DROPBEAR_MISSING_ASSET);
+  if (!allowUrl(url)) throw new HubUpdateError(DROPBEAR_DOWNLOAD_FAILED);
+  let res;
+  try {
+    // GitHub's asset URL redirects to objects.githubusercontent.com; fetch
+    // follows it (the release URL itself was checked by allowUrl).
+    res = await fetchImpl(url, { headers: { "User-Agent": userAgent } });
+  } catch (err) {
+    throw new HubUpdateError(`${DROPBEAR_DOWNLOAD_FAILED} (${err?.message || err})`);
+  }
+  if (!res || !res.ok) throw new HubUpdateError(`${DROPBEAR_DOWNLOAD_FAILED} (HTTP ${res?.status ?? "?"})`);
+  return verifyDropbear(Buffer.from(await res.arrayBuffer()));
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** The key install_webui.py uses: the newest ~/.ssh/harmony_owner_* that isn't a .pub. */
@@ -181,6 +222,7 @@ async function unpackHubZip(zipPath, version) {
     const contents = {};
     for (const rel of files) contents[rel] = fs.readFileSync(path.join(top, rel));
     for (const rel of files) {
+      if (rel === DROPBEAR_ZIP_REL) continue; // an older zip; used only if the hub needs it
       if (!HUB_FILES[rel] && !HUB_INVENTORY_FILES.has(rel) && !HUB_INSTALLER_HELPERS.has(rel) && !HUB_PATCH_INPUTS.has(rel)) {
         throw new HubUpdateError(`The hub zip has ${rel}, which this app doesn't know how to install. Update this app first.`);
       }
@@ -208,7 +250,10 @@ async function unpackHubZip(zipPath, version) {
     // The installer's free-flash probe (#452). Carried on the list itself so
     // every caller that passes the files on passes it too.
     Object.defineProperty(hubFiles, "flashProbe", { value: contents[FLASH_PROBE] ?? null, enumerable: false });
-    return { version, files: hubFiles };
+    // Older hub zips (before 2.6.0-rc4) still carry Dropbear. Keep its bytes
+    // in memory as the offline source; it is not part of the file plan.
+    const zipDropbear = contents[DROPBEAR_ZIP_REL] ? verifyDropbear(contents[DROPBEAR_ZIP_REL]) : null;
+    return { version, files: hubFiles, dropbear: zipDropbear };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -217,6 +262,11 @@ async function unpackHubZip(zipPath, version) {
 /** Read every hub payload file from the release zip (unpacked with the system's unzip). */
 async function readHubPayload(zipPath, version) {
   return (await unpackHubZip(zipPath, version)).files;
+}
+
+/** The zip's Dropbear bytes (an older zip) or null, kept in memory only. */
+async function readZipDropbear(zipPath, version) {
+  return (await unpackHubZip(zipPath, version)).dropbear;
 }
 
 /** A hub zip the user chose: { version, files }, the version read from the zip's folder name. */
@@ -416,6 +466,7 @@ async function updateHub({
   fetchImpl,
   allowUrl,
   userAgent = "Melodious",
+  dropbearBody = null,
   onStep = () => {},
   pollMs = 2000,
   rebootWaitMs = 20000,
@@ -449,7 +500,8 @@ async function updateHub({
     }
     stages.push(statusStage);
     await ssh(`cat > ${statusStage}/hub_update.sh`, { input: script });
-    const status = await ssh(`sh ${statusStage}/hub_update.sh status ${files.map((f) => f.dest).join(" ")}`);
+    const statusDests = [...files.map((f) => f.dest), DROPBEAR_DEST];
+    const status = await ssh(`sh ${statusStage}/hub_update.sh status ${statusDests.join(" ")}`);
     if (!/^hub_id yes$/m.test(status)) {
       throw new HubUpdateError("This hub has no Melodious setup yet. Install it once with the installer.");
     }
@@ -458,6 +510,27 @@ async function updateHub({
     }
     const current = new Map();
     for (const m of status.matchAll(/^file (\S+) (\S+)$/gm)) current.set(m[2], m[1]);
+    // Dropbear is fetched only when this hub does not already run one of our
+    // builds. An older hub zip's copy, or a chosen local file, is the offline
+    // fallback; both are checked against the pin before use.
+    // Even a forced reinstall leaves a hub that already runs one of our
+    // builds alone: "if the hub already has it, download nothing".
+    if (!DROPBEAR_BUILDS.has(current.get(DROPBEAR_DEST))) {
+      let body = dropbearBody || payload?.dropbear || null;
+      if (body) {
+        body = verifyDropbear(Buffer.from(body));
+        onStep("Using the local Dropbear copy…");
+      } else if (release) {
+        onStep("Downloading Dropbear from the release (checked against SHA-256)…");
+        body = await fetchDropbear({ release, fetchImpl, allowUrl, userAgent });
+      } else {
+        throw new HubUpdateError(
+          "This hub needs Melodious's Dropbear SSH server, and this update has no GitHub release to fetch it from. " +
+            "Choose a local dropbearmulti file, or update from the release on GitHub."
+        );
+      }
+      files.push({ rel: DROPBEAR_ZIP_REL, dest: DROPBEAR_DEST, mode: "755", reboot: 0, body, md5: md5(body), name: "payload_bin_dropbearmulti" });
+    }
     // #453: what a rollback copy of each destination would cost.
     const sizes = new Map();
     for (const m of status.matchAll(/^file_size (\d+) (\S+)$/gm)) sizes.set(m[2], Number(m[1]));
@@ -720,4 +793,4 @@ async function updateHub({
   }
 }
 
-module.exports = { DROPBEAR_BUILDS, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, flashEstimate, findHubKey, planBatches, placementFor, readHubPayload, readLocalHubZip, unzipCommand, updateHub };
+module.exports = { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, DROPBEAR_SIZE, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, flashEstimate, findHubKey, planBatches, placementFor, readHubPayload, readLocalHubZip, readZipDropbear, unzipCommand, updateHub };

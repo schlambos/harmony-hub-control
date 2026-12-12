@@ -81,6 +81,8 @@ class ReleaseToolTest(unittest.TestCase):
                 write_hub_zip(self.dir / name, version=version, **zip_args)
             else:
                 (self.dir / name).write_bytes(f"asset {name}".encode())
+        (self.dir / release.DROPBEAR_ASSET).write_bytes(
+            (release.ROOT / "payload" / "bin" / "dropbearmulti").read_bytes())
         manifest = release.build_manifest(self.dir, series, version, "1.2.0",
                                           None if series == "hub" else COMMIT,
                                           apk_reader=lambda path: fake_apk(
@@ -112,6 +114,48 @@ class ReleaseToolTest(unittest.TestCase):
         self.assertEqual(tiers["payload/scripts/rcS.local"], 3)
         self.assertEqual(tiers["payload/bin/codex_portal"], 3)
         self.assertWindows(manifest)
+
+    def test_every_release_carries_dropbear_separately(self):
+        for series in ("hub", "desktop"):
+            with self.subTest(series=series):
+                self.make_release(series=series)
+                sums = release.parse_sums((self.dir / release.SUMS_NAME).read_text())
+                self.assertIn(release.DROPBEAR_ASSET, sums)
+                release.verify_release(self.dir, apk_reader=fake_apk)
+            self.tearDown()
+            self.setUp()
+
+    def test_the_release_refuses_a_missing_or_tampered_dropbear(self):
+        self.make_release()
+        pin = self.dir / release.DROPBEAR_ASSET
+        saved = pin.read_bytes()
+        pin.unlink()
+        with self.assertRaisesRegex(release.ReleaseError, "missing asset dropbearmulti"):
+            release.build_manifest(self.dir, "hub", VERSION, "1.2.0", None, apk_reader=fake_apk)
+        pin.write_bytes(saved)
+        pin.write_bytes(b"not the pinned build")
+        with self.assertRaisesRegex(release.ReleaseError, "differs from the pin"):
+            release.build_manifest(self.dir, "hub", VERSION, "1.2.0", None, apk_reader=fake_apk)
+        with self.assertRaisesRegex(release.ReleaseError, "SHA-256 does not match"):
+            self.verify()
+
+    def test_a_desktop_zip_that_still_carries_dropbear_is_refused(self):
+        self.make_release(series="desktop")
+        name = release.ordered_assets("desktop", VERSION)[2]  # a macOS zip
+        with zipfile.ZipFile(self.dir / name, "w") as z:
+            z.writestr("Melodious.app/Contents/Resources/hub-root/dropbearmulti", b"stale")
+        with self.assertRaisesRegex(release.ReleaseError, "must be the release's separate asset"):
+            release.build_manifest(self.dir, "desktop", VERSION, None, COMMIT)
+
+    def test_a_hub_zip_that_still_carries_dropbear_is_refused(self):
+        with self.assertRaisesRegex(release.ReleaseError, "must be the release's separate asset"):
+            self.make_release(extra={"payload/bin/dropbearmulti": b"stale bundled dropbear"})
+
+    def test_the_pin_file_is_the_build_scripts_pin(self):
+        pin = (release.ROOT / "build" / "pins" / "dropbearmulti").read_text()
+        self.assertEqual(release.dropbear_pin(), (
+            "3403183654a48993dcf66d7180954c88664b7044747276b617640aebe7a43ff2", 535652))
+        self.assertIn("SHA256=", pin)
 
     def test_desktop_release_round_trip(self):
         manifest = self.make_release(series="desktop")

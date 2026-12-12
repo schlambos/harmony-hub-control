@@ -11,13 +11,17 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const { DROPBEAR_BUILDS, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, changedFiles, defaultSshPath, findHubKey, flashEstimate, placementFor, planBatches, readHubPayload, readLocalHubZip, unzipCommand, updateHub } = require("../src/hub-update.js");
+const { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, changedFiles, defaultSshPath, fetchDropbear, findHubKey, flashEstimate, placementFor, planBatches, readHubPayload, readLocalHubZip, unzipCommand, updateHub: realUpdateHub } = require("../src/hub-update.js");
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const mac = process.platform === "darwin";
 const win = process.platform === "win32";
 const linux = process.platform === "linux";
 const md5 = (b) => crypto.createHash("md5").update(b).digest("hex");
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
+const PINNED_DROPBEAR = fs.readFileSync(path.join(ROOT, "payload/bin/dropbearmulti"));
+// Every update in these tests uses the pinned Dropbear as the offline copy,
+// unless a test passes its own (or none, to prove the fetch/refusal paths).
+const updateHub = (options) => realUpdateHub({ dropbearBody: PINNED_DROPBEAR, ...options });
 
 function tmp() {
   return fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "melodious-hubupdate-"));
@@ -81,7 +85,7 @@ test("another build of the same Dropbear counts as current, as in install_webui.
   assert.ok(DROPBEAR_BUILDS.has(ours));
   const twin = [...DROPBEAR_BUILDS.keys()].find((m) => m !== ours && DROPBEAR_BUILDS.get(m) === DROPBEAR_BUILDS.get(ours));
   assert.ok(twin, "another build of our Dropbear version is listed");
-  const dropbear = { dest: HUB_FILES["payload/bin/dropbearmulti"][0], md5: ours };
+  const dropbear = { dest: DROPBEAR_DEST, md5: ours };
   const webui = { dest: HUB_FILES["payload/bin/codex_webui"][0], md5: "a".repeat(32) };
   const names = (current) => changedFiles([dropbear, webui], new Map(current)).map((f) => f.dest);
   // The hub has the other build of our Dropbear (the root tool's, linked): nothing to send.
@@ -91,6 +95,144 @@ test("another build of the same Dropbear counts as current, as in install_webui.
   assert.deepEqual(names([[webui.dest, webui.md5]]), [dropbear.dest]);
   // Equivalence is only for Dropbear.
   assert.deepEqual(names([[dropbear.dest, ours], [webui.dest, twin]]), [webui.dest]);
+});
+
+test("the hub zip no longer carries Dropbear", async () => {
+  const dir = tmp();
+  try {
+    const payload = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
+    assert.ok(payload.files.every((f) => f.rel !== "payload/bin/dropbearmulti"));
+    assert.equal(payload.dropbear, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a hub without Dropbear gets it from the release, in memory", async () => {
+  const dir = tmp();
+  try {
+    const payload = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
+    const hub = makeFakeHub(dir);
+    fs.rmSync(path.join(hub.hubRoot, "data/codex/bin/dropbearmulti"));
+    const urls = [];
+    const result = await realUpdateHub({
+      payload,
+      release: { version: "9.5.0", assets: { dropbearmulti: "https://github.com/schlambos/harmony-hub-control/releases/download/v9.5.0/dropbearmulti" } },
+      host: "127.0.0.1",
+      keyPath: hub.keyPath,
+      sshPath: hub.sshPath,
+      pollMs: 10,
+      versionProbe: async () => ({ version: "9.5.0" }),
+      fetchImpl: async (url) => {
+        urls.push(url);
+        return { ok: true, status: 200, arrayBuffer: async () => PINNED_DROPBEAR };
+      },
+      allowUrl: () => true,
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(urls, ["https://github.com/schlambos/harmony-hub-control/releases/download/v9.5.0/dropbearmulti"]);
+    // It was streamed to the hub's RAM stage and installed there, never saved here.
+    assert.match(hub.commands(), /cat > \/var\/volatile\/codex-update-\d+\/files\/payload_bin_dropbearmulti/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a hub that already has our Dropbear downloads nothing", async () => {
+  const dir = tmp();
+  try {
+    const payload = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
+    const hub = makeFakeHub(dir);
+    const result = await realUpdateHub({
+      payload,
+      release: { version: "9.5.0", assets: { dropbearmulti: "https://github.com/schlambos/harmony-hub-control/releases/download/v9.5.0/dropbearmulti" } },
+      host: "127.0.0.1",
+      keyPath: hub.keyPath,
+      sshPath: hub.sshPath,
+      pollMs: 10,
+      versionProbe: async () => ({ version: "9.5.0" }),
+      fetchImpl: () => assert.fail("must not download Dropbear"),
+    });
+    assert.equal(result.ok, true);
+    assert.ok(!hub.commands().includes("files/payload_bin_dropbearmulti"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a Dropbear that doesn't match the pin is refused", async () => {
+  const dir = tmp();
+  try {
+    const payload = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
+    const hub = makeFakeHub(dir);
+    fs.rmSync(path.join(hub.hubRoot, "data/codex/bin/dropbearmulti"));
+    await assert.rejects(
+      realUpdateHub({
+        payload,
+        release: { version: "9.5.0", assets: { dropbearmulti: "https://github.com/schlambos/harmony-hub-control/releases/download/v9.5.0/dropbearmulti" } },
+        host: "127.0.0.1",
+        keyPath: hub.keyPath,
+        sshPath: hub.sshPath,
+        pollMs: 10,
+        versionProbe: async () => ({ version: "9.5.0" }),
+        fetchImpl: async () => ({ ok: true, status: 200, arrayBuffer: async () => Buffer.from("tampered") }),
+        allowUrl: () => true,
+      }),
+      new RegExp("SHA-256 mismatch")
+    );
+    assert.ok(!hub.commands().includes("apply"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a chosen local Dropbear file is the offline fallback", async () => {
+  const dir = tmp();
+  try {
+    const payload = await readLocalHubZip(makeHubZip(dir, "9.5.0"));
+    const hub = makeFakeHub(dir);
+    fs.rmSync(path.join(hub.hubRoot, "data/codex/bin/dropbearmulti"));
+    const result = await realUpdateHub({
+      payload,
+      dropbearBody: PINNED_DROPBEAR,
+      host: "127.0.0.1",
+      keyPath: hub.keyPath,
+      sshPath: hub.sshPath,
+      pollMs: 10,
+      versionProbe: async () => ({ version: "9.5.0" }),
+      fetchImpl: () => assert.fail("must not download when a local file is chosen"),
+    });
+    assert.equal(result.ok, true);
+    assert.match(hub.commands(), /payload_bin_dropbearmulti/);
+    await assert.rejects(
+      realUpdateHub({
+        payload,
+        dropbearBody: Buffer.from("wrong build"),
+        host: "127.0.0.1",
+        keyPath: hub.keyPath,
+        sshPath: hub.sshPath,
+        pollMs: 10,
+        versionProbe: async () => ({ version: "9.5.0" }),
+      }),
+      new RegExp("SHA-256 mismatch")
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fetchDropbear only accepts this project's GitHub release asset", async () => {
+  const good = "https://github.com/schlambos/harmony-hub-control/releases/download/v9.5.0/dropbearmulti";
+  const opts = (url, body = PINNED_DROPBEAR) => ({
+    release: { version: "9.5.0", assets: { dropbearmulti: url } },
+    fetchImpl: async () => ({ ok: true, status: 200, arrayBuffer: async () => body }),
+  });
+  assert.equal(sha(await fetchDropbear(opts(good))), DROPBEAR_SHA256);
+  for (const url of ["https://cdn.example.com/dropbearmulti", "http://github.com/x/dropbearmulti"]) {
+    await assert.rejects(fetchDropbear(opts(url)), /Couldn't download the Dropbear/);
+  }
+  await assert.rejects(fetchDropbear(opts(good, Buffer.from("tampered"))), /SHA-256 mismatch/);
+  await assert.rejects(fetchDropbear({ release: { version: "9.5.0", assets: {} } }), /no Dropbear SSH server/);
 });
 
 test("finds the installer's key: newest harmony_owner_* that isn't .pub", () => {
@@ -260,7 +402,9 @@ function makeFakeHub(dir, { memFreeKb = 16384, cacheAvail = null, cacheOta = [],
   fs.writeFileSync(path.join(hubRoot, "proc/meminfo"), `MemFree: ${memFreeKb} kB\n`);
   // Intact post-install wiring, as on a hub whose install finished.
   fs.mkdirSync(path.join(hubRoot, "data/codex/bin"), { recursive: true });
-  fs.writeFileSync(path.join(hubRoot, "data/codex/bin/dropbearmulti"), "dropbearmulti\n", { mode: 0o755 });
+  // The pinned build, as an installed Melodious hub has it. Dropbear is no
+  // longer in the zip; an update only fetches it when this is not current.
+  fs.writeFileSync(path.join(hubRoot, "data/codex/bin/dropbearmulti"), PINNED_DROPBEAR, { mode: 0o755 });
   for (const name of ["dropbear", "dropbearkey"]) {
     fs.symlinkSync("dropbearmulti", path.join(hubRoot, `data/codex/bin/${name}`));
   }
@@ -1295,7 +1439,9 @@ function makeRebootingHub(dir, { installed, persistent }) {
   fs.mkdirSync(path.join(hubRoot, "proc"), { recursive: true });
   fs.writeFileSync(path.join(hubRoot, "data/codex/hub_id"), "1234\n");
   fs.writeFileSync(path.join(hubRoot, "proc/meminfo"), "MemFree: 16384 kB\n");
-  fs.writeFileSync(path.join(hubRoot, "data/codex/bin/dropbearmulti"), "dropbearmulti\n", { mode: 0o755 });
+  // The pinned build, as an installed Melodious hub has it. Dropbear is no
+  // longer in the zip; an update only fetches it when this is not current.
+  fs.writeFileSync(path.join(hubRoot, "data/codex/bin/dropbearmulti"), PINNED_DROPBEAR, { mode: 0o755 });
   for (const name of ["dropbear", "dropbearkey"]) {
     fs.symlinkSync("dropbearmulti", path.join(hubRoot, `data/codex/bin/${name}`));
   }

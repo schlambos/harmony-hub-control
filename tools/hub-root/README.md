@@ -11,8 +11,9 @@ explicit POST and USB hbus transports are also available for fresh hubs (below).
 
 ## Before you start
 
-1. Download and extract the whole repository. Keep the Python files and
-   `dropbearmulti` together; do not run from inside the ZIP viewer.
+1. Download and extract the whole repository. Keep the Python files
+   together; do not run from inside the ZIP viewer. The tool fetches Dropbear
+   from the release, or uses `--dropbearmulti <file>` offline.
 2. Install Python 3.10 or newer. LAN rooting also needs the OpenSSH client tools
    `ssh` and `ssh-keygen` in your PATH.
 3. Complete the hub's initial setup in the Harmony phone app and enable XMPP
@@ -83,7 +84,14 @@ A changed SSH host key does not undo the installation. Verify that the IP still
 belongs to your hub before replacing its old `known_hosts` entry. The tool leaves
 that entry alone and prints a warning if the final SSH client fails.
 
-### Bundled Dropbear
+### Dropbear
+
+The packaged tool does not carry `dropbearmulti` (antivirus products
+quarantine it inside downloads). It fetches the pinned build from the
+Melodious release, in memory, when it needs it, and checks it against the
+pinned SHA-256; `--dropbearmulti <file>` is the offline fallback and is
+checked the same way. The copy in this folder is kept for builds, CI and
+source checkouts, and is used when present.
 
 `dropbearmulti` is Dropbear 2025.89 (`dropbear`, `dropbearkey`, `dbclient` and
 `scp` in one static MIPS binary), the same file as Melodious's

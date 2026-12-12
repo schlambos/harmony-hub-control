@@ -15,6 +15,9 @@ async function main() {
   }
   const payload = await readLocalHubZip(zipPath);
   const result = await updateHub({
+    // CI's offline copy of the pinned build; the shipped app fetches it.
+    dropbearBody: require("node:fs").readFileSync(
+      path.join(__dirname, "../../payload/bin/dropbearmulti")),
     payload,
     host,
     keyPath,
