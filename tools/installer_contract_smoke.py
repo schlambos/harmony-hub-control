@@ -1653,8 +1653,9 @@ class PythonInstallerLowRam(unittest.TestCase):
         self.hub.ram_free_kb = 1024
         # This fixture models a hub's real /cache (4.4 MB). The fake's
         # default 4,000,000-byte value no longer holds the whole update in
-        # one batch now that the combined web UI is ~11 KB larger, which
-        # would make this test exercise batching instead.
+        # one batch now that the combined web UI is ~11 KB larger (#505)
+        # and the #504 payload growth sits on top of that, which would
+        # make this test exercise batching instead.
         self.hub.cache_available_bytes = 4_400_000
         code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 0, stderr or stdout)
@@ -2923,12 +2924,13 @@ class PythonInstallerLowFlash(unittest.TestCase):
 
     def test_516k_ram_handoff_when_handoff_itself_is_big(self):
         """[PYTHON BEHAVIORAL] his files again (handoff estimate 447344)
-        with 108 KB more free than he had, which is what the #452 margin
-        added to this plan (at his 516096 it now prunes backups instead):
+        with 119 KB more free than he had (the #452 margin, plus #504's
+        payload growth of about 11 KB of flash cost; at his 516096 it now
+        prunes backups instead):
         with the handoff backup too big for flash, the sequential install
         keeps it in RAM, writes codex_webui tier-2, and discards the RAM
         handoff afterwards because the final free flash cannot keep it."""
-        self.seed_hub(self.HIS_AVAIL + 108_000, old_sizes={
+        self.seed_hub(self.HIS_AVAIL + 108_000 + 11_000, old_sizes={
             "/pkg/codexactivity/codexactivity.lua": 359153,
             "/opt/luaworks/tasks/connectserver/netservicestarter.lua": 87232,
         })

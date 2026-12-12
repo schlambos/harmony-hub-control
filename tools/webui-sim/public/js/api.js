@@ -466,6 +466,11 @@ export function removeHomeControlDevice({ deviceId, dryRun = false }) {
   return request("/api/home-control/remove", { method: "POST", body: { deviceId, dryRun } });
 }
 
+/** Add a removed home-control device back (#504). */
+export function restoreHomeControlDevice({ deviceId }) {
+  return request("/api/home-control/restore", { method: "POST", body: { deviceId } });
+}
+
 /* ------------------------------------------------------------------ *
  *  Setup-page transport: JSON, text, and form-urlencoded HTML probes.
  *  Pure data shaping (form serialization, HTML parsing) lives in

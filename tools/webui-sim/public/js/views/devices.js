@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, removeHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -49,6 +49,7 @@ import {
   homeControlConfirmText,
   homeControlDevices,
   homeControlGroupNote,
+  homeControlIgnored,
   homeControlSubtitle,
 } from "./home-control-model.js";
 import { LIMITS, deviceScreenRowEdits, deviceScreenRowError, deviceScreenRows, deviceUsage, hasPairedScreenRemote, touchScreenKeyRows, touchScreenState, withoutDeviceReferences } from "./ir-model.js";
@@ -205,9 +206,9 @@ export function createDevicesView(section) {
 
   /* Home-control devices the Logitech app added (#352). They live in the
      hub's AutomationConfig.json, not in DeviceList, so they are their own
-     group with a Remove each. A hub without the route shows nothing, and
-     Melodious's own Home Assistant devices are never here: the integration
-     manages those. */
+     group with a Remove each; a removed device stays listed with Add back
+     (#504). A hub without the route shows nothing, and Melodious's own Home
+     Assistant devices are never here: the integration manages those. */
   let homeControlRun = 0;
   async function showHomeControlDevices() {
     const box = root.querySelector("#homeControlDevices");
@@ -229,7 +230,9 @@ export function createDevicesView(section) {
         title: device.name || device.id,
         subtitle: homeControlSubtitle(device),
         leading: iconTile("lightbulb"),
-        trailing: `<button type="button" class="btn btn-text" data-remove-home-control="${escapeHtml(device.id)}" aria-haspopup="dialog" aria-label="Remove ${escapeHtml(device.name || device.id)}">Remove</button>`,
+        trailing: homeControlIgnored(device)
+          ? `<button type="button" class="btn btn-text" data-restore-home-control="${escapeHtml(device.id)}" aria-label="Add ${escapeHtml(device.name || device.id)} back">Add back</button>`
+          : `<button type="button" class="btn btn-text" data-remove-home-control="${escapeHtml(device.id)}" aria-haspopup="dialog" aria-label="Remove ${escapeHtml(device.name || device.id)}">Remove</button>`,
       })).join("")}</div>
       <p class="list-note">${escapeHtml(homeControlGroupNote(devices))}</p>`;
   }
@@ -255,6 +258,26 @@ export function createDevicesView(section) {
       snackbar(`Removed ${name}`);
     } catch (error) {
       snackbar(error.message || `Couldn't remove ${name}.`, { error: true });
+    }
+    if (!section.hidden && page === "list") showHomeControlDevices();
+  }
+
+  /* Add a removed device back (#504): clears its recorded removal, so the
+     bridge reporting it again keeps it. No confirm sheet: removing it again
+     is one tap away. References its removal cleared stay cleared. */
+  async function restoreHomeControl(id) {
+    let name = id;
+    try {
+      const device = homeControlDevices(await getHomeControlDevices()).find((d) => d.id === id);
+      if (device?.name) name = device.name;
+    } catch (_) {
+      // Nothing to name it by: the id speaks for itself.
+    }
+    try {
+      await restoreHomeControlDevice({ deviceId: id });
+      snackbar(`Added ${name} back`);
+    } catch (error) {
+      snackbar(error.message || `Couldn't add ${name} back.`, { error: true });
     }
     if (!section.hidden && page === "list") showHomeControlDevices();
   }
@@ -1266,6 +1289,11 @@ export function createDevicesView(section) {
       const removeHome = event.target.closest("[data-remove-home-control]");
       if (removeHome) {
         removeHomeControl(removeHome.dataset.removeHomeControl);
+        return;
+      }
+      const restoreHome = event.target.closest("[data-restore-home-control]");
+      if (restoreHome) {
+        restoreHomeControl(restoreHome.dataset.restoreHomeControl);
         return;
       }
       const unpair = event.target.closest("[data-unpair-tv]");

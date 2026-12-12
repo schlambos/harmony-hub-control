@@ -17,6 +17,13 @@ export function homeControlDevices(answer) {
   return list.filter((device) => typeof device?.id === "string" && device.id !== "");
 }
 
+/** True when the hub has this device on its removed list (#504): it stays
+    listed so it can be added back, but it is out of AutomationConfig (or
+    about to be swept back out) and out of the LIGHTS group. */
+export function homeControlIgnored(device) {
+  return device?.ignored === true;
+}
+
 /** One line under a device: what it is and which bridge or account it is on. */
 export function homeControlSubtitle(device) {
   const kind = String(device?.type ?? "");
@@ -35,6 +42,7 @@ export function homeControlSubtitle(device) {
   if (typeof device?.gatewayName === "string" && device.gatewayName !== "") {
     parts.push(`on ${device.gatewayName}`);
   }
+  if (homeControlIgnored(device)) parts.push("removed");
   return parts.join(" · ");
 }
 
@@ -51,24 +59,24 @@ export function homeControlConfirmText(device) {
   const named = typeof device?.name === "string" && device.name !== "";
   const name = named ? device.name : (typeof device?.id === "string" && device.id !== "" ? device.id : "this device");
   const clears = homeControlAlsoClears(device);
-  const lead = `Remove ${name} from this hub? This cannot be undone.`;
+  const lead = `Remove ${name} from this hub? You can add it back from this list afterwards.`;
   if (!clears.length) return `${lead} Nothing else refers to it.`;
   return `${lead} Also clears: ${clears.join(", ")}.`;
 }
 
-/** True when removing this device also removes its bridge or account entry,
-    which is the only durable removal on a bridge that still reports it. */
+/** True when removing this device also removes its bridge or account entry. */
 export function homeControlRemovesBridge(device) {
   return device?.gatewayLastDevice === true;
 }
 
-/** The note under the group: what a removal does, and what a bridge that
-    still reports the device will do about it. */
+/** The note under the group: what a removal does, and that it now sticks
+    (#504) even when the bridge reports the device again after a restart. */
 export function homeControlGroupNote(devices) {
   if (!devices.length) return "";
-  const durable = devices.some(homeControlRemovesBridge);
-  const base =
+  return (
     "These were added in the Logitech app. Removing one clears every reference to it, " +
-    "including its home-control buttons and any activity step that sets it.";
-  return durable ? base : `${base} A bridge that still reports a device adds it back the next time the hub restarts that bridge's plugin.`;
+    "including its home-control buttons and any activity step that sets it, and keeps it " +
+    "removed even when its bridge reports it again after a restart. Add back brings a removed " +
+    "device back; references a removal cleared stay cleared."
+  );
 }

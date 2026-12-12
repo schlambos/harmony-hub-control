@@ -533,11 +533,13 @@ Smart-home devices the Logitech app added (Hue lamps and scenes, SmartThings
 plugs, and emulated Hue devices from Home Assistant) live in
 `/data/resources/AutomationConfig.json`, not in `DeviceList`. Melodious lists
 them and removes one with every reference to it
-(`render_home_control_devices_json()`, `render_home_control_remove_json()`):
+(`render_home_control_devices_json()`, `render_home_control_remove_json()`),
+and adds a removed one back (`render_home_control_restore_json()`):
 
 ```text
 GET  /api/home-control/devices
 POST /api/home-control/remove
+POST /api/home-control/restore
 Content-Type: application/json
 ```
 
@@ -582,11 +584,28 @@ nothing; a body without a usable `deviceId` gives `400`.
 
 The stock engine keeps no matching cloud record for these devices: the hub
 reads `AutomationConfig.json` from disk and the local save is all the removal
-needs. A device the bridge still reports is re-imported by the stock plugin
-the next time the hub re-initialises that bridge's plugin, so removing one of
-several devices on a bridge lasts until the next reboot or an explicit
-`harmony.automation?refresh`. Removing the last device on a bridge removes the
-bridge too, which is durable.
+needs. A device the bridge still reports would be re-imported by the stock
+plugin the next time the hub re-initialises that bridge's plugin (at reboot,
+or on an explicit `harmony.automation?refresh`), back into the LIGHTS group
+(#504). So the removal also records the device on a small
+persisted ignore list (`/data/codex/home-control-ignored.json`, written in
+the same step and rolled back with the resources if the removal fails), and
+the offline writer sweeps any ignored device the plugin has put back out of
+`AutomationConfig.json` again — device, group seats and references — leaving
+the bridge entry in place. Removing the last device on a bridge still
+removes the bridge too.
+
+`POST /api/home-control/restore` takes one `deviceId` and goes to the writer
+as `CommitRestoreAutomationDevice`: it clears the device's ignore record and
+puts the snapshot from removal time back (device entry, bridge entry when
+the removal took it, and its group seats, recreating the stock auto group
+when none survive). A device the plugin has already re-added simply keeps
+its place. References the removal cleared (home-control buttons, activity
+steps) are not recreated. An unknown `deviceId` is a quiet no-op, like the
+removal's. In the `GET` answer a removed device stays listed with
+`"ignored":true` and an empty `alsoClears`, so an app can offer to add it
+back; a device the plugin has just re-added carries the flag until the
+sweep takes it out again.
 
 Melodious's own Home Assistant devices are not in this set: they are ordinary
 `DeviceList` devices managed by `/api/ha-devices`.
@@ -2430,6 +2449,7 @@ carries.
 | GET, POST | `/api/ha-state` | `render_ha_state_get_json()`, `render_ha_state_post_json()` |
 | GET | `/api/home-control/devices` | `render_home_control_devices_json()` |
 | POST | `/api/home-control/remove` | `render_home_control_remove_json()` |
+| POST | `/api/home-control/restore` | `render_home_control_restore_json()` |
 | POST | `/api/androidtv/devices` | `render_androidtv_devices_json()` |
 | GET | `/api/androidtv/status`, `/api/androidtv/discover`, `/api/androidtv/pair-status` | `render_androidtv_proxy()` |
 | POST | `/api/androidtv/pair-start`, `/api/androidtv/pair-finish`, `/api/androidtv/pair-cancel`, `/api/androidtv/forget`, `/api/androidtv/rename`, `/api/androidtv/try` | `render_androidtv_proxy()` |

@@ -6450,6 +6450,8 @@ local function processRequest(raw)
     response = remoteMapRepair.automationDevices.list()
   elseif request.op == "CommitRemoveAutomationDevice" then
     response = remoteMapRepair.automationDevices.remove(request)
+  elseif request.op == "CommitRestoreAutomationDevice" then
+    response = remoteMapRepair.automationDevices.restore(request)
   elseif request.op == "SetTrackedState" then
     response = remoteMapRepair.trackedState.set(request)
   elseif request.op == "TrackedState" then
@@ -6793,6 +6795,12 @@ local function workerLoop()
     reportLoopStep("resourceReload", "codexactivity resource reload failed:", reloaded, reloadError)
     local hueOk, hueError = pcall(configReady.initializeHue)
     reportLoopStep("hueInit", "codexactivity Hue initialization failed:", hueOk, hueError)
+    -- After the Hue plugin's re-discovery has had its pass: a bridge that
+    -- still reports a removed light puts it straight back into
+    -- AutomationConfig and LIGHTS, and this sweep removes it again (#504).
+    -- With no ignored devices recorded it is one small file read.
+    local sweptIgnored, sweepError = pcall(remoteMapRepair.automationDevices.checkIgnored)
+    reportLoopStep("hueIgnored", "codexactivity ignored home-control device sweep failed:", sweptIgnored, sweepError)
     local checked, checkError = pcall(remoteMapRepair.checkDeviceMaps)
     reportLoopStep("deviceMaps", "codexactivity device map check failed:", checked, checkError)
     system.sleep(configReady.pollIntervalMs)
@@ -7575,10 +7583,39 @@ end
 -- too shallow for the shape the stock reader actually reads (it tests
 -- events[event].targetId where the target sits at events[event].press.targetId)
 -- and it clears aC[skinId] instead of aC.maps[skinId], so it removes nothing.
+--
+-- A removal must also survive the bridge plugin's next start (#504): the
+-- stock Hue plugin re-adds every lamp the bridge reports
+-- (hue.lua getAllDevicesAndStates -> addToAutomationConfig ->
+-- common.lua addDevice, which seats the lamp in LIGHTS), and
+-- automation/main.lua upgradeAutomationConfig rebuilds LIGHTS from whatever
+-- lamps are in the config, so a deleted entry simply came back at reboot.
+-- remove() therefore also records the device on a persisted ignore list, a
+-- worker pass after the plugin's re-discovery sweeps ignored devices back
+-- out (checkIgnored below), and restore() clears the record and puts the
+-- device back. Removing the last device on a bridge still removes the
+-- bridge entry, exactly as before.
 remoteMapRepair.automationDevices = {
   RESOURCE_DIR = "/data/resources/",
   AUTOMATION_FILE = "AutomationConfig.json",
   MAP_LIST_FILE = "MapList.json",
+  -- Every device a removal recorded, with the snapshot restore() needs to
+  -- put it back. Persisted beside the other local codex state in /data/codex.
+  IGNORED_FILE = "/data/codex/home-control-ignored.json",
+  -- tasks/automation/core/common.lua groupName, for the auto group a
+  -- restored device lands in when its old groups are gone.
+  GROUP_NAMES = {
+    lamp = "LIGHTS",
+    plug = "PLUGS",
+    thermostat = "THERMOSTATS",
+    alarm = "ALARMS",
+    lock = "LOCKS",
+    sensor = "SENSORS",
+    covering = "BLINDS",
+    waterheater = "WATER HEATERS",
+    extScene = "SCENES",
+    keypad = "KEYPADS"
+  },
   BUTTON_FIELDS = {
     "ButtonAction",
     "ButtonLongPressAction",
@@ -8545,6 +8582,187 @@ function remoteMapRepair.automationDevices.apply(config, mapList, id)
   return removed
 end
 
+-- The ignore list (#504): the devices removals recorded, keyed by id. The
+-- parsed file is cached by its raw text so the worker loop's sweep can ask
+-- every pass without re-decoding it; writers clear the cache after saving.
+-- A missing or unreadable file reads as an empty list (and says so once per
+-- distinct bad text), so a corrupt record can never wedge the sweep.
+function remoteMapRepair.automationDevices.loadIgnored()
+  local harness = remoteMapRepair.automationDevices
+  local raw = readFile(harness.IGNORED_FILE)
+  if raw == nil then
+    harness.ignoredRaw = nil
+    harness.ignoredCache = nil
+    return {}
+  end
+  if harness.ignoredRaw == raw and harness.ignoredCache ~= nil then
+    return harness.ignoredCache
+  end
+  harness.ignoredRaw = raw
+  local ok, decoded = pcall(json.decode, raw)
+  local devices = ok and type(decoded) == "table" and
+    type(decoded.devices) == "table" and decoded.devices or nil
+  if not devices then
+    log.notice("codexactivity: home-control ignore list " ..
+      harness.IGNORED_FILE .. " is unreadable; treating it as empty")
+    devices = {}
+  end
+  harness.ignoredCache = devices
+  return devices
+end
+
+function remoteMapRepair.automationDevices.saveIgnored(ignored)
+  local harness = remoteMapRepair.automationDevices
+  local ok, encoded = pcall(json.encode, {version = 1, devices = ignored})
+  if not ok or type(encoded) ~= "string" then
+    return nil, "could not encode the home-control ignore list"
+  end
+  local written, writeError = writeFileAtomic(harness.IGNORED_FILE, encoded)
+  if not written then
+    return nil, tostring(writeError or "could not write the home-control ignore list")
+  end
+  harness.ignoredRaw = nil
+  harness.ignoredCache = nil
+  return true
+end
+
+-- What restore() needs to put this device back exactly as it was: the device
+-- entry itself, its bridge entry, the groups it sat in (with the list each
+-- used), and an extScene's own scene and program.
+function remoteMapRepair.automationDevices.ignoreEntry(config, id)
+  local harness = remoteMapRepair.automationDevices
+  local clone = remoteMapRepair.homeControlAutomation.cloneJson
+  local device = config.devices[id]
+  local entry = {
+    name = type(device.name) == "string" and device.name or id,
+    type = type(device.type) == "string" and device.type or "",
+    manufacturer = type(device.manufacturer) == "string" and device.manufacturer or "",
+    model = type(device.model) == "string" and device.model or "",
+    gatewayId = type(device.gatewayId) == "string" and device.gatewayId or nil,
+    device = clone(device),
+    groups = {}
+  }
+  if entry.gatewayId and type(config.gateways) == "table" and
+      type(config.gateways[entry.gatewayId]) == "table" then
+    entry.gateway = clone(config.gateways[entry.gatewayId])
+    entry.gatewayName = type(entry.gateway.name) == "string" and
+      entry.gateway.name or entry.gatewayId
+  end
+  if type(config.groups) == "table" then
+    for groupId, group in pairs(config.groups) do
+      if type(group) == "table" then
+        for _, field in ipairs({"deviceIds", "sceneIds"}) do
+          local list = type(group[field]) == "table" and group[field] or nil
+          if list then
+            for _, member in ipairs(list) do
+              if harness.sameId(member, id) then
+                entry.groups[#entry.groups + 1] = {id = tostring(groupId), field = field}
+                break
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  if device.type == "extScene" then
+    if type(config.scenes2) == "table" and type(config.scenes2[id]) == "table" then
+      entry.scenes2 = clone(config.scenes2[id])
+    end
+    if type(config.programs) == "table" and type(config.programs[id]) == "table" then
+      entry.program = clone(config.programs[id])
+    end
+  end
+  return entry
+end
+
+-- One ignored device as list() reports it: present in the list so it can be
+-- added back, but absent from AutomationConfig, so it has no alsoClears.
+function remoteMapRepair.automationDevices.ignoredListEntry(id, entry)
+  if type(entry) ~= "table" then
+    entry = {}
+  end
+  return {
+    id = id,
+    name = type(entry.name) == "string" and entry.name or id,
+    type = type(entry.type) == "string" and entry.type or "",
+    manufacturer = type(entry.manufacturer) == "string" and entry.manufacturer or "",
+    model = type(entry.model) == "string" and entry.model or "",
+    gatewayId = entry.gatewayId,
+    gatewayName = entry.gatewayName,
+    gatewayLastDevice = false,
+    alsoClears = {},
+    ignored = true
+  }
+end
+
+-- The auto group stock common.lua addDevice would seat this device in,
+-- creating it (and its LIGHTS/PLUGS companion) when it no longer exists.
+-- Used only when none of the groups recorded at removal time survives.
+function remoteMapRepair.automationDevices.addToAutoGroup(config, device, id)
+  local harness = remoteMapRepair.automationDevices
+  if type(device) ~= "table" or type(device.type) ~= "string" then
+    return
+  end
+  if type(config.groups) ~= "table" then
+    config.groups = {}
+  end
+  local groupType = device.type
+  if string.find(deviceType, "sensor$") then
+    groupType = "sensor"
+  end
+  if deviceType == "multi" then
+    -- A multidevice's group comes from its plugin (Hue passes "lamp"); with
+    -- no recorded group left there is nothing sound to guess here.
+    return
+  end
+  if deviceType == "lamp" and type(device.capabilities) == "table" and
+      not device.capabilities.dimLevel then
+    groupType = "plug"
+  end
+  local foundGroup
+  for _, group in pairs(config.groups) do
+    if type(group) == "table" and group.auto and group.all and
+        group.groupType == groupType then
+      foundGroup = group
+      break
+    end
+  end
+  if not foundGroup then
+    local uid = "all-" .. groupType .. "s-group"
+    config.groups[uid] = {
+      name = harness.GROUP_NAMES[groupType] or "PLACEHOLDER",
+      type = groupType,
+      groupType = groupType,
+      all = true,
+      auto = true,
+      deviceIds = {},
+      sceneIds = {}
+    }
+    foundGroup = config.groups[uid]
+    if uid == "all-lamps-group" and type(config.groups["all-plugs-group"]) ~= "table" then
+      config.groups["all-plugs-group"] = {
+        name = "PLUGS", type = "lamp", groupType = "plug",
+        all = true, auto = true, deviceIds = {}, sceneIds = {}
+      }
+    elseif uid == "all-plugs-group" and type(config.groups["all-lamps-group"]) ~= "table" then
+      config.groups["all-lamps-group"] = {
+        name = "LIGHTS", type = "lamp", groupType = "lamp",
+        all = true, auto = true, deviceIds = {}, sceneIds = {}
+      }
+    end
+  end
+  if type(foundGroup.deviceIds) ~= "table" then
+    foundGroup.deviceIds = {}
+  end
+  for _, member in ipairs(foundGroup.deviceIds) do
+    if harness.sameId(member, id) then
+      return
+    end
+  end
+  table.insert(foundGroup.deviceIds, id)
+end
+
 -- The devices the Logitech app added, each with what a removal would clear.
 -- Read-only: nothing is written, so the apps can show the list and the
 -- confirm sheet before anything changes.
@@ -8553,7 +8771,16 @@ function remoteMapRepair.automationDevices.list()
   local config, configError = resourceSnapshot("AutomationConfig")
   if not config then
     if readFile(harness.RESOURCE_DIR .. harness.AUTOMATION_FILE) == nil then
-      return {ok = true, localOnly = true, devices = {}}
+      local absent, absentIds = {}, {}
+      for ignoredId in pairs(harness.loadIgnored()) do
+        absentIds[#absentIds + 1] = tostring(ignoredId)
+      end
+      table.sort(absentIds)
+      local ignored = harness.loadIgnored()
+      for _, ignoredId in ipairs(absentIds) do
+        absent[#absent + 1] = harness.ignoredListEntry(ignoredId, ignored[ignoredId])
+      end
+      return {ok = true, localOnly = true, devices = absent}
     end
     return {ok = false, localOnly = true, error = configError}
   end
@@ -8583,7 +8810,7 @@ function remoteMapRepair.automationDevices.list()
     for _, reference in ipairs(plan.references) do
       labels[#labels + 1] = reference.label
     end
-    devices[#devices + 1] = {
+    local entry = {
       id = id,
       name = plan.name,
       type = plan.type,
@@ -8594,7 +8821,29 @@ function remoteMapRepair.automationDevices.list()
       gatewayLastDevice = plan.gatewayLastDevice,
       alsoClears = labels
     }
+    devices[#devices + 1] = entry
     keepAlive()
+  end
+  -- Ignored devices (#504) stay listed so they can be added back: ones the
+  -- bridge has just re-added are flagged in place, and ones still absent
+  -- from the config are appended from the ignore list itself.
+  local ignored = harness.loadIgnored()
+  local listed = {}
+  for _, entry in ipairs(devices) do
+    listed[entry.id] = true
+    if ignored[entry.id] ~= nil then
+      entry.ignored = true
+    end
+  end
+  local absentIds = {}
+  for ignoredId in pairs(ignored) do
+    if not listed[tostring(ignoredId)] then
+      absentIds[#absentIds + 1] = tostring(ignoredId)
+    end
+  end
+  table.sort(absentIds)
+  for _, ignoredId in ipairs(absentIds) do
+    devices[#devices + 1] = harness.ignoredListEntry(ignoredId, ignored[ignoredId])
   end
   return {ok = true, localOnly = true, devices = devices}
 end
@@ -8682,6 +8931,35 @@ function remoteMapRepair.automationDevices.remove(request)
       error = "could not back up current resources before removing the home-control device"
     }
   end
+  -- Record the removal on the ignore list before any resource is saved
+  -- (#504), so a bridge that still reports this device cannot re-add it at
+  -- the next plugin start. The previous list text is put back on every
+  -- rollback path below, so a failed removal records nothing.
+  local previousIgnoredRaw = readFile(harness.IGNORED_FILE)
+  local ignored = {}
+  for ignoredId, entry in pairs(harness.loadIgnored()) do
+    ignored[ignoredId] = entry
+  end
+  ignored[id] = harness.ignoreEntry(oldConfig.resource, id)
+  local ignoredOk, ignoredError = harness.saveIgnored(ignored)
+  if not ignoredOk then
+    return {
+      ok = false,
+      localOnly = true,
+      error = "could not record the removal so it would stick across a restart: " ..
+        tostring(ignoredError)
+    }
+  end
+  local function restoreIgnored()
+    if previousIgnoredRaw == nil then
+      os.remove(harness.IGNORED_FILE)
+    else
+      writeFileAtomic(harness.IGNORED_FILE, previousIgnoredRaw)
+    end
+    harness.ignoredRaw = nil
+    harness.ignoredCache = nil
+  end
+
   local previousConfigVersion = tonumber(digest.configVersion) or 0
   local nextConfig = remoteMapRepair.homeControlAutomation.cloneJson(oldConfig.resource)
   local nextMaps = remoteMapRepair.homeControlAutomation.cloneJson(oldMaps.resource)
@@ -8694,6 +8972,7 @@ function remoteMapRepair.automationDevices.remove(request)
     local mapsOk = not mapsChanged or saveResource(
       "MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag, mapText)
     pcall(system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+    restoreIgnored()
     digest.configVersion = previousConfigVersion
     pcall(function()
       digest:saveStateDigest()
@@ -8712,6 +8991,7 @@ function remoteMapRepair.automationDevices.remove(request)
   end
   if not saved then
     if stale then
+      restoreIgnored()
       return {ok = false, localOnly = true, deferred = true, error = saveError}
     end
     local restored = restore()
@@ -8743,12 +9023,412 @@ function remoteMapRepair.automationDevices.remove(request)
     ok = true,
     localOnly = true,
     reloaded = true,
+    ignored = true,
     deviceId = id,
     name = plan.name,
     removed = removed,
     references = plan.references,
     alsoClears = labels,
     gatewayRemoved = removed.gateway,
+    activityEngineReady = engineReady,
+    backupDir = backupDir,
+    configVersion = digest.configVersion
+  }
+end
+
+-- Add a removed device back (#504): clear its ignore record and, when the
+-- snapshot taken at removal time is still there, put the device straight
+-- back into AutomationConfig with its bridge and group seats, so it returns
+-- without waiting for the bridge plugin's next discovery. A device the
+-- plugin has already re-added simply keeps its place once the record is
+-- cleared. References a removal cleared (buttons, activity steps) are not
+-- recreated: those were the user's own assignments, not the device's.
+function remoteMapRepair.automationDevices.restore(request)
+  local harness = remoteMapRepair.automationDevices
+  local clone = remoteMapRepair.homeControlAutomation.cloneJson
+  if not blockerActive() then
+    return {
+      ok = false,
+      localOnly = true,
+      error = "home-control device restore refused to run because the cloud blocker is not active"
+    }
+  end
+  local id = type(request) == "table" and request.deviceId or nil
+  if type(id) ~= "string" or id == "" then
+    return {ok = false, localOnly = true, error = "deviceId is required"}
+  end
+  local ignoredLoaded = harness.loadIgnored()
+  local entry = ignoredLoaded[id]
+  if type(entry) ~= "table" then
+    return {
+      ok = true, localOnly = true, noOp = true, restored = false,
+      deviceId = id, removed = {}, references = {}, alsoClears = {}
+    }
+  end
+  local name = type(entry.name) == "string" and entry.name or id
+  local configPath = harness.RESOURCE_DIR .. harness.AUTOMATION_FILE
+  local mapPath = harness.RESOURCE_DIR .. harness.MAP_LIST_FILE
+  local configText, mapText = readFile(configPath), readFile(mapPath)
+  local oldConfig, configError = resourceSnapshot("AutomationConfig")
+  if not oldConfig and configText ~= nil then
+    return {ok = false, localOnly = true, error = configError}
+  end
+
+  -- Clear the record first, with the resource saves below rolled back
+  -- together with it, mirroring remove().
+  local previousIgnoredRaw = readFile(harness.IGNORED_FILE)
+  local ignored = {}
+  for ignoredId, kept in pairs(ignoredLoaded) do
+    if tostring(ignoredId) ~= id then
+      ignored[ignoredId] = kept
+    end
+  end
+  local ignoredOk, ignoredError = harness.saveIgnored(ignored)
+  if not ignoredOk then
+    return {
+      ok = false,
+      localOnly = true,
+      error = "could not clear the recorded removal: " .. tostring(ignoredError)
+    }
+  end
+  local function restoreIgnored()
+    if previousIgnoredRaw == nil then
+      os.remove(harness.IGNORED_FILE)
+    else
+      writeFileAtomic(harness.IGNORED_FILE, previousIgnoredRaw)
+    end
+    harness.ignoredRaw = nil
+    harness.ignoredCache = nil
+  end
+
+  if not oldConfig then
+    -- No AutomationConfig to put the device into; clearing the record is
+    -- the whole restore, and the next discovery recreates the rest.
+    return {
+      ok = true, localOnly = true, restored = true, reloaded = false,
+      deviceId = id, name = name, removed = {}, references = {}, alsoClears = {}
+    }
+  end
+  if resources.isAnySyncInProgress() then
+    restoreIgnored()
+    return {
+      ok = false,
+      localOnly = true,
+      deferred = true,
+      error = "a Harmony sync is in progress; try again when it finishes"
+    }
+  end
+  local devicePresent = type(oldConfig.resource.devices) == "table" and
+    type(oldConfig.resource.devices[id]) == "table"
+  local snapshot = type(entry.device) == "table" and entry.device or nil
+  local changed = not devicePresent and snapshot ~= nil
+  local nextConfig = clone(oldConfig.resource)
+  if changed then
+    if type(nextConfig.devices) ~= "table" then
+      nextConfig.devices = {}
+    end
+    local device = clone(snapshot)
+    nextConfig.devices[id] = device
+    -- The bridge entry goes back too when the removal took the last device
+    -- on it, so the plugin finds its gateway again at the next start.
+    local gatewayId = type(device.gatewayId) == "string" and device.gatewayId or
+      (type(entry.gatewayId) == "string" and entry.gatewayId or nil)
+    if gatewayId and type(entry.gateway) == "table" then
+      if type(nextConfig.gateways) ~= "table" then
+        nextConfig.gateways = {}
+      end
+      if type(nextConfig.gateways[gatewayId]) ~= "table" then
+        nextConfig.gateways[gatewayId] = clone(entry.gateway)
+      end
+    end
+    if device.type == "extScene" then
+      if type(nextConfig.scenes2) ~= "table" then
+        nextConfig.scenes2 = {}
+      end
+      if type(entry.scenes2) == "table" then
+        nextConfig.scenes2[id] = clone(entry.scenes2)
+      else
+        nextConfig.scenes2[id] = {name = name, type = "external"}
+      end
+      if type(nextConfig.programs) ~= "table" then
+        nextConfig.programs = {}
+      end
+      if type(entry.program) == "table" then
+        nextConfig.programs[id] = clone(entry.program)
+      else
+        nextConfig.programs[id] = {
+          activityId = id,
+          disabled = false,
+          devices = {id},
+          ["start-end-1"] = {
+            start = {[id] = {on = true}},
+            ["end"] = {[id] = {on = false}},
+            triggers = {}
+          }
+        }
+      end
+    end
+    -- Its recorded group seats first, in the lists they were taken from;
+    -- a group that no longer exists falls back to the stock auto group.
+    local seated = false
+    if type(entry.groups) == "table" and type(nextConfig.groups) == "table" then
+      for _, seat in ipairs(entry.groups) do
+        if type(seat) == "table" and
+            (seat.field == "deviceIds" or seat.field == "sceneIds") then
+          local group = nextConfig.groups[tostring(seat.id or "")]
+          if type(group) == "table" then
+            if type(group[seat.field]) ~= "table" then
+              group[seat.field] = {}
+            end
+            local listed = false
+            for _, member in ipairs(group[seat.field]) do
+              if harness.sameId(member, id) then
+                listed = true
+                break
+              end
+            end
+            if not listed then
+              table.insert(group[seat.field], id)
+            end
+            seated = true
+          end
+        end
+      end
+    end
+    if not seated then
+      harness.addToAutoGroup(nextConfig, device, id)
+    end
+  end
+  if not changed then
+    return {
+      ok = true, localOnly = true, restored = true, reloaded = false,
+      deviceId = id, name = name, removed = {}, references = {}, alsoClears = {}
+    }
+  end
+  if not system.isMessageRegistered("config_new") then
+    restoreIgnored()
+    return {
+      ok = false,
+      localOnly = true,
+      error = "Harmony activity engine reload handler is unavailable"
+    }
+  end
+  local function stillCurrent()
+    return not resources.isAnySyncInProgress() and blockerActive()
+  end
+  local function configCurrent()
+    return stillCurrent() and readFile(configPath) == configText
+  end
+  local backupDir = configText and stillCurrent() and
+    remoteMapRepair.backupResources(mapText)
+  if not backupDir then
+    restoreIgnored()
+    return {
+      ok = false,
+      localOnly = true,
+      deferred = not stillCurrent(),
+      error = "could not back up current resources before restoring the home-control device"
+    }
+  end
+  local previousConfigVersion = tonumber(digest.configVersion) or 0
+  local function restoreResources()
+    local configOk = saveResource(
+      "AutomationConfig", oldConfig.resource, oldConfig.etag, oldConfig.hetag, configText)
+    pcall(system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+    restoreIgnored()
+    digest.configVersion = previousConfigVersion
+    pcall(function()
+      digest:saveStateDigest()
+      notifyLocalClients()
+    end)
+    return configOk
+  end
+  local saved, saveError, stale = saveResource(
+    "AutomationConfig", nextConfig, localEtag(), localHetag(), nil, configCurrent)
+  if not saved then
+    if stale then
+      restoreIgnored()
+      return {ok = false, localOnly = true, deferred = true, error = saveError}
+    end
+    local restored = restoreResources()
+    return {
+      ok = false,
+      localOnly = true,
+      rolledBack = restored and true or false,
+      error = saveError
+    }
+  end
+  local sent, reloaded = pcall(
+    system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+  if not sent or reloaded ~= true then
+    local restored = restoreResources()
+    return {
+      ok = false,
+      localOnly = true,
+      rolledBack = restored and true or false,
+      error = "Harmony engine rejected the home-control device reload"
+    }
+  end
+  local engineReady = publishLocalRevision()
+  log.notice("codexactivity: restored home-control device " .. tostring(name) ..
+    " (" .. id .. ") [backup: " .. backupDir .. "]")
+  return {
+    ok = true,
+    localOnly = true,
+    restored = true,
+    reloaded = true,
+    deviceId = id,
+    name = name,
+    removed = {},
+    references = {},
+    alsoClears = {},
+    activityEngineReady = engineReady,
+    backupDir = backupDir,
+    configVersion = digest.configVersion
+  }
+end
+
+-- Keep removed devices removed (#504): whenever an ignored device is back
+-- in AutomationConfig -- the Hue plugin re-adds every lamp its bridge
+-- reports at each start and seats it in LIGHTS -- clear it and every
+-- reference again. Runs from the worker loop, so it also catches a plugin
+-- refresh between boots; its own writes land first and the next pass finds
+-- nothing to do. The bridge entry is left in place even when the swept
+-- device was its last: hiding a light is not removing the bridge, and
+-- remove() already handles that case when the user removes the last device
+-- itself. Returns nil when there was nothing to sweep.
+function remoteMapRepair.automationDevices.checkIgnored()
+  local harness = remoteMapRepair.automationDevices
+  if (harness.sweepCooldownTicks or 0) > 0 then
+    harness.sweepCooldownTicks = harness.sweepCooldownTicks - 1
+    return nil
+  end
+  if not blockerActive() then
+    return nil
+  end
+  local ignored = harness.loadIgnored()
+  if next(ignored) == nil then
+    return nil
+  end
+  if resources.isAnySyncInProgress() or
+      not system.isMessageRegistered("config_new") then
+    return nil
+  end
+  local configPath = harness.RESOURCE_DIR .. harness.AUTOMATION_FILE
+  local mapPath = harness.RESOURCE_DIR .. harness.MAP_LIST_FILE
+  local configText, mapText = readFile(configPath), readFile(mapPath)
+  local oldConfig = resourceSnapshot("AutomationConfig")
+  if not oldConfig or type(oldConfig.resource.devices) ~= "table" then
+    return nil
+  end
+  local present = {}
+  for id in pairs(ignored) do
+    if type(oldConfig.resource.devices[id]) == "table" then
+      present[#present + 1] = tostring(id)
+    end
+  end
+  if #present == 0 then
+    return nil
+  end
+  table.sort(present)
+  local function stillCurrent()
+    return not resources.isAnySyncInProgress() and blockerActive()
+  end
+  local function configCurrent()
+    return stillCurrent() and readFile(configPath) == configText
+  end
+  local function mapCurrent()
+    return stillCurrent() and readFile(mapPath) == mapText
+  end
+  local function defer(error)
+    harness.sweepCooldownTicks = 40
+    log.notice("codexactivity: ignored home-control device sweep deferred: " ..
+      tostring(error))
+    return {ok = false, localOnly = true, deferred = true, error = error}
+  end
+  local backupDir = configText and stillCurrent() and
+    remoteMapRepair.backupResources(mapText)
+  if not backupDir then
+    return defer("could not back up current resources before sweeping ignored home-control devices")
+  end
+  local previousConfigVersion = tonumber(digest.configVersion) or 0
+  local clone = remoteMapRepair.homeControlAutomation.cloneJson
+  local nextConfig = clone(oldConfig.resource)
+  local oldMaps = resourceSnapshot("MapList")
+  local nextMaps = oldMaps and clone(oldMaps.resource) or nil
+  local swept = {}
+  for _, id in ipairs(present) do
+    if type(nextConfig.devices) == "table" and
+        type(nextConfig.devices[id]) == "table" then
+      local gatewayId = type(nextConfig.devices[id].gatewayId) == "string" and
+        nextConfig.devices[id].gatewayId or nil
+      local gatewayCopy = gatewayId and type(nextConfig.gateways) == "table" and
+        type(nextConfig.gateways[gatewayId]) == "table" and
+        clone(nextConfig.gateways[gatewayId]) or nil
+      local removed = harness.apply(nextConfig, nextMaps, id)
+      if removed.gateway and gatewayCopy and type(nextConfig.gateways) == "table" then
+        nextConfig.gateways[gatewayId] = gatewayCopy
+      end
+      swept[#swept + 1] = id
+    end
+    keepAlive()
+  end
+  local mapsChanged = nextMaps ~= nil and not sameValue(oldMaps.resource, nextMaps)
+  local function restore()
+    local configOk = saveResource(
+      "AutomationConfig", oldConfig.resource, oldConfig.etag, oldConfig.hetag, configText)
+    local mapsOk = not mapsChanged or saveResource(
+      "MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag, mapText)
+    pcall(system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+    digest.configVersion = previousConfigVersion
+    pcall(function()
+      digest:saveStateDigest()
+      notifyLocalClients()
+    end)
+    return configOk and mapsOk
+  end
+  local function fail(error, rolledBack)
+    harness.sweepCooldownTicks = 40
+    log.notice("codexactivity: ignored home-control device sweep failed: " ..
+      tostring(error))
+    return {
+      ok = false, localOnly = true, rolledBack = rolledBack and true or false,
+      error = error
+    }
+  end
+  local saved, saveError, stale = saveResource(
+    "AutomationConfig", nextConfig, localEtag(), localHetag(), nil, configCurrent)
+  if not saved then
+    if stale then
+      return defer(saveError)
+    end
+    return fail(saveError, restore())
+  end
+  if mapsChanged then
+    tokenCounter = tokenCounter + 1
+    saved, saveError, stale = saveResource(
+      "MapList", nextMaps, localEtag(), localHetag(), nil, mapCurrent)
+    if not saved then
+      if stale then
+        return defer(saveError)
+      end
+      return fail(saveError, restore())
+    end
+  end
+  local sent, reloaded = pcall(
+    system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+  if not sent or reloaded ~= true then
+    return fail("Harmony engine rejected the home-control device reload", restore())
+  end
+  local engineReady = publishLocalRevision()
+  log.notice("codexactivity: kept removed home-control device(s) " ..
+    table.concat(swept, ", ") ..
+    " out after a bridge re-discovery [backup: " .. backupDir .. "]")
+  return {
+    ok = true,
+    localOnly = true,
+    removed = swept,
+    reloaded = true,
     activityEngineReady = engineReady,
     backupDir = backupDir,
     configVersion = digest.configVersion

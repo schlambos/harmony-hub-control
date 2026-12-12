@@ -483,8 +483,28 @@ def process_home_control_list(request_id, request):
             })
     except (OSError, ValueError):
         pass
+    listed = {d["id"] for d in devices}
+    for device_id in sorted(_home_control_ignored):
+        if device_id not in listed:
+            devices.append({
+                "id": device_id,
+                "name": device_id,
+                "type": "",
+                "manufacturer": "",
+                "model": "",
+                "gatewayId": "",
+                "gatewayName": "",
+                "gatewayLastDevice": False,
+                "alsoClears": [],
+                "ignored": True,
+            })
     writer_respond(request_id, True, extra={"localOnly": True, "devices": devices})
     add_event("home-control-list", count=len(devices))
+
+
+# Removed home-control devices stay listed as ignored (#504), like the real
+# writer's persisted ignore list; restoring clears the record again.
+_home_control_ignored = set()
 
 
 def process_home_control_remove(request_id, request):
@@ -504,7 +524,28 @@ def process_home_control_remove(request_id, request):
         "references": [],
         "alsoClears": [],
     })
+    if not dry_run:
+        _home_control_ignored.add(device_id)
     add_event("home-control-remove", deviceId=device_id, dryRun=dry_run)
+
+
+def process_home_control_restore(request_id, request):
+    device_id = request.get("deviceId")
+    if not isinstance(device_id, str) or not device_id:
+        writer_respond(request_id, False, "deviceId is required")
+        add_event("home-control-restore-rejected")
+        return
+    restored = device_id in _home_control_ignored
+    _home_control_ignored.discard(device_id)
+    writer_respond(request_id, True, extra={
+        "localOnly": True,
+        "restored": restored,
+        "deviceId": device_id,
+        "removed": {},
+        "references": [],
+        "alsoClears": [],
+    })
+    add_event("home-control-restore", deviceId=device_id, restored=restored)
 
 
 def process_commit_request():
@@ -537,6 +578,8 @@ def process_commit_request():
         process_home_control_list(request_id, request)
     elif request.get("op") == "CommitRemoveAutomationDevice":
         process_home_control_remove(request_id, request)
+    elif request.get("op") == "CommitRestoreAutomationDevice":
+        process_home_control_restore(request_id, request)
     elif request.get("op") != "CommitActivityResources":
         writer_respond(request_id, False, f"unknown op {request.get('op')!r}")
     else:

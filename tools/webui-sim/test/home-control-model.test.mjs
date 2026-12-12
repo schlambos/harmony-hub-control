@@ -6,6 +6,7 @@ import {
   homeControlConfirmText,
   homeControlDevices,
   homeControlGroupNote,
+  homeControlIgnored,
   homeControlRemovesBridge,
   homeControlSubtitle,
 } from "../public/js/views/home-control-model.js";
@@ -65,13 +66,21 @@ describe("home-control subtitle", () => {
     assert.equal(homeControlSubtitle({ id: "x" }), "Device");
     assert.equal(homeControlSubtitle({ id: "x", type: "lamp", manufacturer: "Philips" }), "Light · Philips");
   });
+
+  it("marks a removed device as removed (#504)", () => {
+    assert.equal(homeControlIgnored(LAMP), false);
+    assert.equal(homeControlIgnored({ ...LAMP, ignored: true }), true);
+    assert.equal(homeControlIgnored({ ...LAMP, ignored: "yes" }), false);
+    assert.equal(homeControlIgnored(null), false);
+    assert.match(homeControlSubtitle({ ...LAMP, ignored: true }), /· removed$/);
+  });
 });
 
 describe("home-control confirm sheet", () => {
   it("names what else goes", () => {
     assert.equal(
       homeControlConfirmText(LAMP),
-      "Remove Living Room Lamp from this hub? This cannot be undone. " +
+      "Remove Living Room Lamp from this hub? You can add it back from this list afterwards. " +
         "Also clears: Ha2 on the Elite, " +
         "the Watch TV start step that turns on Living Room Lamp, the LIGHTS group.",
     );
@@ -80,7 +89,7 @@ describe("home-control confirm sheet", () => {
   it("says plainly when nothing else refers to the device", () => {
     assert.equal(
       homeControlConfirmText({ id: "x", name: "Kitchen Lamp", alsoClears: [] }),
-      "Remove Kitchen Lamp from this hub? This cannot be undone. Nothing else refers to it.",
+      "Remove Kitchen Lamp from this hub? You can add it back from this list afterwards. Nothing else refers to it.",
     );
   });
 
@@ -91,25 +100,27 @@ describe("home-control confirm sheet", () => {
   it("ignores blank or non-string entries in alsoClears", () => {
     assert.equal(
       homeControlConfirmText({ id: "x", name: "N", alsoClears: ["", null, 3, "the LIGHTS group"] }),
-      "Remove N from this hub? This cannot be undone. Also clears: the LIGHTS group.",
+      "Remove N from this hub? You can add it back from this list afterwards. Also clears: the LIGHTS group.",
     );
   });
 });
 
 describe("home-control group note", () => {
-  it("says a bridge that still reports a device adds it back", () => {
+  it("says a removal sticks even when the bridge reports the device again (#504)", () => {
     assert.equal(homeControlRemovesBridge(LAMP), false);
     const note = homeControlGroupNote([LAMP]);
     assert.match(note, /clears every reference to it/);
-    assert.match(note, /adds it back the next time the hub restarts that bridge's plugin/);
+    assert.match(note, /keeps it removed even when its bridge reports it again after a restart/);
+    assert.match(note, /Add back brings a removed device back/);
+    assert.doesNotMatch(note, /adds it back the next time/);
   });
 
-  it("leaves the re-import warning out when a removal takes the bridge too", () => {
+  it("says the same when a removal takes the bridge too", () => {
     const last = { ...LAMP, id: "hue-only", gatewayLastDevice: true };
     assert.equal(homeControlRemovesBridge(last), true);
     const note = homeControlGroupNote([last]);
     assert.match(note, /clears every reference to it/);
-    assert.doesNotMatch(note, /adds it back/);
+    assert.match(note, /keeps it removed even when its bridge reports it again/);
   });
 
   it("is empty when there is nothing to show", () => {

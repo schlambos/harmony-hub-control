@@ -295,8 +295,12 @@ void render_home_control_devices_json(int fd) {
 /* POST /api/home-control/remove {"deviceId":"hue-..","dryRun":false}. Removes
    the device and every reference to it, and the bridge or account entry when
    nothing is left on it. codexactivity backs the resources up itself and
-   refuses when it cannot, so no backup is taken here. */
-void render_home_control_remove_json(int fd, const struct request *req) {
+   refuses when it cannot, so no backup is taken here.
+   POST /api/home-control/restore {"deviceId":"hue-.."} (#504). Adds a removed
+   device back: clears its recorded removal, so a bridge that still reports
+   it keeps it instead of having it swept out again. */
+static void render_home_control_change_json(int fd, const struct request *req,
+    const char *op, int include_dry_run) {
     char device_id[160], request_id[96], msg[768], request[512];
     char *reply = NULL;
     int written, rc, dry_run;
@@ -312,22 +316,22 @@ void render_home_control_remove_json(int fd, const struct request *req) {
         }
         return;
     }
-    dry_run = req->body ? json_bool(req->body, "dryRun", 0) : 0;
+    dry_run = include_dry_run && req->body ? json_bool(req->body, "dryRun", 0) : 0;
     device_len = strlen(device_id);
     snprintf(request_id, sizeof(request_id), "%ld-%ld-%08x",
         (long)getpid(), (long)time(NULL), resource_hash(device_id, device_len));
     written = snprintf(request, sizeof(request),
-        "{\"id\":\"%s\",\"op\":\"CommitRemoveAutomationDevice\","
+        "{\"id\":\"%s\",\"op\":\"%s\","
         "\"deviceId\":\"%s\",\"dryRun\":%s}",
-        request_id, device_id, dry_run ? "true" : "false");
+        request_id, op, device_id, dry_run ? "true" : "false");
     if (written < 0 || (size_t)written >= sizeof(request)) {
-        send_automation_unavailable(fd, "the home-control removal request was too large");
+        send_automation_unavailable(fd, "the home-control request was too large");
         return;
     }
-    /* A removal answers with what it cleared, not with the whole list. */
+    /* A removal or restore answers with what it changed, not the whole list. */
     reply = (char *)malloc(MAX_AUTOMATION_REMOVE_REPLY);
     if (!reply) {
-        send_automation_unavailable(fd, "not enough memory for the home-control removal");
+        send_automation_unavailable(fd, "not enough memory for the home-control change");
         return;
     }
     reply[0] = 0;
@@ -337,7 +341,7 @@ void render_home_control_remove_json(int fd, const struct request *req) {
     if (rc == 0 && automation_reply_truncated(reply, MAX_AUTOMATION_REMOVE_REPLY)) {
         free(reply);
         send_automation_unavailable(fd,
-            "the hub's answer to the home-control removal is too large to send");
+            "the hub's answer to the home-control change is too large to send");
         return;
     }
     if (reply[0] == '{') {
@@ -349,9 +353,17 @@ void render_home_control_remove_json(int fd, const struct request *req) {
         }
     } else {
         send_automation_unavailable(fd,
-            msg[0] ? msg : "The home-control device was not removed.");
+            msg[0] ? msg : "The home-control device was not changed.");
     }
     free(reply);
+}
+
+void render_home_control_remove_json(int fd, const struct request *req) {
+    render_home_control_change_json(fd, req, "CommitRemoveAutomationDevice", 1);
+}
+
+void render_home_control_restore_json(int fd, const struct request *req) {
+    render_home_control_change_json(fd, req, "CommitRestoreAutomationDevice", 0);
 }
 
 /* Nintendo Switch 2 BLE wake beacon (Option C).
