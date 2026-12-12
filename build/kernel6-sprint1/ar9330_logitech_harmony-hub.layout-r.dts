@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Logitech Harmony Hub (Atheros AR9330 "Hornet", 64 MB DDR, 16 MB SPI NOR).
+ *
+ * Layout R (REVIEW_FLASH_STORAGE_LAYOUT.md, owner decisions D6-D8 2026-12-11):
+ *   mtd0 u-boot   0x000000  0x010000 (   64 KiB,  1 EB)  ro - unchanged stock U-Boot
+ *   mtd1 loader   0x010000  0x0f0000 (  960 KiB, 15 EBs) rw - 6.18 kexec trampoline
+ *   mtd2 recovery 0x100000  0x1b0000 (1,728 KiB, 27 EBs) rw - 6.18 USB NCM+SSH+HTTP recovery
+ *   mtd3 root     0x2b0000  0x2e0000 (2,944 KiB, 46 EBs) ro - slim_root_extra (squashfs-xz 256K)
+ *   mtd4 data     0x590000  0x5c0000 (5,888 KiB, 92 EBs) rw - JFFS2 persistent upper/data
+ *   mtd5 store    0xb50000  0x4a0000 (4,736 KiB, 74 EBs) rw - JFFS2 stage-2 + core.sqfs + dongle.sqfs
+ *   mtd6 mfg      0xff0000  0x010000 (   64 KiB,  1 EB)  ro - unchanged ART + Harmony TLV
+ *   Total: 256 x 64 KiB = 16,384 KiB (0x1000000 = 16,777,216 B).
+ *
+ * Resized from the review's 4,352 KiB mtd5 (+6 EBs -> 4,736 KiB) so stage-2 (norescue, ~1,243 KiB),
+ * core.sqfs (1,600 KiB) and dongle.sqfs (932 KiB, all 6 dongle families) fit together under
+ * stage-pack.sh's 512 KiB reserve (CACHE_FLOOR_KIB=512), while mtd3 uses 256K xz (-2 EBs) and
+ * mtd4 stays at 5,888 KiB (-4 EBs), keeping Hub 1 above the 1,536 KiB DATA_FLOOR_KIB.
+ */
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+#include "ar9331.dtsi"
+
+/ {
+	model = "Logitech Harmony Hub (Layout R)";
+	compatible = "logitech,harmony-hub", "qca,ar9330";
+
+	aliases {
+		serial0 = &uart;
+	};
+
+	chosen {
+		bootargs = "console=ttyGS0,115200 rdinit=/init";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x4000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		ramoops@1e00000 {
+			compatible = "ramoops";
+			reg = <0x1e00000 0x20000>;
+			record-size = <0x8000>;
+			console-size = <0x10000>;
+		};
+	};
+
+	pimento {
+		compatible = "logitech,harmony-hub-pimento";
+		reg = <0x18040028 0x4>, <0x18040000 0x4>;
+		button-gpios = <&gpio 11 GPIO_ACTIVE_LOW>;
+		red-gpios = <&gpio 1 GPIO_ACTIVE_LOW>;
+		green-gpios = <&gpio 17 GPIO_ACTIVE_LOW>;
+		tde-gpios = <&gpio 23 GPIO_ACTIVE_LOW>;
+		dcp-sense-gpios = <&gpio 7 GPIO_ACTIVE_LOW>;
+		dcp-drive-gpios = <&gpio 21 GPIO_ACTIVE_HIGH>;
+	};
+
+	ahb {
+		apb {
+			wdt: wdt@18060008 {
+				compatible = "qca,ar7130-wdt";
+				reg = <0x18060008 0x8>;
+
+				interrupts = <4>;
+
+				clocks = <&pll ATH79_CLK_AHB>;
+				clock-names = "wdt";
+			};
+
+			i2s: i2s@180b0000 {
+				compatible = "logitech,harmony-hub-i2s";
+				reg = <0x180a0000 0x100>, <0x180b0000 0x40>, <0x18040028 0x4>;
+				interrupts = <7>;
+				resets = <&rst 0>;
+				ir-gpios = <&gpio 16 GPIO_ACTIVE_LOW>, <&gpio 28 GPIO_ACTIVE_LOW>,
+					   <&gpio 13 GPIO_ACTIVE_LOW>;
+			};
+		};
+	};
+};
+
+&ref {
+	clock-frequency = <40000000>;
+};
+
+&uart {
+	status = "okay";
+};
+
+&gpio {
+	status = "okay";
+};
+
+&usb {
+	compatible = "qca,ar933x-usb", "chipidea,usb2";
+	dr_mode = "otg";
+	status = "okay";
+};
+
+&eth0 {
+	nvmem-cells = <&macaddr_mfg_1002 1>;
+	nvmem-cell-names = "mac-address";
+	status = "okay";
+};
+
+&eth1 {
+	nvmem-cells = <&macaddr_mfg_1002 2>;
+	nvmem-cell-names = "mac-address";
+	status = "okay";
+};
+
+&switch_port1 {
+	label = "lan0";
+	status = "okay";
+};
+
+&switch_port2 {
+	label = "lan1";
+	status = "okay";
+};
+
+&switch_port3 {
+	label = "lan2";
+	status = "okay";
+};
+
+&switch_port4 {
+	label = "lan3";
+	status = "okay";
+};
+
+&phy_port0 {
+	status = "okay";
+};
+
+&phy_port1 {
+	status = "okay";
+};
+
+&phy_port2 {
+	status = "okay";
+};
+
+&phy_port3 {
+	status = "okay";
+};
+
+&phy_port4 {
+	status = "okay";
+};
+
+&usb_phy {
+	reset-names = "phy", "usb-suspend-override";
+	status = "okay";
+};
+
+&spi {
+	num-chipselects = <2>;
+	cs-gpios = <0>, <&gpio 8 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	rf@1 {
+		compatible = "logitech,harmony-hub-cc2544";
+		reg = <1>;
+		spi-max-frequency = <2000000>;
+		ready-gpios = <&gpio 6 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&gpio>;
+		interrupts = <14 IRQ_TYPE_LEVEL_HIGH>;
+		dc-gpios = <&gpio 14 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio 15 GPIO_ACTIVE_LOW>;
+	};
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <25000000>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x000000 0x010000>;
+				read-only;
+			};
+
+			partition@10000 {
+				label = "loader";
+				reg = <0x010000 0x0f0000>;
+			};
+
+			partition@100000 {
+				label = "recovery";
+				reg = <0x100000 0x1b0000>;
+			};
+
+			root_part: partition@2b0000 {
+				label = "root";
+				reg = <0x2b0000 0x2e0000>;
+				read-only;
+			};
+
+			partition@590000 {
+				label = "data";
+				reg = <0x590000 0x5c0000>;
+			};
+
+			partition@b50000 {
+				label = "store";
+				reg = <0xb50000 0x4a0000>;
+			};
+
+			partition@ff0000 {
+				label = "mfg";
+				reg = <0xff0000 0x010000>;
+				read-only;
+
+				nvmem-layout {
+					compatible = "fixed-layout";
+					#address-cells = <1>;
+					#size-cells = <1>;
+
+					cal_mfg_1000: calibration@1000 {
+						reg = <0x1000 0x440>;
+					};
+
+					macaddr_mfg_1002: macaddr@1002 {
+						compatible = "mac-base";
+						reg = <0x1002 0x6>;
+						#nvmem-cell-cells = <1>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&wifi {
+	nvmem-cells = <&cal_mfg_1000>;
+	nvmem-cell-names = "calibration";
+	status = "okay";
+};

@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Logitech Harmony Hub — Layout R mtd2 USB CDC-NCM recovery DTS.
+ *
+ * Shares the exact Layout R partition offsets/sizes with
+ * ar9330_logitech_harmony-hub.layout-r.dts so the two can never drift.
+ * Differences for recovery only:
+ *   - USB controller stays strictly in peripheral (gadget) mode for CDC-NCM.
+ *   - root (mtd3) is writable so recovery's POST /flash/root and
+ *     POST /restore-stock can flash it; u-boot (mtd0) and mfg (mtd6) stay ro.
+ *   - Wi-Fi radio is disabled (D7: USB CDC-NCM + SSH + HTTP, no Wi-Fi AP).
+ */
+#include "ar9330_logitech_harmony-hub.layout-r.dts"
+
+/ {
+	model = "Logitech Harmony Hub (Layout R Recovery)";
+
+	chosen {
+		bootargs = "console=ttyATH0,115200 rdinit=/init";
+	};
+};
+
+&usb {
+	dr_mode = "peripheral";
+};
+
+&root_part {
+	/delete-property/ read-only;
+};
+
+&wifi {
+	status = "disabled";
+};

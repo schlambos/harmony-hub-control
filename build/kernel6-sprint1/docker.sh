@@ -20,12 +20,16 @@ mkdir -p "$DL" "$HERE/out"
 # the gates then fail loudly on the missing staged input.
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 if [ -d "$REPO_ROOT/payload/scripts" ]; then
-    for f in usb_port_service.sh recovery_ap.sh; do
+    for f in usb_port_service.sh recovery_ap.sh init.sh rcS.local dropbear dropbearkey \
+             codex_breadcrumb.sh offline_egress_guard.sh hubd_service.sh; do
         [ -f "$REPO_ROOT/payload/scripts/$f" ] || { echo "docker.sh: missing staged input $REPO_ROOT/payload/scripts/$f" >&2; exit 1; }
         cp "$REPO_ROOT/payload/scripts/$f" "$HERE/out/$f"
     done
-    [ -f "$REPO_ROOT/payload/bin/codex_ble" ] || { echo "docker.sh: missing staged input $REPO_ROOT/payload/bin/codex_ble" >&2; exit 1; }
-    cp "$REPO_ROOT/payload/bin/codex_ble" "$HERE/out/codex_ble"
+    for b in codex_ble dropbearmulti busybox-extra codex_webui plugin-service; do
+        [ -f "$REPO_ROOT/payload/bin/$b" ] || { echo "docker.sh: missing staged input $REPO_ROOT/payload/bin/$b" >&2; exit 1; }
+        cp "$REPO_ROOT/payload/bin/$b" "$HERE/out/$b"
+    done
+    cp "$REPO_ROOT/payload/bin/dropbearmulti" "$HERE/out/qemu-dropbearmulti"
 fi
 args=(--rm -v "$HERE:/k6s1b" -v "$DL:/dl" -v "${WORKVOL:-k6s1b-work}:/work" -e DL=/dl -e WORK=/work
       -e OUT_DIR=/k6s1b/out -e BACKUP=/backup -e EXTRA_CONFIG="${EXTRA_CONFIG:-}" -e LZMA_EXTRA="${LZMA_EXTRA:-}" -w /k6s1b)
