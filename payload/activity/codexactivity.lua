@@ -2463,7 +2463,12 @@ local REMOTE_BACKGROUND_FILE = "^/var/volatile/codex%-remote%-background%-%d+%.p
 local REMOTE_BACKGROUND_SMALL_FILE = "^/var/volatile/codex%-remote%-background%-%d+%-small%.png$"
 local REMOTE_BACKGROUND_SIZE = {width = 240, height = 320}
 local REMOTE_BACKGROUND_SMALL_SIZE = {width = 60, height = 80}
-local REMOTE_BACKGROUND_MAX_BYTES = 512 * 1024
+-- An exact-size picture (a background, an activity icon) is stored small
+-- enough for a screen remote to fetch it well inside the hub watchdog's
+-- 15 s: remotes pull pictures at about 7 KB/s, so 32 KB is a few seconds'
+-- transfer (#463). Pictures of any size (favorite logos synced from
+-- Logitech) keep the wider limit.
+local REMOTE_BACKGROUND_MAX_BYTES = 32 * 1024
 local REMOTE_IMAGE_NAME = "^[%w_%-]+%.png$"
 
 local function uint32At(data, offset)
@@ -2483,8 +2488,10 @@ local function stagedPng(path, pattern, size, what)
   if not data or #data == 0 then
     return nil, "the " .. what .. " wasn't received"
   end
-  if #data > REMOTE_BACKGROUND_MAX_BYTES then
-    return nil, "the " .. what .. " is larger than 512 KB"
+  -- Not a new top-level local: this chunk is at Lua's 200-locals limit.
+  local limit = size and REMOTE_BACKGROUND_MAX_BYTES or (512 * 1024)
+  if #data > limit then
+    return nil, string.format("the %s is larger than %d KB", what, limit / 1024)
   end
   if string.sub(data, 1, 8) ~= "\137PNG\r\n\26\n" or string.sub(data, 13, 16) ~= "IHDR" then
     return nil, "the " .. what .. " isn't a PNG"

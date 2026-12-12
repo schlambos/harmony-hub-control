@@ -403,7 +403,11 @@ refused("upload of the wrong size: refused", png(320, 240), png(60, 80), "must b
 refused("thumbnail of the wrong size: refused", png(240, 320), png(80, 60), "must be 60x80")
 refused("upload that isn't a PNG: refused", "GIF89a" .. string.rep("x", 40), png(60, 80), "isn't a PNG")
 refused("upload without its thumbnail: refused", png(240, 320), nil, "thumbnail wasn't received")
-refused("upload over 512 KB: refused", png(240, 320, string.rep("x", 512 * 1024)), png(60, 80), "larger than 512 KB")
+refused("upload over 512 KB: refused", png(240, 320, string.rep("x", 512 * 1024)), png(60, 80), "larger than 32 KB")
+-- A background is stored small enough that a screen remote can fetch it
+-- well inside the hub watchdog's 15 s (#463): over 32 KB is refused even
+-- though the picture is a fine PNG.
+refused("upload over 32 KB: refused", png(240, 320, string.rep("x", 32 * 1024)), png(60, 80), "larger than 32 KB")
 -- Remotes don't show every PNG kind (#238, #462): an 8-bit RGBA picture (what
 -- a browser canvas writes) and an 8-bit palette picture (what the Elite
 -- shows) are accepted; RGB stays blank on a screen remote, so it is refused.

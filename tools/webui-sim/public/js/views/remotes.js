@@ -59,8 +59,10 @@ import {
 import {
   SCREEN,
   THUMBNAIL,
+  backgroundPicture,
   cropRect,
   dragPan,
+  pictureTooLargeMessage,
   pictureUrl,
   readBackground,
   savedMessage,
@@ -486,6 +488,12 @@ export function createRemotesView(section) {
     drag = null;
   }
 
+  /* The framed picture as the hub stores it: a small palette PNG under the
+     hub's cap, made from the canvas pixels (remote-background-model.js).
+     The canvas's own PNG is RGBA and a photo makes it 100 KB or more; at
+     the ~7 KB/s a screen remote pulls pictures at, that fetch outlasts the
+     hub watchdog and reboots the hub (#463). Null when even 16 colours are
+     still too big: the card refuses it in plain words. */
   function pngOf(size) {
     const canvas = document.createElement("canvas");
     canvas.width = size.width;
@@ -494,7 +502,18 @@ export function createRemotesView(section) {
     const ctx = canvas.getContext("2d");
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(framing.image, r.x, r.y, r.width, r.height, 0, 0, size.width, size.height);
-    return canvas.toDataURL("image/png");
+    const pixels = ctx.getImageData(0, 0, size.width, size.height).data;
+    return backgroundPicture(size.width, size.height, pixels);
+  }
+
+  function uploadBackground() {
+    const image = pngOf(SCREEN);
+    const thumbnail = image && pngOf(THUMBNAIL);
+    if (!image || !thumbnail) {
+      snackbar(pictureTooLargeMessage(), { error: true });
+      return;
+    }
+    saveBackground(uploadRequest(image.dataUrl, thumbnail.dataUrl));
   }
 
   async function saveBackground(body) {
@@ -823,7 +842,7 @@ export function createRemotesView(section) {
     else if (act === "add-keys") addMissingKeys();
     else if (act === "bg-choose" && !backgroundBusy) fileInput.click();
     else if (act === "bg-cancel") { stopFraming(); renderBackground(); }
-    else if (act === "bg-upload" && framing) saveBackground(uploadRequest(pngOf(SCREEN), pngOf(THUMBNAIL)));
+    else if (act === "bg-upload" && framing) uploadBackground();
     else if (act === "bg-default") saveBackground({ action: "default" });
     const picture = event.target.closest("[data-bg-select]")?.dataset.bgSelect;
     if (picture && picture !== background?.current) saveBackground({ action: "select", image: picture });

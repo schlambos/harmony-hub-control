@@ -1137,7 +1137,27 @@ end
 -- * favorite channel logos: content-image://1.0/image/<uuid>.png;maxX=..;maxY=..
 --   (a dialPositions "image" in CD_<deviceId>.json), stored as ci_<uuid>.png.
 --   One stored logo answers every requested size.
-local REMOTE_IMAGE_MAX_BYTES = 512 * 1024
+-- A screen remote pulls pictures at about 7 KB/s, one at a time, and
+-- re-downloads every one on each sync (#463). Serving must not starve
+-- /usr/bin/watchdog (15 s without a tickle reboots the hub): the picture is
+-- read in chunks with a tickle and a yield between them, and anything over
+-- 64 KiB is not sent at all — at 7 KB/s that is about 9 s of transfer, well
+-- inside the watchdog even if the send itself then blocks. Pictures the
+-- hub stores now (backgrounds, icons, logos) are far smaller.
+local REMOTE_IMAGE_MAX_BYTES = 64 * 1024
+local REMOTE_IMAGE_READ_CHUNK = 8 * 1024
+
+local function remoteImageKeepAlive()
+  if type(system) == "table" then
+    if type(system.tiggleWatchDog) == "function" then
+      pcall(system.tiggleWatchDog)
+    end
+    if type(system.yield) == "function" and coroutine and coroutine.running and
+        coroutine.running() ~= nil then
+      pcall(system.yield)
+    end
+  end
+end
 
 local function remoteImageName(uri)
   local name = string.match(uri, "^https?://[^/]+/UserImages/%d+/([%w_%-]+)%.png$") or
@@ -1172,11 +1192,23 @@ local function localRemoteImage(cmd, uri, imageName)
     return nil
   end
   f:seek("set", 0)
-  local bytes = f:read("*a")
+  local chunks, readBytes = {}, 0
+  while readBytes < size do
+    local chunk = f:read(math.min(REMOTE_IMAGE_READ_CHUNK, size - readBytes))
+    if not chunk or #chunk == 0 then
+      f:close()
+      return nil
+    end
+    chunks[#chunks + 1] = chunk
+    readBytes = readBytes + #chunk
+    remoteImageKeepAlive()
+  end
   f:close()
-  if not bytes or #bytes ~= size then
+  local bytes = table.concat(chunks)
+  if #bytes ~= size then
     return nil
   end
+  remoteImageKeepAlive()
   log.notice("codex offline guard served local remote image", imageName, size)
   return connectUtils.createResponse(cmd, "200", "OK", {
     code = "200",

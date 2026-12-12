@@ -26,6 +26,18 @@ The browser does the framing and scaling, so the hub only receives a
 240×320 PNG and the 60×80 thumbnail the remote's own settings page shows. A
 large photo never leaves your phone or computer at full size.
 
+**Pictures are kept small: at most 32 KB.** A screen remote fetches its
+pictures slowly, about 7 KB a second, and it fetches every picture on every
+sync. A 183 KB picture takes about 25 seconds to arrive — longer than the
+hub watchdog's 15 seconds — and the hub reboots mid-sync (#463). So the
+Background card encodes the picture as a small palette PNG, with fewer
+colours until it fits in 32 KB (a few seconds to fetch), and says so in
+plain words if the picture is still too big. The hub refuses a background
+over 32 KB however it is uploaded, and while serving a picture to the
+remote it keeps its watchdog tickled and yields between chunks; it will
+not send a picture over 64 KB at all. Keep pictures simple and they will
+be a few KB.
+
 ## How it works
 
 - **Where the setting lives.** The hub keeps the paired screen remote's own
@@ -61,5 +73,9 @@ The API is in [API.md](API.md#remote-background).
   remote, then Refresh on the Remotes page.
 - **The picture doesn't change:** the remote only fetches new settings when it
   syncs. Waking it or docking it isn't always enough; **Sync remote** is.
+- **A big picture file won't save:** backgrounds are at most 32 KB (see
+  above). A picture that was saved by an older version and is bigger than
+  64 KB will not be sent to the remote any more; choose it again or pick a
+  different picture so it is stored small.
 - A picture is renamed every time it's uploaded, so uploading the same file
   again makes a new copy rather than updating the old one.
