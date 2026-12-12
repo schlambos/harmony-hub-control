@@ -416,8 +416,60 @@ object ActivityGraphBuilder {
                 pressFunctionId = button.functionId,
             )
         }
+        fillMissingNavigation(out, snapshot, activityId)
         return out
     }
+
+    /**
+     * Navigation keys the activity maps never set (#461): a Bluetooth streamer
+     * activity can carry no resolvable Direction/Select hard keys at all,
+     * which left the activity remote's D-pad and touchpad dead while the same
+     * device page worked (it matches the device's own commands by alias).
+     * Fill only those keys, from the activity's control device by
+     * [preferredDeviceForButtonKey]'s role chain and the device page's alias
+     * matching; keys the maps set are untouched.
+     */
+    private fun fillMissingNavigation(
+        out: MutableMap<String, ResolvedButtonAction>,
+        snapshot: HubConfigSnapshot,
+        activityId: String,
+    ) {
+        if (NAV_FALLBACK_KEYS.all { it in out }) return
+        val activity = snapshot.activities.firstOrNull { it.id == activityId } ?: return
+        if (activity.roles.isEmpty()) return
+        val devicesById = snapshot.devices.associateBy { it.id }
+        val orderedIds = NAV_ROLE_CHAIN.flatMap { roleType ->
+            activity.roles.filter { it.roleType.contains(roleType) }.map { it.deviceId }
+        }.distinct()
+        for (key in NAV_FALLBACK_KEYS) {
+            if (key in out) continue
+            val hotspot = RemoteLayout.REMOTE_BUTTONS.firstOrNull { it.canonicalButtonKey == key } ?: continue
+            for (deviceId in orderedIds) {
+                val device = devicesById[deviceId] ?: continue
+                val command = RemoteLayout.matchCommand(device.commands, hotspot.aliases) ?: continue
+                out[key] = ResolvedButtonAction(
+                    buttonKey = key,
+                    buttonLabel = RemoteLayout.LABEL_BY_BUTTON_KEY[key] ?: key,
+                    pressDeviceId = device.id,
+                    pressDeviceName = device.name,
+                    pressCommand = command.name,
+                    pressFunctionId = command.functionId,
+                )
+                break
+            }
+        }
+    }
+
+    private val NAV_FALLBACK_KEYS = listOf("DirectionUp", "DirectionDown", "DirectionLeft", "DirectionRight", "Select")
+
+    private val NAV_ROLE_CHAIN = listOf(
+        "PlayGameActivityRole",
+        "PlayMovieActivityRole",
+        "PlayMediaActivityRole",
+        "ChannelChangingActivityRole",
+        "KeyboardTextEntryActivityRole",
+        "DisplayActivityRole",
+    )
 
     /** Canonical firmware ButtonKey for a map's key name, or null for keys the remote has no key for. */
     private fun canonicalRemoteKey(rawKey: String): String? {
@@ -425,7 +477,10 @@ object ActivityGraphBuilder {
         if (rawKey == "Dash") return "NumberPlus"
         if (rawKey == "Enter") return "NumberEnter"
         val lower = rawKey.lowercase()
+        // The Touch and HID maps also spell keys by label ("Up", "OK", ...);
+        // the device page matches those names, so resolve them too (#461).
         return RemoteLayout.BUTTON_KEY_BY_LABEL.values.firstOrNull { it.lowercase() == lower }
+            ?: RemoteLayout.BUTTON_KEY_BY_LABEL.entries.firstOrNull { it.key.lowercase() == lower }?.value
     }
 
     private fun resolveButtons(
@@ -464,7 +519,8 @@ object ActivityGraphBuilder {
                 val rawKey = btn["ButtonKey"]?.jsonPrimitive?.content ?: continue
                 if (forRemote) {
                     // The Touch has no hard number keys; only its own keys apply.
-                    if (isTouch && rawKey !in TOUCH_HARD_KEYS) continue
+                    // Label spellings ("Up", "OK") canonicalize into the set (#461).
+                    if (isTouch && rawKey !in TOUCH_HARD_KEYS && canonicalRemoteKey(rawKey) !in TOUCH_HARD_KEYS) continue
                 } else {
                     // Touch has no number keys; never draft them into 16414.
                     if (map !== wizardMap && rawKey !in TOUCH_HARD_KEYS) continue
