@@ -3030,7 +3030,10 @@ class PythonInstallerLowFlash(unittest.TestCase):
         keeps it in RAM, writes codex_webui tier-2, and discards the RAM
         handoff afterwards because the final free flash cannot keep it."""
         self.seed_hub(self.HIS_AVAIL + 108_000 + 11_000, old_sizes={
-            "/pkg/codexactivity/codexactivity.lua": 359153,
+            # 2.6.0-rc3's codexactivity.lua (#516 grew the favorites writer;
+            # keeping this at the old size would put the handoff on flash
+            # and stop testing the RAM path this case is for).
+            "/pkg/codexactivity/codexactivity.lua": 417607,
             "/opt/luaworks/tasks/connectserver/netservicestarter.lua": 87232,
         })
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
