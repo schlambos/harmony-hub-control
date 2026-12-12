@@ -3550,7 +3550,7 @@ do
     local oldByStation, oldImages = {}, {}
     -- Keep, in order, the dialPositions the remote does not show (Roku apps
     -- the user removed from ContentUser): saving must not delete them.
-    local oldShown, kept = {}, {}
+    local oldShown, oldShownPositions, kept = {}, {}, {}
     for _, position in ipairs(oldPositions) do
       if type(position) == "table" then
         if type(position.station) == "string" and not oldByStation[position.station] then
@@ -3565,6 +3565,9 @@ do
       local id = remoteImages.favoriteStationKey(station)
       if id then
         oldShown[id] = true
+        if oldShownPositions[id] == nil then
+          oldShownPositions[id] = oldByStation[id]
+        end
       end
     end
     for _, position in ipairs(oldPositions) do
@@ -3595,10 +3598,11 @@ do
       local entry = {}
       local station = item.station
       if station ~= nil and station ~= json.null then
-        if type(station) ~= "string" or not oldByStation[station] or usedStations[station] then
+        local old = type(station) == "string" and oldShownPositions[station]
+        if not old or usedStations[station] then
           return refuse(label .. ": that isn't one of this device's favorites")
         end
-        for key, value in pairs(oldByStation[station]) do
+        for key, value in pairs(old) do
           entry[key] = value
         end
         usedStations[station] = true

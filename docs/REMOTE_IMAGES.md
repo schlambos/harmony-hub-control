@@ -32,13 +32,14 @@ it.
 ## Edit favorite channels
 
 A screen remote lists favorite channels in an activity that has a device for
-changing channels. Each favorite has a channel number, a name and a logo;
-choosing one sends the number to that device.
+changing channels, or one whose channels come from an IP device (Roku, Sonos,
+HEOS). Each favorite has a channel number, a name and a logo; choosing one
+sends the number to that device.
 
 1. On **Activities**, open the activity's **⋮** menu and choose **Favorite
    channels** (the running activity's card has a star button for it). An
-   activity with no channel changing device has no such entry, as it has no
-   favorites on the remote.
+   activity with no such role has no such entry, as it has no favorites on
+   the remote.
 2. **Add a favorite**, or choose one to edit its name, channel number and
    logo. The arrows reorder the list; the bin deletes a favorite.
 3. **Upload logo…** takes any image your browser can open. It is scaled to

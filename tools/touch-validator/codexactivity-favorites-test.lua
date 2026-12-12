@@ -960,5 +960,26 @@ check("#516 Roku: ContentUser follows, under the device id",
   #fileJson("ContentUser").preferences["556"].RokuApps.stations == 1, fileJson("ContentUser") and
   hub.files.ContentUser.text)
 
+
+-- A station that isn't in the shown list can't be smuggled into the save:
+-- it isn't one of the entries the editor loaded.
+seed({
+  CD_555 = { id = "rec-555", services = { ["{svc}"] = { dialPositions = {
+    { number = "1", name = "One", station = "s1" },
+    { number = "2", name = "Two", station = "s2" },
+    { number = "3", name = "Hidden", station = "s3" },
+  } } } },
+  ContentUser = { id = "user", preferences = {
+    ["555"] = { ["{svc}"] = { stations = { { id = "s1" }, { id = "s2" } } } },
+  } },
+})
+local hiddenBefore = hub.files.CD_555.text
+r = call("CommitFavorites", { deviceId = "555", positions = {
+  { number = "1", name = "One", station = "s1" },
+  { number = "3", name = "Hidden", station = "s3" },
+} })
+check("hidden station: a save can't claim an entry the remote wasn't showing",
+  r.ok == false and hub.files.CD_555.text == hiddenBefore, encodeJson(r))
+
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)
