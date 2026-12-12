@@ -160,8 +160,21 @@ manifest_hash() {
 }
 
 mount_store() {
+  _mtd_dev=/dev/mtdblock5
+  if [ -r /proc/mtd ]; then
+    while IFS= read -r _line; do
+      case "$_line" in mtd[0-9]*:*) ;; *) continue ;; esac
+      _dev=${_line%%:*}
+      _lbl=${_line#*\"}
+      _lbl=${_lbl%\"*}
+      if [ "$_lbl" = store ] || [ "$_lbl" = cache ]; then
+        _mtd_dev="/dev/mtdblock${_dev#mtd}"
+        break
+      fi
+    done < /proc/mtd
+  fi
   [ -d "$STORE" ] || mkdir -p "$STORE" 2>/dev/null
-  mount -t jffs2 -o ro,nodev,nosuid,noexec /dev/mtdblock5 "$STORE" 2>>"$LOG" ||
+  mount -t jffs2 -o ro,nodev,nosuid,noexec "$_mtd_dev" "$STORE" 2>>"$LOG" ||
     { log "dongle store mount failed"; return 1; }
   return 0
 }

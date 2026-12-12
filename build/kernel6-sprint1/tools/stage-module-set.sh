@@ -8,7 +8,6 @@ set -eu
 umask 077
 export LC_ALL=C
 bb=${BUSYBOX:-/data/codex/bin/busybox-extra}
-device=/dev/mtdblock5
 
 fail() {
     echo "Module staging stopped: $*" >&2
@@ -18,6 +17,24 @@ fail() {
 checksum() {
     result=$("$bb" sha256sum "$1") || return 1
     echo "${result%% *}"
+}
+
+find_mtd_by_label() {
+    [ -r /proc/mtd ] || return 1
+    while IFS= read -r _line; do
+        case "$_line" in mtd[0-9]*:*) ;; *) continue ;; esac
+        _dev=${_line%%:*}
+        _idx=${_dev#mtd}
+        _lbl=${_line#*\"}
+        _lbl=${_lbl%\"*}
+        for _want in "$@"; do
+            if [ "$_lbl" = "$_want" ]; then
+                echo "$_idx"
+                return 0
+            fi
+        done
+    done < /proc/mtd
+    return 1
 }
 
 # verify_set DIR MANIFEST: every file named in MANIFEST has its hash in DIR.
@@ -65,10 +82,18 @@ if [ -r /proc/self/ns/mnt ]; then
 else
     [ "${K6_STAGE_NS:-}" = 1 ] || fail "run this script with k6-stage"
 fi
-[ "$(cat /sys/class/mtd/mtd5/name)" = cache ] &&
-    [ "$(cat /sys/class/mtd/mtd5/size)" = 5242880 ] || fail "mtd5 is not the stock cache partition"
-flags=$(cat /sys/class/mtd/mtd5/flags)
-[ "$((flags & 0x400))" -ne 0 ] || fail "the running kernel marks mtd5 read-only"
+mtd_idx=$(find_mtd_by_label store cache) || fail "store/cache MTD partition not found in /proc/mtd"
+device="/dev/mtdblock${mtd_idx}"
+if [ -r "/sys/class/mtd/mtd${mtd_idx}/size" ]; then
+    mtd_sz=$(cat "/sys/class/mtd/mtd${mtd_idx}/size")
+    case "$mtd_sz" in ''|*[!0-9]*) fail "mtd${mtd_idx} has invalid size" ;; esac
+    [ "$mtd_sz" -ge 1048576 ] && [ "$((mtd_sz % 65536))" -eq 0 ] ||
+        fail "mtd${mtd_idx} size ${mtd_sz} is not a valid 64 KiB-aligned store partition"
+fi
+if [ -r "/sys/class/mtd/mtd${mtd_idx}/flags" ]; then
+    flags=$(cat "/sys/class/mtd/mtd${mtd_idx}/flags")
+    [ "$((flags & 0x400))" -ne 0 ] || fail "the running kernel marks mtd${mtd_idx} read-only"
+fi
 
 # Lock the tmpfs directory inode (visible in every staging namespace) without
 # leaving a stale lock file or accepting a symlink from /tmp.

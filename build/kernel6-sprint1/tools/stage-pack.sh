@@ -48,6 +48,41 @@ checksum() {
     echo "${result%% *}"
 }
 
+# Locate an MTD partition by label in /proc/mtd so this script works on both the
+# stock partition map ("cache"/"data") and Layout R ("store"/"data") without
+# hardcoding fixed offsets or partition sizes.
+find_mtd_by_label() {
+    [ -r /proc/mtd ] || return 1
+    while IFS= read -r _line; do
+        case "$_line" in mtd[0-9]*:*) ;; *) continue ;; esac
+        _dev=${_line%%:*}
+        _idx=${_dev#mtd}
+        _lbl=${_line#*\"}
+        _lbl=${_lbl%\"*}
+        for _want in "$@"; do
+            if [ "$_lbl" = "$_want" ]; then
+                echo "$_idx"
+                return 0
+            fi
+        done
+    done < /proc/mtd
+    return 1
+}
+
+check_mtd_writable() {
+    _idx=$1 _role=$2
+    if [ -r "/sys/class/mtd/mtd${_idx}/size" ]; then
+        _sz=$(cat "/sys/class/mtd/mtd${_idx}/size")
+        case "$_sz" in ''|*[!0-9]*) fail "mtd${_idx} ($_role) has invalid size" ;; esac
+        [ "$_sz" -ge 1048576 ] && [ "$((_sz % 65536))" -eq 0 ] ||
+            fail "mtd${_idx} ($_role) size ${_sz} is not a valid 64 KiB-aligned partition"
+    fi
+    if [ -r "/sys/class/mtd/mtd${_idx}/flags" ]; then
+        _flags=$(cat "/sys/class/mtd/mtd${_idx}/flags")
+        [ "$((_flags & 0x400))" -ne 0 ] || fail "the running kernel marks mtd${_idx} ($_role) read-only"
+    fi
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --target) [ "$#" -ge 2 ] || fail "--target needs cache, data or usb"; target=$2; shift 2 ;;
@@ -130,16 +165,14 @@ else
 fi
 
 if [ "$target" = data ]; then
-    device=/dev/mtdblock4
-    [ "$(cat /sys/class/mtd/mtd4/name)" = data ] &&
-        [ "$(cat /sys/class/mtd/mtd4/size)" = 5242880 ] || fail "mtd4 is not the stock data partition"
+    mtd_idx=$(find_mtd_by_label data) || fail "data MTD partition not found in /proc/mtd"
+    check_mtd_writable "$mtd_idx" data
+    device="/dev/mtdblock${mtd_idx}"
     rel=data/kernel6/packs
 else
-    device=/dev/mtdblock5
-    [ "$(cat /sys/class/mtd/mtd5/name)" = cache ] &&
-        [ "$(cat /sys/class/mtd/mtd5/size)" = 5242880 ] || fail "mtd5 is not the stock cache partition"
-    flags=$(cat /sys/class/mtd/mtd5/flags)
-    [ "$((flags & 0x400))" -ne 0 ] || fail "the running kernel marks mtd5 read-only"
+    mtd_idx=$(find_mtd_by_label store cache) || fail "store/cache MTD partition not found in /proc/mtd"
+    check_mtd_writable "$mtd_idx" store
+    device="/dev/mtdblock${mtd_idx}"
     rel=kernel6/packs
 fi
 

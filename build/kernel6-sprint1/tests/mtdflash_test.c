@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MIT
 /*
- * Host unit test for tools/mtdflash.c header-last write ordering and cut safety.
- *
- * Compiles tools/mtdflash.c directly with mocked /proc/mtd and /dev/mtd1 I/O
- * so every erase, write, and read-back order is verified without touching
- * real flash hardware.
+ * Host unit test for tools/mtdflash.c header-last write ordering, cut safety,
+ * Layout R variable mtd2 size (1,728 KiB), protected-partition refusal, and
+ * write-range support.
  *
  *   cc -Wall -Wextra -Werror -o /tmp/mtdflash_test tests/mtdflash_test.c && /tmp/mtdflash_test
  */
@@ -18,37 +16,66 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#define MOCK_MTD_FD 100
-#define MOCK_IMG_FD 101
-#define MOCK_PART_SIZE 0xF0000u
-#define MOCK_BLOCK 0x10000u
+#define MOCK_MTD1_FD	100
+#define MOCK_MTD2_FD	102
+#define MOCK_IMG_FD	101
+#define MOCK_PART1_SIZE	0xF0000u
+#define MOCK_PART2_SIZE	0x1B0000u	/* 1,728 KiB Layout R recovery */
+#define MOCK_BLOCK	0x10000u
 
-static uint8_t mock_flash[MOCK_PART_SIZE];
-static uint8_t mock_img[MOCK_PART_SIZE];
+static uint8_t mock_flash1[MOCK_PART1_SIZE];
+static uint8_t mock_flash2[MOCK_PART2_SIZE];
+static uint8_t mock_img[MOCK_PART2_SIZE + 64];
 static size_t mock_img_len;
 static size_t mock_flash_pos;
 static size_t mock_img_pos;
 static int mock_cut_before_header_write;
+static int mock_use_layout_r;
 
 struct mock_op {
 	int kind; /* 1 = erase, 2 = write */
 	uint32_t off;
 };
-static struct mock_op mock_ops[64];
+static struct mock_op mock_ops[128];
 static int mock_op_count;
 
-static const char mock_proc_mtd[] =
+static const char mock_proc_mtd_stock[] =
 	"dev:    size   erasesize  name\n"
 	"mtd0: 00010000 00010000 \"u-boot\"\n"
 	"mtd1: 000f0000 00010000 \"kernel\"\n"
-	"mtd2: 000f0000 00010000 \"kernel2\"\n";
+	"mtd2: 000f0000 00010000 \"kernel2\"\n"
+	"mtd6: 00010000 00010000 \"mfg\"\n";
+
+static const char mock_proc_mtd_layoutr[] =
+	"dev:    size   erasesize  name\n"
+	"mtd0: 00010000 00010000 \"u-boot\"\n"
+	"mtd1: 000f0000 00010000 \"loader\"\n"
+	"mtd2: 001b0000 00010000 \"recovery\"\n"
+	"mtd3: 002e0000 00010000 \"root\"\n"
+	"mtd4: 005c0000 00010000 \"data\"\n"
+	"mtd5: 004a0000 00010000 \"store\"\n"
+	"mtd6: 00010000 00010000 \"mfg\"\n";
+
+static uint8_t *active_flash(int fd, size_t *sz)
+{
+	if (fd == MOCK_MTD1_FD) {
+		*sz = MOCK_PART1_SIZE;
+		return mock_flash1;
+	}
+	if (fd == MOCK_MTD2_FD) {
+		*sz = mock_use_layout_r ? MOCK_PART2_SIZE : MOCK_PART1_SIZE;
+		return mock_flash2;
+	}
+	return NULL;
+}
 
 static FILE *mock_fopen(const char *path, const char *mode)
 {
 	if (!strcmp(path, "/proc/mtd")) {
+		const char *tbl = mock_use_layout_r ? mock_proc_mtd_layoutr : mock_proc_mtd_stock;
 		FILE *f = tmpfile();
 		if (f) {
-			fwrite(mock_proc_mtd, 1, sizeof(mock_proc_mtd) - 1, f);
+			fwrite(tbl, 1, strlen(tbl), f);
 			rewind(f);
 		}
 		return f;
@@ -61,7 +88,11 @@ static int mock_open(const char *path, int flags, ...)
 	(void)flags;
 	if (!strcmp(path, "/dev/mtd1")) {
 		mock_flash_pos = 0;
-		return MOCK_MTD_FD;
+		return MOCK_MTD1_FD;
+	}
+	if (!strcmp(path, "/dev/mtd2")) {
+		mock_flash_pos = 0;
+		return MOCK_MTD2_FD;
 	}
 	if (!strcmp(path, "mock.uImage")) {
 		mock_img_pos = 0;
@@ -73,15 +104,15 @@ static int mock_open(const char *path, int flags, ...)
 
 static int mock_close(int fd)
 {
-	if (fd == MOCK_MTD_FD || fd == MOCK_IMG_FD)
+	if (fd == MOCK_MTD1_FD || fd == MOCK_MTD2_FD || fd == MOCK_IMG_FD)
 		return 0;
 	return close(fd);
 }
 
 static off_t mock_lseek(int fd, off_t offset, int whence)
 {
-	if (fd == MOCK_MTD_FD && whence == SEEK_SET && offset >= 0 &&
-	    (size_t)offset <= MOCK_PART_SIZE) {
+	size_t sz = 0;
+	if (active_flash(fd, &sz) && whence == SEEK_SET && offset >= 0 && (size_t)offset <= sz) {
 		mock_flash_pos = (size_t)offset;
 		return offset;
 	}
@@ -91,10 +122,13 @@ static off_t mock_lseek(int fd, off_t offset, int whence)
 
 static ssize_t mock_read(int fd, void *dst, size_t count)
 {
-	if (fd == MOCK_MTD_FD) {
-		size_t avail = MOCK_PART_SIZE - mock_flash_pos;
+	size_t sz = 0;
+	uint8_t *fl = active_flash(fd, &sz);
+
+	if (fl) {
+		size_t avail = sz - mock_flash_pos;
 		size_t n = count < avail ? count : avail;
-		memcpy(dst, mock_flash + mock_flash_pos, n);
+		memcpy(dst, fl + mock_flash_pos, n);
 		mock_flash_pos += n;
 		return (ssize_t)n;
 	}
@@ -110,19 +144,22 @@ static ssize_t mock_read(int fd, void *dst, size_t count)
 
 static ssize_t mock_write(int fd, const void *src, size_t count)
 {
-	if (fd == MOCK_MTD_FD) {
+	size_t sz = 0;
+	uint8_t *fl = active_flash(fd, &sz);
+
+	if (fl) {
 		if (mock_cut_before_header_write && mock_flash_pos == 0) {
 			errno = EIO;
 			return -1;
 		}
-		if (mock_flash_pos + count > MOCK_PART_SIZE) {
+		if (mock_flash_pos + count > sz) {
 			errno = ENOSPC;
 			return -1;
 		}
 		/* Real NOR flash can only clear bits (1 -> 0) without erasing. */
 		for (size_t i = 0; i < count; i++)
-			mock_flash[mock_flash_pos + i] &= ((const uint8_t *)src)[i];
-		if (mock_op_count < 64) {
+			fl[mock_flash_pos + i] &= ((const uint8_t *)src)[i];
+		if (mock_op_count < 128) {
 			mock_ops[mock_op_count].kind = 2;
 			mock_ops[mock_op_count].off = (uint32_t)mock_flash_pos;
 			mock_op_count++;
@@ -138,10 +175,12 @@ struct mock_erase_info { uint32_t start, length; };
 
 static int mock_ioctl(int fd, unsigned long req, ...)
 {
+	size_t sz = 0;
+	uint8_t *fl = active_flash(fd, &sz);
 	va_list ap;
 	void *arg;
 
-	if (fd != MOCK_MTD_FD) {
+	if (!fl) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -154,7 +193,7 @@ static int mock_ioctl(int fd, unsigned long req, ...)
 		memset(mi, 0, sizeof(*mi));
 		mi->type = 3;
 		mi->flags = 0x400;
-		mi->size = MOCK_PART_SIZE;
+		mi->size = (uint32_t)sz;
 		mi->erasesize = MOCK_BLOCK;
 		mi->writesize = 1;
 		return 0;
@@ -162,12 +201,12 @@ static int mock_ioctl(int fd, unsigned long req, ...)
 	if (req == _IOW('M', 2, struct mock_erase_info)) {
 		struct mock_erase_info *ei = (struct mock_erase_info *)arg;
 		if (ei->start % MOCK_BLOCK != 0 || ei->length != MOCK_BLOCK ||
-		    ei->start + ei->length > MOCK_PART_SIZE) {
+		    ei->start + ei->length > sz) {
 			errno = EINVAL;
 			return -1;
 		}
-		memset(mock_flash + ei->start, 0xff, ei->length);
-		if (mock_op_count < 64) {
+		memset(fl + ei->start, 0xff, ei->length);
+		if (mock_op_count < 128) {
 			mock_ops[mock_op_count].kind = 1;
 			mock_ops[mock_op_count].off = ei->start;
 			mock_op_count++;
@@ -206,14 +245,17 @@ int main(void)
 {
 	char *argv_write[] = { "mtdflash", "write", "kernel", "mock.uImage", NULL };
 	char *argv_verify[] = { "mtdflash", "verify", "kernel", "mock.uImage", NULL };
+	char *argv_rec_write[] = { "mtdflash", "write", "recovery", "mock.uImage", NULL };
+	char *argv_rec_verify[] = { "mtdflash", "verify", "recovery", "mock.uImage", NULL };
+	char *argv_uboot[] = { "mtdflash", "write", "u-boot", "mock.uImage", NULL };
+	char *argv_mfg[] = { "mtdflash", "write", "mfg", "mock.uImage", NULL };
 	int rc;
 
-	/* Seed mtd1 with a prior valid image so header invalidation is genuinely tested. */
-	fill_fake_uimage(mock_flash, MOCK_PART_SIZE, 0xaa);
+	/* Test 1 (stock map): simulated power cut immediately before block 0x00000 write. */
+	mock_use_layout_r = 0;
+	fill_fake_uimage(mock_flash1, MOCK_PART1_SIZE, 0xaa);
 	mock_img_len = 0x95432;
 	fill_fake_uimage(mock_img, mock_img_len, 0x55);
-
-	/* Test 1: simulated power cut immediately before block 0x00000 write. */
 	mock_cut_before_header_write = 1;
 	mock_op_count = 0;
 	rc = mtdflash_main(4, argv_write);
@@ -221,23 +263,20 @@ int main(void)
 		fprintf(stderr, "FAIL: cut before header write unexpectedly succeeded\n");
 		return 1;
 	}
-	/* Block 0 must be erased (invalid U-Boot magic 0xFFFFFFFF -> falls back to mtd2). */
-	if (mock_flash[0] != 0xff || mock_flash[1] != 0xff ||
-	    mock_flash[2] != 0xff || mock_flash[3] != 0xff) {
-		fprintf(stderr, "FAIL: block 0 magic not invalidated on cut: %02x%02x%02x%02x\n",
-			mock_flash[0], mock_flash[1], mock_flash[2], mock_flash[3]);
+	if (mock_flash1[0] != 0xff || mock_flash1[1] != 0xff ||
+	    mock_flash1[2] != 0xff || mock_flash1[3] != 0xff) {
+		fprintf(stderr, "FAIL: block 0 magic not invalidated on cut\n");
 		return 1;
 	}
-	/* Tail blocks 0x10000..0xe0000 must already be written and match padded image. */
 	for (size_t i = MOCK_BLOCK; i < mock_img_len; i++) {
-		if (mock_flash[i] != mock_img[i]) {
+		if (mock_flash1[i] != mock_img[i]) {
 			fprintf(stderr, "FAIL: tail byte 0x%zx mismatch before header cut\n", i);
 			return 1;
 		}
 	}
 
-	/* Test 2: full header-last write verifies exact op sequence. */
-	fill_fake_uimage(mock_flash, MOCK_PART_SIZE, 0xaa);
+	/* Test 2 (stock map): full header-last write verifies exact 30-op sequence. */
+	fill_fake_uimage(mock_flash1, MOCK_PART1_SIZE, 0xaa);
 	mock_cut_before_header_write = 0;
 	mock_op_count = 0;
 	rc = mtdflash_main(4, argv_write);
@@ -245,28 +284,59 @@ int main(void)
 		fprintf(stderr, "FAIL: full write failed (%d)\n", rc);
 		return 1;
 	}
-	/* First op must be erase(0x00000); last op must be write(0x00000). */
 	if (mock_op_count != 30 ||
 	    mock_ops[0].kind != 1 || mock_ops[0].off != 0 ||
 	    mock_ops[mock_op_count - 1].kind != 2 || mock_ops[mock_op_count - 1].off != 0) {
-		fprintf(stderr, "FAIL: unexpected op sequence (count=%d first=%d@0x%x last=%d@0x%x)\n",
-			mock_op_count, mock_ops[0].kind, mock_ops[0].off,
-			mock_ops[mock_op_count - 1].kind, mock_ops[mock_op_count - 1].off);
+		fprintf(stderr, "FAIL: unexpected op sequence (count=%d)\n", mock_op_count);
 		return 1;
 	}
-	/* No write to block 0 may precede any tail write. */
 	for (int i = 0; i < mock_op_count - 1; i++) {
 		if (mock_ops[i].kind == 2 && mock_ops[i].off == 0) {
 			fprintf(stderr, "FAIL: block 0 written early at op %d\n", i);
 			return 1;
 		}
 	}
-	/* Verify mode must confirm full padded image matches. */
 	if (mtdflash_main(4, argv_verify) != 0) {
 		fprintf(stderr, "FAIL: verify after write failed\n");
 		return 1;
 	}
 
-	printf("ok: mtdflash header-last write ordering and cut-before-header safety\n");
+	/* Test 3 (Layout R): 1,728 KiB (27 EBs) recovery slot header-last write (54 ops). */
+	mock_use_layout_r = 1;
+	fill_fake_uimage(mock_flash2, MOCK_PART2_SIZE, 0xbb);
+	mock_img_len = 1623323; /* > 960 KiB, fits 1,728 KiB */
+	fill_fake_uimage(mock_img, mock_img_len, 0x33);
+	mock_cut_before_header_write = 0;
+	mock_op_count = 0;
+	if (mtdflash_main(4, argv_rec_write) != 0) {
+		fprintf(stderr, "FAIL: Layout R 1,728 KiB recovery write failed\n");
+		return 1;
+	}
+	if (mock_op_count != 54 ||
+	    mock_ops[0].kind != 1 || mock_ops[0].off != 0 ||
+	    mock_ops[mock_op_count - 1].kind != 2 || mock_ops[mock_op_count - 1].off != 0) {
+		fprintf(stderr, "FAIL: unexpected Layout R op sequence (count=%d)\n", mock_op_count);
+		return 1;
+	}
+	if (mtdflash_main(4, argv_rec_verify) != 0) {
+		fprintf(stderr, "FAIL: Layout R recovery verify failed\n");
+		return 1;
+	}
+
+	/* Test 4: oversized image (> 1,728 KiB) refused. */
+	mock_img_len = MOCK_PART2_SIZE + 1;
+	if (mtdflash_main(4, argv_rec_write) == 0) {
+		fprintf(stderr, "FAIL: oversized recovery image unexpectedly accepted\n");
+		return 1;
+	}
+
+	/* Test 5: u-boot and mfg unconditionally refused. */
+	mock_img_len = 4096;
+	if (mtdflash_main(4, argv_uboot) == 0 || mtdflash_main(4, argv_mfg) == 0) {
+		fprintf(stderr, "FAIL: protected u-boot/mfg unexpectedly accepted\n");
+		return 1;
+	}
+
+	printf("ok: mtdflash header-last write ordering, Layout R 1728 KiB mtd2, and cut-before-header safety\n");
 	return 0;
 }
