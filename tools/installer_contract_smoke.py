@@ -1579,6 +1579,11 @@ class PythonInstallerLowRam(unittest.TestCase):
         rollback copies are staged on /cache flash, the install finishes, every
         file is verified, and the /cache staging tree is removed."""
         self.hub.ram_free_kb = 1024
+        # This fixture models a hub's real /cache (4.4 MB). The fake's
+        # default 4,000,000-byte value no longer holds the whole update in
+        # one batch now that the combined web UI is ~11 KB larger, which
+        # would make this test exercise batching instead.
+        self.hub.cache_available_bytes = 4_400_000
         code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_value(stdout, "stage_placement"), "cache")
@@ -1609,6 +1614,7 @@ class PythonInstallerLowRam(unittest.TestCase):
         """[PYTHON BEHAVIORAL] a RAM-short hub whose last rename fails rolls
         every touched file back from the /cache rollback copies, byte for byte."""
         self.hub.ram_free_kb = 1024
+        self.hub.cache_available_bytes = 4_400_000
         self.hub.fail_rename_dest = self.webui_dest
         code, _stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 1, stderr)
