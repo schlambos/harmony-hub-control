@@ -34,7 +34,7 @@ local function stockFire(attempted, failingName)
     for i = 1, #commandsList do
       local command = commandsList[i]
       local device = devices[command.deviceId]
-      attempted[#attempted + 1] = { deviceId = command.deviceId, name = command.name, delay = command.delay, params = params }
+      attempted[#attempted + 1] = { deviceId = command.deviceId, name = command.name, delay = command.delay, params = params, protocols = protocols }
       if device then
         if params then
           return true, 200, "OK", command.deviceId
@@ -155,6 +155,7 @@ local function openHarness(opts)
     stockStartRef = stockStartRef,
     stockSendRef = stockSendRef,
     deviceClass = deviceClass,
+    reader = reader,
   }
 end
 
@@ -524,6 +525,52 @@ end
   local result, err = h.handler.fireCommandsList(steps(), devices, nil, {})
   check("outside a stop fireCommandsList still returns the first failure", result == nil and err == 503)
 end
+
+-- == Leave steps (#464) ======================================================
+-- Stock startActivity fires the enter list with account.protocols but the
+-- leave list without any (apihandler/activity.lua fireCommandsList calls),
+-- so a transport-64 device's sendIpCommand gets protocol=nil and ipmanager
+-- drops the command ("no matching plugin found") instead of rendering its
+-- ControlSection. IR/Bluetooth never read the protocol, so only network
+-- devices (Home Assistant, Android TV, webOS, ...) lost their end steps.
+-- The wrap must dispatch a protocols-less call with the account's protocols.
+
+ do
+  local h = openHarness({})
+  local accountProtocols = { ["4242"] = { name = "Melodious Home Assistant" } }
+  -- A start-like call hands the wrap the account's protocols.
+  h.handler.fireCommandsList(steps(), devices, nil, accountProtocols)
+  check("start: the protocols reach the stock send",
+    h.attempted[#h.attempted].protocols == accountProtocols)
+  -- The leave-like call (the only end step is an HA command) passes none.
+  local before = #h.attempted
+  h.handler.fireCommandsList({ { deviceId = "93945208", name = "run" } }, devices)
+  check("leave: an end step is dispatched with the start's protocols",
+    #h.attempted - before == 1 and h.attempted[before + 1].protocols == accountProtocols,
+    tostring(h.attempted[before + 1].protocols))
+ end
+
+ do
+  -- No start has handed protocols over yet: the account captured at config
+  -- load supplies them, and a fresh capture beats the cached table.
+  local h = openHarness({})
+  local cached = { ["1"] = { name = "stale" } }
+  local fresh = { ["2"] = { name = "fresh" } }
+  h.handler.fireCommandsList(steps(), devices, nil, cached)
+  h.reader.getAutomationConfiguration({}, { buttonMaps = {}, protocols = fresh })
+  local before = #h.attempted
+  h.handler.fireCommandsList({ { deviceId = "93945208", name = "run" } }, devices)
+  check("leave: the engine account's protocols win over the cached ones",
+    h.attempted[before + 1].protocols == fresh)
+ end
+
+ do
+  -- Nothing captured anywhere: still fires, with nil as stock handed it.
+  local h = openHarness({})
+  local result, err = h.handler.fireCommandsList({ { deviceId = "93945208", name = "run" } }, devices)
+  check("leave: with no protocols anywhere the step still runs",
+    result == true and err == 200 and h.attempted[1].protocols == nil)
+ end
 
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)
