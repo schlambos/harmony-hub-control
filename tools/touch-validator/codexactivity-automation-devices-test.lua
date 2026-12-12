@@ -1362,6 +1362,193 @@ do
   state._cleanup()
 end
 
+-- == Add back after removing the only lamp recreates LIGHTS/PLUGS (#506) =====
+-- remove() deletes empty LIGHTS and PLUGS groups; restore() used to read a
+-- nil global `deviceType` instead of device.type, crashing after it had
+-- already cleared the ignore record, so the lamp was neither ignored nor
+-- back in AutomationConfig.
+
+-- A crash inside restore() is reported as a failed restore instead of
+-- aborting the whole suite, so the old code fails these checks outright.
+local function restoreForTest(harness, id)
+  local ok, result = pcall(harness.restore, {deviceId = id})
+  if not ok then
+    return {ok = false, crashed = true, error = tostring(result)}
+  end
+  return result
+end
+
+do
+  local state, harness = makeHarness({
+    config = encodeJson({
+      id = "hub-1", enableXMPP = 1, unknownDevices = {}, scenes = {}, scenes2 = {}, programs = {},
+      gateways = { ["gw"] = { type = "hue", name = "Philips hue", status = "ok", udn = "gw" } },
+      devices = {
+        ["only"] = {
+          type = "lamp", name = "Only Lamp", gatewayId = "gw",
+          capabilities = { dimLevel = true },
+        },
+      },
+      groups = {
+        ["all-lamps-group"] = {
+          type = "lamp", groupType = "lamp", name = "LIGHTS", all = true, auto = true,
+          sceneIds = {}, deviceIds = { "only" },
+        },
+        ["all-plugs-group"] = {
+          type = "lamp", groupType = "plug", name = "PLUGS", all = true, auto = true,
+          sceneIds = {}, deviceIds = {},
+        },
+      },
+      maps = {},
+    }),
+  })
+  local res = harness.remove({deviceId = "only"})
+  local afterRemove = configOf(state.fs)
+  local ignoredBefore = state.fs[IGNORED_FILE]
+  check("506: removing the only lamp deletes LIGHTS and PLUGS",
+    res.ok == true and afterRemove.groups["all-lamps-group"] == nil and
+    afterRemove.groups["all-plugs-group"] == nil and
+    (ignoredOf(state.fs) or {}).only ~= nil,
+    tostring(res and res.error))
+
+  local restored = restoreForTest(harness, "only")
+  local back = configOf(state.fs)
+  local ignoredAfter = ignoredOf(state.fs)
+  check("506: add back after the groups were deleted succeeds",
+    restored.ok == true and restored.restored == true and
+    back.devices.only ~= nil and back.gateways.gw ~= nil and
+    (ignoredAfter == nil or ignoredAfter.only == nil),
+    tostring(restored and restored.error))
+  check("506: add back recreates LIGHTS and seats the lamp in it",
+    back.groups["all-lamps-group"] ~= nil and
+    back.groups["all-lamps-group"].name == "LIGHTS" and
+    back.groups["all-lamps-group"].groupType == "lamp" and
+    has(back.groups["all-lamps-group"].deviceIds, "only"))
+  check("506: add back recreates the PLUGS companion group",
+    back.groups["all-plugs-group"] ~= nil and
+    back.groups["all-plugs-group"].name == "PLUGS" and
+    back.groups["all-plugs-group"].groupType == "plug")
+  check("506: the restored lamp is back in the list as a normal device",
+    (function()
+      for _, device in ipairs(harness.list().devices or {}) do
+        if device.id == "only" then return device.ignored ~= true end
+      end
+      return false
+    end)())
+  state._cleanup()
+end
+
+-- A failure partway through a restore must leave the device ignored and the
+-- config untouched (#506): the ignore record used to be cleared before the
+-- failing work, so the device disappeared from both. Forcing an error in the
+-- group-recreation step is the exact shape of the crash.
+
+do
+  local state, harness = makeHarness({
+    config = encodeJson({
+      id = "hub-1", enableXMPP = 1, unknownDevices = {}, scenes = {}, scenes2 = {}, programs = {},
+      gateways = { ["gw"] = { type = "hue", name = "Philips hue", status = "ok", udn = "gw" } },
+      devices = {
+        ["only"] = {
+          type = "lamp", name = "Only Lamp", gatewayId = "gw",
+          capabilities = { dimLevel = true },
+        },
+      },
+      groups = {
+        ["all-lamps-group"] = {
+          type = "lamp", groupType = "lamp", name = "LIGHTS", all = true, auto = true,
+          sceneIds = {}, deviceIds = { "only" },
+        },
+        ["all-plugs-group"] = {
+          type = "lamp", groupType = "plug", name = "PLUGS", all = true, auto = true,
+          sceneIds = {}, deviceIds = {},
+        },
+      },
+      maps = {},
+    }),
+  })
+  harness.remove({deviceId = "only"})
+  local beforeConfig = state.fs["/data/resources/AutomationConfig.json"]
+  local beforeSaves = #state.saves
+  local beforeReloads = #state.reloads
+  harness.addToAutoGroup = function() error("forced mid-restore failure") end
+  local res = restoreForTest(harness, "only")
+  check("506 failure: a mid-restore error reports a failed restore",
+    res.ok == false and
+    string.find(tostring(res.error),
+      "could not restore the device into the home%-control configuration", 1) ~= nil and
+    string.find(tostring(res.error), "forced mid%-restore failure", 1) ~= nil,
+    tostring(res and res.error))
+  check("506 failure: the ignore record is intact",
+    (ignoredOf(state.fs) or {}).only ~= nil)
+  check("506 failure: AutomationConfig is unchanged",
+    state.fs["/data/resources/AutomationConfig.json"] == beforeConfig)
+  check("506 failure: nothing is saved or reloaded",
+    #state.saves == beforeSaves and #state.reloads == beforeReloads)
+  check("506 failure: the device is still listed as ignored",
+    (function()
+      for _, device in ipairs(harness.list().devices or {}) do
+        if device.id == "only" then return device.ignored == true end
+      end
+      return false
+    end)())
+  state._cleanup()
+end
+
+do
+  local state, harness = makeHarness({
+    config = fullConfigText(),
+    mapList = fullMapListText(),
+    activityList = activityListText(),
+  })
+  harness.remove({deviceId = "hue-lamp"})
+  state.failSaveNamed = "AutomationConfig"
+  local beforeConfig = state.fs["/data/resources/AutomationConfig.json"]
+  local beforeIgnored = state.fs[IGNORED_FILE]
+  local beforeReloads = #state.reloads
+  local res = restoreForTest(harness, "hue-lamp")
+  check("506 rollback: a failed restore reports the failure",
+    res.ok == false and res.rolledBack == true, tostring(res and res.error))
+  check("506 rollback: the ignore record is intact",
+    (ignoredOf(state.fs) or {})["hue-lamp"] ~= nil and
+    ignoredOf(state.fs)["hue-lamp"].name == "Living Room Lamp")
+  check("506 rollback: AutomationConfig is unchanged",
+    state.fs["/data/resources/AutomationConfig.json"] == beforeConfig)
+  check("506 rollback: the rollback reload is the only one",
+    #state.reloads == beforeReloads + 1)
+  check("506 rollback: the device is still listed as ignored",
+    (function()
+      for _, device in ipairs(harness.list().devices or {}) do
+        if device.id == "hue-lamp" then return device.ignored == true end
+      end
+      return false
+    end)())
+  state._cleanup()
+end
+
+-- The same all-or-nothing rule for the engine refusing the config_new reload.
+
+do
+  local state, harness = makeHarness({
+    config = fullConfigText(),
+    mapList = fullMapListText(),
+    activityList = activityListText(),
+  })
+  harness.remove({deviceId = "hue-lamp"})
+  state.failReloadOnce = true
+  local beforeConfig = state.fs["/data/resources/AutomationConfig.json"]
+  local beforeIgnored = state.fs[IGNORED_FILE]
+  local res = restoreForTest(harness, "hue-lamp")
+  check("506 rollback: a rejected reload rolls the restore back",
+    res.ok == false and res.rolledBack == true, tostring(res and res.error))
+  check("506 rollback: a rejected reload leaves the ignore record intact",
+    (ignoredOf(state.fs) or {})["hue-lamp"] ~= nil and
+    ignoredOf(state.fs)["hue-lamp"].name == "Living Room Lamp")
+  check("506 rollback: a rejected reload leaves AutomationConfig unchanged",
+    state.fs["/data/resources/AutomationConfig.json"] == beforeConfig)
+  state._cleanup()
+end
+
 io.open, os.remove, os.rename = realIoOpen, realOsRemove, realOsRename
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

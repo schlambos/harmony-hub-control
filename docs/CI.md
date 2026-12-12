@@ -86,7 +86,10 @@ present it needs a running Docker, and fails without one. `hal` is not
 running in it, so it shows nothing about IR, RF, Bluetooth or the LED.
 `lua-sandbox-globals` is the part of the same guard that does run in CI: it
 fails when `netservicestarter.lua` uses a global the engine's task sandbox
-does not provide (issue #362).
+does not provide (issue #362). `lua-payload-globals` applies the same scan to
+every payload Lua file, including `codexactivity.lua` and `codexmqtt.lua`,
+and fails on a read of any global the engine's `_G` does not provide and the
+file never assigns (issue #506).
 
 `engine-boot-webui` (`sh tools/engine-boot-test/run.sh --webui`) is the same
 boot plus the shipped MIPS `codex_webui` pointed at the real engine's 8088,

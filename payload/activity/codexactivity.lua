@@ -6120,7 +6120,8 @@ function remoteMapRepair.appendInitLog(message)
   -- RAM, capped, one rotation: on 6.18 every /cache write lands on mtd4, and
   -- an uncapped log there eventually fills the partition the hub boots from.
   local path = remoteMapRepair.INIT_LOG
-  if lfs and lfs.attributes then
+  local lfsOk, lfs = pcall(require, "lfs")
+  if lfsOk and type(lfs) == "table" and lfs.attributes then
     local size = lfs.attributes(path, "size")
     if size and size > remoteMapRepair.INIT_LOG_MAX_BYTES then
       os.remove(path .. ".1")
@@ -8708,15 +8709,15 @@ function remoteMapRepair.automationDevices.addToAutoGroup(config, device, id)
     config.groups = {}
   end
   local groupType = device.type
-  if string.find(deviceType, "sensor$") then
+  if string.find(groupType, "sensor$") then
     groupType = "sensor"
   end
-  if deviceType == "multi" then
+  if groupType == "multi" then
     -- A multidevice's group comes from its plugin (Hue passes "lamp"); with
     -- no recorded group left there is nothing sound to guess here.
     return
   end
-  if deviceType == "lamp" and type(device.capabilities) == "table" and
+  if groupType == "lamp" and type(device.capabilities) == "table" and
       not device.capabilities.dimLevel then
     groupType = "plug"
   end
@@ -9074,8 +9075,6 @@ function remoteMapRepair.automationDevices.restore(request)
     return {ok = false, localOnly = true, error = configError}
   end
 
-  -- Clear the record first, with the resource saves below rolled back
-  -- together with it, mirroring remove().
   local previousIgnoredRaw = readFile(harness.IGNORED_FILE)
   local ignored = {}
   for ignoredId, kept in pairs(ignoredLoaded) do
@@ -9083,14 +9082,10 @@ function remoteMapRepair.automationDevices.restore(request)
       ignored[ignoredId] = kept
     end
   end
-  local ignoredOk, ignoredError = harness.saveIgnored(ignored)
-  if not ignoredOk then
-    return {
-      ok = false,
-      localOnly = true,
-      error = "could not clear the recorded removal: " .. tostring(ignoredError)
-    }
-  end
+  -- The record is the only thing that keeps the bridge plugin from re-adding
+  -- the device, so it must survive every failure below. It is cleared only
+  -- after the device is back in AutomationConfig (restoreIgnored puts it
+  -- back if the write itself fails).
   local function restoreIgnored()
     if previousIgnoredRaw == nil then
       os.remove(harness.IGNORED_FILE)
@@ -9100,17 +9095,28 @@ function remoteMapRepair.automationDevices.restore(request)
     harness.ignoredRaw = nil
     harness.ignoredCache = nil
   end
+  local function clearIgnored()
+    local cleared, clearError = harness.saveIgnored(ignored)
+    if not cleared then
+      restoreIgnored()
+      return false, "could not clear the recorded removal: " .. tostring(clearError)
+    end
+    return true
+  end
 
   if not oldConfig then
     -- No AutomationConfig to put the device into; clearing the record is
     -- the whole restore, and the next discovery recreates the rest.
+    local cleared, clearError = clearIgnored()
+    if not cleared then
+      return {ok = false, localOnly = true, error = clearError}
+    end
     return {
       ok = true, localOnly = true, restored = true, reloaded = false,
       deviceId = id, name = name, removed = {}, references = {}, alsoClears = {}
     }
   end
   if resources.isAnySyncInProgress() then
-    restoreIgnored()
     return {
       ok = false,
       localOnly = true,
@@ -9124,79 +9130,92 @@ function remoteMapRepair.automationDevices.restore(request)
   local changed = not devicePresent and snapshot ~= nil
   local nextConfig = clone(oldConfig.resource)
   if changed then
-    if type(nextConfig.devices) ~= "table" then
-      nextConfig.devices = {}
-    end
-    local device = clone(snapshot)
-    nextConfig.devices[id] = device
-    -- The bridge entry goes back too when the removal took the last device
-    -- on it, so the plugin finds its gateway again at the next start.
-    local gatewayId = type(device.gatewayId) == "string" and device.gatewayId or
-      (type(entry.gatewayId) == "string" and entry.gatewayId or nil)
-    if gatewayId and type(entry.gateway) == "table" then
-      if type(nextConfig.gateways) ~= "table" then
-        nextConfig.gateways = {}
+    -- Build the whole restored config first: an error in here (a bad
+    -- snapshot, a group that cannot be recreated) must not cost the ignore
+    -- record, so the record is still cleared only after the save below.
+    local built, buildError = pcall(function()
+      if type(nextConfig.devices) ~= "table" then
+        nextConfig.devices = {}
       end
-      if type(nextConfig.gateways[gatewayId]) ~= "table" then
-        nextConfig.gateways[gatewayId] = clone(entry.gateway)
+      local device = clone(snapshot)
+      nextConfig.devices[id] = device
+      -- The bridge entry goes back too when the removal took the last device
+      -- on it, so the plugin finds its gateway again at the next start.
+      local gatewayId = type(device.gatewayId) == "string" and device.gatewayId or
+        (type(entry.gatewayId) == "string" and entry.gatewayId or nil)
+      if gatewayId and type(entry.gateway) == "table" then
+        if type(nextConfig.gateways) ~= "table" then
+          nextConfig.gateways = {}
+        end
+        if type(nextConfig.gateways[gatewayId]) ~= "table" then
+          nextConfig.gateways[gatewayId] = clone(entry.gateway)
+        end
       end
-    end
-    if device.type == "extScene" then
-      if type(nextConfig.scenes2) ~= "table" then
-        nextConfig.scenes2 = {}
-      end
-      if type(entry.scenes2) == "table" then
-        nextConfig.scenes2[id] = clone(entry.scenes2)
-      else
-        nextConfig.scenes2[id] = {name = name, type = "external"}
-      end
-      if type(nextConfig.programs) ~= "table" then
-        nextConfig.programs = {}
-      end
-      if type(entry.program) == "table" then
-        nextConfig.programs[id] = clone(entry.program)
-      else
-        nextConfig.programs[id] = {
-          activityId = id,
-          disabled = false,
-          devices = {id},
-          ["start-end-1"] = {
-            start = {[id] = {on = true}},
-            ["end"] = {[id] = {on = false}},
-            triggers = {}
+      if device.type == "extScene" then
+        if type(nextConfig.scenes2) ~= "table" then
+          nextConfig.scenes2 = {}
+        end
+        if type(entry.scenes2) == "table" then
+          nextConfig.scenes2[id] = clone(entry.scenes2)
+        else
+          nextConfig.scenes2[id] = {name = name, type = "external"}
+        end
+        if type(nextConfig.programs) ~= "table" then
+          nextConfig.programs = {}
+        end
+        if type(entry.program) == "table" then
+          nextConfig.programs[id] = clone(entry.program)
+        else
+          nextConfig.programs[id] = {
+            activityId = id,
+            disabled = false,
+            devices = {id},
+            ["start-end-1"] = {
+              start = {[id] = {on = true}},
+              ["end"] = {[id] = {on = false}},
+              triggers = {}
+            }
           }
-        }
+        end
       end
-    end
-    -- Its recorded group seats first, in the lists they were taken from;
-    -- a group that no longer exists falls back to the stock auto group.
-    local seated = false
-    if type(entry.groups) == "table" and type(nextConfig.groups) == "table" then
-      for _, seat in ipairs(entry.groups) do
-        if type(seat) == "table" and
-            (seat.field == "deviceIds" or seat.field == "sceneIds") then
-          local group = nextConfig.groups[tostring(seat.id or "")]
-          if type(group) == "table" then
-            if type(group[seat.field]) ~= "table" then
-              group[seat.field] = {}
-            end
-            local listed = false
-            for _, member in ipairs(group[seat.field]) do
-              if harness.sameId(member, id) then
-                listed = true
-                break
+      -- Its recorded group seats first, in the lists they were taken from;
+      -- a group that no longer exists falls back to the stock auto group.
+      local seated = false
+      if type(entry.groups) == "table" and type(nextConfig.groups) == "table" then
+        for _, seat in ipairs(entry.groups) do
+          if type(seat) == "table" and
+              (seat.field == "deviceIds" or seat.field == "sceneIds") then
+            local group = nextConfig.groups[tostring(seat.id or "")]
+            if type(group) == "table" then
+              if type(group[seat.field]) ~= "table" then
+                group[seat.field] = {}
               end
+              local listed = false
+              for _, member in ipairs(group[seat.field]) do
+                if harness.sameId(member, id) then
+                  listed = true
+                  break
+                end
+              end
+              if not listed then
+                table.insert(group[seat.field], id)
+              end
+              seated = true
             end
-            if not listed then
-              table.insert(group[seat.field], id)
-            end
-            seated = true
           end
         end
       end
-    end
-    if not seated then
-      harness.addToAutoGroup(nextConfig, device, id)
+      if not seated then
+        harness.addToAutoGroup(nextConfig, device, id)
+      end
+    end)
+    if not built then
+      return {
+        ok = false,
+        localOnly = true,
+        error = "could not restore the device into the home-control configuration: " ..
+          tostring(buildError)
+      }
     end
   end
   if not changed then
@@ -9247,7 +9266,6 @@ function remoteMapRepair.automationDevices.restore(request)
     "AutomationConfig", nextConfig, localEtag(), localHetag(), nil, configCurrent)
   if not saved then
     if stale then
-      restoreIgnored()
       return {ok = false, localOnly = true, deferred = true, error = saveError}
     end
     local restored = restoreResources()
@@ -9256,6 +9274,20 @@ function remoteMapRepair.automationDevices.restore(request)
       localOnly = true,
       rolledBack = restored and true or false,
       error = saveError
+    }
+  end
+  -- The device is in AutomationConfig now, so the record that kept the
+  -- bridge plugin from re-adding it can go. If that write fails, put the
+  -- config back too: a record left behind would sweep the restored device
+  -- out again on the next pass.
+  local cleared, clearError = clearIgnored()
+  if not cleared then
+    local restored = restoreResources()
+    return {
+      ok = false,
+      localOnly = true,
+      rolledBack = restored and true or false,
+      error = clearError
     }
   end
   local sent, reloaded = pcall(
