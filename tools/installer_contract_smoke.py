@@ -14,6 +14,12 @@ Subjects under test (repo root):
   [PS1 RUNTIME-OPTIONAL] coverage: a pwsh AST parse/param check that runs
   only when pwsh is installed; otherwise it is skipped and left to Main.
 
+* ``desktop/src/hub-update.js`` + ``desktop/src/hub-update/hub_update.sh``
+  -- desktop updater.
+  [PARITY] coverage: the same hub states reach the same decision with the
+  same numbers in all three installers (InstallerParityContract below);
+  the desktop suite and the hub-emu QA run the updater itself.
+
 Contract proven (Python behavioral):
   preflight-only stages candidates in a private /var/volatile/codex-install-*
   0700 tree (no mktemp), strict-MD5 verifies them, probes destinations with
@@ -82,6 +88,14 @@ FAKE_MQTT_PASSWORD = "fake-password-never-used"
 FAKE_STAGE = "/var/volatile/codex-install-fake01"
 FAKE_HANDOFF_STAMP = "20260101-000000"
 FAKE_EXISTING_GENERATION = "/data/codex-backups/webui-handoff-20251231-235959"
+
+
+# The hub runs these scripts under BusyBox ash. A Windows host has no POSIX
+# /bin/sh with hub paths, so those tests run on Linux and macOS only.
+POSIX_HUB_SHELL = unittest.skipUnless(
+    os.name == "posix",
+    "runs hub shell scripts (BusyBox ash) under a POSIX /bin/sh, not on Windows",
+)
 
 
 def load_installer_module():
@@ -2580,6 +2594,7 @@ class PythonInstallerFlash(unittest.TestCase):
         self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_multi(stdout, "extender_package bytes"), [])
 
+    @POSIX_HUB_SHELL
     def test_extender_scan_walks_folders_without_following_links(self):
         """[PYTHON BEHAVIORAL] the scan itself, run by a local sh on a copy of
         the tree: every regular file in every folder counts, hidden ones too,
@@ -3514,6 +3529,7 @@ class PythonInstallerSshKeyOnly(unittest.TestCase):
         self.assertNotIn(INST.SSH_KEY_ONLY_CONF, self.hub.fs)
 
 
+@POSIX_HUB_SHELL
 class HarmonyNgShellCommands(unittest.TestCase):
     """[SHELL] the scan and the backup+remove command, run by a real sh in a
     scratch root (hub paths relocated)."""
@@ -4147,6 +4163,7 @@ class PythonInstallerTwoScreen(unittest.TestCase):
         self.assertNotIn(("raw_read", INST.HAL_PATH), hub.events)
 
 
+@POSIX_HUB_SHELL
 class RcsLocalHalBoot(unittest.TestCase):
     """[SHELL BEHAVIORAL] the two hal blocks of rcS.local, run by /bin/sh in a
     scratch root with mount, md5sum, pidof and sleep stubbed: which copy gets
@@ -4507,6 +4524,7 @@ run_rcs
         out = out_log.read_text() if out_log.exists() else ""
         return subprocess.CompletedProcess(["/bin/sh"], rc, out, "")
 
+    @POSIX_HUB_SHELL
     def test_real_rcs_local_with_melodious_off_invokes_zero_codex_and_zero_bind_mounts(self):
         root = self._make_boot_root()
         (root / "etc/melodious-off").write_text("off 20261111-120000\n")
@@ -4561,6 +4579,7 @@ run_rcs
         self.assertIn("init.sh ", inv_on)
         self.assertIn("bin/codex_webui 8080", inv_on, done_on.stdout + "\nLOG:\n" + (root / "var/volatile/codex-init.log").read_text())
 
+    @POSIX_HUB_SHELL
     def test_defense_in_depth_scripts_and_lua_plugins_honor_melodious_off(self):
         root = Path(tempfile.mkdtemp(prefix="did-off-"))
         self.addCleanup(shutil.rmtree, root, True)
@@ -5135,6 +5154,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
                 self.assertIn(needle, err)
                 self.assertEqual(self.hosts_contacted, [])
 
+    @POSIX_HUB_SHELL
     def test_experimental_banner_prints_and_noninteractive_requires_ack(self):
         """[PYTHON BEHAVIORAL] --turn-off/--turn-on print the EXPERIMENTAL
         banner before any action; non-interactive runs refuse without
@@ -5206,6 +5226,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
                     self.assertIn(INST.MELODIOUS_OFF_REFUSAL, stderr)
                     self.assertEqual([e for e in hub.events if e[0] == "persistent_write"], [])
 
+    @POSIX_HUB_SHELL
     def test_turn_off_preflight_only_checks_all_gates_and_mutates_nothing(self):
         before = self.tree.snapshot()
         code, out, err = self.run_cli("--turn-off", "--preflight-only", "--no-prompt")
@@ -5218,6 +5239,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertEqual(self.tree.snapshot(), before)
         self.assertEqual(self.ports_waited, [])
 
+    @POSIX_HUB_SHELL
     def test_turn_off_current_hub_writes_only_marker_restores_wan_and_verifies_reboot(self):
         before = self.tree.snapshot()
         code, out, err = self.run_cli("--turn-off", "--no-prompt", "--i-understand-experimental")
@@ -5263,6 +5285,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(self.tree.snapshot(), before)
 
+    @POSIX_HUB_SHELL
     def test_bootstrap_older_install_updates_gate_scripts_and_prunes_handoffs(self):
         # Simulate pre-single-state rcS.local and netservicestarter.lua without /etc/melodious-off,
         # plus 3 existing webui-handoff backups so pruning to HANDOFF_KEEP=3 runs.
@@ -5281,6 +5304,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertIn(b"/etc/melodious-off", self.tree.read("/opt/luaworks/tasks/connectserver/netservicestarter.lua"))
         self.assertTrue(self.tree.exists("/etc/melodious-off"))
 
+    @POSIX_HUB_SHELL
     def test_false_success_prevented_on_no_reboot_or_any_surviving_component(self):
         # 1. Reboot did not happen (boot_id/btime/uptime unchanged).
         self.tree.reboot_noops = True
@@ -5310,6 +5334,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
                 self.assertEqual(code, 1, expected_reason)
                 self.assertIn(expected_reason, err)
 
+    @POSIX_HUB_SHELL
     def test_duplicate_remote_gate_refuses_noscreen_dups_and_warns_two_screen(self):
         # Two Smart Controls (16414) -> refused without --force, allowed with --force.
         self.tree.rf_reply = RF_INFO_TWO_SMART
@@ -5334,6 +5359,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertEqual(code_s, 0, err_s or out_s)
         self.assertIn("EquadID 16417, slots 1, 2", out_s)
 
+    @POSIX_HUB_SHELL
     def test_wifi_survival_gate_reconnects_wifi_off_and_switches_from_wired_ip(self):
         # 1. Pristine wpa_supplicant.conf without network={ -> refused unless --force.
         self.tree.put("/etc/wpa_supplicant.conf", "ctrl_interface=/var/run/wpa_supplicant\n")
@@ -5369,6 +5395,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         verify_hosts = [h for h, cmd in self.hosts_contacted if "verify-off" in cmd]
         self.assertEqual(verify_hosts, ["192.0.2.10"])
 
+    @POSIX_HUB_SHELL
     def test_fresh_hub_local_account_and_unprovisioned_refused_unless_force(self):
         # #130 local account
         self.tree.put("/data/luaworks/provision/preferences", LOCAL_PREFS_JSON)
@@ -5390,6 +5417,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertIn("WARNING:", out_f)
         self.assertTrue(self.tree.exists("/etc/melodious-off"))
 
+    @POSIX_HUB_SHELL
     def test_hardened_ssh_survival_checks_never_bypassed_by_force(self):
         # 1. Missing authorized_keys or whitespace-only authorized_keys
         self.tree.put("/home/root/.ssh/authorized_keys", "   \n")
@@ -5415,6 +5443,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertEqual(code4, 1)
         self.assertIn("dropbear_rsa_host_key", err4)
 
+    @POSIX_HUB_SHELL
     def test_turn_on_checks_hal_load_unlinks_markers_and_verifies_reboot(self):
         # Turn off first.
         code_off, out_off, err_off = self.run_cli("--turn-off", "--no-prompt", "--i-understand-experimental")
@@ -6564,6 +6593,175 @@ class PowerShellRuntimeSequential452(unittest.TestCase):
         self.assertEqual(r["events"], [f"nospace {self.N}", f"rm {self.N}.codex-new", "prune",
                                        f"cp {self.N}", f"mv {self.N}"])
         self.assertEqual(r["tier2"], [])
+
+
+HUB_UPDATE_JS = REPO_ROOT / "desktop/src/hub-update.js"
+HUB_UPDATE_SH = REPO_ROOT / "desktop/src/hub-update/hub_update.sh"
+
+
+def _eval_product(text: str, pattern: str) -> int:
+    """Evaluate a `N * M * ...` integer constant matched by pattern."""
+    match = re.search(pattern, text)
+    assert match, f"constant not found: {pattern}"
+    value = 1
+    for part in match.group(1).split("*"):
+        value *= int(part.strip())
+    return value
+
+
+class InstallerParityContract(unittest.TestCase):
+    """[PARITY] The same hub state reaches the same decision, with the same
+    numbers, in the Python installer, the PowerShell installer and the
+    desktop updater (hub-update.js placement plus hub_update.sh).
+
+    The Python installer runs for real against the fake hub. PowerShell
+    and the desktop shell script are checked structurally: the placement
+    formulas and every number in them must match the Python ones, so a
+    state the behavioral scenarios below decide one way cannot be
+    decided another way by an installer whose formula drifted. The
+    desktop updater's on-hub refusals carry the same measured numbers in
+    their RESULT text (hub-update.test.mjs covers that path against a
+    fake hub in the desktop suite, and the hub-emu QA covers it against
+    the pinned MIPS backend).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ps1 = INSTALLER_PS1.read_text(encoding="utf-8")
+        cls.js = HUB_UPDATE_JS.read_text(encoding="utf-8")
+        cls.sh = HUB_UPDATE_SH.read_text(encoding="utf-8")
+
+    def _preflight(self, **hub_attrs):
+        hub = FakeHub()
+        prime_upgrade_hub(hub)
+        for name, value in hub_attrs.items():
+            setattr(hub, name, value)
+        harness = InstallerHarness(hub)
+        self.addCleanup(harness.close)
+        return harness.run(harness.base_argv("--preflight-only"))
+
+    def test_same_hub_state_same_decision(self):
+        """[PARITY] (==) four hub states, four decisions, through the real
+        Python planner: plenty -> ram staging; RAM short -> /cache flash;
+        RAM and /cache both short -> refused as BLOCKED_ROLLBACK_CAPACITY
+        with nothing uploaded; flash short -> BLOCKED_CAPACITY."""
+        # Plenty of everything: RAM staging, allowed.
+        code, stdout, _ = self._preflight()
+        self.assertEqual(code, 0, stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        self.assertEqual(kv_value(stdout, "stage_placement"), "ram")
+
+        # 1 MiB usable RAM, /cache available: cache staging, allowed.
+        code, stdout, _ = self._preflight(ram_free_kb=1024)
+        self.assertEqual(code, 0, stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        self.assertEqual(kv_value(stdout, "stage_placement"), "cache")
+
+        # 1 MiB usable RAM and no /cache answer: even one file with its
+        # rollback copy, the handoff budget and the 4 MiB margin does not
+        # fit, so the decision is refuse and nothing is uploaded.
+        code, stdout, _ = self._preflight(ram_free_kb=1024, cache_available_bytes=None)
+        self.assertEqual(code, 2, stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ROLLBACK_CAPACITY)
+
+        # Flash short of what the install needs: refused on capacity.
+        code, stdout, _ = self._preflight(available_bytes=50_000)
+        self.assertEqual(code, 2, stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
+
+    def test_placement_numbers_match_across_all_installers(self):
+        """[PARITY] RAM margin, flash margin, handoff budget and the /cache
+        reserve are the same numbers in install_webui.py, install_webui.ps1,
+        desktop/src/hub-update.js and desktop/src/hub-update/hub_update.sh."""
+        self.assertEqual(INST.RAM_MARGIN_BYTES, 4 * 1024 * 1024)
+        self.assertEqual(_eval_product(self.ps1, r"\$RamMarginBytes\s*=\s*([\d\s\*]+)"), INST.RAM_MARGIN_BYTES)
+        self.assertEqual(_eval_product(self.js, r"RAM_MARGIN_BYTES\s*=\s*([\d\s\*]+)"), INST.RAM_MARGIN_BYTES)
+        # hub_update.sh counts the margin in kB (4096) at apply time, after
+        # the desktop app has already placed the stage with the full formula.
+        sh_margin = re.search(r"ram_need=\$\(\(need / 1024 \+ (\d+)\)\)", self.sh)
+        self.assertIsNotNone(sh_margin, "hub_update.sh RAM margin check")
+        self.assertEqual(int(sh_margin.group(1)) * 1024, INST.RAM_MARGIN_BYTES)
+
+        self.assertEqual(INST.FLASH_MARGIN_BYTES, 128 * 1024)
+        self.assertEqual(INST.FLASH_MARGIN_PERCENT, 10)
+        self.assertEqual(_eval_product(self.ps1, r"\$FlashMarginBytes\s*=\s*([\d\s\*]+)"), INST.FLASH_MARGIN_BYTES)
+        self.assertEqual(_eval_product(self.js, r"FLASH_MARGIN_BYTES\s*=\s*([\d\s\*]+)"), INST.FLASH_MARGIN_BYTES)
+        self.assertEqual(int(re.search(r"FLASH_MARGIN_BYTES=(\d+)", self.sh).group(1)), INST.FLASH_MARGIN_BYTES)
+        self.assertEqual(int(re.search(r"\$FlashMarginPercent\s*=\s*(\d+)", self.ps1).group(1)), INST.FLASH_MARGIN_PERCENT)
+        self.assertEqual(int(re.search(r"FLASH_MARGIN_PERCENT\s*=\s*(\d+)", self.js).group(1)), INST.FLASH_MARGIN_PERCENT)
+        self.assertEqual(int(re.search(r"FLASH_MARGIN_PERCENT=(\d+)", self.sh).group(1)), INST.FLASH_MARGIN_PERCENT)
+        # The margin formula itself: bytes + estimate * percent / 100, floored.
+        self.assertIn("FLASH_MARGIN_BYTES + estimate * FLASH_MARGIN_PERCENT // 100", INST_SOURCE)
+        self.assertIn("$FlashMarginBytes + [Math]::Floor($Estimate * $FlashMarginPercent / 100)", self.ps1)
+        self.assertIn("FLASH_MARGIN_BYTES + Math.floor((estimate * FLASH_MARGIN_PERCENT) / 100)", self.js)
+
+        self.assertEqual(INST.HANDOFF_BUDGET_BYTES, 256 * 1024)
+        self.assertEqual(_eval_product(self.ps1, r"\$HandoffBudgetBytes\s*=\s*([\d\s\*]+)"), INST.HANDOFF_BUDGET_BYTES)
+        self.assertEqual(_eval_product(self.js, r"HANDOFF_BYTES\s*=\s*([\d\s\*]+)"), INST.HANDOFF_BUDGET_BYTES)
+        self.assertEqual(int(re.search(r"HANDOFF_BUDGET=(\d+)", self.sh).group(1)), INST.HANDOFF_BUDGET_BYTES)
+        self.assertEqual(int(re.search(r"HANDOFF_KEEP=(\d+)", self.sh).group(1)), 3)
+
+        self.assertEqual(INST.CACHE_MIN_FREE_BYTES, 1024 * 1024)
+        self.assertEqual(_eval_product(self.ps1, r"\$CacheMinFreeBytes\s*=\s*([\d\s\*]+)"), INST.CACHE_MIN_FREE_BYTES)
+        self.assertEqual(_eval_product(self.js, r"CACHE_MIN_FREE_BYTES\s*=\s*([\d\s\*]+)"), INST.CACHE_MIN_FREE_BYTES)
+
+        self.assertEqual(INST.BACKUP_KEEP, 3)
+        self.assertEqual(int(re.search(r"\$BackupKeep\s*=\s*(\d+)", self.ps1).group(1)), INST.BACKUP_KEEP)
+        self.assertEqual(INST.LOW_FLASH_KEEP, 1)
+        self.assertEqual(int(re.search(r"\$LowFlashKeep\s*=\s*(\d+)", self.ps1).group(1)), INST.LOW_FLASH_KEEP)
+
+    def test_placement_formulas_match(self):
+        """[PARITY] fits_ram / fits_cache / placementFor are the same
+        formulas with the same operands in all three decision makers."""
+        self.assertIn(
+            "self.ram_free_bytes >= staged + rollback + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES",
+            INST_SOURCE,
+        )
+        self.assertIn(
+            "self.cache_avail >= cache_bytes + flash_margin(cache_bytes) + CACHE_MIN_FREE_BYTES",
+            INST_SOURCE,
+        )
+        self.assertIn(
+            "$RamFreeBytes -ge ($Staged + $Rollback + $HandoffBudgetBytes + $RamMarginBytes)",
+            self.ps1,
+        )
+        self.assertIn(
+            "$CacheAvail -ge ($CacheBytes + (Get-FlashMargin $CacheBytes) + $CacheMinFreeBytes)",
+            self.ps1,
+        )
+        self.assertIn(
+            "memfreeBytes >= staged + rollback + HANDOFF_BYTES + RAM_MARGIN_BYTES",
+            self.js,
+        )
+        self.assertIn(
+            "cacheAvail >= onFlash + flashMargin(onFlash) + CACHE_MIN_FREE_BYTES",
+            self.js,
+        )
+        # Batching when neither fits exists in all three decision makers.
+        self.assertIn("plan_placement", INST_SOURCE)
+        self.assertIn("function Set-Placement(", self.ps1)
+        self.assertIn("function planBatches(", self.js)
+        # And on the hub, hub_update.sh refuses with the measured numbers
+        # rather than a bare verdict word.
+        self.assertIn('result nothing-changed "The hub doesn\'t have enough free memory for a safe update (${free} kB free, ${ram_need} kB needed). Nothing changed."', self.sh)
+        self.assertIn("stage_on_flash", self.sh)
+
+    def test_verdict_tokens_match(self):
+        """[PARITY] the terminal verdict tokens are byte-identical between
+        the Python and PowerShell installers; the desktop updater reports
+        the same refusals as RESULT lines (nothing-changed) with the
+        numbers in the text the app shows."""
+        for token in (
+            INST.VERDICT_ALLOWED,
+            INST.VERDICT_CAPACITY,
+            INST.VERDICT_ROLLBACK_CAPACITY,
+            INST.VERDICT_CONFIG_UNCERTAIN,
+            INST.VERDICT_VALIDATION,
+        ):
+            self.assertIn(token, self.ps1, token)
+        self.assertIn("result nothing-changed", self.sh)
+        self.assertIn("result refused", self.sh)
+        self.assertIn("result rolled-back", self.sh)
 
 
 if __name__ == "__main__":
