@@ -138,6 +138,12 @@ param(
 $ErrorActionPreference = "Stop"
 
 $StagePrefix = "/var/volatile/codex-install-"
+# #453: a 32 MB hub cannot hold the staged candidates and the rollback copies
+# in RAM, and it stalls when /var/volatile fills. /cache is the stock mtd5
+# jffs2 partition (the hub's own crash logs live there and Melodious already
+# writes /cache/bin); it is not the install's /data flash budget.
+$CachePath = "/cache"
+$CacheStagePrefix = "/cache/codex-install-"
 $HandoffRoot = "/data/codex-backups"
 $HandoffBudgetBytes = 256 * 1024
 $HandoffKeep = 3
@@ -1533,6 +1539,15 @@ $RollbackTotal = 0
 $StagedTotal = 0
 $RamFreeBytes = 0
 $RamRequiredBytes = 0
+# #453: where the candidates and the rollback copies are staged ("ram" under
+# /var/volatile, or "cache" on the mtd5 flash) and the numbers behind it.
+$WorkRoot = ""
+$StagePlacement = "ram"
+$CacheAvail = $null
+$CacheTotal = 0
+$CacheNote = ""
+$PlacementShortfall = 0
+$PlacementReason = ""
 $Verdict = $VerdictValidation
 $VerdictReasons = [System.Collections.ArrayList]::new()
 $Generations = @{ handoff = 0; resource = 0; settings = 0; update = 0 }
@@ -1939,17 +1954,106 @@ function New-StagingTree() {
     $out = (Invoke-Remote "mkdir $q && chmod 700 $q && echo $q" $null 30000).Trim()
     if ($out -cne $stage) { throw "staging tree creation echoed '$out', expected '$stage'" }
     $script:Stage = $stage
+    $script:WorkRoot = $stage
     KV "staging_dir=$stage"
     Info "mode=0700 owner-only volatile staging; deleted before exit unless rollback needs it"
 }
 
+function New-CacheStagingTree() {
+    # The same private 0700 tree on /cache flash, for a RAM-short hub (#453).
+    Step "Creating private staging tree on flash (/cache)"
+    $root = $CacheStagePrefix + (New-StageSuffix)
+    if ($root -cnotmatch '^/cache/codex-install-[0-9a-z]+$') { throw "unsafe staging path: $root" }
+    $q = Remote-Quote $root
+    $out = (Invoke-Remote "mkdir $q && chmod 700 $q && echo $q" $null 30000).Trim()
+    if ($out -cne $root) { throw "staging tree creation echoed '$out', expected '$root'" }
+    $script:WorkRoot = $root
+    $script:StagePlacement = "cache"
+    KV "staging_dir_flash=$root"
+    Info "mode=0700 owner-only staging on /cache flash; removed when the install ends"
+}
+
+function Measure-Cache() {
+    # Free flash on /cache (mtd5), where a RAM-short hub stages instead.
+    $script:CacheAvail = $null
+    $script:CacheTotal = 0
+    if (-not $FlashHelperRemote) { $script:CacheNote = "no flash probe was staged"; return }
+    $r = Invoke-RemoteRc "$(Remote-Quote $FlashHelperRemote) $CachePath" $null 30000
+    $re = '(?m)^flash type=(0x[0-9a-f]+) total_bytes=(\d+) free_bytes=(\d+) avail_bytes=(\d+) path=(\S+)\s*$'
+    if ($r.Code -ne 0 -or $r.Out -cnotmatch $re -or $Matches[5] -cne $CachePath) {
+        $why = ($r.Err + $r.Out).Trim()
+        if ($why.Length -gt 120) { $why = $why.Substring(0, 120) }
+        if (-not $why) { $why = "exit $($r.Code)" }
+        $script:CacheNote = "the flash probe didn't answer for $CachePath ($why)"
+        return
+    }
+    $total = [long]$Matches[2]
+    $avail = [long]$Matches[4]
+    if ($total -lt 1048576 -or $total -gt 64 * 1048576 -or $avail -gt $total) {
+        $script:CacheNote = "the flash probe reported an unlikely /cache size (total $total, available $avail)"
+        return
+    }
+    $script:CacheTotal = $total
+    $script:CacheAvail = $avail
+    $script:CacheNote = ""
+}
+
+function Get-PlacementCosts($Cands) {
+    # (staged bytes, rollback bytes, flash bytes on /cache) for a set of files.
+    $staged = [long]0; $rollback = [long]0; $cache = [long]0
+    foreach ($cand in $Cands) {
+        $staged += [long]$cand.Bytes
+        $old = [long]0
+        if ($Probe.Contains($cand.Dest)) { $old = [long]$Probe[$cand.Dest]["size"] }
+        if ($cand.Action -eq "replace") {
+            $rollback += $old
+            $cache += [long][Math]::Floor($cand.FlashBytes * $old / [Math]::Max($cand.Bytes, 1))
+        }
+        if (-not $cand.LinkSource) { $cache += [long]$cand.FlashBytes }
+    }
+    return @($staged, $rollback, $cache)
+}
+
+function Test-FitsRam([long]$Staged, [long]$Rollback) {
+    return $RamFreeBytes -ge ($Staged + $Rollback + $HandoffBudgetBytes + $RamMarginBytes)
+}
+
+function Test-FitsCache([long]$CacheBytes) {
+    if ($null -eq $CacheAvail) { return $false }
+    return $CacheAvail -ge ($CacheBytes + (Get-FlashMargin $CacheBytes))
+}
+
+function Set-Placement() {
+    # Where the candidates and the rollback copies are staged (#453): RAM as
+    # before, else /cache flash, which costs the hub no memory at all. A file
+    # that fits nowhere is refused here, before anything is written. (The
+    # PowerShell installer does not batch: it refuses instead.)
+    $script:PlacementShortfall = 0
+    $script:PlacementReason = ""
+    $active = @(Get-ActiveCandidates)
+    if ($active.Count -eq 0) { $script:StagePlacement = "ram"; return }
+    $costs = Get-PlacementCosts $active
+    $staged = $costs[0]; $rollback = $costs[1]; $cache = $costs[2]
+    if (Test-FitsRam $staged $rollback) { $script:StagePlacement = "ram"; return }
+    if (Test-FitsCache ($cache + $HandoffBudgetBytes)) { $script:StagePlacement = "cache"; return }
+    $ramNeed = $staged + $rollback + $HandoffBudgetBytes + $RamMarginBytes
+    $cacheNeed = $cache + $HandoffBudgetBytes + (Get-FlashMargin ($cache + $HandoffBudgetBytes))
+    $script:PlacementShortfall = [Math]::Max(1, $ramNeed - $RamFreeBytes)
+    $cacheFree = "unknown"
+    if ($null -ne $CacheAvail) { $cacheFree = "$CacheAvail" }
+    $script:PlacementReason = "this update needs $ramNeed bytes of RAM ($staged staged + $rollback rollback + $HandoffBudgetBytes handoff + $RamMarginBytes margin; $RamFreeBytes usable) or $cacheNeed bytes of /cache flash ($cacheFree free)"
+}
+
 function Send-CandidatesToStage() {
     Step "Uploading candidates to staging"
-    for ($i = 0; $i -lt $Candidates.Count; $i++) {
-        $cand = $Candidates[$i]
+    # Only the files that change are uploaded (#453): an unchanged candidate
+    # never takes a byte of the hub's RAM.
+    $active = @(Get-ActiveCandidates)
+    for ($i = 0; $i -lt $active.Count; $i++) {
+        $cand = $active[$i]
         $name = "{0:D2}-{1}" -f $i, ($cand.Dest.Split('/')[-1])
         $cand.StagedName = $name
-        $remote = "$Stage/$name"
+        $remote = "$WorkRoot/$name"
         $command = "cat > $(Remote-Quote $remote) && chmod 600 $(Remote-Quote $remote)"
         $timeout = [Math]::Max(90000, 45000 + [int]($cand.Bytes / 12) )
         Invoke-Remote $command (Get-CandidateData $cand) $timeout | Out-Null
@@ -2000,10 +2104,10 @@ function Test-StagedMd5() {
     $md5Re = '^[0-9a-f]{32}  .+$'
     $entries = @{}
     $paths = @()
-    foreach ($cand in $Candidates) {
+    foreach ($cand in (Get-ActiveCandidates)) {
         if ($cand.Sensitive) { continue }
-        $entries["$Stage/$($cand.StagedName)"] = $cand.Md5
-        $paths += Remote-Quote "$Stage/$($cand.StagedName)"
+        $entries["$WorkRoot/$($cand.StagedName)"] = $cand.Md5
+        $paths += Remote-Quote "$WorkRoot/$($cand.StagedName)"
     }
     $out = Invoke-Remote ("md5sum " + ($paths -join " ")) $null 120000
     $seen = @{}
@@ -2023,9 +2127,9 @@ function Test-StagedMd5() {
     }
     # Sensitive candidates: verify but never print the digest. Require
     # exactly one matched line per expected path; a short response fails.
-    foreach ($cand in $Candidates) {
+    foreach ($cand in (Get-ActiveCandidates)) {
         if (-not $cand.Sensitive) { continue }
-        $remote = "$Stage/$($cand.StagedName)"
+        $remote = "$WorkRoot/$($cand.StagedName)"
         $r = Invoke-RemoteRc ("md5sum " + (Remote-Quote $remote)) $null 60000
         if ($r.Code -ne 0) { throw "staged sensitive candidate failed md5 verification: $($cand.Dest)" }
         $matched = 0
@@ -2778,9 +2882,9 @@ function Get-HandoffEstimate() {
 function Set-Verdict() {
     if ($Verdict -eq $VerdictConfigUncertain) { return }
     $credit = Get-LegacyCredit
-    if ($RamFreeBytes -lt $RamRequiredBytes) {
+    if ($PlacementShortfall -gt 0) {
         $script:Verdict = $VerdictRollbackCapacity
-        $VerdictReasons.Add("free RAM $RamFreeBytes < rollback copies + margin $RamRequiredBytes") | Out-Null
+        $VerdictReasons.Add($PlacementReason) | Out-Null
     } elseif ((Get-FlashShortfall $credit) -gt 0 -and -not $SkipFlashCheck) {
         $script:Verdict = $VerdictCapacity
         $script:CapacityStage = "preflight"
@@ -2853,6 +2957,11 @@ function Show-PreflightReport() {
     KV "rollback_total_bytes=$RollbackTotal"
     KV "staged_total_bytes=$StagedTotal"
     KV "ram_free_bytes=$RamFreeBytes"
+    $cacheFree = "unknown"
+    if ($null -ne $CacheAvail) { $cacheFree = "$CacheAvail" }
+    KV "cache_free_bytes=$cacheFree"
+    KV "stage_placement=$StagePlacement"
+    if ($PlacementShortfall -gt 0) { KV "placement_shortfall_bytes=$PlacementShortfall" }
     KV "ram_required_bytes=$RamRequiredBytes"
     KV "flash_required_bytes=$FlashRequired"
     KV "install_mode=$InstallMode"
@@ -3002,11 +3111,12 @@ function Add-RollbackCopies() {
     $md5Re = '^[0-9a-f]{32}  .+$'
     # Build rollback records in candidate install order (replaces and creates
     # interleaved) so reverse-order rollback is true reverse install order.
-    for ($i = 0; $i -lt $Candidates.Count; $i++) {
-        $cand = $Candidates[$i]
+    $active = @(Get-ActiveCandidates)
+    for ($i = 0; $i -lt $active.Count; $i++) {
+        $cand = $active[$i]
         if ($cand.Action -eq "replace") {
             $state = $Probe[$cand.Dest]
-            $rb = "$Stage/rb-{0:D2}-{1}" -f $i, ($cand.Dest.Split('/')[-1])
+            $rb = "$WorkRoot/rb-{0:D2}-{1}" -f $i, ($cand.Dest.Split('/')[-1])
             $cmd = "cp -p $(Remote-Quote $cand.Dest) $(Remote-Quote $rb) && chmod 600 $(Remote-Quote $rb) && md5sum $(Remote-Quote $rb)"
             $out = Invoke-Remote $cmd $null 90000
             $last = ($out.Trim() -split "`n")[-1].Trim()
@@ -3188,7 +3298,7 @@ function Write-NewCopies() {
         $new = $cand.Dest + $NewSuffix
         $NewCopies.Add($new) | Out-Null
         if ($cand.LinkSource -and (Add-NewCopyLink $cand $new)) { continue }
-        $cmd = "cp $(Remote-Quote "$Stage/$($cand.StagedName)") $(Remote-Quote $new) && " +
+        $cmd = "cp $(Remote-Quote "$WorkRoot/$($cand.StagedName)") $(Remote-Quote $new) && " +
             "chmod $(Remote-Quote $cand.Mode) $(Remote-Quote $new) && md5sum $(Remote-Quote $new)"
         $r = Invoke-RemoteRc $cmd $null 180000
         $last = ($r.Out.Trim() -split "`n")[-1].Trim()
@@ -3245,7 +3355,7 @@ function Write-NewCopy($Cand, [string]$New) {
     if ($Cand.LinkSource) {
         if (Add-NewCopyLink $Cand $New) { return "" }
     }
-    $cmd = "cp $(Remote-Quote "$Stage/$($Cand.StagedName)") $(Remote-Quote $New) && " +
+    $cmd = "cp $(Remote-Quote "$WorkRoot/$($Cand.StagedName)") $(Remote-Quote $New) && " +
         "chmod $(Remote-Quote $Cand.Mode) $(Remote-Quote $New) && md5sum $(Remote-Quote $New)"
     $r = Invoke-RemoteRc $cmd $null 180000
     $last = ($r.Out.Trim() -split "`n")[-1].Trim()
@@ -3473,13 +3583,17 @@ function Invoke-Rollback([string]$Trigger) {
 function Remove-StagingTree() {
     if (-not $Stage -or $script:PreserveStage) { return }
     Step "Cleaning owned staging tree"
-    $r = Invoke-RemoteRc ("rm -rf " + (Remote-Quote $Stage)) $null 60000
-    if ($r.Code -ne 0) {
-        Info "warning: could not remove staging tree ${Stage}: $($r.Out.Trim())"
-    } else {
-        KV "staging_removed=$Stage"
-        $script:Stage = ""
+    foreach ($path in @($Stage, $WorkRoot) | Select-Object -Unique) {
+        if (-not $path) { continue }
+        $r = Invoke-RemoteRc ("rm -rf " + (Remote-Quote $path)) $null 60000
+        if ($r.Code -ne 0) {
+            Info "warning: could not remove staging tree ${path}: $($r.Out.Trim())"
+        } else {
+            KV "staging_removed=$path"
+        }
     }
+    $script:Stage = ""
+    $script:WorkRoot = ""
 }
 
 # ---------------------------------------------------------------- finish
@@ -4037,16 +4151,19 @@ trap {
 
 Get-HarmonyNgLeftovers
 New-StagingTree
-Send-CandidatesToStage
 Send-FlashHelper
-Test-StagedMd5
 
 if (-not $PreflightOnly) { Remove-HarmonyNgLinks }
 Invoke-DestinationProbe
 Set-UpgradeGates
 Set-DropbearLink
+# #453: RAM is measured, and where the candidates and the rollback copies are
+# staged is chosen, before a single candidate byte is uploaded. The old order
+# uploaded every candidate into /var/volatile first and only then checked RAM,
+# which is how a 32 MB hub stalled mid-upload.
 Get-RamStatus
 Measure-Flash
+Measure-Cache
 Get-RootToolLeftovers
 Get-ExtenderPackage
 
@@ -4072,6 +4189,7 @@ if (-not $PreflightOnly -and $PlanNeedsPrune) {
     Remove-PruneToOne
     Build-Plans
 }
+Set-Placement
 Set-Verdict
 Show-PreflightReport
 
@@ -4105,6 +4223,11 @@ if ((Get-ActiveCandidates).Count -eq 0) {
 
 if (-not $NoApplyCloudRestart) { Read-LoadedModules }
 try {
+    # #453: the candidates and the rollback copies go to the placement the
+    # preflight chose: RAM, or /cache flash on a hub that has no room for them.
+    if ($StagePlacement -eq "cache") { New-CacheStagingTree } else { $script:WorkRoot = $Stage }
+    Send-CandidatesToStage
+    Test-StagedMd5
     Add-RollbackCopies
     if ($InstallMode -eq "sequential" -and -not $HandoffOnFlash) {
         New-HandoffRam

@@ -260,6 +260,63 @@ function friendlySshError(err) {
   return msg;
 }
 
+/** One private staging folder: in RAM (/var/volatile) or on flash (/cache). */
+async function makeStage(ssh, root) {
+  const made = (await ssh(
+    `S=${root}/codex-update-$(date +%s)-$$; umask 077; ` +
+    `mkdir -p ${root} && [ "$(cd -P ${root} && pwd -P)" = ${root} ] && ` +
+    'mkdir "$S" && (mkdir "$S/files" || { rm -rf "$S"; exit 1; }) && echo "$S"'
+  )).trim();
+  if (!new RegExp(`^${root}/codex-update-\\d+(-\\d+)?$`).test(made)) throw new HubUpdateError(`Unexpected staging folder: ${made}`);
+  return made;
+}
+
+// #453: what a 32 MB hub must be able to hold. RAM keeps 4 MiB spare (as
+// install_webui.py's RAM_MARGIN_BYTES and hub_update.sh's check do) on top of
+// the staged files, the rollback copies and the handoff backup; /cache flash
+// keeps the jffs2 margin on top of what the files take there.
+const RAM_MARGIN_BYTES = 4 * 1024 * 1024;
+const HANDOFF_BYTES = 256 * 1024;
+const FLASH_MARGIN_BYTES = 128 * 1024;
+const FLASH_MARGIN_PERCENT = 10;
+const RAM_ROOT = "/var/volatile";
+const CACHE_ROOT = "/cache";
+
+const flashMargin = (estimate) => FLASH_MARGIN_BYTES + Math.floor((estimate * FLASH_MARGIN_PERCENT) / 100);
+
+/**
+ * Where a set of changed files can be staged, in preference order:
+ * "ram" (as before), "cache" (/cache flash, which costs the hub no memory),
+ * or null when it fits nowhere.
+ */
+function placementFor(files, { memfreeBytes, cacheAvail, estimates, sizes }) {
+  const staged = files.reduce((n, f) => n + f.body.length, 0);
+  const rollback = files.reduce((n, f) => n + (sizes.get(f.dest) || 0), 0);
+  if (memfreeBytes >= staged + rollback + HANDOFF_BYTES + RAM_MARGIN_BYTES) return "ram";
+  if (cacheAvail !== null) {
+    const onFlash = files.reduce((n, f) => n + estimates.get(f.dest), 0) +
+      files.reduce((n, f) => n + Math.floor((estimates.get(f.dest) * (sizes.get(f.dest) || 0)) / Math.max(f.body.length, 1)), 0) +
+      HANDOFF_BYTES;
+    if (cacheAvail >= onFlash + flashMargin(onFlash)) return "cache";
+  }
+  return null;
+}
+
+/** Split the changed files into batches that each fit RAM or /cache flash. */
+function planBatches(changed, ctx) {
+  const batches = [];
+  let batch = [];
+  for (const f of changed) {
+    const trial = [...batch, f];
+    if (placementFor(trial, ctx)) { batch = trial; continue; }
+    if (batch.length) batches.push(batch);
+    batch = [f];
+    if (!placementFor(batch, ctx)) return null; // this one file fits nowhere
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
+}
+
 /**
  * Update the hub to `release`, or to `payload` ({ version, files } from
  * readLocalHubZip) with nothing downloaded. onStep(text) reports progress.
@@ -267,6 +324,12 @@ function friendlySshError(err) {
  * differing, total }), asked before anything is sent, may answer false to
  * leave the hub as it is. Returns { ok, alreadyCurrent?, cancelled?,
  * rebooted?, version?, total, replaced?, message }.
+ *
+ * #453: RAM is measured and the staging placement chosen BEFORE a single
+ * file is sent. A hub that cannot hold the update in RAM stages it on /cache
+ * flash instead; one that can hold neither gets it in batches, each installed
+ * and verified on its own; one that cannot hold even one file is refused
+ * before anything is written.
  */
 async function updateHub({
   release,
@@ -292,9 +355,10 @@ async function updateHub({
   const target = payload ? payload.version : release.version;
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-hubzip-"));
   const ssh = createSsh({ host, keyPath, port: sshPort, sshPath, knownHosts });
-  // Free the hub's staging RAM once we know the updater no longer needs it.
-  let stage = null;
-  let canRemoveStage = true;
+  // Every staging folder this run created, so the hub is left clean.
+  const stages = [];
+  let canRemoveStages = true;
+  const script = fs.readFileSync(SCRIPT_PATH);
   try {
     let files;
     if (payload) {
@@ -306,20 +370,15 @@ async function updateHub({
     }
 
     onStep("Connecting to the hub…");
-    let made;
+    let statusStage;
     try {
-      made = (await ssh(
-        'S=/var/volatile/codex-update-$(date +%s); umask 077; ' +
-        'mkdir -p /var/volatile && [ "$(cd -P /var/volatile && pwd -P)" = /var/volatile ] && ' +
-        'mkdir "$S" && (mkdir "$S/files" || { rm -rf "$S"; exit 1; }) && echo "$S"'
-      )).trim();
+      statusStage = await makeStage(ssh, RAM_ROOT);
     } catch (err) {
       throw new HubUpdateError(friendlySshError(err));
     }
-    if (!/^\/var\/volatile\/codex-update-\d+$/.test(made)) throw new HubUpdateError(`Unexpected staging folder: ${made}`);
-    stage = made;
-    await ssh(`cat > ${stage}/hub_update.sh`, { input: fs.readFileSync(SCRIPT_PATH) });
-    const status = await ssh(`sh ${stage}/hub_update.sh status ${files.map((f) => f.dest).join(" ")}`);
+    stages.push(statusStage);
+    await ssh(`cat > ${statusStage}/hub_update.sh`, { input: script });
+    const status = await ssh(`sh ${statusStage}/hub_update.sh status ${files.map((f) => f.dest).join(" ")}`);
     if (!/^hub_id yes$/m.test(status)) {
       throw new HubUpdateError("This hub has no Melodious setup yet. Install it once with the installer.");
     }
@@ -328,6 +387,10 @@ async function updateHub({
     }
     const current = new Map();
     for (const m of status.matchAll(/^file (\S+) (\S+)$/gm)) current.set(m[2], m[1]);
+    // #453: what a rollback copy of each destination would cost.
+    const sizes = new Map();
+    for (const m of status.matchAll(/^file_size (\d+) (\S+)$/gm)) sizes.set(m[2], Number(m[1]));
+    const memfreeKb = Number(/^memfree_kb (\d+)$/m.exec(status)?.[1] ?? 0);
     const differing = changedFiles(files, current);
     const changed = force ? [...files] : differing;
     // Every file can match while the post-install wiring is missing (the
@@ -341,57 +404,109 @@ async function updateHub({
     if (confirmChange && !(await confirmChange({ differing, total: files.length }))) {
       return { ok: false, cancelled: true, total: files.length, message: "Nothing was changed on the hub." };
     }
-    // codex_webui goes last, as with the installer.
+    // codex_webui goes last, as with the installer. Files that need a reboot
+    // may land in any batch: only the last batch's plan asks for the reboot,
+    // so a batched install restarts the hub once, at the end.
     changed.sort((a, b) => (a.dest.endsWith("/codex_webui") ? 1 : 0) - (b.dest.endsWith("/codex_webui") ? 1 : 0));
 
-    onStep(`Sending ${changed.length} file${changed.length === 1 ? "" : "s"} to the hub…`);
-    for (const f of changed) await ssh(`cat > ${stage}/files/${f.name}`, { input: f.body });
-    const plan = changed.length ? changed.map((f) => `${f.md5} ${f.mode} ${f.reboot} ${f.name} ${f.dest}`).join("\n") + "\n" : "";
-    await ssh(`cat > ${stage}/plan`, { input: Buffer.from(plan) });
-    // Free flash is measured on the hub, before anything is written and
-    // again before every file (#452): send the installer's probe and what
-    // each new file takes on flash. Without them the hub script installs
-    // as it did before, deciding by whether each write fits.
+    // Free flash on /cache, measured before anything is sent: the installer's
+    // probe runs from the RAM staging folder and is never installed.
+    const estimates = new Map(changed.map((f) => [f.dest, flashEstimate(f.body, `${path.posix.basename(f.dest)}.codex-new`)]));
+    let cacheAvail = null;
     if (files.flashProbe && changed.length) {
-      const estimates = changed.map((f) => `${f.name} ${flashEstimate(f.body, `${path.posix.basename(f.dest)}.codex-new`)}`).join("\n") + "\n";
-      await ssh(`cat > ${stage}/flash`, { input: Buffer.from(estimates) });
-      await ssh(`cat > ${stage}/codex_flash_free && chmod 700 ${stage}/codex_flash_free`, { input: files.flashProbe });
+      await ssh(`cat > ${statusStage}/codex_flash_free && chmod 700 ${statusStage}/codex_flash_free`, { input: files.flashProbe });
+      const out = await ssh(`${statusStage}/codex_flash_free ${CACHE_ROOT}`).catch(() => "");
+      const m = /^flash type=\S+ total_bytes=(\d+) free_bytes=(\d+) avail_bytes=(\d+) path=\/cache$/m.exec(out.trim());
+      if (m) cacheAvail = Number(m[3]);
+    }
+    const ctx = { memfreeBytes: memfreeKb * 1024, cacheAvail, estimates, sizes };
+    const batches = changed.length ? planBatches(changed, ctx) : [[]];
+    if (!batches) {
+      const staged = changed.reduce((n, f) => n + f.body.length, 0);
+      const rollback = changed.reduce((n, f) => n + (sizes.get(f.dest) || 0), 0);
+      throw new HubUpdateError(
+        `This hub can't hold this update: it needs about ${Math.ceil((staged + rollback + HANDOFF_BYTES + RAM_MARGIN_BYTES) / 1024)} kB of free memory ` +
+        `(${memfreeKb} kB free) or ${cacheAvail === null ? "an unknown amount of" : Math.ceil(cacheAvail / 1024) + " kB of free"} /cache flash, ` +
+        "even one file at a time. Nothing was changed. Free memory on the hub (reboot it) and space on /cache, then try again."
+      );
+    }
+    const anyReboot = changed.some((f) => f.reboot);
+
+    let rebooted = false;
+    for (const [index, batch] of batches.entries()) {
+      const last = index === batches.length - 1;
+      // A fresh staging folder per batch: its log is what the app polls for
+      // this batch's RESULT, and its rollback copies belong to this batch.
+      const placement = batch.length ? placementFor(batch, ctx) : "ram";
+      const stage = await makeStage(ssh, placement === "cache" ? CACHE_ROOT : RAM_ROOT);
+      stages.push(stage);
+      await ssh(`cat > ${stage}/hub_update.sh`, { input: script });
+
+      onStep(batches.length > 1
+        ? `Sending batch ${index + 1} of ${batches.length} (${batch.length} file${batch.length === 1 ? "" : "s"}) to the hub…`
+        : `Sending ${batch.length} file${batch.length === 1 ? "" : "s"} to the hub…`);
+      for (const f of batch) await ssh(`cat > ${stage}/files/${f.name}`, { input: f.body });
+      // Only the last batch reboots, so a batched install restarts the hub once.
+      const plan = batch.map((f) => `${f.md5} ${f.mode} ${last && anyReboot ? 1 : 0} ${f.name} ${f.dest}`).join("\n") + (batch.length ? "\n" : "");
+      await ssh(`cat > ${stage}/plan`, { input: Buffer.from(plan) });
+      // Free flash is measured on the hub, before anything is written and
+      // again before every file (#452): send the installer's probe and what
+      // each new file takes on flash. Without them the hub script installs
+      // as it did before, deciding by whether each write fits.
+      if (files.flashProbe && batch.length) {
+        const estimatesText = batch.map((f) => `${f.name} ${estimates.get(f.dest)}`).join("\n") + "\n";
+        await ssh(`cat > ${stage}/flash`, { input: Buffer.from(estimatesText) });
+        await ssh(`cat > ${stage}/codex_flash_free && chmod 700 ${stage}/codex_flash_free`, { input: files.flashProbe });
+      }
+
+      onStep("Installing on the hub…");
+      // The launch may already have reached the hub even if SSH reports an error.
+      canRemoveStages = false;
+      await ssh(`sh -c "trap '' HUP; sh ${stage}/hub_update.sh apply ${stage}" </dev/null >/dev/null 2>&1 &`);
+      let result = null;
+      let lastStep = "";
+      const deadline = Date.now() + 6 * 60 * 1000;
+      while (!result && Date.now() < deadline) {
+        await sleep(pollMs);
+        let log = "";
+        try {
+          log = await ssh(`cat ${stage}/log 2>/dev/null || true`, { timeoutMs: 20000 });
+        } catch {
+          continue; // the hub keeps going on its own; try again
+        }
+        const step = [...log.matchAll(/^STEP (\S+)/gm)].pop()?.[1];
+        if (step && step !== lastStep) {
+          lastStep = step;
+          if (step === "restarting") onStep("Restarting the hub's services…");
+        }
+        const m = /^RESULT (\S+) ?(.*)$/m.exec(log);
+        if (m) result = { code: m[1], text: m[2] };
+      }
+      if (!result) throw new HubUpdateError("The hub didn't finish the update in 6 minutes. Check it with the installer.");
+      // A reboot clears RAM. A failed rollback needs its files for recovery.
+      canRemoveStages = (result.code === "ok" && result.text === "restarted") ||
+        ["refused", "nothing-changed", "rolled-back"].includes(result.code);
+      if (result.code !== "ok") {
+        throw new HubUpdateError(result.text || `The hub update ended with ${result.code}.`);
+      }
+      if (result.text === "reboot") {
+        rebooted = true;
+        onStep("The hub is restarting…");
+        await sleep(rebootWaitMs);
+        onStep("Waiting for the hub…");
+        const until = Date.now() + 4 * 60 * 1000;
+        let back = null;
+        while (Date.now() < until) {
+          back = await versionProbe().catch(() => null);
+          if (back) break;
+          await sleep(pollMs);
+        }
+        if (!back) {
+          return { ok: false, rebooted, total: files.length, replaced: changed.length, message: "The update was installed, but the hub hasn't answered since. Give it a minute, then check it." };
+        }
+      }
     }
 
-    onStep("Installing on the hub…");
-    // The launch may already have reached the hub even if SSH reports an error.
-    canRemoveStage = false;
-    await ssh(`sh -c "trap '' HUP; sh ${stage}/hub_update.sh apply ${stage}" </dev/null >/dev/null 2>&1 &`);
-    let result = null;
-    let lastStep = "";
-    const deadline = Date.now() + 6 * 60 * 1000;
-    while (!result && Date.now() < deadline) {
-      await sleep(pollMs);
-      let log = "";
-      try {
-        log = await ssh(`cat ${stage}/log 2>/dev/null || true`, { timeoutMs: 20000 });
-      } catch {
-        continue; // the hub keeps going on its own; try again
-      }
-      const step = [...log.matchAll(/^STEP (\S+)/gm)].pop()?.[1];
-      if (step && step !== lastStep) {
-        lastStep = step;
-        if (step === "restarting") onStep("Restarting the hub's services…");
-      }
-      const m = /^RESULT (\S+) ?(.*)$/m.exec(log);
-      if (m) result = { code: m[1], text: m[2] };
-    }
-    if (!result) throw new HubUpdateError("The hub didn't finish the update in 6 minutes. Check it with the installer.");
-    // A reboot clears RAM. A failed rollback needs its files for recovery.
-    canRemoveStage = (result.code === "ok" && result.text === "restarted") ||
-      ["refused", "nothing-changed", "rolled-back"].includes(result.code);
-    if (result.code !== "ok") throw new HubUpdateError(result.text || `The hub update ended with ${result.code}.`);
-
-    const rebooted = result.text === "reboot";
-    if (rebooted) {
-      onStep("The hub is restarting…");
-      await sleep(rebootWaitMs);
-    }
     onStep("Waiting for the hub…");
     const until = Date.now() + (rebooted ? 4 * 60 * 1000 : 60 * 1000);
     let version = null;
@@ -415,11 +530,13 @@ async function updateHub({
         : `The hub's missing setup was finished. It reports Melodious ${runs}.`,
     };
   } finally {
-    if (stage && canRemoveStage) {
-      await ssh(`if [ "$(cd -P ${stage} 2>/dev/null && pwd -P)" = ${stage} ]; then rm -rf ${stage}; fi`).catch(() => {});
+    if (canRemoveStages) {
+      for (const stage of stages) {
+        await ssh(`if [ "$(cd -P ${stage} 2>/dev/null && pwd -P)" = ${stage} ]; then rm -rf ${stage}; fi`).catch(() => {});
+      }
     }
     fs.rmSync(work, { recursive: true, force: true });
   }
 }
 
-module.exports = { DROPBEAR_BUILDS, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, flashEstimate, findHubKey, readHubPayload, readLocalHubZip, unzipCommand, updateHub };
+module.exports = { DROPBEAR_BUILDS, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, flashEstimate, findHubKey, planBatches, placementFor, readHubPayload, readLocalHubZip, unzipCommand, updateHub };

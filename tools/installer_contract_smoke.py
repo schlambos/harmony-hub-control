@@ -123,6 +123,12 @@ class FakeHub:
         self.available_bytes = available_bytes
         self.flash_total = 5_242_880
         self.flash_probe = True
+        # #453: /cache (mtd5) as the RAM-short hub's staging flash. None means
+        # the hub has no usable /cache (the probe answers nothing).
+        self.cache_available_bytes: int | None = 4_000_000
+        self.cache_total = 5_242_880
+        self.cache_stage = ""
+        self.cache_stale: list[str] = []
         # A unionfs that refuses hard links.
         self.fail_link = False
         # harmony-hub-root staging folders: path -> (bytes, files).
@@ -212,12 +218,28 @@ class FakeHub:
 
     # ------------------------------------------------------------- fs model
 
+    def is_staged(self, path: str) -> bool:
+        """A path inside a staging tree (RAM or /cache flash), not a hub file."""
+        return path.startswith(self.stage + "/") or path == self.stage or (
+            bool(self.cache_stage) and (path.startswith(self.cache_stage + "/") or path == self.cache_stage)
+        )
+
     def set_file(self, path: str, data: bytes, mode: str) -> None:
         self.fs[path] = {"data": data, "mode": mode}
-        if not path.startswith(self.stage + "/"):
+        if self.cache_stage and path.startswith(self.cache_stage + "/"):
+            # /cache staging costs flash there, not on /data and not RAM.
+            cost = INST.flash_estimate(data, path.rsplit("/", 1)[-1])
+            self.fs[path]["cache_cost"] = cost
+            if self.cache_available_bytes is not None:
+                self.cache_available_bytes -= cost
+        if not self.is_staged(path):
             self.events.append(("persistent_write", path))
 
     def remove_file(self, path: str) -> None:
+        entry = self.fs.get(path)
+        if entry is not None and self.cache_stage and path.startswith(self.cache_stage + "/"):
+            if self.cache_available_bytes is not None:
+                self.cache_available_bytes += int(entry.get("cache_cost", 0))
         self.release(path)
         self.fs.pop(path, None)
 
@@ -227,7 +249,7 @@ class FakeHub:
     def release(self, path: str) -> None:
         """Give back the flash of a persistent file whose last name goes away."""
         entry = self.fs.get(path)
-        if entry is None or path.startswith(self.stage + "/") or self.links(entry) > 1:
+        if entry is None or self.is_staged(path) or self.links(entry) > 1:
             return
         cost = int(entry.get("flash", INST.flash_estimate(entry["data"], path.rsplit("/", 1)[-1])))
         if path in self.held_open:
@@ -250,7 +272,7 @@ class FakeHub:
         return int(entry["inode"])
 
     def paths_under_stage(self) -> list[str]:
-        return sorted(p for p in self.fs if p.startswith(self.stage + "/") or p == self.stage)
+        return sorted(p for p in self.fs if self.is_staged(p))
 
     def leftovers(self) -> list[str]:
         return sorted(p for p in self.fs if p.endswith((INST.NEW_SUFFIX, INST.RESTORE_SUFFIX)))
@@ -295,6 +317,21 @@ class FakeHub:
             self.events.append(("staging_create", path, "700"))
             return 0, path + "\n", ""
 
+        if c.startswith("mkdir " + INST.CACHE_STAGE_PREFIX):
+            path = shlex.split(c)[1]
+            if self.cache_available_bytes is None:
+                return 1, "", "mkdir: can't create directory: Read-only file system"
+            self.cache_stage = path
+            self.events.append(("cache_staging_create", path, "700"))
+            return 0, path + "\n", ""
+
+        if c.startswith("for d in /cache/codex-install-*"):
+            # The installer's sweep of /cache staging trees a crashed run left.
+            self.events.append(("cache_sweep",))
+            swept = list(self.cache_stale)
+            self.cache_stale = []
+            return 0, "".join(f"swept={p}\n" for p in swept), ""
+
         if c.startswith("cat > "):
             segments = c.split(" && ")
             path = shlex.split(segments[0])[2]
@@ -313,6 +350,19 @@ class FakeHub:
             return 0, (
                 f"flash type=0xf15f083d total_bytes={self.flash_total} free_bytes={free} "
                 f"avail_bytes={free} path={INST.FLASH_PATH}\n"
+            ), ""
+
+        if c == f"{self.stage}/{INST.FLASH_HELPER_NAME} {INST.CACHE_PATH}":
+            # #453: the same probe against /cache (mtd5).
+            self.events.append(("cache_probe",))
+            if f"{self.stage}/{INST.FLASH_HELPER_NAME}" not in self.fs:
+                return 127, "", "sh: codex_flash_free: not found"
+            if self.cache_available_bytes is None:
+                return 1, "", "/cache: No such file or directory"
+            free = min(self.cache_available_bytes, self.cache_total)
+            return 0, (
+                f"flash type=0x72b6 total_bytes={self.cache_total} free_bytes={free} "
+                f"avail_bytes={free} path={INST.CACHE_PATH}\n"
             ), ""
 
         if c == "cat /proc/modules":
@@ -467,10 +517,18 @@ class FakeHub:
             self.events.append(("rm_rf", target))
             for path in list(self.fs):
                 if path == target or path.startswith(target + "/"):
-                    self.release(path)
+                    if self.cache_stage and path.startswith(self.cache_stage + "/"):
+                        # /cache staging: its flash comes back there.
+                        cost = int(self.fs[path].get("cache_cost", 0))
+                        if self.cache_available_bytes is not None:
+                            self.cache_available_bytes += cost
+                    else:
+                        self.release(path)
                     self.fs.pop(path, None)
                     if path in self.backup_listing:
                         self.backup_listing.remove(path)
+            if target == self.cache_stage:
+                self.cache_stage = ""
             if target in self.backup_listing:
                 self.backup_listing.remove(target)
             if target in self.root_stages:
@@ -1052,13 +1110,18 @@ class PythonInstallerPreflight(unittest.TestCase):
         self.assertEqual(int(kv_value(stdout, "ram_required_bytes")), rollback + INST.RAM_MARGIN_BYTES)
 
     def test_preflight_blocked_rollback_ram(self):
-        """[PYTHON BEHAVIORAL] too little free RAM for rollback copies refuses
-        with BLOCKED_ROLLBACK_CAPACITY and no persistent mutation."""
+        """[PYTHON BEHAVIORAL] a hub that can hold the update neither in RAM
+        nor on /cache flash refuses with BLOCKED_ROLLBACK_CAPACITY, before
+        anything is uploaded or written (#453)."""
         self.hub.ram_free_kb = 1024
+        self.hub.cache_available_bytes = None
         code, stdout, _ = self.harness.run(self.harness.base_argv("--preflight-only"))
         self._stdout = stdout
         self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ROLLBACK_CAPACITY)
+        self.assertEqual(kv_value(stdout, "batch_count"), "0")
+        # Nothing was uploaded into /var/volatile: RAM is checked first.
+        self.assertEqual([e for e in self.hub.events if e[0] == "staged_upload" and e[1].endswith(".codex-new")], [])
         self.assert_no_persistent_mutation()
         self.assert_stage_removed_only()
 
@@ -1094,11 +1157,15 @@ class PythonInstallerPreflight(unittest.TestCase):
 
     def test_strict_staged_md5_failure(self):
         """[PYTHON BEHAVIORAL] a corrupted staged digest is rejected by the
-        strict BusyBox md5 verification before any persistent mutation."""
+        strict BusyBox md5 verification before any persistent mutation.
+
+        The candidates are uploaded (and so verified on the hub) only once an
+        install actually runs (#453): a preflight that uploaded first is what
+        stalled a 32 MB hub."""
         first_binary = next(n for n in INST.bin_manifest_names() if n != "codex_webui")
         staged_path = f"{self.hub.stage}/00-{first_binary}"
         self.hub.corrupt_staged_md5 = staged_path
-        code, stdout, stderr = self.harness.run(self.harness.base_argv("--preflight-only"))
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self._stdout = stdout
         self.assertEqual(code, 1, stderr)
         self.assertIn("staged md5 mismatch", stderr)
@@ -1112,7 +1179,6 @@ class PythonInstallerPreflight(unittest.TestCase):
         # a candidate is added, so match on the name instead of counting.
         self.hub.md5sum_drop_paths.add(f"{self.hub.stage}/*-config.json")
         argv = self.harness.base_argv(
-            "--preflight-only",
             "--clean-install",
             "--mqtt-broker", FAKE_BROKER,
             "--mqtt-user", FAKE_MQTT_USER,
@@ -1438,6 +1504,137 @@ class PythonInstallerMutating(unittest.TestCase):
         self.assertEqual(code, 0, stderr or stdout)
         self.assertIn(("service", "reboot"), hub.events)
         self.assertIn("engine loads the updated plugins", stdout)
+
+
+class PythonInstallerLowRam(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] #453: a 32 MB hub upgrades.
+
+    @clemon79's hub: 17 changed files, about 2.55 MB of rollback copies and
+    about 5.5 MB of RAM free. Before this change the installer uploaded every
+    candidate into /var/volatile first and only then compared RAM with
+    rollback copies + a 4 MiB margin, and refused.
+    """
+
+    def setUp(self):
+        self.hub = FakeHub()
+        self.originals = prime_upgrade_hub(self.hub)
+        self.harness = InstallerHarness(self.hub)
+        self.addCleanup(self.harness.close)
+        self.webui_dest = INST.WEBUI_DEST
+        self.created_paths = ["/pkg/codexactivity/manifest.json", "/pkg/codexmqtt/manifest.json"]
+
+    def candidate_uploads(self) -> list[tuple]:
+        helper = f"{self.hub.stage}/{INST.FLASH_HELPER_NAME}"
+        return [e for e in self.hub.events if e[0] == "staged_upload" and e[1] != helper]
+
+    def test_ram_is_measured_before_anything_is_uploaded(self):
+        """[PYTHON BEHAVIORAL] /proc/meminfo is read before the first candidate
+        byte reaches the hub, and a hub that fits nowhere uploads nothing."""
+        self.hub.ram_free_kb = 1024
+        self.hub.cache_available_bytes = None
+        code, stdout, _ = self.harness.run(self.harness.base_argv("--preflight-only"))
+        self.assertEqual(code, 2, stdout)
+        self.assertEqual(self.candidate_uploads(), [], "nothing may be uploaded into a hub that cannot hold it")
+
+        # And on a hub that can: the measurement still comes first.
+        hub = FakeHub()
+        prime_upgrade_hub(hub)
+        harness = InstallerHarness(hub)
+        self.addCleanup(harness.close)
+        code, stdout, stderr = harness.run(harness.base_argv())
+        self.assertEqual(code, 0, stderr or stdout)
+        meminfo = hub.first_index(lambda e: e[0] == "meminfo")
+        first_upload = hub.first_index(
+            lambda e: e[0] == "staged_upload" and e[1] != f"{hub.stage}/{INST.FLASH_HELPER_NAME}"
+        )
+        self.assertLess(meminfo, first_upload, "RAM must be measured before the first upload")
+
+    def test_low_ram_hub_installs_from_cache_flash(self):
+        """[PYTHON BEHAVIORAL] 1 MB of usable RAM: the candidates and the
+        rollback copies are staged on /cache flash, the install finishes, every
+        file is verified, and the /cache staging tree is removed."""
+        self.hub.ram_free_kb = 1024
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertEqual(kv_value(stdout, "stage_placement"), "cache")
+        self.assertEqual(kv_value(stdout, "batch_count"), "1")
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        # Every candidate and rollback copy went to /cache, not to /var/volatile.
+        uploads = self.candidate_uploads()
+        self.assertTrue(uploads)
+        for _kind, path, _mode in uploads:
+            self.assertTrue(path.startswith(INST.CACHE_STAGE_PREFIX), path)
+        rollback_copies = [e for e in self.hub.events if e[0] == "rollback_copy"]
+        self.assertTrue(rollback_copies)
+        for _kind, _src, dst in rollback_copies:
+            self.assertTrue(dst.startswith(INST.CACHE_STAGE_PREFIX), dst)
+        # Installed and verified, with nothing left behind anywhere.
+        self.assertIn(self.webui_dest, install_file_dests(self.hub))
+        self.assertEqual(self.hub.leftovers(), [])
+        self.assertEqual(self.hub.paths_under_stage(), [])
+        for path in self.created_paths:
+            self.assertIn(path, self.hub.fs)
+        self.assertEqual(
+            [e[1] for e in self.hub.events if e[0] == "rm_rf"],
+            [self.hub.stage, self.hub.cache_stage or f"{INST.CACHE_STAGE_PREFIX}fake01"],
+            "both staging trees are removed when the install ends",
+        )
+
+    def test_rollback_from_cache_flash_restores_the_originals(self):
+        """[PYTHON BEHAVIORAL] a RAM-short hub whose last rename fails rolls
+        every touched file back from the /cache rollback copies, byte for byte."""
+        self.hub.ram_free_kb = 1024
+        self.hub.fail_rename_dest = self.webui_dest
+        code, _stdout, stderr = self.harness.run(self.harness.base_argv())
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("install failed and was rolled back", stderr)
+        for path, data in self.originals.items():
+            entry = self.hub.fs.get(path)
+            self.assertIsNotNone(entry, f"{path} missing after rollback")
+            self.assertEqual(md5_bytes(entry["data"]), md5_bytes(data), f"{path} not restored")
+        for path in self.created_paths:
+            self.assertNotIn(path, self.hub.fs, f"created {path} must be removed")
+        self.assertEqual(self.hub.leftovers(), [])
+        self.assertEqual(self.hub.paths_under_stage(), [])
+
+    def test_batches_when_neither_ram_nor_cache_holds_everything(self):
+        """[PYTHON BEHAVIORAL] a hub too small for the whole update anywhere
+        installs it in batches, each with its own verified rollback copies."""
+        self.hub.ram_free_kb = 6000
+        self.hub.cache_available_bytes = 1_500_000
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertGreater(int(kv_value(stdout, "batch_count")), 1)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
+        self.assertIn(self.webui_dest, install_file_dests(self.hub))
+        self.assertIn("Batch 1 of", stdout)
+        self.assertEqual(self.hub.leftovers(), [])
+        self.assertEqual(self.hub.paths_under_stage(), [])
+
+    def test_refuses_before_any_write_when_nothing_fits(self):
+        """[PYTHON BEHAVIORAL] a hub too small even for one file gets a clear
+        refusal with the real numbers, before anything is written."""
+        self.hub.ram_free_kb = 1024
+        self.hub.cache_available_bytes = 200_000
+        code, stdout, _ = self.harness.run(self.harness.base_argv())
+        self.assertEqual(code, 2, stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ROLLBACK_CAPACITY)
+        self.assertTrue(kv_values(stdout, "verdict_reason"))
+        self.assertEqual(self.candidate_uploads(), [])
+        writes = [e[1] for e in self.hub.events if e[0] == "persistent_write"]
+        self.assertEqual(writes, [])
+        self.assertFalse(any(e[0] in ("install_file", "handoff", "service") for e in self.hub.events))
+
+    def test_only_changed_files_are_uploaded(self):
+        """[PYTHON BEHAVIORAL] an unchanged destination costs no RAM: only the
+        files that change are staged on the hub."""
+        webui = (INST.PAYLOAD / "bin" / "codex_webui").read_bytes()
+        self.hub.fs[INST.WEBUI_DEST] = {"data": webui, "mode": "755"}
+        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        self.assertEqual(code, 0, stderr or stdout)
+        uploaded = {path.rsplit("/", 1)[-1] for _kind, path, _mode in self.candidate_uploads()}
+        self.assertNotIn(f"00-{INST.WEBUI_DEST.rsplit('/', 1)[-1]}", uploaded)
+        self.assertNotIn("codex_webui", {p.split("-", 1)[1] for p in uploaded})
 
 
 class PythonInstallerFirstInstall(unittest.TestCase):
@@ -5668,10 +5865,15 @@ class PowerShellStaticContract(unittest.TestCase):
         self.assertLess(main.index("Show-PreflightReport"), preflight_gate)
         self.assertLess(preflight_gate, mutation)
         self.assertLess(verdict_gate, mutation)
-        # Volatile staging and strict verification precede the probe/plans.
-        self.assertLess(main.index("New-StagingTree"), main.index("Send-CandidatesToStage"))
+        # #453: the staging tree and the flash probe come first, RAM and the
+        # placement are decided before anything is uploaded, and the upload
+        # and its strict verification precede the first rollback copy.
+        self.assertLess(main.index("New-StagingTree"), main.index("Send-FlashHelper"))
+        self.assertLess(main.index("Get-RamStatus"), main.index("Send-CandidatesToStage"))
+        self.assertLess(main.index("Measure-Cache"), main.index("Send-CandidatesToStage"))
+        self.assertLess(main.index("Set-Placement"), main.index("Send-CandidatesToStage"))
         self.assertLess(main.index("Send-CandidatesToStage"), main.index("Test-StagedMd5"))
-        self.assertLess(main.index("Test-StagedMd5"), main.index("Invoke-DestinationProbe"))
+        self.assertLess(main.index("Test-StagedMd5"), main.index("Add-RollbackCopies"))
         self.assertLess(main.index("Build-Plans"), main.index("Set-Verdict"))
 
     def test_rollback_prepared_before_replacement_and_verified_before_services(self):
@@ -5848,8 +6050,11 @@ class PowerShellStaticContract(unittest.TestCase):
         gates, leftovers removed after the verdict gate and before any
         rollback copy, flash measured again before the final cleanup."""
         main = self.main
-        self.assertLess(main.index("Send-CandidatesToStage"), main.index("Send-FlashHelper"))
-        self.assertLess(main.index("Send-FlashHelper"), main.index("Test-StagedMd5"))
+        # #453: the probe is staged before the candidates, which are uploaded
+        # only after RAM and /cache have been measured and the placement chosen.
+        self.assertLess(main.index("Send-FlashHelper"), main.index("Send-CandidatesToStage"))
+        self.assertLess(main.index("Measure-Cache"), main.index("Send-CandidatesToStage"))
+        self.assertLess(main.index("Set-Placement"), main.index("Set-Verdict"))
         self.assertLess(main.index("Set-UpgradeGates"), main.index("Set-DropbearLink"))
         self.assertLess(main.index("Measure-Flash"), main.index("Build-Plans"))
         self.assertLess(main.index("Get-RootToolLeftovers"), main.index("Build-Plans"))
