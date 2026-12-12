@@ -248,7 +248,7 @@ describe("checks", () => {
     assert.ok(tvInputProblems(l).includes("HDMI 1 needs a link."));
     l.rows[0].value = "content://x/9";
     assert.deepEqual(tvInputProblems(l), []);
-    assert.ok(tvInputProblems(l, { appLinks: false })[0].includes("doesn't accept input links"));
+    assert.ok(tvInputProblems(l, { app_links: false })[0].includes("doesn't accept input links"));
   });
   it("needs nothing more for don't switch, and an input for the rest", () => {
     const d = base();
