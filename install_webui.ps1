@@ -388,8 +388,12 @@ $VerdictValidation = "BLOCKED_VALIDATION_FAILURE"
 # follow for the log and for tooling that reads them.
 $PlainErrors = @(
     @{ Key = "tde_gate"; Pattern = "TDE gate|tdeenable|code=203|Firmware download in progress|stuck waiting on Logitech|harmony\.log\?put writer is not ready"; What = "Your hub is stuck waiting on Logitech's servers and local setup did not finish in time."; Next = "Nothing on the hub was changed. Wait a few minutes, then run setup again later. Keep the hub on its wall adapter while setup runs." }
-    @{ Key = "rollback_capacity"; Pattern = "BLOCKED_ROLLBACK_CAPACITY|not enough free RAM|enough free memory for a safe update|rollback copies of the files"; What = "The hub does not have enough free memory to make safe copies before updating."; Next = "Restart the hub, keep it on its wall adapter, then run the installer again. Nothing was changed." }
-    @{ Key = "capacity_flash"; Pattern = "BLOCKED_CAPACITY|not enough free flash|insufficient free flash"; What = "The hub does not have enough free space on flash for Melodious."; Next = "Free flash space on the hub, then run the installer again. The installer already removes dead data and keeps only the newest backup of each kind when space is short." }
+    @{ Key = "ram_short_staging"; Pattern = "Not enough free RAM for the staged files|staged on /cache flash instead"; What = "The hub does not have enough free memory to hold the whole update at once."; Next = "The installer puts the files on the hub's /cache flash instead, which uses no hub memory, and removes them when it finishes. Keep the hub on its wall adapter." }
+    @{ Key = "batch_install"; Pattern = "so the install runs in [0-9]+ batches|Sending batch [0-9]+ of [0-9]+|installed in smaller batches"; What = "The hub cannot hold the whole update at once, so the installer sends it in smaller batches."; Next = "Keep the hub on its wall adapter and this computer connected until every batch finishes." }
+    @{ Key = "cache_firmware_guard"; Pattern = "Logitech firmware update is staged there|the /cache update check didn't answer|firmware-download guard"; What = "Melodious did not use the hub's /cache space because a Logitech firmware update may be using it."; Next = "Wait for any firmware update to finish, then restart the hub and run the installer again." }
+    @{ Key = "cache_space"; Pattern = "only [0-9]+ bytes are free there|at least [0-9]+ (are left|stay) for the hub's own logs"; What = "The hub's /cache space is too full for a safe update."; Next = "Free space on /cache, then run the installer again. The hub keeps some /cache space for its own logs and firmware updates." }
+    @{ Key = "rollback_capacity"; Pattern = "BLOCKED_ROLLBACK_CAPACITY|not enough free RAM|enough free memory for a safe update|rollback copies of the files|free RAM [^\r\n]*rollback copies \+ margin|this update needs [^\r\n]*bytes of RAM|can't hold this update|cannot hold the files|even one file at a time|alone needs [^\r\n]*bytes of RAM"; What = "The hub does not have enough free memory or /cache space to hold even one of the update's files safely."; Next = "Restart the hub to free memory, free space on /cache, then run the installer again. Nothing was changed." }
+    @{ Key = "capacity_flash"; Pattern = "BLOCKED_CAPACITY|not enough free flash|insufficient free flash|even with older backup generations removed|short by [^\r\n]*bytes"; What = "The hub does not have enough free space on flash for Melodious."; Next = "Free flash space on the hub, then run the installer again. If you no longer use a Harmony Hub Extender, back up and remove its package too. Nothing was changed." }
     @{ Key = "config_uncertain"; Pattern = "BLOCKED_CONFIGURATION_UNCERTAINTY"; What = "The hub has no clear Melodious setup to update, so the installer cannot tell what to keep."; Next = "Pass the numeric Hub ID, or use a clean install, then run the installer again. Nothing was changed." }
     @{ Key = "validation"; Pattern = "BLOCKED_VALIDATION_FAILURE|Installer preflight blocked"; What = "A safety check failed before anything was installed."; Next = "Nothing was changed. Read the technical details in the log, fix the cause, then run the installer again." }
     @{ Key = "webui_unreachable"; Pattern = "did not become reachable|Web UI did not|unreachable on port 8080|did not answer[^\n]*8080|8080[^\n]*did not answer"; What = "Melodious was installed, but the hub web app did not answer on port 8080 in time."; Next = "Wait a minute for the hub to finish restarting on Wi-Fi, then open the web app, or run the installer again. Keep the hub on its wall adapter." }
@@ -416,6 +420,13 @@ function Get-PlainError([string]$Text) {
         if ($Text -match $entry.Pattern) { return $entry }
     }
     return $null
+}
+
+function Get-PlainText([string]$Key) {
+    foreach ($entry in $PlainErrors) {
+        if ($entry.Key -eq $Key) { return "$($entry.What) $($entry.Next)" }
+    }
+    return ""
 }
 
 $TurnOffScriptPath = "/var/volatile/codex-turn-off.sh"
@@ -3064,6 +3075,19 @@ function Show-PreflightReport() {
     }
     Show-FlashReport
     Info "RAM: free=$RamFreeBytes required=$RamRequiredBytes (rollback copies $RollbackTotal + margin $RamMarginBytes)"
+    if ($StagePlacement -eq "cache") {
+        $costs = Get-PlacementCosts @(Get-ActiveCandidates)
+        Info "$(Get-PlainText 'ram_short_staging') ($($costs[0] + $costs[1] + $HandoffBudgetBytes + $RamMarginBytes) bytes needed, $RamFreeBytes usable; $(Format-KB $CacheAvail) free of $(Format-KB $CacheTotal))."
+    }
+    if ($null -eq $CacheAvail -and $CacheNote) {
+        Info "/cache could not be measured ($CacheNote); staging stays in RAM."
+    }
+    if ($null -eq $CacheAvail -and $CacheOtaNote) {
+        Info "$(Get-PlainText 'cache_firmware_guard') ($CacheOtaNote) Staging stays in RAM."
+    }
+    if ($null -eq $CacheAvail -and $CacheSpaceNote) {
+        Info "$(Get-PlainText 'cache_space') ($CacheSpaceNote) Staging stays in RAM."
+    }
     foreach ($reason in $VerdictReasons) {
         KV "verdict_reason=$reason"
         Info "verdict_reason: $reason"
@@ -3183,7 +3207,9 @@ function Show-Verdict() {
     } elseif ($Verdict -eq $VerdictCapacity) {
         Info "BLOCKED_CAPACITY - flash filled up while writing the new copies; they were removed and no live file changed."
     } elseif ($Verdict -eq $VerdictRollbackCapacity) {
-        Info "BLOCKED_ROLLBACK_CAPACITY - not enough free RAM to hold rollback copies of the files being replaced. No persistent changes."
+        Info "$(Get-PlainText 'rollback_capacity') The hub cannot hold the files this update needs to stage, in RAM or on /cache flash, even one file at a time. Nothing was written."
+        if ($PlacementReason) { Info $PlacementReason }
+        Info "Free memory on the hub (reboot it, or stop what else is running), and free space on /cache (old crashlog-*.json files and Melodious logs live there). Then run the installer again."
     } elseif ($Verdict -eq $VerdictConfigUncertain) {
         Info "BLOCKED_CONFIGURATION_UNCERTAINTY - required configuration state is missing or ambiguous for default upgrade; pass -HubId or use -CleanInstall. No persistent changes."
     } else {
