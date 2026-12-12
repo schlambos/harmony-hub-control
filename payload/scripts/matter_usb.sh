@@ -96,13 +96,18 @@ read_pack_hash() {
 
 find_usb_swap() {
     # A raw partition with a real swap signature. Never a file on VFAT.
+    # BusyBox blkid takes no options (unlike util-linux -p/-s/-o): it prints
+    # "DEV: UUID=... TYPE=..." for the device it is given, so test for the
+    # swap type in that output.
     _skip=$1
     for _dev in /dev/sd?[0-9]*; do
         [ -b "$_dev" ] || continue
         [ "$_dev" = "$_skip" ] && continue
         swap_active "$_dev" && continue
-        _type=$("$BB" blkid -p -s TYPE -o value "$_dev" 2>/dev/null)
-        [ "$_type" = swap ] || continue
+        case "$("$BB" blkid "$_dev" 2>/dev/null)" in
+            *'TYPE="swap"'*|*TYPE=swap*) ;;
+            *) continue ;;
+        esac
         echo "$_dev"
         return 0
     done
