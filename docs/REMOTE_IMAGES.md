@@ -104,7 +104,7 @@ syncs them for it:
 
 1. Update the hub's software to this version (it receives and serves the
    images).
-2. In the desktop app, open **Settings**. Under **Logitech account**, the
+2. In the **desktop** app, open **Settings** (from the top menu bar, not side bar :: Melodious/Settings on Mac; File/Settings on Windows). Under **Logitech account**, the
    **User images** row shows **Missing: N of M**, or **Fully synced**.
 3. Choose **Sync user images from Logitech**.
 4. Pick up each screen remote. Its next sync fetches the images. A remote
