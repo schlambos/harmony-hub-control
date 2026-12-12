@@ -568,6 +568,119 @@ SSH_KEY_HINT = (
 VERDICT_CONFIG_UNCERTAIN = "BLOCKED_CONFIGURATION_UNCERTAINTY"
 VERDICT_VALIDATION = "BLOCKED_VALIDATION_FAILURE"
 
+# Plain-English explanations for known failures: what happened, and one
+# concrete next step. The same wording is in desktop/src/plain-errors.js,
+# desktop/src/wizard/flow.js and install_webui.ps1; the desktop plain
+# errors test proves the copies agree. The technical verdict lines still
+# follow for the log and for tooling that reads them.
+PLAIN_ERRORS = [
+    (
+        "tde_gate",
+        r"TDE gate|tdeenable|code=203|Firmware download in progress|stuck waiting on Logitech|harmony\.log\?put writer is not ready",
+        "Your hub is stuck waiting on Logitech's servers and local setup did not finish in time.",
+        "Nothing on the hub was changed. Wait a few minutes, then run setup again later. Keep the hub on its wall adapter while setup runs.",
+    ),
+    (
+        "rollback_capacity",
+        r"BLOCKED_ROLLBACK_CAPACITY|not enough free RAM|enough free memory for a safe update|rollback copies of the files",
+        "The hub does not have enough free memory to make safe copies before updating.",
+        "Restart the hub, keep it on its wall adapter, then run the installer again. Nothing was changed.",
+    ),
+    (
+        "capacity_flash",
+        r"BLOCKED_CAPACITY|not enough free flash|insufficient free flash",
+        "The hub does not have enough free space on flash for Melodious.",
+        "Free flash space on the hub, then run the installer again. The installer already removes dead data and keeps only the newest backup of each kind when space is short.",
+    ),
+    (
+        "config_uncertain",
+        r"BLOCKED_CONFIGURATION_UNCERTAINTY",
+        "The hub has no clear Melodious setup to update, so the installer cannot tell what to keep.",
+        "Pass the numeric Hub ID, or use a clean install, then run the installer again. Nothing was changed.",
+    ),
+    (
+        "validation",
+        r"BLOCKED_VALIDATION_FAILURE|Installer preflight blocked",
+        "A safety check failed before anything was installed.",
+        "Nothing was changed. Read the technical details in the log, fix the cause, then run the installer again.",
+    ),
+    (
+        "webui_unreachable",
+        r"did not become reachable|Web UI did not|unreachable on port 8080|did not answer[^\n]*8080|8080[^\n]*did not answer",
+        "Melodious was installed, but the hub web app did not answer on port 8080 in time.",
+        "Wait a minute for the hub to finish restarting on Wi-Fi, then open the web app, or run the installer again. Keep the hub on its wall adapter.",
+    ),
+    (
+        "ssh_ended",
+        r"ssh exited with (null|\d+)|EPIPE|Broken pipe",
+        "The connection to the hub over SSH ended before the update finished.",
+        "Keep this computer and the hub on the same network and keep the hub plugged in, then try again. If it keeps happening, check the log and try the installer again.",
+    ),
+    (
+        "host_key_changed",
+        r"REMOTE HOST IDENTIFICATION|SSH host key changed|Host key verification failed",
+        "The hub security key changed since the last connection.",
+        "If you reset this hub yourself, trust the new key and try again. Otherwise, stop and check that you are connected to your own hub.",
+    ),
+    (
+        "ssh_key_refused",
+        r"Permission denied",
+        "The hub refused the SSH key.",
+        "Use the SSH key that the installer created for this hub, then try again. The key is in the .ssh folder on this computer.",
+    ),
+    (
+        "ssh_unreachable",
+        r"couldn't reach the hub over SSH|could not resolve|No route to host|Connection refused",
+        "The hub could not be reached over SSH on port 22.",
+        "Make sure the hub is powered on and on the same network as this computer, then try again.",
+    ),
+    (
+        "no_ssh_client",
+        r"no ssh program|OpenSSH client|ENOENT|ssh\.exe",
+        "This computer has no SSH program.",
+        "Add the OpenSSH client, then try again. On Windows, add it in Settings under Optional features.",
+    ),
+    (
+        "no_usb_hid",
+        r"No Harmony Hub USB HID|No Harmony Hub[^\n]*USB",
+        "This computer cannot see a Harmony Hub over USB.",
+        "Use a USB cable that carries data, not a charge-only cable. Plug the hub straight into this computer, not through a monitor or a USB hub. Try another USB port. On Windows, try running the app as administrator.",
+    ),
+    (
+        "invalid_ssid",
+        r"Invalid Wi-Fi SSID|invalid_ssid",
+        "The Wi-Fi network name is not valid.",
+        "Enter the Wi-Fi network name exactly as it appears on the router, then try again.",
+    ),
+    (
+        "hub_id",
+        r"Invalid Hub ID|Hub ID is required|Hub ID[^\n]*(missing|not found|required)|no Hub ID|hub_id[^\n]*(missing|required|not found)",
+        "The hub has no valid Hub ID, so Melodious cannot address it.",
+        "Run the root tool again so it writes the Hub ID, or pass the numeric Hub ID that the root tool printed. Do not guess the Hub ID.",
+    ),
+    (
+        "timeout",
+        r"timed out|timeout|didn't finish the update in|did not finish in time",
+        "The update took too long and was stopped.",
+        "Keep the hub plugged in and this computer on the same network, then try again. The full log for this run is saved on this computer.",
+    ),
+]
+PLAIN_ERROR_RES = [(key, re.compile(pattern, re.IGNORECASE), what, nxt) for key, pattern, what, nxt in PLAIN_ERRORS]
+VERDICT_PLAIN_KEY = {
+    VERDICT_CAPACITY: "capacity_flash",
+    VERDICT_ROLLBACK_CAPACITY: "rollback_capacity",
+    VERDICT_CONFIG_UNCERTAIN: "config_uncertain",
+    VERDICT_VALIDATION: "validation",
+}
+
+
+def plain_error_for(text: str) -> tuple[str, str, str] | None:
+    """The plain (key, what, next) entry for a raw error text, or None."""
+    for key, pattern, what, nxt in PLAIN_ERROR_RES:
+        if pattern.search(text or ""):
+            return key, what, nxt
+    return None
+
 MD5_LINE_RE = re.compile(r"^([0-9a-f]{32})  (.+)$")
 
 TURN_OFF_SCRIPT_PATH = "/var/volatile/codex-turn-off.sh"
@@ -1247,6 +1360,10 @@ def warn_experimental_turn_off_on() -> None:
 
 
 def fail(message: str) -> None:
+    plain = plain_error_for(message)
+    if plain is not None:
+        _key, what, nxt = plain
+        print(f"\n{what} {nxt}", file=sys.stderr)
     print(f"\nERROR: {message}", file=sys.stderr)
     sys.exit(1)
 
@@ -3064,6 +3181,12 @@ class Installer:
         # InstallerCliUX; the verdict= key=value line is the stable contract.
         kv(f"verdict={self.verdict}")
         info(f"Terminal verdict: {self.verdict}")
+        plain_key = VERDICT_PLAIN_KEY.get(self.verdict)
+        if plain_key is not None:
+            for key, _pattern, what, nxt in PLAIN_ERROR_RES:
+                if key == plain_key:
+                    info(f"{what} {nxt}")
+                    break
         if self.verdict == VERDICT_ALLOWED:
             info("ALLOWED — validation and RAM headroom are sufficient for the selected mode.")
             if self.args.preflight_only:

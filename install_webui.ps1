@@ -365,6 +365,43 @@ $SshKeyHint = "hint: the hub refused this SSH key. If the hub was rooted with a 
 $VerdictConfigUncertain = "BLOCKED_CONFIGURATION_UNCERTAINTY"
 $VerdictValidation = "BLOCKED_VALIDATION_FAILURE"
 
+# Plain-English explanations for known failures: what happened, and one
+# concrete next step. The same wording is in desktop/src/plain-errors.js,
+# desktop/src/wizard/flow.js and install_webui.py; the desktop plain
+# errors test proves the copies agree. The technical verdict lines still
+# follow for the log and for tooling that reads them.
+$PlainErrors = @(
+    @{ Key = "tde_gate"; Pattern = "TDE gate|tdeenable|code=203|Firmware download in progress|stuck waiting on Logitech|harmony\.log\?put writer is not ready"; What = "Your hub is stuck waiting on Logitech's servers and local setup did not finish in time."; Next = "Nothing on the hub was changed. Wait a few minutes, then run setup again later. Keep the hub on its wall adapter while setup runs." }
+    @{ Key = "rollback_capacity"; Pattern = "BLOCKED_ROLLBACK_CAPACITY|not enough free RAM|enough free memory for a safe update|rollback copies of the files"; What = "The hub does not have enough free memory to make safe copies before updating."; Next = "Restart the hub, keep it on its wall adapter, then run the installer again. Nothing was changed." }
+    @{ Key = "capacity_flash"; Pattern = "BLOCKED_CAPACITY|not enough free flash|insufficient free flash"; What = "The hub does not have enough free space on flash for Melodious."; Next = "Free flash space on the hub, then run the installer again. The installer already removes dead data and keeps only the newest backup of each kind when space is short." }
+    @{ Key = "config_uncertain"; Pattern = "BLOCKED_CONFIGURATION_UNCERTAINTY"; What = "The hub has no clear Melodious setup to update, so the installer cannot tell what to keep."; Next = "Pass the numeric Hub ID, or use a clean install, then run the installer again. Nothing was changed." }
+    @{ Key = "validation"; Pattern = "BLOCKED_VALIDATION_FAILURE|Installer preflight blocked"; What = "A safety check failed before anything was installed."; Next = "Nothing was changed. Read the technical details in the log, fix the cause, then run the installer again." }
+    @{ Key = "webui_unreachable"; Pattern = "did not become reachable|Web UI did not|unreachable on port 8080|did not answer[^\n]*8080|8080[^\n]*did not answer"; What = "Melodious was installed, but the hub web app did not answer on port 8080 in time."; Next = "Wait a minute for the hub to finish restarting on Wi-Fi, then open the web app, or run the installer again. Keep the hub on its wall adapter." }
+    @{ Key = "ssh_ended"; Pattern = "ssh exited with (null|\d+)|EPIPE|Broken pipe"; What = "The connection to the hub over SSH ended before the update finished."; Next = "Keep this computer and the hub on the same network and keep the hub plugged in, then try again. If it keeps happening, check the log and try the installer again." }
+    @{ Key = "host_key_changed"; Pattern = "REMOTE HOST IDENTIFICATION|SSH host key changed|Host key verification failed"; What = "The hub security key changed since the last connection."; Next = "If you reset this hub yourself, trust the new key and try again. Otherwise, stop and check that you are connected to your own hub." }
+    @{ Key = "ssh_key_refused"; Pattern = "Permission denied"; What = "The hub refused the SSH key."; Next = "Use the SSH key that the installer created for this hub, then try again. The key is in the .ssh folder on this computer." }
+    @{ Key = "ssh_unreachable"; Pattern = "couldn't reach the hub over SSH|could not resolve|No route to host|Connection refused"; What = "The hub could not be reached over SSH on port 22."; Next = "Make sure the hub is powered on and on the same network as this computer, then try again." }
+    @{ Key = "no_ssh_client"; Pattern = "no ssh program|OpenSSH client|ENOENT|ssh\.exe"; What = "This computer has no SSH program."; Next = "Add the OpenSSH client, then try again. On Windows, add it in Settings under Optional features." }
+    @{ Key = "no_usb_hid"; Pattern = "No Harmony Hub USB HID|No Harmony Hub[^\n]*USB"; What = "This computer cannot see a Harmony Hub over USB."; Next = "Use a USB cable that carries data, not a charge-only cable. Plug the hub straight into this computer, not through a monitor or a USB hub. Try another USB port. On Windows, try running the app as administrator." }
+    @{ Key = "invalid_ssid"; Pattern = "Invalid Wi-Fi SSID|invalid_ssid"; What = "The Wi-Fi network name is not valid."; Next = "Enter the Wi-Fi network name exactly as it appears on the router, then try again." }
+    @{ Key = "hub_id"; Pattern = "Invalid Hub ID|Hub ID is required|Hub ID[^\n]*(missing|not found|required)|no Hub ID|hub_id[^\n]*(missing|required|not found)"; What = "The hub has no valid Hub ID, so Melodious cannot address it."; Next = "Run the root tool again so it writes the Hub ID, or pass the numeric Hub ID that the root tool printed. Do not guess the Hub ID." }
+    @{ Key = "timeout"; Pattern = "timed out|timeout|didn't finish the update in|did not finish in time"; What = "The update took too long and was stopped."; Next = "Keep the hub plugged in and this computer on the same network, then try again. The full log for this run is saved on this computer." }
+)
+$VerdictPlainKey = @{
+    $VerdictCapacity = "capacity_flash"
+    $VerdictRollbackCapacity = "rollback_capacity"
+    $VerdictConfigUncertain = "config_uncertain"
+    $VerdictValidation = "validation"
+}
+
+function Get-PlainError([string]$Text) {
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    foreach ($entry in $PlainErrors) {
+        if ($Text -match $entry.Pattern) { return $entry }
+    }
+    return $null
+}
+
 $TurnOffScriptPath = "/var/volatile/codex-turn-off.sh"
 $MelodiousOffMarker = "/etc/melodious-off"
 $LegacyMelodiousOffMarker = "/data/codex/melodious-off"
@@ -2951,6 +2988,12 @@ function Show-Verdict() {
     # InstallerCliUX; the verdict= KV line is the stable contract.
     KV "verdict=$Verdict"
     Info "Terminal verdict: $Verdict"
+    $plainKey = $VerdictPlainKey[$Verdict]
+    if ($plainKey) {
+        foreach ($entry in $PlainErrors) {
+            if ($entry.Key -eq $plainKey) { Info "$($entry.What) $($entry.Next)"; break }
+        }
+    }
     if ($Verdict -eq $VerdictAllowed) {
         Info "ALLOWED - validation and RAM headroom are sufficient for the selected mode."
         if ($PreflightOnly) {
@@ -4032,6 +4075,8 @@ Info "candidates=$($Candidates.Count) (codex_webui installed last)"
 # volatile staging tree unless an incomplete rollback preserved it.
 trap {
     Remove-StagingTree
+    $plain = Get-PlainError([string]$_)
+    if ($plain) { Info "$($plain.What) $($plain.Next)" }
     throw $_
 }
 
