@@ -8,6 +8,7 @@ on:
     paths:
       - desktop/**
       - tools/hub-root/**
+      - tools/installer_contract_smoke.py
       - install_webui.py
       - install_webui.ps1
       - restore_backup.ps1
@@ -23,6 +24,7 @@ on:
     paths:
       - desktop/**
       - tools/hub-root/**
+      - tools/installer_contract_smoke.py
       - install_webui.py
       - install_webui.ps1
       - restore_backup.ps1
@@ -79,6 +81,14 @@ jobs:
               exit 1
             }
           }
+      # Same hub states through all three installers: the Python behavioral
+      # suite runs for real, and the pwsh-gated sections run the PowerShell
+      # installer under pwsh against the smoke's fake hub (windows-latest
+      # ships pwsh). The desktop updater's placement numbers are parity
+      # checked against the same constants here.
+      - name: Installer contract smoke (pwsh runtime sections included)
+        run: python tools/installer_contract_smoke.py
+
       - name: Install the pinned bun
         run: |
           sh tools/ci/install_bun.sh "$HOME/.local/bin"
