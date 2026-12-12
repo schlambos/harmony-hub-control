@@ -1,0 +1,78 @@
+name: Bug report
+description: Report a bug in Melodious
+labels: ["bug"]
+body:
+  - type: input
+    id: melodious-version
+    attributes:
+      label: Melodious version
+      description: The version running on the hub or in the desktop app.
+      placeholder: e.g. 2.6.0-rc2
+    validations:
+      required: true
+  - type: dropdown
+    id: hub-firmware
+    attributes:
+      label: Hub firmware
+      description: Logitech firmware on the hub.
+      options:
+        - 4.15.600
+        - 4.11.6
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: hub-ram
+    attributes:
+      label: Hub RAM, if known
+      description: Memory size, if you know it.
+      options:
+        - 32 MB
+        - 64 MB
+        - Not sure
+  - type: input
+    id: remote-model
+    attributes:
+      label: Remote model
+      description: For example Harmony 950, Elite or Ultimate. Leave blank if you have no remote paired.
+      placeholder: e.g. Harmony 950
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: How it was installed
+      description: How Melodious was installed on the hub.
+      options:
+        - Desktop app
+        - Python
+        - PowerShell
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What you did, step by step.
+      placeholder: "1. ...\n2. ...\n3. ..."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      description: What you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: What happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Paste relevant logs. Mask the Wi-Fi name, email address, IP address and MAC address before posting.
+      placeholder: "Mask personal details first, for example SSID-XXXX, hub at 192.168.x.x"
+      render: shell
