@@ -12,8 +12,9 @@ const http = require("node:http");
 const path = require("node:path");
 
 const REPO = "schlambos/harmony-hub-control";
-const RELEASES_URL = `https://api.github.com/repos/${REPO}/releases?per_page=20`;
-const RELEASE_PAGE_PREFIX = `https://github.com/${REPO}/releases/`;
+const REPO_ID = 1313194597;
+const REPO_NAMES = [REPO, "schlambos/Melodious"];
+const RELEASES_URL = `https://api.github.com/repositories/${REPO_ID}/releases?per_page=20`;
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const UPDATES_FILE = "updates.json";
 // Release downloads leave api.github.com for GitHub's own download hosts.
@@ -49,7 +50,7 @@ function compareVersions(a, b) {
 }
 
 /** True only for HTTPS URLs on GitHub's hosts; github.com and the API must
-    also be inside this repository. */
+    also be inside this repository, by either name or by repository id. */
 function isGitHubUrl(rawUrl) {
   let u;
   try {
@@ -59,9 +60,27 @@ function isGitHubUrl(rawUrl) {
   }
   if (u.protocol !== "https:" || u.username || u.password || u.port) return false;
   if (!GITHUB_HOSTS.has(u.hostname)) return false;
-  if (u.hostname === "github.com") return u.pathname.startsWith(`/${REPO}/`);
-  if (u.hostname === "api.github.com") return u.pathname.startsWith(`/repos/${REPO}/`);
+  const pathname = u.pathname.toLowerCase();
+  if (u.hostname === "github.com") {
+    return REPO_NAMES.some((name) => pathname.startsWith(`/${name.toLowerCase()}/`));
+  }
+  if (u.hostname === "api.github.com") {
+    return pathname.startsWith(`/repositories/${REPO_ID}/`)
+      || REPO_NAMES.some((name) => pathname.startsWith(`/repos/${name.toLowerCase()}/`));
+  }
   return true;
+}
+
+function isReleasePageUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(String(rawUrl ?? ""));
+  } catch {
+    return false;
+  }
+  if (!isGitHubUrl(rawUrl) || u.hostname !== "github.com") return false;
+  const pathname = u.pathname.toLowerCase();
+  return REPO_NAMES.some((name) => pathname.startsWith(`/${name.toLowerCase()}/releases/`));
 }
 
 /**
@@ -87,7 +106,7 @@ function latestRelease(releases, { prefixes, assetFor, allowUrl, releaseCandidat
     }
     if (!assets[assetFor(version)]) continue;
     const url = String(rel.html_url ?? "");
-    if (!url.startsWith(RELEASE_PAGE_PREFIX) || !isGitHubUrl(url)) continue;
+    if (!isReleasePageUrl(url)) continue;
     if (best && compareVersions(version, best.version) <= 0) continue;
     best = { version, tag, url, publishedAt: String(rel.published_at ?? ""), assets, prerelease };
   }
