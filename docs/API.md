@@ -1796,7 +1796,9 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/remote-background" -Method Post `
 ```
 
 - `{"action":"upload","image":<PNG>,"thumbnail":<PNG>}`: base64 or `data:`
-  URLs of a 240x320 PNG and its 60x80 thumbnail, at most 512 KB each. The hub
+  URLs of a 240x320 PNG and its 60x80 thumbnail, at most 32 KB each (a
+  screen remote fetches pictures at about 7 KB/s; see
+  [REMOTE_BACKGROUNDS.md](REMOTE_BACKGROUNDS.md)). The hub
   checks both, saves them as `<name>.png` and `<name>_small.png`, makes the
   picture the background and puts it first in `UserImages`; a picture that
   drops off the list (past `MaxCount`) is deleted.

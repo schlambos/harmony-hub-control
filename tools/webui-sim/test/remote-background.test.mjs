@@ -4,13 +4,18 @@ import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { inflateSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import {
+  MAX_BACKGROUND_BYTES,
   SCREEN,
   THUMBNAIL,
+  backgroundPicture,
   cropRect,
   dragPan,
+  encodePalettePng,
   pictureBase,
+  pictureTooLargeMessage,
   pictureUrl,
   readBackground,
   savedMessage,
@@ -102,6 +107,106 @@ describe("remote background model", () => {
   });
 });
 
+/* The palette encoder (#463): a screen remote pulls pictures at about
+   7 KB/s, so a stored background is at most 32 KB — well inside the hub
+   watchdog's 15 s — and still a picture an Elite/Ultimate shows (8-bit
+   palette PNG). The card reduces colours until the picture fits and
+   refuses one that still doesn't. */
+function rgbaPixels(width, height, fn) {
+  const px = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const [r, g, b] = fn(x, y);
+      px.set([r, g, b, 255], (y * width + x) * 4);
+    }
+  }
+  return px;
+}
+function pngChunks(input) {
+  const bytes = Buffer.from(input);
+  assert.deepEqual([...bytes.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const chunks = [];
+  let at = 8;
+  while (at < bytes.length) {
+    const len = bytes.readUInt32BE(at);
+    chunks.push({ type: bytes.toString("latin1", at + 4, at + 8), data: bytes.subarray(at + 8, at + 8 + len) });
+    at += 12 + len;
+  }
+  return chunks;
+}
+function inflateRows(bytes, width, height) {
+  const idat = Buffer.concat(pngChunks(bytes).filter((c) => c.type === "IDAT").map((c) => c.data));
+  const raw = inflateSync(idat);
+  assert.equal(raw.length, height * (1 + width));
+  const rows = [];
+  for (let y = 0; y < height; y++) {
+    const row = raw.subarray(y * (1 + width), (y + 1) * (1 + width));
+    const filter = row[0];
+    assert.ok(filter === 0 || filter === 1, `filter ${filter}`);
+    const idx = [...row.subarray(1)];
+    if (filter === 1) for (let x = 1; x < width; x++) idx[x] = (idx[x] + idx[x - 1]) & 0xff;
+    rows.push(idx);
+  }
+  return rows;
+}
+
+describe("palette background encoding", () => {
+  it("caps a stored background at 32 KB", () => {
+    assert.equal(MAX_BACKGROUND_BYTES, 32 * 1024);
+  });
+
+  it("writes an 8-bit palette PNG the zlib way", () => {
+    const px = rgbaPixels(4, 2, () => [200, 30, 90]);
+    const bytes = encodePalettePng(4, 2, px, 256);
+    const chunks = pngChunks(bytes);
+    const ihdr = chunks.find((c) => c.type === "IHDR").data;
+    assert.equal(ihdr.readUInt32BE(0), 4);
+    assert.equal(ihdr.readUInt32BE(4), 2);
+    assert.equal(ihdr[8], 8);
+    assert.equal(ihdr[9], 3); // palette
+    const plte = chunks.find((c) => c.type === "PLTE").data;
+    assert.deepEqual([...plte], [200, 30, 90]);
+    const rows = inflateRows(bytes, 4, 2);
+    assert.deepEqual(rows, [[0, 0, 0, 0], [0, 0, 0, 0]]);
+  });
+
+  it("shrinks a photo-sized gradient to a small palette PNG under the cap", () => {
+    const { width, height } = SCREEN;
+    const px = rgbaPixels(width, height, (x, y) => [
+      Math.round((x * 255) / (width - 1)),
+      Math.round((y * 255) / (height - 1)),
+      128,
+    ]);
+    const picture = backgroundPicture(width, height, px);
+    assert.ok(picture, "a gradient fits");
+    assert.ok(picture.bytes.length <= MAX_BACKGROUND_BYTES, `${picture.bytes.length} bytes`);
+    assert.ok(picture.colors <= 256);
+    assert.match(picture.dataUrl, /^data:image\/png;base64,/);
+    assert.deepEqual(Buffer.from(picture.dataUrl.slice(22), "base64"), Buffer.from(picture.bytes));
+    const rows = inflateRows(picture.bytes, width, height);
+    assert.equal(rows.length, height);
+    for (const row of rows) for (const v of row) assert.ok(v < picture.colors);
+  });
+
+  it("refuses a picture that is still over the cap with fewer colours", () => {
+    let seed = 123456789;
+    const noise = () => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return (seed >> 16) & 0xff;
+    };
+    const px = rgbaPixels(SCREEN.width, SCREEN.height, () => [noise(), noise(), noise()]);
+    assert.equal(backgroundPicture(SCREEN.width, SCREEN.height, px, 1024), null);
+    assert.match(pictureTooLargeMessage(), /32 KB/);
+  });
+
+  it("the Background card encodes through the palette encoder and refuses over the cap", () => {
+    const view = readFileSync(new URL("../public/js/views/remotes.js", import.meta.url), "utf8");
+    assert.match(view, /backgroundPicture\(size\.width, size\.height/);
+    assert.match(view, /pictureTooLargeMessage\(\)/);
+    assert.doesNotMatch(view, /canvas\.toDataURL\("image\/png"\)/);
+  });
+});
+
 /* The Remotes page re-renders on every hub update. The Background card must
    survive that: on the hub a file picked while the page re-rendered went to a
    detached input and was lost, and a drag or zoom broke mid-gesture. */
@@ -137,8 +242,8 @@ const post = (path, body, headers = {}) => fetch(`${BASE}${path}`, {
 const getJson = async (path) => (await fetch(`${BASE}${path}`)).json();
 
 // The header the hub checks: signature, IHDR, width, height.
-function png(width, height) {
-  const b = Buffer.alloc(40);
+function png(width, height, pad = 0) {
+  const b = Buffer.alloc(40 + pad);
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
   b.writeUInt32BE(13, 8);
   b.write("IHDR", 12, "latin1");
@@ -216,6 +321,11 @@ describe("simulator remote background", () => {
     assert.match((await thumb.json()).error, /must be 60x80/);
     const notPng = await post("/api/remote-background", uploadRequest("data:image/png;base64,R0lGODlh", png(60, 80)));
     assert.match((await notPng.json()).error, /isn't a PNG|isn't base64/);
+    // A remote fetches pictures at about 7 KB/s, so the hub stores a
+    // background of at most 32 KB, well inside its watchdog's 15 s (#463).
+    const big = await post("/api/remote-background", uploadRequest(png(240, 320, 40 * 1024), png(60, 80)));
+    assert.equal(big.status, 400);
+    assert.match((await big.json()).error, /larger than 32 KB/);
     assert.equal((await post("/api/remote-background", { action: "select", image: "nope.png" })).status, 422);
     assert.equal((await post("/api/remote-background", { action: "select", image: "../x.png" })).status, 400);
     assert.equal((await post("/api/remote-background", { action: "rotate" })).status, 400);
