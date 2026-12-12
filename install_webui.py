@@ -11,6 +11,15 @@ under /var/volatile/codex-install-* (RAM), verified against locally computed
 MD5 sums using strict BusyBox md5sum output, and compared with the hub's
 current files. Candidates that already match are left alone.
 
+RAM is measured, and the staging placement chosen, BEFORE anything is
+uploaded (#453): only the files that actually change are sent, and when the
+hub's free RAM cannot hold the staged files plus the rollback copies plus
+the safety margin, they are staged on flash at /cache/codex-install-*
+instead (or, when /cache cannot hold them either, installed in batches that
+each fit, each with its own verified rollback). A hub that cannot hold even
+one file anywhere is refused before anything is written, with the real
+numbers.
+
 The hub's BusyBox has no mktemp, stat, df, or sync applets, so everything
 here uses only cat, cp, ln, mv, rm, chmod, mkdir, ls -l, awk, and md5sum.
 Free flash is measured by payload/helpers/codex_flash_free, which runs from
@@ -18,12 +27,26 @@ the RAM staging tree and is never installed. The preflight compares it with
 an estimate of what the changed files take on the hub's compressing jffs2 and
 blocks (BLOCKED_CAPACITY) before writing anything when they don't fit.
 
-Changed files install as a two-phase commit:
+Changed files normally install as a two-phase commit:
 
   1. copy each changed file next to its destination as <dest>.codex-new and
      verify it; if flash fills up anyway, every .codex-new is removed and no
      live file has changed (BLOCKED_CAPACITY);
   2. rename each .codex-new over its destination, codex_webui last.
+
+When that peak (every new copy at once) does not fit the free flash, the
+install switches to a sequential low-flash plan (#411): files are replaced
+one at a time (write and verify <dest>.codex-new, rename it in, then the
+next), so the peak is the largest single step, not the sum. The handoff
+backup is kept in RAM during the install and saved to flash afterwards
+only if space then allows. If even one file's new copy alone does not fit,
+the planner frees that file's old copy first (its verified RAM rollback
+copy already exists) and only then writes and renames the new one in:
+the destination is briefly absent, never partial, and a power loss in
+that window leaves the hub booting over SSH with that one file missing
+until the installer is run again. When space is still short the planner
+first prunes Melodious backup generations to the newest one of each kind
+(the user is told, in the report and in removed_legacy lines).
 
 When harmony-hub-root already left its dropbearmulti on the hub (either
 build of our Dropbear: DROPBEAR_BUILDS), phase 1
@@ -73,6 +96,34 @@ ROOT = Path(__file__).resolve().parent
 PAYLOAD = ROOT / "payload"
 
 STAGE_PREFIX = "/var/volatile/codex-install-"
+# #453: a 32 MB hub cannot hold the staged candidates and the rollback copies
+# in RAM, and it stalls when /var/volatile fills. /cache is the stock mtd5
+# jffs2 partition (the hub's own crash logs live there and Melodious already
+# writes /cache/bin); it is not the install's /data flash budget. When RAM is
+# short the candidates and the rollback copies are staged there instead, in
+# one private 0700 folder that is removed when the install ends.
+CACHE_PATH = "/cache"
+CACHE_STAGE_PREFIX = "/cache/codex-install-"
+# #460: stock's software update writes into /cache too. A firmware download
+# starts with system.clearCache() (it deletes everything in /cache) and then
+# writes /cache/tempOta, /cache/tempOta<version>.zip and, at install time,
+# /cache/ota-update.zip. Staging over one of those would delete a download in
+# progress, and a download starting would delete the staging tree. An OTA
+# artifact already there means /cache is not ours to use. Stock clears /cache
+# before it downloads, so the free space to leave is not a firmware image;
+# keep CACHE_MIN_FREE_BYTES spare for its crash logs and normal writes.
+CACHE_OTA_PROBE = (
+    'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip '
+    '/cache/ota-update-complete.zip /cache/factoryreset; do '
+    '[ -e "$p" ] && echo "ota=$p"; done'
+)
+# Linux 6.18 / Layout R (mtd5 named "store", no "cache" MTD) has no dedicated
+# /cache flash partition: 6.18 mounts /cache on tmpfs (RAM) or /data.
+CACHE_MTD_PROBE = (
+    'if [ -r /proc/mtd ] && grep -q \'"store"\' /proc/mtd 2>/dev/null && '
+    '! grep -q \'"cache"\' /proc/mtd 2>/dev/null; then echo layout_r; fi'
+)
+CACHE_MIN_FREE_BYTES = 1024 * 1024
 HANDOFF_ROOT = "/data/codex-backups"
 HANDOFF_BUDGET_BYTES = 256 * 1024
 HANDOFF_KEEP = 3
@@ -91,9 +142,25 @@ FLASH_PATH = "/data"
 JFFS2_PAGE = 4096
 JFFS2_NODE_HEADER = 68
 JFFS2_DIRENT_HEADER = 40
-# Flash kept spare on top of the estimate: one 64 KiB erase block plus 5%.
-FLASH_MARGIN_BYTES = 64 * 1024
-FLASH_MARGIN_PERCENT = 5
+# Flash kept spare on top of the estimate (#452). The free figure the hub
+# reports counts space jffs2 will not give to a write: once fewer than its
+# reserved erase blocks are free, a write is refused as soon as the dirty
+# space left to reclaim drops under one erase block plus 1% of the partition
+# (117,964 bytes on the hub's 5 MiB /data with 64 KiB blocks). Measured on a
+# real hub: with 106,496 bytes still reported free not even a 2-byte file
+# could be written, and codexactivity.lua (139,568 estimated, about 145,000
+# real) needed 262,144 reported free to be written beside itself. So keep
+# 128 KiB the hub reports but cannot write, plus 10% for the estimate itself
+# (codex_webui took 954,368 bytes against 884,364 estimated).
+FLASH_MARGIN_BYTES = 128 * 1024
+FLASH_MARGIN_PERCENT = 10
+# Free flash reads low for a few seconds after files are removed (erase
+# blocks waiting to be erased are not counted yet). Before a step gives up
+# on writing the new copy beside the old one, it re-reads up to this many
+# times, this far apart, while the figure is still rising.
+FLASH_SETTLE_READS = 3
+FLASH_SETTLE_SECONDS = 2.0
+NO_SPACE_TEXT = "No space left on device"
 
 # USB Ethernet driver modules (usb_eth_service.sh loads them from here).
 USB_NET_MODULES_DIR = "/data/codex/modules/usb-net/"
@@ -176,7 +243,8 @@ HARMONY_NG_SCAN = (
     "for p in " + " ".join(HARMONY_NG_STOCK_PROGRAMS) + "; do "
     '[ -f "$p" ] && [ ! -x "$p" ] && echo "ng_noexec path=$p"; done; '
     "[ -f /usr/sbin/dropbear ] && [ ! -L /usr/sbin/dropbear ] && "
-    "grep -E '/data/dropbearmulti|/data/harmony/' /usr/sbin/dropbear >/dev/null 2>&1 && echo 'ng_wrapper path=/usr/sbin/dropbear'; "
+    # No grep -E on the stock BusyBox (invalid option there): two plain greps.
+    "(grep '/data/dropbearmulti' /usr/sbin/dropbear >/dev/null 2>&1 || grep '/data/harmony/' /usr/sbin/dropbear >/dev/null 2>&1) && echo 'ng_wrapper path=/usr/sbin/dropbear'; "
     "[ -x /data/harmony/init.sh ] && grep /data/harmony/ /etc/init.d/rcS.local >/dev/null 2>&1 && echo 'ng_running path=/etc/init.d/rcS.local'; "
     "grep '^root::' /etc/passwd >/dev/null 2>&1 && echo 'ng_blank_password path=/etc/passwd'; :"
 )
@@ -188,7 +256,14 @@ def harmony_ng_remove_command(links: dict[str, str]) -> str:
     is written; anything still there afterwards is reported as kept=."""
     paths = " ".join(remote_quote(p) for p in sorted(links))
     restore = ["#!/bin/sh", "# Puts back the Harmony-NG links install_webui.py removed."]
-    restore += [f"ln -sf {remote_quote(links[p])} {remote_quote(p)}" for p in sorted(links)]
+    # Temp name + rename, never ln -sf: -sf unlinks the destination first,
+    # so a full flash would destroy the working link (one is /usr/sbin/dropbear).
+    restore += [
+        f"rm -f {remote_quote(p + '.codex-new-link')}; "
+        f"ln -s {remote_quote(links[p])} {remote_quote(p + '.codex-new-link')} && "
+        f"mv -f {remote_quote(p + '.codex-new-link')} {remote_quote(p)}"
+        for p in sorted(links)
+    ]
     restore_args = " ".join(remote_quote(line) for line in restore)
     return (
         f'B={HARMONY_NG_BACKUP_PREFIX}$(date +%Y%m%d-%H%M%S); '
@@ -203,6 +278,9 @@ def harmony_ng_remove_command(links: dict[str, str]) -> str:
 # older ones are dead weight the installer removes on its own. The handoff
 # this install creates is added after cleanup and kept by prune_handoffs().
 BACKUP_KEEP = 3
+# Low-flash installs (#411) prune backups to the newest generation only,
+# and only when the sequential plan still does not fit without it.
+LOW_FLASH_KEEP = 1
 RESOURCE_BACKUP_ROOT = "/data/codex/resource-backups"
 REPAIR_REMOTE_MAPS_FLAG = "/data/codex/repair_remote_maps"
 BACKUP_ROOTS = [RESOURCE_BACKUP_ROOT, HANDOFF_ROOT, "/data/codex/update-backups"]
@@ -536,6 +614,163 @@ SSH_KEY_HINT = (
 )
 VERDICT_CONFIG_UNCERTAIN = "BLOCKED_CONFIGURATION_UNCERTAINTY"
 VERDICT_VALIDATION = "BLOCKED_VALIDATION_FAILURE"
+
+# Plain-English explanations for known failures: what happened, and one
+# concrete next step. The same wording is in desktop/src/plain-errors.js,
+# desktop/src/wizard/flow.js and install_webui.ps1; the desktop plain
+# errors test proves the copies agree. The technical verdict lines still
+# follow for the log and for tooling that reads them.
+PLAIN_ERRORS = [
+    (
+        "tde_gate",
+        r"TDE gate|tdeenable|code=203|Firmware download in progress|stuck waiting on Logitech|harmony\.log\?put writer is not ready",
+        "Your hub is stuck waiting on Logitech's servers and local setup did not finish in time.",
+        "Nothing on the hub was changed. Wait a few minutes, then run setup again later. Keep the hub on its wall adapter while setup runs.",
+    ),
+    (
+        "ram_short_staging",
+        r"Not enough free RAM for the staged files|staged on /cache flash instead",
+        "The hub does not have enough free memory to hold the whole update at once.",
+        "The installer puts the files on the hub's /cache flash instead, which uses no hub memory, and removes them when it finishes. Keep the hub on its wall adapter.",
+    ),
+    (
+        "batch_install",
+        r"so the install runs in [0-9]+ batches|Sending batch [0-9]+ of [0-9]+|installed in smaller batches",
+        "The hub cannot hold the whole update at once, so the installer sends it in smaller batches.",
+        "Keep the hub on its wall adapter and this computer connected until every batch finishes.",
+    ),
+    (
+        "cache_firmware_guard",
+        r"Logitech firmware update is staged there|the /cache update check didn't answer|firmware-download guard",
+        "Melodious did not use the hub's /cache space because a Logitech firmware update may be using it.",
+        "Wait for any firmware update to finish, then restart the hub and run the installer again.",
+    ),
+    (
+        "cache_space",
+        r"only [0-9]+ bytes are free there|at least [0-9]+ (?:are left|stay) for the hub's own logs",
+        "The hub's /cache space is too full for a safe update.",
+        "Free space on /cache, then run the installer again. The hub keeps some /cache space for its own logs and firmware updates.",
+    ),
+    (
+        "rollback_capacity",
+        r"BLOCKED_ROLLBACK_CAPACITY|not enough free RAM|enough free memory for a safe update|rollback copies of the files|free RAM [^\n]*rollback copies \+ margin|this update needs [^\n]*bytes of RAM|can't hold this update|cannot hold the files|even one file at a time|alone needs [^\n]*bytes of RAM",
+        "The hub does not have enough free memory or /cache space to hold even one of the update's files safely.",
+        "Restart the hub to free memory, free space on /cache, then run the installer again. Nothing was changed.",
+    ),
+    (
+        "capacity_flash",
+        r"BLOCKED_CAPACITY|not enough free flash|insufficient free flash|even with older backup generations removed|short by [^\n]*bytes",
+        "The hub does not have enough free space on flash for Melodious.",
+        "Free flash space on the hub, then run the installer again. If you no longer use a Harmony Hub Extender, back up and remove its package too. Nothing was changed.",
+    ),
+    (
+        "config_uncertain",
+        r"BLOCKED_CONFIGURATION_UNCERTAINTY",
+        "The hub has no clear Melodious setup to update, so the installer cannot tell what to keep.",
+        "Pass the numeric Hub ID, or use a clean install, then run the installer again. Nothing was changed.",
+    ),
+    (
+        "validation",
+        r"BLOCKED_VALIDATION_FAILURE|Installer preflight blocked",
+        "A safety check failed before anything was installed.",
+        "Nothing was changed. Read the technical details in the log, fix the cause, then run the installer again.",
+    ),
+    (
+        "webui_unreachable",
+        r"did not become reachable|Web UI did not|unreachable on port 8080|did not answer[^\n]*8080|8080[^\n]*did not answer",
+        "Melodious was installed, but the hub web app did not answer on port 8080 in time.",
+        "Wait a minute for the hub to finish restarting on Wi-Fi, then open the web app, or run the installer again. Keep the hub on its wall adapter.",
+    ),
+    (
+        "ssh_upload_dropped",
+        r"link to the hub keeps dropping",
+        "The connection to the hub kept dropping while files were being sent to it.",
+        "Move the hub closer to the router or use a wired computer, then try again. Nothing changed on the hub.",
+    ),
+    (
+        "ssh_ended",
+        r"ssh exited with (null|\d+)|EPIPE|Broken pipe",
+        "The connection to the hub over SSH ended before the update finished.",
+        "Keep this computer and the hub on the same network and keep the hub plugged in, then try again. If it keeps happening, check the log and try the installer again.",
+    ),
+    (
+        "host_key_changed",
+        r"REMOTE HOST IDENTIFICATION|SSH host key changed|Host key verification failed",
+        "The hub security key changed since the last connection.",
+        "If you reset this hub yourself, trust the new key and try again. Otherwise, stop and check that you are connected to your own hub.",
+    ),
+    (
+        "ssh_key_missing",
+        r"SSH private key|no SSH key|SSH key (was )?not found",
+        "This computer has no SSH key for signing in to your hub.",
+        "Run the root step again so it creates the key in the .ssh folder on this computer, then try again.",
+    ),
+    (
+        "ssh_key_refused",
+        r"Permission denied",
+        "The hub refused the SSH key.",
+        "Use the SSH key that the installer created for this hub, then try again. The key is in the .ssh folder on this computer.",
+    ),
+    (
+        "ssh_unreachable",
+        r"couldn't reach the hub over SSH|could not resolve|No route to host|Connection refused",
+        "The hub could not be reached over SSH on port 22.",
+        "Make sure the hub is powered on and on the same network as this computer, then try again.",
+    ),
+    (
+        "no_ssh_client",
+        r"no ssh program|OpenSSH client|ENOENT|ssh\.exe",
+        "This computer has no SSH program.",
+        "Add the OpenSSH client, then try again. On Windows, add it in Settings under Optional features.",
+    ),
+    (
+        "no_usb_hid",
+        r"No Harmony Hub USB HID|No Harmony Hub[^\n]*USB",
+        "This computer cannot see a Harmony Hub over USB.",
+        "Use a USB cable that carries data, not a charge-only cable. Plug the hub straight into this computer, not through a monitor or a USB hub. Try another USB port. On Windows, try running the app as administrator.",
+    ),
+    (
+        "invalid_ssid",
+        r"Invalid Wi-Fi SSID|invalid_ssid",
+        "The Wi-Fi network name is not valid.",
+        "Enter the Wi-Fi network name exactly as it appears on the router, then try again.",
+    ),
+    (
+        "hub_id",
+        r"Invalid Hub ID|Hub ID is required|Hub ID[^\n]*(missing|not found|required)|no Hub ID|hub_id[^\n]*(missing|required|not found)",
+        "The hub has no valid Hub ID, so Melodious cannot address it.",
+        "Run the root tool again so it writes the Hub ID, or pass the numeric Hub ID that the root tool printed. Do not guess the Hub ID.",
+    ),
+    (
+        "timeout",
+        r"timed out|timeout|didn't finish the update in|did not finish in time",
+        "The update took too long and was stopped.",
+        "Keep the hub plugged in and this computer on the same network, then try again. The full log for this run is saved on this computer.",
+    ),
+]
+PLAIN_ERROR_RES = [(key, re.compile(pattern, re.IGNORECASE), what, nxt) for key, pattern, what, nxt in PLAIN_ERRORS]
+VERDICT_PLAIN_KEY = {
+    VERDICT_CAPACITY: "capacity_flash",
+    VERDICT_ROLLBACK_CAPACITY: "rollback_capacity",
+    VERDICT_CONFIG_UNCERTAIN: "config_uncertain",
+    VERDICT_VALIDATION: "validation",
+}
+
+
+def plain_error_for(text: str) -> tuple[str, str, str] | None:
+    """The plain (key, what, next) entry for a raw error text, or None."""
+    for key, pattern, what, nxt in PLAIN_ERROR_RES:
+        if pattern.search(text or ""):
+            return key, what, nxt
+    return None
+
+
+def plain_text_for_key(key: str) -> str:
+    """The plain sentence and next step for a catalog key."""
+    for entry_key, _pattern, what, nxt in PLAIN_ERROR_RES:
+        if entry_key == key:
+            return f"{what} {nxt}"
+    raise KeyError(key)
 
 MD5_LINE_RE = re.compile(r"^([0-9a-f]{32})  (.+)$")
 
@@ -1224,6 +1459,10 @@ def warn_experimental_turn_off_on() -> None:
 
 
 def fail(message: str) -> None:
+    plain = plain_error_for(message)
+    if plain is not None:
+        _key, what, nxt = plain
+        print(f"\n{what} {nxt}", file=sys.stderr)
     print(f"\nERROR: {message}", file=sys.stderr)
     sys.exit(1)
 
@@ -1266,51 +1505,212 @@ def read_json_file(path: Path) -> object | None:
         return None
 
 
-def resolve_saved_hub_id(hub_host: str) -> tuple[str, Path] | None:
-    """The Hub ID the root tool saved for this host, or None.
-
-    known_hubs.json, last_root.json and harmony_hub_id.json name the host each
-    ID belongs to; only a record for this host counts. The plain hub_id.txt
-    files carry no host, so they are used only when no host-tagged record
-    exists at all (a handoff from before the root tool tagged them): next to
-    tagged records, a plain file is the last hub rooted, which may be another
-    one (Hub 1's ID was offered for Hub 2 this way).
-    """
-    home = Path.home()
-    tagged = False
-    known_path = home / ".harmony-hub" / "known_hubs.json"
-    if known_path.is_file():
-        known = read_json_file(known_path)
-        if isinstance(known, dict) and known:
-            tagged = True
-            entry = known.get(hub_host)
-            if isinstance(entry, dict):
-                hub_id = str(entry.get("hub_id", "")).strip()
-                if valid_hub_id(hub_id):
-                    return hub_id, known_path
-    for path in (home / ".harmony-hub" / "last_root.json", ROOT / "harmony_hub_id.json"):
-        if not path.is_file():
-            continue
-        last = read_json_file(path)
-        if not isinstance(last, dict) or not str(last.get("host", "")).strip():
-            continue
-        tagged = True
-        if str(last.get("host", "")).strip() == hub_host:
-            hub_id = str(last.get("hub_id", "")).strip()
+def known_hubs_by_host() -> dict[str, str]:
+    """Host -> Hub ID for every hub the root tool has handed off on this machine."""
+    known = read_json_file(Path.home() / ".harmony-hub" / "known_hubs.json")
+    found: dict[str, str] = {}
+    if isinstance(known, dict):
+        for host, entry in known.items():
+            if not isinstance(entry, dict):
+                continue
+            hub_id = str(entry.get("hub_id", "")).strip()
             if valid_hub_id(hub_id):
-                return hub_id, path
-    if tagged:
-        return None
-    for path in (home / ".harmony-hub" / "hub_id.txt", ROOT / "harmony_hub_id.txt"):
+                found[str(host).strip()] = hub_id
+    last = read_json_file(Path.home() / ".harmony-hub" / "last_root.json")
+    if isinstance(last, dict):
+        hub_id = str(last.get("hub_id", "")).strip()
+        host = str(last.get("host", "")).strip()
+        if valid_hub_id(hub_id) and host and host not in found:
+            found[host] = hub_id
+    return found
+
+
+def resolve_saved_hub_id(hub_host: str) -> tuple[str, Path] | None:
+    """A saved Hub ID for this host, or None.
+
+    Only host-scoped records are read. ``~/.harmony-hub/hub_id.txt`` and
+    ``harmony_hub_id.txt`` hold whichever hub was rooted last, with no host and
+    no hub identity, so a second hub set up from the same machine inherited the
+    first hub's ID (#428). They are never read here.
+    """
+    candidate_paths: list[Path] = []
+    home = Path.home()
+    candidate_paths.extend(
+        [
+            home / ".harmony-hub" / "known_hubs.json",
+            home / ".harmony-hub" / "last_root.json",
+        ]
+    )
+
+    seen: set[Path] = set()
+    for path in candidate_paths:
+        if path in seen:
+            continue
+        seen.add(path)
         if not path.is_file():
             continue
-        try:
-            hub_id = path.read_text(encoding="utf-8").strip()
-        except OSError:
+        if path.name == "known_hubs.json":
+            known = read_json_file(path)
+            if isinstance(known, dict):
+                entry = known.get(hub_host)
+                if isinstance(entry, dict):
+                    hub_id = str(entry.get("hub_id", "")).strip()
+                    if valid_hub_id(hub_id):
+                        return hub_id, path
             continue
-        if valid_hub_id(hub_id):
-            return hub_id, path
+        if path.name == "last_root.json":
+            last = read_json_file(path)
+            if isinstance(last, dict) and str(last.get("host", "")) == hub_host:
+                hub_id = str(last.get("hub_id", "")).strip()
+                if valid_hub_id(hub_id):
+                    return hub_id, path
+            continue
     return None
+
+
+HUB_PREFERENCES_PATH = "/data/luaworks/provision/preferences"
+HUB_REPORTED_ID_KEYS = (
+    "activeRemoteId",
+    "active_remote_id",
+    "remoteId",
+    "remote_id",
+    "hubId",
+    "hub_id",
+    "GlobalRemoteId",
+    "globalRemoteId",
+    "global_remote_id",
+)
+
+
+def hub_reported_hub_id_command() -> str:
+    """Remote shell snippet that prints what this hub reports as its own ID."""
+    return f"cat {HUB_PREFERENCES_PATH} 2>/dev/null || true"
+
+
+def extract_reported_hub_ids(text: str) -> list[str]:
+    """Hub IDs the hub itself reports in its provisioning preferences.
+
+    ``cloudAuth`` is ``domain;accountId;globalRemoteId;token``; only the third
+    field is a Hub ID, the second is the Logitech account and is left out so an
+    account number can never be mistaken for this hub's ID.
+    """
+    ids: list[str] = []
+
+    def add(value: str) -> None:
+        value = value.strip()
+        if valid_hub_id(value) and value not in ids:
+            ids.append(value)
+
+    for match in re.finditer(r'"?cloudAuth"?\s*[,=:]\s*"?([^"\n\r]+)', text, re.I):
+        parts = [part.strip().strip('"') for part in match.group(1).split(";")]
+        if len(parts) >= 3:
+            add(parts[2])
+    key_alt = "|".join(re.escape(name) for name in HUB_REPORTED_ID_KEYS)
+    for pattern in (
+        rf'"(?:{key_alt})"\s*:\s*"?(\d{{4,}})"?',
+        rf'\b(?:{key_alt})\s*[,=:]\s*"?(\d{{4,}})"?',
+    ):
+        for match in re.finditer(pattern, text, re.I):
+            add(match.group(1))
+    return ids
+
+
+def verify_hub_id_for_target(
+    *,
+    hub_id: str,
+    hub_host: str,
+    source: str,
+    reported_ids: list[str],
+    known_hubs: dict[str, str],
+) -> str | None:
+    """Why this Hub ID must not be written to this hub, or None when it may be.
+
+    ``source`` is ``"explicit"``, ``"hub"`` (already on the hub) or ``"saved"``
+    (a root-tool handoff file).
+
+    The hub's own report wins: when this hub reports the ID, it is this hub's
+    ID even if ``known_hubs`` still lists it at another address (DHCP moved
+    the hub). The ID is refused as another hub's only when this hub does not
+    report it: it reports a different one, or it reports none and a known hub
+    at another address has it.
+    """
+    if hub_id in reported_ids:
+        return None
+    if reported_ids:
+        return (
+            f"Hub ID {hub_id} is not this hub's ID: the hub at {hub_host} reports "
+            f"{', '.join(reported_ids)}. This run stopped before writing anything. "
+            f"Re-run with --hub-id {reported_ids[0]}."
+        )
+    other_hosts = sorted(h for h, other in known_hubs.items() if other == hub_id and h != hub_host)
+    if other_hosts:
+        return (
+            f"Hub ID {hub_id} already belongs to the hub at {other_hosts[0]}. "
+            "Every hub needs its own Hub ID, so this run stopped before writing anything. "
+            f"Set up the hub at {hub_host} with the ID that hub reports, or pass --hub-id with it."
+        )
+    if source == "saved" and not reported_ids:
+        return (
+            f"Hub ID {hub_id} came from a saved file on this computer, and the hub at {hub_host} "
+            "does not report it, so it cannot be this hub's ID. This run stopped before writing "
+            "anything. Pass --hub-id with the ID this hub reports."
+        )
+    return None
+
+
+def update_known_hubs_for_reported_hub_id(
+    *,
+    hub_host: str,
+    hub_id: str,
+    known_hubs: dict[str, str],
+) -> list[str]:
+    """Point the host-scoped records at the host that reports this Hub ID.
+
+    A hub that DHCP moved still reports its own ID, but ``known_hubs.json``
+    has that ID at its old address. The hub itself is the authority, so the
+    stale entries are replaced with one for ``hub_host`` (other hubs' entries
+    are kept), and a ``last_root.json`` naming a stale host gets the new one.
+    Best-effort: a local file problem must not stop an install the hub itself
+    verified. Returns the stale hosts that were corrected.
+    """
+    stale_hosts = sorted(h for h, other in known_hubs.items() if other == hub_id and h != hub_host)
+    if not stale_hosts:
+        return []
+    config_dir = Path.home() / ".harmony-hub"
+    try:
+        known_path = config_dir / "known_hubs.json"
+        known = read_json_file(known_path)
+        if not isinstance(known, dict):
+            known = {}
+        moved_entry: dict[str, object] = {}
+        for host in stale_hosts:
+            entry = known.get(host)
+            if not moved_entry and isinstance(entry, dict):
+                moved_entry = dict(entry)
+            known.pop(host, None)
+        moved_entry["host"] = hub_host
+        moved_entry["hub_id"] = hub_id
+        known[hub_host] = moved_entry
+        config_dir.mkdir(parents=True, exist_ok=True)
+        known_path.write_text(json.dumps(known, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        last_path = config_dir / "last_root.json"
+        last = read_json_file(last_path)
+        if (
+            isinstance(last, dict)
+            and str(last.get("hub_id", "")).strip() == hub_id
+            and str(last.get("host", "")).strip() in stale_hosts
+        ):
+            last["host"] = hub_host
+            last_path.write_text(json.dumps(last, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError as exc:
+        info(f"could not update the saved hub records for {hub_host} ({exc}); continuing")
+        return []
+    info(
+        f"the hub at {hub_host} reports hub id {hub_id}, so the saved hub records "
+        f"now point {hub_id} at {hub_host} (was {', '.join(stale_hosts)})"
+    )
+    return stale_hosts
 
 
 def remote_quote(value: str) -> str:
@@ -1344,6 +1744,18 @@ def flash_estimate(data: bytes, name: str) -> int:
         stored = min(len(zlib.compress(page, 3)), len(page))
         total += (JFFS2_NODE_HEADER + stored + 3) & ~3
     return total
+
+
+def free_old_copy_command(dest: str) -> str:
+    """Hub shell for tier 2: stop what runs `dest`, then empty it (see
+    Installer.free_old_copy). Prints "emptied" once the file is empty."""
+    base = remote_quote(dest.rsplit("/", 1)[-1])
+    return (
+        f"killall {base} 2>/dev/null; n=0; "
+        f"until cp /dev/null {remote_quote(dest)} 2>/dev/null; do n=$((n+1)); "
+        f"[ $n -ge 15 ] && exit 1; [ $n -ge 5 ] && killall -9 {base} 2>/dev/null; sleep 1; done; "
+        "echo emptied"
+    )
 
 
 def flash_margin(estimate: int) -> int:
@@ -1528,6 +1940,24 @@ class Installer:
         self.staged_total = 0
         self.ram_free_bytes = 0
         self.ram_required_bytes = 0
+        # #453: where the candidates and the rollback copies are staged
+        # ("ram" under /var/volatile, or "cache" on the mtd5 flash), the
+        # batches the install is split into, and the numbers behind both.
+        self.work_root = ""
+        self.stage_placement = "ram"
+        self.is_kernel6 = False
+        self.cache_avail: int | None = None
+        self.cache_total = 0
+        self.cache_note = ""
+        self.cache_ota_note = ""
+        self.cache_space_note = ""
+        self.batches: list[list[Candidate]] = []
+        self.batch_placements: list[str] = []
+        self.batch_index = 0
+        # The batch being installed right now (None before the install starts).
+        self.current_batch: list[Candidate] | None = None
+        self.placement_shortfall = 0
+        self.placement_reason = ""
         self.verdict = VERDICT_VALIDATION
         self.verdict_reasons: list[str] = []
         self.generations = {"handoff": 0, "resource": 0, "settings": 0, "update": 0}
@@ -1543,6 +1973,25 @@ class Installer:
         self.flash_required = 0
         self.flash_released = 0
         self.flash_note = ""
+        # Capacity plan chosen by build_plans (see plan_install): the normal
+        # two-phase commit, or the sequential low-flash install. Defaults
+        # keep the historical two-phase behaviour until planning runs.
+        self.install_mode = "two-phase"
+        self.handoff_on_flash = True
+        self.handoff_ram_dir = ""
+        self.tier2_dests: list[str] = []
+        # Destinations whose old copy this run really freed before writing
+        # the new one: planned tier 2, or tier 1 that ran out of flash.
+        self.tier2_used: list[str] = []
+        self.plan_fits = True
+        self.plan_prune_credit = 0
+        self.plan_needs_prune = False
+        self.pruned_to_one = False
+        self.flash_shortfall_bytes = 0
+        self.copies_flash = 0
+        # Backup generations by kind from the last scan: kind -> oldest-first
+        # [(path, raw bytes, files)]; update-backups are never listed here.
+        self.backup_gens_by_kind: dict[str, list[tuple[str, int, int]]] = {}
         # "preflight" when the measured check blocked, "phase1" when a copy failed.
         self.capacity_stage = ""
         self.root_tool_stages: list[dict[str, object]] = []
@@ -1581,6 +2030,10 @@ class Installer:
             "BatchMode=yes",
             "-o",
             "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=3",
             f"{self.args.ssh_user}@{self.args.hub_host}",
         ]
 
@@ -1661,23 +2114,94 @@ class Installer:
         if out != stage:
             raise RuntimeError(f"staging tree creation echoed {out!r}, expected {stage!r}")
         self.stage = stage
+        self.work_root = stage
         kv(f"staging_dir={self.stage}")
         info("mode=0700 owner-only volatile staging; deleted before exit unless rollback needs it")
 
-    def upload_candidates(self) -> None:
+    def create_cache_stage(self) -> None:
+        """The same private 0700 tree on /cache flash, for a RAM-short hub."""
+        step("Creating private staging tree on flash (/cache)")
+        root = f"{CACHE_STAGE_PREFIX}{stage_suffix()}"
+        if not re.match(r"^/cache/codex-install-[0-9a-z]+$", root):
+            raise RuntimeError(f"unsafe staging path: {root!r}")
+        cmd = f"mkdir {remote_quote(root)} && chmod 700 {remote_quote(root)} && echo {remote_quote(root)}"
+        out = self.run_remote(cmd, timeout=30).strip()
+        if out != root:
+            raise RuntimeError(f"staging tree creation echoed {out!r}, expected {root!r}")
+        self.work_root = root
+        self.stage_placement = "cache"
+        kv(f"staging_dir_flash={root}")
+        info("mode=0700 owner-only staging on /cache flash; removed when the install ends")
+
+    def sweep_cache_stages(self) -> None:
+        """Remove /cache staging trees an earlier, crashed install left behind.
+
+        Only this installer's own /cache/codex-install-<hex> folders, by exact
+        name shape; nothing else on /cache is ever touched (the hub's own
+        crash logs and Melodious's /cache/bin live there)."""
+        code, out, _err = self.run_remote_rc(
+            "for d in /cache/codex-install-*; do "
+            '[ -d "$d" ] || continue; '
+            'case "$d" in /cache/codex-install-*) ;; *) continue ;; esac; '
+            'case "${d#/cache/codex-install-}" in ""|*[!a-z0-9]*) continue ;; esac; '
+            'rm -rf "$d" && echo "swept=$d"; done',
+            timeout=60,
+        )
+        if code != 0:
+            return
+        for line in out.splitlines():
+            if line.startswith("swept="):
+                kv(f"cache_stage_swept={line[len('swept='):]}")
+
+    def upload_candidates(self, cands: list[Candidate] | None = None) -> None:
         step("Uploading candidates to staging")
-        for index, cand in enumerate(self.candidates):
+        for index, cand in enumerate(cands if cands is not None else self.active_candidates()):
             name = f"{index:02d}-{cand.dest.rsplit('/', 1)[-1]}"
             cand.staged_name = name
-            remote = f"{self.stage}/{name}"
+            remote = f"{self.work_root}/{name}"
             command = (
                 f"cat > {remote_quote(remote)} && "
                 f"chmod 600 {remote_quote(remote)}"
             )
             timeout = max(90, 45 + int(cand.bytes / 12000))
-            self.run_remote(command, cand.data(), timeout=timeout, quiet=True)
+            data = cand.data()
             shown = "<hidden>" if cand.sensitive else cand.md5
-            kv(f"staged index={index} dest={cand.dest} bytes={cand.bytes} md5={shown}")
+            # #456: on a weak or flaky link an upload can stall partway and
+            # time out. Resend just this file (partial removed first, md5
+            # checked after each try) instead of aborting the whole install;
+            # only a link that keeps dropping stops it, saying so plainly.
+            last_error: Exception | None = None
+            for attempt in range(1, 4):
+                started = time.monotonic()
+                try:
+                    self.run_remote(command, data, timeout=timeout, quiet=True)
+                    got = self.remote_md5(remote, timeout=30)
+                    if got != cand.md5:
+                        if cand.sensitive:
+                            raise RuntimeError("staged sensitive candidate failed md5 verification")
+                        raise RuntimeError(
+                            f"staged md5 mismatch for {remote} after upload: "
+                            f"expected {cand.md5} got {got or 'no answer'}"
+                        )
+                except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                    last_error = exc
+                    if attempt < 3:
+                        info(f"upload of {name} attempt {attempt} failed; removing the partial file and retrying")
+                        try:
+                            self.run_remote_rc(f"rm -f {remote_quote(remote)}", timeout=30)
+                        except Exception:
+                            pass
+                        time.sleep(2)
+                    continue
+                last_error = None
+                kv(f"staged index={index} dest={cand.dest} bytes={cand.bytes} md5={shown} secs={time.monotonic() - started:.2f}")
+                break
+            if last_error is not None:
+                raise RuntimeError(
+                    f"upload of {cand.dest} to staging failed after 3 attempts: {last_error}. "
+                    "The link to the hub keeps dropping, so move the hub closer to the router "
+                    "or use a wired computer, then try again. Nothing changed on the hub."
+                )
 
     def upload_flash_helper(self) -> None:
         if not FLASH_HELPER.is_file():
@@ -1698,14 +2222,15 @@ class Installer:
         return any(c.dest in BUNDLED_PLUGIN_STAMPS for c in self.active_candidates())
 
     def upload_bundled_plugins(self) -> None:
-        """First-party plugin packages go to the staging folder (RAM) only; plugin-service keeps the installed copy."""
+        """First-party plugin packages go to the active staging folder only; plugin-service keeps the installed copy."""
         self.plugins_staged = False
         if not self.bundled_plugins_pending():
             return
-        self.run_remote(f"mkdir {remote_quote(self.stage + '/plugins')} && chmod 700 {remote_quote(self.stage + '/plugins')}",
+        plugin_stage = f"{self.work_root or self.stage}/plugins"
+        self.run_remote(f"mkdir {remote_quote(plugin_stage)} && chmod 700 {remote_quote(plugin_stage)}",
                         timeout=30, quiet=True)
         for package in BUNDLED_PLUGIN_PACKAGES:
-            remote = f"{self.stage}/plugins/{package.name}"
+            remote = f"{plugin_stage}/{package.name}"
             self.run_remote(f"cat > {remote_quote(remote)} && chmod 600 {remote_quote(remote)}", package.read_bytes(),
                             timeout=90, quiet=True)
             kv(f"staged_plugin={package.name} bytes={package.stat().st_size} (RAM only, never installed as a file)")
@@ -1716,9 +2241,10 @@ class Installer:
         self.plugins_installed = False
         if not getattr(self, "plugins_staged", False):
             return
+        plugin_stage = f"{self.work_root or self.stage}/plugins"
         step("Installing first-party device plugins")
         code, out, err = self.run_remote_rc(
-            f"sh /data/codex/bundled_plugins.sh ensure {remote_quote(self.stage + '/plugins')}", timeout=180)
+            f"sh /data/codex/bundled_plugins.sh ensure {remote_quote(plugin_stage)}", timeout=180)
         for line in (out + err).splitlines():
             if line.strip():
                 info(line.strip())
@@ -1728,7 +2254,8 @@ class Installer:
 
     def undo_bundled_plugins(self) -> None:
         if getattr(self, "plugins_installed", False):
-            self.run_remote(f"sh /data/codex/bundled_plugins.sh undo {remote_quote(self.stage + '/plugins')}",
+            plugin_stage = f"{self.work_root or self.stage}/plugins"
+            self.run_remote(f"sh /data/codex/bundled_plugins.sh undo {remote_quote(plugin_stage)}",
                             timeout=60, quiet=True)
             self.plugins_installed = False
 
@@ -1763,12 +2290,96 @@ class Installer:
         self.flash_avail = avail
         self.flash_note = ""
 
-    def verify_stage_md5(self) -> None:
+    def measure_cache(self) -> None:
+        """Free flash on /cache (mtd5), where a RAM-short hub stages instead.
+
+        Same probe, same doubts: None means "do not stage on /cache"."""
+        self.cache_avail = None
+        self.cache_total = 0
+        self.cache_ota_note = ""
+        self.cache_space_note = ""
+        if self.is_kernel6:
+            self.cache_note = "Linux 6.18 has no dedicated /cache flash partition"
+            return
+        mtd_code, mtd_out, _ = self.run_remote_rc(CACHE_MTD_PROBE, timeout=30)
+        if mtd_code == 0 and mtd_out.strip() == "layout_r":
+            self.cache_note = "Layout R has no /cache flash partition"
+            return
+        if not self.flash_helper:
+            self.cache_note = "no flash probe was staged"
+            return
+        code, out, err = self.run_remote_rc(f"{remote_quote(self.flash_helper)} {CACHE_PATH}", timeout=30)
+        match = re.search(
+            r"^flash type=(0x[0-9a-f]+) total_bytes=(\d+) free_bytes=(\d+) avail_bytes=(\d+) path=(\S+)$",
+            out.strip(),
+            re.M,
+        )
+        if code != 0 or not match or match.group(5) != CACHE_PATH:
+            self.cache_note = (
+                f"the flash probe didn't answer for {CACHE_PATH} "
+                f"({(err or out).strip()[:120] or f'exit {code}'})"
+            )
+            return
+        if match.group(1) != "0x72b6":
+            self.cache_note = f"{CACHE_PATH} is filesystem {match.group(1)}, not JFFS2 flash"
+            return
+        total, avail = int(match.group(2)), int(match.group(4))
+        if not (1048576 <= total <= 64 * 1048576) or avail > total:
+            self.cache_note = f"the flash probe reported an unlikely /cache size (total {total}, available {avail})"
+            return
+        self.cache_total = total
+        self.cache_avail = avail
+        self.cache_note = ""
+        self.check_cache_ota()
+        self.check_cache_space()
+
+    def check_cache_ota(self) -> None:
+        """A staged Logitech firmware download makes /cache unsafe to use.
+
+        Stock writes /cache/tempOta, /cache/tempOta<version>.zip and
+        /cache/ota-update.zip, and clears /cache before each download, so an
+        artifact already there (or a download in progress) must keep this
+        installer out of /cache. None means "do not stage on /cache".
+        """
+        self.cache_ota_note = ""
+        if self.cache_avail is None:
+            self.cache_ota_note = ""
+            return
+        code, out, err = self.run_remote_rc(CACHE_OTA_PROBE, timeout=30)
+        found = [line[4:] for line in out.splitlines() if line.startswith("ota=")]
+        if code == 0 and found:
+            self.cache_ota_note = "a Logitech firmware update is staged there (" + ", ".join(found) + ")"
+            self.cache_avail = None
+            return
+        if code != 0:
+            # A probe that cannot answer is not proof that /cache is safe.
+            self.cache_ota_note = f"the /cache update check didn't answer ({(err or out).strip()[:120] or f'exit {code}'})"
+            self.cache_avail = None
+
+    def check_cache_space(self) -> None:
+        """Leave stock room to work: its crash logs and firmware writes need
+        /cache too, and a full /cache makes the hub's own software fail.
+        Placement also keeps CACHE_MIN_FREE_BYTES free (see fits_cache)."""
+        self.cache_space_note = ""
+        if self.cache_avail is None:
+            return
+        if self.cache_avail < CACHE_MIN_FREE_BYTES:
+            self.cache_space_note = (
+                f"only {self.cache_avail} bytes are free there; at least {CACHE_MIN_FREE_BYTES} are "
+                "left for the hub's own logs and firmware updates"
+            )
+            self.cache_avail = None
+
+    def verify_stage_md5(self, cands: list[Candidate] | None = None) -> None:
         step("Verifying staged candidate MD5 (strict BusyBox format)")
-        entries = [(c.staged_name, c.md5, c.dest) for c in self.candidates if not c.sensitive]
-        paths = " ".join(remote_quote(f"{self.stage}/{name}") for name, _, _ in entries)
+        entries = [
+            (c.staged_name, c.md5, c.dest)
+            for c in (cands if cands is not None else self.active_candidates())
+            if not c.sensitive
+        ]
+        paths = " ".join(remote_quote(f"{self.work_root}/{name}") for name, _, _ in entries)
         out = self.run_remote(f"md5sum {paths}", timeout=120)
-        expected = {f"{self.stage}/{name}": md5 for name, md5, _ in entries}
+        expected = {f"{self.work_root}/{name}": md5 for name, md5, _ in entries}
         seen: set[str] = set()
         for line in out.splitlines():
             match = MD5_LINE_RE.match(line.strip())
@@ -1783,10 +2394,18 @@ class Installer:
         missing = set(expected) - seen
         if missing:
             raise RuntimeError(f"md5sum output missing entries: {sorted(missing)}")
-        sensitive_paths = [f"{self.stage}/{c.staged_name}" for c in self.candidates if c.sensitive]
+        sensitive_paths = [
+            f"{self.work_root}/{c.staged_name}"
+            for c in (cands if cands is not None else self.active_candidates())
+            if c.sensitive
+        ]
         if sensitive_paths:
             out = self.run_remote("md5sum " + " ".join(remote_quote(p) for p in sensitive_paths), timeout=60)
-            expected_s = {f"{self.stage}/{c.staged_name}": c.md5 for c in self.candidates if c.sensitive}
+            expected_s = {
+                f"{self.work_root}/{c.staged_name}": c.md5
+                for c in (cands if cands is not None else self.active_candidates())
+                if c.sensitive
+            }
             seen_s: set[str] = set()
             for line in out.splitlines():
                 match = MD5_LINE_RE.match(line.strip())
@@ -1854,12 +2473,6 @@ class Installer:
                     "/data/codex/recovery_ap.sh", "755", "runtime", local=PAYLOAD / "scripts" / "recovery_ap.sh"
                 ),
                 Candidate(
-                    "/data/codex/codex_breadcrumb.sh",
-                    "755",
-                    "runtime",
-                    local=PAYLOAD / "scripts" / "codex_breadcrumb.sh",
-                ),
-                Candidate(
                     "/data/codex/bundled_plugins.sh", "755", "runtime", local=PAYLOAD / "scripts" / "bundled_plugins.sh"
                 ),
                 Candidate(
@@ -1919,6 +2532,17 @@ class Installer:
                 Candidate("/etc/init.d/rcS.local", "755", "runtime", local=PAYLOAD / "scripts" / "rcS.local"),
             ]
         )
+        # The desktop wizard also runs this installer with older, verified
+        # payloads that predate the breadcrumb script.
+        if (PAYLOAD / "scripts" / "codex_breadcrumb.sh").exists():
+            candidates.append(
+                Candidate(
+                    "/data/codex/codex_breadcrumb.sh",
+                    "755",
+                    "runtime",
+                    local=PAYLOAD / "scripts" / "codex_breadcrumb.sh",
+                )
+            )
         if not self.args.skip_cloud_suppression:
             candidates.append(
                 Candidate(
@@ -2135,6 +2759,7 @@ class Installer:
 
     def resolve_hub_id(self) -> None:
         hub_id = self.args.hub_id or ""
+        source = "explicit" if hub_id else ""
         existing = self.run_remote("cat /data/codex/hub_id 2>/dev/null || true", timeout=30).strip()
         if not existing and not self.args.clean_install:
             # A hub without /data/codex/hub_id has no configuration of ours to
@@ -2145,18 +2770,42 @@ class Installer:
         if not hub_id:
             if existing:
                 hub_id = existing
+                source = "hub"
                 info(f"hub id from existing /data/codex/hub_id: {hub_id}")
             else:
                 saved = resolve_saved_hub_id(self.args.hub_host)
                 if saved:
-                    hub_id, source = saved
-                    info(f"hub id from root-tool handoff: {hub_id} ({source})")
+                    hub_id, saved_path = saved
+                    source = "saved"
+                    info(f"hub id from root-tool handoff: {hub_id} ({saved_path})")
         if not valid_hub_id(hub_id):
             if hub_id:
                 raise RuntimeError(f"Invalid Hub ID {hub_id!r}. Re-run the root tool or pass --hub-id with the numeric value.")
             raise RuntimeError(
                 "Hub ID is required. Re-run the root tool so it writes the handoff file, "
                 "or pass --hub-id with the numeric value printed as hub_id=..."
+            )
+        # Never write another hub's ID to this hub (#428): the ID has to be
+        # this hub's own, and it cannot already belong to a hub we know about.
+        # The hub's own report wins over a stale known_hubs address (DHCP).
+        reported = extract_reported_hub_ids(self.run_remote(hub_reported_hub_id_command(), timeout=30))
+        if reported:
+            info(f"hub reports its own id: {', '.join(reported)}")
+        known_hubs = known_hubs_by_host()
+        reason = verify_hub_id_for_target(
+            hub_id=hub_id,
+            hub_host=self.args.hub_host,
+            source=source,
+            reported_ids=reported,
+            known_hubs=known_hubs,
+        )
+        if reason:
+            self.fail_validation(reason)
+        if hub_id in reported and not self.args.preflight_only:
+            update_known_hubs_for_reported_hub_id(
+                hub_host=self.args.hub_host,
+                hub_id=hub_id,
+                known_hubs=known_hubs,
             )
         self.hub_id = hub_id
         info(f"using hub id {hub_id}")
@@ -2299,6 +2948,10 @@ class Installer:
                 by_kind.setdefault((RESOURCE_BACKUP_ROOT, "settings"), []).append(gen)
             # update-backups generations are counted only, never removed:
             # nothing here positively identifies their contents as dead.
+        self.backup_gens_by_kind = {
+            kind: [(gen, gens[gen]["bytes"], gens[gen]["files"]) for gen in sorted(group)]
+            for (_root, kind), group in by_kind.items()
+        }
         for group in by_kind.values():
             for gen in sorted(group)[: max(0, len(group) - BACKUP_KEEP)]:
                 self.legacy_items.append({"class": "old_backup", "path": gen, **gens[gen]})
@@ -2322,13 +2975,59 @@ class Installer:
                 credit += int(item["bytes"]) * 3 // 5
         return credit
 
-    def clean_legacy_data(self) -> int:
+    def prune_to_one_items(self) -> list[dict[str, object]]:
+        """Backup generations beyond the newest one per kind (low-flash only)."""
+        items: list[dict[str, object]] = []
+        for gens in self.backup_gens_by_kind.values():
+            for path, size, files in gens[: max(0, len(gens) - LOW_FLASH_KEEP)]:
+                items.append({"class": "old_backup", "path": path, "bytes": size, "files": files})
+        return items
+
+    def prune_to_one_credit(self) -> int:
+        """Estimated flash pruning backups to the newest generation frees.
+
+        Same conservative three-fifths-of-raw estimate as legacy_credit();
+        a real run re-measures flash after removing them.
+        """
+        return sum(int(i["bytes"]) * 3 // 5 for i in self.prune_to_one_items())
+
+    def prune_backups_to_one(self) -> int:
+        """Remove every backup generation but the newest of each kind.
+
+        Low-flash only (#411): the planner asks for this when the sequential
+        install fits only with the space it frees. The newest generation of
+        each kind stays. Removal goes through clean_legacy_data, so every
+        path is positively identified (assert_removable) and logged.
+        """
+        items = self.prune_to_one_items()
+        if not items:
+            return 0
+        info(
+            "Free flash is short for this install: keeping only the newest "
+            "backup generation of each kind (older generations are removed "
+            "below; download a backup from the web UI first if you need one)."
+        )
+        self.pruned_to_one = True
+        saved = self.legacy_items
+        self.legacy_items = items
+        try:
+            removed = self.clean_legacy_data(
+                "Removing older backup generations (keeping the newest of each kind)"
+            )
+        finally:
+            # clean_legacy_data rescanned; legacy_items is current again.
+            if self.legacy_items is items:
+                self.legacy_items = saved
+        self.handoff_dirs = [p for p, _s, _f in self.backup_gens_by_kind.get("handoff", [])]
+        return removed
+
+    def clean_legacy_data(self, title: str = "Removing dead legacy data (automatic cleanup)") -> int:
         """Remove every positively identified dead-data item; log each one.
 
         Returns the raw bytes removed. Not rolled back: nothing live reads
         these paths. Refuses (assert_removable) anything outside the classes.
         """
-        step("Removing dead legacy data (automatic cleanup)")
+        step(title)
         removed_bytes = 0
         for item in list(self.legacy_items):
             path, kind = str(item["path"]), str(item["class"])
@@ -2401,14 +3100,17 @@ class Installer:
         return credit
 
     def active_candidates(self) -> list[Candidate]:
+        if self.current_batch is not None:
+            return self.current_batch
         return [c for c in self.candidates if c.action in ("replace", "create")]
 
     def ram_status(self) -> None:
-        """Usable RAM from /proc/meminfo; staging and rollback copies live in tmpfs.
+        """Usable RAM from /proc/meminfo, read BEFORE anything is uploaded.
 
-        The hub kernel has no MemAvailable, so credit what the kernel reclaims for
-        tmpfs on demand: inactive file cache and reclaimable slab. On a 32 MB hub
-        MemFree alone is about 1 MiB after staging while about 8 MiB is reclaimable.
+        The hub kernel has no MemAvailable, so credit what the kernel reclaims
+        for tmpfs on demand: inactive file cache and reclaimable slab. It is
+        read before staging (#453): afterwards the staged files' own tmpfs
+        pages are counted as reclaimable file cache when they are not.
         """
         out = self.run_remote("cat /proc/meminfo", timeout=30, quiet=True)
         fields = dict(re.findall(r"^(\S+):\s+(\d+) kB$", out, re.M))
@@ -2417,11 +3119,110 @@ class Installer:
         kb = sum(int(fields.get(name, 0)) for name in ("MemFree", "Inactive(file)", "SReclaimable"))
         self.ram_free_bytes = kb * 1024
 
+    def batch_costs(self, cands: list[Candidate]) -> tuple[int, int, int]:
+        """(staged bytes, rollback bytes, flash bytes on /cache) for a set of files."""
+        staged = sum(c.bytes for c in cands)
+        rollback = 0
+        cache = 0
+        for cand in cands:
+            old = int(self.probe.get(cand.dest, {}).get("size", "0"))
+            if cand.action == "replace":
+                rollback += old
+                cache += cand.flash_bytes * old // max(cand.bytes, 1)
+            if not cand.link_source:
+                cache += cand.flash_bytes
+        return staged, rollback, cache
+
+    def fits_ram(self, staged: int, rollback: int) -> bool:
+        """Whether RAM holds this much staging plus the margin that keeps the
+        hub from stalling (the handoff backup, when it is kept in RAM, is
+        inside that margin's budget: it is at most HANDOFF_BUDGET_BYTES)."""
+        return self.ram_free_bytes >= staged + rollback + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES
+
+    def fits_cache(self, cache_bytes: int) -> bool:
+        # Keep stock's reserve free: a full /cache breaks its crash logs and
+        # firmware download, so staging may never fill the partition.
+        return (
+            self.cache_avail is not None
+            and self.cache_avail >= cache_bytes + flash_margin(cache_bytes) + CACHE_MIN_FREE_BYTES
+        )
+
+    def plan_placement(self) -> None:
+        """Where the candidates and the rollback copies are staged (#453).
+
+        Preference order: RAM (as before); then /cache flash, which costs the
+        hub no RAM at all; then batches small enough to fit one of those two,
+        each installed and verified on its own. A file that fits nowhere is
+        refused here, before anything is written.
+        """
+        active = self.active_candidates()
+        self.batches = []
+        self.batch_placements: list[str] = []
+        self.placement_shortfall = 0
+        self.placement_reason = ""
+        if not active:
+            self.stage_placement = "ram"
+            return
+        staged, rollback, cache = self.batch_costs(active)
+        if self.fits_ram(staged, rollback):
+            self.stage_placement = "ram"
+            self.batches = [active]
+            self.batch_placements = ["ram"]
+            return
+        if self.fits_cache(cache + HANDOFF_BUDGET_BYTES):
+            self.stage_placement = "cache"
+            self.batches = [active]
+            self.batch_placements = ["cache"]
+            return
+        batch: list[Candidate] = []
+        placement = ""
+        for cand in active:
+            trial = batch + [cand]
+            t_staged, t_rollback, t_cache = self.batch_costs(trial)
+            if self.fits_ram(t_staged, t_rollback):
+                batch, placement = trial, "ram"
+                continue
+            if self.fits_cache(t_cache + HANDOFF_BUDGET_BYTES):
+                batch, placement = trial, "cache"
+                continue
+            # It does not fit beside what is already in the batch: close the
+            # batch and try this file on its own.
+            if batch:
+                self.batches.append(batch)
+                self.batch_placements.append(placement)
+                batch, placement = [], ""
+                s1, r1, c1 = self.batch_costs([cand])
+                if self.fits_ram(s1, r1):
+                    batch, placement = [cand], "ram"
+                    continue
+                if self.fits_cache(c1 + HANDOFF_BUDGET_BYTES):
+                    batch, placement = [cand], "cache"
+                    continue
+            # Alone, and it fits nowhere: refuse before anything is written.
+            s1, r1, c1 = self.batch_costs([cand])
+            ram_need = s1 + r1 + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES
+            cache_need = c1 + HANDOFF_BUDGET_BYTES + flash_margin(c1 + HANDOFF_BUDGET_BYTES)
+            self.placement_shortfall = max(1, ram_need - self.ram_free_bytes)
+            self.placement_reason = (
+                f"{cand.dest} alone needs {ram_need} bytes of RAM ({s1} staged + {r1} rollback + "
+                f"{HANDOFF_BUDGET_BYTES} handoff + {RAM_MARGIN_BYTES} margin; {self.ram_free_bytes} usable) "
+                f"or {cache_need} bytes of /cache flash ({self.cache_avail if self.cache_avail is not None else 'unknown'} free)"
+            )
+            self.batches = []
+            self.batch_placements = []
+            return
+        if batch:
+            self.batches.append(batch)
+            self.batch_placements.append(placement)
+        self.stage_placement = self.batch_placements[0] if self.batch_placements else "ram"
+
     def build_plans(self) -> None:
         step("Planning changed destinations")
         self.forward_total = 0
         self.rollback_total = 0
-        self.staged_total = sum(c.bytes for c in self.candidates)
+        # Only the files that change are uploaded (#453): an unchanged
+        # candidate never takes a byte of the hub's RAM.
+        self.staged_total = sum(c.bytes for c in self.active_candidates())
         copies = 0
         self.flash_released = 0
         for cand in self.candidates:
@@ -2446,8 +3247,127 @@ class Installer:
         # Phase 1 writes every new copy before any original goes, after the
         # handoff backup: text the installer hasn't read, assumed to halve.
         handoff = self.handoff_estimate // 2 + 1024 if self.active_candidates() else 0
+        self.copies_flash = copies
         self.flash_written = copies + handoff
         self.flash_required = self.flash_written + (flash_margin(copies) if copies else 0)
+        self.plan_install(copies, handoff)
+
+    def _sequential_steps(self) -> list[tuple[Candidate, int, int]]:
+        """(candidate, new-copy flash, old-copy flash) per changed file, in
+        install order (codex_webui last). A hard-linked copy costs no flash;
+        the replaced original's flash is the same scaled estimate
+        build_plans uses for flash_released."""
+        steps: list[tuple[Candidate, int, int]] = []
+        for cand in self.active_candidates():
+            new_cost = 0 if cand.link_source else cand.flash_bytes
+            old_flash = 0
+            if cand.action == "replace":
+                old = int(self.probe.get(cand.dest, {}).get("size", "0"))
+                old_flash = cand.flash_bytes * old // max(cand.bytes, 1)
+            steps.append((cand, new_cost, old_flash))
+        return steps
+
+    def _plan_sequential(self, avail_at_start: int) -> tuple[bool, list[str], int]:
+        """Greedy tier assignment for the one-file-at-a-time install.
+
+        Tier 1 writes <dest>.codex-new beside the live file, verifies it,
+        then renames it over: free flash must cover the whole new copy plus
+        margin at that step. Tier 2 (replaces only) frees the old copy
+        first, because its verified rollback copy is already in RAM: free
+        flash must cover only the growth plus margin. After each step the
+        replaced original's flash is reclaimable (jffs2 counts dirty space
+        as available), so the cursor moves by old - new.
+
+        Returns (fits, tier2 dests, required start avail). Tiers are always
+        assigned (best effort), so a --skip-flash-check run has a tier for
+        every file even when the plan does not fit.
+
+        This is the forecast the preflight verdict is made from. The
+        install itself measures free flash again before every file
+        (install_files_sequentially) and picks the tier from that, because
+        the running figure here drifts: a replaced file that a running
+        process still has open keeps its flash until that process exits.
+        """
+        cursor = avail_at_start
+        net_before = 0
+        required = 0
+        fits = True
+        tier2: list[str] = []
+        for cand, new_cost, old_flash in self._sequential_steps():
+            if new_cost == 0:
+                cursor += old_flash
+                net_before += old_flash
+                continue
+            need1 = new_cost + flash_margin(new_cost)
+            tier2_ok = cand.action == "replace"
+            need2 = max(0, new_cost - old_flash) + flash_margin(new_cost) if tier2_ok else need1
+            if cursor >= need1:
+                need = need1
+            elif tier2_ok and cursor >= need2:
+                tier2.append(cand.dest)
+                need = need2
+            else:
+                fits = False
+                need = need2
+                if tier2_ok:
+                    tier2.append(cand.dest)
+            required = max(required, need - net_before)
+            net_before += old_flash - new_cost
+            cursor += old_flash - new_cost
+        return fits, tier2, required
+
+    def plan_install(self, copies: int, handoff_flash: int) -> None:
+        """Choose the install execution for the measured free flash.
+
+        Preference order, cheapest change first: the two-phase commit as
+        before; then one file at a time with the handoff backup still on
+        flash; then one at a time with the handoff in RAM during the
+        install; then the same with older backup generations pruned to
+        the newest one per kind (estimated here, actually removed and
+        re-measured by a real run before it installs). With no measured
+        flash the two-phase commit stays, exactly as before.
+        """
+        self.install_mode = "two-phase"
+        self.handoff_on_flash = True
+        self.tier2_dests = []
+        self.plan_fits = True
+        self.plan_prune_credit = 0
+        self.plan_needs_prune = False
+        self.flash_shortfall_bytes = 0
+        if self.flash_avail is None or not self.active_candidates():
+            return
+        credit = self.legacy_credit()
+        avail = self.flash_avail
+        if avail + credit >= self.flash_required:
+            return
+        fits, tier2, req = self._plan_sequential(avail + credit - handoff_flash)
+        if fits:
+            self.install_mode = "sequential"
+            self.tier2_dests = tier2
+            self.flash_required = req + handoff_flash
+            self.flash_written = copies + handoff_flash
+            return
+        fits, tier2, req = self._plan_sequential(avail + credit)
+        if fits:
+            self.install_mode = "sequential"
+            self.handoff_on_flash = False
+            self.tier2_dests = tier2
+            self.flash_required = req
+            self.flash_written = copies
+            return
+        prune_credit = self.prune_to_one_credit()
+        fits, tier2, req = self._plan_sequential(avail + credit + prune_credit)
+        self.install_mode = "sequential"
+        self.handoff_on_flash = False
+        self.tier2_dests = tier2
+        self.flash_required = req
+        self.flash_written = copies
+        self.plan_prune_credit = prune_credit
+        if fits:
+            self.plan_needs_prune = prune_credit > 0
+        else:
+            self.plan_fits = False
+            self.flash_shortfall_bytes = max(0, req - (avail + credit + prune_credit))
 
     def flash_after(self) -> int:
         """Estimated free flash once the install (and any opted-in cleanup) is done."""
@@ -2455,15 +3375,23 @@ class Installer:
         return max(0, (self.flash_avail or 0) + credit - self.flash_written + self.flash_released)
 
     def flash_shortfall(self, credit: int = 0) -> int:
-        """Bytes of flash missing for phase 1; 0 when enough or not measured."""
+        """Bytes of flash missing for the chosen plan; 0 when it fits or
+        free flash could not be measured. The planner already counted the
+        automatic-cleanup credit (and any planned prune-to-one credit), so
+        `credit` is accepted for call-site compatibility and not re-added."""
         if self.flash_avail is None:
             return 0
-        return max(0, self.flash_required - self.flash_avail - credit)
+        return 0 if self.plan_fits else max(1, self.flash_shortfall_bytes)
 
     def update_flash_need(self) -> int:
-        """Flash a later codex_webui update needs while both copies exist."""
+        """Free flash a later codex_webui update needs: updates install one
+        file at a time, freeing the old copy first when the new one alone
+        does not fit, so only the growth over the copy on the hub now plus
+        the margin is needed."""
         webui = next(c for c in self.candidates if c.dest == WEBUI_DEST)
-        return webui.flash_bytes + flash_margin(webui.flash_bytes)
+        old = int(self.probe.get(WEBUI_DEST, {}).get("size", "0"))
+        old_flash = webui.flash_bytes * old // max(webui.bytes, 1)
+        return max(0, webui.flash_bytes - old_flash) + flash_margin(webui.flash_bytes)
 
     def count_backup_generations(self) -> None:
         cmd = (
@@ -2497,18 +3425,23 @@ class Installer:
         if self.verdict == VERDICT_CONFIG_UNCERTAIN:
             return
         credit = self.legacy_credit()
-        if self.ram_free_bytes < self.ram_required_bytes:
-            self.verdict = VERDICT_ROLLBACK_CAPACITY
-            self.verdict_reasons.append(
-                f"free RAM {self.ram_free_bytes} < rollback copies + margin {self.ram_required_bytes}"
-            )
-        elif self.flash_shortfall(credit) and not self.args.skip_flash_check:
+        if self.placement_shortfall or not self.batches:
+            if self.active_candidates():
+                self.verdict = VERDICT_ROLLBACK_CAPACITY
+                self.verdict_reasons.append(
+                    self.placement_reason
+                    or f"free RAM {self.ram_free_bytes} < rollback copies + margin {self.ram_required_bytes}"
+                )
+                return
+        if self.flash_shortfall(credit) and not self.args.skip_flash_check:
             self.verdict = VERDICT_CAPACITY
             self.capacity_stage = "preflight"
-            self.verdict_reasons.append(
-                f"free flash {self.flash_avail} < estimated need {self.flash_required}"
-                + (f" (after about {credit} freed by automatic legacy cleanup)" if credit else "")
-            )
+            reason = f"free flash {self.flash_avail} < estimated need {self.flash_required}"
+            freed = credit + self.plan_prune_credit
+            if freed:
+                reason += f" (after about {freed} freed by automatic cleanup)"
+            reason += f"; short by {self.flash_shortfall_bytes} bytes"
+            self.verdict_reasons.append(reason)
         else:
             self.verdict = VERDICT_ALLOWED
 
@@ -2608,7 +3541,21 @@ class Installer:
         kv(f"staged_total_bytes={self.staged_total}")
         kv(f"ram_free_bytes={self.ram_free_bytes}")
         kv(f"ram_required_bytes={self.ram_required_bytes}")
+        kv(f"cache_free_bytes={self.cache_avail if self.cache_avail is not None else 'unknown'}")
+        kv(f"stage_placement={self.stage_placement}")
+        kv(f"batch_count={len(self.batches)}")
+        if self.placement_shortfall:
+            kv(f"placement_shortfall_bytes={self.placement_shortfall}")
         kv(f"flash_required_bytes={self.flash_required}")
+        kv(f"install_mode={self.install_mode}")
+        kv(f"handoff_placement={'flash' if self.handoff_on_flash else 'ram'}")
+        if self.tier2_dests:
+            kv(f"tier2_dests={','.join(self.tier2_dests)}")
+        if self.pruned_to_one or self.plan_needs_prune:
+            kv(f"low_flash_prune_to_one={1 if self.pruned_to_one else 'planned'}")
+            kv(f"low_flash_prune_credit_bytes={self.plan_prune_credit}")
+        if self.flash_shortfall_bytes:
+            kv(f"flash_shortfall_bytes={self.flash_shortfall_bytes}")
         if self.flash_avail is not None:
             kv(f"flash_total_bytes={self.flash_total}")
             kv(f"flash_free_bytes={self.flash_avail}")
@@ -2618,6 +3565,28 @@ class Installer:
             f"RAM: free={self.ram_free_bytes} required={self.ram_required_bytes} "
             f"(rollback copies {self.rollback_total} + margin {RAM_MARGIN_BYTES})"
         )
+        staged, rollback, cache = self.batch_costs(self.active_candidates())
+        if self.stage_placement == "cache":
+            info(
+                f"{plain_text_for_key('ram_short_staging')} "
+                f"({staged + rollback + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES} bytes needed, "
+                f"{self.ram_free_bytes} usable; {kib(self.cache_avail or 0)} free of {kib(self.cache_total)})."
+            )
+        elif len(self.batches) > 1:
+            info(
+                f"{plain_text_for_key('batch_install')} "
+                f"Neither RAM ({self.ram_free_bytes} usable) nor /cache flash "
+                f"({kib(self.cache_avail or 0) if self.cache_avail is not None else 'unknown'} free) "
+                f"can hold all {len(self.active_candidates())} changed files at once, so the install runs in "
+                f"{len(self.batches)} batches. Each batch is staged, installed and verified on its own, with "
+                "its own verified rollback copies; a batch that fails rolls back only that batch."
+            )
+        if self.cache_avail is None and self.cache_note:
+            info(f"/cache could not be measured ({self.cache_note}); staging stays in RAM.")
+        if self.cache_avail is None and self.cache_ota_note:
+            info(f"{plain_text_for_key('cache_firmware_guard')} ({self.cache_ota_note}) Staging stays in RAM.")
+        if self.cache_avail is None and self.cache_space_note:
+            info(f"{plain_text_for_key('cache_space')} ({self.cache_space_note}) Staging stays in RAM.")
         for reason in self.verdict_reasons:
             kv(f"verdict_reason={reason}")
             info(f"verdict_reason: {reason}")
@@ -2633,13 +3602,40 @@ class Installer:
                 "first, and the install stops with no live changes if flash fills up."
             )
         else:
-            info(
-                f"Flash: {kib(self.flash_avail)} free of {kib(self.flash_total)}. The changed files "
-                f"need about {kib(self.flash_required)} while old and new copies both exist "
-                "(an estimate with a safety margin)."
-            )
+            if self.install_mode == "sequential":
+                info(
+                    f"Flash: {kib(self.flash_avail)} free of {kib(self.flash_total)}. The changed files "
+                    f"are replaced one at a time, so the install needs about {kib(self.flash_required)} "
+                    "at its largest step (not every new copy at once)."
+                )
+                if not self.handoff_on_flash:
+                    info(
+                        "The handoff backup is kept in RAM during this install (no flash) and saved "
+                        "to the hub afterwards only if space then allows."
+                    )
+                for dest in self.tier2_dests:
+                    info(
+                        f"{dest}: its new copy alone is larger than the flash free at its step, so its "
+                        "old copy (already verified in RAM) is freed first, then the verified new copy "
+                        "is renamed in. The file is absent only inside that step, never partial; a "
+                        "power loss there leaves the hub running over SSH without it until this "
+                        "installer is run again."
+                    )
+                if self.pruned_to_one:
+                    info("Older backup generations were pruned to the newest one of each kind to free flash for this install (see removed_legacy lines).")
+                elif self.plan_needs_prune:
+                    info(
+                        f"When this install runs it will prune older backup generations to the newest "
+                        f"one of each kind, freeing about {kib(self.plan_prune_credit)}."
+                    )
+            else:
+                info(
+                    f"Flash: {kib(self.flash_avail)} free of {kib(self.flash_total)}. The changed files "
+                    f"need about {kib(self.flash_required)} while old and new copies both exist "
+                    "(an estimate with a safety margin)."
+                )
             if self.flash_shortfall() and self.args.skip_flash_check:
-                info("--skip-flash-check: installing anyway; the install stops with no live changes if flash fills up.")
+                info("--skip-flash-check: installing anyway; the install stops and rolls back if flash fills up.")
             after = self.flash_after()
             info(f"About {kib(after)} will be free afterwards.")
             if after < self.update_flash_need():
@@ -2681,6 +3677,12 @@ class Installer:
         # InstallerCliUX; the verdict= key=value line is the stable contract.
         kv(f"verdict={self.verdict}")
         info(f"Terminal verdict: {self.verdict}")
+        plain_key = VERDICT_PLAIN_KEY.get(self.verdict)
+        if plain_key is not None:
+            for key, _pattern, what, nxt in PLAIN_ERROR_RES:
+                if key == plain_key:
+                    info(f"{what} {nxt}")
+                    break
         if self.verdict == VERDICT_ALLOWED:
             info("ALLOWED — validation and RAM headroom are sufficient for the selected mode.")
             if self.args.preflight_only:
@@ -2689,29 +3691,60 @@ class Installer:
                     "no persistent changes or service actions were performed."
                 )
             else:
-                info(
-                    "Persistent install may proceed after this report "
-                    f"({NEW_SUFFIX} copies, then same-directory renames)."
-                )
+                if self.install_mode == "sequential":
+                    info(
+                        "Persistent install may proceed after this report: files are replaced "
+                        f"one at a time ({NEW_SUFFIX} copy, verify, rename; codex_webui last), "
+                        "with verified rollback copies in RAM throughout."
+                    )
+                else:
+                    info(
+                        "Persistent install may proceed after this report "
+                        f"({NEW_SUFFIX} copies, then same-directory renames)."
+                    )
         elif self.verdict == VERDICT_CAPACITY and self.capacity_stage == "preflight":
             info(
                 f"BLOCKED_CAPACITY — not enough free flash: about {kib(self.flash_required)} needed, "
-                f"{kib(self.flash_avail or 0)} free. Nothing was installed."
+                f"{kib(self.flash_avail or 0)} free (short by {kib(self.flash_shortfall_bytes)}). "
+                "Nothing was installed."
             )
             if self.legacy_items:
                 info(
                     f"Automatic cleanup removed {kib(self.legacy_credit())} of dead legacy data "
                     "and it still does not fit."
                 )
+            info(f"Free at least {kib(self.flash_shortfall_bytes)} more flash, then run the installer again:")
+            older = self.prune_to_one_items()
+            if older:
+                info(
+                    " 1. Delete older Melodious backup generations over SSH, keeping the newest "
+                    "generation of each kind. Over SSH that is, for example: "
+                    + "; ".join(f"rm -rf {i['path']}" for i in older[:3])
+                    + ("; ..." if len(older) > 3 else "")
+                    + ". The installer does this itself when an install fits after pruning; "
+                    "while blocked it leaves your backups alone."
+                )
+            else:
+                info(
+                    " 1. Delete older Melodious backup generations over SSH, keeping the newest "
+                    "generation of each kind (under /data/codex/resource-backups and "
+                    "/data/codex-backups), after downloading a backup from the web UI if you "
+                    "want to keep one."
+                )
+            step_no = 2
             if self.moosehead_bytes is not None:
                 info(
-                    f"The Harmony Hub Extender package at {EXTENDER_PACKAGE} ({kib(self.moosehead_bytes)}) is a "
-                    "likely cause of the shortfall. See \"If the hub's flash is full\" in docs/INSTALL.md; "
-                    "don't delete it if you still use an Extender."
+                    f" {step_no}. The Harmony Hub Extender package at {EXTENDER_PACKAGE} "
+                    f"({kib(self.moosehead_bytes)}) is a likely cause of the shortfall. Back it up "
+                    "and remove it yourself only if you no longer use a Harmony Hub Extender "
+                    "(don't delete it if you still use an Extender); see \"If the hub's flash is "
+                    "full\" in docs/INSTALL.md."
                 )
+                step_no += 1
             info(
-                "Otherwise free space on the hub, or pass --skip-flash-check to try anyway: "
-                "the install still stops with no live changes if flash fills up."
+                f" {step_no}. Then run the installer again. Or pass --skip-flash-check to try "
+                "anyway: the install still stops and rolls back to the previous software if "
+                "flash fills up."
             )
         elif self.verdict == VERDICT_CAPACITY:
             info(
@@ -2720,8 +3753,16 @@ class Installer:
             )
         elif self.verdict == VERDICT_ROLLBACK_CAPACITY:
             info(
-                "BLOCKED_ROLLBACK_CAPACITY — not enough free RAM to hold rollback "
-                "copies of the files being replaced. No persistent changes."
+                f"{plain_text_for_key('rollback_capacity')} "
+                "The hub cannot hold the files this update needs to stage, in RAM or on /cache flash, "
+                "even one file at a time. Nothing was written."
+            )
+            if self.placement_reason:
+                info(self.placement_reason)
+            info(
+                "Free memory on the hub (reboot it, or stop what else is running), "
+                "and free space on /cache (old crashlog-*.json files and Melodious logs live there). "
+                "Then run the installer again."
             )
         elif self.verdict == VERDICT_CONFIG_UNCERTAIN:
             info(
@@ -2738,14 +3779,14 @@ class Installer:
 
     # -------------------------------------------------------------- mutate
 
-    def stage_rollback_copies(self) -> None:
+    def stage_rollback_copies(self, cands: list[Candidate] | None = None) -> None:
         step("Preparing volatile rollback copies")
         # Build rollback records in candidate install order (replaces and
         # creates interleaved) so reversed() rollback is true reverse order.
-        for index, cand in enumerate(self.candidates):
+        for index, cand in enumerate(cands if cands is not None else self.active_candidates()):
             if cand.action == "replace":
                 state = self.probe[cand.dest]
-                rb = f"{self.stage}/rb-{index:02d}-{cand.dest.rsplit('/', 1)[-1]}"
+                rb = f"{self.work_root}/rb-{index:02d}-{cand.dest.rsplit('/', 1)[-1]}"
                 cmd = (
                     f"cp -p {remote_quote(cand.dest)} {remote_quote(rb)} && "
                     f"chmod 600 {remote_quote(rb)} && "
@@ -2779,14 +3820,14 @@ class Installer:
                     }
                 )
 
-    def prune_handoffs(self) -> None:
-        """Keep only the newest HANDOFF_KEEP installer handoff generations.
+    def prune_handoffs(self, keep: int = HANDOFF_KEEP) -> None:
+        """Keep only the newest `keep` installer handoff generations.
 
         Only installer-owned webui-handoff-<stamp> directories directly under
         HANDOFF_ROOT are ever removed; other backups are never touched.
         """
-        step(f"Pruning installer handoff backups (keeping newest {HANDOFF_KEEP})")
-        old = sorted(self.handoff_dirs)[: max(0, len(self.handoff_dirs) - HANDOFF_KEEP)]
+        step(f"Pruning installer handoff backups (keeping newest {keep})")
+        old = sorted(self.handoff_dirs)[: max(0, len(self.handoff_dirs) - keep)]
         for path in old:
             if not re.match(rf"^{re.escape(HANDOFF_ROOT)}/webui-handoff-\d{{8}}-\d{{6}}$", path):
                 raise RuntimeError(f"refusing to prune unexpected path {path!r}")
@@ -2798,8 +3839,16 @@ class Installer:
         if not old:
             info("nothing to prune")
 
-    def create_handoff(self) -> None:
-        step("Creating bounded handoff backup")
+    def create_handoff(self, root: str | None = None) -> str:
+        """Create the bounded handoff backup under `root` (default flash).
+
+        With a root under the RAM staging tree this is the low-flash
+        variant (#411): same contents, format, and budget, no flash used;
+        persist_ram_handoff() saves it to flash after a successful install
+        when space allows. Returns the created directory path.
+        """
+        root = root or HANDOFF_ROOT
+        step("Creating bounded handoff backup" + ("" if root == HANDOFF_ROOT else " (RAM, low-flash install)"))
         sized: list[tuple[str, int]] = []
         for path in HANDOFF_REQUIRED_PATHS:
             state = self.probe.get(path, {})
@@ -2807,7 +3856,7 @@ class Installer:
                 sized.append((path, int(state.get("size", "0"))))
         cmd = (
             "S=$(date -u +%Y%m%d-%H%M%S); "
-            f"B={HANDOFF_ROOT}; "
+            f"B={root}; "
             'I="$B/.incomplete-webui-handoff-$S"; '
             'mkdir -p "$B" || exit 1; '
             'mkdir "$I" || exit 1; '
@@ -2832,7 +3881,64 @@ class Installer:
         created = [line[len("handoff="):] for line in out.strip().splitlines() if line.startswith("handoff=")]
         if not created:
             raise RuntimeError("handoff directory rename did not complete")
-        self.handoff_dirs.append(created[-1])
+        if root == HANDOFF_ROOT:
+            self.handoff_dirs.append(created[-1])
+        return created[-1]
+
+    def create_handoff_ram(self) -> None:
+        """Handoff backup in the RAM staging tree (low-flash installs).
+
+        It stays in self.stage for the whole run, so a batched install can
+        still save it to flash after the last batch."""
+        self.handoff_ram_dir = self.create_handoff(f"{self.stage}/handoff-backups")
+        kv(f"handoff_ram={self.handoff_ram_dir}")
+
+    def persist_ram_handoff(self) -> None:
+        """Save the RAM handoff backup to flash after a verified install.
+
+        Best effort: the install has already succeeded and been verified,
+        so failing to keep the backup (flash filled again) only loses the
+        extra manual-recovery copy; it never fails the install.
+        """
+        if not self.handoff_ram_dir:
+            return
+        try:
+            self.measure_flash()
+            est = self.handoff_estimate // 2 + 1024 if self.active_candidates() else 0
+            if est and self.flash_avail is not None and self.flash_avail < est + flash_margin(est):
+                kv("handoff_persisted=0")
+                info(
+                    f"The handoff backup stayed in RAM only: about {kib(est + flash_margin(est))} "
+                    f"of flash would be needed to keep it on the hub and {kib(self.flash_avail)} is "
+                    "free. The verified RAM rollback copies protected the install itself; they are "
+                    "gone now, as staging always is."
+                )
+                return
+            cmd = (
+                "S=$(date -u +%Y%m%d-%H%M%S); "
+                f"B={HANDOFF_ROOT}; "
+                'I="$B/.incomplete-webui-handoff-$S"; '
+                'mkdir -p "$B" || exit 1; '
+                'mkdir "$I" || exit 1; '
+                f'cp -r {remote_quote(self.handoff_ram_dir)}/* "$I"/ || {{ rm -rf "$I"; exit 1; }}; '
+                'mv "$I" "$B/webui-handoff-$S" || { rm -rf "$I"; exit 1; }; '
+                'echo "handoff=$B/webui-handoff-$S"'
+            )
+            out = self.run_remote(cmd, timeout=120)
+            created = [line[len("handoff="):] for line in out.strip().splitlines() if line.startswith("handoff=")]
+            if not created:
+                raise RuntimeError("handoff directory rename did not complete")
+            self.handoff_dirs.append(created[-1])
+            kv(f"handoff_persisted={created[-1]}")
+            info(f"RAM handoff backup saved to the hub at {created[-1]}")
+            keep = LOW_FLASH_KEEP if self.pruned_to_one else HANDOFF_KEEP
+            self.prune_handoffs(keep)
+        except Exception as exc:
+            kv("handoff_persisted=0")
+            info(
+                f"warning: the RAM handoff backup could not be kept on the hub ({exc}); "
+                "the install itself already succeeded and was verified."
+            )
 
     def remove_root_tool_leftovers(self) -> None:
         """Compatibility alias: cleanup is automatic (clean_legacy_data)."""
@@ -2887,7 +3993,7 @@ class Installer:
             if cand.link_source and self.link_new_copy(cand, new):
                 continue
             cmd = (
-                f"cp {remote_quote(f'{self.stage}/{cand.staged_name}')} {remote_quote(new)} && "
+                f"cp {remote_quote(f'{self.work_root}/{cand.staged_name}')} {remote_quote(new)} && "
                 f"chmod {remote_quote(cand.mode)} {remote_quote(new)} && "
                 f"md5sum {remote_quote(new)}"
             )
@@ -2920,6 +4026,232 @@ class Installer:
                     item["done"] = True
             info(f"installed dest={cand.dest} mode={cand.mode} bytes={cand.link_bytes if cand.linked else cand.bytes}")
 
+    def measure_step_flash(self, need: int) -> int | None:
+        """Free flash right now, for one sequential step that wants `need`.
+
+        A reading under `need` is taken again (FLASH_SETTLE_READS times at
+        most, while it keeps rising): space freed by the previous step is
+        reported only once its erase blocks have been erased. None when the
+        probe gives no answer; the step then follows the preflight plan.
+        """
+        self.measure_flash()
+        avail = self.flash_avail
+        reads = 0
+        while avail is not None and avail < need and reads < FLASH_SETTLE_READS:
+            time.sleep(FLASH_SETTLE_SECONDS)
+            self.measure_flash()
+            reads += 1
+            if self.flash_avail is None or self.flash_avail <= avail:
+                break
+            avail = self.flash_avail
+        return avail
+
+    def write_new_copy(self, cand: Candidate, new: str) -> str:
+        """Write and verify <dest>.codex-new; return "" or the failure reason."""
+        if cand.link_source and self.link_new_copy(cand, new):
+            return ""
+        cmd = (
+            f"cp {remote_quote(f'{self.work_root}/{cand.staged_name}')} {remote_quote(new)} && "
+            f"chmod {remote_quote(cand.mode)} {remote_quote(new)} && "
+            f"md5sum {remote_quote(new)}"
+        )
+        code, out, err = self.run_remote_rc(cmd, timeout=180)
+        lines = out.strip().splitlines()
+        match = MD5_LINE_RE.match(lines[-1]) if code == 0 and lines else None
+        if not match or match.group(1) != cand.md5:
+            return err.strip() or "copy verification failed"
+        info(f"staged dest={new} bytes={cand.bytes}")
+        return ""
+
+    def prune_for_step(self, dest: str) -> bool:
+        """A write ran out of flash: prune backups to the newest generation
+        of each kind, once per run. True when there was something to prune."""
+        if self.pruned_to_one or not self.prune_to_one_items():
+            return False
+        kv(f"low_flash_prune_for={dest}")
+        self.prune_backups_to_one()
+        return True
+
+    def free_old_copy(self, cand: Candidate) -> None:
+        """Tier 2: stop any running copy and free the old file, whose
+        verified rollback copy is in RAM.
+
+        The file is emptied before it is removed. Emptying gives the flash
+        back even while something still has the file open, which removing
+        alone does not (on Hub 1 a removed codex_webui kept its 892 KB
+        until the update ended, and the new copy ran out of flash). While
+        the old copy is still executing the hub refuses to empty it
+        ("Text file busy"), so this waits for it to go, at most 15 s,
+        killing it outright after 5. If it never goes, the file is
+        untouched. Once emptied it is marked done, so any failure from
+        there restores it.
+        """
+        base = cand.dest.rsplit("/", 1)[-1]
+        self.tier2_used.append(cand.dest)
+        code, out, err = self.run_remote_rc(free_old_copy_command(cand.dest), timeout=60)
+        if code != 0 or "emptied" not in out:
+            raise InstallFailure(
+                f"could not free {cand.dest} for its replacement: {base} is still running ({err.strip() or 'no answer'})"
+            )
+        for item in self.changed:
+            if item["dest"] == cand.dest:
+                item["done"] = True
+        code, _out, err = self.run_remote_rc(f"rm -f {remote_quote(cand.dest)}", timeout=30)
+        if code != 0:
+            raise InstallFailure(f"could not free {cand.dest} for its replacement: {err.strip()}")
+        kv(f"tier2_freed={cand.dest}")
+        info(
+            f"freed {cand.dest} before writing its replacement "
+            "(previous copy verified in RAM)"
+        )
+
+    def install_files_sequentially(self) -> None:
+        """Low-flash install (#411, #452): replace one file at a time, codex_webui last.
+
+        Per file: measure free flash again, then write and verify
+        <dest>.codex-new beside the destination and rename it over (tier
+        1). The peak flash is the largest single step, not every new copy
+        at once. When the measured free flash does not cover the new copy
+        plus the margin, or the write runs out of flash anyway, a file
+        being replaced goes tier 2 instead of failing the install: any
+        running copy is stopped and the old file freed first (its verified
+        rollback copy is in RAM, and the destination is marked done
+        immediately so any failure from here restores it), then the new
+        copy is written and renamed in. A write that still runs out of
+        flash prunes backups to the newest generation and tries once more.
+        Only then does the step raise InstallFailure: the caller rolls
+        back every file touched so far from RAM, leaving the hub on its
+        previous software.
+        """
+        step("Installing files one at a time (low-flash sequential install)")
+        for cand in self.active_candidates():
+            new = cand.dest + NEW_SUFFIX
+            self.new_copies.append(new)
+            replace = cand.action == "replace"
+            new_cost = 0 if cand.link_source else cand.flash_bytes
+            need1 = new_cost + flash_margin(new_cost) if new_cost else 0
+            avail = self.measure_step_flash(need1)
+            if avail is None:
+                tier2 = cand.dest in self.tier2_dests
+            else:
+                tier2 = replace and avail < need1
+                kv(f"step_flash dest={cand.dest} free={avail} need={need1} tier={2 if tier2 else 1}")
+            reason = ""
+            if not tier2:
+                reason = self.write_new_copy(cand, new)
+                if reason and NO_SPACE_TEXT in reason:
+                    # Out of flash with the old copy still in place. Nothing
+                    # live has changed in this step: drop the partial copy
+                    # and go on to tier 2 (a new file has no old copy to
+                    # free, so it gets the backup prune and one more try).
+                    self.run_remote_rc(f"rm -f {remote_quote(new)}", timeout=30)
+                    kv(f"step_no_space dest={cand.dest} tier=1")
+                    info(f"{cand.dest}: not enough flash to write the new copy beside the old one ({reason})")
+                    if replace:
+                        tier2 = True
+                    elif self.prune_for_step(cand.dest):
+                        reason = self.write_new_copy(cand, new)
+                elif reason:
+                    raise InstallFailure(f"could not write {new}: {reason}")
+            if tier2:
+                self.free_old_copy(cand)
+                reason = self.write_new_copy(cand, new)
+                if reason and NO_SPACE_TEXT in reason:
+                    self.run_remote_rc(f"rm -f {remote_quote(new)}", timeout=30)
+                    kv(f"step_no_space dest={cand.dest} tier=2")
+                    if self.prune_for_step(cand.dest):
+                        reason = self.write_new_copy(cand, new)
+            if reason:
+                raise InstallFailure(f"could not write {new}: {reason}")
+            code, _out, err = self.run_remote_rc(
+                f"mv -f {remote_quote(new)} {remote_quote(cand.dest)}", timeout=60
+            )
+            if code != 0:
+                raise InstallFailure(f"rename failed for {cand.dest}: {err.strip()}")
+            self.new_copies.remove(new)
+            for item in self.changed:
+                if item["dest"] == cand.dest:
+                    item["done"] = True
+            info(f"installed dest={cand.dest} mode={cand.mode} bytes={cand.link_bytes if cand.linked else cand.bytes}")
+
+    def install_batch(self, index: int, batch: list[Candidate], placement: str) -> None:
+        """Stage, install and verify one batch (#453).
+
+        Everything a batch needs (its candidates and its rollback copies) is
+        staged first, in RAM or on /cache flash, and freed again once the
+        batch is verified, so a hub that cannot hold the whole update at once
+        still gets through it. A batch that fails rolls back only itself; the
+        batches before it are already installed and verified. The last batch
+        keeps its rollback copies until the install has finished wiring and
+        the smoke test, exactly as a single-batch install always has.
+        """
+        self.batch_index = index
+        self.current_batch = batch
+        self.changed = []
+        self.new_copies = []
+        if placement == "cache":
+            self.create_cache_stage()
+        else:
+            self.work_root = self.stage
+            self.stage_placement = "ram"
+        if len(self.batches) > 1:
+            step(f"Batch {index + 1} of {len(self.batches)} ({len(batch)} file(s), staged on {placement})")
+        self.upload_candidates(batch)
+        self.verify_stage_md5(batch)
+        if index == 0:
+            # The handoff backup is taken once, after the first batch has been
+            # verified on the hub and before anything is installed.
+            if self.install_mode == "sequential" and not self.handoff_on_flash:
+                self.create_handoff_ram()
+            else:
+                self.create_handoff()
+                self.prune_handoffs()
+        self.stage_rollback_copies(batch)
+        if self.install_mode == "sequential":
+            self.install_files_sequentially()
+        else:
+            self.write_new_copies()
+            self.install_sequence()
+        self.verify_installed()
+        if index < len(self.batches) - 1:
+            self.release_batch()
+        else:
+            self.current_batch = None
+
+    def release_batch(self) -> None:
+        """Free a verified batch's staged files and rollback copies."""
+        batch = self.current_batch or []
+        if self.work_root and self.work_root != self.stage:
+            code, out, _err = self.run_remote_rc(f"rm -rf {remote_quote(self.work_root)}", timeout=60)
+            if code != 0:
+                info(f"warning: could not remove the /cache staging tree {self.work_root}: {out.strip()}")
+            else:
+                kv(f"staging_removed={self.work_root}")
+            self.work_root = self.stage
+        else:
+            paths = [f"{self.work_root}/{cand.staged_name}" for cand in batch]
+            paths += [str(item["rb"]) for item in self.changed if item["rb"]]
+            if paths:
+                self.run_remote_rc(
+                    "rm -f " + " ".join(remote_quote(p) for p in paths), timeout=60
+                )
+        self.current_batch = None
+
+    def restart_after_rollback(self) -> None:
+        """Restart services after a rollback freed a running file (tier 2).
+
+        A tier-2 step stops the running copy (e.g. codex_webui) so its old
+        flash is really reclaimable. If the install then fails and rolls
+        back, the old file is restored but nothing starts it again (init.sh
+        starts services at boot only), so do it here, best effort.
+        """
+        if not self.tier2_used:
+            return
+        try:
+            self.start_services()
+        except Exception as exc:
+            info(f"warning: could not restart services after rollback ({exc}); reboot the hub or run the installer again")
+
     def verify_installed(self) -> None:
         step("Verifying installed bytes, hashes, and modes")
         active = self.active_candidates()
@@ -2947,6 +4279,11 @@ class Installer:
     def rollback_changes(self, trigger: str) -> None:
         step("Rolling back changed paths")
         info(f"trigger: {trigger}")
+        if len(self.batches) > 1:
+            info(
+                f"Only batch {self.batch_index + 1} of {len(self.batches)} is rolled back; the batches "
+                "before it were installed and verified and stay as they are."
+            )
         incomplete = False
         for path in self.remove_new_copies():
             incomplete = True
@@ -3000,14 +4337,18 @@ class Installer:
         if not self.stage or self.preserve_stage:
             return
         step("Cleaning owned staging tree")
-        code, out, _err = self.run_remote_rc(
-            f"rm -rf {remote_quote(self.stage)}", timeout=60
-        )
-        if code != 0:
-            info(f"warning: could not remove staging tree {self.stage}: {out.strip()}")
-        else:
-            kv(f"staging_removed={self.stage}")
-            self.stage = ""
+        for path in dict.fromkeys([self.stage, self.work_root]):
+            if not path:
+                continue
+            code, out, _err = self.run_remote_rc(
+                f"rm -rf {remote_quote(path)}", timeout=60
+            )
+            if code != 0:
+                info(f"warning: could not remove staging tree {path}: {out.strip()}")
+            else:
+                kv(f"staging_removed={path}")
+        self.stage = ""
+        self.work_root = ""
 
     # -------------------------------------------------------------- finish
 
@@ -3015,20 +4356,39 @@ class Installer:
         step("Post-install wiring")
         bin_names = bin_manifest_names()
         bin_chmod = " ".join(f"/data/codex/bin/{n}" for n in bin_names)
+        # The Dropbear links and the repair flag (read, then deleted, by
+        # codexactivity.lua) are finished by renaming a temp name into
+        # place, never `ln -sf` (unlinks the working link first) or a bare
+        # `: >` on a special builtin: on a full flash either could destroy
+        # the links SSH needs after reboot. A link already pointing at
+        # dropbearmulti and a flag already present are left alone. The
+        # stock BusyBox has no sync applet, so there is no sync to call.
+        # Same wiring as desktop hub_update.sh's apply_wiring.
         post = (
             "mkdir -p /data/codex/bin /data/codex/modules/usb-net /etc/dropbear /home/root/.ssh /data/codexmqtt /pkg/codexactivity /pkg/codexmqtt; "
             "mkdir -p /data/codex/matter; chmod 700 /data/codex/matter; "
-            "ln -sf dropbearmulti /data/codex/bin/dropbear; "
-            "ln -sf dropbearmulti /data/codex/bin/dropbearkey; "
+            "ok=1; "
+            "for d in dropbear dropbearkey; do "
+            "t=$(ls -l /data/codex/bin/$d 2>/dev/null | sed 's/.* -> //'); "
+            "if [ \"$t\" != \"dropbearmulti\" ]; then "
+            "rm -f /data/codex/bin/$d.codex-new-link; "
+            "ln -s dropbearmulti /data/codex/bin/$d.codex-new-link 2>/dev/null && mv -f /data/codex/bin/$d.codex-new-link /data/codex/bin/$d 2>/dev/null || { ok=0; rm -f /data/codex/bin/$d.codex-new-link; }; "
+            "fi; done; "
             f"chmod 755 {bin_chmod} /data/codex/init.sh /data/codex/offline_egress_guard.sh "
             "/data/codex/recovery_ap.sh /data/codex/codex_breadcrumb.sh /data/codex/ble_service.sh /data/codex/hubd_service.sh /data/codex/bundled_plugins.sh /data/codex/usb_eth_service.sh /data/codex/usb_port_service.sh /data/codex/matter_usb.sh /usr/sbin/dropbear "
             "/usr/sbin/dropbearkey /etc/init.d/rcS.local; "
             "chmod 644 /data/codex/modules/usb-net/r8152.ko /data/codex/modules/usb-net/usbnet.ko /data/codex/modules/usb-net/asix.ko /data/codex/modules/usb-net/cdc_ether.ko /data/codex/modules/usb-net/cdc_ncm.ko /data/codex/modules/usb-net/ax88179_178a.ko /data/codex/modules/usb-net/README.md 2>/dev/null || true; "
             "chmod 600 /data/codexmqtt/config.json 2>/dev/null || true; "
-            f": > {REPAIR_REMOTE_MAPS_FLAG}; "
-            "/bin/busybox sync 2>/dev/null || true"
+            f"[ -f {REPAIR_REMOTE_MAPS_FLAG} ] || {{ cp /dev/null {REPAIR_REMOTE_MAPS_FLAG}.codex-new 2>/dev/null && mv -f {REPAIR_REMOTE_MAPS_FLAG}.codex-new {REPAIR_REMOTE_MAPS_FLAG} 2>/dev/null || ok=0; }}; "
+            "[ \"$ok\" = 1 ] && echo wiring_ok || echo wiring_failed"
         )
-        self.run_remote(post, timeout=60, quiet=True)
+        out = self.run_remote(post, timeout=60, quiet=True)
+        if "wiring_ok" not in out:
+            raise RuntimeError(
+                "post-install wiring failed on the hub (the Dropbear SSH links or the "
+                "repair_remote_maps flag), so SSH might not start after the reboot. "
+                "Free space on the hub, then run the installer again."
+            )
 
     def probe_hal_bound(self) -> bool:
         out = self.run_remote(hal_bound_command(), timeout=30, quiet=True).strip()
@@ -3169,7 +4529,10 @@ class Installer:
             # touching the wired path (see usb_eth_service.sh restart).
             + USB_ETH_RESTART
             + "if ! ps | grep '[d]ropbear' >/dev/null 2>&1; then /usr/sbin/dropbear -R -p 22; fi; "
-            "mkdir -p /cache/bin; ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard; "
+            "mkdir -p /cache/bin; rm -f /cache/bin/bthid_keyboard.codex-new-link; "
+            "ln -s /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard.codex-new-link 2>/dev/null && "
+            "mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null || "
+            "rm -f /cache/bin/bthid_keyboard.codex-new-link; "
             "/data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 & "
             "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & "
             # codex_hubd: kill the running copy; its service loop starts the new one.
@@ -3447,6 +4810,8 @@ class Installer:
         step("Checking SSH")
         identity = self.run_remote("id; uname -a", timeout=30)
         print(identity.strip())
+        krel = re.search(r"\bLinux\s+\S+\s+(\d+)\.", identity)
+        self.is_kernel6 = bool(krel and int(krel.group(1)) >= 6)
 
         step("Checking preflight gates for turning Melodious off")
         extra = ("--force",) if self.args.force else ()
@@ -3511,6 +4876,8 @@ class Installer:
         step("Checking SSH")
         identity = self.run_remote("id; uname -a", timeout=30)
         print(identity.strip())
+        krel = re.search(r"\bLinux\s+\S+\s+(\d+)\.", identity)
+        self.is_kernel6 = bool(krel and int(krel.group(1)) >= 6)
 
         step("Checking preflight gates for turning Melodious on")
         before = self.run_turn_off_script("check-on")
@@ -3562,6 +4929,8 @@ class Installer:
         step("Checking SSH")
         identity = self.run_remote("id; uname -a", timeout=30)
         print(identity.strip())
+        krel = re.search(r"\bLinux\s+\S+\s+(\d+)\.", identity)
+        self.is_kernel6 = bool(krel and int(krel.group(1)) >= 6)
         if self.run_remote("if [ -f /var/k6-data-unavailable ]; then echo recovery; fi",
                            timeout=30).strip() == "recovery":
             fail("The hub is in data recovery mode. Fix persistent storage before installing Melodious.")
@@ -3577,18 +4946,22 @@ class Installer:
         info(f"candidates={len(self.candidates)} (codex_webui installed last)")
 
         self.scan_harmony_ng()
+        self.sweep_cache_stages()
         self.create_stage()
-        self.upload_candidates()
         self.upload_flash_helper()
-        self.verify_stage_md5()
 
         if not self.args.preflight_only:
             self.clean_harmony_ng()
         self.probe_destinations()
         self.apply_upgrade_gates()
         self.plan_dropbear_link()
+        # #453: RAM is measured, and where the candidates and rollback copies
+        # are staged is chosen, before a single candidate byte is uploaded.
+        # The old order uploaded every candidate into /var/volatile first and
+        # only then checked RAM, which is how a 32 MB hub stalled mid-upload.
         self.ram_status()
         self.measure_flash()
+        self.measure_cache()
         self.scan_root_tool_leftovers()
         self.scan_extender_package()
 
@@ -3606,6 +4979,14 @@ class Installer:
             # only on what is free afterwards.
             self.clean_legacy_data()
             self.build_plans()
+        if not self.args.preflight_only and self.plan_needs_prune:
+            # Low-flash only (#411): the sequential plan fits only with the
+            # space older backup generations free. Prune to the newest
+            # generation of each kind (told, logged), then re-measure and
+            # re-plan on the measured flash before deciding.
+            self.prune_backups_to_one()
+            self.build_plans()
+        self.plan_placement()
         self.decide_verdict()
         self.render_preflight_report()
 
@@ -3639,13 +5020,11 @@ class Installer:
         if not self.args.no_apply_cloud_restart:
             self.read_loaded_modules()
         try:
-            self.stage_rollback_copies()
-            self.create_handoff()
-            self.prune_handoffs()
             self.ensure_parent_dirs()
-            self.write_new_copies()
-            self.install_sequence()
-            self.verify_installed()
+            for index, batch in enumerate(self.batches):
+                self.install_batch(index, batch, self.batch_placements[index])
+            if self.install_mode == "sequential" and not self.handoff_on_flash:
+                self.persist_ram_handoff()
         except CapacityAbort as exc:
             self.verdict = VERDICT_CAPACITY
             self.capacity_stage = "phase1"
@@ -3659,6 +5038,7 @@ class Installer:
                 self.rollback_changes(str(exc))
             except RuntimeError as rb_exc:
                 fail(str(rb_exc))
+            self.restart_after_rollback()
             fail(f"install failed and was rolled back: {exc}")
         except Exception as exc:
             # Transport-level failures (subprocess.TimeoutExpired, OSError,
@@ -3669,6 +5049,7 @@ class Installer:
                     self.rollback_changes(str(exc))
                 except RuntimeError as rb_exc:
                     fail(str(rb_exc))
+                self.restart_after_rollback()
                 fail(f"install failed and was rolled back: {exc}")
             self.cleanup_stage()
             raise

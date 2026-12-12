@@ -505,6 +505,10 @@ private fun ButtonsStep(state: MelodiousUiState, viewModel: MelodiousViewModel) 
             current = current,
             sequences = sequences,
             onPick = { device, command ->
+                // A key's first press keeps the sheet open: the Hold chip only
+                // exists once the key has a press, so closing here made Hold
+                // impossible on the first try (#384).
+                val firstPress = current == null
                 viewModel.updateWizardButtonMapping(
                     key,
                     WizardButtonMapping(
@@ -514,9 +518,10 @@ private fun ButtonsStep(state: MelodiousUiState, viewModel: MelodiousViewModel) 
                         holdSequenceId = current?.holdSequenceId, holdSequenceName = current?.holdSequenceName,
                     )
                 )
-                editingKey = null
+                if (!firstPress) editingKey = null
             },
             onPickSequence = { seq ->
+                val firstPress = current == null
                 viewModel.updateWizardButtonMapping(
                     key,
                     WizardButtonMapping(
@@ -527,7 +532,7 @@ private fun ButtonsStep(state: MelodiousUiState, viewModel: MelodiousViewModel) 
                         holdSequenceId = current?.holdSequenceId, holdSequenceName = current?.holdSequenceName,
                     )
                 )
-                editingKey = null
+                if (!firstPress) editingKey = null
             },
             onPickHold = { device, command ->
                 val base = current ?: return@CommandPickerSheet

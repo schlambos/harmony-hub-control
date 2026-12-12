@@ -1,0 +1,8 @@
+Dec 11 09:15:02.101 hubhost user.debug hal[342]: libhal_hbus_command: > [cmd : setup.account?getProvisionInfo] [id : 3]
+Dec 11 09:15:02.105 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ]
+Dec 11 09:15:02.109 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200
+Dec 11 09:15:02.110 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ] [ errorCode: 200 ] [ errorString: OK ]
+Dec 11 09:15:02.700 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 5 ] [ cmd: proxy.resource?get ]
+Dec 11 09:15:02.703 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard blocked resource get sus://product/112/unit/20180726200338-002793/image/latest/SysBuild=4.15.330
+Dec 11 09:15:02.910 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(res): [ transport: ltcp ] [ id: 5 ] [ cmd: proxy.resource?get ] [ errorCode: 200 ] [ errorString: OK ]
+Dec 11 09:15:03.800 hubhost user.debug hal[342]: libhal_rf_host: Link Loss

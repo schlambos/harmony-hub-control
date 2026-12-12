@@ -1195,6 +1195,23 @@ class CodexHubRestClient(
             )
         }
 
+    /**
+     * `POST /api/home-control/restore`: adds a removed home-control device back (#504) by clearing
+     * its recorded removal, so a bridge that still reports it keeps it instead of the hub sweeping
+     * it out again. References its removal cleared (buttons, activity steps) are not recreated.
+     */
+    suspend fun restoreHomeControlDevice(endpoint: HubEndpoint, deviceId: String): JsonObject =
+        withContext(Dispatchers.IO) {
+            postJson(
+                endpoint,
+                "/api/home-control/restore",
+                buildJsonObject {
+                    put("deviceId", deviceId)
+                },
+                writerClient,
+            )
+        }
+
     private fun extractErrorMessage(raw: String, code: Int): String {
         val jsonErr = runCatching {
             val obj = jsonParser.parseToJsonElement(raw).jsonObject

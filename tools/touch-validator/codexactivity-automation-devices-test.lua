@@ -360,6 +360,52 @@ local function activityListText()
   })
 end
 
+-- A MapList the size of Hub 1's real one (24 maps, 744 buttons, about
+-- 286 KB of JSON on the hub) with home-control and program actions mixed
+-- in, so the per-device planning cost of list() is the Hub 1 cost (#352).
+local function hub1SizedMapListText(deviceIds)
+  local skins = {"16417", "16422", "16414", "16420"}
+  local maps = {}
+  local n = 0
+  for mapIndex = 1, 24 do
+    local buttons = {}
+    for _ = 1, 31 do
+      n = n + 1
+      local action
+      if n % 4 == 0 then
+        action = {
+          __type = "ButtonHomeControlAction", Order = 0, EventType = 1, Id = 0,
+          DeviceId = deviceIds[(math.floor(n / 4) % #deviceIds) + 1],
+          GroupId = NULL, SubDeviceId = NULL, Value = NULL, Property = NULL,
+          ChangeType = NULL, Targets = {},
+        }
+      elseif n % 4 == 1 then
+        action = {
+          __type = "ButtonProgramAction", Order = 0, EventType = 1, Id = 0,
+          ProgramId = deviceIds[(math.floor(n / 4) % #deviceIds) + 1],
+        }
+      else
+        action = {
+          __type = "ButtonCommandAction", Order = 0, EventType = 1, Id = 0,
+          ["DeviceId-"] = 10, CommandName = "PowerToggle",
+        }
+      end
+      buttons[#buttons + 1] = {
+        __type = "HardRemoteButton", FunctionGroupType = 0, ButtonId = n,
+        ButtonState = 1, ButtonKey = "Key" .. n,
+        ButtonAction = action,
+        ButtonLongPressAction = NULL, ButtonDoublePressAction = NULL,
+      }
+    end
+    maps[#maps + 1] = {
+      __type = "RootButtonMap",
+      ButtonMapIdentifier = skins[(mapIndex - 1) % #skins + 1] .. "Root",
+      Sequences = {}, Buttons = buttons,
+    }
+  end
+  return encodeJson({ButtonMaps = maps})
+end
+
 -- One harness per scenario: fresh fake filesystem + resources, plugin loaded
 -- against it, worker started. Returns state plus the op table.
 local function makeHarness(opts)
@@ -383,7 +429,7 @@ local function makeHarness(opts)
   end
   local state = {
     fs = fs, dirs = dirs, index = index,
-    saves = {}, reloads = {}, broadcasts = {},
+    saves = {}, reloads = {}, broadcasts = {}, yields = 0,
     failReloadOnce = opts.failReloadOnce or false,
     failSaveOnce = opts.failSaveOnce or false,
     failSaveNamed = opts.failSaveNamed,
@@ -465,7 +511,7 @@ local function makeHarness(opts)
       uuid = function() uuidN = uuidN + 1 return string.format("00000000-0000-4000-8000-%012d", uuidN) end,
       jiffies = function() return { tomillis = function() return 1000 end } end,
       tiggleWatchDog = function() end,
-      yield = function() end,
+      yield = function() state.yields = state.yields + 1 end,
       blockingSleep = function() end,
       sleep = function() end,
       addTask = function(name, fn)
@@ -773,6 +819,103 @@ do
   state._cleanup()
 end
 
+-- == list() agrees with plan() for every device =============================
+-- The one-pass list must name exactly what the per-device plan names, in
+-- the plan's order, or the confirm sheet and the removal would drift.
+
+do
+  local state, harness = makeHarness({
+    config = fullConfigText(),
+    mapList = fullMapListText(),
+    activityList = activityListText(),
+  })
+  local config = configOf(state.fs)
+  local maps = mapsOf(state.fs)
+  local activities = decodeJson(state.fs["/data/resources/ActivityList.json"])
+  local listed = {}
+  for _, device in ipairs(harness.list().devices or {}) do
+    listed[device.id] = device
+  end
+  local allSame = true
+  local detail = ""
+  for id in pairs(config.devices) do
+    local plan = harness.plan(config, maps, activities, id)
+    local want = {}
+    for _, reference in ipairs(plan.references) do
+      want[#want + 1] = reference.label
+    end
+    local got = listed[id] and listed[id].alsoClears or {}
+    if #got ~= #want then
+      allSame = false
+      detail = id .. ": list has " .. #got .. ", plan has " .. #want
+    else
+      for i = 1, #want do
+        if got[i] ~= want[i] then
+          allSame = false
+          detail = id .. " #" .. i .. ": list " .. tostring(got[i]) ..
+            " != plan " .. tostring(want[i])
+        end
+      end
+    end
+    if listed[id] == nil or listed[id].name ~= plan.name or
+        listed[id].gatewayId ~= plan.gatewayId or
+        listed[id].gatewayLastDevice ~= plan.gatewayLastDevice then
+      allSame = false
+      detail = id .. ": list fields differ from the plan"
+    end
+  end
+  check("list: alsoClears matches plan() for every synthetic device", allSame, detail)
+  state._cleanup()
+end
+
+-- == Hub 1 sized list fits the time budget (#352) ============================
+-- list() used to plan every device separately: 59 scans of a 286 KB
+-- MapList (744 buttons) and the program list, each scan yielding to the
+-- scheduler per button. On Hub 1 that ran past the web UI's 120 s wait
+-- with the writer lock held. The counters here are the budget: no
+-- per-device plan calls, and scheduler yields in the hundreds, not the
+-- tens of thousands. The clock check is a loose backstop only.
+
+do
+  local hub1 = decodeJson(HUB1)
+  local deviceIds = {}
+  for id in pairs(hub1.devices) do
+    deviceIds[#deviceIds + 1] = id
+  end
+  table.sort(deviceIds)
+  local state, harness = makeHarness({
+    mapList = hub1SizedMapListText(deviceIds),
+    activityList = activityListText(),
+  })
+  local planCalls = 0
+  local originalPlan = harness.plan
+  harness.plan = function(...)
+    planCalls = planCalls + 1
+    return originalPlan(...)
+  end
+  -- Inside a coroutine, as the worker runs it on the hub, so keepAlive()
+  -- really yields: each yield is a scheduler turn there, and the old
+  -- per-device planning yielded once per button per device.
+  local res
+  local co = coroutine.create(function() res = harness.list() end)
+  local started = os.clock()
+  local coOk, coErr = coroutine.resume(co)
+  local elapsed = os.clock() - started
+  if not coOk then error(coErr) end
+  check("Hub 1 sized: the list names every device",
+    res.ok == true and #(res.devices or {}) == #deviceIds,
+    tostring(#(res.devices or {})))
+  check("Hub 1 sized: the list plans no device separately",
+    planCalls == 0, tostring(planCalls) .. " plan calls")
+  check("Hub 1 sized: the list yields hundreds of times, not tens of thousands",
+    state.yields < 5000, tostring(state.yields) .. " yields")
+  check("Hub 1 sized: the list is fast on the host clock",
+    elapsed < 2, string.format("%.3fs", elapsed))
+  print(string.format("INFO Hub 1 sized list: %.3fs, %d yields, %d plan calls",
+    elapsed, state.yields, planCalls))
+  state._cleanup()
+end
+
 -- == The real Hub 1 list fits one writer reply ==============================
 -- codex_webui reads the writer's response file with a 32 KB cap, so the list
 -- for a hub as large as Hub 1 has to fit inside it.
@@ -957,6 +1100,452 @@ do
   local list = harness.list()
   check("no AutomationConfig: the list is empty and quiet",
     list.ok == true and #(list.devices or {}) == 0)
+  state._cleanup()
+end
+
+-- == A removal sticks across a Hue re-discovery (#504) =======================
+-- The stock Hue plugin re-adds every lamp the bridge reports on every start
+-- (hue.lua getAllDevicesAndStates -> device:addToAutomationConfig ->
+-- common.addDevice, which also puts the lamp in LIGHTS), so a plain removal
+-- came back at the next reboot. The removal now records the device on a
+-- persisted ignore list, and a sweep after the plugin's re-discovery removes
+-- it again; restoring clears the record and brings the device back.
+-- simulateHueRediscovery replays the stock add-to-config half of that flow:
+-- the device entry goes back into AutomationConfig and into its auto group.
+
+local IGNORED_FILE = "/data/codex/home-control-ignored.json"
+
+local function ignoredOf(fs)
+  local text = fs[IGNORED_FILE]
+  if not text then return nil, nil end
+  local decoded = decodeJson(text)
+  return type(decoded) == "table" and decoded.devices or nil, decoded
+end
+
+local function simulateHueRediscovery(fs, originalText, id)
+  local original = decodeJson(originalText)
+  local device = original.devices[id]
+  assert(device, "no such device in the original config: " .. id)
+  local config = configOf(fs)
+  config.devices = config.devices or {}
+  config.devices[id] = device
+  config.groups = config.groups or {}
+  -- common.lua addDevice: group type follows the device type, with a
+  -- non-dimmable lamp (capabilities present, dimLevel off) landing in PLUGS.
+  local groupType = device.type
+  if groupType == "lamp" and type(device.capabilities) == "table" and
+      not device.capabilities.dimLevel then
+    groupType = "plug"
+  end
+  local names = {lamp = "LIGHTS", plug = "PLUGS", extScene = "SCENES"}
+  local uid = "all-" .. groupType .. "s-group"
+  if type(config.groups[uid]) ~= "table" then
+    config.groups[uid] = {
+      type = groupType, groupType = groupType, name = names[groupType] or "PLACEHOLDER",
+      all = true, auto = true, sceneIds = {}, deviceIds = {},
+    }
+    if uid == "all-lamps-group" then
+      config.groups["all-plugs-group"] = {
+        type = "lamp", groupType = "plug", name = "PLUGS",
+        all = true, auto = true, sceneIds = {}, deviceIds = {},
+      }
+    elseif uid == "all-plugs-group" then
+      config.groups["all-lamps-group"] = {
+        type = "lamp", groupType = "lamp", name = "LIGHTS",
+        all = true, auto = true, sceneIds = {}, deviceIds = {},
+      }
+    end
+  end
+  local group = config.groups[uid]
+  group.deviceIds = group.deviceIds or {}
+  if not has(group.deviceIds, id) then
+    table.insert(group.deviceIds, id)
+  end
+  fs["/data/resources/AutomationConfig.json"] = encodeJson(config)
+end
+
+do
+  local state, harness = makeHarness({
+    config = fullConfigText(),
+    mapList = fullMapListText(),
+    activityList = activityListText(),
+  })
+  if type(harness.checkIgnored) == "function" and type(harness.restore) == "function" then
+    local res = harness.remove({deviceId = "hue-lamp"})
+    local ignored = ignoredOf(state.fs)
+    check("504: removal records the lamp on the ignore list",
+      res.ok == true and ignored ~= nil and type(ignored["hue-lamp"]) == "table" and
+      ignored["hue-lamp"].name == "Living Room Lamp",
+      tostring(res and res.error))
+    check("504: the lamp is gone before the re-discovery",
+      configOf(state.fs).devices["hue-lamp"] == nil)
+
+    simulateHueRediscovery(state.fs, fullConfigText(), "hue-lamp")
+    local rediscovered = configOf(state.fs)
+    check("504: the stock re-discovery brings the lamp and its LIGHTS seat back",
+      rediscovered.devices["hue-lamp"] ~= nil and
+      has(rediscovered.groups["all-lamps-group"].deviceIds, "hue-lamp"))
+
+    local swept = harness.checkIgnored()
+    local after = configOf(state.fs)
+    check("504: the sweep after the re-discovery removes the lamp again",
+      swept ~= nil and swept.ok == true and after.devices["hue-lamp"] == nil,
+      tostring(swept and swept.error))
+    check("504: the swept lamp is out of LIGHTS, its neighbour stays",
+      not has(after.groups["all-lamps-group"].deviceIds, "hue-lamp") and
+      has(after.groups["all-lamps-group"].deviceIds, "hue-other"))
+    check("504: the sweep leaves the bridge in place",
+      after.gateways["gw-hue"] ~= nil)
+
+    local savesBefore = #state.saves
+    check("504: a second sweep with nothing to do writes nothing",
+      harness.checkIgnored() == nil and #state.saves == savesBefore)
+
+    local restored = harness.restore({deviceId = "hue-lamp"})
+    local ignoredAfter = ignoredOf(state.fs)
+    local back = configOf(state.fs)
+    check("504: restoring clears the ignore record and brings the lamp back",
+      restored.ok == true and restored.restored == true and
+      (ignoredAfter == nil or ignoredAfter["hue-lamp"] == nil) and
+      back.devices["hue-lamp"] ~= nil and
+      back.devices["hue-lamp"].name == "Living Room Lamp",
+      tostring(restored and restored.error))
+    check("504: the restored lamp is back in LIGHTS",
+      has(back.groups["all-lamps-group"].deviceIds, "hue-lamp"))
+
+    simulateHueRediscovery(state.fs, fullConfigText(), "hue-lamp")
+    harness.checkIgnored()
+    local again = configOf(state.fs)
+    local seats = 0
+    for _, member in ipairs(again.groups["all-lamps-group"].deviceIds) do
+      if member == "hue-lamp" then seats = seats + 1 end
+    end
+    check("504: after a restore the re-discovery changes nothing",
+      again.devices["hue-lamp"] ~= nil and seats == 1)
+  else
+    check("504: the ignore sweep and restore ops exist (synthetic)", false)
+  end
+  state._cleanup()
+end
+
+do
+  local state, harness = makeHarness({
+    config = fullConfigText(),
+    mapList = fullMapListText(),
+    activityList = activityListText(),
+  })
+  if type(harness.checkIgnored) == "function" and type(harness.restore) == "function" then
+    local res = harness.remove({deviceId = "st-plug"})
+    local afterRemove = configOf(state.fs)
+    check("504 bridge: removing the last device still removes the bridge",
+      res.ok == true and afterRemove.gateways["gw-other"] == nil and
+      res.gatewayRemoved == "gw-other")
+
+    simulateHueRediscovery(state.fs, fullConfigText(), "st-plug")
+    harness.checkIgnored()
+    local afterSweep = configOf(state.fs)
+    check("504 bridge: the sweep removes the re-added plug without the bridge",
+      afterSweep.devices["st-plug"] == nil and afterSweep.gateways["gw-other"] == nil and
+      not has(afterSweep.groups["all-lamps-group"].deviceIds, "st-plug"))
+
+    local restored = harness.restore({deviceId = "st-plug"})
+    local back = configOf(state.fs)
+    check("504 bridge: restoring brings the device and its bridge back",
+      restored.ok == true and back.devices["st-plug"] ~= nil and
+      back.gateways["gw-other"] ~= nil and
+      has(back.groups["all-lamps-group"].deviceIds, "st-plug"),
+      tostring(restored and restored.error))
+  else
+    check("504 bridge: the ignore sweep and restore ops exist", false)
+  end
+  state._cleanup()
+end
+
+do
+  local state, harness = makeHarness({
+    config = fullConfigText(),
+    mapList = fullMapListText(),
+    activityList = activityListText(),
+    failSaveNamed = "MapList",
+  })
+  if type(harness.checkIgnored) == "function" and type(harness.restore) == "function" then
+    local beforeConfig = state.fs["/data/resources/AutomationConfig.json"]
+    local beforeIgnored = state.fs[IGNORED_FILE]
+    local res = harness.remove({deviceId = "hue-lamp"})
+    local ignored = ignoredOf(state.fs)
+    check("504 rollback: a failed removal does not record an ignore",
+      res.ok == false and res.rolledBack == true and
+      state.fs["/data/resources/AutomationConfig.json"] == beforeConfig and
+      state.fs[IGNORED_FILE] == beforeIgnored and
+      (ignored == nil or ignored["hue-lamp"] == nil),
+      tostring(res and res.error))
+  else
+    check("504 rollback: the ignore sweep and restore ops exist", false)
+  end
+  state._cleanup()
+end
+
+do
+  local state, harness = makeHarness({
+    config = fullConfigText(),
+    mapList = fullMapListText(),
+    activityList = activityListText(),
+  })
+  if type(harness.checkIgnored) == "function" and type(harness.restore) == "function" then
+    harness.remove({deviceId = "hue-lamp"})
+    local function listed(id)
+      for _, device in ipairs(harness.list().devices or {}) do
+        if device.id == id then return device end
+      end
+      return nil
+    end
+    local ignoredEntry = listed("hue-lamp")
+    check("504 list: a removed lamp stays listed as ignored",
+      ignoredEntry ~= nil and ignoredEntry.ignored == true and
+      ignoredEntry.name == "Living Room Lamp" and
+      ignoredEntry.gatewayId == "gw-hue")
+    check("504 list: a kept lamp is not marked ignored",
+      listed("hue-other") ~= nil and listed("hue-other").ignored ~= true)
+    harness.restore({deviceId = "hue-lamp"})
+    local backEntry = listed("hue-lamp")
+    check("504 list: a restored lamp lists as a normal device again",
+      backEntry ~= nil and backEntry.ignored ~= true)
+  else
+    check("504 list: the ignore sweep and restore ops exist", false)
+  end
+  state._cleanup()
+end
+
+do
+  local state, harness = makeHarness({
+    config = fullConfigText(),
+    mapList = fullMapListText(),
+    activityList = activityListText(),
+  })
+  if type(harness.checkIgnored) == "function" and type(harness.restore) == "function" then
+    harness.remove({deviceId = "hue-lamp"})
+    local savesAfterRemove = #state.saves
+    state.fs["/data/codex/cloud_blocker.conf"] = "0\n"
+    simulateHueRediscovery(state.fs, fullConfigText(), "hue-lamp")
+    local swept = harness.checkIgnored()
+    check("504 blocker: with the blocker off the sweep leaves the hub alone",
+      swept == nil and #state.saves == savesAfterRemove and
+      configOf(state.fs).devices["hue-lamp"] ~= nil)
+    check("504 blocker: with the blocker off a restore is refused",
+      harness.restore({deviceId = "hue-lamp"}).ok == false)
+  else
+    check("504 blocker: the ignore sweep and restore ops exist", false)
+  end
+  state._cleanup()
+end
+
+do
+  local state, harness = makeHarness({})
+  if type(harness.checkIgnored) == "function" and type(harness.restore) == "function" then
+    local before = decodeJson(HUB1)
+    local res = harness.remove({deviceId = HUB1_LAMP})
+    check("504 Hub 1: the removal records the lamp as ignored",
+      res.ok == true and (ignoredOf(state.fs) or {})[HUB1_LAMP] ~= nil,
+      tostring(res and res.error))
+    simulateHueRediscovery(state.fs, HUB1, HUB1_LAMP)
+    harness.checkIgnored()
+    local after = configOf(state.fs)
+    check("504 Hub 1: after the re-discovery the lamp is gone again",
+      after.devices[HUB1_LAMP] == nil and
+      countOf(after.devices) == countOf(before.devices) - 1)
+    check("504 Hub 1: the lamp is out of LIGHTS and the bridge stays",
+      not has(after.groups["all-lamps-group"].deviceIds, HUB1_LAMP) and
+      after.gateways[HUB1_BRIDGE] ~= nil)
+  else
+    check("504 Hub 1: the ignore sweep and restore ops exist", false)
+  end
+  state._cleanup()
+end
+
+-- == Add back after removing the only lamp recreates LIGHTS/PLUGS (#506) =====
+-- remove() deletes empty LIGHTS and PLUGS groups; restore() used to read a
+-- nil global `deviceType` instead of device.type, crashing after it had
+-- already cleared the ignore record, so the lamp was neither ignored nor
+-- back in AutomationConfig.
+
+-- A crash inside restore() is reported as a failed restore instead of
+-- aborting the whole suite, so the old code fails these checks outright.
+local function restoreForTest(harness, id)
+  local ok, result = pcall(harness.restore, {deviceId = id})
+  if not ok then
+    return {ok = false, crashed = true, error = tostring(result)}
+  end
+  return result
+end
+
+do
+  local state, harness = makeHarness({
+    config = encodeJson({
+      id = "hub-1", enableXMPP = 1, unknownDevices = {}, scenes = {}, scenes2 = {}, programs = {},
+      gateways = { ["gw"] = { type = "hue", name = "Philips hue", status = "ok", udn = "gw" } },
+      devices = {
+        ["only"] = {
+          type = "lamp", name = "Only Lamp", gatewayId = "gw",
+          capabilities = { dimLevel = true },
+        },
+      },
+      groups = {
+        ["all-lamps-group"] = {
+          type = "lamp", groupType = "lamp", name = "LIGHTS", all = true, auto = true,
+          sceneIds = {}, deviceIds = { "only" },
+        },
+        ["all-plugs-group"] = {
+          type = "lamp", groupType = "plug", name = "PLUGS", all = true, auto = true,
+          sceneIds = {}, deviceIds = {},
+        },
+      },
+      maps = {},
+    }),
+  })
+  local res = harness.remove({deviceId = "only"})
+  local afterRemove = configOf(state.fs)
+  local ignoredBefore = state.fs[IGNORED_FILE]
+  check("506: removing the only lamp deletes LIGHTS and PLUGS",
+    res.ok == true and afterRemove.groups["all-lamps-group"] == nil and
+    afterRemove.groups["all-plugs-group"] == nil and
+    (ignoredOf(state.fs) or {}).only ~= nil,
+    tostring(res and res.error))
+
+  local restored = restoreForTest(harness, "only")
+  local back = configOf(state.fs)
+  local ignoredAfter = ignoredOf(state.fs)
+  check("506: add back after the groups were deleted succeeds",
+    restored.ok == true and restored.restored == true and
+    back.devices.only ~= nil and back.gateways.gw ~= nil and
+    (ignoredAfter == nil or ignoredAfter.only == nil),
+    tostring(restored and restored.error))
+  check("506: add back recreates LIGHTS and seats the lamp in it",
+    back.groups["all-lamps-group"] ~= nil and
+    back.groups["all-lamps-group"].name == "LIGHTS" and
+    back.groups["all-lamps-group"].groupType == "lamp" and
+    has(back.groups["all-lamps-group"].deviceIds, "only"))
+  check("506: add back recreates the PLUGS companion group",
+    back.groups["all-plugs-group"] ~= nil and
+    back.groups["all-plugs-group"].name == "PLUGS" and
+    back.groups["all-plugs-group"].groupType == "plug")
+  check("506: the restored lamp is back in the list as a normal device",
+    (function()
+      for _, device in ipairs(harness.list().devices or {}) do
+        if device.id == "only" then return device.ignored ~= true end
+      end
+      return false
+    end)())
+  state._cleanup()
+end
+
+-- A failure partway through a restore must leave the device ignored and the
+-- config untouched (#506): the ignore record used to be cleared before the
+-- failing work, so the device disappeared from both. Forcing an error in the
+-- group-recreation step is the exact shape of the crash.
+
+do
+  local state, harness = makeHarness({
+    config = encodeJson({
+      id = "hub-1", enableXMPP = 1, unknownDevices = {}, scenes = {}, scenes2 = {}, programs = {},
+      gateways = { ["gw"] = { type = "hue", name = "Philips hue", status = "ok", udn = "gw" } },
+      devices = {
+        ["only"] = {
+          type = "lamp", name = "Only Lamp", gatewayId = "gw",
+          capabilities = { dimLevel = true },
+        },
+      },
+      groups = {
+        ["all-lamps-group"] = {
+          type = "lamp", groupType = "lamp", name = "LIGHTS", all = true, auto = true,
+          sceneIds = {}, deviceIds = { "only" },
+        },
+        ["all-plugs-group"] = {
+          type = "lamp", groupType = "plug", name = "PLUGS", all = true, auto = true,
+          sceneIds = {}, deviceIds = {},
+        },
+      },
+      maps = {},
+    }),
+  })
+  harness.remove({deviceId = "only"})
+  local beforeConfig = state.fs["/data/resources/AutomationConfig.json"]
+  local beforeSaves = #state.saves
+  local beforeReloads = #state.reloads
+  harness.addToAutoGroup = function() error("forced mid-restore failure") end
+  local res = restoreForTest(harness, "only")
+  check("506 failure: a mid-restore error reports a failed restore",
+    res.ok == false and
+    string.find(tostring(res.error),
+      "could not restore the device into the home%-control configuration", 1) ~= nil and
+    string.find(tostring(res.error), "forced mid%-restore failure", 1) ~= nil,
+    tostring(res and res.error))
+  check("506 failure: the ignore record is intact",
+    (ignoredOf(state.fs) or {}).only ~= nil)
+  check("506 failure: AutomationConfig is unchanged",
+    state.fs["/data/resources/AutomationConfig.json"] == beforeConfig)
+  check("506 failure: nothing is saved or reloaded",
+    #state.saves == beforeSaves and #state.reloads == beforeReloads)
+  check("506 failure: the device is still listed as ignored",
+    (function()
+      for _, device in ipairs(harness.list().devices or {}) do
+        if device.id == "only" then return device.ignored == true end
+      end
+      return false
+    end)())
+  state._cleanup()
+end
+
+do
+  local state, harness = makeHarness({
+    config = fullConfigText(),
+    mapList = fullMapListText(),
+    activityList = activityListText(),
+  })
+  harness.remove({deviceId = "hue-lamp"})
+  state.failSaveNamed = "AutomationConfig"
+  local beforeConfig = state.fs["/data/resources/AutomationConfig.json"]
+  local beforeIgnored = state.fs[IGNORED_FILE]
+  local beforeReloads = #state.reloads
+  local res = restoreForTest(harness, "hue-lamp")
+  check("506 rollback: a failed restore reports the failure",
+    res.ok == false and res.rolledBack == true, tostring(res and res.error))
+  check("506 rollback: the ignore record is intact",
+    (ignoredOf(state.fs) or {})["hue-lamp"] ~= nil and
+    ignoredOf(state.fs)["hue-lamp"].name == "Living Room Lamp")
+  check("506 rollback: AutomationConfig is unchanged",
+    state.fs["/data/resources/AutomationConfig.json"] == beforeConfig)
+  check("506 rollback: the rollback reload is the only one",
+    #state.reloads == beforeReloads + 1)
+  check("506 rollback: the device is still listed as ignored",
+    (function()
+      for _, device in ipairs(harness.list().devices or {}) do
+        if device.id == "hue-lamp" then return device.ignored == true end
+      end
+      return false
+    end)())
+  state._cleanup()
+end
+
+-- The same all-or-nothing rule for the engine refusing the config_new reload.
+
+do
+  local state, harness = makeHarness({
+    config = fullConfigText(),
+    mapList = fullMapListText(),
+    activityList = activityListText(),
+  })
+  harness.remove({deviceId = "hue-lamp"})
+  state.failReloadOnce = true
+  local beforeConfig = state.fs["/data/resources/AutomationConfig.json"]
+  local beforeIgnored = state.fs[IGNORED_FILE]
+  local res = restoreForTest(harness, "hue-lamp")
+  check("506 rollback: a rejected reload rolls the restore back",
+    res.ok == false and res.rolledBack == true, tostring(res and res.error))
+  check("506 rollback: a rejected reload leaves the ignore record intact",
+    (ignoredOf(state.fs) or {})["hue-lamp"] ~= nil and
+    ignoredOf(state.fs)["hue-lamp"].name == "Living Room Lamp")
+  check("506 rollback: a rejected reload leaves AutomationConfig unchanged",
+    state.fs["/data/resources/AutomationConfig.json"] == beforeConfig)
   state._cleanup()
 end
 

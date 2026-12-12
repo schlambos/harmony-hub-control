@@ -21,6 +21,8 @@ payload/source/webui/routes_pairing.c
 payload/source/webui/routes_plugins.c
 payload/source/webui/routes_plugin_devices.c
 payload/source/webui/routes_remotes.c
+payload/source/webui/routes_remote_diag.c
+payload/source/webui/remote_diag.c
 payload/source/webui/routes_tv_lan.c
 payload/source/webui/semjson.c
 payload/source/webui/sysconfig.c

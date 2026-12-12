@@ -343,7 +343,11 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
 
       assert.deepEqual(
         appSnapshot,
-        refSnapshot,
+        {
+          ...refSnapshot,
+          // Only the desktop System panel can offer the shortcut to native Updates.
+          buttonCount: refSnapshot.buttonCount + (r.hash === "#system" ? 1 : 0),
+        },
         `Desktop shell vs prod-preview layout mismatch on ${r.hash}`
       );
 
@@ -397,21 +401,28 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
     assert.ok(bundleData, "the download is saved whole");
     assert.equal(bundleData.format, "harmony-owner-bundle-v3");
 
-    // 4. Desktop Settings (⌘, / Menu -> Settings…)
-    await electronApp.evaluate(({ Menu }) => {
-      const menu = Menu.getApplicationMenu();
-      const appSubmenu = menu.items[0]?.submenu;
-      const settingsItem = appSubmenu?.items.find((i) => i.label === "Settings…");
-      settingsItem?.click();
-    });
+    // 4. Open desktop Updates from the Software panel in the shell.
+    await page.evaluate(() => { window.location.hash = "#system"; });
+    await page.getByRole("button", { name: "Open desktop Updates" }).click();
     await page.waitForSelector("#connectRoot", { timeout: 10000 });
     assert.equal(await page.title(), "Settings · Melodious");
+    assert.equal(new URL(page.url()).hash, "#updates");
     assert.ok(await page.isVisible("#forgetHubBtn"));
     assert.ok(await page.isVisible("#clientIdInput"));
 
-    // Reinstall / repair is offered whatever version the hub reports: in Settings → Updates and next to Check for Updates… in the menu.
+    const releaseCandidates = page.getByRole("checkbox", { name: "Release candidates" });
+    await page.waitForSelector("#updatesReleaseCandidates:not([disabled])");
+    assert.equal(await releaseCandidates.isChecked(), false);
+    await releaseCandidates.click();
+    await page.waitForSelector("#updatesReleaseCandidates:checked:not([disabled])");
+    await page.reload();
+    await page.waitForSelector("#updatesReleaseCandidates:checked:not([disabled])");
+    await releaseCandidates.click();
+    await page.waitForSelector("#updatesReleaseCandidates:not(:checked):not([disabled])");
+
+    // Reinstall / Repair is offered whatever version the hub reports: in the desktop Settings window's Updates section and next to Check for Updates… in the app menu.
     await page.waitForSelector("#updatesReinstallBtn:not([disabled])", { timeout: 10000 });
-    assert.equal((await page.textContent("#updatesReinstallBtn")).trim(), "Reinstall / repair hub software…");
+    assert.equal((await page.textContent("#updatesReinstallBtn")).trim(), "Reinstall / Repair Hub Software…");
     const updateMenuLabels = await electronApp.evaluate(({ Menu }) =>
       Menu.getApplicationMenu().items[0].submenu.items.map((i) => i.label).filter((l) => /Updates|Hub Software/.test(l)));
     assert.deepEqual(updateMenuLabels.sort(), ["Check for Updates…", "Reinstall / Repair Hub Software…"]);
@@ -1013,8 +1024,13 @@ test(
         installs: globalThis.__wizardInstallCalls.splice(0),
         detectHosts: globalThis.__wizardDetectHosts.splice(0),
       }));
+      // The guided LAN install turns XMPP on (enable-xmpp) before each
+      // lan-root-xmpp attempt (#402); the first root attempt is the
+      // simulated transient failure, the second is the successful retry.
       assert.deepEqual(provRecorded.actions.map((a) => a.action), [
+        "enable-xmpp",
         "lan-root-xmpp",
+        "enable-xmpp",
         "lan-root-xmpp",
       ]);
       assert.deepEqual(provRecorded.installs, [

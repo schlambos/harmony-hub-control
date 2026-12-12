@@ -42,11 +42,10 @@ PRIVATE_ROUTES="10.0.0.0/255.0.0.0 172.16.0.0/255.240.0.0 192.168.0.0/255.255.0.
 # Keep the log at 32 KB plus one rotation, before each of our own appends.
 rotate_log() {
   [ -f "$LOG" ] || return 0
-  # wc may pad the count with spaces; word splitting drops them.
-  _n=$(wc -c < "$LOG" 2>/dev/null) || return 0
-  set -- $_n
-  case "$1" in ''|*[!0-9]*) return 0 ;; esac
-  [ "$1" -gt "$LOG_MAX_BYTES" ] || return 0
+  # The stock BusyBox has no wc; ls -l puts the size in field 5.
+  _n=$(ls -l "$LOG" 2>/dev/null | awk '{print $5}')
+  case "$_n" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_n" -gt "$LOG_MAX_BYTES" ] || return 0
   rm -f "$LOG.1"
   mv "$LOG" "$LOG.1"
 }

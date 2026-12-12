@@ -181,6 +181,38 @@
  * compiled in here and readable nowhere else on the hub. RAM, so publishing it
  * costs no flash. */
 #define MELODIOUS_VERSION_FILE "/var/volatile/codex-melodious-version"
+/* Remote setup diagnostics: a capture of the remote's setup traffic taken
+ * from the hub's syslog ring, in RAM, redacted, capped at REMOTE_DIAG_MAX_BYTES
+ * and stopped after REMOTE_DIAG_MAX_SECONDS. The lock is held by the capture
+ * process for as long as it runs, which is how one instance at a time is
+ * kept. REMOTE_DIAG_LOGREAD is a command found on PATH on the hub; the tests
+ * point it at a stand-in. */
+#ifndef REMOTE_DIAG_LOG
+#define REMOTE_DIAG_LOG "/var/volatile/codex-remote-diag.log"
+#endif
+#ifndef REMOTE_DIAG_STATE
+#define REMOTE_DIAG_STATE "/var/volatile/codex-remote-diag.state"
+#endif
+#ifndef REMOTE_DIAG_LOCK
+#define REMOTE_DIAG_LOCK "/var/run/codex-remote-diag.lock"
+#endif
+#ifndef REMOTE_DIAG_PID
+#define REMOTE_DIAG_PID "/var/run/codex-remote-diag.pid"
+#endif
+#ifndef REMOTE_DIAG_MAX_BYTES
+#define REMOTE_DIAG_MAX_BYTES 65536
+#endif
+#ifndef REMOTE_DIAG_MAX_SECONDS
+#define REMOTE_DIAG_MAX_SECONDS 300
+#endif
+#ifndef REMOTE_DIAG_LOGREAD
+#define REMOTE_DIAG_LOGREAD "logread"
+#endif
+/* After the remote ends its sync the capture keeps going this long, for the
+ * lines that follow, and then ends by itself: the check has its answer. */
+#ifndef REMOTE_DIAG_DONE_GRACE_MS
+#define REMOTE_DIAG_DONE_GRACE_MS 3000
+#endif
 #define IR_CANCEL_PREFIX "/tmp/codex_ir_cancel_"
 #ifndef BT_TEXT_FIFO
 #define BT_TEXT_FIFO "/tmp/bthid_input"
@@ -303,7 +335,7 @@
 
 /* The Melodious release this hub software belongs to. Bump it in the release
  * commit; GET /api/version reports it so the apps know which hub they talk to. */
-#define MELODIOUS_VERSION "2.6.0-rc1"
+#define MELODIOUS_VERSION "2.6.0-rc3"
 /* Version of this hub's HTTP API as the apps see it: 1 = /api/version exists.
  * Raise it when a route the apps rely on changes shape. */
 #define MELODIOUS_API_LEVEL 1

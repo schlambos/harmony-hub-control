@@ -121,4 +121,17 @@ class ReleaseDownloadsTest {
         val latest = GitHubReleases.latestAndroid(list)!!
         assertEquals(setOf("melodious-1.3.0.apk"), latest.assets.keys)
     }
+
+    @Test
+    fun latestKeepsGitHubAssetLinksUnderTheFutureRepoName() {
+        val list = GitHubReleases.parse(
+            """[{"tag_name":"v1.4.0","draft":false,"prerelease":false,
+            "html_url":"https://github.com/SCHLAMBOS/MELODIOUS/releases/tag/v1.4.0",
+            "assets":[{"name":"melodious-1.4.0.apk","browser_download_url":"https://github.com/schlambos/Melodious/releases/download/v1.4.0/melodious-1.4.0.apk"},
+                      {"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/schlambos/Melodious/releases/download/v1.4.0/SHA256SUMS.txt"},
+                      {"name":"evil.txt","browser_download_url":"https://evil.example/evil.txt"}]}]"""
+        )!!
+        val latest = GitHubReleases.latestAndroid(list)!!
+        assertEquals(setOf("melodious-1.4.0.apk", "SHA256SUMS.txt"), latest.assets.keys)
+    }
 }

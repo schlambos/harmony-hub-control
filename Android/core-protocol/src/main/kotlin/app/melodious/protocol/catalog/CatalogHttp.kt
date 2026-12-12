@@ -20,28 +20,50 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+// Logitech catalog hosts, best first (#470): lb-svcs.myharmony.com no
+// longer resolves to any address (its ELB is gone, probed 2026-12-12), while
+// svcs.myharmony.com answers every catalog path and is the host Discovery
+// itself hands out; cf-svcs.myharmony.com answers them too. Requests try
+// their own host first, then the others in this order, lb-svcs last.
+val CATALOG_HOSTS: List<String> = listOf(
+    "svcs.myharmony.com",
+    "cf-svcs.myharmony.com",
+    "lb-svcs.myharmony.com",
+)
+const val SERVICE_GONE_MESSAGE =
+    "Logitech has switched off the service Melodious uses to fetch device codes"
+
+private const val CATALOG_HOST_RE =
+    "(?:svcs\\.myharmony\\.com|cf-svcs\\.myharmony\\.com|lb-svcs\\.myharmony\\.com)"
+
+/** The same address on each catalog host: its own host first, then the rest. */
+fun catalogHostCandidates(address: String): List<String> {
+    val url = address.toHttpUrlOrNull() ?: return listOf(address)
+    if (url.host !in CATALOG_HOSTS) return listOf(address)
+    val hosts = listOf(url.host) + CATALOG_HOSTS.filter { it != url.host }
+    return hosts.map { host -> url.newBuilder().host(host).build().toString() }
+}
+
 const val DISCOVERY_URL =
     "https://cf-svcs.myharmony.com/Discovery/Discovery.svc/json/GetJsonOperations"
 const val HARMONY_SIGNIN_URL =
-    "https://lb-svcs.myharmony.com/CompositeSecurityServices/Security.svc/json2/signin"
+    "https://svcs.myharmony.com/CompositeSecurityServices/Security.svc/json2/signin"
 const val SEARCH_DEVICE_BASE_URL =
     "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchDevice"
 
-private const val DEVICE_MANAGER_BASE =
-    "https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/"
 private val PROTOCOL_LIST_URL_RE = Regex(
-    "^https://lb-svcs\\.myharmony\\.com/UserAccountDirectorPlatform/UserAccountDirector\\.svc/json2/Account/[A-Za-z0-9._-]+/ProtocolList$"
+    "^https://$CATALOG_HOST_RE/UserAccountDirectorPlatform/UserAccountDirector\\.svc/json2/Account/[A-Za-z0-9._-]+/ProtocolList$"
 )
 private val DEVICE_LIST_URL_RE = Regex(
-    "^https://lb-svcs\\.myharmony\\.com/UserAccountDirectorPlatform/UserAccountDirector\\.svc/json2/Account/[A-Za-z0-9._-]+/SimpleRestGetDeviceList$"
+    "^https://$CATALOG_HOST_RE/UserAccountDirectorPlatform/UserAccountDirector\\.svc/json2/Account/[A-Za-z0-9._-]+/SimpleRestGetDeviceList$"
 )
 private val SAVE_DEVICE_URL_RE = Regex(
-    "^https://lb-svcs\\.myharmony\\.com/UserAccountDirectorPlatform/UserAccountDirector\\.svc/json2/Account/[A-Za-z0-9._-]+/SimpleRestSaveDeviceAndFeatures$"
+    "^https://$CATALOG_HOST_RE/UserAccountDirectorPlatform/UserAccountDirector\\.svc/json2/Account/[A-Za-z0-9._-]+/SimpleRestSaveDeviceAndFeatures$"
 )
 private const val DELETE_DEVICES_URL =
-    "https://lb-svcs.myharmony.com/SyncPlatform/DeletionManager.svc/json/DeleteDevices"
+    "https://svcs.myharmony.com/SyncPlatform/DeletionManager.svc/json/DeleteDevices"
 private const val HOUSEHOLD_URL =
-    "https://lb-svcs.myharmony.com/HarmonyPlatform/AccountManager.svc/json2/GetMyHousehold"
+    "https://svcs.myharmony.com/HarmonyPlatform/AccountManager.svc/json2/GetMyHousehold"
 private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
 data class CatalogHttpResponse(val status: Int, val payload: JsonElement?)
@@ -138,18 +160,29 @@ class OkHttpCatalogHttp(
     }
 
     private fun checkAllowed(url: String, method: String, authenticated: Boolean) {
+        // Any Logitech catalog host is accepted for a known path (#470); every
+        // other host, path, method or shape is refused.
+        val parsed = url.toHttpUrlOrNull()
+        val catalogHost = parsed != null && parsed.host in CATALOG_HOSTS
+        val path = parsed?.encodedPath.orEmpty()
+        val deviceManagerPath = "/HarmonyPlatform/DeviceManager.svc/"
+        val postPaths = setOf(
+            "/Discovery/Discovery.svc/json/GetJsonOperations",
+            "/CompositeSecurityServices/Security.svc/json2/signin",
+            "/HarmonyPlatform/AccountManager.svc/json2/GetMyHousehold",
+            "/SyncPlatform/DeletionManager.svc/json/DeleteDevices",
+            "${deviceManagerPath}json2/SearchGlobalDevices",
+            "${deviceManagerPath}json2/GetGlobalDevices",
+            "${deviceManagerPath}json/GetGlobalLanguageCommands",
+        )
         val allowed = (method == "POST" &&
-            (url == DISCOVERY_URL || url == HARMONY_SIGNIN_URL || url == OAUTH_TOKEN_URL)) ||
-            (method == "GET" && !authenticated && url.startsWith("$SEARCH_DEVICE_BASE_URL/manf/")) ||
+            (url == OAUTH_TOKEN_URL ||
+                (catalogHost && parsed?.encodedQuery == null &&
+                    (path in postPaths || SAVE_DEVICE_URL_RE.matches(url))))) ||
+            (method == "GET" && !authenticated && catalogHost &&
+                path.startsWith("/HarmonyPlatform/DeviceManager.svc/json2/SearchDevice/manf/")) ||
             (method == "GET" && authenticated &&
-                (PROTOCOL_LIST_URL_RE.matches(url) || DEVICE_LIST_URL_RE.matches(url))) ||
-            (method == "POST" &&
-                (SAVE_DEVICE_URL_RE.matches(url) || url == DELETE_DEVICES_URL || url == HOUSEHOLD_URL)) ||
-            (method == "POST" && listOf(
-                "json2/SearchGlobalDevices",
-                "json2/GetGlobalDevices",
-                "json/GetGlobalLanguageCommands",
-            ).any { url == DEVICE_MANAGER_BASE + it })
+                (PROTOCOL_LIST_URL_RE.matches(url) || DEVICE_LIST_URL_RE.matches(url)))
         val httpUrl = url.toHttpUrlOrNull()
         if (!allowed || httpUrl == null || httpUrl.scheme != "https" ||
             httpUrl.username.isNotEmpty() || httpUrl.password.isNotEmpty() || httpUrl.fragment != null
@@ -157,6 +190,9 @@ class OkHttpCatalogHttp(
             throw CatalogError("Refusing an unexpected catalog endpoint")
         }
     }
+
+    /** A transport failure on one host; the next catalog host may answer. */
+    private class TransportFailure(cause: IOException) : Exception(cause)
 
     private suspend fun request(
         url: String,
@@ -166,6 +202,31 @@ class OkHttpCatalogHttp(
         authenticated: Boolean,
     ): CatalogHttpResponse {
         checkAllowed(url, method, authenticated)
+        val httpUrl = url.toHttpUrlOrNull()
+            ?: throw CatalogError("Refusing an unexpected catalog endpoint")
+        // Transport failures (DNS, connect, timeout) fall through to the next
+        // Logitech catalog host; an HTTP answer is the service speaking and
+        // is never retried on another host. If no host answers at all, say
+        // plainly that the service is gone instead of "try again".
+        val candidates = catalogHostCandidates(url)
+        for (candidate in candidates) {
+            try {
+                return attempt(candidate, method, body, headers, authenticated)
+            } catch (e: TransportFailure) {
+                // Next host.
+            }
+        }
+        if (candidates.size > 1) throw CatalogError(SERVICE_GONE_MESSAGE)
+        throw CatalogError("Could not reach ${httpUrl.host}")
+    }
+
+    private suspend fun attempt(
+        url: String,
+        method: String,
+        body: okhttp3.RequestBody?,
+        headers: Map<String, String>,
+        authenticated: Boolean,
+    ): CatalogHttpResponse {
         val httpUrl = url.toHttpUrlOrNull()
             ?: throw CatalogError("Refusing an unexpected catalog endpoint")
         val builder = Request.Builder()
@@ -186,9 +247,7 @@ class OkHttpCatalogHttp(
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     if (cont.isCancelled) return
-                    cont.resumeWithException(
-                        CatalogError("Could not reach ${httpUrl.host}; try again")
-                    )
+                    cont.resumeWithException(TransportFailure(e))
                 }
 
                 override fun onResponse(call: Call, response: Response) {

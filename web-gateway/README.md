@@ -9,10 +9,10 @@ browser, instead of each tab talking to the hub on its own.
 It is optional. Nothing in the existing installation, the hub payload or
 the root Docker container depends on it or changes because of it.
 
-Status: **evaluation release**. The Docker image includes the original
-Melodious browser UI from `tools/webui-sim/public/`, with gateway transport
-and state adapters and targeted control overlays. Canonical styling and
-layout are retained. [ARCHITECTURE.md](ARCHITECTURE.md) describes the design
+Status: included since Melodious 2.6. The Docker image includes the
+original Melodious browser UI from `tools/webui-sim/public/`, with gateway
+transport and state adapters and targeted control overlays. Canonical
+styling and layout are retained. [ARCHITECTURE.md](ARCHITECTURE.md) describes the design
 and HTTP/WebSocket contract.
 
 ## Who it is for
@@ -45,32 +45,28 @@ a permanently frozen copy. Rendering still happens on the phone, so this
 architecture alone cannot guarantee that every browser-side delay is gone.
 
 Initial owner testing on an iPhone reports much faster navigation and
-smoother control. The `0.1.0-test.2` follow-up also corrected quick arrow
+smoother control. A follow-up build also corrected quick arrow
 taps that previously entered the hold path and could overshoot on Apple
 TV; the owner confirms the fix works. Extended stability testing continues.
 These are observations from one setup, not a universal performance claim.
 
 ## Try the container image
 
-Owner-built evaluation image (separate from upstream releases):
+Container images and a deployment guide are published in
+[DonPablo1010/melodious-web-gateway](https://github.com/DonPablo1010/melodious-web-gateway).
+The image versions follow the Melodious releases; use the one that matches
+the version on your hub:
 
 ```text
-ghcr.io/donpablo1010/melodious-web-gateway:0.1.0-test.2
+ghcr.io/donpablo1010/melodious-web-gateway:2.6.0
 ```
 
-The image index contains **linux/amd64** and **linux/arm64**. Both builds
-completed; AMD64 deployment and iPhone control have been tested by the
-owner. Native ARM64 hardware operation has not been verified.
+Images are available for **linux/amd64** and **linux/arm64**. Native ARM64
+hardware operation has not been verified yet.
 
 ```sh
-docker pull ghcr.io/donpablo1010/melodious-web-gateway:0.1.0-test.2
+docker pull ghcr.io/donpablo1010/melodious-web-gateway:2.6.0
 ```
-
-The [container package](https://github.com/users/DonPablo1010/packages/container/package/melodious-web-gateway)
-is public. Its package page and `0.1.0-test.2` tag were verified without a
-GitHub login on 2026-12-05. Public GHCR images can be pulled without a
-registry login; an anonymous Docker pull has not been independently run
-as part of this documentation check.
 
 Example Compose service; set `HUB_HOST` and `PUBLIC_ORIGIN` in your local
 `.env` file to your hub address and the HTTPS origin of your reverse proxy:
@@ -78,7 +74,7 @@ Example Compose service; set `HUB_HOST` and `PUBLIC_ORIGIN` in your local
 ```yaml
 services:
   web-gateway:
-    image: ghcr.io/donpablo1010/melodious-web-gateway:0.1.0-test.2
+    image: ghcr.io/donpablo1010/melodious-web-gateway:2.6.0
     restart: unless-stopped
     init: true
     ports:
@@ -156,6 +152,8 @@ traffic through the gateway; clients that talk to the hub directly are
 not slowed down.
 
 ## Run
+
+For the maintained Docker images instead of running from source, see [DonPablo1010/melodious-web-gateway](https://github.com/DonPablo1010/melodious-web-gateway).
 
 ```sh
 cd web-gateway

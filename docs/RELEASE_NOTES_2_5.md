@@ -37,7 +37,7 @@ Some parts are less tested than others. Each one is labelled where it is describ
 - **Fresh hubs with no Logitech account.** The root tool is bundled in `tools/hub-root/` and can
   activate a factory-fresh hub offline from the command line on Windows, Linux and macOS
   ([guide](FRESH_HUB_ACTIVATION.md)).
-- **Reinstall / repair hub software** in the desktop app (Settings → Updates). Repair replaces
+- **Reinstall / Repair Hub Software…** in the desktop app (in its Settings window's Updates section and in the Melodious menu on a Mac or the File menu on Windows and Linux). Repair replaces
   only the files that differ. Reinstall All Files rewrites them all. Tested on macOS and Windows.
 - **`--turn-off` and `--turn-on`** (**experimental**) in the installers. Turn-off hands the hub
   back to Logitech's own software and keeps Melodious's files. Turn-on brings Melodious back. Not
@@ -219,7 +219,7 @@ Your devices, activities, button assignments and settings are kept.
    The hub restarts once at the end. If the installer stops with `BLOCKED_CAPACITY`, see
    [If the hub's flash is full](INSTALL.md#if-the-hubs-flash-is-full).
 2. **Desktop app.** Install the 2.5 app over the old one. To update the hub from the app instead
-   of step 1, install the 2.5 app first, then use Settings → Updates → **Update hub…**.
+   of step 1, install the 2.5 app first, then use **Update hub…** in the desktop app's Settings window (Melodious menu → Settings… on a Mac, File menu → Settings… on Windows and Linux).
 3. **Android app.** Install `melodious-2.5.0.apk` over the old one.
 4. **Home Assistant.** Update the Melodious integration to 0.7.3 in HACS.
 
@@ -229,7 +229,7 @@ Your devices, activities, button assignments and settings are kept.
 
 - Activities whose remote buttons did nothing on hubs that only had a remote with a screen are
   repaired automatically when you update (#250).
-- The 2.5 desktop app needs a 2.5 hub zip. Reinstall / repair and the Setup Wizard refuse the zip
+- The 2.5 desktop app needs a 2.5 hub zip. Reinstall / Repair Hub Software… and the Setup Wizard refuse the zip
   from an older release.
 
 ## Known limitations

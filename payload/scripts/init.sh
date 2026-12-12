@@ -16,11 +16,10 @@ esac
 # that only writes through its inherited stdout cannot grow it without bound.
 rotate_log() {
   [ -f "$LOG" ] || return 0
-  # wc may pad the count with spaces; word splitting drops them.
-  _n=$(wc -c < "$LOG" 2>/dev/null) || return 0
-  set -- $_n
-  case "$1" in ''|*[!0-9]*) return 0 ;; esac
-  [ "$1" -gt "$LOG_MAX_BYTES" ] || return 0
+  # The stock BusyBox has no wc; ls -l puts the size in field 5.
+  _n=$(ls -l "$LOG" 2>/dev/null | awk '{print $5}')
+  case "$_n" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_n" -gt "$LOG_MAX_BYTES" ] || return 0
   rm -f "$LOG.1"
   mv "$LOG" "$LOG.1"
 }
@@ -66,11 +65,19 @@ if [ -x /data/codex/bin/dropbear ]; then
   # The same wrapper as payload/scripts/dropbear. Password logins stay on by
   # default (the way back in if the SSH key is lost); /data/codex/ssh_key_only.conf
   # set to 1 starts Dropbear with -s -g, key logins only (docs/SECURITY.md).
-  printf '%s\n' '#!/bin/sh' \
+  # Write the wrapper beside the old one and rename it in: truncating
+  # /usr/sbin/dropbear in place would leave SSH with an empty wrapper if
+  # flash filled up mid-write at boot.
+  _wrapper_tmp=/usr/sbin/dropbear.codex-new
+  if printf '%s\n' '#!/bin/sh' \
     '# Key-only SSH (no password logins, root included) while ssh_key_only.conf says 1.' \
     '[ "$(cat /data/codex/ssh_key_only.conf 2>/dev/null)" = "1" ] && set -- -s -g "$@"' \
-    'exec /data/codex/bin/dropbear -K 300 "$@"' > /usr/sbin/dropbear
-  chmod 755 /usr/sbin/dropbear
+    'exec /data/codex/bin/dropbear -K 300 "$@"' > "$_wrapper_tmp" &&
+    chmod 755 "$_wrapper_tmp" && mv -f "$_wrapper_tmp" /usr/sbin/dropbear; then
+    :
+  else
+    rm -f "$_wrapper_tmp"
+  fi
   # A Dropbear started with the other setting (the root tool's runs with
   # -s -g) is restarted with this one.
   if [ "$(cat /data/codex/ssh_key_only.conf 2>/dev/null)" = "1" ]; then
@@ -157,7 +164,12 @@ fi
 
 if [ -x /data/codex/bin/codex_bthid_keyboard ]; then
   mkdir -p /cache/bin
-  ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard
+  # Temp name + rename, never ln -sf (which unlinks the working link
+  # before recreating it): a full flash keeps the old link.
+  rm -f /cache/bin/bthid_keyboard.codex-new-link
+  ln -s /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard.codex-new-link 2>/dev/null &&
+    mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null ||
+    rm -f /cache/bin/bthid_keyboard.codex-new-link
   BTHID_PID=$(cat /var/run/codex-bthid-keyboard.pid 2>/dev/null)
   if [ -z "$BTHID_PID" ] || ! kill -0 "$BTHID_PID" 2>/dev/null; then
     rm -f /var/run/codex-bthid-keyboard.pid

@@ -563,6 +563,17 @@ its first sync. For a never-activated Harmony Ultimate the cradle is
 required for that first sync, not just convenient
 ([SETUP_GUIDE.md](SETUP_GUIDE.md)).
 
+If it still won't finish, **Settings → Remotes → Remote setup diagnostics**
+checks the hub's saved setup, then watches for five minutes what the remote
+asks the hub for and says where setup stops: the remote never asked, the hub
+answered and the remote stopped, the remote and hub disagree about the
+account, something failed while it synced, or it completed. Click **Start
+5-minute check**, lift the remote off its powered cradle for 15 seconds, set it
+back, and watch. **Download redacted diagnostics** saves one text file to
+attach to a GitHub issue; the hub masks email addresses, Wi-Fi names and
+passwords, MAC and IP addresses and account, remote and webhook ids before
+anything is kept. No SSH or log capture is needed.
+
 ## Everyday troubleshooting
 
 ### Something did not turn on or switch input: Fix it

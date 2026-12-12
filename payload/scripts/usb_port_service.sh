@@ -68,6 +68,16 @@ SHA256=${USBPORT_SHA256:-sha256sum}
 if [ -n "${USBPORT_IP:-}" ]; then IP="$USBPORT_IP"
 elif [ -x /data/codex/bin/busybox-extra ]; then IP="/data/codex/bin/busybox-extra ip"; else IP="ip"; fi
 
+# The stock BusyBox has no readlink; busybox-extra carries one, and ls -l
+# names the target (`path -> target`) when busybox-extra is not installed.
+link_target() {
+  if [ -x /data/codex/bin/busybox-extra ]; then
+    /data/codex/bin/busybox-extra readlink "$1" 2>/dev/null
+  else
+    ls -l "$1" 2>/dev/null | sed -n 's/.* -> //p'
+  fi
+}
+
 log() { echo "$(date) usb-port: $*" >> "$LOG" 2>/dev/null || true; }
 is_k6() { case "$(uname -r 2>/dev/null)" in 6.*) return 0 ;; *) return 1 ;; esac; }
 role() { cat "$ROLE_FILE" 2>/dev/null || echo unknown; }
@@ -472,7 +482,7 @@ save_builtin_mac() { # $1 = MAC of the built-in radio (ath0 before any rename)
 
 wifi_radio() { [ -e "$NETSYS/ath9" ] && echo usb || echo builtin; }
 wifi_driver() {
-  _d=$(readlink "$NETSYS/ath0/device/driver" 2>/dev/null)
+  _d=$(link_target "$NETSYS/ath0/device/driver")
   echo "${_d##*/}"
 }
 wifi_chip() {
@@ -500,7 +510,7 @@ find_dongle_iface() {
   _saved=$(cat "$BUILTIN_MAC_FILE" 2>/dev/null)
   for _d in "$NETSYS"/wlan*; do
     [ -e "$_d" ] || continue
-    _drv=$(readlink "$_d/device/driver" 2>/dev/null)
+    _drv=$(link_target "$_d/device/driver")
     case "${_drv##*/}" in ath9k|ath9k_htc) continue ;; esac
     _m=$(cat "$_d/address" 2>/dev/null)
     [ -n "$_saved" ] && [ "$_m" = "$_saved" ] && continue
@@ -520,7 +530,7 @@ ensure_netmonitor() {
 start_supplicant() { "$WPA_SUPPLICANT" -s -iath0 -c "$WPA_CONF" >> "$LOG" 2>&1 & }
 
 assoc_ok() { # bounded wait for wpa_state=COMPLETED when wpa_cli exists
-  command -v wpa_cli >/dev/null 2>&1 || return 0
+  which wpa_cli >/dev/null 2>&1 || return 0
   _t=0
   while [ "$_t" -lt "$ASSOC_WAIT" ]; do
     wpa_cli -i ath0 status 2>/dev/null | grep -q '^wpa_state=COMPLETED' && return 0

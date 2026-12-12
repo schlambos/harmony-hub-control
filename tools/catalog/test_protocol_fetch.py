@@ -34,7 +34,7 @@ OPS = [
     {"Identifier": "DeletionManager/DeleteDevices", "Address": f"{SVC}/SyncPlatform/DeletionManager.svc/json/", "Name": "DeleteDevices"},
     {"Identifier": "AccountManager/GetMyHousehold", "Address": f"{SVC}/HarmonyPlatform/AccountManager.svc/json/", "Name": "GetMyHousehold"},
 ]
-LB = "https://lb-svcs.myharmony.com"
+LB = SVC  # Discovery's host, used as given (#470; was lb-svcs.myharmony.com)
 UAD = f"{LB}/UserAccountDirectorPlatform/UserAccountDirector.svc/json2/Account/{ACCOUNT}"
 
 

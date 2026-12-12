@@ -54,9 +54,10 @@ test("preload exposes seven fixed update channels and passes only the documented
   vm.runInNewContext(readFileSync(new URL("../src/preload.js", import.meta.url), "utf8"), {
     require: () => ({ ipcRenderer, contextBridge: { exposeInMainWorld(_name, value) { bridge = value; } } }),
   });
-  assert.deepEqual(Object.keys(bridge.updates), ["get", "setEnabled", "check", "install", "updateHub", "reinstallHub", "onHubStep", "openRelease"]);
+  assert.deepEqual(Object.keys(bridge.updates), ["get", "setEnabled", "setReleaseCandidates", "check", "install", "updateHub", "reinstallHub", "onHubStep", "openRelease"]);
   await bridge.updates.get();
   await bridge.updates.setEnabled(true);
+  await bridge.updates.setReleaseCandidates(true);
   await bridge.updates.check();
   await bridge.updates.install();
   await bridge.updates.updateHub();
@@ -65,6 +66,7 @@ test("preload exposes seven fixed update channels and passes only the documented
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
     ["desktop:updates-get", null],
     ["desktop:updates-set-enabled", { enabled: true }],
+    ["desktop:updates-set-release-candidates", { enabled: true }],
     ["desktop:updates-check", null],
     ["desktop:updates-install", null],
     ["desktop:updates-update-hub", null],

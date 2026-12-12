@@ -976,7 +976,7 @@ let captureArmed = false;
    dropped one's files deleted), "select" for a listed picture and "default"
    for Logitech's. Picture names here are made up. */
 const SIM_BG_DEFAULT = "00000000-0000-4000-8000-0000000000d1.png";
-const SIM_BG_MAX_BYTES = 512 * 1024;
+const SIM_BG_MAX_BYTES = 32 * 1024;
 let simBgSettings = null;
 const simBgImages = new Map(); // base name -> PNG bytes
 let simBgNext = 1;
@@ -1010,13 +1010,18 @@ function simBgPng(text, width, height, what) {
     b64 = b64.slice(comma + 1);
   }
   const bytes = Buffer.from(b64, "base64");
-  if (!bytes.length || bytes.length > SIM_BG_MAX_BYTES) return { error: `The ${what} isn't base64, or is larger than 512 KB.` };
+  if (!bytes.length || bytes.length > SIM_BG_MAX_BYTES) return { error: `The ${what} isn't base64, or is larger than 32 KB.` };
   const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   if (bytes.length < 24 || !bytes.subarray(0, 8).equals(sig) || bytes.toString("latin1", 12, 16) !== "IHDR") {
     return { error: `The ${what} isn't a PNG.` };
   }
   const w = bytes.readUInt32BE(16), h = bytes.readUInt32BE(20);
   if (w !== width || h !== height) return { error: `The ${what} must be ${width}x${height} pixels, not ${w}x${h}.` };
+  // Only 8-bit RGBA or palette PNGs show on a screen remote (#238, #462);
+  // the hub checks the same in stage_png_text and stagedPng.
+  if (bytes[24] !== 8 || (bytes[25] !== 6 && bytes[25] !== 3)) {
+    return { error: `The ${what} must be an 8-bit RGBA or palette PNG.` };
+  }
   return { bytes };
 }
 
@@ -1458,6 +1463,7 @@ const SIM_HAL_STOCK_MD5 = "a3fdd823440c43f36e235fe51c45f008";
 const SIM_HAL_MULTI_MD5 = "cafdd7930309c7d74a6a41a87642f0c1";
 
 function resetSimRemotes() {
+  resetSimDiag();
   simRemotes = [
     { EquadID: "16414", SkinId: "", DeviceIndex: "1", RFID: "1000000001" },
     { EquadID: "16417", SkinId: "99", DeviceIndex: "2", RFID: "2000000001" }
@@ -1490,6 +1496,178 @@ function resetSimRemotes() {
   simUsbWifiCountry = "";
   simUsbEthRx = 0;
   simUsbEthTx = 0;
+}
+
+/* Remote setup diagnostics (GET and POST /api/remotes/diagnostics), like
+   codex_webui's routes_remote_diag.c: the hub's saved setup, the paired
+   remotes, a capture that runs for a while and a verdict. The sim plays a
+   scenario (POST /api/sim/diagnostics {"scenario", "maxMs", "saved"}): the
+   remote asks, syncs and ends, never asks, stops after the answer, and so on.
+   The captured lines are made up and already masked. */
+const SIM_DIAG_MAX_BYTES = 65536;
+const SIM_DIAG_VERDICTS = {
+  ready: ["The hub's setup looks right", "The hub holds everything a remote with a screen checks for. Start the 5 minute check, then lift the remote off its cradle for 15 seconds and set it back, to see what the remote does."],
+  no_screen_remote: ["No remote with a screen is paired", "Only a remote with a screen asks the hub for its setup. Pair it from Remotes first, then run this check."],
+  hub_state_invalid: ["The hub's saved setup is not valid", "The hub's setup mode is the text \"3\" instead of the number 3, and a remote needs the number 3. Attach this report to the GitHub issue: the hub's saved setup needs repair before a remote can finish setting up."],
+  waiting: ["Waiting for the remote", "The check is running. Lift the remote off its powered cradle for 15 seconds, then set it back on the cradle near the hub."],
+  waiting_for_sync: ["The remote asked; waiting for it to sync", "The remote asked the hub for its setup and the hub answered. Wait to see whether it starts to sync."],
+  syncing: ["The remote is syncing", "The remote asked for its setup and has started to pull it from the hub. Wait for the check to finish."],
+  never_asked: ["The remote never asked the hub for its setup", "During the check the hub saw no request from the remote. Make sure the cradle has power and the remote is close to the hub. Hold Off for about 15 seconds to restart the remote, then set it back on the cradle and run the check again."],
+  stopped_before_sync: ["The hub answered, then the remote stopped", "The remote asked for its setup and the hub answered, but the remote did not start to sync. Keep the remote close to the hub, hold Off for about 15 seconds to restart it, then set it back on the cradle and run the check again."],
+  account_conflict: ["The remote and the hub disagree about the account", "The hub's discovery server is not the stock address. A remote with a screen refuses a hub that does not match what it was set up with, and shows \"An account conflict between your Harmony Remote and hub has been detected.\" Factory reset the remote: hold Off and Menu together for about 20 seconds until the reset screen, restart it with the 15 second Off hold, pair it again, then set it on the charger."],
+  fetch_failed: ["Something failed while the remote set up", "The hub could not answer the remote's request for ContentUser. Attach this report to the GitHub issue so the missing item can be added."],
+  sync_unfinished: ["The sync started but did not finish", "The remote began to pull its setup from the hub and then stopped before it ended the sync. Restart the remote with the 15 second Off hold and set it back on the cradle. Attach this report if it happens again."],
+  completed: ["Setup and sync completed", "The remote asked the hub for its setup, received it and finished syncing. If the remote's screen still shows the setup screen, hold Off for about 15 seconds to restart it."],
+};
+/* What each scenario has happened by each second of the capture. */
+const SIM_DIAG_SCRIPTS = {
+  completed: [[0, "asked"], [1, "answered"], [2, "sync"], [3, "end"]],
+  never_asked: [],
+  stopped_before_sync: [[0, "asked"], [1, "answered"]],
+  account_conflict: [[0, "asked"], [1, "conflict"]],
+  fetch_failed: [[0, "asked"], [1, "answered"], [2, "sync"], [2, "fail"]],
+  sync_unfinished: [[0, "asked"], [1, "answered"], [2, "sync"]],
+};
+const SIM_DIAG_LINES = {
+  asked: "Dec 11 09:15:02.105 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ]",
+  answered: "Dec 11 09:15:02.109 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200",
+  conflict: "Dec 11 09:15:02.402 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=custom isSetupComplete=true replyCode=200",
+  sync: "Dec 11 09:15:03.300 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource ActivityList",
+  fail: "Dec 11 09:15:03.420 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard could not serve local resource ContentUser",
+  end: "Dec 11 09:15:05.001 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard acknowledged local-only sync setup.sync?end",
+};
+let simDiag;
+
+function resetSimDiag() {
+  simDiag = {
+    scenario: "completed",
+    maxMs: Number(process.env.SIM_DIAG_MAX_MS) || 8000,
+    saved: { mode: "number3", accountId: "present", discoveryServer: "stock", isSetupComplete: "true", contextPresent: true, contextIndexed: true, setupSessionType0: "yes" },
+    startedAt: 0,
+    endedAt: 0,
+    result: "idle",
+  };
+}
+resetSimDiag();
+
+function simDiagElapsedMs() {
+  if (!simDiag.startedAt) return 0;
+  return (simDiag.result === "running" ? Date.now() : simDiag.endedAt) - simDiag.startedAt;
+}
+
+/* A running capture ends by itself at its limit, as the hub's does, and a
+   second after the remote ends its sync (REMOTE_DIAG_DONE_GRACE_MS). */
+function simDiagTick() {
+  if (simDiag.result !== "running") return;
+  const end = (SIM_DIAG_SCRIPTS[simDiag.scenario] ?? []).find(([, what]) => what === "end");
+  const doneAt = end ? Math.min(simDiag.maxMs, end[0] * 1000 + 1000) : Infinity;
+  const elapsed = Date.now() - simDiag.startedAt;
+  if (elapsed >= doneAt && end) {
+    simDiag.result = "done";
+    simDiag.endedAt = simDiag.startedAt + doneAt;
+  } else if (elapsed >= simDiag.maxMs) {
+    simDiag.result = "timeout";
+    simDiag.endedAt = simDiag.startedAt + simDiag.maxMs;
+  }
+}
+
+function simDiagEvents() {
+  const seconds = simDiagElapsedMs() / 1000;
+  const done = (simDiag.scenario === "none" ? [] : SIM_DIAG_SCRIPTS[simDiag.scenario] ?? []).filter(([at]) => at <= seconds).map(([, what]) => what);
+  return new Set(done);
+}
+
+function simDiagVerdict() {
+  const s = simDiag.saved;
+  let code;
+  const running = simDiag.result === "running";
+  const events = simDiagEvents();
+  const screens = simRemotes.filter((r) => r.EquadID === "16417").length;
+  if (events.has("end")) code = "completed";
+  else if (s.mode !== "number3" || s.isSetupComplete !== "true" || !s.contextPresent || !s.contextIndexed || s.setupSessionType0 !== "yes") code = "hub_state_invalid";
+  else if (events.has("conflict")) code = "account_conflict";
+  else if (s.accountId !== "present" || s.discoveryServer !== "stock") code = "account_conflict";
+  else if (events.has("fail")) code = "fetch_failed";
+  else if (simDiag.result === "idle") code = screens ? "ready" : "no_screen_remote";
+  else if (!events.has("asked")) code = running ? "waiting" : "never_asked";
+  else if (events.has("sync")) code = running ? "syncing" : "sync_unfinished";
+  else code = running ? "waiting_for_sync" : "stopped_before_sync";
+  const [title, detail] = SIM_DIAG_VERDICTS[code];
+  return { code, title, detail };
+}
+
+function simDiagBody(withLines, extra = {}) {
+  simDiagTick();
+  const s = simDiag.saved;
+  const running = simDiag.result === "running";
+  const events = simDiagEvents();
+  const lines = ["asked", "answered", "conflict", "sync", "fail", "end"].filter((e) => events.has(e)).map((e) => SIM_DIAG_LINES[e]);
+  const elapsed = Math.min(300, Math.round(simDiagElapsedMs() / 1000));
+  const paired = simRemotes.map((r) => ({ slot: Number(r.DeviceIndex), equadId: r.EquadID, skinId: r.SkinId }));
+  const body = {
+    ok: true,
+    ...extra,
+    api: 1,
+    melodious: "2.6.0-rc1",
+    firmware: "SIMULATED HUB",
+    checks: {
+      remotes: running
+        ? { read: false, pairingOpen: false, skipped: true }
+        : simPairing
+          ? { read: false, pairingOpen: true }
+          : { read: true, pairingOpen: false, paired, screenRemotes: paired.filter((p) => p.equadId === "16417").length },
+      multiRemote: { enabled: simMultiEnabled, active: simMultiRemote },
+      twoScreen: "off",
+      preferences: { read: true, mode: s.mode, accountId: s.accountId, discoveryServer: s.discoveryServer },
+      statedigest: { read: true, isSetupComplete: s.isSetupComplete, mode: s.mode, accountId: s.accountId, discoveryServer: s.discoveryServer },
+      context: { present: s.contextPresent, indexed: s.contextIndexed, setupSessionType0: s.setupSessionType0 },
+    },
+    capture: {
+      state: simDiag.result,
+      startedAt: Math.round(simDiag.startedAt / 1000),
+      elapsedSeconds: elapsed,
+      maxSeconds: 300,
+      remainingSeconds: running ? Math.max(0, Math.round((simDiag.maxMs - simDiagElapsedMs()) / 1000)) : 0,
+      bytes: lines.join("\n").length,
+      maxBytes: SIM_DIAG_MAX_BYTES,
+      lines: lines.length,
+      markerSeen: simDiag.result !== "idle",
+    },
+    events: {
+      asked: events.has("asked"), answered: events.has("answered"), syncStarted: events.has("sync"),
+      syncEnded: events.has("end"), failed: events.has("fail") ? 1 : 0, linkLoss: 0, linkEstablished: 0,
+    },
+    verdict: simDiagVerdict(),
+  };
+  if (withLines) body.lines = lines;
+  return body;
+}
+
+function handleDiagGet(res, urlPath) {
+  sendJson(res, 200, simDiagBody(/[?&]lines=1(&|$)/.test(urlPath)));
+}
+
+function handleDiagSet(res, params) {
+  const action = jsonTopToken(params.__raw, "action");
+  const restart = jsonTopToken(params.__raw, "restart") === "true";
+  simDiagTick();
+  if (action === '"start"') {
+    const running = simDiag.result === "running";
+    if (!running || restart) {
+      simDiag.result = "running";
+      simDiag.startedAt = Date.now();
+      simDiag.endedAt = 0;
+    }
+    sendJson(res, 200, simDiagBody(false, { action: "start", started: !running || restart, alreadyRunning: running && !restart }));
+  } else if (action === '"stop"') {
+    if (simDiag.result === "running") {
+      simDiag.result = "stopped";
+      simDiag.endedAt = Date.now();
+    }
+    sendJson(res, 200, simDiagBody(false, { action: "stop" }));
+  } else {
+    sendJson(res, 400, { ok: false, error: 'Send {"action":"start"} or {"action":"stop"} (and "restart": true to start over).' });
+  }
 }
 
 /* The raw text of a top-level JSON member's value, like codex_webui's
@@ -2512,14 +2690,16 @@ const simHomeControl = [
 ];
 
 function simHomeControlPublic(device) {
-  return { ...device, alsoClears: [...device.alsoClears] };
+  // A removed device stays listed as ignored (#504), with nothing left for a
+  // further removal to clear.
+  return { ...device, alsoClears: device.ignored ? [] : [...device.alsoClears] };
 }
 
 function handleHomeControlRemove(res, params) {
   const id = String(params.deviceId ?? "");
   const index = simHomeControl.findIndex((d) => d.id === id);
-  if (!id || index < 0) {
-    // An unknown id is a quiet no-op, like the hub's.
+  if (!id || index < 0 || simHomeControl[index].ignored) {
+    // An unknown or already-removed id is a quiet no-op, like the hub's.
     sendJson(res, 200, { ok: true, localOnly: true, noOp: true, removed: {}, references: [] });
     return;
   }
@@ -2532,13 +2712,28 @@ function handleHomeControlRemove(res, params) {
     });
     return;
   }
-  simHomeControl.splice(index, 1);
+  device.ignored = true;
   sendJson(res, 200, {
-    ok: true, localOnly: true, reloaded: true,
+    ok: true, localOnly: true, reloaded: true, ignored: true,
     deviceId: id, name: device.name,
     removed: { groups: [], maps: [], buttons: [], programs: [] },
     references: [], alsoClears: device.alsoClears,
     gatewayRemoved: device.gatewayLastDevice ? device.gatewayId : null,
+  });
+}
+
+function handleHomeControlRestore(res, params) {
+  const id = String(params.deviceId ?? "");
+  const device = simHomeControl.find((d) => d.id === id);
+  if (!id || !device || !device.ignored) {
+    sendJson(res, 200, { ok: true, localOnly: true, noOp: true, restored: false, removed: {}, references: [] });
+    return;
+  }
+  delete device.ignored;
+  sendJson(res, 200, {
+    ok: true, localOnly: true, restored: true, reloaded: true,
+    deviceId: id, name: device.name,
+    removed: {}, references: [], alsoClears: [],
   });
 }
 
@@ -3480,7 +3675,7 @@ function handleExport(res, pathname) {
    host. */
 const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/import",
-  "POST /api/multi-remote", "POST /api/remote-unpair", "POST /api/remote-background", "POST /api/usb-eth", "POST /api/night-mode", "POST /api/usb-wifi",
+  "POST /api/multi-remote", "POST /api/remote-unpair", "POST /api/remotes/diagnostics", "POST /api/remote-background", "POST /api/usb-eth", "POST /api/night-mode", "POST /api/usb-wifi",
   "POST /api/remote-images", "POST /api/activity-icon", "POST /api/favorites",
   "POST /api/activity-restrictions",
   // Pairing and the network TV and Switch 2 device sets.
@@ -3493,7 +3688,7 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/webos/devices", "POST /api/webos/save", "POST /api/webos/pair-start", "POST /api/webos/pair-cancel",
   "POST /api/webos/refresh", "POST /api/webos/forget",
   // Home-control devices added in the Logitech app.
-  "POST /api/home-control/remove",
+  "POST /api/home-control/remove", "POST /api/home-control/restore",
 ]);
 const SAME_ORIGIN_JSON_ERROR =
   "This change takes a JSON request (Content-Type: application/json) from the hub's own web app.";
@@ -3827,6 +4022,9 @@ async function handleApi(req, res, pathname, url) {
     case "POST /api/home-control/remove":
       handleHomeControlRemove(res, params);
       return;
+    case "POST /api/home-control/restore":
+      handleHomeControlRestore(res, params);
+      return;
     case "GET /api/webos/status":
       sendJson(res, 200, { ok: true, version: "1.0.0", tvs: [...simWebOs.tvs.values()].map(simWebOsPublicTv) });
       return;
@@ -3858,6 +4056,20 @@ async function handleApi(req, res, pathname, url) {
         ? { ok: true, pairing: true }
         : { ok: true, pairing: false, multiRemote: simMultiRemote, slots: SIM_RF_SLOTS, reply: simRfInfo() });
       return;
+    case "GET /api/remotes/diagnostics":
+      handleDiagGet(res, req.url ?? "");
+      return;
+    case "POST /api/remotes/diagnostics":
+      handleDiagSet(res, params);
+      return;
+    case "POST /api/sim/diagnostics": {
+      // Sim only: {"scenario", "maxMs", "saved": {...}} picks what the remote does and what the hub holds.
+      if (typeof params.scenario === "string") simDiag.scenario = params.scenario;
+      if (Number(params.maxMs) > 0) simDiag.maxMs = Number(params.maxMs);
+      if (params.saved && typeof params.saved === "object") Object.assign(simDiag.saved, params.saved);
+      sendJson(res, 200, { ok: true, scenario: simDiag.scenario, maxMs: simDiag.maxMs, saved: simDiag.saved });
+      return;
+    }
     case "GET /api/remote-background":
       sendJson(res, 200, { ok: true, settings: simBgSettings });
       return;
@@ -4181,7 +4393,7 @@ async function handleApi(req, res, pathname, url) {
         features: [
           "activity-save", "activity-sync", "catalog-import", "device-commands",
           "androidtv-devices", "androidtv-inputs", "device-screen", "device-settings", "favorites", "ha-devices", "ha-devices-v2",
-          "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-pair", "remote-images", "switch2-wake",
+          "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-diagnostics", "remote-pair", "remote-images", "switch2-wake",
           ...(simNightSupported ? ["night-mode"] : []),
           ...(simBleSupported && simBleEnabled ? ["ble-devices"] : [])
         ],

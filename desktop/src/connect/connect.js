@@ -296,7 +296,7 @@
     const appTitle = !u
       ? "Checking…"
       : u.app
-        ? `Melodious ${u.app.version} is available`
+        ? `Melodious ${u.app.version}${u.app.prerelease ? " (release candidate)" : ""} is available`
         : `Melodious ${u.appVersion}`;
     const appSub = !u
       ? ""
@@ -324,7 +324,7 @@
         </div>`;
     }
     return `
-      <h3 class="m-section">Updates</h3>
+      <h3 class="m-section" id="updates">Updates</h3>
       <div class="m-list">
         <div class="m-row">
           <span class="m-row-text">
@@ -341,6 +341,15 @@
           }
         </div>
         ${hubRow}
+        <div class="m-row">
+          <label class="m-row-text" for="updatesReleaseCandidates">
+            <span class="m-row-title" id="updatesReleaseCandidatesLabel">Release candidates</span>
+            <span class="m-row-sub" id="updatesReleaseCandidatesHint">Include release candidates when checking for app or hub updates and when choosing the latest GitHub release for repair.</span>
+          </label>
+          <input type="checkbox" id="updatesReleaseCandidates" aria-labelledby="updatesReleaseCandidatesLabel"
+            aria-describedby="updatesReleaseCandidatesHint"
+            ${u?.releaseCandidates ? "checked" : ""} ${!u || updatesBusy ? "disabled" : ""}>
+        </div>
       </div>
       <div style="display:flex;gap:var(--space-2);flex-wrap:wrap;margin-top:var(--space-3)">
         <button type="button" class="btn btn-tonal" id="updatesCheckBtn" ${updatesBusy ? "disabled" : ""}>
@@ -353,12 +362,12 @@
         }
         ${
           state.hub
-            ? `<button type="button" class="btn btn-outlined" id="updatesReinstallBtn" ${updatesBusy || hubStep ? "disabled" : ""}>Reinstall / repair hub software…</button>`
+            ? `<button type="button" class="btn btn-outlined" id="updatesReinstallBtn" ${updatesBusy || hubStep ? "disabled" : ""}>Reinstall / Repair Hub Software…</button>`
             : ""
         }
       </div>
       ${hubStep && !hubRow ? `<p class="list-note" id="updatesHubStep" role="status">${escapeHtml(hubStep)}</p>` : ""}
-      <p class="m-field-hint">Checks ask GitHub (api.github.com) for Melodious's releases. GitHub sees your IP address and this app's version; nothing about your hub or devices is sent. Nothing downloads until you choose Install and Restart, Update hub or Reinstall / repair hub software, which puts a release (or a hub zip from this computer) back on the hub whatever version it runs.</p>
+      <p class="m-field-hint">Checks ask GitHub (api.github.com) for Melodious's releases. GitHub sees your IP address and this app's version; nothing about your hub or devices is sent. Nothing downloads until you choose Install and Restart, Update hub or Reinstall / Repair Hub Software…, which puts a release (or a hub zip from this computer) back on the hub whatever version it runs.</p>
     `;
   }
 
@@ -759,6 +768,8 @@
     const customHubIdEl = document.getElementById("wizardCustomHubIdInput");
     const tsHostEl = document.getElementById("wizardTroubleshootHostInput");
     const tsHubIdEl = document.getElementById("wizardTroubleshootHubIdInput");
+    const tsSsidEl = document.getElementById("wizardTroubleshootSsidInput");
+    const tsPassEl = document.getElementById("wizardTroubleshootWifiPassInput");
     const allowPostEl = document.getElementById("wizardAllowUnprovenPost");
 
     if (wizFreshEl?.checked) wiz.intent = "fresh";
@@ -780,16 +791,22 @@
       wiz.installSource = useLocalZipEl.checked ? "local" : "latest";
     }
     if (customHubIdEl) {
+      const prevCustom = wiz.flowPath === "provisioned" ? wiz.provHubIdInput : wiz.remoteIdInput;
+      if (customHubIdEl.value !== prevCustom) wiz.hubIdEdited = true;
       if (wiz.flowPath === "provisioned") {
         wiz.provHubIdInput = customHubIdEl.value;
       } else {
         wiz.remoteIdInput = customHubIdEl.value;
       }
     }
+    if (tsSsidEl) wiz.wifiSsid = tsSsidEl.value;
+    if (tsPassEl) wiz.wifiPassword = tsPassEl.value;
     if (tsHostEl) {
       wiz.confirmedHost = tsHostEl.value.trim();
     }
     if (tsHubIdEl) {
+      const prevTs = wiz.flowPath === "provisioned" ? wiz.provHubIdInput : wiz.remoteIdInput;
+      if (tsHubIdEl.value !== prevTs) wiz.hubIdEdited = true;
       if (wiz.flowPath === "provisioned") {
         wiz.provHubIdInput = tsHubIdEl.value;
       } else {
@@ -864,10 +881,15 @@
       } else if (detectedHost) {
         wiz.confirmedHost = detectedHost;
       }
+      // The Hub ID fields belong to the hub being set up: a second hub in the
+      // same app session starts from a clean slate, never from the first hub's
+      // ID (#428).
+      Object.assign(
+        wiz,
+        wizardFlow.hubIdFieldsForTarget(wiz, wiz.confirmedHost || wiz.hostInput)
+      );
       const detectedHubId = wizardFlow.extractDetectedNumericHubId(res);
-      if (detectedHubId !== null && !wiz.provHubIdInput.trim()) {
-        wiz.provHubIdInput = String(detectedHubId);
-      }
+      Object.assign(wiz, wizardFlow.applyDetectedHubId(wiz, detectedHubId));
       wiz.stepText = "";
     } catch (err) {
       wiz.error = err?.message || String(err);
@@ -1166,6 +1188,23 @@
     }
   }
 
+  // Refuse to write a Hub ID that is not this hub's, or that another hub on
+  // the network already uses (#428). The hub's own detected ID wins over a
+  // stale listing at its old address (DHCP moved it): wiz.detectedHubId is
+  // this hub's report, and checkHubIdForTarget lets it through. Returns a
+  // plain reason, or "".
+  function hubIdBlockReason(hubIdInt, host) {
+    if (!wizardFlow?.checkHubIdForTarget) return "";
+    const hubs = [...(Array.isArray(state.hubs) ? state.hubs : []), ...(Array.isArray(discovered) ? discovered : [])];
+    const verdict = wizardFlow.checkHubIdForTarget({
+      hubId: hubIdInt,
+      targetHost: host,
+      detectedHubId: wiz.detectedHubId,
+      hubs,
+    });
+    return verdict.ok ? "" : verdict.reason;
+  }
+
   async function handleInstallMelodious() {
     if (!wizardBridge || !wizardFlow || wiz.busy) return;
     syncInputsFromDom();
@@ -1185,6 +1224,15 @@
     const hubIdInt = wizardFlow.parsePositiveIntInput(rawHubId);
     if (hubIdInt === null) {
       wiz.error = "Custom Hub ID must be a positive whole number (for example, 20264150).";
+      wiz.advancedOpen = true;
+      wiz.installChecklistFailedStep = 1;
+      render();
+      return;
+    }
+
+    const hubIdBlock = hubIdBlockReason(hubIdInt, host);
+    if (hubIdBlock) {
+      wiz.error = hubIdBlock;
       wiz.advancedOpen = true;
       wiz.installChecklistFailedStep = 1;
       render();
@@ -1275,6 +1323,27 @@
             ? "usb-root"
             : "lan-root-xmpp"
           : "usb-root";
+        if (rootAction === "lan-root-xmpp") {
+          // Most provisioned hubs have XMPP off, and the Harmony app that
+          // used to turn it on no longer works. Flip the same 8088 toggle
+          // here so the user never has to find the bundled CLI by hand
+          // (#402). A no-op when port 5222 is already open.
+          const xmppRes = await wizardBridge.runAction({
+            action: "enable-xmpp",
+            confirmAction: "enable-xmpp",
+            host,
+            remoteId: hubIdInt,
+            mask: wiz.maskIds,
+          });
+          applyWedgeFromOutcome(xmppRes);
+          if (!xmppRes?.ok) {
+            failAtStep(
+              2,
+              "Could not turn on the hub's XMPP service over the network. Connect the hub over USB instead and run setup again, or open Troubleshooting and try Enable XMPP there."
+            );
+            return;
+          }
+        }
         const rootRes = await wizardBridge.runAction({
           action: rootAction,
           confirmAction: rootAction,
@@ -1398,6 +1467,12 @@
       render();
       return;
     }
+    const hubIdBlock = hubIdBlockReason(hubIdInt, host);
+    if (hubIdBlock) {
+      wiz.error = hubIdBlock;
+      render();
+      return;
+    }
 
     wiz.busy = true;
     wiz.busyAction = "preflight-only";
@@ -1442,6 +1517,12 @@
       "usb-wifi-status",
     ]);
     const isReadonly = readonlyActions.has(action);
+    if (action === "usb-wifi-connect" && !wiz.wifiSsid.trim()) {
+      wiz.error =
+        "Enter the Wi-Fi network name (SSID) above first — Troubleshooting's USB Wi-Fi Connect uses the name and password typed here.";
+      render();
+      return;
+    }
     if (!isReadonly) {
       const extraWarn =
         action === "post-root"
@@ -1475,6 +1556,14 @@
             ? wiz.provHubIdInput || wiz.remoteIdInput
             : wiz.remoteIdInput;
         const ridInt = wizardFlow.parsePositiveIntInput(rawRid);
+        if (!isReadonly) {
+          const ridBlock = hubIdBlockReason(ridInt, (wiz.confirmedHost || wiz.hostInput).trim());
+          if (ridBlock) {
+            wiz.error = ridBlock;
+            render();
+            return;
+          }
+        }
         res = await wizardBridge.runAction({
           action,
           confirmAction: isReadonly ? "" : action,
@@ -1530,11 +1619,26 @@
     }
   });
 
-  root.addEventListener("change", (event) => {
+  root.addEventListener("change", async (event) => {
     const prevIntent = wiz.intent;
     syncInputsFromDom();
     const id = event.target?.id || "";
     const name = event.target?.name || "";
+    if (id === "updatesReleaseCandidates" && updatesBridge && updates && !updatesBusy) {
+      const enabled = event.target.checked;
+      updatesBusy = true;
+      render();
+      try {
+        await updatesBridge.setReleaseCandidates(enabled);
+      } catch (err) {
+        showSnackbar(err?.message || "Couldn't save the release candidates setting.", true);
+      } finally {
+        updatesBusy = false;
+        await loadUpdates();
+        document.getElementById(id)?.focus({ preventScroll: true });
+      }
+      return;
+    }
     if (name === "wizardIntent") {
       if (wiz.intent !== prevIntent) {
         wiz.classifyResult = null;
@@ -1562,6 +1666,8 @@
       wiz.returnMode = "connect";
       wiz.troubleshootingOpen = false;
       wiz.subScreen = null;
+      // A new setup starts from a clean Hub ID slate (#428).
+      Object.assign(wiz, wizardFlow.hubIdFieldsForTarget(wiz, wiz.confirmedHost || wiz.hostInput));
       render();
       return;
     }
@@ -1576,6 +1682,7 @@
         wiz.hostInput = formHost;
         wiz.confirmedHost = formHost.trim();
       }
+      Object.assign(wiz, wizardFlow.hubIdFieldsForTarget(wiz, wiz.confirmedHost || wiz.hostInput));
       render();
       return;
     }
@@ -2243,6 +2350,7 @@
     }
     render();
     if (state.mode === "settings") {
+      if (window.location.hash === "#updates") document.getElementById("updates")?.scrollIntoView();
       loadUpdates();
       loadUserImages();
     }

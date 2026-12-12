@@ -57,6 +57,12 @@ local fakeIo = {
       local pos = 1
       return {
         read = function(_, fmt)
+          if type(fmt) == "number" then
+            if pos > #body then return nil end
+            local chunk = body:sub(pos, pos + fmt - 1)
+            pos = pos + #chunk
+            return chunk
+          end
           if fmt ~= "*l" then return body end
           if pos > #body then return nil end
           local nl = body:find("\n", pos, true)
@@ -78,10 +84,15 @@ package.loaded["os"] = setmetatable({
   time = function(...) if fakeNow and select("#", ...) == 0 then return fakeNow end return realOs.time(...) end,
 }, { __index = realOs })
 
+-- Watchdog/yield counters: serving a remote image must tickle the watchdog
+-- and yield while it reads, or a slow remote starves /usr/bin/watchdog (#463).
+local watchdogTicks, yields = 0, 0
 package.preload["system"] = function()
   local s = anything()
   rawset(s, "io", fakeIo)
   rawset(s, "getFirmwareVersion", function() return "4.15.600" end)
+  rawset(s, "tiggleWatchDog", function() watchdogTicks = watchdogTicks + 1 end)
+  rawset(s, "yield", function() yields = yields + 1 end)
   return s
 end
 package.preload["json"] = function() return { encode = encode, decode = noop, null = {} } end
@@ -385,10 +396,27 @@ stored.bg_json = { etag = '"j"', hetag = "1", resource = { not_a = "path" } }
 r = getResource("proxy.resource?get", nil, { uri = BUCKET .. "bg_json.png" })
 check("a store entry that isn't an image file: 404", r.data.code == "404" and r.binary == nil, encode(r))
 
+-- Serving is capped where a slow remote's fetch stays well inside the hub
+-- watchdog's 15 s: at the ~7 KB/s an Elite pulls pictures at, 64 KiB is
+-- about 9 s (#463). Bigger than that is not sent at all.
 stored.bg_big = { etag = '"big"', hetag = "1", resource = "resources/bg_big.png" }
-files["/data/resources/bg_big.png"] = string.rep("x", 512 * 1024 + 1)
+files["/data/resources/bg_big.png"] = string.rep("x", 64 * 1024 + 1)
 r = getResource("proxy.resource?get", nil, { uri = BUCKET .. "bg_big.png" })
-check("background over 512 KiB: not sent", r.data.code == "404" and r.binary == nil, encode(r))
+check("background over 64 KiB: not sent", r.data.code == "404" and r.binary == nil, encode(r))
+
+stored.bg_mid = { etag = '"mid"', hetag = "1", resource = "resources/bg_mid.png" }
+files["/data/resources/bg_mid.png"] = png .. string.rep("y", 40 * 1024)
+local ticksBefore, yieldsBefore = watchdogTicks, yields
+-- On the hub the handler runs in a luaworks task; yield only counts there.
+local resumed, served = coroutine.resume(coroutine.create(function()
+  return getResource("proxy.resource?get", nil, { uri = BUCKET .. "bg_mid.png" })
+end))
+r = resumed and served or r
+check("background under the serving cap: sent whole",
+  r.data.code == "200" and r.binary == files["/data/resources/bg_mid.png"], encode(r.data))
+check("serving a large image tickles the watchdog and yields while reading it",
+  watchdogTicks > ticksBefore and yields > yieldsBefore,
+  "ticks " .. ticksBefore .. "->" .. watchdogTicks .. ", yields " .. yieldsBefore .. "->" .. yields)
 
 r = getResource("proxy.resource?get", nil, { uri = BUCKET .. "..%2Fbg_1.png" })
 check("a name outside [A-Za-z0-9_-]: blocked", r.data.code == "404" and r.binary == nil, encode(r))

@@ -395,6 +395,46 @@ for _, bad in ipairs({ "", "12a", "../x", "1234567890123" }) do
 end
 check("list: nothing is published or written", hub.published == 0)
 
+-- Favorites made in the Harmony app have no name (#310 finding 1): the list
+-- fills one in from the station's fullName in the hub's CS_ lineup, cut to
+-- the 64 bytes CommitFavorites accepts, so the whole list can be saved
+-- (and an action tile added) without typing every name by hand.
+local longName = string.rep("Long Station Name ", 8)
+seed({
+  CD_555 = { id = "rec-555", device_profile_uri = "profiles.example.invalid/555-a", services = { ["{svc}"] = { dialPositions = {
+    { number = "1", station = "st1" },
+    { number = "2", station = "st2", name = "" },
+    { number = "3", station = "st3", name = "Given" },
+    { number = "4", station = "unknown" },
+  } } } },
+  ["CS_{svc}"] = { id = "{svc}", channels = {
+    { number = "1", station = { id = "st1", fullName = longName, shortName = "LS" } },
+    { number = "2", station = { id = "st2", shortName = "Shorty" } },
+    { number = "3", station = { id = "st3", fullName = "Other Name" } },
+  } },
+})
+r = call("Favorites", { deviceId = "555" })
+check("list: a missing name comes from the station's fullName, cut to 64 bytes",
+  r.ok == true and r.positions[1].name == longName:sub(1, 64) and #r.positions[1].name == 64,
+  encodeJson(r.positions and r.positions[1]))
+check("list: an empty name falls back to the station's shortName",
+  r.positions[2].name == "Shorty", encodeJson(r.positions and r.positions[2]))
+check("list: a name the favorite already has wins over the lineup",
+  r.positions[3].name == "Given", encodeJson(r.positions and r.positions[3]))
+check("list: a station the lineup doesn't know keeps an empty name",
+  r.positions[4].name == "", encodeJson(r.positions and r.positions[4]))
+-- Saving the named ones back as listed (what the web app does) now works;
+-- the fourth has no name anywhere and stays the user's to type.
+local listed = {}
+for _, position in ipairs(r.positions) do
+  if position.name ~= "" then
+    listed[#listed + 1] = { number = position.number, name = position.name, station = position.station }
+  end
+end
+r = call("CommitFavorites", { deviceId = "555", positions = listed })
+check("list again saved as listed: accepted (names were filled in)",
+  r.ok == true, encodeJson(r))
+
 -- CommitFavorites: rename, renumber, reorder, delete, add, new logo.
 seed()
 local before = call("Favorites", { deviceId = "555" })

@@ -37,6 +37,7 @@ const {
   fetchHubVersion,
   isGitHubUrl,
   osLabel,
+  releaseVersionLabel,
 } = require("./updates");
 const {
   bundlePathFromExec,
@@ -46,6 +47,7 @@ const {
   swapInto,
 } = require("./self-update");
 const { findHubKey, readLocalHubZip, updateHub } = require("./hub-update");
+const { plainErrorDetail } = require("./plain-errors");
 const { reinstallHub } = require("./hub-reinstall");
 const {
   classifyHubSignals,
@@ -295,7 +297,7 @@ async function askAboutUpdateChecks() {
     detail:
       "Melodious can ask GitHub once a day whether a newer version is out. " +
       "GitHub sees your IP address and this app's version; nothing about your hub or devices is sent. " +
-      "Nothing downloads unless you choose to. You can change this in Settings.",
+      `Nothing downloads unless you choose to. You can change this later in Settings… (in the ${process.platform === "darwin" ? "Melodious" : "File"} menu of this app).`,
     buttons: ["Check daily", "Not now"],
     defaultId: 0,
     cancelId: 1,
@@ -310,7 +312,7 @@ async function announceUpdate(result, { manual }) {
   if (result.app && (manual || result.app.version !== result.dismissed)) {
     const { response } = await showMessage({
       type: "info",
-      message: `Melodious ${result.app.version} is available`,
+      message: `Melodious ${releaseVersionLabel(result.app)} is available`,
       detail:
         `You have ${result.appVersion}. Install and Restart downloads it from GitHub, checks it, ` +
         `replaces this app and opens the new version.${hubLine}`,
@@ -327,7 +329,7 @@ async function announceUpdate(result, { manual }) {
   if (result.hubNote && (manual || updateStore.read().dismissedHub !== hubVersion)) {
     const { response } = await showMessage({
       type: "info",
-      message: `Hub software ${hubVersion} is available`,
+      message: `Hub software ${releaseVersionLabel(result.latestHub)} is available`,
       detail: `${result.hubNote} Melodious can update the hub for you over SSH, the way the installer does.`,
       buttons: ["Update Hub…", "Release Page", "Later"],
       defaultId: 0,
@@ -430,7 +432,7 @@ async function updateHubFlow(release) {
   if (!keyPath) return { ok: false, error: "no key" };
   const { response } = await showMessage({
     type: "question",
-    message: `Update the hub to Melodious ${release.version}?`,
+    message: `Update the hub to Melodious ${releaseVersionLabel(release)}?`,
     detail:
       `Melodious downloads the hub software from GitHub, checks it, and installs it on ${hub.host} over SSH with ` +
       `${keyPath.replace(os.homedir(), "~")}, the way the installer does. Remotes and activities ` +
@@ -457,12 +459,12 @@ async function updateHubFlow(release) {
     await showMessage({
       type: result.ok ? "info" : "warning",
       message: result.ok ? (result.alreadyCurrent ? "The hub is up to date" : "The hub was updated") : "Check the hub",
-      detail: result.message,
+      detail: plainErrorDetail(result.message),
     });
     return result;
   } catch (err) {
     sendHubStep("");
-    await showMessage({ type: "warning", message: "The hub wasn't updated", detail: err?.message || String(err) });
+    await showMessage({ type: "warning", message: "The hub wasn't updated", detail: plainErrorDetail(err?.message || String(err)) });
     return { ok: false, error: err?.message || String(err) };
   } finally {
     updatingHub = false;
@@ -485,6 +487,7 @@ async function reinstallHubFlow() {
     const authHeader = settingsStore.getHubAuthHeader();
     return await reinstallHub({
       hub,
+      appVersion: app.getVersion(),
       keyPath,
       keyLabel: keyPath.replace(os.homedir(), "~"),
       getHubVersion: () => fetchHubVersion({ host: hub.host, port: hub.port, authHeader }),
@@ -520,7 +523,7 @@ async function reinstallHubFlow() {
       showMessage,
       onStart: () => {
         setDockProgress(2);
-        // Settings → Updates shows the progress.
+        // The desktop Settings window's Updates section shows the progress.
         if (pageMode !== "settings") openSettingsPage();
       },
     });
@@ -926,6 +929,12 @@ function registerIpcHandlers() {
     return { ok: true };
   });
 
+  ipcMain.handle("desktop:updates-set-release-candidates", (event, args = {}) => {
+    checkSender(event);
+    updateChecker.setReleaseCandidates(args.enabled);
+    return { ok: true };
+  });
+
   ipcMain.handle("desktop:updates-check", async (event) => {
     checkSender(event);
     return updateChecker.check();
@@ -964,6 +973,7 @@ function registerIpcHandlers() {
     getMainWindow: () => mainWindow,
     getSavedAuthHeader: (hub) => settingsStore.getHubAuthHeader(hub),
     isWizardAvailable: () => getWizardDevAvailable(),
+    appVersion: app.getVersion(),
     userAgent: `Melodious/${app.getVersion()} (${osLabel()})`,
     pickFirmwareFile: async (win) => {
       if (E2E && typeof globalThis.__melodiousWizardOverrides?.pickFirmwareFile === "function") {

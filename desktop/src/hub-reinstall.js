@@ -11,7 +11,8 @@
 // starts this passes nothing in and learns only the outcome.
 
 const path = require("node:path");
-const { compareVersions, parseVersion } = require("./updates");
+const { plainErrorDetail } = require("./plain-errors");
+const { compareVersions, parseVersion, releaseVersionLabel } = require("./updates");
 
 /**
  * How the source's version sits against the hub's. `hub` is { version },
@@ -40,6 +41,8 @@ function plural(n, word) {
  * cancelled: true } when the user backs out, or { ok: false, error }.
  *
  *   hub               { host, port } of the connected hub
+ *   appVersion        this app's version; a source older than it is called
+ *                     out even when it is newer than the hub (#509)
  *   keyPath           the hub SSH key (hub-update.js findHubKey)
  *   keyLabel          how to show that path
  *   getHubVersion     async () => { version } | { legacy: true } | null
@@ -50,11 +53,11 @@ function plural(n, word) {
  *   showMessage       async (options) => { response }
  *   onStart           called once the user has confirmed and work begins
  */
-async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, getLatestRelease, pickZip, readZip, update, showMessage, onStart = () => {} }) {
+async function reinstallHub({ hub, appVersion = "", keyPath, keyLabel = keyPath, getHubVersion, getLatestRelease, pickZip, readZip, update, showMessage, onStart = () => {} }) {
   const cancelled = { ok: false, cancelled: true };
   const fail = async (message, err) => {
     const error = err?.message || String(err);
-    await showMessage({ type: "warning", message, detail: error });
+    await showMessage({ type: "warning", message, detail: plainErrorDetail(error) });
     return { ok: false, error };
   };
 
@@ -94,6 +97,17 @@ async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, g
   }
 
   const verdict = sourceVerdict(hubVersion, source.version);
+  const versionLabel = releaseVersionLabel(source.release || source);
+  // The "latest" source honours the Release candidates setting, so it can
+  // still sit behind this app (an rc app with candidates off gets the last
+  // stable). Say so plainly before anything goes on the hub (#509).
+  const olderThanApp =
+    parseVersion(appVersion) !== null &&
+    parseVersion(source.version) !== null &&
+    compareVersions(source.version, appVersion) < 0;
+  const appNote = olderThanApp
+    ? ` This is older than this app (Melodious ${appVersion}), so the hub software will not match the app that set it up.`
+    : "";
   const how =
     `Melodious installs it on ${hub.host} over SSH with ${keyLabel}, the way the installer does. ` +
     (source.payload
@@ -107,13 +121,13 @@ async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, g
     const older = verdict === "older";
     const { response } = await showMessage({
       type: "warning",
-      message: older ? `Downgrade the hub to Melodious ${source.version}?` : `Install Melodious ${source.version} on the hub?`,
+      message: older ? `Downgrade the hub to Melodious ${versionLabel}?` : `Install Melodious ${versionLabel} on the hub?`,
       detail:
         (older
           ? `${runs} ${source.label} is Melodious ${source.version}, which is older. Downgrading takes away the ` +
             `features and fixes added since ${source.version}, and the older software may not understand settings the newer one saved.`
           : `${runs} ${source.label} is Melodious ${source.version}. If the hub runs something newer, this is a downgrade.`) +
-        `\n\n${how}`,
+        `${appNote}\n\n${how}`,
       buttons: ["Cancel", older ? "Downgrade" : "Install"],
       defaultId: 0,
       cancelId: 0,
@@ -123,13 +137,13 @@ async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, g
     const newer = verdict === "newer";
     const { response } = await showMessage({
       type: "question",
-      message: newer ? `Update the hub to Melodious ${source.version}?` : `Reinstall Melodious ${source.version} on the hub?`,
+      message: newer ? `Update the hub to Melodious ${versionLabel}?` : `Reinstall Melodious ${versionLabel} on the hub?`,
       detail:
         `${runs} ${source.label} is Melodious ${source.version}, ${newer ? "which is newer" : "the same version"}.` +
         (newer && !hubVersion.legacy
           ? ` If the hub runs a build made from source after ${hubVersion.version}, this replaces it with the release.`
           : "") +
-        `\n\n${newer ? "Update" : "Repair"} checks every file on the hub and replaces only the ones that differ. ` +
+        `${appNote}\n\n${newer ? "Update" : "Repair"} checks every file on the hub and replaces only the ones that differ. ` +
         "Reinstall All Files sends and rewrites every file, then restarts the hub." +
         `\n\n${how}`,
       buttons: [newer ? "Update" : "Repair", "Reinstall All Files", "Cancel"],
@@ -184,7 +198,7 @@ async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, g
         `${result.rebooted ? " and the hub restarted" : ""}. It reports Melodious ${result.version || "1.2 or older"}.`,
     });
   } else {
-    await showMessage({ type: "warning", message: "Check the hub", detail: result.message });
+    await showMessage({ type: "warning", message: "Check the hub", detail: plainErrorDetail(result.message) });
   }
   return result;
 }

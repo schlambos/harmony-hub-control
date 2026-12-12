@@ -26,7 +26,8 @@ write_log() {
   LC_ALL=C
   bytes=0
   if [ -f "$LOG" ]; then
-    size=$(wc -c < "$LOG" 2>/dev/null)
+    # The stock BusyBox has no wc; ls -l puts the size in field 5.
+    size=$(ls -l "$LOG" 2>/dev/null | awk '{print $5}')
     set -- $size
     case "$1" in ''|*[!0-9]*) ;; *) bytes=$1 ;; esac
   fi

@@ -79,19 +79,28 @@ WIFI_METRIC=20
 # flash breadcrumb (codex_breadcrumb.sh) keeps what has to survive a reboot.
 rotate_log() {
   [ -f "$LOG" ] || return 0
-  # wc may pad the count with spaces; word splitting drops them.
-  _n=$(wc -c < "$LOG" 2>/dev/null) || return 0
-  set -- $_n
-  case "$1" in ''|*[!0-9]*) return 0 ;; esac
-  [ "$1" -gt "$LOG_MAX_BYTES" ] || return 0
+  # The stock BusyBox has no wc; ls -l puts the size in field 5.
+  _n=$(ls -l "$LOG" 2>/dev/null | awk '{print $5}')
+  case "$_n" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_n" -gt "$LOG_MAX_BYTES" ] || return 0
   rm -f "$LOG.1"
   mv "$LOG" "$LOG.1"
+}
+
+# The stock BusyBox has no readlink; busybox-extra carries one, and ls -l
+# names the target (`path -> target`) when busybox-extra is not installed.
+link_target() {
+  if [ -x /data/codex/bin/busybox-extra ]; then
+    /data/codex/bin/busybox-extra readlink "$1" 2>/dev/null
+  else
+    ls -l "$1" 2>/dev/null | sed -n 's/.* -> //p'
+  fi
 }
 
 _log_calls=0
 log() {
   # One size check every 16 lines, not every line: this runs inside the
-  # worker's polling loop, where a wc fork per line is measurable (and is
+  # worker's polling loop, where a sizing fork per line is measurable (and is
   # what the timing-sensitive USB Ethernet tests watch). 16 short lines on
   # top of the 32 KiB cap is still a hard bound.
   _log_calls=$((_log_calls + 1))
@@ -317,7 +326,7 @@ net_prepare() {
     fi
     cleanup_net
   fi
-  : > "$NET_STATE"
+  rm -f "$NET_STATE"
   echo "wired_if=$_if" >> "$NET_STATE"
   echo "wifi_if=$WIFI_IF" >> "$NET_STATE"
   echo "wired_ip=$_ip" >> "$NET_STATE"
@@ -1348,7 +1357,7 @@ overview_usb_eth() {
   # dongle holds ath0 and the built-in radio is standby; driver/chip from
   # the ath0 device link when the kernel exposes it.
   echo "wifi_radio=$([ -e "$SYS_NET/ath9" ] && echo usb || echo builtin)"
-  _wdrv=$(readlink "$SYS_NET/$WIFI_IF/device/driver" 2>/dev/null)
+  _wdrv=$(link_target "$SYS_NET/$WIFI_IF/device/driver")
   echo "wifi_driver=${_wdrv##*/}"
   case "${_wdrv##*/}" in
     mt76x0u) echo "wifi_chip=MT7610U" ;;

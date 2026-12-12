@@ -24,6 +24,16 @@ const USER_INTENTS = Object.freeze({
 
 const REQUIRED_FIRMWARE = "4.15.600";
 
+// The desktop app's own menu: Melodious on macOS, File on Windows/Linux
+// (see buildAppMenu() in main.js). The wizard runs inside the desktop app,
+// so name this app's menu, not the hub web app's Settings tab.
+function desktopAppMenuName() {
+  const platform = typeof process !== "undefined" ? process.platform : "";
+  if (platform === "darwin") return "Melodious menu";
+  if (platform === "win32" || platform === "linux") return "File menu";
+  return "Melodious menu or the File menu";
+}
+
 function maskHostString(value, mask = true) {
   const s = String(value ?? "").trim();
   if (!s) return "";
@@ -119,7 +129,7 @@ function evaluateMismatch(
       hasMismatch: intent === USER_INTENTS.FRESH || intent === USER_INTENTS.PROVISIONED,
       severity: "info",
       title: "Melodious is already installed on this hub",
-      message: `Port 8080 responded to /api/system-status${fwLabel}. You do not need to root this hub — connect to it directly or use Settings → Updates to reinstall/update.`,
+      message: `Port 8080 responded to /api/system-status${fwLabel}. You do not need to root this hub — connect to it directly or choose Reinstall / Repair Hub Software… from the ${desktopAppMenuName()} in this app to reinstall/repair.`,
       recommendedIntent: null,
     };
   }
@@ -270,7 +280,7 @@ function classifyHubSignals({
       "Melodious web UI is active on port 8080" +
       (port22Open ? " and Dropbear SSH is open on port 22." : ".");
     recommendedNextStep =
-      "No root needed. Connect to this hub directly from the Connect screen, or use Settings → Updates to reinstall/repair.";
+      `No root needed. Connect to this hub directly from the Connect screen, or choose Reinstall / Repair Hub Software… from the ${desktopAppMenuName()} in this app to reinstall/repair.`;
   } else if (port5222Open && lanProvisioned !== false && usbProvisioned !== false) {
     verdict = VERDICTS.PROVISIONED_XMPP_ON;
     verdictLabel = "Provisioned (XMPP On)";
@@ -302,10 +312,10 @@ function classifyHubSignals({
     } else if (usbConnected && usbPreflightOk) {
       recommendedNextStep = detectedOverUsbOnly
         ? "Hub is provisioned to an account over USB. Connect it to Wi-Fi (usb-wifi-connect) to root and preserve its setup, or run usb-factory-reset ('1' only) if starting fresh."
-        : "XMPP is closed on 5222, but USB HID is connected and responsive. Root over USB (--action usb-root) or enable XMPP on 8088 if cloud-provisioned.";
+        : "XMPP is closed on 5222, but USB HID is connected and responsive. Root over USB (--action usb-root), or turn XMPP on over 8088 with Enable XMPP (--action enable-xmpp) and root over LAN.";
     } else {
       recommendedNextStep =
-        "Connect the hub over USB to root via --action usb-root (locally provisioned hubs keep port 5222 closed), or if cloud-provisioned, enable XMPP in the Harmony app.";
+        "Turn XMPP on over 8088 with Enable XMPP (--action enable-xmpp) and root over LAN, or connect the hub over USB to root via --action usb-root. (The Harmony app can no longer do this; its servers are gone.)";
     }
   } else if (lanProvisioned === false || usbProvisioned === false) {
     verdict = VERDICTS.FRESH;

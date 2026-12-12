@@ -14,11 +14,13 @@ const {
   createUpdateChecker,
   createUpdateStore,
   fetchHubVersion,
+  hubReleaseForVersion,
   hubUpdateNote,
   isGitHubUrl,
   latestHubRelease,
   latestAppRelease,
   latestMacRelease,
+  parseVersion,
 } = require("../src/updates.js");
 
 const REPO_URL = "https://github.com/schlambos/harmony-hub-control";
@@ -38,14 +40,14 @@ function release(tag, assets, extra = {}) {
   };
 }
 
-function fullRelease(v) {
+function fullRelease(v, extra) {
   return release(`v${v}`, [
     `melodious-hub-${v}.zip`,
     `melodious-${v}.apk`,
     `Melodious-${v}-arm64.zip`,
     `Melodious-${v}-x64.zip`,
     "SHA256SUMS.txt",
-  ]);
+  ], extra);
 }
 
 function tmpDir() {
@@ -69,17 +71,39 @@ test("versions compare numerically", () => {
   assert.ok(compareVersions("2.6.0-rc1", "2.5.0") > 0);
   assert.ok(compareVersions("2.6.0-rc10", "2.6.0-rc2") > 0);
   assert.ok(compareVersions("2.6.0-rc1", "2.6.0") < 0);
+  // Fix release of one candidate: after that candidate, before the next.
+  assert.ok(compareVersions("2.6.0-rc2.1", "2.6.0-rc2") > 0);
+  assert.ok(compareVersions("2.6.0-rc2.1", "2.6.0-rc2.0") > 0);
+  assert.equal(compareVersions("2.6.0-rc2.0", "2.6.0-rc2"), 0);
+  assert.ok(compareVersions("2.6.0-rc2.1", "2.6.0-rc3") < 0);
+  assert.ok(compareVersions("2.6.0-rc2.1", "2.6.0") < 0);
+  assert.ok(compareVersions("2.6.0-rc10", "2.6.0-rc2.1") > 0);
+  assert.equal(parseVersion("2.6.0-rc2.1").rcFix, 1);
+  assert.equal(parseVersion("2.6.0-rc2").rcFix, 0);
+  assert.equal(parseVersion("2.6.0-rc2.1").rc, 2);
+  assert.equal(parseVersion("2.6.0.1"), null);
   assert.throws(() => compareVersions("1.2", "1.2.0"));
 });
 
 test("only HTTPS GitHub URLs inside this repository count", () => {
+  assert.equal(RELEASES_URL, "https://api.github.com/repositories/1313194597/releases?per_page=20");
   assert.ok(isGitHubUrl(`${REPO_URL}/releases/tag/v1.3.0`));
+  assert.ok(isGitHubUrl("https://github.com/SCHLAMBOS/HARMONY-HUB-CONTROL/releases/tag/v1.3.0"));
+  assert.ok(isGitHubUrl("https://github.com/schlambos/Melodious/releases/tag/v1.3.0"));
+  assert.ok(isGitHubUrl("https://github.com/SCHLAMBOS/MELODIOUS/releases/download/v1.3.0/Melodious-1.3.0-arm64.zip"));
   assert.ok(isGitHubUrl("https://api.github.com/repos/schlambos/harmony-hub-control/releases"));
+  assert.ok(isGitHubUrl("https://api.github.com/repos/schlambos/Melodious/releases"));
+  assert.ok(isGitHubUrl("https://api.github.com/repositories/1313194597/releases?per_page=20"));
   assert.ok(isGitHubUrl("https://release-assets.githubusercontent.com/x/y"));
-  assert.ok(!isGitHubUrl("http://github.com/schlambos/harmony-hub-control/releases"));
+  assert.ok(!isGitHubUrl("http://github.com/schlambos/Melodious/releases"));
   assert.ok(!isGitHubUrl("https://github.com/someone-else/harmony-hub-control/releases"));
+  assert.ok(!isGitHubUrl("https://github.com/schlambos/not-melodious/releases"));
+  assert.ok(!isGitHubUrl("https://github.com/someone-else/Melodious/releases"));
+  assert.ok(!isGitHubUrl("https://api.github.com/repos/someone-else/Melodious/releases"));
+  assert.ok(!isGitHubUrl("https://api.github.com/repositories/9999999999/releases"));
+  assert.ok(!isGitHubUrl("https://downloads.evil.example/schlambos/Melodious/releases/download/v1.3.0/x.zip"));
   assert.ok(!isGitHubUrl("https://github.com.evil.example/schlambos/harmony-hub-control/"));
-  assert.ok(!isGitHubUrl("https://user:pw@github.com/schlambos/harmony-hub-control/"));
+  assert.ok(!isGitHubUrl("https://user:pw@github.com/schlambos/Melodious/"));
   assert.ok(!isGitHubUrl("not a url"));
 });
 
@@ -124,6 +148,27 @@ test("an RC tag stays out of Mac, Windows and hub offers even without the prerel
   assert.equal(latestHubRelease(releases).version, "2.5.0");
 });
 
+test("#509: the hub release for one exact version (an rc app gets its rc, a stable app its stable)", () => {
+  const releases = [
+    fullRelease("2.5.0"),
+    fullRelease("2.6.0-rc3", { prerelease: true }),
+    fullRelease("2.6.0-rc2", { prerelease: true }),
+  ];
+  assert.equal(hubReleaseForVersion(releases, "2.6.0-rc3").version, "2.6.0-rc3", "rc app gets its own rc hub, never the older stable");
+  assert.equal(hubReleaseForVersion(releases, "2.5.0").version, "2.5.0", "stable app gets its own stable hub, never a newer rc");
+  assert.equal(hubReleaseForVersion(releases, "2.6.0-rc9"), null, "an unpublished version has no hub release");
+  assert.equal(hubReleaseForVersion(releases, "dev"), null, "an unparseable version matches nothing");
+
+  const draftOnly = [fullRelease("2.6.0-rc3", { draft: true, prerelease: true })];
+  assert.equal(hubReleaseForVersion(draftOnly, "2.6.0-rc3"), null, "drafts never count");
+
+  const appOnly = [release("desktop-v2.6.0-rc3", ["melodious-hub-2.6.0-rc3.zip"], { prerelease: true })];
+  assert.equal(hubReleaseForVersion(appOnly, "2.6.0-rc3"), null, "desktop-v releases carry no hub zip");
+
+  const noAsset = [release("v2.6.0-rc3", ["Melodious-2.6.0-rc3-arm64.zip"], { prerelease: true })];
+  assert.equal(hubReleaseForVersion(noAsset, "2.6.0-rc3"), null, "a release without the hub zip never counts");
+});
+
 test("releases whose links leave the repository are ignored", () => {
   const evil = release("v9.0.0", ["Melodious-9.0.0-arm64.zip", "melodious-hub-9.0.0.zip"], {
     html_url: "https://github.com/someone-else/harmony-hub-control/releases/tag/v9.0.0",
@@ -133,6 +178,17 @@ test("releases whose links leave the repository are ignored", () => {
   const releases = [evil, evilAsset, fullRelease("1.3.0")];
   assert.equal(latestMacRelease(releases, "arm64").version, "8.0.0", "8.0.0's Mac zip is still on GitHub");
   assert.equal(latestHubRelease(releases).version, "1.3.0");
+});
+
+test("release pages and assets under the future repository name are accepted", () => {
+  const renamed = fullRelease("1.4.0");
+  renamed.html_url = "https://github.com/SCHLAMBOS/MELODIOUS/releases/tag/v1.4.0";
+  for (const asset of renamed.assets) {
+    asset.browser_download_url = asset.browser_download_url.replace(REPO_URL, "https://github.com/schlambos/Melodious");
+  }
+  assert.equal(latestMacRelease([renamed], "arm64").version, "1.4.0");
+  assert.equal(latestHubRelease([renamed]).version, "1.4.0");
+  assert.equal(latestAppRelease([fullRelease("1.3.0")], "arm64", "darwin").version, "1.3.0", "the current name still works");
 });
 
 test("hub note: older hub, legacy hub, current hub, unknown", () => {
@@ -205,6 +261,79 @@ test("checker: up to date, rate limited, offline", async () => {
   const offline = await make(async () => { throw new Error("ENOTFOUND"); }).check();
   assert.equal(offline.state, "error");
   assert.match(offline.error, /Couldn't reach GitHub/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("checker only offers candidates after opt-in, including the latest GitHub hub release used for repair", async (t) => {
+  const dir = tmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // A cache from before the setting existed has an ETag but only stable picks.
+  fs.writeFileSync(path.join(dir, "updates.json"), JSON.stringify({ lastCheckedAt: 1, etag: 'W/"old"' }));
+  const releases = [
+    fullRelease("2.6.0-rc1", { prerelease: true }),
+    fullRelease("2.5.0"),
+    fullRelease("2.7.0-rc1", { prerelease: true, draft: true }),
+    fullRelease("2.8.0-beta1", { prerelease: true }),
+  ];
+  const makeChecker = () => createUpdateChecker({
+    store: createUpdateStore({ dir }),
+    appVersion: "2.5.0",
+    arch: "arm64",
+    platform: "darwin",
+    getHubVersion: async () => ({ version: "2.5.0" }),
+    fetchImpl: async (_url, { headers }) => headers["If-None-Match"]
+      ? fakeResponse(304, null)
+      : fakeResponse(200, releases, { etag: 'W/"current"' }),
+  });
+  const checker = makeChecker();
+  const stable = await checker.check();
+  assert.equal(stable.releaseCandidates, false);
+  assert.equal(stable.latestHub.version, "2.5.0", "repair picks the latest stable release");
+  assert.equal(stable.hubNote, "", "no hub update from 2.5.0");
+  assert.equal(stable.app, null);
+
+  checker.setReleaseCandidates(true);
+  const restarted = makeChecker();
+  const candidate = await restarted.check();
+  assert.equal(candidate.releaseCandidates, true);
+  assert.equal(candidate.latestHub.version, "2.6.0-rc1", "repair can use the candidate");
+  assert.match(candidate.hubNote, /Hub 2\.6\.0-rc1 \(release candidate\) is out/);
+  assert.equal(candidate.app.version, "2.6.0-rc1");
+
+  restarted.setReleaseCandidates(false);
+  for (const stableAgain of [await restarted.status(), await restarted.check()]) {
+    assert.equal(stableAgain.latestHub.version, "2.5.0", "an opt-out applies even to cached picks");
+    assert.equal(stableAgain.hubNote, "");
+    assert.equal(stableAgain.app, null);
+  }
+});
+
+test("a candidate fix release is newer than its candidate, but an unchanged app build is not", async () => {
+  const dir = tmpDir();
+  const releases = [
+    fullRelease("2.6.0-rc2.1", { prerelease: true }),
+    fullRelease("2.6.0-rc2", { prerelease: true }),
+  ];
+  const makeChecker = (appVersion) => createUpdateChecker({
+    store: createUpdateStore({ dir }),
+    appVersion,
+    arch: "arm64",
+    platform: "darwin",
+    getHubVersion: async () => ({ version: "2.6.0-rc2" }),
+    fetchImpl: async () => fakeResponse(200, releases),
+  });
+  createUpdateStore({ dir }).write({ checks: true, releaseCandidates: true });
+  // The rc2 desktop app sees the rc2.1 release and is offered both updates.
+  const fromRc2 = await makeChecker("2.6.0-rc2").check();
+  assert.equal(fromRc2.app.version, "2.6.0-rc2.1");
+  assert.equal(fromRc2.latestHub.version, "2.6.0-rc2.1");
+  assert.match(fromRc2.hubNote, /Hub 2\.6\.0-rc2\.1 \(release candidate\) is out/);
+  // The rc2.1 desktop app is up to date on the app, but still points the hub
+  // at rc2.1 when the hub is on rc2.
+  const fromRc21 = await makeChecker("2.6.0-rc2.1").check();
+  assert.equal(fromRc21.app, null);
+  assert.equal(fromRc21.latestHub.version, "2.6.0-rc2.1");
+  assert.match(fromRc21.hubNote, /Hub 2\.6\.0-rc2\.1/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

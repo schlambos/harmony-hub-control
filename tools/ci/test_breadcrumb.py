@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """[SHELL] codex_breadcrumb.sh: the one flash file Melodious keeps.
 
-Runs the real payload script against a scratch root with a stub `logread`,
-`uname`, `date` and `wc` on PATH, and checks the three properties the flash
-breadcrumb has to have:
+Runs the real payload script against a scratch root with stub `logread`,
+`uname` and `date`, and a PATH farmed with only the commands the hub's
+stock BusyBox 1.13 has — crucially no `wc`, whose absence silently disabled
+the trim on rc1 hubs (Hub 1's breadcrumb reached 494 KB against the 32 KiB
+cap). Checks the properties the flash breadcrumb has to have:
 
 1. **Migration.** On the first boot after an update the old flash logs are
    folded into the breadcrumb and deleted; a second boot does nothing.
@@ -55,6 +57,13 @@ class BreadcrumbTree:
         (self.bin / "date").write_text("#!/bin/sh\necho '2026-12-09 08:14:02'\n", encoding="utf-8")
         for p in self.bin.iterdir():
             p.chmod(0o755)
+        # The hub's stock BusyBox has no wc, head, tail, sort, stat, mktemp
+        # or df: farm only what it does have, or the host's wc would hide a
+        # script that sizes files with it (the rc1 failure).
+        for name in ("awk", "cat", "cp", "ls", "mkdir", "mv", "rm", "sed", "sleep"):
+            src = shutil.which(name)
+            if src and not (self.bin / name).exists():
+                os.symlink(src, self.bin / name)
 
         self.breadcrumb = root / "data/codex/last-boot.log"
         self.volatile = root / "var/volatile"
@@ -65,12 +74,12 @@ class BreadcrumbTree:
         env = dict(os.environ)
         env.update(
             {
-                "PATH": f"{self.bin}:{env['PATH']}",
+                "PATH": str(self.bin),
                 "BREADCRUMB": str(self.breadcrumb),
                 "BREADCRUMB_VOLATILE": str(self.volatile),
                 "BREADCRUMB_VERSION_FILE": str(self.volatile / "codex-melodious-version"),
                 "BREADCRUMB_OLD_FLASH_LOGS": self.old_flash_logs,
-                "BREADCRUMB_PATH": f"{self.bin}:/usr/bin:/bin",
+                "BREADCRUMB_PATH": str(self.bin),
             }
         )
         env.update(extra)
@@ -230,6 +239,70 @@ class BatchedWriteTests(unittest.TestCase):
         self.assertNotIn("engine_handler_failed", body, "not a Melodious line")
         self.assertNotIn("hot_send_data", body, "not an error line")
 
+    # Real lines from Hub 1's syslog (hub1-rc2-evidence FINDING3): a state
+    # poll every few seconds while a web UI page is open.
+    POLL_LINES = (
+        "Dec 11 16:21:16.971 pimentoblue user.notice luaworks[343]: cs.c.engine [39809]: "
+        "processMessage(req): [ transport: websocket ] [ id: codex-1797006076-798477-332 ] "
+        "[ cmd: connect.statedigest?get ]\n"
+        "Dec 11 16:21:16.974 pimentoblue user.notice luaworks[343]: cs.c.engine [39809]: "
+        "processMessage(res): [ transport: websocket ] [ id: codex-1797006076-798477-332 ] "
+        "[ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]\n"
+        "Dec 11 16:21:16.975 pimentoblue user.notice luaworks[343]: cs.c.websocketconnection [39809]: "
+        "sendResponse: [ clientId: 09b8f7e9 ] [ size: 90 ] [ id: codex-1797006076-798477-332 ] "
+        "[ code: 304 ] [ cmd: connect.statedigest?get ]\n"
+    )
+
+    def test_successful_state_polls_are_never_filed(self):
+        """errorCode: 304 is a successful poll, not an error: the word
+        "error" is only the field name, and "codex" only the request id.
+        rc1 filed 1769 of its 1988 breadcrumb lines this way."""
+        tree = BreadcrumbTree(self.root / "polls", syslog=self.POLL_LINES)
+        self.assertEqual(tree.boot().returncode, 0)
+        body = tree.text()
+        self.assertNotIn("errorCode", body)
+        self.assertNotIn("statedigest", body)
+        self.assertEqual(len(body.splitlines()), 1, "only the boot line")
+        after_boot = tree.stamp()
+        self.assertEqual(tree.run("flush").returncode, 0)
+        self.assertEqual(tree.stamp(), after_boot, "a flush of polls must not write flash")
+
+    def test_a_successful_engine_answer_in_a_ram_log_is_not_filed(self):
+        self.assertEqual(self.tree.boot().returncode, 0)
+        (self.tree.volatile / "codex-init.log").write_text(
+            "Dec 11 16:21:16 cs.c.engine processMessage(res): [ id: codex-1797006076-798477-332 ] "
+            "[ cmd: harmony.command?send ] [ errorCode: 200 ] [ errorString: OK ]\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(self.tree.run("flush").returncode, 0)
+        self.assertNotIn("errorCode: 200", self.tree.text())
+
+    def test_a_500_engine_answer_naming_melodious_is_filed(self):
+        tree = BreadcrumbTree(
+            self.root / "err500",
+            syslog=(
+                "Dec 11 16:21:16.974 pimentoblue user.notice luaworks[343]: cs.c.engine [39809]: "
+                "processMessage(res): [ transport: websocket ] [ id: codex-1797006076-798477-332 ] "
+                "[ cmd: codexactivity.repair ] [ errorCode: 500 ] [ errorString: Internal ]\n"
+            ),
+        )
+        self.assertEqual(tree.boot().returncode, 0)
+        self.assertIn("errorCode: 500", tree.text())
+
+    def test_a_500_engine_answer_not_naming_melodious_is_not_filed(self):
+        # Once the request id is stripped this line names nothing of ours:
+        # it is the stock engine's own error, not a Melodious line.
+        tree = BreadcrumbTree(
+            self.root / "err500stock",
+            syslog=(
+                "Dec 11 16:21:16.974 pimentoblue user.notice luaworks[343]: cs.c.engine [39809]: "
+                "processMessage(res): [ transport: websocket ] [ id: codex-1797006076-798477-332 ] "
+                "[ cmd: connect.statedigest?get ] [ errorCode: 500 ] [ errorString: Internal ]\n"
+            ),
+        )
+        self.assertEqual(tree.boot().returncode, 0)
+        self.assertNotIn("errorCode: 500", tree.text())
+
 
 class CapTests(unittest.TestCase):
     def setUp(self):
@@ -256,6 +329,21 @@ class CapTests(unittest.TestCase):
         body = self.tree.text()
         self.assertIn("failure 19-199", body, "the newest error line must survive the trim")
         self.assertNotIn("failure 0-0\n", body, "the oldest error line must be trimmed away")
+
+    def test_an_rc1_oversized_breadcrumb_self_heals_on_the_next_flush(self):
+        """Hubs already running rc1 hold hundreds of KB filed by the
+        never-trimming rc1 script. The fixed script must recover on its
+        own, with nothing new to file."""
+        self.tree.breadcrumb.parent.mkdir(parents=True, exist_ok=True)
+        lines = ["filler error line %d %s" % (i, "x" * 120) for i in range(4000)]
+        self.tree.breadcrumb.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.assertGreater(self.tree.breadcrumb.stat().st_size, 32768)
+
+        self.assertEqual(self.tree.run("flush").returncode, 0)
+        self.assertLessEqual(self.tree.breadcrumb.stat().st_size, 32768)
+        body = self.tree.text()
+        self.assertIn("filler error line 3999", body, "the newest lines survive")
+        self.assertNotIn("filler error line 0\n", body, "the oldest lines are trimmed away")
 
     def test_the_cap_is_trimmed_line_wise(self):
         self.assertEqual(self.tree.boot().returncode, 0)

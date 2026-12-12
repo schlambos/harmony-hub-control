@@ -33,6 +33,13 @@ cp -a /seed/. "$HUB"/data/
 cp /src/netservicestarter.lua "$HUB"/opt/luaworks/tasks/connectserver/netservicestarter.lua
 cp /src/codexactivity.lua "$HUB"/pkg/codexactivity/codexactivity.lua
 cp /src/codexmqtt.lua "$HUB"/pkg/codexmqtt/codexmqtt.lua
+# A stored background fixture for the remote-image probe. A real 240x320
+# 8-bit RGBA PNG, over the 8 KiB read chunk, so the handler has to yield
+# between chunks (#463). The index marks it as an image, as
+# codexactivity CommitRemoteBackground does.
+if [ -f /seed/bg_engineboot.png ]; then
+  cp /seed/bg_engineboot.png "$HUB"/data/resources/bg_engineboot.png
+fi
 printf '{"plugin":"codexactivity"}\n' > "$HUB"/pkg/codexactivity/manifest.json
 printf '{"plugin":"codexmqtt"}\n' > "$HUB"/pkg/codexmqtt/manifest.json
 cp /src/codex_hbus "$HUB"/data/codex/bin/codex_hbus
@@ -44,7 +51,7 @@ if [ "${WEBUI:-0}" = 1 ]; then
   chmod 755 "$HUB"/data/codex/bin/codex_hbus.real
 fi
 
-export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE
+export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203 WEDGE WEDGE_PROBE_SECONDS CLOUD REMOTE_IMAGE
 exec unshare --user --map-root-user --mount --pid --net --fork sh -c '
 fail() { echo "FAIL $*" >> /out/verdict; }
 
@@ -65,6 +72,45 @@ ip link set eth0p up
 # A default route, as on a hub: the stock SSDP task needs one to join its
 # multicast group. Nothing answers at the gateway.
 ip route add default via 192.168.77.1 dev eth0
+if [ "${FW203:-0}" = 1 ]; then
+  # Fake hal (wifi.status/rf.info over the stock LTCP hal channel; Wi-Fi
+  # "joins" 20 s in, so the boot check settles offline first) and a fake
+  # software-update service on the gateway address. The seeded discovery
+  # cache points every service identifier at the fake, as a hub that was
+  # online while the Logitech cloud lived would have cached.
+  ip addr add 192.168.77.1/24 dev eth0p
+  echo "192.168.77.1 ping.myharmony.com svcs.myharmony.com sus.dhg.myharmony.com" >> "$HUB"/etc/hosts
+  FAKE_WIFI_DELAY_S=20 python3 /src/fake_hal.py > /out/fake-hal.log 2>&1 &
+  python3 /src/fake_sus.py empty > /out/fake-sus.log 2>&1 &
+fi
+if [ "${WEDGE:-0}" = 1 ]; then
+  # Fake hal (Wi-Fi up after 6s so 8088 and discoveryTimer start cleanly first),
+  # fake SUS returning empty responses (forcing status 5), and a silent
+  # discovery server that wedges the engine once the short discovery cache
+  # expires (~16s).
+  ip addr add 192.168.77.1/24 dev eth0p
+  echo "192.168.77.1 ping.myharmony.com svcs.myharmony.com sus.dhg.myharmony.com" >> "$HUB"/etc/hosts
+  FAKE_WIFI_DELAY_S=6 python3 /src/fake_hal.py > /out/fake-hal.log 2>&1 &
+  python3 /src/fake_sus.py empty > /out/fake-sus.log 2>&1 &
+  python3 /src/fake_discovery_silent.py > /out/fake-discovery.log 2>&1 &
+fi
+if [ -n "${CLOUD:-}" ]; then
+  # A dead Logitech cloud (run.sh --cloud hang|refuse). No cloud name is put
+  # in /etc/hosts: with the blocker on the HTTP guard refuses a cloud URL
+  # before any socket is opened, so no cloud name can reach TCP by name
+  # anyway, and a hosts entry would let gethostbyname_r answer from the files
+  # database (nsswitch.conf has "hosts: files dns") and hide the DNS lookup
+  # this run exists to exercise. Every cloud name therefore has to go to the
+  # fake resolver: hang never answers, refuse says NXDOMAIN at once. The
+  # gateway still listens on the cloud ports for anything that connects by
+  # address.
+  ip addr add 192.168.77.1/24 dev eth0p
+  printf "nameserver 192.168.77.1\n" > "$HUB"/etc/resolv.conf
+  python3 /src/fake_cloud.py "$CLOUD" > /out/fake-cloud.log 2>&1 &
+  # hal answers wifi.status straight away, so isInternetAvailable() gets past
+  # its Wi-Fi checks and reaches the DNS lookup the run is about.
+  FAKE_WIFI_DELAY_S=0 python3 /src/fake_hal.py > /out/fake-hal.log 2>&1 &
+fi
 
 mount -t proc proc "$HUB"/proc 2>/dev/null || mount --rbind /proc "$HUB"/proc
 mount --rbind /dev "$HUB"/dev 2>/dev/null
@@ -111,10 +157,59 @@ hbus() {
   esac
   fail "$1 $2 did not answer 200: $(echo "$reply" | tr -d "\r" | sed -n 1p | cut -c1-160)"
 }
-if [ "$ready" -eq 1 ]; then
+if [ "$ready" -eq 1 ] && [ "${FW203:-0}" = 1 ]; then
+  # #402/#377 regression: with the Logitech update service answering a partial
+  # 200 (empty "responses"), the stock check sets fwStatus.status to 5 and
+  # then dies indexing the missing per-request data (softwareupdate.lua
+  # checkForAllPackageUpdates), so the status stays 5 for the whole boot and
+  # harmony.log?put answers 203. The root tool settles it with the check the
+  # boot code itself uses — caller "packagemgr", one package, retryCount 0,
+  # which makes no network request and ends in resetStatus() (5 -> 0).
+  : > /out/fw.log
+  fw() { echo "== $1 $2" >> /out/fw.log; r=$(chroot "$HUB" /data/codex/bin/codex_hbus "$HUB_ID" "$1" "$2" 2>&1); echo "$r" >> /out/fw.log; echo "$r"; }
+  fwcode() { echo "$1" | grep -o "\"code\":[0-9]*" | head -1 | cut -d: -f2; }
+  fwst() { fw "setup.firmware?status" "{}" | grep -o "\"status\":[0-9]*" | tail -1 | cut -d: -f2; }
+  i=0
+  while [ $i -lt 60 ]; do grep -q "resetTime value is changed" /out/engine.log && break; sleep 1; i=$((i + 1)); done
+  sleep 16
+  st0=$(fwst); echo "--- st0=$st0 (boot settled offline)" >> /out/fw.log
+  [ "$st0" = 0 ] || fail "fw203: expected status 0 after the offline boot settle, got $st0"
+  m=$(fw "harmony.log?put" "{\"resource\":[{\"fileName\":\"../etc/tdeenable\",\"data\":\"1\\n\"}]}")
+  [ "$(fwcode "$m")" = 200 ] || fail "fw203: marker write before the wedge did not answer 200: $(echo "$m" | cut -c1-160)"
+  echo "--- trigger check (caller=packagemgr retryCount=1): partial SUS answer wedges the status at 5" >> /out/fw.log
+  fw "setup.firmware?check" "{\"caller\":\"packagemgr\",\"retryCount\":1,\"package\":[\"rootcertificates\"]}" > /dev/null
+  st1=$(fwst); echo "--- st1=$st1 (wedged at 5)" >> /out/fw.log
+  [ "$st1" = 5 ] || fail "fw203: expected the check to wedge at status 5, got $st1"
+  m=$(fw "harmony.log?put" "{\"resource\":[{\"fileName\":\"../etc/tdeenable\",\"data\":\"1\\n\"}]}")
+  [ "$(fwcode "$m")" = 203 ] || fail "fw203: marker write while wedged did not answer 203: $(echo "$m" | cut -c1-160)"
+  echo "--- settle check (caller=packagemgr retryCount=0)" >> /out/fw.log
+  fw "setup.firmware?check" "{\"caller\":\"packagemgr\",\"retryCount\":0,\"package\":[\"rootcertificates\"]}" > /dev/null
+  st2=$(fwst); echo "--- st2=$st2 (settled)" >> /out/fw.log
+  [ "$st2" = 0 ] || fail "fw203: settle check left status at $st2, expected 0"
+  m=$(fw "harmony.log?put" "{\"resource\":[{\"fileName\":\"../etc/tdeenable\",\"data\":\"1\\n\"}]}")
+  [ "$(fwcode "$m")" = 200 ] || fail "fw203: marker write after the settle did not answer 200: $(echo "$m" | cut -c1-160)"
+  grep -q "resetStatus: to 0 from 5" /out/engine.log || fail "fw203: engine log does not show resetStatus settling 5 -> 0"
+fi
+
+if [ "$ready" -eq 1 ] && [ "${WEDGE:-0}" = 1 ]; then
+  # #402/#377 discovery wedge: the Logitech discovery server accepts the TCP
+  # connection and never answers, and fake_sus.py empty forces status 5.
+  # Stage 1 measures the startup window; Stage 2 runs the real tool from a cold
+  # wedged hub with no manual step.
+  HUB="$HUB" HUB_ID="$HUB_ID" python3 -I /src/wedge_probe.py > /out/wedge-probe.log 2>&1 || fail "discovery-wedge: the settle/marker write was not processed inside the probe window (see wedge-summary.txt)"
+  HUB="$HUB" HUB_ID="$HUB_ID" ENGINE_PID="$ENGINE" python3 -I /src/wedge_root_test.py > /out/wedge-root.log 2>&1 || fail "discovery-wedge: root tool failed from a cold wedged hub (see wedge-root.log)"
+fi
+
+if [ "$ready" -eq 1 ] && [ "${WEDGE:-0}" != 1 ]; then
   hbus "harmony.automation?discover" "{\"gatewayType\":\"codexactivity\"}"
   hbus "harmony.automation?discover" "{\"gatewayType\":\"codexmqtt\"}"
   hbus "harmony.engine?getCurrentActivity" "{}"
+  # #377: the root tool writes /etc/tdeenable with harmony.log?put, which the
+  # stock firmware answers 203 while the software-update status is 2, 4 or 5.
+  # With the cloud blocker on we do not start the stock boot package check, so
+  # the status has to be settled by our own offline settle, or the hub cannot
+  # be rooted over LAN at all.
+  hbus "harmony.log?put" "{\"resource\":[{\"fileName\":\"../etc/tdeenable\",\"data\":\"1\\n\"}]}"
   # Let the plugin worker loops and the delayed stock tasks run a few passes.
   sleep "$SETTLE_SECONDS"
   kill -0 "$ENGINE" 2>/dev/null || fail "the engine process exited after startup"
@@ -135,21 +230,57 @@ WRAP
   ENGINE_PID=$ENGINE python3 -I /src/webui_checks.py || fail "codex_webui checks failed (see the report below)"
 fi
 
+# --remote-image: fetch a stored multi-chunk background through the stock
+# engine LTCP server, the way a screen remote does. The response is raw JSON
+# plus the picture binary tail, checked byte for byte. Probe counters in the
+# response prove the handler tickles the watchdog and yields between read
+# chunks. The old coroutine.running() access died in the task sandbox first.
+if [ "$ready" -eq 1 ] && [ "${REMOTE_IMAGE:-0}" = 1 ]; then
+  if REMOTE_IMAGE_FILE="$HUB/data/resources/bg_engineboot.png" \
+      python3 -I /src/remote_image_probe.py > /out/remote-image.log 2>&1; then
+    cat /out/remote-image.log >> /out/verdict
+  else
+    [ ! -f /out/remote-image.log ] || cat /out/remote-image.log >> /out/verdict
+    fail "remote image was not served through the engine"
+  fi
+  echo "remote-image probe ran" >> /out/verdict
+fi
+
+# --cloud: ten minutes against a dead Logitech cloud, with Melodious installed
+# and the blocker on. cloud_checks.py drives the engine through the shipped
+# helper and fails on a missed or slow answer, or a stall in the engine log.
+if [ "$ready" -eq 1 ] && [ -n "${CLOUD:-}" ]; then
+  ENGINE_PID=$ENGINE CLOUD="$CLOUD" python3 -I /src/cloud_checks.py \
+    || fail "the engine stalled against a '$CLOUD' cloud (see the report below)"
+fi
+
 # Any Lua error at load or in a task. The engine logs a dead task as
 # "ERROR ... TASK n [ file ] ERROR:file:line: message" plus a traceback.
-if grep -q -E "^[A-Z][a-z]{2} [0-9]{2} [0-9:]{8}[[:space:]]+ERROR[[:space:]]|stack traceback:|attempt to |^/usr/bin/lua: " /out/engine.log; then
+ENGINE_LOG_FOR_ERRORS=/out/engine.log
+if [ "${FW203:-0}" = 1 ] || [ "${WEDGE:-0}" = 1 ]; then
+  ENGINE_LOG_FOR_ERRORS=/out/engine-filtered.log
+  grep -v -E "invalid_backup_status_5|backupStatus is 5|system_safecall_failed|softwareupdate.lua:[0-9]+: attempt to index field|stack traceback:" /out/engine.log > "$ENGINE_LOG_FOR_ERRORS" || true
+fi
+if grep -q -E "^[A-Z][a-z]{2} [0-9]{2} [0-9:]{8}[[:space:]]+ERROR[[:space:]]|stack traceback:|attempt to |^/usr/bin/lua: " "$ENGINE_LOG_FOR_ERRORS"; then
   fail "the engine log has Lua errors:"
-  grep -E -A4 "^[A-Z][a-z]{2} [0-9]{2} [0-9:]{8}[[:space:]]+ERROR[[:space:]]|^/usr/bin/lua: " /out/engine.log | cut -c1-300 | sed -n 1,40p >> /out/verdict
+  grep -E -A4 "^[A-Z][a-z]{2} [0-9]{2} [0-9:]{8}[[:space:]]+ERROR[[:space:]]|^/usr/bin/lua: " "$ENGINE_LOG_FOR_ERRORS" | cut -c1-300 | sed -n 1,40p >> /out/verdict
 fi
 
 # Our own startup hooks have to be in, not just absent without an error.
 for marker in \
     "codex fire-and-forget broadcastEvent installed" \
     "codex cloud HTTP guard installed" \
+    "codex cloud DNS guard installed" \
+    "codex cloud async HTTP guard installed" \
+    "codex offline internet check installed" \
+    "codex offline discovery guard installed" \
     "codex offline HBus guards registered" \
     "codex activity restrictions installed"; do
   grep -q -F "$marker" /out/engine.log || fail "missing from the engine log: $marker"
 done
+if [ "${FW203:-0}" != 1 ] && [ "${WEDGE:-0}" != 1 ]; then
+  grep -q -F "codex software-update status settled for the offline boot" /out/engine.log || fail "missing from the engine log: codex software-update status settled for the offline boot"
+fi
 
 kill -9 -1 2>/dev/null
 grep -q "^FAIL" /out/verdict && exit 1

@@ -19,6 +19,8 @@
 #   sh tools/engine-boot-test/run.sh --netservicestarter FILE   # boot another copy
 #   sh tools/engine-boot-test/run.sh --keep DIR                 # keep the logs
 #   sh tools/engine-boot-test/run.sh --webui                    # also drive codex_webui
+#   sh tools/engine-boot-test/run.sh --fw203                    # stock-boot 203 wedge + settle (#402/#377)
+#   sh tools/engine-boot-test/run.sh --discovery-wedge          # silent discovery server + settle (#402/#377)
 #   sh tools/engine-boot-test/run.sh --webui-baseline DIR       # measure another build
 #
 # --webui starts the shipped MIPS codex_webui in the same sandbox, pointed at
@@ -55,6 +57,10 @@ IMAGE=melodious-engine-boot:2
 NETSERVICESTARTER="$REPO_ROOT/payload/scripts/netservicestarter.lua"
 KEEP=""
 WEBUI=0
+FW203=0
+WEDGE=0
+REMOTE_IMAGE=0
+CLOUD=""
 BASELINE=0
 WEBUI_BIN="$REPO_ROOT/payload/bin/codex_webui"
 HBUS_BIN="$REPO_ROOT/payload/bin/codex_hbus"
@@ -63,10 +69,14 @@ while [ "$#" -gt 0 ]; do
     --netservicestarter) NETSERVICESTARTER=$2; shift 2 ;;
     --keep) KEEP=$2; shift 2 ;;
     --webui) WEBUI=1; shift ;;
+    --remote-image) REMOTE_IMAGE=1; shift ;;
+    --fw203) FW203=1; shift ;;
+    --discovery-wedge) WEDGE=1; shift ;;
+    --cloud) CLOUD=$2; shift 2 ;;
     --webui-baseline)
       WEBUI=1; BASELINE=1
       WEBUI_BIN="$2/codex_webui"; HBUS_BIN="$2/codex_hbus"; shift 2 ;;
-    *) echo "usage: $0 [--netservicestarter FILE] [--keep DIR] [--webui | --webui-baseline DIR]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--netservicestarter FILE] [--keep DIR] [--webui | --webui-baseline DIR | --fw203 | --discovery-wedge | --cloud hang|refuse]" >&2; exit 2 ;;
   esac
 done
 
@@ -100,11 +110,113 @@ fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/melodious-engine-boot.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 mkdir -p "$WORK/src" "$WORK/seed" "$WORK/out"
+# /out must be writable from the engine's user namespace. On native Linux
+# with rootful Docker the bind-mounted directory belongs to the host user,
+# who is unmapped inside that namespace, so namespace-root gets "cannot
+# create /out/verdict: Permission denied" before the engine starts (#475).
+# 1777 covers that; the enclosing mktemp directory stays private (0700).
+# The sticky bit does not strand cleanup: files in a sticky directory may
+# be deleted by the directory's owner, which is the user running this
+# script, and --keep only reads the flat, world-readable files boot.sh
+# writes there.
+chmod 1777 "$WORK/out"
 
 cp "$NETSERVICESTARTER" "$WORK/src/netservicestarter.lua"
+if [ "$REMOTE_IMAGE" -eq 1 ]; then
+  # Probe-only instrumentation, never shipped: count entries into the
+  # keep-alive (which the buggy `coroutine` guard also reaches) and actual
+  # yields, and return both in the response. That makes the check independent
+  # of the engine's buffered log.
+  python3 - "$WORK/src/netservicestarter.lua" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path) as f:
+    text = f.read()
+old = "local function remoteImageKeepAlive()\n  if type(system) == \"table\" then"
+new = ("local function remoteImageKeepAlive()\n"
+       "  REMOTE_IMAGE_TICKS = (REMOTE_IMAGE_TICKS or 0) + 1\n"
+       "  if type(system) == \"table\" then")
+assert text.count(old) == 1, "keep-alive entry not found"
+text = text.replace(old, new)
+old = "      pcall(system.yield)\n    end"
+new = ("      pcall(system.yield)\n"
+       "      REMOTE_IMAGE_YIELDS = (REMOTE_IMAGE_YIELDS or 0) + 1\n"
+       "    end")
+assert text.count(old) == 1, "yield site not found"
+text = text.replace(old, new)
+old = "    maxAge = 86400\n  }, nil, bytes)"
+new = ("    maxAge = 86400,\n"
+       "    probeTicks = REMOTE_IMAGE_TICKS or 0,\n"
+       "    probeYields = REMOTE_IMAGE_YIELDS or 0\n"
+       "  }, nil, bytes)")
+assert text.count(old) == 1, "response body not found"
+text = text.replace(old, new)
+with open(path, "w") as f:
+    f.write(text)
+PY
+fi
 cp "$REPO_ROOT/payload/activity/codexactivity.lua" "$WORK/src/codexactivity.lua"
 cp "$REPO_ROOT/payload/mqtt/codexmqtt.lua" "$WORK/src/codexmqtt.lua"
 cp "$HBUS_BIN" "$WORK/src/codex_hbus"
+if [ "$FW203" -eq 1 ] || [ "$WEDGE" -eq 1 ]; then
+  cp "$HERE/fw203/fake_hal.py" "$WORK/src/fake_hal.py"
+  cp "$HERE/fw203/fake_sus.py" "$WORK/src/fake_sus.py"
+fi
+if [ "$WEDGE" -eq 1 ]; then
+  cp "$HERE/fw203/fake_discovery_silent.py" "$WORK/src/fake_discovery_silent.py"
+  cp "$HERE/fw203/wedge_probe.py" "$WORK/src/wedge_probe.py"
+  cp "$HERE/fw203/wedge_root_test.py" "$WORK/src/wedge_root_test.py"
+  cp "$REPO_ROOT/tools/hub-root/harmony_xmpp_root_shell.py" "$WORK/src/harmony_xmpp_root_shell.py"
+  cp "$REPO_ROOT/tools/hub-root/harmony_usb_bridge.py" "$WORK/src/harmony_usb_bridge.py"
+  cp "$REPO_ROOT/tools/hub-root/dropbearmulti" "$WORK/src/dropbearmulti"
+fi
+if [ -n "$CLOUD" ]; then
+  cp "$HERE/fake_cloud.py" "$WORK/src/fake_cloud.py"
+  cp "$HERE/cloud_checks.py" "$WORK/src/cloud_checks.py"
+  # hal is not in the firmware image the harness can run, so without this the
+  # engine's wifi.status hbus call never answers and
+  # common.isInternetAvailable() returns 500 before it reaches the DNS lookup
+  # this run exists to exercise. The fake answers wifi.status with an ssid,
+  # a gateway and an address, which is what that function checks before it
+  # asks socket.dns.toip(prefMgr.environment or "ping.myharmony.com").
+  cp "$HERE/fw203/fake_hal.py" "$WORK/src/fake_hal.py"
+fi
+if [ "$REMOTE_IMAGE" -eq 1 ]; then
+  cp "$HERE/remote_image_probe.py" "$WORK/src/remote_image_probe.py"
+  # A real 240x320 8-bit palette PNG (what remote-background-model.js
+  # writes for a picture an Elite shows), made to compress into several
+  # 8 KiB read chunks but stay under the 64 KiB serving cap.
+  python3 - "$WORK/seed/bg_engineboot.png" <<'PY'
+import random
+import struct
+import sys
+import zlib
+
+width, height = 240, 320
+palette = []
+for i in range(64):
+    palette.append(bytes((i * 37 % 256, i * 73 % 256, i * 109 % 256)))
+rows = []
+rng = random.Random(12345)
+for y in range(height):
+    row = bytearray([0])
+    row += bytes(rng.randrange(64) for _ in range(width))
+    rows.append(bytes(row))
+
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(
+        ">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+png = (b"\x89PNG\r\n\x1a\n" +
+       chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 3, 0, 0, 0)) +
+       chunk(b"PLTE", b"".join(palette)) +
+       chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) +
+       chunk(b"IEND", b""))
+with open(sys.argv[1], "wb") as f:
+    f.write(png)
+PY
+fi
+
 if [ "$WEBUI" -eq 1 ]; then
   [ -f "$WEBUI_BIN" ] && [ -f "$HBUS_BIN" ] || { echo "FAIL: $WEBUI_BIN or $HBUS_BIN is missing" >&2; exit 1; }
   cp "$WEBUI_BIN" "$WORK/src/codex_webui"
@@ -117,6 +229,9 @@ fi
 HUB_ID=12345678
 mkdir -p "$WORK/seed/resources" "$WORK/seed/codex" "$WORK/seed/luaworks/provision"
 cp "$REPO_ROOT"/tools/hub-emu/seed/resources/*.json "$WORK/seed/resources/"
+if [ "$WEDGE" -eq 1 ]; then
+  printf '{"enableXMPP":1}\n' > "$WORK/seed/resources/AutomationConfig.json"
+fi
 {
   printf '{'
   sep=""
@@ -125,10 +240,30 @@ cp "$REPO_ROOT"/tools/hub-emu/seed/resources/*.json "$WORK/seed/resources/"
     printf '%s"%s":"{\\"hetag\\":\\"1\\",\\"etag\\":\\"\\\\\\"engine-boot-%s\\\\\\"\\",\\"type\\":\\"application\\\\/json\\"}"' "$sep" "$name" "$name"
     sep=","
   done
+  if [ "$REMOTE_IMAGE" -eq 1 ]; then
+    printf '%s"bg_engineboot":"{\\"hetag\\":\\"1\\",\\"etag\\":\\"engine-boot-bg\\",\\"type\\":\\"image/png\\"}"' "$sep"
+  fi
   printf '}\n'
 } > "$WORK/seed/resources/index.json"
 echo "$HUB_ID" > "$WORK/seed/codex/hub_id"
-echo 1 > "$WORK/seed/codex/cloud_blocker.conf"
+if [ "$FW203" -eq 1 ]; then
+  # Stock-like boot for the 203 wedge: no cloud blocker, so packagemgr runs,
+  # plus the discovery cache a hub that was online while Logitech's cloud
+  # lived still carries (every identifier pointing at the fake SUS).
+  echo 0 > "$WORK/seed/codex/cloud_blocker.conf"
+  mkdir -p "$WORK/seed/discovery"
+  cp "$HERE/fw203/RuntimeConfig.json" "$WORK/seed/discovery/RuntimeConfig.json"
+elif [ "$WEDGE" -eq 1 ]; then
+  # Stock-like boot with fake SUS forcing status 5 and a short-lived
+  # discovery cache (maxAge=11s, loaded at t=5s -> expires at t=16s) so the
+  # engine answers on 8088 for ~10s after status 5 is forced and then wedges
+  # against fake_discovery_silent.py.
+  echo 0 > "$WORK/seed/codex/cloud_blocker.conf"
+  mkdir -p "$WORK/seed/discovery"
+  sed 's/"maxAge":86400/"maxAge":11/' "$HERE/fw203/RuntimeConfig.json" > "$WORK/seed/discovery/RuntimeConfig.json"
+else
+  echo 1 > "$WORK/seed/codex/cloud_blocker.conf"
+fi
 printf '{"remoteId":%s,"mode":3,"name":"Engine Boot Test","accountId":"1","configStale":false,"language":"en-US","discoveryServerUri":"https://svcs.myharmony.com/Discovery/Discovery.svc"}\n' \
   "$HUB_ID" > "$WORK/seed/luaworks/provision/preferences"
 
@@ -140,7 +275,10 @@ docker run --rm --network none \
   --cap-add SYS_ADMIN --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
   --security-opt systempaths=unconfined \
   -e READY_TIMEOUT="${READY_TIMEOUT:-90}" -e SETTLE_SECONDS="${SETTLE_SECONDS:-6}" \
-  -e WEBUI="$WEBUI" -e BASELINE="$BASELINE" \
+  -e WEBUI="$WEBUI" -e BASELINE="$BASELINE" -e FW203="$FW203" -e WEDGE="$WEDGE" \
+  -e WEDGE_PROBE_SECONDS="${WEDGE_PROBE_SECONDS:-480}" -e CLOUD="$CLOUD" \
+  -e REMOTE_IMAGE="$REMOTE_IMAGE" \
+  -e CLOUD_SECONDS="${CLOUD_SECONDS:-600}" -e CLOUD_TICK="${CLOUD_TICK:-20}" \
   -v "$ROOTFS:/rootfs:ro" -v "$WORK/src:/src:ro" -v "$WORK/seed:/seed:ro" -v "$WORK/out:/out" \
   -v "$HERE/boot.sh:/boot.sh:ro" \
   "$IMAGE" sh /boot.sh || rc=$?
@@ -152,6 +290,14 @@ fi
 
 if [ "$rc" -eq 0 ]; then
   sed -n 1p "$WORK/out/verdict"
+  if [ "$FW203" -eq 1 ]; then
+    echo "ok: fw203: the stock check wedged at status 5 offline (203), and the local settle check returned it to 0 (marker write 200)"
+    cat "$WORK/out/fw.log" 2>/dev/null | grep "^---" || true
+  fi
+  if [ "$WEDGE" -eq 1 ]; then
+    echo "ok: discovery-wedge: with the discovery server accepting TCP and never answering, the settle was processed and the marker write landed (200)"
+    cat "$WORK/out/wedge-summary.txt" 2>/dev/null || true
+  fi
   echo "ok: the stock engine booted with our Lua, loaded codexactivity and codexmqtt, and answered"
   if [ "$WEBUI" -eq 1 ]; then
     cat "$WORK/out/webui-report.txt"
@@ -161,6 +307,10 @@ if [ "$rc" -eq 0 ]; then
       echo "ok: codex_webui's in-process engine calls were answered by the real engine, and the fallbacks held"
     fi
   fi
+  if [ -n "$CLOUD" ]; then
+    cat "$WORK/out/cloud-report.txt"
+    echo "ok: the engine stayed responsive for the whole window with the cloud in '$CLOUD' mode"
+  fi
   exit 0
 fi
 echo "engine-boot failed (exit $rc)"
@@ -168,6 +318,21 @@ echo "engine-boot failed (exit $rc)"
 if [ -f "$WORK/out/webui-report.txt" ]; then
   echo "--- codex_webui checks"
   cut -c1-400 "$WORK/out/webui-report.txt"
+fi
+if [ -f "$WORK/out/cloud-report.txt" ]; then
+  echo "--- cloud blocker checks"
+  cut -c1-400 "$WORK/out/cloud-report.txt"
+fi
+if [ -f "$WORK/out/fw.log" ]; then
+  echo "--- fw203 probe"
+  cut -c1-300 "$WORK/out/fw.log"
+fi
+if [ -f "$WORK/out/wedge-summary.txt" ]; then
+  echo "--- discovery-wedge probe"
+  cat "$WORK/out/wedge-summary.txt"
+  [ -f "$WORK/out/wedge-timeline.jsonl" ] && cut -c1-300 "$WORK/out/wedge-timeline.jsonl" | tail -n 30
+  [ -f "$WORK/out/fake-discovery.log" ] && cut -c1-300 "$WORK/out/fake-discovery.log"
+  [ -f "$WORK/out/wedge-root.log" ] && tail -n 40 "$WORK/out/wedge-root.log" | cut -c1-300
 fi
 if [ -f "$WORK/out/hbus.log" ]; then
   echo "--- codex_hbus"

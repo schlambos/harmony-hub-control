@@ -38,6 +38,10 @@ const {
   SEARCH_DEVICE_BASE_URL,
   PROTOCOL_LIST_OPERATION,
   ensureSession,
+  CATALOG_HOSTS,
+  SERVICE_GONE_MESSAGE,
+  catalogHostCandidates,
+  preferredCatalogAddress,
   loadBalancerAddress,
   parseOperations,
   isValidProtocolRecord,
@@ -186,7 +190,7 @@ test("JSON transport encodes forms, scopes cookies, refuses unexpected endpoints
   assert.equal(new URLSearchParams(calls[0].body).get("code"), "a +&b");
   await client.post(HARMONY_SIGNIN_URL, {}, { token: "fixture-bearer" });
   assert.equal(calls[1].headers.Cookie, undefined, "OAuth cookies never reach Harmony");
-  await client.post("https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices", {});
+  await client.post("https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices", {});
   assert.equal(calls[2].headers.Cookie, "session=fixture-cookie");
   await client.get(`${SEARCH_DEVICE_BASE_URL}/manf/Sony/model/STR-DG720/iface/IR`);
   assert.equal(calls[3].headers.Cookie, undefined, "model check is anonymous");
@@ -458,22 +462,78 @@ test("ensureSession follows saved -> one silent refresh -> interactive sign-in o
   }
 });
 
-test("parseOperations and loadBalancerAddress swap svcs/cf-svcs to lb-svcs and /json/ to /json2/", () => {
+test("parseOperations uses Discovery's svcs addresses as given and /json/ to /json2/ (#470)", () => {
   const ops = parseOperations(FIXTURES.discovery);
   assert.ok(ops["DeviceManager/SearchGlobalDevices"]);
   assert.equal(
     ops["DeviceManager/SearchGlobalDevices"].endpoint({ json2: true }),
-    "https://cf-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices"
+    "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices"
   );
   assert.equal(
-    loadBalancerAddress(
+    preferredCatalogAddress(
       ops["DeviceManager/SearchGlobalDevices"].endpoint({ json2: true })
     ),
-    "https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices"
+    "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices"
+  );
+  // The retired lb-svcs host is moved to svcs; foreign hosts are left alone.
+  assert.equal(
+    loadBalancerAddress(
+      "https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices"
+    ),
+    "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices"
   );
   assert.equal(
     loadBalancerAddress("http://revue.logitech.com/DigitalHome/tv/GetSupportPolicy2"),
     "http://revue.logitech.com/DigitalHome/tv/GetSupportPolicy2"
+  );
+});
+
+test("catalog host fallback (#470): own host first, then the rest; all-dead says plainly; foreign hosts refused", async () => {
+  assert.deepEqual(CATALOG_HOSTS, ["svcs.myharmony.com", "cf-svcs.myharmony.com", "lb-svcs.myharmony.com"]);
+  assert.deepEqual(
+    catalogHostCandidates("https://lb-svcs.myharmony.com/a/b?x=1"),
+    [
+      "https://lb-svcs.myharmony.com/a/b?x=1",
+      "https://svcs.myharmony.com/a/b?x=1",
+      "https://cf-svcs.myharmony.com/a/b?x=1",
+    ]
+  );
+  assert.deepEqual(
+    catalogHostCandidates("https://untrusted.example/a"),
+    ["https://untrusted.example/a"]
+  );
+
+  const seen = [];
+  const flaky = new JsonClient({
+    fetchImpl: async (url) => {
+      seen.push(new URL(url).hostname);
+      if (!String(url).startsWith("https://cf-svcs.myharmony.com/")) throw new Error("ENOTFOUND");
+      return new Response('{"AccountId":"acct-1"}');
+    },
+  });
+  const ok = await flaky.post(
+    "https://lb-svcs.myharmony.com/CompositeSecurityServices/Security.svc/json2/signin",
+    {},
+    { token: "fixture-bearer" }
+  );
+  assert.equal(ok.status, 200);
+  assert.deepEqual(seen, ["lb-svcs.myharmony.com", "svcs.myharmony.com", "cf-svcs.myharmony.com"]);
+
+  const dead = new JsonClient({
+    fetchImpl: async () => { throw new Error("ENOTFOUND"); },
+  });
+  await assert.rejects(
+    () => dead.post(HARMONY_SIGNIN_URL, {}, { token: "fixture-bearer" }),
+    (err) => err.message === SERVICE_GONE_MESSAGE && !/try again/.test(err.message)
+  );
+  // The new host is on the allowlist; a foreign host on a known path is not.
+  await assert.rejects(
+    () => dead.post("https://untrusted.example/CompositeSecurityServices/Security.svc/json2/signin", {}, { token: "fixture-bearer" }),
+    /unexpected catalog endpoint/
+  );
+  await assert.rejects(
+    () => dead.post("https://svcs.myharmony.com/CompositeSecurityServices/Security.svc/json2/unknown", {}, { token: "fixture-bearer" }),
+    /unexpected catalog endpoint/
   );
 });
 

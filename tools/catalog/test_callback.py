@@ -146,7 +146,7 @@ class ProtocolFetchTests(unittest.TestCase):
         self.assertEqual(len(gets), 1)
         self.assertEqual(
             gets[0][1],
-            "https://lb-svcs.myharmony.com/UserAccountDirectorPlatform/UserAccountDirector.svc/json2/Account/acct-secret-123/ProtocolList",
+            "https://svcs.myharmony.com/UserAccountDirectorPlatform/UserAccountDirector.svc/json2/Account/acct-secret-123/ProtocolList",
         )
         self.assertEqual(gets[0][2], "tok-secret")
         self.assertEqual(gets[0][3], {"x-logitech-api-version": "1"})

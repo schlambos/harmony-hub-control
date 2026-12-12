@@ -6,11 +6,25 @@ const {
   oauthRefresh,
 } = require("./oauth");
 
+// Logitech catalog hosts, best first (#470): lb-svcs.myharmony.com no
+// longer resolves to any address (its ELB is gone, probed 2026-12-12), while
+// svcs.myharmony.com answers every catalog path and is the host Discovery
+// itself hands out; cf-svcs.myharmony.com answers them too. Requests try
+// their own host first, then the others in this order, lb-svcs last.
+const CATALOG_HOSTS = Object.freeze([
+  "svcs.myharmony.com",
+  "cf-svcs.myharmony.com",
+  "lb-svcs.myharmony.com",
+]);
+const SERVICE_GONE_MESSAGE =
+  "Logitech has switched off the service Melodious uses to fetch device codes";
+const CATALOG_HOST_RE =
+  "(?:svcs\\.myharmony\\.com|cf-svcs\\.myharmony\\.com|lb-svcs\\.myharmony\\.com)";
 const DISCOVERY_URL =
   "https://cf-svcs.myharmony.com/Discovery/Discovery.svc/json/GetJsonOperations";
 const DISCOVERY_CLIENT_TYPE = "Redbull 1.0";
 const HARMONY_SIGNIN_URL =
-  "https://lb-svcs.myharmony.com/CompositeSecurityServices/Security.svc/json2/signin";
+  "https://svcs.myharmony.com/CompositeSecurityServices/Security.svc/json2/signin";
 const SEARCH_DEVICE_BASE_URL =
   "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchDevice";
 const SEARCH_OPERATION = "DeviceManager/SearchGlobalDevices";
@@ -30,21 +44,24 @@ const TEMP_DEVICE_PREFIX = "Melodious temp";
 // with, and sends a household with no active remote to "remote not found";
 // GetMyHousehold lists each account's Remotes (harmony_catalog.py).
 const HOUSEHOLD_OPERATION = "AccountManager/GetMyHousehold";
-const HOUSEHOLD_URL = "https://lb-svcs.myharmony.com/HarmonyPlatform/AccountManager.svc/json2/GetMyHousehold";
+const HOUSEHOLD_URL = "https://svcs.myharmony.com/HarmonyPlatform/AccountManager.svc/json2/GetMyHousehold";
 // Protocols a Melodious hub adds by itself (BUILTIN_PROTOCOLS in codex_webui.c).
 const BUILTIN_HUB_PROTOCOLS = new Set([
   "Toshiba 32 Bit", "Sony 15 Bit", "Sony 20 Bit", "Saitek 11 Bit", "MemorexO1 32 Bit", "Samsung 16 and 20 Bit",
 ]);
 const PROTOCOL_LIST_TRIES = 3;
 const PROTOCOL_LIST_RETRY_MS = 2000;
-const PROTOCOL_LIST_URL_RE =
-  /^https:\/\/lb-svcs\.myharmony\.com\/UserAccountDirectorPlatform\/UserAccountDirector\.svc\/json2\/Account\/[A-Za-z0-9._-]+\/ProtocolList$/;
-const DEVICE_LIST_URL_RE =
-  /^https:\/\/lb-svcs\.myharmony\.com\/UserAccountDirectorPlatform\/UserAccountDirector\.svc\/json2\/Account\/[A-Za-z0-9._-]+\/SimpleRestGetDeviceList$/;
-const SAVE_DEVICE_URL_RE =
-  /^https:\/\/lb-svcs\.myharmony\.com\/UserAccountDirectorPlatform\/UserAccountDirector\.svc\/json2\/Account\/[A-Za-z0-9._-]+\/SimpleRestSaveDeviceAndFeatures$/;
+const PROTOCOL_LIST_URL_RE = new RegExp(
+  `^https://${CATALOG_HOST_RE}/UserAccountDirectorPlatform/UserAccountDirector\\.svc/json2/Account/[A-Za-z0-9._-]+/ProtocolList$`
+);
+const DEVICE_LIST_URL_RE = new RegExp(
+  `^https://${CATALOG_HOST_RE}/UserAccountDirectorPlatform/UserAccountDirector\\.svc/json2/Account/[A-Za-z0-9._-]+/SimpleRestGetDeviceList$`
+);
+const SAVE_DEVICE_URL_RE = new RegExp(
+  `^https://${CATALOG_HOST_RE}/UserAccountDirectorPlatform/UserAccountDirector\\.svc/json2/Account/[A-Za-z0-9._-]+/SimpleRestSaveDeviceAndFeatures$`
+);
 const DELETE_DEVICES_URL =
-  "https://lb-svcs.myharmony.com/SyncPlatform/DeletionManager.svc/json/DeleteDevices";
+  "https://svcs.myharmony.com/SyncPlatform/DeletionManager.svc/json/DeleteDevices";
 const ACCOUNT_ID_RE = /^[A-Za-z0-9._-]+$/;
 const PACKAGE_SCHEMA = "0.2.0";
 const PACKAGE_SOURCE = "logitech-catalog-via-melodious-desktop";
@@ -168,23 +185,27 @@ class JsonClient {
     { method = "GET", headers = {}, body = undefined, authenticated = false } = {}
   ) {
     const u = new URL(url);
-    const deviceManager = "https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/";
+    // Any Logitech catalog host is accepted for a known path (#470); every
+    // other host, path, method or shape is refused.
+    const catalogHost = CATALOG_HOSTS.includes(u.hostname);
+    const deviceManagerPath = "/HarmonyPlatform/DeviceManager.svc/";
+    const postPaths = new Set([
+      "/Discovery/Discovery.svc/json/GetJsonOperations",
+      "/CompositeSecurityServices/Security.svc/json2/signin",
+      "/HarmonyPlatform/AccountManager.svc/json2/GetMyHousehold",
+      "/SyncPlatform/DeletionManager.svc/json/DeleteDevices",
+      `${deviceManagerPath}json2/SearchGlobalDevices`,
+      `${deviceManagerPath}json2/GetGlobalDevices`,
+      `${deviceManagerPath}json/GetGlobalLanguageCommands`,
+    ]);
     const allowed =
       (method === "POST" &&
-        (url === DISCOVERY_URL ||
-          url === HARMONY_SIGNIN_URL ||
-          url === "https://accounts.logi.com/identity/oauth2/token" ||
-          [
-            "json2/SearchGlobalDevices",
-            "json2/GetGlobalDevices",
-            "json/GetGlobalLanguageCommands",
-          ].some((p) => url === deviceManager + p) ||
-          SAVE_DEVICE_URL_RE.test(url) ||
-          url === DELETE_DEVICES_URL ||
-          url === HOUSEHOLD_URL)) ||
+        (url === "https://accounts.logi.com/identity/oauth2/token" ||
+          (catalogHost && !u.search && (postPaths.has(u.pathname) || SAVE_DEVICE_URL_RE.test(url))))) ||
       (method === "GET" &&
         !authenticated &&
-        url.startsWith(`${SEARCH_DEVICE_BASE_URL}/manf/`)) ||
+        catalogHost &&
+        u.pathname.startsWith("/HarmonyPlatform/DeviceManager.svc/json2/SearchDevice/manf/")) ||
       (method === "GET" && authenticated && (PROTOCOL_LIST_URL_RE.test(url) || DEVICE_LIST_URL_RE.test(url)));
     if (!allowed || u.protocol !== "https:" || u.username || u.password || u.hash) {
       throw new CatalogError("Refusing an unexpected catalog endpoint");
@@ -200,27 +221,38 @@ class JsonClient {
       reqHeaders.Cookie = cookieStr;
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this._timeoutMs);
-    try {
-      const response = await this._fetch(url, {
-        method,
-        headers: reqHeaders,
-        body,
-        signal: controller.signal,
-        redirect: "error",
-      });
-      this._recordResponseCookies(response.headers, url);
-      const text = await response.text();
-      return {
-        status: response.status,
-        payload: decodeJson(text),
-      };
-    } catch {
-      throw new CatalogError(`Could not reach ${u.hostname}; try again`);
-    } finally {
-      clearTimeout(timer);
+    // Transport failures (DNS, connect, timeout) fall through to the next
+    // Logitech catalog host; an HTTP answer is the service speaking and is
+    // never retried on another host. If no host answers at all, say plainly
+    // that the service is gone instead of asking the user to try again.
+    const candidates = catalogHostCandidates(url);
+    for (const candidate of candidates) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this._timeoutMs);
+      try {
+        const response = await this._fetch(candidate, {
+          method,
+          headers: reqHeaders,
+          body,
+          signal: controller.signal,
+          redirect: "error",
+        });
+        this._recordResponseCookies(response.headers, candidate);
+        const text = await response.text();
+        return {
+          status: response.status,
+          payload: decodeJson(text),
+        };
+      } catch {
+        // Next host.
+      } finally {
+        clearTimeout(timer);
+      }
     }
+    if (candidates.length > 1) {
+      throw new CatalogError(SERVICE_GONE_MESSAGE);
+    }
+    throw new CatalogError(`Could not reach ${u.hostname}`);
   }
 
   async get(url, { token = null, headers = {}, authenticated = false } = {}) {
@@ -365,12 +397,36 @@ function swapHost(address, hosts, newHost) {
   }
 }
 
-function loadBalancerAddress(address) {
-  return swapHost(
-    address,
-    new Set(["svcs.myharmony.com", "cf-svcs.myharmony.com"]),
-    "lb-svcs.myharmony.com"
+/** The same address on each catalog host: its own host first, then the rest. */
+function catalogHostCandidates(address) {
+  let parsed;
+  try {
+    parsed = new URL(address);
+  } catch {
+    return [address];
+  }
+  if (!CATALOG_HOSTS.includes(parsed.hostname)) return [address];
+  return [parsed.hostname, ...CATALOG_HOSTS.filter((h) => h !== parsed.hostname)].map(
+    (host) => {
+      const copy = new URL(parsed.toString());
+      copy.hostname = host;
+      return copy.toString();
+    }
   );
+}
+
+/**
+ * Addresses Discovery hands out are used as given (svcs today); only the
+ * retired lb-svcs host is moved, to svcs. The fallback order for a dead
+ * host is CATALOG_HOSTS, applied by catalogHostCandidates at send time.
+ */
+function preferredCatalogAddress(address) {
+  return swapHost(address, new Set(["lb-svcs.myharmony.com"]), "svcs.myharmony.com");
+}
+
+/** Legacy name for preferredCatalogAddress, kept for existing callers. */
+function loadBalancerAddress(address) {
+  return preferredCatalogAddress(address);
 }
 
 function createOperation(identifier, address, name) {
@@ -379,11 +435,7 @@ function createOperation(identifier, address, name) {
     address,
     name,
     endpoint({ json2 = false } = {}) {
-      let url = swapHost(
-        this.address,
-        new Set(["svcs.myharmony.com"]),
-        "cf-svcs.myharmony.com"
-      );
+      let url = this.address;
       if (json2) {
         url = url.replace("/json/", "/json2/");
       }
@@ -470,7 +522,7 @@ class GlobalCatalogClient {
     if (!operation) {
       throw new CatalogError(`unknown catalog operation: ${identifier}`);
     }
-    const endpoint = loadBalancerAddress(operation.endpoint({ json2 }));
+    const endpoint = preferredCatalogAddress(operation.endpoint({ json2 }));
     const { status, payload } = await this._client.post(endpoint, data, {
       token: this._bearer,
     });
@@ -561,7 +613,7 @@ class GlobalCatalogClient {
     if (!operation) {
       throw new CatalogError(`Logitech's service list has no ${identifier} for this sign-in`);
     }
-    const endpoint = loadBalancerAddress(
+    const endpoint = preferredCatalogAddress(
       operation
         .endpoint({ json2: true })
         .replace(/\{accountId\}|%7BaccountId%7D/gi, encodeURIComponent(this._accountId()))
@@ -1022,7 +1074,7 @@ async function checkDeviceModel(client, { manufacturer, model } = {}) {
   const url = `${SEARCH_DEVICE_BASE_URL}/manf/${encodeURIComponent(mfr)}/model/${encodeURIComponent(mdl)}/iface/IR`;
   const { status, payload } = await client.get(url);
   if (status !== 200 || !payload || typeof payload !== "object") {
-    throw new CatalogError("Logitech's model check is unavailable; try again");
+    throw new CatalogError(`Logitech's model check is unavailable: ${SERVICE_GONE_MESSAGE}`);
   }
   const devices = Array.isArray(payload.devices)
     ? payload.devices
@@ -1395,7 +1447,11 @@ module.exports = {
   JsonClient,
   harmonySignin,
   ensureSession,
+  CATALOG_HOSTS,
+  SERVICE_GONE_MESSAGE,
   swapHost,
+  catalogHostCandidates,
+  preferredCatalogAddress,
   loadBalancerAddress,
   createOperation,
   parseOperations,

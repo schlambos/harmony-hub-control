@@ -14,6 +14,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 class CatalogHttpTest {
 
@@ -30,6 +31,72 @@ class CatalogHttpTest {
         }
         assertThrows(CatalogError::class.java) {
             runBlocking { http.get("https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices") }
+        }
+    }
+
+    @Test
+    fun `catalog host fallback tries own host then the rest, says plainly when all are dead, refuses foreign hosts`(): Unit = runBlocking {
+        assertEquals(
+            listOf("svcs.myharmony.com", "cf-svcs.myharmony.com", "lb-svcs.myharmony.com"),
+            CATALOG_HOSTS,
+        )
+        assertEquals(
+            listOf(
+                "https://lb-svcs.myharmony.com/a/b?x=1",
+                "https://svcs.myharmony.com/a/b?x=1",
+                "https://cf-svcs.myharmony.com/a/b?x=1",
+            ),
+            catalogHostCandidates("https://lb-svcs.myharmony.com/a/b?x=1"),
+        )
+        assertEquals(
+            listOf("https://untrusted.example/a"),
+            catalogHostCandidates("https://untrusted.example/a"),
+        )
+
+        fun responding(seen: MutableList<String>, deadHosts: Set<String>): OkHttpCatalogHttp {
+            val fake = OkHttpClient.Builder()
+                .addInterceptor(Interceptor { chain ->
+                    val request = chain.request()
+                    seen.add(request.url.host)
+                    if (request.url.host in deadHosts) throw IOException("dead host")
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("{}".toResponseBody("application/json".toMediaType()))
+                        .build()
+                })
+                .build()
+            return OkHttpCatalogHttp(fake)
+        }
+
+        val seen = mutableListOf<String>()
+        val flaky = responding(seen, setOf("lb-svcs.myharmony.com"))
+        flaky.postJson(
+            "https://lb-svcs.myharmony.com/CompositeSecurityServices/Security.svc/json2/signin",
+            buildJsonObject { },
+            bearer = "fixture-bearer",
+        )
+        assertEquals(listOf("lb-svcs.myharmony.com", "svcs.myharmony.com"), seen)
+
+        val deadSeen = mutableListOf<String>()
+        val dead = responding(deadSeen, CATALOG_HOSTS.toSet())
+        val gone = assertThrows(CatalogError::class.java) {
+            runBlocking { dead.postJson(HARMONY_SIGNIN_URL, buildJsonObject { }, bearer = "fixture") }
+        }
+        assertEquals(SERVICE_GONE_MESSAGE, gone.message)
+        assertEquals(listOf("svcs.myharmony.com", "cf-svcs.myharmony.com", "lb-svcs.myharmony.com"), deadSeen)
+
+        // The new host is on the allowlist; a foreign host on a known path is not.
+        assertThrows(CatalogError::class.java) {
+            runBlocking {
+                flaky.postJson(
+                    "https://untrusted.example/CompositeSecurityServices/Security.svc/json2/signin",
+                    buildJsonObject { },
+                    bearer = "fixture",
+                )
+            }
         }
     }
 
@@ -61,7 +128,7 @@ class CatalogHttpTest {
         assertEquals(null, seen[1].header("Cookie"))
 
         http.postJson(
-            "https://lb-svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices",
+            "https://svcs.myharmony.com/HarmonyPlatform/DeviceManager.svc/json2/SearchGlobalDevices",
             buildJsonObject { },
         )
         assertEquals("session=fixture-cookie", seen[2].header("Cookie"))
@@ -73,11 +140,11 @@ class CatalogHttpTest {
         // Unauthenticated GET to ProtocolList is refused; authenticated GET sends Cookie + Bearer.
         assertThrows(CatalogError::class.java) {
             runBlocking {
-                http.get("https://lb-svcs.myharmony.com/UserAccountDirectorPlatform/UserAccountDirector.svc/json2/Account/acct-1/ProtocolList")
+                http.get("https://svcs.myharmony.com/UserAccountDirectorPlatform/UserAccountDirector.svc/json2/Account/acct-1/ProtocolList")
             }
         }
         http.get(
-            "https://lb-svcs.myharmony.com/UserAccountDirectorPlatform/UserAccountDirector.svc/json2/Account/acct-1/ProtocolList",
+            "https://svcs.myharmony.com/UserAccountDirectorPlatform/UserAccountDirector.svc/json2/Account/acct-1/ProtocolList",
             bearer = "fixture-bearer",
             extraHeaders = mapOf("x-logitech-api-version" to "1"),
             authenticated = true,

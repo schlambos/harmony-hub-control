@@ -80,20 +80,37 @@ class ReleaseUpdatesTest {
         assertTrue(ReleaseVersion.parse("1.10.0")!! > ReleaseVersion.parse("1.9.9")!!)
         assertTrue(ReleaseVersion.parse("2.6.0-rc1")!! > ReleaseVersion.parse("2.5.0")!!)
         assertTrue(ReleaseVersion.parse("2.6.0-rc10")!! > ReleaseVersion.parse("2.6.0-rc2")!!)
+        assertTrue(ReleaseVersion.parse("2.6.0-rc2.1")!! > ReleaseVersion.parse("2.6.0-rc2")!!)
+        assertTrue(ReleaseVersion.parse("2.6.0-rc2.1")!! < ReleaseVersion.parse("2.6.0-rc3")!!)
+        assertTrue(ReleaseVersion.parse("2.6.0-rc2.1")!! < ReleaseVersion.parse("2.6.0")!!)
+        assertEquals("2.6.0-rc2.1", ReleaseVersion.parse("2.6.0-rc2.1").toString())
+        assertEquals("2.6.0-rc2", ReleaseVersion.parse("2.6.0-rc2").toString())
+        assertNull(ReleaseVersion.parse("2.6.0.1"))
         assertTrue(ReleaseVersion.parse("2.6.0")!! > ReleaseVersion.parse("2.6.0-rc1")!!)
-        assertEquals("2.6.0-rc1", ReleaseVersion.parse("2.6.0-rc1").toString())
         assertNull(ReleaseVersion.parse("1.2"))
         assertNull(ReleaseVersion.parse("v1.2.0"))
     }
 
     @Test
     fun onlyHttpsGitHubUrlsInThisRepoCount() {
+        assertEquals("https://api.github.com/repositories/1313194597/releases?per_page=20", GitHubReleases.RELEASES_URL)
         assertTrue(GitHubReleases.isGitHubUrl("$REPO_URL/releases/tag/v1.3.0"))
+        assertTrue(GitHubReleases.isGitHubUrl("https://github.com/SCHLAMBOS/HARMONY-HUB-CONTROL/releases/tag/v1.3.0"))
+        assertTrue(GitHubReleases.isGitHubUrl("https://github.com/schlambos/Melodious/releases/tag/v1.3.0"))
+        assertTrue(GitHubReleases.isGitHubUrl("https://github.com/SCHLAMBOS/MELODIOUS/releases/download/v1.3.0/melodious-1.3.0.apk"))
+        assertTrue(GitHubReleases.isGitHubUrl("https://api.github.com/repos/schlambos/harmony-hub-control/releases"))
+        assertTrue(GitHubReleases.isGitHubUrl("https://api.github.com/repos/schlambos/Melodious/releases"))
+        assertTrue(GitHubReleases.isGitHubUrl("https://api.github.com/repositories/1313194597/releases?per_page=20"))
         assertTrue(GitHubReleases.isGitHubUrl("https://release-assets.githubusercontent.com/a/b"))
-        assertFalse(GitHubReleases.isGitHubUrl("http://github.com/schlambos/harmony-hub-control/releases"))
+        assertFalse(GitHubReleases.isGitHubUrl("http://github.com/schlambos/Melodious/releases"))
         assertFalse(GitHubReleases.isGitHubUrl("https://github.com/someone-else/harmony-hub-control/releases"))
+        assertFalse(GitHubReleases.isGitHubUrl("https://github.com/schlambos/not-melodious/releases"))
+        assertFalse(GitHubReleases.isGitHubUrl("https://github.com/someone-else/Melodious/releases"))
+        assertFalse(GitHubReleases.isGitHubUrl("https://api.github.com/repos/someone-else/Melodious/releases"))
+        assertFalse(GitHubReleases.isGitHubUrl("https://api.github.com/repositories/9999999999/releases"))
+        assertFalse(GitHubReleases.isGitHubUrl("https://downloads.evil.example/schlambos/Melodious/releases/download/v1.3.0/melodious-1.3.0.apk"))
         assertFalse(GitHubReleases.isGitHubUrl("https://github.com.evil.example/schlambos/harmony-hub-control/"))
-        assertFalse(GitHubReleases.isGitHubUrl("https://github.com:8443/schlambos/harmony-hub-control/"))
+        assertFalse(GitHubReleases.isGitHubUrl("https://github.com:8443/schlambos/Melodious/"))
         assertFalse(GitHubReleases.isGitHubUrl("nonsense"))
     }
 
@@ -112,6 +129,39 @@ class ReleaseUpdatesTest {
     }
 
     @Test
+    fun candidatesAreOptInForBothTheApkAndHubZip() {
+        val list = releases(
+            full("2.6.0-rc2", mapOf("prerelease" to true)),
+            full("2.6.0-rc10", mapOf("prerelease" to true)),
+            full("2.7.0-rc1", mapOf("draft" to true)),
+            full("2.5.0"),
+        )
+        assertEquals("2.5.0", GitHubReleases.latestAndroid(list)?.version)
+        assertEquals("2.5.0", GitHubReleases.latestHub(list)?.version)
+        assertEquals("2.6.0-rc10", GitHubReleases.latestAndroid(list, releaseCandidates = true)?.version)
+        val hub = GitHubReleases.latestHub(list, releaseCandidates = true)
+        assertEquals("2.6.0-rc10", hub?.version)
+        assertTrue(GitHubReleases.hubNote(HubSoftware.Known("2.5.0"), hub).contains("(release candidate)"))
+    }
+
+    @Test
+    fun candidateFixReleaseOffersItsOwnApkOnlyWhenItHasOne() {
+        // The rc2.1 release re-attaches the unchanged rc2 APK, so it has
+        // melodious-2.6.0-rc2.apk and no 2.6.0-rc2.1.apk. An rc2 app must
+        // not be offered that same build again.
+        val list = releases(
+            full("2.6.0-rc2", mapOf("prerelease" to true)),
+            Triple(
+                "v2.6.0-rc2.1",
+                listOf("melodious-hub-2.6.0-rc2.1.zip", "melodious-2.6.0-rc2.apk", "Melodious-2.6.0-rc2.1-arm64.zip"),
+                mapOf("prerelease" to true),
+            ),
+        )
+        assertEquals("2.6.0-rc2", GitHubReleases.latestAndroid(list, releaseCandidates = true)?.version)
+        assertEquals("2.6.0-rc2.1", GitHubReleases.latestHub(list, releaseCandidates = true)?.version)
+    }
+
+    @Test
     fun releasesWhoseLinksLeaveTheRepoAreIgnored() {
         val list = releases(
             full("9.0.0", mapOf("html_url" to "https://github.com/someone-else/harmony-hub-control/releases/tag/v9.0.0")),
@@ -122,11 +172,31 @@ class ReleaseUpdatesTest {
     }
 
     @Test
+    fun releasePagesAndAssetsUnderTheFutureRepoNameAreAccepted() {
+        val renamed = "https://github.com/SCHLAMBOS/MELODIOUS"
+        val list = releases(
+            full(
+                "1.4.0",
+                mapOf(
+                    "html_url" to "$renamed/releases/tag/v1.4.0",
+                    "download" to "$renamed/releases/download/v1.4.0/melodious-1.4.0.apk",
+                ),
+            ),
+        )
+        assertEquals("1.4.0", GitHubReleases.latestAndroid(list)?.version)
+        assertEquals("1.3.0", GitHubReleases.latestAndroid(releases(full("1.3.0")))?.version)
+    }
+
+    @Test
     fun hubNotes() {
         val latest = LatestRelease("1.3.0", "v1.3.0", "$REPO_URL/releases/tag/v1.3.0")
         assertTrue(GitHubReleases.hubNote(HubSoftware.Legacy, latest).contains("1.2 or older"))
         assertTrue(GitHubReleases.hubNote(HubSoftware.Known("1.2.5"), latest).contains("runs Melodious 1.2.5"))
         assertTrue(GitHubReleases.hubNote(HubSoftware.Known("1.3.0-rc1"), latest).contains("runs Melodious 1.3.0-rc1"))
+        // #421: name the desktop app's menus, not a bare "Settings → Updates".
+        val note = GitHubReleases.hubNote(HubSoftware.Known("1.2.5"), latest)
+        assertTrue(note.contains("Melodious menu"))
+        assertTrue(note.contains("File menu"))
         assertEquals("", GitHubReleases.hubNote(HubSoftware.Known("1.3.0"), latest))
         assertEquals("", GitHubReleases.hubNote(null, latest))
     }

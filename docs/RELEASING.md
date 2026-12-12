@@ -33,7 +33,7 @@ the full release.
 Releases are not signed. `SHA256SUMS.txt` proves a download is intact, not who
 published it, so the GitHub account is what protects a release. The APK is
 still signed with the Android release key (`melodious-release.jks`, certificate
-SHA-256 `7a766509…0bd2de`). Android refuses an update signed with any other
+SHA-256 `b2215874…ec52da`). Android refuses an update signed with any other
 key, so losing that key means users uninstall and reinstall.
 
 ## Release candidates
@@ -42,6 +42,27 @@ Use `v<version>-rc<N>` for a candidate and mark the GitHub draft as a
 pre-release. The desktop and Android update checks only offer stable releases.
 Testers download the candidate directly. After rc1, later candidates contain
 bug fixes only.
+
+A fix to a candidate that only touches some platforms may use
+`v<version>-rc<N>.<fix>` (for example `v2.6.0-rc2.1`). The version is still a
+pre-release: `2.6.0-rc2` < `2.6.0-rc2.1` < `2.6.0-rc3` < `2.6.0`. Unchanged
+apps are attached under their own version, so an app on rc2 is not offered the
+rc2 APK again from the rc2.1 release.
+
+The public release title is "Melodious <version>", the same as for rc1 and rc2
+(for example "Melodious 2.6.0-rc2.1"); tags, file names and version strings
+stay `2.6.0-rc2.1`.
+
+For such a release, give the manifest each app's own version (repeatable):
+
+```sh
+python3 tools/releases/release.py manifest <folder> --version 2.6.0-rc2.1 \
+  --min-hub <oldest hub the apps support> \
+  --platform-version android=2.6.0-rc2 --platform-version ios=2.6.0-rc2
+```
+
+`melodious-update.json` then carries `versions` for all four platforms, the
+APK's own versionCode, and the rc2 APK's file name.
 
 ## Each release
 
@@ -167,6 +188,23 @@ bug fixes only.
    assets.
 4. **Upload everything in the folder**, including `melodious-update.json`,
    then publish.
+5. **Before publishing, run the hub-type matrix** on the spare hub
+   (Hub 1, `192.168.0.123`) from the release commit:
+
+   ```sh
+   python3 tools/hub1-matrix/run_matrix.py --apply
+   ```
+
+   It puts the hub into each user hub type in turn (flash filled to about
+   260 KB free, RAM filled to about 5 MB free, a dummy Extender package,
+   a Harmony-NG leftover link, and a clean upgrade), runs the Python
+   installer and the desktop Update path against each, and undoes every
+   simulation afterwards, verifying each undo. It never rolls back the
+   installed software. Every write it makes goes to
+   `../onboarding-matrix/WRITES.md` beside the repo; keep that log and
+   the run outputs with the release evidence. See
+   [`tools/hub1-matrix/README.md`](../tools/hub1-matrix/README.md). Do
+   not publish with an unexplained FAIL in the summary.
 
 For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
 
@@ -185,9 +223,45 @@ For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
    then `release.py verify <folder>`. A missing/mismatched tarball, a
    missing licence directory in the zip, or a half-baked 6.18 set fails.
 
+## Release notes: include these lines
+
+Every release's notes include the antivirus line next to the Windows
+downloads, and the release candidate lines when the release is a candidate:
+
+```md
+**Windows antivirus:** some antivirus products flag or quarantine the
+Windows download because it bundles the Dropbear SSH server. See
+[ANTIVIRUS.md](docs/ANTIVIRUS.md) for what is flagged and how to check a
+download before you allow it.
+
+**Updating between release candidates:** the desktop and Android update
+checks offer stable releases only, so download each candidate from the
+releases page. If the Android signing key changed since the last release,
+say plainly that Android users must uninstall the old app first, and that
+saved hubs in the app are cleared.
+```
+
 ## Hub version
 
 `MELODIOUS_VERSION` in `payload/source/webui/config_paths.h` is the release the hub
 software belongs to. `GET /api/version` reports it. Bump it in the release
 commit and rebuild `codex_webui` (`docs/BUILD.md`), even if nothing else in
 the hub changed.
+
+## Renaming the repo later
+
+Desktop and Android builds with dual-name support fetch the release list by
+numeric repository id (`https://api.github.com/repositories/1313194597/releases?per_page=20`)
+and accept release pages and downloads under both
+`schlambos/harmony-hub-control` and `schlambos/Melodious`, case-insensitively,
+including the id-based API path. New `melodious-update.json` files record the
+repository id, both names, and that id-based releases URL. GitHub forwards
+the old web and download URLs after a rename, so display-only links (the hub
+`repo` string, docs and iOS links, the Gentoo metadata unless its source URL
+stops forwarding, the Docker source label, and the unRAID project link) still
+resolve.
+
+Apps older than this version fetch by the old repository name with redirects
+refused and accept only old-name GitHub URLs, so after a rename they lose
+in-app update notices and downloads. Users on those builds can still reach
+the forwarded release page manually and install a newer build from there.

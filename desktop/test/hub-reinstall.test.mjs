@@ -9,13 +9,14 @@ const HUB = { host: "10.0.0.20", port: 8080 };
 const RELEASE = { version: "2.1.0", tag: "v2.1.0", url: "x", assets: {} };
 
 /** Run the action with scripted dialog answers (button labels); records what was asked and what ran. */
-async function run({ hubVersion, answers, latest = { release: RELEASE, error: "" }, zip = null, zipError = null, result = null, updateError = null }) {
+async function run({ hubVersion, answers, latest = { release: RELEASE, error: "" }, zip = null, zipError = null, result = null, updateError = null, appVersion = "" }) {
   const dialogs = [];
   const updates = [];
   let started = 0;
   const queue = [...answers];
   const outcome = await reinstallHub({
     hub: HUB,
+    appVersion,
     keyPath: "/home/me/.ssh/harmony_owner_ed25519",
     keyLabel: "~/.ssh/harmony_owner_ed25519",
     getHubVersion: async () => hubVersion,
@@ -48,6 +49,10 @@ test("compares the source's version with the hub's", () => {
   assert.equal(sourceVerdict({ version: "2.0.0" }, "2.0.0"), "same");
   assert.equal(sourceVerdict({ version: "2.0.0" }, "2.1.0"), "newer");
   assert.equal(sourceVerdict({ version: "2.10.0" }, "2.9.0"), "older");
+  assert.equal(sourceVerdict({ version: "2.6.0-rc2" }, "2.6.0-rc2.1"), "newer");
+  assert.equal(sourceVerdict({ version: "2.6.0-rc2.1" }, "2.6.0-rc2.1"), "same");
+  assert.equal(sourceVerdict({ version: "2.6.0-rc3" }, "2.6.0-rc2.1"), "older");
+  assert.equal(sourceVerdict({ version: "2.6.0" }, "2.6.0-rc2.1"), "older");
   assert.equal(sourceVerdict({ legacy: true }, "2.1.0"), "newer");
   assert.equal(sourceVerdict(null, "2.1.0"), "unknown");
   assert.equal(sourceVerdict({ version: "2.0.0" }, "dev"), "unknown");
@@ -171,6 +176,24 @@ test("equal versions with different files ask before replacing them", async () =
   const yes = await scripted("Replace 10 Files");
   assert.equal(yes.outcome.ok, true);
   assert.equal(yes.dialogs[3].message, "The hub's software was reinstalled");
+});
+
+test("#509: a source older than this app is called out even when it is newer than the hub", async () => {
+  const { dialogs } = await run({
+    hubVersion: { version: "2.0.0" },
+    answers: ["Latest GitHub Release", "Update"],
+    result: { ok: true, rebooted: false, version: "2.1.0", total: 30, replaced: 1 },
+    appVersion: "2.6.0-rc3",
+  });
+  assert.match(dialogs[1].detail, /older than this app \(Melodious 2\.6\.0-rc3\)/);
+
+  const matching = await run({
+    hubVersion: { version: "2.0.0" },
+    answers: ["Latest GitHub Release", "Update"],
+    result: { ok: true, rebooted: false, version: "2.1.0", total: 30, replaced: 1 },
+    appVersion: "2.1.0",
+  });
+  assert.doesNotMatch(matching.dialogs[1].detail, /older than this app/);
 });
 
 test("backing out or a bad source changes nothing", async () => {

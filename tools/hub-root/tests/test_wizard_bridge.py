@@ -42,7 +42,7 @@ class WizardBridgeTests(unittest.TestCase):
         self.addCleanup(self.prompt_guard.stop)
 
     def test_rejects_unknown_actions_and_unconfirmed_mutating_actions(self) -> None:
-        for bad_action in ("factory-reset", "flash-firmware", "lan-root", "provision-wifi", "enable-xmpp"):
+        for bad_action in ("factory-reset", "flash-firmware", "lan-root", "provision-wifi"):
             buf = io.StringIO()
             with self.subTest(action=bad_action), contextlib.redirect_stderr(io.StringIO()):
                 rc = wb.run_wizard_bridge(["--action", bad_action], stream=buf)
@@ -1468,6 +1468,119 @@ class WizardBridgeTests(unittest.TestCase):
         self.assertEqual(log_probe_calls, 3)
         self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [2.0, 2.0])
         self.assertEqual(len(lan_called), 1)
+
+    def test_enable_xmpp_action_toggles_via_8088_collecting_ids(self) -> None:
+        # #402: users had to find the bundled CLI's `--action enable-xmpp` by
+        # hand. The bridge action runs the same 8088 automation-config
+        # toggle the LAN root tool uses, collecting hub-id candidates itself.
+        buf = io.StringIO()
+        with (
+            patch.object(lan, "collect_xmpp_enable_hub_ids", return_value=["12345678"]) as collect,
+            patch.object(lan, "enable_xmpp_with_websocket", return_value=True) as toggle,
+            patch.object(lan, "is_port_open", return_value=True),
+        ):
+            rc = wb.run_wizard_bridge(
+                ["--action", "enable-xmpp", "--confirm-action", "enable-xmpp", "--hub-host", "192.168.0.235"],
+                stream=buf,
+            )
+        self.assertEqual(rc, 0)
+        collect.assert_called_once()
+        toggle.assert_called_once()
+        self.assertEqual(toggle.call_args.args[3], ["12345678"])
+        events = parse_ndjson(buf.getvalue())
+        result = [e for e in events if e.get("type") == "result"][-1]
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["xmpp"]["xmppPortOpen"])
+
+    def test_enable_xmpp_requires_host(self) -> None:
+        buf = io.StringIO()
+        rc = wb.run_wizard_bridge(
+            ["--action", "enable-xmpp", "--confirm-action", "enable-xmpp"], stream=buf
+        )
+        self.assertEqual(rc, 1)
+        events = parse_ndjson(buf.getvalue())
+        self.assertEqual(events[-1]["xmpp"]["code"], "missing_host")
+    def test_usb_log_writer_wait_settles_203_once(self) -> None:
+        # A 203 during the readiness wait is the wedged software-update
+        # status (#402 usb-root code=203), not a writer still loading: settle
+        # it locally once over USB, then keep verifying.
+        calls = {"probe": 0}
+
+        class Wedged203Hbus:
+            def __init__(self, _args):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                calls["probe"] += 1
+                if calls["probe"] == 1:
+                    return {"id": "1", "code": 200, "data": {"errorCode": "203", "errorString": "Firmware download in progress"}}
+                return {"id": "2", "code": 200, "data": {"errorCode": "200", "resource": []}}
+
+        events: list[dict] = []
+        with (
+            patch.object(usb, "UsbHbusTransport", side_effect=Wedged203Hbus),
+            patch.object(lan, "settle_fw_download_status", return_value=True) as settle,
+            patch.object(wb.time, "sleep"),
+        ):
+            ready, err = wb.wait_for_usb_log_writer_ready(
+                usb.parse_args([]), timeout_s=30.0, mask=True, emit=events.append
+            )
+        self.assertTrue(ready)
+        self.assertIsNone(err)
+        settle.assert_called_once()
+        self.assertIsInstance(settle.call_args.args[0], lan.JsonRootTransport)
+        self.assertEqual(calls["probe"], 2)
+
+    def test_usb_log_writer_wait_triggers_reboot_race_when_203_persists(self) -> None:
+        class Still203Hbus:
+            def __init__(self, _args):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                return {"id": "1", "code": 200, "data": {"errorCode": "203", "errorString": "Firmware download in progress"}}
+
+        events: list[dict] = []
+        with (
+            patch.object(usb, "UsbHbusTransport", side_effect=Still203Hbus),
+            patch.object(lan, "settle_fw_download_status", return_value=False),
+            patch.object(lan, "read_fw_status_info", return_value={"status": 5, "package": "caseta", "busy_packages": []}),
+            patch.object(lan, "recover_from_wedged_boot", return_value="opened") as recover,
+            patch.object(wb.time, "sleep"),
+        ):
+            ready, err = wb.wait_for_usb_log_writer_ready(
+                usb.parse_args([]), timeout_s=30.0, mask=True, emit=events.append
+            )
+        self.assertTrue(ready)
+        self.assertIsNone(err)
+        recover.assert_called_once()
+
+    def test_usb_log_writer_wait_exhausted_reports_plain_message_without_dns_or_power_cycle(self) -> None:
+        class Still203Hbus:
+            def __init__(self, _args):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                return {"id": "1", "code": 200, "data": {"errorCode": "203", "errorString": "Firmware download in progress"}}
+
+        events: list[dict] = []
+        with (
+            patch.object(usb, "UsbHbusTransport", side_effect=Still203Hbus),
+            patch.object(lan, "settle_fw_download_status", return_value=False),
+            patch.object(lan, "read_fw_status_info", return_value={"status": 5, "package": "caseta", "busy_packages": []}),
+            patch.object(lan, "recover_from_wedged_boot", side_effect=SystemExit(lan.FW_WEDGE_FAILED_MESSAGE)),
+            patch.object(wb.time, "sleep"),
+        ):
+            ready, err = wb.wait_for_usb_log_writer_ready(
+                usb.parse_args([]), timeout_s=30.0, mask=True, emit=events.append
+            )
+        self.assertFalse(ready)
+        assert err is not None
+        msg = err["error"].lower()
+        self.assertIn("stuck waiting on logitech's servers", msg)
+        self.assertIn("nothing on the hub was changed", msg)
+        self.assertIn("run setup again later", msg)
+        for term in ("router", "dns", "firewall", "power-cycle", "power cycle", "unplug", "myharmony"):
+            self.assertNotIn(term, msg)
 
 
 if __name__ == "__main__":
