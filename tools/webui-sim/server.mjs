@@ -1183,7 +1183,7 @@ function simNeededImages() {
     }
   }
   for (const [deviceId, favorites] of simFavorites) {
-    for (const pos of favorites.positions) {
+    for (const pos of favorites.positions ?? []) {
       const uuid = /^([A-Za-z0-9-]+)\.png$/.exec(pos.image ?? "")?.[1];
       if (uuid) {
         add({ kind: "logo", name: `ci_${uuid}`, deviceId, channel: pos.name,
