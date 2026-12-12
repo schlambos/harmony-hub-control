@@ -137,6 +137,7 @@ lua-settings-put|luajit $LUA/netservicestarter-settings-put-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua
 engine-boot|sh tools/engine-boot-test/run.sh
 engine-boot-webui|sh tools/engine-boot-test/run.sh --webui
+hub-vm|sh tools/hub-vm/ci.sh
 "
 
 quarantined() {
