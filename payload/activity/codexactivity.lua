@@ -106,22 +106,53 @@ local function writeFileAtomic(path, data)
   return true
 end
 
-local function melodiousOff()
-  local f = io.open(MELODIOUS_OFF_FILE, "r")
-  if not f then
-    return false
+-- One read of each mode file per worker pass. A pass asks for both answers
+-- several times (the loop condition, the readiness publish, each checkAuto
+-- gate), and each ask used to reopen the files: 9 opens in an idle pass,
+-- every 500 ms, on the engine task the hub's own requests share. Neither
+-- file changes except by someone editing it, and the next pass sees the
+-- edit. The cache is consulted only inside a worker pass: melodiousOff(true)
+-- starts a pass, melodiousOff("end") ends it at the sleep, and every other
+-- caller (discover/start/monitor entry points, and any call while no pass
+-- is running) reads the files afresh, exactly as before this cache. One
+-- local pair for both, in a closure: the chunk is at Lua's local limit.
+local melodiousOff, blockerActive = (function()
+  local pass, offPass, offValue, activePass, activeValue = 0, -1, false, -1, false
+  local inPass = false
+  local function off(mode)
+    if mode == true then
+      pass = pass + 1
+      inPass = true
+    elseif mode == "end" then
+      inPass = false
+      return offValue
+    end
+    if inPass and offPass == pass then
+      return offValue
+    end
+    local f = io.open(MELODIOUS_OFF_FILE, "r")
+    offValue = f ~= nil
+    if f then
+      f:close()
+    end
+    offPass = pass
+    return offValue
   end
-  f:close()
-  return true
-end
-
-local function blockerActive()
-  if melodiousOff() then
-    return false
+  local function active()
+    if inPass and activePass == pass then
+      return activeValue
+    end
+    if off() then
+      activeValue = false
+    else
+      local value = readFile(CLOUD_BLOCKER_FILE)
+      activeValue = value ~= nil and string.match(value, "^%s*1[%s]*$") ~= nil
+    end
+    activePass = pass
+    return activeValue
   end
-  local value = readFile(CLOUD_BLOCKER_FILE)
-  return value ~= nil and string.match(value, "^%s*1[%s]*$") ~= nil
-end
+  return off, active
+end)()
 
 local function nextToken()
   tokenCounter = tokenCounter + 1
@@ -6755,7 +6786,7 @@ local function workerLoop()
       loopErrors[key] = nil
     end
   end
-  while not stopRequested and not melodiousOff() do
+  while not stopRequested and not melodiousOff(true) do
     local seeded, seedError = pcall(seedBlankHub)
     reportLoopStep("seedBlankHub", "codexactivity blank hub setup failed:", seeded, seedError)
     -- Once the check has started it never runs again this boot, so a failure
@@ -6803,9 +6834,11 @@ local function workerLoop()
     reportLoopStep("hueIgnored", "codexactivity ignored home-control device sweep failed:", sweptIgnored, sweepError)
     local checked, checkError = pcall(remoteMapRepair.checkDeviceMaps)
     reportLoopStep("deviceMaps", "codexactivity device map check failed:", checked, checkError)
+    melodiousOff("end")
     system.sleep(configReady.pollIntervalMs)
   end
   -- A stopped worker answers no reloads: imports must not read it as ready.
+  melodiousOff("end")
   configReady.clear()
   workerTask = nil
 end
