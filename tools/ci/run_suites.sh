@@ -78,6 +78,8 @@ ir-edit|sh tools/ir-edit-test/run.sh
 pairing-status|sh tools/pairing-status-test/run.sh
 pimento-policy|cc -Wall -Wextra -Werror -I build/kernel6-sprint1/drivers -o $LOGS/pimento_policy_test build/kernel6-sprint1/tests/pimento_policy_test.c && $LOGS/pimento_policy_test
 mtdflash|cc -Wall -Wextra -Werror -o $LOGS/mtdflash_test build/kernel6-sprint1/tests/mtdflash_test.c && $LOGS/mtdflash_test
+k6-loader|cc -Wall -Wextra -Werror -o $LOGS/loader_test build/kernel6-sprint1/tests/loader_test.c && $LOGS/loader_test
+k6-recovery-api|cc -Wall -Wextra -Werror -o $LOGS/recovery_api_test build/kernel6-sprint1/tests/recovery_api_test.c && $LOGS/recovery_api_test
 k6-unlzma|cc -Wall -Wextra -Werror -I build/kernel6-sprint1/initramfs -o $LOGS/unlzma_test build/kernel6-sprint1/tests/unlzma_test.c && $LOGS/unlzma_test
 k6-bluetoothd|sh build/kernel6-sprint1/tests/bluetoothd_wrapper_test.sh
 k6-i2s|cc -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -I build/kernel6-sprint1/tests/host-shim -I build/kernel6-sprint1/drivers -o $LOGS/harmony_i2s_state_test build/kernel6-sprint1/tests/harmony_i2s_state_test.c && $LOGS/harmony_i2s_state_test
