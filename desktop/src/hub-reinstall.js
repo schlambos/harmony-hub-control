@@ -11,6 +11,7 @@
 // starts this passes nothing in and learns only the outcome.
 
 const path = require("node:path");
+const { plainErrorDetail } = require("./plain-errors");
 const { compareVersions, parseVersion, releaseVersionLabel } = require("./updates");
 
 /**
@@ -54,7 +55,7 @@ async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, g
   const cancelled = { ok: false, cancelled: true };
   const fail = async (message, err) => {
     const error = err?.message || String(err);
-    await showMessage({ type: "warning", message, detail: error });
+    await showMessage({ type: "warning", message, detail: plainErrorDetail(error) });
     return { ok: false, error };
   };
 
@@ -185,7 +186,7 @@ async function reinstallHub({ hub, keyPath, keyLabel = keyPath, getHubVersion, g
         `${result.rebooted ? " and the hub restarted" : ""}. It reports Melodious ${result.version || "1.2 or older"}.`,
     });
   } else {
-    await showMessage({ type: "warning", message: "Check the hub", detail: result.message });
+    await showMessage({ type: "warning", message: "Check the hub", detail: plainErrorDetail(result.message) });
   }
   return result;
 }

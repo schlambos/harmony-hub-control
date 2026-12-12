@@ -47,6 +47,7 @@ const {
   swapInto,
 } = require("./self-update");
 const { findHubKey, readLocalHubZip, updateHub } = require("./hub-update");
+const { plainErrorDetail } = require("./plain-errors");
 const { reinstallHub } = require("./hub-reinstall");
 const {
   classifyHubSignals,
@@ -458,12 +459,12 @@ async function updateHubFlow(release) {
     await showMessage({
       type: result.ok ? "info" : "warning",
       message: result.ok ? (result.alreadyCurrent ? "The hub is up to date" : "The hub was updated") : "Check the hub",
-      detail: result.message,
+      detail: plainErrorDetail(result.message),
     });
     return result;
   } catch (err) {
     sendHubStep("");
-    await showMessage({ type: "warning", message: "The hub wasn't updated", detail: err?.message || String(err) });
+    await showMessage({ type: "warning", message: "The hub wasn't updated", detail: plainErrorDetail(err?.message || String(err)) });
     return { ok: false, error: err?.message || String(err) };
   } finally {
     updatingHub = false;
