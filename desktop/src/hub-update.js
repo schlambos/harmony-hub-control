@@ -160,7 +160,7 @@ async function unpackHubZip(zipPath, version) {
   try {
     await run(...unzipCommand(zipPath, dir));
     if (version === null) {
-      const tops = fs.readdirSync(dir).filter((n) => /^melodious-hub-\d+\.\d+\.\d+(?:-rc[1-9]\d*)?$/.test(n) && fs.statSync(path.join(dir, n)).isDirectory());
+      const tops = fs.readdirSync(dir).filter((n) => /^melodious-hub-\d+\.\d+\.\d+(?:-rc[1-9]\d*(?:\.\d+)?)?$/.test(n) && fs.statSync(path.join(dir, n)).isDirectory());
       if (tops.length !== 1) throw new HubUpdateError("That isn't a Melodious hub zip: it has no melodious-hub-<version> folder.");
       version = tops[0].slice("melodious-hub-".length);
     }

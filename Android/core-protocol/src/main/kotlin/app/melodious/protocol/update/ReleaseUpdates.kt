@@ -126,20 +126,34 @@ object GitHubReleases {
     private fun JsonObject.bool(key: String): Boolean = this[key]?.let { runCatching { it.jsonPrimitive.booleanOrNull }.getOrNull() } ?: false
 }
 
-data class ReleaseVersion(val major: Int, val minor: Int, val patch: Int, val rc: Int? = null) : Comparable<ReleaseVersion> {
+data class ReleaseVersion(
+    val major: Int,
+    val minor: Int,
+    val patch: Int,
+    val rc: Int? = null,
+    /** Fix release of a candidate: 2.6.0-rc2.1 is rc 2, fix 1. No suffix means 0. */
+    val rcFix: Int = 0,
+) : Comparable<ReleaseVersion> {
     override fun compareTo(other: ReleaseVersion): Int =
         compareValuesBy(this, other, ReleaseVersion::major, ReleaseVersion::minor, ReleaseVersion::patch,
-            { it.rc == null }, ReleaseVersion::rc)
+            { it.rc == null }, ReleaseVersion::rc, ReleaseVersion::rcFix)
 
-    override fun toString() = "$major.$minor.$patch" + (rc?.let { "-rc$it" } ?: "")
+    override fun toString() = "$major.$minor.$patch" +
+        (rc?.let { "-rc$it" + if (rcFix > 0) ".$rcFix" else "" } ?: "")
 
     companion object {
-        private val PATTERN = Regex("""^(\d+)\.(\d+)\.(\d+)(?:-rc([1-9]\d*))?$""")
+        private val PATTERN = Regex("""^(\d+)\.(\d+)\.(\d+)(?:-rc([1-9]\d*)(?:\.(\d+))?)?$""")
         fun parse(value: String?): ReleaseVersion? {
             val m = PATTERN.matchEntire(value?.trim().orEmpty()) ?: return null
             return runCatching {
-                val (major, minor, patch, rc) = m.destructured
-                ReleaseVersion(major.toInt(), minor.toInt(), patch.toInt(), rc.takeIf { it.isNotEmpty() }?.toInt())
+                val (major, minor, patch, rc, rcFix) = m.destructured
+                ReleaseVersion(
+                    major.toInt(),
+                    minor.toInt(),
+                    patch.toInt(),
+                    rc.takeIf { it.isNotEmpty() }?.toInt(),
+                    rcFix.takeIf { it.isNotEmpty() }?.toInt() ?: 0,
+                )
             }.getOrNull()
         }
     }

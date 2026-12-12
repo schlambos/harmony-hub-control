@@ -28,6 +28,23 @@ pre-release. The desktop and Android update checks only offer stable releases.
 Testers download the candidate directly. After rc1, later candidates contain
 bug fixes only.
 
+A fix to a candidate that only touches some platforms may use
+`v<version>-rc<N>.<fix>` (for example `v2.6.0-rc2.1`). The version is still a
+pre-release: `2.6.0-rc2` < `2.6.0-rc2.1` < `2.6.0-rc3` < `2.6.0`. Unchanged
+apps are attached under their own version, so an app on rc2 is not offered the
+rc2 APK again from the rc2.1 release.
+
+For such a release, give the manifest each app's own version (repeatable):
+
+```sh
+python3 tools/releases/release.py manifest <folder> --version 2.6.0-rc2.1 \
+  --min-hub <oldest hub the apps support> \
+  --platform-version android=2.6.0-rc2 --platform-version ios=2.6.0-rc2
+```
+
+`melodious-update.json` then carries `versions` for all four platforms, the
+APK's own versionCode, and the rc2 APK's file name.
+
 ## Each release
 
 1. **Build the assets** into one folder:
