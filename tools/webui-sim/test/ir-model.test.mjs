@@ -31,6 +31,7 @@ import {
   touchScreenKeyRows,
   touchScreenState,
   withoutDeviceMaps,
+  withoutDeviceReferences,
 } from "../public/js/views/ir-model.js";
 
 describe("device remote screen keys", () => {
@@ -565,29 +566,192 @@ const USAGE_CONFIG = {
 
 describe("deviceUsage", () => {
   it("names the activities that use a device and counts its own maps", () => {
-    assert.deepEqual(deviceUsage(USAGE_CONFIG, "1"), { uses: ['activity "Watch TV"'], ownMaps: 1 });
-    assert.deepEqual(deviceUsage(USAGE_CONFIG, 3), { uses: ['activity "Music"'], ownMaps: 0 });
+    assert.deepEqual(deviceUsage(USAGE_CONFIG, "1"), {
+      uses: ['activity "Watch TV" (a device role)', 'a button in activity "Watch TV"'],
+      ownMaps: 1,
+      cleanable: [],
+    });
+    /* Device 3's function-map entry is an on-screen function, not a role:
+       it no longer blocks on its own (it is cleaned up with the delete). */
+    assert.deepEqual(deviceUsage(USAGE_CONFIG, 3), {
+      uses: ['activity "Music" (a device role)'],
+      ownMaps: 0,
+      cleanable: ['on-screen functions of activity "Music"'],
+    });
   });
 
   it("reports the remote's home screen and other devices' screens", () => {
-    assert.deepEqual(deviceUsage(USAGE_CONFIG, 4), { uses: ["the remote's home screen"], ownMaps: 0 });
-    assert.deepEqual(deviceUsage(USAGE_CONFIG, 7), { uses: ['the device screen of "Receiver"'], ownMaps: 0 });
+    assert.deepEqual(deviceUsage(USAGE_CONFIG, 4), {
+      uses: ["a button on the remote's home screen"],
+      ownMaps: 0,
+      cleanable: [],
+    });
+    assert.deepEqual(deviceUsage(USAGE_CONFIG, 7), {
+      uses: ['a button on the device screen of "Receiver"'],
+      ownMaps: 0,
+      cleanable: [],
+    });
   });
 
   it("treats a device named only by its own maps as free to delete", () => {
-    assert.deepEqual(deviceUsage(USAGE_CONFIG, 5), { uses: [], ownMaps: 2 });
-    assert.deepEqual(deviceUsage(USAGE_CONFIG, 99), { uses: [], ownMaps: 0 });
+    assert.deepEqual(deviceUsage(USAGE_CONFIG, 5), { uses: [], ownMaps: 2, cleanable: [] });
+    assert.deepEqual(deviceUsage(USAGE_CONFIG, 99), { uses: [], ownMaps: 0, cleanable: [] });
   });
 
   it("matches ids exactly", () => {
     const config = { activityList: { Activities: [{ "Id-": 1, Name: "A", Roles: [{ "DeviceId-": 55 }] }] } };
-    assert.deepEqual(deviceUsage(config, 5), { uses: [], ownMaps: 0 });
+    assert.deepEqual(deviceUsage(config, 5), { uses: [], ownMaps: 0, cleanable: [] });
   });
 
   it("finds a role use and the device's own screen in the sim fixture", () => {
     const usage = deviceUsage(FIXTURE, 65521940);
-    assert.ok(usage.uses.includes('activity "Smart TV"'));
+    assert.ok(usage.uses.some((u) => u.startsWith('activity "Smart TV"')), usage.uses.join("; "));
     assert.equal(usage.ownMaps, 1);
+  });
+
+  /* #469: references the editors do not show (or cannot remove) must not
+     block the delete as if they were roles or buttons. */
+  it("classifies start/end steps as cleanable, not as a use", () => {
+    const config = {
+      activityList: { Activities: [{
+        "Id-": 10, Name: "Watch TV", Roles: [{ "DeviceId-": 2 }],
+        EnterActions: [
+          { __type: "CommandActivityAction", ActionOrder: 0, "DeviceId-": 9, CommandName: "PowerOn" },
+          { __type: "DelayActivityAction", ActionOrder: 1, Duration: 1 },
+        ],
+        LeaveActions: [{ __type: "CommandActivityAction", ActionOrder: 0, "DeviceId-": 9, CommandName: "PowerOff" }],
+      }] },
+    };
+    const usage = deviceUsage(config, 9);
+    assert.deepEqual(usage.uses, []);
+    assert.deepEqual(usage.cleanable, ['start/end steps of activity "Watch TV"']);
+  });
+
+  it("classifies sequence steps in activity and root maps as cleanable", () => {
+    const config = {
+      activityList: { Activities: [{ "Id-": 10, Name: "Watch TV", Roles: [] }] },
+      mapList: { ButtonMaps: [
+        { ButtonMapIdentifier: "16422Activity10", "ActivityId-": 10, Buttons: [],
+          Sequences: [{ SequenceId: 1, Name: "Power", Actions: [{ __type: "ButtonCommandAction", "DeviceId-": 9, CommandName: "PowerOn" }] }] },
+        { ButtonMapIdentifier: "16422Root", Buttons: [],
+          Sequences: [{ SequenceId: 2, Name: "Lights", Actions: [{ __type: "ButtonCommandAction", "DeviceId-": 9, CommandName: "On" }] }] },
+      ] },
+    };
+    const usage = deviceUsage(config, 9);
+    assert.deepEqual(usage.uses, []);
+    assert.deepEqual(usage.cleanable, [
+      'sequence steps in activity "Watch TV"',
+      "sequence steps on the remote's home screen",
+    ]);
+  });
+
+  it("classifies activity function-map entries as cleanable", () => {
+    const config = {
+      activityList: { Activities: [{ "Id-": 10, Name: "Watch TV", Roles: [] }] },
+      functionList: { FunctionMaps: [
+        { __type: "ActivityFunctionMap", "ActivityId-": 10,
+          FunctionGroups: [{ Functions: [{ "DeviceId-": 9, Name: "Power" }, { "DeviceId-": 2, Name: "Vol" }] }] },
+      ] },
+    };
+    const usage = deviceUsage(config, 9);
+    assert.deepEqual(usage.uses, []);
+    assert.deepEqual(usage.cleanable, ['on-screen functions of activity "Watch TV"']);
+  });
+
+  it("still names a sequence step on another device's screen as a use", () => {
+    const config = {
+      deviceList: { DevicesWithFeatures: [{ Device: { "Id-": 6, Name: "Receiver" } }] },
+      mapList: { ButtonMaps: [
+        { ButtonMapIdentifier: "16417Device6", "DeviceId-": 6, Buttons: [],
+          Sequences: [{ SequenceId: 1, Name: "All power", Actions: [{ __type: "ButtonCommandAction", "DeviceId-": 9, CommandName: "PowerOn" }] }] },
+      ] },
+    };
+    const usage = deviceUsage(config, 9);
+    assert.deepEqual(usage.uses, ['the device screen of "Receiver"']);
+    assert.deepEqual(usage.cleanable, []);
+  });
+
+  it("names home-control buttons plainly, on the home screen and in an activity", () => {
+    const homeButton = (key, deviceId) => ({
+      __type: "HardRemoteButton", ButtonKey: key,
+      ButtonAction: { __type: "ButtonCommandAction", "DeviceId-": deviceId, CommandName: "On" },
+    });
+    const config = {
+      activityList: { Activities: [{ "Id-": 10, Name: "Watch TV", Roles: [] }] },
+      mapList: { ButtonMaps: [
+        { ButtonMapIdentifier: "16422Root", Buttons: [homeButton("Ha1", 9)] },
+        { ButtonMapIdentifier: "16422Activity10", "ActivityId-": 10, Buttons: [homeButton("Ha2", 8)] },
+      ] },
+    };
+    assert.deepEqual(deviceUsage(config, 9).uses, ["a home-control button on the remote's home screen"]);
+    assert.deepEqual(deviceUsage(config, 8).uses, ['a home-control button in activity "Watch TV"']);
+  });
+
+  it("names a display role as the power/input role", () => {
+    const config = {
+      activityList: { Activities: [{
+        "Id-": 10, Name: "Watch TV",
+        Roles: [{ __type: "DisplayActivityRole", "DeviceId-": 9 }],
+      }] },
+    };
+    assert.deepEqual(deviceUsage(config, 9).uses, ['activity "Watch TV" (display role)']);
+  });
+});
+
+describe("withoutDeviceReferences", () => {
+  const config = () => structuredClone({
+    activityList: { Activities: [{
+      "Id-": 10, Name: "Watch TV",
+      Roles: [{ __type: "DisplayActivityRole", "DeviceId-": 2 }],
+      EnterActions: [
+        { __type: "CommandActivityAction", ActionOrder: 0, "DeviceId-": 9, CommandName: "PowerOn" },
+        { __type: "DelayActivityAction", ActionOrder: 1, Duration: 2 },
+        { __type: "CommandActivityAction", ActionOrder: 2, "DeviceId-": 2, CommandName: "Input" },
+      ],
+      LeaveActions: [{ __type: "CommandActivityAction", ActionOrder: 0, "DeviceId-": 9, CommandName: "PowerOff" }],
+    }] },
+    mapList: { Extra: "kept", ButtonMaps: [
+      { ButtonMapIdentifier: "16417Device9", "DeviceId-": 9, Buttons: [{ ButtonAction: { "DeviceId-": 9 } }] },
+      { ButtonMapIdentifier: "16422Activity10", "ActivityId-": 10, Buttons: [],
+        Sequences: [{ SequenceId: 1, Name: "Power", Actions: [
+          { __type: "ButtonCommandAction", "DeviceId-": 9, CommandName: "PowerOn" },
+          { __type: "ButtonDelayAction", Duration: 1, Order: 1 },
+        ] }] },
+    ] },
+    functionList: { FunctionMaps: [
+      { __type: "ActivityFunctionMap", "ActivityId-": 10, FunctionGroups: [{ Functions: [{ "DeviceId-": 9 }, { "DeviceId-": 2 }] }] },
+      { __type: "DeviceFunctionMap", "DeviceId-": 9, FunctionGroups: [] },
+    ] },
+  });
+
+  it("strips steps, sequence steps and functions and drops the device's own maps", () => {
+    const cfg = config();
+    const { activityList, mapList, functionList } = withoutDeviceReferences(cfg, 9);
+    const activity = activityList.Activities[0];
+    assert.deepEqual(activity.EnterActions, [
+      { __type: "DelayActivityAction", ActionOrder: 0, Duration: 2 },
+      { __type: "CommandActivityAction", ActionOrder: 1, "DeviceId-": 2, CommandName: "Input" },
+    ]);
+    assert.deepEqual(activity.LeaveActions, []);
+    /* A real role use is not stripped here: the delete is blocked first. */
+    assert.deepEqual(activity.Roles, [{ __type: "DisplayActivityRole", "DeviceId-": 2 }]);
+    assert.deepEqual(mapList.ButtonMaps.map((m) => m.ButtonMapIdentifier), ["16422Activity10"]);
+    assert.deepEqual(mapList.ButtonMaps[0].Sequences[0].Actions, [{ __type: "ButtonDelayAction", Duration: 1, Order: 1 }]);
+    assert.equal(mapList.Extra, "kept");
+    assert.deepEqual(functionList.FunctionMaps, [
+      { __type: "ActivityFunctionMap", "ActivityId-": 10, FunctionGroups: [{ Functions: [{ "DeviceId-": 2 }] }] },
+    ]);
+    /* The input config is untouched. */
+    assert.equal(cfg.activityList.Activities[0].EnterActions.length, 3);
+    assert.equal(cfg.mapList.ButtonMaps.length, 2);
+  });
+
+  it("leaves a config with no such references unchanged in content", () => {
+    const cfg = config();
+    const stripped = withoutDeviceReferences(cfg, 42);
+    assert.deepEqual(
+      JSON.stringify([stripped.activityList, stripped.mapList, stripped.functionList]),
+      JSON.stringify([cfg.activityList, cfg.mapList, cfg.functionList]));
   });
 });
 
