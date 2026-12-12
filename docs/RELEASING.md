@@ -6,6 +6,7 @@ A release is a GitHub release `v<version>` ("Melodious <major.minor>") with:
 - the four macOS files;
 - the two Windows files (unsigned);
 - the unsigned iOS / iPadOS IPA, `melodious-ios-<v>.ipa` (experimental, sideload-only; see [IOS_APP.md](IOS_APP.md));
+- `dropbearmulti`, the pinned MIPS Dropbear, as its own asset (never inside another download; see [ANTIVIRUS.md](ANTIVIRUS.md));
 - BusyBox's upstream source tarball, `busybox-<version>.tar.bz2` (hub releases);
 - the GPL-2.0 hub kernel source archive, `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` (hub releases shipping `asix.ko`; see `third_party/linux-2.6.31-harmony/README.md`);
 - `melodious-update.json`;
@@ -57,11 +58,16 @@ APK's own versionCode, and the rc2 APK's file name.
 
      ```sh
      git archive --format=zip --prefix="melodious-hub-$v/" -o "$folder/melodious-hub-$v.zip" HEAD \
-       Install_Harmony_Control.cmd install_webui.py install_webui.ps1 \
+       Install_Harmony_Control.cmd install_webui.py install_webui.ps1 dropbear_source.py \
        payload/bin payload/helpers payload/activity payload/mqtt payload/scripts payload/androidtv payload/modules \
        LICENSE third_party/busybox-1.37.0 build/build_harmony_tools_kali.sh \
-       build/busybox-zig-cc.sh build/busybox-zig-ar.sh build/discard-mips-pdr.ld
+       build/busybox-zig-cc.sh build/busybox-zig-ar.sh build/discard-mips-pdr.ld \
+       ':(exclude)payload/bin/dropbearmulti'
      ```
+
+     The exclusion keeps Dropbear out of the hub zip: it goes out as the
+     release's own `dropbearmulti` asset, and the installers fetch it only
+     when a hub needs it. `release.py` fails if the zip still contains it.
    - the owner signs the APK with `apksigner` → `melodious-<v>.apk`;
    - `Melodious-<v>-{arm64,x64}.{dmg,zip}`;
    - `Melodious-<v>-win-x64-setup.exe` and `Melodious-<v>-win-x64.zip`, from
@@ -80,7 +86,10 @@ APK's own versionCode, and the rc2 APK's file name.
      pinned SHA-256 are in `third_party/linux-2.6.31-harmony/README.md`), so
      the complete corresponding kernel source is attached beside the binary;
    - `melodious-ios-<v>.ipa`, built on macOS with Xcode via
-     `./ios/build-ipa.sh` (unsigned sideload IPA; see [IOS_APP.md](IOS_APP.md)).
+     `./ios/build-ipa.sh` (unsigned sideload IPA; see [IOS_APP.md](IOS_APP.md));
+   - `dropbearmulti`: copy `payload/bin/dropbearmulti` (the pinned build,
+     `build/pins/dropbearmulti`) into the folder unchanged. Do not rebuild it
+     for the release; `release.py` checks its SHA-256 and size against the pin.
 2. **Write the manifest and checksums** (the agent runs this):
 
    ```sh
@@ -104,7 +113,9 @@ APK's own versionCode, and the rc2 APK's file name.
 
    It also checks:
    - the APK is signed with the release key;
-   - the hub zip's `MANIFEST.txt` matches its binaries;
+   - the hub zip's `MANIFEST.txt` matches its binaries, and the zip does not
+     contain `payload/bin/dropbearmulti` (it is the separate release asset);
+   - `dropbearmulti` is in the folder and matches the pin;
    - every payload file has a known destination;
    - the hub zip carries the installers' flash probe,
      `payload/helpers/codex_flash_free`. Add `payload/helpers` to the

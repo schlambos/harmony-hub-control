@@ -44,6 +44,7 @@ const {
   isMachOFile,
   collectMachOFiles,
   signMachOFiles,
+  REQUIRED_WIZARD_RESOURCES,
 } = require("../scripts/after-pack.js");
 
 test("wizard and Connect copy never assume a Mac", () => {
@@ -58,8 +59,9 @@ test("wizard availability enables supported source platforms and complete Window
   const bundledSet = new Set([
     `${macRes}/wizard-python/bin/python3`,
     `${macRes}/hub-root/wizard_bridge.py`,
-    `${macRes}/hub-root/dropbearmulti`,
+    `${macRes}/hub-root/dropbear_source.py`,
     `${macRes}/installer/install_webui.py`,
+    `${macRes}/installer/dropbear_source.py`,
     `${macRes}/installer/payload/helpers/codex_flash_free`,
     `${macRes}/installer/payload/helpers/hal_multiremote_patch.json`,
     `${macRes}/installer/payload/helpers/hal_remotes_patch.json`,
@@ -85,7 +87,7 @@ test("wizard availability enables supported source platforms and complete Window
       isPackaged: true,
       platform: "darwin",
       resourcesPath: macRes,
-      existsSync: (p) => bundledSet.has(p) && !p.endsWith("dropbearmulti"),
+      existsSync: (p) => bundledSet.has(p) && !p.endsWith("dropbear_source.py"),
     }),
     false
   );
@@ -276,6 +278,7 @@ test("resolvePythonExecutable, bridge/installer packaged resource resolvers, and
   assert.deepEqual(resolveInstallerPaths({ platform: "win32", isPackaged: true, resourcesPath: winRes }), {
     installerScriptPath: `${winRes}\\installer\\install_webui.py`,
     helpersDirPath: `${winRes}\\installer\\payload\\helpers`,
+    dropbearSourcePath: `${winRes}\\installer\\dropbear_source.py`,
   });
   assert.equal(
     resolvePythonExecutable({
@@ -350,6 +353,7 @@ test("resolvePythonExecutable, bridge/installer packaged resource resolvers, and
     {
       installerScriptPath: `${macRes}/installer/install_webui.py`,
       helpersDirPath: `${macRes}/installer/payload/helpers`,
+      dropbearSourcePath: `${macRes}/installer/dropbear_source.py`,
     }
   );
   assert.deepEqual(
@@ -362,6 +366,7 @@ test("resolvePythonExecutable, bridge/installer packaged resource resolvers, and
     {
       installerScriptPath: "/repo/install_webui.py",
       helpersDirPath: "/repo/payload/helpers",
+      dropbearSourcePath: "/repo/dropbear_source.py",
     }
   );
 
@@ -391,6 +396,22 @@ test("resolvePythonExecutable, bridge/installer packaged resource resolvers, and
   assert.equal(windowsEnv.SystemRoot, "C:\\Windows");
   assert.equal(windowsEnv.Path, "C:\\Windows\\System32\\OpenSSH");
   assert.equal(windowsEnv.PYTHONPATH, undefined);
+});
+
+test("packaging never bundles Dropbear, and rooting fetches the app's release", () => {
+  const yml = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../electron-builder.yml"), "utf8");
+  assert.equal((yml.match(/- "!dropbearmulti"/g) || []).length, 2, "both hub-root extraResources exclude it");
+  assert.equal((yml.match(/to: hub-root\/dropbear_source\.py/g) || []).length, 2, "the fetcher ships beside the root tool");
+  assert.ok(!REQUIRED_WIZARD_RESOURCES.some((parts) => parts.includes("dropbearmulti")));
+  const args = buildBridgeArgs({
+    action: "lan-root-xmpp",
+    confirmAction: "lan-root-xmpp",
+    host: "192.168.0.123",
+    dropbearRelease: "desktop-v2.6.0",
+  });
+  assert.ok(args.includes("--dropbear-release"));
+  assert.equal(args[args.indexOf("--dropbear-release") + 1], "desktop-v2.6.0");
 });
 
 test("after-pack.js detects Mach-O binaries/dylibs/.so and skips ELF MIPS binaries (dropbearmulti, codex_flash_free), scripts, and symlinks", () => {
@@ -1051,6 +1072,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
         capturedArgs = args;
         inspectedWorkspace = {
           hasInstaller: fs.existsSync(path.join(opts.cwd, "install_webui.py")),
+          hasDropbearSource: fs.existsSync(path.join(opts.cwd, "dropbear_source.py")),
           hasWebuiBin: fs.existsSync(path.join(opts.cwd, "payload", "bin", "codex_webui")),
           hasManifest: fs.existsSync(path.join(opts.cwd, "payload", "bin", "MANIFEST.txt")),
           hasFlashFree: fs.existsSync(path.join(opts.cwd, "payload", "helpers", "codex_flash_free")),
@@ -1090,6 +1112,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
     assert.equal(probeCalls, 2);
     assert.deepEqual(inspectedWorkspace, {
       hasInstaller: true,
+      hasDropbearSource: true,
       hasWebuiBin: true,
       hasManifest: true,
       hasFlashFree: true,
@@ -1100,6 +1123,8 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
     assert.deepEqual(capturedArgs.slice(0, 2), ["-u", "-B"]);
     assert.ok(capturedArgs.includes("--mqtt-disabled"));
     assert.ok(capturedArgs.includes("--remove-root-tool-leftovers"));
+    assert.ok(capturedArgs.includes("--dropbear-release"));
+    assert.equal(capturedArgs[capturedArgs.indexOf("--dropbear-release") + 1], "v2.1.0");
     assert.ok(!capturedArgs.includes("--preflight-only"));
     assert.ok(events.some((e) => e.type === "step" && e.phase === "Checking SSH"));
     assert.ok(events.some((e) => e.type === "progress" && e.verdict === "ALLOWED"));

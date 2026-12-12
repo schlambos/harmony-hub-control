@@ -33,6 +33,14 @@ REPOSITORY_ID = 1313194597
 REPOSITORY_NAMES = ("schlambos/harmony-hub-control", "schlambos/Melodious")
 RELEASES_URL = f"https://api.github.com/repositories/{REPOSITORY_ID}/releases?per_page=20"
 HUB_BREADCRUMB = "payload/scripts/codex_breadcrumb.sh"
+# The pinned MIPS Dropbear, attached beside each release instead of shipped
+# inside the installers and hub zip. The pin is the one the build script
+# checks against; the shipped clients carry the same SHA-256 and refuse a
+# mismatch (dropbear_source.py, install_webui.ps1, desktop/src/hub-update.js).
+DROPBEAR_ASSET = "dropbearmulti"
+DROPBEAR_PIN_FILE = ROOT / "build" / "pins" / "dropbearmulti"
+# Any of these inside a downloadable asset is the antivirus false positive.
+DROPBEAR_INSIDE = ("payload/bin/dropbearmulti", "tools/hub-root/dropbearmulti")
 
 # Certificate SHA-256 of the Android release key (~/.android/melodious-release.jks).
 ANDROID_RELEASE_CERT = "b22158748f5948aedfea119219a95968aa8b877372d8dd1e16da200c6eec52da"
@@ -53,7 +61,10 @@ HUB_FILES = {
     "payload/mqtt/codexmqtt.lua": ("/pkg/codexmqtt/codexmqtt.lua", "644", 2),
     "payload/bin/codex_portal": ("/data/codex/bin/codex_portal", "755", 3),
     "payload/bin/codex_dhcpd": ("/data/codex/bin/codex_dhcpd", "755", 3),
-    "payload/bin/dropbearmulti": ("/data/codex/bin/dropbearmulti", "755", 3),
+    # Dropbear is NOT in the hub zip: antivirus products quarantine it there.
+    # It ships as the release asset DROPBEAR_ASSET, fetched in memory only
+    # when a hub needs it (dropbear_source.py). release_assets() and
+    # check_dropbear_asset() enforce that.
     "payload/bin/busybox-extra": ("/data/codex/bin/busybox-extra", "755", 3),
     "payload/scripts/dropbear": ("/usr/sbin/dropbear", "755", 3),
     "payload/scripts/dropbearkey": ("/usr/sbin/dropbearkey", "755", 3),
@@ -100,6 +111,48 @@ RELEASE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:-rc[1-9]\d*(?:\.\d+)?)?")
 
 class ReleaseError(Exception):
     pass
+
+
+def dropbear_pin() -> tuple[str, int]:
+    """(SHA-256, size) from build/pins/dropbearmulti."""
+    text = DROPBEAR_PIN_FILE.read_text()
+    sha = re.search(r"^SHA256=([0-9a-f]{64})$", text, re.M)
+    size = re.search(r"^SIZE=([0-9]+)$", text, re.M)
+    if not sha or not size:
+        raise ReleaseError(f"{DROPBEAR_PIN_FILE}: expected SHA256= and SIZE= lines")
+    return sha.group(1), int(size.group(1))
+
+
+def check_no_dropbear_entries(folder: Path, names: list[str]) -> None:
+    """No downloadable zip may carry the file: its entry name gives it away."""
+    for name in names:
+        path = folder / name
+        if not path.is_file() or not zipfile.is_zipfile(path):
+            continue
+        with zipfile.ZipFile(path) as z:
+            hits = [n for n in z.namelist() if n.rsplit("/", 1)[-1] == DROPBEAR_ASSET]
+        if hits:
+            raise ReleaseError(
+                f"{name} contains {hits[0]}. Dropbear must be the release's separate asset, "
+                "never inside a download (antivirus products quarantine it there)."
+            )
+
+
+def check_dropbear_asset(folder: Path) -> None:
+    """The release's own dropbearmulti must be present and be the pinned build."""
+    path = folder / DROPBEAR_ASSET
+    if not path.is_file():
+        raise ReleaseError(
+            f"missing asset {DROPBEAR_ASSET} in {folder}: each release carries the pinned "
+            "Dropbear separately (see docs/RELEASING.md); it is never inside a download"
+        )
+    sha, size = dropbear_pin()
+    data = path.read_bytes()
+    if len(data) != size or sha256_bytes(data) != sha:
+        raise ReleaseError(
+            f"{DROPBEAR_ASSET}: SHA-256 differs from the pin in {DROPBEAR_PIN_FILE} "
+            "(copy the pinned build; do not rebuild it for the release)"
+        )
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -175,7 +228,8 @@ def check_source_assets(folder: Path, sources: dict[str, str]) -> None:
 def release_assets(folder: Path, series: str, version: str,
                   platform_versions: dict[str, str] | None = None) -> list[str]:
     """Every asset SHA256SUMS.txt covers, apart from the manifest."""
-    return ordered_assets(series, version, platform_versions) + sorted(source_assets(folder, series, version))
+    return ordered_assets(series, version, platform_versions) + [DROPBEAR_ASSET] + sorted(
+        source_assets(folder, series, version))
 
 
 def ordered_assets(series: str, version: str, platform_versions: dict[str, str] | None = None) -> list[str]:
@@ -193,7 +247,10 @@ def ordered_assets(series: str, version: str, platform_versions: dict[str, str] 
 # ---------------------------------------------------------------- hub zip
 
 def hub_zip_files(zip_path: Path, version: str) -> tuple[list[dict], str]:
-    """Per-file entries for the hub payload, and the commit in the zip comment."""
+    """Per-file entries for the hub payload, and the commit in the zip comment.
+
+    Fails if the zip carries Dropbear: the hub downloads it as its own release
+    asset, so no downloadable package contains the file antivirus flags."""
     top = f"melodious-hub-{version}/"
     files = []
     seen = set()
@@ -204,6 +261,12 @@ def hub_zip_files(zip_path: Path, version: str) -> tuple[list[dict], str]:
             if not info.filename.startswith(top):
                 raise ReleaseError(f"{zip_path.name}: {info.filename} is outside {top}")
             rel = info.filename[len(top):]
+            if rel in DROPBEAR_INSIDE:
+                raise ReleaseError(
+                    f"{zip_path.name}: {rel} is inside this download. Dropbear must be attached as "
+                    f"the release asset {DROPBEAR_ASSET}, fetched in memory when a hub needs it "
+                    "(antivirus products quarantine it inside downloads)."
+                )
             if rel in HUB_GPL_SOURCE or (BUSYBOX_SOURCE_DIR.match(rel) and not info.is_dir()):
                 contents[rel] = z.read(info)
                 continue
@@ -316,6 +379,8 @@ def build_manifest(folder: Path, series: str, version: str, min_hub: str | None,
     for name in ordered_assets(series, version, platform_versions):
         if not (folder / name).is_file():
             raise ReleaseError(f"missing asset {name} in {folder}")
+    check_dropbear_asset(folder)
+    check_no_dropbear_entries(folder, ordered_assets(series, version, platform_versions))
     manifest = {
         "schema": SCHEMA,
         "product": "melodious",

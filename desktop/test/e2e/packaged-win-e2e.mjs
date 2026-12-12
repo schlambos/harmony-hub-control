@@ -39,13 +39,15 @@ const skip = process.platform !== "win32" ? "Windows only" : !fs.existsSync(EXE)
 
 test("packaged Melodious for Windows: contents, launch against webui-sim, catalog bridge", { timeout: 120_000, skip }, async () => {
   const resources = path.join(APP_DIR, "resources");
+  // Dropbear is never bundled (antivirus quarantines it in downloads): the
+  // app bundles dropbear_source.py and fetches the pinned build in memory.
   for (const file of [
     "wizard-python/python.exe", "wizard-python/python312.zip", "wizard-python/LICENSE.txt",
-    "hub-root/wizard_bridge.py", "hub-root/dropbearmulti", "installer/install_webui.py",
+    "hub-root/wizard_bridge.py", "hub-root/dropbear_source.py", "installer/install_webui.py", "installer/dropbear_source.py",
     "installer/payload/helpers/codex_flash_free", "installer/payload/helpers/hal_multiremote_patch.json",
     "installer/payload/helpers/hal_remotes_patch.json",
   ]) assert.ok(fs.existsSync(path.join(resources, file)), `bundled ${file}`);
-  for (const file of ["hub-root/.venv", "hub-root/tests", "hub-root/.github", "hub-root/__pycache__", "hub-root/harmony_hub_id.json"]) {
+  for (const file of ["hub-root/.venv", "hub-root/tests", "hub-root/.github", "hub-root/__pycache__", "hub-root/harmony_hub_id.json", "hub-root/dropbearmulti"]) {
     assert.equal(fs.existsSync(path.join(resources, file)), false, `excluded ${file}`);
   }
   const cleanEnv = { ...process.env };

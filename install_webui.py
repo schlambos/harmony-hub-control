@@ -91,6 +91,12 @@ import time
 import zlib
 from pathlib import Path
 
+try:
+    import dropbear_source
+except ImportError:  # a source checkout: the module is at the repository root
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import dropbear_source
+
 
 ROOT = Path(__file__).resolve().parent
 PAYLOAD = ROOT / "payload"
@@ -163,6 +169,9 @@ USB_NET_MODULES_DIR = "/data/codex/modules/usb-net/"
 # (DROPBEAR_BUILDS), and its staging folders hold about 0.5 MB of base64
 # chunks each.
 DROPBEAR_DEST = "/data/codex/bin/dropbearmulti"
+# The pinned build's MD5 (the SHA-256 and size are in dropbear_source.py):
+# enough to plan the install and compare with the hub without downloading it.
+DROPBEAR_PIN_MD5 = "ceabc15471be6f67f1e13fccd20a9508"
 ROOT_TOOL_DROPBEAR = "/data/rootssh/bin/dropbearmulti"
 ROOT_TOOL_FILES = ["/data/rootssh/bin/dropbearmulti", "/data/rootssh/bin/dropbear", "/data/rootssh/bin/dropbearkey"]
 ROOT_TOOL_STAGE_RE = re.compile(r"^/data/codexssh_[A-Za-z0-9_]+_stage$")
@@ -283,7 +292,7 @@ BACKUP_ROOTS = [RESOURCE_BACKUP_ROOT, HANDOFF_ROOT, "/data/codex/update-backups"
 # only an explicit setting installs, and the manifest itself. Anything else
 # there is stale only when the hub's own MANIFEST.txt (left by an earlier
 # Melodious install) records it with the MD5 the file still has.
-MANAGED_BIN_FILES = {"dropbear", "dropbearkey", "hal_multiremote", "hal_remotes", "MANIFEST.txt"}
+MANAGED_BIN_FILES = {"dropbear", "dropbearkey", "dropbearmulti", "hal_multiremote", "hal_remotes", "MANIFEST.txt"}
 BIN_DIR = "/data/codex/bin"
 # Read-only scan; its VALUE is the parsed stdout, not its exit code. On a freshly
 # erased hub /data/codex/bin is empty, so the `for` glob stays literal and its
@@ -724,6 +733,18 @@ PLAIN_ERRORS = [
         r"Invalid Hub ID|Hub ID is required|Hub ID[^\n]*(missing|not found|required)|no Hub ID|hub_id[^\n]*(missing|required|not found)",
         "The hub has no valid Hub ID, so Melodious cannot address it.",
         "Run the root tool again so it writes the Hub ID, or pass the numeric Hub ID that the root tool printed. Do not guess the Hub ID.",
+    ),
+    (
+        "dropbear_download",
+        r"Couldn't download the Dropbear|no Dropbear SSH server to download",
+        "Melodious could not download the small SSH server the hub needs.",
+        "Check this computer's internet connection, then try again. If it stays offline, choose a local dropbearmulti file instead.",
+    ),
+    (
+        "dropbear_checksum",
+        r"Dropbear SSH server[^\n]*SHA-256 mismatch|not the build Melodious ships",
+        "The SSH server file Melodious received is not the build it expects, so it was not used.",
+        "Download Melodious again from GitHub, or choose a local dropbearmulti file instead.",
     ),
     (
         "timeout",
@@ -1722,6 +1743,18 @@ def flash_estimate(data: bytes, name: str) -> int:
     return total
 
 
+def flash_estimate_size(size: int, name: str) -> int:
+    """A safe upper bound for a file of `size` bytes: every page stored raw.
+
+    Used for the pinned Dropbear before its bytes are fetched; jffs2 never
+    takes more than this, so capacity planning stays conservative."""
+    total = (JFFS2_DIRENT_HEADER + len(name.encode("utf-8")) + 3) & ~3
+    for _start in range(0, size, JFFS2_PAGE):
+        page = min(JFFS2_PAGE, size - _start)
+        total += (JFFS2_NODE_HEADER + page + 3) & ~3
+    return total
+
+
 def free_old_copy_command(dest: str) -> str:
     """Hub shell for tier 2: stop what runs `dest`, then empty it (see
     Installer.free_old_copy). Prints "emptied" once the file is empty."""
@@ -1778,6 +1811,10 @@ class Candidate:
         sensitive: bool = False,
         condition: str = "always",
         blob: bytes | None = None,
+        loader=None,
+        expected_md5: str = "",
+        expected_size: int = 0,
+        expected_flash: int = 0,
     ) -> None:
         self.dest = dest
         self.mode = mode
@@ -1785,6 +1822,10 @@ class Candidate:
         self.local = local
         self.text = text
         self.blob = blob  # bytes built at install time (the multi-remote hal)
+        self.loader = loader  # fetched at upload time, in memory (Dropbear)
+        self.expected_md5 = expected_md5  # known without downloading (Dropbear)
+        self.expected_size = expected_size
+        self.expected_flash = expected_flash
         self.sensitive = sensitive
         self.condition = condition  # always | if-missing
         self.bytes = 0
@@ -1798,15 +1839,29 @@ class Candidate:
         self.link_md5 = ""
         self.link_bytes = 0
         self.linked = False  # phase 1 linked it rather than copying the payload
+        self.staged = False  # its bytes are in the staging tree
 
     def data(self) -> bytes:
         if self.blob is not None:
             return self.blob
         if self.local is not None:
             return self.local.read_bytes()
+        if self.loader is not None:
+            return self.loader()
         return (self.text or "").encode("utf-8")
 
     def prepare(self) -> None:
+        if self.expected_md5 and self.expected_size:
+            # The pinned Dropbear: plan from its known size, MD5 and flash
+            # cost, and fetch only if it has to be uploaded (then the pin is
+            # verified). An upper-bound estimate would overstate a binary
+            # this compressible and could block a hub that has room.
+            self.bytes = self.expected_size
+            self.md5 = self.expected_md5
+            self.flash_bytes = self.expected_flash or flash_estimate_size(
+                self.expected_size, self.dest.rsplit("/", 1)[-1] + NEW_SUFFIX
+            )
+            return
         data = self.data()
         self.bytes = len(data)
         self.md5 = hashlib.md5(data).hexdigest()
@@ -1973,6 +2028,8 @@ class Installer:
         # Size of /pkg/moosehead, or None when the hub has no Extender package.
         self.moosehead_bytes: int | None = None
         self.moosehead_files = 0
+        # The fetched Dropbear bytes, kept in memory for this run only.
+        self._dropbear_bytes: bytes | None = None
         # Inode of each Dropbear copy, by path.
         self.dropbear_copies: dict[str, str] = {}
         # Hard-link count of each, by path.
@@ -2131,6 +2188,11 @@ class Installer:
     def upload_candidates(self, cands: list[Candidate] | None = None) -> None:
         step("Uploading candidates to staging")
         for index, cand in enumerate(cands if cands is not None else self.active_candidates()):
+            if cand.link_source and not cand.staged:
+                # The root tool's copy is hard-linked instead; its bytes are
+                # never fetched (Dropbear) or uploaded.
+                info(f"not uploading {cand.dest}: reusing {cand.link_source}")
+                continue
             name = f"{index:02d}-{cand.dest.rsplit('/', 1)[-1]}"
             cand.staged_name = name
             remote = f"{self.work_root}/{name}"
@@ -2169,6 +2231,7 @@ class Installer:
                         time.sleep(2)
                     continue
                 last_error = None
+                cand.staged = True
                 kv(f"staged index={index} dest={cand.dest} bytes={cand.bytes} md5={shown} secs={time.monotonic() - started:.2f}")
                 break
             if last_error is not None:
@@ -2289,25 +2352,26 @@ class Installer:
         entries = [
             (c.staged_name, c.md5, c.dest)
             for c in (cands if cands is not None else self.active_candidates())
-            if not c.sensitive
+            if not c.sensitive and (c.staged or not c.link_source)
         ]
-        paths = " ".join(remote_quote(f"{self.work_root}/{name}") for name, _, _ in entries)
-        out = self.run_remote(f"md5sum {paths}", timeout=120)
-        expected = {f"{self.work_root}/{name}": md5 for name, md5, _ in entries}
-        seen: set[str] = set()
-        for line in out.splitlines():
-            match = MD5_LINE_RE.match(line.strip())
-            if not match:
-                raise RuntimeError(f"unexpected md5sum output line: {line!r}")
-            digest, path = match.group(1), match.group(2)
-            if path not in expected:
-                raise RuntimeError(f"md5sum reported unexpected path: {path!r}")
-            if digest != expected[path]:
-                raise RuntimeError(f"staged md5 mismatch for {path}: expected {expected[path]} got {digest}")
-            seen.add(path)
-        missing = set(expected) - seen
-        if missing:
-            raise RuntimeError(f"md5sum output missing entries: {sorted(missing)}")
+        if entries:
+            paths = " ".join(remote_quote(f"{self.work_root}/{name}") for name, _, _ in entries)
+            out = self.run_remote(f"md5sum {paths}", timeout=120)
+            expected = {f"{self.work_root}/{name}": md5 for name, md5, _ in entries}
+            seen: set[str] = set()
+            for line in out.splitlines():
+                match = MD5_LINE_RE.match(line.strip())
+                if not match:
+                    raise RuntimeError(f"unexpected md5sum output line: {line!r}")
+                digest, path = match.group(1), match.group(2)
+                if path not in expected:
+                    raise RuntimeError(f"md5sum reported unexpected path: {path!r}")
+                if digest != expected[path]:
+                    raise RuntimeError(f"staged md5 mismatch for {path}: expected {expected[path]} got {digest}")
+                seen.add(path)
+            missing = set(expected) - seen
+            if missing:
+                raise RuntimeError(f"md5sum output missing entries: {sorted(missing)}")
         sensitive_paths = [
             f"{self.work_root}/{c.staged_name}"
             for c in (cands if cands is not None else self.active_candidates())
@@ -2372,6 +2436,21 @@ class Installer:
         )
         candidates.append(
             Candidate("/usr/sbin/dropbearkey", "755", "binary", local=PAYLOAD / "scripts" / "dropbearkey")
+        )
+        # Dropbear is no longer inside the hub zip (antivirus products
+        # quarantine it there). It is fetched from this release in memory only
+        # when the hub does not already run one of our builds, or when the
+        # root tool's copy can't be linked.
+        candidates.append(
+            Candidate(
+                DROPBEAR_DEST,
+                "755",
+                "binary",
+                loader=self.dropbear_bytes,
+                expected_md5=DROPBEAR_PIN_MD5,
+                expected_size=dropbear_source.DROPBEAR_SIZE,
+                expected_flash=dropbear_source.DROPBEAR_FLASH_BYTES,
+            )
         )
 
         candidates.extend(
@@ -2525,6 +2604,21 @@ class Installer:
         for cand in candidates:
             cand.prepare()
         self.candidates = candidates
+
+    def dropbear_bytes(self) -> bytes:
+        """The pinned Dropbear, fetched once, in memory, and never written here."""
+        if getattr(self, "_dropbear_bytes", None) is None:
+            tag = self.args.dropbear_release or dropbear_source.tag_for_version(
+                dropbear_source.version_from_installer(__file__)
+            )
+            try:
+                self._dropbear_bytes, source = dropbear_source.load(
+                    local_path=self.args.dropbearmulti or None, tag=tag
+                )
+            except dropbear_source.DropbearSourceError as exc:
+                raise RuntimeError(str(exc)) from exc
+            info(f"Dropbear: {source} (SHA-256 verified)")
+        return self._dropbear_bytes
 
     # ------------------------------------------------------------ discovery
 
@@ -3867,6 +3961,13 @@ class Installer:
             return True
         self.run_remote_rc(f"rm -f {remote_quote(new)}", timeout=30)
         info(f"could not link {cand.link_source} ({err.strip() or 'verification failed'}); copying instead")
+        # The bytes were not staged (the link was expected), so fetch them now
+        # and stage this one file before the copy below runs.
+        cand.link_source = ""
+        cand.link_md5 = ""
+        cand.link_bytes = 0
+        self.upload_candidates([cand])
+        self.verify_stage_md5([cand])
         return False
 
     def write_new_copies(self) -> None:
@@ -5044,6 +5145,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=22, help="SSH port")
     parser.add_argument("--ssh-user", default="root", help="SSH username")
     parser.add_argument("--hub-id", default="", help="Hub ID from the root tool output")
+    parser.add_argument("--dropbearmulti", default="", help="Local dropbearmulti file (the offline fallback); default: fetch the pinned build from this release")
+    parser.add_argument("--dropbear-release", default="", help="Release tag to fetch Dropbear from, e.g. v2.6.0; default: this hub zip's version")
     parser.add_argument("--mqtt-broker", default=None, help="MQTT broker host/IP; leave blank to disable MQTT")
     parser.add_argument("--mqtt-port", type=int, default=None, help="MQTT broker port")
     parser.add_argument("--mqtt-user", default=None, help="MQTT username")

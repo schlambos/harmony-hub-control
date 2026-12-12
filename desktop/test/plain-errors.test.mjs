@@ -45,6 +45,8 @@ const KNOWN = [
   ['{"ok": false, "code": "invalid_ssid", "error": "Invalid Wi-Fi SSID."}', "invalid_ssid"],
   ["Invalid Hub ID 'abc'. Re-run the root tool.", "hub_id"],
   ["Hub ID is required. Re-run the root tool so it writes the handoff file.", "hub_id"],
+  ["Couldn't download the Dropbear SSH server from the Melodious release.", "dropbear_download"],
+  ["The Dropbear SSH server that was downloaded is not the build Melodious ships (SHA-256 mismatch).", "dropbear_checksum"],
   ["wizard_bridge timed out after 120000 ms", "timeout"],
 ];
 

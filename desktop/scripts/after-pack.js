@@ -5,8 +5,9 @@
 //      privacy treats Melodious as its own app (see macho-uuid.js).
 //   2. Verify staged macOS Root Wizard extraResources are present and ad-hoc
 //      sign every nested Mach-O binary/dylib/.so (skipping symlinks and ELF
-//      MIPS hub binaries such as dropbearmulti and codex_flash_free) before
-//      electron-builder seals Contents/Resources into CodeResources.
+//      MIPS hub binaries such as codex_flash_free) before electron-builder
+//      seals Contents/Resources into CodeResources. Dropbear is not bundled:
+//      it is fetched from the release, in memory, when a hub needs it.
 
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
@@ -32,8 +33,9 @@ const FAT_MACHO_MAGICS_BE = new Set([
 const REQUIRED_WIZARD_RESOURCES = Object.freeze([
   ["wizard-python", "bin", "python3"],
   ["hub-root", "wizard_bridge.py"],
-  ["hub-root", "dropbearmulti"],
+  ["hub-root", "dropbear_source.py"],
   ["installer", "install_webui.py"],
+  ["installer", "dropbear_source.py"],
   ["installer", "payload", "helpers", "codex_flash_free"],
   ["installer", "payload", "helpers", "hal_multiremote_patch.json"],
   ["installer", "payload", "helpers", "hal_remotes_patch.json"],
@@ -177,6 +179,7 @@ async function afterPack(context) {
 }
 
 module.exports = {
+  REQUIRED_WIZARD_RESOURCES,
   default: afterPack,
   afterPack,
   isMachOHeader,

@@ -86,20 +86,22 @@ def lan_args(args: argparse.Namespace, enable_xmpp_only: bool) -> list[str]:
     resolve_host_alias(args)
     if not args.hub_host and not args.dry_run:
         args.hub_host = prompt_value("Harmony Hub IP address: ", "--hub-host").strip()
-    dropbearmulti = args.dropbearmulti or str(SCRIPT_DIR / "dropbearmulti")
+    dropbearmulti = args.dropbearmulti or ""
     private_key = args.private_key or str(pathlib.Path.home() / ".ssh" / "harmony_owner_ed25519")
     pubkey = args.pubkey or private_key + ".pub"
     argv = [
         "--transport", args.transport,
         "--usb-backend", args.usb_backend,
         "--usb-device-path", args.usb_device_path,
-        "--dropbearmulti",
-        dropbearmulti,
         "--private-key",
         private_key,
         "--pubkey",
         pubkey,
     ]
+    if dropbearmulti:
+        argv += ["--dropbearmulti", dropbearmulti]
+    if args.dropbear_release:
+        argv += ["--dropbear-release", args.dropbear_release]
     if args.hub_host:
         argv += ["--host", args.hub_host]
     for hub_id in args.hub_id:
@@ -209,6 +211,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--private-key", default="")
     parser.add_argument("--pubkey", default="")
     parser.add_argument("--dropbearmulti", default="")
+    parser.add_argument("--dropbear-release", default="")
     parser.add_argument("--xmpp-enable-wait", type=int, default=90)
     parser.add_argument("--ssh-wait", type=int, default=120)
     parser.add_argument("--no-enable-xmpp", action="store_true")

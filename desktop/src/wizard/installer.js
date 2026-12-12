@@ -119,11 +119,17 @@ function resolveInstallerPaths({
       "payload",
       "helpers"
     );
+    const bundledDropbearSource = pathMod.join(
+      cleanResources,
+      "installer",
+      "dropbear_source.py"
+    );
     try {
       if (isPackaged === true || existsSync(bundledInstaller)) {
         return {
           installerScriptPath: bundledInstaller,
           helpersDirPath: bundledHelpers,
+          dropbearSourcePath: bundledDropbearSource,
         };
       }
     } catch {
@@ -131,6 +137,7 @@ function resolveInstallerPaths({
         return {
           installerScriptPath: bundledInstaller,
           helpersDirPath: bundledHelpers,
+          dropbearSourcePath: bundledDropbearSource,
         };
       }
     }
@@ -138,12 +145,14 @@ function resolveInstallerPaths({
   return {
     installerScriptPath: pathMod.join(repoRoot, "install_webui.py"),
     helpersDirPath: pathMod.join(repoRoot, "payload", "helpers"),
+    dropbearSourcePath: pathMod.join(repoRoot, "dropbear_source.py"),
   };
 }
 
 const {
   installerScriptPath: DEFAULT_INSTALLER_SCRIPT,
   helpersDirPath: DEFAULT_HELPERS_DIR,
+  dropbearSourcePath: DEFAULT_DROPBEAR_SOURCE,
 } = resolveInstallerPaths({
   isPackaged: IS_PACKAGED_RUNTIME ? undefined : false,
 });
@@ -199,6 +208,7 @@ function buildInstallerArgs({
   sshPort = 22,
   preflightOnly = false,
   removeRootToolLeftovers = true,
+  dropbearRelease = "",
 } = {}) {
   const cleanInstallerPath = validateSafeOptionalPath(installerPath, "installer script path");
   if (!cleanInstallerPath) {
@@ -233,6 +243,9 @@ function buildInstallerArgs({
   }
   if (preflightOnly === true) {
     args.push("--preflight-only");
+  }
+  if (dropbearRelease) {
+    args.push("--dropbear-release", dropbearRelease);
   }
   return args;
 }
@@ -298,6 +311,7 @@ function stageInstallerWorkspace({
   verifiedPayload,
   installerScriptPath = DEFAULT_INSTALLER_SCRIPT,
   helpersDirPath = DEFAULT_HELPERS_DIR,
+  dropbearSourcePath = DEFAULT_DROPBEAR_SOURCE,
 }) {
   if (!verifiedPayload || !Array.isArray(verifiedPayload.files) || verifiedPayload.files.length === 0) {
     throw new Error("Verified hub payload contains no files");
@@ -354,6 +368,11 @@ function stageInstallerWorkspace({
   const stagedInstallerPath = path.join(tempDir, "install_webui.py");
   fs.copyFileSync(installerScriptPath, stagedInstallerPath);
   fs.chmodSync(stagedInstallerPath, 0o755);
+  // install_webui.py imports this to fetch Dropbear in memory when the hub
+  // needs it. The hub zip no longer carries dropbearmulti.
+  if (dropbearSourcePath && fs.existsSync(dropbearSourcePath)) {
+    fs.copyFileSync(dropbearSourcePath, path.join(tempDir, "dropbear_source.py"));
+  }
 
   return { stagedInstallerPath, payloadRoot };
 }
@@ -822,6 +841,7 @@ async function installFreshHub({
       sshPort,
       preflightOnly,
       removeRootToolLeftovers,
+      dropbearRelease: `v${verifiedPayload.version}`,
     });
 
     if (replaceStaleHostKey === true) {

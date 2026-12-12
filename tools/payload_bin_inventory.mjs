@@ -4,10 +4,12 @@
  * payload/bin/MANIFEST.txt (md5 + filename lines).
  *
  * Roles derived from the manifest:
- *   install  — every MANIFEST name (uploaded by installers)
- *   update   — every MANIFEST name except dropbearmulti and busybox-extra (C
- *              UPDATE_FILES, which GET /api/update-status reports; both are
- *              install-only third-party plumbing)
+ *   install  — every MANIFEST name (uploaded by installers). Dropbear is no
+ *              longer in MANIFEST.txt: the installer fetches it from the
+ *              release, in memory, only when the hub needs it.
+ *   update   — every MANIFEST name except busybox-extra (C UPDATE_FILES,
+ *              which GET /api/update-status reports; BusyBox is install-only
+ *              third-party plumbing)
  *   restart  — daemons init.sh launches and an update must restart
  *
  * Usage:
@@ -24,7 +26,7 @@ const MANIFEST_PATH = path.join(ROOT, "payload/bin/MANIFEST.txt");
 const BIN_DIR = path.join(ROOT, "payload/bin");
 
 /** Install-only: not reported by /api/update-status. */
-const INSTALL_ONLY = new Set(["dropbearmulti", "busybox-extra"]);
+const INSTALL_ONLY = new Set(["busybox-extra"]);
 
 /** Daemons init.sh launches; an update must restart them. */
 const RESTART_SET = [
