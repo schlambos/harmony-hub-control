@@ -1763,7 +1763,9 @@ end
 -- with default rows, and rows whose command is gone are dropped. A row the
 -- user hid stays off the screen, recorded on the map itself in
 -- MelodiousDeviceHiddenRows so it survives a Home Assistant push. A screen
--- nobody edited is built exactly as before.
+-- nobody edited is built exactly as before. The first row edit is the one
+-- exception: commands that were never on the screen start hidden (below),
+-- so editing a row doesn't suddenly fill the screen with the rest.
 --
 -- rowEdits, when given, is the editor's own list of changes, each
 -- {commandName, text, functionId, hidden, index}: known fields only, text 1
@@ -1986,6 +1988,16 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
         if edit.text ~= nil then look.text = edit.text end
         if edit.functionId ~= nil then look.functionId = edit.functionId end
         if edit.index ~= nil then look.index = edit.index end
+      end
+      -- The first row edit keeps the screen's rows as they are (#310
+      -- finding 3): a command that was never on this screen (not a row
+      -- now, not already hidden) starts hidden instead of being appended
+      -- on screen by the rebuild, unless this edit says to show it. A
+      -- plain rebuild (no rowEdits) still adds new commands on screen,
+      -- and a command forced on screen as the only soft row is exempt.
+      if rowEdits ~= nil and not onKey[command] and not oldLooks["soft:" .. lower] and
+          not hiddenFlags[lower] and not (edit and edit.hidden == false) then
+        hiddenFlags[lower] = true
       end
       if hiddenFlags[lower] then
         hiddenRows[lower] = {hidden = true, text = look.text, functionId = look.functionId, index = look.index}
@@ -3191,6 +3203,32 @@ do
     return "that device isn't on this hub"
   end
 
+  -- Station names from the lineup of a favorites service (CS_<serviceId>
+  -- channels[].station): station id -> its full name (or short name),
+  -- trimmed and cut to the bytes CommitFavorites accepts. Favorites made
+  -- in the Harmony app carry no name of their own (#310), so without this
+  -- the list came back nameless and the whole list was refused on save.
+  -- A module field, not a local: this chunk is at Lua's 200-locals limit.
+  remoteImages.stationNames = function(serviceId)
+    local names = {}
+    local lineup = serviceId and resourceSnapshot("CS_" .. serviceId)
+    local channels = lineup and type(lineup.resource) == "table" and
+      type(lineup.resource.channels) == "table" and lineup.resource.channels or {}
+    for _, channel in ipairs(channels) do
+      local station = type(channel) == "table" and channel.station
+      if type(station) == "table" and type(station.id) == "string" then
+        local name = station.fullName or station.shortName
+        if type(name) == "string" then
+          name = string.match(name, "^%s*(.-)%s*$") or ""
+          if name ~= "" then
+            names[station.id] = string.sub(name, 1, FAVORITE_NAME_BYTES)
+          end
+        end
+      end
+    end
+    return names
+  end
+
   -- {deviceId}: the device's favorites as the remote shows them.
   local function favoritesStatus(request)
     local deviceId = favoriteDeviceId(request and request.deviceId)
@@ -3214,15 +3252,20 @@ do
     local serviceId = favoriteService(snapshot.resource)
     result.serviceId = serviceId
     if serviceId then
+      local stationNames = remoteImages.stationNames(serviceId)
       -- An empty list is left out: json.encode would send it as an object.
       local positions = {}
       for _, position in ipairs(snapshot.resource.services[serviceId].dialPositions) do
         if type(position) == "table" then
           local uuid = logoUuid(position.image)
+          local given = type(position.name) == "string" and position.name or ""
           local listed = {
             number = type(position.number) == "string" and position.number or
               (type(position.number) == "number" and tostring(position.number) or ""),
-            name = type(position.name) == "string" and position.name or "",
+            -- A favorite with no name of its own (Harmony-app favorites)
+            -- takes its station's lineup name, cut to 64 bytes (#310).
+            name = given:match("^%s*$") == nil and given or
+              (type(position.station) == "string" and stationNames[position.station]) or "",
             station = type(position.station) == "string" and position.station or nil
           }
           if uuid then

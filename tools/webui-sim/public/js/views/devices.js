@@ -1168,6 +1168,12 @@ export function createDevicesView(section) {
   function touchScreenItems(d) {
     const screen = touchScreenState(hub.state.config, d.id, { screenRemotePaired });
     if (screen === "none") return [{ id: "screen-make", label: "Make remote screen", icon: "settings_remote_outlined" }];
+    /* A managed device (Home Assistant and friends) keeps its screen from
+       the integration push, but the hub accepts row edits for it (#310):
+       offer them whenever the device has a screen with rows. */
+    if (screen === "managed" && deviceScreenRows(hub.state.config, d.id).length) {
+      return [{ id: "screen-rows", label: "Remote screen rows", icon: "menu" }];
+    }
     if (screen === "made") {
       return [
         { id: "screen-make", label: "Rebuild remote screen", icon: "refresh" },

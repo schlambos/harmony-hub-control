@@ -841,6 +841,42 @@ do
     describe(screenOf(100)))
 end
 
+-- The first row edit of a screen keeps the rows that are on it now and
+-- hides the commands that were never on it (#310 finding 3): a device with
+-- 18 commands whose screen shows 9 gets its first rename without the other
+-- 9 suddenly appearing at the end.
+do
+  resetHub(seedState())
+  screen({ deviceId = "100" })
+  local made = screenOf(100)
+  local madeCount = 0
+  for _, button in ipairs(made.Buttons) do
+    if not button.ButtonKey then madeCount = madeCount + 1 end
+  end
+  -- The device gains a command its screen never had.
+  local devices = stored("DeviceList")
+  table.insert(devices.DevicesWithFeatures[1].Commands, { ["Id-"] = 39000201, Name = "SleepTight",
+    TransportType = 1, ProtocolId = 2 })
+  hub.files.DeviceList.text = encodeJson(devices)
+
+  local edited = screen({ deviceId = "100", rows = { { commandName = "InputTv", text = "TV" } } })
+  local after = screenOf(100)
+  check("first row edit: the rows on screen stay, a never-on-screen command is hidden, not appended",
+    edited.ok and edited.changed and edited.onScreen == madeCount and
+      after.MelodiousDeviceHiddenRows and after.MelodiousDeviceHiddenRows.sleeptight ~= nil and
+      after.MelodiousDeviceHiddenRows.sleeptight.hidden == true and
+      not describe(after):find("SleepTight", 1, true) ~= nil and
+      describe(after):find("TV->InputTv", 1, true) ~= nil,
+    edited.error or describe(after))
+
+  -- A plain rebuild afterwards keeps it hidden instead of resurrecting it.
+  local rebuilt = screen({ deviceId = "100" })
+  check("a later rebuild keeps the never-on-screen command hidden",
+    rebuilt.ok and rebuilt.onScreen == madeCount and
+      screenOf(100).MelodiousDeviceHiddenRows.sleeptight ~= nil,
+    rebuilt.error or describe(screenOf(100)))
+end
+
 -- A Home Assistant push leaves the edits alone ---------------------------------
 do
   resetHub(seedState())
