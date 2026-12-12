@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: I have a question or need setup help
+    url: https://github.com/schlambos/harmony-hub-control/discussions/categories/q-a
+    about: Ask in Discussions Q&A. Check there first, someone may have had the same problem.
+  - name: I have a feature idea
+    url: https://github.com/schlambos/harmony-hub-control/discussions/categories/ideas
+    about: Share the idea in Discussions Ideas.
