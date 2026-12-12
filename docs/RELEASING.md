@@ -132,6 +132,24 @@ APK's own versionCode, and the rc2 APK's file name.
 
 For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
 
+## Release notes: include these lines
+
+Every release's notes include the antivirus line next to the Windows
+downloads, and the release candidate lines when the release is a candidate:
+
+```md
+**Windows antivirus:** some antivirus products flag or quarantine the
+Windows download because it bundles the Dropbear SSH server. See
+[ANTIVIRUS.md](docs/ANTIVIRUS.md) for what is flagged and how to check a
+download before you allow it.
+
+**Updating between release candidates:** the desktop and Android update
+checks offer stable releases only, so download each candidate from the
+releases page. If the Android signing key changed since the last release,
+say plainly that Android users must uninstall the old app first, and that
+saved hubs in the app are cleared.
+```
+
 ## Hub version
 
 `MELODIOUS_VERSION` in `payload/source/webui/config_paths.h` is the release the hub

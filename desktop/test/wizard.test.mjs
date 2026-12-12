@@ -2515,3 +2515,72 @@ test("setup stops before writing a Hub ID that is not this hub's (#428)", () => 
 
   assert.equal(wizardFlow.checkHubIdForTarget({ hubId: "abc", targetHost: "x" }).ok, false);
 });
+
+test("before-you-start checks appear on screen 1 and screen 3 with detected state", () => {
+  // Before any detection: the advice is shown, nothing claims to be found.
+  const fresh = wizardFlow.createInitialWizardState();
+  const byKey = (checks, key) => checks.find((c) => c.key === key);
+  let checks = wizardFlow.computeBeforeYouStartChecks(fresh);
+  assert.equal(byKey(checks, "usb").status, "todo");
+  assert.match(byKey(checks, "usb").text, /charge-only cable/);
+  assert.match(byKey(checks, "usb").text, /not through a monitor or a USB hub/);
+  assert.match(byKey(checks, "usb").text, /another USB port/);
+  assert.match(byKey(checks, "usb").text, /as administrator/);
+  assert.match(byKey(checks, "power").text, /wall adapter/);
+  assert.match(byKey(checks, "power").text, /laptop or monitor USB/);
+  assert.match(byKey(checks, "install_checks").text, /Harmony-NG leftovers/);
+  assert.match(byKey(checks, "install_checks").text, /free flash, free memory/);
+  assert.match(byKey(checks, "install_checks").text, /Extender package/);
+  assert.match(byKey(checks, "install_checks").text, /never removes the Extender/);
+
+  const html1 = wizardFlow.renderWizardPage(fresh);
+  assert.match(html1, /id="wizardBeforeYouStart"/);
+  assert.match(html1, /Before you start/);
+  assert.match(html1, /wall adapter/);
+
+  // Detected over USB only: USB is ok, network is a to-do, not a failure.
+  const usbOnly = wizardFlow.createInitialWizardState();
+  usbOnly.classifyResult = {
+    verdict: "fresh",
+    signals: {
+      usb: { connected: true },
+      lan: { ports: { "8088": false, "8080": false } },
+      ssdp: { found: false },
+    },
+  };
+  checks = wizardFlow.computeBeforeYouStartChecks(usbOnly);
+  assert.equal(byKey(checks, "usb").status, "ok");
+  assert.match(byKey(checks, "usb").text, /can see the hub over USB/);
+  assert.equal(byKey(checks, "network").status, "todo");
+  assert.match(byKey(checks, "network").text, /does not need Wi-Fi for the first USB steps/);
+
+  // Detected but no USB: warn with the cable advice.
+  const lanOnly = wizardFlow.createInitialWizardState();
+  lanOnly.classifyResult = {
+    verdict: "provisioned-local",
+    signals: {
+      usb: { connected: false },
+      lan: { ports: { "8088": true, "8080": false } },
+      ssdp: { found: false },
+    },
+  };
+  checks = wizardFlow.computeBeforeYouStartChecks(lanOnly);
+  assert.equal(byKey(checks, "usb").status, "warn");
+  assert.equal(byKey(checks, "network").status, "ok");
+  assert.match(byKey(checks, "network").text, /reach the hub on the network/);
+
+  // Screen 3 repeats the checks before the install starts.
+  const step3 = wizardFlow.createInitialWizardState();
+  step3.step = 3;
+  step3.classifyResult = lanOnly.classifyResult;
+  const html3 = wizardFlow.renderWizardPage(step3);
+  assert.match(html3, /id="wizardBeforeYouStartInstall"/);
+  assert.match(html3, /wall adapter/);
+  assert.match(html3, /Extender package/);
+
+  // No stale or fake detection: every new sentence follows the plain rules.
+  for (const check of wizardFlow.computeBeforeYouStartChecks(fresh)) {
+    assert.doesNotMatch(`${check.title} ${check.text}`, /!/);
+    assert.doesNotMatch(`${check.title} ${check.text}`, /[\u2013\u2014\u2192]/);
+  }
+});
