@@ -46,6 +46,7 @@ import {
   diagnosticsCaptureStatus,
   diagnosticsChecks,
   diagnosticsVerdict,
+  firstSyncGuidance,
   keyComparison,
   missingRemoteActivityMaps,
   pairOutcome,
@@ -133,7 +134,12 @@ export function createRemotesView(section) {
     api,
     pausePolling: hub.pausePolling,
     resumePolling: hub.resumePolling,
-    onChange: () => renderDiagnostics(),
+    onChange: () => {
+      renderDiagnostics();
+      /* While a first sync is being watched, the pairing card's guidance
+         changes with each diagnostics read. */
+      if (!pairing && firstSyncGuidance(outcome, diag.state.snapshot)) render();
+    },
   });
   const fileInput = document.createElement("input");
   fileInput.type = "file";
@@ -210,6 +216,26 @@ export function createRemotesView(section) {
     }
   }
 
+  /* The first-sync guidance right where the pairing outcome shows: open,
+     not behind a summary, and updated from the diagnostics capture the
+     page starts when a screen remote pairs. */
+  function firstSyncCard() {
+    const guidance = firstSyncGuidance(outcome, diag.state.snapshot);
+    if (!guidance) return "";
+    const classes = {
+      done: "notice-ok",
+      syncing: "notice-info",
+      waiting: "notice-info",
+      cradle: "notice-info",
+      next: "notice-warn",
+      conflict: "notice-error",
+      error: "notice-error",
+    };
+    return `<div class="notice ${classes[guidance.kind] || "notice-info"}" role="status" data-first-sync="${escapeHtml(guidance.kind)}">
+        <strong>${escapeHtml(guidance.title)}.</strong> ${escapeHtml(guidance.text)}
+      </div>`;
+  }
+
   function pairCard() {
     if (pairing) {
       const left = Math.max(0, Math.ceil((pairing.endsAt - Date.now()) / 1000));
@@ -231,6 +257,7 @@ export function createRemotesView(section) {
           : "The hub keeps one remote of each kind: a new remote replaces an older one of the same kind, and remotes of other kinds stay paired."} The radio has ${RF_SLOTS} slots. Nothing goes through Logitech's servers.</p>
         ${multiRemote ? "" : `<p class="list-note">To pair two remotes of the same model, turn on <a href="#settings">Multiple remotes of one model</a> in Settings (experimental).</p>`}
         ${outcomeNotice()}
+        ${firstSyncCard()}
         ${screenProvisioningCard()}
         <div class="actions">
           <label class="remotes-window">Window <select data-window${busy() ? " disabled" : ""}>${options}</select></label>
@@ -695,6 +722,15 @@ export function createRemotesView(section) {
     const pairedText = pairedMessage(outcome);
     if (pairedText && !section.hidden) {
       await confirmDialog({ title: "Remote paired", text: pairedText, confirmLabel: "OK", cancel: false });
+    }
+    /* A screen remote only asks the hub for its setup on charger power, so
+       watch for that request from now on instead of leaving the user to
+       find the diagnostics card themselves. The capture holds the page's
+       own polling still and ends by itself after five minutes. */
+    if (!section.hidden && firstSyncGuidance(outcome, null)) {
+      diagDetails.open = true;
+      void diag.start({ restart: true });
+      render();
     }
   }
 

@@ -1432,7 +1432,7 @@
             <span class="setup-stage-num" style="background:var(--primary-container);color:var(--on-primary-container)">3</span>
             <span class="m-row-text">
               <span class="m-row-title">Pair your remote in Settings → Remotes</span>
-              <span class="m-row-sub">Start pairing and hold <strong>Menu + Mute</strong> on your Harmony remote for about 5 seconds. A remote with a screen (Touch, Ultimate, Elite, 950) shows its setup screen until you set it on its cradle or charger; it then takes the hub's setup on its own. If it still waits, restart it with a 15-second Off hold, or factory-reset it (Off + Menu for 20 seconds) and pair again.</span>
+              <span class="m-row-sub">Start pairing and hold <strong>Menu + Mute</strong> on your Harmony remote for about 5 seconds. A remote with a screen (Touch, Ultimate, Elite, 950) pairs first, then needs its cradle: put the remote on its charging cradle or charger now. It asks the hub for its setup a few seconds after it feels charger power. If it is already on the charger, lift it off first, then set it back on. If it still waits, restart it with a 15-second Off hold, or factory-reset it (Off + Menu for 20 seconds) and pair again. Melodious does not update remote firmware, so old remote firmware can stop the first sync.</span>
             </span>
           </div>
         </div>
