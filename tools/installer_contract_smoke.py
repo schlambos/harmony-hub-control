@@ -5154,6 +5154,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
                 self.assertIn(needle, err)
                 self.assertEqual(self.hosts_contacted, [])
 
+    @POSIX_HUB_SHELL
     def test_experimental_banner_prints_and_noninteractive_requires_ack(self):
         """[PYTHON BEHAVIORAL] --turn-off/--turn-on print the EXPERIMENTAL
         banner before any action; non-interactive runs refuse without
