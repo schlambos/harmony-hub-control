@@ -108,6 +108,16 @@ fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/melodious-engine-boot.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 mkdir -p "$WORK/src" "$WORK/seed" "$WORK/out"
+# /out must be writable from the engine's user namespace. On native Linux
+# with rootful Docker the bind-mounted directory belongs to the host user,
+# who is unmapped inside that namespace, so namespace-root gets "cannot
+# create /out/verdict: Permission denied" before the engine starts (#475).
+# 1777 covers that; the enclosing mktemp directory stays private (0700).
+# The sticky bit does not strand cleanup: files in a sticky directory may
+# be deleted by the directory's owner, which is the user running this
+# script, and --keep only reads the flat, world-readable files boot.sh
+# writes there.
+chmod 1777 "$WORK/out"
 
 cp "$NETSERVICESTARTER" "$WORK/src/netservicestarter.lua"
 cp "$REPO_ROOT/payload/activity/codexactivity.lua" "$WORK/src/codexactivity.lua"
