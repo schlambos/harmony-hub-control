@@ -15,7 +15,8 @@ LOG_MAX_BYTES=16384
 
 rotate_log() {
   [ -f "$LOG" ] || return 0
-  _n=$(wc -c < "$LOG" 2>/dev/null) || return 0
+  # The stock BusyBox has no wc; ls -l puts the size in field 5.
+  _n=$(ls -l "$LOG" 2>/dev/null | awk '{print $5}')
   set -- $_n
   case "$1" in ''|*[!0-9]*) return 0 ;; esac
   [ "$1" -gt "$LOG_MAX_BYTES" ] || return 0

@@ -2095,6 +2095,7 @@ class PythonInstallerUsbPortService(unittest.TestCase):
         )
         self.assertIn(self.DEST, install_file_dests(self.hub, rollback=False))
 
+    @POSIX_HUB_SHELL
     def test_installed_mode_passes_init_sh_executable_check(self):
         """init.sh starts the service only when the installed file is -x."""
         code, _stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))

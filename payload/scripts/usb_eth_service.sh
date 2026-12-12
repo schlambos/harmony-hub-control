@@ -87,6 +87,16 @@ rotate_log() {
   mv "$LOG" "$LOG.1"
 }
 
+# The stock BusyBox has no readlink; busybox-extra carries one, and ls -l
+# names the target (`path -> target`) when busybox-extra is not installed.
+link_target() {
+  if [ -x /data/codex/bin/busybox-extra ]; then
+    /data/codex/bin/busybox-extra readlink "$1" 2>/dev/null
+  else
+    ls -l "$1" 2>/dev/null | sed -n 's/.* -> //p'
+  fi
+}
+
 _log_calls=0
 log() {
   # One size check every 16 lines, not every line: this runs inside the
@@ -1347,7 +1357,7 @@ overview_usb_eth() {
   # dongle holds ath0 and the built-in radio is standby; driver/chip from
   # the ath0 device link when the kernel exposes it.
   echo "wifi_radio=$([ -e "$SYS_NET/ath9" ] && echo usb || echo builtin)"
-  _wdrv=$(readlink "$SYS_NET/$WIFI_IF/device/driver" 2>/dev/null)
+  _wdrv=$(link_target "$SYS_NET/$WIFI_IF/device/driver")
   echo "wifi_driver=${_wdrv##*/}"
   case "${_wdrv##*/}" in
     mt76x0u) echo "wifi_chip=MT7610U" ;;
