@@ -455,7 +455,7 @@ function writeWindowsFakeSsh(dir, { hubRoot, realStage, fakeStage, realCacheStag
     '  if (cmd.startsWith("cat " + fake + "/log")) { try { out(fs.readFileSync(path.join(real, "log"), "utf8")); } catch {} process.exit(0); }',
     '  if (cmd.includes("rm -rf " + fake + "; fi")) { fs.rmSync(real, { recursive: true, force: true }); process.exit(0); }',
     "}",
-    'if (cmd.startsWith("for p in /cache/tempOta ")) { if (CACHE_OTA_FAILS) process.exit(1); out(CACHE_OTA.map((p) => "ota=" + p + "\\n").join("")); process.exit(0); }',
+    'if (cmd.startsWith("[ -d /cache ] && [ -x /cache ] || exit 1; for p in /cache/tempOta ")) { if (CACHE_OTA_FAILS) process.exit(1); out(CACHE_OTA.map((p) => "ota=" + p + "\\n").join("")); process.exit(0); }',
     "process.exit(99);",
     "",
   ].join("\n"));
@@ -487,6 +487,15 @@ function makeFakeHub(dir, { memFreeKb = 16384, cacheAvail = null, cacheOta = [],
     fs.symlinkSync("dropbearmulti", path.join(hubRoot, `data/codex/bin/${name}`));
   }
   const md5helper = writeMd5Helper(dir);
+  // The POSIX fake runs the app's actual CACHE_OTA_PROBE string under /bin/sh
+  // against this fixture /cache (path-substituted), so its exit code is real
+  // -- faking it always-0 hid the loop-exits-1 bug that disabled /cache
+  // staging on every hub. cacheOtaProbeFails points it at a missing dir.
+  const probeCacheDir = cacheOtaProbeFails ? path.join(dir, "probe-cache-missing") : path.join(dir, "probe-cache");
+  if (!cacheOtaProbeFails) {
+    fs.mkdirSync(probeCacheDir, { recursive: true });
+    for (const p of cacheOta) fs.writeFileSync(path.join(probeCacheDir, path.basename(p)), "");
+  }
   const sshPath = win
     ? writeWindowsFakeSsh(dir, { hubRoot, realStage, fakeStage, realCacheStage, fakeCacheStage, log, cacheAvail, cacheOta, cacheOtaProbeFails })
     : path.join(dir, "fake-ssh.sh");
@@ -505,7 +514,7 @@ function makeFakeHub(dir, { memFreeKb = 16384, cacheAvail = null, cacheOta = [],
     `  "sh ${fakeStage}/hub_update.sh status "*) HUB_UPDATE_ROOT="${hubRoot}" /bin/sh "${realStage}/hub_update.sh" status \${cmd#* status } ;;`,
     `  "sh ${fakeCacheStage}/hub_update.sh status "*) HUB_UPDATE_ROOT="${hubRoot}" /bin/sh "${realCacheStage}/hub_update.sh" status \${cmd#* status } ;;`,
     `  "${fakeStage}/codex_flash_free /cache") ${cacheAvail === null ? "exit 1" : `echo "flash type=0x72b6 total_bytes=5242880 free_bytes=${cacheAvail} avail_bytes=${cacheAvail} path=/cache"`} ;;`,
-    `  "for p in /cache/tempOta "*) ${cacheOtaProbeFails ? "exit 1" : (cacheOta.length ? cacheOta.map((p) => `printf 'ota=${p}\\n'`).join("; ") : "true")} ;;`,
+    `  "[ -d /cache ] && [ -x /cache ] || exit 1; for p in /cache/tempOta "*) eval "$(printf '%s' "$cmd" | sed 's|/cache|${probeCacheDir}|g')" ;;`,
     `  "cat > ${fakeStage}/codex_flash_free"*) cat > "${realStage}/codex_flash_free"; chmod 700 "${realStage}/codex_flash_free" ;;`,
     `  "cat > ${fakeCacheStage}/codex_flash_free"*) cat > "${realCacheStage}/codex_flash_free"; chmod 700 "${realCacheStage}/codex_flash_free" ;;`,
     `  "cat > ${fakeStage}/"*) cat > "${realStage}/\${cmd#cat > ${fakeStage}/}" ;;`,

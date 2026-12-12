@@ -158,7 +158,12 @@ $CacheStagePrefix = "/cache/codex-install-"
 # artifact already there means /cache is not ours to use. Stock clears /cache
 # before it downloads, so the free space to leave is not a firmware image;
 # keep $CacheMinFreeBytes spare for its crash logs and normal writes.
-$CacheOtaProbe = 'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip /cache/ota-update-complete.zip /cache/factoryreset; do [ -e "$p" ] && echo "ota=$p"; done'
+# /cache/factoryreset stays on the list: stock hal creates it on
+# sys.factoryreset "1"/"all", and the initramfs erases mtd:data and mtd:cache
+# at the next boot while it is there. The trailing ':' pins the exit to 0 when
+# nothing is found; the leading test keeps a missing /cache a genuine non-zero.
+# Same probe string as install_webui.py.
+$CacheOtaProbe = '[ -d /cache ] && [ -x /cache ] || exit 1; for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip /cache/ota-update-complete.zip /cache/factoryreset; do [ -e "$p" ] && echo "ota=$p"; done; :'
 $CacheMinFreeBytes = 1024 * 1024
 $HandoffRoot = "/data/codex-backups"
 $HandoffBudgetBytes = 256 * 1024
@@ -318,7 +323,7 @@ function Test-HubCopyCurrent([string]$Dest, [string]$Have, [string]$Want) {
 # The hub's ls has no -R; a root-tool stage holds files and a chunks/ folder.
 # Same command as ROOT_TOOL_SCAN in install_webui.py.
 $RootToolScan = @'
-for d in /data/codexssh_*_stage; do [ -d "$d" ] || continue; set -- $(ls -l "$d" "$d/chunks" 2>/dev/null | awk '/^-/ {s += $5; n++} END {print s + 0, n + 0}'); echo "root_tool_stage bytes=$1 files=$2 path=$d"; done; for f in /data/rootssh/bin/dropbearmulti /data/codex/bin/dropbearmulti; do [ -f "$f" ] && [ ! -L "$f" ] || continue; set -- $(ls -il "$f"); echo "dropbear_copy inode=$1 links=$3 path=$f"; done
+for d in /data/codexssh_*_stage; do [ -d "$d" ] || continue; set -- $(ls -l "$d" "$d/chunks" 2>/dev/null | awk '/^-/ {s += $5; n++} END {print s + 0, n + 0}'); echo "root_tool_stage bytes=$1 files=$2 path=$d"; done; for f in /data/rootssh/bin/dropbearmulti /data/codex/bin/dropbearmulti; do [ -f "$f" ] && [ ! -L "$f" ] || continue; set -- $(ls -il "$f"); echo "dropbear_copy inode=$1 links=$3 path=$f"; done; :
 '@
 # Logitech's runtime for the Harmony Hub Extender (Zigbee/Z-Wave), installed
 # once an Extender has been connected: about 5 MB. Only measured and reported:
@@ -359,7 +364,7 @@ $BinDirScan = @'
 ls -l /data/codex/bin 2>/dev/null | awk '/^-/ {print "bin_file bytes="$5" name="$NF}'; awk '$1 ~ /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f]/ && length($1) == 32 {print "old_manifest md5="$1" name="$2}' /data/codex/bin/MANIFEST.txt 2>/dev/null; for f in /data/codex/bin/*; do [ -f "$f" ] && [ ! -L "$f" ] && md5sum "$f"; done; :
 '@
 $BackupScan = @'
-for r in /data/codex/resource-backups /data/codex-backups /data/codex/update-backups; do [ -d "$r" ] && [ ! -L "$r" ] || continue; set -- "$r"; while [ $# -gt 0 ]; do d=$1; shift; for e in "$d"/* "$d"/.[!.]*; do if [ -d "$e" ] && [ ! -L "$e" ]; then set -- "$@" "$e"; elif [ -f "$e" ]; then sz=$(ls -l "$e" | awk '{print $5}'); echo "backup_file bytes=$sz path=$e"; fi; done; done; done
+for r in /data/codex/resource-backups /data/codex-backups /data/codex/update-backups; do [ -d "$r" ] && [ ! -L "$r" ] || continue; set -- "$r"; while [ $# -gt 0 ]; do d=$1; shift; for e in "$d"/* "$d"/.[!.]*; do if [ -d "$e" ] && [ ! -L "$e" ]; then set -- "$@" "$e"; elif [ -f "$e" ]; then sz=$(ls -l "$e" | awk '{print $5}'); echo "backup_file bytes=$sz path=$e"; fi; done; done; done; :
 '@
 $NeverRemovePrefixes = @("/data/resources", "/pkg/moosehead", "/usr", "/opt", "/etc", "/pkg", "/cache", "/home")
 
@@ -3118,7 +3123,8 @@ function Get-UpdateFlashNeed() {
 }
 
 function Count-BackupGenerations() {
-    $cmd = 'for d in /data/codex-backups /data/codex/resource-backups /data/codex/update-backups; do [ -d "$d" ] || continue; for n in "$d"/*; do [ -e "$n" ] && echo "$n"; done; done'
+    # Trailing ':' pins the exit to 0 (see install_webui.py): an empty last root would otherwise exit 1.
+    $cmd = 'for d in /data/codex-backups /data/codex/resource-backups /data/codex/update-backups; do [ -d "$d" ] || continue; for n in "$d"/*; do [ -e "$n" ] && echo "$n"; done; done; :'
     $out = Invoke-Remote $cmd $null 30000
     foreach ($line in ($out -split "`n")) {
         $path = $line.Trim()
