@@ -14,6 +14,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const zlib = require("node:zlib");
 const { execFile, spawn } = require("node:child_process");
 const { downloadVerified } = require("./self-update");
 const { compareVersions, fetchHubVersion } = require("./updates");
@@ -136,6 +137,23 @@ function defaultSshPath(platform = process.platform, env = process.env) {
   return "/usr/bin/ssh";
 }
 
+const FLASH_PROBE = "payload/helpers/codex_flash_free";
+
+/**
+ * Bytes a new file takes on the hub's jffs2, as install_webui.py's
+ * flash_estimate: one zlib node (level 3) per 4 KiB page, stored raw when
+ * that is smaller, 68-byte node headers, a 40-byte directory entry plus the
+ * name, all 4-byte aligned.
+ */
+function flashEstimate(body, name) {
+  let total = (40 + Buffer.byteLength(name) + 3) & ~3;
+  for (let at = 0; at < body.length; at += 4096) {
+    const page = body.subarray(at, at + 4096);
+    total += (68 + Math.min(zlib.deflateSync(page, { level: 3 }).length, page.length) + 3) & ~3;
+  }
+  return total;
+}
+
 /** Unpack a hub zip and read its payload. `version` null takes it from the zip's one melodious-hub-<version> folder. */
 async function unpackHubZip(zipPath, version) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-hub-"));
@@ -183,13 +201,14 @@ async function unpackHubZip(zipPath, version) {
         throw new HubUpdateError(`The hub zip's MANIFEST.txt doesn't match ${m[2]}.`);
       }
     }
-    return {
-      version,
-      files: Object.keys(HUB_FILES).filter((rel) => contents[rel]).map((rel) => {
-        const [dest, mode, reboot] = HUB_FILES[rel];
-        return { rel, dest, mode, reboot, body: contents[rel], md5: md5(contents[rel]), name: rel.replace(/\//g, "_") };
-      }),
-    };
+    const hubFiles = Object.keys(HUB_FILES).filter((rel) => contents[rel]).map((rel) => {
+      const [dest, mode, reboot] = HUB_FILES[rel];
+      return { rel, dest, mode, reboot, body: contents[rel], md5: md5(contents[rel]), name: rel.replace(/\//g, "_") };
+    });
+    // The installer's free-flash probe (#452). Carried on the list itself so
+    // every caller that passes the files on passes it too.
+    Object.defineProperty(hubFiles, "flashProbe", { value: contents[FLASH_PROBE] ?? null, enumerable: false });
+    return { version, files: hubFiles };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -329,6 +348,15 @@ async function updateHub({
     for (const f of changed) await ssh(`cat > ${stage}/files/${f.name}`, { input: f.body });
     const plan = changed.length ? changed.map((f) => `${f.md5} ${f.mode} ${f.reboot} ${f.name} ${f.dest}`).join("\n") + "\n" : "";
     await ssh(`cat > ${stage}/plan`, { input: Buffer.from(plan) });
+    // Free flash is measured on the hub, before anything is written and
+    // again before every file (#452): send the installer's probe and what
+    // each new file takes on flash. Without them the hub script installs
+    // as it did before, deciding by whether each write fits.
+    if (files.flashProbe && changed.length) {
+      const estimates = changed.map((f) => `${f.name} ${flashEstimate(f.body, `${path.posix.basename(f.dest)}.codex-new`)}`).join("\n") + "\n";
+      await ssh(`cat > ${stage}/flash`, { input: Buffer.from(estimates) });
+      await ssh(`cat > ${stage}/codex_flash_free && chmod 700 ${stage}/codex_flash_free`, { input: files.flashProbe });
+    }
 
     onStep("Installing on the hub…");
     // The launch may already have reached the hub even if SSH reports an error.
@@ -394,4 +422,4 @@ async function updateHub({
   }
 }
 
-module.exports = { DROPBEAR_BUILDS, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, findHubKey, readHubPayload, readLocalHubZip, unzipCommand, updateHub };
+module.exports = { DROPBEAR_BUILDS, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, flashEstimate, findHubKey, readHubPayload, readLocalHubZip, unzipCommand, updateHub };

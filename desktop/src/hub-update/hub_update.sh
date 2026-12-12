@@ -19,6 +19,14 @@
 # the write retried; a file whose new copy alone still does not fit is
 # freed first (its verified RAM rollback copy already exists), then
 # written and renamed in. Any failure rolls every touched file back.
+# Free flash is measured, not assumed (#452): when the app stages the
+# installer's flash probe (<stage>/codex_flash_free) and its per-file
+# estimates (<stage>/flash, "<name> <bytes on flash>" lines), apply refuses
+# before anything is written if the update cannot fit even with each old
+# copy freed first, saying how much is missing, and measures again before
+# every file: a new copy the measured flash cannot hold beside the old one
+# is not attempted there, its old copy is freed first. Without the probe
+# (an older app) it behaves as before.
 #
 #   sh hub_update.sh status <dest>...  one "file <md5|absent> <dest>" line each,
 #                                      then "memfree_kb N", "hub_id yes|no", and
@@ -47,7 +55,38 @@ HEALTH_PORT_HEX=${HEALTH_PORT_HEX:-1F90}
 HEALTH_WAIT=${HEALTH_WAIT:-60}
 HANDOFF_PATHS="/etc/init.d/rcS.local /opt/luaworks/tasks/connectserver/netservicestarter.lua /usr/sbin/dropbear /usr/sbin/dropbearkey /data/codex/hub_id /data/codex/cloud_blocker.conf /data/codex/offline_egress_guard.sh /data/codexmqtt/config.json /pkg/codexactivity/codexactivity.lua /pkg/codexactivity/manifest.json"
 
+# Flash kept spare on top of an estimate, as install_webui.py (#452): the
+# hub reports free space jffs2 will not give to a write. On a real hub no
+# write succeeded with 106,496 bytes still reported free, so keep 128 KiB
+# plus 10% of the estimate.
+FLASH_MARGIN_BYTES=131072
+FLASH_MARGIN_PERCENT=10
+
 md5_of() { md5sum "$1" 2>/dev/null | cut -d' ' -f1; }
+# Free flash on /data in bytes from the staged probe; empty when there is
+# no probe or it gives no usable answer.
+flash_avail() {
+  [ -x "$1/codex_flash_free" ] || return 0
+  "$1/codex_flash_free" "${HUB_FLASH_PATH:-/data}" 2>/dev/null |
+    sed -n 's/^flash type=[^ ]* total_bytes=[0-9]* free_bytes=[0-9]* avail_bytes=\([0-9][0-9]*\) path=.*$/\1/p'
+}
+# The same, read again while it is under $2 and still rising: space freed
+# by the step before is reported only once its erase blocks are erased.
+flash_avail_settled() {
+  fa=$(flash_avail "$1")
+  fn=0
+  while [ -n "$fa" ] && [ "$fa" -lt "$2" ] && [ "$fn" -lt 3 ]; do
+    sleep "${HUB_FLASH_SETTLE:-2}"
+    fb=$(flash_avail "$1")
+    fn=$((fn + 1))
+    if [ -z "$fb" ] || [ "$fb" -le "$fa" ]; then break; fi
+    fa=$fb
+  done
+  echo "$fa"
+}
+# Estimated flash bytes of staged file $2 (from <stage>/flash); empty when unknown.
+flash_est() { [ -f "$1/flash" ] && awk -v n="$2" '$1 == n && $2 ~ /^[0-9]+$/ { print $2; exit }' "$1/flash"; }
+flash_margin() { echo $((FLASH_MARGIN_BYTES + $1 * FLASH_MARGIN_PERCENT / 100)); }
 
 # Automatic dead-legacy cleanup, the installer's classes (install_webui.py):
 # harmony-hub-root staging folders, its spare Dropbear (only while SSH runs
@@ -227,7 +266,7 @@ apply() {
     for dest in $(sed -n '1!G;h;$p' "$S/done" 2>/dev/null); do
       name=$(grep " $dest\$" "$PLAN" | awk '{print $4}')
       if [ -f "$S/rb/$name" ]; then
-        cp -p "$S/rb/$name" "$dest.codex-rb" && mv -f "$dest.codex-rb" "$dest" || ok=0
+        cp -p "$S/rb/$name" "$dest.codex-rb" && mv -f "$dest.codex-rb" "$dest" || { rm -f "$dest.codex-rb"; ok=0; }
         [ "$(md5_of "$dest")" = "$(cat "$S/rb/$name.md5")" ] || ok=0
       elif [ -f "$S/rb/$name.absent" ]; then
         rm -f "$dest" || ok=0
@@ -361,6 +400,46 @@ apply() {
 
   cleanup_legacy "$S"
 
+  # Flash preflight (#452), before anything is written: walk the plan one
+  # file at a time with each old copy freed first (the least a step can
+  # need: its growth plus the margin) from the flash measured now. If
+  # that is short, prune backups to the newest generation and measure
+  # again; if it is still short, refuse with the shortfall. Skipped when
+  # the app sent no probe or no estimates.
+  pruned=0
+  flash_short() {
+    fs_avail=$(flash_avail "$S")
+    [ -n "$fs_avail" ] || { echo 0; return; }
+    while read md5 mode reboot name dest; do
+      est=$(flash_est "$S" "$name")
+      [ -n "$est" ] || continue
+      old=0
+      [ -f "$dest" ] && old=$(size_of "$dest")
+      echo "$est $(size_of "$S/files/$name") ${old:-0}"
+    done < "$PLAN" | awk -v avail="$fs_avail" -v mb="$FLASH_MARGIN_BYTES" -v mp="$FLASH_MARGIN_PERCENT" '
+      { est = $1; oldf = ($2 > 0) ? int(est * $3 / $2) : 0
+        grow = est - oldf; if (grow < 0) grow = 0
+        need = grow + mb + int(est * mp / 100)
+        if (need - cur > short) short = need - cur
+        cur += oldf - est }
+      BEGIN { cur = avail; short = 0 }
+      END { printf "%d\n", short }'
+  }
+  short=$(flash_short)
+  if [ "${short:-0}" -gt 0 ]; then
+    say "STEP pruning backup generations to the newest one (not enough flash)"
+    prune_backups_to_one "$S"
+    pruned=1
+    flash_avail_settled "$S" 5242880 >/dev/null
+    short=$(flash_short)
+    if [ "${short:-0}" -gt 0 ]; then
+      free=$(flash_avail "$S")
+      release_staging
+      result nothing-changed "The hub doesn't have enough free flash for this update: it is about $(( (short + 1023) / 1024 )) KB short ($(( ${free:-0} / 1024 )) KB free), even with older backup generations removed. Free space on the hub (remove the Extender package if you no longer use one), then try the update again. Nothing changed."
+      return 1
+    fi
+  fi
+
   say "STEP backing up"
   if ! mkdir -p "$S/rb"; then
     release_staging
@@ -407,9 +486,39 @@ apply() {
     cp "$S/files/$name" "$dest.codex-new" && chmod "$mode" "$dest.codex-new" &&
       [ "$(md5_of "$dest.codex-new")" = "$md5" ]
   }
+  # Free the old copy of $dest before its new copy is written (tier 2).
+  # Stop what runs it, then empty the file before removing it. Emptying
+  # gives the flash back even while something still has the file open,
+  # which removing alone does not (on Hub 1 a removed codex_webui kept its
+  # 892 KB until the update ended, and the new copy ran out of flash).
+  # While the old copy is still executing, emptying is refused ("Text
+  # file busy"): wait for it to go, at most 15 s, killing it outright
+  # after 5. If it never goes, nothing has been changed for this file.
+  freed_any=0
+  free_old_copy() {
+    base=$(echo "$dest" | sed 's#.*/##')
+    freed_any=1
+    killall "$base" 2>/dev/null || true
+    n=0
+    until cp /dev/null "$dest" 2>/dev/null; do
+      n=$((n + 1))
+      [ "$n" -ge 15 ] && return 1
+      [ "$n" -ge 5 ] && killall -9 "$base" 2>/dev/null
+      sleep 1
+    done
+    echo "$dest" >> "$S/done"
+    rm -f "$dest" || return 1
+    say "STEP freed $dest (previous copy in RAM)"
+    now=$(flash_avail "$S")
+    [ -n "$now" ] && say "FLASH $dest freed free=$now"
+    return 0
+  }
   fail_rolled_back() {
     remove_new_copies
     if rollback; then
+      # A freed file's program was stopped: start the services again on
+      # the restored software (on the hub only; tests run under a root).
+      if [ "$freed_any" = 1 ] && [ -z "$R" ]; then start_services; fi
       release_staging
       result rolled-back "The hub ran out of flash while writing $dest, so it went back to its previous software. Free space on the hub (delete older backup generations, keeping the newest, or remove the Extender package if you no longer use one), then try the update again."
     else
@@ -422,7 +531,6 @@ apply() {
   # Sweep temps a crashed earlier apply left first (cleanup_legacy is not
   # used for this: it re-runs mid-install when pruning, after the reserve).
   wiring_cleanup_temps
-  pruned=0
   if ! reserve_wiring; then
     say "STEP pruning backup generations to the newest one (not enough flash for the setup files)"
     prune_backups_to_one "$S"
@@ -439,28 +547,48 @@ apply() {
     result failed "Couldn't start the install record on the hub. Staging kept at $S for the installer."
     return 1
   fi
+  prune_once() {
+    [ "$pruned" = 0 ] || return 1
+    pruned=1
+    say "STEP pruning backup generations to the newest one (not enough flash)"
+    prune_backups_to_one "$S"
+  }
   while read md5 mode reboot name dest; do
     mkdir -p "$(dirname "$dest")"
     tier2=0
-    if ! write_new; then
-      if [ "$pruned" = 0 ]; then
-        pruned=1
-        say "STEP pruning backup generations to the newest one (not enough flash)"
-        prune_backups_to_one "$S"
+    # Measure before every file (#452). A new copy the measured flash
+    # cannot hold beside the old one is not attempted there: the old copy
+    # is freed first. With no measurement the write itself decides.
+    beside=1
+    est=$(flash_est "$S" "$name")
+    if [ -n "$est" ] && [ -f "$dest" ]; then
+      need=$((est + $(flash_margin "$est")))
+      now=$(flash_avail_settled "$S" "$need")
+      if [ -n "$now" ]; then
+        [ "$now" -lt "$need" ] && beside=0
+        say "FLASH $dest free=$now need=$need tier=$((2 - beside))"
       fi
-      if ! write_new; then
-        if [ -f "$dest" ]; then
-          base=$(echo "$dest" | sed 's#.*/##')
-          killall "$base" 2>/dev/null || true
-          rm -f "$dest" || { fail_rolled_back; return 1; }
-          echo "$dest" >> "$S/done"
-          tier2=1
-          say "STEP freed $dest (previous copy in RAM)"
-          write_new || { fail_rolled_back; return 1; }
-        else
-          fail_rolled_back
-          return 1
+    fi
+    ok=0
+    if [ "$beside" = 1 ]; then
+      if write_new; then
+        ok=1
+      else
+        rm -f "$dest.codex-new"
+        if prune_once && write_new; then ok=1; else rm -f "$dest.codex-new"; fi
+      fi
+    fi
+    if [ "$ok" = 0 ]; then
+      if [ -f "$dest" ]; then
+        free_old_copy || { fail_rolled_back; return 1; }
+        tier2=1
+        if ! write_new; then
+          rm -f "$dest.codex-new"
+          if ! prune_once || ! write_new; then fail_rolled_back; return 1; fi
         fi
+      else
+        fail_rolled_back
+        return 1
       fi
     fi
     if ! mv -f "$dest.codex-new" "$dest"; then

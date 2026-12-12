@@ -105,9 +105,25 @@ FLASH_PATH = "/data"
 JFFS2_PAGE = 4096
 JFFS2_NODE_HEADER = 68
 JFFS2_DIRENT_HEADER = 40
-# Flash kept spare on top of the estimate: one 64 KiB erase block plus 5%.
-FLASH_MARGIN_BYTES = 64 * 1024
-FLASH_MARGIN_PERCENT = 5
+# Flash kept spare on top of the estimate (#452). The free figure the hub
+# reports counts space jffs2 will not give to a write: once fewer than its
+# reserved erase blocks are free, a write is refused as soon as the dirty
+# space left to reclaim drops under one erase block plus 1% of the partition
+# (117,964 bytes on the hub's 5 MiB /data with 64 KiB blocks). Measured on a
+# real hub: with 106,496 bytes still reported free not even a 2-byte file
+# could be written, and codexactivity.lua (139,568 estimated, about 145,000
+# real) needed 262,144 reported free to be written beside itself. So keep
+# 128 KiB the hub reports but cannot write, plus 10% for the estimate itself
+# (codex_webui took 954,368 bytes against 884,364 estimated).
+FLASH_MARGIN_BYTES = 128 * 1024
+FLASH_MARGIN_PERCENT = 10
+# Free flash reads low for a few seconds after files are removed (erase
+# blocks waiting to be erased are not counted yet). Before a step gives up
+# on writing the new copy beside the old one, it re-reads up to this many
+# times, this far apart, while the figure is still rising.
+FLASH_SETTLE_READS = 3
+FLASH_SETTLE_SECONDS = 2.0
+NO_SPACE_TEXT = "No space left on device"
 
 # USB Ethernet driver modules (usb_eth_service.sh loads them from here).
 USB_NET_MODULES_DIR = "/data/codex/modules/usb-net/"
@@ -1514,6 +1530,18 @@ def flash_estimate(data: bytes, name: str) -> int:
     return total
 
 
+def free_old_copy_command(dest: str) -> str:
+    """Hub shell for tier 2: stop what runs `dest`, then empty it (see
+    Installer.free_old_copy). Prints "emptied" once the file is empty."""
+    base = remote_quote(dest.rsplit("/", 1)[-1])
+    return (
+        f"killall {base} 2>/dev/null; n=0; "
+        f"until cp /dev/null {remote_quote(dest)} 2>/dev/null; do n=$((n+1)); "
+        f"[ $n -ge 15 ] && exit 1; [ $n -ge 5 ] && killall -9 {base} 2>/dev/null; sleep 1; done; "
+        "echo emptied"
+    )
+
+
 def flash_margin(estimate: int) -> int:
     return FLASH_MARGIN_BYTES + estimate * FLASH_MARGIN_PERCENT // 100
 
@@ -1718,6 +1746,9 @@ class Installer:
         self.handoff_on_flash = True
         self.handoff_ram_dir = ""
         self.tier2_dests: list[str] = []
+        # Destinations whose old copy this run really freed before writing
+        # the new one: planned tier 2, or tier 1 that ran out of flash.
+        self.tier2_used: list[str] = []
         self.plan_fits = True
         self.plan_prune_credit = 0
         self.plan_needs_prune = False
@@ -2667,6 +2698,12 @@ class Installer:
         Returns (fits, tier2 dests, required start avail). Tiers are always
         assigned (best effort), so a --skip-flash-check run has a tier for
         every file even when the plan does not fit.
+
+        This is the forecast the preflight verdict is made from. The
+        install itself measures free flash again before every file
+        (install_files_sequentially) and picks the tier from that, because
+        the running figure here drifts: a replaced file that a running
+        process still has open keeps its flash until that process exits.
         """
         cursor = avail_at_start
         net_before = 0
@@ -3359,50 +3396,143 @@ class Installer:
                     item["done"] = True
             info(f"installed dest={cand.dest} mode={cand.mode} bytes={cand.link_bytes if cand.linked else cand.bytes}")
 
-    def install_files_sequentially(self) -> None:
-        """Low-flash install (#411): replace one file at a time, codex_webui last.
+    def measure_step_flash(self, need: int) -> int | None:
+        """Free flash right now, for one sequential step that wants `need`.
 
-        Per file: write and verify <dest>.codex-new beside the destination,
-        then rename it over. The peak flash is the largest single step,
-        not every new copy at once. A tier-2 file (its new copy alone is
-        larger than the flash free at its step) first stops any running
-        copy and frees the old file; its verified rollback copy is in RAM,
-        and the destination is marked done immediately so any failure
-        from here restores it. Every failure raises InstallFailure: the
-        caller rolls back every file touched so far from RAM, leaving the
-        hub on its previous software.
+        A reading under `need` is taken again (FLASH_SETTLE_READS times at
+        most, while it keeps rising): space freed by the previous step is
+        reported only once its erase blocks have been erased. None when the
+        probe gives no answer; the step then follows the preflight plan.
+        """
+        self.measure_flash()
+        avail = self.flash_avail
+        reads = 0
+        while avail is not None and avail < need and reads < FLASH_SETTLE_READS:
+            time.sleep(FLASH_SETTLE_SECONDS)
+            self.measure_flash()
+            reads += 1
+            if self.flash_avail is None or self.flash_avail <= avail:
+                break
+            avail = self.flash_avail
+        return avail
+
+    def write_new_copy(self, cand: Candidate, new: str) -> str:
+        """Write and verify <dest>.codex-new; return "" or the failure reason."""
+        if cand.link_source and self.link_new_copy(cand, new):
+            return ""
+        cmd = (
+            f"cp {remote_quote(f'{self.stage}/{cand.staged_name}')} {remote_quote(new)} && "
+            f"chmod {remote_quote(cand.mode)} {remote_quote(new)} && "
+            f"md5sum {remote_quote(new)}"
+        )
+        code, out, err = self.run_remote_rc(cmd, timeout=180)
+        lines = out.strip().splitlines()
+        match = MD5_LINE_RE.match(lines[-1]) if code == 0 and lines else None
+        if not match or match.group(1) != cand.md5:
+            return err.strip() or "copy verification failed"
+        info(f"staged dest={new} bytes={cand.bytes}")
+        return ""
+
+    def prune_for_step(self, dest: str) -> bool:
+        """A write ran out of flash: prune backups to the newest generation
+        of each kind, once per run. True when there was something to prune."""
+        if self.pruned_to_one or not self.prune_to_one_items():
+            return False
+        kv(f"low_flash_prune_for={dest}")
+        self.prune_backups_to_one()
+        return True
+
+    def free_old_copy(self, cand: Candidate) -> None:
+        """Tier 2: stop any running copy and free the old file, whose
+        verified rollback copy is in RAM.
+
+        The file is emptied before it is removed. Emptying gives the flash
+        back even while something still has the file open, which removing
+        alone does not (on Hub 1 a removed codex_webui kept its 892 KB
+        until the update ended, and the new copy ran out of flash). While
+        the old copy is still executing the hub refuses to empty it
+        ("Text file busy"), so this waits for it to go, at most 15 s,
+        killing it outright after 5. If it never goes, the file is
+        untouched. Once emptied it is marked done, so any failure from
+        there restores it.
+        """
+        base = cand.dest.rsplit("/", 1)[-1]
+        self.tier2_used.append(cand.dest)
+        code, out, err = self.run_remote_rc(free_old_copy_command(cand.dest), timeout=60)
+        if code != 0 or "emptied" not in out:
+            raise InstallFailure(
+                f"could not free {cand.dest} for its replacement: {base} is still running ({err.strip() or 'no answer'})"
+            )
+        for item in self.changed:
+            if item["dest"] == cand.dest:
+                item["done"] = True
+        code, _out, err = self.run_remote_rc(f"rm -f {remote_quote(cand.dest)}", timeout=30)
+        if code != 0:
+            raise InstallFailure(f"could not free {cand.dest} for its replacement: {err.strip()}")
+        kv(f"tier2_freed={cand.dest}")
+        info(
+            f"freed {cand.dest} before writing its replacement "
+            "(previous copy verified in RAM)"
+        )
+
+    def install_files_sequentially(self) -> None:
+        """Low-flash install (#411, #452): replace one file at a time, codex_webui last.
+
+        Per file: measure free flash again, then write and verify
+        <dest>.codex-new beside the destination and rename it over (tier
+        1). The peak flash is the largest single step, not every new copy
+        at once. When the measured free flash does not cover the new copy
+        plus the margin, or the write runs out of flash anyway, a file
+        being replaced goes tier 2 instead of failing the install: any
+        running copy is stopped and the old file freed first (its verified
+        rollback copy is in RAM, and the destination is marked done
+        immediately so any failure from here restores it), then the new
+        copy is written and renamed in. A write that still runs out of
+        flash prunes backups to the newest generation and tries once more.
+        Only then does the step raise InstallFailure: the caller rolls
+        back every file touched so far from RAM, leaving the hub on its
+        previous software.
         """
         step("Installing files one at a time (low-flash sequential install)")
         for cand in self.active_candidates():
             new = cand.dest + NEW_SUFFIX
             self.new_copies.append(new)
-            if cand.dest in self.tier2_dests:
-                base = cand.dest.rsplit("/", 1)[-1]
-                self.run_remote_rc(f"killall {remote_quote(base)} 2>/dev/null || true", timeout=30)
-                code, _out, err = self.run_remote_rc(f"rm -f {remote_quote(cand.dest)}", timeout=30)
-                if code != 0:
-                    raise InstallFailure(f"could not free {cand.dest} for its replacement: {err.strip()}")
-                for item in self.changed:
-                    if item["dest"] == cand.dest:
-                        item["done"] = True
-                kv(f"tier2_freed={cand.dest}")
-                info(
-                    f"freed {cand.dest} before writing its replacement "
-                    "(previous copy verified in RAM)"
-                )
-            if not (cand.link_source and self.link_new_copy(cand, new)):
-                cmd = (
-                    f"cp {remote_quote(f'{self.stage}/{cand.staged_name}')} {remote_quote(new)} && "
-                    f"chmod {remote_quote(cand.mode)} {remote_quote(new)} && "
-                    f"md5sum {remote_quote(new)}"
-                )
-                code, out, err = self.run_remote_rc(cmd, timeout=180)
-                lines = out.strip().splitlines()
-                match = MD5_LINE_RE.match(lines[-1]) if code == 0 and lines else None
-                if not match or match.group(1) != cand.md5:
-                    reason = err.strip() or "copy verification failed"
+            replace = cand.action == "replace"
+            new_cost = 0 if cand.link_source else cand.flash_bytes
+            need1 = new_cost + flash_margin(new_cost) if new_cost else 0
+            avail = self.measure_step_flash(need1)
+            if avail is None:
+                tier2 = cand.dest in self.tier2_dests
+            else:
+                tier2 = replace and avail < need1
+                kv(f"step_flash dest={cand.dest} free={avail} need={need1} tier={2 if tier2 else 1}")
+            reason = ""
+            if not tier2:
+                reason = self.write_new_copy(cand, new)
+                if reason and NO_SPACE_TEXT in reason:
+                    # Out of flash with the old copy still in place. Nothing
+                    # live has changed in this step: drop the partial copy
+                    # and go on to tier 2 (a new file has no old copy to
+                    # free, so it gets the backup prune and one more try).
+                    self.run_remote_rc(f"rm -f {remote_quote(new)}", timeout=30)
+                    kv(f"step_no_space dest={cand.dest} tier=1")
+                    info(f"{cand.dest}: not enough flash to write the new copy beside the old one ({reason})")
+                    if replace:
+                        tier2 = True
+                    elif self.prune_for_step(cand.dest):
+                        reason = self.write_new_copy(cand, new)
+                elif reason:
                     raise InstallFailure(f"could not write {new}: {reason}")
-                info(f"staged dest={new} bytes={cand.bytes}")
+            if tier2:
+                self.free_old_copy(cand)
+                reason = self.write_new_copy(cand, new)
+                if reason and NO_SPACE_TEXT in reason:
+                    self.run_remote_rc(f"rm -f {remote_quote(new)}", timeout=30)
+                    kv(f"step_no_space dest={cand.dest} tier=2")
+                    if self.prune_for_step(cand.dest):
+                        reason = self.write_new_copy(cand, new)
+            if reason:
+                raise InstallFailure(f"could not write {new}: {reason}")
             code, _out, err = self.run_remote_rc(
                 f"mv -f {remote_quote(new)} {remote_quote(cand.dest)}", timeout=60
             )
@@ -3422,7 +3552,7 @@ class Installer:
         back, the old file is restored but nothing starts it again (init.sh
         starts services at boot only), so do it here, best effort.
         """
-        if not self.tier2_dests:
+        if not self.tier2_used:
             return
         try:
             self.start_services()
