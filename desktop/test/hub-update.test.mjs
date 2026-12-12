@@ -387,6 +387,84 @@ function writeMd5Helper(dir) {
   return helper;
 }
 
+/**
+ * The Windows stand-in ssh for makeFakeHub: a hard link to this Node binary,
+ * named fake-ssh.exe. Production passes real ssh flags (`-p`, `-i`, …) that
+ * Node would reject as its own, so NODE_OPTIONS=--require=<preload> loads
+ * the fake before Node parses its command line; the preload reads stdin
+ * synchronously, answers the one hub command, and exits — the ssh flags are
+ * never parsed. (A .cmd shim would need shell:true, which Node refuses for
+ * .bat/.cmd spawns since CVE-2024-27980, and a .sh script is `spawn EFTYPE`
+ * on Windows.) It emulates only the status/apply surface makeFakeHub's
+ * shell fake has: status answers from hubRoot as hub_update.sh status does,
+ * apply records its RESULT line. POSIX keeps the shell fake, which runs the
+ * real hub_update.sh status. The preload lives at a stable per-process path
+ * (not in the per-test dir, which the test deletes) and ignores any Node
+ * launch whose arguments are not ssh-shaped.
+ */
+function writeWindowsFakeSsh(dir, { hubRoot, realStage, fakeStage, realCacheStage, fakeCacheStage, log, cacheAvail, cacheOta, cacheOtaProbeFails }) {
+  const preload = path.join(fs.realpathSync(os.tmpdir()), `melodious-fake-ssh-${process.pid}.cjs`);
+  fs.writeFileSync(preload, [
+    "'use strict';",
+    'if (!process.argv.some((a) => /^root@/.test(a))) return; // not a fake-ssh launch: a plain Node child runs on',
+    'const fs = require("fs"), path = require("path"), crypto = require("crypto");',
+    "const HUB_ROOT = " + JSON.stringify(hubRoot) + ";",
+    "const REAL_STAGE = " + JSON.stringify(realStage) + ";",
+    "const FAKE_STAGE = " + JSON.stringify(fakeStage) + ";",
+    "const REAL_CACHE = " + JSON.stringify(realCacheStage) + ";",
+    "const FAKE_CACHE = " + JSON.stringify(fakeCacheStage) + ";",
+    "const LOG = " + JSON.stringify(log) + ";",
+    "const CACHE_AVAIL = " + JSON.stringify(cacheAvail) + ";",
+    "const CACHE_OTA = " + JSON.stringify(cacheOta) + ";",
+    "const CACHE_OTA_FAILS = " + JSON.stringify(cacheOtaProbeFails) + ";",
+    'const cmd = process.argv[process.argv.length - 1] || "";',
+    "function readStdin() { const chunks = [], buf = Buffer.alloc(65536); for (;;) { let n; try { n = fs.readSync(0, buf, 0, buf.length, null); } catch { break; } if (!n) break; chunks.push(Buffer.from(buf.subarray(0, n))); } return Buffer.concat(chunks); }",
+    "const input = readStdin();",
+    'try { fs.appendFileSync(LOG, cmd + "\\n"); } catch {}',
+    "const out = (s) => { if (s) fs.writeSync(1, s); };",
+    "const hubPath = (d) => path.join(HUB_ROOT, ...d.split(\"/\").filter(Boolean));",
+    "const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };",
+    "const md5File = (p) => crypto.createHash(\"md5\").update(fs.readFileSync(p)).digest(\"hex\");",
+    "function statusText(dests) {",
+    "  const lines = [];",
+    "  for (const d of dests) { const p = hubPath(d);",
+    '    if (isFile(p)) lines.push("file " + md5File(p) + " " + d, "file_size " + fs.statSync(p).size + " " + d);',
+    '    else lines.push("file absent " + d); }',
+    "  let mem = 0;",
+    '  try { for (const line of fs.readFileSync(hubPath("/proc/meminfo"), "utf8").split("\\n")) { const m = /^(MemFree|Inactive\\(file\\)|SReclaimable):\\s+(\\d+)/.exec(line); if (m) mem += Number(m[2]); } } catch {}',
+    '  let wiring = "ok";',
+    '  try { if (!isFile(hubPath("/data/codex/bin/dropbearmulti")) || fs.readlinkSync(hubPath("/data/codex/bin/dropbear")) !== "dropbearmulti" || fs.readlinkSync(hubPath("/data/codex/bin/dropbearkey")) !== "dropbearmulti") wiring = "broken"; } catch { wiring = "broken"; }',
+    '  lines.push("memfree_kb " + mem, "wiring " + wiring, "hub_id " + (isFile(hubPath("/data/codex/hub_id")) ? "yes" : "no"));',
+    '  if (isFile(hubPath("/etc/melodious-off")) || isFile(hubPath("/data/codex/melodious-off"))) lines.push("melodious off");',
+    '  return lines.join("\\n") + "\\n"; }',
+    'if (cmd.startsWith("S=/var/volatile/codex-update-")) { fs.mkdirSync(path.join(REAL_STAGE, "files"), { recursive: true }); out(FAKE_STAGE + "\\n"); process.exit(0); }',
+    'if (cmd.startsWith("S=/cache/codex-update-")) { fs.mkdirSync(path.join(REAL_CACHE, "files"), { recursive: true }); out(FAKE_CACHE + "\\n"); process.exit(0); }',
+    "for (const [fake, real] of [[FAKE_STAGE, REAL_STAGE], [FAKE_CACHE, REAL_CACHE]]) {",
+    '  const md5pre = "md5sum " + fake + "/";',
+    '  if (cmd.startsWith(md5pre)) { out(md5File(path.join(real, ...cmd.slice(md5pre.length).split("/"))) + "  " + cmd.slice(7) + "\\n"); process.exit(0); }',
+    '  const rmpre = "rm -f " + fake + "/";',
+    '  if (cmd.startsWith(rmpre)) { try { fs.rmSync(path.join(real, ...cmd.slice(rmpre.length).split("/")), { force: true }); } catch {} process.exit(0); }',
+    '  const spre = "sh " + fake + "/hub_update.sh status ";',
+    "  if (cmd.startsWith(spre)) { out(statusText(cmd.slice(spre.length).trim().split(/\\s+/).filter(Boolean))); process.exit(0); }",
+    '  if (cmd === fake + "/codex_flash_free /cache") {',
+    "    if (CACHE_AVAIL === null) process.exit(1);",
+    '    out("flash type=0x72b6 total_bytes=5242880 free_bytes=" + CACHE_AVAIL + " avail_bytes=" + CACHE_AVAIL + " path=/cache\\n"); process.exit(0); }',
+    '  const catpre = "cat > " + fake + "/";',
+    '  if (cmd.startsWith(catpre)) { const dest = path.join(real, ...cmd.slice(catpre.length).split(" ")[0].split("/")); fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.writeFileSync(dest, input); process.exit(0); }',
+    '  if (cmd.includes("hub_update.sh apply " + fake)) { fs.mkdirSync(real, { recursive: true }); fs.writeFileSync(path.join(real, "log"), "RESULT ok restarted\\n"); process.exit(0); }',
+    '  if (cmd.startsWith("cat " + fake + "/log")) { try { out(fs.readFileSync(path.join(real, "log"), "utf8")); } catch {} process.exit(0); }',
+    '  if (cmd.includes("rm -rf " + fake + "; fi")) { fs.rmSync(real, { recursive: true, force: true }); process.exit(0); }',
+    "}",
+    'if (cmd.startsWith("for p in /cache/tempOta ")) { if (CACHE_OTA_FAILS) process.exit(1); out(CACHE_OTA.map((p) => "ota=" + p + "\\n").join("")); process.exit(0); }',
+    "process.exit(99);",
+    "",
+  ].join("\n"));
+  process.env.NODE_OPTIONS = `--require=${preload}`;
+  const sshPath = path.join(dir, "fake-ssh.exe");
+  try { fs.linkSync(process.execPath, sshPath); } catch { fs.copyFileSync(process.execPath, sshPath); }
+  return sshPath;
+}
+
 /** A stand-in ssh: the real hub_update.sh answers `status` from hubRoot; `apply` only records a result. */
 function makeFakeHub(dir, { memFreeKb = 16384, cacheAvail = null, cacheOta = [], cacheOtaProbeFails = false } = {}) {
   const hubRoot = path.join(dir, "hubroot");
@@ -409,8 +487,10 @@ function makeFakeHub(dir, { memFreeKb = 16384, cacheAvail = null, cacheOta = [],
     fs.symlinkSync("dropbearmulti", path.join(hubRoot, `data/codex/bin/${name}`));
   }
   const md5helper = writeMd5Helper(dir);
-  const sshPath = path.join(dir, "fake-ssh.sh");
-  fs.writeFileSync(sshPath, [
+  const sshPath = win
+    ? writeWindowsFakeSsh(dir, { hubRoot, realStage, fakeStage, realCacheStage, fakeCacheStage, log, cacheAvail, cacheOta, cacheOtaProbeFails })
+    : path.join(dir, "fake-ssh.sh");
+  if (!win) fs.writeFileSync(sshPath, [
     "#!/bin/sh",
     "shift $(( $# - 1 ))",
     "cmd=$1",
