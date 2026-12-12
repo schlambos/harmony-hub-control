@@ -276,7 +276,8 @@ function Test-DropbearBytes([byte[]]$Data, [string]$Label) {
     $sha = [System.Security.Cryptography.SHA256]::Create().ComputeHash($Data)
     $digest = [BitConverter]::ToString($sha).Replace("-", "").ToLowerInvariant()
     if ($digest -cne $DropbearSha256) { throw $DropbearChecksumMismatch }
-    return $Data
+    # The comma keeps PowerShell from unrolling the byte array into objects.
+    return ,$Data
 }
 
 function Resolve-DropbearBytes() {

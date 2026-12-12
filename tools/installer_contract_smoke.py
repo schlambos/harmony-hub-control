@@ -2236,6 +2236,14 @@ class PythonInstallerDropbearOnDemand(unittest.TestCase):
     def run_install(self, *extra: str):
         return self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID, *extra))
 
+    def test_the_pinned_size_sha_and_flash_cost_match_the_binary(self):
+        self.assertEqual(len(self.DROPBEAR), INST.dropbear_source.DROPBEAR_SIZE)
+        self.assertEqual(md5_bytes(self.DROPBEAR), INST.DROPBEAR_PIN_MD5)
+        self.assertEqual(
+            INST.flash_estimate(self.DROPBEAR, "dropbearmulti.codex-new"),
+            INST.dropbear_source.DROPBEAR_FLASH_BYTES,
+        )
+
     def test_a_hub_without_it_fetches_the_pinned_build_in_memory(self):
         self.hub.fs.pop(INST.DROPBEAR_DEST, None)
         before = sorted(os.listdir(self.harness._tmpdir))
