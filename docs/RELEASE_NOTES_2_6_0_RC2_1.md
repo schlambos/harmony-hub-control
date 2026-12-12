@@ -1,4 +1,4 @@
-# Melodious 2.6.0-rc2.1
+# Melodious RC2.1
 
 A small follow-up to [2.6.0-rc2](https://github.com/schlambos/harmony-hub-control/releases/tag/v2.6.0-rc2).
 The hub installers and desktop app are new; the Android and iOS apps are the rc2 files, attached
