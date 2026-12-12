@@ -90,6 +90,14 @@ FAKE_HANDOFF_STAMP = "20260101-000000"
 FAKE_EXISTING_GENERATION = "/data/codex-backups/webui-handoff-20251231-235959"
 
 
+# The hub runs these scripts under BusyBox ash. A Windows host has no POSIX
+# /bin/sh with hub paths, so those tests run on Linux and macOS only.
+POSIX_HUB_SHELL = unittest.skipUnless(
+    os.name == "posix",
+    "runs hub shell scripts (BusyBox ash) under a POSIX /bin/sh, not on Windows",
+)
+
+
 def load_installer_module():
     """Import install_webui.py without executing installer logic."""
     spec = importlib.util.spec_from_file_location("install_webui_under_test", INSTALLER_PY)
@@ -2586,6 +2594,7 @@ class PythonInstallerFlash(unittest.TestCase):
         self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_multi(stdout, "extender_package bytes"), [])
 
+    @POSIX_HUB_SHELL
     def test_extender_scan_walks_folders_without_following_links(self):
         """[PYTHON BEHAVIORAL] the scan itself, run by a local sh on a copy of
         the tree: every regular file in every folder counts, hidden ones too,
@@ -3520,6 +3529,7 @@ class PythonInstallerSshKeyOnly(unittest.TestCase):
         self.assertNotIn(INST.SSH_KEY_ONLY_CONF, self.hub.fs)
 
 
+@POSIX_HUB_SHELL
 class HarmonyNgShellCommands(unittest.TestCase):
     """[SHELL] the scan and the backup+remove command, run by a real sh in a
     scratch root (hub paths relocated)."""
@@ -4153,6 +4163,7 @@ class PythonInstallerTwoScreen(unittest.TestCase):
         self.assertNotIn(("raw_read", INST.HAL_PATH), hub.events)
 
 
+@POSIX_HUB_SHELL
 class RcsLocalHalBoot(unittest.TestCase):
     """[SHELL BEHAVIORAL] the two hal blocks of rcS.local, run by /bin/sh in a
     scratch root with mount, md5sum, pidof and sleep stubbed: which copy gets
@@ -4513,6 +4524,7 @@ run_rcs
         out = out_log.read_text() if out_log.exists() else ""
         return subprocess.CompletedProcess(["/bin/sh"], rc, out, "")
 
+    @POSIX_HUB_SHELL
     def test_real_rcs_local_with_melodious_off_invokes_zero_codex_and_zero_bind_mounts(self):
         root = self._make_boot_root()
         (root / "etc/melodious-off").write_text("off 20261111-120000\n")
@@ -4567,6 +4579,7 @@ run_rcs
         self.assertIn("init.sh ", inv_on)
         self.assertIn("bin/codex_webui 8080", inv_on, done_on.stdout + "\nLOG:\n" + (root / "var/volatile/codex-init.log").read_text())
 
+    @POSIX_HUB_SHELL
     def test_defense_in_depth_scripts_and_lua_plugins_honor_melodious_off(self):
         root = Path(tempfile.mkdtemp(prefix="did-off-"))
         self.addCleanup(shutil.rmtree, root, True)
@@ -5212,6 +5225,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
                     self.assertIn(INST.MELODIOUS_OFF_REFUSAL, stderr)
                     self.assertEqual([e for e in hub.events if e[0] == "persistent_write"], [])
 
+    @POSIX_HUB_SHELL
     def test_turn_off_preflight_only_checks_all_gates_and_mutates_nothing(self):
         before = self.tree.snapshot()
         code, out, err = self.run_cli("--turn-off", "--preflight-only", "--no-prompt")
@@ -5224,6 +5238,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertEqual(self.tree.snapshot(), before)
         self.assertEqual(self.ports_waited, [])
 
+    @POSIX_HUB_SHELL
     def test_turn_off_current_hub_writes_only_marker_restores_wan_and_verifies_reboot(self):
         before = self.tree.snapshot()
         code, out, err = self.run_cli("--turn-off", "--no-prompt", "--i-understand-experimental")
@@ -5269,6 +5284,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(self.tree.snapshot(), before)
 
+    @POSIX_HUB_SHELL
     def test_bootstrap_older_install_updates_gate_scripts_and_prunes_handoffs(self):
         # Simulate pre-single-state rcS.local and netservicestarter.lua without /etc/melodious-off,
         # plus 3 existing webui-handoff backups so pruning to HANDOFF_KEEP=3 runs.
@@ -5287,6 +5303,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertIn(b"/etc/melodious-off", self.tree.read("/opt/luaworks/tasks/connectserver/netservicestarter.lua"))
         self.assertTrue(self.tree.exists("/etc/melodious-off"))
 
+    @POSIX_HUB_SHELL
     def test_false_success_prevented_on_no_reboot_or_any_surviving_component(self):
         # 1. Reboot did not happen (boot_id/btime/uptime unchanged).
         self.tree.reboot_noops = True
@@ -5316,6 +5333,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
                 self.assertEqual(code, 1, expected_reason)
                 self.assertIn(expected_reason, err)
 
+    @POSIX_HUB_SHELL
     def test_duplicate_remote_gate_refuses_noscreen_dups_and_warns_two_screen(self):
         # Two Smart Controls (16414) -> refused without --force, allowed with --force.
         self.tree.rf_reply = RF_INFO_TWO_SMART
@@ -5340,6 +5358,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertEqual(code_s, 0, err_s or out_s)
         self.assertIn("EquadID 16417, slots 1, 2", out_s)
 
+    @POSIX_HUB_SHELL
     def test_wifi_survival_gate_reconnects_wifi_off_and_switches_from_wired_ip(self):
         # 1. Pristine wpa_supplicant.conf without network={ -> refused unless --force.
         self.tree.put("/etc/wpa_supplicant.conf", "ctrl_interface=/var/run/wpa_supplicant\n")
@@ -5375,6 +5394,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         verify_hosts = [h for h, cmd in self.hosts_contacted if "verify-off" in cmd]
         self.assertEqual(verify_hosts, ["192.0.2.10"])
 
+    @POSIX_HUB_SHELL
     def test_fresh_hub_local_account_and_unprovisioned_refused_unless_force(self):
         # #130 local account
         self.tree.put("/data/luaworks/provision/preferences", LOCAL_PREFS_JSON)
@@ -5396,6 +5416,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertIn("WARNING:", out_f)
         self.assertTrue(self.tree.exists("/etc/melodious-off"))
 
+    @POSIX_HUB_SHELL
     def test_hardened_ssh_survival_checks_never_bypassed_by_force(self):
         # 1. Missing authorized_keys or whitespace-only authorized_keys
         self.tree.put("/home/root/.ssh/authorized_keys", "   \n")
@@ -5421,6 +5442,7 @@ class SingleStateTurnOffOnFlow(unittest.TestCase):
         self.assertEqual(code4, 1)
         self.assertIn("dropbear_rsa_host_key", err4)
 
+    @POSIX_HUB_SHELL
     def test_turn_on_checks_hal_load_unlinks_markers_and_verifies_reboot(self):
         # Turn off first.
         code_off, out_off, err_off = self.run_cli("--turn-off", "--no-prompt", "--i-understand-experimental")
