@@ -810,6 +810,16 @@ int stage_png_text(
         snprintf(msg, msg_len, "The %s must be %lux%lu pixels, not %lux%lu.", what, want_w, want_h, w, h);
         goto out;
     }
+    /* Exact-size pictures (a background, an activity icon) must be kinds a
+     * screen remote shows (#238, #462): 8-bit RGBA (colour type 6, what a
+     * browser canvas writes) or 8-bit palette (colour type 3, what an Elite
+     * shows). An RGB picture stays blank on an Ultimate, so accepting one
+     * would save a picture that never appears. Pictures of any size
+     * (Logitech's own logos) keep whatever kind Logitech sent. */
+    if (want_w && (n < 26 || bytes[24] != 8 || (bytes[25] != 6 && bytes[25] != 3))) {
+        snprintf(msg, msg_len, "The %s must be an 8-bit RGBA or palette PNG.", what);
+        goto out;
+    }
     if (!want_w && (w < 1 || h < 1 || w > MAX_REMOTE_IMAGE_SIDE || h > MAX_REMOTE_IMAGE_SIDE)) {
         snprintf(msg, msg_len, "The %s must be at most %lux%lu pixels, not %lux%lu.", what,
             MAX_REMOTE_IMAGE_SIDE, MAX_REMOTE_IMAGE_SIDE, w, h);

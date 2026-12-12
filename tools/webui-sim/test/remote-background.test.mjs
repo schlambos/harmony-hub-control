@@ -136,14 +136,17 @@ const post = (path, body, headers = {}) => fetch(`${BASE}${path}`, {
 });
 const getJson = async (path) => (await fetch(`${BASE}${path}`)).json();
 
-// The header the hub checks: signature, IHDR, width, height.
-function png(width, height) {
+// The header the hub checks: signature, IHDR, width, height, bit depth and
+// colour type (8-bit RGBA by default, as a browser canvas writes).
+function png(width, height, colourType = 6, bitDepth = 8) {
   const b = Buffer.alloc(40);
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0);
   b.writeUInt32BE(13, 8);
   b.write("IHDR", 12, "latin1");
   b.writeUInt32BE(width, 16);
   b.writeUInt32BE(height, 20);
+  b[24] = bitDepth;
+  b[25] = colourType;
   return `data:image/png;base64,${b.toString("base64")}`;
 }
 const upload = () => post("/api/remote-background", uploadRequest(png(240, 320), png(60, 80)));
@@ -216,6 +219,14 @@ describe("simulator remote background", () => {
     assert.match((await thumb.json()).error, /must be 60x80/);
     const notPng = await post("/api/remote-background", uploadRequest("data:image/png;base64,R0lGODlh", png(60, 80)));
     assert.match((await notPng.json()).error, /isn't a PNG|isn't base64/);
+    // A remote can't show an RGB PNG (it stays blank on an Ultimate, #238),
+    // and only 8-bit pictures; a palette PNG shows on an Elite (#462).
+    const rgb = await post("/api/remote-background", uploadRequest(png(240, 320, 2), png(60, 80)));
+    assert.equal(rgb.status, 400);
+    assert.match((await rgb.json()).error, /8-bit RGBA or palette/);
+    const deep = await post("/api/remote-background", uploadRequest(png(240, 320, 6, 16), png(60, 80)));
+    assert.equal(deep.status, 400);
+    assert.match((await deep.json()).error, /8-bit RGBA or palette/);
     assert.equal((await post("/api/remote-background", { action: "select", image: "nope.png" })).status, 422);
     assert.equal((await post("/api/remote-background", { action: "select", image: "../x.png" })).status, 400);
     assert.equal((await post("/api/remote-background", { action: "rotate" })).status, 400);
@@ -223,6 +234,15 @@ describe("simulator remote background", () => {
     const bg = readBackground((await getJson("/api/remote-background")).settings);
     assert.equal(bg.isDefault, true);
     assert.deepEqual(bg.pictures, []);
+  });
+
+  it("accepts a palette PNG, which an Elite shows (#462)", async () => {
+    const palette = await post("/api/remote-background", uploadRequest(png(240, 320, 3), png(60, 80, 3)));
+    assert.equal(palette.status, 200);
+    assert.equal((await palette.json()).ok, true);
+    const bg = readBackground((await getJson("/api/remote-background")).settings);
+    assert.equal(bg.isDefault, false);
+    assert.deepEqual(bg.pictures, [bg.current]);
   });
 
   it("takes changes only as JSON from the hub's own pages", async () => {

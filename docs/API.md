@@ -1796,10 +1796,13 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/remote-background" -Method Post `
 ```
 
 - `{"action":"upload","image":<PNG>,"thumbnail":<PNG>}`: base64 or `data:`
-  URLs of a 240x320 PNG and its 60x80 thumbnail, at most 512 KB each. The hub
+  URLs of a 240x320 PNG and its 60x80 thumbnail, at most 512 KB each. Each
+  must be an 8-bit RGBA or palette PNG: those are the kinds a screen remote
+  shows (an RGB PNG stays blank). The hub
   checks both, saves them as `<name>.png` and `<name>_small.png`, makes the
   picture the background and puts it first in `UserImages`; a picture that
-  drops off the list (past `MaxCount`) is deleted.
+  drops off the list (past `MaxCount`) is deleted. The change moves
+  `contentVersion`, which is what makes the remote fetch the picture.
 - `{"action":"select","image":"<name>.png"}` makes a picture already in
   `UserImages` the background; `{"action":"default"}` goes back to Logitech's
   default.

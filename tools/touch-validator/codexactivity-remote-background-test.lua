@@ -134,9 +134,9 @@ local function be32(n)
   return string.char(math.floor(n / 16777216) % 256, math.floor(n / 65536) % 256,
     math.floor(n / 256) % 256, n % 256)
 end
-local function png(width, height, tag)
+local function png(width, height, tag, colourType, bitDepth)
   return "\137PNG\r\n\26\n" .. "\0\0\0\13IHDR" .. be32(width) .. be32(height) ..
-    "\8\2\0\0\0" .. (tag or "pixels")
+    string.char(bitDepth or 8, colourType or 6) .. "\0\0\0" .. (tag or "pixels")
 end
 
 -- The fake hub: JSON resources and images with etags, the staged upload, and
@@ -326,6 +326,7 @@ end
 resetHub({ Settings = eliteSettings() })
 stage(png(240, 320, "full"), png(60, 80, "small"))
 local before = digest.configVersion
+local contentBefore = tonumber(digest.contentVersion) or 0
 local r = background({ action = "upload" })
 local name = r.saved and r.saved:match("^(.+)%.png$")
 check("upload: ok, with the saved picture's name",
@@ -342,6 +343,10 @@ check("upload: other settings untouched",
   setting("ScreenBrightness")[1] == "85" and stored("Settings").RemoteName == "Harmony Elite")
 check("upload: one revision published", hub.published == 1 and digest.configVersion == before + 1 and
   r.configVersion == digest.configVersion)
+-- A screen remote fetches its pictures only when contentVersion moves
+-- (#462), so every background change must move it, not just configVersion.
+check("upload: contentVersion moves so the remote fetches the picture",
+  digest.contentVersion == contentBefore + 1 and r.contentVersion == digest.contentVersion, encodeJson(r))
 
 -- A full list: the oldest picture drops off and loses its files.
 local five = {}
@@ -361,22 +366,28 @@ check("full list: the dropped picture's files are deleted, nothing else",
 
 -- Select a listed picture; selecting it again changes nothing.
 resetHub({ Settings = eliteSettings({ "a.png", "b.png" }, { "a.png" }) })
+contentBefore = tonumber(digest.contentVersion) or 0
 r = background({ action = "select", image = "b.png" })
 check("select: switches the background", r.ok and r.changed and setting("BackgroundImage")[1] == "b.png" and
   hub.published == 1, encodeJson(r))
+check("select: contentVersion moves so the remote fetches the picture",
+  digest.contentVersion == contentBefore + 1 and r.contentVersion == digest.contentVersion, encodeJson(r))
 check("select: the list is unchanged", encodeJson(setting("UserImages")) == '["a.png","b.png"]')
 r = background({ action = "select", image = "b.png" })
-check("select again: unchanged, nothing saved or published", r.ok and r.changed == false and hub.published == 1,
-  encodeJson(r))
+check("select again: unchanged, nothing saved or published", r.ok and r.changed == false and hub.published == 1 and
+  digest.contentVersion == contentBefore + 1, encodeJson(r))
 
 r = background({ action = "select", image = "c.png" })
 check("select a picture that isn't listed: refused", r.ok == false and setting("BackgroundImage")[1] == "b.png",
   encodeJson(r))
 
 -- Back to Logitech's default background.
+contentBefore = tonumber(digest.contentVersion) or 0
 r = background({ action = "default" })
 check("default: the remote's own default picture", r.ok and setting("BackgroundImage")[1] == DEFAULT and
   encodeJson(setting("UserImages")) == '["a.png","b.png"]', encodeJson(r))
+check("default: contentVersion moves so the remote fetches the picture",
+  digest.contentVersion == contentBefore + 1 and r.contentVersion == digest.contentVersion, encodeJson(r))
 
 -- Bad uploads: nothing saved, nothing published.
 local function refused(label, image, small, pattern)
@@ -393,6 +404,15 @@ refused("thumbnail of the wrong size: refused", png(240, 320), png(80, 60), "mus
 refused("upload that isn't a PNG: refused", "GIF89a" .. string.rep("x", 40), png(60, 80), "isn't a PNG")
 refused("upload without its thumbnail: refused", png(240, 320), nil, "thumbnail wasn't received")
 refused("upload over 512 KB: refused", png(240, 320, string.rep("x", 512 * 1024)), png(60, 80), "larger than 512 KB")
+-- Remotes don't show every PNG kind (#238, #462): an 8-bit RGBA picture (what
+-- a browser canvas writes) and an 8-bit palette picture (what the Elite
+-- shows) are accepted; RGB stays blank on a screen remote, so it is refused.
+refused("upload of an RGB PNG: refused", png(240, 320, "rgb", 2), png(60, 80), "8-bit RGBA or palette")
+refused("upload of a 16-bit PNG: refused", png(240, 320, "deep", 6, 16), png(60, 80), "8-bit RGBA or palette")
+resetHub({ Settings = eliteSettings() })
+stage(png(240, 320, "palette", 3), png(60, 80, "palette", 3))
+r = background({ action = "upload" })
+check("upload of a palette PNG: accepted", r.ok == true and r.changed == true, encodeJson(r))
 
 resetHub({ Settings = eliteSettings() })
 r = background({ action = "rotate" })
