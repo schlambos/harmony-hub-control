@@ -1213,6 +1213,12 @@
       next: "Wait a minute for the hub to finish restarting on Wi-Fi, then open the web app, or run the installer again. Keep the hub on its wall adapter.",
     },
     {
+      key: "ssh_upload_dropped",
+      pattern: /link to the hub keeps dropping/i,
+      what: "The connection to the hub kept dropping while files were being sent to it.",
+      next: "Move the hub closer to the router or use a wired computer, then try again. Nothing changed on the hub.",
+    },
+    {
       key: "ssh_ended",
       pattern: /ssh exited with (null|\d+)|EPIPE|Broken pipe/i,
       what: "The connection to the hub over SSH ended before the update finished.",

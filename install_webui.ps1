@@ -397,6 +397,7 @@ $PlainErrors = @(
     @{ Key = "config_uncertain"; Pattern = "BLOCKED_CONFIGURATION_UNCERTAINTY"; What = "The hub has no clear Melodious setup to update, so the installer cannot tell what to keep."; Next = "Pass the numeric Hub ID, or use a clean install, then run the installer again. Nothing was changed." }
     @{ Key = "validation"; Pattern = "BLOCKED_VALIDATION_FAILURE|Installer preflight blocked"; What = "A safety check failed before anything was installed."; Next = "Nothing was changed. Read the technical details in the log, fix the cause, then run the installer again." }
     @{ Key = "webui_unreachable"; Pattern = "did not become reachable|Web UI did not|unreachable on port 8080|did not answer[^\n]*8080|8080[^\n]*did not answer"; What = "Melodious was installed, but the hub web app did not answer on port 8080 in time."; Next = "Wait a minute for the hub to finish restarting on Wi-Fi, then open the web app, or run the installer again. Keep the hub on its wall adapter." }
+    @{ Key = "ssh_upload_dropped"; Pattern = "link to the hub keeps dropping"; What = "The connection to the hub kept dropping while files were being sent to it."; Next = "Move the hub closer to the router or use a wired computer, then try again. Nothing changed on the hub." }
     @{ Key = "ssh_ended"; Pattern = "ssh exited with (null|\d+)|EPIPE|Broken pipe"; What = "The connection to the hub over SSH ended before the update finished."; Next = "Keep this computer and the hub on the same network and keep the hub plugged in, then try again. If it keeps happening, check the log and try the installer again." }
     @{ Key = "host_key_changed"; Pattern = "REMOTE HOST IDENTIFICATION|SSH host key changed|Host key verification failed"; What = "The hub security key changed since the last connection."; Next = "If you reset this hub yourself, trust the new key and try again. Otherwise, stop and check that you are connected to your own hub." }
     @{ Key = "ssh_key_refused"; Pattern = "Permission denied"; What = "The hub refused the SSH key."; Next = "Use the SSH key that the installer created for this hub, then try again. The key is in the .ssh folder on this computer." }
@@ -1333,6 +1334,8 @@ function Get-SshArgs() {
         "-o", "IdentitiesOnly=yes",
         "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ServerAliveInterval=10",
+        "-o", "ServerAliveCountMax=3",
         "$SshUser@$HubHost"
     )
     return $args
@@ -2148,10 +2151,40 @@ function Send-CandidatesToStage() {
         $remote = "$WorkRoot/$name"
         $command = "cat > $(Remote-Quote $remote) && chmod 600 $(Remote-Quote $remote)"
         $timeout = [Math]::Max(90000, 45000 + [int]($cand.Bytes / 12) )
-        Invoke-Remote $command (Get-CandidateData $cand) $timeout | Out-Null
+        $data = Get-CandidateData $cand
         $shown = $cand.Md5
         if ($cand.Sensitive) { $shown = "<hidden>" }
-        KV "staged index=$i dest=$($cand.Dest) bytes=$($cand.Bytes) md5=$shown"
+        # #456: on a weak or flaky link an upload can stall partway and time
+        # out. Resend just this file (partial removed first, md5 checked
+        # after each try) instead of aborting the whole install; only a link
+        # that keeps dropping stops it, saying so plainly.
+        $lastError = $null
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+                Invoke-Remote $command $data $timeout | Out-Null
+                $got = Get-RemoteMd5 $remote
+                if ($got -cne $cand.Md5) {
+                    if ($cand.Sensitive) { throw "staged sensitive candidate failed md5 verification" }
+                    throw "staged md5 mismatch for $remote after upload"
+                }
+            } catch {
+                $lastError = $_.Exception.Message
+                if ($attempt -lt 3) {
+                    Info "upload of $name attempt $attempt failed; removing the partial file and retrying"
+                    try { Invoke-RemoteRc "rm -f $(Remote-Quote $remote)" $null 30000 | Out-Null } catch {}
+                    Start-Sleep -Seconds 2
+                }
+                continue
+            }
+            $lastError = $null
+            $watch.Stop()
+            KV "staged index=$i dest=$($cand.Dest) bytes=$($cand.Bytes) md5=$shown secs=$([Math]::Round($watch.Elapsed.TotalSeconds, 2))"
+            break
+        }
+        if ($null -ne $lastError) {
+            throw "upload of $($cand.Dest) to staging failed after 3 attempts: $lastError. The link to the hub keeps dropping, so move the hub closer to the router or use a wired computer, then try again. Nothing changed on the hub."
+        }
     }
 }
 

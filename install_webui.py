@@ -666,6 +666,12 @@ PLAIN_ERRORS = [
         "Wait a minute for the hub to finish restarting on Wi-Fi, then open the web app, or run the installer again. Keep the hub on its wall adapter.",
     ),
     (
+        "ssh_upload_dropped",
+        r"link to the hub keeps dropping",
+        "The connection to the hub kept dropping while files were being sent to it.",
+        "Move the hub closer to the router or use a wired computer, then try again. Nothing changed on the hub.",
+    ),
+    (
         "ssh_ended",
         r"ssh exited with (null|\d+)|EPIPE|Broken pipe",
         "The connection to the hub over SSH ended before the update finished.",
@@ -1993,6 +1999,10 @@ class Installer:
             "BatchMode=yes",
             "-o",
             "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=3",
             f"{self.args.ssh_user}@{self.args.hub_host}",
         ]
 
@@ -2123,9 +2133,44 @@ class Installer:
                 f"chmod 600 {remote_quote(remote)}"
             )
             timeout = max(90, 45 + int(cand.bytes / 12000))
-            self.run_remote(command, cand.data(), timeout=timeout, quiet=True)
+            data = cand.data()
             shown = "<hidden>" if cand.sensitive else cand.md5
-            kv(f"staged index={index} dest={cand.dest} bytes={cand.bytes} md5={shown}")
+            # #456: on a weak or flaky link an upload can stall partway and
+            # time out. Resend just this file (partial removed first, md5
+            # checked after each try) instead of aborting the whole install;
+            # only a link that keeps dropping stops it, saying so plainly.
+            last_error: Exception | None = None
+            for attempt in range(1, 4):
+                started = time.monotonic()
+                try:
+                    self.run_remote(command, data, timeout=timeout, quiet=True)
+                    got = self.remote_md5(remote, timeout=30)
+                    if got != cand.md5:
+                        if cand.sensitive:
+                            raise RuntimeError("staged sensitive candidate failed md5 verification")
+                        raise RuntimeError(
+                            f"staged md5 mismatch for {remote} after upload: "
+                            f"expected {cand.md5} got {got or 'no answer'}"
+                        )
+                except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                    last_error = exc
+                    if attempt < 3:
+                        info(f"upload of {name} attempt {attempt} failed; removing the partial file and retrying")
+                        try:
+                            self.run_remote_rc(f"rm -f {remote_quote(remote)}", timeout=30)
+                        except Exception:
+                            pass
+                        time.sleep(2)
+                    continue
+                last_error = None
+                kv(f"staged index={index} dest={cand.dest} bytes={cand.bytes} md5={shown} secs={time.monotonic() - started:.2f}")
+                break
+            if last_error is not None:
+                raise RuntimeError(
+                    f"upload of {cand.dest} to staging failed after 3 attempts: {last_error}. "
+                    "The link to the hub keeps dropping, so move the hub closer to the router "
+                    "or use a wired computer, then try again. Nothing changed on the hub."
+                )
 
     def upload_flash_helper(self) -> None:
         if not FLASH_HELPER.is_file():

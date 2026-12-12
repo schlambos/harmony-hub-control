@@ -421,11 +421,14 @@ end
 local function statePayload(cfg)
   local account = session.getAccount()
   local id = account and account.currentActivityId or digest.activityId or "-1"
+  local digestId = digest.activityId
   local deviceCount, commandCount = inventoryCounts(account)
   local ip = system.getNetworkAttribute("ipaddr")
   local payload = {
     activityId = tostring(id or "-1"),
     activity = activityName(account, id),
+    digestActivityId = digestId and tostring(digestId) or nil,
+    digestActivity = digestId and activityName(account, digestId) or nil,
     activityStatus = digest.activityStatus or 0,
     stateVersion = digest.stateVersion or 0,
     firmware = system.getFirmwareVersion(),
