@@ -34,9 +34,9 @@ pre-release: `2.6.0-rc2` < `2.6.0-rc2.1` < `2.6.0-rc3` < `2.6.0`. Unchanged
 apps are attached under their own version, so an app on rc2 is not offered the
 rc2 APK again from the rc2.1 release.
 
-The public release name is "Melodious RC<N>.<fix>" (for example
-"Melodious RC2.1"); tags, file names and version strings stay
-`2.6.0-rc2.1`.
+The public release title is "Melodious <version>", the same as for rc1 and rc2
+(for example "Melodious 2.6.0-rc2.1"); tags, file names and version strings
+stay `2.6.0-rc2.1`.
 
 For such a release, give the manifest each app's own version (repeatable):
 

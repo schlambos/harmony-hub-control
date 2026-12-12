@@ -2,7 +2,7 @@
 
 Melodious includes an **experimental, native Swift/SwiftUI client for iPhone and iPad** (`ios/`). It is an addition to the web app, the Android app, and the Windows/Linux/macOS desktop apps — not a replacement for any of them.
 
-It ships as an **unsigned `.ipa` for sideloading** with AltStore or SideStore, or you can build and install it directly onto your iPad or iPhone from a Mac using Xcode free provisioning. Use `melodious-ios-2.5.0.ipa` for the stable release, or follow the [RC2.1 release notes](RELEASE_NOTES_2_6_0_RC2_1.md) to try the candidate. It is not on the App Store or TestFlight.
+It ships as an **unsigned `.ipa` for sideloading** with AltStore or SideStore, or you can build and install it directly onto your iPad or iPhone from a Mac using Xcode free provisioning. Use `melodious-ios-2.5.0.ipa` for the stable release, or follow the [2.6.0-rc2.1 release notes](RELEASE_NOTES_2_6_0_RC2_1.md) to try the candidate. It is not on the App Store or TestFlight.
 
 > **Screenshots:** Captured directly from **iOS 27.2 Simulator** (`Xcode 27.2`) running against `tools/webui-sim` on **iPad Pro 11-inch (M5)** (`2420×1668`, landscape) and **iPhone 18 Pro** (`1206×2622`, portrait).
 

@@ -1,4 +1,4 @@
-# Melodious RC2.1
+# Melodious 2.6.0-rc2.1
 
 A small follow-up to [2.6.0-rc2](https://github.com/schlambos/harmony-hub-control/releases/tag/v2.6.0-rc2).
 The hub installers and desktop app are new; the Android and iOS apps are the rc2 files, attached
@@ -10,6 +10,10 @@ the stable release.
 - Updating a hub that is almost out of flash no longer fails partway and rolls back, and if there
   truly isn't room, the update says so before changing anything (#452).
 
+## Known issue
+
+- Hubs with 32 MB of memory can't update to rc2 or rc2.1 yet: the installer refuses for lack of memory (#453).
+
 ## How to update
 
 Your devices, activities, buttons and settings are kept. Back up your hub first.
@@ -17,7 +21,7 @@ Your devices, activities, buttons and settings are kept. Back up your hub first.
 1. **Desktop app and hub.** Download `Melodious-2.6.0-rc2.1` and
    `melodious-hub-2.6.0-rc2.1.zip` from this release, install the app over the rc2 app, then use
    **Reinstall / Repair Hub Software…**, **Choose a Hub Zip…** in the **Melodious** menu on Mac or
-   **File** menu on Windows and Linux.
+   **File** menu on Windows and Linux. The rc2 desktop app doesn't show rc2.1 as an update, so download the new app from this page.
 2. **Android.** Unchanged from rc2: `melodious-2.6.0-rc2.apk`, the same build attached to the
    rc2 release. Keep the rc2 app you already have, or install this one over it.
 3. **iPhone and iPad.** Unchanged from rc2: `melodious-ios-2.6.0-rc2.ipa`, the same build attached
@@ -32,4 +36,4 @@ restore your backup.
 
 ## Thanks
 
-@jluc2808 for reporting the full-hub failure and testing the fix.
+@jluc2808 for reporting the full-hub failure.
