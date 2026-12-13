@@ -12,6 +12,7 @@ import * as hub from "../state.js";
 import { escapeHtml, icon, iconTile, listRow, openSheet, snackbar, spinner } from "../ui/shell.js";
 import { LIMITS, analyzeCapture, deviceTypeOptions, isSafeLabel, normalizeSignal } from "./ir-model.js";
 import { openAndroidTvSheet } from "./androidtv-sheet.js";
+import { openFireTvSheet } from "./firetv-sheet.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { openWebOsSheet } from "./webos-sheet.js";
 
@@ -120,6 +121,12 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
             chevron: true,
             attrs: 'data-act="androidtv"',
           })}${listRow({
+            title: "Amazon Fire TV on the network",
+            subtitle: "Paired over ADB debugging: power, every key and inputs, no IR",
+            leading: iconTile("tv", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="firetv"',
+          })}${listRow({
             title: "LG webOS TV on the network (experimental)",
             subtitle: "Direct LAN control (SSAP + Wake-on-LAN), no Home Assistant",
             leading: iconTile("tv", { size: 40 }),
@@ -164,6 +171,11 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
         if (event.target.closest("[data-act='androidtv']")) {
           close();
           openAndroidTvSheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='firetv']")) {
+          close();
+          openFireTvSheet({ onDone });
           return;
         }
         if (event.target.closest("[data-act='webos']")) {

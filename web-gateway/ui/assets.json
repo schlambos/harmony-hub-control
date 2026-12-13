@@ -29,6 +29,8 @@
     "js/views/device-sweep.js",
     "js/views/devices.js",
     "js/views/favorites-model.js",
+    "js/views/firetv-model.js",
+    "js/views/firetv-sheet.js",
     "js/views/home-control-model.js",
     "js/views/ir-lab.js",
     "js/views/ir-model.js",

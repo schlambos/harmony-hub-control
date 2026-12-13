@@ -266,8 +266,9 @@ $ManagedBinFiles = @("dropbear", "dropbearkey", "hal_multiremote", "hal_remotes"
 # First-party device plugins ride in the staging folder (RAM) and are installed by bundled_plugins.sh;
 # this stamp (the MD5 of the package) says which one the hub has.
 $BundledPluginStamps = @("/data/codex/plugins/bundled/com.melodious.webos.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.androidtv.stamp")
-$BundledPluginPackages = @("plugins/com.melodious.webos.mpk", "plugins/com.melodious.androidtv.mpk")
+                         "/data/codex/plugins/bundled/com.melodious.androidtv.stamp",
+                         "/data/codex/plugins/bundled/com.melodious.firetv.stamp")
+$BundledPluginPackages = @("plugins/com.melodious.webos.mpk", "plugins/com.melodious.androidtv.mpk", "plugins/com.melodious.firetv.mpk")
 $script:PluginsStaged = $false
 $script:PluginsInstalled = $false
 $BinDirScan = @'
@@ -1943,6 +1944,7 @@ function Build-Inventory() {
     Add-Candidate (New-Candidate "/data/codex/bundled_plugins.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/bundled_plugins.sh"))
     Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.webos.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.webos.stamp"))
     Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.androidtv.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.androidtv.stamp"))
+    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.firetv.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.firetv.stamp"))
     Add-Candidate (New-Candidate "/data/codex/ble_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/ble_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/hubd_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/hubd_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/androidtv-input-presets.json" "644" "runtime" -Local (Join-Path $Payload "androidtv/input-presets.json"))

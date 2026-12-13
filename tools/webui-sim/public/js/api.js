@@ -502,6 +502,37 @@ export function saveAndroidTvDevices({ devices, dryRun = false }) {
   return request("/api/androidtv/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+/* -- Amazon Fire TVs (com.melodious.firetv plugin, proxied by codex_webui) -- */
+
+export function getFireTvStatus() {
+  return request("/api/firetv/status");
+}
+
+export function discoverFireTvs() {
+  return request("/api/firetv/discover");
+}
+
+export function startFireTvPairing({ host, name }) {
+  return request("/api/firetv/pair-start", { method: "POST", body: { host, name } });
+}
+
+export function getFireTvPairing() {
+  return request("/api/firetv/pair-status");
+}
+
+export function cancelFireTvPairing() {
+  return request("/api/firetv/pair-cancel", { method: "POST", body: {} });
+}
+
+export function forgetFireTv({ id }) {
+  return request("/api/firetv/forget", { method: "POST", body: { id } });
+}
+
+/** The hub's whole set of Fire TV devices (codexactivity CommitFireTvDevices). */
+export function saveFireTvDevices({ devices, dryRun = false }) {
+  return request("/api/firetv/devices", { method: "POST", body: { devices, dryRun } });
+}
+
 /** The hub's whole set of Nintendo Switch 2 wake devices (codexactivity CommitSwitch2Devices). */
 export function saveSwitch2Devices({ devices, dryRun = false }) {
   return request("/api/switch2/devices", { method: "POST", body: { devices, dryRun } });

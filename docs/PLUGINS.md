@@ -139,10 +139,10 @@ read but not write. `system.wol` is rate limited per worker: treat
 The hub keeps the last snapshot per device in RAM and marks it stale after
 30 seconds or whenever the worker is unavailable. It records `reachable`,
 `fresh`, the booleans `on`, `mute`, `muted`, `paired`, `connected`,
-`quickStart` and `app_links`, the numbers `volume`, `volume_max`, `level`,
-`appCount`, `keys_sent` and `connects` (older workers may still send the
-camelCase `appLinks`, `volumeMax` and `keysSent`, which are also recorded),
-and the strings `power`, `input`, `app`,
+`quickStart`, `appLinks` and `app_links`, the numbers `volume`, `volume_max`,
+`volumeMax`, `level`, `appCount`, `keysSent`, `keys_sent` and `connects`
+(older workers may still send the camelCase `appLinks`, `volumeMax` and
+`keysSent`, which are also recorded), and the strings `power`, `input`, `app`,
 `vendor`, `model`, `host`, `mac`, `proto`, `error` and `name`. Other fields are
 dropped, so declare what the app should show.
 
@@ -229,8 +229,9 @@ references and button overrides are untouched, so nobody re-pairs a TV.
 
 ### Bundled first-party plugins
 
-`com.melodious.webos` and `com.melodious.androidtv` ship inside a release and
-replace a legacy daemon. The installers and the app's hub update
+`com.melodious.webos`, `com.melodious.androidtv` and `com.melodious.firetv`
+ship inside a release and
+replace a legacy daemon (Fire TV never had one — it is new in 3.0). The installers and the app's hub update
 install them, with these rules.
 
 - **Delivery.** The package is never kept on flash. The installer or the update
