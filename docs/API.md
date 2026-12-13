@@ -1844,8 +1844,8 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/remote-background" -Method Post `
 ### Remote images (activity icons and favorite logos)
 
 A screen remote shows an icon per activity (the activity's `ImageKey`) and a
-logo per favorite channel (`dialPositions` in a `CD_<deviceId>` resource). It
-fetches both through the hub, which answers from its own store. See
+logo per favorite channel (`dialPositions` in the `CD_<ContentProfileKey>`
+resource). It fetches both through the hub, which answers from its own store. See
 [REMOTE_IMAGES.md](REMOTE_IMAGES.md).
 
 ```powershell
@@ -1914,9 +1914,9 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/activity-icon" -Method Post `
 ### Favorite channels
 
 A screen remote lists favorite channels for an activity that has a channel
-changing device. They belong to that device (`dialPositions` in its
-`CD_<deviceId>` resource), each with a channel number, a name and a logo;
-pressing one sends the number as a channel change. See
+changing device, or an IP-device role (Roku, Sonos, HEOS). They belong to that
+device (`dialPositions` in `CD_<ContentProfileKey>`), each with a channel number,
+a name and a logo; pressing one sends the number as a channel change. See
 [REMOTE_IMAGES.md](REMOTE_IMAGES.md).
 
 ```powershell

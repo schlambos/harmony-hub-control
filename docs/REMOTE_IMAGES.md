@@ -32,13 +32,15 @@ it.
 ## Edit favorite channels
 
 A screen remote lists favorite channels in an activity that has a device for
-changing channels. Each favorite has a channel number, a name and a logo;
-choosing one sends the number to that device.
+changing channels, or one whose channels come from an IP device (Roku, Sonos,
+HEOS), when that activity is its device's tuning default (below). Each
+favorite has a channel number, a name and a logo; choosing one sends the
+number to that device.
 
 1. On **Activities**, open the activity's **⋮** menu and choose **Favorite
    channels** (the running activity's card has a star button for it). An
-   activity with no channel changing device has no such entry, as it has no
-   favorites on the remote.
+   activity with no such role has no such entry, as it has no favorites on
+   the remote.
 2. **Add a favorite**, or choose one to edit its name, channel number and
    logo. The arrows reorder the list; the bin deletes a favorite.
 3. **Upload logo…** takes any image your browser can open. It is scaled to
@@ -49,21 +51,64 @@ choosing one sends the number to that device.
 The Android app has the same editor: **Activities → ⋮ → Favorite channels**
 (the running activity's card has it in its own ⋮ menu).
 
-- **A remote shows favorites in one activity only:** the one set as the
-  hub's default for watching TV (`IsTuningDefault`), as @HGBaum found on a
-  Harmony Elite (#310). The editor says so, and says when the activity you
-  opened isn't that one.
-
-- **The list belongs to the device, not the activity.** Every activity that
-  changes channels on the same device shows the same favorites; the page
-  names them.
+- **Where the remote shows them.** Stock remote code builds a favorites
+  grid for every activity that is its device's tuning default
+  (`IsTuningDefault`) and has a role for the device doing the tuning:
+  `ChannelChangingActivityRole`, `ControlsRokuActivityRole`,
+  `ControlsSonosActivityRole` or `ControlsSpeakerActivityRole`, keyed by
+  activity id (`appscommon/favoritesmanager.lua`, `updateInfoFromActivity`
+  and `populateList`, in the Touch/Ultimate remote software). There can be
+  several: a PVR activity and a Roku activity can both be defaults, one per
+  device. An activity without `IsTuningDefault` gets none, whatever its
+  role. So Roku and Sonos activities have favorites too, even though they
+  have no channel-changing role. Only one grid is on screen at a time: the
+  running activity's when that activity is one of these, otherwise a
+  Watch TV activity's (`getFirstActivityId`). The editor offers the menu
+  in the same role activities, and its hint says whether this one is its
+  device's default and so whether the remote shows these there. (On an
+  Elite, @HGBaum (#310) saw the grid follow the one activity he had
+  flagged; the Elite's hops skin shares this same favorites manager, so
+  stock code has no Elite-only one-grid limit.)
+- **The list belongs to the device, not the activity.** Tuning-default
+  activities that tune the same device show the same favorites; the page
+  names the other activities on that device.
+- **Which resource.** The device's `ContentProfileKey` names the resource,
+  not its id: `CD_<ContentProfileKey>` (`favoritesmanager.lua:172-200,
+  417-433`; the hub resolves the same key in
+  `harmonywebservices/proxy/sync.lua:1733-1742` and
+  `getResourceName`, `sync.lua:1145`). A device whose key is another
+  device's id keeps its favorites there, so the editor follows the key.
+- **Which service, and what is shown.** The remote takes the service id
+  from `ContentUser.preferences[<ContentProfileKey>]` (the first one, not
+  the first service in `CD_`) and then reads, in order:
+  `ContentUser.preferences[key][service].stations` as the list
+  (`favoritesmanager.lua:355-389`) and
+  `CD_<key>.services[service].dialPositions` for each entry's number, name,
+  image and `added` flag (`favoritesmanager.lua:435-458`,
+  `appscommon/harmony.lua:1800-1835`). A dial position absent from
+  `stations` is not shown. `added` is not a display filter: it only says a
+  channel was added by hand (or, for Roku, came from the Roku rather than a
+  provider lineup), and affects where its name and image come from. Roku
+  favorites are the `RokuApps` service; its `dialPositions` are the apps
+  the hub's Roku plugin read from the player
+  (`harmonyengine/plugins/roku.lua:380-410`).
 - **Logos are only uploaded.** There are no built-in symbols for channels.
   Logos Logitech's app set up stay as they are until you replace them, and
   can be synced from Logitech (below).
-- **A device made on the hub** has no channel list from Logitech, so it
-  can't have favorites.
-- The channel number may have digits, `.` and `-` (up to 8 characters); a
-  device can have 64 favorites.
+- **How a Roku list is edited.** The stock remote edits which apps
+  (or Sonos/HEOS favorites) are shown and their order, in
+  `ContentUser.preferences[deviceId][service].stations`; it does not
+  remove them from `CD_<key>.services[service].dialPositions`, which the
+  next sync from the device rebuilds
+  (`juniper/favoritechannel.lua`, `removeIPDevFavoriteChannel`;
+  `setup/apihandler/content.lua:88-106`). Melodious edits the same way:
+  reorder, hide/show, rename and give logos to entries, while the app
+  records the device reported are kept. Names and logos travel with the
+  dial-position entry.
+- **Where the editor still can't edit.** A device made on the hub has no
+  Logitech channel list (plain message, as before). A list whose service
+  is not named in `ContentUser` has nothing the remote shows yet: the
+  editor says that instead of showing a list the remote does not use.
 
 ## Action tiles
 
@@ -194,14 +239,19 @@ step 2.
   another activity still uses it.
 - **Favorites.** `Favorites` reads a device's list and `CommitFavorites`
   replaces it:
-  - The list is the `dialPositions` of the first service in `CD_<deviceId>`.
-    A kept entry is named by its `station` and keeps its other fields; a new
-    one gets a fresh `station`.
+  - The list is the `dialPositions` of the service named by
+    `ContentUser.preferences[<ContentProfileKey>]`, in the order of that
+    service's `stations`, in `CD_<ContentProfileKey>`: the stock remote's
+    resource and order. A kept entry is named by its `station` and keeps its
+    other fields; a new one gets a fresh `station`. Entries the user's
+    station list does not show are kept after the shown ones on save;
+    for Roku/Sonos/HEOS services the app records stay in place.
   - An uploaded logo is stored as `ci_<fresh uuid>.png`, so a remote asks
     for it under a name it has never cached. Logos no favorite of any device
     uses any more are deleted.
   - The station ids are repeated, in order, in the `ContentUser` resource
-    (`preferences.<deviceId>.<service>.stations`), as Logitech kept them. A
+    under both the device id and its `ContentProfileKey`
+    (`preferences.<key>.<service>.stations`), as Logitech kept them. A
     hub without that resource gets none.
   - Both resources are written as text: an empty list has to stay a JSON
     array, which the hub's JSON encoder can't promise.

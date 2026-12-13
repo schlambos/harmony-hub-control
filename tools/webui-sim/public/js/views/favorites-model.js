@@ -43,12 +43,45 @@ export function nextActionNumber(list) {
 /** A whole save may be 1 MB; leave room for the list itself. */
 export const REQUEST_MAX_BYTES = 1000 * 1000;
 
-/** The device an activity changes channels on, or "" when it has none: the
-    remote lists that device's favorites in the activity. */
-export function channelDeviceId(activity) {
+/** The device an activity shows favorites for: the tuning device, or an
+    IP device whose list is its apps or favorites (Roku, Sonos, HEOS).
+    Stock: appscommon/favoritesmanager.lua updateInfoFromActivity in the
+    Touch/Ultimate remote software. */
+export const FAVORITE_ROLES = [
+  "ChannelChangingActivityRole",
+  "ControlsRokuActivityRole",
+  "ControlsSonosActivityRole",
+  "ControlsSpeakerActivityRole",
+];
+
+export function favoritesRole(activity) {
   const role = (activity?.Roles ?? []).find((r) =>
-    r?.__type === "ChannelChangingActivityRole" && r["DeviceId-"] != null);
-  return role ? String(role["DeviceId-"]) : "";
+    FAVORITE_ROLES.includes(r?.__type) && r["DeviceId-"] != null);
+  return role ? { role: role.__type, deviceId: String(role["DeviceId-"]) } : null;
+}
+
+export function channelDeviceId(activity) {
+  return favoritesRole(activity)?.deviceId ?? "";
+}
+
+/* The one hint about where the remote shows these favorites, for every
+   role. Stock (appscommon/favoritesmanager.lua updateInfoFromActivity, in
+   both the Touch/Ultimate juniper skin and the Elite/950 hops skin): every
+   activity with IsTuningDefault and one of FAVORITE_ROLES gets favorites,
+   keyed by activity id — several can, one per device — and an activity
+   without IsTuningDefault gets none, whatever its role. `tuningDefault` is
+   true/false, or null when the hub doesn't say. An IP device's list (Roku,
+   Sonos, speaker) keeps the apps/channels the device reports, so removing
+   one here only hides it until a refresh; that is said either way. */
+export function favoritesRemoteHint({ tuningDefault, activityName, deviceName, ipFavorites }) {
+  const lead = tuningDefault === true
+    ? `The remote shows these favorites in this activity because it is the default activity for ${deviceName}.`
+    : tuningDefault === false
+      ? `The remote won't show these favorites in “${activityName}” because it isn't the default activity for ${deviceName}.`
+      : "The remote shows favorites in an activity that is the default activity for its device.";
+  return ipFavorites
+    ? `${lead} Their order, names and which ones are shown are saved on the hub. Apps and channels the device reports stay in its list, so a refresh brings back any you remove here.`
+    : lead;
 }
 
 /** Names of the other activities that list the same device's favorites. */

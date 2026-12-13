@@ -137,7 +137,8 @@ class FavoritesTest {
                 """{"activityList":{"Activities":[
                   {"Id-":1,"Name":"TV","IsTuningDefault":true,"Roles":[{"Id-":1,"DeviceId-":10,"__type":"DisplayActivityRole"},{"Id-":2,"DeviceId-":20,"__type":"ChannelChangingActivityRole"}]},
                   {"Id-":2,"Name":"Film","Roles":[{"Id-":3,"DeviceId-":10,"__type":"DisplayActivityRole"}]},
-                  {"Id-":3,"Name":"Guest TV","IsTuningDefault":false,"Roles":[{"Id-":4,"DeviceId-":20,"__type":"ChannelChangingActivityRole"}]}
+                  {"Id-":3,"Name":"Guest TV","IsTuningDefault":false,"Roles":[{"Id-":4,"DeviceId-":20,"__type":"ChannelChangingActivityRole"}]},
+                  {"Id-":4,"Name":"Roku","IsTuningDefault":true,"Roles":[{"Id-":5,"DeviceId-":30,"__type":"ControlsRokuActivityRole"}]}
                 ]},"mapList":{"ButtonMaps":[]},"functionList":{"FunctionMaps":[]},"deviceList":{"DevicesWithFeatures":[]}}""",
             ).jsonObject,
         )
@@ -145,10 +146,43 @@ class FavoritesTest {
         assertEquals("20", Favorites.channelDeviceId(byId["1"]))
         assertEquals("", Favorites.channelDeviceId(byId["2"]))
         assertEquals("", Favorites.channelDeviceId(null))
+        assertEquals("30", Favorites.channelDeviceId(byId["4"]))
+        assertEquals("ControlsRokuActivityRole", Favorites.favoritesRole(byId["4"])?.first)
         assertEquals(listOf("Guest TV"), Favorites.sharingActivities(snapshot.activities, "20", "1"))
         assertEquals(true, Favorites.isTuningDefault(snapshot, "1"))
         assertEquals(false, Favorites.isTuningDefault(snapshot, "3"))
         assertNull("the hub doesn't say", Favorites.isTuningDefault(snapshot, "2"))
+    }
+
+    @Test
+    fun `the remote hint follows IsTuningDefault for every role, and there can be two defaults`() {
+        // Stock (appscommon/favoritesmanager.lua updateInfoFromActivity): every activity with
+        // IsTuningDefault and one of the four roles gets favorites, keyed by activity.
+        val rokuEditing = " Their order, names and which ones are shown are saved on the hub." +
+            " Apps and channels the device reports stay in its list, so a refresh brings back any you remove here."
+        assertEquals(
+            "The remote shows these favorites in this activity because it is the default activity for Roku." + rokuEditing,
+            Favorites.remoteHint("Watch using Roku", "Roku", ipFavorites = true, tuningDefault = true),
+        )
+        assertEquals(
+            "The remote won't show these favorites in \u201cRoku in the bedroom\u201d because it isn't the default activity for Roku." + rokuEditing,
+            Favorites.remoteHint("Roku in the bedroom", "Roku", ipFavorites = true, tuningDefault = false),
+        )
+        assertEquals(
+            "The remote won't show these favorites in \u201cGuest TV\u201d because it isn't the default activity for Cable box.",
+            Favorites.remoteHint("Guest TV", "Cable box", ipFavorites = false, tuningDefault = false),
+        )
+        // Two defaults at once (a PVR and a Roku): each is shown favorites, neither is "the one only".
+        val pvr = Favorites.remoteHint("Watch PVR", "Cable box", ipFavorites = false, tuningDefault = true)
+        val roku = Favorites.remoteHint("Watch using Roku", "Roku", ipFavorites = true, tuningDefault = true)
+        assertEquals("The remote shows these favorites in this activity because it is the default activity for Cable box.", pvr)
+        assertTrue(roku.startsWith("The remote shows these favorites in this activity"))
+        assertFalse(pvr.contains("one activity only"))
+        assertFalse(roku.contains("one activity only"))
+        assertEquals(
+            "The remote shows favorites in an activity that is the default activity for its device.",
+            Favorites.remoteHint("TV", "Cable box", ipFavorites = false, tuningDefault = null),
+        )
     }
 
     @Test
