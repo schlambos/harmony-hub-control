@@ -1557,7 +1557,11 @@ end
 -- from its 16417Device<id> map alone: its sync never pulls FunctionList
 -- (sync.lua getResourceListForHub), so no DeviceFunctionMap is needed. A
 -- device without the map is listed but opens nothing.
-local TOUCH_SCREEN_PREFIX = "16417Device"
+-- Keep helpers in one table so the main chunk stays well below Lua 5.1's
+-- 200-local limit.
+local deviceScreens = {}
+do
+  local TOUCH_SCREEN_PREFIX = "16417Device"
 -- Logitech issued every map and button ID at or below these floors, so a
 -- screen above the floor was made here and may be rebuilt. Same floors as
 -- the web wizard's createAllocator.
@@ -2455,6 +2459,21 @@ local function commitDeviceScreen(request)
   return result
 end
 
+  deviceScreens.TOUCH_SCREEN_PREFIX = TOUCH_SCREEN_PREFIX
+  deviceScreens.identityAllocator = identityAllocator
+  deviceScreens.isTouchScreenId = isTouchScreenId
+  deviceScreens.touchScreenOf = touchScreenOf
+  deviceScreens.isLocalTouchScreen = isLocalTouchScreen
+  deviceScreens.touchScreenTemplate = touchScreenTemplate
+  deviceScreens.touchScreenMap = touchScreenMap
+  deviceScreens.pairedRfDevices = pairedRfDevices
+  deviceScreens.hasPairedScreen = hasPairedScreen
+  deviceScreens.withTouchScreen = withTouchScreen
+  deviceScreens.simulateGestureLookup = simulateGestureLookup
+  deviceScreens.gestureWarningsForActivity = gestureWarningsForActivity
+  deviceScreens.commit = commitDeviceScreen
+end
+
 -- Remote backgrounds. The hub keeps the paired screen remote's own settings in
 -- the Settings resource (Logitech's per-remote list: BackgroundImage,
 -- UserImages, brightness and so on), and the remote fetches its pictures from
@@ -2471,6 +2490,9 @@ end
 -- goes back to Logitech's default background. Nothing reloads the engine:
 -- publishing a revision with a new contentVersion is enough for the remote
 -- to sync its settings and fetch the picture (#462).
+-- The section lives in remoteImages (declared near the top), which keeps it
+-- to a single main-chunk local (Lua allows 200).
+do
 local REMOTE_BACKGROUND_FILE = "^/var/volatile/codex%-remote%-background%-%d+%.png$"
 local REMOTE_BACKGROUND_SMALL_FILE = "^/var/volatile/codex%-remote%-background%-%d+%-small%.png$"
 local REMOTE_BACKGROUND_SIZE = {width = 240, height = 320}
@@ -2735,9 +2757,6 @@ end
 -- stores images from that list only (downloaded from Logitech by the
 -- desktop app), and CommitActivityIcon stores a new icon under a fresh name for the
 -- editor to put in an activity's ImageKey.
--- The section lives in remoteImages (declared near the top), which keeps it
--- to a single main-chunk local (Lua allows 200).
-do
   local REMOTE_IMAGE_FILE = "^/var/volatile/codex%-remote%-image%-%d+%-%d+%.png$"
   local ACTIVITY_ICON_FILE = "^/var/volatile/codex%-activity%-icon%-%d+%.png$"
   local ACTIVITY_ICON_SMALL_FILE = "^/var/volatile/codex%-activity%-icon%-%d+%-small%.png$"
@@ -3864,6 +3883,7 @@ do
     return found
   end
 
+  remoteImages.commitBackground = commitRemoteBackground
   remoteImages.status = remoteImagesStatus
   remoteImages.pruneActivityIcons = pruneActivityIcons
   remoteImages.activityIconsChanged = activityIconsChanged
@@ -4914,8 +4934,8 @@ local function haReferences()
       if type(value) ~= "table" then
         return
       end
-      if isTouchScreenId(value.ButtonMapIdentifier) and isLocalTouchScreen(value) then
-        screenOf = string.sub(value.ButtonMapIdentifier, #TOUCH_SCREEN_PREFIX + 1)
+      if deviceScreens.isTouchScreenId(value.ButtonMapIdentifier) and deviceScreens.isLocalTouchScreen(value) then
+        screenOf = string.sub(value.ButtonMapIdentifier, #deviceScreens.TOUCH_SCREEN_PREFIX + 1)
       end
       local id = normalizedId(value["DeviceId-"])
       if id and id ~= screenOf then
@@ -5554,28 +5574,28 @@ local function commitHaDevices(request, family)
   -- removed device's own screen goes with it.
   local buttonMaps = oldMaps.resource.ButtonMaps
   for _, deviceId in ipairs(gone) do
-    local old = touchScreenOf(buttonMaps, deviceId)
-    if old and isLocalTouchScreen(old) then
-      buttonMaps = withTouchScreen(buttonMaps, deviceId, nil)
+    local old = deviceScreens.touchScreenOf(buttonMaps, deviceId)
+    if old and deviceScreens.isLocalTouchScreen(old) then
+      buttonMaps = deviceScreens.withTouchScreen(buttonMaps, deviceId, nil)
     end
   end
-  local template = touchScreenTemplate(buttonMaps)
-  local paired = #screens > 0 and pairedRfDevices() or nil
+  local template = deviceScreens.touchScreenTemplate(buttonMaps)
+  local paired = #screens > 0 and deviceScreens.pairedRfDevices() or nil
   -- All screen skins share 16417. On a fresh hub there is no Logitech
   -- surface to copy; the remote and engine both look the map up by name.
-  local hasScreen = paired and hasPairedScreen(paired) or (not paired and template ~= nil)
-  local alloc = identityAllocator(
+  local hasScreen = paired and deviceScreens.hasPairedScreen(paired) or (not paired and template ~= nil)
+  local alloc = deviceScreens.identityAllocator(
     activities.resource, oldMaps.resource, functions.resource, deviceList
   )
   for _, screen in ipairs(screens) do
-    local old = touchScreenOf(buttonMaps, screen.deviceId)
-    if (not old and hasScreen) or (old and isLocalTouchScreen(old)) then
-      local map, mapError = touchScreenMap(screen.entry, old, template, alloc, true)
+    local old = deviceScreens.touchScreenOf(buttonMaps, screen.deviceId)
+    if (not old and hasScreen) or (old and deviceScreens.isLocalTouchScreen(old)) then
+      local map, mapError = deviceScreens.touchScreenMap(screen.entry, old, template, alloc, true)
       if not map then
         return {ok = false, localOnly = true, error = mapError}
       end
       if old then map.MelodiousAutoDeviceMap = old.MelodiousAutoDeviceMap end
-      buttonMaps = withTouchScreen(buttonMaps, screen.deviceId, map)
+      buttonMaps = deviceScreens.withTouchScreen(buttonMaps, screen.deviceId, map)
     end
   end
   local mapList = {}
@@ -5973,7 +5993,7 @@ function remoteMapRepair.normalizeRemotes(rawRemotes)
 end
 
 function remoteMapRepair.queryPairedRemotes()
-  local devices, err = pairedRfDevices()
+  local devices, err = deviceScreens.pairedRfDevices()
   return devices and remoteMapRepair.normalizeRemotes(devices), err
 end
 
@@ -6038,9 +6058,9 @@ function remoteMapRepair.planMaps(activityList, mapList, deviceList, pairedRemot
         local id = type(device) == "table" and normalizedId(device["Id-"])
         if id and not seenDevices[id] then
           seenDevices[id] = true
-          local identifier = TOUCH_SCREEN_PREFIX .. id
+          local identifier = deviceScreens.TOUCH_SCREEN_PREFIX .. id
           local old = mapsById[identifier]
-          if not old or (options.refreshDevices and isLocalTouchScreen(old) and old.MelodiousAutoDeviceMap == true) then
+          if not old or (options.refreshDevices and deviceScreens.isLocalTouchScreen(old) and old.MelodiousAutoDeviceMap == true) then
             planned[#planned + 1] = {
               identifier = identifier, device = entry, old = old, index = indexById[identifier],
               -- The remote takes the first match, including an unprefixed
@@ -6066,7 +6086,7 @@ function remoteMapRepair.buildRepairedMapList(
   local oldButtonMaps = type(mapList) == "table" and
     type(mapList.ButtonMaps) == "table" and mapList.ButtonMaps or {}
   local deviceIds = deviceIdsFrom(deviceList)
-  local alloc = identityAllocator(activityList, mapList, functionList, deviceList)
+  local alloc = deviceScreens.identityAllocator(activityList, mapList, functionList, deviceList)
   keepAlive()
   local nextMapList = {}
   for key, value in pairs(mapList) do
@@ -6086,12 +6106,12 @@ function remoteMapRepair.buildRepairedMapList(
   local changedMaps, replaced, insertions = {}, {}, {}
   local budget = {n = 0}
   local modified = remoteMapRepair.harmonyDate()
-  local deviceSurface = touchScreenTemplate(oldButtonMaps)
+  local deviceSurface = deviceScreens.touchScreenTemplate(oldButtonMaps)
   for _, item in ipairs(planned) do
     keepAlive()
     local made, err
     if item.device then
-      made, err = touchScreenMap(item.device, item.old, deviceSurface, alloc, true)
+      made, err = deviceScreens.touchScreenMap(item.device, item.old, deviceSurface, alloc, true)
       if made then made.MelodiousAutoDeviceMap = true end
     else
       local mapId = alloc.mapId()
@@ -6615,9 +6635,9 @@ local function processRequest(raw)
   elseif request.op == "CommitBtDevices" then
     response = commitHaDevices(request, BT_FAMILY)
   elseif request.op == "CommitDeviceScreen" then
-    response = commitDeviceScreen(request)
+    response = deviceScreens.commit(request)
   elseif request.op == "CommitRemoteBackground" then
-    response = commitRemoteBackground(request)
+    response = remoteImages.commitBackground(request)
   elseif request.op == "RemoteImages" then
     response = remoteImages.status(request)
   elseif request.op == "CommitRemoteImages" then
@@ -6646,10 +6666,10 @@ local function processRequest(raw)
     response.trackedInputs = remoteMapRepair.trackedState.status()
   elseif request.op == "SimulateGesture" then
     -- Read-only P18 helper for editors and tests (no writes, no publish).
-    local sim = simulateGestureLookup(request.mapList or {ButtonMaps = {}}, request.activityId, request.gestureKey)
+    local sim = deviceScreens.simulateGestureLookup(request.mapList or {ButtonMaps = {}}, request.activityId, request.gestureKey)
     response = {ok = true, localOnly = true, simulation = sim}
   elseif request.op == "GestureWarnings" then
-    local warnings = gestureWarningsForActivity(request.mapList or {ButtonMaps = {}}, request.activityId)
+    local warnings = deviceScreens.gestureWarningsForActivity(request.mapList or {ButtonMaps = {}}, request.activityId)
     response = {ok = true, localOnly = true, warnings = warnings}
   else
     response = {ok = false, localOnly = true, error = "unknown local operation"}

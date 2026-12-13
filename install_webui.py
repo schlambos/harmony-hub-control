@@ -169,6 +169,18 @@ FLASH_MARGIN_PERCENT = 10
 FLASH_SETTLE_READS = 3
 FLASH_SETTLE_SECONDS = 2.0
 NO_SPACE_TEXT = "No space left on device"
+# A rollback restore that runs out of flash removes the new copy first and
+# tries again this many times (a pause for the erase blocks in between).
+RESTORE_ATTEMPTS = 3
+
+
+def restore_order(done_items: list[dict[str, object]]) -> list[dict[str, object]]:
+    """The order a rollback restores files in: reverse install order, then the
+    files whose restore gives back the most flash first (flash_delta: the new
+    copy's flash minus the original's; a stable sort keeps reverse install
+    order among equals). The space a restore frees is there before a file
+    whose original is bigger than its replacement needs it."""
+    return sorted(reversed(done_items), key=lambda item: -int(item.get("flash_delta", 0)))
 
 # USB Ethernet driver modules (usb_eth_service.sh loads them from here).
 USB_NET_MODULES_DIR = "/data/codex/modules/usb-net/"
@@ -195,6 +207,20 @@ DROPBEAR_BUILDS = {
     "3733327fd04bca282dbf06f33da0bf6c": "2025.89",  # plain strip (older), 577296 bytes
     "ceabc15471be6f67f1e13fccd20a9508": "2025.89",  # .pdr stripped (current), 535652 bytes
 }
+# Files a process has open right now: the program a process runs
+# (/proc/<pid>/exe) and the script a shell is reading (/proc/<pid>/fd). Replacing
+# such a file does not give its old copy's flash back until that process stops:
+# jffs2 keeps the nodes of an open file after the rename, so the old and the new
+# copy share the flash until the services restart (rc4 hub-VM gate: three
+# replaced programs held 324 KB the preflight had counted as freed, and the
+# install ran out of flash at its last file). Read-only; the trailing `:` pins
+# the exit to 0. A target that is not a path (socket:[n], pipe:[n]) is ignored
+# by the reader.
+HELD_OPEN_SCAN = (
+    'for e in /proc/[0-9]*/exe /proc/[0-9]*/fd/*; do ls -l "$e" 2>/dev/null; done | '
+    "awk '{ n = index($0, \" -> \"); if (n) print \"held_open path=\" substr($0, n + 4) }'; :"
+)
+HELD_OPEN_LINE_RE = re.compile(r"^held_open path=(/\S*)$")
 # The hub's ls has no -R; a root-tool stage holds files and a chunks/ folder.
 # Read-only; its VALUE is the parsed stdout, so the trailing `:` pins the exit
 # to 0 (as BIN_DIR_SCAN) instead of resting on loop-exit semantics.
@@ -2014,6 +2040,12 @@ class Installer:
         self.flash_required = 0
         self.flash_released = 0
         self.flash_note = ""
+        # Files a running process has open (HELD_OPEN_SCAN): replacing one of
+        # these keeps its old copy's flash until that process stops.
+        self.held_open_paths: set[str] = set()
+        # The handoff backup this run wrote to flash, if any: the one thing a
+        # rollback that cannot find room may give back (see restore_item).
+        self.run_handoff_dir = ""
         # Capacity plan chosen by build_plans (see plan_install): the normal
         # two-phase commit, or the sequential low-flash install. Defaults
         # keep the historical two-phase behaviour until planning runs.
@@ -2870,6 +2902,25 @@ class Installer:
                 self.moosehead_bytes = int(found.group(1))
                 self.moosehead_files = int(found.group(2))
 
+    def scan_held_open(self) -> None:
+        """Which destinations a running process has open (HELD_OPEN_SCAN).
+
+        Read-only. A scan that cannot answer leaves the set empty, which is
+        the old behaviour; the install still measures free flash before every
+        file and its rollback no longer depends on it (see restore_item).
+        """
+        self.held_open_paths = set()
+        code, out, _err = self.run_remote_rc(HELD_OPEN_SCAN, timeout=60)
+        if code != 0:
+            return
+        dests = {c.dest for c in self.candidates}
+        for line in out.splitlines():
+            found = HELD_OPEN_LINE_RE.match(line.strip())
+            if found and found.group(1) in dests:
+                self.held_open_paths.add(found.group(1))
+        for dest in sorted(self.held_open_paths):
+            kv(f"held_open dest={dest}")
+
     def scan_legacy_cleanup(self) -> None:
         """Positively identify every dead-data class. Read-only.
 
@@ -3242,19 +3293,23 @@ class Installer:
         self.flash_required = self.flash_written + (flash_margin(copies) if copies else 0)
         self.plan_install(copies, handoff)
 
-    def _sequential_steps(self) -> list[tuple[Candidate, int, int]]:
-        """(candidate, new-copy flash, old-copy flash) per changed file, in
-        install order (codex_webui last). A hard-linked copy costs no flash;
-        the replaced original's flash is the same scaled estimate
-        build_plans uses for flash_released."""
-        steps: list[tuple[Candidate, int, int]] = []
+    def _sequential_steps(self) -> list[tuple[Candidate, int, int, bool]]:
+        """(candidate, new-copy flash, old-copy flash, held open) per changed
+        file, in install order (codex_webui last). A hard-linked copy costs
+        no flash; the replaced original's flash is the same scaled estimate
+        build_plans uses for flash_released. `held open` is a replaced file
+        a running process has open: its old copy keeps that flash after the
+        rename, until the process stops (tier 2 stops it and empties the
+        file, which is why tier 2 still gets the credit)."""
+        steps: list[tuple[Candidate, int, int, bool]] = []
         for cand in self.active_candidates():
             new_cost = 0 if cand.link_source else cand.flash_bytes
             old_flash = 0
             if cand.action == "replace":
                 old = int(self.probe.get(cand.dest, {}).get("size", "0"))
                 old_flash = cand.flash_bytes * old // max(cand.bytes, 1)
-            steps.append((cand, new_cost, old_flash))
+            held = cand.action == "replace" and cand.dest in self.held_open_paths
+            steps.append((cand, new_cost, old_flash, held))
         return steps
 
     def _plan_sequential(self, avail_at_start: int) -> tuple[bool, list[str], int]:
@@ -3274,16 +3329,21 @@ class Installer:
 
         This is the forecast the preflight verdict is made from. The
         install itself measures free flash again before every file
-        (install_files_sequentially) and picks the tier from that, because
-        the running figure here drifts: a replaced file that a running
-        process still has open keeps its flash until that process exits.
+        (install_files_sequentially) and picks the tier from that. A
+        replaced file a running process has open (held open) keeps its old
+        copy's flash after a tier-1 rename, until that process stops: the
+        forecast gives that step no credit, as the measured figure will
+        not. Tier 2 stops the process and empties the file, so it does get
+        the credit. (rc4 hub-VM gate: crediting those files at tier 1 made
+        a 737 KB hub look as if the install ended with room to spare, and
+        the last file ran out of flash 17 steps later.)
         """
         cursor = avail_at_start
         net_before = 0
         required = 0
         fits = True
         tier2: list[str] = []
-        for cand, new_cost, old_flash in self._sequential_steps():
+        for cand, new_cost, old_flash, held in self._sequential_steps():
             if new_cost == 0:
                 cursor += old_flash
                 net_before += old_flash
@@ -3291,8 +3351,11 @@ class Installer:
             need1 = new_cost + flash_margin(new_cost)
             tier2_ok = cand.action == "replace"
             need2 = max(0, new_cost - old_flash) + flash_margin(new_cost) if tier2_ok else need1
+            credit = old_flash
             if cursor >= need1:
                 need = need1
+                if held:
+                    credit = 0
             elif tier2_ok and cursor >= need2:
                 tier2.append(cand.dest)
                 need = need2
@@ -3302,8 +3365,8 @@ class Installer:
                 if tier2_ok:
                     tier2.append(cand.dest)
             required = max(required, need - net_before)
-            net_before += old_flash - new_cost
-            cursor += old_flash - new_cost
+            net_before += credit - new_cost
+            cursor += credit - new_cost
         return fits, tier2, required
 
     def plan_install(self, copies: int, handoff_flash: int) -> None:
@@ -3788,6 +3851,7 @@ class Installer:
                 match = MD5_LINE_RE.match(out.strip().splitlines()[-1])
                 if not match or match.group(1) != state.get("md5"):
                     raise RuntimeError(f"rollback copy verification failed for {cand.dest}")
+                old_flash = cand.flash_bytes * int(state.get("size", "0")) // max(cand.bytes, 1)
                 self.changed.append(
                     {
                         "dest": cand.dest,
@@ -3796,6 +3860,10 @@ class Installer:
                         "rb": rb,
                         "was_absent": False,
                         "done": False,
+                        # Flash a rollback of this file gives back (new copy
+                        # removed) minus what it needs (original written):
+                        # restores run biggest gain first (restore_order).
+                        "flash_delta": (0 if cand.link_source else cand.flash_bytes) - old_flash,
                     }
                 )
                 shown = "<hidden>" if cand.sensitive else state.get("md5")
@@ -3809,6 +3877,7 @@ class Installer:
                         "rb": "",
                         "was_absent": True,
                         "done": False,
+                        "flash_delta": 0 if cand.link_source else cand.flash_bytes,
                     }
                 )
 
@@ -3875,6 +3944,7 @@ class Installer:
             raise RuntimeError("handoff directory rename did not complete")
         if root == HANDOFF_ROOT:
             self.handoff_dirs.append(created[-1])
+            self.run_handoff_dir = created[-1]
         return created[-1]
 
     def create_handoff_ram(self) -> None:
@@ -4275,6 +4345,46 @@ class Installer:
                 )
         info("installed candidates verified")
 
+    def restore_item(self, item: dict[str, object]) -> str:
+        """Put one file back from its verified rollback copy; "" or the reason.
+
+        A rollback runs when flash has just run out, so it must not need
+        free flash. First try the safe way, the original beside the new copy
+        and a rename (atomic). When that has no room, remove the new copy
+        first: that gives back about what the original takes, so the write
+        needs no free space of its own. Only done once the rollback copy is
+        checked against the original's MD5, so the only copy is never
+        removed unchecked. The file is absent for a moment, never partial;
+        the verified copy stays in RAM until the restore has succeeded.
+        Reads of free flash lag a few seconds behind erases, so a refusal
+        is tried again after a pause.
+        """
+        dest, rb, mode, md5 = (str(item[key]) for key in ("dest", "rb", "mode", "md5"))
+        tmp = dest + RESTORE_SUFFIX
+        q = remote_quote
+        write = f"cp {q(rb)} {q(tmp)} && chmod {q(mode)} {q(tmp)} && mv -f {q(tmp)} {q(dest)}"
+        code, out, err = self.run_remote_rc(f"rm -f {q(tmp)}; {write}", timeout=180)
+        if code == 0:
+            return ""
+        reason = (err or out).strip() or "restore failed"
+        self.run_remote_rc(f"rm -f {q(tmp)}", timeout=30)
+        if NO_SPACE_TEXT not in reason:
+            return reason
+        info(f"{dest}: no room to write the original beside the new copy; removing the new copy first")
+        free_first = (
+            f"set -- $(md5sum {q(rb)}); [ \"$1\" = {q(md5)} ] && rm -f {q(tmp)} {q(dest)} && {write}"
+        )
+        for attempt in range(RESTORE_ATTEMPTS):
+            code, out, err = self.run_remote_rc(free_first, timeout=180)
+            if code == 0:
+                return ""
+            reason = (err or out).strip() or "the rollback copy did not match its recorded MD5"
+            self.run_remote_rc(f"rm -f {q(tmp)}", timeout=30)
+            if NO_SPACE_TEXT not in reason or attempt == RESTORE_ATTEMPTS - 1:
+                break
+            time.sleep(FLASH_SETTLE_SECONDS)
+        return reason
+
     def rollback_changes(self, trigger: str) -> None:
         step("Rolling back changed paths")
         info(f"trigger: {trigger}")
@@ -4288,7 +4398,7 @@ class Installer:
             incomplete = True
             info(f"ROLLBACK FAILED could not remove leftover {path}")
         done_items = [item for item in self.changed if item["done"]]
-        for item in reversed(done_items):
+        for item in restore_order(done_items):
             dest = str(item["dest"])
             if item["was_absent"]:
                 code, out, _err = self.run_remote_rc(f"rm -f {remote_quote(dest)}", timeout=30)
@@ -4298,17 +4408,10 @@ class Installer:
                     continue
                 info(f"removed new path {dest} (original absence recorded)")
                 continue
-            tmp = dest + RESTORE_SUFFIX
-            code, out, err = self.run_remote_rc(
-                f"cp {remote_quote(str(item['rb']))} {remote_quote(tmp)} && "
-                f"chmod {remote_quote(str(item['mode']))} {remote_quote(tmp)} && "
-                f"mv -f {remote_quote(tmp)} {remote_quote(dest)}",
-                timeout=180,
-            )
-            if code != 0:
+            reason = self.restore_item(item)
+            if reason:
                 incomplete = True
-                self.run_remote_rc(f"rm -f {remote_quote(tmp)}", timeout=30)
-                info(f"ROLLBACK FAILED restore {dest}: {(err or out).strip()}")
+                info(f"ROLLBACK FAILED restore {dest}: {reason}")
                 continue
             info(f"restored {dest} mode={item['mode']}")
         # verify rollback
@@ -4956,6 +5059,7 @@ class Installer:
         self.measure_cache()
         self.scan_root_tool_leftovers()
         self.scan_extender_package()
+        self.scan_held_open()
 
         self.count_backup_generations()
         self.compute_handoff_estimate()
@@ -5026,22 +5130,31 @@ class Installer:
             self.cleanup_stage()
             return 2
         except InstallFailure as exc:
+            rb_failed = ""
             try:
                 self.rollback_changes(str(exc))
             except RuntimeError as rb_exc:
-                fail(str(rb_exc))
+                rb_failed = str(rb_exc)
+            # Services a tier-2 step stopped (codex_webui) start again even
+            # when the rollback could not finish: a hub with its web UI
+            # running can be repaired from the web UI.
             self.restart_after_rollback()
+            if rb_failed:
+                fail(rb_failed)
             fail(f"install failed and was rolled back: {exc}")
         except Exception as exc:
             # Transport-level failures (subprocess.TimeoutExpired, OSError,
             # anything else mid-install) must reach the same rollback
             # decision, never escape past it into blanket staging cleanup.
             if self.new_copies or any(item["done"] for item in self.changed):
+                rb_failed = ""
                 try:
                     self.rollback_changes(str(exc))
                 except RuntimeError as rb_exc:
-                    fail(str(rb_exc))
+                    rb_failed = str(rb_exc)
                 self.restart_after_rollback()
+                if rb_failed:
+                    fail(rb_failed)
                 fail(f"install failed and was rolled back: {exc}")
             self.cleanup_stage()
             raise
