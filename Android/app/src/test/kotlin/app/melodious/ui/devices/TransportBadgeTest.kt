@@ -53,6 +53,12 @@ class TransportBadgeTest {
             ),
         )
         assertEquals(
+            "Sony Bravia",
+            transportBadgeLabel(
+                HubDevice(id = "15", name = "Sony Bravia TV", manufacturer = "Sony", transport = 64, autoDetectedId = "melodious-sony-15"),
+            ),
+        )
+        assertEquals(
             "Home Assistant",
             transportBadgeLabel(
                 HubDevice(id = "5", name = "Lamp", transport = 64, autoDetectedId = "melodious-ha-5"),

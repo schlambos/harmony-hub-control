@@ -413,7 +413,8 @@ export function devices() {
     const melodiousBt = autoId.startsWith("melodious-bt-");
     // The hub's other own IP devices, each with its own badge.
     const melodiousIp = melodiousBt || autoId.startsWith("melodious-androidtv-") ||
-      autoId.startsWith("melodious-switch2-") || autoId.startsWith("melodious-webos-");
+      autoId.startsWith("melodious-switch2-") || autoId.startsWith("melodious-webos-") ||
+      autoId.startsWith("melodious-sony-");
     // Home Assistant devices carry the hub's tag (codexactivity HA_DEVICE_TAG);
     // Transport says nothing about it, since every IP device has 64.
     const isHa = autoId.startsWith("melodious-ha-") ||
@@ -454,6 +455,7 @@ export function devices() {
       isAndroidTv: autoId.startsWith("melodious-androidtv-"),
       isSwitch2: autoId.startsWith("melodious-switch2-"),
       isWebOs: autoId.startsWith("melodious-webos-"),
+      isSony: autoId.startsWith("melodious-sony-"),
       isHa,
       // Any other IP device: stock network control (a Sony TV, a Roku …).
       isNetwork: !isHa && !melodiousIp &&

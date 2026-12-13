@@ -2401,6 +2401,130 @@ function handleFireTvDevices(res, params) {
   sendJson(res, 200, result);
 }
 
+/* Sony Bravia TVs (com.melodious.sony). Pairing walks connecting → paired
+   (the sim accepts the pre-shared key by itself after a short pause). */
+const SIM_SONY_COMMANDS = [
+  "PowerOn", "PowerOff", "PowerToggle", "VolumeUp", "VolumeDown", "Mute",
+  "DirectionUp", "DirectionDown", "DirectionLeft", "DirectionRight", "Select",
+  "Back", "Home", "Exit", "Menu", "Display", "Guide", "Source",
+  "Number0", "Number1", "Number2", "Number3", "Number4", "Number5", "Number6",
+  "Number7", "Number8", "Number9", "Enter", "ChannelUp", "ChannelDown",
+  "PreviousChannel", "Play", "Pause", "Stop", "FastForward", "Rewind",
+  "Next", "Previous", "Record", "Red", "Green", "Yellow", "Blue",
+  "Subtitles", "ClosedCaptions", "AudioTrack", "Dot", "Help", "Netflix",
+  "YouTube", "PictureOff", "Wide", "TenKey", "Apps", "TopMenu",
+  "SleepTimer", "Assistant", "InputHdmi1", "InputHdmi2", "InputHdmi3",
+  "InputHdmi4", "InputTuner"
+];
+const SIM_SONY_INPUTS = [
+  { slot: "tuner", uri: "extInput:dvbt", title: "TV" },
+  { slot: "hdmi1", uri: "extInput:hdmi?port=1", title: "HDMI1" },
+  { slot: "hdmi2", uri: "extInput:hdmi?port=2", title: "HDMI2" },
+  { slot: "hdmi3", uri: "extInput:hdmi?port=3", title: "HDMI3" },
+  { slot: "hdmi4", uri: "extInput:hdmi?port=4", title: "HDMI4" },
+];
+const simSony = {
+  tvs: new Map(),
+  pair: { state: "idle", host: "", name: "", mac: "", error: "", tvId: "", at: 0 }
+};
+
+function simSonyTvRecord(p) {
+  return {
+    id: p.tvId, name: p.name || "Sony Bravia TV", host: p.host,
+    mac: p.mac || "AA:BB:CC:11:22:33", serial: "8071234", model: "KD-55XH9005",
+    paired: true, connected: true, reachable: true, power: "on",
+    input: "HDMI1", volume: 25, muted: false, keysSent: 0,
+    vendor: "Sony", error: "", inputCount: SIM_SONY_INPUTS.length,
+    inputs: SIM_SONY_INPUTS,
+  };
+}
+
+function simSonyPairState() {
+  const p = simSony.pair;
+  const age = Date.now() - p.at;
+  if (p.state === "connecting" && age > 900) {
+    p.state = "paired";
+    p.tvId = "sony" + Buffer.from(p.host).toString("hex").slice(-8).padStart(8, "0");
+    simSony.tvs.set(p.tvId, simSonyTvRecord(p));
+  }
+  return { ok: true, state: p.state, host: p.host, name: p.name, error: p.error, tvId: p.tvId };
+}
+
+function simSonyTag(entry) {
+  return String(entry?.Device?.AutoDetectedDevice?.Id ?? "").startsWith("melodious-sony-");
+}
+
+function simSonyTokenOf(entry) {
+  return (entry?.Device?.Tokens?.Parameters ?? []).find((t) => t?.Key === "{d}")?.Value ?? "";
+}
+
+function handleSonyDevices(res, params) {
+  const devices = Array.isArray(params.devices) ? params.devices : null;
+  if (!devices) {
+    sendError(res, 400, "body must be one JSON object with a devices list");
+    return;
+  }
+  const entries = deviceEntries();
+  const owned = new Map(entries.filter(simSonyTag).map((e) => [simSonyTokenOf(e), e]));
+  const others = entries.filter((e) => !simSonyTag(e));
+  for (const d of devices) {
+    if (!/^sony[0-9a-f]+$/.test(String(d.entity ?? ""))) {
+      sendJson(res, 422, { ok: false, error: `device needs a paired Sony TV id such as sony1a2b3c4d` });
+      return;
+    }
+    if (others.some((e) => String(e.Device?.Name ?? "").toLowerCase() === String(d.name ?? "").toLowerCase())) {
+      sendJson(res, 422, { ok: false, error: `another device is already named ${d.name}` });
+      return;
+    }
+  }
+  const result = { ok: true, localOnly: true, added: [], updated: [], removed: [], unchanged: [], devices: [] };
+  const kept = [...others];
+  const simInputs = [
+    { name: "TV (tuner)", command: "InputTuner" },
+    ...[1, 2, 3, 4].map((n) => ({ name: `HDMI ${n}`, command: `InputHdmi${n}` })),
+  ];
+  for (const d of devices) {
+    let entry = owned.get(d.entity);
+    if (!entry) {
+      const id = nextId([...entries, ...kept].map((e) => e.Device?.["Id-"]), 39000000);
+      entry = {
+        Device: {
+          "Id-": id, Name: d.name, Manufacturer: "Sony", Model: "Sony Bravia TV",
+          DeviceTypeDisplayName: "Television", DeviceType: 1, Transport: 64, Icon: 1,
+          Tokens: { Parameters: [{ Key: "{d}", Value: d.entity }] },
+          AutoDetectedDevice: { Id: `melodious-sony-${id}` }
+        },
+        Commands: SIM_SONY_COMMANDS.map((name, i) => ({
+          Name: name, "Id-": id * 100 + i, TransportType: 64, KeyCode: "", Raw: null,
+          Parameters: [{ Key: "{c}", Value: name }], IsLearned: false
+        })),
+        DeviceFeatures: [{
+          __type: "InputFeature", "DeviceId-": id, Id: 0, State: 1, InputType: 1, InputDelay: 0, DefaultInputDelay: 0,
+          Inputs: simInputs.map((input, i) => ({
+            InputName: input.name, InputOrder: i + 1, IsActiveInput: i === 0, ActionSetTypeId: 1,
+            Actions: [{ __type: "IRPressAction", IRCommandName: input.command, Order: 0, Duration: null, ActionId: 0 }],
+          })),
+          NextActions: [], PreviousActions: []
+        }]
+      };
+      result.added.push(d.name);
+    } else {
+      entry.Device.Name = d.name;
+      result.updated.push(d.name);
+    }
+    kept.push(entry);
+    result.devices.push({ entity: d.entity, deviceId: String(entry.Device["Id-"]), name: d.name });
+  }
+  for (const [token, entry] of owned) {
+    if (!devices.some((d) => d.entity === token)) result.removed.push(entry.Device.Name);
+  }
+  state.deviceList.DevicesWithFeatures = kept;
+  state.revision = newRevision();
+  result.changed = true;
+  logEvent({ type: "sony-devices", ...result });
+  sendJson(res, 200, result);
+}
+
 function handleSwitch2Devices(res, params) {
   const devices = Array.isArray(params.devices) ? params.devices : null;
   if (!devices) {
@@ -3780,6 +3904,8 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/androidtv/forget", "POST /api/androidtv/rename", "POST /api/androidtv/devices",
   "POST /api/firetv/pair-start", "POST /api/firetv/pair-cancel",
   "POST /api/firetv/forget", "POST /api/firetv/rename", "POST /api/firetv/devices",
+  "POST /api/sony/pair-start", "POST /api/sony/pair-cancel",
+  "POST /api/sony/refresh", "POST /api/sony/forget", "POST /api/sony/rename", "POST /api/sony/devices",
   "POST /api/switch2/devices", "POST /api/pairing/start", "POST /api/pairing/finish", "POST /api/pairing/cancel",
   // Checked by the hub already: Android TV inputs, and the webOS changes
   // (webos/cmd and switch2/cmd also take loopback, so the sim leaves them).
@@ -4152,6 +4278,63 @@ async function handleApi(req, res, pathname, url) {
     }
     case "POST /api/firetv/devices":
       handleFireTvDevices(res, params);
+      return;
+    case "GET /api/sony/status":
+      sendJson(res, 200, {
+        ok: true, version: "1.0.0",
+        tvs: [...simSony.tvs.values()]
+      });
+      return;
+    case "GET /api/sony/discover":
+      sendJson(res, 200, {
+        ok: true, searching: false,
+        found: [...simSony.tvs.values()].map((tv) => ({ name: tv.name, host: tv.host, paired: tv.id }))
+      });
+      return;
+    case "POST /api/sony/pair-start": {
+      const host = String(params.host ?? "");
+      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+        sendJson(res, 200, { ok: false, error: "Enter the TV's IPv4 address, such as 192.168.1.40." });
+        return;
+      }
+      if (!String(params.psk ?? "").trim()) {
+        sendJson(res, 200, { ok: false, error: "Enter the TV's pre-shared key, the one you set on the TV under Network > IP control authentication." });
+        return;
+      }
+      simSony.pair = { state: "connecting", host, name: String(params.name ?? ""), mac: String(params.mac ?? ""), error: "", tvId: "", at: Date.now() };
+      sendJson(res, 200, simSonyPairState());
+      return;
+    }
+    case "GET /api/sony/pair-status":
+      sendJson(res, 200, simSonyPairState());
+      return;
+    case "POST /api/sony/pair-cancel": {
+      const done = simSonyPairState();
+      simSony.pair.state = "idle";
+      sendJson(res, 200, { ...done, state: "idle" });
+      return;
+    }
+    case "POST /api/sony/refresh": {
+      const tv = simSony.tvs.get(String(params.id ?? ""));
+      if (!tv) {
+        sendJson(res, 200, { ok: false, error: "No such Sony TV device." });
+        return;
+      }
+      sendJson(res, 200, { ok: true, sony: tv });
+      return;
+    }
+    case "POST /api/sony/forget":
+      simSony.tvs.delete(String(params.id ?? ""));
+      sendJson(res, 200, { ok: true });
+      return;
+    case "POST /api/sony/rename": {
+      const tv = simSony.tvs.get(String(params.id ?? ""));
+      if (tv && params.name) tv.name = String(params.name);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    case "POST /api/sony/devices":
+      handleSonyDevices(res, params);
       return;
     case "POST /api/switch2/devices":
       handleSwitch2Devices(res, params);

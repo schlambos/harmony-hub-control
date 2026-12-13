@@ -31,6 +31,8 @@
     "js/views/favorites-model.js",
     "js/views/firetv-model.js",
     "js/views/firetv-sheet.js",
+    "js/views/sony-model.js",
+    "js/views/sony-sheet.js",
     "js/views/home-control-model.js",
     "js/views/ir-lab.js",
     "js/views/ir-model.js",

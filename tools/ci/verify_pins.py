@@ -53,6 +53,7 @@ PINNED_BINARIES = {
     "webos-worker": "payload/plugins/com.melodious.webos.mpk",
     "androidtv-worker": "payload/plugins/com.melodious.androidtv.mpk",
     "firetv-worker": "payload/plugins/com.melodious.firetv.mpk",
+    "sony-worker": "payload/plugins/com.melodious.sony.mpk",
 }
 
 #: payload/bin files that are lists, not binaries

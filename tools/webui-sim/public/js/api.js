@@ -533,6 +533,41 @@ export function saveFireTvDevices({ devices, dryRun = false }) {
   return request("/api/firetv/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+/* -- Sony Bravia TVs (com.melodious.sony plugin, proxied by codex_webui) ---- */
+
+export function getSonyStatus() {
+  return request("/api/sony/status");
+}
+
+export function discoverSonys() {
+  return request("/api/sony/discover");
+}
+
+export function startSonyPairing(body) {
+  return request("/api/sony/pair-start", { method: "POST", body });
+}
+
+export function getSonyPairStatus() {
+  return request("/api/sony/pair-status");
+}
+
+export function cancelSonyPairing() {
+  return request("/api/sony/pair-cancel", { method: "POST", body: {} });
+}
+
+export function refreshSonyTv({ id }) {
+  return request("/api/sony/refresh", { method: "POST", body: { id } });
+}
+
+export function forgetSony({ id }) {
+  return request("/api/sony/forget", { method: "POST", body: { id } });
+}
+
+/** The hub's whole set of Sony Bravia TVs (codexactivity CommitSonyDevices). */
+export function saveSonyDevices({ devices, dryRun = false }) {
+  return request("/api/sony/devices", { method: "POST", body: { devices, dryRun } });
+}
+
 /** The hub's whole set of Nintendo Switch 2 wake devices (codexactivity CommitSwitch2Devices). */
 export function saveSwitch2Devices({ devices, dryRun = false }) {
   return request("/api/switch2/devices", { method: "POST", body: { devices, dryRun } });

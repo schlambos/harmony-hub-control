@@ -4303,6 +4303,41 @@ HA_FAMILY.firetv = {
   power = {on = "PowerOn", off = "PowerOff"}
 }
 
+-- Sony Bravia TVs (com.melodious.sony): a fixed command set driven over the
+-- Bravia ScalarWebAPI by the plugin worker, projected like the generic
+-- plugin family (8097 ingress, revision token) but with the TV tag and
+-- fixed commands. Normalizing a name (lowercase, no spaces) gives its
+-- manifest command id; the worker resolves each button to the IRCC code
+-- the TV itself reported. On the module table for the same 200-local
+-- reason as the plugin family below.
+HA_FAMILY.sony = {
+  label = "Sony Bravia TV", tag = "melodious-sony-", protocolName = "Melodious Sony TV",
+  defaultManufacturer = "Sony", defaultModel = "Sony Bravia TV",
+  deviceType = 1, typeName = "Television", icon = 1,
+  idPattern = "^sony[0-9a-f]+$", idHint = "a Sony TV id such as sony1a2b3c4d",
+  webhook = "http://127.0.0.1:8097/cmd",
+  protocolBody = '{"plugin":"com.melodious.sony","device":"{d}","command":"{c}"}',
+  commandNames = {
+    "PowerOn", "PowerOff", "PowerToggle", "VolumeUp", "VolumeDown", "Mute",
+    "DirectionUp", "DirectionDown", "DirectionLeft", "DirectionRight", "Select",
+    "Back", "Home", "Exit", "Menu", "Display", "Guide", "Source",
+    "Number0", "Number1", "Number2", "Number3", "Number4", "Number5", "Number6",
+    "Number7", "Number8", "Number9", "Enter", "ChannelUp", "ChannelDown",
+    "PreviousChannel", "Play", "Pause", "Stop", "FastForward", "Rewind",
+    "Next", "Previous", "Record", "Red", "Green", "Yellow", "Blue",
+    "Subtitles", "ClosedCaptions", "AudioTrack", "Dot", "Help", "Netflix",
+    "YouTube", "PictureOff", "Wide", "TenKey", "Apps", "TopMenu",
+    "SleepTimer", "Assistant", "InputHdmi1", "InputHdmi2", "InputHdmi3",
+    "InputHdmi4", "InputTuner"
+  },
+  inputs = {
+    {name = "TV (tuner)", command = "InputTuner"},
+    {name = "HDMI 1", command = "InputHdmi1"}, {name = "HDMI 2", command = "InputHdmi2"},
+    {name = "HDMI 3", command = "InputHdmi3"}, {name = "HDMI 4", command = "InputHdmi4"}
+  },
+  power = {on = "PowerOn", off = "PowerOff"}
+}
+
 -- Plugin-family descriptors stay on a module table to avoid adding chunk
 -- locals to the stock Lua 5.1 writer. The web broker never supplies a URL.
 HA_FAMILY.plugins = {}
@@ -6598,6 +6633,8 @@ local function processRequest(raw)
     response = commitHaDevices(request, WEBOS_FAMILY)
   elseif request.op == "CommitFireTvDevices" then
     response = commitHaDevices(request, HA_FAMILY.firetv)
+  elseif request.op == "CommitSonyDevices" then
+    response = commitHaDevices(request, HA_FAMILY.sony)
   elseif request.op == "CommitPluginDevices" then
     local family = HA_FAMILY.plugins.family(request.set)
     response = family and commitHaDevices(request, family) or
