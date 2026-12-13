@@ -1,6 +1,9 @@
 # Advanced editor rebuild: Phase 1 audit and design
 
-Status: proposal for owner approval. No code changes. Base: `origin/main` at `401d9412`.
+Status: **built** (see section 12 for what changed from this design, after the
+adversarial review). Sections 1 to 11 are the audit and design as approved;
+section 12 overrides them where they differ. Base of the audit: `origin/main`
+at `401d9412`.
 
 Scope: the Advanced editor only (`#editor`, title "Advanced editor"). Every other screen keeps working unchanged.
 
@@ -449,3 +452,80 @@ Total steps 0–6: about **16 days**. Honest range 12–22: the Buttons tab (man
 7. **Rule drift with Android** (`ActivityGraphBuilder.kt` has its own builder) and the wizard (`wizard-model.js` repeats about half of reconcile). The contract test covers the hub only. Recommend step 7 (shared model) as a separate decision after step 6.
 8. **Hub body cap.** A save above 1 MiB gets a bare 413 from every screen today. The new editor checks first. Raising `MAX_REQUEST_BODY` is a hub change and out of scope; flag it.
 9. **Bun build for a second IIFE entry.** The packaging script is deterministic and asserted by `harmony_shell_smoke.mjs`; adding an entry needs that smoke updated. Low risk, listed so the estimate for step 6 is read correctly.
+
+## 12. As built (after the adversarial review)
+
+The build followed the review (`reviews/ADVANCED_EDITOR_ADVERSARIAL_REVIEW.md`)
+and the owner's decisions, which override sections 6 to 11 here.
+
+**Files.** `js/views/advanced-editor.js` (view), `advanced-editor-model.js`
+(draft, save, rebase, edits), `advanced-editor-rules.js` (rules and fixes),
+`advanced-editor-json.js` (expert panes), `css/advanced-editor.css`.
+
+**One editor (B1).** `#editor` is the new editor; there is no
+`#editor-classic` and no `#editor-beta`. `app.js` loads it with `import()`,
+which bun inlines into `harmony-shell.js`, so there is no new `/assets/`
+route. Removed: `views/activities.js`, `css/activity-overrides.css`,
+`public/vendor/activity-ui.*` and the vendor token aliases. Size:
+`bun tools/advanced_editor_size.mjs`, budget 95,424 B minified.
+
+**Legacy page untouched (B5, M4).** `html_legacy.c`, `payload/web/activity-ui.*`
+and the `/assets/activity-ui.*` routes stay, for the legacy form-result page
+only. `tools/hub-emu/qa.mjs` still finds its markers.
+
+**New blank activity** is not in the new editor: new activities come from
+Activity setup (`#wizard`) or **Duplicate**.
+
+**Names (B4).** An empty name, or one another activity has in any case,
+blocks Save with **Rename**. Duplicate names the copy "Name (2)", "(3)" and
+so on. (Replaces §6.4 item 4 and §8.3's "warning".)
+
+**Nothing repaired on open (B3).** Every rule that would break a paired
+remote blocks Save, with **Fix and save**, which lists each change and asks
+first, and says when a change is in another activity: map or button without
+an id (#178, #193), `ButtonState` not 1, a map naming another activity or
+missing remote/surface ids (#86), a remote with no map for this activity, a
+Bluetooth keyboard device without its job or 16420 map (#114), a missing or
+duplicate control-group map, a button with no action, a sequence press its
+map can't resolve (#201), orphan maps, shortcuts to deleted activities, and
+references to missing devices (#565). A fix that clears an action also
+removes activity-map buttons left with none. `backfillActivityButtonMaps`
+(routing actions from sibling and device maps) is not offered. Warnings that
+don't block: a role input the device doesn't list, a control-group map that
+names another activity.
+
+**Save and rebase (B2).** The draft holds the activity's three slices.
+Save reads the hub first (`refreshConfig`), stops with a conflict if this
+activity changed, issues every id the activity didn't have when opened
+against the config it saves onto, and on a 409 calls `reloadConfig()`,
+re-checks and retries once. After a save it reloads and resets the base.
+Delete and reorder save the whole graph on their own, on a freshly read
+config, with the same retry; Delete lists the shortcuts it clears.
+
+**Busy and slow (M3).** A plain-text 503 with `Retry-After`, the writer
+lock's JSON 503 and the reload's 500 `rolledBack` are "The hub is busy; try
+again in N seconds", edits kept. No answer (504, 499, 502, lost connection)
+is judged like `map-save.js`: saved, unchanged or changed by another client;
+never sent again. The desktop proxy waits 150 s (`scheme.js`).
+
+**Data safety (B5).** Save flushes the JSON panes first; an invalid or
+focused pane is never redrawn from the draft. The view sets `data-dirty` on
+its section and `desktop/src/preload.js` uses it, so picker sheets and
+dialogs count.
+
+**Contract test (M2).** `tools/webui-sim/test/advanced-editor-contract.test.mjs`
+runs `tools/touch-validator/codexactivity-contract-run.lua` (the harness of
+`codexactivity-validate-test.lua`, 5th argument passed). It checks that
+`LUA_CONTRACT` has one entry per `return nil` in `validateGraph()`, in order
+(38), that each has a negative case the Lua rejects with its words and the
+editor's rule catches, and the same for the 8 refusals in
+`commitActivityResources()`.
+
+Checks made before the Lua, which the editor does not mirror: the C route
+(`routes_activities.c:633`) refuses a body without the three lists or with
+lists that aren't JSON objects (`validate_resource_json`), and a body over
+`MAX_REQUEST_BODY` (1 MiB; the editor stops at 900 KB). Rules of Logitech's
+stock reader that the hub doesn't check and the editor does: one map per
+remote per activity named `<EquadID>Activity<id>` with its remote and
+surface ids (#86), ids on activity maps and buttons and `ButtonState` 1
+(#193), the 16420 keyboard map with the keyboard job (#114).
