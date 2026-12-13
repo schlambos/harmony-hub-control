@@ -1,0 +1,91 @@
+{
+  "id": "com.melodious.firetv",
+  "name": "Amazon Fire TV",
+  "publisher": "Melodious",
+  "version": "1.0.0",
+  "target": "mips-linux-musleabi",
+  "protocol": {
+   "major": 1,
+   "minMinor": 1,
+   "maxMinor": 1
+  },
+  "capabilities": [
+   "lan",
+   "discovery",
+   "pairing",
+   "wol",
+   "vault",
+   "state"
+  ],
+  "types": [
+   {
+    "id": "tv",
+    "label": "Amazon Fire TV",
+    "commands": [
+     { "id": "poweron", "label": "Power On", "mode": "once" },
+     { "id": "poweroff", "label": "Power Off", "mode": "once" },
+     { "id": "powertoggle", "label": "Power Toggle", "mode": "once" },
+     { "id": "directionup", "label": "Direction Up", "mode": "phased", "fireFallback": true },
+     { "id": "directiondown", "label": "Direction Down", "mode": "phased", "fireFallback": true },
+     { "id": "directionleft", "label": "Direction Left", "mode": "phased", "fireFallback": true },
+     { "id": "directionright", "label": "Direction Right", "mode": "phased", "fireFallback": true },
+     { "id": "select", "label": "Select", "mode": "phased", "fireFallback": true },
+     { "id": "back", "label": "Back", "mode": "once" },
+     { "id": "home", "label": "Home", "mode": "once" },
+     { "id": "menu", "label": "Menu", "mode": "once" },
+     { "id": "settings", "label": "Settings", "mode": "once" },
+     { "id": "volumeup", "label": "Volume Up", "mode": "phased", "fireFallback": true },
+     { "id": "volumedown", "label": "Volume Down", "mode": "phased", "fireFallback": true },
+     { "id": "mute", "label": "Mute", "mode": "once" },
+     { "id": "channelup", "label": "Channel Up", "mode": "phased", "fireFallback": true },
+     { "id": "channeldown", "label": "Channel Down", "mode": "phased", "fireFallback": true },
+     { "id": "playpause", "label": "Play Pause", "mode": "once" },
+     { "id": "stop", "label": "Stop", "mode": "once" },
+     { "id": "skipforward", "label": "Skip Forward", "mode": "once" },
+     { "id": "skipback", "label": "Skip Back", "mode": "once" },
+     { "id": "fastforward", "label": "Fast Forward", "mode": "phased", "fireFallback": true },
+     { "id": "rewind", "label": "Rewind", "mode": "phased", "fireFallback": true },
+     { "id": "search", "label": "Search", "mode": "once" },
+     { "id": "pairremote", "label": "Pair Remote", "mode": "once" },
+     { "id": "inputmenu", "label": "Input Menu", "mode": "once" },
+     { "id": "inputhdmi1", "label": "Input HDMI 1", "mode": "once" },
+     { "id": "inputhdmi2", "label": "Input HDMI 2", "mode": "once" },
+     { "id": "inputhdmi3", "label": "Input HDMI 3", "mode": "once" },
+     { "id": "inputhdmi4", "label": "Input HDMI 4", "mode": "once" }
+    ],
+    "inputs": [
+     { "id": "hdmi1", "label": "HDMI 1", "commandId": "inputhdmi1" },
+     { "id": "hdmi2", "label": "HDMI 2", "commandId": "inputhdmi2" },
+     { "id": "hdmi3", "label": "HDMI 3", "commandId": "inputhdmi3" },
+     { "id": "hdmi4", "label": "HDMI 4", "commandId": "inputhdmi4" }
+    ],
+    "power": {
+     "mode": "discrete",
+     "on": "poweron",
+     "off": "poweroff"
+    },
+    "state": [
+     { "id": "power", "label": "Power", "kind": "readOnly" },
+     { "id": "paired", "label": "Paired", "kind": "boolean" },
+     { "id": "connected", "label": "Connected", "kind": "boolean" },
+     { "id": "keys_sent", "label": "Keys sent", "kind": "number", "min": 0, "max": 999999 },
+     { "id": "connects", "label": "Connections", "kind": "number", "min": 0, "max": 999999 },
+     { "id": "host", "label": "Address", "kind": "readOnly" },
+     { "id": "mac", "label": "MAC address", "kind": "readOnly" },
+     { "id": "name", "label": "Name", "kind": "readOnly" },
+     { "id": "error", "label": "Last error", "kind": "readOnly" }
+    ],
+    "settings": [
+     { "id": "host", "label": "Fire TV IPv4 address", "kind": "ip", "required": true, "maxLength": 15 },
+     { "id": "mac", "label": "MAC address (for waking the TV)", "kind": "mac", "maxLength": 17 },
+     { "id": "name", "label": "Name", "kind": "text", "maxLength": 64 }
+    ],
+    "discovery": {
+     "mode": "lan"
+    },
+    "pairing": {
+     "mode": "prompt"
+    }
+   }
+  ]
+}

@@ -6,16 +6,27 @@
  *   mtd0 u-boot   0x000000  0x010000 (   64 KiB,  1 EB)  ro - unchanged stock U-Boot
  *   mtd1 loader   0x010000  0x0f0000 (  960 KiB, 15 EBs) rw - 6.18 kexec trampoline
  *   mtd2 recovery 0x100000  0x1b0000 (1,728 KiB, 27 EBs) rw - 6.18 USB NCM+SSH+HTTP recovery
- *   mtd3 root     0x2b0000  0x2e0000 (2,944 KiB, 46 EBs) ro - slim_root_extra (squashfs-xz 256K)
- *   mtd4 data     0x590000  0x5c0000 (5,888 KiB, 92 EBs) rw - JFFS2 persistent upper/data
+ *   mtd3 root     0x2b0000  0x310000 (3,136 KiB, 49 EBs) ro - slim root: stock userland + complete BusyBox 1.37 (squashfs-xz 256K)
+ *   mtd4 data     0x5c0000  0x590000 (5,696 KiB, 89 EBs) rw - JFFS2 persistent upper/data
  *   mtd5 store    0xb50000  0x4a0000 (4,736 KiB, 74 EBs) rw - JFFS2 stage-2 + core.sqfs + dongle.sqfs
  *   mtd6 mfg      0xff0000  0x010000 (   64 KiB,  1 EB)  ro - unchanged ART + Harmony TLV
  *   Total: 256 x 64 KiB = 16,384 KiB (0x1000000 = 16,777,216 B).
  *
  * Resized from the review's 4,352 KiB mtd5 (+6 EBs -> 4,736 KiB) so stage-2 (norescue, ~1,243 KiB),
  * core.sqfs (1,600 KiB) and dongle.sqfs (932 KiB, all 6 dongle families) fit together under
- * stage-pack.sh's 512 KiB reserve (CACHE_FLOOR_KIB=512), while mtd3 uses 256K xz (-2 EBs) and
- * mtd4 stays at 5,888 KiB (-4 EBs), keeping Hub 1 above the 1,536 KiB DATA_FLOOR_KIB.
+ * stage-pack.sh's 512 KiB reserve (CACHE_FLOOR_KIB=512).
+ *
+ * D21 (2026-12-12): mtd3 grew by 5 EBs (2,944 -> 3,264 KiB) for the complete BusyBox 1.37,
+ * which replaces the stock 1.13.4 and busybox-extra; mtd4 shrank to 5,568 KiB. On Hub 1 the
+ * removal of busybox-extra (422 KiB) leaves 2,142 KiB free on mtd4, still 606 KiB above the
+ * 1,536 KiB floor. mtd5 and its 448 KiB reserve (D18) are unchanged.
+ *
+ * D22 (2026-12-12): the BusyBox build was trimmed (924,520 -> 779,224 B, feature options
+ * only; the applet list is unchanged), so the slim root fits 2 EBs smaller: mtd3 gives
+ * back 2 EBs (3,264 -> 3,136 KiB; the 3,125,248 B image needs 48 EBs + 1 EB margin) and
+ * mtd4 takes them (5,568 -> 5,696 KiB, starting 2 EBs earlier at 0x5c0000). The measured
+ * Hub 1 budget still falls below the 1,536 KiB floor even before plugins; see
+ * build/kernel6-sprint1/README.md.
  */
 /dts-v1/;
 
@@ -208,13 +219,13 @@
 
 			root_part: partition@2b0000 {
 				label = "root";
-				reg = <0x2b0000 0x2e0000>;
+				reg = <0x2b0000 0x310000>;
 				read-only;
 			};
 
-			partition@590000 {
+			partition@5c0000 {
 				label = "data";
-				reg = <0x590000 0x5c0000>;
+				reg = <0x5c0000 0x590000>;
 			};
 
 			partition@b50000 {

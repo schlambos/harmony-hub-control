@@ -1,25 +1,23 @@
 #!/usr/bin/env python3
-"""[CI] Hub-side shell must only use commands the stock hub actually has.
+"""[CI] Hub-side shell must only use commands the 3.0 hub actually has.
 
-The hub's BusyBox 1.13 has 63 applets (the symlinks in /bin, /usr/bin,
-/sbin, /usr/sbin on a stock hub; there is no `--list`, and wc/head/tail/
-sort/stat/df/mktemp/find/tar/timeout/grep -E/sync/... are not among
-them). Scripts that call a missing applet fail silently there: rc1's
-codex_breadcrumb.sh sized its log with `wc -c`, never trimmed, and
-filled 494 KB of Hub 1's 5 MiB data partition, which then broke the
-desktop install. This check scans every hub-side shell script (and the
-remote shell strings in install_webui.py/.ps1, denylist mode) and fails
-when a command is neither a stock applet, an ash builtin of the hub's
-sh, a payload binary, a known stock-firmware binary, nor a function the
-script defines itself. `grep -E`/`egrep` and `busybox <applet>` with a
-missing applet are flagged too; `/data/codex/bin/busybox-extra <cmd>`
-is checked against busybox-extra's own applet list (docs/BUSYBOX.md).
+3.0 replaced the stock BusyBox 1.13.4 and the gap-filling busybox-extra
+with one complete BusyBox 1.37 in the slim root's /bin/busybox, and
+installed its applet links at the stock locations. The authoritative
+applet list is third_party/busybox-1.37.0/applets.txt, generated from the
+built binary; this checker fails when a hub script calls a command that is
+neither one of those applets, an ash builtin of that build, a payload
+binary, a known stock-firmware binary, nor a function the script defines.
 
-The stock lists below were probed live on Hub 1 (2026-12-11):
-`ls -l` of the bin dirs filtered to `-> busybox` for applets, and
-`PATH=/nonexistent /bin/sh -c 'type <name>'` for builtins (printf, echo,
-test, true, false, local, type, hash, wait, ulimit, alias, unalias are
-builtins; getopts, jobs, bg, fg and command are NOT).
+It also resolves simple variable indirection (`$BB`, `$SHA256`,
+`$INSMOD`, `$K6LOOP`, ...) so a command hidden behind a variable is
+checked as the command it runs, and it treats the retired
+`busybox-extra` (and a `busybox <applet>` invocation) as the same applet
+list. The stock 1.13 rules still live on main for 2.x.
+
+Old 1.13-only workarounds (ls -l size tricks, `which` instead of
+`command -v`) are no longer required; the slim root has wc, readlink,
+sha256sum and a `command` builtin.
 """
 from __future__ import annotations
 
@@ -30,18 +28,36 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 
-STOCK_APPLETS = set(
-    "insmod awk pidof chmod ifconfig id top cp sleep ifup grep md5sum renice nice "
-    "cut kill killall init time mount ln syslogd run-parts unzip ls halt [[ sh "
-    "umount [ mkdir sed ifdown test mv klogd rm hostname ps cat route vi dmesg "
-    "touch rmmod getty expr modprobe reboot tr which uname logread udhcpc lsmod "
-    "ash ping login poweroff date dirname echo".split()
-)
+#: every applet link the complete BusyBox 1.37 build installs. Generated
+#: from the built binary (`make install CONFIG_PREFIX=...`) and committed
+#: beside its config, patch and README.
+APPLET_LIST = REPO / "third_party/busybox-1.37.0/applets.txt"
 
+def _busybox_applets() -> set[str]:
+    try:
+        lines = APPLET_LIST.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    return {line.strip().rsplit("/", 1)[-1] for line in lines if line.strip()}
+
+BUSYBOX_APPLETS = _busybox_applets()
+#: the BusyBox applet itself (`busybox <applet>`), which applets.txt omits
+BUSYBOX_APPLETS.add("busybox")
+
+#: the applets 3.0 depends on by name (see docs/BUSYBOX.md). `command` is an
+#: ash builtin, checked through ASH_BUILTINS below.
+REQUIRED_APPLETS = {
+    "ash", "sh", "init", "udhcpc", "sed", "awk", "mkdir", "insmod",
+    "rmmod", "lsmod", "losetup", "sha256sum", "wc", "readlink", "ls",
+}
+
+#: ash builtins of the complete 1.37 build (SHELL_ASH, ASH_BASH_COMPAT and
+#: ASH_CMDCMD). `command` and `source` are builtins here; on 1.13 they were
+#: not, which is why the old checker could not allow them.
 ASH_BUILTINS = set(
-    ". : [ alias break cd continue echo eval exec exit export false hash local "
-    "printf pwd read readonly return set shift test times trap true type ulimit "
-    "umask unalias unset wait".split()
+    ". : [ alias break cd command continue echo eval exec exit export false "
+    "getopts hash local printf pwd read readonly return set shift source test "
+    "times trap true type ulimit umask unalias unset wait".split()
 )
 
 # Stock firmware binaries (real files, not busybox applets) that hub-side
@@ -55,30 +71,15 @@ STOCK_FIRMWARE = {
     "load_modules",
 }
 
-# busybox-extra (BusyBox 1.37.0, payload/bin/busybox-extra) applets, per
-# docs/BUSYBOX.md. Invoking it by its full path is always fine; the applet
-# name after it must be one of these (its own --install option aside).
-BUSYBOX_EXTRA_APPLETS = set(
-    "basename cmp dd df du egrep env false find flock free grep head hexdump "
-    "md5sum mkfifo mktemp nohup od pgrep pidof pkill printf readlink realpath "
-    "rmdir seq setsid sha256sum sort stat sync tail tee timeout true truncate "
-    "uniq uptime usleep watch wc xargs yes arp arping diff fuser gunzip gzip "
-    "ip less logger lsof nc netstat nslookup ping strings sysctl tar traceroute "
-    "wget".split()
-)
+# Command-position words that must never appear in the installers' remote
+# shell strings: commands the complete BusyBox 1.37 does not provide (the
+# 1.13 list is on main; 3.0 needs none of it).
+DENYLIST = set("curl fgrep".split())
 
 SHELL_KEYWORDS = {
     "if", "then", "else", "elif", "fi", "while", "until", "do", "done",
     "for", "case", "esac", "in", "{", "}", "!", "time", "function",
 }
-
-# Command-position words that must never appear in the installers' remote
-# shell strings: applets the stock BusyBox lacks.
-DENYLIST = set(
-    "wc head tail sort stat mktemp flock df free find tar timeout sha256sum "
-    "basename readlink rmdir sync tee seq truncate uniq egrep fgrep env dd "
-    "du cmp od hexdump strings yes gzip gunzip wget curl".split()
-)
 
 SHELL_TARGETS = sorted(
     [str(p) for p in (REPO / "payload/scripts").glob("*.sh")]
@@ -93,10 +94,11 @@ INSTALLER_TARGETS = [REPO / "install_webui.py", REPO / "install_webui.ps1",
 
 def payload_basenames() -> set[str]:
     names = {p.name for p in (REPO / "payload/bin").iterdir() if p.is_file()}
-    # Installed by absolute path from payload/scripts and payload helpers.
-    names |= {"codex_breadcrumb.sh", "init.sh", "offline_egress_guard.sh",
-              "recovery_ap.sh", "usb_eth_service.sh", "androidtv_service.sh",
-              "webos_service.sh", "dropbear", "dropbearkey"}
+    # Every script and helper the release installs by absolute path.
+    for sub in ("payload/scripts", "payload/helpers"):
+        d = REPO / sub
+        if d.is_dir():
+            names |= {p.name for p in d.iterdir() if p.is_file()}
     return names
 
 
@@ -380,41 +382,93 @@ def plausible_command(word: str) -> bool:
     return True
 
 
+ASSIGN_RE = re.compile(r"(?:^|[;\n]\s*)(?:local\s+|export\s+|readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\S*)")
+
+
+def assignments(text: str) -> dict[str, str]:
+    """Simple NAME=value assignments, including NAME=${OTHER:-default}.
+
+    Values stay as written; a value that names another variable is resolved
+    lazily, so `BB=$BUSYBOX` and `SHA256=${TOOL:-sha256sum}` both work.
+    """
+    table: dict[str, str] = {}
+    for m in ASSIGN_RE.finditer(text):
+        value = m.group(2).strip("'\"")
+        table[m.group(1)] = value
+    return table
+
+
+def resolve_word(word: str, table: dict[str, str], depth: int = 0) -> str:
+    """Resolve $NAME / ${NAME} / ${NAME:-default} against assignments."""
+    if depth > 8:
+        return word
+    m = re.fullmatch(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}?", word)
+    if not m:
+        return word
+    name, default = m.group(1), m.group(2)
+    value = table.get(name)
+    if value is None or value == "":
+        return default if default is not None else word
+    return resolve_word(value, table, depth + 1)
+
+
+def command_tokens(words: list[str], table: dict[str, str]) -> tuple[int, list[str]] | None:
+    """Skip assignments/keywords, resolving a $VARIABLE command word.
+
+    Returns (index into words, resolved words from that point). A variable
+    that expands to `busybox applet` (or `busybox-extra applet`) yields both
+    tokens, so the applet check below sees the real command.
+    """
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+            i += 1
+        elif w in SHELL_KEYWORDS:
+            i += 1
+        elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", w) and i + 1 < len(words) and words[i + 1] == "()":
+            return None
+        else:
+            resolved = resolve_word(w, table)
+            if resolved != w and resolved.split():
+                return i, resolved.split() + words[i + 1:]
+            return i, words[i:]
+    return None
+
+
 def check_shell_text(label: str, text: str, allowed: set[str], findings: list[str]) -> None:
+    table = assignments(text)
     functions = defined_functions(text)
     for lineno, words in segments(text):
-        idx = command_word(words)
-        if idx is None:
+        got = command_tokens(words, table)
+        if got is None:
             continue
-        word = words[idx]
+        _, rest_words = got
+        word = rest_words[0]
+        rest = rest_words[1:]
         if not plausible_command(word) or word in functions:
             continue
-        rest = words[idx + 1:]
-        if word in ("busybox", "/bin/busybox", "/usr/bin/busybox"):
+        if word == "busybox" or word.endswith("/busybox"):
             applet = rest[0] if rest else ""
-            if applet not in STOCK_APPLETS and applet not in ("sh", "ash"):
-                findings.append(f"{label}:{lineno}: `busybox {applet}` is not a stock BusyBox applet")
+            if applet and not applet.startswith("-") and applet not in BUSYBOX_APPLETS:
+                findings.append(f"{label}:{lineno}: `busybox {applet}` is not a BusyBox 1.37 applet")
             continue
         if word == "busybox-extra" or word.endswith("/busybox-extra"):
-            applet = rest[0] if rest else ""
-            if applet and not applet.startswith("-") and applet not in BUSYBOX_EXTRA_APPLETS:
-                findings.append(f"{label}:{lineno}: `{word} {applet}` is not a busybox-extra applet")
+            findings.append(
+                f"{label}:{lineno}: `{word}` is retired (3.0 has one BusyBox: /bin/busybox)")
             continue
         base = word.rsplit("/", 1)[-1]
         if "/" in word:
-            if word.startswith(("/data/codex/", "/pkg/")):
-                continue  # payload-installed path; the binary is ours
-            if base not in allowed:
-                findings.append(f"{label}:{lineno}: `{word}` is not on a stock hub")
+            if word.startswith("/pkg/"):
+                continue  # payload-installed Lua path
+            if word.startswith("/data/codex/") and base in allowed:
+                continue  # a payload binary/script this release installs
+            if base not in allowed and base not in BUSYBOX_APPLETS:
+                findings.append(f"{label}:{lineno}: `{word}` is not on a 3.0 hub")
             continue
-        if word == "grep":
-            for opt in rest:
-                if opt.startswith("-") and "E" in opt[1:] and "$" not in opt:
-                    findings.append(f"{label}:{lineno}: `grep {opt}`: the stock grep has no -E")
-                    break
-            continue
-        if word not in allowed:
-            findings.append(f"{label}:{lineno}: `{word}` is not a stock BusyBox applet, ash builtin, payload or stock-firmware command")
+        if word not in allowed and word not in BUSYBOX_APPLETS:
+            findings.append(
+                f"{label}:{lineno}: `{word}` is not a BusyBox 1.37 applet, ash builtin, payload or stock-firmware command")
 
 
 def looks_like_shell(s: str) -> bool:
@@ -425,28 +479,29 @@ def looks_like_shell(s: str) -> bool:
 
 
 def check_denylist_text(label: str, text: str, findings: list[str]) -> None:
+    """Remote shell strings: flag commands BusyBox 1.37 does not have."""
     if not looks_like_shell(text):
         return
+    table = assignments(text)
     for lineno, words in segments(text):
-        idx = command_word(words)
-        if idx is None:
+        got = command_tokens(words, table)
+        if got is None:
             continue
-        word = words[idx]
+        _, rest_words = got
+        word = rest_words[0]
+        rest = rest_words[1:]
         if not plausible_command(word):
             continue
-        if word in ("busybox", "/bin/busybox", "/usr/bin/busybox") and idx + 1 < len(words):
-            applet = words[idx + 1]
+        if word in ("busybox", "/bin/busybox", "/usr/bin/busybox") and rest:
+            applet = rest[0]
             if applet in DENYLIST:
-                findings.append(f"{label}:{lineno}: remote shell uses `busybox {applet}`, which the stock BusyBox lacks")
+                findings.append(f"{label}:{lineno}: remote shell uses `busybox {applet}`, which BusyBox 1.37 lacks")
             continue
-        if word == "grep":
-            for opt in words[idx + 1:]:
-                if opt.startswith("-") and "E" in opt[1:] and "$" not in opt:
-                    findings.append(f"{label}:{lineno}: remote shell uses `grep {opt}`, which the stock grep rejects")
-                    break
+        if word == "busybox-extra" or word.endswith("/busybox-extra"):
+            findings.append(f"{label}:{lineno}: remote shell uses retired `busybox-extra`")
             continue
         if word.rsplit("/", 1)[-1] in DENYLIST:
-            findings.append(f"{label}:{lineno}: remote shell uses `{word}`, which the stock BusyBox lacks")
+            findings.append(f"{label}:{lineno}: remote shell uses `{word}`, which BusyBox 1.37 lacks")
 
 
 def installer_strings(path: Path) -> list[tuple[int, str]]:
@@ -473,7 +528,15 @@ def installer_strings(path: Path) -> list[tuple[int, str]]:
 
 def main(argv: list[str]) -> int:
     findings: list[str] = []
-    allowed = STOCK_APPLETS | ASH_BUILTINS | payload_basenames() | STOCK_FIRMWARE
+    if not BUSYBOX_APPLETS - {"busybox"}:
+        print(f"check_busybox_applets: {APPLET_LIST} is missing or empty")
+        return 2
+    missing = sorted(REQUIRED_APPLETS - BUSYBOX_APPLETS)
+    if missing:
+        findings.append(f"{APPLET_LIST}: missing required applets: {', '.join(missing)}")
+    if "command" not in ASH_BUILTINS:
+        findings.append("ASH_BUILTINS: missing the `command` builtin")
+    allowed = BUSYBOX_APPLETS | ASH_BUILTINS | payload_basenames() | STOCK_FIRMWARE
     for target in argv[1:] or SHELL_TARGETS:
         p = Path(target)
         check_shell_text(str(p), p.read_text(encoding="utf-8", errors="replace"), allowed, findings)
@@ -487,9 +550,9 @@ def main(argv: list[str]) -> int:
     for f in findings:
         print(f)
     if findings:
-        print(f"check_busybox_applets: {len(findings)} finding(s); hub-side shell may only use the stock BusyBox 1.13 applets (plus ash builtins and payload binaries). See docs/BUSYBOX.md.")
+        print(f"check_busybox_applets: {len(findings)} finding(s); hub-side shell may only use the complete BusyBox 1.37 applets (plus ash builtins, payload and stock-firmware commands). See docs/BUSYBOX.md.")
         return 1
-    print("check_busybox_applets: hub-side shell uses only stock-hub commands")
+    print("check_busybox_applets: hub-side shell uses only complete-BusyBox-1.37 commands")
     return 0
 
 

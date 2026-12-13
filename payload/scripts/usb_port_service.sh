@@ -13,7 +13,7 @@
 #   - device/host force the role. A recovery boot never reaches this service.
 #
 # The dongle drivers live in the dongle set on mtd5 (staged with stage-dongle-set.sh).
-# This service mounts that store read-only, loads modules with k6-insmod in load.list
+# This service mounts that store read-only, loads modules with insmod in load.list
 # order, copies the approved firmware to /lib/firmware first, and unmounts. The hub
 # boots and networks with the set missing, late, removed or corrupt.
 OFF_MARKER=${USBPORT_OFF_MARKER:-/etc/melodious-off}
@@ -35,7 +35,6 @@ PROMOTING=${USBPORT_PROMOTING:-/var/run/codex-usb-wifi-promoting}
 WATCH_PID=${USBPORT_WATCH_PID:-/var/run/codex-usb-wifi-watch.pid}
 ROLE_FILE=${USBPORT_ROLE_FILE:-/sys/bus/platform/devices/1b000000.usb/ci_hdrc.0/role}
 STORE=${USBPORT_STORE:-/mnt/k6-dongle}
-INSMOD=${USBPORT_INSMOD:-/data/codex/bin/k6-insmod}
 STATE=${USBPORT_STATE:-/var/run/codex-usb-port.state}
 # Optional dongle set locations, in priority order. Each is searched for the ONE set ID
 # this image was built with (USBPORT_DONGLE_ID_FILE, written by /init from the value
@@ -57,26 +56,22 @@ DONGLE_PACK_MNT=${USBPORT_DONGLE_PACK_MNT:-/mnt/k6-dongle-pack}
 # Removable media can change under us between verifying and mounting, so a pack found on USB
 # is copied here, re-verified, and mounted from the RAM copy.
 DONGLE_PACK_RAM_ROOT=${USBPORT_DONGLE_PACK_RAM_ROOT:-/var/volatile/k6-dongle-pack}
-# The hub's BusyBox has no losetup; k6-loop (build.sh, beside k6-insmod) attaches the
-# verified pack to a free loop device.
-K6LOOP=${USBPORT_K6LOOP:-/data/codex/bin/k6-loop}
+# The slim root's BusyBox 1.37 carries losetup; attach the verified pack to a
+# free loop device and release it when the pack is unmounted.
 # Removable media can change under us between verifying and loading, so a set found on USB
 # is copied here and loaded from RAM: the bytes insmod gets are the bytes that verified.
 DONGLE_RAM_ROOT=${USBPORT_RAM_ROOT:-/var/volatile/k6-dongle}
-SHA256=${USBPORT_SHA256:-sha256sum}
-# the hub's stock BusyBox has no ip applet in PATH; busybox-extra carries it
-if [ -n "${USBPORT_IP:-}" ]; then IP="$USBPORT_IP"
-elif [ -x /data/codex/bin/busybox-extra ]; then IP="/data/codex/bin/busybox-extra ip"; else IP="ip"; fi
+link_target() { readlink "$1" 2>/dev/null; }
 
-# The stock BusyBox has no readlink; busybox-extra carries one, and ls -l
-# names the target (`path -> target`) when busybox-extra is not installed.
-link_target() {
-  if [ -x /data/codex/bin/busybox-extra ]; then
-    /data/codex/bin/busybox-extra readlink "$1" 2>/dev/null
-  else
-    ls -l "$1" 2>/dev/null | sed -n 's/.* -> //p'
-  fi
+# losetup is one BusyBox applet away in the slim root: find a free device, attach
+# the file, and detach it on cleanup.
+loop_attach() {
+  _loop=$(losetup -f 2>/dev/null) || return 1
+  [ -n "$_loop" ] || return 1
+  losetup "$_loop" "$1" >/dev/null 2>&1 || return 1
+  echo "$_loop"
 }
+loop_detach() { losetup -d "$1" >/dev/null 2>&1 || true; }
 
 log() { echo "$(date) usb-port: $*" >> "$LOG" 2>/dev/null || true; }
 is_k6() { case "$(uname -r 2>/dev/null)" in 6.*) return 0 ;; *) return 1 ;; esac; }
@@ -125,7 +120,7 @@ ensure_host() {
   [ -e /sys/bus/usb/devices/usb1 ] && log "host root hub usb1 present" || log "host root hub usb1 not seen"
 }
 
-sha_of() { $SHA256 "$1" 2>/dev/null | sed 's/ .*//'; }
+sha_of() { sha256sum "$1" 2>/dev/null | sed 's/ .*//'; }
 
 # The one dongle set ID this image was built with. Never taken from the set being loaded.
 dongle_id() {
@@ -259,13 +254,12 @@ PACK_FILE=
 WE_MOUNTED_STORE=0
 pack_dir() {
   _pid=$(dongle_pack_id) || return 1
-  [ -x "$K6LOOP" ] || { log "no $K6LOOP; cannot mount the dongle pack by loop"; return 1; }
   find_pack "$_pid" > /dev/null || { log "no verified dongle pack for this build in any location"; return 1; }
   mkdir -p "$DONGLE_PACK_MNT" 2>/dev/null
-  _loop=$("$K6LOOP" attach "$PACK_FILE" 2>>"$LOG") || { log "k6-loop could not attach the verified dongle pack"; return 1; }
+  _loop=$(loop_attach "$PACK_FILE") || { log "losetup could not attach the verified dongle pack"; return 1; }
   if ! mount -t squashfs -o ro,nodev,nosuid,noexec "$_loop" "$DONGLE_PACK_MNT" 2>>"$LOG"; then
     log "the verified dongle pack could not be mounted read-only"
-    "$K6LOOP" detach "$_loop" 2>>"$LOG"
+    loop_detach "$_loop"
     return 1
   fi
   PACK_LOOP=$_loop
@@ -278,7 +272,7 @@ pack_dir() {
 dongle_cleanup() {
   if [ "$PACK_MOUNTED" = 1 ]; then
     umount "$DONGLE_PACK_MNT" 2>/dev/null || true
-    [ -n "$PACK_LOOP" ] && "$K6LOOP" detach "$PACK_LOOP" 2>>"$LOG"
+    [ -n "$PACK_LOOP" ] && loop_detach "$PACK_LOOP"
     PACK_MOUNTED=0
     PACK_LOOP=
   fi
@@ -425,7 +419,7 @@ load_group() {
       log "load skipped: $_m is not in the verified manifest or does not match it"
       continue
     fi
-    "$INSMOD" "$_dir/$_m" >> "$LOG" 2>&1 && log "loaded $_m" || log "load failed: $_m"
+    insmod "$_dir/$_m" >> "$LOG" 2>&1 && log "loaded $_m" || log "load failed: $_m"
   done < "$_dir/load.list"
   dongle_cleanup
 }
@@ -565,10 +559,10 @@ wifi_rollback() {
   rm -f "$PROMOTING" 2>/dev/null
   killall wpa_supplicant 2>/dev/null; killall udhcpc 2>/dev/null; sleep 1
   ifconfig ath0 down 2>/dev/null
-  [ -n "$1" ] && $IP link set ath0 name "$1" 2>>"$LOG"
+  [ -n "$1" ] && ip link set ath0 name "$1" 2>>"$LOG"
   if [ -e "$NETSYS/ath9" ]; then
     ifconfig ath9 down 2>/dev/null
-    $IP link set ath9 name ath0 2>>"$LOG" || { log "wifi: rename ath9->ath0 failed"; return 1; }
+    ip link set ath9 name ath0 2>>"$LOG" || { log "wifi: rename ath9->ath0 failed"; return 1; }
   fi
   ifconfig ath0 up 2>/dev/null
   start_client 0
@@ -593,13 +587,13 @@ wifi_promote() { # promotion only (no module loading): QEMU + tests drive this
   log "wifi: promoting dongle $_dongle to ath0; built-in becomes ath9"
   killall wpa_supplicant 2>/dev/null; killall udhcpc 2>/dev/null; sleep 1
   ifconfig ath0 down 2>/dev/null; ifconfig "$_dongle" down 2>/dev/null; sleep 1
-  if ! $IP link set ath0 name ath9 2>>"$LOG"; then
+  if ! ip link set ath0 name ath9 2>>"$LOG"; then
     log "wifi: rename ath0->ath9 failed; restoring client on built-in"
     ifconfig ath0 up 2>/dev/null; start_supplicant; rm -f "$PROMOTING"; return 1
   fi
   sleep 1
   _t=0
-  while [ "$_t" -lt 5 ] && ! $IP link set "$_dongle" name ath0 2>>"$LOG"; do sleep 1; _t=$((_t + 1)); done
+  while [ "$_t" -lt 5 ] && ! ip link set "$_dongle" name ath0 2>>"$LOG"; do sleep 1; _t=$((_t + 1)); done
   if [ "$_t" -ge 5 ]; then
     log "wifi: rename $_dongle->ath0 failed; rolling back"
     wifi_rollback ""; return 1
@@ -630,7 +624,7 @@ wifi_fallback_once() {
   log "wifi: ath0 disappeared with ath9 present; dongle unplugged or USB error"
   killall wpa_supplicant 2>/dev/null; killall udhcpc 2>/dev/null; sleep 1
   ifconfig ath9 down 2>/dev/null
-  $IP link set ath9 name ath0 2>>"$LOG" || { log "wifi: fallback rename ath9->ath0 failed"; return 1; }
+  ip link set ath9 name ath0 2>>"$LOG" || { log "wifi: fallback rename ath9->ath0 failed"; return 1; }
   ifconfig ath0 up 2>/dev/null
   start_client 0
   wifi_write_state

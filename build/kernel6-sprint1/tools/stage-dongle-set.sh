@@ -25,7 +25,7 @@
 set -eu
 umask 077
 export LC_ALL=C
-bb=${BUSYBOX:-/data/codex/bin/busybox-extra}
+bb=${BUSYBOX:-/bin/busybox}
 device=
 target=cache
 expect=
@@ -34,8 +34,9 @@ expect=
 # updates and filesystem churn (README "Space and stock behavior").
 DATA_FLOOR_KIB=1536
 # mtd5 holds stage-2 + the core module set; a dongle set here must leave room to stage a
-# replacement core set beside the running one.
-CACHE_FLOOR_KIB=512
+# replacement core set beside the running one. 448 KiB, matching stage-pack.sh (D18,
+# 2026-12-12: lowered from 512 KiB so every dongle family fits after Matter step 1).
+CACHE_FLOOR_KIB=448
 # Headroom for JFFS2 node overhead and directory entries, on top of the file bytes.
 OVERHEAD_KIB=128
 

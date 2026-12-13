@@ -122,9 +122,9 @@ describe("what people type", () => {
 
 describe("words on screen", () => {
   it("describes a TV's connection", () => {
-    assert.equal(tvStatusText({ connected: true, on: true, volume: 10, volumeMax: 100, host: "192.168.88.39" }),
+    assert.equal(tvStatusText({ connected: true, on: true, volume: 10, volume_max: 100, host: "192.168.88.39" }),
       "Connected · On · Volume 10 · 192.168.88.39");
-    assert.equal(tvStatusText({ connected: true, on: false, volume: -1, volumeMax: 0, host: "10.0.0.5" }),
+    assert.equal(tvStatusText({ connected: true, on: false, volume: -1, volume_max: 0, host: "10.0.0.5" }),
       "Connected · In standby · 10.0.0.5");
     assert.match(tvStatusText({ connected: false, error: "connect: No route to host", host: "10.0.0.5" }), /^Not connected \(connect: No route to host\)/);
     assert.match(tvStatusText(null), /Not paired/);

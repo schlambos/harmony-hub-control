@@ -23,16 +23,12 @@ OFF_MARKER=${MATTER_OFF_MARKER:-/etc/melodious-off}
 PATH=${MATTER_PATH:-/data/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
 export PATH
 LOG=${MATTER_LOG:-/var/volatile/codex-init.log}
-BB=${MATTER_BB:-/data/codex/bin/busybox-extra}
-[ -x "$BB" ] || BB=busybox
-K6LOOP=${MATTER_K6LOOP:-/data/codex/bin/k6-loop}
 # The storage modules (usb-storage, scsi, sd, ext4, vfat) live in the verified
 # dongle set on mtd5, not in core: usb_port_service.sh loads that group (and
 # switches the OTG port to host mode inside the same call).
 USB_PORT=${MATTER_USB_PORT:-/data/codex/usb_port_service.sh}
-# The busybox-extra this image ships has no mount/losetup applets (and the
-# hub's stock /bin/mount is 2.6.31). Matter mounts use the real system tools;
-# on test rigs MATTER_MOUNT/MATTER_UMOUNT can substitute.
+# The slim root's BusyBox 1.37 carries mount and losetup. Matter mounts use
+# the system tools; on test rigs MATTER_MOUNT/MATTER_UMOUNT can substitute.
 MOUNT=${MATTER_MOUNT:-/bin/mount}
 UMOUNT=${MATTER_UMOUNT:-/bin/umount}
 PACK_HASH_FILE=${MATTER_PACK_HASH_FILE:-/data/codex/matter-pack.sha256}
@@ -55,9 +51,9 @@ log() { echo "$(date) matter usb: $*" >> "$LOG" 2>/dev/null || true; }
 
 is_k6() { case "$(uname -r 2>/dev/null)" in 6.*) return 0 ;; *) return 1 ;; esac; }
 
-mounted_at() { "$BB" grep -q " $1 " /proc/mounts 2>/dev/null; }
+mounted_at() { grep -q " $1 " /proc/mounts 2>/dev/null; }
 
-swap_active() { "$BB" grep -q "^$1 " /proc/swaps 2>/dev/null; }
+swap_active() { grep -q "^$1 " /proc/swaps 2>/dev/null; }
 
 # ---------------------------------------------------------------------------
 # zram
@@ -69,15 +65,15 @@ start_zram() {
     # lz4 is the only backend built into this image. Setting it is harmless
     # when it is already the default.
     if [ -w "$ZRAM_SYS/comp_algorithm" ]; then
-        "$BB" grep -qw lz4 "$ZRAM_SYS/comp_algorithm" 2>/dev/null &&
+        grep -qw lz4 "$ZRAM_SYS/comp_algorithm" 2>/dev/null &&
             echo lz4 > "$ZRAM_SYS/comp_algorithm" 2>/dev/null || true
     fi
     [ -w "$ZRAM_SYS/disksize" ] || { log "zram0 cannot be sized; no compressed swap"; return 1; }
     echo "$ZRAM_BYTES" > "$ZRAM_SYS/disksize" 2>/dev/null ||
         { log "zram0 disksize failed; no compressed swap"; return 1; }
-    "$BB" mkswap "$ZRAM_DEV" >/dev/null 2>&1 ||
+    mkswap "$ZRAM_DEV" >/dev/null 2>&1 ||
         { log "zram0 mkswap failed; no compressed swap"; return 1; }
-    "$BB" swapon -p "$ZRAM_PRIORITY" "$ZRAM_DEV" >/dev/null 2>&1 ||
+    swapon -p "$ZRAM_PRIORITY" "$ZRAM_DEV" >/dev/null 2>&1 ||
         { log "zram0 swapon failed; no compressed swap"; return 1; }
     log "zram0: ${ZRAM_BYTES} bytes, lz4, swap priority $ZRAM_PRIORITY"
     return 0
@@ -87,7 +83,7 @@ start_zram() {
 # USB pack
 # ---------------------------------------------------------------------------
 read_pack_hash() {
-    _line=$("$BB" sed -n '1p' "$PACK_HASH_FILE" 2>/dev/null)
+    _line=$(sed -n '1p' "$PACK_HASH_FILE" 2>/dev/null)
     _hash=${_line%% *}
     case "$_hash" in
         *[!0-9a-f]*|'') return 1 ;;
@@ -106,7 +102,7 @@ find_usb_swap() {
         [ -b "$_dev" ] || continue
         [ "$_dev" = "$_skip" ] && continue
         swap_active "$_dev" && continue
-        case "$("$BB" blkid "$_dev" 2>/dev/null)" in
+        case "$(blkid "$_dev" 2>/dev/null)" in
             *'TYPE="swap"'*|*TYPE=swap*) ;;
             *) continue ;;
         esac
@@ -118,7 +114,7 @@ find_usb_swap() {
 
 enable_usb_swap() {
     _swap=$(find_usb_swap "$1") || return 0
-    if "$BB" swapon -p "$USB_SWAP_PRIORITY" "$_swap" >/dev/null 2>&1; then
+    if swapon -p "$USB_SWAP_PRIORITY" "$_swap" >/dev/null 2>&1; then
         echo "$_swap" >> "$STATE.swap"
         log "USB swap $_swap enabled at priority $USB_SWAP_PRIORITY"
     fi
@@ -132,7 +128,7 @@ start_hook() {
     if [ -f "$HOOK_PID" ] && kill -0 "$(cat "$HOOK_PID" 2>/dev/null)" 2>/dev/null; then
         return 0
     fi
-    "$BB" setsid "$HOOK" >> "$LOG" 2>&1 < /dev/null &
+    setsid "$HOOK" >> "$LOG" 2>&1 < /dev/null &
     echo $! > "$HOOK_PID" 2>/dev/null || true
     log "step-2 hook started"
 }
@@ -166,9 +162,6 @@ start_usb() {
         return 0
     fi
     _expected=$(read_pack_hash) || fail_once "invalid Matter pack hash on mtd4"
-    if [ ! -x "$K6LOOP" ]; then
-        fail_once "no $K6LOOP; Matter pack not mounted"
-    fi
     # Load the USB storage modules (and switch the OTG port to host when the
     # presence of the pack hash says Matter is configured). Never fatal.
     [ -x "$USB_PORT" ] && "$USB_PORT" load storage >/dev/null 2>&1 || true
@@ -180,7 +173,7 @@ start_usb() {
     done
     [ -b "$DATA_DEV" ] || fail_once "no USB data partition within ${WAIT_SECONDS}s; Matter stays off"
 
-    "$BB" mkdir -p "$USB_MNT" "$PACK_MNT" 2>/dev/null
+    mkdir -p "$USB_MNT" "$PACK_MNT" 2>/dev/null
     if mounted_at "$USB_MNT"; then
         fail_once "$USB_MNT is already mounted"
     fi
@@ -194,19 +187,20 @@ start_usb() {
         "$UMOUNT" "$USB_MNT" 2>/dev/null || true
         fail_once "$PACK_FILE_REL is missing on the USB data partition"
     fi
-    _actual=$("$BB" sha256sum "$_pack" 2>/dev/null)
+    _actual=$(sha256sum "$_pack" 2>/dev/null)
     _actual=${_actual%% *}
     if [ "$_actual" != "$_expected" ]; then
         "$UMOUNT" "$USB_MNT" 2>/dev/null || true
         fail_once "Matter pack SHA-256 mismatch; refusing to mount it"
     fi
 
-    _loop=$("$K6LOOP" attach "$_pack" 2>/dev/null) || {
+    _loop=$(losetup -f 2>/dev/null) || _loop=
+    [ -n "$_loop" ] && losetup "$_loop" "$_pack" >/dev/null 2>&1 || {
         "$UMOUNT" "$USB_MNT" 2>/dev/null || true
         fail_once "cannot attach the verified Matter pack"
     }
     if ! "$MOUNT" -t squashfs -o ro,nosuid,nodev "$_loop" "$PACK_MNT" 2>/dev/null; then
-        "$K6LOOP" detach "$_loop" 2>/dev/null || true
+        losetup -d "$_loop" >/dev/null 2>&1 || true
         "$UMOUNT" "$USB_MNT" 2>/dev/null || true
         fail_once "cannot mount the verified Matter pack"
     fi
@@ -233,15 +227,15 @@ eject() {
     if mounted_at "$PACK_MNT"; then
         "$UMOUNT" "$PACK_MNT" 2>/dev/null || _failed=1
     fi
-    _loop=$("$BB" sed -n 's/^loop=//p' "$STATE" 2>/dev/null)
+    _loop=$(sed -n 's/^loop=//p' "$STATE" 2>/dev/null)
     if [ -n "$_loop" ]; then
-        "$K6LOOP" detach "$_loop" 2>/dev/null || true
+        losetup -d "$_loop" >/dev/null 2>&1 || true
     fi
     # Only the USB swap partition: zram stays up for the rest of the hub.
     if [ -f "$STATE.swap" ]; then
         while read -r _swap; do
             [ -n "$_swap" ] || continue
-            "$BB" swapoff "$_swap" >/dev/null 2>&1 || _failed=1
+            swapoff "$_swap" >/dev/null 2>&1 || _failed=1
         done < "$STATE.swap"
     fi
     if mounted_at "$USB_MNT"; then
@@ -269,7 +263,7 @@ status() {
         _hook=running
     fi
     _swap=""
-    [ -f "$STATE.swap" ] && _swap=$("$BB" sed -n '1p' "$STATE.swap" 2>/dev/null)
+    [ -f "$STATE.swap" ] && _swap=$(sed -n '1p' "$STATE.swap" 2>/dev/null)
     printf '{"ok":true,"configured":%s,"zram":%s,"usb_mounted":%s,"pack_mounted":%s,"hook":"%s","usb_swap":"%s"}\n' \
         "$_configured" "$_zram" "$_usb" "$_mounted" "$_hook" "$_swap"
 }

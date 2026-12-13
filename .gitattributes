@@ -18,7 +18,7 @@ payload/helpers/hal_remotes_patch.json text eol=lf linguist-generated
 
 payload/bin/codex_* binary
 payload/bin/dropbearmulti binary
-payload/bin/busybox-extra binary
+third_party/busybox-1.37.0/busybox binary
 payload/bin/plugin-service binary
 payload/helpers/codex_flash_free binary
 # BusyBox's corresponding source stays byte-exact (the build cmp's the .config).

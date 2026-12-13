@@ -377,7 +377,7 @@ class ReleaseToolTest(unittest.TestCase):
             self.make_release(patch_inputs=False)
 
     def test_busybox_needs_its_licence_and_source_in_the_zip(self):
-        self.assertIn("payload/bin/busybox-extra", release.HUB_FILES)
+        self.assertNotIn("payload/bin/busybox-extra", release.HUB_FILES)
         with self.assertRaisesRegex(release.ReleaseError, "missing BusyBox licence/source files"):
             self.make_release(gpl_source=False)
         for omit in ("build/busybox-zig-cc.sh", "third_party/busybox-1.37.0/busybox.config",
