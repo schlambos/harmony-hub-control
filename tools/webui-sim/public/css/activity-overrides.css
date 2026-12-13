@@ -133,6 +133,17 @@
   box-shadow: none !important;
 }
 
+/* The card's name is a button's text: it wraps and starts at the left, so a
+   long activity name is read in full (#546). The generic editor button
+   (app.css) is a centred, one-line pill. */
+#view-activities button.activity-card-main:not(.activity-tab):not(.btn) {
+  display: block;
+  min-height: 0;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.3;
+}
+
 #view-activities .activity-card-name {
   color: var(--text-primary) !important;
 }

@@ -16,10 +16,67 @@ export function snackbar(text, { error = false } = {}) {
   const host = document.getElementById("snackbars");
   if (!host) return;
   clearTimeout(snackTimer);
+  busyNote = null;
   host.innerHTML = `<div class="snackbar${error ? " is-error" : ""}" role="${error ? "alert" : "status"}">${escapeHtml(text)}</div>`;
   snackTimer = setTimeout(() => {
     host.innerHTML = "";
   }, error ? 8000 : 4000);
+}
+
+/* -- Busy saves ------------------------------------------------------------- */
+
+/** Why a save that reloads the hub's engine is slow (about 20 s). */
+export const ENGINE_RELOAD_NOTE = "Saving to the hub. It reloads its engine, so this takes about 20 seconds.";
+
+let busyNote = null;
+
+/**
+ * A busy status that stays until `end()` (a snackbar goes after 4 s, well
+ * before a save that reloads the hub's engine is done), for a save started
+ * from a menu or a button with no label of its own to change (#310). A
+ * snackbar shown meanwhile (the result) replaces it. Returns end().
+ */
+export function snackbarBusy(text) {
+  const host = document.getElementById("snackbars");
+  if (!host) return () => {};
+  clearTimeout(snackTimer);
+  const mine = {};
+  busyNote = mine;
+  host.innerHTML = `<div class="snackbar is-busy" role="status" aria-live="polite">${spinner()}${escapeHtml(text)}</div>`;
+  return () => {
+    if (busyNote !== mine) return;
+    busyNote = null;
+    host.innerHTML = "";
+  };
+}
+
+/**
+ * Show a sheet's save as busy for as long as it runs (#310): the button says
+ * "Saving…" with a spinner, every control in `root` is off, `root` is marked
+ * aria-busy and its [data-saving-note] says why it takes a while. `end()`
+ * puts everything back, as it was, for a save that failed.
+ */
+export function beginSave(root, { button, label = "Saving…", note = ENGINE_RELOAD_NOTE } = {}) {
+  const controls = [...root.querySelectorAll("button, input, select, textarea")];
+  const wasDisabled = controls.map((control) => control.disabled);
+  controls.forEach((control) => { control.disabled = true; });
+  const markup = button ? button.innerHTML : "";
+  if (button) button.innerHTML = `${spinner()}${escapeHtml(label)}`;
+  root.setAttribute("aria-busy", "true");
+  const noteBox = root.querySelector("[data-saving-note]");
+  if (noteBox) {
+    noteBox.textContent = note;
+    noteBox.hidden = false;
+  }
+  return function end() {
+    controls.forEach((control, i) => { control.disabled = wasDisabled[i]; });
+    if (button) button.innerHTML = markup;
+    root.removeAttribute("aria-busy");
+    if (noteBox) {
+      noteBox.textContent = "";
+      noteBox.hidden = true;
+    }
+  };
 }
 
 /* -- Bottom sheet (centred card on wide screens) --------------------------- */

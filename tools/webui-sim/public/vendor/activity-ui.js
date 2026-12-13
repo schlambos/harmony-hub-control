@@ -1374,18 +1374,72 @@
     return `${command.deviceName} — ${command.name}`;
   }
 
-  function actionValue(action) {
+  // A press, long press or double press can run a sequence as well as send a
+  // command (#547). The sequence is saved in its own map's Sequences and the
+  // field names it, never as an unavailable device.
+  const SEQUENCE_PREFIX = "Sequence — ";
+  const UNASSIGNED_LABEL = "— Unassigned —";
+
+  function sequenceName(sequence) {
+    return text(sequence && sequence.Name).trim() || `Sequence ${text(sequence && sequence.SequenceId)}`;
+  }
+
+  // What a map's actions can run: its own sequences first, then the ones only
+  // a sibling map of the same activity holds (choosing one copies it into this
+  // map, #201). Two sequences with one name keep the ids apart.
+  function sequenceChoices(map) {
+    const choices = [];
+    const seen = new Set();
+    const labels = new Map();
+    const add = (source, sequence) => {
+      if (!sequence || sequence.SequenceId == null) return;
+      const id = text(sequence.SequenceId);
+      if (seen.has(id)) return;
+      seen.add(id);
+      const name = sequenceName(sequence);
+      labels.set(name, (labels.get(name) || 0) + 1);
+      choices.push({ source, sequence, id, name });
+    };
+    const own = map && Array.isArray(map.Sequences) ? map.Sequences : [];
+    own.forEach((sequence) => add(map, sequence));
+    const activityId = map && map["ActivityId-"];
+    if (activityId != null) {
+      activityMaps(activityId).filter((sibling) => sibling !== map).forEach((sibling) => {
+        (Array.isArray(sibling.Sequences) ? sibling.Sequences : []).forEach((sequence) => add(sibling, sequence));
+      });
+    }
+    return choices.map((choice) => ({
+      ...choice,
+      label: `${SEQUENCE_PREFIX}${choice.name}${labels.get(choice.name) > 1 ? ` (${choice.id})` : ""}`
+    }));
+  }
+
+  function actionValue(action, map) {
     if (!action || typeof action !== "object") return "";
+    if (isSequenceAction(action)) {
+      const id = text(action.SequenceId);
+      const choice = sequenceChoices(map).find((item) => item.id === id);
+      return choice ? choice.label : `${SEQUENCE_PREFIX}${id} (not saved on this remote)`;
+    }
     const selected = actionCatalogIndex(action);
     if (selected >= 0) return commandLabel(state.commandCatalog[selected]);
     return `Unavailable device ${text(action["DeviceId-"] ?? action.DeviceId)} — ${text(action.CommandName || "saved command")}`;
   }
 
-  function renderCommandCatalog() {
+  // Everything a field offers, in the order the list shows it.
+  function actionChoiceLabels(map) {
+    return [
+      UNASSIGNED_LABEL,
+      ...sequenceChoices(map).map((choice) => choice.label),
+      ...state.commandCatalog.map(commandLabel)
+    ];
+  }
+
+  function renderCommandCatalog(map) {
     const list = byId("activityCommandCatalog");
     if (!list) return;
-    list.innerHTML = state.commandCatalog.map((command) =>
-      `<option value="${esc(commandLabel(command))}"></option>`
+    list.innerHTML = actionChoiceLabels(map).map((label) =>
+      `<option value="${esc(label)}"></option>`
     ).join("");
   }
 
@@ -1417,8 +1471,8 @@
     const summary = byId("activityMapSummary");
     const clear = byId("activityClearMap");
     if (!selector || !list || !summary) return;
-    renderCommandCatalog();
     if (state.selectedMap >= maps.length) state.selectedMap = 0;
+    renderCommandCatalog(maps[state.selectedMap] || null);
     selector.innerHTML = maps.length
       ? maps.map((map, index) =>
         `<option value="${index}"${index === state.selectedMap ? " selected" : ""}>${esc(mapLabel(map, index))}</option>`
@@ -1443,19 +1497,28 @@
           <strong>${esc(buttonLabel(button, index))}</strong>
           <span>ID ${esc(button.ButtonId ?? "—")}</span>
         </div>
-        <div class="activity-action-field">
-          <label>Press</label>
-          <input list="activityCommandCatalog" data-action-field="ButtonAction" value="${esc(actionValue(button.ButtonAction))}" placeholder="Unassigned">
-        </div>
-        <div class="activity-action-field">
-          <label>Long press</label>
-          <input list="activityCommandCatalog" data-action-field="ButtonLongPressAction" value="${esc(actionValue(button.ButtonLongPressAction))}" placeholder="Unassigned">
-        </div>
-        <div class="activity-action-field">
-          <label>Double press</label>
-          <input list="activityCommandCatalog" data-action-field="ButtonDoublePressAction" value="${esc(actionValue(button.ButtonDoublePressAction))}" placeholder="Unassigned">
-        </div>
+        ${actionFieldMarkup("Press", "ButtonAction", button.ButtonAction, map)}
+        ${actionFieldMarkup("Long press", "ButtonLongPressAction", button.ButtonLongPressAction, map)}
+        ${actionFieldMarkup("Double press", "ButtonDoublePressAction", button.ButtonDoublePressAction, map)}
       </div>`).join("");
+  }
+
+  // A field is as wide as its column, so a long assignment is also written out
+  // under it in full: nothing is only readable by scrolling the field or
+  // hovering over it (#546).
+  const ACTION_FIELD_ROOM = 22;
+
+  function actionFieldMarkup(label, field, action, map) {
+    const value = actionValue(action, map);
+    const full = value.length > ACTION_FIELD_ROOM
+      ? `<span class="activity-action-full" aria-hidden="true">${esc(value)}</span>`
+      : "";
+    return `
+        <div class="activity-action-field">
+          <label>${esc(label)}</label>
+          <input list="activityCommandCatalog" data-action-field="${field}" value="${esc(value)}" placeholder="Unassigned" autocomplete="off">
+          ${full}
+        </div>`;
   }
 
   function renderRaw(activity) {
@@ -1849,7 +1912,8 @@
     const command = state.commandCatalog[index];
     if (!command) return previous || null;
     return Object.assign(
-      previous && typeof previous === "object" ? clone(previous) : {},
+      // A sequence press leaves its SequenceId behind when a command replaces it.
+      previous && typeof previous === "object" && !isSequenceAction(previous) ? clone(previous) : {},
       {
         "DeviceId-": command.deviceIdValue,
         __type: "ButtonCommandAction",
@@ -1917,18 +1981,28 @@
     if (Object.prototype.hasOwnProperty.call(touchMap, "DateModified")) touchMap.DateModified = harmonyDate();
   }
 
-  function setButtonAction(buttonIndex, field, value) {
+  // `untouched`: the field was emptied by focusing it (to show the whole list)
+  // and nothing was typed, so leaving it again changes nothing.
+  function setButtonAction(buttonIndex, field, value, { untouched = false } = {}) {
     const activity = selectedActivity();
     if (!activity) return;
     const maps = activityMaps(objectId(activity));
     const map = maps[state.selectedMap];
     const button = map && Array.isArray(map.Buttons) ? map.Buttons[buttonIndex] : null;
     if (!button) return;
-    if (value === "") button[field] = null;
+    if (untouched && value === "") {
+      renderMappings(activity);
+      return;
+    }
+    if (value === actionValue(button[field], map) && value !== "") return;
+    if (value === "" || value === UNASSIGNED_LABEL) button[field] = null;
     else {
-      const commandIndex = state.commandCatalog.findIndex((command) => commandLabel(command) === value);
-      if (commandIndex < 0) {
-        markNotice("Choose a device command from the suggestion list, or clear the field to remove the action.", "warn");
+      const sequenceChoice = sequenceChoices(map).find((choice) => choice.label === value);
+      const commandIndex = sequenceChoice
+        ? -1
+        : state.commandCatalog.findIndex((command) => commandLabel(command) === value);
+      if (!sequenceChoice && commandIndex < 0) {
+        markNotice("Choose a device command or a sequence from the suggestion list, or clear the field to remove the action.", "warn");
         const activityNow = selectedActivity();
         if (activityNow) renderMappings(activityNow);
         return;
@@ -1939,7 +2013,20 @@
         && field === "ButtonAction";
       const eventType = field === "ButtonLongPressAction" ? 2 :
         field === "ButtonDoublePressAction" ? 3 : (isTouchSoft ? 0 : 1);
-      button[field] = createAction(commandIndex, button[field], eventType);
+      if (sequenceChoice) {
+        const action = {
+          __type: "ButtonSequenceAction",
+          Order: 0,
+          Id: 0,
+          EventType: eventType,
+          SequenceId: numericValue(sequenceChoice.sequence.SequenceId)
+        };
+        // A sequence another map of the activity holds comes along (#201).
+        if (!carrySequence(sequenceChoice.source, map, action)) return;
+        button[field] = action;
+      } else {
+        button[field] = createAction(commandIndex, button[field], eventType);
+      }
     }
     // P06 #1: mirror 16414 hard-key edits to the Touch map.
     if (text(map && map.ButtonMapIdentifier).startsWith("16414Activity")
@@ -1947,6 +2034,11 @@
       mirrorHardKeyToTouch(objectId(activity), text(button.ButtonKey), button, map);
     }
     touch(activity);
+    // The field shows the action's own label (and the sequence's, in full).
+    const list = byId("activityButtonList");
+    const scrolled = list ? list.scrollTop : 0;
+    renderMappings(activity);
+    if (list) list.scrollTop = scrolled;
   }
 
   function clearSelectedMap() {
@@ -2685,10 +2777,35 @@
       const activity = selectedActivity();
       if (activity) renderMappings(activity);
     });
-    byId("activityButtonList")?.addEventListener("change", (event) => {
+    // A field with an assignment in it only suggests what contains that text,
+    // so the list would show one entry (or none). Focusing a field empties it
+    // (the assignment stays readable as its placeholder and under the field)
+    // so the whole list shows; leaving it untouched puts the text back.
+    const buttonList = byId("activityButtonList");
+    buttonList?.addEventListener("focusin", (event) => {
+      const input = event.target;
+      if (!input.dataset || !input.dataset.actionField || input.dataset.emptied) return;
+      input.dataset.emptied = "1";
+      input.dataset.assigned = input.value;
+      if (input.value) input.placeholder = input.value;
+      input.value = "";
+    });
+    buttonList?.addEventListener("input", (event) => {
+      if (event.target.dataset) delete event.target.dataset.emptied;
+    });
+    buttonList?.addEventListener("focusout", (event) => {
+      const input = event.target;
+      if (!input.dataset || !input.dataset.actionField || !input.dataset.emptied) return;
+      if (input.value === "") input.value = input.dataset.assigned || "";
+      delete input.dataset.emptied;
+      delete input.dataset.assigned;
+    });
+    buttonList?.addEventListener("change", (event) => {
       const field = event.target.dataset.actionField;
       const row = event.target.closest("[data-button-index]");
-      if (field && row) setButtonAction(Number(row.dataset.buttonIndex), field, event.target.value);
+      if (!field || !row) return;
+      const untouched = Boolean(event.target.dataset.emptied);
+      setButtonAction(Number(row.dataset.buttonIndex), field, event.target.value, { untouched });
     });
 
     window.addEventListener("beforeunload", (event) => {
@@ -2718,7 +2835,12 @@
       ICON_GLYPHS,
       ICON_BASE_URI,
       imageStatus,
-      imageStatusHtml
+      imageStatusHtml,
+      actionValue,
+      actionChoiceLabels,
+      buildCommandCatalog,
+      sequenceChoices,
+      setButtonAction
     };
     return;
   }
