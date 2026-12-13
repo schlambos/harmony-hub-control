@@ -155,6 +155,37 @@ class FavoritesTest {
     }
 
     @Test
+    fun `the remote hint follows IsTuningDefault for every role, and there can be two defaults`() {
+        // Stock (appscommon/favoritesmanager.lua updateInfoFromActivity): every activity with
+        // IsTuningDefault and one of the four roles gets favorites, keyed by activity.
+        val rokuEditing = " Their order, names and which ones are shown are saved on the hub." +
+            " Apps and channels the device reports stay in its list, so a refresh brings back any you remove here."
+        assertEquals(
+            "The remote shows these favorites in this activity because it is the default activity for Roku." + rokuEditing,
+            Favorites.remoteHint("Watch using Roku", "Roku", ipFavorites = true, tuningDefault = true),
+        )
+        assertEquals(
+            "The remote won't show these favorites in \u201cRoku in the bedroom\u201d because it isn't the default activity for Roku." + rokuEditing,
+            Favorites.remoteHint("Roku in the bedroom", "Roku", ipFavorites = true, tuningDefault = false),
+        )
+        assertEquals(
+            "The remote won't show these favorites in \u201cGuest TV\u201d because it isn't the default activity for Cable box.",
+            Favorites.remoteHint("Guest TV", "Cable box", ipFavorites = false, tuningDefault = false),
+        )
+        // Two defaults at once (a PVR and a Roku): each is shown favorites, neither is "the one only".
+        val pvr = Favorites.remoteHint("Watch PVR", "Cable box", ipFavorites = false, tuningDefault = true)
+        val roku = Favorites.remoteHint("Watch using Roku", "Roku", ipFavorites = true, tuningDefault = true)
+        assertEquals("The remote shows these favorites in this activity because it is the default activity for Cable box.", pvr)
+        assertTrue(roku.startsWith("The remote shows these favorites in this activity"))
+        assertFalse(pvr.contains("one activity only"))
+        assertFalse(roku.contains("one activity only"))
+        assertEquals(
+            "The remote shows favorites in an activity that is the default activity for its device.",
+            Favorites.remoteHint("TV", "Cable box", ipFavorites = false, tuningDefault = null),
+        )
+    }
+
+    @Test
     fun `fits a picture into the logo square without cropping, and says what a tile does`() {
         assertEquals(listOf(0, 33, 108, 43), Favorites.fitRect(200, 80).toList())
         assertEquals(listOf(33, 0, 43, 108), Favorites.fitRect(80, 200).toList())

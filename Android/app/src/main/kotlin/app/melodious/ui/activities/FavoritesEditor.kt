@@ -191,24 +191,17 @@ fun FavoritesContent(
                     else -> " ${sharing.joinToString(", ") { "“$it”" }} change channels on the same device and show the same list."
                 }
                 Text(
-                    "The remote lists these channels in this activity. Choosing one sends its number to $deviceName.$shared",
+                    "Choosing one sends its number to $deviceName.$shared",
                     fontSize = 14.sp, lineHeight = 20.sp, color = muted, modifier = Modifier.padding(horizontal = 4.dp),
                 )
-                // @HGBaum's finding on an Elite (#310): one grid at a time, the tuning default's.
-                if (ipFavorites) {
-                    Text(
-                        "The remote lists these favorites in this activity because it controls $deviceName. " +
-                            "Their order, names and which ones are shown are saved on the hub. Apps and channels " +
-                            "the device reports stay in its list, so a refresh brings back any you remove here.",
-                        fontSize = 13.sp, lineHeight = 18.sp, color = muted, modifier = Modifier.padding(horizontal = 4.dp),
-                    )
-                } else {
-                    Text(
-                        "A remote shows favorites in one activity only: the one set as the hub's default for watching TV." +
-                            if (tuningDefault == false) " \u201c$activityName\u201d isn't that activity, so the remote won't list these in it." else "",
-                        fontSize = 13.sp, lineHeight = 18.sp, color = muted, modifier = Modifier.padding(horizontal = 4.dp),
-                    )
-                }
+                // One hint for every role, built from IsTuningDefault (Favorites.remoteHint):
+                // every tuning-default activity with a favorite role gets favorites, several
+                // can at once. @HGBaum's Elite (#310) had one flagged at a time; its hops skin
+                // shares the Touch/Ultimate favoritesmanager, so there is no Elite-only limit.
+                Text(
+                    Favorites.remoteHint(activityName, deviceName, ipFavorites, tuningDefault),
+                    fontSize = 13.sp, lineHeight = 18.sp, color = muted, modifier = Modifier.padding(horizontal = 4.dp),
+                )
 
                 if (list.isEmpty()) {
                     Text("No favorite channels yet.", fontSize = 14.sp, color = MaterialTheme.colorScheme.outline, modifier = Modifier.padding(4.dp))

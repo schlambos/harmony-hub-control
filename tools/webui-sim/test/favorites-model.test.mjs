@@ -10,6 +10,7 @@ import {
   cleanAction,
   favoriteErrors,
   favoritesFromReply,
+  favoritesRemoteHint,
   favoritesRole,
   favoritesSaveBody,
   favoritesSignature,
@@ -206,6 +207,61 @@ describe("action tiles (#310)", () => {
   });
 });
 
+describe("which activity the remote shows favorites in (#518)", () => {
+  // Stock (appscommon/favoritesmanager.lua updateInfoFromActivity): every
+  // activity with IsTuningDefault and one of the four roles gets favorites,
+  // keyed by activity; there can be several, one per device.
+  const rokuDefault = { "Id-": 5, Name: "Watch using Roku", IsTuningDefault: true,
+    Roles: [{ __type: "ControlsRokuActivityRole", "DeviceId-": 40 }] };
+  const rokuSecond = { "Id-": 7, Name: "Roku in the bedroom", IsTuningDefault: false,
+    Roles: [{ __type: "ControlsRokuActivityRole", "DeviceId-": 40 }] };
+  const pvrDefault = { "Id-": 8, Name: "Watch PVR", IsTuningDefault: true,
+    Roles: [{ __type: "ChannelChangingActivityRole", "DeviceId-": 20 }] };
+  const guestTv = { "Id-": 3, Name: "Guest TV", IsTuningDefault: false,
+    Roles: [{ __type: "ChannelChangingActivityRole", "DeviceId-": 20 }] };
+  const deviceNames = { "40": "Roku", "20": "Cable box" };
+  const hintFor = (activity) => favoritesRemoteHint({
+    tuningDefault: activity.IsTuningDefault === true ? true : activity.IsTuningDefault === false ? false : null,
+    activityName: activity.Name,
+    deviceName: deviceNames[channelDeviceId(activity)],
+    ipFavorites: favoritesRole(activity)?.role !== "ChannelChangingActivityRole",
+  });
+  const rokuEditing = " Their order, names and which ones are shown are saved on the hub." +
+    " Apps and channels the device reports stay in its list, so a refresh brings back any you remove here.";
+
+  it("a Roku activity that is its device's default: the remote shows them there", () => {
+    assert.equal(hintFor(rokuDefault),
+      "The remote shows these favorites in this activity because it is the default activity for Roku." + rokuEditing);
+  });
+
+  it("a Roku activity that isn't: plainly, the remote won't show them there", () => {
+    assert.equal(hintFor(rokuSecond),
+      "The remote won't show these favorites in “Roku in the bedroom” because it isn't the default activity for Roku." + rokuEditing);
+  });
+
+  it("a TV activity that isn't: plainly, with no Roku editing sentence", () => {
+    assert.equal(hintFor(guestTv),
+      "The remote won't show these favorites in “Guest TV” because it isn't the default activity for Cable box.");
+  });
+
+  it("two default activities at once both get favorites", () => {
+    const activities = [pvrDefault, guestTv, rokuDefault, rokuSecond];
+    assert.deepEqual(activities.filter((a) => a.IsTuningDefault === true).map((a) => a.Name),
+      ["Watch PVR", "Watch using Roku"]);
+    assert.equal(hintFor(pvrDefault),
+      "The remote shows these favorites in this activity because it is the default activity for Cable box.");
+    assert.ok(hintFor(rokuDefault).startsWith("The remote shows these favorites in this activity"));
+    for (const activity of activities) {
+      assert.ok(!hintFor(activity).includes("one activity only"), activity.Name);
+    }
+  });
+
+  it("when the hub doesn't say, it claims nothing about this activity", () => {
+    assert.equal(hintFor(tv),
+      "The remote shows favorites in an activity that is the default activity for its device.");
+  });
+});
+
 describe("the favorites page", () => {
   const view = readFileSync(new URL("../public/js/views/favorites.js", import.meta.url), "utf8");
 
@@ -219,14 +275,10 @@ describe("the favorites page", () => {
     assert.ok(view.includes("Update the hub to add action tiles"));
   });
 
-  it("explains Roku/Sonos editing: order, names and visibility, not deleting apps", () => {
-    assert.ok(view.includes("Their order, names and which ones are shown are saved on the hub."));
-    assert.ok(view.includes("Apps and channels the device reports stay in its list, so a refresh brings back any you remove here."));
-  });
-
-  it("tells a non-tuning activity when the remote won't list these there", () => {
-    assert.ok(view.includes("A remote shows favorites in one activity only: the one set as the hub's default for watching TV."));
-    assert.ok(view.includes("isn't that activity, so the remote won't list these in it."));
+  it("shows the one hint built from IsTuningDefault, for every role", () => {
+    assert.ok(view.includes("favoritesRemoteHint("), "the page asks the model for the hint");
+    assert.ok(!view.includes("one activity only"), "several activities can be tuning defaults");
+    assert.ok(!view.includes("because it controls"), "an IP role alone does not mean the remote shows them here");
   });
 
 });

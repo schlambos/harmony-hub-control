@@ -33,8 +33,9 @@ it.
 
 A screen remote lists favorite channels in an activity that has a device for
 changing channels, or one whose channels come from an IP device (Roku, Sonos,
-HEOS). Each favorite has a channel number, a name and a logo; choosing one
-sends the number to that device.
+HEOS), when that activity is its device's tuning default (below). Each
+favorite has a channel number, a name and a logo; choosing one sends the
+number to that device.
 
 1. On **Activities**, open the activity's **⋮** menu and choose **Favorite
    channels** (the running activity's card has a star button for it). An
@@ -50,20 +51,27 @@ sends the number to that device.
 The Android app has the same editor: **Activities → ⋮ → Favorite channels**
 (the running activity's card has it in its own ⋮ menu).
 
-- **Where the remote shows them.** Stock remote code builds one favorites
-  grid per activity that is the hub's default for watching TV
+- **Where the remote shows them.** Stock remote code builds a favorites
+  grid for every activity that is its device's tuning default
   (`IsTuningDefault`) and has a role for the device doing the tuning:
   `ChannelChangingActivityRole`, `ControlsRokuActivityRole`,
-  `ControlsSonosActivityRole` or `ControlsSpeakerActivityRole`
-  (`appscommon/favoritesmanager.lua:203-236` in the Touch/Ultimate remote
-  software). So Roku and Sonos activities have favorites too, even though
-  they have no channel-changing role. A remote shows one grid at a time:
-  the running activity's when that activity is one of these, otherwise a
-  Watch TV activity (`favoritesmanager.lua:515-537`). The editor offers the
-  menu in the same activities, and says when the activity is not the one
-  the remote will show.
-- **The list belongs to the device, not the activity.** Every activity that
-  tunes the same device shows the same favorites; the page names them.
+  `ControlsSonosActivityRole` or `ControlsSpeakerActivityRole`, keyed by
+  activity id (`appscommon/favoritesmanager.lua`, `updateInfoFromActivity`
+  and `populateList`, in the Touch/Ultimate remote software). There can be
+  several: a PVR activity and a Roku activity can both be defaults, one per
+  device. An activity without `IsTuningDefault` gets none, whatever its
+  role. So Roku and Sonos activities have favorites too, even though they
+  have no channel-changing role. Only one grid is on screen at a time: the
+  running activity's when that activity is one of these, otherwise a
+  Watch TV activity's (`getFirstActivityId`). The editor offers the menu
+  in the same role activities, and its hint says whether this one is its
+  device's default and so whether the remote shows these there. (On an
+  Elite, @HGBaum (#310) saw the grid follow the one activity he had
+  flagged; the Elite's hops skin shares this same favorites manager, so
+  stock code has no Elite-only one-grid limit.)
+- **The list belongs to the device, not the activity.** Tuning-default
+  activities that tune the same device show the same favorites; the page
+  names the other activities on that device.
 - **Which resource.** The device's `ContentProfileKey` names the resource,
   not its id: `CD_<ContentProfileKey>` (`favoritesmanager.lua:172-200,
   417-433`; the hub resolves the same key in

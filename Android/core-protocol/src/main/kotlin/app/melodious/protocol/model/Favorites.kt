@@ -84,14 +84,36 @@ object Favorites {
         activities.filter { it.id != activityId && channelDeviceId(it) == deviceId }.map { it.name }.filter { it.isNotBlank() }
 
     /**
-     * Whether the remote lists favorites in this activity: it shows them in one activity only,
-     * the hub's default for watching TV (`IsTuningDefault`). Null when the hub doesn't say.
+     * Whether this activity is its device's tuning default (`IsTuningDefault`): the remote shows
+     * favorites in every such activity with a favorite role, keyed by activity, and in none
+     * without it. Null when the hub doesn't say.
      */
     fun isTuningDefault(snapshot: HubConfigSnapshot?, activityId: String): Boolean? {
         val activity = (snapshot?.activityList?.get("Activities") as? JsonArray).orEmpty()
             .mapNotNull { it as? JsonObject }
             .firstOrNull { it.text("Id-") == activityId } ?: return null
         return (activity["IsTuningDefault"] as? JsonPrimitive)?.booleanOrNull
+    }
+
+    /**
+     * The one hint about where the remote shows these favorites, for every role: the same words
+     * as the web app's `favoritesRemoteHint`. Stock (`appscommon/favoritesmanager.lua`
+     * `updateInfoFromActivity`, shared by the Touch/Ultimate and Elite skins): every activity
+     * with `IsTuningDefault` and a favorite role gets favorites — several can, one per device —
+     * and one without it gets none, whatever its role. [tuningDefault] is null when the hub
+     * doesn't say. An IP device's list keeps the apps/channels the device reports, so removing
+     * one here only hides it until a refresh; that is said either way.
+     */
+    fun remoteHint(activityName: String, deviceName: String, ipFavorites: Boolean, tuningDefault: Boolean?): String {
+        val lead = when (tuningDefault) {
+            true -> "The remote shows these favorites in this activity because it is the default activity for $deviceName."
+            false -> "The remote won't show these favorites in \u201c$activityName\u201d because it isn't the default activity for $deviceName."
+            null -> "The remote shows favorites in an activity that is the default activity for its device."
+        }
+        return if (ipFavorites) {
+            lead + " Their order, names and which ones are shown are saved on the hub. Apps and channels " +
+                "the device reports stay in its list, so a refresh brings back any you remove here."
+        } else lead
     }
 
     fun newFavorite(): Favorite = Favorite(key = key("n"))
