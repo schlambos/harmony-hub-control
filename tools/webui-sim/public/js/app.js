@@ -3,7 +3,6 @@ import { icon } from "./ui/icons.js";
 import { setAppBar } from "./ui/shell.js";
 import { createRemoteView } from "./views/remote.js";
 import { createActivitiesHomeView } from "./views/activities-home.js";
-import { createActivitiesView } from "./views/activities.js";
 import { createWizardView } from "./views/wizard.js";
 import { createTouchScreenView } from "./views/touch-screen.js";
 import { createFavoritesView } from "./views/favorites.js";
@@ -28,11 +27,24 @@ const TABS = [
   { route: "settings", label: "Settings", icon: "settings" },
 ];
 
+/* A view whose module loads the first time it is shown. */
+function lazyView(load) {
+  return (section) => {
+    let view = null;
+    const ready = load().then((factory) => { view = factory(section); return view; });
+    return {
+      onShow: async (arg) => (await ready).onShow?.(arg),
+      onHide: () => view?.onHide?.(),
+      confirmLeave: async () => ((await ready).confirmLeave ? view.confirmLeave() : true),
+    };
+  };
+}
+
 const ROUTES = {
   remote: { section: "view-remote", factory: createRemoteView, title: "Remote" },
   activities: { section: "view-activities-home", factory: createActivitiesHomeView, title: "Activities" },
   wizard: { parent: "activities", section: "view-wizard", factory: createWizardView, title: "Activity setup" },
-  editor: { parent: "activities", section: "view-activities", factory: createActivitiesView, title: "Advanced editor" },
+  editor: { parent: "activities", section: "view-activities", factory: lazyView(() => import("./views/advanced-editor.js").then((m) => m.createAdvancedEditorView)), title: "Advanced editor" },
   touch: { parent: "activities", section: "view-touch", factory: createTouchScreenView, title: "On-screen buttons" },
   favorites: { parent: "activities", section: "view-favorites", factory: createFavoritesView, title: "Favorite channels" },
   devices: { section: "view-devices", factory: createDevicesView, title: "Devices" },

@@ -157,17 +157,3 @@
   --text-body-sm: var(--fs-body-sm);
   --topbar-h: 0px;
 }
-
-/* Aliases expected by the vendored activity-ui.css (light-era names
-   remapped onto the dark token set; scoped values live in
-   activity-overrides.css). */
-:root {
-  --accent: var(--primary);
-  --fg: var(--on-surface);
-  --muted: var(--on-surface-variant);
-  --line: var(--divider);
-  --warn: var(--warning);
-  --bad: var(--error);
-  --wash: var(--surface-low);
-  --soft2: var(--key);
-}

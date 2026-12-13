@@ -52,12 +52,9 @@ const PORT = Number(process.env.PORT || 8787);
 const MAX_BODY = 64 * 1024 * 1024;
 const EVENT_LOG_LIMIT = 50;
 
-// The shell lazy-loads the vendor editor from the hub's absolute routes;
-// in the sim those map onto the vendored copies under public/vendor/.
-const ASSET_ALIASES = {
-  "/assets/activity-ui.js": "/vendor/activity-ui.js",
-  "/assets/activity-ui.css": "/vendor/activity-ui.css"
-};
+// The shell's own absolute asset routes have no sim alias: the sim serves
+// the ES modules. (/assets/activity-ui.* is the hub's legacy page's only.)
+const ASSET_ALIASES = {};
 
 const MIME = {
   ".html": "text/html; charset=utf-8",

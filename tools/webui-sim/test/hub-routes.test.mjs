@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-/* The shell and the vendored activity editor call hub routes by literal path,
+/* The shell calls hub routes by literal path,
    and codex_webui.c must route every one of them: the System view called
    /api/system-status for two months while the hub answered 404. */
 
@@ -31,7 +31,7 @@ function jsFiles(dir) {
 
 function calledRoutes() {
   const routes = new Map();
-  for (const file of [...jsFiles(join(PUBLIC, "js")), ...jsFiles(join(PUBLIC, "vendor"))]) {
+  for (const file of jsFiles(join(PUBLIC, "js"))) {
     for (const [, route] of readFileSync(file, "utf8").matchAll(CALLED_ROUTE)) {
       if (!routes.has(route)) routes.set(route, file.slice(PUBLIC.length + 1));
     }

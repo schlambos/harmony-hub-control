@@ -2170,7 +2170,7 @@ canvas.remotes-bg-screen {
 }
 
 /* ============================================================
-   Host classes expected by the vendored activity-ui markup/CSS
+   Shared host classes (section heads, actions, callouts, rows)
    ============================================================ */
 
 .section-head {
@@ -2226,9 +2226,8 @@ canvas.remotes-bg-screen {
   }
 }
 
-/* Generic button (bare <button> and .button anchors inside the editor) */
-.button,
-#view-activities button:not(.activity-tab):not(.btn) {
+/* Generic .button anchors */
+.button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2246,36 +2245,20 @@ canvas.remotes-bg-screen {
   cursor: pointer;
 }
 
-.button:hover,
-#view-activities button:not(.activity-tab):not(.btn):hover {
+.button:hover {
   background: rgba(157, 184, 255, 0.08);
 }
 
-.button.secondary,
-#view-activities button.secondary {
+.button.secondary {
   border-color: transparent;
   background: var(--secondary-container);
   color: var(--on-secondary-container);
 }
 
-.button.danger,
-#view-activities button.danger {
+.button.danger {
   border-color: transparent;
   background: var(--power-container);
   color: var(--on-power-container);
-}
-
-/* Save buttons inside the editor get the filled primary */
-#view-activities .activity-savebar button:not(.secondary):not(.danger):not(.ghost) {
-  border-color: transparent;
-  background: var(--primary);
-  color: var(--on-primary);
-}
-
-#view-activities .activity-hero-actions button {
-  border-color: rgba(255, 255, 255, 0.28);
-  background: rgba(14, 16, 20, 0.55);
-  color: var(--on-surface);
 }
 
 /* -- Reduced motion ------------------------------------------------------- */
