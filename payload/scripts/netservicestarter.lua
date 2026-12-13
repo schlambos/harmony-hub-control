@@ -1932,11 +1932,27 @@ end
 -- remote stores the hub's versions when it is handed a digest. A remote
 -- whose fetch then fails (a 32 MB hub restarting mid-sync, a lost link)
 -- therefore presents the hub's own version at every later check and is
--- told 304 forever: it never fetches the background it was offered. Track
--- "a remote was handed the current digest but has not ended a sync since";
--- if such a remote checks in again presenting that same version, advance
--- the digest first so stock answers 200 and the change is offered again.
-local statedigestSyncPending = false
+-- told 304 forever: it never fetches the background it was offered.
+--
+-- Re-offer such a change at most once per real change. Remember the
+-- stateVersion handed out in a genuine 200; re-offer only when a remote
+-- presents that version again, and never let our own retry's 200 arm
+-- another retry (the previous boolean flag did, looping forever, since
+-- stock hops resync sends setup.sync?end only for a "setup" sync -- never
+-- for manual/auto/wake syncs, which adopt the digest without ending).
+-- Key offers by params.clientId, which stock's ltcp connector stamps on
+-- every ltcp message; statedigest?get carries no durable remote id (only
+-- current_version), and clientId is per-connection, so a reconnect gets a
+-- fresh id. A global record of the last handed version, with its one
+-- re-offer spent, covers reconnects and is still capped once per version.
+-- A retry bumps contentVersion only when the handed change moved it
+-- (compared with the last handout or sync end), so an activity-only
+-- change does not force image downloads.
+local statedigestOffers = {}
+local statedigestGlobalOfferVersion = nil
+local statedigestGlobalOfferContent = false
+local statedigestGlobalReofferedVersion = nil
+local statedigestBaselineContentVersion = nil
 
 local function codexStatedigest()
   local ok, digest = pcall(function()
@@ -1947,13 +1963,54 @@ local function codexStatedigest()
   end
 end
 
-local function advanceDigestForRetry()
+local function statedigestRemoteKey(message)
+  local params = type(message) == "table" and type(message.params) == "table" and message.params or nil
+  local clientId = params and params.clientId or nil
+  if type(clientId) == "string" and clientId ~= "" then
+    return clientId
+  end
+  if type(clientId) == "number" then
+    return tostring(clientId)
+  end
+  return "__none__"
+end
+
+local function statedigestOfferFor(key)
+  local offer = statedigestOffers[key]
+  if offer == nil then
+    offer = {}
+    statedigestOffers[key] = offer
+  end
+  return offer
+end
+
+-- clientId is minted per ltcp connection; drop offers hub versions have
+-- moved past so the map stays tiny on a long-uptime hub.
+local function pruneStatedigestOffers(currentKey, hubStateVersion)
+  local count = 0
+  for _ in pairs(statedigestOffers) do
+    count = count + 1
+  end
+  if count <= 16 then
+    return
+  end
+  for key, offer in pairs(statedigestOffers) do
+    if key ~= currentKey and offer.version ~= hubStateVersion and
+        offer.consumed ~= hubStateVersion and offer.reoffered ~= hubStateVersion then
+      statedigestOffers[key] = nil
+    end
+  end
+end
+
+local function advanceDigestForRetry(contentChanged)
   local digest = codexStatedigest()
   if not digest then
     return false
   end
   digest.configVersion = (tonumber(digest.configVersion) or 0) + 1
-  digest.contentVersion = (tonumber(digest.contentVersion) or 0) + 1
+  if contentChanged then
+    digest.contentVersion = (tonumber(digest.contentVersion) or 0) + 1
+  end
   digest.stateVersion = (tonumber(digest.stateVersion) or 0) + 1
   if type(digest.saveStateDigest) == "function" then
     local saved, saveError = pcall(function()
@@ -1984,25 +2041,74 @@ local function installProvisionLogging()
         if cmd == "setup.account?getprovisioninfo" then
           return observeReply(logProvisionReply, original(message, ...))
         elseif cmd == "connect.statedigest?get" then
-          if statedigestSyncPending and cloudBlockerEnabled() then
-            local params = type(message.params) == "table" and message.params or nil
-            local current = params and tonumber(params.current_version)
+          local params = type(message.params) == "table" and message.params or nil
+          local current = params and tonumber(params.current_version)
+          local key = statedigestRemoteKey(message)
+          local offer = statedigestOffers[key]
+          local isRetry = false
+          if cloudBlockerEnabled() and current ~= nil then
             local digest = codexStatedigest()
-            if current ~= nil and digest and current == tonumber(digest.stateVersion) and
-                advanceDigestForRetry() then
-              statedigestSyncPending = false
-              log.notice("codexactivity: remote has this version but never ended its sync;" ..
-                " advancing the digest so the change is offered again")
+            local hubStateVersion = digest and tonumber(digest.stateVersion)
+            if hubStateVersion ~= nil and current == hubStateVersion then
+              local contentChanged = nil
+              if offer ~= nil and offer.version == current and offer.reoffered ~= current then
+                contentChanged = offer.content == true
+              elseif statedigestGlobalOfferVersion == current and
+                  statedigestGlobalReofferedVersion ~= current and
+                  (offer == nil or offer.consumed ~= current) then
+                contentChanged = statedigestGlobalOfferContent == true
+              end
+              if contentChanged ~= nil and advanceDigestForRetry(contentChanged) then
+                isRetry = true
+                statedigestGlobalReofferedVersion = current
+                offer = statedigestOfferFor(key)
+                offer.reoffered = current
+                offer.version = nil
+                pruneStatedigestOffers(key, current)
+                log.notice("codexactivity: remote has this version but never ended its sync;" ..
+                  " advancing the digest so the change is offered again")
+              end
             end
           end
           return observeReply(function(reply)
             if replyCodeText(reply) == "200" then
-              statedigestSyncPending = true
+              local digest = codexStatedigest()
+              if digest ~= nil then
+                local contentVersion = tonumber(digest.contentVersion) or 0
+                local previousBaseline = statedigestBaselineContentVersion
+                statedigestBaselineContentVersion = contentVersion
+                local handedVersion = tonumber(digest.stateVersion)
+                if not isRetry and handedVersion ~= nil then
+                  local contentMoved = previousBaseline == nil or contentVersion ~= previousBaseline
+                  local armOffer = statedigestOfferFor(key)
+                  armOffer.version = handedVersion
+                  armOffer.content = contentMoved
+                  armOffer.consumed = nil
+                  if armOffer.reoffered ~= handedVersion then
+                    armOffer.reoffered = nil
+                  end
+                  statedigestGlobalOfferVersion = handedVersion
+                  statedigestGlobalOfferContent = contentMoved
+                  pruneStatedigestOffers(key, handedVersion)
+                end
+              end
             end
             logStateDigestReply(reply)
           end, original(message, ...))
         elseif cmd == "setup.sync?end" then
-          statedigestSyncPending = false
+          local key = statedigestRemoteKey(message)
+          local offer = statedigestOfferFor(key)
+          local digest = codexStatedigest()
+          if digest ~= nil then
+            local contentVersion = tonumber(digest.contentVersion)
+            if contentVersion ~= nil then
+              statedigestBaselineContentVersion = contentVersion
+            end
+            offer.consumed = offer.version or tonumber(digest.stateVersion)
+          else
+            offer.consumed = offer.version
+          end
+          offer.version = nil
           return original(message, ...)
         end
       end
