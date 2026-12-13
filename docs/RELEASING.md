@@ -158,6 +158,18 @@ APK's own versionCode, and the rc2 APK's file name.
    the run outputs with the release evidence. See
    [`tools/hub1-matrix/README.md`](../tools/hub1-matrix/README.md). Do
    not publish with an unexplained FAIL in the summary.
+6. **Run the virtual hub VM gate on Linux 2.6.31** (`tools/hub-vm`, Path A):
+
+   ```sh
+   HUBVM_RAM=64 sh tools/hub-vm/check.sh --kernel 2631
+   HUBVM_RAM=32 sh tools/hub-vm/check.sh --kernel 2631
+   sh tools/hub-vm/lowflash.sh --kernel 2631 --free-kb 184
+   sh tools/hub-vm/lowflash.sh --kernel 2631 --free-kb 106 --skip-flash-check
+   ```
+
+   All four must report `RESULT PASS`. Use `--kernel 2631` (the default) for
+   Path A releases; `--kernel 618` is reserved for Path B kernel/userland
+   work.
 
 For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
 

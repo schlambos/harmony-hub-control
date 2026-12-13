@@ -1,0 +1,288 @@
+hub-vm 2.6.31: support erase size, device label and cmdlinepart in phram/block2mtd,
+and defer block2mtd probe past async SCSI/ATA scan.
+
+--- a/drivers/mtd/devices/phram.c
++++ b/drivers/mtd/devices/phram.c
+@@ -22,6 +22,7 @@
+ #include <linux/moduleparam.h>
+ #include <linux/slab.h>
+ #include <linux/mtd/mtd.h>
++#include <linux/mtd/partitions.h>
+ 
+ #define ERROR(fmt, args...) printk(KERN_ERR "phram: " fmt , ## args)
+ 
+@@ -114,13 +115,16 @@
+ 	struct phram_mtd_list *this, *safe;
+ 
+ 	list_for_each_entry_safe(this, safe, &phram_list, list) {
++		if (mtd_has_partitions())
++			del_mtd_partitions(&this->mtd);
+ 		del_mtd_device(&this->mtd);
+ 		iounmap(this->mtd.priv);
+ 		kfree(this);
+ 	}
+ }
+ 
+-static int register_device(char *name, unsigned long start, unsigned long len)
++static int register_device(char *name, unsigned long start, unsigned long len,
++			   uint32_t erasesize)
+ {
+ 	struct phram_mtd_list *new;
+ 	int ret = -ENOMEM;
+@@ -147,8 +151,26 @@
+ 	new->mtd.write = phram_write;
+ 	new->mtd.owner = THIS_MODULE;
+ 	new->mtd.type = MTD_RAM;
+-	new->mtd.erasesize = PAGE_SIZE;
++	new->mtd.erasesize = erasesize ? erasesize : PAGE_SIZE;
+ 	new->mtd.writesize = 1;
++
++	if (mtd_has_partitions()) {
++		static const char *part_probes[] = { "cmdlinepart", NULL };
++		struct mtd_partition *parts = NULL;
++		int nr_parts = 0;
++
++		if (mtd_has_cmdlinepart())
++			nr_parts = parse_mtd_partitions(&new->mtd, part_probes, &parts, 0);
++		if (nr_parts > 0) {
++			ret = add_mtd_partitions(&new->mtd, parts, nr_parts);
++			if (ret) {
++				ERROR("Failed to register partitions\n");
++				goto out2;
++			}
++			list_add_tail(&new->list, &phram_list);
++			return 0;
++		}
++	}
+ 
+ 	ret = -EAGAIN;
+ 	if (add_mtd_device(&new->mtd)) {
+@@ -231,13 +253,19 @@
+ 	return 0;		\
+ } while (0)
+ 
+-static int phram_setup(const char *val, struct kernel_param *kp)
+-{
+-	char buf[64+12+12], *str = buf;
+-	char *token[3];
++#ifndef MODULE
++static int phram_init_called;
++static char phram_paramline[128];
++#endif
++
++static int phram_setup2(const char *val)
++{
++	char buf[128], *str = buf;
++	char *token[4];
+ 	char *name;
+ 	uint32_t start;
+ 	uint32_t len;
++	uint32_t erasesize = PAGE_SIZE;
+ 	int i, ret;
+ 
+ 	if (strnlen(val, sizeof(buf)) >= sizeof(buf))
+@@ -246,7 +274,7 @@
+ 	strcpy(str, val);
+ 	kill_final_newline(str);
+ 
+-	for (i=0; i<3; i++)
++	for (i=0; i<4; i++)
+ 		token[i] = strsep(&str, ",");
+ 
+ 	if (str)
+@@ -275,18 +303,45 @@
+ 		parse_err("illegal device length\n");
+ 	}
+ 
+-	register_device(name, start, len);
+-
+-	return 0;
++	if (token[3]) {
++		ret = parse_num32(&erasesize, token[3]);
++		if (ret) {
++			kfree(name);
++			parse_err("illegal erase size\n");
++		}
++	}
++
++	register_device(name, start, len, erasesize);
++
++	return 0;
++}
++
++static int phram_setup(const char *val, struct kernel_param *kp)
++{
++#ifdef MODULE
++	return phram_setup2(val);
++#else
++	if (phram_init_called)
++		return phram_setup2(val);
++	strlcpy(phram_paramline, val, sizeof(phram_paramline));
++	return 0;
++#endif
+ }
+ 
+ module_param_call(phram, phram_setup, NULL, NULL, 000);
+-MODULE_PARM_DESC(phram, "Memory region to map. \"phram=<name>,<start>,<length>\"");
++MODULE_PARM_DESC(phram, "Memory region to map. \"phram=<name>,<start>,<length>[,<erasesize>]\"");
+ 
+ 
+ static int __init init_phram(void)
+ {
+-	return 0;
++	int ret = 0;
++
++#ifndef MODULE
++	if (strlen(phram_paramline))
++		ret = phram_setup2(phram_paramline);
++	phram_init_called = 1;
++#endif
++	return ret;
+ }
+ 
+ static void __exit cleanup_phram(void)
+--- a/drivers/mtd/devices/block2mtd.c
++++ b/drivers/mtd/devices/block2mtd.c
+@@ -17,6 +17,8 @@
+ #include <linux/buffer_head.h>
+ #include <linux/mutex.h>
+ #include <linux/mount.h>
++#include <linux/async.h>
++#include <linux/mtd/partitions.h>
+ 
+ #define ERROR(fmt, args...) printk(KERN_ERR "block2mtd: " fmt "\n" , ## args)
+ #define INFO(fmt, args...) printk(KERN_INFO "block2mtd: " fmt "\n" , ## args)
+@@ -232,7 +234,7 @@
+ 
+ 
+ /* FIXME: ensure that mtd->size % erase_size == 0 */
+-static struct block2mtd_dev *add_device(char *devname, int erase_size)
++static struct block2mtd_dev *add_device(char *devname, int erase_size, const char *label)
+ {
+ 	struct block_device *bdev;
+ 	struct block2mtd_dev *dev;
+@@ -274,13 +276,18 @@
+ 	mutex_init(&dev->write_mutex);
+ 
+ 	/* Setup the MTD structure */
+-	/* make the name contain the block device in */
+-	name = kmalloc(sizeof("block2mtd: ") + strlen(devname) + 1,
+-			GFP_KERNEL);
+-	if (!name)
+-		goto devinit_err;
+-
+-	sprintf(name, "block2mtd: %s", devname);
++	if (label && label[0]) {
++		name = kstrdup(label, GFP_KERNEL);
++		if (!name)
++			goto devinit_err;
++	} else {
++		/* make the name contain the block device in */
++		name = kmalloc(sizeof("block2mtd: ") + strlen(devname) + 1,
++				GFP_KERNEL);
++		if (!name)
++			goto devinit_err;
++		sprintf(name, "block2mtd: %s", devname);
++	}
+ 	dev->mtd.name = name;
+ 
+ 	dev->mtd.size = dev->blkdev->bd_inode->i_size & PAGE_MASK;
+@@ -296,13 +303,27 @@
+ 	dev->mtd.priv = dev;
+ 	dev->mtd.owner = THIS_MODULE;
+ 
++	if (mtd_has_partitions()) {
++		static const char *part_probes[] = { "cmdlinepart", NULL };
++		struct mtd_partition *parts = NULL;
++		int nr_parts = 0;
++
++		if (mtd_has_cmdlinepart())
++			nr_parts = parse_mtd_partitions(&dev->mtd, part_probes, &parts, 0);
++		if (nr_parts > 0) {
++			if (add_mtd_partitions(&dev->mtd, parts, nr_parts))
++				goto devinit_err;
++			goto registered;
++		}
++	}
+ 	if (add_mtd_device(&dev->mtd)) {
+ 		/* Device didnt get added, so free the entry */
+ 		goto devinit_err;
+ 	}
++registered:
+ 	list_add(&dev->list, &blkmtd_device_list);
+ 	INFO("mtd%d: [%s] erase_size = %dKiB [%d]", dev->mtd.index,
+-			dev->mtd.name + strlen("block2mtd: "),
++			dev->mtd.name,
+ 			dev->mtd.erasesize >> 10, dev->mtd.erasesize);
+ 	return dev;
+ 
+@@ -370,15 +391,15 @@
+ 
+ #ifndef MODULE
+ static int block2mtd_init_called = 0;
+-static char block2mtd_paramline[80 + 12]; /* 80 for device, 12 for erase size */
++static char block2mtd_paramline[160]; /* device, erase size, optional label */
+ #endif
+ 
+ 
+ static int block2mtd_setup2(const char *val)
+ {
+-	char buf[80 + 12]; /* 80 for device, 12 for erase size */
++	char buf[160];
+ 	char *str = buf;
+-	char *token[2];
++	char *token[3];
+ 	char *name;
+ 	size_t erase_size = PAGE_SIZE;
+ 	int i, ret;
+@@ -389,7 +410,7 @@
+ 	strcpy(str, val);
+ 	kill_final_newline(str);
+ 
+-	for (i = 0; i < 2; i++)
++	for (i = 0; i < 3; i++)
+ 		token[i] = strsep(&str, ",");
+ 
+ 	if (str)
+@@ -409,7 +430,7 @@
+ 		}
+ 	}
+ 
+-	add_device(name, erase_size);
++	add_device(name, erase_size, token[2]);
+ 
+ 	return 0;
+ }
+@@ -450,8 +471,10 @@
+ 	int ret = 0;
+ 
+ #ifndef MODULE
+-	if (strlen(block2mtd_paramline))
++	if (strlen(block2mtd_paramline)) {
++		async_synchronize_full();
+ 		ret = block2mtd_setup2(block2mtd_paramline);
++	}
+ 	block2mtd_init_called = 1;
+ #endif
+ 
+@@ -467,16 +490,18 @@
+ 	list_for_each_safe(pos, next, &blkmtd_device_list) {
+ 		struct block2mtd_dev *dev = list_entry(pos, typeof(*dev), list);
+ 		block2mtd_sync(&dev->mtd);
++		if (mtd_has_partitions())
++			del_mtd_partitions(&dev->mtd);
+ 		del_mtd_device(&dev->mtd);
+ 		INFO("mtd%d: [%s] removed", dev->mtd.index,
+-				dev->mtd.name + strlen("block2mtd: "));
++				dev->mtd.name);
+ 		list_del(&dev->list);
+ 		block2mtd_free_device(dev);
+ 	}
+ }
+ 
+ 
+-module_init(block2mtd_init);
++late_initcall(block2mtd_init);
+ module_exit(block2mtd_exit);
+ 
+ MODULE_LICENSE("GPL");

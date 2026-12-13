@@ -4,9 +4,10 @@
 # a miss is a finding about VM fidelity, not a script failure, so the exit
 # code is 0 unless a boot itself fails.
 #
-#   sh tools/hub-vm/replay.sh [breadcrumb|rc2-enospc|rc2-ram32|all]
+#   sh tools/hub-vm/replay.sh [--kernel 2631|618] [breadcrumb|rc2-enospc|rc2-ram32|all]
 #
-# Env: HUBVM_MODE (phram|ide), HUBVM_WEB_PORT (8080), HUBVM_SSH_PORT (12222),
+# Env: HUBVM_KERNEL (2631|618, default 2631), HUBVM_MODE (phram|ide),
+# HUBVM_WEB_PORT (8080), HUBVM_SSH_PORT (12222),
 # HUBVM_KEY, HUB_ZIP_RC1/RC2/RC3 (searched in ../release-2.6.0-rc*/final/).
 # SKIP (exit 0) without the flash dump or QEMU, like check.sh.
 set -u
@@ -14,10 +15,23 @@ set -u
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
 MODE="${HUBVM_MODE:-phram}"
+KERNEL_SEL="${HUBVM_KERNEL:-2631}"
 WEB_PORT="${HUBVM_WEB_PORT:-8080}"
 SSH_PORT="${HUBVM_SSH_PORT:-12222}"
 KEY="${HUBVM_KEY:-}"
-WHICH="${1:-all}"
+WHICH="all"
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --kernel) KERNEL_SEL=$2; shift 2 ;;
+        breadcrumb|rc2-enospc|rc2-ram32|all) WHICH=$1; shift ;;
+        *) echo "usage: $0 [--kernel 2631|618] [breadcrumb|rc2-enospc|rc2-ram32|all]" >&2; exit 2 ;;
+    esac
+done
+case "$KERNEL_SEL" in
+    2631) KERNEL_BIN="$HERE/out/vmlinux-hubvm-2631" ;;
+    618) KERNEL_BIN="$HERE/out/vmlinux-hubvm" ;;
+    *) echo "FAIL: --kernel must be 2631 or 618" >&2; exit 2 ;;
+esac
 
 zip_for() { # $1 rc tag; env override HUB_ZIP_RC1/RC2/RC3, else release dirs
     _env=""
@@ -56,8 +70,8 @@ if ! command -v qemu-system-mips >/dev/null 2>&1; then
     echo "SKIP: qemu-system-mips not found; replays did not run"
     exit 0
 fi
-if [ ! -f "$HERE/out/vmlinux-hubvm" ]; then
-    echo "FAIL: $HERE/out/vmlinux-hubvm missing; run sh tools/hub-vm/build-kernel.sh" >&2
+if [ ! -f "$KERNEL_BIN" ]; then
+    echo "FAIL: $KERNEL_BIN missing; run sh tools/hub-vm/build-kernel.sh --kernel $KERNEL_SEL" >&2
     exit 1
 fi
 if [ -z "$KEY" ]; then
@@ -81,7 +95,7 @@ boot_vm() { # $1 name, $2 ram
     HUBVM_WEB_PORT="$WEB_PORT" HUBVM_SSH_PORT="$SSH_PORT" \
         sh "$HERE/run.sh" --stop --name "$1" >/dev/null 2>&1 || true
     HUBVM_WEB_PORT="$WEB_PORT" HUBVM_SSH_PORT="$SSH_PORT" \
-        sh "$HERE/run.sh" --reset --mode "$MODE" --ram "$2" --name "$1" \
+        sh "$HERE/run.sh" --reset --kernel "$KERNEL_SEL" --mode "$MODE" --ram "$2" --name "$1" \
         >"$HERE/work/$1/boot.log" 2>&1 || return 1
     _n=180
     while [ "$_n" -gt 0 ]; do

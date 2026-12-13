@@ -1,7 +1,7 @@
 #!/bin/sh
 # hub-vm: install onto a nearly full /data and check what the hub ends up as.
 #
-#   sh tools/hub-vm/lowflash.sh --free-kb 184 [--via python|desktop]
+#   sh tools/hub-vm/lowflash.sh --free-kb 184 [--kernel 2631|618] [--via python|desktop]
 #       [--installer-dir DIR] [--zip HUB_ZIP] [--ram 64|32] [--skip-flash-check]
 #       [--name NAME] [--keep-running]
 #
@@ -37,6 +37,7 @@ set -u
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
 FREE_KB=""
+KERNEL_SEL="${HUBVM_KERNEL:-2631}"
 VIA=python
 INSTALLER_DIR=$REPO_ROOT
 ZIP=""
@@ -50,6 +51,7 @@ KEY="${HUBVM_KEY:-}"
 while [ "$#" -gt 0 ]; do
     case $1 in
         --free-kb) FREE_KB=$2; shift 2 ;;
+        --kernel) KERNEL_SEL=$2; shift 2 ;;
         --via) VIA=$2; shift 2 ;;
         --installer-dir) INSTALLER_DIR=$2; shift 2 ;;
         --zip) ZIP=$2; shift 2 ;;
@@ -57,10 +59,15 @@ while [ "$#" -gt 0 ]; do
         --skip-flash-check) SKIP_FLASH_CHECK=1; shift ;;
         --name) NAME=$2; shift 2 ;;
         --keep-running) KEEP_RUNNING=1; shift ;;
-        *) echo "usage: $0 --free-kb N [--via python|desktop] [--installer-dir DIR] [--zip ZIP] [--ram 64|32] [--skip-flash-check] [--name NAME] [--keep-running]" >&2; exit 2 ;;
+        *) echo "usage: $0 --free-kb N [--kernel 2631|618] [--via python|desktop] [--installer-dir DIR] [--zip ZIP] [--ram 64|32] [--skip-flash-check] [--name NAME] [--keep-running]" >&2; exit 2 ;;
     esac
 done
 [ -n "$FREE_KB" ] || { echo "FAIL: --free-kb is required" >&2; exit 2; }
+case "$KERNEL_SEL" in
+    2631) KERNEL_BIN="$HERE/out/vmlinux-hubvm-2631" ;;
+    618) KERNEL_BIN="$HERE/out/vmlinux-hubvm" ;;
+    *) echo "FAIL: --kernel must be 2631 or 618" >&2; exit 2 ;;
+esac
 
 WORK="$HERE/work/$NAME"
 KH="$WORK/known_hosts"
@@ -74,7 +81,7 @@ for candidate in "${HUB1_FLASH_DIR:-}" "$REPO_ROOT/../hub1-flash-backup-2026-12-
 done
 [ -n "$FLASH_DIR" ] || { echo "SKIP: Hub 1 flash dump not present; the virtual hub was not booted"; exit 0; }
 command -v qemu-system-mips >/dev/null 2>&1 || { echo "SKIP: qemu-system-mips not found; the virtual hub was not booted"; exit 0; }
-[ -f "$HERE/out/vmlinux-hubvm" ] || { echo "FAIL: $HERE/out/vmlinux-hubvm missing; run sh tools/hub-vm/build-kernel.sh" >&2; exit 1; }
+[ -f "$KERNEL_BIN" ] || { echo "FAIL: $KERNEL_BIN missing; run sh tools/hub-vm/build-kernel.sh --kernel $KERNEL_SEL" >&2; exit 1; }
 if [ -z "$KEY" ]; then
     for k in "$HOME"/.ssh/harmony_owner_ed25519 "$HOME"/.ssh/harmony_owner_rsa; do
         [ -f "$k" ] && KEY=$k && break
@@ -128,7 +135,7 @@ hub_md5s() { # stdin: "<dest> <md5>" lines -> "<dest> <md5|absent>" from the hub
 stage() { echo "STAGE $1 $2 $3"; }
 
 stop_vm
-if ! HUBVM_WEB_PORT="$WEB_PORT" HUBVM_SSH_PORT="$SSH_PORT" sh "$HERE/run.sh" --reset --mode ide --ram "$RAM" --name "$NAME" >"$WORK/boot.log" 2>&1 \
+if ! HUBVM_WEB_PORT="$WEB_PORT" HUBVM_SSH_PORT="$SSH_PORT" sh "$HERE/run.sh" --reset --kernel "$KERNEL_SEL" --mode ide --ram "$RAM" --name "$NAME" >"$WORK/boot.log" 2>&1 \
     || ! wait_for 120 web_up || ! wait_for 120 ssh_up; then
     stage boot FAIL "the hub did not come up; see $WORK/boot.log and $WORK/serial.log"
     stop_vm
