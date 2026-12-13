@@ -31,6 +31,7 @@ const NETWORK_PREFIXES = {
   android_tv: "melodious-androidtv-",
   webos_tv: "melodious-webos-",
   switch2_wake: "melodious-switch2-",
+  wii_power: "melodious-wii-",
   hub_bluetooth: "melodious-bt-",
 };
 

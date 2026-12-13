@@ -104,6 +104,7 @@ INSTALL_DESTINATIONS = {
     "/data/codex/bin/codex_androidtv": 0o755,
     "/data/codex/bin/codex_webos": 0o755,
     "/data/codex/bin/codex_usbeth": 0o755,
+    "/data/codex/bin/codex_wii": 0o755,
     "/data/codex/bin/codex_hal_ltcp": 0o755,
     "/data/codex/bin/codex_hbus": 0o755,
     "/data/codex/bin/codex_portal": 0o755,

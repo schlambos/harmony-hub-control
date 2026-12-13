@@ -49,6 +49,8 @@
     "js/views/switch2-sheet.js",
     "js/views/webos-model.js",
     "js/views/webos-sheet.js",
+    "js/views/wii-model.js",
+    "js/views/wii-sheet.js",
     "js/wizard-model.js"
   ],
   "overlay": [

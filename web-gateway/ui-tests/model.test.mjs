@@ -96,7 +96,7 @@ test("rebuilt configuration gives the web app's models the hub configuration's r
   assert.ok(compared > 40, "the fixture maps keys");
 
   const fields = ["id", "name", "manufacturer", "model", "type", "typeLabel", "transport", "isBluetooth", "isMelodiousBt",
-    "isAndroidTv", "isSwitch2", "isWebOs", "isHa", "inputs"];
+    "isAndroidTv", "isSwitch2", "isWii", "isWebOs", "isHa", "inputs"];
   const view = (d) => [...fields.map((f) => d[f]), d.commands.map((c) => [c.name, c.learned])];
   assert.deepEqual(hub.devices().map(view), original.devices().map(view), "devices, in the hub's order");
   for (const d of hub.devices()) {

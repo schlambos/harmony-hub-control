@@ -131,7 +131,7 @@ gateway does it.
                "transport": "ir"|"ip"|"bluetooth"|"other",   // one word, for protocol 1 readers
                "transportBits": 65|null,                      // the hub's whole Device.Transport mask
                "transports": ["ir", "ip"],
-               "network": "home_assistant"|"android_tv"|"webos_tv"|"switch2_wake"|"hub_bluetooth"|null,
+               "network": "home_assistant"|"android_tv"|"webos_tv"|"switch2_wake"|"wii_power"|"hub_bluetooth"|null,
                "supported": true, "unsupportedReason": null,
                "power": {…}|null, "inputs": [{…}],
                "commands": [{"name": "VolumeUp", "label": "Volume Up", "oneShot": false, "holdable": true,
@@ -211,7 +211,7 @@ protocol 1 readers (Bluetooth if that bit is set, then IP, then IR,
 Home Assistant is the hub's tag (`AutoDetectedDevice.Id` `melodious-ha-…`)
 or a Home Assistant manufacturer, never the IP bit: a Roku is not Home
 Assistant. The hub's own network targets keep their identities
-(`android_tv`, `webos_tv`, `switch2_wake`, `hub_bluetooth`). The web app
+(`android_tv`, `webos_tv`, `switch2_wake`, `wii_power`, `hub_bluetooth`). The web app
 shows any other IP device with its existing "Network" badge, as PR #286
 does ("Browser UI").
 

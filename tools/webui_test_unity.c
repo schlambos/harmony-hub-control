@@ -26,4 +26,5 @@
 #include "../payload/source/webui/routes_remote_diag.c"
 #include "../payload/source/webui/routes_network.c"
 #include "../payload/source/webui/routes_bt.c"
+#include "../payload/source/webui/routes_wii.c"
 #include "../payload/source/webui/main.c"

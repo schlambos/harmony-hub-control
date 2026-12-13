@@ -177,6 +177,19 @@ cd build/tmp
 Result must be `ELF 32-bit MSB executable, MIPS, MIPS32 rel2`, statically
 linked, stripped, matching `build/pins/codex_webos`.
 
+### codex_wii (Official Zig)
+
+Hub-native Nintendo Wii power control over Bluetooth Classic
+([WII_POWER.md](WII_POWER.md)). Single-file raw-HCI helper, plain
+musl-static build like the Bluetooth trio:
+
+```sh
+"$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s -Wl,-T,build/discard-mips-pdr.ld \
+  -o payload/bin/codex_wii payload/source/codex_wii.c
+```
+
+Result must match `build/pins/codex_wii`.
+
 ### codex_flash_free (installer helper, Official Zig, `-mcpu=mips32`)
 
 The installers copy this probe into their RAM staging folder, run it to read
