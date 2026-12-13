@@ -2464,8 +2464,8 @@ static void sb_tv(struct sbuf *s, const struct tv *t) {
 	sb_str(s, t->vendor);
 	sb(s, ",\"model\":");
 	sb_str(s, t->model);
-	sb(s, ",\"host\":\"%s\",\"mac\":\"%s\",\"connected\":%s,\"on\":%s,\"volume\":%d,\"volumeMax\":%d,\"muted\":%s,"
-	       "\"keysSent\":%lu,\"connects\":%lu,\"appLinks\":%s,\"inputs\":\"%s\",\"error\":", t->host, t->mac,
+	sb(s, ",\"host\":\"%s\",\"mac\":\"%s\",\"connected\":%s,\"on\":%s,\"volume\":%d,\"volume_max\":%d,\"muted\":%s,"
+	       "\"keys_sent\":%lu,\"connects\":%lu,\"app_links\":%s,\"inputs\":\"%s\",\"error\":", t->host, t->mac,
 	   t->ready ? "true" : "false", t->ready && t->is_on ? "true" : "false", t->vol, t->vol_max,
 	   t->muted ? "true" : "false", t->keys, t->connects,
 	   t->ready && (t->features & F_APPLINK) ? "true" : "false", t->in ? IM_NAMES[t->in->method] : "builtin");
@@ -3453,8 +3453,8 @@ static void emit_states(long long now) {
 		   t->id, t->ready ? "true" : "false", t->ready ? "true" : "false",
 		   t->ready && t->is_on ? "true" : "false", t->muted ? "true" : "false", t->muted ? "true" : "false",
 		   "true", t->ready ? "true" : "false", power_of(t));
-		if (t->vol >= 0) sb(&s, ",\"volume\":%d,\"volumeMax\":%d", t->vol, t->vol_max);
-		sb(&s, ",\"keysSent\":%lu,\"connects\":%lu,\"appLinks\":%s,\"appCount\":0,\"host\":\"%s\"",
+		if (t->vol >= 0) sb(&s, ",\"volume\":%d,\"volume_max\":%d", t->vol, t->vol_max);
+		sb(&s, ",\"keys_sent\":%lu,\"connects\":%lu,\"app_links\":%s,\"appCount\":0,\"host\":\"%s\"",
 		   t->keys, t->connects, (t->ready && (t->features & F_APPLINK)) ? "true" : "false", t->host);
 		if (t->mac[0]) sb(&s, ",\"mac\":\"%s\"", t->mac);
 		if (t->vendor[0]) { sb(&s, ",\"vendor\":"); sb_str(&s, t->vendor); }

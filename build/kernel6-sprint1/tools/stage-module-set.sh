@@ -1,13 +1,12 @@
 #!/bin/sh
 # Run with k6-stage, in a private mount namespace. The input is an unpacked
 # build.sh module set, named after its SHA256SUMS. Only mtd5 is changed on flash.
-# Runs under Hub 2's stock BusyBox 1.13 ash, which does not stop on a failed
-# subshell under set -e, and with busybox-extra, whose sha256sum has no -c:
-# every step that matters checks its own result.
+# Runs under the slim root's BusyBox 1.37 ash. Every step that matters still
+# checks its own result.
 set -eu
 umask 077
 export LC_ALL=C
-bb=${BUSYBOX:-/data/codex/bin/busybox-extra}
+bb=${BUSYBOX:-/bin/busybox}
 
 fail() {
     echo "Module staging stopped: $*" >&2

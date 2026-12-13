@@ -33,7 +33,9 @@ CANONICAL_MTIME = "1970-01-01 00:00"
 
 #: shipped binaries pinned under build/pins/<name> -> repo-relative path
 PINNED_BINARIES = {
-    "busybox-extra": "payload/bin/busybox-extra",
+    #: the complete BusyBox 1.37 that becomes /bin/busybox in the slim root
+    #: (it is not a payload/bin file: the installer never copies it to mtd4)
+    "busybox": "third_party/busybox-1.37.0/busybox",
     "codex_ble": "payload/bin/codex_ble",
     "codex_bt_pair_agent": "payload/bin/codex_bt_pair_agent",
     "codex_bthid_keyboard": "payload/bin/codex_bthid_keyboard",

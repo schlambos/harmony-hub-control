@@ -25,7 +25,7 @@
 set -eu
 umask 077
 export LC_ALL=C
-bb=${BUSYBOX:-/data/codex/bin/busybox-extra}
+bb=${BUSYBOX:-/bin/busybox}
 # k6-stage passes exactly one argument to the script it runs, so the options can also come
 # from the environment; a flag wins over its variable.
 target=${PACK_TARGET:-cache}
@@ -35,8 +35,9 @@ name=${PACK_NAME:-}
 # mtd4 ("data") must keep this much free (README "Space and stock behavior").
 DATA_FLOOR_KIB=1536
 # mtd5 holds stage-2 + the packs; a pack staged here must leave room for JFFS2 garbage
-# collection and a replacement stage-2 bundle.
-CACHE_FLOOR_KIB=512
+# collection (448 KiB = 7 erase blocks; GC needs about 5). Lowered from 512 KiB by D18
+# (2026-12-12) so every dongle family still fits after Matter step 1's kernel growth.
+CACHE_FLOOR_KIB=448
 
 fail() {
     echo "Pack staging stopped: $*" >&2

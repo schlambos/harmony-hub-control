@@ -30,6 +30,8 @@ IDs are 1–48 ASCII bytes: lowercase letters, digits, `_` and `-`, starting
 with a letter or digit. Plugin IDs additionally require a dot between
 nonempty components. IDs never derive from labels, addresses or discovery
 order. The hub assigns device instance IDs. Clients render labels as text.
+Manifest IDs are lowercase `a-z0-9-_` only; the install-time validator
+rejects any other ID, including uppercase.
 
 A device type has `id`, `label`, `commands`, `inputs`, `power`, `state` and
 `settings`. Limit four types per plugin; 64 commands, 32 inputs and 32 fields
@@ -137,8 +139,10 @@ read but not write. `system.wol` is rate limited per worker: treat
 The hub keeps the last snapshot per device in RAM and marks it stale after
 30 seconds or whenever the worker is unavailable. It records `reachable`,
 `fresh`, the booleans `on`, `mute`, `muted`, `paired`, `connected`,
-`quickStart` and `appLinks`, the numbers `volume`, `volumeMax`, `level`,
-`appCount`, `keysSent`, `keys_sent` and `connects`, and the strings `power`, `input`, `app`,
+`quickStart`, `appLinks` and `app_links`, the numbers `volume`, `volume_max`,
+`volumeMax`, `level`, `appCount`, `keysSent`, `keys_sent` and `connects`
+(older workers may still send the camelCase `appLinks`, `volumeMax` and
+`keysSent`, which are also recorded), and the strings `power`, `input`, `app`,
 `vendor`, `model`, `host`, `mac`, `proto`, `error` and `name`. Other fields are
 dropped, so declare what the app should show.
 

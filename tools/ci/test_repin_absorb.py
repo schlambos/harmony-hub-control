@@ -42,6 +42,7 @@ COPY_PATHS = (
     "payload/plugins",
     "payload/source",
     "payload/web",
+    "third_party/busybox-1.37.0/busybox",
     "tools/absorb_main.sh",
     "tools/embed_activity_ui.sh",
     "tools/package_harmony_shell.sh",

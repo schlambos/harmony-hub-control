@@ -79,6 +79,27 @@ echo "wpa_cli $*" >> "$FAKE_LOG"
 exit 0
 """
 
+# ip -6 for Ipv6UlaOnly: a fixed table (global + ULA + link-local addresses,
+# a default route, a global route and ULA routes incl. an off-link RIO route
+# via a link-local next hop); every call is logged for the del assertions.
+FAKE_IP6 = """#!/bin/sh
+echo "ip6 $*" >> "$FAKE_IP6_LOG"
+[ "$1" = "-6" ] && shift
+[ "$1" = "-o" ] && shift
+case "$1:$2" in
+  addr:show) printf '%s\n' \\
+    '2: eth0 inet6 fe80::1/64 scope link' \\
+    '2: eth0 inet6 fd00:1::1/64 scope global' \\
+    '2: eth0 inet6 2001:db8:1::1/64 scope global' ;;
+  route:show) printf '%s\n' \\
+    'default via fe80::1 dev eth0 proto ra metric 1024' \\
+    '2001:db8:9::/64 via fe80::1 dev eth0 proto ra metric 1024' \\
+    'fd11:22::/64 via fe80::2 dev eth0 proto ra metric 1024' \\
+    'fd00:1111::/64 dev eth0 proto kernel metric 256' ;;
+esac
+exit 0
+"""
+
 
 class GuardHub(unittest.TestCase):
     """A temporary hub: Wi-Fi on 192.168.1.0/24, the cloud blocker on, the
@@ -495,6 +516,78 @@ echo recovered
             (self.tmp / "run/codex-lan-dev").write_text(bogus + "\n")
             self.guard()
             self.assertEqual(self.route_metric("224.0.0.0", "ath0"), ["0"], bogus)
+
+
+class Ipv6UlaOnly(GuardHub):
+    """ipv6_ula_only (PR #533): accept_ra stays on, accept_ra_defrtr=0 stops
+    the kernel ever installing an RA default route, accept_ra_rt_info_max_plen
+    =64 admits Thread RIOs (plen 1..64), and the per-tick pruning deletes
+    global addresses/routes and any default while keeping link-local, ULA
+    addresses/routes and the ULA RIO route via a link-local next hop. Without
+    an IPv6 sysctl tree (stock 2.6.31) it is a no-op."""
+
+    def setUp(self):
+        super().setUp()
+        p = self.tmp / "bin" / "ip6"
+        p.write_text(FAKE_IP6)
+        p.chmod(0o755)
+
+    def guard_ipv6(self, ipv6_sys):
+        e = dict(self.env, GUARD_PATH=self.env["USBETH_PATH"], GUARD_BLOCKER=self.env["USBETH_BLOCKER"],
+                 GUARD_GATEWAY_STATE=str(self.tmp / "run/gateway"), GUARD_PID_FILE=str(self.tmp / "run/guard.pid"),
+                 GUARD_LAN_DEV_FILE=str(self.tmp / "run/codex-lan-dev"), GUARD_SYS=self.env["USBETH_SYS"],
+                 GUARD_LOG=str(self.tmp / "guard.log"),
+                 GUARD_USBETH_WIFI_OFF=str(self.tmp / "run/codex-usb-eth-wifi-off"),
+                 GUARD_USBETH_PID=str(self.tmp / "run/codex-usb-eth-worker.pid"),
+                 GUARD_IPV6_SYS=str(ipv6_sys), GUARD_IP6=str(self.tmp / "bin" / "ip6"),
+                 FAKE_IP6_LOG=str(self.tmp / "ip6.log"))
+        return subprocess.run(SHELL + [str(GUARD)], env=e, capture_output=True, text=True, timeout=30)
+
+    def ipv6_tree(self):
+        root = self.tmp / "ipv6"
+        wrong = (("accept_ra", "0"), ("accept_ra_defrtr", "1"),
+                 ("accept_ra_rt_info_max_plen", "0"), ("accept_ra_rt_info_min_plen", "9"),
+                 ("forwarding", "1"), ("accept_redirects", "1"), ("accept_source_route", "1"))
+        for d in ("all", "default", "ath0"):
+            conf = root / "conf" / d
+            conf.mkdir(parents=True)
+            for name, val in wrong:
+                (conf / name).write_text(val + "\n")
+        return root
+
+    def ip6_log(self):
+        log = self.tmp / "ip6.log"
+        return log.read_text() if log.exists() else ""
+
+    def test_ipv6_sysctls_and_pruning(self):
+        root = self.ipv6_tree()
+        r = self.guard_ipv6(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for d in ("all", "default", "ath0"):
+            conf = root / "conf" / d
+            self.assertEqual((conf / "accept_ra").read_text().strip(), "1", d)
+            self.assertEqual((conf / "accept_ra_defrtr").read_text().strip(), "0", d)
+            self.assertEqual((conf / "accept_ra_rt_info_max_plen").read_text().strip(), "64", d)
+            self.assertEqual((conf / "accept_ra_rt_info_min_plen").read_text().strip(), "0", d)
+            self.assertEqual((conf / "forwarding").read_text().strip(), "0", d)
+        log = self.ip6_log()
+        # Pruned: the global address, the global route and any default route.
+        self.assertIn("addr del 2001:db8:1::1/64", log)
+        self.assertIn("route del 2001:db8:9::/64", log)
+        self.assertIn("route del default", log)
+        # Kept: link-local, ULA addresses, the on-link ULA route and the
+        # off-link ULA RIO route via the link-local next hop.
+        self.assertNotIn("del fe80", log)
+        self.assertNotIn("del fd00:1", log)
+        self.assertNotIn("del fd00:1111", log)
+        self.assertNotIn("del fd11:22", log)
+
+    def test_ipv6_is_a_noop_without_a_sysctl_tree(self):
+        # Stock 2.6.31 has no /proc/sys/net/ipv6: the tick succeeds and no
+        # ip -6 command is ever issued.
+        r = self.guard_ipv6(self.tmp / "no-ipv6")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("del", self.ip6_log())
 
 
 # wpa_cli for WifiLinkWatchdog: "status" reports the wpa_state in FAKE_WPA_STATE.

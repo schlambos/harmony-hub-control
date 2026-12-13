@@ -59,7 +59,6 @@ python-floor|python3 tools/ci/check_python_floor.py
 gateway-assets|PYTHONPATH=web-gateway python3 -m unittest discover -s web-gateway/tests -p test_webui_overlays.py
 activity-ui-model|node tools/activity_ui_model_smoke.mjs
 installer-contract|python3 tools/ci/unittest_except.py tools/installer_contract_smoke.py $INSTALLER_SKIP
-busybox-links|python3 tools/busybox_links_smoke.py
 ssh-key-only|python3 tools/ssh_key_only_smoke.py
 restore-backup|python3 tools/restore_backup_smoke.py
 release|python3 -m unittest discover -s tools/releases -p 'test_*.py'
@@ -150,6 +149,7 @@ lua-worker-loop|luajit $LUA/codexactivity-worker-loop-test.lua
 plugin-vault|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/plugin_vault_test tools/plugins/vault_test.c payload/source/plugins/vault.c payload/source/plugins/proto.c payload/source/plugins/wire.c payload/source/webui/semjson.c payload/source/webui/io.c && $LOGS/plugin_vault_test
 plugin-broker|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/plugin_broker_test tools/plugins/broker_test.c && $LOGS/plugin_broker_test
 plugin-test-switch|python3 tools/plugins/test_no_test_switch.py
+plugin-mpk-validate|sh tools/plugins/validate_mpks.sh
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua
 lua-settings-put|luajit $LUA/netservicestarter-settings-put-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua

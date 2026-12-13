@@ -182,7 +182,7 @@ backups.
   - the on-screen button icon pictures by [@HGBaum](https://github.com/HGBaum) (CC0 1.0):
     [`third_party/hgbaum-screen-icons/`](third_party/hgbaum-screen-icons/);
   - Dropbear SSH: [`third_party/dropbear-2025.89/`](third_party/dropbear-2025.89/);
-  - BusyBox 1.37.0 (GPL-2.0), built into `busybox-extra`, with its patch, configuration and how to
+  - BusyBox 1.37.0 (GPL-2.0), the slim root's `/bin/busybox` in 3.0, with its patch, configuration, applet links and how to
     rebuild it: [`third_party/busybox-1.37.0/`](third_party/busybox-1.37.0/);
   - wolfSSL 5.9.4 (GPL-3.0), built into the `wpa_supplicant` of the experimental Linux 6.18 hub
     image (WPA3/SAE), with its pinned source and how to rebuild it:
