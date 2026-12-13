@@ -18,8 +18,7 @@ AP_IP=192.168.76.1
 # ever wrote to flash.
 rotate_log() {
   [ -f "$LOG" ] || return 0
-  # The stock BusyBox has no wc; ls -l puts the size in field 5.
-  _n=$(ls -l "$LOG" 2>/dev/null | awk '{print $5}')
+  _n=$(wc -c < "$LOG" 2>/dev/null | tr -d "[:space:]")
   case "$_n" in ''|*[!0-9]*) return 0 ;; esac
   [ "$_n" -gt "$LOG_MAX_BYTES" ] || return 0
   rm -f "$LOG.1"

@@ -398,7 +398,8 @@ static void record_state(struct worker *w, const struct semantic_json_doc *doc, 
                           is_reach ? "true" : "false");
     }
 
-    static const char *const bool_fields[] = {"on", "mute", "muted", "paired", "connected", "quickStart", "appLinks"};
+    /* Both spellings: workers built before the lowercase-ID rule send camelCase. */
+    static const char *const bool_fields[] = {"on", "mute", "muted", "paired", "connected", "quickStart", "appLinks", "app_links"};
     for (size_t i = 0; i < sizeof(bool_fields) / sizeof(*bool_fields); i++) {
         int node = plugin_field(doc, params, bool_fields[i]);
         if (plugin_json_type(doc, node, SEMANTIC_JSON_TRUE) ||
@@ -408,7 +409,7 @@ static void record_state(struct worker *w, const struct semantic_json_doc *doc, 
         }
     }
 
-    static const char *const num_fields[] = {"volume", "volumeMax", "level", "appCount", "keysSent", "connects"};
+    static const char *const num_fields[] = {"volume", "volume_max", "volumeMax", "level", "appCount", "keys_sent", "keysSent", "connects"};
     for (size_t i = 0; i < sizeof(num_fields) / sizeof(*num_fields); i++) {
         unsigned v = plugin_json_uint(doc, plugin_field(doc, params, num_fields[i]), 1000000U);
         if (v < 1000000U) {

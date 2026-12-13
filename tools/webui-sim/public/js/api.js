@@ -502,6 +502,37 @@ export function saveAndroidTvDevices({ devices, dryRun = false }) {
   return request("/api/androidtv/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+/* -- Amazon Fire TVs (com.melodious.firetv plugin, proxied by codex_webui) -- */
+
+export function getFireTvStatus() {
+  return request("/api/firetv/status");
+}
+
+export function discoverFireTvs() {
+  return request("/api/firetv/discover");
+}
+
+export function startFireTvPairing({ host, name }) {
+  return request("/api/firetv/pair-start", { method: "POST", body: { host, name } });
+}
+
+export function getFireTvPairing() {
+  return request("/api/firetv/pair-status");
+}
+
+export function cancelFireTvPairing() {
+  return request("/api/firetv/pair-cancel", { method: "POST", body: {} });
+}
+
+export function forgetFireTv({ id }) {
+  return request("/api/firetv/forget", { method: "POST", body: { id } });
+}
+
+/** The hub's whole set of Fire TV devices (codexactivity CommitFireTvDevices). */
+export function saveFireTvDevices({ devices, dryRun = false }) {
+  return request("/api/firetv/devices", { method: "POST", body: { devices, dryRun } });
+}
+
 /* -- Xbox consoles (com.melodious.xbox plugin, proxied by codex_webui) ----- */
 
 export function getXboxStatus() {
@@ -575,6 +606,44 @@ export function sendWebOsCommand({ device, command }) {
 /** The hub's whole set of native LG webOS TV devices (codexactivity CommitWebOsDevices). */
 export function saveWebOsDevices({ devices, dryRun = false }) {
   return request("/api/webos/devices", { method: "POST", body: { devices, dryRun } });
+}
+
+/* -- Samsung Tizen TVs (com.melodious.samsung plugin, proxied by codex_webui) - */
+
+export function getSamsungStatus() {
+  return request("/api/samsung/status");
+}
+
+export function saveSamsungTv(body) {
+  return request("/api/samsung/save", { method: "POST", body });
+}
+
+export function startSamsungPairing(body) {
+  return request("/api/samsung/pair-start", { method: "POST", body });
+}
+
+export function getSamsungPairStatus() {
+  return request("/api/samsung/pair-status");
+}
+
+export function cancelSamsungPairing() {
+  return request("/api/samsung/pair-cancel", { method: "POST", body: {} });
+}
+
+export function submitSamsungPairing(body) {
+  return request("/api/samsung/pair-submit", { method: "POST", body });
+}
+
+export function refreshSamsungTv({ id }) {
+  return request("/api/samsung/refresh", { method: "POST", body: { id } });
+}
+
+export function forgetSamsungTv({ id }) {
+  return request("/api/samsung/forget", { method: "POST", body: { id } });
+}
+
+export function sendSamsungCommand({ device, command }) {
+  return request("/api/samsung/cmd", { method: "POST", body: { device, command } });
 }
 
 export function getSimEvents() {

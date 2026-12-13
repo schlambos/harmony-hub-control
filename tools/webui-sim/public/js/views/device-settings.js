@@ -245,7 +245,7 @@ export function createDeviceSettings({ root, track }) {
       if (inputsChanged && tv.loadError) {
         problems.push("This TV's input settings couldn't be read, so they can't be changed now. Reload the page.");
       } else if (inputsChanged) {
-        problems.push(...tvInputProblems(tv.draft, { appLinks: tv.status?.connected ? tv.status.appLinks !== false : true }));
+        problems.push(...tvInputProblems(tv.draft, { app_links: tv.status?.connected ? tv.status.app_links !== false : true }));
         const kept = tv.draft.method === "none" ? [] : tv.draft.rows.map((r) => r.name.trim());
         for (const use of inputsInUse(config, deviceId, kept)) {
           problems.push(`Activity "${use.activity}" switches this TV to ${use.input}; keep that input or change the activity first.`);
@@ -512,7 +512,7 @@ export function createDeviceSettings({ root, track }) {
     if (!tv || tv.id !== id) return;
     // Redraw only when something shown changed, so polling while the TV
     // wakes doesn't take the focus from a field being typed in.
-    const shownOf = (s) => JSON.stringify([s?.connected, s?.on, s?.appLinks, s?.mac, s?.vendor, s?.model, Boolean(s)]);
+    const shownOf = (s) => JSON.stringify([s?.connected, s?.on, s?.app_links, s?.mac, s?.vendor, s?.model, Boolean(s)]);
     const redraw = shownOf(tv.status) !== shownOf(status);
     tv.status = status;
     if (redraw) render(focus);

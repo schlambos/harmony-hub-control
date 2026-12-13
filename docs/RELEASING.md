@@ -100,8 +100,8 @@ APK's own versionCode, and the rc2 APK's file name.
      so SmartScreen warns before the first launch; say so in the release notes;
    - for a hub release, the BusyBox tarball that
      `third_party/busybox-<version>/README.md` names, as downloaded from
-     busybox.net (`busybox-1.37.0.tar.bz2` today). `busybox-extra` is GPL-2.0,
-     so its complete source goes out from the same place as the binary;
+     busybox.net (`busybox-1.37.0.tar.bz2` today). BusyBox is GPL-2.0,
+     so its complete source goes out from the same place as the 3.0 slim-root binary;
    - for a hub release shipping `asix.ko`, the GPL-2.0 hub kernel source
      archive `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` (its origin and
      pinned SHA-256 are in `third_party/linux-2.6.31-harmony/README.md`), so

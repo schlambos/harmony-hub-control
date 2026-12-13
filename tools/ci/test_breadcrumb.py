@@ -2,10 +2,10 @@
 """[SHELL] codex_breadcrumb.sh: the one flash file Melodious keeps.
 
 Runs the real payload script against a scratch root with stub `logread`,
-`uname` and `date`, and a PATH farmed with only the commands the hub's
-stock BusyBox 1.13 has — crucially no `wc`, whose absence silently disabled
-the trim on rc1 hubs (Hub 1's breadcrumb reached 494 KB against the 32 KiB
-cap). Checks the properties the flash breadcrumb has to have:
+`uname` and `date`, and a PATH farmed with only the commands the 3.0 slim
+root's BusyBox 1.37 provides (including `wc`, which the script uses; 1.13
+lacked it and the trim silently failed on rc1 hubs, reaching 494 KB against
+the 32 KiB cap). Checks the properties the flash breadcrumb has to have:
 
 1. **Migration.** On the first boot after an update the old flash logs are
    folded into the breadcrumb and deleted; a second boot does nothing.
@@ -57,10 +57,9 @@ class BreadcrumbTree:
         (self.bin / "date").write_text("#!/bin/sh\necho '2026-12-09 08:14:02'\n", encoding="utf-8")
         for p in self.bin.iterdir():
             p.chmod(0o755)
-        # The hub's stock BusyBox has no wc, head, tail, sort, stat, mktemp
-        # or df: farm only what it does have, or the host's wc would hide a
-        # script that sizes files with it (the rc1 failure).
-        for name in ("awk", "cat", "cp", "ls", "mkdir", "mv", "rm", "sed", "sleep"):
+        # 3.0's slim root has wc, head, tail, sort, stat, mktemp and df. Farm
+        # only what the script actually uses, so a missing command is caught.
+        for name in ("awk", "cat", "cp", "ls", "mkdir", "mv", "rm", "sed", "sleep", "tr", "wc"):
             src = shutil.which(name)
             if src and not (self.bin / name).exists():
                 os.symlink(src, self.bin / name)

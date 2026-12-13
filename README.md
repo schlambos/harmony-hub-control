@@ -182,12 +182,14 @@ backups.
   - the on-screen button icon pictures by [@HGBaum](https://github.com/HGBaum) (CC0 1.0):
     [`third_party/hgbaum-screen-icons/`](third_party/hgbaum-screen-icons/);
   - Dropbear SSH: [`third_party/dropbear-2025.89/`](third_party/dropbear-2025.89/);
-  - BusyBox 1.37.0 (GPL-2.0), built into `busybox-extra`, with its patch, configuration and how to
+  - BusyBox 1.37.0 (GPL-2.0), the slim root's `/bin/busybox` in 3.0, with its patch, configuration, applet links and how to
     rebuild it: [`third_party/busybox-1.37.0/`](third_party/busybox-1.37.0/);
   - wolfSSL 5.9.4 (GPL-3.0), built into the `wpa_supplicant` of the experimental Linux 6.18 hub
     image (WPA3/SAE), with its pinned source and how to rebuild it:
     [`third_party/wolfssl-5.9.4/`](third_party/wolfssl-5.9.4/README.md);
   - BearSSL 0.6 (MIT), built into `codex_androidtv` and the webOS plugin (`payload/plugins/com.melodious.webos.mpk`): [`third_party/bearssl-0.6/`](third_party/bearssl-0.6/);
+  - the Fire TV key-inject helper by [@mohnen](https://github.com/mohnen/ha-firetv-rest-remote)
+    (MIT), pushed to the TV by the Fire TV plugin: [`third_party/firetv-inject/`](third_party/firetv-inject/README.md);
   - the Linux kernel 2.6.31 (GPL-2.0), from Logitech's published hub kernel archive, built into
     `asix.ko` with two upstream Linux 3.1 patches by Marek Vasut; config, patches and how to rebuild:
     [`third_party/linux-2.6.31-harmony/`](third_party/linux-2.6.31-harmony/README.md).

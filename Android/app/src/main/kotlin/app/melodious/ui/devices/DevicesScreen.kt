@@ -264,6 +264,8 @@ internal fun transportBadgeLabel(device: HubDevice): String = when {
     device.isSwitch2Wake -> "BLE Wake"
     device.isBluetoothHid || device.isHubBluetooth -> "Bluetooth"
     device.isWebOsTv -> "LG webOS"
+    device.isSamsungTv -> "Samsung TV"
+    device.isFireTv -> "Fire TV"
     device.isXboxConsole -> "Xbox"
     device.isHomeAssistant -> "Home Assistant"
     device.isNetworkTv || device.isNetwork -> "Network"
@@ -525,6 +527,14 @@ private fun CommandsList(
             } else if (device.isSwitch2Wake) {
                 Text(
                     "Nintendo Switch 2 wake device — tap Wake to send the 2-second Bluetooth wake burst. Power Off is a no-op (sleep is handled by TV HDMI-CEC standby or the console itself).",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                )
+            } else if (device.isSamsungTv) {
+                Text(
+                    "Samsung TV — commands run directly over your LAN (Power On uses Wake-on-LAN when a MAC is configured). Add or re-pair Samsung TVs from the Web or Desktop app.",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

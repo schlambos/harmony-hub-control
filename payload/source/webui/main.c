@@ -152,6 +152,27 @@ static void handle_client(int client) {
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/androidtv/input-presets") == 0) {
         render_androidtv_presets(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/firetv/devices") == 0) {
+        if (request_same_origin_json(&req)) render_firetv_devices_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/firetv/status") == 0) {
+        render_firetv_proxy(client, &req, "GET", "/status");
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/firetv/discover") == 0) {
+        render_firetv_proxy(client, &req, "GET", "/discover");
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/firetv/pair-start") == 0) {
+        if (request_same_origin_json(&req)) render_firetv_proxy(client, &req, "POST", "/pair/start");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/firetv/pair-status") == 0) {
+        render_firetv_proxy(client, &req, "GET", "/pair/status");
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/firetv/pair-cancel") == 0) {
+        if (request_same_origin_json(&req)) render_firetv_proxy(client, &req, "POST", "/pair/cancel");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/firetv/forget") == 0) {
+        if (request_same_origin_json(&req)) render_firetv_proxy(client, &req, "POST", "/forget");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/firetv/rename") == 0) {
+        if (request_same_origin_json(&req)) render_firetv_proxy(client, &req, "POST", "/rename");
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/xbox/devices") == 0) {
         if (request_same_origin_json(&req)) render_xbox_devices_json(client, &req);
         else send_cross_site_refused(client);
@@ -261,6 +282,31 @@ static void handle_client(int client) {
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/webos/forget") == 0) {
         if (request_same_origin_json(&req)) render_webos_proxy(client, &req, "POST", "/forget");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/samsung/cmd") == 0) {
+        if (request_same_origin_json(&req)) render_samsung_proxy(client, &req, "POST", "/cmd");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/samsung/status") == 0) {
+        render_samsung_proxy(client, &req, "GET", "/status");
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/samsung/save") == 0) {
+        if (request_same_origin_json(&req)) render_samsung_proxy(client, &req, "POST", "/save");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/samsung/pair-start") == 0) {
+        if (request_same_origin_json(&req)) render_samsung_proxy(client, &req, "POST", "/pair/start");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/samsung/pair-status") == 0) {
+        render_samsung_proxy(client, &req, "GET", "/pair/status");
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/samsung/pair-cancel") == 0) {
+        if (request_same_origin_json(&req)) render_samsung_proxy(client, &req, "POST", "/pair/cancel");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/samsung/pair-submit") == 0) {
+        if (request_same_origin_json(&req)) render_samsung_proxy(client, &req, "POST", "/pair/submit");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/samsung/refresh") == 0) {
+        if (request_same_origin_json(&req)) render_samsung_proxy(client, &req, "POST", "/refresh");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/samsung/forget") == 0) {
+        if (request_same_origin_json(&req)) render_samsung_proxy(client, &req, "POST", "/forget");
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/device-screen") == 0) {
         render_device_screen_json(client, &req);

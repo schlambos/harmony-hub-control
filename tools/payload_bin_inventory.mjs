@@ -23,7 +23,7 @@ const MANIFEST_PATH = path.join(ROOT, "payload/bin/MANIFEST.txt");
 const BIN_DIR = path.join(ROOT, "payload/bin");
 
 /** Install-only: not reported by /api/update-status. */
-const INSTALL_ONLY = new Set(["dropbearmulti", "busybox-extra", "plugin-service"]);
+const INSTALL_ONLY = new Set(["dropbearmulti", "plugin-service"]);
 
 /** Daemons init.sh launches; an update must restart them. */
 const RESTART_SET = [

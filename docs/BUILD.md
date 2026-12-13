@@ -202,7 +202,7 @@ only `hci1` via `HCI_CHANNEL_USER` and serves `127.0.0.1:8098`.
 ### codex_flash_free (installer helper, Official Zig, `-mcpu=mips32`)
 
 The installers copy this probe into their RAM staging folder, run it to read
-the free flash (`statfs` on `/data`; the hub's BusyBox has no `df`), and
+the free flash (`statfs` on `/data`, so it also works on a 2.x hub), and
 delete it with the folder. It lives in `payload/helpers/`, not `payload/bin/`,
 because it is never installed on the hub.
 
@@ -214,13 +214,13 @@ because it is never installed on the hub.
 Result must be `ELF 32-bit MSB executable, MIPS, MIPS32`, statically linked,
 stripped, matching `build/pins/codex_flash_free`.
 
-### busybox-extra (BusyBox 1.37.0, Official Zig, GPL-2.0)
+### busybox (complete BusyBox 1.37.0, Official Zig, GPL-2.0)
 
-A second, static BusyBox with the commands the hub's own BusyBox 1.13.4 lacks
-([BUSYBOX.md](BUSYBOX.md)), installed as `busybox-extra` so it never shadows
-the stock `busybox` on a `PATH` that puts `/data/codex/bin` first. Its corresponding source is the upstream tarball
+The one BusyBox for 3.0's Layout R slim root, installed as `/bin/busybox` with
+every applet link at the stock location ([BUSYBOX.md](BUSYBOX.md)). It replaces
+both the stock 1.13.4 and the old `busybox-extra`; 2.x keeps its own. Its corresponding source is the upstream tarball
 plus [`third_party/busybox-1.37.0/`](../third_party/busybox-1.37.0/README.md):
-one patch, the complete `.config` and BusyBox's LICENSE. The build script's
+one patch, the complete `.config`, the generated `applets.txt` and BusyBox's LICENSE. The build script's
 busybox section, `build/busybox-zig-cc.sh` and `build/busybox-zig-ar.sh` are
 the build scripts. It needs GNU make and a host C compiler for kconfig
 (`HOSTCC`, default `cc`), so it builds on Linux like Dropbear.
@@ -245,9 +245,11 @@ in the source tree, so a relative `O`, `CC` or `AR` would resolve from there.
 compiler wrapper drops the GNU ld options BusyBox's `scripts/trylink` passes
 that lld rejects or that only write a map file and a log. Result must be
 `ELF 32-bit MSB executable, MIPS, MIPS32 rel2`, statically linked, stripped,
-matching `build/pins/busybox-extra`. The script
-copies it to `build/output/busybox-extra`. The output doesn't depend on
-where the tree is.
+matching `build/pins/busybox`. The script
+copies it to `build/output/busybox` (the slim-root builder and the QEMU gates
+take it from there) and the committed copy is
+`third_party/busybox-1.37.0/busybox`. The output doesn't depend on where the
+tree is.
 
 ### hal_remotes (the `hal` edits for two remotes with screens, Official Zig, `-mcpu=mips32r2`)
 
@@ -301,7 +303,7 @@ the Dropbear build. The Dropbear source tarball is verified against
 | `codex_dhcpd` | EXACT_SOURCE_REPRODUCIBLE (Official Zig 0.16.0) |
 | `codex_portal` | EXACT_SOURCE_REPRODUCIBLE (Official Zig 0.16.0) |
 | `codex_flash_free` | EXACT_SOURCE_REPRODUCIBLE (Official Zig 0.16.0, `-mcpu=mips32`) |
-| `busybox-extra` | EXACT_SOURCE_REPRODUCIBLE (Official Zig 0.16.0, BusyBox 1.37.0 tarball pinned by SHA-256, patch and `.config` in `third_party/busybox-1.37.0/`) |
+| `busybox` | EXACT_SOURCE_REPRODUCIBLE (Official Zig 0.16.0, BusyBox 1.37.0 tarball pinned by SHA-256, patch, `.config` and `applets.txt` in `third_party/busybox-1.37.0/`) |
 | `dropbearmulti` | EXACT_SOURCE_REPRODUCIBLE (Bootlin `mips32--uclibc--stable-2017.05-toolchains-1-1`, Dropbear 2025.89 tarball pinned by SHA-256, license at `third_party/dropbear-2025.89/LICENSE`) |
 
 ## Linux Build
@@ -430,7 +432,6 @@ node --test tools/webui-sim/test/                 # web app models and hub contr
 node tools/harmony_shell_smoke.mjs                # rebuilds the embedded web app and checks it (needs bun)
 node tools/shipped_copy_hygiene.mjs               # no personal names or IDs in shipped files
 python3 tools/installer_contract_smoke.py         # the installers' contract, with a fake hub; rcS.local's hal blocks under sh
-python3 tools/busybox_links_smoke.py              # init.sh's BusyBox applet links, under /bin/sh with a fake busybox
 python3 tools/ssh_key_only_smoke.py               # key-only SSH: the Dropbear wrapper and init.sh's Dropbear block, under /bin/sh
 python3 tools/build_hal_remotes.py --check        # the hal edits for two remotes with screens are what their source builds (needs Zig 0.16.0)
 HAL_STOCK=<stock hal> python3 tools/hal_remotes/test_hal_remotes.py   # hal's own HOT code, patched, under Unicorn (needs unicorn, pyelftools)
