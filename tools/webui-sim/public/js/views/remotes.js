@@ -71,7 +71,7 @@ import {
 import { saveMapList } from "./map-save.js";
 import { createDiagnosticsController } from "./remote-diagnostics.js";
 import { hasRemoteMaps } from "./touch-model.js";
-import { COMPANION_EQUAD, SCREEN_EQUAD, hasHomeButtons, homeRemote } from "./home-buttons-model.js";
+import { COMPANION_EQUAD, SCREEN_EQUAD, hasHomeButtons, homeRemote, screenVariantSkin } from "./home-buttons-model.js";
 
 const SMART_CONTROL_STEPS = `On a Harmony Smart Control, ${PAIRING_STEPS[SMART_CONTROL_EQUAD]}.`;
 
@@ -342,9 +342,10 @@ export function createRemotesView(section) {
     // A remote with a screen: only the Elite and the 950 have these buttons.
     const screen = remote.equadId !== COMPANION_EQUAD;
     const base = screen ? "#homebuttons/screen" : "#homebuttons";
-    const labels = homeRemote(screen ? SCREEN_EQUAD : COMPANION_EQUAD).buttons.map((b) => b.label).join(", ");
+    const facts = homeRemote(screen ? SCREEN_EQUAD : COMPANION_EQUAD, screen ? screenVariantSkin(remote.skinIds) : "");
+    const labels = facts.buttons.map((b) => b.label).join(", ");
     const note = screen
-      ? `${labels} and + / − on a Harmony Elite or 950. An activity follows these unless it has its own.`
+      ? `${labels} and + / − on a ${facts.name}. An activity follows these unless it has its own.`
       : `${labels} and + / −. An activity follows these unless it has its own.`;
     return `<div class="m-card">
         <div class="m-card-head"><span>Home control buttons</span></div>
