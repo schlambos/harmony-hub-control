@@ -368,6 +368,17 @@ function editorIssues(graph, activityId, push) {
       push("empty-button", `${label} has buttons that do nothing; the paired remote stops responding on such a map.`, id);
     }
   }
+  const names = new Map();
+  for (const map of each(graph?.mapList?.ButtonMaps)) {
+    const name = text(map?.ButtonMapIdentifier);
+    if (name) names.set(name, (names.get(name) ?? 0) + 1);
+  }
+  for (const map of maps) {
+    if ((names.get(text(map.ButtonMapIdentifier)) ?? 0) > 1) {
+      push("map-duplicate", `Two maps are called ${text(map.ButtonMapIdentifier)}; the remote loads only one of them.`, id);
+      break;
+    }
+  }
   const own = new Set(maps.filter(isActivityMap).map(surfaceKey));
   const others = new Map();
   for (const map of each(graph?.mapList?.ButtonMaps)) {
@@ -429,6 +440,7 @@ export const RULES = {
   "button-state": { tab: "buttons", fix: "button-state" },
   "map-identity": { tab: "buttons", fix: "map-identity" },
   "empty-button": { tab: "buttons", fix: "empty-buttons" },
+  "map-duplicate": { tab: "json" },
   "surface-missing": { tab: "buttons", fix: "surfaces" },
   keyboard: { tab: "setup", fix: "keyboard" },
   "function-name": { tab: "groups", warn: true },

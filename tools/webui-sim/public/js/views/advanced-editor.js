@@ -12,7 +12,7 @@ import { inputNames } from "./device-settings-model.js";
 import { confirmDialog, escapeHtml as esc, icon, imageTile, openMenu, openSheet, snackbar, spinner } from "../ui/shell.js";
 import { ACTION_FIELDS, activityName, composeFunctionMap, deviceLabel, isActivityMap, remotePrefix, text, typeOf } from "./advanced-editor-rules.js";
 import { PANES, createJsonState } from "./advanced-editor-json.js";
-import { KIND_GROUPS, NEW_ID, actionLabel, clearSurface, createModel, moveRole, setAction, surfaceName } from "./advanced-editor-model.js";
+import { KIND_GROUPS, NEW_ID, actionLabel, clearSurface, createModel, moveRole, pickerRows, samePick, setAction, surfaceName } from "./advanced-editor-model.js";
 
 const TABS = [["setup", "Setup"], ["buttons", "Buttons"], ["groups", "Control groups"], ["json", "JSON (expert)"]];
 const PRESSES = [["ButtonAction", "Press"], ["ButtonLongPressAction", "Hold"], ["ButtonDoublePressAction", "Double press"]];
@@ -261,21 +261,10 @@ export function createAdvancedEditorView(section) {
     const before = structuredClone(model.draft);
     const beforeVersion = model.version;
     let done = false;
-    const sequences = () => {
-      const out = [];
-      const seen = new Set();
-      for (const m of [map, ...mapsOfDraft().filter((x) => x !== map)]) {
-        for (const s of m.Sequences ?? []) {
-          if (s?.SequenceId == null || seen.has(text(s.SequenceId))) continue;
-          seen.add(text(s.SequenceId));
-          out.push({ s, from: m });
-        }
-      }
-      return out;
-    };
     const chips = [...devices().map((d) => ({ id: d.id, label: d.name })), { id: "seq", label: "Sequences" }];
     const fieldNow = (tab) => mapsOfDraft()[surface].Buttons[bi][tab];
-    const pick = (tab, action, from) => model.apply((d, alloc) => setAction(d, surface, bi, tab, action, alloc, from));
+    // A sequence from another map is copied in: look it up in the live draft.
+    const pick = (tab, action, from) => model.apply((d, alloc) => setAction(d, surface, bi, tab, action, alloc, from && d.maps.find((m) => m.ButtonMapIdentifier === from.ButtonMapIdentifier)));
     openSheet({
       ...buttonPickerSheet({
         label: text(button.ButtonKey || button.TextOnRemote) || "Button",
@@ -292,17 +281,11 @@ export function createAdvancedEditorView(section) {
           const dev = text(a?.["DeviceId-"]);
           return chips.some((c) => c.id === dev) ? dev : chips[0].id;
         },
-        rows: (tab, chip) => chip === "seq"
-          ? sequences().map(({ s, from }) => ({
-            label: text(s.Name) || `Sequence ${text(s.SequenceId)}`,
-            current: typeOf(fieldNow(tab)).includes("Sequence") && text(fieldNow(tab).SequenceId) === text(s.SequenceId),
-            pick: () => pick(tab, { kind: "sequence", sequenceId: s.SequenceId }, from),
-          }))
-          : (hub.deviceById(chip)?.commands ?? []).map((c) => ({
-            label: c.name,
-            current: text(fieldNow(tab)?.["DeviceId-"]) === chip && text(fieldNow(tab)?.CommandName) === c.name,
-            pick: () => pick(tab, { kind: "command", deviceId: chip, command: c }),
-          })),
+        rows: (tab, chip) => pickerRows(model.draft, surface, chip, devices()).map((row) => ({
+          label: row.label,
+          current: samePick(fieldNow(tab), row.pick),
+          pick: () => pick(tab, row.pick, row.from),
+        })),
         extraRows: (tab) => [{ label: "Nothing", current: !fieldNow(tab), pick: () => pick(tab, null) }],
         onClear: () => { for (const [f] of PRESSES) pick(f, null); },
         onUndo: () => { model.apply((d) => Object.assign(d, structuredClone(before))); },

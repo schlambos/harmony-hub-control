@@ -574,3 +574,34 @@ export function moveRole(roles, index, key, direction) {
   [order[at], order[to]] = [order[to], order[at]];
   order.forEach((x, n) => { x.r[key] = n; });
 }
+
+/** What a key's picker offers for one chip: a device's commands, or
+    ("seq") the sequences of this map and then the activity's other maps,
+    each with the map it comes from. Two sequences with one name show
+    their ids. */
+export function pickerRows(draft, mapIndex, chip, devices) {
+  const map = draft.maps[mapIndex];
+  if (chip !== "seq") {
+    const device = devices.find((d) => String(d.id) === String(chip));
+    return (device?.commands ?? []).map((command) => ({ label: command.name, pick: { kind: "command", deviceId: String(chip), command } }));
+  }
+  const out = [];
+  const seen = new Set();
+  for (const from of [map, ...draft.maps.filter((m) => m !== map)]) {
+    for (const s of from?.Sequences ?? []) {
+      if (s?.SequenceId == null || seen.has(text(s.SequenceId))) continue;
+      seen.add(text(s.SequenceId));
+      out.push({ name: text(s.Name).trim() || `Sequence ${text(s.SequenceId)}`, id: s.SequenceId, from });
+    }
+  }
+  const count = new Map();
+  for (const r of out) count.set(r.name, (count.get(r.name) ?? 0) + 1);
+  return out.map((r) => ({ label: count.get(r.name) > 1 ? `${r.name} (${text(r.id)})` : r.name, from: r.from, pick: { kind: "sequence", sequenceId: r.id } }));
+}
+
+/** Whether `action` is what `pick` would set. */
+export function samePick(action, pick) {
+  if (!pick) return !action;
+  if (pick.kind === "sequence") return typeOf(action).includes("ButtonSequenceAction") && text(action.SequenceId) === text(pick.sequenceId);
+  return typeOf(action).includes("ButtonCommandAction") && text(action["DeviceId-"]) === text(pick.deviceId) && text(action.CommandName) === text(pick.command.name);
+}
