@@ -22,7 +22,7 @@
     "label": "Xbox",
     "commands": [
      { "id": "poweron", "label": "Power On", "mode": "once" },
-     { "id": "poweroff", "label": "Power Off (not on the network)", "mode": "once" }
+     { "id": "poweroff", "label": "Power Off - not on the network", "mode": "once" }
     ],
     "inputs": [],
     "power": {
@@ -33,7 +33,7 @@
      { "id": "power", "label": "Power", "kind": "readOnly" },
      { "id": "paired", "label": "Paired", "kind": "boolean" },
      { "id": "connected", "label": "Connected", "kind": "boolean" },
-     { "id": "keysSent", "label": "Wake-up packets sent", "kind": "number", "min": 0, "max": 999999 },
+     { "id": "keys_sent", "label": "Wake-up packets sent", "kind": "number", "min": 0, "max": 999999 },
      { "id": "host", "label": "Address", "kind": "readOnly" },
      { "id": "name", "label": "Name", "kind": "readOnly" },
      { "id": "error", "label": "Last error", "kind": "readOnly" }

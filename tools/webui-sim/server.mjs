@@ -4245,7 +4245,7 @@ async function handleApi(req, res, pathname, url) {
         consoles: [...simXbox.consoles.values()].map((c) => ({
           id: c.id, name: c.name, host: c.host, liveId: "",
           connected: true, on: c.on, power: c.on ? "on" : "standby",
-          paired: true, sends: 0, keysSent: 0, error: ""
+          paired: true, sends: 0, keys_sent: 0, error: ""
         }))
       });
       return;

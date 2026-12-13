@@ -1536,7 +1536,7 @@ static void emit_states(long long now) {
 		char buf[640];
 		struct sbuf s = { buf, 0, sizeof buf, 0 };
 		sb(&s, "{\"event\":\"state.changed\",\"params\":{\"deviceId\":\"%s\",\"reachable\":%s,\"fresh\":%s,"
-		       "\"on\":%s,\"paired\":%s,\"connected\":%s,\"power\":\"%s\",\"keysSent\":%lu,\"host\":\"%s\"",
+		       "\"on\":%s,\"paired\":%s,\"connected\":%s,\"power\":\"%s\",\"keys_sent\":%lu,\"host\":\"%s\"",
 		   t->id, console_reachable(t) ? "true" : "false", console_reachable(t) ? "true" : "false",
 		   console_reachable(t) && t->on ? "true" : "false",
 		   t->liveid[0] ? "true" : "false", console_reachable(t) ? "true" : "false",
