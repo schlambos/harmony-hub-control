@@ -3060,14 +3060,14 @@ class PythonInstallerLowFlash(unittest.TestCase):
         _ = originals
 
     def test_516k_ram_handoff_when_handoff_itself_is_big(self):
-        """[PYTHON BEHAVIORAL] his files again (handoff estimate 447344)
-        with 119 KB more free than he had (the #452 margin, plus #504's
-        payload growth of about 11 KB of flash cost; at his 516096 it now
-        prunes backups instead):
-        with the handoff backup too big for flash, the sequential install
-        keeps it in RAM, writes codex_webui tier-2, and discards the RAM
-        handoff afterwards because the final free flash cannot keep it."""
-        self.seed_hub(self.HIS_AVAIL + 108_000 + 11_000, old_sizes={
+        """[PYTHON BEHAVIORAL] The sequential installer keeps the handoff
+        backup in RAM, writes codex_webui tier-2, and discards the backup
+        afterwards because there is still too little flash to save it."""
+        # Allow enough free flash for the sequential installation to complete
+        # without pruning existing backups, while keeping the handoff backup
+        # too large to store on flash. HTTP device support increases the
+        # installed payload, requiring a slightly larger margin.
+        self.seed_hub(self.HIS_AVAIL + 129_000, old_sizes={
             # 2.6.0-rc3's codexactivity.lua (#516 grew the favorites writer;
             # keeping this at the old size would put the handoff on flash
             # and stop testing the RAM path this case is for).
