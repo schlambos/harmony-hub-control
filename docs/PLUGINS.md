@@ -235,8 +235,10 @@ inside a release and replace a legacy daemon (Fire TV, Xbox and Denon
 never had one). `com.melodious.denon` (Denon/Marantz receivers plus HEOS
 players, one plugin with two device types; see `docs/DENON.md`) also
 ships inside a release and replaces nothing.
-`com.melodious.samsung` (Samsung Tizen TVs, `docs/SAMSUNG_TV.md`) also ships
-inside a release but replaces nothing. The installers and the app's hub update
+`com.melodious.samsung` (Samsung Tizen TVs, `docs/SAMSUNG_TV.md`) and
+`com.melodious.roku` also ship inside a release but replace nothing (the Roku
+plugin is how Melodious adds a new Roku, which the stock engine could only
+ever route to one already in a hub's setup). The installers and the app's hub update
 install them, with these rules.
 
 - **Delivery.** The package is never kept on flash. The installer or the update

@@ -53,6 +53,7 @@ const HUB_FILES = {
   "payload/scripts/bundled_plugins.sh": ["/data/codex/bundled_plugins.sh", "755", 1],
   "payload/plugins/com.melodious.webos.stamp": ["/data/codex/plugins/bundled/com.melodious.webos.stamp", "644", 1],
   "payload/plugins/com.melodious.androidtv.stamp": ["/data/codex/plugins/bundled/com.melodious.androidtv.stamp", "644", 1],
+  "payload/plugins/com.melodious.roku.stamp": ["/data/codex/plugins/bundled/com.melodious.roku.stamp", "644", 1],
   "payload/plugins/com.melodious.samsung.stamp": ["/data/codex/plugins/bundled/com.melodious.samsung.stamp", "644", 1],
   "payload/plugins/com.melodious.firetv.stamp": ["/data/codex/plugins/bundled/com.melodious.firetv.stamp", "644", 1],
   "payload/plugins/com.melodious.denon.stamp": ["/data/codex/plugins/bundled/com.melodious.denon.stamp", "644", 1],
@@ -80,6 +81,7 @@ const HUB_INSTALLER_HELPERS = new Set(["payload/helpers/codex_flash_free"]);
 // tools/releases/release.py.
 const HUB_PLUGIN_PACKAGES = new Set(["payload/plugins/com.melodious.webos.mpk",
   "payload/plugins/com.melodious.androidtv.mpk",
+  "payload/plugins/com.melodious.roku.mpk",
   "payload/plugins/com.melodious.samsung.mpk",
   "payload/plugins/com.melodious.firetv.mpk",
   "payload/plugins/com.melodious.denon.mpk",

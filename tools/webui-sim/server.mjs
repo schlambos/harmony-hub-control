@@ -42,6 +42,14 @@ import {
   webOsIdOf,
   webOsNameProblem,
 } from "./public/js/views/webos-model.js";
+import {
+  isRokuEntry,
+  makeRokuId,
+  normalizeRokuHost,
+  normalizeRokuMac,
+  rokuIdOf,
+  rokuNameProblem,
+} from "./public/js/views/roku-model.js";
 
 const SIM_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(SIM_DIR, "public");
@@ -3257,6 +3265,243 @@ function handleWebOsDevices(res, params) {
   sendJson(res, 200, result);
 }
 
+
+/* Roku simulator (mirrors com.melodious.roku + CommitRokuDevices). */
+const ROKU_BASE_COMMANDS = [
+  "PowerOn", "PowerOff", "Home", "Back", "DirectionUp", "DirectionDown",
+  "DirectionLeft", "DirectionRight", "Select", "Info", "Search",
+  "InstantReplay", "Backspace", "Enter", "PlayPause", "FastForward",
+  "Rewind", "ChannelUp", "ChannelDown", "VolumeUp", "VolumeDown", "Mute",
+  "FindRemote", "Input Tuner", "Input HDMI 1", "Input HDMI 2",
+  "Input HDMI 3", "Input HDMI 4", "Input AV 1",
+];
+const ROKU_DEFAULT_INPUTS = [
+  { name: "Tuner", command: "Input Tuner" },
+  { name: "HDMI 1", command: "Input HDMI 1" },
+  { name: "HDMI 2", command: "Input HDMI 2" },
+  { name: "HDMI 3", command: "Input HDMI 3" },
+  { name: "HDMI 4", command: "Input HDMI 4" },
+  { name: "AV 1", command: "Input AV 1" },
+];
+const ROKU_DEFAULT_APPS = [
+  { id: "12", title: "Netflix", command: "App Netflix" },
+  { id: "8378", title: "Roku Channel", command: "App Roku Channel" },
+  { id: "99988", title: "YouTube", command: "App YouTube" },
+];
+const simRoku = {
+  roks: new Map(), // id -> record (the worker's vault, in the sim)
+  pair: { state: "idle", tvId: "", host: "", name: "", paired: false, error: "" },
+};
+
+function simRokuPublic(rk) {
+  return {
+    id: rk.id,
+    name: rk.name,
+    host: rk.host,
+    mac: rk.mac,
+    serial: rk.serial,
+    vendor: rk.vendor,
+    model: rk.model,
+    paired: true,
+    connected: Boolean(rk.connected),
+    reachable: Boolean(rk.connected),
+    isTv: Boolean(rk.isTv),
+    power: rk.power || "unknown",
+    app: rk.app || "",
+    appId: rk.appId || "",
+    appCount: (rk.apps || []).length,
+    keysSent: rk.keysSent || 0,
+    error: rk.connected ? "" : (rk.error || "Roku is off or unreachable"),
+    apps: rk.apps || [],
+  };
+}
+
+function handleRokuPairStart(res, params) {
+  const host = normalizeRokuHost(params.host || "");
+  if (!host) {
+    sendJson(res, 200, { ok: false, error: "Enter the Roku's IPv4 address, such as 192.168.1.40." });
+    return;
+  }
+  const macRes = normalizeRokuMac(params.mac ?? "");
+  if (macRes.error) {
+    sendJson(res, 200, { ok: false, error: macRes.error });
+    return;
+  }
+  const name = String(params.name || "Roku").trim();
+  if (host === "192.168.1.99") {
+    simRoku.pair = {
+      state: "failed", tvId: "", host, name, paired: false,
+      error: `The Roku at ${host} isn't answering. Check it is on, on the same network as the hub, and the address is right.`,
+    };
+    sendJson(res, 200, { ok: true, state: "connecting", tvId: "", host, name, paired: false, error: "" });
+    return;
+  }
+  let rk = [...simRoku.roks.values()].find((t) => t.host === host) || null;
+  if (!rk) {
+    rk = {
+      id: makeRokuId(simRoku.roks.keys()),
+      name,
+      host,
+      mac: macRes.mac || "B0:A7:37:96:4D:FB",
+      serial: "1GU48T017973",
+      vendor: "Roku",
+      model: "Roku Ultra",
+      isTv: false,
+      power: "on",
+      app: "Netflix",
+      appId: "12",
+      connected: true,
+      keysSent: 0,
+      apps: ROKU_DEFAULT_APPS.map((a) => ({ ...a })),
+    };
+    simRoku.roks.set(rk.id, rk);
+  } else {
+    rk.name = name || rk.name;
+    rk.host = host;
+    if (macRes.mac) rk.mac = macRes.mac;
+    rk.connected = true;
+    rk.apps = ROKU_DEFAULT_APPS.map((a) => ({ ...a }));
+  }
+  simRoku.pair = { state: "paired", tvId: rk.id, host, name: rk.name, paired: true, error: "" };
+  sendJson(res, 200, { ok: true, state: "connecting", tvId: "", host, name, paired: false, error: "" });
+}
+
+function handleRokuRefresh(res, params) {
+  const id = String(params.id ?? "").trim();
+  const rk = simRoku.roks.get(id);
+  if (!rk) { sendJson(res, 200, { ok: false, error: "No such Roku device." }); return; }
+  if (!rk.connected) { sendJson(res, 200, { ok: false, error: "The Roku isn't answering. Check it is on and on the same network as the hub." }); return; }
+  rk.apps = ROKU_DEFAULT_APPS.map((a) => ({ ...a }));
+  sendJson(res, 200, { ok: true, roku: simRokuPublic(rk) });
+}
+
+function handleRokuDevices(res, params) {
+  const list = Array.isArray(params.devices) ? params.devices : null;
+  if (!list) {
+    sendJson(res, 400, { ok: false, error: "devices must be an array" });
+    return;
+  }
+  const entries = deviceEntries();
+  const owned = new Map(entries.filter(isRokuEntry).map((e) => [rokuIdOf(e), e]));
+  const others = entries.filter((e) => !isRokuEntry(e));
+  const otherNames = new Set(others.map((e) => String(e.Device?.Name ?? "").toLowerCase()));
+  const seenIds = new Set();
+  const seenNames = new Set();
+  const normalized = [];
+  for (const d of list) {
+    const entity = String(d?.entity ?? "");
+    if (!/^roku[0-9a-f]+$/.test(entity)) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: "device needs a Roku id such as roku1a2b3c4d" });
+      return;
+    }
+    if (seenIds.has(entity)) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: `${entity} is listed twice` });
+      return;
+    }
+    seenIds.add(entity);
+    const nameErr = rokuNameProblem(d?.name);
+    if (nameErr) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: nameErr });
+      return;
+    }
+    const name = String(d.name).trim();
+    if (seenNames.has(name.toLowerCase()) || otherNames.has(name.toLowerCase())) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: `another device is already named ${name}` });
+      return;
+    }
+    seenNames.add(name.toLowerCase());
+    let apps = null;
+    if (Array.isArray(d?.apps)) {
+      if (d.apps.length > 96) {
+        sendJson(res, 422, { ok: false, localOnly: true, error: `${entity}: apps must list at most 96 apps` });
+        return;
+      }
+      apps = [];
+      for (const a of d.apps) {
+        const aname = String(a?.name ?? "");
+        const aid = String(a?.id ?? "");
+        if (!/^App [\w][\w _.+-]*$/.test(aname) || aname.length > 48 || !/^[\w-]+$/.test(aid)) {
+          sendJson(res, 422, { ok: false, localOnly: true, error: `${entity}: app needs a name like 'App Netflix' and an app id` });
+          return;
+        }
+        apps.push({ name: aname, value: `app:${aid}` });
+      }
+      if (ROKU_BASE_COMMANDS.length + apps.length > 128) {
+        sendJson(res, 422, { ok: false, localOnly: true, error: `${entity}: too many commands` });
+        return;
+      }
+    }
+    normalized.push({ entity, name, apps });
+  }
+  const result = { ok: true, localOnly: true, added: [], updated: [], removed: [], unchanged: [], devices: [] };
+  const kept = [...others];
+  for (const d of normalized) {
+    let entry = owned.get(d.entity);
+    const id = entry ? entry.Device["Id-"] : nextId([...entries, ...kept].map((e) => e.Device?.["Id-"]), 39000000);
+    const prevApps = entry
+      ? (entry.Commands ?? []).filter((c) => String(c.Name ?? "").startsWith("App ")).map((c) => ({
+          name: c.Name,
+          value: c.Parameters?.find((p) => p.Key === "{c}")?.Value || c.Name,
+        }))
+      : [];
+    const apps = d.apps ?? prevApps;
+    const cmds = ROKU_BASE_COMMANDS.map((n, i) => ({
+      Name: n, "Id-": id * 100 + i + 1, TransportType: 64, KeyCode: "", Raw: null,
+      Parameters: [{ Key: "{c}", Value: n }], IsLearned: false,
+    }));
+    const have = new Set(ROKU_BASE_COMMANDS.map((n) => n.toLowerCase()));
+    for (const a of apps) {
+      if (!have.has(a.name.toLowerCase())) {
+        cmds.push({
+          Name: a.name, "Id-": id * 100 + cmds.length + 1, TransportType: 64, KeyCode: "", Raw: null,
+          Parameters: [{ Key: "{c}", Value: a.value }], IsLearned: false,
+        });
+        have.add(a.name.toLowerCase());
+      }
+    }
+    const press = (irCommandName) => [{ __type: "IRPressAction", IRCommandName: irCommandName, Order: 0, Duration: null, ActionId: 0 }];
+    const powerFeature = {
+      __type: "PowerFeature", "DeviceId-": id, Id: 0, State: 1, PowerTypeId: 1,
+      PowerOnActions: press("PowerOn"),
+      PowerOffActions: press("PowerOff"),
+      PowerToggleActions: [],
+      PowerOnDelay: 0, DefaultPowerOnDelay: 0, IsPowerAlwaysOn: false, IsPoweredOnBetweenActivities: false,
+    };
+    const inputFeature = {
+      __type: "InputFeature", "DeviceId-": id, Id: 0, State: 1, InputType: 1, InputDelay: 0,
+      Inputs: ROKU_DEFAULT_INPUTS.map((inp, idx) => ({
+        InputName: inp.name, InputOrder: idx,
+        Actions: [{ __type: "IRPressAction", IRCommandName: inp.command, Order: 0, Duration: null, ActionId: 0 }],
+      })),
+    };
+    const tokens = { Parameters: [{ Key: "{d}", Value: d.entity }] };
+    const nextEntry = {
+      Device: {
+        "Id-": id, Name: d.name, Manufacturer: "Roku", Model: "Roku",
+        DeviceTypeDisplayName: "Television", DeviceType: 1, Transport: 64, Icon: 1,
+        Tokens: tokens,
+        AutoDetectedDevice: { Id: `melodious-roku-${id}` },
+      },
+      Commands: cmds,
+      DeviceFeatures: [powerFeature, inputFeature],
+    };
+    if (!entry) result.added.push(d.name);
+    else result.updated.push(d.name);
+    kept.push(nextEntry);
+    result.devices.push({ entity: d.entity, deviceId: String(id), name: d.name });
+  }
+  for (const [token, entry] of owned) {
+    if (!seenIds.has(token)) result.removed.push(entry.Device.Name);
+  }
+  if (!params.dryRun) {
+    state.deviceList.DevicesWithFeatures = kept;
+    state.revision = newRevision();
+  }
+  result.changed = result.added.length > 0 || result.updated.length > 0 || result.removed.length > 0;
+  logEvent({ type: "roku-devices", ...result });
+  sendJson(res, 200, result);
+}
+
 // DevicesWithFeatures as the array the hub appends to.
 function deviceEntries() {
   if (!Array.isArray(state.deviceList.DevicesWithFeatures)) state.deviceList.DevicesWithFeatures = [];
@@ -3293,7 +3538,7 @@ function hasCommand(entry, name) {
 function isHaDeviceEntry(entry) {
   const autoId = String(entry?.Device?.AutoDetectedDevice?.Id ?? "");
   if (autoId.startsWith("melodious-androidtv-") || autoId.startsWith("melodious-switch2-") ||
-      autoId.startsWith("melodious-webos-") || autoId.startsWith("melodious-bt-")) return false;
+      autoId.startsWith("melodious-webos-") || autoId.startsWith("melodious-roku-") || autoId.startsWith("melodious-bt-")) return false;
   if (autoId.startsWith("melodious-ha-")) return true;
   return String(entry?.Device?.Manufacturer ?? "").toLowerCase().includes("home assistant");
 }
@@ -4059,6 +4304,8 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/androidtv/inputs", "POST /api/androidtv/try",
   "POST /api/webos/devices", "POST /api/webos/save", "POST /api/webos/pair-start", "POST /api/webos/pair-cancel",
   "POST /api/webos/refresh", "POST /api/webos/forget",
+  "POST /api/roku/devices", "POST /api/roku/pair-start", "POST /api/roku/pair-cancel",
+  "POST /api/roku/refresh", "POST /api/roku/forget", "POST /api/roku/rename",
   // Home-control devices added in the Logitech app.
   "POST /api/home-control/remove", "POST /api/home-control/restore",
 ]);
@@ -4581,6 +4828,46 @@ async function handleApi(req, res, pathname, url) {
     case "POST /api/webos/cmd":
       handleWebOsCmd(res, params);
       return;
+    case "POST /api/roku/devices":
+      handleRokuDevices(res, params);
+      return;
+    case "GET /api/roku/status":
+      sendJson(res, 200, { ok: true, version: "1.0.0", roks: [...simRoku.roks.values()].map(simRokuPublic) });
+      return;
+    case "GET /api/roku/discover": {
+      const pairedFor = (host) => [...simRoku.roks.values()].find((t) => t.host === host)?.id || "";
+      sendJson(res, 200, {
+        ok: true, searching: false,
+        found: [
+          { name: "Roku …7973", host: "192.168.1.40", serial: "1GU48T017973", paired: pairedFor("192.168.1.40") },
+          { name: "Roku TV (TCL)", host: "192.168.1.41", serial: "P0A070000007", paired: pairedFor("192.168.1.41") },
+        ],
+      });
+      return;
+    }
+    case "POST /api/roku/pair-start":
+      handleRokuPairStart(res, params);
+      return;
+    case "GET /api/roku/pair-status":
+      sendJson(res, 200, { ok: true, ...simRoku.pair });
+      return;
+    case "POST /api/roku/pair-cancel":
+      simRoku.pair = { state: "idle", tvId: "", host: "", name: "", paired: false, error: "" };
+      sendJson(res, 200, { ok: true, ...simRoku.pair });
+      return;
+    case "POST /api/roku/refresh":
+      handleRokuRefresh(res, params);
+      return;
+    case "POST /api/roku/forget":
+      simRoku.roks.delete(String(params.id ?? ""));
+      sendJson(res, 200, { ok: true });
+      return;
+    case "POST /api/roku/rename": {
+      const rk = simRoku.roks.get(String(params.id ?? ""));
+      if (rk && params.name) rk.name = String(params.name);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
     case "GET /api/remotes":
       sendJson(res, 200, simPairing
         ? { ok: true, pairing: true }

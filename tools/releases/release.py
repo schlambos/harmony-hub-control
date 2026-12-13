@@ -82,6 +82,7 @@ HUB_FILES = {
     # RAM staging folder and runs bundled_plugins.sh; nothing keeps a copy on flash.
     "payload/plugins/com.melodious.webos.stamp": ("/data/codex/plugins/bundled/com.melodious.webos.stamp", "644", 3),
     "payload/plugins/com.melodious.androidtv.stamp": ("/data/codex/plugins/bundled/com.melodious.androidtv.stamp", "644", 3),
+    "payload/plugins/com.melodious.roku.stamp": ("/data/codex/plugins/bundled/com.melodious.roku.stamp", "644", 3),
     "payload/plugins/com.melodious.samsung.stamp": ("/data/codex/plugins/bundled/com.melodious.samsung.stamp", "644", 3),
     "payload/plugins/com.melodious.firetv.stamp": ("/data/codex/plugins/bundled/com.melodious.firetv.stamp", "644", 3),
     "payload/plugins/com.melodious.denon.stamp": ("/data/codex/plugins/bundled/com.melodious.denon.stamp", "644", 3),
@@ -106,6 +107,7 @@ HUB_INSTALLER_HELPERS = {"payload/helpers/codex_flash_free"}
 # plugin-service --ensure through bundled_plugins.sh, never installed as files.
 HUB_PLUGIN_PACKAGES = {"payload/plugins/com.melodious.webos.mpk",
                         "payload/plugins/com.melodious.androidtv.mpk",
+                        "payload/plugins/com.melodious.roku.mpk",
                         "payload/plugins/com.melodious.samsung.mpk",
                         "payload/plugins/com.melodious.firetv.mpk",
                         "payload/plugins/com.melodious.denon.mpk",

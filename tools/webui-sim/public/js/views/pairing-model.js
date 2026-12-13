@@ -20,6 +20,7 @@ function transportHas(value, bit) {
 export const PAIRING_KINDS = Object.freeze({
   androidtv: { label: "Network TV", canPair: true },
   webos: { label: "LG webOS", canPair: true },
+  roku: { label: "Roku", canPair: true },
   "bt-keyboard": { label: "Bluetooth keyboard", canPair: false, where: "#bluetooth", whereLabel: "Bluetooth page" },
   "ip-register": { label: "IP control", canPair: true },
   bluetooth: { label: "Bluetooth", canPair: true },
@@ -34,6 +35,7 @@ export function pairingKindOf(entry) {
   const autoId = String(device.AutoDetectedDevice?.Id ?? "");
   if (autoId.startsWith(ANDROIDTV_TAG)) return "androidtv";
   if (autoId.startsWith("melodious-webos-")) return "webos";
+  if (autoId.startsWith("melodious-roku-")) return "roku";
   if (autoId.startsWith("melodious-bt-")) return "bt-keyboard";
   if (autoId.startsWith("melodious-")) return "";
   const template = device.RegisterSection;

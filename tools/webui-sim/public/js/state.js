@@ -455,6 +455,7 @@ export function devices() {
       isAndroidTv: autoId.startsWith("melodious-androidtv-"),
       isSwitch2: autoId.startsWith("melodious-switch2-"),
       isWebOs: autoId.startsWith("melodious-webos-"),
+      isRoku: autoId.startsWith("melodious-roku-"),
       isSamsungTv: autoId.startsWith("melodious-plugin-com.melodious.samsung:"),
       isHa,
       // Any other IP device: stock network control (a Sony TV, a Roku …).

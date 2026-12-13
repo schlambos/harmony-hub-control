@@ -45,6 +45,8 @@
     "js/views/remote.js",
     "js/views/restrictions-model.js",
     "js/views/restrictions-sheet.js",
+    "js/views/roku-model.js",
+    "js/views/roku-sheet.js",
     "js/views/samsung-model.js",
     "js/views/samsung-sheet.js",
     "js/views/screen-icon-art.js",

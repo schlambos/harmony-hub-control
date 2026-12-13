@@ -264,6 +264,7 @@ internal fun transportBadgeLabel(device: HubDevice): String = when {
     device.isSwitch2Wake -> "BLE Wake"
     device.isBluetoothHid || device.isHubBluetooth -> "Bluetooth"
     device.isWebOsTv -> "LG webOS"
+    device.isRokuTv -> "Roku"
     device.isSamsungTv -> "Samsung TV"
     device.isFireTv -> "Fire TV"
     device.isDenonReceiver -> "Denon"
@@ -553,6 +554,14 @@ private fun CommandsList(
             } else if (device.isWebOsTv) {
                 Text(
                     "LG webOS TV — commands run directly over your LAN (Power On uses Wake-on-LAN when a MAC is configured). Add or re-pair LG webOS TVs from the Web or Desktop app. Experimental: known to have problems on some newer LG TVs.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                )
+            } else if (device.isRokuTv) {
+                Text(
+                    "Roku — commands run directly over your LAN, including one command per installed app (Power On wakes a Roku TV over the network when needed). Add Rokus from the Web or Desktop app; on the Roku, \"Control by mobile apps\" must be on (Settings > System > Advanced system settings).",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -311,6 +311,30 @@ static void handle_client(int client) {
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/webos/forget") == 0) {
         if (request_same_origin_json(&req)) render_webos_proxy(client, &req, "POST", "/forget");
         else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/roku/devices") == 0) {
+        if (request_same_origin_json(&req)) render_roku_devices_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/roku/status") == 0) {
+        render_roku_proxy(client, &req, "GET", "/status");
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/roku/discover") == 0) {
+        render_roku_proxy(client, &req, "GET", "/discover");
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/roku/pair-start") == 0) {
+        if (request_same_origin_json(&req)) render_roku_proxy(client, &req, "POST", "/pair/start");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/roku/pair-status") == 0) {
+        render_roku_proxy(client, &req, "GET", "/pair/status");
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/roku/pair-cancel") == 0) {
+        if (request_same_origin_json(&req)) render_roku_proxy(client, &req, "POST", "/pair/cancel");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/roku/refresh") == 0) {
+        if (request_same_origin_json(&req)) render_roku_proxy(client, &req, "POST", "/refresh");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/roku/forget") == 0) {
+        if (request_same_origin_json(&req)) render_roku_proxy(client, &req, "POST", "/forget");
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/roku/rename") == 0) {
+        if (request_same_origin_json(&req)) render_roku_proxy(client, &req, "POST", "/rename");
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/samsung/cmd") == 0) {
         if (request_same_origin_json(&req)) render_samsung_proxy(client, &req, "POST", "/cmd");
         else send_cross_site_refused(client);

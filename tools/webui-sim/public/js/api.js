@@ -652,6 +652,41 @@ export function saveWebOsDevices({ devices, dryRun = false }) {
   return request("/api/webos/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+/* -- Rokus (com.melodious.roku plugin, proxied by codex_webui) ---------------- */
+
+export function getRokuStatus() {
+  return request("/api/roku/status");
+}
+
+export function discoverRokus() {
+  return request("/api/roku/discover");
+}
+
+export function startRokuPairing(body) {
+  return request("/api/roku/pair-start", { method: "POST", body });
+}
+
+export function getRokuPairStatus() {
+  return request("/api/roku/pair-status");
+}
+
+export function cancelRokuPairing() {
+  return request("/api/roku/pair-cancel", { method: "POST", body: {} });
+}
+
+export function refreshRokuApps({ id }) {
+  return request("/api/roku/refresh", { method: "POST", body: { id } });
+}
+
+export function forgetRoku({ id }) {
+  return request("/api/roku/forget", { method: "POST", body: { id } });
+}
+
+/** The hub's whole set of Roku devices (codexactivity CommitRokuDevices). */
+export function saveRokuDevices({ devices, dryRun = false }) {
+  return request("/api/roku/devices", { method: "POST", body: { devices, dryRun } });
+}
+
 /* -- Samsung Tizen TVs (com.melodious.samsung plugin, proxied by codex_webui) - */
 
 export function getSamsungStatus() {

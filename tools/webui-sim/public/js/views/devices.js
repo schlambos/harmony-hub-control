@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetDenon, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDenonStatus, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshDenon, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDenonDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveHeosDevices, saveSwitch2Devices, saveWebOsDevices, forgetSamsungTv, getSamsungStatus, refreshSamsungTv } from "../api.js";
+import { forgetRoku, forgetSamsungTv, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getRokuStatus, getSamsungStatus, getWebOsStatus, postApiForm, postHubForm, refreshRokuApps, refreshSamsungTv, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveRokuDevices, saveSwitch2Devices, saveWebOsDevices, forgetDenon, getDenonStatus, refreshDenon, saveDenonDevices, saveHeosDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -43,6 +43,8 @@ import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdOf, webOsInputsFromTv, webOsStatusText } from "./webos-model.js";
 import { denonAvrDeviceSet, denonConfigOf, denonFavouritesFromDevice, denonHeosDeviceSet, denonIdOf, denonInputsFromDevice, denonStatusText, isDenonDevice } from "./denon-model.js";
 import { openWebOsSheet } from "./webos-sheet.js";
+import { isRokuDevice, rokuAppsFromRoku, rokuConfigOf, rokuDeviceSet, rokuIdOf, rokuStatusText } from "./roku-model.js";
+import { openRokuSheet } from "./roku-sheet.js";
 import { isSamsungDevice, samsungIdOf, samsungStatusText } from "./samsung-model.js";
 import { openSamsungSheet } from "./samsung-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
@@ -413,8 +415,8 @@ export function createDevicesView(section) {
     // Network TV, Switch 2 wake, hub Bluetooth keyboard and Home Assistant
     // commands are owned by their writers: no per-command Edit or Delete
     // (those go through the IR endpoints).
-    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) && !isDenonDevice(device) &&
-      !isSamsungDevice(device) && !isHubBtEntry(device.entry) && !isHaDevice(device);
+    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) && !isRokuDevice(device) && !isDenonDevice(device) && !isSamsungDevice(device) &&
+      !isHubBtEntry(device.entry) && !isHaDevice(device);
     const list = device.commands
       .map((c, i) => ({ c, i }))
       .filter(({ c }) => !q || c.name.toLowerCase().includes(q));
@@ -474,18 +476,22 @@ export function createDevicesView(section) {
     const haStrip = haStateStripMarkup([device], hub.state.haState, { single: true });
     const androidtv = isAndroidTvDevice(device);
     const webos = isWebOsDevice(device);
+    const roku = isRokuDevice(device);
     const denon = isDenonDevice(device);
     const samsung = isSamsungDevice(device);
     const switch2 = isSwitch2Device(device);
     const ha = isHaDevice(device);
     const s2cfg = switch2 ? switch2ConfigOf(device) : null;
     const webosCfg = webos ? webOsConfigOf(device) : null;
+    const rokuCfg = roku ? rokuConfigOf(device) : null;
     const denonCfg = denon ? denonConfigOf(device) : null;
     const pairKind = pairingKindOf(device.entry);
     const androidTvLine = androidtv
       ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-androidtv-status>Network TV · checking the connection…</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="pair-again" aria-haspopup="dialog">Pair again…</button></div></div>`
       : webos
         ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-webos-status>LG webOS · ${escapeHtml(webOsStatusText(null, webosCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="webos-edit">${webosCfg?.paired ? "Pair / Edit" : "Pair with TV"}</button><button type="button" class="btn btn-text" data-act="webos-refresh">Refresh inputs &amp; apps</button></div></div>`
+        : roku
+          ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-roku-status>Roku · ${escapeHtml(rokuStatusText(null, rokuCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="roku-edit">Edit details</button><button type="button" class="btn btn-text" data-act="roku-refresh">Refresh apps</button></div></div>`
         : denon
           ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-denon-status>${denonCfg?.kind === "heos" ? "HEOS" : "Denon"} · ${escapeHtml(denonStatusText(null, denonCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-text" data-act="denon-refresh">Refresh ${denonCfg?.kind === "heos" ? "favourites" : "inputs"}</button></div></div>`
         : samsung
@@ -501,6 +507,8 @@ export function createDevicesView(section) {
         ? `<p class="list-note">These commands come with the Bluetooth keyboard target; the hub sends them as Bluetooth keys. Manage it on the Bluetooth page.</p>`
       : webos
         ? `<p class="list-note">Commands are sent directly to your LG webOS TV over the LAN (Power On uses Wake-on-LAN when a MAC is configured).</p>`
+        : roku
+          ? `<p class="list-note">Commands are sent directly to your Roku over the LAN; app commands launch installed apps.</p>`
         : denon
           ? `<p class="list-note">Commands are sent directly to your ${denonCfg?.kind === "heos" ? "HEOS player" : "receiver"} over the LAN${denonCfg?.kind === "heos" ? "; a HEOS player has no discrete power, so Play wakes it and Stop ends an activity" : ""}.</p>`
         : samsung
@@ -549,10 +557,11 @@ export function createDevicesView(section) {
     showTrackedInput(device);
     if (androidtv) showAndroidTvStatus(device);
     else if (webos) showWebOsStatus(device);
+    else if (roku) showRokuStatus(device);
     else if (denon) showDenonStatus(device);
     else if (samsung) showSamsungStatus(device);
     else stopAndroidTvStatus();
-    if (pairKind && !androidtv && !webos && !denon && !samsung) showPairingStatus(device, pairKind);
+    if (pairKind && !androidtv && !webos && !roku && !denon && !samsung) showPairingStatus(device, pairKind);
     const side = root.querySelector(".remote-side");
     if (side) wireMoreKeys(side, { source: panelSource, send: sendAction, keyEvents: false });
   }
@@ -657,6 +666,59 @@ export function createDevicesView(section) {
       tvStatusTimer = setTimeout(tick, TV_STATUS_REFRESH_MS);
     };
     tick();
+  }
+
+  function showRokuStatus(d) {
+    stopAndroidTvStatus();
+    const run = tvStatusRun;
+    const line = root.querySelector("[data-roku-status]");
+    const cfg = rokuConfigOf(d);
+    const live = () => run === tvStatusRun && line?.isConnected && !section.hidden;
+    const tick = async () => {
+      if (!live()) return;
+      if (!document.hidden) {
+        let text;
+        try {
+          const st = await getRokuStatus();
+          const found = (st.roks ?? []).find((t) => t.id === rokuIdOf(d));
+          text = rokuStatusText(found, cfg);
+        } catch (error) {
+          text = error.message || "The hub's Roku plugin didn't answer.";
+        }
+        if (!live()) return;
+        const next = `Roku · ${text}`;
+        if (line.textContent !== next) line.textContent = next;
+      }
+      tvStatusTimer = setTimeout(tick, TV_STATUS_REFRESH_MS);
+    };
+    tick();
+  }
+
+  async function refreshRokuDevice(d) {
+    const id = rokuIdOf(d);
+    if (!id) return;
+    snackbar(`Refreshing the app list from ${d.name}…`);
+    try {
+      const res = await refreshRokuApps({ id });
+      if (!res?.ok) throw new Error(res?.error || "Could not refresh the app list.");
+      const rk = res.roku;
+      const cfg = rokuConfigOf(d);
+      const apps = rokuAppsFromRoku(rk);
+      const config = await getConfig();
+      await saveRokuDevices(rokuDeviceSet(config, {
+        add: {
+          entity: id,
+          name: cfg.name,
+          ...(rk?.host ? { host: rk.host } : {}),
+          ...(rk?.mac ? { mac: rk.mac } : {}),
+          ...(apps.length ? { apps } : {}),
+        },
+      }));
+      await hub.refreshConfig();
+      snackbar(`Updated ${d.name} (${apps.length} app${apps.length === 1 ? "" : "s"})`);
+    } catch (error) {
+      snackbar(error.message || "Could not refresh the app list.", { error: true });
+    }
   }
 
   async function refreshWebOsDevice(d) {
@@ -935,6 +997,8 @@ export function createDevicesView(section) {
           await saveAndroidTvDevices(androidTvDeviceSet(config, { remove: androidTvIdOf(d) }));
         } else if (isWebOsDevice(d)) {
           await saveWebOsDevices(webOsDeviceSet(config, { remove: webOsIdOf(d) }));
+        } else if (isRokuDevice(d)) {
+          await saveRokuDevices(rokuDeviceSet(config, { remove: rokuIdOf(d) }));
         } else if (isSwitch2Device(d)) {
           await saveSwitch2Devices(switch2DeviceSet(config, { remove: switch2IdOf(d) }));
         } else if (isHubBtEntry(d.entry)) {
@@ -964,6 +1028,8 @@ export function createDevicesView(section) {
         ? await forgetTv({ id: androidTvIdOf(d) }).then(() => null, (error) => error)
         : isWebOsDevice(d)
           ? await forgetWebOsTv({ id: webOsIdOf(d) }).then(() => null, (error) => error)
+          : isRokuDevice(d)
+            ? await forgetRoku({ id: rokuIdOf(d) }).then(() => null, (error) => error)
           : isDenonDevice(d)
             ? await forgetDenon({ id: denonIdOf(d) }).then(() => null, (error) => error)
             : null;
@@ -1349,6 +1415,8 @@ export function createDevicesView(section) {
               ? openSwitch2Sheet({ device: d })
               : isWebOsDevice(d)
                 ? openWebOsSheet({ device: d })
+                : isRokuDevice(d)
+                  ? openRokuSheet({ device: d })
                 : isSamsungDevice(d)
                   ? openSamsungSheet({ device: d })
                   : openDeviceSheet({ device: d }),
@@ -1444,7 +1512,7 @@ export function createDevicesView(section) {
     }
     const menuBtn = event.target.closest("[data-cmd-menu]");
     if (menuBtn) {
-      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isDenonDevice(device) || isSamsungDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
+      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isRokuDevice(device) || isDenonDevice(device) || isSamsungDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
       const c = device.commands[Number(menuBtn.dataset.cmdMenu)];
       if (c) openCommandMenu(menuBtn, c);
       return;
@@ -1460,6 +1528,7 @@ export function createDevicesView(section) {
     else if (act === "learn") track(openLearnSheet({ device }), "[data-act='learn']");
     else if (act === "import") track(openImportSheet({ device }), "[data-act='import']");
     else if (act === "webos-edit") track(openWebOsSheet({ device }), "[data-act='webos-edit']");
+    else if (act === "roku-edit") track(openRokuSheet({ device }), "[data-act='roku-edit']");
     else if (act === "samsung-edit") track(openSamsungSheet({ device }), "[data-act='samsung-edit']");
     else if (act === "pair-again") {
       const opened = openPairingSheet({
@@ -1472,6 +1541,7 @@ export function createDevicesView(section) {
       if (opened) track(opened, "[data-act='pair-again']");
     }
     else if (act === "webos-refresh") refreshWebOsDevice(device);
+    else if (act === "roku-refresh") refreshRokuDevice(device);
     else if (act === "denon-refresh") refreshDenonDevice(device);
     else if (act === "samsung-refresh") refreshSamsungDevice(device);
   });
