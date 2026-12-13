@@ -1359,3 +1359,71 @@ test("remote background upload works under the desktop CSP", { timeout: 240_000 
     }
   }
 });
+
+// #560: "Save to hub" in the Advanced editor did nothing under the desktop
+// shell. The sim fixture's activities reference devices its truncated
+// DeviceList omits, which is exactly the real-world shape (a role/button
+// for a device the Hub no longer has): reconcile now repairs those
+// references, and Save must POST and advance the Hub revision over the
+// real melodious://app scheme and its CSP.
+test("Advanced editor Save works under the desktop CSP (#560)", { timeout: 120_000 }, async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-e2e-560-"));
+  const saveSimPort = SIM_PORT + 21;
+  const simProc = spawn(
+    process.execPath,
+    [path.join(REPO_ROOT, "tools/webui-sim/server.mjs")],
+    {
+      env: { ...process.env, PORT: String(saveSimPort) },
+      stdio: "ignore",
+    }
+  );
+  let electronApp = null;
+  const revisionOf = async () =>
+    (await (await fetch(`http://127.0.0.1:${saveSimPort}/api/activity-config`)).json()).revision;
+  try {
+    await waitForHttp(`http://127.0.0.1:${saveSimPort}/api/system-status`);
+    const before = await revisionOf();
+    electronApp = await electron.launch({
+      args: [DESKTOP_DIR],
+      env: {
+        ...process.env,
+        MELODIOUS_E2E: "1",
+        MELODIOUS_USER_DATA_DIR: userDataDir,
+        MELODIOUS_INITIAL_HOST: "127.0.0.1",
+        MELODIOUS_INITIAL_PORT: String(saveSimPort),
+      },
+    });
+    const page = await electronApp.firstWindow();
+    const consoleErrors = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    await page.waitForSelector("#view-remote:not([hidden])", { timeout: 15000 });
+    await page.evaluate(() => { window.location.hash = "#editor"; });
+    await page.waitForSelector("#activitySave", { timeout: 15000 });
+    await page.waitForFunction(
+      () => Boolean(document.getElementById("activitySave")?.offsetParent),
+      null,
+      { timeout: 15000 }
+    );
+    await page.click("#activitySave");
+    await page.waitForFunction(
+      (rev) => document.querySelector("#activityNotice")?.textContent.includes("persisted all three"),
+      before,
+      { timeout: 30000 }
+    );
+    const after = await revisionOf();
+    assert.notEqual(after, before, "Save in the Advanced editor advances the Hub revision");
+    assert.deepEqual(
+      consoleErrors.filter((t) => /Content Security Policy/.test(t)),
+      [],
+      "no request was blocked by the desktop CSP"
+    );
+  } finally {
+    if (electronApp) {
+      await electronApp.close().catch(() => {});
+    }
+    simProc.kill();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+});

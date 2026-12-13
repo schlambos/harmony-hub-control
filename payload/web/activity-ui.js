@@ -805,6 +805,53 @@
     return cleared;
   }
 
+  // A role (or a button's device command) that names a device the Hub no
+  // longer has can never run. Left in place it only blocks every Save with
+  // "references unavailable device" (#560), so reconcile drops it and the
+  // repair notice says so, like the stale maps it already removes.
+  function clearUnavailableDeviceReferences(currentDeviceIds) {
+    const removedRoles = [];
+    activities().forEach((activity) => {
+      if (!Array.isArray(activity.Roles)) return;
+      const kept = activity.Roles.filter((role) => {
+        const deviceId = text(role && role["DeviceId-"]);
+        if (!deviceId || currentDeviceIds.has(deviceId)) return true;
+        removedRoles.push({
+          activityId: objectId(activity),
+          activityName: activityName(activity),
+          deviceId,
+          roleType: text(role && role.__type)
+        });
+        return false;
+      });
+      if (kept.length !== activity.Roles.length) {
+        activity.Roles = kept;
+        if (Object.prototype.hasOwnProperty.call(activity, "DateModified")) {
+          activity.DateModified = harmonyDate();
+        }
+      }
+    });
+    const clearedActions = [];
+    buttonMaps().forEach((map) => {
+      let mapChanged = false;
+      if (!map || !Array.isArray(map.Buttons)) return;
+      map.Buttons.forEach((button) => {
+        ACTION_FIELDS.forEach((field) => {
+          const action = button && button[field];
+          const deviceId = text(action && action["DeviceId-"]);
+          if (!deviceId || currentDeviceIds.has(deviceId)) return;
+          clearedActions.push({ map, button, field, deviceId });
+          button[field] = null;
+          mapChanged = true;
+        });
+      });
+      if (mapChanged && Object.prototype.hasOwnProperty.call(map, "DateModified")) {
+        map.DateModified = harmonyDate();
+      }
+    });
+    return { removedRoles, clearedActions };
+  }
+
   // A persisted map without a ButtonMapId-, or a button with ButtonId 0 or
   // ButtonState 0, stops the paired remote from transmitting.
   function repairActivityMapIdentities() {
@@ -897,12 +944,15 @@
         correctedButtonStates: 0,
         prunedActionlessButtons: 0,
         clearedSequenceActions: [],
-        carriedSequences: 0
+        carriedSequences: 0,
+        removedDeviceRoles: [],
+        clearedDeviceActions: []
       };
     }
     const ids = new Set(activities().map((activity) => objectId(activity)).filter(Boolean));
     const currentDeviceIds = new Set(devices().map((device) => device.id));
     const createdKeyboardRoles = ensureBluetoothKeyboardRoles();
+    const unavailableDevices = clearUnavailableDeviceReferences(currentDeviceIds);
     const keyboardDevicesByActivity = new Map(activities().map((activity) => [
       objectId(activity),
       new Set((Array.isArray(activity.Roles) ? activity.Roles : [])
@@ -1030,7 +1080,9 @@
         prunedActionlessButtons > 0 ||
         sequenceRepair.cleared.length > 0 ||
         sequenceRepair.carried > 0 ||
-        identityRepair.repairedMaps > 0,
+        identityRepair.repairedMaps > 0 ||
+        unavailableDevices.removedRoles.length > 0 ||
+        unavailableDevices.clearedActions.length > 0,
       removed,
       created,
       removedFunctions,
@@ -1047,7 +1099,9 @@
       correctedButtonStates: identityRepair.correctedButtonStates,
       prunedActionlessButtons,
       clearedSequenceActions: sequenceRepair.cleared,
-      carriedSequences: sequenceRepair.carried
+      carriedSequences: sequenceRepair.carried,
+      removedDeviceRoles: unavailableDevices.removedRoles,
+      clearedDeviceActions: unavailableDevices.clearedActions
     };
   }
 
@@ -1202,6 +1256,15 @@
         const allocatedButtonIds = repair.allocatedButtonIds;
         const correctedButtonStates = repair.correctedButtonStates;
         const prunedActionlessButtons = repair.prunedActionlessButtons;
+        const removedDeviceRoles = repair.removedDeviceRoles || [];
+        const clearedDeviceActions = repair.clearedDeviceActions || [];
+        const unavailableNote =
+          (removedDeviceRoles.length
+            ? ` Dropped ${removedDeviceRoles.length} device role${removedDeviceRoles.length === 1 ? "" : "s"} for devices the Hub no longer has (${removedDeviceRoles.map((entry) => `${entry.activityName} → device ${entry.deviceId}`).join(", ")}), which would otherwise block every save.`
+            : "") +
+          (clearedDeviceActions.length
+            ? ` Cleared ${clearedDeviceActions.length} button assignment${clearedDeviceActions.length === 1 ? "" : "s"} that sent commands to devices the Hub no longer has.`
+            : "");
         const clearedSequences = repair.clearedSequenceActions.map((entry) =>
           `${entry.button || "a button"} on ${entry.map} (sequence ${entry.sequenceId})`
         );
@@ -1209,7 +1272,7 @@
           ? ` Cleared ${clearedSequences.length} press${clearedSequences.length === 1 ? "" : "es"} that ran a sequence the Hub doesn't have, so the button did nothing: ${clearedSequences.join(", ")}.`
           : "";
         markNotice(
-          `Recovered an inconsistent Harmony graph: removed ${removed} stale button map${removed === 1 ? "" : "s"}, cleared ${clearedActions} stale activity shortcut${clearedActions === 1 ? "" : "s"}, corrected ${repairedIdentifiers} remote menu identifier${repairedIdentifiers === 1 ? "" : "s"}, added ${createdKeyboardRoles} Bluetooth keyboard role${createdKeyboardRoles === 1 ? "" : "s"}, routed ${routedButtonActions} missing remote action${routedButtonActions === 1 ? "" : "s"}, created ${createdKeyboardHidMaps} keyboard HID map${createdKeyboardHidMaps === 1 ? "" : "s"}, removed ${removedKeyboardHidMaps} stale keyboard HID map${removedKeyboardHidMaps === 1 ? "" : "s"}, created ${created} missing remote-surface map${created === 1 ? "" : "s"}, removed ${removedFunctions} stale control map${removedFunctions === 1 ? "" : "s"}, created ${createdFunctions} missing activity control map${createdFunctions === 1 ? "" : "s"}, issued ${allocatedMapIds} activity button map ID${allocatedMapIds === 1 ? "" : "s"} and ${allocatedButtonIds} physical button ID${allocatedButtonIds === 1 ? "" : "s"}, enabled ${correctedButtonStates} remote button${correctedButtonStates === 1 ? "" : "s"}, and dropped ${prunedActionlessButtons} action-less activity button${prunedActionlessButtons === 1 ? "" : "s"} that would leave the paired remote unresponsive.${clearedSequenceNote} Review and save this repair.`,
+          `Recovered an inconsistent Harmony graph: removed ${removed} stale button map${removed === 1 ? "" : "s"}, cleared ${clearedActions} stale activity shortcut${clearedActions === 1 ? "" : "s"}, corrected ${repairedIdentifiers} remote menu identifier${repairedIdentifiers === 1 ? "" : "s"}, added ${createdKeyboardRoles} Bluetooth keyboard role${createdKeyboardRoles === 1 ? "" : "s"}, routed ${routedButtonActions} missing remote action${routedButtonActions === 1 ? "" : "s"}, created ${createdKeyboardHidMaps} keyboard HID map${createdKeyboardHidMaps === 1 ? "" : "s"}, removed ${removedKeyboardHidMaps} stale keyboard HID map${removedKeyboardHidMaps === 1 ? "" : "s"}, created ${created} missing remote-surface map${created === 1 ? "" : "s"}, removed ${removedFunctions} stale control map${removedFunctions === 1 ? "" : "s"}, created ${createdFunctions} missing activity control map${createdFunctions === 1 ? "" : "s"}, issued ${allocatedMapIds} activity button map ID${allocatedMapIds === 1 ? "" : "s"} and ${allocatedButtonIds} physical button ID${allocatedButtonIds === 1 ? "" : "s"}, enabled ${correctedButtonStates} remote button${correctedButtonStates === 1 ? "" : "s"}, and dropped ${prunedActionlessButtons} action-less activity button${prunedActionlessButtons === 1 ? "" : "s"} that would leave the paired remote unresponsive.${unavailableNote}${clearedSequenceNote} Review and save this repair.`,
           "warn"
         );
       } else if (options.afterSave) {
@@ -2514,21 +2577,33 @@
   }
 
   async function saveActivities(syncRemote) {
-    if (!state.config) return;
-    const repair = reconcileActivityMaps();
-    if (repair.changed) {
-      resetIdPool();
-      setDirty(true);
-      renderAll();
-    }
-    try {
-      validateGraph();
-    } catch (error) {
-      markNotice(error.message, "error");
-      return;
-    }
+    // A Save that cannot proceed must say why where the user is looking —
+    // the notice at the top of the page is easy to miss from the save bar,
+    // and a throw before the fetch used to vanish entirely (#560).
     const save = byId("activitySave");
     const saveSync = byId("activitySaveSync");
+    const failSave = (message) => {
+      markNotice(message, "error");
+      setSaveState(message);
+      if (save) save.disabled = false;
+      if (saveSync) saveSync.disabled = false;
+    };
+    if (!state.config) {
+      failSave("Save failed: activity resources are not loaded yet. Reload from the hub, then save again.");
+      return;
+    }
+    try {
+      const repair = reconcileActivityMaps();
+      if (repair.changed) {
+        resetIdPool();
+        setDirty(true);
+        renderAll();
+      }
+      validateGraph();
+    } catch (error) {
+      failSave(`Save failed: ${error && error.message ? error.message : String(error)}`);
+      return;
+    }
     if (save) save.disabled = true;
     if (saveSync) saveSync.disabled = true;
     markNotice(syncRemote
@@ -2566,9 +2641,9 @@
       await loadActivities({ afterSave: true, afterSync: !!syncRemote });
     } catch (error) {
       if (error.status === 409 || (error.response && error.response.revision)) {
-        markNotice("The Hub’s resources changed while this page was open. Reload before making another save.", "warn");
+        failSave("The Hub’s resources changed while this page was open. Reload before making another save.");
       } else {
-        markNotice(`Save failed: ${error.message}`, "error");
+        failSave(`Save failed: ${error && error.message ? error.message : String(error)}`);
       }
     } finally {
       if (save) save.disabled = false;
@@ -2824,6 +2899,7 @@
       composeActivityFunctionMap,
       reconcileActivityMaps,
       clearOrphanedActivityActions,
+      clearUnavailableDeviceReferences,
       removeActivityFromGraph,
       pruneActionlessButtons,
       validateGraph,
