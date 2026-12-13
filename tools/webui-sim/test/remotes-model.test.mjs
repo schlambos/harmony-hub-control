@@ -23,7 +23,9 @@ import {
   diagnosticsPollDelay,
   diagnosticsReportFilename,
   diagnosticsRepair,
+  diagnosticsDoctorLog,
   diagnosticsVerdict,
+  CRADLE_SEQUENCE,
   maskLine,
   keyComparison,
   pairOutcome,
@@ -529,6 +531,24 @@ describe("first sync guidance", () => {
     assert.match(ACCOUNT_CONFLICT_STEP, /pair it again/);
   });
 
+  it("tries the cradle before a factory reset for an account conflict (#380)", () => {
+    assert.ok(ACCOUNT_CONFLICT_STEP.indexOf("lift it off") < ACCOUNT_CONFLICT_STEP.indexOf("factory-reset"));
+  });
+
+  it("the cradle order is the same in the web app, the desktop app and Android (#422, #402)", () => {
+    assert.equal(CRADLE_SEQUENCE.length, 4);
+    assert.match(CRADLE_SEQUENCE[0], /Menu and Mute/);
+    assert.match(CRADLE_SEQUENCE[1], /Lift the remote off/);
+    assert.match(CRADLE_SEQUENCE[2], /Set it back on the cradle/);
+    const root = new URL("../../../", import.meta.url);
+    const android = readFileSync(new URL("Android/app/src/main/kotlin/app/melodious/ScreenRemotePairingHelp.kt", root), "utf8");
+    const desktop = readFileSync(new URL("desktop/src/wizard/flow.js", root), "utf8");
+    for (const step of CRADLE_SEQUENCE) {
+      assert.ok(android.includes(JSON.stringify(step).slice(1, -1)), `Android lacks: ${step}`);
+      assert.ok(desktop.includes(step.replace(/"/g, "&quot;")) || desktop.includes(step), `desktop lacks: ${step}`);
+    }
+  });
+
   it("gives the next step and the firmware note when the remote never asks", () => {
     for (const code of ["never_asked", "stopped_before_sync", "sync_unfinished"]) {
       const guidance = firstSyncGuidance(screenOutcome(), snap(code));
@@ -638,6 +658,19 @@ describe("Repair hub setup (#278)", () => {
 
   it("says it is not offered while the cloud blocker is off, with no steps to press", () => {
     assert.deepEqual(diagnosticsRepair({ kind: "mode2", available: false, reason: "cloud_blocker_off" }), { kind: "mode2", available: false, reason: "cloud_blocker_off" });
+  });
+
+  it("carries the hub doctor's offer (Sprint 3) the same way", () => {
+    const doctor = { kind: "doctor", available: true, rules: ["mode"], steps: ["Set the setup mode to the number 3.", "Restart the hub once."], keeps: "Your remotes are not changed." };
+    assert.deepEqual(diagnosticsRepair(doctor), { kind: "doctor", available: true, backup: "", steps: doctor.steps, keeps: doctor.keeps });
+    assert.deepEqual(diagnosticsRepair({ kind: "doctor", available: false, reason: "cloud_blocker_off" }), { kind: "doctor", available: false, reason: "cloud_blocker_off" });
+  });
+
+  it("lists what the hub doctor changed, as the hub wrote it, newest last", () => {
+    const lines = Array.from({ length: 12 }, (_, i) => `2026-12-13T21:0${i % 10}:00Z mode change ${i}`);
+    assert.deepEqual(diagnosticsDoctorLog({ doctor: lines }), lines.slice(-10));
+    assert.deepEqual(diagnosticsDoctorLog({}), []);
+    assert.deepEqual(diagnosticsDoctorLog({ doctor: "x" }), []);
   });
 
   it("offers nothing for what it does not know, or an offer with no steps", () => {

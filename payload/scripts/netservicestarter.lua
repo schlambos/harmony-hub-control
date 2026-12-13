@@ -1828,11 +1828,127 @@ function offlineSetup.sameValue(a, b)
   return true
 end
 
+-- The hub doctor (Sprint 3): one normaliser for the hub's provisioning state,
+-- run at boot. remote_diag.c reads the same rules (rdiag_doctor_rule) so the
+-- check and the boot can never disagree about what is wrong or what a repair
+-- does. Each rule backs up the file it changes, logs "codex hub doctor:" with
+-- the rule, and never removes an account, a remote or a config. Rules:
+--   mode       provision mode is not the number 3 but the hub holds an
+--              account (cloud-activated or local): 0, 1, 2, 4, the text "3",
+--              or no mode. Back up as preferences.mode<N>.bak (2 keeps its
+--              #278 name preferences.mode2.bak), set the number 3, restart.
+--   session    Context.SetupSession.Type is not 0 (a setup left open), so
+--              stock updateSetUpSession keeps isSetupComplete false: back up
+--              Context as Context.json.doctor.bak, set Type 0, keep the rest.
+--   account    no account id: add hub-local-<remoteId> (the Setup Wizard's
+--              id for a fresh hub), copy as preferences.account.bak, restart.
+--              Runs first, so the mode rule sees the account.
+-- Seeding absent Context/Settings/CapabilityList and the setup flag stays in
+-- ensureMinimalOfflineSetup (it only adds, never replaces). Every rule needs
+-- the cloud blocker on; with it off the diagnostic says to turn it on.
+offlineSetup.DOCTOR_LOG = "/data/codex/hub-doctor.log"
+
+function offlineSetup.doctorNote(rule, text)
+  log.notice("codex hub doctor: " .. rule .. ": " .. text)
+  pcall(function()
+    local f = io.open(offlineSetup.DOCTOR_LOG, "a")
+    if f then
+      f:write(os.date("!%Y-%m-%dT%H:%M:%SZ"), " ", rule, " ", text, "\n")
+      f:close()
+    end
+  end)
+end
+
+-- The mode as the doctor sees it: a label for the backup name, or nil when
+-- the mode is already the number 3 or the hub has no account to put in it.
+function offlineSetup.doctorModeLabel(values)
+  if type(values) ~= "table" then
+    return nil
+  end
+  local mode = values.mode
+  if mode == 3 and type(mode) == "number" then
+    return nil
+  end
+  local account = values.accountId
+  if not (type(account) == "number" or (type(account) == "string" and account ~= "")) then
+    return nil
+  end
+  if type(mode) == "number" and (mode == 0 or mode == 1 or mode == 2 or mode == 4) then
+    return tostring(mode)
+  end
+  if mode == "3" then
+    return "text3"
+  end
+  if mode == nil or mode == json.null then
+    return "unset"
+  end
+  return nil
+end
+
+-- Every rule that changes provision/preferences restarts the hub once: other
+-- tasks read it at start (setup account.lua keeps its own copy).
+function offlineSetup.doctorRestart()
+  if offlineSetup.restartQueued then
+    return
+  end
+  offlineSetup.restartQueued = true
+  os.execute("(sleep 15; /sbin/reboot) >/dev/null 2>&1 &")
+end
+
+-- Rule "account": no account id at all. A remote builds every sync URI from
+-- it ("harmony://Account/" .. accountId, syncJuniperWithHub), so it can never
+-- sync. Add the id the Setup Wizard gives a fresh hub (hub-local-<remoteId>,
+-- wizard_bridge.py); an existing id is never replaced.
+function offlineSetup.repairAccountId()
+  if not cloudBlockerEnabled() then
+    return false
+  end
+  local account = prefMgr.accountId
+  if type(account) == "number" or (type(account) == "string" and account ~= "") then
+    return false
+  end
+  local remoteId = tonumber(prefMgr.remoteId)
+  if not remoteId or remoteId <= 0 or remoteId ~= math.floor(remoteId) then
+    return false
+  end
+  local syncOk, syncing = pcall(function()
+    return resMgr.isAnySyncInProgress()
+  end)
+  if not syncOk or syncing then
+    return false
+  end
+  local raw = system.loadDataFile(offlineSetup.PROVISION_FILE, offlineSetup.PROVISION_FOLDER)
+  if type(raw) ~= "string" or raw == "" then
+    return false
+  end
+  system.saveDataFile("preferences.account.bak", raw, offlineSetup.PROVISION_FOLDER)
+  if system.loadDataFile("preferences.account.bak", offlineSetup.PROVISION_FOLDER) ~= raw then
+    log.notice("codex hub doctor: account: could not keep a copy of preferences, left as is")
+    return false
+  end
+  local id = string.format("hub-local-%d", remoteId)
+  local ok = pcall(function()
+    prefMgr.saveAll({accountId = id})
+  end)
+  if not ok or prefMgr.accountId ~= id then
+    system.saveDataFile(offlineSetup.PROVISION_FILE, raw, offlineSetup.PROVISION_FOLDER)
+    pcall(function()
+      prefMgr.setValues()
+    end)
+    log.notice("codex hub doctor: account: the id did not save, preferences put back")
+    return false
+  end
+  offlineSetup.doctorNote("account", "no account id; added the local one; copy kept as preferences.account.bak")
+  offlineSetup.doctorRestart()
+  return true
+end
+
 function offlineSetup.repairMode2Preferences()
   if not cloudBlockerEnabled() then
     return false
   end
-  if prefMgr.mode ~= 2 then
+  local label = offlineSetup.doctorModeLabel({mode = prefMgr.mode, accountId = prefMgr.accountId})
+  if label == nil then
     return false
   end
   local syncOk, syncing = pcall(function()
@@ -1847,19 +1963,20 @@ function offlineSetup.repairMode2Preferences()
     return false
   end
   local decodeOk, before = pcall(json.decode, raw)
-  if not decodeOk or type(before) ~= "table" or before.mode ~= 2 then
-    log.notice("codex hub setup: mode 2 but preferences not a JSON object with mode 2, left as is")
+  if not decodeOk or type(before) ~= "table" or offlineSetup.doctorModeLabel(before) ~= label then
+    log.notice("codex hub setup: mode " .. label .. " but preferences not a JSON object with that mode, left as is")
     return false
   end
+  local backup = "preferences.mode" .. label .. ".bak"
 
-  if system.fileExists(offlineSetup.MODE2_BACKUP, offlineSetup.PROVISION_FOLDER) then
-    local older = system.loadDataFile(offlineSetup.MODE2_BACKUP, offlineSetup.PROVISION_FOLDER)
+  if system.fileExists(backup, offlineSetup.PROVISION_FOLDER) then
+    local older = system.loadDataFile(backup, offlineSetup.PROVISION_FOLDER)
     if type(older) == "string" and older ~= "" then
-      system.saveDataFile(offlineSetup.MODE2_BACKUP .. ".1", older, offlineSetup.PROVISION_FOLDER)
+      system.saveDataFile(backup .. ".1", older, offlineSetup.PROVISION_FOLDER)
     end
   end
-  system.saveDataFile(offlineSetup.MODE2_BACKUP, raw, offlineSetup.PROVISION_FOLDER)
-  if system.loadDataFile(offlineSetup.MODE2_BACKUP, offlineSetup.PROVISION_FOLDER) ~= raw then
+  system.saveDataFile(backup, raw, offlineSetup.PROVISION_FOLDER)
+  if system.loadDataFile(backup, offlineSetup.PROVISION_FOLDER) ~= raw then
     log.notice("codex hub setup: could not keep a copy of preferences, left as is")
     return false
   end
@@ -1891,8 +2008,63 @@ function offlineSetup.repairMode2Preferences()
     return false
   end
 
-  log.notice("codex hub setup: mode 2 changed to 3; copy kept as " .. offlineSetup.MODE2_BACKUP .. ", restarting once")
-  os.execute("(sleep 15; /sbin/reboot) >/dev/null 2>&1 &")
+  log.notice("codex hub setup: mode " .. (label == "text3" and "\"3\"" or label) ..
+    " changed to 3; copy kept as " .. backup .. ", restarting once")
+  offlineSetup.doctorNote("mode", "mode " .. label .. " changed to 3; copy kept as " .. backup)
+  offlineSetup.doctorRestart()
+  return true
+end
+
+-- Rule "session": Context.SetupSession.Type ~= 0 (a setup session left open
+-- by the Logitech app) keeps isSetupComplete false at every boot (stock
+-- resourcemanager.updateSetUpSession), so a remote never syncs. Change only
+-- that number, after a copy, through the stock resource writer.
+function offlineSetup.repairSetupSession()
+  if not cloudBlockerEnabled() or tonumber(prefMgr.mode) ~= 3 then
+    return false
+  end
+  local syncOk, syncing = pcall(function()
+    return resMgr.isAnySyncInProgress()
+  end)
+  if not syncOk or syncing then
+    return false
+  end
+  local okGet, status, etag, context = pcall(function()
+    return resMgr.getResource("Context")
+  end)
+  if not okGet or tostring(status or "") ~= "200" or type(context) ~= "table" then
+    return false
+  end
+  local session = context.SetupSession
+  if type(session) ~= "table" or session.Type == 0 or type(session.Type) ~= "number" then
+    return false
+  end
+  local raw = system.loadDataFile("Context.json", "resources")
+  if type(raw) ~= "string" or raw == "" then
+    return false
+  end
+  system.saveDataFile("Context.json.doctor.bak", raw, "resources")
+  if system.loadDataFile("Context.json.doctor.bak", "resources") ~= raw then
+    log.notice("codex hub doctor: session: could not keep a copy of Context, left as is")
+    return false
+  end
+  local was = session.Type
+  session.Type = 0
+  local encodedOk, text = pcall(json.encode, context)
+  local saved, wrote = encodedOk and pcall(function()
+    return resMgr.saveResource("application/json", etag or newResourceEtag(), text, "Context", nil,
+      resMgr.getHubEtag("Context"))
+  end)
+  if not saved or not wrote then
+    session.Type = was
+    log.notice("codex hub doctor: session: Context did not save, left as is")
+    return false
+  end
+  pcall(function()
+    resMgr.updateSetUpSession()
+  end)
+  offlineSetup.doctorNote("session", "SetupSession.Type " .. tostring(was) ..
+    " changed to 0; copy kept as resources/Context.json.doctor.bak")
   return true
 end
 
@@ -2163,6 +2335,58 @@ local function codexStatedigest()
   end
 end
 
+-- #163/#306: the baselines live in RAM, so after a restart the first 200
+-- found them empty, counted config and content as moved, armed a re-offer,
+-- and the remote's next check bumped both versions: one full resync after
+-- every hub restart with nothing changed (measured on the 2.6.31 hub VM).
+-- Empty baselines are still right when the hub restarted while a remote owed
+-- a fetch (#525: a 32 MB hub restarting mid-sync), so keep, on flash, the
+-- config and content versions last handed out and whether that offer was
+-- consumed. A consumed one seeds the baselines at the first check after a
+-- restart; an outstanding one, or no record, leaves them empty as before.
+-- Written only when the record changes, at most once per handout or sync.
+local statedigestRecord = { FILE = "statedigest-offer", FOLDER = "codex" }
+
+function statedigestRecord.write(config, content, consumed)
+  local text = string.format('{"config":%d,"content":%d,"consumed":%s}',
+    tonumber(config) or 0, tonumber(content) or 0, consumed and "true" or "false")
+  if statedigestRecord.last == text then
+    return
+  end
+  statedigestRecord.last = text
+  pcall(system.saveDataFile, statedigestRecord.FILE, text, statedigestRecord.FOLDER)
+end
+
+function statedigestRecord.consume()
+  if statedigestBaselineConfigVersion ~= nil then
+    statedigestRecord.write(statedigestBaselineConfigVersion, statedigestBaselineContentVersion or 0, true)
+  end
+end
+
+function statedigestRecord.seed()
+  if statedigestRecord.seeded then
+    return
+  end
+  statedigestRecord.seeded = true
+  local ok, text = pcall(system.loadDataFile, statedigestRecord.FILE, statedigestRecord.FOLDER)
+  if not ok or type(text) ~= "string" then
+    return
+  end
+  statedigestRecord.last = text
+  local config = tonumber(text:match('"config":(%-?%d+)'))
+  local content = tonumber(text:match('"content":(%-?%d+)'))
+  local digest = codexStatedigest()
+  if not text:find('"consumed":true', 1, true) or config == nil or content == nil or digest == nil then
+    return
+  end
+  if statedigestBaselineConfigVersion == nil then
+    statedigestBaselineConfigVersion = config
+    statedigestBaselineContentVersion = content
+    log.notice("codexactivity: last offer was consumed before the restart; remotes are current at config " ..
+      tostring(config) .. ", content " .. tostring(content))
+  end
+end
+
 local function statedigestRemoteKey(message)
   local params = type(message) == "table" and type(message.params) == "table" and message.params or nil
   local clientId = params and params.clientId or nil
@@ -2219,6 +2443,9 @@ local function consumeStatedigestOfferForFetch(key)
   end
   if statedigestGlobalOfferVersion == hubStateVersion then
     statedigestGlobalConsumedVersion = hubStateVersion
+    if cloudBlockerEnabled() then
+      statedigestRecord.consume()
+    end
   end
 end
 
@@ -2266,6 +2493,7 @@ local function installProvisionLogging()
           local key = statedigestRemoteKey(message)
           local offer = statedigestOffers[key]
           local isRetry = false
+          pcall(statedigestRecord.seed)
           if cloudBlockerEnabled() and current ~= nil then
             local digest = codexStatedigest()
             local hubStateVersion = digest and tonumber(digest.stateVersion)
@@ -2307,9 +2535,18 @@ local function installProvisionLogging()
                 if handedVersion ~= nil then
                   statedigestLastHandedVersion = handedVersion
                 end
-                if not isRetry and handedVersion ~= nil then
-                  local contentMoved = previousBaseline == nil or contentVersion ~= previousBaseline
-                  local configMoved = previousConfigBaseline == nil or configVersion ~= previousConfigBaseline
+                local contentMoved = previousBaseline == nil or contentVersion ~= previousBaseline
+                local configMoved = previousConfigBaseline == nil or configVersion ~= previousConfigBaseline
+                -- #525: hal relays every screen remote over its one hlapi
+                -- socket, so two remotes share one clientId. Handing the
+                -- same version out again with nothing moved (a second
+                -- remote, or a remote that missed one state-only bump)
+                -- must leave the offer as it was: re-arming it made the
+                -- next remote presenting that version resync for nothing
+                -- (measured on the 2.6.31 hub VM with two remotes).
+                local sameHandout = handedVersion ~= nil and handedVersion == previousHandedVersion and
+                  not configMoved and not contentMoved
+                if not isRetry and handedVersion ~= nil and not sameHandout then
                   -- A new version whose config and content did not move
                   -- fetches nothing (stock auto syncConfig adopts the
                   -- stateVersion alone), so presenting it is success.
@@ -2335,6 +2572,10 @@ local function installProvisionLogging()
                     statedigestGlobalConsumedVersion = nil
                   end
                   pruneStatedigestOffers(key, handedVersion)
+                end
+                if cloudBlockerEnabled() then
+                  statedigestRecord.write(configVersion, contentVersion,
+                    statedigestGlobalConsumedVersion ~= nil and statedigestGlobalConsumedVersion == handedVersion)
                 end
               end
             end
@@ -2368,6 +2609,9 @@ local function installProvisionLogging()
               statedigestBaselineConfigVersion = configVersion
             end
             offer.consumed = offer.version or tonumber(digest.stateVersion)
+            if cloudBlockerEnabled() then
+              statedigestRecord.consume()
+            end
           else
             offer.consumed = offer.version
           end
@@ -3238,7 +3482,9 @@ if not melodiousOff() then
   -- pcall'd: a failure here must never stop connectserver from booting.
   runStartupStep("codex remoteId normalization failed:", offlineSetup.normalizeRemoteId)
   runStartupStep("codex AutomationConfig seed failed:", offlineSetup.ensureMinimalAutomationConfig)
+  runStartupStep("codex hub doctor account repair failed:", offlineSetup.repairAccountId)
   runStartupStep("codex hub setup mode repair failed:", offlineSetup.repairMode2Preferences)
+  runStartupStep("codex hub doctor session repair failed:", offlineSetup.repairSetupSession)
   runStartupStep("codex offline setup seed failed:", offlineSetup.ensureMinimalOfflineSetup)
   installCloudHttpGuard()
   -- pcall'd like the wraps above: a failure here must never stop

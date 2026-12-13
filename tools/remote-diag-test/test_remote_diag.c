@@ -397,15 +397,31 @@ static void test_verdicts_from_saved_state(void) {
     s.context_indexed = 0;
     classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_HUB_STATE_INVALID, "not complete", "several problems at once");
 
+    /* Sprint 3 (matrix on the 2.6.31 hub VM): no account id is a hub fault
+       the hub doctor fixes, never an account conflict with factory-reset
+       advice; a custom or missing discovery server in the hub's own file
+       synced fine (the remote takes the hub's address), so it is no verdict
+       by itself. */
     good_static(&s);
     s.account_id = RDIAG_NO;
-    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_ACCOUNT_CONFLICT, "no account id", "no accountId in preferences");
+    s.remote_id = RDIAG_YES;
+    s.cloud_blocker = RDIAG_YES;
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_HUB_STATE_INVALID, "no account id", "no accountId in preferences");
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_HUB_STATE_INVALID, "preferences.account.bak", "no accountId: names the copy");
+    {
+        struct rdiag_events e;
+        struct rdiag_verdict v;
+        rdiag_events_init(&e);
+        rdiag_classify(&s, &e, RDIAG_CAP_NONE, &v);
+        CHECK(v.repair == RDIAG_REPAIR_DOCTOR, "no accountId: Repair hub setup offered (%d)", v.repair);
+        CHECK(!has(v.detail, "actory reset"), "no accountId: no factory reset advice: %s", v.detail);
+    }
     good_static(&s);
     s.discovery = RDIAG_DISCOVERY_CUSTOM;
-    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_ACCOUNT_CONFLICT, "not the stock address", "custom discoveryServer in preferences");
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_READY, NULL, "custom discoveryServer in preferences alone");
     good_static(&s);
     s.discovery = RDIAG_DISCOVERY_MISSING;
-    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_ACCOUNT_CONFLICT, "no discovery server", "no discoveryServer in preferences");
+    classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_READY, NULL, "no discoveryServer in preferences alone");
 
     good_static(&s);
     s.screen_remotes = 0;
@@ -477,24 +493,69 @@ static void test_mode2_repair(void) {
     s.cloud_blocker = RDIAG_UNKNOWN;
     classify_repair(&s, RDIAG_REPAIR_NONE, "Attach this report", "mode 2, blocker unknown");
 
-    /* Other modes are never offered the repair, blocker on or off. */
-    for (int blocker = RDIAG_NO; blocker <= RDIAG_YES; blocker++) {
-        int modes[] = {RDIAG_MODE_NUMERIC_3, RDIAG_MODE_STRING_3, RDIAG_MODE_UNSET, RDIAG_MODE_OTHER};
-        for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+    /* The hub doctor's other modes (Sprint 3): 0, 1, 4, the text "3" and no
+       mode get the same boot repair, so the check offers it too. */
+    {
+        struct { int mode, number; const char *name; } m[] = {
+            {RDIAG_MODE_OTHER, 0, "0"}, {RDIAG_MODE_OTHER, 1, "1"}, {RDIAG_MODE_OTHER, 4, "4"},
+            {RDIAG_MODE_STRING_3, -1, "text 3"}, {RDIAG_MODE_UNSET, -1, "unset"}};
+        for (size_t i = 0; i < sizeof(m) / sizeof(m[0]); i++) {
             good_static(&s);
-            s.mode = modes[i];
-            s.setup_complete = RDIAG_NO;
-            s.cloud_blocker = blocker;
+            s.mode = m[i].mode;
+            s.mode_number = m[i].number;
+            s.cloud_blocker = RDIAG_YES;
             rdiag_events_init(&e);
             rdiag_classify(&s, &e, RDIAG_CAP_NONE, &v);
-            CHECK(v.repair == RDIAG_REPAIR_NONE, "mode %d blocker %d: no repair offered", modes[i], blocker);
+            CHECK(v.repair == RDIAG_REPAIR_DOCTOR && has(v.detail, "sets the mode to the number 3") &&
+                !has(v.detail, "Attach this report"), "mode %s: doctor repair offered: %s", m[i].name, v.detail);
+            s.cloud_blocker = RDIAG_NO;
+            rdiag_classify(&s, &e, RDIAG_CAP_NONE, &v);
+            CHECK(v.repair == RDIAG_REPAIR_DOCTOR_BLOCKER_OFF && has(v.detail, "Turn the cloud blocker on"),
+                "mode %s, blocker off: blocker first: %s", m[i].name, v.detail);
         }
+        /* A mode no rule knows (7) is still reported, with no promise. */
+        good_static(&s);
+        s.mode = RDIAG_MODE_OTHER;
+        s.mode_number = 7;
+        s.cloud_blocker = RDIAG_YES;
+        classify_repair(&s, RDIAG_REPAIR_NONE, "Attach this report", "mode 7");
+        rdiag_classify(&s, &e, RDIAG_CAP_NONE, &v);
+        CHECK(has(v.detail, "Do not factory reset"), "mode 7: says not to reset the remote: %s", v.detail);
     }
-    /* A mode 3 hub that merely has an incomplete flag is not a mode 2 case. */
+    /* A mode 3 hub with an incomplete flag: the doctor seeds it at boot. */
     good_static(&s);
     s.setup_complete = RDIAG_NO;
     s.cloud_blocker = RDIAG_YES;
-    classify_repair(&s, RDIAG_REPAIR_NONE, "Attach this report", "mode 3 with setup incomplete");
+    classify_repair(&s, RDIAG_REPAIR_DOCTOR, "adds the setup records", "mode 3 with setup incomplete");
+    /* A setup session left open (#matrix context_type1). */
+    good_static(&s);
+    s.setup_session_type0 = RDIAG_NO;
+    s.cloud_blocker = RDIAG_YES;
+    classify_repair(&s, RDIAG_REPAIR_DOCTOR, "Context.json.doctor.bak", "SetupSession.Type 1");
+    /* Context present but not indexed: no rule reaches it. */
+    good_static(&s);
+    s.context_indexed = 0;
+    s.cloud_blocker = RDIAG_YES;
+    classify_repair(&s, RDIAG_REPAIR_NONE, "Attach this report", "Context not indexed");
+
+    /* The rules themselves, as the boot applies them. */
+    good_static(&s);
+    CHECK(rdiag_doctor_rules(&s) == 0, "a sound hub matches no rule");
+    s.account_id = RDIAG_NO;
+    s.remote_id = RDIAG_YES;
+    s.mode = RDIAG_MODE_OTHER;
+    s.mode_number = 0;
+    CHECK(rdiag_doctor_rules(&s) == (RDIAG_RULE_ACCOUNT | RDIAG_RULE_MODE), "no account, mode 0: %d",
+        rdiag_doctor_rules(&s));
+    s.remote_id = RDIAG_NO;
+    CHECK(rdiag_doctor_rules(&s) & RDIAG_RULE_UNFIXABLE, "no account and no remote id: unfixable");
+    rdiag_static_init(&s);
+    rdiag_prefs_parse("{\"accountId\":\"\",\"remoteId\":\"20264150\",\"mode\":4}", &s);
+    CHECK(s.mode_number == 4 && s.remote_id == RDIAG_YES && s.account_id == RDIAG_NO,
+        "parse: mode %d remote %d account %d", s.mode_number, s.remote_id, s.account_id);
+    rdiag_static_init(&s);
+    rdiag_prefs_parse("{\"remoteId\":0,\"mode\":14}", &s);
+    CHECK(s.mode_number == -1 && s.remote_id == RDIAG_NO, "parse: 14 is not a mode number, 0 not an id");
     /* A finished sync outranks the saved state, as before. */
     good_static(&s);
     s.mode = RDIAG_MODE_NUMERIC_2;

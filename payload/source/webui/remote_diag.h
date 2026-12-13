@@ -60,6 +60,8 @@ enum rdiag_discovery {
 struct rdiag_static {
     int prefs_read;                /* provision/preferences was readable */
     int mode;                      /* enum rdiag_mode */
+    int mode_number;               /* the mode when it is a whole number 0-9, else -1 */
+    int remote_id;                 /* RDIAG_YES a positive whole number (or its text), RDIAG_NO not */
     int account_id;                /* RDIAG_YES present, RDIAG_NO missing */
     int discovery;                 /* enum rdiag_discovery */
     int digest_read;               /* statedigest was readable */
@@ -147,8 +149,28 @@ enum rdiag_repair {
     RDIAG_REPAIR_MODE2,
     /* Setup mode 2 with the cloud blocker off: not offered, the cloud
        blocker comes first. */
-    RDIAG_REPAIR_MODE2_BLOCKER_OFF
+    RDIAG_REPAIR_MODE2_BLOCKER_OFF,
+    /* Any other problem the hub doctor fixes at boot (netservicestarter.lua
+       offlineSetup): "Repair hub setup" restarts the hub so it runs. */
+    RDIAG_REPAIR_DOCTOR,
+    RDIAG_REPAIR_DOCTOR_BLOCKER_OFF
 };
+
+/* The hub doctor's rules, as netservicestarter.lua applies them at boot
+   (offlineSetup.repairAccountId, repairMode2Preferences, repairSetupSession,
+   ensureMinimalOfflineSetup). A bit set: a hub can match several. The
+   diagnostic and the boot read the same rules so they can never disagree. */
+enum rdiag_rule {
+    RDIAG_RULE_ACCOUNT = 1,        /* no account id, remoteId a whole number: add hub-local-<remoteId> */
+    RDIAG_RULE_MODE = 2,           /* mode 0, 1, 2, 4, the text "3" or none, with an account: the number 3 */
+    RDIAG_RULE_SESSION = 4,        /* Context SetupSession.Type not 0: set it to 0 */
+    RDIAG_RULE_SEED = 8,           /* Context missing or the setup flag not true: seeded on mode 3 */
+    RDIAG_RULE_UNFIXABLE = 16      /* a problem none of the rules reaches */
+};
+
+/* The rules that match the saved state (enum rdiag_rule bits), 0 for none.
+   The cloud blocker is not part of it: every rule needs it on. */
+int rdiag_doctor_rules(const struct rdiag_static *s);
 
 struct rdiag_verdict {
     const char *code;              /* stable: the web UI and the tests key on it */

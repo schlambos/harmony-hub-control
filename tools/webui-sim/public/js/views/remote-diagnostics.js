@@ -214,6 +214,7 @@ export function createDiagnosticsController({
       phase: "restarting",
       backup: String(reply?.backup || ""),
       message: String(reply?.message || ""),
+      doctor: reply?.doctor === true,
       polls: 0,
       sawDown: false,
       uptimeBefore: typeof before === "number" && before >= 0 ? before : null,

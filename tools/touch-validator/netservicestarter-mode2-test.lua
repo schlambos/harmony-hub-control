@@ -393,22 +393,58 @@ do
   check("mode 3: the #300 seeding still runs", seeded(env))
 end
 
--- 4. Other modes and shapes: only the number 2 is ever touched.
+-- 4. The hub doctor's mode rule (Sprint 3): every mode a hub with an account
+-- can't serve a remote from is moved to the number 3 the same way, each with
+-- its own backup name. Stock handlePimentoProvision accepts only 2 or 3 on a
+-- hub, and the remote's autoProvisionFromHub refuses anything but the number 3.
 for _, case in ipairs({
-  { label = "mode 1", text = prefsText(1) },
-  { label = "mode 0", text = prefsText(0) },
-  { label = "mode 4", text = prefsText(4) },
+  { label = "mode 1", text = prefsText(1), backup = "preferences.mode1.bak" },
+  { label = "mode 0", text = prefsText(0), backup = "preferences.mode0.bak" },
+  { label = "mode 4", text = prefsText(4), backup = "preferences.mode4.bak" },
+  { label = "mode \"3\" (text)", text = prefsText('"3"'), backup = "preferences.modetext3.bak" },
+  { label = "no mode", text = prefsText(nil), backup = "preferences.modeunset.bak" },
+}) do
+  local env = loadEnv({ files = { [PREFS] = case.text } })
+  local after = decodeJson(env.files[PREFS])
+  local same = true
+  for key, value in pairs(decodeJson(case.text)) do
+    if key ~= "mode" and encode(value) ~= encode(after[key]) then same = false end
+  end
+  check(case.label .. ": moved to the number 3, everything else kept",
+    after.mode == 3 and type(after.mode) == "number" and same, tostring(after.mode))
+  check(case.label .. ": " .. case.backup .. " is the original text",
+    env.files["/data/luaworks/provision/" .. case.backup] == case.text)
+  check(case.label .. ": restarts once and logs the hub doctor rule",
+    #env.exec == 1 and hasLog(env, "codex hub doctor: mode:"))
+end
+-- Shapes the doctor leaves alone.
+for _, case in ipairs({
   { label = "mode \"2\" (text)", text = prefsText('"2"') },
-  -- The #300 seeding reads the mode with tonumber, so it already runs on the
-  -- text "3"; this change only promises not to rewrite the file.
-  { label = "mode \"3\" (text)", text = prefsText('"3"'), seeds = true },
-  { label = "no mode", text = prefsText(nil) },
+  { label = "mode 7", text = prefsText(7) },
 }) do
   local env = loadEnv({ files = { [PREFS] = case.text } })
   check(case.label .. ": preferences, backup and restart untouched", untouched(env, case.text))
-  if not case.seeds then
-    check(case.label .. ": nothing seeded", env.stored.Context == nil)
-  end
+  check(case.label .. ": nothing seeded", env.stored.Context == nil)
+end
+do
+  -- No account id: the account rule adds the local one first, then the mode
+  -- rule moves mode 0 to 3, with one restart for both.
+  local text = prefsText(0):gsub('"accountId":"10365807",', "")
+  local env = loadEnv({ files = { [PREFS] = text } })
+  local after = decodeJson(env.files[PREFS])
+  check("no account id: hub-local-<remoteId> added, mode 0 moved to 3, one restart",
+    after.accountId == "hub-local-20264150" and after.mode == 3 and #env.exec == 1 and
+    env.files["/data/luaworks/provision/preferences.account.bak"] == text, tostring(after.accountId))
+  local three = prefsText(3)
+  local env3 = loadEnv({ files = { [PREFS] = three } })
+  check("an account id that exists is never replaced",
+    decodeJson(env3.files[PREFS]).accountId == "10365807" and
+    env3.files["/data/luaworks/provision/preferences.account.bak"] == nil)
+  local noRemote = prefsText(3):gsub('"accountId":"10365807",', ""):gsub('"remoteId":20264150,', "")
+  local envR = loadEnv({ files = { [PREFS] = noRemote } })
+  check("no account id and no remote id: untouched", untouched(envR, noRemote))
+  local env1 = loadEnv({ blocker = "0", files = { [PREFS] = prefsText(4) } })
+  check("mode 4, blocker off: untouched", untouched(env1, prefsText(4)))
 end
 do
   local env = loadEnv({ files = {}, modeOverride = 2 })
@@ -422,6 +458,23 @@ do
   local env3 = loadEnv({ files = { [PREFS] = stale }, modeOverride = 2 })
   check("mode 2 in memory but the file says 3: untouched, no restart",
     env3.files[PREFS] == stale and env3.files[BACKUP] == nil and #env3.exec == 0 and env3.prefSaves == 0)
+end
+
+-- 4b. The hub doctor's session rule: a setup session left open (Type 1)
+-- keeps isSetupComplete false at every boot. Type becomes 0 after a copy.
+do
+  local raw = '{"SetupSession":{"Type":1,"Client":"app"},"Name":"Hub","AccountId-":10365807}'
+  local env = loadEnv({ files = { [PREFS] = prefsText(3), ["/data/resources/Context.json"] = raw },
+    stored = { Context = { etag = "e1", hetag = "3", resource = decodeJson(raw) } } })
+  local ctx = env.stored.Context.resource
+  check("session Type 1: set to 0, the rest of Context kept",
+    ctx.SetupSession.Type == 0 and ctx.SetupSession.Client == "app" and ctx.Name == "Hub" and ctx["AccountId-"] == 10365807)
+  check("session Type 1: Context.json.doctor.bak is the original text",
+    env.files["/data/resources/Context.json.doctor.bak"] == raw)
+  check("session Type 1: logged as a hub doctor rule", hasLog(env, "codex hub doctor: session:"))
+  local env0 = loadEnv({ files = { [PREFS] = prefsText(3), ["/data/resources/Context.json"] = '{"SetupSession":{"Type":0}}' },
+    stored = { Context = { etag = "e1", resource = { SetupSession = { Type = 0 } } } } })
+  check("session Type 0: untouched", env0.files["/data/resources/Context.json.doctor.bak"] == nil)
 end
 
 -- 5. A sync running: not touched.

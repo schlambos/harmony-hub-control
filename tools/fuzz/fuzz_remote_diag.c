@@ -41,6 +41,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     rdiag_prefs_parse(half, &s);
     rdiag_digest_parse(half, &s);
     rdiag_context_parse(half, &s);
+    (void)rdiag_doctor_rules(&s);
     (void)rdiag_index_has_context(buf);
     (void)rdiag_rfinfo_screen_remotes(buf);
     (void)rdiag_rfinfo_screen_remotes(half);

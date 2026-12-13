@@ -1803,8 +1803,12 @@ test("wizard/flow.js renders jargon-free 4-screen consumer flow, optional sub-sc
   assert.match(step4DoneHtml, /Add your TV and devices/);
   assert.match(step4DoneHtml, /Create an activity/);
   assert.match(step4DoneHtml, /Pair your remote in Settings → Remotes/);
-  assert.match(step4DoneHtml, /cradle or charger/);
-  assert.match(step4DoneHtml, /Off \+ Menu/);
+  // The cradle order, as numbered steps at the moment of pairing (#422, #402).
+  assert.match(step4DoneHtml, /data-cradle-sequence/);
+  assert.match(step4DoneHtml, /Lift the remote off its charging cradle/);
+  assert.match(step4DoneHtml, /Set it back on the cradle, close to the hub/);
+  assert.ok(step4DoneHtml.indexOf("Lift the remote off") < step4DoneHtml.indexOf("Set it back on the cradle"));
+  assert.match(step4DoneHtml, /15-second Off hold/);
   assert.match(step4DoneHtml, /Open Melodious →/);
   assertCleanConsumerHtml(step4DoneHtml, "Screen 4 Done");
 

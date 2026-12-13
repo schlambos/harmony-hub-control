@@ -1592,7 +1592,14 @@
             <span class="setup-stage-num" style="background:var(--primary-container);color:var(--on-primary-container)">3</span>
             <span class="m-row-text">
               <span class="m-row-title">Pair your remote in Settings → Remotes</span>
-              <span class="m-row-sub">Start pairing and hold <strong>Menu + Mute</strong> on your Harmony remote for about 5 seconds. A remote with a screen (Touch, Ultimate, Elite, 950) pairs first, then needs its cradle: put the remote on its charging cradle or charger now. It asks the hub for its setup a few seconds after it feels charger power. If it is already on the charger, lift it off first, then set it back on. If it still waits, restart it with a 15-second Off hold, or factory-reset it (Off + Menu for 20 seconds) and pair again. Melodious does not update remote firmware, so old remote firmware can stop the first sync.</span>
+              <span class="m-row-sub">Start pairing and hold <strong>Menu + Mute</strong> on your Harmony remote for about 5 seconds. A remote with a screen (Touch, Ultimate, Elite, 950) then needs its cradle, in this order:</span>
+              <ol class="m-row-sub" data-cradle-sequence>
+                <li>Pair: hold Menu and Mute for about 5 seconds. The screen says Pairing successful, then Set up remote using Harmony app (or an account conflict message). Both are normal here.</li>
+                <li>Lift the remote off its charging cradle (or unplug its charger) and wait 5 seconds.</li>
+                <li>Set it back on the cradle, close to the hub, and leave it awake. About 5 seconds after it feels power it asks the hub for its setup, and the screen shows the sync and its percentage.</li>
+                <li>Wait for it to finish: the screen then shows your activities. If the percentage stops for more than a few minutes, run Remote setup diagnostics below.</li>
+              </ol>
+              <span class="m-row-sub">Still waiting? Restart the remote with a 15-second Off hold and set it back on the cradle. Remote setup diagnostics is in Settings → Remotes. Melodious does not update remote firmware, so old remote firmware can stop the first sync.</span>
             </span>
           </div>
         </div>

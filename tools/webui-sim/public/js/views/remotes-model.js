@@ -96,8 +96,18 @@ export const SCREEN_PROVISIONING_STEPS = [
 export const SCREEN_SKIN_IDS = [99, 100, 102, 105, 108, 111, 112];
 export const CRADLE_STEP =
   "Put the remote on its charging cradle now. It asks the hub for its setup a few seconds after it feels charger power. If the remote is already on the charger, lift it off first, then set it back on so it feels the power arrive.";
+/* The order a remote with a screen needs after it pairs, and what its screen
+   shows at each step (#422, #402, #380). Shown at the moment of pairing in
+   the web app, the desktop app and Android (ScreenRemotePairingHelp.kt keeps
+   the same text; tools/webui-sim/test/remotes-model.test.mjs checks it). */
+export const CRADLE_SEQUENCE = [
+  "Pair: hold Menu and Mute for about 5 seconds. The screen says Pairing successful, then Set up remote using Harmony app (or an account conflict message). Both are normal here.",
+  "Lift the remote off its charging cradle (or unplug its charger) and wait 5 seconds.",
+  "Set it back on the cradle, close to the hub, and leave it awake. About 5 seconds after it feels power it asks the hub for its setup, and the screen shows the sync and its percentage.",
+  "Wait for it to finish: the screen then shows your activities. If the percentage stops for more than a few minutes, run Remote setup diagnostics below.",
+];
 export const ACCOUNT_CONFLICT_STEP =
-  "If the remote shows \"An account conflict between your Harmony Remote and hub has been detected\", factory-reset it: hold Off and Menu together for about 20 seconds until the reset screen, restart it with the 15-second Off hold, pair it again, then set it on the charger.";
+  "If the remote shows \"An account conflict between your Harmony Remote and hub has been detected\", lift it off its cradle, wait 5 seconds and set it back on: on charger power it takes this hub's setup by itself. Only if it still shows the conflict after a few minutes, factory-reset it (hold Off and Menu together for about 20 seconds), pair it again, then set it on the cradle.";
 export const REMOTE_FIRMWARE_NOTE =
   "Melodious does not update remote firmware. Old remote firmware can stop the first sync, and only Logitech software can update it.";
 
@@ -358,7 +368,7 @@ export function pairedMessage(outcome) {
   if (outcome.replaced?.length) {
     lines.push(`It replaced the older ${outcome.replaced.map((r) => `${r.short} in slot ${r.slot}`).join(", ")}.`);
   }
-  if (addedScreenRemotes(outcome).length) lines.push(CRADLE_STEP);
+  if (addedScreenRemotes(outcome).length) lines.push(CRADLE_STEP, ...CRADLE_SEQUENCE.slice(1));
   return lines.join(" ");
 }
 
@@ -874,19 +884,29 @@ export function diagnosticsVerdict(snapshot) {
  * before it sends anything.
  */
 export function diagnosticsRepair(repair) {
-  if (!repair || typeof repair !== "object" || repair.kind !== "mode2") return null;
+  if (!repair || typeof repair !== "object") return null;
+  /* "doctor" (Sprint 3): every other problem the hub repairs itself at boot;
+     the button restarts it. Same shape, so the page shows it the same way. */
+  const kind = repair.kind === "mode2" || repair.kind === "doctor" ? repair.kind : null;
+  if (!kind) return null;
   if (repair.available !== true) {
-    return { kind: "mode2", available: false, reason: String(repair.reason || "") };
+    return { kind, available: false, reason: String(repair.reason || "") };
   }
   const steps = Array.isArray(repair.steps) ? repair.steps.map((x) => String(x)).filter(Boolean) : [];
   if (!steps.length) return null;
   return {
-    kind: "mode2",
+    kind,
     available: true,
     backup: String(repair.backup || ""),
     steps,
     keeps: String(repair.keeps || ""),
   };
+}
+
+/** What the hub doctor changed at boot, as the hub wrote it (Sprint 3). */
+export function diagnosticsDoctorLog(snapshot) {
+  const list = Array.isArray(snapshot?.doctor) ? snapshot.doctor : [];
+  return list.map((x) => String(x)).filter(Boolean).slice(-10);
 }
 
 const modeRow = {
