@@ -72,6 +72,8 @@ object DeviceTouchScreens {
             detected?.startsWith("melodious-androidtv-") == true ||
             detected?.startsWith("melodious-webos-") == true ||
             detected?.startsWith("melodious-firetv-") == true ||
+            detected?.startsWith("melodious-denonavr-") == true ||
+            detected?.startsWith("melodious-heos-") == true ||
             detected?.startsWith("melodious-switch2-") == true ||
             detected?.startsWith("melodious-bt-") == true) return DeviceTouchScreen.MANAGED
         if (screen != null) return DeviceTouchScreen.MADE

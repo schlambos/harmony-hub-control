@@ -120,7 +120,7 @@ data class HubDevice(
     val inputCommands: Map<String, String> = emptyMap(),
     /** The Home Assistant device key (the `{d}` token), or null for other devices. */
     val haKey: String? = null,
-    /** `AutoDetectedDevice.Id`: `melodious-ha-…`, `melodious-androidtv-…`, `melodious-webos-…`, `melodious-firetv-…`, `melodious-switch2-…` or `melodious-bt-…` or `melodious-ble-…` for the hub's IP devices. */
+    /** `AutoDetectedDevice.Id`: `melodious-ha-…`, `melodious-androidtv-…`, `melodious-webos-…`, `melodious-firetv-…`, `melodious-denonavr-…`, `melodious-heos-…`, `melodious-switch2-…` or `melodious-bt-…` or `melodious-ble-…` for the hub's IP devices. */
     val autoDetectedId: String = "",
 ) {
     /** Device.Transport is a bitmask: 1 IR, 32 Bluetooth HID, 64 IP (a Sony TV is 65, IP with an IR fallback). */
@@ -135,6 +135,15 @@ data class HubDevice(
     /** An Amazon Fire TV the hub drives directly over the LAN via the com.melodious.firetv plugin (ADB + on-device helper). */
     val isFireTv: Boolean get() = autoDetectedId.startsWith("melodious-firetv-")
 
+    /** A Denon/Marantz receiver the hub drives directly over the LAN via the com.melodious.denon plugin (telnet). */
+    val isDenonReceiver: Boolean get() = autoDetectedId.startsWith("melodious-denonavr-")
+
+    /** A HEOS player the hub drives directly over the LAN via the com.melodious.denon plugin (HEOS CLI). */
+    val isDenonHeos: Boolean get() = autoDetectedId.startsWith("melodious-heos-")
+
+    /** Either Denon plugin device kind. */
+    val isDenonDevice: Boolean get() = isDenonReceiver || isDenonHeos
+
     /** A Nintendo Switch 2 BLE wake device (Option C; Power Off is a documented no-op). */
     val isSwitch2Wake: Boolean get() = autoDetectedId.startsWith("melodious-switch2-")
 
@@ -146,7 +155,7 @@ data class HubDevice(
 
     /** The hub's melodious-ha- tag, or a Home Assistant manufacturer, as the web app decides it (isHaDevice). Not Transport: every IP device has 64. */
     val isHomeAssistant: Boolean
-        get() = !isNetworkTv && !isWebOsTv && !isFireTv && !isSwitch2Wake && !isHubBluetooth && !isBleDevice &&
+        get() = !isNetworkTv && !isWebOsTv && !isFireTv && !isDenonDevice && !isSwitch2Wake && !isHubBluetooth && !isBleDevice &&
             (autoDetectedId.startsWith("melodious-ha-") || manufacturer.contains("home assistant", ignoreCase = true))
 
     /**
@@ -154,7 +163,7 @@ data class HubDevice(
      * the engine sends over the network (#324), as the web app's isNetwork decides it.
      */
     val isNetwork: Boolean
-        get() = !isNetworkTv && !isWebOsTv && !isFireTv && !isSwitch2Wake && !isHubBluetooth && !isBleDevice && !isHomeAssistant &&
+        get() = !isNetworkTv && !isWebOsTv && !isFireTv && !isDenonDevice && !isSwitch2Wake && !isHubBluetooth && !isBleDevice && !isHomeAssistant &&
             ((transport > 0 && transport and 64 != 0) || commands.any { it.isNetwork })
 }
 

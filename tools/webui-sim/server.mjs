@@ -2401,6 +2401,188 @@ function handleFireTvDevices(res, params) {
   sendJson(res, 200, result);
 }
 
+/* Denon / Marantz receivers and HEOS players (com.melodious.denon).
+   Pairing settles to paired after a pause; the canned receiver reports
+   renamed inputs and the canned player two favourites. */
+const SIM_DENON_AVR_COMMANDS = [
+  "PowerOn", "PowerOff", "VolumeUp", "VolumeDown", "MuteOn", "MuteOff", "Mute",
+  "InputHdmi1", "InputHdmi2", "InputHdmi3", "InputHdmi4", "InputHdmi5", "InputHdmi6",
+  "InputHdmi7", "InputSatCbl", "InputDvd", "InputBd", "InputGame", "InputMplay",
+  "InputTv", "InputTuner", "InputNet", "InputUsb", "InputBt", "InputCd",
+  "InputAux1", "InputPhono",
+  "SoundModeDirect", "SoundModePure", "SoundModeStereo", "SoundModeMovie",
+  "SoundModeMusic", "SoundModeGame",
+  "Zone2PowerOn", "Zone2PowerOff", "Zone2VolumeUp", "Zone2VolumeDown", "Zone2Mute",
+  "Zone3PowerOn", "Zone3PowerOff", "Zone3VolumeUp", "Zone3VolumeDown", "Zone3Mute"
+];
+const SIM_DENON_HEOS_COMMANDS = [
+  "Play", "Pause", "PlayPause", "Stop", "Next", "Previous",
+  "VolumeUp", "VolumeDown", "MuteOn", "MuteOff", "Mute",
+  "Preset1", "Preset2", "Preset3", "Preset4", "Preset5", "Preset6"
+];
+const SIM_DENON_INPUT_COMMANDS = {
+  HDMI1: "InputHdmi1", HDMI2: "InputHdmi2", HDMI3: "InputHdmi3", HDMI4: "InputHdmi4",
+  HDMI5: "InputHdmi5", HDMI6: "InputHdmi6", HDMI7: "InputHdmi7",
+  "SAT/CBL": "InputSatCbl", DVD: "InputDvd", BD: "InputBd", GAME: "InputGame",
+  MPLAY: "InputMplay", TV: "InputTv", TUNER: "InputTuner", NET: "InputNet",
+  "USB/IPOD": "InputUsb", BT: "InputBt", CD: "InputCd", AUX1: "InputAux1", PHONO: "InputPhono"
+};
+const simDenon = {
+  devices: new Map(),
+  pair: { state: "idle", host: "", name: "", typeId: "avr", pid: "", error: "", deviceId: "", at: 0 }
+};
+
+const SIM_DENON_FAMILIES = {
+  avr: {
+    tag: "melodious-denonavr-", idRe: /^denonavr[0-9a-f]+$/, idHint: "denonavr1a2b3c4d",
+    commands: SIM_DENON_AVR_COMMANDS, manufacturer: "Denon", model: "Denon receiver",
+    inputs: [
+      ["HDMI 1", "InputHdmi1"], ["HDMI 2", "InputHdmi2"], ["HDMI 3", "InputHdmi3"],
+      ["HDMI 4", "InputHdmi4"], ["SAT/CBL", "InputSatCbl"], ["Blu-ray", "InputBd"],
+      ["TV", "InputTv"], ["Tuner", "InputTuner"], ["Network", "InputNet"]
+    ]
+  },
+  heos: {
+    tag: "melodious-heos-", idRe: /^heos[0-9a-f]+$/, idHint: "heos1a2b3c4d",
+    commands: SIM_DENON_HEOS_COMMANDS, manufacturer: "HEOS", model: "HEOS player",
+    inputs: [["Preset 1", "Preset1"], ["Preset 2", "Preset2"], ["Preset 3", "Preset3"]]
+  }
+};
+
+function simDenonPairState() {
+  const p = simDenon.pair;
+  const age = Date.now() - p.at;
+  if (p.state === "preparing" && age > 700) {
+    const prefix = p.typeId === "heos" ? "heos" : "denonavr";
+    p.deviceId = prefix + Buffer.from(p.host + p.typeId).toString("hex").slice(-8).padStart(8, "0");
+    p.state = "paired";
+    const dev = p.typeId === "heos"
+      ? {
+          id: p.deviceId, typeId: "heos", name: p.name || "Living Room", host: p.host, mac: "",
+          connected: true, on: true, power: "on", paired: true, playstate: "stop",
+          volume: 20, muted: false, vendor: "HEOS", model: "HEOS 7", pid: "123456789",
+          favourites: [
+            { name: "Radio Paradise", mid: "mid-radio-paradise" },
+            { name: "Jazz FM", mid: "mid-jazz-fm" }
+          ],
+          error: ""
+        }
+      : {
+          id: p.deviceId, typeId: "avr", name: p.name || "AVR-X3800H", host: p.host, mac: "00:11:22:33:44:55",
+          connected: true, on: true, power: "on", paired: true, input: "Apple TV",
+          input_code: "HDMI1", volume: 46, muted: false, soundmode: "DIRECT",
+          vendor: "Denon", model: "AVR-X3800H",
+          inputs: [
+            { code: "HDMI1", name: "Apple TV" }, { code: "HDMI2", name: "HDMI 2" },
+            { code: "SAT/CBL", name: "CBL/SAT" }, { code: "TV", name: "TV AUDIO" },
+            { code: "TUNER", name: "Tuner" }, { code: "NET", name: "NETWORK" }
+          ],
+          error: ""
+        };
+    simDenon.devices.set(p.deviceId, dev);
+  }
+  const dev = simDenon.devices.get(p.deviceId);
+  return {
+    ok: true, state: p.state, host: p.host, typeId: p.typeId,
+    name: dev?.name ?? p.name, error: p.error, deviceId: p.deviceId,
+    model: dev?.model ?? "", vendor: dev?.vendor ?? "",
+    ...(dev?.pid ? { pid: dev.pid } : {}),
+    ...(dev?.inputs ? { inputs: dev.inputs } : {}),
+    ...(dev?.favourites ? { favourites: dev.favourites } : {})
+  };
+}
+
+function handleDenonDevices(res, params, kind) {
+  const fam = SIM_DENON_FAMILIES[kind];
+  const devices = Array.isArray(params.devices) ? params.devices : null;
+  if (!devices) {
+    sendError(res, 400, "body must be one JSON object with a devices list");
+    return;
+  }
+  const isFam = (entry) => String(entry?.Device?.AutoDetectedDevice?.Id ?? "").startsWith(fam.tag);
+  const tokenOf = (entry) => (entry?.Device?.Tokens?.Parameters ?? []).find((t) => t?.Key === "{d}")?.Value ?? "";
+  const entries = deviceEntries();
+  const owned = new Map(entries.filter(isFam).map((e) => [tokenOf(e), e]));
+  const others = entries.filter((e) => !isFam(e));
+  for (const d of devices) {
+    if (!fam.idRe.test(String(d.entity ?? ""))) {
+      sendJson(res, 422, { ok: false, error: `device needs an id such as ${fam.idHint}` });
+      return;
+    }
+    if (others.some((e) => String(e.Device?.Name ?? "").toLowerCase() === String(d.name ?? "").toLowerCase())) {
+      sendJson(res, 422, { ok: false, error: `another device is already named ${d.name}` });
+      return;
+    }
+  }
+  const result = { ok: true, localOnly: true, added: [], updated: [], removed: [], unchanged: [], devices: [] };
+  const kept = [...others];
+  for (const d of devices) {
+    let entry = owned.get(d.entity);
+    if (!entry) {
+      const id = nextId([...entries, ...kept].map((e) => e.Device?.["Id-"]), 39000000);
+      const renamed = new Map();
+      if (kind === "avr" && Array.isArray(d.inputs)) {
+        for (const input of d.inputs) {
+          const fixed = SIM_DENON_INPUT_COMMANDS[String(input.code ?? "").toUpperCase()];
+          if (fixed) renamed.set(fixed, { label: `Input ${input.name}`, inputName: String(input.name) });
+        }
+      }
+      const commands = fam.commands.map((name, i) => {
+        const rename = renamed.get(name);
+        return {
+          Name: rename ? rename.label : name, "Id-": id * 100 + i, TransportType: 64, KeyCode: "", Raw: null,
+          Parameters: [{ Key: "{c}", Value: rename ? name.toLowerCase() : name }], IsLearned: false
+        };
+      });
+      if (kind === "heos" && Array.isArray(d.favourites)) {
+        for (const fav of d.favourites) {
+          commands.push({
+            Name: String(fav.name), "Id-": id * 100 + commands.length, TransportType: 64, KeyCode: "", Raw: null,
+            Parameters: [{ Key: "{c}", Value: String(fav.value ?? (fav.mid ? `fav:${fav.mid}` : "")) }], IsLearned: false
+          });
+        }
+      }
+      const inputList = kind === "avr" && Array.isArray(d.inputs) && d.inputs.length
+        ? d.inputs.map((input, i) => {
+            const fixed = SIM_DENON_INPUT_COMMANDS[String(input.code ?? "").toUpperCase()] ?? "";
+            const label = renamed.get(fixed)?.label ?? String(input.name ?? fixed);
+            return { InputName: String(input.name), InputOrder: i + 1, IsActiveInput: true, ActionSetTypeId: 1,
+              Actions: [{ __type: "IRPressAction", IRCommandName: label, Order: 0, Duration: null, ActionId: 0 }] };
+          })
+        : fam.inputs.map(([name, command], i) => ({ InputName: name, InputOrder: i + 1, IsActiveInput: true, ActionSetTypeId: 1,
+            Actions: [{ __type: "IRPressAction", IRCommandName: command, Order: 0, Duration: null, ActionId: 0 }] }));
+      entry = {
+        Device: {
+          "Id-": id, Name: d.name, Manufacturer: d.manufacturer || fam.manufacturer, Model: d.model || fam.model,
+          DeviceTypeDisplayName: "Home Appliance", DeviceType: 44, Transport: 64, Icon: 44,
+          Tokens: { Parameters: [{ Key: "{d}", Value: d.entity }] },
+          AutoDetectedDevice: { Id: `${fam.tag}${id}` }
+        },
+        Commands: commands,
+        DeviceFeatures: [{
+          __type: "InputFeature", "DeviceId-": id, Id: 0, State: 1, InputType: 1, InputDelay: 0, DefaultInputDelay: 0,
+          Inputs: inputList,
+          NextActions: [], PreviousActions: []
+        }]
+      };
+      result.added.push(d.name);
+    } else {
+      entry.Device.Name = d.name;
+      result.updated.push(d.name);
+    }
+    kept.push(entry);
+    result.devices.push({ entity: d.entity, deviceId: String(entry.Device["Id-"]), name: d.name });
+  }
+  for (const [token, entry] of owned) {
+    if (!devices.some((d) => d.entity === token)) result.removed.push(entry.Device.Name);
+  }
+  state.deviceList.DevicesWithFeatures = kept;
+  state.revision = newRevision();
+  result.changed = true;
+  logEvent({ type: kind === "heos" ? "heos-devices" : "denon-devices", ...result });
+  sendJson(res, 200, result);
+}
+
 function handleSwitch2Devices(res, params) {
   const devices = Array.isArray(params.devices) ? params.devices : null;
   if (!devices) {
@@ -3780,6 +3962,9 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/androidtv/forget", "POST /api/androidtv/rename", "POST /api/androidtv/devices",
   "POST /api/firetv/pair-start", "POST /api/firetv/pair-cancel",
   "POST /api/firetv/forget", "POST /api/firetv/rename", "POST /api/firetv/devices",
+  "POST /api/denon/pair-start", "POST /api/denon/pair-cancel",
+  "POST /api/denon/refresh", "POST /api/denon/forget", "POST /api/denon/rename",
+  "POST /api/denon/devices", "POST /api/denon/heos-devices",
   "POST /api/switch2/devices", "POST /api/pairing/start", "POST /api/pairing/finish", "POST /api/pairing/cancel",
   // Checked by the hub already: Android TV inputs, and the webOS changes
   // (webos/cmd and switch2/cmd also take loopback, so the sim leaves them).
@@ -4152,6 +4337,70 @@ async function handleApi(req, res, pathname, url) {
     }
     case "POST /api/firetv/devices":
       handleFireTvDevices(res, params);
+      return;
+    case "GET /api/denon/status":
+      sendJson(res, 200, {
+        ok: true, version: "1.0.0",
+        devices: [...simDenon.devices.values()]
+      });
+      return;
+    case "GET /api/denon/discover":
+      sendJson(res, 200, {
+        ok: true, searching: false,
+        found: [
+          ...[...simDenon.devices.values()].filter((d) => d.typeId === "avr").map((d) => ({ id: `cand-${d.id}`, typeId: "avr", name: d.name, host: d.host, model: d.model, pid: "", paired: d.id })),
+          ...[...simDenon.devices.values()].filter((d) => d.typeId === "heos").map((d) => ({ id: `cand-${d.id}`, typeId: "heos", name: d.name, host: d.host, model: d.model, pid: d.pid, paired: d.id })),
+          { id: "cand-sim-avr", typeId: "avr", name: "AVR-X3800H", host: "192.168.1.50", model: "", pid: "", paired: "" },
+          { id: "cand-sim-heos", typeId: "heos", name: "Living Room", host: "192.168.1.51", model: "HEOS 7", pid: "123456789", paired: "" }
+        ]
+      });
+      return;
+    case "GET /api/denon/discover-status":
+      sendJson(res, 200, { ok: true, searching: false, found: [] });
+      return;
+    case "POST /api/denon/pair-start": {
+      const host = String(params.host ?? "");
+      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+        sendJson(res, 200, { ok: false, state: "failed", error: "Enter the device's IPv4 address, such as 192.168.1.40." });
+        return;
+      }
+      simDenon.pair = {
+        state: "preparing", host, name: String(params.name ?? ""),
+        typeId: params.typeId === "heos" ? "heos" : "avr",
+        pid: String(params.pid ?? ""), error: "", deviceId: "", at: Date.now()
+      };
+      sendJson(res, 200, simDenonPairState());
+      return;
+    }
+    case "GET /api/denon/pair-status":
+      sendJson(res, 200, simDenonPairState());
+      return;
+    case "POST /api/denon/pair-cancel": {
+      const done = simDenonPairState();
+      simDenon.pair.state = "idle";
+      sendJson(res, 200, { ...done, state: "idle" });
+      return;
+    }
+    case "POST /api/denon/refresh": {
+      const dev = simDenon.devices.get(String(params.id ?? ""));
+      sendJson(res, 200, dev ? { ok: true, device: dev } : { ok: false, error: "No such device." });
+      return;
+    }
+    case "POST /api/denon/forget":
+      simDenon.devices.delete(String(params.id ?? ""));
+      sendJson(res, 200, { ok: true });
+      return;
+    case "POST /api/denon/rename": {
+      const dev = simDenon.devices.get(String(params.id ?? ""));
+      if (dev && params.name) dev.name = String(params.name);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    case "POST /api/denon/devices":
+      handleDenonDevices(res, params, "avr");
+      return;
+    case "POST /api/denon/heos-devices":
+      handleDenonDevices(res, params, "heos");
       return;
     case "POST /api/switch2/devices":
       handleSwitch2Devices(res, params);

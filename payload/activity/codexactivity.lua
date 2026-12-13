@@ -4303,6 +4303,66 @@ HA_FAMILY.firetv = {
   power = {on = "PowerOn", off = "PowerOff"}
 }
 
+-- Denon and Marantz receivers (com.melodious.denon, avr type): fixed command
+-- set over the telnet line protocol, projected like the Fire TV family, with
+-- the receiver's renamed inputs applied by denonResolveInputs below.
+HA_FAMILY.denonavr = {
+  label = "Denon / Marantz receiver", tag = "melodious-denonavr-", protocolName = "Melodious Denon",
+  defaultManufacturer = "Denon", defaultModel = "Denon receiver",
+  deviceType = 44, typeName = "Home Appliance", icon = 44,
+  idPattern = "^denonavr[0-9a-f]+$", idHint = "a receiver id such as denonavr1a2b3c4d",
+  webhook = "http://127.0.0.1:8097/cmd",
+  protocolBody = '{"plugin":"com.melodious.denon","device":"{d}","command":"{c}"}',
+  commandNames = {
+    "PowerOn", "PowerOff", "VolumeUp", "VolumeDown", "MuteOn", "MuteOff", "Mute",
+    "InputHdmi1", "InputHdmi2", "InputHdmi3", "InputHdmi4", "InputHdmi5", "InputHdmi6",
+    "InputHdmi7", "InputSatCbl", "InputDvd", "InputBd", "InputGame", "InputMplay",
+    "InputTv", "InputTuner", "InputNet", "InputUsb", "InputBt", "InputCd",
+    "InputAux1", "InputPhono",
+    "SoundModeDirect", "SoundModePure", "SoundModeStereo", "SoundModeMovie",
+    "SoundModeMusic", "SoundModeGame",
+    "Zone2PowerOn", "Zone2PowerOff", "Zone2VolumeUp", "Zone2VolumeDown", "Zone2Mute",
+    "Zone3PowerOn", "Zone3PowerOff", "Zone3VolumeUp", "Zone3VolumeDown", "Zone3Mute"
+  },
+  inputs = {
+    {name = "HDMI 1", command = "InputHdmi1"}, {name = "HDMI 2", command = "InputHdmi2"},
+    {name = "HDMI 3", command = "InputHdmi3"}, {name = "HDMI 4", command = "InputHdmi4"},
+    {name = "HDMI 5", command = "InputHdmi5"}, {name = "HDMI 6", command = "InputHdmi6"},
+    {name = "HDMI 7", command = "InputHdmi7"}, {name = "SAT/CBL", command = "InputSatCbl"},
+    {name = "DVD", command = "InputDvd"}, {name = "Blu-ray", command = "InputBd"},
+    {name = "Game", command = "InputGame"}, {name = "Media Player", command = "InputMplay"},
+    {name = "TV", command = "InputTv"}, {name = "Tuner", command = "InputTuner"},
+    {name = "Network", command = "InputNet"}, {name = "USB/iPod", command = "InputUsb"},
+    {name = "Bluetooth", command = "InputBt"}, {name = "CD", command = "InputCd"},
+    {name = "AUX 1", command = "InputAux1"}, {name = "Phono", command = "InputPhono"}
+  },
+  power = {on = "PowerOn", off = "PowerOff"}
+}
+
+-- HEOS players (com.melodious.denon, heos type): transport/volume/presets over
+-- the HEOS CLI, with one dynamic command per favourite (denonResolveFavourites).
+-- A HEOS player has no discrete power on the wire: Play wakes it and Stop is
+-- the activity stop.
+HA_FAMILY.denonheos = {
+  label = "HEOS player", tag = "melodious-heos-", protocolName = "Melodious HEOS",
+  defaultManufacturer = "HEOS", defaultModel = "HEOS player",
+  deviceType = 44, typeName = "Home Appliance", icon = 44,
+  idPattern = "^heos[0-9a-f]+$", idHint = "a HEOS id such as heos1a2b3c4d",
+  webhook = "http://127.0.0.1:8097/cmd",
+  protocolBody = '{"plugin":"com.melodious.denon","device":"{d}","command":"{c}"}',
+  commandNames = {
+    "Play", "Pause", "PlayPause", "Stop", "Next", "Previous",
+    "VolumeUp", "VolumeDown", "MuteOn", "MuteOff", "Mute",
+    "Preset1", "Preset2", "Preset3", "Preset4", "Preset5", "Preset6"
+  },
+  inputs = {
+    {name = "Preset 1", command = "Preset1"}, {name = "Preset 2", command = "Preset2"},
+    {name = "Preset 3", command = "Preset3"}, {name = "Preset 4", command = "Preset4"},
+    {name = "Preset 5", command = "Preset5"}, {name = "Preset 6", command = "Preset6"}
+  },
+  power = {on = "Play", off = "Stop"}
+}
+
 -- Plugin-family descriptors stay on a module table to avoid adding chunk
 -- locals to the stock Lua 5.1 writer. The web broker never supplies a URL.
 HA_FAMILY.plugins = {}
@@ -4488,6 +4548,173 @@ local function webosAppsFrom(raw, label)
   return apps
 end
 
+-- Denon receiver input codes the worker reports -> fixed command names.
+HA_FAMILY.denonInputCommands = {
+  HDMI1 = "InputHdmi1", HDMI2 = "InputHdmi2", HDMI3 = "InputHdmi3", HDMI4 = "InputHdmi4",
+  HDMI5 = "InputHdmi5", HDMI6 = "InputHdmi6", HDMI7 = "InputHdmi7",
+  ["SAT/CBL"] = "InputSatCbl", DVD = "InputDvd", BD = "InputBd", GAME = "InputGame",
+  MPLAY = "InputMplay", TV = "InputTv", TUNER = "InputTuner", NET = "InputNet",
+  ["USB/IPOD"] = "InputUsb", BT = "InputBt", CD = "InputCd", AUX1 = "InputAux1",
+  PHONO = "InputPhono"
+}
+
+-- A receiver's present, renamed inputs: {code = "HDMI1", name = "Apple TV"}
+-- from the worker's list. Returns nil (keep current labels) when omitted.
+function HA_FAMILY.denonInputsFrom(raw, label)
+  if raw == nil or raw == json.null then
+    return nil
+  end
+  local list = haList(raw)
+  if not list or #list > 24 then
+    return nil, label .. ": inputs must list at most 24 inputs"
+  end
+  local inputs, seen = {}, {}
+  for i, item in ipairs(list) do
+    if type(item) ~= "table" then
+      return nil, label .. ": input " .. i .. " must be an object"
+    end
+    local code = type(item.code) == "string" and string.upper(item.code) or nil
+    if not code or not HA_FAMILY.denonInputCommands[code] then
+      return nil, label .. ": input " .. i .. " has an unknown input code"
+    end
+    if seen[code] then
+      return nil, label .. ": input " .. code .. " is listed twice"
+    end
+    seen[code] = true
+    inputs[i] = {code = code, name = haLabel(item.name, 48) or code}
+  end
+  return inputs
+end
+
+-- A HEOS player's favourites: {name = "Favourite Radio Paradise", mid = "..."}
+-- from the worker's list. Returns nil (keep current favourites) when omitted.
+function HA_FAMILY.denonFavsFrom(raw, label)
+  if raw == nil or raw == json.null then
+    return nil
+  end
+  local list = haList(raw)
+  if not list or #list > 24 then
+    return nil, label .. ": favourites must list at most 24 favourites"
+  end
+  local favs, seen = {}, {}
+  for i, item in ipairs(list) do
+    if type(item) ~= "table" then
+      return nil, label .. ": favourite " .. i .. " must be an object"
+    end
+    local name = haLabel(item.name, 48)
+    if not name or not string.match(name, "^Favourite [%w][%w _%.%+%-]*$") then
+      return nil, label .. ": favourite " .. i .. " needs a name like 'Favourite Radio Paradise'"
+    end
+    if seen[string.lower(name)] then
+      return nil, label .. ": favourite " .. name .. " is listed twice"
+    end
+    seen[string.lower(name)] = true
+    local mid = haValue(item.mid, 90)
+    if not mid or not string.match(mid, "^[%w_%.%+%-]+$") then
+      return nil, label .. ": favourite " .. name .. " has an invalid id"
+    end
+    favs[i] = {name = name, value = "fav:" .. mid}
+  end
+  return favs
+end
+
+-- Apply a receiver's renamed inputs: rename the matching fixed commands to
+-- "Input <name>" (the worker still receives the manifest command id), and
+-- limit the engine input list to the inputs the receiver reports. A
+-- re-commit that omits inputs keeps the labels the device already has.
+function HA_FAMILY.denonResolveInputs(spec, old)
+  local byCommand, reported = {}, {}
+  if spec.denonInputs then
+    for _, input in ipairs(spec.denonInputs) do
+      local commandName = HA_FAMILY.denonInputCommands[input.code]
+      byCommand[commandName] = {fixedName = commandName, commandLabel = "Input " .. input.name, inputLabel = input.name}
+      reported[commandName] = true
+    end
+  elseif old then
+    local byValue = {}
+    for _, commandName in ipairs(HA_FAMILY.denonavr.commandNames) do
+      byValue[string.lower(commandName)] = commandName
+    end
+    for _, command in ipairs(type(old.Commands) == "table" and old.Commands or {}) do
+      if type(command) == "table" and type(command.Name) == "string" then
+        local value
+        for _, param in ipairs(type(command.Parameters) == "table" and command.Parameters or {}) do
+          if param.Key == "{c}" and type(param.Value) == "string" then
+            value = param.Value
+            break
+          end
+        end
+        local commandName = byValue[string.lower(value or "")]
+        if commandName and string.sub(command.Name, 1, 6) == "Input " then
+          byCommand[commandName] = {
+            fixedName = commandName, commandLabel = command.Name,
+            inputLabel = string.sub(command.Name, 7)
+          }
+          reported[commandName] = true
+        end
+      end
+    end
+  end
+  for _, command in ipairs(spec.commands) do
+    local rename = byCommand[command.name]
+    if rename then
+      command.name = rename.commandLabel
+      command.value = string.lower(rename.fixedName)
+    end
+  end
+  if spec.denonInputs then
+    local inputs = {}
+    for _, input in ipairs(spec.inputs) do
+      if reported[input.command] and byCommand[input.command] then
+        inputs[#inputs + 1] = {name = byCommand[input.command].inputLabel, command = byCommand[input.command].commandLabel}
+      end
+    end
+    if #inputs > 0 then
+      spec.inputs = inputs
+    end
+  elseif old then
+    for _, input in ipairs(spec.inputs) do
+      local rename = byCommand[input.command]
+      if rename then
+        input.name = rename.inputLabel
+        input.command = rename.commandLabel
+      end
+    end
+  end
+end
+
+-- Keep a HEOS player's existing favourite commands when a re-commit omits
+-- favourites, and add one command per listed favourite.
+function HA_FAMILY.denonResolveFavourites(spec, old)
+  if spec.denonFavs == nil and old then
+    spec.denonFavs = {}
+    for _, command in ipairs(type(old.Commands) == "table" and old.Commands or {}) do
+      if type(command) == "table" and type(command.Name) == "string" and
+          string.sub(command.Name, 1, 10) == "Favourite " then
+        local val = command.Name
+        for _, param in ipairs(type(command.Parameters) == "table" and command.Parameters or {}) do
+          if type(param) == "table" and param.Key == "{c}" and type(param.Value) == "string" and param.Value ~= "" then
+            val = param.Value
+            break
+          end
+        end
+        spec.denonFavs[#spec.denonFavs + 1] = {name = command.Name, value = val}
+      end
+    end
+  end
+  local have = {}
+  for _, command in ipairs(spec.commands) do
+    have[string.lower(command.name)] = true
+  end
+  for _, fav in ipairs(spec.denonFavs or {}) do
+    if not have[string.lower(fav.name)] and #spec.commands < HA_MAX_COMMANDS then
+      spec.commands[#spec.commands + 1] = {name = fav.name, value = fav.value}
+      have[string.lower(fav.name)] = true
+    end
+  end
+end
+
+
 local function haDeviceSpecFrom(raw, index, family)
   family = family or HA_FAMILY
   local label = "device " .. index
@@ -4650,6 +4877,19 @@ local function haDeviceSpecFrom(raw, index, family)
       for i, input in ipairs(family.inputs) do
         spec.inputs[i] = {name = input.name, command = input.command}
       end
+    end
+    if family == HA_FAMILY.denonavr then
+      local inputs, inputsError = HA_FAMILY.denonInputsFrom(raw.inputs, label)
+      if inputsError then
+        return nil, inputsError
+      end
+      spec.denonInputs = inputs
+    elseif family == HA_FAMILY.denonheos then
+      local favs, favsError = HA_FAMILY.denonFavsFrom(raw.favourites, label)
+      if favsError then
+        return nil, favsError
+      end
+      spec.denonFavs = favs
     end
     return spec
   end
@@ -5304,6 +5544,10 @@ local function commitHaDevices(request, family)
       androidTvResolveInputs(spec, family, old)
     elseif family.webos then
       webosResolveInputsAndApps(spec, family, old)
+    elseif family == HA_FAMILY.denonavr then
+      HA_FAMILY.denonResolveInputs(spec, old)
+    elseif family == HA_FAMILY.denonheos then
+      HA_FAMILY.denonResolveFavourites(spec, old)
     elseif old and family.plugin and not HA_FAMILY.plugins.keepCommandLabels(spec, old) then
       return {ok = false, localOnly = true, error = "an existing command label belongs to another plugin command"}
     end
@@ -6598,6 +6842,10 @@ local function processRequest(raw)
     response = commitHaDevices(request, WEBOS_FAMILY)
   elseif request.op == "CommitFireTvDevices" then
     response = commitHaDevices(request, HA_FAMILY.firetv)
+  elseif request.op == "CommitDenonDevices" then
+    response = commitHaDevices(request, HA_FAMILY.denonavr)
+  elseif request.op == "CommitHeosDevices" then
+    response = commitHaDevices(request, HA_FAMILY.denonheos)
   elseif request.op == "CommitPluginDevices" then
     local family = HA_FAMILY.plugins.family(request.set)
     response = family and commitHaDevices(request, family) or

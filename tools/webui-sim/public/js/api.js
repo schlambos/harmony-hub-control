@@ -533,6 +533,50 @@ export function saveFireTvDevices({ devices, dryRun = false }) {
   return request("/api/firetv/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+/* -- Denon / Marantz receivers and HEOS players (com.melodious.denon) -- */
+
+export function getDenonStatus() {
+  return request("/api/denon/status");
+}
+
+export function discoverDenon() {
+  return request("/api/denon/discover");
+}
+
+export function discoverDenonStatus() {
+  return request("/api/denon/discover-status");
+}
+
+export function startDenonPairing({ typeId, host, name, pid }) {
+  return request("/api/denon/pair-start", { method: "POST", body: { typeId, host, name, pid } });
+}
+
+export function getDenonPairing() {
+  return request("/api/denon/pair-status");
+}
+
+export function cancelDenonPairing() {
+  return request("/api/denon/pair-cancel", { method: "POST", body: {} });
+}
+
+export function forgetDenon({ id }) {
+  return request("/api/denon/forget", { method: "POST", body: { id } });
+}
+
+export function refreshDenon({ id }) {
+  return request("/api/denon/refresh", { method: "POST", body: { id } });
+}
+
+/** The hub's whole set of Denon/Marantz receivers (CommitDenonDevices). */
+export function saveDenonDevices({ devices, dryRun = false }) {
+  return request("/api/denon/devices", { method: "POST", body: { devices, dryRun } });
+}
+
+/** The hub's whole set of HEOS players (CommitHeosDevices). */
+export function saveHeosDevices({ devices, dryRun = false }) {
+  return request("/api/denon/heos-devices", { method: "POST", body: { devices, dryRun } });
+}
+
 /** The hub's whole set of Nintendo Switch 2 wake devices (codexactivity CommitSwitch2Devices). */
 export function saveSwitch2Devices({ devices, dryRun = false }) {
   return request("/api/switch2/devices", { method: "POST", body: { devices, dryRun } });
