@@ -1620,13 +1620,34 @@ const SIM_DIAG_LINES = {
   fail: "Dec 11 09:15:03.420 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard could not serve local resource ContentUser",
   end: "Dec 11 09:15:05.001 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard acknowledged local-only sync setup.sync?end",
 };
+/* #278: mode 2 (Extender), like remote_diag.c's classifier and route. */
+const SIM_MODE2_BACKUP = "preferences.mode2.bak";
+const SIM_MODE2_FIRST = "The hub's setup mode is 2 (a hub set up as an Extender), and a remote needs the number 3.";
+const SIM_MODE2_OFFER = ` Repair hub setup saves a copy of the hub's setup file as ${SIM_MODE2_BACKUP}, changes the mode from 2 to 3 and restarts the hub once. Your account, remotes, devices and activities are not changed.`;
+const SIM_MODE2_BLOCKER_OFF = " Turn the cloud blocker on in Settings, System first: with it off, mode 3 would make the hub try Logitech's servers. Then run this check again to repair the hub's setup.";
+const SIM_MODE2_REPAIR = {
+  kind: "mode2",
+  available: true,
+  backup: SIM_MODE2_BACKUP,
+  steps: [
+    `Save a copy of the hub's setup file as ${SIM_MODE2_BACKUP}.`,
+    "Change the setup mode in that file from 2 to 3.",
+    "Restart the hub once. It is back in about two minutes.",
+  ],
+  keeps: "Your account, remotes, devices and activities are not changed.",
+};
 let simDiag;
 
 function resetSimDiag() {
   simDiag = {
     scenario: "completed",
     maxMs: Number(process.env.SIM_DIAG_MAX_MS) || 8000,
-    saved: { mode: "number3", accountId: "present", discoveryServer: "stock", isSetupComplete: "true", contextPresent: true, contextIndexed: true, setupSessionType0: "yes" },
+    saved: { mode: "number3", accountId: "present", discoveryServer: "stock", isSetupComplete: "true", contextPresent: true, contextIndexed: true, setupSessionType0: "yes", cloudBlocker: true },
+    /* After "Repair hub setup" the sim hub is "down" for this long, like the
+       hub while it restarts (POST /api/sim/diagnostics {"restartMs"}). */
+    restartMs: 0,
+    downUntil: 0,
+    repairs: 0,
     startedAt: 0,
     endedAt: 0,
     result: "idle",
@@ -1678,6 +1699,16 @@ function simDiagVerdict() {
   else if (events.has("unchanged")) code = running ? "waiting_for_sync" : "unchanged_no_sync";
   else code = running ? "waiting_for_sync" : "stopped_before_sync";
   const [title, detail] = SIM_DIAG_VERDICTS[code];
+  if (code === "hub_state_invalid" && s.mode === "number2") {
+    const extra = [
+      s.isSetupComplete === "false" ? " The hub says its setup is not complete, so a remote will not sync." : "",
+      !s.contextPresent ? " The hub's Context file is missing." : "",
+    ].join("");
+    const base = SIM_MODE2_FIRST + extra.replace(/^ /, " ");
+    return s.cloudBlocker
+      ? { code, title, detail: base + SIM_MODE2_OFFER, repair: SIM_MODE2_REPAIR }
+      : { code, title, detail: base + SIM_MODE2_BLOCKER_OFF, repair: { kind: "mode2", available: false, reason: "cloud_blocker_off" } };
+  }
   return { code, title, detail };
 }
 
@@ -1732,14 +1763,48 @@ function simDiagBody(withLines, extra = {}) {
 }
 
 function handleDiagGet(res, urlPath) {
-  sendJson(res, 200, simDiagBody(/[?&]lines=1(&|$)/.test(urlPath)));
+  if (Date.now() < simDiag.downUntil) {
+    res.socket?.destroy();
+    return;
+  }
+  const body = simDiagBody(/[?&]lines=1(&|$)/.test(urlPath));
+  /* A hub that restarted a moment ago, as the real one reports itself. */
+  if (simDiag.repairs > 0) body.hub = { ...body.hub, uptimeSeconds: 12, restartedRecently: true };
+  sendJson(res, 200, body);
+}
+
+/* POST {"action":"repair_hub_setup","confirm":true}: refuses like the hub and,
+   on success, holds mode 3 with the setup seeded, as the hub is after the restart. */
+function simDiagRepair(res, params) {
+  const s = simDiag.saved;
+  if (jsonTopToken(params.__raw, "confirm") !== "true") {
+    sendJson(res, 400, { ok: false, error: 'Repair hub setup changes the hub\'s setup file and restarts the hub, so it needs {"confirm":true}.' });
+    return;
+  }
+  if (s.mode !== "number2") {
+    sendJson(res, 409, { ok: false, error: "The hub's setup mode is not the number 2, so there is nothing to repair here and nothing was changed." });
+    return;
+  }
+  if (!s.cloudBlocker) {
+    sendJson(res, 409, { ok: false, error: "The cloud blocker is off. Turn it on in Settings, System first: with it off, mode 3 would make the hub try Logitech's servers. Nothing was changed." });
+    return;
+  }
+  Object.assign(s, { mode: "number3", isSetupComplete: "true", contextPresent: true, contextIndexed: true, setupSessionType0: "yes" });
+  simDiag.repairs += 1;
+  simDiag.downUntil = Date.now() + simDiag.restartMs;
+  sendJson(res, 200, {
+    ok: true, action: "repair_hub_setup", repaired: true, backup: SIM_MODE2_BACKUP, rebooting: true,
+    message: `The hub's setup mode is now 3 and a copy of the old file is kept as ${SIM_MODE2_BACKUP}. The hub is restarting and is back in about two minutes.`,
+  });
 }
 
 function handleDiagSet(res, params) {
   const action = jsonTopToken(params.__raw, "action");
   const restart = jsonTopToken(params.__raw, "restart") === "true";
   simDiagTick();
-  if (action === '"start"') {
+  if (action === '"repair_hub_setup"') {
+    simDiagRepair(res, params);
+  } else if (action === '"start"') {
     const running = simDiag.result === "running";
     if (!running || restart) {
       simDiag.result = "running";
@@ -1754,7 +1819,7 @@ function handleDiagSet(res, params) {
     }
     sendJson(res, 200, simDiagBody(false, { action: "stop" }));
   } else {
-    sendJson(res, 400, { ok: false, error: 'Send {"action":"start"} or {"action":"stop"} (and "restart": true to start over).' });
+    sendJson(res, 400, { ok: false, error: 'Send {"action":"start"} or {"action":"stop"} (and "restart": true to start over), or {"action":"repair_hub_setup","confirm":true}.' });
   }
 }
 
@@ -4084,6 +4149,7 @@ async function handleApi(req, res, pathname, url) {
       // Sim only: {"scenario", "maxMs", "saved": {...}} picks what the remote does and what the hub holds.
       if (typeof params.scenario === "string") simDiag.scenario = params.scenario;
       if (Number(params.maxMs) > 0) simDiag.maxMs = Number(params.maxMs);
+      if (Number(params.restartMs) >= 0 && params.restartMs !== undefined) simDiag.restartMs = Number(params.restartMs);
       if (params.saved && typeof params.saved === "object") Object.assign(simDiag.saved, params.saved);
       sendJson(res, 200, { ok: true, scenario: simDiag.scenario, maxMs: simDiag.maxMs, saved: simDiag.saved });
       return;

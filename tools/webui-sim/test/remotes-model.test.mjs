@@ -22,6 +22,7 @@ import {
   diagnosticsChecks,
   diagnosticsPollDelay,
   diagnosticsReportFilename,
+  diagnosticsRepair,
   diagnosticsVerdict,
   maskLine,
   keyComparison,
@@ -608,7 +609,7 @@ describe("diagnosticsVerdict", () => {
   for (const [code, tone] of Object.entries(tones)) {
     it(`shows ${code} as ${tone} with the hub's own words`, () => {
       const v = diagnosticsVerdict(diagSnapshot({ verdict: { code, title: `Title for ${code}`, detail: `Detail for ${code}.` } }));
-      assert.deepEqual(v, { code, tone, title: `Title for ${code}`, detail: `Detail for ${code}.`, pending: tone === "pending" });
+      assert.deepEqual(v, { code, tone, title: `Title for ${code}`, detail: `Detail for ${code}.`, pending: tone === "pending", repair: null });
     });
   }
   it("shows a verdict from a newer hub neutrally, and nothing when there is none", () => {
@@ -619,6 +620,52 @@ describe("diagnosticsVerdict", () => {
     assert.equal(diagnosticsVerdict(diagSnapshot({ verdict: { title: "No code" } })), null);
     assert.equal(diagnosticsVerdict(null), null);
     assert.equal(diagnosticsVerdict(diagSnapshot({ verdict: { code: "ready" } })).title, "Result");
+  });
+});
+
+describe("Repair hub setup (#278)", () => {
+  const screenOutcome = () => pairOutcome({ before: rfInfo([SMART]), after: rfInfo([SMART, TOUCH]), pair: pairReply(2, "16417") });
+  const offer = { kind: "mode2", available: true, backup: "preferences.mode2.bak", steps: ["Save a copy.", "Change 2 to 3.", "Restart the hub once."], keeps: "Nothing else changes." };
+  const mode2Snapshot = (repair) => diagSnapshot({
+    checks: { ...diagSnapshot().checks, preferences: { read: true, mode: "number2", accountId: "present", discoveryServer: "stock" } },
+    verdict: { code: "hub_state_invalid", title: "The hub's saved setup is not valid", detail: "Mode 2.", repair },
+  });
+
+  it("carries the hub's offer and its own steps", () => {
+    assert.deepEqual(diagnosticsRepair(offer), { kind: "mode2", available: true, backup: "preferences.mode2.bak", steps: offer.steps, keeps: "Nothing else changes." });
+    assert.deepEqual(diagnosticsVerdict(mode2Snapshot(offer)).repair, diagnosticsRepair(offer));
+  });
+
+  it("says it is not offered while the cloud blocker is off, with no steps to press", () => {
+    assert.deepEqual(diagnosticsRepair({ kind: "mode2", available: false, reason: "cloud_blocker_off" }), { kind: "mode2", available: false, reason: "cloud_blocker_off" });
+  });
+
+  it("offers nothing for what it does not know, or an offer with no steps", () => {
+    for (const bad of [undefined, null, "mode2", 3, {}, { kind: "other", available: true, steps: ["x"] }, { kind: "mode2", available: true }, { kind: "mode2", available: true, steps: [] }]) {
+      assert.equal(diagnosticsRepair(bad), null, JSON.stringify(bad));
+    }
+  });
+
+  it("shows mode 2 as a problem in the checks, in plain words", () => {
+    const mode = row(mode2Snapshot(offer), "mode");
+    assert.equal(mode.tone, "error");
+    assert.match(mode.value, /^2, the mode of a hub set up as an Extender/);
+    assert.match(mode.value, /needs the number 3/);
+  });
+
+  it("points the first-sync card at the repair only when it is on offer", () => {
+    const withOffer = firstSyncGuidance(screenOutcome(), mode2Snapshot(offer));
+    assert.equal(withOffer.kind, "error");
+    assert.match(withOffer.text, /^Mode 2\. Open Remote setup diagnostics below and press Repair hub setup\.$/);
+    const blocked = firstSyncGuidance(screenOutcome(), mode2Snapshot({ kind: "mode2", available: false, reason: "cloud_blocker_off" }));
+    assert.equal(blocked.text, "Mode 2.");
+    const none = firstSyncGuidance(screenOutcome(), mode2Snapshot(undefined));
+    assert.equal(none.text, "Mode 2.");
+  });
+
+  it("never points other errors at it", () => {
+    const other = diagSnapshot({ verdict: { code: "fetch_failed", title: "T", detail: "D.", repair: offer } });
+    assert.equal(firstSyncGuidance(screenOutcome(), other).text, "D.");
   });
 });
 

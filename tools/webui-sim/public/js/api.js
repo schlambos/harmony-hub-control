@@ -211,6 +211,17 @@ export function setRemoteDiagnostics(action, { restart = false } = {}) {
   });
 }
 
+// #278: "Repair hub setup". A hub that Logitech's cloud activated in mode 2
+// keeps that mode after it is rooted, so a screen remote pairs and never
+// syncs. The hub saves a copy of its setup file, changes the mode to 3 and
+// restarts. Only sent after the person has read what it will do.
+export function repairHubSetup() {
+  return request("/api/remotes/diagnostics", {
+    method: "POST",
+    body: { action: "repair_hub_setup", confirm: true },
+  });
+}
+
 // Open the hub's pairing window and wait for it to close (up to `seconds`
 // plus a little). Answers with the slot table from before and after.
 export function pairRemote({ seconds }) {

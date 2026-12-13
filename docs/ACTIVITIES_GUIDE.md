@@ -569,7 +569,11 @@ If it still won't finish, **Settings → Remotes → Remote setup diagnostics**
 checks the hub's saved setup, then watches for five minutes what the remote
 asks the hub for and says where setup stops: the remote never asked, the hub
 answered and the remote stopped, the remote and hub disagree about the
-account, something failed while it synced, or it completed. Click **Start
+account, something failed while it synced, or it completed. A hub that
+Logitech's cloud set up (as an Extender, setup mode 2) and that was rooted
+afterwards shows its setup mode as the problem: **Repair hub setup** in that
+card saves a copy of the hub's setup file, changes the mode to 3 and restarts
+the hub once — with the cloud blocker on, which the card checks first. Click **Start
 5-minute check**, lift the remote off its powered cradle for 15 seconds, set it
 back, and watch. **Download redacted diagnostics** saves one text file to
 attach to a GitHub issue; the hub masks email addresses, Wi-Fi names and

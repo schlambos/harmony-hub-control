@@ -1743,15 +1743,36 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/remotes/diagnostics" -Method Post `
 - `GET` reads files, so it is cheap: `checks` come from
   `/data/luaworks/provision/preferences`, the `statedigest` file,
   `/data/resources/Context.json` and `index.json`, and the radio's slot table.
-  Only words come back (`present`, `missing`, `number3`, `stock`, `custom`),
+  Only words come back (`present`, `missing`, `number3`, `number2`, `stock`, `custom`),
   never an account id, a token, an address or a radio id. While a pairing window
   is open the slot table is not read (`pairingOpen`), and while a capture runs
   it is skipped too (`"skipped":true`), because every `rf.info` writes lines
   into the log being followed.
-- `POST` takes JSON only (`{"action":"start"}` or `{"action":"stop"}`) and the
-  same Origin rule as the other writes. `start` with a capture running answers
+- `POST` takes JSON only (`{"action":"start"}`, `{"action":"stop"}` or
+  `{"action":"repair_hub_setup","confirm":true}`) and the same Origin rule as the
+  other writes. `start` with a capture running answers
   `"alreadyRunning":true` and changes nothing; `"restart":true` stops the
   running capture cleanly and starts over, replacing the file.
+- `repair_hub_setup` (#278) is for a hub that Logitech's cloud activated in
+  setup mode 2 (stock's "Extender" mode: an account id, but no resource or sync
+  path) and that was rooted afterwards. Its offline setup is only seeded in
+  mode 3, so a remote with a screen pairs and never syncs
+  (`preferences.mode` reads `number2`, `isSetupComplete` stays `false`, and
+  `Context` is missing). With the cloud blocker on and the number 2 in
+  `/data/luaworks/provision/preferences`, it keeps a copy of that file as
+  `preferences.mode2.bak` next to it (owner-only; an older copy moves to
+  `preferences.mode2.bak.1`), changes that one JSON token from `2` to `3` (every
+  other byte stays, the file keeps its permissions), reads the file back, answers
+  `{"ok":true,"repaired":true,"backup":"preferences.mode2.bak","rebooting":true,
+  "message":…}` and restarts the hub about three seconds later. `confirm` must be
+  the JSON `true`: anything else is `400`. It answers `409` and changes nothing
+  when the cloud blocker is off (mode 3 would make the hub try Logitech's
+  servers), the file can't be read, is not a JSON object, or its mode is
+  anything but the number 2 (the text `"2"`, 0, 1, 3 and 4 included); `500`
+  when the copy or the change can't be saved (the file is put back). On the next
+  start the setup is seeded, as on a blank hub. The hub also does this on its
+  own at boot (`netservicestarter.lua`, `codex hub setup: mode 2 changed to 3`
+  in the log) and restarts once; after it the mode is 3, so it can't repeat.
 - The capture is one process that follows `logread -f` (it skips everything
   already in the log when it starts, found by a marker line it writes), keeps
   only lines about a remote's setup (`getProvisionInfo`, `statedigest`,
@@ -1770,7 +1791,11 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/remotes/diagnostics" -Method Post `
   remote's sync ended), `capped` (the file filled) or `error`. `?lines=1` adds
   `lines`: the kept lines, masked a second time on the way out.
 - `verdict.code` is one of `ready`, `no_screen_remote`, `hub_state_invalid`
-  (setup mode not the number 3, setup complete flag not set, `Context` missing
+  (setup mode not the number 3 (when it is the number 2 the verdict carries
+  `repair`: `{"kind":"mode2","available":true,"backup":"preferences.mode2.bak",
+  "steps":[…],"keeps":"…"}` with the three things the repair does, in the hub's
+  own words, or `{"kind":"mode2","available":false,"reason":"cloud_blocker_off"}`
+  while the cloud blocker is off, when there is nothing to press), setup complete flag not set, `Context` missing
   or not in the index, setup session not type 0, or the hub refused the
   remote's state request), `waiting`, `waiting_for_sync`,
   `syncing`, `never_asked`, `stopped_before_sync`, `account_conflict`

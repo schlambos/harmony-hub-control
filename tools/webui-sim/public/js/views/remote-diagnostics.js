@@ -16,6 +16,9 @@ import { DIAGNOSTICS_POLL_MS, buildDiagnosticsReport, diagnosticsPollDelay } fro
 export const HOLD_REASON = "remote-diagnostics";
 /** Failed reads in a row before the page gives up on a running capture. */
 export const MAX_FAILURES = 3;
+/** After "Repair hub setup" the hub restarts: how often to ask whether it is back, and for how long. */
+export const REPAIR_POLL_MS = 10000;
+export const REPAIR_MAX_POLLS = 36;
 
 export function createDiagnosticsController({
   api,
@@ -27,9 +30,14 @@ export function createDiagnosticsController({
   onChange = () => {},
 }) {
   /* snapshot: undefined until the first read, null when it failed.
-     busy: "", "loading", "starting", "stopping" or "downloading". */
-  const state = { snapshot: undefined, error: "", busy: "", failures: 0 };
+     busy: "", "loading", "starting", "stopping", "repairing" or "downloading".
+     repaired (#278): null, or what "Repair hub setup" did and where the hub's
+     restart is: phase "restarting" (asking every REPAIR_POLL_MS), "back" (the
+     hub answered again, with the setup read afresh) or "late" (it did not
+     answer in time). */
+  const state = { snapshot: undefined, error: "", busy: "", failures: 0, repaired: null };
   let timer = null;
+  let restartTimer = null;
   let held = false;
   let disposed = false;
   let generation = 0;
@@ -52,6 +60,11 @@ export function createDiagnosticsController({
   function cancelTimer() {
     if (timer !== null) clearTimer(timer);
     timer = null;
+  }
+
+  function cancelRestartTimer() {
+    if (restartTimer !== null) clearTimer(restartTimer);
+    restartTimer = null;
   }
 
   /* Poll again while the capture runs; let the page's polling go when it is over. */
@@ -102,6 +115,8 @@ export function createDiagnosticsController({
 
   async function load() {
     const mine = ++generation;
+    /* A read the person asked for after the repair: the notice has been seen. */
+    if (state.repaired && state.repaired.phase !== "restarting") state.repaired = null;
     state.busy = "loading";
     state.error = "";
     emit();
@@ -167,6 +182,80 @@ export function createDiagnosticsController({
     schedule();
   }
 
+  /* #278: ask the hub to repair its setup (mode 2 to 3) and restart. The page
+     has already shown the person what it does and asked. Afterwards the hub
+     is down for a while: read it every REPAIR_POLL_MS until it answers again
+     having restarted (it was seen down, or its uptime went backwards), then
+     show the setup it holds now. */
+  async function repair() {
+    if (state.busy && state.busy !== "loading") return;
+    if (running()) return;
+    const mine = ++generation;
+    cancelTimer();
+    cancelRestartTimer();
+    state.busy = "repairing";
+    state.error = "";
+    state.repaired = null;
+    emit();
+    const before = state.snapshot?.hub?.uptimeSeconds;
+    let reply;
+    try {
+      reply = await api.repairHubSetup();
+    } catch (error) {
+      if (mine !== generation || disposed) return;
+      state.busy = "";
+      state.error = error?.message || "The hub couldn't repair its setup.";
+      emit();
+      return;
+    }
+    if (mine !== generation || disposed) return;
+    state.busy = "";
+    state.repaired = {
+      phase: "restarting",
+      backup: String(reply?.backup || ""),
+      message: String(reply?.message || ""),
+      polls: 0,
+      sawDown: false,
+      uptimeBefore: typeof before === "number" && before >= 0 ? before : null,
+    };
+    emit();
+    waitForRestart();
+  }
+
+  function waitForRestart() {
+    cancelRestartTimer();
+    if (disposed || state.repaired?.phase !== "restarting") return;
+    restartTimer = setTimer(checkRestart, REPAIR_POLL_MS);
+  }
+
+  async function checkRestart() {
+    restartTimer = null;
+    const repaired = state.repaired;
+    if (disposed || repaired?.phase !== "restarting") return;
+    repaired.polls += 1;
+    try {
+      const snapshot = await api.getRemoteDiagnostics();
+      if (disposed || state.repaired !== repaired) return;
+      const uptime = snapshot?.hub?.uptimeSeconds;
+      const restarted = repaired.sawDown ||
+        (typeof uptime === "number" && uptime >= 0 && repaired.uptimeBefore !== null && uptime < repaired.uptimeBefore);
+      if (restarted) {
+        state.snapshot = withRemotes(snapshot, state.snapshot);
+        state.failures = 0;
+        repaired.phase = "back";
+        emit();
+        schedule();
+        return;
+      }
+    } catch (error) {
+      if (disposed || state.repaired !== repaired) return;
+      repaired.sawDown = true;
+    }
+    if (repaired.polls >= REPAIR_MAX_POLLS) repaired.phase = "late";
+    emit();
+    waitForRestart();
+  }
+
   /* The file to attach: a fresh read with the captured lines. */
   async function report() {
     if (state.busy === "downloading") return null;
@@ -189,8 +278,9 @@ export function createDiagnosticsController({
     disposed = true;
     generation += 1;
     cancelTimer();
+    cancelRestartTimer();
     release();
   }
 
-  return { state, load, start, stop, report, dispose, running, pollMs: DIAGNOSTICS_POLL_MS };
+  return { state, load, start, stop, repair, report, dispose, running, pollMs: DIAGNOSTICS_POLL_MS };
 }
