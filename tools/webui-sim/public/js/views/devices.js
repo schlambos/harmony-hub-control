@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetSony, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getSonyStatus, getWebOsStatus, postApiForm, postHubForm, refreshSonyTv, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveSonyDevices, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetSamsungTv, forgetSony, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getSamsungStatus, getSonyStatus, getWebOsStatus, postApiForm, postHubForm, refreshSamsungTv, refreshSonyTv, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveSonyDevices, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -42,6 +42,8 @@ import { controllerTypeLabel, isSwitch2Device, switch2ConfigOf, switch2DeviceSet
 import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdOf, webOsInputsFromTv, webOsStatusText } from "./webos-model.js";
 import { openWebOsSheet } from "./webos-sheet.js";
+import { isSamsungDevice, samsungIdOf, samsungStatusText } from "./samsung-model.js";
+import { openSamsungSheet } from "./samsung-sheet.js";
 import { isSonyDevice, sonyConfigOf, sonyDeviceSet, sonyIdOf, sonyStatusText } from "./sony-model.js";
 import { openSonySheet } from "./sony-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
@@ -412,8 +414,8 @@ export function createDevicesView(section) {
     // Network TV, Switch 2 wake, hub Bluetooth keyboard and Home Assistant
     // commands are owned by their writers: no per-command Edit or Delete
     // (those go through the IR endpoints).
-    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) && !isSonyDevice(device) &&
-      !isHubBtEntry(device.entry) && !isHaDevice(device);
+    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) &&
+      !isSamsungDevice(device) && !isSonyDevice(device) && !isHubBtEntry(device.entry) && !isHaDevice(device);
     const list = device.commands
       .map((c, i) => ({ c, i }))
       .filter(({ c }) => !q || c.name.toLowerCase().includes(q));
@@ -473,6 +475,7 @@ export function createDevicesView(section) {
     const haStrip = haStateStripMarkup([device], hub.state.haState, { single: true });
     const androidtv = isAndroidTvDevice(device);
     const webos = isWebOsDevice(device);
+    const samsung = isSamsungDevice(device);
     const sony = isSonyDevice(device);
     const switch2 = isSwitch2Device(device);
     const ha = isHaDevice(device);
@@ -486,7 +489,9 @@ export function createDevicesView(section) {
         ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-webos-status>LG webOS · ${escapeHtml(webOsStatusText(null, webosCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="webos-edit">${webosCfg?.paired ? "Pair / Edit" : "Pair with TV"}</button><button type="button" class="btn btn-text" data-act="webos-refresh">Refresh inputs &amp; apps</button></div></div>`
         : sony
           ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-sony-status>Sony Bravia · ${escapeHtml(sonyStatusText(null, sonyCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="sony-edit">Edit details</button><button type="button" class="btn btn-text" data-act="sony-refresh">Refresh buttons &amp; inputs</button></div></div>`
-        : switch2
+          : samsung
+          ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-samsung-status>Samsung TV · checking the connection…</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="samsung-edit">Pair / Edit</button><button type="button" class="btn btn-text" data-act="samsung-refresh">Refresh state</button></div></div>`
+          : switch2
           ? `<p class="list-note s2-status">Switch 2 wake · ${escapeHtml(controllerTypeLabel(s2cfg?.pid))} · Wake only (2 s BLE beacon). Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
           : pairKind
             ? `<div class="webos-status-bar"><p class="list-note pairing-status" data-pairing-status>${escapeHtml(PAIRING_KINDS[pairKind].label)} · checking whether it's paired…</p>${PAIRING_KINDS[pairKind].canPair ? `<div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="pair-again" aria-haspopup="dialog">Pair again…</button></div>` : ""}</div>`
@@ -499,7 +504,9 @@ export function createDevicesView(section) {
         ? `<p class="list-note">Commands are sent directly to your LG webOS TV over the LAN (Power On uses Wake-on-LAN when a MAC is configured).</p>`
         : sony
           ? `<p class="list-note">Commands are sent directly to your Sony Bravia TV over the LAN (discrete power, HDMI and tuner inputs, volume and mute, and every remote button).</p>`
-        : switch2
+          : samsung
+          ? `<p class="list-note">Commands are sent directly to your Samsung TV over the LAN (Power On uses Wake-on-LAN when a MAC is configured).</p>`
+          : switch2
           ? `<p class="list-note">Tap <strong>Wake</strong> below to send the 2-second Bluetooth wake burst. Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
           : ha
             ? `<p class="list-note">Commands for this device come from Home Assistant. Rename them there.</p>`
@@ -543,9 +550,10 @@ export function createDevicesView(section) {
     showTrackedInput(device);
     if (androidtv) showAndroidTvStatus(device);
     else if (webos) showWebOsStatus(device);
+    else if (samsung) showSamsungStatus(device);
     else if (sony) showSonyStatus(device);
     else stopAndroidTvStatus();
-    if (pairKind && !androidtv && !webos && !sony) showPairingStatus(device, pairKind);
+    if (pairKind && !androidtv && !webos && !samsung && !sony) showPairingStatus(device, pairKind);
     const side = root.querySelector(".remote-side");
     if (side) wireMoreKeys(side, { source: panelSource, send: sendAction, keyEvents: false });
   }
@@ -679,6 +687,44 @@ export function createDevicesView(section) {
       snackbar(`Updated ${d.name} (${inputs.length} HDMI input${inputs.length === 1 ? "" : "s"}, ${apps.length} app${apps.length === 1 ? "" : "s"})`);
     } catch (error) {
       snackbar(error.message || "Could not refresh inputs and apps.", { error: true });
+    }
+  }
+
+  function showSamsungStatus(d) {
+    stopAndroidTvStatus();
+    const run = tvStatusRun;
+    const line = root.querySelector("[data-samsung-status]");
+    const live = () => run === tvStatusRun && line?.isConnected && !section.hidden;
+    const tick = async () => {
+      if (!live()) return;
+      if (!document.hidden) {
+        let text;
+        try {
+          const st = await getSamsungStatus();
+          const found = (st.tvs ?? []).find((tv) => tv.id === samsungIdOf(d));
+          text = samsungStatusText(found, null);
+        } catch (error) {
+          text = error.message || "The hub's Samsung TV plugin didn't answer.";
+        }
+        if (!live()) return;
+        const next = `Samsung TV · ${text}`;
+        if (line.textContent !== next) line.textContent = next;
+      }
+      tvStatusTimer = setTimeout(tick, TV_STATUS_REFRESH_MS);
+    };
+    tick();
+  }
+
+  async function refreshSamsungDevice(d) {
+    const id = samsungIdOf(d);
+    if (!id) return;
+    snackbar(`Refreshing ${d.name}…`);
+    try {
+      const res = await refreshSamsungTv({ id });
+      if (!res?.ok) throw new Error(res?.error || "Could not refresh from the TV.");
+      snackbar(`Updated ${d.name}`);
+    } catch (error) {
+      snackbar(error.message || "Could not refresh from the TV.", { error: true });
     }
   }
 
@@ -1281,7 +1327,9 @@ export function createDevicesView(section) {
       items: [
         { id: "edit", label: "Edit details", icon: "edit_outlined" },
         ...touchScreenItems(d),
-        { id: "delete", label: "Delete device", icon: "delete_outlined", destructive: true },
+        // Generic plugin devices have no removal route yet; unpairing a
+        // Samsung TV lives in its Edit sheet instead.
+        ...(isSamsungDevice(d) ? [] : [{ id: "delete", label: "Delete device", icon: "delete_outlined", destructive: true }]),
       ],
       onSelect: (choice) => {
         if (choice === "edit") {
@@ -1290,9 +1338,11 @@ export function createDevicesView(section) {
               ? openSwitch2Sheet({ device: d })
               : isWebOsDevice(d)
                 ? openWebOsSheet({ device: d })
-                : isSonyDevice(d)
-                  ? openSonySheet({ device: d })
-                  : openDeviceSheet({ device: d }),
+                : isSamsungDevice(d)
+                  ? openSamsungSheet({ device: d })
+                  : isSonyDevice(d)
+                    ? openSonySheet({ device: d })
+                    : openDeviceSheet({ device: d }),
             "[data-act='device-menu']",
           );
         }
@@ -1385,7 +1435,7 @@ export function createDevicesView(section) {
     }
     const menuBtn = event.target.closest("[data-cmd-menu]");
     if (menuBtn) {
-      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isSonyDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
+      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isSamsungDevice(device) || isSonyDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
       const c = device.commands[Number(menuBtn.dataset.cmdMenu)];
       if (c) openCommandMenu(menuBtn, c);
       return;
@@ -1401,6 +1451,7 @@ export function createDevicesView(section) {
     else if (act === "learn") track(openLearnSheet({ device }), "[data-act='learn']");
     else if (act === "import") track(openImportSheet({ device }), "[data-act='import']");
     else if (act === "webos-edit") track(openWebOsSheet({ device }), "[data-act='webos-edit']");
+    else if (act === "samsung-edit") track(openSamsungSheet({ device }), "[data-act='samsung-edit']");
     else if (act === "sony-edit") track(openSonySheet({ device }), "[data-act='sony-edit']");
     else if (act === "pair-again") {
       const opened = openPairingSheet({
@@ -1413,6 +1464,7 @@ export function createDevicesView(section) {
       if (opened) track(opened, "[data-act='pair-again']");
     }
     else if (act === "webos-refresh") refreshWebOsDevice(device);
+    else if (act === "samsung-refresh") refreshSamsungDevice(device);
     else if (act === "sony-refresh") refreshSonyDevice(device);
   });
 

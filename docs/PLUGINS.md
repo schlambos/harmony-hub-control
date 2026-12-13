@@ -232,8 +232,9 @@ references and button overrides are untouched, so nobody re-pairs a TV.
 `com.melodious.webos`, `com.melodious.androidtv` and `com.melodious.firetv`
 ship inside a release and
 replace a legacy daemon (Fire TV never had one — it is new in 3.0).
-`com.melodious.sony` (Sony Bravia TVs, `docs/SONY.md`) also ships inside a
-release but replaces nothing. The installers and the app's hub update
+`com.melodious.samsung` (Samsung Tizen TVs, `docs/SAMSUNG_TV.md`) and
+`com.melodious.sony` (Sony Bravia TVs, `docs/SONY.md`) also ship inside a
+release but replace nothing. The installers and the app's hub update
 install them, with these rules.
 
 - **Delivery.** The package is never kept on flash. The installer or the update

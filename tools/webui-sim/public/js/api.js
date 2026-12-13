@@ -612,6 +612,44 @@ export function saveWebOsDevices({ devices, dryRun = false }) {
   return request("/api/webos/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+/* -- Samsung Tizen TVs (com.melodious.samsung plugin, proxied by codex_webui) - */
+
+export function getSamsungStatus() {
+  return request("/api/samsung/status");
+}
+
+export function saveSamsungTv(body) {
+  return request("/api/samsung/save", { method: "POST", body });
+}
+
+export function startSamsungPairing(body) {
+  return request("/api/samsung/pair-start", { method: "POST", body });
+}
+
+export function getSamsungPairStatus() {
+  return request("/api/samsung/pair-status");
+}
+
+export function cancelSamsungPairing() {
+  return request("/api/samsung/pair-cancel", { method: "POST", body: {} });
+}
+
+export function submitSamsungPairing(body) {
+  return request("/api/samsung/pair-submit", { method: "POST", body });
+}
+
+export function refreshSamsungTv({ id }) {
+  return request("/api/samsung/refresh", { method: "POST", body: { id } });
+}
+
+export function forgetSamsungTv({ id }) {
+  return request("/api/samsung/forget", { method: "POST", body: { id } });
+}
+
+export function sendSamsungCommand({ device, command }) {
+  return request("/api/samsung/cmd", { method: "POST", body: { device, command } });
+}
+
 export function getSimEvents() {
   return request(["/api", "sim", "events"].join("/"));
 }
