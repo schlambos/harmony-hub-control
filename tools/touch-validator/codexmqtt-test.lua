@@ -688,6 +688,8 @@ local initialState = initialStatePkt and decodeJson(initialStatePkt.payload) or 
 check("publishes initial retained hub state with device and command counts",
   initialStatePkt ~= nil and initialStatePkt.retain == true and
     initialState.activityId == "-1" and initialState.activity == "PowerOff" and
+    initialState.digestActivityId == "-1" and
+    initialState.digestActivity == "PowerOff" and
     initialState.deviceCount == 2 and initialState.commandCount == 5 and
     initialState.firmware == "4.15.600" and initialState.ip == "192.168.1.50",
   initialStatePkt and initialStatePkt.payload)
@@ -697,6 +699,32 @@ hub.nowSec = hub.nowSec + 11
 stepTask()
 local _, unchangedPubs = publishedByTopic(sock)
 check("unchanged state is not republished on poll", #unchangedPubs == 0)
+
+-- Activity starting: the account still reports PowerOff,
+-- while the state digest already identifies the target activity.
+sock.tx = ""
+hub.account.currentActivityId = "-1"
+hub.digest.activityId = "101"
+hub.digest.activityStatus = 1
+hub.digest.stateVersion = 8
+hub.nowSec = hub.nowSec + 11
+stepTask()
+
+local startingMap = publishedByTopic(sock)
+local startingPkt = startingMap["harmony/living/state"]
+local startingState = startingPkt and decodeJson(startingPkt.payload) or {}
+
+check("publishes target activity during startup without changing current activity",
+  startingPkt ~= nil and startingPkt.retain == true and
+    startingState.activityId == "-1" and
+    startingState.activity == "PowerOff" and
+    startingState.digestActivityId == "101" and
+    startingState.digestActivity == "Watch Movie" and
+    startingState.activityStatus == 1 and
+    startingState.stateVersion == 8,
+  startingPkt and startingPkt.payload)
+
+sock.tx = ""
 
 hub.account.currentActivityId = "101"
 hub.digest.activityId = "101"
@@ -709,8 +737,103 @@ local updatedState = updatedMap["harmony/living/state"] and decodeJson(updatedMa
 check("activity/digest change publishes updated retained state",
   #updatedPubs == 1 and updatedMap["harmony/living/state"].retain == true and
     updatedState.activityId == "101" and updatedState.activity == "Watch Movie" and
+    updatedState.digestActivityId == "101" and
+    updatedState.digestActivity == "Watch Movie" and
     updatedState.activityStatus == 2 and updatedState.stateVersion == 9,
   updatedMap["harmony/living/state"] and updatedMap["harmony/living/state"].payload)
+
+-- Switching activities: keep the current activity while exposing
+-- the target activity reported by the state digest.
+sock.tx = ""
+hub.account.currentActivityId = "101"
+hub.digest.activityId = "102"
+hub.digest.activityStatus = 1
+hub.digest.stateVersion = 10
+hub.nowSec = hub.nowSec + 11
+stepTask()
+
+local switchingMap = publishedByTopic(sock)
+local switchingPkt = switchingMap["harmony/living/state"]
+local switchingState = switchingPkt and decodeJson(switchingPkt.payload) or {}
+
+check("activity transition exposes both current and target activities",
+  switchingPkt ~= nil and switchingPkt.retain == true and
+    switchingState.activityId == "101" and
+    switchingState.activity == "Watch Movie" and
+    switchingState.digestActivityId == "102" and
+    switchingState.digestActivity == "Listen to Music" and
+    switchingState.activityStatus == 1,
+  switchingPkt and switchingPkt.payload)
+
+-- Activity stopping.
+sock.tx = ""
+hub.digest.activityId = "101"
+hub.digest.activityStatus = 3
+hub.digest.stateVersion = 11
+hub.nowSec = hub.nowSec + 11
+stepTask()
+
+local stoppingMap = publishedByTopic(sock)
+local stoppingPkt = stoppingMap["harmony/living/state"]
+local stoppingState = stoppingPkt and decodeJson(stoppingPkt.payload) or {}
+
+check("stopping activity preserves its identity and engine status",
+  stoppingPkt ~= nil and stoppingPkt.retain == true and
+    stoppingState.activityId == "101" and
+    stoppingState.digestActivityId == "101" and
+    stoppingState.digestActivity == "Watch Movie" and
+    stoppingState.activityStatus == 3,
+  stoppingPkt and stoppingPkt.payload)
+
+-- Activity fully stopped.
+sock.tx = ""
+hub.account.currentActivityId = "-1"
+hub.digest.activityId = "-1"
+hub.digest.activityStatus = 0
+hub.digest.stateVersion = 12
+hub.nowSec = hub.nowSec + 11
+stepTask()
+
+local stoppedMap = publishedByTopic(sock)
+local stoppedPkt = stoppedMap["harmony/living/state"]
+local stoppedState = stoppedPkt and decodeJson(stoppedPkt.payload) or {}
+
+check("completed shutdown reports PowerOff in both activity fields",
+  stoppedPkt ~= nil and stoppedPkt.retain == true and
+    stoppedState.activityId == "-1" and
+    stoppedState.activity == "PowerOff" and
+    stoppedState.digestActivityId == "-1" and
+    stoppedState.digestActivity == "PowerOff" and
+    stoppedState.activityStatus == 0,
+  stoppedPkt and stoppedPkt.payload)
+
+-- Restore the running activity for subsequent tests.
+hub.account.currentActivityId = "101"
+hub.digest.activityId = "101"
+hub.digest.activityStatus = 2
+hub.digest.stateVersion = 9
+
+-- Missing digest activity must not be reported as a known target.
+sock.tx = ""
+hub.digest.activityId = nil
+hub.digest.stateVersion = 10
+hub.nowSec = hub.nowSec + 11
+stepTask()
+
+local missingMap = publishedByTopic(sock)
+local missingPkt = missingMap["harmony/living/state"]
+local missingState = missingPkt and decodeJson(missingPkt.payload) or {}
+
+check("missing digest activity preserves legacy state and omits digest fields",
+  missingPkt ~= nil and
+    missingState.activityId == "101" and
+    missingState.activity == "Watch Movie" and
+    missingState.digestActivityId == nil and
+    missingState.digestActivity == nil,
+  missingPkt and missingPkt.payload)
+
+hub.digest.activityId = "101"
+hub.digest.stateVersion = 9
 
 -- Home Assistant birth status ("online") forces discovery + state republish.
 sock.tx = ""

@@ -218,6 +218,9 @@ static void test_filter(void) {
         {"luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 13 ] [ cmd: harmony.automation?getstate ]", 0},
         {"wpa_supplicant[75]: WPA: Group rekeying completed with 02:00:5e:10:20:30 [GTK=CCMP]", 0},
         {"luaworks[326]: w.system [N]: codex time sync: clock within 2 s of pool.ntp.org", 0},
+        /* #525: an OOM kill is why a hub restarted, and the capture keeps it. */
+        {"kernel: Out of memory: Killed process 469 (lua) total-vm:10432kB, anon-rss:6200kB", 1},
+        {"kernel: oom-kill:constraint=CONSTRAINT_NONE,task=lua,pid=469,uid=0", 1},
         {"hal[342]: hot_send_data: HOT >TX sending type=489", 0},
         {"kernel: perf. counters reset", 0},
         {"", 0},
@@ -329,7 +332,14 @@ static void test_verdicts_from_logs(void) {
         {"stopped_before_sync.log", RDIAG_CAP_DONE, RDIAG_V_STOPPED_BEFORE_SYNC, "1 link loss right around then"},
         {"stopped_before_sync.log", RDIAG_CAP_RUNNING, RDIAG_V_WAITING_FOR_SYNC, NULL},
         {"account_conflict_custom_discovery.log", RDIAG_CAP_DONE, RDIAG_V_ACCOUNT_CONFLICT, "discovery server is not the stock address"},
-        {"account_conflict_absent.log", RDIAG_CAP_DONE, RDIAG_V_ACCOUNT_CONFLICT, "refused the remote's state request with error 500"},
+        {"digest_refused_500.log", RDIAG_CAP_DONE, RDIAG_V_HUB_STATE_INVALID, "refused the remote's state request with error 500"},
+        {"unchanged_304.log", RDIAG_CAP_DONE, RDIAG_V_UNCHANGED_NO_SYNC, "\"not changed\" (304)"},
+        {"unchanged_304.log", RDIAG_CAP_RUNNING, RDIAG_V_WAITING_FOR_SYNC, NULL},
+        /* #525 as reported: a 304 must not become an account conflict. */
+        {"issue525-first-195914.log", RDIAG_CAP_DONE, RDIAG_V_STOPPED_BEFORE_SYNC, "did not start to sync"},
+        {"issue525-post-remote-reboot.log", RDIAG_CAP_DONE, RDIAG_V_NEVER_ASKED, "no request from the remote"},
+        {"issue525-post-hub-reboot.log", RDIAG_CAP_DONE, RDIAG_V_STOPPED_BEFORE_SYNC, "did not start to sync"},
+        {"issue525-post-all-reboot.log", RDIAG_CAP_DONE, RDIAG_V_UNCHANGED_NO_SYNC, "\"not changed\" (304)"},
         {"account_conflict_mode_account.log", RDIAG_CAP_DONE, RDIAG_V_ACCOUNT_CONFLICT, "no account id"},
         {"account_conflict_mode_account.log", RDIAG_CAP_RUNNING, RDIAG_V_ACCOUNT_CONFLICT, "text \"3\""},
         {"setup_incomplete.log", RDIAG_CAP_DONE, RDIAG_V_HUB_STATE_INVALID, "setup is not complete"},
@@ -410,6 +420,169 @@ static void test_verdicts_from_saved_state(void) {
     classify_static(&s, RDIAG_CAP_NONE, RDIAG_V_READY, NULL, "nothing read");
 }
 
+/* #278: the hub that Logitech's cloud activated in mode 2. */
+static void classify_repair(const struct rdiag_static *s, int want_repair, const char *detail, const char *what) {
+    struct rdiag_events e;
+    struct rdiag_verdict v;
+    rdiag_events_init(&e);
+    rdiag_classify(s, &e, RDIAG_CAP_NONE, &v);
+    CHECK(strcmp(v.code, RDIAG_V_HUB_STATE_INVALID) == 0 || want_repair == RDIAG_REPAIR_NONE,
+        "%s: verdict %s (%s)", what, v.code, v.detail);
+    CHECK(v.repair == want_repair, "%s: repair want %d got %d (%s)", what, want_repair, v.repair, v.detail);
+    if (detail) CHECK(has(v.detail, detail), "%s: detail lacks '%s': %s", what, detail, v.detail);
+}
+
+static void test_mode2_repair(void) {
+    struct rdiag_static s;
+    struct rdiag_events e;
+    struct rdiag_verdict v;
+
+    /* mode 2 is read as the number 2, and not as any other shape. */
+    rdiag_static_init(&s);
+    rdiag_prefs_parse("{\"accountId\":\"1\",\"mode\":2}", &s);
+    CHECK(s.mode == RDIAG_MODE_NUMERIC_2, "number 2: %d", s.mode);
+    rdiag_static_init(&s);
+    rdiag_prefs_parse("{\"accountId\":\"1\",\"mode\":\"2\"}", &s);
+    CHECK(s.mode == RDIAG_MODE_OTHER, "the text 2 is not the number 2: %d", s.mode);
+    rdiag_static_init(&s);
+    rdiag_prefs_parse("{\"mode\":2.5}", &s);
+    CHECK(s.mode == RDIAG_MODE_OTHER, "2.5: %d", s.mode);
+    CHECK(s.cloud_blocker == RDIAG_UNKNOWN, "the blocker is unknown until the route reads it");
+
+    /* mode 2, cloud blocker on: the repair is offered, and says what it does. */
+    good_static(&s);
+    s.mode = RDIAG_MODE_NUMERIC_2;
+    s.setup_complete = RDIAG_NO;
+    s.context_present = 0;
+    s.context_indexed = 0;
+    s.cloud_blocker = RDIAG_YES;
+    classify_repair(&s, RDIAG_REPAIR_MODE2, "Repair hub setup", "mode 2, blocker on");
+    classify_repair(&s, RDIAG_REPAIR_MODE2, "preferences.mode2.bak", "mode 2, blocker on: names the copy");
+    classify_repair(&s, RDIAG_REPAIR_MODE2, "from 2 to 3", "mode 2, blocker on: names the change");
+    classify_repair(&s, RDIAG_REPAIR_MODE2, "restarts the hub", "mode 2, blocker on: names the restart");
+    classify_repair(&s, RDIAG_REPAIR_MODE2, "2 (a hub set up as an Extender)", "mode 2, blocker on: says what 2 is");
+    rdiag_events_init(&e);
+    rdiag_classify(&s, &e, RDIAG_CAP_NONE, &v);
+    CHECK(!has(v.detail, "Attach this report"), "mode 2, blocker on: no 'attach' advice instead of the repair: %s", v.detail);
+    CHECK(strlen(v.detail) < sizeof(v.detail) - 1, "mode 2: the detail is not cut off");
+
+    /* mode 2, blocker off: not offered, the instruction names the cloud blocker. */
+    s.cloud_blocker = RDIAG_NO;
+    classify_repair(&s, RDIAG_REPAIR_MODE2_BLOCKER_OFF, "Turn the cloud blocker on", "mode 2, blocker off");
+    rdiag_events_init(&e);
+    rdiag_classify(&s, &e, RDIAG_CAP_NONE, &v);
+    CHECK(!has(v.detail, "Repair hub setup saves"), "mode 2, blocker off: no promise of a repair: %s", v.detail);
+
+    /* mode 2, blocker not read: nothing offered, nothing promised. */
+    s.cloud_blocker = RDIAG_UNKNOWN;
+    classify_repair(&s, RDIAG_REPAIR_NONE, "Attach this report", "mode 2, blocker unknown");
+
+    /* Other modes are never offered the repair, blocker on or off. */
+    for (int blocker = RDIAG_NO; blocker <= RDIAG_YES; blocker++) {
+        int modes[] = {RDIAG_MODE_NUMERIC_3, RDIAG_MODE_STRING_3, RDIAG_MODE_UNSET, RDIAG_MODE_OTHER};
+        for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+            good_static(&s);
+            s.mode = modes[i];
+            s.setup_complete = RDIAG_NO;
+            s.cloud_blocker = blocker;
+            rdiag_events_init(&e);
+            rdiag_classify(&s, &e, RDIAG_CAP_NONE, &v);
+            CHECK(v.repair == RDIAG_REPAIR_NONE, "mode %d blocker %d: no repair offered", modes[i], blocker);
+        }
+    }
+    /* A mode 3 hub that merely has an incomplete flag is not a mode 2 case. */
+    good_static(&s);
+    s.setup_complete = RDIAG_NO;
+    s.cloud_blocker = RDIAG_YES;
+    classify_repair(&s, RDIAG_REPAIR_NONE, "Attach this report", "mode 3 with setup incomplete");
+    /* A finished sync outranks the saved state, as before. */
+    good_static(&s);
+    s.mode = RDIAG_MODE_NUMERIC_2;
+    s.cloud_blocker = RDIAG_YES;
+    {
+        char *log = slurp("success.log");
+        rdiag_diagnose_text(log, &s, RDIAG_CAP_DONE, &e, &v);
+        CHECK(strcmp(v.code, RDIAG_V_COMPLETED) == 0 && v.repair == RDIAG_REPAIR_NONE, "a completed sync: %s", v.code);
+        free(log);
+    }
+
+    /* The hub's own log note "mode=2" is read as 2 in a digest it sent. */
+    rdiag_events_init(&e);
+    rdiag_scan_capture("<6>Dec 13 10:00:00 hub: codexactivity: getProvisionInfo ltcp mode=2 isSetupComplete=false replyCode=200\n", &e);
+    CHECK(e.provision_mode == RDIAG_MODE_NUMERIC_2, "log mode=2: %d", e.provision_mode);
+}
+
+/* rdiag_prefs_set_mode3: one token changes, every other byte stays. */
+static void expect_rewrite(const char *in, const char *want, const char *what) {
+    char out[512];
+    int rc = rdiag_prefs_set_mode3(in, out, sizeof(out));
+    CHECK(rc == 0 && strcmp(out, want) == 0, "%s: rc %d got '%s' want '%s'", what, rc, out, want);
+}
+
+static void expect_refused(const char *in, const char *what) {
+    char out[512] = "unchanged";
+    int rc = rdiag_prefs_set_mode3(in, out, sizeof(out));
+    CHECK(rc == -1 && out[0] == 0, "%s: want a refusal and an empty output, got rc %d '%s'", what, rc, out);
+}
+
+static void test_prefs_rewrite(void) {
+    char out[512], tiny[8];
+    const char *real = "{\"accountId\":\"10365807\",\"authToken\":\"tok-1\",\"configStale\":true,"
+        "\"discoveryServerUri\":\"https://svcs.myharmony.com/Discovery/Discovery.svc\",\"email\":\"owner@example.com\","
+        "\"language\":\"en\",\"mode\":2,\"name\":\"Hub\",\"remoteId\":20264150,\"subscriptions\":{},\"susChannel\":\"stable\"}\n";
+    const char *want = "{\"accountId\":\"10365807\",\"authToken\":\"tok-1\",\"configStale\":true,"
+        "\"discoveryServerUri\":\"https://svcs.myharmony.com/Discovery/Discovery.svc\",\"email\":\"owner@example.com\","
+        "\"language\":\"en\",\"mode\":3,\"name\":\"Hub\",\"remoteId\":20264150,\"subscriptions\":{},\"susChannel\":\"stable\"}\n";
+    size_t i, differing = 0;
+
+    expect_rewrite(real, want, "a hub's real file, mode in the middle");
+    for (i = 0; i < strlen(real); i++) if (real[i] != want[i]) differing++;
+    CHECK(differing == 1 && strlen(real) == strlen(want), "exactly one byte differs: %zu", differing);
+    expect_rewrite("{\"mode\":2}", "{\"mode\":3}", "mode alone");
+    expect_rewrite("{\"mode\":2,\"a\":1}", "{\"mode\":3,\"a\":1}", "mode first");
+    expect_rewrite("{\"a\":1,\"mode\":2}", "{\"a\":1,\"mode\":3}", "mode last");
+    expect_rewrite("{ \"a\" : 1 , \"mode\" : 2 }", "{ \"a\" : 1 , \"mode\" : 3 }", "spaces around everything");
+    expect_rewrite("{\n  \"mode\": 2,\n  \"a\": [1, 2]\n}\n", "{\n  \"mode\": 3,\n  \"a\": [1, 2]\n}\n", "pretty printed");
+    /* Only the top-level key: a nested or quoted "mode" is left alone. */
+    expect_rewrite("{\"sub\":{\"mode\":2},\"mode\":2}", "{\"sub\":{\"mode\":2},\"mode\":3}", "a nested mode before the real one");
+    expect_rewrite("{\"note\":\"\\\"mode\\\":2 here\",\"mode\":2}", "{\"note\":\"\\\"mode\\\":2 here\",\"mode\":3}", "mode quoted inside a string value");
+    expect_rewrite("{\"list\":[{\"mode\":2}],\"mode\":2,\"x\":\"2\"}", "{\"list\":[{\"mode\":2}],\"mode\":3,\"x\":\"2\"}", "a mode in an array first");
+
+    expect_refused("{\"mode\":3}", "already 3");
+    expect_refused("{\"mode\":\"2\"}", "the text 2");
+    expect_refused("{\"mode\":\"3\"}", "the text 3");
+    expect_refused("{\"mode\":1}", "mode 1");
+    expect_refused("{\"mode\":0}", "mode 0");
+    expect_refused("{\"mode\":4}", "mode 4");
+    expect_refused("{\"mode\":20}", "mode 20");
+    expect_refused("{\"mode\":2.0}", "mode 2.0");
+    expect_refused("{\"mode\":2e0}", "mode 2e0");
+    expect_refused("{\"mode\":-2}", "mode -2");
+    expect_refused("{\"mode\":null}", "null mode");
+    expect_refused("{\"mode\":[2]}", "an array");
+    expect_refused("{\"sub\":{\"mode\":2}}", "mode only nested");
+    expect_refused("{\"a\":1}", "no mode");
+    expect_refused("[{\"mode\":2}]", "an array at the top");
+    expect_refused("\"mode\":2", "not an object");
+    expect_refused("not json", "garbage");
+    expect_refused("", "empty");
+
+    CHECK(rdiag_prefs_set_mode3(NULL, out, sizeof(out)) == -1 && out[0] == 0, "NULL text");
+    CHECK(rdiag_prefs_set_mode3("{\"mode\":2}", NULL, 10) == -1, "NULL out");
+    CHECK(rdiag_prefs_set_mode3("{\"mode\":2}", out, 0) == -1, "no room at all");
+    CHECK(rdiag_prefs_set_mode3("{\"mode\":2}", tiny, sizeof(tiny)) == -1 && tiny[0] == 0, "an output one byte short");
+    {
+        char exact[11];
+        CHECK(rdiag_prefs_set_mode3("{\"mode\":2}", exact, sizeof(exact)) == 0 && strcmp(exact, "{\"mode\":3}") == 0, "an output of exactly strlen+1");
+    }
+    /* Run twice: the second time there is no 2 left, so it can never loop. */
+    CHECK(rdiag_prefs_set_mode3(real, out, sizeof(out)) == 0, "first");
+    {
+        char again[512];
+        CHECK(rdiag_prefs_set_mode3(out, again, sizeof(again)) == -1, "the rewritten text is refused: nothing left to repair");
+    }
+}
+
 static void test_precedence(void) {
     struct rdiag_static s;
     struct rdiag_events e;
@@ -488,11 +661,96 @@ static void test_scanner(void) {
         "setup session note: %s", e.session_reason);
 }
 
+/* #525: a 304 (or any answer with no digest body) is "nothing changed",
+   never an account conflict; only a digest actually sent whose fields
+   differ is a conflict, and a refusal is a hub fault. */
+static void test_digest_verdicts(void) {
+    struct rdiag_static s;
+    struct rdiag_events e;
+    struct rdiag_verdict v;
+    good_static(&s);
+
+    /* A 304 travelling with an earlier good digest: no conflict, and once a
+       real digest was sent the "told nothing changed" case no longer holds. */
+    rdiag_diagnose_text(
+        "codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200\n"
+        "codexactivity: statedigest ltcp digest=absent replyCode=304\n"
+        "codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=stock isSetupComplete=true replyCode=200\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_STOPPED_BEFORE_SYNC) == 0, "304 then a good digest: %s (%s)", v.code, v.detail);
+    CHECK(e.digest_present && !e.digest_unchanged && e.digest_reply == 200, "scanner tracks the last answer");
+
+    /* A differing digest actually sent stays a conflict even if a 304 follows. */
+    rdiag_diagnose_text(
+        "codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200\n"
+        "codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=custom isSetupComplete=true replyCode=200\n"
+        "codexactivity: statedigest ltcp digest=absent replyCode=304\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_ACCOUNT_CONFLICT) == 0, "sent differing digest then 304: %s (%s)", v.code, v.detail);
+    CHECK(e.digest_present && e.digest_unchanged, "both the sent digest and the later 304 are tracked");
+
+    /* No body and no code: still never a conflict. */
+    rdiag_diagnose_text(
+        "codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200\n"
+        "codexactivity: statedigest ltcp digest=absent replyCode=none\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_STOPPED_BEFORE_SYNC) == 0, "absent with no code: %s (%s)", v.code, v.detail);
+
+    /* A refused state request is a hub fault, with no reset advice. */
+    rdiag_diagnose_text(
+        "codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200\n"
+        "codexactivity: statedigest ltcp digest=absent replyCode=500\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_HUB_STATE_INVALID) == 0, "refused digest: %s (%s)", v.code, v.detail);
+    CHECK(!has(v.detail, "Factory reset"), "a refused digest must not advise a factory reset: %s", v.detail);
+
+    /* A 304 followed by a finished sync is a finished sync. */
+    rdiag_diagnose_text(
+        "codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200\n"
+        "codexactivity: statedigest ltcp digest=absent replyCode=304\n"
+        "codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=stock isSetupComplete=true replyCode=200\n"
+        "codex offline guard served local resource ActivityList\n"
+        "codex offline guard acknowledged local-only sync setup.sync?end\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_COMPLETED) == 0, "304 then a finished sync: %s (%s)", v.code, v.detail);
+}
+
+static void test_hubinfo_parsers(void) {
+    struct rdiag_hubinfo h;
+    rdiag_hubinfo_init(&h);
+    CHECK(h.uptime_seconds == -1 && h.mem_total_kb == -1 && h.mem_free_kb == -1 && h.mem_available_kb == -1,
+        "hubinfo starts unknown");
+    CHECK(!rdiag_hub_restarted_recently(&h), "unknown uptime is not a recent restart");
+    rdiag_uptime_parse("253.45 901.10\n", &h);
+    CHECK(h.uptime_seconds == 253, "uptime seconds: %ld", h.uptime_seconds);
+    CHECK(rdiag_hub_restarted_recently(&h), "4 minutes up is a recent restart");
+    rdiag_uptime_parse("garbage\n", &h);
+    CHECK(h.uptime_seconds == 253, "garbage does not clear a known uptime");
+    rdiag_uptime_parse("90061.00 1.00\n", &h);
+    CHECK(h.uptime_seconds == 90061 && !rdiag_hub_restarted_recently(&h), "a day up is not recent: %ld", h.uptime_seconds);
+    rdiag_uptime_parse(NULL, &h);
+    CHECK(h.uptime_seconds == 90061, "NULL uptime is ignored");
+
+    rdiag_meminfo_parse("MemTotal:       32768 kB\nMemFree:         9216 kB\nMemAvailable:   12288 kB\nBuffers: 1 kB\n", &h);
+    CHECK(h.mem_total_kb == 32768 && h.mem_free_kb == 9216 && h.mem_available_kb == 12288,
+        "meminfo: %ld %ld %ld", h.mem_total_kb, h.mem_free_kb, h.mem_available_kb);
+    /* An old kernel without MemAvailable leaves it unknown, not zero. */
+    rdiag_hubinfo_init(&h);
+    rdiag_meminfo_parse("MemTotal: 32768 kB\nMemFree: 9216 kB\n", &h);
+    CHECK(h.mem_available_kb == -1 && h.mem_free_kb == 9216, "no MemAvailable stays unknown");
+    rdiag_meminfo_parse(NULL, &h);
+    rdiag_meminfo_parse("nothing here\n", &h);
+    CHECK(h.mem_total_kb == 32768, "garbage meminfo is ignored");
+}
+
 static void test_request_parser(void) {
     int action, restart;
     CHECK(rdiag_parse_request("{\"action\":\"start\"}", &action, &restart) == 0 && action == 1 && restart == 0, "start");
     CHECK(rdiag_parse_request("{\"action\":\"start\",\"restart\":true}", &action, &restart) == 0 && action == 1 && restart == 1, "restart");
     CHECK(rdiag_parse_request("{\"action\":\"stop\"}", &action, &restart) == 0 && action == 2, "stop");
+    CHECK(rdiag_parse_request("{\"action\":\"repair_hub_setup\",\"confirm\":true}", &action, &restart) == 0 && action == 3 && restart == 0, "repair_hub_setup");
+    CHECK(rdiag_parse_request("{\"action\":\"repair_hub_setup\"}", &action, &restart) == 0 && action == 3, "repair_hub_setup without confirm still parses; the route refuses it");
+    CHECK(rdiag_parse_request("{\"action\":\"repair\"}", &action, &restart) == -1, "a shortened repair action");
     CHECK(rdiag_parse_request("{\"action\":\"restart\"}", &action, &restart) == -1, "an unknown action");
     CHECK(rdiag_parse_request("{\"action\":3}", &action, &restart) == -1, "a number action");
     CHECK(rdiag_parse_request("{}", &action, &restart) == -1, "no action");
@@ -510,8 +768,12 @@ int main(void) {
     test_saved_state_parsers();
     test_verdicts_from_logs();
     test_verdicts_from_saved_state();
+    test_mode2_repair();
+    test_prefs_rewrite();
     test_precedence();
     test_scanner();
+    test_digest_verdicts();
+    test_hubinfo_parsers();
     test_request_parser();
     printf("remote diagnostics logic: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

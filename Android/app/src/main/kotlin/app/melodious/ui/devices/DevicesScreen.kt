@@ -177,6 +177,7 @@ fun DevicesTab(state: MelodiousUiState, viewModel: MelodiousViewModel, onOpenDev
                         device = device,
                         removing = state.homeControlRemoving,
                         onRemove = { confirmRemoval = device },
+                        onRestore = { viewModel.restoreHomeControlDevice(device.id) },
                     )
                     if (i < homeControl.lastIndex) GroupDivider()
                 }
@@ -211,7 +212,12 @@ fun DevicesTab(state: MelodiousUiState, viewModel: MelodiousViewModel, onOpenDev
 }
 
 @Composable
-private fun HomeControlRow(device: HomeControlDevice, removing: Boolean, onRemove: () -> Unit) {
+private fun HomeControlRow(
+    device: HomeControlDevice,
+    removing: Boolean,
+    onRemove: () -> Unit,
+    onRestore: () -> Unit = {},
+) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -225,7 +231,11 @@ private fun HomeControlRow(device: HomeControlDevice, removing: Boolean, onRemov
             Text(device.name, fontSize = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(device.subtitle, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        TextButton(onClick = onRemove, enabled = !removing) { Text("Remove") }
+        if (device.ignored) {
+            TextButton(onClick = onRestore, enabled = !removing) { Text("Add back") }
+        } else {
+            TextButton(onClick = onRemove, enabled = !removing) { Text("Remove") }
+        }
     }
 }
 

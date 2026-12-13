@@ -1290,6 +1290,69 @@ class UsbHbusTransport:
             finally:
                 handle.close()
 
+    def call_pair(
+        self,
+        cmd_a: str,
+        params_a: Any,
+        cmd_b: str,
+        params_b: Any,
+        timeout_a: int = 20,
+        timeout_b: int = 20,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        """Write two hbus commands back to back so the hub runs both at once.
+
+        hbus is strict request/response on one handle, so a second session
+        cannot be opened while the first command is unanswered. Writing both
+        frame sets in one exchange puts both commands on the hub before either
+        reply is read; the hub's engine dispatches the second while the first
+        is still blocked (a wedged update check keeps answering status calls).
+        Used by the status-4 settle, which needs the second check to start
+        while the first still holds the software-update status at 5.
+        """
+        id_a = os.urandom(8).hex()
+        id_b = os.urandom(8).hex()
+        message_a = {"id": id_a, "cmd": cmd_a, "data": params_a, "timeout": timeout_a}
+        message_b = {"id": id_b, "cmd": cmd_b, "data": params_b, "timeout": timeout_b}
+        frames = hbus_command_frames(message_a, self.bridge.new_raw_sequence() & 0x3F)
+        frames += hbus_command_frames(message_b, self.bridge.new_raw_sequence() & 0x3F)
+
+        def matched(raw: bytes) -> bool:
+            if len(raw) > 2_000_000:
+                raise UsbBridgeError("USB hbus response exceeds 2 MB")
+            seen = {str(item.get("id")) for item in hbus_response_messages(raw) if "code" in item}
+            return id_b in seen
+
+        def run(handle: HidHandle, device: DeviceInfo) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+            # Both replies may arrive in any order; read until the second
+            # command's answer is there and take the first one with it.
+            raw, reports = self.bridge.exchange_reports(
+                handle, device, frames, (max(timeout_a, timeout_b) + 8) * 1000, True, matched, read_during_write=False
+            )
+            self.last_exchange = {"requestId": id_b, "rawHex": hex_string(raw), "reports": reports}
+            first: dict[str, Any] | None = None
+            second: dict[str, Any] | None = None
+            for reply in hbus_response_messages(raw):
+                if "code" not in reply:
+                    continue
+                if str(reply.get("id")) == id_a and first is None:
+                    first = reply
+                elif str(reply.get("id")) == id_b and second is None:
+                    second = reply
+            if second is None:
+                raise UsbBridgeError(f"USB hbus timed out without matching response for {cmd_b}; no retry made")
+            return first, second
+
+        with usb_process_lock():
+            self._resolve_device()
+            if self._session_handle is not None and self._session_device is not None:
+                self._session_handle.flush_input()
+                return run(self._session_handle, self._session_device)
+            handle, device = self.bridge.open_handle()
+            try:
+                return run(handle, device)
+            finally:
+                handle.close()
+
 
 def refresh_hid_io_handles(handle: HidHandle) -> bool:
     refresher = getattr(handle, "refresh_io_handles", None)

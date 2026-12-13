@@ -22,4 +22,10 @@ class ScreenRemotePairingHelpTest {
     @Test fun fourStepsInOrder() {
         assertEquals(4, ScreenRemotePairingHelp.steps.size)
     }
+
+    @Test fun stepsCoverAccountConflictAndRemoteFirmware() {
+        val all = ScreenRemotePairingHelp.steps.joinToString(" ")
+        assertTrue(all.contains("An account conflict between your Harmony Remote and hub has been detected"))
+        assertTrue(all.contains("Melodious does not update remote firmware"))
+    }
 }

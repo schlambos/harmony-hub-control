@@ -93,12 +93,24 @@ class ReleaseUpdatesTest {
 
     @Test
     fun onlyHttpsGitHubUrlsInThisRepoCount() {
+        assertEquals("https://api.github.com/repositories/1313194597/releases?per_page=20", GitHubReleases.RELEASES_URL)
         assertTrue(GitHubReleases.isGitHubUrl("$REPO_URL/releases/tag/v1.3.0"))
+        assertTrue(GitHubReleases.isGitHubUrl("https://github.com/SCHLAMBOS/HARMONY-HUB-CONTROL/releases/tag/v1.3.0"))
+        assertTrue(GitHubReleases.isGitHubUrl("https://github.com/schlambos/Melodious/releases/tag/v1.3.0"))
+        assertTrue(GitHubReleases.isGitHubUrl("https://github.com/SCHLAMBOS/MELODIOUS/releases/download/v1.3.0/melodious-1.3.0.apk"))
+        assertTrue(GitHubReleases.isGitHubUrl("https://api.github.com/repos/schlambos/harmony-hub-control/releases"))
+        assertTrue(GitHubReleases.isGitHubUrl("https://api.github.com/repos/schlambos/Melodious/releases"))
+        assertTrue(GitHubReleases.isGitHubUrl("https://api.github.com/repositories/1313194597/releases?per_page=20"))
         assertTrue(GitHubReleases.isGitHubUrl("https://release-assets.githubusercontent.com/a/b"))
-        assertFalse(GitHubReleases.isGitHubUrl("http://github.com/schlambos/harmony-hub-control/releases"))
+        assertFalse(GitHubReleases.isGitHubUrl("http://github.com/schlambos/Melodious/releases"))
         assertFalse(GitHubReleases.isGitHubUrl("https://github.com/someone-else/harmony-hub-control/releases"))
+        assertFalse(GitHubReleases.isGitHubUrl("https://github.com/schlambos/not-melodious/releases"))
+        assertFalse(GitHubReleases.isGitHubUrl("https://github.com/someone-else/Melodious/releases"))
+        assertFalse(GitHubReleases.isGitHubUrl("https://api.github.com/repos/someone-else/Melodious/releases"))
+        assertFalse(GitHubReleases.isGitHubUrl("https://api.github.com/repositories/9999999999/releases"))
+        assertFalse(GitHubReleases.isGitHubUrl("https://downloads.evil.example/schlambos/Melodious/releases/download/v1.3.0/melodious-1.3.0.apk"))
         assertFalse(GitHubReleases.isGitHubUrl("https://github.com.evil.example/schlambos/harmony-hub-control/"))
-        assertFalse(GitHubReleases.isGitHubUrl("https://github.com:8443/schlambos/harmony-hub-control/"))
+        assertFalse(GitHubReleases.isGitHubUrl("https://github.com:8443/schlambos/Melodious/"))
         assertFalse(GitHubReleases.isGitHubUrl("nonsense"))
     }
 
@@ -157,6 +169,22 @@ class ReleaseUpdatesTest {
             full("1.3.0"),
         )
         assertEquals("1.3.0", GitHubReleases.latestAndroid(list)?.version)
+    }
+
+    @Test
+    fun releasePagesAndAssetsUnderTheFutureRepoNameAreAccepted() {
+        val renamed = "https://github.com/SCHLAMBOS/MELODIOUS"
+        val list = releases(
+            full(
+                "1.4.0",
+                mapOf(
+                    "html_url" to "$renamed/releases/tag/v1.4.0",
+                    "download" to "$renamed/releases/download/v1.4.0/melodious-1.4.0.apk",
+                ),
+            ),
+        )
+        assertEquals("1.4.0", GitHubReleases.latestAndroid(list)?.version)
+        assertEquals("1.3.0", GitHubReleases.latestAndroid(releases(full("1.3.0")))?.version)
     }
 
     @Test

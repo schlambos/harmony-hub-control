@@ -146,34 +146,41 @@ class HbusTransportTests(unittest.TestCase):
     def _fw_info(self, status, busy=()):
         return {"status": status, "package": "caseta", "busy_packages": list(busy)}
 
+    def _pair_transport(self):
+        transport = Mock(spec=lan.XmppTransport)
+        ok = lan.XmppResponse("", "200", "OK", "{\"status\":0}")
+        transport.call_pair.return_value = (ok, ok)
+        return transport
+
     def test_settle_status_5_nothing_staged_uses_retry0_check(self):
         # Regression for #377/@cascodigital and #402: status 5, packageId "",
         # totalBytes 0, packageremove policy-denied (401.2). The settle must
-        # not touch packageremove or reboot; one impersonated check with
-        # retryCount 0 makes the engine run resetStatus() (5 -> 0).
-        transport = Mock(spec=lan.XmppTransport)
-        transport.call.return_value = lan.XmppResponse("", "200", "OK", "{\"status\":0}")
+        # not touch packageremove or reboot; the impersonated retryCount 0
+        # check makes the engine run resetStatus() (5 -> 0).
+        transport = self._pair_transport()
         with patch.object(lan, "read_fw_status_info", side_effect=[self._fw_info(5), self._fw_info(0)]) as read, patch.object(lan, "reopen_xmpp_after_app_restart", side_effect=AssertionError), patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(lan.settle_fw_download_status(transport, "192.0.2.1", 5222))
-        transport.call.assert_called_once_with(
-            "setup.firmware?check",
-            {"caller": "packagemgr", "retryCount": 0, "package": ["caseta"]},
-            lan.FW_SETTLE_TIMEOUT,
-        )
+        transport.call_pair.assert_called_once()
+        args = transport.call_pair.call_args.args
+        self.assertEqual(args[0], "setup.firmware?check")
+        self.assertEqual(args[1]["retryCount"], lan.FW_SETTLE_TRIGGER_RETRY)
+        self.assertEqual(args[3]["retryCount"], 0)
+        self.assertEqual(args[3]["package"], ["caseta"])
         self.assertEqual(read.call_count, 2)
-        called_cmds = [c.args[0] for c in transport.call.call_args_list]
-        self.assertNotIn("harmony.firmware?packageremove", called_cmds)
+        transport.call.assert_not_called()
 
-    def test_settle_status_4_triggers_a_check_first(self):
-        # At 4 the settle call alone only restores 4, so a trigger check
-        # (retryCount 1) runs first; once the status reads 5 the settle lands.
-        transport = Mock(spec=lan.XmppTransport)
-        transport.call.return_value = lan.XmppResponse("", "200", "OK", "")
-        reads = [self._fw_info(4), self._fw_info(5), self._fw_info(0)]
+    def test_settle_status_4_parked_hub_settles(self):
+        # #402 (@Pffzzhh): a hub parked at status 4 never settled before,
+        # because the settle check only resets when it starts at 5. The
+        # trigger and settle checks now go in flight together, so the settle
+        # enters at 5 and resetStatus() clears the parked 4.
+        transport = self._pair_transport()
+        reads = [self._fw_info(4), self._fw_info(0)]
         with patch.object(lan, "read_fw_status_info", side_effect=reads), patch.object(lan, "reopen_xmpp_after_app_restart", side_effect=AssertionError), patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(lan.settle_fw_download_status(transport, "192.0.2.1", 5222))
-        retry_counts = [c.args[1]["retryCount"] for c in transport.call.call_args_list]
-        self.assertEqual(retry_counts, [1, 0])
+        transport.call_pair.assert_called_once()
+        args = transport.call_pair.call_args.args
+        self.assertEqual([args[1]["retryCount"], args[3]["retryCount"]], [lan.FW_SETTLE_TRIGGER_RETRY, 0])
 
     def test_settle_leaves_a_running_download_and_settled_statuses_alone(self):
         transport = Mock()
@@ -183,9 +190,12 @@ class HbusTransportTests(unittest.TestCase):
                 self.assertEqual(lan.settle_fw_download_status(transport, "192.0.2.1", 5222), expected)
 
     def test_settle_reports_busy_packages_when_resetstatus_cannot_settle(self):
-        adapter = lan.JsonRootTransport(Mock())
+        backend = Mock()
+        backend.call_pair.return_value = ({"code": 200, "data": {}}, {"code": 200, "data": {}})
+        adapter = lan.JsonRootTransport(backend)
         busy = self._fw_info(5, busy=("heos",))
-        with patch.object(lan, "read_fw_status_info", side_effect=[busy, busy]), patch.object(lan, "fw_firmware_check", return_value=True), patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()) as out:
+        reads = [busy] * (1 + lan.FW_SETTLE_ROUNDS)
+        with patch.object(lan, "read_fw_status_info", side_effect=reads), patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertFalse(lan.settle_fw_download_status(adapter, "unused", 5222))
         self.assertIn("heos", out.getvalue())
 
@@ -193,11 +203,13 @@ class HbusTransportTests(unittest.TestCase):
         # First settle does not answer (check wedged in its service-discovery
         # lookup): restart once, then settle while the boot check is in flight.
         xmpp = Mock(spec=lan.XmppTransport)
+        ok = lan.XmppResponse("", "200", "OK", "{\"status\":0}")
+        xmpp.call_pair.side_effect = [TimeoutError("timed out"), (ok, ok)]
         reads = [self._fw_info(5), self._fw_info(5), self._fw_info(5), self._fw_info(0)]
-        with patch.object(lan, "read_fw_status_info", side_effect=reads), patch.object(lan, "fw_firmware_check", side_effect=[False, True]) as check, patch.object(lan, "reopen_xmpp_after_app_restart") as restart, patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(lan, "read_fw_status_info", side_effect=reads), patch.object(lan, "reopen_xmpp_after_app_restart") as restart, patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(lan.settle_fw_download_status(xmpp, "192.0.2.1", 5222))
         restart.assert_called_once()
-        self.assertEqual(check.call_count, 2)
+        self.assertEqual(xmpp.call_pair.call_count, 2)
 
     def test_persistent_203_settles_then_opens_the_gate(self):
         xmpp = Mock(spec=lan.XmppTransport)
@@ -352,6 +364,83 @@ class HbusTransportTests(unittest.TestCase):
             ],
         )
         self.assertEqual(ws_calls[1][1], {"caller": "packagemgr", "retryCount": 0, "package": ["caseta"]})
+
+    def test_race_boot_window_at_status_4_overlaps_trigger_and_settle(self):
+        # A hub parked at 4 during the race: trigger and settle must be in
+        # flight together, in the first window, or the window is wasted.
+        ws_calls = []
+        pairs = []
+
+        class FakeWs:
+            def __init__(self, host, hub_id, port, domain):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                ws_calls.append((cmd, params))
+                if cmd == "setup.firmware?status":
+                    status = 0 if pairs else 4
+                    return {"code": "200", "data": {"status": status, "packages": {"caseta": {"status": 0}}}}
+                if cmd == "harmony.log?put":
+                    return {"code": "200", "data": {"errorCode": "200"}}
+                if cmd == "connect.jsonfiletransfer?get":
+                    return {"code": "200", "data": "1\n"}
+                raise AssertionError(cmd)
+
+            def call_pair(self, cmd_a, params_a, cmd_b, params_b, timeout_a=20, timeout_b=20):
+                pairs.append((params_a, params_b))
+                return {"code": "200", "data": {}}, {"code": "200", "data": {}}
+
+        with patch.object(lan, "WebSocketTransport", FakeWs), patch.object(lan.time, "sleep"):
+            outcome = lan._race_boot_window("192.0.2.1", 8088, "domain", ["12345678"])
+        self.assertEqual(outcome, "opened")
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0][0]["retryCount"], lan.FW_SETTLE_TRIGGER_RETRY)
+        self.assertEqual(pairs[0][1]["retryCount"], 0)
+
+    def test_websocket_log_put_settles_on_203_then_retries(self):
+        # lan-root-xmpp used to die at "write package loader lua" with no
+        # settle attempted on the WebSocket path.
+        calls = {"log_put": 0}
+
+        class FakeWs:
+            def __init__(self, host, hub_id, port, domain):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                if cmd == "harmony.log?put":
+                    calls["log_put"] += 1
+                    code = "203" if calls["log_put"] <= 3 else "200"
+                    return {"code": code, "data": {"errorCode": code}}
+                raise AssertionError(cmd)
+
+        with patch.object(lan, "WebSocketTransport", FakeWs), patch.object(lan, "settle_fw_download_status", return_value=True) as settle, patch.object(lan.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            ok = lan.websocket_log_put("192.0.2.1", 8088, "domain", ["12345678"], "../pkg/x.lua", "data", "write package loader lua")
+        self.assertTrue(ok)
+        settle.assert_called_once()
+        self.assertEqual(calls["log_put"], 4)
+
+    def test_reboot_wait_refuses_to_race_a_hub_that_never_went_down(self):
+        # #402: attempt 1 never saw the hub go down (the 15s down-wait expired
+        # while the old instance still answered), so the first window was
+        # always wasted. The wait must report the hub never went away.
+        with (
+            patch.object(lan, "is_port_open", return_value=True),
+            patch.object(lan.HttpPostTransport, "call", return_value={"code": 200, "data": {"status": 4}}),
+            patch.object(lan.time, "sleep"),
+            patch.object(lan, "FW_REBOOT_DOWN_WAIT_SECONDS", 0.05),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertFalse(lan._wait_for_hub_reboot_and_port("192.0.2.1", 8088, True))
+
+    def test_reboot_wait_succeeds_once_the_hub_actually_goes_down(self):
+        with (
+            patch.object(lan, "is_port_open", side_effect=[True, False, True]),
+            patch.object(lan.HttpPostTransport, "call", return_value={"code": 200, "data": {"status": 4}}),
+            patch.object(lan.time, "sleep"),
+            patch.object(lan, "FW_REBOOT_DOWN_WAIT_SECONDS", 5.0),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertTrue(lan._wait_for_hub_reboot_and_port("192.0.2.1", 8088, True))
 
     def test_restart_helper_uses_usb_raw_reboot_when_hbus_wedged(self):
         usb_backend = Mock()

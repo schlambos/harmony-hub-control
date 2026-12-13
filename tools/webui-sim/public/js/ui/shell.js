@@ -59,9 +59,16 @@ let dialogCount = 0;
  * Ask before something that can't be undone. Resolves true for the confirm
  * button; Cancel, Esc and the scrim resolve false. Cancel has focus first.
  * With `cancel: false` it only tells: one button, which has focus.
+ * A `signal` that aborts closes the dialog and resolves false without an
+ * answer: the view that opened it is gone, and a modal stranded over the
+ * next view would block it until somebody presses OK.
  */
-export function confirmDialog({ title, text, confirmLabel, destructive = false, cancel = true }) {
+export function confirmDialog({ title, text, confirmLabel, destructive = false, cancel = true, signal = null }) {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(false);
+      return;
+    }
     const id = `mDialog${(dialogCount += 1)}`;
     const dialog = document.createElement("dialog");
     dialog.className = "m-dialog";
@@ -82,7 +89,12 @@ export function confirmDialog({ title, text, confirmLabel, destructive = false, 
       answer = Boolean(button?.dataset.answer);
       dialog.close();
     });
+    const dismiss = () => {
+      if (dialog.open) dialog.close();
+    };
+    signal?.addEventListener?.("abort", dismiss, { once: true });
     dialog.addEventListener("close", () => {
+      signal?.removeEventListener?.("abort", dismiss);
       dialog.remove();
       resolve(answer);
     });

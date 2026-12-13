@@ -18,16 +18,40 @@ const PLAIN_ERRORS = [
     next: "Nothing on the hub was changed. Wait a few minutes, then run setup again later. Keep the hub on its wall adapter while setup runs.",
   },
   {
+    key: "ram_short_staging",
+    pattern: /Not enough free RAM for the staged files|staged on \/cache flash instead/i,
+    what: "The hub does not have enough free memory to hold the whole update at once.",
+    next: "The installer puts the files on the hub's /cache flash instead, which uses no hub memory, and removes them when it finishes. Keep the hub on its wall adapter.",
+  },
+  {
+    key: "batch_install",
+    pattern: /so the install runs in \d+ batches|Sending batch \d+ of \d+|installed in smaller batches/i,
+    what: "The hub cannot hold the whole update at once, so the installer sends it in smaller batches.",
+    next: "Keep the hub on its wall adapter and this computer connected until every batch finishes.",
+  },
+  {
+    key: "cache_firmware_guard",
+    pattern: /Logitech firmware update is staged there|the \/cache update check didn't answer|firmware-download guard/i,
+    what: "Melodious did not use the hub's /cache space because a Logitech firmware update may be using it.",
+    next: "Wait for any firmware update to finish, then restart the hub and run the installer again.",
+  },
+  {
+    key: "cache_space",
+    pattern: /only \d+ bytes are free there|at least \d+ (?:are left|stay) for the hub's own logs/i,
+    what: "The hub's /cache space is too full for a safe update.",
+    next: "Free space on /cache, then run the installer again. The hub keeps some /cache space for its own logs and firmware updates.",
+  },
+  {
     key: "rollback_capacity",
-    pattern: /BLOCKED_ROLLBACK_CAPACITY|not enough free RAM|enough free memory for a safe update|rollback copies of the files/i,
-    what: "The hub does not have enough free memory to make safe copies before updating.",
-    next: "Restart the hub, keep it on its wall adapter, then run the installer again. Nothing was changed.",
+    pattern: /BLOCKED_ROLLBACK_CAPACITY|not enough free RAM|enough free memory for a safe update|rollback copies of the files|free RAM [^\n]*rollback copies \+ margin|this update needs [^\n]*bytes of RAM|can't hold this update|cannot hold the files|even one file at a time|alone needs [^\n]*bytes of RAM/i,
+    what: "The hub does not have enough free memory or /cache space to hold even one of the update's files safely.",
+    next: "Restart the hub to free memory, free space on /cache, then run the installer again. Nothing was changed.",
   },
   {
     key: "capacity_flash",
-    pattern: /BLOCKED_CAPACITY|not enough free flash|insufficient free flash/i,
+    pattern: /BLOCKED_CAPACITY|not enough free flash|insufficient free flash|even with older backup generations removed|short by [^\n]*bytes/i,
     what: "The hub does not have enough free space on flash for Melodious.",
-    next: "Free flash space on the hub, then run the installer again. The installer already removes dead data and keeps only the newest backup of each kind when space is short.",
+    next: "Free flash space on the hub, then run the installer again. If you no longer use a Harmony Hub Extender, back up and remove its package too. Nothing was changed.",
   },
   {
     key: "config_uncertain",
@@ -48,6 +72,12 @@ const PLAIN_ERRORS = [
     next: "Wait a minute for the hub to finish restarting on Wi-Fi, then open the web app, or run the installer again. Keep the hub on its wall adapter.",
   },
   {
+    key: "ssh_upload_dropped",
+    pattern: /link to the hub keeps dropping/i,
+    what: "The connection to the hub kept dropping while files were being sent to it.",
+    next: "Move the hub closer to the router or use a wired computer, then try again. Nothing changed on the hub.",
+  },
+  {
     key: "ssh_ended",
     pattern: /ssh exited with (null|\d+)|EPIPE|Broken pipe/i,
     what: "The connection to the hub over SSH ended before the update finished.",
@@ -58,6 +88,12 @@ const PLAIN_ERRORS = [
     pattern: /REMOTE HOST IDENTIFICATION|SSH host key changed|Host key verification failed/i,
     what: "The hub security key changed since the last connection.",
     next: "If you reset this hub yourself, trust the new key and try again. Otherwise, stop and check that you are connected to your own hub.",
+  },
+  {
+    key: "ssh_key_missing",
+    pattern: /SSH private key|no SSH key|SSH key (was )?not found/i,
+    what: "This computer has no SSH key for signing in to your hub.",
+    next: "Run the root step again so it creates the key in the .ssh folder on this computer, then try again.",
   },
   {
     key: "ssh_key_refused",
@@ -94,6 +130,18 @@ const PLAIN_ERRORS = [
     pattern: /Invalid Hub ID|Hub ID is required|Hub ID[^\n]*(missing|not found|required)|no Hub ID|hub_id[^\n]*(missing|required|not found)/i,
     what: "The hub has no valid Hub ID, so Melodious cannot address it.",
     next: "Run the root tool again so it writes the Hub ID, or pass the numeric Hub ID that the root tool printed. Do not guess the Hub ID.",
+  },
+  {
+    key: "dropbear_download",
+    pattern: /Couldn't download the Dropbear|no Dropbear SSH server to download/i,
+    what: "Melodious could not download the small SSH server the hub needs.",
+    next: "Check this computer's internet connection, then try again. If it stays offline, choose a local dropbearmulti file instead.",
+  },
+  {
+    key: "dropbear_checksum",
+    pattern: /Dropbear SSH server[^\n]*SHA-256 mismatch|not the build Melodious ships/i,
+    what: "The SSH server file Melodious received is not the build it expects, so it was not used.",
+    next: "Download Melodious again from GitHub, or choose a local dropbearmulti file instead.",
   },
   {
     key: "timeout",

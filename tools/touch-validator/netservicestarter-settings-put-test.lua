@@ -1,17 +1,21 @@
 -- LuaJIT test: a remote's own Settings save over proxy.resource?put, in
--- payload/scripts/netservicestarter.lua (#412).
+-- payload/scripts/netservicestarter.lua (#412, extended by #473).
 --
--- The 12/24-hour choice lives in the device-settings resource
--- (Settings.json, entry TwelveHourClock, SettingId 3). A screen remote
--- writes it back with a put when the user changes it on the remote, but the
--- offline guard used to ack every put without storing anything, so every
--- wake-and-sync re-served the hub's old value and the choice never stuck.
--- The guard must now keep just that one entry: merge the put's
--- TwelveHourClock Values into the local Settings through resMgr (new etag,
--- hetag advanced, reported back in the 204), and keep swallowing every
--- other put exactly as before. Nothing is queued for the cloud and no
--- hub-sync-conflict is raised, and no put is stored while a sync is in
--- progress (a save then would land in the sync's tmp folder).
+-- The remote's own choices live in the device-settings resource
+-- (Settings.json): TwelveHourClock (SettingId 3, kept since #412) and, since
+-- #473, ScreenBrightness (4), ScreenTimeout (5), ScreenLockFlag (11),
+-- EditLock (12), KeyBrightness (13), AccelFlag (16) and TimeZoneFlag (17).
+-- A screen remote writes them back with a put when the user changes one on
+-- the remote, but the offline guard used to ack every put without storing
+-- anything (the clock excepted after #412), so every wake-and-sync
+-- re-served the hub's old values and the choices never stuck. The guard
+-- must now keep those entries: merge the put's Values into the local
+-- Settings through resMgr (new etag, hetag advanced, reported back in the
+-- 204), leave hub-owned entries (UserImages 1, BackgroundImage 2,
+-- IsWiFiEnabled 6) out, and keep swallowing every other put exactly as
+-- before. Nothing is queued for the cloud and no hub-sync-conflict is
+-- raised, and no put is stored while a sync is in progress (a save then
+-- would land in the sync's tmp folder).
 --
 -- Loads the script with stubbed hub modules (cloud blocker on), captures
 -- the handlers it registers, and drives proxy.resource?put and
@@ -351,9 +355,10 @@ end
 
 local SETTINGS_URI = "harmony://Account/6105026/Remote/6105026/Settings"
 
--- The remote's own save: 24-hour ("false"), with a stale ScreenTimeout
---riding along. Only the clock choice may be kept; the timeout the hub
--- holds must not be clobbered by the remote's snapshot.
+-- The remote's own save: 24-hour ("false") with a ScreenTimeout riding
+-- along. The remote's own choices are kept (clock since #446; brightness,
+-- timeout and the other remote preferences since #473): both values the
+-- remote put are stored, in one save.
 saves, syncing = {}, false
 local r = putResource("proxy.resource?put", "put", {
   uri = SETTINGS_URI,
@@ -376,8 +381,8 @@ check("settings put: saved through resMgr as application/json under Settings",
 check("settings put: TwelveHourClock \"false\" is stored",
   clock == "false" and clockEntry.SettingId == 3 and
   #clockEntry.Values == 1, encodeJson(stored.Settings.resource))
-check("settings put: the rest of the put is still discarded (ScreenTimeout kept)",
-  timeoutEntry.Values[1] == "29", encodeJson(timeoutEntry))
+check("settings put: the remote's ScreenTimeout choice is kept too (#473)",
+  timeoutEntry.Values[1] == "99", encodeJson(timeoutEntry))
 
 -- The next sync serves the stored value, with the stored etag and hetag.
 r = getResource("proxy.resource?get", "get", { uri = SETTINGS_URI })
@@ -391,7 +396,7 @@ check("next served settings carry the stored clock choice",
 saves = {}
 r = putResource("proxy.resource?put", "put", {
   uri = SETTINGS_URI, etag = '"stale"', hetag = "966455558",
-  resource = settingsBody("false", "29"),
+  resource = settingsBody("false", "99"),
 })
 check("repeated identical clock put: acked with the stored etag/hetag, not re-saved",
   r.data.code == "204" and r.data.etag == stored.Settings.etag and
@@ -401,7 +406,7 @@ check("repeated identical clock put: acked with the stored etag/hetag, not re-sa
 -- Putting it back to 12-hour stores that too.
 saves = {}
 r = putResource("proxy.resource?put", "put", {
-  uri = SETTINGS_URI, resource = settingsBody("true", "29"),
+  uri = SETTINGS_URI, resource = settingsBody("true", "99"),
 })
 check("clock put back to \"true\": stored, hetag advanced again",
   r.data.code == "204" and r.data.hetag == "966455560" and
@@ -411,7 +416,7 @@ check("clock put back to \"true\": stored, hetag advanced again",
 -- The same save as a JSON text body (the other shape a put can arrive in).
 saves = {}
 r = putResource("proxy.resource?put", "put", {
-  uri = SETTINGS_URI, resource = encodeJson(settingsBody("false", "29")),
+  uri = SETTINGS_URI, resource = encodeJson(settingsBody("false", "99")),
 })
 check("settings put as JSON text: decoded, stored, hetag advanced",
   r.data.code == "204" and r.data.hetag == "966455561" and
@@ -423,7 +428,7 @@ for i, bad in ipairs({
   { Values = { "yes" } },
   { Values = { "false", "true" } },
 }) do
-  local body = settingsBody("false", "29")
+  local body = settingsBody("false", "99")
   for _, entry in ipairs(body.Settings) do
     if entry.Name == "TwelveHourClock" then entry.Values = bad.Values end
   end
@@ -444,6 +449,134 @@ syncing = false
 check("settings put during a sync: swallowed, not stored",
   r.data.code == "204" and #settingsSaves() == 0 and
   clockOf(stored.Settings.resource) == "false", encodeJson(r.data))
+
+-- The remote's other own choices (#473): ScreenBrightness (4),
+-- ScreenTimeout (5), ScreenLockFlag (11), EditLock (12), KeyBrightness
+-- (13), AccelFlag (16) and TimeZoneFlag (17) are kept the same way, in one
+-- save. UserImages (1), BackgroundImage (2) and IsWiFiEnabled (6) stay the
+-- hub's: merging them would let a stale remote snapshot clobber a
+-- background the web app just set.
+local function fullSettingsBody(values)
+  values = values or {}
+  local function entry(id, name, fallback)
+    local v = values[name .. "Values"] or { values[name] or fallback }
+    return { SettingId = id, MaxCount = name == "UserImages" and 5 or 1, MinCount = 0,
+      Values = v, Name = name, DefaultValue = JSON_NULL }
+  end
+  return {
+    RemoteName = "Harmony Touch",
+    Settings = {
+      entry(1, "UserImages", "13279029_abc.png"),
+      entry(2, "BackgroundImage", "13279029_abc.png"),
+      entry(3, "TwelveHourClock", "false"),
+      entry(4, "ScreenBrightness", "35"),
+      entry(5, "ScreenTimeout", "99"),
+      entry(6, "IsWiFiEnabled", "true"),
+      entry(11, "ScreenLockFlag", "true"),
+      entry(12, "EditLock", "false"),
+      entry(13, "KeyBrightness", "35"),
+      entry(16, "AccelFlag", "true"),
+      entry(17, "TimeZoneFlag", "true"),
+    },
+  }
+end
+local function valueOf(name)
+  local entry = entryOf(stored.Settings.resource, name)
+  return entry and entry.Values and entry.Values[1]
+end
+
+local hetagBefore = stored.Settings.hetag
+saves = {}
+r = putResource("proxy.resource?put", "put", {
+  uri = SETTINGS_URI,
+  resource = fullSettingsBody({
+    ScreenBrightness = "80", ScreenTimeout = "45", ScreenLockFlag = "false",
+    EditLock = "true", KeyBrightness = "50", AccelFlag = "false",
+    TimeZoneFlag = "false", IsWiFiEnabled = "false",
+    BackgroundImage = "evil.png", UserImages = "evil.png",
+  }),
+})
+local brightness = entryOf(stored.Settings.resource, "ScreenBrightness")
+check("remote choices put: one save, new etag and hetag advanced by one",
+  r.data.code == "204" and #settingsSaves() == 1 and
+  r.data.etag == settingsSaves()[1].etag and r.data.etag == stored.Settings.etag and
+  r.data.hetag == tostring(tonumber(hetagBefore) + 1) and
+  r.data.hetag == stored.Settings.hetag,
+  encodeJson(r.data) .. " saves=" .. #settingsSaves())
+check("remote choices put: brightness, timeout and flags stored from the remote",
+  valueOf("ScreenBrightness") == "80" and valueOf("ScreenTimeout") == "45" and
+  valueOf("ScreenLockFlag") == "false" and valueOf("EditLock") == "true" and
+  valueOf("KeyBrightness") == "50" and valueOf("AccelFlag") == "false" and
+  valueOf("TimeZoneFlag") == "false" and valueOf("TwelveHourClock") == "false",
+  encodeJson(stored.Settings.resource))
+check("remote choices put: an entry the hub lacked is appended whole",
+  brightness ~= nil and brightness.SettingId == 4 and brightness.Name == "ScreenBrightness" and
+  #brightness.Values == 1, encodeJson(brightness or {}))
+check("remote choices put: hub-owned entries are not merged (1, 2 and 6)",
+  valueOf("BackgroundImage") == "13279029_abc.png" and
+  valueOf("UserImages") == "13279029_abc.png" and
+  entryOf(stored.Settings.resource, "IsWiFiEnabled") == nil,
+  encodeJson(stored.Settings.resource))
+
+-- The same choices again: nothing changes, nothing is re-saved.
+saves = {}
+r = putResource("proxy.resource?put", "put", {
+  uri = SETTINGS_URI,
+  resource = fullSettingsBody({
+    ScreenBrightness = "80", ScreenTimeout = "45", ScreenLockFlag = "false",
+    EditLock = "true", KeyBrightness = "50", AccelFlag = "false",
+    TimeZoneFlag = "false", IsWiFiEnabled = "false",
+    BackgroundImage = "evil.png", UserImages = "evil.png",
+  }),
+})
+check("repeated remote choices: acked with the stored etag/hetag, not re-saved",
+  r.data.code == "204" and #settingsSaves() == 0 and
+  r.data.etag == stored.Settings.etag and r.data.hetag == stored.Settings.hetag,
+  encodeJson(r.data))
+
+-- Unusable values ride along in a put: those entries are skipped, the
+-- usable ones in the same put are still kept.
+saves = {}
+r = putResource("proxy.resource?put", "put", {
+  uri = SETTINGS_URI,
+  resource = fullSettingsBody({
+    ScreenBrightnessValues = { "" }, KeyBrightnessValues = { string.rep("x", 65) },
+    AccelFlagValues = { 123 }, ScreenTimeout = "60",
+  }),
+})
+check("unusable remote choices: skipped, usable ones in the same put kept",
+  #settingsSaves() == 1 and valueOf("ScreenTimeout") == "60" and
+  valueOf("ScreenBrightness") == "80" and valueOf("KeyBrightness") == "50" and
+  valueOf("AccelFlag") == "false", encodeJson(stored.Settings.resource))
+
+-- The clock stays strict: an unusable clock value is not kept, and does
+-- not stop the other choices in the same put.
+saves = {}
+r = putResource("proxy.resource?put", "put", {
+  uri = SETTINGS_URI,
+  resource = fullSettingsBody({
+    TwelveHourClock = "yes", ScreenBrightness = "80", ScreenTimeout = "61",
+    ScreenLockFlag = "false", EditLock = "true", KeyBrightness = "50",
+    AccelFlag = "false", TimeZoneFlag = "false",
+  }),
+})
+check("unusable clock in a choices put: clock kept, timeout still stored",
+  #settingsSaves() == 1 and valueOf("TwelveHourClock") == "false" and
+  valueOf("ScreenTimeout") == "61", encodeJson(stored.Settings.resource))
+
+-- A put that changes only hub-owned entries changes nothing here.
+saves = {}
+r = putResource("proxy.resource?put", "put", {
+  uri = SETTINGS_URI,
+  resource = fullSettingsBody({
+    ScreenBrightness = "80", ScreenLockFlag = "false", EditLock = "true",
+    KeyBrightness = "50", AccelFlag = "false", TimeZoneFlag = "false",
+    ScreenTimeout = "61", BackgroundImage = "other.png", IsWiFiEnabled = "false",
+  }),
+})
+check("hub-owned-only changes: swallowed, nothing saved",
+  r.data.code == "204" and #settingsSaves() == 0 and
+  valueOf("BackgroundImage") == "13279029_abc.png", encodeJson(r.data))
 
 -- A non-settings put is still swallowed whole (no save of any kind).
 saves = {}

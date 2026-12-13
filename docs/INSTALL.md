@@ -14,7 +14,7 @@ for the desktop Setup Wizard, see [SETUP_GUIDE.md](SETUP_GUIDE.md).
 | Hub ID | The numeric Hub ID the root tool prints. Don't guess it: Melodious sends it with every command to the hub's engine. |
 | Free flash | About 1.6 MB of the hub's 5 MB data flash for the first install, or about 1.2 MB when the root tool's Dropbear can be reused. Each later web app update needs about 0.65 MB free (the first one that adds BusyBox, about 0.25 MB more). The installer measures it and stops before writing anything if there isn't enough (see [If the hub's flash is full](#if-the-hubs-flash-is-full)). |
 | Install computer | Windows with PowerShell, Linux or macOS with Python 3.10 or newer, or a Docker or Unraid host. The installer needs only `ssh`, not `scp` or `sftp`. |
-| Network | A trusted home network. The web app is plain HTTP. |
+| Network | A trusted home network. The web app is plain HTTP. During rooting and the first install the computer needs internet once: Melodious downloads its Dropbear SSH server (about 0.5 MB) from the same GitHub release, checks it against a pinned SHA-256, and streams it straight to the hub. It is never saved on this computer ([ANTIVIRUS.md](ANTIVIRUS.md)). Offline, pass a local copy with `--dropbearmulti <file>` (`-DropbearMulti` in PowerShell). |
 
 Root the hub first with the bundled root tool. It is in this repository,
 not in the release zip, so clone it and run:
@@ -22,6 +22,11 @@ not in the release zip, so clone it and run:
 ```bash
 python3 tools/hub-root/run_harmony_hub_tool.py --action lan-root --hub-host <hub-ip>
 ```
+
+The root tool downloads the Dropbear SSH server from the Melodious release,
+in memory, and sends it to the hub. If this computer is offline, add
+`--dropbearmulti /path/to/dropbearmulti` with the pinned file from
+[ANTIVIRUS.md](ANTIVIRUS.md); a different build is refused.
 
 Keep the SSH key it creates (`harmony_owner_*` in `~/.ssh`) and the
 numeric Hub ID it prints ([tools/hub-root/README.md](../tools/hub-root/README.md)).
@@ -122,10 +127,12 @@ Each run:
 4. Writes each changed file next to its target as `<file>.codex-new`
    and verifies it, then renames the copies into place, `codex_webui`
    last.
-   - If harmony-hub-root left its `dropbearmulti` on the hub, the
+   - If the hub already runs Melodious's Dropbear build, the installer
+     downloads nothing and leaves it in place. If harmony-hub-root left its
+     `dropbearmulti` on the hub, the
      installer hard-links it instead of writing a second copy. Either
-     build of the same Dropbear counts: the one Melodious and its bundled
-     root tool (`tools/hub-root`) ship, with the unloaded `.pdr` section
+     build of the same Dropbear counts: the one Melodious installs and the
+     one the root tool (`tools/hub-root`) uses, with the unloaded `.pdr` section
      stripped, or the same build with only a plain strip, which earlier
      releases and harmony-hub-root ship and older hubs run.
    - If flash runs out anyway, it removes the copies and nothing in use

@@ -431,10 +431,21 @@ export function setIcon(draft, key, functionId) {
   return next;
 }
 
-/** Set press mode: 'standard' (repeats), 'oneShot' (self-long), 'custom' (separate long). */
+/** Set press mode: 'standard' (repeats), 'oneShot' (self-long), 'custom' (separate long).
+ *  A sequence press takes standard/custom only; one-shot folds back to standard. */
 export function setPressMode(draft, key, mode, longAction) {
   const next = copy(draft);
   const row = editable(next, key);
+  if (row.action.kind === "sequence") {
+    if (mode === "custom") {
+      row.pressMode = "custom";
+      row.longPress = normalizeLongAction(longAction);
+    } else {
+      row.pressMode = "standard";
+      row.longPress = null;
+    }
+    return next;
+  }
   if (row.action.kind !== "command") throw new Error("Press mode needs a device command first.");
   if (mode === "standard") {
     row.pressMode = "standard";
@@ -451,11 +462,26 @@ export function setPressMode(draft, key, mode, longAction) {
   return next;
 }
 
+/** Make the button run a sequence on press (#465). A custom hold already
+ *  chosen stays; anything else goes back to standard (a sequence press has
+ *  no one-shot self-long). */
+export function setSequence(draft, key, { sequenceId, name }) {
+  if (sequenceId == null || String(sequenceId) === "") throw new Error("A sequence button needs a sequence.");
+  const next = copy(draft);
+  const row = editable(next, key);
+  row.action = { kind: "sequence", sequenceId: String(sequenceId), name: String(name ?? "") };
+  if (row.pressMode !== "custom") {
+    row.pressMode = "standard";
+    row.longPress = null;
+  }
+  return next;
+}
+
 /** Set a distinct long-press action (command, activity, or sequence). */
 export function setLongAction(draft, key, longAction) {
   const next = copy(draft);
   const row = editable(next, key);
-  if (row.action.kind !== "command") throw new Error("Press mode needs a device command first.");
+  if (row.action.kind !== "command" && row.action.kind !== "sequence") throw new Error("Press mode needs a device command first.");
   const long = normalizeLongAction(longAction);
   if (long.kind === "command" && sameCommandValue(long, row.action)) {
     row.pressMode = "oneShot";
@@ -477,11 +503,32 @@ export function clearLongCommand(draft, key) {
 }
 
 /** A new button sending one command, in the lowest free slot.
- *  One-shot commands default to self-long (P11). */
-export function addButton(draft, { label, deviceId, command, functionId, pressMode, longPress }) {
+ *  One-shot commands default to self-long (P11). A sequence press
+ *  ({ kind: "sequence", sequenceId, name }) runs the sequence instead;
+ *  it has no one-shot self-long, only standard or a custom hold (#465). */
+export function addButton(draft, { label, deviceId, command, functionId, pressMode, longPress, kind, sequenceId, name }) {
   const text = cleanLabel(label);
   if (!text) throw new Error("A button needs a label.");
   const next = copy(draft);
+  if (kind === "sequence" || (sequenceId != null && command == null)) {
+    if (sequenceId == null || String(sequenceId) === "") throw new Error("A sequence button needs a sequence.");
+    const seqAction = { kind: "sequence", sequenceId: String(sequenceId), name: String(name ?? "") };
+    const seqMode = pressMode === "custom" && longPress ? "custom" : "standard";
+    next.rows.push({
+      key: `n${next.nextKey}`,
+      buttonId: null,
+      slot: freeSlot(next.rows),
+      label: text,
+      action: seqAction,
+      pressMode: seqMode,
+      longPress: seqMode === "custom" ? normalizeLongAction(longPress) : null,
+      doublePress: null,
+      locked: false,
+    });
+    next.nextKey += 1;
+    next.rows.sort((a, b) => a.slot - b.slot);
+    return next;
+  }
   const action = { kind: "command", deviceId: String(deviceId), command: String(command), functionId: functionId ?? 0 };
   let mode = pressMode ?? recommendedPressMode(command);
   let long = null;
@@ -858,7 +905,15 @@ function newButton(row, activityId, buttonId, sequenceIdIn) {
     MenuItem: { IndexInMenu: row.slot, MenuName: `Activity.${activityId}` },
     ButtonId: buttonId,
     ButtonState: 1,
-    ButtonAction: commandAction(row.action, 0),
+    ButtonAction: row.action.kind === "sequence"
+      ? {
+          __type: "ButtonSequenceAction",
+          SequenceId: Number(sequenceIdIn(row.action.sequenceId)),
+          Order: 0,
+          EventType: 0,
+          Id: 0,
+        }
+      : commandAction(row.action, 0),
     TextOnRemote: row.label,
     __type: "SoftRemoteButton",
     ButtonImagePath: null,
@@ -1031,7 +1086,15 @@ export function buildTouchControlsMapList(config, edits, { now = Date.now(), rem
       if (!row) continue; // removed
       button.TextOnRemote = row.label;
       button.MenuItem.IndexInMenu = row.slot;
-      if (row.action.kind === "command" && !sameCommand(button.ButtonAction, row.action)) {
+      if (row.action.kind === "sequence") {
+        button.ButtonAction = {
+          __type: "ButtonSequenceAction",
+          SequenceId: Number(resolveSeq(row.action.sequenceId)),
+          Order: 0,
+          EventType: 0,
+          Id: 0,
+        };
+      } else if (row.action.kind === "command" && !sameCommand(button.ButtonAction, row.action)) {
         if (typeOf(button.ButtonAction).includes("ButtonCommandAction")) {
           button.ButtonAction["DeviceId-"] = Number(row.action.deviceId);
           button.ButtonAction.CommandName = row.action.command;

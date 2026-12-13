@@ -310,6 +310,7 @@ export const saveDeviceKeys = unavailable;
 export const saveDeviceScreenRows = unavailable;
 export const getHomeControlDevices = unavailable;
 export const removeHomeControlDevice = unavailable;
+export const restoreHomeControlDevice = unavailable;
 export const getRemotes = unavailable;
 export const pairRemote = unavailable;
 export const unpairRemote = unavailable;

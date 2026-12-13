@@ -35,6 +35,8 @@ ${CC:-cc} -std=gnu99 -O1 -g $SAN -Wall -Wextra -Wno-unused-function -Wno-unused-
     -DREMOTE_DIAG_DONE_GRACE_MS=600 \
     -DREMOTE_DIAG_LOGREAD="\"$dir/fake_logread\"" \
     -DREMOTE_DIAG_NO_SYSLOG \
+    -DREMOTE_DIAG_REBOOT_CMD="\"echo restarted > $dir/reboot.marker\"" \
+    -DTEST_REBOOT_MARKER="\"$dir/reboot.marker\"" \
     -DRESOURCES_DIR="\"$dir/resources\"" \
     -DACCOUNT_PREFERENCES_FILE="\"$dir/preferences\"" \
     -DACCOUNT_STATEDIGEST_FILE="\"$dir/statedigest\"" \

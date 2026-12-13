@@ -17,7 +17,7 @@ const path = require("node:path");
 const zlib = require("node:zlib");
 const { execFile, spawn } = require("node:child_process");
 const { downloadVerified } = require("./self-update");
-const { compareVersions, fetchHubVersion } = require("./updates");
+const { compareVersions, fetchHubVersion, isGitHubUrl } = require("./updates");
 
 const SCRIPT_PATH = path.join(__dirname, "hub-update", "hub_update.sh");
 const HUB_BREADCRUMB = "payload/scripts/codex_breadcrumb.sh";
@@ -38,7 +38,6 @@ const HUB_FILES = {
   "payload/mqtt/codexmqtt.lua": ["/pkg/codexmqtt/codexmqtt.lua", "644", 1],
   "payload/bin/codex_portal": ["/data/codex/bin/codex_portal", "755", 0],
   "payload/bin/codex_dhcpd": ["/data/codex/bin/codex_dhcpd", "755", 0],
-  "payload/bin/dropbearmulti": ["/data/codex/bin/dropbearmulti", "755", 0],
   "payload/bin/busybox-extra": ["/data/codex/bin/busybox-extra", "755", 0],
   "payload/scripts/dropbear": ["/usr/sbin/dropbear", "755", 0],
   "payload/scripts/dropbearkey": ["/usr/sbin/dropbearkey", "755", 0],
@@ -82,7 +81,23 @@ const DROPBEAR_BUILDS = new Map([
   ["ceabc15471be6f67f1e13fccd20a9508", "2025.89"],
 ]);
 
-const DROPBEAR_DEST = HUB_FILES["payload/bin/dropbearmulti"][0];
+// Dropbear is not in the hub zip (antivirus products quarantine it there). It
+// is fetched from the same release into memory, checked against the SHA-256
+// pinned here, and staged on the hub only when the hub does not already run
+// one of our builds. Same pin as dropbear_source.py and
+// build/pins/dropbearmulti; nothing is written to this computer's disk.
+const DROPBEAR_DEST = "/data/codex/bin/dropbearmulti";
+const DROPBEAR_ZIP_REL = "payload/bin/dropbearmulti";
+const DROPBEAR_ASSET = "dropbearmulti";
+const DROPBEAR_SHA256 = "3403183654a48993dcf66d7180954c88664b7044747276b617640aebe7a43ff2";
+const DROPBEAR_SIZE = 535652;
+const DROPBEAR_PIN_MD5 = "ceabc15471be6f67f1e13fccd20a9508";
+const DROPBEAR_DOWNLOAD_FAILED =
+  "Couldn't download the Dropbear SSH server from the Melodious release. Check this computer's internet connection, then try again. You can also choose a local dropbearmulti file.";
+const DROPBEAR_CHECKSUM_MISMATCH =
+  "The Dropbear SSH server that was downloaded is not the build Melodious ships (SHA-256 mismatch). Nothing was used. Download Melodious again, or choose a local dropbearmulti file.";
+const DROPBEAR_MISSING_ASSET =
+  "The Melodious release has no Dropbear SSH server to download. Download Melodious again, or choose a local dropbearmulti file.";
 
 /** The payload files whose copy on the hub (md5 by destination) differs. */
 function changedFiles(files, current) {
@@ -96,6 +111,32 @@ function changedFiles(files, current) {
 class HubUpdateError extends Error {}
 
 const md5 = (buf) => crypto.createHash("md5").update(buf).digest("hex");
+const sha256 = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+
+/** Verify the pinned Dropbear bytes; refuse anything else with a plain message. */
+function verifyDropbear(body) {
+  if (!Buffer.isBuffer(body) || body.length !== DROPBEAR_SIZE || sha256(body) !== DROPBEAR_SHA256) {
+    throw new HubUpdateError(DROPBEAR_CHECKSUM_MISMATCH);
+  }
+  return body;
+}
+
+/** Fetch the pinned Dropbear from the same release, in memory. */
+async function fetchDropbear({ release, fetchImpl = globalThis.fetch, allowUrl = isGitHubUrl, userAgent = "Melodious" }) {
+  const url = release?.assets?.[DROPBEAR_ASSET];
+  if (!url) throw new HubUpdateError(DROPBEAR_MISSING_ASSET);
+  if (!allowUrl(url)) throw new HubUpdateError(DROPBEAR_DOWNLOAD_FAILED);
+  let res;
+  try {
+    // GitHub's asset URL redirects to objects.githubusercontent.com; fetch
+    // follows it (the release URL itself was checked by allowUrl).
+    res = await fetchImpl(url, { headers: { "User-Agent": userAgent } });
+  } catch (err) {
+    throw new HubUpdateError(`${DROPBEAR_DOWNLOAD_FAILED} (${err?.message || err})`);
+  }
+  if (!res || !res.ok) throw new HubUpdateError(`${DROPBEAR_DOWNLOAD_FAILED} (HTTP ${res?.status ?? "?"})`);
+  return verifyDropbear(Buffer.from(await res.arrayBuffer()));
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** The key install_webui.py uses: the newest ~/.ssh/harmony_owner_* that isn't a .pub. */
@@ -181,6 +222,7 @@ async function unpackHubZip(zipPath, version) {
     const contents = {};
     for (const rel of files) contents[rel] = fs.readFileSync(path.join(top, rel));
     for (const rel of files) {
+      if (rel === DROPBEAR_ZIP_REL) continue; // an older zip; used only if the hub needs it
       if (!HUB_FILES[rel] && !HUB_INVENTORY_FILES.has(rel) && !HUB_INSTALLER_HELPERS.has(rel) && !HUB_PATCH_INPUTS.has(rel)) {
         throw new HubUpdateError(`The hub zip has ${rel}, which this app doesn't know how to install. Update this app first.`);
       }
@@ -208,7 +250,10 @@ async function unpackHubZip(zipPath, version) {
     // The installer's free-flash probe (#452). Carried on the list itself so
     // every caller that passes the files on passes it too.
     Object.defineProperty(hubFiles, "flashProbe", { value: contents[FLASH_PROBE] ?? null, enumerable: false });
-    return { version, files: hubFiles };
+    // Older hub zips (before 2.6.0-rc4) still carry Dropbear. Keep its bytes
+    // in memory as the offline source; it is not part of the file plan.
+    const zipDropbear = contents[DROPBEAR_ZIP_REL] ? verifyDropbear(contents[DROPBEAR_ZIP_REL]) : null;
+    return { version, files: hubFiles, dropbear: zipDropbear };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -219,6 +264,11 @@ async function readHubPayload(zipPath, version) {
   return (await unpackHubZip(zipPath, version)).files;
 }
 
+/** The zip's Dropbear bytes (an older zip) or null, kept in memory only. */
+async function readZipDropbear(zipPath, version) {
+  return (await unpackHubZip(zipPath, version)).dropbear;
+}
+
 /** A hub zip the user chose: { version, files }, the version read from the zip's folder name. */
 function readLocalHubZip(zipPath) {
   return unpackHubZip(zipPath, null);
@@ -227,20 +277,24 @@ function readLocalHubZip(zipPath) {
 /** One SSH command, as install_webui.py runs them; `input` goes to its stdin. */
 function createSsh({ host, keyPath, port = 22, sshPath = defaultSshPath(), knownHosts = null }) {
   const base = ["-p", String(port), "-i", keyPath, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
-    "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10"];
+    "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
+    "-o", "ServerAliveCountMax=3"];
   if (knownHosts) base.push("-o", `UserKnownHostsFile=${knownHosts}`);
   return (command, { input = null, timeoutMs = 120000 } = {}) =>
     new Promise((resolve, reject) => {
       const child = spawn(sshPath, [...base, `root@${host}`, command], { stdio: ["pipe", "pipe", "pipe"] });
       let out = "";
       let err = "";
-      const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
       child.stdout.on("data", (d) => { out += d; });
       child.stderr.on("data", (d) => { err += d; });
+      child.stdin.on("error", () => {}); // a dead ssh must not crash the app with EPIPE; close reports it
       child.on("error", (e) => { clearTimeout(timer); reject(new HubUpdateError(`ssh: ${e.message}`)); });
       child.on("close", (code) => {
         clearTimeout(timer);
         if (code === 0) resolve(out);
+        else if (timedOut) reject(new HubUpdateError(`ssh timed out after ${timeoutMs} ms running: ${command}`));
         else reject(new HubUpdateError(err.trim() || `ssh exited with ${code}`));
       });
       child.stdin.end(input ?? undefined);
@@ -291,10 +345,17 @@ const STAGE_GONE = "@@codex-update-stage-gone@@";
 // firmware download and writes /cache/tempOta, /cache/tempOta<version>.zip,
 // then /cache/ota-update.zip. An artifact there means /cache is not ours to
 // stage in, and stock's own crash logs and writes need room left afterwards.
+// /cache/factoryreset stays on the list: stock hal creates it on
+// sys.factoryreset "1"/"all", and the initramfs erases mtd:data and mtd:cache
+// at the next boot while it is there. The trailing `:` pins the exit to 0
+// when nothing is found (the loop's last test would otherwise exit 1 and read
+// as "didn't answer"); the leading test keeps a missing/unsearchable /cache
+// a genuine non-zero. Same probe string as install_webui.py.
 const CACHE_MIN_FREE_BYTES = 1024 * 1024;
 const CACHE_OTA_PROBE =
-  'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip /cache/ota-update-complete.zip /cache/factoryreset; do '
-  + '[ -e "$p" ] && echo "ota=$p"; done';
+  '[ -d /cache ] && [ -x /cache ] || exit 1; '
+  + 'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip /cache/ota-update-complete.zip /cache/factoryreset; do '
+  + '[ -e "$p" ] && echo "ota=$p"; done; :';
 
 const flashMargin = (estimate) => FLASH_MARGIN_BYTES + Math.floor((estimate * FLASH_MARGIN_PERCENT) / 100);
 
@@ -412,9 +473,11 @@ async function updateHub({
   fetchImpl,
   allowUrl,
   userAgent = "Melodious",
+  dropbearBody = null,
   onStep = () => {},
   pollMs = 2000,
   rebootWaitMs = 20000,
+  uploadRetryWaitMs = 2000,
   versionProbe = () => fetchHubVersion({ host, port: httpPort, authHeader }),
 }) {
   if (!keyPath) throw new HubUpdateError("No hub SSH key found. Melodious uses the installer's key, ~/.ssh/harmony_owner_….");
@@ -444,7 +507,8 @@ async function updateHub({
     }
     stages.push(statusStage);
     await ssh(`cat > ${statusStage}/hub_update.sh`, { input: script });
-    const status = await ssh(`sh ${statusStage}/hub_update.sh status ${files.map((f) => f.dest).join(" ")}`);
+    const statusDests = [...files.map((f) => f.dest), DROPBEAR_DEST];
+    const status = await ssh(`sh ${statusStage}/hub_update.sh status ${statusDests.join(" ")}`);
     if (!/^hub_id yes$/m.test(status)) {
       throw new HubUpdateError("This hub has no Melodious setup yet. Install it once with the installer.");
     }
@@ -453,6 +517,27 @@ async function updateHub({
     }
     const current = new Map();
     for (const m of status.matchAll(/^file (\S+) (\S+)$/gm)) current.set(m[2], m[1]);
+    // Dropbear is fetched only when this hub does not already run one of our
+    // builds. An older hub zip's copy, or a chosen local file, is the offline
+    // fallback; both are checked against the pin before use.
+    // Even a forced reinstall leaves a hub that already runs one of our
+    // builds alone: "if the hub already has it, download nothing".
+    if (!DROPBEAR_BUILDS.has(current.get(DROPBEAR_DEST))) {
+      let body = dropbearBody || payload?.dropbear || null;
+      if (body) {
+        body = verifyDropbear(Buffer.from(body));
+        onStep("Using the local Dropbear copy…");
+      } else if (release) {
+        onStep("Downloading Dropbear from the release (checked against SHA-256)…");
+        body = await fetchDropbear({ release, fetchImpl, allowUrl, userAgent });
+      } else {
+        throw new HubUpdateError(
+          "This hub needs Melodious's Dropbear SSH server, and this update has no GitHub release to fetch it from. " +
+            "Choose a local dropbearmulti file, or update from the release on GitHub."
+        );
+      }
+      files.push({ rel: DROPBEAR_ZIP_REL, dest: DROPBEAR_DEST, mode: "755", reboot: 0, body, md5: md5(body), name: "payload_bin_dropbearmulti" });
+    }
     // #453: what a rollback copy of each destination would cost.
     const sizes = new Map();
     for (const m of status.matchAll(/^file_size (\d+) (\S+)$/gm)) sizes.set(m[2], Number(m[1]));
@@ -531,7 +616,39 @@ async function updateHub({
       onStep(batches.length > 1
         ? `Sending batch ${index + 1} of ${batches.length} (${batch.length} file${batch.length === 1 ? "" : "s"}) to the hub…`
         : `Sending ${batch.length} file${batch.length === 1 ? "" : "s"} to the hub…`);
-      for (const f of batch) await ssh(`cat > ${stage}/files/${f.name}`, { input: f.body });
+      for (const f of batch) {
+        // #456: resend just this file when the link stalls (partial removed
+        // first, md5 checked after each try) instead of aborting the whole
+        // update; only a link that keeps dropping stops it, saying so plainly.
+        const timeoutMs = Math.max(90000, 45000 + Math.floor(f.body.length / 12));
+        let lastError = null;
+        const started = Date.now();
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            await ssh(`cat > ${stage}/files/${f.name}`, { input: f.body, timeoutMs });
+            const out = await ssh(`md5sum ${stage}/files/${f.name}`, { timeoutMs: 30000 });
+            const got = /^([0-9a-f]{32})  /m.exec(out)?.[1];
+            if (got !== f.md5) throw new HubUpdateError(`staged md5 mismatch for ${f.name} after upload`);
+          } catch (err) {
+            lastError = err;
+            if (attempt < 3) {
+              onStep(`Sending ${f.name} didn't finish (attempt ${attempt} of 3); removing the partial file and retrying…`);
+              await ssh(`rm -f ${stage}/files/${f.name}`).catch(() => {});
+              await sleep(uploadRetryWaitMs);
+            }
+            continue;
+          }
+          lastError = null;
+          onStep(`Sent ${f.name} (${f.body.length} bytes in ${((Date.now() - started) / 1000).toFixed(2)}s)`);
+          break;
+        }
+        if (lastError) {
+          throw new HubUpdateError(
+            `Sending ${f.name} to the hub failed after 3 attempts: ${lastError.message}. ` +
+            "The link to the hub keeps dropping, so move the hub closer to the router or use a wired computer, then try again. Nothing changed on the hub."
+          );
+        }
+      }
       // Only the last batch reboots, so a batched install restarts the hub once.
       const plan = batch.map((f) => `${f.md5} ${f.mode} ${last && anyReboot ? 1 : 0} ${f.name} ${f.dest}`).join("\n") + (batch.length ? "\n" : "");
       await ssh(`cat > ${stage}/plan`, { input: Buffer.from(plan) });
@@ -683,4 +800,4 @@ async function updateHub({
   }
 }
 
-module.exports = { DROPBEAR_BUILDS, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, flashEstimate, findHubKey, planBatches, placementFor, readHubPayload, readLocalHubZip, unzipCommand, updateHub };
+module.exports = { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, DROPBEAR_SIZE, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, flashEstimate, findHubKey, planBatches, placementFor, readHubPayload, readLocalHubZip, readZipDropbear, unzipCommand, updateHub };

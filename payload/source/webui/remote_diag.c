@@ -356,7 +356,9 @@ int rdiag_line_wanted(const char *line) {
         "setup.account", "setup.firmware", "setup.sync", "proxy.resource",
         "harmony.resourcemanager", "resourcemanager", "offline guard",
         "blank hub", "syncstatus", "sync in progress", "sync failed",
-        "pairing", "link established", "link loss", NULL
+        "pairing", "link established", "link loss",
+        /* #525: why a hub restarted minutes ago, when it did. */
+        "out of memory", "oom-kill", "killed process", NULL
     };
     int i;
     const char *p;
@@ -392,6 +394,7 @@ void rdiag_static_init(struct rdiag_static *s) {
     s->digest_account_id = RDIAG_UNKNOWN;
     s->digest_discovery = RDIAG_DISCOVERY_UNSEEN;
     s->setup_session_type0 = RDIAG_UNKNOWN;
+    s->cloud_blocker = RDIAG_UNKNOWN;
 }
 
 int rdiag_discovery_kind(const char *uri) {
@@ -434,8 +437,33 @@ static int rd_mode_of(const char *json) {
     int kind = rd_top_value(json, "mode", text, sizeof(text));
     if (kind == 0 || kind == 'z') return RDIAG_MODE_UNSET;
     if (kind == 'n' && strcmp(text, "3") == 0) return RDIAG_MODE_NUMERIC_3;
+    if (kind == 'n' && strcmp(text, "2") == 0) return RDIAG_MODE_NUMERIC_2;
     if (kind == 's' && strcmp(text, "3") == 0) return RDIAG_MODE_STRING_3;
     return RDIAG_MODE_OTHER;
+}
+
+int rdiag_prefs_set_mode3(const char *text, char *out, size_t outlen) {
+    const char *p, *v;
+    size_t n;
+    if (!out || outlen == 0) return -1;
+    out[0] = 0;
+    if (!text) return -1;
+    for (p = text; *p && isspace((unsigned char)*p); p++) {}
+    if (*p != '{') return -1;
+    if (rd_mode_of(text) != RDIAG_MODE_NUMERIC_2) return -1;
+    v = json_top_member(text, "mode");
+    /* Exactly the number 2: not 2.0, 20 or 2e0, which stock reads differently. */
+    if (!v || v[0] != '2') return -1;
+    if (v[1] && !isspace((unsigned char)v[1]) && v[1] != ',' && v[1] != '}') return -1;
+    n = strlen(text);
+    if (n + 1 > outlen) return -1;
+    memcpy(out, text, n + 1);
+    out[v - text] = '3';
+    if (rd_mode_of(out) != RDIAG_MODE_NUMERIC_3) {
+        out[0] = 0;
+        return -1;
+    }
+    return 0;
 }
 
 /* 1 present (a number or a non-empty string), 0 missing. */
@@ -533,6 +561,65 @@ int rdiag_rfinfo_screen_remotes(const char *reply) {
 }
 
 /* ---------------------------------------------------------------------- */
+/* The hub itself: uptime and memory (#525)                                */
+/* ---------------------------------------------------------------------- */
+
+void rdiag_hubinfo_init(struct rdiag_hubinfo *h) {
+    memset(h, 0, sizeof(*h));
+    h->uptime_seconds = -1;
+    h->mem_total_kb = -1;
+    h->mem_free_kb = -1;
+    h->mem_available_kb = -1;
+}
+
+/* /proc/uptime: "12345.67 8901.23" — whole seconds of the first field. */
+void rdiag_uptime_parse(const char *text, struct rdiag_hubinfo *h) {
+    long sec = 0;
+    int any = 0;
+    if (!text || !h) return;
+    while (*text && !isdigit((unsigned char)*text)) text++;
+    while (isdigit((unsigned char)*text)) {
+        any = 1;
+        sec = sec * 10 + (*text - '0');
+        text++;
+    }
+    if (any) h->uptime_seconds = sec;
+}
+
+static int rd_meminfo_value(const char *text, const char *key, long *out) {
+    size_t klen = strlen(key);
+    const char *p = text;
+    if (!text) return 0;
+    while (p && *p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == ':') {
+            char *end = NULL;
+            long v = strtol(p + klen + 1, &end, 10);
+            if (end && end != p + klen + 1) {
+                *out = v;
+                return 1;
+            }
+            return 0;
+        }
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+    return 0;
+}
+
+/* /proc/meminfo: only the three numbers the report shows. */
+void rdiag_meminfo_parse(const char *text, struct rdiag_hubinfo *h) {
+    long v;
+    if (!text || !h) return;
+    if (rd_meminfo_value(text, "MemTotal", &v)) h->mem_total_kb = v;
+    if (rd_meminfo_value(text, "MemFree", &v)) h->mem_free_kb = v;
+    if (rd_meminfo_value(text, "MemAvailable", &v)) h->mem_available_kb = v;
+}
+
+int rdiag_hub_restarted_recently(const struct rdiag_hubinfo *h) {
+    return h && h->uptime_seconds >= 0 && h->uptime_seconds < RDIAG_RESTART_RECENT_SECONDS;
+}
+
+/* ---------------------------------------------------------------------- */
 /* What a capture shows                                                    */
 /* ---------------------------------------------------------------------- */
 
@@ -561,6 +648,7 @@ static int rd_field(const char *line, const char *key, char *out, size_t outlen)
 
 static int rd_mode_label(const char *v) {
     if (strcmp(v, "3") == 0) return RDIAG_MODE_NUMERIC_3;
+    if (strcmp(v, "2") == 0) return RDIAG_MODE_NUMERIC_2;
     if (strcmp(v, "\"3\"") == 0) return RDIAG_MODE_STRING_3;
     if (strcmp(v, "unset") == 0) return RDIAG_MODE_UNSET;
     return RDIAG_MODE_OTHER;
@@ -627,11 +715,19 @@ static void rd_scan_line(const char *line, int lineno, struct rdiag_events *e) {
         if (rd_field(line, "mode", v, sizeof(v))) e->provision_mode = rd_mode_label(v);
     } else if (rd_ci_str(line, "statedigest ltcp")) {
         e->digest_seen++;
+        e->digest_at = lineno;
         e->digest_reply = rd_reply_code(line, "replyCode");
+        /* A 304 has no body, so the note reads digest=absent (and the
+           fields of an earlier digest, if any, stay as they were). 304
+           only ever means "you already have this version": it carries no
+           account record to disagree with (#525). */
+        e->digest_unchanged = e->digest_reply == 304;
+        if (e->digest_unchanged) e->digest_unchanged_at = lineno;
         if (rd_ci_str(line, "digest=absent")) {
             e->digest_absent = 1;
         } else {
             e->digest_absent = 0;
+            e->digest_present = 1;
             if (rd_field(line, "mode", v, sizeof(v))) e->digest_mode = rd_mode_label(v);
             if (rd_field(line, "accountId", v, sizeof(v))) e->digest_account_id = rd_tri_label(v);
             if (rd_field(line, "discoveryServer", v, sizeof(v))) {
@@ -779,6 +875,7 @@ static void rd_set_verdict(struct rdiag_verdict *v, const char *code, const char
 static const char *rd_mode_text(int mode) {
     switch (mode) {
     case RDIAG_MODE_NUMERIC_3: return "3";
+    case RDIAG_MODE_NUMERIC_2: return "2 (a hub set up as an Extender)";
     case RDIAG_MODE_STRING_3: return "the text \"3\" instead of the number 3";
     case RDIAG_MODE_UNSET: return "not set";
     default: return "not 3";
@@ -813,13 +910,12 @@ static int rd_static_problems(const struct rdiag_static *s, struct rd_dwriter *d
     return n;
 }
 
-/* What the remote would find different from itself. Returns how many. */
-static int rd_account_problems(int absent, int mode, int account, int discovery, struct rd_dwriter *d) {
+/* What the remote would find different from itself in a digest it was
+   actually sent. A digest with no body (a 304, or any answer too broken to
+   carry one) proves nothing about the account and is never counted here
+   (#525). Returns how many. */
+static int rd_account_problems(int mode, int account, int discovery, struct rd_dwriter *d) {
     int n = 0;
-    if (absent) {
-        rd_dw_add(d, "The hub sent the remote no account record.");
-        return 1;
-    }
     if (mode != RDIAG_MODE_UNSEEN && mode != RDIAG_MODE_NUMERIC_3) {
         rd_dw_add(d, "The hub's mode is %s.", rd_mode_text(mode));
         n++;
@@ -852,6 +948,7 @@ void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
     d.cap = sizeof(v->detail);
     d.len = 0;
     v->detail[0] = 0;
+    v->repair = RDIAG_REPAIR_NONE;
 
     /* The sync finished: nothing about the saved state matters now. */
     if (ran && e->sync_end && e->end_at >= e->ask_at) {
@@ -868,28 +965,47 @@ void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
     /* The hub's saved state first: nothing the remote does helps until it is right. */
     if (rd_static_problems(s, &d)) {
         rd_set_verdict(v, RDIAG_V_HUB_STATE_INVALID, "The hub's saved setup is not valid");
+        /* #278: mode 2 is the one cause the hub can repair itself. Its own
+           setup never seeded, so a remote pairs and never syncs. */
+        if (s->prefs_read && s->mode == RDIAG_MODE_NUMERIC_2) {
+            if (s->cloud_blocker == RDIAG_YES) {
+                v->repair = RDIAG_REPAIR_MODE2;
+                rd_dw_add(&d, " Repair hub setup saves a copy of the hub's setup file as preferences.mode2.bak, changes the mode from 2 to 3 and restarts the hub once. Your account, remotes, devices and activities are not changed.");
+                return;
+            }
+            if (s->cloud_blocker == RDIAG_NO) {
+                v->repair = RDIAG_REPAIR_MODE2_BLOCKER_OFF;
+                rd_dw_add(&d, " Turn the cloud blocker on in Settings, System first: with it off, mode 3 would make the hub try Logitech's servers. Then run this check again to repair the hub's setup.");
+                return;
+            }
+        }
         rd_dw_add(&d, " Attach this report to the GitHub issue: the hub's saved setup needs repair before a remote can finish setting up.");
         return;
     }
 
-    /* What the hub told the remote, then what the hub holds. */
+    /* What the hub told the remote, then what the hub holds. A conflict is
+       only ever a digest the hub actually sent whose fields differ: a 304
+       (or an answer with no body) means "nothing changed", and a refusal
+       is a hub fault, not a disagreement the remote can be reset out of
+       (#525). */
     if (e->digest_seen) {
+        if (e->digest_present &&
+                rd_account_problems(e->digest_mode, e->digest_account_id, e->digest_discovery, &d)) {
+            rd_finish_conflict(v, &d);
+            return;
+        }
         if (e->digest_reply >= 400) {
-            rd_dw_add(&d, "The hub refused the remote's state request with error %d.", e->digest_reply);
-            rd_finish_conflict(v, &d);
+            rd_set_verdict(v, RDIAG_V_HUB_STATE_INVALID, "The hub's saved setup is not valid");
+            rd_dw_add(&d, "The hub refused the remote's state request with error %d, so the remote got no digest to compare. Do not factory reset the remote for this: resetting it cannot fix the hub's answer. Attach this report to the GitHub issue.", e->digest_reply);
             return;
         }
-        if (rd_account_problems(e->digest_absent, e->digest_mode, e->digest_account_id, e->digest_discovery, &d)) {
-            rd_finish_conflict(v, &d);
-            return;
-        }
-        if (e->digest_complete == RDIAG_NO) {
+        if (e->digest_present && e->digest_complete == RDIAG_NO) {
             rd_set_verdict(v, RDIAG_V_HUB_STATE_INVALID, "The hub's saved setup is not valid");
             rd_dw_add(&d, "The hub told the remote that its setup is not complete, so the remote will not sync. Attach this report to the GitHub issue: the hub's saved setup needs repair.");
             return;
         }
     }
-    if (rd_account_problems(0, RDIAG_MODE_UNSEEN, s->account_id, s->discovery, &d)) {
+    if (rd_account_problems(RDIAG_MODE_UNSEEN, s->account_id, s->discovery, &d)) {
         rd_finish_conflict(v, &d);
         return;
     }
@@ -941,6 +1057,19 @@ void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
         return;
     }
 
+    /* The hub's last word was "nothing changed" and the remote fetched
+       nothing after it: it believes it is already current (#525). Checked
+       only once the capture is over; while it runs the remote may yet
+       start. A new background or an activity save publishes a new version,
+       which is what unsticks it, so say that instead of resetting it. */
+    if (!running && e->digest_unchanged &&
+            (!e->sync_started || e->sync_at < e->digest_unchanged_at)) {
+        rd_set_verdict(v, RDIAG_V_UNCHANGED_NO_SYNC, "The remote was told nothing changed, so it didn't sync");
+        rd_dw_add(&d, "The hub answered the remote's state check with \"not changed\" (304), so the remote fetched nothing. That answer is right only if the remote really has the hub's current version; if you have just changed the background or the activities, the remote believes it is up to date even though it never finished fetching. Do not factory reset the remote for this. Change the background again (or save the activities again), then put the remote back on its cradle near the hub and let it sync.");
+        if (e->link_loss) rd_dw_add(&d, " The radio logged %d link %s right around then.", e->link_loss, e->link_loss == 1 ? "loss" : "losses");
+        return;
+    }
+
     if (!e->sync_started) {
         if (running) {
             rd_set_verdict(v, RDIAG_V_WAITING_FOR_SYNC, "The remote asked; waiting for it to sync");
@@ -971,7 +1100,7 @@ void rdiag_diagnose_text(const char *capture, const struct rdiag_static *s,
 }
 
 int rdiag_parse_request(const char *body, int *action, int *restart) {
-    char word[16];
+    char word[24];
     int r;
     if (action) *action = 0;
     if (restart) *restart = 0;
@@ -979,6 +1108,7 @@ int rdiag_parse_request(const char *body, int *action, int *restart) {
     if (json_top_string(body, "action", word, sizeof(word)) != 1) return -1;
     if (strcmp(word, "start") == 0) *action = 1;
     else if (strcmp(word, "stop") == 0) *action = 2;
+    else if (strcmp(word, "repair_hub_setup") == 0) *action = 3;
     else return -1;
     r = json_top_bool(body, "restart", 0);
     if (restart) *restart = r == 1;

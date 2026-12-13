@@ -74,8 +74,9 @@ function hasBundledWizardResources({
       ? pathMod.join(cleanResources, "wizard-python", "python.exe")
       : pathMod.join(cleanResources, "wizard-python", "bin", "python3"),
     pathMod.join(cleanResources, "hub-root", "wizard_bridge.py"),
-    pathMod.join(cleanResources, "hub-root", "dropbearmulti"),
+    pathMod.join(cleanResources, "hub-root", "dropbear_source.py"),
     pathMod.join(cleanResources, "installer", "install_webui.py"),
+    pathMod.join(cleanResources, "installer", "dropbear_source.py"),
     ...INSTALLER_HELPER_NAMES.map((helperName) =>
       pathMod.join(cleanResources, "installer", "payload", "helpers", helperName)
     ),
@@ -458,6 +459,7 @@ async function runWizardAction({
   noReboot = false,
   ignoreSavedHubId = false,
   resetPayload = "1",
+  dropbearRelease = "",
   runBridgeImpl = runWizardBridge,
   onEvent = null,
 } = {}) {
@@ -592,6 +594,7 @@ async function runWizardAction({
     accountId: cleanAction === "usb-seed-automation" ? String(accountId || "").trim() : "",
     noReboot: Boolean(noReboot),
     ignoreSavedHubId: Boolean(ignoreSavedHubId),
+    dropbearRelease: String(dropbearRelease || "").trim(),
     stdinJson,
     onEvent,
   });
@@ -613,6 +616,7 @@ function createWizardIpcHandlers({
   isWizardAvailable = () => true,
   pickFirmwareFile = async () => null,
   pickHubZip = async () => null,
+  appVersion = "",
   userAgent = "Melodious",
   detectAndClassifyImpl = detectAndClassify,
   runUsbProbeImpl = runUsbProbe,
@@ -720,6 +724,8 @@ function createWizardIpcHandlers({
         noReboot: Boolean(args.noReboot),
         ignoreSavedHubId: Boolean(args.ignoreSavedHubId),
         resetPayload: args.resetPayload ?? "1",
+        // Rooting fetches the same release's Dropbear, never the newest by chance.
+        dropbearRelease: appVersion ? `desktop-v${String(appVersion).trim()}` : "",
         onEvent: forwardEventToWindow(win),
       });
     },
@@ -762,6 +768,11 @@ function createWizardIpcHandlers({
         hubZipPath: selectedHubZip,
         host: targetHost,
         hubId: validHubId,
+        // The running app's own version: a first-time install must put this
+        // app's matching hub release on the hub, never an older stable (#509).
+        // The SSH key is likewise resolved in the main process by the
+        // installer (renderer-supplied key paths stay forbidden above).
+        appVersion: String(appVersion ?? "").trim(),
         preflightOnly: args.preflightOnly === true,
         removeRootToolLeftovers: args.removeRootToolLeftovers !== false,
         replaceStaleHostKey: args.replaceStaleHostKey === true,
@@ -780,6 +791,7 @@ function registerWizardIpcHandlers({
   isWizardAvailable,
   pickFirmwareFile,
   pickHubZip,
+  appVersion,
   userAgent,
   detectAndClassifyImpl,
   runUsbProbeImpl,
@@ -792,6 +804,7 @@ function registerWizardIpcHandlers({
     isWizardAvailable,
     pickFirmwareFile,
     pickHubZip,
+    appVersion,
     userAgent,
     detectAndClassifyImpl,
     runUsbProbeImpl,

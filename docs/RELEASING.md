@@ -6,6 +6,7 @@ A release is a GitHub release `v<version>` ("Melodious <major.minor>") with:
 - the four macOS files;
 - the two Windows files (unsigned);
 - the unsigned iOS / iPadOS IPA, `melodious-ios-<v>.ipa` (experimental, sideload-only; see [IOS_APP.md](IOS_APP.md));
+- `dropbearmulti`, the pinned MIPS Dropbear, as its own asset (never inside another download; see [ANTIVIRUS.md](ANTIVIRUS.md));
 - BusyBox's upstream source tarball, `busybox-<version>.tar.bz2` (hub releases);
 - the GPL-2.0 hub kernel source archive, `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` (hub releases shipping `asix.ko`; see `third_party/linux-2.6.31-harmony/README.md`);
 - `melodious-update.json`;
@@ -57,11 +58,16 @@ APK's own versionCode, and the rc2 APK's file name.
 
      ```sh
      git archive --format=zip --prefix="melodious-hub-$v/" -o "$folder/melodious-hub-$v.zip" HEAD \
-       Install_Harmony_Control.cmd install_webui.py install_webui.ps1 \
+       Install_Harmony_Control.cmd install_webui.py install_webui.ps1 dropbear_source.py \
        payload/bin payload/helpers payload/activity payload/mqtt payload/scripts payload/androidtv payload/modules \
        LICENSE third_party/busybox-1.37.0 build/build_harmony_tools_kali.sh \
-       build/busybox-zig-cc.sh build/busybox-zig-ar.sh build/discard-mips-pdr.ld
+       build/busybox-zig-cc.sh build/busybox-zig-ar.sh build/discard-mips-pdr.ld \
+       ':(exclude)payload/bin/dropbearmulti'
      ```
+
+     The exclusion keeps Dropbear out of the hub zip: it goes out as the
+     release's own `dropbearmulti` asset, and the installers fetch it only
+     when a hub needs it. `release.py` fails if the zip still contains it.
    - the owner signs the APK with `apksigner` → `melodious-<v>.apk`;
    - `Melodious-<v>-{arm64,x64}.{dmg,zip}`;
    - `Melodious-<v>-win-x64-setup.exe` and `Melodious-<v>-win-x64.zip`, from
@@ -80,31 +86,31 @@ APK's own versionCode, and the rc2 APK's file name.
      pinned SHA-256 are in `third_party/linux-2.6.31-harmony/README.md`), so
      the complete corresponding kernel source is attached beside the binary;
    - `melodious-ios-<v>.ipa`, built on macOS with Xcode via
-     `./ios/build-ipa.sh` (unsigned sideload IPA; see [IOS_APP.md](IOS_APP.md)).
+     `./ios/build-ipa.sh` (unsigned sideload IPA; see [IOS_APP.md](IOS_APP.md));
+   - `dropbearmulti`: copy `payload/bin/dropbearmulti` (the pinned build,
+     `build/pins/dropbearmulti`) into the folder unchanged. Do not rebuild it
+     for the release; `release.py` checks its SHA-256 and size against the pin.
 2. **Write the manifest and checksums** (the agent runs this):
 
    ```sh
    python3 tools/releases/release.py manifest <folder> --version <v> --min-hub <oldest hub the apps support>
    ```
 
-   *(Note: `tools/releases/release.py` currently generates `melodious-update.json`
-   and `SHA256SUMS.txt` only for the hub zip, APK, macOS and Windows desktop
-   assets, and the BusyBox tarball, and `verify` rejects extra unlisted files
-   in `<folder>`. Keep `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` and
-   `melodious-ios-<v>.ipa` outside `<folder>` until after `release.py verify`
-   passes, check their SHA-256 separately, and upload them alongside the
-   verified assets in step 4.)*
-
    This writes:
    - `melodious-update.json`: version, the APK's versionCode and certificate,
      the Mac zips, the Windows installer and zip, and each hub payload file
      with its install destination, tier and SHA-256;
-   - `SHA256SUMS.txt`: every asset, the BusyBox tarball included, plus
-     `melodious-update.json`.
+   - `SHA256SUMS.txt`: every published asset — the hub zip, APK, iOS IPA,
+     the four macOS files, the two Windows files, `dropbearmulti` and both
+     GPL source tarballs — plus `melodious-update.json`. Build all of them
+     into `<folder>` before this step; `verify` rejects the folder when any
+     is missing and when anything unexpected is there.
 
    It also checks:
    - the APK is signed with the release key;
-   - the hub zip's `MANIFEST.txt` matches its binaries;
+   - the hub zip's `MANIFEST.txt` matches its binaries, and the zip does not
+     contain `payload/bin/dropbearmulti` (it is the separate release asset);
+   - `dropbearmulti` is in the folder and matches the pin;
    - every payload file has a known destination;
    - the hub zip carries the installers' flash probe,
      `payload/helpers/codex_flash_free`. Add `payload/helpers` to the
@@ -117,7 +123,13 @@ APK's own versionCode, and the rc2 APK's file name.
      `build/busybox-zig-ar.sh`, `build/discard-mips-pdr.ld`). Add them to the
      `git archive` path list;
    - the BusyBox tarball is in the folder and matches the SHA-256 that README
-     pins.
+     pins;
+   - the iOS IPA (`melodious-ios-<v>.ipa`, or the re-attached app's own
+     version with `--platform-version ios=<v>`) is in the folder;
+   - the GPL hub kernel archive
+     `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` is in the folder and
+     matches the SHA-256 pinned in
+     `third_party/linux-2.6.31-harmony/README.md`.
 3. **Verify** (the agent runs this):
 
    ```sh
@@ -129,8 +141,43 @@ APK's own versionCode, and the rc2 APK's file name.
    assets.
 4. **Upload everything in the folder**, including `melodious-update.json`,
    then publish.
+5. **Before publishing, run the hub-type matrix** on the spare hub
+   (Hub 1, `192.168.0.123`) from the release commit:
+
+   ```sh
+   python3 tools/hub1-matrix/run_matrix.py --apply
+   ```
+
+   It puts the hub into each user hub type in turn (flash filled to about
+   260 KB free, RAM filled to about 5 MB free, a dummy Extender package,
+   a Harmony-NG leftover link, and a clean upgrade), runs the Python
+   installer and the desktop Update path against each, and undoes every
+   simulation afterwards, verifying each undo. It never rolls back the
+   installed software. Every write it makes goes to
+   `../onboarding-matrix/WRITES.md` beside the repo; keep that log and
+   the run outputs with the release evidence. See
+   [`tools/hub1-matrix/README.md`](../tools/hub1-matrix/README.md). Do
+   not publish with an unexplained FAIL in the summary.
 
 For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
+
+## Release notes: include these lines
+
+Every release's notes include the antivirus line next to the Windows
+downloads, and the release candidate lines when the release is a candidate:
+
+```md
+**Windows antivirus:** some antivirus products flag or quarantine the
+Windows download because it bundles the Dropbear SSH server. See
+[ANTIVIRUS.md](docs/ANTIVIRUS.md) for what is flagged and how to check a
+download before you allow it.
+
+**Updating between release candidates:** the desktop and Android update
+checks offer stable releases only, so download each candidate from the
+releases page. If the Android signing key changed since the last release,
+say plainly that Android users must uninstall the old app first, and that
+saved hubs in the app are cleared.
+```
 
 ## Hub version
 
@@ -138,3 +185,21 @@ For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
 software belongs to. `GET /api/version` reports it. Bump it in the release
 commit and rebuild `codex_webui` (`docs/BUILD.md`), even if nothing else in
 the hub changed.
+
+## Renaming the repo later
+
+Desktop and Android builds with dual-name support fetch the release list by
+numeric repository id (`https://api.github.com/repositories/1313194597/releases?per_page=20`)
+and accept release pages and downloads under both
+`schlambos/harmony-hub-control` and `schlambos/Melodious`, case-insensitively,
+including the id-based API path. New `melodious-update.json` files record the
+repository id, both names, and that id-based releases URL. GitHub forwards
+the old web and download URLs after a rename, so display-only links (the hub
+`repo` string, docs and iOS links, the Gentoo metadata unless its source URL
+stops forwarding, the Docker source label, and the unRAID project link) still
+resolve.
+
+Apps older than this version fetch by the old repository name with redirects
+refused and accept only old-name GitHub URLs, so after a rename they lose
+in-app update notices and downloads. Users on those builds can still reach
+the forwarded release page manually and install a newer build from there.

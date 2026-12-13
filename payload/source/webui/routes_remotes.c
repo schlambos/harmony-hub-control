@@ -686,6 +686,11 @@ void render_remote_unpair_json(int fd, const struct request *req) {
 #define REMOTE_SETTINGS "/data/resources/Settings.json"
 #define MAX_REMOTE_SETTINGS (64 * 1024)
 #define MAX_REMOTE_BACKGROUND (512 * 1024)
+/* An exact-size picture (a background, an activity icon) is stored at most
+ * this large: a screen remote pulls pictures at about 7 KB/s, so 32 KB
+ * transfers in a few seconds, well inside the hub watchdog's 15 s (#463).
+ * Pictures of any size (Logitech's own logos) keep MAX_REMOTE_BACKGROUND. */
+#define MAX_REMOTE_PICTURE (32 * 1024)
 
 /* A picture's base name in the resource store: letters, digits, _ and -. */
 static int remote_image_name_ok(const char *name) {
@@ -808,6 +813,22 @@ int stage_png_text(
     }
     if (want_w && (w != want_w || h != want_h)) {
         snprintf(msg, msg_len, "The %s must be %lux%lu pixels, not %lux%lu.", what, want_w, want_h, w, h);
+        goto out;
+    }
+    /* Exact-size pictures (a background, an activity icon) must be kinds a
+     * screen remote shows (#238, #462): 8-bit RGBA (colour type 6, what a
+     * browser canvas writes) or 8-bit palette (colour type 3, what an Elite
+     * shows). An RGB picture stays blank on an Ultimate, so accepting one
+     * would save a picture that never appears. Pictures of any size
+     * (Logitech's own logos) keep whatever kind Logitech sent. */
+    if (want_w && (n < 26 || bytes[24] != 8 || (bytes[25] != 6 && bytes[25] != 3))) {
+        snprintf(msg, msg_len, "The %s must be an 8-bit RGBA or palette PNG.", what);
+        goto out;
+    }
+    /* An exact-size picture is stored at most MAX_REMOTE_PICTURE: a screen
+     * remote pulls about 7 KB/s, so this stays well inside the watchdog. */
+    if (want_w && (size_t)n > MAX_REMOTE_PICTURE) {
+        snprintf(msg, msg_len, "The %s is larger than 32 KB.", what);
         goto out;
     }
     if (!want_w && (w < 1 || h < 1 || w > MAX_REMOTE_IMAGE_SIDE || h > MAX_REMOTE_IMAGE_SIDE)) {

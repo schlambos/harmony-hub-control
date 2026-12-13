@@ -1,0 +1,7 @@
+# Built kernel (embeds stock firmware binaries) and VM work images
+# (copies of Hub 1's flash dump) must never be committed.
+out/
+work/
+*.cpio
+*.img
+flash.bin

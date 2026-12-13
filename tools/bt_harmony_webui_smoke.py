@@ -14,6 +14,7 @@ payload/source/codex_webui.c) and checks:
 Usage: python3 tools/bt_harmony_webui_smoke.py [CC]
 """
 
+import fcntl
 import json
 import os
 import re
@@ -96,6 +97,48 @@ def write_exec(path, content):
     with open(path, "w") as f:
         f.write(content)
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def wait_for_webhook_idle(lock_path, timeout=30.0):
+    """Wait until no bt-webhook worker holds the script flock.
+
+    Workers serialize on BT_WEBHOOK_LOCK_FILE for their whole run, so the
+    flock being free is the completion condition for every script a
+    webhook queued. Polling the event log against a fixed deadline (the
+    old 3s) raced the worker's own startup path (hcitool probes, the
+    in-process hal attempt and its fallback, the fake hal process) on a
+    loaded host: the events arrived, just after the deadline. The bound
+    here only fails a worker that never finishes at all."""
+    def lock_free():
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return True
+        finally:
+            os.close(fd)
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        # Twice, so a handoff gap between two queued workers (the flock is
+        # free for a moment while the next worker wakes) is not mistaken
+        # for idle.
+        if lock_free():
+            time.sleep(0.05)
+            if lock_free():
+                return True
+        time.sleep(0.02)
+    return False
+
+
+def read_events(event_log):
+    if not os.path.exists(event_log):
+        return []
+    with open(event_log) as f:
+        return [line.strip() for line in f if line.strip()]
 
 
 def main():
@@ -346,8 +389,9 @@ print('{"id":1,"code":200}')
                 json.dumps({"device": "bt_1730000000_42", "command": saved_value("Deleted Cmd")}),
                 json.dumps({"device": "bt_1730000000_42", "command": "savedzz"}),
             ]
-            res = subprocess.run([exe, "webhook-saved"] + bodies, capture_output=True, text=True,
-                                 check=True, env=env).stdout.splitlines()
+            res_full = subprocess.run([exe, "webhook-saved"] + bodies, capture_output=True, text=True,
+                                      check=True, env=env)
+            res = res_full.stdout.splitlines()
             statuses = [line for line in res if line.startswith("webhook ")]
             timings = [int(line.split()[1]) for line in res if line.startswith("elapsed_ms ")]
             check(statuses == [
@@ -359,17 +403,13 @@ print('{"id":1,"code":200}')
             ], "saved webhook statuses: %r" % statuses)
             check(len(timings) == 5 and all(ms < 250 for ms in timings[:3]),
                   "saved webhook must return asynchronously without waiting for WAIT 400: %r ms" % timings)
-            # Wait for the serialized background workers to complete all 5 steps.
-            deadline = time.monotonic() + 5.0
-            events = []
-            while time.monotonic() < deadline:
-                if os.path.exists(event_log):
-                    with open(event_log) as f:
-                        events = [line.strip() for line in f if line.strip()]
-                    if len(events) >= 5:
-                        break
-                time.sleep(0.05)
-            check(len(events) == 5, "expected 5 serialized script events, got %d: %r" % (len(events), events))
+            # The serialized workers hold the script flock until all 5 steps
+            # are done; wait for that condition, then read the final log.
+            check(wait_for_webhook_idle(bt_lock),
+                  "bt-webhook workers never went idle: %s" % res_full.stderr.strip())
+            events = read_events(event_log)
+            check(len(events) == 5, "expected 5 serialized script events, got %d: %r (workers: %s)" %
+                  (len(events), events, res_full.stderr.strip()))
             parsed = []
             for line in events:
                 ts_s, kind, payload = line.split(" ", 2)
@@ -412,20 +452,16 @@ print('{"id":1,"code":200}')
             if os.path.exists(event_log):
                 os.unlink(event_log)
             id_body = json.dumps({"device": "bt_1730000000_42", "command": "savedid" + id_add})
-            id_res = subprocess.run([exe, "webhook-saved", id_body], capture_output=True, text=True,
-                                    check=True, env=env).stdout.splitlines()
+            id_full = subprocess.run([exe, "webhook-saved", id_body], capture_output=True, text=True,
+                                     check=True, env=env)
+            id_res = id_full.stdout.splitlines()
             check("webhook HTTP/1.1 200 OK" in id_res, "savedid webhook must succeed: %r" % id_res)
-            deadline = time.monotonic() + 3.0
-            id_events = []
-            while time.monotonic() < deadline:
-                if os.path.exists(event_log):
-                    with open(event_log) as f:
-                        id_events = [line.strip() for line in f if line.strip()]
-                    if id_events:
-                        break
-                time.sleep(0.05)
+            check(wait_for_webhook_idle(bt_lock),
+                  "savedid worker never went idle: %s" % id_full.stderr.strip())
+            id_events = read_events(event_log)
             check(len(id_events) == 1 and "A10100003E0000000000" in id_events[0],
-                  "savedid webhook must run renamed script F5: %r" % id_events)
+                  "savedid webhook must run renamed script F5: %r (worker: %s)" %
+                  (id_events, id_full.stderr.strip()))
 
             # Reviewer finding 2: fork failure (outer OR inner) must NOT report 200 queued!
             for stage in ("outer", "inner"):
@@ -484,21 +520,17 @@ print('{"id":1,"code":200}')
             if os.path.exists(event_log):
                 os.unlink(event_log)
             legacy_body = json.dumps({"device": "bt_1730000000_42", "command": legacy_token})
-            legacy_res = subprocess.run([exe, "webhook-saved", legacy_body], capture_output=True,
-                                        text=True, check=True, env=env).stdout.splitlines()
+            legacy_full = subprocess.run([exe, "webhook-saved", legacy_body], capture_output=True,
+                                         text=True, check=True, env=env)
+            legacy_res = legacy_full.stdout.splitlines()
             check("webhook HTTP/1.1 200 OK" in legacy_res,
                   "legacy token must survive rename instead of returning 404: %r" % legacy_res)
-            deadline = time.monotonic() + 3.0
-            legacy_events = []
-            while time.monotonic() < deadline:
-                if os.path.exists(event_log):
-                    with open(event_log) as f:
-                        legacy_events = [line.strip() for line in f if line.strip()]
-                    if legacy_events:
-                        break
-                time.sleep(0.05)
+            check(wait_for_webhook_idle(bt_lock),
+                  "legacy worker never went idle: %s" % legacy_full.stderr.strip())
+            legacy_events = read_events(event_log)
             check(len(legacy_events) == 1 and "A10100003F0000000000" in legacy_events[0],
-                  "legacy token must execute the renamed F6 script: %r" % legacy_events)
+                  "legacy token must execute the renamed F6 script: %r (worker: %s)" %
+                  (legacy_events, legacy_full.stderr.strip()))
 
             retained_env = env.copy()
             retained_env["BT_HARMONY_TEST_REPLY"] = json.dumps({
@@ -524,21 +556,17 @@ print('{"id":1,"code":200}')
                   "a deleted script must not be republished as an active command")
             if os.path.exists(event_log):
                 os.unlink(event_log)
-            deleted_res = subprocess.run([exe, "webhook-saved", legacy_body], capture_output=True,
-                                         text=True, check=True, env=env).stdout.splitlines()
+            deleted_full = subprocess.run([exe, "webhook-saved", legacy_body], capture_output=True,
+                                          text=True, check=True, env=env)
+            deleted_res = deleted_full.stdout.splitlines()
             check("webhook HTTP/1.1 200 OK" in deleted_res,
                   "referenced deleted token must execute instead of returning 404: %r" % deleted_res)
-            deadline = time.monotonic() + 3.0
-            deleted_events = []
-            while time.monotonic() < deadline:
-                if os.path.exists(event_log):
-                    with open(event_log) as f:
-                        deleted_events = [line.strip() for line in f if line.strip()]
-                    if deleted_events:
-                        break
-                time.sleep(0.05)
+            check(wait_for_webhook_idle(bt_lock),
+                  "deleted-token worker never went idle: %s" % deleted_full.stderr.strip())
+            deleted_events = read_events(event_log)
             check(len(deleted_events) == 1 and "A10100003F0000000000" in deleted_events[0],
-                  "referenced deleted token must run the retained F6 script: %r" % deleted_events)
+                  "referenced deleted token must run the retained F6 script: %r (worker: %s)" %
+                  (deleted_events, deleted_full.stderr.strip()))
 
             cleanup_env = env.copy()
             cleanup_env["BT_HARMONY_TEST_REPLY"] = json.dumps({"ok": True, "changed": True})

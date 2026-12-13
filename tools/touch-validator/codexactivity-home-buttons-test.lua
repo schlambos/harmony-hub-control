@@ -64,13 +64,18 @@ local NOTHING = { "SendDelay" }
 -- binds and always adds the rocker buttons.
 local reader = {}
 function reader.getAutomationConfiguration(jsonData, account)
-  local map = account.buttonMaps["16422Root"]
-  if not map then return true end
-  local root = map.buttons
-  for _, key in ipairs({ "Ha1", "Ha2", "Ha3", "Ha4" }) do root[key] = nil end
-  for key, bound in pairs(jsonData.bound or {}) do root[key] = bound end
-  root.RockerUp = button({ "RockerUp" })
-  root.RockerDown = button({ "RockerDown" })
+  -- The stock pass rebuilds the root of whichever Companion equad (16422 or
+  -- 16423) its RF info lists first; the stand-in rebuilds both roots present.
+  for _, rootId in ipairs({ "16422Root", "16423Root" }) do
+    local map = account.buttonMaps[rootId]
+    if map then
+      local root = map.buttons
+      for _, key in ipairs({ "Ha1", "Ha2", "Ha3", "Ha4" }) do root[key] = nil end
+      for key, bound in pairs(jsonData.bound or {}) do root[key] = bound end
+      root.RockerUp = button({ "RockerUp" })
+      root.RockerDown = button({ "RockerDown" })
+    end
+  end
   return true
 end
 package.preload["tasks.harmonyengine.loader.userconfigreader"] = function() return reader end
@@ -189,6 +194,8 @@ writeMapList('{"ButtonMaps":[{"ButtonMapIdentifier":"16422Root","Buttons":[{"But
 check("a Companion root map without home keys needs no reload", hasRootHomeKeys() == false)
 writeMapList(COMPANION_MAP_LIST)
 check("a Companion root map with home keys needs the reload", hasRootHomeKeys() == true)
+writeMapList('{"ButtonMaps":[{"ButtonMapIdentifier":"16423Root","Buttons":[{"ButtonKey":"Ha2"}]}]}')
+check("a 16423 root map with home keys needs the reload", hasRootHomeKeys() == true)
 
 local stockReader = reader.getAutomationConfiguration
 local stockCommand = handler.processButtonCommand
@@ -249,6 +256,17 @@ check("a binding AutomationConfig no longer has doesn't come back",
 reader.getAutomationConfiguration({}, account)
 check("a restored Melodious assignment survives the binding being cleared",
   root.Ha1 == light1, tostring(root.Ha1))
+
+-- The stock pass rebuilds 16423Root when that is the Companion equad paired,
+-- so its MapList keys are kept the same way (#468).
+account = { buttonMaps = { ["16423Root"] = { buttons = { Ha2 = plug1, Menu = button(SEND) } } } }
+reader.getAutomationConfiguration({ bound = { Ha2 = logitechPlug } }, account)
+local root23 = account.buttonMaps["16423Root"].buttons
+check("a Melodious assignment wins over a leftover binding on 16423Root",
+  root23.Ha2 == plug1 and root23.Ha1 == nil and root23.Menu ~= nil)
+check("home keys on a 16423 fire once per press, like the 16422",
+  pressAndHold("Ha2", "16423") == "press:Ha2 answered:200 answered:200 release:Ha2",
+  pressAndHold("Ha2", "16423"))
 
 account = { buttonMaps = {} }
 local ranOk = pcall(reader.getAutomationConfiguration, {}, account)

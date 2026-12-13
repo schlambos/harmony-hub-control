@@ -389,12 +389,14 @@ explains the config and patches.
 
 ## Dropbear
 
-`dropbearmulti` is included so the web UI package can keep SSH reachable on a
-rooted hub. The installer does not replace `authorized_keys`; it only uploads
-Dropbear binaries/wrappers and starts the service if needed. It builds from the
-pinned `dropbear-2025.89.tar.bz2` release tarball with the pinned Bootlin MIPS
-uClibc toolchain and is verified byte-for-byte in CI against
-`build/pins/dropbearmulti`.
+`dropbearmulti` is built and verified here, and attached to each release as
+its own asset. It is **not** inside the hub zip, the desktop installers, or any
+other download: the tools fetch it from the release in memory when a hub needs
+it (antivirus products quarantine it inside packages). The installer does not
+replace `authorized_keys`; it only uploads Dropbear binaries/wrappers and starts
+the service if needed. It builds from the pinned `dropbear-2025.89.tar.bz2`
+release tarball with the pinned Bootlin MIPS uClibc toolchain and is verified
+byte-for-byte in CI against `build/pins/dropbearmulti`.
 
 ## Full test list
 

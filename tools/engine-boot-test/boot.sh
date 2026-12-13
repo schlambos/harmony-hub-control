@@ -33,6 +33,13 @@ cp -a /seed/. "$HUB"/data/
 cp /src/netservicestarter.lua "$HUB"/opt/luaworks/tasks/connectserver/netservicestarter.lua
 cp /src/codexactivity.lua "$HUB"/pkg/codexactivity/codexactivity.lua
 cp /src/codexmqtt.lua "$HUB"/pkg/codexmqtt/codexmqtt.lua
+# A stored background fixture for the remote-image probe. A real 240x320
+# 8-bit RGBA PNG, over the 8 KiB read chunk, so the handler has to yield
+# between chunks (#463). The index marks it as an image, as
+# codexactivity CommitRemoteBackground does.
+if [ -f /seed/bg_engineboot.png ]; then
+  cp /seed/bg_engineboot.png "$HUB"/data/resources/bg_engineboot.png
+fi
 printf '{"plugin":"codexactivity"}\n' > "$HUB"/pkg/codexactivity/manifest.json
 printf '{"plugin":"codexmqtt"}\n' > "$HUB"/pkg/codexmqtt/manifest.json
 cp /src/codex_hbus "$HUB"/data/codex/bin/codex_hbus
@@ -44,7 +51,16 @@ if [ "${WEBUI:-0}" = 1 ]; then
   chmod 755 "$HUB"/data/codex/bin/codex_hbus.real
 fi
 
-export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203 WEDGE WEDGE_PROBE_SECONDS CLOUD
+if [ "${MODE2:-0}" = 1 ]; then
+  # The repair asks the hub to restart. The restart is a script that notes the
+  # call, so the run can count it and the engine is not taken down by it.
+  mkdir -p "$HUB"/sbin
+  rm -f "$HUB"/sbin/reboot
+  printf '#!/bin/sh\necho restart >> /data/codex/reboot-called\n' > "$HUB"/sbin/reboot
+  chmod 755 "$HUB"/sbin/reboot
+fi
+
+export READY_TIMEOUT SETTLE_SECONDS HUB WEBUI BASELINE FW203 WEDGE WEDGE_PROBE_SECONDS CLOUD REMOTE_IMAGE MODE2
 exec unshare --user --map-root-user --mount --pid --net --fork sh -c '
 fail() { echo "FAIL $*" >> /out/verdict; }
 
@@ -223,12 +239,100 @@ WRAP
   ENGINE_PID=$ENGINE python3 -I /src/webui_checks.py || fail "codex_webui checks failed (see the report below)"
 fi
 
+# --remote-image: fetch a stored multi-chunk background through the stock
+# engine LTCP server, the way a screen remote does. The response is raw JSON
+# plus the picture binary tail, checked byte for byte. Probe counters in the
+# response prove the handler tickles the watchdog and yields between read
+# chunks. The old coroutine.running() access died in the task sandbox first.
+if [ "$ready" -eq 1 ] && [ "${REMOTE_IMAGE:-0}" = 1 ]; then
+  if REMOTE_IMAGE_FILE="$HUB/data/resources/bg_engineboot.png" \
+      python3 -I /src/remote_image_probe.py > /out/remote-image.log 2>&1; then
+    cat /out/remote-image.log >> /out/verdict
+  else
+    [ ! -f /out/remote-image.log ] || cat /out/remote-image.log >> /out/verdict
+    fail "remote image was not served through the engine"
+  fi
+  echo "remote-image probe ran" >> /out/verdict
+fi
+
 # --cloud: ten minutes against a dead Logitech cloud, with Melodious installed
 # and the blocker on. cloud_checks.py drives the engine through the shipped
 # helper and fails on a missed or slow answer, or a stall in the engine log.
 if [ "$ready" -eq 1 ] && [ -n "${CLOUD:-}" ]; then
   ENGINE_PID=$ENGINE CLOUD="$CLOUD" python3 -I /src/cloud_checks.py \
     || fail "the engine stalled against a '$CLOUD' cloud (see the report below)"
+fi
+
+# --mode2 (#278): a hub left in mode 2. The first boot must move it to mode 3
+# with a copy kept, seed Context, Settings and CapabilityList and the setup
+# flag, and ask for one restart; the second boot (the restart, played by
+# stopping the engine and starting it again over the same /data) must find mode
+# 3, change nothing, ask for nothing, and report mode 3 to a remote.
+if [ "$ready" -eq 1 ] && [ "${MODE2:-0}" = 1 ]; then
+  PROV="$HUB"/data/luaworks/provision
+  : > /out/mode2-report.txt
+  m2() { echo "$*" >> /out/mode2-report.txt; }
+  grep -q -F "codex hub setup: mode 2 changed to 3" /out/engine.log || fail "mode2: the engine log does not say the mode was changed"
+  grep -q "\"mode\":3" "$PROV"/preferences && ! grep -q "\"mode\":2" "$PROV"/preferences || fail "mode2: the preferences file does not hold mode 3"
+  m2 "first boot: preferences now hold $(grep -o "\"mode\":[0-9]*" "$PROV"/preferences)"
+  cmp -s "$PROV"/preferences.mode2.bak /seed/codex/mode2-original.txt || fail "mode2: preferences.mode2.bak is not the original file, byte for byte"
+  m2 "first boot: preferences.mode2.bak is the original, byte for byte"
+  for name in Context Settings CapabilityList; do
+    [ -s "$HUB"/data/resources/$name.json ] || fail "mode2: $name was not seeded"
+    grep -q -F "codex blank hub; seeded minimal $name" /out/engine.log || fail "mode2: the engine log does not say $name was seeded"
+  done
+  grep -q "\"isSetupComplete\":true" "$HUB"/data/luaworks/tasks/harmonywebservices/core/statedigest || fail "mode2: statedigest isSetupComplete is not true"
+  m2 "first boot: Context, Settings and CapabilityList seeded; statedigest isSetupComplete true"
+  # The restart waits 15 s after the change.
+  i=0
+  while [ $i -lt 45 ] && [ ! -f "$HUB"/data/codex/reboot-called ]; do sleep 1; i=$((i + 1)); done
+  [ -f "$HUB"/data/codex/reboot-called ] || fail "mode2: no restart was asked for within 45 s"
+  [ "$(grep -c restart "$HUB"/data/codex/reboot-called 2>/dev/null)" = 1 ] || fail "mode2: the restart was not asked for exactly once"
+  m2 "first boot: the restart was asked for once (/sbin/reboot, played by a stand-in script)"
+  cp /out/engine.log /out/engine-boot1.log
+
+  # The restart: stop the engine, start it again over the same /data.
+  kill -9 "$ENGINE" 2>/dev/null
+  for pid in $(pidof luaworks 2>/dev/null); do kill -9 "$pid" 2>/dev/null; done
+  sleep 2
+  chroot "$HUB" /bin/sh -c "cd /opt/luaworks && exec ./luaworks --datadir=/data" > /out/engine2.log 2>&1 &
+  ENGINE=$!
+  ready2=0
+  i=0
+  while [ $i -lt "$READY_TIMEOUT" ]; do
+    grep -q "hbushttpserverconnector.*server started .*8088" /out/engine2.log && { ready2=1; break; }
+    kill -0 "$ENGINE" 2>/dev/null || break
+    sleep 1
+    i=$((i + 1))
+  done
+  [ "$ready2" = 1 ] || fail "mode2: the engine did not come up the second time"
+  if [ "$ready2" = 1 ]; then
+    grep -q -F "codex hub setup: mode 2 changed to 3" /out/engine2.log && fail "mode2: the second boot changed the mode again"
+    grep -q -F "codex hub setup" /out/engine2.log && m2 "second boot: $(grep -F "codex hub setup" /out/engine2.log | head -1 | cut -c1-160)"
+    cmp -s "$PROV"/preferences.mode2.bak /seed/codex/mode2-original.txt || fail "mode2: the second boot touched preferences.mode2.bak"
+    [ ! -f "$PROV"/preferences.mode2.bak.1 ] || fail "mode2: the second boot rotated the copy"
+    reply=$(chroot "$HUB" /data/codex/bin/codex_hbus "$HUB_ID" "setup.account?getProvisionInfo" "{}" 2>&1)
+    echo "== getProvisionInfo (second boot)" >> /out/hbus.log
+    echo "$reply" >> /out/hbus.log
+    case $reply in
+      *\"mode\":3*) m2 "second boot: getProvisionInfo answers mode 3 (what a remote compares)" ;;
+      *) fail "mode2: getProvisionInfo on the second boot does not answer mode 3: $(echo "$reply" | tr -d "\r" | cut -c1-200)" ;;
+    esac
+    sleep 20
+    [ "$(grep -c restart "$HUB"/data/codex/reboot-called 2>/dev/null)" = 1 ] || fail "mode2: the second boot asked for a restart"
+    grep -q -F "codex blank hub; seeded minimal" /out/engine2.log && fail "mode2: the second boot seeded again"
+    m2 "second boot: nothing changed, no second restart, nothing seeded again"
+    cp /out/engine2.log /out/engine.log.second
+    if grep -q -E "^[A-Z][a-z]{2} [0-9]{2} [0-9:]{8}[[:space:]]+ERROR[[:space:]]|stack traceback:|attempt to |^/usr/bin/lua: " /out/engine2.log; then
+      fail "mode2: the engine log of the second boot has Lua errors"
+    fi
+  fi
+  # The shipped codex_webui, against the same hub put back in mode 2.
+  if [ "$ready2" = 1 ] && [ "${WEBUI:-0}" = 1 ]; then
+    HUB="$HUB" python3 -I /src/mode2_route_check.py >> /out/mode2-report.txt 2>&1 || fail "mode2: the repair route on the shipped codex_webui failed (see mode2-report.txt)"
+  fi
+  # The hooks below are checked on the log of the first boot.
+  cp /out/engine-boot1.log /out/engine.log
 fi
 
 # Any Lua error at load or in a task. The engine logs a dead task as

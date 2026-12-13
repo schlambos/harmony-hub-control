@@ -405,6 +405,31 @@ Discovery creates:
   command counts;
 - a **Power Off** button.
 
+#### Activity transition state
+
+The retained `harmony/hub/state` payload includes activity information
+from both the account and the engine state digest.
+
+| Field | Meaning |
+| --- | --- |
+| `activityId` | Current activity ID, with account state preferred. |
+| `activity` | Current activity name. |
+| `digestActivityId` | Activity ID reported by the engine state digest. |
+| `digestActivity` | Name corresponding to the digest activity ID. |
+| `activityStatus` | Engine status: 0 = off, 1 = starting, 2 = running, 3 = stopping. |
+
+During startup, the current activity may still be `PowerOff` or the
+previous activity while `digestActivityId` already identifies the target
+activity. Consumers can use the digest fields together with
+`activityStatus` to detect activity transitions.
+
+The digest fields are omitted when the digest activity ID is unavailable.
+The existing activity fields and Home Assistant discovery entities retain
+their previous behavior.
+
+State publication remains subject to the MQTT polling interval.
+A starting status does not confirm that all device commands succeeded.
+
 #### Start and stop outcomes
 
 Each time an activity start or stop finishes, the hub publishes one JSON

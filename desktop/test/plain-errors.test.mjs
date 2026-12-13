@@ -17,7 +17,19 @@ const KNOWN = [
   ["write /etc/tdeenable failed: code=203 error=Firmware download in progress", "tde_gate"],
   ["Mode-3 harmony.log?put writer is not ready over USB (code=203)", "tde_gate"],
   ["BLOCKED_ROLLBACK_CAPACITY - not enough free RAM to hold rollback copies", "rollback_capacity"],
+  ["This hub cannot hold the files this update needs to stage, in RAM or on /cache flash, even one file at a time.", "rollback_capacity"],
+  ["This hub can't hold this update: it needs about 4200 kB of free memory (1000 kB free) or an unknown amount of /cache flash, even one file at a time.", "rollback_capacity"],
+  ["/data/codex/bin/codex_webui alone needs 900000 bytes of RAM (700000 staged + 200000 rollback)", "rollback_capacity"],
+  ["this update needs 4200000 bytes of RAM (3000000 staged + 1000000 rollback + 262144 handoff + 4194304 margin; 1048576 usable) or 5000000 bytes of /cache flash", "rollback_capacity"],
+  ["The hub doesn't have enough free memory for a safe update (1000 kB free, 5000 kB needed).", "rollback_capacity"],
+  ["Not enough free RAM for the staged files and their rollback copies (5000 bytes needed, 1000 usable), so they are staged on /cache flash instead.", "ram_short_staging"],
+  ["Neither RAM nor /cache flash can hold all 4 changed files at once, so the install runs in 2 batches.", "batch_install"],
+  ["Sending batch 1 of 2 (3 files) to the hub", "batch_install"],
+  ["a Logitech firmware update is staged there (/cache/tempOta4.15.600.zip)", "cache_firmware_guard"],
+  ["the /cache update check didn't answer (exit 1)", "cache_firmware_guard"],
+  ["only 500000 bytes are free there; at least 1048576 are left for the hub's own logs and firmware updates", "cache_space"],
   ["BLOCKED_CAPACITY - not enough free flash: about 900 KB needed, 100 KB free", "capacity_flash"],
+  ["The hub doesn't have enough free flash for this update: it is about 44 KB short (97 KB free), even with older backup generations removed.", "capacity_flash"],
   ["BLOCKED_CONFIGURATION_UNCERTAINTY - required configuration state is missing", "config_uncertain"],
   ["BLOCKED_VALIDATION_FAILURE - staging validation failed", "validation"],
   ["Web UI did not become reachable on port 8080 within 60 seconds", "webui_unreachable"],
@@ -26,12 +38,15 @@ const KNOWN = [
   ["write EPIPE", "ssh_ended"],
   ["REMOTE HOST IDENTIFICATION HAS CHANGED", "host_key_changed"],
   ["Permission denied (publickey)", "ssh_key_refused"],
+  ["SSH private key path for root login is required", "ssh_key_missing"],
   ["Couldn't reach the hub over SSH (port 22).", "ssh_unreachable"],
   ["spawn ssh ENOENT", "no_ssh_client"],
   ["No Harmony Hub USB HID device (046D:C129) found.", "no_usb_hid"],
   ['{"ok": false, "code": "invalid_ssid", "error": "Invalid Wi-Fi SSID."}', "invalid_ssid"],
   ["Invalid Hub ID 'abc'. Re-run the root tool.", "hub_id"],
   ["Hub ID is required. Re-run the root tool so it writes the handoff file.", "hub_id"],
+  ["Couldn't download the Dropbear SSH server from the Melodious release.", "dropbear_download"],
+  ["The Dropbear SSH server that was downloaded is not the build Melodious ships (SHA-256 mismatch).", "dropbear_checksum"],
   ["wizard_bridge timed out after 120000 ms", "timeout"],
 ];
 
@@ -104,6 +119,12 @@ test("the wizard hint shows the plain text and keeps the raw error in technical 
 
   st.error = "Invalid Wi-Fi SSID.";
   assert.match(wizardFlow.getInstallErrorHint(st), /Wi-Fi network name is not valid/);
+
+  st.error = "SSH private key path for root login is required";
+  const keyHint = wizardFlow.getInstallErrorHint(st);
+  assert.match(keyHint, /no SSH key for signing in to your hub/);
+  assert.match(keyHint, /root step again/);
+  assert.doesNotMatch(keyHint, /SSH private key path for root login is required/);
 
   st.error = "Hub ID is required. Re-run the root tool.";
   assert.match(wizardFlow.getInstallErrorHint(st), /Do not guess the Hub ID/);

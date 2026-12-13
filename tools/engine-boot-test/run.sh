@@ -18,7 +18,7 @@
 #   sh tools/engine-boot-test/run.sh
 #   sh tools/engine-boot-test/run.sh --netservicestarter FILE   # boot another copy
 #   sh tools/engine-boot-test/run.sh --keep DIR                 # keep the logs
-#   sh tools/engine-boot-test/run.sh --webui                    # also drive codex_webui
+#   sh tools/engine-boot-test/run.sh --mode2                    # a hub left in mode 2 (#278): repaired at boot, seeded at mode 3, restarted once, quiet after
 #   sh tools/engine-boot-test/run.sh --fw203                    # stock-boot 203 wedge + settle (#402/#377)
 #   sh tools/engine-boot-test/run.sh --discovery-wedge          # silent discovery server + settle (#402/#377)
 #   sh tools/engine-boot-test/run.sh --webui-baseline DIR       # measure another build
@@ -59,6 +59,8 @@ KEEP=""
 WEBUI=0
 FW203=0
 WEDGE=0
+REMOTE_IMAGE=0
+MODE2=0
 CLOUD=""
 BASELINE=0
 WEBUI_BIN="$REPO_ROOT/payload/bin/codex_webui"
@@ -68,13 +70,15 @@ while [ "$#" -gt 0 ]; do
     --netservicestarter) NETSERVICESTARTER=$2; shift 2 ;;
     --keep) KEEP=$2; shift 2 ;;
     --webui) WEBUI=1; shift ;;
+    --remote-image) REMOTE_IMAGE=1; shift ;;
+    --mode2) MODE2=1; shift ;;
     --fw203) FW203=1; shift ;;
     --discovery-wedge) WEDGE=1; shift ;;
     --cloud) CLOUD=$2; shift 2 ;;
     --webui-baseline)
       WEBUI=1; BASELINE=1
       WEBUI_BIN="$2/codex_webui"; HBUS_BIN="$2/codex_hbus"; shift 2 ;;
-    *) echo "usage: $0 [--netservicestarter FILE] [--keep DIR] [--webui | --webui-baseline DIR | --fw203 | --discovery-wedge | --cloud hang|refuse]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--netservicestarter FILE] [--keep DIR] [--mode2] [--webui | --webui-baseline DIR | --fw203 | --discovery-wedge | --cloud hang|refuse]" >&2; exit 2 ;;
   esac
 done
 
@@ -120,6 +124,39 @@ mkdir -p "$WORK/src" "$WORK/seed" "$WORK/out"
 chmod 1777 "$WORK/out"
 
 cp "$NETSERVICESTARTER" "$WORK/src/netservicestarter.lua"
+if [ "$REMOTE_IMAGE" -eq 1 ]; then
+  # Probe-only instrumentation, never shipped: count entries into the
+  # keep-alive (which the buggy `coroutine` guard also reaches) and actual
+  # yields, and return both in the response. That makes the check independent
+  # of the engine's buffered log.
+  python3 - "$WORK/src/netservicestarter.lua" <<'PY'
+import sys
+path = sys.argv[1]
+with open(path) as f:
+    text = f.read()
+old = "local function remoteImageKeepAlive()\n  if type(system) == \"table\" then"
+new = ("local function remoteImageKeepAlive()\n"
+       "  REMOTE_IMAGE_TICKS = (REMOTE_IMAGE_TICKS or 0) + 1\n"
+       "  if type(system) == \"table\" then")
+assert text.count(old) == 1, "keep-alive entry not found"
+text = text.replace(old, new)
+old = "      pcall(system.yield)\n    end"
+new = ("      pcall(system.yield)\n"
+       "      REMOTE_IMAGE_YIELDS = (REMOTE_IMAGE_YIELDS or 0) + 1\n"
+       "    end")
+assert text.count(old) == 1, "yield site not found"
+text = text.replace(old, new)
+old = "    maxAge = 86400\n  }, nil, bytes)"
+new = ("    maxAge = 86400,\n"
+       "    probeTicks = REMOTE_IMAGE_TICKS or 0,\n"
+       "    probeYields = REMOTE_IMAGE_YIELDS or 0\n"
+       "  }, nil, bytes)")
+assert text.count(old) == 1, "response body not found"
+text = text.replace(old, new)
+with open(path, "w") as f:
+    f.write(text)
+PY
+fi
 cp "$REPO_ROOT/payload/activity/codexactivity.lua" "$WORK/src/codexactivity.lua"
 cp "$REPO_ROOT/payload/mqtt/codexmqtt.lua" "$WORK/src/codexmqtt.lua"
 cp "$HBUS_BIN" "$WORK/src/codex_hbus"
@@ -146,10 +183,47 @@ if [ -n "$CLOUD" ]; then
   # asks socket.dns.toip(prefMgr.environment or "ping.myharmony.com").
   cp "$HERE/fw203/fake_hal.py" "$WORK/src/fake_hal.py"
 fi
+if [ "$REMOTE_IMAGE" -eq 1 ]; then
+  cp "$HERE/remote_image_probe.py" "$WORK/src/remote_image_probe.py"
+  # A real 240x320 8-bit palette PNG (what remote-background-model.js
+  # writes for a picture an Elite shows), made to compress into several
+  # 8 KiB read chunks but stay under the 64 KiB serving cap.
+  python3 - "$WORK/seed/bg_engineboot.png" <<'PY'
+import random
+import struct
+import sys
+import zlib
+
+width, height = 240, 320
+palette = []
+for i in range(64):
+    palette.append(bytes((i * 37 % 256, i * 73 % 256, i * 109 % 256)))
+rows = []
+rng = random.Random(12345)
+for y in range(height):
+    row = bytearray([0])
+    row += bytes(rng.randrange(64) for _ in range(width))
+    rows.append(bytes(row))
+
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(
+        ">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+png = (b"\x89PNG\r\n\x1a\n" +
+       chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 3, 0, 0, 0)) +
+       chunk(b"PLTE", b"".join(palette)) +
+       chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) +
+       chunk(b"IEND", b""))
+with open(sys.argv[1], "wb") as f:
+    f.write(png)
+PY
+fi
+
 if [ "$WEBUI" -eq 1 ]; then
   [ -f "$WEBUI_BIN" ] && [ -f "$HBUS_BIN" ] || { echo "FAIL: $WEBUI_BIN or $HBUS_BIN is missing" >&2; exit 1; }
   cp "$WEBUI_BIN" "$WORK/src/codex_webui"
   cp "$HERE/webui_checks.py" "$WORK/src/webui_checks.py"
+  if [ "$MODE2" -eq 1 ]; then cp "$HERE/mode2_route_check.py" "$WORK/src/mode2_route_check.py"; fi
 fi
 
 # A configured hub's /data, from fixtures only: the hub-emu resources, the
@@ -158,6 +232,12 @@ fi
 HUB_ID=12345678
 mkdir -p "$WORK/seed/resources" "$WORK/seed/codex" "$WORK/seed/luaworks/provision"
 cp "$REPO_ROOT"/tools/hub-emu/seed/resources/*.json "$WORK/seed/resources/"
+if [ "$MODE2" -eq 1 ]; then
+  # A hub Logitech's cloud activated as an Extender and that was rooted after:
+  # nothing of the offline setup (Context, Settings, CapabilityList) was ever
+  # seeded. The emulator's Settings.json is taken out so all three are absent.
+  rm -f "$WORK/seed/resources/Settings.json" "$WORK/seed/resources/Context.json" "$WORK/seed/resources/CapabilityList.json"
+fi
 if [ "$WEDGE" -eq 1 ]; then
   printf '{"enableXMPP":1}\n' > "$WORK/seed/resources/AutomationConfig.json"
 fi
@@ -169,6 +249,9 @@ fi
     printf '%s"%s":"{\\"hetag\\":\\"1\\",\\"etag\\":\\"\\\\\\"engine-boot-%s\\\\\\"\\",\\"type\\":\\"application\\\\/json\\"}"' "$sep" "$name" "$name"
     sep=","
   done
+  if [ "$REMOTE_IMAGE" -eq 1 ]; then
+    printf '%s"bg_engineboot":"{\\"hetag\\":\\"1\\",\\"etag\\":\\"engine-boot-bg\\",\\"type\\":\\"image/png\\"}"' "$sep"
+  fi
   printf '}\n'
 } > "$WORK/seed/resources/index.json"
 echo "$HUB_ID" > "$WORK/seed/codex/hub_id"
@@ -190,8 +273,14 @@ elif [ "$WEDGE" -eq 1 ]; then
 else
   echo 1 > "$WORK/seed/codex/cloud_blocker.conf"
 fi
+if [ "$MODE2" -eq 1 ]; then
+  printf '{"accountId":"1","authToken":"engine-boot-token","configStale":false,"discoveryServerUri":"https://svcs.myharmony.com/Discovery/Discovery.svc","language":"en-US","mode":2,"name":"Engine Boot Test","remoteId":%s,"subscriptions":{}}\n' \
+    "$HUB_ID" > "$WORK/seed/luaworks/provision/preferences"
+  cp "$WORK/seed/luaworks/provision/preferences" "$WORK/seed/codex/mode2-original.txt"
+else
 printf '{"remoteId":%s,"mode":3,"name":"Engine Boot Test","accountId":"1","configStale":false,"language":"en-US","discoveryServerUri":"https://svcs.myharmony.com/Discovery/Discovery.svc"}\n' \
   "$HUB_ID" > "$WORK/seed/luaworks/provision/preferences"
+fi
 
 # CAP_SYS_ADMIN is for unshare and the mounts inside the container's own
 # namespaces; the engine itself runs in a user namespace with no capability
@@ -203,6 +292,7 @@ docker run --rm --network none \
   -e READY_TIMEOUT="${READY_TIMEOUT:-90}" -e SETTLE_SECONDS="${SETTLE_SECONDS:-6}" \
   -e WEBUI="$WEBUI" -e BASELINE="$BASELINE" -e FW203="$FW203" -e WEDGE="$WEDGE" \
   -e WEDGE_PROBE_SECONDS="${WEDGE_PROBE_SECONDS:-480}" -e CLOUD="$CLOUD" \
+  -e REMOTE_IMAGE="$REMOTE_IMAGE" -e MODE2="$MODE2" \
   -e CLOUD_SECONDS="${CLOUD_SECONDS:-600}" -e CLOUD_TICK="${CLOUD_TICK:-20}" \
   -v "$ROOTFS:/rootfs:ro" -v "$WORK/src:/src:ro" -v "$WORK/seed:/seed:ro" -v "$WORK/out:/out" \
   -v "$HERE/boot.sh:/boot.sh:ro" \
@@ -224,6 +314,10 @@ if [ "$rc" -eq 0 ]; then
     cat "$WORK/out/wedge-summary.txt" 2>/dev/null || true
   fi
   echo "ok: the stock engine booted with our Lua, loaded codexactivity and codexmqtt, and answered"
+  if [ "$MODE2" -eq 1 ]; then
+    cat "$WORK/out/mode2-report.txt"
+    echo "ok: mode2: the mode 2 hub was moved to mode 3 with a copy kept, seeded, restarted once, and the next boot left it alone"
+  fi
   if [ "$WEBUI" -eq 1 ]; then
     cat "$WORK/out/webui-report.txt"
     if [ "$BASELINE" -eq 1 ]; then
@@ -243,6 +337,10 @@ echo "engine-boot failed (exit $rc)"
 if [ -f "$WORK/out/webui-report.txt" ]; then
   echo "--- codex_webui checks"
   cut -c1-400 "$WORK/out/webui-report.txt"
+fi
+if [ -f "$WORK/out/mode2-report.txt" ]; then
+  echo "--- mode 2 checks"
+  cut -c1-400 "$WORK/out/mode2-report.txt"
 fi
 if [ -f "$WORK/out/cloud-report.txt" ]; then
   echo "--- cloud blocker checks"

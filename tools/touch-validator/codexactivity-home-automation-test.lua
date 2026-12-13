@@ -177,6 +177,38 @@ local function mapListText(rootButtons)
   })
 end
 
+local function buttonMapText(maps)
+  return encodeJson({ ButtonMaps = maps })
+end
+
+-- A button whose only owned action is the long press.
+local function longOnlyButton(key)
+  return {
+    __type = "HardRemoteButton", FunctionGroupType = 0, ButtonId = 102, ButtonState = 1,
+    ButtonKey = key,
+    ButtonAction = NULL,
+    ButtonLongPressAction = { __type = "ButtonCommandAction", ["DeviceId-"] = 10, CommandName = "Off", ["FunctionId-"] = 0, Order = 0, EventType = 2, Id = 0 },
+    ButtonDoublePressAction = NULL,
+  }
+end
+
+-- A button that does nothing in its activity: the map's "Nothing" sequence.
+local function nothingButton(key, sequenceId)
+  return {
+    __type = "HardRemoteButton", FunctionGroupType = 0, ButtonId = 103, ButtonState = 1,
+    ButtonKey = key,
+    ButtonAction = { __type = "ButtonSequenceAction", SequenceId = sequenceId, Order = 0, EventType = 1, Id = 0 },
+    ButtonLongPressAction = NULL, ButtonDoublePressAction = NULL,
+  }
+end
+
+local function nothingSequence(sequenceId)
+  return {
+    __type = "Sequence", SequenceId = sequenceId, Name = "Nothing",
+    Actions = { { __type = "ButtonDelayAction", Duration = 0, Order = 1 } },
+  }
+end
+
 local function automationText(bindings)
   return encodeJson({
     id = "hub-1", enableXMPP = 1, devices = {}, programs = {},
@@ -198,7 +230,7 @@ local function makeHarness(opts)
   opts = opts or {}
   local fs = {
     ["/data/codex/cloud_blocker.conf"] = opts.blocker == false and "0\n" or "1\n",
-    ["/data/resources/MapList.json"] = mapListText(opts.rootButtons or {}),
+    ["/data/resources/MapList.json"] = opts.buttonMaps and buttonMapText(opts.buttonMaps) or mapListText(opts.rootButtons or {}),
     ["/data/resources/AutomationConfig.json"] = automationText(opts.bindings or {}),
     ["/data/resources/ActivityList.json"] = '{"Activities":[]}',
     ["/data/resources/DeviceList.json"] = '{"DevicesWithFeatures":[]}',
@@ -467,6 +499,82 @@ end
   })
   local res = harness.run()
   check("a ButtonHomeControlAction key is not treated as assigned",
+    res.ok and res.noOp == true and #state.saves == 0)
+  state._cleanup()
+end
+
+-- == Assignment outside 16422Root (#468) =====================================
+-- #316 only scanned 16422Root. An assignment saved for one activity, on the
+-- other Companion equad (16423, which the stock pass rebuilds just the same),
+-- or as a long press only, still conflicts with the leftover binding.
+
+ do
+  local state, harness = makeHarness({
+    buttonMaps = {
+      { ButtonMapIdentifier = "16422Root", Buttons = {}, Sequences = {} },
+      { ButtonMapIdentifier = "16422Activity100", Buttons = { melodiousButton("Ha2") }, Sequences = {} },
+    },
+    bindings = { gw = { buttons = { HOME_CONTROL_0 = hueBinding(), HOME_CONTROL_1 = hueBinding() } } },
+  })
+  local res = harness.run()
+  local maps = aclOf(state.fs)
+  check("an activity-only assignment removes its leftover binding",
+    res.ok and maps.gw.buttons.HOME_CONTROL_1 == nil and maps.gw.buttons.HOME_CONTROL_0 ~= nil,
+    encodeJson(maps))
+  state._cleanup()
+end
+
+ do
+  local state, harness = makeHarness({
+    buttonMaps = {
+      { ButtonMapIdentifier = "16423Root", Buttons = { melodiousButton("Ha3") }, Sequences = {} },
+    },
+    bindings = { gw = { buttons = { HOME_CONTROL_2 = hueBinding() } } },
+  })
+  local res = harness.run()
+  local maps = aclOf(state.fs)
+  check("a 16423Root assignment removes its leftover binding",
+    res.ok and maps.gw.buttons.HOME_CONTROL_2 == nil, encodeJson(maps))
+  state._cleanup()
+end
+
+ do
+  local state, harness = makeHarness({
+    buttonMaps = {
+      { ButtonMapIdentifier = "16423Activity100", Buttons = { melodiousButton("Ha1") }, Sequences = {} },
+    },
+    bindings = { gw = { buttons = { HOME_CONTROL_0 = hueBinding() } } },
+  })
+  local res = harness.run()
+  local maps = aclOf(state.fs)
+  check("a 16423 activity assignment removes its leftover binding",
+    res.ok and maps.gw.buttons.HOME_CONTROL_0 == nil, encodeJson(maps))
+  state._cleanup()
+end
+
+ do
+  local state, harness = makeHarness({
+    rootButtons = { longOnlyButton("Ha4") },
+    bindings = { gw = { buttons = { HOME_CONTROL_3 = hueBinding() } } },
+  })
+  local res = harness.run()
+  local maps = aclOf(state.fs)
+  check("a long-press-only assignment removes its leftover binding",
+    res.ok and maps.gw.buttons.HOME_CONTROL_3 == nil, encodeJson(maps))
+  state._cleanup()
+ end
+
+ do
+  local state, harness = makeHarness({
+    buttonMaps = {
+      { ButtonMapIdentifier = "16422Activity100",
+        Buttons = { nothingButton("Ha1", 77) },
+        Sequences = { nothingSequence(77) } },
+    },
+    bindings = { gw = { buttons = { HOME_CONTROL_0 = hueBinding() } } },
+  })
+  local res = harness.run()
+  check("turning a button off in one activity keeps the leftover binding",
     res.ok and res.noOp == true and #state.saves == 0)
   state._cleanup()
 end

@@ -1176,6 +1176,31 @@ check(
     removed.status === 200 && removed.json?.ok === true && removed.json?.deviceId === "hue-1",
     removed.text.slice(0, 200),
   );
+
+  const restoreNoBody = await req(API, "/api/home-control/restore", jsonBody({}));
+  check(
+    "POST /api/home-control/restore without a deviceId is a 400",
+    restoreNoBody.status === 400 && restoreNoBody.json?.ok === false,
+    restoreNoBody.text.slice(0, 200),
+  );
+
+  const restoreCrossSite = await req(API, "/api/home-control/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "http://evil.example" },
+    body: JSON.stringify({ deviceId: "hue-1" }),
+  });
+  check(
+    "POST /api/home-control/restore refuses a cross-site Origin",
+    restoreCrossSite.status === 403 && restoreCrossSite.json?.ok === false,
+    restoreCrossSite.text.slice(0, 200),
+  );
+
+  const restored = await req(API, "/api/home-control/restore", jsonBody({ deviceId: "hue-1" }));
+  check(
+    "POST /api/home-control/restore reaches the writer and passes its reply on",
+    restored.status === 200 && restored.json?.ok === true && restored.json?.deviceId === "hue-1",
+    restored.text.slice(0, 200),
+  );
 }
 
 console.log("\n== the flash breadcrumb is never written on an IR send or a poll ==");

@@ -523,6 +523,114 @@
     return { kind: "not-found" };
   }
 
+  // Before-you-start checks, shown before rooting or installing. Each row
+  // says what this wizard could detect and what to do about the rest.
+  // Power and the install-time checks (Harmony-NG leftovers, free flash,
+  // free memory, the Extender package) cannot be read before the hub is
+  // rooted, so those rows say up front what will happen instead.
+  const USB_CABLE_ADVICE =
+    "Use a USB cable that carries data, not a charge-only cable. Plug the hub straight into this computer, not through a monitor or a USB hub. Try another USB port. On Windows, try running the app as administrator.";
+
+  function computeBeforeYouStartChecks(wiz) {
+    const signals = wiz?.classifyResult?.signals || null;
+    const hasClassify = Boolean(wiz?.classifyResult);
+    const usbConnected = Boolean(signals?.usb?.connected);
+    const lanAnswers = Boolean(
+      signals?.lan?.ports?.["8088"] ||
+        signals?.lan?.ports?.["8080"] ||
+        signals?.lan?.provisionInfo8088?.ok ||
+        signals?.lan?.webUi8080?.reachable ||
+        signals?.ssdp?.found
+    );
+
+    const checks = [];
+    if (usbConnected) {
+      checks.push({
+        key: "usb",
+        status: "ok",
+        title: "USB cable: found",
+        text: "This computer can see the hub over USB.",
+      });
+    } else if (hasClassify) {
+      checks.push({
+        key: "usb",
+        status: "warn",
+        title: "USB cable: not seen yet",
+        text: USB_CABLE_ADVICE,
+      });
+    } else {
+      checks.push({
+        key: "usb",
+        status: "todo",
+        title: "USB cable",
+        text: USB_CABLE_ADVICE,
+      });
+    }
+
+    checks.push({
+      key: "power",
+      status: "todo",
+      title: "Power: use the hub wall adapter",
+      text: "Use the hub's own wall adapter for setup and install. Do not power the hub from a laptop or monitor USB port. Laptop power may not carry the hub through a flash write.",
+    });
+
+    if (lanAnswers) {
+      checks.push({
+        key: "network",
+        status: "ok",
+        title: "Network: hub answers",
+        text: "This computer can reach the hub on the network.",
+      });
+    } else if (hasClassify && usbConnected) {
+      checks.push({
+        key: "network",
+        status: "todo",
+        title: "Network",
+        text: "The hub does not need Wi-Fi for the first USB steps. It joins your Wi-Fi in the next step.",
+      });
+    } else if (hasClassify) {
+      checks.push({
+        key: "network",
+        status: "warn",
+        title: "Network: hub not seen yet",
+        text: "Put the hub on the same Wi-Fi network as this computer, or connect it over USB. Wait a few minutes after the hub starts, then check again.",
+      });
+    } else {
+      checks.push({
+        key: "network",
+        status: "todo",
+        title: "Network",
+        text: "The hub should be on the same Wi-Fi network as this computer, or plugged into this computer over USB.",
+      });
+    }
+
+    checks.push({
+      key: "install_checks",
+      status: "todo",
+      title: "Install checks",
+      text: "Before it changes anything, the installer checks for Harmony-NG leftovers, free flash, free memory, and the Extender package. Harmony-NG leftovers that block the install are backed up first. If flash or memory is short, nothing is installed and the next screen says how much space to free. The installer never removes the Extender package.",
+    });
+    return checks;
+  }
+
+  function renderBeforeYouStartCard(wiz, id = "wizardBeforeYouStart") {
+    const checks = computeBeforeYouStartChecks(wiz);
+    return `
+      <div class="setup-focus-card" id="${escapeHtml(id)}">
+        <strong style="font-size:var(--fs-body-lg)">Before you start</strong>
+        <ul style="margin:var(--space-2) 0 0;padding-left:20px;display:grid;gap:6px;font-size:var(--fs-body-sm)">
+          ${checks
+            .map(
+              (check) => `<li data-before-check="${escapeHtml(check.key)}" data-before-status="${escapeHtml(check.status)}">
+                <strong>${escapeHtml(check.title)}.</strong> ${escapeHtml(check.text)}
+              </li>`
+            )
+            .join("")}
+        </ul>
+      </div>
+    `;
+  }
+
   function renderScreen1StatusCard(wiz, outcome) {
     if (!outcome) return "";
 
@@ -721,6 +829,8 @@
       </div>
 
       ${renderWedgeBanner(wiz)}
+
+      ${renderBeforeYouStartCard(wiz)}
 
       <div class="setup-focus-card" id="wizardStep1Controls">
         <fieldset class="wiz-choices">
@@ -1049,16 +1159,40 @@
       next: "Nothing on the hub was changed. Wait a few minutes, then run setup again later. Keep the hub on its wall adapter while setup runs.",
     },
     {
+      key: "ram_short_staging",
+      pattern: /Not enough free RAM for the staged files|staged on \/cache flash instead/i,
+      what: "The hub does not have enough free memory to hold the whole update at once.",
+      next: "The installer puts the files on the hub's /cache flash instead, which uses no hub memory, and removes them when it finishes. Keep the hub on its wall adapter.",
+    },
+    {
+      key: "batch_install",
+      pattern: /so the install runs in \d+ batches|Sending batch \d+ of \d+|installed in smaller batches/i,
+      what: "The hub cannot hold the whole update at once, so the installer sends it in smaller batches.",
+      next: "Keep the hub on its wall adapter and this computer connected until every batch finishes.",
+    },
+    {
+      key: "cache_firmware_guard",
+      pattern: /Logitech firmware update is staged there|the \/cache update check didn't answer|firmware-download guard/i,
+      what: "Melodious did not use the hub's /cache space because a Logitech firmware update may be using it.",
+      next: "Wait for any firmware update to finish, then restart the hub and run the installer again.",
+    },
+    {
+      key: "cache_space",
+      pattern: /only \d+ bytes are free there|at least \d+ (?:are left|stay) for the hub's own logs/i,
+      what: "The hub's /cache space is too full for a safe update.",
+      next: "Free space on /cache, then run the installer again. The hub keeps some /cache space for its own logs and firmware updates.",
+    },
+    {
       key: "rollback_capacity",
-      pattern: /BLOCKED_ROLLBACK_CAPACITY|not enough free RAM|enough free memory for a safe update|rollback copies of the files/i,
-      what: "The hub does not have enough free memory to make safe copies before updating.",
-      next: "Restart the hub, keep it on its wall adapter, then run the installer again. Nothing was changed.",
+      pattern: /BLOCKED_ROLLBACK_CAPACITY|not enough free RAM|enough free memory for a safe update|rollback copies of the files|free RAM [^\n]*rollback copies \+ margin|this update needs [^\n]*bytes of RAM|can't hold this update|cannot hold the files|even one file at a time|alone needs [^\n]*bytes of RAM/i,
+      what: "The hub does not have enough free memory or /cache space to hold even one of the update's files safely.",
+      next: "Restart the hub to free memory, free space on /cache, then run the installer again. Nothing was changed.",
     },
     {
       key: "capacity_flash",
-      pattern: /BLOCKED_CAPACITY|not enough free flash|insufficient free flash/i,
+      pattern: /BLOCKED_CAPACITY|not enough free flash|insufficient free flash|even with older backup generations removed|short by [^\n]*bytes/i,
       what: "The hub does not have enough free space on flash for Melodious.",
-      next: "Free flash space on the hub, then run the installer again. The installer already removes dead data and keeps only the newest backup of each kind when space is short.",
+      next: "Free flash space on the hub, then run the installer again. If you no longer use a Harmony Hub Extender, back up and remove its package too. Nothing was changed.",
     },
     {
       key: "config_uncertain",
@@ -1079,6 +1213,12 @@
       next: "Wait a minute for the hub to finish restarting on Wi-Fi, then open the web app, or run the installer again. Keep the hub on its wall adapter.",
     },
     {
+      key: "ssh_upload_dropped",
+      pattern: /link to the hub keeps dropping/i,
+      what: "The connection to the hub kept dropping while files were being sent to it.",
+      next: "Move the hub closer to the router or use a wired computer, then try again. Nothing changed on the hub.",
+    },
+    {
       key: "ssh_ended",
       pattern: /ssh exited with (null|\d+)|EPIPE|Broken pipe/i,
       what: "The connection to the hub over SSH ended before the update finished.",
@@ -1089,6 +1229,12 @@
       pattern: /REMOTE HOST IDENTIFICATION|SSH host key changed|Host key verification failed/i,
       what: "The hub security key changed since the last connection.",
       next: "If you reset this hub yourself, trust the new key and try again. Otherwise, stop and check that you are connected to your own hub.",
+    },
+    {
+      key: "ssh_key_missing",
+      pattern: /SSH private key|no SSH key|SSH key (was )?not found/i,
+      what: "This computer has no SSH key for signing in to your hub.",
+      next: "Run the root step again so it creates the key in the .ssh folder on this computer, then try again.",
     },
     {
       key: "ssh_key_refused",
@@ -1125,6 +1271,18 @@
       pattern: /Invalid Hub ID|Hub ID is required|Hub ID[^\n]*(missing|not found|required)|no Hub ID|hub_id[^\n]*(missing|required|not found)/i,
       what: "The hub has no valid Hub ID, so Melodious cannot address it.",
       next: "Run the root tool again so it writes the Hub ID, or pass the numeric Hub ID that the root tool printed. Do not guess the Hub ID.",
+    },
+    {
+      key: "dropbear_download",
+      pattern: /Couldn't download the Dropbear|no Dropbear SSH server to download/i,
+      what: "Melodious could not download the small SSH server the hub needs.",
+      next: "Check this computer's internet connection, then try again. If it stays offline, choose a local dropbearmulti file instead.",
+    },
+    {
+      key: "dropbear_checksum",
+      pattern: /Dropbear SSH server[^\n]*SHA-256 mismatch|not the build Melodious ships/i,
+      what: "The SSH server file Melodious received is not the build it expects, so it was not used.",
+      next: "Download Melodious again from GitHub, or choose a local dropbearmulti file instead.",
     },
     {
       key: "timeout",
@@ -1301,6 +1459,8 @@
 
       ${wiz.installChecklistFailedStep >= 3 ? "" : renderWedgeBanner(wiz)}
 
+      ${renderBeforeYouStartCard(wiz, "wizardBeforeYouStartInstall")}
+
       <div class="setup-focus-card" id="wizardStep3Install">
         <p class="muted" style="margin:0;font-size:var(--fs-body-sm)">
           ${escapeHtml(restartNote)}
@@ -1432,7 +1592,7 @@
             <span class="setup-stage-num" style="background:var(--primary-container);color:var(--on-primary-container)">3</span>
             <span class="m-row-text">
               <span class="m-row-title">Pair your remote in Settings → Remotes</span>
-              <span class="m-row-sub">Start pairing and hold <strong>Menu + Mute</strong> on your Harmony remote for about 5 seconds. A remote with a screen (Touch, Ultimate, Elite, 950) shows its setup screen until you set it on its cradle or charger; it then takes the hub's setup on its own. If it still waits, restart it with a 15-second Off hold, or factory-reset it (Off + Menu for 20 seconds) and pair again.</span>
+              <span class="m-row-sub">Start pairing and hold <strong>Menu + Mute</strong> on your Harmony remote for about 5 seconds. A remote with a screen (Touch, Ultimate, Elite, 950) pairs first, then needs its cradle: put the remote on its charging cradle or charger now. It asks the hub for its setup a few seconds after it feels charger power. If it is already on the charger, lift it off first, then set it back on. If it still waits, restart it with a 15-second Off hold, or factory-reset it (Off + Menu for 20 seconds) and pair again. Melodious does not update remote firmware, so old remote firmware can stop the first sync.</span>
             </span>
           </div>
         </div>
@@ -1677,6 +1837,7 @@
     computeInstallChecklistItems,
     classifyScreen1Outcome,
     explainPlainError,
+    computeBeforeYouStartChecks,
     getInstallErrorHint,
     screen1ErrorText,
     renderWizardConnectEntry,

@@ -25,6 +25,8 @@ function png(width, height, tag = 0) {
   b.write("IHDR", 12, "latin1");
   b.writeUInt32BE(width, 16);
   b.writeUInt32BE(height, 20);
+  b[24] = 8;
+  b[25] = 6; // RGBA, as the hub now requires for exact-size pictures (#462)
   b[39] = tag;
   return `data:image/png;base64,${b.toString("base64")}`;
 }

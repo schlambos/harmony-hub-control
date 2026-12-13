@@ -27,9 +27,28 @@ Names reported include `ELF:Specter-C [Bot]` (Avast, AVG),
 | `melodious-hub-2.5.0.zip`, as reported in #299 and listed in the release's `SHA256SUMS.txt` | `fbfdec63bf359a8e40393ebe952333ffac1dc2bee707b70764a5851b4888ab20` |
 | Harmony-NG's Dropbear, as reported in #299 (a different build, not ours) | `65c53c9534be562c0335138489ddd5712782898f1c93e85608f393dc4f54604f` |
 
-The same `dropbearmulti` is in every route that installs Melodious: the
-Windows installer and zip, the macOS app, and the hub release zip. The hub
-needs it for SSH.
+## Where the file is now
+
+From 2.6.0-rc4 onward, Melodious does not put `dropbearmulti` inside any
+download. The Windows
+installer and zip, the macOS app and the hub zip do not contain it. It is
+attached to each GitHub release as its own asset, and Melodious fetches it
+only when a hub actually needs it: while rooting, or when the hub does not
+already run one of our builds. A hub that already has it downloads nothing.
+
+The file runs on the hub, not on the PC. That is why the computer never
+stores it: the bytes are held in memory, checked against the SHA-256 pinned
+in Melodious, and streamed to the hub over the same SSH, USB or XMPP
+connection the install already uses. The computer never writes
+`dropbearmulti` to its disk as a standalone file, so there is nothing for a
+scanner to quarantine. This is the fix for the false positives below.
+
+If the computer is offline, choose a local `dropbearmulti` file instead:
+`--dropbearmulti <file>` on the root tool and `install_webui.py`,
+`-DropbearMulti <file>` on `install_webui.ps1`. Melodious checks that file
+against the same pinned SHA-256 and refuses a different build with a plain
+message. The release's own copy comes from a repository that the shipped
+code allows by id (`1313194597`), and only those download links are used.
 
 ## Questions from #299
 
@@ -68,10 +87,10 @@ submitted to Microsoft or the other vendors.
 - Each release's `SHA256SUMS.txt` proves a download is intact, but not who
   published it.
 
-**How do I install if my antivirus blocks the Windows installer?** These
-routes don't use the Windows installer. All of them still contain the same
-`dropbearmulti`, so an antivirus that quarantines that file can act on them
-too.
+**How do I install if my antivirus blocks the Windows installer?** The
+current downloads no longer contain `dropbearmulti`, so there is nothing in
+them for a scanner to quarantine. If an older copy is still flagged, these
+routes also work and pull the SSH server from the release on demand.
 
 1. **The Windows zip,** `Melodious-<version>-win-x64.zip`: the same app
    without an installer. Extract it and open `Melodious.exe`
@@ -87,4 +106,5 @@ too.
 
 Before you allow a flagged file, compare its SHA-256 with the values above
 (`Get-FileHash <file>` in PowerShell, `shasum -a 256 <file>` on macOS and
-Linux). Whether to allow it is your call.
+Linux). Whether to allow it is your call. A `dropbearmulti` from any other
+source is refused unless it matches the pinned SHA-256.

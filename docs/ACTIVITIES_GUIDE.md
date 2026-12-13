@@ -346,9 +346,11 @@ For **Companion, Elite and 950**, use Web/Desktop or an Android browser:
 1. Open **Settings → Remotes**. In the relevant remote's **Home control
    buttons** card, choose **Every activity** for global controls, or a
    specific activity for its own overrides.
-2. Select a button. Companion uses **Light 1**, **Light 2**, **Plug 1** and
-   **Plug 2**; the 950 uses physical-dot labels **• 1 dot** through
-   **•••• 4 dots**. Follow what is printed on your remote.
+2. Select a button. **Follow what is printed on your remote:** the
+   Companion uses **Light 1**, **Light 2**, **Plug 1** and **Plug 2**; the
+   Elite shows its light-bulb and plug icons (**Light 1**, **Plug 1**,
+   **Light 2**, **Plug 2**, top-left to bottom-right as printed); the 950
+   uses physical-dot labels **• 1 dot** through **•••• 4 dots**.
 3. On **Press**, choose a Home Assistant light/plug command, activity or
    sequence. Set **Long press** only after setting a press action.
 4. On that button's **+** and **−** tabs, choose commands such as
@@ -569,7 +571,11 @@ If it still won't finish, **Settings → Remotes → Remote setup diagnostics**
 checks the hub's saved setup, then watches for five minutes what the remote
 asks the hub for and says where setup stops: the remote never asked, the hub
 answered and the remote stopped, the remote and hub disagree about the
-account, something failed while it synced, or it completed. Click **Start
+account, something failed while it synced, or it completed. A hub that
+Logitech's cloud set up (as an Extender, setup mode 2) and that was rooted
+afterwards shows its setup mode as the problem: **Repair hub setup** in that
+card saves a copy of the hub's setup file, changes the mode to 3 and restarts
+the hub once — with the cloud blocker on, which the card checks first. Click **Start
 5-minute check**, lift the remote off its powered cradle for 15 seconds, set it
 back, and watch. **Download redacted diagnostics** saves one text file to
 attach to a GitHub issue; the hub masks email addresses, Wi-Fi names and

@@ -1,0 +1,147 @@
+{
+  "revision": "logitech-favorites-516",
+  "activityList": {
+    "Activities": [
+      {
+        "Id-": 101,
+        "Name": "Watch TV through the PVR",
+        "Type": 1,
+        "ActivityOrder": 0,
+        "IsTuningDefault": true,
+        "Roles": [
+          { "Id-": 1001, "__type": "DisplayActivityRole", "DeviceId-": 74521691 },
+          { "Id-": 1002, "__type": "PlayMovieActivityRole", "DeviceId-": 555 },
+          { "Id-": 1003, "__type": "ChannelChangingActivityRole", "DeviceId-": 555 },
+          { "Id-": 1004, "__type": "VolumeActivityRole", "DeviceId-": 74521691 }
+        ]
+      },
+      {
+        "Id-": 102,
+        "Name": "Watch using Roku",
+        "Type": 10,
+        "ActivityOrder": 1,
+        "IsTuningDefault": true,
+        "Roles": [
+          { "Id-": 1005, "__type": "DisplayActivityRole", "DeviceId-": 74521691 },
+          { "Id-": 1006, "__type": "ControlsRokuActivityRole", "DeviceId-": 556 }
+        ]
+      },
+      {
+        "Id-": 103,
+        "Name": "Listen to music",
+        "Type": 4,
+        "ActivityOrder": 2,
+        "IsTuningDefault": false,
+        "Roles": [
+          { "Id-": 1007, "__type": "PlayMediaActivityRole", "DeviceId-": 557 },
+          { "Id-": 1008, "__type": "VolumeActivityRole", "DeviceId-": 74521691 }
+        ]
+      }
+    ]
+  },
+  "deviceList": {
+    "DevicesWithFeatures": [
+      {
+        "Device": {
+          "Id-": 555,
+          "Name": "PVR",
+          "DeviceType": 6,
+          "ContentProfileKey": 424242,
+          "DeviceProfileUri": "profiles.example.invalid/pvr"
+        },
+        "Commands": [{ "Name": "PowerOn" }, { "Name": "Input 2" }]
+      },
+      {
+        "Device": {
+          "Id-": 556,
+          "Name": "Roku",
+          "DeviceType": 24,
+          "ContentProfileKey": 556,
+          "DeviceProfileUri": ""
+        },
+        "Commands": [{ "Name": "Home" }, { "Name": "Select" }]
+      },
+      {
+        "Device": {
+          "Id-": 557,
+          "Name": "Music player",
+          "DeviceType": 19,
+          "ContentProfileKey": 557,
+          "DeviceProfileUri": ""
+        },
+        "Commands": []
+      },
+      {
+        "Device": {
+          "Id-": 74521691,
+          "Name": "TV",
+          "DeviceType": 1,
+          "ContentProfileKey": 74521691,
+          "DeviceProfileUri": "profiles.example.invalid/tv"
+        },
+        "Commands": [{ "Name": "PowerOn" }]
+      }
+    ]
+  },
+  "mapList": { "ButtonMaps": [] },
+  "functionList": { "FunctionMaps": [] },
+  "content": {
+    "CD_555": {
+      "id": "stale-pvr",
+      "device_profile_uri": "profiles.example.invalid/pvr",
+      "services": {
+        "{old}": {
+          "dialPositions": [
+            { "number": "1", "name": "Stale one", "station": "old-1" },
+            { "number": "2", "name": "Stale two", "station": "old-2" }
+          ]
+        }
+      }
+    },
+    "CD_424242": {
+      "id": "real-pvr",
+      "device_profile_uri": "profiles.example.invalid/pvr",
+      "services": {
+        "{aaa-first-by-id}": {
+          "dialPositions": [
+            { "number": "9", "name": "Wrong service", "station": "w" }
+          ]
+        },
+        "{zzz-remote-service}": {
+          "dialPositions": [
+            { "number": "11", "name": "Channel 11", "station": "s11" },
+            { "number": "12", "name": "Channel 12", "station": "s12" }
+          ]
+        }
+      }
+    },
+    "CD_556": {
+      "id": "roku-content",
+      "device_profile_uri": "",
+      "services": {
+        "RokuApps": {
+          "dialPositions": [
+            { "number": "12", "name": "Netflix", "station": "RokuApps-12", "added": false },
+            { "number": "13", "name": "YouTube", "station": "RokuApps-13", "added": false },
+            { "number": "14", "name": "Hidden app", "station": "RokuApps-14", "added": false }
+          ]
+        }
+      }
+    },
+    "ContentUser": {
+      "id": "user",
+      "preferences": {
+        "424242": {
+          "{zzz-remote-service}": {
+            "stations": [{ "id": "s12" }, { "id": "s11" }]
+          }
+        },
+        "556": {
+          "RokuApps": {
+            "stations": [{ "id": "RokuApps-13" }, { "id": "RokuApps-12" }]
+          }
+        }
+      }
+    }
+  }
+}

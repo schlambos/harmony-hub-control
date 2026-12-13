@@ -98,7 +98,7 @@ class HomeControlDeviceTest {
     @Test
     fun `confirm text names what else goes`() {
         assertEquals(
-            "Remove Living Room Lamp from this hub? This cannot be undone. " +
+            "Remove Living Room Lamp from this hub? You can add it back from this list afterwards. " +
                 "Also clears: Ha2 on the Elite, " +
                 "the Watch TV start step that turns on Living Room Lamp, the LIGHTS group.",
             HomeControlDevice.fromAnswer(lamp).first().confirmText,
@@ -111,7 +111,7 @@ class HomeControlDeviceTest {
             parse("""{"devices":[{"id":"x","name":"Kitchen Lamp","alsoClears":[]}]}""")
         ).first()
         assertEquals(
-            "Remove Kitchen Lamp from this hub? This cannot be undone. Nothing else refers to it.",
+            "Remove Kitchen Lamp from this hub? You can add it back from this list afterwards. Nothing else refers to it.",
             device.confirmText,
         )
     }
@@ -122,28 +122,40 @@ class HomeControlDeviceTest {
             parse("""{"devices":[{"id":"x","name":"N","alsoClears":["",null,3,"the LIGHTS group"]}]}""")
         ).first()
         assertEquals(
-            "Remove N from this hub? This cannot be undone. Also clears: the LIGHTS group.",
+            "Remove N from this hub? You can add it back from this list afterwards. Also clears: the LIGHTS group.",
             device.confirmText,
         )
     }
 
     @Test
-    fun `group note warns about a bridge that still reports a device`() {
+    fun `group note says a removal sticks even when the bridge reports the device again (#504)`() {
         val device = HomeControlDevice.fromAnswer(lamp).first()
         val note = HomeControlDevice.groupNote(listOf(device))
         assertTrue(note.contains("clears every reference to it"))
-        assertTrue(note.contains("adds it back the next time the hub restarts that bridge's plugin"))
+        assertTrue(note.contains("keeps it removed even when its bridge reports it again after a restart"))
+        assertTrue(note.contains("Add back brings a removed device back"))
+        assertTrue(!note.contains("adds it back the next time"))
     }
 
     @Test
-    fun `group note leaves the warning out when a removal takes the bridge too`() {
+    fun `group note says the same when a removal takes the bridge too`() {
         val last = HomeControlDevice.fromAnswer(
             parse("""{"devices":[{"id":"x","name":"Only","gatewayLastDevice":true}]}""")
         ).first()
         assertTrue(last.gatewayLastDevice)
         val note = HomeControlDevice.groupNote(listOf(last))
         assertTrue(note.contains("clears every reference to it"))
-        assertTrue(!note.contains("adds it back"))
+        assertTrue(note.contains("keeps it removed even when its bridge reports it again"))
+    }
+
+    @Test
+    fun `a removed device reads as ignored and says so in its subtitle (#504)`() {
+        val device = HomeControlDevice.fromAnswer(
+            parse("""{"devices":[{"id":"x","name":"Lamp","type":"lamp","ignored":true}]}""")
+        ).first()
+        assertTrue(device.ignored)
+        assertEquals("Light · removed", device.subtitle)
+        assertTrue(!HomeControlDevice.fromAnswer(lamp).first().ignored)
     }
 
     @Test

@@ -388,7 +388,7 @@ bundle copy, catalog package or token is ever committed.
 - Update checks happen only if you choose "Check daily" (asked once) or
   click Check now / File → Check for Updates… (Windows/Linux) or
   Melodious → Check for Updates… (macOS). A check is one request
-  to `api.github.com/repos/schlambos/harmony-hub-control/releases`, which
+  to `api.github.com/repositories/1313194597/releases`, which
   shows GitHub your IP address and the app's version, plus
   `GET /api/version` on your hub. Nothing downloads until you choose
   an update. On macOS, Install and Restart fetches the matching zip and

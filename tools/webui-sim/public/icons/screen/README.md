@@ -7,7 +7,9 @@ describing each.
 They are by @HGBaum, from
 https://gist.github.com/HGBaum/aa5bec369ac82e885da8bdf912e7bd5e (revision
 `50cbe47`), dedicated to the public domain under CC0 1.0. The files here are
-unchanged apart from `icons.json`'s line endings. See [`third_party/hgbaum-screen-icons/`](../../../../../third_party/hgbaum-screen-icons/README.md).
+unchanged apart from `icons.json`'s line endings, except `215.svg`: @HGBaum's
+corrected drawing for rc3 (an open clapperboard behind a pair of music
+notes; #310), same CC0 dedication. See [`third_party/hgbaum-screen-icons/`](../../../../../third_party/hgbaum-screen-icons/README.md).
 
 The drawings are redrawn by meaning from photos of the remote, not copied
 from Logitech's artwork, and the remote always draws its own icon for the

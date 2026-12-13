@@ -32,6 +32,7 @@ import {
   softButtons,
 } from "./remote-model.js";
 import { PAIRING_BANNER_SLOT, mountPairingBanners } from "./pairing-banner.js";
+import { parseSequenceSteps } from "./sequence-model.js";
 import { PAIRING_KINDS, pairingKindOf } from "./pairing-model.js";
 import { openPairingSheet } from "./pairing-sheet.js";
 import { startFailureText } from "./restrictions-model.js";
@@ -272,7 +273,50 @@ export function createRemoteView(section) {
     }).replace(/^ · /, "");
   }
 
+  /* A sequence button (#465): run its steps here, in order, as the app does
+     for its sequence soft buttons; starting another sequence replaces the
+     one in progress. */
+  let sequenceRun = 0;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function runSequence(action, label, el) {
+    flash(el);
+    const activityId = ctx?.activity ? String(ctx.activity["Id-"]) : undefined;
+    const maps = hub.state.config?.mapList?.ButtonMaps ?? [];
+    const sequence = maps
+      .filter((m) => String(m?.["ActivityId-"]) === activityId)
+      .flatMap((m) => m.Sequences ?? [])
+      .find((s) => String(s?.SequenceId) === String(action.sequenceId));
+    const steps = sequence ? parseSequenceSteps(sequence.Actions) : null;
+    const name = action.name || sequence?.Name || "Sequence";
+    if (!steps?.length) {
+      const text = `Sequence "${name}" is no longer on the hub.`;
+      setStatus(text, "error");
+      snackbar(text, { error: true });
+      return false;
+    }
+    const run = ++sequenceRun;
+    vibrate();
+    setStatus(`${label ?? name}: running sequence "${name}"…`, "sending");
+    for (const step of steps) {
+      if (run !== sequenceRun) return false;
+      if (step.kind === "delay") {
+        await sleep(Math.min(Math.max(step.seconds || 0, 0), 60) * 1000);
+      } else {
+        const sent = await sendCommand(
+          { deviceId: step.deviceId, command: step.command, functionId: step.functionId },
+          { label: step.command, activityId, status: setStatus, note: sendNote },
+        );
+        if (!sent || run !== sequenceRun) return false;
+        await sleep(250);
+      }
+    }
+    setStatus(`${label ?? name}: sent`, "ok");
+    return true;
+  }
+
   function sendAction(action, label, el) {
+    if (action?.kind === "sequence") return runSequence(action, label, el);
     flash(el);
     return sendCommand(action, {
       label,

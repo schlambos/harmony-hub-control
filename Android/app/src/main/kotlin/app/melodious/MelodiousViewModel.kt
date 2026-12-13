@@ -1937,6 +1937,31 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    /** Adds a removed home-control device back (#504) by clearing its recorded removal, so a
+     *  bridge that still reports it keeps it. References its removal cleared stay cleared. */
+    fun restoreHomeControlDevice(deviceId: String) {
+        val state = _uiState.value
+        val endpoint = state.activeEndpoint ?: return
+        if (state.homeControlRemoving) return
+        val name = state.homeControlDevices?.firstOrNull { it.id == deviceId }?.name ?: "the device"
+        _uiState.update { it.copy(homeControlRemoving = true) }
+        viewModelScope.launch {
+            runCatching { restClient.restoreHomeControlDevice(endpoint, deviceId) }
+                .onSuccess {
+                    if (_uiState.value.activeEndpoint != endpoint) return@onSuccess
+                    _uiState.update { it.copy(homeControlRemoving = false) }
+                    showMessage("Added $name back")
+                    refreshHomeControlDevices()
+                    reloadConfig(endpoint)
+                }
+                .onFailure { err ->
+                    if (_uiState.value.activeEndpoint != endpoint) return@onFailure
+                    _uiState.update { it.copy(homeControlRemoving = false) }
+                    showMessage("Hub didn't add $name back — ${friendlyError(err)}", isError = true)
+                }
+        }
+    }
+
     /** Fix it › Resend everything: power-on then input for each device, spaced so slow IR receivers keep up. */
     fun sendFixes(fixes: List<Pair<String, DeviceCommand>>) {
         viewModelScope.launch {

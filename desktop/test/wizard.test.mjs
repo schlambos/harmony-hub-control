@@ -44,6 +44,7 @@ const {
   isMachOFile,
   collectMachOFiles,
   signMachOFiles,
+  REQUIRED_WIZARD_RESOURCES,
 } = require("../scripts/after-pack.js");
 
 test("wizard and Connect copy never assume a Mac", () => {
@@ -58,8 +59,9 @@ test("wizard availability enables supported source platforms and complete Window
   const bundledSet = new Set([
     `${macRes}/wizard-python/bin/python3`,
     `${macRes}/hub-root/wizard_bridge.py`,
-    `${macRes}/hub-root/dropbearmulti`,
+    `${macRes}/hub-root/dropbear_source.py`,
     `${macRes}/installer/install_webui.py`,
+    `${macRes}/installer/dropbear_source.py`,
     `${macRes}/installer/payload/helpers/codex_flash_free`,
     `${macRes}/installer/payload/helpers/hal_multiremote_patch.json`,
     `${macRes}/installer/payload/helpers/hal_remotes_patch.json`,
@@ -85,7 +87,7 @@ test("wizard availability enables supported source platforms and complete Window
       isPackaged: true,
       platform: "darwin",
       resourcesPath: macRes,
-      existsSync: (p) => bundledSet.has(p) && !p.endsWith("dropbearmulti"),
+      existsSync: (p) => bundledSet.has(p) && !p.endsWith("dropbear_source.py"),
     }),
     false
   );
@@ -276,6 +278,7 @@ test("resolvePythonExecutable, bridge/installer packaged resource resolvers, and
   assert.deepEqual(resolveInstallerPaths({ platform: "win32", isPackaged: true, resourcesPath: winRes }), {
     installerScriptPath: `${winRes}\\installer\\install_webui.py`,
     helpersDirPath: `${winRes}\\installer\\payload\\helpers`,
+    dropbearSourcePath: `${winRes}\\installer\\dropbear_source.py`,
   });
   assert.equal(
     resolvePythonExecutable({
@@ -350,6 +353,7 @@ test("resolvePythonExecutable, bridge/installer packaged resource resolvers, and
     {
       installerScriptPath: `${macRes}/installer/install_webui.py`,
       helpersDirPath: `${macRes}/installer/payload/helpers`,
+      dropbearSourcePath: `${macRes}/installer/dropbear_source.py`,
     }
   );
   assert.deepEqual(
@@ -362,6 +366,7 @@ test("resolvePythonExecutable, bridge/installer packaged resource resolvers, and
     {
       installerScriptPath: "/repo/install_webui.py",
       helpersDirPath: "/repo/payload/helpers",
+      dropbearSourcePath: "/repo/dropbear_source.py",
     }
   );
 
@@ -391,6 +396,22 @@ test("resolvePythonExecutable, bridge/installer packaged resource resolvers, and
   assert.equal(windowsEnv.SystemRoot, "C:\\Windows");
   assert.equal(windowsEnv.Path, "C:\\Windows\\System32\\OpenSSH");
   assert.equal(windowsEnv.PYTHONPATH, undefined);
+});
+
+test("packaging never bundles Dropbear, and rooting fetches the app's release", () => {
+  const yml = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../electron-builder.yml"), "utf8");
+  assert.equal((yml.match(/- "!dropbearmulti"/g) || []).length, 2, "both hub-root extraResources exclude it");
+  assert.equal((yml.match(/to: hub-root\/dropbear_source\.py/g) || []).length, 2, "the fetcher ships beside the root tool");
+  assert.ok(!REQUIRED_WIZARD_RESOURCES.some((parts) => parts.includes("dropbearmulti")));
+  const args = buildBridgeArgs({
+    action: "lan-root-xmpp",
+    confirmAction: "lan-root-xmpp",
+    host: "192.168.0.123",
+    dropbearRelease: "desktop-v2.6.0",
+  });
+  assert.ok(args.includes("--dropbear-release"));
+  assert.equal(args[args.indexOf("--dropbear-release") + 1], "desktop-v2.6.0");
 });
 
 test("after-pack.js detects Mach-O binaries/dylibs/.so and skips ELF MIPS binaries (dropbearmulti, codex_flash_free), scripts, and symlinks", () => {
@@ -980,6 +1001,8 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
   assert.ok(preflightNoCleanupArgs.includes("2222"));
 
   const tmpRootDir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-wiz-inst-test-"));
+  const fakeKeyPath = path.join(os.tmpdir(), `melodious-wiz-key-${process.pid}`);
+  fs.writeFileSync(fakeKeyPath, "fake-private-key", { mode: 0o600 });
   const server = http.createServer();
   try {
     const fakeZipBytes = Buffer.from("PK-synthetic-hub-zip", "utf8");
@@ -1038,6 +1061,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
       source: "latest",
       host: "192.168.0.235",
       hubId: 20264150,
+      keyPath: fakeKeyPath,
       releasesUrl: `${baseUrl}/repos/schlambos/harmony-hub-control/releases`,
       allowUrl: (u) => u.startsWith(baseUrl) || u.startsWith("https://github.com/schlambos/harmony-hub-control/"),
       readLocalHubZipImpl: async (zipPath) => {
@@ -1048,6 +1072,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
         capturedArgs = args;
         inspectedWorkspace = {
           hasInstaller: fs.existsSync(path.join(opts.cwd, "install_webui.py")),
+          hasDropbearSource: fs.existsSync(path.join(opts.cwd, "dropbear_source.py")),
           hasWebuiBin: fs.existsSync(path.join(opts.cwd, "payload", "bin", "codex_webui")),
           hasManifest: fs.existsSync(path.join(opts.cwd, "payload", "bin", "MANIFEST.txt")),
           hasFlashFree: fs.existsSync(path.join(opts.cwd, "payload", "helpers", "codex_flash_free")),
@@ -1087,6 +1112,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
     assert.equal(probeCalls, 2);
     assert.deepEqual(inspectedWorkspace, {
       hasInstaller: true,
+      hasDropbearSource: true,
       hasWebuiBin: true,
       hasManifest: true,
       hasFlashFree: true,
@@ -1097,6 +1123,8 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
     assert.deepEqual(capturedArgs.slice(0, 2), ["-u", "-B"]);
     assert.ok(capturedArgs.includes("--mqtt-disabled"));
     assert.ok(capturedArgs.includes("--remove-root-tool-leftovers"));
+    assert.ok(capturedArgs.includes("--dropbear-release"));
+    assert.equal(capturedArgs[capturedArgs.indexOf("--dropbear-release") + 1], "v2.1.0");
     assert.ok(!capturedArgs.includes("--preflight-only"));
     assert.ok(events.some((e) => e.type === "step" && e.phase === "Checking SSH"));
     assert.ok(events.some((e) => e.type === "progress" && e.verdict === "ALLOWED"));
@@ -1112,6 +1140,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
         hubZipPath: localZipPlaceholder,
         host: "192.168.0.235",
         hubId: 20264150,
+        keyPath: fakeKeyPath,
         preflightOnly: true,
         removeRootToolLeftovers: false,
         readLocalHubZipImpl: async () => makeSyntheticVerifiedPayload("2.1.0"),
@@ -1143,6 +1172,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
         hubZipPath: localZipPlaceholder,
         host: "192.168.0.235",
         hubId: 20264150,
+        keyPath: fakeKeyPath,
         readLocalHubZipImpl: async () => makeSyntheticVerifiedPayload("2.1.0"),
         spawnImpl: () => {
           const child = new EventEmitter();
@@ -1172,6 +1202,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
         hubZipPath: localZipPlaceholder,
         host: "192.168.0.235",
         hubId: 20264150,
+        keyPath: fakeKeyPath,
         readLocalHubZipImpl: async () => makeSyntheticVerifiedPayload("2.1.0"),
         spawnImpl: () => {
           const child = new EventEmitter();
@@ -1201,6 +1232,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
             hubZipPath: localZipPlaceholder,
             host: "192.168.0.235",
             hubId: 20264150,
+            keyPath: fakeKeyPath,
             readLocalHubZipImpl: async () => {
               throw new Error("That isn't a Melodious hub zip");
             },
@@ -1238,6 +1270,7 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
             hubZipPath: realZip,
             host: "192.168.0.235",
             hubId: 20264150,
+            keyPath: fakeKeyPath,
             preflightOnly: true,
             spawnImpl: () => {
               const child = new EventEmitter();
@@ -1265,8 +1298,175 @@ test("installFreshHub stages verified payload + install_webui.py, enforces CLI f
     }
   } finally {
     server.close();
+    fs.rmSync(fakeKeyPath, { force: true });
     fs.rmSync(tmpRootDir, { recursive: true, force: true });
   }
+});
+
+test("#509: installFreshHub installs the running app's own hub release and always hands over the SSH key", async () => {
+  const tmpRootDir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-wiz-509-test-"));
+  const fakeKeyPath = path.join(os.tmpdir(), `melodious-wiz-509-key-${process.pid}`);
+  fs.writeFileSync(fakeKeyPath, "fake-private-key", { mode: 0o600 });
+  const server = http.createServer();
+  let releaseFetches = 0;
+  const hubReleaseJson = (v, prerelease) => ({
+    tag_name: `v${v}`,
+    draft: false,
+    prerelease,
+    published_at: "2026-12-01T00:00:00Z",
+    html_url: `https://github.com/schlambos/harmony-hub-control/releases/tag/v${v}`,
+    assets: [
+      {
+        name: `melodious-hub-${v}.zip`,
+        browser_download_url: `https://github.com/schlambos/harmony-hub-control/releases/download/v${v}/melodious-hub-${v}.zip`,
+      },
+    ],
+  });
+  try {
+    server.on("request", (req, res) => {
+      if (req.url === "/repos/schlambos/harmony-hub-control/releases") {
+        releaseFetches += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify([
+          hubReleaseJson("2.5.0", false),
+          hubReleaseJson("2.6.0-rc3", true),
+          hubReleaseJson("2.6.0-rc2", true),
+        ]));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const releasesUrl = `${baseUrl}/repos/schlambos/harmony-hub-control/releases`;
+    const allowUrl = (u) => u.startsWith(baseUrl) || u.startsWith("https://github.com/schlambos/harmony-hub-control/");
+
+    const allowedChild = (capture) => (_py, args) => {
+      capture.args = args;
+      const child = new EventEmitter();
+      child.stdin = { on() {}, end() {} };
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      setImmediate(() => {
+        child.stdout.emit("data", Buffer.from("verdict=ALLOWED\n"));
+        child.emit("close", 0);
+      });
+      return child;
+    };
+    const payloadFor = async (zipPath) => {
+      const m = /melodious-hub-(.+)\.zip$/.exec(path.basename(String(zipPath)));
+      return makeSyntheticVerifiedPayload(m[1]);
+    };
+    const runInstall = (extra) => {
+      const capture = { downloads: [], args: null, zips: [] };
+      return {
+        capture,
+        promise: installFreshHub({
+          source: "latest",
+          host: "192.168.0.235",
+          hubId: 20264150,
+          releasesUrl,
+          allowUrl,
+          downloadVerifiedImpl: async ({ name, dir }) => {
+            capture.downloads.push(name);
+            const p = path.join(dir, name);
+            fs.writeFileSync(p, "PK-fake");
+            return p;
+          },
+          readLocalHubZipImpl: async (zipPath) => {
+            capture.zips.push(String(zipPath));
+            return payloadFor(zipPath);
+          },
+          spawnImpl: allowedChild(capture),
+          probeHubImpl: async ({ host, port }) => ({ host, port }),
+          probeWaitMs: 100,
+          probePollMs: 1,
+          tmpRootDir,
+          ...extra,
+        }),
+      };
+    };
+
+    // An rc app installs its own rc hub release, never the older stable.
+    const rc = runInstall({ appVersion: "2.6.0-rc3", keyPath: fakeKeyPath });
+    const rcRes = await rc.promise;
+    assert.equal(rcRes.ok, true);
+    assert.equal(rcRes.version, "2.6.0-rc3");
+    assert.deepEqual(rc.capture.downloads, ["melodious-hub-2.6.0-rc3.zip"]);
+    assert.ok(rc.capture.args.includes("--key-path"), "the exact SSH key is always handed to the installer");
+    assert.equal(rc.capture.args[rc.capture.args.indexOf("--key-path") + 1], fakeKeyPath);
+    assert.deepEqual(fs.readdirSync(tmpRootDir), []);
+
+    // A stable app installs its own stable hub release.
+    const stable = runInstall({ appVersion: "2.5.0", keyPath: fakeKeyPath });
+    const stableRes = await stable.promise;
+    assert.equal(stableRes.ok, true);
+    assert.deepEqual(stable.capture.downloads, ["melodious-hub-2.5.0.zip"]);
+
+    // No fallback to an older stable when this app's release is not published.
+    const missing = runInstall({ appVersion: "2.6.0-rc9", keyPath: fakeKeyPath });
+    await assert.rejects(missing.promise, /needs Melodious hub 2\.6\.0-rc9/);
+    assert.deepEqual(missing.capture.downloads, [], "never downloads a different version");
+    assert.equal(missing.capture.args, null, "installer never runs");
+
+    // A hub payload bundled with the app is used when the release cannot be fetched.
+    const bundledZip = path.join(tmpRootDir, "..", `melodious-hub-2.6.0-rc9-${process.pid}.zip`);
+    fs.writeFileSync(bundledZip, "PK-bundled");
+    try {
+      const bundled = runInstall({ appVersion: "2.6.0-rc9", keyPath: fakeKeyPath, bundledHubZipPath: bundledZip });
+      const bundledRes = await bundled.promise;
+      assert.equal(bundledRes.ok, true);
+      assert.deepEqual(bundled.capture.downloads, [], "bundled zip needs no download");
+      assert.deepEqual(bundled.capture.zips, [bundledZip]);
+      assert.deepEqual(fs.readdirSync(tmpRootDir), []);
+    } finally {
+      fs.rmSync(bundledZip, { force: true });
+    }
+
+    // With no keyPath passed, the root key is resolved and handed over.
+    const resolved = runInstall({ appVersion: "2.6.0-rc3", resolveSshKeyPathImpl: () => fakeKeyPath });
+    const resolvedRes = await resolved.promise;
+    assert.equal(resolvedRes.ok, true);
+    assert.equal(resolved.capture.args[resolved.capture.args.indexOf("--key-path") + 1], fakeKeyPath);
+
+    // A missing key fails with the plain message before anything is fetched or run.
+    const fetchesBefore = releaseFetches;
+    const noKey = runInstall({ appVersion: "2.6.0-rc3", resolveSshKeyPathImpl: () => null });
+    await assert.rejects(noKey.promise, /no SSH key for signing in to your hub/);
+    assert.equal(noKey.capture.args, null);
+    assert.equal(releaseFetches, fetchesBefore, "no release is fetched before the key check");
+
+    // An explicit key path that does not exist fails the same plain way.
+    const staleKey = runInstall({ appVersion: "2.6.0-rc3", keyPath: "/nonexistent/.ssh/harmony_owner_ed25519" });
+    await assert.rejects(staleKey.promise, /no SSH key for signing in to your hub/);
+    assert.equal(releaseFetches, fetchesBefore, "no release is fetched before the key check");
+    assert.deepEqual(fs.readdirSync(tmpRootDir), []);
+  } finally {
+    server.close();
+    fs.rmSync(fakeKeyPath, { force: true });
+    fs.rmSync(tmpRootDir, { recursive: true, force: true });
+  }
+
+  // The wizard IPC handler tells the installer which app version is running.
+  const mainFrame = { url: "melodious://app/" };
+  const mainWin = { isDestroyed: () => false, webContents: { mainFrame, send() {} } };
+  let seenOpts = null;
+  const handlers = createWizardIpcHandlers({
+    getMainWindow: () => mainWin,
+    isWizardAvailable: () => true,
+    appVersion: "2.6.0-rc3",
+    installFreshHubImpl: async (opts) => {
+      seenOpts = opts;
+      return { ok: true, version: "2.6.0-rc3" };
+    },
+  });
+  await handlers[WIZARD_CHANNELS.installHub](
+    { sender: mainWin.webContents, senderFrame: mainFrame },
+    { source: "latest", host: "192.168.0.235", hubId: 20264150 }
+  );
+  assert.equal(seenOpts.appVersion, "2.6.0-rc3");
 });
 
 test("wizard:install-hub IPC enforces sender check, isWizardAvailable, native zip dialog, and numeric hubId", async () => {
@@ -2037,6 +2237,8 @@ test("detectHostKeyChanged, clearKnownHost, installFreshHub, and wizard:install-
   const tmpRootDir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-wiz-kh-test-"));
   const localZip = path.join(tmpRootDir, "fake-hub.zip");
   fs.writeFileSync(localZip, Buffer.from("PK-fake", "utf8"));
+  const fakeKeyPath = path.join(tmpRootDir, "harmony_owner_ed25519");
+  fs.writeFileSync(fakeKeyPath, "fake-private-key", { mode: 0o600 });
   try {
     let clearCalls = 0;
     const mismatchRes = await installFreshHub({
@@ -2044,6 +2246,7 @@ test("detectHostKeyChanged, clearKnownHost, installFreshHub, and wizard:install-
       hubZipPath: localZip,
       host: "192.168.0.235",
       hubId: 20266868,
+      keyPath: fakeKeyPath,
       readLocalHubZipImpl: async () => makeSyntheticVerifiedPayload("2.0.0"),
       clearKnownHostImpl: async () => {
         clearCalls += 1;
@@ -2084,6 +2287,7 @@ test("detectHostKeyChanged, clearKnownHost, installFreshHub, and wizard:install-
       hubZipPath: localZip,
       host: "192.168.0.235",
       hubId: 20266868,
+      keyPath: fakeKeyPath,
       replaceStaleHostKey: true,
       preflightOnly: true,
       readLocalHubZipImpl: async () => makeSyntheticVerifiedPayload("2.0.0"),
@@ -2514,4 +2718,73 @@ test("setup stops before writing a Hub ID that is not this hub's (#428)", () => 
   assert.equal(moved.ok, true, moved.reason);
 
   assert.equal(wizardFlow.checkHubIdForTarget({ hubId: "abc", targetHost: "x" }).ok, false);
+});
+
+test("before-you-start checks appear on screen 1 and screen 3 with detected state", () => {
+  // Before any detection: the advice is shown, nothing claims to be found.
+  const fresh = wizardFlow.createInitialWizardState();
+  const byKey = (checks, key) => checks.find((c) => c.key === key);
+  let checks = wizardFlow.computeBeforeYouStartChecks(fresh);
+  assert.equal(byKey(checks, "usb").status, "todo");
+  assert.match(byKey(checks, "usb").text, /charge-only cable/);
+  assert.match(byKey(checks, "usb").text, /not through a monitor or a USB hub/);
+  assert.match(byKey(checks, "usb").text, /another USB port/);
+  assert.match(byKey(checks, "usb").text, /as administrator/);
+  assert.match(byKey(checks, "power").text, /wall adapter/);
+  assert.match(byKey(checks, "power").text, /laptop or monitor USB/);
+  assert.match(byKey(checks, "install_checks").text, /Harmony-NG leftovers/);
+  assert.match(byKey(checks, "install_checks").text, /free flash, free memory/);
+  assert.match(byKey(checks, "install_checks").text, /Extender package/);
+  assert.match(byKey(checks, "install_checks").text, /never removes the Extender/);
+
+  const html1 = wizardFlow.renderWizardPage(fresh);
+  assert.match(html1, /id="wizardBeforeYouStart"/);
+  assert.match(html1, /Before you start/);
+  assert.match(html1, /wall adapter/);
+
+  // Detected over USB only: USB is ok, network is a to-do, not a failure.
+  const usbOnly = wizardFlow.createInitialWizardState();
+  usbOnly.classifyResult = {
+    verdict: "fresh",
+    signals: {
+      usb: { connected: true },
+      lan: { ports: { "8088": false, "8080": false } },
+      ssdp: { found: false },
+    },
+  };
+  checks = wizardFlow.computeBeforeYouStartChecks(usbOnly);
+  assert.equal(byKey(checks, "usb").status, "ok");
+  assert.match(byKey(checks, "usb").text, /can see the hub over USB/);
+  assert.equal(byKey(checks, "network").status, "todo");
+  assert.match(byKey(checks, "network").text, /does not need Wi-Fi for the first USB steps/);
+
+  // Detected but no USB: warn with the cable advice.
+  const lanOnly = wizardFlow.createInitialWizardState();
+  lanOnly.classifyResult = {
+    verdict: "provisioned-local",
+    signals: {
+      usb: { connected: false },
+      lan: { ports: { "8088": true, "8080": false } },
+      ssdp: { found: false },
+    },
+  };
+  checks = wizardFlow.computeBeforeYouStartChecks(lanOnly);
+  assert.equal(byKey(checks, "usb").status, "warn");
+  assert.equal(byKey(checks, "network").status, "ok");
+  assert.match(byKey(checks, "network").text, /reach the hub on the network/);
+
+  // Screen 3 repeats the checks before the install starts.
+  const step3 = wizardFlow.createInitialWizardState();
+  step3.step = 3;
+  step3.classifyResult = lanOnly.classifyResult;
+  const html3 = wizardFlow.renderWizardPage(step3);
+  assert.match(html3, /id="wizardBeforeYouStartInstall"/);
+  assert.match(html3, /wall adapter/);
+  assert.match(html3, /Extender package/);
+
+  // No stale or fake detection: every new sentence follows the plain rules.
+  for (const check of wizardFlow.computeBeforeYouStartChecks(fresh)) {
+    assert.doesNotMatch(`${check.title} ${check.text}`, /!/);
+    assert.doesNotMatch(`${check.title} ${check.text}`, /[\u2013\u2014\u2192]/);
+  }
 });

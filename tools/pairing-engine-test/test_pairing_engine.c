@@ -157,6 +157,29 @@ static char *find_call(const char *path) {
 #define HAS(name, hay, needle) check(name, strstr(hay, needle) != NULL, hay)
 #define LACKS(name, hay, needle) check(name, strstr(hay, needle) == NULL, hay)
 
+/* Poll until a file holds the needle, a path vanishes, or the deadline
+ * (milliseconds of wall clock) passes. The pairing time limit runs in a
+ * detached shell, so its effects land whenever the host schedules it:
+ * wait for the effect, not for a fixed sleep that a loaded machine can
+ * outrun in either direction. */
+static int wait_for_contains(const char *name, const char *needle, int timeout_ms) {
+    int waited;
+    for (waited = 0;; waited += 25) {
+        if (strstr(get(name), needle) != NULL) return 1;
+        if (waited >= timeout_ms) return 0;
+        usleep(25000);
+    }
+}
+
+static int wait_for_absent(const char *path, int timeout_ms) {
+    int waited;
+    for (waited = 0;; waited += 25) {
+        if (access(path, F_OK) != 0) return 1;
+        if (waited >= timeout_ms) return 0;
+        usleep(25000);
+    }
+}
+
 static void write_device_list(void) {
     char list[4096];
     snprintf(list, sizeof(list),
@@ -366,18 +389,44 @@ int main(void) {
     r = call(render_pairing_cancel, "{\"deviceId\":\"201\"}");
     HAS("cancel otherwise just answers", r, "{\"ok\":true}");
     HAS("and stops it too", get("discoverable.log"), "off");
-    /* A tab that never cancels: the hub stops by itself. */
+    /* A tab that never cancels: the hub stops by itself. The timer is a
+     * detached shell sleeping BT_PAIRING_LIMIT_S, so poll for its effects
+     * instead of sleeping a fixed 3s, and let its expiry second pass before
+     * the next part: session tokens are pid+second, so a timer left over
+     * from an earlier start in the same second could otherwise fire into
+     * the cancel below and log a second "off". */
     unlink(TEST_DIR "/discoverable.log");
-    r = call(render_pairing_start, "{\"deviceId\":\"201\"}");
-    check("start leaves a time limit", access(TEST_DIR "/bt-session", F_OK) == 0, r);
-    sleep(3);
-    HAS("which turns discoverability off", get("discoverable.log"), "off");
-    check("and clears the session", access(TEST_DIR "/bt-session", F_OK) != 0, "");
+    {
+        time_t start_s = time(NULL);
+        r = call(render_pairing_start, "{\"deviceId\":\"201\"}");
+        check("start leaves a time limit", access(TEST_DIR "/bt-session", F_OK) == 0, r);
+        check("which turns discoverability off",
+              wait_for_contains("discoverable.log", "off", 15000), get("discoverable.log"));
+        check("and clears the session", wait_for_absent(TEST_DIR "/bt-session", 15000), "");
+        while (time(NULL) <= start_s + BT_PAIRING_LIMIT_S) usleep(25000);
+    }
     unlink(TEST_DIR "/discoverable.log");
-    r = call(render_pairing_start, "{\"deviceId\":\"201\"}");
-    r = call(render_pairing_cancel, "{\"deviceId\":\"201\"}");
-    sleep(3);
-    check("a cancel first leaves the timer nothing to do", strstr(get("discoverable.log"), "off\noff") == NULL, get("discoverable.log"));
+    {
+        /* Cancel first (its subprocesses take well under the test's 3s
+         * limit, so the timer cannot fire mid-cancel as it could when the
+         * limit was 1s on a loaded host), then watch the log from the
+         * timer's expiry onwards: it must not gain the timer's "off". */
+        time_t start_s = time(NULL);
+        char before[128];
+        int waited;
+        r = call(render_pairing_start, "{\"deviceId\":\"201\"}");
+        r = call(render_pairing_cancel, "{\"deviceId\":\"201\"}");
+        check("cancel first stops discoverability",
+              wait_for_contains("discoverable.log", "off", 15000), get("discoverable.log"));
+        snprintf(before, sizeof(before), "%s", get("discoverable.log"));
+        while (time(NULL) <= start_s + BT_PAIRING_LIMIT_S) usleep(25000);
+        for (waited = 0; waited < 1000; waited += 25) {
+            if (strcmp(get("discoverable.log"), before) != 0) break;
+            usleep(25000);
+        }
+        check("a cancel first leaves the timer nothing to do",
+              strcmp(get("discoverable.log"), before) == 0, get("discoverable.log"));
+    }
     put("bt-fail", "");
     r = call(render_pairing_start, "{\"deviceId\":\"201\"}");
     HAS("an engine failure (a quoted code) is a 502", r, "502 Bad Gateway");

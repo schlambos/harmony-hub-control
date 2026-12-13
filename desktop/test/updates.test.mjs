@@ -14,6 +14,7 @@ const {
   createUpdateChecker,
   createUpdateStore,
   fetchHubVersion,
+  hubReleaseForVersion,
   hubUpdateNote,
   isGitHubUrl,
   latestHubRelease,
@@ -85,13 +86,24 @@ test("versions compare numerically", () => {
 });
 
 test("only HTTPS GitHub URLs inside this repository count", () => {
+  assert.equal(RELEASES_URL, "https://api.github.com/repositories/1313194597/releases?per_page=20");
   assert.ok(isGitHubUrl(`${REPO_URL}/releases/tag/v1.3.0`));
+  assert.ok(isGitHubUrl("https://github.com/SCHLAMBOS/HARMONY-HUB-CONTROL/releases/tag/v1.3.0"));
+  assert.ok(isGitHubUrl("https://github.com/schlambos/Melodious/releases/tag/v1.3.0"));
+  assert.ok(isGitHubUrl("https://github.com/SCHLAMBOS/MELODIOUS/releases/download/v1.3.0/Melodious-1.3.0-arm64.zip"));
   assert.ok(isGitHubUrl("https://api.github.com/repos/schlambos/harmony-hub-control/releases"));
+  assert.ok(isGitHubUrl("https://api.github.com/repos/schlambos/Melodious/releases"));
+  assert.ok(isGitHubUrl("https://api.github.com/repositories/1313194597/releases?per_page=20"));
   assert.ok(isGitHubUrl("https://release-assets.githubusercontent.com/x/y"));
-  assert.ok(!isGitHubUrl("http://github.com/schlambos/harmony-hub-control/releases"));
+  assert.ok(!isGitHubUrl("http://github.com/schlambos/Melodious/releases"));
   assert.ok(!isGitHubUrl("https://github.com/someone-else/harmony-hub-control/releases"));
+  assert.ok(!isGitHubUrl("https://github.com/schlambos/not-melodious/releases"));
+  assert.ok(!isGitHubUrl("https://github.com/someone-else/Melodious/releases"));
+  assert.ok(!isGitHubUrl("https://api.github.com/repos/someone-else/Melodious/releases"));
+  assert.ok(!isGitHubUrl("https://api.github.com/repositories/9999999999/releases"));
+  assert.ok(!isGitHubUrl("https://downloads.evil.example/schlambos/Melodious/releases/download/v1.3.0/x.zip"));
   assert.ok(!isGitHubUrl("https://github.com.evil.example/schlambos/harmony-hub-control/"));
-  assert.ok(!isGitHubUrl("https://user:pw@github.com/schlambos/harmony-hub-control/"));
+  assert.ok(!isGitHubUrl("https://user:pw@github.com/schlambos/Melodious/"));
   assert.ok(!isGitHubUrl("not a url"));
 });
 
@@ -136,6 +148,27 @@ test("an RC tag stays out of Mac, Windows and hub offers even without the prerel
   assert.equal(latestHubRelease(releases).version, "2.5.0");
 });
 
+test("#509: the hub release for one exact version (an rc app gets its rc, a stable app its stable)", () => {
+  const releases = [
+    fullRelease("2.5.0"),
+    fullRelease("2.6.0-rc3", { prerelease: true }),
+    fullRelease("2.6.0-rc2", { prerelease: true }),
+  ];
+  assert.equal(hubReleaseForVersion(releases, "2.6.0-rc3").version, "2.6.0-rc3", "rc app gets its own rc hub, never the older stable");
+  assert.equal(hubReleaseForVersion(releases, "2.5.0").version, "2.5.0", "stable app gets its own stable hub, never a newer rc");
+  assert.equal(hubReleaseForVersion(releases, "2.6.0-rc9"), null, "an unpublished version has no hub release");
+  assert.equal(hubReleaseForVersion(releases, "dev"), null, "an unparseable version matches nothing");
+
+  const draftOnly = [fullRelease("2.6.0-rc3", { draft: true, prerelease: true })];
+  assert.equal(hubReleaseForVersion(draftOnly, "2.6.0-rc3"), null, "drafts never count");
+
+  const appOnly = [release("desktop-v2.6.0-rc3", ["melodious-hub-2.6.0-rc3.zip"], { prerelease: true })];
+  assert.equal(hubReleaseForVersion(appOnly, "2.6.0-rc3"), null, "desktop-v releases carry no hub zip");
+
+  const noAsset = [release("v2.6.0-rc3", ["Melodious-2.6.0-rc3-arm64.zip"], { prerelease: true })];
+  assert.equal(hubReleaseForVersion(noAsset, "2.6.0-rc3"), null, "a release without the hub zip never counts");
+});
+
 test("releases whose links leave the repository are ignored", () => {
   const evil = release("v9.0.0", ["Melodious-9.0.0-arm64.zip", "melodious-hub-9.0.0.zip"], {
     html_url: "https://github.com/someone-else/harmony-hub-control/releases/tag/v9.0.0",
@@ -145,6 +178,17 @@ test("releases whose links leave the repository are ignored", () => {
   const releases = [evil, evilAsset, fullRelease("1.3.0")];
   assert.equal(latestMacRelease(releases, "arm64").version, "8.0.0", "8.0.0's Mac zip is still on GitHub");
   assert.equal(latestHubRelease(releases).version, "1.3.0");
+});
+
+test("release pages and assets under the future repository name are accepted", () => {
+  const renamed = fullRelease("1.4.0");
+  renamed.html_url = "https://github.com/SCHLAMBOS/MELODIOUS/releases/tag/v1.4.0";
+  for (const asset of renamed.assets) {
+    asset.browser_download_url = asset.browser_download_url.replace(REPO_URL, "https://github.com/schlambos/Melodious");
+  }
+  assert.equal(latestMacRelease([renamed], "arm64").version, "1.4.0");
+  assert.equal(latestHubRelease([renamed]).version, "1.4.0");
+  assert.equal(latestAppRelease([fullRelease("1.3.0")], "arm64", "darwin").version, "1.3.0", "the current name still works");
 });
 
 test("hub note: older hub, legacy hub, current hub, unknown", () => {

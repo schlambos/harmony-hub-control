@@ -50,6 +50,9 @@ PINNED_BINARIES = {
 
 #: payload/bin files that are lists, not binaries
 INVENTORY_FILES = {"MANIFEST.txt", "FILES", "MD5SUMS"}
+#: kept in the source tree for builds/CI, but never shipped inside a package:
+#: MANIFEST.txt lists only the binaries the installers actually upload.
+NOT_SHIPPED = {"dropbearmulti"}
 
 
 def shipped_bin_names(bin_dir: Path) -> list[str]:
@@ -59,6 +62,7 @@ def shipped_bin_names(bin_dir: Path) -> list[str]:
         p.name
         for p in bin_dir.iterdir()
         if p.is_file() and not p.is_symlink() and p.name not in INVENTORY_FILES
+        and p.name not in NOT_SHIPPED
     )
 
 

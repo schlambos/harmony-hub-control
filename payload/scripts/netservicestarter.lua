@@ -871,9 +871,82 @@ local function ntpQueryRouted(ip)
   return seconds, err
 end
 
+-- Wording for a failed clock sync. One table: the main chunk is at Lua's
+-- limit of 200 locals.
+local syncWording = {resolvConf = "/etc/resolv.conf"}
+
+-- The nameservers in resolv.conf (the libc resolver reads the first three).
+function syncWording.resolvers()
+  local f = io.open(syncWording.resolvConf, "r")
+  if not f then
+    return {}
+  end
+  local text = f:read("*a") or ""
+  f:close()
+  local list = {}
+  for line in string.gmatch(text .. "\n", "([^\n]*)\n") do
+    local ip = string.match(line, "^%s*nameserver%s+(%d+%.%d+%.%d+%.%d+)")
+    if ip and #list < 3 then
+      list[#list + 1] = ip
+    end
+  end
+  return list
+end
+
+-- Why a name didn't resolve, in words that say what to look at (#551): no
+-- resolver at all, no route to it (the guard keeps a host route to each one
+-- while the cloud blocker is on), it didn't answer, or it answered no.
+function syncWording.dns(err)
+  local servers = syncWording.resolvers()
+  if #servers == 0 then
+    return "no DNS server in " .. syncWording.resolvConf
+  end
+  local who = (#servers == 1 and "the DNS server " or "the DNS servers ") .. table.concat(servers, ", ")
+  if not hasDefaultRoute() then
+    local routed = false
+    for _, server in ipairs(servers) do
+      if hasRouteTo(server) then
+        routed = true
+        break
+      end
+    end
+    if not routed then
+      return "no route to " .. who
+    end
+  end
+  local text = tostring(err or "no answer")
+  if text == "timeout" then
+    return who .. " did not answer (timeout)"
+  end
+  if string.find(string.lower(text), "refus", 1, true) then
+    return who .. " refused the lookup (" .. text .. ")"
+  end
+  return who .. " could not resolve it (" .. text .. ")"
+end
+
+-- Why an NTP query failed, once the server's name resolved.
+function syncWording.ntp(err)
+  local text = tostring(err)
+  if text == "timeout" then
+    return "no answer within 3 s (timeout)"
+  end
+  if text == "no saved gateway" then
+    return "no route to it (" .. text .. ")"
+  end
+  if string.find(string.lower(text), "refus", 1, true) then
+    return "refused (" .. text .. ")"
+  end
+  return text
+end
+
 local function syncClockOnce()
   for _, server in ipairs(ntpServers()) do
-    local ip = isIpv4(server) and server or socket.dns.toip(server, 10000)
+    local ip, dnsErr
+    if isIpv4(server) then
+      ip = server
+    else
+      ip, dnsErr = socket.dns.toip(server, 10000)
+    end
     if isIpv4(ip) then
       local seconds, err = ntpQueryRouted(ip)
       if seconds then
@@ -890,9 +963,9 @@ local function syncClockOnce()
         end
         return true
       end
-      log.notice("codex time sync:", server, ip, tostring(err))
+      log.notice("codex time sync: NTP server", server .. " (" .. ip .. "):", syncWording.ntp(err))
     else
-      log.notice("codex time sync: cannot resolve", server)
+      log.notice("codex time sync: cannot resolve", server .. ":", syncWording.dns(dnsErr))
     end
   end
   return false
@@ -1137,7 +1210,32 @@ end
 -- * favorite channel logos: content-image://1.0/image/<uuid>.png;maxX=..;maxY=..
 --   (a dialPositions "image" in CD_<deviceId>.json), stored as ci_<uuid>.png.
 --   One stored logo answers every requested size.
-local REMOTE_IMAGE_MAX_BYTES = 512 * 1024
+-- A screen remote pulls pictures at about 7 KB/s, one at a time, and
+-- re-downloads every one on each sync (#463). Serving must not starve
+-- /usr/bin/watchdog (15 s without a tickle reboots the hub): the picture is
+-- read in chunks with a tickle and a yield between them, and anything over
+-- 64 KiB is not sent at all — at 7 KB/s that is about 9 s of transfer, well
+-- inside the watchdog even if the send itself then blocks. Pictures the
+-- hub stores now (backgrounds, icons, logos) are far smaller.
+local REMOTE_IMAGE_MAX_BYTES = 64 * 1024
+local REMOTE_IMAGE_READ_CHUNK = 8 * 1024
+
+local function remoteImageKeepAlive()
+  if type(system) == "table" then
+    if type(system.tiggleWatchDog) == "function" then
+      pcall(system.tiggleWatchDog)
+    end
+    -- The task sandbox has no `coroutine` global: works/sandbox.lua gives
+    -- tasks only a few names, and system.yield() is the API it provides for
+    -- yielding. This handler runs in a luaworks task like stock socket and
+    -- netlink code, so call it directly (as line 2844 already does) rather
+    -- than testing coroutine.running(), which would raise a nil-global error
+    -- the moment a picture is served and take the task down.
+    if type(system.yield) == "function" then
+      pcall(system.yield)
+    end
+  end
+end
 
 local function remoteImageName(uri)
   local name = string.match(uri, "^https?://[^/]+/UserImages/%d+/([%w_%-]+)%.png$") or
@@ -1172,11 +1270,23 @@ local function localRemoteImage(cmd, uri, imageName)
     return nil
   end
   f:seek("set", 0)
-  local bytes = f:read("*a")
+  local chunks, readBytes = {}, 0
+  while readBytes < size do
+    local chunk = f:read(math.min(REMOTE_IMAGE_READ_CHUNK, size - readBytes))
+    if not chunk or #chunk == 0 then
+      f:close()
+      return nil
+    end
+    chunks[#chunks + 1] = chunk
+    readBytes = readBytes + #chunk
+    remoteImageKeepAlive()
+  end
   f:close()
-  if not bytes or #bytes ~= size then
+  local bytes = table.concat(chunks)
+  if #bytes ~= size then
     return nil
   end
+  remoteImageKeepAlive()
   log.notice("codex offline guard served local remote image", imageName, size)
   return connectUtils.createResponse(cmd, "200", "OK", {
     code = "200",
@@ -1422,32 +1532,65 @@ local function keepActivityConfirmations(params)
   return etag, hetag
 end
 
--- The remote records its 12/24-hour choice by PUTting the whole Settings
--- resource with TwelveHourClock (SettingId 3) changed. Keep just that one
--- entry locally, or every wake-and-sync re-serves the hub's old value and
--- the choice never sticks (#412); the rest of the put is still discarded,
--- so a stale remote snapshot cannot clobber hub-side writers (the web
--- background commit). Settings is the hub's one shared copy for every
--- screen remote, so the last clock put wins for all of them. Like
+-- The remote records its own choices (12/24-hour clock, brightness, screen
+-- timeout and the like) by PUTting the whole Settings resource with one of
+-- them changed. Keep those
+-- entries locally, or every wake-and-sync re-serves the hub's old values
+-- and the choices never stick: TwelveHourClock (3) since #446, and
+-- ScreenBrightness (4), ScreenTimeout (5), ScreenLockFlag (11), EditLock
+-- (12), KeyBrightness (13), AccelFlag (16) and TimeZoneFlag (17) since
+-- #473. The rest of the put is still discarded, so a stale remote snapshot
+-- cannot clobber hub-side writers (the web background commit):
+-- UserImages (1) and BackgroundImage (2) are the hub's, and IsWiFiEnabled
+-- (6) stays out too. Settings is the hub's one shared copy for every
+-- screen remote, so the last put wins for all of them. Like
 -- keepActivityConfirmations: no offline queue and no hub-sync-conflict
 -- broadcast (stock's mode-3 put queues a backend PUT whose drain would
 -- abort the next offline sync), and nothing is saved while a sync runs
 -- (saveResource would land in the sync's tmp folder). The reply carries
 -- the new etag and hetag, so the remote records the stored version and
 -- the next sync serves it back without another put. Returns the new etag
--- and hetag when the stored choice changed.
-local function keepRemoteClockSetting(params)
-  local function clockEntry(settings)
+-- and hetag when a stored choice changed.
+local function keepRemoteOwnSettings(params)
+  local ownSettings = {
+    TwelveHourClock = 3,
+    ScreenBrightness = 4,
+    ScreenTimeout = 5,
+    ScreenLockFlag = 11,
+    EditLock = 12,
+    KeyBrightness = 13,
+    AccelFlag = 16,
+    TimeZoneFlag = 17,
+  }
+  local function ownEntry(settings, name)
     if type(settings) ~= "table" or type(settings.Settings) ~= "table" then
       return nil
     end
     for _, entry in ipairs(settings.Settings) do
-      if type(entry) == "table" and entry.Name == "TwelveHourClock" and
-          (entry.SettingId == nil or tonumber(entry.SettingId) == 3) then
+      if type(entry) == "table" and entry.Name == name and
+          (entry.SettingId == nil or tonumber(entry.SettingId) == ownSettings[name]) then
         return entry
       end
     end
     return nil
+  end
+  -- The one value a put may set this entry to, or nil when the put holds
+  -- nothing usable for it. The clock stays strict ("true"/"false" only,
+  -- as since #412); the other choices are short plain tokens the remote
+  -- itself wrote, so any printable string of at most 64 bytes is kept.
+  local function usableValue(name, entry)
+    if not entry or type(entry.Values) ~= "table" or #entry.Values ~= 1 then
+      return nil
+    end
+    local value = entry.Values[1]
+    if type(value) ~= "string" or value == "" or #value > 64 or
+        string.find(value, "%c") then
+      return nil
+    end
+    if name == "TwelveHourClock" and value ~= "true" and value ~= "false" then
+      return nil
+    end
+    return value
   end
   if resMgr.isAnySyncInProgress() then
     return nil
@@ -1457,40 +1600,44 @@ local function keepRemoteClockSetting(params)
     local ok, decoded = pcall(json.decode, body)
     body = ok and decoded or nil
   end
-  local putEntry = clockEntry(body)
-  if not putEntry or type(putEntry.Values) ~= "table" or
-      #putEntry.Values ~= 1 or
-      (putEntry.Values[1] ~= "true" and putEntry.Values[1] ~= "false") then
-    return nil
-  end
-  local value = putEntry.Values[1]
   local status, _, current = resMgr.getResource("Settings")
   if tostring(status or "") ~= "200" then
     return nil
   end
-  local localEntry = clockEntry(current)
-  if localEntry then
-    if type(localEntry.Values) == "table" and #localEntry.Values == 1 and
-        localEntry.Values[1] == value then
-      return nil
+  local changed = {}
+  for name in pairs(ownSettings) do
+    local value = usableValue(name, ownEntry(body, name))
+    if value ~= nil then
+      local localEntry = ownEntry(current, name)
+      if localEntry then
+        if not (type(localEntry.Values) == "table" and #localEntry.Values == 1 and
+            localEntry.Values[1] == value) then
+          localEntry.Values = { value }
+          changed[#changed + 1] = name
+        end
+      else
+        localEntry = {}
+        for key, field in pairs(ownEntry(body, name)) do
+          localEntry[key] = field
+        end
+        localEntry.Values = { value }
+        current.Settings[#current.Settings + 1] = localEntry
+        changed[#changed + 1] = name
+      end
     end
-    localEntry.Values = { value }
-  else
-    localEntry = {}
-    for key, field in pairs(putEntry) do
-      localEntry[key] = field
-    end
-    localEntry.Values = { value }
-    current.Settings[#current.Settings + 1] = localEntry
+  end
+  if #changed == 0 then
+    return nil
   end
   local etag = newResourceEtag()
   local hetag = tostring((tonumber(resMgr.getHubEtag("Settings")) or 0) + 1)
   local ok, detail = resMgr.saveResource("application/json", etag, current, "Settings", nil, hetag)
   if not ok then
-    log.notice("codex could not keep remote clock setting:", tostring(detail))
+    log.notice("codex could not keep remote settings:", tostring(detail))
     return nil
   end
-  log.notice("codex kept remote clock setting", value)
+  table.sort(changed)
+  log.notice("codex kept remote settings", table.concat(changed, ", "))
   return etag, hetag
 end
 
@@ -1638,6 +1785,115 @@ local function seedMinimalResource(name, jsonText)
   end
   log.notice("codex could not seed minimal " .. name .. ":", tostring(detail or saved))
   return false
+end
+
+-- #278: a hub that Logitech's cloud activated in mode 2 (the stock "Extender"
+-- mode: it has an account id but no resource or sync path, so processGetResource
+-- answers 504 and syncAll answers InvalidMode) and was rooted afterwards keeps
+-- mode 2 in provision/preferences. ensureMinimalOfflineSetup below only runs on
+-- mode 3, so such a hub never got Context/Settings/CapabilityList, isSetupComplete
+-- stayed false, and a screen remote paired (200) but never synced. Stock's own
+-- autoProvisionFromHub answers 502 "not in hub mode" for any hub mode but 3.
+--
+-- With the cloud blocker on (Melodious is the hub's brain, Logitech is not
+-- consulted), move the hub to mode 3: keep a copy of the file as
+-- preferences.mode2.bak (an older copy moves to preferences.mode2.bak.1), save
+-- mode 3 through stock's own load/merge/encode/save, read the file back, and put
+-- the copy back if anything but mode changed. Only the number 2 is touched: the
+-- text "2", mode 0/1/4, a missing mode or an unreadable file are left alone.
+-- Other tasks read the mode once at start, so a hub that was changed restarts
+-- once (the mode no longer matches, so it can't repeat). The seeding below then
+-- runs on mode 3 exactly as on a blank hub.
+local repairMode2Preferences
+do
+  local PROVISION_FOLDER = "luaworks/provision"
+  local PROVISION_FILE = "preferences"
+  local MODE2_BACKUP = "preferences.mode2.bak"
+
+  local function sameValue(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" then
+      return a == b
+    end
+    for key, value in pairs(a) do
+      if not sameValue(value, b[key]) then
+        return false
+      end
+    end
+    for key in pairs(b) do
+      if a[key] == nil then
+        return false
+      end
+    end
+    return true
+  end
+
+  repairMode2Preferences = function()
+    if not cloudBlockerEnabled() then
+      return false
+    end
+    if prefMgr.mode ~= 2 then
+      return false
+    end
+    local syncOk, syncing = pcall(function()
+      return resMgr.isAnySyncInProgress()
+    end)
+    if not syncOk or syncing then
+      return false
+    end
+    local raw = system.loadDataFile(PROVISION_FILE, PROVISION_FOLDER)
+    if type(raw) ~= "string" or raw == "" then
+      log.notice("codex hub setup: mode 2 but preferences unreadable, left as is")
+      return false
+    end
+    local decodeOk, before = pcall(json.decode, raw)
+    if not decodeOk or type(before) ~= "table" or before.mode ~= 2 then
+      log.notice("codex hub setup: mode 2 but preferences not a JSON object with mode 2, left as is")
+      return false
+    end
+
+    if system.fileExists(MODE2_BACKUP, PROVISION_FOLDER) then
+      local older = system.loadDataFile(MODE2_BACKUP, PROVISION_FOLDER)
+      if type(older) == "string" and older ~= "" then
+        system.saveDataFile(MODE2_BACKUP .. ".1", older, PROVISION_FOLDER)
+      end
+    end
+    system.saveDataFile(MODE2_BACKUP, raw, PROVISION_FOLDER)
+    if system.loadDataFile(MODE2_BACKUP, PROVISION_FOLDER) ~= raw then
+      log.notice("codex hub setup: could not keep a copy of preferences, left as is")
+      return false
+    end
+
+    local saveOk, saveErr = pcall(function()
+      prefMgr.saveAll({mode = 3})
+    end)
+    local afterRaw = system.loadDataFile(PROVISION_FILE, PROVISION_FOLDER)
+    local checkOk, after = pcall(json.decode, type(afterRaw) == "string" and afterRaw or "")
+    local intact = saveOk and checkOk and type(after) == "table" and after.mode == 3
+    if intact then
+      for key, value in pairs(before) do
+        if key ~= "mode" and not sameValue(value, after[key]) then
+          intact = false
+        end
+      end
+      for key in pairs(after) do
+        if key ~= "mode" and before[key] == nil then
+          intact = false
+        end
+      end
+    end
+    if not intact then
+      system.saveDataFile(PROVISION_FILE, raw, PROVISION_FOLDER)
+      pcall(function()
+        prefMgr.setValues()
+      end)
+      log.notice("codex hub setup: mode 3 did not save cleanly, preferences put back:", tostring(saveErr))
+      return false
+    end
+
+    log.notice("codex hub setup: mode 2 changed to 3; copy kept as " .. MODE2_BACKUP .. ", restarting once")
+    os.execute("(sleep 15; /sbin/reboot) >/dev/null 2>&1 &")
+    return true
+  end
 end
 
 -- A hub provisioned locally via FRESH_HUB_ACTIVATION (mode 3, no cloud sync)
@@ -1853,6 +2109,141 @@ local function logSetupSession()
   log.notice(line)
 end
 
+-- #525: stock connect.statedigest?get answers 304 ("nothing changed") when
+-- the version a screen remote presents equals the hub's stateVersion, and a
+-- remote stores the hub's versions when it is handed a digest. A remote
+-- whose fetch then fails (a 32 MB hub restarting mid-sync, a lost link)
+-- therefore presents the hub's own version at every later check and is
+-- told 304 forever: it never fetches the background it was offered.
+--
+-- Re-offer such a change at most once per real change. Remember the
+-- stateVersion handed out in a genuine 200; re-offer only when a remote
+-- presents that version again, and never let our own retry's 200 arm
+-- another retry (the previous boolean flag did, looping forever, since
+-- stock hops resync sends setup.sync?end only for a "setup" sync -- never
+-- for manual/auto/wake syncs, which adopt the digest without ending).
+-- Key offers by params.clientId, which stock's ltcp connector stamps on
+-- every ltcp message; statedigest?get carries no durable remote id (only
+-- current_version), and clientId is per-connection, so a reconnect gets a
+-- fresh id. A global record of the last handed version, with its one
+-- re-offer spent, covers reconnects and is still capped once per version.
+-- A retry bumps contentVersion only when the handed change moved it
+-- (compared with the last handout or sync end), so an activity-only
+-- change does not force image downloads.
+--
+-- Success evidence for a manual/auto/wake sync is the pull itself: after
+-- a 200 digest, stock syncConfig sends setup.sync?begin to the remote's
+-- own luaworks (hops/resync.lua:634-658; juniper/resync.lua:641-665),
+-- whose mode-4 syncJuniperWithHub fetches every config resource from the
+-- hub with hot.1.proxy.resource?get (proxy/sync.lua:1436-1452, 1185-1204),
+-- and content/image fetches ride the same command (apihandler/resource.lua
+-- getResourceFromHub:222-242). So a proxy.resource?get after the handout
+-- consumes the offer, exactly like setup.sync?end. All HOT traffic reaches
+-- this luaworks over hal's single hlapi socket (hal.c hlapi_client_connect
+-- reuses one fd), so fetches normally share the statedigest check's
+-- clientId; a hal reconnect mints a new one, which the global record's
+-- consumed version covers. A handout where neither config nor content
+-- moved since the last one fetches nothing at all (hops syncConfig adopts
+-- the stateVersion alone, :636-650), so it is consumed at handout.
+local statedigestOffers = {}
+local statedigestGlobalOfferVersion = nil
+local statedigestGlobalOfferContent = false
+local statedigestGlobalReofferedVersion = nil
+local statedigestGlobalConsumedVersion = nil
+local statedigestBaselineContentVersion = nil
+local statedigestBaselineConfigVersion = nil
+local statedigestLastHandedVersion = nil
+
+local function codexStatedigest()
+  local ok, digest = pcall(function()
+    return require("tasks.harmonywebservices.core.statedigest"):instance()
+  end)
+  if ok and type(digest) == "table" then
+    return digest
+  end
+end
+
+local function statedigestRemoteKey(message)
+  local params = type(message) == "table" and type(message.params) == "table" and message.params or nil
+  local clientId = params and params.clientId or nil
+  if type(clientId) == "string" and clientId ~= "" then
+    return clientId
+  end
+  if type(clientId) == "number" then
+    return tostring(clientId)
+  end
+  return "__none__"
+end
+
+local function statedigestOfferFor(key)
+  local offer = statedigestOffers[key]
+  if offer == nil then
+    offer = {}
+    statedigestOffers[key] = offer
+  end
+  return offer
+end
+
+-- clientId is minted per ltcp connection; drop offers hub versions have
+-- moved past so the map stays tiny on a long-uptime hub.
+local function pruneStatedigestOffers(currentKey, hubStateVersion)
+  local count = 0
+  for _ in pairs(statedigestOffers) do
+    count = count + 1
+  end
+  if count <= 16 then
+    return
+  end
+  for key, offer in pairs(statedigestOffers) do
+    if key ~= currentKey and offer.version ~= hubStateVersion and
+        offer.consumed ~= hubStateVersion and offer.reoffered ~= hubStateVersion then
+      statedigestOffers[key] = nil
+    end
+  end
+end
+
+-- A resource fetch after a handout proves the remote pulled (or is
+-- pulling) the change, so its offer is consumed. Fetches normally share
+-- the check's clientId (hal's one hlapi socket), but consume the global
+-- record too so a fetch landing on a reconnected connection counts.
+local function consumeStatedigestOfferForFetch(key)
+  local digest = codexStatedigest()
+  local hubStateVersion = digest and tonumber(digest.stateVersion)
+  if hubStateVersion == nil then
+    return
+  end
+  local offer = statedigestOffers[key]
+  if offer ~= nil and offer.version == hubStateVersion then
+    offer.consumed = hubStateVersion
+    offer.version = nil
+  end
+  if statedigestGlobalOfferVersion == hubStateVersion then
+    statedigestGlobalConsumedVersion = hubStateVersion
+  end
+end
+
+local function advanceDigestForRetry(contentChanged)
+  local digest = codexStatedigest()
+  if not digest then
+    return false
+  end
+  digest.configVersion = (tonumber(digest.configVersion) or 0) + 1
+  if contentChanged then
+    digest.contentVersion = (tonumber(digest.contentVersion) or 0) + 1
+  end
+  digest.stateVersion = (tonumber(digest.stateVersion) or 0) + 1
+  if type(digest.saveStateDigest) == "function" then
+    local saved, saveError = pcall(function()
+      digest:saveStateDigest()
+    end)
+    if not saved then
+      log.notice("codexactivity: could not save the advanced digest:", tostring(saveError))
+      return false
+    end
+  end
+  return true
+end
+
 -- Like the codexactivity hooks, call stock first and preserve its full return.
 -- Install here: harmonyengine's boot setup check can run before the activity
 -- plugin is discovered. Use notice only; warning/error write crash logs.
@@ -1870,7 +2261,118 @@ local function installProvisionLogging()
         if cmd == "setup.account?getprovisioninfo" then
           return observeReply(logProvisionReply, original(message, ...))
         elseif cmd == "connect.statedigest?get" then
-          return observeReply(logStateDigestReply, original(message, ...))
+          local params = type(message.params) == "table" and message.params or nil
+          local current = params and tonumber(params.current_version)
+          local key = statedigestRemoteKey(message)
+          local offer = statedigestOffers[key]
+          local isRetry = false
+          if cloudBlockerEnabled() and current ~= nil then
+            local digest = codexStatedigest()
+            local hubStateVersion = digest and tonumber(digest.stateVersion)
+            if hubStateVersion ~= nil and current == hubStateVersion then
+              local contentChanged = nil
+              if offer ~= nil and offer.version == current and offer.consumed ~= current and
+                  offer.reoffered ~= current then
+                contentChanged = offer.content == true
+              elseif statedigestGlobalOfferVersion == current and
+                  statedigestGlobalReofferedVersion ~= current and
+                  statedigestGlobalConsumedVersion ~= current and
+                  (offer == nil or offer.consumed ~= current) then
+                contentChanged = statedigestGlobalOfferContent == true
+              end
+              if contentChanged ~= nil and advanceDigestForRetry(contentChanged) then
+                isRetry = true
+                statedigestGlobalReofferedVersion = current
+                offer = statedigestOfferFor(key)
+                offer.reoffered = current
+                offer.version = nil
+                pruneStatedigestOffers(key, current)
+                log.notice("codexactivity: remote has this version but never ended its sync" ..
+                  " and made no fetch since; advancing the digest so the change is offered again")
+              end
+            end
+          end
+          return observeReply(function(reply)
+            if replyCodeText(reply) == "200" then
+              local digest = codexStatedigest()
+              if digest ~= nil then
+                local contentVersion = tonumber(digest.contentVersion) or 0
+                local previousBaseline = statedigestBaselineContentVersion
+                local previousConfigBaseline = statedigestBaselineConfigVersion
+                local previousHandedVersion = statedigestLastHandedVersion
+                statedigestBaselineContentVersion = contentVersion
+                local configVersion = tonumber(digest.configVersion) or 0
+                statedigestBaselineConfigVersion = configVersion
+                local handedVersion = tonumber(digest.stateVersion)
+                if handedVersion ~= nil then
+                  statedigestLastHandedVersion = handedVersion
+                end
+                if not isRetry and handedVersion ~= nil then
+                  local contentMoved = previousBaseline == nil or contentVersion ~= previousBaseline
+                  local configMoved = previousConfigBaseline == nil or configVersion ~= previousConfigBaseline
+                  -- A new version whose config and content did not move
+                  -- fetches nothing (stock auto syncConfig adopts the
+                  -- stateVersion alone), so presenting it is success.
+                  local nothingToFetch = handedVersion ~= previousHandedVersion and
+                    not configMoved and not contentMoved
+                  local armOffer = statedigestOfferFor(key)
+                  armOffer.version = handedVersion
+                  armOffer.content = contentMoved
+                  if nothingToFetch then
+                    armOffer.consumed = handedVersion
+                    armOffer.version = nil
+                  else
+                    armOffer.consumed = nil
+                  end
+                  if armOffer.reoffered ~= handedVersion then
+                    armOffer.reoffered = nil
+                  end
+                  statedigestGlobalOfferVersion = handedVersion
+                  statedigestGlobalOfferContent = contentMoved
+                  if nothingToFetch then
+                    statedigestGlobalConsumedVersion = handedVersion
+                  else
+                    statedigestGlobalConsumedVersion = nil
+                  end
+                  pruneStatedigestOffers(key, handedVersion)
+                end
+              end
+            end
+            logStateDigestReply(reply)
+          end, original(message, ...))
+        elseif cmd == "proxy.resource?get" then
+          -- The sync pull itself (config resources, content, images; the
+          -- sus:// firmware probe is not sync evidence). Consume before
+          -- dispatch: the pull is underway either way.
+          local params = type(message.params) == "table" and message.params or nil
+          local uri = params and params.uri
+          if type(uri) ~= "string" and params ~= nil and type(params.requests) == "table" and
+              type(params.requests[1]) == "table" then
+            uri = params.requests[1].uri
+          end
+          if type(uri) == "string" and uri ~= "" and uri:sub(1, 6) ~= "sus://" then
+            consumeStatedigestOfferForFetch(statedigestRemoteKey(message))
+          end
+          return original(message, ...)
+        elseif cmd == "setup.sync?end" then
+          local key = statedigestRemoteKey(message)
+          local offer = statedigestOfferFor(key)
+          local digest = codexStatedigest()
+          if digest ~= nil then
+            local contentVersion = tonumber(digest.contentVersion)
+            if contentVersion ~= nil then
+              statedigestBaselineContentVersion = contentVersion
+            end
+            local configVersion = tonumber(digest.configVersion)
+            if configVersion ~= nil then
+              statedigestBaselineConfigVersion = configVersion
+            end
+            offer.consumed = offer.version or tonumber(digest.stateVersion)
+          else
+            offer.consumed = offer.version
+          end
+          offer.version = nil
+          return original(message, ...)
         end
       end
       return original(message, ...)
@@ -1946,7 +2448,7 @@ local function offlineResourcePut(cmd, verb, params)
     end
   end
   if resourceName == "Settings" then
-    local keptEtag, keptHetag = keepRemoteClockSetting(params)
+    local keptEtag, keptHetag = keepRemoteOwnSettings(params)
     if keptEtag then
       etag, hetag = keptEtag, keptHetag
     end
@@ -2738,6 +3240,10 @@ if not melodiousOff() then
   local autoOk, autoErr = pcall(ensureMinimalAutomationConfig)
   if not autoOk then
     log.notice("codex AutomationConfig seed failed:", tostring(autoErr))
+  end
+  local modeOk, modeErr = pcall(repairMode2Preferences)
+  if not modeOk then
+    log.notice("codex hub setup mode repair failed:", tostring(modeErr))
   end
   local setupOk, setupErr = pcall(ensureMinimalOfflineSetup)
   if not setupOk then

@@ -32,6 +32,7 @@ RUN apk add --no-cache \
 WORKDIR /app
 
 COPY install_webui.py /app/install_webui.py
+COPY dropbear_source.py /app/dropbear_source.py
 COPY payload/ /app/payload/
 # The payload's third-party licences, and for the GPL-2.0
 # payload/bin/busybox-extra the corresponding source this repository holds
