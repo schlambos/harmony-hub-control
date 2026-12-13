@@ -108,6 +108,8 @@ ip -6 route show | grep -q "^fe80"; result v6_linklocal_route_kept $?
 ip -6 addr show dev eth0 | grep -q "inet6 fe80"; result linklocal_allowed $?
 route -n | grep -q "^0.0.0.0"; result ipv4_default_kept_blocker_off $?
 [ "$(cat /proc/sys/net/ipv6/conf/eth0/accept_ra 2>/dev/null)" = 1 ]; result accept_ra_accepted $?
+[ "$(cat /proc/sys/net/ipv6/conf/eth0/accept_ra_defrtr 2>/dev/null)" = 0 ]; result accept_ra_defrtr_off $?
+[ "$(cat /proc/sys/net/ipv6/conf/eth0/accept_ra_rt_info_max_plen 2>/dev/null)" = 64 ]; result accept_ra_rt_info_max_plen_64 $?
 
 # An interface brought up after the guard ran must still form link-local.
 ifconfig eth0 down; sleep 1; ifconfig eth0 up; sleep 2
@@ -190,7 +192,11 @@ grep -q "^/dev/zram0 " /proc/swaps; result eject_zram_stays $?
 
 # Corrupt pack: refused, nothing mounted, one log line, hub (guest) carries on.
 mount -t ext4 /dev/sda1 /mnt/usb
-printf 'CORRUPTCORRUPT12' | dd of=/mnt/usb/matter/matter-bridge.sqfs bs=1 seek=1000 conv=notrunc 2>/dev/null
+# No conv=notrunc: the slim BusyBox dd has FEATURE_DD_IBS_OBS off and rejects
+# conv= (usage, exit 1, nothing written - the pack then verifies and this
+# section fails). Plain seek still corrupts the file (truncates, then writes
+# at offset 1000), which is all the SHA-256 refusal below needs.
+printf 'CORRUPTCORRUPT12' | dd of=/mnt/usb/matter/matter-bridge.sqfs bs=1 seek=1000 2>/dev/null
 umount /mnt/usb
 /data/codex/matter_usb.sh start
 grep -q "SHA-256 mismatch" /var/volatile/codex-init.log; result corrupt_logged $?

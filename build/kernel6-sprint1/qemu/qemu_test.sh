@@ -48,11 +48,15 @@
 #                         safe eject). Needs the qemu-test-modules fixture and a
 #                         run via docker.sh (mksquashfs/mkfs.ext4/mkswap/sfdisk
 #                         and the MIPS cross compiler for memhog)
-#   qemu_test.sh ula      Matter step 1b ULA proof (D13): two Malta guests on one
-#                         socket LAN; the peer advertises a ULA and a global
-#                         prefix by RA and the hub (real egress guard on a tick)
-#                         accepts ULA and reaches its host but never uses the
-#                         global prefix, with link-local and IPv4 unchanged
+#   qemu_test.sh ula      Matter step 1b ULA proof (D13, PR #533): two Malta
+#                         guests on one socket LAN; the peer advertises a ULA
+#                         and a global prefix by RA plus a Route Information
+#                         Option for an off-link ULA prefix, and the hub (real
+#                         egress guard on a tick) accepts ULA and reaches both
+#                         hosts (on-link and via RIO) but never uses the global
+#                         prefix and never installs an IPv6 default route
+#                         (sampled continuously), with link-local and IPv4
+#                         unchanged
 #   qemu_test.sh budget   measured mtd5 (stage-2 + core.sqfs + dongle.sqfs) and Hub 1 mtd4
 #                         usage; needs HUB1_BACKUP
 #   qemu_test.sh all      fs and rw; the recovery mode also needs the test-only binaries below
@@ -1884,14 +1888,18 @@ PY
 }
 
 test_ula() {
-    # Matter step 1b (BUILD_MATTER_1B_ULA_AND_CHECKS_PROMPT, D13/D18): two
-    # Malta guests cabled together on a socket LAN. The peer
-    # (ula_peer_init.sh + ra_sender.c) advertises a ULA prefix and a global
-    # prefix side by side by router advertisement; the hub
-    # (ula_hub_check.sh) runs the real offline_egress_guard.sh on a 2 s
-    # tick and proves the ULA prefix is accepted and its host reachable,
-    # the global prefix is never used and its host unreachable, link-local
-    # still works, and the IPv4 guard is unchanged.
+    # Matter step 1b (BUILD_MATTER_1B_ULA_AND_CHECKS_PROMPT, D13/D18; PR #533
+    # adds the Thread RIO case): two Malta guests cabled together on a socket
+    # LAN. The peer (ula_peer_init.sh + ra_sender.c) advertises a ULA prefix
+    # and a global prefix side by side by router advertisement, plus a Route
+    # Information Option for an off-link ULA prefix (fd11:22::/64) through
+    # itself; the hub (ula_hub_check.sh) runs the real
+    # offline_egress_guard.sh on a 2 s tick and proves the ULA prefix is
+    # accepted and its host reachable, the RIO route is installed and its
+    # off-link host reachable over guard ticks, no IPv6 default route ever
+    # appears (accept_ra_defrtr=0, sampled continuously), the global prefix
+    # is never used and its host unreachable, link-local still works, and
+    # the IPv4 guard is unchanged.
     local repo_root guard_src cross_gcc stage
     repo_root="$(cd "$HERE/../../.." && pwd)"
     [ -s "$KERNEL" ] || { echo "ula: $KERNEL missing (run build.sh malta first)" >&2; return 1; }
@@ -1927,7 +1935,7 @@ test_ula() {
     # Hub guest: the real guard, ticked in the background.
     stage="$T/ula-hub-stage"
     initramfs "$stage" "$HERE/ula_hub_check.sh" "$T/ula-hub.cpio" \
-        sh mount mkdir cat sleep ip ping6 ping ifconfig route grep ls sed awk \
+        sh mount mkdir cat sleep usleep ip ping6 ping ifconfig route grep ls sed awk \
         wc tr date cp chmod rm insmod sync poweroff
     mkdir -p "$stage/fixture/modules"
     cp "$OUT_DIR/qemu-test-modules/load.list" "$stage/fixture/modules/"
@@ -1936,12 +1944,16 @@ test_ula() {
     (cd "$stage" && find . | cpio -o -H newc --quiet) > "$T/ula-hub.cpio"
 
     # Peer first (it advertises from boot); the hub is the guest under test.
+    # --finish-on the full "=OK" (as ble/wifi3 do): a bare "RESULT ula_done="
+    # prefix matches mid-line over the serial stream, qemu_run.py then kills
+    # QEMU and inserts its own newline, splitting the verdict line and failing
+    # a passing gate. On FAIL the guest still powers off, ending the run.
     python3 "$HERE/qemu_run.py" --log "$R/ula-peer.log" --seconds 300 -- \
         "${qemu_peer[@]}" -serial null -serial stdio -initrd "$T/ula-peer.cpio" \
         -append "console=ttyS1 rdinit=/init" &
     local peer_pid=$!
     local log="$R/ula-hub.log"
-    python3 "$HERE/qemu_run.py" --log "$log" --seconds 300 --finish-on "RESULT ula_done=" -- \
+    python3 "$HERE/qemu_run.py" --log "$log" --seconds 300 --finish-on "RESULT ula_done=OK" -- \
         "${qemu_hub[@]}" -serial null -serial stdio -initrd "$T/ula-hub.cpio" \
         -append "console=ttyS1 rdinit=/init" || true
     kill "$peer_pid" 2>/dev/null || true
@@ -2032,7 +2044,7 @@ test_matter() {
     # the guest never boots from the NIC.
     local qemu_matter=("${QEMU[@]}" -m 64 -device pcnet,netdev=n0,romfile= -netdev user,id=n0)
     log="$R/matter-full.log"
-    python3 "$HERE/qemu_run.py" --log "$log" --seconds 900 --finish-on "RESULT matter_done=" -- \
+    python3 "$HERE/qemu_run.py" --log "$log" --seconds 900 --finish-on "RESULT matter_done=OK" -- \
         "${qemu_matter[@]}" -serial null -serial stdio -initrd "$T/matter-full.cpio" \
         -append "console=ttyS1 rdinit=/init" \
         -drive file="$disk",format=raw,if=none,id=usbdisk \
@@ -2043,7 +2055,7 @@ test_matter() {
     grep -aq "Kernel panic" "$log" && { echo "matter: kernel panic in $log" >&2; return 1; }
 
     log="$R/matter-missing-drive.log"
-    python3 "$HERE/qemu_run.py" --log "$log" --seconds 600 --finish-on "RESULT matter_done=" -- \
+    python3 "$HERE/qemu_run.py" --log "$log" --seconds 600 --finish-on "RESULT matter_done=OK" -- \
         "${qemu_matter[@]}" -serial null -serial stdio -initrd "$T/matter-missing-drive.cpio" \
         -append "console=ttyS1 rdinit=/init"
     grep -a '^RESULT' "$log" || true

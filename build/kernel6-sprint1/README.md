@@ -275,11 +275,11 @@ records each pack's ID: **the SHA-256 of the pack file itself**
 | --- | --- |
 | `k6s2-core.sqfs` | `1,667,072 B` (`1,628.0 KiB`) |
 | `k6s2-dongle.sqfs` | `954,368 B` (`932.0 KiB`) |
-| `harmony-hub-k6s2-layout-r.uImage` (stage-2 norescue, as staged on `mtd5`) | `1,388,198 B` (`1,356 KiB`) |
+| `harmony-hub-k6s2-layout-r.uImage` (stage-2 norescue, as staged on `mtd5`) | `1,389,275 B` (`1,357 KiB`) |
 | `harmony-hub-loader.uImage` | `672,226 B` (the loader needs none of this) |
 | `mtd5` clean | `4,480 KiB` free |
 | `mtd5` after stage-2 | `3,088 KiB` free |
-| `mtd5` after `core.sqfs` | `1,424 KiB` free |
+| `mtd5` after `core.sqfs` | `1,420 KiB` free |
 | `mtd5` with `dongle.sqfs` as well | `468 KiB` free — fits under the **448 KiB floor (D18)**, so every dongle family fits on the store |
 | Hub 1 `mtd4` as flashed (2026-12-07) | `3,848 KiB` used, `1,272 KiB` free on the stock 5,120 KiB data partition |
 | Hub 1 Layout R `mtd4` (5,696 KiB), this payload, no plugins | **~1,320 KiB free (measured 1,316–1,328 KiB across runs, `layout-r` gate, Matter 1b)** — **below the 1,536 KiB floor** (pre-existing since PR #519, which fails the gate closed on it) |
@@ -295,6 +295,15 @@ about 5). Under the old 512 KiB reserve the same pack was refused about
 20 KiB short. The `mtd4` 1,536 KiB floor is unchanged, and Hub 1 `mtd4`
 remains below it (payload-only wave measured ~1,320 KiB free this run) —
 that shortfall predates this change and the gate fails closed on it.
+
+Measured again at PR #533's Thread-RIO fix (2026-12-12, same Proof 6):
+`CONFIG_IPV6_ROUTER_PREF` + `CONFIG_IPV6_ROUTE_INFO` grow the two-slot
+`harmony-hub-k6s2.uImage` to `1,930,351 B` (+1,458 B; `35,729 B` under the
+`1,966,080 B` cap) and the Layout R stage-2 to `1,389,275 B` (+1,077 B).
+Clean `mtd5` leaves `4,480 KiB`; stage-2 + `core.sqfs` leave `1,420 KiB`;
+adding `dongle.sqfs` leaves **`468 KiB` free**, still above the 448 KiB
+reserve. Hub 1 `mtd4` measured ~1,320 KiB free again — the gate still
+fails closed on that pre-existing floor only.
 
 ## Updating the store when the new pack does not fit beside the old one
 

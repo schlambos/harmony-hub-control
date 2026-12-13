@@ -2,7 +2,10 @@
 # Guest init for the peer/router guest of qemu_test.sh ula (Matter step 1b):
 # a LAN neighbour holding a fixed link-local (fe80::2), ULA (fd00:1111::2)
 # and global (2001:db8:1::2) address plus an IPv4 LAN address, advertising
-# the ULA and global prefixes by RA (ra_sender) from fe80::2. It just
+# the ULA and global prefixes by RA (ra_sender) from fe80::2. It also holds
+# fd11:22::2, a host in an OFF-LINK ULA prefix it advertises by Route
+# Information Option (PR #533): the hub can reach it only through the RIO
+# route via fe80::2, as a Thread device behind a border router. It just
 # answers neighbour solicitation and echo requests like any LAN host.
 export PATH=/bin
 mount -t proc proc /proc
@@ -23,6 +26,7 @@ done
 ifconfig eth0 up 2>/dev/null || ip link set eth0 up
 ip -6 addr add fe80::2/64 dev eth0
 ip -6 addr add fd00:1111::2/64 dev eth0
+ip -6 addr add fd11:22::2/64 dev eth0
 ip -6 addr add 2001:db8:1::2/64 dev eth0
 ifconfig eth0 192.0.2.2 netmask 255.255.255.0 up
 echo 0 > /proc/sys/net/ipv6/conf/eth0/accept_ra 2>/dev/null || true

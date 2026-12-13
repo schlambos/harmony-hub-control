@@ -4,9 +4,14 @@
  * router lifetime 1800 s, and two on-link autonomous prefixes side by
  * side - a ULA (fd00:1111::/64) and a global (2001:db8:1::/64) - so the
  * hub guest can prove the egress guard accepts the ULA prefix (SLAAC
- * address + route) while never using the global one. Source is the
- * caller's link-local address; the source link-layer option carries the
- * interface MAC. Hop limit is 255, as receivers require of RAs.
+ * address + route) while never using the global one. It also carries a
+ * Route Information Option (RFC 4191, PR #533) for an OFF-LINK ULA prefix
+ * (fd11:22::/64) routed through the sender itself, as a Thread border
+ * router advertises its mesh prefix: the hub has no address and no
+ * on-link route in fd11:22::/64, so only the RIO route can reach a host
+ * there. Source is the caller's link-local address; the source
+ * link-layer option carries the interface MAC. Hop limit is 255, as
+ * receivers require of RAs.
  *
  * Usage: ra_sender IFACE SRC_IPV6 [SECONDS]
  * With SECONDS, stops advertising after that long (the gate's sustained
@@ -63,6 +68,29 @@ static void pio(uint8_t *p, const char *prefix)
     memcpy(p + 16, &a, 16);
 }
 
+#ifndef ND_OPT_ROUTE_INFO
+#define ND_OPT_ROUTE_INFO 24   /* RFC 4191; glibc's icmp6.h does not name it */
+#endif
+
+/* Route Information Option for prefix/64 via the RA sender (its link-local
+ * source is the next hop): 16 bytes - length 2, so only the first 64 bits
+ * of the prefix follow the 8-byte header. The preference byte carries the
+ * medium preference in the kernel's route_pref bitfield position. */
+static void rio(uint8_t *p, const char *prefix)
+{
+    struct in6_addr a;
+    if (inet_pton(AF_INET6, prefix, &a) != 1) {
+        fprintf(stderr, "bad RIO prefix %s\n", prefix);
+        exit(1);
+    }
+    p[0] = ND_OPT_ROUTE_INFO;
+    p[1] = 2;              /* 16 bytes */
+    p[2] = 64;             /* prefix length */
+    p[3] = 1 << 3;         /* medium route preference */
+    put32(p + 4, 3600);    /* lifetime */
+    memcpy(p + 8, &a, 8);  /* first 64 bits of the prefix */
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3 || argc > 4) {
@@ -89,7 +117,7 @@ int main(int argc, char **argv)
     if (ioctl(fd, SIOCGIFHWADDR, &ifr) < 0) { perror("SIOCGIFHWADDR"); return 1; }
     const uint8_t *mac = (const uint8_t *)ifr.ifr_hwaddr.sa_data;
 
-    uint8_t pkt[8 + 16 + 32 + 32];
+    uint8_t pkt[8 + 16 + 32 + 32 + 16];
     memset(pkt, 0, sizeof pkt);
     struct nd_router_advert *ra = (struct nd_router_advert *)pkt;
     ra->nd_ra_type = ND_ROUTER_ADVERT;
@@ -105,6 +133,7 @@ int main(int argc, char **argv)
     memcpy(o + 2, mac, 6);
     pio(o + 8, "fd00:1111::");
     pio(o + 8 + 32, "2001:db8:1::");
+    rio(o + 8 + 32 + 32, "fd11:22::");
 
     struct in6_addr dst;
     inet_pton(AF_INET6, "ff02::1", &dst);
