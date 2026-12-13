@@ -257,7 +257,7 @@ private fun PluginManager(endpoint: HubEndpoint) {
         AlertDialog(
             onDismissRequest = { change = null },
             title = { Text("$label ${manifest.pluginText("name")}?") },
-            text = { Text(if (requested.rollback) "Activate the previous version." else "Your device records and remote maps are kept.") },
+            text = { Text(if (requested.rollback) "Activate the previous version." else "Removing ${manifest.pluginText("name")} forgets its paired devices: they stop working and their sign-ins are deleted. Your device records and remote maps are kept; reinstalling needs pairing again.") },
             confirmButton = {
                 TextButton(onClick = {
                     change = null

@@ -126,7 +126,7 @@ export function createPluginsView(section) {
       const name = item.manifest.name;
       if (!await confirmDialog({
         title: rollback ? `Roll back ${name}?` : `Remove ${name}?`,
-        text: rollback ? "Activate the previous version." : "Your device records and remote maps are kept.",
+        text: rollback ? "Activate the previous version." : `Removing ${name} forgets its paired devices: they stop working and their sign-ins are deleted. Your device records and remote maps are kept; reinstalling needs pairing again.`,
         confirmLabel: rollback ? "Roll back" : "Remove",
         destructive: !rollback,
       })) return;

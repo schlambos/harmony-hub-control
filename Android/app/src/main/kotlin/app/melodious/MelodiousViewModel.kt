@@ -1448,7 +1448,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     /** The "Night mode for the hub light" switch. The switch follows what the hub answers. */
     fun setNightMode(enabled: Boolean) {
         val endpoint = _uiState.value.activeEndpoint ?: return
-        if (_uiState.value.hubNightMode?.supported != true || _uiState.value.nightModeSaving) return
+        if (_uiState.value.hubNightMode == null || _uiState.value.nightModeSaving) return
         viewModelScope.launch {
             _uiState.update { it.copy(nightModeSaving = true) }
             runCatching { restClient.setHubNightMode(endpoint, enabled) }
@@ -1487,7 +1487,7 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
     /** The USB BLE dongle switch in Settings > Bluetooth. Follows the hub's answer. */
     fun setBleEnabled(enabled: Boolean) {
         val endpoint = _uiState.value.activeEndpoint ?: return
-        if (_uiState.value.hubBle?.supported != true || _uiState.value.bleSaving) return
+        if (_uiState.value.hubBle == null || _uiState.value.bleSaving) return
         viewModelScope.launch {
             _uiState.update { it.copy(bleSaving = true) }
             runCatching { restClient.setHubBleEnabled(endpoint, enabled) }

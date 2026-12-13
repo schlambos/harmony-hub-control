@@ -32,7 +32,7 @@ class HubBleTest {
             HubBleEnable(true, false, false),
             parseHubBleEnable(bleJson("""{"ok":true,"supported":true,"enabled":false,"bound":false}""")),
         )
-        // a stock 2.6.31 hub: shown disabled with "Needs the newer hub kernel", never hidden
+        // anything but an explicit supported:true reads as Unsupported (enabled false)
         assertEquals(HubBleEnable.Unsupported, parseHubBleEnable(bleJson("""{"ok":true,"supported":false,"enabled":true,"bound":true}""")))
         assertEquals(HubBleEnable.Unsupported, parseHubBleEnable(bleJson("""{"ok":true}""")))
         assertEquals(HubBleEnable.Unsupported, parseHubBleEnable(bleJson("""{"supported":"true"}""")))

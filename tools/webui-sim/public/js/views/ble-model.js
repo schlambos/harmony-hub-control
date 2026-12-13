@@ -1,8 +1,8 @@
 /* Bluetooth LE on the USB dongle (W7, Settings -> Bluetooth): pure helpers
    for the /api/ble/* state codex_webui proxies from codex_ble (hci1).
-   The feature is 6.18-only: /api/version lists "ble-devices" only when
-   codex_ble is bound, and the panel is shown disabled (never hidden) on
-   stock 2.6.31 hubs. */
+   3.0 runs only on Linux 6.18, which is where the dongle support lives, so
+   there is no stock-kernel state to show; a dongle that is not answering
+   yet still gets its own message below. */
 
 /** Whether this hub can do USB BLE at all (feature flag from /api/version). */
 export function bleSupported(features) {
@@ -10,9 +10,7 @@ export function bleSupported(features) {
 }
 
 /** The status line for the dongle panel. */
-export function bleStatusText({ features, enable, status } = {}) {
-  if (!bleSupported(features)) return "Needs the newer hub kernel";
-  if (enable && enable.supported !== true) return "Needs the newer hub kernel";
+export function bleStatusText({ enable, status } = {}) {
   if (!enable || enable.enabled !== true)
     return "Turned off. The dongle stays unused until this is on and the hub restarts.";
   if (!status) return "Checking the dongle…";
@@ -22,8 +20,8 @@ export function bleStatusText({ features, enable, status } = {}) {
 }
 
 /** Whether the dongle controls are usable right now. */
-export function bleControlsEnabled({ features, enable } = {}) {
-  return bleSupported(features) && enable?.enabled === true;
+export function bleControlsEnabled({ enable } = {}) {
+  return enable?.enabled === true;
 }
 
 /** A Harmony device id for a BLE address: "ble" + lowercase hex, no colons. */

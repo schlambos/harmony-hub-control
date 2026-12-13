@@ -190,13 +190,12 @@ export function summaryRows(overview) {
 }
 
 /* The Settings switch for the external USB Wi-Fi dongle (GET /api/usb-wifi):
- * its status line. On a stock hub it is never hidden: disabled, saying it
- * needs the newer hub kernel. */
+ * its status line. 3.0 runs only on Linux 6.18 (the dongle drivers live
+ * there), so there is no stock-kernel state to show. */
 export function usbWifiStatus(w, busy = "") {
   if (busy) return "Saving\u2026";
   if (w === undefined) return "Checking\u2026";
   if (w === null) return "Couldn\u2019t check the USB Wi-Fi setting";
-  if (!w.supported) return "Needs the newer hub kernel";
   if (!w.enabled) return `Off \u00b7 built-in radio${w.country ? ` \u00b7 country ${w.country}` : ""}`;
   return w.radio === "usb"
     ? `On \u00b7 USB dongle${w.chip ? ` (${w.chip})` : ""} is the hub\u2019s radio`
@@ -204,5 +203,5 @@ export function usbWifiStatus(w, busy = "") {
 }
 
 export function usbWifiDisabled(w, busy = "") {
-  return Boolean(busy) || w === undefined || w === null || !w.supported;
+  return Boolean(busy) || w === undefined || w === null;
 }

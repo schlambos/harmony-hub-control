@@ -93,9 +93,9 @@ describe("network overview model", () => {
     assert.equal(usbWifiStatus(undefined), "Checking\u2026");
     assert.equal(usbWifiStatus(null), "Couldn\u2019t check the USB Wi-Fi setting");
     assert.equal(usbWifiStatus({ supported: true, enabled: false }, "saving"), "Saving\u2026");
-    // Stock hub: shown disabled with the reason, never hidden.
-    assert.equal(usbWifiStatus({ supported: false, enabled: false }), "Needs the newer hub kernel");
-    assert.equal(usbWifiDisabled({ supported: false, enabled: false }), true);
+    // 3.0 is Linux 6.18 only: the hub's supported flag no longer gates the switch.
+    assert.equal(usbWifiStatus({ supported: false, enabled: false }), "Off \u00b7 built-in radio");
+    assert.equal(usbWifiDisabled({ supported: false, enabled: false }), false);
     assert.equal(usbWifiDisabled({ supported: true, enabled: false }), false);
     assert.equal(usbWifiStatus({ supported: true, enabled: false }), "Off \u00b7 built-in radio");
     assert.equal(usbWifiStatus({ supported: true, enabled: true, radio: "usb", chip: "MT7610U" }),

@@ -1,6 +1,6 @@
 /* Wired Ethernet view (#ethernet): a self-powered OTG USB Ethernet adapter
-   on the hub's micro-USB port (docs/USB_ETHERNET.md). Experimental. Opened
-   from Settings' "Ethernet (USB OTG)" row.
+   on the hub's micro-USB port (docs/USB_ETHERNET.md). Opened from
+   Settings' "Ethernet (USB OTG)" row.
 
    GET /api/usb-eth gives the state; POST /api/usb-eth takes any of
    { enabled } (no restart: the hub starts or stops its service and answers
@@ -171,7 +171,6 @@ export function createEthernetView(section) {
         action: `<button type="button" class="btn btn-outlined" data-act="refresh"${busy ? " disabled" : ""}>Refresh</button>`,
       })}
       ${statusCard()}
-      ${sectionLabel("Experimental")}
       ${switchRow()}
       ${ipCard()}
       ${detailsCard()}

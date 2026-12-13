@@ -257,7 +257,7 @@ export function createRemotesView(section) {
         <p class="list-note">${multiRemote
           ? "Remotes without a screen can be paired more than once: a second remote of the same model joins the first, and the two share their buttons. A remote with a screen (or a Harmony keyboard) still replaces an older one."
           : "The hub keeps one remote of each kind: a new remote replaces an older one of the same kind, and remotes of other kinds stay paired."} The radio has ${RF_SLOTS} slots. Nothing goes through Logitech's servers.</p>
-        ${multiRemote ? "" : `<p class="list-note">To pair two remotes of the same model, turn on <a href="#settings">Multiple remotes of one model</a> in Settings (experimental).</p>`}
+        ${multiRemote ? "" : `<p class="list-note">To pair two remotes of the same model, turn on <a href="#settings">Multiple remotes of one model</a> in Settings.</p>`}
         ${outcomeNotice()}
         ${firstSyncCard()}
         ${screenProvisioningCard()}

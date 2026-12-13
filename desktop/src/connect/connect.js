@@ -489,7 +489,7 @@
           </span>
           ${
             state.hub
-              ? `<button type="button" class="btn btn-danger btn-sm" id="forgetHubBtn">Forget hub</button>`
+              ? `<button type="button" class="btn btn-danger btn-sm" id="forgetHubBtn">Remove hub</button>`
               : ""
           }
         </div>
@@ -518,7 +518,7 @@
           <button type="submit" class="btn btn-tonal" id="saveHubAuthBtn">Save sign-in</button>
           ${
             state.hasHubAuth
-              ? '<button type="button" class="btn btn-outlined" id="clearHubAuthBtn">Forget sign-in</button>'
+              ? '<button type="button" class="btn btn-outlined" id="clearHubAuthBtn">Remove sign-in</button>'
               : ""
           }
         </div>
