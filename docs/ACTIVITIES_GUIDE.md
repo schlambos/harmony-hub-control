@@ -402,27 +402,44 @@ Open the activity's editor and go to **Start and end** (`Step 4 of 5`, reached v
 ### Web/Desktop: Advanced editor
 
 1. Open **Activities → your activity's ⋮ → Advanced editor**, then select
-   the activity in the ordered list.
-2. In **Devices & inputs**, find its device roles. Set **Power on order**,
-   **Power off order**, and **Delay after power on (ms)**. These are the
-   activity's order and inter-device waits; **1,000 ms = 1 second**.
-3. For separate remote maps, select **Remote buttons**, then **Remote
-   surface**. Prefer **Settings → Remotes** for guided per-remote key edits;
-   the advanced editor exposes raw surface-specific assignments.
+   the activity in the list (on a phone it is one line you can swipe).
+2. On **Setup**, each device has **Turns on step N** and **Turns off step
+   N** with arrows, and **Wait after turning on (ms)** with − and +. These
+   are the activity's order and waits between devices; **1,000 ms = 1
+   second**. Moving a device renumbers the others.
+3. On **Buttons**, choose a remote (Smart Control, Touch screen, Companion,
+   Keyboard), then tap a key's **Press**, **Hold** or **Double press** to
+   pick a command or a sequence. Prefer **Settings → Remotes** for guided
+   per-remote key edits.
 4. For extra start/end commands the guided way is the wizard, not this
-   editor: **Activities → your activity's ⋮ → Edit**, step 3 (**Inputs**),
-   has **When this activity starts** and **When this activity ends** lists
-   with **+ Command** and **+ Wait**, like the Android step above. This
-   editor's **Advanced JSON** still exposes the same entry/leave actions
-   raw, in the **Selected Activity object**. Do not invent device/function
-   IDs or replace a whole object with an example from another hub.
-5. If editing JSON, use **Apply JSON to working copy**, inspect the result,
-   then **Save to hub** or **Save & refresh remote**. Applying JSON alone
-   does not save it. Keep the backup until you have tested both start and end.
+   editor: **Setup** lists the steps and links to **Edit in Activity
+   setup**. **Edit as JSON** opens the **JSON (expert)** tab, where
+   `EnterActions` and `LeaveActions` are in **The activity**. Do not invent
+   device/function IDs or replace a whole object with an example from
+   another hub.
+5. JSON goes into the activity as you type it, so there is no Apply button.
+   While a pane holds JSON that isn't valid, its error shows below it with
+   the line and column, and Save waits.
+6. Press **Save** or **Save & refresh remote**. What happened shows next to
+   the button: "Saving… this can take 20 seconds", then "Saved at 14:02",
+   or why it didn't save. Keep the backup until you have tested both start
+   and end.
 
-![Advanced editor with device roles, input routing and per-remote/JSON tabs](screenshots/guides/advanced-editor-1280.png)
+When Save is blocked by something that would break a remote (a device the
+hub no longer has, a button with no ID or nothing to do, a missing remote
+map or keyboard map, a press of a sequence its map doesn't have, a missing
+control-group map), **Fix and save…** lists every change it will make,
+including any in other activities, and makes them only if you confirm.
+Opening an activity never changes anything.
 
-![Advanced device roles showing power on/off order and delays in milliseconds](screenshots/guides/advanced-power-order-1280.png)
+Each activity needs its own name: Home Assistant and MQTT find activities
+by name, so an empty name or one another activity has (in any case) blocks
+Save, with **Rename**. **⋮ → Duplicate** names the copy "Name (2)".
+
+The editor has no **New blank activity**: make new activities with
+**Activity setup**, or duplicate one here.
+
+![Advanced editor with its Setup, Buttons, Control groups and JSON tabs](screenshots/guides/advanced-editor-1280.png)
 
 ### Hold a command as a start step
 
@@ -633,7 +650,7 @@ make it discrete.
 Let a screen remote finish its automatic pull sync, near the hub and
 **without a USB cable attached**. During sync, old labels may run newly
 saved actions, so do not rapidly tap a moved screen button. If needed,
-open **Advanced editor → Refresh remote locally** to republish the stored
+open **Advanced editor → Refresh remote** to republish the stored
 configuration without changing it. Check pairing/connectivity if nothing
 changes; see [local sync details](TOUCH_EDITOR.md#how-the-touch-gets-its-screens).
 

@@ -24,7 +24,7 @@ a backup as a raw JSON body of up to 2 MiB (`MAX_IMPORT_BODY`; see
 | --- | --- | --- | --- |
 | GET | `/`, `/index.html` | `render_harmony_shell()` | The web UI shell (HTML). |
 | GET | `/assets/harmony-shell.css`, `/assets/harmony-shell.js` | `send_embedded_asset()` | Embedded shell assets. |
-| GET | `/assets/activity-ui.css`, `/assets/activity-ui.js` | `send_embedded_asset()` | Embedded activity-editor assets. |
+| GET | `/assets/activity-ui.css`, `/assets/activity-ui.js` | `send_embedded_asset()` | The legacy form-result page's activity panel (`html_legacy.c`). The web UI's advanced editor is inside `harmony-shell.js`. |
 
 An unmatched route gets `404 Not Found`.
 
