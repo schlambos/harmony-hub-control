@@ -9598,6 +9598,13 @@ function remoteMapRepair.automationDevices.checkIgnored()
   if #present == 0 then
     return nil
   end
+  -- A queued writer request goes first (#549): the sweep below backs up both
+  -- resources, saves them and reloads the engine, and a bridge that re-adds
+  -- the device after every reload would otherwise keep this pass busy while
+  -- request children wait out their 120 s and the hub answers "hub busy".
+  if readFile(REQUEST_FILE) ~= nil then
+    return nil
+  end
   table.sort(present)
   local function stillCurrent()
     return not resources.isAnySyncInProgress() and blockerActive()
@@ -9613,6 +9620,12 @@ function remoteMapRepair.automationDevices.checkIgnored()
     log.notice("codexactivity: ignored home-control device sweep deferred: " ..
       tostring(error))
     return {ok = false, localOnly = true, deferred = true, error = error}
+  end
+  -- If the files already changed under us (a bridge discovery is mid-write),
+  -- do not spend a backup on a save that can only go stale; the deferred
+  -- retry starts from a stable read instead (#549).
+  if not configCurrent() then
+    return defer("home-control configuration changed before the ignored-device sweep could start")
   end
   local backupDir = configText and stillCurrent() and
     remoteMapRepair.backupResources(mapText)
@@ -9692,6 +9705,12 @@ function remoteMapRepair.automationDevices.checkIgnored()
   log.notice("codexactivity: kept removed home-control device(s) " ..
     table.concat(swept, ", ") ..
     " out after a bridge re-discovery [backup: " .. backupDir .. "]")
+  -- Cool down after a successful sweep too (#549): if the bridge plugin
+  -- re-adds the device on every refresh, sweeping on the next pass would
+  -- repeat the backup + saves + engine reload indefinitely and starve the
+  -- writer requests this loop exists to answer. ~2 min still catches a
+  -- re-discovery promptly; 40 ticks (20 s) cover the failure paths above.
+  harness.sweepCooldownTicks = 240
   return {
     ok = true,
     localOnly = true,

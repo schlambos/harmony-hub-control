@@ -532,6 +532,77 @@ static void test_route_survives_wedged_radio(void) {
     printf("  (route answered in %lld ms with a radio that never replies)\n", took);
 }
 
+/* #550: the bthid guard flock had no deadline, so a press queued behind a
+   slow hal call could hold its request child far past the call's own
+   deadline (the #288 unbounded wait in a new form) until the hub answered
+   "hub busy". A holder process keeps the guard; a call with a 2.5 s deadline
+   must answer TIMED_OUT inside it, not wait for the holder. The once() call
+   needs a listener on the LTCP port for its connect to reach the guard. */
+static void test_guard_wait_is_bounded(void) {
+    char lockpath[512], out[2048];
+    int listen_fd, holder_status = 0, caller_status = 0, rc;
+    pid_t holder, listener, caller;
+    long long started, took;
+    struct sockaddr_in addr;
+
+    /* The compiled-in guard path (the test build points it at TEST_DIR). */
+    snprintf(lockpath, sizeof(lockpath), "%s", BTHID_LOCK_PATH);
+
+    listener = fork();
+    if (listener == 0) {
+        int one = 1;
+        listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(HUB_LTCP_PORT);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) _exit(2);
+        listen(listen_fd, 4);
+        sleep(60);
+        _exit(0);
+    }
+
+    holder = fork();
+    if (holder == 0) {
+        int fd = open(lockpath, O_CREAT | O_RDWR, 0600);
+        if (fd < 0 || flock(fd, LOCK_EX) != 0) _exit(2);
+        sleep(60);
+        _exit(0);
+    }
+    usleep(300000); /* listener bound, holder holding */
+
+    caller = fork();
+    if (caller == 0) {
+        char reply[256];
+        alarm(12); /* the assertion: a bounded wait needs no rescue */
+        rc = hub_ltcp_once("bthid.status", "{}", 2, NULL, reply, sizeof(reply), 0,
+                           hub_ltcp_now_ms() + 2500);
+        _exit(rc == HUB_LTCP_TIMED_OUT ? 42 : rc + 10);
+    }
+    started = now_unix_ms();
+    while (waitpid(caller, &caller_status, WNOHANG) == 0 &&
+           now_unix_ms() - started < 15000) {
+        usleep(100000);
+    }
+    took = now_unix_ms() - started;
+    if (waitpid(caller, &caller_status, WNOHANG) == 0) {
+        kill(caller, SIGKILL);
+        waitpid(caller, &caller_status, 0);
+    }
+    kill(holder, SIGKILL);
+    waitpid(holder, &holder_status, 0);
+    kill(listener, SIGKILL);
+    waitpid(listener, &holder_status, 0);
+
+    check("fail-before: a press queued on the bthid guard waits out its deadline",
+        WIFEXITED(caller_status) && WEXITSTATUS(caller_status) == 42,
+        "the call did not answer TIMED_OUT");
+    check("the guard wait returns inside the call deadline",
+        took < 9000, "the guard wait outlasted the deadline");
+    (void)out;
+}
+
 int main(void) {
     mkdir(TEST_DIR, 0755);
     printf("== #308: the engine's stock Bluetooth pairing record ==\n");
@@ -556,6 +627,8 @@ int main(void) {
     test_timed_runner_returns();
     test_timed_runner_normal_command();
     test_route_survives_wedged_radio();
+    printf("== #550: the bthid guard wait is bounded ==\n");
+    test_guard_wait_is_bounded();
     if (failures) {
         printf("\n%d of %d checks failed\n", failures, checks);
         return 1;

@@ -1229,6 +1229,51 @@ do
 end
 
 do
+  -- #549: the sweep must not starve the writer requests the worker loop
+  -- exists to answer. A queued request goes first, and a successful sweep
+  -- cools down so a bridge that re-adds the device on every refresh cannot
+  -- chain backup + saves + engine reloads pass after pass.
+  local state, harness = makeHarness({
+    config = fullConfigText(),
+    mapList = fullMapListText(),
+    activityList = activityListText(),
+  })
+  if type(harness.checkIgnored) == "function" and type(harness.restore) == "function" then
+    local res = harness.remove({deviceId = "hue-lamp"})
+    check("549 setup: the lamp removal recorded the ignore entry", res.ok == true)
+    simulateHueRediscovery(state.fs, fullConfigText(), "hue-lamp")
+
+    state.fs["/var/volatile/codex-activity-request.json"] =
+      '{"id":"probe","op":"ListAutomationDevices"}'
+    local savesBefore = #state.saves
+    check("549: the sweep waits behind a queued writer request",
+      harness.checkIgnored() == nil and #state.saves == savesBefore and
+      configOf(state.fs).devices["hue-lamp"] ~= nil)
+    state.fs["/var/volatile/codex-activity-request.json"] = nil
+
+    local swept = harness.checkIgnored()
+    check("549: the sweep runs once the request queue is clear",
+      swept ~= nil and swept.ok == true and
+      configOf(state.fs).devices["hue-lamp"] == nil,
+      tostring(swept and swept.error))
+
+    simulateHueRediscovery(state.fs, fullConfigText(), "hue-lamp")
+    savesBefore = #state.saves
+    check("549: a successful sweep cools down instead of repeating next pass",
+      harness.checkIgnored() == nil and #state.saves == savesBefore)
+    harness.sweepCooldownTicks = 0
+    local again = harness.checkIgnored()
+    check("549: the sweep runs again once the cooldown expires",
+      again ~= nil and again.ok == true and
+      configOf(state.fs).devices["hue-lamp"] == nil,
+      tostring(again and again.error))
+  else
+    check("549: the ignore sweep op exists (synthetic)", false)
+  end
+  state._cleanup()
+end
+
+do
   local state, harness = makeHarness({
     config = fullConfigText(),
     mapList = fullMapListText(),

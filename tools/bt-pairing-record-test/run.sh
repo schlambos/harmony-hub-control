@@ -17,6 +17,9 @@ ${CC:-cc} -std=gnu99 -O1 -w -I payload/source -I payload/source/webui \
   -DCODEX_HAL_LTCP_BIN="\"$dir/codex_hal_ltcp\"" \
   -DPAIRING_MARKER_DIR="\"$dir/markers\"" \
   -DBT_PAIRING_SESSION="\"$dir/pairing-session\"" \
+  -DBTHID_LOCK_PATH="\"$dir/codex-bthid.lock\"" \
+  -DBTHID_STAMP_PATH="\"$dir/codex-bthid.last\"" \
+  -DHUB_LTCP_PORT=16799 \
   -DBT_DISCOVERABLE_OFF_CMD='"true"' \
   -o "$dir/test" tools/bt-pairing-record-test/test_bt_pairing_record.c
 timeout 180 "$dir/test"
