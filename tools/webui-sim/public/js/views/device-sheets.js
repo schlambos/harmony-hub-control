@@ -14,6 +14,7 @@ import { LIMITS, analyzeCapture, deviceTypeOptions, isSafeLabel, normalizeSignal
 import { openAndroidTvSheet } from "./androidtv-sheet.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { openWebOsSheet } from "./webos-sheet.js";
+import { openWiiSheet } from "./wii-sheet.js";
 
 /* -- the hub's /ir/* forms --------------------------------------------------- */
 
@@ -131,6 +132,12 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
             leading: iconTile("sports_esports", { size: 40 }),
             chevron: true,
             attrs: 'data-act="switch2"',
+          })}${listRow({
+            title: "Nintendo Wii (Bluetooth power)",
+            subtitle: "Power on/off like a paired Wii Remote; pair once with the console's red SYNC button",
+            leading: iconTile("sports_esports", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="wii"',
           })}</div>
           <p class="sheet-text">Or a device you control by IR. Then learn its buttons from its own remote, or import codes for it.</p>`}
           ${textField({ id: ids.name, label: "Name", value: stored.Name ?? "", placeholder: "Living room TV", maxlength: LIMITS.name })}
@@ -174,6 +181,11 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
         if (event.target.closest("[data-act='switch2']")) {
           close();
           openSwitch2Sheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='wii']")) {
+          close();
+          openWiiSheet({ onDone });
           return;
         }
         const chip = event.target.closest("[data-type]");

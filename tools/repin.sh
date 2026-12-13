@@ -28,7 +28,7 @@ BEARSSL_VERSION=0.6
 BEARSSL_SHA256=6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
 BUN_VERSION=1.3.14
 
-ZIG_BINS="codex_webui codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free codex_androidtv codex_webos"
+ZIG_BINS="codex_webui codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free codex_androidtv codex_webos codex_wii"
 ALL_BINS="$ZIG_BINS busybox-extra dropbearmulti"
 
 usage() {
@@ -274,7 +274,7 @@ build_one() {
         -o payload/bin/codex_webui \
         $(cat payload/source/webui/SOURCES)
       ;;
-    codex_bt_pair_agent|codex_bthid_keyboard|codex_dhcpd|codex_portal|codex_usbeth)
+    codex_bt_pair_agent|codex_bthid_keyboard|codex_dhcpd|codex_portal|codex_usbeth|codex_wii)
       resolve_zig
       echo "repin: building $_name..."
       "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$_pdr" \
@@ -524,6 +524,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/codex_flash_free.c) add_build codex_flash_free ;;
       payload/source/codex_androidtv.c) add_build codex_androidtv ;;
       payload/source/codex_webos.c) add_build codex_webos ;;
+      payload/source/codex_wii.c) add_build codex_wii ;;
       build/discard-mips-pdr.ld)
         for _zb in $ZIG_BINS; do add_build "$_zb"; done
         ;;

@@ -411,6 +411,28 @@ export function saveSwitch2Devices({ devices, dryRun = false }) {
   return request("/api/switch2/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+/* -- Nintendo Wii power over Bluetooth Classic (codex_wii) -------------------- */
+
+/** The hub's whole set of Wii power devices (codexactivity CommitWiiDevices). */
+export function saveWiiDevices({ devices, dryRun = false }) {
+  return request("/api/wii/devices", { method: "POST", body: { devices, dryRun } });
+}
+
+/** Listen for the Wii's sync (red button) search and answer with its MAC. */
+export function wiiDiscover({ timeout = 60 } = {}) {
+  return request("/api/wii/discover", { method: "POST", body: { timeout } });
+}
+
+/** Register the hub in the console's paired-remote list during its sync search. */
+export function wiiPair({ timeout = 90 } = {}) {
+  return request("/api/wii/pair", { method: "POST", body: { timeout } });
+}
+
+/** Send a Wii power command now (PowerOn / PowerOff / PowerToggle / State). */
+export function sendWiiCommand({ device, command, wiiMac }) {
+  return request("/api/wii/cmd", { method: "POST", body: { device, command, wiiMac } });
+}
+
 /* -- native LG webOS TVs (codex_webos, proxied by codex_webui) -------------- */
 
 export function getWebOsStatus() {

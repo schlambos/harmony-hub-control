@@ -187,6 +187,10 @@ void render_switch2_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitSwitch2Devices", "Nintendo Switch 2");
 }
 
+void render_wii_devices_json(int fd, const struct request *req) {
+    render_device_set_json(fd, req, "CommitWiiDevices", "Nintendo Wii");
+}
+
 void render_webos_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitWebOsDevices", "LG webOS TV");
 }

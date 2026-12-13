@@ -13,11 +13,12 @@
 #include "routes_remote_diag.h"
 #include "routes_remotes.h"
 #include "routes_tv_lan.h"
+#include "routes_wii.h"
 #include "sysconfig.h"
 
 static void handle_client(int client) {
     struct request req;
-    int switch2_loopback, webos_loopback, bt_loopback;
+    int switch2_loopback, webos_loopback, bt_loopback, wii_loopback;
     int read_rc = read_request(client, &req);
     if (read_rc == -2) {
         send_text(client, "414 URI Too Long", "uri too long\n");
@@ -37,7 +38,9 @@ static void handle_client(int client) {
         strcmp(req.path, "/api/webos/cmd") == 0 && peer_is_loopback(client));
     bt_loopback = (strcmp(req.method, "POST") == 0 &&
         strcmp(req.path, "/api/bt-webhook") == 0 && peer_is_loopback(client));
-    if (!switch2_loopback && !webos_loopback && !bt_loopback && !webui_auth_ok(&req)) {
+    wii_loopback = (strcmp(req.method, "POST") == 0 &&
+        strcmp(req.path, "/api/wii/cmd") == 0 && peer_is_loopback(client));
+    if (!switch2_loopback && !webos_loopback && !bt_loopback && !wii_loopback && !webui_auth_ok(&req)) {
         send_auth_required(client);
         free_request(&req);
         return;
@@ -146,6 +149,18 @@ static void handle_client(int client) {
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/switch2/cmd") == 0) {
         if (switch2_loopback || request_same_origin_json(&req)) render_switch2_cmd_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/wii/devices") == 0) {
+        if (request_same_origin_json(&req)) render_wii_devices_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/wii/cmd") == 0) {
+        if (wii_loopback || request_same_origin_json(&req)) render_wii_cmd_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/wii/discover") == 0) {
+        if (request_same_origin_json(&req)) render_wii_discover_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/wii/pair") == 0) {
+        if (request_same_origin_json(&req)) render_wii_pair_json(client, &req);
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/webos/devices") == 0) {
         if (request_same_origin_json(&req)) render_webos_devices_json(client, &req);

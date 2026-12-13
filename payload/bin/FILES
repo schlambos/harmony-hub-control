@@ -8,3 +8,4 @@ codex_androidtv:      ELF 32-bit MSB executable, MIPS, MIPS32 rel2 version 1 (SY
 codex_webos:          ELF 32-bit MSB executable, MIPS, MIPS32 rel2 version 1 (SYSV), statically linked, stripped
 codex_webui:          ELF 32-bit MSB executable, MIPS, MIPS32 rel2 version 1 (SYSV), statically linked, stripped
 busybox-extra:        ELF 32-bit MSB executable, MIPS, MIPS32 rel2 version 1 (SYSV), statically linked, stripped
+codex_wii:            ELF 32-bit MSB executable, MIPS, MIPS32 rel2 version 1 (SYSV), statically linked, stripped

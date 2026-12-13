@@ -42,6 +42,13 @@ import {
   webOsIdOf,
   webOsNameProblem,
 } from "./public/js/views/webos-model.js";
+import {
+  isWiiEntry,
+  normalizeMac as normalizeWiiMac,
+  wiiConfigOf,
+  wiiIdOf,
+  wiiNameProblem,
+} from "./public/js/views/wii-model.js";
 
 const SIM_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(SIM_DIR, "public");
@@ -522,6 +529,25 @@ function handleActivityRun(res, params) {
             payloadHex: Buffer.from(payload).toString("hex").toUpperCase(),
           });
         }
+      } else if (entry && isWiiEntry(entry)) {
+        const cfg = wiiConfigOf(entry);
+        const pf = (entry.DeviceFeatures ?? []).find((f) => String(f?.__type ?? "").includes("PowerFeature"));
+        const powersOn = Number(pf?.PowerTypeId) === 1 && Array.isArray(pf?.PowerOnActions) && pf.PowerOnActions.length > 0;
+        if (powersOn && cfg.wiiMac) {
+          simWiiPower(cfg.wiiMac, "PowerOn", { source: "activity-start", device: cfg.entity, deviceId: devId, activityId });
+        }
+      }
+    }
+  }
+  // An "all off" run fires every Wii device's PowerOff, like the engine would.
+  if (activityId === "-1" && activityId !== previousActivityId) {
+    for (const entry of deviceEntries()) {
+      if (!isWiiEntry(entry)) continue;
+      const cfg = wiiConfigOf(entry);
+      const pf = (entry.DeviceFeatures ?? []).find((f) => String(f?.__type ?? "").includes("PowerFeature"));
+      const powersOff = Number(pf?.PowerTypeId) === 1 && Array.isArray(pf?.PowerOffActions) && pf.PowerOffActions.length > 0;
+      if (powersOff && cfg.wiiMac) {
+        simWiiPower(cfg.wiiMac, "PowerOff", { source: "activity-stop", device: cfg.entity, deviceId: String(entry.Device?.["Id-"] ?? ""), activityId });
       }
     }
   }
@@ -919,6 +945,12 @@ function handleIrSend(res, params) {
       return;
     }
     simSendWorked(deviceId, command);
+    // A Wii power command flips the pretend console, like the webhook would.
+    const wiiEntry = (state.deviceList.DevicesWithFeatures ?? []).find((e) => String(e?.Device?.["Id-"]) === deviceId);
+    if (wiiEntry && isWiiEntry(wiiEntry) && /^Power(On|Off|Toggle)$/.test(command)) {
+      const cfg = wiiConfigOf(wiiEntry);
+      if (cfg.wiiMac) simWiiPower(cfg.wiiMac, command, { device: cfg.entity, deviceId });
+    }
     sendJson(res, 200, { ok: true, deviceId, command, sent: true, reply: JSON.stringify({ cmd: "harmony.engine?holdaction", code: 200, id: "codex-sim", msg: "OK" }) + "\n" });
     return;
   }
@@ -2496,6 +2528,217 @@ function handleSwitch2Cmd(res, params) {
   sendJson(res, 200, { ok: true, payloadHex });
 }
 
+/* Nintendo Wii power devices (codex_wii + CommitWiiDevices). The sim owns one
+   pretend console per Wii MAC: on/off flips when a power command lands, and
+   "State" reports it. discover/pair answer with the console the sync search
+   would find (SIM_WII_MAC overrides the made-up Nintendo-OUI address). */
+const SIM_WII_MAC = process.env.SIM_WII_MAC || "00:22:4C:D5:E8:01";
+const simWii = {
+  consoles: new Map(), // wiiMac -> { on, paired, pairedAt }
+};
+
+function simWiiConsole(mac) {
+  let c = simWii.consoles.get(mac);
+  if (!c) {
+    c = { on: false, paired: false, pairedAt: 0 };
+    simWii.consoles.set(mac, c);
+  }
+  return c;
+}
+
+/* One power command against the pretend console, logged the way the engine's
+   webhook call would look. */
+function simWiiPower(mac, command, { source = "cmd", device = "", deviceId = "", activityId = "" } = {}) {
+  const c = simWiiConsole(mac);
+  let state;
+  if (command === "PowerOn") state = "on";
+  else if (command === "PowerOff") state = "off";
+  else if (command === "PowerToggle") state = c.on ? "off" : "on";
+  else state = c.on ? "on" : "off"; // State probe
+  if (command !== "State") c.on = state === "on";
+  logEvent({
+    type: "wii-power",
+    source,
+    ...(device ? { device } : {}),
+    ...(deviceId ? { deviceId } : {}),
+    ...(activityId ? { activityId } : {}),
+    command,
+    wiiMac: mac,
+    state,
+  });
+  return state;
+}
+
+function handleWiiDevices(res, params) {
+  const devices = Array.isArray(params.devices) ? params.devices : null;
+  if (!devices) {
+    sendError(res, 400, "body must be one JSON object with a devices list");
+    return;
+  }
+  const entries = deviceEntries();
+  const owned = new Map(entries.filter(isWiiEntry).map((e) => [wiiIdOf(e), e]));
+  const others = entries.filter((e) => !isWiiEntry(e));
+  const seenIds = new Set();
+  const seenNames = new Set();
+  const normalized = [];
+  for (const d of devices) {
+    const entity = String(d?.entity ?? "");
+    if (!/^wii[0-9a-f]+$/.test(entity)) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: "device needs a Wii power id such as wii1a2b3c4d" });
+      return;
+    }
+    if (seenIds.has(entity)) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: `${entity} is listed twice` });
+      return;
+    }
+    seenIds.add(entity);
+    const nameErr = wiiNameProblem(d?.name);
+    if (nameErr) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: nameErr });
+      return;
+    }
+    const name = String(d.name).trim();
+    if (seenNames.has(name.toLowerCase())) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: `two devices are named ${name}` });
+      return;
+    }
+    if (others.some((e) => String(e.Device?.Name ?? "").toLowerCase() === name.toLowerCase())) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: `another device is already named ${name}` });
+      return;
+    }
+    seenNames.add(name.toLowerCase());
+    const mac = normalizeWiiMac(d?.wiiMac, "Wii Bluetooth MAC");
+    if (mac.error) {
+      sendJson(res, 422, { ok: false, localOnly: true, error: mac.error });
+      return;
+    }
+    normalized.push({ entity, name, wiiMac: mac.mac });
+  }
+  for (const [token, entry] of owned) {
+    if (!seenIds.has(token)) {
+      const devId = String(entry.Device["Id-"]);
+      const usedInActivity = (state.activityList?.Activities ?? []).some((a) =>
+        (a.Roles ?? []).some((r) => String(r?.["DeviceId-"]) === devId),
+      );
+      if (usedInActivity) {
+        sendJson(res, 422, { ok: false, localOnly: true, error: `${entry.Device.Name} is still used by ActivityList; remove it from its activities and buttons first` });
+        return;
+      }
+    }
+  }
+  const result = { ok: true, localOnly: true, added: [], updated: [], removed: [], unchanged: [], devices: [] };
+  const kept = [...others];
+  for (const d of normalized) {
+    let entry = owned.get(d.entity);
+    const tokens = {
+      Parameters: [
+        { Key: "{d}", Value: d.entity },
+        { Key: "{wmac}", Value: d.wiiMac },
+      ],
+    };
+    if (!entry) {
+      const id = nextId([...entries, ...kept].map((e) => e.Device?.["Id-"]), 39100000);
+      entry = {
+        Device: {
+          "Id-": id, Name: d.name, Manufacturer: "Nintendo", Model: "Wii",
+          DeviceTypeDisplayName: "GameConsole", DeviceType: 23, Transport: 64, Icon: 23,
+          Tokens: tokens,
+          AutoDetectedDevice: { Id: `melodious-wii-${id}` },
+        },
+        Commands: ["PowerOn", "PowerOff", "PowerToggle"].map((name, i) => ({
+          Name: name, "Id-": id * 100 + i + 1, TransportType: 64, KeyCode: "", Raw: null,
+          Parameters: [{ Key: "{c}", Value: name }], IsLearned: false,
+        })),
+        DeviceFeatures: [{
+          __type: "PowerFeature",
+          "DeviceId-": id,
+          Id: 0,
+          State: 1,
+          PowerTypeId: 1,
+          PowerOnActions: [{ __type: "IRPressAction", IRCommandName: "PowerOn", Order: 0, Duration: null, ActionId: 0 }],
+          PowerOffActions: [{ __type: "IRPressAction", IRCommandName: "PowerOff", Order: 0, Duration: null, ActionId: 0 }],
+          PowerToggleActions: [],
+          PowerOnDelay: 0,
+          DefaultPowerOnDelay: 0,
+          IsPowerAlwaysOn: false,
+          IsPoweredOnBetweenActivities: false,
+        }],
+      };
+      result.added.push(d.name);
+    } else {
+      entry.Device.Name = d.name;
+      entry.Device.Tokens = tokens;
+      result.updated.push(d.name);
+    }
+    kept.push(entry);
+    result.devices.push({ entity: d.entity, deviceId: String(entry.Device["Id-"]), name: d.name });
+  }
+  for (const [token, entry] of owned) {
+    if (!seenIds.has(token)) result.removed.push(entry.Device.Name);
+  }
+  if (!params.dryRun) {
+    state.deviceList.DevicesWithFeatures = kept;
+    state.revision = newRevision();
+  }
+  result.changed = result.added.length > 0 || result.updated.length > 0 || result.removed.length > 0;
+  logEvent({ type: "wii-devices", ...result });
+  sendJson(res, 200, result);
+}
+
+function handleWiiCmd(res, params) {
+  const command = String(params.command ?? "");
+  let verb;
+  if (/^(poweron|wake|on)$/i.test(command)) verb = "PowerOn";
+  else if (/^(poweroff|off)$/i.test(command)) verb = "PowerOff";
+  else if (/^(powertoggle|toggle|power)$/i.test(command)) verb = "PowerToggle";
+  else if (/^(state|status)$/i.test(command)) verb = "State";
+  else {
+    sendJson(res, 400, { ok: false, error: "unsupported Wii command; expected PowerOn, PowerOff, PowerToggle or State" });
+    return;
+  }
+  const mac = normalizeWiiMac(params.wiiMac, "Wii Bluetooth MAC");
+  if (mac.error) {
+    sendJson(res, 400, { ok: false, error: mac.error });
+    return;
+  }
+  const c = simWiiConsole(mac.mac);
+  /* The standby module only accepts a wake connection from a paired remote;
+     a running console doesn't care who connects. */
+  if (!c.paired && !c.on && (verb === "PowerOn" || verb === "PowerToggle")) {
+    sendJson(res, 422, {
+      ok: false,
+      error: "Wii ignored the connection: the hub is not in its paired-remote list — run Pair with Wii during the console's sync search",
+      state: "unreachable",
+    });
+    return;
+  }
+  const stateStr = simWiiPower(mac.mac, verb, { device: String(params.device ?? "") });
+  sendJson(res, 200, { ok: true, command: verb, wiiMac: mac.mac, state: stateStr });
+}
+
+function handleWiiDiscover(res, params) {
+  const timeout = Number(params.timeout ?? 30);
+  if (!Number.isFinite(timeout) || timeout < 1 || timeout > 300) {
+    sendJson(res, 400, { ok: false, error: "timeout must be 1-300 seconds" });
+    return;
+  }
+  logEvent({ type: "wii-discover", timeout, found: SIM_WII_MAC });
+  sendJson(res, 200, { ok: true, command: "discover", wiiMac: SIM_WII_MAC });
+}
+
+function handleWiiPair(res, params) {
+  const timeout = Number(params.timeout ?? 90);
+  if (!Number.isFinite(timeout) || timeout < 1 || timeout > 300) {
+    sendJson(res, 400, { ok: false, error: "timeout must be 1-300 seconds" });
+    return;
+  }
+  const c = simWiiConsole(SIM_WII_MAC);
+  c.paired = true;
+  c.pairedAt = Date.now();
+  logEvent({ type: "wii-pair", timeout, wiiMac: SIM_WII_MAC });
+  sendJson(res, 200, { ok: true, command: "pair", wiiMac: SIM_WII_MAC, paired: true });
+}
+
 /* Native LG webOS TV simulator (mirrors codex_webos + CommitWebOsDevices). */
 const WEBOS_BASE_COMMANDS = [
   "PowerOff", "PowerToggle",
@@ -3700,6 +3943,7 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/androidtv/pair-start", "POST /api/androidtv/pair-finish", "POST /api/androidtv/pair-cancel",
   "POST /api/androidtv/forget", "POST /api/androidtv/rename", "POST /api/androidtv/devices",
   "POST /api/switch2/devices", "POST /api/pairing/start", "POST /api/pairing/finish", "POST /api/pairing/cancel",
+  "POST /api/wii/devices", "POST /api/wii/discover", "POST /api/wii/pair",
   // Checked by the hub already: Android TV inputs, and the webOS changes
   // (webos/cmd and switch2/cmd also take loopback, so the sim leaves them).
   "POST /api/androidtv/inputs", "POST /api/androidtv/try",
@@ -4031,6 +4275,18 @@ async function handleApi(req, res, pathname, url) {
     case "POST /api/switch2/cmd":
       handleSwitch2Cmd(res, params);
       return;
+    case "POST /api/wii/devices":
+      handleWiiDevices(res, params);
+      return;
+    case "POST /api/wii/cmd":
+      handleWiiCmd(res, params);
+      return;
+    case "POST /api/wii/discover":
+      handleWiiDiscover(res, params);
+      return;
+    case "POST /api/wii/pair":
+      handleWiiPair(res, params);
+      return;
     case "POST /api/webos/devices":
       handleWebOsDevices(res, params);
       return;
@@ -4323,7 +4579,7 @@ async function handleApi(req, res, pathname, url) {
         features: [
           "activity-save", "activity-sync", "catalog-import", "device-commands",
           "androidtv-devices", "androidtv-inputs", "device-screen", "device-settings", "favorites", "ha-devices", "ha-devices-v2",
-          "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-diagnostics", "remote-pair", "remote-images", "switch2-wake"
+          "ha-state", "home-control-devices", "import-raw", "irdb-import", "remote-background", "remote-diagnostics", "remote-pair", "remote-images", "switch2-wake", "wii-power"
         ],
         hubId: SIM_HUB_ID,
         webuiAuthEnabled: false,

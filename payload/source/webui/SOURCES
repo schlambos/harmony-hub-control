@@ -20,6 +20,7 @@ payload/source/webui/routes_remotes.c
 payload/source/webui/routes_remote_diag.c
 payload/source/webui/remote_diag.c
 payload/source/webui/routes_tv_lan.c
+payload/source/webui/routes_wii.c
 payload/source/webui/semjson.c
 payload/source/webui/sysconfig.c
 payload/source/webui/sysread.c
