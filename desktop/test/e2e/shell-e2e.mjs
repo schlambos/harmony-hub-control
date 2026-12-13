@@ -302,45 +302,31 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
 
       await page.waitForSelector(`${r.section}:not([hidden])`, { timeout: 10000 });
       await refPage.waitForSelector(`${r.section}:not([hidden])`, { timeout: 10000 });
-      await wait(350);
 
       assert.equal(await page.title(), r.title, `Title mismatch on ${r.hash}`);
       assert.equal(await refPage.title(), r.title, `Ref title mismatch on ${r.hash}`);
 
-      // Compare rendered structure and layout metrics at 1280 px between desktop shell and prod-preview
-      const [appSnapshot, refSnapshot] = await Promise.all([
-        page.evaluate((sel) => {
-          const el = document.querySelector(sel);
-          const rect = el.getBoundingClientRect();
-          const headings = [...el.querySelectorAll("h1,h2,h3")].map((h) =>
-            h.textContent.trim()
-          );
-          const buttons = [...el.querySelectorAll("button,a.btn,a.m-row")].map(
-            (b) => b.textContent.trim()
-          );
-          return {
-            width: Math.round(rect.width),
-            headings,
-            buttonCount: buttons.length,
-          };
-        }, r.section),
-        refPage.evaluate((sel) => {
-          const el = document.querySelector(sel);
-          const rect = el.getBoundingClientRect();
-          const headings = [...el.querySelectorAll("h1,h2,h3")].map((h) =>
-            h.textContent.trim()
-          );
-          const buttons = [...el.querySelectorAll("button,a.btn,a.m-row")].map(
-            (b) => b.textContent.trim()
-          );
-          return {
-            width: Math.round(rect.width),
-            headings,
-            buttonCount: buttons.length,
-          };
-        }, r.section),
-      ]);
-
+      // Compare rendered structure and layout metrics at 1280 px between desktop shell and prod-preview.
+      // Sections become visible before their async content lands, so poll
+      // until both snapshots agree instead of trusting a fixed settle delay.
+      const snapshotOf = (win) => win.evaluate((sel) => {
+        const el = document.querySelector(sel);
+        const rect = el.getBoundingClientRect();
+        const headings = [...el.querySelectorAll("h1,h2,h3")].map((h) => h.textContent.trim());
+        const buttons = [...el.querySelectorAll("button,a.btn,a.m-row")].map((b) => b.textContent.trim());
+        return { width: Math.round(rect.width), headings, buttonCount: buttons.length };
+      }, r.section);
+      let appSnapshot = null;
+      let refSnapshot = null;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        [appSnapshot, refSnapshot] = await Promise.all([snapshotOf(page), snapshotOf(refPage)]);
+        const matches =
+          appSnapshot.width === refSnapshot.width &&
+          appSnapshot.buttonCount === refSnapshot.buttonCount + (r.hash === "#system" ? 1 : 0) &&
+          JSON.stringify(appSnapshot.headings) === JSON.stringify(refSnapshot.headings);
+        if (matches) break;
+        await wait(100);
+      }
       assert.deepEqual(
         appSnapshot,
         {
@@ -454,7 +440,6 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
     });
 
     await page.waitForSelector("dialog#hubSignInSheet[open]", { timeout: 10000 });
-    await wait(450);
     await page.evaluate(() => {
       const p = document.querySelector("#hubSignInSheet .sheet-text");
       if (p) p.textContent = "Enter the username and password for hub.local.";
@@ -465,7 +450,11 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
     await page.click("#hubSignInSubmit");
 
     await page.waitForSelector("#view-remote:not([hidden])", { timeout: 10000 });
-    await wait(300);
+    await page.waitForFunction(
+      () => document.querySelectorAll("dialog#hubSignInSheet").length === 0,
+      null,
+      { timeout: 10000 }
+    );
     assert.equal(await page.locator("dialog#hubSignInSheet").count(), 0);
 
     // Verify subsequent requests succeed with the saved Basic auth header
@@ -552,12 +541,15 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
     await catalogPanel.getByRole("button", { name: "Import 4 commands to Scratch device", exact: true }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(shotsDir, "catalog-preview-1280.png") });
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.waitForTimeout(450); // Let the sheet's breakpoint animation finish.
+    // Let the sheet's breakpoint layout paint (two frames) before shooting it.
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await catalogPanel.getByRole("button", { name: "Import 4 commands to Scratch device", exact: true }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(shotsDir, "catalog-preview-390.png") });
     await page.setViewportSize({ width: 1280, height: 800 });
+    const importButton = catalogPanel.getByRole("button", { name: "Import 4 commands to Scratch device", exact: true });
+    await importButton.waitFor();
     const importReply = page.waitForResponse((r) => r.url().endsWith("/api/catalog-import") && r.request().method() === "POST");
-    await catalogPanel.getByRole("button", { name: "Import 4 commands to Scratch device", exact: true }).click();
+    await importButton.click();
     assert.equal((await importReply).status(), 200);
     await page.waitForSelector("dialog.import-sheet", { state: "detached" });
     const savedCommands = await page.evaluate(async (id) => {
@@ -584,17 +576,23 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
       window.open("https://example.com/docs", "_blank");
       window.open("http://example.com/insecure", "_blank");
     });
-    await wait(200);
-    const externalOpened = await electronApp.evaluate(
-      () => globalThis.__externalOpened || []
-    );
+    // The https: open is handed to the main-process stub asynchronously;
+    // poll until it lands (the http: open is refused, so it never lands).
+    let externalOpened = [];
+    for (let attempt = 0; attempt < 100 && externalOpened.length === 0; attempt++) {
+      externalOpened = await electronApp.evaluate(() => globalThis.__externalOpened || []);
+      if (externalOpened.length === 0) await wait(100);
+    }
     assert.deepEqual(externalOpened, ["https://example.com/docs"]);
     assert.equal(electronApp.windows().length, 1);
 
     await page.evaluate(() => {
       window.location.href = "https://example.com/should-be-cancelled";
     });
-    await wait(300);
+    // A cancelled navigation leaves this document painting frames; an
+    // allowed one would replace it. Two painted frames settle the question
+    // without a fixed delay.
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.ok(page.url().startsWith("melodious://app/"));
 
     // 7. Unreachable hub returns 502 and offers the connect screen

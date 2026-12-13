@@ -128,6 +128,9 @@ class LtcpServer(threading.Thread):
         self.requests = []
         self.ready = threading.Event()
         self.stop_flag = threading.Event()
+        self._lock = threading.Lock()
+        self._conns = set()
+        self._serve_threads = set()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", LTCP_PORT))
@@ -144,7 +147,11 @@ class LtcpServer(threading.Thread):
             except OSError:
                 break
             self.connections += 1
-            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+            thread = threading.Thread(target=self.serve, args=(conn,), daemon=True)
+            with self._lock:
+                self._conns.add(conn)
+                self._serve_threads.add(thread)
+            thread.start()
         try:
             self.sock.close()
         except OSError:
@@ -176,14 +183,41 @@ class LtcpServer(threading.Thread):
         except OSError:
             pass
         finally:
+            with self._lock:
+                self._conns.discard(conn)
+                self._serve_threads.discard(threading.current_thread())
             try:
                 conn.close()
             except OSError:
                 pass
 
     def stop(self):
+        # Deterministic shutdown: the old join(2) could time out and return
+        # while the accept thread (and its listen socket) and serve threads
+        # were still alive, so the next server on this port raced them.
+        # Close the listen socket, join the accept thread, then close every
+        # live connection so serve threads wake and can be joined too.
         self.stop_flag.set()
-        self.join(2)
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.join(5)
+        with self._lock:
+            conns = list(self._conns)
+            threads = list(self._serve_threads)
+        for conn in conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+        for thread in threads:
+            if thread is not threading.current_thread():
+                thread.join(5)
 
 
 # --- HBus (WebSocket) -------------------------------------------------------
@@ -241,6 +275,9 @@ class HbusServer(threading.Thread):
         self.connections = 0
         self.ready = threading.Event()
         self.stop_flag = threading.Event()
+        self._lock = threading.Lock()
+        self._conns = set()
+        self._serve_threads = set()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", HBUS_PORT))
@@ -257,7 +294,11 @@ class HbusServer(threading.Thread):
             except OSError:
                 break
             self.connections += 1
-            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+            thread = threading.Thread(target=self.serve, args=(conn,), daemon=True)
+            with self._lock:
+                self._conns.add(conn)
+                self._serve_threads.add(thread)
+            thread.start()
         try:
             self.sock.close()
         except OSError:
@@ -281,14 +322,38 @@ class HbusServer(threading.Thread):
         except (OSError, RuntimeError, ValueError):
             pass
         finally:
+            with self._lock:
+                self._conns.discard(conn)
+                self._serve_threads.discard(threading.current_thread())
             try:
                 conn.close()
             except OSError:
                 pass
 
     def stop(self):
+        # As LtcpServer.stop: settle every thread before returning, so the
+        # next server on this port never races a live predecessor.
         self.stop_flag.set()
-        self.join(2)
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.join(5)
+        with self._lock:
+            conns = list(self._conns)
+            threads = list(self._serve_threads)
+        for conn in conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+        for thread in threads:
+            if thread is not threading.current_thread():
+                thread.join(5)
 
 
 # --- the probe --------------------------------------------------------------
@@ -412,7 +477,10 @@ class HubClientTests(unittest.TestCase):
         finally:
             second.stop()
         self.assertEqual(int(got["rc"]), HUB_LTCP_OK, got["raw"])
+        # stop() settles the first server's threads and sockets before the
+        # second binds, so this count is the new server's alone.
         self.assertEqual(second.connections, 1)
+        self.assertEqual(len(second.requests), 1)
 
     def test_bluetooth_sequence_over_one_connection(self):
         def script(payload, index, conn):

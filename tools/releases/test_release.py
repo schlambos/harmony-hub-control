@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -25,6 +26,11 @@ TARBALL = b"fake busybox-1.37.0 source\n"
 TARBALL_NAME = "busybox-1.37.0.tar.bz2"
 README = ("| Upstream source | `https://busybox.net/downloads/busybox-1.37.0.tar.bz2`, SHA-256 `"
           + hashlib.sha256(TARBALL).hexdigest() + "` (matches busybox.net's `.sha256`) |\n")
+KERNEL_TARBALL = b"fake Harmony hub kernel source\n"
+KERNEL_NAME = "Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip"
+KERNEL_README = ("| Kernel tree | `" + KERNEL_NAME + "`, linked from Logitech | `"
+                 + hashlib.sha256(KERNEL_TARBALL).hexdigest() + "` |\n")
+IPA_NAME = f"melodious-ios-{VERSION}.ipa"
 
 
 def fake_apk(_path: Path, version: str = VERSION) -> dict:
@@ -68,14 +74,24 @@ class ReleaseToolTest(unittest.TestCase):
         root = Path(self.tmp.name)
         self.dir = root / "release"
         self.dir.mkdir()
+        # The kernel archive's pin lives in the repo README; point the tool
+        # at a synthetic one pinning the fake tarball above.
+        self._real_kernel_readme = release.KERNEL_README
+        kernel_readme = root / "linux-2.6.31-harmony-README.md"
+        kernel_readme.write_text(KERNEL_README)
+        release.KERNEL_README = kernel_readme
 
     def tearDown(self):
+        release.KERNEL_README = self._real_kernel_readme
         self.tmp.cleanup()
 
     def make_release(self, series="hub", tarball: bytes | None = TARBALL, version=VERSION,
-                     platform_versions: dict[str, str] | None = None, **zip_args):
+                     platform_versions: dict[str, str] | None = None,
+                     kernel_tarball: bytes | None = KERNEL_TARBALL, **zip_args):
         if series == "hub" and tarball is not None:
             (self.dir / TARBALL_NAME).write_bytes(tarball)
+        if series == "hub" and kernel_tarball is not None:
+            (self.dir / KERNEL_NAME).write_bytes(kernel_tarball)
         for name in release.ordered_assets(series, version, platform_versions):
             if name.startswith("melodious-hub-"):
                 write_hub_zip(self.dir / name, version=version, **zip_args)
@@ -191,6 +207,8 @@ class ReleaseToolTest(unittest.TestCase):
         sums = release.parse_sums((self.dir / release.SUMS_NAME).read_text())
         self.assertIn("melodious-2.6.0-rc2.apk", sums)
         self.assertNotIn("melodious-2.6.0-rc2.1.apk", sums)
+        self.assertIn("melodious-ios-2.6.0-rc2.ipa", sums)
+        self.assertNotIn("melodious-ios-2.6.0-rc2.1.ipa", sums)
 
     def test_platform_versions_are_validated(self):
         with self.assertRaisesRegex(release.ReleaseError, "unknown platform version"):
@@ -356,6 +374,67 @@ class ReleaseToolTest(unittest.TestCase):
         self.make_release()
         release.write_sums(self.dir, release.ordered_assets("hub", VERSION) + [release.MANIFEST_NAME])
         self.assertRejected("not covered")
+
+    def test_hub_release_carries_the_ios_ipa_and_kernel_source(self):
+        self.make_release()
+        sums = release.parse_sums((self.dir / release.SUMS_NAME).read_text())
+        self.assertIn(IPA_NAME, sums)
+        self.assertIn(KERNEL_NAME, sums)
+        self.assertEqual(sums[KERNEL_NAME], hashlib.sha256(KERNEL_TARBALL).hexdigest())
+        sources = release.source_assets(self.dir, "hub", VERSION)
+        self.assertEqual(sources[KERNEL_NAME], hashlib.sha256(KERNEL_TARBALL).hexdigest())
+        self.verify()
+
+    def test_missing_ipa_is_rejected(self):
+        self.make_release()
+        (self.dir / IPA_NAME).unlink()
+        self.assertRejected(rf"lists {re.escape(IPA_NAME)}, which is not in")
+        # Left out of the sums as well: verify names the missing asset.
+        self.make_release()
+        names = [n for n in release.release_assets(self.dir, "hub", VERSION) if n != IPA_NAME]
+        release.write_sums(self.dir, names + [release.MANIFEST_NAME])
+        (self.dir / IPA_NAME).unlink()
+        self.assertRejected(rf"missing {re.escape(IPA_NAME)}")
+
+    def test_missing_kernel_tarball_is_rejected(self):
+        self.make_release()
+        (self.dir / KERNEL_NAME).unlink()
+        self.assertRejected(rf"lists {re.escape(KERNEL_NAME)}, which is not in")
+        with self.assertRaisesRegex(release.ReleaseError, rf"missing asset {re.escape(KERNEL_NAME)}"):
+            release.build_manifest(self.dir, "hub", VERSION, "1.2.0", None, apk_reader=fake_apk)
+        self.make_release()
+        names = [n for n in release.release_assets(self.dir, "hub", VERSION) if n != KERNEL_NAME]
+        release.write_sums(self.dir, names + [release.MANIFEST_NAME])
+        (self.dir / KERNEL_NAME).unlink()
+        self.assertRejected(rf"missing {re.escape(KERNEL_NAME)}")
+
+    def test_kernel_tarball_must_match_the_pin(self):
+        with self.assertRaisesRegex(release.ReleaseError, "differs from the pin"):
+            self.make_release(kernel_tarball=b"another kernel archive\n")
+        self.tearDown()
+        self.setUp()
+        self.make_release()
+        (self.dir / KERNEL_NAME).write_bytes(b"swapped\n")
+        self.assertRejected("SHA-256 does not match")
+
+    def test_missing_dropbearmulti_is_rejected_by_verify(self):
+        self.make_release()
+        (self.dir / release.DROPBEAR_ASSET).unlink()
+        self.assertRejected(rf"lists {release.DROPBEAR_ASSET}, which is not in")
+        self.make_release()
+        names = [n for n in release.release_assets(self.dir, "hub", VERSION)
+                 if n != release.DROPBEAR_ASSET]
+        release.write_sums(self.dir, names + [release.MANIFEST_NAME])
+        (self.dir / release.DROPBEAR_ASSET).unlink()
+        self.assertRejected(rf"missing {release.DROPBEAR_ASSET}")
+
+    def test_unknown_extra_listed_in_sums_is_rejected(self):
+        self.make_release()
+        (self.dir / "surprise.bin").write_bytes(b"x")
+        names = release.release_assets(self.dir, "hub", VERSION) + ["surprise.bin",
+                                                                    release.MANIFEST_NAME]
+        release.write_sums(self.dir, names)
+        self.assertRejected(r"unexpected surprise\.bin")
 
     def test_readme_must_pin_the_tarball(self):
         with self.assertRaisesRegex(release.ReleaseError, "doesn't name the upstream"):

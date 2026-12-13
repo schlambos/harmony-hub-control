@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { SHELL_FILES, SRC_FILES } from "./packaged-files.mjs";
 
 /* Checks the built Windows app in dist/win-unpacked (run `npm run dist:win`
    first): its contents, then launches it against the webui-sim. It never
@@ -22,7 +23,6 @@ const SHELL_DIR = path.join(DESKTOP_DIR, "build", "shell");
 const APP_DIR = path.join(DESKTOP_DIR, "dist", "win-unpacked");
 const EXE = path.join(APP_DIR, "Melodious.exe");
 const SIM_PORT = Number(process.env.SIM_PORT || 8798);
-const SHELL_FILES = ["index.html", "harmony-shell.js", "harmony-shell.css", "activity-ui.js", "activity-ui.css"];
 
 async function waitForHttp(url, timeoutMs = 10000) {
   const deadline = Date.now() + timeoutMs;
@@ -59,7 +59,17 @@ test("packaged Melodious for Windows: contents, launch against webui-sim, catalo
   execFileSync(python, ["-B", path.join(resources, "installer/install_webui.py"), "--help"], { env: cleanEnv });
   assert.equal(fs.existsSync(path.join(resources, "app-update.yml")), false, "no auto-update config");
   const archive = path.join(resources, "app.asar");
-  const files = asar.listPackage(archive).map((f) => f.split(path.sep).join("/").replace(/^\//, ""));
+  // Stat the raw listed entries (platform separators, no leading one):
+  // on Windows asar looks files up by their backslash path, not the
+  // normalized form below.
+  const listed = asar.listPackage(archive);
+  const files = listed.map((f) => f.split(path.sep).join("/").replace(/^\//, ""));
+  const actualFiles = listed
+    .filter((f) => !asar.statFile(archive, f.replace(/^[\\/]/, "")).files)
+    .map((f) => f.split(path.sep).join("/").replace(/^\//, ""))
+    .sort();
+  const expected = ["package.json", ...SRC_FILES, ...SHELL_FILES.map((f) => `build/shell/${f}`)].sort();
+  assert.deepEqual(actualFiles, expected);
   assert.ok(files.includes("src/hub-update/hub_update.sh"));
   assert.ok(!asar.extractFile(archive, path.join("src", "hub-update", "hub_update.sh")).includes("\r\n"), "the hub's script keeps LF line endings");
   for (const f of SHELL_FILES) {
