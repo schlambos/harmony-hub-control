@@ -5,28 +5,27 @@
 <h1 align="center">Melodious</h1>
 
 <p align="center">
-  Local control for the Logitech Harmony Hub and its remotes, connected to Home Assistant in both directions.<br>
-  Set up a brand-new hub and run it with no Logitech app, account or cloud at all.
+  Keep your Harmony remote, as you know it today, forever.<br>
+  Local control for the Logitech Harmony Hub and its remotes, with two-way Home Assistant support and no Logitech cloud needed.
 </p>
 
 <p align="center"><a href="#start-here">Start here</a> · <a href="#what-it-does">What it does</a> · <a href="#requirements-and-compatibility">Requirements</a> · <a href="#the-apps">Apps</a> · <a href="#install-update-and-roll-back">Install</a> · <a href="#guides-and-reference">Docs</a></p>
 
-Logitech stopped making Harmony remotes in 2021, yet a stock hub still needs Logitech's app and
-cloud to change anything. Melodious ends that. It runs on the hub itself, next to Logitech's own
-firmware, and takes over the cloud's jobs: devices, activities and remote sync, plus two-way Home
-Assistant control. Your setup lives in local files you can back up, restore and edit without an
-account. (Melodious is the project and the apps; this repository is named `harmony-hub-control`.)
+With Melodious, you keep your Harmony remote as you know it today, and it keeps working for good.
+Melodious runs on a rooted hub beside Logitech's own firmware, without reflashing or replacing it.
+You keep the same remote, screens, activities, buttons, Home Control buttons, local sync and feel.
+(Melodious is the project and the apps; this repository is named `harmony-hub-control`.)
 
-The desktop Setup Wizard takes a new, reset or second-hand hub all the way from the box to running
-Melodious, fully offline, without ever touching Logitech. Then run it from the hub's web app, the
-Android app, or the desktop app.
+Your existing devices, activities and remote button bindings carry over unchanged, including setups
+made in the Logitech app. Running the hub, editing your setup and syncing remotes need no Logitech
+account or cloud, so your remotes keep working after Logitech's servers are gone. Your setup lives
+in local files: the hub backs them up before every save, and the Backup page downloads a full copy.
+`--turn-off` (experimental; back up first) returns the hub to Logitech's stock runtime without
+deleting Melodious's files ([Install, update and roll back](#install-update-and-roll-back)).
 
-**Installing Melodious keeps your setup.** Your existing devices, activities and remote button
-bindings stay as they are, including any made with the Logitech app. Melodious runs beside
-Logitech's firmware without reflashing it, the hub backs up its setup before every later save, and
-the Backup page downloads a full copy. `--turn-off` (experimental; back up first) returns the hub to
-Logitech's stock behaviour with nothing of Melodious's deleted
-([Install, update and roll back](#install-update-and-roll-back)).
+The desktop Setup Wizard can also set up a new or reset hub from scratch with no Logitech account.
+Use Melodious from the hub's web app, the desktop app, the Android app or the iOS / iPadOS app
+(experimental).
 
 <p align="center">
   <img src="docs/screenshots/web/remote.png" alt="The web app's remote on a phone" height="480">
