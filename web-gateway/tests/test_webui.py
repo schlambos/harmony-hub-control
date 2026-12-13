@@ -33,8 +33,9 @@ def test_canonical_files_are_served_byte_for_byte_and_overlays_replace_only_thei
     assert set(spec["overlay"]) >= {"js/app.js", "js/api.js", "js/state.js", "js/views/key-repeat.js"}
     assert assets["js/views/key-repeat.hub.js"].body == (webui.CANONICAL_DIR / "js/views/key-repeat.js").read_bytes()
     # Only what the allowlist names is served: no editor, wizard, setup-page or simulator code.
-    for absent in ("js/views/wizard.js", "js/views/activities.js", "js/views/settings.js", "js/views/favorites.js",
-                   "vendor/activity-ui.js", "js/setup-parsers.js", "css/activity-overrides.css"):
+    for absent in ("js/views/wizard.js", "js/views/advanced-editor.js", "js/views/advanced-editor-model.js",
+                   "js/views/advanced-editor-rules.js", "js/views/advanced-editor-json.js", "css/advanced-editor.css",
+                   "js/views/settings.js", "js/views/favorites.js", "js/setup-parsers.js"):
         assert absent not in assets
 
 
