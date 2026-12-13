@@ -260,6 +260,20 @@ export function createEthernetView(section) {
     loadOverview();
   }
 
+  // #563: the hub's reply already carries its Ethernet address, known
+  // before Wi-Fi drops. Tell the desktop app (preload listens for this)
+  // to switch the remembered hub to it straight away instead of waiting
+  // to lose the Wi-Fi address; its unreachable→rediscovery path covers
+  // the rest. A browser on the hub itself has no listener and does
+  // nothing, exactly as before.
+  function followHubToEthernet(ipv4) {
+    const host = String(ipv4 || "").trim();
+    if (!host || host === location.hostname) return;
+    window.dispatchEvent(new CustomEvent("melodious:hub-ethernet-address", {
+      detail: { host, port: Number(location.port) || 8080 },
+    }));
+  }
+
   async function applyWifiOff(wifiOff) {
     if (busy) return;
     const ok = await confirmDialog({
@@ -273,6 +287,7 @@ export function createEthernetView(section) {
     try {
       status = await api.setUsbEth({ wifiOff });
       snackbar(wifiOff ? "Wi-Fi turns off once the cable has worked for a minute." : "Wi-Fi stays on.");
+      if (wifiOff) await followHubToEthernet(status?.ipv4);
     } catch (error) {
       await confirmDialog({ title: "Couldn't change this", text: error.message || "The hub didn't change the setting.", confirmLabel: "OK", cancel: false });
     } finally {

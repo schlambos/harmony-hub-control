@@ -32,14 +32,26 @@ and a user reports the Harmony Elite works.**
 | Other remotes that pair with the hub | Expected to work, but not yet tested. Features that need a screen apply only to remotes that have one. To see which model a paired remote is, look up its `EquadID` and `SkinId` in [API.md](API.md#rf-remotes). |
 | Phones, tablets and computers | The web, Android and desktop apps. |
 
+### A remote on old firmware
+
+Melodious can't update a remote's firmware, and it has no step that applies a firmware file to a
+remote. With the cloud blocker on, the hub answers a remote's own update check with "no update", so
+a remote never receives a new version from the hub. Old firmware on a remote with a screen can stop
+its first sync; the Remotes page and the Setup Wizard say so when pairing stalls ("Melodious does not
+update remote firmware. Old remote firmware can stop the first sync, and only Logitech software can
+update it"). If your remote stays on its setup screen after the
+[pairing steps](SETUP_GUIDE.md#pairing-a-remote-with-a-screen-in-this-order) and
+[Remote setup diagnostics](ACTIVITIES_GUIDE.md#if-the-remote-says-place-remote-on-cradle-or-account-conflict),
+old firmware is one possible cause, and Melodious can't fix it for you.
+
 ### Remote and hub firmware files
 
-Melodious doesn't update a remote's firmware. If you need Logitech's official firmware files, for a
-remote or a hub, they are indexed at
+If you need Logitech's official firmware files, for a remote or a hub, they are indexed at
 [github.com/Ripthulhu/harmony-hub-firmware](https://github.com/Ripthulhu/harmony-hub-firmware), with
 links to Logitech's own download servers. Every remote with a screen (Touch, Ultimate, Ultimate One,
 Ultimate Home, Elite, 950) uses the same 4.15.330 file, SHA-256
-`9bc098744943e86d8b6ddbbd75633ca2bc05970eaa42787b81fa8aa6ef1ed652`.
+`9bc098744943e86d8b6ddbbd75633ca2bc05970eaa42787b81fa8aa6ef1ed652`. Melodious doesn't download or
+apply them for you.
 
 Two or more remotes of the same model (e.g. two Smart Controls) can share a hub: turn on
 **Settings → Experimental → Multiple remotes of one model** (or install with `--multi-remote on`).

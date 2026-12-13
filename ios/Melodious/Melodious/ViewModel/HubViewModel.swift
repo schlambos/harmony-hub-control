@@ -236,6 +236,37 @@ public final class HubViewModel: ObservableObject {
 
     @discardableResult
     public func connect(to endpoint: HubEndpoint) async -> Bool {
+        await connect(to: endpoint, allowRediscovery: true)
+    }
+
+    /// #563: when the saved address stops answering, rediscover the same
+    /// hub by Hub ID and reconnect to it at its new address.
+    private func rediscoverMovedHub(saved: HubEndpoint) async -> HubEndpoint? {
+        guard !saved.hubId.isEmpty, !saved.isSimulated else { return nil }
+        let found = await SubnetScanner.scanLocalNetwork(
+            restClient: restClient,
+            port: 8080,
+            extraCandidates: savedHubs,
+            includeLoopbackSimulator: true
+        )
+        var identified: [HubEndpoint] = []
+        for candidate in found {
+            var probe = candidate
+            if probe.hubId.isEmpty,
+               (candidate.host != saved.host || candidate.webUiPort != saved.webUiPort) {
+                probe.hubId = await restClient.fetchHubId(endpoint: candidate) ?? ""
+            }
+            identified.append(probe)
+        }
+        guard var moved = SavedHubStore.movedCandidate(
+            hubId: saved.hubId, saved: saved, candidates: identified
+        ) else { return nil }
+        moved.basicAuthHeader = saved.basicAuthHeader
+        return moved
+    }
+
+    @discardableResult
+    private func connect(to endpoint: HubEndpoint, allowRediscovery: Bool) async -> Bool {
         cancelActiveKeyInteraction()
         statePollTask?.cancel()
         hbusClient.disconnect()
@@ -290,6 +321,11 @@ public final class HubViewModel: ObservableObject {
             let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             self.connectionStatus = .unreachable(msg)
             self.showBanner(msg, isError: true)
+            if allowRediscovery,
+               let moved = await rediscoverMovedHub(saved: endpoint) {
+                self.showBanner("Hub moved to \(moved.host)", isError: false)
+                return await connect(to: moved, allowRediscovery: false)
+            }
             return false
         }
     }

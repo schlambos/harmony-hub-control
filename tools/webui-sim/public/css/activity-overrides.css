@@ -295,6 +295,11 @@
   background: var(--accent-hover) !important;
 }
 
+/* Shown only while a Save is blocked on missing-device references (#560). */
+#view-activities #activityRemoveMissingSave[hidden] {
+  display: none !important;
+}
+
 #view-activities button.ghost {
   background: transparent !important;
   border-color: transparent !important;

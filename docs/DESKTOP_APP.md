@@ -14,7 +14,9 @@ Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
 - **Catalog lookup.** In a device's Import codes sheet, the Logitech catalog
   tab gets Sign in, a brand and model search, a results list and Download.
   The downloaded package goes through the existing preview and
-  `/api/catalog-import`. No Python helper, no terminal, no file to copy.
+  `/api/catalog-import`. No Python helper, no terminal, no file to copy. It
+  depends on Logitech's servers, which can fail
+  ([what to do](DEVICES_AND_CODES_GUIDE.md#if-logitechs-catalog-is-unavailable)).
 - **User images.** **Settings → Logitech account → Sync user images from
   Logitech** downloads the activity icons and favorite channel logos that
   Logitech kept and sends them to the hub, which stays offline, so screen

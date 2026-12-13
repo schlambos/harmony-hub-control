@@ -39,6 +39,12 @@ You need:
   Many cables that came with phones or lights only carry power and can't
   talk to the hub. If the wizard can't see a hub that's plugged in, try a
   different cable first.
+- **Good power for the hub.** Use the hub's own power adapter, or a phone
+  charger, for everything except the USB steps of Path B. A hub powered from a
+  monitor's or laptop's USB port can restart in the middle of a save, or fail
+  to appear over USB after an erase. For the USB steps, plug the cable straight
+  into the computer, not through a monitor, dock or USB hub
+  ([details](INSTALL.md#power-the-hub-from-its-own-adapter)).
 - **Your Wi-Fi name and password, on a 2.4 GHz network.** Harmony Hubs
   can't join 5 GHz-only networks. Most home routers broadcast both bands,
   often under the same name.
@@ -271,10 +277,9 @@ For a new hub, do these three things:
 3. **Pair your remote.** Go to **Settings → Remotes** and click **Open
    pairing window**. On a Harmony Smart Control, hold **Menu** and **Mute**
    together for about 5 seconds. Other remotes use their own pairing steps.
-   For a **never-activated Harmony Ultimate**, place the remote on its
-   charging cradle before its first offline sync so
-   `setup.account?getProvisionInfo` succeeds (waking it near the hub isn't
-   enough on its own).
+   **A remote with a screen (Touch, Ultimate, Elite, 950) needs one more
+   thing after it pairs: its charging cradle. Follow
+   [the order below](#pairing-a-remote-with-a-screen-in-this-order).**
 
    ![Settings → Remotes → Pair a remote](screenshots/desktop/wizard/13-hub-pair-remote.png)
 
@@ -291,12 +296,52 @@ Settings… on Windows and Linux) installs it. It uses the key the wizard create
 your computer (`~/.ssh/harmony_owner_ed25519`, or
 `%USERPROFILE%\.ssh\harmony_owner_ed25519` on Windows), so keep that file.
 
+### Pairing a remote with a screen in this order
+
+> **A Touch, Ultimate, Elite or 950 does not finish setup just by pairing.**
+> After it pairs, it shows a screen such as **Set up remote using Harmony
+> app**, or a laptop with `myharmony.com` under it. Without Logitech's cloud
+> that screen is normal: the remote is waiting to take its setup from this
+> hub, and it only asks for it when it feels charger power arrive. Do these
+> steps in this order:
+>
+> 1. **Pair it** from **Settings → Remotes → Open pairing window**.
+> 2. **Hold Off for about 15 seconds** until the remote restarts.
+> 3. **Set it on its charging cradle, with the cradle powered, close to the
+>    hub**, and leave it there. A few seconds after it feels power, it asks
+>    the hub for its setup and syncs. If it was already on the cradle, lift it
+>    off first, then set it back, so it sees the power arrive.
+>
+> A **never-activated Harmony Ultimate** has to do step 3: waking it near the
+> hub isn't enough for its first sync (`setup.account?getProvisionInfo`
+> must succeed). A 950 stuck on the `myharmony.com` screen
+> ([#422](https://github.com/schlambos/harmony-hub-control/issues/422))
+> turned out to need the cradle.
+
+If nothing happens after a few minutes, power-cycle the hub, repeat steps 2
+and 3, and then watch **Settings → Remotes → Remote setup diagnostics**,
+which says where setup stops
+([ACTIVITIES_GUIDE.md](ACTIVITIES_GUIDE.md#if-the-remote-says-place-remote-on-cradle-or-account-conflict)).
+A remote that was set up on another hub needs a factory reset first
+([steps](ACTIVITIES_GUIDE.md#moving-a-remote-with-a-screen-to-a-new-hub)). A
+remote on very old firmware can also stall here, and Melodious can't update
+it ([COMPATIBILITY.md](COMPATIBILITY.md#a-remote-on-old-firmware)).
+
 ## Questions and troubleshooting
 
 **The wizard can't find my hub over USB.**
 Most often the cable only carries power. Try another micro-USB cable,
-plugged straight into the computer (not a USB hub or dock), and wait about 3
-minutes after plugging in before clicking **Find My Hub** again.
+plugged straight into the computer (not a monitor's USB port, a USB hub or a
+dock), and wait about 3 minutes after plugging in before clicking **Find My
+Hub** again.
+
+**The hub restarts while I save, or doesn't come back over USB after an
+erase.**
+Check how the hub is powered. A monitor's or laptop's USB port can't always
+give it enough power while it writes to its flash, so it restarts and the
+change is lost, or it never reappears over USB. Run it from its own power
+adapter or a phone charger, and for the USB steps plug it straight into the
+computer. See [Power the hub from its own adapter](INSTALL.md#power-the-hub-from-its-own-adapter).
 
 **My Wi-Fi network isn't in the list.**
 The hub only sees 2.4 GHz networks. If your router has separate 2.4 GHz

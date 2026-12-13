@@ -13,8 +13,7 @@ Some parts are less tested than others. Each one is labelled where it is describ
 - **Set up a hub with no Logitech at all.** The desktop app's Setup Wizard takes a hub that is
   new, factory reset, second-hand or already set up, provisions it locally, roots it and leaves it
   running Melodious, fully offline. No Logitech account, app or cloud, and no commands. Tested on
-  macOS and Windows with real hubs. On Linux: **Not fully tested, needs confirmation**. See the
-  [Setup Guide](SETUP_GUIDE.md).
+  macOS, Windows and Linux with real hubs. See the [Setup Guide](SETUP_GUIDE.md).
 - **Two remotes with screens at once.** Run a Touch and a 950, or two Ultimates, on one hub, kept in sync
   ([guide](TWO_SCREEN_REMOTES.md)).
 - **More remote settings.** The Home Control buttons on Companion, Elite and 950 remotes,
@@ -84,9 +83,8 @@ Some parts are less tested than others. Each one is labelled where it is describ
 
 ### Apps
 
-- **Desktop app for Windows** 10/11 x64, tested with a real hub, and Linux from source (**Not
-  fully tested, needs confirmation**). The Windows app is unsigned, so SmartScreen warns before the first launch
-  ([guide](DESKTOP_APP.md)).
+- **Desktop app for Windows** 10/11 x64, tested with a real hub, and Linux from source. The
+  Windows app is unsigned, so SmartScreen warns before the first launch ([guide](DESKTOP_APP.md)).
 - **iPhone and iPad app** (**experimental, sideload only**). It starts activities and works as a
   remote, with no editors. Install the `.ipa` with AltStore or SideStore, or build it in Xcode
   ([guide](IOS_APP.md)).
@@ -240,7 +238,7 @@ Your devices, activities, button assignments and settings are kept.
 | --- | --- |
 | Nintendo Switch 2 wake | Tested |
 | Desktop app and Setup Wizard on Windows | Tested |
-| Desktop app and Setup Wizard on Linux | Not fully tested, needs confirmation |
+| Desktop app and Setup Wizard on Linux | Tested |
 | LG webOS TVs over the network | Experimental |
 | `--turn-off` and `--turn-on` | Experimental |
 | Multi-remote | Experimental |

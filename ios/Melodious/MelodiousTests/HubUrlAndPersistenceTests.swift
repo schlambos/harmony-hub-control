@@ -122,4 +122,52 @@ final class HubUrlAndPersistenceTests: XCTestCase {
         XCTAssertTrue(reloadedStore.savedHubs.isEmpty)
         XCTAssertNil(reloadedStore.activeHub)
     }
+
+    // #563: a hub that moved from Wi-Fi to USB Ethernet has a new address
+    // but the same Hub ID. It must update its saved entry in place, a
+    // different hub must never be substituted for an offline one, and two
+    // hubs must stay two.
+    func testMovedHubIsRecognisedByHubIdAndUpdatesInPlace() {
+        let suiteName = "app.melodious.ios.tests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Could not create test UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = SavedHubStore(defaults: defaults)
+        let onWiFi = HubEndpoint(
+            name: "Living Room Hub", host: "192.168.2.132", webUiPort: 8080, hubId: "15984321"
+        )
+        let other = HubEndpoint(
+            name: "Bedroom Hub", host: "192.168.2.140", webUiPort: 8080, hubId: "20264150"
+        )
+        store.saveHub(onWiFi, setActive: true)
+        store.saveHub(other, setActive: false)
+
+        var onEthernet = onWiFi
+        onEthernet.host = "192.168.2.150"
+        store.saveHub(onEthernet, setActive: true)
+
+        XCTAssertEqual(store.savedHubs.count, 2, "the moved hub updates its entry, no duplicate")
+        XCTAssertEqual(store.activeHub?.host, "192.168.2.150")
+        XCTAssertEqual(store.savedHubs.first(where: { $0.hubId == "20264150" })?.host, "192.168.2.140")
+
+        let candidates = [
+            HubEndpoint(name: "Other", host: "192.168.2.140", webUiPort: 8080, hubId: "20264150"),
+            HubEndpoint(name: "Moved", host: "192.168.2.160", webUiPort: 8080, hubId: "15984321"),
+        ]
+        XCTAssertEqual(
+            SavedHubStore.movedCandidate(hubId: onWiFi.hubId, saved: onWiFi, candidates: candidates)?.host,
+            "192.168.2.160"
+        )
+        XCTAssertNil(
+            SavedHubStore.movedCandidate(hubId: onWiFi.hubId, saved: onWiFi, candidates: [candidates[0]]),
+            "an offline hub is never replaced by another hub"
+        )
+        XCTAssertNil(
+            SavedHubStore.movedCandidate(hubId: "", saved: onWiFi, candidates: candidates),
+            "no Hub ID, no guessing"
+        )
+    }
 }

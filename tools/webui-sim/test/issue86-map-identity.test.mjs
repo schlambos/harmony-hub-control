@@ -68,6 +68,12 @@ function cleanFixture() {
       }
     }
   }
+  // Whole device maps for absent devices are curated out of the fixture
+  // here (#560): the editor no longer deletes them in reconcile — Save
+  // lists them and only the confirmed removal strips them.
+  base.mapList.ButtonMaps = base.mapList.ButtonMaps.filter(
+    (m) => m["DeviceId-"] == null || devIds.has(String(m["DeviceId-"])),
+  );
   const api = createEditor(base);
   api.reconcileActivityMaps();
   api.validateGraph();
