@@ -1415,6 +1415,28 @@ test("Advanced editor under the desktop CSP (#560)", { timeout: 240_000 }, async
       return s.top >= 0 && s.bottom <= innerHeight && Math.abs(s.top - b.top) < 120;
     });
 
+    // 0. #546: nothing overflows sideways at phone, tablet and desktop widths
+    // (scrollWidth <= clientWidth for the page and every element, on every tab).
+    for (const width of [320, 390, 768, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      for (const tab of ["setup", "buttons", "groups", "json"]) {
+        await page.click(`.ae-tabs [data-tab=${tab}]`);
+        const over = await page.evaluate(() => {
+          const out = [];
+          const doc = document.documentElement;
+          if (doc.scrollWidth > doc.clientWidth) out.push(`page ${doc.scrollWidth} > ${doc.clientWidth}`);
+          for (const el of document.querySelectorAll("#view-activities *")) {
+            if (!el.clientWidth || ["auto", "scroll"].includes(getComputedStyle(el).overflowX)) continue;
+            if (el.scrollWidth > el.clientWidth + 1) out.push(`${el.tagName.toLowerCase()}.${el.className} ${el.scrollWidth} > ${el.clientWidth}`);
+          }
+          return out;
+        });
+        assert.deepEqual(over, [], `${width} px, ${tab} tab`);
+      }
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.click(".ae-tabs [data-tab=setup]");
+
     // 1. Blocked Save: the reason is next to the button, nothing reached the hub.
     assert.match(await save(), /Can't save yet: .*a device the hub no longer has/);
     assert.equal(await statusBesideSave(), true, "the reason is beside Save, in view");
