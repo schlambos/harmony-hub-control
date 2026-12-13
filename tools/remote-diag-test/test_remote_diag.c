@@ -218,6 +218,9 @@ static void test_filter(void) {
         {"luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 13 ] [ cmd: harmony.automation?getstate ]", 0},
         {"wpa_supplicant[75]: WPA: Group rekeying completed with 02:00:5e:10:20:30 [GTK=CCMP]", 0},
         {"luaworks[326]: w.system [N]: codex time sync: clock within 2 s of pool.ntp.org", 0},
+        /* #525: an OOM kill is why a hub restarted, and the capture keeps it. */
+        {"kernel: Out of memory: Killed process 469 (lua) total-vm:10432kB, anon-rss:6200kB", 1},
+        {"kernel: oom-kill:constraint=CONSTRAINT_NONE,task=lua,pid=469,uid=0", 1},
         {"hal[342]: hot_send_data: HOT >TX sending type=489", 0},
         {"kernel: perf. counters reset", 0},
         {"", 0},
@@ -329,7 +332,14 @@ static void test_verdicts_from_logs(void) {
         {"stopped_before_sync.log", RDIAG_CAP_DONE, RDIAG_V_STOPPED_BEFORE_SYNC, "1 link loss right around then"},
         {"stopped_before_sync.log", RDIAG_CAP_RUNNING, RDIAG_V_WAITING_FOR_SYNC, NULL},
         {"account_conflict_custom_discovery.log", RDIAG_CAP_DONE, RDIAG_V_ACCOUNT_CONFLICT, "discovery server is not the stock address"},
-        {"account_conflict_absent.log", RDIAG_CAP_DONE, RDIAG_V_ACCOUNT_CONFLICT, "refused the remote's state request with error 500"},
+        {"digest_refused_500.log", RDIAG_CAP_DONE, RDIAG_V_HUB_STATE_INVALID, "refused the remote's state request with error 500"},
+        {"unchanged_304.log", RDIAG_CAP_DONE, RDIAG_V_UNCHANGED_NO_SYNC, "\"not changed\" (304)"},
+        {"unchanged_304.log", RDIAG_CAP_RUNNING, RDIAG_V_WAITING_FOR_SYNC, NULL},
+        /* #525 as reported: a 304 must not become an account conflict. */
+        {"issue525-first-195914.log", RDIAG_CAP_DONE, RDIAG_V_STOPPED_BEFORE_SYNC, "did not start to sync"},
+        {"issue525-post-remote-reboot.log", RDIAG_CAP_DONE, RDIAG_V_NEVER_ASKED, "no request from the remote"},
+        {"issue525-post-hub-reboot.log", RDIAG_CAP_DONE, RDIAG_V_STOPPED_BEFORE_SYNC, "did not start to sync"},
+        {"issue525-post-all-reboot.log", RDIAG_CAP_DONE, RDIAG_V_UNCHANGED_NO_SYNC, "\"not changed\" (304)"},
         {"account_conflict_mode_account.log", RDIAG_CAP_DONE, RDIAG_V_ACCOUNT_CONFLICT, "no account id"},
         {"account_conflict_mode_account.log", RDIAG_CAP_RUNNING, RDIAG_V_ACCOUNT_CONFLICT, "text \"3\""},
         {"setup_incomplete.log", RDIAG_CAP_DONE, RDIAG_V_HUB_STATE_INVALID, "setup is not complete"},
@@ -488,6 +498,88 @@ static void test_scanner(void) {
         "setup session note: %s", e.session_reason);
 }
 
+/* #525: a 304 (or any answer with no digest body) is "nothing changed",
+   never an account conflict; only a digest actually sent whose fields
+   differ is a conflict, and a refusal is a hub fault. */
+static void test_digest_verdicts(void) {
+    struct rdiag_static s;
+    struct rdiag_events e;
+    struct rdiag_verdict v;
+    good_static(&s);
+
+    /* A 304 travelling with an earlier good digest: no conflict, and once a
+       real digest was sent the "told nothing changed" case no longer holds. */
+    rdiag_diagnose_text(
+        "codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200\n"
+        "codexactivity: statedigest ltcp digest=absent replyCode=304\n"
+        "codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=stock isSetupComplete=true replyCode=200\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_STOPPED_BEFORE_SYNC) == 0, "304 then a good digest: %s (%s)", v.code, v.detail);
+    CHECK(e.digest_present && !e.digest_unchanged && e.digest_reply == 200, "scanner tracks the last answer");
+
+    /* A differing digest actually sent stays a conflict even if a 304 follows. */
+    rdiag_diagnose_text(
+        "codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200\n"
+        "codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=custom isSetupComplete=true replyCode=200\n"
+        "codexactivity: statedigest ltcp digest=absent replyCode=304\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_ACCOUNT_CONFLICT) == 0, "sent differing digest then 304: %s (%s)", v.code, v.detail);
+    CHECK(e.digest_present && e.digest_unchanged, "both the sent digest and the later 304 are tracked");
+
+    /* No body and no code: still never a conflict. */
+    rdiag_diagnose_text(
+        "codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200\n"
+        "codexactivity: statedigest ltcp digest=absent replyCode=none\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_STOPPED_BEFORE_SYNC) == 0, "absent with no code: %s (%s)", v.code, v.detail);
+
+    /* A refused state request is a hub fault, with no reset advice. */
+    rdiag_diagnose_text(
+        "codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200\n"
+        "codexactivity: statedigest ltcp digest=absent replyCode=500\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_HUB_STATE_INVALID) == 0, "refused digest: %s (%s)", v.code, v.detail);
+    CHECK(!has(v.detail, "Factory reset"), "a refused digest must not advise a factory reset: %s", v.detail);
+
+    /* A 304 followed by a finished sync is a finished sync. */
+    rdiag_diagnose_text(
+        "codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200\n"
+        "codexactivity: statedigest ltcp digest=absent replyCode=304\n"
+        "codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=stock isSetupComplete=true replyCode=200\n"
+        "codex offline guard served local resource ActivityList\n"
+        "codex offline guard acknowledged local-only sync setup.sync?end\n",
+        &s, RDIAG_CAP_DONE, &e, &v);
+    CHECK(strcmp(v.code, RDIAG_V_COMPLETED) == 0, "304 then a finished sync: %s (%s)", v.code, v.detail);
+}
+
+static void test_hubinfo_parsers(void) {
+    struct rdiag_hubinfo h;
+    rdiag_hubinfo_init(&h);
+    CHECK(h.uptime_seconds == -1 && h.mem_total_kb == -1 && h.mem_free_kb == -1 && h.mem_available_kb == -1,
+        "hubinfo starts unknown");
+    CHECK(!rdiag_hub_restarted_recently(&h), "unknown uptime is not a recent restart");
+    rdiag_uptime_parse("253.45 901.10\n", &h);
+    CHECK(h.uptime_seconds == 253, "uptime seconds: %ld", h.uptime_seconds);
+    CHECK(rdiag_hub_restarted_recently(&h), "4 minutes up is a recent restart");
+    rdiag_uptime_parse("garbage\n", &h);
+    CHECK(h.uptime_seconds == 253, "garbage does not clear a known uptime");
+    rdiag_uptime_parse("90061.00 1.00\n", &h);
+    CHECK(h.uptime_seconds == 90061 && !rdiag_hub_restarted_recently(&h), "a day up is not recent: %ld", h.uptime_seconds);
+    rdiag_uptime_parse(NULL, &h);
+    CHECK(h.uptime_seconds == 90061, "NULL uptime is ignored");
+
+    rdiag_meminfo_parse("MemTotal:       32768 kB\nMemFree:         9216 kB\nMemAvailable:   12288 kB\nBuffers: 1 kB\n", &h);
+    CHECK(h.mem_total_kb == 32768 && h.mem_free_kb == 9216 && h.mem_available_kb == 12288,
+        "meminfo: %ld %ld %ld", h.mem_total_kb, h.mem_free_kb, h.mem_available_kb);
+    /* An old kernel without MemAvailable leaves it unknown, not zero. */
+    rdiag_hubinfo_init(&h);
+    rdiag_meminfo_parse("MemTotal: 32768 kB\nMemFree: 9216 kB\n", &h);
+    CHECK(h.mem_available_kb == -1 && h.mem_free_kb == 9216, "no MemAvailable stays unknown");
+    rdiag_meminfo_parse(NULL, &h);
+    rdiag_meminfo_parse("nothing here\n", &h);
+    CHECK(h.mem_total_kb == 32768, "garbage meminfo is ignored");
+}
+
 static void test_request_parser(void) {
     int action, restart;
     CHECK(rdiag_parse_request("{\"action\":\"start\"}", &action, &restart) == 0 && action == 1 && restart == 0, "start");
@@ -512,6 +604,8 @@ int main(void) {
     test_verdicts_from_saved_state();
     test_precedence();
     test_scanner();
+    test_digest_verdicts();
+    test_hubinfo_parsers();
     test_request_parser();
     printf("remote diagnostics logic: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

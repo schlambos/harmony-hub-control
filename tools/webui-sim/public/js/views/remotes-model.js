@@ -158,6 +158,12 @@ export function firstSyncGuidance(outcome, snapshot) {
         title: "The remote has not asked yet",
         text: `Make sure the cradle has power and the remote is close to the hub. Hold Off for about 15 seconds to restart the remote, then set it back on the cradle. ${REMOTE_FIRMWARE_NOTE}`,
       };
+    case "unchanged_no_sync":
+      return {
+        kind: "next",
+        title: "The remote thinks it is already up to date",
+        text: `The hub told the remote nothing had changed, so it fetched nothing. Change the background again (or save the activities again), then put the remote back on its cradle near the hub and let it sync. Do not factory reset the remote for this. ${REMOTE_FIRMWARE_NOTE}`,
+      };
     case "stopped_before_sync":
     case "sync_unfinished":
       return {
@@ -826,6 +832,7 @@ const VERDICT_TONES = {
   completed: "ok",
   never_asked: "warn",
   stopped_before_sync: "warn",
+  unchanged_no_sync: "warn",
   sync_unfinished: "warn",
   no_screen_remote: "warn",
   account_conflict: "error",
@@ -1000,6 +1007,44 @@ export function diagnosticsReportFilename(now = new Date()) {
   return `melodious-remote-setup-${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}.txt`;
 }
 
+function hubUptimeText(seconds) {
+  const s = Math.floor(seconds);
+  if (s < 60) return plural(s, "second", "seconds");
+  const m = Math.floor(s / 60);
+  if (m < 60) return plural(m, "minute", "minutes");
+  const h = Math.floor(m / 60);
+  if (h < 24) return m % 60 ? `${plural(h, "hour", "hours")} ${plural(m % 60, "minute", "minutes")}` : plural(h, "hour", "hours");
+  const d = Math.floor(h / 24);
+  return h % 24 ? `${plural(d, "day", "days")} ${plural(h % 24, "hour", "hours")}` : plural(d, "day", "days");
+}
+
+/* The hub's own lines for the report (#525): how long it has been up and how
+   much memory it has. A hub that restarted minutes ago shows a clock at
+   Jan 1 in the log and a remote that stopped; say so plainly. Empty when the
+   hub sent nothing (an older hub). Ends with a blank line when it has lines. */
+function hubReportLines(hub) {
+  if (!hub || typeof hub !== "object") return [];
+  const lines = [];
+  const up = Number(hub.uptimeSeconds);
+  if (Number.isFinite(up) && up >= 0) {
+    const text = hubUptimeText(up);
+    lines.push(hub.restartedRecently
+      ? `Hub uptime: ${text} (the hub restarted about ${text} ago)`
+      : `Hub uptime: ${text}`);
+  }
+  const available = Number(hub.memAvailableKb);
+  const free = Number(hub.memFreeKb);
+  const freeKb = Number.isFinite(available) && available >= 0 ? available : free;
+  const totalKb = Number(hub.memTotalKb);
+  if (Number.isFinite(freeKb) && freeKb >= 0) {
+    const freeMb = Math.round(freeKb / 1024);
+    lines.push(Number.isFinite(totalKb) && totalKb > 0
+      ? `Hub memory free: ${freeMb} MB of ${Math.round(totalKb / 1024)} MB`
+      : `Hub memory free: ${freeMb} MB`);
+  }
+  return lines.length ? [...lines, ""] : [];
+}
+
 /**
  * The file to attach to a GitHub issue: { filename, text }. Plain text with
  * the hub version and firmware, the instant checks, the verdict and the
@@ -1018,6 +1063,7 @@ export function buildDiagnosticsReport(snapshot, { now = new Date() } = {}) {
     `Melodious on the hub: ${maskLine(snapshot?.melodious ?? "unknown")}`,
     `Hub firmware: ${maskLine(snapshot?.firmware ?? "unknown")}`,
     "",
+    ...hubReportLines(snapshot?.hub),
     `Verdict: ${verdict ? verdict.title : "none"}${verdict ? ` (${verdict.code})` : ""}`,
   ];
   if (verdict?.detail) out.push(maskLine(verdict.detail));

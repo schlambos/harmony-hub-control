@@ -595,6 +595,7 @@ describe("diagnosticsVerdict", () => {
     completed: "ok",
     never_asked: "warn",
     stopped_before_sync: "warn",
+    unchanged_no_sync: "warn",
     sync_unfinished: "warn",
     no_screen_remote: "warn",
     account_conflict: "error",
@@ -772,6 +773,23 @@ describe("buildDiagnosticsReport", () => {
     const { text } = buildDiagnosticsReport({}, { now });
     assert.match(text, /Melodious on the hub: unknown/);
     assert.match(text, /No capture/);
+  });
+  it("shows the hub uptime and free memory, flagging a recent restart (#525)", () => {
+    const recent = diagSnapshot({
+      hub: { uptimeSeconds: 253, memTotalKb: 32768, memFreeKb: 9216, memAvailableKb: 12288, restartedRecently: true },
+    });
+    assert.match(buildDiagnosticsReport(recent, { now }).text,
+      /Hub uptime: 4 minutes \(the hub restarted about 4 minutes ago\)\nHub memory free: 12 MB of 32 MB\n/);
+    const settled = diagSnapshot({
+      hub: { uptimeSeconds: 90061, memTotalKb: 32768, memFreeKb: 9216, memAvailableKb: -1, restartedRecently: false },
+    });
+    assert.match(buildDiagnosticsReport(settled, { now }).text,
+      /Hub uptime: 1 day 1 hour\nHub memory free: 9 MB of 32 MB\n/);
+    assert.doesNotMatch(buildDiagnosticsReport(diagSnapshot(), { now }).text, /Hub uptime:/);
+    const unknown = diagSnapshot({
+      hub: { uptimeSeconds: -1, memTotalKb: -1, memFreeKb: -1, memAvailableKb: -1, restartedRecently: false },
+    });
+    assert.doesNotMatch(buildDiagnosticsReport(unknown, { now }).text, /Hub (uptime|memory)/);
   });
   it("names the file for the UTC time it was made", () => {
     assert.equal(diagnosticsReportFilename(new Date(Date.UTC(2027, 0, 2, 3, 4, 5))), "melodious-remote-setup-20270102-030405.txt");

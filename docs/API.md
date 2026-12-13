@@ -1771,13 +1771,19 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/remotes/diagnostics" -Method Post `
   `lines`: the kept lines, masked a second time on the way out.
 - `verdict.code` is one of `ready`, `no_screen_remote`, `hub_state_invalid`
   (setup mode not the number 3, setup complete flag not set, `Context` missing
-  or not in the index, setup session not type 0), `waiting`, `waiting_for_sync`,
+  or not in the index, setup session not type 0, or the hub refused the
+  remote's state request), `waiting`, `waiting_for_sync`,
   `syncing`, `never_asked`, `stopped_before_sync`, `account_conflict`
-  (the live `statedigest` answer was missing, refused, had another mode, no
+  (a `statedigest` the hub actually sent had another mode, no
   account id or a custom discovery server, which makes the remote show "An
   account conflict between your Harmony Remote and hub has been detected"),
-  `fetch_failed`, `sync_unfinished` and `completed`. `title` and `detail` are
-  the words to show.
+  `unchanged_no_sync` (the hub's last state answer was 304, "not changed", and
+  the remote fetched nothing after it), `fetch_failed`, `sync_unfinished` and
+  `completed`. `title` and `detail` are the words to show. A 304 (or any state
+  answer with no digest body) is never `account_conflict`.
+- `hub` carries `uptimeSeconds`, `memTotalKb`, `memFreeKb`, `memAvailableKb`
+  (-1 where a value could not be read) and `restartedRecently` (up under an
+  hour), so a report shows a hub that restarted minutes ago plainly.
 
 ### Remote background
 
