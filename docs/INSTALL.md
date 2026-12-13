@@ -13,6 +13,7 @@ for the desktop Setup Wizard, see [SETUP_GUIDE.md](SETUP_GUIDE.md).
 | SSH key | The root tool's private key, `harmony_owner_*`, in `~/.ssh` (`%USERPROFILE%\.ssh` on Windows). A hub rooted with a different tool (the standalone harmony-hub-root, harmony-ng) holds that tool's key in its `authorized_keys` instead: pass it with `--key-path` (PowerShell: `-KeyPath`). If ssh answers `Permission denied (publickey)`, that mismatch is why. |
 | Hub ID | The numeric Hub ID the root tool prints. Don't guess it: Melodious sends it with every command to the hub's engine. |
 | Free flash | About 1.6 MB of the hub's 5 MB data flash for the first install, or about 1.2 MB when the root tool's Dropbear can be reused. Each later web app update needs about 0.65 MB free (the first one that adds BusyBox, about 0.25 MB more). The installer measures it and stops before writing anything if there isn't enough (see [If the hub's flash is full](#if-the-hubs-flash-is-full)). |
+| Power | The hub's own power adapter, or a phone charger. Not a monitor's or laptop's USB port: a hub on weak USB power can restart in the middle of a save or an install ([details](#power-the-hub-from-its-own-adapter)). |
 | Install computer | Windows with PowerShell, Linux or macOS with Python 3.10 or newer, or a Docker or Unraid host. The installer needs only `ssh`, not `scp` or `sftp`. |
 | Network | A trusted home network. The web app is plain HTTP. During rooting and the first install the computer needs internet once: Melodious downloads its Dropbear SSH server (about 0.5 MB) from the same GitHub release, checks it against a pinned SHA-256, and streams it straight to the hub. It is never saved on this computer ([ANTIVIRUS.md](ANTIVIRUS.md)). Offline, pass a local copy with `--dropbearmulti <file>` (`-DropbearMulti` in PowerShell). |
 
@@ -311,6 +312,32 @@ These two look like a dead hub and usually aren't.
   the blocker is on, by design. The hub's clock sync has the same
   shape: point it at a time server on your own network in
   **System → Custom NTP server** if the defaults can't be reached.
+
+## Power the hub from its own adapter
+
+The hub's micro-USB port is also its power input. A monitor's USB port, a
+laptop's USB port or an unpowered USB hub can't always give it enough power
+for what it does while Melodious saves or installs, because it writes to its
+flash then. What users have seen:
+
+- **The hub restarts about 20 seconds after Save, and the old setting is back
+  when it returns** (#450). The hub was plugged into a laptop. On its own
+  adapter the same save held.
+- **The hub doesn't show up over USB after an erase, or its light flashes
+  once every 20 to 30 seconds instead of blinking fast** (#444, a hub on a
+  monitor's USB hub). That pattern looks like a hub that starts, loses power
+  and starts again. The cause there is not confirmed.
+
+What to do:
+
+- Run the hub from **its own power adapter, or any 5 V phone charger**, in
+  everyday use and for every Wi-Fi install or update.
+- During the USB steps of the Setup Wizard the cable has to carry data, so the
+  hub is plugged into the computer. Use a data cable and plug it **straight
+  into a port on the computer**, not through a monitor, a dock or a USB hub.
+  When setup finishes, move the hub back to its adapter.
+- If the hub restarted during a save, plug it into its adapter and save
+  again. A save cut off by a restart leaves the previous setting in place.
 
 ## Turn Melodious off and on
 

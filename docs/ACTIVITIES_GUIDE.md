@@ -558,6 +558,11 @@ normally add these on their own; the button is the manual fallback.
 
 #### If the remote says "Place remote on cradle" or "account conflict"
 
+Start with the normal order for a new remote with a screen: pair it, hold
+**Off** for about 15 seconds to restart it, then set it on its powered
+cradle near the hub ([SETUP_GUIDE.md](SETUP_GUIDE.md#pairing-a-remote-with-a-screen-in-this-order)).
+The rest of this section is for when that doesn't work.
+
 A screen remote that was set up on another hub, or that has never
 finished its first sync with this one, can pair over the radio and
 then refuse to go further. Depending on the model it sits on **Place
@@ -653,7 +658,10 @@ to ramp while held.
 Wait for a clear save confirmation. If another client edited the setup,
 reopen the latest version and retry your changes. If starting is refused
 only at certain times, inspect **Time restrictions** and the hub's time
-zone. Do not reset/reinstall the hub to solve a button map or timing issue.
+zone. If the hub restarts about 20 seconds after Save and the old setting comes
+back, check its power: a monitor's or laptop's USB port can't always feed it
+while it writes ([INSTALL.md](INSTALL.md#power-the-hub-from-its-own-adapter)).
+Do not reset/reinstall the hub to solve a button map or timing issue.
 
 When everything works, take a new backup and keep a note of the working
 input choices. Your activity is ready for everyday use.
