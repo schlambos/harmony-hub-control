@@ -82,7 +82,7 @@ fi
 
 ssh_run() { # $1 name (for known_hosts), $2 command
     ssh -n -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes \
-        -o ConnectTimeout=10 -o StrictHostKeyChecking=no \
+        -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile="$HERE/work/$1/known_hosts" \
         root@127.0.0.1 "$2" 2>/dev/null
 }
@@ -116,6 +116,40 @@ stop_vm() {
         sh "$HERE/run.sh" --stop --name "$1" >/dev/null 2>&1 || true
 }
 
+memfree_kb() { # $1 name
+    ssh_run "$1" 'cat /proc/meminfo' 2>/dev/null | awk '/^MemFree:/ {print $2+0}'
+}
+
+# (Ballast-holder and oom_adj variants were measured and abandoned:
+# holders starve TCG reclaim; see README/replay evidence.)
+
+
+usable_kb() { # $1 name; installer-measured usable RAM, kB
+    ssh_run "$1" 'cat /proc/meminfo' 2>/dev/null \
+        | awk '/^MemFree:|^Inactive\(file\):|^SReclaimable:/ {s+=$2} END {print s+0}'
+}
+
+settle_ram() { # $1 name; wait until usable RAM is range-stable (engine warm+idle)
+    # boot_vm returns at first web answer; the engine keeps loading for
+    # ~90 s after that (usable RAM falls from ~14000 to ~4500 kB at
+    # --ram 32 as anon pages replace cache), and short-lived tasks can
+    # still move it afterwards. Require the sum to stay within a
+    # 768 kB band over 60 s before trusting a measurement.
+    sleep 90
+    _lo=999999999; _hi=0; _w=0; _prev=$(usable_kb "$1")
+    while [ "$_w" -lt 18 ]; do
+        sleep 10
+        _cur=$(usable_kb "$1")
+        case "$_cur" in ''|*[!0-9]*) break ;; esac
+        [ "$_cur" -lt "$_lo" ] && _lo=$_cur
+        [ "$_cur" -gt "$_hi" ] && _hi=$_cur
+        _prev=$_cur
+        [ $((_hi - _lo)) -le 768 ] && [ "$_w" -ge 5 ] && break
+        if [ $((_hi - _lo)) -gt 768 ]; then _lo=$_cur; _hi=$_cur; _w=0; else _w=$((_w + 1)); fi
+    done
+    echo "settled usable RAM on $1: ${_prev} kB (band $((_hi - _lo)) kB)"
+}
+
 run_installer() { # $1 zipdir-with-installer, $2 logfile, rest: extra flags
     _inst=$(ls "$1"/*/install_webui.py 2>/dev/null | head -n 1)
     [ -n "$_inst" ] || return 9
@@ -125,6 +159,10 @@ run_installer() { # $1 zipdir-with-installer, $2 logfile, rest: extra flags
 }
 
 result() { echo "REPLAY $1 $2 $3"; }
+
+# RAM calibration lives in run.sh (mem= mapping for --ram 32,
+# matching #453/#502 installer-measured usable RAM); there are
+# no holder processes to calibrate here. See run.sh and README.
 
 # --- rc1 breadcrumb: wc trim failure -----------------------------------------
 replay_breadcrumb() {
@@ -157,20 +195,36 @@ replay_breadcrumb() {
     ssh_run "$NAME" '/var/volatile/codex_breadcrumb.sh flush' >/dev/null 2>&1 || true
     AFTER_RC3=$(ssh_run "$NAME" 'ls -l /data/codex/last-boot.log | awk "{print \$5}"')
     stop_vm "$NAME"
-    if [ -n "$BEFORE" ] && [ "$BEFORE" -gt 32768 ] && [ "${AFTER_RC1:-0}" -ge "$BEFORE" ] \
+    WC_RC=$(echo "$WC_OUT" | sed -n 's/^rc=//p' | tail -n 1)
+    # REPRODUCED only on the actual failure chain: wc itself fails on the
+    # stock hub (no wc applet), the rc1 flush then leaves the oversized
+    # file untrimmed, and the rc3 flush (ls -l sizing) trims the same file.
+    if [ -n "$WC_RC" ] && [ "$WC_RC" != "0" ] \
+        && [ -n "$BEFORE" ] && [ "$BEFORE" -gt 32768 ] && [ "${AFTER_RC1:-0}" -ge "$BEFORE" ] \
         && [ -n "$AFTER_RC3" ] && [ "$AFTER_RC3" -le 32768 ]; then
-        result breadcrumb-rc1 REPRODUCED "wc=$(echo "$WC_OUT" | head -n 1) size before=$BEFORE after-rc1=$AFTER_RC1 after-rc3=$AFTER_RC3 (cap 32768)"
+        result breadcrumb-rc1 REPRODUCED "wc_rc=$WC_RC ($(echo "$WC_OUT" | head -n 1)) size before=$BEFORE after-rc1=$AFTER_RC1 after-rc3=$AFTER_RC3 (cap 32768)"
     else
-        result breadcrumb-rc1 NOT-REPRODUCED "wc=$(echo "$WC_OUT" | head -n 1) before=$BEFORE after-rc1=$AFTER_RC1 after-rc3=$AFTER_RC3"
+        result breadcrumb-rc1 NOT-REPRODUCED "wc_rc=${WC_RC:-?} ($(echo "$WC_OUT" | head -n 1)) before=$BEFORE after-rc1=$AFTER_RC1 after-rc3=$AFTER_RC3"
     fi
 }
 
-# --- rc2 at Hub 1 fill: #452 ENOSPC + Dropbear links afterwards --------------
+# --- rc2 at #452 fill: ENOSPC mid-install + Dropbear links afterwards -------
+# #452 was measured on a real hub whose writes failed with ~106 KiB still
+# reported free. The dump's own fill (1268 KiB free) is NOT that condition:
+# at dump fill the rc2 sequential install legitimately fits (prune credit
+# plus tier-2 growth-only steps), so booting the dump as-is proved
+# nothing. Fill /data with incompressible filler to ~106 KiB free first
+# (the lowflash.sh loop). The VM's MTD/jffs2 matches the real geometry
+# (64 KiB erase blocks, 5120 KiB data — the guest's /proc/mtd, and the
+# same jffs2 config as the stock kernel), so at #452's fill rc2 must run
+# out of flash mid-install exactly as on the real hub.
 replay_rc2_enospc() {
     NAME=replay-rc2
     RC2_ZIP=$(zip_for rc2) || { result rc2-enospc SKIP "rc2 zip not found"; return; }
     extract_zip "$RC2_ZIP" "$HERE/work/zips/rc2" || { result rc2-enospc SKIP "rc2 extract failed"; return; }
     boot_vm "$NAME" 64 || { result rc2-enospc FAIL "boot failed"; stop_vm "$NAME"; return; }
+    FREE_DUMP=$(ssh_run "$NAME" '/data/codex/bin/busybox-extra df /data 2>/dev/null | awk "NR==2{print \$4}"')
+    ssh_run "$NAME" 'BB=/data/codex/bin/busybox-extra; i=0; while :; do a=$($BB df /data | awk "NR==2 {print \$4}"); [ "$a" -le 106 ] && break; i=$((i + 1)); [ $i -gt 30 ] && break; n=$(( (a - 106) * 9 / 10 )); [ $n -lt 1 ] && n=1; $BB dd if=/dev/urandom of=/data/filler.$i bs=1024 count=$n 2>/dev/null; done' >/dev/null 2>&1
     FREE_BEFORE=$(ssh_run "$NAME" '/data/codex/bin/busybox-extra df /data 2>/dev/null | awk "NR==2{print \$4}"')
     LINKS_BEFORE=$(ssh_run "$NAME" 'ls -l /data/codex/bin/dropbear /data/codex/bin/dropbearkey /usr/sbin/dropbear 2>&1' | tr '\n' ';')
     run_installer "$HERE/work/zips/rc2" "$HERE/work/$NAME/install-rc2.log" >/dev/null
@@ -179,11 +233,16 @@ replay_rc2_enospc() {
     SSH_AFTER=$(ssh_run "$NAME" 'echo ssh-ok' 2>&1)
     FREE_AFTER=$(ssh_run "$NAME" '/data/codex/bin/busybox-extra df /data 2>/dev/null | awk "NR==2{print \$4}"')
     ENOSPC=$(grep -c 'No space left' "$HERE/work/$NAME/install-rc2.log" 2>/dev/null || echo 0)
+    VERDICT=$(grep -o '^verdict=[^ ]*' "$HERE/work/$NAME/install-rc2.log" 2>/dev/null | tail -n 1 | cut -d= -f2)
     stop_vm "$NAME"
-    if [ "$ENOSPC" -gt 0 ]; then
-        result rc2-enospc REPRODUCED "installer rc=$INST_RC enospc-lines=$ENOSPC free/data(1K) before=$FREE_BEFORE after=$FREE_AFTER ssh-after=[$SSH_AFTER] links-after=[$LINKS_AFTER]"
+    # REPRODUCED only on the #452 failure itself: the installer started
+    # (preflight ALLOWED, as on the real hub), hit ENOSPC writing a new
+    # copy, and exited non-zero. An ENOSPC line inside an otherwise
+    # successful install, or a clean preflight refusal, is not it.
+    if [ "$ENOSPC" -gt 0 ] && [ "$INST_RC" -ne 0 ] && [ "$VERDICT" = "ALLOWED" ]; then
+        result rc2-enospc REPRODUCED "installer rc=$INST_RC verdict=$VERDICT enospc-lines=$ENOSPC free/data(1K) dump=$FREE_DUMP filled=$FREE_BEFORE after=$FREE_AFTER ssh-after=[$SSH_AFTER] links-after=[$LINKS_AFTER]"
     else
-        result rc2-enospc NOT-REPRODUCED "installer rc=$INST_RC enospc-lines=$ENOSPC free/data(1K) before=$FREE_BEFORE after=$FREE_AFTER ssh-after=[$SSH_AFTER] links-before=[$LINKS_BEFORE] links-after=[$LINKS_AFTER]"
+        result rc2-enospc NOT-REPRODUCED "installer rc=$INST_RC verdict=${VERDICT:-?} enospc-lines=$ENOSPC free/data(1K) dump=$FREE_DUMP filled=$FREE_BEFORE after=$FREE_AFTER ssh-after=[$SSH_AFTER] links-before=[$LINKS_BEFORE] links-after=[$LINKS_AFTER]"
     fi
 }
 
@@ -195,24 +254,34 @@ replay_rc2_ram32() {
     extract_zip "$RC2_ZIP" "$HERE/work/zips/rc2" || { result rc2-ram32 SKIP "rc2 extract failed"; }
     extract_zip "$RC3_ZIP" "$HERE/work/zips/rc3" || { result rc3-ram32 SKIP "rc3 extract failed"; }
     boot_vm "$NAME" 32 || { result rc2-ram32 FAIL "boot failed"; stop_vm "$NAME"; return; }
-    MEMFREE=$(ssh_run "$NAME" 'grep MemFree /proc/meminfo' | awk '{print $2}')
+    SETTLE_LOG=$(settle_ram "$NAME" 2>&1)
+    MEMINFO=$(ssh_run "$NAME" 'cat /proc/meminfo' 2>/dev/null | grep -E 'MemTotal|MemFree|Inactive\(file\)|SReclaimable' | tr '\n' ' ' | sed 's/  */ /g')
+    MEMFREE=$(ssh_run "$NAME" 'cat /proc/meminfo' 2>/dev/null | awk '/^MemFree:/ {print $2}')
     PRELOG="$HERE/work/$NAME/preflight-rc2.log"
     _inst=$(ls "$HERE"/work/zips/rc2/*/install_webui.py | head -n 1)
     python3 "$_inst" --hub-host 127.0.0.1 --port "$SSH_PORT" --key-path "$KEY" \
         --no-prompt --preflight-only >"$PRELOG" 2>&1 || true
     PRE=$(grep -E 'ram_free_bytes|ram_required_bytes|flash_free_bytes|flash_required_bytes|verdict|BLOCKED' "$PRELOG" | tr '\n' ' ')
+    VERDICT=$(grep -o '^verdict=[^ ]*' "$PRELOG" 2>/dev/null | tail -n 1 | cut -d= -f2)
     stop_vm "$NAME"
-    case "$PRE" in
-        *BLOCKED*|*ram_required*) result rc2-ram32 REPRODUCED "guestMemFreeK=$MEMFREE preflight: $PRE" ;;
-        *) result rc2-ram32 NOT-REPRODUCED "guestMemFreeK=$MEMFREE preflight: $PRE" ;;
+    # REPRODUCED only when rc2's terminal verdict is a refusal, as on the
+    # real 32 MB hubs (#453 BLOCKED_ROLLBACK_CAPACITY). ram_required_bytes
+    # is printed on every preflight, ALLOWED or not, so it must never be
+    # the trigger.
+    case "$VERDICT" in
+        BLOCKED*) result rc2-ram32 REPRODUCED "verdict=$VERDICT $SETTLE_LOG guestMemFreeK=${MEMFREE:-?} meminfo[$MEMINFO] preflight: $PRE" ;;
+        *) result rc2-ram32 NOT-REPRODUCED "verdict=${VERDICT:-?} $SETTLE_LOG guestMemFreeK=${MEMFREE:-?} meminfo[$MEMINFO] preflight: $PRE" ;;
     esac
 
-    # rc3 full install at 32 MB (fresh boot at the same RAM).
+    # rc3 full install at 32 MB (fresh boot, same calibrated RAM).
     NAME=replay-rc3-32
     boot_vm "$NAME" 32 || { result rc3-ram32 FAIL "boot failed"; stop_vm "$NAME"; return; }
+    SETTLE_LOG3=$(settle_ram "$NAME" 2>&1)
     run_installer "$HERE/work/zips/rc3" "$HERE/work/$NAME/install-rc3.log" >/dev/null
     INST_RC=$?
+    PLACE=$(grep -o '^stage_placement=[^ ]*' "$HERE/work/$NAME/install-rc3.log" 2>/dev/null | tail -n 1)
     stop_vm "$NAME"
+    echo "rc3-ram32: ${PLACE:-no-placement-line}"
     if [ "$INST_RC" -eq 0 ]; then
         result rc3-ram32 PASS "rc3 install rc=0 at 32M; see install-rc3.log"
     else

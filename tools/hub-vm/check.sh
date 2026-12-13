@@ -82,7 +82,7 @@ fi
 
 ssh_run() {
     ssh -n -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes \
-        -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile="$KH" \
+        -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile="$KH" \
         root@127.0.0.1 "$1" 2>/dev/null
 }
 
@@ -124,6 +124,10 @@ inventory() {
     # free space via the payload busybox-extra df, processes via plain grep.
     ssh_run 'echo ==UNAME==; uname -a; echo ==MTD==; cat /proc/mtd; echo ==DF==; /data/codex/bin/busybox-extra df /data /cache 2>/dev/null; echo ==DROPBEAR==; ls -l /data/codex/bin/dropbear /data/codex/bin/dropbearmulti /data/codex/bin/dropbearkey /usr/sbin/dropbear /data/rootssh/bin/dropbearmulti 2>&1; echo ==PS==; ps | grep lua; ps | grep dropbear; ps | grep codex_webui; ps | grep hal'
 }
+
+# RAM calibration lives in run.sh (mem= mapping for --ram 32,
+# matching #453/#502 installer-measured usable RAM); there are
+# no holder processes to calibrate here. See run.sh and README.
 
 FAILURES=0
 check() { # $1 name, rest: pass condition already evaluated by caller via $?
@@ -185,6 +189,7 @@ else
         fi
     fi
 fi
+
 
 # --- stage 4: rc3 via the desktop app's Update path --------------------------
 if [ "$SKIP_INSTALL" -eq 1 ]; then

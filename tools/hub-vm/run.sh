@@ -118,10 +118,27 @@ fi
 # kernel2 960k, root (squashfs) 4096k ro, data (jffs2) 5120k, cache
 # (jffs2) 5120k, mfg 64k ro. 16 MiB total.
 MTDPARTS="64k(u-boot)ro,960k(kernel),960k(kernel2),4096k(root)ro,5120k(data),5120k(cache),64k(mfg)ro"
+# RAM calibration for --ram 32 (#453/#502): the installers measure usable
+# RAM as MemFree + Inactive(file) + SReclaimable. Real 32 MB hubs: #453
+# ram_free_bytes=5513216 (5384 kB; required 6744708 ->
+# BLOCKED_ROLLBACK_CAPACITY), #502 meminfo sums to 9000 kB at MemTotal
+# 30036 kB. At mem=32M a settled (engine-warm) VM measures ~13000 kB
+# usable (MemTotal 28708 kB; smaller kernel/residents leave idle pages
+# as credited file cache). Map --ram 32 to mem=23M: MemTotal reads
+# ~19500 kB and the settled sum reads ~4400 kB — at/below the real band.
+# Known remaining gap: rc2 measures RAM after staging ~4.5 MB to tmpfs,
+# and in the VM that allocation OOM-kills residents (engine included),
+# freeing anon pages that inflate rc2's measurement to ~6900 kB ->
+# ALLOWED, where real hubs refuse. The VM is therefore still more
+# generous than a real 32 MB hub at rc2's measurement point, despite
+# the lower settled sum; replay.sh reports this honestly (see README).
+# --ram 64 passes through unchanged.
+KERNEL_MEM=$RAM
+[ "$RAM" = "32" ] && KERNEL_MEM=23
 case "$MODE" in
     phram)
         QEMU_MEM=256
-        CMDLINE="console=ttyS0 mem=${RAM}M@0 phram.phram=nor,0x8000000,16Mi,64ki mtdparts=nor:$MTDPARTS$EXTRA_CMDLINE"
+        CMDLINE="console=ttyS0 mem=${KERNEL_MEM}M@0 phram.phram=nor,0x8000000,16Mi,64ki mtdparts=nor:$MTDPARTS$EXTRA_CMDLINE"
         MODE_ARGS="-device loader,file=$FLASH_IMG,addr=0x8000000,force-raw=on"
         ;;
     ide)
@@ -136,7 +153,7 @@ case "$MODE" in
         QEMU_MEM=256
         # One mtdparts= parameter (--setup keeps only the last): the
         # parser accepts ';'-separated per-device specs in a single value.
-        CMDLINE="console=ttyS0 mem=${RAM}M@0 phram.phram=nor0,0x8000000,16Mi,64ki block2mtd.block2mtd=/dev/sda,65536,nor mtdparts=nor0:4096k@1984k(root)ro;nor:5120k@6080k(data),5120k@11200k(cache),64k@16320k(mfg)ro$EXTRA_CMDLINE"
+        CMDLINE="console=ttyS0 mem=${KERNEL_MEM}M@0 phram.phram=nor0,0x8000000,16Mi,64ki block2mtd.block2mtd=/dev/sda,65536,nor mtdparts=nor0:4096k@1984k(root)ro;nor:5120k@6080k(data),5120k@11200k(cache),64k@16320k(mfg)ro$EXTRA_CMDLINE"
         MODE_ARGS="-device loader,file=$FLASH_IMG,addr=0x8000000,force-raw=on -drive file=$FLASH_IMG,format=raw,if=ide,index=0"
         ;;
     *) echo "FAIL: --mode must be phram or ide" >&2; exit 1 ;;

@@ -130,8 +130,11 @@ Real (the hub's own binaries and data, byte for byte):
   (`/usr/sbin/dropbear` wrapper and `/data/codex/bin/dropbear*`,
   `/data/rootssh/bin/*`), `codex_webui` on 8080, JFFS2 itself (same
   partition sizes, same fill, kernel JFFS2 in the guest).
-- Guest RAM budgets: `--ram 32` gives the kernel 32 MB, like the hubs
-  in #453. `/var/volatile` staging therefore fills the same way.
+- Guest RAM budgets: `--ram 64` gives the kernel 64 MB. `--ram 32` maps
+  to `mem=23M` (see Calibration below): the settled installer-measured
+  usable RAM then matches a real 32 MB hub, though MemTotal reads low.
+  `/var/volatile` staging therefore fills the same way a real 32 MB
+  hub's does — which is also why rc2's staging can stall here (below).
 
 Faked or different, exactly:
 
@@ -145,8 +148,10 @@ Faked or different, exactly:
   `work/`). Timing in both is QEMU's, not the hub's.
 - **Flash chip**: phram (RAM) or block2mtd (IDE disk), not SPI NOR.
   No bad blocks, no write-disturb, no erase latency worth speaking of;
-  JFFS2 sees the same 64 KiB erase blocks and partition sizes, which is
-  what the #452 accounting depends on.
+  JFFS2 sees the same 64 KiB erase blocks and partition sizes (guest
+  `/proc/mtd`: data/cache 5120 KiB at 64 KiB erase, matching the dump),
+  which is what the #452 accounting depends on — verified by the
+  rc2-enospc replay below hitting ENOSPC at #452's fill level.
 - **Root layering**: 2.6.31 uses the stock `unionfs` directly on `/mnt/data`;
   6.18 uses `overlayfs` (rename-migrating `/mnt/data` into `upper/` + `work/`).
 - **Kernel modules**: the stock `.ko` files (built for 2.6.31/AR9330)
@@ -216,10 +221,42 @@ free on `/data` — the same tightness as the Hub 1 incidents):
 | Escape | Real hub | VM |
 |---|---|---|
 | rc1 breadcrumb never trims (no `wc`) | grew to 494 KiB | **Reproduced**: 60,200 B stayed 60,200 B under rc1 `flush`; rc3 trimmed the same file to 32,766 B |
-| rc2 install at Hub 1 fill → #452 ENOSPC | `cp: write error: No space left`, rolled back | **Reproduced**: `could not write /data/codex/bin/codex_webui.codex-new: cp: write error: No space left on device`, rc=1, rollback verified, hub unchanged, SSH + Dropbear links intact |
+| rc2 install at #452 fill → ENOSPC | `cp: write error: No space left`, rolled back (writes failed with ~106 KiB still reported free) | **Reproduced** at the #452 condition (not dump fill, where rc2 legitimately fits): `/data` filled to 108 KiB free, rc2 preflight `verdict=ALLOWED`, then ENOSPC writing `codexactivity.lua.codex-new`, rc=1, SSH + Dropbear links intact after. Rollback of two files also failed ENOSPC beside the filler (real #452 rollback completed; the filler is not removable user data, so this VM result is stricter there, not more generous) |
 | rc2 tight-flash wiring → Dropbear links (#436) | `ln -sf` unlink then ENOSPC (desktop, pre-fix build) | **Not reproduced** on the rc2 Python path: links intact after the ENOSPC rollback (the #436 wiring fix is in the rc2 tag; the missing-in-rc2 fix is #452's tier fallback, which rc3 has) |
-| rc2 at 32 MB → #453 RAM verdict | `BLOCKED_ROLLBACK_CAPACITY` (req. 6,744,708 B) | **Reproduced**: `ram_required_bytes=6717471 > ram_free_bytes=2842624` → `BLOCKED_ROLLBACK_CAPACITY` |
-| rc3 at 32 MB | installs via `/cache` staging (#460) | **Blocked — installer bug caught by the VM**: `CACHE_OTA_PROBE` (install_webui.py + desktop hub-update.js) is a shell loop whose exit code is its last `[ -e ]` test, so it exits 1 whenever `/cache/factoryreset` is absent and `/cache` staging never enables. Verified on host shell and in the guest; appending `; true` to the probe lets rc3 install at 32 MB in the VM (`verdict=ALLOWED`, staged on `/cache`). Hub 1 (64 MB) never exercises this path. |
+| rc2 at 32 MB → #453 RAM verdict | `BLOCKED_ROLLBACK_CAPACITY` (`ram_free_bytes=5513216` < required `6744708`) | **Not reproduced — known more generous than real at rc2's measurement point** (see Calibration): at `--ram 32` (`mem=23M`, settled usable 4424 kB vs real 5384 kB) rc2's post-staging measurement reads ~6900 kB (staging OOM-kills residents, freeing anon the sum then credits) → `ALLOWED`, or the final 1.8 MB staging upload times out at 197 s under memory pressure. Do not trust a green rc2-at-32 MB result from this VM |
+| rc3 (zip) at 32 MB, Python path | installs via desktop app on the #453 hub (rc3 release) | **Blocked — rc3-zip installer bug caught at faithful RAM levels**: `BLOCKED_ROLLBACK_CAPACITY`, usable 4284416 B, `/cache` free "unknown" (the `CACHE_OTA_PROBE` exit-code bug). The desktop Update path at 32 MB installs fine (`check.sh` desktop stage PASS), as on the real hub |
+| main installer at 32 MB (`check.sh`) | n/a (post-rc3) | Python stage sees the rc3 zip's installer (above); usable RAM measured 5505024 B — within 0.2% of #453's real 5513216 B. Desktop stage PASS, reboot PASS |
+
+## Calibration: RAM and flash vs real hubs
+
+RAM figures (installer-measured usable = MemFree + Inactive(file) +
+SReclaimable, the `ram_status` sum in `install_webui.py`): real 32 MB
+hubs measure **5384 kB** (#453, `ram_free_bytes=5513216`, required
+6744708 B → refused) and **9000 kB** by meminfo (#502: MemFree 4672 +
+Inactive(file) 3576 + SReclaimable 752 at MemTotal 30036 kB). A settled
+(engine-warm) VM at `mem=32M` measures ~13000 kB (MemTotal 28708 kB,
+AnonPages ~6000 vs real ~9500 kB, Inactive(file) ~11000 vs real
+3576 kB — idle pages become credited file cache), hence the `mem=23M`
+mapping for `--ram 32`: MemTotal then reads ~19500 kB and the settled
+sum ~4400 kB; `check.sh` at 32 MB measured 5505024 B, matching #453.
+Cache shaping cannot move the sum (drop_caches turns Inactive(file)
+into MemFree; tmpfs filler pages land in Inactive(file) themselves —
+both measured), and ballast-holder variants starve TCG reclaim. The
+residual gap is rc2-specific: it measures *after* staging ~4.5 MB to
+tmpfs, and in the VM that allocation OOM-kills residents (engine
+included), freeing ~2.4 MB of anon that the sum then credits
+(4424 kB settled → ~6900 kB measured → ALLOWED), or stalls the last
+upload (197 s timeout at `mem=23M`). **Known more generous than real
+for rc2-at-32 MB: do not gate an rc2-class verdict on this VM.**
+
+Flash: the VM's MTD geometry matches the dump (64 KiB erase blocks,
+5120 KiB data/cache — guest `/proc/mtd`), the jffs2 config is the
+stock kernel's, and at #452's fill (~106 KiB free, reproduced with
+incompressible filler) rc2 hits ENOSPC mid-install exactly as on the
+real hub. At dump fill (1272 KiB free) rc2 legitimately installs —
+that is the installer's sequential/prune arithmetic agreeing with
+jffs2, not VM generosity.
+
 
 ## Cost per run
 

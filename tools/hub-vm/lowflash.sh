@@ -90,7 +90,7 @@ fi
 
 ssh_run() {
     ssh -n -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes \
-        -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile="$KH" \
+        -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile="$KH" \
         root@127.0.0.1 "$1" 2>&1
 }
 web_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$WEB_PORT/" 2>/dev/null || echo 000; }
@@ -133,6 +133,10 @@ hub_md5s() { # stdin: "<dest> <md5>" lines -> "<dest> <md5|absent>" from the hub
 }
 
 stage() { echo "STAGE $1 $2 $3"; }
+
+# RAM calibration lives in run.sh (mem= mapping for --ram 32,
+# matching #453/#502 installer-measured usable RAM); there are
+# no holder processes to calibrate here. See run.sh and README.
 
 stop_vm
 if ! HUBVM_WEB_PORT="$WEB_PORT" HUBVM_SSH_PORT="$SSH_PORT" sh "$HERE/run.sh" --reset --kernel "$KERNEL_SEL" --mode ide --ram "$RAM" --name "$NAME" >"$WORK/boot.log" 2>&1 \
