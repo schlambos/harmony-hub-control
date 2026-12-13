@@ -1,4 +1,5 @@
 #include "config_paths.h"
+#include "routes_http_devices.h"
 #include "assets.h"
 #include "auth.h"
 #include "html_legacy.h"
@@ -17,7 +18,7 @@
 
 static void handle_client(int client) {
     struct request req;
-    int switch2_loopback, webos_loopback, bt_loopback;
+    int http_loopback, switch2_loopback, webos_loopback, bt_loopback;
     int read_rc = read_request(client, &req);
     if (read_rc == -2) {
         send_text(client, "414 URI Too Long", "uri too long\n");
@@ -37,7 +38,9 @@ static void handle_client(int client) {
         strcmp(req.path, "/api/webos/cmd") == 0 && peer_is_loopback(client));
     bt_loopback = (strcmp(req.method, "POST") == 0 &&
         strcmp(req.path, "/api/bt-webhook") == 0 && peer_is_loopback(client));
-    if (!switch2_loopback && !webos_loopback && !bt_loopback && !webui_auth_ok(&req)) {
+    /* Only the local engine may bypass sign-in, and only for saved commands. */
+    http_loopback = !strcmp(req.method, "POST") && !strcmp(req.path, "/api/http/cmd") && peer_is_loopback(client);
+    if (!http_loopback && !switch2_loopback && !webos_loopback && !bt_loopback && !webui_auth_ok(&req)) {
         send_auth_required(client);
         free_request(&req);
         return;
@@ -141,6 +144,17 @@ static void handle_client(int client) {
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/api/androidtv/input-presets") == 0) {
         render_androidtv_presets(client);
+    } else if (!strcmp(req.method, "POST") && !strcmp(req.path, "/api/http/cmd")) {
+        if (http_loopback) render_http_command(client, &req);
+        else send_text(client, "403 Forbidden", "Local Harmony engine only.");
+    } else if (!strcmp(req.method, "GET") && !strcmp(req.path, "/api/http/devices")) {
+        render_http_devices(client, &req);
+    } else if (!strcmp(req.method, "POST") && !strcmp(req.path, "/api/http/devices")) {
+        if (request_same_origin_json(&req)) render_http_devices(client, &req);
+        else send_cross_site_refused(client);
+    } else if (!strcmp(req.method, "POST") && !strcmp(req.path, "/api/http/test")) {
+        if (request_same_origin_json(&req)) render_http_test(client, &req);
+        else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/switch2/devices") == 0) {
         if (request_same_origin_json(&req)) render_switch2_devices_json(client, &req);
         else send_cross_site_refused(client);

@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, removeHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getHttpDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, removeHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveHttpDevices, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -39,6 +39,8 @@ import { createDeviceSweep } from "./device-sweep.js";
 import { createIrLab, labNote } from "./ir-lab.js";
 import { androidTvDeviceSet, androidTvIdOf, isAndroidTvDevice, strandedTvs, tvStatusText } from "./androidtv-model.js";
 import { controllerTypeLabel, isSwitch2Device, switch2ConfigOf, switch2DeviceSet, switch2IdOf } from "./switch2-model.js";
+import { httpDeviceId, httpPowerButtons, isHttpDevice } from "./http-device-model.js";
+import { openHttpDeviceSheet } from "./http-device-sheet.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdOf, webOsInputsFromTv, webOsStatusText } from "./webos-model.js";
 import { openWebOsSheet } from "./webos-sheet.js";
@@ -384,10 +386,10 @@ export function createDevicesView(section) {
   function commandRows() {
     const q = commandQuery.trim().toLowerCase();
     const haInfo = describeHaDeviceState(device, hub.state.haState) ?? describeTheaterLink(device, hub.state.haState);
-    // Network TV, Switch 2 wake, hub Bluetooth keyboard and Home Assistant
+    // HTTP, network TV, Switch 2, Bluetooth keyboard and Home Assistant
     // commands are owned by their writers: no per-command Edit or Delete
     // (those go through the IR endpoints).
-    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) &&
+    const editable = !isHttpDevice(device) && !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) &&
       !isHubBtEntry(device.entry) && !isHaDevice(device);
     const list = device.commands
       .map((c, i) => ({ c, i }))
@@ -464,6 +466,8 @@ export function createDevicesView(section) {
             : "";
     const cmdTools = androidtv
       ? `<p class="list-note">A network TV's commands come with it; the hub sends them over the network.</p>`
+      : isHttpDevice(device)
+        ? '<p class="list-note">Use Edit details to change or test HTTP commands.</p>'
       : isHubBtEntry(device.entry)
         ? `<p class="list-note">These commands come with the Bluetooth keyboard target; the hub sends them as Bluetooth keys. Manage it on the Bluetooth page.</p>`
       : webos
@@ -488,6 +492,7 @@ export function createDevicesView(section) {
             <p class="remote-status" id="deviceStatus" role="status" aria-live="polite"></p>
             ${androidTvLine}
             ${tabs}
+            ${httpPowerButtons(device)}
             <div class="remote-surface">${padMarkup(keys)}</div>
           </div>
           <aside class="remote-side" aria-label="More keys">${moreKeysMarkup(keys, { title: device.name })}</aside>
@@ -797,6 +802,9 @@ export function createDevicesView(section) {
           await saveAndroidTvDevices(androidTvDeviceSet(config, { remove: androidTvIdOf(d) }));
         } else if (isWebOsDevice(d)) {
           await saveWebOsDevices(webOsDeviceSet(config, { remove: webOsIdOf(d) }));
+        } else if (isHttpDevice(d)) {
+          const { devices } = await getHttpDevices();
+          await saveHttpDevices(devices.filter((item) => item.entity !== httpDeviceId(d)));
         } else if (isSwitch2Device(d)) {
           await saveSwitch2Devices(switch2DeviceSet(config, { remove: switch2IdOf(d) }));
         } else if (isHubBtEntry(d.entry)) {
@@ -1196,6 +1204,10 @@ export function createDevicesView(section) {
       ],
       onSelect: (choice) => {
         if (choice === "edit") {
+          if (isHttpDevice(d)) {
+            track(openHttpDeviceSheet({ device: d }), "[data-act='device-menu']");
+            return;
+          }
           track(
             isSwitch2Device(d)
               ? openSwitch2Sheet({ device: d })
@@ -1289,7 +1301,7 @@ export function createDevicesView(section) {
     }
     const menuBtn = event.target.closest("[data-cmd-menu]");
     if (menuBtn) {
-      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
+      if (isAndroidTvDevice(device) || isHttpDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
       const c = device.commands[Number(menuBtn.dataset.cmdMenu)];
       if (c) openCommandMenu(menuBtn, c);
       return;

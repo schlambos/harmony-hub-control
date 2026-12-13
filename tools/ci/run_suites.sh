@@ -79,6 +79,7 @@ ir-edit|sh tools/ir-edit-test/run.sh
 pairing-status|sh tools/pairing-status-test/run.sh
 pairing-engine|sh tools/pairing-engine-test/run.sh
 bt-pairing-record|sh tools/bt-pairing-record-test/run.sh
+http-devices|python3 tools/http-devices-test/test_requests.py
 tv-routes-origin|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_tv_routes_origin tools/tv-routes-origin-test/test_tv_routes_origin.c && $LOGS/test_tv_routes_origin
 device-state|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_device_state tools/device-state-test/test_device_state.c && $LOGS/test_device_state
 device-screen-rows|cc -std=gnu99 -O1 -w -I payload/source -I payload/source/webui -o $LOGS/test_device_screen_rows tools/device-screen-rows-test/test_device_screen_rows.c && $LOGS/test_device_screen_rows

@@ -852,5 +852,61 @@ check("#36: a discarded Home Assistant call logs the origin and why it was never
 check("#36: captured logs contain neither the webhook path nor the ID",
   not logContains("/api/webhook/") and not logContains(WEBHOOK_ID))
 
+-- HTTP uses the same writer. Mock only the final rename: no real /data
+-- file should ever be opened or replaced by these tests.
+do
+  resetHub(seedState())
+  local renamed, failPublish = 0, false
+  local rename = os.rename
+  os.rename = function(source, destination)
+    assert(destination == "/data/codex/http-devices.json")
+    assert(source == destination .. ".123-456-abcd")
+    if failPublish then return nil end
+    renamed = renamed + 1
+    return true
+  end
+  local plug = {entity = "http1234", name = "Subwoofer", commands = {
+    {name = "PowerOn", method = "GET", url = "http://192.168.1.100/on"},
+    {name = "PowerOff", method = "GET", url = "http://192.168.1.100/off"}
+  }}
+  local function saveHttp(dryRun)
+    return processRequest(encodeJson({id = "123-456-abcd", op = "CommitHttpDevices",
+      set = {devices = {plug}}, dryRun = dryRun}))
+  end
+  check("HTTP dry run leaves endpoints and Harmony untouched",
+    saveHttp(true).ok and renamed == 0 and #hub.saves == 0)
+  local saved = saveHttp(false)
+  check("HTTP publishes only after a successful commit", saved.ok and renamed == 1, saved.error)
+  local devices = stored("DeviceList").DevicesWithFeatures
+  local http = devices[2]
+  local feature = featureOf(http, "PowerFeature")
+  check("HTTP activity power actions are discrete", feature.PowerTypeId == 1 and
+    feature.PowerOnActions[1].IRCommandName == "PowerOn" and
+    feature.PowerOffActions[1].IRCommandName == "PowerOff" and not feature.IsPowerAlwaysOn)
+  check("HTTP uses the local IP protocol without exposing endpoints to remotes",
+    stored("ProtocolList").Protocols[2].ControlSection.Url == "http://127.0.0.1:8080/api/http/cmd" and
+    http.Commands[1].TransportType == 64 and http.Commands[1].Raw == NULL and
+    not hub.files.DeviceList.text:find("192.168", 1, true))
+  -- Editing a URL must also respect a later change made in Device Settings.
+  feature.IsPoweredOnBetweenActivities = true
+  feature.PowerTypeId = 0
+  hub.files.DeviceList.text = encodeJson({DevicesWithFeatures = devices})
+  plug.commands[1].url = "http://192.168.1.101/on"
+  check("HTTP endpoint-only changes publish without changing command IDs",
+    saveHttp(false).ok and renamed == 2 and
+    stored("DeviceList").DevicesWithFeatures[2].Commands[1]["Id-"] == http.Commands[1]["Id-"])
+  local edited = featureOf(stored("DeviceList").DevicesWithFeatures[2], "PowerFeature")
+  check("HTTP edits keep the owner's power settings",
+    edited.IsPoweredOnBetweenActivities and edited.PowerTypeId == 0)
+  failPublish = true
+  plug.name = "New name"
+  local failed = saveHttp(false)
+  check("HTTP endpoint publish failure rolls back Harmony resources",
+    not failed.ok and failed.rolledBack and stored("DeviceList").DevicesWithFeatures[2].Device.Name == "Subwoofer")
+  plug.commands[2] = nil
+  check("HTTP cannot silently lose PowerOff", not saveHttp(true).ok)
+  os.rename = rename
+end
+
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

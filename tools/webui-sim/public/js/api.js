@@ -406,6 +406,18 @@ export function saveAndroidTvDevices({ devices, dryRun = false }) {
   return request("/api/androidtv/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+export function getHttpDevices() {
+  return request("/api/http/devices");
+}
+
+export function saveHttpDevices(devices, dryRun = false) {
+  return request("/api/http/devices", { method: "POST", body: { devices, dryRun } });
+}
+
+export function testHttpCommand(command) {
+  return request("/api/http/test", { method: "POST", body: command });
+}
+
 /** The hub's whole set of Nintendo Switch 2 wake devices (codexactivity CommitSwitch2Devices). */
 export function saveSwitch2Devices({ devices, dryRun = false }) {
   return request("/api/switch2/devices", { method: "POST", body: { devices, dryRun } });

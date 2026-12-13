@@ -13,6 +13,7 @@ payload/source/webui/routes_activities.c
 payload/source/webui/routes_backup.c
 payload/source/webui/routes_bt.c
 payload/source/webui/routes_catalog.c
+payload/source/webui/routes_http_devices.c
 payload/source/webui/routes_ir.c
 payload/source/webui/routes_network.c
 payload/source/webui/routes_pairing.c

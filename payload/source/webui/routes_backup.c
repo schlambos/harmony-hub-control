@@ -1,4 +1,5 @@
 #include "config_paths.h"
+#include "routes_http_devices.h"
 #include "routes_backup.h"
 #include "auth.h"
 #include "engine.h"
@@ -416,6 +417,7 @@ void send_bundle_download(int fd) {
     if (!webui_auth_is_enabled()) fputs("},\"accountFiles\":\"omitted-signin-off\",\"files\":{", out.f);
     else fputs("},\"files\":{", out.f);
     bundle_emit_file(&out, "DeviceList.json", DEVICE_LIST, 1);
+    bundle_emit_file(&out, "http-devices.json", HTTP_DEVICES_CONFIG, 0);
     bundle_emit_file(&out, "FunctionList.json", FUNCTION_LIST, 1);
     bundle_emit_file(&out, "ProtocolList.json", PROTOCOL_LIST, 1);
     bundle_emit_file(&out, "ActivityList.json", ACTIVITY_LIST, 1);
@@ -1307,6 +1309,16 @@ static void bundle_restore(const char *bundle, const struct import_opts *o, stru
         snprintf(r->msg, sizeof(r->msg), "Version 2 bundle is missing ActivityList, MapList, or AutomationConfig.");
         return;
     }
+    /* Device-only restores also need the endpoints behind the command IDs. */
+    if (bundle_has_member(root, "http-devices.json")) {
+        text = bundle_member_text(root, "http-devices.json", NULL);
+        const char *error = http_devices_validate(text);
+        free(text);
+        if (error) {
+            snprintf(refusal, sizeof(refusal), "%s", error);
+            goto invalid;
+        }
+    }
     /* 2. Validation, one member at a time. */
     if (bundle_check_member(root, "DeviceList.json", "devices", refusal, sizeof(refusal)) != 0 ||
         bundle_check_member(root, "FunctionList.json", "functions", refusal, sizeof(refusal)) != 0 ||
@@ -1366,6 +1378,9 @@ static void bundle_restore(const char *bundle, const struct import_opts *o, stru
     if (write_member_file(root, "DeviceList.json", DEVICE_LIST, 0, 0) != 0 ||
         write_member_file(root, "FunctionList.json", FUNCTION_LIST, 0, 0) != 0 ||
         write_member_file(root, "ProtocolList.json", PROTOCOL_LIST, 0, 0) != 0) goto write_failed;
+    if (bundle_has_member(root, "http-devices.json")) {
+        if (write_member_file(root, "http-devices.json", HTTP_DEVICES_CONFIG, 1, 0) != 0) goto write_failed;
+    } else if (unlink(HTTP_DEVICES_CONFIG) && errno != ENOENT) goto write_failed;
     import_list_add(r->restored, sizeof(r->restored), "Devices, functions and protocols");
     if (devices_only) {
         if (accounts_omitted) import_list_add(r->skipped, sizeof(r->skipped), "Logitech account files (not in this backup)");

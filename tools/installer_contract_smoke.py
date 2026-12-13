@@ -1528,6 +1528,9 @@ class PythonInstallerLowRam(unittest.TestCase):
 
     def setUp(self):
         self.hub = FakeHub()
+        # Keep the upgrade and its rollback copies in one cache batch as
+        # the web UI grows. Tests for smaller caches set their own limits.
+        self.hub.cache_available_bytes = 4_500_000
         self.originals = prime_upgrade_hub(self.hub)
         self.harness = InstallerHarness(self.hub)
         self.addCleanup(self.harness.close)

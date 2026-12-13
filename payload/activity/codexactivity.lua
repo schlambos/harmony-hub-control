@@ -3672,6 +3672,26 @@ local HA_FAMILY = {
   retainReferenced = true,
   idPattern = "^[a-z0-9_]+%.[a-z0-9_]+$", idHint = "an entity ID such as light.kitchen"
 }
+-- Keep the family on the existing table because this chunk is at Lua's
+-- local limit. Only identifiers go through the engine's gsub templates.
+HA_FAMILY.http = {
+  label = "HTTP", tag = "melodious-http-", protocolName = "Melodious HTTP",
+  manufacturer = "HTTP", defaultModel = "HTTP Device",
+  deviceType = 44, typeName = "Home Appliance", icon = 44,
+  idPattern = "^http%x+$", idHint = "a stable HTTP device identifier",
+  webhook = "http://127.0.0.1:8080/api/http/cmd",
+  configPath = "/data/codex/http-devices.json"
+}
+
+-- The web server stages the validated set with mode 0600. Publish it only
+-- once the engine accepts the Harmony records. An endpoint-only edit also
+-- needs publishing, even though it leaves every Harmony resource unchanged.
+function HA_FAMILY.http.publish(request)
+  local path = HA_FAMILY.http.configPath
+  if not string.match(tostring(request.id), "^%d+%-%d+%-%x+$") then return false end
+  return os.rename(path .. "." .. request.id, path)
+end
+
 -- Logging for calls the hub makes to Home Assistant, kept on the family
 -- table: the chunk is at Lua's 200-local limit, so this adds no local.
 -- The engine answers an IP command 200 as soon as it is queued; the HTTP
@@ -4488,6 +4508,10 @@ local function haDeviceSpecFrom(raw, index, family)
       return nil, label .. ": command " .. name .. " is listed twice"
     end
     local value = haValue(command.value, 96)
+    if family == HA_FAMILY.http then
+      -- Never substitute a user URL or a POST body in the engine template.
+      value = name
+    end
     if not value then
       return nil, label .. ": command " .. name ..
         " needs a value without quotes, backslashes, % or braces"
@@ -4510,6 +4534,9 @@ local function haDeviceSpecFrom(raw, index, family)
     return type(name) == "string" and byName[string.lower(name)] or nil
   end
   local power = raw.power
+  if family == HA_FAMILY.http then
+    power = {on = "PowerOn", off = "PowerOff"}
+  end
   if power == nil or power == json.null then
     spec.power = {type = 0}
   elseif type(power) ~= "table" then
@@ -4878,6 +4905,11 @@ local function haDeviceEntry(spec, old, deviceId, protocolId, nextId, now, famil
   if type(entry.DeviceFeatures) ~= "table" then
     entry.DeviceFeatures = {}
   end
+  -- Endpoint edits replace the whole HTTP family. Keep any power settings
+  -- the owner has already changed, even on another device in this set.
+  if family == HA_FAMILY.http and old then
+    return entry
+  end
   local power = powerFeatureOf(entry)
   power.PowerTypeId = spec.power.type
   power.PowerOnActions = pressActions(spec.power.on)
@@ -5085,6 +5117,19 @@ local function commitHaDevices(request, family)
       -- writer updates it, so match the old device by key from here on.
       deviceId = normalizedId(old.Device["Id-"])
       local ref = refs[deviceId]
+      if family == HA_FAMILY.http then
+        -- The settings editor may have assigned an extra command to power.
+        -- Treat it like a button reference when a command is removed.
+        ref = ref or {commands = {}}
+        local power = featureOf(old, "PowerFeature") or {}
+        for _, field in ipairs({"PowerOnActions", "PowerOffActions", "PowerToggleActions"}) do
+          for _, action in ipairs(power[field] or {}) do
+            if type(action.IRCommandName) == "string" then
+              ref.commands[string.lower(action.IRCommandName)] = true
+            end
+          end
+        end
+      end
       local oldByLower, oldByValue
       if family.retainUsedCommands then
         oldByLower = {}
@@ -5356,6 +5401,9 @@ local function commitHaDevices(request, family)
   end
   if request.dryRun == true or not result.changed then
     result.dryRun = request.dryRun == true
+    if family == HA_FAMILY.http and not result.dryRun and not family.publish(request) then
+      return {ok = false, error = "Could not save HTTP endpoints"}
+    end
     return result
   end
 
@@ -5407,6 +5455,11 @@ local function commitHaDevices(request, family)
       rolledBack = restored and true or false,
       error = "Harmony engine rejected the " .. family.label .. " device reload"
     }
+  end
+  if family == HA_FAMILY.http and not family.publish(request) then
+    local restored = restore()
+    pcall(system.sendMessage, "config_new", reload)
+    return {ok = false, rolledBack = restored and true or false, error = "Could not save HTTP endpoints"}
   end
   -- New etags plus a new revision: the Touch pulls both lists on its own.
   result.reloaded = true
@@ -6357,6 +6410,8 @@ local function processRequest(raw)
     response = commitDeviceSettings(request)
   elseif request.op == "CommitHaDevices" then
     response = commitHaDevices(request, HA_FAMILY)
+  elseif request.op == "CommitHttpDevices" then
+    response = commitHaDevices(request, HA_FAMILY.http)
   elseif request.op == "CommitAndroidTvDevices" then
     response = commitHaDevices(request, ANDROIDTV_FAMILY)
   elseif request.op == "CommitSwitch2Devices" then

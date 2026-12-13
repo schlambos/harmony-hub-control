@@ -3,6 +3,7 @@
 
 #include "config_paths.h"
 
+void render_http_devices_save(int fd, const struct request *req);
 void render_ha_devices_json(int fd, const struct request *req);
 void render_androidtv_devices_json(int fd, const struct request *req);
 void render_switch2_devices_json(int fd, const struct request *req);

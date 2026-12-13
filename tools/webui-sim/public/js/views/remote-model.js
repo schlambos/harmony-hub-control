@@ -73,6 +73,7 @@ export function isHaDevice(device) {
   // Network Android/Google TVs, native LG webOS TVs, and Switch 2 wake devices
   // are IP devices too, but not Home Assistant's.
   const autoId = String((device.entry ?? device)?.Device?.AutoDetectedDevice?.Id ?? "");
+  if (autoId.startsWith("melodious-http-")) return false;
   if (autoId.startsWith("melodious-androidtv-") || autoId.startsWith("melodious-switch2-") || autoId.startsWith("melodious-webos-")) return false;
   // So are the hub's own Bluetooth keyboard targets.
   if (device.isMelodiousBt === true || autoId.startsWith("melodious-bt-")) return false;
@@ -284,6 +285,7 @@ export function deviceDomainLabel(device) {
   const commands = (device?.commands ?? []).map((c) => String(c?.name ?? c).toLowerCase());
   const has = (...names) => names.some((n) => commands.includes(n));
   const autoId = String(device?.entry?.Device?.AutoDetectedDevice?.Id ?? "");
+  if (autoId.startsWith("melodious-http-")) return "HTTP Device";
   if (autoId.startsWith("melodious-androidtv-")) return "Network TV";
   if (autoId.startsWith("melodious-webos-")) return "LG webOS TV";
   if (autoId.startsWith("melodious-switch2-")) return "Switch 2 Wake";

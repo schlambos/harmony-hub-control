@@ -15,6 +15,7 @@
 #include "../payload/source/webui/engine.c"
 #include "../payload/source/webui/routes_tv_lan.c"
 #include "../payload/source/webui/routes_activities.c"
+#include "../payload/source/webui/routes_http_devices.c"
 #include "../payload/source/webui/routes_ir.c"
 #include "../payload/source/webui/routes_catalog.c"
 #include "../payload/source/webui/routes_pairing.c"

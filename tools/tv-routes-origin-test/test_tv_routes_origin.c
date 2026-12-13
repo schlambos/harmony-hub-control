@@ -47,9 +47,12 @@ int main(void) {
     static const char *const routes[] = {
         "/api/androidtv/pair-start", "/api/androidtv/pair-finish", "/api/androidtv/pair-cancel",
         "/api/androidtv/forget", "/api/androidtv/rename", "/api/androidtv/devices",
+        "/api/http/devices", "/api/http/test",
         "/api/switch2/devices", "/api/pairing/start", "/api/pairing/finish", "/api/pairing/cancel",
     };
     char name[160];
+    expect("a browser cannot impersonate the local engine", 1,
+        post("/api/http/cmd", "application/json", "http://hub.local:8080", "{}"));
     size_t i;
     signal(SIGPIPE, SIG_IGN);
     for (i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
