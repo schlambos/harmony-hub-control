@@ -190,14 +190,22 @@ static int bt_webhook_acquire_lock(char *err, size_t errlen) {
         }
         return -1;
     }
-    while (flock(lock_fd, LOCK_EX) < 0) {
-        if (errno == EINTR) continue;
-        if (err && errlen) {
-            snprintf(err, errlen, "could not acquire Bluetooth script lock: %s", strerror(errno));
+    /* Bounded wait (#550): a worker wedged in a script must not leave an
+       unbounded queue of detached workers behind it. ~30 s is far longer
+       than any single script step's own timeouts. */
+    {
+        int turn;
+        for (turn = 0; turn < 1200; turn++) {
+            if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) return lock_fd;
+            if (errno != EWOULDBLOCK && errno != EINTR) break;
+            usleep(25000);
         }
-        close(lock_fd);
-        return -1;
     }
+    if (err && errlen) {
+        snprintf(err, errlen, "Bluetooth script lock busy after ~30 s; another command is still running");
+    }
+    close(lock_fd);
+    return -1;
     return lock_fd;
 }
 

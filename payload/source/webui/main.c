@@ -490,7 +490,10 @@ int main(int argc, char **argv) {
         perror("bind");
         return 1;
     }
-    if (listen(fd, 8) != 0) {
+    /* A deeper queue than the child cap: a burst of presses and polls waits
+       in the accept queue instead of being reset before the parent can
+       answer 503 (#550). The cap itself is unchanged. */
+    if (listen(fd, 32) != 0) {
         perror("listen");
         return 1;
     }

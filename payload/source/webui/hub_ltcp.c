@@ -40,8 +40,12 @@
  * bthid.* call from our tools takes one shared lock, and calls that follow a
  * connect/disconnect wait out a cool-down first.
  */
+#ifndef BTHID_LOCK_PATH
 #define BTHID_LOCK_PATH "/var/run/codex-bthid.lock"
+#endif
+#ifndef BTHID_STAMP_PATH
 #define BTHID_STAMP_PATH "/var/run/codex-bthid.last"
+#endif
 #define BTHID_TEARDOWN_COOLDOWN_MS 1500
 
 /* Fixed buffers: one request, one read window, one decoded payload. */
@@ -55,7 +59,7 @@ long long hub_ltcp_now_ms(void) {
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-int hub_ltcp_guard_begin(const char *cmd) {
+int hub_ltcp_guard_begin(const char *cmd, long long deadline_ms) {
     int fd, stamp;
     char text[32];
     ssize_t n;
@@ -63,11 +67,20 @@ int hub_ltcp_guard_begin(const char *cmd) {
     if (strncmp(cmd, "bthid.", 6) != 0) return -1;
     fd = open(BTHID_LOCK_PATH, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
-    while (flock(fd, LOCK_EX) != 0) {
-        if (errno != EINTR) {
+    /* Bounded wait (#550): the lock is taken inside a call that already has
+       a hard deadline, so waiting past it would hold the request child with
+       nothing to show. Poll the lock until the deadline instead. */
+    for (;;) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) break;
+        if (errno != EWOULDBLOCK && errno != EINTR) {
             close(fd);
             return -1;
         }
+        if (deadline_ms > 0 && hub_ltcp_now_ms() >= deadline_ms) {
+            close(fd);
+            return -2;
+        }
+        usleep(10000);
     }
     stamp = open(BTHID_STAMP_PATH, O_RDONLY | O_CLOEXEC);
     if (stamp >= 0) {
@@ -570,8 +583,10 @@ static int ltcp_call_unguarded(struct hub_ltcp_conn *conn, const char *cmd, cons
 int hub_ltcp_call(struct hub_ltcp_conn *conn, const char *cmd, const char *data,
                   int timeout, const char *payload_hex, char *response,
                   size_t response_len, int bin_hex, long long deadline_ms) {
-    int guard = hub_ltcp_guard_begin(cmd);
-    int rc = ltcp_call_unguarded(conn, cmd, data, timeout, payload_hex, response,
+    int guard = hub_ltcp_guard_begin(cmd, deadline_ms);
+    int rc;
+    if (guard == -2) return HUB_LTCP_TIMED_OUT; /* nothing was sent */
+    rc = ltcp_call_unguarded(conn, cmd, data, timeout, payload_hex, response,
                             response_len, bin_hex, deadline_ms);
     hub_ltcp_guard_end(guard, cmd);
     return rc;
