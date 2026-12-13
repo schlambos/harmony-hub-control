@@ -1927,6 +1927,141 @@ local function logSetupSession()
   log.notice(line)
 end
 
+-- #525: stock connect.statedigest?get answers 304 ("nothing changed") when
+-- the version a screen remote presents equals the hub's stateVersion, and a
+-- remote stores the hub's versions when it is handed a digest. A remote
+-- whose fetch then fails (a 32 MB hub restarting mid-sync, a lost link)
+-- therefore presents the hub's own version at every later check and is
+-- told 304 forever: it never fetches the background it was offered.
+--
+-- Re-offer such a change at most once per real change. Remember the
+-- stateVersion handed out in a genuine 200; re-offer only when a remote
+-- presents that version again, and never let our own retry's 200 arm
+-- another retry (the previous boolean flag did, looping forever, since
+-- stock hops resync sends setup.sync?end only for a "setup" sync -- never
+-- for manual/auto/wake syncs, which adopt the digest without ending).
+-- Key offers by params.clientId, which stock's ltcp connector stamps on
+-- every ltcp message; statedigest?get carries no durable remote id (only
+-- current_version), and clientId is per-connection, so a reconnect gets a
+-- fresh id. A global record of the last handed version, with its one
+-- re-offer spent, covers reconnects and is still capped once per version.
+-- A retry bumps contentVersion only when the handed change moved it
+-- (compared with the last handout or sync end), so an activity-only
+-- change does not force image downloads.
+--
+-- Success evidence for a manual/auto/wake sync is the pull itself: after
+-- a 200 digest, stock syncConfig sends setup.sync?begin to the remote's
+-- own luaworks (hops/resync.lua:634-658; juniper/resync.lua:641-665),
+-- whose mode-4 syncJuniperWithHub fetches every config resource from the
+-- hub with hot.1.proxy.resource?get (proxy/sync.lua:1436-1452, 1185-1204),
+-- and content/image fetches ride the same command (apihandler/resource.lua
+-- getResourceFromHub:222-242). So a proxy.resource?get after the handout
+-- consumes the offer, exactly like setup.sync?end. All HOT traffic reaches
+-- this luaworks over hal's single hlapi socket (hal.c hlapi_client_connect
+-- reuses one fd), so fetches normally share the statedigest check's
+-- clientId; a hal reconnect mints a new one, which the global record's
+-- consumed version covers. A handout where neither config nor content
+-- moved since the last one fetches nothing at all (hops syncConfig adopts
+-- the stateVersion alone, :636-650), so it is consumed at handout.
+local statedigestOffers = {}
+local statedigestGlobalOfferVersion = nil
+local statedigestGlobalOfferContent = false
+local statedigestGlobalReofferedVersion = nil
+local statedigestGlobalConsumedVersion = nil
+local statedigestBaselineContentVersion = nil
+local statedigestBaselineConfigVersion = nil
+local statedigestLastHandedVersion = nil
+
+local function codexStatedigest()
+  local ok, digest = pcall(function()
+    return require("tasks.harmonywebservices.core.statedigest"):instance()
+  end)
+  if ok and type(digest) == "table" then
+    return digest
+  end
+end
+
+local function statedigestRemoteKey(message)
+  local params = type(message) == "table" and type(message.params) == "table" and message.params or nil
+  local clientId = params and params.clientId or nil
+  if type(clientId) == "string" and clientId ~= "" then
+    return clientId
+  end
+  if type(clientId) == "number" then
+    return tostring(clientId)
+  end
+  return "__none__"
+end
+
+local function statedigestOfferFor(key)
+  local offer = statedigestOffers[key]
+  if offer == nil then
+    offer = {}
+    statedigestOffers[key] = offer
+  end
+  return offer
+end
+
+-- clientId is minted per ltcp connection; drop offers hub versions have
+-- moved past so the map stays tiny on a long-uptime hub.
+local function pruneStatedigestOffers(currentKey, hubStateVersion)
+  local count = 0
+  for _ in pairs(statedigestOffers) do
+    count = count + 1
+  end
+  if count <= 16 then
+    return
+  end
+  for key, offer in pairs(statedigestOffers) do
+    if key ~= currentKey and offer.version ~= hubStateVersion and
+        offer.consumed ~= hubStateVersion and offer.reoffered ~= hubStateVersion then
+      statedigestOffers[key] = nil
+    end
+  end
+end
+
+-- A resource fetch after a handout proves the remote pulled (or is
+-- pulling) the change, so its offer is consumed. Fetches normally share
+-- the check's clientId (hal's one hlapi socket), but consume the global
+-- record too so a fetch landing on a reconnected connection counts.
+local function consumeStatedigestOfferForFetch(key)
+  local digest = codexStatedigest()
+  local hubStateVersion = digest and tonumber(digest.stateVersion)
+  if hubStateVersion == nil then
+    return
+  end
+  local offer = statedigestOffers[key]
+  if offer ~= nil and offer.version == hubStateVersion then
+    offer.consumed = hubStateVersion
+    offer.version = nil
+  end
+  if statedigestGlobalOfferVersion == hubStateVersion then
+    statedigestGlobalConsumedVersion = hubStateVersion
+  end
+end
+
+local function advanceDigestForRetry(contentChanged)
+  local digest = codexStatedigest()
+  if not digest then
+    return false
+  end
+  digest.configVersion = (tonumber(digest.configVersion) or 0) + 1
+  if contentChanged then
+    digest.contentVersion = (tonumber(digest.contentVersion) or 0) + 1
+  end
+  digest.stateVersion = (tonumber(digest.stateVersion) or 0) + 1
+  if type(digest.saveStateDigest) == "function" then
+    local saved, saveError = pcall(function()
+      digest:saveStateDigest()
+    end)
+    if not saved then
+      log.notice("codexactivity: could not save the advanced digest:", tostring(saveError))
+      return false
+    end
+  end
+  return true
+end
+
 -- Like the codexactivity hooks, call stock first and preserve its full return.
 -- Install here: harmonyengine's boot setup check can run before the activity
 -- plugin is discovered. Use notice only; warning/error write crash logs.
@@ -1944,7 +2079,118 @@ local function installProvisionLogging()
         if cmd == "setup.account?getprovisioninfo" then
           return observeReply(logProvisionReply, original(message, ...))
         elseif cmd == "connect.statedigest?get" then
-          return observeReply(logStateDigestReply, original(message, ...))
+          local params = type(message.params) == "table" and message.params or nil
+          local current = params and tonumber(params.current_version)
+          local key = statedigestRemoteKey(message)
+          local offer = statedigestOffers[key]
+          local isRetry = false
+          if cloudBlockerEnabled() and current ~= nil then
+            local digest = codexStatedigest()
+            local hubStateVersion = digest and tonumber(digest.stateVersion)
+            if hubStateVersion ~= nil and current == hubStateVersion then
+              local contentChanged = nil
+              if offer ~= nil and offer.version == current and offer.consumed ~= current and
+                  offer.reoffered ~= current then
+                contentChanged = offer.content == true
+              elseif statedigestGlobalOfferVersion == current and
+                  statedigestGlobalReofferedVersion ~= current and
+                  statedigestGlobalConsumedVersion ~= current and
+                  (offer == nil or offer.consumed ~= current) then
+                contentChanged = statedigestGlobalOfferContent == true
+              end
+              if contentChanged ~= nil and advanceDigestForRetry(contentChanged) then
+                isRetry = true
+                statedigestGlobalReofferedVersion = current
+                offer = statedigestOfferFor(key)
+                offer.reoffered = current
+                offer.version = nil
+                pruneStatedigestOffers(key, current)
+                log.notice("codexactivity: remote has this version but never ended its sync" ..
+                  " and made no fetch since; advancing the digest so the change is offered again")
+              end
+            end
+          end
+          return observeReply(function(reply)
+            if replyCodeText(reply) == "200" then
+              local digest = codexStatedigest()
+              if digest ~= nil then
+                local contentVersion = tonumber(digest.contentVersion) or 0
+                local previousBaseline = statedigestBaselineContentVersion
+                local previousConfigBaseline = statedigestBaselineConfigVersion
+                local previousHandedVersion = statedigestLastHandedVersion
+                statedigestBaselineContentVersion = contentVersion
+                local configVersion = tonumber(digest.configVersion) or 0
+                statedigestBaselineConfigVersion = configVersion
+                local handedVersion = tonumber(digest.stateVersion)
+                if handedVersion ~= nil then
+                  statedigestLastHandedVersion = handedVersion
+                end
+                if not isRetry and handedVersion ~= nil then
+                  local contentMoved = previousBaseline == nil or contentVersion ~= previousBaseline
+                  local configMoved = previousConfigBaseline == nil or configVersion ~= previousConfigBaseline
+                  -- A new version whose config and content did not move
+                  -- fetches nothing (stock auto syncConfig adopts the
+                  -- stateVersion alone), so presenting it is success.
+                  local nothingToFetch = handedVersion ~= previousHandedVersion and
+                    not configMoved and not contentMoved
+                  local armOffer = statedigestOfferFor(key)
+                  armOffer.version = handedVersion
+                  armOffer.content = contentMoved
+                  if nothingToFetch then
+                    armOffer.consumed = handedVersion
+                    armOffer.version = nil
+                  else
+                    armOffer.consumed = nil
+                  end
+                  if armOffer.reoffered ~= handedVersion then
+                    armOffer.reoffered = nil
+                  end
+                  statedigestGlobalOfferVersion = handedVersion
+                  statedigestGlobalOfferContent = contentMoved
+                  if nothingToFetch then
+                    statedigestGlobalConsumedVersion = handedVersion
+                  else
+                    statedigestGlobalConsumedVersion = nil
+                  end
+                  pruneStatedigestOffers(key, handedVersion)
+                end
+              end
+            end
+            logStateDigestReply(reply)
+          end, original(message, ...))
+        elseif cmd == "proxy.resource?get" then
+          -- The sync pull itself (config resources, content, images; the
+          -- sus:// firmware probe is not sync evidence). Consume before
+          -- dispatch: the pull is underway either way.
+          local params = type(message.params) == "table" and message.params or nil
+          local uri = params and params.uri
+          if type(uri) ~= "string" and params ~= nil and type(params.requests) == "table" and
+              type(params.requests[1]) == "table" then
+            uri = params.requests[1].uri
+          end
+          if type(uri) == "string" and uri ~= "" and uri:sub(1, 6) ~= "sus://" then
+            consumeStatedigestOfferForFetch(statedigestRemoteKey(message))
+          end
+          return original(message, ...)
+        elseif cmd == "setup.sync?end" then
+          local key = statedigestRemoteKey(message)
+          local offer = statedigestOfferFor(key)
+          local digest = codexStatedigest()
+          if digest ~= nil then
+            local contentVersion = tonumber(digest.contentVersion)
+            if contentVersion ~= nil then
+              statedigestBaselineContentVersion = contentVersion
+            end
+            local configVersion = tonumber(digest.configVersion)
+            if configVersion ~= nil then
+              statedigestBaselineConfigVersion = configVersion
+            end
+            offer.consumed = offer.version or tonumber(digest.stateVersion)
+          else
+            offer.consumed = offer.version
+          end
+          offer.version = nil
+          return original(message, ...)
         end
       end
       return original(message, ...)
