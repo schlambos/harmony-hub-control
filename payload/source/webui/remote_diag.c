@@ -394,6 +394,7 @@ void rdiag_static_init(struct rdiag_static *s) {
     s->digest_account_id = RDIAG_UNKNOWN;
     s->digest_discovery = RDIAG_DISCOVERY_UNSEEN;
     s->setup_session_type0 = RDIAG_UNKNOWN;
+    s->cloud_blocker = RDIAG_UNKNOWN;
 }
 
 int rdiag_discovery_kind(const char *uri) {
@@ -436,8 +437,33 @@ static int rd_mode_of(const char *json) {
     int kind = rd_top_value(json, "mode", text, sizeof(text));
     if (kind == 0 || kind == 'z') return RDIAG_MODE_UNSET;
     if (kind == 'n' && strcmp(text, "3") == 0) return RDIAG_MODE_NUMERIC_3;
+    if (kind == 'n' && strcmp(text, "2") == 0) return RDIAG_MODE_NUMERIC_2;
     if (kind == 's' && strcmp(text, "3") == 0) return RDIAG_MODE_STRING_3;
     return RDIAG_MODE_OTHER;
+}
+
+int rdiag_prefs_set_mode3(const char *text, char *out, size_t outlen) {
+    const char *p, *v;
+    size_t n;
+    if (!out || outlen == 0) return -1;
+    out[0] = 0;
+    if (!text) return -1;
+    for (p = text; *p && isspace((unsigned char)*p); p++) {}
+    if (*p != '{') return -1;
+    if (rd_mode_of(text) != RDIAG_MODE_NUMERIC_2) return -1;
+    v = json_top_member(text, "mode");
+    /* Exactly the number 2: not 2.0, 20 or 2e0, which stock reads differently. */
+    if (!v || v[0] != '2') return -1;
+    if (v[1] && !isspace((unsigned char)v[1]) && v[1] != ',' && v[1] != '}') return -1;
+    n = strlen(text);
+    if (n + 1 > outlen) return -1;
+    memcpy(out, text, n + 1);
+    out[v - text] = '3';
+    if (rd_mode_of(out) != RDIAG_MODE_NUMERIC_3) {
+        out[0] = 0;
+        return -1;
+    }
+    return 0;
 }
 
 /* 1 present (a number or a non-empty string), 0 missing. */
@@ -622,6 +648,7 @@ static int rd_field(const char *line, const char *key, char *out, size_t outlen)
 
 static int rd_mode_label(const char *v) {
     if (strcmp(v, "3") == 0) return RDIAG_MODE_NUMERIC_3;
+    if (strcmp(v, "2") == 0) return RDIAG_MODE_NUMERIC_2;
     if (strcmp(v, "\"3\"") == 0) return RDIAG_MODE_STRING_3;
     if (strcmp(v, "unset") == 0) return RDIAG_MODE_UNSET;
     return RDIAG_MODE_OTHER;
@@ -848,6 +875,7 @@ static void rd_set_verdict(struct rdiag_verdict *v, const char *code, const char
 static const char *rd_mode_text(int mode) {
     switch (mode) {
     case RDIAG_MODE_NUMERIC_3: return "3";
+    case RDIAG_MODE_NUMERIC_2: return "2 (a hub set up as an Extender)";
     case RDIAG_MODE_STRING_3: return "the text \"3\" instead of the number 3";
     case RDIAG_MODE_UNSET: return "not set";
     default: return "not 3";
@@ -920,6 +948,7 @@ void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
     d.cap = sizeof(v->detail);
     d.len = 0;
     v->detail[0] = 0;
+    v->repair = RDIAG_REPAIR_NONE;
 
     /* The sync finished: nothing about the saved state matters now. */
     if (ran && e->sync_end && e->end_at >= e->ask_at) {
@@ -936,6 +965,20 @@ void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
     /* The hub's saved state first: nothing the remote does helps until it is right. */
     if (rd_static_problems(s, &d)) {
         rd_set_verdict(v, RDIAG_V_HUB_STATE_INVALID, "The hub's saved setup is not valid");
+        /* #278: mode 2 is the one cause the hub can repair itself. Its own
+           setup never seeded, so a remote pairs and never syncs. */
+        if (s->prefs_read && s->mode == RDIAG_MODE_NUMERIC_2) {
+            if (s->cloud_blocker == RDIAG_YES) {
+                v->repair = RDIAG_REPAIR_MODE2;
+                rd_dw_add(&d, " Repair hub setup saves a copy of the hub's setup file as preferences.mode2.bak, changes the mode from 2 to 3 and restarts the hub once. Your account, remotes, devices and activities are not changed.");
+                return;
+            }
+            if (s->cloud_blocker == RDIAG_NO) {
+                v->repair = RDIAG_REPAIR_MODE2_BLOCKER_OFF;
+                rd_dw_add(&d, " Turn the cloud blocker on in Settings, System first: with it off, mode 3 would make the hub try Logitech's servers. Then run this check again to repair the hub's setup.");
+                return;
+            }
+        }
         rd_dw_add(&d, " Attach this report to the GitHub issue: the hub's saved setup needs repair before a remote can finish setting up.");
         return;
     }
@@ -1057,7 +1100,7 @@ void rdiag_diagnose_text(const char *capture, const struct rdiag_static *s,
 }
 
 int rdiag_parse_request(const char *body, int *action, int *restart) {
-    char word[16];
+    char word[24];
     int r;
     if (action) *action = 0;
     if (restart) *restart = 0;
@@ -1065,6 +1108,7 @@ int rdiag_parse_request(const char *body, int *action, int *restart) {
     if (json_top_string(body, "action", word, sizeof(word)) != 1) return -1;
     if (strcmp(word, "start") == 0) *action = 1;
     else if (strcmp(word, "stop") == 0) *action = 2;
+    else if (strcmp(word, "repair_hub_setup") == 0) *action = 3;
     else return -1;
     r = json_top_bool(body, "restart", 0);
     if (restart) *restart = r == 1;

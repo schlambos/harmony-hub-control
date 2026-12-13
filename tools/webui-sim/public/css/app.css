@@ -2048,6 +2048,12 @@ details > summary {
   font-weight: 500;
 }
 
+/* "Repair hub setup" (#278): what it will do, then the button. */
+.remotes-diag-repair {
+  display: grid;
+  gap: var(--space-2);
+}
+
 .remotes-window {
   display: flex;
   align-items: center;

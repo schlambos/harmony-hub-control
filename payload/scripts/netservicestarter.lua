@@ -1714,6 +1714,115 @@ local function seedMinimalResource(name, jsonText)
   return false
 end
 
+-- #278: a hub that Logitech's cloud activated in mode 2 (the stock "Extender"
+-- mode: it has an account id but no resource or sync path, so processGetResource
+-- answers 504 and syncAll answers InvalidMode) and was rooted afterwards keeps
+-- mode 2 in provision/preferences. ensureMinimalOfflineSetup below only runs on
+-- mode 3, so such a hub never got Context/Settings/CapabilityList, isSetupComplete
+-- stayed false, and a screen remote paired (200) but never synced. Stock's own
+-- autoProvisionFromHub answers 502 "not in hub mode" for any hub mode but 3.
+--
+-- With the cloud blocker on (Melodious is the hub's brain, Logitech is not
+-- consulted), move the hub to mode 3: keep a copy of the file as
+-- preferences.mode2.bak (an older copy moves to preferences.mode2.bak.1), save
+-- mode 3 through stock's own load/merge/encode/save, read the file back, and put
+-- the copy back if anything but mode changed. Only the number 2 is touched: the
+-- text "2", mode 0/1/4, a missing mode or an unreadable file are left alone.
+-- Other tasks read the mode once at start, so a hub that was changed restarts
+-- once (the mode no longer matches, so it can't repeat). The seeding below then
+-- runs on mode 3 exactly as on a blank hub.
+local repairMode2Preferences
+do
+  local PROVISION_FOLDER = "luaworks/provision"
+  local PROVISION_FILE = "preferences"
+  local MODE2_BACKUP = "preferences.mode2.bak"
+
+  local function sameValue(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" then
+      return a == b
+    end
+    for key, value in pairs(a) do
+      if not sameValue(value, b[key]) then
+        return false
+      end
+    end
+    for key in pairs(b) do
+      if a[key] == nil then
+        return false
+      end
+    end
+    return true
+  end
+
+  repairMode2Preferences = function()
+    if not cloudBlockerEnabled() then
+      return false
+    end
+    if prefMgr.mode ~= 2 then
+      return false
+    end
+    local syncOk, syncing = pcall(function()
+      return resMgr.isAnySyncInProgress()
+    end)
+    if not syncOk or syncing then
+      return false
+    end
+    local raw = system.loadDataFile(PROVISION_FILE, PROVISION_FOLDER)
+    if type(raw) ~= "string" or raw == "" then
+      log.notice("codex hub setup: mode 2 but preferences unreadable, left as is")
+      return false
+    end
+    local decodeOk, before = pcall(json.decode, raw)
+    if not decodeOk or type(before) ~= "table" or before.mode ~= 2 then
+      log.notice("codex hub setup: mode 2 but preferences not a JSON object with mode 2, left as is")
+      return false
+    end
+
+    if system.fileExists(MODE2_BACKUP, PROVISION_FOLDER) then
+      local older = system.loadDataFile(MODE2_BACKUP, PROVISION_FOLDER)
+      if type(older) == "string" and older ~= "" then
+        system.saveDataFile(MODE2_BACKUP .. ".1", older, PROVISION_FOLDER)
+      end
+    end
+    system.saveDataFile(MODE2_BACKUP, raw, PROVISION_FOLDER)
+    if system.loadDataFile(MODE2_BACKUP, PROVISION_FOLDER) ~= raw then
+      log.notice("codex hub setup: could not keep a copy of preferences, left as is")
+      return false
+    end
+
+    local saveOk, saveErr = pcall(function()
+      prefMgr.saveAll({mode = 3})
+    end)
+    local afterRaw = system.loadDataFile(PROVISION_FILE, PROVISION_FOLDER)
+    local checkOk, after = pcall(json.decode, type(afterRaw) == "string" and afterRaw or "")
+    local intact = saveOk and checkOk and type(after) == "table" and after.mode == 3
+    if intact then
+      for key, value in pairs(before) do
+        if key ~= "mode" and not sameValue(value, after[key]) then
+          intact = false
+        end
+      end
+      for key in pairs(after) do
+        if key ~= "mode" and before[key] == nil then
+          intact = false
+        end
+      end
+    end
+    if not intact then
+      system.saveDataFile(PROVISION_FILE, raw, PROVISION_FOLDER)
+      pcall(function()
+        prefMgr.setValues()
+      end)
+      log.notice("codex hub setup: mode 3 did not save cleanly, preferences put back:", tostring(saveErr))
+      return false
+    end
+
+    log.notice("codex hub setup: mode 2 changed to 3; copy kept as " .. MODE2_BACKUP .. ", restarting once")
+    os.execute("(sleep 15; /sbin/reboot) >/dev/null 2>&1 &")
+    return true
+  end
+end
+
 -- A hub provisioned locally via FRESH_HUB_ACTIVATION (mode 3, no cloud sync)
 -- lacks Context, Settings, and CapabilityList, and statedigest keeps
 -- isSetupComplete=false. A never-activated screen remote (Harmony Ultimate,
@@ -3058,6 +3167,10 @@ if not melodiousOff() then
   local autoOk, autoErr = pcall(ensureMinimalAutomationConfig)
   if not autoOk then
     log.notice("codex AutomationConfig seed failed:", tostring(autoErr))
+  end
+  local modeOk, modeErr = pcall(repairMode2Preferences)
+  if not modeOk then
+    log.notice("codex hub setup mode repair failed:", tostring(modeErr))
   end
   local setupOk, setupErr = pcall(ensureMinimalOfflineSetup)
   if not setupOk then
