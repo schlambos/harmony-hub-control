@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { deflateSync } from "node:zlib";
 
 const require = createRequire(import.meta.url);
 const { _electron: electron } = require("playwright");
@@ -1193,3 +1194,170 @@ test(
     }
   }
 );
+
+/* -- Remote background upload under the real desktop CSP -------------------
+   The shell-e2e preview window above serves the UI without the packaged
+   policy, which is how the blob: picker regression shipped: scheme.js
+   allows img-src 'self' data: only, so a picked file loaded through
+   URL.createObjectURL was blocked in every desktop app and every upload
+   failed with "That file isn't a picture the browser can open." This test
+   drives the main window (melodious://app, scheme.js CSP) against the sim:
+   a valid PNG must reach framing, palette-encode and save; a noise PNG
+   must reach the 32 KB size-limit refusal. It fails on the blob: picker. */
+
+const PNG_CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function pngChunk(type, data) {
+  const out = Buffer.alloc(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  out.write(type, 4, "latin1");
+  data.copy(out, 8);
+  let crc = 0xffffffff;
+  for (const byte of out.subarray(4, 8 + data.length)) {
+    crc = PNG_CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  }
+  out.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 8 + data.length);
+  return out;
+}
+
+function makePng(width, height, pixel) {
+  const raw = Buffer.alloc(height * (1 + width * 4));
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const at = y * (1 + width * 4) + 1 + x * 4;
+      const [r, g, b] = pixel(x, y);
+      raw[at] = r;
+      raw[at + 1] = g;
+      raw[at + 2] = b;
+      raw[at + 3] = 255;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+test("remote background upload works under the desktop CSP", { timeout: 240_000 }, async () => {
+  const bgSimPort = SIM_PORT + 23;
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-bg-e2e-userdata-"));
+  const shotsDir =
+    process.env.MELODIOUS_E2E_SCREENSHOT_DIR ||
+    fs.mkdtempSync(path.join(os.tmpdir(), "melodious-bg-e2e-shots-"));
+  fs.mkdirSync(shotsDir, { recursive: true });
+  const simProc = spawn(
+    process.execPath,
+    [path.join(REPO_ROOT, "tools/webui-sim/server.mjs")],
+    { env: { ...process.env, PORT: String(bgSimPort) }, stdio: "ignore" }
+  );
+  let electronApp = null;
+  const backgroundOf = async () => {
+    const reply = await (await fetch(`http://127.0.0.1:${bgSimPort}/api/remote-background`)).json();
+    const setting = (name) => reply.settings.Settings.find((s) => s.Name === name);
+    return {
+      current: setting("BackgroundImage").Values[0] ?? "",
+      isDefault: setting("BackgroundImage").Values[0] === setting("BackgroundImage").DefaultValue,
+      pictures: setting("UserImages").Values,
+    };
+  };
+  try {
+    await waitForHttp(`http://127.0.0.1:${bgSimPort}/api/system-status`);
+    electronApp = await electron.launch({
+      args: [DESKTOP_DIR],
+      env: {
+        ...process.env,
+        MELODIOUS_E2E: "1",
+        MELODIOUS_USER_DATA_DIR: userDataDir,
+        // Land straight in the shell over the real melodious://app scheme,
+        // whose CSP is buildCsp's — the policy the packaged app enforces.
+        MELODIOUS_INITIAL_HOST: "127.0.0.1",
+        MELODIOUS_INITIAL_PORT: String(bgSimPort),
+      },
+    });
+    const page = await electronApp.firstWindow();
+    const consoleErrors = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    await page.waitForSelector("#view-remote:not([hidden])", { timeout: 15000 });
+    await page.evaluate(() => { window.location.hash = "#remotes"; });
+    await page.waitForSelector("#view-remotes:not([hidden])", { timeout: 15000 });
+    await page.getByRole("button", { name: /Choose picture/ }).waitFor({ timeout: 15000 });
+    const fileInput = page.locator('#view-remotes input[type="file"]');
+
+    // A valid PNG reaches framing, palette-encodes and saves on the hub.
+    await fileInput.setInputFiles({
+      name: "solid.png",
+      mimeType: "image/png",
+      buffer: makePng(64, 64, () => [37, 99, 168]),
+    });
+    await page.waitForSelector("canvas[data-bg-preview]", { timeout: 15000 });
+    await page.screenshot({ path: path.join(shotsDir, "remote-background-framing.png") });
+    await page.getByRole("button", { name: "Use as background" }).click();
+    await page.waitForFunction(
+      () => document.querySelector("#snackbars")?.textContent.includes("Saved on the hub"),
+      null,
+      { timeout: 30000 }
+    );
+    const saved = await backgroundOf();
+    assert.equal(saved.isDefault, false, "the picked picture became the background");
+    assert.deepEqual(saved.pictures, [saved.current]);
+    await page.screenshot({ path: path.join(shotsDir, "remote-background-saved.png") });
+
+    // A noise PNG reaches the palette size limit: refused in plain words,
+    // and nothing more is stored. xorshift32 bytes, not an LCG's: the
+    // LCG's output bytes are correlated enough that the palette encoder
+    // squeezes the "noise" under the 32 KB cap and the save succeeds.
+    let seed = 0x12345678;
+    const noiseByte = () => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      seed >>>= 0;
+      return (seed >>> 24) & 0xff;
+    };
+    await page.getByRole("button", { name: /Choose picture/ }).waitFor({ timeout: 15000 });
+    await fileInput.setInputFiles({
+      name: "noise.png",
+      mimeType: "image/png",
+      buffer: makePng(240, 320, () => [noiseByte(), noiseByte(), noiseByte()]),
+    });
+    await page.waitForSelector("canvas[data-bg-preview]", { timeout: 15000 });
+    await page.getByRole("button", { name: "Use as background" }).click();
+    await page.waitForFunction(
+      () => document.querySelector("#snackbars")?.textContent.includes("too large for the remote"),
+      null,
+      { timeout: 60000 }
+    );
+    assert.deepEqual((await backgroundOf()).pictures, saved.pictures, "the refused picture was not stored");
+    assert.deepEqual(
+      consoleErrors.filter((t) => /Content Security Policy/.test(t) && /blob:/.test(t)),
+      [],
+      "no blob: image was blocked by the desktop CSP"
+    );
+  } finally {
+    if (electronApp) {
+      await electronApp.close().catch(() => {});
+    }
+    simProc.kill();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    if (!process.env.MELODIOUS_E2E_SCREENSHOT_DIR) {
+      fs.rmSync(shotsDir, { recursive: true, force: true });
+    }
+  }
+});

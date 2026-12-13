@@ -100,6 +100,7 @@ export function createRemotesView(section) {
   let windowSeconds = DEFAULT_WINDOW;
   let pairing = null; // { endsAt } while this page holds a window open
   let outcome = null; // pairOutcome of the last window
+  let pairResultAbort = null; // aborts this view's pairing dialog when it is left
   let multiRemote = false; // the hub runs the multi-remote hal
   let unpairing = 0; // slot being unpaired
   let addingKeys = false; // saving the activity maps a paired remote lacks
@@ -467,23 +468,30 @@ export function createRemotesView(section) {
     ctx.drawImage(framing.image, r.x, r.y, r.width, r.height, 0, 0, canvas.width, canvas.height);
   }
 
+  /* Read the file as a data: URL, not a blob: one: the desktop app's and
+     the web gateway's Content-Security-Policy allow only 'self' and data:
+     images, so a blob: URL was blocked and every background upload failed
+     there ("That file isn't a picture the browser can open."). This is the
+     same fix favourites' logos and activity icon uploads already use; it
+     needs no wider CSP in either place. */
   function chooseFile(file) {
     if (!file) return;
-    const url = URL.createObjectURL(file);
-    const image = new Image();
-    image.onload = () => {
-      framing = { image, url, zoom: 1, panX: 0, panY: 0 };
-      renderBackground();
+    const refuse = () => snackbar("That file isn't a picture the browser can open.", { error: true });
+    const reader = new FileReader();
+    reader.onerror = refuse;
+    reader.onload = () => {
+      const image = new Image();
+      image.onload = () => {
+        framing = { image, zoom: 1, panX: 0, panY: 0 };
+        renderBackground();
+      };
+      image.onerror = refuse;
+      image.src = String(reader.result ?? "");
     };
-    image.onerror = () => {
-      URL.revokeObjectURL(url);
-      snackbar("That file isn't a picture the browser can open.", { error: true });
-    };
-    image.src = url;
+    reader.readAsDataURL(file);
   }
 
   function stopFraming() {
-    if (framing) URL.revokeObjectURL(framing.url);
     framing = null;
     drag = null;
   }
@@ -694,13 +702,26 @@ export function createRemotesView(section) {
     render();
   }
 
+  /* A pairing dialog this view owns. Leaving the view aborts it (onHide),
+     which closes the modal instead of stranding it over the next screen
+     until OK is pressed; the pairing outcome still shows inline on this
+     page (outcomeNotice), so nothing is lost by dismissing it. */
+  async function pairDialog(options) {
+    pairResultAbort = new AbortController();
+    try {
+      return await confirmDialog({ ...options, signal: pairResultAbort.signal });
+    } finally {
+      pairResultAbort = null;
+    }
+  }
+
   async function pair() {
     if (busy()) return;
     const now = paired().map((r) => `${r.name} (slot ${r.slot})`).join(", ");
     const rule = multiRemote
       ? "A remote without a screen joins alongside them, even one of a model already paired; a remote with a screen or a keyboard replaces an older one."
       : "A new remote of one of those kinds replaces that one; a remote of any other kind joins alongside them.";
-    const ok = await confirmDialog({
+    const ok = await pairDialog({
       title: "Open the pairing window?",
       text: now
         ? `Paired now: ${now}. ${rule}`
@@ -740,7 +761,7 @@ export function createRemotesView(section) {
     }
     const pairedText = pairedMessage(outcome);
     if (pairedText && !section.hidden) {
-      await confirmDialog({ title: "Remote paired", text: pairedText, confirmLabel: "OK", cancel: false });
+      await pairDialog({ title: "Remote paired", text: pairedText, confirmLabel: "OK", cancel: false });
     }
     /* A screen remote only asks the hub for its setup on charger power, so
        watch for that request from now on instead of leaving the user to
@@ -878,6 +899,7 @@ export function createRemotesView(section) {
       render();
     },
     onHide() {
+      pairResultAbort?.abort();
       stopFraming();
     },
     confirmLeave,

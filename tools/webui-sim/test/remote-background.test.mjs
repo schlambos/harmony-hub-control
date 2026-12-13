@@ -213,6 +213,34 @@ describe("palette background encoding", () => {
   });
 });
 
+/* The picked file is shown as an Image to frame it. The desktop app's CSP
+   (desktop/src/scheme.js) and the web gateway's (webui.py) both allow
+   img-src 'self' data: only, so a blob: URL blocked every background upload
+   in the desktop app ("That file isn't a picture the browser can open.").
+   The picker therefore reads the file as a data: URL, like favorites'
+   logos and the activity icon upload already do. */
+describe("the background picker under the desktop/gateway image policy", () => {
+  const view = readFileSync(new URL("../public/js/views/remotes.js", import.meta.url), "utf8");
+  const chooseFile = view.slice(view.indexOf("function chooseFile"), view.indexOf("function stopFraming"));
+
+  it("reads the picked file as a data: URL, not a blob: one", () => {
+    assert.match(chooseFile, /readAsDataURL\(file\)/);
+    assert.doesNotMatch(chooseFile, /createObjectURL/);
+    assert.doesNotMatch(chooseFile, /revokeObjectURL/);
+  });
+
+  it("leaves no other picked-file image on a blob: URL in the shared UI", () => {
+    // The one remaining createObjectURL in remotes.js downloads the
+    // diagnostics text file through an <a>, never an <img>.
+    assert.doesNotMatch(view, /createObjectURL\(file\)/);
+    for (const file of ["../public/js/views/favorites.js", "../public/vendor/activity-ui.js"]) {
+      const source = readFileSync(new URL(file, import.meta.url), "utf8");
+      assert.match(source, /readAsDataURL\(file\)/, file);
+      assert.doesNotMatch(source, /createObjectURL\(file\)/, file);
+    }
+  });
+});
+
 /* The Remotes page re-renders on every hub update. The Background card must
    survive that: on the hub a file picked while the page re-rendered went to a
    detached input and was lost, and a drag or zoom broke mid-gesture. */

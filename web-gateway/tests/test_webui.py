@@ -61,6 +61,22 @@ def test_index_is_derived_deterministically_and_preloads_the_whole_module_graph(
         assert url not in page.replace("http://www.w3.org", "")
 
 
+@needs_sources
+def test_remote_background_picker_reads_a_data_url_the_gateway_csp_allows():
+    # The screen-remote background picker (canonical shared UI, which the
+    # gateway serves under this same CSP where the view is included) loads
+    # the picked file as an Image. The gateway CSP, like the desktop app's,
+    # allows img-src 'self' data: only, so a blob: URL from
+    # URL.createObjectURL was blocked and every upload failed; the picker
+    # must read a data: URL, which this CSP already allows.
+    remotes = (webui.CANONICAL_DIR / "js/views/remotes.js").read_text(encoding="utf-8")
+    choose_file = remotes[remotes.index("function chooseFile"):remotes.index("function stopFraming")]
+    assert "readAsDataURL" in choose_file
+    assert "createObjectURL" not in choose_file
+    img_src = next(d for d in webui.content_security_policy(None).split("; ") if d.startswith("img-src"))
+    assert "data:" in img_src.split(), img_src
+
+
 def test_index_transform_refuses_a_changed_canonical_page():
     with pytest.raises(WebUIError, match="sim-chip|expected one line"):
         derive_index('<link rel="icon" href="data:image/png;base64,iVBORw0KGgo=">\n', [])

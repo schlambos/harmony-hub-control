@@ -34,6 +34,21 @@ const files = {
   // demand (repair_known_protocols_for_current_commands) exactly like the box.
   "ProtocolList.json": { Protocols: [] },
   "AutomationConfig.json": {},
+  // The screen remote's synced settings, as the sim fixture holds them:
+  // without this /api/remote-background answers settings:null and the
+  // Background card (and its uploads) have nowhere to go.
+  "Settings.json": {
+    RemoteName: "Harmony Touch",
+    Settings: [
+      { SettingId: 1, Name: "UserImages", MaxCount: 5, MinCount: 0, DefaultValue: null, Values: [] },
+      {
+        SettingId: 2, Name: "BackgroundImage", MaxCount: 1, MinCount: 0,
+        DefaultValue: "00000000-0000-4000-8000-0000000000d1.png",
+        Values: ["00000000-0000-4000-8000-0000000000d1.png"],
+      },
+      { SettingId: 5, Name: "ScreenTimeout", MaxCount: 1, MinCount: 0, DefaultValue: null, Values: ["10"] },
+    ],
+  },
 };
 
 for (const [name, value] of Object.entries(files)) {
