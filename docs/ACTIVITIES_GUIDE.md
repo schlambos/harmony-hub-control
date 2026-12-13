@@ -469,6 +469,15 @@ the step's `sent` line afterwards. These lines name silent skips:
 - `activity step no change: SetValue Power=Off ... (already Off)`: normal.
   When an activity ends, the hub asks every device for Power=Off a second
   time after it has already turned it off.
+- `activity step no change: SetValue ... (skipped: <reason>)`: the device was
+  in the activity but the hub had nothing to send for it, and the reason says
+  why. `the device's power is manual` means the device has no power-on
+  command, so listing it in the activity ("turns on last", "Also turn on with
+  this activity") runs nothing. A Home Assistant script, scene or button is
+  written with its one action as its power-on, so it runs when the activity
+  starts and not when the activity ends. A script written by an older
+  Melodious is fixed the next time Home Assistant sends its devices to the
+  hub: restart Home Assistant, or reload the Melodious integration, once.
 
 Ending an activity logs `activity stop requested`, one `activity stop step
 sent` per power-off, and `activity stop finished` with the error code. If a

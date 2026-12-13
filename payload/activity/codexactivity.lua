@@ -3920,6 +3920,33 @@ local HA_FAMILY = {
   retainReferenced = true,
   idPattern = "^[a-z0-9_]+%.[a-z0-9_]+$", idHint = "an entity ID such as light.kitchen"
 }
+-- One-action entities: a script or scene runs, a button is pressed. They have
+-- a single command and no power, so the integration sends them with power
+-- null. What each one's command may be (the service the integration's
+-- webhook runs), and so what may stand in for its Power On.
+HA_FAMILY.oneAction = {domains = {
+  script = "turn_on", scene = "turn_on", button = "press", input_button = "press"
+}}
+-- The command that is a spec's whole job, or nil: exactly one command, on an
+-- entity of one of those domains, running that domain's action. A v2 command
+-- value is alias:action; a v1 value is the action alone.
+function HA_FAMILY.oneAction.commandOf(spec, isV2)
+  if type(spec.commands) ~= "table" or #spec.commands ~= 1 then
+    return nil
+  end
+  local command = spec.commands[1]
+  local entity, action = spec.entity, command.value
+  if isV2 then
+    local alias
+    alias, action = string.match(command.value, "^([^:]+):(.+)$")
+    entity = alias and spec.aliasToEntity[alias] or nil
+  end
+  local domain = type(entity) == "string" and string.match(entity, "^([a-z0-9_]+)%.") or nil
+  if domain and HA_FAMILY.oneAction.domains[domain] == action then
+    return command.name
+  end
+  return nil
+end
 -- Logging for calls the hub makes to Home Assistant, kept on the family
 -- table: the chunk is at Lua's 200-local limit, so this adds no local.
 -- The engine answers an IP command 200 as soon as it is queued; the HTTP
@@ -4759,7 +4786,13 @@ local function haDeviceSpecFrom(raw, index, family)
   end
   local power = raw.power
   if power == nil or power == json.null then
-    spec.power = {type = 0}
+    -- A script, scene or button device is one action with no power of its
+    -- own. Written as "no power" (type 0) the stock reader marks it
+    -- ManualPower and its Power On step never sends, so the activity
+    -- editor's "turns on last" run nothing (#552). Wire the one action as its
+    -- Power On, like the wake-only Switch 2, so the activity runs it.
+    local action = HA_FAMILY.oneAction.commandOf(spec, isV2)
+    spec.power = action and {type = 1, on = action} or {type = 0}
   elseif type(power) ~= "table" then
     return nil, label .. ": power must be an object"
   elseif power.toggle ~= nil and power.toggle ~= json.null then
@@ -10065,6 +10098,48 @@ function remoteMapRepair.activitySteps.fireCommands(original)
   end
 end
 
+-- Why a state step (power, input, channel) built no command, for the log
+-- line (#552: a script device on manual power ran nothing and said nothing
+-- useful). Reads the engine's own device the way stock getStateCommands does.
+function remoteMapRepair.activitySteps.whyNoCommand(name, parameters, device, priorState)
+  local value = tostring(parameters.Value or "-")
+  if name == "SetValue" and priorState ~= nil and priorState == parameters.Value then
+    return "already " .. value
+  end
+  local stateId = parameters.State
+  local properties = type(device.properties) == "table" and device.properties or {}
+  if name == "SetValue" and stateId == "Power" then
+    -- Stock returns before it reads any power action when ManualPower is set
+    -- (a device with no power type) or, for Off, when the device is always on.
+    if properties.ManualPower == "true" then
+      return "skipped: the device's power is manual, so the hub sends none of its power commands"
+    end
+    if properties.AlwaysOn == "true" and parameters.Value == "Off" then
+      return "skipped: the device is set to stay on"
+    end
+  end
+  if name == "SetValue" and type(device.states) == "table" then
+    local state = device.states[stateId]
+    if type(state) ~= "table" then
+      return "skipped: the device has no " .. tostring(stateId or "-") .. " setting"
+    end
+    if type(state.values) == "table" and parameters.Value ~= nil then
+      local known = false
+      for _, candidate in ipairs(state.values) do
+        if candidate == parameters.Value then
+          known = true
+          break
+        end
+      end
+      if not known then
+        return "skipped: the device has no " .. value .. " value for " .. tostring(stateId or "-")
+      end
+    end
+    return "skipped: the device has no command set for " .. tostring(stateId or "-") .. " " .. value
+  end
+  return "nothing to send"
+end
+
 function remoteMapRepair.activitySteps.getCommands(originalGetCommands)
   return function(self, device, list, stateDelay, helpStage)
     local name = type(self) == "table" and self.name or nil
@@ -10089,10 +10164,7 @@ function remoteMapRepair.activitySteps.getCommands(originalGetCommands)
     if type(list) == "table" and before ~= nil and #list == before and name ~= nil and name ~= "SendDelay" then
       local deviceId = parameters.DeviceId
       if device ~= nil and remoteMapRepair.activitySteps.isStateStep(name) then
-        local why = "nothing to send"
-        if name == "SetValue" and priorState ~= nil and priorState == parameters.Value then
-          why = "already " .. tostring(parameters.Value)
-        end
+        local why = remoteMapRepair.activitySteps.whyNoCommand(name, parameters, device, priorState)
         log.notice("codexactivity: activity step no change: " .. tostring(name) ..
           " " .. tostring(parameters.State or "-") .. "=" .. tostring(parameters.Value or "-") ..
           " device=" .. tostring(deviceId) .. " (" .. why .. ")")

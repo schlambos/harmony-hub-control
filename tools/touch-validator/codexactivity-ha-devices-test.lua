@@ -802,6 +802,109 @@ check("issue #162: once MapList reference is cleared, Salon and protocol are rem
     #cleanupSalon.retained == 0 and haEntry() == nil and haProtocol() == nil,
   encodeJson(cleanupSalon))
 
+-- #552: a script, scene or button device is one action with no power. The
+-- integration sends it with power null; written as "no power" the stock reader
+-- marks it ManualPower and an activity that lists it never runs it. It is
+-- written with its one action as Power On instead (Off is a no-op), and only
+-- when the command really is that domain's one action.
+resetHub(seedState())
+do
+  local function powerOf(deviceName)
+    for _, e in ipairs(stored("DeviceList").DevicesWithFeatures) do
+      if e.Device.Name == deviceName then return featureOf(e, "PowerFeature") end
+    end
+  end
+  local response = commit({ webhook = WEBHOOK, devices = {
+    { entity = "script.sound_out", name = "Sound Out", commands = { { name = "Set Sound Out", value = "turn_on" } } },
+    { entity = "scene.movie", name = "Movie Scene", commands = { { name = "Activate", value = "turn_on" } }, power = NULL },
+    { entity = "button.doorbell", name = "Doorbell", commands = { { name = "Press", value = "press" } } },
+    { entity = "input_button.reset", name = "Reset", commands = { { name = "Press Reset", value = "press" } } },
+    { entity = "script.two", name = "Two Actions", commands = {
+      { name = "Run", value = "turn_on" }, { name = "Stop", value = "turn_off" } } },
+    { entity = "script.wrong", name = "Wrong Action", commands = { { name = "Off", value = "turn_off" } } },
+    { entity = "media_player.lonely", name = "Lonely Player", commands = { { name = "Turn On", value = "turn_on" } } },
+    { entity = "remote.lonely", name = "Lonely Remote", commands = { { name = "Press", value = "press" } } },
+    { entity = "script.explicit", name = "Explicit", commands = {
+      { name = "Run", value = "turn_on" }, { name = "Quit", value = "turn_on" } },
+      power = { on = "Run", off = "Quit" } },
+  } })
+  check("#552: the one-action set commits", response.ok == true, encodeJson(response))
+  local script = powerOf("Sound Out")
+  check("#552: a script's one command is its Power On, with no Power Off",
+    script and script.PowerTypeId == 1 and #script.PowerOnActions == 1 and
+      script.PowerOnActions[1].IRCommandName == "Set Sound Out" and
+      #script.PowerOffActions == 0 and #script.PowerToggleActions == 0,
+    encodeJson(script))
+  check("#552: power is not manual: the stock reader reads type 1, not 0",
+    script and script.PowerTypeId ~= 0)
+  local scene = powerOf("Movie Scene")
+  check("#552: a scene sent with power null is a Power On too",
+    scene and scene.PowerTypeId == 1 and scene.PowerOnActions[1].IRCommandName == "Activate",
+    encodeJson(scene))
+  local button = powerOf("Doorbell")
+  check("#552: a button is a Power On",
+    button and button.PowerTypeId == 1 and button.PowerOnActions[1].IRCommandName == "Press",
+    encodeJson(button))
+  local inputButton = powerOf("Reset")
+  check("#552: an input_button is a Power On",
+    inputButton and inputButton.PowerTypeId == 1 and inputButton.PowerOnActions[1].IRCommandName == "Press Reset",
+    encodeJson(inputButton))
+  local two = powerOf("Two Actions")
+  check("#552: a script with two commands stays without power (no way to pick one)",
+    two and two.PowerTypeId == 0 and #two.PowerOnActions == 0, encodeJson(two))
+  local wrong = powerOf("Wrong Action")
+  check("#552: a script whose one command is not its run action stays without power",
+    wrong and wrong.PowerTypeId == 0 and #wrong.PowerOnActions == 0, encodeJson(wrong))
+  local player = powerOf("Lonely Player")
+  check("#552: other domains keep no power (a lone media_player turn_on is not a script)",
+    player and player.PowerTypeId == 0 and #player.PowerOnActions == 0, encodeJson(player))
+  local remote = powerOf("Lonely Remote")
+  check("#552: a remote entity's press keeps no power",
+    remote and remote.PowerTypeId == 0 and #remote.PowerOnActions == 0, encodeJson(remote))
+  local explicit = powerOf("Explicit")
+  check("#552: power the integration did send is left as sent",
+    explicit and explicit.PowerTypeId == 1 and explicit.PowerOnActions[1].IRCommandName == "Run" and
+      explicit.PowerOffActions[1].IRCommandName == "Quit", encodeJson(explicit))
+
+  -- Merged (v2) devices: the value is alias:action, and the alias names the entity.
+  resetHub(seedState())
+  local v2 = commit({ webhook = WEBHOOK, devices = {
+    { key = "script.night", name = "Night Script", model = "Script",
+      entities = { { alias = "script.night", entity = "script.night" } },
+      commands = { { name = "Run Night", value = "script.night:turn_on" } }, power = NULL, inputs = {} },
+    { key = "script.bad_alias", name = "Bad Alias", model = "Script",
+      entities = { { alias = "s", entity = "media_player.tv" } },
+      commands = { { name = "Run Bad", value = "s:turn_on" } }, power = NULL, inputs = {} },
+  } })
+  check("#552: the merged set commits", v2.ok == true, encodeJson(v2))
+  check("#552: a merged device that is one script is a Power On",
+    powerOf("Night Script") and powerOf("Night Script").PowerTypeId == 1 and
+      powerOf("Night Script").PowerOnActions[1].IRCommandName == "Run Night",
+    encodeJson(powerOf("Night Script")))
+  check("#552: a merged device whose entity is not a one-action domain keeps no power",
+    powerOf("Bad Alias") and powerOf("Bad Alias").PowerTypeId == 0, encodeJson(powerOf("Bad Alias")))
+
+  -- A device already on the hub with no power is repaired by the next push.
+  resetHub(seedState())
+  commit({ webhook = WEBHOOK, devices = { { entity = "script.sound_out", name = "Sound Out",
+    commands = { { name = "Set Sound Out", value = "turn_on" } } } } })
+  local rewritten = stored("DeviceList")
+  for _, e in ipairs(rewritten.DevicesWithFeatures) do
+    if e.Device.Name == "Sound Out" then
+      local feature = featureOf(e, "PowerFeature")
+      feature.PowerTypeId = 0
+      feature.PowerOnActions = {}
+    end
+  end
+  hub.files.DeviceList.text = encodeJson(rewritten)
+  local repair = commit({ webhook = WEBHOOK, devices = { { entity = "script.sound_out", name = "Sound Out",
+    commands = { { name = "Set Sound Out", value = "turn_on" } } } } })
+  check("#552: the next push repairs a script written before, with its command IDs kept",
+    repair.ok and repair.changed and repair.updated[1] == "Sound Out" and
+      powerOf("Sound Out").PowerTypeId == 1 and powerOf("Sound Out").PowerOnActions[1].IRCommandName == "Set Sound Out",
+    encodeJson(repair))
+end
+
 -- #36: the commit answers with the full webhook URL. Hub logs show only
 -- its origin, including when a failed or discarded call is reported.
 resetHub(seedState())
