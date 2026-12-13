@@ -63,7 +63,15 @@ async function checkWebOsReachable(action) {
 
 /** "Volume up → Living room amp · VolumeUp", the resolved line under the tabs. */
 export function describe(label, action) {
+  if (!action) return label;
+  if (action.kind === "sequence") return `${label} → runs “${action.name || "a sequence"}”`;
   return `${label} → ${hub.deviceName(action.deviceId)} · ${action.command}`;
+}
+
+/* What a press or hold does, in a few words (a key's accessible name). */
+function actionText(action) {
+  if (action.kind === "sequence") return `runs “${action.name || "a sequence"}”`;
+  return `${hub.deviceName(action.deviceId)} ${action.command}`;
 }
 
 /**
@@ -205,15 +213,17 @@ function keyLabel(keys, key, label) {
   const entry = keys.get(key);
   const name = label ?? KEY_LABELS[key] ?? key;
   if (!entry) return `${name}, not set up`;
-  const hold = entry.hold ? `; hold: ${hub.deviceName(entry.hold.deviceId)} ${entry.hold.command}` : "";
-  return `${name}: ${hub.deviceName(entry.press.deviceId)} ${entry.press.command}${hold}`;
+  // A key with only a hold has no press to name (#542).
+  const press = entry.press ? actionText(entry.press) : "";
+  const hold = entry.hold ? `hold: ${actionText(entry.hold)}` : "";
+  return `${name}: ${[press, hold].filter(Boolean).join("; ")}`;
 }
 
 function key(keys, k, inner, { cls = "", label } = {}) {
   const entry = keys.get(k);
   const mapped = Boolean(entry);
   const haInfo = entry?.press?.deviceId ? hub.haDeviceState(entry.press.deviceId) : null;
-  const redundant = mapped && isHaCommandRedundant(entry.press.command, haInfo);
+  const redundant = mapped && Boolean(entry.press?.command) && isHaCommandRedundant(entry.press.command, haInfo);
   return `<button type="button" class="rk${cls ? ` ${cls}` : ""}${entry?.hold ? " has-hold" : ""}${redundant ? " is-redundant" : ""}" data-key="${k}" aria-label="${escapeHtml(keyLabel(keys, k, label))}"${mapped ? "" : " disabled"}>${inner}</button>`;
 }
 

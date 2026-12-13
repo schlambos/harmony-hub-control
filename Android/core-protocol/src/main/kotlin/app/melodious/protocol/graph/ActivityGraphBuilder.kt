@@ -527,15 +527,15 @@ object ActivityGraphBuilder {
                 }
                 val key = canonicalKeyFor(map, rawKey) ?: continue
                 if (key in out) continue
-                val pressAction = btn["ButtonAction"] as? JsonObject ?: continue
+                val pressAction = btn["ButtonAction"] as? JsonObject
                 // #369: a press can run a sequence instead of one command.
-                val pressType = pressAction["__type"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val pressType = pressAction?.text("__type").orEmpty()
                 val pressSeqId = if (pressType.contains("ButtonSequenceAction")) {
-                    pressAction["SequenceId"]?.jsonPrimitive?.intOrNull
+                    pressAction?.get("SequenceId")?.jsonPrimitive?.intOrNull
                 } else null
-                val pressDevId = if (pressSeqId != null) "" else pressAction["DeviceId-"]?.jsonPrimitive?.content ?: continue
-                val pressCmd = if (pressSeqId != null) "" else pressAction["CommandName"]?.jsonPrimitive?.content ?: continue
-                val pressFnId = pressAction["FunctionId-"]?.jsonPrimitive?.intOrNull ?: 0
+                val pressDevId = if (pressSeqId != null) "" else pressAction?.get("DeviceId-")?.jsonPrimitive?.content.orEmpty()
+                val pressCmd = if (pressSeqId != null) "" else pressAction?.get("CommandName")?.jsonPrimitive?.content.orEmpty()
+                val pressFnId = pressAction?.get("FunctionId-")?.jsonPrimitive?.intOrNull ?: 0
                 val pressSeqName = pressSeqId?.let { seqId ->
                     ((map["Sequences"] as? JsonArray).orEmpty()).mapNotNull { it as? JsonObject }
                         .firstOrNull { it["SequenceId"]?.jsonPrimitive?.intOrNull == seqId }?.text("Name")
@@ -559,11 +559,20 @@ object ActivityGraphBuilder {
                 val doubleCmd = doubleAction?.get("CommandName")?.jsonPrimitive?.content
                 val doubleFnId = doubleAction?.get("FunctionId-")?.jsonPrimitive?.intOrNull ?: 0
 
+                // #542: the remote view lights a key with any action. A key
+                // whose press is missing (or sends nothing) but whose hold or
+                // double press does something is assigned there; a wizard
+                // draft still needs a press, so it keeps skipping such keys.
+                val hasPress = pressSeqId != null || (pressDevId.isNotBlank() && pressCmd.isNotBlank())
+                val hasHold = holdSeqId != null || (!holdDevId.isNullOrBlank() && !holdCmd.isNullOrBlank())
+                val hasDouble = !doubleDevId.isNullOrBlank() && !doubleCmd.isNullOrBlank()
+                if (!hasPress && !(forRemote && (hasHold || hasDouble))) continue
+
                 out[key] = ResolvedButtonAction(
                     buttonKey = key,
                     buttonLabel = RemoteLayout.LABEL_BY_BUTTON_KEY[key] ?: key,
                     pressDeviceId = pressDevId,
-                    pressDeviceName = devicesById[pressDevId]?.name ?: "Device $pressDevId",
+                    pressDeviceName = if (pressDevId.isBlank()) "" else devicesById[pressDevId]?.name ?: "Device $pressDevId",
                     pressCommand = pressCmd,
                     pressFunctionId = pressFnId,
                     holdDeviceId = holdDevId,

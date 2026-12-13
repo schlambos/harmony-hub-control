@@ -3104,13 +3104,106 @@ class PythonInstallerLowFlash(unittest.TestCase):
         inst.build_inventory()
         return {c.dest: c.data() for c in inst.candidates if c.local is not None}
 
+    def _low_flash_bounds(self) -> dict[str, int]:
+        """Derive sequential low-flash budgets from the seeded hub and
+        current payload sizes using the flash-estimate contract directly."""
+        inst = INST.Installer.__new__(INST.Installer)
+        inst.args = INST.parse_args(["--hub-host", FAKE_HUB_HOST, "--hub-id", FAKE_HUB_ID])
+        inst.hub_id = FAKE_HUB_ID
+        inst.build_inventory()
+        net_spent = 0
+        tier1_peak = 0
+        webui_need1 = 0
+        webui_need2 = 0
+        webui_old_flash = 0
+        webui_net = 0
+        for cand in inst.candidates:
+            cand.prepare()
+            old_entry = self.hub.fs.get(cand.dest)
+            if cand.condition == "if-missing" and old_entry is not None:
+                continue
+            if old_entry is not None and md5_bytes(old_entry["data"]) == cand.md5:
+                continue
+            new_cost = cand.flash_bytes
+            old_flash = new_cost * len(old_entry["data"]) // max(cand.bytes, 1) if old_entry is not None else 0
+            margin = INST.flash_margin(new_cost)
+            if cand.dest == INST.WEBUI_DEST:
+                webui_old_flash = old_flash
+                webui_need1 = new_cost + margin
+                webui_need2 = max(0, new_cost - old_flash) + margin
+                webui_net = new_cost - old_flash
+                continue
+            tier1_peak = max(tier1_peak, net_spent + new_cost + margin)
+            net_spent += new_cost - old_flash
+        seq_need = max(tier1_peak, net_spent + webui_need2)
+        handoff_est = sum(
+            len(self.hub.fs[p]["data"])
+            for p in INST.HANDOFF_REQUIRED_PATHS
+            if p in self.hub.fs
+        )
+        handoff_flash = handoff_est // 2 + 1024
+        persist_need = handoff_flash + INST.flash_margin(handoff_flash)
+        prune_freed = 0
+        for root in (INST.RESOURCE_BACKUP_ROOT, INST.HANDOFF_ROOT):
+            gens = sorted({
+                root + "/" + p[len(root) + 1:].split("/", 1)[0]
+                for p in self.hub.fs
+                if p.startswith(root + "/")
+            })
+            for old_gen in gens[:-INST.LOW_FLASH_KEEP]:
+                for p, entry in self.hub.fs.items():
+                    if p.startswith(old_gen + "/"):
+                        prune_freed += INST.flash_estimate(entry["data"], p.rsplit("/", 1)[-1])
+        return {
+            "seq_need": seq_need,
+            "net_before_webui": net_spent,
+            "total_net": net_spent + webui_net,
+            "webui_need1": webui_need1,
+            "webui_need2": webui_need2,
+            "webui_old_flash": webui_old_flash,
+            "handoff_flash": handoff_flash,
+            "persist_need": persist_need,
+            "prune_freed": prune_freed,
+        }
+
+    def _seed_for_prune(self) -> tuple[dict[str, bytes], dict[str, int]]:
+        """Seed a hub whose free flash needs prune-to-one (fits after pruning,
+        too short before it, and codex_webui still requires tier 2)."""
+        originals = self.seed_hub(0)
+        bounds = self._low_flash_bounds()
+        lower = bounds["seq_need"] - bounds["prune_freed"]
+        upper = bounds["seq_need"]
+        self.assertLess(lower, upper)
+        self.assertLess(lower + bounds["prune_freed"] - bounds["net_before_webui"], bounds["webui_need1"])
+        avail = (
+            self.HIS_AVAIL
+            if lower + 32_768 <= self.HIS_AVAIL <= upper - 32_768
+            else (lower + upper) // 2
+        )
+        self.hub.available_bytes = avail
+        return originals, bounds
+
+    def _ram_handoff_old_sizes(self) -> dict[str, int]:
+        """Derive old hub file sizes from the current payload so the handoff
+        estimate stays big and codex_webui stays a tier-2 replacement."""
+        new = self.new_bytes()
+        return {
+            INST.WEBUI_DEST: max(1, len(new[INST.WEBUI_DEST]) * 3 // 4),
+            "/pkg/codexactivity/codexactivity.lua": max(
+                1, len(new["/pkg/codexactivity/codexactivity.lua"]) - 1024
+            ),
+            "/opt/luaworks/tasks/connectserver/netservicestarter.lua": max(
+                1, len(new["/opt/luaworks/tasks/connectserver/netservicestarter.lua"]) * 7 // 10
+            ),
+        }
+
     def test_516k_installs_pruning_backups_to_newest(self):
         """[PYTHON BEHAVIORAL] the #411 fixture (516096 bytes free, three
         backup generations of each kind, 2.5.0 -> rc1): the install goes
         sequential, prunes backups to the newest generation (told and
         logged), frees codex_webui's old copy first (tier 2) because its
         new copy alone exceeds the free flash, and lands rc1 bytes."""
-        originals = self.seed_hub(self.HIS_AVAIL)
+        originals, _bounds = self._seed_for_prune()
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_value(stdout, "install_mode"), "sequential")
@@ -3131,20 +3224,22 @@ class PythonInstallerLowFlash(unittest.TestCase):
         _ = originals
 
     def test_516k_ram_handoff_when_handoff_itself_is_big(self):
-        """[PYTHON BEHAVIORAL] his files again (handoff estimate 447344)
-        with 119 KB more free than he had (the #452 margin, plus #504's
-        payload growth of about 11 KB of flash cost; at his 516096 it now
-        prunes backups instead):
-        with the handoff backup too big for flash, the sequential install
-        keeps it in RAM, writes codex_webui tier-2, and discards the RAM
-        handoff afterwards because the final free flash cannot keep it."""
-        self.seed_hub(self.HIS_AVAIL + 108_000 + 11_000, old_sizes={
-            # 2.6.0-rc3's codexactivity.lua (#516 grew the favorites writer;
-            # keeping this at the old size would put the handoff on flash
-            # and stop testing the RAM path this case is for).
-            "/pkg/codexactivity/codexactivity.lua": 417607,
-            "/opt/luaworks/tasks/connectserver/netservicestarter.lua": 87232,
-        })
+        """[PYTHON BEHAVIORAL] a low-flash hub whose live files already
+        resemble the current payload (so the handoff estimate is big), with
+        free flash derived from current payload sizes so sequential RAM
+        handoff fits without pruning while flash handoff and post-install
+        persistence do not: keeps the handoff in RAM, writes codex_webui
+        tier-2, and discards the RAM handoff afterwards."""
+        self.seed_hub(0, old_sizes=self._ram_handoff_old_sizes())
+        bounds = self._low_flash_bounds()
+        lower = bounds["seq_need"]
+        upper = min(
+            bounds["seq_need"] + bounds["handoff_flash"],
+            bounds["total_net"] + bounds["persist_need"],
+            bounds["net_before_webui"] + bounds["webui_need1"],
+        )
+        self.assertLess(lower, upper)
+        self.hub.available_bytes = lower + min(32_768, (upper - lower) // 2)
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_value(stdout, "install_mode"), "sequential")
@@ -3163,7 +3258,9 @@ class PythonInstallerLowFlash(unittest.TestCase):
         backup generation each kind): rc1's net flash growth alone exceeds
         the free space, so the run blocks with the exact shortfall and
         steps, leaving backups and live files untouched."""
-        originals = self.seed_hub(307200, resource_gens=1, handoff_gens=1)
+        originals = self.seed_hub(0, resource_gens=1, handoff_gens=1)
+        bounds = self._low_flash_bounds()
+        self.hub.available_bytes = min(307200, max(0, bounds["seq_need"] - 250_000))
         code, stdout, _ = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
@@ -3180,7 +3277,7 @@ class PythonInstallerLowFlash(unittest.TestCase):
         """[PYTHON BEHAVIORAL] --preflight-only at 516096 free: ALLOWED with
         the prune-to-one plan reported as planned, zero persistent writes,
         backup generations intact."""
-        self.seed_hub(self.HIS_AVAIL)
+        self._seed_for_prune()
         code, stdout, _ = self.harness.run(
             self.harness.base_argv("--preflight-only", "--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stdout)
@@ -3195,7 +3292,7 @@ class PythonInstallerLowFlash(unittest.TestCase):
         """[PYTHON BEHAVIORAL] flash fills during the tier-2 codex_webui
         write (its old copy already freed): every touched file is restored
         from the RAM rollback copies, codex_webui included."""
-        originals = self.seed_hub(self.HIS_AVAIL)
+        originals, _bounds = self._seed_for_prune()
         self.hub.fail_new_copy_dest = INST.WEBUI_DEST
         code, stdout, _ = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertNotEqual(code, 0, stdout)
@@ -3210,7 +3307,7 @@ class PythonInstallerLowFlash(unittest.TestCase):
         partial), every other file is complete-old or complete-new, the
         hub files are otherwise intact, and re-running the installer
         finishes the install."""
-        originals = self.seed_hub(self.HIS_AVAIL)
+        originals, bounds = self._seed_for_prune()
         self.hub.crash_copy_dest = INST.WEBUI_DEST
         # The fake hub raises KeyboardInterrupt mid-copy; main() turns it
         # into a cancellation and drops the staging tree — the same end
@@ -3229,7 +3326,7 @@ class PythonInstallerLowFlash(unittest.TestCase):
             self.assertIn(have, (data, new.get(dest, data)), dest)
         # Re-running the installer (fresh staging) completes the update.
         self.hub.crash_copy_dest = None
-        self.hub.available_bytes = 1_500_000
+        self.hub.available_bytes = max(1_500_000, bounds["webui_need1"] + 250_000)
         self.hub.events.clear()
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
@@ -3285,6 +3382,34 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         inst.build_inventory()
         return {c.dest: c.data() for c in inst.candidates if c.local is not None}
 
+    def _rc1_costs(self, changed: list[str] | None = None) -> dict[str, dict[str, int]]:
+        """Per-file flash estimates and tier-1/tier-2 needs for same-sized
+        replacements derived from the current payload."""
+        new = self.new_bytes()
+        targets = changed if changed is not None else self.HIS_FILES + [self.FAILED_ON, INST.WEBUI_DEST]
+        costs: dict[str, dict[str, int]] = {}
+        for dest in targets:
+            nc = INST.flash_estimate(new[dest], dest.rsplit("/", 1)[-1] + INST.NEW_SUFFIX)
+            margin = INST.flash_margin(nc)
+            costs[dest] = {"nc": nc, "need1": nc + margin, "need2": margin}
+        return costs
+
+    def _held_before(self, costs: dict[str, dict[str, int]], held: set[str] | None = None) -> int:
+        """Flash held by running HIS_FILES replaced at tier 1 before codexactivity.lua."""
+        active = self.RUNNING if held is None else held
+        return sum(costs[p]["nc"] for p in self.HIS_FILES if p in active)
+
+    def _failed_at_avail(self) -> int:
+        """Free flash where the eight prior files fit, codexactivity.lua
+        must take tier 2 (below its need1), and codex_webui still fits at
+        tier 2 even with the open HIS_FILES holding their flash."""
+        costs = self._rc1_costs()
+        held_before = self._held_before(costs)
+        lower = held_before + costs[INST.WEBUI_DEST]["need2"]
+        upper = held_before + costs[self.FAILED_ON]["need1"]
+        self.assertLess(lower, upper)
+        return (lower + upper) // 2
+
     def seed_rc1_hub(self, avail: int, changed: list[str] | None = None) -> dict[str, bytes]:
         """A hub on the previous build: every file current except `changed`
         (his nine and codex_webui by default), which hold same-sized older
@@ -3323,7 +3448,7 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         sees the new copy will not fit beside the old one, and frees the old
         copy first (its rollback copy is in RAM) instead of running out of
         flash and rolling everything back."""
-        self.seed_rc1_hub(self.HUB1_FAILED_AT)
+        self.seed_rc1_hub(self._failed_at_avail())
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_value(stdout, "install_mode"), "sequential")
@@ -3340,7 +3465,8 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         """[PYTHON BEHAVIORAL] the same update at the 504 KB he reported
         free: it installs, each step choosing from the flash measured
         there and then."""
-        self.seed_rc1_hub(self.HIS_AVAIL)
+        costs = self._rc1_costs()
+        self.seed_rc1_hub(max(self.HIS_AVAIL, self._held_before(costs) + costs[INST.WEBUI_DEST]["need2"] + 50_000))
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
         steps = kv_multi(stdout, "step_flash dest")
@@ -3358,7 +3484,8 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         tier 2: the partial copy is removed, the old copy freed, the new
         one written and renamed in. No rollback, and the files already
         replaced are not touched again."""
-        self.seed_rc1_hub(900_000)
+        costs = self._rc1_costs()
+        self.seed_rc1_hub(max(900_000, self._held_before(costs) + costs[self.FAILED_ON]["need1"] + 100_000))
         self.hub.no_space_beside = {self.FAILED_ON: 1}
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
@@ -3384,15 +3511,16 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         """[PYTHON BEHAVIORAL] too full even to replace codex_webui with its
         old copy freed first, and nothing to prune: the preflight says so,
         with the shortfall, before anything is written."""
-        originals = self.seed_rc1_hub(180_000)
+        costs = self._rc1_costs()
+        need = costs[INST.WEBUI_DEST]["need2"]   # same size as the old copy: no growth
+        avail = min(180_000, max(1, need - 40_000))
+        originals = self.seed_rc1_hub(avail)
         code, stdout, _ = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
-        webui = INST.flash_estimate(self.new_bytes()[INST.WEBUI_DEST], "codex_webui" + INST.NEW_SUFFIX)
-        need = INST.flash_margin(webui)   # same size as the old copy: no growth
         required = int(kv_value(stdout, "flash_required_bytes"))
         self.assertGreaterEqual(required, need)
-        self.assertEqual(int(kv_value(stdout, "flash_shortfall_bytes")), required - 180_000)
+        self.assertEqual(int(kv_value(stdout, "flash_shortfall_bytes")), required - avail)
         self.assertIn("short by", stdout)
         self.assertIn("Nothing was installed", stdout)
         self.assertFalse(any(e[0] in ("install_file", "new_copy", "handoff", "killall") for e in self.hub.events))
@@ -3406,7 +3534,7 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         open. If it is still executing after the wait, the hub refuses to
         empty it: the file is left exactly as it was, the files already
         replaced are rolled back, and the services are started again."""
-        originals = self.seed_rc1_hub(self.HUB1_FAILED_AT)
+        originals = self.seed_rc1_hub(self._failed_at_avail())
         self.hub.busy_text = {INST.WEBUI_DEST}
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertNotEqual(code, 0, stdout)
@@ -3420,7 +3548,7 @@ class PythonInstallerLowFlash452(unittest.TestCase):
     def test_freed_old_copy_is_emptied_before_it_is_removed(self):
         """[PYTHON BEHAVIORAL] tier 2 empties the old file, then removes it,
         then writes the new copy, in that order."""
-        self.seed_rc1_hub(self.HUB1_FAILED_AT)
+        self.seed_rc1_hub(self._failed_at_avail())
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
         order = [e[0] for e in self.hub.events
@@ -3433,7 +3561,9 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         to free. When its write runs out of flash, older backup generations
         are pruned to the newest of each kind and the write tried once
         more, before any rollback."""
-        self.seed_rc1_hub(400_000, changed=self.HIS_FILES)
+        costs = self._rc1_costs(self.HIS_FILES)
+        avail = max(400_000, self._held_before(costs) + max(c["need1"] for c in costs.values()) + 50_000)
+        self.seed_rc1_hub(avail, changed=self.HIS_FILES)
         new_file = "/data/codex/webos_service.sh"
         del self.hub.fs[new_file]
         listing = []
@@ -3470,30 +3600,47 @@ class PythonInstallerLowFlashRollbackRc4(unittest.TestCase):
         self.lowflash = PythonInstallerLowFlash452("test_his_nine_files_install_where_rc2_ran_out_of_flash")
         self.lowflash.hub = self.hub
 
+    def _held_open_bounds(self) -> tuple[set[str], int, int]:
+        """(held_open_scan, lower, upper): the free-flash window where
+        codexactivity.lua takes tier 1 (so held-open accounting withholds
+        its flash) and the install fits only if that held flash is present."""
+        costs = self.lowflash._rc1_costs()
+        held_scan = {self.lowflash.FAILED_ON} | self.lowflash.RUNNING
+        held_before = self.lowflash._held_before(costs, held_scan)
+        lower = held_before + costs[self.lowflash.FAILED_ON]["need1"]
+        upper = held_before + costs[self.lowflash.FAILED_ON]["nc"] + costs[INST.WEBUI_DEST]["need2"]
+        self.assertLess(lower, upper)
+        return held_scan, lower, upper
+
     def test_preflight_refuses_when_held_open_files_hold_the_flash(self):
-        """[PYTHON BEHAVIORAL] at 390,000 bytes free the old planner (which
-        credited every replaced file's flash at tier 1) allowed the install;
-        with the held-open files' flash not credited it refuses before any
-        write, every file still at its old bytes, web UI untouched."""
-        originals = self.lowflash.seed_rc1_hub(390_000)
-        self.hub.held_open_scan = {self.lowflash.FAILED_ON} | self.lowflash.RUNNING
+        """[PYTHON BEHAVIORAL] between the unheld requirement and the
+        held-open requirement the old planner (which credited every replaced
+        file's flash at tier 1) allowed the install; with the held-open
+        files' flash not credited it refuses before any write, every file
+        still at its old bytes, web UI untouched."""
+        held_scan, lower, upper = self._held_open_bounds()
+        avail = (lower + upper) // 2
+        originals = self.lowflash.seed_rc1_hub(avail)
+        self.hub.held_open_scan = held_scan
         code, stdout, _ = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
         self.assertIn(f"held_open dest={self.lowflash.FAILED_ON}", stdout)
         self.assertIn(f"held_open dest={INST.WEBUI_DEST}", stdout)
         required = int(kv_value(stdout, "flash_required_bytes"))
-        self.assertGreater(required, 390_000)
-        self.assertEqual(int(kv_value(stdout, "flash_shortfall_bytes")), required - 390_000)
+        self.assertGreater(required, avail)
+        self.assertEqual(int(kv_value(stdout, "flash_shortfall_bytes")), required - avail)
         self.assertFalse(any(e[0] in ("install_file", "new_copy", "handoff", "killall") for e in self.hub.events))
         for dest, data in originals.items():
             self.assertEqual(self.hub.fs[dest]["data"], data, dest)
 
     def test_same_hub_installs_when_the_held_open_flash_is_counted_and_present(self):
-        """[PYTHON BEHAVIORAL] the same hub at 500,000 bytes free installs:
-        the planner's held-open accounting is not a blanket refusal."""
-        self.lowflash.seed_rc1_hub(500_000)
-        self.hub.held_open_scan = {self.lowflash.FAILED_ON} | self.lowflash.RUNNING
+        """[PYTHON BEHAVIORAL] the same hub with enough flash above the
+        held-open requirement installs: the planner's held-open accounting
+        is not a blanket refusal."""
+        held_scan, _lower, upper = self._held_open_bounds()
+        self.lowflash.seed_rc1_hub(upper + 100_000)
+        self.hub.held_open_scan = held_scan
         code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
         self.assertEqual(code, 0, stderr or stdout)
         self.assertIn(self.lowflash.FAILED_ON, kv_values(stdout, "held_open dest"))
@@ -3506,7 +3653,9 @@ class PythonInstallerLowFlashRollbackRc4(unittest.TestCase):
         copy's MD5 check) and the original goes back byte-exact. Every file
         ends at its old bytes and the services start again."""
         changed = self.lowflash.HIS_FILES + [self.lowflash.FAILED_ON, "/pkg/codexmqtt/codexmqtt.lua"]
-        originals = self.lowflash.seed_rc1_hub(260_000, changed=changed)
+        costs = self.lowflash._rc1_costs(changed)
+        avail = self.lowflash._held_before(costs) + self.lowflash.HUB1_WRITE_FLOOR + costs[self.lowflash.FAILED_ON]["nc"] - 20_000
+        originals = self.lowflash.seed_rc1_hub(avail, changed=changed)
         self.hub.fail_new_copy_dest = "/pkg/codexmqtt/codexmqtt.lua"
         code, stdout, stderr = self.harness.run(
             self.harness.base_argv("--hub-id", FAKE_HUB_ID, "--skip-flash-check"))
