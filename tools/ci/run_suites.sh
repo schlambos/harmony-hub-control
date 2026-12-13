@@ -105,6 +105,7 @@ lua-androidtv-devices|luajit $LUA/codexactivity-androidtv-devices-test.lua
 lua-fw4116-ip-send|luajit $LUA/codexactivity-fw4116-ip-send-test.lua
 lua-step-logging|luajit $LUA/codexactivity-step-logging-test.lua
 lua-held-steps|luajit $LUA/stock-engine-held-step-test.lua
+lua-ha-script-start|luajit $LUA/stock-engine-ha-script-start-test.lua
 lua-hard-key-sequence|luajit $LUA/stock-engine-hard-key-sequence-test.lua
 lua-bt-repair|luajit $LUA/stock-engine-bt-repair-test.lua
 lua-outcome|luajit $LUA/codexactivity-outcome-test.lua
@@ -124,12 +125,14 @@ lua-validate|luajit $LUA/codexactivity-validate-test.lua tools/webui-sim/fixture
 lua-guards|luajit $LUA/netservicestarter-guards-test.lua
 lua-cloud-dns|luajit $LUA/netservicestarter-cloud-dns-test.lua
 lua-ultimate-sync|luajit $LUA/netservicestarter-ultimate-test.lua
+lua-mode2|luajit $LUA/netservicestarter-mode2-test.lua
 lua-elite-favorites|luajit $LUA/netservicestarter-elite-favorites-test.lua
 lua-restrictions|luajit $LUA/netservicestarter-restrictions-test.lua
 lua-lan-advertise|luajit $LUA/netservicestarter-lan-advertise-test.lua
 lua-broadcast-wrap|luajit $LUA/netservicestarter-broadcast-wrap-test.lua
 lua-sandbox-globals|luajit $LUA/netservicestarter-sandbox-globals-test.lua
 lua-payload-globals|luajit $LUA/payload-globals-test.lua
+lua-main-locals|luajit $LUA/lua-main-locals-test.lua
 lua-repeating-log-guard|luajit $LUA/lua-repeating-log-guard-test.lua
 lua-worker-loop|luajit $LUA/codexactivity-worker-loop-test.lua
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua
@@ -137,6 +140,7 @@ lua-settings-put|luajit $LUA/netservicestarter-settings-put-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua
 engine-boot|sh tools/engine-boot-test/run.sh
 engine-boot-webui|sh tools/engine-boot-test/run.sh --webui
+engine-boot-mode2|sh tools/engine-boot-test/run.sh --mode2
 hub-vm|sh tools/hub-vm/ci.sh
 "
 

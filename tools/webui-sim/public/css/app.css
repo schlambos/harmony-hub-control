@@ -493,22 +493,19 @@ button.m-row:focus-visible {
   min-width: 0;
 }
 
+/* A list row's words wrap: a long name or a key with a press, a hold and a
+   double press is read in full, never ended with an ellipsis (#546). */
 .m-row-title {
-  overflow: hidden;
   font-size: var(--fs-body-lg);
   line-height: 22px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .m-row-sub {
-  display: -webkit-box;
-  overflow: hidden;
   color: var(--on-surface-variant);
   font-size: var(--fs-body-sm);
   line-height: 18px;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
 }
 
 .m-row-chevron {
@@ -1295,6 +1292,19 @@ dialog::backdrop {
   animation: snack-in var(--dur-medium) var(--ease-emphasized);
 }
 
+/* A save that reloads the hub's engine: busy until it answers (#310). */
+.snackbar.is-busy {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.snackbar.is-busy .m-spinner {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+
 @keyframes snack-in {
   from {
     transform: translateY(12px);
@@ -1726,9 +1736,7 @@ select option {
 .run-card-meta,
 .act-row-name,
 .act-row-meta {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .run-card-name {
@@ -2046,6 +2054,12 @@ details > summary {
 
 .remotes-diag-status {
   font-weight: 500;
+}
+
+/* "Repair hub setup" (#278): what it will do, then the button. */
+.remotes-diag-repair {
+  display: grid;
+  gap: var(--space-2);
 }
 
 .remotes-window {

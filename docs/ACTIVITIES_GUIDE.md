@@ -469,6 +469,14 @@ the step's `sent` line afterwards. These lines name silent skips:
 - `activity step no change: SetValue Power=Off ... (already Off)`: normal.
   When an activity ends, the hub asks every device for Power=Off a second
   time after it has already turned it off.
+- `activity step no change: SetValue ... (skipped: <reason>)`: the device was
+  in the activity but the hub had nothing to send for it, and the reason says
+  why. `the device's power is manual` means the device has no power-on
+  command, so listing it in the activity ("turns on last", "Also turn on with
+  this activity") runs nothing. A Home Assistant script, scene or button uses
+  its one action as its power-on automatically (existing ones are repaired
+  on hub start), so it runs each time an activity starts with it and not
+  when the activity ends.
 
 Ending an activity logs `activity stop requested`, one `activity stop step
 sent` per power-off, and `activity stop finished` with the error code. If a
@@ -569,7 +577,11 @@ If it still won't finish, **Settings → Remotes → Remote setup diagnostics**
 checks the hub's saved setup, then watches for five minutes what the remote
 asks the hub for and says where setup stops: the remote never asked, the hub
 answered and the remote stopped, the remote and hub disagree about the
-account, something failed while it synced, or it completed. Click **Start
+account, something failed while it synced, or it completed. A hub that
+Logitech's cloud set up (as an Extender, setup mode 2) and that was rooted
+afterwards shows its setup mode as the problem: **Repair hub setup** in that
+card saves a copy of the hub's setup file, changes the mode to 3 and restarts
+the hub once — with the cloud blocker on, which the card checks first. Click **Start
 5-minute check**, lift the remote off its powered cradle for 15 seconds, set it
 back, and watch. **Download redacted diagnostics** saves one text file to
 attach to a GitHub issue; the hub masks email addresses, Wi-Fi names and

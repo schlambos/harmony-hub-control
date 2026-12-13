@@ -76,11 +76,9 @@
 }
 
 .off-card-meta {
-  overflow: hidden;
   color: var(--on-surface-variant);
   font-size: var(--fs-body-sm);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .off-card-play {
@@ -197,8 +195,7 @@
   font-size: var(--fs-headline);
   font-weight: 500;
   line-height: 32px;
-  overflow: hidden;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .remote-caret {
@@ -210,23 +207,19 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  overflow: hidden;
   color: var(--on-surface-variant);
   font-size: var(--fs-body-sm);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 /* The resolved "key → device · command" line (web-only feedback). */
 .remote-status {
   min-height: 20px;
   margin: 0 var(--space-1) 6px;
-  overflow: hidden;
   color: var(--on-surface-variant);
   font-size: var(--fs-body-sm);
   line-height: 20px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 /* Live Home Assistant device state strip on remote and device screens. */
@@ -709,9 +702,7 @@
 }
 
 .send-target {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .send-note {

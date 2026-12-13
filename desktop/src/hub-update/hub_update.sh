@@ -155,6 +155,15 @@ prune_backups_to_one() {
 # so credit only free memory plus what the kernel can reclaim: inactive file
 # cache and reclaimable slab.
 usable_kb() { awk '/^MemFree:|^Inactive\(file\):|^SReclaimable:/ {s += $2} END {print s + 0}' "$R/proc/meminfo"; }
+# Paths a process has open right now: the program it runs (/proc/<pid>/exe)
+# and the script its shell is reading (/proc/<pid>/fd/*). Replacing such a
+# file does not give its old copy's flash back until that process stops.
+held_targets() {
+  for e in "$R"/proc/[0-9]*/exe "$R"/proc/[0-9]*/fd/*; do
+    t=$(ls -l "$e" 2>/dev/null | sed 's/.* -> //; s/ (deleted)$//')
+    case "$t" in /*) echo "$t" ;; esac
+  done
+}
 size_of() { ls -l "$1" 2>/dev/null | awk '{print $5}'; }
 link_target_of() { ls -l "$1" 2>/dev/null | sed 's/.* -> //'; }
 
@@ -182,12 +191,17 @@ wiring_state() {
 
 status() {
   cleanup_stale_stages
+  held=$(held_targets)
   for d in "$@"; do
     if [ -f "$R$d" ]; then
       echo "file $(md5_of "$R$d") $d"
       # #453: the app needs the size of what it would roll back, to decide
       # before uploading whether RAM or /cache flash can hold this update.
       echo "file_size $(size_of "$R$d") $d"
+      # rc4 hub-VM gate: a file a running process has open keeps its old
+      # copy's flash after a tier-1 rename, so the planner must not count
+      # that flash as freed by replacing it.
+      echo "$held" | grep -Fxq "$d" && echo "held_open $d"
     else
       echo "file absent $d"
     fi
@@ -297,14 +311,60 @@ apply() {
   release_staging() { rm -rf "$S/files" "$S/rb" "$S/handoff"; wiring_cleanup_temps; }
 
   rollback() {
-    local ok dest name
+    local ok dest name est old newsz oldf delta i ord restored attempt
     say "STEP rolling back"
     ok=1
-    # newest first
+    # Newest first, then the files whose restore gives back the most flash
+    # first (the new copy's flash minus the original's): the space a restore
+    # frees is there before a file whose original is bigger than its
+    # replacement needs it. The index keeps newest-first among equals.
+    ord=""
+    i=0
     for dest in $(sed -n '1!G;h;$p' "$S/done" 2>/dev/null); do
       name=$(grep " $dest\$" "$PLAN" | awk '{print $4}')
+      est=$(flash_est "$S" "$name")
+      old=0; [ -f "$dest" ] && old=$(size_of "$dest")
+      newsz=$(size_of "$S/files/$name"); [ -n "$newsz" ] || newsz=1
+      oldf=0; [ -n "$est" ] && oldf=$((est * ${old:-0} / newsz))
+      delta=0; [ -n "$est" ] && delta=$((est - oldf))
+      ord="$ord$delta $i $dest
+"
+      i=$((i + 1))
+    done
+    for dest in $(echo "$ord" | awk '{ a[NR] = $0; d[NR] = $1; ix[NR] = $2 }
+      END { for (i = 2; i <= NR; i++) { v = a[i]; dv = d[i]; iv = ix[i]; j = i - 1
+              while (j > 0 && (d[j] < dv || (d[j] == dv && ix[j] > iv))) { a[j + 1] = a[j]; d[j + 1] = d[j]; ix[j + 1] = ix[j]; j-- }
+              a[j + 1] = v; d[j + 1] = dv; ix[j + 1] = iv }
+            for (i = 1; i <= NR; i++) { split(a[i], p, " "); print p[3] } }'); do
+      name=$(grep " $dest\$" "$PLAN" | awk '{print $4}')
       if [ -f "$S/rb/$name" ]; then
-        cp -p "$S/rb/$name" "$dest.codex-rb" && mv -f "$dest.codex-rb" "$dest" || { rm -f "$dest.codex-rb"; ok=0; }
+        # A rollback runs when flash has just run out, so it must not need
+        # free flash: first the original beside the new copy and a rename
+        # (atomic); when that has no room, remove the new copy first — its
+        # flash pays for the original — but only once the rollback copy is
+        # checked against the original's MD5. The file is absent for a
+        # moment, never partial, and retried after a pause for the erase
+        # blocks to be reported again.
+        rm -f "$dest.codex-rb"
+        if cp -p "$S/rb/$name" "$dest.codex-rb" && mv -f "$dest.codex-rb" "$dest"; then
+          :
+        else
+          rm -f "$dest.codex-rb"
+          restored=0
+          attempt=0
+          while [ "$restored" = 0 ] && [ "$attempt" -lt 3 ]; do
+            if [ "$(md5_of "$S/rb/$name")" = "$(cat "$S/rb/$name.md5")" ] &&
+               rm -f "$dest.codex-rb" "$dest" &&
+               cp -p "$S/rb/$name" "$dest.codex-rb" && mv -f "$dest.codex-rb" "$dest"; then
+              restored=1
+            else
+              rm -f "$dest.codex-rb"
+              attempt=$((attempt + 1))
+              [ "$attempt" -lt 3 ] && sleep "${HUB_FLASH_SETTLE:-2}"
+            fi
+          done
+          [ "$restored" = 1 ] || ok=0
+        fi
         [ "$(md5_of "$dest")" = "$(cat "$S/rb/$name.md5")" ] || ok=0
       elif [ -f "$S/rb/$name.absent" ]; then
         rm -f "$dest" || ok=0
@@ -425,14 +485,20 @@ apply() {
   done < "$PLAN"
 
   # Rollback copies live next to the staged files: in RAM for a /var/volatile
-  # stage, on flash for a /cache stage (#453), where they cost no memory. Keep
-  # 4 MiB of RAM spare either way, so the hub never stalls.
+  # stage, on flash for a /cache stage (#453), where they cost no memory.
+  # The spare-RAM margin protects the apply itself (this shell, SSH, the
+  # cp/mv/md5sum it forks, and the engine staying resident), not the staged
+  # bytes: with a flash stage those cost no memory, so 1 MiB is the floor
+  # that keeps them running; a RAM stage needs its rollback copies plus the
+  # full 4 MiB margin on top, as install_webui.py's RAM_MARGIN_BYTES does.
+  # (rc4 hub-VM gate: a fixed 4 MiB floor here refused every /cache update
+  # on a loaded 32 MB hub, after the files had already been sent.)
   need=0
   while read md5 mode reboot name dest; do
     [ -f "$dest" ] && need=$((need + $(size_of "$dest")))
   done < "$PLAN"
   free=$(usable_kb)
-  ram_need=4096
+  ram_need=1024
   stage_on_flash "$S" || ram_need=$((need / 1024 + 4096))
   if [ "$ram_need" -gt "$free" ]; then
     release_staging
@@ -452,18 +518,23 @@ apply() {
   flash_short() {
     fs_avail=$(flash_avail "$S")
     [ -n "$fs_avail" ] || { echo 0; return; }
+    held_dests=$(held_targets)
     while read md5 mode reboot name dest; do
       est=$(flash_est "$S" "$name")
       [ -n "$est" ] || continue
       old=0
       [ -f "$dest" ] && old=$(size_of "$dest")
-      echo "$est $(size_of "$S/files/$name") ${old:-0}"
+      held=0
+      echo "$held_dests" | grep -Fxq "$dest" && held=1
+      echo "$est $(size_of "$S/files/$name") ${old:-0} $held"
     done < "$PLAN" | awk -v avail="$fs_avail" -v mb="$FLASH_MARGIN_BYTES" -v mp="$FLASH_MARGIN_PERCENT" '
-      { est = $1; oldf = ($2 > 0) ? int(est * $3 / $2) : 0
+      { est = $1; oldf = ($2 > 0) ? int(est * $3 / $2) : 0; held = $4 + 0
+        marg = mb + int(est * mp / 100)
         grow = est - oldf; if (grow < 0) grow = 0
-        need = grow + mb + int(est * mp / 100)
+        need = grow + marg; credit = oldf
+        if (cur >= est + marg) { need = est + marg; credit = held ? 0 : oldf }
         if (need - cur > short) short = need - cur
-        cur += oldf - est }
+        cur += credit - est }
       BEGIN { cur = avail; short = 0 }
       END { printf "%d\n", short }'
   }
