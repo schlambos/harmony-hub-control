@@ -4,11 +4,11 @@
 # engine and Dropbear on emulated MTD flash at the real partition sizes, so
 # /data and /cache start at Hub 1's real fill level.
 #
-#   sh tools/hub-vm/run.sh [--reset] [--ram 64|32] [--mode phram|ide]
-#                          [--stub-hal] [--foreground] [--name NAME]
+#   sh tools/hub-vm/run.sh [--reset] [--kernel 2631|618] [--ram 64|32]
+#                          [--mode phram|ide] [--stub-hal] [--foreground] [--name NAME]
 #   sh tools/hub-vm/run.sh --stop [--name NAME]
 #
-# Defaults: --ram 64 --mode phram. --reset recopies the flash image (the
+# Defaults: --kernel 2631 --ram 64 --mode phram. --reset recopies the flash image (the
 # originals in the backup are never written). Without --reset an existing
 # work image is reused, so installs survive across boots of the same name.
 #
@@ -39,6 +39,7 @@ REPO_ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
 QEMU=${QEMU:-qemu-system-mips}
 SSH_PORT=${HUBVM_SSH_PORT:-12222}
 WEB_PORT=${HUBVM_WEB_PORT:-18080}
+KERNEL_SEL=${HUBVM_KERNEL:-2631}
 RAM=64
 MODE=phram
 NAME=default
@@ -50,6 +51,7 @@ EXTRA_CMDLINE=""
 while [ "$#" -gt 0 ]; do
     case $1 in
         --reset) RESET=1; shift ;;
+        --kernel) KERNEL_SEL=$2; shift 2 ;;
         --ram) RAM=$2; shift 2 ;;
         --mode) MODE=$2; shift 2 ;;
         --name) NAME=$2; shift 2 ;;
@@ -57,7 +59,7 @@ while [ "$#" -gt 0 ]; do
         --debug-shell) EXTRA_CMDLINE="$EXTRA_CMDLINE hubvm_debugshell"; shift ;;
         --foreground) FOREGROUND=1; shift ;;
         --stop) STOP=1; shift ;;
-        *) echo "usage: $0 [--reset] [--ram 64|32] [--mode phram|ide] [--stub-hal] [--debug-shell] [--foreground] [--name NAME] | --stop" >&2; exit 2 ;;
+        *) echo "usage: $0 [--reset] [--kernel 2631|618] [--ram 64|32] [--mode phram|ide] [--stub-hal] [--debug-shell] [--foreground] [--name NAME] | --stop" >&2; exit 2 ;;
     esac
 done
 
@@ -74,9 +76,13 @@ if [ "$STOP" -eq 1 ]; then
     exit 0
 fi
 
-KERNEL="$HERE/out/vmlinux-hubvm"
+case "$KERNEL_SEL" in
+    2631) KERNEL="$HERE/out/vmlinux-hubvm-2631" ;;
+    618) KERNEL="$HERE/out/vmlinux-hubvm" ;;
+    *) echo "FAIL: --kernel must be 2631 or 618" >&2; exit 2 ;;
+esac
 if [ ! -f "$KERNEL" ]; then
-    echo "FAIL: $KERNEL missing; build it first: sh tools/hub-vm/build-kernel.sh" >&2
+    echo "FAIL: $KERNEL missing; build it first: sh tools/hub-vm/build-kernel.sh --kernel $KERNEL_SEL" >&2
     exit 1
 fi
 command -v "$QEMU" >/dev/null 2>&1 || { echo "SKIP: $QEMU not found; the virtual hub was not booted" ; exit 0; }
@@ -112,10 +118,27 @@ fi
 # kernel2 960k, root (squashfs) 4096k ro, data (jffs2) 5120k, cache
 # (jffs2) 5120k, mfg 64k ro. 16 MiB total.
 MTDPARTS="64k(u-boot)ro,960k(kernel),960k(kernel2),4096k(root)ro,5120k(data),5120k(cache),64k(mfg)ro"
+# RAM calibration for --ram 32 (#453/#502): the installers measure usable
+# RAM as MemFree + Inactive(file) + SReclaimable. Real 32 MB hubs: #453
+# ram_free_bytes=5513216 (5384 kB; required 6744708 ->
+# BLOCKED_ROLLBACK_CAPACITY), #502 meminfo sums to 9000 kB at MemTotal
+# 30036 kB. At mem=32M a settled (engine-warm) VM measures ~13000 kB
+# usable (MemTotal 28708 kB; smaller kernel/residents leave idle pages
+# as credited file cache). Map --ram 32 to mem=23M: MemTotal reads
+# ~19500 kB and the settled sum reads ~4400 kB — at/below the real band.
+# Known remaining gap: rc2 measures RAM after staging ~4.5 MB to tmpfs,
+# and in the VM that allocation OOM-kills residents (engine included),
+# freeing anon pages that inflate rc2's measurement to ~6900 kB ->
+# ALLOWED, where real hubs refuse. The VM is therefore still more
+# generous than a real 32 MB hub at rc2's measurement point, despite
+# the lower settled sum; replay.sh reports this honestly (see README).
+# --ram 64 passes through unchanged.
+KERNEL_MEM=$RAM
+[ "$RAM" = "32" ] && KERNEL_MEM=23
 case "$MODE" in
     phram)
         QEMU_MEM=256
-        CMDLINE="console=ttyS0 mem=${RAM}M@0 phram.phram=nor,0x8000000,16Mi,64ki mtdparts=nor:$MTDPARTS$EXTRA_CMDLINE"
+        CMDLINE="console=ttyS0 mem=${KERNEL_MEM}M@0 phram.phram=nor,0x8000000,16Mi,64ki mtdparts=nor:$MTDPARTS$EXTRA_CMDLINE"
         MODE_ARGS="-device loader,file=$FLASH_IMG,addr=0x8000000,force-raw=on"
         ;;
     ide)
@@ -130,7 +153,7 @@ case "$MODE" in
         QEMU_MEM=256
         # One mtdparts= parameter (--setup keeps only the last): the
         # parser accepts ';'-separated per-device specs in a single value.
-        CMDLINE="console=ttyS0 mem=${RAM}M@0 phram.phram=nor0,0x8000000,16Mi,64ki block2mtd.block2mtd=/dev/sda,65536,nor mtdparts=nor0:4096k@1984k(root)ro;nor:5120k@6080k(data),5120k@11200k(cache),64k@16320k(mfg)ro$EXTRA_CMDLINE"
+        CMDLINE="console=ttyS0 mem=${KERNEL_MEM}M@0 phram.phram=nor0,0x8000000,16Mi,64ki block2mtd.block2mtd=/dev/sda,65536,nor mtdparts=nor0:4096k@1984k(root)ro;nor:5120k@6080k(data),5120k@11200k(cache),64k@16320k(mfg)ro$EXTRA_CMDLINE"
         MODE_ARGS="-device loader,file=$FLASH_IMG,addr=0x8000000,force-raw=on -drive file=$FLASH_IMG,format=raw,if=ide,index=0"
         ;;
     *) echo "FAIL: --mode must be phram or ide" >&2; exit 1 ;;
@@ -160,7 +183,7 @@ nohup "$@" -serial file:"$SERIAL_LOG" \
     -monitor unix:"$WORK/monitor.sock",server,nowait \
     -pidfile "$WORK/qemu.pid" -daemonize
 
-echo "hub-vm $NAME booting (ram=${RAM}M mode=$MODE)"
+echo "hub-vm $NAME booting (kernel=$KERNEL_SEL ram=${RAM}M mode=$MODE)"
 echo "  web:  http://127.0.0.1:$WEB_PORT"
 echo "  ssh:  ssh -p $SSH_PORT root@127.0.0.1"
 echo "  log:  $SERIAL_LOG"

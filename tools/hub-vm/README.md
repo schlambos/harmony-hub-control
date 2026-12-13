@@ -18,19 +18,21 @@ rc1 breadcrumb escape.
 ## Quickstart
 
 ```sh
-# once: build the pinned kernel (needs Docker or gcc-mips-linux-gnu 13.3.0;
-# embeds the stock BusyBox, so it needs the extracted rootfs locally —
+# once: build the pinned kernel (default: 2.6.31 Path A; pass --kernel 618 for Path B;
+# needs Docker; embeds the stock BusyBox, so it needs the extracted rootfs locally —
 # $STOCK_ROOTFS_DIR, re/rootfs-pristine or ../re/rootfs-pristine)
-sh tools/hub-vm/build-kernel.sh
+sh tools/hub-vm/build-kernel.sh             # builds out/vmlinux-hubvm-2631 (Path A)
+sh tools/hub-vm/build-kernel.sh --kernel 618 # builds out/vmlinux-hubvm (Path B)
 
 # boot (copies Hub 1's flash dump; originals are never written)
-sh tools/hub-vm/run.sh --reset            # phram mode, 64 MB guest RAM
+sh tools/hub-vm/run.sh --reset            # 2.6.31, phram mode, 64 MB guest RAM
 sh tools/hub-vm/run.sh --mode ide         # persistent flash image
 sh tools/hub-vm/run.sh --ram 32           # a 32 MB hub (#453)
+sh tools/hub-vm/run.sh --kernel 618       # boot Path B's 6.18.65 kernel instead
 sh tools/hub-vm/run.sh --stop
 
 # full checks: boot -> rc3 install -> desktop Update -> reboot
-sh tools/hub-vm/check.sh
+sh tools/hub-vm/check.sh                  # defaults to --kernel 2631
 
 # replay the known escapes against rc1/rc2 (evidence table)
 sh tools/hub-vm/replay.sh
@@ -49,17 +51,32 @@ dump — neither is ever committed.
 
 ## How it boots
 
-1. **Kernel** — Linux 6.18.65 (kernel.org tarball, sha256-pinned in
-   `build-kernel.sh`), `malta_defconfig` + `hubvm.config`, built with the
-   pinned Ubuntu 24.04 `mips-linux-gnu` GCC 13.3.0 in Docker (or natively
-   with the same compiler). Malta is big-endian MIPS32r2 (24Kc), the same
-   userland ABI as the hub. `CONFIG_PAGE_SIZE_4KB=y` is essential: the
-   stock uClibc 0.9.30.1 loader cannot map libraries under the malta
-   defconfig's 16 KB pages. One patch is applied to the pinned tree
-   (`patches/0001-squashfs-legacy-lzma.patch`, adapted from the same
-   project's Path B kernel patch): mainline squashfs has no LZMA
-   decompressor, and Hub 1's root partition uses the 2009
-   mksquashfs-lzma layout (compression id 2).
+1. **Kernel** — two selectable kernels (`--kernel 2631|618`, or `HUBVM_KERNEL`,
+   default `2631`):
+   - **Path A (default, `--kernel 2631`)**: Logitech's own Linux 2.6.31 tree
+     (`Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip`, sha256-pinned in
+     `build/build_usb_eth_asix.sh`), configured with
+     `third_party/linux-2.6.31-harmony/harmony-hub-4.15.600.config` +
+     `hubvm-2631.config` (`CONFIG_LOCALVERSION="-hubvm"` so AR7240 `.ko`
+     modules do not load on Malta) and built in `Dockerfile.2631` (pinned
+     Ubuntu 24.04 amd64) with the pinned Bootlin 2017.05 `mips32-uclibc`
+     GCC 5.4.0 toolchain. Three patches (`patches-2631/`):
+     `0001-reproducible-compile-and-initramfs.patch` (deterministic
+     `SOURCE_DATE_EPOCH`/`KBUILD_BUILD_*` timestamps),
+     `0002-mtd-phram-block2mtd-cmdlinepart.patch` (4th `erasesize` arg for
+     `phram`, 3rd `label` arg + `cmdlinepart` + `async_synchronize_full()`
+     for `block2mtd`), and `0003-malta-irq-cpu-base.patch` (restore
+     `MIPS_CPU_IRQ_BASE` and set Malta PCI `io_map_base`). Reproducible
+     bit-for-bit across clean builds (`out/vmlinux-hubvm-2631`).
+   - **Path B (`--kernel 618`)**: Linux 6.18.65 (kernel.org tarball,
+     sha256-pinned in `build-kernel.sh`), `malta_defconfig` + `hubvm.config`,
+     built with Ubuntu 24.04 `mips-linux-gnu` GCC 13.3.0 in Docker (or
+     natively). `CONFIG_PAGE_SIZE_4KB=y` is essential: the stock uClibc
+     0.9.30.1 loader cannot map libraries under the malta defconfig's 16 KB
+     pages. One patch is applied (`patches/0001-squashfs-legacy-lzma.patch`,
+     adapted from the same project's Path B kernel patch): mainline squashfs
+     has no LZMA decompressor, and Hub 1's root partition uses the 2009
+     mksquashfs-lzma layout (compression id 2).
 2. **Flash** — copies of `mtd0..mtd6` concatenated into one 16 MiB image,
    split by the stock `mtdparts` names (u-boot 64k, kernel 960k,
    kernel2 960k, **root/squashfs 4096k ro, data/JFFS2 5120k, cache/JFFS2
@@ -82,14 +99,15 @@ dump — neither is ever committed.
    its initrd, not in the extracted rootfs, and the hub's BusyBox has
    no chroot/switch_root/pivot_root applets, so the helper does the
    boot loader's job): mounts squashfs at `/mnt/root`, JFFS2 data at
-   `/mnt/data`, JFFS2 cache at `/mnt/cache`; migrates the flat data
-   partition into `upper/` + `work/` subdirectories (overlayfs needs
-   upperdir/workdir as separate subtrees — a rename-only, one-time-per
-   -copy step); overlays them on the new root (stock used unionfs;
-   overlayfs is the mainline equivalent), binds the stock mount points,
-   then `exec`s the hub's own `/sbin/init`. From there everything is
-   stock: BusyBox init runs `rcS`, which sources the Melodious
-   `rcS.local` from the data upper and starts `/data/codex/init.sh`,
+   `/mnt/data`, JFFS2 cache at `/mnt/cache`; inspects `/proc/filesystems`
+   at runtime: on 2.6.31 (`unionfs`, no `devtmpfs`), it mounts `unionfs`
+   (`dirs=/mnt/data=rw:/mnt/root=ro`) directly and keeps the squashfs
+   `/dev/*` nodes; on 6.18 (`overlay`, `devtmpfs`), it rename-migrates
+   the flat data partition into `upper/` + `work/` subdirectories and
+   mounts overlayfs. It then moves `/mnt/cache`, `/proc`, and `/sys`
+   onto the new root and `exec`s the hub's own `/sbin/init`. From there
+   everything is stock: BusyBox init runs `rcS`, which sources the
+   Melodious `rcS.local` from `/data` and starts `/data/codex/init.sh`,
    the engine (`luaworks`), Dropbear and `codex_webui` on 8080.
 4. **Network** — QEMU user mode only (`pcnet`, the Malta NIC):
    `hostfwd` for SSH (guest 22) and the web UI (guest 8080) to
@@ -112,25 +130,30 @@ Real (the hub's own binaries and data, byte for byte):
   (`/usr/sbin/dropbear` wrapper and `/data/codex/bin/dropbear*`,
   `/data/rootssh/bin/*`), `codex_webui` on 8080, JFFS2 itself (same
   partition sizes, same fill, kernel JFFS2 in the guest).
-- Guest RAM budgets: `--ram 32` gives the kernel 32 MB, like the hubs
-  in #453. `/var/volatile` staging therefore fills the same way.
+- Guest RAM budgets: `--ram 64` gives the kernel 64 MB. `--ram 32` maps
+  to `mem=23M` (see Calibration below): the settled installer-measured
+  usable RAM then matches a real 32 MB hub, though MemTotal reads low.
+  `/var/volatile` staging therefore fills the same way a real 32 MB
+  hub's does — which is also why rc2's staging can stall here (below).
 
 Faked or different, exactly:
 
-- **Kernel**: generic 6.18.65 Malta, not the stock 2.6.31 Atheros
-  kernel. Syscall/ABI surface is the stable MIPS32 o32 one; kernel
-  internals (scheduler, reclaim, JFFS2 code vintage) are modern. Timing
-  is QEMU's, not the hub's.
+- **Kernel**: on Path A (`--kernel 2631`, default), Logitech's own Linux
+  2.6.31 kernel compiled for Malta instead of AR7240/Hornet — same
+  JFFS2, unionfs, squashfs-lzma, `ramfs` `/var/volatile` (`CONFIG_TMPFS`
+  off, no `Shmem:` in `/proc/meminfo`), and VM footprint (`MemTotal`
+  61,196 kB at `--ram 64` / 28,708 kB at `--ram 32` vs Hub 1's 62,524 kB
+  and 32 MB hubs' 30,036 kB). On Path B (`--kernel 618`), generic 6.18.65
+  Malta (modern scheduler, reclaim, JFFS2, `overlayfs` with `upper/` +
+  `work/`). Timing in both is QEMU's, not the hub's.
 - **Flash chip**: phram (RAM) or block2mtd (IDE disk), not SPI NOR.
   No bad blocks, no write-disturb, no erase latency worth speaking of;
-  JFFS2 sees the same 64 KiB erase blocks and partition sizes, which is
-  what the #452 accounting depends on.
-- **Unionfs → overlayfs** for the merged root (upper = data JFFS2,
-  lower = root squashfs). Overlayfs needs upperdir/workdir as separate
-  subtrees, so on first boot per flash copy the flat data partition is
-  rename-migrated into `upper/` (+ empty sibling `work/`) at the JFFS2
-  root; those two names then sit beside the upper layer, invisible in
-  the merged root, costing a few directory entries of flash.
+  JFFS2 sees the same 64 KiB erase blocks and partition sizes (guest
+  `/proc/mtd`: data/cache 5120 KiB at 64 KiB erase, matching the dump),
+  which is what the #452 accounting depends on — verified by the
+  rc2-enospc replay below hitting ENOSPC at #452's fill level.
+- **Root layering**: 2.6.31 uses the stock `unionfs` directly on `/mnt/data`;
+  6.18 uses `overlayfs` (rename-migrating `/mnt/data` into `upper/` + `work/`).
 - **Kernel modules**: the stock `.ko` files (built for 2.6.31/AR9330)
   cannot load. `rcS`/`rcS.local` try and fail, listed here once:
   `athrs_gmac`, `ath_i2s`, `cc2544`, `kernel/drivers/usb/gadget/ath_udc`,
@@ -198,10 +221,42 @@ free on `/data` — the same tightness as the Hub 1 incidents):
 | Escape | Real hub | VM |
 |---|---|---|
 | rc1 breadcrumb never trims (no `wc`) | grew to 494 KiB | **Reproduced**: 60,200 B stayed 60,200 B under rc1 `flush`; rc3 trimmed the same file to 32,766 B |
-| rc2 install at Hub 1 fill → #452 ENOSPC | `cp: write error: No space left`, rolled back | **Reproduced**: `could not write /data/codex/bin/codex_webui.codex-new: cp: write error: No space left on device`, rc=1, rollback verified, hub unchanged, SSH + Dropbear links intact |
+| rc2 install at #452 fill → ENOSPC | `cp: write error: No space left`, rolled back (writes failed with ~106 KiB still reported free) | **Reproduced** at the #452 condition (not dump fill, where rc2 legitimately fits): `/data` filled to 108 KiB free, rc2 preflight `verdict=ALLOWED`, then ENOSPC writing `codexactivity.lua.codex-new`, rc=1, SSH + Dropbear links intact after. Rollback of two files also failed ENOSPC beside the filler (real #452 rollback completed; the filler is not removable user data, so this VM result is stricter there, not more generous) |
 | rc2 tight-flash wiring → Dropbear links (#436) | `ln -sf` unlink then ENOSPC (desktop, pre-fix build) | **Not reproduced** on the rc2 Python path: links intact after the ENOSPC rollback (the #436 wiring fix is in the rc2 tag; the missing-in-rc2 fix is #452's tier fallback, which rc3 has) |
-| rc2 at 32 MB → #453 RAM verdict | `BLOCKED_ROLLBACK_CAPACITY` (req. 6,744,708 B) | **Reproduced**: `ram_required_bytes=6717471 > ram_free_bytes=2842624` → `BLOCKED_ROLLBACK_CAPACITY` |
-| rc3 at 32 MB | installs via `/cache` staging (#460) | **Blocked — installer bug caught by the VM**: `CACHE_OTA_PROBE` (install_webui.py + desktop hub-update.js) is a shell loop whose exit code is its last `[ -e ]` test, so it exits 1 whenever `/cache/factoryreset` is absent and `/cache` staging never enables. Verified on host shell and in the guest; appending `; true` to the probe lets rc3 install at 32 MB in the VM (`verdict=ALLOWED`, staged on `/cache`). Hub 1 (64 MB) never exercises this path. |
+| rc2 at 32 MB → #453 RAM verdict | `BLOCKED_ROLLBACK_CAPACITY` (`ram_free_bytes=5513216` < required `6744708`) | **Not reproduced — known more generous than real at rc2's measurement point** (see Calibration): at `--ram 32` (`mem=23M`, settled usable 4424 kB vs real 5384 kB) rc2's post-staging measurement reads ~6900 kB (staging OOM-kills residents, freeing anon the sum then credits) → `ALLOWED`, or the final 1.8 MB staging upload times out at 197 s under memory pressure. Do not trust a green rc2-at-32 MB result from this VM |
+| rc3 (zip) at 32 MB, Python path | installs via desktop app on the #453 hub (rc3 release) | **Blocked — rc3-zip installer bug caught at faithful RAM levels**: `BLOCKED_ROLLBACK_CAPACITY`, usable 4284416 B, `/cache` free "unknown" (the `CACHE_OTA_PROBE` exit-code bug). The desktop Update path at 32 MB installs fine (`check.sh` desktop stage PASS), as on the real hub |
+| main installer at 32 MB (`check.sh`) | n/a (post-rc3) | Python stage sees the rc3 zip's installer (above); usable RAM measured 5505024 B — within 0.2% of #453's real 5513216 B. Desktop stage PASS, reboot PASS |
+
+## Calibration: RAM and flash vs real hubs
+
+RAM figures (installer-measured usable = MemFree + Inactive(file) +
+SReclaimable, the `ram_status` sum in `install_webui.py`): real 32 MB
+hubs measure **5384 kB** (#453, `ram_free_bytes=5513216`, required
+6744708 B → refused) and **9000 kB** by meminfo (#502: MemFree 4672 +
+Inactive(file) 3576 + SReclaimable 752 at MemTotal 30036 kB). A settled
+(engine-warm) VM at `mem=32M` measures ~13000 kB (MemTotal 28708 kB,
+AnonPages ~6000 vs real ~9500 kB, Inactive(file) ~11000 vs real
+3576 kB — idle pages become credited file cache), hence the `mem=23M`
+mapping for `--ram 32`: MemTotal then reads ~19500 kB and the settled
+sum ~4400 kB; `check.sh` at 32 MB measured 5505024 B, matching #453.
+Cache shaping cannot move the sum (drop_caches turns Inactive(file)
+into MemFree; tmpfs filler pages land in Inactive(file) themselves —
+both measured), and ballast-holder variants starve TCG reclaim. The
+residual gap is rc2-specific: it measures *after* staging ~4.5 MB to
+tmpfs, and in the VM that allocation OOM-kills residents (engine
+included), freeing ~2.4 MB of anon that the sum then credits
+(4424 kB settled → ~6900 kB measured → ALLOWED), or stalls the last
+upload (197 s timeout at `mem=23M`). **Known more generous than real
+for rc2-at-32 MB: do not gate an rc2-class verdict on this VM.**
+
+Flash: the VM's MTD geometry matches the dump (64 KiB erase blocks,
+5120 KiB data/cache — guest `/proc/mtd`), the jffs2 config is the
+stock kernel's, and at #452's fill (~106 KiB free, reproduced with
+incompressible filler) rc2 hits ENOSPC mid-install exactly as on the
+real hub. At dump fill (1272 KiB free) rc2 legitimately installs —
+that is the installer's sequential/prune arithmetic agreeing with
+jffs2, not VM generosity.
+
 
 ## Cost per run
 

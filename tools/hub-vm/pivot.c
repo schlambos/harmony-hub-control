@@ -37,6 +37,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef MS_MOVE
+#define MS_MOVE 8192
+#endif
+
 static void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void logmsg(const char *fmt, ...) {
     va_list ap;
@@ -82,6 +86,24 @@ static void mkdir_p(const char *path) {
 static int exists(const char *path) {
     struct stat st;
     return stat(path, &st) == 0;
+}
+
+static int proc_has_fs(const char *fs) {
+    FILE *f = fopen("/proc/filesystems", "r");
+    if (!f) return 0;
+    char line[256];
+    size_t len = strlen(fs);
+    int found = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *p = strstr(line, fs);
+        if (p && (p == line || p[-1] == '\t' || p[-1] == ' ') &&
+            (p[len] == '\n' || p[len] == '\0' || p[len] == ' ')) {
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
 }
 
 /* Find /dev/mtdblockN for a partition by its /proc/mtd label ("root"). */
@@ -180,7 +202,12 @@ int main(void) {
 
     xmount("proc", "/proc", "proc", 0, NULL);
     xmount("sysfs", "/sys", "sysfs", 0, NULL);
-    xmount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+    int have_devtmpfs = proc_has_fs("devtmpfs");
+    int have_unionfs = proc_has_fs("unionfs");
+    int use_stubs = cmdline_has("hubvm_stubs");
+    int debug_shell = cmdline_has("hubvm_debugshell");
+    if (have_devtmpfs)
+        xmount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
 
     mkdir_p("/mnt/root");
     mkdir_p("/mnt/data");
@@ -202,27 +229,40 @@ int main(void) {
     if (cache_dev[0])
         xmount(cache_dev, "/mnt/cache", "jffs2", 0, NULL);
 
-    if (migrate_data("/mnt/data") < 0)
-        drop_to_shell("data migration failed");
+    if (have_unionfs) {
+        if (xmount("none", "/newroot", "unionfs", 0,
+                   "dirs=/mnt/data=rw:/mnt/root=ro") < 0)
+            drop_to_shell("unionfs mount failed");
+        if (!exists("/newroot/cache")) mkdir_p("/newroot/cache");
+        if (!exists("/newroot/proc")) mkdir_p("/newroot/proc");
+        if (!exists("/newroot/sys")) mkdir_p("/newroot/sys");
+        if (cache_dev[0] && mount("/mnt/cache", "/newroot/cache", NULL, MS_MOVE, NULL) < 0)
+            logmsg("hubvm: move /mnt/cache -> /newroot/cache failed: %s", strerror(errno));
+        if (have_devtmpfs)
+            xmount("devtmpfs", "/newroot/dev", "devtmpfs", 0, NULL);
+    } else {
+        if (migrate_data("/mnt/data") < 0)
+            drop_to_shell("data migration failed");
 
-    if (xmount("overlay", "/newroot", "overlay", 0,
-               "lowerdir=/mnt/root,upperdir=/mnt/data/upper,"
-               "workdir=/mnt/data/work,index=off") < 0)
-        drop_to_shell("overlay mount failed");
+        if (xmount("overlay", "/newroot", "overlay", 0,
+                   "lowerdir=/mnt/root,upperdir=/mnt/data/upper,"
+                   "workdir=/mnt/data/work,index=off") < 0)
+            drop_to_shell("overlay mount failed");
 
-    mkdir_p("/newroot/mnt/root");
-    mkdir_p("/newroot/mnt/data");
-    mkdir_p("/newroot/cache");
-    xbind("/mnt/root", "/newroot/mnt/root");
-    xbind("/mnt/data", "/newroot/mnt/data");
-    if (cache_dev[0])
-        xbind("/mnt/cache", "/newroot/cache");
+        mkdir_p("/newroot/mnt/root");
+        mkdir_p("/newroot/mnt/data");
+        mkdir_p("/newroot/cache");
+        xbind("/mnt/root", "/newroot/mnt/root");
+        xbind("/mnt/data", "/newroot/mnt/data");
+        if (cache_dev[0])
+            xbind("/mnt/cache", "/newroot/cache");
 
-    xmount("proc", "/newroot/proc", "proc", 0, NULL);
-    xmount("sysfs", "/newroot/sys", "sysfs", 0, NULL);
-    xmount("devtmpfs", "/newroot/dev", "devtmpfs", 0, NULL);
+        xmount("proc", "/newroot/proc", "proc", 0, NULL);
+        xmount("sysfs", "/newroot/sys", "sysfs", 0, NULL);
+        xmount("devtmpfs", "/newroot/dev", "devtmpfs", 0, NULL);
+    }
 
-    if (cmdline_has("hubvm_stubs")) {
+    if (use_stubs) {
         logmsg("hubvm: binding VM stubs (hal, hcitool, codex_hal_ltcp)");
         xbind("/hubvm-stubs/hal", "/newroot/usr/bin/hal");
         xbind("/hubvm-stubs/hcitool", "/newroot/usr/bin/hcitool");
@@ -242,6 +282,13 @@ int main(void) {
         run_applet("/bin/udhcpc", dhargs);
     }
 
+    if (have_unionfs) {
+        if (mount("/proc", "/newroot/proc", NULL, MS_MOVE, NULL) < 0)
+            logmsg("hubvm: move /proc -> /newroot/proc failed: %s", strerror(errno));
+        if (mount("/sys", "/newroot/sys", NULL, MS_MOVE, NULL) < 0)
+            logmsg("hubvm: move /sys -> /newroot/sys failed: %s", strerror(errno));
+    }
+
     if (chdir("/newroot") < 0)
         drop_to_shell("chdir /newroot failed");
     if (chroot(".") < 0)
@@ -249,7 +296,7 @@ int main(void) {
     if (chdir("/") < 0)
         drop_to_shell("chdir / failed");
 
-    if (cmdline_has("hubvm_debugshell")) {
+    if (debug_shell) {
         logmsg("hubvm: hubvm_debugshell; shell in the merged root");
         char *args[] = {"/bin/sh", NULL};
         char *env[] = {"PATH=/bin:/sbin:/usr/bin:/usr/sbin", NULL};
