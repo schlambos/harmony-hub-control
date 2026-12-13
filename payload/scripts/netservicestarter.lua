@@ -871,9 +871,82 @@ local function ntpQueryRouted(ip)
   return seconds, err
 end
 
+-- Wording for a failed clock sync. One table: the main chunk is at Lua's
+-- limit of 200 locals.
+local syncWording = {resolvConf = "/etc/resolv.conf"}
+
+-- The nameservers in resolv.conf (the libc resolver reads the first three).
+function syncWording.resolvers()
+  local f = io.open(syncWording.resolvConf, "r")
+  if not f then
+    return {}
+  end
+  local text = f:read("*a") or ""
+  f:close()
+  local list = {}
+  for line in string.gmatch(text .. "\n", "([^\n]*)\n") do
+    local ip = string.match(line, "^%s*nameserver%s+(%d+%.%d+%.%d+%.%d+)")
+    if ip and #list < 3 then
+      list[#list + 1] = ip
+    end
+  end
+  return list
+end
+
+-- Why a name didn't resolve, in words that say what to look at (#551): no
+-- resolver at all, no route to it (the guard keeps a host route to each one
+-- while the cloud blocker is on), it didn't answer, or it answered no.
+function syncWording.dns(err)
+  local servers = syncWording.resolvers()
+  if #servers == 0 then
+    return "no DNS server in " .. syncWording.resolvConf
+  end
+  local who = (#servers == 1 and "the DNS server " or "the DNS servers ") .. table.concat(servers, ", ")
+  if not hasDefaultRoute() then
+    local routed = false
+    for _, server in ipairs(servers) do
+      if hasRouteTo(server) then
+        routed = true
+        break
+      end
+    end
+    if not routed then
+      return "no route to " .. who
+    end
+  end
+  local text = tostring(err or "no answer")
+  if text == "timeout" then
+    return who .. " did not answer (timeout)"
+  end
+  if string.find(string.lower(text), "refus", 1, true) then
+    return who .. " refused the lookup (" .. text .. ")"
+  end
+  return who .. " could not resolve it (" .. text .. ")"
+end
+
+-- Why an NTP query failed, once the server's name resolved.
+function syncWording.ntp(err)
+  local text = tostring(err)
+  if text == "timeout" then
+    return "no answer within 3 s (timeout)"
+  end
+  if text == "no saved gateway" then
+    return "no route to it (" .. text .. ")"
+  end
+  if string.find(string.lower(text), "refus", 1, true) then
+    return "refused (" .. text .. ")"
+  end
+  return text
+end
+
 local function syncClockOnce()
   for _, server in ipairs(ntpServers()) do
-    local ip = isIpv4(server) and server or socket.dns.toip(server, 10000)
+    local ip, dnsErr
+    if isIpv4(server) then
+      ip = server
+    else
+      ip, dnsErr = socket.dns.toip(server, 10000)
+    end
     if isIpv4(ip) then
       local seconds, err = ntpQueryRouted(ip)
       if seconds then
@@ -890,9 +963,9 @@ local function syncClockOnce()
         end
         return true
       end
-      log.notice("codex time sync:", server, ip, tostring(err))
+      log.notice("codex time sync: NTP server", server .. " (" .. ip .. "):", syncWording.ntp(err))
     else
-      log.notice("codex time sync: cannot resolve", server)
+      log.notice("codex time sync: cannot resolve", server .. ":", syncWording.dns(dnsErr))
     end
   end
   return false
@@ -1712,6 +1785,115 @@ local function seedMinimalResource(name, jsonText)
   end
   log.notice("codex could not seed minimal " .. name .. ":", tostring(detail or saved))
   return false
+end
+
+-- #278: a hub that Logitech's cloud activated in mode 2 (the stock "Extender"
+-- mode: it has an account id but no resource or sync path, so processGetResource
+-- answers 504 and syncAll answers InvalidMode) and was rooted afterwards keeps
+-- mode 2 in provision/preferences. ensureMinimalOfflineSetup below only runs on
+-- mode 3, so such a hub never got Context/Settings/CapabilityList, isSetupComplete
+-- stayed false, and a screen remote paired (200) but never synced. Stock's own
+-- autoProvisionFromHub answers 502 "not in hub mode" for any hub mode but 3.
+--
+-- With the cloud blocker on (Melodious is the hub's brain, Logitech is not
+-- consulted), move the hub to mode 3: keep a copy of the file as
+-- preferences.mode2.bak (an older copy moves to preferences.mode2.bak.1), save
+-- mode 3 through stock's own load/merge/encode/save, read the file back, and put
+-- the copy back if anything but mode changed. Only the number 2 is touched: the
+-- text "2", mode 0/1/4, a missing mode or an unreadable file are left alone.
+-- Other tasks read the mode once at start, so a hub that was changed restarts
+-- once (the mode no longer matches, so it can't repeat). The seeding below then
+-- runs on mode 3 exactly as on a blank hub.
+local repairMode2Preferences
+do
+  local PROVISION_FOLDER = "luaworks/provision"
+  local PROVISION_FILE = "preferences"
+  local MODE2_BACKUP = "preferences.mode2.bak"
+
+  local function sameValue(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" then
+      return a == b
+    end
+    for key, value in pairs(a) do
+      if not sameValue(value, b[key]) then
+        return false
+      end
+    end
+    for key in pairs(b) do
+      if a[key] == nil then
+        return false
+      end
+    end
+    return true
+  end
+
+  repairMode2Preferences = function()
+    if not cloudBlockerEnabled() then
+      return false
+    end
+    if prefMgr.mode ~= 2 then
+      return false
+    end
+    local syncOk, syncing = pcall(function()
+      return resMgr.isAnySyncInProgress()
+    end)
+    if not syncOk or syncing then
+      return false
+    end
+    local raw = system.loadDataFile(PROVISION_FILE, PROVISION_FOLDER)
+    if type(raw) ~= "string" or raw == "" then
+      log.notice("codex hub setup: mode 2 but preferences unreadable, left as is")
+      return false
+    end
+    local decodeOk, before = pcall(json.decode, raw)
+    if not decodeOk or type(before) ~= "table" or before.mode ~= 2 then
+      log.notice("codex hub setup: mode 2 but preferences not a JSON object with mode 2, left as is")
+      return false
+    end
+
+    if system.fileExists(MODE2_BACKUP, PROVISION_FOLDER) then
+      local older = system.loadDataFile(MODE2_BACKUP, PROVISION_FOLDER)
+      if type(older) == "string" and older ~= "" then
+        system.saveDataFile(MODE2_BACKUP .. ".1", older, PROVISION_FOLDER)
+      end
+    end
+    system.saveDataFile(MODE2_BACKUP, raw, PROVISION_FOLDER)
+    if system.loadDataFile(MODE2_BACKUP, PROVISION_FOLDER) ~= raw then
+      log.notice("codex hub setup: could not keep a copy of preferences, left as is")
+      return false
+    end
+
+    local saveOk, saveErr = pcall(function()
+      prefMgr.saveAll({mode = 3})
+    end)
+    local afterRaw = system.loadDataFile(PROVISION_FILE, PROVISION_FOLDER)
+    local checkOk, after = pcall(json.decode, type(afterRaw) == "string" and afterRaw or "")
+    local intact = saveOk and checkOk and type(after) == "table" and after.mode == 3
+    if intact then
+      for key, value in pairs(before) do
+        if key ~= "mode" and not sameValue(value, after[key]) then
+          intact = false
+        end
+      end
+      for key in pairs(after) do
+        if key ~= "mode" and before[key] == nil then
+          intact = false
+        end
+      end
+    end
+    if not intact then
+      system.saveDataFile(PROVISION_FILE, raw, PROVISION_FOLDER)
+      pcall(function()
+        prefMgr.setValues()
+      end)
+      log.notice("codex hub setup: mode 3 did not save cleanly, preferences put back:", tostring(saveErr))
+      return false
+    end
+
+    log.notice("codex hub setup: mode 2 changed to 3; copy kept as " .. MODE2_BACKUP .. ", restarting once")
+    os.execute("(sleep 15; /sbin/reboot) >/dev/null 2>&1 &")
+    return true
+  end
 end
 
 -- A hub provisioned locally via FRESH_HUB_ACTIVATION (mode 3, no cloud sync)
@@ -3058,6 +3240,10 @@ if not melodiousOff() then
   local autoOk, autoErr = pcall(ensureMinimalAutomationConfig)
   if not autoOk then
     log.notice("codex AutomationConfig seed failed:", tostring(autoErr))
+  end
+  local modeOk, modeErr = pcall(repairMode2Preferences)
+  if not modeOk then
+    log.notice("codex hub setup mode repair failed:", tostring(modeErr))
   end
   local setupOk, setupErr = pcall(ensureMinimalOfflineSetup)
   if not setupOk then

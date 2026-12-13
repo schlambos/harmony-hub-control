@@ -173,12 +173,16 @@ export function firstSyncGuidance(outcome, snapshot) {
       };
     case "hub_state_invalid":
     case "fetch_failed":
-    case "no_screen_remote":
+    case "no_screen_remote": {
+      const detail = String(snapshot?.verdict?.detail || "");
+      /* #278: the repair is in the Remote setup diagnostics card below. */
+      const repair = code === "hub_state_invalid" ? diagnosticsRepair(snapshot?.verdict?.repair) : null;
       return {
         kind: "error",
         title: String(snapshot?.verdict?.title || "Setup did not finish"),
-        text: String(snapshot?.verdict?.detail || ""),
+        text: repair?.available ? `${detail} Open Remote setup diagnostics below and press Repair hub setup.` : detail,
       };
+    }
     default:
       return { kind: "cradle", title: "Put the remote on its cradle", text: CRADLE_STEP };
   }
@@ -857,11 +861,37 @@ export function diagnosticsVerdict(snapshot) {
     title: String(v.title || "Result"),
     detail: String(v.detail || ""),
     pending: tone === "pending",
+    repair: diagnosticsRepair(v.repair),
+  };
+}
+
+/**
+ * The repair the hub offers for a verdict (#278): { kind, available, backup,
+ * steps, keeps } when "Repair hub setup" can be pressed, { kind, available:
+ * false, reason } when the hub says it can't be yet (the cloud blocker is
+ * off), null when the hub offers none or sends something this page doesn't
+ * know (a newer hub). The steps are the hub's own words: the page shows them
+ * before it sends anything.
+ */
+export function diagnosticsRepair(repair) {
+  if (!repair || typeof repair !== "object" || repair.kind !== "mode2") return null;
+  if (repair.available !== true) {
+    return { kind: "mode2", available: false, reason: String(repair.reason || "") };
+  }
+  const steps = Array.isArray(repair.steps) ? repair.steps.map((x) => String(x)).filter(Boolean) : [];
+  if (!steps.length) return null;
+  return {
+    kind: "mode2",
+    available: true,
+    backup: String(repair.backup || ""),
+    steps,
+    keeps: String(repair.keeps || ""),
   };
 }
 
 const modeRow = {
   number3: ["3", "ok"],
+  number2: ["2, the mode of a hub set up as an Extender, but a remote needs the number 3", "error"],
   string3: ["The text \"3\", but a remote needs the number 3", "error"],
   missing: ["Not set", "error"],
   other: ["Not 3", "error"],

@@ -42,7 +42,11 @@ enum rdiag_mode {
     RDIAG_MODE_NUMERIC_3,
     RDIAG_MODE_STRING_3,
     RDIAG_MODE_UNSET,
-    RDIAG_MODE_OTHER
+    RDIAG_MODE_OTHER,
+    /* #278: the stock "Extender" mode of a hub that Logitech's cloud
+       activated for a remote. It has no resource or sync path, so a remote
+       pairs with it and never syncs. */
+    RDIAG_MODE_NUMERIC_2
 };
 
 enum rdiag_discovery {
@@ -68,9 +72,19 @@ struct rdiag_static {
     int setup_session_type0;       /* Context SetupSession.Type == 0, tri-state */
     int remotes_read;              /* rf.info answered */
     int screen_remotes;            /* paired remotes with a screen (EquadID 16417) */
+    int cloud_blocker;             /* cloud blocker on: RDIAG_YES, off: RDIAG_NO, not read: unknown */
 };
 
 void rdiag_static_init(struct rdiag_static *s);
+
+/* Writes into out the provision/preferences text with its top-level "mode"
+   changed from the number 2 to the number 3, and nothing else changed: the
+   value is found by walking the JSON (strings and nesting), then that one
+   token is replaced, so every other byte is kept. 0 on success. -1, with out
+   empty, when the text is not a JSON object, its mode is not the number 2
+   (the text "2", 0, 1, 4 and a missing mode are all refused), or out is too
+   small (it needs strlen(text) + 1). #278 */
+int rdiag_prefs_set_mode3(const char *text, char *out, size_t outlen);
 void rdiag_prefs_parse(const char *text, struct rdiag_static *s);
 void rdiag_digest_parse(const char *text, struct rdiag_static *s);
 void rdiag_context_parse(const char *text, struct rdiag_static *s);
@@ -126,10 +140,21 @@ enum rdiag_capture_state {
     RDIAG_CAP_DONE                 /* stopped, timed out, full or ended */
 };
 
+/* A repair the hub can do for the problem a verdict names (#278). */
+enum rdiag_repair {
+    RDIAG_REPAIR_NONE = 0,
+    /* Setup mode 2 with the cloud blocker on: "Repair hub setup" is offered. */
+    RDIAG_REPAIR_MODE2,
+    /* Setup mode 2 with the cloud blocker off: not offered, the cloud
+       blocker comes first. */
+    RDIAG_REPAIR_MODE2_BLOCKER_OFF
+};
+
 struct rdiag_verdict {
     const char *code;              /* stable: the web UI and the tests key on it */
     const char *title;
     char detail[640];              /* plain English: what it means and what to do */
+    int repair;                    /* enum rdiag_repair */
 };
 
 /* The verdict codes. */
@@ -172,8 +197,9 @@ void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
 void rdiag_diagnose_text(const char *capture, const struct rdiag_static *s,
         int capture_state, struct rdiag_events *e, struct rdiag_verdict *v);
 
-/* The one request this route takes: {"action":"start"|"stop","restart":bool}.
-   0 and *action set to 1 (start) or 2 (stop), else -1. */
+/* The requests this route takes: {"action":"start"|"stop","restart":bool} and
+   {"action":"repair_hub_setup","confirm":true}.
+   0 and *action set to 1 (start), 2 (stop) or 3 (repair_hub_setup), else -1. */
 int rdiag_parse_request(const char *body, int *action, int *restart);
 
 #endif /* WEBUI_REMOTE_DIAG_H */

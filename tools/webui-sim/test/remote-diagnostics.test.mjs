@@ -3,7 +3,7 @@
 // background polling held for exactly that long, and the file to download.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { createDiagnosticsController, HOLD_REASON, MAX_FAILURES } from "../public/js/views/remote-diagnostics.js";
+import { createDiagnosticsController, HOLD_REASON, MAX_FAILURES, REPAIR_MAX_POLLS, REPAIR_POLL_MS } from "../public/js/views/remote-diagnostics.js";
 import { DIAGNOSTICS_POLL_MS } from "../public/js/views/remotes-model.js";
 import { pausePolling, pollStateDigest, pollingPaused, resumePolling } from "../public/js/state.js";
 
@@ -42,13 +42,21 @@ const finished = (state, verdict) => {
 };
 
 /* A hub that answers from a queue, and a clock that moves only when told. */
-function rig({ gets = [], posts = [] } = {}) {
+function rig({ gets = [], posts = [], repairs = [] } = {}) {
   const log = [];
   const timers = [];
   let nextTimer = 0;
   const getQueue = [...gets];
   const postQueue = [...posts];
+  const repairQueue = [...repairs];
   const api = {
+    async repairHubSetup() {
+      log.push("post:repair_hub_setup");
+      if (!repairQueue.length) throw new Error("no answer queued");
+      const next = repairQueue.length > 1 ? repairQueue.shift() : repairQueue[0];
+      if (next instanceof Error) throw next;
+      return structuredClone(next);
+    },
     async getRemoteDiagnostics(opts = {}) {
       log.push(opts.lines ? "get:lines" : "get");
       if (!getQueue.length) throw new Error("no answer queued");
@@ -277,6 +285,137 @@ describe("diagnostics controller", () => {
     const before = r.changes.length;
     await pending.fn();
     assert.equal(r.changes.length, before, "a poll after dispose changed nothing");
+  });
+});
+
+/* #278: a hub left in mode 2, and "Repair hub setup". */
+const mode2 = (uptime = 4000) => {
+  const s = idle();
+  s.hub = { uptimeSeconds: uptime, restartedRecently: false };
+  s.checks.preferences = { read: true, mode: "number2", accountId: "present", discoveryServer: "stock" };
+  s.checks.statedigest = { read: true, isSetupComplete: "false", mode: "number2", accountId: "present", discoveryServer: "stock" };
+  s.checks.context = { present: false, indexed: false, setupSessionType0: "unknown" };
+  s.verdict = {
+    code: "hub_state_invalid",
+    title: "The hub's saved setup is not valid",
+    detail: "The hub's setup mode is 2. Repair hub setup saves a copy.",
+    repair: { kind: "mode2", available: true, backup: "preferences.mode2.bak", steps: ["Save a copy.", "Change 2 to 3.", "Restart the hub once."], keeps: "Nothing else changes." },
+  };
+  return s;
+};
+const repaired = (uptime = 15) => {
+  const s = idle();
+  s.hub = { uptimeSeconds: uptime, restartedRecently: true };
+  return s;
+};
+const repairReply = { ok: true, action: "repair_hub_setup", repaired: true, backup: "preferences.mode2.bak", rebooting: true, message: "The hub is restarting." };
+
+describe("diagnostics controller: Repair hub setup (#278)", () => {
+  it("sends the repair once, then asks every ten seconds whether the hub is back", async () => {
+    const r = rig({ gets: [mode2()], repairs: [repairReply] });
+    await r.controller.load();
+    log: {
+      await r.controller.repair();
+      assert.ok(r.log.includes("post:repair_hub_setup"));
+    }
+    assert.equal(r.controller.state.busy, "");
+    assert.equal(r.controller.state.repaired.phase, "restarting");
+    assert.equal(r.controller.state.repaired.backup, "preferences.mode2.bak");
+    assert.equal(r.timers.length, 1);
+    assert.equal(r.timers[0].ms, REPAIR_POLL_MS);
+  });
+
+  it("is back when a read fails (the hub went down) and then answers", async () => {
+    const down = Object.assign(new Error("The hub didn't answer."), { status: 0 });
+    const r = rig({ gets: [mode2(), down, repaired(400)], repairs: [repairReply] });
+    await r.controller.load();
+    await r.controller.repair();
+    await r.tick();
+    assert.equal(r.controller.state.repaired.phase, "restarting", "still restarting while it is down");
+    assert.equal(r.controller.state.repaired.sawDown, true);
+    assert.equal(r.timers.length, 1);
+    await r.tick();
+    assert.equal(r.controller.state.repaired.phase, "back");
+    assert.equal(r.controller.state.snapshot.hub.uptimeSeconds, 400);
+    assert.equal(r.timers.length, 0, "nothing keeps polling once the hub is back and nothing runs");
+  });
+
+  it("is back when the hub answers with a smaller uptime (it restarted between two reads)", async () => {
+    const r = rig({ gets: [mode2(4000), repaired(30)], repairs: [repairReply] });
+    await r.controller.load();
+    await r.controller.repair();
+    await r.tick();
+    assert.equal(r.controller.state.repaired.phase, "back");
+  });
+
+  it("does not call the hub back while it still answers with the uptime it had", async () => {
+    /* The restart starts about three seconds after the answer: a read in that gap is the old hub. */
+    const r = rig({ gets: [mode2(4000), mode2(4010)], repairs: [repairReply] });
+    await r.controller.load();
+    await r.controller.repair();
+    await r.tick();
+    assert.equal(r.controller.state.repaired.phase, "restarting");
+    assert.equal(r.timers.length, 1);
+  });
+
+  it("says the hub is late after a bounded number of reads, and stops polling", async () => {
+    const down = Object.assign(new Error("The hub didn't answer."), { status: 0 });
+    const r = rig({ gets: [mode2(), down], repairs: [repairReply] });
+    await r.controller.load();
+    await r.controller.repair();
+    for (let i = 0; i < REPAIR_MAX_POLLS; i++) await r.tick();
+    assert.equal(r.controller.state.repaired.phase, "late");
+    assert.equal(r.timers.length, 0);
+  });
+
+  it("shows the hub's refusal and keeps nothing as repaired", async () => {
+    const refused = Object.assign(new Error("The cloud blocker is off. Nothing was changed."), { status: 409 });
+    const r = rig({ gets: [mode2()], repairs: [refused] });
+    await r.controller.load();
+    await r.controller.repair();
+    assert.equal(r.controller.state.error, "The cloud blocker is off. Nothing was changed.");
+    assert.equal(r.controller.state.repaired, null);
+    assert.equal(r.controller.state.busy, "");
+    assert.equal(r.timers.length, 0);
+  });
+
+  it("ignores a second press while one is being sent, and a press while a capture runs", async () => {
+    const r = rig({ gets: [mode2()], repairs: [repairReply] });
+    await r.controller.load();
+    const first = r.controller.repair();
+    await r.controller.repair();
+    await first;
+    assert.equal(r.log.filter((l) => l === "post:repair_hub_setup").length, 1);
+
+    const busy = rig({ gets: [running()], repairs: [repairReply] });
+    await busy.controller.load();
+    await busy.controller.repair();
+    assert.equal(busy.log.filter((l) => l === "post:repair_hub_setup").length, 0);
+  });
+
+  it("clears the notice when the person reads the hub again, and keeps it while restarting", async () => {
+    const r = rig({ gets: [mode2(4000), repaired(20), idle()], repairs: [repairReply] });
+    await r.controller.load();
+    await r.controller.repair();
+    await r.tick();
+    assert.equal(r.controller.state.repaired.phase, "back");
+    await r.controller.load();
+    assert.equal(r.controller.state.repaired, null);
+
+    const waiting = rig({ gets: [mode2(), mode2()], repairs: [repairReply] });
+    await waiting.controller.load();
+    await waiting.controller.repair();
+    await waiting.controller.load();
+    assert.equal(waiting.controller.state.repaired.phase, "restarting", "a read while restarting does not hide the notice");
+  });
+
+  it("stops asking when it is disposed", async () => {
+    const r = rig({ gets: [mode2(), repaired(5)], repairs: [repairReply] });
+    await r.controller.load();
+    await r.controller.repair();
+    assert.equal(r.timers.length, 1);
+    r.controller.dispose();
+    assert.equal(r.timers.length, 0);
   });
 });
 
