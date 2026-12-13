@@ -56,3 +56,16 @@ describe("hub routes", () => {
     assert.ok(routes.has("/ir/delete-device"));
   });
 });
+
+/* Review M3: while the hub is at its child cap only health routes start, and
+   the shell must still open. Every /assets/ route codex_webui serves is on
+   that list, so a new asset (a second editor bundle, say) can't be left off. */
+describe("asset routes stay reachable on a busy hub", () => {
+  it("request_path_is_health() lists every /assets/ route main.c serves", () => {
+    const main = readFileSync(join(ROOT, "payload/source/webui/main.c"), "utf8");
+    const health = main.slice(main.indexOf("request_path_is_health"), main.indexOf("request_deadline_seconds"));
+    const served = [...main.matchAll(/strcmp\(req\.path, "(\/assets\/[^"]+)"\)/g)].map((m) => m[1]);
+    assert.ok(served.includes("/assets/harmony-shell.js"), "the shell, which carries the advanced editor");
+    assert.deepEqual(served.filter((p) => !health.includes(`"${p}"`)), []);
+  });
+});

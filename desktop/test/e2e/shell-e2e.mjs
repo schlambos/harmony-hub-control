@@ -1445,8 +1445,11 @@ test("Advanced editor under the desktop CSP (#560)", { timeout: 240_000 }, async
     const json = JSON.parse(await pane.inputValue());
     json.DefaultChannel = "101";
     await pane.fill(JSON.stringify(json, null, 2));
-    // Save straight after typing: the debounce is flushed first (review B5).
-    assert.match(await save(), /Saved at/);
+    // Save straight after typing, without the pane losing focus (a keyboard
+    // user, or a click inside the debounce): Save flushes first (review B5).
+    await page.evaluate(() => document.querySelector("[data-ae-save]").click());
+    await settle();
+    assert.match(await status(), /Saved at/);
     const edited = (await config()).activityList.Activities.find((a) => a.Name === "Shield Desktop");
     assert.ok(edited, "the name was saved");
     assert.equal(edited.DefaultChannel, "101", "JSON typed just before Save was saved");
