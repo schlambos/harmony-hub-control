@@ -92,6 +92,10 @@ struct rdiag_events {
     int provision_mode;            /* enum rdiag_mode in the last answer */
     int digest_seen;               /* statedigest answers to the remote */
     int digest_absent;             /* the last one had no digest */
+    int digest_present;            /* a statedigest with a body was sent; the digest_* fields are its */
+    int digest_at;                 /* line number of the last statedigest answer */
+    int digest_unchanged;          /* the last statedigest answer was 304: nothing changed */
+    int digest_unchanged_at;       /* line number of the last 304 */
     int digest_mode;               /* enum rdiag_mode */
     int digest_account_id;         /* tri-state: present / missing */
     int digest_discovery;          /* enum rdiag_discovery */
@@ -138,9 +142,28 @@ struct rdiag_verdict {
 #define RDIAG_V_NEVER_ASKED "never_asked"
 #define RDIAG_V_STOPPED_BEFORE_SYNC "stopped_before_sync"
 #define RDIAG_V_ACCOUNT_CONFLICT "account_conflict"
+#define RDIAG_V_UNCHANGED_NO_SYNC "unchanged_no_sync"
 #define RDIAG_V_FETCH_FAILED "fetch_failed"
 #define RDIAG_V_SYNC_UNFINISHED "sync_unfinished"
 #define RDIAG_V_COMPLETED "completed"
+
+/* The hub itself, as numbers: how long it has been up and how much memory it
+   has (#525: a self-restart minutes before a report otherwise masquerades as
+   a remote that simply stopped). -1 where a value could not be read. */
+struct rdiag_hubinfo {
+    long uptime_seconds;           /* /proc/uptime */
+    long mem_total_kb;             /* /proc/meminfo MemTotal */
+    long mem_free_kb;              /* MemFree */
+    long mem_available_kb;         /* MemAvailable, -1 on kernels without it */
+};
+
+#define RDIAG_RESTART_RECENT_SECONDS 3600
+
+void rdiag_hubinfo_init(struct rdiag_hubinfo *h);
+void rdiag_uptime_parse(const char *text, struct rdiag_hubinfo *h);
+void rdiag_meminfo_parse(const char *text, struct rdiag_hubinfo *h);
+/* 1 when the hub has been up less than RDIAG_RESTART_RECENT_SECONDS. */
+int rdiag_hub_restarted_recently(const struct rdiag_hubinfo *h);
 
 void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
         int capture_state, struct rdiag_verdict *v);

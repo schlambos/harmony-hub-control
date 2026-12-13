@@ -121,6 +121,18 @@ describe("simulator remote setup diagnostics", () => {
     assert.equal((await post("/api/remotes/diagnostics", { action: "stop" })).status, 200);
   });
 
+  it("tells a remote that was told nothing changed apart from one that stopped (#525)", async () => {
+    await post("/api/sim/diagnostics", { scenario: "unchanged_no_sync", maxMs: 30000 });
+    await post("/api/remotes/diagnostics", { action: "start" });
+    await sleep(2600);
+    const body = await (await post("/api/remotes/diagnostics", { action: "stop" })).json();
+    assert.equal(body.verdict.code, "unchanged_no_sync");
+    assert.equal(body.events.digestReply, 304);
+    assert.equal(body.events.digestUnchanged, true);
+    assert.equal(body.hub.restartedRecently, true);
+    assert.ok(body.hub.uptimeSeconds >= 0 && body.hub.memTotalKb > 0);
+  });
+
   it("puts a bad saved setup ahead of what the capture shows", async () => {
     await post("/api/sim/diagnostics", { saved: { mode: "string3" } });
     assert.equal((await diag()).verdict.code, "hub_state_invalid");

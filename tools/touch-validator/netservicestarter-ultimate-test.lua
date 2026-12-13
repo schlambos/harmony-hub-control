@@ -725,5 +725,69 @@ end
 check("missing stock functions: no hook is installed",
   fresh.engine.processMessage == nil and fresh.resources.updateSetUpSession == nil)
 
+-- #525: a remote handed the current digest (200) that never ends a sync and
+-- then checks in presenting that same version would be told 304 forever.
+-- The hook advances the digest first, so stock answers 200 again; ending a
+-- sync, a non-ltcp check, or the blocker being off must not advance it.
+local retryHolder = {}
+local function stockDigestProcessMessage(message)
+  if message.cmd == "connect.statedigest?get" then
+    local current = message.params and tonumber(message.params.current_version)
+    if current ~= nil and current == tonumber(retryHolder.env.digest.stateVersion) then
+      return message.id, { data = { errorCode = "304" } }
+    end
+    return message.id, { data = { errorCode = "200", body = {
+      mode = 3, accountId = "1234567", isSetupComplete = true,
+      discoveryServer = "https://svcs.myharmony.com/Discovery/Discovery.svc",
+    } } }
+  end
+  return message.id, { data = { errorCode = "200", body = {} } }
+end
+
+local function digestRequest(current, transport)
+  return {
+    id = "retry-request", transport = transport or "ltcp",
+    cmd = "connect.statedigest?get", params = { current_version = current },
+  }
+end
+
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local retry = retryHolder.env
+local _, reply = retry.engine.processMessage(digestRequest(54))
+check("#525: a stale version is handed the digest without advancing it",
+  reply.data.errorCode == "200" and retry.digest.stateVersion == 55 and retry.digestSaves == 0)
+
+retry.logs = {}
+local _, retryReply = retry.engine.processMessage(digestRequest(55))
+check("#525: checking in with the handed version and no ended sync advances the digest",
+  retryReply.data.errorCode == "200" and retry.digest.stateVersion == 56 and
+  retry.digest.configVersion == 56 and retry.digest.contentVersion == 1 and retry.digestSaves == 1,
+  "stateVersion=" .. tostring(retry.digest.stateVersion) .. " saves=" .. retry.digestSaves)
+check("#525: the advance is logged",
+  table.concat(retry.logs, "\n"):find("never ended its sync", 1, true) ~= nil,
+  table.concat(retry.logs, "\n"))
+
+retry.engine.processMessage({
+  id = "retry-end", transport = "ltcp", cmd = "setup.sync?end", params = {},
+})
+local _, afterEndReply = retry.engine.processMessage(digestRequest(56))
+check("#525: ending a sync clears the debt, so the current version answers 304",
+  afterEndReply.data.errorCode == "304" and retry.digest.stateVersion == 56 and retry.digestSaves == 1)
+local _, againReply = retry.engine.processMessage(digestRequest(56))
+check("#525: a 304 with nothing outstanding advances nothing",
+  againReply.data.errorCode == "304" and retry.digest.stateVersion == 56 and retry.digestSaves == 1)
+
+retry.engine.processMessage(digestRequest(999, "websocket"))
+local _, afterWsReply = retry.engine.processMessage(digestRequest(56))
+check("#525: a websocket digest answer does not leave a debt",
+  afterWsReply.data.errorCode == "304" and retry.digest.stateVersion == 56 and retry.digestSaves == 1)
+
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "0", isSetupComplete = true })
+local retryOff = retryHolder.env
+retryOff.engine.processMessage(digestRequest(54))
+local _, offReply = retryOff.engine.processMessage(digestRequest(55))
+check("#525: with the blocker off the digest is never advanced",
+  offReply.data.errorCode == "304" and retryOff.digest.stateVersion == 55 and retryOff.digestSaves == 0)
+
 print(string.format("%d/%d checks passed", count - failures, count))
 if failures > 0 then os.exit(1) end

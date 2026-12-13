@@ -1927,6 +1927,46 @@ local function logSetupSession()
   log.notice(line)
 end
 
+-- #525: stock connect.statedigest?get answers 304 ("nothing changed") when
+-- the version a screen remote presents equals the hub's stateVersion, and a
+-- remote stores the hub's versions when it is handed a digest. A remote
+-- whose fetch then fails (a 32 MB hub restarting mid-sync, a lost link)
+-- therefore presents the hub's own version at every later check and is
+-- told 304 forever: it never fetches the background it was offered. Track
+-- "a remote was handed the current digest but has not ended a sync since";
+-- if such a remote checks in again presenting that same version, advance
+-- the digest first so stock answers 200 and the change is offered again.
+local statedigestSyncPending = false
+
+local function codexStatedigest()
+  local ok, digest = pcall(function()
+    return require("tasks.harmonywebservices.core.statedigest"):instance()
+  end)
+  if ok and type(digest) == "table" then
+    return digest
+  end
+end
+
+local function advanceDigestForRetry()
+  local digest = codexStatedigest()
+  if not digest then
+    return false
+  end
+  digest.configVersion = (tonumber(digest.configVersion) or 0) + 1
+  digest.contentVersion = (tonumber(digest.contentVersion) or 0) + 1
+  digest.stateVersion = (tonumber(digest.stateVersion) or 0) + 1
+  if type(digest.saveStateDigest) == "function" then
+    local saved, saveError = pcall(function()
+      digest:saveStateDigest()
+    end)
+    if not saved then
+      log.notice("codexactivity: could not save the advanced digest:", tostring(saveError))
+      return false
+    end
+  end
+  return true
+end
+
 -- Like the codexactivity hooks, call stock first and preserve its full return.
 -- Install here: harmonyengine's boot setup check can run before the activity
 -- plugin is discovered. Use notice only; warning/error write crash logs.
@@ -1944,7 +1984,26 @@ local function installProvisionLogging()
         if cmd == "setup.account?getprovisioninfo" then
           return observeReply(logProvisionReply, original(message, ...))
         elseif cmd == "connect.statedigest?get" then
-          return observeReply(logStateDigestReply, original(message, ...))
+          if statedigestSyncPending and cloudBlockerEnabled() then
+            local params = type(message.params) == "table" and message.params or nil
+            local current = params and tonumber(params.current_version)
+            local digest = codexStatedigest()
+            if current ~= nil and digest and current == tonumber(digest.stateVersion) and
+                advanceDigestForRetry() then
+              statedigestSyncPending = false
+              log.notice("codexactivity: remote has this version but never ended its sync;" ..
+                " advancing the digest so the change is offered again")
+            end
+          end
+          return observeReply(function(reply)
+            if replyCodeText(reply) == "200" then
+              statedigestSyncPending = true
+            end
+            logStateDigestReply(reply)
+          end, original(message, ...))
+        elseif cmd == "setup.sync?end" then
+          statedigestSyncPending = false
+          return original(message, ...)
         end
       end
       return original(message, ...)

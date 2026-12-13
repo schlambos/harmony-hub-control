@@ -565,10 +565,21 @@ static void diag_write_body(FILE *f, int with_lines, const char *extra) {
     struct remote_diag_capture cap;
     struct rdiag_events ev;
     struct rdiag_verdict verdict;
+    struct rdiag_hubinfo hub;
     char firmware[128], *capture = NULL, line[RDIAG_RAW_LINE], red[RDIAG_MAX_LINE + 4];
+    char uptime_text[64], meminfo_text[2048];
     int cap_state;
     long elapsed = 0, remaining = REMOTE_DIAG_MAX_SECONDS;
     long now = (long)time(NULL);
+
+    /* How long this hub has been up and what memory it has (#525): a hub
+       that restarted minutes ago explains a clock at Jan 1 and a remote
+       that stopped, and the report should say so plainly. */
+    rdiag_hubinfo_init(&hub);
+    if (read_text("/proc/uptime", uptime_text, sizeof(uptime_text)) > 0)
+        rdiag_uptime_parse(uptime_text, &hub);
+    if (read_text("/proc/meminfo", meminfo_text, sizeof(meminfo_text)) > 0)
+        rdiag_meminfo_parse(meminfo_text, &hub);
 
     remote_diag_capture_status(&cap);
     /* No rf.info while a capture runs: each read writes lines into the very
@@ -595,6 +606,10 @@ static void diag_write_body(FILE *f, int with_lines, const char *extra) {
     json_write_string(f, MELODIOUS_VERSION);
     fputs(",\"firmware\":", f);
     json_write_string(f, firmware[0] ? firmware : "unknown");
+    fprintf(f, ",\"hub\":{\"uptimeSeconds\":%ld,\"memTotalKb\":%ld,\"memFreeKb\":%ld,"
+        "\"memAvailableKb\":%ld,\"restartedRecently\":%s}",
+        hub.uptime_seconds, hub.mem_total_kb, hub.mem_free_kb, hub.mem_available_kb,
+        rdiag_hub_restarted_recently(&hub) ? "true" : "false");
 
     fputs(",\"checks\":{\"remotes\":", f);
     if (d.rf_rc == 0) {
@@ -630,10 +645,12 @@ static void diag_write_body(FILE *f, int with_lines, const char *extra) {
         cap.result, cap.started, elapsed, REMOTE_DIAG_MAX_SECONDS, remaining,
         cap.bytes, REMOTE_DIAG_MAX_BYTES, ev.lines, cap.marker ? "true" : "false");
     fprintf(f, ",\"events\":{\"asked\":%s,\"answered\":%s,\"syncStarted\":%s,\"syncEnded\":%s,"
-        "\"failed\":%d,\"linkLoss\":%d,\"linkEstablished\":%d}",
+        "\"failed\":%d,\"linkLoss\":%d,\"linkEstablished\":%d,"
+        "\"digestReply\":%d,\"digestUnchanged\":%s}",
         ev.asked ? "true" : "false", ev.answered ? "true" : "false",
         ev.sync_started ? "true" : "false", ev.sync_end ? "true" : "false",
-        ev.fetch_failed, ev.link_loss, ev.link_established);
+        ev.fetch_failed, ev.link_loss, ev.link_established,
+        ev.digest_reply, ev.digest_unchanged ? "true" : "false");
     fputs(",\"verdict\":{\"code\":", f);
     json_write_string(f, verdict.code);
     fputs(",\"title\":", f);

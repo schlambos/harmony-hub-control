@@ -1496,6 +1496,7 @@ const SIM_DIAG_VERDICTS = {
   never_asked: ["The remote never asked the hub for its setup", "During the check the hub saw no request from the remote. Make sure the cradle has power and the remote is close to the hub. Hold Off for about 15 seconds to restart the remote, then set it back on the cradle and run the check again."],
   stopped_before_sync: ["The hub answered, then the remote stopped", "The remote asked for its setup and the hub answered, but the remote did not start to sync. Keep the remote close to the hub, hold Off for about 15 seconds to restart it, then set it back on the cradle and run the check again."],
   account_conflict: ["The remote and the hub disagree about the account", "The hub's discovery server is not the stock address. A remote with a screen refuses a hub that does not match what it was set up with, and shows \"An account conflict between your Harmony Remote and hub has been detected.\" Factory reset the remote: hold Off and Menu together for about 20 seconds until the reset screen, restart it with the 15 second Off hold, pair it again, then set it on the charger."],
+  unchanged_no_sync: ["The remote was told nothing changed, so it didn't sync", "The hub answered the remote's state check with \"not changed\" (304), so the remote fetched nothing. That answer is right only if the remote really has the hub's current version; if you have just changed the background or the activities, the remote believes it is up to date even though it never finished fetching. Do not factory reset the remote for this. Change the background again (or save the activities again), then put the remote back on its cradle near the hub and let it sync."],
   fetch_failed: ["Something failed while the remote set up", "The hub could not answer the remote's request for ContentUser. Attach this report to the GitHub issue so the missing item can be added."],
   sync_unfinished: ["The sync started but did not finish", "The remote began to pull its setup from the hub and then stopped before it ended the sync. Restart the remote with the 15 second Off hold and set it back on the cradle. Attach this report if it happens again."],
   completed: ["Setup and sync completed", "The remote asked the hub for its setup, received it and finished syncing. If the remote's screen still shows the setup screen, hold Off for about 15 seconds to restart it."],
@@ -1505,6 +1506,7 @@ const SIM_DIAG_SCRIPTS = {
   completed: [[0, "asked"], [1, "answered"], [2, "sync"], [3, "end"]],
   never_asked: [],
   stopped_before_sync: [[0, "asked"], [1, "answered"]],
+  unchanged_no_sync: [[0, "asked"], [1, "answered"], [2, "unchanged"]],
   account_conflict: [[0, "asked"], [1, "conflict"]],
   fetch_failed: [[0, "asked"], [1, "answered"], [2, "sync"], [2, "fail"]],
   sync_unfinished: [[0, "asked"], [1, "answered"], [2, "sync"]],
@@ -1513,6 +1515,7 @@ const SIM_DIAG_LINES = {
   asked: "Dec 11 09:15:02.105 hubhost user.notice luaworks[326]: cs.c.engine [33]: processMessage(req): [ transport: ltcp ] [ id: 3 ] [ cmd: setup.account?getProvisionInfo ]",
   answered: "Dec 11 09:15:02.109 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200",
   conflict: "Dec 11 09:15:02.402 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=custom isSetupComplete=true replyCode=200",
+  unchanged: "Dec 11 09:15:02.402 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: statedigest ltcp digest=absent replyCode=304",
   sync: "Dec 11 09:15:03.300 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard served local resource ActivityList",
   fail: "Dec 11 09:15:03.420 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard could not serve local resource ContentUser",
   end: "Dec 11 09:15:05.001 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard acknowledged local-only sync setup.sync?end",
@@ -1572,6 +1575,7 @@ function simDiagVerdict() {
   else if (simDiag.result === "idle") code = screens ? "ready" : "no_screen_remote";
   else if (!events.has("asked")) code = running ? "waiting" : "never_asked";
   else if (events.has("sync")) code = running ? "syncing" : "sync_unfinished";
+  else if (events.has("unchanged")) code = running ? "waiting_for_sync" : "unchanged_no_sync";
   else code = running ? "waiting_for_sync" : "stopped_before_sync";
   const [title, detail] = SIM_DIAG_VERDICTS[code];
   return { code, title, detail };
@@ -1582,7 +1586,7 @@ function simDiagBody(withLines, extra = {}) {
   const s = simDiag.saved;
   const running = simDiag.result === "running";
   const events = simDiagEvents();
-  const lines = ["asked", "answered", "conflict", "sync", "fail", "end"].filter((e) => events.has(e)).map((e) => SIM_DIAG_LINES[e]);
+  const lines = ["asked", "answered", "conflict", "unchanged", "sync", "fail", "end"].filter((e) => events.has(e)).map((e) => SIM_DIAG_LINES[e]);
   const elapsed = Math.min(300, Math.round(simDiagElapsedMs() / 1000));
   const paired = simRemotes.map((r) => ({ slot: Number(r.DeviceIndex), equadId: r.EquadID, skinId: r.SkinId }));
   const body = {
@@ -1591,6 +1595,7 @@ function simDiagBody(withLines, extra = {}) {
     api: 1,
     melodious: "2.6.0-rc1",
     firmware: "SIMULATED HUB",
+    hub: { uptimeSeconds: 253, memTotalKb: 32768, memFreeKb: 9216, memAvailableKb: 12288, restartedRecently: true },
     checks: {
       remotes: running
         ? { read: false, pairingOpen: false, skipped: true }
@@ -1617,6 +1622,8 @@ function simDiagBody(withLines, extra = {}) {
     events: {
       asked: events.has("asked"), answered: events.has("answered"), syncStarted: events.has("sync"),
       syncEnded: events.has("end"), failed: events.has("fail") ? 1 : 0, linkLoss: 0, linkEstablished: 0,
+      digestReply: events.has("conflict") ? 200 : events.has("unchanged") ? 304 : 0,
+      digestUnchanged: events.has("unchanged"),
     },
     verdict: simDiagVerdict(),
   };
