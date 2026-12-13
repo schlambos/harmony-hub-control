@@ -148,8 +148,8 @@ check $? "a set without dongle.dep is refused (the loader consumes it)"
 # --- the space gates -----------------------------------------------------------
 grep -q 'DATA_FLOOR_KIB=1536' "$STAGE"
 check $? "the mtd4 floor is 1,536 KiB"
-grep -q 'CACHE_FLOOR_KIB=' "$STAGE"
-check $? "mtd5 has its own floor"
+grep -q 'CACHE_FLOOR_KIB=448' "$STAGE"
+check $? "the mtd5 floor is 448 KiB (D18)"
 grep -q 'refusing\|must keep' "$STAGE"
 check $? "the space gate refuses before writing anything"
 # the gate must be evaluated before the first cp
