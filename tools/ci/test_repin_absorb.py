@@ -42,6 +42,7 @@ COPY_PATHS = (
     "payload/plugins",
     "payload/source",
     "payload/web",
+    "third_party/busybox-1.37.0/busybox",
     "tools/absorb_main.sh",
     "tools/embed_activity_ui.sh",
     "tools/package_harmony_shell.sh",
@@ -51,6 +52,9 @@ COPY_PATHS = (
     "tools/plugins/build_webos_plugin.sh",
     "tools/plugins/build_androidtv_plugin.sh",
     "tools/plugins/build_roku_plugin.sh",
+    "tools/plugins/build_samsung_plugin.sh",
+    "tools/plugins/build_firetv_plugin.sh",
+    "tools/plugins/build_xbox_plugin.sh",
     "tools/plugins/make_mpk.py",
     "tools/webui-sim/public",
 )

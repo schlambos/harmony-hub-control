@@ -502,6 +502,68 @@ export function saveAndroidTvDevices({ devices, dryRun = false }) {
   return request("/api/androidtv/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+/* -- Amazon Fire TVs (com.melodious.firetv plugin, proxied by codex_webui) -- */
+
+export function getFireTvStatus() {
+  return request("/api/firetv/status");
+}
+
+export function discoverFireTvs() {
+  return request("/api/firetv/discover");
+}
+
+export function startFireTvPairing({ host, name }) {
+  return request("/api/firetv/pair-start", { method: "POST", body: { host, name } });
+}
+
+export function getFireTvPairing() {
+  return request("/api/firetv/pair-status");
+}
+
+export function cancelFireTvPairing() {
+  return request("/api/firetv/pair-cancel", { method: "POST", body: {} });
+}
+
+export function forgetFireTv({ id }) {
+  return request("/api/firetv/forget", { method: "POST", body: { id } });
+}
+
+/** The hub's whole set of Fire TV devices (codexactivity CommitFireTvDevices). */
+export function saveFireTvDevices({ devices, dryRun = false }) {
+  return request("/api/firetv/devices", { method: "POST", body: { devices, dryRun } });
+}
+
+/* -- Xbox consoles (com.melodious.xbox plugin, proxied by codex_webui) ----- */
+
+export function getXboxStatus() {
+  return request("/api/xbox/status");
+}
+
+export function discoverXboxConsoles() {
+  return request("/api/xbox/discover");
+}
+
+export function startXboxPairing({ host, name }) {
+  return request("/api/xbox/pair-start", { method: "POST", body: { host, name } });
+}
+
+export function getXboxPairing() {
+  return request("/api/xbox/pair-status");
+}
+
+export function cancelXboxPairing() {
+  return request("/api/xbox/pair-cancel", { method: "POST", body: {} });
+}
+
+export function forgetXbox({ id }) {
+  return request("/api/xbox/forget", { method: "POST", body: { id } });
+}
+
+/** The hub's whole set of Xbox devices (codexactivity CommitXboxDevices). */
+export function saveXboxDevices({ devices, dryRun = false }) {
+  return request("/api/xbox/devices", { method: "POST", body: { devices, dryRun } });
+}
+
 /** The hub's whole set of Nintendo Switch 2 wake devices (codexactivity CommitSwitch2Devices). */
 export function saveSwitch2Devices({ devices, dryRun = false }) {
   return request("/api/switch2/devices", { method: "POST", body: { devices, dryRun } });
@@ -579,6 +641,44 @@ export function forgetRoku({ id }) {
 /** The hub's whole set of Roku devices (codexactivity CommitRokuDevices). */
 export function saveRokuDevices({ devices, dryRun = false }) {
   return request("/api/roku/devices", { method: "POST", body: { devices, dryRun } });
+}
+
+/* -- Samsung Tizen TVs (com.melodious.samsung plugin, proxied by codex_webui) - */
+
+export function getSamsungStatus() {
+  return request("/api/samsung/status");
+}
+
+export function saveSamsungTv(body) {
+  return request("/api/samsung/save", { method: "POST", body });
+}
+
+export function startSamsungPairing(body) {
+  return request("/api/samsung/pair-start", { method: "POST", body });
+}
+
+export function getSamsungPairStatus() {
+  return request("/api/samsung/pair-status");
+}
+
+export function cancelSamsungPairing() {
+  return request("/api/samsung/pair-cancel", { method: "POST", body: {} });
+}
+
+export function submitSamsungPairing(body) {
+  return request("/api/samsung/pair-submit", { method: "POST", body });
+}
+
+export function refreshSamsungTv({ id }) {
+  return request("/api/samsung/refresh", { method: "POST", body: { id } });
+}
+
+export function forgetSamsungTv({ id }) {
+  return request("/api/samsung/forget", { method: "POST", body: { id } });
+}
+
+export function sendSamsungCommand({ device, command }) {
+  return request("/api/samsung/cmd", { method: "POST", body: { device, command } });
 }
 
 export function getSimEvents() {

@@ -369,7 +369,7 @@ function valueProblem(draft, value) {
 }
 
 /* What stops the draft from saving, in words, first problem first. */
-export function tvInputProblems(draft, { appLinks = true } = {}) {
+export function tvInputProblems(draft, { app_links = true } = {}) {
   const problems = [];
   if (draft.method === BUILTIN) {
     // Names and order can change; HDMI 1-4 are all the built-in behaviour has.
@@ -386,7 +386,7 @@ export function tvInputProblems(draft, { appLinks = true } = {}) {
   if (!METHODS.some((m) => m.value === draft.method)) return ["Choose how the TV switches inputs."];
   if (draft.method === "none") return problems;
   if (draft.method === "link" && draft.pattern !== CUSTOM_LINKS && !patternUri(draft)) problems.push("Choose the input links.");
-  if (draft.method === "link" && appLinks === false) problems.push("This TV doesn't accept input links. Choose another way.");
+  if (draft.method === "link" && app_links === false) problems.push("This TV doesn't accept input links. Choose another way.");
   if (draft.method === "menu" && !(Number.isInteger(draft.gapMs) && draft.gapMs >= MENU_GAP_LIMITS[0] && draft.gapMs <= MENU_GAP_LIMITS[1])) {
     problems.push(`The gap between keys is ${MENU_GAP_LIMITS[0]}–${MENU_GAP_LIMITS[1]} ms.`);
   }

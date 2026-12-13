@@ -2312,6 +2312,187 @@ function handleAndroidTvDevices(res, params) {
   sendJson(res, 200, result);
 }
 
+/* Amazon Fire TVs (com.melodious.firetv). Pairing walks preparing → connecting
+   → checking (the sim accepts the TV's ADB prompt by itself after a pause)
+   → paired. */
+const SIM_FIRETV_COMMANDS = [
+  "PowerOn", "PowerOff", "PowerToggle", "DirectionUp", "DirectionDown", "DirectionLeft",
+  "DirectionRight", "Select", "Back", "Home", "Menu", "Settings",
+  "VolumeUp", "VolumeDown", "Mute", "ChannelUp", "ChannelDown", "PlayPause", "Stop",
+  "FastForward", "Rewind", "SkipForward", "SkipBack", "Search", "PairRemote",
+  "InputMenu", "InputHdmi1", "InputHdmi2", "InputHdmi3", "InputHdmi4"
+];
+const simFireTv = {
+  tvs: new Map(),
+  pair: { state: "idle", host: "", name: "", error: "", tvId: "", at: 0 }
+};
+
+function simFireTvPairState() {
+  const p = simFireTv.pair;
+  const age = Date.now() - p.at;
+  if (p.state === "preparing" && age > 800) { p.state = "connecting"; p.at = Date.now(); }
+  else if (p.state === "connecting" && age > 600) { p.state = "checking"; p.at = Date.now(); }
+  else if (p.state === "checking" && age > 1200) {
+    p.state = "paired";
+    p.tvId = "firetv" + Buffer.from(p.host).toString("hex").slice(-8).padStart(8, "0");
+    simFireTv.tvs.set(p.tvId, { id: p.tvId, name: p.name || "Fire TV", host: p.host, on: true });
+  }
+  return { ok: true, state: p.state, host: p.host, name: p.name, error: p.error, tvId: p.tvId };
+}
+
+function simFireTvTag(entry) {
+  return String(entry?.Device?.AutoDetectedDevice?.Id ?? "").startsWith("melodious-firetv-");
+}
+
+function simFireTvTokenOf(entry) {
+  return (entry?.Device?.Tokens?.Parameters ?? []).find((t) => t?.Key === "{d}")?.Value ?? "";
+}
+
+function handleFireTvDevices(res, params) {
+  const devices = Array.isArray(params.devices) ? params.devices : null;
+  if (!devices) {
+    sendError(res, 400, "body must be one JSON object with a devices list");
+    return;
+  }
+  const entries = deviceEntries();
+  const owned = new Map(entries.filter(simFireTvTag).map((e) => [simFireTvTokenOf(e), e]));
+  const others = entries.filter((e) => !simFireTvTag(e));
+  for (const d of devices) {
+    if (!/^firetv[0-9a-f]+$/.test(String(d.entity ?? ""))) {
+      sendJson(res, 422, { ok: false, error: `device needs a paired Fire TV id such as firetv1a2b3c4d` });
+      return;
+    }
+    if (others.some((e) => String(e.Device?.Name ?? "").toLowerCase() === String(d.name ?? "").toLowerCase())) {
+      sendJson(res, 422, { ok: false, error: `another device is already named ${d.name}` });
+      return;
+    }
+  }
+  const result = { ok: true, localOnly: true, added: [], updated: [], removed: [], unchanged: [], devices: [] };
+  const kept = [...others];
+  for (const d of devices) {
+    let entry = owned.get(d.entity);
+    if (!entry) {
+      const id = nextId([...entries, ...kept].map((e) => e.Device?.["Id-"]), 39000000);
+      entry = {
+        Device: {
+          "Id-": id, Name: d.name, Manufacturer: "Amazon", Model: "Fire TV",
+          DeviceTypeDisplayName: "Television", DeviceType: 1, Transport: 64, Icon: 1,
+          Tokens: { Parameters: [{ Key: "{d}", Value: d.entity }] },
+          AutoDetectedDevice: { Id: `melodious-firetv-${id}` }
+        },
+        Commands: SIM_FIRETV_COMMANDS.map((name, i) => ({
+          Name: name, "Id-": id * 100 + i, TransportType: 64, KeyCode: "", Raw: null,
+          Parameters: [{ Key: "{c}", Value: name }], IsLearned: false
+        })),
+        DeviceFeatures: [{
+          __type: "InputFeature", "DeviceId-": id, Id: 0, State: 1, InputType: 1, InputDelay: 0, DefaultInputDelay: 0,
+          Inputs: [1, 2, 3, 4].map((n) => ({ InputName: `HDMI ${n}`, InputOrder: n, IsActiveInput: true, ActionSetTypeId: 1,
+            Actions: [{ __type: "IRPressAction", IRCommandName: `InputHdmi${n}`, Order: 0, Duration: null, ActionId: 0 }] })),
+          NextActions: [], PreviousActions: []
+        }]
+      };
+      result.added.push(d.name);
+    } else {
+      entry.Device.Name = d.name;
+      result.updated.push(d.name);
+    }
+    kept.push(entry);
+    result.devices.push({ entity: d.entity, deviceId: String(entry.Device["Id-"]), name: d.name });
+  }
+  for (const [token, entry] of owned) {
+    if (!devices.some((d) => d.entity === token)) result.removed.push(entry.Device.Name);
+  }
+  state.deviceList.DevicesWithFeatures = kept;
+  state.revision = newRevision();
+  result.changed = true;
+  logEvent({ type: "firetv-devices", ...result });
+  sendJson(res, 200, result);
+}
+
+/* Xbox consoles (com.melodious.xbox). Pairing walks connecting → paired; the
+   sim's console answers the hub's probe by itself after a pause. */
+const SIM_XBOX_COMMANDS = ["PowerOn"];
+const simXbox = {
+  consoles: new Map(),
+  pair: { state: "idle", host: "", name: "", error: "", consoleId: "", at: 0 }
+};
+
+function simXboxPairState() {
+  const p = simXbox.pair;
+  const age = Date.now() - p.at;
+  if (p.state === "connecting" && age > 900) {
+    p.state = "paired";
+    p.consoleId = "xbox" + Buffer.from(p.host).toString("hex").slice(-8).padStart(8, "0");
+    simXbox.consoles.set(p.consoleId, { id: p.consoleId, name: p.name || "Xbox", host: p.host, on: true });
+  }
+  return { ok: true, state: p.state, host: p.host, name: p.name, error: p.error, consoleId: p.consoleId };
+}
+
+function simXboxTag(entry) {
+  return String(entry?.Device?.AutoDetectedDevice?.Id ?? "").startsWith("melodious-xbox-");
+}
+
+function simXboxTokenOf(entry) {
+  return (entry?.Device?.Tokens?.Parameters ?? []).find((t) => t?.Key === "{d}")?.Value ?? "";
+}
+
+function handleXboxDevices(res, params) {
+  const devices = Array.isArray(params.devices) ? params.devices : null;
+  if (!devices) {
+    sendError(res, 400, "body must be one JSON object with a devices list");
+    return;
+  }
+  const entries = deviceEntries();
+  const owned = new Map(entries.filter(simXboxTag).map((e) => [simXboxTokenOf(e), e]));
+  const others = entries.filter((e) => !simXboxTag(e));
+  for (const d of devices) {
+    if (!/^xbox[0-9a-f]+$/.test(String(d.entity ?? ""))) {
+      sendJson(res, 422, { ok: false, error: `device needs a paired Xbox id such as xbox1a2b3c4d` });
+      return;
+    }
+    if (others.some((e) => String(e.Device?.Name ?? "").toLowerCase() === String(d.name ?? "").toLowerCase())) {
+      sendJson(res, 422, { ok: false, error: `another device is already named ${d.name}` });
+      return;
+    }
+  }
+  const result = { ok: true, localOnly: true, added: [], updated: [], removed: [], unchanged: [], devices: [] };
+  const kept = [...others];
+  for (const d of devices) {
+    let entry = owned.get(d.entity);
+    if (!entry) {
+      const id = nextId([...entries, ...kept].map((e) => e.Device?.["Id-"]), 39000000);
+      entry = {
+        Device: {
+          "Id-": id, Name: d.name, Manufacturer: "Microsoft", Model: "Xbox",
+          DeviceTypeDisplayName: "Game Console", DeviceType: 23, Transport: 64, Icon: 23,
+          Tokens: { Parameters: [{ Key: "{d}", Value: d.entity }] },
+          AutoDetectedDevice: { Id: `melodious-xbox-${id}` }
+        },
+        Commands: SIM_XBOX_COMMANDS.map((name, i) => ({
+          Name: name, "Id-": id * 100 + i, TransportType: 64, KeyCode: "", Raw: null,
+          Parameters: [{ Key: "{c}", Value: name }], IsLearned: false
+        })),
+        DeviceFeatures: []
+      };
+      result.added.push(d.name);
+    } else {
+      entry.Device.Name = d.name;
+      result.updated.push(d.name);
+    }
+    kept.push(entry);
+    result.devices.push({ entity: d.entity, deviceId: String(entry.Device["Id-"]), name: d.name });
+  }
+  for (const [token, entry] of owned) {
+    if (!devices.some((d) => d.entity === token)) result.removed.push(entry.Device.Name);
+  }
+  state.deviceList.DevicesWithFeatures = kept;
+  state.revision = newRevision();
+  result.changed = true;
+  logEvent({ type: "xbox-devices", ...result });
+  sendJson(res, 200, result);
+}
+
+
 function handleSwitch2Devices(res, params) {
   const devices = Array.isArray(params.devices) ? params.devices : null;
   if (!devices) {
@@ -3926,6 +4107,10 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   // Pairing and the network TV and Switch 2 device sets.
   "POST /api/androidtv/pair-start", "POST /api/androidtv/pair-finish", "POST /api/androidtv/pair-cancel",
   "POST /api/androidtv/forget", "POST /api/androidtv/rename", "POST /api/androidtv/devices",
+  "POST /api/firetv/pair-start", "POST /api/firetv/pair-cancel",
+  "POST /api/firetv/forget", "POST /api/firetv/rename", "POST /api/firetv/devices",
+  "POST /api/xbox/pair-start", "POST /api/xbox/pair-cancel",
+  "POST /api/xbox/forget", "POST /api/xbox/rename", "POST /api/xbox/devices",
   "POST /api/switch2/devices", "POST /api/pairing/start", "POST /api/pairing/finish", "POST /api/pairing/cancel",
   // Checked by the hub already: Android TV inputs, and the webOS changes
   // (webos/cmd and switch2/cmd also take loopback, so the sim leaves them).
@@ -4133,7 +4318,7 @@ async function handleApi(req, res, pathname, url) {
         tvs: [...simAndroidTv.tvs.values()].map((tv) => ({
           id: tv.id, name: tv.name, vendor: tv.asleep ? "" : process.env.SIM_ANDROIDTV_VENDOR || "Sim", model: tv.asleep ? "" : "Sim TV",
           host: tv.host, mac: "02:00:00:00:00:60", connected: !tv.asleep,
-          on: tv.on, volume: 12, volumeMax: 100, muted: false, keysSent: 0, connects: 1, appLinks: true,
+          on: tv.on, volume: 12, volume_max: 100, muted: false, keys_sent: 0, connects: 1, app_links: true,
           inputs: parseProfile(simAndroidTv.profiles.get(tv.id) ?? "")?.method ?? "builtin", error: ""
         }))
       });
@@ -4253,6 +4438,101 @@ async function handleApi(req, res, pathname, url) {
       return;
     case "POST /api/androidtv/devices":
       handleAndroidTvDevices(res, params);
+      return;
+    case "GET /api/firetv/status":
+      sendJson(res, 200, {
+        ok: true, version: "1.0.0", identity: "ready",
+        tvs: [...simFireTv.tvs.values()].map((tv) => ({
+          id: tv.id, name: tv.name, host: tv.host, mac: "", connected: true,
+          on: tv.on, power: tv.on ? "on" : "standby", paired: true, keys_sent: 0, connects: 1, error: ""
+        }))
+      });
+      return;
+    case "GET /api/firetv/discover":
+      sendJson(res, 200, {
+        ok: true, searching: false,
+        found: [...simFireTv.tvs.values()].map((tv) => ({ name: tv.name, host: tv.host, paired: tv.id }))
+      });
+      return;
+    case "POST /api/firetv/pair-start": {
+      const host = String(params.host ?? "");
+      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+        sendJson(res, 200, { ok: false, error: "Enter the Fire TV's IPv4 address, such as 192.168.1.40." });
+        return;
+      }
+      simFireTv.pair = { state: "preparing", host, name: String(params.name ?? ""), error: "", tvId: "", at: Date.now() };
+      sendJson(res, 200, simFireTvPairState());
+      return;
+    }
+    case "GET /api/firetv/pair-status":
+      sendJson(res, 200, simFireTvPairState());
+      return;
+    case "POST /api/firetv/pair-cancel": {
+      const done = simFireTvPairState();
+      simFireTv.pair.state = "idle";
+      sendJson(res, 200, { ...done, state: "idle" });
+      return;
+    }
+    case "POST /api/firetv/forget":
+      simFireTv.tvs.delete(String(params.id ?? ""));
+      sendJson(res, 200, { ok: true });
+      return;
+    case "POST /api/firetv/rename": {
+      const tv = simFireTv.tvs.get(String(params.id ?? ""));
+      if (tv && params.name) tv.name = String(params.name);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    case "POST /api/firetv/devices":
+      handleFireTvDevices(res, params);
+      return;
+    case "GET /api/xbox/status":
+      sendJson(res, 200, {
+        ok: true, version: "1.0.0", identity: "ready",
+        consoles: [...simXbox.consoles.values()].map((c) => ({
+          id: c.id, name: c.name, host: c.host, liveId: "",
+          connected: true, on: c.on, power: c.on ? "on" : "standby",
+          paired: true, sends: 0, keys_sent: 0, error: ""
+        }))
+      });
+      return;
+    case "GET /api/xbox/discover":
+      sendJson(res, 200, {
+        ok: true, searching: false,
+        found: [...simXbox.consoles.values()].map((c) => ({ name: c.name, host: c.host, liveId: "", paired: c.id }))
+      });
+      return;
+    case "POST /api/xbox/pair-start": {
+      const host = String(params.host ?? "");
+      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+        sendJson(res, 200, { ok: false, error: "Enter the Xbox's IPv4 address, such as 192.168.1.40." });
+        return;
+      }
+      simXbox.pair = { state: "connecting", host, name: String(params.name ?? ""), error: "", consoleId: "", at: Date.now() };
+      sendJson(res, 200, simXboxPairState());
+      return;
+    }
+    case "GET /api/xbox/pair-status":
+      sendJson(res, 200, simXboxPairState());
+      return;
+    case "POST /api/xbox/pair-cancel": {
+      const done = simXboxPairState();
+      simXbox.pair.state = "idle";
+      sendJson(res, 200, { ...done, state: "idle" });
+      return;
+    }
+    case "POST /api/xbox/forget":
+      simXbox.consoles.delete(String(params.id ?? ""));
+      sendJson(res, 200, { ok: true });
+      return;
+    case "POST /api/xbox/rename": {
+      const c = simXbox.consoles.get(String(params.id ?? ""));
+      if (c && params.name) c.name = String(params.name);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    case "POST /api/xbox/devices":
+      handleXboxDevices(res, params);
       return;
     case "POST /api/switch2/devices":
       handleSwitch2Devices(res, params);

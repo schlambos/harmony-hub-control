@@ -47,6 +47,18 @@ class TransportBadgeTest {
             ),
         )
         assertEquals(
+            "Fire TV",
+            transportBadgeLabel(
+                HubDevice(id = "14", name = "Fire TV", manufacturer = "Amazon", transport = 64, autoDetectedId = "melodious-firetv-14"),
+            ),
+        )
+        assertEquals(
+            "Xbox",
+            transportBadgeLabel(
+                HubDevice(id = "11", name = "Cinema Xbox", transport = 64, autoDetectedId = "melodious-xbox-11"),
+            ),
+        )
+        assertEquals(
             "Home Assistant",
             transportBadgeLabel(
                 HubDevice(id = "5", name = "Lamp", transport = 64, autoDetectedId = "melodious-ha-5"),

@@ -4338,6 +4338,50 @@ local function haList(value)
   return value
 end
 
+-- Amazon Fire TVs (com.melodious.firetv): a fixed command set driven over ADB
+-- by the plugin worker, projected like the generic plugin family (8097
+-- ingress, revision token) but with the TV tag and fixed commands. On the
+-- module table for the same 200-local reason as the plugin family below.
+HA_FAMILY.firetv = {
+  label = "Fire TV", tag = "melodious-firetv-", protocolName = "Melodious Fire TV",
+  defaultManufacturer = "Amazon", defaultModel = "Fire TV",
+  deviceType = 1, typeName = "Television", icon = 1,
+  idPattern = "^firetv[0-9a-f]+$", idHint = "a Fire TV id such as firetv1a2b3c4d",
+  webhook = "http://127.0.0.1:8097/cmd",
+  protocolBody = '{"plugin":"com.melodious.firetv","device":"{d}","command":"{c}"}',
+  commandNames = {
+    "PowerOn", "PowerOff", "PowerToggle", "DirectionUp", "DirectionDown", "DirectionLeft",
+    "DirectionRight", "Select", "Back", "Home", "Menu", "Settings",
+    "VolumeUp", "VolumeDown", "Mute", "ChannelUp", "ChannelDown", "PlayPause", "Stop",
+    "FastForward", "Rewind", "SkipForward", "SkipBack", "Search", "PairRemote",
+    "InputMenu", "InputHdmi1", "InputHdmi2", "InputHdmi3", "InputHdmi4"
+  },
+  inputs = {
+    {name = "HDMI 1", command = "InputHdmi1"}, {name = "HDMI 2", command = "InputHdmi2"},
+    {name = "HDMI 3", command = "InputHdmi3"}, {name = "HDMI 4", command = "InputHdmi4"}
+  },
+  power = {on = "PowerOn", off = "PowerOff"}
+}
+
+-- Xbox consoles (com.melodious.xbox): wake and status over the network only.
+-- Power On is discrete (the worker checks status first, so activities don't
+-- wake a console that is already on); there is no network Power Off for an
+-- Xbox, so power.off is nil and no PowerOff command is published (the worker
+-- still answers PowerOff plainly for generic plugin devices). Everything
+-- beyond wake and status is the catalog's IR Xbox device. On the module
+-- table for the same 200-local reason as the plugin family below.
+HA_FAMILY.xbox = {
+  label = "Xbox", tag = "melodious-xbox-", protocolName = "Melodious Xbox",
+  defaultManufacturer = "Microsoft", defaultModel = "Xbox",
+  deviceType = 23, typeName = "GameConsole", icon = 23,
+  idPattern = "^xbox[0-9a-f]+$", idHint = "an Xbox id such as xbox1a2b3c4d",
+  webhook = "http://127.0.0.1:8097/cmd",
+  protocolBody = '{"plugin":"com.melodious.xbox","device":"{d}","command":"{c}"}',
+  commandNames = {"PowerOn"},
+  inputs = {},
+  power = {on = "PowerOn", off = nil}
+}
+
 -- Plugin-family descriptors stay on a module table to avoid adding chunk
 -- locals to the stock Lua 5.1 writer. The web broker never supplies a URL.
 HA_FAMILY.plugins = {}
@@ -6672,10 +6716,14 @@ local function processRequest(raw)
     response = commitHaDevices(request, ANDROIDTV_FAMILY)
   elseif request.op == "CommitSwitch2Devices" then
     response = commitHaDevices(request, SWITCH2_FAMILY)
+  elseif request.op == "CommitXboxDevices" then
+    response = commitHaDevices(request, HA_FAMILY.xbox)
   elseif request.op == "CommitWebOsDevices" then
     response = commitHaDevices(request, WEBOS_FAMILY)
   elseif request.op == "CommitRokuDevices" then
     response = commitHaDevices(request, HA_FAMILY.roku)
+  elseif request.op == "CommitFireTvDevices" then
+    response = commitHaDevices(request, HA_FAMILY.firetv)
   elseif request.op == "CommitPluginDevices" then
     local family = HA_FAMILY.plugins.family(request.set)
     response = family and commitHaDevices(request, family) or

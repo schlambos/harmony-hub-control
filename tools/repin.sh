@@ -28,8 +28,8 @@ BEARSSL_VERSION=0.6
 BEARSSL_SHA256=6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
 BUN_VERSION=1.3.14
 
-ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker roku-worker codex_ble plugin-service"
-ALL_BINS="$ZIG_BINS busybox-extra dropbearmulti"
+ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker roku-worker samsung-worker firetv-worker xbox-worker codex_ble plugin-service"
+ALL_BINS="$ZIG_BINS busybox dropbearmulti"
 
 usage() {
   cat <<'EOF'
@@ -194,9 +194,13 @@ resolve_bun() {
 binary_path() {
   case "$1" in
     codex_flash_free) echo "payload/helpers/codex_flash_free" ;;
+    busybox) echo "third_party/busybox-1.37.0/busybox" ;;
     webos-worker) echo "payload/plugins/com.melodious.webos.mpk" ;;
     androidtv-worker) echo "payload/plugins/com.melodious.androidtv.mpk" ;;
     roku-worker) echo "payload/plugins/com.melodious.roku.mpk" ;;
+    samsung-worker) echo "payload/plugins/com.melodious.samsung.mpk" ;;
+    firetv-worker) echo "payload/plugins/com.melodious.firetv.mpk" ;;
+    xbox-worker) echo "payload/plugins/com.melodious.xbox.mpk" ;;
     *) echo "payload/bin/$1" ;;
   esac
 }
@@ -251,7 +255,7 @@ ensure_bearssl() {
 build_one() {
   _name="$1"
   case "$_name" in
-    busybox-extra|dropbearmulti)
+    dropbearmulti)
       if [ "$(uname -s)" != Linux ]; then
         echo "error: $_name cannot be rebuilt on $(uname -s) (needs Linux / GNU make / Bootlin toolchain; run 'sh tools/ci/rebuild_in_docker.sh' or build on Linux)" >&2
         exit 1
@@ -355,6 +359,39 @@ build_one() {
         sh "$REPO_ROOT/tools/plugins/build_roku_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
         "$REPO_ROOT/payload/plugins/com.melodious.roku.mpk"
       ;;
+    samsung-worker)
+      # The Samsung Tizen TV device plugin: the worker executable packed with its
+      # manifest as an MPK1 (docs/PLUGINS.md), plus the stamp that tells an update
+      # the hub's copy is current. tools/plugins/build_samsung_plugin.sh is the one
+      # place it lives.
+      resolve_zig
+      ensure_bearssl
+      echo "repin: building samsung-worker..."
+      OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
+        sh "$REPO_ROOT/tools/plugins/build_samsung_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
+        "$REPO_ROOT/payload/plugins/com.melodious.samsung.mpk"
+      ;;
+    firetv-worker)
+      # The Fire TV device plugin (third_party/firetv-inject embedded). Its recipe
+      # is tools/plugins/build_firetv_plugin.sh.
+      resolve_zig
+      ensure_bearssl
+      echo "repin: building firetv-worker..."
+      OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
+        sh "$REPO_ROOT/tools/plugins/build_firetv_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
+        "$REPO_ROOT/payload/plugins/com.melodious.firetv.mpk"
+      ;;
+    xbox-worker)
+      # The Xbox device plugin: the worker executable packed with its manifest
+      # as an MPK1 (docs/PLUGINS.md), plus the stamp that tells an update the
+      # hub's copy is current. tools/plugins/build_xbox_plugin.sh is the one
+      # place it lives. Plaintext UDP only; no TLS library is linked.
+      resolve_zig
+      echo "repin: building xbox-worker..."
+      OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
+        sh "$REPO_ROOT/tools/plugins/build_xbox_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
+        "$REPO_ROOT/payload/plugins/com.melodious.xbox.mpk"
+      ;;
     webos-worker)
       # The LG webOS TV device plugin: the worker executable packed with its
       # manifest as an MPK1 (docs/PLUGINS.md), plus the stamp that tells an update
@@ -372,9 +409,9 @@ build_one() {
       echo "repin: building codex_ble..."
       sh build/build_codex_ble.sh "$OFFICIAL_ZIG" "$REPO_ROOT/payload/bin/codex_ble"
       ;;
-    busybox-extra)
+    busybox)
       resolve_zig
-      echo "repin: building busybox-extra..."
+      echo "repin: building the complete BusyBox 1.37..."
       _bb_ver=1.37.0
       _bb_sha=3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
       _bb_tar="$REPO_ROOT/build/tmp/busybox-$_bb_ver.tar.bz2"
@@ -400,8 +437,15 @@ build_one() {
         make -s -C "$REPO_ROOT/build/tmp/busybox-$_bb_ver" O="$REPO_ROOT/build/tmp/busybox-out" -j"$(nproc)" \
           CC="$REPO_ROOT/build/busybox-zig-cc.sh" AR="$REPO_ROOT/build/busybox-zig-ar.sh" \
           HOSTCC="${HOSTCC:-cc}" EXTRA_LDFLAGS="-s $_pdr" SKIP_STRIP=y busybox
+        rm -rf "$REPO_ROOT/build/tmp/busybox-install"
+        make -s -C "$REPO_ROOT/build/tmp/busybox-$_bb_ver" O="$REPO_ROOT/build/tmp/busybox-out" \
+          CONFIG_PREFIX="$REPO_ROOT/build/tmp/busybox-install" \
+          CC="$REPO_ROOT/build/busybox-zig-cc.sh" AR="$REPO_ROOT/build/busybox-zig-ar.sh" \
+          HOSTCC="${HOSTCC:-cc}" EXTRA_LDFLAGS="-s $_pdr" SKIP_STRIP=y install
       )
-      cp "$REPO_ROOT/build/tmp/busybox-out/busybox" "$REPO_ROOT/payload/bin/busybox-extra"
+      cp "$REPO_ROOT/build/tmp/busybox-out/busybox" "$REPO_ROOT/third_party/busybox-1.37.0/busybox"
+      (cd "$REPO_ROOT/build/tmp/busybox-install" && find . -type l | sed 's|^\.||' | LC_ALL=C sort) \
+        > "$REPO_ROOT/third_party/busybox-1.37.0/applets.txt"
       ;;
     dropbearmulti)
       echo "repin: building dropbearmulti..."
@@ -596,6 +640,9 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/webos_worker.c|payload/plugins/com.melodious.webos/*|tools/plugins/make_mpk.py|tools/plugins/build_webos_plugin.sh) add_build webos-worker ;;
       payload/source/androidtv_worker.c|payload/plugins/com.melodious.androidtv/*|tools/plugins/build_androidtv_plugin.sh) add_build androidtv-worker ;;
       payload/source/roku_worker.c|payload/plugins/com.melodious.roku/*|tools/plugins/build_roku_plugin.sh) add_build roku-worker ;;
+      payload/source/samsung_worker.c|payload/plugins/com.melodious.samsung/*|tools/plugins/build_samsung_plugin.sh) add_build samsung-worker ;;
+      payload/source/firetv_worker.c|payload/plugins/com.melodious.firetv/*|tools/plugins/build_firetv_plugin.sh|third_party/firetv-inject/inject.jar) add_build firetv-worker ;;
+      payload/source/xbox_worker.c|payload/plugins/com.melodious.xbox/*|tools/plugins/build_xbox_plugin.sh) add_build xbox-worker ;;
       payload/source/codex_ble/*|build/build_codex_ble.sh) add_build codex_ble ;;
       build/discard-mips-pdr.ld)
         for _zb in $ZIG_BINS; do add_build "$_zb"; done

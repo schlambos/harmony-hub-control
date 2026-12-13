@@ -7,4 +7,3 @@ codex_bt_pair_agent:  ELF 32-bit MSB executable, MIPS, MIPS32 rel2 version 1 (SY
 plugin-service:       ELF 32-bit MSB executable, MIPS, MIPS32 rel2 version 1 (SYSV), statically linked, stripped
 codex_webui:          ELF 32-bit MSB executable, MIPS, MIPS32 rel2 version 1 (SYSV), statically linked, stripped
 dropbearmulti:        ELF 32-bit MSB executable, MIPS, MIPS32 version 1 (SYSV), statically linked, stripped
-busybox-extra:        ELF 32-bit MSB executable, MIPS, MIPS32 rel2 version 1 (SYSV), statically linked, stripped

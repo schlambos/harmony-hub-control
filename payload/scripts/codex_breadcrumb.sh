@@ -17,8 +17,8 @@
 # the file when it has a line to add (or the file is over its cap). Nothing on
 # the IR-send or state-poll path calls this.
 #
-# BusyBox 1.13 on the hub: no wc, sort, head, tail, mktemp, stat or
-# grep -E, so sizes come from ls -l and ordering is done with awk.
+# 3.0 has the complete BusyBox 1.37 (wc, head, tail, sort, stat, mktemp,
+# grep -E); sizes now come from wc -c, and the line ordering still uses awk.
 
 # Melodious off: init.sh exits before it ever starts this, and a manual call
 # must not write flash either.
@@ -72,11 +72,9 @@ keep_newest() {
 }
 
 file_bytes() {
-  # The stock BusyBox has no wc. ls -l puts the size in field 5 (field 7
-  # for ls -ln, which adds two zero columns); hub_update.sh sizes files
-  # the same way. This must not rely on busybox-extra: it may not be on
-  # the hub yet when the breadcrumb first runs.
-  _n=$(ls -l "$1" 2>/dev/null | awk '{print $5}')
+  # The slim root's own BusyBox 1.37 has wc; hub_update.sh sizes files
+  # the same way.
+  _n=$(wc -c < "$1" 2>/dev/null | tr -d "[:space:]")
   case "$_n" in ''|*[!0-9]*) return 1 ;; esac
   echo "$_n"
 }
