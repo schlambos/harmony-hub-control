@@ -53,6 +53,7 @@ COPY_PATHS = (
     "tools/plugins/build_androidtv_plugin.sh",
     "tools/plugins/build_samsung_plugin.sh",
     "tools/plugins/build_firetv_plugin.sh",
+    "tools/plugins/build_denon_plugin.sh",
     "tools/plugins/build_xbox_plugin.sh",
     "tools/plugins/make_mpk.py",
     "tools/webui-sim/public",

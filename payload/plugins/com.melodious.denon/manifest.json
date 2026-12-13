@@ -1,0 +1,731 @@
+{
+ "id": "com.melodious.denon",
+ "name": "Denon and Marantz",
+ "publisher": "Melodious",
+ "version": "1.0.0",
+ "target": "mips-linux-musleabi",
+ "protocol": {
+  "major": 1,
+  "minMinor": 1,
+  "maxMinor": 1
+ },
+ "capabilities": [
+  "lan",
+  "discovery",
+  "pairing",
+  "wol",
+  "vault",
+  "state"
+ ],
+ "types": [
+  {
+   "id": "avr",
+   "label": "Denon / Marantz receiver",
+   "commands": [
+    {
+     "id": "poweron",
+     "label": "Power On",
+     "mode": "once"
+    },
+    {
+     "id": "poweroff",
+     "label": "Power Off",
+     "mode": "once"
+    },
+    {
+     "id": "volumeup",
+     "label": "Volume Up",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "volumedown",
+     "label": "Volume Down",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "muteon",
+     "label": "Mute On",
+     "mode": "once"
+    },
+    {
+     "id": "muteoff",
+     "label": "Mute Off",
+     "mode": "once"
+    },
+    {
+     "id": "mute",
+     "label": "Mute",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi1",
+     "label": "Input HDMI 1",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi2",
+     "label": "Input HDMI 2",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi3",
+     "label": "Input HDMI 3",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi4",
+     "label": "Input HDMI 4",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi5",
+     "label": "Input HDMI 5",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi6",
+     "label": "Input HDMI 6",
+     "mode": "once"
+    },
+    {
+     "id": "inputhdmi7",
+     "label": "Input HDMI 7",
+     "mode": "once"
+    },
+    {
+     "id": "inputsatcbl",
+     "label": "Input SAT CBL",
+     "mode": "once"
+    },
+    {
+     "id": "inputdvd",
+     "label": "Input DVD",
+     "mode": "once"
+    },
+    {
+     "id": "inputbd",
+     "label": "Input Blu-ray",
+     "mode": "once"
+    },
+    {
+     "id": "inputgame",
+     "label": "Input Game",
+     "mode": "once"
+    },
+    {
+     "id": "inputmplay",
+     "label": "Input Media Player",
+     "mode": "once"
+    },
+    {
+     "id": "inputtv",
+     "label": "Input TV",
+     "mode": "once"
+    },
+    {
+     "id": "inputtuner",
+     "label": "Input Tuner",
+     "mode": "once"
+    },
+    {
+     "id": "inputnet",
+     "label": "Input Network",
+     "mode": "once"
+    },
+    {
+     "id": "inputusb",
+     "label": "Input USB iPod",
+     "mode": "once"
+    },
+    {
+     "id": "inputbt",
+     "label": "Input Bluetooth",
+     "mode": "once"
+    },
+    {
+     "id": "inputcd",
+     "label": "Input CD",
+     "mode": "once"
+    },
+    {
+     "id": "inputaux1",
+     "label": "Input AUX 1",
+     "mode": "once"
+    },
+    {
+     "id": "inputphono",
+     "label": "Input Phono",
+     "mode": "once"
+    },
+    {
+     "id": "soundmodedirect",
+     "label": "Sound Mode Direct",
+     "mode": "once"
+    },
+    {
+     "id": "soundmodepure",
+     "label": "Sound Mode Pure Direct",
+     "mode": "once"
+    },
+    {
+     "id": "soundmodestereo",
+     "label": "Sound Mode Stereo",
+     "mode": "once"
+    },
+    {
+     "id": "soundmodemovie",
+     "label": "Sound Mode Movie",
+     "mode": "once"
+    },
+    {
+     "id": "soundmodemusic",
+     "label": "Sound Mode Music",
+     "mode": "once"
+    },
+    {
+     "id": "soundmodegame",
+     "label": "Sound Mode Game",
+     "mode": "once"
+    },
+    {
+     "id": "zone2poweron",
+     "label": "Zone 2 Power On",
+     "mode": "once"
+    },
+    {
+     "id": "zone2poweroff",
+     "label": "Zone 2 Power Off",
+     "mode": "once"
+    },
+    {
+     "id": "zone2volumeup",
+     "label": "Zone 2 Volume Up",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "zone2volumedown",
+     "label": "Zone 2 Volume Down",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "zone2mute",
+     "label": "Zone 2 Mute",
+     "mode": "once"
+    },
+    {
+     "id": "zone3poweron",
+     "label": "Zone 3 Power On",
+     "mode": "once"
+    },
+    {
+     "id": "zone3poweroff",
+     "label": "Zone 3 Power Off",
+     "mode": "once"
+    },
+    {
+     "id": "zone3volumeup",
+     "label": "Zone 3 Volume Up",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "zone3volumedown",
+     "label": "Zone 3 Volume Down",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "zone3mute",
+     "label": "Zone 3 Mute",
+     "mode": "once"
+    }
+   ],
+   "inputs": [
+    {
+     "id": "hdmi1",
+     "label": "HDMI 1",
+     "commandId": "inputhdmi1"
+    },
+    {
+     "id": "hdmi2",
+     "label": "HDMI 2",
+     "commandId": "inputhdmi2"
+    },
+    {
+     "id": "hdmi3",
+     "label": "HDMI 3",
+     "commandId": "inputhdmi3"
+    },
+    {
+     "id": "hdmi4",
+     "label": "HDMI 4",
+     "commandId": "inputhdmi4"
+    },
+    {
+     "id": "hdmi5",
+     "label": "HDMI 5",
+     "commandId": "inputhdmi5"
+    },
+    {
+     "id": "hdmi6",
+     "label": "HDMI 6",
+     "commandId": "inputhdmi6"
+    },
+    {
+     "id": "hdmi7",
+     "label": "HDMI 7",
+     "commandId": "inputhdmi7"
+    },
+    {
+     "id": "satcbl",
+     "label": "SAT/CBL",
+     "commandId": "inputsatcbl"
+    },
+    {
+     "id": "dvd",
+     "label": "DVD",
+     "commandId": "inputdvd"
+    },
+    {
+     "id": "bd",
+     "label": "Blu-ray",
+     "commandId": "inputbd"
+    },
+    {
+     "id": "game",
+     "label": "Game",
+     "commandId": "inputgame"
+    },
+    {
+     "id": "mplay",
+     "label": "Media Player",
+     "commandId": "inputmplay"
+    },
+    {
+     "id": "tv",
+     "label": "TV",
+     "commandId": "inputtv"
+    },
+    {
+     "id": "tuner",
+     "label": "Tuner",
+     "commandId": "inputtuner"
+    },
+    {
+     "id": "net",
+     "label": "Network",
+     "commandId": "inputnet"
+    },
+    {
+     "id": "usb",
+     "label": "USB/iPod",
+     "commandId": "inputusb"
+    },
+    {
+     "id": "bt",
+     "label": "Bluetooth",
+     "commandId": "inputbt"
+    },
+    {
+     "id": "cd",
+     "label": "CD",
+     "commandId": "inputcd"
+    },
+    {
+     "id": "aux1",
+     "label": "AUX 1",
+     "commandId": "inputaux1"
+    },
+    {
+     "id": "phono",
+     "label": "Phono",
+     "commandId": "inputphono"
+    }
+   ],
+   "power": {
+    "mode": "discrete",
+    "on": "poweron",
+    "off": "poweroff"
+   },
+   "state": [
+    {
+     "id": "power",
+     "label": "Power",
+     "kind": "readOnly"
+    },
+    {
+     "id": "paired",
+     "label": "Paired",
+     "kind": "boolean"
+    },
+    {
+     "id": "connected",
+     "label": "Connected",
+     "kind": "boolean"
+    },
+    {
+     "id": "input",
+     "label": "Input",
+     "kind": "readOnly"
+    },
+    {
+     "id": "volume",
+     "label": "Volume",
+     "kind": "number",
+     "min": 0,
+     "max": 98
+    },
+    {
+     "id": "muted",
+     "label": "Muted",
+     "kind": "boolean"
+    },
+    {
+     "id": "soundmode",
+     "label": "Sound mode",
+     "kind": "readOnly"
+    },
+    {
+     "id": "zone2power",
+     "label": "Zone 2 power",
+     "kind": "readOnly"
+    },
+    {
+     "id": "zone3power",
+     "label": "Zone 3 power",
+     "kind": "readOnly"
+    },
+    {
+     "id": "keyssent",
+     "label": "Keys sent",
+     "kind": "number",
+     "min": 0,
+     "max": 999999
+    },
+    {
+     "id": "connects",
+     "label": "Connections",
+     "kind": "number",
+     "min": 0,
+     "max": 999999
+    },
+    {
+     "id": "vendor",
+     "label": "Manufacturer",
+     "kind": "readOnly"
+    },
+    {
+     "id": "model",
+     "label": "Model",
+     "kind": "readOnly"
+    },
+    {
+     "id": "host",
+     "label": "Address",
+     "kind": "readOnly"
+    },
+    {
+     "id": "mac",
+     "label": "MAC address",
+     "kind": "readOnly"
+    },
+    {
+     "id": "name",
+     "label": "Name",
+     "kind": "readOnly"
+    },
+    {
+     "id": "error",
+     "label": "Last error",
+     "kind": "readOnly"
+    }
+   ],
+   "settings": [
+    {
+     "id": "host",
+     "label": "Receiver IPv4 address",
+     "kind": "ip",
+     "required": true,
+     "maxLength": 15
+    },
+    {
+     "id": "mac",
+     "label": "MAC address (for waking the receiver)",
+     "kind": "mac",
+     "maxLength": 17
+    },
+    {
+     "id": "name",
+     "label": "Name",
+     "kind": "text",
+     "maxLength": 64
+    }
+   ],
+   "actions": [
+    {
+     "id": "refresh_choices",
+     "label": "Refresh inputs"
+    }
+   ],
+   "discovery": {
+    "mode": "ssdp"
+   },
+   "pairing": {
+    "mode": "none"
+   }
+  },
+  {
+   "id": "heos",
+   "label": "HEOS player",
+   "commands": [
+    {
+     "id": "play",
+     "label": "Play",
+     "mode": "once"
+    },
+    {
+     "id": "pause",
+     "label": "Pause",
+     "mode": "once"
+    },
+    {
+     "id": "playpause",
+     "label": "Play Pause",
+     "mode": "once"
+    },
+    {
+     "id": "stop",
+     "label": "Stop",
+     "mode": "once"
+    },
+    {
+     "id": "next",
+     "label": "Next",
+     "mode": "once"
+    },
+    {
+     "id": "previous",
+     "label": "Previous",
+     "mode": "once"
+    },
+    {
+     "id": "volumeup",
+     "label": "Volume Up",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "volumedown",
+     "label": "Volume Down",
+     "mode": "phased",
+     "fireFallback": true
+    },
+    {
+     "id": "muteon",
+     "label": "Mute On",
+     "mode": "once"
+    },
+    {
+     "id": "muteoff",
+     "label": "Mute Off",
+     "mode": "once"
+    },
+    {
+     "id": "mute",
+     "label": "Mute",
+     "mode": "once"
+    },
+    {
+     "id": "preset1",
+     "label": "Preset 1",
+     "mode": "once"
+    },
+    {
+     "id": "preset2",
+     "label": "Preset 2",
+     "mode": "once"
+    },
+    {
+     "id": "preset3",
+     "label": "Preset 3",
+     "mode": "once"
+    },
+    {
+     "id": "preset4",
+     "label": "Preset 4",
+     "mode": "once"
+    },
+    {
+     "id": "preset5",
+     "label": "Preset 5",
+     "mode": "once"
+    },
+    {
+     "id": "preset6",
+     "label": "Preset 6",
+     "mode": "once"
+    }
+   ],
+   "inputs": [
+    {
+     "id": "preset1",
+     "label": "Preset 1",
+     "commandId": "preset1"
+    },
+    {
+     "id": "preset2",
+     "label": "Preset 2",
+     "commandId": "preset2"
+    },
+    {
+     "id": "preset3",
+     "label": "Preset 3",
+     "commandId": "preset3"
+    },
+    {
+     "id": "preset4",
+     "label": "Preset 4",
+     "commandId": "preset4"
+    },
+    {
+     "id": "preset5",
+     "label": "Preset 5",
+     "commandId": "preset5"
+    },
+    {
+     "id": "preset6",
+     "label": "Preset 6",
+     "commandId": "preset6"
+    }
+   ],
+   "power": {
+    "mode": "none"
+   },
+   "state": [
+    {
+     "id": "power",
+     "label": "Power",
+     "kind": "readOnly"
+    },
+    {
+     "id": "paired",
+     "label": "Paired",
+     "kind": "boolean"
+    },
+    {
+     "id": "connected",
+     "label": "Connected",
+     "kind": "boolean"
+    },
+    {
+     "id": "playstate",
+     "label": "Play state",
+     "kind": "readOnly"
+    },
+    {
+     "id": "volume",
+     "label": "Volume",
+     "kind": "number",
+     "min": 0,
+     "max": 100
+    },
+    {
+     "id": "muted",
+     "label": "Muted",
+     "kind": "boolean"
+    },
+    {
+     "id": "title",
+     "label": "Title",
+     "kind": "readOnly"
+    },
+    {
+     "id": "artist",
+     "label": "Artist",
+     "kind": "readOnly"
+    },
+    {
+     "id": "keyssent",
+     "label": "Keys sent",
+     "kind": "number",
+     "min": 0,
+     "max": 999999
+    },
+    {
+     "id": "connects",
+     "label": "Connections",
+     "kind": "number",
+     "min": 0,
+     "max": 999999
+    },
+    {
+     "id": "vendor",
+     "label": "Manufacturer",
+     "kind": "readOnly"
+    },
+    {
+     "id": "model",
+     "label": "Model",
+     "kind": "readOnly"
+    },
+    {
+     "id": "host",
+     "label": "Address",
+     "kind": "readOnly"
+    },
+    {
+     "id": "mac",
+     "label": "MAC address",
+     "kind": "readOnly"
+    },
+    {
+     "id": "name",
+     "label": "Name",
+     "kind": "readOnly"
+    },
+    {
+     "id": "error",
+     "label": "Last error",
+     "kind": "readOnly"
+    }
+   ],
+   "settings": [
+    {
+     "id": "host",
+     "label": "HEOS player IPv4 address",
+     "kind": "ip",
+     "required": true,
+     "maxLength": 15
+    },
+    {
+     "id": "mac",
+     "label": "MAC address",
+     "kind": "mac",
+     "maxLength": 17
+    },
+    {
+     "id": "name",
+     "label": "Name",
+     "kind": "text",
+     "maxLength": 64
+    }
+   ],
+   "actions": [
+    {
+     "id": "refresh_choices",
+     "label": "Refresh favourites"
+    }
+   ],
+   "discovery": {
+    "mode": "ssdp"
+   },
+   "pairing": {
+    "mode": "none"
+   }
+  }
+ ]
+}

@@ -28,7 +28,7 @@ BEARSSL_VERSION=0.6
 BEARSSL_SHA256=6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
 BUN_VERSION=1.3.14
 
-ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker samsung-worker firetv-worker xbox-worker codex_ble plugin-service"
+ZIG_BINS="codex_webui codex_hubd codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker samsung-worker firetv-worker denon-worker xbox-worker codex_ble plugin-service"
 ALL_BINS="$ZIG_BINS busybox dropbearmulti"
 
 usage() {
@@ -199,6 +199,7 @@ binary_path() {
     androidtv-worker) echo "payload/plugins/com.melodious.androidtv.mpk" ;;
     samsung-worker) echo "payload/plugins/com.melodious.samsung.mpk" ;;
     firetv-worker) echo "payload/plugins/com.melodious.firetv.mpk" ;;
+    denon-worker) echo "payload/plugins/com.melodious.denon.mpk" ;;
     xbox-worker) echo "payload/plugins/com.melodious.xbox.mpk" ;;
     *) echo "payload/bin/$1" ;;
   esac
@@ -344,6 +345,16 @@ build_one() {
       OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
         sh "$REPO_ROOT/tools/plugins/build_androidtv_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
         "$REPO_ROOT/payload/plugins/com.melodious.androidtv.mpk"
+      ;;
+    denon-worker)
+      # The Denon/Marantz + HEOS device plugin (plain TCP, no BearSSL). Its recipe
+      # is tools/plugins/build_denon_plugin.sh.
+      resolve_zig
+      ensure_bearssl
+      echo "repin: building denon-worker..."
+      OFFICIAL_ZIG="$OFFICIAL_ZIG" PDR_LD="$REPO_ROOT/build/discard-mips-pdr.ld" \
+        sh "$REPO_ROOT/tools/plugins/build_denon_plugin.sh" "$REPO_ROOT/build/tmp/bearssl-$BEARSSL_VERSION" \
+        "$REPO_ROOT/payload/plugins/com.melodious.denon.mpk"
       ;;
     samsung-worker)
       # The Samsung Tizen TV device plugin: the worker executable packed with its
@@ -627,6 +638,7 @@ if [ "$ALL" -eq 0 ] && [ -z "$REQUESTED" ]; then
       payload/source/androidtv_worker.c|payload/plugins/com.melodious.androidtv/*|tools/plugins/build_androidtv_plugin.sh) add_build androidtv-worker ;;
       payload/source/samsung_worker.c|payload/plugins/com.melodious.samsung/*|tools/plugins/build_samsung_plugin.sh) add_build samsung-worker ;;
       payload/source/firetv_worker.c|payload/plugins/com.melodious.firetv/*|tools/plugins/build_firetv_plugin.sh|third_party/firetv-inject/inject.jar) add_build firetv-worker ;;
+      payload/source/denon_worker.c|payload/plugins/com.melodious.denon/*|tools/plugins/build_denon_plugin.sh) add_build denon-worker ;;
       payload/source/xbox_worker.c|payload/plugins/com.melodious.xbox/*|tools/plugins/build_xbox_plugin.sh) add_build xbox-worker ;;
       payload/source/codex_ble/*|build/build_codex_ble.sh) add_build codex_ble ;;
       build/discard-mips-pdr.ld)

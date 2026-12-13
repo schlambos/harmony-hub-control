@@ -54,6 +54,7 @@ PINNED_BINARIES = {
     "androidtv-worker": "payload/plugins/com.melodious.androidtv.mpk",
     "samsung-worker": "payload/plugins/com.melodious.samsung.mpk",
     "firetv-worker": "payload/plugins/com.melodious.firetv.mpk",
+    "denon-worker": "payload/plugins/com.melodious.denon.mpk",
     "xbox-worker": "payload/plugins/com.melodious.xbox.mpk",
 }
 

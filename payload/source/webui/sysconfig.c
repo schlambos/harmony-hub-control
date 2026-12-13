@@ -1112,6 +1112,8 @@ void render_version_json(int fd) {
         "device-settings",
         "favorites",
         "firetv-devices",
+        "denon-devices",
+        "heos-devices",
         "ha-devices",
         "ha-devices-v2",
         "ha-state",

@@ -11,6 +11,9 @@ void render_xbox_proxy(int fd, const struct request *req, const char *method, co
 void render_switch2_devices_json(int fd, const struct request *req);
 void render_webos_devices_json(int fd, const struct request *req);
 void render_firetv_devices_json(int fd, const struct request *req);
+void render_denon_devices_json(int fd, const struct request *req);
+void render_heos_devices_json(int fd, const struct request *req);
+void render_denon_proxy(int fd, const struct request *req, const char *method, const char *path);
 void render_firetv_proxy(int fd, const struct request *req, const char *method, const char *path);
 void render_home_control_devices_json(int fd);
 void render_home_control_remove_json(int fd, const struct request *req);

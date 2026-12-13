@@ -28,6 +28,8 @@
     "js/views/device-sheets.js",
     "js/views/device-sweep.js",
     "js/views/devices.js",
+    "js/views/denon-model.js",
+    "js/views/denon-sheet.js",
     "js/views/favorites-model.js",
     "js/views/firetv-model.js",
     "js/views/firetv-sheet.js",
