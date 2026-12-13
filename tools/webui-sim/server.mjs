@@ -46,6 +46,7 @@ import {
 const SIM_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(SIM_DIR, "public");
 const FIXTURE_PATH = path.join(SIM_DIR, "fixtures", "activity-config.json");
+const FIXTURE_DIR = path.join(SIM_DIR, "fixtures");
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.PORT || 8787);
 const MAX_BODY = 64 * 1024 * 1024;
@@ -93,8 +94,12 @@ function newRevision() {
   return `${crypto.randomBytes(4).toString("hex")}-${crypto.randomBytes(4).toString("hex")}`;
 }
 
-function loadFixture() {
-  const parsed = JSON.parse(fs.readFileSync(FIXTURE_PATH, "utf8"));
+function loadFixture(name) {
+  // Names are fixture files in fixtures/, never paths from a request.
+  const file = typeof name === "string" && /^[a-z0-9-]+$/.test(name)
+    ? path.join(FIXTURE_DIR, `${name}.json`)
+    : FIXTURE_PATH;
+  const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
   state.revision = typeof parsed.revision === "string" && parsed.revision
     ? parsed.revision
     : newRevision();
@@ -104,6 +109,7 @@ function loadFixture() {
   state.deviceList = parsed.deviceList || { DevicesWithFeatures: [] };
   state.currentActivityId = "-1";
   state.haState = { version: 0, receivedMs: 0, states: [], rates: new Map() };
+  state.fixture = parsed; // for the sim's content resources (favorites)
 }
 
 function logEvent(entry) {
@@ -1096,11 +1102,42 @@ function handleRemoteBackgroundImage(res, params) {
 const SIM_FAVORITES_DEVICE = "74521691"; // the fixture's LG TV, the channel device of two activities
 const simFavorites = new Map(); // deviceId -> { etag, positions: [{number, name, image?, station}] }
 const simImages = new Map(); // name -> PNG bytes
+const simContent = new Map(); // resource name -> resource, for ContentProfileKey fixtures
 let simIconNext = 1;
 let simFavoriteNext = 1;
 
+/* The stock remote resolves CD_<ContentProfileKey> and the service its
+   ContentUser preferences name, then shows the stations that list names,
+   in its order (appscommon/favoritesmanager.lua). */
+function simContentKey(deviceId) {
+  const key = findDeviceEntry(deviceId)?.Device?.ContentProfileKey;
+  return (typeof key === "string" || typeof key === "number") && /^[0-9]+$/.test(String(key))
+    ? String(key)
+    : String(deviceId);
+}
+
+function simFavoriteService(contentKey) {
+  const entry = simContent.get("ContentUser")?.preferences?.[contentKey];
+  if (!entry || typeof entry !== "object") return undefined;
+  for (const id in entry) return id; // the remote takes the first pairs() gives
+  return undefined;
+}
+
+function simShownPositions(contentKey, serviceId) {
+  const content = simContent.get(`CD_${contentKey}`);
+  const dial = content?.services?.[serviceId]?.dialPositions;
+  const stations = simContent.get("ContentUser")?.preferences?.[contentKey]?.[serviceId]?.stations;
+  if (!Array.isArray(dial) || !Array.isArray(stations)) return [];
+  const byStation = new Map();
+  for (const p of dial) {
+    if (p && p.station != null && !byStation.has(String(p.station))) byStation.set(String(p.station), p);
+  }
+  return stations.map((s) => byStation.get(String(s?.id))).filter(Boolean);
+}
+
 function resetSimFavorites() {
   simFavorites.clear();
+  simContent.clear();
   simFavoriteNext = 1;
   simFavorites.set(SIM_FAVORITES_DEVICE, {
     etag: "\"sim-favorites-0\"",
@@ -1111,6 +1148,20 @@ function resetSimFavorites() {
         station: "00000000-0000-4000-8000-0000000051a2" },
     ],
   });
+  const content = state.fixture?.content;
+  if (content && typeof content === "object") {
+    for (const [name, resource] of Object.entries(content)) {
+      simContent.set(name, structuredClone(resource));
+    }
+    for (const entry of devicesWithFeatures()) {
+      const deviceId = String(entry?.Device?.["Id-"] ?? "");
+      if (!deviceId) continue;
+      const key = simContentKey(deviceId);
+      if (simContent.has(`CD_${key}`) || simContent.get("ContentUser")?.preferences?.[key]) {
+        simFavorites.set(deviceId, { etag: `"sim-content-${deviceId}-0"`, contentKey: key });
+      }
+    }
+  }
 }
 resetSimFavorites();
 
@@ -1132,7 +1183,7 @@ function simNeededImages() {
     }
   }
   for (const [deviceId, favorites] of simFavorites) {
-    for (const pos of favorites.positions) {
+    for (const pos of favorites.positions ?? []) {
       const uuid = /^([A-Za-z0-9-]+)\.png$/.exec(pos.image ?? "")?.[1];
       if (uuid) {
         add({ kind: "logo", name: `ci_${uuid}`, deviceId, channel: pos.name,
@@ -1149,7 +1200,6 @@ function simNeededImages() {
 const simFavoriteUuid = () => `00000000-0000-4000-8000-${String(0xf00000 + simFavoriteNext++).padStart(12, "0")}`;
 
 function simFavoritesReply(deviceId) {
-  // As the hub: it runs action tiles (#310), so an app may offer them.
   const reply = { ok: true, localOnly: true, deviceId, max: 64, count: 0, actionTiles: true };
   const favorites = simFavorites.get(deviceId);
   if (!favorites) {
@@ -1166,11 +1216,19 @@ function simFavoritesReply(deviceId) {
   reply.exists = true;
   reply.canCreate = true;
   reply.etag = favorites.etag;
-  reply.serviceId = "{00000000-0000-4000-8000-00000000511e}";
-  reply.count = favorites.positions.length;
+  let positions;
+  if (favorites.contentKey !== undefined) {
+    const serviceId = simFavoriteService(favorites.contentKey);
+    reply.serviceId = serviceId;
+    positions = simShownPositions(favorites.contentKey, serviceId);
+  } else {
+    reply.serviceId = "{00000000-0000-4000-8000-00000000511e}";
+    positions = favorites.positions;
+  }
+  reply.count = positions.length;
   // As the hub: an empty list is left out.
-  if (favorites.positions.length) {
-    reply.positions = favorites.positions.map((pos) => {
+  if (positions.length) {
+    reply.positions = positions.map((pos) => {
       const uuid = /^([A-Za-z0-9-]+)\.png$/.exec(pos.image ?? "")?.[1];
       return {
         number: pos.number, name: pos.name, station: pos.station,
@@ -1217,7 +1275,13 @@ function handleFavoritesSet(res, params) {
     const blocked = simFavoritesReply(deviceId).reason;
     if (blocked) return refuse(422, blocked);
   }
-  const oldPositions = old?.positions ?? [];
+  const contentKey = old?.contentKey;
+  const serviceId = contentKey !== undefined ? simFavoriteService(contentKey) : undefined;
+  const content = contentKey !== undefined ? simContent.get(`CD_${contentKey}`) : undefined;
+  const dialPositions = contentKey !== undefined
+    ? (Array.isArray(content?.services?.[serviceId]?.dialPositions) ? content.services[serviceId].dialPositions : [])
+    : null;
+  const oldPositions = dialPositions ?? old?.positions ?? [];
   const usedStations = new Set();
   const next = [];
   const newImages = [];
@@ -1296,9 +1360,45 @@ function handleFavoritesSet(res, params) {
   for (const entry of next) {
     if (!entry.station) entry.station = simFavoriteUuid();
   }
-  simFavorites.set(deviceId, { etag: `"sim-favorites-${simFavoriteNext++}"`, positions: next });
+  if (contentKey !== undefined) {
+    const service = content?.services?.[serviceId];
+    if (service) {
+      if (["RokuApps", "SonosFavorites", "HeosFavorites"].includes(serviceId)) {
+        const replacement = new Map();
+        for (const position of next) if (position.station) replacement.set(String(position.station), position);
+        const merged = [];
+        for (const position of dialPositions ?? []) {
+          const station = position?.station != null ? String(position.station) : "";
+          merged.push(replacement.get(station) ?? position);
+          replacement.delete(station);
+        }
+        for (const position of next) {
+          if (!position.station || !oldPositions.some((p) => String(p.station) === String(position.station))) merged.push(position);
+        }
+        service.dialPositions = merged;
+      } else {
+        const shown = new Set((simContent.get("ContentUser")?.preferences?.[contentKey]?.[serviceId]?.stations ?? [])
+          .map((s) => String(s?.id)));
+        const unshown = (dialPositions ?? []).filter((p) => p && !shown.has(String(p.station)));
+        service.dialPositions = [...next, ...unshown];
+      }
+    }
+    const user = simContent.get("ContentUser");
+    if (user) {
+      const stations = next.map((position) => ({ id: position.station }));
+      user.preferences ??= {};
+      for (const key of [contentKey, deviceId]) {
+        user.preferences[key] ??= {};
+        user.preferences[key][serviceId] ??= {};
+        user.preferences[key][serviceId].stations = stations;
+      }
+    }
+    simFavorites.set(deviceId, { etag: `"sim-favorites-${simFavoriteNext++}"`, contentKey });
+  } else {
+    simFavorites.set(deviceId, { etag: `"sim-favorites-${simFavoriteNext++}"`, positions: next });
+  }
   // Logos this device used and no favorite uses now.
-  const used = new Set([...simFavorites.values()].flatMap((f) => f.positions.map((pos) => pos.image)));
+  const used = new Set([...simFavorites.values()].flatMap((f) => (f.positions ?? []).map((pos) => pos.image)));
   for (const pos of oldPositions) {
     if (pos.image && !used.has(pos.image)) simImages.delete(`ci_${pos.image.replace(/\.png$/, "")}`);
   }
@@ -3771,7 +3871,7 @@ async function handleApi(req, res, pathname, url) {
       return;
     case "POST /api/sim/reset": {
       try {
-        loadFixture();
+        loadFixture(typeof params.fixture === "string" && params.fixture ? params.fixture : undefined);
         resetSimRemotes();
         resetSimBackground();
         simImages.clear();
