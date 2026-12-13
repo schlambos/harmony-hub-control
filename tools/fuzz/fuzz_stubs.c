@@ -93,6 +93,10 @@ FUZZ_WEAK int offline_writer_request_sized(const char *r, size_t rl, const char 
     (void)r; (void)rl; (void)id; (void)max_response;
     if (rep && replen) rep[0] = 0; if (msg && msglen) msg[0] = 0; return -1;
 }
+FUZZ_WEAK int offline_writer_request_timed(const char *r, size_t rl, const char *id, char *rep, size_t replen, size_t max_response, char *msg, size_t msglen, int lock_wait_ms, int answer_wait_ms) {
+    (void)r; (void)rl; (void)id; (void)max_response; (void)lock_wait_ms; (void)answer_wait_ms;
+    if (rep && replen) rep[0] = 0; if (msg && msglen) msg[0] = 0; return -1;
+}
 FUZZ_WEAK int offline_writer_request_locked(const char *r, size_t rl, const char *id, char *rep, size_t replen, char *msg, size_t msglen) {
     (void)r; (void)rl; (void)id; if (rep && replen) rep[0] = 0; if (msg && msglen) msg[0] = 0; return -1;
 }
