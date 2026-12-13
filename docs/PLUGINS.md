@@ -230,10 +230,13 @@ references and button overrides are untouched, so nobody re-pairs a TV.
 ### Bundled first-party plugins
 
 `com.melodious.webos`, `com.melodious.androidtv`, `com.melodious.firetv`
-and `com.melodious.denon` (Denon/Marantz receivers plus HEOS players, one
-plugin with two device types; see `docs/DENON.md`)
-ship inside a release and
-replace a legacy daemon (Fire TV and Denon never had one). The installers and the app's hub update
+and `com.melodious.xbox` (wake and status only, see `docs/XBOX.md`) ship
+inside a release and replace a legacy daemon (Fire TV, Xbox and Denon
+never had one). `com.melodious.denon` (Denon/Marantz receivers plus HEOS
+players, one plugin with two device types; see `docs/DENON.md`) also
+ships inside a release and replaces nothing.
+`com.melodious.samsung` (Samsung Tizen TVs, `docs/SAMSUNG_TV.md`) also ships
+inside a release but replaces nothing. The installers and the app's hub update
 install them, with these rules.
 
 - **Delivery.** The package is never kept on flash. The installer or the update

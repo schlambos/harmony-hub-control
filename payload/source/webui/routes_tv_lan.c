@@ -197,6 +197,9 @@ void render_webos_devices_json(int fd, const struct request *req) {
 void render_firetv_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitFireTvDevices", "Fire TV");
 }
+void render_xbox_devices_json(int fd, const struct request *req) {
+    render_device_set_json(fd, req, "CommitXboxDevices", "Xbox");
+}
 
 void render_denon_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitDenonDevices", "Denon / Marantz receiver");
@@ -1170,6 +1173,109 @@ static void send_androidtv_error(int fd, const char *status, const char *message
     fclose(f);
 }
 
+/* The Xbox worker is the device plugin com.melodious.xbox. The web app's
+   /api/xbox/... routes have the same shape as the Android TV ones; each is
+   one RPC on the service's control socket. Pairing is a network probe of the
+   awake console, so there is no code to submit and nothing to confirm. */
+#define XBOX_PLUGIN_ID "com.melodious.xbox"
+#define XBOX_REPLY_MAX 32768
+#define XBOX_PARAMS_MAX 16384
+
+static void xbox_unavailable(int fd) {
+    FILE *f = send_json_start(fd, "503 Service Unavailable");
+    if (f) {
+        fputs("{\"ok\":false,\"error\":\"The hub's Xbox plugin isn't answering. "
+            "Restart the hub; if it keeps happening, reinstall Melodious.\"}\n", f);
+        fclose(f);
+    }
+}
+
+static void xbox_rpc(int fd, const char *method, const char *params, unsigned timeout_ms, int cmd_only) {
+    char *request = malloc(XBOX_PARAMS_MAX + 512), *reply = malloc(XBOX_REPLY_MAX + 1);
+    size_t reply_len = 0, rlen = 0;
+    const char *raw = NULL;
+    FILE *f;
+    int n;
+    if (!request || !reply) goto unavailable;
+    n = snprintf(request, XBOX_PARAMS_MAX + 512,
+        "{\"op\":\"rpc\",\"plugin\":\"%s\",\"method\":\"%s\",\"params\":%s,\"timeoutMs\":%u}",
+        XBOX_PLUGIN_ID, method, params, timeout_ms);
+    if (n <= 0 || n >= XBOX_PARAMS_MAX + 512) goto unavailable;
+    if (plugin_ctl_call(PLUGIN_CONTROL_SOCKET, request, (size_t)n, reply, XBOX_REPLY_MAX,
+                        &reply_len, (int)timeout_ms + 1000) != 0) goto unavailable;
+    if (plugin_json_raw_field(reply, reply_len, "result", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        if (cmd_only || rlen == 2) fputs("{\"ok\":true}", f);
+        else {
+            fputs("{\"ok\":true,", f);
+            fwrite(raw + 1, 1, rlen - 1, f);
+        }
+        fputc('\n', f);
+        fclose(f);
+    } else if (plugin_json_raw_field(reply, reply_len, "error", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        char message[220] = "";
+        if (plugin_json_text(raw, rlen, "message", message, sizeof(message)) != 0 || !message[0]) goto unavailable;
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        fputs("{\"ok\":false,\"error\":", f);
+        json_write_string(f, message);
+        fputs("}\n", f);
+        fclose(f);
+    } else {
+        goto unavailable;
+    }
+    goto done;
+unavailable:
+    xbox_unavailable(fd);
+done:
+    free(request);
+    free(reply);
+}
+
+void render_xbox_proxy(int fd, const struct request *req, const char *method, const char *path) {
+    size_t body_len = req->body ? req->body_len : 0;
+    char params[XBOX_PARAMS_MAX + 1], a[80], b[220];
+    size_t pos = 0;
+    (void)method;
+    if (body_len > XBOX_PARAMS_MAX) body_len = XBOX_PARAMS_MAX;
+    if (!strcmp(path, "/status")) {
+        xbox_rpc(fd, "state.get", "{}", 4000, 0);
+    } else if (!strcmp(path, "/discover")) {
+        xbox_rpc(fd, "discover.start", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/status")) {
+        xbox_rpc(fd, "pair.status", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/cancel")) {
+        xbox_rpc(fd, "pair.cancel", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/start")) {
+        androidtv_body_params(params, sizeof(params), req->body, body_len, "{");
+        xbox_rpc(fd, "pair.start", params, 4000, 0);
+    } else if (!strcmp(path, "/forget") || !strcmp(path, "/rename")) {
+        a[0] = b[0] = '\0';
+        if (req->body) {
+            (void)plugin_json_text(req->body, body_len, "id", a, sizeof(a));
+            (void)plugin_json_text(req->body, body_len, "name", b, sizeof(b));
+        }
+        if (plugin_buf_printf(params, sizeof(params), &pos, "{\"deviceId\":") != 0 ||
+            androidtv_quote(params, sizeof(params), &pos, a) != 0 ||
+            (!strcmp(path, "/rename") &&
+             (plugin_buf_printf(params, sizeof(params), &pos, ",\"name\":") != 0 ||
+              androidtv_quote(params, sizeof(params), &pos, b) != 0)) ||
+            plugin_buf_printf(params, sizeof(params), &pos, "}") != 0) {
+            xbox_unavailable(fd);
+            return;
+        }
+        xbox_rpc(fd, !strcmp(path, "/rename") ? "settings.apply" : "unpair", params, 5000,
+                   !strcmp(path, "/rename"));
+    } else {
+        FILE *f = send_json_start(fd, "200 OK");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"unknown request\"}\n", f);
+            fclose(f);
+        }
+    }
+}
+
 /* GET /api/androidtv/inputs?device=<id>: the TV's input profile. */
 void render_androidtv_inputs_get(int fd, const struct request *req) {
     char id[32] = "", params[256];
@@ -1383,6 +1489,125 @@ void render_webos_proxy(int fd, const struct request *req, const char *method, c
             return;
         }
         webos_rpc(fd, !strcmp(path, "/refresh") ? "action" : "unpair", params, 4000, 0);
+    } else {
+        FILE *f = send_json_start(fd, "200 OK");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"unknown request\"}\n", f);
+            fclose(f);
+        }
+    }
+}
+
+/* The Samsung Tizen TV worker is the device plugin com.melodious.samsung,
+   run by plugin-service. The web app's /api/samsung/... routes follow the
+   webOS pattern above: one RPC on the control socket per request. Pairing
+   tokens never leave the plugin vault: the worker answers with
+   paired/ipPaired booleans only. The engine's own commands go through the
+   plugin compatibility port, never through here. */
+#define SAMSUNG_PLUGIN_ID "com.melodious.samsung"
+
+static void samsung_unavailable(int fd) {
+    FILE *f = send_json_start(fd, "503 Service Unavailable");
+    if (f) {
+        fputs("{\"ok\":false,\"error\":\"The hub's Samsung TV plugin isn't answering. "
+            "Restart the hub; if it keeps happening, reinstall Melodious.\"}\n", f);
+        fclose(f);
+    }
+}
+
+static void samsung_rpc(int fd, const char *method, const char *params, unsigned timeout_ms, int cmd_only) {
+    char *request = malloc(WEBOS_PARAMS_MAX + 512), *reply = malloc(WEBOS_REPLY_MAX + 1);
+    size_t reply_len = 0, rlen = 0;
+    const char *raw = NULL;
+    FILE *f;
+    int n;
+    if (!request || !reply) goto unavailable;
+    n = snprintf(request, WEBOS_PARAMS_MAX + 512,
+        "{\"op\":\"rpc\",\"plugin\":\"%s\",\"method\":\"%s\",\"params\":%s,\"timeoutMs\":%u}",
+        SAMSUNG_PLUGIN_ID, method, params, timeout_ms);
+    if (n <= 0 || n >= WEBOS_PARAMS_MAX + 512) goto unavailable;
+    if (plugin_ctl_call(PLUGIN_CONTROL_SOCKET, request, (size_t)n, reply, WEBOS_REPLY_MAX,
+                        &reply_len, (int)timeout_ms + 1000) != 0) goto unavailable;
+    if (plugin_json_raw_field(reply, reply_len, "result", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        if (cmd_only || rlen == 2) fputs("{\"ok\":true}", f);
+        else {
+            fputs("{\"ok\":true,", f);
+            fwrite(raw + 1, 1, rlen - 1, f);
+        }
+        fputc('\n', f);
+        fclose(f);
+    } else if (plugin_json_raw_field(reply, reply_len, "error", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        char message[200] = "";
+        if (plugin_json_text(raw, rlen, "message", message, sizeof(message)) != 0 || !message[0]) goto unavailable;
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        fputs("{\"ok\":false,\"error\":", f);
+        json_write_string(f, message);
+        fputs("}\n", f);
+        fclose(f);
+    } else {
+        goto unavailable;
+    }
+    goto done;
+unavailable:
+    samsung_unavailable(fd);
+done:
+    free(request);
+    free(reply);
+}
+
+void render_samsung_proxy(int fd, const struct request *req, const char *method, const char *path) {
+    size_t body_len = req->body ? req->body_len : 0;
+    char params[WEBOS_PARAMS_MAX + 1], a[80], b[200];
+    size_t pos = 0;
+    (void)method;
+    if (body_len > WEBOS_PARAMS_MAX) body_len = WEBOS_PARAMS_MAX;
+    if (!strcmp(path, "/status")) {
+        samsung_rpc(fd, "state.get", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/status")) {
+        samsung_rpc(fd, "pair.status", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/cancel")) {
+        samsung_rpc(fd, "pair.cancel", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/start") || !strcmp(path, "/save") || !strcmp(path, "/pair/submit")) {
+        /* The request body is the worker's own parameter object: id, host, mac,
+           name, proto, skipIpControl. A body that isn't an object is an empty one. */
+        const char *p = req->body;
+        while (body_len && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) { p++; body_len--; }
+        if (!body_len || *p != '{') { memcpy(params, "{}", 3); }
+        else { memcpy(params, p, body_len); params[body_len] = '\0'; }
+        samsung_rpc(fd, !strcmp(path, "/save") ? "settings.apply" :
+                    !strcmp(path, "/pair/submit") ? "pair.submit" : "pair.start", params, 4000, 0);
+    } else if (!strcmp(path, "/cmd")) {
+        a[0] = b[0] = '\0';
+        if (req->body) {
+            (void)plugin_json_text(req->body, body_len, "device", a, sizeof(a));
+            (void)plugin_json_text(req->body, body_len, "command", b, sizeof(b));
+        }
+        if (plugin_buf_printf(params, sizeof(params), &pos, "{\"deviceId\":") != 0 ||
+            plugin_json_append_str(params, sizeof(params), &pos, a) != 0 ||
+            plugin_buf_printf(params, sizeof(params), &pos, ",\"commandId\":") != 0 ||
+            plugin_json_append_str(params, sizeof(params), &pos, b) != 0 ||
+            plugin_buf_printf(params, sizeof(params), &pos,
+                ",\"phase\":\"fire\",\"deadlineMs\":1500,\"configuration\":{}}") != 0) {
+            samsung_unavailable(fd);
+            return;
+        }
+        samsung_rpc(fd, "send", params, 1500, 1);
+    } else if (!strcmp(path, "/refresh") || !strcmp(path, "/forget")) {
+        a[0] = '\0';
+        if (req->body) (void)plugin_json_text(req->body, body_len, "id", a, sizeof(a));
+        if (plugin_buf_printf(params, sizeof(params), &pos, "{") != 0 ||
+            (!strcmp(path, "/refresh") &&
+             plugin_buf_printf(params, sizeof(params), &pos, "\"action\":\"refresh_choices\",") != 0) ||
+            plugin_buf_printf(params, sizeof(params), &pos, "\"deviceId\":") != 0 ||
+            plugin_json_append_str(params, sizeof(params), &pos, a) != 0 ||
+            plugin_buf_printf(params, sizeof(params), &pos, "}") != 0) {
+            samsung_unavailable(fd);
+            return;
+        }
+        samsung_rpc(fd, !strcmp(path, "/refresh") ? "action" : "unpair", params, 4000, 0);
     } else {
         FILE *f = send_json_start(fd, "200 OK");
         if (f) {

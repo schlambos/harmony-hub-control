@@ -149,7 +149,7 @@ for name in $BUILT codex_flash_free; do
   fi
 done
 # The first-party device plugins are MPK1 packages, built from their worker and manifest.
-for _plugin in webos androidtv firetv denon; do
+for _plugin in webos androidtv samsung firetv denon xbox; do
   _mpk="com.melodious.$_plugin.mpk"
   if [ -f "$OUT/$_mpk" ] && cmp -s "$OUT/$_mpk" "payload/plugins/$_mpk"; then
     note ok "payload/plugins/$_mpk  $(sha256_of "payload/plugins/$_mpk")"

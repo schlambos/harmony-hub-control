@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetDenon, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDenonStatus, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshDenon, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDenonDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveHeosDevices, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetDenon, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDenonStatus, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshDenon, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDenonDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveHeosDevices, saveSwitch2Devices, saveWebOsDevices, forgetSamsungTv, getSamsungStatus, refreshSamsungTv } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -43,6 +43,8 @@ import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdOf, webOsInputsFromTv, webOsStatusText } from "./webos-model.js";
 import { denonAvrDeviceSet, denonConfigOf, denonFavouritesFromDevice, denonHeosDeviceSet, denonIdOf, denonInputsFromDevice, denonStatusText, isDenonDevice } from "./denon-model.js";
 import { openWebOsSheet } from "./webos-sheet.js";
+import { isSamsungDevice, samsungIdOf, samsungStatusText } from "./samsung-model.js";
+import { openSamsungSheet } from "./samsung-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
 import { hubBtIdOf, isHubBtEntry } from "./bluetooth-model.js";
 import {
@@ -412,7 +414,7 @@ export function createDevicesView(section) {
     // commands are owned by their writers: no per-command Edit or Delete
     // (those go through the IR endpoints).
     const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) && !isDenonDevice(device) &&
-      !isHubBtEntry(device.entry) && !isHaDevice(device);
+      !isSamsungDevice(device) && !isHubBtEntry(device.entry) && !isHaDevice(device);
     const list = device.commands
       .map((c, i) => ({ c, i }))
       .filter(({ c }) => !q || c.name.toLowerCase().includes(q));
@@ -473,6 +475,7 @@ export function createDevicesView(section) {
     const androidtv = isAndroidTvDevice(device);
     const webos = isWebOsDevice(device);
     const denon = isDenonDevice(device);
+    const samsung = isSamsungDevice(device);
     const switch2 = isSwitch2Device(device);
     const ha = isHaDevice(device);
     const s2cfg = switch2 ? switch2ConfigOf(device) : null;
@@ -485,6 +488,8 @@ export function createDevicesView(section) {
         ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-webos-status>LG webOS · ${escapeHtml(webOsStatusText(null, webosCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="webos-edit">${webosCfg?.paired ? "Pair / Edit" : "Pair with TV"}</button><button type="button" class="btn btn-text" data-act="webos-refresh">Refresh inputs &amp; apps</button></div></div>`
         : denon
           ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-denon-status>${denonCfg?.kind === "heos" ? "HEOS" : "Denon"} · ${escapeHtml(denonStatusText(null, denonCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-text" data-act="denon-refresh">Refresh ${denonCfg?.kind === "heos" ? "favourites" : "inputs"}</button></div></div>`
+        : samsung
+          ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-samsung-status>Samsung TV · checking the connection…</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="samsung-edit">Pair / Edit</button><button type="button" class="btn btn-text" data-act="samsung-refresh">Refresh state</button></div></div>`
         : switch2
           ? `<p class="list-note s2-status">Switch 2 wake · ${escapeHtml(controllerTypeLabel(s2cfg?.pid))} · Wake only (2 s BLE beacon). Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
           : pairKind
@@ -498,6 +503,8 @@ export function createDevicesView(section) {
         ? `<p class="list-note">Commands are sent directly to your LG webOS TV over the LAN (Power On uses Wake-on-LAN when a MAC is configured).</p>`
         : denon
           ? `<p class="list-note">Commands are sent directly to your ${denonCfg?.kind === "heos" ? "HEOS player" : "receiver"} over the LAN${denonCfg?.kind === "heos" ? "; a HEOS player has no discrete power, so Play wakes it and Stop ends an activity" : ""}.</p>`
+        : samsung
+          ? `<p class="list-note">Commands are sent directly to your Samsung TV over the LAN (Power On uses Wake-on-LAN when a MAC is configured).</p>`
         : switch2
           ? `<p class="list-note">Tap <strong>Wake</strong> below to send the 2-second Bluetooth wake burst. Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
           : ha
@@ -543,8 +550,9 @@ export function createDevicesView(section) {
     if (androidtv) showAndroidTvStatus(device);
     else if (webos) showWebOsStatus(device);
     else if (denon) showDenonStatus(device);
+    else if (samsung) showSamsungStatus(device);
     else stopAndroidTvStatus();
-    if (pairKind && !androidtv && !webos && !denon) showPairingStatus(device, pairKind);
+    if (pairKind && !androidtv && !webos && !denon && !samsung) showPairingStatus(device, pairKind);
     const side = root.querySelector(".remote-side");
     if (side) wireMoreKeys(side, { source: panelSource, send: sendAction, keyEvents: false });
   }
@@ -707,6 +715,31 @@ export function createDevicesView(section) {
     tick();
   }
 
+  function showSamsungStatus(d) {
+    stopAndroidTvStatus();
+    const run = tvStatusRun;
+    const line = root.querySelector("[data-samsung-status]");
+    const live = () => run === tvStatusRun && line?.isConnected && !section.hidden;
+    const tick = async () => {
+      if (!live()) return;
+      if (!document.hidden) {
+        let text;
+        try {
+          const st = await getSamsungStatus();
+          const found = (st.tvs ?? []).find((tv) => tv.id === samsungIdOf(d));
+          text = samsungStatusText(found, null);
+        } catch (error) {
+          text = error.message || "The hub's Samsung TV plugin didn't answer.";
+        }
+        if (!live()) return;
+        const next = `Samsung TV · ${text}`;
+        if (line.textContent !== next) line.textContent = next;
+      }
+      tvStatusTimer = setTimeout(tick, TV_STATUS_REFRESH_MS);
+    };
+    tick();
+  }
+
   async function refreshDenonDevice(d) {
     const id = denonIdOf(d);
     if (!id) return;
@@ -733,6 +766,19 @@ export function createDevicesView(section) {
       snackbar(`Updated ${d.name}`);
     } catch (error) {
       snackbar(error.message || "Could not refresh from the device.", { error: true });
+    }
+  }
+
+  async function refreshSamsungDevice(d) {
+    const id = samsungIdOf(d);
+    if (!id) return;
+    snackbar(`Refreshing ${d.name}…`);
+    try {
+      const res = await refreshSamsungTv({ id });
+      if (!res?.ok) throw new Error(res?.error || "Could not refresh from the TV.");
+      snackbar(`Updated ${d.name}`);
+    } catch (error) {
+      snackbar(error.message || "Could not refresh from the TV.", { error: true });
     }
   }
 
@@ -1292,7 +1338,9 @@ export function createDevicesView(section) {
       items: [
         { id: "edit", label: "Edit details", icon: "edit_outlined" },
         ...touchScreenItems(d),
-        { id: "delete", label: "Delete device", icon: "delete_outlined", destructive: true },
+        // Generic plugin devices have no removal route yet; unpairing a
+        // Samsung TV lives in its Edit sheet instead.
+        ...(isSamsungDevice(d) ? [] : [{ id: "delete", label: "Delete device", icon: "delete_outlined", destructive: true }]),
       ],
       onSelect: (choice) => {
         if (choice === "edit") {
@@ -1301,7 +1349,9 @@ export function createDevicesView(section) {
               ? openSwitch2Sheet({ device: d })
               : isWebOsDevice(d)
                 ? openWebOsSheet({ device: d })
-                : openDeviceSheet({ device: d }),
+                : isSamsungDevice(d)
+                  ? openSamsungSheet({ device: d })
+                  : openDeviceSheet({ device: d }),
             "[data-act='device-menu']",
           );
         }
@@ -1394,7 +1444,7 @@ export function createDevicesView(section) {
     }
     const menuBtn = event.target.closest("[data-cmd-menu]");
     if (menuBtn) {
-      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
+      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isDenonDevice(device) || isSamsungDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
       const c = device.commands[Number(menuBtn.dataset.cmdMenu)];
       if (c) openCommandMenu(menuBtn, c);
       return;
@@ -1410,6 +1460,7 @@ export function createDevicesView(section) {
     else if (act === "learn") track(openLearnSheet({ device }), "[data-act='learn']");
     else if (act === "import") track(openImportSheet({ device }), "[data-act='import']");
     else if (act === "webos-edit") track(openWebOsSheet({ device }), "[data-act='webos-edit']");
+    else if (act === "samsung-edit") track(openSamsungSheet({ device }), "[data-act='samsung-edit']");
     else if (act === "pair-again") {
       const opened = openPairingSheet({
         device,
@@ -1422,6 +1473,7 @@ export function createDevicesView(section) {
     }
     else if (act === "webos-refresh") refreshWebOsDevice(device);
     else if (act === "denon-refresh") refreshDenonDevice(device);
+    else if (act === "samsung-refresh") refreshSamsungDevice(device);
   });
 
   root.addEventListener("input", (event) => {

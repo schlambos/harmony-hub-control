@@ -12,8 +12,10 @@ import * as hub from "../state.js";
 import { escapeHtml, icon, iconTile, listRow, openSheet, snackbar, spinner } from "../ui/shell.js";
 import { LIMITS, analyzeCapture, deviceTypeOptions, isSafeLabel, normalizeSignal } from "./ir-model.js";
 import { openAndroidTvSheet } from "./androidtv-sheet.js";
+import { openSamsungSheet } from "./samsung-sheet.js";
 import { openFireTvSheet } from "./firetv-sheet.js";
 import { openDenonSheet } from "./denon-sheet.js";
+import { openXboxSheet } from "./xbox-sheet.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { openWebOsSheet } from "./webos-sheet.js";
 
@@ -134,11 +136,23 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
             chevron: true,
             attrs: 'data-act="denon"',
           })}${listRow({
+            title: "Xbox on the network (wake and status)",
+            subtitle: "Turns the console on and tells whether it's awake; keep the IR Xbox for everything else",
+            leading: iconTile("sports_esports", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="xbox"',
+          })}${listRow({
             title: "LG webOS TV on the network (experimental)",
             subtitle: "Direct LAN control (SSAP + Wake-on-LAN), no Home Assistant",
             leading: iconTile("tv", { size: 40 }),
             chevron: true,
             attrs: 'data-act="webos"',
+          })}${listRow({
+            title: "Samsung Tizen TV on the network",
+            subtitle: "Direct LAN control (remote + IP Control + Wake-on-LAN), no cloud",
+            leading: iconTile("tv", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="samsung"',
           })}${listRow({
             title: "Nintendo Switch 2 (Bluetooth wake)",
             subtitle: "Wake only via 2-second BLE beacon; Power Off is a no-op",
@@ -190,9 +204,19 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
           openDenonSheet({ onDone });
           return;
         }
+        if (event.target.closest("[data-act='xbox']")) {
+          close();
+          openXboxSheet({ onDone });
+          return;
+        }
         if (event.target.closest("[data-act='webos']")) {
           close();
           openWebOsSheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='samsung']")) {
+          close();
+          openSamsungSheet({ onDone });
           return;
         }
         if (event.target.closest("[data-act='switch2']")) {

@@ -132,6 +132,8 @@ data class HubDevice(
     /** A native LG webOS TV the hub drives directly over the LAN via codex_webos. */
     val isWebOsTv: Boolean get() = autoDetectedId.startsWith("melodious-webos-")
 
+    /** A Samsung Tizen TV the hub drives directly over the LAN (com.melodious.samsung plugin). */
+    val isSamsungTv: Boolean get() = autoDetectedId.startsWith("melodious-plugin-com.melodious.samsung:")
     /** An Amazon Fire TV the hub drives directly over the LAN via the com.melodious.firetv plugin (ADB + on-device helper). */
     val isFireTv: Boolean get() = autoDetectedId.startsWith("melodious-firetv-")
 
@@ -147,6 +149,9 @@ data class HubDevice(
     /** A Nintendo Switch 2 BLE wake device (Option C; Power Off is a documented no-op). */
     val isSwitch2Wake: Boolean get() = autoDetectedId.startsWith("melodious-switch2-")
 
+    /** An Xbox the hub wakes and checks over the network (com.melodious.xbox); everything else is its IR device. */
+    val isXboxConsole: Boolean get() = autoDetectedId.startsWith("melodious-xbox-")
+
     /** A saved Bluetooth keyboard target the hub publishes as an IP device (its keys go out over Bluetooth). */
     val isHubBluetooth: Boolean get() = autoDetectedId.startsWith("melodious-bt-")
 
@@ -155,7 +160,7 @@ data class HubDevice(
 
     /** The hub's melodious-ha- tag, or a Home Assistant manufacturer, as the web app decides it (isHaDevice). Not Transport: every IP device has 64. */
     val isHomeAssistant: Boolean
-        get() = !isNetworkTv && !isWebOsTv && !isFireTv && !isDenonDevice && !isSwitch2Wake && !isHubBluetooth && !isBleDevice &&
+        get() = !isNetworkTv && !isWebOsTv && !isFireTv && !isDenonDevice && !isXboxConsole && !isSwitch2Wake && !isHubBluetooth && !isBleDevice &&
             (autoDetectedId.startsWith("melodious-ha-") || manufacturer.contains("home assistant", ignoreCase = true))
 
     /**
@@ -163,7 +168,7 @@ data class HubDevice(
      * the engine sends over the network (#324), as the web app's isNetwork decides it.
      */
     val isNetwork: Boolean
-        get() = !isNetworkTv && !isWebOsTv && !isFireTv && !isDenonDevice && !isSwitch2Wake && !isHubBluetooth && !isBleDevice && !isHomeAssistant &&
+        get() = !isNetworkTv && !isWebOsTv && !isFireTv && !isDenonDevice && !isXboxConsole && !isSwitch2Wake && !isHubBluetooth && !isBleDevice && !isHomeAssistant &&
             ((transport > 0 && transport and 64 != 0) || commands.any { it.isNetwork })
 }
 
