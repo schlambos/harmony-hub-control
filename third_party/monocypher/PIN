@@ -1,0 +1,3 @@
+MONOCYPHER_VERSION=4.0.3
+UPSTREAM_TARBALL_SHA256=a7cbae546fbdc489bca632c3747e1ceb8ca3d4bd39e2706a0916f28ccd280e50
+UPSTREAM_URL=https://github.com/LoupVaillant/Monocypher/archive/refs/tags/4.0.3.tar.gz

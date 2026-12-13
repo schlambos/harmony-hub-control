@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""The Apple TV plugin worker's behaviour, against the fake Apple TV.
+
+Covers first pairing, reuse of stored credentials across a worker restart,
+revoked credentials giving a plain error, a wrong PIN, the tvOS 27
+client-name PIN rule, event ack, data-channel MRP connect/liveness,
+the playerPath-client app fallback, malformed and oversized frames,
+unknown protobuf fields, and timeouts.
+
+    python3 tools/appletv/worker_test.py --worker /path/to/appletv_worker
+
+MIT License, Copyright (c) 2026 Melodious contributors.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from fake_appletv import FakeAppleTV  # noqa: E402
+
+PASSED = 0
+FAILED: list[str] = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    global PASSED
+    if ok:
+        PASSED += 1
+        print(f"ok   {name}")
+    else:
+        FAILED.append(name)
+        print(f"FAIL {name} {detail}")
+
+
+def recv_exact(sock: socket.socket, n: int) -> bytes | None:
+    out = b""
+    while len(out) < n:
+        chunk = sock.recv(n - len(out))
+        if not chunk:
+            return None
+        out += chunk
+    return out
+
+
+class Hub:
+    def __init__(self, worker: str, vault_dir: str, log_path: str, control_port: int = 7000,
+                 ping_ms: int = 0):
+        self.worker = worker
+        self.vault_dir = vault_dir
+        self.log_path = log_path
+        os.makedirs(vault_dir, exist_ok=True)
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        fd = child.fileno()
+        self.log = open(log_path, "ab")
+        self.proc = subprocess.Popen(
+            ["/bin/sh", "-c", f'exec "$0" "$@" 3<&{fd}', worker, "-v", "--control-port", str(control_port)]
+            + (["--ping-ms", str(ping_ms)] if ping_ms else []),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=self.log,
+            pass_fds=(fd,), close_fds=True)
+        child.close()
+        self.sock = parent
+        self.lock = threading.Lock()
+        self.next_id = 0
+        self.pending = {}
+        self.events = []
+        self.brokered = []
+        self.stop = threading.Event()
+        self.reader = threading.Thread(target=self._read_loop, daemon=True)
+        self.reader.start()
+        self.request("hello", {"major": 1, "minMinor": 0, "maxMinor": 1,
+                               "entropy": os.urandom(32).hex()}, timeout=5)
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            r = self.request("health", {}, timeout=2)
+            if r.get("result", {}).get("ready"):
+                break
+            time.sleep(0.05)
+
+    def _send(self, obj):
+        raw = json.dumps(obj, separators=(",", ":")).encode()
+        with self.lock:
+            self.sock.sendall(struct.pack(">I", len(raw)) + raw)
+
+    def _read_loop(self):
+        while not self.stop.is_set():
+            try:
+                hdr = recv_exact(self.sock, 4)
+            except OSError:
+                return
+            if hdr is None:
+                return
+            n = struct.unpack(">I", hdr)[0]
+            try:
+                body = recv_exact(self.sock, n)
+            except OSError:
+                return
+            if body is None:
+                return
+            msg = json.loads(body)
+            if "method" in msg:
+                self.brokered.append(msg["method"])
+                self._broker(msg)
+            elif "event" in msg:
+                self.events.append(msg)
+            elif "id" in msg:
+                slot = self.pending.get(msg["id"])
+                if slot:
+                    slot["reply"] = msg
+                    slot["event"].set()
+
+    def _broker(self, msg):
+        method, params, rid = msg["method"], msg.get("params", {}), msg["id"]
+        if method == "vault.get":
+            path = os.path.join(self.vault_dir, params["key"])
+            if not os.path.exists(path):
+                return self._send({"id": rid, "result": {"found": False}})
+            import base64
+            data = base64.b64encode(open(path, "rb").read()).decode()
+            return self._send({"id": rid, "result": {"found": True, "encoding": "base64", "data": data}})
+        if method == "vault.set":
+            import base64
+            path = os.path.join(self.vault_dir, params["key"])
+            if hasattr(self, "fail_vault_set") and self.fail_vault_set:
+                return self._send({"id": rid, "error": {"code": "storage_error"}})
+            with open(path, "wb") as f:
+                f.write(base64.b64decode(params["data"]))
+            os.chmod(path, 0o600)
+            return self._send({"id": rid, "result": {"ok": True}})
+        return self._send({"id": rid, "error": {"code": "unsupported"}})
+
+    def request(self, method, params, timeout=8):
+        with self.lock:
+            self.next_id += 1
+            rid = self.next_id
+        slot = {"event": threading.Event(), "reply": None}
+        self.pending[rid] = slot
+        self._send({"id": rid, "method": method, "params": params})
+        if not slot["event"].wait(timeout):
+            self.pending.pop(rid, None)
+            raise RuntimeError(f"{method} timed out")
+        self.pending.pop(rid, None)
+        return slot["reply"]
+
+    def call_ok(self, method, params, timeout=8):
+        r = self.request(method, params, timeout)
+        return r.get("result", r)
+
+    def wait_event(self, pred, timeout=15):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for e in list(self.events):
+                if pred(e):
+                    return e
+            time.sleep(0.02)
+        return None
+
+    def stop_proc(self):
+        self.stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+def wait_for(fn, timeout=15, step=0.02):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            last = fn()
+            if last:
+                return last
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+        time.sleep(step)
+    raise AssertionError(f"condition not met (last={last!r})")
+
+
+def tv_events(tv: FakeAppleTV, name: str):
+    with tv.lock:
+        return [e for e in tv.events if e.get("event") == name]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--worker", required=True)
+    ap.add_argument("--skip-pair", action="store_true")
+    args = ap.parse_args()
+    worker = os.path.abspath(args.worker)
+    tmp = tempfile.mkdtemp(prefix="appletv-worker-")
+    vault = os.path.join(tmp, "vault")
+    log_path = os.path.join(tmp, "worker.log")
+    tv = FakeAppleTV()
+    hub = Hub(worker, vault, log_path, tv.port)
+    tv_id = None
+    try:
+        # ---- first pairing
+        check("pair.start accepted", "state" in hub.call_ok("pair.start", {"host": "127.0.0.1", "name": "Living Room"}))
+        st = wait_for(lambda: (lambda r: r if r.get("state") == "code" else None)(
+            hub.call_ok("pair.status", {})))
+        check("pair.start returns the PIN step", st.get("state") == "code")
+        check("the fake TV showed a PIN with the client-name header",
+              tv.pin_shown >= 1 and any("x-apple-client-name" in h for h in tv.pin_start_headers))
+        check("M1/M2 also carried the client name",
+              len(tv.pair_setup_headers) >= 1 and all("x-apple-client-name" in h for h in tv.pair_setup_headers))
+        st = hub.call_ok("pair.submit", {"code": "3939"})
+        st = wait_for(lambda: (lambda r: r if r.get("state") in ("paired", "failed") else None)(
+            hub.call_ok("pair.status", {})))
+        check("first pairing succeeds", st.get("state") == "paired", json.dumps(st))
+        tv_id = st.get("tvId")
+        check("paired TV id is present", bool(tv_id), str(st))
+        check("vault record is 0600", oct(os.stat(os.path.join(vault, "atv.tsv")).st_mode & 0o777) == "0o600")
+        vault_text = open(os.path.join(vault, "atv.tsv")).read()
+        check("vault contains ltpk/ltsk/atv id/client id", len(vault_text.split("\t")) >= 7)
+        wait_for(lambda: tv_events(tv, "verified") and True)
+        wait_for(lambda: tv_events(tv, "event_ack") and True)
+        wait_for(lambda: tv_events(tv, "mrp") and True)
+        # The fake sends SetNowPlayingClient + SetState; power is on.
+        state = wait_for(lambda: (lambda s: s if s.get("power") == "on" else None)(
+            hub.call_ok("state.get", {"deviceId": tv_id})))
+        check("power state reads on from DeviceInfo", state.get("power") == "on", json.dumps(state))
+        check("active app from SetNowPlayingClient", state.get("app") == "com.apple.TVWatchList", json.dumps(state))
+        check("setup reached data channel", len(tv_events(tv, "data_connected")) >= 1)
+        check("no PIN on reuse yet", tv.pin_shown == 1)
+
+        # ---- select press/release
+        mark = len(tv.hid_events)
+        hub.call_ok("send", {"deviceId": tv_id, "commandId": "select", "phase": "press"})
+        hub.call_ok("send", {"deviceId": tv_id, "commandId": "select", "phase": "release"})
+        wait_for(lambda: len(tv.hid_events) >= mark + 2)
+        check("select sends down then up",
+              tv.hid_events[mark] == (1, 0x89, 1) and tv.hid_events[mark + 1] == (1, 0x89, 0),
+              str(tv.hid_events[mark:mark + 2]))
+        # power commands
+        before = tv.power_count
+        hub.call_ok("send", {"deviceId": tv_id, "commandId": "poweroff", "phase": "fire"})
+        wait_for(lambda: any(e.get("usage") == 0x82 for e in tv_events(tv, "hid")))
+        check("power off uses the discrete Suspend HID key", True)
+        hub.call_ok("send", {"deviceId": tv_id, "commandId": "poweron", "phase": "fire"})
+        wait_for(lambda: tv.power_count == 1)
+        check("power on sends WakeDeviceMessage", True)
+
+        # ---- tvOS 27.2 playerPath fallback on a fresh session
+        tv.send_27_2_player_only = True
+        tv.power_count = 1
+        hub.stop_proc()
+        hub = Hub(worker, vault, log_path, tv.port)
+        state = wait_for(lambda: (lambda s: s if s.get("app") == "com.netflix.Netflix" else None)(
+            hub.call_ok("state.get", {"deviceId": tv_id})))
+        check("playerPath-client fallback gives the active app", state.get("app") == "com.netflix.Netflix",
+              json.dumps(state))
+        check("reuse of stored credentials needs no new PIN", tv.pin_shown == 1, str(tv.pin_shown))
+        check("worker restart reused the stored pairing", len(tv_events(tv, "verified")) >= 2)
+
+        # ---- revoked credentials: plain error, no crash loop
+        tv.revoked = True
+        hub.stop_proc()
+        hub = Hub(worker, vault, log_path, tv.port)
+        err = wait_for(lambda: (lambda e: e if "no longer accepts" in e else None)(
+            hub.call_ok("state.get", {"deviceId": tv_id}).get("error", "")), timeout=20)
+        check("revoked credentials give a plain error", "no longer accepts" in err, err)
+        check("worker stays alive after revocation", hub.proc.poll() is None)
+
+        # ---- wrong PIN on a fresh pair flow
+        tv.revoked = False
+        tv.pin_shown = 0
+        hub.call_ok("pair.start", {"host": "127.0.0.1", "name": "Bad Pin"})
+        wait_for(lambda: (lambda r: r if r.get("state") == "code" else None)(
+            hub.call_ok("pair.status", {})))
+        hub.call_ok("pair.submit", {"code": "0000"})
+        st = wait_for(lambda: (lambda r: r if r.get("state") == "failed" else None)(
+            hub.call_ok("pair.status", {})))
+        check("wrong PIN is a plain failure", st.get("state") == "failed" and "refused" in st.get("error", ""),
+              json.dumps(st))
+        check("wrong PIN did not retry automatically", tv.pin_shown == 1, str(tv.pin_shown))
+
+        # ---- unknown protobuf fields are skipped on a new session
+        tv.send_unknown_fields = True
+        tv.send_27_2_player_only = False
+        tv.revoked = False
+        tv.pin_shown = 0
+        hub.call_ok("pair.start", {"host": "127.0.0.1", "name": "Living Room"})
+        wait_for(lambda: (lambda r: r if r.get("state") == "code" else None)(
+            hub.call_ok("pair.status", {})))
+        hub.call_ok("pair.submit", {"code": "3939"})
+        st = wait_for(lambda: (lambda r: r if r.get("state") in ("paired", "failed") else None)(
+            hub.call_ok("pair.status", {})))
+        check("re-pairing with unknown fields succeeds", st.get("state") == "paired", json.dumps(st))
+        tv_id = st.get("tvId") or tv_id
+        state = wait_for(lambda: (lambda s: s if s.get("power") == "on" else None)(
+            hub.call_ok("state.get", {"deviceId": tv_id})))
+        check("unknown fields are skipped by the generic scanner",
+              state.get("power") == "on", json.dumps(state))
+
+        # ---- liveness: dead data channel while /feedback still works must
+        # reconnect through the MRP ping rule (report \xa71.2).
+        hub.stop_proc()
+        hub = Hub(worker, vault, log_path, tv.port, ping_ms=1000)
+        # Session is up again on the short ping.
+        wait_for(lambda: (lambda s2: s2 if s2.get("connected") else None)(
+            hub.call_ok("state.get", {"deviceId": tv_id})))
+        conns_before = tv.data_conn_count
+        feedback_before = tv.feedback_count
+        tv.data_channel_down = True
+        try:
+            wait_for(lambda: tv.data_conn_count > conns_before, timeout=30)
+            check("dead data channel reconnects via MRP liveness",
+                  tv.data_conn_count > conns_before)
+            check("/feedback kept flowing during the MRP outage",
+                  tv.feedback_count > feedback_before)
+        finally:
+            tv.data_channel_down = False
+        wait_for(lambda: (lambda s2: s2 if s2.get("connected") else None)(
+            hub.call_ok("state.get", {"deviceId": tv_id})))
+        check("session recovers after the outage", True)
+
+        # ---- timeouts: a device that accepts TCP and never answers
+        silent = socket.socket()
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(2)
+        silent_port = silent.getsockname()[1]
+        silent_hub = None
+        try:
+            silent_hub = Hub(worker, os.path.join(tmp, "vault2"),
+                             os.path.join(tmp, "worker2.log"), silent_port)
+            silent_hub.call_ok("pair.start", {"host": "127.0.0.1", "name": "Silent"})
+            st = wait_for(lambda: (lambda r: r if r.get("state") == "failed" else None)(
+                silent_hub.call_ok("pair.status", {})), timeout=25)
+            check("silent device times out with a plain error",
+                  "did not answer" in st.get("error", "") or "stopped" in st.get("error", ""),
+                  json.dumps(st))
+            check("worker stays responsive after the timeout",
+                  silent_hub.request("health", {}, timeout=3).get("result", {}).get("ready") is True)
+        finally:
+            silent.close()
+            if silent_hub:
+                silent_hub.stop_proc()
+
+        # ---- malformed / oversized frames (unit-level coverage)
+        out = subprocess.run([sys.executable, str(HERE / "proto_test_runner.py")],
+                             capture_output=True, text=True)
+        check("protocol unit suite", out.returncode == 0, out.stdout[-400:] + out.stderr[-400:])
+    finally:
+        hub.stop_proc()
+        tv.close()
+    print(f"{PASSED} passed, {len(FAILED)} failed")
+    if FAILED:
+        print("failures: " + ", ".join(FAILED))
+        print("worker log:")
+        print(open(log_path, errors="replace").read()[-4000:])
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
