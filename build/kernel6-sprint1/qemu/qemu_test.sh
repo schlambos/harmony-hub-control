@@ -42,12 +42,17 @@
 #                         never mounted and never stop boot (the wrong-ID case is also what an
 #                         interrupted store update leaves behind)
 #   qemu_test.sh matter   Matter step 1 plumbing on the Malta test kernel (64 MiB):
-#                         IPv6 link-local only with the IPv4 guard unchanged, zram
+#                         IPv6 link-local + ULA only with the IPv4 guard unchanged, zram
 #                         swap under the memory-spike replay, USB swap behind it,
 #                         and the verified USB pack (good, corrupt, missing, late,
 #                         safe eject). Needs the qemu-test-modules fixture and a
 #                         run via docker.sh (mksquashfs/mkfs.ext4/mkswap/sfdisk
 #                         and the MIPS cross compiler for memhog)
+#   qemu_test.sh ula      Matter step 1b ULA proof (D13): two Malta guests on one
+#                         socket LAN; the peer advertises a ULA and a global
+#                         prefix by RA and the hub (real egress guard on a tick)
+#                         accepts ULA and reaches its host but never uses the
+#                         global prefix, with link-local and IPv4 unchanged
 #   qemu_test.sh budget   measured mtd5 (stage-2 + core.sqfs + dongle.sqfs) and Hub 1 mtd4
 #                         usage; needs HUB1_BACKUP
 #   qemu_test.sh all      fs and rw; the recovery mode also needs the test-only binaries below
@@ -1422,7 +1427,7 @@ test_ble() {
 #   mtd2 recovery 0x100000 1728 KiB rw (6.18 USB CDC-NCM WINNCM + DHCP + httpd API + key-only SSH)
 #   mtd3 root     0x2b0000 3136 KiB rw/ro (slim root + complete BusyBox 1.37, squashfs-xz -b 256K)
 #   mtd4 data     0x5c0000 5696 KiB rw (JFFS2 persistent overlay upper + Melodious)
-#   mtd5 store    0xb50000 4736 KiB rw (JFFS2 stage-2 norescue + core.sqfs + dongle.sqfs, 512 KiB floor)
+#   mtd5 store    0xb50000 4736 KiB rw (JFFS2 stage-2 norescue + core.sqfs + dongle.sqfs, 448 KiB floor, D18)
 #   mtd6 mfg      0xff0000  64 KiB ro
 test_layout_r() {
     local loader="$OUT_DIR/vmlinux-malta-loader"
@@ -1792,7 +1797,7 @@ PY
     ! grep -aq "booting mtd2 recovery\|entering safe fault halt\|Kernel panic" "$R/lr-proof5-fr2.log"
     guest_result lr_fr2_done "$R/lr-proof5-fr2.log"
 
-    # ---- Proof 6: Full Hub 1 free-space budget across ALL 7 partitions + real 512 KiB reserve ----
+    # ---- Proof 6: Full Hub 1 free-space budget across ALL 7 partitions + real 448 KiB reserve (D18) ----
     cat "$HUB1_BACKUP"/mtd{0,1,2,3,4,5,6}.bin > "$hub1_flash"
     [ "$(stat -c %s "$hub1_flash")" = 16777216 ] || { echo "Error: Hub 1 flash image is not 16 MB" >&2; return 1; }
     local h1dir="$T/lr-h1-ext" h1cpio="$T/lr-h1-ext.cpio"
@@ -1820,6 +1825,18 @@ with tarfile.open(sys.argv[1]) as src, tarfile.open(sys.argv[2], 'w') as dst:
 PY
 
     lr_fixture_run budget-hub1 "$lr_hub_base" "$lr_hub1_out" lr-budget-hub1 "$KARGS_LR_PREP"
+    # The mtd5 dongle reserve (448 KiB, D18) first, so its result is always
+    # evaluated and reported; the mtd4 floor below still fails the gate
+    # closed on its own (Hub 1 mtd4 is under its floor today, PR #519).
+    if grep -aq '^RESULT hub1_lr_dongle_on_store=OK' "$R/lr-budget-hub1.log"; then
+        avail=$(sed -n 's/^RESULT lr_mtd5_with_dongle_avail_kib=//p' "$R/lr-budget-hub1.log" | tr -d '\r' | tail -1)
+        [ "${avail:-0}" -ge 448 ] || { echo "layout-r: dongle pack fit but left $avail KiB, below the 448 KiB reserve" >&2; return 1; }
+    elif grep -aq '^RESULT hub1_lr_dongle_on_store=REFUSED_BY_FLOOR' "$R/lr-budget-hub1.log"; then
+        grep -aq 'must keep 448 KiB free' "$R/lr-budget-hub1.log" ||
+            { echo "layout-r: dongle pack was refused without the 448 KiB reserve explanation" >&2; return 1; }
+    else
+        echo "layout-r: no dongle-reserve result in $R/lr-budget-hub1.log" >&2; return 1
+    fi
     # The mtd4 floor (1,536 KiB) on the last plugin wave: the worst measured
     # case must stay above it. The gate fails loudly when no wave reported.
     local last_avail
@@ -1827,15 +1844,6 @@ PY
     [ -n "$last_avail" ] || { echo "layout-r: no mtd4 budget wave in $R/lr-budget-hub1.log" >&2; return 1; }
     [ "$last_avail" -ge 1536 ] ||
         { echo "layout-r: Hub 1 mtd4 fell to ${last_avail} KiB free, below the 1,536 KiB floor" >&2; return 1; }
-    if grep -aq '^RESULT hub1_lr_dongle_on_store=OK' "$R/lr-budget-hub1.log"; then
-        avail=$(sed -n 's/^RESULT lr_mtd5_with_dongle_avail_kib=//p' "$R/lr-budget-hub1.log" | tr -d '\r' | tail -1)
-        [ "${avail:-0}" -ge 512 ] || { echo "layout-r: dongle pack fit but left $avail KiB, below the 512 KiB reserve" >&2; return 1; }
-    elif grep -aq '^RESULT hub1_lr_dongle_on_store=REFUSED_BY_FLOOR' "$R/lr-budget-hub1.log"; then
-        grep -aq 'must keep 512 KiB free' "$R/lr-budget-hub1.log" ||
-            { echo "layout-r: dongle pack was refused without the 512 KiB reserve explanation" >&2; return 1; }
-    else
-        echo "layout-r: no dongle-reserve result in $R/lr-budget-hub1.log" >&2; return 1
-    fi
     python3 - "$BACKUP" "$HUB1_BACKUP" "$hub_loader" "$hub_rec" "$slim_root" "$R/lr-budget-hub1.log" <<'PY' | tee "$R/lr-hub1-budget-summary.txt"
 import os, re, sys
 b2, b1, loader, rec, root, logp = sys.argv[1:7]
@@ -1873,6 +1881,77 @@ print(f"mtd5 store    4736 KiB (0xb50000): clean {m5_clean} KiB -> +stage2 {m5_s
 print(f"mtd6 mfg       64 KiB (0xff0000): {mtd6_used:7d} B used, {65536 - mtd6_used:7d} B free (stock ro)")
 PY
     echo "RESULT layout_r_all=OK"
+}
+
+test_ula() {
+    # Matter step 1b (BUILD_MATTER_1B_ULA_AND_CHECKS_PROMPT, D13/D18): two
+    # Malta guests cabled together on a socket LAN. The peer
+    # (ula_peer_init.sh + ra_sender.c) advertises a ULA prefix and a global
+    # prefix side by side by router advertisement; the hub
+    # (ula_hub_check.sh) runs the real offline_egress_guard.sh on a 2 s
+    # tick and proves the ULA prefix is accepted and its host reachable,
+    # the global prefix is never used and its host unreachable, link-local
+    # still works, and the IPv4 guard is unchanged.
+    local repo_root guard_src cross_gcc stage
+    repo_root="$(cd "$HERE/../../.." && pwd)"
+    [ -s "$KERNEL" ] || { echo "ula: $KERNEL missing (run build.sh malta first)" >&2; return 1; }
+    [ -s "$SLIM_BUSYBOX" ] || { echo "ula: $SLIM_BUSYBOX missing (build the complete BusyBox 1.37)" >&2; return 1; }
+    [ -s "$OUT_DIR/qemu-test-modules/load.list" ] || { echo "ula: $OUT_DIR/qemu-test-modules missing (run build.sh malta first)" >&2; return 1; }
+    guard_src="$OUT_DIR/offline_egress_guard.sh"
+    [ -f "$guard_src" ] || guard_src="$repo_root/payload/scripts/offline_egress_guard.sh"
+    [ -f "$guard_src" ] || { echo "ula: product script $guard_src missing (run via docker.sh, which stages it into out/)" >&2; return 1; }
+    cross_gcc="$(command -v mips-linux-gnu-gcc || command -v mips-linux-gnu-gcc-13 || true)"
+    [ -n "$cross_gcc" ] || { echo "ula: MIPS cross compiler missing (run via docker.sh)" >&2; return 1; }
+    "$cross_gcc" -O2 -static -o "$T/ra_sender" "$HERE/ra_sender.c" || return 1
+
+    # One multicast socket segment for both guests. Multicast (ND, RA)
+    # crosses it as on a real LAN; broadcast ARP observably does not (see
+    # ula_hub_check.sh), so IPv4 there is asserted at routing level.
+    # Distinct MACs: the QEMU default would give both guests the same
+    # one, breaking DAD and neighbour resolution.
+    local qemu_peer=("${QEMU[@]}" -m 64 -device pcnet,netdev=n0,romfile=,mac=52:54:00:12:34:57 \
+        -netdev socket,id=n0,mcast=230.0.0.1:18777)
+    local qemu_hub=("${QEMU[@]}" -m 64 -device pcnet,netdev=n0,romfile=,mac=52:54:00:12:34:56 \
+        -netdev socket,id=n0,mcast=230.0.0.1:18777)
+
+    # Peer guest: static addresses + the RA sender.
+    stage="$T/ula-peer-stage"
+    initramfs "$stage" "$HERE/ula_peer_init.sh" "$T/ula-peer.cpio" \
+        sh mount mkdir cat sleep ip ifconfig grep ls insmod sync poweroff
+    mkdir -p "$stage/fixture/modules"
+    cp "$OUT_DIR/qemu-test-modules/load.list" "$stage/fixture/modules/"
+    while read -r _m; do cp "$OUT_DIR/qemu-test-modules/$_m" "$stage/fixture/modules/"; done < "$OUT_DIR/qemu-test-modules/load.list"
+    cp "$T/ra_sender" "$stage/fixture/ra_sender" && chmod 755 "$stage/fixture/ra_sender"
+    (cd "$stage" && find . | cpio -o -H newc --quiet) > "$T/ula-peer.cpio"
+
+    # Hub guest: the real guard, ticked in the background.
+    stage="$T/ula-hub-stage"
+    initramfs "$stage" "$HERE/ula_hub_check.sh" "$T/ula-hub.cpio" \
+        sh mount mkdir cat sleep ip ping6 ping ifconfig route grep ls sed awk \
+        wc tr date cp chmod rm insmod sync poweroff
+    mkdir -p "$stage/fixture/modules"
+    cp "$OUT_DIR/qemu-test-modules/load.list" "$stage/fixture/modules/"
+    while read -r _m; do cp "$OUT_DIR/qemu-test-modules/$_m" "$stage/fixture/modules/"; done < "$OUT_DIR/qemu-test-modules/load.list"
+    cp "$guard_src" "$stage/fixture/offline_egress_guard.sh" && chmod 755 "$stage/fixture/offline_egress_guard.sh"
+    (cd "$stage" && find . | cpio -o -H newc --quiet) > "$T/ula-hub.cpio"
+
+    # Peer first (it advertises from boot); the hub is the guest under test.
+    python3 "$HERE/qemu_run.py" --log "$R/ula-peer.log" --seconds 300 -- \
+        "${qemu_peer[@]}" -serial null -serial stdio -initrd "$T/ula-peer.cpio" \
+        -append "console=ttyS1 rdinit=/init" &
+    local peer_pid=$!
+    local log="$R/ula-hub.log"
+    python3 "$HERE/qemu_run.py" --log "$log" --seconds 300 --finish-on "RESULT ula_done=" -- \
+        "${qemu_hub[@]}" -serial null -serial stdio -initrd "$T/ula-hub.cpio" \
+        -append "console=ttyS1 rdinit=/init" || true
+    kill "$peer_pid" 2>/dev/null || true
+    wait "$peer_pid" 2>/dev/null || true
+    grep -a '^RESULT' "$log" || true
+    guest_result ula_done "$log" || return 1
+    grep -aq "=FAIL" "$log" && { echo "ula: FAIL results in $log" >&2; return 1; }
+    grep -aq "Kernel panic" "$log" && { echo "ula: kernel panic in $log" >&2; return 1; }
+    grep -aq "Kernel panic" "$R/ula-peer.log" && { echo "ula: kernel panic in peer log" >&2; return 1; }
+    echo 'RESULT ula_all=OK'
 }
 
 test_matter() {
@@ -1976,6 +2055,7 @@ test_matter() {
 case "${1:-all}" in
     ble) test_ble ;;
     matter) test_matter ;;
+    ula) test_ula ;;
     hal) test_hal ;;
     night) test_night ;;
     mtd-rw) test_mtd_rw ;;
@@ -1994,5 +2074,5 @@ case "${1:-all}" in
     budget) test_budget ;;
     layout-r) test_layout_r ;;
     all) test_fs; test_rw ;;
-    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|matter|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|factoryreset|pack|budget|layout-r|all" >&2; exit 1 ;;
+    *) echo "usage: $0 fs|boot|rw|mtd-rw|hal|night|ble|matter|ula|recovery|migration|recovery-ap|store|capacity|wifi3|wifi5g|oneslot|factoryreset|pack|budget|layout-r|all" >&2; exit 1 ;;
 esac

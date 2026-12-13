@@ -12,10 +12,11 @@ SYS=${GUARD_SYS:-/sys}
 USBETH_WIFI_OFF=${GUARD_USBETH_WIFI_OFF:-/var/run/codex-usb-eth-wifi-off}
 USBETH_PID=${GUARD_USBETH_PID:-/var/run/codex-usb-eth-worker.pid}
 USBETH_SERVICE=${GUARD_USBETH_SERVICE:-/data/codex/usb_eth_service.sh}
-# IPv6 is local-only: link-local (and its multicast) for Matter on-network
-# commissioning, never a global SLAAC/DHCPv6 address or an off-link route.
-# The cloud blocker is IPv4-only, so an IPv6 default route would route
-# straight around it. All knobs are here so the guard can be exercised off-hub.
+# IPv6 is local-only: link-local plus unique-local (fc00::/7) for Matter
+# on-network commissioning and Thread border routers (D13), never a global
+# SLAAC/DHCPv6 address or an off-link route. The cloud blocker is IPv4-only,
+# so an IPv6 default route would route straight around it. All knobs are here
+# so the guard can be exercised off-hub.
 IPV6_SYS=${GUARD_IPV6_SYS:-/proc/sys/net/ipv6}
 IP6=${GUARD_IP6:-ip}
 # Tells usb_eth_service.sh this running guard has wifi_watchdog. A guard from
@@ -205,48 +206,64 @@ clear_private_routes() {
 # at least reconnect Wi-Fi here; the next tick tries again. This guard is
 # always running (init.sh respawns it).
 
-# IPv6 stays on the local link. The hub's cloud blocker is IPv4-only, so a
-# global SLAAC/DHCPv6 address or an IPv6 default route would be a way
-# around it. Matter on-network commissioning needs only link-local IPv6
-# and its multicast (ff02::fb mDNS, ff02::1), so the guard refuses router
-# advertisements (no SLAAC global addresses or RA default routes), removes any
-# global unicast addresses/routes that exist, and never forwards IPv6.
-# Autoconfiguration itself stays ON: the kernel forms the link-local address
-# only under autoconf, and an interface brought up after the guard started
-# would get none at all with it off; with RAs refused it forms link-local
-# only. The defaults also apply to interfaces created later. On stock
-# 2.6.31 there is no IPv6 and this is a no-op.
-ipv6_local_only() {
+# IPv6 stays local: link-local (fe80::/10) plus unique-local (fc00::/7),
+# and nothing else. The hub's cloud blocker is IPv4-only, so a global
+# SLAAC/DHCPv6 address, a global route or an IPv6 default route would be a
+# way around it. Matter on-network commissioning needs link-local IPv6 and
+# its multicast (ff02::fb mDNS, ff02::1); reaching Thread devices through a
+# border router needs ULA (D13), which arrives by router advertisement like
+# any SLAAC prefix. So RAs are accepted (accept_ra=1, forwarding stays off,
+# so the hub is a host, never a router) and this guard, on every tick,
+# removes anything non-local the RA (or DHCPv6, or a manual add) installed:
+# every global unicast address and route and any IPv6 default route. ULA
+# addresses, ULA prefix routes (connected, or via a link-local next hop from
+# a route information option) and link-local stay, which is all a border
+# router needs. There is no ip6tables in the 6.18 hub kernel, and none is
+# needed: pruning leaves no route a global destination could be sent over
+# and no global source address to answer one. Between an RA and the next
+# tick (2 s in the monitor loop) a global SLAAC address and default route
+# can briefly exist; they are then deleted, and periodic RAs only re-add
+# them for the same short window. Autoconfiguration itself stays ON: the
+# kernel forms link-local and SLAAC addresses only under autoconf. The
+# defaults also apply to interfaces created later. On stock 2.6.31 there
+# is no IPv6 and this is a no-op.
+ipv6_ula_only() {
   [ -d "$IPV6_SYS" ] || return 0
   _f=""
-  for _f in accept_ra forwarding accept_redirects accept_source_route; do
+  for _f in forwarding accept_redirects accept_source_route; do
     for _d in all default; do
       _p="$IPV6_SYS/conf/$_d/$_f"
       [ -w "$_p" ] && echo 0 > "$_p" 2>/dev/null || true
     done
   done
+  for _d in all default; do
+    _p="$IPV6_SYS/conf/$_d/accept_ra"
+    [ -w "$_p" ] && echo 1 > "$_p" 2>/dev/null || true
+  done
   for _if in "$SYS"/class/net/*; do
     [ -d "$_if" ] || continue
     _n=${_if##*/}
-    for _p in "$IPV6_SYS/conf/$_n/accept_ra" \
-              "$IPV6_SYS/conf/$_n/forwarding"; do
-      [ -w "$_p" ] && echo 0 > "$_p" 2>/dev/null || true
-    done
+    _p="$IPV6_SYS/conf/$_n/accept_ra"
+    [ -w "$_p" ] && echo 1 > "$_p" 2>/dev/null || true
+    _p="$IPV6_SYS/conf/$_n/forwarding"
+    [ -w "$_p" ] && echo 0 > "$_p" 2>/dev/null || true
   done
   # No global unicast address, whatever put it there (SLAAC, DHCPv6, manual).
   # Filtered by prefix here, not by "scope global": busybox ip may ignore the
   # scope argument, and deleting the link-local address would break Matter
-  # commissioning. Link-local is fe80::/10 (fe8*/fe9*/fea*/feb*), multicast
-  # ff00::/8, loopback ::1: those stay.
+  # commissioning. Link-local is fe80::/10 (fe8*/fe9*/fea*/feb*), unique-
+  # local fc00::/7 (fc*/fd*), multicast ff00::/8, loopback ::1: those stay.
   $IP6 -6 -o addr show 2>/dev/null | while read -r _idx _name _fam _addr _rest; do
     [ -n "$_addr" ] || continue
     case "$_addr" in
-      fe8*|fe9*|fea*|feb*|ff*|::1*) ;;
+      fe8*|fe9*|fea*|feb*|fc*|fd*|ff*|::1*) ;;
       *) $IP6 -6 addr del "$_addr" dev "$_name" >/dev/null 2>&1 || true ;;
     esac
   done
-  # No IPv6 default route (and no global route left behind by a router
-  # advertisement). Link-local fe80::/10, multicast ff00::/8 and ::1 stay.
+  # No IPv6 default route and no global route left behind by a router
+  # advertisement (ULA stays reachable over its on-link prefix route or a
+  # route-information route via a link-local border router). Link-local
+  # fe80::/10, unique-local fc00::/7, multicast ff00::/8 and ::1 stay.
   $IP6 -6 route show 2>/dev/null | while read -r _dst _rest; do
     case "$_dst" in
       default|*:*) ;; # examined below
@@ -259,7 +276,7 @@ ipv6_local_only() {
           _n=$((_n + 1))
         done
         ;;
-      fe8*|fe9*|fea*|feb*|ff*|::1|::) ;;
+      fe8*|fe9*|fea*|feb*|fc*|fd*|ff*|::1|::) ;;
       *) $IP6 -6 route del "$_dst" >/dev/null 2>&1 || true ;;
     esac
   done
@@ -335,7 +352,7 @@ enforce_once() {
   wifi_watchdog
   LAN=$(lan_dev)
   ensure_multicast_route
-  ipv6_local_only
+  ipv6_ula_only
   CURRENT_GATEWAY=$(default_gateway "$LAN")
   if blocker_enabled; then
     [ -n "$CURRENT_GATEWAY" ] && echo "$CURRENT_GATEWAY" > "$GATEWAY_STATE"
