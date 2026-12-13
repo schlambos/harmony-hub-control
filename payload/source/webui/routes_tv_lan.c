@@ -1384,6 +1384,125 @@ void render_webos_proxy(int fd, const struct request *req, const char *method, c
     }
 }
 
+/* The Samsung Tizen TV worker is the device plugin com.melodious.samsung,
+   run by plugin-service. The web app's /api/samsung/... routes follow the
+   webOS pattern above: one RPC on the control socket per request. Pairing
+   tokens never leave the plugin vault: the worker answers with
+   paired/ipPaired booleans only. The engine's own commands go through the
+   plugin compatibility port, never through here. */
+#define SAMSUNG_PLUGIN_ID "com.melodious.samsung"
+
+static void samsung_unavailable(int fd) {
+    FILE *f = send_json_start(fd, "503 Service Unavailable");
+    if (f) {
+        fputs("{\"ok\":false,\"error\":\"The hub's Samsung TV plugin isn't answering. "
+            "Restart the hub; if it keeps happening, reinstall Melodious.\"}\n", f);
+        fclose(f);
+    }
+}
+
+static void samsung_rpc(int fd, const char *method, const char *params, unsigned timeout_ms, int cmd_only) {
+    char *request = malloc(WEBOS_PARAMS_MAX + 512), *reply = malloc(WEBOS_REPLY_MAX + 1);
+    size_t reply_len = 0, rlen = 0;
+    const char *raw = NULL;
+    FILE *f;
+    int n;
+    if (!request || !reply) goto unavailable;
+    n = snprintf(request, WEBOS_PARAMS_MAX + 512,
+        "{\"op\":\"rpc\",\"plugin\":\"%s\",\"method\":\"%s\",\"params\":%s,\"timeoutMs\":%u}",
+        SAMSUNG_PLUGIN_ID, method, params, timeout_ms);
+    if (n <= 0 || n >= WEBOS_PARAMS_MAX + 512) goto unavailable;
+    if (plugin_ctl_call(PLUGIN_CONTROL_SOCKET, request, (size_t)n, reply, WEBOS_REPLY_MAX,
+                        &reply_len, (int)timeout_ms + 1000) != 0) goto unavailable;
+    if (plugin_json_raw_field(reply, reply_len, "result", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        if (cmd_only || rlen == 2) fputs("{\"ok\":true}", f);
+        else {
+            fputs("{\"ok\":true,", f);
+            fwrite(raw + 1, 1, rlen - 1, f);
+        }
+        fputc('\n', f);
+        fclose(f);
+    } else if (plugin_json_raw_field(reply, reply_len, "error", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        char message[200] = "";
+        if (plugin_json_text(raw, rlen, "message", message, sizeof(message)) != 0 || !message[0]) goto unavailable;
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        fputs("{\"ok\":false,\"error\":", f);
+        json_write_string(f, message);
+        fputs("}\n", f);
+        fclose(f);
+    } else {
+        goto unavailable;
+    }
+    goto done;
+unavailable:
+    samsung_unavailable(fd);
+done:
+    free(request);
+    free(reply);
+}
+
+void render_samsung_proxy(int fd, const struct request *req, const char *method, const char *path) {
+    size_t body_len = req->body ? req->body_len : 0;
+    char params[WEBOS_PARAMS_MAX + 1], a[80], b[200];
+    size_t pos = 0;
+    (void)method;
+    if (body_len > WEBOS_PARAMS_MAX) body_len = WEBOS_PARAMS_MAX;
+    if (!strcmp(path, "/status")) {
+        samsung_rpc(fd, "state.get", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/status")) {
+        samsung_rpc(fd, "pair.status", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/cancel")) {
+        samsung_rpc(fd, "pair.cancel", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/start") || !strcmp(path, "/save") || !strcmp(path, "/pair/submit")) {
+        /* The request body is the worker's own parameter object: id, host, mac,
+           name, proto, skipIpControl. A body that isn't an object is an empty one. */
+        const char *p = req->body;
+        while (body_len && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) { p++; body_len--; }
+        if (!body_len || *p != '{') { memcpy(params, "{}", 3); }
+        else { memcpy(params, p, body_len); params[body_len] = '\0'; }
+        samsung_rpc(fd, !strcmp(path, "/save") ? "settings.apply" :
+                    !strcmp(path, "/pair/submit") ? "pair.submit" : "pair.start", params, 4000, 0);
+    } else if (!strcmp(path, "/cmd")) {
+        a[0] = b[0] = '\0';
+        if (req->body) {
+            (void)plugin_json_text(req->body, body_len, "device", a, sizeof(a));
+            (void)plugin_json_text(req->body, body_len, "command", b, sizeof(b));
+        }
+        if (plugin_buf_printf(params, sizeof(params), &pos, "{\"deviceId\":") != 0 ||
+            plugin_json_append_str(params, sizeof(params), &pos, a) != 0 ||
+            plugin_buf_printf(params, sizeof(params), &pos, ",\"commandId\":") != 0 ||
+            plugin_json_append_str(params, sizeof(params), &pos, b) != 0 ||
+            plugin_buf_printf(params, sizeof(params), &pos,
+                ",\"phase\":\"fire\",\"deadlineMs\":1500,\"configuration\":{}}") != 0) {
+            samsung_unavailable(fd);
+            return;
+        }
+        samsung_rpc(fd, "send", params, 1500, 1);
+    } else if (!strcmp(path, "/refresh") || !strcmp(path, "/forget")) {
+        a[0] = '\0';
+        if (req->body) (void)plugin_json_text(req->body, body_len, "id", a, sizeof(a));
+        if (plugin_buf_printf(params, sizeof(params), &pos, "{") != 0 ||
+            (!strcmp(path, "/refresh") &&
+             plugin_buf_printf(params, sizeof(params), &pos, "\"action\":\"refresh_choices\",") != 0) ||
+            plugin_buf_printf(params, sizeof(params), &pos, "\"deviceId\":") != 0 ||
+            plugin_json_append_str(params, sizeof(params), &pos, a) != 0 ||
+            plugin_buf_printf(params, sizeof(params), &pos, "}") != 0) {
+            samsung_unavailable(fd);
+            return;
+        }
+        samsung_rpc(fd, !strcmp(path, "/refresh") ? "action" : "unpair", params, 4000, 0);
+    } else {
+        FILE *f = send_json_start(fd, "200 OK");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"unknown request\"}\n", f);
+            fclose(f);
+        }
+    }
+}
+
 /* One device's Touch screen: deviceId, remove/dryRun, and optional hardKeys
    (a patch of key choices) or resetKeys.
    codexactivity builds the screen from the device's commands (or removes

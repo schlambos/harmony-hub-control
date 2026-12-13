@@ -21,6 +21,7 @@ void render_androidtv_inputs_get(int fd, const struct request *req);
 void render_androidtv_inputs_set(int fd, const struct request *req);
 void render_androidtv_presets(int fd);
 void render_webos_proxy(int fd, const struct request *req, const char *method, const char *path);
+void render_samsung_proxy(int fd, const struct request *req, const char *method, const char *path);
 void read_ha_state_snapshot(
     long *out_version,
     int *out_stale,

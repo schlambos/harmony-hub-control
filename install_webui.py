@@ -299,10 +299,12 @@ BIN_DIR = "/data/codex/bin"
 # bundled_plugins.sh; this stamp (the MD5 of the package) says which one the hub has.
 BUNDLED_PLUGIN_STAMPS = ["/data/codex/plugins/bundled/com.melodious.webos.stamp",
                          "/data/codex/plugins/bundled/com.melodious.androidtv.stamp",
+                         "/data/codex/plugins/bundled/com.melodious.samsung.stamp",
                          "/data/codex/plugins/bundled/com.melodious.firetv.stamp",
                          "/data/codex/plugins/bundled/com.melodious.sonos.stamp"]
 BUNDLED_PLUGIN_PACKAGES = [PAYLOAD / "plugins" / "com.melodious.webos.mpk",
                            PAYLOAD / "plugins" / "com.melodious.androidtv.mpk",
+                           PAYLOAD / "plugins" / "com.melodious.samsung.mpk",
                            PAYLOAD / "plugins" / "com.melodious.firetv.mpk",
                            PAYLOAD / "plugins" / "com.melodious.sonos.mpk"]
 # Read-only scan; its VALUE is the parsed stdout, not its exit code. On a freshly
@@ -2486,6 +2488,10 @@ class Installer:
                 Candidate(
                     "/data/codex/plugins/bundled/com.melodious.androidtv.stamp", "644", "runtime",
                     local=PAYLOAD / "plugins" / "com.melodious.androidtv.stamp"
+                ),
+                Candidate(
+                    "/data/codex/plugins/bundled/com.melodious.samsung.stamp", "644", "runtime",
+                    local=PAYLOAD / "plugins" / "com.melodious.samsung.stamp"
                 ),
                 Candidate(
                     "/data/codex/plugins/bundled/com.melodious.firetv.stamp", "644", "runtime",

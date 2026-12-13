@@ -231,10 +231,11 @@ references and button overrides are untouched, so nobody re-pairs a TV.
 
 `com.melodious.webos`, `com.melodious.androidtv` and `com.melodious.firetv`
 ship inside a release and
-replace a legacy daemon (Fire TV never had one — it is new in 3.0);
-`com.melodious.sonos` ships the same way and replaces nothing (stock-config
-Sonos devices stay on the engine's own path; this plugin is how Melodious
-adds a new one). The installers and the app's hub update
+replace a legacy daemon (Fire TV never had one — it is new in 3.0).
+`com.melodious.samsung` (Samsung Tizen TVs, `docs/SAMSUNG_TV.md`) also ships
+inside a release but replaces nothing, as does `com.melodious.sonos`
+(stock-config Sonos devices stay on the engine's own path; this plugin is
+how Melodious adds a new one). The installers and the app's hub update
 install them, with these rules.
 
 - **Delivery.** The package is never kept on flash. The installer or the update

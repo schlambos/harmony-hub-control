@@ -132,6 +132,8 @@ data class HubDevice(
     /** A native LG webOS TV the hub drives directly over the LAN via codex_webos. */
     val isWebOsTv: Boolean get() = autoDetectedId.startsWith("melodious-webos-")
 
+    /** A Samsung Tizen TV the hub drives directly over the LAN (com.melodious.samsung plugin). */
+    val isSamsungTv: Boolean get() = autoDetectedId.startsWith("melodious-plugin-com.melodious.samsung:")
     /** An Amazon Fire TV the hub drives directly over the LAN via the com.melodious.firetv plugin (ADB + on-device helper). */
     val isFireTv: Boolean get() = autoDetectedId.startsWith("melodious-firetv-")
 
