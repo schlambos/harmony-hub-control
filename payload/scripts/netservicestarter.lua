@@ -871,9 +871,82 @@ local function ntpQueryRouted(ip)
   return seconds, err
 end
 
+-- Wording for a failed clock sync. One table: the main chunk is at Lua's
+-- limit of 200 locals.
+local syncWording = {resolvConf = "/etc/resolv.conf"}
+
+-- The nameservers in resolv.conf (the libc resolver reads the first three).
+function syncWording.resolvers()
+  local f = io.open(syncWording.resolvConf, "r")
+  if not f then
+    return {}
+  end
+  local text = f:read("*a") or ""
+  f:close()
+  local list = {}
+  for line in string.gmatch(text .. "\n", "([^\n]*)\n") do
+    local ip = string.match(line, "^%s*nameserver%s+(%d+%.%d+%.%d+%.%d+)")
+    if ip and #list < 3 then
+      list[#list + 1] = ip
+    end
+  end
+  return list
+end
+
+-- Why a name didn't resolve, in words that say what to look at (#551): no
+-- resolver at all, no route to it (the guard keeps a host route to each one
+-- while the cloud blocker is on), it didn't answer, or it answered no.
+function syncWording.dns(err)
+  local servers = syncWording.resolvers()
+  if #servers == 0 then
+    return "no DNS server in " .. syncWording.resolvConf
+  end
+  local who = (#servers == 1 and "the DNS server " or "the DNS servers ") .. table.concat(servers, ", ")
+  if not hasDefaultRoute() then
+    local routed = false
+    for _, server in ipairs(servers) do
+      if hasRouteTo(server) then
+        routed = true
+        break
+      end
+    end
+    if not routed then
+      return "no route to " .. who
+    end
+  end
+  local text = tostring(err or "no answer")
+  if text == "timeout" then
+    return who .. " did not answer (timeout)"
+  end
+  if string.find(string.lower(text), "refus", 1, true) then
+    return who .. " refused the lookup (" .. text .. ")"
+  end
+  return who .. " could not resolve it (" .. text .. ")"
+end
+
+-- Why an NTP query failed, once the server's name resolved.
+function syncWording.ntp(err)
+  local text = tostring(err)
+  if text == "timeout" then
+    return "no answer within 3 s (timeout)"
+  end
+  if text == "no saved gateway" then
+    return "no route to it (" .. text .. ")"
+  end
+  if string.find(string.lower(text), "refus", 1, true) then
+    return "refused (" .. text .. ")"
+  end
+  return text
+end
+
 local function syncClockOnce()
   for _, server in ipairs(ntpServers()) do
-    local ip = isIpv4(server) and server or socket.dns.toip(server, 10000)
+    local ip, dnsErr
+    if isIpv4(server) then
+      ip = server
+    else
+      ip, dnsErr = socket.dns.toip(server, 10000)
+    end
     if isIpv4(ip) then
       local seconds, err = ntpQueryRouted(ip)
       if seconds then
@@ -890,9 +963,9 @@ local function syncClockOnce()
         end
         return true
       end
-      log.notice("codex time sync:", server, ip, tostring(err))
+      log.notice("codex time sync: NTP server", server .. " (" .. ip .. "):", syncWording.ntp(err))
     else
-      log.notice("codex time sync: cannot resolve", server)
+      log.notice("codex time sync: cannot resolve", server .. ":", syncWording.dns(dnsErr))
     end
   end
   return false
