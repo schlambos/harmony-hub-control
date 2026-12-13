@@ -30,6 +30,8 @@
 #define MAP_LIST TEST_DIR "/MapList.json"
 #define AUTOMATION_CONFIG TEST_DIR "/AutomationConfig.json"
 #define PAIRING_MARKER_DIR TEST_DIR "/markers"
+#define REMOTES_CACHE_FILE TEST_DIR "/remotes-cache.txt"
+#define RF_PAIR_LOCK TEST_DIR "/rf-pair.lock"
 #define main codex_webui_main
 #include "../webui_test_unity.c"
 #undef main
@@ -460,6 +462,101 @@ static void test_b14(void) {
         exists(RESOURCE_BACKUP_DIR "/20200101_000001"), "");
 }
 
+/* One raw request; the whole response (headers included) in a malloc'd
+   string, so header checks can see them. handle_client runs in a child,
+   as status_of does. */
+static char *raw_request(const char *raw) {
+    int sv[2];
+    pid_t pid;
+    char *buf = malloc(1 << 16);
+    size_t len = 0;
+    if (!buf) return NULL;
+    buf[0] = 0;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return buf;
+    pid = fork();
+    if (pid == 0) {
+        close(sv[1]);
+        handle_client(sv[0]);
+        close(sv[0]);
+        _exit(0);
+    }
+    close(sv[0]);
+    send_all(sv[1], raw, strlen(raw));
+    shutdown(sv[1], SHUT_WR);
+    for (;;) {
+        ssize_t got;
+        if (len + 4096 >= (size_t)(1 << 16)) break;
+        got = read(sv[1], buf + len, 4096);
+        if (got <= 0) break;
+        len += (size_t)got;
+        buf[len] = 0;
+    }
+    close(sv[1]);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return buf;
+}
+
+/* Hub-stability sprint: reserved slots, Retry-After, the remotes cache, and
+   the per-route request deadlines. */
+static void test_hub_stability(void) {
+    struct request req;
+    char *resp;
+    char cache[512];
+
+    memset(&req, 0, sizeof(req));
+    strcpy(req.path, "/api/version");
+    check("health route is reserved-slot eligible", request_path_is_health(&req), req.path);
+    strcpy(req.path, "/api/state?version=0");
+    check("/api/state stays eligible with its query", request_path_is_health(&req), req.path);
+    strcpy(req.path, "/api/activity-save");
+    check("a save is not a health route", !request_path_is_health(&req), req.path);
+    check("an ordinary request gets the ordinary deadline",
+        request_deadline_seconds(&req) == REQUEST_DEADLINE_S, "");
+    strcpy(req.path, "/api/remotes/diagnostics?capture=1");
+    check("a diagnostics capture gets the long deadline",
+        request_deadline_seconds(&req) == 600, "");
+    strcpy(req.path, "/api/remote-pair");
+    check("a pairing window gets the longer deadline",
+        request_deadline_seconds(&req) == 300, "");
+
+    /* Over the general cap a save is turned away at once, with Retry-After,
+       while a health read still runs. webui_children is read by the child
+       handle_client forks here, exactly as main's children read it. */
+    webui_children = MAX_WEBUI_CHILDREN;
+    resp = raw_request("POST /api/activity-save HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Content-Type: application/json\r\nOrigin: http://hub.local:8080\r\n"
+        "Content-Length: 2\r\n\r\n{}");
+    check("over the general cap a save gets 503", resp && strstr(resp, " 503 ") != NULL,
+        resp ? resp : "no response");
+    check("and the 503 carries Retry-After", resp && strstr(resp, "Retry-After:") != NULL,
+        resp ? resp : "no response");
+    free(resp);
+    check("over the general cap a health read still runs",
+        do_request("GET", "/api/version", NULL, NULL, NULL) == 200, "");
+    webui_children = 0;
+
+    /* No hal is listening in this harness, which is the first-read-after-
+       boot shape: 502 with nothing cached, 200 (marked cached) from a fresh
+       cached list, 502 again once the cache is stale. */
+    unlink(REMOTES_CACHE_FILE);
+    check("/api/remotes with no hal and no cache is 502",
+        do_request("GET", "/api/remotes", NULL, NULL, NULL) == 502, "");
+    snprintf(cache, sizeof(cache), "%ld\n{\"id\":1,\"code\":200,\"data\":{}}",
+        (long)time(NULL));
+    put(REMOTES_CACHE_FILE, cache);
+    resp = raw_request("GET /api/remotes HTTP/1.1\r\nHost: hub.local:8080\r\n\r\n");
+    check("/api/remotes serves the cached list while hal is unreachable",
+        resp && strstr(resp, " 200 ") != NULL && strstr(resp, "\"cached\":true") != NULL,
+        resp ? resp : "no response");
+    free(resp);
+    snprintf(cache, sizeof(cache), "%ld\n{\"id\":1,\"code\":200,\"data\":{}}",
+        (long)time(NULL) - REMOTES_CACHE_MAX_AGE_S - 1);
+    put(REMOTES_CACHE_FILE, cache);
+    check("/api/remotes does not serve a stale cached list",
+        do_request("GET", "/api/remotes", NULL, NULL, NULL) == 502, "");
+    unlink(REMOTES_CACHE_FILE);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     mkdir(TEST_DIR, 0755);
@@ -478,6 +575,7 @@ int main(void) {
     test_b6_wire();
     test_b15();
     test_b14();
+    test_hub_stability();
 
     if (failures) {
         printf("FAIL webui-security (%d of %d)\n", failures, checks);

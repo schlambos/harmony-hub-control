@@ -4,6 +4,17 @@
 #include "config_paths.h"
 
 #define OFFLINE_WRITER_NO_ANSWER (-2)
+/* How long one request may queue for the writer lock, and how long it then
+   waits for the plugin's answer. A queued request that gives up frees its
+   web child at once; one that waited out a whole second transaction behind
+   the lock held a child for two minutes and pushed the hub over its child
+   cap (503 "hub busy" for everything else). Reads that only list state get
+   the shorter pair: failing fast with a 503 a poller retries beats holding
+   a slot for two minutes to answer a list. */
+#define OFFLINE_WRITER_LOCK_WAIT_MS 20000
+#define OFFLINE_WRITER_ANSWER_WAIT_MS 120000
+#define OFFLINE_WRITER_READ_LOCK_WAIT_MS 5000
+#define OFFLINE_WRITER_READ_ANSWER_WAIT_MS 30000
 #define SEND_OK 0
 #define SEND_REFUSED 1
 #define SEND_BT_FAILED 2
@@ -51,6 +62,19 @@ int offline_writer_request_sized(
     size_t max_response,
     char *msg,
     size_t msg_len
+);
+/* offline_writer_request_sized with its own lock and answer budgets. */
+int offline_writer_request_timed(
+    const char *request,
+    size_t request_len,
+    const char *request_id,
+    char *reply,
+    size_t reply_len,
+    size_t max_response,
+    char *msg,
+    size_t msg_len,
+    int lock_wait_ms,
+    int answer_wait_ms
 );
 int offline_writer_request_locked(
     const char *request,

@@ -269,6 +269,24 @@
    staying well above what the web app, desktop, Android and Home
    Assistant open at once. Over the cap the server answers 503. */
 #define MAX_WEBUI_CHILDREN 8
+/* Of those children the last two are reserved for health and status reads
+   (the hub's own page, /api/version, /api/config-ready, /api/system-status,
+   /api/state): a non-health request that finds the general cap taken is
+   answered 503 at once, so one slow save or reload cannot take the server
+   that answers "is the hub alive" down with it. */
+#define WEBUI_GENERAL_CHILDREN 6
+/* A client that sends nothing, or stops reading, holds its child for at most
+   this long on the way in or out, and REQUEST_READ_DEADLINE_S for the whole
+   request (a client trickling a byte at a time included). handle_client
+   re-arms the deadline per route once the request is read. */
+#define CLIENT_RECV_TIMEOUT_S 15
+#define CLIENT_SEND_TIMEOUT_S 30
+#define REQUEST_READ_DEADLINE_S 20
+#define REQUEST_DEADLINE_S 240
+#define REQUEST_LONG_DEADLINE_S 900
+/* Every 503 carries this Retry-After, so a polling client backs off instead
+   of hammering a hub that has just said it is busy. */
+#define WEBUI_RETRY_AFTER_S "5"
 #define MAX_RESOURCE_FILE (2 * 1024 * 1024)
 #define MAX_DEVICE_SETTINGS 16384
 #define MAX_HA_DEVICE_SET (256 * 1024)

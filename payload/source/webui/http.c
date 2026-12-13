@@ -112,11 +112,15 @@ int content_length(const char *headers) {
     return 0;
 }
 
+static int status_is_503(const char *status) {
+    return status != NULL && strncmp(status, "503", 3) == 0;
+}
+
 void send_text(int fd, const char *status, const char *body) {
     char hdr[256];
     snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        status);
+        "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n%s\r\n",
+        status, status_is_503(status) ? "Retry-After: " WEBUI_RETRY_AFTER_S "\r\n" : "");
     send(fd, hdr, strlen(hdr), 0);
     send(fd, body, strlen(body), 0);
 }
@@ -243,8 +247,8 @@ FILE *send_json_start(int fd, const char *status) {
     char hdr[256];
     FILE *f;
     snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        status);
+        "HTTP/1.1 %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n%s\r\n",
+        status, status_is_503(status) ? "Retry-After: " WEBUI_RETRY_AFTER_S "\r\n" : "");
     send(fd, hdr, strlen(hdr), 0);
     f = fdopen(dup(fd), "w");
     return f;

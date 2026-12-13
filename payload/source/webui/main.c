@@ -15,9 +15,69 @@
 #include "routes_tv_lan.h"
 #include "sysconfig.h"
 
+/* The last two request slots are for staying reachable, not for work: while
+   the general cap is taken, only these routes start. The shell and its assets
+   are on it so an app can still open against a hub whose writer is busy. */
+static int request_path_is_health(const struct request *req) {
+    static const char *const health[] = {
+        "/", "/index.html",
+        "/assets/harmony-shell.css", "/assets/harmony-shell.js",
+        "/assets/activity-ui.css", "/assets/activity-ui.js",
+        "/api/version", "/api/config-ready", "/api/system-status",
+        "/api/update-status", "/api/activity-state", NULL
+    };
+    int i;
+    for (i = 0; health[i] != NULL; i++) {
+        if (strcmp(req->path, health[i]) == 0) return 1;
+    }
+    return strncmp(req->path, "/api/state", 10) == 0 &&
+        (req->path[10] == 0 || req->path[10] == '?');
+}
+
+/* How long this request may run before its child is ended. Long enough for
+   the route it is: an import, a remote-diagnostics capture or a pairing
+   window outlast the ordinary budget on purpose. */
+static int request_deadline_seconds(const struct request *req) {
+    if (request_is_import_route(req)) return REQUEST_LONG_DEADLINE_S;
+    if (path_is(req->path, "/api/remotes/diagnostics")) return 600;
+    if (strcmp(req->path, "/api/remote-pair") == 0) return 300;
+    return REQUEST_DEADLINE_S;
+}
+
+/* Only the forked request child arms these (main sets the flag): a child
+   still serving a request when its deadline passes exits, flock and all, so
+   a trickling or vanished client cannot keep a slot forever. */
+static int request_deadline_armed = 0;
+
+static void request_deadline_handler(int signo) {
+    (void)signo;
+    _exit(0);
+}
+
+static void arm_request_deadline(int seconds) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = request_deadline_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGALRM, &sa, NULL);
+    request_deadline_armed = 1;
+    alarm((unsigned int)seconds);
+}
+
+static volatile sig_atomic_t webui_children;
+
 static void handle_client(int client) {
     struct request req;
+    struct timeval tv;
     int switch2_loopback, webos_loopback, bt_loopback;
+    /* A client that sends nothing, or stops reading, holds this child for at
+       most the socket timeouts (and, in a request child, the read deadline
+       armed by main) instead of forever. */
+    tv.tv_sec = CLIENT_RECV_TIMEOUT_S;
+    tv.tv_usec = 0;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    tv.tv_sec = CLIENT_SEND_TIMEOUT_S;
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     int read_rc = read_request(client, &req);
     if (read_rc == -2) {
         send_text(client, "414 URI Too Long", "uri too long\n");
@@ -28,6 +88,16 @@ static void handle_client(int client) {
         free_request(&req);
         return;
     }
+    /* Over the general cap only health routes run: this child was forked
+       because the parent still had a reserved slot, and handing it back with
+       a busy answer is what keeps that slot reserved. webui_children is the
+       count before this child (the parent counts itself after the fork). */
+    if (!request_path_is_health(&req) && webui_children >= WEBUI_GENERAL_CHILDREN) {
+        send_text(client, "503 Service Unavailable", "hub busy, try again\n");
+        free_request(&req);
+        return;
+    }
+    if (request_deadline_armed) alarm((unsigned int)request_deadline_seconds(&req));
     /* Local Harmony engine (ipmanager.lua on 127.0.0.1) posts Switch 2 wake,
        LG webOS and hub Bluetooth keyboard commands without Web UI Basic Auth
        headers. */
@@ -358,8 +428,8 @@ static void handle_client(int client) {
     free_request(&req);
 }
 
-/* Live request children, capped at MAX_WEBUI_CHILDREN (B6). */
-static volatile sig_atomic_t webui_children = 0;
+/* Live request children, capped at MAX_WEBUI_CHILDREN (B6); counted by the
+   parent, read by each child for the reserved-slot rule in handle_client. */
 
 static int webui_child_slot_available(void) {
     return webui_children < MAX_WEBUI_CHILDREN;
@@ -525,6 +595,7 @@ int main(int argc, char **argv) {
             if (pid == 0) {
                 sigprocmask(SIG_SETMASK, &prev_mask, NULL);
                 close(fd);
+                arm_request_deadline(REQUEST_READ_DEADLINE_S);
                 handle_client(client);
                 close(client);
                 _exit(0);

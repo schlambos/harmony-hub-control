@@ -106,22 +106,53 @@ local function writeFileAtomic(path, data)
   return true
 end
 
-local function melodiousOff()
-  local f = io.open(MELODIOUS_OFF_FILE, "r")
-  if not f then
-    return false
+-- One read of each mode file per worker pass. A pass asks for both answers
+-- several times (the loop condition, the readiness publish, each checkAuto
+-- gate), and each ask used to reopen the files: 9 opens in an idle pass,
+-- every 500 ms, on the engine task the hub's own requests share. Neither
+-- file changes except by someone editing it, and the next pass sees the
+-- edit. The cache is consulted only inside a worker pass: melodiousOff(true)
+-- starts a pass, melodiousOff("end") ends it at the sleep, and every other
+-- caller (discover/start/monitor entry points, and any call while no pass
+-- is running) reads the files afresh, exactly as before this cache. One
+-- local pair for both, in a closure: the chunk is at Lua's local limit.
+local melodiousOff, blockerActive = (function()
+  local pass, offPass, offValue, activePass, activeValue = 0, -1, false, -1, false
+  local inPass = false
+  local function off(mode)
+    if mode == true then
+      pass = pass + 1
+      inPass = true
+    elseif mode == "end" then
+      inPass = false
+      return offValue
+    end
+    if inPass and offPass == pass then
+      return offValue
+    end
+    local f = io.open(MELODIOUS_OFF_FILE, "r")
+    offValue = f ~= nil
+    if f then
+      f:close()
+    end
+    offPass = pass
+    return offValue
   end
-  f:close()
-  return true
-end
-
-local function blockerActive()
-  if melodiousOff() then
-    return false
+  local function active()
+    if inPass and activePass == pass then
+      return activeValue
+    end
+    if off() then
+      activeValue = false
+    else
+      local value = readFile(CLOUD_BLOCKER_FILE)
+      activeValue = value ~= nil and string.match(value, "^%s*1[%s]*$") ~= nil
+    end
+    activePass = pass
+    return activeValue
   end
-  local value = readFile(CLOUD_BLOCKER_FILE)
-  return value ~= nil and string.match(value, "^%s*1[%s]*$") ~= nil
-end
+  return off, active
+end)()
 
 local function nextToken()
   tokenCounter = tokenCounter + 1
@@ -252,13 +283,95 @@ end
 -- Declared here so the activity save can drop icons no activity uses any more.
 local remoteImages = {}
 
+-- system.sendMessage has no timeout, and harmonyengine answers config_new
+-- only after its whole reload. That reload waits on hal with no timeout of
+-- its own (hid.setdevice for a keyboard device, the LED): a hal that is slow
+-- or gone (a dropped Bluetooth link, a restart) parked the engine's main task
+-- and, behind it, this worker, for good. Every later writer request then
+-- waited out codex_webui's two minutes and its request children filled up:
+-- the hub answered "busy" until it was rebooted. So every reload goes out from
+-- a helper task and is waited for by the clock.
+--   One helper may be outstanding. While it is, a new reload is refused at
+--   once (the caller rolls its files back, as for any rejected reload), the
+--   worker skips its own repairs and refuses changes with a plain "try
+--   again", and keeps answering reads.
+--   A reload that was given up on, or refused, leaves the engine behind the
+--   files: when the helper comes back the worker asks for one full load.
+local engineReload = {
+  -- Longer than any reload measured on a hub, shorter than codex_webui's
+  -- 120 s for the whole transaction with the save and the rollback around it.
+  waitMs = 90000,
+  waitSteps = 900,
+  helper = nil,
+  behind = false
+}
+
+function engineReload.busy()
+  if engineReload.helper and system.taskStatus(engineReload.helper) ~= "dead" then
+    return true
+  end
+  engineReload.helper = nil
+  return false
+end
+
+-- In place of system.sendMessage("config_new", ...): the same answer, or
+-- false when the engine did not finish within waitMs or is still inside an
+-- earlier reload. Raises what sendMessage raised.
+function engineReload.send(message, names)
+  if type(system.addTask) ~= "function" or type(system.blockingSleep) ~= "function" or
+      type(system.taskStatus) ~= "function" then
+    return system.sendMessage(message, names)
+  end
+  if engineReload.busy() then
+    engineReload.behind = true
+    return false
+  end
+  local state = {done = false}
+  local helper = system.addTask("codexactivity-reload", function()
+    local ok, result = pcall(system.sendMessage, message, names)
+    state.ok, state.result, state.done = ok, result, true
+  end)
+  if not helper then
+    return system.sendMessage(message, names)
+  end
+  local started = nowMillis()
+  local steps = 0
+  while not state.done do
+    local now = nowMillis()
+    if steps >= engineReload.waitSteps or
+        (started and now and now - started >= engineReload.waitMs) then
+      engineReload.helper = helper
+      engineReload.behind = true
+      log.notice("codexactivity: the engine has not finished a reload after",
+        tostring(started and now and (now - started) or "?"), "ms; not waiting for it")
+      return false
+    end
+    steps = steps + 1
+    system.blockingSleep(100)
+  end
+  if not state.ok then
+    error(state.result, 0)
+  end
+  return state.result
+end
+
+-- Once the engine is back from a reload the worker gave up on: true, once,
+-- so the caller asks for the full load that brings it level with the files.
+function engineReload.caughtUp()
+  if not engineReload.behind or engineReload.busy() then
+    return false
+  end
+  engineReload.behind = false
+  return true
+end
+
 local function reloadActivityEngine()
   if not system.isMessageRegistered("config_new") then
     return nil, "Harmony activity engine reload handler is unavailable"
   end
   local names = needFullEngineLoad and "all" or
     {"ActivityList", "FunctionList", "MapList"}
-  local ok, result = pcall(system.sendMessage, "config_new", names)
+  local ok, result = pcall(engineReload.send, "config_new", names)
   if not ok or result ~= true then
     return nil, "Harmony activity engine rejected the local resource reload"
   end
@@ -1531,10 +1644,10 @@ local function commitDeviceSettings(request)
       error = saveError
     }
   end
-  local sent, reloaded = pcall(system.sendMessage, "config_new", {"DeviceList"})
+  local sent, reloaded = pcall(engineReload.send, "config_new", {"DeviceList"})
   if not sent or reloaded ~= true then
     local restored = saveDeviceListText(oldText, old.resource, old.etag, old.hetag)
-    pcall(system.sendMessage, "config_new", {"DeviceList"})
+    pcall(engineReload.send, "config_new", {"DeviceList"})
     return {
       ok = false,
       localOnly = true,
@@ -2442,10 +2555,10 @@ local function commitDeviceScreen(request)
     local restored = saveResource("MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag)
     return {ok = false, localOnly = true, rolledBack = restored and true or false, error = saveError}
   end
-  local sent, reloaded = pcall(system.sendMessage, "config_new", {"MapList"})
+  local sent, reloaded = pcall(engineReload.send, "config_new", {"MapList"})
   if not sent or reloaded ~= true then
     local restored = saveResource("MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag)
-    pcall(system.sendMessage, "config_new", {"MapList"})
+    pcall(engineReload.send, "config_new", {"MapList"})
     return {
       ok = false,
       localOnly = true,
@@ -5696,10 +5809,10 @@ local function commitHaDevices(request, family)
   if mapsChanged then
     reload[#reload + 1] = "MapList"
   end
-  local sent, reloaded = pcall(system.sendMessage, "config_new", reload)
+  local sent, reloaded = pcall(engineReload.send, "config_new", reload)
   if not sent or reloaded ~= true then
     local restored = restore()
-    pcall(system.sendMessage, "config_new", reload)
+    pcall(engineReload.send, "config_new", reload)
     return {
       ok = false,
       localOnly = true,
@@ -6503,10 +6616,10 @@ function remoteMapRepair.run(request, options)
   end
 
   local reloadArg = needFullEngineLoad and "all" or {"MapList"}
-  local sent, reloaded = pcall(system.sendMessage, "config_new", reloadArg)
+  local sent, reloaded = pcall(engineReload.send, "config_new", reloadArg)
   if not sent or reloaded ~= true then
     local restored = saveResource("MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag, mapText)
-    pcall(system.sendMessage, "config_new", {"MapList"})
+    pcall(engineReload.send, "config_new", {"MapList"})
     return {
       ok = false,
       localOnly = true,
@@ -6750,7 +6863,7 @@ local function reloadRequestedResources()
   elseif #names == 0 then
     names = {"DeviceList", "ProtocolList"}
   end
-  local ok, result = pcall(system.sendMessage, "config_new", names)
+  local ok, result = pcall(engineReload.send, "config_new", names)
   if not ok or result ~= true then
     -- log.warning writes a ~275 KB crash log on this engine and this path can
     -- retry every cooldown window while DeviceList reload stays queued.
@@ -6907,7 +7020,8 @@ function configReady.state()
   if blockerActive() and not configReady.blankHubChecked then
     return false, "blank-hub-check"
   end
-  if needFullEngineLoad or readFile(RESOURCE_RELOAD_FLAG) then
+  if needFullEngineLoad or engineReload.behind or engineReload.busy() or
+      readFile(RESOURCE_RELOAD_FLAG) then
     return false, "reload-pending"
   end
   return true, "ready"
@@ -6974,8 +7088,53 @@ function configReady.clear()
   configReady.written = nil
 end
 
+-- The operations that change nothing: answered even while the engine is
+-- still inside a reload.
+configReady.readOnlyOps = {
+  ListAutomationDevices = true, Status = true, TrackedState = true,
+  RemoteImages = true, Favorites = true, SimulateGesture = true,
+  GestureWarnings = true
+}
+
+-- Take the waiting request, if there is one. The rename is the pickup:
+-- codex_webui gives a request that nobody picked up back to its caller with a
+-- "try again" by unlinking the file, and exactly one of the two can win.
+-- (Read first, then remove, let both win: the caller was told nothing had
+-- happened while the change went ahead.)
+function configReady.takeRequest()
+  local taken = REQUEST_FILE .. ".taken"
+  if not os.rename(REQUEST_FILE, taken) then
+    return nil
+  end
+  local raw = readFile(taken)
+  os.remove(taken)
+  return raw
+end
+
+-- While the engine is inside a reload the worker gave up on, a change could
+-- only be saved and rolled straight back. Say so before touching the flash.
+function configReady.refusedWhileReloading(raw)
+  if not engineReload.busy() then
+    return nil
+  end
+  local ok, request = pcall(json.decode, raw)
+  if not ok or type(request) ~= "table" or configReady.readOnlyOps[request.op] then
+    return nil
+  end
+  return {
+    ok = false,
+    localOnly = true,
+    busy = true,
+    id = tostring(request.id or ""),
+    error = "The hub is still loading its last change. Nothing was saved: try again in a minute."
+  }
+end
+
 local function workerLoop()
-  os.remove(REQUEST_FILE)
+  -- A request already waiting is answered, not thrown away: its caller in
+  -- codex_webui is still holding the writer lock for it, and used to wait out
+  -- its whole two minutes for an answer that could never come (every boot,
+  -- for whichever app asked first).
   os.remove(RESPONSE_FILE)
   local loopErrors = {}
   local function reportLoopStep(key, label, ok, err)
@@ -6991,7 +7150,7 @@ local function workerLoop()
       loopErrors[key] = nil
     end
   end
-  while not stopRequested and not melodiousOff() do
+  while not stopRequested and not melodiousOff(true) do
     local seeded, seedError = pcall(seedBlankHub)
     reportLoopStep("seedBlankHub", "codexactivity blank hub setup failed:", seeded, seedError)
     -- Once the check has started it never runs again this boot, so a failure
@@ -7005,15 +7164,27 @@ local function workerLoop()
     -- pass cleans the leftover AutomationConfig binding for that button
     -- (checkAuto keys off the new config revision), so the save's new
     -- assignment wins and a clear cannot resurrect an old binding.
-    do local ok, err = pcall(HA_FAMILY.oneAction.checkAuto); reportLoopStep("haOneActionAuto", "codexactivity HA repair:", ok, err) end
-    local cleaned, cleanError = pcall(remoteMapRepair.homeControlAutomation.checkAuto)
-    reportLoopStep("homeControlAuto", "codexactivity home-control AutomationConfig repair failed:", cleaned, cleanError)
-    local repaired, repairError = pcall(remoteMapRepair.checkAuto)
-    reportLoopStep("remoteMapAuto", "codexactivity remote map repair failed:", repaired, repairError)
-    local raw = readFile(REQUEST_FILE)
+    -- While the engine is still inside a reload (engineReload), every repair
+    -- below would save, be refused its reload and roll back, on every pass.
+    -- They wait; requests are still answered.
+    local engineBusy = engineReload.busy()
+    if engineReload.caughtUp() then
+      needFullEngineLoad = true
+      log.notice("codexactivity: the engine is back from its reload; asking it for a full load")
+    end
+    if not engineBusy then
+      do local ok, err = pcall(HA_FAMILY.oneAction.checkAuto); reportLoopStep("haOneActionAuto", "codexactivity HA repair:", ok, err) end
+      local cleaned, cleanError = pcall(remoteMapRepair.homeControlAutomation.checkAuto)
+      reportLoopStep("homeControlAuto", "codexactivity home-control AutomationConfig repair failed:", cleaned, cleanError)
+      local repaired, repairError = pcall(remoteMapRepair.checkAuto)
+      reportLoopStep("remoteMapAuto", "codexactivity remote map repair failed:", repaired, repairError)
+    end
+    local raw = configReady.takeRequest()
     if raw then
-      os.remove(REQUEST_FILE)
-      local ok, response = pcall(processRequest, raw)
+      local ok, response = true, configReady.refusedWhileReloading(raw)
+      if not response then
+        ok, response = pcall(processRequest, raw)
+      end
       if not ok then
         response = {
           ok = false,
@@ -7028,21 +7199,25 @@ local function workerLoop()
         reportLoopStep("responseWrite", "codexactivity response failed:", wrote, writeError)
       end
     end
-    local reloaded, reloadError = pcall(reloadRequestedResources)
-    reportLoopStep("resourceReload", "codexactivity resource reload failed:", reloaded, reloadError)
-    local hueOk, hueError = pcall(configReady.initializeHue)
-    reportLoopStep("hueInit", "codexactivity Hue initialization failed:", hueOk, hueError)
-    -- After the Hue plugin's re-discovery has had its pass: a bridge that
-    -- still reports a removed light puts it straight back into
-    -- AutomationConfig and LIGHTS, and this sweep removes it again (#504).
-    -- With no ignored devices recorded it is one small file read.
-    local sweptIgnored, sweepError = pcall(remoteMapRepair.automationDevices.checkIgnored)
-    reportLoopStep("hueIgnored", "codexactivity ignored home-control device sweep failed:", sweptIgnored, sweepError)
-    local checked, checkError = pcall(remoteMapRepair.checkDeviceMaps)
-    reportLoopStep("deviceMaps", "codexactivity device map check failed:", checked, checkError)
+    if not engineReload.busy() then
+      local reloaded, reloadError = pcall(reloadRequestedResources)
+      reportLoopStep("resourceReload", "codexactivity resource reload failed:", reloaded, reloadError)
+      local hueOk, hueError = pcall(configReady.initializeHue)
+      reportLoopStep("hueInit", "codexactivity Hue initialization failed:", hueOk, hueError)
+      -- After the Hue plugin's re-discovery has had its pass: a bridge that
+      -- still reports a removed light puts it straight back into
+      -- AutomationConfig and LIGHTS, and this sweep removes it again (#504).
+      -- With no ignored devices recorded it is one small file read.
+      local sweptIgnored, sweepError = pcall(remoteMapRepair.automationDevices.checkIgnored)
+      reportLoopStep("hueIgnored", "codexactivity ignored home-control device sweep failed:", sweptIgnored, sweepError)
+      local checked, checkError = pcall(remoteMapRepair.checkDeviceMaps)
+      reportLoopStep("deviceMaps", "codexactivity device map check failed:", checked, checkError)
+    end
+    melodiousOff("end")
     system.sleep(configReady.pollIntervalMs)
   end
   -- A stopped worker answers no reloads: imports must not read it as ready.
+  melodiousOff("end")
   configReady.clear()
   workerTask = nil
 end
@@ -7718,11 +7893,11 @@ function remoteMapRepair.homeControlAutomation.run()
       oldConfig.etag, oldConfig.hetag, acText)
     return {ok = false, localOnly = true, rolledBack = restored and true or false, error = saveErr}
   end
-  local sent, reloaded = pcall(system.sendMessage, "config_new", {"AutomationConfig"})
+  local sent, reloaded = pcall(engineReload.send, "config_new", {"AutomationConfig"})
   if not sent or reloaded ~= true then
     local restored = saveResource("AutomationConfig", oldConfig.resource,
       oldConfig.etag, oldConfig.hetag, acText)
-    pcall(system.sendMessage, "config_new", {"AutomationConfig"})
+    pcall(engineReload.send, "config_new", {"AutomationConfig"})
     return {ok = false, localOnly = true, rolledBack = restored and true or false,
       error = "Harmony engine rejected the AutomationConfig reload"}
   end
@@ -9208,7 +9383,7 @@ function remoteMapRepair.automationDevices.remove(request)
       "AutomationConfig", oldConfig.resource, oldConfig.etag, oldConfig.hetag, configText)
     local mapsOk = not mapsChanged or saveResource(
       "MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag, mapText)
-    pcall(system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+    pcall(engineReload.send, "config_new", {"AutomationConfig", "MapList"})
     restoreIgnored()
     digest.configVersion = previousConfigVersion
     pcall(function()
@@ -9240,7 +9415,7 @@ function remoteMapRepair.automationDevices.remove(request)
     }
   end
   local sent, reloaded = pcall(
-    system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+    engineReload.send, "config_new", {"AutomationConfig", "MapList"})
   if not sent or reloaded ~= true then
     local restored = restore()
     return {
@@ -9489,7 +9664,7 @@ function remoteMapRepair.automationDevices.restore(request)
   local function restoreResources()
     local configOk = saveResource(
       "AutomationConfig", oldConfig.resource, oldConfig.etag, oldConfig.hetag, configText)
-    pcall(system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+    pcall(engineReload.send, "config_new", {"AutomationConfig", "MapList"})
     restoreIgnored()
     digest.configVersion = previousConfigVersion
     pcall(function()
@@ -9527,7 +9702,7 @@ function remoteMapRepair.automationDevices.restore(request)
     }
   end
   local sent, reloaded = pcall(
-    system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+    engineReload.send, "config_new", {"AutomationConfig", "MapList"})
   if not sent or reloaded ~= true then
     local restored = restoreResources()
     return {
@@ -9660,7 +9835,7 @@ function remoteMapRepair.automationDevices.checkIgnored()
       "AutomationConfig", oldConfig.resource, oldConfig.etag, oldConfig.hetag, configText)
     local mapsOk = not mapsChanged or saveResource(
       "MapList", oldMaps.resource, oldMaps.etag, oldMaps.hetag, mapText)
-    pcall(system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+    pcall(engineReload.send, "config_new", {"AutomationConfig", "MapList"})
     digest.configVersion = previousConfigVersion
     pcall(function()
       digest:saveStateDigest()
@@ -9697,7 +9872,7 @@ function remoteMapRepair.automationDevices.checkIgnored()
     end
   end
   local sent, reloaded = pcall(
-    system.sendMessage, "config_new", {"AutomationConfig", "MapList"})
+    engineReload.send, "config_new", {"AutomationConfig", "MapList"})
   if not sent or reloaded ~= true then
     return fail("Harmony engine rejected the home-control device reload", restore())
   end
@@ -10443,9 +10618,9 @@ end
     local function rb() return saveDeviceListText(old, snap.resource, snap.etag, snap.hetag) and true or false end
     if not saved then return stale and fail(sErr, nil, true) or fail(sErr, rb()) end
     local arg = needFullEngineLoad and "all" or {"DeviceList"}
-    local sent, rel = pcall(system.sendMessage, "config_new", arg)
+    local sent, rel = pcall(engineReload.send, "config_new", arg)
     if not sent or rel ~= true then
-      local r = rb(); pcall(system.sendMessage, "config_new", {"DeviceList"}); return fail("reload rejected", r)
+      local r = rb(); pcall(engineReload.send, "config_new", {"DeviceList"}); return fail("reload rejected", r)
     end
     if arg == "all" then needFullEngineLoad = false end
     local ready = publishLocalRevision()
