@@ -202,6 +202,9 @@ $FlashMarginPercent = 10
 $FlashSettleReads = 3
 $FlashSettleSeconds = 2
 $NoSpaceText = "No space left on device"
+# A rollback restore that runs out of flash removes the new copy first and
+# tries again this many times (a pause for the erase blocks in between).
+$RestoreAttempts = 3
 
 # What harmony-hub-root leaves behind. Its dropbearmulti is our Dropbear
 # ($DropbearBuilds), and its staging folders hold about 0.5 MB of base64
@@ -320,6 +323,14 @@ function Test-HubCopyCurrent([string]$Dest, [string]$Have, [string]$Want) {
     if (-not (($DropbearBuilds.Keys -ccontains $Have) -and ($DropbearBuilds.Keys -ccontains $Want))) { return $false }
     return $DropbearBuilds[$Have] -ceq $DropbearBuilds[$Want]
 }
+# Files a process has open right now: the program a process runs
+# (/proc/<pid>/exe) and the script a shell is reading (/proc/<pid>/fd).
+# Replacing such a file does not give its old copy's flash back until that
+# process stops (rc4 hub-VM gate). Read-only; ':'. Same command as
+# HELD_OPEN_SCAN in install_webui.py.
+$HeldOpenScan = @'
+for e in /proc/[0-9]*/exe /proc/[0-9]*/fd/*; do ls -l "$e" 2>/dev/null; done | awk '{ n = index($0, " -> "); if (n) print "held_open path=" substr($0, n + 4) }'; :
+'@
 # The hub's ls has no -R; a root-tool stage holds files and a chunks/ folder.
 # Same command as ROOT_TOOL_SCAN in install_webui.py.
 $RootToolScan = @'
@@ -1731,6 +1742,9 @@ $FlashWritten = 0
 $FlashRequired = 0
 $FlashReleased = 0
 $FlashNote = ""
+# Files a running process has open ($HeldOpenScan): replacing one keeps its
+# old copy's flash until that process stops.
+$HeldOpenPaths = [System.Collections.ArrayList]::new()
 # Capacity plan chosen by Build-Plans (Set-InstallPlan): the normal
 # two-phase commit, or the sequential low-flash install (#411).
 $InstallMode = "two-phase"
@@ -2907,6 +2921,23 @@ function Get-ExtenderPackage() {
     }
 }
 
+function Get-HeldOpenFiles() {
+    # Which destinations a running process has open ($HeldOpenScan). Read-only.
+    # A scan that cannot answer leaves the list empty, which is the old
+    # behaviour; the install still measures free flash before every file and
+    # its rollback no longer depends on it (see Restore-ChangedItem).
+    $HeldOpenPaths.Clear()
+    $r = Invoke-RemoteRc $HeldOpenScan $null 60000
+    if ($r.Code -ne 0) { return }
+    $dests = @($Candidates | ForEach-Object { $_.Dest })
+    foreach ($line in ($r.Out -split "`n")) {
+        if ($line.Trim() -cmatch '^held_open path=(/\S*)$' -and ($dests -ccontains $Matches[1])) {
+            $HeldOpenPaths.Add($Matches[1]) | Out-Null
+        }
+    }
+    foreach ($dest in @($HeldOpenPaths | Sort-Object)) { KV "held_open dest=$dest" }
+}
+
 function Test-RootToolDropbearRemovable() {
     # True when the root tool's Dropbear is a separate copy that SSH no longer
     # uses and phase 1 won't link.
@@ -3026,8 +3057,13 @@ function Set-SequentialPlan([long]$AvailAtStart) {
         $tier2Ok = ($cand.Action -eq "replace")
         $need2 = $need1
         if ($tier2Ok) { $need2 = [Math]::Max(0, $newCost - $oldFlash) + (Get-FlashMargin $newCost) }
+        # A replaced file a running process has open keeps its old copy's
+        # flash after a tier-1 rename, until that process stops: no credit
+        # there (see install_webui.py). Tier 2 stops it and gets the credit.
+        $credit = $oldFlash
         if ($cursor -ge $need1) {
             $need = $need1
+            if ($HeldOpenPaths -ccontains $cand.Dest) { $credit = 0 }
         } elseif ($tier2Ok -and $cursor -ge $need2) {
             $script:SeqTier2 += $cand.Dest
             $need = $need2
@@ -3037,8 +3073,8 @@ function Set-SequentialPlan([long]$AvailAtStart) {
             if ($tier2Ok) { $script:SeqTier2 += $cand.Dest }
         }
         $script:SeqRequired = [Math]::Max($SeqRequired, $need - $netBefore)
-        $netBefore += $oldFlash - $newCost
-        $cursor += $oldFlash - $newCost
+        $netBefore += $credit - $newCost
+        $cursor += $credit - $newCost
     }
 }
 
@@ -3415,6 +3451,9 @@ function Add-RollbackCopies() {
             if ($last -cnotmatch $md5Re) { throw "rollback copy verification failed for $($cand.Dest)" }
             $digest = ($last -split "  ", 2)[0]
             if ($digest -cne $state["md5"]) { throw "rollback copy verification failed for $($cand.Dest)" }
+            $oldFlash = [long][Math]::Floor($cand.FlashBytes * [long]$state["size"] / [Math]::Max($cand.Bytes, 1))
+            $newCost = [long]$cand.FlashBytes
+            if ($cand.LinkSource) { $newCost = [long]0 }
             $Changed.Add(@{
                 Dest = $cand.Dest
                 Mode = $state["mode"]
@@ -3422,6 +3461,9 @@ function Add-RollbackCopies() {
                 Rb = $rb
                 WasAbsent = $false
                 Done = $false
+                # Flash a rollback gives back minus what it needs: restores
+                # run biggest gain first (Invoke-Rollback).
+                FlashDelta = [long]($newCost - $oldFlash)
             }) | Out-Null
             $shown = $state['md5']
             if ($cand.Sensitive) { $shown = "<hidden>" }
@@ -3434,6 +3476,7 @@ function Add-RollbackCopies() {
                 Rb = ""
                 WasAbsent = $true
                 Done = $false
+                FlashDelta = [long]($(if ($cand.LinkSource) { 0 } else { $cand.FlashBytes }))
             }) | Out-Null
         }
     }
@@ -3822,6 +3865,41 @@ function Test-Installed() {
     Info "installed candidates verified"
 }
 
+function Restore-ChangedItem($Item) {
+    # Put one file back from its verified rollback copy; "" or the reason.
+    # A rollback runs when flash has just run out, so it must not need free
+    # flash: when the original will not fit beside the new copy, the new
+    # copy is removed first (its flash pays for the original), but only
+    # once the rollback copy is checked against the original's MD5. The
+    # file is absent for a moment, never partial. Like install_webui.py.
+    $dest = [string]$Item.Dest
+    $rb = [string]$Item.Rb
+    $mode = [string]$Item.Mode
+    $md5 = [string]$Item.Md5
+    $tmp = $dest + $RestoreSuffix
+    $write = "cp $(Remote-Quote $rb) $(Remote-Quote $tmp) && " +
+        "chmod $(Remote-Quote $mode) $(Remote-Quote $tmp) && " +
+        "mv -f $(Remote-Quote $tmp) $(Remote-Quote $dest)"
+    $r = Invoke-RemoteRc ("rm -f " + (Remote-Quote $tmp) + "; " + $write) $null 180000
+    if ($r.Code -eq 0) { return "" }
+    $reason = ($r.Err + $r.Out).Trim()
+    if (-not $reason) { $reason = "restore failed" }
+    Invoke-RemoteRc ("rm -f " + (Remote-Quote $tmp)) $null 30000 | Out-Null
+    if (-not $reason.Contains($NoSpaceText)) { return $reason }
+    Info "${dest}: no room to write the original beside the new copy; removing the new copy first"
+    $freeFirst = "set -- `$(md5sum $(Remote-Quote $rb)); [ ""`$1"" = $(Remote-Quote $md5) ] && rm -f $(Remote-Quote $tmp) $(Remote-Quote $dest) && $write"
+    for ($attempt = 0; $attempt -lt $RestoreAttempts; $attempt++) {
+        $r = Invoke-RemoteRc $freeFirst $null 180000
+        if ($r.Code -eq 0) { return "" }
+        $reason = ($r.Err + $r.Out).Trim()
+        if (-not $reason) { $reason = "the rollback copy did not match its recorded MD5" }
+        Invoke-RemoteRc ("rm -f " + (Remote-Quote $tmp)) $null 30000 | Out-Null
+        if ((-not $reason.Contains($NoSpaceText)) -or ($attempt -eq $RestoreAttempts - 1)) { break }
+        Start-Sleep -Seconds $FlashSettleSeconds
+    }
+    return $reason
+}
+
 function Invoke-Rollback([string]$Trigger) {
     Step "Rolling back changed paths"
     Info "trigger: $Trigger"
@@ -3831,9 +3909,15 @@ function Invoke-Rollback([string]$Trigger) {
         Info "ROLLBACK FAILED could not remove leftover $path"
     }
     $doneItems = @($Changed | Where-Object { $_.Done })
+    # Reverse install order, then biggest flash gain first (the removed new
+    # copy's flash minus the original's): freed space is there before a file
+    # whose original is bigger than its replacement needs it. The index
+    # keeps reverse install order among equals.
     $pending = @($doneItems)
     [Array]::Reverse($pending)
-    foreach ($item in $pending) {
+    $indexed = for ($i = 0; $i -lt $pending.Count; $i++) { @{ Item = $pending[$i]; Index = $i } }
+    $ordered = @($indexed | Sort-Object @{ Expression = { -[long]$_.Item.FlashDelta } }, Index | ForEach-Object { $_.Item })
+    foreach ($item in $ordered) {
         $dest = $item.Dest
         if ($item.WasAbsent) {
             $r = Invoke-RemoteRc ("rm -f " + (Remote-Quote $dest)) $null 30000
@@ -3845,17 +3929,10 @@ function Invoke-Rollback([string]$Trigger) {
             Info "removed new path $dest (original absence recorded)"
             continue
         }
-        # Restore the RAM copy beside the destination with its observed mode,
-        # then rename over it.
-        $tmp = $dest + $RestoreSuffix
-        $cmd = "cp $(Remote-Quote ([string]$item.Rb)) $(Remote-Quote $tmp) && " +
-            "chmod $(Remote-Quote ([string]$item.Mode)) $(Remote-Quote $tmp) && " +
-            "mv -f $(Remote-Quote $tmp) $(Remote-Quote $dest)"
-        $r = Invoke-RemoteRc $cmd $null 180000
-        if ($r.Code -ne 0) {
+        $reason = Restore-ChangedItem $item
+        if ($reason) {
             $incomplete = $true
-            Invoke-RemoteRc ("rm -f " + (Remote-Quote $tmp)) $null 30000 | Out-Null
-            Info "ROLLBACK FAILED restore ${dest}: $(($r.Err + $r.Out).Trim())"
+            Info "ROLLBACK FAILED restore ${dest}: $reason"
             continue
         }
         Info "restored $dest mode=$($item.Mode)"
@@ -4472,6 +4549,7 @@ Measure-Flash
 Measure-Cache
 Get-RootToolLeftovers
 Get-ExtenderPackage
+Get-HeldOpenFiles
 
 Count-BackupGenerations
 Get-HandoffEstimate
@@ -4562,12 +4640,16 @@ try {
     $err = $_.Exception.Message
     $anyDone = [bool]($Changed | Where-Object { $_.Done })
     if ($anyDone -or $NewCopies.Count -gt 0) {
+        # Services a tier-2 step stopped start again even when the rollback
+        # could not finish (like install_webui.py).
+        $rbErr = ""
         try {
             Invoke-Rollback $err
         } catch {
-            throw $_.Exception.Message
+            $rbErr = $_.Exception.Message
         }
         Restart-AfterRollback
+        if ($rbErr) { throw $rbErr }
         throw "install failed and was rolled back: $err"
     }
     Remove-StagingTree

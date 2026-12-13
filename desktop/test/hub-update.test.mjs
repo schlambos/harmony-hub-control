@@ -1371,6 +1371,11 @@ test("placement: RAM first, then /cache flash, then batches, then a refusal", ()
   const tight = { ...ctx, memfreeBytes: 4_000_000 };
   assert.equal(placementFor(one, tight), "cache", "RAM is short, so /cache flash takes it");
 
+  // Below the flash-stage RAM floor /cache is not offered either (rc4
+  // hub-VM gate: hub_update.sh would refuse after the upload).
+  const tooLittleRam = { ...ctx, memfreeBytes: 900 * 1024 };
+  assert.equal(placementFor(one, tooLittleRam), null, "below the 1 MiB flash-stage floor, /cache flash is not placed");
+
   // Nothing fits anywhere: no placement at all, and no batch either.
   const none = { ...ctx, memfreeBytes: 1_000_000, cacheAvail: 10_000 };
   assert.equal(placementFor(one, none), null);
@@ -1388,7 +1393,7 @@ test("a RAM-short hub stages the update on /cache flash, not in RAM (#453)", { s
   const dir = tmp();
   try {
     const payload = await readLocalHubZip(makeHubZip(dir, "9.3.0", { extra: { [FLASH_PROBE]: Buffer.from("probe\n") } }));
-    const hub = makeFakeHub(dir, { memFreeKb: 1000, cacheAvail: 4_000_000 });
+    const hub = makeFakeHub(dir, { memFreeKb: 2000, cacheAvail: 4_000_000 });
     const result = await updateHub({
       payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
       fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
@@ -1404,11 +1409,31 @@ test("a RAM-short hub stages the update on /cache flash, not in RAM (#453)", { s
   }
 });
 
+test("below the flash-stage RAM floor the app refuses before uploading (rc4 hub-VM gate)", { skip: win }, async () => {
+  const dir = tmp();
+  try {
+    const payload = await readLocalHubZip(makeHubZip(dir, "9.3.1", { extra: { [FLASH_PROBE]: Buffer.from("probe\n") } }));
+    const hub = makeFakeHub(dir, { memFreeKb: 900, cacheAvail: 4_000_000 });
+    const err = await updateHub({
+      payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
+      fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
+      pollMs: 10, versionProbe: async () => ({ version: "9.3.1" }),
+    }).then(() => null, (e) => e);
+    assert.ok(err, "rejects");
+    assert.match(err.message, /900 kB free, 1024 kB needed/);
+    assert.ok(!hub.commands().includes("S=/cache/codex-update-"), "no /cache staging folder was created");
+    assert.ok(!hub.commands().includes("codex-update-1700000000/files/"), "no file was uploaded");
+    assert.ok(!hub.commands().includes("hub_update.sh apply"), "nothing was installed");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("/cache staging is refused while a Logitech firmware download is staged there (#460)", { skip: win }, async () => {
   const dir = tmp();
   try {
     const payload = await readLocalHubZip(makeHubZip(dir, "9.3.2", { extra: { [FLASH_PROBE]: Buffer.from("probe\n") } }));
-    const hub = makeFakeHub(dir, { memFreeKb: 1000, cacheAvail: 4_000_000, cacheOta: ["/cache/tempOta4.15.600.zip"] });
+    const hub = makeFakeHub(dir, { memFreeKb: 2000, cacheAvail: 4_000_000, cacheOta: ["/cache/tempOta4.15.600.zip"] });
     const err = await updateHub({
       payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
       fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
@@ -1428,7 +1453,7 @@ test("/cache staging is refused when its update probe cannot answer (#460)", { s
   const dir = tmp();
   try {
     const payload = await readLocalHubZip(makeHubZip(dir, "9.3.3", { extra: { [FLASH_PROBE]: Buffer.from("probe\n") } }));
-    const hub = makeFakeHub(dir, { memFreeKb: 1000, cacheAvail: 4_000_000, cacheOtaProbeFails: true });
+    const hub = makeFakeHub(dir, { memFreeKb: 2000, cacheAvail: 4_000_000, cacheOtaProbeFails: true });
     const err = await updateHub({
       payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
       fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
@@ -1448,7 +1473,7 @@ test("/cache staging leaves stock's 1 MiB reserve free (#460)", { skip: win }, a
     const payload = await readLocalHubZip(makeHubZip(dir, "9.3.4", { extra: { [FLASH_PROBE]: Buffer.from("probe\n") } }));
     // The payload's one changed file needs little /cache, but 1 MiB must stay
     // free for stock's crash logs and firmware download.
-    const hub = makeFakeHub(dir, { memFreeKb: 1000, cacheAvail: 1024 * 1024 - 1 });
+    const hub = makeFakeHub(dir, { memFreeKb: 2000, cacheAvail: 1024 * 1024 - 1 });
     const err = await updateHub({
       payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
       fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
@@ -1466,7 +1491,7 @@ test("a hub that can hold the update nowhere is refused before anything is uploa
   const dir = tmp();
   try {
     const payload = await readLocalHubZip(makeHubZip(dir, "9.3.1", { extra: { [FLASH_PROBE]: Buffer.from("probe\n") } }));
-    const hub = makeFakeHub(dir, { memFreeKb: 1000, cacheAvail: 10_000 });
+    const hub = makeFakeHub(dir, { memFreeKb: 2000, cacheAvail: 10_000 });
     const err = await updateHub({
       payload, host: "127.0.0.1", keyPath: hub.keyPath, sshPath: hub.sshPath,
       fetchImpl: () => assert.fail("a chosen zip downloads nothing"),
