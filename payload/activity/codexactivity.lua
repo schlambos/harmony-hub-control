@@ -3929,25 +3929,6 @@ HA_FAMILY.oneAction = {
   domains = {script = "turn_on", scene = "turn_on", button = "press", input_button = "press"},
   actions = {turn_on = true, press = true}, bootChecked = false, retryCount = 0, cooldownTicks = 0
 }
-function HA_FAMILY.oneAction.actionName(ent, act, name)
-  local dom = type(ent) == "string" and ent:match("^([a-z0-9_]+)%.") or nil
-  if dom and HA_FAMILY.oneAction.domains[dom] == act then return name end
-  return nil
-end
-function HA_FAMILY.oneAction.paramValue(ps, k)
-  if type(ps) ~= "table" then return nil end
-  for _, p in ipairs(ps) do if type(p) == "table" and p.Key == k and type(p.Value) == "string" then return p.Value end end
-end
-function HA_FAMILY.oneAction.matchValue(ent, val, name, untyped)
-  local oa, al, act = HA_FAMILY.oneAction, nil, nil
-  if type(val) == "string" then al, act = val:match("^([^:]+):(.+)$") end
-  if al then
-    if al:match("^[a-z0-9_]+%.[a-z0-9_]+$") then return oa.actionName(al, act, name) end
-    return untyped and oa.actions[act] and name or nil
-  end
-  if untyped and ent == nil then return oa.actions[val] and name or nil end
-  return oa.actionName(ent, val, name)
-end
 -- The command that is a spec's whole job, or nil: exactly one command, on an
 -- entity of one of those domains, running that domain's action. A v2 command
 -- value is alias:action; a v1 value is the action alone.
@@ -3962,7 +3943,7 @@ function HA_FAMILY.oneAction.commandOf(spec, isV2)
     alias, action = string.match(command.value, "^([^:]+):(.+)$")
     entity = alias and spec.aliasToEntity[alias] or nil
   end
-  return HA_FAMILY.oneAction.actionName(entity, action, command.name)
+  return HA_FAMILY.oneAction.matchValue(entity, action, command.name, false)
 end
 -- Logging for calls the hub makes to Home Assistant, kept on the family
 -- table: the chunk is at Lua's 200-local limit, so this adds no local.
@@ -6637,88 +6618,6 @@ function remoteMapRepair.checkDeviceMaps(refreshDevices)
   return false
 end
 
--- One-time repair for pre-#552 HA one-action devices at PowerTypeId 0.
-;(function(oa)
-  local function fail(e, rb, def)
-    return {ok = false, localOnly = true, error = e, rolledBack = rb, deferred = def}
-  end
-  function oa.entryCommand(entry)
-    local cmds = isHaDevice(entry, HA_FAMILY) and entry.Commands
-    local c = type(cmds) == "table" and #cmds == 1 and cmds[1]
-    local val = type(c) == "table" and type(c.Name) == "string" and c.Name ~= "" and oa.paramValue(c.Parameters, "{c}")
-    return val and oa.matchValue(haEntityOf(entry), val, c.Name, false) or nil
-  end
-  function oa.repair()
-    if not blockerActive() then return fail("cloud blocker inactive", nil, true) end
-    if resources.isAnySyncInProgress() then return fail("sync in progress", nil, true) end
-    local old = readFile(DEVICE_LIST_FILE)
-    if old == nil then return {ok = true, localOnly = true, noOp = true, repaired = {}} end
-    local snap, rErr = resourceSnapshot("DeviceList")
-    if not snap then return fail(rErr or "read DeviceList failed") end
-    local ok, dl = pcall(json.decode, old)
-    keepAlive()
-    if not ok or type(dl) ~= "table" or type(dl.DevicesWithFeatures) ~= "table" then
-      return fail("decode DeviceList failed")
-    end
-    local rep = {}
-    for i, e in ipairs(dl.DevicesWithFeatures) do
-      if i % 16 == 0 then keepAlive() end
-      local act = oa.entryCommand(e)
-      if act then
-        local ex = type(e.DeviceFeatures) == "table" and featureOf(e, "PowerFeature") or nil
-        if not ex or ex.PowerTypeId == 0 or ex.PowerTypeId == 3 then
-          local f = powerFeatureOf(e)
-          f.PowerTypeId, f.PowerOnActions = 1, pressActions(act)
-          f.PowerOffActions, f.PowerToggleActions = pressActions(nil), pressActions(nil)
-          if f.PowerOnDelay == nil then
-            f.PowerOnDelay, f.DefaultPowerOnDelay, f.IsPowerAlwaysOn, f.IsPoweredOnBetweenActivities = 0, 0, false, false
-          end
-          rep[#rep + 1] = tostring(e.Device and (e.Device.Name or e.Device["Id-"]) or "unknown")
-        end
-      end
-    end
-    if #rep == 0 then return {ok = true, localOnly = true, noOp = true, repaired = {}} end
-    if not system.isMessageRegistered("config_new") then return fail("config_new unavailable", nil, true) end
-    local encOk, txt = pcall(encodeDeviceList, dl)
-    keepAlive()
-    if not encOk then return fail("encode DeviceList failed: " .. tostring(txt)) end
-    local function same() return not resources.isAnySyncInProgress() and blockerActive() and readFile(DEVICE_LIST_FILE) == old end
-    tokenCounter = tokenCounter + 1
-    local etag, hetag = localEtag(), localHetag()
-    local saved, sErr, stale = saveDeviceListText(txt, dl, etag, hetag, same)
-    local function rb() return saveDeviceListText(old, snap.resource, snap.etag, snap.hetag) and true or false end
-    if not saved then return stale and fail(sErr, nil, true) or fail(sErr, rb()) end
-    local arg = needFullEngineLoad and "all" or {"DeviceList"}
-    local sent, rel = pcall(system.sendMessage, "config_new", arg)
-    if not sent or rel ~= true then
-      local r = rb()
-      pcall(system.sendMessage, "config_new", {"DeviceList"})
-      return fail("engine rejected HA repair reload", r)
-    end
-    if arg == "all" then needFullEngineLoad = false end
-    local ready = publishLocalRevision()
-    local sum = "codexactivity: repaired Power On on " .. #rep .. " HA device(s): " .. table.concat(rep, ", ")
-    log.notice(sum)
-    remoteMapRepair.appendInitLog(sum)
-    return {ok = true, localOnly = true, repaired = rep, reloaded = true, activityEngineReady = ready, configVersion = digest.configVersion, deviceEtag = etag}
-  end
-  function oa.checkAuto()
-    if oa.bootChecked then return end
-    if oa.cooldownTicks > 0 then oa.cooldownTicks = oa.cooldownTicks - 1; return end
-    if not blockerActive() or resources.isAnySyncInProgress() or not system.isMessageRegistered("config_new") then return end
-    local res = oa.repair()
-    if res and res.deferred then
-      oa.retryCount, oa.cooldownTicks = oa.retryCount + 1, remoteMapRepair.RETRY_COOLDOWN_TICKS
-      if oa.retryCount >= remoteMapRepair.MAX_BOOT_RETRIES then
-        log.notice("codexactivity: HA repair retries exhausted:", tostring(res.error or "unknown"))
-        oa.bootChecked = true
-      end
-      return
-    end
-    oa.bootChecked, oa.retryCount, oa.cooldownTicks = true, 0, 0
-    if not (res and res.ok) then log.notice("codexactivity: HA repair failed:", tostring(res and res.error or "unknown")) end
-  end
-end)(HA_FAMILY.oneAction)
 
 local function processRequest(raw)
   local ok, request = pcall(json.decode, raw)
@@ -7086,7 +6985,7 @@ local function workerLoop()
     -- pass cleans the leftover AutomationConfig binding for that button
     -- (checkAuto keys off the new config revision), so the save's new
     -- assignment wins and a clear cannot resurrect an old binding.
-    do local ok, err = pcall(HA_FAMILY.oneAction.checkAuto); reportLoopStep("haOneActionAuto", "codexactivity HA repair failed:", ok, err) end
+    do local ok, err = pcall(HA_FAMILY.oneAction.checkAuto); reportLoopStep("haOneActionAuto", "codexactivity HA repair:", ok, err) end
     local cleaned, cleanError = pcall(remoteMapRepair.homeControlAutomation.checkAuto)
     reportLoopStep("homeControlAuto", "codexactivity home-control AutomationConfig repair failed:", cleaned, cleanError)
     local repaired, repairError = pcall(remoteMapRepair.checkAuto)
@@ -10446,47 +10345,119 @@ function remoteMapRepair.activitySteps.install()
     (readerOk and type(reader) == "table" and reader.codexHoldHook == true)
 end
 
--- Loaded HA one-action devices look like single-command PowerOn-only HA devices
--- (4.15.600 keeps {c}/{d}; 4.11.6 strips them). Wire setActions.On so A->B runs.
+-- One-time repair + SetValue hook for HA one-action devices (runs after load).
 ;(function(oa)
+  local function tab(v) return type(v) == "table" end
+  local function usable() return blockerActive() and not resources.isAnySyncInProgress() end
+  local function fail(e, rb, def) return {ok = false, localOnly = true, error = e, rolledBack = rb, deferred = def} end
+  local function noOp() return {ok = true, localOnly = true, noOp = true, repaired = {}} end
+  local function pv(ps, k)
+    if tab(ps) then for _, p in ipairs(ps) do if tab(p) and p.Key == k and type(p.Value) == "string" then return p.Value end end end
+  end
+  local function match(ent, val, name, untyped)
+    local al, act
+    if type(val) == "string" then al, act = val:match("^([^:]+):(.+)$") end
+    if al then
+      if al:match("^[a-z0-9_]+%.[a-z0-9_]+$") then ent, val = al, act
+      else return untyped and oa.actions[act] and name or nil end
+    elseif untyped and ent == nil then return oa.actions[val] and name or nil end
+    local d = type(ent) == "string" and ent:match("^([a-z0-9_]+)%.")
+    if d and oa.domains[d] == val then return name end
+  end
+  oa.paramValue, oa.matchValue = pv, match
+  function oa.entryCommand(e)
+    local cs = isHaDevice(e, HA_FAMILY) and e.Commands
+    local c = tab(cs) and #cs == 1 and cs[1]
+    local v = tab(c) and type(c.Name) == "string" and c.Name ~= "" and pv(c.Parameters, "{c}")
+    return v and match(haEntityOf(e), v, c.Name, false) or nil
+  end
+  function oa.repair()
+    if not usable() then return fail("deferred", nil, true) end
+    local old = readFile(DEVICE_LIST_FILE)
+    if old == nil then return noOp() end
+    local snap, rErr = resourceSnapshot("DeviceList")
+    if not snap then return fail(rErr or "read failed") end
+    local ok, dl = pcall(json.decode, old); keepAlive()
+    if not ok or not tab(dl) or not tab(dl.DevicesWithFeatures) then return fail("decode failed") end
+    local rep = {}
+    for i, e in ipairs(dl.DevicesWithFeatures) do
+      if i % 16 == 0 then keepAlive() end
+      local act = oa.entryCommand(e)
+      local ex = act and tab(e.DeviceFeatures) and featureOf(e, "PowerFeature") or nil
+      if act and (not ex or ex.PowerTypeId == 0 or ex.PowerTypeId == 3) then
+        local f = powerFeatureOf(e)
+        f.PowerTypeId, f.PowerOnActions, f.PowerOffActions, f.PowerToggleActions = 1, pressActions(act), pressActions(nil), pressActions(nil)
+        if f.PowerOnDelay == nil then
+          f.PowerOnDelay, f.DefaultPowerOnDelay, f.IsPowerAlwaysOn, f.IsPoweredOnBetweenActivities = 0, 0, false, false
+        end
+        rep[#rep + 1] = tostring(e.Device and (e.Device.Name or e.Device["Id-"]) or "?")
+      end
+    end
+    if #rep == 0 then return noOp() end
+    if not system.isMessageRegistered("config_new") then return fail("no config_new", nil, true) end
+    local encOk, txt = pcall(encodeDeviceList, dl); keepAlive()
+    if not encOk then return fail("encode: " .. tostring(txt)) end
+    local function same() return usable() and readFile(DEVICE_LIST_FILE) == old end
+    tokenCounter = tokenCounter + 1
+    local etag, hetag = localEtag(), localHetag()
+    local saved, sErr, stale = saveDeviceListText(txt, dl, etag, hetag, same)
+    local function rb() return saveDeviceListText(old, snap.resource, snap.etag, snap.hetag) and true or false end
+    if not saved then return stale and fail(sErr, nil, true) or fail(sErr, rb()) end
+    local arg = needFullEngineLoad and "all" or {"DeviceList"}
+    local sent, rel = pcall(system.sendMessage, "config_new", arg)
+    if not sent or rel ~= true then
+      local r = rb(); pcall(system.sendMessage, "config_new", {"DeviceList"}); return fail("reload rejected", r)
+    end
+    if arg == "all" then needFullEngineLoad = false end
+    local ready = publishLocalRevision()
+    local sum = "codexactivity: repaired Power On on " .. #rep .. " HA device(s): " .. table.concat(rep, ", ")
+    log.notice(sum); remoteMapRepair.appendInitLog(sum)
+    return {ok = true, localOnly = true, repaired = rep, reloaded = true, activityEngineReady = ready, configVersion = digest.configVersion, deviceEtag = etag}
+  end
+  function oa.checkAuto()
+    if oa.bootChecked then return end
+    if oa.cooldownTicks > 0 then oa.cooldownTicks = oa.cooldownTicks - 1; return end
+    if not usable() or not system.isMessageRegistered("config_new") then return end
+    local res = oa.repair()
+    if res and res.deferred then
+      oa.retryCount, oa.cooldownTicks = oa.retryCount + 1, remoteMapRepair.RETRY_COOLDOWN_TICKS
+      if oa.retryCount >= remoteMapRepair.MAX_BOOT_RETRIES then
+        log.notice("codexactivity: HA repair exhausted:", tostring(res.error or "")); oa.bootChecked = true
+      end
+      return
+    end
+    oa.bootChecked, oa.retryCount, oa.cooldownTicks = true, 0, 0
+    if not (res and res.ok) then log.notice("codexactivity: HA repair error:", tostring(res and res.error or "")) end
+  end
   function oa.isLoadedDevice(dev)
-    local pr = type(dev) == "table" and type(dev.properties) == "table" and dev.properties
-    if not pr or type(pr.uId) ~= "string" or pr.uId:sub(1, #HA_FAMILY.tag) ~= HA_FAMILY.tag
-        or pr.ManualPower == "true" or pr.AlwaysOn == "true" then return false end
-    local p = type(dev.states) == "table" and dev.states.Power
-    if type(p) ~= "table" or p.powerType ~= 1 or p.type ~= 1 or type(p.changeActions) ~= "table"
-        or type(p.changeActions.On) ~= "table" or #p.changeActions.On ~= 1
-        or (type(p.changeActions.Off) == "table" and #p.changeActions.Off ~= 0)
-        or (type(p.nextActions) == "table" and #p.nextActions ~= 0)
-        or type(dev.commands) ~= "table" then return false end
+    local pr = tab(dev) and tab(dev.properties) and dev.properties
+    if not pr or type(pr.uId) ~= "string" or pr.uId:sub(1, #HA_FAMILY.tag) ~= HA_FAMILY.tag or pr.ManualPower == "true" or pr.AlwaysOn == "true" then return false end
+    local p = tab(dev.states) and dev.states.Power
+    local ca = tab(p) and p.powerType == 1 and p.type == 1 and tab(p.changeActions) and p.changeActions
+    local onL = ca and tab(ca.On) and #ca.On == 1 and (not tab(ca.Off) or #ca.Off == 0) and (not tab(p.nextActions) or #p.nextActions == 0) and tab(dev.commands) and ca.On[1]
+    if not onL then return false end
     local k, cmd = next(dev.commands)
-    local on = k ~= nil and next(dev.commands, k) == nil and type(cmd) == "table" and p.changeActions.On[1]
-    if type(on) ~= "table" or on.name ~= "SendCommand" or type(on.parameters) ~= "table"
-        or on.parameters.Command ~= cmd.name then return false end
-    local val = oa.paramValue(cmd.parameters, "{c}")
-    if val == nil then return true end
-    local ent = oa.paramValue(type(dev.tokens) == "table" and dev.tokens.Parameters or nil, "{d}")
-    return oa.matchValue(ent, val, true, true) == true
+    if k == nil or next(dev.commands, k) ~= nil or not tab(cmd) or not tab(onL) or onL.name ~= "SendCommand" or not tab(onL.parameters) or onL.parameters.Command ~= cmd.name then return false end
+    local val = pv(cmd.parameters, "{c}")
+    return val == nil or match(pv(tab(dev.tokens) and dev.tokens.Parameters or nil, "{d}"), val, true, true) == true
   end
   function oa.ensureRepeatOn(dev)
     if not oa.isLoadedDevice(dev) then return false end
     local p = dev.states.Power
-    if type(p.setActions) ~= "table" then p.setActions = {} end
+    if not tab(p.setActions) then p.setActions = {} end
     if p.setActions.On == nil then p.setActions.On = p.changeActions.On end
     return true
   end
   function oa.install()
     local function hook(m, fn, wrap)
       local ok, mod = pcall(require, m)
-      if ok and type(mod) == "table" and not mod.codexOneActionHook and type(mod[fn]) == "function" then
-        mod[fn], mod.codexOneActionHook = wrap(mod[fn]), true; return true
-      end
+      if ok and tab(mod) and not mod.codexOneActionHook and type(mod[fn]) == "function" then mod[fn], mod.codexOneActionHook = wrap(mod[fn]), true; return true end
     end
-    local r = hook("tasks.harmonyengine.loader.userconfigreader", "getDevicesConfiguration", function(orig)
-      return function(j) local ds = orig(j); if type(ds) == "table" then for _, d in pairs(ds) do oa.ensureRepeatOn(d) end end; return ds end
+    local r = hook("tasks.harmonyengine.loader.userconfigreader", "getDevicesConfiguration", function(o)
+      return function(j) local ds = o(j); if tab(ds) then for _, d in pairs(ds) do oa.ensureRepeatOn(d) end end; return ds end
     end)
-    local d = hook("tasks.harmonyengine.model.device", "getStateCommands", function(orig)
-      return function(self, sid, v, l, h) if sid == "Power" and v == "On" then oa.ensureRepeatOn(self) end; return orig(self, sid, v, l, h) end
+    local d = hook("tasks.harmonyengine.model.device", "getStateCommands", function(o)
+      return function(s, id, v, l, h) if id == "Power" and v == "On" then oa.ensureRepeatOn(s) end; return o(s, id, v, l, h) end
     end)
     return (r or d) == true
   end
@@ -10990,9 +10961,9 @@ local function start()
   elseif stepsInstalled then
     log.notice("codexactivity: activity step logging installed")
   end
-  local oaOk, oaInstalled = pcall(HA_FAMILY.oneAction.install)
-  if not oaOk then log.notice("codexactivity: HA one-action repeat hook failed:", tostring(oaInstalled))
-  elseif oaInstalled then log.notice("codexactivity: HA one-action repeat hook installed") end
+  local oaOk, oaInst = pcall(HA_FAMILY.oneAction.install)
+  if not oaOk then log.notice("codexactivity: HA repeat hook failed:", tostring(oaInst))
+  elseif oaInst then log.notice("codexactivity: HA repeat hook installed") end
   local trackedOk, trackedInstalled = pcall(remoteMapRepair.trackedState.install)
   if not trackedOk then
     log.notice("codexactivity: tracked input hooks failed:", tostring(trackedInstalled))
