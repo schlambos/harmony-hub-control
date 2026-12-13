@@ -96,6 +96,9 @@ class GuardHub(unittest.TestCase):
             {"net": "224.0.0.0", "mask": "240.0.0.0", "gw": "0.0.0.0", "dev": "ath0", "metric": "0"},
         ]))
         (t / "wifi-ip").write_text("192.168.1.50\n")
+        # The resolvers the guard reads (GUARD_RESOLV) and the host routes it
+        # keeps for them (GUARD_DNS_STATE): a router on the LAN, as DHCP usually hands out.
+        (t / "resolv.conf").write_text("nameserver 192.168.1.1\n")
         for name, body in (("route", FAKE_ROUTE.replace("#!PYTHON", "#!" + sys.executable, 1)), ("wpa_cli", FAKE_WPA),
                            ("ifconfig", FAKE_IFCONFIG)):
             p = t / "bin" / name
@@ -111,6 +114,7 @@ class GuardHub(unittest.TestCase):
             "USBETH_SYS": str(t / "sys"), "FAKE_ROUTES": str(t / "routes.json"),
             "FAKE_LOG": str(t / "calls.log"), "FAKE_WPA_FAIL": str(t / "wpa-fails"),
             "FAKE_WIFI_IP": str(t / "wifi-ip"),
+            "GUARD_RESOLV": str(t / "resolv.conf"), "GUARD_DNS_STATE": str(t / "run/dns-routes"),
         }
         # usb_eth_service.sh's worker, alive unless a test ends it (kill_worker).
         self.worker = subprocess.Popen(["sleep", "300"])
@@ -497,6 +501,172 @@ echo recovered
             self.assertEqual(self.route_metric("224.0.0.0", "ath0"), ["0"], bogus)
 
 
+class EgressGuardDnsRoutes(GuardHub):
+    """#551: with the blocker on the guard removes the default route and keeps
+    only the private ranges, so a resolver DHCP handed out on a public address
+    (an ISP's, 8.8.8.8, a Pi-hole on a routed subnet) had no route and every
+    name lookup, the NTP servers' included, failed. The guard keeps a host
+    route to each resolver in resolv.conf through the saved gateway, nothing
+    else: the internet, Logitech's included, stays unrouted."""
+
+    guard = EgressGuardLanDevice.guard
+
+    def resolv(self, *lines):
+        (self.tmp / "resolv.conf").write_text("".join(line + "\n" for line in lines))
+
+    def host_routes(self):
+        return sorted((r["net"], r["gw"], r["dev"]) for r in self.routes() if r["mask"] == "255.255.255.255")
+
+    def calls(self, prefix):
+        log = self.tmp / "calls.log"
+        return [l for l in (log.read_text().splitlines() if log.exists() else []) if l.startswith(prefix)]
+
+    def routed(self, ip):
+        """True when a route other than the default one covers ip: what the
+        hub's kernel needs to send it a packet while the default route is gone."""
+        def num(a):
+            p = [int(x) for x in a.split(".")]
+            return ((p[0] * 256 + p[1]) * 256 + p[2]) * 256 + p[3]
+        for r in self.routes():
+            if r["mask"] != "0.0.0.0" and num(ip) & num(r["mask"]) == num(r["net"]):
+                return True
+        return False
+
+    def test_a_public_resolver_gets_a_host_route_through_the_saved_gateway(self):
+        self.resolv("search local", "nameserver 8.8.8.8", "nameserver 1.1.1.1")
+        self.assertFalse(self.routed("8.8.8.8"))
+        self.guard()
+        self.assertEqual(self.host_routes(), [("1.1.1.1", "192.168.1.1", "ath0"), ("8.8.8.8", "192.168.1.1", "ath0")])
+        self.assertTrue(self.routed("8.8.8.8") and self.routed("1.1.1.1"))
+        self.assertIn("DNS server 8.8.8.8", (self.tmp / "guard.log").read_text())
+
+    def test_nothing_but_the_resolvers_is_routed_so_the_internet_and_logitech_stay_blocked(self):
+        self.resolv("nameserver 8.8.8.8")
+        r = self.routes()
+        r.append({"net": "0.0.0.0", "mask": "0.0.0.0", "gw": "192.168.1.1", "dev": "ath0", "metric": "0"})
+        (self.tmp / "routes.json").write_text(json.dumps(r))
+        self.guard()
+        # The default route is still removed, and the only addition is the resolver's /32.
+        self.assertEqual([x for x in self.routes() if x["mask"] == "0.0.0.0"], [])
+        self.assertEqual(self.host_routes(), [("8.8.8.8", "192.168.1.1", "ath0")])
+        # An address that is not a resolver (a Logitech cloud address, any
+        # internet host, the resolver's neighbour) has no route.
+        for ip in ("8.8.8.9", "8.8.4.4", "52.4.5.6", "198.51.100.7", "3.3.3.3"):
+            self.assertFalse(self.routed(ip), ip)
+
+    def test_resolvers_the_hub_already_reaches_get_no_route(self):
+        # On the LAN, in another private range the guard routes, loopback, and on
+        # a public-numbered subnet the interface itself is connected to.
+        r = self.routes()
+        r.append({"net": "203.0.113.0", "mask": "255.255.255.0", "gw": "0.0.0.0", "dev": "ath0", "metric": "0"})
+        r.append({"net": "127.0.0.0", "mask": "255.0.0.0", "gw": "0.0.0.0", "dev": "lo", "metric": "0"})
+        (self.tmp / "routes.json").write_text(json.dumps(r))
+        self.resolv("nameserver 192.168.1.1", "nameserver 10.5.5.5", "nameserver 203.0.113.9")
+        self.guard()
+        self.assertEqual(self.host_routes(), [])
+        self.resolv("nameserver 172.20.0.2", "nameserver 192.168.7.7", "nameserver 127.0.0.1")
+        self.guard()
+        self.assertEqual(self.host_routes(), [])
+        self.assertEqual(self.calls("route add -host"), [])
+
+    def test_only_valid_resolvers_the_libc_would_ask_are_routed(self):
+        self.resolv("# nameserver 9.9.9.9", "nameserver 999.1.1.1", "nameserver 0.0.0.0", "nameserver fe80::1",
+                    "nameserver 8.8.8.8 # comment", "\tnameserver\t1.1.1.1", "nameserver 8.8.4.4", "nameserver 9.9.9.9",
+                    "nameserver", "nameserver abc")
+        self.guard()
+        # resolv.conf's MAXNS is 3: the first three valid addresses.
+        self.assertEqual([h[0] for h in self.host_routes()], ["1.1.1.1", "8.8.4.4", "8.8.8.8"])
+
+    def test_a_dhcp_renewal_that_changes_the_resolvers_moves_the_routes(self):
+        self.resolv("nameserver 8.8.8.8")
+        self.guard()
+        self.guard()  # a second tick changes nothing
+        self.assertEqual(len(self.calls("route add -host 8.8.8.8")), 1)
+        self.resolv("search local", "nameserver 1.1.1.1", "nameserver 192.168.1.1")
+        self.guard()
+        self.assertEqual(self.host_routes(), [("1.1.1.1", "192.168.1.1", "ath0")])
+        self.assertIn("removed route to DNS server 8.8.8.8", (self.tmp / "guard.log").read_text())
+
+    def test_the_moment_udhcpc_truncates_resolv_conf_keeps_the_routes(self):
+        self.resolv("nameserver 8.8.8.8")
+        self.guard()
+        (self.tmp / "resolv.conf").write_text("")
+        self.guard()
+        self.assertEqual(self.host_routes(), [("8.8.8.8", "192.168.1.1", "ath0")])
+        (self.tmp / "resolv.conf").unlink()
+        self.guard()
+        self.assertEqual(self.host_routes(), [("8.8.8.8", "192.168.1.1", "ath0")])
+        self.assertEqual(len(self.calls("route add -host 8.8.8.8")), 1)
+
+    def test_a_route_the_kernel_dropped_is_put_back(self):
+        self.resolv("nameserver 8.8.8.8")
+        self.guard()
+        # Wi-Fi went down and up: the kernel flushed the routes through ath0.
+        (self.tmp / "routes.json").write_text(json.dumps([x for x in self.routes() if x["mask"] != "255.255.255.255"]))
+        self.guard()
+        self.assertEqual(self.host_routes(), [("8.8.8.8", "192.168.1.1", "ath0")])
+
+    def test_a_new_gateway_replaces_the_routes_through_the_old_one(self):
+        self.resolv("nameserver 8.8.8.8")
+        self.guard()
+        (self.tmp / "run/gateway").write_text("192.168.1.254\n")
+        self.guard()
+        self.assertEqual(self.host_routes(), [("8.8.8.8", "192.168.1.254", "ath0")])
+
+    def test_the_routes_follow_a_usb_ethernet_adapter_and_back(self):
+        self.resolv("nameserver 8.8.8.8")
+        self.guard()
+        self.assertEqual(self.host_routes(), [("8.8.8.8", "192.168.1.1", "ath0")])
+        self.plug_adapter()
+        r = self.routes()
+        r.append({"net": "192.168.1.0", "mask": "255.255.255.0", "gw": "0.0.0.0", "dev": "eth2", "metric": "0"})
+        (self.tmp / "routes.json").write_text(json.dumps(r))
+        (self.tmp / "run/codex-lan-dev").write_text("eth2\n")
+        self.guard()
+        self.assertEqual(self.host_routes(), [("8.8.8.8", "192.168.1.1", "eth2")])
+        (self.tmp / "run/codex-lan-dev").unlink()
+        self.guard()
+        self.assertEqual(self.host_routes(), [("8.8.8.8", "192.168.1.1", "ath0")])
+
+    def test_a_guard_that_restarts_still_removes_the_routes_it_left(self):
+        self.resolv("nameserver 8.8.8.8")
+        self.guard()
+        # (a new process reads its state from the file the old one wrote)
+        self.resolv("nameserver 1.1.1.1")
+        self.guard()
+        self.assertEqual(self.host_routes(), [("1.1.1.1", "192.168.1.1", "ath0")])
+
+    def test_with_the_blocker_off_the_default_route_carries_dns_and_the_routes_go(self):
+        self.resolv("nameserver 8.8.8.8")
+        self.guard()
+        self.assertEqual(len(self.host_routes()), 1)
+        (self.tmp / "data/cloud_blocker.conf").write_text("0\n")
+        self.guard()
+        self.assertEqual(self.host_routes(), [])
+        self.assertEqual(self.route_metric("0.0.0.0", "ath0"), ["0"])
+        self.guard()
+        self.assertEqual(self.host_routes(), [])
+
+    def test_a_temporary_route_the_engine_added_is_left_alone(self):
+        # netservicestarter.lua adds -host <ntp ip> gw <gateway> for one query.
+        r = self.routes()
+        r.append({"net": "162.159.200.1", "mask": "255.255.255.255", "gw": "192.168.1.1", "dev": "ath0", "metric": "0"})
+        (self.tmp / "routes.json").write_text(json.dumps(r))
+        self.resolv("nameserver 8.8.8.8")
+        self.guard()
+        self.guard()
+        self.assertEqual(self.host_routes(), [("162.159.200.1", "192.168.1.1", "ath0"), ("8.8.8.8", "192.168.1.1", "ath0")])
+        self.resolv("nameserver 1.1.1.1")
+        self.guard()
+        self.assertEqual(self.host_routes(), [("1.1.1.1", "192.168.1.1", "ath0"), ("162.159.200.1", "192.168.1.1", "ath0")])
+
+    def test_without_a_saved_gateway_nothing_is_routed(self):
+        (self.tmp / "run/gateway").unlink()
+        self.resolv("nameserver 8.8.8.8")
+        self.guard()
+        self.assertEqual(self.host_routes(), [])
+
+
 # wpa_cli for WifiLinkWatchdog: "status" reports the wpa_state in FAKE_WPA_STATE.
 FAKE_WPA_STATUS = """#!/bin/sh
 echo "wpa_cli $*" >> "$FAKE_LOG"
@@ -727,7 +897,8 @@ class GuardAndService(unittest.TestCase):
                    GUARD_CAPS_FILE=str(sb.dir / "guard.caps"), GUARD_LAN_DEV_FILE=str(run / "codex-lan-dev"),
                    GUARD_SYS=str(sb.dir / "sys"), GUARD_LOG=str(sb.dir / "guard.log"),
                    GUARD_USBETH_WIFI_OFF=str(run / "codex-usb-eth-wifi-off"),
-                   GUARD_USBETH_PID=str(run / "codex-usb-eth-worker.pid"), GUARD_USBETH_SERVICE=str(self.ts.SERVICE))
+                   GUARD_USBETH_PID=str(run / "codex-usb-eth-worker.pid"), GUARD_USBETH_SERVICE=str(self.ts.SERVICE),
+                   GUARD_RESOLV=str(sb.dir / "resolv.conf"), GUARD_DNS_STATE=str(run / "dns-routes"))
         guard = subprocess.Popen(SHELL + [str(GUARD), "monitor"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.procs.append(guard)
         self.assertTrue(self.wait(lambda: (sb.dir / "guard.caps").exists()))

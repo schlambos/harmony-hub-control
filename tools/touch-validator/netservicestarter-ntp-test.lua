@@ -2,7 +2,8 @@
 -- payload/scripts/netservicestarter.lua: the custom NTP servers set in System
 -- (/data/codex/ntp_servers.conf) replace the public ones, a server on a route
 -- the hub already has is asked without a temporary host route, and a changed
--- setting is picked up within one wait step.
+-- setting is picked up within one wait step. A failed sync says plainly what
+-- failed (#551): no DNS server, no route to it, a timeout, a refusal.
 --
 -- Runs the real script in a coroutine with stubbed hub modules. A netlink
 -- address event starts the sync task, which is then stepped one sleep at a
@@ -47,6 +48,9 @@ local dns = {
 local answering = {}                      -- ip -> true when its NTP server answers
 local lookups, queries, executes = {}, {}, {}
 local tasks = {}
+local resolvConf = nil                    -- contents of /etc/resolv.conf
+local dnsError = nil                      -- what the resolver says for a name it can't answer
+local logged = {}                         -- every log.notice line, its arguments joined by spaces
 
 local function lineReader(lines)
   local i = 0
@@ -66,6 +70,11 @@ local fakeIo = {
     end
     if path == "/var/volatile/codex-default-gateway" then
       return { read = function() return "192.168.1.1" end, close = noop }
+    end
+    if path == "/etc/resolv.conf" then
+      if not resolvConf then return nil end
+      local body = resolvConf
+      return { read = function() return body end, close = noop }
     end
     if path == "/data/codex/cloud_blocker.conf" then
       return { read = function() return "1" end, close = noop }
@@ -101,7 +110,11 @@ package.preload["system"] = function()
 end
 package.preload["json"] = function() return { encode = function() return "{}" end, decode = noop, null = {} } end
 package.preload["log"] = function()
-  local logger = { notice = noop, error = function(...) print("script error:", ...) end, warning = noop, debug = noop, info = noop }
+  local logger = { notice = function(...)
+    local parts = {}
+    for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+    logged[#logged + 1] = table.concat(parts, " ")
+  end, error = function(...) print("script error:", ...) end, warning = noop, debug = noop, info = noop }
   return { logger = function() return logger end }
 end
 package.preload["tasks.hal.core.hbus"] = function() return { instance = function() return anything() end } end
@@ -111,7 +124,8 @@ package.preload["socket"] = function()
   rawset(s, "dns", {
     toip = function(name)
       lookups[#lookups + 1] = name
-      return dns[name]
+      if dns[name] then return dns[name] end
+      return nil, dnsError
     end,
   })
   rawset(s, "udp", function()
@@ -170,7 +184,13 @@ local function check(name, cond, detail)
 end
 
 local function reset()
-  lookups, queries, executes = {}, {}, {}
+  lookups, queries, executes, logged = {}, {}, {}, {}
+end
+local function logLine(needle)
+  for _, line in ipairs(logged) do
+    if string.find(line, needle, 1, true) then return line end
+  end
+  return nil
 end
 local function routeAdds()
   local n = 0
@@ -245,6 +265,57 @@ ntpConf = "# nothing here\nbad;host\n"
 step()
 check("a file with no valid server falls back to the public servers",
   table.concat(lookups, ",") == "pool.ntp.org,time.google.com,time.cloudflare.com", table.concat(lookups, ","))
+
+-- #551: what a failed sync says. The hub on 192.168.1.65, no default route.
+-- A new sync runs when the setting changes, so each case asks a new name.
+local nameN = 0
+local function syncFails(resolv, err)
+  nameN = nameN + 1
+  reset()
+  resolvConf, dnsError = resolv, err
+  ntpConf = "unresolvable" .. nameN .. ".example\n"
+  step()
+  return "unresolvable" .. nameN .. ".example", table.concat(logged, " | ")
+end
+
+local name, all = syncFails(nil, nil)
+check("no resolver: says there is no DNS server in resolv.conf",
+  logLine("cannot resolve " .. name .. ": no DNS server in /etc/resolv.conf"), all)
+
+name, all = syncFails("search local\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n", "timeout")
+check("a public resolver with no route to it: says so, naming it",
+  logLine("cannot resolve " .. name .. ": no route to the DNS servers 8.8.8.8, 1.1.1.1"), all)
+
+name, all = syncFails("nameserver 192.168.1.1\n", "timeout")   -- on the Wi-Fi subnet: routed
+check("a routed resolver that doesn't answer: says timeout",
+  logLine("cannot resolve " .. name .. ": the DNS server 192.168.1.1 did not answer (timeout)"), all)
+
+name, all = syncFails("nameserver 192.168.1.1\n", "connection refused")
+check("a routed resolver that refuses: says refused",
+  logLine("cannot resolve " .. name .. ": the DNS server 192.168.1.1 refused the lookup (connection refused)"), all)
+
+name, all = syncFails("nameserver 192.168.1.1\n", "host not found")
+check("any other answer is shown as it came",
+  logLine("cannot resolve " .. name .. ": the DNS server 192.168.1.1 could not resolve it (host not found)"), all)
+
+name, all = syncFails("nameserver 10.9.9.9\nnameserver 8.8.8.8\n", "timeout")   -- 10.9.9.9 is in a private range the guard routes
+check("one routed resolver among unrouted ones is enough: timeout, not no route",
+  logLine("did not answer (timeout)") and not logLine("no route"), all)
+
+-- The guard's host route to the public resolver (a /32 via the gateway) is a route.
+table.insert(routeLines, "ath0\t08080808\tC0A80101\t0007\t0\t0\t0\tFFFFFFFF\t0\t0\t0")
+name, all = syncFails("nameserver 8.8.8.8\n", "timeout")
+check("with the guard's host route to the resolver: a timeout, not no route",
+  logLine("cannot resolve " .. name .. ": the DNS server 8.8.8.8 did not answer (timeout)"), all)
+table.remove(routeLines)
+
+-- Once the name resolves, the NTP query's own failures read plainly too.
+reset()
+ntpConf = "clock.example\n"
+answering = {}
+step()
+check("an NTP server that doesn't answer: says timeout, with the name and address",
+  logLine("NTP server clock.example (203.0.113.7): no answer within 3 s (timeout)"), table.concat(logged, " | "))
 
 print(string.format("%d/%d checks passed", count - failures, count))
 io.open = realOpen
