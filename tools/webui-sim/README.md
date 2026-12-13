@@ -30,7 +30,7 @@ The UI is **Melodious**, the same interface as the Android app (see
   the activity's keypad, keyboard tab, More keys and Fix it. `#remote/<id>`
   tries an activity's keys without starting it.
 - **Activities** (`#activities`): the list, the setup wizard (`#wizard`) and
-  the full offline editor (`#editor`, `vendor/activity-ui.js`).
+  the advanced editor (`#editor`, `js/views/advanced-editor*.js`).
 - **Devices** (`#devices`): add a device, each device's own remote and
   commands (`#devices/<id>`: Learn a button, Import codes, edit or delete a
   command, Edit details and Delete device in ⋮), its settings
@@ -118,12 +118,13 @@ What it produces (DEDUP_MIN footprint class, ~0.90 MiB / 942,552 bytes `codex_we
 
 - **one** minified shell JS (`/assets/harmony-shell.js`, classic + `defer`)
 - **one** minified shell CSS (`/assets/harmony-shell.css`, with
-  `activity-overrides.css` baked in)
+  `advanced-editor.css` baked in)
 - production HTML, embedded whole as `harmony_index`. The shell draws its
   own keypad and carries no remote photo; only the legacy page still embeds
   `REMOTE_SKIN_JPG_B64`.
-- The advanced editor lazy-loads the **existing** `/assets/activity-ui.*`
-  vendor routes — it is never copied into the shell bundle.
+- The advanced editor is part of the bundle: `app.js` imports it with
+  `import()`, which bun inlines. `bun tools/advanced_editor_size.mjs` checks
+  its minified size against the old editor's (95,424 B).
 - No Google Fonts (system fallbacks), no `/sim/` requests, no automatically
   loaded external assets. Browser-side data fetches in the redesigned shell
   are limited to IRDB Search and Preview after an explicit click. Clicked
@@ -131,6 +132,6 @@ What it produces (DEDUP_MIN footprint class, ~0.90 MiB / 942,552 bytes `codex_we
   also navigate to or contact their named sources.
 
 `tools/hub-emu/run.sh` runs `embed_activity_ui.sh` before every MIPS compile
-so generation always precedes compilation. The sim/dev-proxy map
-`/assets/activity-ui.*` onto `public/vendor/*` (byte-identical to
-`payload/web/*`).
+so generation always precedes compilation. `payload/web/activity-ui.*` (and
+the `/assets/activity-ui.*` routes) are the hub's legacy form-result page's
+only; the sim and dev-proxy don't serve them.

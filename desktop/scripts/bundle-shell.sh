@@ -1,5 +1,5 @@
 #!/bin/sh
-# bundle-shell.sh — package the Melodious web shell and copy the five bundle
+# bundle-shell.sh — package the Melodious web shell and copy the three bundle
 # files into desktop/build/shell/. Fails closed if packaging changes
 # payload/source/harmony_shell_assets.h so the desktop app always carries
 # the exact bundle embedded in codex_webui.
@@ -11,7 +11,6 @@ REPO_ROOT=$(CDPATH= cd -- "$DESKTOP_DIR/.." && pwd)
 
 HEADER="$REPO_ROOT/payload/source/harmony_shell_assets.h"
 SIM_BUILD="$REPO_ROOT/tools/webui-sim/build"
-VENDOR_DIR="$REPO_ROOT/tools/webui-sim/public/vendor"
 OUT_DIR="$DESKTOP_DIR/build/shell"
 
 if [ ! -f "$HEADER" ]; then
@@ -55,14 +54,12 @@ mkdir -p "$OUT_DIR"
 cp "$SIM_BUILD/index.html" "$OUT_DIR/index.html"
 cp "$SIM_BUILD/harmony-shell.js" "$OUT_DIR/harmony-shell.js"
 cp "$SIM_BUILD/harmony-shell.css" "$OUT_DIR/harmony-shell.css"
-cp "$VENDOR_DIR/activity-ui.js" "$OUT_DIR/activity-ui.js"
-cp "$VENDOR_DIR/activity-ui.css" "$OUT_DIR/activity-ui.css"
 
-for f in index.html harmony-shell.js harmony-shell.css activity-ui.js activity-ui.css; do
+for f in index.html harmony-shell.js harmony-shell.css; do
   if [ ! -s "$OUT_DIR/$f" ]; then
     echo "bundle-shell: missing or empty output $OUT_DIR/$f" >&2
     exit 1
   fi
 done
 
-echo "bundle-shell: staged 5 files in $OUT_DIR"
+echo "bundle-shell: staged 3 files in $OUT_DIR"

@@ -114,8 +114,7 @@ tiles `#23302A` on `#A8E6C8`, the hub tile `#1E3329`, the sheet key
 
 The old token names (`--surface-*`, `--accent-*`, `--status-*`, `--key-face`
 …) stay as aliases onto the new palette until every view is ported, then
-they're removed. This is the same trick `tokens.css` already uses for the
-vendored editor.
+they're removed.
 
 Type uses the system font stack: Roboto on Android (the app's own font), SF
 on Apple, Segoe on Windows. That costs 0 bytes. Sizes follow the app:
@@ -234,7 +233,7 @@ on Apple, Segoe on Windows. That costs 0 bytes. Sizes follow the app:
   Light 2, Plug 1, Plug 2 and + / −, globally and per activity.
 - **Activities:**
   - reorder (Move up and Move down in the ⋮ menu);
-  - the vendored advanced editor;
+  - the advanced editor (`js/views/advanced-editor*.js`);
   - pressing a non-running activity's keys. This stays as "Try the buttons"
     in the activity menu, which opens `#remote/<id>` without starting it.
 - **Remote:** the send log, the resolved command for every key, and "All

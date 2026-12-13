@@ -85,8 +85,8 @@ Limits:
 ┌──────────────────────── Melodious desktop (Electron) ────────────────────┐
 │ main process (Node)                                                      │
 │  ├─ melodious://app scheme (protocol.handle)                             │
-│  │    /, /index.html, /assets/harmony-shell.{js,css},                    │
-│  │    /assets/activity-ui.{js,css}  → files inside the app               │
+│  │    /, /index.html,                                                    │
+│  │    /assets/harmony-shell.{js,css} → files inside the app              │
 │  │    every other path              → http://<hub>:8080<path>            │
 │  │                                    (+ saved Basic auth)               │
 │  ├─ settings  (hub host and port, client_id override)  settings.json    │
@@ -284,7 +284,7 @@ The catalog tab in the app, top to bottom:
 | Reused | From |
 | --- | --- |
 | The whole UI | `tools/webui-sim/public/` through `tools/package_harmony_shell.sh` → `tools/webui-sim/build/{index.html,harmony-shell.js,harmony-shell.css}` |
-| The advanced editor | `tools/webui-sim/public/vendor/activity-ui.{js,css}` (byte-identical to `payload/web/`) |
+| The advanced editor | `tools/webui-sim/public/js/views/advanced-editor*.js`, inside `harmony-shell.js` |
 | Serving the bundle and forwarding everything else | the production-preview server used for the web UI's screenshots (the model; rewritten as a `protocol.handle` handler) |
 | Catalog preview and import | `js/logitech-catalog.js` (`catalogRows`, `hubProtocolNames`, `describeCatalogRows`), the catalog tab in `js/views/device-import.js`, `importCatalog` in `js/api.js`, the hub's `/api/catalog-import` |
 | Catalog client | `tools/catalog/harmony_catalog.py`, ported to Node, with the strict callback check |
@@ -327,8 +327,8 @@ bundle copy, catalog package or token is ever committed.
 - CSP, set by the scheme handler on `index.html`:
   `default-src 'none'; script-src 'self' 'sha256-<the page's one inline script>'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://cdn.jsdelivr.net https://data.jsdelivr.com; form-action 'self'; base-uri 'none'; frame-src 'none'; object-src 'none'`.
   - The hash is worked out from the bundled page at startup.
-  - `'unsafe-inline'` for styles is needed: the shell and the vendored
-    editor use `style=` attributes.
+  - `'unsafe-inline'` for styles is needed: the shell uses `style=`
+    attributes.
   - `connect-src` is the IRDB allowlist the smoke test already polices.
 - Navigation is locked to `melodious://app`. Any other top-level
   navigation is cancelled. `window.open` and `target=_blank` links open

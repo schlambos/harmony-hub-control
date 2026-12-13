@@ -48,6 +48,10 @@ function markHubDirty(event) {
 function hasUnsavedHubEdits() {
   try {
     if (typeof document === "undefined" || isConnectPage()) return false;
+    // A view that tracks its own draft says so (the advanced editor): that
+    // also counts edits made in sheets and dialogs outside <main>.
+    const view = document.querySelector(".view.active[data-dirty]");
+    if (view) return view.dataset.dirty === "true";
     if (!hubDirty) return false;
     if (document.querySelector(HUB_SAVE_SELECTOR)) return true;
     const hash = String(window.location?.hash || "");

@@ -53,7 +53,7 @@ editor produces must pass the validation rules below before it is saved.
 - **Single save transaction:** Saves go through `POST /api/activity-save`,
   which writes `ActivityList`, `MapList`, and `FunctionList` with new etags,
   reloads the engine, and publishes a new configuration revision. The
-  advanced editor's "Refresh remote locally" republishes the stored setup
+  advanced editor's "Refresh remote" republishes the stored setup
   again without changing it. Device
   screen generation (`POST /api/device-screen`) and Home Assistant device
   updates (`POST /api/ha-devices`) use the same plugin save and publish

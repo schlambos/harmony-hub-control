@@ -27,8 +27,9 @@ The [capture script](../../../desktop/scripts/capture-guide-screenshots.mjs):
   Living Room TV, Marantz AVR and Streaming Box are illustrative, not claims
   that their underlying fixture codes match that hardware. For the advanced
   walkthrough, it keeps only the newly created, complete activity and saves
-  the editor's normal map reconciliation. Older demo activities reference
-  absent devices and would correctly prevent a whole-graph save.
+  it through the editor's **Fix and save** (it adds the missing control-group
+  map). Older demo activities reference absent devices and would correctly
+  block the save.
 - Uses Chromium for Web UI captures and the actual Electron preload/IPC for
   Desktop catalog captures. `MELODIOUS_E2E=1` and an isolated temporary
   profile disable discovery and keep saved real hubs/accounts out of scope.
@@ -82,8 +83,7 @@ Check these before changing the instructions or recapturing:
   and `device-settings-model.js`
 - `tools/webui-sim/public/js/views/{wizard,touch-screen,home-buttons,remote,remotes,restrictions-sheet}.js`
   and `tools/webui-sim/public/js/wizard-model.js`
-- `tools/webui-sim/public/js/views/activities.js` and
-  `tools/webui-sim/public/vendor/activity-ui.js` for raw/advanced edits
+- `tools/webui-sim/public/js/views/advanced-editor*.js` for raw/advanced edits
 - `desktop/src/catalog/` and `desktop/src/main.js` for sign-in/IPC behavior
 - `Android/app/src/main/kotlin/app/melodious/ui/activities/ActivityEditor.kt`,
   `StepEditing.kt`, `TouchScreenEditor.kt`, and `ui/devices/DevicesScreen.kt`

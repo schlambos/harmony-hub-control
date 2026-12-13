@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const {
@@ -16,6 +17,7 @@ const {
   buildForwardRequestHeaders,
   filterForwardResponseHeaders,
   createSchemeHandler,
+  TOTAL_TIMEOUT_MS,
 } = require("../src/scheme.js");
 
 function makeTempShellDir() {
@@ -27,8 +29,6 @@ function makeTempShellDir() {
   );
   fs.writeFileSync(path.join(dir, "harmony-shell.js"), "console.log('shell');");
   fs.writeFileSync(path.join(dir, "harmony-shell.css"), "body{background:#0e1014}");
-  fs.writeFileSync(path.join(dir, "activity-ui.js"), "console.log('editor');");
-  fs.writeFileSync(path.join(dir, "activity-ui.css"), ".editor{}");
   return { dir, inline };
 }
 
@@ -280,14 +280,12 @@ test("scheme handler serves the 5 bundle files and forwards other paths with 401
   });
 
   try {
-    // 1. Serves the 5 bundle files with CSP on index.html
+    // 1. Serves the 3 bundle files with CSP on index.html
     for (const [p, expectedType] of [
       ["/", "text/html; charset=utf-8"],
       ["/index.html", "text/html; charset=utf-8"],
       ["/assets/harmony-shell.js", "application/javascript; charset=utf-8"],
       ["/assets/harmony-shell.css", "text/css; charset=utf-8"],
-      ["/assets/activity-ui.js", "application/javascript; charset=utf-8"],
-      ["/assets/activity-ui.css", "text/css; charset=utf-8"],
     ]) {
       const res = await handler.handle(new Request(`melodious://app${p}`));
       assert.equal(res.status, 200);
@@ -462,4 +460,15 @@ test("scheme handler serves the 5 bundle files and forwards other paths with 401
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// An activity save can take the hub 20 s for its writer lock plus 120 s for
+// the engine (payload/source/webui/engine.h); the app must outwait both, or
+// it reports a timeout for a save the hub is still making.
+test("the proxy waits longer than the hub's activity save can take", () => {
+  const engine = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "../../payload/source/webui/engine.h"), "utf8");
+  const ms = (name) => Number(engine.match(new RegExp(`#define ${name} \\(?(\\d+)`))?.[1]);
+  const hubWait = ms("OFFLINE_WRITER_LOCK_WAIT_MS") + ms("OFFLINE_WRITER_ANSWER_WAIT_MS");
+  assert.ok(hubWait >= 140_000, `hub waits ${hubWait} ms`);
+  assert.ok(TOTAL_TIMEOUT_MS >= 150_000 && TOTAL_TIMEOUT_MS > hubWait, `proxy waits ${TOTAL_TIMEOUT_MS} ms`);
 });
