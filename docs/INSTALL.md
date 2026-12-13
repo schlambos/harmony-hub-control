@@ -195,6 +195,44 @@ are pruned to the newest one of each kind first (the report and the
 if you need one). This is how a hub with about 500 KB free installs a
 release whose new files total far more than that.
 
+A program that is running (the web app, the TV services, the Bluetooth
+keyboard) keeps its old file's flash until it stops. In a low-flash
+install the installers stop such a program and free its old copy before
+writing the new one, rather than writing beside it; it starts again at the
+end of the install, as it would anyway. On Hub 1's flash filled to 106 KB
+free (the level of #452), an update from 2.5.0 fits this way.
+
+If the installer can't measure the free flash at all (its probe gives no
+answer), it stops with `BLOCKED_CAPACITY` and says so, instead of
+guessing. Restart the hub and run it again; `--skip-flash-check`
+(`-SkipFlashCheck`) installs anyway, and the install then goes back to the
+previous software if flash fills up.
+
+### How the installers decide
+
+`install_webui.py`, `install_webui.ps1` and the desktop app's **Update hub…**
+use one capacity planner, written three times line for line:
+`capacity_placement` and `sequential_flash_plan` in `install_webui.py`,
+`Get-CapacityPlacement` and `Get-SequentialFlashPlan` in the PowerShell
+installer, and `capacityPlacement` in `desktop/src/hub-update.js` with
+`flash_plan_short` in `hub_update.sh`. A test runs the same hub states
+(`tools/capacity_vectors.json`) through all of them and requires the same
+answer. The numbers:
+
+| What | Value | Where it applies |
+| --- | --- | --- |
+| RAM kept free while staging in RAM | 4 MiB | on top of the staged files, rollback copies and handoff backup |
+| RAM kept free while staging on `/cache` | 1 MiB | the install's own shells and copies; below it, `/cache` isn't used either |
+| Handoff backup budget | 256 KiB | counted in RAM or on `/cache`, wherever the stage is |
+| `/cache` left for the hub's own logs and firmware updates | 1 MiB | |
+| Flash margin per file | 128 KiB + 10% | free flash the hub reports but can't write (#452) |
+
+Staging goes to RAM when it fits, else to `/cache`, else in batches that
+each fit one of those; a file that fits nowhere on its own is refused
+before anything is written. CI's `payload-budget` check keeps the payload
+small enough that a 32 MB hub with 106 KB of `/data` free can still update
+from 2.5.0, and prints how much it may still grow.
+
 - **Dead legacy data (removed automatically).** Before the capacity
   check, every install removes what Melodious or its rooting tools left
   behind and nothing reads any more: harmony-hub-root's staging folders

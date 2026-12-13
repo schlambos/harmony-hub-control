@@ -165,6 +165,34 @@ held_targets() {
   done
 }
 size_of() { ls -l "$1" 2>/dev/null | awk '{print $5}'; }
+# The flash forecast of the one-file-at-a-time install, line for line
+# install_webui.py sequential_flash_plan (tools/installer_contract_smoke.py
+# runs the same vectors through both). stdin: per file in plan order,
+# "<new flash> <new bytes> <old bytes> <held 0|1> <replace 0|1> <stoppable 0|1>";
+# $1 the free flash now. Prints how many bytes short the install is (0: fits).
+# Tier 1 needs the whole new copy plus margin; tier 2 (a replace, old copy
+# freed first) only the growth plus margin. A held-open file keeps its old
+# flash after a tier-1 rename; a held binary is freed first instead.
+flash_plan_short() {
+  awk -v avail="$1" -v mb="$FLASH_MARGIN_BYTES" -v mp="$FLASH_MARGIN_PERCENT" '
+    { est = $1; oldf = ($2 > 0) ? int(est * $3 / $2) : 0; held = $4 + 0; rep = $5 + 0; stop = $6 + 0
+      if (est == 0) { cur += oldf; net += oldf; next }
+      marg = mb + int(est * mp / 100)
+      need1 = est + marg
+      grow = est - oldf; if (grow < 0) grow = 0
+      need2 = rep ? grow + marg : need1
+      credit = oldf
+      if (held && stop && rep && cur >= need2) need = need2
+      else if (cur >= need1) { need = need1; if (held) credit = 0 }
+      else need = need2
+      if (need - net > req) req = need - net
+      net += credit - est; cur += credit - est }
+    BEGIN { cur = avail; net = 0; req = 0 }
+    END { short = req - avail; if (short < 0) short = 0; printf "%d\n", short }'
+}
+# A held-open file whose old copy may be freed first by stopping its program:
+# a binary in /data/codex/bin (install_webui.py held_binary).
+held_binary() { case "$1" in "$R/data/codex/bin/"*|/data/codex/bin/*) return 0 ;; esac; return 1; }
 link_target_of() { ls -l "$1" 2>/dev/null | sed 's/.* -> //'; }
 
 # Temp names of the post-install wiring (see reserve_wiring in apply).
@@ -201,7 +229,9 @@ status() {
       # rc4 hub-VM gate: a file a running process has open keeps its old
       # copy's flash after a tier-1 rename, so the planner must not count
       # that flash as freed by replacing it.
-      echo "$held" | grep -Fxq "$d" && echo "held_open $d"
+      # An exact line match: the stock BusyBox grep has no -x (grep -Fxq
+      # failed on every hub, so no file ever counted as held open).
+      echo "$held" | awk -v p="$d" '$0 == p { f = 1 } END { exit !f }' && echo "held_open $d"
     else
       echo "file absent $d"
     fi
@@ -247,6 +277,17 @@ cleanup_stale_stages() {
       fi
       rm -rf "$d"
     done
+  done
+  # A /cache stage install_webui.py or .ps1 left when it crashed (#453): its
+  # own sweep runs only when it runs again, and on /cache it holds flash a
+  # stock firmware download needs. Only that exact name shape, as the
+  # installers' own sweep (sweep_cache_stages); a stage a process has a
+  # file open in is left alone.
+  for d in "$R/cache"/codex-install-*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    case "${d#"$R/cache/codex-install-"}" in ''|*[!a-z0-9]*) continue ;; esac
+    held_targets | awk -v p="$d/" 'index($0, p) == 1 { f = 1 } END { exit !f }' && continue
+    rm -rf "$d"
   done
 }
 
@@ -515,6 +556,14 @@ apply() {
   # again; if it is still short, refuse with the shortfall. Skipped when
   # the app sent no probe or no estimates.
   pruned=0
+  # The app sent the probe and estimates, but the probe gives no answer: that
+  # is not a measurement. Refuse rather than guess (rc3 virtual test, finding
+  # 4); an app that sent no probe keeps the old write-and-see behaviour.
+  if [ -x "$S/codex_flash_free" ] && [ -f "$S/flash" ] && [ -s "$PLAN" ] && [ -z "$(flash_avail "$S")" ]; then
+    release_staging
+    result nothing-changed "The hub's free flash couldn't be measured, so the update can't tell whether it fits. Restart the hub and try again. Nothing changed."
+    return 1
+  fi
   flash_short() {
     fs_avail=$(flash_avail "$S")
     [ -n "$fs_avail" ] || { echo 0; return; }
@@ -525,18 +574,11 @@ apply() {
       old=0
       [ -f "$dest" ] && old=$(size_of "$dest")
       held=0
-      echo "$held_dests" | grep -Fxq "$dest" && held=1
-      echo "$est $(size_of "$S/files/$name") ${old:-0} $held"
-    done < "$PLAN" | awk -v avail="$fs_avail" -v mb="$FLASH_MARGIN_BYTES" -v mp="$FLASH_MARGIN_PERCENT" '
-      { est = $1; oldf = ($2 > 0) ? int(est * $3 / $2) : 0; held = $4 + 0
-        marg = mb + int(est * mp / 100)
-        grow = est - oldf; if (grow < 0) grow = 0
-        need = grow + marg; credit = oldf
-        if (cur >= est + marg) { need = est + marg; credit = held ? 0 : oldf }
-        if (need - cur > short) short = need - cur
-        cur += credit - est }
-      BEGIN { cur = avail; short = 0 }
-      END { printf "%d\n", short }'
+      echo "$held_dests" | awk -v p="$dest" '$0 == p { f = 1 } END { exit !f }' && held=1
+      rep=0; [ -f "$dest" ] && rep=1
+      stop=0; held_binary "$dest" && stop=1
+      echo "$est $(size_of "$S/files/$name") ${old:-0} $held $rep $stop"
+    done < "$PLAN" | flash_plan_short "$fs_avail"
   }
   short=$(flash_short)
   if [ "${short:-0}" -gt 0 ]; then
@@ -666,6 +708,7 @@ apply() {
     say "STEP pruning backup generations to the newest one (not enough flash)"
     prune_backups_to_one "$S"
   }
+  held_now=$(held_targets)
   while read md5 mode reboot name dest; do
     mkdir -p "$(dirname "$dest")"
     tier2=0
@@ -679,6 +722,9 @@ apply() {
       now=$(flash_avail_settled "$S" "$need")
       if [ -n "$now" ]; then
         [ "$now" -lt "$need" ] && beside=0
+        # A running binary: its old copy's flash comes back only once it
+        # stops, so free it first (tier 2) as the preflight planned.
+        if held_binary "$dest" && echo "$held_now" | awk -v p="$dest" '$0 == p { f = 1 } END { exit !f }'; then beside=0; fi
         say "FLASH $dest free=$now need=$need tier=$((2 - beside))"
       fi
     fi
@@ -762,6 +808,10 @@ apply() {
   fi
 
   if [ -n "$(awk '$3 == 1' "$PLAN")" ]; then
+    # The files are installed: drop the staged copies and rollback copies
+    # now, before the reboot. If the reboot silently fails, they would
+    # otherwise sit in RAM until the next update (#338 follow-up).
+    release_staging
     result ok reboot
     (sleep 3; /sbin/reboot || reboot) >/dev/null 2>&1 &
     return 0
@@ -787,6 +837,7 @@ apply() {
 case "${1:-}" in
   status) shift; status "$@" ;;
   apply) apply "$2" ;;
+  flashplan) flash_plan_short "$2" ;;
   cleanup) mkdir -p "$2"; [ -f "$2/log" ] || cp /dev/null "$2/log"; cleanup_legacy "$2"; wiring_cleanup_temps ;;
-  *) echo "usage: $0 status <dest>... | apply <stage> | cleanup <stage>" >&2; exit 2 ;;
+  *) echo "usage: $0 status <dest>... | apply <stage> | cleanup <stage> | flashplan <free bytes>" >&2; exit 2 ;;
 esac

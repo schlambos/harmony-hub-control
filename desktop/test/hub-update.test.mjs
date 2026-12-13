@@ -11,7 +11,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, changedFiles, defaultSshPath, fetchDropbear, findHubKey, flashEstimate, placementFor, planBatches, readHubPayload, readLocalHubZip, unzipCommand, updateHub: realUpdateHub } = require("../src/hub-update.js");
+const { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, changedFiles, defaultSshPath, fetchDropbear, findHubKey, flashEstimate, planBatches, readHubPayload, readLocalHubZip, unzipCommand, updateHub: realUpdateHub } = require("../src/hub-update.js");
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const mac = process.platform === "darwin";
 const win = process.platform === "win32";
@@ -958,6 +958,13 @@ test("status sweeps stale update stages but never a live apply's, its own, or a 
     fs.writeFileSync(path.join(outside, "files", "keep"), "keep");
     fs.symlinkSync(outside, path.join(volatile, "codex-update-7777"), "dir");
     fs.mkdirSync(path.join(volatile, "codex-other"), { recursive: true });
+    // A /cache stage a crashed install_webui.py left (Sprint 2 matrix, "half"):
+    // swept. A lookalike name is not.
+    const cacheLeft = path.join(fakeRoot, "cache/codex-install-0123456789ab");
+    fs.mkdirSync(cacheLeft, { recursive: true });
+    fs.writeFileSync(path.join(cacheLeft, "rb-00-x"), "old copy");
+    const cacheOther = path.join(fakeRoot, "cache/codex-install-NOT.ours");
+    fs.mkdirSync(cacheOther, { recursive: true });
 
     // A live apply for `live`: a shell staying alive with that command line.
     fs.writeFileSync(path.join(live, "hub_update.sh"), "sleep 60\n");
@@ -991,6 +998,8 @@ test("status sweeps stale update stages but never a live apply's, its own, or a 
     assert.equal(fs.existsSync(own), true, "the caller's own stage is never swept");
     assert.equal(fs.readFileSync(path.join(outside, "files", "keep"), "utf8"), "keep", "a symlinked stage is left alone");
     assert.equal(fs.existsSync(path.join(volatile, "codex-other")), true);
+    assert.equal(fs.existsSync(cacheLeft), false, "a crashed installer's /cache stage is swept");
+    assert.equal(fs.existsSync(cacheOther), true, "only the exact codex-install-<hex> shape");
   } finally {
     sleeper?.kill("SIGKILL");
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1308,6 +1317,60 @@ test("hub_update.sh refuses before writing anything when the update can't fit ev
   }
 });
 
+test("hub_update.sh refuses before writing anything when the flash probe it was sent gives no answer", { skip: win }, () => {
+  // rc3 virtual test, finding 4: "couldn't measure" used to fall through to
+  // write-and-see. A probe that was sent and stays silent is not a
+  // measurement: refuse, say so, change nothing.
+  const dir = tmp();
+  try {
+    const files = [{ name: "big", flash: 139568 }];
+    const { realStage, hubRoot } = flashStage(dir, { avail: 4000000, files });
+    fs.writeFileSync(path.join(realStage, "codex_flash_free"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    const script = path.join(ROOT, "desktop/src/hub-update/hub_update.sh");
+    assert.throws(() => execFileSync("/bin/sh", [script, "apply", realStage], {
+      env: { ...process.env, HUB_UPDATE_ROOT: hubRoot, HUB_FLASH_SETTLE: "0" }, stdio: "pipe",
+    }), { status: 1 });
+    const log = fs.readFileSync(path.join(realStage, "log"), "utf8");
+    assert.match(log, /^RESULT nothing-changed The hub's free flash couldn't be measured.* Nothing changed\.$/m);
+    assert.doesNotMatch(log, /STEP backing up|STEP installing/);
+    assert.equal(fs.readFileSync(files[0].dest, "utf8"), "old-big");
+    assert.equal(fs.existsSync(path.join(realStage, "files")), false, "staged files released");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("hub_update.sh drops its staged files and rollback copies before it reboots (#338 follow-up)", { skip: win }, () => {
+  // If the reboot silently fails, nothing would ever free that RAM. The
+  // files are installed by then, so the copies are not needed any more.
+  const dir = tmp();
+  try {
+    const { realStage } = makeApplyingHub(dir, { memFreeKb: 16384 });
+    const hubRoot = path.join(dir, "hubroot");
+    const dest = path.join(hubRoot, "data/codex/plugin.lua");
+    fs.mkdirSync(path.join(realStage, "files"), { recursive: true });
+    fs.writeFileSync(dest, "old");
+    fs.writeFileSync(path.join(realStage, "files", "p"), "new");
+    fs.writeFileSync(path.join(realStage, "plan"), `${md5("new")} 644 1 p ${dest}\n`);
+    // A reboot that does nothing: the script must not depend on it.
+    const bin = path.join(dir, "bin");
+    fs.mkdirSync(bin);
+    for (const name of ["reboot", "sleep"]) fs.writeFileSync(path.join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const script = path.join(ROOT, "desktop/src/hub-update/hub_update.sh");
+    execFileSync("/bin/sh", [script, "apply", realStage], {
+      env: { ...process.env, HUB_UPDATE_ROOT: hubRoot, PATH: `${bin}:${process.env.PATH}` }, stdio: "pipe",
+    });
+    const log = fs.readFileSync(path.join(realStage, "log"), "utf8");
+    assert.match(log, /^RESULT ok reboot$/m);
+    assert.equal(fs.readFileSync(dest, "utf8"), "new");
+    assert.equal(fs.existsSync(path.join(realStage, "files")), false, "staged files freed before the reboot");
+    assert.equal(fs.existsSync(path.join(realStage, "rb")), false, "rollback copies freed before the reboot");
+    assert.equal(fs.existsSync(path.join(realStage, "log")), true, "the log stays for the app");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the app's flash estimate is the installer's (install_webui.py flash_estimate)", () => {
   // 40-byte directory entry + name, then one 68-byte node header per 4 KiB
   // page holding the smaller of the page and its zlib level-3 stream.
@@ -1364,6 +1427,7 @@ test("placement: RAM first, then /cache flash, then batches, then a refusal", ()
   const one = [file("a", 300_000, "/data/codex/a")];
   estimates.set("/data/codex/a", 150_000);
   sizes.set("/data/codex/a", 100_000);
+  const placementFor = (files, c) => planBatches(files, c)?.[0]?.where ?? null;
   assert.equal(placementFor(one, ctx), "ram");
 
   // @clemon79's hub: about 5.5 MB of RAM free against 2.55 MB of rollback
@@ -1385,8 +1449,8 @@ test("placement: RAM first, then /cache flash, then batches, then a refusal", ()
   const many = [file("a", 300_000, "/data/codex/a"), file("b", 300_000, "/data/codex/b"), file("c", 300_000, "/data/codex/c")];
   for (const f of many) { estimates.set(f.dest, 150_000); sizes.set(f.dest, 100_000); }
   const batches = planBatches(many, { ...ctx, memfreeBytes: 5_200_000, cacheAvail: 600_000 });
-  assert.ok(batches && batches.length > 1, `expected several batches, got ${JSON.stringify(batches?.map((b) => b.length))}`);
-  assert.equal(batches.flat().length, 3, "every file is in exactly one batch");
+  assert.ok(batches && batches.length > 1, `expected several batches, got ${JSON.stringify(batches?.map((b) => b.files.length))}`);
+  assert.equal(batches.flatMap((b) => b.files).length, 3, "every file is in exactly one batch");
 });
 
 test("a RAM-short hub stages the update on /cache flash, not in RAM (#453)", { skip: win }, async () => {

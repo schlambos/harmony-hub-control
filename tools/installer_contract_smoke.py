@@ -1518,7 +1518,10 @@ class PythonInstallerMutating(unittest.TestCase):
         self.hub.flash_probe = False
         webui = INST.flash_estimate((INST.PAYLOAD / "bin" / "codex_webui").read_bytes(), "codex_webui.codex-new")
         self.hub.available_bytes = webui  # earlier copies use some of it
-        code, stdout, stderr = self.harness.run(self.harness.base_argv())
+        # Unmeasured flash refuses by default now; --skip-flash-check is the
+        # owner saying "install anyway", which is where the two-phase commit
+        # is the only protection left.
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--skip-flash-check"))
         self.assertEqual(code, 2, stderr or stdout)
         self.assertEqual(kv_multi(stdout, "verdict")[-1], INST.VERDICT_CAPACITY)
         self.assertEqual(kv_value(stdout, "flash_capacity_check"), "two-phase-commit")
@@ -1752,6 +1755,33 @@ class PythonInstallerLowRam(unittest.TestCase):
         helper = f"{self.hub.stage}/{INST.FLASH_HELPER_NAME}"
         return [e for e in self.hub.events if e[0] == "staged_upload" and e[1] != helper]
 
+    def cache_needs(self) -> tuple[int, int]:
+        """(/cache free the whole update needs staged at once, /cache free
+        its largest single file needs), from this payload and this fake
+        hub's files, as the planner counts them: derived at test time, so a
+        payload that grows can't silently turn a test of one path into a
+        test of another (#505, #518, #556 hit exactly that)."""
+        inst = INST.Installer.__new__(INST.Installer)
+        inst.args = INST.parse_args(["--hub-host", FAKE_HUB_HOST, "--hub-id", FAKE_HUB_ID])
+        inst.hub_id = FAKE_HUB_ID
+        inst.build_inventory()
+        per_file = []
+        for cand in inst.candidates:
+            old = self.hub.fs.get(cand.dest)
+            if cand.condition == "if-missing" and old is not None:
+                continue
+            if old is not None and md5_bytes(old["data"]) == cand.md5:
+                continue
+            old_size = len(old["data"]) if old is not None else 0
+            on_cache = cand.flash_bytes + (cand.flash_bytes * old_size // max(cand.bytes, 1) if old is not None else 0)
+            per_file.append(on_cache)
+
+        def need(total: int) -> int:
+            on = total + INST.HANDOFF_BUDGET_BYTES
+            return on + INST.flash_margin(on) + INST.CACHE_MIN_FREE_BYTES
+
+        return need(sum(per_file)), need(max(per_file))
+
     def test_ram_is_measured_before_anything_is_uploaded(self):
         """[PYTHON BEHAVIORAL] /proc/meminfo is read before the first candidate
         byte reaches the hub, and a hub that fits nowhere uploads nothing."""
@@ -1779,12 +1809,9 @@ class PythonInstallerLowRam(unittest.TestCase):
         rollback copies are staged on /cache flash, the install finishes, every
         file is verified, and the /cache staging tree is removed."""
         self.hub.ram_free_kb = 1024
-        # This fixture models a hub's real /cache (4.4 MB). The fake's
-        # default 4,000,000-byte value no longer holds the whole update in
-        # one batch now that the combined web UI is ~11 KB larger (#505)
-        # and the #504 payload growth sits on top of that, which would
-        # make this test exercise batching instead.
-        self.hub.cache_available_bytes = 4_400_000
+        # Exactly what the whole update needs on /cache, from this payload:
+        # one batch, however the payload grows.
+        self.hub.cache_available_bytes = self.cache_needs()[0]
         code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_value(stdout, "stage_placement"), "cache")
@@ -1815,7 +1842,7 @@ class PythonInstallerLowRam(unittest.TestCase):
         """[PYTHON BEHAVIORAL] a RAM-short hub whose last rename fails rolls
         every touched file back from the /cache rollback copies, byte for byte."""
         self.hub.ram_free_kb = 1024
-        self.hub.cache_available_bytes = 4_400_000
+        self.hub.cache_available_bytes = self.cache_needs()[0]
         self.hub.fail_rename_dest = self.webui_dest
         code, _stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 1, stderr)
@@ -1833,9 +1860,11 @@ class PythonInstallerLowRam(unittest.TestCase):
         """[PYTHON BEHAVIORAL] a hub too small for the whole update anywhere
         installs it in batches, each with its own verified rollback copies."""
         self.hub.ram_free_kb = 6000
-        # #460: the reserve leaves /cache usable for one big file but not the
-        # whole update, so the installer still batches.
-        self.hub.cache_available_bytes = 3_000_000
+        # /cache holds the largest file alone but not the whole update
+        # (derived from this payload), so the installer has to batch.
+        whole, largest = self.cache_needs()
+        self.assertLess(largest, whole)
+        self.hub.cache_available_bytes = (largest + whole) // 2
         code, stdout, stderr = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 0, stderr or stdout)
         self.assertGreater(int(kv_value(stdout, "batch_count")), 1)
@@ -1849,7 +1878,8 @@ class PythonInstallerLowRam(unittest.TestCase):
         """[PYTHON BEHAVIORAL] a hub too small even for one file gets a clear
         refusal with the real numbers, before anything is written."""
         self.hub.ram_free_kb = 1024
-        self.hub.cache_available_bytes = 200_000
+        # One byte short of what the largest file needs on its own.
+        self.hub.cache_available_bytes = self.cache_needs()[1] - 1
         code, stdout, _ = self.harness.run(self.harness.base_argv())
         self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ROLLBACK_CAPACITY)
@@ -2530,28 +2560,36 @@ class PythonInstallerFlash(unittest.TestCase):
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
         self.assertEqual(install_file_dests(self.hub, rollback=False)[-1], INST.WEBUI_DEST)
 
-    def test_unmeasurable_flash_falls_back_to_two_phase_commit(self):
-        """[PYTHON BEHAVIORAL] when the probe fails the run is not blocked;
-        the two-phase commit still protects the hub."""
+    def test_unmeasurable_flash_refuses_before_any_write(self):
+        """[PYTHON BEHAVIORAL] rc3 virtual test, finding 4: when the probe
+        can't answer the preflight refuses (BLOCKED_CAPACITY, with the reason
+        and what to do) instead of guessing ALLOWED, and writes nothing.
+        --skip-flash-check still installs, behind the two-phase commit."""
         prime_upgrade_hub(self.hub)
         self.hub.flash_probe = False
-        code, stdout, _ = self.harness.run(self.harness.base_argv("--preflight-only"))
-        self.assertEqual(code, 0, stdout)
+        code, stdout, _ = self.harness.run(self.harness.base_argv())
+        self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "flash_capacity_check"), "two-phase-commit")
         self.assertIsNone(kv_value(stdout, "flash_free_bytes"))
-        self.assertIn("couldn't be measured", stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
+        self.assertIn("couldn't measure the hub's free flash", stdout)
+        self.assertIn("--skip-flash-check", stdout)
+        self.assertEqual(self.persistent_writes(), [])
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--preflight-only", "--skip-flash-check"))
+        self.assertEqual(code, 0, stderr or stdout)
         self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_ALLOWED)
 
-    def test_missing_helper_falls_back(self):
+    def test_missing_helper_refuses(self):
         """[PYTHON BEHAVIORAL] a payload without the probe binary uploads no
-        probe and falls back to the two-phase commit."""
+        probe, so flash is unmeasured and the preflight refuses."""
         prime_upgrade_hub(self.hub)
         old = INST.FLASH_HELPER
         INST.FLASH_HELPER = INST.PAYLOAD / "helpers" / "missing-flash-probe"
         self.addCleanup(setattr, INST, "FLASH_HELPER", old)
         code, stdout, _ = self.harness.run(self.harness.base_argv("--preflight-only"))
-        self.assertEqual(code, 0, stdout)
+        self.assertEqual(code, 2, stdout)
         self.assertEqual(kv_value(stdout, "flash_capacity_check"), "two-phase-commit")
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
         self.assertIn("is missing", stdout)
         self.assertNotIn(("flash_probe",), self.hub.events)
 
@@ -6756,7 +6794,7 @@ class PowerShellStaticContract(unittest.TestCase):
         seq = self.ps_function("Install-FilesSequentially")
         # The tier comes from the flash measured at this step.
         self.assertLess(seq.index("Measure-StepFlash $need1"), seq.index("Write-NewCopy $cand $new"))
-        self.assertIn("$tier2 = ($replace -and ($avail -lt $need1))", seq)
+        self.assertIn("$tier2 = ($replace -and (($avail -lt $need1) -or $plannedStop))", seq)
         self.assertIn('KV "step_flash dest=$($cand.Dest) free=$avail need=$need1 tier=$tierShown"', seq)
         # Planned tiers only when the probe gives no answer.
         self.assertRegex(seq, r"if \(\$null -eq \$avail\) \{\s+\$tier2 = \(\$Tier2Dests -ccontains \$cand\.Dest\)")
@@ -6780,7 +6818,7 @@ class PowerShellStaticContract(unittest.TestCase):
         # Python carries the same steps under the same key=value names.
         for text in ('kv(f"step_flash dest={cand.dest} free={avail} need={need1} tier={2 if tier2 else 1}")',
                      'kv(f"step_no_space dest={cand.dest} tier=1")', 'kv(f"step_no_space dest={cand.dest} tier=2")',
-                     'kv(f"low_flash_prune_for={dest}")', "tier2 = replace and avail < need1"):
+                     'kv(f"low_flash_prune_for={dest}")', "tier2 = replace and (avail < need1 or planned_stop)"):
             self.assertIn(text, INST_SOURCE, text)
 
     def test_trap_guarantees_staging_cleanup(self):
@@ -6858,6 +6896,58 @@ def shipped_ps1_files() -> list[Path]:
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in skip)
         found.extend(Path(root) / name for name in sorted(files) if name.lower().endswith(".ps1"))
     return found
+
+
+@unittest.skipUnless(shutil.which("pwsh") and os.name == "posix", "[PS1 RUNTIME-OPTIONAL] needs pwsh and a POSIX /bin/sh")
+class PowerShellRemoteQuote(unittest.TestCase):
+    """[PS1 RUNTIME-OPTIONAL] Remote-Quote, taken from the script and run
+    under pwsh, quotes for the hub's sh: every value comes back unchanged
+    through a real /bin/sh, including the nested
+    quotes of the Harmony-NG restore command (Sprint 2 matrix, state ng: the
+    old quoting made that command a shell syntax error)."""
+
+    VALUES = ["plain", "/usr/sbin/dropbearkey", "it's", "a'b'c", "'", "''", 'say "hi"', "x y $HOME `id`"]
+
+    def test_values_survive_a_real_shell(self):
+        driver = r"""
+$path = '__PS1__'; $t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$t, [ref]$e)
+foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    if (@("Remote-Quote", "Get-HarmonyNgRemoveCommand") -contains $fn.Name) { Invoke-Expression $fn.Extent.Text }
+}
+$HarmonyNgBackupPrefix = "/data/codex-backups/harmony-ng-"
+$vals = Get-Content -Raw '__VALS__' | ConvertFrom-Json
+$links = [ordered]@{ "/usr/sbin/dropbearkey" = "/data/dropbearmulti" }
+ConvertTo-Json -Compress -InputObject @{ quoted = @($vals | ForEach-Object { Remote-Quote $_ }); ng = (Get-HarmonyNgRemoveCommand $links) }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            vals = Path(tmp) / "vals.json"
+            vals.write_text(json.dumps(self.VALUES))
+            proc = subprocess.run(["pwsh", "-NoProfile", "-Command",
+                                   driver.replace("__PS1__", str(INSTALLER_PS1)).replace("__VALS__", str(vals))],
+                                  capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        for value, quoted in zip(self.VALUES, out["quoted"]):
+            got = subprocess.run(["/bin/sh", "-c", f"printf %s {quoted}"], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(got, value)
+        # The whole Harmony-NG command parses under sh, and the restore
+        # script it writes is the same text Python's command writes.
+        ng = out["ng"]
+        self.assertEqual(subprocess.run(["/bin/sh", "-n", "-c", ng], capture_output=True).returncode, 0, ng)
+        def restore_text(cmd: str) -> str:
+            part = cmd.split("printf '%s\\n' ", 1)[1].split(' > "$B/restore.sh"', 1)[0]
+            return subprocess.run(["/bin/sh", "-c", f"printf '%s\\n' {part}"], capture_output=True, text=True, check=True).stdout
+        # Both restore scripts, run against a scratch root, put the same link back.
+        py = INST.harmony_ng_remove_command({"/usr/sbin/dropbearkey": "/data/dropbearmulti"})
+        made = []
+        for cmd in (ng, py):
+            with tempfile.TemporaryDirectory() as root:
+                (Path(root) / "usr/sbin").mkdir(parents=True)
+                script = restore_text(cmd).replace("/usr/sbin/", f"{root}/usr/sbin/")
+                subprocess.run(["/bin/sh", "-c", script], check=True)
+                made.append(os.readlink(Path(root) / "usr/sbin/dropbearkey"))
+        self.assertEqual(made, ["/data/dropbearmulti", "/data/dropbearmulti"])
 
 
 class PowerShell51Encoding(unittest.TestCase):
@@ -7257,39 +7347,159 @@ class InstallerParityContract(unittest.TestCase):
         self.assertEqual(INST.LOW_FLASH_KEEP, 1)
         self.assertEqual(int(re.search(r"\$LowFlashKeep\s*=\s*(\d+)", self.ps1).group(1)), INST.LOW_FLASH_KEEP)
 
-    def test_placement_formulas_match(self):
-        """[PARITY] fits_ram / fits_cache / placementFor are the same
-        formulas with the same operands in all three decision makers."""
-        self.assertIn(
-            "self.ram_free_bytes >= staged + rollback + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES",
-            INST_SOURCE,
+    def test_planners_agree_on_every_vector(self):
+        """[PARITY] One capacity planner: every hub state in
+        tools/capacity_vectors.json goes through install_webui.py
+        capacity_placement, install_webui.ps1 Get-CapacityPlacement (its own
+        function, taken from the script and run under pwsh) and
+        desktop/src/hub-update.js capacityPlacement (run under node). All
+        three must return the same batches, placements and refusal."""
+        vectors = json.loads((TOOLS_DIR / "capacity_vectors.json").read_text())["vectors"]
+        py = {}
+        for v in vectors:
+            batches, refused = INST.capacity_placement([tuple(c) for c in v["costs"]], v["ram_free"], v["cache_avail"])
+            py[v["name"]] = {"batches": [[list(idx), where] for idx, where in batches], "refused": refused}
+        # The planner must reach every outcome somewhere in the vectors.
+        kinds = {("refused" if r["refused"] is not None else
+                  "batched" if len(r["batches"]) > 1 else
+                  r["batches"][0][1] if r["batches"] else "nothing") for r in py.values()}
+        self.assertEqual(kinds, {"ram", "cache", "batched", "refused", "nothing"}, kinds)
+
+        js_driver = (
+            "const { capacityPlacement } = require(process.argv[1]);"
+            "const vs = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8')).vectors;"
+            "const out = {};"
+            "for (const v of vs) { const r = capacityPlacement(v.costs, v.ram_free, v.cache_avail);"
+            " out[v.name] = { batches: r.batches.map((b) => [b.idx, b.where]), refused: r.refused }; }"
+            "process.stdout.write(JSON.stringify(out));"
         )
-        self.assertIn(
-            "self.cache_avail >= cache_bytes + flash_margin(cache_bytes) + CACHE_MIN_FREE_BYTES",
-            INST_SOURCE,
+        proc = subprocess.run(
+            ["node", "-e", js_driver, str(HUB_UPDATE_JS), str(TOOLS_DIR / "capacity_vectors.json")],
+            capture_output=True, text=True, timeout=120, check=False,
         )
-        self.assertIn(
-            "$RamFreeBytes -ge ($Staged + $Rollback + $HandoffBudgetBytes + $RamMarginBytes)",
-            self.ps1,
-        )
-        self.assertIn(
-            "$CacheAvail -ge ($CacheBytes + (Get-FlashMargin $CacheBytes) + $CacheMinFreeBytes)",
-            self.ps1,
-        )
-        self.assertIn(
-            "memfreeBytes >= staged + rollback + HANDOFF_BYTES + RAM_MARGIN_BYTES",
-            self.js,
-        )
-        self.assertIn(
-            "cacheAvail >= onFlash + flashMargin(onFlash) + CACHE_MIN_FREE_BYTES",
-            self.js,
-        )
-        # Batching when neither fits exists in all three decision makers.
-        self.assertIn("plan_placement", INST_SOURCE)
-        self.assertIn("function Set-Placement(", self.ps1)
-        self.assertIn("function planBatches(", self.js)
-        # And on the hub, hub_update.sh refuses with the measured numbers
-        # rather than a bare verdict word.
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), py, "desktop/src/hub-update.js disagrees with install_webui.py")
+
+        if not shutil.which("pwsh"):
+            self.skipTest("pwsh not installed: PowerShell planner checked statically only")
+        ps_driver = r"""
+$ErrorActionPreference = "Stop"
+$path = '__PS1__'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { exit 1 }
+foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    if (@("Get-FlashMargin", "Get-CapacityPlacement") -contains $fn.Name) { Invoke-Expression $fn.Extent.Text }
+}
+$text = [IO.File]::ReadAllText($path)
+foreach ($v in "FlashMarginBytes", "FlashMarginPercent", "RamMarginBytes", "HandoffBudgetBytes", "CacheMinFreeBytes", "CacheStageRamFloorBytes") {
+    $m = [regex]::Match($text, "(?m)^\`$$v = (.+?)\r?$")
+    if (-not $m.Success) { Write-Error "no `$$v"; exit 1 }
+    Set-Variable -Name $v -Value (Invoke-Expression $m.Groups[1].Value) -Scope Script
+}
+$vs = (Get-Content -Raw '__VEC__' | ConvertFrom-Json).vectors
+$out = [ordered]@{}
+foreach ($v in $vs) {
+    $costs = @(); foreach ($c in $v.costs) { $costs += ,@([long]$c[0], [long]$c[1], [long]$c[2]) }
+    $cache = $null; if ($null -ne $v.cache_avail) { $cache = [long]$v.cache_avail }
+    $r = Get-CapacityPlacement $costs ([long]$v.ram_free) $cache
+    $b = @(); foreach ($x in $r.Batches) { $b += ,@(@($x.Idx | ForEach-Object { [int]$_ }), $x.Where) }
+    $refused = $null; if ($r.Refused -ge 0) { $refused = [int]$r.Refused }
+    $out[$v.name] = [ordered]@{ batches = $b; refused = $refused }
+}
+ConvertTo-Json -InputObject $out -Depth 8 -Compress
+"""
+        ps_driver = ps_driver.replace("__PS1__", str(INSTALLER_PS1)).replace("__VEC__", str(TOOLS_DIR / "capacity_vectors.json"))
+        proc = subprocess.run(["pwsh", "-NoProfile", "-Command", ps_driver],
+                              capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        ps = json.loads(proc.stdout)
+        for name, want in py.items():
+            got = ps[name]
+            # ConvertTo-Json flattens a one-element array: normalize.
+            batches = got["batches"] or []
+            if batches and not isinstance(batches[0], list):
+                batches = [batches]
+            batches = [[idx if isinstance(idx, list) else [idx], where] for idx, where in batches]
+            self.assertEqual({"batches": batches, "refused": got["refused"]}, want, f"install_webui.ps1 disagrees on {name}")
+
+    def test_flash_planners_agree_on_every_vector(self):
+        """[PARITY] One flash forecast: every sequential vector in
+        tools/capacity_vectors.json goes through install_webui.py
+        sequential_flash_plan, install_webui.ps1 Get-SequentialFlashPlan
+        (under pwsh) and hub_update.sh's flash_plan_short (under /bin/sh,
+        via its flashplan command). Python and PowerShell must agree on fit,
+        tier 2 and the flash required; hub_update.sh on the shortfall."""
+        vectors = json.loads((TOOLS_DIR / "capacity_vectors.json").read_text())["sequential"]
+        py = {}
+        for v in vectors:
+            fits, tier2, req = INST.sequential_flash_plan([tuple(bool(x) if i >= 2 else x for i, x in enumerate(st)) for st in v["steps"]], v["avail"])
+            py[v["name"]] = {"fits": fits, "tier2": tier2, "required": req, "short": max(0, req - v["avail"])}
+        self.assertTrue(any(r["fits"] for r in py.values()) and not all(r["fits"] for r in py.values()))
+        self.assertTrue(py["hub1-rc4-584896"]["fits"] and not py["hub1-rc4-584895"]["fits"], py["hub1-rc4-584896"])
+        if os.name == "posix":
+            for v in vectors:
+                # hub_update.sh gets "<new flash> <new bytes> <old bytes>" and
+                # scales: old flash = new flash * old bytes / new bytes, so
+                # passing new bytes = new flash gives old flash exactly. The
+                # desktop updater never hard-links a file, so a step with no
+                # new flash (a link) does not reach it.
+                if any(st[0] == 0 for st in v["steps"]):
+                    continue
+                text = "".join(f"{n} {n} {o} {h} {r} {st}\n" for n, o, h, r, st in v["steps"])
+                proc = subprocess.run(["/bin/sh", str(HUB_UPDATE_SH), "flashplan", str(v["avail"])],
+                                      input=text, capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(int(proc.stdout.strip()), py[v["name"]]["short"], f"hub_update.sh disagrees on {v['name']}")
+        if not shutil.which("pwsh"):
+            self.skipTest("pwsh not installed")
+        ps_driver = r"""
+$ErrorActionPreference = "Stop"
+$path = '__PS1__'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) { exit 1 }
+foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    if (@("Get-FlashMargin", "Get-SequentialFlashPlan") -contains $fn.Name) { Invoke-Expression $fn.Extent.Text }
+}
+$text = [IO.File]::ReadAllText($path)
+foreach ($v in "FlashMarginBytes", "FlashMarginPercent") {
+    $m = [regex]::Match($text, "(?m)^\`$$v = (.+?)\r?$")
+    Set-Variable -Name $v -Value (Invoke-Expression $m.Groups[1].Value) -Scope Script
+}
+$vs = (Get-Content -Raw '__VEC__' | ConvertFrom-Json).sequential
+$out = [ordered]@{}
+foreach ($v in $vs) {
+    $steps = @(); foreach ($st in $v.steps) { $steps += ,@([long]$st[0], [long]$st[1], [bool]$st[2], [bool]$st[3], [bool]$st[4]) }
+    $r = Get-SequentialFlashPlan $steps ([long]$v.avail)
+    $out[$v.name] = [ordered]@{ fits = [bool]$r.Fits; tier2 = @($r.Tier2 | ForEach-Object { [int]$_ }); required = [long]$r.Required }
+}
+ConvertTo-Json -InputObject $out -Depth 6 -Compress
+"""
+        ps_driver = ps_driver.replace("__PS1__", str(INSTALLER_PS1)).replace("__VEC__", str(TOOLS_DIR / "capacity_vectors.json"))
+        proc = subprocess.run(["pwsh", "-NoProfile", "-Command", ps_driver], capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        ps = json.loads(proc.stdout)
+        for name, want in py.items():
+            got = ps[name]
+            tier2 = got["tier2"] if isinstance(got["tier2"], list) else [got["tier2"]]
+            self.assertEqual({"fits": got["fits"], "tier2": tier2, "required": got["required"]},
+                             {k: want[k] for k in ("fits", "tier2", "required")}, f"install_webui.ps1 disagrees on {name}")
+
+    def test_planner_entry_points_use_the_one_planner(self):
+        """[PARITY] Each installer's placement goes through its planner
+        function (nothing re-derives a placement on its own), the PowerShell
+        installer installs in batches like the other two, and hub_update.sh,
+        which re-checks RAM on the hub, uses the same numbers."""
+        self.assertIn("capacity_placement(costs, self.ram_free_bytes, self.cache_avail)", INST_SOURCE)
+        self.assertIn("Get-CapacityPlacement $costs $RamFreeBytes $CacheAvail", self.ps1)
+        self.assertIn("capacityPlacement(changed.map((f) => fileCosts(f, ctx)), ctx.memfreeBytes, ctx.cacheAvail)", self.js)
+        self.assertIn("for ($bi = 0; $bi -lt $Batches.Count; $bi++)", self.ps1)
+        self.assertNotIn("placementFor(", self.js)
+        self.assertEqual(_eval_product(self.ps1, r"\$CacheStageRamFloorBytes\s*=\s*([\d\s\*]+)"), INST.CACHE_STAGE_RAM_FLOOR_BYTES)
+        self.assertEqual(_eval_product(self.js, r"FLASH_STAGE_RAM_MARGIN_BYTES\s*=\s*([\d\s\*]+)"), INST.CACHE_STAGE_RAM_FLOOR_BYTES)
+        self.assertEqual(int(re.search(r"^  ram_need=(\d+)$", self.sh, re.M).group(1)) * 1024, INST.CACHE_STAGE_RAM_FLOOR_BYTES)
+        self.assertEqual(int(re.search(r"^HANDOFF_BUDGET=(\d+)$", self.sh, re.M).group(1)), INST.HANDOFF_BUDGET_BYTES)
         self.assertIn('result nothing-changed "The hub doesn\'t have enough free memory for a safe update (${free} kB free, ${ram_need} kB needed). Nothing changed."', self.sh)
         self.assertIn("stage_on_flash", self.sh)
 

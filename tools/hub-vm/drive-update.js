@@ -20,7 +20,8 @@ const path = require("node:path");
 const os = require("node:os");
 
 const HERE = path.join(__dirname);
-const DESKTOP = path.join(HERE, "..", "..", "desktop");
+// HUBVM_DESKTOP drives another checkout's desktop app (tools/hub-vm/matrix.sh --tree).
+const DESKTOP = process.env.HUBVM_DESKTOP || path.join(HERE, "..", "..", "desktop");
 const { reinstallHub } = require(path.join(DESKTOP, "src/hub-reinstall.js"));
 const { findHubKey, updateHub } = require(path.join(DESKTOP, "src/hub-update.js"));
 const { fetchHubVersion } = require(path.join(DESKTOP, "src/updates.js"));
@@ -37,6 +38,11 @@ const hub = {
 };
 const zipPath = arg("--zip", "");
 const keyPath = arg("--key", findHubKey() || path.join(os.homedir(), ".ssh/harmony_owner_ed25519"));
+// --force answers "Reinstall All Files" instead of "Update"/"Repair".
+const force = process.argv.includes("--force");
+// The pinned Dropbear as the offline copy (tools/hub-vm/matrix.sh): the VM
+// has no route to GitHub, and the update must not need one to be tested.
+const dropbearBody = process.env.MATRIX_DROPBEAR ? require("node:fs").readFileSync(process.env.MATRIX_DROPBEAR) : null;
 
 if (!zipPath) {
   console.error("FAIL: --zip <melodious-hub zip> is required");
@@ -51,6 +57,7 @@ const showMessage = async (options) => {
   log("DIALOG", JSON.stringify({ type: options.type, message: options.message, buttons }));
   let response;
   if (buttons.includes("Choose a Hub Zip…")) response = 1;
+  else if (force && buttons.includes("Reinstall All Files")) response = buttons.indexOf("Reinstall All Files");
   else if (buttons.includes("Update")) response = 0;
   else if (buttons.includes("Install")) response = 1;
   else if (buttons.includes("Replace 1 File")) response = 1;
@@ -77,8 +84,12 @@ const showMessage = async (options) => {
         sshPort: hub.sshPort,
         authHeader: null,
         keyPath,
+        ...(dropbearBody ? { dropbearBody } : {}),
         userAgent: "Melodious hub-vm drive-update",
         onStep: (text) => log("STEP", text),
+      }).catch((err) => {
+        if (err && err.hubLog) log("HUBLOG\n" + err.hubLog);
+        throw err;
       }),
     showMessage,
     onStart: () => log("onStart: work begins"),
@@ -88,5 +99,6 @@ const showMessage = async (options) => {
   process.exit(result && result.ok ? 0 : 1);
 })().catch((err) => {
   log("FATAL", err && err.stack ? err.stack : String(err));
+  if (err && err.hubLog) log("HUBLOG\n" + err.hubLog);
   process.exit(2);
 });

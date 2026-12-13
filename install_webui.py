@@ -132,6 +132,11 @@ CACHE_OTA_PROBE = (
     '[ -e "$p" ] && echo "ota=$p"; done; :'
 )
 CACHE_MIN_FREE_BYTES = 1024 * 1024
+# A /cache stage costs no RAM, but the install still runs shells, cp, mv and
+# md5sum on the hub while the engine stays resident: this much usable RAM
+# must be left, or /cache is not an option either (rc4 hub-VM gate). Same
+# floor as desktop/src/hub-update.js and hub_update.sh.
+CACHE_STAGE_RAM_FLOOR_BYTES = 1024 * 1024
 HANDOFF_ROOT = "/data/codex-backups"
 HANDOFF_BUDGET_BYTES = 256 * 1024
 HANDOFF_KEEP = 3
@@ -1808,6 +1813,121 @@ def flash_margin(estimate: int) -> int:
     return FLASH_MARGIN_BYTES + estimate * FLASH_MARGIN_PERCENT // 100
 
 
+def held_binary(dest: str) -> bool:
+    """A held-open file whose old copy may be freed first (tier 2) by
+    stopping its program: a binary in /data/codex/bin. Scripts are never
+    emptied under a running shell, which reads them as it goes."""
+    return dest.startswith(BIN_DIR + "/")
+
+
+def sequential_flash_plan(steps: list[tuple[int, int, bool, bool, bool]], avail: int) -> tuple[bool, list[int], int]:
+    """The one-file-at-a-time flash forecast all three installers make
+    (install_webui.ps1 Get-SequentialFlashPlan and hub_update.sh's flash_short
+    awk are copies; tools/installer_contract_smoke.py runs the same vectors
+    through all three).
+
+    steps: per changed file in install order, (new-copy flash, old-copy
+    flash, held open, is a replace, may stop to free first). Tier 1 writes
+    the new copy beside the live file: free flash must cover the whole new
+    copy plus margin. Tier 2 (replaces only) frees the old copy first: only
+    the growth plus margin. A replaced file a running process holds open
+    keeps its old flash after a tier-1 rename, so that step gets no credit;
+    tier 2 stops the process and does. So a held file that may be stopped
+    (held_binary) takes tier 2 whenever tier 2 fits: its program is
+    restarted at the end of the install anyway, and the flash comes back
+    now instead of after the install (rc4 hub-VM gate: crediting nothing
+    there needed 908 KB free on Hub 1's flash where 578 KB is enough).
+    Returns (fits, tier-2 step indexes, start flash required).
+    """
+    cursor = avail
+    net_before = 0
+    required = 0
+    fits = True
+    tier2: list[int] = []
+    for i, (new_cost, old_flash, held, replace, stoppable) in enumerate(steps):
+        if new_cost == 0:
+            cursor += old_flash
+            net_before += old_flash
+            continue
+        need1 = new_cost + flash_margin(new_cost)
+        need2 = max(0, new_cost - old_flash) + flash_margin(new_cost) if replace else need1
+        credit = old_flash
+        if held and stoppable and replace and cursor >= need2:
+            tier2.append(i)
+            need = need2
+        elif cursor >= need1:
+            need = need1
+            if held:
+                credit = 0
+        elif replace and cursor >= need2:
+            tier2.append(i)
+            need = need2
+        else:
+            fits = False
+            need = need2
+            if replace:
+                tier2.append(i)
+        required = max(required, need - net_before)
+        net_before += credit - new_cost
+        cursor += credit - new_cost
+    return fits, tier2, required
+
+
+def capacity_placement(
+    costs: list[tuple[int, int, int]], ram_free: int, cache_avail: int | None
+) -> tuple[list[tuple[list[int], str]], int | None]:
+    """Where an update's files are staged: the capacity planner all three
+    installers follow (install_webui.ps1 Get-CapacityPlacement and
+    desktop/src/hub-update.js capacityPlacement are line-for-line copies;
+    tools/installer_contract_smoke.py runs tools/capacity/capacity.json's
+    vectors through all three and requires the same answers).
+
+    costs: per changed file in install order, (staged bytes, rollback bytes,
+    bytes on /cache flash: the new copy plus its rollback copy). Returns
+    (batches, refused): each batch is (file indexes, "ram" | "cache");
+    refused is the index of a file that fits nowhere even alone (batches is
+    then empty), else None.
+
+    Preference order: everything in RAM (staged + rollback + the handoff
+    budget + the RAM margin); else everything on /cache (its flash plus the
+    handoff budget and the jffs2 margin, leaving stock its reserve, and only
+    while CACHE_STAGE_RAM_FLOOR_BYTES of RAM stays for the install itself);
+    else batches that each fit one of those, greedily in install order.
+    """
+    def fits(idx: list[int]) -> str:
+        staged = sum(costs[i][0] for i in idx)
+        rollback = sum(costs[i][1] for i in idx)
+        on_cache = sum(costs[i][2] for i in idx) + HANDOFF_BUDGET_BYTES
+        if ram_free >= staged + rollback + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES:
+            return "ram"
+        if (
+            cache_avail is not None
+            and ram_free >= CACHE_STAGE_RAM_FLOOR_BYTES
+            and cache_avail >= on_cache + flash_margin(on_cache) + CACHE_MIN_FREE_BYTES
+        ):
+            return "cache"
+        return ""
+
+    if not costs:
+        return [], None
+    batches: list[tuple[list[int], str]] = []
+    batch: list[int] = []
+    placement = ""
+    for i in range(len(costs)):
+        where = fits(batch + [i])
+        if where:
+            batch, placement = batch + [i], where
+            continue
+        if batch:
+            batches.append((batch, placement))
+        where = fits([i])
+        if not where:
+            return [], i
+        batch, placement = [i], where
+    batches.append((batch, placement))
+    return batches, None
+
+
 def kib(value: int) -> str:
     return f"{(value + 1023) // 1024} KB"
 
@@ -2379,7 +2499,7 @@ class Installer:
     def check_cache_space(self) -> None:
         """Leave stock room to work: its crash logs and firmware writes need
         /cache too, and a full /cache makes the hub's own software fail.
-        Placement also keeps CACHE_MIN_FREE_BYTES free (see fits_cache)."""
+        Placement also keeps CACHE_MIN_FREE_BYTES free (see capacity_placement)."""
         self.cache_space_note = ""
         if self.cache_avail is None:
             return
@@ -3174,88 +3294,40 @@ class Installer:
                 cache += cand.flash_bytes
         return staged, rollback, cache
 
-    def fits_ram(self, staged: int, rollback: int) -> bool:
-        """Whether RAM holds this much staging plus the margin that keeps the
-        hub from stalling (the handoff backup, when it is kept in RAM, is
-        inside that margin's budget: it is at most HANDOFF_BUDGET_BYTES)."""
-        return self.ram_free_bytes >= staged + rollback + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES
-
-    def fits_cache(self, cache_bytes: int) -> bool:
-        # Keep stock's reserve free: a full /cache breaks its crash logs and
-        # firmware download, so staging may never fill the partition.
-        return (
-            self.cache_avail is not None
-            and self.cache_avail >= cache_bytes + flash_margin(cache_bytes) + CACHE_MIN_FREE_BYTES
-        )
-
     def plan_placement(self) -> None:
-        """Where the candidates and the rollback copies are staged (#453).
-
-        Preference order: RAM (as before); then /cache flash, which costs the
-        hub no RAM at all; then batches small enough to fit one of those two,
-        each installed and verified on its own. A file that fits nowhere is
-        refused here, before anything is written.
-        """
+        """Where the candidates and the rollback copies are staged (#453):
+        capacity_placement() decides, the same planner as the other two
+        installers. A file that fits nowhere is refused here, before
+        anything is written."""
         active = self.active_candidates()
         self.batches = []
-        self.batch_placements: list[str] = []
+        self.batch_placements = []
         self.placement_shortfall = 0
         self.placement_reason = ""
+        self.stage_placement = "ram"
         if not active:
-            self.stage_placement = "ram"
             return
-        staged, rollback, cache = self.batch_costs(active)
-        if self.fits_ram(staged, rollback):
-            self.stage_placement = "ram"
-            self.batches = [active]
-            self.batch_placements = ["ram"]
-            return
-        if self.fits_cache(cache + HANDOFF_BUDGET_BYTES):
-            self.stage_placement = "cache"
-            self.batches = [active]
-            self.batch_placements = ["cache"]
-            return
-        batch: list[Candidate] = []
-        placement = ""
-        for cand in active:
-            trial = batch + [cand]
-            t_staged, t_rollback, t_cache = self.batch_costs(trial)
-            if self.fits_ram(t_staged, t_rollback):
-                batch, placement = trial, "ram"
-                continue
-            if self.fits_cache(t_cache + HANDOFF_BUDGET_BYTES):
-                batch, placement = trial, "cache"
-                continue
-            # It does not fit beside what is already in the batch: close the
-            # batch and try this file on its own.
-            if batch:
-                self.batches.append(batch)
-                self.batch_placements.append(placement)
-                batch, placement = [], ""
-                s1, r1, c1 = self.batch_costs([cand])
-                if self.fits_ram(s1, r1):
-                    batch, placement = [cand], "ram"
-                    continue
-                if self.fits_cache(c1 + HANDOFF_BUDGET_BYTES):
-                    batch, placement = [cand], "cache"
-                    continue
-            # Alone, and it fits nowhere: refuse before anything is written.
-            s1, r1, c1 = self.batch_costs([cand])
+        costs = [self.batch_costs([cand]) for cand in active]
+        batches, refused = capacity_placement(costs, self.ram_free_bytes, self.cache_avail)
+        if refused is not None:
+            cand = active[refused]
+            s1, r1, c1 = costs[refused]
             ram_need = s1 + r1 + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES
             cache_need = c1 + HANDOFF_BUDGET_BYTES + flash_margin(c1 + HANDOFF_BUDGET_BYTES)
             self.placement_shortfall = max(1, ram_need - self.ram_free_bytes)
+            cache_free = self.cache_avail if self.cache_avail is not None else "unknown"
+            floor = ""
+            if self.cache_avail is not None and self.ram_free_bytes < CACHE_STAGE_RAM_FLOOR_BYTES:
+                floor = f"; even a /cache stage needs {CACHE_STAGE_RAM_FLOOR_BYTES} bytes of RAM left for the install"
             self.placement_reason = (
                 f"{cand.dest} alone needs {ram_need} bytes of RAM ({s1} staged + {r1} rollback + "
                 f"{HANDOFF_BUDGET_BYTES} handoff + {RAM_MARGIN_BYTES} margin; {self.ram_free_bytes} usable) "
-                f"or {cache_need} bytes of /cache flash ({self.cache_avail if self.cache_avail is not None else 'unknown'} free)"
+                f"or {cache_need} bytes of /cache flash ({cache_free} free){floor}"
             )
-            self.batches = []
-            self.batch_placements = []
             return
-        if batch:
-            self.batches.append(batch)
-            self.batch_placements.append(placement)
-        self.stage_placement = self.batch_placements[0] if self.batch_placements else "ram"
+        self.batches = [[active[i] for i in idx] for idx, _where in batches]
+        self.batch_placements = [where for _idx, where in batches]
+        self.stage_placement = self.batch_placements[0]
 
     def build_plans(self) -> None:
         step("Planning changed destinations")
@@ -3338,36 +3410,13 @@ class Installer:
         a 737 KB hub look as if the install ended with room to spare, and
         the last file ran out of flash 17 steps later.)
         """
-        cursor = avail_at_start
-        net_before = 0
-        required = 0
-        fits = True
-        tier2: list[str] = []
-        for cand, new_cost, old_flash, held in self._sequential_steps():
-            if new_cost == 0:
-                cursor += old_flash
-                net_before += old_flash
-                continue
-            need1 = new_cost + flash_margin(new_cost)
-            tier2_ok = cand.action == "replace"
-            need2 = max(0, new_cost - old_flash) + flash_margin(new_cost) if tier2_ok else need1
-            credit = old_flash
-            if cursor >= need1:
-                need = need1
-                if held:
-                    credit = 0
-            elif tier2_ok and cursor >= need2:
-                tier2.append(cand.dest)
-                need = need2
-            else:
-                fits = False
-                need = need2
-                if tier2_ok:
-                    tier2.append(cand.dest)
-            required = max(required, need - net_before)
-            net_before += credit - new_cost
-            cursor += credit - new_cost
-        return fits, tier2, required
+        steps = self._sequential_steps()
+        fits, idx, required = sequential_flash_plan(
+            [(new_cost, old_flash, held, cand.action == "replace", held_binary(cand.dest))
+             for cand, new_cost, old_flash, held in steps],
+            avail_at_start,
+        )
+        return fits, [steps[i][0].dest for i in idx], required
 
     def plan_install(self, copies: int, handoff_flash: int) -> None:
         """Choose the install execution for the measured free flash.
@@ -3488,6 +3537,14 @@ class Installer:
                     or f"free RAM {self.ram_free_bytes} < rollback copies + margin {self.ram_required_bytes}"
                 )
                 return
+        if self.flash_avail is None and self.active_candidates() and not self.args.skip_flash_check:
+            # rc3 virtual test, finding 4: a probe that can't answer is not a
+            # measurement. Guessing "allowed" is how a full hub ran out of
+            # flash mid-install, so refuse instead, and say why.
+            self.verdict = VERDICT_CAPACITY
+            self.capacity_stage = "unmeasured"
+            self.verdict_reasons.append(f"free flash on {FLASH_PATH} could not be measured ({self.flash_note or 'no answer'})")
+            return
         if self.flash_shortfall(credit) and not self.args.skip_flash_check:
             self.verdict = VERDICT_CAPACITY
             self.capacity_stage = "preflight"
@@ -3757,6 +3814,16 @@ class Installer:
                         "Persistent install may proceed after this report "
                         f"({NEW_SUFFIX} copies, then same-directory renames)."
                     )
+        elif self.verdict == VERDICT_CAPACITY and self.capacity_stage == "unmeasured":
+            info(
+                f"BLOCKED_CAPACITY — the installer couldn't measure the hub's free flash ({self.flash_note or 'no answer'}), "
+                "so it can't tell whether the update fits. Nothing was installed."
+            )
+            info(
+                "Restart the hub and run the installer again. If it still can't measure, pass "
+                "--skip-flash-check to install anyway: the install then stops and goes back to the "
+                "previous software if flash fills up."
+            )
         elif self.verdict == VERDICT_CAPACITY and self.capacity_stage == "preflight":
             info(
                 f"BLOCKED_CAPACITY — not enough free flash: about {kib(self.flash_required)} needed, "
@@ -4200,10 +4267,14 @@ class Installer:
             new_cost = 0 if cand.link_source else cand.flash_bytes
             need1 = new_cost + flash_margin(new_cost) if new_cost else 0
             avail = self.measure_step_flash(need1)
+            # A running binary the plan frees first (held_binary) goes tier 2
+            # whatever the measurement says, as forecast: its old copy's
+            # flash comes back only once its program stops.
+            planned_stop = replace and cand.dest in self.tier2_dests and cand.dest in self.held_open_paths and held_binary(cand.dest)
             if avail is None:
                 tier2 = cand.dest in self.tier2_dests
             else:
-                tier2 = replace and avail < need1
+                tier2 = replace and (avail < need1 or planned_stop)
                 kv(f"step_flash dest={cand.dest} free={avail} need={need1} tier={2 if tier2 else 1}")
             reason = ""
             if not tier2:
