@@ -225,6 +225,15 @@ class Vm:
             time.sleep(5)
         return False
 
+    def wait_config_ready(self, seconds=300):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            st, body = self.web("/api/config-ready", timeout=20)
+            if st == 200 and body.get("ready") is True:
+                return True
+            time.sleep(5)
+        return False
+
     def _port_open(self):
         import socket
         try:
@@ -382,6 +391,9 @@ def run_state(name, base, slot, out):
         res, steps = vm.replay(["auto-sync"], state_file)
         rec["cells"]["auto-sync"] = {"result": res, "steps": steps, "digest": [v0, vm.digest_summary()]}
 
+        # The apps save only once the hub says its config is ready
+        # (/api/config-ready); a save straight after a boot is refused 503.
+        vm.wait_config_ready()
         d0 = vm.digest_summary()
         st, body = vm.web("/api/activity-sync", {}, timeout=180)
         time.sleep(5)
