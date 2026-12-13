@@ -36,6 +36,6 @@ ${CC:-cc} -std=gnu99 -O1 -w -I payload/source -I payload/source/webui \
   -DCODEX_HBUS_BIN="\"$dir/codex_hbus\"" \
   -DBT_DISCOVERABLE_OFF_CMD="\"echo off >>$dir/discoverable.log\"" \
   -DBT_PAIRING_SESSION="\"$dir/bt-session\"" \
-  -DBT_PAIRING_LIMIT_S=1 \
+  -DBT_PAIRING_LIMIT_S=3 \
   -o "$dir/test" tools/pairing-engine-test/test_pairing_engine.c
 timeout 60 "$dir/test"

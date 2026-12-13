@@ -4,8 +4,11 @@
   manifest <dir>  Read the release assets in <dir>, write melodious-update.json
                   (versions, compatibility, and the SHA-256 of every hub payload
                   file) and SHA256SUMS.txt over all assets including that file.
-                  A hub release also carries BusyBox's upstream source tarball,
-                  checked against the pin in the hub zip.
+                  A hub release also carries the iOS IPA and the GPL source
+                  tarballs (BusyBox upstream, checked against the pin in the
+                  hub zip, and the hub kernel archive, checked against the
+                  pin in third_party/linux-2.6.31-harmony/README.md), plus
+                  dropbearmulti as its own asset.
   verify <dir>    Check every checksum, that nothing in <dir> is left out, and
                   that the manifest agrees with the assets.
 
@@ -105,6 +108,11 @@ BUSYBOX_SOURCE_FILES = ("LICENSE", "README.md", "busybox.config")
 # complete source comes from where the binary does (GPLv2 section 3(a)). The
 # README names it and pins its SHA-256.
 BUSYBOX_UPSTREAM = re.compile(r"\b(busybox-([0-9.]+)\.tar\.bz2)`?, SHA-256 `([0-9a-f]{64})`")
+# The GPL-2.0 hub kernel archive is the other source tarball a hub release
+# carries beside its zip (for asix.ko). Its name and pinned SHA-256 are in
+# the repo README that describes building the module from it.
+KERNEL_README = ROOT / "third_party" / "linux-2.6.31-harmony" / "README.md"
+KERNEL_UPSTREAM = re.compile(r"`(Harmony\.hub\.[^`]+\.tar\.zip)`[^\n]*\|\s*`([0-9a-f]{64})`")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 RELEASE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:-rc[1-9]\d*(?:\.\d+)?)?")
 
@@ -173,6 +181,7 @@ def asset_names(series: str, version: str, platform_versions: dict[str, str] | N
     move on: {"android": "2.6.0-rc2"} in a 2.6.0-rc2.1 release."""
     platform_versions = platform_versions or {}
     android_version = platform_versions.get("android", version)
+    ios_version = platform_versions.get("ios", version)
     mac = {
         "dmg": {arch: f"Melodious-{version}-{arch}.dmg" for arch in ("arm64", "x64")},
         "zip": {arch: f"Melodious-{version}-{arch}.zip" for arch in ("arm64", "x64")},
@@ -186,13 +195,26 @@ def asset_names(series: str, version: str, platform_versions: dict[str, str] | N
     if series == "desktop":
         return {"mac": mac, "win": win}
     return {"hub": f"melodious-hub-{version}.zip",
-            "apk": f"melodious-{android_version}.apk", "mac": mac, "win": win}
+            "apk": f"melodious-{android_version}.apk",
+            "ios": f"melodious-ios-{ios_version}.ipa", "mac": mac, "win": win}
+
+
+def kernel_source_asset() -> dict[str, str]:
+    """The GPL hub kernel archive a hub release carries: name -> pinned SHA-256.
+
+    Read from third_party/linux-2.6.31-harmony/README.md in this repo."""
+    text = KERNEL_README.read_text()
+    m = KERNEL_UPSTREAM.search(text)
+    if not m:
+        raise ReleaseError(f"{KERNEL_README}: doesn't name the hub kernel archive and its SHA-256")
+    return {m.group(1): m.group(2)}
 
 
 def source_assets(folder: Path, series: str, version: str) -> dict[str, str]:
     """GPL source tarballs a hub release carries beside its zip: name -> pinned SHA-256.
 
-    Read from the hub zip's third_party/busybox-<version>/README.md."""
+    BusyBox's is read from the hub zip's third_party/busybox-<version>/README.md;
+    the hub kernel archive's pin is in the repo (kernel_source_asset)."""
     if series != "hub":
         return {}
     zip_path = folder / asset_names(series, version)["hub"]
@@ -212,17 +234,18 @@ def source_assets(folder: Path, series: str, version: str) -> dict[str, str]:
         raise ReleaseError(f"{zip_path.name}: {readme} doesn't name the upstream busybox-<version>.tar.bz2 and its SHA-256")
     if readme != f"third_party/busybox-{m.group(2)}/README.md":
         raise ReleaseError(f"{zip_path.name}: {readme} names {m.group(1)}, another version")
-    return {m.group(1): m.group(3)}
+    return {m.group(1): m.group(3), **kernel_source_asset()}
 
 
 def check_source_assets(folder: Path, sources: dict[str, str]) -> None:
     for name, digest in sources.items():
         path = folder / name
         if not path.is_file():
-            raise ReleaseError(f"missing asset {name} in {folder}: BusyBox's upstream source, which a hub "
-                               "release carries for the GPL (download it from busybox.net; see docs/RELEASING.md)")
+            raise ReleaseError(f"missing asset {name} in {folder}: GPL source a hub release carries "
+                               "beside its zip (see docs/RELEASING.md)")
         if sha256_file(path) != digest:
-            raise ReleaseError(f"{name}: SHA-256 differs from the pin in the hub zip's third_party README")
+            raise ReleaseError(f"{name}: SHA-256 differs from the pin (BusyBox: the hub zip's third_party "
+                               "README; kernel archive: third_party/linux-2.6.31-harmony/README.md)")
 
 
 def release_assets(folder: Path, series: str, version: str,
@@ -233,11 +256,11 @@ def release_assets(folder: Path, series: str, version: str,
 
 
 def ordered_assets(series: str, version: str, platform_versions: dict[str, str] | None = None) -> list[str]:
-    """SHA256SUMS order used since 1.0: hub, apk, dmgs, zips; then the Windows installer and zip."""
+    """SHA256SUMS order used since 1.0: hub, apk, iOS IPA, dmgs, zips; then the Windows installer and zip."""
     names = asset_names(series, version, platform_versions)
     out = []
     if series == "hub":
-        out += [names["hub"], names["apk"]]
+        out += [names["hub"], names["apk"], names["ios"]]
     out += [names["mac"]["dmg"]["arm64"], names["mac"]["dmg"]["x64"]]
     out += [names["mac"]["zip"]["arm64"], names["mac"]["zip"]["x64"]]
     out += [names["win"]["setup"]["x64"], names["win"]["zip"]["x64"]]
@@ -493,7 +516,15 @@ def verify_release(folder: Path, apk_reader=apk_info) -> list[str]:
         raise ReleaseError(f"{MANIFEST_NAME}: versions is not an object")
     expected = set(release_assets(folder, series, version, platform_versions)) | {MANIFEST_NAME}
     if set(sums) != expected:
-        raise ReleaseError(f"{SUMS_NAME} covers {sorted(set(sums))}, expected {sorted(expected)}")
+        missing = sorted(expected - set(sums))
+        unexpected = sorted(set(sums) - expected)
+        detail = []
+        if missing:
+            detail.append(f"missing {', '.join(missing)}")
+        if unexpected:
+            detail.append(f"unexpected {', '.join(unexpected)}")
+        raise ReleaseError(
+            f"{SUMS_NAME} covers the wrong set (expected {sorted(expected)}): {'; '.join(detail)}")
     min_hub = (manifest.get("android") if series == "hub" else manifest.get("macos", {})).get("minHub")
     rebuilt = build_manifest(folder, series, version, min_hub, manifest.get("commit"),
                              apk_reader=apk_reader, platform_versions=platform_versions)

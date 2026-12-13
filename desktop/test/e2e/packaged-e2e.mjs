@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { SHELL_FILES, SRC_FILES } from "./packaged-files.mjs";
 
 /* Checks the built Melodious.app in dist/ (run `npm run dist` first): its
    signature, Info.plist and contents, then launches it against the webui-sim.
@@ -29,16 +30,7 @@ const APPS = [
   { arch: "x64", dir: path.join(DESKTOP_DIR, "dist", "mac", "Melodious.app") },
 ];
 
-const SHELL_FILES = ["index.html", "harmony-shell.js", "harmony-shell.css", "activity-ui.js", "activity-ui.css"];
-const SRC_FILES = [
-  "src/main.js", "src/preload.js", "src/scheme.js", "src/security.js", "src/settings.js",
-  "src/discovery.js", "src/ipc.js", "src/updates.js", "src/self-update.js",
-  "src/hub-update.js", "src/hub-update/hub_update.sh", "src/hub-reinstall.js", "src/hub-names.js",
-  "src/catalog/oauth.js", "src/catalog/client.js", "src/catalog/signin-window.js", "src/catalog/images.js",
-  "src/connect/index.html", "src/connect/connect.js", "src/connect/images.js",
-  "src/wizard/index.js", "src/wizard/bridge.js", "src/wizard/classifier.js",
-  "src/wizard/flow.js", "src/wizard/installer.js",
-];
+
 
 function wait(ms) {
   return new Promise((r) => setTimeout(r, ms));

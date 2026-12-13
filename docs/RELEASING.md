@@ -96,20 +96,15 @@ APK's own versionCode, and the rc2 APK's file name.
    python3 tools/releases/release.py manifest <folder> --version <v> --min-hub <oldest hub the apps support>
    ```
 
-   *(Note: `tools/releases/release.py` currently generates `melodious-update.json`
-   and `SHA256SUMS.txt` only for the hub zip, APK, macOS and Windows desktop
-   assets, and the BusyBox tarball, and `verify` rejects extra unlisted files
-   in `<folder>`. Keep `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` and
-   `melodious-ios-<v>.ipa` outside `<folder>` until after `release.py verify`
-   passes, check their SHA-256 separately, and upload them alongside the
-   verified assets in step 4.)*
-
    This writes:
    - `melodious-update.json`: version, the APK's versionCode and certificate,
      the Mac zips, the Windows installer and zip, and each hub payload file
      with its install destination, tier and SHA-256;
-   - `SHA256SUMS.txt`: every asset, the BusyBox tarball included, plus
-     `melodious-update.json`.
+   - `SHA256SUMS.txt`: every published asset — the hub zip, APK, iOS IPA,
+     the four macOS files, the two Windows files, `dropbearmulti` and both
+     GPL source tarballs — plus `melodious-update.json`. Build all of them
+     into `<folder>` before this step; `verify` rejects the folder when any
+     is missing and when anything unexpected is there.
 
    It also checks:
    - the APK is signed with the release key;
@@ -128,7 +123,13 @@ APK's own versionCode, and the rc2 APK's file name.
      `build/busybox-zig-ar.sh`, `build/discard-mips-pdr.ld`). Add them to the
      `git archive` path list;
    - the BusyBox tarball is in the folder and matches the SHA-256 that README
-     pins.
+     pins;
+   - the iOS IPA (`melodious-ios-<v>.ipa`, or the re-attached app's own
+     version with `--platform-version ios=<v>`) is in the folder;
+   - the GPL hub kernel archive
+     `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` is in the folder and
+     matches the SHA-256 pinned in
+     `third_party/linux-2.6.31-harmony/README.md`.
 3. **Verify** (the agent runs this):
 
    ```sh
