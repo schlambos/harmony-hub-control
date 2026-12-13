@@ -229,9 +229,11 @@ references and button overrides are untouched, so nobody re-pairs a TV.
 
 ### Bundled first-party plugins
 
-`com.melodious.webos`, `com.melodious.androidtv` and `com.melodious.firetv`
+`com.melodious.webos`, `com.melodious.androidtv`, `com.melodious.firetv`
+and `com.melodious.enigma2`
 ship inside a release and
-replace a legacy daemon (Fire TV never had one — it is new in 3.0). The installers and the app's hub update
+replace a legacy daemon (Fire TV and Enigma2 never had one — they are new in
+3.0; see [ENIGMA2.md](ENIGMA2.md)). The installers and the app's hub update
 install them, with these rules.
 
 - **Delivery.** The package is never kept on flash. The installer or the update

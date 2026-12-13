@@ -13,6 +13,7 @@ import { escapeHtml, icon, iconTile, listRow, openSheet, snackbar, spinner } fro
 import { LIMITS, analyzeCapture, deviceTypeOptions, isSafeLabel, normalizeSignal } from "./ir-model.js";
 import { openAndroidTvSheet } from "./androidtv-sheet.js";
 import { openFireTvSheet } from "./firetv-sheet.js";
+import { openEnigma2Sheet } from "./enigma2-sheet.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { openWebOsSheet } from "./webos-sheet.js";
 
@@ -127,6 +128,12 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
             chevron: true,
             attrs: 'data-act="firetv"',
           })}${listRow({
+            title: "Enigma2 receiver on the network",
+            subtitle: "OpenWebif control: power, every key and numbers, no IR",
+            leading: iconTile("tv", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="enigma2"',
+          })}${listRow({
             title: "LG webOS TV on the network (experimental)",
             subtitle: "Direct LAN control (SSAP + Wake-on-LAN), no Home Assistant",
             leading: iconTile("tv", { size: 40 }),
@@ -176,6 +183,11 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
         if (event.target.closest("[data-act='firetv']")) {
           close();
           openFireTvSheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='enigma2']")) {
+          close();
+          openEnigma2Sheet({ onDone });
           return;
         }
         if (event.target.closest("[data-act='webos']")) {

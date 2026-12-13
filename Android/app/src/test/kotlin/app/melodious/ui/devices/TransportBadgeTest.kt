@@ -53,6 +53,12 @@ class TransportBadgeTest {
             ),
         )
         assertEquals(
+            "Enigma2",
+            transportBadgeLabel(
+                HubDevice(id = "15", name = "Living room", manufacturer = "Enigma2", transport = 64, autoDetectedId = "melodious-enigma2-15"),
+            ),
+        )
+        assertEquals(
             "Home Assistant",
             transportBadgeLabel(
                 HubDevice(id = "5", name = "Lamp", transport = 64, autoDetectedId = "melodious-ha-5"),

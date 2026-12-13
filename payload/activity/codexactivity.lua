@@ -4303,6 +4303,33 @@ HA_FAMILY.firetv = {
   power = {on = "PowerOn", off = "PowerOff"}
 }
 
+-- Enigma2 receivers (com.melodious.enigma2): a fixed command set driven over
+-- OpenWebif HTTP/HTTPS by the plugin worker, projected like the Fire TV
+-- family above (8097 ingress). Power on/off are the discrete powerstate
+-- wake/standby; a receiver has no HDMI inputs of its own to switch.
+HA_FAMILY.enigma2 = {
+  label = "Enigma2 receiver", tag = "melodious-enigma2-", protocolName = "Melodious Enigma2",
+  defaultManufacturer = "Enigma2", defaultModel = "Enigma2 receiver",
+  deviceType = 1, typeName = "Television", icon = 1,
+  idPattern = "^enigma2[0-9a-f]+$", idHint = "an Enigma2 receiver id such as enigma21a2b3c4d",
+  webhook = "http://127.0.0.1:8097/cmd",
+  protocolBody = '{"plugin":"com.melodious.enigma2","device":"{d}","command":"{c}"}',
+  commandNames = {
+    "PowerOn", "PowerOff", "PowerToggle", "Mute", "VolumeUp", "VolumeDown",
+    "DirectionUp", "DirectionDown", "DirectionLeft", "DirectionRight", "Select",
+    "Menu", "Exit", "Back", "Home", "Red", "Green", "Yellow", "Blue",
+    "ChannelUp", "ChannelDown", "Play", "Pause", "Stop", "Record", "Rewind",
+    "FastForward", "Previous", "Next", "SkipBack", "SkipForward", "Info", "Guide",
+    "PVR", "Timer", "Subtitle", "Audio", "Teletext", "Aspect", "TV", "Radio",
+    "List", "Favorites", "PiP", "Help", "Settings", "Portal", "Sleep", "Options",
+    "ContextMenu", "F1", "F2", "VOD", "Enter",
+    "Number0", "Number1", "Number2", "Number3", "Number4",
+    "Number5", "Number6", "Number7", "Number8", "Number9"
+  },
+  inputs = {},
+  power = {on = "PowerOn", off = "PowerOff"}
+}
+
 -- Plugin-family descriptors stay on a module table to avoid adding chunk
 -- locals to the stock Lua 5.1 writer. The web broker never supplies a URL.
 HA_FAMILY.plugins = {}
@@ -6598,6 +6625,8 @@ local function processRequest(raw)
     response = commitHaDevices(request, WEBOS_FAMILY)
   elseif request.op == "CommitFireTvDevices" then
     response = commitHaDevices(request, HA_FAMILY.firetv)
+  elseif request.op == "CommitEnigma2Devices" then
+    response = commitHaDevices(request, HA_FAMILY.enigma2)
   elseif request.op == "CommitPluginDevices" then
     local family = HA_FAMILY.plugins.family(request.set)
     response = family and commitHaDevices(request, family) or

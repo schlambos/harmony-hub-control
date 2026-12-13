@@ -533,6 +533,37 @@ export function saveFireTvDevices({ devices, dryRun = false }) {
   return request("/api/firetv/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+/* -- Enigma2 receivers (com.melodious.enigma2 plugin, proxied by codex_webui) -- */
+
+export function getEnigma2Status() {
+  return request("/api/enigma2/status");
+}
+
+export function discoverEnigma2Receivers() {
+  return request("/api/enigma2/discover");
+}
+
+export function startEnigma2Pairing({ host, port, https, username, password, name }) {
+  return request("/api/enigma2/pair-start", { method: "POST", body: { host, port, https, username, password, name } });
+}
+
+export function getEnigma2Pairing() {
+  return request("/api/enigma2/pair-status");
+}
+
+export function cancelEnigma2Pairing() {
+  return request("/api/enigma2/pair-cancel", { method: "POST", body: {} });
+}
+
+export function forgetEnigma2Receiver({ id }) {
+  return request("/api/enigma2/forget", { method: "POST", body: { id } });
+}
+
+/** The hub's whole set of Enigma2 receiver devices (codexactivity CommitEnigma2Devices). */
+export function saveEnigma2Devices({ devices, dryRun = false }) {
+  return request("/api/enigma2/devices", { method: "POST", body: { devices, dryRun } });
+}
+
 /** The hub's whole set of Nintendo Switch 2 wake devices (codexactivity CommitSwitch2Devices). */
 export function saveSwitch2Devices({ devices, dryRun = false }) {
   return request("/api/switch2/devices", { method: "POST", body: { devices, dryRun } });

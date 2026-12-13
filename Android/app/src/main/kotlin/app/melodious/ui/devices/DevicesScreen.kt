@@ -265,6 +265,7 @@ internal fun transportBadgeLabel(device: HubDevice): String = when {
     device.isBluetoothHid || device.isHubBluetooth -> "Bluetooth"
     device.isWebOsTv -> "LG webOS"
     device.isFireTv -> "Fire TV"
+    device.isEnigma2Receiver -> "Enigma2"
     device.isHomeAssistant -> "Home Assistant"
     device.isNetworkTv || device.isNetwork -> "Network"
     else -> "IR"
@@ -533,6 +534,14 @@ private fun CommandsList(
             } else if (device.isWebOsTv) {
                 Text(
                     "LG webOS TV — commands run directly over your LAN (Power On uses Wake-on-LAN when a MAC is configured). Add or re-pair LG webOS TVs from the Web or Desktop app. Experimental: known to have problems on some newer LG TVs.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                )
+            } else if (device.isEnigma2Receiver) {
+                Text(
+                    "Enigma2 receiver — commands run directly over your LAN through the receiver's OpenWebif web interface (nothing is installed on the receiver). Add or re-test receivers from the Web or Desktop app.",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

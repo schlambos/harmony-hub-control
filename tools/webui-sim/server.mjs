@@ -2401,6 +2401,103 @@ function handleFireTvDevices(res, params) {
   sendJson(res, 200, result);
 }
 
+/* Enigma2 receivers (com.melodious.enigma2). Pairing is a connection test:
+   connecting → checking → paired (the sim's receiver answers by itself). */
+const SIM_ENIGMA2_COMMANDS = [
+  "PowerOn", "PowerOff", "PowerToggle", "Mute", "VolumeUp", "VolumeDown",
+  "DirectionUp", "DirectionDown", "DirectionLeft", "DirectionRight", "Select",
+  "Menu", "Exit", "Back", "Home", "Red", "Green", "Yellow", "Blue",
+  "ChannelUp", "ChannelDown", "Play", "Pause", "Stop", "Record", "Rewind",
+  "FastForward", "Previous", "Next", "SkipBack", "SkipForward", "Info", "Guide",
+  "PVR", "Timer", "Subtitle", "Audio", "Teletext", "Aspect", "TV", "Radio",
+  "List", "Favorites", "PiP", "Help", "Settings", "Portal", "Sleep", "Options",
+  "ContextMenu", "F1", "F2", "VOD", "Enter",
+  "Number0", "Number1", "Number2", "Number3", "Number4",
+  "Number5", "Number6", "Number7", "Number8", "Number9"
+];
+const simEnigma2 = {
+  tvs: new Map(),
+  pair: { state: "idle", host: "", name: "", error: "", boxId: "", at: 0 }
+};
+
+function simEnigma2PairState() {
+  const p = simEnigma2.pair;
+  const age = Date.now() - p.at;
+  if (p.state === "connecting" && age > 500) { p.state = "checking"; p.at = Date.now(); }
+  else if (p.state === "checking" && age > 900) {
+    p.state = "paired";
+    p.boxId = "enigma2" + Buffer.from(`${p.host}:${p.port}`).toString("hex").slice(-8).padStart(8, "0");
+    simEnigma2.tvs.set(p.boxId, { id: p.boxId, name: p.name || "Enigma2 receiver", host: p.host,
+                                  port: p.port, https: Boolean(p.https), on: true });
+  }
+  return { ok: true, state: p.state, host: p.host, name: p.name, error: p.error, boxId: p.boxId };
+}
+
+function simEnigma2Tag(entry) {
+  return String(entry?.Device?.AutoDetectedDevice?.Id ?? "").startsWith("melodious-enigma2-");
+}
+
+function simEnigma2TokenOf(entry) {
+  return (entry?.Device?.Tokens?.Parameters ?? []).find((t) => t?.Key === "{d}")?.Value ?? "";
+}
+
+function handleEnigma2Devices(res, params) {
+  const devices = Array.isArray(params.devices) ? params.devices : null;
+  if (!devices) {
+    sendError(res, 400, "body must be one JSON object with a devices list");
+    return;
+  }
+  const entries = deviceEntries();
+  const owned = new Map(entries.filter(simEnigma2Tag).map((e) => [simEnigma2TokenOf(e), e]));
+  const others = entries.filter((e) => !simEnigma2Tag(e));
+  for (const d of devices) {
+    if (!/^enigma2[0-9a-f]+$/.test(String(d.entity ?? ""))) {
+      sendJson(res, 422, { ok: false, error: `device needs a paired Enigma2 receiver id such as enigma21a2b3c4d` });
+      return;
+    }
+    if (others.some((e) => String(e.Device?.Name ?? "").toLowerCase() === String(d.name ?? "").toLowerCase())) {
+      sendJson(res, 422, { ok: false, error: `another device is already named ${d.name}` });
+      return;
+    }
+  }
+  const result = { ok: true, localOnly: true, added: [], updated: [], removed: [], unchanged: [], devices: [] };
+  const kept = [...others];
+  for (const d of devices) {
+    let entry = owned.get(d.entity);
+    if (!entry) {
+      const id = nextId([...entries, ...kept].map((e) => e.Device?.["Id-"]), 39000000);
+      entry = {
+        Device: {
+          "Id-": id, Name: d.name, Manufacturer: "Enigma2", Model: "Enigma2 receiver",
+          DeviceTypeDisplayName: "Television", DeviceType: 1, Transport: 64, Icon: 1,
+          Tokens: { Parameters: [{ Key: "{d}", Value: d.entity }] },
+          AutoDetectedDevice: { Id: `melodious-enigma2-${id}` }
+        },
+        Commands: SIM_ENIGMA2_COMMANDS.map((name, i) => ({
+          Name: name, "Id-": id * 100 + i, TransportType: 64, KeyCode: "", Raw: null,
+          Parameters: [{ Key: "{c}", Value: name }], IsLearned: false
+        })),
+        DeviceFeatures: []
+      };
+      result.added.push(d.name);
+    } else {
+      entry.Device.Name = d.name;
+      result.updated.push(d.name);
+    }
+    kept.push(entry);
+    result.devices.push({ entity: d.entity, deviceId: String(entry.Device["Id-"]), name: d.name });
+  }
+  for (const [token, entry] of owned) {
+    if (!devices.some((d) => d.entity === token)) result.removed.push(entry.Device.Name);
+  }
+  state.deviceList.DevicesWithFeatures = kept;
+  state.revision = newRevision();
+  result.changed = true;
+  logEvent({ type: "enigma2-devices", ...result });
+  sendJson(res, 200, result);
+}
+
+
 function handleSwitch2Devices(res, params) {
   const devices = Array.isArray(params.devices) ? params.devices : null;
   if (!devices) {
@@ -3780,6 +3877,8 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/androidtv/forget", "POST /api/androidtv/rename", "POST /api/androidtv/devices",
   "POST /api/firetv/pair-start", "POST /api/firetv/pair-cancel",
   "POST /api/firetv/forget", "POST /api/firetv/rename", "POST /api/firetv/devices",
+  "POST /api/enigma2/pair-start", "POST /api/enigma2/pair-cancel",
+  "POST /api/enigma2/forget", "POST /api/enigma2/rename", "POST /api/enigma2/devices",
   "POST /api/switch2/devices", "POST /api/pairing/start", "POST /api/pairing/finish", "POST /api/pairing/cancel",
   // Checked by the hub already: Android TV inputs, and the webOS changes
   // (webos/cmd and switch2/cmd also take loopback, so the sim leaves them).
@@ -4152,6 +4251,56 @@ async function handleApi(req, res, pathname, url) {
     }
     case "POST /api/firetv/devices":
       handleFireTvDevices(res, params);
+      return;
+    case "GET /api/enigma2/status":
+      sendJson(res, 200, {
+        ok: true, version: "1.0.0",
+        boxes: [...simEnigma2.tvs.values()].map((b) => ({
+          id: b.id, name: b.name, host: b.host, port: b.port, https: Boolean(b.https),
+          connected: true, reachable: true, on: b.on, power: b.on ? "on" : "standby",
+          paired: true, keys_sent: 0, connects: 1, error: ""
+        }))
+      });
+      return;
+    case "GET /api/enigma2/discover":
+      sendJson(res, 200, {
+        ok: true, searching: false,
+        found: [...simEnigma2.tvs.values()].map((b) => ({ name: b.name, host: b.host, paired: b.id }))
+      });
+      return;
+    case "POST /api/enigma2/pair-start": {
+      const host = String(params.host ?? "").trim().toLowerCase();
+      if (!/^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/.test(host)) {
+        sendJson(res, 200, { ok: false, error: "Enter the receiver's address or hostname, such as 192.168.1.40 or dreambox.lan." });
+        return;
+      }
+      const port = Number(params.port) > 0 ? Number(params.port) : (params.https ? 443 : 80);
+      simEnigma2.pair = { state: "connecting", host, port, https: Boolean(params.https),
+                          name: String(params.name ?? ""), error: "", boxId: "", at: Date.now() };
+      sendJson(res, 200, simEnigma2PairState());
+      return;
+    }
+    case "GET /api/enigma2/pair-status":
+      sendJson(res, 200, simEnigma2PairState());
+      return;
+    case "POST /api/enigma2/pair-cancel": {
+      const done = simEnigma2PairState();
+      simEnigma2.pair.state = "idle";
+      sendJson(res, 200, { ...done, state: "idle" });
+      return;
+    }
+    case "POST /api/enigma2/forget":
+      simEnigma2.tvs.delete(String(params.id ?? ""));
+      sendJson(res, 200, { ok: true });
+      return;
+    case "POST /api/enigma2/rename": {
+      const b = simEnigma2.tvs.get(String(params.id ?? ""));
+      if (b && params.name) b.name = String(params.name);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    case "POST /api/enigma2/devices":
+      handleEnigma2Devices(res, params);
       return;
     case "POST /api/switch2/devices":
       handleSwitch2Devices(res, params);
