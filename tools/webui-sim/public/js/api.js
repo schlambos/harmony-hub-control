@@ -35,18 +35,24 @@ async function request(path, { method = "GET", body, form, rawBody } = {}) {
   }
 
   const raw = await response.text();
+  // A busy hub says when to come back (503 with Retry-After, in seconds).
+  const fail = (message, data = null) => {
+    const error = new ApiError(message, response.status, data);
+    const after = Number(response.headers?.get?.("Retry-After"));
+    if (Number.isFinite(after) && after > 0) error.retryAfter = after;
+    return error;
+  };
   let json = null;
   if (raw) {
     try {
       json = JSON.parse(raw);
     } catch (_) {
-      throw new ApiError(raw.slice(0, 120) || `HTTP ${response.status}`, response.status);
+      throw fail(raw.trim().slice(0, 120) || `HTTP ${response.status}`);
     }
   }
 
   if (!response.ok || (json && json.ok === false)) {
-    const message = (json && (json.error || json.message)) || `HTTP ${response.status}`;
-    throw new ApiError(message, response.status, json);
+    throw fail((json && (json.error || json.message)) || `HTTP ${response.status}`, json);
   }
   return json ?? { ok: true };
 }
@@ -86,6 +92,17 @@ export function saveActivity({ baseRevision, activityList, mapList, functionList
     method: "POST",
     body: { baseRevision, activityList, mapList, functionList, syncRemote },
   });
+}
+
+// Publish the saved setup to the paired remotes again, without a change.
+export function syncActivities() {
+  return request("/api/activity-sync", { method: "POST" });
+}
+
+// Store an activity icon (70x70 PNG and its 38x38 thumbnail, data: URLs);
+// answers its ImageKey, which the activity carries from its next save.
+export function saveActivityIcon({ image, thumbnail }) {
+  return request("/api/activity-icon", { method: "POST", body: { image, thumbnail } });
 }
 
 // Every activity's time restrictions: { activities: { "<id>": [{ days, start, end }] } }.
