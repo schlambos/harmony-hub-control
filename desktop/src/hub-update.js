@@ -328,8 +328,13 @@ async function makeStage(ssh, root) {
 // #453: what a 32 MB hub must be able to hold. RAM keeps 4 MiB spare (as
 // install_webui.py's RAM_MARGIN_BYTES and hub_update.sh's check do) on top of
 // the staged files, the rollback copies and the handoff backup; /cache flash
-// keeps the jffs2 margin on top of what the files take there.
+// keeps the jffs2 margin on top of what the files take there. Staging on
+// /cache flash costs no RAM, so there the spare floor is lower (rc4 hub-VM
+// gate): 1 MiB for the apply shell, SSH and the cp/mv/md5sum it forks, and
+// the engine staying resident — the same floor hub_update.sh checks, so it
+// is checked here too, before anything is uploaded.
 const RAM_MARGIN_BYTES = 4 * 1024 * 1024;
+const FLASH_STAGE_RAM_MARGIN_BYTES = 1024 * 1024;
 const HANDOFF_BYTES = 256 * 1024;
 const FLASH_MARGIN_BYTES = 128 * 1024;
 const FLASH_MARGIN_PERCENT = 10;
@@ -418,7 +423,7 @@ function placementFor(files, { memfreeBytes, cacheAvail, estimates, sizes }) {
   const staged = files.reduce((n, f) => n + f.body.length, 0);
   const rollback = files.reduce((n, f) => n + (sizes.get(f.dest) || 0), 0);
   if (memfreeBytes >= staged + rollback + HANDOFF_BYTES + RAM_MARGIN_BYTES) return "ram";
-  if (cacheAvail !== null) {
+  if (cacheAvail !== null && (memfreeBytes === undefined || memfreeBytes >= FLASH_STAGE_RAM_MARGIN_BYTES)) {
     const onFlash = files.reduce((n, f) => n + estimates.get(f.dest), 0) +
       files.reduce((n, f) => n + Math.floor((estimates.get(f.dest) * (sizes.get(f.dest) || 0)) / Math.max(f.body.length, 1)), 0) +
       HANDOFF_BYTES;
@@ -593,6 +598,15 @@ async function updateHub({
     const ctx = { memfreeBytes: memfreeKb * 1024, cacheAvail, estimates, sizes };
     const batches = changed.length ? planBatches(changed, ctx) : [[]];
     if (!batches) {
+      // Below the flash-stage floor the hub-side script would refuse after
+      // the upload (rc4 hub-VM gate): say so plainly, before sending.
+      if (memfreeKb < FLASH_STAGE_RAM_MARGIN_BYTES / 1024) {
+        throw new HubUpdateError(
+          `This hub can't hold this update: it doesn't have enough free memory for a safe update (${memfreeKb} kB free, ${FLASH_STAGE_RAM_MARGIN_BYTES / 1024} kB needed)` +
+          (cacheNote ? `, and its /cache flash can't be used (${cacheNote})` : "") +
+          ". Nothing was changed. Free memory on the hub (reboot it), then try again."
+        );
+      }
       const staged = changed.reduce((n, f) => n + f.body.length, 0);
       const rollback = changed.reduce((n, f) => n + (sizes.get(f.dest) || 0), 0);
       throw new HubUpdateError(
@@ -800,4 +814,4 @@ async function updateHub({
   }
 }
 
-module.exports = { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, DROPBEAR_SIZE, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, flashEstimate, findHubKey, planBatches, placementFor, readHubPayload, readLocalHubZip, readZipDropbear, unzipCommand, updateHub };
+module.exports = { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, DROPBEAR_SIZE, FLASH_PROBE, FLASH_STAGE_RAM_MARGIN_BYTES, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, flashEstimate, findHubKey, planBatches, placementFor, readHubPayload, readLocalHubZip, readZipDropbear, unzipCommand, updateHub };

@@ -162,6 +162,33 @@ RF remotes, IR send/learn, Bluetooth pairing, screen-remote sync and
 touch sync, USB gadget/wizard enumeration, LED behaviour, power-on
 timing, and anything Logitech's cloud would have answered.
 
+## Low-flash installs (`lowflash.sh`)
+
+`lowflash.sh` boots a fresh hub, fills `/data` with incompressible filler
+until the hub reports `--free-kb` free, runs an install, and judges the hub
+afterwards: `COMPLETED` (every payload file new), `REFUSED` (exit 2, every
+file still its old md5) or `ROLLED-BACK` (install started, ran out of flash,
+every file back at its old md5) — any of them only with no temp files left,
+SSH and the web UI up, and the Dropbear links intact. A hub with some old
+and some new files is a FAIL.
+
+```sh
+sh tools/hub-vm/lowflash.sh --free-kb 184                    # python install
+sh tools/hub-vm/lowflash.sh --free-kb 106 --skip-flash-check # force the rollback path
+sh tools/hub-vm/lowflash.sh --free-kb 184 --via desktop --zip <hub zip>
+```
+
+The rc4 gate (`hub1-rc4-install/hubvm/WRITES.md`) found, at 184 KB free,
+that the released rc4 installer started (737,280 B probe), ran out of flash
+at its last file, and rolled back into a mixed-version hub with the web UI
+gone: the preflight credited the flash of replaced files a running process
+still had open, and five rollback restores then had no room beside the new
+copies. With the fixes, `lowflash.sh` at 184 KB and at 106 KB reports
+`REFUSED` (preflight, exit 2, old md5s, web UI up), and with
+`--skip-flash-check` at 184 KB `ROLLED-BACK` (exact old md5s, web UI up);
+the released rc4 installer at 184 KB reports FAIL (3 new files, 14 old,
+web UI down) — the regression this guards.
+
 ## Replay evidence
 
 `replay.sh` re-runs the escapes this VM exists to catch, against the

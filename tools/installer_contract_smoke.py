@@ -200,6 +200,9 @@ class FakeHub:
         # (killall <name>, the services restart, or a reboot).
         self.held_open: set[str] = set()
         self.held_flash: dict[str, int] = {}
+        # What the held-open scan reports (/proc exe/fd targets), which the
+        # preflight must not count as flash a tier-1 replace frees.
+        self.held_open_scan: set[str] = set()
         # Files still executing after 15 s: emptying them is refused.
         self.busy_text: set[str] = set()
         # Charge the handoff backup written to flash (off: free, as before).
@@ -496,6 +499,10 @@ class FakeHub:
             size, files = self.moosehead
             return 0, f"extender_package bytes={size} files={files} path={INST.EXTENDER_PACKAGE}\n", ""
 
+        if c == INST.HELD_OPEN_SCAN:
+            self.events.append(("held_open_scan",))
+            return 0, "".join(f"held_open path={p}\n" for p in sorted(self.held_open_scan)), ""
+
         if c == INST.BIN_DIR_SCAN:
             lines = []
             manifest = self.fs.get("/data/codex/bin/MANIFEST.txt")
@@ -618,6 +625,19 @@ class FakeHub:
             if self.rf_pairing:
                 return 0, "pairing\n", ""
             return 0, self.rf_info + "\n", ""
+
+        # Rollback restores (rc4 hub-VM gate): the safe write beside the new
+        # copy, and the freed-first write that removes the new copy first
+        # after checking the rollback copy's MD5. Both are simulated with
+        # the same flash accounting as a real cp onto jffs2.
+        _safe = re.match(r"^rm -f (\S+); cp (\S+) (\S+) && chmod (\S+) (\S+) && mv -f (\S+) (\S+)$", c)
+        if _safe and _safe.group(3) == _safe.group(5) == _safe.group(6) and _safe.group(3).endswith(INST.RESTORE_SUFFIX):
+            return self.simulate_restore(_safe.group(2), _safe.group(3), _safe.group(4), _safe.group(7), freed_first=False)
+        _free = re.match(
+            r"^set -- \$\(md5sum (\S+)\); \[ \"\$1\" = (\S+) \] && rm -f (\S+) (\S+) && cp (\S+) (\S+) && chmod (\S+) (\S+) && mv -f (\S+) (\S+)$", c)
+        if _free:
+            return self.simulate_restore(_free.group(5), _free.group(6), _free.group(7), _free.group(10),
+                                         freed_first=True, expected_md5=_free.group(2))
 
         if c.startswith("rm -f "):
             target = shlex.split(c)[2]
@@ -862,6 +882,46 @@ class FakeHub:
             self.events.append(("install_file", dest, True))
             return 0, "", ""
         raise AssertionError(f"unexpected copy destination {dst!r}")
+
+    def simulate_restore(self, rb: str, tmp: str, mode: str, dest: str,
+                         freed_first: bool, expected_md5: str | None = None) -> tuple[int, str, str]:
+        """One rollback restore on the fake hub's jffs2 accounting: writing
+        the original costs its flash estimate (and fails at the write floor
+        leaving a truncated temp, as cp does); freed-first checks the
+        rollback copy's MD5, then removing the temp and the new copy gives
+        their flash back before the write."""
+        entry = self.fs.get(rb)
+        if entry is None:
+            return 1, "", f"cp: {rb}: No such file or directory"
+        if self.fail_rollback_restore_dest == dest:
+            return 1, "", "simulated rollback restore failure"
+        if freed_first:
+            if expected_md5 is not None and md5_bytes(entry["data"]) != expected_md5:
+                return 1, "", "md5 mismatch"
+            for path in (tmp, dest):
+                if path in self.fs:
+                    self.remove_file(path)
+                    self.events.append(("rm", path))
+        elif tmp in self.fs:
+            self.remove_file(tmp)
+            self.events.append(("rm", tmp))
+        self.events.append(("rollback_restore_try", dest, freed_first))
+        cost = INST.flash_estimate(entry["data"], tmp.rsplit("/", 1)[-1])
+        if cost + self.write_floor > self.available_bytes:
+            wrote = max(0, self.available_bytes - self.write_floor)
+            self.set_file(tmp, entry["data"][:wrote], mode)
+            self.fs[tmp]["flash"] = wrote
+            self.available_bytes -= wrote
+            self.events.append(("no_space_restore", dest, freed_first))
+            return 1, "", "cp: write error: No space left on device"
+        self.available_bytes -= cost
+        self.set_file(tmp, entry["data"], mode)
+        self.release(dest)
+        self.fs[dest] = self.fs.pop(tmp)
+        self.events.append(("persistent_write", dest))
+        self.events.append(("install_file", dest, True))
+        self.events.append(("rollback_restore", dest, freed_first))
+        return 0, f"{md5_bytes(entry['data'])}  {tmp}\n", ""
 
     def do_link(self, command: str) -> tuple[int, str, str]:
         """`ln SRC DST && chmod MODE DST && md5sum DST`: a second name, same file."""
@@ -1497,11 +1557,22 @@ class PythonInstallerMutating(unittest.TestCase):
         self.assertNotIn(self.webui_dest, forward)
         self.assertTrue(forward)
         restored = install_file_dests(self.hub, rollback=True)
-        self.assertEqual(
-            restored,
-            [d for d in reversed(forward) if d in self.originals],
-            "rollback must restore replaced files in reverse order",
-        )
+        expected = [d for d in reversed(forward) if d in self.originals]
+        self.assertCountEqual(restored, expected, "rollback restores every replaced file")
+        # rc4 hub-VM gate: restores run biggest flash gain first (the space a
+        # restore frees comes before a file whose original is bigger than its
+        # replacement needs it), reverse install order among equals.
+        _inst = INST.Installer.__new__(INST.Installer)
+        _inst.args = INST.parse_args(["--hub-host", FAKE_HUB_HOST])
+        _inst.hub_id = FAKE_HUB_ID
+        _inst.build_inventory()
+        _new = {c.dest: c for c in _inst.candidates}
+        def _delta(dest: str) -> int:
+            cand = _new[dest]
+            return cand.flash_bytes - cand.flash_bytes * len(self.originals[dest]) // max(cand.bytes, 1)
+        deltas = [_delta(d) for d in restored if d in _new]
+        self.assertEqual(deltas, sorted(deltas, reverse=True),
+                         "rollback restores in descending flash-gain order")
         self.assert_originals_restored({"/data/codex/init.sh": "600"})
         for path in self.created_paths:
             self.assertNotIn(path, self.hub.fs, f"created {path} must be removed")
@@ -3380,6 +3451,81 @@ class PythonInstallerLowFlash452(unittest.TestCase):
         self.assertEqual(self.hub.fs[new_file]["data"], self.new_bytes()[new_file])
         self.assertNotIn("Rolling back", stdout)
         self.assertEqual(self.hub.leftovers(), [])
+
+
+class PythonInstallerLowFlashRollbackRc4(unittest.TestCase):
+    """[PYTHON BEHAVIORAL] rc4 hub-VM gate, 184 KB /data free: the preflight
+    credited the flash of replaced files a running process still has open
+    (jffs2 keeps that copy until the process stops), let the install start,
+    and the rollback then ran out of flash beside the new copies, leaving
+    a mixed-version hub with the web UI gone. Two fixes: the planner gives
+    a tier-1 replace of a held-open file no credit, and a rollback restore
+    that has no room beside the new copy removes the new copy first (its
+    flash pays for the original), restoring biggest flash gain first."""
+
+    def setUp(self):
+        self.hub = FakeHub()
+        self.harness = InstallerHarness(self.hub)
+        self.addCleanup(self.harness.close)
+        self.lowflash = PythonInstallerLowFlash452("test_his_nine_files_install_where_rc2_ran_out_of_flash")
+        self.lowflash.hub = self.hub
+
+    def test_preflight_refuses_when_held_open_files_hold_the_flash(self):
+        """[PYTHON BEHAVIORAL] at 390,000 bytes free the old planner (which
+        credited every replaced file's flash at tier 1) allowed the install;
+        with the held-open files' flash not credited it refuses before any
+        write, every file still at its old bytes, web UI untouched."""
+        originals = self.lowflash.seed_rc1_hub(390_000)
+        self.hub.held_open_scan = {self.lowflash.FAILED_ON} | self.lowflash.RUNNING
+        code, stdout, _ = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 2, stdout)
+        self.assertEqual(kv_value(stdout, "verdict"), INST.VERDICT_CAPACITY)
+        self.assertIn(f"held_open dest={self.lowflash.FAILED_ON}", stdout)
+        self.assertIn(f"held_open dest={INST.WEBUI_DEST}", stdout)
+        required = int(kv_value(stdout, "flash_required_bytes"))
+        self.assertGreater(required, 390_000)
+        self.assertEqual(int(kv_value(stdout, "flash_shortfall_bytes")), required - 390_000)
+        self.assertFalse(any(e[0] in ("install_file", "new_copy", "handoff", "killall") for e in self.hub.events))
+        for dest, data in originals.items():
+            self.assertEqual(self.hub.fs[dest]["data"], data, dest)
+
+    def test_same_hub_installs_when_the_held_open_flash_is_counted_and_present(self):
+        """[PYTHON BEHAVIORAL] the same hub at 500,000 bytes free installs:
+        the planner's held-open accounting is not a blanket refusal."""
+        self.lowflash.seed_rc1_hub(500_000)
+        self.hub.held_open_scan = {self.lowflash.FAILED_ON} | self.lowflash.RUNNING
+        code, stdout, stderr = self.harness.run(self.harness.base_argv("--hub-id", FAKE_HUB_ID))
+        self.assertEqual(code, 0, stderr or stdout)
+        self.assertIn(self.lowflash.FAILED_ON, kv_values(stdout, "held_open dest"))
+        self.lowflash.assert_installed(stdout)
+
+    def test_rollback_restores_beside_a_new_copy_it_has_no_room_for(self):
+        """[PYTHON BEHAVIORAL] the install runs out of flash mid-write; the
+        rollback's first restore of codexactivity.lua beside its new copy
+        has no room, so the new copy is removed first (after the rollback
+        copy's MD5 check) and the original goes back byte-exact. Every file
+        ends at its old bytes and the services start again."""
+        changed = self.lowflash.HIS_FILES + [self.lowflash.FAILED_ON, "/pkg/codexmqtt/codexmqtt.lua"]
+        originals = self.lowflash.seed_rc1_hub(260_000, changed=changed)
+        self.hub.fail_new_copy_dest = "/pkg/codexmqtt/codexmqtt.lua"
+        code, stdout, stderr = self.harness.run(
+            self.harness.base_argv("--hub-id", FAKE_HUB_ID, "--skip-flash-check"))
+        self.assertNotEqual(code, 0, stdout)
+        self.assertIn("install failed and was rolled back", stderr)
+        self.assertIn(f"{self.lowflash.FAILED_ON}: no room to write the original beside the new copy", stdout)
+        self.assertIn(("rollback_restore", self.lowflash.FAILED_ON, True), self.hub.events)
+        for dest, data in originals.items():
+            self.assertEqual(self.hub.fs[dest]["data"], data, dest)
+        self.assertEqual(self.hub.leftovers(), [])
+        self.assertIn(("service", "start"), self.hub.events)
+
+    def test_restore_order_is_biggest_flash_gain_first(self):
+        """[UNIT] restore_order: reverse install order, then descending
+        flash_delta (stable for equals)."""
+        items = [{"dest": d, "flash_delta": delta} for d, delta in
+                 [("a", 0), ("b", 100), ("c", 100), ("d", -50), ("e", 0)]]
+        self.assertEqual([i["dest"] for i in INST.restore_order(items)],
+                         ["c", "b", "e", "a", "d"])
 
 
 class PythonInstallerLegacyCleanup(unittest.TestCase):
@@ -5726,7 +5872,7 @@ class PowerShellStaticContract(unittest.TestCase):
         cls.inventory = cls.text.split("function Build-Inventory()", 1)[1].split(
             "# --------------------------------------------------------------- staging", 1
         )[0]
-        cls.rollback = cls.text.split("function Invoke-Rollback(", 1)[1].split(
+        cls.rollback = cls.text.split("function Restore-ChangedItem(", 1)[1].split(
             "function Remove-StagingTree()", 1
         )[0]
 
@@ -6226,12 +6372,18 @@ class PowerShellStaticContract(unittest.TestCase):
         self.assertIn("$WebuiDest", add_lines[-1])
 
     def test_rollback_contract_tokens(self):
-        """[PS1 STATIC] rollback removes leftover copies, restores in reverse
-        via copy-then-rename, and an incomplete rollback preserves staging."""
+        """[PS1 STATIC] rollback removes leftover copies, restores biggest
+        flash gain first via copy-then-rename (removing the new copy first
+        when there is no room beside it, rc4 hub-VM gate), and an incomplete
+        rollback preserves staging."""
         self.assertIn("Remove-NewCopies", self.rollback)
         self.assertIn("$RestoreSuffix", self.rollback)
         self.assertIn("mv -f", self.rollback)
         self.assertIn("[Array]::Reverse($pending)", self.rollback)
+        self.assertIn("FlashDelta", self.rollback)
+        self.assertIn("Restore-ChangedItem $item", self.rollback)
+        self.assertIn("no room to write the original beside the new copy", self.rollback)
+        self.assertIn("$RestoreAttempts", self.rollback)
         self.assertIn("$script:PreserveStage = $true", self.rollback)
         self.assertIn("rollback incomplete", self.rollback)
         self.assertIn("Do NOT reboot", self.rollback)
@@ -6263,7 +6415,7 @@ class PowerShellStaticContract(unittest.TestCase):
         )[0]
         self.assertIn("Get-FileStatus", probe)
         verify = self.text.split("function Test-Installed()", 1)[1].split(
-            "function Invoke-Rollback(", 1
+            "function Restore-ChangedItem(", 1
         )[0]
         self.assertIn("Get-FileStatus", verify)
         self.assertNotIn("md5sum", verify)
@@ -6294,6 +6446,7 @@ class PowerShellStaticContract(unittest.TestCase):
         ):
             self.assertIn(f"${variable} = {value}\n", self.text)
         self.assertIn(f"$FlashMarginBytes = {INST.FLASH_MARGIN_BYTES // 1024} * 1024", self.text)
+        self.assertIn(f"$RestoreAttempts = {INST.RESTORE_ATTEMPTS}\n", self.text)
         self.assertEqual(self.ps_scalar("FlashHelperName"), INST.FLASH_HELPER_NAME)
         self.assertEqual(INST.FLASH_HELPER.name, INST.FLASH_HELPER_NAME)
         self.assertEqual(self.ps_scalar("FlashPath"), INST.FLASH_PATH)
@@ -6333,6 +6486,7 @@ class PowerShellStaticContract(unittest.TestCase):
     def test_root_tool_commands_match_python(self):
         """[PS1 STATIC] the leftover scan and the Dropbear removal run the
         same hub commands as Python, byte for byte."""
+        self.assertEqual(self.ps_here_string("HeldOpenScan"), INST.HELD_OPEN_SCAN)
         self.assertEqual(self.ps_here_string("RootToolScan"), INST.ROOT_TOOL_SCAN)
         self.assertEqual(self.ps_here_string("RootToolDropbearRemove"), INST.ROOT_TOOL_DROPBEAR_REMOVE)
         self.assertEqual(self.ps_here_string("BinDirScan"), INST.BIN_DIR_SCAN)
