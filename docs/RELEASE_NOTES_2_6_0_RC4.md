@@ -22,7 +22,7 @@ rc4 app, then install the hub zip.
 - I removed Dropbear from the downloads, so antivirus products stop
   quarantining them. The computer needs internet once while rooting or on the
   first install, or you can pick a local `dropbearmulti` file (#515).
-- Hubs short on memory can install again, using the hub's spare flash (#528).
+- Hubs short on memory can now install, using the hub's spare flash (#528).
 - I fixed installs failing when the hub's backup folders are empty (#528).
 
 ### Favourites
@@ -50,8 +50,8 @@ rc4 app, then install the hub zip.
 
 ### Docs
 
-- I moved the Settings for Logitech sign-in note to the app's top menu bar
-  (@andrewjb, #524).
+- The docs now say where to find Logitech sign-in: Settings in the app's top
+  menu bar, not the sidebar (@andrewjb, #524).
 
 ## How to update
 
