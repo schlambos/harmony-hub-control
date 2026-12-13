@@ -148,6 +148,9 @@ local function newHarness()
   local pluginObj = nil
   local hueListener, hueInitialized, hueBroadcastOk = false, false, true
   local hueRequests = {}
+  -- An engine that is inside a reload and not answering: its config_new
+  -- helper task stays parked until releaseEngine().
+  local engineParked, parkedTasks, configNewArgs, saveCount = false, {}, {}, 0
 
   local function recordLog(level, ...)
     local parts = {}
@@ -228,8 +231,14 @@ local function newHarness()
         return msg == "config_new" or msg == "process_activity" or msg == "hal_transaction" or
           (msg == "init_plugin" and hueListener)
       end,
-      sendMessage = function(msg)
-        if msg == "config_new" then return configNewOk end
+      sendMessage = function(msg, names)
+        if msg == "config_new" then
+          -- A parked engine never answers: whoever sent this stays in it.
+          if engineParked then coroutine.yield("parked") end
+          configNewArgs[#configNewArgs + 1] =
+            type(names) == "table" and table.concat(names, ",") or tostring(names)
+          return configNewOk
+        end
         return true
       end,
       jiffies = function()
@@ -239,6 +248,11 @@ local function newHarness()
         if name == "codexactivity" then
           workerCo = coroutine.create(fn)
           return workerCo
+        end
+        if name == "codexactivity-reload" and engineParked then
+          local task = { fn = fn, status = "running" }
+          parkedTasks[#parkedTasks + 1] = task
+          return task
         end
         -- Barrier / one-off helper tasks complete immediately in this unit harness.
         local task = { fn = fn, status = "dead" }
@@ -291,7 +305,10 @@ local function newHarness()
         return "200", '"etag-1"', decodeJson(raw)
       end,
       getHubEtag = function() return "1" end,
-      saveResource = function() return true end,
+      saveResource = function()
+        saveCount = saveCount + 1
+        return true
+      end,
     }
   end
 
@@ -358,6 +375,24 @@ local function newHarness()
     nowMs = function() return clockMs end,
     setThrowInSyncCheck = function(msg) throwInSyncCheck = msg end,
     setConfigNewOk = function(v) configNewOk = v end,
+    -- One worker pass without the "it reached its sleep" assertion: what the
+    -- worker coroutine stopped on ("slept", or "parked" inside the engine).
+    resume = function()
+      local ok, why = coroutine.resume(workerCo)
+      assert(ok, "workerLoop crashed: " .. tostring(why))
+      return why
+    end,
+    setEngineParked = function(v) engineParked = v end,
+    releaseEngine = function()
+      engineParked = false
+      for _, task in ipairs(parkedTasks) do
+        task.fn()
+        task.status = "dead"
+      end
+      parkedTasks = {}
+    end,
+    configNewArgs = configNewArgs,
+    saveCount = function() return saveCount end,
     setHueListener = function(v) hueListener = v end,
     setHueInitialized = function(v) hueInitialized = v end,
     setHueBroadcastOk = function(v) hueBroadcastOk = v end,
@@ -380,14 +415,14 @@ end
 
 -- Read the real budgets from payload/source/webui/engine.c and routes_backup.c.
 local engineSrc = assert(realOpen(repoRoot .. "/payload/source/webui/engine.c", "rb")):read("*a")
+local engineHSrc = assert(realOpen(repoRoot .. "/payload/source/webui/engine.h", "rb")):read("*a")
 local backupSrc = assert(realOpen(repoRoot .. "/payload/source/webui/routes_backup.c", "rb")):read("*a")
--- The whole-transaction budget lives in the poll loop, which is
--- offline_writer_request_sized(); offline_writer_request() wraps it with the
--- usual reply cap.
-local reqBody = engineSrc:match("int offline_writer_request_sized%((.-)\nout:")
-local webuiAttempts = reqBody and tonumber(reqBody:match("attempt < (%d+);"))
-local webuiStepMs = reqBody and tonumber(reqBody:match("usleep%((%d+) %* 1000%)"))
-local webuiWriterBudgetMs = webuiAttempts and webuiStepMs and (webuiAttempts * webuiStepMs)
+-- The whole-transaction budget: offline_writer_request_timed polls every
+-- 100 ms for OFFLINE_WRITER_ANSWER_WAIT_MS, behind at most
+-- OFFLINE_WRITER_LOCK_WAIT_MS in the queue.
+local webuiWriterBudgetMs = tonumber(engineHSrc:match("#define%s+OFFLINE_WRITER_ANSWER_WAIT_MS%s+(%d+)"))
+local webuiLockBudgetMs = tonumber(engineHSrc:match("#define%s+OFFLINE_WRITER_LOCK_WAIT_MS%s+(%d+)"))
+local webuiStepMs = 100 -- codex_webui polls the response file every 100 ms
 local configReadyStaleS = tonumber(backupSrc:match("#define%s+CONFIG_READY_STALE_S%s+(%d+)"))
 local configReadyModeWaitS = tonumber(backupSrc:match("#define%s+CONFIG_READY_MODE_WAIT_S%s+(%d+)"))
 
@@ -399,9 +434,9 @@ for t in actSrc:gmatch("RETRY_COOLDOWN_TICKS%s*=%s*(%d+)") do
 end
 
 check("read codex_webui.c offline_writer_request budget",
-  webuiWriterBudgetMs == 120000 and configReadyStaleS == 150 and configReadyModeWaitS == 30 and barrierMs == 25000,
-  string.format("writer=%s stale=%s modeWait=%s barrier=%s",
-    tostring(webuiWriterBudgetMs), tostring(configReadyStaleS),
+  webuiWriterBudgetMs == 120000 and webuiLockBudgetMs ~= nil and webuiLockBudgetMs <= 30000 and configReadyStaleS == 150 and configReadyModeWaitS == 30 and barrierMs == 25000,
+  string.format("writer=%s lock=%s stale=%s modeWait=%s barrier=%s",
+    tostring(webuiWriterBudgetMs), tostring(webuiLockBudgetMs), tostring(configReadyStaleS),
     tostring(configReadyModeWaitS), tostring(barrierMs)))
 
 -- A6 tests: poll interval, worst-case response latency, readiness heartbeat, cooldowns.
@@ -590,6 +625,102 @@ check("a rejected Hue initialization request is not accepted", #hue.hueRequests 
 hue.setHueBroadcastOk(true)
 hue.step()
 check("a rejected Hue initialization request is retried", #hue.hueRequests == 1)
+
+-- Hub stability sprint: the worker must outlive a slow engine, and must not
+-- throw a waiting request away.
+local function responseOf(hub)
+  local raw = hub.fs[RESPONSE_FILE]
+  hub.fs[RESPONSE_FILE] = nil
+  return raw and decodeJson(raw) or nil
+end
+
+-- A request that is already waiting when the worker starts (whichever app
+-- asked first after a boot) is answered. It used to be deleted, and its
+-- caller in codex_webui held the writer lock for two minutes for nothing.
+local boot = newHarness()
+boot.fs[REQUEST_FILE] = '{"id":"asked-before-the-worker-started","op":"Status"}'
+boot.step(1)
+local bootReply = responseOf(boot)
+check("a request waiting when the worker starts is answered, not deleted",
+  bootReply ~= nil and bootReply.id == "asked-before-the-worker-started" and bootReply.ok == true,
+  bootReply and encodeJson(bootReply) or "no response file")
+
+-- The pickup is one rename, so codex_webui's unlink of a request nobody took
+-- and the worker's pickup cannot both succeed.
+local pickup = newHarness()
+pickup.step(1)
+local renames, realFakeRename = {}, os.rename
+os.rename = function(from, to)
+  renames[#renames + 1] = from .. " -> " .. to
+  return realFakeRename(from, to)
+end
+pickup.fs[REQUEST_FILE] = '{"id":"pickup-1","op":"Status"}'
+pickup.step(1)
+os.rename = realFakeRename
+local tookByRename = false
+for _, r in ipairs(renames) do
+  if r == REQUEST_FILE .. " -> " .. REQUEST_FILE .. ".taken" then tookByRename = true end
+end
+check("the worker picks a request up with one rename",
+  tookByRename and pickup.fs[REQUEST_FILE] == nil and pickup.fs[REQUEST_FILE .. ".taken"] == nil,
+  table.concat(renames, " | "))
+check("and answers it", (responseOf(pickup) or {}).id == "pickup-1")
+
+-- An engine that does not answer config_new (its reload waits on hal with no
+-- timeout: a dropped Bluetooth link, a hal restart) must not park the worker.
+local stuck = newHarness()
+stuck.step(1)
+stuck.setEngineParked(true)
+stuck.fs[RELOAD_FLAG] = "DeviceList\n"
+local beforeMs = stuck.nowMs()
+local stoppedOn = stuck.resume()
+local waitedMs = stuck.nowMs() - beforeMs
+check("an engine that never answers a reload does not park the worker",
+  stoppedOn == "slept", "the worker stopped on: " .. tostring(stoppedOn))
+check("the wait for the engine ends by the clock, inside codex_webui's 120 s",
+  stoppedOn == "slept" and waitedMs >= 60000 and waitedMs < webuiWriterBudgetMs + (webuiLockBudgetMs or 0) - 20000,
+  tostring(waitedMs) .. " ms")
+if stoppedOn == "slept" then
+  local savesBefore = stuck.saveCount()
+  stuck.fs[REQUEST_FILE] = '{"id":"read-while-reloading","op":"Status"}'
+  stuck.step(1)
+  local readReply = responseOf(stuck)
+  check("while the engine reloads, a read is still answered",
+    readReply ~= nil and readReply.id == "read-while-reloading" and readReply.ok == true,
+    readReply and encodeJson(readReply) or "no response")
+  stuck.fs[REQUEST_FILE] = '{"id":"write-while-reloading","op":"CommitDeviceSettings","deviceId":"1","settings":{}}'
+  local passStart = stuck.nowMs()
+  stuck.step(1)
+  local writeReply = responseOf(stuck)
+  check("while the engine reloads, a change is refused at once with busy",
+    writeReply ~= nil and writeReply.id == "write-while-reloading" and writeReply.ok == false and
+      writeReply.busy == true and stuck.nowMs() - passStart <= 1000,
+    writeReply and encodeJson(writeReply) or "no response")
+  check("and nothing was saved for it", stuck.saveCount() == savesBefore,
+    tostring(stuck.saveCount() - savesBefore) .. " saves")
+  local ready = stuck.readyWrites[#stuck.readyWrites]
+  check("the readiness report says a reload is pending",
+    ready and ready.data and ready.data.ready == false and ready.data.reason == "reload-pending",
+    ready and encodeJson(ready.data) or "no report")
+  local sentBefore = #stuck.configNewArgs
+  stuck.step(3)
+  check("the worker sends the engine nothing more while it is still reloading",
+    #stuck.configNewArgs == sentBefore, table.concat(stuck.configNewArgs, " | "))
+  stuck.releaseEngine()
+  -- Past the retry cooldown the refused DeviceList reload left behind.
+  stuck.step(8)
+  local fullLoads = 0
+  for i = sentBefore + 1, #stuck.configNewArgs do
+    if stuck.configNewArgs[i] == "all" then fullLoads = fullLoads + 1 end
+  end
+  check("once the engine is back the worker asks for one full load",
+    fullLoads == 1, table.concat(stuck.configNewArgs, " | "))
+  stuck.fs[REQUEST_FILE] = '{"id":"after","op":"Status"}'
+  stuck.step(1)
+  ready = stuck.readyWrites[#stuck.readyWrites]
+  check("and reports ready again", ready and ready.data and ready.data.ready == true,
+    ready and encodeJson(ready.data) or "no report")
+end
 
 io.open = realOpen
 os.remove = realRemove

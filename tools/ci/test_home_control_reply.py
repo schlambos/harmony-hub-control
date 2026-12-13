@@ -55,7 +55,7 @@ class HomeControlReplyTests(unittest.TestCase):
         body = self.routes.split("void render_home_control_devices_json", 1)
         self.assertEqual(len(body), 2, "render_home_control_devices_json is gone")
         call = re.search(
-            r"offline_writer_request_sized\((.*?)\);",
+            r"offline_writer_request_(?:sized|timed)\((.*?)\);",
             body[1],
             re.S,
         )

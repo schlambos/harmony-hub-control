@@ -515,7 +515,9 @@ local function makeHarness(opts)
       blockingSleep = function() end,
       sleep = function() end,
       addTask = function(name, fn)
-        if name == "codexactivity" then workerFn = fn end
+        -- The worker is stepped by the test; a helper task (the bounded
+        -- engine reload) runs to its end, as the hub's scheduler would.
+        if name == "codexactivity" then workerFn = fn else fn() end
         return {}
       end,
       taskStatus = function() return "dead" end,

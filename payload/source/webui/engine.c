@@ -197,15 +197,21 @@ void activity_revision(
    other's files, and one waits out its whole 120 s. So requests take turns.
    The wait outlasts one whole request; the lock goes when the fd closes or
    the child exits. */
-int offline_writer_lock(void) {
-    int fd = open(ACTIVITY_LOCK_FILE, O_RDWR | O_CREAT, 0600), turn;
+static int offline_writer_lock_timed(int wait_ms) {
+    int fd = open(ACTIVITY_LOCK_FILE, O_RDWR | O_CREAT, 0600), turn, turns;
     if (fd < 0) return -1;
-    for (turn = 0; turn < 1300; turn++) {
+    turns = wait_ms / 100;
+    if (turns < 1) turns = 1;
+    for (turn = 0; turn < turns; turn++) {
         if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
         usleep(100 * 1000);
     }
     close(fd);
     return -1;
+}
+
+int offline_writer_lock(void) {
+    return offline_writer_lock_timed(OFFLINE_WRITER_LOCK_WAIT_MS);
 }
 
 /* Hand one request to the codexactivity plugin through its request file and
@@ -216,7 +222,7 @@ int offline_writer_lock(void) {
 
 static int offline_writer_held_lock_fd = -1;
 
-int offline_writer_request_sized(
+int offline_writer_request_timed(
     const char *request,
     size_t request_len,
     const char *request_id,
@@ -224,14 +230,18 @@ int offline_writer_request_sized(
     size_t reply_len,
     size_t max_response,
     char *msg,
-    size_t msg_len
+    size_t msg_len,
+    int lock_wait_ms,
+    int answer_wait_ms
 ) {
     char response_id[96], error[512];
     char *response = NULL;
     size_t response_len = 0;
-    int attempt, rc = -1, lock_fd = -1;
+    int attempt, attempts, rc = -1, lock_fd = -1;
+    attempts = answer_wait_ms / 100;
+    if (attempts < 1) attempts = 1;
     if (offline_writer_held_lock_fd < 0) {
-        lock_fd = offline_writer_lock();
+        lock_fd = offline_writer_lock_timed(lock_wait_ms);
         if (lock_fd < 0) {
             snprintf(msg, msg_len, "another change is still being saved on the hub; try again");
             return -1;
@@ -244,7 +254,7 @@ int offline_writer_request_sized(
         goto out;
     }
     chmod(ACTIVITY_REQUEST_FILE, 0600);
-    for (attempt = 0; attempt < 1200; attempt++) {
+    for (attempt = 0; attempt < attempts; attempt++) {
         response = read_file_alloc(ACTIVITY_RESPONSE_FILE, max_response, &response_len);
         if (response) {
             response_id[0] = 0;
@@ -275,6 +285,21 @@ out:
     free(response);
     if (lock_fd >= 0) close(lock_fd);
     return rc;
+}
+
+int offline_writer_request_sized(
+    const char *request,
+    size_t request_len,
+    const char *request_id,
+    char *reply,
+    size_t reply_len,
+    size_t max_response,
+    char *msg,
+    size_t msg_len
+) {
+    return offline_writer_request_timed(request, request_len, request_id,
+        reply, reply_len, max_response, msg, msg_len,
+        OFFLINE_WRITER_LOCK_WAIT_MS, OFFLINE_WRITER_ANSWER_WAIT_MS);
 }
 
 /* The size every writer reply has fitted in so far. */

@@ -268,10 +268,14 @@ void render_home_control_devices_json(int fd) {
     }
     reply[0] = 0;
     msg[0] = 0;
-    /* A read: no backup, and the writer takes the shared lock anyway. */
-    rc = offline_writer_request_sized(request, (size_t)written, request_id,
+    /* A read: no backup, and the writer takes the shared lock anyway. It
+       gets the short read budgets, so a device list being polled while a
+       save runs fails fast (a 503 the app retries) instead of holding a web
+       child behind the writer lock for two minutes. */
+    rc = offline_writer_request_timed(request, (size_t)written, request_id,
         reply, MAX_AUTOMATION_REPLY + 1, MAX_AUTOMATION_REPLY,
-        msg, sizeof(msg));
+        msg, sizeof(msg),
+        OFFLINE_WRITER_READ_LOCK_WAIT_MS, OFFLINE_WRITER_READ_ANSWER_WAIT_MS);
     if (rc == 0 && automation_reply_truncated(reply, MAX_AUTOMATION_REPLY)) {
         free(reply);
         send_automation_unavailable(fd,
