@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetSonos, forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getSonosStatus, getWebOsStatus, postApiForm, postHubForm, refreshSonosFavourites, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveSonosDevices, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -42,6 +42,8 @@ import { controllerTypeLabel, isSwitch2Device, switch2ConfigOf, switch2DeviceSet
 import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdOf, webOsInputsFromTv, webOsStatusText } from "./webos-model.js";
 import { openWebOsSheet } from "./webos-sheet.js";
+import { isSonosDevice, sonosConfigOf, sonosDeviceSet, sonosFavouritesFromSpeaker, sonosIdOf, sonosStatusText } from "./sonos-model.js";
+import { openSonosSheet } from "./sonos-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
 import { hubBtIdOf, isHubBtEntry } from "./bluetooth-model.js";
 import {
@@ -410,7 +412,7 @@ export function createDevicesView(section) {
     // Network TV, Switch 2 wake, hub Bluetooth keyboard and Home Assistant
     // commands are owned by their writers: no per-command Edit or Delete
     // (those go through the IR endpoints).
-    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) &&
+    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) && !isSonosDevice(device) &&
       !isHubBtEntry(device.entry) && !isHaDevice(device);
     const list = device.commands
       .map((c, i) => ({ c, i }))
@@ -475,12 +477,16 @@ export function createDevicesView(section) {
     const ha = isHaDevice(device);
     const s2cfg = switch2 ? switch2ConfigOf(device) : null;
     const webosCfg = webos ? webOsConfigOf(device) : null;
+    const sonos = isSonosDevice(device);
+    const sonosCfg = sonos ? sonosConfigOf(device) : null;
     const pairKind = pairingKindOf(device.entry);
     const androidTvLine = androidtv
       ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-androidtv-status>Network TV · checking the connection…</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="pair-again" aria-haspopup="dialog">Pair again…</button></div></div>`
       : webos
         ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-webos-status>LG webOS · ${escapeHtml(webOsStatusText(null, webosCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="webos-edit">${webosCfg?.paired ? "Pair / Edit" : "Pair with TV"}</button><button type="button" class="btn btn-text" data-act="webos-refresh">Refresh inputs &amp; apps</button></div></div>`
-        : switch2
+        : sonos
+          ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-sonos-status>Sonos · ${escapeHtml(sonosStatusText(null, sonosCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="sonos-edit">Edit details</button><button type="button" class="btn btn-text" data-act="sonos-refresh">Refresh favourites</button></div></div>`
+          : switch2
           ? `<p class="list-note s2-status">Switch 2 wake · ${escapeHtml(controllerTypeLabel(s2cfg?.pid))} · Wake only (2 s BLE beacon). Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
           : pairKind
             ? `<div class="webos-status-bar"><p class="list-note pairing-status" data-pairing-status>${escapeHtml(PAIRING_KINDS[pairKind].label)} · checking whether it's paired…</p>${PAIRING_KINDS[pairKind].canPair ? `<div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="pair-again" aria-haspopup="dialog">Pair again…</button></div>` : ""}</div>`
@@ -491,7 +497,9 @@ export function createDevicesView(section) {
         ? `<p class="list-note">These commands come with the Bluetooth keyboard target; the hub sends them as Bluetooth keys. Manage it on the Bluetooth page.</p>`
       : webos
         ? `<p class="list-note">Commands are sent directly to your LG webOS TV over the LAN (Power On uses Wake-on-LAN when a MAC is configured).</p>`
-        : switch2
+        : sonos
+          ? `<p class="list-note">Commands are sent directly to your Sonos speaker over the LAN. Power On resumes playback and Power Off stops it; grouped transport goes to the group coordinator, volume stays on this speaker.</p>`
+          : switch2
           ? `<p class="list-note">Tap <strong>Wake</strong> below to send the 2-second Bluetooth wake burst. Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
           : ha
             ? `<p class="list-note">Commands for this device come from Home Assistant. Rename them there.</p>`
@@ -535,8 +543,9 @@ export function createDevicesView(section) {
     showTrackedInput(device);
     if (androidtv) showAndroidTvStatus(device);
     else if (webos) showWebOsStatus(device);
+    else if (sonos) showSonosStatus(device);
     else stopAndroidTvStatus();
-    if (pairKind && !androidtv && !webos) showPairingStatus(device, pairKind);
+    if (pairKind && !androidtv && !webos && !sonos) showPairingStatus(device, pairKind);
     const side = root.querySelector(".remote-side");
     if (side) wireMoreKeys(side, { source: panelSource, send: sendAction, keyEvents: false });
   }
@@ -641,6 +650,58 @@ export function createDevicesView(section) {
       tvStatusTimer = setTimeout(tick, TV_STATUS_REFRESH_MS);
     };
     tick();
+  }
+
+  function showSonosStatus(d) {
+    stopAndroidTvStatus();
+    const run = tvStatusRun;
+    const line = root.querySelector("[data-sonos-status]");
+    const cfg = sonosConfigOf(d);
+    const live = () => run === tvStatusRun && line?.isConnected && !section.hidden;
+    const tick = async () => {
+      if (!live()) return;
+      if (!document.hidden) {
+        let text;
+        try {
+          const st = await getSonosStatus();
+          const found = (st.sonos ?? []).find((t) => t.id === sonosIdOf(d));
+          text = sonosStatusText(found, cfg);
+        } catch (error) {
+          text = error.message || "The hub's Sonos plugin didn't answer.";
+        }
+        if (!live()) return;
+        const next = `Sonos · ${text}`;
+        if (line.textContent !== next) line.textContent = next;
+      }
+      tvStatusTimer = setTimeout(tick, TV_STATUS_REFRESH_MS);
+    };
+    tick();
+  }
+
+  async function refreshSonosDevice(d) {
+    const id = sonosIdOf(d);
+    if (!id) return;
+    snackbar(`Refreshing the Favourites list from ${d.name}…`);
+    try {
+      const res = await refreshSonosFavourites({ id });
+      if (!res?.ok) throw new Error(res?.error || "Could not refresh the Favourites list.");
+      const sn = res.sonos;
+      const cfg = sonosConfigOf(d);
+      const favs = sonosFavouritesFromSpeaker(sn);
+      const config = await getConfig();
+      await saveSonosDevices(sonosDeviceSet(config, {
+        add: {
+          entity: id,
+          name: cfg.name,
+          ...(sn?.host ? { host: sn.host } : {}),
+          ...(favs.length ? { favourites: favs } : {}),
+        },
+      }));
+      await hub.refreshConfig();
+      snackbar(`Updated ${d.name} (${favs.length} Favourite${favs.length === 1 ? "" : "s"})`);
+    } catch (error) {
+      snackbar(error.message || "Could not refresh the Favourites list.", { error: true });
+    }
   }
 
   async function refreshWebOsDevice(d) {
@@ -826,6 +887,8 @@ export function createDevicesView(section) {
           await saveAndroidTvDevices(androidTvDeviceSet(config, { remove: androidTvIdOf(d) }));
         } else if (isWebOsDevice(d)) {
           await saveWebOsDevices(webOsDeviceSet(config, { remove: webOsIdOf(d) }));
+        } else if (isSonosDevice(d)) {
+          await saveSonosDevices(sonosDeviceSet(config, { remove: sonosIdOf(d) }));
         } else if (isSwitch2Device(d)) {
           await saveSwitch2Devices(switch2DeviceSet(config, { remove: switch2IdOf(d) }));
         } else if (isHubBtEntry(d.entry)) {
@@ -855,7 +918,9 @@ export function createDevicesView(section) {
         ? await forgetTv({ id: androidTvIdOf(d) }).then(() => null, (error) => error)
         : isWebOsDevice(d)
           ? await forgetWebOsTv({ id: webOsIdOf(d) }).then(() => null, (error) => error)
-          : null;
+          : isSonosDevice(d)
+            ? await forgetSonos({ id: sonosIdOf(d) }).then(() => null, (error) => error)
+            : null;
       if (unpairError) {
         // Half done: say so, and leave the device list's Unpair to finish it.
         snackbar(`Deleted ${d.name}, but the hub couldn't unpair the TV (${unpairError.message || "no answer"}). Unpair it from Devices.`, { error: true });
@@ -1236,7 +1301,9 @@ export function createDevicesView(section) {
               ? openSwitch2Sheet({ device: d })
               : isWebOsDevice(d)
                 ? openWebOsSheet({ device: d })
-                : openDeviceSheet({ device: d }),
+                : isSonosDevice(d)
+                  ? openSonosSheet({ device: d })
+                  : openDeviceSheet({ device: d }),
             "[data-act='device-menu']",
           );
         }
@@ -1329,7 +1396,7 @@ export function createDevicesView(section) {
     }
     const menuBtn = event.target.closest("[data-cmd-menu]");
     if (menuBtn) {
-      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
+      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isSonosDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
       const c = device.commands[Number(menuBtn.dataset.cmdMenu)];
       if (c) openCommandMenu(menuBtn, c);
       return;
@@ -1345,6 +1412,7 @@ export function createDevicesView(section) {
     else if (act === "learn") track(openLearnSheet({ device }), "[data-act='learn']");
     else if (act === "import") track(openImportSheet({ device }), "[data-act='import']");
     else if (act === "webos-edit") track(openWebOsSheet({ device }), "[data-act='webos-edit']");
+    else if (act === "sonos-edit") track(openSonosSheet({ device }), "[data-act='sonos-edit']");
     else if (act === "pair-again") {
       const opened = openPairingSheet({
         device,
@@ -1356,6 +1424,7 @@ export function createDevicesView(section) {
       if (opened) track(opened, "[data-act='pair-again']");
     }
     else if (act === "webos-refresh") refreshWebOsDevice(device);
+    else if (act === "sonos-refresh") refreshSonosDevice(device);
   });
 
   root.addEventListener("input", (event) => {

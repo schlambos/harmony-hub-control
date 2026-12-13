@@ -2401,6 +2401,128 @@ function handleFireTvDevices(res, params) {
   sendJson(res, 200, result);
 }
 
+/* Sonos speakers (com.melodious.sonos). Pairing walks connecting → paired;
+   the sim speaker always answers with the same two Favourites. */
+const SIM_SONOS_COMMANDS = [
+  "Play", "Pause", "Stop", "Next", "Previous",
+  "VolumeUp", "VolumeDown", "Mute", "InputLineIn", "InputTv"
+];
+const SIM_SONOS_FAVOURITES = [
+  { id: "1", title: "BBC Radio 2", command: "Favourite BBC Radio 2" },
+  { id: "2", title: "Morning Playlist", command: "Favourite Morning Playlist" }
+];
+const simSonos = {
+  speakers: new Map(),
+  pair: { state: "idle", host: "", name: "", error: "", tvId: "", at: 0 }
+};
+
+function simSonosPairState() {
+  const p = simSonos.pair;
+  const age = Date.now() - p.at;
+  if (p.state === "connecting" && age > 900) {
+    p.state = "paired";
+    p.tvId = "sonos" + Buffer.from(p.host).toString("hex").slice(-8).padStart(8, "0");
+    if (!simSonos.speakers.has(p.tvId)) {
+      simSonos.speakers.set(p.tvId, { id: p.tvId, name: p.name || "Sonos speaker", host: p.host });
+    }
+  }
+  return { ok: true, state: p.state, host: p.host, name: p.name, error: p.error, tvId: p.tvId };
+}
+
+function simSonosPublicSpeaker(sp) {
+  return {
+    id: sp.id, name: sp.name, host: sp.host, mac: "", uid: "RINCON_000E5873A1B21400",
+    serial: "", paired: true, connected: true, reachable: true,
+    power: "standby", transport: "STOPPED", input: "none", track: "",
+    volume: 25, muted: false, favCount: SIM_SONOS_FAVOURITES.length, keysSent: 0,
+    hasLineIn: false, hasTv: false, grouped: false,
+    vendor: "Sonos, Inc.", model: "Sonos Era 100", error: "",
+    favourites: SIM_SONOS_FAVOURITES
+  };
+}
+
+function simSonosTag(entry) {
+  return String(entry?.Device?.AutoDetectedDevice?.Id ?? "").startsWith("melodious-sonos-");
+}
+
+function simSonosTokenOf(entry) {
+  return (entry?.Device?.Tokens?.Parameters ?? []).find((t) => t?.Key === "{d}")?.Value ?? "";
+}
+
+function simSonosCommands(id, favourites) {
+  const fixed = SIM_SONOS_COMMANDS.map((name, i) => ({
+    Name: name, "Id-": id * 100 + i, TransportType: 64, KeyCode: "", Raw: null,
+    Parameters: [{ Key: "{c}", Value: name }], IsLearned: false
+  }));
+  const favs = (Array.isArray(favourites) ? favourites : []).map((f, i) => ({
+    Name: String(f.name), "Id-": id * 100 + 50 + i, TransportType: 64, KeyCode: "", Raw: null,
+    Parameters: [{ Key: "{c}", Value: `fav:${f.id}` }], IsLearned: false
+  }));
+  return [...fixed, ...favs];
+}
+
+function handleSonosDevices(res, params) {
+  const devices = Array.isArray(params.devices) ? params.devices : null;
+  if (!devices) {
+    sendError(res, 400, "body must be one JSON object with a devices list");
+    return;
+  }
+  const entries = deviceEntries();
+  const owned = new Map(entries.filter(simSonosTag).map((e) => [simSonosTokenOf(e), e]));
+  const others = entries.filter((e) => !simSonosTag(e));
+  for (const d of devices) {
+    if (!/^sonos[0-9a-f]+$/.test(String(d.entity ?? ""))) {
+      sendJson(res, 422, { ok: false, error: `device needs a paired speaker id such as sonos1a2b3c4d` });
+      return;
+    }
+    if (others.some((e) => String(e.Device?.Name ?? "").toLowerCase() === String(d.name ?? "").toLowerCase())) {
+      sendJson(res, 422, { ok: false, error: `another device is already named ${d.name}` });
+      return;
+    }
+  }
+  const result = { ok: true, localOnly: true, added: [], updated: [], removed: [], unchanged: [], devices: [] };
+  const kept = [...others];
+  for (const d of devices) {
+    let entry = owned.get(d.entity);
+    if (!entry) {
+      const id = nextId([...entries, ...kept].map((e) => e.Device?.["Id-"]), 39000000);
+      entry = {
+        Device: {
+          "Id-": id, Name: d.name, Manufacturer: "Sonos", Model: "Sonos speaker",
+          DeviceTypeDisplayName: "Speaker", DeviceType: 44, Transport: 64, Icon: 44,
+          Tokens: { Parameters: [{ Key: "{d}", Value: d.entity }] },
+          AutoDetectedDevice: { Id: `melodious-sonos-${id}` }
+        },
+        Commands: simSonosCommands(id, d.favourites),
+        DeviceFeatures: [{
+          __type: "InputFeature", "DeviceId-": id, Id: 0, State: 1, InputType: 1, InputDelay: 0, DefaultInputDelay: 0,
+          Inputs: [
+            { name: "Line-In", command: "InputLineIn" },
+            { name: "TV", command: "InputTv" }
+          ].map((inp, i) => ({ InputName: inp.name, InputOrder: i + 1, IsActiveInput: true, ActionSetTypeId: 1,
+            Actions: [{ __type: "IRPressAction", IRCommandName: inp.command, Order: 0, Duration: null, ActionId: 0 }] })),
+          NextActions: [], PreviousActions: []
+        }]
+      };
+      result.added.push(d.name);
+    } else {
+      entry.Device.Name = d.name;
+      if (Array.isArray(d.favourites)) entry.Commands = simSonosCommands(entry.Device["Id-"], d.favourites);
+      result.updated.push(d.name);
+    }
+    kept.push(entry);
+    result.devices.push({ entity: d.entity, deviceId: String(entry.Device["Id-"]), name: d.name });
+  }
+  for (const [token, entry] of owned) {
+    if (!devices.some((d) => d.entity === token)) result.removed.push(entry.Device.Name);
+  }
+  state.deviceList.DevicesWithFeatures = kept;
+  state.revision = newRevision();
+  result.changed = true;
+  logEvent({ type: "sonos-devices", ...result });
+  sendJson(res, 200, result);
+}
+
 function handleSwitch2Devices(res, params) {
   const devices = Array.isArray(params.devices) ? params.devices : null;
   if (!devices) {
@@ -3780,6 +3902,8 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/androidtv/forget", "POST /api/androidtv/rename", "POST /api/androidtv/devices",
   "POST /api/firetv/pair-start", "POST /api/firetv/pair-cancel",
   "POST /api/firetv/forget", "POST /api/firetv/rename", "POST /api/firetv/devices",
+  "POST /api/sonos/pair-start", "POST /api/sonos/pair-cancel",
+  "POST /api/sonos/refresh", "POST /api/sonos/forget", "POST /api/sonos/rename", "POST /api/sonos/devices",
   "POST /api/switch2/devices", "POST /api/pairing/start", "POST /api/pairing/finish", "POST /api/pairing/cancel",
   // Checked by the hub already: Android TV inputs, and the webOS changes
   // (webos/cmd and switch2/cmd also take loopback, so the sim leaves them).
@@ -4152,6 +4276,59 @@ async function handleApi(req, res, pathname, url) {
     }
     case "POST /api/firetv/devices":
       handleFireTvDevices(res, params);
+      return;
+    case "GET /api/sonos/status":
+      sendJson(res, 200, {
+        ok: true, version: "1.0.0",
+        sonos: [...simSonos.speakers.values()].map(simSonosPublicSpeaker)
+      });
+      return;
+    case "GET /api/sonos/discover":
+      sendJson(res, 200, {
+        ok: true, searching: false,
+        found: [...simSonos.speakers.values()].map((sp) => ({ name: sp.name, host: sp.host, uid: "RINCON_000E5873A1B21400", paired: sp.id }))
+      });
+      return;
+    case "POST /api/sonos/pair-start": {
+      const host = String(params.host ?? "");
+      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+        sendJson(res, 200, { ok: false, error: "Enter the speaker's IPv4 address, such as 192.168.1.40." });
+        return;
+      }
+      simSonos.pair = { state: "connecting", host, name: String(params.name ?? ""), error: "", tvId: "", at: Date.now() };
+      sendJson(res, 200, simSonosPairState());
+      return;
+    }
+    case "GET /api/sonos/pair-status":
+      sendJson(res, 200, simSonosPairState());
+      return;
+    case "POST /api/sonos/pair-cancel": {
+      const done = simSonosPairState();
+      simSonos.pair.state = "idle";
+      sendJson(res, 200, { ...done, state: "idle" });
+      return;
+    }
+    case "POST /api/sonos/refresh": {
+      const sp = simSonos.speakers.get(String(params.id ?? ""));
+      if (!sp) {
+        sendJson(res, 200, { ok: false, error: "No such speaker." });
+        return;
+      }
+      sendJson(res, 200, { ok: true, sonos: simSonosPublicSpeaker(sp) });
+      return;
+    }
+    case "POST /api/sonos/forget":
+      simSonos.speakers.delete(String(params.id ?? ""));
+      sendJson(res, 200, { ok: true });
+      return;
+    case "POST /api/sonos/rename": {
+      const sp = simSonos.speakers.get(String(params.id ?? ""));
+      if (sp && params.name) sp.name = String(params.name);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    case "POST /api/sonos/devices":
+      handleSonosDevices(res, params);
       return;
     case "POST /api/switch2/devices":
       handleSwitch2Devices(res, params);

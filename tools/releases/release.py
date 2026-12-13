@@ -83,6 +83,7 @@ HUB_FILES = {
     "payload/plugins/com.melodious.webos.stamp": ("/data/codex/plugins/bundled/com.melodious.webos.stamp", "644", 3),
     "payload/plugins/com.melodious.androidtv.stamp": ("/data/codex/plugins/bundled/com.melodious.androidtv.stamp", "644", 3),
     "payload/plugins/com.melodious.firetv.stamp": ("/data/codex/plugins/bundled/com.melodious.firetv.stamp", "644", 3),
+    "payload/plugins/com.melodious.sonos.stamp": ("/data/codex/plugins/bundled/com.melodious.sonos.stamp", "644", 3),
     "payload/androidtv/input-presets.json": ("/data/codex/androidtv-input-presets.json", "644", 3),
     "payload/scripts/usb_eth_service.sh": ("/data/codex/usb_eth_service.sh", "755", 3),
     "payload/modules/usb-net/r8152.ko": ("/data/codex/modules/usb-net/r8152.ko", "644", 3),
@@ -103,7 +104,8 @@ HUB_INSTALLER_HELPERS = {"payload/helpers/codex_flash_free"}
 # plugin-service --ensure through bundled_plugins.sh, never installed as files.
 HUB_PLUGIN_PACKAGES = {"payload/plugins/com.melodious.webos.mpk",
                         "payload/plugins/com.melodious.androidtv.mpk",
-                        "payload/plugins/com.melodious.firetv.mpk"}
+                        "payload/plugins/com.melodious.firetv.mpk",
+                        "payload/plugins/com.melodious.sonos.mpk"}
 # Read by install_webui.py when it starts (the hal edits for --multi-remote
 # and --two-screen); never installed. Hub zips carry them from 2.5.0.
 HUB_PATCH_INPUTS = {"payload/helpers/hal_multiremote_patch.json", "payload/helpers/hal_remotes_patch.json"}
