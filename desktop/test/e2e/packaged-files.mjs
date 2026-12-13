@@ -5,7 +5,7 @@
    `npm test`, so a new source file fails there instead of failing
    test:dist against a built app. */
 
-export const SHELL_FILES = ["index.html", "harmony-shell.js", "harmony-shell.css", "activity-ui.js", "activity-ui.css"];
+export const SHELL_FILES = ["index.html", "harmony-shell.js", "harmony-shell.css"];
 
 export const SRC_FILES = [
   "src/main.js", "src/preload.js", "src/scheme.js", "src/security.js", "src/settings.js",

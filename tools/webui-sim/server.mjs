@@ -529,6 +529,42 @@ function handleActivityRun(res, params) {
   });
 }
 
+/* Sim only: the next activity saves fail the way the hub's can (POST
+   /api/sim/save-fault {"faults": [...]}), one per save, in order:
+   "busy" plain-text 503 with Retry-After (the child cap), "locked" JSON 503
+   (the writer lock), "reloading" 500 rolledBack (the engine is reloading),
+   "lost" 504 after the save was applied, "pending" 504 with nothing applied,
+   "other" another writer renames the last activity first (a 409 the editor
+   rebases past), "same" another writer renames the first one (a conflict). */
+let simSaveFaults = [];
+
+function simSaveFault(res, params) {
+  const fault = simSaveFaults.shift();
+  if (!fault) return false;
+  if (fault === "busy") {
+    res.writeHead(503, { "Content-Type": "text/plain; charset=utf-8", "Retry-After": "5", "Cache-Control": "no-store" });
+    res.end("hub busy, try again\n");
+  } else if (fault === "locked") {
+    sendJson(res, 503, { ok: false, error: "another change is still being saved on the hub; try again" });
+  } else if (fault === "reloading") {
+    sendJson(res, 500, { ok: false, saved: false, localOnly: true, rolledBack: true, error: "The hub is still loading its last change. Nothing was saved: try again in a minute." });
+  } else if (fault === "pending") {
+    sendJson(res, 504, { ok: false, saved: false, pending: true, localOnly: true, rolledBack: false, error: "the hub is still applying this save; reload in a minute to see whether it landed" });
+  } else if (fault === "lost") {
+    handleActivitySave({ writeHead() {}, end() {} }, params);
+    sendJson(res, 504, { ok: false, saved: false, pending: true, localOnly: true, rolledBack: false, error: "the hub is still applying this save; reload in a minute to see whether it landed" });
+  } else if (fault === "other" || fault === "same") {
+    const list = state.activityList.Activities ?? [];
+    const target = fault === "same" ? list[0] : list[list.length - 1];
+    if (target) target.Name = `${target.Name} (renamed elsewhere)`;
+    state.revision = newRevision();
+    return false;
+  } else {
+    return false;
+  }
+  return true;
+}
+
 function handleActivitySave(res, params) {
   const { baseRevision, activityList, mapList, functionList } = params;
   const syncRemote = params.syncRemote === true || params.syncRemote === "true" || params.syncRemote === "1";
@@ -3900,6 +3936,7 @@ async function handleApi(req, res, pathname, url) {
       handleActivityRun(res, params);
       return;
     case "POST /api/activity-save":
+      if (simSaveFault(res, params)) return;
       handleActivitySave(res, params);
       return;
     case "POST /api/activity-sync":
@@ -3943,6 +3980,7 @@ async function handleApi(req, res, pathname, url) {
         loadFixture(typeof params.fixture === "string" && params.fixture ? params.fixture : undefined);
         resetSimRemotes();
         resetSimBackground();
+        simSaveFaults = [];
         simImages.clear();
         simIconNext = 1;
         resetSimFavorites();
@@ -4259,6 +4297,10 @@ async function handleApi(req, res, pathname, url) {
       sendJson(res, 200, { ok: true, cookies: [...simCookies], ...(added ? { deviceId: added } : {}) });
       return;
     }
+    case "POST /api/sim/save-fault":
+      simSaveFaults = Array.isArray(params.faults) ? params.faults.map(String) : [];
+      sendJson(res, 200, { ok: true, faults: simSaveFaults });
+      return;
     case "POST /api/sim/send-failure":
       // Sim only: {"deviceId"|"activityId", "engineCode", "msg", "btFailed",
       // "dataDeviceId"} makes that device's sends (or that activity's starts)
