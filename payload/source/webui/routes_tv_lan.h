@@ -6,6 +6,8 @@
 void render_device_set_json(int fd, const struct request *req, const char *op, const char *label);
 void render_ha_devices_json(int fd, const struct request *req);
 void render_androidtv_devices_json(int fd, const struct request *req);
+void render_xbox_devices_json(int fd, const struct request *req);
+void render_xbox_proxy(int fd, const struct request *req, const char *method, const char *path);
 void render_switch2_devices_json(int fd, const struct request *req);
 void render_webos_devices_json(int fd, const struct request *req);
 void render_firetv_devices_json(int fd, const struct request *req);

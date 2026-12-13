@@ -53,6 +53,8 @@
     "js/views/switch2-sheet.js",
     "js/views/webos-model.js",
     "js/views/webos-sheet.js",
+    "js/views/xbox-model.js",
+    "js/views/xbox-sheet.js",
     "js/wizard-model.js"
   ],
   "overlay": [

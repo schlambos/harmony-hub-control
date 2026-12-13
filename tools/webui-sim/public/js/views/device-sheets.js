@@ -14,6 +14,7 @@ import { LIMITS, analyzeCapture, deviceTypeOptions, isSafeLabel, normalizeSignal
 import { openAndroidTvSheet } from "./androidtv-sheet.js";
 import { openSamsungSheet } from "./samsung-sheet.js";
 import { openFireTvSheet } from "./firetv-sheet.js";
+import { openXboxSheet } from "./xbox-sheet.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { openWebOsSheet } from "./webos-sheet.js";
 
@@ -128,6 +129,12 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
             chevron: true,
             attrs: 'data-act="firetv"',
           })}${listRow({
+            title: "Xbox on the network (wake and status)",
+            subtitle: "Turns the console on and tells whether it's awake; keep the IR Xbox for everything else",
+            leading: iconTile("sports_esports", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="xbox"',
+          })}${listRow({
             title: "LG webOS TV on the network (experimental)",
             subtitle: "Direct LAN control (SSAP + Wake-on-LAN), no Home Assistant",
             leading: iconTile("tv", { size: 40 }),
@@ -183,6 +190,11 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
         if (event.target.closest("[data-act='firetv']")) {
           close();
           openFireTvSheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='xbox']")) {
+          close();
+          openXboxSheet({ onDone });
           return;
         }
         if (event.target.closest("[data-act='webos']")) {

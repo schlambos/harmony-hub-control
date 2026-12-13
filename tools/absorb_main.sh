@@ -148,7 +148,7 @@ fi
 
 # Identify binaries whose source inputs or binaries changed on the branch
 # (MERGE_BASE..HEAD) and on main (MERGE_BASE..MAIN_REF).
-ZIG_BINS="codex_webui codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker samsung-worker firetv-worker plugin-service"
+ZIG_BINS="codex_webui codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free webos-worker androidtv-worker samsung-worker firetv-worker xbox-worker plugin-service"
 
 SRC_BINS=""
 BIN_TOUCHED=""
@@ -202,6 +202,7 @@ scan_inputs() {
       payload/source/androidtv_worker.c|payload/plugins/com.melodious.androidtv/*) add_src_bin androidtv-worker ;;
       payload/source/samsung_worker.c|payload/plugins/com.melodious.samsung/*) add_src_bin samsung-worker ;;
       payload/source/firetv_worker.c|payload/plugins/com.melodious.firetv/*) add_src_bin firetv-worker ;;
+      payload/source/xbox_worker.c|payload/plugins/com.melodious.xbox/*) add_src_bin xbox-worker ;;
       payload/source/plugins/*) add_src_bin plugin-service ;;
       build/discard-mips-pdr.ld)
         for _zb in $ZIG_BINS; do add_src_bin "$_zb"; done

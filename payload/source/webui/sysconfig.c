@@ -1122,7 +1122,8 @@ void render_version_json(int fd) {
         "remote-diagnostics",
         "remote-pair",
         "remote-images",
-        "switch2-wake"
+        "switch2-wake",
+        "xbox-devices"
     };
     FILE *f = send_json_start(fd, "200 OK");
     size_t i;

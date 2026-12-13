@@ -266,6 +266,7 @@ internal fun transportBadgeLabel(device: HubDevice): String = when {
     device.isWebOsTv -> "LG webOS"
     device.isSamsungTv -> "Samsung TV"
     device.isFireTv -> "Fire TV"
+    device.isXboxConsole -> "Xbox"
     device.isHomeAssistant -> "Home Assistant"
     device.isNetworkTv || device.isNetwork -> "Network"
     else -> "IR"
@@ -534,6 +535,14 @@ private fun CommandsList(
             } else if (device.isSamsungTv) {
                 Text(
                     "Samsung TV — commands run directly over your LAN (Power On uses Wake-on-LAN when a MAC is configured). Add or re-pair Samsung TVs from the Web or Desktop app.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                )
+            } else if (device.isXboxConsole) {
+                Text(
+                    "Xbox — Power On and awake/asleep status run directly over your LAN (the console's power mode must be Sleep). There is no network Power Off: add the Xbox from the catalog as well and use its IR commands for turning off and everything else. Add or remove network Xboxes from the Web or Desktop app.",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

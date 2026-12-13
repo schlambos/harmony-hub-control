@@ -229,9 +229,10 @@ references and button overrides are untouched, so nobody re-pairs a TV.
 
 ### Bundled first-party plugins
 
-`com.melodious.webos`, `com.melodious.androidtv` and `com.melodious.firetv`
-ship inside a release and
-replace a legacy daemon (Fire TV never had one — it is new in 3.0).
+`com.melodious.webos`, `com.melodious.androidtv`, `com.melodious.firetv`
+and `com.melodious.xbox` ship inside a release and replace a legacy daemon
+(Fire TV and Xbox never had one — both are new in 3.0; the Xbox plugin is
+wake and status only, see `docs/XBOX.md`).
 `com.melodious.samsung` (Samsung Tizen TVs, `docs/SAMSUNG_TV.md`) also ships
 inside a release but replaces nothing. The installers and the app's hub update
 install them, with these rules.
