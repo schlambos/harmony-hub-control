@@ -107,6 +107,7 @@ const TEMPLATE = `
               <button id="activityRunSelected" type="button" class="ghost">Run</button>
               <button id="activityDuplicate" type="button" class="ghost">Duplicate</button>
               <button id="activityDelete" type="button" class="danger">Delete</button>
+              <button id="activityRemoveMissingSave" type="button" class="danger" hidden>Remove these references and save</button>
               <button id="activitySaveSync" type="button" class="secondary">Save &amp; refresh remote</button>
               <button id="activitySave" type="button">Save to hub</button>
             </div>

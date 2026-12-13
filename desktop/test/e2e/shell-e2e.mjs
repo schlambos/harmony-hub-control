@@ -1363,9 +1363,10 @@ test("remote background upload works under the desktop CSP", { timeout: 240_000 
 // #560: "Save to hub" in the Advanced editor did nothing under the desktop
 // shell. The sim fixture's activities reference devices its truncated
 // DeviceList omits, which is exactly the real-world shape (a role/button
-// for a device the Hub no longer has): reconcile now repairs those
-// references, and Save must POST and advance the Hub revision over the
-// real melodious://app scheme and its CSP.
+// for a device the Hub no longer has). Save must now BLOCK with the full
+// list and change nothing; pressing "Remove these references and save" is
+// what strips them, POSTs, and advances the Hub revision over the real
+// melodious://app scheme and its CSP.
 test("Advanced editor Save works under the desktop CSP (#560)", { timeout: 120_000 }, async () => {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-e2e-560-"));
   const saveSimPort = SIM_PORT + 21;
@@ -1407,6 +1408,18 @@ test("Advanced editor Save works under the desktop CSP (#560)", { timeout: 120_0
       { timeout: 15000 }
     );
     await page.click("#activitySave");
+    await page.waitForFunction(
+      () => document.querySelector("#activityNotice")?.textContent.includes("Save blocked") &&
+        Boolean(document.getElementById("activityRemoveMissingSave")?.offsetParent),
+      null,
+      { timeout: 30000 }
+    );
+    assert.equal(
+      await revisionOf(),
+      before,
+      "a blocked Save changes nothing on the Hub until removal is confirmed"
+    );
+    await page.click("#activityRemoveMissingSave");
     await page.waitForFunction(
       (rev) => document.querySelector("#activityNotice")?.textContent.includes("persisted all three"),
       before,
