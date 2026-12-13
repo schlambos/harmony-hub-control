@@ -171,7 +171,7 @@ end
 
 local reader = require("tasks.harmonyengine.loader.userconfigreader")
 
-local TV, SCRIPT, PROTOCOL = 10, 39000007, 39000001
+local TV, SCRIPT, PROTOCOL, HA_LIGHT, V2_SCRIPT = 10, 39000007, 39000001, 39000008, 39000009
 
 local function irTv()
   return {
@@ -208,23 +208,156 @@ local function scriptDevice(power)
   }
 end
 
-local function activityJson()
-  return { Activities = { {
-    ["Id-"] = 100, ActivityGroup = 1, Type = 1, Name = "Watch TV", ActivityOrder = 0,
-    Roles = {
-      { ["DeviceId-"] = TV, __type = "DisplayActivityRole", PowerOnOrder = 1, PowerOffOrder = 1,
-        NextDevicePowerOnDelay = 2500 },
-      { ["DeviceId-"] = SCRIPT, __type = "KeyboardTextEntryActivityRole", PowerOnOrder = 2, PowerOffOrder = 2,
-        NextDevicePowerOnDelay = 1000 },
+-- A normal two-action HA device (both On and Off): switching between activities
+-- that both include it must NOT re-send Power On when it is already On.
+local function haLightDevice()
+  return {
+    Device = { ["Id-"] = HA_LIGHT, Name = "Porch Light", Transport = 64, DeviceType = 44,
+      Manufacturer = "Home Assistant", Model = "Home Assistant entity",
+      InterDeviceDelay = 0, InterKeyDelay = 0, ["GlobalDeviceVersionId-"] = 1,
+      AutoDetectedDevice = { Id = "melodious-ha-" .. HA_LIGHT },
+      Tokens = { Parameters = { { Key = "{d}", Value = "light.porch" } } } },
+    Commands = {
+      { Name = "Turn On", KeyCode = "", Raw = NULL, TransportType = 64, ProtocolId = PROTOCOL,
+        Parameters = { { Key = "{c}", Value = "turn_on" } } },
+      { Name = "Turn Off", KeyCode = "", Raw = NULL, TransportType = 64, ProtocolId = PROTOCOL,
+        Parameters = { { Key = "{c}", Value = "turn_off" } } },
     },
-    EnterActions = {}, LeaveActions = {},
-  } } }
+    DeviceFeatures = { {
+      __type = "PowerFeature", PowerTypeId = 1, PowerOnDelay = 0, IsPowerAlwaysOn = false,
+      IsPoweredOnBetweenActivities = false,
+      PowerOnActions = { { __type = "IRPressAction", IRCommandName = "Turn On", Order = 0,
+        Duration = NULL, ActionId = 0 } },
+      PowerOffActions = { { __type = "IRPressAction", IRCommandName = "Turn Off", Order = 0,
+        Duration = NULL, ActionId = 0 } },
+      PowerToggleActions = {},
+    } },
+  }
+end
+
+local function v2ScriptDevice()
+  return {
+    Device = { ["Id-"] = V2_SCRIPT, Name = "Night Script", Transport = 64, DeviceType = 44,
+      Manufacturer = "Home Assistant", Model = "Script",
+      InterDeviceDelay = 0, InterKeyDelay = 0, ["GlobalDeviceVersionId-"] = 1,
+      AutoDetectedDevice = { Id = "melodious-ha-" .. V2_SCRIPT },
+      Tokens = { Parameters = { { Key = "{d}", Value = "script.night" } } } },
+    Commands = { { Name = "Run Night", KeyCode = "", Raw = NULL, TransportType = 64, ProtocolId = PROTOCOL,
+      Parameters = { { Key = "{c}", Value = "script.night:turn_on" } } } },
+    DeviceFeatures = { {
+      __type = "PowerFeature", PowerTypeId = 1, PowerOnDelay = 0, IsPowerAlwaysOn = false,
+      IsPoweredOnBetweenActivities = false,
+      PowerOnActions = { { __type = "IRPressAction", IRCommandName = "Run Night", Order = 0,
+        Duration = NULL, ActionId = 0 } },
+      PowerOffActions = {}, PowerToggleActions = {},
+    } },
+  }
+end
+
+local function activityJson()
+  return { Activities = {
+    {
+      ["Id-"] = 100, ActivityGroup = 1, Type = 1, Name = "Watch TV", ActivityOrder = 0,
+      Roles = {
+        { ["DeviceId-"] = TV, __type = "DisplayActivityRole", PowerOnOrder = 1, PowerOffOrder = 1,
+          NextDevicePowerOnDelay = 2500 },
+        { ["DeviceId-"] = SCRIPT, __type = "KeyboardTextEntryActivityRole", PowerOnOrder = 2, PowerOffOrder = 2,
+          NextDevicePowerOnDelay = 1000 },
+      },
+      EnterActions = {}, LeaveActions = {},
+    },
+    {
+      ["Id-"] = 101, ActivityGroup = 1, Type = 1, Name = "Watch Movie", ActivityOrder = 1,
+      Roles = {
+        { ["DeviceId-"] = TV, __type = "DisplayActivityRole", PowerOnOrder = 1, PowerOffOrder = 1,
+          NextDevicePowerOnDelay = 2500 },
+        { ["DeviceId-"] = SCRIPT, __type = "KeyboardTextEntryActivityRole", PowerOnOrder = 2, PowerOffOrder = 2,
+          NextDevicePowerOnDelay = 1000 },
+      },
+      EnterActions = {}, LeaveActions = {},
+    },
+    {
+      ["Id-"] = 102, ActivityGroup = 1, Type = 1, Name = "TV Only", ActivityOrder = 2,
+      Roles = {
+        { ["DeviceId-"] = TV, __type = "DisplayActivityRole", PowerOnOrder = 1, PowerOffOrder = 1,
+          NextDevicePowerOnDelay = 2500 },
+      },
+      EnterActions = {}, LeaveActions = {},
+    },
+    {
+      ["Id-"] = 103, ActivityGroup = 1, Type = 1, Name = "Watch TV + Light", ActivityOrder = 3,
+      Roles = {
+        { ["DeviceId-"] = TV, __type = "DisplayActivityRole", PowerOnOrder = 1, PowerOffOrder = 1,
+          NextDevicePowerOnDelay = 0 },
+        { ["DeviceId-"] = HA_LIGHT, __type = "PlayMediaActivityRole", PowerOnOrder = 2, PowerOffOrder = 2,
+          NextDevicePowerOnDelay = 0 },
+        { ["DeviceId-"] = SCRIPT, __type = "KeyboardTextEntryActivityRole", PowerOnOrder = 3, PowerOffOrder = 3,
+          NextDevicePowerOnDelay = 0 },
+      },
+      EnterActions = {}, LeaveActions = {},
+    },
+    {
+      ["Id-"] = 104, ActivityGroup = 1, Type = 1, Name = "Movie + Light", ActivityOrder = 4,
+      Roles = {
+        { ["DeviceId-"] = TV, __type = "DisplayActivityRole", PowerOnOrder = 1, PowerOffOrder = 1,
+          NextDevicePowerOnDelay = 0 },
+        { ["DeviceId-"] = HA_LIGHT, __type = "PlayMediaActivityRole", PowerOnOrder = 2, PowerOffOrder = 2,
+          NextDevicePowerOnDelay = 0 },
+        { ["DeviceId-"] = SCRIPT, __type = "KeyboardTextEntryActivityRole", PowerOnOrder = 3, PowerOffOrder = 3,
+          NextDevicePowerOnDelay = 0 },
+      },
+      EnterActions = {}, LeaveActions = {},
+    },
+    {
+      ["Id-"] = 105, ActivityGroup = 1, Type = 1, Name = "Night A", ActivityOrder = 5,
+      Roles = {
+        { ["DeviceId-"] = V2_SCRIPT, __type = "KeyboardTextEntryActivityRole", PowerOnOrder = 1, PowerOffOrder = 1,
+          NextDevicePowerOnDelay = 0 },
+      },
+      EnterActions = {}, LeaveActions = {},
+    },
+    {
+      ["Id-"] = 106, ActivityGroup = 1, Type = 1, Name = "Night B", ActivityOrder = 6,
+      Roles = {
+        { ["DeviceId-"] = V2_SCRIPT, __type = "KeyboardTextEntryActivityRole", PowerOnOrder = 1, PowerOffOrder = 1,
+          NextDevicePowerOnDelay = 0 },
+      },
+      EnterActions = {}, LeaveActions = {},
+    },
+  } }
+end
+
+local function makePowerOffActivity(devices)
+  local Activity = require("tasks.harmonyengine.model.activity")
+  local Action = require("tasks.harmonyengine.model.action")
+  local off = Activity()
+  off.id = "-1"
+  off.type = "PowerOff"
+  off.label = "PowerOff"
+  for id in pairs(devices) do
+    local action = Action()
+    action.name = "SetValue"
+    action.parameters.DeviceId = id
+    action.parameters.State = "Power"
+    action.parameters.Value = "Off"
+    off.powerActions[#off.powerActions + 1] = action
+  end
+  return off
+end
+
+local function loadAll(scriptPower, getDevicesFn)
+  local fn = getDevicesFn or reader.getDevicesConfiguration
+  local devices = fn({
+    DevicesWithFeatures = { irTv(), scriptDevice(scriptPower), haLightDevice(), v2ScriptDevice() }
+  })
+  local activities = reader.getActivitiesConfiguration(activityJson())
+  activities["-1"] = makePowerOffActivity(devices)
+  return devices, activities
 end
 
 local function load(scriptPower)
-  local devices = reader.getDevicesConfiguration({ DevicesWithFeatures = { irTv(), scriptDevice(scriptPower) } })
-  local activity = reader.getActivitiesConfiguration(activityJson())["100"]
-  return devices, activity
+  local devices, activities = loadAll(scriptPower)
+  return devices, activities["100"], activities
 end
 
 -- The power-on pass of stock startActivity (apihandler/activity.lua), then each
@@ -242,11 +375,53 @@ local function startPass(activity, devices)
   return list
 end
 
-local function stopPass(activity, devices)
+-- Full switch pass matching stock apihandler/activity.lua startActivity:
+-- 1) target activity powerActions + nextDelayActions (when target is not "-1")
+-- 2) previous activity leaveActions for devices absent from target (and not OnBetweenActivities)
+-- 3) PowerOff ("-1") powerActions for devices not already Off.
+local function switchPass(fromActivity, toActivity, devices)
   local list = {}
-  for _, action in ipairs(activity.leaveActions) do
-    local device = devices[action.parameters.DeviceId]
-    action:getCommands(device, list, nil, nil)
+  local isOff = toActivity ~= nil and toActivity.id == "-1"
+  if not isOff and toActivity and toActivity.powerActions then
+    for _, action in ipairs(toActivity.powerActions) do
+      local device = devices[action.parameters.DeviceId]
+      if device then
+        action:getCommands(device, list, nil, nil)
+        local delay = toActivity.nextDelayActions and toActivity.nextDelayActions[device.id]
+        if delay then
+          delay:getCommands(device, list, nil, nil)
+        end
+      end
+    end
+  end
+  if fromActivity and fromActivity.leaveActions then
+    for _, action in ipairs(fromActivity.leaveActions) do
+      local device = devices[action.parameters.DeviceId]
+      if device and action.parameters.Value == "Off" then
+        local addCommand = true
+        if not isOff and toActivity and toActivity.powerActions then
+          for _, onAction in ipairs(toActivity.powerActions) do
+            if action.parameters.DeviceId == onAction.parameters.DeviceId or
+                device.properties.OnBetweenActivities then
+              addCommand = false
+              break
+            end
+          end
+        end
+        if addCommand then
+          action:getCommands(device, list, nil, nil)
+        end
+      end
+    end
+  end
+  if isOff and toActivity and toActivity.powerActions then
+    for _, action in ipairs(toActivity.powerActions) do
+      local device = devices[action.parameters.DeviceId]
+      local state = device and device.states and device.states[action.parameters.State]
+      if state and (state.currentRelativeState ~= 1 or state.currentDiscreteState ~= "Off") then
+        action:getCommands(device, list, nil, nil)
+      end
+    end
   end
   return list
 end
@@ -300,6 +475,56 @@ do
   check("stock start sends nothing to Home Assistant", #ipCalls == 0 and #irCalls == 1, #ipCalls .. "/" .. #irCalls)
   check("stock logs nothing about the skipped script", not startLogs:find("39000007", 1, true) and
     not startLogs:find("Sound Out", 1, true), startLogs)
+end
+
+-- == 1b. What pure stock does on activity switches with FIXED data =========
+
+local stockGetDevices = reader.getDevicesConfiguration
+local preLoadedDevices, preLoadedActivities = loadAll(FIXED, stockGetDevices)
+do
+  local devices, activities = loadAll(FIXED, stockGetDevices)
+  local actA, actB, actC, off = activities["100"], activities["101"], activities["102"], activities["-1"]
+  local script = devices[tostring(SCRIPT)]
+  local startA = switchPass(nil, actA, devices)
+  check("pure stock: start A runs TV and script",
+    shape(startA) == "poweron@10,wait2500,set sound out@39000007,wait1000", shape(startA))
+  sendAll(startA, devices)
+  check("pure stock: start A sends script once", #ipCalls == 1 and #irCalls == 1)
+
+  -- Case 1 in pure stock: A -> B where both include the same script device.
+  -- Stock PowerFeature only populates changeActions.On, and A's leave pass
+  -- skips Power=Off because B includes the script, so currentDiscreteState
+  -- remains "On" and stock skips the script as already on.
+  local switchAB = switchPass(actA, actB, devices)
+  sendAll(switchAB, devices)
+  check("pure stock A->B (both include script): stock considers it already On and skips it",
+    shape(switchAB) == "wait2500,wait1000" and #ipCalls == 0 and
+      script.states.Power.currentDiscreteState == "On",
+    shape(switchAB))
+
+  -- Case 2 in pure stock: B -> C where C lacks the script.
+  local switchBC = switchPass(actB, actC, devices)
+  sendAll(switchBC, devices)
+  check("pure stock B->C (C lacks script): nothing is sent and state resets to Off",
+    shape(switchBC) == "wait2500" and #ipCalls == 0 and #irCalls == 0 and
+      script.states.Power.currentDiscreteState == "Off",
+    shape(switchBC))
+
+  -- Case 3 in pure stock: start A -> PowerOff -> start B.
+  local switchCA = switchPass(actC, actA, devices)
+  sendAll(switchCA, devices)
+  check("pure stock C->A: script runs after being turned Off in C",
+    shape(switchCA) == "wait2500,set sound out@39000007,wait1000" and #ipCalls == 1, shape(switchCA))
+  local switchOff = switchPass(actA, off, devices)
+  sendAll(switchOff, devices)
+  check("pure stock PowerOff: nothing is sent for script",
+    shape(switchOff) == "" and #ipCalls == 0 and script.states.Power.currentDiscreteState == "Off",
+    shape(switchOff))
+  local afterOff = switchPass(off, actB, devices)
+  sendAll(afterOff, devices)
+  check("pure stock start after PowerOff: script runs",
+    shape(afterOff) == "poweron@10,wait2500,set sound out@39000007,wait1000" and #ipCalls == 1,
+    shape(afterOff))
 end
 
 -- == Install the real Melodious patch on the stock modules =================
@@ -360,12 +585,19 @@ end
 -- == 3. The data the fix writes: the script runs, in order, with its wait ==
 
 do
-  local devices, activity = load(FIXED)
+  local devices, activities = loadAll(FIXED)
+  local actA, actB, actC, off = activities["100"], activities["101"], activities["102"], activities["-1"]
   local script = devices[tostring(SCRIPT)]
+  local tv = devices[tostring(TV)]
   check("stock reader: the fixed device is not manual power", script.properties.ManualPower == "false",
     tostring(script.properties.ManualPower))
+  check("one-action HA device wires stock Power.setActions.On while TV keeps changeActions",
+    type(script.states.Power.setActions) == "table" and
+      type(script.states.Power.setActions.On) == "table" and
+      #script.states.Power.setActions.On == 1 and
+      (tv.states.Power.setActions == nil or tv.states.Power.setActions.On == nil))
   logs = {}
-  local list = startPass(activity, devices)
+  local list = switchPass(nil, actA, devices)
   check("start order: TV power-on, its 2.5 s wait, the script, its 1 s wait",
     shape(list) == "poweron@10,wait2500,set sound out@39000007,wait1000", shape(list))
   check("the script's wait is the role's NextDevicePowerOnDelay (1000 ms)",
@@ -383,25 +615,92 @@ do
       params.protocol and params.protocol.name == "Melodious Home Assistant",
     params.name)
 
-  -- Already on: a second start while it stays on does not run it again.
-  local again = startPass(activity, devices)
-  check("a second start with the device still on does not run the script again",
-    shape(again) == "wait2500,wait1000", shape(again))
+  -- Switch case 1: A -> B where both activities include the same script device.
+  logs = {}
+  local switchAB = switchPass(actA, actB, devices)
+  sendAll(switchAB, devices)
+  check("switch A->B (both include script): TV stays skipped, script runs again",
+    shape(switchAB) == "wait2500,set sound out@39000007,wait1000" and
+      #ipCalls == 1 and #irCalls == 0 and
+      ipCalls[1].uid == "melodious-ha-39000007" and
+      script.states.Power.currentDiscreteState == "On",
+    shape(switchAB))
+  check("switch A->B logs TV already On, and never skips script",
+    logHas("SetValue Power=On device=10 (already On)") and
+      not logHas("device=39000007"),
+    table.concat(logs, " | "))
 
-  -- A stop turns it Off with nothing to send, so the next start runs it again.
-  local stopped = reader.getActivitiesConfiguration(activityJson())["100"]
-  for _, id in ipairs({ TV, SCRIPT }) do
-    local action = require("tasks.harmonyengine.model.action")()
-    action.name = "SetValue"
-    action.parameters = { DeviceId = tostring(id), State = "Power", Value = "Off" }
-    stopped.leaveActions[#stopped.leaveActions + 1] = action
-  end
-  local offList = stopPass(stopped, devices)
-  check("the stop sends nothing for the script (Power Off is a no-op)",
-    not shape(offList):find("39000007", 1, true), shape(offList))
-  local restart = startPass(activity, devices)
-  check("the start after a stop runs the script again",
-    shape(restart) == "poweron@10,wait2500,set sound out@39000007,wait1000", shape(restart))
+  -- Switch case 2: B -> C where C lacks the script.
+  logs = {}
+  local switchBC = switchPass(actB, actC, devices)
+  sendAll(switchBC, devices)
+  check("switch B->C (C lacks script): nothing is sent for the script and state resets to Off",
+    shape(switchBC) == "wait2500" and #ipCalls == 0 and #irCalls == 0 and
+      script.states.Power.currentDiscreteState == "Off",
+    shape(switchBC))
+
+  -- Switch case 3: PowerOff, then a start.
+  local backToA = switchPass(actC, actA, devices)
+  sendAll(backToA, devices)
+  check("switch C->A (re-enters script): script runs again",
+    shape(backToA) == "wait2500,set sound out@39000007,wait1000" and #ipCalls == 1,
+    shape(backToA))
+  local offList = switchPass(actA, off, devices)
+  sendAll(offList, devices)
+  check("PowerOff sends nothing for the script (Power Off is a no-op)",
+    not shape(offList):find("39000007", 1, true) and #ipCalls == 0 and
+      script.states.Power.currentDiscreteState == "Off",
+    shape(offList))
+  local restart = switchPass(off, actB, devices)
+  sendAll(restart, devices)
+  check("the start after PowerOff runs the script again",
+    shape(restart) == "poweron@10,wait2500,set sound out@39000007,wait1000" and
+      #ipCalls == 1 and #irCalls == 1,
+    shape(restart))
+
+  -- Normal two-action HA device (Porch Light) must still be skipped when already On.
+  local actLightA, actLightB = activities["103"], activities["104"]
+  switchPass(actB, off, devices)
+  local startLight = switchPass(off, actLightA, devices)
+  sendAll(startLight, devices)
+  check("start with two-action HA light + script sends both",
+    #ipCalls == 2 and ipCalls[1].name == "turn on" and ipCalls[2].name == "set sound out",
+    shape(startLight))
+  local switchLightAB = switchPass(actLightA, actLightB, devices)
+  sendAll(switchLightAB, devices)
+  check("switch A->B with two-action HA light + script: light stays skipped, only script re-runs",
+    shape(switchLightAB) == "wait0,wait0,set sound out@39000007,wait0" and
+      #ipCalls == 1 and ipCalls[1].name == "set sound out",
+    shape(switchLightAB))
+
+  -- Merged (v2) one-action script also runs on every activity switch.
+  local actNightA, actNightB = activities["105"], activities["106"]
+  local startNight = switchPass(off, actNightA, devices)
+  sendAll(startNight, devices)
+  check("v2 merged one-action script runs on initial start",
+    shape(startNight) == "run night@39000009,wait0" and #ipCalls == 1, shape(startNight))
+  local switchNightAB = switchPass(actNightA, actNightB, devices)
+  sendAll(switchNightAB, devices)
+  check("v2 merged one-action script runs again on A->B switch",
+    shape(switchNightAB) == "run night@39000009,wait0" and #ipCalls == 1, shape(switchNightAB))
+end
+
+-- == 4. Boot-order: devices loaded before codexactivity starts =============
+
+do
+  -- preLoadedDevices was created before plugin:pair("gateway", {}) hooked
+  -- userconfigreader, matching real hub boot where loadAll() precedes discover().
+  local actA, actB = preLoadedActivities["100"], preLoadedActivities["101"]
+  local startA = switchPass(nil, actA, preLoadedDevices)
+  sendAll(startA, preLoadedDevices)
+  check("boot-order start A runs script",
+    shape(startA) == "poweron@10,wait2500,set sound out@39000007,wait1000" and #ipCalls == 1,
+    shape(startA))
+  local switchAB = switchPass(actA, actB, preLoadedDevices)
+  sendAll(switchAB, preLoadedDevices)
+  check("boot-order switch A->B runs script via getStateCommands hook",
+    shape(switchAB) == "wait2500,set sound out@39000007,wait1000" and #ipCalls == 1,
+    shape(switchAB))
 end
 
 print(string.format("%d/%d stock-engine HA script start proofs passed", count - failures, count))

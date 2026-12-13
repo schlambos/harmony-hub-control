@@ -1068,18 +1068,25 @@ local function encodeDeviceList(deviceList)
     table.concat(tail) .. "}"
 end
 
-local function saveDeviceListText(text, expected, etag, hetag)
+local function saveDeviceListText(text, expected, etag, hetag, stillCurrent)
+  keepAlive()
+  if stillCurrent and not stillCurrent() then
+    return nil, "local resources changed during Home Assistant one-action repair", true
+  end
   local ok, detail = resources.saveResource(
     "application/json", etag, text, "DeviceList", nil, hetag
   )
+  keepAlive()
   if not ok then
     return nil, tostring(detail or "could not save local DeviceList")
   end
   local status, actualEtag, actual = resources.getResource("DeviceList")
+  keepAlive()
   if tostring(status or "") ~= "200" or actualEtag ~= etag or
       type(actual) ~= "table" or not sameValue(expected, actual) then
     return nil, "local DeviceList verification failed"
   end
+  keepAlive()
   return true
 end
 
@@ -3924,9 +3931,30 @@ local HA_FAMILY = {
 -- a single command and no power, so the integration sends them with power
 -- null. What each one's command may be (the service the integration's
 -- webhook runs), and so what may stand in for its Power On.
-HA_FAMILY.oneAction = {domains = {
-  script = "turn_on", scene = "turn_on", button = "press", input_button = "press"
-}}
+HA_FAMILY.oneAction = {
+  domains = {
+    script = "turn_on", scene = "turn_on", button = "press", input_button = "press"
+  },
+  actions = {turn_on = true, press = true},
+  bootChecked = false,
+  retryCount = 0,
+  cooldownTicks = 0
+}
+function HA_FAMILY.oneAction.actionName(entity, action, commandName)
+  local domain = type(entity) == "string" and string.match(entity, "^([a-z0-9_]+)%.") or nil
+  if domain and HA_FAMILY.oneAction.domains[domain] == action then
+    return commandName
+  end
+  return nil
+end
+function HA_FAMILY.oneAction.paramValue(params, key)
+  for _, param in ipairs(type(params) == "table" and params or {}) do
+    if type(param) == "table" and param.Key == key and type(param.Value) == "string" then
+      return param.Value
+    end
+  end
+  return nil
+end
 -- The command that is a spec's whole job, or nil: exactly one command, on an
 -- entity of one of those domains, running that domain's action. A v2 command
 -- value is alias:action; a v1 value is the action alone.
@@ -3941,11 +3969,7 @@ function HA_FAMILY.oneAction.commandOf(spec, isV2)
     alias, action = string.match(command.value, "^([^:]+):(.+)$")
     entity = alias and spec.aliasToEntity[alias] or nil
   end
-  local domain = type(entity) == "string" and string.match(entity, "^([a-z0-9_]+)%.") or nil
-  if domain and HA_FAMILY.oneAction.domains[domain] == action then
-    return command.name
-  end
-  return nil
+  return HA_FAMILY.oneAction.actionName(entity, action, command.name)
 end
 -- Logging for calls the hub makes to Home Assistant, kept on the family
 -- table: the chunk is at Lua's 200-local limit, so this adds no local.
@@ -6620,6 +6644,193 @@ function remoteMapRepair.checkDeviceMaps(refreshDevices)
   return false
 end
 
+-- One-time repair for HA one-action devices (script, scene, button,
+-- input_button) written at PowerTypeId 0 before #552: finds HA one-action
+-- devices still on manual power and rewrites their PowerFeature the same way
+-- CommitHaDevices does, using the hub's single-writer DeviceList safe-write
+-- path with etags, verification, reload, and rollback.
+function HA_FAMILY.oneAction.entryCommand(entry)
+  if not isHaDevice(entry, HA_FAMILY) or type(entry.Commands) ~= "table" or #entry.Commands ~= 1 then
+    return nil
+  end
+  local command = entry.Commands[1]
+  if type(command) ~= "table" or type(command.Name) ~= "string" or command.Name == "" then
+    return nil
+  end
+  local value = HA_FAMILY.oneAction.paramValue(command.Parameters, "{c}")
+  if not value then
+    return nil
+  end
+  local entity, action = haEntityOf(entry), value
+  local alias, v2Action = string.match(value, "^([^:]+):(.+)$")
+  if alias then
+    action = v2Action
+    -- DeviceList stores only {d} (device key) and {c} (alias:action), not the
+    -- entity table; only accept an alias that itself names the entity ID.
+    entity = string.match(alias, "^[a-z0-9_]+%.[a-z0-9_]+$") and alias or nil
+  end
+  return HA_FAMILY.oneAction.actionName(entity, action, command.Name)
+end
+
+function HA_FAMILY.oneAction.repair()
+  if not blockerActive() then
+    return {
+      ok = false, localOnly = true, deferred = true,
+      error = "Home Assistant one-action repair refused to run because the cloud blocker is not active"
+    }
+  end
+  if resources.isAnySyncInProgress() then
+    return {
+      ok = false, localOnly = true, deferred = true,
+      error = "a Harmony sync is in progress; deferring Home Assistant one-action repair"
+    }
+  end
+  local oldText = readFile(DEVICE_LIST_FILE)
+  if oldText == nil then
+    return {ok = true, localOnly = true, noOp = true, repaired = {}}
+  end
+  local oldDevices, deviceReadError = resourceSnapshot("DeviceList")
+  if not oldDevices then
+    return {
+      ok = false, localOnly = true,
+      error = deviceReadError or "could not read the local DeviceList"
+    }
+  end
+  local copied, deviceList = pcall(json.decode, oldText)
+  keepAlive()
+  if not copied or type(deviceList) ~= "table" or
+      type(deviceList.DevicesWithFeatures) ~= "table" then
+    return {ok = false, localOnly = true, error = "could not copy the local DeviceList"}
+  end
+  local repaired = {}
+  for i, entry in ipairs(deviceList.DevicesWithFeatures) do
+    if i % 16 == 0 then
+      keepAlive()
+    end
+    local action = HA_FAMILY.oneAction.entryCommand(entry)
+    if action then
+      local existing = type(entry.DeviceFeatures) == "table" and
+        featureOf(entry, "PowerFeature") or nil
+      local powerType = existing and existing.PowerTypeId or nil
+      if not existing or powerType == 0 or powerType == 3 then
+        local feature = powerFeatureOf(entry)
+        feature.PowerTypeId = 1
+        feature.PowerOnActions = pressActions(action)
+        feature.PowerOffActions = pressActions(nil)
+        feature.PowerToggleActions = pressActions(nil)
+        if feature.PowerOnDelay == nil then
+          feature.PowerOnDelay = 0
+          feature.DefaultPowerOnDelay = 0
+          feature.IsPowerAlwaysOn = false
+          feature.IsPoweredOnBetweenActivities = false
+        end
+        repaired[#repaired + 1] = tostring(entry.Device and entry.Device.Name or
+          entry.Device and entry.Device["Id-"] or "unknown")
+      end
+    end
+  end
+  if #repaired == 0 then
+    return {ok = true, localOnly = true, noOp = true, repaired = {}}
+  end
+  if not system.isMessageRegistered("config_new") then
+    return {
+      ok = false, localOnly = true, deferred = true,
+      error = "Harmony activity engine reload handler is unavailable"
+    }
+  end
+  local encoded, text = pcall(encodeDeviceList, deviceList)
+  keepAlive()
+  if not encoded then
+    return {
+      ok = false, localOnly = true,
+      error = "could not encode DeviceList: " .. tostring(text)
+    }
+  end
+  local function stillCurrent()
+    return not resources.isAnySyncInProgress() and blockerActive() and
+      readFile(DEVICE_LIST_FILE) == oldText
+  end
+  tokenCounter = tokenCounter + 1
+  local deviceEtag = localEtag()
+  local deviceHetag = localHetag()
+  local saved, saveError, stale = saveDeviceListText(
+    text, deviceList, deviceEtag, deviceHetag, stillCurrent
+  )
+  if not saved then
+    if stale then
+      return {ok = false, localOnly = true, deferred = true, error = saveError}
+    end
+    local restored = saveDeviceListText(oldText, oldDevices.resource, oldDevices.etag, oldDevices.hetag)
+    return {
+      ok = false, localOnly = true, rolledBack = restored and true or false,
+      error = saveError
+    }
+  end
+  local reloadArg = needFullEngineLoad and "all" or {"DeviceList"}
+  local sent, reloaded = pcall(system.sendMessage, "config_new", reloadArg)
+  if not sent or reloaded ~= true then
+    local restored = saveDeviceListText(oldText, oldDevices.resource, oldDevices.etag, oldDevices.hetag)
+    pcall(system.sendMessage, "config_new", {"DeviceList"})
+    return {
+      ok = false, localOnly = true, rolledBack = restored and true or false,
+      error = "Harmony engine rejected the Home Assistant device repair reload"
+    }
+  end
+  if reloadArg == "all" then
+    needFullEngineLoad = false
+  end
+  local engineReady = publishLocalRevision()
+  local summary = "codexactivity: repaired Power On on " .. #repaired ..
+    " Home Assistant one-action device(s): " .. table.concat(repaired, ", ")
+  log.notice(summary)
+  remoteMapRepair.appendInitLog(summary)
+  return {
+    ok = true,
+    localOnly = true,
+    repaired = repaired,
+    reloaded = true,
+    activityEngineReady = engineReady,
+    configVersion = digest.configVersion,
+    deviceEtag = deviceEtag
+  }
+end
+
+function HA_FAMILY.oneAction.checkAuto()
+  if HA_FAMILY.oneAction.bootChecked then
+    return
+  end
+  if HA_FAMILY.oneAction.cooldownTicks > 0 then
+    HA_FAMILY.oneAction.cooldownTicks = HA_FAMILY.oneAction.cooldownTicks - 1
+    return
+  end
+  if not blockerActive() or resources.isAnySyncInProgress() or
+      not system.isMessageRegistered("config_new") then
+    return
+  end
+  local res = HA_FAMILY.oneAction.repair()
+  if res and res.deferred then
+    HA_FAMILY.oneAction.retryCount = HA_FAMILY.oneAction.retryCount + 1
+    HA_FAMILY.oneAction.cooldownTicks = remoteMapRepair.RETRY_COOLDOWN_TICKS
+    if HA_FAMILY.oneAction.retryCount >= remoteMapRepair.MAX_BOOT_RETRIES then
+      log.notice(
+        "codexactivity: deferred Home Assistant one-action repair exhausted retries:",
+        tostring(res.error or "unknown")
+      )
+      HA_FAMILY.oneAction.bootChecked = true
+    end
+    return
+  end
+  HA_FAMILY.oneAction.bootChecked = true
+  HA_FAMILY.oneAction.retryCount = 0
+  HA_FAMILY.oneAction.cooldownTicks = 0
+  if not (res and res.ok) then
+    log.notice(
+      "codexactivity: automatic Home Assistant one-action repair failed:",
+      tostring(res and res.error or "unknown")
+    )
+  end
+end
+
 local function processRequest(raw)
   local ok, request = pcall(json.decode, raw)
   keepAlive()
@@ -6986,6 +7197,10 @@ local function workerLoop()
     -- pass cleans the leftover AutomationConfig binding for that button
     -- (checkAuto keys off the new config revision), so the save's new
     -- assignment wins and a clear cannot resurrect an old binding.
+    do
+      local haRepaired, haRepairError = pcall(HA_FAMILY.oneAction.checkAuto)
+      reportLoopStep("haOneActionAuto", "codexactivity Home Assistant one-action repair failed:", haRepaired, haRepairError)
+    end
     local cleaned, cleanError = pcall(remoteMapRepair.homeControlAutomation.checkAuto)
     reportLoopStep("homeControlAuto", "codexactivity home-control AutomationConfig repair failed:", cleaned, cleanError)
     local repaired, repairError = pcall(remoteMapRepair.checkAuto)
@@ -10345,6 +10560,116 @@ function remoteMapRepair.activitySteps.install()
     (readerOk and type(reader) == "table" and reader.codexHoldHook == true)
 end
 
+-- Identify an engine-loaded HA one-action device (4.15.600 keeps {c}/{d}
+-- tokens; 4.11.6 strips them on load, where the single-command PowerOn-only
+-- shape on a melodious-ha- device still identifies it).
+function HA_FAMILY.oneAction.isLoadedDevice(device)
+  if type(device) ~= "table" or type(device.properties) ~= "table" then
+    return false
+  end
+  local uid = device.properties.uId
+  if type(uid) ~= "string" or string.sub(uid, 1, #HA_FAMILY.tag) ~= HA_FAMILY.tag then
+    return false
+  end
+  if device.properties.ManualPower == "true" or device.properties.AlwaysOn == "true" then
+    return false
+  end
+  local power = type(device.states) == "table" and device.states.Power or nil
+  if type(power) ~= "table" or power.powerType ~= 1 or power.type ~= 1 then
+    return false
+  end
+  if type(power.changeActions) ~= "table" or type(power.changeActions.On) ~= "table" or
+      #power.changeActions.On ~= 1 or
+      (type(power.changeActions.Off) == "table" and #power.changeActions.Off ~= 0) or
+      (type(power.nextActions) == "table" and #power.nextActions ~= 0) then
+    return false
+  end
+  if type(device.commands) ~= "table" then
+    return false
+  end
+  local key, command = next(device.commands)
+  if key == nil or next(device.commands, key) ~= nil or type(command) ~= "table" then
+    return false
+  end
+  local onAction = power.changeActions.On[1]
+  if type(onAction) ~= "table" or onAction.name ~= "SendCommand" or
+      type(onAction.parameters) ~= "table" or onAction.parameters.Command ~= command.name then
+    return false
+  end
+  local value = HA_FAMILY.oneAction.paramValue(command.parameters, "{c}")
+  if value ~= nil then
+    local entity = HA_FAMILY.oneAction.paramValue(
+      type(device.tokens) == "table" and device.tokens.Parameters or nil, "{d}"
+    )
+    local alias, action = string.match(value, "^([^:]+):(.+)$")
+    if alias then
+      if string.match(alias, "^[a-z0-9_]+%.[a-z0-9_]+$") then
+        return HA_FAMILY.oneAction.actionName(alias, action, true) == true
+      end
+      return HA_FAMILY.oneAction.actions[action] == true
+    elseif entity ~= nil then
+      return HA_FAMILY.oneAction.actionName(entity, value, true) == true
+    else
+      return HA_FAMILY.oneAction.actions[value] == true
+    end
+  end
+  return true
+end
+
+-- Stock PowerFeature only populates state.changeActions.On, so switching
+-- between two activities that both include a one-action HA device would skip
+-- it as "already On". Stock model/state.lua runs state.setActions[toValue] on
+-- every SetValue regardless of currentDiscreteState; wiring setActions.On
+-- makes every activity start that includes the device run it, while Power=Off
+-- still falls through to the empty changeActions.Off and sends nothing.
+function HA_FAMILY.oneAction.ensureRepeatOn(device)
+  if not HA_FAMILY.oneAction.isLoadedDevice(device) then
+    return false
+  end
+  local power = device.states.Power
+  if type(power.setActions) ~= "table" then
+    power.setActions = {}
+  end
+  if power.setActions.On == nil then
+    power.setActions.On = power.changeActions.On
+  end
+  return true
+end
+
+function HA_FAMILY.oneAction.install()
+  local installed = false
+  local readerOk, reader = pcall(require, "tasks.harmonyengine.loader.userconfigreader")
+  if readerOk and type(reader) == "table" and not reader.codexOneActionHook and
+      type(reader.getDevicesConfiguration) == "function" then
+    local original = reader.getDevicesConfiguration
+    reader.getDevicesConfiguration = function(jsonData)
+      local devices = original(jsonData)
+      if type(devices) == "table" then
+        for _, device in pairs(devices) do
+          HA_FAMILY.oneAction.ensureRepeatOn(device)
+        end
+      end
+      return devices
+    end
+    reader.codexOneActionHook = true
+    installed = true
+  end
+  local deviceOk, deviceClass = pcall(require, "tasks.harmonyengine.model.device")
+  if deviceOk and type(deviceClass) == "table" and not deviceClass.codexOneActionHook and
+      type(deviceClass.getStateCommands) == "function" then
+    local original = deviceClass.getStateCommands
+    deviceClass.getStateCommands = function(self, stateId, value, list, helpStage)
+      if stateId == "Power" and value == "On" then
+        HA_FAMILY.oneAction.ensureRepeatOn(self)
+      end
+      return original(self, stateId, value, list, helpStage)
+    end
+    deviceClass.codexOneActionHook = true
+    installed = true
+  end
+  return installed
+end
+
 -- #307: each device's Input, remembered across hub reboots. The stock engine
 -- keeps what it believes a device is on in memory only (model/state.lua
 -- currentRelativeState / currentDiscreteState), so a restart drops every device
@@ -10842,6 +11167,12 @@ local function start()
     log.error("codexactivity: activity step logging failed:", tostring(stepsInstalled))
   elseif stepsInstalled then
     log.notice("codexactivity: activity step logging installed")
+  end
+  local oneActionOk, oneActionInstalled = pcall(HA_FAMILY.oneAction.install)
+  if not oneActionOk then
+    log.notice("codexactivity: Home Assistant one-action repeat hook failed:", tostring(oneActionInstalled))
+  elseif oneActionInstalled then
+    log.notice("codexactivity: Home Assistant one-action repeat hook installed")
   end
   local trackedOk, trackedInstalled = pcall(remoteMapRepair.trackedState.install)
   if not trackedOk then
