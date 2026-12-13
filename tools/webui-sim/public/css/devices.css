@@ -932,3 +932,11 @@ p.ds-tv-sub {
   font-family: var(--font-mono);
   font-size: var(--fs-caption);
 }
+
+/* Keep both discrete actions visible on narrow device remotes. */
+.http-power-buttons {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}

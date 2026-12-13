@@ -3,6 +3,19 @@
 This project changes a Harmony Hub into a local-control appliance. Treat it as
 trusted-LAN equipment.
 
+## HTTP devices
+
+Users with access to the web app can make the hub send HTTP GET and POST
+requests to private IPv4 addresses, including other internal services.
+Restrict access to trusted users and enable sign-in. Only the local engine
+can call the saved-command route. The editor and test routes follow normal
+web authentication and same-origin JSON rules for changes.
+
+Use [HTTP devices](HTTP_DEVICES.md) only for endpoints that need no secrets.
+URLs, headers and bodies travel in clear text and are visible to web app
+users and in owner backups. They are stored separately from Harmony resources
+in `/data/codex/http-devices.json` (0600). Authentication headers are unsupported.
+
 ## Current Policy
 
 - Web UI sign-in (HTTP Basic Auth over the whole `:8080` surface) is optional

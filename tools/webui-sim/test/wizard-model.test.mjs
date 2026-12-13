@@ -1250,6 +1250,31 @@ describe("power-only job (#292)", () => {
     assert.deepEqual(freeJobTypes(all).map((t) => t.type), [POWER_ONLY_ROLE_TYPE]);
   });
 
+  it("two activities share the same HTTP plug without adding explicit start or stop steps", () => {
+    const config = structuredClone(FIXTURE);
+    const plugId = "39000123";
+    config.deviceList.DevicesWithFeatures.push({
+      Device: { "Id-": Number(plugId), Name: "Subwoofer", Transport: 64,
+        AutoDetectedDevice: { Id: "melodious-http-" + plugId } },
+      Commands: ["PowerOn", "PowerOff"].map((Name) => ({ Name, TransportType: 64 })),
+    });
+    // The proprietary engine decides whether to skip shared power actions.
+    // Give it the same identity in both graphs and no duplicate user steps.
+    for (const name of ["Watch TV", "Watch a movie"]) {
+      const draft = {
+        name, type: 1, buttons: {},
+        roles: [role(TV, "DisplayActivityRole"), role(plugId, POWER_ONLY_ROLE_TYPE)],
+      };
+      const graph = buildActivityGraph({ config, draft, editId: null });
+      const activity = graph.activityList.Activities.find((item) => String(item["Id-"]) === String(graph.activityId));
+      const power = stockLoaderPower(activity);
+      assert.equal(power.powerOn.filter((step) => step.deviceId === plugId).length, 1);
+      assert.equal(power.powerOff.filter((step) => step.deviceId === plugId).length, 1);
+      assert.deepEqual(activity.EnterActions ?? [], []);
+      assert.deepEqual(activity.LeaveActions ?? [], []);
+    }
+  });
+
   it("two power-only devices get ordered power entries and no SelectedInput", () => {
     const draft = {
       name: "TV with Ambilight",

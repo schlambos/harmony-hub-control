@@ -97,7 +97,9 @@ rather than accepting the first TV or receiver automatically.
    on when the activity starts and off when it ends, with no input switching
    and no button suggestions. You can add as many of these as you need, for
    example a Philips TV's Ambilight exposed through Home Assistant plus a
-   bias light. They turn on last.
+   bias light. They turn on last. For a subwoofer on an [HTTP smart plug](HTTP_DEVICES.md),
+   give the plug this job in every activity that needs it and leave volume
+   control with the receiver.
 6. Check **Turning on** in Web/Desktop. New activities normally start the
    screen, then sound, then player. Use the **− / +** controls to adjust
    waits between devices. These are separate from each device's Warm-up

@@ -369,6 +369,41 @@ Before the engine has handed the plugin its device table there is no live
 device to check against, so the correction is saved to the file unchecked
 and validated when the device is next asked for its state commands.
 
+## HTTP devices
+
+See [HTTP devices](HTTP_DEVICES.md) for supported destinations and limits.
+Use JSON on POST. The editor reads the complete set with
+`GET /api/http/devices` and replaces it with `POST /api/http/devices`.
+Include all devices on each save. Omission removes an unused device.
+Keep each `entity` stable (`http` followed by 1–20 lowercase hexadecimal digits).
+The following dry run validates without writing or sending network commands.
+Set `dryRun` to false to save.
+
+```json
+{
+  "dryRun": true,
+  "devices": [{
+    "entity": "http1234",
+    "name": "Subwoofer",
+    "commands": [
+      {"name": "PowerOn", "method": "GET", "url": "http://192.168.1.100/rpc/Switch.Set?id=0&on=true"},
+      {"name": "PowerOff", "method": "GET", "url": "http://192.168.1.100/rpc/Switch.Set?id=0&on=false"}
+    ]
+  }]
+}
+```
+
+`POST /api/http/test` takes one command object and operates the target
+immediately. POST commands may include a string `body` and a `headers` object
+such as `{"Content-Type":"application/json"}`. GET accepts headers too.
+A successful test returns e.g. `{"ok":true,"status":204}`. Failure returns
+HTTP 422 with an error and the device status, or zero if none was received.
+
+`POST /api/http/cmd` is reserved for the loopback Harmony engine.
+It accepts only a saved identifier and command name, for example
+`{"device":"http1234","command":"PowerOn"}`. The immediate HTTP 200 keeps
+the engine's IP queue moving. Check the web server log for execution failures.
+
 ## Home Assistant devices
 
 Replace the hub's Home Assistant devices (`render_ha_devices_json()`):

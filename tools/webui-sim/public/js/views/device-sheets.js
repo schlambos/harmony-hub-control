@@ -12,6 +12,7 @@ import * as hub from "../state.js";
 import { escapeHtml, icon, iconTile, listRow, openSheet, snackbar, spinner } from "../ui/shell.js";
 import { LIMITS, analyzeCapture, deviceTypeOptions, isSafeLabel, normalizeSignal } from "./ir-model.js";
 import { openAndroidTvSheet } from "./androidtv-sheet.js";
+import { openHttpDeviceSheet } from "./http-device-sheet.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
 import { openWebOsSheet } from "./webos-sheet.js";
 
@@ -126,6 +127,12 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
             chevron: true,
             attrs: 'data-act="webos"',
           })}${listRow({
+            title: "HTTP Device",
+            subtitle: "Send GET or POST requests to a local device",
+            leading: iconTile("settings_remote_outlined", { size: 40 }),
+            chevron: true,
+            attrs: 'data-act="http-device"',
+          })}${listRow({
             title: "Nintendo Switch 2 (Bluetooth wake)",
             subtitle: "Wake only via 2-second BLE beacon; Power Off is a no-op",
             leading: iconTile("sports_esports", { size: 40 }),
@@ -169,6 +176,11 @@ export function openDeviceSheet({ device = null, onDone } = {}) {
         if (event.target.closest("[data-act='webos']")) {
           close();
           openWebOsSheet({ onDone });
+          return;
+        }
+        if (event.target.closest("[data-act='http-device']")) {
+          close();
+          openHttpDeviceSheet({ onDone });
           return;
         }
         if (event.target.closest("[data-act='switch2']")) {

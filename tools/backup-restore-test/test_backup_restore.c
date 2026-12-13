@@ -93,6 +93,7 @@ static char *cm_strdup(const char *s) {
 #ifndef TEST_DIR
 #define TEST_DIR "/tmp/codex-backup-restore-test"
 #endif
+#define HTTP_DEVICES_CONFIG TEST_DIR "/http-devices.json"
 #define MQTT_CONFIG TEST_DIR "/mqtt.json"
 #define WPA_CONFIG TEST_DIR "/wpa_supplicant.conf"
 #define WEBUI_AUTH_CONFIG TEST_DIR "/webui_auth.conf"
@@ -786,12 +787,19 @@ static void test_devices_only_issue_310(void) {
     engine_load("all");
     check("#310 setup: before the restore the Home Assistant command does not work", !ha_command_works(), "");
 
-    /* The backup is the full bundle; the owner restores devices only. */
+    /* Endpoints live outside DeviceList. A device-only restore still needs them. */
+    const char *endpoints = "{\"devices\":[{\"entity\":\"http1234\",\"name\":\"Subwoofer\",\"commands\":["
+        "{\"name\":\"PowerOn\",\"method\":\"GET\",\"url\":\"http://192.168.1.100/on\"},"
+        "{\"name\":\"PowerOff\",\"method\":\"GET\",\"url\":\"http://192.168.1.100/off\"}]}]}";
     make_source_hub("20263244");
+    put(HTTP_DEVICES_CONFIG, endpoints);
     bundle = export_bundle();
+    wipe(HTTP_DEVICES_CONFIG);
     make_target_hub("20263244");
     status = post_raw("?target=bundle&only=devices", bundle, &resp);
     check("#310: a devices-only restore of a bundle succeeds", status == 200, resp ? body_of(resp) : "");
+    check("HTTP endpoints survive device-only restore with private permissions",
+        same_file(HTTP_DEVICES_CONFIG, endpoints) && mode_of(HTTP_DEVICES_CONFIG) == 0600, "");
     check("#310: it brings the protocols and functions with the devices",
         same_file(DEVICE_LIST, DEVICES_HA) && same_file(PROTOCOL_LIST, PROTOCOLS_HA), "");
     check("#310: and leaves everything else alone", !exists(TIMEZONE_CONFIG) && !exists(BT_DEVICE_STORE) &&

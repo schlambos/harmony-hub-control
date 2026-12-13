@@ -33,6 +33,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef HTTP_DEVICES_CONFIG
+#define HTTP_DEVICES_CONFIG "/data/codex/http-devices.json"
+#endif
 #ifndef MQTT_CONFIG
 #define MQTT_CONFIG "/data/codexmqtt/config.json"
 #endif

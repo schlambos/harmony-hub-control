@@ -74,6 +74,8 @@ static void device_set_memo_store(const char *path, const char *key, int refused
    Android/Google TVs driven by codex_androidtv). */
 static void render_device_set_json(int fd, const struct request *req, const char *op, const char *label) {
     const char *start = req->body, *end = NULL, *trail;
+    int http_devices = strcmp(op, "CommitHttpDevices") == 0;
+    char staged[256] = "";
     char request_id[96], msg[768], memo_path[96], memo_key[160];
     char *request = NULL, *reply = NULL, *cached = NULL;
     size_t set_len = 0, request_len;
@@ -97,10 +99,11 @@ static void render_device_set_json(int fd, const struct request *req, const char
         }
         return;
     }
-    dry_run = json_bool(start, "dryRun", 0);
+    dry_run = http_devices ? json_top_bool(start, "dryRun", 0) : json_bool(start, "dryRun", 0);
     set_hash = resource_hash(start, set_len);
     snprintf(memo_path, sizeof(memo_path), DEVICE_SET_MEMO_FMT, op);
-    if (!dry_run) {
+    /* The resource memo cannot see endpoint-only changes or restores. */
+    if (!dry_run && !http_devices) {
         device_set_memo_key(memo_key, sizeof(memo_key), set_hash);
         memo_hit = device_set_memo_lookup(memo_path, memo_key, &refused, &cached);
         if (cached) {
@@ -132,12 +135,19 @@ static void render_device_set_json(int fd, const struct request *req, const char
     written = snprintf(request, request_len,
         "{\"id\":\"%s\",\"op\":\"%s\",\"dryRun\":%s,\"set\":%.*s}",
         request_id, op, dry_run ? "true" : "false", (int)set_len, start);
+    if (http_devices && !dry_run) {
+        snprintf(staged, sizeof(staged), "%s.%s", HTTP_DEVICES_CONFIG, request_id);
+        if (write_file_atomic_ex(staged, start, set_len, 0, 0600) != 0) {
+            send_text(fd, "503 Service Unavailable", "Could not stage HTTP endpoints");
+            goto out;
+        }
+    }
     if (!dry_run && !memo_hit) backup_resources();
     reply[0] = 0;
     msg[0] = 0;
     rc = offline_writer_request(request, (size_t)written, request_id,
         reply, MAX_HA_DEVICE_REPLY, msg, sizeof(msg));
-    if (!dry_run) {
+    if (!dry_run && !http_devices) {
         if (rc == 0 && reply[0] == '{') {
             /* After a write the files have new identities; key on those. Only
                an "unchanged" reply is safe to replay for the same set. */
@@ -171,8 +181,13 @@ static void render_device_set_json(int fd, const struct request *req, const char
         }
     }
 out:
+    if (staged[0]) unlink(staged);
     free(request);
     free(reply);
+}
+
+void render_http_devices_save(int fd, const struct request *req) {
+    render_device_set_json(fd, req, "CommitHttpDevices", "HTTP");
 }
 
 void render_ha_devices_json(int fd, const struct request *req) {
