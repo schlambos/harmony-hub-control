@@ -204,6 +204,14 @@ void render_xbox_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitXboxDevices", "Xbox");
 }
 
+void render_denon_devices_json(int fd, const struct request *req) {
+    render_device_set_json(fd, req, "CommitDenonDevices", "Denon / Marantz receiver");
+}
+
+void render_heos_devices_json(int fd, const struct request *req) {
+    render_device_set_json(fd, req, "CommitHeosDevices", "HEOS player");
+}
+
 /* Home-control devices added in the Logitech app (#352). They live in
    AutomationConfig.json, which Melodious only edited for the #301 key-binding
    repair; nothing removed a device from it. Both routes go through the
@@ -1020,6 +1028,126 @@ void render_firetv_proxy(int fd, const struct request *req, const char *method, 
             return;
         }
         firetv_rpc(fd, !strcmp(path, "/rename") ? "settings.apply" : "unpair", params, 5000,
+                   !strcmp(path, "/rename"));
+    } else {
+        FILE *f = send_json_start(fd, "200 OK");
+        if (f) {
+            fputs("{\"ok\":false,\"error\":\"unknown request\"}\n", f);
+            fclose(f);
+        }
+    }
+}
+
+/* The Denon/Marantz + HEOS worker is the device plugin
+   com.melodious.denon. The web app's /api/denon/... routes mirror the
+   Fire TV ones; each is one RPC on the service's control socket.
+   Pairing is a probe (no prompt on the receiver), so pair.start answers
+   at once and pair.status carries the outcome. Receiver devices commit
+   through /api/denon/devices (CommitDenonDevices) and HEOS players
+   through /api/denon/heos-devices (CommitHeosDevices): two engine
+   families, one plugin. */
+#define DENON_PLUGIN_ID "com.melodious.denon"
+#define DENON_REPLY_MAX 32768
+#define DENON_PARAMS_MAX 16384
+
+static void denon_unavailable(int fd) {
+    FILE *f = send_json_start(fd, "503 Service Unavailable");
+    if (f) {
+        fputs("{\"ok\":false,\"error\":\"The hub's Denon plugin isn't answering. "
+            "Restart the hub; if it keeps happening, reinstall Melodious.\"}\n", f);
+        fclose(f);
+    }
+}
+
+static void denon_rpc(int fd, const char *method, const char *params, unsigned timeout_ms, int cmd_only) {
+    char *request = malloc(DENON_PARAMS_MAX + 512), *reply = malloc(DENON_REPLY_MAX + 1);
+    size_t reply_len = 0, rlen = 0;
+    const char *raw = NULL;
+    FILE *f;
+    int n;
+    if (!request || !reply) goto unavailable;
+    n = snprintf(request, DENON_PARAMS_MAX + 512,
+        "{\"op\":\"rpc\",\"plugin\":\"%s\",\"method\":\"%s\",\"params\":%s,\"timeoutMs\":%u}",
+        DENON_PLUGIN_ID, method, params, timeout_ms);
+    if (n <= 0 || n >= DENON_PARAMS_MAX + 512) goto unavailable;
+    if (plugin_ctl_call(PLUGIN_CONTROL_SOCKET, request, (size_t)n, reply, DENON_REPLY_MAX,
+                        &reply_len, (int)timeout_ms + 1000) != 0) goto unavailable;
+    if (plugin_json_raw_field(reply, reply_len, "result", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        if (cmd_only || rlen == 2) fputs("{\"ok\":true}", f);
+        else {
+            fputs("{\"ok\":true,", f);
+            fwrite(raw + 1, 1, rlen - 1, f);
+        }
+        fputc('\n', f);
+        fclose(f);
+    } else if (plugin_json_raw_field(reply, reply_len, "error", &raw, &rlen) == 0 && rlen >= 2 && raw[0] == '{') {
+        char message[200] = "";
+        if (plugin_json_text(raw, rlen, "message", message, sizeof(message)) != 0 || !message[0]) goto unavailable;
+        f = send_json_start(fd, "200 OK");
+        if (!f) goto done;
+        fputs("{\"ok\":false,\"error\":", f);
+        json_write_string(f, message);
+        fputs("}\n", f);
+        fclose(f);
+    } else {
+        goto unavailable;
+    }
+    goto done;
+unavailable:
+    denon_unavailable(fd);
+done:
+    free(request);
+    free(reply);
+}
+
+void render_denon_proxy(int fd, const struct request *req, const char *method, const char *path) {
+    size_t body_len = req->body ? req->body_len : 0;
+    char params[DENON_PARAMS_MAX + 1], a[80], b[220];
+    size_t pos = 0;
+    (void)method;
+    if (body_len > DENON_PARAMS_MAX) body_len = DENON_PARAMS_MAX;
+    if (!strcmp(path, "/status")) {
+        denon_rpc(fd, "state.get", "{}", 4000, 0);
+    } else if (!strcmp(path, "/discover")) {
+        denon_rpc(fd, "discover.start", "{}", 4000, 0);
+    } else if (!strcmp(path, "/discover/status")) {
+        denon_rpc(fd, "discover.status", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/status")) {
+        denon_rpc(fd, "pair.status", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/cancel")) {
+        denon_rpc(fd, "pair.cancel", "{}", 4000, 0);
+    } else if (!strcmp(path, "/pair/start")) {
+        androidtv_body_params(params, sizeof(params), req->body, body_len, "{");
+        denon_rpc(fd, "pair.start", params, 4000, 0);
+    } else if (!strcmp(path, "/refresh")) {
+        a[0] = '\0';
+        if (req->body) (void)plugin_json_text(req->body, body_len, "id", a, sizeof(a));
+        if (plugin_buf_printf(params, sizeof(params), &pos, "{\"action\":\"refresh_choices\",\"deviceId\":") != 0 ||
+            plugin_json_append_str(params, sizeof(params), &pos, a) != 0 ||
+            plugin_buf_printf(params, sizeof(params), &pos, "}") != 0) {
+            denon_unavailable(fd);
+            return;
+        }
+        denon_rpc(fd, "action", params, 5000, 0);
+    } else if (!strcmp(path, "/forget") || !strcmp(path, "/rename")) {
+        a[0] = '\0';
+        b[0] = '\0';
+        if (req->body) {
+            (void)plugin_json_text(req->body, body_len, "id", a, sizeof(a));
+            (void)plugin_json_text(req->body, body_len, "name", b, sizeof(b));
+        }
+        if (plugin_buf_printf(params, sizeof(params), &pos, "{\"deviceId\":") != 0 ||
+            plugin_json_append_str(params, sizeof(params), &pos, a) != 0 ||
+            (!strcmp(path, "/rename") &&
+             (plugin_buf_printf(params, sizeof(params), &pos, ",\"name\":") != 0 ||
+              plugin_json_append_str(params, sizeof(params), &pos, b) != 0)) ||
+            plugin_buf_printf(params, sizeof(params), &pos, "}") != 0) {
+            denon_unavailable(fd);
+            return;
+        }
+        denon_rpc(fd, !strcmp(path, "/rename") ? "settings.apply" : "unpair", params, 5000,
                    !strcmp(path, "/rename"));
     } else {
         FILE *f = send_json_start(fd, "200 OK");

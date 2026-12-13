@@ -56,6 +56,7 @@ const HUB_FILES = {
   "payload/plugins/com.melodious.roku.stamp": ["/data/codex/plugins/bundled/com.melodious.roku.stamp", "644", 1],
   "payload/plugins/com.melodious.samsung.stamp": ["/data/codex/plugins/bundled/com.melodious.samsung.stamp", "644", 1],
   "payload/plugins/com.melodious.firetv.stamp": ["/data/codex/plugins/bundled/com.melodious.firetv.stamp", "644", 1],
+  "payload/plugins/com.melodious.denon.stamp": ["/data/codex/plugins/bundled/com.melodious.denon.stamp", "644", 1],
   "payload/plugins/com.melodious.xbox.stamp": ["/data/codex/plugins/bundled/com.melodious.xbox.stamp", "644", 1],
   "payload/androidtv/input-presets.json": ["/data/codex/androidtv-input-presets.json", "644", 1],
   "payload/scripts/usb_eth_service.sh": ["/data/codex/usb_eth_service.sh", "755", 1],
@@ -83,6 +84,7 @@ const HUB_PLUGIN_PACKAGES = new Set(["payload/plugins/com.melodious.webos.mpk",
   "payload/plugins/com.melodious.roku.mpk",
   "payload/plugins/com.melodious.samsung.mpk",
   "payload/plugins/com.melodious.firetv.mpk",
+  "payload/plugins/com.melodious.denon.mpk",
   "payload/plugins/com.melodious.xbox.mpk"]);
 const PLUGIN_STAMP_SUFFIX = ".stamp";
 // Build-time patch inputs that release.py ships inside the hub zip (used by

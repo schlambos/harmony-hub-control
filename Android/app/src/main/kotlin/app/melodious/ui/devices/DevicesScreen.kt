@@ -267,6 +267,8 @@ internal fun transportBadgeLabel(device: HubDevice): String = when {
     device.isRokuTv -> "Roku"
     device.isSamsungTv -> "Samsung TV"
     device.isFireTv -> "Fire TV"
+    device.isDenonReceiver -> "Denon"
+    device.isDenonHeos -> "HEOS"
     device.isXboxConsole -> "Xbox"
     device.isHomeAssistant -> "Home Assistant"
     device.isNetworkTv || device.isNetwork -> "Network"

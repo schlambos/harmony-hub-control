@@ -74,6 +74,8 @@ object DeviceTouchScreens {
             detected?.startsWith("melodious-roku-") == true ||
             detected?.startsWith("melodious-plugin-com.melodious.samsung:") == true ||
             detected?.startsWith("melodious-firetv-") == true ||
+            detected?.startsWith("melodious-denonavr-") == true ||
+            detected?.startsWith("melodious-heos-") == true ||
             detected?.startsWith("melodious-switch2-") == true ||
             detected?.startsWith("melodious-bt-") == true) return DeviceTouchScreen.MANAGED
         if (screen != null) return DeviceTouchScreen.MADE
