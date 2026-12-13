@@ -63,9 +63,17 @@ class Hub:
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         fd = child.fileno()
         self.log = open(log_path, "ab")
+        # A tiny python launcher puts the socketpair on fd 3 and execs the
+        # worker, as the production supervisor does (dup2(fd, 3)). The
+        # "/bin/sh -c ... 3<&N" form breaks on dash once N is two digits,
+        # which the silent-device case (a second hub beside the first)
+        # reaches: dash has no multi-digit redirect fds.
+        launcher = [sys.executable, "-c",
+                    "import os, sys; os.dup2(int(sys.argv[1]), 3);"
+                    " os.set_inheritable(3, True); os.execv(sys.argv[2], sys.argv[2:])",
+                    str(fd), worker, "-v", "--control-port", str(control_port)]
         self.proc = subprocess.Popen(
-            ["/bin/sh", "-c", f'exec "$0" "$@" 3<&{fd}', worker, "-v", "--control-port", str(control_port)]
-            + (["--ping-ms", str(ping_ms)] if ping_ms else []),
+            launcher + (["--ping-ms", str(ping_ms)] if ping_ms else []),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=self.log,
             pass_fds=(fd,), close_fds=True)
         child.close()
