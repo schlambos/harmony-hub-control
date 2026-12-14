@@ -264,6 +264,23 @@ that is the installer's sequential/prune arithmetic agreeing with
 jffs2, not VM generosity.
 
 
+## Saves and the remote matrix
+
+`remote_matrix.py` records each change-sync save's every attempt: HTTP
+status, seconds to answer, `Retry-After` and the text, the hub's uptime
+and writer heartbeat when it was pressed, and the engine's own log lines
+around it. A 503 with `Retry-After` is pressed again after that many
+seconds, for up to 240 s, as a person would. `--tag` and `--slot-base` let
+two runs of the same states share a host.
+
+`test_save_32mb.py --until STEP` stops after one step (for example
+`map-save-806k`); `HUBVM_READY_WAIT_S` lengthens the boot wait on a host
+running other virtual hubs.
+
+Timing on this VM depends on host load. With other virtual hubs running
+(load average above the core count), reloads take two to three times
+longer and SSH probes time out; such a cell is not evidence either way.
+
 ## Cost per run
 
 Kernel build is a one-off (cached tarball + compiler image; an
