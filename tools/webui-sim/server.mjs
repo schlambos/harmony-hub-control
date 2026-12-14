@@ -3785,7 +3785,15 @@ function handleExport(res, pathname) {
         "activity-restrictions.json": text({ version: 1, activities: simRestrictions }),
         "cloud-blocker.conf": "1\n",
         "timezone.conf": "America/New_York\nEST5EDT,M3.2.0,M11.1.0\n",
-        "multi_remote.conf": simMultiEnabled ? "1\n" : "0\n"
+        "multi_remote.conf": simMultiEnabled ? "1\n" : "0\n",
+        // Same-hub-only settings, as on a hub: clearly fake stand-ins (the
+        // simulator keeps no such state, and no member is ever empty).
+        "bthid_target": "type=btkeyboard\nbdaddr=02:00:00:00:00:01\n",
+        "bthid_profile": "type=btkeyboard\n",
+        "usb_eth.conf": "ENABLED=0\nWIFI_OFF=0\nIP_MODE=dhcp\n",
+        "androidtv/tvs.tsv": "androidtv00000000\t192.0.2.10\t-\t-\tsimulated TV\n",
+        "androidtv/client.key.der": Buffer.from("simulated client key (not a real key)").toString("base64"),
+        "webos/tvs.tsv": "webos00000000\t192.0.2.11\t-\tsimulated\tsimulated TV\t-\n"
       }
     }, { "Content-Disposition": 'attachment; filename="harmony-owner-bundle.json"' });
     return;

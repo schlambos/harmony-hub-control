@@ -2307,7 +2307,19 @@ the source hub's ID and:
 | `timezone.conf`, `ntp_servers.conf` | The time zone and custom NTP servers. |
 | `two_screen.conf`, `multi_remote.conf` | The two-screen and multi-remote settings (never the patched `hal_remotes` binary: the installer owns that). |
 | `resources/<name>` | `Settings.json` (remote settings), `ContentUser.json`, `CD_*.json`, `CS_*.json` (favourites and content), `CapabilityList.json`, `index.json` (the resource index, without its `Context` entry) and the custom backgrounds `<accountId>_*.png` (base64). |
+| `bthid_target`, `bthid_profile` | The Bluetooth keyboard target (device type and address) and profile. Same-hub only (below). |
+| `usb_eth.conf` | The wired Ethernet settings (`ENABLED=`, `WIFI_OFF=`, `IP_*=`). Same-hub only. |
+| `androidtv/<name>`, `webos/<name>` | The paired network TVs' folders (`tvs.tsv`, the Android TV client's `client.key.der`/`client.crt.der`, each TV's `tv-<id>.crt.der` and `inputs-<id>.tsv`): flat regular files only, no symlinks, each member at most 2 MiB; `.der` members are base64 (like the PNG backgrounds), `.tsv` members are text. They can hold pairing secrets, so treat the bundle as secret material. Same-hub only. |
 | `account/Context.json`, `account/preferences`, `account/statedigest`, `account/policymgr.json` | The Logitech-era account files. They hold tokens: treat the bundle as secret material. A restore writes them `0600` and never logs them. Included only when web sign-in is on; with sign-in off they are omitted (like the PSK/MQTT redaction) and the bundle records `"accountFiles":"omitted-signin-off"`, so a restore lists `Logitech account files (not in this backup)` under skipped. |
+
+The web sign-in file (`webui_auth.conf`) and the key-only SSH setting
+(`ssh_key_only.conf`) are never in a bundle. A file that is empty or missing
+is omitted, never written as an empty member. Extra files past the shared
+128-extra-file cap (resource files and TV-folder files together), TV files
+over 2 MiB, symlinks and unusable TV file names are left out of the export
+and named in a top-level `"exportSkipped":[...]` list, so a restore lists
+each as skipped (`<name> (left out of the backup when it was taken)`) instead
+of dropping it silently.
 
 Version 2 bundles (members under `files`, no `source`) and version 1 bundles
 (members at the top level) restore as they always did. A bundle without a
@@ -2317,9 +2329,22 @@ Version 2 bundles (members under `files`, no `source`) and version 1 bundles
 hub's own ID:
 
 - *Same hub* (for example after a reflash): everything is restored,
-  including Wi-Fi, Bluetooth devices and the account files.
+  including Wi-Fi, Bluetooth devices and the account files, and the four
+  hub-bound settings — the Bluetooth keyboard target and profile, the wired
+  Ethernet settings and the paired Android/webOS TVs — written in place
+  `0600` (the TV folders kept `0700`), with a reboot recommended for the TV
+  pairings. A member of these four whose shape is not valid (a bad Bluetooth
+  keyboard target, a `usb_eth.conf` that is not `KEY=value` lines, a TV
+  member with an unusable name, bad base64 or an oversized body) is refused
+  for that member and named in the skipped list; the rest of the restore
+  still goes ahead. The core members keep the older rule and refuse the
+  whole bundle.
 - *Another hub*: Bluetooth pairings (`bt-devices.json`: link keys do not
-  transfer) and Wi-Fi are skipped, and the hub keeps its own `hub_id`,
+  transfer) and Wi-Fi are skipped, as are all four hub-bound settings above,
+  each listed in the skipped list with why (`Bluetooth keyboard target
+  belongs to the other hub`, `Wired Ethernet settings belong to the other
+  hub`, `Android TV pairings belong to the other hub`, `webOS TV pairings
+  belong to the other hub`), and the hub keeps its own `hub_id`,
   `remoteId` and identity. The account files are restored only with
   `accounts=1`. Then `account/preferences` and `account/statedigest` have the
   source's numeric ID replaced by this hub's (`remoteId` stays a number), the
@@ -2328,7 +2353,10 @@ hub's own ID:
   `401 Policy lookup failed on server` offline, so `preferences` is left
   alone when neither the bundle nor the hub has one.
 - *Unknown* (an older bundle): restored as before, Wi-Fi and Bluetooth
-  included.
+  included, and the hub-bound settings above are skipped when a bundle
+  carries them at all (they are only restored on the hub they were taken
+  from). An older bundle without those members — every bundle made before
+  they were added — restores exactly as it did.
 
 The resource index is merged, never replaced: only entries for files the
 restore wrote come from the bundle. Restored remote settings, backgrounds
