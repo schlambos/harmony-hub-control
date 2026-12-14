@@ -41,5 +41,6 @@ int parse_http_request(
 );
 int read_request(int fd, struct request *req);
 void send_payload_too_large(int fd, const struct request *req);
+void send_insufficient_memory(int fd, const struct request *req, const char *detail);
 
 #endif /* WEBUI_HTTP_H */

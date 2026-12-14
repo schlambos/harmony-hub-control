@@ -474,6 +474,36 @@ int parse_http_request(
     return 0;
 }
 
+static void drain_request_body(int fd, size_t remaining) {
+    char sink[4096];
+    while (remaining > 0) {
+        size_t chunk = remaining > sizeof(sink) ? sizeof(sink) : remaining;
+        ssize_t r = recv(fd, sink, chunk, 0);
+        if (r <= 0) break;
+        remaining -= (size_t)r;
+    }
+}
+
+static void http_write_json_string(FILE *f, const char *s) {
+    fputc('"', f);
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') {
+            fputc('\\', f);
+            fputc(c, f);
+        } else if (c == '\n') {
+            fputs("\\n", f);
+        } else if (c == '\r') {
+            fputs("\\r", f);
+        } else if (c == '\t') {
+            fputs("\\t", f);
+        } else if (c >= 0x20) {
+            fputc(c, f);
+        }
+    }
+    fputc('"', f);
+}
+
 int read_request(int fd, struct request *req) {
     char *buf;
     int n = 0, orig_clen = 0, header_len = 0;
@@ -513,8 +543,26 @@ int read_request(int fd, struct request *req) {
                 }
                 req->import_locked = req->import_lock_fd >= 0;
             }
+            if (!request_is_import_route(req) && (size_t)orig_clen <= body_cap && want >= 131072) {
+                long total_kb = 0, usable_kb = 0;
+                if (sys_memory_kb(&total_kb, &usable_kb) == 0 &&
+                        usable_kb < (long)(want / 1024) + 3072) {
+                    size_t rem = (size_t)orig_clen > have ? (size_t)orig_clen - have : 0;
+                    drain_request_body(fd, rem);
+                    req->low_memory = 1;
+                    free(buf);
+                    return 0;
+                }
+            }
             req->body = (char *)malloc(want + 1);
             if (!req->body) {
+                if ((size_t)orig_clen <= body_cap) {
+                    size_t rem = (size_t)orig_clen > have ? (size_t)orig_clen - have : 0;
+                    drain_request_body(fd, rem);
+                    req->low_memory = 1;
+                    free(buf);
+                    return 0;
+                }
                 free(buf);
                 return -1;
             }
@@ -548,5 +596,20 @@ void send_payload_too_large(int fd, const struct request *req) {
         return;
     }
     send_text(fd, "413 Payload Too Large", "request body is too large for this hub\n");
+}
+
+void send_insufficient_memory(int fd, const struct request *req, const char *detail) {
+    const char *msg = (detail && detail[0]) ? detail :
+        "Not enough free memory on this hub right now to save safely. Nothing was changed; try again in a moment or restart the hub before saving.";
+    if (req && strncmp(req->path, "/api/", 5) == 0) {
+        FILE *f = send_json_start(fd, "507 Insufficient Storage");
+        if (!f) return;
+        fputs("{\"ok\":false,\"saved\":false,\"localOnly\":true,\"error\":", f);
+        http_write_json_string(f, msg);
+        fputs("}\n", f);
+        fclose(f);
+        return;
+    }
+    send_text(fd, "507 Insufficient Storage", "not enough free memory on this hub right now\n");
 }
 

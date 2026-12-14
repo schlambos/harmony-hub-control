@@ -15,6 +15,8 @@
 #define OFFLINE_WRITER_ANSWER_WAIT_MS 120000
 #define OFFLINE_WRITER_READ_LOCK_WAIT_MS 5000
 #define OFFLINE_WRITER_READ_ANSWER_WAIT_MS 30000
+/* The size every writer reply has fitted in so far. */
+#define OFFLINE_WRITER_REPLY_MAX 32768
 #define SEND_OK 0
 #define SEND_REFUSED 1
 #define SEND_BT_FAILED 2
@@ -27,6 +29,7 @@ void prune_settings_backups(int keep);
 void request_resource_reload_names(const char *names);
 void request_resource_reload(void);
 void backup_resources(void);
+void backup_resources_to(char *dir_out, size_t dir_out_len);
 void backup_settings(void);
 void activity_revision(
     const char *activities,
@@ -82,6 +85,33 @@ int offline_writer_request_locked(
     const char *request_id,
     char *reply,
     size_t reply_len,
+    char *msg,
+    size_t msg_len
+);
+int offline_writer_wait_locked(
+    const char *request_id,
+    char *reply,
+    size_t reply_len,
+    size_t max_response,
+    char *msg,
+    size_t msg_len,
+    int answer_wait_ms
+);
+void offline_activity_stage_cleanup(void);
+int offline_activity_stage_and_submit(
+    const char *activities,
+    size_t activities_len,
+    const char *maps,
+    size_t maps_len,
+    const char *functions,
+    size_t functions_len,
+    const char *base_revision,
+    const char *backup_dir,
+    int activity_changed,
+    int map_changed,
+    int function_changed,
+    char *request_id_out,
+    size_t request_id_len,
     char *msg,
     size_t msg_len
 );

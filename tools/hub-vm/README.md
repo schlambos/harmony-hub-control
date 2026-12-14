@@ -27,7 +27,8 @@ sh tools/hub-vm/build-kernel.sh --kernel 618 # builds out/vmlinux-hubvm (Path B)
 # boot (copies Hub 1's flash dump; originals are never written)
 sh tools/hub-vm/run.sh --reset            # 2.6.31, phram mode, 64 MB guest RAM
 sh tools/hub-vm/run.sh --mode ide         # persistent flash image
-sh tools/hub-vm/run.sh --ram 32           # a 32 MB hub (#453)
+sh tools/hub-vm/run.sh --ram 32           # 32-tight profile (mem=23M, installer capacity calibration, #453)
+sh tools/hub-vm/run.sh --ram 32-real      # 32-real runtime profile (mem=33M, MemTotal ~29,676 kB vs real 30,036 kB)
 sh tools/hub-vm/run.sh --kernel 618       # boot Path B's 6.18.65 kernel instead
 sh tools/hub-vm/run.sh --stop
 
@@ -130,9 +131,12 @@ Real (the hub's own binaries and data, byte for byte):
   (`/usr/sbin/dropbear` wrapper and `/data/codex/bin/dropbear*`,
   `/data/rootssh/bin/*`), `codex_webui` on 8080, JFFS2 itself (same
   partition sizes, same fill, kernel JFFS2 in the guest).
-- Guest RAM budgets: `--ram 64` gives the kernel 64 MB. `--ram 32` maps
-  to `mem=23M` (see Calibration below): the settled installer-measured
-  usable RAM then matches a real 32 MB hub, though MemTotal reads low.
+- Guest RAM budgets: `--ram 64` gives the kernel 64 MB. `--ram 32-real`
+  gives `mem=33M` (`MemTotal` ~29,676 kB, within 2% of real 32 MB hubs'
+  30,036 kB with the real resident set running) for runtime testing.
+  `--ram 32` / `--ram 32-tight` maps to `mem=23M` (see Calibration below):
+  the settled installer-measured usable RAM then matches a real 32 MB hub
+  for installer capacity checks, though MemTotal reads ~19,556 kB.
   `/var/volatile` staging therefore fills the same way a real 32 MB
   hub's does — which is also why rc2's staging can stall here (below).
 
@@ -236,9 +240,11 @@ hubs measure **5384 kB** (#453, `ram_free_bytes=5513216`, required
 Inactive(file) 3576 + SReclaimable 752 at MemTotal 30036 kB). A settled
 (engine-warm) VM at `mem=32M` measures ~13000 kB (MemTotal 28708 kB,
 AnonPages ~6000 vs real ~9500 kB, Inactive(file) ~11000 vs real
-3576 kB — idle pages become credited file cache), hence the `mem=23M`
-mapping for `--ram 32`: MemTotal then reads ~19500 kB and the settled
-sum ~4400 kB; `check.sh` at 32 MB measured 5505024 B, matching #453.
+3576 kB — idle pages become credited file cache), while `--ram 32-real`
+(`mem=33M`) gives `MemTotal` ~29,676 kB (-1.2% of real 30,036 kB) for
+runtime 32 MB tests; `--ram 32` / `--ram 32-tight` maps to `mem=23M`:
+MemTotal then reads ~19500 kB and the settled sum ~4400 kB; `check.sh`
+at 32 MB measured 5505024 B, matching #453.
 Cache shaping cannot move the sum (drop_caches turns Inactive(file)
 into MemFree; tmpfs filler pages land in Inactive(file) themselves —
 both measured), and ballast-holder variants starve TCG reclaim. The

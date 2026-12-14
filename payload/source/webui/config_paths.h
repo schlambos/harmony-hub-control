@@ -110,6 +110,18 @@
 #define ACTIVITY_REQUEST_FILE "/var/volatile/codex-activity-request.json"
 #define ACTIVITY_RESPONSE_FILE "/var/volatile/codex-activity-response.json"
 #define ACTIVITY_LOCK_FILE "/var/volatile/codex-activity.lock"
+#ifndef ACTIVITY_STAGE_ACTIVITIES
+#define ACTIVITY_STAGE_ACTIVITIES "/var/volatile/codex-activity-stage-ActivityList.json"
+#endif
+#ifndef ACTIVITY_STAGE_MAPS
+#define ACTIVITY_STAGE_MAPS "/var/volatile/codex-activity-stage-MapList.json"
+#endif
+#ifndef ACTIVITY_STAGE_FUNCTIONS
+#define ACTIVITY_STAGE_FUNCTIONS "/var/volatile/codex-activity-stage-FunctionList.json"
+#endif
+#ifndef PROC_MEMINFO_PATH
+#define PROC_MEMINFO_PATH "/proc/meminfo"
+#endif
 #ifndef HA_STATE_FILE
 #define HA_STATE_FILE "/var/volatile/codex-ha-state.json"
 #endif
@@ -324,6 +336,7 @@ struct request {
     char host[256];
     int has_origin;
     int body_truncated;
+    int low_memory;
     /* POST /api/import: set when another restore holds the import lock, in
        which case the body was not read. import_lock_fd is the held lock. */
     int import_busy;

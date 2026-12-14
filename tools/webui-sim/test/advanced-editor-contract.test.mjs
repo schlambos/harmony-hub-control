@@ -22,11 +22,19 @@ import { COMMIT_ONLY, LUA_CONTRACT, checkGraph } from "../public/js/views/advanc
 const ROOT = new URL("../../../", import.meta.url).pathname;
 const LUA = readFileSync(join(ROOT, "payload/activity/codexactivity.lua"), "utf8").split("\n");
 
-function luaBody(name) {
-  const start = LUA.findIndex((l) => l.startsWith(`local function ${name}(`));
+function luaBody(name, prefix = `local function ${name}(`) {
+  const start = LUA.findIndex((l) => l.startsWith(prefix));
   const end = LUA.findIndex((l, i) => i > start && l === "end");
   assert.ok(start >= 0 && end > start, `${name} is in codexactivity.lua`);
   return LUA.slice(start, end + 1).map((text, i) => ({ text, line: start + i + 1 }));
+}
+
+function validateGraphContractBody() {
+  const graphBody = luaBody("validateGraph");
+  const buttonBody = luaBody("configReady.validateButtonMap", "function configReady.validateButtonMap(");
+  const callIdx = graphBody.findIndex((l) => l.text.includes("configReady.validateButtonMap("));
+  assert.ok(callIdx >= 0, "validateGraph delegates button map checks to configReady.validateButtonMap");
+  return [...graphBody.slice(0, callIdx), ...buttonBody, ...graphBody.slice(callIdx + 1)];
 }
 
 /* A `return nil, …` line, with the continuation lines that finish its message. */
@@ -158,7 +166,7 @@ function runLua(cases) {
 }
 
 describe("advanced editor ↔ hub contract (validateGraph)", () => {
-  const body = luaBody("validateGraph");
+  const body = validateGraphContractBody();
   const lines = refusals(body, /return nil/);
 
   it("lists every `return nil` in validateGraph", () => {

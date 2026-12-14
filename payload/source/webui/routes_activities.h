@@ -11,7 +11,7 @@ void render_activity_config_json(int fd);
 void render_activity_state_json(int fd);
 void render_activity_run_json(int fd, const struct request *req);
 void render_activity_sync_json(int fd);
-void render_activity_save_json(int fd, const struct request *req);
+void render_activity_save_json(int fd, struct request *req);
 char *restrictions_backup_text(void);
 void send_restrictions_download(int fd);
 int import_restrictions(const char *payload, int save, char *msg, size_t msglen);
