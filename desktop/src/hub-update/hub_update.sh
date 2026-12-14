@@ -477,8 +477,16 @@ apply() {
       mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null ||
       rm -f /cache/bin/bthid_keyboard.codex-new-link
     /data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 &
-    /data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 &
-    # codex_androidtv's service loop restarts it with the new binary.
+    # What the setup doesn't use doesn't run (docs/ARCHITECTURE.md, "What runs
+    # while the hub is idle"): the Bluetooth text runtime is restarted only on
+    # a hub with a keyboard target, the same three files init.sh's
+    # bt_keyboard_configured reads.
+    if [ -s /data/codex/bthid_target ] || [ -s /data/codex/bthid_profile ] ||
+      tr ',' '\n' 2>/dev/null < /data/codex/bt-devices.json | grep bdaddr >/dev/null 2>&1; then
+      /data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 &
+    fi
+    # codex_androidtv's service loop restarts it with the new binary. On a hub
+    # with no such TV the script exits at once (so does webos_service.sh).
     killall codex_androidtv 2>/dev/null
     if [ -x /data/codex/androidtv_service.sh ]; then /data/codex/androidtv_service.sh >/dev/null 2>&1 & fi
     # codex_webos's service loop restarts it with the new binary.

@@ -198,6 +198,9 @@ FUZZ_WEAK int bt_connection_active(const char *w, char *r, size_t rl) { (void)w;
 FUZZ_WEAK int bt_connection_authenticated(const char *w, char *r, size_t rl) { (void)w; if (r && rl) r[0] = 0; return 0; }
 FUZZ_WEAK int wait_for_bt_connection(const char *b, int t, char *r, size_t rl) { (void)b; (void)t; if (r && rl) r[0] = 0; return 0; }
 FUZZ_WEAK void ensure_bt_hid_control_runtime(void) {}
+FUZZ_WEAK int bt_keyboard_configured(void) { return 0; }
+FUZZ_WEAK void start_bthid_keyboard_runtime(void) {}
+FUZZ_WEAK void ensure_bt_keyboard_runtime(void) {}
 FUZZ_WEAK int load_bt_link_key(const char *b) { (void)b; return 0; }
 FUZZ_WEAK int bt_link_key_present(const char *a) { (void)a; return 0; }
 FUZZ_WEAK int repair_engine_bt_pairing_records(void) { return 0; }
@@ -263,6 +266,9 @@ FUZZ_WEAK int ensure_ir_bluetooth_connection(const char *id, char *d, size_t dl)
 }
 FUZZ_WEAK long long hold_now_ms(void) { return 0; }
 FUZZ_WEAK int hold_send_all(int fd, const unsigned char *d, size_t l) { (void)fd; (void)d; (void)l; return -1; }
+FUZZ_WEAK int tv_setup_present(const char *t, const char *d) { (void)t; (void)d; return 0; }
+FUZZ_WEAK void tv_service_start(const char *s) { (void)s; }
+FUZZ_WEAK void start_setup_tv_services(void) {}
 FUZZ_WEAK void read_ha_state_snapshot(long *v, int *s, char **st, size_t *stl) {
     if (v) *v = 0; if (s) *s = 0; if (st) *st = NULL; if (stl) *stl = 0;
 }

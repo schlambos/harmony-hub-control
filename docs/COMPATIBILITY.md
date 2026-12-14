@@ -69,6 +69,15 @@ A lost or unused remote can be unpaired in **Settings → Remotes**: every radio
 No remote needs modified firmware; reports for other remotes welcome
 ([CONTRIBUTING.md](../CONTRIBUTING.md)).
 
+## 32 MB hubs
+
+A Harmony Hub with 32 MB of RAM runs Melodious, with little memory to spare while idle. Melodious
+starts only the services a setup uses: the network TV services and the Bluetooth keyboard helpers
+run only on a hub that has such a device, and start as soon as one is added. What runs, what each
+costs, and the measured idle memory before and after that change are in
+[ARCHITECTURE.md](ARCHITECTURE.md#what-runs-while-the-hub-is-idle). These numbers come from the
+hub VM (`tools/hub-vm`, Path A 2.6.31 kernel), not a real hub.
+
 ## Hardware tested with Melodious
 
 Verified on a live hub, across hub control (IR/Bluetooth/network) and the HA integration:

@@ -11,7 +11,11 @@
 #                                 the first boot after an update, then flush
 #   codex_breadcrumb.sh flush     append the error-level Melodious lines that
 #                                 are not in the breadcrumb yet, trim to 32 KB
-#   codex_breadcrumb.sh loop      flush every BREADCRUMB_INTERVAL seconds
+#   codex_breadcrumb.sh loop      flush every BREADCRUMB_INTERVAL seconds: the
+#                                 fallback only. The five-minute flush is
+#                                 normally called by recovery_ap.sh's monitor
+#                                 loop, which is awake anyway, so the hub
+#                                 idles with one shell fewer (init.sh)
 #   codex_breadcrumb.sh enforce   cut an oversized log down to the cap and say
 #                                 what was freed; the first thing init.sh and
 #                                 every installer do on the hub (#575)

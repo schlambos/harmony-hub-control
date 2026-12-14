@@ -4177,6 +4177,10 @@ function Start-Services() {
     # and the next line (or init.sh's respawn loop) starts the new one. USB
     # Ethernet's worker, if switched on, is replaced without touching the wired
     # path (usb_eth_service.sh restart). Same as install_webui.py.
+    # What the setup doesn't use doesn't run (docs/ARCHITECTURE.md, "What runs
+    # while the hub is idle"): the Bluetooth text runtime is restarted only on a
+    # hub with a keyboard target, and the two network TV service scripts exit at
+    # once on a hub with no such TV.
     $start = "killall codex_webui 2>/dev/null || true; killall codex_bthid_keyboard 2>/dev/null || true; " +
         "gpid=`$(cat /var/run/codex-offline-egress.pid 2>/dev/null); " +
         "case ""`$gpid"" in ''|*[!0-9]*) ;; *) kill ""`$gpid"" 2>/dev/null; sleep 1; " +
@@ -4192,7 +4196,9 @@ function Start-Services() {
         "mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null || " +
         "rm -f /cache/bin/bthid_keyboard.codex-new-link; " +
         "/data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 & " +
-        "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & " +
+        "if [ -s /data/codex/bthid_target ] || [ -s /data/codex/bthid_profile ] || " +
+        "tr ',' '\n' 2>/dev/null < /data/codex/bt-devices.json | grep bdaddr >/dev/null 2>&1; then " +
+        "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & fi; " +
         "killall codex_androidtv 2>/dev/null || true; " +
         "if [ -x /data/codex/androidtv_service.sh ]; then /data/codex/androidtv_service.sh >/dev/null 2>&1 & fi; " +
         "killall codex_webos 2>/dev/null || true; " +

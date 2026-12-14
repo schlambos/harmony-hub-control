@@ -35,6 +35,11 @@ rc4 app, then install the hub zip.
   back to a fixed size whatever happens, a hub it already filled recovers at
   boot, and the installers free that space before they measure the hub (#578;
   #575 reported by @bazmk2).
+- I made USB rooting settle and retry when the first write after the hub
+  restarts fails, which stopped rooting at "Staging Installer Package" on
+  Windows. If it still fails, nothing is installed and the wizard says to
+  connect the hub to Wi-Fi and use LAN Root in Troubleshooting (#583; #402
+  reported by @mrklarth).
 
 ### Setup and remotes
 
@@ -42,6 +47,10 @@ rc4 app, then install the hub zip.
   stopped a remote from syncing, including a hub the cloud left in the wrong
   mode. It keeps a copy of every file it changes and never removes an account,
   a remote or a config (#572; #278 reported by @keanemachine).
+- I made the hub doctor restart the hub at most once an hour, so a repair that
+  does not stick can't make the hub restart over and over. While that limit
+  holds, the setup check says so and hides Repair hub setup, and repairs that
+  need no restart still run (#586).
 - I stopped a hub restart on its own from making every remote sync again, and
   stopped a second screen remote from making the first one sync again (#572;
   #163 reported by @legoleigh, #306 by @jluc2808, #525 by @clemon79).
@@ -65,6 +74,14 @@ rc4 app, then install the hub zip.
 - I stopped a removed smart light that kept coming back from starving every
   other change, and bounded the wait behind a Bluetooth press so a few presses
   no longer end in "hub busy" (#561; #549 reported by @nephster13).
+- I bounded the memory a save uses, so saving a large activity setup, up to
+  the 1 MB limit, no longer runs a 32 MB hub out of memory. When the hub is too
+  short of free memory, the save is refused at once, nothing is changed, and
+  the message says to try again in a moment and restart the hub if it keeps
+  happening. This is proven on the virtual hub only, at the real 32 MB size:
+  no save ran it out of memory, but one large save was sometimes turned down
+  by the engine and rolled back (#581; Discussion #569 started by
+  @tingtong5).
 
 ### Editing
 
@@ -89,6 +106,11 @@ rc4 app, then install the hub zip.
   with a command or a sequence light up in the remote view, and stopped long
   names being cut off with dots in the editor lists (#556; #546, #547 and
   #548 reported by @vtraveller, #542 by @jluc2808).
+- I let an activity's start and end steps use any device on the hub, not only
+  the activity's own devices, in the web app and on Android. A device used
+  only in a step is not turned on or off by the activity. End steps run when
+  the activity ends, and also when you switch straight to another activity
+  (#592; Discussion #584 started by @marceskenazi).
 
 ### Bluetooth
 
@@ -97,6 +119,15 @@ rc4 app, then install the hub zip.
   software's own framing on the shared connection, the way the stock engine
   does, and a press the hub refuses now says why in plain words (#579;
   #574 reported by @bfgane and @gjacko197-git, #550 by @KlausFindus).
+- I stopped a key press from the app or the web remote disconnecting or
+  re-connecting a Bluetooth device the hub's engine looks after itself, such
+  as a Fire TV. Only a keyboard pairing saved on the Bluetooth page is
+  connected first, as the type it was saved with. This may explain the Fire TV
+  d-pad problem, but it has not been checked on a real hub or on the
+  reporter's setup (#589; #550 and #288 reported by @KlausFindus).
+- I made Bluetooth keyboard scripts that queue up behind each other run in
+  the order they arrived. Before, a later script could run ahead of an earlier
+  one. A queue that is already full answers "busy" instead of waiting (#585).
 
 ### Home Assistant
 
@@ -105,6 +136,16 @@ rc4 app, then install the hub zip.
   pick this up the next time Home Assistant pushes them, so restart Home
   Assistant or reload the integration once (#553; #552 reported by
   @Gazoonky).
+
+### Backup and restore
+
+- I made a backup carry four settings it used to leave behind: the Bluetooth
+  keyboard target and profile, the USB Ethernet setting, and paired Android TV
+  and LG webOS TVs. They are restored only to the same hub. A restore to
+  another hub skips them and lists them. Web sign-in and SSH settings are never
+  in a backup (#593).
+- I fixed the backup file from the web simulator, which a hub refused to
+  restore. Nothing on the hub changed (#591).
 
 ### Finding the hub from the apps
 
@@ -155,9 +196,8 @@ rc4 app, then install the hub zip.
 This work has not merged yet, so I have left a placeholder for each instead
 of release text. Nothing below is in this build.
 
-- PENDING: PR #581 (32 MB program, stage 1: saving must not reboot a 32 MB hub)
-- PENDING: FIX_SAVE_AFTER_BOOT_V2_PROMPT.md (saves right after boot)
-- PENDING: FIX_BT_SCRIPT_ORDER_FLAKE_PROMPT.md (Bluetooth script order fix)
+- PENDING: PR #590 (saves right after boot)
+- PENDING: 32 MB program, stages 2 to 6
 
 ## Known to be untested on a real hub
 
@@ -165,7 +205,14 @@ These have not run on a real hub yet:
 
 - the Bluetooth framing fix (#579)
 - the new advanced editor (#571)
-- the 32 MB work (PENDING: PR #581)
+- the 32 MB save memory limit and refusal (#581), proven on the virtual hub only
+- USB rooting settle and retry (#583)
+- Bluetooth script order (#585)
+- the hub doctor's once an hour restart limit (#586)
+- start and end steps on any device (#592), proven on the stock engine in an
+  emulator only
+- the settings a backup now carries (#593)
+- the Bluetooth key press change (#589)
 
 ## How to update
 
@@ -220,6 +267,6 @@ To go back to 2.5.0, use **Reinstall / Repair Hub Software...** with
 Thanks to everyone who reported issues and tested fixes: @andrewjb, @bazmk2,
 @bfgane, @clemon79, @cweihrauch01, @danielvijge, @daserra23, @davidh62,
 @DrFate09, @Gazoonky, @gjacko197-git, @HGBaum, @jluc2808, @KCraw,
-@keanemachine, @Khornthael, @kikendo, @KlausFindus, @legoleigh, @MiQ71,
-@mrklarth, @nephster13, @ps613,
-@quack3d, @vcolfari, @vtraveller, @way-lo.
+@keanemachine, @Khornthael, @kikendo, @KlausFindus, @legoleigh,
+@marceskenazi, @MiQ71, @mrklarth, @nephster13, @ps613, @quack3d, @tingtong5,
+@vcolfari, @vtraveller, @way-lo.

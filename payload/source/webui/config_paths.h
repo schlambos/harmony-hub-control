@@ -237,6 +237,27 @@
 #ifndef BT_WEBHOOK_LOCK_FILE
 #define BT_WEBHOOK_LOCK_FILE "/var/run/codex-bt-webhook.lock"
 #endif
+/* The two network TV services run only on a hub that has such a TV
+   (docs/ARCHITECTURE.md, "What runs while the hub is idle"). The setup files
+   that say so, the same ones androidtv_service.sh and webos_service.sh read,
+   and the scripts codex_webui starts on demand. */
+#ifndef ANDROIDTV_SERVICE
+#define ANDROIDTV_SERVICE "/data/codex/androidtv_service.sh"
+#endif
+#ifndef ANDROIDTV_TVS_FILE
+#define ANDROIDTV_TVS_FILE "/data/codex/androidtv/tvs.tsv"
+#endif
+#define ANDROIDTV_DEVICE_TAG "melodious-androidtv-"
+#ifndef WEBOS_SERVICE
+#define WEBOS_SERVICE "/data/codex/webos_service.sh"
+#endif
+#ifndef WEBOS_TVS_FILE
+#define WEBOS_TVS_FILE "/data/codex/webos/tvs.tsv"
+#endif
+#define WEBOS_DEVICE_TAG "melodious-webos-"
+#ifndef BTHID_KEYBOARD_BIN
+#define BTHID_KEYBOARD_BIN "/data/codex/bin/codex_bthid_keyboard"
+#endif
 #define BT_PAIR_AGENT_PID "/var/run/codex-bt-pair-agent.pid"
 #define BT_HID_CONTROL_PID "/var/run/codex-bt-hid-control.pid"
 /* The agents log to RAM: a launch redirect into a full /cache (jffs2) fails

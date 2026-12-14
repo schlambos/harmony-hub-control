@@ -102,7 +102,7 @@ rotation; the breadcrumb stays on flash because it is the evidence of why a hub 
 | Payload: `/data/codex/bin/*`, the payload scripts (`init.sh`, `codex_breadcrumb.sh`, `offline_egress_guard.sh`, …), `rcS.local`, the Dropbear wrappers, `/data/codex/modules` | The installers and `hub_update.sh` apply | The payload's fixed set, each file replaced whole | Capacity planned before any byte is sent; temp+rename; one file at a time; rollback copies in RAM | Refused before writing, or rolled back; a held binary is freed first |
 | Two-screen hal patch: `/data/codex/hal_remotes`, `hal_remotes.tries` | The installer; `rcS.local` (tries) | The fixed patch set / one small counter, deleted once it loads | Replaced whole; appended per failed load | Refused; the retry runs next boot |
 | `/cache/codex-install-*`, `/cache/codex-update-*` | Installer and desktop staging on RAM-short hubs | The upload being staged | Swept by `sweep_cache_stages` / `cleanup_stale_stages` on the next run (status runs it first on every desktop update) | Placement falls back to RAM or the install is refused |
-| `/cache/bin/bthid_keyboard` | `init.sh`, `hub_update.sh` `start_services` | One symlink | Temp + rename, never `ln -sf` | The old link keeps working |
+| `/cache/bin/bthid_keyboard` | `init.sh`, `hub_update.sh` `start_services`; `codex_webui` only when the link is missing | One symlink | Temp + rename, never `ln -sf` | The old link keeps working |
 | `/data/codex/androidtv`, `/data/codex/webos` | Web UI plugin inputs and same-hub bundle restore | Each member ≤ 2 MB | Written whole from size-checked requests; a same-hub restore writes each member whole (0600, folder 0700) from a bundle bounded by the 2 MiB import limit, refusing a bad member without stopping the restore | Write fails → error reply, or the member is named as skipped |
 | Files Melodious only removes: `/data/codex/ir-events.log` (pre-2.6), `/data/codex/update-backups`, `/data/rootssh/bin/*`, Harmony-NG files | The legacy cleanups | — | Removed, never written | Nothing new is written |
 
@@ -115,6 +115,101 @@ bounded number of retries.
 The two file classes that had **no enforced cap** before #575: `last-boot.log` (its trim failed
 open, and its memory was bounded by the file, not the cap) and `hub-doctor.log` (an append with no
 size check at all). Everything else in the table already carried its cap.
+
+## What runs while the hub is idle
+
+A hub with 32 MB of RAM idles with only a few MB the system can still hand out, and every process
+Melodious leaves running comes out of that. Before 2.6 each new service was started on every hub,
+whether or not the setup used it, until an idle 32 MB hub in the hub VM was killing its own
+processes for memory. So the rule is: **what the setup doesn't use doesn't run.** A service only
+some setups need starts at boot only on a hub that has such a device, and starts the moment the
+web app adds or pairs one, with no restart.
+
+| Program | When it runs | Idle RSS | What it is |
+| --- | --- | ---: | --- |
+| `offline_egress_guard.sh monitor` | Always | 852 kB | The cloud blocker's route guard, with `init.sh`'s respawn shell and its `sleep 2` |
+| `recovery_ap.sh monitor` | Always | 628 kB | Watches the reset button for Wi-Fi recovery, with its `sleep 1`. Every five minutes it also runs the flash breadcrumb's flush |
+| `codex_webui` | Always | 300 kB | The web UI and API, with its Touch sync probe child |
+| `dropbear` | Always | 208 kB | SSH: every install and update arrives over it |
+| `androidtv_service.sh` with `codex_androidtv` | Only with an Android or Google TV | About 580 to 650 kB | Network TV control. The setup has one when `/data/codex/androidtv/tvs.tsv` lists a paired TV or `DeviceList.json` has a `melodious-androidtv-*` device |
+| `webos_service.sh` with `codex_webos` | Only with an LG webOS TV | About 570 to 665 kB | Native LG TV control. The setup has one when `/data/codex/webos/tvs.tsv` lists a paired TV or `DeviceList.json` has a `melodious-webos-*` device |
+| `codex_bthid_keyboard` | Only with a Bluetooth keyboard target | 100 kB | Exact typing for the hub's Bluetooth keyboard. The setup has a target when `bthid_target` or `bthid_profile` is saved, or `bt-devices.json` has a device |
+| `codex_bt_pair_agent` | Only with a Bluetooth keyboard target | Not measured | The Bluetooth HID control daemon (same three files). The hub VM has no Bluetooth controller, so its RSS is not in any figure here |
+| `usb_eth_service.sh restart` | Only with USB Ethernet switched on | Not measured | The USB Ethernet worker (`usb_eth.conf` `ENABLED=1`) |
+| `codex_breadcrumb.sh loop` | Only when the recovery monitor is not running | 680 kB | The breadcrumb's own five-minute timer, with its `sleep 300`. The fallback: normally `recovery_ap.sh monitor` calls the flush |
+
+RSS is `VmRSS` from the Path A hub VM (`tools/hub-vm --kernel 2631`): the hub's 2.6.31 kernel has
+no `smaps`, so there is no PSS, and RSS counts pages that processes share. The stock processes
+(the engine at about 8 MB, `dbus-daemon`, `syslogd`, `hal`, `bluetoothd`, `wpa_supplicant`) are
+Logitech's and not Melodious's to gate.
+
+**How an on-demand service starts.**
+
+- **At boot**, `init.sh` starts it when the setup has such a device. The two TV service scripts
+  check the setup themselves (`androidtv_service.sh needed`), so every caller is gated: called with
+  no argument on a hub with no such TV they exit at once, and stop a copy an older release left
+  running.
+- **After an install or update**, the three installers' restart step follows the same rule, and
+  `codex_webui` starts the Bluetooth helpers only when `bt_keyboard_configured()` says so.
+- **When a device is added**, with no restart: `codex_webui` starts a TV service
+  (`androidtv_service.sh start`) on the first request that needs its daemon (looking for a TV,
+  pairing, saving, sending a test key) and when a TV device is written; it starts both Bluetooth
+  helpers when a keyboard is paired or connected, and the typing helper when text is sent. Restoring
+  a backup starts whatever the restored setup uses.
+- **The status polls start nothing.** The apps ask `/api/androidtv/status` and
+  `/api/bt-text-status` on every hub; on a hub with no such device they are answered idle
+  (`"service":"idle"`, `"state":"no_target"`).
+- **Removing the last such device does not stop its service at once.** It stops at the next boot or
+  update. Stopping it at once would race the common fix of forgetting a TV and pairing it again,
+  and the RAM matters at steady state, which the next boot reaches.
+
+**One shell instead of two.** The breadcrumb's flush used to have its own resident shell and
+`sleep 300`. The recovery monitor is awake every second anyway, so it now calls
+`codex_breadcrumb.sh flush` every 300 passes. The flush itself is unchanged, including the 32 KB
+cap and its fail-closed rule (#575); `init.sh` starts the breadcrumb's own loop only when the
+recovery monitor is not there. The cloud blocker's guard and its respawn shell are untouched.
+
+**Measured** on the hub VM, Path A kernel 2.6.31, from Hub 1's flash copy with its Android TV,
+LG webOS TV and Bluetooth keyboard setup signals removed (a hub that uses none of the three):
+settled, idle for five minutes, then three samples a minute apart. Installer-usable RAM is
+`MemFree + Inactive(file) + SReclaimable`, the sum the installers measure.
+
+| Profile | | MemFree kB | Installer-usable kB | Melodious processes, VmRSS sum kB |
+| --- | --- | --- | --- | --- |
+| `32-tight` (`mem=23M`, MemTotal 19,556 kB) | before | 1,340 / 1,020 / 868 | 3,636 / 3,512 / 3,340 | 3,488 / 3,488 / 3,488 |
+| | after | 1,368 / 1,008 / 1,356 | 3,776 / 3,760 / 3,700 | 1,560 / 1,560 / 1,560 |
+| `32-real` (`mem=33M`, MemTotal 29,676 kB) | before | 1,404 / 2,688 / 1,476 | 9,212 / 9,016 / 8,896 | 3,500 / 3,500 / 3,724 |
+| | after | 1,472 / 1,200 / 1,116 | 9,224 / 9,212 / 9,388 | 1,560 / 1,560 / 1,560 |
+| `64` (`mem=64M`, MemTotal 61,196 kB) | before | 18,740 / 18,196 / 16,460 | 38,152 / 37,996 / 37,576 | 3,500 / 3,500 / 3,720 |
+| | after | 19,428 / 19,196 / 18,188 | 38,288 / 38,328 / 38,304 | 1,560 / 1,560 / 1,560 |
+
+Three idle samples a minute apart, after five minutes idle. Melodious's own processes shrink by
+about 1.9 MB of VmRSS on every profile. Installer-usable RAM rises by less than that, about 0.2 to
+0.4 MB at 32 MB (medians), because RSS counts shared pages and the kernel hands freed pages to the
+file cache. The plainer gain is in pressure: in an earlier pair of `32-tight` runs, over one idle minute the
+kernel's reclaim scanned 19,612 pages before and 256 after, and took 281 major page faults before and 19
+after.
+
+A 30-minute idle soak at each 32 MB profile, from the moment the hub reports ready:
+
+| Profile | | OOM kills | Engine pid | Hub restarts | Longest `/var/watchdog/luaworks` gap |
+| --- | --- | --- | --- | --- | --- |
+| `32-tight` (`mem=23M`) | before | 1 (`dbus-daemon`) | unchanged | 0 | 180 s |
+| | after | 0 | unchanged | 0 | 127 s |
+| `32-real` (`mem=33M`) | before | 0 | unchanged | 0 | 123 s |
+| | after | 0 | unchanged | 0 | 127 s |
+
+The long watchdog gaps fall at the same minutes (15 and 16) in every run, before and after alike:
+that is the engine's own work at that point in the VM, where the stock watchdog daemon is absent, so
+it is not caused by this change and it is not fixed by it. On a real hub that daemon resets the hub
+after 15 s, so it belongs to the boot and long-uptime work that follows this.
+
+`tools/ci/check_idle_budget.py` (the `idle-budget` suite) keeps this table honest. It reads every
+place that starts a Melodious program on the hub (`init.sh`, the three installers' restart step,
+`codex_webui`'s start-up) and fails when one starts a program the table does not declare, when an
+on-demand program is started without its setup gate, or when the always-on rows add up to more
+than 2,000 kB. A new always-on program is a decision that costs every 32 MB hub its RSS: measure
+it on the hub VM, add its row here and in the check, and raise the budget in the same change.
 
 ## What the hub does
 

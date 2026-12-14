@@ -78,8 +78,7 @@ BASELINE = {
 # Files 2.5.0 shipped that an update leaves alone (same bytes in 2.6).
 UNCHANGED_SINCE_BASELINE = {
     "/data/codex/bin/busybox-extra", "/data/codex/bin/codex_dhcpd", "/data/codex/bin/codex_portal",
-    "/data/codex/bin/codex_usbeth", "/usr/sbin/dropbearkey", "/data/codex/androidtv_service.sh",
-    "/data/codex/webos_service.sh", "/data/codex/androidtv-input-presets.json",
+    "/data/codex/bin/codex_usbeth", "/usr/sbin/dropbearkey", "/data/codex/androidtv-input-presets.json",
 }
 
 # What runs on a hub while it updates: the files a process has open (the

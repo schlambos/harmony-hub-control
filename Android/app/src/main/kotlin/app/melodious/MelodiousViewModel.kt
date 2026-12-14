@@ -2910,6 +2910,9 @@ class MelodiousViewModel(application: Application) : AndroidViewModel(applicatio
         fun friendlyError(err: Throwable): String {
             val msg = err.message.orEmpty()
             return when {
+                // HTTP 200 rejections (e.g. sent:false) already authenticated with the hub; don't
+                // let a hub/device ID like "401" in raw reply text trigger the sign-in message.
+                err is HubApiException && err.statusCode == 200 -> msg.ifBlank { err::class.java.simpleName }
                 err is java.net.SocketTimeoutException -> "the hub didn't answer in time"
                 err is java.net.ConnectException || msg.contains("ECONNREFUSED") -> "the hub refused the connection"
                 err is java.net.UnknownHostException || err is java.net.NoRouteToHostException ->
