@@ -375,22 +375,44 @@ class BoundedCapTests(unittest.TestCase):
         self.tree = BreadcrumbTree(self.root)
 
     @staticmethod
-    def _children_peak_kb() -> int:
-        """Peak RSS (kB) over all children of this process so far."""
-        import resource
-
-        peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-        # macOS reports bytes, Linux reports kilobytes.
-        if sys.platform == "darwin":
-            peak //= 1024
-        return peak
+    def _flush_peak_kb(tree: "BreadcrumbTree") -> tuple[int, int]:
+        """Run one flush in a fresh helper process and report its children's
+        peak RSS in kB. The helper keeps the measurement honest: a test
+        process that has just written a 12 MB file would otherwise fork the
+        flush from ~15-25 MB of its own resident pages (COW at spawn), which
+        lands in RUSAGE_CHILDREN on Linux and swamps the number under test.
+        The helper's own ~10 MB floor is the price; the bound in the test
+        leaves room for it and still catches a whole-file trim."""
+        runner = (
+            "import resource, subprocess, sys\n"
+            "p = subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss\n"
+            "if sys.platform == 'darwin':\n"
+            "    peak //= 1024\n"
+            "print(peak)\n"
+            "raise SystemExit(p.returncode)\n"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", runner, SH, str(SCRIPT), "flush"],
+            env=tree.env(),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        try:
+            peak = int(out.stdout.strip() or 0)
+        except ValueError:
+            peak = 0
+        return out.returncode, peak
 
     def test_a_12_mb_log_is_cut_to_the_cap_with_bounded_memory(self):
         """The reporter's state (#575): a 12,271,616-byte last-boot.log.
-        The fixed trim streams the file through a sliding window, so the
+        The fixed trim streams the file through two counting passes, so the
         peak child memory stays bounded by the cap. On the pre-#575 script
         this fails: keep_newest and unseen read the whole file into awk
-        arrays, and a 12 MB log shows up as tens of MB of child RSS."""
+        arrays, and a 12 MB log shows up as 25 MB and more of child RSS
+        (measured: 25,504 kB on this suite's host awk; the OOM it causes on
+        a real 32 MB hub is the hub-vm replay's evidence)."""
         target = 12271616
         line = (
             "Dec 28 19:42:47.322 pimentoblue user.notice luaworks[343]: cs.c.engine [39809]: "
@@ -416,8 +438,8 @@ class BoundedCapTests(unittest.TestCase):
 
         # Nothing new to file: the flush's only job is bringing the file
         # under the cap, whatever its size.
-        done = self.tree.run("flush")
-        self.assertEqual(done.returncode, 0, done.stderr)
+        rc, peak_kb = self._flush_peak_kb(self.tree)
+        self.assertEqual(rc, 0, "the flush must succeed")
         self.assertLessEqual(
             self.tree.breadcrumb.stat().st_size,
             32768,
@@ -430,12 +452,12 @@ class BoundedCapTests(unittest.TestCase):
             "the newest lines (the marker) survive the cut",
         )
         # Bounded by the cap, not by the file: the pre-#575 awk arrays for a
-        # 12 MB log peak at 20 MB and more of child RSS (the sliding window
-        # stays at a few MB: the awk binary plus a 32 KB window).
-        peak_kb = self._children_peak_kb()
+        # 12 MB log peak at 25 MB and more of child RSS (the helper's own
+        # floor is ~10 MB; the sliding two-pass trim needs a few hundred kB
+        # on top of the awk binary).
         self.assertLessEqual(
             peak_kb,
-            16 * 1024,
+            20 * 1024,
             f"the trim's peak child memory must be bounded by the cap, not the file (peak {peak_kb} kB for a 12 MB log)",
         )
 
