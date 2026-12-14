@@ -171,6 +171,26 @@ class CodexHubRestClient(
                 if (slot > 0 && equad.isNotEmpty() && equad != "0") equad else null
             }
         }
+
+        internal fun irSendFailureMessage(result: JsonObject): String {
+            val needsPairing = result["needsPairing"] as? JsonObject
+            val kind = (needsPairing?.get("kind") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val reason = (needsPairing?.get("reason") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            when {
+                kind == "bt-keyboard" && (reason.isEmpty() || reason == "bt-not-connected") ->
+                    return "the device isn't connected over Bluetooth; check that it's on and in range, or reconnect it in Settings › Bluetooth keyboard"
+                (kind == "bluetooth" && (reason.isEmpty() || reason == "bt-not-connected")) || reason == "bt-not-connected" ->
+                    return "the device isn't connected over Bluetooth; check that it's on and in range, or pair it again from the hub's web page"
+                (kind == "ip-register" && (reason.isEmpty() || reason == "ip-reauth")) || reason == "ip-reauth" ->
+                    return "the device no longer accepts commands from this hub; pair it again from the hub's web page"
+            }
+            val reply = (result["reply"] as? JsonPrimitive)
+                ?.takeIf { it.isString }
+                ?.contentOrNull
+                ?.trim()
+                .orEmpty()
+            return reply.ifEmpty { "the hub did not send it" }
+        }
     }
 
     /**
@@ -341,6 +361,9 @@ class CodexHubRestClient(
 
     /**
      * `POST /api/ir-send`: Dispatches a single IR or Bluetooth HID command through the hub.
+     *
+     * Plain taps always answer HTTP 200 with `ok: true`; `sent: false` means the hub did not send
+     * the command (see `docs/API.md` "Send failures"), while older hubs omit `sent`.
      */
     suspend fun irSend(
         endpoint: HubEndpoint,
@@ -355,7 +378,11 @@ class CodexHubRestClient(
         )
         if (functionId != null && functionId > 0) fields["functionId"] = functionId.toString()
         if (!activityId.isNullOrBlank()) fields["activityId"] = activityId
-        postFormJson(endpoint, "/api/ir-send", fields)
+        val result = postFormJson(endpoint, "/api/ir-send", fields)
+        if ((result["sent"] as? JsonPrimitive)?.booleanOrNull == false) {
+            throw HubApiException(irSendFailureMessage(result), 200)
+        }
+        result
     }
 
     /**
