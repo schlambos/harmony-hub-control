@@ -415,38 +415,52 @@ async function readHubStatus(ssh, script, files, stages = null) {
 }
 
 /**
- * Where a set of changed files can be staged, in preference order:
- * "ram" (as before), "cache" (/cache flash, which costs the hub no memory),
- * or null when it fits nowhere.
+ * The capacity planner, line for line install_webui.py capacity_placement
+ * (and install_webui.ps1 Get-CapacityPlacement); tools/installer_contract_smoke.py
+ * runs the same vectors through all three. costs: per changed file in install
+ * order, [staged bytes, rollback bytes, bytes on /cache flash]. Returns
+ * { batches: [{ idx: [..], where: "ram" | "cache" }], refused: index | null }.
  */
-function placementFor(files, { memfreeBytes, cacheAvail, estimates, sizes }) {
-  const staged = files.reduce((n, f) => n + f.body.length, 0);
-  const rollback = files.reduce((n, f) => n + (sizes.get(f.dest) || 0), 0);
-  if (memfreeBytes >= staged + rollback + HANDOFF_BYTES + RAM_MARGIN_BYTES) return "ram";
-  if (cacheAvail !== null && (memfreeBytes === undefined || memfreeBytes >= FLASH_STAGE_RAM_MARGIN_BYTES)) {
-    const onFlash = files.reduce((n, f) => n + estimates.get(f.dest), 0) +
-      files.reduce((n, f) => n + Math.floor((estimates.get(f.dest) * (sizes.get(f.dest) || 0)) / Math.max(f.body.length, 1)), 0) +
-      HANDOFF_BYTES;
-    // Leave stock room for its own crash logs and firmware writes: a full
-    // /cache breaks the hub's own software (#460).
-    if (cacheAvail >= onFlash + flashMargin(onFlash) + CACHE_MIN_FREE_BYTES) return "cache";
-  }
-  return null;
-}
-
-/** Split the changed files into batches that each fit RAM or /cache flash. */
-function planBatches(changed, ctx) {
+function capacityPlacement(costs, ramFree, cacheAvail) {
+  const fits = (idx) => {
+    let staged = 0;
+    let rollback = 0;
+    let onCache = HANDOFF_BYTES;
+    for (const i of idx) { staged += costs[i][0]; rollback += costs[i][1]; onCache += costs[i][2]; }
+    if (ramFree >= staged + rollback + HANDOFF_BYTES + RAM_MARGIN_BYTES) return "ram";
+    if (cacheAvail !== null && ramFree >= FLASH_STAGE_RAM_MARGIN_BYTES &&
+        cacheAvail >= onCache + flashMargin(onCache) + CACHE_MIN_FREE_BYTES) return "cache";
+    return "";
+  };
+  if (!costs.length) return { batches: [], refused: null };
   const batches = [];
   let batch = [];
-  for (const f of changed) {
-    const trial = [...batch, f];
-    if (placementFor(trial, ctx)) { batch = trial; continue; }
-    if (batch.length) batches.push(batch);
-    batch = [f];
-    if (!placementFor(batch, ctx)) return null; // this one file fits nowhere
+  let where = "";
+  for (let i = 0; i < costs.length; i++) {
+    const w = fits([...batch, i]);
+    if (w) { batch = [...batch, i]; where = w; continue; }
+    if (batch.length) batches.push({ idx: batch, where });
+    const alone = fits([i]);
+    if (!alone) return { batches: [], refused: i };
+    batch = [i];
+    where = alone;
   }
-  if (batch.length) batches.push(batch);
-  return batches;
+  batches.push({ idx: batch, where });
+  return { batches, refused: null };
+}
+
+/** [staged, rollback, bytes on /cache] for one changed file. */
+function fileCosts(f, { estimates, sizes }) {
+  const old = sizes.get(f.dest) || 0;
+  const est = estimates.get(f.dest);
+  return [f.body.length, old, est + Math.floor((est * old) / Math.max(f.body.length, 1))];
+}
+
+/** Split the changed files into batches that each fit RAM or /cache flash: [{ files, where }], or null. */
+function planBatches(changed, ctx) {
+  const plan = capacityPlacement(changed.map((f) => fileCosts(f, ctx)), ctx.memfreeBytes, ctx.cacheAvail);
+  if (plan.refused !== null) return null;
+  return plan.batches.map((b) => ({ files: b.idx.map((i) => changed[i]), where: b.where }));
 }
 
 /**
@@ -596,7 +610,7 @@ async function updateHub({
       }
     }
     const ctx = { memfreeBytes: memfreeKb * 1024, cacheAvail, estimates, sizes };
-    const batches = changed.length ? planBatches(changed, ctx) : [[]];
+    const batches = changed.length ? planBatches(changed, ctx) : [{ files: [], where: "ram" }];
     if (!batches) {
       // Below the flash-stage floor the hub-side script would refuse after
       // the upload (rc4 hub-VM gate): say so plainly, before sending.
@@ -618,11 +632,10 @@ async function updateHub({
     const anyReboot = changed.some((f) => f.reboot);
 
     let rebooted = false;
-    for (const [index, batch] of batches.entries()) {
+    for (const [index, { files: batch, where: placement }] of batches.entries()) {
       const last = index === batches.length - 1;
       // A fresh staging folder per batch: its log is what the app polls for
       // this batch's RESULT, and its rollback copies belong to this batch.
-      const placement = batch.length ? placementFor(batch, ctx) : "ram";
       const stage = await makeStage(ssh, placement === "cache" ? CACHE_ROOT : RAM_ROOT);
       stages.push(stage);
       await ssh(`cat > ${stage}/hub_update.sh`, { input: script });
@@ -683,6 +696,7 @@ async function updateHub({
       const stageToken = stage.slice(stage.lastIndexOf("/") + 1);
       let result = null;
       let lastStep = "";
+      let hubLog = "";
       const deadline = Date.now() + 6 * 60 * 1000;
       while (!result && Date.now() < deadline) {
         await sleep(pollMs);
@@ -700,6 +714,7 @@ async function updateHub({
           continue; // the hub keeps going on its own; try again
         }
         const probe = parseUpdateProbe(out, stageToken);
+        if (probe.log) hubLog = probe.log;
         const step = [...probe.log.matchAll(/^STEP (\S+)/gm)].pop()?.[1];
         if (step && step !== lastStep) {
           lastStep = step;
@@ -723,7 +738,9 @@ async function updateHub({
       canRemoveStages = (result.code === "ok" && result.text === "restarted") ||
         ["refused", "nothing-changed", "rolled-back"].includes(result.code);
       if (result.code !== "ok" && result.code !== "rebooted") {
-        throw new HubUpdateError(result.text || `The hub update ended with ${result.code}.`);
+        const err = new HubUpdateError(result.text || `The hub update ended with ${result.code}.`);
+        err.hubLog = hubLog; // what hub_update.sh did, for the log and Details
+        throw err;
       }
       if (result.text === "reboot") {
         rebooted = true;
@@ -814,4 +831,4 @@ async function updateHub({
   }
 }
 
-module.exports = { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, DROPBEAR_SIZE, FLASH_PROBE, FLASH_STAGE_RAM_MARGIN_BYTES, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, flashEstimate, findHubKey, planBatches, placementFor, readHubPayload, readLocalHubZip, readZipDropbear, unzipCommand, updateHub };
+module.exports = { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, DROPBEAR_SIZE, FLASH_PROBE, FLASH_STAGE_RAM_MARGIN_BYTES, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, flashEstimate, findHubKey, capacityPlacement, planBatches, readHubPayload, readLocalHubZip, readZipDropbear, unzipCommand, updateHub };

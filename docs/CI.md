@@ -136,6 +136,12 @@ with whatever interpreter runs the suites; that keeps its file list
 honest, and the CI job above runs the same script under Python 3.10
 itself, which is the compile that counts.
 
+`payload-budget` (`tools/ci/check_payload_budget.py`) runs the installers'
+own capacity planner on this payload, upgrading 2.5.0 on the tightest hub
+Melodious supports: 32 MB of RAM and Hub 1's flash filled to 106 KB free.
+It fails a change that makes that update impossible, naming the files that
+grew most, and otherwise prints how much the payload may still grow.
+
 `sh tools/ci/run_suites.sh gateway-assets` checks that the gateway's
 `ui/assets.json` matches the served module graph and that overlays export
 the names those modules import. It uses the Python standard library, so

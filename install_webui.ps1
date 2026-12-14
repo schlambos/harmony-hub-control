@@ -165,6 +165,10 @@ $CacheStagePrefix = "/cache/codex-install-"
 # Same probe string as install_webui.py.
 $CacheOtaProbe = '[ -d /cache ] && [ -x /cache ] || exit 1; for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip /cache/ota-update-complete.zip /cache/factoryreset; do [ -e "$p" ] && echo "ota=$p"; done; :'
 $CacheMinFreeBytes = 1024 * 1024
+# A /cache stage costs no RAM, but the install itself still needs this much
+# usable RAM (shells, cp, mv, md5sum, the engine resident): same floor as
+# install_webui.py and the desktop updater (rc4 hub-VM gate).
+$CacheStageRamFloorBytes = 1024 * 1024
 $HandoffRoot = "/data/codex-backups"
 $HandoffBudgetBytes = 256 * 1024
 $HandoffKeep = 3
@@ -1207,8 +1211,15 @@ function Prompt-IfMissing([string]$Value, [string]$Label, [switch]$Required) {
     return $v
 }
 
+function Get-UserHome() {
+    # USERPROFILE on Windows; HOME where pwsh runs on macOS and Linux.
+    if ($env:USERPROFILE) { return $env:USERPROFILE }
+    return $env:HOME
+}
+
 function Resolve-DefaultKeyPath() {
-    $userHome = $env:USERPROFILE
+    $userHome = Get-UserHome
+    if (-not $userHome) { return $null }
     $sshDir = Join-Path $userHome ".ssh"
     if (-not (Test-Path -LiteralPath $sshDir)) { return $null }
     $keys = Get-ChildItem -LiteralPath $sshDir -Filter "harmony_owner_*" -File |
@@ -1225,7 +1236,7 @@ function Test-HubId([string]$Value) {
 function Get-KnownHubsByHost {
     # Host -> Hub ID for every hub the root tool has handed off on this machine.
     $found = @{}
-    $knownPath = Join-Path $env:USERPROFILE ".harmony-hub\known_hubs.json"
+    $knownPath = Join-Path (Join-Path ([string](Get-UserHome)) ".harmony-hub") "known_hubs.json"
     try {
         $known = Get-Content -LiteralPath $knownPath -Raw | ConvertFrom-Json
         foreach ($prop in $known.PSObject.Properties) {
@@ -1235,7 +1246,7 @@ function Get-KnownHubsByHost {
             }
         }
     } catch {}
-    $lastPath = Join-Path $env:USERPROFILE ".harmony-hub\last_root.json"
+    $lastPath = Join-Path (Join-Path ([string](Get-UserHome)) ".harmony-hub") "last_root.json"
     try {
         $last = Get-Content -LiteralPath $lastPath -Raw | ConvertFrom-Json
         $id = [string]$last.hub_id
@@ -1250,10 +1261,10 @@ function Resolve-SavedHubId([string]$HubHost) {
     # harmony_hub_id.txt hold whichever hub was rooted last, with no host and no
     # hub identity, so a second hub set up from the same machine inherited the
     # first hub's ID (#428). They are never read here.
-    $userRoot = $env:USERPROFILE
+    $userRoot = [string](Get-UserHome)
     $candidatePaths = @(
-        (Join-Path $userRoot ".harmony-hub\known_hubs.json"),
-        (Join-Path $userRoot ".harmony-hub\last_root.json")
+        (Join-Path (Join-Path $userRoot ".harmony-hub") "known_hubs.json"),
+        (Join-Path (Join-Path $userRoot ".harmony-hub") "last_root.json")
     )
     foreach ($path in $candidatePaths) {
         if (-not (Test-Path -LiteralPath $path)) { continue }
@@ -1357,7 +1368,7 @@ function Update-KnownHubsForReportedHubId {
     )
     $staleHosts = @($KnownHubs.Keys | Where-Object { ($KnownHubs[$_] -eq $HubId) -and ($_ -ne $HubHost) } | Sort-Object)
     if ($staleHosts.Count -eq 0) { return }
-    $configDir = Join-Path $env:USERPROFILE ".harmony-hub"
+    $configDir = Join-Path ([string](Get-UserHome)) ".harmony-hub"
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     try {
         $knownPath = Join-Path $configDir "known_hubs.json"
@@ -1438,7 +1449,10 @@ function Quote-ProcessArg([string]$Arg) {
 }
 
 function Remote-Quote([string]$Value) {
-    return "'" + ($Value -replace "'", "'`"`"'`"'") + "'"
+    # POSIX single quotes, as Python's shlex.quote: a ' inside becomes '\''.
+    # (It used to become '""'"', which no shell reads as a quote: the
+    # Harmony-NG restore script, the one value with a quote in it, broke.)
+    return "'" + $Value.Replace("'", "'\''") + "'"
 }
 
 function Get-SshArgs() {
@@ -1724,6 +1738,10 @@ $CacheNote = ""
 $CacheOtaNote = ""
 $CacheSpaceNote = ""
 $PlacementShortfall = 0
+# #453 batches: @{ Cands; Where } each; the one installing now, and its index.
+$Batches = @()
+$CurrentBatch = $null
+$BatchIndex = 0
 $PlacementReason = ""
 $Verdict = $VerdictValidation
 $VerdictReasons = [System.Collections.ArrayList]::new()
@@ -2174,6 +2192,20 @@ function New-StagingTree() {
     Info "mode=0700 owner-only volatile staging; deleted before exit unless rollback needs it"
 }
 
+function Clear-StaleCacheStages() {
+    # Remove /cache staging trees an earlier, crashed install left behind
+    # (install_webui.py sweep_cache_stages; same command). Only this
+    # installer's own /cache/codex-install-<hex> folders, by exact name
+    # shape; nothing else on /cache is ever touched.
+    $cmd = 'for d in /cache/codex-install-*; do [ -d "$d" ] || continue; case "$d" in /cache/codex-install-*) ;; *) continue ;; esac; case "${d#/cache/codex-install-}" in ""|*[!a-z0-9]*) continue ;; esac; rm -rf "$d" && echo "swept=$d"; done; :'
+    $r = Invoke-RemoteRc $cmd $null 60000
+    if ($r.Code -ne 0) { return }
+    foreach ($line in ($r.Out -split "`n")) {
+        $line = $line.Trim()
+        if ($line.StartsWith("swept=")) { KV "cache_stage_swept=$($line.Substring(6))" }
+    }
+}
+
 function New-CacheStagingTree() {
     # The same private 0700 tree on /cache flash, for a RAM-short hub (#453).
     Step "Creating private staging tree on flash (/cache)"
@@ -2259,36 +2291,68 @@ function Get-PlacementCosts($Cands) {
     return @($staged, $rollback, $cache)
 }
 
-function Test-FitsRam([long]$Staged, [long]$Rollback) {
-    return $RamFreeBytes -ge ($Staged + $Rollback + $HandoffBudgetBytes + $RamMarginBytes)
-}
-
-function Test-FitsCache([long]$CacheBytes) {
-    if ($null -eq $CacheAvail) { return $false }
-    # Keep stock's reserve free: a full /cache breaks its crash logs and
-    # firmware download, so staging may never fill the partition (#460).
-    return $CacheAvail -ge ($CacheBytes + (Get-FlashMargin $CacheBytes) + $CacheMinFreeBytes)
+function Get-CapacityPlacement($Costs, [long]$RamFree, $CacheAvail) {
+    # The capacity planner, line for line install_webui.py capacity_placement
+    # (and desktop/src/hub-update.js capacityPlacement): $Costs is one
+    # @(staged, rollback, bytes on /cache) per changed file in install order.
+    # Returns @{ Batches = @(@{ Idx = @(...); Where = "ram"|"cache" }...);
+    # Refused = index of a file that fits nowhere, or -1 }.
+    $fits = {
+        param($Idx)
+        $staged = [long]0; $rollback = [long]0; $onCache = [long]$HandoffBudgetBytes
+        foreach ($i in $Idx) { $staged += [long]$Costs[$i][0]; $rollback += [long]$Costs[$i][1]; $onCache += [long]$Costs[$i][2] }
+        if ($RamFree -ge ($staged + $rollback + $HandoffBudgetBytes + $RamMarginBytes)) { return "ram" }
+        if (($null -ne $CacheAvail) -and ($RamFree -ge $CacheStageRamFloorBytes) -and
+            ([long]$CacheAvail -ge ($onCache + (Get-FlashMargin $onCache) + $CacheMinFreeBytes))) { return "cache" }
+        return ""
+    }
+    $batches = [System.Collections.ArrayList]::new()
+    if ($Costs.Count -eq 0) { return @{ Batches = @(); Refused = -1 } }
+    $batch = @(); $where = ""
+    for ($i = 0; $i -lt $Costs.Count; $i++) {
+        $w = & $fits (@($batch) + $i)
+        if ($w) { $batch = @($batch) + $i; $where = $w; continue }
+        if ($batch.Count -gt 0) { $batches.Add(@{ Idx = @($batch); Where = $where }) | Out-Null }
+        $w = & $fits @($i)
+        if (-not $w) { return @{ Batches = @(); Refused = $i } }
+        $batch = @($i); $where = $w
+    }
+    $batches.Add(@{ Idx = @($batch); Where = $where }) | Out-Null
+    return @{ Batches = @($batches); Refused = -1 }
 }
 
 function Set-Placement() {
-    # Where the candidates and the rollback copies are staged (#453): RAM as
-    # before, else /cache flash, which costs the hub no memory at all. A file
-    # that fits nowhere is refused here, before anything is written. (The
-    # PowerShell installer does not batch: it refuses instead.)
+    # Where the candidates and the rollback copies are staged (#453):
+    # Get-CapacityPlacement decides, the same planner as the other two
+    # installers: RAM, else /cache flash, else batches that each fit one of
+    # those. A file that fits nowhere is refused here, before anything is
+    # written.
     $script:PlacementShortfall = 0
     $script:PlacementReason = ""
+    $script:Batches = @()
+    $script:StagePlacement = "ram"
     $active = @(Get-ActiveCandidates)
-    if ($active.Count -eq 0) { $script:StagePlacement = "ram"; return }
-    $costs = Get-PlacementCosts $active
-    $staged = $costs[0]; $rollback = $costs[1]; $cache = $costs[2]
-    if (Test-FitsRam $staged $rollback) { $script:StagePlacement = "ram"; return }
-    if (Test-FitsCache ($cache + $HandoffBudgetBytes)) { $script:StagePlacement = "cache"; return }
-    $ramNeed = $staged + $rollback + $HandoffBudgetBytes + $RamMarginBytes
-    $cacheNeed = $cache + $HandoffBudgetBytes + (Get-FlashMargin ($cache + $HandoffBudgetBytes))
-    $script:PlacementShortfall = [Math]::Max(1, $ramNeed - $RamFreeBytes)
-    $cacheFree = "unknown"
-    if ($null -ne $CacheAvail) { $cacheFree = "$CacheAvail" }
-    $script:PlacementReason = "this update needs $ramNeed bytes of RAM ($staged staged + $rollback rollback + $HandoffBudgetBytes handoff + $RamMarginBytes margin; $RamFreeBytes usable) or $cacheNeed bytes of /cache flash ($cacheFree free)"
+    if ($active.Count -eq 0) { return }
+    $costs = @()
+    foreach ($cand in $active) { $costs += ,@(Get-PlacementCosts @($cand)) }
+    $plan = Get-CapacityPlacement $costs $RamFreeBytes $CacheAvail
+    if ($plan.Refused -ge 0) {
+        $cand = $active[$plan.Refused]
+        $staged = $costs[$plan.Refused][0]; $rollback = $costs[$plan.Refused][1]; $cache = $costs[$plan.Refused][2]
+        $ramNeed = $staged + $rollback + $HandoffBudgetBytes + $RamMarginBytes
+        $cacheNeed = $cache + $HandoffBudgetBytes + (Get-FlashMargin ($cache + $HandoffBudgetBytes))
+        $script:PlacementShortfall = [Math]::Max(1, $ramNeed - $RamFreeBytes)
+        $cacheFree = "unknown"
+        if ($null -ne $CacheAvail) { $cacheFree = "$CacheAvail" }
+        $floor = ""
+        if (($null -ne $CacheAvail) -and ($RamFreeBytes -lt $CacheStageRamFloorBytes)) { $floor = "; even a /cache stage needs $CacheStageRamFloorBytes bytes of RAM left for the install" }
+        $script:PlacementReason = "$($cand.Dest) alone needs $ramNeed bytes of RAM ($staged staged + $rollback rollback + $HandoffBudgetBytes handoff + $RamMarginBytes margin; $RamFreeBytes usable) or $cacheNeed bytes of /cache flash ($cacheFree free)$floor"
+        return
+    }
+    $list = @()
+    foreach ($b in $plan.Batches) { $list += ,@{ Cands = @($b.Idx | ForEach-Object { $active[$_] }); Where = $b.Where } }
+    $script:Batches = $list
+    $script:StagePlacement = $list[0].Where
 }
 
 function Send-CandidatesToStage() {
@@ -2977,6 +3041,10 @@ function Get-LeftoverCredit() {
 }
 
 function Get-ActiveCandidates() {
+    # While a batch installs (#453: a hub that can't hold the whole update
+    # at once), only that batch's files: staging, rollback copies, the
+    # install and its verification all work on it, as install_webui.py does.
+    if ($null -ne $script:CurrentBatch) { return @($script:CurrentBatch) }
     return @($Candidates | Where-Object { $_.Action -in @("replace", "create") })
 }
 
@@ -3034,17 +3102,57 @@ function Build-Plans() {
     Set-InstallPlan $copies $handoff
 }
 
-function Set-SequentialPlan([long]$AvailAtStart) {
-    # Greedy tier assignment for the one-file-at-a-time install, like
-    # install_webui.py: tier 1 writes the .codex-new beside the live file;
-    # tier 2 (replaces only) frees the old copy first (verified RAM
-    # rollback exists). Sets $SeqFits, $SeqTier2, $SeqRequired.
-    $script:SeqFits = $true
-    $script:SeqTier2 = @()
-    $script:SeqRequired = [long]0
-    $cursor = [long]$AvailAtStart
+function Test-HeldBinary([string]$Dest) {
+    # A held-open file whose old copy may be freed first (tier 2) by stopping
+    # its program: a binary in /data/codex/bin (install_webui.py held_binary).
+    return $Dest.StartsWith("$BinDir/")
+}
+
+function Get-SequentialFlashPlan($Steps, [long]$Avail) {
+    # The one-file-at-a-time flash forecast, line for line install_webui.py
+    # sequential_flash_plan (and hub_update.sh's flash_short awk). $Steps is
+    # one @(new flash, old flash, held, replace, stoppable) per changed file.
+    # Returns @{ Fits; Tier2 = step indexes; Required }.
+    $cursor = [long]$Avail
     $netBefore = [long]0
-    foreach ($cand in (Get-ActiveCandidates)) {
+    $required = [long]0
+    $fits = $true
+    $tier2 = @()
+    for ($i = 0; $i -lt $Steps.Count; $i++) {
+        $newCost = [long]$Steps[$i][0]; $oldFlash = [long]$Steps[$i][1]
+        $held = [bool]$Steps[$i][2]; $replace = [bool]$Steps[$i][3]; $stoppable = [bool]$Steps[$i][4]
+        if ($newCost -eq 0) { $cursor += $oldFlash; $netBefore += $oldFlash; continue }
+        $need1 = $newCost + (Get-FlashMargin $newCost)
+        $need2 = $need1
+        if ($replace) { $need2 = [Math]::Max(0, $newCost - $oldFlash) + (Get-FlashMargin $newCost) }
+        $credit = $oldFlash
+        if ($held -and $stoppable -and $replace -and $cursor -ge $need2) {
+            $tier2 += $i
+            $need = $need2
+        } elseif ($cursor -ge $need1) {
+            $need = $need1
+            if ($held) { $credit = 0 }
+        } elseif ($replace -and $cursor -ge $need2) {
+            $tier2 += $i
+            $need = $need2
+        } else {
+            $fits = $false
+            $need = $need2
+            if ($replace) { $tier2 += $i }
+        }
+        $required = [Math]::Max($required, $need - $netBefore)
+        $netBefore += $credit - $newCost
+        $cursor += $credit - $newCost
+    }
+    return @{ Fits = $fits; Tier2 = @($tier2); Required = [long]$required }
+}
+
+function Set-SequentialPlan([long]$AvailAtStart) {
+    # Tier assignment for the one-file-at-a-time install (Get-SequentialFlashPlan
+    # decides, as install_webui.py). Sets $SeqFits, $SeqTier2, $SeqRequired.
+    $active = @(Get-ActiveCandidates)
+    $steps = @()
+    foreach ($cand in $active) {
         $newCost = [long]0
         if (-not $cand.LinkSource) { $newCost = [long]$cand.FlashBytes }
         $oldFlash = [long]0
@@ -3052,30 +3160,13 @@ function Set-SequentialPlan([long]$AvailAtStart) {
             $old = [long]$Probe[$cand.Dest]["size"]
             $oldFlash = [long][Math]::Floor($cand.FlashBytes * $old / [Math]::Max($cand.Bytes, 1))
         }
-        if ($newCost -eq 0) { $cursor += $oldFlash; $netBefore += $oldFlash; continue }
-        $need1 = $newCost + (Get-FlashMargin $newCost)
-        $tier2Ok = ($cand.Action -eq "replace")
-        $need2 = $need1
-        if ($tier2Ok) { $need2 = [Math]::Max(0, $newCost - $oldFlash) + (Get-FlashMargin $newCost) }
-        # A replaced file a running process has open keeps its old copy's
-        # flash after a tier-1 rename, until that process stops: no credit
-        # there (see install_webui.py). Tier 2 stops it and gets the credit.
-        $credit = $oldFlash
-        if ($cursor -ge $need1) {
-            $need = $need1
-            if ($HeldOpenPaths -ccontains $cand.Dest) { $credit = 0 }
-        } elseif ($tier2Ok -and $cursor -ge $need2) {
-            $script:SeqTier2 += $cand.Dest
-            $need = $need2
-        } else {
-            $script:SeqFits = $false
-            $need = $need2
-            if ($tier2Ok) { $script:SeqTier2 += $cand.Dest }
-        }
-        $script:SeqRequired = [Math]::Max($SeqRequired, $need - $netBefore)
-        $netBefore += $credit - $newCost
-        $cursor += $credit - $newCost
+        $held = ($cand.Action -eq "replace") -and ($HeldOpenPaths -ccontains $cand.Dest)
+        $steps += ,@($newCost, $oldFlash, $held, ($cand.Action -eq "replace"), (Test-HeldBinary $cand.Dest))
     }
+    $plan = Get-SequentialFlashPlan $steps $AvailAtStart
+    $script:SeqFits = $plan.Fits
+    $script:SeqTier2 = @($plan.Tier2 | ForEach-Object { $active[$_].Dest })
+    $script:SeqRequired = $plan.Required
 }
 
 function Set-InstallPlan([long]$Copies, [long]$HandoffFlash) {
@@ -3192,6 +3283,13 @@ function Set-Verdict() {
     if ($PlacementShortfall -gt 0) {
         $script:Verdict = $VerdictRollbackCapacity
         $VerdictReasons.Add($PlacementReason) | Out-Null
+    } elseif (($null -eq $FlashAvail) -and ((Get-ActiveCandidates).Count -gt 0) -and -not $SkipFlashCheck) {
+        # A probe that can't answer is not a measurement (see install_webui.py).
+        $script:Verdict = $VerdictCapacity
+        $script:CapacityStage = "unmeasured"
+        $note = $FlashNote
+        if (-not $note) { $note = "no answer" }
+        $VerdictReasons.Add("free flash on $FlashPath could not be measured ($note)") | Out-Null
     } elseif ((Get-FlashShortfall $credit) -gt 0 -and -not $SkipFlashCheck) {
         $script:Verdict = $VerdictCapacity
         $script:CapacityStage = "preflight"
@@ -3268,6 +3366,7 @@ function Show-PreflightReport() {
     if ($null -ne $CacheAvail) { $cacheFree = "$CacheAvail" }
     KV "cache_free_bytes=$cacheFree"
     KV "stage_placement=$StagePlacement"
+    KV "batch_count=$($Batches.Count)"
     if ($PlacementShortfall -gt 0) { KV "placement_shortfall_bytes=$PlacementShortfall" }
     KV "ram_required_bytes=$RamRequiredBytes"
     KV "flash_required_bytes=$FlashRequired"
@@ -3293,6 +3392,10 @@ function Show-PreflightReport() {
     if ($StagePlacement -eq "cache") {
         $costs = Get-PlacementCosts @(Get-ActiveCandidates)
         Info "$(Get-PlainText 'ram_short_staging') ($($costs[0] + $costs[1] + $HandoffBudgetBytes + $RamMarginBytes) bytes needed, $RamFreeBytes usable; $(Format-KB $CacheAvail) free of $(Format-KB $CacheTotal))."
+    } elseif ($Batches.Count -gt 1) {
+        $cacheShown = "unknown"
+        if ($null -ne $CacheAvail) { $cacheShown = Format-KB $CacheAvail }
+        Info "$(Get-PlainText 'batch_install') Neither RAM ($RamFreeBytes usable) nor /cache flash ($cacheShown free) can hold all $((Get-ActiveCandidates).Count) changed files at once, so the install runs in $($Batches.Count) batches. Each batch is staged, installed and verified on its own, with its own verified rollback copies; a batch that fails rolls back only that batch."
     }
     if ($null -eq $CacheAvail -and $CacheNote) {
         Info "/cache could not be measured ($CacheNote); staging stays in RAM."
@@ -3395,6 +3498,11 @@ function Show-Verdict() {
         } else {
             Info "Persistent install may proceed after this report ($NewSuffix copies, then same-directory renames)."
         }
+    } elseif ($Verdict -eq $VerdictCapacity -and $CapacityStage -eq "unmeasured") {
+        $note = $FlashNote
+        if (-not $note) { $note = "no answer" }
+        Info "BLOCKED_CAPACITY - the installer couldn't measure the hub's free flash ($note), so it can't tell whether the update fits. Nothing was installed."
+        Info "Restart the hub and run the installer again. If it still can't measure, pass -SkipFlashCheck to install anyway: the install then stops and goes back to the previous software if flash fills up."
     } elseif ($Verdict -eq $VerdictCapacity -and $CapacityStage -eq "preflight") {
         $free = [long]0
         if ($null -ne $FlashAvail) { $free = $FlashAvail }
@@ -3778,10 +3886,13 @@ function Install-FilesSequentially() {
         $need1 = [long]0
         if ($newCost -gt 0) { $need1 = $newCost + (Get-FlashMargin $newCost) }
         $avail = Measure-StepFlash $need1
+        # A running binary the plan frees first goes tier 2 whatever the
+        # measurement says, as forecast (install_webui.py).
+        $plannedStop = $replace -and ($Tier2Dests -ccontains $cand.Dest) -and ($HeldOpenPaths -ccontains $cand.Dest) -and (Test-HeldBinary $cand.Dest)
         if ($null -eq $avail) {
             $tier2 = ($Tier2Dests -ccontains $cand.Dest)
         } else {
-            $tier2 = ($replace -and ($avail -lt $need1))
+            $tier2 = ($replace -and (($avail -lt $need1) -or $plannedStop))
             $tierShown = 1
             if ($tier2) { $tierShown = 2 }
             KV "step_flash dest=$($cand.Dest) free=$avail need=$need1 tier=$tierShown"
@@ -3903,6 +4014,9 @@ function Restore-ChangedItem($Item) {
 function Invoke-Rollback([string]$Trigger) {
     Step "Rolling back changed paths"
     Info "trigger: $Trigger"
+    if ($Batches.Count -gt 1) {
+        Info "Only batch $($BatchIndex + 1) of $($Batches.Count) is rolled back; the batches before it were installed and verified and stay as they are."
+    }
     $incomplete = $false
     foreach ($path in @(Remove-NewCopies)) {
         $incomplete = $true
@@ -3959,6 +4073,20 @@ function Invoke-Rollback([string]$Trigger) {
     }
     Info "rollback verified: all changed paths restored"
     Remove-StagingTree
+}
+
+function Remove-BatchStaging() {
+    # Free a verified batch's staged files and rollback copies (#453).
+    if ($WorkRoot -and $WorkRoot -cne $Stage) {
+        $r = Invoke-RemoteRc ("rm -rf " + (Remote-Quote $WorkRoot)) $null 60000
+        if ($r.Code -ne 0) { Info "warning: could not remove the /cache staging tree ${WorkRoot}: $($r.Out.Trim())" } else { KV "staging_removed=$WorkRoot" }
+        $script:WorkRoot = $Stage
+        return
+    }
+    $paths = @()
+    foreach ($cand in @(Get-ActiveCandidates)) { if ($cand.StagedName) { $paths += (Remote-Quote "$WorkRoot/$($cand.StagedName)") } }
+    foreach ($item in $Changed) { if ($item.Rb) { $paths += (Remote-Quote $item.Rb) } }
+    if ($paths.Count -gt 0) { Invoke-RemoteRc ("rm -f " + ($paths -join " ")) $null 60000 | Out-Null }
 }
 
 function Remove-StagingTree() {
@@ -4533,6 +4661,7 @@ trap {
 }
 
 Get-HarmonyNgLeftovers
+Clear-StaleCacheStages
 New-StagingTree
 Send-FlashHelper
 
@@ -4607,26 +4736,43 @@ if ((Get-ActiveCandidates).Count -eq 0) {
 
 if (-not $NoApplyCloudRestart) { Read-LoadedModules }
 try {
-    # #453: the candidates and the rollback copies go to the placement the
-    # preflight chose: RAM, or /cache flash on a hub that has no room for them.
-    if ($StagePlacement -eq "cache") { New-CacheStagingTree } else { $script:WorkRoot = $Stage }
-    Send-CandidatesToStage
-    Test-StagedMd5
-    Add-RollbackCopies
-    if ($InstallMode -eq "sequential" -and -not $HandoffOnFlash) {
-        New-HandoffRam
-    } else {
-        New-HandoffBackup
-        Invoke-HandoffPrune
-    }
     Ensure-ParentDirs
-    if ($InstallMode -eq "sequential") {
-        Install-FilesSequentially
-    } else {
-        Write-NewCopies
-        Install-Sequence
+    # #453: the candidates and the rollback copies go to the placement the
+    # preflight chose: RAM, or /cache flash on a hub that has no room for
+    # them, or batches that each fit one of those, each staged, installed
+    # and verified on its own (as install_webui.py).
+    for ($bi = 0; $bi -lt $Batches.Count; $bi++) {
+        $script:BatchIndex = $bi
+        $script:CurrentBatch = @($Batches[$bi].Cands)
+        $Changed.Clear()
+        $NewCopies.Clear()
+        if ($Batches[$bi].Where -eq "cache") { New-CacheStagingTree } else { $script:WorkRoot = $Stage; $script:StagePlacement = "ram" }
+        if ($Batches.Count -gt 1) { Step "Batch $($bi + 1) of $($Batches.Count) ($($CurrentBatch.Count) file(s), staged on $($Batches[$bi].Where))" }
+        Send-CandidatesToStage
+        Test-StagedMd5
+        Add-RollbackCopies
+        if ($bi -eq 0) {
+            # The handoff backup is taken once, after the first batch has
+            # been verified on the hub and before anything is installed.
+            if ($InstallMode -eq "sequential" -and -not $HandoffOnFlash) {
+                New-HandoffRam
+            } else {
+                New-HandoffBackup
+                Invoke-HandoffPrune
+            }
+        }
+        if ($InstallMode -eq "sequential") {
+            Install-FilesSequentially
+        } else {
+            Write-NewCopies
+            Install-Sequence
+        }
+        Test-Installed
+        if ($bi -lt $Batches.Count - 1) { Remove-BatchStaging }
     }
-    Test-Installed
+    # The last batch keeps its rollback copies until wiring and the smoke
+    # test pass; everything after this works on the whole install again.
+    $script:CurrentBatch = $null
     if ($InstallMode -eq "sequential" -and -not $HandoffOnFlash) { Save-RamHandoff }
 } catch [CapacityAbort] {
     $script:Verdict = $VerdictCapacity
