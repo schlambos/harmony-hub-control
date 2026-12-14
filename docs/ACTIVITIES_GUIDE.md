@@ -166,7 +166,7 @@ them, so they stay off the Touch and Elite.
 3. Repeat for **OK**, arrows, Back, Menu, Guide, play/pause and any other
    controls you use. A row saying **Not set** needs an assignment only if
    you want to use it.
-4. On Android, the wizard picker has **Press** and **Hold** tabs. The
+4. On Android, the wizard picker has **Press** and **Hold** chips. The
    press-behavior choices below (Standard, One-shot) are Web/Desktop only,
    including the hub's Web UI on your Android phone.
 
@@ -178,8 +178,9 @@ them, so they stay off the Touch and Elite.
 3. The picker stays open, so you can check both tabs. Press **Done** to
    close it. This remains a draft until **Save activity**.
 
-On Android, set the press first, then reopen the key: its **Hold** tab
-is available once the key has a press. The sheet closes after each pick.
+On Android, picking the first press for a key keeps the sheet open, so
+you can pick the **Hold** chip straight away. After that, picking closes
+the sheet.
 
 ![Guide button's Hold tab with a search for Home](screenshots/guides/wizard-hold-1280.png)
 
