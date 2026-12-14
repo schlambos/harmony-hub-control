@@ -121,8 +121,16 @@ Three suites guard where Melodious logs and how `base64_decode_text` behaves:
   `payload/scripts/codex_breadcrumb.sh` against a scratch root and checks the
   first-boot migration (old flash logs folded in and deleted, a second boot
   does nothing), that an idle hub writes the file once per boot and never
-  again, that a simulated hour of IR sends and state polls adds no write, and
-  that the file never exceeds 32 KiB with the newest lines kept.
+  again, that a simulated hour of IR sends and state polls adds no write,
+  and that the file never exceeds 32 KiB with the newest lines kept — plus
+  the #575 rules: a 12 MB log is cut to the cap by a trim whose memory is
+  bounded by the cap, not the file, and when the size cannot be read
+  nothing at all is appended (fail closed).
+- `flash-writers` (`tools/ci/check_flash_writers.py`): every path Melodious
+  writes to `/data` or `/cache` must have a declared cap and enforcer in the
+  check's registry (the machine-checked copy of the table in
+  docs/ARCHITECTURE.md, "Files Melodious writes to hub flash"); a new flash
+  writer without an entry fails (#575).
 - `base64-ubsan` (`tools/webui-security-test/test_base64.c`): the decoder is
   built with ASan and UBSan fully on and `-fno-sanitize-recover=all`, so the
   signed left-shift this suite exists to catch fails the run.

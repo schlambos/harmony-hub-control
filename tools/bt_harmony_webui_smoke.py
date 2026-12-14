@@ -15,6 +15,7 @@ Usage: python3 tools/bt_harmony_webui_smoke.py [CC]
 """
 
 import fcntl
+import importlib.util
 import json
 import os
 import re
@@ -586,6 +587,55 @@ print('{"id":1,"code":200}')
                   any(name.startswith("settings_") for name in os.listdir(backup_dir)),
                   "device saves must back up into the harness's own RESOURCE_BACKUP_DIR: %r" %
                   (os.listdir(backup_dir) if os.path.isdir(backup_dir) else None))
+
+            # --- #574: the /api/bt-call report path over the in-process hal
+            # client. A faithful stub of stock hal's LTCP server (its parser
+            # only accepts unpadded request streams from the second request
+            # on a connection) listens on 127.0.0.1:16716, so the in-process
+            # client -- not the codex_hal_ltcp fallback -- carries the press.
+            hal_module = importlib.util.spec_from_file_location(
+                "test_hub_clients",
+                os.path.join(ROOT, "tools/hub-client-test/test_hub_clients.py"))
+            hal = importlib.util.module_from_spec(hal_module)
+            hal_module.loader.exec_module(hal)
+            report_body = ("action=report&type=btkeyboard&bdaddr=AA:BB:CC:DD:EE:FF"
+                            "&code=directionup&gapMs=15")
+            for connected in (True, False):
+                stub = hal.FaithfulHalServer(status_connected=connected)
+                stub.start()
+                stub.ready.wait(2)
+                try:
+                    res = subprocess.run([exe, "bt-report", report_body], capture_output=True,
+                                         text=True, check=True, env=env).stdout.splitlines()
+                finally:
+                    stub.stop()
+                status = next((l for l in res if l.startswith("bt-report-status ")), "")
+                body = " ".join(l for l in res if l.startswith("bt-report-body "))
+                if connected:
+                    check("HTTP/1.1 200 OK" in status and '"ok":true' in body and
+                          '"nativeCode":200' in body,
+                          "a report must go out when hal says the HID link is up: %r %r" % (status, body))
+                    check(stub.accepted == 1 and
+                          [cmd for cmd, _ in stub.cmd_bodies()] ==
+                          ["bthid.status", "bthid.report", "bthid.status", "bthid.report"],
+                          "one connection, byte-exact gate+press+gate+release: %r" % (stub.cmd_bodies(),))
+                    check([r.hex() for r in stub.reports] ==
+                          ["a1010000520000000000", "a1010000000000000000"],
+                          "hal must put the press and the release on the radio: %r" %
+                          ([r.hex() for r in stub.reports],))
+                    check(all(not events for _, events in stub.cmd_bodies()) and
+                          stub.deaths == [4],
+                          "hal's parser may not see frame padding or garbled requests: %r" %
+                          (stub.cmd_bodies(),))
+                else:
+                    check("HTTP/1.1 502 Bad Gateway" in status and '"connected":false' in body,
+                          "a refused report must answer 502 with connected:false: %r %r" % (status, body))
+                    check("native HID link" in body and "not connected" in body,
+                          "a refused report must say the real reason, not a generic failure: %r" % body)
+                    check(stub.reports == [] and
+                          [cmd for cmd, _ in stub.cmd_bodies()] == ["bthid.status"],
+                          "the gate must send no report when hal reports the link down: %r" %
+                          (stub.cmd_bodies(),))
         finally:
             fifo_stop.set()
             reader_thread.join(timeout=1.0)

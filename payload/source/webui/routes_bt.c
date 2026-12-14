@@ -2150,6 +2150,16 @@ void render_bluetooth_call_json(int fd, const struct request *req) {
             "%s did not answer within its time limit; the Bluetooth command was abandoned", cmd_name);
         append_reply_note(reply, sizeof(reply), "timed out: the command was killed, the hub is still serving");
         log_bt_route("timeout", action, type, bdaddr, cmd_name);
+    } else if (command_rc == RUN_CMD_REFUSED) {
+        /* The native HID gate refused: hal's own status did not report the
+           target connected.  The Bluetooth link can be up while hal's HID
+           state is not (a hal restart, a dropped interrupt channel), so say
+           the reason instead of the generic failure (#574). */
+        command_rc = -1;
+        snprintf(error, sizeof(error),
+            "Harmony's native HID link to %s is not connected; no report was sent. "
+            "Connect the target again, then retry", bdaddr[0] ? bdaddr : "the target");
+        log_bt_route("refused", action, type, bdaddr, cmd_name);
     } else if (command_rc == 0 && native_code != 200) {
         command_rc = -1;
         snprintf(error, sizeof(error), "Harmony HAL rejected %s (native code %d)", cmd_name, native_code);

@@ -353,6 +353,39 @@ d=/pkg/moosehead; if [ -d "$d" ] && [ ! -L "$d" ]; then set -- "$d"; while [ $# 
 $RootToolDropbearRemove = @'
 if [ -x /data/codex/bin/dropbear ] && grep /data/codex/bin/dropbear /usr/sbin/dropbear >/dev/null; then rm -f /data/rootssh/bin/dropbearmulti /data/rootssh/bin/dropbear /data/rootssh/bin/dropbearkey && echo removed; fi
 '@
+# #575: trim an oversized /data/codex/last-boot.log as this installer's first
+# hub command, before flash is measured. rc1's breadcrumb never trimmed, so
+# hubs updating from it arrive with a multi-MB log that filled /data; the hub
+# measures "almost no flash" while most of it is this junk. Self-contained
+# (an rc1 hub's own script still has the wc bug), stock applets only, memory
+# bounded by the cap (two counting passes, no arrays: the whole file is never
+# held in memory), and it works on a completely full /data: when the rewrite
+# is refused, the kept tail is already in RAM, the oversized original is
+# removed and only the tail is written back.
+# Same command as TRIM_BREADCRUMB_COMMAND in install_webui.py and
+# trim_breadcrumb_log in desktop/src/hub-update/hub_update.sh.
+$TrimBreadcrumbCommand = @'
+f=/data/codex/last-boot.log
+[ -f "$f" ] || exit 0
+n=$(ls -l "$f" 2>/dev/null | awk '{print $5}')
+case "$n" in ''|*[!0-9]*) exit 0 ;; esac
+[ "$n" -le 32768 ] && exit 0
+t=/var/volatile/codex-breadcrumb.keep
+awk -v max=32768 'FNR == NR { total += length($0) + 1; next }
+  { bytes = length($0) + 1; cum += bytes
+    if (!started && cum - bytes >= total - max) started = 1
+    if (started) print }' "$f" "$f" > "$t" 2>/dev/null || exit 0
+if ! cat "$t" > "$f" 2>/dev/null; then
+  [ "$n" -gt 262144 ] || exit 0
+  rm -f "$f" || exit 0
+  cat "$t" > "$f" 2>/dev/null || rm -f "$f"
+fi
+rm -f "$t"
+m=$(ls -l "$f" 2>/dev/null | awk '{print $5}')
+case "$m" in ''|*[!0-9]*) m=0 ;; esac
+[ "$n" -gt "$m" ] && echo "freed $(( (n - m + 1023) / 1024 )) KB from an oversized log ($f)"
+exit 0
+'@
 
 # What Harmony-NG can leave on a hub (#303, #299): same lists and scan as
 # HARMONY_NG_* in install_webui.py, which explains where each comes from.
@@ -4634,6 +4667,28 @@ if (-not ($TurnOff -or $TurnOn)) {
     }
 }
 
+# #575: the very first hub command trims an oversized last-boot.log (an rc1
+# hub's untrimmed breadcrumb), before flash is measured and before anything is
+# staged: a hub that has been rebooting every few minutes is repaired inside
+# the one uptime window this run has. Never fatal: a hub whose trim fails is
+# measured as it is, and the installed breadcrumb itself then refuses every
+# append until its cap holds (fail closed).
+function Invoke-TrimBreadcrumbLog {
+    try {
+        $r = Invoke-RemoteRc $TrimBreadcrumbCommand $null 240000
+    } catch {
+        Info "could not trim an oversized last-boot.log ($_); continuing"
+        return
+    }
+    if ($r.Code -ne 0) {
+        Info "could not trim an oversized last-boot.log (exit $($r.Code)); continuing"
+        return
+    }
+    $freed = "$($r.Out)".Trim()
+    if ($freed) { Info $freed }
+}
+
+Invoke-TrimBreadcrumbLog
 Step "Checking SSH"
 $identity = Invoke-Remote "id; uname -a" $null 30000
 Write-Host $identity.Trim()

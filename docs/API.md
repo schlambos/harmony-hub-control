@@ -1570,7 +1570,14 @@ The breadcrumb is the only one on flash. `codex_breadcrumb.sh` writes it:
 one boot line per boot, then a batched flush every five minutes that appends
 only the error-level Melodious lines the file does not already hold, and
 trims to the newest 32 KiB. Nothing on the IR-send or state-poll path writes
-it, so an idle hub writes nothing at all between boots.
+it, so an idle hub writes nothing at all between boots. The cap holds
+whatever the file's size is (#575): the trim streams the file through a
+sliding window, so its memory is bounded by the 32 KiB cap and never by the
+file, and it fails closed — when the size cannot be read, or a trim fails,
+nothing is appended, and an oversized file that cannot be trimmed is cut
+down in place instead of being left to grow. At boot, before anything else
+Melodious writes to flash, `init.sh` enforces the cap; the installers run
+the same trim as their first command on the hub.
 
 On the first boot after an update, the old flash logs
 (`/cache/codex-init.log`, `/cache/codex-bthid-keyboard.log`,

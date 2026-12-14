@@ -205,13 +205,42 @@ static unsigned long ltcp_read_number(const unsigned char *buf, size_t len) {
     return out;
 }
 
+/*
+ * hal's LTCP server reads a request by its declared lengths: the primary
+ * header plus its parameters, then one secondary packet per payload chunk
+ * (libhal_parse_primary_packet / libhal_parse_secondary_packet).  It has
+ * no notion of 64-byte frames on requests: the engine's own client
+ * (tasks/hal/core/ltcp.lua) writes the primary and the secondary packets
+ * as one contiguous byte run, and that is the only shape hal's parser is
+ * specified for.
+ *
+ * This code used to zero-pad the request stream out to 64-byte frames.
+ * hal tolerates that padding only for the FIRST request on a connection:
+ * its parser skips leading zero bytes, and from that moment on it treats
+ * the connection as frame-oriented -- after every primary header and
+ * every secondary packet it consumes "the rest of the 64-byte frame", and
+ * at the first such skip it also pads its previous reply out to a frame
+ * boundary (an arithmetic that underflows once that reply was longer
+ * than one frame, which a bthid.status reply always is).  With one
+ * connection per command the padding was never parsed (the client hung up
+ * first), so it worked.  hub_ltcp_sequence() reuses one connection for a
+ * whole bthid.report sequence, and from the second request on hal
+ * mangled the padding-padded stream: it ate payload bytes as frame
+ * padding, could not unpack the request and the connection died -- every
+ * keyboard command from the apps failed while the HID link stayed up
+ * (#574, introduced with the Phase A in-process client).
+ *
+ * So: send exactly what hal's parser reads, contiguously, with no frame
+ * padding -- the same bytes the stock engine's client sends.  Verified
+ * against the decompiled parser in re/reports/hal.md and by the faithful
+ * stub in tools/hub-client-test.
+ */
 static int ltcp_send_command(struct hub_ltcp_conn *conn, const unsigned char *payload, size_t len) {
     unsigned char primary[6] = {0xff, 0x08, 0x00, 0x01, 0x01, 0x02};
     unsigned char secondary[3];
     size_t secondary_len;
     unsigned char *stream = request_buf;
     size_t stream_len = 0;
-    size_t pos = 0;
 
     if (len > HUB_LTCP_MAX_JSON_SIZE || len + sizeof(primary) + sizeof(secondary) > sizeof(request_buf)) {
         fprintf(stderr, "payload too large\n");
@@ -235,20 +264,7 @@ static int ltcp_send_command(struct hub_ltcp_conn *conn, const unsigned char *pa
     memcpy(stream + stream_len, payload, len);
     stream_len += len;
 
-    while (pos < stream_len) {
-        unsigned char frame[HUB_LTCP_FRAME_SIZE];
-        size_t chunk = stream_len - pos;
-        if (chunk > sizeof(frame)) {
-            chunk = sizeof(frame);
-        }
-        memset(frame, 0, sizeof(frame));
-        memcpy(frame, stream + pos, chunk);
-        if (ltcp_send_all(conn, frame, sizeof(frame)) != 0) {
-            return -1;
-        }
-        pos += chunk;
-    }
-    return 0;
+    return ltcp_send_all(conn, stream, stream_len);
 }
 
 static size_t ltcp_skip_frame_padding(const unsigned char *buf, size_t pos, size_t len) {
@@ -637,7 +653,18 @@ static int ltcp_json_reply_true(const char *json, const char *key) {
     if (!colon) return 0;
     colon++;
     while (*colon && isspace((unsigned char)*colon)) colon++;
-    return strncmp(colon, "true", 4) == 0;
+    /* hal packs "connected" as a JSON boolean (json_pack "{s:b}"); accept
+       the number 1 and the string "true" too, so no hal build or proxy can
+       turn a live HID link into a refused press.  The bdaddr must still
+       match, so this cannot wave a wrong device through. */
+    if (strncmp(colon, "true", 4) == 0) return 1;
+    if (colon[0] == '"') return strncmp(colon + 1, "true\"", 5) == 0;
+    if (colon[0] == '1' &&
+        (colon[1] == 0 || colon[1] == ',' || colon[1] == ']' ||
+         colon[1] == '}' || isspace((unsigned char)colon[1]))) {
+        return 1;
+    }
+    return 0;
 }
 
 static int ltcp_json_reply_string(const char *json, const char *key,

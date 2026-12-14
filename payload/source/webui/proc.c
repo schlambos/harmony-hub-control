@@ -388,14 +388,23 @@ static int hal_call_inprocess(const char *cmd_name, const char *params_json,
 }
 
 /* The in-process result as run_hal_json*'s own return value: 0 sent and
-   answered, RUN_CMD_TIMED_OUT when the deadline fired, -1 otherwise.  A
-   timeout is never a success (#288). */
+   answered, RUN_CMD_TIMED_OUT when the deadline fired, RUN_CMD_REFUSED when
+   the native HID gate refused the command, -1 otherwise.  A timeout is never
+   a success (#288). */
 static int hal_result(int rc, char *out, size_t outlen) {
     if (rc == HUB_LTCP_OK) return 0;
     if (rc == HUB_LTCP_TIMED_OUT) {
         if (outlen) snprintf(out, outlen, "%s",
             "timed out: hal did not answer within its time limit");
         return RUN_CMD_TIMED_OUT;
+    }
+    if (rc == HUB_LTCP_REFUSED) {
+        /* The gate's reason, so the caller can say it instead of a generic
+           failure: the HID link hal itself tracks was not connected. */
+        if (outlen) snprintf(out, outlen, "%s",
+            "refused: Harmony's native HID state did not report this target "
+            "as connected; no report was sent");
+        return RUN_CMD_REFUSED;
     }
     if (rc == HUB_LTCP_UNKNOWN || rc == HUB_LTCP_SEND_FAILED) {
         if (outlen) snprintf(out, outlen, "%s",

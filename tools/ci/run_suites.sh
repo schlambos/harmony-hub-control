@@ -54,6 +54,7 @@ log-paths|python3 -m unittest tools/ci/test_log_paths.py
 home-control-reply|python3 -m unittest tools.ci.test_home_control_reply
 breadcrumb|python3 -m unittest tools/ci/test_breadcrumb.py
 busybox-applets|python3 tools/ci/check_busybox_applets.py
+flash-writers|python3 tools/ci/check_flash_writers.py
 base64-ubsan|cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I payload/source -I payload/source/webui -o $LOGS/test_base64 tools/webui-security-test/test_base64.c payload/source/webui/auth.c payload/source/webui/http.c payload/source/webui/io.c payload/source/webui/json.c tools/fuzz/fuzz_stubs.c && $LOGS/test_base64
 python-floor|python3 tools/ci/check_python_floor.py
 payload-budget|python3 tools/ci/check_payload_budget.py
