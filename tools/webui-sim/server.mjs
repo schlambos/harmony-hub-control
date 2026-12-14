@@ -3759,6 +3759,12 @@ function handleExport(res, pathname) {
     return;
   }
   if (pathname === "/export/bundle") {
+    // The hub's v3 shape (codex_webui's send_bundle_download): every member
+    // a string under "files", so the web app's restore summary and the
+    // hub's own restore read the same members. The lists and the
+    // restrictions are what the single exports give; the settings the
+    // simulator keeps no state for are fixed stand-ins.
+    const text = (value) => JSON.stringify(value);
     sendJson(res, 200, {
       format: "harmony-owner-bundle-v3",
       formatVersion: 3,
@@ -3766,12 +3772,21 @@ function handleExport(res, pathname) {
       // The sim's sign-in is off, so like the hub it omits the account files.
       accountFiles: "omitted-signin-off",
       simulated: true,
-      "ActivityList.json": state.activityList,
-      "MapList.json": state.mapList,
-      "FunctionList.json": state.functionList,
-      "DeviceList.json": state.deviceList,
-      "AutomationConfig.json": {},
-      "activity-restrictions.json": { version: 1, activities: simRestrictions }
+      files: {
+        "DeviceList.json": text(state.deviceList),
+        "FunctionList.json": text(state.functionList),
+        "ProtocolList.json": text({ Protocols: CATALOG_PROTOCOLS }),
+        "ActivityList.json": text(state.activityList),
+        "MapList.json": text(state.mapList),
+        "AutomationConfig.json": "{}",
+        "mqtt-config.json": text({ enabled: false, broker: { host: "", password: "" }, baseTopic: "harmony/hub" }),
+        "wpa_supplicant.conf": 'network={\n  ssid="simulated"\n  psk="simulated"\n}\n',
+        "bt-devices.json": text({ version: 1, devices: [] }),
+        "activity-restrictions.json": text({ version: 1, activities: simRestrictions }),
+        "cloud-blocker.conf": "1\n",
+        "timezone.conf": "America/New_York\nEST5EDT,M3.2.0,M11.1.0\n",
+        "multi_remote.conf": simMultiEnabled ? "1\n" : "0\n"
+      }
     }, { "Content-Disposition": 'attachment; filename="harmony-owner-bundle.json"' });
     return;
   }
