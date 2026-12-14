@@ -220,6 +220,56 @@ int offline_writer_lock(void) {
     return offline_writer_lock_timed(OFFLINE_WRITER_LOCK_WAIT_MS);
 }
 
+/* Is the writer plugin up? Its own heartbeat says so: the worker's first
+   pass writes CONFIG_READY_FILE and every later pass rewrites it (about
+   every 2 s), stamped with /proc/uptime.
+   Why the answer can't be stale:
+   - the file lives in /var/volatile, which is RAM: a reboot empties it, so a
+     file that exists was written by this boot's worker;
+   - the stamp is seconds since boot, not the wall clock, so a clock set by
+     NTP or by hand moves neither side of the comparison;
+   - a worker that stops removes the file (configReady.clear);
+   - a worker that is killed, or stuck, leaves the file behind and its stamp
+     stops: after OFFLINE_WRITER_STALE_S it reads as stopped. Until then the
+     request is handed over as before and the answer wait catches it.
+   No heartbeat inside the boot allowance is a hub that is still starting:
+   say when to try again. After it, the plugin never came up. */
+int offline_writer_unavailable(char *msg, size_t msg_len, int *retry_after_s) {
+    char text[256];
+    long now, stamp;
+    int wait;
+    if (retry_after_s) *retry_after_s = 0;
+    if (read_text(CONFIG_READY_UPTIME_FILE, text, sizeof(text)) <= 0) return 0;
+    now = atol(text);
+    if (now < 0) return 0;
+    if (read_text(CONFIG_READY_FILE, text, sizeof(text)) > 0) {
+        stamp = json_top_int(text, "uptime", -1);
+        if (stamp >= 0 && stamp <= now && now - stamp <= OFFLINE_WRITER_STALE_S) return 0;
+    } else if (now < OFFLINE_WRITER_BOOT_ALLOWANCE_S) {
+        wait = (int)(OFFLINE_WRITER_EXPECTED_UP_S - now);
+        if (wait < OFFLINE_WRITER_MIN_RETRY_S) wait = OFFLINE_WRITER_MIN_RETRY_S;
+        wait = ((wait + 4) / 5) * 5;
+        if (msg && msg_len) snprintf(msg, msg_len, OFFLINE_WRITER_STARTING_FMT, wait);
+        if (retry_after_s) *retry_after_s = wait;
+        return OFFLINE_WRITER_STARTING;
+    }
+    if (msg && msg_len) snprintf(msg, msg_len, "%s", OFFLINE_WRITER_STOPPED_MSG);
+    if (retry_after_s) *retry_after_s = OFFLINE_WRITER_STOPPED_RETRY_S;
+    return OFFLINE_WRITER_STOPPED;
+}
+
+void send_writer_unavailable(int fd, int why, const char *msg, int retry_after_s) {
+    FILE *f;
+    http_set_retry_after(retry_after_s);
+    f = send_json_start(fd, "503 Service Unavailable");
+    if (!f) return;
+    fprintf(f, "{\"ok\":false,\"saved\":false,\"localOnly\":true,\"starting\":%s,\"retryAfter\":%d,\"error\":",
+        why == OFFLINE_WRITER_STARTING ? "true" : "false", retry_after_s);
+    json_write_string(f, msg);
+    fputs("}\n", f);
+    fclose(f);
+}
+
 /* Hand one request to the codexactivity plugin through its request file and
    wait up to 120 s for the response that carries the same id. A save with a
    running activity has taken over 45 s on hardware. No answer in time
@@ -289,7 +339,14 @@ int offline_writer_request_timed(
     int lock_wait_ms,
     int answer_wait_ms
 ) {
-    int rc = -1, lock_fd = -1;
+    int rc = -1, lock_fd = -1, retry_after = 0;
+    if (reply && reply_len) reply[0] = 0;
+    /* A caller that already holds the lock is inside a transaction whose
+       first step asked. */
+    if (offline_writer_held_lock_fd < 0 && offline_writer_unavailable(msg, msg_len, &retry_after)) {
+        http_set_retry_after(retry_after);
+        return -1;
+    }
     if (offline_writer_held_lock_fd < 0) {
         lock_fd = offline_writer_lock_timed(lock_wait_ms);
         if (lock_fd < 0) {
@@ -613,8 +670,13 @@ int offline_activity_commit(
     char *msg,
     size_t msg_len
 ) {
-    int lock_fd = offline_writer_lock();
-    int rc;
+    int lock_fd, rc, retry_after = 0;
+    if (reply && reply_len) reply[0] = 0;
+    if (offline_writer_unavailable(msg, msg_len, &retry_after)) {
+        http_set_retry_after(retry_after);
+        return -1;
+    }
+    lock_fd = offline_writer_lock();
     if (lock_fd < 0) {
         snprintf(msg, msg_len, "another change is still being saved on the hub; try again");
         return -1;

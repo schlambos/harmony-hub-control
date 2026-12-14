@@ -149,7 +149,7 @@ export const LUA_CONTRACT = [
 /* commitActivityResources() answers that no editor rule can foresee; the
    save result handles each (advanced-editor-model.js classifyError). */
 export const COMMIT_ONLY = [
-  ["cloud blocker is not active", "error"],
+  ["configReady.blockerOff", "error"],
   ["activity resources changed since this editor loaded", "conflict"],
   ["activityReadError", "error"],
   ["mapReadError", "error"],

@@ -107,6 +107,15 @@
 #ifndef RESOURCE_BACKUP_DIR
 #define RESOURCE_BACKUP_DIR "/data/codex/resource-backups"
 #endif
+/* The writer plugin's heartbeat: its worker rewrites this RAM file about
+   every 2 s, stamped with the boot uptime it was written at
+   (payload/activity/codexactivity.lua, configReady.publish). */
+#ifndef CONFIG_READY_FILE
+#define CONFIG_READY_FILE "/var/volatile/codex-config-ready.json"
+#endif
+#ifndef CONFIG_READY_UPTIME_FILE
+#define CONFIG_READY_UPTIME_FILE "/proc/uptime"
+#endif
 #define ACTIVITY_REQUEST_FILE "/var/volatile/codex-activity-request.json"
 #define ACTIVITY_RESPONSE_FILE "/var/volatile/codex-activity-response.json"
 #define ACTIVITY_LOCK_FILE "/var/volatile/codex-activity.lock"

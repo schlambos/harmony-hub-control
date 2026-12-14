@@ -15,6 +15,26 @@
 #define OFFLINE_WRITER_ANSWER_WAIT_MS 120000
 #define OFFLINE_WRITER_READ_LOCK_WAIT_MS 5000
 #define OFFLINE_WRITER_READ_ANSWER_WAIT_MS 30000
+/* Whether the writer plugin is there to answer (offline_writer_unavailable).
+   The web server is up some 20 s into a boot and the plugin about a minute
+   after it, so until then a request could only wait out its two minutes.
+   STARTING: no heartbeat yet this boot, inside the boot allowance.
+   STOPPED: no heartbeat after the allowance, or one that has not moved for
+   OFFLINE_WRITER_STALE_S (a save or a reload holds a pass for 90 s and more;
+   the worker beats through its reload wait). */
+#define OFFLINE_WRITER_STARTING 1
+#define OFFLINE_WRITER_STOPPED 2
+/* When a hub's writer is normally up (Hub 1: 87 to 93 s after boot), and how
+   long a boot may take before a missing writer is called stopped. */
+#define OFFLINE_WRITER_EXPECTED_UP_S 100
+#define OFFLINE_WRITER_BOOT_ALLOWANCE_S 300
+#define OFFLINE_WRITER_STALE_S 150
+#define OFFLINE_WRITER_MIN_RETRY_S 10
+#define OFFLINE_WRITER_STOPPED_RETRY_S 60
+#define OFFLINE_WRITER_STARTING_FMT "The hub is still starting. Try again in %d seconds."
+#define OFFLINE_WRITER_STOPPED_MSG \
+    "The hub's save service is not running, so nothing was saved. Restart the hub " \
+    "(unplug it for ten seconds), wait two minutes and try again."
 /* The size every writer reply has fitted in so far. */
 #define OFFLINE_WRITER_REPLY_MAX 32768
 #define SEND_OK 0
@@ -42,6 +62,14 @@ void activity_revision(
     size_t outlen
 );
 int offline_writer_lock(void);
+/* 0 when the writer plugin is up, or when there is no boot clock to judge
+   by. Otherwise OFFLINE_WRITER_STARTING or OFFLINE_WRITER_STOPPED, with the
+   sentence for the person in `msg` and the seconds to wait in
+   `retry_after_s`; the 503 that follows carries the same Retry-After. Reads
+   two small RAM files: it answers in well under a second. */
+int offline_writer_unavailable(char *msg, size_t msg_len, int *retry_after_s);
+/* The 503 for it: {"ok":false,"saved":false,"starting":..,"retryAfter":N,"error":..}. */
+void send_writer_unavailable(int fd, int why, const char *msg, int retry_after_s);
 int offline_writer_request(
     const char *request,
     size_t request_len,

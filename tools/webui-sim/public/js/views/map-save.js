@@ -59,6 +59,14 @@ export async function saveMapList(mapList, { done, check, rebuild = null }) {
       snackbar(`${LOW_MEMORY_MESSAGE} Your changes are still here.`, { error: true });
       return "kept";
     }
+    if (error.status === 503 && typeof error.data?.starting === "boolean") {
+      // The hub's save service is not up (it starts about a minute after the
+      // web page answers, or it stopped): refused before anything was
+      // staged. The hub's own sentence says when to try again or what to
+      // do; the draft stays put whatever the reload after it found.
+      snackbar(`${error.message} Your changes are still here.`, { error: true });
+      return "kept";
+    }
     if (result === "saved") {
       snackbar(`${done} The hub was slow to confirm.`);
       return "saved";

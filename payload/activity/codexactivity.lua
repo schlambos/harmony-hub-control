@@ -255,6 +255,11 @@ local configReady = {
   passes = 0,
   blankHubChecked = false, -- the blank-hub check has started this boot
   seedFailed = false, -- the blank-hub check ran and could not finish
+  -- What every writer answers while the hub is in cloud mode: what it means
+  -- and what to do, for the person who pressed Save.
+  blockerOff = "The cloud blocker is off, so nothing was changed. Melodious only changes a hub " ..
+    "that is cut off from Logitech's servers. Turn the cloud blocker on in Settings, System, " ..
+    "then try again.",
 }
 
 local function resourceSnapshot(name)
@@ -344,6 +349,8 @@ local engineReload = {
   -- 120 s for the whole transaction with the save and the rollback around it.
   waitMs = 90000,
   waitSteps = 900,
+  -- After giving up: how long "still loading, try again" stays true.
+  stuckMs = 180000,
   helper = nil,
   behind = false
 }
@@ -384,17 +391,82 @@ function engineReload.send(message, names)
         (started and now and now - started >= engineReload.waitMs) then
       engineReload.helper = helper
       engineReload.behind = true
+      engineReload.gaveUpAt = now
       log.notice("codexactivity: the engine has not finished a reload after",
         tostring(started and now and (now - started) or "?"), "ms; not waiting for it")
       return false
     end
     steps = steps + 1
+    -- Waiting is not being stuck: keep the heartbeat codex_webui reads moving
+    -- (about every 2 s), or a reload that takes its 90 s reads as a writer
+    -- that has stopped.
+    if steps % 20 == 0 then
+      pcall(configReady.publish, true)
+    end
     system.blockingSleep(100)
   end
   if not state.ok then
     error(state.result, 0)
   end
   return state.result
+end
+
+-- This worker's own hal commands (rf.info, for which remotes are paired).
+-- Stock's hal task remembers one sender per turn. While hal is not answering
+-- (down or restarting; the hub VM has none) it takes commands inside its
+-- reconnect sleep, and a second command that arrives before the first was
+-- answered takes the first one's answer away for good: its sender is never
+-- run again. Measured in the VM: the engine's LED command inside a reload
+-- lost its answer to a client broadcast (the reload then never ends), and
+-- this worker's rf.info lost its to another task's command, after which the
+-- worker never ran again and every save waited out its two minutes.
+-- So a hal command of ours goes out from a helper task and is waited for by
+-- the clock, as a reload is. One may be outstanding. While one is, and while
+-- a reload helper is, none is sent: ours never sits beside our own reload.
+engineReload.halWaitMs = 8000
+engineReload.halSteps = 400
+
+function engineReload.hal(command)
+  if engineReload.busy() then
+    return nil, "the engine is still inside a reload"
+  end
+  if engineReload.halHelper and system.taskStatus(engineReload.halHelper) ~= "dead" then
+    return nil, "hal has not answered an earlier request"
+  end
+  engineReload.halHelper = nil
+  local okReq, hbusMod = pcall(require, "tasks.hal.core.hbus")
+  if not okReq or type(hbusMod) ~= "table" or type(hbusMod.instance) ~= "function" then
+    return nil, "HAL hbus module is unavailable"
+  end
+  local function call()
+    return hbusMod:instance():command(command)
+  end
+  local state = {done = false}
+  local helper = type(system.addTask) == "function" and type(system.blockingSleep) == "function" and
+    type(system.taskStatus) == "function" and
+    system.addTask("codexactivity-hal", function()
+      local ok, resp = pcall(call)
+      state.resp, state.done = ok and resp or nil, true
+    end)
+  if not helper then
+    local ok, resp = pcall(call)
+    return ok and resp or nil
+  end
+  local started = nowMillis()
+  local steps = 0
+  while not state.done do
+    local now = nowMillis()
+    if steps >= engineReload.halSteps or
+        (started and now and now - started >= engineReload.halWaitMs) then
+      engineReload.halHelper = helper
+      log.notice("codexactivity: hal has not answered", tostring(command), "after",
+        tostring(started and now and (now - started) or "?"), "ms; not waiting for it")
+      return nil, "hal did not answer"
+    end
+    steps = steps + 1
+    system.blockingSleep(20)
+  end
+  return state.resp
 end
 
 -- Once the engine is back from a reload the worker gave up on: true, once,
@@ -1322,7 +1394,7 @@ function configReady.commitStagedActivityResources(request)
     return {
       ok = false,
       localOnly = true,
-      error = "offline activity writer refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   if type(request.baseRevision) == "string" and request.baseRevision ~= "" then
@@ -1712,7 +1784,7 @@ local function commitActivityResources(request)
     return {
       ok = false,
       localOnly = true,
-      error = "offline activity writer refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   if type(request.baseRevision) == "string" and request.baseRevision ~= "" then
@@ -2339,7 +2411,7 @@ local function commitDeviceSettings(request)
     return {
       ok = false,
       localOnly = true,
-      error = "offline device writer refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   if resources.isAnySyncInProgress() then
@@ -3005,17 +3077,14 @@ local function pairedRfDevices()
   if not system.isMessageRegistered("hal_transaction") then
     return nil, "HAL transaction handler is unavailable"
   end
-  local okReq, hbusMod = pcall(require, "tasks.hal.core.hbus")
-  if not okReq or type(hbusMod) ~= "table" or type(hbusMod.instance) ~= "function" then
-    return nil, "HAL hbus module is unavailable"
-  end
   keepAlive()
-  local okCmd, resp = pcall(function()
-    return hbusMod:instance():command("rf.info")
-  end)
+  local resp, halError = engineReload.hal("rf.info")
   keepAlive()
-  if not okCmd or type(resp) ~= "table" or tonumber(resp.code) ~= 200 or
+  if type(resp) ~= "table" or tonumber(resp.code) ~= 200 or
       type(resp.data) ~= "table" or type(resp.data.Devices) ~= "table" then
+    if halError == "HAL hbus module is unavailable" then
+      return nil, halError
+    end
     return nil, "could not read paired remotes from HAL rf.info"
   end
   return resp.data.Devices
@@ -3208,7 +3277,7 @@ local function commitDeviceScreen(request)
     return {
       ok = false,
       localOnly = true,
-      error = "offline device writer refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   if resources.isAnySyncInProgress() then
@@ -3516,7 +3585,7 @@ local function commitRemoteBackground(request)
     return {
       ok = false,
       localOnly = true,
-      error = "offline background writer refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   if resources.isAnySyncInProgress() then
@@ -3897,7 +3966,7 @@ end
       return {
         ok = false,
         localOnly = true,
-        error = "offline image writer refused to run because the cloud blocker is not active"
+        error = configReady.blockerOff
       }
     end
     if resources.isAnySyncInProgress() then
@@ -6127,7 +6196,7 @@ local function commitHaDevices(request, family)
     return {
       ok = false,
       localOnly = true,
-      error = "offline device writer refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   local set, setError = haSetFrom(request.set, family)
@@ -7277,7 +7346,7 @@ function remoteMapRepair.run(request, options)
       ok = false,
       localOnly = true,
       deferred = true,
-      error = "remote map repair refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   if resources.isAnySyncInProgress() then
@@ -7830,12 +7899,12 @@ end
 
 -- Replaced with a rename alone, never removed first: codex_webui reads a
 -- missing file as a stopped plugin.
-function configReady.publish()
+function configReady.publish(force)
   local ready, reason = configReady.state()
   local localMode = blockerActive()
   local state = (ready and "1:" or "0:") .. reason .. (localMode and ":local" or ":cloud")
   configReady.passes = configReady.passes + 1
-  if state == configReady.written and configReady.passes < configReady.refreshPasses then
+  if not force and state == configReady.written and configReady.passes < configReady.refreshPasses then
     return
   end
   configReady.passes = 0
@@ -7906,6 +7975,20 @@ function configReady.refusedWhileReloading(raw)
   end
   if configReady.readOnlyOps[op] then
     return nil
+  end
+  -- A reload that is still not back three minutes after the worker gave up
+  -- on it (itself 90 s in) is not slow: the engine is waiting on something
+  -- that will not come (measured in the hub VM: its own hal command, whose
+  -- answer was lost). "Try again in a minute" would be said for ever.
+  local now = nowMillis()
+  if engineReload.gaveUpAt and now and now - engineReload.gaveUpAt >= engineReload.stuckMs then
+    return {
+      ok = false,
+      localOnly = true,
+      id = tostring(id or ""),
+      error = "The hub has not finished loading its last change and is not going to. " ..
+        "Nothing was saved. Restart the hub (unplug it for ten seconds), wait two minutes and try again."
+    }
   end
   return {
     ok = false,
@@ -8615,7 +8698,7 @@ end
 function remoteMapRepair.homeControlAutomation.run()
   if not blockerActive() then
     return {ok = false, localOnly = true, deferred = true,
-      error = "home-control AutomationConfig repair refused to run because the cloud blocker is not active"}
+      error = configReady.blockerOff}
   end
   if resources.isAnySyncInProgress() then
     return {ok = false, localOnly = true, deferred = true,
@@ -10057,7 +10140,7 @@ function remoteMapRepair.automationDevices.remove(request)
     return {
       ok = false,
       localOnly = true,
-      error = "home-control device removal refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   local id = type(request) == "table" and request.deviceId or nil
@@ -10252,7 +10335,7 @@ function remoteMapRepair.automationDevices.restore(request)
     return {
       ok = false,
       localOnly = true,
-      error = "home-control device restore refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   local id = type(request) == "table" and request.deviceId or nil

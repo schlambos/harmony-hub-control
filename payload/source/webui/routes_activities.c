@@ -559,11 +559,16 @@ void render_activity_run_json(int fd, const struct request *req) {
 void render_activity_sync_json(int fd) {
     struct semantic_json_hash h;
     char reply[OFFLINE_WRITER_REPLY_MAX], msg[768], request_id[96];
-    int rc = -1, lock_fd = -1;
+    int rc = -1, lock_fd = -1, writer_down, retry_after = 0;
     FILE *f;
     msg[0] = 0;
     reply[0] = 0;
     request_id[0] = 0;
+    writer_down = offline_writer_unavailable(msg, sizeof(msg), &retry_after);
+    if (writer_down) {
+        send_writer_unavailable(fd, writer_down, msg, retry_after);
+        return;
+    }
     lock_fd = offline_writer_lock();
     if (lock_fd < 0) {
         f = send_json_start(fd, "503 Service Unavailable");
@@ -671,6 +676,16 @@ void render_activity_save_json(int fd, struct request *req) {
             fclose(f);
         }
         goto out;
+    }
+    /* A hub whose writer plugin is not up yet could only keep this save
+       waiting for two minutes: say so now, before anything is staged. */
+    {
+        int retry_after = 0;
+        int writer_down = offline_writer_unavailable(msg, sizeof(msg), &retry_after);
+        if (writer_down) {
+            send_writer_unavailable(fd, writer_down, msg, retry_after);
+            goto out;
+        }
     }
     /* Hold the shared writer lock across revision comparison, commit, and
        read-back verification so no concurrent tab, Android save, or HA push

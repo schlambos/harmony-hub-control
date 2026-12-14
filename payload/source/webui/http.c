@@ -116,11 +116,26 @@ static int status_is_503(const char *status) {
     return status != NULL && strncmp(status, "503", 3) == 0;
 }
 
+static int retry_after_seconds = 0;
+
+void http_set_retry_after(int seconds) {
+    retry_after_seconds = seconds > 0 ? seconds : 0;
+}
+
+/* The Retry-After line of a 503, or nothing for any other status. */
+static const char *retry_after_header(const char *status, char *out, size_t outlen) {
+    out[0] = 0;
+    if (!status_is_503(status)) return out;
+    if (retry_after_seconds > 0) snprintf(out, outlen, "Retry-After: %d\r\n", retry_after_seconds);
+    else snprintf(out, outlen, "Retry-After: " WEBUI_RETRY_AFTER_S "\r\n");
+    return out;
+}
+
 void send_text(int fd, const char *status, const char *body) {
-    char hdr[256];
+    char hdr[256], retry[40];
     snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n%s\r\n",
-        status, status_is_503(status) ? "Retry-After: " WEBUI_RETRY_AFTER_S "\r\n" : "");
+        status, retry_after_header(status, retry, sizeof(retry)));
     send(fd, hdr, strlen(hdr), 0);
     send(fd, body, strlen(body), 0);
 }
@@ -244,11 +259,11 @@ void send_file_download(int fd, const char *path, const char *filename, const ch
 }
 
 FILE *send_json_start(int fd, const char *status) {
-    char hdr[256];
+    char hdr[256], retry[40];
     FILE *f;
     snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n%s\r\n",
-        status, status_is_503(status) ? "Retry-After: " WEBUI_RETRY_AFTER_S "\r\n" : "");
+        status, retry_after_header(status, retry, sizeof(retry)));
     send(fd, hdr, strlen(hdr), 0);
     f = fdopen(dup(fd), "w");
     return f;

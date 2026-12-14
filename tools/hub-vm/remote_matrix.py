@@ -11,7 +11,10 @@ remote setup diagnostic for its verdict:
   2 first-sync    pair, then the full pull and setup.sync?end
   3 manual-sync   statedigest from version 0, pull, end
   4 auto-sync     statedigest with the held version, nothing changed
-  5 change-sync   a web UI save (POST /api/activity-sync), then auto-sync
+  5 change-sync   a web UI save (POST /api/activity-sync), then auto-sync.
+                  A 503 that carries Retry-After is retried as the apps'
+                  user would, for up to SAVE_RETRY_WINDOW_S; every attempt's
+                  answer, seconds to answer and Retry-After are recorded
   6 reboot-sync   the hub restarts, then auto-sync (nothing changed)
   7 diagnostic    capture running while the remote does a first sync
   8 repair        the diagnostic's Repair button, when offered
@@ -49,6 +52,9 @@ KEY = os.path.expanduser(os.environ.get("HUBVM_KEY", "~/.ssh/harmony_owner_ed255
 PREFS = "/data/luaworks/provision/preferences"
 DIGEST = "/data/luaworks/tasks/harmonywebservices/core/statedigest"
 RES = "/data/resources"
+# How long a person keeps pressing Save after "try again in N seconds".
+SAVE_RETRY_WINDOW_S = 240
+SAVE_RETRY_MAX = 8
 
 # Python run on the host against JSON read from the hub; the hub has no
 # python and its BusyBox sed has no -E, so files are read, changed here and
@@ -168,12 +174,12 @@ NOT_TESTABLE = {
 
 
 class Vm:
-    def __init__(self, name, base, slot, out):
-        self.name = name
+    def __init__(self, name, base, slot, out, tag=""):
+        self.name = name + tag
         self.ssh_port = 12260 + slot
         self.web_port = 18160 + slot
         self.ltcp_port = 26760 + slot
-        self.work = os.path.join(HERE, "work", "rm-" + name)
+        self.work = os.path.join(HERE, "work", "rm-" + self.name)
         self.base = base
         self.out = out
         self.fwd = None
@@ -205,6 +211,83 @@ class Vm:
                 return e.code, {}
         except Exception as e:  # noqa: BLE001
             return 0, {"error": str(e)}
+
+    def web_timed(self, path, body=None, timeout=60):
+        """Like web(), plus the seconds the hub took and its Retry-After."""
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.web_port, path),
+                                     data=None if body is None else json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                status, raw, retry = r.status, r.read().decode(), r.headers.get("Retry-After")
+        except urllib.error.HTTPError as e:
+            status, raw, retry = e.code, e.read().decode(), e.headers.get("Retry-After")
+        except Exception as e:  # noqa: BLE001
+            return 0, {"error": str(e)}, round(time.time() - t0, 1), None
+        try:
+            parsed = json.loads(raw or "{}")
+        except ValueError:
+            parsed = {}
+        return status, parsed, round(time.time() - t0, 1), retry
+
+    def writer_probe(self):
+        """Whether the hub's writer plugin is up, from the hub's own files.
+        The hub's BusyBox has no tail, wc or sed -E: the text is cut here."""
+        rc, text = self.ssh(
+            "cat /proc/uptime; echo ==ready; cat /var/volatile/codex-config-ready.json 2>/dev/null; "
+            "echo; echo ==ps; ps; echo ==init; cat /var/volatile/codex-init.log 2>/dev/null", timeout=30)
+        parts = {"": []}
+        key = ""
+        for line in text.splitlines():
+            if line.startswith("=="):
+                key = line[2:]
+                parts[key] = []
+            else:
+                parts[key].append(line)
+        up = (parts[""] or ["0"])[0].split(".")[0]
+        ready = "".join(parts.get("ready", [])).strip()
+        return {"uptime": int(up) if up.isdigit() else None,
+                "heartbeat": ready[:200],
+                "engine_running": any("main.lua" in l for l in parts.get("ps", [])),
+                "hal_running": any("/usr/bin/hal" in l for l in parts.get("ps", [])),
+                "init_tail": [l[:180] for l in parts.get("init", [])[-6:]]}
+
+    def engine_log(self, lines=220):
+        """The engine's and the writer's own lines around a save: the reload,
+        the hal commands behind it and the writer's verdict. Hub ids, tokens
+        and addresses do not appear in the lines kept."""
+        rc, text = self.ssh("logread 2>/dev/null", timeout=60)
+        keep = ("he.main", "hal.c.hbus", "hal.main", "codexactivity", "libhal_hbus_command", "SOCKET receive",
+                "codex_webui")
+        out = []
+        for line in text.splitlines():
+            if not any(k in line for k in keep):
+                continue
+            parts = line.split(None, 5)
+            # "Jan  1 00:03:02.284 host facility tag: text" -> "00:03:02.284 tag: text"
+            out.append((parts[2] + " " + parts[5] if len(parts) == 6 and ":" in parts[2] else line)[:240])
+        return out[-lines:]
+
+    def save_as_a_user(self):
+        """POST /api/activity-sync; on a 503 with Retry-After wait that long
+        and press Save again, within SAVE_RETRY_WINDOW_S."""
+        attempts = []
+        started = time.time()
+        while True:
+            st, body, secs, retry = self.web_timed("/api/activity-sync", {}, timeout=180)
+            attempts.append({"http": st, "ok": body.get("ok"), "seconds": secs, "retry_after": retry,
+                             "error": str(body.get("error") or body.get("message") or "")[:200]})
+            if st != 503 or retry is None or len(attempts) >= SAVE_RETRY_MAX:
+                break
+            try:
+                wait = max(1, min(120, int(retry)))
+            except ValueError:
+                break
+            if time.time() - started + wait > SAVE_RETRY_WINDOW_S:
+                break
+            time.sleep(wait)
+        return attempts
 
     def boot(self):
         os.makedirs(self.work, exist_ok=True)
@@ -338,10 +421,10 @@ def judge_flow(result, expect_ok=True):
     return "fail"
 
 
-def run_state(name, base, slot, out):
+def run_state(name, base, slot, out, tag=""):
     desc, muts, expect = STATES[name]
     muts = _flat(muts)
-    vm = Vm(name, base, slot, out)
+    vm = Vm(name, base, slot, out, tag)
     rec = {"state": name, "description": desc, "expect": expect, "kernel": "2.6.31-hubvm", "cells": {}}
     state_file = os.path.join(vm.work, "remote.json")
     try:
@@ -393,13 +476,17 @@ def run_state(name, base, slot, out):
 
         # The apps save only once the hub says its config is ready
         # (/api/config-ready); a save straight after a boot is refused 503.
-        vm.wait_config_ready()
+        ready = vm.wait_config_ready()
         d0 = vm.digest_summary()
-        st, body = vm.web("/api/activity-sync", {}, timeout=180)
+        probe = vm.writer_probe()
+        attempts = vm.save_as_a_user()
+        last = attempts[-1]
+        save_log = vm.engine_log()
         time.sleep(5)
         res, steps = vm.replay(["auto-sync", "auto-sync"], state_file)
         rec["cells"]["change-sync"] = {"result": res, "steps": steps, "save": {
-            "http": st, "ok": body.get("ok"), "error": str(body.get("error") or body.get("message") or "")[:200]},
+            "http": last["http"], "ok": last["ok"], "error": last["error"],
+            "first": attempts[0], "attempts": attempts, "config_ready_before": ready, "writer": probe, "log": save_log},
             "digest": [d0, vm.digest_summary()]}
 
         if vm.reboot():
@@ -427,6 +514,13 @@ def run_state(name, base, slot, out):
         rec["error"] = "%s: %s" % (type(e).__name__, e)
     finally:
         vm.stop()
+        # 16 MiB per state adds up over a matrix; the serial log stays.
+        if not os.environ.get("HUBVM_KEEP_FLASH"):
+            time.sleep(1)
+            try:
+                os.remove(os.path.join(vm.work, "flash.bin"))
+            except OSError:
+                pass
     return rec
 
 
@@ -435,6 +529,8 @@ def main():
     ap.add_argument("--base", required=False, default="")
     ap.add_argument("--out", default=os.path.join(HERE, "work", "remote-matrix"))
     ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--tag", default="", help="suffix for the work directories, so two runs of one state can coexist")
+    ap.add_argument("--slot-base", type=int, default=0, help="first port slot, so two runs can share the host")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("states", nargs="*")
@@ -453,12 +549,12 @@ def main():
     import queue
     slots = queue.Queue()
     for i in range(max(1, args.jobs)):
-        slots.put(i)
+        slots.put(args.slot_base + i)
 
     def job(n):
         slot = slots.get()
         try:
-            return run_state(n, args.base, slot, args.out)
+            return run_state(n, args.base, slot, args.out, args.tag)
         finally:
             slots.put(slot)
 

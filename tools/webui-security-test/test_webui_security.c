@@ -32,6 +32,8 @@
 #define PAIRING_MARKER_DIR TEST_DIR "/markers"
 #define REMOTES_CACHE_FILE TEST_DIR "/remotes-cache.txt"
 #define RF_PAIR_LOCK TEST_DIR "/rf-pair.lock"
+#define CONFIG_READY_FILE TEST_DIR "/config-ready.json"
+#define CONFIG_READY_UPTIME_FILE TEST_DIR "/uptime"
 #define main codex_webui_main
 #include "../webui_test_unity.c"
 #undef main
@@ -557,6 +559,125 @@ static void test_hub_stability(void) {
     unlink(REMOTES_CACHE_FILE);
 }
 
+/* A save while the writer plugin is not up is answered at once, with when
+   to try again, instead of waiting out the two minutes for an answer that
+   cannot come (the web server is up about a minute before the plugin). */
+static void test_writer_starting(void) {
+    char msg[256], beat[128];
+    char *resp;
+    int retry = -1;
+    struct timespec t0, t1;
+    long ms;
+    const char *save_body =
+        "{\"baseRevision\":\"x\",\"activityList\":{\"Activities\":[]},"
+        "\"mapList\":{\"ButtonMaps\":[]},\"functionList\":{\"FunctionMaps\":[]}}";
+    char save[1024];
+
+    /* No boot clock (a host with no /proc): nothing to judge by, ask the writer. */
+    unlink(CONFIG_READY_UPTIME_FILE);
+    unlink(CONFIG_READY_FILE);
+    check("no boot clock: the writer is asked as before",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == 0, "");
+
+    /* 30 s after boot, no heartbeat yet. */
+    put(CONFIG_READY_UPTIME_FILE, "30.52 12.00\n");
+    check("no heartbeat 30 s after boot is a hub still starting",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == OFFLINE_WRITER_STARTING, msg);
+    check("it says when to try again", retry == 70 &&
+        strcmp(msg, "The hub is still starting. Try again in 70 seconds.") == 0, msg);
+    put(CONFIG_READY_UPTIME_FILE, "97.00 12.00\n");
+    offline_writer_unavailable(msg, sizeof(msg), &retry);
+    check("never less than the minimum wait", retry == OFFLINE_WRITER_MIN_RETRY_S &&
+        strstr(msg, "Try again in 10 seconds.") != NULL, msg);
+    put(CONFIG_READY_UPTIME_FILE, "250.00 12.00\n");
+    check("still starting inside the boot allowance",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == OFFLINE_WRITER_STARTING &&
+        retry == OFFLINE_WRITER_MIN_RETRY_S, msg);
+
+    /* After the allowance a missing writer is not starting any more. */
+    put(CONFIG_READY_UPTIME_FILE, "301.00 12.00\n");
+    check("no heartbeat after the allowance is a writer that never came up",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == OFFLINE_WRITER_STOPPED &&
+        strcmp(msg, OFFLINE_WRITER_STOPPED_MSG) == 0 && retry == OFFLINE_WRITER_STOPPED_RETRY_S, msg);
+    check("and it says what to do, in plain words",
+        strstr(msg, "nothing was saved") != NULL && strstr(msg, "Restart the hub") != NULL &&
+        strstr(msg, "plugin") == NULL && strstr(msg, "writer") == NULL, msg);
+
+    /* A heartbeat: fresh is up, whatever it reports about readiness. */
+    put(CONFIG_READY_UPTIME_FILE, "1000.00 12.00\n");
+    put(CONFIG_READY_FILE, "{\"ready\":false,\"reason\":\"reload-pending\",\"localMode\":true,\"uptime\":998}\n");
+    check("a fresh heartbeat is a writer that is up",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == 0 && retry == 0, "");
+    snprintf(beat, sizeof(beat), "{\"ready\":true,\"uptime\":%d}\n", 1000 - OFFLINE_WRITER_STALE_S);
+    put(CONFIG_READY_FILE, beat);
+    check("a heartbeat as old as one long save is still up",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == 0, "");
+    snprintf(beat, sizeof(beat), "{\"ready\":true,\"uptime\":%d}\n", 1000 - OFFLINE_WRITER_STALE_S - 1);
+    put(CONFIG_READY_FILE, beat);
+    check("a heartbeat that stopped is a writer that died later",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == OFFLINE_WRITER_STOPPED, msg);
+    put(CONFIG_READY_FILE, "{\"ready\":true,\"uptime\":2000}\n");
+    check("a stamp from the future is not trusted",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == OFFLINE_WRITER_STOPPED, msg);
+    put(CONFIG_READY_FILE, "{\"ready\":true}\n");
+    check("a heartbeat with no stamp is not trusted",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == OFFLINE_WRITER_STOPPED, msg);
+
+    /* Through the server: both save routes answer 503 at once, with the
+       Retry-After the sentence names, and stage nothing. */
+    unlink(CONFIG_READY_FILE);
+    put(CONFIG_READY_UPTIME_FILE, "41.00 12.00\n");
+    put(ACTIVITY_LIST, "{\"Activities\":[]}");
+    put(MAP_LIST, "{\"ButtonMaps\":[]}");
+    put(FUNCTION_LIST, "{\"FunctionMaps\":[]}");
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    resp = raw_request("POST /api/activity-sync HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Content-Type: application/json\r\nOrigin: http://hub.local:8080\r\n"
+        "Content-Length: 2\r\n\r\n{}");
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    check("a sync while the hub starts is a 503", resp && strstr(resp, " 503 ") != NULL,
+        resp ? resp : "no response");
+    check("with the Retry-After its sentence names",
+        resp && strstr(resp, "Retry-After: 60\r\n") != NULL &&
+        strstr(resp, "The hub is still starting. Try again in 60 seconds.") != NULL &&
+        strstr(resp, "\"starting\":true") != NULL && strstr(resp, "\"retryAfter\":60") != NULL,
+        resp ? resp : "no response");
+    check("answered within a second", ms < 1000, "");
+    free(resp);
+    snprintf(save, sizeof(save), "POST /api/activity-save HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Content-Type: application/json\r\nOrigin: http://hub.local:8080\r\n"
+        "Content-Length: %lu\r\n\r\n%s", (unsigned long)strlen(save_body), save_body);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    resp = raw_request(save);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    check("a save while the hub starts is a 503 with Retry-After",
+        resp && strstr(resp, " 503 ") != NULL && strstr(resp, "Retry-After: 60\r\n") != NULL &&
+        strstr(resp, "The hub is still starting. Try again in 60 seconds.") != NULL &&
+        strstr(resp, "\"saved\":false") != NULL,
+        resp ? resp : "no response");
+    check("the save is answered within a second", ms < 1000, "");
+    free(resp);
+
+    /* A writer that never came up: the same routes say what to do. */
+    put(CONFIG_READY_UPTIME_FILE, "900.00 12.00\n");
+    resp = raw_request(save);
+    check("a save with no writer after the allowance says to restart the hub",
+        resp && strstr(resp, " 503 ") != NULL && strstr(resp, "\"starting\":false") != NULL &&
+        strstr(resp, "Restart the hub") != NULL, resp ? resp : "no response");
+    free(resp);
+
+    /* Any other writer request gets the same sentence and Retry-After. */
+    put(CONFIG_READY_UPTIME_FILE, "41.00 12.00\n");
+    resp = raw_request("GET /api/device-state HTTP/1.1\r\nHost: hub.local:8080\r\n\r\n");
+    check("a writer read while the hub starts is a 503 that says so",
+        resp && strstr(resp, " 503 ") != NULL && strstr(resp, "Retry-After: 60\r\n") != NULL &&
+        strstr(resp, "The hub is still starting.") != NULL, resp ? resp : "no response");
+    free(resp);
+    unlink(CONFIG_READY_UPTIME_FILE);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     mkdir(TEST_DIR, 0755);
@@ -576,6 +697,7 @@ int main(void) {
     test_b15();
     test_b14();
     test_hub_stability();
+    test_writer_starting();
 
     if (failures) {
         printf("FAIL webui-security (%d of %d)\n", failures, checks);

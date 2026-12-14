@@ -98,6 +98,24 @@ that fails validation, gives `400`; unreadable stored resources give `503`.
 If the plugin hasn't answered within 120 s, the reply is `504` with
 `"pending": true`: the save may still land, so nothing is rolled back.
 Reload `/api/activity-config` a minute later to see whether it did.
+
+The web server is up about 20 s into a boot and the plugin about a minute
+after it. Until the plugin is up, this route, `/api/activity-sync` and
+every other request that needs the plugin answer `503` within a second,
+before anything is staged:
+
+```json
+{"ok":false,"saved":false,"localOnly":true,"starting":true,"retryAfter":45,
+ "error":"The hub is still starting. Try again in 45 seconds."}
+```
+
+The `Retry-After` header carries the same number. The server reads the
+plugin's own heartbeat for this (`/var/volatile/codex-config-ready.json`,
+rewritten about every 2 s and stamped with the boot uptime; the file `GET
+/api/config-ready` reports from). No heartbeat in the first 300 s of a boot
+is `"starting": true`. No heartbeat after that, or one that has not moved
+for 150 s, is `"starting": false` with `"retryAfter": 60` and an `error`
+that says to restart the hub: the plugin never came up, or it stopped.
 Before writing, the Hub snapshots all resource files (see Backup retention).
 The endpoint compares parsed JSON rather than serialized bytes, so
 whitespace, object-key order, escaped characters and equivalent number
