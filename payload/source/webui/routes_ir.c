@@ -2160,6 +2160,45 @@ int ensure_ir_bluetooth_connection(const char *device_id, char *detail, size_t d
     return ensure_bt_address_connection(device_id, address, NULL, detail, detail_len);
 }
 
+/* The profile of the Melodious keyboard pairing whose saved target
+   (BT_TARGET_FILE: "type=..\nbdaddr=..", written by the Bluetooth page's own
+   connect, report and script actions) is this address. 0 when the saved
+   target is some other device, or there is none. */
+static int melodious_keyboard_profile(const char *address, char *profile, size_t profile_len) {
+    char text[160], type[40] = "", saved[32] = "", *line, *save;
+    if (read_text(BT_TARGET_FILE, text, sizeof(text)) <= 0) return 0;
+    for (line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        chomp(line);
+        if (strncmp(line, "type=", 5) == 0) copy_text(type, sizeof(type), line + 5);
+        else if (strncmp(line, "bdaddr=", 7) == 0) copy_text(saved, sizeof(saved), line + 7);
+    }
+    if (!bt_type_allowed(type) || !safe_bt_addr(saved) || strcasecmp(saved, address) != 0) return 0;
+    copy_text(profile, profile_len, type);
+    return 1;
+}
+
+/* The Bluetooth step before a key press (#550, #288). A Bluetooth device in
+   DeviceList (Transport 32) is the stock engine's: it connects it with the
+   device's own type (fire, btkeyboard, ...) when an activity starts and sends
+   keys over hal's hid.report, never dropping or re-connecting a link for a
+   press. The physical remote leaves it at that, and so does this: the
+   engine's link is not ours to drop, and a connect as the hub's saved
+   profile (btkeyboard unless something else was saved) is the wrong type for
+   a Fire TV. Only a device whose address is the Melodious keyboard pairing's
+   saved target is connected here, as that pairing's own profile. A device
+   with no usable address still gets ensure_bt_address_connection's error.
+   Same results as ensure_ir_bluetooth_connection: 0 nothing to do, 1
+   connected now, -1 failed (detail says why). */
+static int bt_press_preconnect(const char *device_id, char *detail, size_t detail_len) {
+    char address[32], profile[40];
+    int mine;
+    if (detail && detail_len) detail[0] = 0;
+    if (!find_ir_bluetooth_target(device_id, address, sizeof(address))) return 0;
+    mine = melodious_keyboard_profile(address, profile, sizeof(profile));
+    if (!mine && safe_bt_addr(address) && strcmp(address, "00:00:00:00:00:00") != 0) return 0;
+    return ensure_bt_address_connection(device_id, address, mine ? profile : NULL, detail, detail_len);
+}
+
 /* The holdaction "action" value: an IRCommand, as a JSON string inside the
  * params JSON (so its quotes are escaped). */
 static void format_ir_action(char *buf, size_t len, const char *device_id, const char *command) {
@@ -2177,7 +2216,7 @@ static int send_ir_command_action_ex(const char *device_id, const char *command,
         log_ir_event(source, run_id, device_id, command, out);
         return SEND_NOT_SENT;
     }
-    bt_connection = ensure_ir_bluetooth_connection(device_id, bt_detail, sizeof(bt_detail));
+    bt_connection = bt_press_preconnect(device_id, bt_detail, sizeof(bt_detail));
     if (bt_connection < 0) {
         snprintf(out, outlen, "%s", bt_detail[0] ? bt_detail :
             "Bluetooth target could not be connected before sending the command.");
@@ -2576,7 +2615,7 @@ static void hold_run(const char *hold_id, const char *device_id, const char *com
         snprintf(err, sizeof(err), "Hub ID is missing.");
         goto fail;
     }
-    bt = ensure_ir_bluetooth_connection(device_id, bt_detail, sizeof(bt_detail));
+    bt = bt_press_preconnect(device_id, bt_detail, sizeof(bt_detail));
     if (bt < 0) {
         snprintf(err, sizeof(err), "%s", bt_detail[0] ? bt_detail : "Bluetooth target could not be connected.");
         bt_failed = 1;
