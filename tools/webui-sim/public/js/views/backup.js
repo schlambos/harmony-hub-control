@@ -49,7 +49,7 @@ const DEVICES_PHRASE = "replace devices";
 const BUNDLE_PHRASE = "replace everything";
 
 const TARGET_HINTS = {
-  bundle: "Replaces every resource and setting file on the hub. A backup from this same hub comes back whole; one from a different hub keeps this hub's own identity, Wi-Fi and remote pairings and skips Bluetooth pairings. A bundle that embeds a cloud-blocker.conf disable value (0/off/false/disabled) is rejected before upload.",
+  bundle: "Replaces every resource and setting file on the hub. A backup from this same hub comes back whole; one from a different hub keeps this hub's own identity, Wi-Fi and remote pairings and skips Bluetooth pairings, the Bluetooth keyboard target, the wired Ethernet settings and the paired network TVs. A bundle that embeds a cloud-blocker.conf disable value (0/off/false/disabled) is rejected before upload.",
   devices: "This import is the hub's only writer of DeviceList.json. A foreign list can reset Bluetooth IsKeyboardAssociated flags and stop the paired remote from transmitting for those devices.",
   wifi: "Saved immediately; the new network only takes effect after a reboot.",
   cloud: "Only values that enable the blocker (1, on, true, enabled) are accepted here — this page never sends 0/off.",
@@ -79,7 +79,7 @@ function consequenceFor(target, devicesOnly = false) {
     case "devices":
       return "Replaces DeviceList.json — the hub's only writer of that file. A wrong list can reset Bluetooth IsKeyboardAssociated flags and stop the paired remote from transmitting for those devices. An automatic backup of the current list is kept on the hub's 5 MiB flash first.";
     case "bundle":
-      return "Overwrites the resources and settings on the hub with the backup's: devices, functions, protocols, activities, maps, automation, MQTT, time zone, remote settings and backgrounds and, from this same hub, Wi-Fi, Bluetooth and the Logitech account files. A backup from a different hub keeps this hub's own identity and Wi-Fi. A bundle that tries to disable the cloud blocker is rejected before upload. Wi-Fi changes apply on reboot.";
+      return "Overwrites the resources and settings on the hub with the backup's: devices, functions, protocols, activities, maps, automation, MQTT, time zone, remote settings and backgrounds and, from this same hub, Wi-Fi, Bluetooth, the Logitech account files, the Bluetooth keyboard target, the wired Ethernet settings and the paired Android/webOS TVs. A backup from a different hub keeps this hub's own identity and Wi-Fi. Web sign-in and key-only SSH settings are never in a backup. A bundle that tries to disable the cloud blocker is rejected before upload. Wi-Fi changes apply on reboot.";
     case "wifi":
       return "Overwrites wpa_supplicant.conf. It is saved immediately but only takes effect after a reboot — a wrong PSK drops the hub off the network.";
     case "cloud":
@@ -143,6 +143,10 @@ export function createBackupView(section) {
         children: BUNDLE_FILES.map(manifestItem),
       }),
       notice("warn", "The bundle embeds mqtt-config.json and wpa_supplicant.conf, including the MQTT broker password and the Wi-Fi PSK. Treat the download as secret material — keep it off shared drives and out of pasted chats."),
+      el("p", {
+        className: "help",
+        text: "The Bluetooth keyboard target, the wired Ethernet settings and the paired network TVs (androidtv/ and webos/) come back only on the hub the backup was taken from. Web sign-in (webui_auth.conf) and key-only SSH (ssh_key_only.conf) settings are never backed up.",
+      }),
       el("p", {
         className: "help",
         text: "The hub's /data flash is only 5 MiB: every import also writes an automatic timestamped copy under /data/codex/resource-backups, and older copies rotate out. Download a bundle before large imports instead of relying on device-side copies.",
