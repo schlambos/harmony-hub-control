@@ -73,6 +73,12 @@ static void check_lacks(const char *name, const char *hay, const char *needle) {
 #define FIRE_TV "AA:BB:CC:DD:EE:01"
 #define KEYBOARD "AA:BB:CC:DD:EE:02"
 
+/* The Bluetooth page's saved devices (BT_DEVICE_STORE), as routes_bt.c writes
+   them: the keyboard box saved as the given type, with one saved command. */
+#define STORE(type) "{\"version\":1,\"devices\":[" \
+    "{\"id\":\"bt_1730000000_42\",\"name\":\"Keyboard box\",\"type\":\"" type "\",\"bdaddr\":\"" KEYBOARD "\"," \
+    "\"commands\":[{\"id\":\"a1\",\"name\":\"Home\",\"delayMs\":35,\"script\":\"tvhome\"}]}]}\n"
+
 static void write_device_list(void) {
     put("DeviceList.json",
         "{\"DevicesWithFeatures\":["
@@ -90,6 +96,7 @@ struct scenario {
     enum link_state link;
     const char *link_addr;       /* whose link the radio shows */
     const char *target;          /* BT_TARGET_FILE text, NULL for no file */
+    const char *store;           /* BT_DEVICE_STORE text, NULL for no file */
     const char *profile;         /* BT_PROFILE_FILE text, NULL for no file */
     int engine_505;              /* the engine answers 505 */
     int hal_refuses;             /* hal answers 500 to everything */
@@ -112,6 +119,7 @@ static int press(const char *device_id, const struct scenario *s, char *out, siz
     }
     put("con", con);
     if (s->target) put("bthid_target", s->target); else drop("bthid_target");
+    if (s->store) put("bt-devices.json", s->store); else drop("bt-devices.json");
     if (s->profile) put("bthid_profile", s->profile); else drop("bthid_profile");
     if (s->engine_505) put("engine-505", ""); else drop("engine-505");
     if (s->hal_refuses) put("hal-refuses", ""); else drop("hal-refuses");
@@ -201,6 +209,7 @@ int main(void) {
     s.link = LINK_NONE;
     s.link_addr = KEYBOARD;
     s.target = "type=btkeyboard\nbdaddr=" KEYBOARD "\n";
+    s.store = STORE("btkeyboard");
     s.profile = "type=btkeyboard\n";
     rc = press("202", &s, out, sizeof(out));
     calls = get("calls.log");
@@ -229,6 +238,7 @@ int main(void) {
        file's address may be in lower case. */
     s.link = LINK_NONE;
     s.target = "type=fire\nbdaddr=aa:bb:cc:dd:ee:02\n";
+    s.store = STORE("fire");
     s.profile = "type=btkeyboard\n";
     rc = press("202", &s, out, sizeof(out));
     check_has("keyboard pairing of another type: connects as that type, not the saved profile", get("calls.log"),
@@ -236,11 +246,87 @@ int main(void) {
 
     /* The connect fails: nothing is sent, and the answer says so. */
     s.target = "type=btkeyboard\nbdaddr=" KEYBOARD "\n";
+    s.store = STORE("btkeyboard");
     s.hal_refuses = 1;
     rc = press("202", &s, out, sizeof(out));
     check("keyboard pairing, hal refuses: not sent", rc == SEND_BT_FAILED && !engine_got_the_key("202"), evidence);
     check_has("keyboard pairing, hal refuses: the answer names the device and address", out,
         "Could not connect Bluetooth device 202 at " KEYBOARD);
+
+    /* -- a stale saved target: a stock device the old code once connected ---
+       Every build before this fix saved the target after any connect that
+       worked, so on such a hub the file names the stock Fire TV as
+       btkeyboard. It is no Melodious keyboard pairing: the Bluetooth page
+       never saved that device. Whatever the link looks like, the press goes
+       straight to the engine, and the file is left exactly as it was. */
+    {
+        static const enum link_state links[] = { LINK_NONE, LINK_UNAUTH, LINK_AUTH };
+        static const char *const stale = "type=btkeyboard\nbdaddr=" FIRE_TV "\n";
+        size_t i;
+        for (i = 0; i < sizeof(links) / sizeof(links[0]); i++) {
+            memset(&s, 0, sizeof(s));
+            s.link = links[i];
+            s.link_addr = FIRE_TV;
+            s.target = stale;
+            s.profile = "type=btkeyboard\n";
+            /* No saved device at all, then only some other one. */
+            s.store = i == 1 ? STORE("btkeyboard") : NULL;
+            rc = press("201", &s, out, sizeof(out));
+            calls = get("calls.log");
+            check_lacks("stale target naming a stock device: no hcitool dc", calls, "hcitool dc");
+            check_lacks("stale target naming a stock device: no bthid.connect", calls, "bthid.connect");
+            check_lacks("stale target naming a stock device: no link key reload", calls, "putkey");
+            check("stale target naming a stock device: the key goes to the engine",
+                engine_got_the_key("201") && rc == SEND_OK, evidence);
+            check("stale target naming a stock device: the file is not deleted or rewritten",
+                strcmp(get("bthid_target"), stale) == 0, evidence);
+        }
+        /* The reconnect after a cancelled pairing (routes_pairing.c) follows
+           the same rule: nothing for the stock device, a connect for the
+           keyboard pairing. */
+        s.link = LINK_UNAUTH;
+        s.store = NULL;
+        press("401", &s, out, sizeof(out));
+        drop("calls.log");
+        rc = ensure_ir_bluetooth_connection("201", out, sizeof(out));
+        snprintf(evidence, sizeof(evidence), "cancelled pairing, device 201, result %d\n  calls: %s", rc, get("calls.log"));
+        check("cancelled pairing, stale target naming a stock device: the hub connects nothing",
+            rc == 0 && strstr(get("calls.log"), "bthid.connect") == NULL && strstr(get("calls.log"), "hcitool dc") == NULL, evidence);
+        check("cancelled pairing, stale target naming a stock device: the file is untouched",
+            strcmp(get("bthid_target"), stale) == 0, evidence);
+        s.link = LINK_NONE;
+        s.link_addr = KEYBOARD;
+        s.target = "type=btkeyboard\nbdaddr=" KEYBOARD "\n";
+        s.store = STORE("btkeyboard");
+        press("401", &s, out, sizeof(out));
+        drop("calls.log");
+        rc = ensure_ir_bluetooth_connection("202", out, sizeof(out));
+        snprintf(evidence, sizeof(evidence), "cancelled pairing, device 202, result %d\n  calls: %s", rc, get("calls.log"));
+        check("cancelled pairing, keyboard pairing: connected as its saved type", rc == 1 &&
+            strstr(get("calls.log"), "hal bthid.connect {\"type\":\"btkeyboard\",\"bdaddr\":\"" KEYBOARD "\"}") != NULL, evidence);
+    }
+
+    /* The saved device is the proof, and its type is the profile. A target
+       whose type differs (the old code wrote the hub's saved profile there)
+       doesn't change it, and a saved device at this address that the hub is
+       not pointed at is not connected. */
+    memset(&s, 0, sizeof(s));
+    s.link = LINK_NONE;
+    s.link_addr = KEYBOARD;
+    s.target = "type=btkeyboard\nbdaddr=" KEYBOARD "\n";
+    s.store = STORE("fire");
+    press("202", &s, out, sizeof(out));
+    check_has("saved device of another type than the target says: connects as the saved device's type", get("calls.log"),
+        "hal bthid.connect {\"type\":\"fire\",\"bdaddr\":\"" KEYBOARD "\"}");
+    s.store = STORE("nonsense");
+    rc = press("202", &s, out, sizeof(out));
+    check("saved device with an unknown type is no pairing: straight to the engine",
+        strstr(get("calls.log"), "bthid.connect") == NULL && engine_got_the_key("202") && rc == SEND_OK, evidence);
+    s.store = STORE("btkeyboard");
+    s.target = NULL;
+    rc = press("202", &s, out, sizeof(out));
+    check("saved device the hub is not pointed at (no saved target): straight to the engine",
+        strstr(get("calls.log"), "bthid.connect") == NULL && engine_got_the_key("202") && rc == SEND_OK, evidence);
 
     /* -- a device with no valid address -------------------------------------- */
     memset(&s, 0, sizeof(s));

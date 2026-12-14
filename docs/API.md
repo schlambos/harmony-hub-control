@@ -902,7 +902,7 @@ LG TVs pair through their own routes (`/api/androidtv/pair-*`,
 | `GET /api/pairing/find?deviceId=` | | `{"ok":true,"searched":true,"found":[{"host":"<tv-ip>","match":true}]}`: an SSDP search (2.5 s) for the device's search target, from its `AutoDetectedDevice.USN`; only answers that name that search target count (some devices answer every search); `match` is true for the address whose USN carries the device's UDN. `searched` is false when the device has no USN, so there's nothing to search for |
 | `POST /api/pairing/start` | `{"deviceId", "host"}` (`host` for `ip-register` only) | `{"ok":true,"step":"code"}` (the TV shows a code), `{"ok":true,"step":"select"}` (the hub offers itself as "Harmony Keyboard"), or `{"ok":true,"step":"done"}` when it paired at once (a TV that knows the hub already, below; a Bluetooth device that connected straight away) |
 | `POST /api/pairing/finish` | `{"deviceId", "host", "code"}` (`host` and `code` for `ip-register` only) | `{"ok":true,"step":"done"}`; for `bluetooth`, `{"ok":true,"step":"select","waiting":true}` until the device picks the hub |
-| `POST /api/pairing/cancel` | `{"deviceId"}` | `{"ok":true}`; for `bluetooth`, the hub stops being discoverable. Start's `bluetoothunpairing` made the engine forget the device, but the device keeps its bond, so cancel asks `bluetoothpairing` once more (first connecting to the DeviceList address, as before a send, when the link has dropped): when that answers 200, the engine saves the address again and cancel answers `{"ok":true,"step":"done"}`; otherwise the device stays unpaired until it is paired again |
+| `POST /api/pairing/cancel` | `{"deviceId"}` | `{"ok":true}`; for `bluetooth`, the hub stops being discoverable. Start's `bluetoothunpairing` made the engine forget the device, but the device keeps its bond, so cancel asks `bluetoothpairing` once more (when the link has dropped, first connecting to the DeviceList address by the same rule as before a send: only a device the Bluetooth page saved as one of its keyboards, never a stock device): when that answers 200, the engine saves the address again and cancel answers `{"ok":true,"step":"done"}`; otherwise the device stays unpaired until it is paired again |
 
 All three POSTs take a same-origin JSON request only. Errors are
 `{"ok":false,"error"}` with 400 (a bad body), 404 (no such device), 409 (a
@@ -1220,14 +1220,18 @@ engine: it connects the device with the device's own type when an activity
 starts and sends each key over the hub's HID link, as it does for the
 physical remote. `/api/ir-send` hands the command to the engine and leaves
 that link and its profile alone, so it never drops a link or connects the
-device as another profile (#550). Only a device whose `BTAddress` is the
-saved target of the hub's own Bluetooth keyboard pairing
-(`/data/codex/bthid_target`, written by the Bluetooth page) is connected
-first: when it is disconnected, `/api/ir-send` establishes and verifies a
-stable link to it as that pairing's profile, then submits the requested
-Harmony command. This avoids losing the first key while the native HAL is
-still connecting. A device with no valid `BTAddress` is refused with
-`bt-not-connected`.
+device as another profile (#550). Only one of the hub's own Bluetooth
+keyboard pairings is connected first, and two records must both name the
+device's `BTAddress`: a device saved on the Bluetooth page
+(`/data/codex/bt-devices.json`) and the saved target
+(`/data/codex/bthid_target`). When that device is disconnected,
+`/api/ir-send` establishes and verifies a stable link to it as the type it
+was saved with, then submits the requested Harmony command. This avoids
+losing the first key while the native HAL is still connecting. The saved
+target alone is not enough: builds up to 2.6.0-rc3 wrote it after any
+Bluetooth connect that worked, so it can name a stock device. Such a target
+is ignored; nothing deletes or rewrites it on a key press. A device with no
+valid `BTAddress` is refused with `bt-not-connected`.
 
 Physical Harmony remotes require more configuration than direct WebGUI
 control. A device needs a `16417Device<id>` button map; otherwise it can

@@ -11,7 +11,8 @@ trap 'rm -rf "$dir"' EXIT
 mkdir "$dir/bin"
 # Source-level guard: both press paths (a tap and a hold) take the Bluetooth
 # step through bt_press_preconnect, never the pairing flow's connect directly.
-test "$(grep -c 'bt_press_preconnect(device_id' payload/source/webui/routes_ir.c)" = 2
+test "$(grep -c 'bt_connection = bt_press_preconnect(device_id' payload/source/webui/routes_ir.c)" = 1
+test "$(grep -c 'bt = bt_press_preconnect(device_id' payload/source/webui/routes_ir.c)" = 1
 test "$(grep -c 'ensure_ir_bluetooth_connection(device_id' payload/source/webui/routes_ir.c)" = 0
 
 cat >"$dir/bin/hcitool" <<EOF
@@ -62,6 +63,7 @@ ${CC:-cc} -std=gnu99 -O1 -w -I payload/source -I payload/source/webui \
   -DDEVICE_LIST="\"$dir/DeviceList.json\"" \
   -DHUB_ID_FILE="\"$dir/hub_id\"" \
   -DBT_TARGET_FILE="\"$dir/bthid_target\"" \
+  -DBT_DEVICE_STORE="\"$dir/bt-devices.json\"" \
   -DBT_PROFILE_FILE="\"$dir/bthid_profile\"" \
   -DIR_EVENT_LOG="\"$dir/ir-events.log\"" \
   -DHUB_FALLBACK_STAMP="\"$dir/fallback.stamp\"" \
