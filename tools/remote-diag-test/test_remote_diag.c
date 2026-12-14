@@ -573,6 +573,82 @@ static void test_mode2_repair(void) {
     CHECK(e.provision_mode == RDIAG_MODE_NUMERIC_2, "log mode=2: %d", e.provision_mode);
 }
 
+/* The doctor's reboot cap: a recent restart record says the repair did not
+   stick, hides Repair hub setup and tells the user what to do. */
+static void test_doctor_reboot_cap(void) {
+    static const char *const msg =
+        "The hub tried to repair its setup (mode) and the repair didn't stick, so it stopped restarting. "
+        "Restart the hub once by hand; if this message comes back, post the remote setup check's report on GitHub.";
+    char rule[16];
+    long last_epoch = 0, last_uptime = 0;
+    int skips = 0;
+    struct rdiag_static s;
+    struct rdiag_events e;
+    struct rdiag_verdict v;
+
+    CHECK(rdiag_doctor_reboot_parse("{\"rule\":\"mode\",\"time\":1792850000,\"uptime\":20,\"skips\":2}\n",
+        rule, sizeof(rule), &last_epoch, &last_uptime, &skips) == 1 &&
+        strcmp(rule, "mode") == 0 && last_epoch == 1792850000L && last_uptime == 20 && skips == 2,
+        "parse doctor reboot record: rule '%s' time %ld uptime %ld skips %d",
+        rule, last_epoch, last_uptime, skips);
+    CHECK(rdiag_doctor_reboot_parse("{\"rule\":\"account\",\"time\":0,\"uptime\":-1}\n",
+        rule, sizeof(rule), &last_epoch, &last_uptime, &skips) == 1 &&
+        strcmp(rule, "account") == 0 && last_epoch == 0 && last_uptime == -1 && skips == 0,
+        "parse unset-clock record: rule '%s' time %ld uptime %ld skips %d",
+        rule, last_epoch, last_uptime, skips);
+    CHECK(rdiag_doctor_reboot_parse("not json\n", rule, sizeof(rule), &last_epoch, &last_uptime, &skips) == 0,
+        "reject unreadable reboot record");
+    CHECK(rdiag_doctor_reboot_parse("{\"time\":1,\"uptime\":2}\n", rule, sizeof(rule),
+        &last_epoch, &last_uptime, &skips) == 0, "reject record without rule");
+    CHECK(rdiag_doctor_reboot_parse("{\"rule\":\"bad rule\",\"time\":1,\"uptime\":2}\n", rule, sizeof(rule),
+        &last_epoch, &last_uptime, &skips) == 0, "reject record with unsafe rule");
+    CHECK(rdiag_doctor_reboot_parse(NULL, rule, sizeof(rule), &last_epoch, &last_uptime, &skips) == 0,
+        "reject null record");
+
+    CHECK(rdiag_doctor_reboot_capped(1792850000L + 59, 1792850000L, 20, 0) == 1, "cap holds inside an hour");
+    CHECK(rdiag_doctor_reboot_capped(1792850000L + 3600, 1792850000L, 20, 0) == 0, "cap lifts at an hour");
+    CHECK(rdiag_doctor_reboot_capped(1792850000L + 3601, 1792850000L, 20, 0) == 0, "cap lifts past an hour");
+    CHECK(rdiag_doctor_reboot_capped(1792850000L + 10, 0, 20, 0) == 1,
+        "pre-NTP record with a now-valid clock still holds");
+    CHECK(rdiag_doctor_reboot_capped(15, 40, 20, 0) == 1, "unset boot clock holds");
+    CHECK(rdiag_doctor_reboot_capped(15, 40, 20, RDIAG_DOCTOR_REBOOT_MAX_UNSET_SKIPS) == 0,
+        "unset boot clock retries after the skipped-boot bound");
+    CHECK(rdiag_doctor_reboot_capped(15, 40, 700, 0) == 0,
+        "record written after ten minutes of uptime is not just-now");
+    CHECK(rdiag_doctor_reboot_capped(1792850000L + 10, 1792850000L + 100, 20, 0) == 1,
+        "record timestamp ahead of the clock holds");
+    CHECK(rdiag_doctor_reboot_capped(1792850000L + 10, 1792850000L + 100, 20,
+        RDIAG_DOCTOR_REBOOT_MAX_UNSET_SKIPS) == 0,
+        "future record retries after the skipped-boot bound");
+
+    good_static(&s);
+    s.mode = RDIAG_MODE_NUMERIC_2;
+    s.cloud_blocker = RDIAG_YES;
+    s.doctor_reboot_capped = 1;
+    snprintf(s.doctor_reboot_rule, sizeof(s.doctor_reboot_rule), "mode");
+    rdiag_events_init(&e);
+    rdiag_classify(&s, &e, RDIAG_CAP_NONE, &v);
+    CHECK(v.repair == RDIAG_REPAIR_DOCTOR_CAPPED, "capped mode 2: repair %d, want hidden (%d)",
+        v.repair, RDIAG_REPAIR_DOCTOR_CAPPED);
+    CHECK(has(v.detail, msg), "capped mode 2: message says the repair didn't stick and what to do: %s", v.detail);
+    CHECK(has(v.detail, "Repair hub setup is hidden while the restart cap holds"),
+        "capped mode 2: says why the button is hidden: %s", v.detail);
+    CHECK(!has(v.detail, "Repair hub setup restarts the hub"), "capped mode 2: no repair promise: %s", v.detail);
+    CHECK(!has(v.detail, "Repair hub setup saves"), "capped mode 2: no mode2 repair promise: %s", v.detail);
+
+    good_static(&s);
+    s.account_id = RDIAG_NO;
+    s.remote_id = RDIAG_YES;
+    s.cloud_blocker = RDIAG_YES;
+    s.doctor_reboot_capped = 1;
+    snprintf(s.doctor_reboot_rule, sizeof(s.doctor_reboot_rule), "account");
+    rdiag_events_init(&e);
+    rdiag_classify(&s, &e, RDIAG_CAP_NONE, &v);
+    CHECK(v.repair == RDIAG_REPAIR_DOCTOR_CAPPED &&
+        has(v.detail, "The hub tried to repair its setup (account) and the repair didn't stick"),
+        "capped account: names the rule and hides the button: %s", v.detail);
+}
+
 /* rdiag_prefs_set_mode3: one token changes, every other byte stays. */
 static void expect_rewrite(const char *in, const char *want, const char *what) {
     char out[512];
@@ -830,6 +906,7 @@ int main(void) {
     test_verdicts_from_logs();
     test_verdicts_from_saved_state();
     test_mode2_repair();
+    test_doctor_reboot_cap();
     test_prefs_rewrite();
     test_precedence();
     test_scanner();

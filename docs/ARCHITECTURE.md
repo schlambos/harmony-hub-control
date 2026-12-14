@@ -87,6 +87,7 @@ rotation; the breadcrumb stays on flash because it is the evidence of why a hub 
 | --- | --- | --- | --- | --- |
 | `/data/codex/last-boot.log` | `codex_breadcrumb.sh` (one boot line, batched error flushes) | 32 KB; 256 KB hard limit | Bounded ring-buffer trim before and after every append; **fail-closed** appends (unknown size or failed trim refuses the write); enforced at boot before anything else writes; over the hard limit and untrimmable, the file is dropped and only its kept tail written back | Appends refused; the hub recovers its flash instead of reboot-looping |
 | `/data/codex/hub-doctor.log` | The hub doctor (`netservicestarter.lua`, one note per repaired boot) | 16 KB | `doctorNote` drops the old notes past the cap; the diagnostic shows the newest ones | pcall'd: the note is dropped, the repair still runs |
+| `/data/codex/hub-doctor-reboot` | The hub doctor (`netservicestarter.lua` `offlineSetup.writeDoctorReboot`) | One line, a few dozen bytes: one JSON object with `rule`, `time`, `uptime`, `skips` | Rewritten whole in place before a capped doctor restart (or a deferred boot), then read back to verify | Read or write fails (full flash): the doctor does not restart |
 | Doctor `.bak` copies (`preferences.account.bak`, `preferences.mode<N>.bak[.1]`, `Context.json.doctor.bak`) | The doctor's rules and `routes_remote_diag.c` | The file each rule backs up; at most 2 copies of each | `saveDataFile` overwrite + `.bak`→`.bak.1` rotation; each rule runs once, then restarts the hub | The repair is refused and the original restored |
 | `/data/luaworks/...` (statedigest, policymgr, preferences, engine files) | The engine (`saveDataFile`) and the web UI's import (`write_file_atomic_ex`) | Each file written whole from bounded memory; imports bounded by `MAX_IMPORT_BODY` | Engine writes are whole-file; import restores are temp+rename | Import refused/reported; engine saves are pcall'd |
 | `/data/codex/statedigest-offer` | `netservicestarter.lua` sync baselines | A fixed ~50-byte record, written only when it changes | `statedigestRecord.write`'s change check | pcall'd: sync falls back to empty baselines |
@@ -104,6 +105,12 @@ rotation; the breadcrumb stays on flash because it is the evidence of why a hub 
 | `/cache/bin/bthid_keyboard` | `init.sh`, `hub_update.sh` `start_services` | One symlink | Temp + rename, never `ln -sf` | The old link keeps working |
 | `/data/codex/androidtv`, `/data/codex/webos` | Web UI plugin inputs | Each member ≤ 2 MB | Written whole from size-checked requests | Write fails → error reply |
 | Files Melodious only removes: `/data/codex/ir-events.log` (pre-2.6), `/data/codex/update-backups`, `/data/rootssh/bin/*`, Harmony-NG files | The legacy cleanups | — | Removed, never written | Nothing new is written |
+
+The doctor's record also enforces the reboot cap: a restart less than an hour
+ago skips every repair that needs a restart on that boot, and the remote setup
+check hides Repair hub setup while the cap holds. With the clock unset at boot
+(1970) the record counts deferred boots instead of trusting the clock, up to a
+bounded number of retries.
 
 The two file classes that had **no enforced cap** before #575: `last-boot.log` (its trim failed
 open, and its memory was bounded by the file, not the cap) and `hub-doctor.log` (an append with no

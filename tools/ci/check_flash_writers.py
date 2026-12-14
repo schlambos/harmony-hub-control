@@ -39,6 +39,11 @@ FLASH_WRITERS: dict[str, tuple[str, str, str]] = {
         "netservicestarter.lua doctorNote: over the cap the old notes are dropped and the new note starts a fresh file",
         "pcall'd: the note is dropped, the repair still runs",
     ),
+    "/data/codex/hub-doctor-reboot": (
+        "one line, a few dozen bytes (one JSON object: rule, time, uptime, skips)",
+        "netservicestarter.lua offlineSetup.writeDoctorReboot: saveDataFile overwrites it whole in place before a doctor restart or a deferred boot, read back to verify",
+        "read or write fails (full flash): the doctor does not restart; it fails closed",
+    ),
     # Doctor rule backups: each rule runs once per repair and then restarts
     # the hub; saveDataFile overwrites, remote_diag.c keeps at most two
     # (.bak -> .bak.1). Bounded by the file each rule backs up.

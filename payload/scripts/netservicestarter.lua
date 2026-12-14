@@ -1848,6 +1848,150 @@ end
 -- the cloud blocker on; with it off the diagnostic says to turn it on.
 offlineSetup.DOCTOR_LOG = "/data/codex/hub-doctor.log"
 
+-- The hub doctor reboots the hub for at most one repair an hour. Without this
+-- cap, anything that undoes a repair after the restart makes every boot look
+-- the same to the doctor and the hub reboots every 15 seconds forever. The
+-- record is a single JSON line on flash: the rule, when the reboot was queued,
+-- the uptime at that moment, and how many capped boots have deferred it while
+-- the clock is unset. If the record cannot be read or written (for example a
+-- full flash), the doctor fails closed and does not reboot.
+offlineSetup.DOCTOR_REBOOT_FILE = "/data/codex/hub-doctor-reboot"
+offlineSetup.DOCTOR_REBOOT_FILE_NAME = "hub-doctor-reboot"
+offlineSetup.DOCTOR_REBOOT_FOLDER = "codex"
+offlineSetup.DOCTOR_REBOOT_CAP_SECONDS = 3600
+offlineSetup.DOCTOR_REBOOT_VALID_EPOCH_MIN = 1700000000
+offlineSetup.DOCTOR_REBOOT_UNSET_UPTIME_MAX = 600
+offlineSetup.DOCTOR_REBOOT_MAX_SKIPS = 5
+
+function offlineSetup.doctorNowEpoch()
+  local ok, now = pcall(os.time)
+  if ok and type(now) == "number" then
+    return now
+  end
+  return 0
+end
+
+function offlineSetup.readBootUptime()
+  if not io or type(io.open) ~= "function" then
+    return nil
+  end
+  local f = io.open("/proc/uptime", "r")
+  if not f then
+    return nil
+  end
+  local okRead, text = pcall(f.read, f, "*a")
+  pcall(f.close, f)
+  if not okRead or type(text) ~= "string" then
+    return nil
+  end
+  local secs = text:match("^(%d+)")
+  return secs and tonumber(secs) or nil
+end
+
+function offlineSetup.readDoctorReboot()
+  if type(system.fileExists) ~= "function" then
+    return nil, "unreadable"
+  end
+  local okExists, exists = pcall(system.fileExists,
+    offlineSetup.DOCTOR_REBOOT_FILE_NAME, offlineSetup.DOCTOR_REBOOT_FOLDER)
+  if not okExists then
+    return nil, "unreadable"
+  end
+  if not exists then
+    return nil, "absent"
+  end
+  local okLoad, raw = pcall(system.loadDataFile,
+    offlineSetup.DOCTOR_REBOOT_FILE_NAME, offlineSetup.DOCTOR_REBOOT_FOLDER)
+  if not okLoad or type(raw) ~= "string" or raw == "" then
+    return nil, "unreadable"
+  end
+  local okDecode, data = pcall(json.decode, raw)
+  if not okDecode or type(data) ~= "table" then
+    return nil, "unreadable"
+  end
+  local rule = data.rule
+  local lastTime = tonumber(data.time)
+  local lastUptime = tonumber(data.uptime)
+  if type(rule) ~= "string" or not rule:match("^[%w_%-]+$") or #rule > 15
+      or lastTime == nil or lastUptime == nil then
+    return nil, "unreadable"
+  end
+  local skips = tonumber(data.skips) or 0
+  if skips < 0 or skips ~= math.floor(skips) then
+    skips = 0
+  end
+  return {rule = rule, time = lastTime, uptime = lastUptime, skips = skips}, "ok"
+end
+
+function offlineSetup.writeDoctorReboot(rule, now, uptime, skips)
+  local okEncode, text = pcall(json.encode, {
+    rule = tostring(rule or "setup"),
+    time = math.floor(tonumber(now) or 0),
+    uptime = math.floor(tonumber(uptime) or -1),
+    skips = math.floor(tonumber(skips) or 0),
+  })
+  if not okEncode or type(text) ~= "string" then
+    return false
+  end
+  text = text .. "\n"
+  local okSave, saved = pcall(system.saveDataFile,
+    offlineSetup.DOCTOR_REBOOT_FILE_NAME, text, offlineSetup.DOCTOR_REBOOT_FOLDER)
+  if not okSave or saved == false then
+    return false
+  end
+  local okLoad, raw = pcall(system.loadDataFile,
+    offlineSetup.DOCTOR_REBOOT_FILE_NAME, offlineSetup.DOCTOR_REBOOT_FOLDER)
+  return okLoad and raw == text
+end
+
+-- True when a doctor restart is still capped. The clock can be unset at boot
+-- (1970, before NTP), so a record written at uptime under ten minutes with an
+-- unset clock counts as "just now"; skipped boots are counted in the record so
+-- an unset clock can neither loop nor block a repair forever. When the clock
+-- becomes valid, the record is anchored to it so the hour still expires.
+function offlineSetup.doctorRebootCapped()
+  if offlineSetup.restartQueued then
+    return false
+  end
+  local record, status = offlineSetup.readDoctorReboot()
+  if status == "absent" then
+    return false
+  end
+  if status ~= "ok" then
+    return true
+  end
+  local now = offlineSetup.doctorNowEpoch()
+  local nowValid = now >= offlineSetup.DOCTOR_REBOOT_VALID_EPOCH_MIN
+  local lastValid = record.time >= offlineSetup.DOCTOR_REBOOT_VALID_EPOCH_MIN
+  if nowValid and lastValid then
+    local age = now - record.time
+    if age >= 0 then
+      return age < offlineSetup.DOCTOR_REBOOT_CAP_SECONDS
+    end
+  end
+  if record.uptime < offlineSetup.DOCTOR_REBOOT_UNSET_UPTIME_MAX then
+    if not lastValid and nowValid then
+      offlineSetup.writeDoctorReboot(record.rule, now, record.uptime, record.skips)
+      return true
+    end
+    if record.skips >= offlineSetup.DOCTOR_REBOOT_MAX_SKIPS then
+      return false
+    end
+    offlineSetup.writeDoctorReboot(record.rule, record.time, record.uptime, record.skips + 1)
+    return true
+  end
+  return false
+end
+
+function offlineSetup.logDoctorRebootCap(rule)
+  if offlineSetup.capLogged then
+    return
+  end
+  offlineSetup.capLogged = true
+  offlineSetup.doctorNote("reboot-cap", "the hub tried to repair this (" .. tostring(rule) ..
+    ") and it didn't stick; repairs that need a restart are skipped for up to an hour")
+end
+
 -- Capped like every other Melodious file on flash (#575): a hub whose repair
 -- keeps failing restarts on every boot, and each boot would add a note. The
 -- remote diagnostic shows the first 8 KB of this file, so past 16 KB the old
@@ -1900,8 +2044,13 @@ end
 
 -- Every rule that changes provision/preferences restarts the hub once: other
 -- tasks read it at start (setup account.lua keeps its own copy).
-function offlineSetup.doctorRestart()
+function offlineSetup.doctorRestart(rule)
   if offlineSetup.restartQueued then
+    return
+  end
+  local uptime = offlineSetup.readBootUptime()
+  if not offlineSetup.writeDoctorReboot(rule, offlineSetup.doctorNowEpoch(), uptime, 0) then
+    offlineSetup.doctorNote("reboot-cap", "could not save the restart record, so the hub did not restart")
     return
   end
   offlineSetup.restartQueued = true
@@ -1934,6 +2083,10 @@ function offlineSetup.repairAccountId()
   if type(raw) ~= "string" or raw == "" then
     return false
   end
+  if offlineSetup.doctorRebootCapped() then
+    offlineSetup.logDoctorRebootCap("account")
+    return false
+  end
   system.saveDataFile("preferences.account.bak", raw, offlineSetup.PROVISION_FOLDER)
   if system.loadDataFile("preferences.account.bak", offlineSetup.PROVISION_FOLDER) ~= raw then
     log.notice("codex hub doctor: account: could not keep a copy of preferences, left as is")
@@ -1952,7 +2105,7 @@ function offlineSetup.repairAccountId()
     return false
   end
   offlineSetup.doctorNote("account", "no account id; added the local one; copy kept as preferences.account.bak")
-  offlineSetup.doctorRestart()
+  offlineSetup.doctorRestart("account")
   return true
 end
 
@@ -1978,6 +2131,10 @@ function offlineSetup.repairMode2Preferences()
   local decodeOk, before = pcall(json.decode, raw)
   if not decodeOk or type(before) ~= "table" or offlineSetup.doctorModeLabel(before) ~= label then
     log.notice("codex hub setup: mode " .. label .. " but preferences not a JSON object with that mode, left as is")
+    return false
+  end
+  if offlineSetup.doctorRebootCapped() then
+    offlineSetup.logDoctorRebootCap("mode")
     return false
   end
   local backup = "preferences.mode" .. label .. ".bak"
@@ -2024,7 +2181,7 @@ function offlineSetup.repairMode2Preferences()
   log.notice("codex hub setup: mode " .. (label == "text3" and "\"3\"" or label) ..
     " changed to 3; copy kept as " .. backup .. ", restarting once")
   offlineSetup.doctorNote("mode", "mode " .. label .. " changed to 3; copy kept as " .. backup)
-  offlineSetup.doctorRestart()
+  offlineSetup.doctorRestart("mode")
   return true
 end
 

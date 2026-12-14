@@ -75,6 +75,8 @@ struct rdiag_static {
     int remotes_read;              /* rf.info answered */
     int screen_remotes;            /* paired remotes with a screen (EquadID 16417) */
     int cloud_blocker;             /* cloud blocker on: RDIAG_YES, off: RDIAG_NO, not read: unknown */
+    int doctor_reboot_capped;      /* the doctor's reboot cap holds: a recent restart did not stick */
+    char doctor_reboot_rule[16];   /* the rule named in the doctor's reboot record */
 };
 
 void rdiag_static_init(struct rdiag_static *s);
@@ -153,7 +155,10 @@ enum rdiag_repair {
     /* Any other problem the hub doctor fixes at boot (netservicestarter.lua
        offlineSetup): "Repair hub setup" restarts the hub so it runs. */
     RDIAG_REPAIR_DOCTOR,
-    RDIAG_REPAIR_DOCTOR_BLOCKER_OFF
+    RDIAG_REPAIR_DOCTOR_BLOCKER_OFF,
+    /* The doctor's reboot cap holds (a recent repair did not stick):
+       "Repair hub setup" is hidden, and the check says to restart by hand. */
+    RDIAG_REPAIR_DOCTOR_CAPPED
 };
 
 /* The hub doctor's rules, as netservicestarter.lua applies them at boot
@@ -171,6 +176,20 @@ enum rdiag_rule {
 /* The rules that match the saved state (enum rdiag_rule bits), 0 for none.
    The cloud blocker is not part of it: every rule needs it on. */
 int rdiag_doctor_rules(const struct rdiag_static *s);
+
+/* The doctor's reboot record (/data/codex/hub-doctor-reboot), in the same
+   shape netservicestarter.lua writes: {"rule":"mode","time":...,"uptime":...,
+   "skips":...}. 1 when parsed, 0 when unreadable or malformed. */
+#define RDIAG_DOCTOR_REBOOT_CAP_SECONDS 3600L
+#define RDIAG_DOCTOR_REBOOT_VALID_EPOCH_MIN 1700000000L
+#define RDIAG_DOCTOR_REBOOT_UNSET_UPTIME_MAX 600L
+#define RDIAG_DOCTOR_REBOOT_MAX_UNSET_SKIPS 5
+int rdiag_doctor_reboot_parse(const char *text, char *rule, size_t rulelen,
+        long *last_epoch, long *last_uptime, int *skips);
+/* 1 while the doctor's restart cap holds for that record at now_epoch:
+   inside an hour, or written at boot uptime under ten minutes with an unset
+   clock until the skipped-boot count lets a retry through. */
+int rdiag_doctor_reboot_capped(long now_epoch, long last_epoch, long last_uptime, int skips);
 
 struct rdiag_verdict {
     const char *code;              /* stable: the web UI and the tests key on it */
