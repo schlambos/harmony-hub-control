@@ -1848,14 +1848,27 @@ end
 -- the cloud blocker on; with it off the diagnostic says to turn it on.
 offlineSetup.DOCTOR_LOG = "/data/codex/hub-doctor.log"
 
+-- Capped like every other Melodious file on flash (#575): a hub whose repair
+-- keeps failing restarts on every boot, and each boot would add a note. The
+-- remote diagnostic shows the first 8 KB of this file, so past 16 KB the old
+-- notes are dropped and the new note starts a fresh file; the notes that
+-- remain are always the newest ones.
+offlineSetup.DOCTOR_LOG_MAX_BYTES = 16384
+
 function offlineSetup.doctorNote(rule, text)
   log.notice("codex hub doctor: " .. rule .. ": " .. text)
   pcall(function()
     local f = io.open(offlineSetup.DOCTOR_LOG, "a")
-    if f then
-      f:write(os.date("!%Y-%m-%dT%H:%M:%SZ"), " ", rule, " ", text, "\n")
+    if not f then return end
+    local size = f:seek("end")
+    if type(size) == "number" and size > offlineSetup.DOCTOR_LOG_MAX_BYTES then
       f:close()
+      os.remove(offlineSetup.DOCTOR_LOG)
+      f = io.open(offlineSetup.DOCTOR_LOG, "a")
+      if not f then return end
     end
+    f:write(os.date("!%Y-%m-%dT%H:%M:%SZ"), " ", rule, " ", text, "\n")
+    f:close()
   end)
 end
 

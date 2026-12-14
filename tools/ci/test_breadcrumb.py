@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -352,6 +353,208 @@ class CapTests(unittest.TestCase):
         self.assertEqual(self.tree.run("flush").returncode, 0)
         for line in self.tree.text().splitlines():
             self.assertTrue(line.endswith(tuple("0123456789")) or line.startswith("==="), line[:80])
+
+
+class BoundedCapTests(unittest.TestCase):
+    """#575: the cap must hold whatever the file's size is.
+
+    rc1 never trimmed, so a hub updating from it arrives with a
+    multi-megabyte last-boot.log. The rc2/rc3 trim read that whole file
+    into awk arrays (lines[NR], seen[$0]): on the reporter's state the
+    first flush loaded the file into memory twice, and on the 32 MB hub-VM
+    the awk OOM-killed the engine (which is what made the real hub reboot
+    every 2 to 3 minutes: the engine stops touching /var/watchdog/luaworks
+    and the stock watchdog resets the hub). These tests pin the property
+    that prevents that: the trim's memory is bounded by the cap, never by
+    the file, and nothing is appended when the cap cannot be guaranteed.
+    """
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="breadcrumb-bounded-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.tree = BreadcrumbTree(self.root)
+
+    @staticmethod
+    def _flush_peak_kb(tree: "BreadcrumbTree") -> tuple[int, int]:
+        """Run one flush in a fresh helper process and report its children's
+        peak RSS in kB. The helper keeps the measurement honest: a test
+        process that has just written a 12 MB file would otherwise fork the
+        flush from ~15-25 MB of its own resident pages (COW at spawn), which
+        lands in RUSAGE_CHILDREN on Linux and swamps the number under test.
+        The helper's own ~10 MB floor is the price; the bound in the test
+        leaves room for it and still catches a whole-file trim."""
+        runner = (
+            "import resource, subprocess, sys\n"
+            "p = subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss\n"
+            "if sys.platform == 'darwin':\n"
+            "    peak //= 1024\n"
+            "print(peak)\n"
+            "raise SystemExit(p.returncode)\n"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", runner, SH, str(SCRIPT), "flush"],
+            env=tree.env(),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        try:
+            peak = int(out.stdout.strip() or 0)
+        except ValueError:
+            peak = 0
+        return out.returncode, peak
+
+    def test_a_12_mb_log_is_cut_to_the_cap_with_bounded_memory(self):
+        """The reporter's state (#575): a 12,271,616-byte last-boot.log.
+        The fixed trim streams the file through two counting passes, so the
+        peak child memory stays bounded by the cap. On the pre-#575 script
+        this fails: keep_newest and unseen read the whole file into awk
+        arrays, and a 12 MB log shows up as 25 MB and more of child RSS
+        (measured: 25,504 kB on this suite's host awk; the OOM it causes on
+        a real 32 MB hub is the hub-vm replay's evidence)."""
+        target = 12271616
+        line = (
+            "Dec 28 19:42:47.322 pimentoblue user.notice luaworks[343]: cs.c.engine [39809]: "
+            "processMessage(res): [ transport: websocket ] [ id: codex-1765000000-099664-303 ] "
+            "[ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]\n"
+        )
+        marker = (
+            "Dec 28 19:42:47.999 pimentoblue user.notice luaworks[343]: cs.c.engine [39809]: "
+            "processMessage(res): [ transport: websocket ] [ id: codex-1765000000-999999-999 ] "
+            "[ cmd: codexactivity.repair ] [ errorCode: 500 ] [ errorString: Internal ]\n"
+        )
+        with open(self.tree.breadcrumb, "w", encoding="utf-8") as f:
+            written = 0
+            n = 0
+            while written + len(line) < target - len(marker):
+                f.write(line.replace("099664", "%06d" % (n % 1000000)))
+                written += len(line)
+                n += 1
+            f.write(marker)
+            written += len(marker)
+            f.write("x" * (target - written - 1) + "\n")
+        self.assertEqual(self.tree.breadcrumb.stat().st_size, target)
+
+        # Nothing new to file: the flush's only job is bringing the file
+        # under the cap, whatever its size.
+        rc, peak_kb = self._flush_peak_kb(self.tree)
+        self.assertEqual(rc, 0, "the flush must succeed")
+        self.assertLessEqual(
+            self.tree.breadcrumb.stat().st_size,
+            32768,
+            "a 12 MB log must be cut to the cap by one flush",
+        )
+        body = self.tree.text()
+        self.assertIn(
+            "errorCode: 500",
+            body,
+            "the newest lines (the marker) survive the cut",
+        )
+        # Bounded by the cap, not by the file: the pre-#575 awk arrays for a
+        # 12 MB log peak at 25 MB and more of child RSS (the helper's own
+        # floor is ~10 MB; the sliding two-pass trim needs a few hundred kB
+        # on top of the awk binary).
+        self.assertLessEqual(
+            peak_kb,
+            20 * 1024,
+            f"the trim's peak child memory must be bounded by the cap, not the file (peak {peak_kb} kB for a 12 MB log)",
+        )
+
+    def test_enforce_cuts_an_oversized_log_and_reports_what_it_freed(self):
+        """The recovery entry point init.sh and the installers call: an
+        oversized log is cut to the cap even with nothing new to file, and
+        the freed size is reported."""
+        self.tree.breadcrumb.parent.mkdir(parents=True, exist_ok=True)
+        lines = ["oversized error line %d %s" % (i, "y" * 100) for i in range(900)]
+        self.tree.breadcrumb.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        before = self.tree.breadcrumb.stat().st_size
+        self.assertGreater(before, 32768)
+
+        done = self.tree.run("enforce")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertLessEqual(self.tree.breadcrumb.stat().st_size, 32768)
+        freed_kb = (before - self.tree.breadcrumb.stat().st_size + 1023) // 1024
+        self.assertIn(
+            f"freed {freed_kb} KB from an oversized last-boot.log",
+            done.stdout,
+        )
+        # An under-cap file is left alone: an idle hub writes nothing.
+        stamp = self.tree.stamp()
+        self.assertEqual(self.tree.run("enforce").returncode, 0)
+        self.assertEqual(done.stdout.count("freed"), 1)
+        self.assertEqual(self.tree.stamp(), stamp)
+
+
+class FailClosedTests(unittest.TestCase):
+    """#575, the fail-closed rule: if the size cannot be read, or a trim
+    fails, nothing is appended, so no path can leave the log growing."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="breadcrumb-failclosed-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.tree = BreadcrumbTree(self.root)
+
+    def _tree_without_ls(self) -> BreadcrumbTree:
+        """A tree whose `ls` fails: file_bytes cannot size the breadcrumb."""
+        tree = BreadcrumbTree(self.root / "nols")
+        (tree.bin / "ls").unlink()
+        (tree.bin / "ls").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (tree.bin / "ls").chmod(0o755)
+        return tree
+
+    def test_nothing_is_appended_when_the_size_cannot_be_read(self):
+        tree = self._tree_without_ls()
+        tree.breadcrumb.parent.mkdir(parents=True, exist_ok=True)
+        tree.breadcrumb.write_text("=== old boot line ===\n", encoding="utf-8")
+        before = tree.stamp()
+
+        # An error line is waiting to be filed, and the file is under the
+        # cap anyway: the append must still be refused, because the size is
+        # not known.
+        (tree.volatile / "codex-init.log").write_text(
+            "Wed Dec  9 08:15:00 UTC 2026 codex offline egress guard exited; restarting\n",
+            encoding="utf-8",
+        )
+        done = tree.run("flush")
+        self.assertNotEqual(done.returncode, 0, "a flush that cannot size the file must fail")
+        self.assertEqual(tree.stamp(), before, "nothing may be appended")
+        self.assertNotIn("offline egress guard exited", tree.text())
+
+        # The boot line too: a boot that cannot guarantee the cap writes
+        # nothing at all.
+        done = tree.run("boot")
+        self.assertNotEqual(done.returncode, 0, "a boot that cannot size the file must fail")
+        self.assertEqual(tree.stamp(), before, "no boot line either")
+        self.assertEqual(tree.text(), "=== old boot line ===\n")
+
+    def test_the_loop_survives_a_refused_flush(self):
+        """The flush loop must not die when a flush is refused: the hub
+        keeps its RAM logs and tries again on the next tick."""
+        tree = self._tree_without_ls()
+        tree.breadcrumb.parent.mkdir(parents=True, exist_ok=True)
+        tree.breadcrumb.write_text("=== old boot line ===\n", encoding="utf-8")
+        before = tree.stamp()
+
+        proc = subprocess.Popen(
+            [SH, str(SCRIPT), "loop"],
+            env=tree.env(BREADCRUMB_INTERVAL="1"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            import time
+
+            time.sleep(5)
+            self.assertIsNone(
+                proc.poll(),
+                "the loop must survive refused flushes (it retries each tick)",
+            )
+        finally:
+            proc.kill()
+            proc.wait()
+        self.assertEqual(tree.stamp(), before, "still nothing appended")
 
 
 if __name__ == "__main__":

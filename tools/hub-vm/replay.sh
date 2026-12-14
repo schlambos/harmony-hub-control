@@ -2,9 +2,13 @@
 # hub-vm: replay the known escapes against older builds, to prove the VM is
 # faithful. Each replay prints REPRODUCED or NOT-REPRODUCED with numbers;
 # a miss is a finding about VM fidelity, not a script failure, so the exit
-# code is 0 unless a boot itself fails.
+# code is 0 unless a boot itself fails — with one exception: the #575
+# flash-log replay is a regression gate (it must FAIL on main and PASS on
+# the fix), so the run exits 1 when the current script does not hold the
+# breadcrumb cap with bounded memory or the installer does not recover the
+# hub. CI has no firmware and skips either way.
 #
-#   sh tools/hub-vm/replay.sh [--kernel 2631|618] [breadcrumb|rc2-enospc|rc2-ram32|all]
+#   sh tools/hub-vm/replay.sh [--kernel 2631|618] [breadcrumb|flash-log-575|rc2-enospc|rc2-ram32|all]
 #
 # Env: HUBVM_KERNEL (2631|618, default 2631), HUBVM_MODE (phram|ide),
 # HUBVM_WEB_PORT (8080), HUBVM_SSH_PORT (12222),
@@ -20,11 +24,12 @@ WEB_PORT="${HUBVM_WEB_PORT:-8080}"
 SSH_PORT="${HUBVM_SSH_PORT:-12222}"
 KEY="${HUBVM_KEY:-}"
 WHICH="all"
+GATE_RC=0
 while [ "$#" -gt 0 ]; do
     case $1 in
         --kernel) KERNEL_SEL=$2; shift 2 ;;
-        breadcrumb|rc2-enospc|rc2-ram32|all) WHICH=$1; shift ;;
-        *) echo "usage: $0 [--kernel 2631|618] [breadcrumb|rc2-enospc|rc2-ram32|all]" >&2; exit 2 ;;
+        breadcrumb|flash-log-575|rc2-enospc|rc2-ram32|all) WHICH=$1; shift ;;
+        *) echo "usage: $0 [--kernel 2631|618] [breadcrumb|flash-log-575|rc2-enospc|rc2-ram32|all]" >&2; exit 2 ;;
     esac
 done
 case "$KERNEL_SEL" in
@@ -289,11 +294,147 @@ replay_rc2_ram32() {
     fi
 }
 
+# --- #575: a log on flash must never fill the hub; a filled hub recovers ---
+# The reporter's state: an rc1 install whose breadcrumb (no working trim) grew
+# until /data was 98% full and the hub rebooted every 2-3 minutes. The gate
+# runs the CURRENT repo's breadcrumb script and installer against that state,
+# so it FAILS on main (the flush loads the whole log into awk, the trim fails
+# open on the full partition, the installer never frees the log) and PASSES
+# with the #575 fix (bounded trim, fail-closed appends, the installer's first
+# hub command recovers the flash).
+replay_flash_log_575() {
+    NAME=replay-575
+    boot_vm "$NAME" 64 || { result flash-log-575-flush FAIL "boot failed"; stop_vm "$NAME"; GATE_RC=1; return; }
+
+    # The engine starts well after the web UI; the flush gate's
+    # engine-alive check is only meaningful once it runs.
+    _w=0
+    while [ "$_w" -lt 120 ]; do
+      [ "$(ssh_run "$NAME" 'ps | grep -c "[l]ua main.lua"')" = "1" ] && break
+      sleep 2; _w=$((_w + 2))
+    done
+
+    # 12,271,616 realistic rc1-breadcrumb bytes (the figure from the report;
+    # jffs2 compression is what lets such a log exist at all). The upload
+    # stops at the partition's real ENOSPC point, which is the physical bound
+    # the replay records.
+    GEN="$HERE/work/last-boot-12m.log"
+    mkdir -p "$HERE/work"
+    [ -f "$GEN" ] || python3 - "$GEN" <<'PYEOF' || { result flash-log-575-flush SKIP "could not generate the log"; stop_vm "$NAME"; return; }
+import random, sys
+random.seed(575)
+target = 12271616
+out, total, i = [], 0, 0
+boot = "=== 2026-12-0%d 0%d:1%d:0%d boot melodious=2.6.0-rc1 kernel=2.6.31-g89d565c ==="
+poll = "Dec %2d %02d:%02d:%02d.%03d pimentoblue user.notice luaworks[343]: cs.c.engine [39809]: processMessage(res): [ transport: websocket ] [ id: codex-%d-%06d-%03d ] [ cmd: connect.statedigest?get ] [ errorCode: 304 ] [ errorString: OK ]"
+err  = "Dec %2d %02d:%02d:%02d.%03d pimentoblue user.notice luaworks[343]: cs.c.engine [39809]: processMessage(res): [ transport: websocket ] [ id: codex-%d-%06d-%03d ] [ cmd: harmony.command?send ] [ errorCode: 500 ] [ errorString: Internal ]"
+lines = []
+while total < target:
+    r = random.random()
+    if r < 0.80:
+        ln = poll % (random.randint(1,28), random.randint(0,23), random.randint(0,59), random.randint(0,59), random.randint(0,999), 1765000000+i, random.randint(0,999999), random.randint(0,999))
+    elif r < 0.97:
+        ln = err % (random.randint(1,28), random.randint(0,23), random.randint(0,59), random.randint(0,59), random.randint(0,999), 1765000000+i, random.randint(0,999999), random.randint(0,999))
+    else:
+        i += 1
+        ln = boot % (random.randint(1,9), random.randint(0,9), random.randint(0,9), random.randint(0,9))
+    lines.append(ln)
+    total += len(ln) + 1
+body = "\n".join(lines) + "\n"
+with open(sys.argv[1], "w") as f:
+    f.write(body[:target-1] + "\n")
+PYEOF
+
+    ssh -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile="$HERE/work/$NAME/known_hosts" \
+        root@127.0.0.1 'cat > /data/codex/last-boot.log' <"$GEN" >/dev/null 2>&1 || true
+    BEFORE=$(ssh_run "$NAME" 'ls -l /data/codex/last-boot.log | awk "{print \$5}"')
+    FREE_BEFORE=$(ssh_run "$NAME" '/data/codex/bin/busybox-extra df /data 2>/dev/null | awk "NR==2{print \$4}"')
+
+    # The current repo's script, run with a peak-memory sampler: duration,
+    # peak awk VmHWM kB, and what is left of the file and the partition.
+    ssh -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile="$HERE/work/$NAME/known_hosts" \
+        root@127.0.0.1 'cat > /var/volatile/codex_breadcrumb_main.sh && chmod 755 /var/volatile/codex_breadcrumb_main.sh' \
+        <"$REPO_ROOT/payload/scripts/codex_breadcrumb.sh" >/dev/null 2>&1
+    ssh -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile="$HERE/work/$NAME/known_hosts" \
+        root@127.0.0.1 'cat > /var/volatile/gate575.sh && chmod 755 /var/volatile/gate575.sh' <<'GATEEOF' >/dev/null 2>&1
+#!/bin/sh
+# Run the real flush once, timed, and watch the peak VmHWM of the awk
+# processes the flush itself spawns (its own process tree: children of the
+# script, and their children). A /proc-wide sampler would catch the hub's
+# background awks — the engine's, netmonitor's, the egress guard's — instead
+# of the one under test.
+T0=$(sed -n "s/^\([0-9]*\)\..*$/\1/p" /proc/uptime)
+/var/volatile/codex_breadcrumb_main.sh flush >/dev/null 2>&1 &
+FP=$!
+PEAK=0
+while kill -0 $FP 2>/dev/null; do
+  v=$(awk -v fp=$FP 'FNR == NR { if ($1 == "Pid:") cp = $2; if ($1 == "PPid:" && $2 == fp) mids[cp] = 1; next }
+      /^Name:/ { n = $2 } /^PPid:/ { pp = $2 } /^VmHWM:/ { if (n == "awk" && (pp == fp || pp in mids) && $2+0 > p) p = $2+0 }
+      END { print p + 0 }' /proc/[0-9]*/status /proc/[0-9]*/status 2>/dev/null)
+  case "$v" in ""|*[!0-9]*) ;; *) [ "$v" -gt "$PEAK" ] && PEAK=$v ;; esac
+done
+wait $FP
+FLUSH_RC=$?
+T1=$(sed -n "s/^\([0-9]*\)\..*$/\1/p" /proc/uptime)
+echo "FLUSH rc=$FLUSH_RC seconds=$((T1-T0))"
+echo "TRIM_PEAK_KB=$PEAK"
+GATEEOF
+    GATE=$(ssh_run "$NAME" 'sh /var/volatile/gate575.sh')
+    MEAS=$(echo "$GATE" | sed -n 's/^FLUSH //p')
+    AFTER=$(ssh_run "$NAME" 'ls -l /data/codex/last-boot.log | awk "{print \$5}"')
+    FREE_AFTER=$(ssh_run "$NAME" '/data/codex/bin/busybox-extra df /data 2>/dev/null | awk "NR==2{print \$4}"')
+    ENGINE=$(ssh_run "$NAME" 'ps | grep -c "[l]ua main.lua"')
+
+    PEAK_KB=$(echo "$GATE" | sed -n 's/^TRIM_PEAK_KB=\([0-9]*\).*/\1/p')
+    SECS=$(echo "$MEAS" | sed -n 's/.*seconds=\([0-9]*\).*/\1/p')
+    FLUSH_OK=1
+    [ -n "$AFTER" ] && [ "$AFTER" -le 32768 ] || FLUSH_OK=0
+    [ -n "$FREE_AFTER" ] && [ "$FREE_AFTER" -ge 1000 ] || FLUSH_OK=0
+    [ -n "$PEAK_KB" ] && [ "$PEAK_KB" -gt 0 ] && [ "$PEAK_KB" -le 4096 ] || FLUSH_OK=0
+    [ "$ENGINE" = "1" ] || FLUSH_OK=0
+    if [ "$FLUSH_OK" = 1 ]; then
+        result flash-log-575-flush PASS "log ${BEFORE}B -> ${AFTER}B, flush ${SECS}s, trim awk peak ${PEAK_KB} kB (the file is never held in memory), /data free ${FREE_BEFORE} -> ${FREE_AFTER} KiB, engine alive"
+    else
+        result flash-log-575-flush FAIL "log ${BEFORE}B -> ${AFTER}B, flush ${SECS:-?}s, trim awk peak ${PEAK_KB:-?} kB, /data free ${FREE_BEFORE} -> ${FREE_AFTER:-?} KiB, engine=${ENGINE:-?} (want: <=32768B, <=4096 kB trim peak, >=1000 KiB free, engine alive)"
+        GATE_RC=1
+    fi
+
+    # The update leg: the repo's installer against the same hub, with the
+    # oversized log back (the flush gate just trimmed it). Its first hub
+    # command must recover the log before flash is measured.
+    ssh -p "$SSH_PORT" -i "$KEY" -o IdentitiesOnly=yes -o BatchMode=yes \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile="$HERE/work/$NAME/known_hosts" \
+        root@127.0.0.1 'cat > /data/codex/last-boot.log' <"$GEN" >/dev/null 2>&1 || true
+    LOG_REFILLED=$(ssh_run "$NAME" 'ls -l /data/codex/last-boot.log | awk "{print \$5}"')
+    PRELOG="$HERE/work/$NAME/preflight.log"
+    python3 "$REPO_ROOT/install_webui.py" --hub-host 127.0.0.1 --port "$SSH_PORT" \
+        --key-path "$KEY" --no-prompt --preflight-only >"$PRELOG" 2>&1 || true
+    FREED=$(grep -o 'freed [0-9]* KB from an oversized log' "$PRELOG" | tail -n 1)
+    LOG_AFTER=$(ssh_run "$NAME" 'ls -l /data/codex/last-boot.log | awk "{print \$5}"')
+    VERDICT=$(grep -o '^verdict=[^ ]*' "$PRELOG" 2>/dev/null | tail -n 1 | cut -d= -f2)
+    FLASH_FREE=$(grep -o '^flash_free_bytes=[0-9]*' "$PRELOG" | tail -n 1)
+    stop_vm "$NAME"
+    UPDATE_OK=1
+    [ -n "$LOG_REFILLED" ] && [ "$LOG_REFILLED" -gt 262144 ] || UPDATE_OK=0
+    [ -n "$FREED" ] || UPDATE_OK=0
+    [ -n "$LOG_AFTER" ] && [ "$LOG_AFTER" -le 32768 ] || UPDATE_OK=0
+    if [ "$UPDATE_OK" = 1 ]; then
+        result flash-log-575-update PASS "refilled to ${LOG_REFILLED}B; installer said '$FREED' as its first hub command; log now ${LOG_AFTER}B; ${FLASH_FREE}; verdict=${VERDICT:-?}"
+    else
+        result flash-log-575-update FAIL "refilled=${LOG_REFILLED:-?}B, installer freed='$FREED', log=${LOG_AFTER:-?}B, ${FLASH_FREE:-no-flash-line}, verdict=${VERDICT:-?} (want: a 'freed N KB from an oversized log' line and a log <=32768B)"
+        GATE_RC=1
+    fi
+}
+
 case "$WHICH" in
     breadcrumb) replay_breadcrumb ;;
+    flash-log-575) replay_flash_log_575 ;;
     rc2-enospc) replay_rc2_enospc ;;
     rc2-ram32) replay_rc2_ram32 ;;
-    all) replay_breadcrumb; replay_rc2_enospc; replay_rc2_ram32 ;;
-    *) echo "usage: $0 [breadcrumb|rc2-enospc|rc2-ram32|all]" >&2; exit 2 ;;
+    all) replay_breadcrumb; replay_flash_log_575; replay_rc2_enospc; replay_rc2_ram32 ;;
+    *) echo "usage: $0 [breadcrumb|flash-log-575|rc2-enospc|rc2-ram32|all]" >&2; exit 2 ;;
 esac
-exit 0
+exit "$GATE_RC"
