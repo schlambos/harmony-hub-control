@@ -125,6 +125,11 @@ static void handle_client(int client) {
         free_request(&req);
         return;
     }
+    if (req.low_memory) {
+        send_insufficient_memory(client, &req, NULL);
+        free_request(&req);
+        return;
+    }
     if (strcmp(req.method, "GET") == 0 && (strcmp(req.path, "/") == 0 || strcmp(req.path, "/index.html") == 0)) {
         render_harmony_shell(client);
     } else if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/assets/harmony-shell.css") == 0) {

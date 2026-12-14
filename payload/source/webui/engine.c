@@ -135,21 +135,27 @@ static void backup_copy_into(const char *dir, const char *const *sources, size_t
     }
 }
 
-void backup_resources(void) {
+void backup_resources_to(char *dir_out, size_t dir_out_len) {
     static const char *const sources[] = {
         DEVICE_LIST, FUNCTION_LIST, PROTOCOL_LIST,
         ACTIVITY_LIST, MAP_LIST, AUTOMATION_CONFIG
     };
     char dir[512], stamp[32];
+    if (dir_out && dir_out_len) dir_out[0] = 0;
     mkdir(RESOURCE_BACKUP_DIR, 0755);
     prune_resource_backups(4);
     if (sys_backup_stamp(stamp, sizeof(stamp)) == 0) {
         snprintf(dir, sizeof(dir), "%s/%s", RESOURCE_BACKUP_DIR, stamp);
         if (mkdir(dir, 0755) == 0 || errno == EEXIST) {
             backup_copy_into(dir, sources, sizeof(sources) / sizeof(sources[0]), 0);
+            if (dir_out && dir_out_len) snprintf(dir_out, dir_out_len, "%s", dir);
         }
     }
     prune_resource_backups(5);
+}
+
+void backup_resources(void) {
+    backup_resources_to(NULL, 0);
 }
 
 void backup_settings(void) {
@@ -222,38 +228,23 @@ int offline_writer_lock(void) {
 
 static int offline_writer_held_lock_fd = -1;
 
-int offline_writer_request_timed(
-    const char *request,
-    size_t request_len,
+int offline_writer_wait_locked(
     const char *request_id,
     char *reply,
     size_t reply_len,
     size_t max_response,
     char *msg,
     size_t msg_len,
-    int lock_wait_ms,
     int answer_wait_ms
 ) {
     char response_id[96], error[512];
     char *response = NULL;
     size_t response_len = 0;
-    int attempt, attempts, rc = -1, lock_fd = -1;
+    int attempt, attempts, rc = -1;
+    if (reply && reply_len) reply[0] = 0;
+    if (msg && msg_len) msg[0] = 0;
     attempts = answer_wait_ms / 100;
     if (attempts < 1) attempts = 1;
-    if (offline_writer_held_lock_fd < 0) {
-        lock_fd = offline_writer_lock_timed(lock_wait_ms);
-        if (lock_fd < 0) {
-            snprintf(msg, msg_len, "another change is still being saved on the hub; try again");
-            return -1;
-        }
-    }
-    unlink(ACTIVITY_RESPONSE_FILE);
-    unlink(ACTIVITY_REQUEST_FILE);
-    if (write_file_atomic(ACTIVITY_REQUEST_FILE, request, request_len) != 0) {
-        snprintf(msg, msg_len, "could not submit the local activity transaction");
-        goto out;
-    }
-    chmod(ACTIVITY_REQUEST_FILE, 0600);
     for (attempt = 0; attempt < attempts; attempt++) {
         response = read_file_alloc(ACTIVITY_RESPONSE_FILE, max_response, &response_len);
         if (response) {
@@ -283,6 +274,40 @@ int offline_writer_request_timed(
 out:
     unlink(ACTIVITY_REQUEST_FILE);
     free(response);
+    return rc;
+}
+
+int offline_writer_request_timed(
+    const char *request,
+    size_t request_len,
+    const char *request_id,
+    char *reply,
+    size_t reply_len,
+    size_t max_response,
+    char *msg,
+    size_t msg_len,
+    int lock_wait_ms,
+    int answer_wait_ms
+) {
+    int rc = -1, lock_fd = -1;
+    if (offline_writer_held_lock_fd < 0) {
+        lock_fd = offline_writer_lock_timed(lock_wait_ms);
+        if (lock_fd < 0) {
+            snprintf(msg, msg_len, "another change is still being saved on the hub; try again");
+            return -1;
+        }
+    }
+    unlink(ACTIVITY_RESPONSE_FILE);
+    unlink(ACTIVITY_REQUEST_FILE);
+    if (write_file_atomic(ACTIVITY_REQUEST_FILE, request, request_len) != 0) {
+        snprintf(msg, msg_len, "could not submit the local activity transaction");
+        unlink(ACTIVITY_REQUEST_FILE);
+        goto out;
+    }
+    chmod(ACTIVITY_REQUEST_FILE, 0600);
+    rc = offline_writer_wait_locked(request_id, reply, reply_len, max_response,
+        msg, msg_len, answer_wait_ms);
+out:
     if (lock_fd >= 0) close(lock_fd);
     return rc;
 }
@@ -301,9 +326,6 @@ int offline_writer_request_sized(
         reply, reply_len, max_response, msg, msg_len,
         OFFLINE_WRITER_LOCK_WAIT_MS, OFFLINE_WRITER_ANSWER_WAIT_MS);
 }
-
-/* The size every writer reply has fitted in so far. */
-#define OFFLINE_WRITER_REPLY_MAX 32768
 
 int offline_writer_request(
     const char *request,
@@ -336,6 +358,173 @@ int offline_writer_request_locked(
     return rc;
 }
 
+void offline_activity_stage_cleanup(void) {
+    unlink(ACTIVITY_STAGE_ACTIVITIES);
+    unlink(ACTIVITY_STAGE_MAPS);
+    unlink(ACTIVITY_STAGE_FUNCTIONS);
+}
+
+static int eng_write_staged_commit_request(
+    const char *request_id,
+    const char *base_revision,
+    const char *backup_dir,
+    int restore_from_backup,
+    int activity_changed,
+    int map_changed,
+    int function_changed,
+    const char *act_file,
+    const char *map_file,
+    const char *fn_file
+) {
+    char tmp[256];
+    FILE *f;
+    int fd, ok = 1;
+    if (snprintf(tmp, sizeof(tmp), "%s.new", ACTIVITY_REQUEST_FILE) >= (int)sizeof(tmp)) return -1;
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    fchmod(fd, 0600);
+    f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        unlink(tmp);
+        return -1;
+    }
+    fputs("{\"id\":", f);
+    json_write_string(f, request_id);
+    fputs(",\"op\":\"CommitActivityResources\",\"staged\":true", f);
+    if (base_revision && base_revision[0]) {
+        fputs(",\"baseRevision\":", f);
+        json_write_string(f, base_revision);
+    }
+    if (backup_dir && backup_dir[0]) {
+        fputs(",\"backupDir\":", f);
+        json_write_string(f, backup_dir);
+    }
+    if (restore_from_backup) {
+        fputs(",\"restoreFromBackup\":true", f);
+    }
+    fprintf(f, ",\"activityChanged\":%s,\"mapChanged\":%s,\"functionChanged\":%s",
+        activity_changed ? "true" : "false",
+        map_changed ? "true" : "false",
+        function_changed ? "true" : "false");
+    if (act_file && act_file[0]) {
+        fputs(",\"activityListFile\":", f);
+        json_write_string(f, act_file);
+    }
+    if (map_file && map_file[0]) {
+        fputs(",\"mapListFile\":", f);
+        json_write_string(f, map_file);
+    }
+    if (fn_file && fn_file[0]) {
+        fputs(",\"functionListFile\":", f);
+        json_write_string(f, fn_file);
+    }
+    fputs("}\n", f);
+    if (ferror(f) || fflush(f) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, ACTIVITY_REQUEST_FILE) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    chmod(ACTIVITY_REQUEST_FILE, 0600);
+    return 0;
+}
+
+int offline_activity_stage_and_submit(
+    const char *activities,
+    size_t activities_len,
+    const char *maps,
+    size_t maps_len,
+    const char *functions,
+    size_t functions_len,
+    const char *base_revision,
+    const char *backup_dir,
+    int activity_changed,
+    int map_changed,
+    int function_changed,
+    char *request_id_out,
+    size_t request_id_len,
+    char *msg,
+    size_t msg_len
+) {
+    char request_id[96];
+    char act_path[512], map_path[512], fn_path[512];
+    int restore_from_backup = 0;
+    if (request_id_out && request_id_len) request_id_out[0] = 0;
+    if (msg && msg_len) msg[0] = 0;
+    act_path[0] = 0;
+    map_path[0] = 0;
+    fn_path[0] = 0;
+    snprintf(request_id, sizeof(request_id), "%ld-%ld-%08x-%08x",
+        (long)getpid(), (long)time(NULL),
+        activities ? resource_hash(activities, activities_len) : 0u,
+        (maps ? resource_hash(maps, maps_len) : 0u) ^
+            (functions ? resource_hash(functions, functions_len) : 0u));
+    unlink(ACTIVITY_RESPONSE_FILE);
+    unlink(ACTIVITY_REQUEST_FILE);
+    offline_activity_stage_cleanup();
+
+    if (activity_changed) {
+        if (activities) {
+            if (write_file_atomic_ex(ACTIVITY_STAGE_ACTIVITIES, activities, activities_len, 0, 0600) != 0) {
+                snprintf(msg, msg_len, "not enough memory or space to stage ActivityList");
+                goto fail;
+            }
+            snprintf(act_path, sizeof(act_path), "%s", ACTIVITY_STAGE_ACTIVITIES);
+        } else if (backup_dir && backup_dir[0]) {
+            restore_from_backup = 1;
+            snprintf(act_path, sizeof(act_path), "%s/ActivityList.json", backup_dir);
+        } else {
+            snprintf(msg, msg_len, "ActivityList source unavailable for staging");
+            goto fail;
+        }
+    }
+    if (map_changed) {
+        if (maps) {
+            if (write_file_atomic_ex(ACTIVITY_STAGE_MAPS, maps, maps_len, 0, 0600) != 0) {
+                snprintf(msg, msg_len, "not enough memory or space to stage MapList");
+                goto fail;
+            }
+            snprintf(map_path, sizeof(map_path), "%s", ACTIVITY_STAGE_MAPS);
+        } else if (backup_dir && backup_dir[0]) {
+            restore_from_backup = 1;
+            snprintf(map_path, sizeof(map_path), "%s/MapList.json", backup_dir);
+        } else {
+            snprintf(msg, msg_len, "MapList source unavailable for staging");
+            goto fail;
+        }
+    }
+    if (function_changed) {
+        if (functions) {
+            if (write_file_atomic_ex(ACTIVITY_STAGE_FUNCTIONS, functions, functions_len, 0, 0600) != 0) {
+                snprintf(msg, msg_len, "not enough memory or space to stage FunctionList");
+                goto fail;
+            }
+            snprintf(fn_path, sizeof(fn_path), "%s", ACTIVITY_STAGE_FUNCTIONS);
+        } else if (backup_dir && backup_dir[0]) {
+            restore_from_backup = 1;
+            snprintf(fn_path, sizeof(fn_path), "%s/FunctionList.json", backup_dir);
+        } else {
+            snprintf(msg, msg_len, "FunctionList source unavailable for staging");
+            goto fail;
+        }
+    }
+    if (eng_write_staged_commit_request(request_id, base_revision, backup_dir,
+            restore_from_backup, activity_changed, map_changed, function_changed,
+            act_path, map_path, fn_path) != 0) {
+        snprintf(msg, msg_len, "could not submit the local activity transaction");
+        goto fail;
+    }
+    if (request_id_out && request_id_len) {
+        snprintf(request_id_out, request_id_len, "%s", request_id);
+    }
+    return 0;
+fail:
+    unlink(ACTIVITY_REQUEST_FILE);
+    offline_activity_stage_cleanup();
+    return -1;
+}
+
 int offline_activity_commit_locked(
     const char *activities,
     size_t activities_len,
@@ -352,56 +541,60 @@ int offline_activity_commit_locked(
     char *msg,
     size_t msg_len
 ) {
-    char request_id[96];
-    char *request = NULL;
-    size_t request_len;
-    int written, rc = -1;
+    char request_id[96], tmp[256];
+    FILE *f;
+    int fd, ok = 1, rc;
     snprintf(request_id, sizeof(request_id), "%ld-%ld-%08x-%08x",
         (long)getpid(), (long)time(NULL),
         resource_hash(activities, activities_len),
         resource_hash(maps, maps_len) ^ resource_hash(functions, functions_len));
-    request_len = activities_len + maps_len + functions_len +
-        strlen(request_id) + (base_revision ? strlen(base_revision) : 0) + 540;
-    request = (char *)malloc(request_len);
-    if (!request) {
-        snprintf(msg, msg_len, "not enough memory for the offline activity transaction");
-        goto out;
+    if (snprintf(tmp, sizeof(tmp), "%s.new", ACTIVITY_REQUEST_FILE) >= (int)sizeof(tmp)) {
+        snprintf(msg, msg_len, "offline activity transaction path was too long");
+        return -1;
     }
+    unlink(ACTIVITY_RESPONSE_FILE);
+    unlink(ACTIVITY_REQUEST_FILE);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        snprintf(msg, msg_len, "could not submit the local activity transaction");
+        return -1;
+    }
+    fchmod(fd, 0600);
+    f = fdopen(fd, "wb");
+    if (!f) {
+        close(fd);
+        unlink(tmp);
+        snprintf(msg, msg_len, "could not submit the local activity transaction");
+        return -1;
+    }
+    fputs("{\"id\":", f);
+    json_write_string(f, request_id);
+    fputs(",\"op\":\"CommitActivityResources\"", f);
     if (base_revision && base_revision[0]) {
-        written = snprintf(request, request_len,
-            "{\"id\":\"%s\",\"op\":\"CommitActivityResources\","
-            "\"baseRevision\":\"%s\","
-            "\"activityChanged\":%s,\"mapChanged\":%s,\"functionChanged\":%s,"
-            "\"activityList\":%s,\"mapList\":%s,\"functionList\":%s}",
-            request_id,
-            base_revision,
-            activity_changed ? "true" : "false",
-            map_changed ? "true" : "false",
-            function_changed ? "true" : "false",
-            activities,
-            maps,
-            functions);
-    } else {
-        written = snprintf(request, request_len,
-            "{\"id\":\"%s\",\"op\":\"CommitActivityResources\","
-            "\"activityChanged\":%s,\"mapChanged\":%s,\"functionChanged\":%s,"
-            "\"activityList\":%s,\"mapList\":%s,\"functionList\":%s}",
-            request_id,
-            activity_changed ? "true" : "false",
-            map_changed ? "true" : "false",
-            function_changed ? "true" : "false",
-            activities,
-            maps,
-            functions);
+        fputs(",\"baseRevision\":", f);
+        json_write_string(f, base_revision);
     }
-    if (written < 0 || (size_t)written >= request_len) {
-        snprintf(msg, msg_len, "offline activity transaction was too large");
-        goto out;
+    fprintf(f, ",\"activityChanged\":%s,\"mapChanged\":%s,\"functionChanged\":%s",
+        activity_changed ? "true" : "false",
+        map_changed ? "true" : "false",
+        function_changed ? "true" : "false");
+    fputs(",\"activityList\":", f);
+    if (activities_len && fwrite(activities, 1, activities_len, f) != activities_len) ok = 0;
+    fputs(",\"mapList\":", f);
+    if (ok && maps_len && fwrite(maps, 1, maps_len, f) != maps_len) ok = 0;
+    fputs(",\"functionList\":", f);
+    if (ok && functions_len && fwrite(functions, 1, functions_len, f) != functions_len) ok = 0;
+    fputs("}\n", f);
+    if (ferror(f) || fflush(f) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, ACTIVITY_REQUEST_FILE) != 0) {
+        unlink(tmp);
+        snprintf(msg, msg_len, "could not submit the local activity transaction");
+        return -1;
     }
-    rc = offline_writer_request_locked(request, (size_t)written, request_id,
-        reply, reply_len, msg, msg_len);
-out:
-    free(request);
+    chmod(ACTIVITY_REQUEST_FILE, 0600);
+    rc = offline_writer_wait_locked(request_id, reply, reply_len,
+        OFFLINE_WRITER_REPLY_MAX, msg, msg_len, OFFLINE_WRITER_ANSWER_WAIT_MS);
     return rc;
 }
 

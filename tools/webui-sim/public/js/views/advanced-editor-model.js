@@ -12,6 +12,7 @@
      unknown   { kind, outcome: "unchanged"|"changed", message }  no answer; never resent
      error     { kind, message }                                                      */
 
+import { LOW_MEMORY_MESSAGE } from "../api.js";
 import { cloneJsonResource as clone, commandAction, createAllocator, deleteActivityResources } from "../wizard-model.js";
 import { favoritesRole } from "./favorites-model.js";
 import { ACTION_FIELDS, activityName, applyFixes, carrySequence, checkGraph, deviceLabel, isActivityFunctionMap, planFixes, remotePrefix, text, typeOf, uniqueName } from "./advanced-editor-rules.js";
@@ -145,6 +146,10 @@ export function classifyError(error) {
   const status = Number(error?.status ?? 0);
   const message = text(error?.message);
   if (status === 409) return { kind: "conflict" };
+  // 507: refused before anything was written for lack of free memory.
+  // The message is the canonical one (what to do next), not the hub's
+  // wording of the moment; the draft stays put either way.
+  if (status === 507) return { kind: "error", message: LOW_MEMORY_MESSAGE };
   if (status === 503 || (status === 500 && /still loading its last change/i.test(message)) || error?.data?.busy) {
     const retry = Number(error?.retryAfter);
     return { kind: "busy", retryAfter: Number.isFinite(retry) && retry > 0 ? retry : status === 500 ? 60 : 20 };
@@ -361,6 +366,9 @@ export function createModel({ hub, api }) {
           return { kind: "busy", retryAfter: sorted.retryAfter, message: `The hub is busy; try again in ${sorted.retryAfter} seconds. Nothing was saved; your changes are still here.` };
         }
         if (sorted.kind === "unknown") return judgeUnknown(built, payload);
+        if (Number(error?.status) === 507) {
+          return { kind: "error", message: `${LOW_MEMORY_MESSAGE} Your changes are still here.` };
+        }
         return { kind: "error", message: `Not saved: ${sorted.message}. Your changes are still here.` };
       }
     }

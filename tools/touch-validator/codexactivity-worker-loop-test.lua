@@ -151,6 +151,8 @@ local function newHarness()
   -- An engine that is inside a reload and not answering: its config_new
   -- helper task stays parked until releaseEngine().
   local engineParked, parkedTasks, configNewArgs, saveCount = false, {}, {}, 0
+  local saveToFs, registerUnload, sentMessages, savedNames, decodeCalls = false, false, {}, {}, 0
+  local etags = {}
 
   local function recordLog(level, ...)
     local parts = {}
@@ -229,9 +231,14 @@ local function newHarness()
       uuid = function() return "uuid-1" end,
       isMessageRegistered = function(msg)
         return msg == "config_new" or msg == "process_activity" or msg == "hal_transaction" or
+          (registerUnload and msg == "config_unload") or
           (msg == "init_plugin" and hueListener)
       end,
       sendMessage = function(msg, names)
+        sentMessages[#sentMessages + 1] = {
+          msg = msg,
+          names = type(names) == "table" and table.concat(names, ",") or tostring(names),
+        }
         if msg == "config_new" then
           -- A parked engine never answers: whoever sent this stays in it.
           if engineParked then coroutine.yield("parked") end
@@ -278,7 +285,14 @@ local function newHarness()
   end
 
   package.preload["json"] = function()
-    return { encode = encodeJson, decode = decodeJson, null = {} }
+    return {
+      encode = encodeJson,
+      decode = function(s)
+        decodeCalls = decodeCalls + 1
+        return decodeJson(s)
+      end,
+      null = {},
+    }
   end
 
   package.preload["log"] = function()
@@ -299,14 +313,21 @@ local function newHarness()
         if throwInSyncCheck then error(throwInSyncCheck) end
         return false
       end,
-      getResource = function(name)
+      getResource = function(name, fromhal)
         local raw = fs["/data/resources/" .. name .. ".json"]
         if not raw then return "404" end
-        return "200", '"etag-1"', decodeJson(raw)
+        local curEtag = etags[name] or '"etag-1"'
+        if fromhal and saveToFs then return "200", curEtag end
+        return "200", curEtag, decodeJson(raw)
       end,
       getHubEtag = function() return "1" end,
-      saveResource = function()
+      saveResource = function(_, etag, value, name)
         saveCount = saveCount + 1
+        savedNames[#savedNames + 1] = name
+        if saveToFs and type(value) == "string" then
+          fs["/data/resources/" .. name .. ".json"] = value
+          etags[name] = etag
+        end
         return true
       end,
     }
@@ -392,6 +413,12 @@ local function newHarness()
       parkedTasks = {}
     end,
     configNewArgs = configNewArgs,
+    sentMessages = sentMessages,
+    savedNames = savedNames,
+    setSaveToFs = function(v) saveToFs = v end,
+    setRegisterUnload = function(v) registerUnload = v end,
+    decodeCalls = function() return decodeCalls end,
+    resetDecodeCalls = function() decodeCalls = 0 end,
     saveCount = function() return saveCount end,
     setHueListener = function(v) hueListener = v end,
     setHueInitialized = function(v) hueInitialized = v end,
@@ -720,6 +747,95 @@ if stoppedOn == "slept" then
   ready = stuck.readyWrites[#stuck.readyWrites]
   check("and reports ready again", ready and ready.data and ready.data.ready == true,
     ready and encodeJson(ready.data) or "no report")
+end
+
+-- Stage 1 low-memory staged commit & unload tests.
+do
+  local st = newHarness()
+  st.setSaveToFs(true)
+  st.setRegisterUnload(true)
+  st.fs["/data/resources/DeviceList.json"] = '{"DevicesWithFeatures":[{"Device":{"Id-":10,"Name":"TV"},"Commands":[]}]}'
+  st.fs["/data/resources/ActivityList.json"] = '{"Activities":[{"Id-":100,"Name":"Watch","Roles":[]}]}'
+  st.fs["/data/resources/FunctionList.json"] = '{"FunctionMaps":[{"__type":"ActivityFunctionMap","ActivityId-":100,"FunctionGroups":[]}]}'
+  st.fs["/data/resources/MapList.json"] = '{"ButtonMaps":[{"__type":"ActivityButtonMap","ActivityId-":100,"ButtonMapIdentifier":"16414Activity100","Buttons":[]}]}'
+  st.fs["/data/codex/resource-backups/20261214_000001/ActivityList.json"] = st.fs["/data/resources/ActivityList.json"]
+  st.fs["/data/codex/resource-backups/20261214_000001/MapList.json"] = st.fs["/data/resources/MapList.json"]
+  st.fs["/data/codex/resource-backups/20261214_000001/FunctionList.json"] = st.fs["/data/resources/FunctionList.json"]
+
+  -- 1. Refused-while-reloading skips json.decode on large requests.
+  local busy = newHarness()
+  busy.step(1)
+  busy.setEngineParked(true)
+  busy.fs[RELOAD_FLAG] = "DeviceList\n"
+  check("parked engine setup inside config_new", busy.resume() == "slept")
+  busy.resetDecodeCalls()
+  local bigPad = string.rep(" ", 70000)
+  busy.fs[REQUEST_FILE] = '{"id":"huge-1","op":"CommitActivityResources","staged":false,"pad":"' .. bigPad .. '"}'
+  busy.step(1)
+  local respBusy = busy.fs[RESPONSE_FILE] and decodeJson(busy.fs[RESPONSE_FILE]) or {}
+  check("refusedWhileReloading skips json.decode on >65KB write request",
+    respBusy.ok == false and respBusy.busy == true and respBusy.id == "huge-1" and busy.decodeCalls() == 0,
+    "busy=" .. tostring(respBusy.busy) .. " id=" .. tostring(respBusy.id) .. " decodeCalls=" .. tostring(busy.decodeCalls()))
+  busy.releaseEngine()
+
+  -- 2. Staged activity-only commit: saves only ActivityList, reloads only ActivityList, no config_unload, keeps backupDir.
+  local st = newHarness()
+  st.setSaveToFs(true)
+  st.setRegisterUnload(true)
+  st.fs["/data/resources/DeviceList.json"] = '{"DevicesWithFeatures":[{"Device":{"Id-":10,"Name":"TV"},"Commands":[]}]}'
+  st.fs["/data/resources/ActivityList.json"] = '{"Activities":[{"Id-":100,"Name":"Watch","Roles":[]}]}'
+  st.fs["/data/resources/FunctionList.json"] = '{"FunctionMaps":[{"__type":"ActivityFunctionMap","ActivityId-":100,"FunctionGroups":[]}]}'
+  st.fs["/data/resources/MapList.json"] = '{"ButtonMaps":[{"__type":"ActivityButtonMap","ActivityId-":100,"ButtonMapIdentifier":"16414Activity100","Buttons":[]}]}'
+  st.fs["/data/codex/resource-backups/20261214_000001/ActivityList.json"] = st.fs["/data/resources/ActivityList.json"]
+  st.fs["/data/codex/resource-backups/20261214_000001/MapList.json"] = st.fs["/data/resources/MapList.json"]
+  st.fs["/data/codex/resource-backups/20261214_000001/FunctionList.json"] = st.fs["/data/resources/FunctionList.json"]
+  st.step(1)
+  local sentBefore = #st.sentMessages
+  local savedBefore = #st.savedNames
+  st.fs["/var/volatile/codex-activity-stage-ActivityList.json"] = '{"Activities":[{"Id-":100,"Name":"Watch Edited","Roles":[]}]}'
+  st.fs[REQUEST_FILE] = '{"id":"stg-act","op":"CommitActivityResources","staged":true,"backupDir":"/data/codex/resource-backups/20261214_000001","activityChanged":true,"mapChanged":false,"functionChanged":false,"activityListFile":"/var/volatile/codex-activity-stage-ActivityList.json"}'
+  st.step(1)
+  local respAct = st.fs[RESPONSE_FILE] and decodeJson(st.fs[RESPONSE_FILE]) or {}
+  local sawUnload = false
+  for i = sentBefore + 1, #st.sentMessages do
+    if st.sentMessages[i].msg == "config_unload" then sawUnload = true end
+  end
+  check("staged activity-only save succeeds and writes only ActivityList",
+    respAct.ok == true and #st.savedNames == savedBefore + 1 and st.savedNames[#st.savedNames] == "ActivityList",
+    st.fs[RESPONSE_FILE])
+  check("staged activity-only save skips config_unload and deletes only stage file",
+    not sawUnload and st.fs["/var/volatile/codex-activity-stage-ActivityList.json"] == nil and
+      st.fs["/data/codex/resource-backups/20261214_000001/ActivityList.json"] ~= nil)
+
+  -- 3. Staged map-only commit: sends config_unload({"MapList"}) BEFORE config_new({"MapList"}).
+  sentBefore = #st.sentMessages
+  savedBefore = #st.savedNames
+  st.fs["/var/volatile/codex-activity-stage-MapList.json"] = '{"ButtonMaps":[{"__type":"ActivityButtonMap","ActivityId-":100,"ButtonMapIdentifier":"16414Activity100","DateModified":"2026-12-14","Buttons":[]}]}'
+  st.fs[REQUEST_FILE] = '{"id":"stg-map","op":"CommitActivityResources","staged":true,"backupDir":"/data/codex/resource-backups/20261214_000001","activityChanged":false,"mapChanged":true,"functionChanged":false,"mapListFile":"/var/volatile/codex-activity-stage-MapList.json"}'
+  st.step(1)
+  local respMap = st.fs[RESPONSE_FILE] and decodeJson(st.fs[RESPONSE_FILE]) or {}
+  local unloadIdx, reloadIdx
+  for i = sentBefore + 1, #st.sentMessages do
+    if st.sentMessages[i].msg == "config_unload" and st.sentMessages[i].names == "MapList" then unloadIdx = i end
+    if st.sentMessages[i].msg == "config_new" and st.sentMessages[i].names == "MapList" then reloadIdx = i end
+  end
+  check("staged map-only save sends config_unload(MapList) before config_new(MapList)",
+    respMap.ok == true and #st.savedNames == savedBefore + 1 and st.savedNames[#st.savedNames] == "MapList" and
+      unloadIdx ~= nil and reloadIdx ~= nil and unloadIdx < reloadIdx,
+    "unload=" .. tostring(unloadIdx) .. " reload=" .. tostring(reloadIdx) .. " resp=" .. tostring(st.fs[RESPONSE_FILE]))
+
+  -- 4. Bad ButtonMap in staged mapListFile is rejected before any saveResource or config_new, stage file cleaned.
+  savedBefore = #st.savedNames
+  sentBefore = #st.sentMessages
+  st.fs["/var/volatile/codex-activity-stage-MapList.json"] = '{"ButtonMaps":[{"__type":"ActivityButtonMap","ActivityId-":100,"ButtonMapIdentifier":"16414Activity100","Buttons":[{"__type":"HardRemoteButton"}]}]}'
+  st.fs[REQUEST_FILE] = '{"id":"stg-bad","op":"CommitActivityResources","staged":true,"backupDir":"/data/codex/resource-backups/20261214_000001","activityChanged":false,"mapChanged":true,"functionChanged":false,"mapListFile":"/var/volatile/codex-activity-stage-MapList.json"}'
+  st.step(1)
+  local respBad = st.fs[RESPONSE_FILE] and decodeJson(st.fs[RESPONSE_FILE]) or {}
+  check("staged bad ButtonMap fails before touching flash or reloading",
+    respBad.ok == false and type(respBad.error) == "string" and respBad.error:find("ButtonKey", 1, true) ~= nil and
+      #st.savedNames == savedBefore and #st.sentMessages == sentBefore and
+      st.fs["/var/volatile/codex-activity-stage-MapList.json"] == nil,
+    st.fs[RESPONSE_FILE])
 end
 
 io.open = realOpen

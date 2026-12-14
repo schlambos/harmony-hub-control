@@ -702,11 +702,31 @@ def process_commit_request():
     else:
         try:
             staged = []
-            for key, filename, required in RESOURCE_KEYS:
-                value = request[key]
-                if not isinstance(value, dict) or not isinstance(value.get(required), list):
-                    raise ValueError(f"{key} must contain a {required} array")
-                staged.append((filename, json.dumps(value)))
+            staged_map = {
+                "activityList": ("activityChanged", "activityListFile"),
+                "mapList": ("mapChanged", "mapListFile"),
+                "functionList": ("functionChanged", "functionListFile"),
+            }
+            if request.get("staged"):
+                for key, filename, required in RESOURCE_KEYS:
+                    changed_key, file_key = staged_map[key]
+                    if not request.get(changed_key):
+                        continue
+                    path = request.get(file_key)
+                    if not path or not isinstance(path, str):
+                        raise ValueError(f"{key} staged file is missing")
+                    with open(path, "r", encoding="utf-8") as sf:
+                        raw_text = sf.read()
+                    value = json.loads(raw_text)
+                    if not isinstance(value, dict) or not isinstance(value.get(required), list):
+                        raise ValueError(f"{key} must contain a {required} array")
+                    staged.append((filename, raw_text))
+            else:
+                for key, filename, required in RESOURCE_KEYS:
+                    value = request[key]
+                    if not isinstance(value, dict) or not isinstance(value.get(required), list):
+                        raise ValueError(f"{key} must contain a {required} array")
+                    staged.append((filename, json.dumps(value)))
             for filename, text in staged:
                 write_atomic(os.path.join(RESOURCE_DIR, filename), text)
             writer_respond(request_id, True)
@@ -719,6 +739,15 @@ def process_commit_request():
         except (ValueError, KeyError, OSError) as error:
             writer_respond(request_id, False, str(error))
             add_event("commit-rejected", error=str(error))
+        finally:
+            if request.get("staged") and not request.get("restoreFromBackup"):
+                for _, file_key in staged_map.values():
+                    path = request.get(file_key)
+                    if path and isinstance(path, str):
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
     try:
         os.unlink(REQUEST_FILE)
     except OSError:

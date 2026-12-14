@@ -442,5 +442,50 @@ do
     debug.setupvalue(commitActivityResources, blockerUpIndex, origBlocker)
   end
 end
+
+-- Streamed array-object scanner checks (forEachJsonArrayObject).
+do
+  local configReady = findUpvalue(commitActivityResources, "configReady")
+  local streamChecks = 0
+  local function checkStream(name, cond, detail)
+    streamChecks = streamChecks + 1
+    if cond then
+      print("PASS stream: " .. name)
+    else
+      failures = failures + 1
+      print("FAIL stream: " .. name .. (detail and (" (" .. tostring(detail) .. ")") or ""))
+    end
+  end
+  checkStream("configReady reachable from commitActivityResources",
+    type(configReady) == "table" and type(configReady.forEachJsonArrayObject) == "function")
+  if type(configReady) == "table" and type(configReady.forEachJsonArrayObject) == "function" then
+    local seen = {}
+    local ok, cnt = configReady.forEachJsonArrayObject(
+      '{"Meta":{"ButtonMaps":[{"skip":true}]},"ButtonMaps":[{"k":"a\\\"b\\\\","s":"{not}[closed]","n":{"x":[1,2]}},{"k":"second"}]}',
+      "ButtonMaps",
+      function(elem, idx)
+        seen[idx] = elem
+        return true
+      end
+    )
+    checkStream("skips nested fake key, handles escapes/braces in strings, decodes elements",
+      ok == true and cnt == 2 and seen[1] and seen[1].s == "{not}[closed]" and seen[2].k == "second",
+      cnt)
+
+    local okEmpty, emptyCnt = configReady.forEachJsonArrayObject('{"ButtonMaps": [ ]}', "ButtonMaps", function() return true end)
+    checkStream("handles empty array", okEmpty == true and emptyCnt == 0, emptyCnt)
+
+    local okNonObj, errNonObj = configReady.forEachJsonArrayObject('{"ButtonMaps":[123]}', "ButtonMaps", function() return true end)
+    checkStream("rejects non-object element",
+      okNonObj == nil and type(errNonObj) == "string" and errNonObj:find("non-object", 1, true) ~= nil,
+      errNonObj)
+
+    local okBadJson, errBadJson = configReady.forEachJsonArrayObject('{"ButtonMaps":[{"x":bad}]}', "ButtonMaps", function() return true end)
+    checkStream("rejects malformed element JSON",
+      okBadJson == nil and type(errBadJson) == "string",
+      errBadJson)
+  end
+  print(string.format("%d/%d stream checks passed", streamChecks - math.min(failures, streamChecks), streamChecks))
+end
 print(string.format("%d/%d issue178 checks passed", issue178Checks - math.min(failures, issue178Checks), issue178Checks))
 os.exit(failures == 0 and 0 or 1)

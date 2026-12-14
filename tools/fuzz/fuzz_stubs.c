@@ -80,6 +80,9 @@ FUZZ_WEAK void prune_settings_backups(int keep) { (void)keep; }
 FUZZ_WEAK void request_resource_reload_names(const char *names) { (void)names; }
 FUZZ_WEAK void request_resource_reload(void) {}
 FUZZ_WEAK void backup_resources(void) {}
+FUZZ_WEAK void backup_resources_to(char *dir_out, size_t dir_out_len) {
+    if (dir_out && dir_out_len) dir_out[0] = 0;
+}
 FUZZ_WEAK void backup_settings(void) {}
 FUZZ_WEAK void activity_revision(const char *a, size_t al, const char *m, size_t ml, const char *f, size_t fl, char *out, size_t outlen) {
     (void)a; (void)al; (void)m; (void)ml; (void)f; (void)fl;
@@ -99,6 +102,15 @@ FUZZ_WEAK int offline_writer_request_timed(const char *r, size_t rl, const char 
 }
 FUZZ_WEAK int offline_writer_request_locked(const char *r, size_t rl, const char *id, char *rep, size_t replen, char *msg, size_t msglen) {
     (void)r; (void)rl; (void)id; if (rep && replen) rep[0] = 0; if (msg && msglen) msg[0] = 0; return -1;
+}
+FUZZ_WEAK int offline_writer_wait_locked(const char *id, char *rep, size_t replen, size_t max_response, char *msg, size_t msglen, int answer_wait_ms) {
+    (void)id; (void)max_response; (void)answer_wait_ms;
+    if (rep && replen) rep[0] = 0; if (msg && msglen) msg[0] = 0; return -1;
+}
+FUZZ_WEAK void offline_activity_stage_cleanup(void) {}
+FUZZ_WEAK int offline_activity_stage_and_submit(const char *a, size_t al, const char *m, size_t ml, const char *f, size_t fl, const char *br, const char *bd, int ac, int mc, int fc, char *rid, size_t ridl, char *msg, size_t msglen) {
+    (void)a; (void)al; (void)m; (void)ml; (void)f; (void)fl; (void)br; (void)bd; (void)ac; (void)mc; (void)fc;
+    if (rid && ridl) rid[0] = 0; if (msg && msglen) msg[0] = 0; return -1;
 }
 FUZZ_WEAK int offline_activity_commit_locked(const char *a, size_t al, const char *m, size_t ml, const char *f, size_t fl, const char *br, int ac, int mc, int fc, char *rep, size_t replen, char *msg, size_t msglen) {
     (void)a; (void)al; (void)m; (void)ml; (void)f; (void)fl; (void)br; (void)ac; (void)mc; (void)fc;

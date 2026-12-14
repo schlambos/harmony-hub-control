@@ -244,6 +244,19 @@ local function sameValue(left, right, seen, budget)
   return true
 end
 
+-- The blank-hub check's state, the import-readiness report's, and the
+-- low-memory streaming save helpers share this one table: the chunk is near
+-- Lua's 200-local limit, so attaching helpers here avoids adding top-level locals.
+local configReady = {
+  file = "/var/volatile/codex-config-ready.json",
+  pollIntervalMs = 500,
+  refreshPasses = 4, -- rewritten about every 2 s at one pass per 500 ms
+  written = nil,
+  passes = 0,
+  blankHubChecked = false, -- the blank-hub check has started this boot
+  seedFailed = false, -- the blank-hub check ran and could not finish
+}
+
 local function resourceSnapshot(name)
   local status, etag, resource = resources.getResource(name)
   keepAlive()
@@ -262,12 +275,41 @@ local function saveResource(name, value, etag, hetag, text, stillCurrent)
   if stillCurrent and not stillCurrent() then
     return nil, "local resources changed during remote map repair", true
   end
+  local expectLen, expectHash
+  if value == nil and type(text) == "string" then
+    expectLen = #text
+    expectHash = configReady.fnv1a32(text)
+  end
   local ok, detail = resources.saveResource(
     "application/json", etag, text or value, name, nil, hetag
   )
+  text = nil
   keepAlive()
   if not ok then
     return nil, tostring(detail or ("could not save local " .. tostring(name)))
+  end
+  if expectHash ~= nil then
+    local status, actualEtag, actual = resources.getResource(name, true)
+    keepAlive()
+    if tostring(status or "") ~= "200" or actualEtag ~= etag then
+      return nil, "local " .. tostring(name) .. " verification failed"
+    end
+    if type(actual) == "string" then
+      if #actual ~= expectLen or configReady.fnv1a32(actual) ~= expectHash then
+        return nil, "local " .. tostring(name) .. " verification failed"
+      end
+    else
+      local diskHash, diskLen = configReady.fnv1a32File("/data/resources/" .. name .. ".json")
+      keepAlive()
+      if diskHash ~= nil then
+        if diskLen ~= expectLen or diskHash ~= expectHash then
+          return nil, "local " .. tostring(name) .. " verification failed"
+        end
+      elseif type(actual) ~= "table" then
+        return nil, "local " .. tostring(name) .. " verification failed"
+      end
+    end
+    return true
   end
   local status, actualEtag, actual = resources.getResource(name)
   keepAlive()
@@ -365,12 +407,41 @@ function engineReload.caughtUp()
   return true
 end
 
-local function reloadActivityEngine()
+function engineReload.gc()
+  if type(system.gc) == "function" then
+    pcall(system.gc)
+  else
+    collectgarbage("collect")
+  end
+  keepAlive()
+end
+
+function engineReload.unloadMaps()
+  if system.isMessageRegistered("config_unload") and not engineReload.busy() then
+    pcall(engineReload.send, "config_unload", {"MapList"})
+    engineReload.gc()
+  end
+end
+
+local function reloadActivityEngine(requestedNames)
   if not system.isMessageRegistered("config_new") then
     return nil, "Harmony activity engine reload handler is unavailable"
   end
   local names = needFullEngineLoad and "all" or
-    {"ActivityList", "FunctionList", "MapList"}
+    ((type(requestedNames) == "table" and #requestedNames > 0) and requestedNames or
+      {"ActivityList", "FunctionList", "MapList"})
+  local unloadMaps = (names == "all")
+  if type(names) == "table" then
+    for _, item in ipairs(names) do
+      if item == "MapList" then
+        unloadMaps = true
+        break
+      end
+    end
+  end
+  if unloadMaps then
+    engineReload.unloadMaps()
+  end
   local ok, result = pcall(engineReload.send, "config_new", names)
   if not ok or result ~= true then
     return nil, "Harmony activity engine rejected the local resource reload"
@@ -378,6 +449,7 @@ local function reloadActivityEngine()
   if names == "all" then
     needFullEngineLoad = false
   end
+  engineReload.gc()
   return true
 end
 
@@ -553,6 +625,348 @@ local function baselineActivitySlotCounts(oldMapList)
   return counts
 end
 
+function configReady.validateButtonMap(buttonMap, activityIds, deviceIds, baselineSlots, skipDuplicateSlotCheck)
+  if type(buttonMap) ~= "table" then
+    return nil, "MapList contains a non-object button map"
+  end
+  local mapOk, mapError = validateActivityReference(
+    activityIds,
+    buttonMap["ActivityId-"],
+    "MapList"
+  )
+  if not mapOk then
+    return nil, mapError
+  end
+  local mapDeviceOk, mapDeviceError = validateDeviceReference(
+    deviceIds,
+    buttonMap["DeviceId-"],
+    "MapList device map"
+  )
+  if not mapDeviceOk then
+    return nil, mapDeviceError
+  end
+  -- The stock reader that builds the hub's and the Touch's button maps
+  -- throws on maps and buttons shaped unlike the ones below, and a map
+  -- it cannot load leaves the Touch without a screen until the next
+  -- good sync. Reject those shapes here, before anything is saved.
+  local mapLabel = tostring(
+    buttonMap.ButtonMapIdentifier or buttonMap["ButtonMapId-"] or "unknown"
+  )
+  local mapType = type(buttonMap.__type) == "string" and buttonMap.__type or ""
+  local isActivityMap = string.find(mapType, "ActivityButtonMap", 1, true) ~= nil
+  if not isActivityMap and
+      not string.find(mapType, "DeviceButtonMap", 1, true) and
+      not string.find(mapType, "RootButtonMap", 1, true) then
+    return nil, "MapList map " .. mapLabel .. " has an unknown or missing __type"
+  end
+  if type(buttonMap.Buttons) ~= "table" then
+    return nil, "MapList map " .. mapLabel .. " is missing its Buttons array"
+  end
+  local sequenceIds = {}
+  if buttonMap.Sequences ~= nil and buttonMap.Sequences ~= json.null then
+    if type(buttonMap.Sequences) ~= "table" then
+      return nil, "MapList map " .. mapLabel .. " has an invalid Sequences value"
+    end
+    for _, sequence in ipairs(buttonMap.Sequences) do
+      if type(sequence) ~= "table" or sequence.SequenceId == nil or
+          sequence.SequenceId == json.null then
+        return nil, "MapList map " .. mapLabel .. " has a sequence without a SequenceId"
+      end
+      local sequenceLabel = tostring(sequence.SequenceId)
+      if type(sequence.Actions) ~= "table" then
+        return nil, "MapList map " .. mapLabel .. " sequence " ..
+          sequenceLabel .. " is missing its Actions array"
+      end
+      sequenceIds[sequenceLabel] = true
+      for _, step in ipairs(sequence.Actions) do
+        local stepType = type(step) == "table" and step.__type or nil
+        if type(stepType) ~= "string" then
+          return nil, "MapList map " .. mapLabel .. " sequence " ..
+            sequenceLabel .. " has a step with an unknown or missing __type"
+        end
+        if string.find(stepType, "ButtonCommandAction", 1, true) then
+          local stepDeviceOk, stepDeviceError = validateDeviceReference(
+            deviceIds,
+            step["DeviceId-"],
+            "MapList sequence " .. sequenceLabel .. " step"
+          )
+          if not stepDeviceOk then
+            return nil, stepDeviceError
+          end
+        elseif string.find(stepType, "ButtonDelayAction", 1, true) then
+          if type(step.Duration) ~= "number" then
+            return nil, "MapList map " .. mapLabel .. " sequence " ..
+              sequenceLabel .. " has a delay step without a numeric Duration"
+          end
+        else
+          return nil, "MapList map " .. mapLabel .. " sequence " ..
+            sequenceLabel .. " has a step with an unknown or missing __type"
+        end
+      end
+    end
+  end
+  local mapIdentifier = type(buttonMap.ButtonMapIdentifier) == "string" and
+    buttonMap.ButtonMapIdentifier ~= "" and buttonMap.ButtonMapIdentifier or nil
+  local baselineMapSlots = mapIdentifier and baselineSlots and baselineSlots[mapIdentifier] or nil
+  local seenSlots = {}
+  for _, button in ipairs(buttonMap.Buttons) do
+    if type(button) ~= "table" then
+      return nil, "MapList map " .. mapLabel .. " contains a non-object button"
+    end
+    local buttonType = type(button.__type) == "string" and button.__type or ""
+    local isSoft = string.find(buttonType, "SoftRemoteButton", 1, true) ~= nil
+    local isHard = string.find(buttonType, "HardRemoteButton", 1, true) ~= nil
+    local isGesture = string.find(buttonType, "GestureRemoteButton", 1, true) ~= nil
+    if not isSoft and not isHard and not isGesture then
+      return nil, "MapList map " .. mapLabel ..
+        " has a button with an unknown or missing __type"
+    end
+    if isHard or isGesture then
+      if type(button.ButtonKey) ~= "string" or button.ButtonKey == "" then
+        return nil, "MapList map " .. mapLabel .. " button is missing ButtonKey"
+      end
+    end
+    if isSoft then
+      local menuItem = button.MenuItem
+      local index = type(menuItem) == "table" and menuItem ~= json.null and
+        menuItem.IndexInMenu or nil
+      if type(index) ~= "number" or index ~= math.floor(index) or index < 0 then
+        return nil, "MapList map " .. mapLabel ..
+          " soft button has an invalid MenuItem.IndexInMenu"
+      end
+      -- The stock reader keys on-screen buttons by IndexInMenu alone, so
+      -- two buttons in one activity map that share a slot shadow each
+      -- other. Device maps keep their existing slots until the device
+      -- screen editor sets their rule, so only activity maps are
+      -- rejected here. The number pad is keyed separately and has its
+      -- own slot space. Pre-existing Logitech exports occasionally carry
+      -- a duplicate slot (e.g. NumberPlus tagged FunctionGroupType 0 on
+      -- slot 9), so allow up to the count already stored in oldMapList
+      -- while still rejecting any newly introduced duplicate.
+      if isActivityMap and not skipDuplicateSlotCheck then
+        local slotKey = (button.FunctionGroupType == 2 and "pad:" or "soft:") ..
+          tostring(index)
+        local slotCount = (seenSlots[slotKey] or 0) + 1
+        seenSlots[slotKey] = slotCount
+        local baselineCount = baselineMapSlots and baselineMapSlots[slotKey] or 0
+        if slotCount > 1 and (baselineCount <= 1 or slotCount > baselineCount) then
+          return nil, "MapList map " .. mapLabel ..
+            " has duplicate IndexInMenu " .. tostring(index) ..
+            " for on-screen buttons"
+        end
+      end
+    end
+    for _, field in ipairs({
+      "ButtonAction",
+      "ButtonLongPressAction",
+      "ButtonDoublePressAction"
+    }) do
+      local action = button[field]
+      if type(action) == "table" then
+        local actionDeviceOk, actionDeviceError = validateDeviceReference(
+          deviceIds,
+          action["DeviceId-"],
+          "MapList " .. field
+        )
+        if not actionDeviceOk then
+          return nil, actionDeviceError
+        end
+        local actionActivityOk, actionActivityError =
+          validateActivityReference(
+            activityIds,
+            action["ActivityId-"],
+            "MapList " .. field
+          )
+        if not actionActivityOk then
+          return nil, actionActivityError
+        end
+        local actionType = type(action.__type) == "string" and action.__type or ""
+        if string.find(actionType, "ButtonSequenceAction", 1, true) and
+            not sequenceIds[tostring(action.SequenceId)] then
+          return nil, "MapList map " .. mapLabel ..
+            " button references missing sequence " .. tostring(action.SequenceId)
+        end
+      end
+    end
+  end
+  return true
+end
+
+function configReady.forEachJsonArrayObject(text, arrayKey, callback)
+  if type(text) ~= "string" then
+    return nil, arrayKey .. " resource is unavailable"
+  end
+  local len = #text
+  local function findStringEnd(quotePos)
+    local p = quotePos + 1
+    while p <= len do
+      local q = string.find(text, '["\\]', p)
+      if not q then
+        return nil
+      end
+      if strByte(text, q) == 92 then
+        p = q + 2
+      else
+        return q
+      end
+    end
+    return nil
+  end
+  local pos = string.match(text, "^%s*()", 1)
+  if pos > len or strByte(text, pos) ~= 123 then
+    return nil, arrayKey .. " resource must be a JSON object"
+  end
+  local depth = 0
+  local arrPos
+  local scan = pos
+  while scan <= len do
+    local hit = string.find(text, '["{}%[%]]', scan)
+    if not hit then
+      return nil, arrayKey .. " resource contains unbalanced JSON"
+    end
+    local ch = strByte(text, hit)
+    if ch == 34 then
+      local q = findStringEnd(hit)
+      if not q then
+        return nil, arrayKey .. " resource contains an unterminated string"
+      end
+      if depth == 1 and string.sub(text, hit + 1, q - 1) == arrayKey then
+        local afterColon = string.match(text, "^%s*:()", q + 1)
+        if afterColon then
+          local valPos = string.match(text, "^%s*()", afterColon)
+          if valPos > len or strByte(text, valPos) ~= 91 then
+            return nil, arrayKey .. " must be an array"
+          end
+          arrPos = valPos
+          break
+        end
+      end
+      scan = q + 1
+    elseif ch == 123 or ch == 91 then
+      depth = depth + 1
+      scan = hit + 1
+    else
+      depth = depth - 1
+      if depth <= 0 then
+        return nil, "missing " .. arrayKey
+      end
+      scan = hit + 1
+    end
+  end
+  if not arrPos then
+    return nil, "missing " .. arrayKey
+  end
+  local p = string.match(text, "^%s*()", arrPos + 1)
+  if p > len then
+    return nil, "unclosed " .. arrayKey .. " array"
+  end
+  if strByte(text, p) == 93 then
+    return true, 0
+  end
+  local idx = 0
+  while true do
+    p = string.match(text, "^%s*()", p)
+    if p > len or strByte(text, p) ~= 123 then
+      return nil, arrayKey .. " contains a non-object element"
+    end
+    local elemStart, elemEnd, elemDepth, s = p, nil, 0, p
+    while s <= len do
+      local h = string.find(text, '["{}]', s)
+      if not h then
+        return nil, arrayKey .. " element has unbalanced JSON"
+      end
+      local c = strByte(text, h)
+      if c == 34 then
+        local q = findStringEnd(h)
+        if not q then
+          return nil, arrayKey .. " element has an unterminated string"
+        end
+        s = q + 1
+      elseif c == 123 then
+        elemDepth = elemDepth + 1
+        s = h + 1
+      else
+        elemDepth = elemDepth - 1
+        if elemDepth == 0 then
+          elemEnd = h
+          break
+        end
+        s = h + 1
+      end
+    end
+    if not elemEnd then
+      return nil, arrayKey .. " element has unbalanced JSON"
+    end
+    local slice = string.sub(text, elemStart, elemEnd)
+    local ok, elem = pcall(json.decode, slice)
+    slice = nil
+    if not ok or type(elem) ~= "table" then
+      return nil, arrayKey .. " contains invalid JSON element"
+    end
+    idx = idx + 1
+    local cbOk, cbErr = callback(elem, idx)
+    elem = nil
+    if idx % 4 == 0 then
+      keepAlive()
+    end
+    if idx % 8 == 0 then
+      engineReload.gc()
+    end
+    if not cbOk then
+      return nil, cbErr
+    end
+    p = string.match(text, "^%s*()", elemEnd + 1)
+    if p > len then
+      return nil, "unclosed " .. arrayKey .. " array"
+    end
+    local nextCh = strByte(text, p)
+    if nextCh == 93 then
+      return true, idx
+    elseif nextCh == 44 then
+      p = p + 1
+    else
+      return nil, "invalid delimiter in " .. arrayKey .. " array"
+    end
+  end
+end
+
+function configReady.baselineSlotsFromText(mapText)
+  local counts = {}
+  if type(mapText) ~= "string" then
+    return counts
+  end
+  local ok = configReady.forEachJsonArrayObject(mapText, "ButtonMaps", function(oldMap)
+    local oldType = type(oldMap.__type) == "string" and oldMap.__type or ""
+    local identifier = type(oldMap.ButtonMapIdentifier) == "string" and
+      oldMap.ButtonMapIdentifier ~= "" and oldMap.ButtonMapIdentifier or nil
+    if identifier and not counts[identifier] and
+        string.find(oldType, "ActivityButtonMap", 1, true) and
+        type(oldMap.Buttons) == "table" then
+      local mapCounts = {}
+      counts[identifier] = mapCounts
+      for _, button in ipairs(oldMap.Buttons) do
+        local buttonType = type(button) == "table" and
+          type(button.__type) == "string" and button.__type or ""
+        if string.find(buttonType, "SoftRemoteButton", 1, true) then
+          local menuItem = button.MenuItem
+          local index = type(menuItem) == "table" and menuItem ~= json.null and
+            menuItem.IndexInMenu or nil
+          if type(index) == "number" and index == math.floor(index) and index >= 0 then
+            local slotKey = (button.FunctionGroupType == 2 and "pad:" or "soft:") ..
+              tostring(index)
+            mapCounts[slotKey] = (mapCounts[slotKey] or 0) + 1
+          end
+        end
+      end
+    end
+    return true
+  end)
+  if not ok then
+    return {}
+  end
+  return counts
+end
+
 local function validateGraph(activityList, mapList, functionList, deviceList, oldMapList)
   if type(activityList) ~= "table" or type(activityList.Activities) ~= "table" then
     return nil, "ActivityList.Activities must be an array"
@@ -599,168 +1013,11 @@ local function validateGraph(activityList, mapList, functionList, deviceList, ol
     if mapIndex % 4 == 0 then
       keepAlive()
     end
-    if type(buttonMap) ~= "table" then
-      return nil, "MapList contains a non-object button map"
-    end
-    local mapOk, mapError = validateActivityReference(
-      activityIds,
-      buttonMap["ActivityId-"],
-      "MapList"
+    local mapOk, mapError = configReady.validateButtonMap(
+      buttonMap, activityIds, deviceIds, baselineSlots
     )
     if not mapOk then
-      return nil, mapError
-    end
-    local mapDeviceOk, mapDeviceError = validateDeviceReference(
-      deviceIds,
-      buttonMap["DeviceId-"],
-      "MapList device map"
-    )
-    if not mapDeviceOk then
-      return nil, mapDeviceError
-    end
-    -- The stock reader that builds the hub's and the Touch's button maps
-    -- throws on maps and buttons shaped unlike the ones below, and a map
-    -- it cannot load leaves the Touch without a screen until the next
-    -- good sync. Reject those shapes here, before anything is saved.
-    local mapLabel = tostring(
-      buttonMap.ButtonMapIdentifier or buttonMap["ButtonMapId-"] or "unknown"
-    )
-    local mapType = type(buttonMap.__type) == "string" and buttonMap.__type or ""
-    local isActivityMap = string.find(mapType, "ActivityButtonMap", 1, true) ~= nil
-    if not isActivityMap and
-        not string.find(mapType, "DeviceButtonMap", 1, true) and
-        not string.find(mapType, "RootButtonMap", 1, true) then
-      return nil, "MapList map " .. mapLabel .. " has an unknown or missing __type"
-    end
-    if type(buttonMap.Buttons) ~= "table" then
-      return nil, "MapList map " .. mapLabel .. " is missing its Buttons array"
-    end
-    local sequenceIds = {}
-    if buttonMap.Sequences ~= nil and buttonMap.Sequences ~= json.null then
-      if type(buttonMap.Sequences) ~= "table" then
-        return nil, "MapList map " .. mapLabel .. " has an invalid Sequences value"
-      end
-      for _, sequence in ipairs(buttonMap.Sequences) do
-        if type(sequence) ~= "table" or sequence.SequenceId == nil or
-            sequence.SequenceId == json.null then
-          return nil, "MapList map " .. mapLabel .. " has a sequence without a SequenceId"
-        end
-        local sequenceLabel = tostring(sequence.SequenceId)
-        if type(sequence.Actions) ~= "table" then
-          return nil, "MapList map " .. mapLabel .. " sequence " ..
-            sequenceLabel .. " is missing its Actions array"
-        end
-        sequenceIds[sequenceLabel] = true
-        for _, step in ipairs(sequence.Actions) do
-          local stepType = type(step) == "table" and step.__type or nil
-          if type(stepType) ~= "string" then
-            return nil, "MapList map " .. mapLabel .. " sequence " ..
-              sequenceLabel .. " has a step with an unknown or missing __type"
-          end
-          if string.find(stepType, "ButtonCommandAction", 1, true) then
-            local stepDeviceOk, stepDeviceError = validateDeviceReference(
-              deviceIds,
-              step["DeviceId-"],
-              "MapList sequence " .. sequenceLabel .. " step"
-            )
-            if not stepDeviceOk then
-              return nil, stepDeviceError
-            end
-          elseif string.find(stepType, "ButtonDelayAction", 1, true) then
-            if type(step.Duration) ~= "number" then
-              return nil, "MapList map " .. mapLabel .. " sequence " ..
-                sequenceLabel .. " has a delay step without a numeric Duration"
-            end
-          else
-            return nil, "MapList map " .. mapLabel .. " sequence " ..
-              sequenceLabel .. " has a step with an unknown or missing __type"
-          end
-        end
-      end
-    end
-    local mapIdentifier = type(buttonMap.ButtonMapIdentifier) == "string" and
-      buttonMap.ButtonMapIdentifier ~= "" and buttonMap.ButtonMapIdentifier or nil
-    local baselineMapSlots = mapIdentifier and baselineSlots[mapIdentifier] or nil
-    local seenSlots = {}
-    for _, button in ipairs(buttonMap.Buttons) do
-      if type(button) ~= "table" then
-        return nil, "MapList map " .. mapLabel .. " contains a non-object button"
-      end
-      local buttonType = type(button.__type) == "string" and button.__type or ""
-      local isSoft = string.find(buttonType, "SoftRemoteButton", 1, true) ~= nil
-      local isHard = string.find(buttonType, "HardRemoteButton", 1, true) ~= nil
-      local isGesture = string.find(buttonType, "GestureRemoteButton", 1, true) ~= nil
-      if not isSoft and not isHard and not isGesture then
-        return nil, "MapList map " .. mapLabel ..
-          " has a button with an unknown or missing __type"
-      end
-      if isHard or isGesture then
-        if type(button.ButtonKey) ~= "string" or button.ButtonKey == "" then
-          return nil, "MapList map " .. mapLabel .. " button is missing ButtonKey"
-        end
-      end
-      if isSoft then
-        local menuItem = button.MenuItem
-        local index = type(menuItem) == "table" and menuItem ~= json.null and
-          menuItem.IndexInMenu or nil
-        if type(index) ~= "number" or index ~= math.floor(index) or index < 0 then
-          return nil, "MapList map " .. mapLabel ..
-            " soft button has an invalid MenuItem.IndexInMenu"
-        end
-        -- The stock reader keys on-screen buttons by IndexInMenu alone, so
-        -- two buttons in one activity map that share a slot shadow each
-        -- other. Device maps keep their existing slots until the device
-        -- screen editor sets their rule, so only activity maps are
-        -- rejected here. The number pad is keyed separately and has its
-        -- own slot space. Pre-existing Logitech exports occasionally carry
-        -- a duplicate slot (e.g. NumberPlus tagged FunctionGroupType 0 on
-        -- slot 9), so allow up to the count already stored in oldMapList
-        -- while still rejecting any newly introduced duplicate.
-        if isActivityMap then
-          local slotKey = (button.FunctionGroupType == 2 and "pad:" or "soft:") ..
-            tostring(index)
-          local slotCount = (seenSlots[slotKey] or 0) + 1
-          seenSlots[slotKey] = slotCount
-          local baselineCount = baselineMapSlots and baselineMapSlots[slotKey] or 0
-          if slotCount > 1 and (baselineCount <= 1 or slotCount > baselineCount) then
-            return nil, "MapList map " .. mapLabel ..
-              " has duplicate IndexInMenu " .. tostring(index) ..
-              " for on-screen buttons"
-          end
-        end
-      end
-      for _, field in ipairs({
-        "ButtonAction",
-        "ButtonLongPressAction",
-        "ButtonDoublePressAction"
-      }) do
-        local action = button[field]
-        if type(action) == "table" then
-          local actionDeviceOk, actionDeviceError = validateDeviceReference(
-            deviceIds,
-            action["DeviceId-"],
-            "MapList " .. field
-          )
-          if not actionDeviceOk then
-            return nil, actionDeviceError
-          end
-          local actionActivityOk, actionActivityError =
-            validateActivityReference(
-              activityIds,
-              action["ActivityId-"],
-              "MapList " .. field
-            )
-          if not actionActivityOk then
-            return nil, actionActivityError
-          end
-          local actionType = type(action.__type) == "string" and action.__type or ""
-          if string.find(actionType, "ButtonSequenceAction", 1, true) and
-              not sequenceIds[tostring(action.SequenceId)] then
-            return nil, "MapList map " .. mapLabel ..
-              " button references missing sequence " .. tostring(action.SequenceId)
-          end
-        end
-      end
+      return mapOk, mapError
     end
   end
   local activityFunctionMaps = {}
@@ -907,23 +1164,550 @@ local function fnv1a32(data)
   return string.format("%04x%04x", (h - lo16) / 65536, lo16)
 end
 
-local function currentActivityRevision()
-  local act = readFile("/data/resources/ActivityList.json")
-  local map = readFile("/data/resources/MapList.json")
-  local fn = readFile("/data/resources/FunctionList.json")
-  if not act or not map or not fn then
+configReady.fnv1a32 = fnv1a32
+
+function configReady.fnv1a32File(path)
+  local f = io.open(path, "rb")
+  if not f then
     return nil
   end
-  local actHash = fnv1a32(act)
-  keepAlive()
-  local mapHash = fnv1a32(map)
-  keepAlive()
-  local fnHash = fnv1a32(fn)
-  keepAlive()
+  if type(io.type) ~= "function" or io.type(f) ~= "file" then
+    local data = f:read("*a")
+    f:close()
+    if type(data) ~= "string" then
+      return nil
+    end
+    return fnv1a32(data), #data
+  end
+  local total = 0
+  if bit then
+    local bxor = bit.bxor
+    local lshift = bit.lshift
+    local h = -2128831035
+    while true do
+      local chunk = f:read(FNV_BIT_CHUNK_BYTES)
+      if not chunk or #chunk == 0 then
+        break
+      end
+      for j = 1, #chunk do
+        h = bxor(h, strByte(chunk, j))
+        h = lshift(h, 24) + h * 403
+      end
+      total = total + #chunk
+      keepAlive()
+    end
+    f:close()
+    return bit.tohex(h, 8), total
+  end
+  local xor4 = getXor4()
+  local h = 2166136261
+  while true do
+    local chunk = f:read(FNV_FALLBACK_CHUNK_BYTES)
+    if not chunk or #chunk == 0 then
+      break
+    end
+    for j = 1, #chunk do
+      local b = strByte(chunk, j)
+      local lo = h % 256
+      local hi = h - lo
+      local lo0 = lo % 16
+      local b0 = b % 16
+      h = hi + xor4[(lo - lo0) / 16][(b - b0) / 16] * 16 + xor4[lo0][b0]
+      local h_lo = h % 65536
+      local h_hi = (h - h_lo) / 65536
+      h = (((h_lo * 256 + h_hi * 403) % 65536) * 65536 + h_lo * 403) % 4294967296
+    end
+    total = total + #chunk
+    keepAlive()
+  end
+  f:close()
+  local lo16 = h % 65536
+  return string.format("%04x%04x", (h - lo16) / 65536, lo16), total
+end
+
+local function currentActivityRevision()
+  local actHash = configReady.fnv1a32File("/data/resources/ActivityList.json")
+  local mapHash = configReady.fnv1a32File("/data/resources/MapList.json")
+  local fnHash = configReady.fnv1a32File("/data/resources/FunctionList.json")
+  if not actHash or not mapHash or not fnHash then
+    return nil
+  end
   return actHash .. "-" .. mapHash .. "-" .. fnHash
 end
 
+function configReady.validateStagedFunctionList(fnText, activityIds, deviceIds)
+  if type(fnText) ~= "string" then
+    return nil, "FunctionList is unavailable"
+  end
+  local activityFunctionMaps = {}
+  local ok, countOrErr = configReady.forEachJsonArrayObject(fnText, "FunctionMaps", function(functionMap)
+    local mapType = tostring(functionMap.__type or "")
+    if string.find(mapType, "ActivityFunctionMap", 1, true) then
+      local id = normalizedId(functionMap["ActivityId-"])
+      if not id or not activityIds[id] then
+        return nil, "FunctionList references missing activity " .. tostring(id or "")
+      end
+      if activityFunctionMaps[id] then
+        return nil, "FunctionList contains duplicate activity map " .. id
+      end
+      activityFunctionMaps[id] = true
+    elseif string.find(mapType, "DeviceFunctionMap", 1, true) then
+      local functionDeviceOk, functionDeviceError = validateDeviceReference(
+        deviceIds,
+        functionMap["DeviceId-"],
+        "FunctionList device map"
+      )
+      if not functionDeviceOk then
+        return nil, functionDeviceError
+      end
+    else
+      return nil, "FunctionList contains unknown function map type " .. mapType
+    end
+    if type(functionMap.FunctionGroups) ~= "table" then
+      return nil, "FunctionList contains a map without FunctionGroups"
+    end
+    for _, group in ipairs(functionMap.FunctionGroups) do
+      if type(group) ~= "table" or type(group.Functions) ~= "table" then
+        return nil, "FunctionList contains an invalid function group"
+      end
+      for _, action in ipairs(group.Functions) do
+        local functionOk, functionError = validateDeviceReference(
+          deviceIds,
+          type(action) == "table" and action["DeviceId-"] or nil,
+          "FunctionList action"
+        )
+        if not functionOk then
+          return nil, functionError
+        end
+      end
+    end
+    return true
+  end)
+  if not ok then
+    if countOrErr == "missing FunctionMaps" or countOrErr == "FunctionMaps must be an array" then
+      return nil, "FunctionList.FunctionMaps must be an array"
+    end
+    if countOrErr == "FunctionMaps contains a non-object element" then
+      return nil, "FunctionList contains a non-object function map"
+    end
+    return nil, countOrErr
+  end
+  for id in pairs(activityIds) do
+    if not activityFunctionMaps[id] then
+      return nil, "FunctionList is missing activity map " .. id
+    end
+  end
+  return true
+end
+
+function configReady.commitStagedActivityResources(request)
+  local isRestore = request.restoreFromBackup == true
+  local function removeStageFile(path)
+    if isRestore or type(path) ~= "string" or path == "" then
+      return
+    end
+    if type(request.backupDir) == "string" and request.backupDir ~= "" and
+        string.sub(path, 1, #request.backupDir) == request.backupDir then
+      return
+    end
+    os.remove(path)
+  end
+  local function removeAllStageFiles()
+    removeStageFile(request.activityListFile)
+    removeStageFile(request.mapListFile)
+    removeStageFile(request.functionListFile)
+  end
+  if not blockerActive() then
+    removeAllStageFiles()
+    return {
+      ok = false,
+      localOnly = true,
+      error = "offline activity writer refused to run because the cloud blocker is not active"
+    }
+  end
+  if type(request.baseRevision) == "string" and request.baseRevision ~= "" then
+    local currentRevision = currentActivityRevision()
+    if currentRevision and currentRevision ~= request.baseRevision then
+      removeAllStageFiles()
+      return {
+        ok = false,
+        conflict = true,
+        localOnly = true,
+        revision = currentRevision,
+        error = "activity resources changed since this editor loaded"
+      }
+    end
+  end
+  local function metaSnapshot(name)
+    local st, etag = resources.getResource(name, true)
+    keepAlive()
+    if tostring(st or "") ~= "200" then
+      local st2, etag2 = resources.getResource(name)
+      keepAlive()
+      st, etag = st2, etag2
+    end
+    if tostring(st or "") ~= "200" then
+      return nil, "could not read local " .. tostring(name)
+    end
+    return {etag = etag, hetag = resources.getHubEtag(name)}
+  end
+  local oldActMeta, actMetaErr = metaSnapshot("ActivityList")
+  if not oldActMeta then
+    removeAllStageFiles()
+    return {ok = false, localOnly = true, error = actMetaErr}
+  end
+  local oldMapMeta, mapMetaErr = metaSnapshot("MapList")
+  if not oldMapMeta then
+    removeAllStageFiles()
+    return {ok = false, localOnly = true, error = mapMetaErr}
+  end
+  local oldFnMeta, fnMetaErr = metaSnapshot("FunctionList")
+  if not oldFnMeta then
+    removeAllStageFiles()
+    return {ok = false, localOnly = true, error = fnMetaErr}
+  end
+  local deviceIds
+  do
+    local devText = readFile("/data/resources/DeviceList.json")
+    local devTbl
+    if type(devText) == "string" then
+      local ok, decoded = pcall(json.decode, devText)
+      devText = nil
+      if ok and type(decoded) == "table" then
+        devTbl = decoded
+      end
+    end
+    if not devTbl then
+      local st, _, res = resources.getResource("DeviceList")
+      if tostring(st or "") ~= "200" or type(res) ~= "table" then
+        removeAllStageFiles()
+        return {ok = false, localOnly = true, error = "could not read local DeviceList"}
+      end
+      devTbl = res
+    end
+    deviceIds = deviceIdsFrom(devTbl)
+    devTbl = nil
+    engineReload.gc()
+    if not deviceIds then
+      removeAllStageFiles()
+      return {ok = false, localOnly = true, error = "DeviceList.DevicesWithFeatures must be an array"}
+    end
+  end
+
+  local actChanged = request.activityChanged == true
+  local mapChanged = request.mapChanged == true
+  local fnChanged = request.functionChanged == true
+
+  local oldActTbl, newActTbl, newActText
+  do
+    local oldActText = readFile("/data/resources/ActivityList.json")
+    if type(oldActText) == "string" then
+      local ok, decoded = pcall(json.decode, oldActText)
+      oldActText = nil
+      if not ok or type(decoded) ~= "table" then
+        removeAllStageFiles()
+        return {ok = false, localOnly = true, error = "could not read local ActivityList"}
+      end
+      oldActTbl = decoded
+    else
+      local st, _, res = resources.getResource("ActivityList")
+      if tostring(st or "") ~= "200" or type(res) ~= "table" then
+        removeAllStageFiles()
+        return {ok = false, localOnly = true, error = "could not read local ActivityList"}
+      end
+      oldActTbl = res
+    end
+  end
+
+  if actChanged then
+    newActText = type(request.activityListFile) == "string" and readFile(request.activityListFile) or nil
+    removeStageFile(request.activityListFile)
+    if type(newActText) ~= "string" then
+      removeAllStageFiles()
+      return {ok = false, localOnly = true, error = "staged ActivityList is unavailable"}
+    end
+    local ok, decoded = pcall(json.decode, newActText)
+    if not ok or type(decoded) ~= "table" then
+      removeAllStageFiles()
+      return {ok = false, localOnly = true, error = "ActivityList contains invalid JSON"}
+    end
+    newActTbl = decoded
+  end
+
+  local actToCheck = actChanged and newActTbl or oldActTbl
+  if type(actToCheck) ~= "table" or type(actToCheck.Activities) ~= "table" then
+    removeAllStageFiles()
+    return {ok = false, localOnly = true, error = "ActivityList.Activities must be an array"}
+  end
+  local activityIds = {}
+  for _, activity in ipairs(actToCheck.Activities) do
+    if type(activity) ~= "table" then
+      removeAllStageFiles()
+      return {ok = false, localOnly = true, error = "ActivityList contains a non-object activity"}
+    end
+    local id = normalizedId(activity["Id-"])
+    if not id or id == "-1" then
+      removeAllStageFiles()
+      return {ok = false, localOnly = true, error = "ActivityList contains an invalid activity ID"}
+    end
+    if activityIds[id] then
+      removeAllStageFiles()
+      return {ok = false, localOnly = true, error = "ActivityList contains duplicate activity ID " .. id}
+    end
+    activityIds[id] = true
+    if type(activity.Roles) ~= "table" then
+      removeAllStageFiles()
+      return {ok = false, localOnly = true, error = "Activity " .. id .. " has an invalid Roles value"}
+    end
+    for _, role in ipairs(activity.Roles) do
+      local roleOk, roleError = validateDeviceReference(
+        deviceIds,
+        type(role) == "table" and role["DeviceId-"] or nil,
+        "Activity " .. id .. " role"
+      )
+      if not roleOk then
+        removeAllStageFiles()
+        return {ok = false, localOnly = true, error = roleError}
+      end
+    end
+  end
+  if not actChanged then
+    oldActTbl = nil
+  end
+  engineReload.gc()
+
+  local newMapText
+  if mapChanged then
+    local baselineSlots = {}
+    do
+      local oldMapText = readFile("/data/resources/MapList.json")
+      if type(oldMapText) == "string" then
+        baselineSlots = configReady.baselineSlotsFromText(oldMapText)
+        oldMapText = nil
+        engineReload.gc()
+      end
+    end
+    newMapText = type(request.mapListFile) == "string" and readFile(request.mapListFile) or nil
+    removeStageFile(request.mapListFile)
+    if type(newMapText) ~= "string" then
+      removeAllStageFiles()
+      return {ok = false, localOnly = true, error = "staged MapList is unavailable"}
+    end
+    local mapOk, mapErr = configReady.forEachJsonArrayObject(newMapText, "ButtonMaps", function(buttonMap)
+      return configReady.validateButtonMap(buttonMap, activityIds, deviceIds, baselineSlots)
+    end)
+    baselineSlots = nil
+    engineReload.gc()
+    if not mapOk then
+      removeAllStageFiles()
+      if mapErr == "missing ButtonMaps" or mapErr == "ButtonMaps must be an array" then
+        mapErr = "MapList.ButtonMaps must be an array"
+      elseif mapErr == "ButtonMaps contains a non-object element" then
+        mapErr = "MapList contains a non-object button map"
+      end
+      return {ok = false, localOnly = true, error = mapErr}
+    end
+  elseif actChanged then
+    local curMapText = readFile("/data/resources/MapList.json")
+    if type(curMapText) == "string" then
+      local mapOk, mapErr = configReady.forEachJsonArrayObject(curMapText, "ButtonMaps", function(buttonMap)
+        return configReady.validateButtonMap(buttonMap, activityIds, deviceIds, nil, true)
+      end)
+      curMapText = nil
+      engineReload.gc()
+      if not mapOk then
+        removeAllStageFiles()
+        return {ok = false, localOnly = true, error = mapErr}
+      end
+    end
+  end
+
+  local newFnText
+  if fnChanged then
+    newFnText = type(request.functionListFile) == "string" and readFile(request.functionListFile) or nil
+    removeStageFile(request.functionListFile)
+    if type(newFnText) ~= "string" then
+      return {ok = false, localOnly = true, error = "staged FunctionList is unavailable"}
+    end
+    local fnOk, fnErr = configReady.validateStagedFunctionList(newFnText, activityIds, deviceIds)
+    engineReload.gc()
+    if not fnOk then
+      return {ok = false, localOnly = true, error = fnErr}
+    end
+  elseif actChanged then
+    local curFnText = readFile("/data/resources/FunctionList.json")
+    if type(curFnText) == "string" then
+      local fnOk, fnErr = configReady.validateStagedFunctionList(curFnText, activityIds, deviceIds)
+      curFnText = nil
+      engineReload.gc()
+      if not fnOk then
+        return {ok = false, localOnly = true, error = fnErr}
+      end
+    end
+  end
+  deviceIds = nil
+  activityIds = nil
+  engineReload.gc()
+
+  if resources.isAnySyncInProgress() then
+    return {
+      ok = false,
+      localOnly = true,
+      error = "a Harmony sync is in progress; try again when it finishes"
+    }
+  end
+
+  local previousConfigVersion = tonumber(digest.configVersion) or 0
+  local actEtag, mapEtag, fnEtag = oldActMeta.etag, oldMapMeta.etag, oldFnMeta.etag
+  local wroteResources = {}
+  local function rollbackChanged()
+    if not next(wroteResources) then
+      return true
+    end
+    local bdir = type(request.backupDir) == "string" and request.backupDir or ""
+    if bdir == "" then
+      return false
+    end
+    local allOk = true
+    local rbNames = {}
+    local specs = {
+      {flag = "ActivityList", file = "ActivityList.json", meta = oldActMeta},
+      {flag = "MapList", file = "MapList.json", meta = oldMapMeta},
+      {flag = "FunctionList", file = "FunctionList.json", meta = oldFnMeta},
+    }
+    for _, sp in ipairs(specs) do
+      if wroteResources[sp.flag] then
+        local btext = readFile(bdir .. "/" .. sp.file)
+        if type(btext) ~= "string" then
+          allOk = false
+        else
+          local okRb = saveResource(sp.flag, nil, sp.meta.etag, sp.meta.hetag, btext)
+          btext = nil
+          engineReload.gc()
+          if okRb then
+            table.insert(rbNames, sp.flag)
+          else
+            allOk = false
+          end
+        end
+      end
+    end
+    local reloadOk = (#rbNames == 0) or reloadActivityEngine(rbNames)
+    digest.configVersion = previousConfigVersion
+    pcall(function()
+      digest:saveStateDigest()
+      notifyLocalClients()
+    end)
+    return allOk and reloadOk
+  end
+
+  local reloadNames = {}
+  if actChanged then
+    actEtag = localEtag()
+    local actHetag = localHetag()
+    wroteResources.ActivityList = true
+    local ok, err = saveResource("ActivityList", nil, actEtag, actHetag, newActText)
+    newActText = nil
+    engineReload.gc()
+    if not ok then
+      return {ok = false, localOnly = true, rolledBack = rollbackChanged() and true or false, error = err}
+    end
+    table.insert(reloadNames, "ActivityList")
+  end
+  if fnChanged then
+    tokenCounter = tokenCounter + 1
+    fnEtag = localEtag()
+    local fnHetag = localHetag()
+    wroteResources.FunctionList = true
+    local ok, err = saveResource("FunctionList", nil, fnEtag, fnHetag, newFnText)
+    newFnText = nil
+    engineReload.gc()
+    if not ok then
+      return {ok = false, localOnly = true, rolledBack = rollbackChanged() and true or false, error = err}
+    end
+    table.insert(reloadNames, "FunctionList")
+  end
+  if mapChanged then
+    tokenCounter = tokenCounter + 1
+    mapEtag = localEtag()
+    local mapHetag = localHetag()
+    wroteResources.MapList = true
+    local ok, err = saveResource("MapList", nil, mapEtag, mapHetag, newMapText)
+    newMapText = nil
+    engineReload.gc()
+    if not ok then
+      return {ok = false, localOnly = true, rolledBack = rollbackChanged() and true or false, error = err}
+    end
+    table.insert(reloadNames, "MapList")
+  end
+  if #reloadNames == 0 then
+    reloadNames = {"ActivityList", "FunctionList", "MapList"}
+  end
+  local reloadOk, reloadErr = reloadActivityEngine(reloadNames)
+  if not reloadOk then
+    return {
+      ok = false,
+      localOnly = true,
+      rolledBack = rollbackChanged() and true or false,
+      error = reloadErr
+    }
+  end
+  local engineReady, engineError = waitForActivityEngine()
+  if not engineReady then
+    log.notice("activity engine barrier:", engineError)
+  end
+  digest.configVersion = previousConfigVersion + 1
+  if actChanged then
+    local iconsChecked, iconsChanged = pcall(
+      remoteImages.activityIconsChanged, oldActTbl, newActTbl
+    )
+    if not iconsChecked or iconsChanged then
+      digest.contentVersion = (tonumber(digest.contentVersion) or 0) + 1
+    end
+  end
+  digest.stateVersion = (tonumber(digest.stateVersion) or 0) + 1
+  local digestOk, digestError = pcall(function()
+    digest:saveStateDigest()
+    notifyLocalClients()
+  end)
+  if not digestOk then
+    return {
+      ok = false,
+      localOnly = true,
+      rolledBack = rollbackChanged() and true or false,
+      error = "could not publish the local configuration revision: " ..
+        tostring(digestError)
+    }
+  end
+  if actChanged then
+    local pruned, pruneError = pcall(remoteImages.pruneActivityIcons, oldActTbl, newActTbl)
+    if not pruned then
+      log.notice("codexactivity: could not remove unused activity icons:", tostring(pruneError))
+    end
+  end
+  oldActTbl = nil
+  newActTbl = nil
+  engineReload.gc()
+  return {
+    ok = true,
+    localOnly = true,
+    reloaded = true,
+    activityEngineReady = engineReady and true or false,
+    activityEngineDetail = engineError,
+    configVersion = digest.configVersion,
+    activityEtag = actEtag,
+    mapEtag = mapEtag,
+    functionEtag = fnEtag,
+    activityChanged = actChanged,
+    mapChanged = mapChanged,
+    functionChanged = fnChanged
+  }
+end
+
 local function commitActivityResources(request)
+  if request.staged == true then
+    return configReady.commitStagedActivityResources(request)
+  end
   if not blockerActive() then
     return {
       ok = false,
@@ -1049,7 +1833,7 @@ local function commitActivityResources(request)
   -- remotes don't see the new revision early, and report a timeout.
   local engineReady, engineError = waitForActivityEngine()
   if not engineReady then
-    log.warning("activity engine barrier:", engineError)
+    log.notice("activity engine barrier:", engineError)
   end
 
   digest.configVersion = previousConfigVersion + 1
@@ -1141,7 +1925,7 @@ end
 local function publishLocalRevision()
   local engineReady, engineError = waitForActivityEngine()
   if not engineReady then
-    log.warning("activity engine barrier:", engineError)
+    log.notice("activity engine barrier:", engineError)
   end
   bumpRevision()
   return engineReady and true or false
@@ -6913,18 +7697,8 @@ local EMPTY_BASE_RESOURCES = {
   {name = "FunctionList", key = "FunctionMaps", text = '{"FunctionMaps":[]}'},
   {name = "MapList", key = "ButtonMaps", text = '{"ButtonMaps":[]}'}
 }
--- The blank-hub check's state and the import-readiness report's (see
--- configReady below) share this one table: the chunk is at Lua's 200-local
--- limit, so a new top-level local has to make room.
-local configReady = {
-  file = "/var/volatile/codex-config-ready.json",
-  pollIntervalMs = 500,
-  refreshPasses = 4, -- rewritten about every 2 s at one pass per 500 ms
-  written = nil,
-  passes = 0,
-  blankHubChecked = false, -- the blank-hub check has started this boot
-  seedFailed = false, -- the blank-hub check ran and could not finish
-}
+-- Empty base resource seed constants; configReady itself is declared earlier so
+-- helpers across the module can attach methods without extra top-level locals.
 
 -- "absent": no file and no index entry. "empty": the list with nothing in
 -- it. "kept": anything else, which marks a hub that has been set up.
@@ -7114,18 +7888,30 @@ end
 -- While the engine is inside a reload the worker gave up on, a change could
 -- only be saved and rolled straight back. Say so before touching the flash.
 function configReady.refusedWhileReloading(raw)
-  if not engineReload.busy() then
+  if not engineReload.busy() or type(raw) ~= "string" then
     return nil
   end
-  local ok, request = pcall(json.decode, raw)
-  if not ok or type(request) ~= "table" or configReady.readOnlyOps[request.op] then
+  local head = #raw > 1024 and string.sub(raw, 1, 1024) or raw
+  local op = string.match(head, '"op"%s*:%s*"([^"\\]*)"')
+  local id = string.match(head, '"id"%s*:%s*"([^"\\]*)"')
+  if not op and #raw <= 65536 then
+    local ok, request = pcall(json.decode, raw)
+    if not ok or type(request) ~= "table" then
+      return nil
+    end
+    op = request.op
+    id = request.id
+  elseif not op then
+    op = ""
+  end
+  if configReady.readOnlyOps[op] then
     return nil
   end
   return {
     ok = false,
     localOnly = true,
     busy = true,
-    id = tostring(request.id or ""),
+    id = tostring(id or ""),
     error = "The hub is still loading its last change. Nothing was saved: try again in a minute."
   }
 end
@@ -7185,6 +7971,7 @@ local function workerLoop()
       if not response then
         ok, response = pcall(processRequest, raw)
       end
+      raw = nil
       if not ok then
         response = {
           ok = false,
@@ -7193,11 +7980,14 @@ local function workerLoop()
         }
       end
       local encodedOk, encoded = pcall(json.encode, response)
+      response = nil
       reportLoopStep("responseEncode", "codexactivity response encode failed:", encodedOk, encoded)
       if encodedOk then
         local wrote, writeError = writeFileAtomic(RESPONSE_FILE, encoded)
+        encoded = nil
         reportLoopStep("responseWrite", "codexactivity response failed:", wrote, writeError)
       end
+      engineReload.gc()
     end
     if not engineReload.busy() then
       local reloaded, reloadError = pcall(reloadRequestedResources)
