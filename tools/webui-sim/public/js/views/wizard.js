@@ -190,11 +190,6 @@ export function createWizardView(section) {
     }
   }
 
-  function roleDevices() {
-    const byId = devicesById();
-    return deviceOrder(draft.roles, !editId).map((id) => byId.get(id)).filter(Boolean);
-  }
-
   function sortedJobs() {
     return draft.roles
       .map((role, index) => ({ role, index }))
@@ -527,7 +522,7 @@ export function createWizardView(section) {
     const title = target === "enter" ? "When this activity starts" : "When this activity ends";
     const hint = target === "enter"
       ? "Sent after everything is on and on the right input."
-      : "Sent before devices turn off.";
+      : "Sent before devices turn off, and also when you switch to another activity.";
     const steps = stepsOf(target);
     const head = `${sectionLabel(title)}<p class="wiz-hint">${escapeHtml(hint)}</p>`;
     if (!Array.isArray(steps)) {
@@ -569,6 +564,7 @@ export function createWizardView(section) {
   function startEndMarkup(byId) {
     return `${stepsSectionMarkup("enter", byId)}
       ${stepsSectionMarkup("leave", byId)}
+      <p class="wiz-hint">A step can use any device on the hub. A device used only in a step isn't turned on or off by this activity.</p>
       <p class="wiz-hint">Hold for keeps a command pressed. The hub stays busy for the whole hold, so holds are capped at 5 seconds.</p>`;
   }
 
@@ -890,11 +886,15 @@ export function createWizardView(section) {
     });
   }
 
-  /* Add a command to the start or end steps: the activity's own devices,
-     power and input commands left out because the hub already sends those. */
+  /* Add a command to the start or end steps: any device on the hub, the
+     activity's own first (#584: the engine looks a step's device up in the
+     hub's whole device list and never powers it). Power and input commands
+     are left out because the hub already sends those. */
   function openStepPicker(target) {
     closeSheet();
-    const devices = roleDevices();
+    const roleIds = draft.roles.map((r) => String(r.deviceId));
+    const devices = sortPickerDevices(hub.devices(), roleIds);
+    const others = devices.findIndex((d) => !roleIds.includes(String(d.id)));
     let deviceId = devices[0]?.id ?? "";
     let query = "";
     trackSheet({
@@ -918,8 +918,8 @@ export function createWizardView(section) {
         const scroller = $("[data-pick-scroll-area]");
 
         function drawChips() {
-          $("[data-step-pick-chips]").innerHTML = devices.map((d) =>
-            `<button type="button" class="chip" data-step-pick-device="${escapeHtml(d.id)}" aria-pressed="${d.id === deviceId}">${escapeHtml(d.name)}</button>`).join("");
+          $("[data-step-pick-chips]").innerHTML = devices.map((d, i) =>
+            `${i === others && i > 0 ? `<span class="pick-chips-label">Other devices</span>` : ""}<button type="button" class="chip" data-step-pick-device="${escapeHtml(d.id)}" aria-pressed="${d.id === deviceId}">${escapeHtml(d.name)}</button>`).join("");
         }
         function drawList() {
           const q = query.trim();

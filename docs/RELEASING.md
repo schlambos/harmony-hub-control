@@ -150,14 +150,22 @@ APK's own versionCode, and the rc2 APK's file name.
 
    It puts the hub into each user hub type in turn (flash filled to about
    260 KB free, RAM filled to about 5 MB free, a dummy Extender package,
-   a Harmony-NG leftover link, and a clean upgrade), runs the Python
-   installer and the desktop Update path against each, and undoes every
-   simulation afterwards, verifying each undo. It never rolls back the
-   installed software. Every write it makes goes to
-   `../onboarding-matrix/WRITES.md` beside the repo; keep that log and
-   the run outputs with the release evidence. See
-   [`tools/hub1-matrix/README.md`](../tools/hub1-matrix/README.md). Do
+   a Harmony-NG leftover link, and a clean baseline), runs both installers'
+   decision paths against each state, and undoes every simulation
+   afterwards, verifying each undo. The decision runs are read-only:
+   Python runs with `--preflight-only`, and the desktop Update path runs
+   `hub_update.sh status` from a RAM stage. With `--apply`, it then runs
+   one real clean upgrade at the end, after every simulation is undone and
+   verified: first the Python installer, then the desktop updater
+   (`desktop-update.cjs`). It never rolls back the installed software.
+   Every write it makes goes to `../onboarding-matrix/WRITES.md` beside
+   the repo; keep that log and the run outputs with the release evidence.
+   See [`tools/hub1-matrix/README.md`](../tools/hub1-matrix/README.md). Do
    not publish with an unexplained FAIL in the summary.
+
+   Fixes proven only on the virtual hub or against models get a Hub 1
+   check at each release candidate. The checklist for each candidate is
+   kept in the release PR.
 6. **Run the virtual hub VM gate on Linux 2.6.31** (`tools/hub-vm`, Path A):
 
    ```sh
@@ -175,7 +183,10 @@ APK's own versionCode, and the rc2 APK's file name.
    cache staging; the desktop Update stage in the same run installs
    and passes, as on a real 32 MB hub. Treat that stage failure as
    expected/faithful, not as a gate regression, until check.sh drives
-   a fixed installer. Separately: the VM is **known more generous than
+   a fixed installer. That Python stage installs the published rc3 zip,
+   not this repository's installer, so its known failure there says
+   nothing about `main`'s installer.
+   Separately: the VM is **known more generous than
    a real 32 MB hub for rc2-class RAM verdicts** — rc2 measures RAM
    after staging, and in the VM the staging allocation OOM-kills
    residents, inflating the measured sum past rc2's threshold. An
@@ -183,6 +194,59 @@ APK's own versionCode, and the rc2 APK's file name.
    Calibration section of `tools/hub-vm/README.md`. Use `--kernel 2631`
    (the default) for Path A releases; `--kernel 618` is reserved for
    Path B kernel/userland work.
+
+   Also run these VM checks:
+
+   **Installer matrix** (`tools/hub-vm/matrix.sh` and `matrix-all.sh`):
+
+   ```sh
+   sh tools/hub-vm/matrix.sh --state data184 --via python
+   sh tools/hub-vm/matrix-all.sh --vias "python ps1 desktop" --out results.txt
+   ```
+
+   `matrix.sh` boots a fresh copy of Hub 1's flash in one resource state,
+   runs one installer (`--via python`, `ps1`, or `desktop`, with `--mode`
+   `update`, `install`, or `reinstall`), and judges the hub after a reboot.
+   Each cell takes about 2.5 to 3 minutes. `matrix-all.sh` runs 19 states
+   for each of the three installers (57 cells; desktop first install and
+   reinstall report `N/A`) and takes about 2.5 hours. A pass is every cell
+   `CELL ... outcome=INSTALLED` or `outcome=REFUSED` (or `N/A`); any
+   `MIXED`, `ROLLED-BACK`, `BROKEN`, or `FAILED` cell fails. The header of
+   each script lists the states and modes.
+
+   **Remote setup matrix** (`tools/hub-vm/remote_matrix.py`): build a base
+   work image with the build under test installed, then run all states:
+
+   ```sh
+   HUBVM_SSH_PORT=12241 HUBVM_WEB_PORT=18141 sh tools/hub-vm/run.sh --reset --mode ide --name base
+   python3 install_webui.py --hub-host 127.0.0.1 --port 12241 --no-prompt
+   sh tools/hub-vm/run.sh --stop --name base
+   cp tools/hub-vm/work/base/flash.bin tools/hub-vm/work/base/image.bin
+   python3 tools/hub-vm/remote_matrix.py --base tools/hub-vm/work/base/image.bin --all --jobs 3
+   python3 tools/hub-vm/remote_matrix_report.py
+   ```
+
+   It runs 23 provisioning states through 8 screen-remote flows and writes
+   `matrix.md`. Each state takes about 5 minutes; all 23 with `--jobs 3`
+   take about an hour. A pass is no `FAIL` cell in `matrix.md`: every cell
+   is `ok`, `repaired`, `told`, or `n/a`. See
+   [`docs/REMOTE_SETUP_STATES.md`](REMOTE_SETUP_STATES.md) for the flows
+   and verdicts.
+
+   **Flash-log replay** (`tools/hub-vm/replay.sh flash-log-575`):
+
+   ```sh
+   sh tools/hub-vm/replay.sh flash-log-575
+   ```
+
+   It boots the VM with an oversized `last-boot.log`, checks the breadcrumb
+   flush, then refills the log and runs the installer preflight. It takes
+   about 1 to 2 minutes. A pass is both legs reporting `PASS` and exit code
+   0: `flash-log-575-flush` trims the log to 32768 bytes or less with a trim
+   awk peak of 4096 kB or less and `/data` free of at least 1000 KiB while
+   the engine stays alive, and `flash-log-575-update` shows the installer
+   freeing the log as its first hub command and leaving it at 32768 bytes
+   or less.
 
 For a `desktop-v<v>` release, add `--series desktop --commit <sha>` in step 2.
 
