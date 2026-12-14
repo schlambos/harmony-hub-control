@@ -854,7 +854,7 @@ A failed hold `press` or `hold` (`502`) and a failed `/api/activity-run`
 | `kind` | `reason` | When |
 | --- | --- | --- |
 | `ip-register` | `ip-reauth` | An IP device registered with a PIN (a Sony TV) answers `403` "Reauthentication Required": the hub was replaced, or the device refused to renew the hub's registration. |
-| `bluetooth` | `bt-not-connected` | The hub couldn't connect to a Bluetooth (`Transport` 32) device before sending, or the engine answered `506` "Bluetooth connection timeout". For one of the hub's Bluetooth keyboard targets, `kind` is `bt-keyboard`. |
+| `bluetooth` | `bt-not-connected` | The hub couldn't connect a Bluetooth keyboard pairing's device before sending, a Bluetooth (`Transport` 32) device has no valid `BTAddress`, or the engine answered `506` "Bluetooth connection timeout". For one of the hub's Bluetooth keyboard targets, `kind` is `bt-keyboard`. A stock Bluetooth device the engine can't reach answers `505` "Bluetooth device not reachable" in `reply`, with `engineCode` 505. |
 
 Older hubs send neither member and no `sent`; treat a missing `sent` as
 unknown, not as a failure.
@@ -902,7 +902,7 @@ LG TVs pair through their own routes (`/api/androidtv/pair-*`,
 | `GET /api/pairing/find?deviceId=` | | `{"ok":true,"searched":true,"found":[{"host":"<tv-ip>","match":true}]}`: an SSDP search (2.5 s) for the device's search target, from its `AutoDetectedDevice.USN`; only answers that name that search target count (some devices answer every search); `match` is true for the address whose USN carries the device's UDN. `searched` is false when the device has no USN, so there's nothing to search for |
 | `POST /api/pairing/start` | `{"deviceId", "host"}` (`host` for `ip-register` only) | `{"ok":true,"step":"code"}` (the TV shows a code), `{"ok":true,"step":"select"}` (the hub offers itself as "Harmony Keyboard"), or `{"ok":true,"step":"done"}` when it paired at once (a TV that knows the hub already, below; a Bluetooth device that connected straight away) |
 | `POST /api/pairing/finish` | `{"deviceId", "host", "code"}` (`host` and `code` for `ip-register` only) | `{"ok":true,"step":"done"}`; for `bluetooth`, `{"ok":true,"step":"select","waiting":true}` until the device picks the hub |
-| `POST /api/pairing/cancel` | `{"deviceId"}` | `{"ok":true}`; for `bluetooth`, the hub stops being discoverable. Start's `bluetoothunpairing` made the engine forget the device, but the device keeps its bond, so cancel asks `bluetoothpairing` once more (first connecting to the DeviceList address, as before a send, when the link has dropped): when that answers 200, the engine saves the address again and cancel answers `{"ok":true,"step":"done"}`; otherwise the device stays unpaired until it is paired again |
+| `POST /api/pairing/cancel` | `{"deviceId"}` | `{"ok":true}`; for `bluetooth`, the hub stops being discoverable. Start's `bluetoothunpairing` made the engine forget the device, but the device keeps its bond, so cancel asks `bluetoothpairing` once more (when the link has dropped, first connecting to the DeviceList address by the same rule as before a send: only a device the Bluetooth page saved as one of its keyboards, never a stock device): when that answers 200, the engine saves the address again and cancel answers `{"ok":true,"step":"done"}`; otherwise the device stays unpaired until it is paired again |
 
 All three POSTs take a same-origin JSON request only. Errors are
 `{"ok":false,"error"}` with 400 (a bad body), 404 (no such device), 409 (a
@@ -948,8 +948,8 @@ target, then `bluetoothpairing`: the hub advertises "Harmony Keyboard" and the
 engine answers 401, meaning waiting. The person picks it on the device; then
 `finish` asks `bluetoothpairing` again, which answers 200 with the address
 once the device has paired, and the engine saves it. The hub also writes that
-address to the device's `BTAddress` in DeviceList, which the Bluetooth
-pre-connect uses (and reloads DeviceList, as other device edits do), and
+address to the device's `BTAddress` in DeviceList, which the engine and the
+reconnect in `cancel` use (and reloads DeviceList, as other device edits do), and
 stops being discoverable; a failed finish stops it too, and so does a time
 limit of 3 minutes after `start` (for a tab that closed without cancelling;
 the web app also cancels as the page goes away). `finish` doesn't run by
@@ -1214,11 +1214,24 @@ returns, with its service, PSM and handle range. The daemon logs to
 `sdp-hid bluetoothd-sdp-closed` lines.
 
 The WebGUI remote-control endpoint also recognizes DeviceList entries
-whose transport is Bluetooth HID (`Transport: 32`). When one of those
-devices is disconnected, `/api/ir-send` first establishes and verifies a
-stable link to the device's `BTAddress`, then submits the requested
-Harmony command. This avoids losing the first key while the native HAL is
-still connecting.
+whose transport is Bluetooth HID (`Transport: 32`). A stock Bluetooth
+device (a Fire TV, a Shield paired in the Logitech setup) belongs to the
+engine: it connects the device with the device's own type when an activity
+starts and sends each key over the hub's HID link, as it does for the
+physical remote. `/api/ir-send` hands the command to the engine and leaves
+that link and its profile alone, so it never drops a link or connects the
+device as another profile (#550). Only one of the hub's own Bluetooth
+keyboard pairings is connected first, and two records must both name the
+device's `BTAddress`: a device saved on the Bluetooth page
+(`/data/codex/bt-devices.json`) and the saved target
+(`/data/codex/bthid_target`). When that device is disconnected,
+`/api/ir-send` establishes and verifies a stable link to it as the type it
+was saved with, then submits the requested Harmony command. This avoids
+losing the first key while the native HAL is still connecting. The saved
+target alone is not enough: builds up to 2.6.0-rc3 wrote it after any
+Bluetooth connect that worked, so it can name a stock device. Such a target
+is ignored; nothing deletes or rewrites it on a key press. A device with no
+valid `BTAddress` is refused with `bt-not-connected`.
 
 Physical Harmony remotes require more configuration than direct WebGUI
 control. A device needs a `16417Device<id>` button map; otherwise it can
