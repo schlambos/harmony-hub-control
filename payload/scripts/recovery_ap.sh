@@ -67,8 +67,19 @@ start_ap() {
   echo 3 > /sys/class/input/input0/led 2>/dev/null
 }
 
+# The flash breadcrumb's flush, once every BREADCRUMB_TICKS passes of the
+# monitor loop below (about five minutes). It used to be a second resident
+# shell with its own sleep, about 680 kB of RAM a 32 MB hub idles without
+# (docs/ARCHITECTURE.md, "What runs while the hub is idle"). It runs in the
+# background so the button is still read every second, and it is the same
+# codex_breadcrumb.sh flush as before: the 32 KB cap and its fail-closed rule
+# (#575) live there, not here. init.sh starts the breadcrumb's own loop instead
+# when this monitor isn't running.
+BREADCRUMB_TICKS=300
+
 monitor() {
   count=0
+  ticks=0
   while [ ! -f /etc/melodious-off ]; do
     val=$(cat /sys/class/input/input0/tde 2>/dev/null)
     case "$val" in
@@ -79,6 +90,13 @@ monitor() {
       start_ap
       count=0
       sleep 20
+    fi
+    ticks=$((ticks + 1))
+    if [ "$ticks" -ge "$BREADCRUMB_TICKS" ]; then
+      ticks=0
+      if [ -x /data/codex/codex_breadcrumb.sh ]; then
+        /data/codex/codex_breadcrumb.sh flush >/dev/null 2>&1 &
+      fi
     fi
     sleep 1
   done
