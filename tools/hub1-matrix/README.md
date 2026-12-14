@@ -10,7 +10,7 @@ the simulation and verifies the undo by reading the hub back.
 | `moosehead` | dummy package at `/pkg/moosehead` | Python preflight measures and reports it, never removes it |
 | `nglink` | Harmony-NG style symlink at `/usr/sbin/dropbearkey` | Python preflight lists the leftover link |
 | `flash` | `/data` filled to about 260 KB free | Python preflight decision matches the measured numbers: `BLOCKED_CAPACITY` when the install needs more than is free, `ALLOWED` when it fits (via a clean-install preflight when the hub already runs this exact payload and nothing needs writing) |
-| `ram` | `memtester` holding memory to about 5 MB free | `BLOCKED_ROLLBACK_CAPACITY`, or `ALLOWED` once staging can use `/cache` flash (PR #460) |
+| `ram` | `memtester` holding memory to about 5 MB free | `BLOCKED_ROLLBACK_CAPACITY` or `ALLOWED` (the pass rule in `run_matrix.py`; `/cache` staging is on `main` from #528 and #573) |
 
 Decision runs are read-only: the Python installer runs with
 `--preflight-only`, and the desktop path runs `hub_update.sh status`
@@ -39,9 +39,12 @@ This is a required step before every publish (see
 [RELEASING.md](../../docs/RELEASING.md)): run it against the spare hub
 (Hub 1, `192.168.0.123`) on the release commit, with `--apply` for the
 clean upgrade, and keep the write log with the release evidence. The
-RAM case needs PR #460's `/cache` staging to pass as `ALLOWED`; until
-it merges, expect that one case to FAIL and say so in the report
-instead of hiding it.
+RAM case passes when the Python preflight verdict is
+`BLOCKED_ROLLBACK_CAPACITY` or `ALLOWED`; that is the exact rule in
+`run_matrix.py`. `/cache` staging is on `main` (#528, then #573), so
+`ALLOWED` is possible now. Nobody has run the RAM case on Hub 1 since
+`/cache` staging landed, so do not assume it passes there; run it and
+report the outcome instead of hiding it.
 
 ```sh
 python3 tools/hub1-matrix/run_matrix.py --apply
