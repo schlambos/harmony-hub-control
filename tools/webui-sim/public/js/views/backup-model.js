@@ -58,7 +58,11 @@ export const BUNDLE_FILES = [
   { name: "cloud-blocker.conf", secret: false },
   { name: "timezone.conf and ntp_servers.conf", secret: false },
   { name: "two_screen.conf and multi_remote.conf", secret: false },
+  { name: "bthid_target and bthid_profile (Bluetooth keyboard target, same-hub only)", secret: false },
+  { name: "usb_eth.conf (wired Ethernet settings, same-hub only)", secret: false },
   { name: "resources/ (remote settings, favourites, capabilities, backgrounds)", secret: false },
+  { name: "androidtv/ (paired Android/Google TVs, same-hub only)", secret: true },
+  { name: "webos/ (paired LG webOS TVs, same-hub only)", secret: true },
   { name: "account/ (Logitech-era account files)", secret: true },
 ];
 
@@ -390,6 +394,30 @@ export function describeRestore(bundleText, hubId, { accounts = false, devicesOn
   if (has("two_screen.conf") || has("multi_remote.conf")) extras.push("two-screen and multi-remote settings");
   if (Object.keys(files).some((k) => k.startsWith("resources/"))) extras.push("remote settings, favourites and backgrounds");
   if (extras.length) restore.push(extras.join(", ").replace(/^./, (c) => c.toUpperCase()));
+  /* Same-hub-only settings: the Bluetooth keyboard target, the wired Ethernet
+     settings and the paired network TVs belong to the hub the backup was
+     taken on. Another hub skips each present one (the hub lists them); a
+     backup that does not say which hub it came from skips them too, when it
+     carries them at all. The hub stays the authority on each member's shape. */
+  const sameHubOnly = [
+    [has("bthid_target") || has("bthid_profile"), "Bluetooth keyboard target"],
+    [has("usb_eth.conf"), "Wired Ethernet settings"],
+    [Object.keys(files).some((k) => k.startsWith("androidtv/") && has(k)), "Android TV pairings"],
+    [Object.keys(files).some((k) => k.startsWith("webos/") && has(k)), "webOS TV pairings"],
+  ];
+  for (const [present, label] of sameHubOnly) {
+    if (!present) continue;
+    if (relation === "same-hub") restore.push(label);
+    else if (relation === "other-hub") skip.push(`${label} belongs to the other hub`);
+    else skip.push(`${label} (only restored on the hub it was taken from)`);
+  }
+  /* Extra files the export left out (past the 128 cap, too large, symlinks),
+     named at the top level so the drop is not silent here either. */
+  if (Array.isArray(parsed.exportSkipped)) {
+    for (const name of parsed.exportSkipped) {
+      if (typeof name === "string" && name) skip.push(`${name} (left out of the backup when it was taken)`);
+    }
+  }
   if (hasAccountFiles) {
     if (relation === "same-hub") restore.push("Logitech account files");
     else if (accounts) restore.push("Logitech account files (this hub keeps its own id; policymgr.json comes with them)");

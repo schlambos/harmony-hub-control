@@ -1117,9 +1117,12 @@ void render_pairing_finish(int fd, const struct request *req) {
  * Bluetooth. Start's bluetoothunpairing made the engine forget the device,
  * but the device keeps its bond: once the link is up, bluetoothpairing
  * answers 200 and the engine saves the address again. The link may still be
- * up; if not (the device went to sleep), the hub connects to the address in
- * DeviceList, as before a send, and asks again. So a cancelled pairing
- * loses nothing. Nothing to undo for ip-register. */
+ * up. If it is not, the hub connects to the address in DeviceList and asks
+ * again only for a Melodious keyboard pairing, by the same rule as before a
+ * send (bt_press_preconnect in routes_ir.c). A stock device is left alone:
+ * the hub used to connect it as its own saved profile, the wrong type for a
+ * Fire TV. The engine then has that device's address again at its next
+ * DeviceList load. Nothing to undo for ip-register. */
 void render_pairing_cancel(int fd, const struct request *req) {
     struct pair_target t;
     char reply[2048], detail[256];
