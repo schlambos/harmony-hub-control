@@ -52,6 +52,10 @@
 #ifndef HUB_DOCTOR_LOG
 #define HUB_DOCTOR_LOG "/data/codex/hub-doctor.log"
 #endif
+/* The hub doctor's reboot record (offlineSetup.DOCTOR_REBOOT_FILE). */
+#ifndef HUB_DOCTOR_REBOOT_FILE
+#define HUB_DOCTOR_REBOOT_FILE "/data/codex/hub-doctor-reboot"
+#endif
 /* The restart after a repair: the answer is sent first. The tests replace it. */
 #ifndef REMOTE_DIAG_REBOOT_CMD
 #define REMOTE_DIAG_REBOOT_CMD "(sleep 3; /sbin/reboot) >/dev/null 2>&1 &"
@@ -479,6 +483,28 @@ struct diag_state {
     char two_screen[16];
 };
 
+/* Reads the doctor's reboot record and returns 1 while its cap holds, with
+   the rule in `rule`. A record that exists but cannot be parsed fails closed,
+   as the doctor does: the cap holds. */
+static int diag_doctor_reboot_cap(char *rule, size_t rulelen) {
+    struct stat st;
+    char *text;
+    long last_epoch = 0, last_uptime = -1;
+    int skips = 0, capped;
+    if (rule && rulelen) rule[0] = 0;
+    if (stat(HUB_DOCTOR_REBOOT_FILE, &st) != 0) return 0;
+    text = diag_read_small(HUB_DOCTOR_REBOOT_FILE, 1024);
+    if (!text || !rdiag_doctor_reboot_parse(text, rule, rulelen, &last_epoch, &last_uptime, &skips)) {
+        free(text);
+        if (rule && rulelen) snprintf(rule, rulelen, "setup");
+        return 1;
+    }
+    free(text);
+    capped = rdiag_doctor_reboot_capped((long)time(NULL), last_epoch, last_uptime, skips);
+    if (!capped && rule && rulelen) rule[0] = 0;
+    return capped;
+}
+
 static void diag_two_screen(char *out, size_t outlen) {
     char text[32];
     int n = read_text(BACKUP_TWO_SCREEN_CONF, text, sizeof(text));
@@ -523,6 +549,8 @@ static void diag_read_state(struct diag_state *d, int read_radio) {
     }
     remotes_multi_remote_state(&d->multi_enabled, &d->multi_active);
     diag_two_screen(d->two_screen, sizeof(d->two_screen));
+    d->s.doctor_reboot_capped = diag_doctor_reboot_cap(d->s.doctor_reboot_rule,
+        sizeof(d->s.doctor_reboot_rule));
 }
 
 /* ---------------------------------------------------------------------- */
@@ -721,6 +749,8 @@ static void diag_write_body(FILE *f, int with_lines, const char *extra) {
             "\"keeps\":\"Your remotes, devices and activities are not changed.\"}", f);
     } else if (verdict.repair == RDIAG_REPAIR_DOCTOR_BLOCKER_OFF) {
         fputs(",\"repair\":{\"kind\":\"doctor\",\"available\":false,\"reason\":\"cloud_blocker_off\"}", f);
+    } else if (verdict.repair == RDIAG_REPAIR_DOCTOR_CAPPED) {
+        fputs(",\"repair\":{\"kind\":\"doctor\",\"available\":false,\"reason\":\"doctor_reboot_capped\"}", f);
     }
     fputs("}", f);
     /* What the hub doctor changed at boot, newest last (Sprint 3): the
@@ -815,6 +845,16 @@ static void diag_repair_hub_setup(int fd, const struct request *req) {
         diag_send_error(fd, "400 Bad Request",
             "Repair hub setup changes the hub's setup file and restarts the hub, so it needs {\"confirm\":true}.");
         return;
+    }
+    {
+        char rule[16], msg[400];
+        if (diag_doctor_reboot_cap(rule, sizeof(rule))) {
+            snprintf(msg, sizeof(msg),
+                "The hub tried to repair its setup (%s) and the repair didn't stick, so it stopped restarting. Restart the hub once by hand; if this message comes back, post the remote setup check's report on GitHub. Nothing was changed.",
+                rule[0] ? rule : "setup");
+            diag_send_error(fd, "409 Conflict", msg);
+            return;
+        }
     }
     text = read_file_alloc(ACCOUNT_PREFERENCES_FILE, 65536, &n);
     if (!text || n == 0) {

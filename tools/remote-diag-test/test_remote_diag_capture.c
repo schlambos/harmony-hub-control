@@ -617,6 +617,7 @@ static void clear_repair_files(void) {
     rmdir(ACCOUNT_PREFERENCES_FILE ".new");
     rmdir(MODE2_BAK ".new");
     unlink(TEST_REBOOT_MARKER);
+    unlink(HUB_DOCTOR_REBOOT_FILE);
 }
 
 static void mode2_state(void) {
@@ -881,6 +882,57 @@ static void test_route_repair_hub_setup(void) {
     CHECK(file_has(MODE2_BAK_OLD, PREFS_MODE2), "the first copy is kept as .bak.1");
     CHECK(file_has(MODE2_BAK, "{\"accountId\":\"B\",\"mode\":2,\"name\":\"Second\"}\n"), "the new copy is the second original");
     CHECK(file_has(ACCOUNT_PREFERENCES_FILE, "{\"accountId\":\"B\",\"mode\":3,\"name\":\"Second\"}\n"), "the second file holds mode 3");
+
+    /* The doctor's reboot cap: a recent record hides Repair hub setup, says
+       why, and POST refuses without changing anything or restarting. */
+    mode2_state();
+    {
+        char rbuf[192];
+        snprintf(rbuf, sizeof(rbuf),
+            "{\"rule\":\"mode\",\"time\":%ld,\"uptime\":20,\"skips\":0}\n", (long)time(NULL) - 60);
+        put(HUB_DOCTOR_REBOOT_FILE, rbuf);
+        get_diag("", &body, &hdr);
+        CHECK(strstr(body, "\"repair\":{\"kind\":\"doctor\",\"available\":false,\"reason\":\"doctor_reboot_capped\"}") != NULL,
+            "capped check hides the repair: %s", body);
+        CHECK(strstr(body, "\"available\":true") == NULL && strstr(body, "\"steps\"") == NULL,
+            "capped check offers no repair: %s", body);
+        CHECK(strstr(body, "The hub tried to repair its setup (mode) and the repair didn't stick, so it stopped restarting. "
+            "Restart the hub once by hand; if this message comes back, post the remote setup check's report on GitHub.") != NULL,
+            "capped check wording: %s", body);
+        CHECK(strstr(body, "Repair hub setup is hidden while the restart cap holds.") != NULL,
+            "capped check says why hidden: %s", body);
+        free(body);
+        free(hdr);
+        post_diag(REPAIR_OK, &body, &hdr);
+        CHECK(strstr(hdr, "409 Conflict") &&
+            strstr(body, "The hub tried to repair its setup (mode) and the repair didn't stick, so it stopped restarting.") != NULL,
+            "capped POST repair refused: %s %s", hdr, body);
+        free(body);
+        free(hdr);
+        expect_untouched(PREFS_MODE2, "capped POST repair");
+
+        /* A pre-NTP record (time 0) with a valid hub clock still holds. */
+        put(HUB_DOCTOR_REBOOT_FILE, "{\"rule\":\"account\",\"time\":0,\"uptime\":20,\"skips\":0}\n");
+        get_diag("", &body, &hdr);
+        CHECK(strstr(body, "The hub tried to repair its setup (account) and the repair didn't stick") != NULL &&
+            strstr(body, "\"available\":true") == NULL,
+            "pre-NTP record holds with valid clock: %s", body);
+        free(body);
+        free(hdr);
+
+        /* A record older than an hour lifts the cap and offers the repair. */
+        snprintf(rbuf, sizeof(rbuf),
+            "{\"rule\":\"mode\",\"time\":%ld,\"uptime\":20,\"skips\":0}\n", (long)time(NULL) - 3601);
+        put(HUB_DOCTOR_REBOOT_FILE, rbuf);
+        get_diag("", &body, &hdr);
+        CHECK(strstr(body, "\"repair\":{\"kind\":\"mode2\",\"available\":true") != NULL &&
+            strstr(body, "didn't stick") == NULL,
+            "expired record offers repair again: %s", body);
+        free(body);
+        free(hdr);
+        unlink(HUB_DOCTOR_REBOOT_FILE);
+    }
+    mode2_state();
 
     /* Capture requests still work, and an unknown action still names the repair. */
     post_diag("{\"action\":\"explode\"}", &body, &hdr);

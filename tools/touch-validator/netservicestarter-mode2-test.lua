@@ -151,7 +151,7 @@ local function loadEnv(opts)
   opts = opts or {}
   local env = {
     blocker = opts.blocker ~= nil and opts.blocker or "1",
-    now = 1792850000,
+    now = opts.now ~= nil and opts.now or 1792850000,
     files = opts.files or {},
     stored = opts.stored or {},
     exec = {},
@@ -245,11 +245,16 @@ local function loadEnv(opts)
     })
     rawset(s, "getFirmwareVersion", function() return "4.15.600" end)
     rawset(s, "uuid", function() return "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" end)
-    rawset(s, "loadDataFile", function(name, folder) return env.files["/data/" .. folder .. "/" .. name] end)
+    rawset(s, "loadDataFile", function(name, folder)
+      if opts.failRecordRead and name == "hub-doctor-reboot" then return nil, "cannot read" end
+      return env.files["/data/" .. folder .. "/" .. name]
+    end)
     rawset(s, "fileExists", function(name, folder) return env.files["/data/" .. folder .. "/" .. name] ~= nil end)
     rawset(s, "saveDataFile", function(name, data, folder)
+      if opts.failRecordWrite and name == "hub-doctor-reboot" then return nil, "no space" end
       if opts.failBackup and name:match("%.mode2%.bak$") then return end
       env.files["/data/" .. folder .. "/" .. name] = data
+      return true, #data
     end)
     return s
   end
@@ -512,6 +517,126 @@ do
   check("the boot after the repair touches nothing and does not restart again",
     next.files[PREFS] == repaired and next.files[BACKUP] == raw2 and #next.exec == 0 and next.prefSaves == 0
       and next.files[BACKUP .. ".1"] == nil)
+end
+
+-- 9. The hub doctor's reboot cap: at most one automatic doctor restart an
+-- hour, so a repair undone on every boot cannot reboot the hub forever.
+local REBOOT_REC = "/data/codex/hub-doctor-reboot"
+local UPTIME_FILE = "/proc/uptime"
+local T0 = 1792850000
+local CAP_LOG = "the hub tried to repair this (mode) and it didn't stick; "
+  .. "repairs that need a restart are skipped for up to an hour"
+
+local function bootFiles(prefs, record, extra)
+  local files = { [PREFS] = prefs, [UPTIME_FILE] = "20.00 10.00\n" }
+  if record ~= nil then files[REBOOT_REC] = record end
+  if extra then
+    for k, v in pairs(extra) do files[k] = v end
+  end
+  return files
+end
+
+do
+  -- A repair undone on every boot: five boots in a row, exactly one reboot.
+  local rebooted = 0
+  local record
+  local first = loadEnv({ now = T0, files = bootFiles(raw2) })
+  if #first.exec == 1 then rebooted = rebooted + 1 end
+  record = first.files[REBOOT_REC]
+  local recData = record and decodeJson(record)
+  check("cap: boot 1 repairs mode 2, writes the record with rule, time and uptime, and reboots once",
+    decodeJson(first.files[PREFS]).mode == 3 and #first.exec == 1 and type(record) == "string"
+      and recData.rule == "mode" and recData.time == T0 and recData.uptime == 20,
+    tostring(record))
+  for boot = 2, 5 do
+    local env = loadEnv({ now = T0 + (boot - 1) * 60, files = bootFiles(raw2, record) })
+    if #env.exec == 1 then rebooted = rebooted + 1 end
+    check("cap: boot " .. boot .. " (repair undone) skips the repair, leaves preferences and keeps the record",
+      #env.exec == 0 and env.files[PREFS] == raw2 and env.files[BACKUP] == nil
+        and env.files[REBOOT_REC] == record and env.prefSaves == 0,
+      table.concat(env.exec, " | "))
+    check("cap: boot " .. boot .. " logs the reboot-cap line once",
+      hasLog(env, "notice: codex hub doctor: reboot-cap: " .. CAP_LOG)
+        and not hasLog(env, "codex hub doctor: mode: mode 2 changed"),
+      table.concat(env.logs, "\n"))
+  end
+  check("cap: an undone repair over 5 boots causes exactly 1 reboot", rebooted == 1, tostring(rebooted))
+
+  -- The repair sticks: one reboot, then later boots do nothing.
+  local stuck1 = loadEnv({ now = T0, files = bootFiles(raw2) })
+  local fixed = stuck1.files[PREFS]
+  local stuck2 = loadEnv({ now = T0 + 120, files = bootFiles(fixed, stuck1.files[REBOOT_REC]) })
+  check("cap: a repair that sticks reboots once, then later boots do nothing",
+    #stuck1.exec == 1 and decodeJson(fixed).mode == 3 and #stuck2.exec == 0
+      and stuck2.files[PREFS] == fixed and not hasLog(stuck2, "didn't stick"))
+
+  -- The record older than an hour allows another doctor repair and reboot.
+  local oldRecord = encode({ rule = "mode", time = T0 - 3601, uptime = 20, skips = 0 }) .. "\n"
+  local old = loadEnv({ now = T0, files = bootFiles(raw2, oldRecord) })
+  check("cap: a record older than an hour allows another reboot",
+    #old.exec == 1 and decodeJson(old.files[PREFS]).mode == 3
+      and decodeJson(old.files[REBOOT_REC]).time == T0)
+  local later = loadEnv({ now = T0 + 3601, files = bootFiles(raw2, record) })
+  check("cap: the first record is old after 3601 s and the doctor may reboot again",
+    #later.exec == 1 and decodeJson(later.files[PREFS]).mode == 3
+      and decodeJson(later.files[REBOOT_REC]).time == T0 + 3601)
+
+  -- The clock is unset at boot (1970, before NTP): still at most one reboot.
+  local unsetReboots = 0
+  local unsetRecord
+  local unset1 = loadEnv({ now = 40, files = bootFiles(raw2) })
+  if #unset1.exec == 1 then unsetReboots = unsetReboots + 1 end
+  unsetRecord = unset1.files[REBOOT_REC]
+  for boot = 2, 5 do
+    local env = loadEnv({ now = 15, files = bootFiles(raw2, unsetRecord) })
+    if #env.exec == 1 then unsetReboots = unsetReboots + 1 end
+    unsetRecord = env.files[REBOOT_REC]
+    check("cap: unset clock boot " .. boot .. " stays capped and leaves preferences untouched",
+      #env.exec == 0 and env.files[PREFS] == raw2 and env.files[BACKUP] == nil
+        and hasLog(env, "notice: codex hub doctor: reboot-cap: " .. CAP_LOG),
+      tostring(unsetRecord))
+  end
+  check("cap: an unset boot clock over 5 boots still causes exactly 1 reboot", unsetReboots == 1,
+    tostring(unsetReboots))
+  local unsetNext = unsetRecord
+  local unsetRetried = false
+  for _ = 1, 2 do
+    local env = loadEnv({ now = 15, files = bootFiles(raw2, unsetNext) })
+    unsetNext = env.files[REBOOT_REC]
+    if #env.exec == 1 then
+      unsetRetried = decodeJson(env.files[PREFS]).mode == 3 and decodeJson(unsetNext).skips == 0
+    end
+  end
+  check("cap: an unset clock eventually allows a retry instead of blocking forever",
+    unsetRetried, tostring(unsetNext))
+
+  -- The record cannot be written (full flash): the doctor does not reboot.
+  local noWrite = loadEnv({ now = T0, failRecordWrite = true, files = bootFiles(raw2) })
+  check("cap: a record that cannot be written never reboots",
+    #noWrite.exec == 0 and noWrite.files[REBOOT_REC] == nil
+      and hasLog(noWrite, "could not save the restart record"),
+    table.concat(noWrite.exec, " | "))
+
+  -- The record exists but cannot be read: fail closed, no repair, no reboot.
+  local badRead = loadEnv({ now = T0, files = bootFiles(raw2, "{not json\n") })
+  check("cap: an unreadable record skips the restart repair and does not reboot",
+    #badRead.exec == 0 and badRead.files[PREFS] == raw2 and badRead.files[BACKUP] == nil
+      and badRead.prefSaves == 0 and hasLog(badRead, "reboot-cap: " .. CAP_LOG))
+
+  -- While capped, a repair that needs no restart still runs.
+  local ctxRaw = '{"SetupSession":{"Type":1,"Client":"app"},"Name":"Hub"}'
+  local noAccount = prefsText(3):gsub('"accountId":"10365807",', "")
+  local accountRec = encode({ rule = "account", time = T0 + 30, uptime = 20, skips = 0 }) .. "\n"
+  local mixed = loadEnv({ now = T0 + 60, files = bootFiles(noAccount, accountRec, {
+    ["/data/resources/Context.json"] = ctxRaw,
+  }), stored = { Context = { etag = "e1", hetag = "1", resource = decodeJson(ctxRaw) } } })
+  check("cap: the session rule (no restart needed) still runs while the account rule is skipped",
+    #mixed.exec == 0 and mixed.files[PREFS] == noAccount
+      and mixed.files["/data/luaworks/provision/preferences.account.bak"] == nil
+      and mixed.stored.Context.resource.SetupSession.Type == 0
+      and mixed.files["/data/resources/Context.json.doctor.bak"] == ctxRaw
+      and hasLog(mixed, "codex hub doctor: session:")
+      and hasLog(mixed, "the hub tried to repair this (account) and it didn't stick"))
 end
 
 print(string.format("%d/%d checks passed", count - failures, count))
