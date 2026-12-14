@@ -862,6 +862,7 @@ A failed hold `press` or `hold` (`502`) and a failed `/api/activity-run`
 
 Older hubs send neither member and no `sent`; treat a missing `sent` as
 unknown, not as a failure.
+The Android client treats `"sent": false` as a failed send.
 
 ### Pairing status
 
