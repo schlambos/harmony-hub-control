@@ -26,6 +26,20 @@ rotate_log() {
 
 rotate_log
 echo "$(date) codex init start" >> "$LOG"
+
+# #575: the flash breadcrumb's cap is enforced before anything else Melodious
+# writes to flash — a /data that rc1's untrimmed log filled cannot even take
+# the Dropbear wrapper rewrite below. The trim's memory is bounded by the cap,
+# not by the file, so an rc1-grown multi-MB log costs the same as an empty
+# one; a trim that still fails is logged, and the breadcrumb then refuses
+# every append itself (fail closed), so this boot is what repairs a hub that
+# had been rebooting in a loop.
+if [ -x /data/codex/codex_breadcrumb.sh ]; then
+  if ! /data/codex/codex_breadcrumb.sh enforce >> "$LOG" 2>&1; then
+    rotate_log
+    echo "$(date) codex breadcrumb: could not enforce the last-boot.log cap; no breadcrumb lines are added until it succeeds" >> "$LOG"
+  fi
+fi
 if [ -z "$HUB_ID" ]; then
   echo "$(date) missing numeric /data/codex/hub_id; skipping HBus startup actions" >> "$LOG"
 fi

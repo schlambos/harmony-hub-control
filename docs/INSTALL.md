@@ -208,6 +208,33 @@ guessing. Restart the hub and run it again; `--skip-flash-check`
 (`-SkipFlashCheck`) installs anyway, and the install then goes back to the
 previous software if flash fills up.
 
+### If the hub reboots every few minutes: an oversized last-boot.log (#575)
+
+Hubs that ran the 2.6.0-rc1 software may hold a `/data/codex/last-boot.log`
+that grew without a cap until it filled the hub's flash. A hub in that
+state measures "almost no flash" for every update, and can reboot every
+few minutes: with the partition full, the engine's saves fail and the
+memory the old trim's awk loaded starves the hub, the engine stops
+touching the hub's watchdog file, and the hub's watchdog resets it.
+
+Every installer now trims this log as its first command on the hub (before
+measuring anything), and prints `freed N KB from an oversized log` when it
+recovered space — so on such a hub, simply running the installer (or the
+desktop app's **Update hub…**) repairs it. To do the same by hand, run
+this one command over SSH (it uses only the hub's own commands, keeps the
+newest 32 KB of the log, and also works when the partition is completely
+full — in that case the oversized original is dropped and only the kept
+tail is written back):
+
+```sh
+f=/data/codex/last-boot.log; [ -f "$f" ] || exit 0; n=$(ls -l "$f" 2>/dev/null | awk '{print $5}'); case "$n" in ''|*[!0-9]*) exit 0 ;; esac; [ "$n" -le 32768 ] && exit 0; t=/var/volatile/codex-breadcrumb.keep; awk -v max=32768 'FNR == NR { total += length($0) + 1; next } { bytes = length($0) + 1; cum += bytes; if (!started && cum - bytes >= total - max) started = 1; if (started) print }' "$f" "$f" > "$t" 2>/dev/null || exit 0; if ! cat "$t" > "$f" 2>/dev/null; then [ "$n" -gt 262144 ] || { echo "could not trim; the log stays"; exit 1; }; rm -f "$f" || exit 1; cat "$t" > "$f" 2>/dev/null || rm -f "$f"; fi; rm -f "$t"; echo "trimmed the oversized log"
+```
+
+After the hub runs 2.6.0-rc4 or newer, the same is available as
+`sh /data/codex/codex_breadcrumb.sh enforce` — and it runs by itself on
+every boot, before anything else writes to flash, so a hub that arrives
+in this state recovers on its first boot with the fixed software.
+
 ### How the installers decide
 
 `install_webui.py`, `install_webui.ps1` and the desktop app's **Update hub…**

@@ -528,6 +528,12 @@ async function updateHub({
     await ssh(`cat > ${statusStage}/hub_update.sh`, { input: script });
     const statusDests = [...files.map((f) => f.dest), DROPBEAR_DEST];
     const status = await ssh(`sh ${statusStage}/hub_update.sh status ${statusDests.join(" ")}`);
+    // #575: status trims an oversized last-boot.log as the update's first
+    // hub command; say what it recovered before anything is judged.
+    const freedLogKb = Number(/^flash_log_freed_kb (\d+)$/m.exec(status)?.[1] ?? 0);
+    if (freedLogKb > 0) {
+      onStep(`Freed ${freedLogKb} KB from an oversized last-boot.log on the hub…`);
+    }
     if (!/^hub_id yes$/m.test(status)) {
       throw new HubUpdateError("This hub has no Melodious setup yet. Install it once with the installer.");
     }

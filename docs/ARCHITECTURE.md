@@ -69,6 +69,46 @@ code, a Bluetooth key and a Home Assistant action are all ordinary device comman
 Offline is the supported mode — Logitech app/cloud use can overwrite local edits
 ([SECURITY.md](SECURITY.md)).
 
+## Files Melodious writes to hub flash
+
+Everything the hub keeps lives on one 5 MB flash partition (`/data`, mtd4/mtd5) shared with
+Logitech's own files — and, through the unionfs write layer, so does every file Melodious replaces
+on the read-only root. An uncapped file there eventually fills the partition the hub boots from,
+which is #575: rc1's `last-boot.log` trim could not size the file, the log grew until `/data` was
+98% full, and the hub rebooted every 2 to 3 minutes (the engine stops touching
+`/var/watchdog/luaworks` — OOM or failed saves — and the stock `/usr/bin/watchdog` resets the hub).
+
+So every file Melodious writes to flash has a cap and something that enforces it, and
+`tools/ci/check_flash_writers.py` (the `flash-writers` suite) fails when a new flash writer has no
+entry. All Melodious *logs* except the breadcrumb live in RAM (`/var/volatile`), capped with one
+rotation; the breadcrumb stays on flash because it is the evidence of why a hub rebooted.
+
+| Path | What writes it | Cap | What enforces the cap | When flash is full |
+| --- | --- | --- | --- | --- |
+| `/data/codex/last-boot.log` | `codex_breadcrumb.sh` (one boot line, batched error flushes) | 32 KB; 256 KB hard limit | Bounded ring-buffer trim before and after every append; **fail-closed** appends (unknown size or failed trim refuses the write); enforced at boot before anything else writes; over the hard limit and untrimmable, the file is dropped and only its kept tail written back | Appends refused; the hub recovers its flash instead of reboot-looping |
+| `/data/codex/hub-doctor.log` | The hub doctor (`netservicestarter.lua`, one note per repaired boot) | 16 KB | `doctorNote` drops the old notes past the cap; the diagnostic shows the newest ones | pcall'd: the note is dropped, the repair still runs |
+| Doctor `.bak` copies (`preferences.account.bak`, `preferences.mode<N>.bak[.1]`, `Context.json.doctor.bak`) | The doctor's rules and `routes_remote_diag.c` | The file each rule backs up; at most 2 copies of each | `saveDataFile` overwrite + `.bak`→`.bak.1` rotation; each rule runs once, then restarts the hub | The repair is refused and the original restored |
+| `/data/luaworks/...` (statedigest, policymgr, preferences, engine files) | The engine (`saveDataFile`) and the web UI's import (`write_file_atomic_ex`) | Each file written whole from bounded memory; imports bounded by `MAX_IMPORT_BODY` | Engine writes are whole-file; import restores are temp+rename | Import refused/reported; engine saves are pcall'd |
+| `/data/codex/statedigest-offer` | `netservicestarter.lua` sync baselines | A fixed ~50-byte record, written only when it changes | `statedigestRecord.write`'s change check | pcall'd: sync falls back to empty baselines |
+| `/data/resources/*.json` (devices, activities, maps, protocols) | Web UI saves and imports | `MAX_RESOURCE_FILE` (2 MB) per file | Size-checked before every write; atomic temp+rename | Write fails → error reply; the old file stays |
+| `/data/codex/resource-backups/<stamp>` + `settings_<stamp>` | Web UI backup before saves/imports | 4+1 generations per kind, each file ≤ 2 MB | `prune_resource_backups`/`prune_settings_backups` before and after every backup | The copy is skipped; the backup proceeds |
+| `/data/codex-backups/webui-handoff-*` | Installers' handoff backups (`create_handoff`, `hub_update.sh` apply) | 3 generations (1 after a low-flash prune), 256 KB of sources | `prune_handoffs` / apply's stamp-ordered prune | Best effort: "handoff discarded" |
+| `/data/codex/.hub-update-result` | `hub_update.sh` apply (the ok-reboot result) | Two short lines, overwritten per update | Temp + rename, best effort | Best effort; the app re-verifies after the reboot |
+| `/data/codexmqtt/config.json` | Installers and the web UI (System → MQTT) | The form's fixed fields | Written whole, atomically (`write_file_atomic_secret`) | Write fails → error reply; old config stays |
+| `/data/codex/bt-devices.json` | Web UI (Bluetooth devices and scripts) and the pairing agent (`codex_bt_pair_agent`) | 12 devices × 32 commands × 2 KB scripts | The inventory is capped before every save (the agent's writes go through the same store) | Write fails → error reply |
+| Small config files: `hub_id`, `cloud_blocker.conf`, `timezone.conf`, `ntp_servers.conf` (3 hosts), `activity-restrictions.json` (16 KB), `webui_auth.conf`, `ssh_key_only.conf`, `two_screen.conf`, `multi_remote.conf`, `bthid_target`, `bthid_profile`, `update_state.conf`, `usb_eth.conf` | Web UI routes, installers, services | Each is one small fixed-shape file (a form or a line) | Written whole from size-checked requests | Write fails → error reply or the install is refused |
+| Flags: `reload_resources`, `repair_remote_maps` | Web UI (`request_resource_reload_names`), installers | A few names / an empty file; consumed and deleted by the engine | Appended by request, then read and removed | The reload is re-asked on the next save |
+| Payload: `/data/codex/bin/*`, the payload scripts (`init.sh`, `codex_breadcrumb.sh`, `offline_egress_guard.sh`, …), `rcS.local`, the Dropbear wrappers, `/data/codex/modules` | The installers and `hub_update.sh` apply | The payload's fixed set, each file replaced whole | Capacity planned before any byte is sent; temp+rename; one file at a time; rollback copies in RAM | Refused before writing, or rolled back; a held binary is freed first |
+| Two-screen hal patch: `/data/codex/hal_remotes`, `hal_remotes.tries` | The installer; `rcS.local` (tries) | The fixed patch set / one small counter, deleted once it loads | Replaced whole; appended per failed load | Refused; the retry runs next boot |
+| `/cache/codex-install-*`, `/cache/codex-update-*` | Installer and desktop staging on RAM-short hubs | The upload being staged | Swept by `sweep_cache_stages` / `cleanup_stale_stages` on the next run (status runs it first on every desktop update) | Placement falls back to RAM or the install is refused |
+| `/cache/bin/bthid_keyboard` | `init.sh`, `hub_update.sh` `start_services` | One symlink | Temp + rename, never `ln -sf` | The old link keeps working |
+| `/data/codex/androidtv`, `/data/codex/webos` | Web UI plugin inputs | Each member ≤ 2 MB | Written whole from size-checked requests | Write fails → error reply |
+| Files Melodious only removes: `/data/codex/ir-events.log` (pre-2.6), `/data/codex/update-backups`, `/data/rootssh/bin/*`, Harmony-NG files | The legacy cleanups | — | Removed, never written | Nothing new is written |
+
+The two file classes that had **no enforced cap** before #575: `last-boot.log` (its trim failed
+open, and its memory was bounded by the file, not the cap) and `hub-doctor.log` (an append with no
+size check at all). Everything else in the table already carried its cap.
+
 ## What the hub does
 
 A summary of the features each user guide walks through.

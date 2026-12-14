@@ -1809,6 +1809,42 @@ def free_old_copy_command(dest: str) -> str:
     )
 
 
+# #575: the flash breadcrumb the trim below recovers, and its cap
+# (BREADCRUMB_LOG_MAX_BYTES in payload/source/webui/config_paths.h).
+BREADCRUMB_LOG = "/data/codex/last-boot.log"
+
+# #575: trim an oversized /data/codex/last-boot.log as the installer's first
+# hub command, before flash is measured. rc1's breadcrumb never trimmed, so
+# hubs updating from it arrive with a multi-MB log that filled /data; the
+# hub measures "almost no flash" while most of it is this junk. Self-contained
+# (an rc1 hub's own script still has the wc bug), stock applets only, memory
+# bounded by the cap (two counting passes, no arrays: the whole file is never
+# held in memory), and it works on a completely full /data: when the rewrite
+# is refused, the kept tail is already in RAM, the oversized original is
+# removed and only the tail is written back. install_webui.ps1 and
+# hub_update.sh carry the same command.
+TRIM_BREADCRUMB_COMMAND = """f=/data/codex/last-boot.log
+[ -f "$f" ] || exit 0
+n=$(ls -l "$f" 2>/dev/null | awk '{print $5}')
+case "$n" in ''|*[!0-9]*) exit 0 ;; esac
+[ "$n" -le 32768 ] && exit 0
+t=/var/volatile/codex-breadcrumb.keep
+awk -v max=32768 'FNR == NR { total += length($0) + 1; next }
+  { bytes = length($0) + 1; cum += bytes
+    if (!started && cum - bytes >= total - max) started = 1
+    if (started) print }' "$f" "$f" > "$t" 2>/dev/null || exit 0
+if ! cat "$t" > "$f" 2>/dev/null; then
+  [ "$n" -gt 262144 ] || exit 0
+  rm -f "$f" || exit 0
+  cat "$t" > "$f" 2>/dev/null || rm -f "$f"
+fi
+rm -f "$t"
+m=$(ls -l "$f" 2>/dev/null | awk '{print $5}')
+case "$m" in ''|*[!0-9]*) m=0 ;; esac
+[ "$n" -gt "$m" ] && echo "freed $(( (n - m + 1023) / 1024 )) KB from an oversized log ($f)"
+exit 0"""
+
+
 def flash_margin(estimate: int) -> int:
     return FLASH_MARGIN_BYTES + estimate * FLASH_MARGIN_PERCENT // 100
 
@@ -5096,7 +5132,30 @@ class Installer:
         info(f"Web UI: http://{self.args.hub_host}:8080/")
         return 0
 
+    def trim_breadcrumb_log(self) -> str:
+        """#575: run TRIM_BREADCRUMB_COMMAND as this installer's first hub
+        command and say what it freed. Never fatal: a hub whose trim fails
+        is measured as it is, and the installed breadcrumb itself then
+        refuses every append until its cap holds (fail closed)."""
+        try:
+            code, out, _ = self.run_remote_rc(TRIM_BREADCRUMB_COMMAND, timeout=240)
+        except subprocess.TimeoutExpired:
+            info("could not trim an oversized last-boot.log (timed out); continuing")
+            return ""
+        if code != 0:
+            info(f"could not trim an oversized last-boot.log (exit {code}); continuing")
+            return ""
+        freed = out.strip()
+        if freed:
+            info(freed)
+        return freed
+
     def run(self) -> int:
+        # #575: the very first hub command trims an oversized last-boot.log
+        # (an rc1 hub's untrimmed breadcrumb), before flash is measured and
+        # before anything is staged: a hub that has been rebooting every few
+        # minutes is repaired inside the one uptime window this run has.
+        freed = self.trim_breadcrumb_log()
         step("Checking SSH")
         identity = self.run_remote("id; uname -a", timeout=30)
         print(identity.strip())
