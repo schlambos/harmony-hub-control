@@ -28,6 +28,7 @@ const {
   attachWindowSecurity,
   isTrustedIpcSender,
 } = require("./security");
+const { buildAppMenuTemplate } = require("./menu");
 const { createCatalogService } = require("./catalog/client");
 const { runSignInWindow } = require("./catalog/signin-window");
 const { registerCatalogIpcHandlers } = require("./ipc");
@@ -161,115 +162,20 @@ function openWizardPage() {
 }
 
 function buildAppMenu() {
-  const isMac = process.platform === "darwin";
-  const template = [
-    ...(isMac
-      ? [
-          {
-            label: app.name,
-            submenu: [
-              { role: "about" },
-              {
-                label: "Check for Updates…",
-                click: () => checkForUpdatesNow(),
-              },
-              {
-                label: "Reinstall / Repair Hub Software…",
-                click: () => reinstallHubFlow(),
-              },
-              { type: "separator" },
-              {
-                label: "Settings…",
-                accelerator: "CmdOrCtrl+,",
-                click: () => openSettingsPage(),
-              },
-              ...(getWizardDevAvailable()
-                ? [
-                    {
-                      label: "Set Up a New Harmony Hub…",
-                      click: () => openWizardPage(),
-                    },
-                  ]
-                : []),
-              { type: "separator" },
-              { role: "services" },
-              { type: "separator" },
-              { role: "hide" },
-              { role: "hideOthers" },
-              { role: "unhide" },
-              { type: "separator" },
-              { role: "quit" },
-            ],
-          },
-        ]
-      : [
-          // Windows/Linux have no app menu: Settings and setup live here.
-          {
-            label: "File",
-            submenu: [
-              {
-                label: "Settings…",
-                accelerator: "CmdOrCtrl+,",
-                click: () => openSettingsPage(),
-              },
-              ...(getWizardDevAvailable()
-                ? [{ label: "Set Up a New Harmony Hub…", click: () => openWizardPage() }]
-                : []),
-              {
-                label: "Check for Updates…",
-                click: () => checkForUpdatesNow(),
-              },
-              {
-                label: "Reinstall / Repair Hub Software…",
-                click: () => reinstallHubFlow(),
-              },
-              { type: "separator" },
-              { role: "quit" },
-            ],
-          },
-        ]),
-    {
-      label: "Edit",
-      submenu: [
-        { role: "undo" },
-        { role: "redo" },
-        { type: "separator" },
-        { role: "cut" },
-        { role: "copy" },
-        { role: "paste" },
-        { role: "selectAll" },
-      ],
+  const template = buildAppMenuTemplate({
+    appName: app.name,
+    platform: process.platform,
+    wizardAvailable: getWizardDevAvailable(),
+    onCheckUpdates: () => checkForUpdatesNow(),
+    onReinstallHub: () => reinstallHubFlow(),
+    onOpenSettings: () => openSettingsPage(),
+    onOpenWizard: () => openWizardPage(),
+    onToggleDevTools: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.toggleDevTools();
+      }
     },
-    {
-      label: "View",
-      submenu: [
-        { role: "reload" },
-        { type: "separator" },
-        { role: "resetZoom" },
-        { role: "zoomIn" },
-        { role: "zoomOut" },
-        { type: "separator" },
-        { role: "togglefullscreen" },
-        { type: "separator" },
-        {
-          label: "Developer Tools",
-          accelerator: isMac ? "Alt+Command+I" : "Ctrl+Shift+I",
-          click: () => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.toggleDevTools();
-            }
-          },
-        },
-      ],
-    },
-    {
-      label: "Window",
-      submenu: [
-        { role: "minimize" },
-        ...(isMac ? [{ role: "zoom" }, { type: "separator" }, { role: "front" }] : [{ role: "close" }]),
-      ],
-    },
-  ];
+  });
   return Menu.buildFromTemplate(template);
 }
 
@@ -297,7 +203,7 @@ async function askAboutUpdateChecks() {
     detail:
       "Melodious can ask GitHub once a day whether a newer version is out. " +
       "GitHub sees your IP address and this app's version; nothing about your hub or devices is sent. " +
-      `Nothing downloads unless you choose to. You can change this later in Settings… (in the ${process.platform === "darwin" ? "Melodious" : "File"} menu of this app).`,
+      `Nothing downloads unless you choose to. You can change this later in App Settings… (in the ${process.platform === "darwin" ? "Melodious" : "File"} menu of this app).`,
     buttons: ["Check daily", "Not now"],
     defaultId: 0,
     cancelId: 1,

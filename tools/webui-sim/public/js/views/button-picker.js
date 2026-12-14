@@ -111,7 +111,9 @@ function rowMarkup(row, attribute, check) {
 
 function renderPicker(content, close, picker) {
   const { label, chips, searchLabel = "Search commands" } = picker;
-  let tab = picker.tabs[0].id;
+  let tab = picker.startTab && picker.tabs.some((t) => t.id === picker.startTab)
+    ? picker.startTab
+    : picker.tabs[0].id;
   let query = "";
   let chip = picker.startChip(tab);
 

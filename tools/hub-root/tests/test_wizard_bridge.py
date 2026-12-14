@@ -1585,3 +1585,42 @@ class WizardBridgeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_usb_root_staging_exhausted_is_not_a_wedge_and_offers_wifi(self) -> None:
+        # rc4 #402: staging retries exhausted -> clean stop, not a wedge.
+        # The bridge flags it so the wizard shows the Wi-Fi (LAN Root) retry
+        # steps instead of the unplug-and-wait wedge guidance, and the run
+        # can simply be started again (nothing was installed).
+        dev = usb.DeviceInfo(backend="hidapi", path="DevSrvsID:42", vendor_id=0x046D, product_id=0xC129)
+        preflight_read = usb.RawFileRead(dev.path, usb.RAW_DEVICE_INFO_PATH, 2, b"{}", Mock(), [], Mock())
+
+        class ReadyLogHbus:
+            def __init__(self, _args):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                return {"id": "1", "code": 200, "data": {"errorCode": "200", "resource": []}}
+
+        buf = io.StringIO()
+        with (
+            patch.object(usb, "usb_process_lock", return_value=contextlib.nullcontext()),
+            patch.object(usb.HarmonyUsbBridge, "enumerate_devices", return_value=[dev]),
+            patch.object(usb, "raw_read_file", return_value=preflight_read),
+            patch.object(usb, "UsbHbusTransport", side_effect=ReadyLogHbus),
+            patch.object(lan, "main", side_effect=SystemExit(lan.USB_STAGING_FAILED_MESSAGE)),
+            patch.object(lan, "is_port_open", return_value=True),
+            patch.object(wb.time, "sleep"),
+        ):
+            rc = wb.run_wizard_bridge(
+                ["--action", "usb-root", "--confirm-action", "usb-root", "--hub-host", "192.168.0.235"],
+                stream=buf,
+            )
+        self.assertEqual(rc, 1)
+        events = parse_ndjson(buf.getvalue())
+        result = [e for e in events if e.get("type") == "result"][-1]
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["usbWedge"])
+        self.assertEqual(result["code"], "usb_staging_failed")
+        self.assertTrue(result["retryOverWifi"])
+        self.assertIn("LAN Root", result["error"])
+        self.assertIn("Nothing was installed", result["error"])

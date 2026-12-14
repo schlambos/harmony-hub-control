@@ -380,14 +380,24 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
     assert.ok(bundleData, "the download is saved whole");
     assert.equal(bundleData.format, "harmony-owner-bundle-v3");
 
-    // 4. Open desktop Updates from the Software panel in the shell.
+    // 4. Open desktop App Settings (Updates) from the Software panel in the shell.
     await page.evaluate(() => { window.location.hash = "#system"; });
     await page.getByRole("button", { name: "Open desktop Updates" }).click();
     await page.waitForSelector("#connectRoot", { timeout: 10000 });
-    assert.equal(await page.title(), "Settings · Melodious");
+    assert.equal(await page.title(), "App Settings · Melodious");
+    assert.equal((await page.textContent("#connectAppbarTitle")).trim(), "App Settings");
     assert.equal(new URL(page.url()).hash, "#updates");
     assert.ok(await page.isVisible("#forgetHubBtn"));
     assert.ok(await page.isVisible("#clientIdInput"));
+    assert.ok(await page.isVisible("#openHubSettingsBtn"));
+
+    // Clicking "Open hub Settings" jumps straight into the hub shell's Settings tab.
+    await page.click("#openHubSettingsBtn");
+    await page.waitForSelector("#view-settings:not([hidden])", { timeout: 10000 });
+    assert.equal(await page.title(), "Settings · Melodious");
+    await page.evaluate(() => { window.location.hash = "#system"; });
+    await page.getByRole("button", { name: "Open desktop Updates" }).click();
+    await page.waitForSelector("#connectRoot", { timeout: 10000 });
 
     const releaseCandidates = page.getByRole("checkbox", { name: "Release candidates" });
     await page.waitForSelector("#updatesReleaseCandidates:not([disabled])");
@@ -668,7 +678,7 @@ test(
       await electronApp.evaluate(({ Menu }) => {
         const menu = Menu.getApplicationMenu();
         const sub = menu.items[0]?.submenu;
-        sub?.items.find((i) => i.label === "Settings…")?.click();
+        sub?.items.find((i) => i.label === "App Settings…")?.click();
       });
       await page.waitForSelector("#clientIdInput", { timeout: 10000 });
       assert.equal(await page.locator("#openWizardSettingsBtn").count(), 0);
@@ -915,7 +925,7 @@ test(
 
       await page.click("#settingsBackBtn");
       await page.waitForSelector("#openWizardSettingsBtn", { timeout: 10000 });
-      assert.equal(await page.title(), "Settings · Melodious");
+      assert.equal(await page.title(), "App Settings · Melodious");
 
       // 3b. hub.openWizard() IPC launches straight into the wizard; Back (no saved hub) returns to Connect
       const openWizardRes = await page.evaluate(async () => {

@@ -3,9 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
+const { buildAppMenuTemplate } = require("../src/menu.js");
 const {
   DEFAULT_CLIENT_ID,
   DEFAULT_PORT,
@@ -336,4 +338,104 @@ test("remembered hubs: rename sticks, stays unique, and rejects bad names", () =
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("app menu names the desktop settings page App Settings… on macOS, Windows, and Linux", () => {
+  for (const [platform, topLabel] of [["darwin", "Melodious"], ["win32", "File"], ["linux", "File"]]) {
+    let opened = 0;
+    const template = buildAppMenuTemplate({
+      appName: "Melodious",
+      platform,
+      wizardAvailable: true,
+      onOpenSettings: () => { opened += 1; },
+    });
+    assert.equal(template[0].label, topLabel);
+    const labels = template[0].submenu.map((i) => i.label).filter(Boolean);
+    assert.ok(labels.includes("App Settings…"), `${platform}: missing App Settings…`);
+    assert.ok(!labels.includes("Settings…"), `${platform}: bare Settings… must be renamed`);
+    const item = template[0].submenu.find((i) => i.label === "App Settings…");
+    item.click();
+    assert.equal(opened, 1);
+  }
+});
+
+test("desktop App Settings page titles itself App Settings and links to hub Settings only when connected", async () => {
+  const src = fs.readFileSync(new URL("../src/connect/connect.js", import.meta.url), "utf8");
+  async function runConnectWithHub(hub) {
+    let clickHandler = null;
+    let openShellCalls = 0;
+    const doc = {
+      title: "",
+      __el: {
+        connectRoot: { innerHTML: "", addEventListener: (ev, fn) => { if (ev === "click") clickHandler = fn; } },
+        connectAppbar: { hidden: true },
+        connectAppbarTitle: { textContent: "" },
+        connectAppbarActions: { innerHTML: "" },
+        settingsBackBtn: { hidden: true, addEventListener: () => {} },
+        snackbars: { appendChild: () => {} },
+      },
+      getElementById: (id) => doc.__el[id] || null,
+      createElement: () => ({ className: "", textContent: "", setAttribute: () => {}, remove: () => {} }),
+      addEventListener: () => {},
+    };
+    const win = {
+      document: doc,
+      location: { hash: "", reloadCalls: 0, reload() { this.reloadCalls += 1; } },
+      scrollTo: () => {},
+      matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+      melodiousDesktop: {
+        hub: {
+          getState: async () => ({
+            mode: "settings",
+            wizardDevAvailable: false,
+            hub,
+            hubs: hub ? [{ id: "h1", ...hub, name: "Living Room" }] : [],
+            activeHubId: hub ? "h1" : null,
+            activeHub: hub ? { id: "h1", ...hub, name: "Living Room" } : null,
+            reachability: {},
+            hasHubAuth: false,
+            hubUsername: "",
+            logitechSignedIn: false,
+            encryptionAvailable: true,
+            clientId: "",
+            defaultClientId: "default-id",
+            unreachableError: null,
+          }),
+          discover: async () => [],
+          onUnreachable: () => {},
+          openShell: async () => { openShellCalls += 1; return { ok: true, mode: "shell" }; },
+        },
+        catalog: { status: async () => ({ signedIn: false }) },
+        updates: { get: async () => null },
+      },
+    };
+    win.window = win;
+    vm.runInNewContext(src, {
+      window: win,
+      document: doc,
+      navigator: {},
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      URLSearchParams,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    return { doc, win, clickHandler, getOpenShellCalls: () => openShellCalls };
+  }
+
+  const disconnected = await runConnectWithHub(null);
+  assert.equal(disconnected.doc.title, "App Settings · Melodious");
+  assert.equal(disconnected.doc.__el.connectAppbarTitle.textContent, "App Settings");
+  assert.doesNotMatch(disconnected.doc.__el.connectRoot.innerHTML, /id="openHubSettingsBtn"/);
+
+  const connected = await runConnectWithHub({ host: "10.0.0.20", port: 8080 });
+  assert.equal(connected.doc.title, "App Settings · Melodious");
+  assert.equal(connected.doc.__el.connectAppbarTitle.textContent, "App Settings");
+  assert.match(connected.doc.__el.connectRoot.innerHTML, /id="openHubSettingsBtn"/);
+  assert.match(connected.doc.__el.connectRoot.innerHTML, /Open hub Settings/);
+  await connected.clickHandler({
+    target: { closest: (sel) => (sel === "#openHubSettingsBtn" ? {} : null) },
+  });
+  assert.equal(connected.getOpenShellCalls(), 1);
+  assert.equal(connected.win.location.hash, "#settings");
+  assert.equal(connected.win.location.reloadCalls, 1);
 });

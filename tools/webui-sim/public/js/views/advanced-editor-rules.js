@@ -697,9 +697,9 @@ export function planFixes(graph, issues, activityId) {
   plan("function-maps", "Add control-group maps", fnMissing.map((a) => `Add control groups for activity ${a}, built from its devices`), fnMissing.some((a) => a !== id));
   if (activity) {
     plan("name", "Rename the activity", [`Rename “${text(activity.Name)}” to “${uniqueName(graph, activity.Name || "New activity", id)}”`]);
-    plan("remote-ids", "Give maps and buttons IDs", maps.filter((m) => !positive(m["ButtonMapId-"]) || each(m.Buttons).some((b) => isObj(b) && !positive(b.ButtonId)))
+    plan("remote-ids", "Give maps and buttons IDs", maps.filter(isActivityMap).filter((m) => !positive(m["ButtonMapId-"]) || each(m.Buttons).some((b) => isObj(b) && !positive(b.ButtonId)))
       .map((m) => `${text(m.ButtonMapIdentifier)}: new IDs for the map or its buttons`));
-    plan("button-state", "Turn buttons on", maps.filter((m) => each(m.Buttons).some((b) => isObj(b) && Number(b.ButtonState) !== 1))
+    plan("button-state", "Turn buttons on", maps.filter(isActivityMap).filter((m) => each(m.Buttons).some((b) => isObj(b) && Number(b.ButtonState) !== 1))
       .map((m) => `${text(m.ButtonMapIdentifier)}: set ${each(m.Buttons).filter((b) => isObj(b) && Number(b.ButtonState) !== 1).length} button(s) to on`));
     plan("map-identity", "Correct map names and remote IDs", maps.filter((m) => text(m.ButtonMapIdentifier).match(/Activity(-?\d+)$/)?.[1] !== id ||
       SURFACE_KEYS.some((k) => m[k] == null)).map((m) => `${text(m.ButtonMapIdentifier) || "unnamed map"}: name it ${remotePrefix(m) || "16414"}Activity${id} and copy missing remote IDs from another map of that remote`));

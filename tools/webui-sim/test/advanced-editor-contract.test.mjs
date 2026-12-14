@@ -217,6 +217,45 @@ describe("advanced editor ↔ hub contract (validateGraph)", () => {
     assert.deepEqual(checkGraph(edited, { oldMapList: old.mapList }).filter((i) => i.rule === "menu-slot"), []);
     assert.equal(checkGraph(edited).filter((i) => i.rule === "menu-slot").length, 1);
   });
+
+  it("real Logitech 16422Root MusicActivity (ButtonId 0, ButtonState 0) passes validateGraph (with 5th arg) and editor checkGraph", () => {
+    const g = graph();
+    g.mapList.ButtonMaps.push({
+      __type: "RootButtonMap",
+      "ButtonMapId-": 16925349,
+      "RemoteId-": 7087580,
+      "SurfaceId-": 6593520,
+      "ButtonMapSurfaceId-": 6593520,
+      ButtonMapIdentifier: "16422Root",
+      DateModified: "/Date(1793666242911+0000)/",
+      Sequences: null,
+      Buttons: [
+        {
+          __type: "HardRemoteButton",
+          ButtonId: 1305699933,
+          ButtonKey: "WatchTVActivity",
+          ButtonState: 1,
+          FunctionGroupType: 0,
+          ButtonAction: { __type: "ButtonActivityAction", "ActivityId-": 301, Order: 0, EventType: 1, Id: 0 },
+          ButtonLongPressAction: null,
+          ButtonDoublePressAction: null,
+        },
+        {
+          __type: "HardRemoteButton",
+          ButtonId: 0,
+          ButtonKey: "MusicActivity",
+          ButtonState: 0,
+          FunctionGroupType: 0,
+          ButtonAction: { __type: "ButtonActivityAction", "ActivityId-": 302, Order: 0, EventType: 1, Id: 0 },
+          ButtonLongPressAction: null,
+          ButtonDoublePressAction: null,
+        },
+      ],
+    });
+    const out = runLua([{ name: "root-button0", graph: g, oldMapList: g.mapList }]);
+    assert.equal(out.get("root-button0").ok, "ok", out.get("root-button0").err);
+    assert.deepEqual(checkGraph(g, { activityId: "301", oldMapList: g.mapList }).filter((i) => i.hub), []);
+  });
 });
 
 describe("advanced editor ↔ hub contract (commitActivityResources)", () => {
