@@ -538,6 +538,30 @@ static void test_mode2_repair(void) {
     s.cloud_blocker = RDIAG_YES;
     classify_repair(&s, RDIAG_REPAIR_NONE, "Attach this report", "Context not indexed");
 
+    good_static(&s);
+    s.mode = RDIAG_MODE_NUMERIC_2;
+    s.cloud_blocker = RDIAG_YES;
+    s.doctor_reboot_capped = 1;
+    rdiag_events_init(&e);
+    rdiag_classify(&s, &e, RDIAG_CAP_NONE, &v);
+    CHECK(v.repair == RDIAG_REPAIR_NONE && has(v.detail, "the hub tried to repair this and it didn't stick"),
+        "mode 2, capped: reports did not stick with no repair offer: %s", v.detail);
+
+    good_static(&s);
+    s.mode = RDIAG_MODE_OTHER;
+    s.mode_number = 1;
+    s.cloud_blocker = RDIAG_YES;
+    s.doctor_reboot_capped = 1;
+    rdiag_classify(&s, &e, RDIAG_CAP_NONE, &v);
+    CHECK(v.repair == RDIAG_REPAIR_NONE && has(v.detail, "the hub tried to repair this and it didn't stick"),
+        "doctor mode 1, capped: reports did not stick with no repair offer: %s", v.detail);
+
+    CHECK(rdiag_reboot_is_capped(1797210100L, 1797210000L, 100L, 3600) == 1, "cap active inside 1 hour");
+    CHECK(rdiag_reboot_is_capped(1797213600L, 1797210000L, 3600L, 3600) == 0, "cap expired at 1 hour");
+    CHECK(rdiag_reboot_is_capped(15L, 40L, 15L, 3600) == 1, "pre-NTP clock reset to Jan 1 1970 stays capped");
+    CHECK(rdiag_reboot_is_capped(1797210100L, 25L, 120L, 3600) == 1, "pre-NTP reboot followed by NTP step on short uptime stays capped");
+    CHECK(rdiag_reboot_is_capped(1797210100L, 25L, 4000L, 3600) == 0, "pre-NTP reboot clears once uptime passes 1 hour");
+
     /* The rules themselves, as the boot applies them. */
     good_static(&s);
     CHECK(rdiag_doctor_rules(&s) == 0, "a sound hub matches no rule");

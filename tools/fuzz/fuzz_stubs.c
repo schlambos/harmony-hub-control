@@ -275,3 +275,11 @@ FUZZ_WEAK int md5_buffer_hex(const unsigned char *data, size_t len, char *out, s
 FUZZ_WEAK int md5_file_hex(const char *path, char *out, size_t outlen) {
     (void)path; if (out && outlen) out[0] = 0; return -1;
 }
+FUZZ_WEAK int hub_writer_unavailable(
+    int *is_starting, int *retry_after_s, char *reason_out, size_t reason_len, char *msg, size_t msg_len
+) {
+    (void)is_starting; (void)retry_after_s;
+    if (reason_out && reason_len) reason_out[0] = 0;
+    if (msg && msg_len) msg[0] = 0;
+    return 0;
+}

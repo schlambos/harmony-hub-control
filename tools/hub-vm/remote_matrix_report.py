@@ -69,6 +69,10 @@ def cell(rec, flow):
         first = cell(rec, "first-sync")[0]
         if first == "told":
             return "told", ",".join(res)
+        save = c.get("save") or {}
+        if "cloud blocker is not active" in (save.get("error") or "") and \
+                all(x in ("unchanged", "nothing_to_fetch") for x in res):
+            return "told", ",".join(res)
         return "FAIL", ",".join(res) or "none"
     if flow == "reboot-sync":
         if not res:

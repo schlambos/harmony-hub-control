@@ -151,7 +151,7 @@ local function loadEnv(opts)
   opts = opts or {}
   local env = {
     blocker = opts.blocker ~= nil and opts.blocker or "1",
-    now = 1792850000,
+    now = opts.now or 1792850000,
     files = opts.files or {},
     stored = opts.stored or {},
     exec = {},
@@ -183,6 +183,9 @@ local function loadEnv(opts)
     pref.email = values.email
     pref.name = values.name
     pref.language = values.language
+    pref.discoveryServerUri = values.discoveryServerUri
+    pref.environment = type(values.discoveryServerUri) == "string" and
+      values.discoveryServerUri:gsub("^.*://", ""):gsub("/Discovery.*$", "") or nil
   end
   pref.setValues = setValues
   pref.saveAll = function(values)
@@ -251,6 +254,8 @@ local function loadEnv(opts)
       if opts.failBackup and name:match("%.mode2%.bak$") then return end
       env.files["/data/" .. folder .. "/" .. name] = data
     end)
+    if opts.blockingSleep then rawset(s, "blockingSleep", opts.blockingSleep) end
+    env.system = s
     return s
   end
   package.preload["json"] = function() return { encode = encode, decode = decodeJson, null = NULL } end
@@ -269,8 +274,14 @@ local function loadEnv(opts)
     return { logger = function() return logger end }
   end
   package.preload["socket.http"] = function() return { request = noop } end
-  package.preload["socket"] = function() return anything() end
-  package.preload["tasks.hal.core.hbus"] = function() return { instance = function() return anything() end } end
+  package.preload["socket"] = function()
+    env.socket = opts.socket or anything()
+    return env.socket
+  end
+  package.preload["tasks.hal.core.hbus"] = function()
+    if opts.hbus then return opts.hbus end
+    return { instance = function() return anything() end }
+  end
   package.preload["tasks.connectserver.core.utils"] = function()
     return {
       createResponse = function(cmd, code, msg, data) return { cmd = cmd, code = code, msg = msg, data = data } end,
@@ -512,6 +523,218 @@ do
   check("the boot after the repair touches nothing and does not restart again",
     next.files[PREFS] == repaired and next.files[BACKUP] == raw2 and #next.exec == 0 and next.prefSaves == 0
       and next.files[BACKUP .. ".1"] == nil)
+end
+
+-- 9. Doctor reboot cap: if something undoes the repair on every boot, at most
+-- one doctor reboot happens per hour; nothing needing a restart is modified.
+do
+  local REBOOT_REC = "/data/codex/hub-doctor-reboot"
+  local t0 = 1792850000
+  local boot1 = loadEnv({ now = t0, files = { [PREFS] = raw2 } })
+  check("reboot cap boot 1: repairs mode 2, records reboot, queues one restart",
+    decodeJson(boot1.files[PREFS]).mode == 3 and #boot1.exec == 1 and type(boot1.files[REBOOT_REC]) == "string")
+
+  -- Simulate an external change undoing preferences back to mode 2 on boot 2 (120 s later).
+  local boot2Files = { [PREFS] = raw2, [BACKUP] = boot1.files[BACKUP], [REBOOT_REC] = boot1.files[REBOOT_REC] }
+  local boot2 = loadEnv({ now = t0 + 120, files = boot2Files })
+  check("reboot cap boot 2 (undone after 120 s): no reboot, preferences untouched, no .bak.1",
+    #boot2.exec == 0 and boot2.prefSaves == 0 and boot2.files[PREFS] == raw2 and boot2.files[BACKUP .. ".1"] == nil and
+    hasLog(boot2, "didn't stick"))
+
+  -- Still undone on boot 3 (3599 s total): still no reboot, nothing applied.
+  local boot3 = loadEnv({ now = t0 + 3599, files = { [PREFS] = raw2, [BACKUP] = boot1.files[BACKUP], [REBOOT_REC] = boot1.files[REBOOT_REC] } })
+  check("reboot cap boot 3 (3599 s): still capped at one reboot per hour",
+    #boot3.exec == 0 and boot3.prefSaves == 0 and boot3.files[PREFS] == raw2)
+
+  -- Un-synced Jan 1 1970 clock resetting below prior uptime on reboot (t = 40 -> t = 15): still capped!
+  local unsynced1 = loadEnv({ now = 40, files = { [PREFS] = raw2 } })
+  local unsynced2 = loadEnv({ now = 15, files = { [PREFS] = raw2, [REBOOT_REC] = unsynced1.files[REBOOT_REC] } })
+  check("reboot cap pre-NTP clock reset (40 -> 15): still capped at one reboot",
+    #unsynced1.exec == 1 and #unsynced2.exec == 0 and unsynced2.prefSaves == 0)
+
+  -- Past 1 hour (3601 s): cap lifts and allows one more doctor repair & reboot.
+  local boot4 = loadEnv({ now = t0 + 3601, files = { [PREFS] = raw2, [BACKUP] = boot1.files[BACKUP], [REBOOT_REC] = boot1.files[REBOOT_REC] } })
+  check("reboot cap boot 4 (3601 s later): cap lifts, repairs and reboots once",
+    #boot4.exec == 1 and decodeJson(boot4.files[PREFS]).mode == 3)
+end
+
+-- 10. HAL socket timeout & auto-reconnect guard (#567/Sprint 3 follow-up):
+-- bounds persistent 127.0.0.1:16716 receives by command type and reconnects
+-- on the next send so a wedged HAL cannot hang config_new for >90 s.
+do
+  local created = {}
+  local recvQueue = {}
+  local function makeTcpSock()
+    local peer = { closed = false, sent = {} }
+    local sock = { _peer = peer, _timeout = nil }
+    sock.settimeout = function(self, t)
+      assert(type(t) == "number", "settimeout must never be called with nil")
+      self._timeout = t * 1000
+      return 1
+    end
+    sock.connect = function(self, addr, port)
+      self.connectedAddr, self.connectedPort = addr, port
+      self.connectTimeoutMs = self._timeout
+      return 1
+    end
+    sock.send = function(self, data)
+      self._peer.sent[#self._peer.sent + 1] = data
+      return #data
+    end
+    sock.receive = function(self)
+      self.recvTimeouts = self.recvTimeouts or {}
+      self.recvTimeouts[#self.recvTimeouts + 1] = { timeout = self._timeout, peer = self._peer }
+      local item = table.remove(recvQueue, 1)
+      if item then return item[1], item[2], item[3] end
+      return "ok", nil
+    end
+    sock.close = function(self)
+      self._peer.closed = true
+      return 1
+    end
+    created[#created + 1] = sock
+    return sock
+  end
+
+  local sockMod = { tcp = makeTcpSock, bind = noop, udp = noop, dns = { toip = noop } }
+  local env = loadEnv({ files = { [PREFS] = prefsText(3) }, socket = sockMod })
+
+  -- Boot probe socket uses explicit settimeout(1); "timeout" must pass through.
+  local probe = env.socket.tcp()
+  probe:connect("127.0.0.1", 16716)
+  probe:settimeout(1)
+  recvQueue = { { nil, "timeout" } }
+  local pData, pErr = probe:receive("*b")
+  check("HAL guard preserves explicit settimeout(1) boot probe timeout",
+    pData == nil and pErr == "timeout" and probe._timeout == 1000)
+
+  -- Persistent transaction socket: no settimeout() call, receives default to 5000 ms.
+  local sock = env.socket.tcp()
+  sock:connect("127.0.0.1", 16716)
+  sock:send('{"id":1,"cmd":"sys.led","data":{"action":"config_success"}}')
+  recvQueue = { { nil, "timeout" } }
+  local d1, e1 = sock:receive("*b")
+  check("HAL guard converts hung sys.led timeout after 5000 ms to nil, 'closed' and restores _timeout",
+    d1 == nil and e1 == "closed" and sock._timeout == nil and
+    sock.recvTimeouts[1].timeout == 5000 and hasLog(env, "timed out after 5000 ms (sys.led)"))
+
+  -- Even after hal.main calls sock:close(), next send reconnects and sends \x01 handshake.
+  sock:close()
+  local oldPeer = sock._peer
+  sock:send("hdr")
+  sock:send('{"id":2,"cmd":"rf.info"}')
+  recvQueue = { { '{"code":200}', nil } }
+  local d2, e2 = sock:receive("*b")
+  check("HAL guard transparently reconnects on next send after timeout/close",
+    #created == 3 and sock._peer ~= oldPeer and created[3].connectTimeoutMs == 2000 and
+    sock._peer.sent[1] == string.char(1) and sock._peer.sent[2] == "hdr" and
+    sock._peer.sent[3] == '{"id":2,"cmd":"rf.info"}' and d2 == '{"code":200}' and e2 == nil and
+    sock.recvTimeouts[2].timeout == 5000)
+
+  -- Long/interactive commands: ir.cap & rf.pairing stay unlimited; timeout:45000 gets +10s headroom.
+  sock:send('{"id":3,"cmd":"ir.cap"}')
+  sock:receive("*b")
+  sock:send('{"id":4,"cmd":"rf.pairing"}')
+  sock:receive("*b")
+  sock:send('{"id":5,"cmd":"hot.1.proxy.resource?get","timeout":45000}')
+  sock:receive("*b")
+  sock:send('{"id":6,"cmd":"rf.info"}')
+  sock:receive("*b")
+  check("HAL guard leaves ir.cap/rf.pairing unlimited, adds 10s to explicit timeouts, resets for rf.info",
+    sock.recvTimeouts[3].timeout == nil and sock.recvTimeouts[4].timeout == nil and
+    sock.recvTimeouts[5].timeout == 55000 and sock.recvTimeouts[6].timeout == 5000)
+
+  -- Boot probe when HAL is down escapes retry loop after 5 "closed" receives.
+  local halDown = true
+  local downSockMod = {
+    tcp = function()
+      local s = makeTcpSock()
+      s.connect = function(self, addr, port)
+        if halDown then return nil, "connection refused" end
+        self.connectedAddr, self.connectedPort = addr, port
+        self.connectTimeoutMs = self._timeout
+        return 1
+      end
+      return s
+    end,
+    bind = noop, udp = noop, dns = { toip = noop },
+  }
+  local sleepCalls = 0
+  local hbusLog = {}
+  local fakeHbus
+  fakeHbus = {
+    instance = function(self) return self end,
+    command = function(self, cmd)
+      hbusLog[#hbusLog + 1] = "cmd:" .. cmd
+      if cmd == "outer" then
+        -- While outer command is in flight, a re-entrant notify/command sees halTxnBusy
+        -- via coroutine yield; simulate a second fiber waiting inside blockingSleep once.
+        local co = coroutine.create(function() fakeHbus:notify("d", "n", {}) end)
+        assert(coroutine.resume(co))
+        assert(coroutine.status(co) == "suspended")
+        -- prevCmd abort bypasses mutex without waiting on blockingSleep.
+        self.prevCmd = cmd
+        local abortRes = fakeHbus:command("abort")
+        self.prevCmd = nil
+        hbusLog[#hbusLog + 1] = "co_after_outer"
+        return abortRes, co
+      end
+      return cmd
+    end,
+    notify = function(self, _, name)
+      hbusLog[#hbusLog + 1] = "notify:" .. name
+      return true
+    end,
+  }
+  local envDown = loadEnv({
+    now = 100,
+    files = { [PREFS] = prefsText(3) },
+    socket = downSockMod,
+    hbus = fakeHbus,
+    blockingSleep = function()
+      sleepCalls = sleepCalls + 1
+      coroutine.yield()
+    end,
+  })
+  local downProbe = envDown.socket.tcp()
+  local connOk = downProbe:connect("127.0.0.1", 16716)
+  downProbe:settimeout(1)
+  local errs = {}
+  for i = 1, 5 do
+    local _, e = downProbe:receive("*b")
+    errs[i] = e
+  end
+  check("HAL guard escapes HAL boot retry loop on 5th closed probe with 'timeout'",
+    connOk == 1 and errs[1] == "closed" and errs[4] == "closed" and errs[5] == "timeout")
+
+  -- Persistent socket when HAL is down fails fast, throttles reconnect for 5s, then recovers.
+  local pSock = envDown.socket.tcp()
+  pSock:connect("127.0.0.1", 16716)
+  local beforeCount = #created
+  pSock:send('{"id":1,"cmd":"sys.led"}') -- attempt at t=100 (fails)
+  local after1 = #created
+  local rD1, rE1 = pSock:receive("*b")
+  envDown.now = 103
+  pSock:send('{"id":2,"cmd":"rf.info"}') -- throttled (<5s), no new socket attempt
+  local afterThrottled = #created
+  envDown.now = 106
+  halDown = false
+  pSock:send('{"id":3,"cmd":"rf.info"}') -- >=5s elapsed and HAL back -> reconnects!
+  local afterRecovered = #created
+  local rD2, rE2 = pSock:receive("*b")
+  check("HAL guard fails fast while HAL is down, throttles <5s, and reconnects once HAL returns",
+    after1 == beforeCount + 1 and rD1 == nil and rE1 == "closed" and
+    afterThrottled == after1 and afterRecovered == after1 + 1 and
+    rD2 == "ok" and rE2 == nil)
+
+  -- hbus.command and hbus.notify serialize via blockingSleep while prevCmd bypasses cleanly.
+  local outerRes, blockedCo = fakeHbus:command("outer")
+  local coDone, coErr = coroutine.resume(blockedCo)
+  check("HAL guard serializes concurrent hbus calls via blockingSleep and allows prevCmd bypass",
+    outerRes == "abort" and sleepCalls >= 1 and coDone and coErr == nil and
+    hbusLog[1] == "cmd:outer" and hbusLog[2] == "cmd:abort" and
+    hbusLog[3] == "co_after_outer" and hbusLog[4] == "notify:n",
+    table.concat(hbusLog, ","))
 end
 
 print(string.format("%d/%d checks passed", count - failures, count))

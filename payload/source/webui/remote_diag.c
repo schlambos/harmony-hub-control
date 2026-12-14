@@ -514,6 +514,19 @@ void rdiag_prefs_parse(const char *text, struct rdiag_static *s) {
     }
 }
 
+int rdiag_reboot_is_capped(long now_epoch, long last_epoch, long uptime_s, int cap_seconds) {
+    long min_epoch = HUB_DOCTOR_VALID_EPOCH_MIN;
+    if (last_epoch < 0 || cap_seconds <= 0) return 0;
+    if ((now_epoch >= min_epoch && last_epoch >= min_epoch) ||
+            (now_epoch < min_epoch && last_epoch < min_epoch)) {
+        return (now_epoch - last_epoch) < (long)cap_seconds;
+    }
+    if (last_epoch < min_epoch && now_epoch >= min_epoch && uptime_s >= 0 && uptime_s < (long)cap_seconds) {
+        return 1;
+    }
+    return 0;
+}
+
 int rdiag_doctor_rules(const struct rdiag_static *s) {
     int r = 0, account;
     if (!s || !s->prefs_read) return 0;
@@ -1026,6 +1039,10 @@ void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
                 return;
             }
             if (s->cloud_blocker == RDIAG_YES) {
+                if (s->doctor_reboot_capped) {
+                    rd_dw_add(&d, " Setup still needs repair after restarting: the hub tried to repair this and it didn't stick. Repeat doctor restarts are capped at once per hour; check what changes the setup back, or attach this report to the GitHub issue.");
+                    return;
+                }
                 /* #278: mode 2 alone keeps its own repair and wording. */
                 if (s->mode == RDIAG_MODE_NUMERIC_2 && (rules & ~RDIAG_RULE_SEED) == RDIAG_RULE_MODE) {
                     v->repair = RDIAG_REPAIR_MODE2;

@@ -491,6 +491,35 @@ static void diag_two_screen(char *out, size_t outlen) {
     else snprintf(out, outlen, "off");
 }
 
+static int diag_doctor_reboot_capped(void) {
+    char *text = diag_read_small(HUB_DOCTOR_REBOOT_FILE, 1024);
+    struct rdiag_hubinfo hub;
+    char uptime_text[64];
+    long last_epoch;
+    if (!text) return 0;
+    last_epoch = json_int(text, "time", -1);
+    free(text);
+    if (last_epoch < 0) return 0;
+    rdiag_hubinfo_init(&hub);
+    if (read_text("/proc/uptime", uptime_text, sizeof(uptime_text)) > 0) {
+        rdiag_uptime_parse(uptime_text, &hub);
+    }
+    return rdiag_reboot_is_capped((long)time(NULL), last_epoch, hub.uptime_seconds, HUB_DOCTOR_REBOOT_CAP_S);
+}
+
+static void diag_record_doctor_reboot(void) {
+    char buf[128], uptime_text[64];
+    struct rdiag_hubinfo hub;
+    long uptime_s = 0;
+    rdiag_hubinfo_init(&hub);
+    if (read_text("/proc/uptime", uptime_text, sizeof(uptime_text)) > 0) {
+        rdiag_uptime_parse(uptime_text, &hub);
+        if (hub.uptime_seconds >= 0) uptime_s = hub.uptime_seconds;
+    }
+    snprintf(buf, sizeof(buf), "{\"time\":%ld,\"uptime\":%ld}\n", (long)time(NULL), uptime_s);
+    write_file_atomic_ex(HUB_DOCTOR_REBOOT_FILE, buf, strlen(buf), 0, 0600);
+}
+
 static void diag_read_state(struct diag_state *d, int read_radio) {
     char *text;
     struct stat st;
@@ -523,6 +552,7 @@ static void diag_read_state(struct diag_state *d, int read_radio) {
     }
     remotes_multi_remote_state(&d->multi_enabled, &d->multi_active);
     diag_two_screen(d->two_screen, sizeof(d->two_screen));
+    d->s.doctor_reboot_capped = diag_doctor_reboot_capped();
 }
 
 /* ---------------------------------------------------------------------- */
@@ -842,6 +872,15 @@ static void diag_repair_hub_setup(int fd, const struct request *req) {
                 "The cloud blocker is off. Turn it on in Settings, System first: with it off, mode 3 would make the hub try Logitech's servers. Nothing was changed.");
             return;
         }
+        if (diag_doctor_reboot_capped()) {
+#ifndef REMOTE_DIAG_NO_SYSLOG
+            syslog(LOG_NOTICE, "codex hub doctor: reboot cap reached; skipping web UI restart");
+#endif
+            diag_send_error(fd, "409 Conflict",
+                "Setup still needs repair after restarting: the hub tried to repair this and it didn't stick. Repeat doctor restarts are capped at once per hour; nothing was changed.");
+            return;
+        }
+        diag_record_doctor_reboot();
 #ifndef REMOTE_DIAG_NO_SYSLOG
         syslog(LOG_NOTICE, "codex hub doctor: repair requested from the web UI (rules %d), restarting", rules);
 #endif
@@ -858,6 +897,15 @@ static void diag_repair_hub_setup(int fd, const struct request *req) {
         free(text);
         diag_send_error(fd, "409 Conflict",
             "The cloud blocker is off. Turn it on in Settings, System first: with it off, mode 3 would make the hub try Logitech's servers. Nothing was changed.");
+        return;
+    }
+    if (diag_doctor_reboot_capped()) {
+        free(text);
+#ifndef REMOTE_DIAG_NO_SYSLOG
+        syslog(LOG_NOTICE, "codex hub setup: reboot cap reached; leaving mode 2 unchanged");
+#endif
+        diag_send_error(fd, "409 Conflict",
+            "Setup still needs repair after restarting: the hub tried to repair this and it didn't stick. Repeat doctor restarts are capped at once per hour; nothing was changed.");
         return;
     }
     out = malloc(n + 1);
@@ -895,6 +943,7 @@ static void diag_repair_hub_setup(int fd, const struct request *req) {
 #endif
     free(text);
     free(out);
+    diag_record_doctor_reboot();
 
     f = send_json_start(fd, "200 OK");
     if (!f) return;

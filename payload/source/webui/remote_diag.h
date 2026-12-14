@@ -75,6 +75,7 @@ struct rdiag_static {
     int remotes_read;              /* rf.info answered */
     int screen_remotes;            /* paired remotes with a screen (EquadID 16417) */
     int cloud_blocker;             /* cloud blocker on: RDIAG_YES, off: RDIAG_NO, not read: unknown */
+    int doctor_reboot_capped;      /* 1 when a doctor/mode-2 reboot occurred within the cap window */
 };
 
 void rdiag_static_init(struct rdiag_static *s);
@@ -211,6 +212,8 @@ void rdiag_uptime_parse(const char *text, struct rdiag_hubinfo *h);
 void rdiag_meminfo_parse(const char *text, struct rdiag_hubinfo *h);
 /* 1 when the hub has been up less than RDIAG_RESTART_RECENT_SECONDS. */
 int rdiag_hub_restarted_recently(const struct rdiag_hubinfo *h);
+/* 1 when a previous doctor reboot (last_epoch) falls inside cap_seconds. */
+int rdiag_reboot_is_capped(long now_epoch, long last_epoch, long uptime_s, int cap_seconds);
 
 void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
         int capture_state, struct rdiag_verdict *v);

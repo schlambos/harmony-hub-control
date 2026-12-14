@@ -1847,6 +1847,445 @@ end
 -- ensureMinimalOfflineSetup (it only adds, never replaces). Every rule needs
 -- the cloud blocker on; with it off the diagnostic says to turn it on.
 offlineSetup.DOCTOR_LOG = "/data/codex/hub-doctor.log"
+offlineSetup.DOCTOR_REBOOT_FILE = "/data/codex/hub-doctor-reboot"
+offlineSetup.DOCTOR_REBOOT_CAP_SECONDS = 3600
+offlineSetup.DOCTOR_VALID_EPOCH_MIN = 1700000000
+offlineSetup.DEFAULT_DISCOVERY_URI = "https://svcs.myharmony.com/Discovery/Discovery.svc"
+offlineSetup.DEFAULT_ENVIRONMENT = "svcs.myharmony.com"
+
+function offlineSetup.nowEpoch()
+  return os.time()
+end
+
+function offlineSetup.readBootUptime()
+  if not io or type(io.open) ~= "function" then
+    return nil
+  end
+  local f = io.open("/proc/uptime", "r")
+  if not f then
+    return nil
+  end
+  local text = f:read("*a")
+  f:close()
+  local secs = type(text) == "string" and text:match("^(%d+)")
+  return secs and tonumber(secs) or nil
+end
+
+function offlineSetup.readDoctorReboot()
+  local text
+  if offlineSetup.DOCTOR_REBOOT_FILE == "/data/codex/hub-doctor-reboot" and
+      type(system.loadDataFile) == "function" then
+    local okLoad, loaded = pcall(system.loadDataFile, "hub-doctor-reboot", "codex")
+    if okLoad and type(loaded) == "string" and loaded ~= "" then
+      text = loaded
+    end
+  end
+  if not text and io and type(io.open) == "function" then
+    local f = io.open(offlineSetup.DOCTOR_REBOOT_FILE, "r")
+    if f then
+      text = f:read("*a")
+      f:close()
+    end
+  end
+  if type(text) ~= "string" or text == "" then
+    return nil
+  end
+  local ok, data = pcall(json.decode, text)
+  if not ok or type(data) ~= "table" then
+    return nil
+  end
+  return tonumber(data.time), tonumber(data.uptime)
+end
+
+function offlineSetup.writeDoctorReboot(now, uptime)
+  local ok, encoded = pcall(json.encode, {
+    time = tonumber(now) or 0,
+    uptime = tonumber(uptime) or 0,
+  })
+  if not ok or type(encoded) ~= "string" then
+    return false
+  end
+  if offlineSetup.DOCTOR_REBOOT_FILE == "/data/codex/hub-doctor-reboot" and
+      type(system.saveDataFile) == "function" then
+    local okSave = pcall(system.saveDataFile, "hub-doctor-reboot", encoded .. "\n", "codex")
+    if okSave then
+      return true
+    end
+  end
+  if not io or type(io.open) ~= "function" then
+    return false
+  end
+  local tmp = offlineSetup.DOCTOR_REBOOT_FILE .. ".new"
+  local f = io.open(tmp, "wb")
+  if not f then
+    f = io.open(offlineSetup.DOCTOR_REBOOT_FILE, "wb")
+    if not f then
+      return false
+    end
+    local w = f:write(encoded, "\n")
+    f:close()
+    return w ~= nil
+  end
+  local w = f:write(encoded, "\n")
+  local c = f:close()
+  if w and c and os.rename(tmp, offlineSetup.DOCTOR_REBOOT_FILE) then
+    return true
+  end
+  os.remove(tmp)
+  return false
+end
+
+function offlineSetup.doctorRebootCapped()
+  if offlineSetup.restartQueued then
+    return false
+  end
+  local lastTime = offlineSetup.readDoctorReboot()
+  if not lastTime then
+    return false
+  end
+  local now = offlineSetup.nowEpoch()
+  local minEpoch = offlineSetup.DOCTOR_VALID_EPOCH_MIN
+  local cap = offlineSetup.DOCTOR_REBOOT_CAP_SECONDS
+  if (now >= minEpoch and lastTime >= minEpoch) or (now < minEpoch and lastTime < minEpoch) then
+    return (now - lastTime) < cap
+  end
+  local uptime = offlineSetup.readBootUptime()
+  if lastTime < minEpoch and now >= minEpoch and uptime and uptime < cap then
+    return true
+  end
+  return false
+end
+
+function offlineSetup.logDoctorRebootCap(rule)
+  if offlineSetup.capLogged then
+    return
+  end
+  offlineSetup.capLogged = true
+  offlineSetup.doctorNote("reboot-cap", "the hub tried to repair this (" .. tostring(rule) ..
+    ") and it didn't stick; skipping repairs that need a restart for up to an hour")
+end
+
+function offlineSetup.syncHbusPrefProxy()
+  local proxy = offlineSetup.hbusPrefProxy
+  if type(proxy) ~= "table" then
+    proxy = {}
+    offlineSetup.hbusPrefProxy = proxy
+  end
+  for k, v in pairs(prefMgr) do
+    proxy[k] = v
+  end
+  if not proxy.discoveryServerUri or proxy.discoveryServerUri == "" then
+    proxy.discoveryServerUri = offlineSetup.DEFAULT_DISCOVERY_URI
+  end
+  if not proxy.environment or proxy.environment == "" then
+    proxy.environment = offlineSetup.DEFAULT_ENVIRONMENT
+  end
+  return proxy
+end
+
+function offlineSetup.installHbusDomainBridge()
+  if offlineSetup.hbusBridgeInstalled then
+    return
+  end
+  offlineSetup.hbusBridgeInstalled = true
+  offlineSetup.syncHbusPrefProxy()
+  if type(prefMgr.setValues) == "function" and not prefMgr.__codexHbusProxyWrapped then
+    local stockSetValues = prefMgr.setValues
+    prefMgr.setValues = function(...)
+      local res = {stockSetValues(...)}
+      offlineSetup.syncHbusPrefProxy()
+      return unpack(res)
+    end
+    prefMgr.__codexHbusProxyWrapped = true
+  end
+  if type(socket) == "table" and type(socket.bind) == "function" and not socket.__codexHbusBindWrapped then
+    local stockBind = socket.bind
+    socket.bind = function(host, port, backlog)
+      local server, err = stockBind(host, port, backlog)
+      if server and tonumber(port) == 8088 and type(server.accept) == "function" then
+        local stockAccept = server.accept
+        server.accept = function(self, ...)
+          local client, aErr = stockAccept(self, ...)
+          if client and type(client.receive) == "function" then
+            local peer = type(client.getpeername) == "function" and client:getpeername() or nil
+            if peer == "127.0.0.1" then
+              local stockRecv = client.receive
+              local firstLineDone = false
+              client.receive = function(c, pattern, prefix)
+                local line, rErr, partial = stockRecv(c, pattern, prefix)
+                if not firstLineDone then
+                  if line then
+                    firstLineDone = true
+                    c.receive = stockRecv
+                    local env = (offlineSetup.hbusPrefProxy and offlineSetup.hbusPrefProxy.environment)
+                      or prefMgr.environment or offlineSetup.DEFAULT_ENVIRONMENT
+                    line = string.gsub(line, "^(GET /%?.*domain=)svcs%.myharmony%.com",
+                      "%1" .. string.gsub(tostring(env), "%%", "%%%%"), 1)
+                  elseif rErr ~= "timeout" then
+                    firstLineDone = true
+                    c.receive = stockRecv
+                  end
+                end
+                return line, rErr, partial
+              end
+            end
+          end
+          return client, aErr
+        end
+      end
+      return server, err
+    end
+    socket.__codexHbusBindWrapped = true
+  end
+end
+
+function offlineSetup.loadHbusServer()
+  if melodiousOff() then
+    return system.loadTask("tasks/connectserver/transport/hbushttpserverconnector.lua")
+  end
+  offlineSetup.installHbusDomainBridge()
+  offlineSetup.syncHbusPrefProxy()
+  if type(loadfile) == "function" and type(system.addTask) == "function" then
+    local okLoad, chunk = pcall(loadfile, "tasks/connectserver/transport/hbushttpserverconnector.lua")
+    if okLoad and type(chunk) == "function" then
+      return system.addTask("tasks/connectserver/transport/hbushttpserverconnector.lua", function(...)
+        local realReq = _G.require
+        _G.require = function(modName, ...)
+          if modName == "tasks.harmonywebservices.core.preferencemanager" then
+            return offlineSetup.hbusPrefProxy
+          end
+          local mod = realReq(modName, ...)
+          if modName == "tasks.connectserver.core.utils" then
+            _G.require = realReq
+          end
+          return mod
+        end
+        local okRun, errRun = pcall(chunk, ...)
+        _G.require = realReq
+        if not okRun then
+          error(errRun, 0)
+        end
+      end)
+    end
+  end
+  return system.loadTask("tasks/connectserver/transport/hbushttpserverconnector.lua")
+end
+
+-- tasks/hal/main.lua connects to /usr/bin/hal on 127.0.0.1:16716 without a
+-- receive timeout (works/socket.lua leaves _timeout = nil) and recvLtcp
+-- loops forever on "timeout". It also shadows module-local `client` in its
+-- recvLtcp parameter, so `client = nil` after a closed socket never triggers a
+-- reconnect. Bound HAL receives by command type and reconnect on the next send
+-- so a wedged or missing HAL cannot freeze harmonyengine's config_new reload.
+function offlineSetup.wrapHalSocket(c, stockTcp, addr, port, startDisconnected, stockConnect)
+  if type(c) ~= "table" or c.__codexHalWrapped then
+    return
+  end
+  c.__codexHalWrapped = true
+  local rawConnect = stockConnect or c.connect
+  local stockSetTimeout = c.settimeout
+  local stockSend = c.send
+  local stockRecv = c.receive
+  local explicitTimeout = nil
+  local cmdTimeoutMs = 5000
+  local lastCmd = ""
+  local needsReconnect = startDisconnected and true or false
+  local lastReconnectTry = 0
+  local probeFails = 0
+
+  local function tryReconnect(timeoutMs, host, targetPort)
+    local fresh = type(stockTcp) == "function" and stockTcp() or nil
+    if not fresh then
+      return false
+    end
+    fresh._timeout = timeoutMs
+    local okC = fresh:connect(host or addr or "127.0.0.1", targetPort or port or 16716)
+    if okC == nil then
+      pcall(fresh.close, fresh)
+      return false
+    end
+    fresh._timeout = nil
+    local hsOk = fresh:send(string.char(1))
+    if hsOk == nil then
+      pcall(fresh.close, fresh)
+      return false
+    end
+    c._peer = fresh._peer
+    c._ssl = nil
+    needsReconnect = false
+    probeFails = 0
+    return true
+  end
+
+  if type(rawConnect) == "function" then
+    c.connect = function(self, a, p, ...)
+      local ret, cErr = rawConnect(self, a, p, ...)
+      if ret ~= nil then
+        needsReconnect = false
+        probeFails = 0
+        return ret, cErr
+      end
+      if tryReconnect(1000, a, p) then
+        return 1, nil
+      end
+      needsReconnect = true
+      return nil, "closed"
+    end
+  end
+
+  c.settimeout = function(self, t, ...)
+    explicitTimeout = t
+    return stockSetTimeout(self, t, ...)
+  end
+
+  c.send = function(self, data, i, j)
+    if needsReconnect then
+      local now = offlineSetup.nowEpoch()
+      if lastReconnectTry ~= 0 and now >= lastReconnectTry and (now - lastReconnectTry) < 5 then
+        return nil, "closed"
+      end
+      lastReconnectTry = now
+      if not tryReconnect(2000) then
+        return nil, "closed"
+      end
+    end
+    if type(data) == "string" then
+      local cmd = string.match(data, '"cmd"%s*:%s*"([^"]+)"')
+      if cmd then
+        lastCmd = cmd
+        local reqMs = tonumber(string.match(data, '"timeout"%s*:%s*(%d+)'))
+        if cmd == "ir.cap" or cmd == "rf.pairing" then
+          cmdTimeoutMs = nil
+        elseif reqMs and reqMs > 0 then
+          cmdTimeoutMs = math.max(reqMs + 10000, 15000)
+        elseif string.sub(cmd, 1, 6) == "hot.1." then
+          cmdTimeoutMs = 30000
+        else
+          cmdTimeoutMs = 5000
+        end
+      end
+    end
+    return stockSend(self, data, i, j)
+  end
+
+  c.receive = function(self, pattern, prefix)
+    if explicitTimeout ~= nil then
+      if needsReconnect then
+        probeFails = probeFails + 1
+        if probeFails >= 5 then
+          return nil, "timeout", prefix
+        end
+        return nil, "closed", prefix
+      end
+      local data, rErr, partial = stockRecv(self, pattern, prefix)
+      if rErr == "timeout" then
+        return data, rErr, partial
+      end
+      if rErr ~= nil then
+        probeFails = probeFails + 1
+        if probeFails >= 5 then
+          return nil, "timeout", partial
+        end
+      end
+      return data, rErr, partial
+    end
+    if needsReconnect then
+      return nil, "closed", prefix
+    end
+    if cmdTimeoutMs == nil then
+      local data, rErr, partial = stockRecv(self, pattern, prefix)
+      if rErr == "closed" then
+        needsReconnect = true
+      end
+      return data, rErr, partial
+    end
+    local prevTimeout = self._timeout
+    self._timeout = cmdTimeoutMs
+    local data, rErr, partial = stockRecv(self, pattern, prefix)
+    self._timeout = prevTimeout
+    if rErr == "timeout" then
+      needsReconnect = true
+      log.notice("codex hal guard: HAL command timed out after " ..
+        tostring(cmdTimeoutMs) .. " ms (" .. tostring(lastCmd) .. "); resetting HAL connection")
+      return nil, "closed", partial
+    elseif rErr == "closed" then
+      needsReconnect = true
+    end
+    return data, rErr, partial
+  end
+end
+
+function offlineSetup.installHalTimeoutGuard()
+  if offlineSetup.halTimeoutGuardInstalled then
+    return
+  end
+  offlineSetup.halTimeoutGuardInstalled = true
+  if type(socket) == "table" and type(socket.tcp) == "function" and not socket.__codexHalTcpWrapped then
+    local stockTcp = socket.tcp
+    socket.tcp = function(...)
+      local c, err = stockTcp(...)
+      if type(c) == "table" and type(c.connect) == "function" and not c.__codexHalConnectWrapped then
+        c.__codexHalConnectWrapped = true
+        local stockConnect = c.connect
+        c.connect = function(self, address, port, ...)
+          local ret, cErr = stockConnect(self, address, port, ...)
+          if tonumber(port) == 16716 and
+              (address == nil or address == "127.0.0.1" or address == "localhost") then
+            offlineSetup.wrapHalSocket(self, stockTcp, address or "127.0.0.1", tonumber(port),
+              ret == nil, stockConnect)
+            if ret == nil then
+              return 1, nil
+            end
+          end
+          return ret, cErr
+        end
+      end
+      return c, err
+    end
+    socket.__codexHalTcpWrapped = true
+  end
+
+  local okHbus, hbusMod = pcall(require, "tasks.hal.core.hbus")
+  if okHbus and type(hbusMod) == "table" and not hbusMod.__codexHalMutexWrapped then
+    hbusMod.__codexHalMutexWrapped = true
+    local halTxnBusy = false
+    local function runSerialized(allowBypass, fn, self, ...)
+      local acquired = false
+      if not allowBypass then
+        while halTxnBusy do
+          if type(system.blockingSleep) == "function" then
+            system.blockingSleep(20)
+          else
+            break
+          end
+        end
+        halTxnBusy = true
+        acquired = true
+      end
+      local ok, r1, r2 = pcall(fn, self, ...)
+      if acquired then
+        halTxnBusy = false
+      end
+      if not ok then
+        error(r1, 0)
+      end
+      return r1, r2
+    end
+    if type(hbusMod.command) == "function" then
+      local stockCommand = hbusMod.command
+      hbusMod.command = function(self, ...)
+        local bypass = type(self) == "table" and self.prevCmd and true or false
+        return runSerialized(bypass, stockCommand, self, ...)
+      end
+    end
+    if type(hbusMod.notify) == "function" then
+      local stockNotify = hbusMod.notify
+      hbusMod.notify = function(self, ...)
+        return runSerialized(false, stockNotify, self, ...)
+      end
+    end
+  end
+end
 
 -- Capped like every other Melodious file on flash (#575): a hub whose repair
 -- keeps failing restarts on every boot, and each boot would add a note. The
@@ -1905,6 +2344,7 @@ function offlineSetup.doctorRestart()
     return
   end
   offlineSetup.restartQueued = true
+  offlineSetup.writeDoctorReboot(offlineSetup.nowEpoch(), offlineSetup.readBootUptime())
   os.execute("(sleep 15; /sbin/reboot) >/dev/null 2>&1 &")
 end
 
@@ -1932,6 +2372,10 @@ function offlineSetup.repairAccountId()
   end
   local raw = system.loadDataFile(offlineSetup.PROVISION_FILE, offlineSetup.PROVISION_FOLDER)
   if type(raw) ~= "string" or raw == "" then
+    return false
+  end
+  if offlineSetup.doctorRebootCapped() then
+    offlineSetup.logDoctorRebootCap("account")
     return false
   end
   system.saveDataFile("preferences.account.bak", raw, offlineSetup.PROVISION_FOLDER)
@@ -1978,6 +2422,10 @@ function offlineSetup.repairMode2Preferences()
   local decodeOk, before = pcall(json.decode, raw)
   if not decodeOk or type(before) ~= "table" or offlineSetup.doctorModeLabel(before) ~= label then
     log.notice("codex hub setup: mode " .. label .. " but preferences not a JSON object with that mode, left as is")
+    return false
+  end
+  if offlineSetup.doctorRebootCapped() then
+    offlineSetup.logDoctorRebootCap("mode")
     return false
   end
   local backup = "preferences.mode" .. label .. ".bak"
@@ -3425,7 +3873,7 @@ local function handleEvent(event)
     end
     if not hbusHttpServerConnect then
       log.notice("starting HBUS over HTTP server task")
-      hbusHttpServerConnect = system.loadTask("tasks/connectserver/transport/hbushttpserverconnector.lua")
+      hbusHttpServerConnect = offlineSetup.loadHbusServer()
     end
     if not ltcpServerConnector then
       log.notice("starting LTCP Server task")
@@ -3506,6 +3954,7 @@ if not melodiousOff() then
   runStartupStep("codex cloud async HTTP guard failed:", installCloudAsyncHttpGuard)
   runStartupStep("codex offline internet check failed:", installOfflineInternetCheck)
   runStartupStep("codex offline discovery guard failed:", installOfflineDiscoveryGuard)
+  runStartupStep("codex HAL timeout guard failed:", offlineSetup.installHalTimeoutGuard)
   installOfflineApiGuards()
   installActivityRestrictions()
   installNetworkAttributeOverride()
@@ -3547,7 +3996,7 @@ else
   log.notice("starting HAL task")
   halConnect = system.loadTask(HAL_HTTP_TASK)
   log.notice("starting HBUS over HTTP server task")
-  hbusHttpServerConnect = system.loadTask("tasks/connectserver/transport/hbushttpserverconnector.lua")
+  hbusHttpServerConnect = offlineSetup.loadHbusServer()
   log.notice("starting LTCP Server task")
   ltcpServerConnector = system.loadTask("tasks/connectserver/transport/ltcpserverconnector.lua")
 end

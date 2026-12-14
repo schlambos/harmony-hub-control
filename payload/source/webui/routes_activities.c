@@ -5,9 +5,33 @@
 #include "io.h"
 #include "json.h"
 #include "proc.h"
+#include "routes_backup.h"
 #include "routes_pairing.h"
 #include "routes_tv_lan.h"
 #include "semjson.h"
+
+static int reject_writer_if_not_ready(int fd, int sync_shape, int save_shape) {
+    int starting = 0, retry_after_s = 0;
+    char reason[48], msg[320];
+    FILE *f;
+    if (!hub_writer_unavailable(&starting, &retry_after_s, reason, sizeof(reason), msg, sizeof(msg))) {
+        return 0;
+    }
+    f = send_json_start_retry(fd, "503 Service Unavailable", retry_after_s);
+    if (f) {
+        fputs("{\"ok\":false", f);
+        if (save_shape) fputs(",\"saved\":false", f);
+        if (sync_shape) fputs(",\"remoteRefreshed\":false,\"syncQueued\":false,\"synced\":false", f);
+        fprintf(f, ",\"localOnly\":true,\"busy\":true,\"retryAfter\":%d,\"reason\":", retry_after_s);
+        json_write_string(f, reason);
+        fputs(",\"error\":", f);
+        json_write_string(f, msg);
+        if (sync_shape) fputs(",\"reply\":\"\"", f);
+        fputs("}\n", f);
+        fclose(f);
+    }
+    return 1;
+}
 
 /* One device's power and timing settings. codexactivity checks them against
    the device's own commands, saves DeviceList, and reloads the engine. */
@@ -28,6 +52,10 @@ void render_device_settings_json(int fd, const struct request *req) {
             fclose(f);
         }
         goto out;
+    }
+    if (reject_writer_if_not_ready(fd, 0, 1)) {
+        free(settings);
+        return;
     }
     snprintf(request_id, sizeof(request_id), "%ld-%ld-%08x",
         (long)getpid(), (long)time(NULL), resource_hash(settings, settings_len));
@@ -114,6 +142,7 @@ void render_device_state_json(int fd, const struct request *req) {
         }
         return;
     }
+    if (reject_writer_if_not_ready(fd, 0, 1)) return;
     snprintf(request_id, sizeof(request_id), "%ld-%ld-%s",
         (long)getpid(), (long)time(NULL), device_id);
     written = snprintf(request, sizeof(request),
@@ -378,6 +407,11 @@ void render_device_screen_json(int fd, const struct request *req) {
         }
         return;
     }
+    if (reject_writer_if_not_ready(fd, 0, 1)) {
+        free(keys);
+        free(rows);
+        return;
+    }
     request = malloc(request_size);
     if (!request) {
         f = send_json_start(fd, "503 Service Unavailable");
@@ -387,6 +421,7 @@ void render_device_screen_json(int fd, const struct request *req) {
         }
         return;
     }
+    if (reject_writer_if_not_ready(fd, 0, 1)) return;
     snprintf(request_id, sizeof(request_id), "%ld-%ld-%s",
         (long)getpid(), (long)time(NULL), device_id);
     written = device_screen_request_text(request, request_size, request_id, device_id,
@@ -548,6 +583,7 @@ void render_activity_sync_json(int fd) {
     int rc;
     FILE *f;
     msg[0] = 0;
+    if (reject_writer_if_not_ready(fd, 1, 0)) return;
     activities = read_file_alloc(ACTIVITY_LIST, MAX_RESOURCE_FILE, &activities_len);
     maps = read_file_alloc(MAP_LIST, MAX_RESOURCE_FILE, &maps_len);
     functions = read_file_alloc(FUNCTION_LIST, MAX_RESOURCE_FILE, &functions_len);
@@ -579,25 +615,36 @@ void render_activity_sync_json(int fd) {
         functions, functions_len,
         0, 0, 0,
         reply, sizeof(reply), msg, sizeof(msg));
-    f = send_json_start(fd, rc == 0 ? "200 OK" : "503 Service Unavailable");
-    if (f) {
-        fprintf(f,
-            "{\"ok\":%s,\"localOnly\":true,\"remoteRefreshed\":%s,"
-            "\"syncQueued\":false,\"synced\":false",
-            rc == 0 ? "true" : "false", rc == 0 ? "true" : "false");
-        if (rc == 0) {
-            fputs(",\"message\":"
-                "\"The local activity engine and paired-remote configuration revision were refreshed.\"",
-                f);
+    {
+        int busy = (rc != 0 && reply[0] == '{' && json_bool(reply, "busy", 0));
+        if (busy) {
+            f = send_json_start_retry(fd, "503 Service Unavailable", 15);
         } else {
-            fputs(",\"error\":", f);
-            json_write_string(f, msg[0] ? msg :
-                "The local activity refresh failed.");
+            f = send_json_start(fd, rc == 0 ? "200 OK" :
+                (reply[0] == '{' ? "422 Unprocessable Entity" : "503 Service Unavailable"));
         }
-        fputs(",\"reply\":", f);
-        json_write_string(f, reply);
-        fputs("}\n", f);
-        fclose(f);
+        if (f) {
+            fprintf(f,
+                "{\"ok\":%s,\"localOnly\":true,\"remoteRefreshed\":%s,"
+                "\"syncQueued\":false,\"synced\":false",
+                rc == 0 ? "true" : "false", rc == 0 ? "true" : "false");
+            if (busy) {
+                fputs(",\"busy\":true,\"retryAfter\":15", f);
+            }
+            if (rc == 0) {
+                fputs(",\"message\":"
+                    "\"The local activity engine and paired-remote configuration revision were refreshed.\"",
+                    f);
+            } else {
+                fputs(",\"error\":", f);
+                json_write_string(f, msg[0] ? msg :
+                    "The local activity refresh failed.");
+            }
+            fputs(",\"reply\":", f);
+            json_write_string(f, reply);
+            fputs("}\n", f);
+            fclose(f);
+        }
     }
     free(activities);
     free(maps);
@@ -640,6 +687,7 @@ void render_activity_save_json(int fd, const struct request *req) {
         }
         goto out;
     }
+    if (reject_writer_if_not_ready(fd, 0, 1)) goto out;
     /* Hold the shared writer lock across revision comparison, commit, and
        read-back verification so no concurrent tab, Android save, or HA push
        can interleave between check and write. */
@@ -717,6 +765,20 @@ void render_activity_save_json(int fd, const struct request *req) {
             if (f) {
                 fputs("{\"ok\":false,\"error\":\"activity resources changed since this editor loaded\",\"revision\":", f);
                 json_write_string(f, conflict_rev[0] ? conflict_rev : current_revision);
+                fputs("}\n", f);
+                fclose(f);
+            }
+            goto out;
+        }
+        if (commit_rc != 0 && json_bool(commit_reply, "busy", 0)) {
+            f = send_json_start_retry(fd, "503 Service Unavailable", 15);
+            if (f) {
+                fputs("{\"ok\":false,\"saved\":false,\"localOnly\":true,\"busy\":true,"
+                    "\"retryAfter\":15,\"rolledBack\":false,\"error\":", f);
+                json_write_string(f, msg[0] ? msg :
+                    "The hub is still loading its last change. Nothing was saved: try again in a minute.");
+                fputs(",\"reply\":", f);
+                json_write_string(f, commit_reply);
                 fputs("}\n", f);
                 fclose(f);
             }

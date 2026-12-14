@@ -617,6 +617,7 @@ static void clear_repair_files(void) {
     rmdir(ACCOUNT_PREFERENCES_FILE ".new");
     rmdir(MODE2_BAK ".new");
     unlink(TEST_REBOOT_MARKER);
+    unlink(HUB_DOCTOR_REBOOT_FILE);
 }
 
 static void mode2_state(void) {
@@ -768,6 +769,7 @@ static void test_route_repair_hub_setup(void) {
         for (i = 0; i < sizeof(doctor) / sizeof(doctor[0]); i++) {
             put(ACCOUNT_PREFERENCES_FILE, doctor[i]);
             unlink(TEST_REBOOT_MARKER);
+            unlink(HUB_DOCTOR_REBOOT_FILE);
             post_diag(REPAIR_OK, &body, &hdr);
             CHECK(strstr(hdr, "200 OK") && strstr(body, "\"doctor\":true") && file_exists(TEST_REBOOT_MARKER),
                 "doctor shape restarts: %s -> %s %s", doctor[i], hdr, body);
@@ -846,6 +848,7 @@ static void test_route_repair_hub_setup(void) {
        are seeded by the boot that follows; this hub never restarts, so what
        is left is the doctor's seed rule alone, which only restarts. */
     unlink(TEST_REBOOT_MARKER);
+    unlink(HUB_DOCTOR_REBOOT_FILE);
     get_diag("", &body, &hdr);
     CHECK(strstr(body, "\"mode\":\"number3\"") && strstr(body, "\"rules\":[\"seed\"]"), "after the repair: %s", body);
     free(body);
@@ -873,6 +876,7 @@ static void test_route_repair_hub_setup(void) {
     put(RESOURCES_DIR "/index.json", "{\"DeviceList\":\"x\"}");
 
     /* A restored mode 2 file: the first copy moves aside instead of being overwritten. */
+    unlink(HUB_DOCTOR_REBOOT_FILE);
     put(ACCOUNT_PREFERENCES_FILE, "{\"accountId\":\"B\",\"mode\":2,\"name\":\"Second\"}\n");
     post_diag(REPAIR_OK, &body, &hdr);
     CHECK(strstr(hdr, "200 OK") && strstr(body, "\"repaired\":true"), "second repair: %s %s", hdr, body);
@@ -881,6 +885,38 @@ static void test_route_repair_hub_setup(void) {
     CHECK(file_has(MODE2_BAK_OLD, PREFS_MODE2), "the first copy is kept as .bak.1");
     CHECK(file_has(MODE2_BAK, "{\"accountId\":\"B\",\"mode\":2,\"name\":\"Second\"}\n"), "the new copy is the second original");
     CHECK(file_has(ACCOUNT_PREFERENCES_FILE, "{\"accountId\":\"B\",\"mode\":3,\"name\":\"Second\"}\n"), "the second file holds mode 3");
+
+    /* Reboot cap: once a doctor/mode-2 reboot is recorded in the last hour,
+       neither GET nor POST offers/runs another rebooting repair, and GET says
+       "the hub tried to repair this and it didn't stick". */
+    clear_repair_files();
+    put(ACCOUNT_PREFERENCES_FILE, "{\"accountId\":\"B\",\"mode\":2,\"name\":\"Loop\"}\n");
+    {
+        char rbuf[128];
+        snprintf(rbuf, sizeof(rbuf), "{\"time\":%ld,\"uptime\":20}\n", (long)time(NULL) - 60);
+        put(HUB_DOCTOR_REBOOT_FILE, rbuf);
+    }
+    get_diag("", &body, &hdr);
+    CHECK(strstr(body, "the hub tried to repair this and it didn't stick") != NULL &&
+        strstr(body, "\"available\":true") == NULL,
+        "capped GET diagnostics says didn't stick and offers no repair: %s", body);
+    free(body);
+    free(hdr);
+    post_diag(REPAIR_OK, &body, &hdr);
+    CHECK(strstr(hdr, "409 Conflict") && strstr(body, "the hub tried to repair this and it didn't stick"),
+        "capped POST repair refused: %s %s", hdr, body);
+    free(body);
+    free(hdr);
+    expect_untouched("{\"accountId\":\"B\",\"mode\":2,\"name\":\"Loop\"}\n", "capped POST repair");
+    {
+        char rbuf[128];
+        snprintf(rbuf, sizeof(rbuf), "{\"time\":%ld,\"uptime\":20}\n", (long)time(NULL) - 3601);
+        put(HUB_DOCTOR_REBOOT_FILE, rbuf);
+    }
+    get_diag("", &body, &hdr);
+    CHECK(strstr(body, "\"available\":true") != NULL, "expired reboot cap offers repair again: %s", body);
+    free(body);
+    free(hdr);
 
     /* Capture requests still work, and an unknown action still names the repair. */
     post_diag("{\"action\":\"explode\"}", &body, &hdr);

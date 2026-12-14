@@ -11,10 +11,12 @@ void query_value(const char *path, const char *name, char *out, size_t outlen);
 int form_checked(const char *body, const char *name);
 int content_length(const char *headers);
 void send_text(int fd, const char *status, const char *body);
+void send_text_retry(int fd, const char *status, const char *body, int retry_after_s);
 void send_all(int fd, const char *data, size_t len);
 int http_get_body(const char *host, const char *path, char **body, size_t max_body, char *err, size_t errlen);
 void send_file_download(int fd, const char *path, const char *filename, const char *ctype);
 FILE *send_json_start(int fd, const char *status);
+FILE *send_json_start_retry(int fd, const char *status, int retry_after_s);
 void peer_ip_string(int fd, char *out, size_t outlen);
 int peer_is_loopback(int fd);
 void send_embedded_asset(

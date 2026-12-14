@@ -287,6 +287,15 @@
 /* Every 503 carries this Retry-After, so a polling client backs off instead
    of hammering a hub that has just said it is busy. */
 #define WEBUI_RETRY_AFTER_S "5"
+/* Doctor reboot cap (#572 follow-up): at most one doctor or mode-2 reboot per
+   hour across boots. */
+#ifndef HUB_DOCTOR_REBOOT_FILE
+#define HUB_DOCTOR_REBOOT_FILE "/data/codex/hub-doctor-reboot"
+#endif
+#ifndef HUB_DOCTOR_REBOOT_CAP_S
+#define HUB_DOCTOR_REBOOT_CAP_S 3600
+#endif
+#define HUB_DOCTOR_VALID_EPOCH_MIN 1700000000L
 #define MAX_RESOURCE_FILE (2 * 1024 * 1024)
 #define MAX_DEVICE_SETTINGS 16384
 #define MAX_HA_DEVICE_SET (256 * 1024)

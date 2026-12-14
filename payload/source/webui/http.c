@@ -116,13 +116,23 @@ static int status_is_503(const char *status) {
     return status != NULL && strncmp(status, "503", 3) == 0;
 }
 
-void send_text(int fd, const char *status, const char *body) {
-    char hdr[256];
+void send_text_retry(int fd, const char *status, const char *body, int retry_after_s) {
+    char hdr[256], retry[32];
+    if (status_is_503(status)) {
+        if (retry_after_s > 0) snprintf(retry, sizeof(retry), "Retry-After: %d\r\n", retry_after_s);
+        else snprintf(retry, sizeof(retry), "Retry-After: " WEBUI_RETRY_AFTER_S "\r\n");
+    } else {
+        retry[0] = 0;
+    }
     snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n%s\r\n",
-        status, status_is_503(status) ? "Retry-After: " WEBUI_RETRY_AFTER_S "\r\n" : "");
+        status, retry);
     send(fd, hdr, strlen(hdr), 0);
     send(fd, body, strlen(body), 0);
+}
+
+void send_text(int fd, const char *status, const char *body) {
+    send_text_retry(fd, status, body, 0);
 }
 
 void send_all(int fd, const char *data, size_t len) {
@@ -243,15 +253,25 @@ void send_file_download(int fd, const char *path, const char *filename, const ch
     free(data);
 }
 
-FILE *send_json_start(int fd, const char *status) {
-    char hdr[256];
+FILE *send_json_start_retry(int fd, const char *status, int retry_after_s) {
+    char hdr[256], retry[32];
     FILE *f;
+    if (status_is_503(status)) {
+        if (retry_after_s > 0) snprintf(retry, sizeof(retry), "Retry-After: %d\r\n", retry_after_s);
+        else snprintf(retry, sizeof(retry), "Retry-After: " WEBUI_RETRY_AFTER_S "\r\n");
+    } else {
+        retry[0] = 0;
+    }
     snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n%s\r\n",
-        status, status_is_503(status) ? "Retry-After: " WEBUI_RETRY_AFTER_S "\r\n" : "");
+        status, retry);
     send(fd, hdr, strlen(hdr), 0);
     f = fdopen(dup(fd), "w");
     return f;
+}
+
+FILE *send_json_start(int fd, const char *status) {
+    return send_json_start_retry(fd, status, 0);
 }
 
 void peer_ip_string(int fd, char *out, size_t outlen) {

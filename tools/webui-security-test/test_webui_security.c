@@ -32,6 +32,13 @@
 #define PAIRING_MARKER_DIR TEST_DIR "/markers"
 #define REMOTES_CACHE_FILE TEST_DIR "/remotes-cache.txt"
 #define RF_PAIR_LOCK TEST_DIR "/rf-pair.lock"
+#define CONFIG_READY_FILE TEST_DIR "/codex-config-ready.json"
+#define CONFIG_READY_UPTIME_FILE TEST_DIR "/proc_uptime"
+#define INIT_LOG TEST_DIR "/codex-init.log"
+#define ACTIVITY_LIST TEST_DIR "/ActivityList.json"
+#define ACTIVITY_LOCK_FILE TEST_DIR "/codex-activity.lock"
+#define ACTIVITY_REQUEST_FILE TEST_DIR "/codex-activity-request.json"
+#define ACTIVITY_RESPONSE_FILE TEST_DIR "/codex-activity-response.json"
 #define main codex_webui_main
 #include "../webui_test_unity.c"
 #undef main
@@ -555,6 +562,69 @@ static void test_hub_stability(void) {
     check("/api/remotes does not serve a stale cached list",
         do_request("GET", "/api/remotes", NULL, NULL, NULL) == 502, "");
     unlink(REMOTES_CACHE_FILE);
+
+    /* Boot readiness gate: saves and activity-sync during startup fail fast
+       with 503, exact message, and matching Retry-After, and pass straight
+       through once codex-config-ready.json says ready=true. */
+    unlink(CONFIG_READY_FILE);
+    put(INIT_LOG, "boot start\n");
+    put(CONFIG_READY_UPTIME_FILE, "15.00 0.00\n");
+    resp = raw_request("POST /api/activity-sync HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Origin: http://hub.local:8080\r\nContent-Length: 0\r\n\r\n");
+    check("startup /api/activity-sync (uptime 15) returns 503",
+        resp && strstr(resp, " 503 ") != NULL, resp ? resp : "no response");
+    check("startup 503 includes Retry-After: 15 and exact wording",
+        resp && strstr(resp, "Retry-After: 15") != NULL &&
+        strstr(resp, "the hub is still starting; try again in 15 seconds") != NULL,
+        resp ? resp : "no response");
+    free(resp);
+
+    put(CONFIG_READY_UPTIME_FILE, "38.00 0.00\n");
+    {
+        const char *bad_save = "{\"activityList\":{},\"mapList\":{},\"functionList\":{}}";
+        char bad_req[512];
+        snprintf(bad_req, sizeof(bad_req),
+            "POST /api/activity-save HTTP/1.1\r\nHost: hub.local:8080\r\n"
+            "Content-Type: application/json\r\nOrigin: http://hub.local:8080\r\n"
+            "Content-Length: %lu\r\n\r\n%s",
+            (unsigned long)strlen(bad_save), bad_save);
+        resp = raw_request(bad_req);
+        check("startup /api/activity-save returns 400 when malformed before startup gate",
+            resp && strstr(resp, " 400 ") != NULL, resp ? resp : "no response");
+        free(resp);
+    }
+
+    {
+        const char *valid_save =
+            "{\"activityList\":{\"Activities\":[]},\"mapList\":{\"ButtonMaps\":[]},\"functionList\":{\"FunctionMaps\":[]}}";
+        char save_req[512];
+        snprintf(save_req, sizeof(save_req),
+            "POST /api/activity-save HTTP/1.1\r\nHost: hub.local:8080\r\n"
+            "Content-Type: application/json\r\nOrigin: http://hub.local:8080\r\n"
+            "Content-Length: %lu\r\n\r\n%s",
+            (unsigned long)strlen(valid_save), valid_save);
+        resp = raw_request(save_req);
+        check("startup /api/activity-save (uptime 38) returns 503 Retry-After: 7",
+            resp && strstr(resp, " 503 ") != NULL &&
+            strstr(resp, "Retry-After: 7") != NULL &&
+            strstr(resp, "the hub is still starting; try again in 7 seconds") != NULL,
+            resp ? resp : "no response");
+        free(resp);
+    }
+
+    put(CONFIG_READY_FILE, "{\"ready\":false,\"reason\":\"resource-sync\",\"localMode\":true,\"uptime\":38}\n");
+    resp = raw_request("POST /api/activity-sync HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Origin: http://hub.local:8080\r\nContent-Length: 0\r\n\r\n");
+    check("resource-sync /api/activity-sync returns 503 Retry-After: 10",
+        resp && strstr(resp, " 503 ") != NULL &&
+        strstr(resp, "Retry-After: 10") != NULL &&
+        strstr(resp, "the hub is still starting; try again in 10 seconds") != NULL,
+        resp ? resp : "no response");
+    free(resp);
+
+    unlink(CONFIG_READY_FILE);
+    unlink(CONFIG_READY_UPTIME_FILE);
+    unlink(INIT_LOG);
 }
 
 int main(void) {

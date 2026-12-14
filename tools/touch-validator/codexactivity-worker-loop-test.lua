@@ -150,7 +150,7 @@ local function newHarness()
   local hueRequests = {}
   -- An engine that is inside a reload and not answering: its config_new
   -- helper task stays parked until releaseEngine().
-  local engineParked, parkedTasks, configNewArgs, saveCount = false, {}, {}, 0
+  local engineParked, halParked, parkedTasks, configNewArgs, saveCount = false, false, {}, {}, 0
 
   local function recordLog(level, ...)
     local parts = {}
@@ -249,7 +249,8 @@ local function newHarness()
           workerCo = coroutine.create(fn)
           return workerCo
         end
-        if name == "codexactivity-reload" and engineParked then
+        if (name == "codexactivity-reload" and engineParked) or
+            (name == "codexactivity-rf-info" and halParked) then
           local task = { fn = fn, status = "running" }
           parkedTasks[#parkedTasks + 1] = task
           return task
@@ -328,7 +329,10 @@ local function newHarness()
     return {
       instance = function()
         return {
-          command = function() return { code = 200, data = { Devices = {} } } end,
+          command = function(_, cmd)
+            if cmd == "rf.info" and halParked then coroutine.yield("parked-hal") end
+            return { code = 200, data = { Devices = {} } }
+          end,
         }
       end,
     }
@@ -383,8 +387,10 @@ local function newHarness()
       return why
     end,
     setEngineParked = function(v) engineParked = v end,
+    setHalParked = function(v) halParked = v end,
     releaseEngine = function()
       engineParked = false
+      halParked = false
       for _, task in ipairs(parkedTasks) do
         task.fn()
         task.status = "dead"
@@ -720,6 +726,26 @@ if stoppedOn == "slept" then
   ready = stuck.readyWrites[#stuck.readyWrites]
   check("and reports ready again", ready and ready.data and ready.data.ready == true,
     ready and encodeJson(ready.data) or "no report")
+end
+
+-- HAL that never answers rf.info must time out inside pairedRfDevices so
+-- workerLoop does not freeze (extender_leftover / stalled HAL regression).
+do
+  local h = newHarness()
+  h.setHalParked(true)
+  local before = h.nowMs()
+  local stopped = h.resume()
+  local waited = h.nowMs() - before
+  check("parked HAL rf.info does not hang workerLoop",
+    stopped == "slept" and waited >= 8000 and waited < 20000,
+    tostring(stopped) .. " (" .. tostring(waited) .. " ms)")
+  h.fs[REQUEST_FILE] = '{"id":"after-hal-timeout","op":"Status"}'
+  h.step(1)
+  local reply = responseOf(h)
+  check("after HAL timeout the worker still answers requests and stays ready",
+    reply ~= nil and reply.id == "after-hal-timeout" and reply.ok == true and
+      (h.readyWrites[#h.readyWrites] or {}).data.ready == true,
+    reply and encodeJson(reply) or "no reply")
 end
 
 io.open = realOpen

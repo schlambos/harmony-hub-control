@@ -2226,9 +2226,48 @@ local function pairedRfDevices()
     return nil, "HAL hbus module is unavailable"
   end
   keepAlive()
-  local okCmd, resp = pcall(function()
-    return hbusMod:instance():command("rf.info")
-  end)
+  local okCmd, resp
+  if type(system.addTask) == "function" and type(system.blockingSleep) == "function" and
+      type(system.taskStatus) == "function" then
+    if deviceScreens.rfTask and system.taskStatus(deviceScreens.rfTask) ~= "dead" then
+      return nil, "HAL rf.info query is still pending"
+    end
+    local state = {done = false}
+    local helper = system.addTask("codexactivity-rf-info", function()
+      local ok, res = pcall(function()
+        return hbusMod:instance():command("rf.info")
+      end)
+      state.ok, state.resp, state.done = ok, res, true
+    end)
+    if not helper then
+      okCmd, resp = pcall(function()
+        return hbusMod:instance():command("rf.info")
+      end)
+    else
+      local started = nowMillis()
+      local steps = 0
+      while not state.done do
+        local now = nowMillis()
+        if steps >= 80 or (started and now and now - started >= 8000) then
+          deviceScreens.rfTask = helper
+          log.notice("codexactivity: HAL rf.info timed out after",
+            tostring(started and now and (now - started) or "?"), "ms; not waiting for it")
+          return nil, "HAL rf.info timed out"
+        end
+        if steps % 5 == 0 then
+          keepAlive()
+        end
+        steps = steps + 1
+        system.blockingSleep(100)
+      end
+      deviceScreens.rfTask = nil
+      okCmd, resp = state.ok, state.resp
+    end
+  else
+    okCmd, resp = pcall(function()
+      return hbusMod:instance():command("rf.info")
+    end)
+  end
   keepAlive()
   if not okCmd or type(resp) ~= "table" or tonumber(resp.code) ~= 200 or
       type(resp.data) ~= "table" or type(resp.data.Devices) ~= "table" then

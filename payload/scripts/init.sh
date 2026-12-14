@@ -177,10 +177,26 @@ if [ -x /data/codex/recovery_ap.sh ]; then
 fi
 
 (
-  sleep 70
+  sleep 5
   if [ -n "$HUB_ID" ] && [ -x /data/codex/bin/codex_hbus ]; then
-    /data/codex/bin/codex_hbus "$HUB_ID" "harmony.automation?discover" '{"gatewayType":"codexactivity"}' >> "$LOG" 2>&1
-    /data/codex/bin/codex_hbus "$HUB_ID" "harmony.automation?discover" '{"gatewayType":"codexmqtt"}' >> "$LOG" 2>&1
+    codex_act_ok=0
+    codex_mqtt_ok=0
+    codex_try=0
+    while [ "$codex_try" -lt 60 ]; do
+      if [ "$codex_act_ok" -eq 0 ]; then
+        _act_out=$(/data/codex/bin/codex_hbus "$HUB_ID" "harmony.automation?discover" '{"gatewayType":"codexactivity"}' 2>&1)
+        printf '%s\n' "$_act_out" >> "$LOG"
+        case "$_act_out" in *'"code":200'* ) codex_act_ok=1 ;; esac
+      fi
+      if [ "$codex_mqtt_ok" -eq 0 ]; then
+        _mqtt_out=$(/data/codex/bin/codex_hbus "$HUB_ID" "harmony.automation?discover" '{"gatewayType":"codexmqtt"}' 2>&1)
+        printf '%s\n' "$_mqtt_out" >> "$LOG"
+        case "$_mqtt_out" in *'"code":200'* ) codex_mqtt_ok=1 ;; esac
+      fi
+      [ "$codex_act_ok" -eq 1 ] && [ "$codex_mqtt_ok" -eq 1 ] && break
+      codex_try=$((codex_try + 1))
+      sleep 3
+    done
   fi
 ) &
 

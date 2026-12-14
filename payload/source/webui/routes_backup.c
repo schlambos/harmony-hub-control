@@ -594,6 +594,9 @@ static int validate_import_payload(const char *target, const char *payload, char
  * plugin never comes up, which would otherwise block restores for good. */
 #ifndef CONFIG_READY_FILE
 #define CONFIG_READY_FILE "/var/volatile/codex-config-ready.json"
+#define HUB_CONFIG_READY_DEFAULT_PATH 1
+#else
+#define HUB_CONFIG_READY_DEFAULT_PATH 0
 #endif
 #ifndef CONFIG_READY_UPTIME_FILE
 #define CONFIG_READY_UPTIME_FILE "/proc/uptime"
@@ -716,6 +719,68 @@ void render_config_ready_json(int fd) {
     json_write_string(f, message);
     fputs("}\n", f);
     fclose(f);
+}
+
+int hub_writer_unavailable(
+    int *is_starting,
+    int *retry_after_s,
+    char *reason_out,
+    size_t reason_len,
+    char *msg,
+    size_t msg_len
+) {
+    char text[256], reason[48], detail[256];
+    struct stat st;
+    long now = boot_uptime_seconds();
+    int report = config_ready_report(text, sizeof(text));
+    int wait_s = 5, starting = 0;
+
+    if (is_starting) *is_starting = 0;
+    if (retry_after_s) *retry_after_s = 0;
+    if (reason_out && reason_len) reason_out[0] = 0;
+    if (msg && msg_len) msg[0] = 0;
+
+    if (report == 0 && HUB_CONFIG_READY_DEFAULT_PATH &&
+            (stat(INIT_LOG, &st) != 0 || stat("/pkg/codexactivity/codexactivity.lua", &st) != 0)) {
+        /* Standalone unit tests and hub-emu don't run the Lua activity plugin
+           (hub-emu seeds a fake INIT_LOG without installing codexactivity.lua),
+           so absent readiness state must not block their emulated writer. */
+        return 0;
+    }
+    if (hub_config_ready(reason, sizeof(reason), detail, sizeof(detail))) {
+        return 0;
+    }
+    if (reason_out && reason_len) snprintf(reason_out, reason_len, "%s", reason);
+    if (strcmp(reason, "starting") == 0) {
+        starting = 1;
+        if (now >= 0 && now < 45) {
+            wait_s = (int)(45 - now);
+            if (wait_s < 5) wait_s = 5;
+            if (wait_s > 15) wait_s = 15;
+        } else {
+            wait_s = 5;
+        }
+    } else if (strcmp(reason, "engine-starting") == 0 ||
+            strcmp(reason, "blank-hub-check") == 0 ||
+            strcmp(reason, "reload-pending") == 0) {
+        starting = 1;
+        wait_s = 5;
+    } else if (strcmp(reason, "resource-sync") == 0) {
+        starting = 1;
+        wait_s = 10;
+    } else {
+        wait_s = 15;
+    }
+    if (is_starting) *is_starting = starting;
+    if (retry_after_s) *retry_after_s = wait_s;
+    if (msg && msg_len) {
+        if (starting) {
+            snprintf(msg, msg_len, "the hub is still starting; try again in %d seconds", wait_s);
+        } else {
+            snprintf(msg, msg_len, "%s", detail[0] ? detail : "the hub is not ready yet; try again");
+        }
+    }
+    return 1;
 }
 
 /* After a bundle turned cloud blocking on for a hub in cloud mode: whether
