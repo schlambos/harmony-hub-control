@@ -101,15 +101,20 @@ def write_exec(path, content):
 
 
 def wait_for_webhook_idle(lock_path, timeout=30.0):
-    """Wait until no bt-webhook worker holds the script flock.
+    """Wait until no bt-webhook worker holds the script flock and no
+    script is still queued.
 
-    Workers serialize on BT_WEBHOOK_LOCK_FILE for their whole run, so the
-    flock being free is the completion condition for every script a
-    webhook queued. Polling the event log against a fixed deadline (the
-    old 3s) raced the worker's own startup path (hcitool probes, the
-    in-process hal attempt and its fallback, the fake hal process) on a
-    loaded host: the events arrived, just after the deadline. The bound
-    here only fails a worker that never finishes at all."""
+    Workers serialize on BT_WEBHOOK_LOCK_FILE for their whole run and
+    queue first-come-first-served on tickets in <lock>.queue/, taken by
+    the webhook handler before the worker forks. Idle therefore means
+    both conditions: the flock is free AND the ticket queue is empty.
+    Checking the flock alone mistook the handoff gap between queued
+    workers (and the startup gap before a worker first runs) for idle
+    on a loaded host and read a half-written event log; polling the log
+    against a fixed deadline (the old 3s) raced the worker's own
+    startup path the same way. The bound here only fails a worker that
+    never finishes at all (or a ticket file its dead owner left behind,
+    which the next waiter would have pruned)."""
     def lock_free():
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
@@ -122,14 +127,22 @@ def wait_for_webhook_idle(lock_path, timeout=30.0):
         finally:
             os.close(fd)
 
+    def queue_empty():
+        try:
+            return not os.listdir(lock_path + ".queue")
+        except FileNotFoundError:
+            return True
+
+    def idle():
+        return queue_empty() and lock_free()
+
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        # Twice, so a handoff gap between two queued workers (the flock is
-        # free for a moment while the next worker wakes) is not mistaken
-        # for idle.
-        if lock_free():
+        # Twice, so a handoff gap between two queued workers is not
+        # mistaken for idle.
+        if idle():
             time.sleep(0.05)
-            if lock_free():
+            if idle():
                 return True
         time.sleep(0.02)
     return False
