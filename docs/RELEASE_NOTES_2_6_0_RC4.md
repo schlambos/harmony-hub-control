@@ -50,8 +50,10 @@ rc4 app, then install the hub zip.
   set it back, and it no longer suggests a factory reset for a hub fault
   (#572; #380 reported by @davidh62).
 - I put the cradle order at the moment of pairing, in the web app, the desktop
-  wizard and Android: pair, hold Off, then set the remote on its powered
-  cradle near the hub (#572, #564).
+  wizard and Android: pair by holding Menu and Mute for about 5 seconds, lift
+  the remote off its cradle and wait 5 seconds, set it back on the cradle near
+  the hub, and wait for the sync to finish. Holding Off for about 15 seconds
+  is only the fallback when nothing happens (#572, #564).
 
 ### The hub staying up
 
@@ -73,9 +75,9 @@ rc4 app, then install the hub zip.
   listed first under "Fix and save" before anything is changed, and a save
   that meets a newer hub config retries against it instead of failing (#571).
 - I fixed Save in the advanced editor doing nothing when an activity named a
-  device the hub no longer has. Save now drops those stale entries, says so,
-  and puts the reason next to the Save button (#565; #560 reported by
-  @Gazoonky).
+  device the hub no longer has. Save now tells you which devices the hub no
+  longer has and where they are used, and removes them only when you click
+  "Remove these references and save" (#565).
 - I made clicking Hold or Double press in the button picker open that tab, so
   a separate hold command can be set on a key's first command, and added a
   "Show this device's favourites in this activity" switch with a warning
@@ -94,7 +96,7 @@ rc4 app, then install the hub zip.
   failed" while the link showed connected. The hub now speaks the hub
   software's own framing on the shared connection, the way the stock engine
   does, and a press the hub refuses now says why in plain words (#579;
-  #574 reported by @bfgane, #550 by @KlausFindus).
+  #574 reported by @bfgane and @gjacko197-git, #550 by @KlausFindus).
 
 ### Home Assistant
 
@@ -183,7 +185,7 @@ Your devices, activities, buttons and settings are kept. Back up your hub first.
 3. **iPhone and iPad.** Sideload `melodious-ios-2.6.0-rc4.ipa` (experimental;
    see [IOS_APP.md](https://github.com/schlambos/harmony-hub-control/blob/main/docs/IOS_APP.md)).
 4. **Home Assistant.** Keep
-   [ha-melodious 0.7.8](https://github.com/schlambos/ha-melodious/releases)
+   [ha-melodious 0.7.9](https://github.com/schlambos/ha-melodious/releases)
    (pre-release in HACS).
 
 No desktop app? Unzip `melodious-hub-2.6.0-rc4.zip` and run its installer
@@ -217,6 +219,7 @@ To go back to 2.5.0, use **Reinstall / Repair Hub Software...** with
 
 Thanks to everyone who reported issues and tested fixes: @andrewjb, @bazmk2,
 @bfgane, @clemon79, @cweihrauch01, @danielvijge, @daserra23, @davidh62,
-@DrFate09, @Gazoonky, @HGBaum, @jluc2808, @KCraw, @keanemachine, @Khornthael,
-@kikendo, @KlausFindus, @legoleigh, @MiQ71, @mrklarth, @nephster13, @ps613,
+@DrFate09, @Gazoonky, @gjacko197-git, @HGBaum, @jluc2808, @KCraw,
+@keanemachine, @Khornthael, @kikendo, @KlausFindus, @legoleigh, @MiQ71,
+@mrklarth, @nephster13, @ps613,
 @quack3d, @vcolfari, @vtraveller, @way-lo.
