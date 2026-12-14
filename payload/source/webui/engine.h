@@ -42,6 +42,7 @@ void activity_revision(
     size_t outlen
 );
 int offline_writer_lock(void);
+int offline_writer_memory_ok(size_t request_len, char *msg, size_t msg_len);
 int offline_writer_request(
     const char *request,
     size_t request_len,

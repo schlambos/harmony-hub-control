@@ -78,6 +78,17 @@ costs, and the measured idle memory before and after that change are in
 [ARCHITECTURE.md](ARCHITECTURE.md#what-runs-while-the-hub-is-idle). These numbers come from the
 hub VM (`tools/hub-vm`, Path A 2.6.31 kernel), not a real hub.
 
+Heavy work is admitted the same way: a save, picture, favourite, Home Assistant or
+remote-image change that would make the hub's engine decode its setup is refused
+before anything is written when the hub does not have the free memory to do it
+safely, with a message saying nothing was changed and to try again in a moment.
+Without that check, a 32 MB hub under memory pressure does not fail the change:
+the kernel kills other hub processes instead. The heavy flows (every editor's
+save, picture uploads, backup download and restore, remote sync, Home Assistant
+pushes, IR learn, Bluetooth, catalog import, the Logs/System pages, an engine
+reload, and an activity start during a save) are exercised at 32 MB by
+`tools/hub-vm/test_heavy_32mb.py`.
+
 ## Hardware tested with Melodious
 
 Verified on a live hub, across hub control (IR/Bluetooth/network) and the HA integration:
