@@ -385,6 +385,12 @@ power. For wake-only devices such as a [Nintendo Switch 2](SWITCH2_WAKE.md), Pow
 fires the BLE wake burst at activity start while Power Off is a no-op
 (sleep is handled by TV HDMI-CEC standby or the console itself).
 
+A start or end step can use any device on the hub, not only the activity's
+own: under **+ Command** the activity's devices come first and the rest are
+under **Other devices**. A device used only in a step isn't turned on or off
+by the activity. End steps run when you turn everything off and also when
+you switch to another activity.
+
 ### Android: guided Start & end
 
 Open the activity's editor and go to **Start and end** (`Step 4 of 5`, reached via **Next: start & end**):
