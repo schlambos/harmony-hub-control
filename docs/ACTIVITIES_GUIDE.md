@@ -166,17 +166,21 @@ them, so they stay off the Touch and Elite.
 3. Repeat for **OK**, arrows, Back, Menu, Guide, play/pause and any other
    controls you use. A row saying **Not set** needs an assignment only if
    you want to use it.
-4. On Android, the wizard picker changes the ordinary press only. For
-   custom holds and the other options below, use Web/Desktop, including
-   the hub's Web UI on your Android phone.
+4. On Android, the wizard picker has **Press** and **Hold** chips. The
+   press-behavior choices below (Standard, One-shot) are Web/Desktop only,
+   including the hub's Web UI on your Android phone.
 
 **Different action on a hold, Web/Desktop:**
 
 1. Open a mapped key, for example **Guide**. Set its **Press** action first.
 2. Select the **Hold** tab, choose the device, and choose a different
    command such as the streamer's `Home`.
-3. The picker closes after choosing a command. Reopen the row to check
-   both assignments. This remains a draft until **Save activity**.
+3. The picker stays open, so you can check both tabs. Press **Done** to
+   close it. This remains a draft until **Save activity**.
+
+On Android, picking the first press for a key keeps the sheet open, so
+you can pick the **Hold** chip straight away. After that, picking closes
+the sheet.
 
 ![Guide button's Hold tab with a search for Home](screenshots/guides/wizard-hold-1280.png)
 
@@ -431,6 +435,8 @@ map or keyboard map, a press of a sequence its map doesn't have, a missing
 control-group map), **Fix and save…** lists every change it will make,
 including any in other activities, and makes them only if you confirm.
 Opening an activity never changes anything.
+
+![Fix and save listing each change, with the blocked reason in the save bar behind it](screenshots/guides/advanced-fix-and-save-1280.png)
 
 Each activity needs its own name: Home Assistant and MQTT find activities
 by name, so an empty name or one another activity has (in any case) blocks

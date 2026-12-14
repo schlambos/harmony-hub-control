@@ -22,6 +22,9 @@ The [capture script](../../../desktop/scripts/capture-guide-screenshots.mjs):
 
 - Starts its own simulator on an unused loopback port. An occupied explicit
   `SIM_PORT` fails before any API changes. No real hub address is accepted.
+- Fails a capture whose page text has a private name, email or the owner's
+  network (`192.168.0.x`, `192.168.86.x`). Simulator examples use the
+  documentation range `192.0.2.x` instead.
 - Renames the simulator's in-memory device/activity display data through
   its ordinary APIs. The checked-in fixture is unchanged. Names such as
   Living Room TV, Marantz AVR and Streaming Box are illustrative, not claims
@@ -56,7 +59,7 @@ Some legacy activity/list screenshots contain personal activity names;
 the older import screenshots also predate today's catalog tab. None of
 those files is reused by the new guides or modified in this change.
 
-All 29 PNGs in this directory were visually inspected for readable layout,
+All 30 PNGs in this directory were visually inspected for readable layout,
 current UI labels and clean example values before inclusion. No real IP,
 MAC address, email, account, personal activity title or local filesystem
 path appears. The catalog skip example is intentional and must remain
@@ -67,7 +70,8 @@ visible. The screenshot set covers:
   a completed dry-run sweep and the scratch IR lab entry
 - The five Web/Desktop activity steps, a Guide press/hold example,
   on-screen buttons, gestures, Home control buttons and their picker,
-  advanced-editor overview/power order, and Fix it
+  advanced-editor overview/power order, its blocked save bar with the
+  **Fix and save** confirmation, and Fix it
 - Desktop catalog Sign in, search results and supported/skipped preview
 
 Native Android steps are verified against the Kotlin UI source, not
