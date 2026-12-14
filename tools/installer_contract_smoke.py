@@ -7724,6 +7724,17 @@ class ProbeRealSh(unittest.TestCase):
                     cache.chmod(0o755)
                 self.assertEqual(code, 0, "an undeletable stage must not fail the sweep")
 
+    def test_powershell_sweeps_the_same_cache_stages(self):
+        """[PARITY] install_webui.ps1 sweeps a crashed run's /cache stage
+        before staging, with Python's exact command (Sprint 2 matrix, state
+        half: the PowerShell installer left it there)."""
+        cmd = _string_in_function("sweep_cache_stages", call_attr="run_remote_rc")
+        ps1 = INSTALLER_PS1.read_text(encoding="utf-8")
+        body = ps1.split("function Clear-StaleCacheStages() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("$cmd = '" + cmd + "'", body.replace("\r", ""))
+        main = ps1.replace("\r", "")
+        self.assertLess(main.index("\nClear-StaleCacheStages\n"), main.index("\nNew-StagingTree\n"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

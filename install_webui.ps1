@@ -2192,6 +2192,20 @@ function New-StagingTree() {
     Info "mode=0700 owner-only volatile staging; deleted before exit unless rollback needs it"
 }
 
+function Clear-StaleCacheStages() {
+    # Remove /cache staging trees an earlier, crashed install left behind
+    # (install_webui.py sweep_cache_stages; same command). Only this
+    # installer's own /cache/codex-install-<hex> folders, by exact name
+    # shape; nothing else on /cache is ever touched.
+    $cmd = 'for d in /cache/codex-install-*; do [ -d "$d" ] || continue; case "$d" in /cache/codex-install-*) ;; *) continue ;; esac; case "${d#/cache/codex-install-}" in ""|*[!a-z0-9]*) continue ;; esac; rm -rf "$d" && echo "swept=$d"; done; :'
+    $r = Invoke-RemoteRc $cmd $null 60000
+    if ($r.Code -ne 0) { return }
+    foreach ($line in ($r.Out -split "`n")) {
+        $line = $line.Trim()
+        if ($line.StartsWith("swept=")) { KV "cache_stage_swept=$($line.Substring(6))" }
+    }
+}
+
 function New-CacheStagingTree() {
     # The same private 0700 tree on /cache flash, for a RAM-short hub (#453).
     Step "Creating private staging tree on flash (/cache)"
@@ -4647,6 +4661,7 @@ trap {
 }
 
 Get-HarmonyNgLeftovers
+Clear-StaleCacheStages
 New-StagingTree
 Send-FlashHelper
 
