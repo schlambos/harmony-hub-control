@@ -88,6 +88,23 @@ changed. The check shows that log under "Repairs the hub made". No rule ever
 removes an account, a remote or a config. With the cloud blocker off no rule
 runs and the check says to turn it on first.
 
+The doctor restarts the hub at most once an hour, so a repair that something
+undoes after every restart cannot reboot the hub forever. Before a restart it
+writes `/data/codex/hub-doctor-reboot` (one JSON line: `rule`, `time`,
+`uptime`, `skips`) and reads it back; if the record cannot be read or written
+(for example a full flash), the doctor does not restart. A record less than an
+hour old makes it skip every restart-needing rule on that boot (the rules that
+need no restart still run) and write one `reboot-cap` note. When the clock is
+unset at boot (1970, before NTP), a record written at uptime under ten minutes
+counts as just now; each skipped boot increments `skips`, and after the bounded
+number of deferrals (or an hour on a valid clock) one retry is allowed.
+
+When the cap holds, the remote setup check hides Repair hub setup
+(`reason: doctor_reboot_capped`) and says: "The hub tried to repair its setup
+(`<rule>`) and the repair didn't stick, so it stopped restarting. Restart the
+hub once by hand; if this message comes back, post the remote setup check's
+report on GitHub."
+
 ## Resyncs nobody asked for (#163, #306)
 
 What bumps the versions (`re/luaworks`): `stateVersion` on every activity

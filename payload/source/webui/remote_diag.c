@@ -514,6 +514,75 @@ void rdiag_prefs_parse(const char *text, struct rdiag_static *s) {
     }
 }
 
+static int rd_top_long(const char *json, const char *key, long *out) {
+    const char *v = json_top_member(json, key);
+    char *end;
+    long val;
+    if (!v) return 0;
+    if (*v != '-' && !isdigit((unsigned char)*v)) return 0;
+    errno = 0;
+    val = strtol(v, &end, 10);
+    if (end == v || errno != 0) return 0;
+    while (*end && isspace((unsigned char)*end)) end++;
+    if (*end != ',' && *end != '}' && *end != 0) return 0;
+    *out = val;
+    return 1;
+}
+
+int rdiag_doctor_reboot_parse(const char *text, char *rule, size_t rulelen,
+        long *last_epoch, long *last_uptime, int *skips) {
+    const char *p;
+    long t = 0, u = -1, s = 0;
+    size_t i;
+    if (rule && rulelen) rule[0] = 0;
+    if (last_epoch) *last_epoch = 0;
+    if (last_uptime) *last_uptime = -1;
+    if (skips) *skips = 0;
+    if (!text || !rule || rulelen < 2) return 0;
+    p = text;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p != '{') return 0;
+    if (json_top_string(text, "rule", rule, rulelen) != 1) return 0;
+    if (!rule[0] || strlen(rule) > 15) {
+        rule[0] = 0;
+        return 0;
+    }
+    for (i = 0; rule[i]; i++) {
+        if (!isalnum((unsigned char)rule[i]) && rule[i] != '_' && rule[i] != '-') {
+            rule[0] = 0;
+            return 0;
+        }
+    }
+    if (!rd_top_long(text, "time", &t) || !rd_top_long(text, "uptime", &u)) {
+        rule[0] = 0;
+        return 0;
+    }
+    if (json_top_member(text, "skips") != NULL) {
+        if (!rd_top_long(text, "skips", &s) || s < 0 || s > 1000000) {
+            rule[0] = 0;
+            return 0;
+        }
+    }
+    if (last_epoch) *last_epoch = t;
+    if (last_uptime) *last_uptime = u;
+    if (skips) *skips = (int)s;
+    return 1;
+}
+
+int rdiag_doctor_reboot_capped(long now_epoch, long last_epoch, long last_uptime, int skips) {
+    int now_valid = now_epoch >= RDIAG_DOCTOR_REBOOT_VALID_EPOCH_MIN;
+    int last_valid = last_epoch >= RDIAG_DOCTOR_REBOOT_VALID_EPOCH_MIN;
+    if (now_valid && last_valid) {
+        long age = now_epoch - last_epoch;
+        if (age >= 0) return age < RDIAG_DOCTOR_REBOOT_CAP_SECONDS;
+    }
+    if (last_uptime < RDIAG_DOCTOR_REBOOT_UNSET_UPTIME_MAX) {
+        if (!last_valid && now_valid) return 1;
+        return skips < RDIAG_DOCTOR_REBOOT_MAX_UNSET_SKIPS;
+    }
+    return 0;
+}
+
 int rdiag_doctor_rules(const struct rdiag_static *s) {
     int r = 0, account;
     if (!s || !s->prefs_read) return 0;
@@ -1026,6 +1095,12 @@ void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
                 return;
             }
             if (s->cloud_blocker == RDIAG_YES) {
+                if (s->doctor_reboot_capped) {
+                    v->repair = RDIAG_REPAIR_DOCTOR_CAPPED;
+                    rd_dw_add(&d, " The hub tried to repair its setup (%s) and the repair didn't stick, so it stopped restarting. Restart the hub once by hand; if this message comes back, post the remote setup check's report on GitHub. Repair hub setup is hidden while the restart cap holds.",
+                        s->doctor_reboot_rule[0] ? s->doctor_reboot_rule : "setup");
+                    return;
+                }
                 /* #278: mode 2 alone keeps its own repair and wording. */
                 if (s->mode == RDIAG_MODE_NUMERIC_2 && (rules & ~RDIAG_RULE_SEED) == RDIAG_RULE_MODE) {
                     v->repair = RDIAG_REPAIR_MODE2;
