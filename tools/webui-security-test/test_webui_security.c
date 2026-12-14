@@ -33,6 +33,7 @@
 #define REMOTES_CACHE_FILE TEST_DIR "/remotes-cache.txt"
 #define RF_PAIR_LOCK TEST_DIR "/rf-pair.lock"
 #define CONFIG_READY_FILE TEST_DIR "/config-ready.json"
+#define HUB_HBUS_PREFERENCES_FILE TEST_DIR "/preferences"
 #define CONFIG_READY_UPTIME_FILE TEST_DIR "/uptime"
 #define main codex_webui_main
 #include "../webui_test_unity.c"
@@ -678,6 +679,28 @@ static void test_writer_starting(void) {
     unlink(CONFIG_READY_UPTIME_FILE);
 }
 
+/* The engine's :8088 server takes only connections that name its own
+   discovery server's host. A hub with a custom one refused ours, and the
+   writer plugin was never started at boot (Sprint 3: discovery_custom). */
+static void domain_case(const char *json, const char *want) {
+    char out[256];
+    if (json) put(HUB_HBUS_PREFERENCES_FILE, json); else unlink(HUB_HBUS_PREFERENCES_FILE);
+    hub_hbus_domain(out, sizeof(out));
+    check("the engine connection names the hub's own domain", strcmp(out, want) == 0, out);
+}
+
+static void test_hbus_domain(void) {
+    domain_case("{\"discoveryServerUri\":\"https://svcs.myharmony.com/Discovery/Discovery.svc\",\"mode\":3}", "svcs.myharmony.com");
+    domain_case("{\"mode\":3,\"discoveryServerUri\": \"http://192.0.2.10/Discovery/Discovery\"}", "192.0.2.10");
+    domain_case("{\"discoveryServerUri\":\"http://hub.example:8443/Discovery/x\"}", "hub.example:8443");
+    domain_case("{\"mode\":3}", "svcs.myharmony.com");
+    domain_case(NULL, "svcs.myharmony.com");
+    domain_case("{\"discoveryServerUri\":\"http://evil host\\r\\nX: y/Discovery\"}", "svcs.myharmony.com");
+    domain_case("{\"discoveryServerUri\":\"http://a&b=c/Discovery\"}", "svcs.myharmony.com");
+    domain_case("{\"discoveryServerUri\":\"\"}", "svcs.myharmony.com");
+    unlink(HUB_HBUS_PREFERENCES_FILE);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     mkdir(TEST_DIR, 0755);
@@ -698,6 +721,7 @@ int main(void) {
     test_b14();
     test_hub_stability();
     test_writer_starting();
+    test_hbus_domain();
 
     if (failures) {
         printf("FAIL webui-security (%d of %d)\n", failures, checks);
