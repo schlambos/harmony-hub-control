@@ -1,5 +1,13 @@
 import { serializeForm, extractMsgDiv } from "./setup-parsers.js";
 
+/* The hub's 507 refusal (32 MB stage 1: a save is refused before anything
+   is written when free memory can't cover it safely). Whatever wording a
+   hub build sends, a save path shows this: what happened, that nothing
+   changed, and what to do — try again in a moment, restart if it keeps
+   happening. */
+export const LOW_MEMORY_MESSAGE =
+  "Not enough free memory on this hub right now to save safely. Nothing was changed; try again in a moment, and restart the hub if it keeps happening.";
+
 export class ApiError extends Error {
   // data: the hub's JSON answer, when it sent one (e.g. { restricted: true }).
   constructor(message, status, data = null) {
@@ -47,12 +55,12 @@ async function request(path, { method = "GET", body, form, rawBody } = {}) {
     try {
       json = JSON.parse(raw);
     } catch (_) {
-      throw fail(raw.trim().slice(0, 120) || `HTTP ${response.status}`);
+      throw fail(response.status === 507 ? LOW_MEMORY_MESSAGE : raw.trim().slice(0, 120) || `HTTP ${response.status}`);
     }
   }
 
   if (!response.ok || (json && json.ok === false)) {
-    throw fail((json && (json.error || json.message)) || `HTTP ${response.status}`, json);
+    throw fail(response.status === 507 ? LOW_MEMORY_MESSAGE : (json && (json.error || json.message)) || `HTTP ${response.status}`, json);
   }
   return json ?? { ok: true };
 }

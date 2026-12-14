@@ -599,8 +599,24 @@ void send_payload_too_large(int fd, const struct request *req) {
 }
 
 void send_insufficient_memory(int fd, const struct request *req, const char *detail) {
-    const char *msg = (detail && detail[0]) ? detail :
-        "Not enough free memory on this hub right now to save safely. Nothing was changed; try again in a moment or restart the hub before saving.";
+    /* Every 507 refusal says what to do next, including when a caller
+       passes its own detail (a staging failure's "not enough memory or
+       space to stage ..."): nothing was changed, try again in a moment,
+       and restart the hub if it keeps happening. */
+    char msg[512];
+    const char *what = (detail && detail[0]) ? detail : "Not enough free memory on this hub right now to save safely";
+    if (strstr(what, "try again") && strstr(what, "restart the hub")) {
+        snprintf(msg, sizeof(msg), "%s", what);
+    } else {
+        char head[256];
+        size_t head_len;
+        snprintf(head, sizeof(head), "%s", what);
+        head_len = strlen(head);
+        while (head_len && (head[head_len - 1] == '.' || head[head_len - 1] == ' ')) head[--head_len] = 0;
+        snprintf(msg, sizeof(msg),
+            "%s. Nothing was changed; try again in a moment, and restart the hub if it keeps happening.",
+            head);
+    }
     if (req && strncmp(req->path, "/api/", 5) == 0) {
         FILE *f = send_json_start(fd, "507 Insufficient Storage");
         if (!f) return;
@@ -610,6 +626,10 @@ void send_insufficient_memory(int fd, const struct request *req, const char *det
         fclose(f);
         return;
     }
-    send_text(fd, "507 Insufficient Storage", "not enough free memory on this hub right now\n");
+    {
+        char text[600];
+        snprintf(text, sizeof(text), "%s\n", msg);
+        send_text(fd, "507 Insufficient Storage", text);
+    }
 }
 

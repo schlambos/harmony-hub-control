@@ -7,6 +7,7 @@
    caller keeps its draft) or "replaced" (the hub has something else now). */
 
 import * as api from "../api.js";
+import { LOW_MEMORY_MESSAGE } from "../api.js";
 import * as hub from "../state.js";
 import { snackbar } from "../ui/shell.js";
 
@@ -50,6 +51,13 @@ export async function saveMapList(mapList, { done, check, rebuild = null }) {
         await hub.reloadConfig();
         result = hub.state.configError ? "unknown" : check(hub.state.config);
       }
+    }
+    if (error.status === 507) {
+      // Refused before anything was written (32 MB stage 1), whatever the
+      // reload after it found: say what to do and keep the draft. Never
+      // "replaced" — the edits are the caller's and they stay here.
+      snackbar(`${LOW_MEMORY_MESSAGE} Your changes are still here.`, { error: true });
+      return "kept";
     }
     if (result === "saved") {
       snackbar(`${done} The hub was slow to confirm.`);
