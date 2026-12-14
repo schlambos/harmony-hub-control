@@ -198,12 +198,41 @@ local function localHetag()
   return tostring(math.floor(value))
 end
 
+-- The blank-hub check's state, the import-readiness report's, and the
+-- low-memory streaming save helpers share this one table: the chunk is near
+-- Lua's 200-local limit, so attaching helpers here avoids adding top-level locals.
+local configReady = {
+  file = "/var/volatile/codex-config-ready.json",
+  pollIntervalMs = 500,
+  refreshPasses = 4, -- rewritten about every 2 s at one pass per 500 ms
+  written = nil,
+  passes = 0,
+  blankHubChecked = false, -- the blank-hub check has started this boot
+  seedFailed = false, -- the blank-hub check ran and could not finish
+  -- What every writer answers while the hub is in cloud mode: what it means
+  -- and what to do, for the person who pressed Save.
+  blockerOff = "The cloud blocker is off, so nothing was changed. Melodious only changes a hub " ..
+    "that is cut off from Logitech's servers. Turn the cloud blocker on in Settings, System, " ..
+    "then try again.",
+}
+
 -- Keep /var/watchdog/luaworks fresh and give luaworks' cooperative scheduler
 -- a turn between heavy hash/JSON/disk phases so a large save cannot starve
 -- /usr/bin/watchdog (15 s reboot timeout) or stall port-8088 /api/state polls.
 local function keepAlive()
   if type(system.tiggleWatchDog) == "function" then
     pcall(system.tiggleWatchDog)
+  end
+  -- The worker's heartbeat, from the same calls that feed the watchdog: a
+  -- large save spends minutes between two passes on a 32 MB hub, and
+  -- codex_webui reads a heartbeat that has not moved for 150 s as a writer
+  -- that stopped. Only the worker task beats; at most once every 2 s.
+  if configReady.workerTask ~= nil and coroutine.running() == configReady.workerTask then
+    local now = nowMillis()
+    if now and (not configReady.beatAt or now - configReady.beatAt >= 2000 or now < configReady.beatAt) then
+      configReady.beatAt = now
+      pcall(configReady.publish, true)
+    end
   end
   if type(system.yield) == "function" and coroutine.running() ~= nil then
     system.yield()
@@ -243,24 +272,6 @@ local function sameValue(left, right, seen, budget)
   end
   return true
 end
-
--- The blank-hub check's state, the import-readiness report's, and the
--- low-memory streaming save helpers share this one table: the chunk is near
--- Lua's 200-local limit, so attaching helpers here avoids adding top-level locals.
-local configReady = {
-  file = "/var/volatile/codex-config-ready.json",
-  pollIntervalMs = 500,
-  refreshPasses = 4, -- rewritten about every 2 s at one pass per 500 ms
-  written = nil,
-  passes = 0,
-  blankHubChecked = false, -- the blank-hub check has started this boot
-  seedFailed = false, -- the blank-hub check ran and could not finish
-  -- What every writer answers while the hub is in cloud mode: what it means
-  -- and what to do, for the person who pressed Save.
-  blockerOff = "The cloud blocker is off, so nothing was changed. Melodious only changes a hub " ..
-    "that is cut off from Logitech's servers. Turn the cloud blocker on in Settings, System, " ..
-    "then try again.",
-}
 
 local function resourceSnapshot(name)
   local status, etag, resource = resources.getResource(name)
@@ -401,6 +412,7 @@ function engineReload.send(message, names)
     -- (about every 2 s), or a reload that takes its 90 s reads as a writer
     -- that has stopped.
     if steps % 20 == 0 then
+      configReady.beatAt = nowMillis()
       pcall(configReady.publish, true)
     end
     system.blockingSleep(100)
@@ -7921,6 +7933,7 @@ function configReady.publish(force)
   f:close()
   if wrote and os.rename(temporary, configReady.file) then
     configReady.written = state
+    configReady.beatAt = nowMillis()
   else
     os.remove(temporary)
   end
@@ -8005,6 +8018,7 @@ local function workerLoop()
   -- its whole two minutes for an answer that could never come (every boot,
   -- for whichever app asked first).
   os.remove(RESPONSE_FILE)
+  configReady.workerTask = coroutine.running()
   local loopErrors = {}
   local function reportLoopStep(key, label, ok, err)
     if not ok then
@@ -8091,6 +8105,7 @@ local function workerLoop()
   end
   -- A stopped worker answers no reloads: imports must not read it as ready.
   melodiousOff("end")
+  configReady.workerTask = nil
   configReady.clear()
   workerTask = nil
 end

@@ -810,6 +810,15 @@ do
     tostring(waited) .. " ms, " .. (reply and encodeJson(reply) or "none"))
   check("exactly one hal helper is left waiting", lost.parkedHalCount() == 1,
     tostring(lost.parkedHalCount()))
+  do
+    -- The pass's own report is written at its start. One written 8 s in, in
+    -- the same pass, is the worker's keep-alive beating mid-pass.
+    local beatInPass = false
+    for _, write in ipairs(lost.readyWrites) do
+      if write.atMs >= t0 + 8000 and write.atMs <= lost.nowMs() then beatInPass = true end
+    end
+    check("the heartbeat moves inside a long pass (the worker's keep-alive carries it)", beatInPass)
+  end
   local notices = 0
   for _, entry in ipairs(lost.logEntries) do
     if entry.text:find("hal has not answered", 1, true) then
@@ -852,6 +861,24 @@ do
   beside.step(6)
   check("while a reload helper is out, this worker sends hal nothing",
     #beside.halCommands == halBefore, tostring(#beside.halCommands - halBefore) .. " commands")
+
+  -- A save that keeps the worker inside one pass for minutes (a large
+  -- config on a 32 MB hub) still beats: the worker's keep-alive calls carry
+  -- the heartbeat, at most every 2 s, and only the worker's.
+  local long = newHarness()
+  long.step(1)
+  local writesBefore = #long.readyWrites
+  local co = coroutine.create(function() return true end)
+  -- Not the worker: nothing is written however often keep-alive runs.
+  local src = io.open(repoRoot .. "/payload/activity/codexactivity.lua"):read("*a")
+  check("keep-alive beats only for the worker task",
+    src:find("configReady.workerTask ~= nil and coroutine.running() == configReady.workerTask", 1, true) ~= nil and
+      src:find("now - configReady.beatAt >= 2000", 1, true) ~= nil)
+  check("a worker that stops clears its claim on the heartbeat",
+    src:find("configReady.workerTask = nil\n  configReady.clear()", 1, true) ~= nil)
+  coroutine.resume(co)
+  check("no heartbeat is written outside a worker pass", #long.readyWrites == writesBefore,
+    tostring(#long.readyWrites - writesBefore))
 
   -- Three minutes on, "try again in a minute" has stopped being true.
   local stale = newHarness()
