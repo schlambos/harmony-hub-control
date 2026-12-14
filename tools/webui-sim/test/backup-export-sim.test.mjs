@@ -79,6 +79,7 @@ describe("simulator /export/bundle", () => {
 
   it("restores into the simulator with the lists a hub's bundle gives", async () => {
     const text = await (await fetch(`${BASE}/export/bundle`)).text();
+    const bundle = JSON.parse(text);
     const plan = describeRestore(text, "20263244", {});
     assert.ok(plan, "the web app's summary can read the bundle");
     assert.equal(plan.relation, "same-hub");
@@ -94,7 +95,17 @@ describe("simulator /export/bundle", () => {
       "Wi-Fi",
       "Bluetooth devices",
       "Time zone, two-screen and multi-remote settings",
+      "Bluetooth keyboard target",
+      "Wired Ethernet settings",
+      "Android TV pairings",
+      "webOS TV pairings",
     ]);
+    /* The simulator's stand-ins for the same-hub-only settings, clearly fake
+       and never empty; web sign-in / SSH settings are never in a bundle. */
+    for (const name of ["bthid_target", "bthid_profile", "usb_eth.conf", "androidtv/tvs.tsv", "androidtv/client.key.der", "webos/tvs.tsv"]) {
+      assert.ok(bundle.files[name]?.length > 0, `${name} is a non-empty stand-in`);
+    }
+    assert.ok(!("webui_auth.conf" in bundle.files) && !("ssh_key_only.conf" in bundle.files));
     assert.deepEqual(reply.skipped, ["Logitech account files (not in this backup)"]);
   });
 });
