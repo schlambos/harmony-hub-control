@@ -336,7 +336,7 @@ private fun AddRow(label: String, onClick: () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun ButtonSheet(
+internal fun ButtonSheet(
     initial: SoftButtonDraft?,
     sequences: List<SequenceDraft>,
     activities: List<HubActivity>,

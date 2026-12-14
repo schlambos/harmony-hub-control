@@ -5,8 +5,10 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -193,5 +195,49 @@ class FavoritesTest {
         assertEquals("Runs LG TV · Netflix", Favorites.tileSummary(FavoriteAction("7", "Netflix"), "LG TV"))
         assertEquals("Runs a device that's gone · Netflix", Favorites.tileSummary(FavoriteAction("7", "Netflix"), null))
         assertEquals("Action tile · nothing picked yet", Favorites.tileSummary(FavoriteAction("", ""), null))
+    }
+
+    @Test
+    fun `wizard auto-sets IsTuningDefault only when the new activity is its favourite device's only activity`() {
+        val base = ActivityGraphBuilder.parseConfigSnapshot(
+            Json.parseToJsonElement(
+                """{"activityList":{"Activities":[
+                  {"Id-":1,"Name":"Roku","ActivityOrder":0,"IsTuningDefault":true,"Roles":[{"Id-":1,"DeviceId-":30,"__type":"ControlsRokuActivityRole","PowerOnOrder":0,"PowerOffOrder":0}]}
+                ]},"mapList":{"ButtonMaps":[
+                  {"__type":"ActivityButtonMap","ButtonMapId-":5001,"ActivityId-":1,"ButtonMapIdentifier":"16414Activity1","RemoteId-":8001,"SurfaceId-":7001,"ButtonMapSurfaceId-":7001,"Sequences":[],"Buttons":[]}
+                ]},"functionList":{"FunctionMaps":[
+                  {"__type":"ActivityFunctionMap","ActivityId-":1,"UIModeName":"Functions.UserConfigurator.1","FunctionGroups":[]}
+                ]},"deviceList":{"DevicesWithFeatures":[
+                  {"Device":{"Id-":20,"Name":"Cable","Transport":1},"Commands":[]},
+                  {"Device":{"Id-":30,"Name":"Roku","Transport":4},"Commands":[]}
+                ]}}""",
+            ).jsonObject,
+        )
+        val first = ActivityGraphBuilder.buildActivityGraph(
+            snapshot = base,
+            draft = ActivityWizardDraft(
+                name = "Watch Cable",
+                type = 1,
+                roles = listOf(WizardRoleDraft(deviceId = "20", roleType = "ChannelChangingActivityRole")),
+                buttons = emptyMap(),
+            ),
+        )
+        val firstAct = (first.activityList["Activities"] as JsonArray).map { it.jsonObject }
+            .first { it["Id-"]?.jsonPrimitive?.content == first.activityId }
+        assertEquals(JsonPrimitive(true), firstAct["IsTuningDefault"])
+
+        val afterFirst = base.copy(activityList = first.activityList, mapList = first.mapList, functionList = first.functionList)
+        val second = ActivityGraphBuilder.buildActivityGraph(
+            snapshot = afterFirst,
+            draft = ActivityWizardDraft(
+                name = "Bedroom Cable",
+                type = 1,
+                roles = listOf(WizardRoleDraft(deviceId = "20", roleType = "ChannelChangingActivityRole")),
+                buttons = emptyMap(),
+            ),
+        )
+        val secondAct = (second.activityList["Activities"] as JsonArray).map { it.jsonObject }
+            .first { it["Id-"]?.jsonPrimitive?.content == second.activityId }
+        assertFalse(secondAct["IsTuningDefault"] == JsonPrimitive(true))
     }
 }

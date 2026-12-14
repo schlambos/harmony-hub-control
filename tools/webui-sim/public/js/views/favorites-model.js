@@ -64,6 +64,57 @@ export function channelDeviceId(activity) {
   return favoritesRole(activity)?.deviceId ?? "";
 }
 
+/** Other activities with a favourite role on `deviceId` whose IsTuningDefault is true. */
+export function tuningDeviceConflicts(activities, activityId, deviceId) {
+  if (!deviceId) return [];
+  return (activities ?? []).filter((a) => String(a?.["Id-"]) !== String(activityId)
+    && favoritesRole(a)?.deviceId === String(deviceId)
+    && a?.IsTuningDefault === true);
+}
+
+/** Clone `activityList` with `activityId`'s IsTuningDefault set to `enabled`.
+    Stock remotes (appscommon/favoritesmanager.lua) keep at most one tuning
+    default per device, so enabling it clears the flag on other activities for
+    the same device while leaving other tuning devices untouched. */
+export function applyTuningDefault(activityList, activityId, enabled, stamp = null) {
+  const copy = structuredClone(activityList ?? { Activities: [] });
+  const acts = Array.isArray(copy.Activities) ? copy.Activities : [];
+  const target = acts.find((a) => String(a?.["Id-"]) === String(activityId));
+  if (!target) return copy;
+  const devId = favoritesRole(target)?.deviceId;
+  const flag = Boolean(enabled);
+  target.IsTuningDefault = flag;
+  if (stamp) target.DateModified = stamp;
+  if (flag && devId) {
+    for (const other of acts) {
+      if (String(other?.["Id-"]) !== String(activityId)
+        && favoritesRole(other)?.deviceId === devId
+        && other?.IsTuningDefault === true) {
+        other.IsTuningDefault = false;
+        if (stamp) other.DateModified = stamp;
+      }
+    }
+  }
+  return copy;
+}
+
+/** True when a newly created activity is its favourite device's only activity. */
+export function shouldAutoTuningDefault(activities, activity) {
+  const fav = favoritesRole(activity);
+  if (!fav) return false;
+  const id = String(activity?.["Id-"] ?? "");
+  return !(activities ?? []).some((a) => String(a?.["Id-"] ?? "") !== id && favoritesRole(a)?.deviceId === fav.deviceId);
+}
+
+/** Pre-save notice when enabling clears another activity's default for the same device. */
+export function tuningDefaultNotice({ activities, activityId, deviceId, deviceName, enabled }) {
+  if (!enabled) return "";
+  const conflicts = tuningDeviceConflicts(activities, activityId, deviceId);
+  if (!conflicts.length) return "";
+  const names = conflicts.map((a) => `“${String(a.Name ?? "another activity")}”`).join(", ");
+  return `Saving turns this off on ${names}, so ${deviceName || "this device"} shows its favourites here instead.`;
+}
+
 /* The one hint about where the remote shows these favorites, for every
    role. Stock (appscommon/favoritesmanager.lua updateInfoFromActivity, in
    both the Touch/Ultimate juniper skin and the Elite/950 hops skin): every

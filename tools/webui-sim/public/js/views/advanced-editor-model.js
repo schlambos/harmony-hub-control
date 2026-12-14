@@ -13,6 +13,7 @@
      error     { kind, message }                                                      */
 
 import { cloneJsonResource as clone, commandAction, createAllocator, deleteActivityResources } from "../wizard-model.js";
+import { favoritesRole } from "./favorites-model.js";
 import { ACTION_FIELDS, activityName, applyFixes, carrySequence, checkGraph, deviceLabel, isActivityFunctionMap, planFixes, remotePrefix, text, typeOf, uniqueName } from "./advanced-editor-rules.js";
 
 export const BODY_LIMIT = 900 * 1024;
@@ -49,7 +50,11 @@ export function compose(config, slices, id) {
   const fns = config?.functionList?.FunctionMaps ?? [];
   const mine = (m) => m && text(m["ActivityId-"]) === text(id);
   const at = acts.findIndex((a) => text(a?.["Id-"]) === text(id));
-  const nextActs = at < 0 ? [...acts, slices.activity] : acts.map((a, i) => (i === at ? slices.activity : a));
+  const fav = slices.activity?.IsTuningDefault === true ? favoritesRole(slices.activity) : null;
+  const clearOther = (a) => (fav && text(a?.["Id-"]) !== text(id) && favoritesRole(a)?.deviceId === fav.deviceId && a?.IsTuningDefault === true
+    ? { ...a, IsTuningDefault: false }
+    : a);
+  const nextActs = at < 0 ? [...acts.map(clearOther), slices.activity] : acts.map((a, i) => (i === at ? slices.activity : clearOther(a)));
   const firstMap = maps.findIndex(mine);
   const kept = maps.filter((m) => !mine(m));
   const nextMaps = firstMap < 0 ? [...kept, ...slices.maps]

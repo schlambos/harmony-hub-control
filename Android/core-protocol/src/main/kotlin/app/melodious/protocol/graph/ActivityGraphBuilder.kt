@@ -1191,6 +1191,17 @@ object ActivityGraphBuilder {
             draft.roles, alloc, draft.powerOnOrder, draft.powerOffOrder, existingRolesForReuse,
             defaultDelays = editId.isNullOrBlank(),
         )
+        val favDeviceId = draft.roles.firstOrNull {
+            it.roleType in app.melodious.protocol.model.Favorites.FAVORITE_ROLES && it.deviceId.isNotBlank()
+        }?.deviceId
+        val autoTuningDefault = editId.isNullOrBlank() && favDeviceId != null && currentActivities.none { other ->
+            other["Id-"]?.jsonPrimitive?.content != targetActivityId.toString() &&
+                (other["Roles"] as? JsonArray).orEmpty().any { r ->
+                    val ro = r as? JsonObject ?: return@any false
+                    ro["__type"]?.jsonPrimitive?.contentOrNull in app.melodious.protocol.model.Favorites.FAVORITE_ROLES &&
+                        ro["DeviceId-"]?.jsonPrimitive?.contentOrNull == favDeviceId
+                }
+        }
         val updatedActivity = JsonObject(
             baseActivityObj.toMutableMap().apply {
                 put("Name", JsonPrimitive(cleanName))
@@ -1198,6 +1209,7 @@ object ActivityGraphBuilder {
                 put("Type", JsonPrimitive(draft.type))
                 put("DateModified", JsonPrimitive(now))
                 put("Roles", rolesJson)
+                if (autoTuningDefault) put("IsTuningDefault", JsonPrimitive(true))
                 draft.enterSteps?.let { put("EnterActions", activityActionsJson(it)) }
                 draft.leaveSteps?.let { put("LeaveActions", activityActionsJson(it)) }
             }

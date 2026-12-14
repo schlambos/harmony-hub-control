@@ -270,13 +270,13 @@ from 2.5.0, and prints how much it may still grow.
 
 Get the latest release or the latest copy of this repository, and run
 the installer again. Or let the desktop app do it: when a newer hub
-release is out, the Updates section of its Settings window (Settings… in
+release is out, the Updates section of its App Settings window (App Settings… in
 the Melodious menu on a Mac or the File menu on Windows and Linux)
 offers **Update hub…**. The Android
 app only tells you a hub update is out; it never holds the hub's SSH
 key.
 
-**Reinstall / Repair Hub Software…** (in that Settings window, and in
+**Reinstall / Repair Hub Software…** (in that App Settings window, and in
 the Melodious menu on a Mac or the File menu on Windows and Linux) puts hub
 software back on the hub whatever version it runs:
 
