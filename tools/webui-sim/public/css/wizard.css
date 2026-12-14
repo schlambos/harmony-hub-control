@@ -458,6 +458,15 @@
   white-space: nowrap;
 }
 
+/* A plain heading between two groups of chips ("Other devices"). */
+.pick-chips-label {
+  flex: none;
+  align-self: center;
+  white-space: nowrap;
+  color: var(--on-surface-variant);
+  font-size: var(--fs-body-sm);
+}
+
 .pick-chips.is-row.has-before {
   mask-image: linear-gradient(to right, transparent, #000 48px);
 }

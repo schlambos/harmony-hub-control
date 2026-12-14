@@ -622,3 +622,120 @@ describe("Item 1: Hold on first command (Separate Hold & Standard) across editor
     assert.equal(num1.ButtonLongPressAction, null);
   });
 });
+
+/* Discussion #584, kept in this file for its DOM harness: a start or end step
+   can use any device on the hub, not only the activity's own. The stock engine
+   looks a step's device up in the hub's whole device list and never powers it
+   (proven on the real engine, see the pull request). */
+describe("Discussion #584: a start or end step can use a device outside the activity", () => {
+  let env;
+  beforeEach(() => { env = installDom(); });
+  afterEach(() => { env?.restore(); });
+
+  const LAMP_STEP = { __type: "CommandActivityAction", ActionOrder: 0, "DeviceId-": 20, CommandName: "Toggle", Duration: null };
+
+  // Watch TV uses the LG TV only; the Lamp is on the hub and in no activity.
+  function configWithLamp() {
+    const config = makeConfig();
+    config.deviceList.DevicesWithFeatures.push({
+      Device: { "Id-": 20, Name: "Lamp", Transport: 64 },
+      Commands: [{ Name: "PowerOn", "FunctionId-": 0 }, { Name: "Toggle", "FunctionId-": 0 }],
+    });
+    return config;
+  }
+
+  async function openWizardSteps() {
+    const { createWizardView } = await import("../public/js/views/wizard.js");
+    const section = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(section);
+    await createWizardView(section).onShow({ args: ["100"] });
+    section.querySelector('[data-go="2"]').click();
+    return section;
+  }
+
+  async function saveWizard(section) {
+    section.querySelector('[data-go="4"]').click();
+    section.querySelector('[data-act="next"]').click();
+    await new Promise((r) => setTimeout(r, 10));
+  }
+
+  it("the wizard's step picker offers it under Other devices, saves the step without adding a role, and shows it again", async () => {
+    const hub = await import("../public/js/state.js");
+    const { getServer } = wireHubFetch(configWithLamp(), hub);
+
+    let section = await openWizardSteps();
+    assert.match(section.textContent, /A device used only in a step isn't turned on or off by this activity\./);
+    section.querySelector('[data-step-add="leave"]').click();
+    const sheet = env.doc.querySelector("dialog.pick-sheet .sheet-content");
+    assert.deepEqual(
+      sheet.querySelector("[data-step-pick-chips]").children.map((c) => c.textContent.trim()),
+      ["LG TV", "Other devices", "Lamp"],
+      "the activity's own device first, then the rest under a plain heading",
+    );
+    sheet.querySelectorAll("[data-step-pick-device]").find((c) => c.textContent.trim() === "Lamp").click();
+    const rows = sheet.querySelectorAll("[data-step-pick-command]");
+    assert.deepEqual(rows.map((r) => r.textContent.trim()), ["Toggle"], "power commands stay out of the list");
+    rows[0].click();
+    assert.equal(env.doc.querySelector("dialog.pick-sheet"), null);
+    assert.match(section.textContent, /Lamp · Toggle/);
+
+    await saveWizard(section);
+    let saved = getServer().activityList.Activities[0];
+    assert.deepEqual(saved.LeaveActions, [LAMP_STEP]);
+    assert.deepEqual(saved.EnterActions, []);
+    assert.deepEqual(saved.Roles.map((r) => r["DeviceId-"]), [10, 10], "the step adds no role");
+
+    // Reopened: named, movable, removable, and unchanged by a second save.
+    section = await openWizardSteps();
+    assert.match(section.textContent, /Lamp · Toggle/);
+    assert.doesNotMatch(section.textContent, /Missing device/);
+    section.querySelector('[data-step-add-wait="leave"]').click();
+    section.querySelector('[data-step-up="leave"][data-step-index="1"]').click();
+    assert.match(section.querySelectorAll(".wiz-step")[1].textContent, /Lamp · Toggle/, "moved below the wait");
+    section.querySelector('[data-step-remove="leave"][data-step-index="0"]').click();
+    await saveWizard(section);
+    saved = getServer().activityList.Activities[0];
+    assert.deepEqual(saved.LeaveActions, [LAMP_STEP]);
+    assert.deepEqual(saved.Roles.map((r) => r["DeviceId-"]), [10, 10]);
+
+    // The hub's own writer accepts it (codexactivity validateGraph).
+    const probe = spawnSync("luajit", ["-v"]);
+    if (!probe.error && probe.status === 0) {
+      const dir = mkdtempSync(join(tmpdir(), "d584-lua-"));
+      try {
+        const server = getServer();
+        const cases = [{
+          name: "step-device-outside-activity",
+          oldMapList: configWithLamp().mapList,
+          graph: { activityList: server.activityList, mapList: server.mapList, functionList: server.functionList, deviceList: server.deviceList },
+        }];
+        const p = join(dir, "cases.json");
+        writeFileSync(p, JSON.stringify(cases));
+        const out = execFileSync("luajit", ["tools/touch-validator/codexactivity-contract-run.lua", p], { encoding: "utf8" });
+        assert.match(out, /step-device-outside-activity\tok/);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("the advanced editor lists the step with the device's name and raises nothing about it", async () => {
+    const hub = await import("../public/js/state.js");
+    const { createAdvancedEditorView } = await import("../public/js/views/advanced-editor.js");
+    const plain = configWithLamp();
+    const config = configWithLamp();
+    config.activityList.Activities[0].LeaveActions = [LAMP_STEP];
+
+    const issuesOf = async (seed) => {
+      wireHubFetch(seed, hub);
+      const section = env.doc.createElement("section");
+      env.doc.body.querySelector("#main").appendChild(section);
+      await createAdvancedEditorView(section).onShow({ args: ["100"] });
+      return { section, issues: section.querySelectorAll(".ae-issue").map((i) => i.textContent.trim()) };
+    };
+    const before = await issuesOf(plain);
+    const { section, issues } = await issuesOf(config);
+    assert.match(section.querySelectorAll(".ae-steps")[1].textContent, /Lamp: Toggle/);
+    assert.deepEqual(issues, before.issues, "the step adds no warning and no error");
+  });
+});
