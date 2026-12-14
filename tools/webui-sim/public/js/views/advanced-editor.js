@@ -13,6 +13,7 @@ import { confirmDialog, escapeHtml as esc, icon, imageTile, openMenu, openSheet,
 import { ACTION_FIELDS, activityName, composeFunctionMap, deviceLabel, isActivityMap, remotePrefix, text, typeOf } from "./advanced-editor-rules.js";
 import { PANES, createJsonState } from "./advanced-editor-json.js";
 import { KIND_GROUPS, NEW_ID, actionLabel, clearSurface, createModel, moveRole, pickerRows, samePick, setAction, surfaceName } from "./advanced-editor-model.js";
+import { favoritesRole, tuningDefaultNotice } from "./favorites-model.js";
 
 const TABS = [["setup", "Setup"], ["buttons", "Buttons"], ["groups", "Control groups"], ["json", "JSON (expert)"]];
 const PRESSES = [["ButtonAction", "Press"], ["ButtonLongPressAction", "Hold"], ["ButtonDoublePressAction", "Double press"]];
@@ -165,11 +166,16 @@ export function createAdvancedEditorView(section) {
     const group = KIND_GROUPS[Number(a.Type)];
     const kind = known && Number(a.ActivityGroup) === group ? String(a.Type) : "custom";
     const hasChannel = (a.Roles ?? []).some((r) => typeOf(r).includes("ChannelChanging"));
+    const fav = favoritesRole(a);
+    const tuningNotice = fav
+      ? tuningDefaultNotice({ activities: config()?.activityList?.Activities, activityId: model.id, deviceId: fav.deviceId, deviceName: deviceLabel(config(), fav.deviceId), enabled: a.IsTuningDefault === true })
+      : "";
     return `<div class="ae-grid">
       ${field("Name", `<input data-field="name" maxlength="96" value="${esc(text(a.Name))}" autocomplete="off">`, "Shown on the remote, in Home Assistant and over MQTT. Each activity needs its own.")}
       ${field("What it does", `<select data-field="kind">${kind === "custom" ? `<option value="custom" selected>Other (type ${esc(text(a.Type))}, group ${esc(text(a.ActivityGroup))})</option>` : ""}${ACTIVITY_TYPES.map((t) => `<option value="${t.value}"${String(t.value) === kind ? " selected" : ""}>${esc(t.label)}</option>`).join("")}</select>`)}
       ${hasChannel || a.DefaultChannel || a.DefaultStationName ? `${field("Default channel", `<input data-field="channel" inputmode="numeric" value="${esc(text(a.DefaultChannel))}" placeholder="None">`)}
       ${field("Default station name", `<input data-field="station" value="${esc(text(a.DefaultStationName ?? a.DefaultStation))}" placeholder="None">`)}` : ""}
+      ${fav ? `<div class="ae-field"><label class="m-row ds-switch"><span class="m-row-text"><span class="ds-title">Show this device's favourites in this activity</span></span><input type="checkbox" role="switch" class="m-switch" data-field="tuningDefault"${a.IsTuningDefault === true ? " checked" : ""}></label>${tuningNotice ? `<p class="ae-hint" data-tuning-notice>${esc(tuningNotice)}</p>` : ""}</div>` : ""}
     </div>
     ${iconHtml()}
     <h3 class="m-section">Devices in this activity</h3>
@@ -265,13 +271,15 @@ export function createAdvancedEditorView(section) {
     const fieldNow = (tab) => mapsOfDraft()[surface].Buttons[bi][tab];
     // A sequence from another map is copied in: look it up in the live draft.
     const pick = (tab, action, from) => model.apply((d, alloc) => setAction(d, surface, bi, tab, action, alloc, from && d.maps.find((m) => m.ButtonMapIdentifier === from.ButtonMapIdentifier)));
+    const softPad = typeOf(button).includes("SoftRemoteButton") && Number(button.FunctionGroupType) === 2;
     openSheet({
       ...buttonPickerSheet({
         label: text(button.ButtonKey || button.TextOnRemote) || "Button",
         tabs: PRESSES.map(([id, label]) => ({ id, label })),
+        startTab: field,
         tabsLabel: "When the button is",
         chips,
-        now: (tab) => `Now: ${actionLabel(fieldNow(tab), mapsOfDraft()[surface], config())}`,
+        now: (tab) => `Now: ${actionLabel(fieldNow(tab), mapsOfDraft()[surface], config())}${softPad && tab === "ButtonLongPressAction" ? " · 123 number pad digits send taps only (hold breaks taps); use an on-screen button for holds." : ""}`,
         tabEnabled: () => true,
         canClear: () => ACTION_FIELDS.some((f) => mapsOfDraft()[surface].Buttons[bi][f]),
         canUndo: () => model.version !== beforeVersion,
@@ -516,6 +524,8 @@ export function createAdvancedEditorView(section) {
     const t = e.target;
     if (t.dataset.field === "kind" && t.value !== "custom") {
       edit((d) => { d.activity.Type = Number(t.value); d.activity.ActivityGroup = KIND_GROUPS[Number(t.value)]; });
+    } else if (t.dataset.field === "tuningDefault") {
+      edit((d) => { d.activity.IsTuningDefault = Boolean(t.checked); }, { redraw: true });
     }
     const rf = t.dataset.roleField;
     if (rf && rf !== "delay") {

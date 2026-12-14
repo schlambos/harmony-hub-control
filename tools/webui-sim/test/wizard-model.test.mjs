@@ -1391,4 +1391,39 @@ describe("power-only job (#292)", () => {
     assert.deepEqual(powerOff.map((p) => p.deviceId), [TV, SHIELD, ANDROID_TV]);
     assert.deepEqual(powerOn.map((p) => p.delay), [2500, 1000, 1000]);
   });
+
+  it("auto-sets IsTuningDefault only when the new activity is its favourite device's sole activity", () => {
+    const first = buildActivityGraph({
+      config: FIXTURE,
+      draft: {
+        name: "First tuner activity",
+        type: 1,
+        roles: [
+          { deviceId: TV, roleType: "DisplayActivityRole", input: "HDMI 1", powerDelay: "" },
+          { deviceId: SHIELD, roleType: "ChannelChangingActivityRole", input: "", powerDelay: "" },
+        ],
+        buttons: {},
+      },
+      editId: null,
+    });
+    const createdFirst = first.activityList.Activities.find((a) => String(a["Id-"]) === String(first.activityId));
+    assert.equal(createdFirst.IsTuningDefault, true);
+
+    const nextConfig = { ...FIXTURE, activityList: first.activityList, mapList: first.mapList, functionList: first.functionList };
+    const second = buildActivityGraph({
+      config: nextConfig,
+      draft: {
+        name: "Second tuner activity",
+        type: 1,
+        roles: [
+          { deviceId: TV, roleType: "DisplayActivityRole", input: "HDMI 1", powerDelay: "" },
+          { deviceId: SHIELD, roleType: "ChannelChangingActivityRole", input: "", powerDelay: "" },
+        ],
+        buttons: {},
+      },
+      editId: null,
+    });
+    const createdSecond = second.activityList.Activities.find((a) => String(a["Id-"]) === String(second.activityId));
+    assert.notEqual(createdSecond.IsTuningDefault, true);
+  });
 });

@@ -70,11 +70,11 @@ either of these:
 
 - The menu bar: **File → Set Up a New Harmony Hub…** (Windows/Linux) or
   **Melodious → Set Up a New Harmony Hub…** (macOS).
-- **Settings** (File → Settings… on Windows/Linux, or Melodious → Settings…
+- **App Settings** (File → App Settings… on Windows/Linux, or Melodious → App Settings…
   on macOS): **Set up or re-root a hub**, in its own **Hub setup** section
   right below **Current hub**.
 
-![Settings with "Set up or re-root a hub" in the Hub setup section below Current hub](screenshots/desktop/wizard/03-settings-top-entry.png)
+![App Settings with "Set up or re-root a hub" in the Hub setup section below Current hub](screenshots/desktop/wizard/03-settings-top-entry.png)
 
 **If your hub already runs Melodious**, you don't need the wizard. Click
 **My hub already runs Melodious — Connect →**. The Connect screen lists
@@ -291,8 +291,8 @@ use Home Assistant devices on your remote, see
 [Set up Home Assistant](HOME_ASSISTANT.md#setup).
 
 **Updates.** When a newer Melodious is out, **Update hub…** in the desktop
-app's Settings window (Melodious menu → Settings… on a Mac, File menu →
-Settings… on Windows and Linux) installs it. It uses the key the wizard created on
+app's App Settings window (Melodious menu → App Settings… on a Mac, File menu →
+App Settings… on Windows and Linux) installs it. It uses the key the wizard created on
 your computer (`~/.ssh/harmony_owner_ed25519`, or
 `%USERPROFILE%\.ssh\harmony_owner_ed25519` on Windows), so keep that file.
 

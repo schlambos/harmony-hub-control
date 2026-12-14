@@ -569,4 +569,73 @@ describe("buttons (#547, #201) and power order (#293)", () => {
     assert.deepEqual(roles.map((r) => r.PowerOnOrder), [0, 2, 1], "the first can't move earlier");
     assert.deepEqual(roles.map((r) => r.PowerOffOrder), [0, 1, 2], "the other order is its own");
   });
+
+  it("keeps real Logitech 16422Root MusicActivity (ButtonId 0, ButtonState 0) intact through checkGraph, planFixes, applyFixes, and save", async () => {
+    const seed = config();
+    seed.activityList.Activities.push({
+      "Id-": 40131438, Name: "Listen to Music", ActivityDisplayName: "Listen to Music", ActivityOrder: 2, Type: 4, ActivityGroup: 3,
+      Roles: [role(11, "VolumeActivityRole", 9211)], EnterActions: [], LeaveActions: [],
+    });
+    seed.mapList.ButtonMaps.push(
+      amap(301, 5321, [hard(2200, "VolumeUp", cmd(11, "VolumeUp"))], "16422"),
+      amap(40131438, 5401, [hard(2201, "VolumeUp", cmd(11, "VolumeUp"))]),
+      {
+        "ButtonMapId-": 16925349,
+        "ButtonMapSurfaceId-": 6593520,
+        __type: "RootButtonMap",
+        "RemoteId-": 7087580,
+        ButtonMapIdentifier: "16422Root",
+        DateModified: "/Date(1793666242911+0000)/",
+        Sequences: null,
+        "SurfaceId-": 6593520,
+        Buttons: [
+          {
+            ButtonLongPressAction: null,
+            __type: "HardRemoteButton",
+            ButtonKey: "WatchTVActivity",
+            ButtonState: 1,
+            FunctionGroupType: 0,
+            ButtonDoublePressAction: null,
+            ButtonAction: { __type: "ButtonActivityAction", "ActivityId-": 301, Order: 0, EventType: 1, Id: 0 },
+            ButtonId: 1305699933,
+          },
+          {
+            ButtonLongPressAction: null,
+            __type: "HardRemoteButton",
+            ButtonKey: "MusicActivity",
+            ButtonState: 0,
+            FunctionGroupType: 0,
+            ButtonDoublePressAction: null,
+            ButtonAction: { __type: "ButtonActivityAction", "ActivityId-": 40131438, Order: 0, EventType: 1, Id: 0 },
+            ButtonId: 0,
+          },
+        ],
+      },
+    );
+    seed.functionList.FunctionMaps.push(fn(40131438));
+
+    // Also include a fixable button in the activity's own map so Fix-and-save plans run.
+    seed.mapList.ButtonMaps.find((m) => m["ButtonMapId-"] === 5301).Buttons.push(
+      { __type: "HardRemoteButton", ButtonId: 0, ButtonKey: "Guide", ButtonState: 0, FunctionGroupType: 0, ButtonAction: cmd(10, "Menu"), ButtonLongPressAction: NULL, ButtonDoublePressAction: NULL },
+    );
+
+    const issues = checkGraph(seed, { activityId: "301", oldMapList: seed.mapList });
+    const plans = planFixes(seed, issues, "301");
+    assert.ok(plans.length > 0);
+    assert.ok(plans.every((p) => !p.changes.some((c) => c.includes("16422Root"))), "planFixes never claims to rewrite 16422Root");
+
+    const h = stubHub({ seed });
+    h.model.open(301);
+    h.model.apply((d) => { d.activity.Name = "Watch TV Renamed"; });
+    const blocked = await h.model.save();
+    assert.equal(blocked.kind, "blocked");
+    assert.ok(blocked.plans.every((p) => !p.changes.some((c) => c.includes("16422Root"))));
+    const saved = await h.model.save({ fixes: blocked.plans.map((p) => p.id) });
+    assert.equal(saved.kind, "saved", JSON.stringify(saved));
+    const savedMusicBtn = h.server.mapList.ButtonMaps.find((m) => m.ButtonMapIdentifier === "16422Root")
+      .Buttons.find((b) => b.ButtonKey === "MusicActivity");
+    assert.equal(savedMusicBtn.ButtonId, 0);
+    assert.equal(savedMusicBtn.ButtonState, 0);
+    assert.equal(savedMusicBtn.ButtonAction["ActivityId-"], 40131438);
+  });
 });

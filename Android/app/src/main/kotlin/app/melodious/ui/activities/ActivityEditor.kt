@@ -575,7 +575,7 @@ private fun ButtonsStep(state: MelodiousUiState, viewModel: MelodiousViewModel) 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CommandPickerSheet(
+internal fun CommandPickerSheet(
     title: String,
     devices: List<HubDevice>,
     current: WizardButtonMapping?,
@@ -614,7 +614,10 @@ private fun CommandPickerSheet(
         Column(Modifier.fillMaxHeight(0.9f)) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("“$title” button", fontSize = 20.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                if (current != null) TextButton(onClick = onClear) { Text("Clear", color = MaterialTheme.colorScheme.error) }
+                if (current != null) {
+                    TextButton(onClick = onClear) { Text("Clear", color = MaterialTheme.colorScheme.error) }
+                    TextButton(onClick = onDismiss) { Text("Done") }
+                }
             }
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
