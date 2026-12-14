@@ -122,6 +122,7 @@ try {
   await commands();
   await shot(page, "device-commands-1280");
   await page.getByRole("tab", { name: "Remote", exact: true }).click();
+  await page.evaluate(() => window.scrollTo(0, 0));
   await shot(page, "device-remote-1280");
   await page.getByRole("tab", { name: /^Commands/ }).click();
   await page.getByRole("button", { name: "Import codes", exact: true }).click();
@@ -172,8 +173,8 @@ try {
   await shot(page, "wizard-buttons-1280");
   await page.locator('[data-key="Guide"]').click();
   await page.locator(`[data-pick-device="${tv}"]`).click();
+  // Picking a command keeps the sheet open, so its Hold tab is one click away (#443).
   await page.locator(".pick-row").filter({ hasText: /^Guide$/ }).click();
-  await page.locator('[data-key="Guide"]').click();
   await page.getByRole("tab", { name: "Hold", exact: true }).click();
   await page.locator(`[data-pick-device="${player}"]`).click();
   await page.getByRole("searchbox", { name: "Search commands", exact: true }).fill("Home");
@@ -213,6 +214,8 @@ try {
   // with Fix and save, which lists the change and makes it on confirm.
   await page.locator("[data-ae-save]").click();
   await page.locator("[data-act=fixsave]").click();
+  await page.locator("dialog [data-answer=yes]").waitFor();
+  await shot(page, "advanced-fix-and-save-1280");
   await page.locator("dialog [data-answer=yes]").click();
   await page.waitForFunction(() => /Saved at/.test(document.querySelector("[data-status]")?.textContent ?? ""));
   await page.locator(".ae-roles").evaluate((el) => el.scrollIntoView({ block: "start" }));

@@ -2784,7 +2784,7 @@ const simHomeControl = [
     manufacturer: "Philips",
     model: "LCA007",
     gatewayId: "2f402f80-da50-11e1-9b23-0017884d56a3",
-    gatewayName: "Philips hue (192.168.0.247:80)",
+    gatewayName: "Philips hue (192.0.2.47:80)",
     gatewayLastDevice: false,
     alsoClears: [
       "Ha2 on the Elite",
@@ -2799,7 +2799,7 @@ const simHomeControl = [
     manufacturer: "Philips",
     model: "hue",
     gatewayId: "2f402f80-da50-11e1-9b23-0017884d56a3",
-    gatewayName: "Philips hue (192.168.0.247:80)",
+    gatewayName: "Philips hue (192.0.2.47:80)",
     gatewayLastDevice: false,
     alsoClears: ["the SCENES group"],
   },
