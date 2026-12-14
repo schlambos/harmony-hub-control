@@ -213,6 +213,10 @@ local function loadEnv(opts)
     rawset(s, "uuid", function() return "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" end)
     rawset(s, "loadDataFile", function(name, folder) return env.files["/data/" .. folder .. "/" .. name] end)
     rawset(s, "fileExists", function(name, folder) return env.files["/data/" .. folder .. "/" .. name] ~= nil end)
+    rawset(s, "saveDataFile", function(name, data, folder)
+      env.files["/data/" .. folder .. "/" .. name] = data
+      env.dataSaves = (env.dataSaves or 0) + 1
+    end)
     return s
   end
   package.preload["json"] = function() return { encode = encode, decode = decodeJson, null = {} } end
@@ -999,6 +1003,84 @@ local _, reconnFetchReply = reconnFetchEnv.engine.processMessage(digestRequest(5
 check("#525 healthy: a fetch on a reconnected connection still consumes the offer",
   reconnFetchReply.data.errorCode == "304" and reconnFetchEnv.digest.stateVersion == 55 and reconnFetchEnv.digestSaves == 0,
   "code=" .. tostring(reconnFetchReply.data.errorCode) .. " saves=" .. tostring(reconnFetchEnv.digestSaves))
+
+-- #163/#306: a restart with nothing changed must not resync a remote that
+-- was current. Measured on the 2.6.31 hub VM: before this, the empty RAM
+-- baselines after a restart counted config and content as moved, armed a
+-- re-offer, and the next check bumped both versions (a full pull).
+local OFFER_FILE = "/data/codex/statedigest-offer"
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true,
+  contentVersion = 10 })
+local beforeRestart = retryHolder.env
+beforeRestart.engine.processMessage(digestRequest(54, "ltcp", "aaaa"))
+beforeRestart.engine.processMessage(fetchRequest("harmony://Account/1234567/ActivityList", "aaaa"))
+check("restart: a consumed offer is kept on flash",
+  (beforeRestart.files[OFFER_FILE] or ""):find('"consumed":true', 1, true) ~= nil,
+  tostring(beforeRestart.files[OFFER_FILE]))
+local savesBefore = beforeRestart.dataSaves or 0
+beforeRestart.engine.processMessage(digestRequest(55, "ltcp", "aaaa"))
+beforeRestart.engine.processMessage(digestRequest(55, "ltcp", "aaaa"))
+check("restart: the record is not rewritten on every check",
+  (beforeRestart.dataSaves or 0) == savesBefore, tostring(beforeRestart.dataSaves))
+
+-- The hub restarts: stock resetVersions picks a new random stateVersion,
+-- config and content versions survive on flash, RAM state is empty.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true,
+  contentVersion = 10, stateVersion = 77, files = { [OFFER_FILE] = beforeRestart.files[OFFER_FILE] } })
+local afterRestart = retryHolder.env
+local _, rHand = afterRestart.engine.processMessage(digestRequest(55, "ltcp", "bbbb"))
+check("restart: the remote is handed the new stateVersion",
+  rHand.data.errorCode == "200" and afterRestart.digest.stateVersion == 77)
+local _, rNext = afterRestart.engine.processMessage(digestRequest(77, "ltcp", "bbbb"))
+check("restart: nothing changed, so the next check is 304 with no advance (no resync)",
+  rNext.data.errorCode == "304" and afterRestart.digest.stateVersion == 77 and
+  afterRestart.digest.configVersion == 55 and afterRestart.digest.contentVersion == 10 and
+  afterRestart.digestSaves == 0,
+  "code=" .. tostring(rNext.data.errorCode) .. " config=" .. tostring(afterRestart.digest.configVersion))
+
+-- A restart while a remote still owed the fetch (#525's 32 MB hub
+-- restarting mid-sync) keeps the one re-offer.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local owed = retryHolder.env
+owed.engine.processMessage(digestRequest(54, "ltcp", "aaaa"))
+check("restart: an outstanding offer is kept as not consumed",
+  (owed.files[OFFER_FILE] or ""):find('"consumed":false', 1, true) ~= nil, tostring(owed.files[OFFER_FILE]))
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true,
+  stateVersion = 80, files = { [OFFER_FILE] = owed.files[OFFER_FILE] } })
+local owedAfter = retryHolder.env
+owedAfter.engine.processMessage(digestRequest(55, "ltcp", "bbbb"))
+local _, owedRetry = owedAfter.engine.processMessage(digestRequest(80, "ltcp", "bbbb"))
+check("restart mid-sync: the remote that never fetched still gets its one re-offer",
+  owedRetry.data.errorCode == "200" and owedAfter.digest.stateVersion == 81 and owedAfter.digestSaves == 1,
+  "code=" .. tostring(owedRetry.data.errorCode))
+
+-- #525 two remotes on hal's one socket (one clientId): remote A is handed
+-- the change and fetches it; remote B is handed the same version, already
+-- has that config (it adopts the version, fetches nothing). Re-handing the
+-- same version must not re-arm the spent offer, or B's next check is
+-- re-offered and both remotes resync for nothing.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local shared = retryHolder.env
+shared.engine.processMessage(digestRequest(54, "ltcp", "hal1"))
+shared.engine.processMessage(fetchRequest("harmony://Account/1234567/ActivityList", "hal1"))
+local _, bHand = shared.engine.processMessage(digestRequest(53, "ltcp", "hal1"))
+check("#525 shared clientId: the second remote is handed the same version",
+  bHand.data.errorCode == "200" and shared.digest.stateVersion == 55)
+local _, bNext = shared.engine.processMessage(digestRequest(55, "ltcp", "hal1"))
+check("#525 shared clientId: re-handing a spent version does not re-offer it (no resync)",
+  bNext.data.errorCode == "304" and shared.digest.stateVersion == 55 and shared.digest.configVersion == 55 and
+  shared.digestSaves == 0,
+  "code=" .. tostring(bNext.data.errorCode) .. " saves=" .. tostring(shared.digestSaves))
+
+-- A stuck remote on the shared socket still gets its one re-offer when the
+-- version was never consumed by anyone.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local sharedStuck = retryHolder.env
+sharedStuck.engine.processMessage(digestRequest(54, "ltcp", "hal1"))
+sharedStuck.engine.processMessage(digestRequest(53, "ltcp", "hal1"))
+local _, stuckRetry = sharedStuck.engine.processMessage(digestRequest(55, "ltcp", "hal1"))
+check("#525 shared clientId: an unconsumed change is still re-offered once",
+  stuckRetry.data.errorCode == "200" and sharedStuck.digest.stateVersion == 56 and sharedStuck.digestSaves == 1)
 
 print(string.format("%d/%d checks passed", count - failures, count))
 if failures > 0 then os.exit(1) end

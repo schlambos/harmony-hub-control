@@ -41,6 +41,7 @@ ${CC:-cc} -std=gnu99 -O1 -g $SAN -Wall -Wextra -Wno-unused-function -Wno-unused-
     -DACCOUNT_PREFERENCES_FILE="\"$dir/preferences\"" \
     -DACCOUNT_STATEDIGEST_FILE="\"$dir/statedigest\"" \
     -DBACKUP_TWO_SCREEN_CONF="\"$dir/two_screen.conf\"" \
+    -DHUB_DOCTOR_LOG="\"$dir/hub-doctor.log\"" \
     -o "$dir/test_capture" "$ROOT/tools/remote-diag-test/test_remote_diag_capture.c" \
     "$W/remote_diag.c" "$W/routes_remote_diag.c" "$W/http.c" "$W/auth.c" "$W/io.c" "$W/json.c" \
     "$ROOT/tools/fuzz/fuzz_stubs.c"

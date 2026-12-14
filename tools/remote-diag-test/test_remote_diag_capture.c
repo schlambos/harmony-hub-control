@@ -486,8 +486,11 @@ static void test_route_states(void) {
     write_good_state();
     put(ACCOUNT_PREFERENCES_FILE, "{\"mode\":3,\"discoveryServerUri\":\"https://example.invalid/d\"}");
     get_diag("", &body, &hdr);
+    /* No remoteId either, so no doctor rule reaches it: a hub fault, said
+       plainly, never factory-reset advice for the remote (Sprint 3). */
     CHECK(strstr(body, "\"accountId\":\"missing\"") && strstr(body, "\"discoveryServer\":\"custom\"") &&
-        strstr(body, "\"code\":\"account_conflict\""), "no account, custom discovery: %s", body);
+        strstr(body, "\"code\":\"hub_state_invalid\"") && strstr(body, "Do not factory reset"),
+        "no account, custom discovery: %s", body);
     free(body);
     free(hdr);
     write_good_state();
@@ -681,11 +684,31 @@ static void test_route_repair_hub_setup(void) {
     CHECK(!strstr(body, "\"repair\""), "a sound mode 3 hub: %s", body);
     free(body);
     free(hdr);
+    /* Sprint 3: the text "3" is a hub doctor rule, so its repair is offered,
+       names the rule and the copy, and carries no value from the file. */
     put(ACCOUNT_PREFERENCES_FILE, "{\"accountId\":\"ACCT-SECRET-123\",\"mode\":\"3\"}");
     get_diag("", &body, &hdr);
-    CHECK(!strstr(body, "\"repair\""), "text 3 is not offered the repair: %s", body);
+    CHECK(strstr(body, "\"repair\":{\"kind\":\"doctor\",\"available\":true,\"rules\":[\"mode\"]") &&
+        strstr(body, "preferences.mode<old mode>.bak") && !strstr(body, "ACCT-SECRET"),
+        "text 3 is offered the doctor repair: %s", body);
     free(body);
     free(hdr);
+    put(HUB_DOCTOR_LOG, "2026-12-13T21:00:00Z mode mode text3 changed to 3; copy kept as preferences.modetext3.bak\n");
+    get_diag("", &body, &hdr);
+    CHECK(strstr(body, "\"doctor\":[\"2026-12-13T21:00:00Z mode mode text3 changed to 3; copy kept as preferences.modetext3.bak\"]"),
+        "the doctor's changes are shown: %s", body);
+    free(body);
+    free(hdr);
+    unlink(HUB_DOCTOR_LOG);
+    /* The doctor repair restarts the hub and changes no file itself. */
+    unlink(TEST_REBOOT_MARKER);
+    post_diag(REPAIR_OK, &body, &hdr);
+    CHECK(strstr(hdr, "200 OK") && strstr(body, "\"doctor\":true") && file_exists(TEST_REBOOT_MARKER) &&
+        file_has(ACCOUNT_PREFERENCES_FILE, "{\"accountId\":\"ACCT-SECRET-123\",\"mode\":\"3\"}"),
+        "doctor repair: %s %s", hdr, body);
+    free(body);
+    free(hdr);
+    unlink(TEST_REBOOT_MARKER);
 
     /* Without confirm, or with anything but true, nothing changes. */
     mode2_state();
@@ -716,27 +739,53 @@ static void test_route_repair_hub_setup(void) {
     stub_blocker = 1;
     expect_untouched(PREFS_MODE2, "blocker off");
 
-    /* Every other shape of the file is refused untouched. */
+    /* Shapes no rule reaches, on a hub whose other records are sound, are
+       refused untouched. The hub doctor's shapes (Sprint 3) restart the hub
+       and change no file here: the boot does the repair, with its copies. */
     {
-        static const char *const others[] = {
+        static const char *const refused[] = {
             "{\"accountId\":\"A\",\"mode\":3,\"remoteId\":1}\n",
             "{\"accountId\":\"A\",\"mode\":\"2\",\"remoteId\":1}\n",
+            "{\"mode\":2.0}\n",
+            "not json at all\n",
+        };
+        static const char *const doctor[] = {
             "{\"accountId\":\"A\",\"mode\":1,\"remoteId\":1}\n",
             "{\"accountId\":\"A\",\"mode\":0}\n",
             "{\"accountId\":\"A\",\"mode\":4}\n",
             "{\"accountId\":\"A\"}\n",
-            "{\"mode\":2.0}\n",
-            "not json at all\n",
         };
         size_t i;
-        for (i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
-            put(ACCOUNT_PREFERENCES_FILE, others[i]);
+        write_good_state();
+        for (i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+            put(ACCOUNT_PREFERENCES_FILE, refused[i]);
             post_diag(REPAIR_OK, &body, &hdr);
-            CHECK(strstr(hdr, "409 Conflict") && strstr(body, "\"ok\":false"), "refused: %s -> %s %s", others[i], hdr, body);
+            CHECK(strstr(hdr, "409 Conflict") && strstr(body, "\"ok\":false"), "refused: %s -> %s %s", refused[i], hdr, body);
             free(body);
             free(hdr);
-            expect_untouched(others[i], others[i]);
+            expect_untouched(refused[i], refused[i]);
         }
+        for (i = 0; i < sizeof(doctor) / sizeof(doctor[0]); i++) {
+            put(ACCOUNT_PREFERENCES_FILE, doctor[i]);
+            unlink(TEST_REBOOT_MARKER);
+            post_diag(REPAIR_OK, &body, &hdr);
+            CHECK(strstr(hdr, "200 OK") && strstr(body, "\"doctor\":true") && file_exists(TEST_REBOOT_MARKER),
+                "doctor shape restarts: %s -> %s %s", doctor[i], hdr, body);
+            CHECK(file_has(ACCOUNT_PREFERENCES_FILE, doctor[i]) && !file_exists(MODE2_BAK),
+                "doctor shape: no file changed by the route: %s", doctor[i]);
+            free(body);
+            free(hdr);
+            unlink(TEST_REBOOT_MARKER);
+        }
+        stub_blocker = 0;
+        put(ACCOUNT_PREFERENCES_FILE, doctor[0]);
+        post_diag(REPAIR_OK, &body, &hdr);
+        CHECK(strstr(hdr, "409 Conflict") && strstr(body, "cloud blocker is off"), "doctor shape, blocker off: %s", body);
+        free(body);
+        free(hdr);
+        expect_untouched(doctor[0], "doctor shape, blocker off");
+        stub_blocker = 1;
+        mode2_state();
     }
     unlink(ACCOUNT_PREFERENCES_FILE);
     post_diag(REPAIR_OK, &body, &hdr);
@@ -793,18 +842,35 @@ static void test_route_repair_hub_setup(void) {
     CHECK(file_exists(TEST_REBOOT_MARKER), "the hub is restarted");
     CHECK(!file_exists(ACCOUNT_PREFERENCES_FILE ".new") && !file_exists(MODE2_BAK ".new"), "no temporary file is left");
 
-    /* After the repair the check reads mode 3, and a second request has nothing to do. */
+    /* After the repair the check reads mode 3. Context and the setup flag
+       are seeded by the boot that follows; this hub never restarts, so what
+       is left is the doctor's seed rule alone, which only restarts. */
     unlink(TEST_REBOOT_MARKER);
     get_diag("", &body, &hdr);
-    CHECK(strstr(body, "\"mode\":\"number3\"") && !strstr(body, "\"repair\""), "after the repair: %s", body);
+    CHECK(strstr(body, "\"mode\":\"number3\"") && strstr(body, "\"rules\":[\"seed\"]"), "after the repair: %s", body);
     free(body);
     free(hdr);
     post_diag(REPAIR_OK, &body, &hdr);
-    CHECK(strstr(hdr, "409 Conflict") && strstr(body, "not the number 2"), "a second repair: %s %s", hdr, body);
+    CHECK(strstr(hdr, "200 OK") && strstr(body, "\"doctor\":true"), "a second repair only restarts: %s %s", hdr, body);
     free(body);
     free(hdr);
-    CHECK(!file_exists(TEST_REBOOT_MARKER), "a second request does not restart the hub again");
-    CHECK(file_has(MODE2_BAK, PREFS_MODE2) && !file_exists(MODE2_BAK_OLD), "a refused repair keeps the copy and makes no second one");
+    CHECK(file_has(MODE2_BAK, PREFS_MODE2) && !file_exists(MODE2_BAK_OLD), "a second request keeps the copy and makes no second one");
+    unlink(TEST_REBOOT_MARKER);
+    /* Seeded, a second request has nothing to do. */
+    put(ACCOUNT_STATEDIGEST_FILE, "{\"mode\":3,\"accountId\":\"ACCT-SECRET-123\",\"discoveryServer\":\"https://svcs.myharmony.com/Discovery/Discovery.svc\",\"isSetupComplete\":true}");
+    put(RESOURCES_DIR "/Context.json", "{\"SetupSession\":{\"Type\":0}}");
+    put(RESOURCES_DIR "/index.json", "{\"DeviceList\":\"x\",\"Context\":\"y\"}");
+    get_diag("", &body, &hdr);
+    CHECK(!strstr(body, "\"repair\""), "a seeded hub offers no repair: %s", body);
+    free(body);
+    free(hdr);
+    post_diag(REPAIR_OK, &body, &hdr);
+    CHECK(strstr(hdr, "409 Conflict") && strstr(body, "nothing the hub can repair"), "a sound hub: %s %s", hdr, body);
+    free(body);
+    free(hdr);
+    CHECK(!file_exists(TEST_REBOOT_MARKER), "a sound hub is not restarted");
+    unlink(RESOURCES_DIR "/Context.json");
+    put(RESOURCES_DIR "/index.json", "{\"DeviceList\":\"x\"}");
 
     /* A restored mode 2 file: the first copy moves aside instead of being overwritten. */
     put(ACCOUNT_PREFERENCES_FILE, "{\"accountId\":\"B\",\"mode\":2,\"name\":\"Second\"}\n");

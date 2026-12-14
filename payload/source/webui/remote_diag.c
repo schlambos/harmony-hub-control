@@ -387,6 +387,8 @@ int rdiag_line_wanted(const char *line) {
 void rdiag_static_init(struct rdiag_static *s) {
     memset(s, 0, sizeof(*s));
     s->mode = RDIAG_MODE_UNSEEN;
+    s->mode_number = -1;
+    s->remote_id = RDIAG_UNKNOWN;
     s->account_id = RDIAG_UNKNOWN;
     s->discovery = RDIAG_DISCOVERY_UNSEEN;
     s->setup_complete = RDIAG_UNKNOWN;
@@ -491,8 +493,49 @@ void rdiag_prefs_parse(const char *text, struct rdiag_static *s) {
     }
     s->prefs_read = 1;
     s->mode = rd_mode_of(text);
+    {
+        char v[32];
+        s->mode_number = -1;
+        if (rd_top_value(text, "mode", v, sizeof(v)) == 'n' && isdigit((unsigned char)v[0]) && v[1] == 0)
+            s->mode_number = v[0] - '0';
+    }
     s->account_id = rd_has_value(text, "accountId") ? RDIAG_YES : RDIAG_NO;
     s->discovery = rd_discovery_of(text);
+    {
+        /* The doctor's account rule needs a positive whole remoteId (a
+           number, or its text, which the #172 rule turns into one). */
+        char v[32];
+        int kind = rd_top_value(text, "remoteId", v, sizeof(v));
+        size_t i;
+        int digits = (kind == 'n' || kind == 's') && v[0] && v[0] != '0';
+        for (i = 0; digits && v[i]; i++)
+            if (!isdigit((unsigned char)v[i])) digits = 0;
+        s->remote_id = digits ? RDIAG_YES : RDIAG_NO;
+    }
+}
+
+int rdiag_doctor_rules(const struct rdiag_static *s) {
+    int r = 0, account;
+    if (!s || !s->prefs_read) return 0;
+    account = s->account_id == RDIAG_YES;
+    if (!account) {
+        if (s->remote_id == RDIAG_YES) {
+            r |= RDIAG_RULE_ACCOUNT;
+            account = 1;
+        } else {
+            r |= RDIAG_RULE_UNFIXABLE;
+        }
+    }
+    if (s->mode != RDIAG_MODE_NUMERIC_3) {
+        int fixable = s->mode == RDIAG_MODE_NUMERIC_2 || s->mode == RDIAG_MODE_STRING_3 ||
+            s->mode == RDIAG_MODE_UNSET ||
+            (s->mode == RDIAG_MODE_OTHER && (s->mode_number == 0 || s->mode_number == 1 || s->mode_number == 4));
+        r |= fixable && account ? RDIAG_RULE_MODE : RDIAG_RULE_UNFIXABLE;
+    }
+    if (s->context_present && s->setup_session_type0 == RDIAG_NO) r |= RDIAG_RULE_SESSION;
+    if (!s->context_present || (s->digest_read && s->setup_complete != RDIAG_YES)) r |= RDIAG_RULE_SEED;
+    if (s->context_present && !s->context_indexed) r |= RDIAG_RULE_UNFIXABLE;
+    return r;
 }
 
 void rdiag_digest_parse(const char *text, struct rdiag_static *s) {
@@ -934,9 +977,15 @@ static int rd_account_problems(int mode, int account, int discovery, struct rd_d
     return n;
 }
 
+/* #380: a remote compares the digest with the account and discovery server it
+   was set up with. Its own firmware takes this hub's setup on charger power:
+   about 5 seconds after power arrives it asks the hub for its setup
+   (autoProvisionFromHub) and, when it differs, adopts it with no cloud. That
+   clears the conflict without erasing anything a reset would, so it comes
+   first; a factory reset only if it fails. */
 static void rd_finish_conflict(struct rdiag_verdict *v, struct rd_dwriter *d) {
     rd_set_verdict(v, RDIAG_V_ACCOUNT_CONFLICT, "The remote and the hub disagree about the account");
-    rd_dw_add(d, " A remote with a screen refuses a hub that does not match what it was set up with, and shows \"An account conflict between your Harmony Remote and hub has been detected.\" Factory reset the remote: hold Off and Menu together for about 20 seconds until the reset screen, restart it with the 15 second Off hold, pair it again, then set it on the charger.");
+    rd_dw_add(d, " A remote with a screen that was set up with another hub or account shows \"An account conflict between your Harmony Remote and hub has been detected.\" Lift the remote off its charging cradle, wait 5 seconds, and set it back on, close to the hub: about 5 seconds after it feels power it takes this hub's setup and syncs. Only if it still shows the conflict after a few minutes, factory reset the remote (hold Off and Menu for about 20 seconds), pair it again, and set it on the cradle.");
 }
 
 void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
@@ -963,23 +1012,37 @@ void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
     }
 
     /* The hub's saved state first: nothing the remote does helps until it is right. */
-    if (rd_static_problems(s, &d)) {
+    if (rd_static_problems(s, &d) || (s->prefs_read && s->account_id == RDIAG_NO)) {
+        int rules = rdiag_doctor_rules(s);
         rd_set_verdict(v, RDIAG_V_HUB_STATE_INVALID, "The hub's saved setup is not valid");
-        /* #278: mode 2 is the one cause the hub can repair itself. Its own
-           setup never seeded, so a remote pairs and never syncs. */
-        if (s->prefs_read && s->mode == RDIAG_MODE_NUMERIC_2) {
-            if (s->cloud_blocker == RDIAG_YES) {
-                v->repair = RDIAG_REPAIR_MODE2;
-                rd_dw_add(&d, " Repair hub setup saves a copy of the hub's setup file as preferences.mode2.bak, changes the mode from 2 to 3 and restarts the hub once. Your account, remotes, devices and activities are not changed.");
-                return;
-            }
+        if (s->prefs_read && s->account_id == RDIAG_NO)
+            rd_dw_add(&d, "%sThe hub has no account id, and a remote builds every sync request from it.", d.len ? " " : "");
+        if (rules && !(rules & RDIAG_RULE_UNFIXABLE)) {
+            /* The same rules the hub runs at every boot (the hub doctor). */
             if (s->cloud_blocker == RDIAG_NO) {
-                v->repair = RDIAG_REPAIR_MODE2_BLOCKER_OFF;
+                v->repair = s->mode == RDIAG_MODE_NUMERIC_2 && (rules & ~RDIAG_RULE_SEED) == RDIAG_RULE_MODE
+                    ? RDIAG_REPAIR_MODE2_BLOCKER_OFF : RDIAG_REPAIR_DOCTOR_BLOCKER_OFF;
                 rd_dw_add(&d, " Turn the cloud blocker on in Settings, System first: with it off, mode 3 would make the hub try Logitech's servers. Then run this check again to repair the hub's setup.");
                 return;
             }
+            if (s->cloud_blocker == RDIAG_YES) {
+                /* #278: mode 2 alone keeps its own repair and wording. */
+                if (s->mode == RDIAG_MODE_NUMERIC_2 && (rules & ~RDIAG_RULE_SEED) == RDIAG_RULE_MODE) {
+                    v->repair = RDIAG_REPAIR_MODE2;
+                    rd_dw_add(&d, " Repair hub setup saves a copy of the hub's setup file as preferences.mode2.bak, changes the mode from 2 to 3 and restarts the hub once. Your account, remotes, devices and activities are not changed.");
+                    return;
+                }
+                v->repair = RDIAG_REPAIR_DOCTOR;
+                rd_dw_add(&d, " Repair hub setup restarts the hub once, and as it starts the hub fixes this itself:");
+                if (rules & RDIAG_RULE_ACCOUNT) rd_dw_add(&d, " it gives the hub its local account id (copy kept as preferences.account.bak);");
+                if (rules & RDIAG_RULE_MODE) rd_dw_add(&d, " it sets the mode to the number 3 (copy kept as preferences.mode<old>.bak);");
+                if (rules & RDIAG_RULE_SESSION) rd_dw_add(&d, " it closes the setup session (copy kept as Context.json.doctor.bak);");
+                if (rules & RDIAG_RULE_SEED) rd_dw_add(&d, " it adds the setup records a remote needs;");
+                rd_dw_add(&d, " Your remotes, devices and activities are not changed. Then set the remote on its cradle.");
+                return;
+            }
         }
-        rd_dw_add(&d, " Attach this report to the GitHub issue: the hub's saved setup needs repair before a remote can finish setting up.");
+        rd_dw_add(&d, " Attach this report to the GitHub issue: the hub's saved setup needs repair before a remote can finish setting up. Do not factory reset the remote for this: the problem is on the hub.");
         return;
     }
 
@@ -1005,10 +1068,10 @@ void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
             return;
         }
     }
-    if (rd_account_problems(RDIAG_MODE_UNSEEN, s->account_id, s->discovery, &d)) {
-        rd_finish_conflict(v, &d);
-        return;
-    }
+    /* A custom or missing discovery server in the hub's own file is not a
+       conflict by itself: a remote takes the hub's address when it is set up
+       from it. Only a digest the remote was sent shows a disagreement. A
+       missing account id is a hub fault, handled above. */
     d.len = 0;
     v->detail[0] = 0;
 
