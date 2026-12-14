@@ -11,6 +11,7 @@ struct sbuf {
 
 void chomp(char *s);
 int read_text(const char *path, char *out, size_t outlen);
+int file_has_text(const char *path, const char *needle);
 char *read_file_alloc(const char *path, size_t maxlen, size_t *outlen);
 int write_file_atomic_ex(const char *path, const char *data, size_t len,
                                 int append_newline, int file_mode);

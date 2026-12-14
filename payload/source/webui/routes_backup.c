@@ -10,6 +10,7 @@
 #include "routes_activities.h"
 #include "routes_bt.h"
 #include "routes_ir.h"
+#include "routes_tv_lan.h"
 #include "sysconfig.h"
 
 /* Activity time restrictions in backups; defined with their API further down. */
@@ -1491,6 +1492,11 @@ static void bundle_restore(const char *bundle, const struct import_opts *o, stru
        record, so every remote with a screen refuses the device. Rebuild what
        is missing now rather than at the next restart. */
     repair_engine_bt_pairing_records();
+    /* A restored setup can bring a network TV or a Bluetooth keyboard target
+       the hub did not have at boot: their services start now, not at the
+       next restart (docs/ARCHITECTURE.md, "What runs while the hub is idle"). */
+    start_setup_tv_services();
+    if (bt_keyboard_configured()) ensure_bt_keyboard_runtime();
     snprintf(r->msg, sizeof(r->msg), "Backup bundle imported. Reboot when ready if Wi-Fi settings changed.%s",
         forced ? CONFIG_READY_FORCED_NOTE : "");
     return;

@@ -623,6 +623,16 @@ USB_ETH_RESTART = (
     "if [ -x /data/codex/usb_eth_service.sh ] && grep '^ENABLED=1$' /data/codex/usb_eth.conf >/dev/null 2>&1; then "
     "/data/codex/usb_eth_service.sh restart >/dev/null 2>&1 & fi; "
 )
+# What the setup doesn't use doesn't run (docs/ARCHITECTURE.md, "What runs while
+# the hub is idle"): the Bluetooth text runtime is restarted only on a hub with
+# a keyboard target, the same three files init.sh's bt_keyboard_configured
+# reads. The two network TV services check their own setup: androidtv_service.sh
+# and webos_service.sh exit at once on a hub with no such TV.
+BTHID_KEYBOARD_START = (
+    "if [ -s /data/codex/bthid_target ] || [ -s /data/codex/bthid_profile ] || "
+    "tr ',' '\\n' 2>/dev/null < /data/codex/bt-devices.json | grep bdaddr >/dev/null 2>&1; then "
+    "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & fi; "
+)
 
 # Artifacts an upgrade must never replace unless explicitly supplied.
 UPGRADE_PROTECTED_PATHS = [
@@ -4742,9 +4752,10 @@ class Installer:
             "mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null || "
             "rm -f /cache/bin/bthid_keyboard.codex-new-link; "
             "/data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 & "
-            "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & "
+            + BTHID_KEYBOARD_START
             # codex_androidtv: kill the running copy; its service loop starts the new one.
-            "killall codex_androidtv 2>/dev/null || true; "
+            # On a hub with no such TV the script exits at once (so does webos_service.sh).
+            + "killall codex_androidtv 2>/dev/null || true; "
             "if [ -x /data/codex/androidtv_service.sh ]; then /data/codex/androidtv_service.sh >/dev/null 2>&1 & fi; "
             # codex_webos: kill the running copy; its service loop starts the new one.
             "killall codex_webos 2>/dev/null || true; "

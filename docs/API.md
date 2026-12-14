@@ -615,7 +615,11 @@ Melodious's own Home Assistant devices are not in this set: they are ordinary
 Android TV and Google TV sets the hub controls over the network. codex_androidtv
 (127.0.0.1:8095) keeps the TV connections; codex_webui relays these routes to
 it unchanged (`render_androidtv_proxy()`). Every answer is HTTP 200 with JSON, a
-refusal as `{"ok":false,"error":...}`; `503` means codex_androidtv isn't running.
+refusal as `{"ok":false,"error":...}`. codex_androidtv runs only on a hub that
+has a network TV: a route that needs it starts it first, and `503` means it
+could not be started. The one exception is `GET /api/androidtv/status` on a hub
+with no network TV, which answers `{"ok":true,"service":"idle","tvs":[]}`
+without starting it (`/api/webos/status` does the same for LG TVs).
 See [ANDROID_TV.md](ANDROID_TV.md).
 
 Every POST takes only a JSON request (`Content-Type: application/json`) whose
@@ -1258,8 +1262,11 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/bt-text" -Method Post -Body @{
 }
 ```
 
-The installer starts `/data/codex/bin/codex_bthid_keyboard` automatically
-and creates `/cache/bin/bthid_keyboard` as a friendly symlink. The runtime
+`/data/codex/bin/codex_bthid_keyboard` runs on a hub that has a Bluetooth
+keyboard target: it starts at boot and after an install when one is saved, and
+the moment one is paired or connected. `/cache/bin/bthid_keyboard` is a
+friendly symlink to it. On a hub with no target yet,
+`/api/bt-text-status` answers `"runtime":false,"state":"no_target"`. The runtime
 reads `/tmp/bthid_input`, sends exact press/release reports for ASCII
 text, and uses the paired target saved by the Bluetooth controls. Text the
 runtime refuses gives `400`.

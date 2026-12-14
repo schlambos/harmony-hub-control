@@ -2115,7 +2115,7 @@ int ensure_bt_address_connection(const char *label, const char *address, const c
     } else {
         read_bthid_profile(profile, sizeof(profile));
     }
-    ensure_bt_hid_control_runtime();
+    ensure_bt_keyboard_runtime();
     load_bt_link_key(address);
     if (bt_connection_active(address, connection, sizeof(connection))) {
         snprintf(command, sizeof(command), "hcitool dc '%s' 2>&1", address);

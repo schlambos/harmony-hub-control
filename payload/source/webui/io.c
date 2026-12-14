@@ -21,6 +21,32 @@ int read_text(const char *path, char *out, size_t outlen) {
     return (int)n;
 }
 
+/* Does the file contain needle? Read in 4 KB blocks, carrying the last
+   strlen(needle)-1 bytes over, so the file's size never matters: the setup
+   checks below run on DeviceList.json, which is one line of up to a megabyte,
+   at start-up on a 32 MB hub. 0 for a missing file or a needle over 63 bytes. */
+int file_has_text(const char *path, const char *needle) {
+    char buf[4096 + 64];
+    size_t need = needle ? strlen(needle) : 0, keep = 0, got;
+    int found = 0;
+    FILE *f;
+    if (need == 0 || need >= 64) return 0;
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    while (!found && (got = fread(buf + keep, 1, 4096, f)) > 0) {
+        size_t total = keep + got, i;
+        /* A NUL in the file would end strstr early: it cannot be part of a
+           match, so it becomes a byte that isn't either. */
+        for (i = keep; i < total; i++) if (buf[i] == 0) buf[i] = '\n';
+        buf[total] = 0;
+        found = strstr(buf, needle) != NULL;
+        keep = total < need - 1 ? total : need - 1;
+        memmove(buf, buf + total - keep, keep);
+    }
+    fclose(f);
+    return found;
+}
+
 char *read_file_alloc(const char *path, size_t maxlen, size_t *outlen) {
     FILE *f = fopen(path, "rb");
     char *buf;

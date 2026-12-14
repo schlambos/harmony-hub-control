@@ -58,6 +58,9 @@ flash-writers|python3 tools/ci/check_flash_writers.py
 base64-ubsan|cc -std=gnu99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I payload/source -I payload/source/webui -o $LOGS/test_base64 tools/webui-security-test/test_base64.c payload/source/webui/auth.c payload/source/webui/http.c payload/source/webui/io.c payload/source/webui/json.c tools/fuzz/fuzz_stubs.c && $LOGS/test_base64
 python-floor|python3 tools/ci/check_python_floor.py
 payload-budget|python3 tools/ci/check_payload_budget.py
+idle-budget|python3 tools/ci/check_idle_budget.py
+idle-budget-test|python3 -m unittest tools/ci/test_idle_budget.py
+setup-gates|python3 -m unittest tools/ci/test_setup_gates.py
 gateway-assets|PYTHONPATH=web-gateway python3 -m unittest discover -s web-gateway/tests -p test_webui_overlays.py
 activity-ui-model|node tools/activity_ui_model_smoke.mjs
 installer-contract|python3 tools/ci/unittest_except.py tools/installer_contract_smoke.py $INSTALLER_SKIP

@@ -106,7 +106,24 @@ if [ -x /data/codex/bin/busybox-extra ]; then
     { rotate_log; echo "$(date) busybox-extra --install failed; no extra commands this boot" >> "$LOG"; }
 fi
 
-if [ -x /data/codex/bin/codex_bt_pair_agent ]; then
+# What the setup doesn't use doesn't run (docs/ARCHITECTURE.md, "What runs
+# while the hub is idle"): a 32 MB hub idles with a few MB to spare, and the
+# Bluetooth keyboard helpers and the two network TV services are only any use
+# to a hub that has such a device. Each still starts the moment the web app
+# pairs or adds one (codex_webui), with no restart.
+#
+# A Bluetooth target of the hub's keyboard: saved in the web app
+# (bt-devices.json), or the last one paired or picked (bthid_target,
+# bthid_profile). bt-devices.json is one long line: tr splits it so grep never
+# holds the whole file.
+bt_keyboard_configured() {
+  [ -s /data/codex/bthid_target ] && return 0
+  [ -s /data/codex/bthid_profile ] && return 0
+  [ -f /data/codex/bt-devices.json ] || return 1
+  tr ',' '\n' < /data/codex/bt-devices.json | grep bdaddr >/dev/null 2>&1
+}
+
+if [ -x /data/codex/bin/codex_bt_pair_agent ] && bt_keyboard_configured; then
   bt_hid_running() {
     BT_HID_PID=$(cat /var/run/codex-bt-hid-control.pid 2>/dev/null)
     [ -n "$BT_HID_PID" ] && kill -0 "$BT_HID_PID" 2>/dev/null &&
@@ -152,20 +169,24 @@ if [ -x /data/codex/bin/codex_bthid_keyboard ]; then
   ln -s /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard.codex-new-link 2>/dev/null &&
     mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null ||
     rm -f /cache/bin/bthid_keyboard.codex-new-link
-  BTHID_PID=$(cat /var/run/codex-bthid-keyboard.pid 2>/dev/null)
-  if [ -z "$BTHID_PID" ] || ! kill -0 "$BTHID_PID" 2>/dev/null; then
-    rm -f /var/run/codex-bthid-keyboard.pid
-    /data/codex/bin/codex_bthid_keyboard >> "$LOG" 2>&1 &
+  if bt_keyboard_configured; then
+    BTHID_PID=$(cat /var/run/codex-bthid-keyboard.pid 2>/dev/null)
+    if [ -z "$BTHID_PID" ] || ! kill -0 "$BTHID_PID" 2>/dev/null; then
+      rm -f /var/run/codex-bthid-keyboard.pid
+      /data/codex/bin/codex_bthid_keyboard >> "$LOG" 2>&1 &
+    fi
   fi
 fi
 
 if [ -x /data/codex/androidtv_service.sh ]; then
-  # Network Android/Google TVs: keeps codex_androidtv running (one copy, respawned).
+  # Network Android/Google TVs: keeps codex_androidtv running (one copy,
+  # respawned). The script exits at once on a hub with no such TV.
   /data/codex/androidtv_service.sh >/dev/null 2>&1 &
 fi
 
 if [ -x /data/codex/webos_service.sh ]; then
-  # Native LG webOS TVs: keeps codex_webos running (one copy, respawned).
+  # Native LG webOS TVs: keeps codex_webos running (one copy, respawned). The
+  # script exits at once on a hub with no such TV.
   /data/codex/webos_service.sh >/dev/null 2>&1 &
 fi
 
@@ -188,9 +209,21 @@ fi
 # codex_webui publishes into RAM), the one-off fold of the old flash logs on
 # the first boot after an update, and then a batched error flush every five
 # minutes. Nothing here runs on an IR send or a state poll.
+#
+# The five-minute flush rides on recovery_ap.sh's monitor loop, which is
+# awake every second anyway: one resident shell and one sleep instead of two
+# of each (about 680 kB of RAM). Each flush is the same codex_breadcrumb.sh
+# flush, cap and fail-closed rule included (#575). A hub whose recovery
+# monitor isn't running, or is an older one without the flush, keeps the
+# breadcrumb's own loop.
 if [ -x /data/codex/codex_breadcrumb.sh ]; then
   /data/codex/codex_breadcrumb.sh boot >/dev/null 2>&1 &
-  /data/codex/codex_breadcrumb.sh loop >/dev/null 2>&1 &
+  if [ -f /var/run/codex-recovery-monitor.pid ] &&
+    grep 'codex_breadcrumb.sh flush' /data/codex/recovery_ap.sh >/dev/null 2>&1; then
+    :
+  else
+    /data/codex/codex_breadcrumb.sh loop >/dev/null 2>&1 &
+  fi
 fi
 
 echo "$(date) codex init done" >> "$LOG"

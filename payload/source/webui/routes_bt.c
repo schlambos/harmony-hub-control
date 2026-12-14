@@ -965,6 +965,61 @@ void ensure_bt_hid_control_runtime(void) {
         reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
 }
 
+/* The Bluetooth keyboard helpers (the HID control daemon above and the text
+   runtime below) run only on a hub that has a keyboard target, and start the
+   moment one is paired or connected: see docs/ARCHITECTURE.md, "What runs
+   while the hub is idle". The same three files init.sh's
+   bt_keyboard_configured reads: the target and profile the last pairing or
+   pick saved, and a device saved in the web app. */
+static int file_not_empty(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+int bt_keyboard_configured(void) {
+    return file_not_empty(BT_TARGET_FILE) || file_not_empty(BT_PROFILE_FILE) ||
+        file_has_text(BT_DEVICE_STORE, "\"bdaddr\":");
+}
+
+static int bthid_status_runtime_alive(const char *raw);
+
+/* The text runtime (codex_bthid_keyboard: /api/bt-text and saved scripts)
+   and its friendly link. One copy: a running one is left alone, and costs
+   this call nothing (it is on the connect path). The link is init.sh's to
+   keep (temp + rename at every boot); it is only made here when missing, so
+   a connect never writes flash. */
+void start_bthid_keyboard_runtime(void) {
+    char status[1024];
+    pid_t pid;
+    if (access(BTHID_KEYBOARD_BIN, X_OK) != 0) return;
+    if (read_text(BT_TEXT_STATUS, status, sizeof(status)) > 0 &&
+        bthid_status_runtime_alive(status)) return;
+    pid = fork();
+    if (pid == 0) {
+        int i;
+        setsid();
+        /* Called from request children too now: the runtime must not keep
+           the web app's connection open. */
+        for (i = 3; i < 256; i++) close(i);
+        execl("/bin/sh", "sh", "-c",
+              "mkdir -p /cache/bin; "
+              "[ -e /cache/bin/bthid_keyboard ] || "
+              "ln -s " BTHID_KEYBOARD_BIN " /cache/bin/bthid_keyboard; "
+              "if ! ps | grep '[c]odex_bthid_keyboard' >/dev/null 2>&1; then "
+              BTHID_KEYBOARD_BIN " </dev/null >> " BTHID_KEYBOARD_LOG " 2>&1 & "
+              "fi",
+              (char *)NULL);
+        _exit(127);
+    }
+}
+
+/* Both helpers, for the paths that are about to use a keyboard target:
+   pairing, connecting, and start-up on a hub that has one. */
+void ensure_bt_keyboard_runtime(void) {
+    ensure_bt_hid_control_runtime();
+    start_bthid_keyboard_runtime();
+}
+
 int load_bt_link_key(const char *bdaddr) {
     char cmd[256], reply[512];
     if (!safe_bt_addr(bdaddr) ||
@@ -1788,8 +1843,20 @@ static int write_bt_text_fifo(const char *text, char *err, size_t errlen) {
     target[0] = 0;
     if (read_text(BT_TEXT_STATUS, status, sizeof(status)) <= 0 ||
         !bthid_status_runtime_alive(status)) {
-        snprintf(err, errlen, "Bluetooth text runtime is not running");
-        return -1;
+        /* The runtime is not started at boot on a hub that had no keyboard
+           target then. Text is being sent now, so start it and give it up to
+           3 s to write its status before answering. */
+        int attempt;
+        start_bthid_keyboard_runtime();
+        for (attempt = 0; attempt < 12; attempt++) {
+            usleep(250000);
+            if (read_text(BT_TEXT_STATUS, status, sizeof(status)) > 0 &&
+                bthid_status_runtime_alive(status)) break;
+        }
+        if (attempt == 12) {
+            snprintf(err, errlen, "Bluetooth text runtime is not running");
+            return -1;
+        }
     }
     json_string(status, "state", state, sizeof(state));
     json_string(status, "target", target, sizeof(target));
@@ -2073,6 +2140,13 @@ void render_bluetooth_text_status_json(int fd) {
             write_bthid_missing_status(f, "stale", "Bluetooth FIFO runtime status is stale; restart bthid_keyboard",
                 json_int(raw, "sent", 0), json_int(raw, "skipped", 0));
         }
+    } else if (!bt_keyboard_configured()) {
+        /* Not an error: the runtime only runs on a hub that has a keyboard
+           target, and this one has none yet. The same state the idle runtime
+           used to report, so the apps show what they always did. */
+        write_bthid_missing_status(f, "no_target",
+            "No Bluetooth keyboard target is set up on this hub yet. "
+            "The typing helper starts when one is paired or connected.", 0, 0);
     } else {
         write_bthid_missing_status(f, "missing", "Bluetooth FIFO runtime is not running", 0, 0);
     }
@@ -2162,7 +2236,9 @@ void render_bluetooth_call_json(int fd, const struct request *req) {
             esc_name);
         reply[0] = 0;
         command_rc = run_cmd_timed(cmd, reply, sizeof(reply), BT_CMD_TIMEOUT_MS);
-        ensure_bt_hid_control_runtime();
+        /* A hub with no keyboard target yet started neither helper at boot:
+           pairing is what starts them, with no restart. */
+        ensure_bt_keyboard_runtime();
         snprintf(params, sizeof(params), "{\"type\":\"%s\"}", type);
         profile_reply[0] = 0;
         if (command_rc == 0) {
@@ -2343,7 +2419,7 @@ void render_bluetooth_call_json(int fd, const struct request *req) {
             return;
         }
         if (strcmp(action, "connect") == 0) {
-            ensure_bt_hid_control_runtime();
+            ensure_bt_keyboard_runtime();
             load_bt_link_key(bdaddr);
             if (bt_connection_active(bdaddr, connection_raw,
                     sizeof(connection_raw)) &&

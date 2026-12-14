@@ -453,23 +453,6 @@ static void handle_sigchld(int signo) {
     reap_children();
 }
 
-static void start_bthid_keyboard_runtime(void) {
-    pid_t pid;
-    if (access("/data/codex/bin/codex_bthid_keyboard", X_OK) != 0) return;
-    pid = fork();
-    if (pid == 0) {
-        setsid();
-        execl("/bin/sh", "sh", "-c",
-              "mkdir -p /cache/bin; "
-              "ln -sf /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard; "
-              "if ! ps | grep '[c]odex_bthid_keyboard' >/dev/null 2>&1; then "
-              "/data/codex/bin/codex_bthid_keyboard </dev/null >> " BTHID_KEYBOARD_LOG " 2>&1 & "
-              "fi",
-              (char *)NULL);
-        _exit(127);
-    }
-}
-
 static int touch_probe_listen(unsigned short port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     struct sockaddr_in addr;
@@ -544,8 +527,11 @@ int main(int argc, char **argv) {
     sa.sa_flags = SA_RESTART;
     sigaction(SIGCHLD, &sa, NULL);
     publish_melodious_version();
-    ensure_bt_hid_control_runtime();
-    start_bthid_keyboard_runtime();
+    /* The Bluetooth keyboard helpers are only any use to a hub that has a
+       keyboard target, and a 32 MB hub idles with a few MB to spare: without
+       one they stay off until pairing or connecting starts them
+       (routes_bt.c; docs/ARCHITECTURE.md, "What runs while the hub is idle"). */
+    if (bt_keyboard_configured()) ensure_bt_keyboard_runtime();
     /* #308: a device whose pairing the engine never recorded is refused by
        every remote with a screen. Rebuild the records that are missing. */
     repair_engine_bt_pairing_records();

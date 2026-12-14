@@ -150,6 +150,16 @@ Melodious supports: 32 MB of RAM and Hub 1's flash filled to 106 KB free.
 It fails a change that makes that update impossible, naming the files that
 grew most, and otherwise prints how much the payload may still grow.
 
+`idle-budget` (`tools/ci/check_idle_budget.py`) reads every place that starts
+a Melodious program on the hub: `init.sh`, the restart step of the three
+installers, and `codex_webui`'s start-up. It fails when one of them starts a
+program the check does not declare, when a program that only some setups use
+is started without its setup gate, or when the always-on programs' measured
+RSS passes the stated budget. The table it guards is in
+[ARCHITECTURE.md](ARCHITECTURE.md#what-runs-while-the-hub-is-idle).
+`idle-budget-test` makes each of those changes in memory and expects the
+check to name it.
+
 `sh tools/ci/run_suites.sh gateway-assets` checks that the gateway's
 `ui/assets.json` matches the served module graph and that overlays export
 the names those modules import. It uses the Python standard library, so
