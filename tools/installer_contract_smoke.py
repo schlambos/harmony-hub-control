@@ -355,6 +355,26 @@ class FakeHub:
         if c == "id; uname -a":
             return 0, "uid=0(root) gid=0(root)\nLinux harmony-fake 3.10.14-codex #1 MIPS\n", ""
 
+        # #575: the installer's first hub command trims an oversized
+        # last-boot.log before anything is measured. Accept it and model
+        # the recovery: an oversized file is cut to the newest 32 KB
+        # (whole lines) and the flash comes back.
+        if c == INST.TRIM_BREADCRUMB_COMMAND:
+            entry = self.fs.get(INST.BREADCRUMB_LOG)
+            if not entry or len(entry["data"]) <= 32768:
+                return 0, "", ""
+            before = len(entry["data"])
+            kept = entry["data"][-32768:]
+            nl = kept.find(b"\n")
+            if nl != -1:
+                kept = kept[nl + 1:]
+            freed = max(entry.get("flash", before) - len(kept), 0)
+            entry["data"] = kept
+            entry["flash"] = len(kept)
+            self.available_bytes += freed
+            freed_kb = (before - len(kept) + 1023) // 1024
+            return 0, f"freed {freed_kb} KB from an oversized log ({INST.BREADCRUMB_LOG})\n", ""
+
         if c == INST.MELODIOUS_OFF_CHECK_CMD:
             is_off = INST.MELODIOUS_OFF_MARKER in self.fs or INST.LEGACY_MELODIOUS_OFF_MARKER in self.fs
             return 0, "off\n" if is_off else "", ""
@@ -7046,6 +7066,10 @@ foreach ($v in "FlashMarginBytes", "FlashMarginPercent", "FlashSettleReads", "Fl
     if (-not $m.Success) { Write-Error "install_webui.ps1 has no `$$v"; exit 1 }
     Set-Variable -Name $v -Value (Invoke-Expression $m.Groups[1].Value) -Scope Script
 }
+# #575: the installer's first hub command, exactly as shipped.
+$m = [regex]::Match($text, "(?s)\`$TrimBreadcrumbCommand = @'\r?\n(.*?)\r?\n'@")
+if (-not $m.Success) { Write-Error "install_webui.ps1 has no `$TrimBreadcrumbCommand"; exit 1 }
+$TrimBreadcrumbCommand = $m.Groups[1].Value
 $Stage = "/var/volatile/codex-install-fake01"
 
 # Everything around them: a fake hub whose flash behaves as Hub 1's real
@@ -7068,6 +7092,11 @@ function Remove-PruneToOne() {
 function Invoke-RemoteRc($Command, $InputBytes, $Timeout) {
     $c = [string]$Command
     $ok = @{ Code = 0; Out = ""; Err = "" }
+    if ($c -eq $TrimBreadcrumbCommand) {
+        # #575: the installer's first hub command trims an oversized
+        # last-boot.log; no fake hub state carries one, so it is a no-op.
+        return $ok
+    }
     if ($c.StartsWith("killall ")) {
         $Hub.Events.Add("killall " + $c.Split(' ')[1]) | Out-Null
         $m = [regex]::Match($c, "until cp /dev/null (\S+) 2>/dev/null")

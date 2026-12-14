@@ -204,6 +204,42 @@ wiring_cleanup_temps() {
         "$R/data/codex/repair_remote_maps.codex-new"
 }
 
+# #575: trim an oversized /data/codex/last-boot.log. rc1's breadcrumb never
+# trimmed, so hubs updating from it arrive with a multi-MB log that filled
+# /data; the hub measures "almost no flash" while most of it is this junk.
+# Runs as the first thing status does on the hub (the desktop update's first
+# hub command) and before apply's flash preflight. Memory is bounded by the
+# cap, never by the file (two counting passes, no arrays: the whole file is
+# never held in memory); a completely full /data still recovers: when the
+# rewrite is refused, the kept tail is already in RAM, the oversized original
+# is removed (freeing the flash jffs2 would not give the rewrite) and only
+# the tail is written back. Echoes "flash_log_freed_kb N" when it freed
+# something.
+# Same command as TRIM_BREADCRUMB_COMMAND in install_webui.py and
+# $TrimBreadcrumbCommand in install_webui.ps1.
+trim_breadcrumb_log() {
+  f=$R/data/codex/last-boot.log
+  [ -f "$f" ] || return 0
+  n=$(size_of "$f")
+  case "$n" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$n" -le 32768 ] && return 0
+  t=$R/var/volatile/codex-breadcrumb.keep
+  awk -v max=32768 'FNR == NR { total += length($0) + 1; next }
+    { bytes = length($0) + 1; cum += bytes
+      if (!started && cum - bytes >= total - max) started = 1
+      if (started) print }' "$f" "$f" > "$t" 2>/dev/null || return 0
+  if ! cat "$t" > "$f" 2>/dev/null; then
+    [ "$n" -gt 262144 ] || { rm -f "$t"; return 0; }
+    rm -f "$f" || { rm -f "$t"; return 0; }
+    cat "$t" > "$f" 2>/dev/null || rm -f "$f"
+  fi
+  rm -f "$t"
+  m=$(size_of "$f")
+  case "$m" in ''|*[!0-9]*) m=0 ;; esac
+  [ "$n" -gt "$m" ] && echo "flash_log_freed_kb $(( (n - m + 1023) / 1024 ))"
+  return 0
+}
+
 # Whether the post-install wiring is in place: both Dropbear links point
 # at dropbearmulti and it is executable. init.sh starts SSH only when
 # /data/codex/bin/dropbear is executable, so "broken" here means no SSH
@@ -218,6 +254,10 @@ wiring_state() {
 }
 
 status() {
+  # #575 first: an oversized boot log is trimmed before anything is measured
+  # or swept, so a hub that rc1's log filled is repaired in the same command
+  # the app already runs first on every update.
+  trim_breadcrumb_log
   cleanup_stale_stages
   held=$(held_targets)
   for d in "$@"; do
@@ -548,6 +588,13 @@ apply() {
   fi
 
   cleanup_legacy "$S"
+
+  # #575: trim an oversized boot log before the flash preflight measures, so
+  # the update is judged on the hub's real flash and not on rc1's leftover
+  # junk (and a hub that has been rebooting every few minutes is repaired
+  # inside this one command).
+  _freed=$(trim_breadcrumb_log)
+  [ -n "$_freed" ] && say "STEP cleanup trimmed an oversized last-boot.log: ${_freed#flash_log_freed_kb } KB freed"
 
   # Flash preflight (#452), before anything is written: walk the plan one
   # file at a time with each old copy freed first (the least a step can
