@@ -9,7 +9,7 @@
    command's ⋮ edits or deletes it. The remote sends straight to the device,
    outside any activity. */
 
-import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveSwitch2Devices, saveWebOsDevices } from "../api.js";
+import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState, getHomeControlDevices, getPairing, getRemotes, getWebOsStatus, postApiForm, postHubForm, refreshWebOsTv, removeHomeControlDevice, restoreHomeControlDevice, saveActivity, saveAndroidTvDevices, saveDeviceKeys, saveDeviceScreen, saveDeviceScreenRows, saveSwitch2Devices, saveWebOsDevices, saveWiiDevices } from "../api.js";
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
@@ -42,6 +42,8 @@ import { createIrLab, labNote } from "./ir-lab.js";
 import { androidTvDeviceSet, androidTvIdOf, isAndroidTvDevice, strandedTvs, tvStatusText } from "./androidtv-model.js";
 import { controllerTypeLabel, isSwitch2Device, switch2ConfigOf, switch2DeviceSet, switch2IdOf } from "./switch2-model.js";
 import { openSwitch2Sheet } from "./switch2-sheet.js";
+import { isWiiDevice, wiiConfigOf, wiiDeviceSet, wiiIdOf } from "./wii-model.js";
+import { openWiiSheet } from "./wii-sheet.js";
 import { isWebOsDevice, webOsAppsFromTv, webOsConfigOf, webOsDeviceSet, webOsIdOf, webOsInputsFromTv, webOsStatusText } from "./webos-model.js";
 import { openWebOsSheet } from "./webos-sheet.js";
 import { tvInputsHint } from "./androidtv-inputs-model.js";
@@ -412,8 +414,8 @@ export function createDevicesView(section) {
     // Network TV, Switch 2 wake, hub Bluetooth keyboard and Home Assistant
     // commands are owned by their writers: no per-command Edit or Delete
     // (those go through the IR endpoints).
-    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWebOsDevice(device) &&
-      !isHubBtEntry(device.entry) && !isHaDevice(device);
+    const editable = !isAndroidTvDevice(device) && !isSwitch2Device(device) && !isWiiDevice(device) &&
+      !isWebOsDevice(device) && !isHubBtEntry(device.entry) && !isHaDevice(device);
     const list = device.commands
       .map((c, i) => ({ c, i }))
       .filter(({ c }) => !q || c.name.toLowerCase().includes(q));
@@ -474,8 +476,10 @@ export function createDevicesView(section) {
     const androidtv = isAndroidTvDevice(device);
     const webos = isWebOsDevice(device);
     const switch2 = isSwitch2Device(device);
+    const wii = isWiiDevice(device);
     const ha = isHaDevice(device);
     const s2cfg = switch2 ? switch2ConfigOf(device) : null;
+    const wiicfg = wii ? wiiConfigOf(device) : null;
     const webosCfg = webos ? webOsConfigOf(device) : null;
     const pairKind = pairingKindOf(device.entry);
     const androidTvLine = androidtv
@@ -484,7 +488,9 @@ export function createDevicesView(section) {
         ? `<div class="webos-status-bar"><p class="list-note androidtv-status" data-webos-status>LG webOS · ${escapeHtml(webOsStatusText(null, webosCfg))}</p><div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="webos-edit">${webosCfg?.paired ? "Pair / Edit" : "Pair with TV"}</button><button type="button" class="btn btn-text" data-act="webos-refresh">Refresh inputs &amp; apps</button></div></div>`
         : switch2
           ? `<p class="list-note s2-status">Switch 2 wake · ${escapeHtml(controllerTypeLabel(s2cfg?.pid))} · Wake only (2 s BLE beacon). Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
-          : pairKind
+          : wii
+            ? `<p class="list-note s2-status">Nintendo Wii · Bluetooth power · ${escapeHtml(wiicfg?.wiiMac || "no console MAC")} · The hub talks to the console like a paired Wii Remote — power works from standby once the hub is paired (red SYNC button).</p>`
+            : pairKind
             ? `<div class="webos-status-bar"><p class="list-note pairing-status" data-pairing-status>${escapeHtml(PAIRING_KINDS[pairKind].label)} · checking whether it's paired…</p>${PAIRING_KINDS[pairKind].canPair ? `<div class="webos-status-actions"><button type="button" class="btn btn-outlined" data-act="pair-again" aria-haspopup="dialog">Pair again…</button></div>` : ""}</div>`
             : "";
     const cmdTools = androidtv
@@ -495,7 +501,9 @@ export function createDevicesView(section) {
         ? `<p class="list-note">Commands are sent directly to your LG webOS TV over the LAN (Power On uses Wake-on-LAN when a MAC is configured).</p>`
         : switch2
           ? `<p class="list-note">Tap <strong>Wake</strong> below to send the 2-second Bluetooth wake burst. Power Off is a no-op — sleep is handled by TV HDMI-CEC standby or the console itself.</p>`
-          : ha
+          : wii
+            ? `<p class="list-note">Power commands go to the Wii over the hub's Bluetooth radio, the way a paired Wii Remote's power button does.</p>`
+            : ha
             ? `<p class="list-note">Commands for this device come from Home Assistant. Rename them there.</p>`
             : `<div class="cmd-tools">
               <button type="button" class="btn btn-outlined" data-act="learn" aria-haspopup="dialog">${icon("settings_remote_outlined", { size: 18 })}Learn a button</button>
@@ -832,6 +840,8 @@ export function createDevicesView(section) {
           await saveWebOsDevices(webOsDeviceSet(config, { remove: webOsIdOf(d) }));
         } else if (isSwitch2Device(d)) {
           await saveSwitch2Devices(switch2DeviceSet(config, { remove: switch2IdOf(d) }));
+        } else if (isWiiDevice(d)) {
+          await saveWiiDevices(wiiDeviceSet(config, { remove: wiiIdOf(d) }));
         } else if (isHubBtEntry(d.entry)) {
           // The writer owns it too; the saved Bluetooth target stays.
           await postApiForm("/api/bt-harmony-device", { deviceId: hubBtIdOf(d), publish: "0" });
@@ -1253,9 +1263,11 @@ export function createDevicesView(section) {
           track(
             isSwitch2Device(d)
               ? openSwitch2Sheet({ device: d })
-              : isWebOsDevice(d)
-                ? openWebOsSheet({ device: d })
-                : openDeviceSheet({ device: d }),
+              : isWiiDevice(d)
+                ? openWiiSheet({ device: d })
+                : isWebOsDevice(d)
+                  ? openWebOsSheet({ device: d })
+                  : openDeviceSheet({ device: d }),
             "[data-act='device-menu']",
           );
         }
@@ -1348,7 +1360,7 @@ export function createDevicesView(section) {
     }
     const menuBtn = event.target.closest("[data-cmd-menu]");
     if (menuBtn) {
-      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWebOsDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
+      if (isAndroidTvDevice(device) || isSwitch2Device(device) || isWiiDevice(device) || isWebOsDevice(device) || isHubBtEntry(device.entry) || isHaDevice(device)) return;
       const c = device.commands[Number(menuBtn.dataset.cmdMenu)];
       if (c) openCommandMenu(menuBtn, c);
       return;

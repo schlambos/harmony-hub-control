@@ -211,12 +211,15 @@ check_zig "OFFICIAL_ZIG" "$OFFICIAL_ZIG" "$OFFICIAL_ZIG_SHA256" "$OFFICIAL_ZIG_F
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_usbeth \
     payload/source/codex_usbeth.c
+  "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -Os -static -s "$PDR_LDFLAGS" \
+    -o build/output/codex_wii \
+    payload/source/codex_wii.c
   "$OFFICIAL_ZIG" cc -target mips-linux-musleabi -mcpu=mips32 -Os -static -s "$PDR_LDFLAGS" \
     -o build/output/codex_flash_free \
     payload/source/codex_flash_free.c
 )
 
-for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_flash_free; do
+for _zig_bin in codex_bt_pair_agent codex_bthid_keyboard codex_hal_ltcp codex_hbus codex_dhcpd codex_portal codex_usbeth codex_wii codex_flash_free; do
   check_pin "$_zig_bin" "$OUT/$_zig_bin"
 done
 

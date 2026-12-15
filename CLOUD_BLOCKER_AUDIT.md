@@ -51,7 +51,7 @@ work is `FIX_RC2_DISCOVERY_WEDGE_FOLLOWUP_PROMPT.md` and was not touched.
 |--------|---------------|------|
 | `codex_hbus`, `codex_webui` | `GET /?domain=svcs.myharmony.com&hubId=%s` | the WebSocket upgrade to **127.0.0.1:8088**, the local engine; not a cloud call |
 | `codex_webui` | `ping.myharmony.com` | the `/etc/hosts` line it writes (`sysconfig.c` `TOUCH_PROBE_LINE`) so the Harmony Touch's own probe hits the hub |
-| `codex_portal`, `codex_dhcpd`, `codex_usbeth`, `codex_androidtv`, `codex_webos`, `codex_bt_pair_agent`, `codex_bthid_keyboard`, `codex_hal_ltcp`, `busybox-extra`, `dropbearmulti` | none | — |
+| `codex_portal`, `codex_dhcpd`, `codex_usbeth`, `codex_androidtv`, `codex_webos`, `codex_wii`, `codex_bt_pair_agent`, `codex_bthid_keyboard`, `codex_hal_ltcp`, `busybox-extra`, `dropbearmulti` | none | — |
 
 ## 2. Harness results
 

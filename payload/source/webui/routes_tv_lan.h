@@ -6,6 +6,7 @@
 void render_ha_devices_json(int fd, const struct request *req);
 void render_androidtv_devices_json(int fd, const struct request *req);
 void render_switch2_devices_json(int fd, const struct request *req);
+void render_wii_devices_json(int fd, const struct request *req);
 void render_webos_devices_json(int fd, const struct request *req);
 void render_home_control_devices_json(int fd);
 void render_home_control_remove_json(int fd, const struct request *req);

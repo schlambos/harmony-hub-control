@@ -438,6 +438,7 @@ def _network_kind(auto_id: Any) -> str | None:
         ("melodious-androidtv-", "android_tv"),
         ("melodious-webos-", "webos_tv"),
         ("melodious-switch2-", "switch2_wake"),
+        ("melodious-wii-", "wii_power"),
         ("melodious-bt-", "hub_bluetooth"),
     ):
         if auto_id.startswith(prefix):

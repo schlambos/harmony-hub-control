@@ -186,6 +186,9 @@ void render_switch2_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitSwitch2Devices", "Nintendo Switch 2");
 }
 
+void render_wii_devices_json(int fd, const struct request *req) {
+    render_device_set_json(fd, req, "CommitWiiDevices", "Nintendo Wii");
+}
 
 /* Home-control devices added in the Logitech app (#352). They live in
    AutomationConfig.json, which Melodious only edited for the #301 key-binding

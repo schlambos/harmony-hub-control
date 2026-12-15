@@ -13,6 +13,7 @@
 #include "routes_remote_diag.h"
 #include "routes_remotes.h"
 #include "routes_tv_lan.h"
+#include "routes_wii.h"
 #include "sysconfig.h"
 
 /* The last two request slots are for staying reachable, not for work: while
@@ -69,7 +70,7 @@ static volatile sig_atomic_t webui_children;
 static void handle_client(int client) {
     struct request req;
     struct timeval tv;
-    int switch2_loopback, webos_loopback, bt_loopback;
+    int switch2_loopback, webos_loopback, bt_loopback, wii_loopback;
     /* A client that sends nothing, or stops reading, holds this child for at
        most the socket timeouts (and, in a request child, the read deadline
        armed by main) instead of forever. */
@@ -107,7 +108,9 @@ static void handle_client(int client) {
         strcmp(req.path, "/api/webos/cmd") == 0 && peer_is_loopback(client));
     bt_loopback = (strcmp(req.method, "POST") == 0 &&
         strcmp(req.path, "/api/bt-webhook") == 0 && peer_is_loopback(client));
-    if (!switch2_loopback && !webos_loopback && !bt_loopback && !webui_auth_ok(&req)) {
+    wii_loopback = (strcmp(req.method, "POST") == 0 &&
+        strcmp(req.path, "/api/wii/cmd") == 0 && peer_is_loopback(client));
+    if (!switch2_loopback && !webos_loopback && !bt_loopback && !wii_loopback && !webui_auth_ok(&req)) {
         send_auth_required(client);
         free_request(&req);
         return;
@@ -221,6 +224,18 @@ static void handle_client(int client) {
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/switch2/cmd") == 0) {
         if (switch2_loopback || request_same_origin_json(&req)) render_switch2_cmd_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/wii/devices") == 0) {
+        if (request_same_origin_json(&req)) render_wii_devices_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/wii/cmd") == 0) {
+        if (wii_loopback || request_same_origin_json(&req)) render_wii_cmd_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/wii/discover") == 0) {
+        if (request_same_origin_json(&req)) render_wii_discover_json(client, &req);
+        else send_cross_site_refused(client);
+    } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/wii/pair") == 0) {
+        if (request_same_origin_json(&req)) render_wii_pair_json(client, &req);
         else send_cross_site_refused(client);
     } else if (strcmp(req.method, "POST") == 0 && strcmp(req.path, "/api/webos/devices") == 0) {
         if (request_same_origin_json(&req)) render_webos_devices_json(client, &req);

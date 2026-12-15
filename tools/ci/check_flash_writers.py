@@ -109,6 +109,11 @@ FLASH_WRITERS: dict[str, tuple[str, str, str]] = {
         "webui routes_bt.c: the inventory is capped before every save; engine backups beside it",
         "write fails -> the request is answered with an error",
     ),
+    "/data/codex/wii.json": (
+        "a fixed ~60-byte JSON record (wiiMac, paired, pairedAt)",
+        "codex_wii writes it whole via temp+rename on pair and unpair",
+        "write fails -> the verb reports an error; stored pairing state stays unchanged",
+    ),
     # Small fixed-shape config files, each written whole from a size-checked
     # request or a fixed payload.
     "/data/codex/hub_id": (

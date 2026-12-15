@@ -22,7 +22,8 @@ static const char *UPDATE_FILES[] = {
     "codex_hal_ltcp",
     "codex_hbus",
     "codex_portal",
-    "codex_dhcpd"
+    "codex_dhcpd",
+    "codex_wii"
 };
 
 int cloud_value_enabled(const char *raw) {
@@ -968,7 +969,8 @@ void render_version_json(int fd) {
         "remote-diagnostics",
         "remote-pair",
         "remote-images",
-        "switch2-wake"
+        "switch2-wake",
+        "wii-power"
     };
     FILE *f = send_json_start(fd, "200 OK");
     size_t i;

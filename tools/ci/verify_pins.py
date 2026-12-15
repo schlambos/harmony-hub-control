@@ -45,6 +45,7 @@ PINNED_BINARIES = {
     "codex_usbeth": "payload/bin/codex_usbeth",
     "codex_webos": "payload/bin/codex_webos",
     "codex_webui": "payload/bin/codex_webui",
+    "codex_wii": "payload/bin/codex_wii",
     "dropbearmulti": "payload/bin/dropbearmulti",
 }
 

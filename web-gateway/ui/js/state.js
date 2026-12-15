@@ -163,8 +163,9 @@ function viewDevice(entry) {
   const hubBt = autoId.startsWith("melodious-bt-");
   const androidTv = autoId.startsWith("melodious-androidtv-");
   const switch2 = autoId.startsWith("melodious-switch2-");
+  const wii = autoId.startsWith("melodious-wii-");
   const webOs = autoId.startsWith("melodious-webos-");
-  const hubIp = hubBt || androidTv || switch2 || webOs;
+  const hubIp = hubBt || androidTv || switch2 || wii || webOs;
   const manufacturer = device.Manufacturer ?? "";
   // Home Assistant devices carry the hub's tag, or a Home Assistant
   // manufacturer; the IP bit says nothing about it (a Roku has 64 too).
@@ -185,6 +186,7 @@ function viewDevice(entry) {
     isMelodiousBt: hubBt,
     isAndroidTv: androidTv,
     isSwitch2: switch2,
+    isWii: wii,
     isWebOs: webOs,
     isHa,
     // Any other IP device: stock network control (a Sony TV, a Roku …).

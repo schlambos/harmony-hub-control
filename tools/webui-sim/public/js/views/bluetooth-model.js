@@ -25,7 +25,9 @@ export const BT_TYPES = [
   { value: "btkeyboard-nexus", label: "Nexus Player keyboard" },
   { value: "fire", label: "Fire TV / media keys" },
   { value: "ps3", label: "PlayStation 3" },
-  { value: "wii", label: "Nintendo Wii" },
+  /* Keyboard profile for typing into a Wii's text fields — not the Wii
+     power device, which emulates a paired remote instead. */
+  { value: "wii", label: "Nintendo Wii (text input)" },
 ];
 
 export function btTypeLabel(value) {

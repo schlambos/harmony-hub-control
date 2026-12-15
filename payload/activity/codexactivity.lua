@@ -3447,7 +3447,7 @@ local function commitDeviceScreen(request)
       local auto = entry.Device.AutoDetectedDevice
       local family = type(auto) == "table" and type(auto.Id) == "string" and auto.Id:match("^melodious%-(%w+)%-")
       local manufacturer = string.lower(tostring(entry.Device.Manufacturer or ""))
-      if family == "ha" or family == "androidtv" or family == "switch2" or family == "webos" or family == "bt" or
+      if family == "ha" or family == "androidtv" or family == "switch2" or family == "wii" or family == "webos" or family == "bt" or
           string.find(manufacturer, "home assistant", 1, true) then
         return {ok = false, localOnly = true, error = "this device's remote screen is managed by its integration"}
       end
@@ -5352,7 +5352,6 @@ local ANDROIDTV_FAMILY = {
 -- codex_webui on 127.0.0.1:8080, which fires the 2-second BLE wake burst over
 -- hci0 with Own_Address_Type = 0x01 (random address = bonded controller MAC).
 -- Power Off is a documented no-op (empty PowerOffActions).
-local SWITCH2_COMMAND_NAMES = {"Wake"}
 local SWITCH2_FAMILY = {
   label = "Nintendo Switch 2", tag = SWITCH2_DEVICE_TAG, protocolName = "Melodious Switch 2 Wake",
   defaultManufacturer = "Nintendo", defaultModel = "Switch 2",
@@ -5361,8 +5360,30 @@ local SWITCH2_FAMILY = {
   webhook = "http://127.0.0.1:8080/api/switch2/cmd",
   protocolBody = '{"device":"{d}","command":"{c}","switch2Mac":"{s2mac}","controllerMac":"{cmac}","pid":"{pid}"}',
   protocolTimeout = "6",
-  commandNames = SWITCH2_COMMAND_NAMES, inputs = {}, switch2 = true,
+  commandNames = {"Wake"}, inputs = {}, switch2 = true,
   power = {on = "Wake", off = nil}
+}
+
+-- Nintendo Wii power devices: the hub's Bluetooth Classic radio emulates a
+-- paired Wii Remote's power button (ACL connect + HCI_Disconnect reason
+-- 0x15), which wakes the console from standby and powers it off again. The
+-- engine posts commands to codex_webui on 127.0.0.1:8080, which runs
+-- codex_wii on hci0. Power is honest and discrete: PowerOn/PowerOff probe
+-- the console first and leave a Wii already in the wanted state alone;
+-- PowerToggle always fires the toggle sequence. One-time pairing (hub as
+-- "Nintendo RVL-CNT-01" during the Wii's sync search) is what puts the hub
+-- in the console's paired-remote list; without it the standby module may
+-- ignore the wake connection.
+local WII_FAMILY = {
+  label = "Nintendo Wii", tag = "melodious-wii-", protocolName = "Melodious Wii Power",
+  defaultManufacturer = "Nintendo", defaultModel = "Wii",
+  deviceType = 23, typeName = "GameConsole", icon = 23,
+  idPattern = "^wii[0-9a-f]+$", idHint = "a Wii power id such as wii1a2b3c4d",
+  webhook = "http://127.0.0.1:8080/api/wii/cmd",
+  protocolBody = '{"device":"{d}","command":"{c}","wiiMac":"{wmac}"}',
+  protocolTimeout = "20",
+  commandNames = {"PowerOn", "PowerOff", "PowerToggle"}, inputs = {}, wii = true,
+  power = {on = "PowerOn", off = "PowerOff"}
 }
 
 -- Native LG webOS TVs on the LAN (codex_webos). Mirrors the Android TV
@@ -5762,6 +5783,12 @@ local function haDeviceSpecFrom(raw, index, family)
       spec.pid = switch2PidFrom(raw.pid)
       if not spec.pid then
         return nil, label .. ": pid must be 2 hex bytes in wire order (e.g. 66 20, 67 20, or 69 20)"
+      end
+    end
+    if family.wii then
+      spec.wiiMac = switch2MacFrom(raw.wiiMac)
+      if not spec.wiiMac then
+        return nil, label .. ": wiiMac must be a valid 6-byte Bluetooth MAC address (e.g. AA:BB:CC:11:22:33)"
       end
     end
     if family.webos then
@@ -6206,6 +6233,13 @@ local function haDeviceEntry(spec, old, deviceId, protocolId, nextId, now, famil
         {Key = "{s2mac}", Value = spec.switch2Mac},
         {Key = "{cmac}", Value = spec.controllerMac},
         {Key = "{pid}", Value = spec.pid}
+      }
+    }
+  elseif family.wii then
+    device.Tokens = {
+      Parameters = {
+        {Key = "{d}", Value = spec.key or spec.entity},
+        {Key = "{wmac}", Value = spec.wiiMac}
       }
     }
   elseif family.webos then
@@ -7734,6 +7768,8 @@ local function processRequest(raw)
     response = commitHaDevices(request, ANDROIDTV_FAMILY)
   elseif request.op == "CommitSwitch2Devices" then
     response = commitHaDevices(request, SWITCH2_FAMILY)
+  elseif request.op == "CommitWiiDevices" then
+    response = commitHaDevices(request, WII_FAMILY)
   elseif request.op == "CommitWebOsDevices" then
     response = commitHaDevices(request, WEBOS_FAMILY)
   elseif request.op == "CommitBtDevices" then
@@ -8171,6 +8207,9 @@ local function workerLoop()
         response = {
           ok = false,
           localOnly = true,
+          -- codex_webui matches responses by id; without one an op that
+          -- throws would look like a hang until the writer times out.
+          id = type(raw) == "string" and string.match(raw, '^%s*{%s*"id"%s*:%s*"([^"]*)"') or "",
           error = "offline activity writer failed: " .. tostring(response)
         }
       end

@@ -643,7 +643,7 @@ See [ANDROID_TV.md](ANDROID_TV.md).
 Every POST takes only a JSON request (`Content-Type: application/json`) whose
 `Origin`, when the browser sends one, is the hub itself; anything else gets
 `403`, so another web page can't start a pairing, forget a TV or replace the
-devices. `/api/switch2/devices` follows the same rule.
+devices. `/api/switch2/devices` and `/api/wii/devices` follow the same rule.
 
 | Method | Path | Body | Answer |
 | --- | --- | --- | --- |
@@ -683,6 +683,25 @@ and same-origin JSON (`Origin`/`Host` + `application/json`). Pairing
 | POST | `/api/webos/forget` | `{"id":"webos1a2b3c4d"}` | Removes a TV and erases its stored `client-key` |
 | POST | `/api/webos/cmd` | `{"device":"webos1a2b3c4d","command":"VolumeUp"}` | Sends a command (loopback allowed without Web UI auth; non-loopback requires auth + same-origin JSON) |
 | POST | `/api/webos/devices` | `{"devices":[{"entity":"webos1a2b3c4d","name":"Living Room LG","host":"192.168.1.40","mac":"AA:BB:CC:11:22:33","paired":true}],"dryRun":false}` | Replaces the hub's native LG webOS TV device set (`CommitWebOsDevices`); refuses plaintext `clientKey`/`client-key` |
+
+### Nintendo Wii (Bluetooth power)
+
+A Nintendo Wii added as a device powers on and off over Bluetooth Classic:
+the hub emulates a paired Wii Remote's HCI sequence. `codex_webui` relays each
+route to `codex_wii` under `/var/run/codex_wii.lock` and answers its JSON
+unchanged. See [WII_POWER.md](WII_POWER.md).
+
+| Method | Path | Body | Answer |
+| --- | --- | --- | --- |
+| POST | `/api/wii/cmd` | `{"device":"<wii-mac>","command":"PowerOn"}` | Sends `on`, `off`, `power` (toggle) or `state` to `codex_wii` (`PowerOn`/`Wake`/`On` → `on`, `PowerOff`/`Off` → `off`, `PowerToggle`/`Toggle`/`Power` → `power`, `State`/`Status` → `state`). Loopback callers need no Web UI auth, like `/api/switch2/cmd` |
+| POST | `/api/wii/discover` | `{"timeout":30}` | Listens for a Wii in sync mode; answers `{"ok":true,"wiiMac":"AA:BB:CC:11:22:33"}`. Same-origin JSON only |
+| POST | `/api/wii/pair` | `{"timeout":90}` | Full RVL-CNT-01 pairing emulation; answers `{"ok":true,"paired":true,"wiiMac":"..."}` and stores the link key. Same-origin JSON only |
+| POST | `/api/wii/devices` | `{"devices":[{"entity":"wii1a2b3c4d","name":"Wii","wiiMac":"AA:BB:CC:11:22:33"}],"dryRun":false}` | Replaces the hub's Wii device set (`CommitWiiDevices`), like `/api/switch2/devices` |
+
+Wii devices carry `AutoDetectedDevice.Id` `melodious-wii-<deviceId>` and the
+`{wiiMac}` token of their console MAC. When one runs, the engine posts
+`{"device":"<wii mac>","command":"<Name>"}` to
+`http://127.0.0.1:8080/api/wii/cmd`.
 
 ## Touch device screens
 
@@ -1456,8 +1475,8 @@ detached background worker serialized by `/var/run/codex-bt-webhook.lock`, so
 neither the Harmony engine nor the web server blocks and concurrent presses
 cannot interleave. Like the Home Assistant devices, a press is sent once;
 holding a button does not repeat it. With Web UI sign-in on, the engine's
-calls from 127.0.0.1 need no credentials (as for `/api/switch2/cmd` and
-`/api/webos/cmd`); calls from anywhere else do.
+calls from 127.0.0.1 need no credentials (as for `/api/switch2/cmd`,
+`/api/webos/cmd` and `/api/wii/cmd`); calls from anywhere else do.
 
 Adding, editing, renaming or deleting a saved command on a published device
 re-commits the Harmony device automatically. If a deleted or renamed command
@@ -2501,7 +2520,7 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/update-status"
 
 The response carries `version` and lists each binary with `present`, `size`
 and `md5`: `codex_webui`, `codex_bthid_keyboard`, `codex_bt_pair_agent`,
-`codex_androidtv`, `codex_usbeth`, `codex_hal_ltcp`, `codex_hbus`, `codex_portal` and `codex_dhcpd`.
+`codex_androidtv`, `codex_webos`, `codex_usbeth`, `codex_hal_ltcp`, `codex_hbus`, `codex_portal`, `codex_dhcpd` and `codex_wii`.
 
 The hub installs software only through the installer (`install_webui.py` or
 `install_webui.ps1`, over SSH). Until 1.2.0 it also had
@@ -2579,6 +2598,8 @@ carries.
 | POST | `/api/androidtv/pair-start`, `/api/androidtv/pair-finish`, `/api/androidtv/pair-cancel`, `/api/androidtv/forget`, `/api/androidtv/rename`, `/api/androidtv/try` | `render_androidtv_proxy()` |
 | GET, POST | `/api/androidtv/inputs` | `render_androidtv_inputs_get()`, `render_androidtv_inputs_set()` |
 | GET | `/api/androidtv/input-presets` | `render_androidtv_presets()` |
+| POST | `/api/wii/devices` | `render_wii_devices_json()` |
+| POST | `/api/wii/cmd`, `/api/wii/discover`, `/api/wii/pair` | `render_wii_cmd_json()`, `render_wii_discover_json()`, `render_wii_pair_json()` |
 | POST | `/api/device-screen` | `render_device_screen_json()` |
 | POST | `/api/activity-sync` | `render_activity_sync_json()` |
 | GET | `/api/inventory` | `render_inventory_json()` |

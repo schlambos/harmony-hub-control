@@ -60,6 +60,7 @@ HUB_FILES = {
     "payload/bin/codex_androidtv": ("/data/codex/bin/codex_androidtv", "755", 1),
     "payload/bin/codex_webos": ("/data/codex/bin/codex_webos", "755", 1),
     "payload/bin/codex_usbeth": ("/data/codex/bin/codex_usbeth", "755", 1),
+    "payload/bin/codex_wii": ("/data/codex/bin/codex_wii", "755", 1),
     "payload/activity/codexactivity.lua": ("/pkg/codexactivity/codexactivity.lua", "644", 2),
     "payload/mqtt/codexmqtt.lua": ("/pkg/codexmqtt/codexmqtt.lua", "644", 2),
     "payload/bin/codex_portal": ("/data/codex/bin/codex_portal", "755", 3),
