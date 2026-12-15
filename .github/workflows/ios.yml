@@ -40,7 +40,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        label: [macos-26, macos-15]
+        # The arm64 labels (macos-26, macos-15, xcode-27) were never picked
+        # up: GitHub's notice on the jobs says macOS arm64 runners are short
+        # of capacity. The -intel labels are the standard x64 Mac runners.
+        label: [macos-26-intel, macos-15-intel, macos-26]
     steps:
       - name: What this runner has
         run: |
