@@ -100,6 +100,10 @@ rc4 app, then install the hub zip.
   edits. If Logitech's engine never finishes loading a large change, the hub
   stops answering "busy, try again" after 4.5 minutes and says once that
   nothing was saved and the hub needs a restart (#590).
+- On 32 MB hubs, I cut the stalls in Logitech's engine: the hub writes fewer
+  crash logs, trims old ones a little at a time, gives up on network lookups
+  sooner, and loads large changes in smaller parts. On a virtual hub at
+  32 MB, the 15-minute stall went from 13 to 14 seconds to 3 seconds (#605).
 - Apart from @tingtong5's save test, the 32 MB changes were tested on a
   virtual hub with 32 MB of memory, not on a real one. The restarts reported
   in #525 and Discussion #569 have not been reproduced on a real hub, so I am
@@ -221,18 +225,19 @@ rc4 app, then install the hub zip.
   (#564). The docs also say where to find Logitech sign-in: Settings in the
   app's top menu bar, not the sidebar (@andrewjb, #524).
 
-## Still to come before this release
-
-This work has not merged yet, so I have left a placeholder for it instead
-of release text. It is not in this build.
-
-- PENDING: #605, filled in at the cut
-
 ## Known to be untested on a real hub
 
 These have not run on a real hub yet:
 
-- HUB 1: to be filled in at the cut
+- Hub 1 (64 MB): I installed the exact rc4 hub zip and it reports 2.6.0-rc4;
+  SSH, the engine, the activity list and the setup check all pass, and the
+  hub-type matrix passed clean, dummy Extender, Harmony-NG link, low flash,
+  low RAM and the final clean upgrade. The advanced editor saved on every
+  tab on a throwaway activity, which I then deleted.
+- Not run on Hub 1, with no one at the hub: Bluetooth keyboard presses and
+  script order, pairing a screen remote and the cradle, the remote's
+  favourites, moving the hub to USB Ethernet, the Windows PowerShell
+  installer, and USB rooting.
 - the Bluetooth framing fix (#579)
 - the new advanced editor (#571)
 - USB rooting settle and retry (#583)
@@ -248,6 +253,10 @@ These have not run on a real hub yet:
 - the web server restart (#602), proven on the virtual hub only
 - the "still starting" answer and the 4.5 minute limit on saves (#590),
   proven on the virtual hub only
+- the 32 MB engine stall change (#605), proven on the virtual hub only
+- updating a 32 MB hub with the desktop app passed on the virtual hub at
+  real 32 MB size; at the virtual hub's harsher memory setting the hub ran
+  out of memory during the update
 
 ## Known limits
 
