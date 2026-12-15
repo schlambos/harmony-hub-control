@@ -20,8 +20,8 @@ Your existing devices, activities and remote button bindings carry over unchange
 made in the Logitech app. Running the hub, editing your setup and syncing remotes need no Logitech
 account or cloud, so your remotes keep working after Logitech's servers are gone. Your setup lives
 in local files: the hub backs them up before every save, and the Backup page downloads a full copy.
-`--turn-off` (experimental; back up first) returns the hub to Logitech's stock runtime without
-deleting Melodious's files ([Install, update and roll back](#install-update-and-roll-back)).
+Melodious can be turned off to return the hub to Logitech's own software without deleting your
+files (experimental, back up first; [Install, update and roll back](#install-update-and-roll-back)).
 
 The desktop Setup Wizard can also set up a new or reset hub from scratch with no Logitech account.
 Use Melodious from the hub's web app, the desktop app, the Android app or the iOS / iPadOS app
@@ -39,10 +39,8 @@ Use Melodious from the hub's web app, the desktop app, the Android app or the iO
 
 New to Melodious? Follow the three guides in order:
 
-1. **[Set up your hub](docs/SETUP_GUIDE.md)** — the desktop Setup Wizard roots the
-   hub and installs Melodious over Wi-Fi or USB. The wizard is available on
-   macOS and Windows, and on Linux from source. You can also use the CLI:
-   [`tools/hub-root/`](tools/hub-root/README.md) + `install_webui` ([INSTALL.md](docs/INSTALL.md)).
+1. **[Set up your hub](docs/SETUP_GUIDE.md):** the desktop Setup Wizard roots the hub and installs
+   Melodious over Wi-Fi or USB.
 2. **[Add devices & import IR codes](docs/DEVICES_AND_CODES_GUIDE.md)** — Logitech catalog, IRDB
    and other imports, learning, and the power, input and timing settings activities need.
 3. **[Create activities & customize your remote](docs/ACTIVITIES_GUIDE.md)** — the activity wizard,
@@ -125,9 +123,33 @@ One hub, four apps, one design ([DESIGN.md](DESIGN.md)):
 
 ## Install, update and roll back
 
-The guided path is the desktop Setup Wizard: **[SETUP_GUIDE.md](docs/SETUP_GUIDE.md)**. From the
-command line, root the hub with [`tools/hub-root/`](tools/hub-root/README.md), then from the
-unzipped [release](https://github.com/schlambos/harmony-hub-control/releases/latest) or a clone:
+Download the desktop app from the
+[latest release](https://github.com/schlambos/harmony-hub-control/releases/latest) and open it.
+Its Setup Wizard roots the hub and installs Melodious
+(**[Setup Guide](docs/SETUP_GUIDE.md)**).
+
+- **macOS:** `Melodious-<v>-arm64.dmg` (Apple silicon) or `Melodious-<v>-x64.dmg` (Intel).
+- **Windows:** `Melodious-<v>-win-x64-setup.exe`.
+- **Linux:** run from source ([DESKTOP_APP.md](docs/DESKTOP_APP.md)).
+
+**Updating:** use the desktop app's **Update hub…** in App Settings.
+
+**Windows antivirus:** your antivirus may flag or quarantine a download because of Dropbear,
+the SSH server Melodious installs on the hub. Releases up to 2.6.0-rc3 (including 2.5.0) include
+it; from 2.6.0-rc4 the downloads do not, and Melodious fetches it only when a hub needs it.
+Read [Antivirus detections](docs/ANTIVIRUS.md) before allowing a flagged file: it lists what is
+detected and how to check a download's checksum.
+
+**[INSTALL.md](docs/INSTALL.md)** covers every flag, a full flash, turning Melodious off and on
+(`--turn-off`/`--turn-on`, experimental), rolling back and Docker/Unraid. The
+**[2.5 release notes](docs/RELEASE_NOTES_2_5.md)** list what changed and what to check after
+updating. To test the next release, see the
+**[2.6.0-rc4 release notes](docs/RELEASE_NOTES_2_6_0_RC4.md)**.
+
+### From the command line
+
+Root the hub with [`tools/hub-root/`](tools/hub-root/README.md), then from the unzipped
+[release](https://github.com/schlambos/harmony-hub-control/releases/latest) or a clone:
 
 ```bash
 python3 install_webui.py --hub-host <hub-ip> --hub-id <hub-id>
@@ -136,17 +158,7 @@ python3 install_webui.py --hub-host <hub-ip> --hub-id <hub-id>
 On Windows, double-click `Install_Harmony_Control.cmd` or run
 `.\install_webui.ps1 -HubHost <hub-ip> -HubId <hub-id>`.
 
-On Windows, your antivirus may flag or quarantine a download. The flagged file is Dropbear, the
-SSH server Melodious installs on the hub. Releases up to 2.6.0-rc3 (including 2.5.0) contain it;
-from 2.6.0-rc4 the downloads do not, and Melodious fetches it only when a hub needs it. Read
-[Antivirus detections](docs/ANTIVIRUS.md) before you allow a flagged file: it lists what is
-detected and how to check a download against its checksum.
-
-Re-run the installer (or use the desktop app's **Update hub…**) to update.
-**[INSTALL.md](docs/INSTALL.md)** covers every flag, a full flash, `--turn-off`/`--turn-on`
-(experimental), rolling back and Docker/Unraid. The
-**[2.5 release notes](docs/RELEASE_NOTES_2_5.md)** list what changed and what to check after
-updating. To test the next release, see the **[2.6.0-rc4 release notes](docs/RELEASE_NOTES_2_6_0_RC4.md)**.
+Re-run the installer to update.
 
 ## Guides and reference
 
