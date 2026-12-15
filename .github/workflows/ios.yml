@@ -4,9 +4,15 @@
 # file beside it. Nothing is signed or published. No hub, no secrets, no
 # Apple account.
 #
-# Runner: `xcode-27` is GitHub's Apple-silicon macOS image that ships Xcode 27
-# (https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md).
-# Xcode 27.2 is the toolchain docs/IOS_APP.md says the app was verified with.
+# Two toolchains, each on its own runner, neither waiting on the other:
+#   - Xcode 27.2 on `xcode-27`: what the 2.5.0 and 2.6.0-rc3 IPAs were built
+#     with (DTXcode 2720, iphoneos27.2). In the first runs this label was
+#     never given a runner; GitHub's notice on the jobs says macOS arm64
+#     runners are short of capacity.
+#   - Xcode 26.6 on `macos-26`: the newest Xcode on GitHub's standard Mac
+#     image (https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md),
+#     which was given a runner in the same runs.
+# docs/RELEASING.md says which artifact a release takes.
 name: iOS (IPA)
 
 on:
@@ -23,45 +29,31 @@ concurrency:
   group: ios-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  # Pinned: the job fails if this Xcode is not on the runner image.
-  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-  XCODE_VERSION: "27.2"
-
 jobs:
-  # Temporary: find out which GitHub-hosted Mac runner labels this repository
-  # is given at all. The first run on xcode-27 was never picked up ("The job
-  # was not acquired by Runner of type hosted even after multiple attempts").
-  # Remove once the IPA job runs on a label that works.
-  probe:
-    name: Mac runner probe (${{ matrix.label }})
-    runs-on: ${{ matrix.label }}
-    timeout-minutes: 10
+  ipa:
+    name: Build the unsigned IPA (Xcode ${{ matrix.xcode }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        # The arm64 labels (macos-26, macos-15, xcode-27) were never picked
-        # up: GitHub's notice on the jobs says macOS arm64 runners are short
-        # of capacity. The -intel labels are the standard x64 Mac runners.
-        label: [macos-26-intel, macos-15-intel, macos-26]
-    steps:
-      - name: What this runner has
-        run: |
-          sw_vers
-          xcodebuild -version
-          ls /Applications | grep -i xcode || true
-          xcrun --sdk iphoneos --show-sdk-version || true
-
-  ipa:
-    name: Build the unsigned IPA
-    runs-on: xcode-27
-    timeout-minutes: 40
+        include:
+          - runner: xcode-27
+            xcode: "27.2"
+          - runner: macos-26
+            xcode: "26.6"
+    env:
+      # Pinned: the job fails if this Xcode is not on the runner image.
+      DEVELOPER_DIR: /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
+      XCODE_VERSION: ${{ matrix.xcode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Xcode and SDK in use
         run: |
           set -euo pipefail
+          sw_vers
+          ls /Applications | grep -i xcode || true
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphoneos --show-sdk-version
@@ -96,6 +88,9 @@ jobs:
           echo "Version inside the IPA (MelodiousReleaseVersion): ${inside}"
           echo "CFBundleShortVersionString: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")"
           echo "CFBundleIdentifier:         $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")"
+          echo "Built with (DTXcode):       $(/usr/libexec/PlistBuddy -c 'Print :DTXcode' "$app/Info.plist")"
+          echo "SDK (DTSDKName):            $(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$app/Info.plist")"
+          echo "MinimumOSVersion:           $(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app/Info.plist")"
           if [ "$inside" != "$MELODIOUS_VERSION" ]; then
             echo "::error::The IPA says ${inside}; the file name says ${MELODIOUS_VERSION}"
             exit 1
@@ -128,7 +123,7 @@ jobs:
           echo "Size:    ${size} bytes"
           echo "SHA-256: ${sha}"
           {
-            echo "### iOS IPA"
+            echo "### iOS IPA (Xcode ${XCODE_VERSION})"
             echo ""
             echo "| | |"
             echo "|-|-|"
@@ -143,7 +138,7 @@ jobs:
       - name: Keep the IPA
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: melodious-ios
+          name: melodious-ios-xcode${{ matrix.xcode }}
           retention-days: 14
           path: |
             ${{ runner.temp }}/ipa/melodious-ios-*.ipa
@@ -151,9 +146,23 @@ jobs:
           if-no-files-found: error
 
   tests:
-    name: Unit tests on an iPad simulator
-    runs-on: xcode-27
+    name: Unit tests on an iPad simulator (Xcode ${{ matrix.xcode }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: xcode-27
+            xcode: "27.2"
+            simulator_os: "27.2"
+          - runner: macos-26
+            xcode: "26.6"
+            simulator_os: "26.5"
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
+      XCODE_VERSION: ${{ matrix.xcode }}
+      SIMULATOR_OS: ${{ matrix.simulator_os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -169,7 +178,7 @@ jobs:
           xcodebuild test \
             -project ios/Melodious/Melodious.xcodeproj \
             -scheme Melodious \
-            -destination 'platform=iOS Simulator,name=iPad Pro 11-inch (M5),OS=27.2' \
+            -destination "platform=iOS Simulator,name=iPad Pro 11-inch (M5),OS=${SIMULATOR_OS}" \
             -resultBundlePath "$RUNNER_TEMP/MelodiousTests.xcresult" \
             CODE_SIGNING_ALLOWED=NO \
             2>&1 | tee "$RUNNER_TEMP/xcodebuild-test.log"
@@ -195,7 +204,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: melodious-ios-test-results
+          name: melodious-ios-test-results-xcode${{ matrix.xcode }}
           retention-days: 14
           path: |
             ${{ runner.temp }}/xcodebuild-test.log
