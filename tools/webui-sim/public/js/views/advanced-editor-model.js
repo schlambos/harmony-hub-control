@@ -141,6 +141,13 @@ export function reallocate(slices, baseSlices, fresh, isNew) {
   return { slices: out, id };
 }
 
+/** The line under Save while the hub asks for a moment: a hub that has just
+    booted says so (its save service starts about a minute after the web
+    page answers); any other 503 is a busy hub. */
+export function waitMessage(seconds, starting) {
+  return `${starting ? "The hub is still starting. Try" : "The hub is busy; try"} again in ${seconds} seconds. Nothing was saved; your changes are still here.`;
+}
+
 /** The hub's answer, sorted into what the editor can do about it (review M3). */
 export function classifyError(error) {
   const status = Number(error?.status ?? 0);
@@ -150,9 +157,20 @@ export function classifyError(error) {
   // The message is the canonical one (what to do next), not the hub's
   // wording of the moment; the draft stays put either way.
   if (status === 507) return { kind: "error", message: LOW_MEMORY_MESSAGE };
+  // 503 with "starting": false: the hub's save service is not running at
+  // all. 500 with restartNeeded: the hub's engine is not coming back from
+  // its last reload and the hub has to be restarted (the plugin's one answer
+  // once its limit has passed; until then it says "still loading", the busy
+  // case below). Waiting won't help with either, so what the hub says to do
+  // is shown as it is: no countdown to another try.
+  if (message && ((status === 503 && error?.data?.starting === false) || error?.data?.restartNeeded === true)) {
+    return { kind: "error", message: message.replace(/\.$/, "") };
+  }
   if (status === 503 || (status === 500 && /still loading its last change/i.test(message)) || error?.data?.busy) {
-    const retry = Number(error?.retryAfter);
-    return { kind: "busy", retryAfter: Number.isFinite(retry) && retry > 0 ? retry : status === 500 ? 60 : 20 };
+    const retry = Number(error?.retryAfter ?? error?.data?.retryAfter);
+    const sorted = { kind: "busy", retryAfter: Number.isFinite(retry) && retry > 0 ? retry : status === 500 ? 60 : 20 };
+    if (status === 503 && error?.data?.starting === true) sorted.starting = true;
+    return sorted;
   }
   if (status === 0 || status === 499 || status === 502 || status === 504 || error?.data?.pending) return { kind: "unknown" };
   return { kind: "error", message: message || `HTTP ${status}` };
@@ -363,7 +381,7 @@ export function createModel({ hub, api }) {
           return fresh ? conflict(fresh) : { kind: "error", message: "Another change reached the hub first." };
         }
         if (sorted.kind === "busy") {
-          return { kind: "busy", retryAfter: sorted.retryAfter, message: `The hub is busy; try again in ${sorted.retryAfter} seconds. Nothing was saved; your changes are still here.` };
+          return { kind: "busy", retryAfter: sorted.retryAfter, starting: Boolean(sorted.starting), message: waitMessage(sorted.retryAfter, sorted.starting) };
         }
         if (sorted.kind === "unknown") return judgeUnknown(built, payload);
         if (Number(error?.status) === 507) {

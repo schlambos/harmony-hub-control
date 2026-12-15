@@ -21,6 +21,8 @@ FLOWS = ["pair", "first-sync", "manual-sync", "auto-sync", "change-sync", "reboo
 RESET_WORDS = ("Factory reset", "factory reset", "Factory-reset", "factory-reset")
 # Verdicts that tell the user what to do about a hub that is not set up right.
 TELLS = {"hub_state_invalid", "account_conflict", "fetch_failed", "no_screen_remote"}
+# What a refused save has to say for the person to know what to do next.
+SAVE_TELLS = ("The cloud blocker is off", "Turn the cloud blocker on in Settings, System")
 
 
 def needless_reset(code, detail, expect):
@@ -69,7 +71,12 @@ def cell(rec, flow):
         first = cell(rec, "first-sync")[0]
         if first == "told":
             return "told", ",".join(res)
-        return "FAIL", ",".join(res) or "none"
+        # A save the hub refuses in cloud mode is right to refuse: the cell is
+        # "told" when the answer says what that means and what to do.
+        save = c.get("save") or {}
+        if save.get("http") == 503 and all(w in (save.get("error") or "") for w in SAVE_TELLS):
+            return "told", "save refused: " + (save.get("error") or "")[:60]
+        return "FAIL", "%s (save: %s %s)" % (",".join(res) or "none", save.get("http"), (save.get("error") or "")[:70])
     if flow == "reboot-sync":
         if not res:
             return "FAIL", "none"

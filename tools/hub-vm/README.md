@@ -264,6 +264,81 @@ that is the installer's sequential/prune arithmetic agreeing with
 jffs2, not VM generosity.
 
 
+## Saves and the remote matrix
+
+`remote_matrix.py` records each change-sync save's every attempt: HTTP
+status, seconds to answer, `Retry-After` and the text, the hub's uptime
+and writer heartbeat when it was pressed, and the engine's own log lines
+around it. A 503 with `Retry-After` is pressed again after that many
+seconds, for up to 240 s, as a person would. `--tag` and `--slot-base` let
+two runs of the same states share a host.
+
+`test_save_32mb.py --until STEP` stops after one step (for example
+`map-save-806k`); `HUBVM_READY_WAIT_S` lengthens the boot wait on a host
+running other virtual hubs.
+
+Timing on this VM depends on host load. With other virtual hubs running
+(load average above the core count), reloads take two to three times
+longer and SSH probes time out; such a cell is not evidence either way.
+
+## Boots, soak and the reload limit at 32 MB (`test_boot_soak_32mb.py`)
+
+**One virtual hub at a time.** Give the tool its own `--name`, `--ssh-port`
+and `--web-port` when another virtual hub may be running: it clears its
+work folder (`work/<name>`) before every boot, so never keep anything of
+your own in a folder with that name. Exits 0 with SKIP when QEMU, the
+2.6.31 kernel or the SSH key is missing, like the other hub-vm tools.
+
+`boots` boots a pre-installed image N times on one profile and records OOM
+kills, residents that did not come up, MemFree and installer-usable RAM at
+settle, the engine pid and the watchdog file age. `soak` runs 32-real for N
+minutes of mixed use (saves, Home Assistant state pushes, activity starts, a
+backup and restore, two screen-remote sync replays) with 30 s host samples
+and a guest 1 s loop that logs every second the engine's watchdog file is
+over 8 s old, together with how late the loop itself woke and any clock
+step, so an engine stall is told apart from the whole guest pausing.
+`wedge` grows the config past 806 kB, restores it and its devices, then
+tries a save every minute.
+
+`reload` is the proof for the reload limit (codexactivity.lua
+`engineReload`): one large restore (`--scenario restore`: grow, backup,
+restore, restore devices) or one large save (`--scenario save`) at 32-real,
+then `/api/config-ready` every 5 s and a save every 30 s until the hub has
+finished or has given its final answer, and for `--after-s` longer. The JSON
+result's `outcome` is `finished` (ready again and a save saved),
+`final` (the hub said the engine is not coming back and the hub must be
+restarted: `final_after_s` is when, counted from the restore or save) or
+`limit` (still "try again" when `--limit-s` ran out, which is a failure).
+`ready` lists every change of `/api/config-ready`, `engine_log` what the
+engine and the plugin logged, `engine_threads` and `engmon` what the engine
+process was doing at the end, and `--log` takes the hub's whole log (saved
+as soon as the outcome is known: a wedged hal task logs a line a second and
+pushes the reload out of the hub's log ring). `--probe-release` is a
+diagnostic on a hub that gave the final answer: it records what the hal
+daemon's connection looks like, then stops that daemon to see whether the
+engine is released (the result's `probe` says: `engine_lines_after_hal_killed`,
+`ready_after_hal_killed`, `save_after_hal_killed`). It is never a fix.
+
+    python3 tools/hub-vm/test_boot_soak_32mb.py reload --base-image flash.bin \
+        --scenario restore --name reload1 --ssh-port 12392 --web-port 18392 \
+        --json reload1.json --log reload1.log
+
+What it showed on a 32-real hub with a Hue gateway whose bridge cannot be
+reached: the engine's reload sometimes never returns. Inside the reload the
+engine's main task asks Logitech's hal task for `rf.info`
+(`getAutomationConfiguration`); the Hue plugin, waiting for its bridge,
+asks the same task for `wifi.status` every 30 s from several of its tasks,
+and when one of those requests arrives while the hal task still has the
+engine's, the engine's request is never answered. From then on the hal task
+logs "HAL connection retry" once a second and answers nothing to anyone;
+the engine process stays alive and idle, and its main task is parked until
+the hub restarts.
+
+The VM has no `/dev/watchdog`: the stock watchdog logs "can't open watchdog
+device" at boot and exits, so nothing here reboots a stalled engine, and
+nothing restarts a dead one either. Read file ages against the real hub's
+15 s limit.
+
 ## Cost per run
 
 Kernel build is a one-off (cached tarball + compiler image; an

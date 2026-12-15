@@ -92,11 +92,61 @@ static int hbus_read_exact(struct hub_hbus_conn *conn, unsigned char *buf, size_
     return 0;
 }
 
+#ifndef HUB_HBUS_PREFERENCES_FILE
+#define HUB_HBUS_PREFERENCES_FILE "/data/luaworks/provision/preferences"
+#endif
+#define HUB_HBUS_DEFAULT_DOMAIN "svcs.myharmony.com"
+
+/* The domain the engine's :8088 server accepts: its own discovery server's
+   host, worked out the way the engine does (preferencemanager.lua:
+   environment = discoveryServerUri without "<scheme>://" and from
+   "/Discovery" on). A hub given a custom discovery server refused every
+   connection that named svcs.myharmony.com ("401 Wrong domain"), so the
+   boot-time plugin start never reached the engine. Only plain host
+   characters are sent; anything else, or no preferences, keeps the stock
+   domain. */
+void hub_hbus_domain(char *out, size_t out_len) {
+    char text[8192], uri[512];
+    const char *key, *p, *start, *end, *scheme;
+    size_t i, n = 0;
+    FILE *f;
+    snprintf(out, out_len, "%s", HUB_HBUS_DEFAULT_DOMAIN);
+    f = fopen(HUB_HBUS_PREFERENCES_FILE, "r");
+    if (!f) return;
+    n = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[n] = 0;
+    key = strstr(text, "\"discoveryServerUri\"");
+    if (!key) return;
+    p = strchr(key + 20, ':');
+    if (!p) return;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return;
+    start = ++p;
+    end = strchr(start, '"');
+    if (!end || (size_t)(end - start) >= sizeof(uri)) return;
+    memcpy(uri, start, (size_t)(end - start));
+    uri[end - start] = 0;
+    start = uri;
+    for (scheme = strstr(uri, "://"); scheme; scheme = strstr(scheme + 3, "://")) start = scheme + 3;
+    end = strstr(start, "/Discovery");
+    n = end ? (size_t)(end - start) : strlen(start);
+    if (n == 0 || n >= out_len) return;
+    for (i = 0; i < n; i++) {
+        char c = start[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '.' || c == '-' || c == ':' || c == '_' || c == '/')) return;
+    }
+    memcpy(out, start, n);
+    out[n] = 0;
+}
+
 int hub_hbus_open(struct hub_hbus_conn *conn, const char *hub_id) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in addr;
     struct timeval tv;
-    char req[512];
+    char req[1024], domain[256];
     unsigned char resp[2048];
     size_t got = 0;
 
@@ -121,13 +171,14 @@ int hub_hbus_open(struct hub_hbus_conn *conn, const char *hub_id) {
     conn->fd = fd;
 
 
+    hub_hbus_domain(domain, sizeof(domain));
     snprintf(req, sizeof(req),
-        "GET /?domain=svcs.myharmony.com&hubId=%s HTTP/1.1\r\n"
+        "GET /?domain=%s&hubId=%s HTTP/1.1\r\n"
         "Host: 127.0.0.1:8088\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
         "Sec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n", hub_id);
+        "Sec-WebSocket-Version: 13\r\n\r\n", domain, hub_id);
     {
         /* The upgrade is connection setup, not a request: a caller that fails
            here may still fall back without double-sending anything. */

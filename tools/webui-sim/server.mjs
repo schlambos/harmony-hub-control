@@ -548,6 +548,10 @@ function simSaveFault(res, params) {
     sendJson(res, 503, { ok: false, error: "another change is still being saved on the hub; try again" });
   } else if (fault === "reloading") {
     sendJson(res, 500, { ok: false, saved: false, localOnly: true, rolledBack: true, error: "The hub is still loading its last change. Nothing was saved: try again in a minute." });
+  } else if (fault === "stuck") {
+    // The hub's one answer once its engine is not coming back from its last
+    // reload (codexactivity.lua engineReload.restartError, restartNeeded).
+    sendJson(res, 500, { ok: false, saved: false, localOnly: true, rolledBack: true, restartNeeded: true, error: "The hub has not finished loading its last change and is not going to. Nothing was saved. Restart the hub (unplug it for ten seconds), wait two minutes and try again." });
   } else if (fault === "pending") {
     sendJson(res, 504, { ok: false, saved: false, pending: true, localOnly: true, rolledBack: false, error: "the hub is still applying this save; reload in a minute to see whether it landed" });
   } else if (fault === "lost") {
@@ -4268,7 +4272,7 @@ async function handleApi(req, res, pathname, url) {
     case "POST /api/sim/config-ready":
       // Sim only: {"ready": bool, "reason": code, "message": text} — what the
       // hub's readiness report says (reasons: engine-starting, resource-sync,
-      // blank-hub-check, reload-pending, starting, plugin-not-running, ...).
+      // blank-hub-check, reload-pending, reload-stuck, starting, plugin-not-running, ...).
       simConfigReady = {
         ready: Boolean(params.ready),
         reason: String(params.reason || (params.ready ? "ready" : "starting")),

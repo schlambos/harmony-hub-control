@@ -140,7 +140,7 @@ const ANSWER = {
 };
 
 const COMMIT_CASES = [
-  ["cloud blocker is not active", { blocker: false }],
+  ["configReady.blockerOff", { blocker: false }, "The cloud blocker is off, so nothing was changed."],
   ["activity resources changed since this editor loaded", { baseRevision: "stale", files: true }],
   ["activityReadError", { current: {} }, "could not read local ActivityList"],
   ["mapReadError", { current: { ActivityList: true } }, "could not read local MapList"],

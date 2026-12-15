@@ -754,11 +754,35 @@ def process_commit_request():
         pass
 
 
+CONFIG_READY_FILE = "/var/volatile/codex-config-ready.json"
+
+
+def writer_heartbeat():
+    """The plugin's heartbeat (codexactivity.lua, configReady.publish):
+    codex_webui answers a save 503 "still starting" until it exists, and
+    "save service is not running" once it stops moving. The emulator runs no
+    blank-hub check, so it reports not ready: restores keep needing force=1
+    (qa.mjs), while writer requests go through."""
+    try:
+        with open("/proc/uptime") as f:
+            uptime = int(float(f.read().split()[0]))
+    except (OSError, ValueError, IndexError):
+        return
+    write_atomic(CONFIG_READY_FILE, json.dumps(
+        {"ready": False, "reason": "starting", "localMode": True, "uptime": uptime}) + "\n")
+
+
 def writer_loop():
     log("offline activity writer polling " + REQUEST_FILE)
+    beat = 0
     while True:
+        if beat <= 0:
+            writer_heartbeat()
+            beat = 20
+        beat -= 1
         if os.path.exists(REQUEST_FILE):
             process_commit_request()
+            writer_heartbeat()
         time.sleep(0.1)
 
 
