@@ -278,7 +278,11 @@ step, so an engine stall is told apart from the whole guest pausing.
 tries a save every minute. `reloads` grows the config past 806 kB, backs it
 up, then performs six full reloads after restoring it (alternating the full
 bundle and devices-only restores) and reports the watchdog file's worst age
-over each reload window; it fails if any window goes over 10 s.
+over each reload window; it fails if any window goes over 10 s. With
+`--wait-uptime N` it then holds the same boot only until guest uptime N
+seconds (for example 990 s, just past the stock crashlog cleanup pass at
+about 15 min after engine start) before capturing the guest logread and
+worst watchdog age, instead of running a long idle soak.
 
 The soak also writes the worst watchdog-file age it saw to
 `/var/volatile/s4-wdmon-max` and prints it as `WORST_WD`.

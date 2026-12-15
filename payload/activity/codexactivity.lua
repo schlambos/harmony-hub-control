@@ -391,7 +391,7 @@ function engineReload._sendOne(message, names)
     steps = steps + 1
     if steps % 20 == 0 and type(configReady) == "table" and
         type(configReady.publish) == "function" then
-      pcall(configReady.publish)
+      pcall(configReady.publish, true)
     end
     system.blockingSleep(100)
   end
@@ -447,6 +447,13 @@ function engineReload.send(message, names)
       end
       if result ~= true then
         return result
+      end
+      -- Each stock config_new handler can block this Lua task for tens of
+      -- seconds; refresh the readiness file between messages even when its
+      -- state text has not changed, so back-to-back restores never look like
+      -- a stopped plugin to codex_webui.
+      if type(configReady) == "table" and type(configReady.publish) == "function" then
+        pcall(configReady.publish, true)
       end
     end
     return true
@@ -7535,7 +7542,7 @@ function remoteMapRepair.checkAuto()
   remoteMapRepair.retryCount = 0
   remoteMapRepair.cooldownTicks = 0
   if not (res and res.ok) then
-    log.warning(
+    log.notice(
       "codexactivity: automatic remote map repair failed:",
       tostring(res and res.error or "unknown")
     )
@@ -7574,7 +7581,7 @@ function remoteMapRepair.checkDeviceMaps(refreshDevices)
       remoteMapRepair.deviceCheckCooldown = remoteMapRepair.RETRY_COOLDOWN_TICKS
       return false
     end
-    log.warning("codexactivity: device map repair failed:", tostring(res.error))
+    log.notice("codexactivity: device map repair failed:", tostring(res.error))
   end
   remoteMapRepair.deviceCheckPending = false
   remoteMapRepair.deviceRefreshPending = false
@@ -7740,11 +7747,18 @@ local function reloadRequestedResources()
     remoteMapRepair.reloadFailSuppressed = nil
   end
   remoteMapRepair.reloadPending = nil
-  if names == "all" then
+  local wasFullLoad = names == "all"
+  if wasFullLoad then
     needFullEngineLoad = false
+  end
+  if not wasFullLoad then
+    pcall(configReady.publish, true)
   end
   if not seen.DeviceList or not remoteMapRepair.checkDeviceMaps(true) then
     publishLocalRevision()
+  end
+  if not wasFullLoad then
+    pcall(configReady.publish, true)
   end
   log.notice("codexactivity: reloaded resources requested by codex_webui")
 end
@@ -7895,12 +7909,12 @@ end
 
 -- Replaced with a rename alone, never removed first: codex_webui reads a
 -- missing file as a stopped plugin.
-function configReady.publish()
+function configReady.publish(force)
   local ready, reason = configReady.state()
   local localMode = blockerActive()
   local state = (ready and "1:" or "0:") .. reason .. (localMode and ":local" or ":cloud")
   configReady.passes = configReady.passes + 1
-  if state == configReady.written and configReady.passes < configReady.refreshPasses then
+  if not force and state == configReady.written and configReady.passes < configReady.refreshPasses then
     return
   end
   configReady.passes = 0

@@ -287,6 +287,20 @@ lanDevFile = "br0; reboot"
 pass()
 check("a bogus lan-dev name falls back to Wi-Fi", sessionIp == WIFI, sessionIp)
 
+-- Wi-Fi absent (the VM has only eth0): a failed ifconfig lookup is cached,
+-- not forked by the 5 s advertise task on every pass. Each failed run writes
+-- a crash log to /cache, feeding the stock crashlog cleanup stall.
+lanDevFile = nil
+routes = { "eth0" }
+ifconfigAddr.ath0 = nil
+event("deladdr", "ath0", WIFI)
+popens = 0
+pass(); pass()
+check("an absent Wi-Fi interface: ifconfig is not run every pass", popens == 0, popens)
+ifconfigAddr.ath0 = WIFI
+event("newaddr", "ath0", WIFI)
+check("an absent Wi-Fi interface: a later newaddr is advertised again", sessionIp == WIFI, sessionIp)
+
 -- A5: repeating failure suppression in codex lan advertise (never log.error/
 -- warning/information; log first failure at notice, suppress repeats with a
 -- counter, log one notice with the suppressed count on recovery).

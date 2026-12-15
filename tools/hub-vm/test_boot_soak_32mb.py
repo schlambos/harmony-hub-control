@@ -466,6 +466,17 @@ def run_reloads(args, key: str) -> int:
                    "reload_line": text[:160]}
             out["reloads"].append(rec)
             print("RELOAD-DONE", json.dumps(rec, separators=(",", ":")), flush=True)
+        if getattr(args, "wait_uptime", 0):
+            # Hold the hub only until the named event: the stock crashlog
+            # task's cleanup pass runs about 15 min after engine start
+            # (baseline watchdog age peaked at uptime 933-938).
+            while True:
+                up = vm.uptime()
+                if up >= args.wait_uptime:
+                    break
+                time.sleep(min(30, max(1, args.wait_uptime - up)))
+            print("WAITED-TO-UPTIME", round(vm.uptime(), 1), flush=True)
+            out["wait_uptime"] = args.wait_uptime
         try:
             wd = vm.ssh("cat /var/volatile/s4-wdmon-reloads.log", timeout=60)
             out["wdmon"] = wd.splitlines()
@@ -592,6 +603,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--restore-kind", choices=("alternate", "bundle", "devices"), default="alternate")
     ap.add_argument("--skip-grow", action="store_true",
                     help="skip the 820 kB grow save (use the base image's existing backup)")
+    ap.add_argument("--wait-uptime", type=int, default=0,
+                    help="reloads mode: after the six reloads, wait only until this guest "
+                         "uptime (e.g. 990 for the stock crashlog cleanup pass) before capture")
     ap.add_argument("--json")
     args = ap.parse_args(argv)
     key = I.find_key()

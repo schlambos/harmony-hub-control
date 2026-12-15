@@ -608,19 +608,25 @@ local function installNetworkAttributeOverride()
 end
 
 local function ifaceAddr(dev)
-  if addrByLabel[dev] then
-    return addrByLabel[dev]
+  local cached = addrByLabel[dev]
+  if cached ~= nil then
+    return cached or nil
   end
   -- An address no netlink event has reported since this script started.
   local p = io.popen("ifconfig " .. dev .. " 2>/dev/null")
   if not p then
+    addrByLabel[dev] = false
     return nil
   end
   local out = p:read("*a") or ""
   p:close()
   -- Kept until a netlink event for it says otherwise: no fork every pass.
-  addrByLabel[dev] = string.match(out, "inet addr:(%d+%.%d+%.%d+%.%d+)")
-  return addrByLabel[dev]
+  -- A failed lookup (for example ath0 absent on a hub with no Wi-Fi) is
+  -- cached too; otherwise the 5 s advertise task forks ifconfig forever and
+  -- each failed run writes a crash log to /cache.
+  local addr = string.match(out, "inet addr:(%d+%.%d+%.%d+%.%d+)")
+  addrByLabel[dev] = addr or false
+  return addr
 end
 
 local function ssdpJoin(ip)
