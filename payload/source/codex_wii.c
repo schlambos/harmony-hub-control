@@ -20,9 +20,12 @@
  * One JSON result line goes to stdout; diagnostics go to stderr.
  *
  * The Harmony Hub image exposes the controller directly to Logitech's HAL
- * and does not run bluetoothd, so everything happens through a raw HCI
- * socket plus kernel L2CAP sockets (the kernel negotiates the L2CAP
- * channels; this program only supplies the Wii-side payloads).
+ * while bluetoothd owns the SDP listener on L2CAP PSM 1.  Everything else
+ * happens through a raw HCI socket plus kernel L2CAP sockets (the kernel
+ * negotiates the L2CAP channels; this program only supplies the Wii-side
+ * payloads).  When PSM 1 is already bound the Wiimote service record is
+ * published through bluetoothd's local sdpd socket instead of a private
+ * SDP server.
  *
  * Keep the Linux Bluetooth ABI declarations local so the helper can be
  * built with the repository's small static cross-toolchain without
@@ -42,6 +45,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -125,7 +129,7 @@
 #define DEFAULT_PAIR_TIMEOUT 120
 #define MAX_TIMEOUT 600
 #define ROLE_WATCH_MS 2500
-#define OFF_GRACE_MS 6000
+#define OFF_GRACE_MS 1200
 #define CONNECT_MS 15000
 
 struct sockaddr_hci {
@@ -955,6 +959,222 @@ static int l2cap_connect_channel(const unsigned char *wii_addr,
 }
 
 /* ------------------------------------------------------------------ */
+/* Wiimote service record via bluetoothd's local sdpd socket          */
+/* ------------------------------------------------------------------ */
+/*
+ * When a system SDP server already owns PSM 1 (bluetoothd on the hub),
+ * the Wiimote HID record is registered in its database over
+ * /var/run/sdp so the console's service search still resolves.
+ * Registered without SDP_RECORD_PERSIST: sdpd drops the record as soon
+ * as the session socket closes, so cleanup is automatic on every exit.
+ */
+
+#define SDPD_SOCKET_PATH "/var/run/sdp"
+#define SDP_SVC_REGISTER_REQ 0x75
+#define SDP_SVC_REGISTER_RSP 0x76
+#define SDP_SVC_REMOVE_REQ 0x79
+#define SDP_SVC_REMOVE_RSP 0x80
+#define SDP_ERROR_RSP 0x01
+/* sdp_device_record_register_binary flags (lib/sdp_lib.h) */
+#define SDP_RECORD_PERSIST 0x01
+#define SDP_DEVICE_RECORD 0x02
+
+/* A real Wiimote's HID service record, 463 bytes. */
+static const unsigned char wii_sdp_record[463] = {
+    0x36, 0x01, 0xCC, 0x09, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00, 0x00, 0x09,
+    0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x24, 0x09, 0x00, 0x04, 0x35, 0x0D,
+    0x35, 0x06, 0x19, 0x01, 0x00, 0x09, 0x00, 0x11, 0x35, 0x03, 0x19, 0x00,
+    0x11, 0x09, 0x00, 0x05, 0x35, 0x03, 0x19, 0x10, 0x02, 0x09, 0x00, 0x06,
+    0x35, 0x09, 0x09, 0x65, 0x6E, 0x09, 0x00, 0x6A, 0x09, 0x01, 0x00, 0x09,
+    0x00, 0x09, 0x35, 0x08, 0x35, 0x06, 0x19, 0x11, 0x24, 0x09, 0x01, 0x00,
+    0x09, 0x00, 0x0D, 0x35, 0x0F, 0x35, 0x0D, 0x35, 0x06, 0x19, 0x01, 0x00,
+    0x09, 0x00, 0x13, 0x35, 0x03, 0x19, 0x00, 0x11, 0x09, 0x01, 0x00, 0x25,
+    0x13, 0x4E, 0x69, 0x6E, 0x74, 0x65, 0x6E, 0x64, 0x6F, 0x20, 0x52, 0x56,
+    0x4C, 0x2D, 0x43, 0x4E, 0x54, 0x2D, 0x30, 0x31, 0x09, 0x01, 0x01, 0x25,
+    0x13, 0x4E, 0x69, 0x6E, 0x74, 0x65, 0x6E, 0x64, 0x6F, 0x20, 0x52, 0x56,
+    0x4C, 0x2D, 0x43, 0x4E, 0x54, 0x2D, 0x30, 0x31, 0x09, 0x01, 0x02, 0x25,
+    0x08, 0x4E, 0x69, 0x6E, 0x74, 0x65, 0x6E, 0x64, 0x6F, 0x09, 0x02, 0x00,
+    0x09, 0x01, 0x00, 0x09, 0x02, 0x01, 0x09, 0x01, 0x11, 0x09, 0x02, 0x02,
+    0x08, 0x04, 0x09, 0x02, 0x03, 0x08, 0x33, 0x09, 0x02, 0x04, 0x28, 0x00,
+    0x09, 0x02, 0x05, 0x28, 0x01, 0x09, 0x02, 0x06, 0x35, 0xDF, 0x35, 0xDD,
+    0x08, 0x22, 0x25, 0xD9, 0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x10,
+    0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x01, 0x06, 0x00, 0xFF,
+    0x09, 0x01, 0x91, 0x00, 0x85, 0x11, 0x95, 0x01, 0x09, 0x01, 0x91, 0x00,
+    0x85, 0x12, 0x95, 0x02, 0x09, 0x01, 0x91, 0x00, 0x85, 0x13, 0x95, 0x01,
+    0x09, 0x01, 0x91, 0x00, 0x85, 0x14, 0x95, 0x01, 0x09, 0x01, 0x91, 0x00,
+    0x85, 0x15, 0x95, 0x01, 0x09, 0x01, 0x91, 0x00, 0x85, 0x16, 0x95, 0x15,
+    0x09, 0x01, 0x91, 0x00, 0x85, 0x17, 0x95, 0x06, 0x09, 0x01, 0x91, 0x00,
+    0x85, 0x18, 0x95, 0x15, 0x09, 0x01, 0x91, 0x00, 0x85, 0x19, 0x95, 0x01,
+    0x09, 0x01, 0x91, 0x00, 0x85, 0x1A, 0x95, 0x01, 0x09, 0x01, 0x91, 0x00,
+    0x85, 0x20, 0x95, 0x06, 0x09, 0x01, 0x81, 0x00, 0x85, 0x21, 0x95, 0x15,
+    0x09, 0x01, 0x81, 0x00, 0x85, 0x22, 0x95, 0x04, 0x09, 0x01, 0x81, 0x00,
+    0x85, 0x30, 0x95, 0x02, 0x09, 0x01, 0x81, 0x00, 0x85, 0x31, 0x95, 0x05,
+    0x09, 0x01, 0x81, 0x00, 0x85, 0x32, 0x95, 0x0A, 0x09, 0x01, 0x81, 0x00,
+    0x85, 0x33, 0x95, 0x11, 0x09, 0x01, 0x81, 0x00, 0x85, 0x34, 0x95, 0x15,
+    0x09, 0x01, 0x81, 0x00, 0x85, 0x35, 0x95, 0x15, 0x09, 0x01, 0x81, 0x00,
+    0x85, 0x36, 0x95, 0x15, 0x09, 0x01, 0x81, 0x00, 0x85, 0x37, 0x95, 0x15,
+    0x09, 0x01, 0x81, 0x00, 0x85, 0x3D, 0x95, 0x15, 0x09, 0x01, 0x81, 0x00,
+    0x85, 0x3E, 0x95, 0x15, 0x09, 0x01, 0x81, 0x00, 0x85, 0x3F, 0x95, 0x15,
+    0x09, 0x01, 0x81, 0x00, 0xC0, 0x09, 0x02, 0x07, 0x35, 0x08, 0x35, 0x06,
+    0x09, 0x04, 0x09, 0x09, 0x01, 0x00, 0x09, 0x02, 0x08, 0x28, 0x00, 0x09,
+    0x02, 0x09, 0x28, 0x01, 0x09, 0x02, 0x0A, 0x28, 0x01, 0x09, 0x02, 0x0B,
+    0x09, 0x01, 0x00, 0x09, 0x02, 0x0C, 0x09, 0x0C, 0x80, 0x09, 0x02, 0x0D,
+    0x28, 0x00, 0x09, 0x02, 0x0E, 0x28, 0x00,
+};
+
+static int sdpd_open(void) {
+    struct sockaddr_un address;
+    int fd;
+
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    memset(&address, 0, sizeof(address));
+    address.sun_family = AF_UNIX;
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s",
+        SDPD_SOCKET_PATH);
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int sdpd_read_exact(int fd, unsigned char *buf, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t got = read(fd, buf + done, len - done);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return -1;
+        done += (size_t)got;
+    }
+    return 0;
+}
+
+/*
+ * One request/response on an sdpd session.  sdpd reads the whole PDU in
+ * a single recv(), so the request goes out in one write.
+ */
+static int sdpd_transact(int fd, unsigned int pdu_id,
+                         const unsigned char *params, size_t params_len,
+                         unsigned int *rsp_pdu, unsigned char *rsp,
+                         size_t rsp_cap, size_t *rsp_len,
+                         char *err, size_t errlen) {
+    static unsigned char request[5 + 512];
+    static unsigned int transaction;
+    unsigned char header[5];
+    unsigned int rsp_tid;
+    size_t plen;
+    ssize_t written;
+
+    if (params_len + 5 > sizeof(request)) {
+        snprintf(err, errlen, "request too large");
+        return -1;
+    }
+    transaction = (transaction + 1) & 0xffff;
+    request[0] = (unsigned char)pdu_id;
+    request[1] = (unsigned char)(transaction >> 8);
+    request[2] = (unsigned char)transaction;
+    request[3] = (unsigned char)(params_len >> 8);
+    request[4] = (unsigned char)params_len;
+    memcpy(request + 5, params, params_len);
+    do {
+        written = send(fd, request, 5 + params_len, MSG_NOSIGNAL);
+    } while (written < 0 && errno == EINTR);
+    if (written != (ssize_t)(5 + params_len)) {
+        snprintf(err, errlen, "write: %s",
+            written < 0 ? strerror(errno) : "short write");
+        return -1;
+    }
+    if (sdpd_read_exact(fd, header, sizeof(header)) != 0) {
+        snprintf(err, errlen, "read: %s", strerror(errno));
+        return -1;
+    }
+    rsp_tid = ((unsigned int)header[1] << 8) | header[2];
+    plen = ((size_t)header[3] << 8) | header[4];
+    if (rsp_tid != transaction || plen > rsp_cap) {
+        snprintf(err, errlen, "bad response tid=0x%04x len=%u",
+            rsp_tid, (unsigned int)plen);
+        return -1;
+    }
+    if (sdpd_read_exact(fd, rsp, plen) != 0) {
+        snprintf(err, errlen, "read: %s", strerror(errno));
+        return -1;
+    }
+    *rsp_pdu = header[0];
+    *rsp_len = plen;
+    return 0;
+}
+
+static void sdpd_remove_record(int fd, uint32_t handle);
+
+/*
+ * Publishes the Wiimote HID record in the local SDP database and returns
+ * the open session fd (the record lives exactly as long as the socket).
+ * On success *handle_out receives the allocated record handle.
+ */
+static int sdpd_register_wiimote(uint32_t *handle_out,
+                                 char *err, size_t errlen) {
+    unsigned char params[1 + sizeof(wii_sdp_record)];
+    unsigned char rsp[64];
+    size_t rsp_len;
+    unsigned int rsp_pdu;
+    int fd;
+
+    fd = sdpd_open();
+    if (fd < 0) {
+        snprintf(err, errlen, "connect %s: %s", SDPD_SOCKET_PATH,
+            strerror(errno));
+        return -1;
+    }
+    /*
+     * The record embeds handle 0x10000; if a stale registration from a
+     * killed run still occupies it, sdpd would silently keep the old
+     * (non-collectable) record.  Remove it first — failure is fine.
+     */
+    sdpd_remove_record(fd, 0x10000);
+    params[0] = 0; /* no persist, no device record: plain service record */
+    memcpy(params + 1, wii_sdp_record, sizeof(wii_sdp_record));
+    if (sdpd_transact(fd, SDP_SVC_REGISTER_REQ, params, sizeof(params),
+            &rsp_pdu, rsp, sizeof(rsp), &rsp_len, err, errlen) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (rsp_pdu == SDP_ERROR_RSP) {
+        snprintf(err, errlen, "record refused (sdp error)");
+        close(fd);
+        return -1;
+    }
+    if (rsp_pdu != SDP_SVC_REGISTER_RSP || rsp_len < 4) {
+        snprintf(err, errlen, "unexpected register response 0x%02x",
+            rsp_pdu);
+        close(fd);
+        return -1;
+    }
+    *handle_out = ((uint32_t)rsp[0] << 24) | ((uint32_t)rsp[1] << 16) |
+        ((uint32_t)rsp[2] << 8) | rsp[3];
+    return fd;
+}
+
+static void sdpd_remove_record(int fd, uint32_t handle) {
+    unsigned char params[4];
+    unsigned char rsp[16];
+    size_t rsp_len;
+    unsigned int rsp_pdu;
+    char err[96];
+
+    params[0] = (unsigned char)(handle >> 24);
+    params[1] = (unsigned char)(handle >> 16);
+    params[2] = (unsigned char)(handle >> 8);
+    params[3] = (unsigned char)handle;
+    if (sdpd_transact(fd, SDP_SVC_REMOVE_REQ, params, sizeof(params),
+            &rsp_pdu, rsp, sizeof(rsp), &rsp_len, err, sizeof(err)) != 0 ||
+        rsp_pdu != SDP_SVC_REMOVE_RSP) {
+        fprintf(stderr, "codex_wii: sdpd remove handle=0x%08lx: %s\n",
+            (unsigned long)handle, err);
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Event-driven pairing / power state machine                         */
 /* ------------------------------------------------------------------ */
 
@@ -963,7 +1183,8 @@ enum wii_mode {
     MODE_PAIR,
     MODE_STATE,
     MODE_POWER,
-    MODE_OFF
+    MODE_OFF,
+    MODE_ON
 };
 
 struct wii_ctx {
@@ -993,6 +1214,8 @@ struct wii_ctx {
     char state[16];
     char error[96];
     int pin_zero;
+    int trace;
+    long trace_t0;
     /* accepted channel sockets for the pairing emulation */
     int sdp_sock;
     int ctrl_sock;
@@ -1000,14 +1223,19 @@ struct wii_ctx {
     int sdp_listen;
     int ctrl_listen;
     int data_listen;
+    /* bluetoothd sdpd session while our record is registered */
+    int sdpd_fd;
+    uint32_t sdpd_handle;
     /* outgoing power-off channels */
     int off_ctrl_req;
     int off_data_req;
 };
 
 static void ctx_close_channels(struct wii_ctx *ctx) {
+    /* Closing sdpd_fd drops the registered record (non-persistent). */
     int *socks[] = { &ctx->sdp_sock, &ctx->ctrl_sock, &ctx->data_sock,
-        &ctx->sdp_listen, &ctx->ctrl_listen, &ctx->data_listen };
+        &ctx->sdp_listen, &ctx->ctrl_listen, &ctx->data_listen,
+        &ctx->sdpd_fd };
     size_t i;
     for (i = 0; i < sizeof(socks) / sizeof(socks[0]); i++) {
         if (*socks[i] >= 0) {
@@ -1110,6 +1338,10 @@ static void handle_event(struct wii_ctx *ctx, unsigned int event,
                          const unsigned char *payload, size_t payload_len) {
     char peer[18];
 
+    if (ctx->trace) {
+        fprintf(stderr, "codex_wii: t=%ld evt=0x%02x len=%u\n",
+            now_ms() - ctx->trace_t0, event, (unsigned int)payload_len);
+    }
     switch (event) {
     case EVT_CONN_REQUEST:
         if (payload_len < 10) break;
@@ -1173,9 +1405,11 @@ static void handle_event(struct wii_ctx *ctx, unsigned int event,
         ctx->connect_pending = 0;
         ctx->phase_deadline = now_ms() + ROLE_WATCH_MS;
         fprintf(stderr, "codex_wii: connected handle=0x%04x\n", ctx->handle);
-        if (ctx->mode == MODE_POWER) {
-            send_disconnect(ctx, REASON_POWER_OFF);
-        } else if (ctx->mode == MODE_OFF) {
+        if (ctx->mode == MODE_POWER || ctx->mode == MODE_OFF ||
+            ctx->mode == MODE_STATE) {
+            /* Like a real remote: open the HID channels to the console.
+               A running console accepts them, standby refuses — that is
+               also the on/off discriminator for state probes. */
             ctx->off_ctrl_req = 1;
         }
         break;
@@ -1222,13 +1456,14 @@ static void handle_event(struct wii_ctx *ctx, unsigned int event,
         }
         break;
     case EVT_MODE_CHANGE:
-        if (payload_len >= 3 && ctx->connected &&
-            get_le16(payload + 1) == ctx->handle && payload[2] == 2) {
+        if (payload_len >= 6 && ctx->connected &&
+            get_le16(payload + 1) == ctx->handle && payload[3] == 2) {
             ctx->sniffed = 1;
             if (ctx->mode == MODE_PAIR && ctx->auth_ok) {
                 send_disconnect(ctx, REASON_USER_ENDED);
                 ctx->pair_done = 1;
-            } else if (ctx->mode == MODE_OFF && ctx->off_ready) {
+            } else if ((ctx->mode == MODE_POWER ||
+                    ctx->mode == MODE_OFF) && ctx->off_ready) {
                 send_disconnect(ctx, REASON_POWER_OFF);
             }
         }
@@ -1327,10 +1562,29 @@ static int run_discover_or_pair(struct wii_ctx *ctx, int timeout_s) {
 
     if (ctx->mode == MODE_PAIR) {
         ctx->sdp_listen = l2cap_listen(SDP_PSM);
+        if (ctx->sdp_listen < 0) {
+            /*
+             * PSM 1 already has a server (bluetoothd): publish the
+             * Wiimote record in its database instead.  The session fd
+             * stays open so the record lives for this pairing run.
+             */
+            char sdp_err[128] = "";
+            ctx->sdpd_fd = sdpd_register_wiimote(&ctx->sdpd_handle,
+                sdp_err, sizeof(sdp_err));
+            if (ctx->sdpd_fd < 0) {
+                snprintf(ctx->error, sizeof(ctx->error),
+                    "sdp unavailable: %s", sdp_err);
+                ctx_close_channels(ctx);
+                adapter_restore(ctx->fd, &saved);
+                return 1;
+            }
+            fprintf(stderr,
+                "codex_wii: sdpd registered record handle=0x%08lx\n",
+                (unsigned long)ctx->sdpd_handle);
+        }
         ctx->ctrl_listen = l2cap_listen(HID_CONTROL_PSM);
         ctx->data_listen = l2cap_listen(HID_DATA_PSM);
-        if (ctx->sdp_listen < 0 || ctx->ctrl_listen < 0 ||
-            ctx->data_listen < 0) {
+        if (ctx->ctrl_listen < 0 || ctx->data_listen < 0) {
             snprintf(ctx->error, sizeof(ctx->error),
                 "l2cap listeners unavailable");
             ctx_close_channels(ctx);
@@ -1500,23 +1754,85 @@ static int run_discover_or_pair(struct wii_ctx *ctx, int timeout_s) {
     return ctx->success ? 0 : 1;
 }
 
+/*
+ * Resets the per-run link state so the discrete on/off verbs can run a
+ * state probe first and then reuse the ctx for the action pass.
+ */
+static void ctx_reset_link_state(struct wii_ctx *ctx) {
+    ctx->finished = 0;
+    ctx->success = 0;
+    ctx->connected = 0;
+    ctx->handle = 0;
+    ctx->disconnect_pending = 0;
+    ctx->phase_deadline = 0;
+    ctx->sniffed = 0;
+    ctx->auth_ok = 0;
+    ctx->pair_done = 0;
+    ctx->activity_seen = 0;
+    ctx->role_slave_seen = 0;
+    ctx->grace_deadline = 0;
+    ctx->off_ready = 0;
+    ctx->off_ctrl_req = 0;
+    ctx->off_data_req = 0;
+    ctx->state[0] = 0;
+    ctx->error[0] = 0;
+}
+
 static int run_connect_mode(struct wii_ctx *ctx) {
     long deadline = now_ms() + CONNECT_MS;
     int l2cap_off_tried = 0;
+    struct adapter_saved saved;
+    int impersonated = 0;
 
+    /*
+     * Present the Wiimote identity before connecting, like a real remote
+     * does for every connect: the console only negotiates a HID session
+     * with what looks like its paired remote, and it only honours the
+     * power-off disconnect reason on that established session.
+     */
+    if (adapter_snapshot(ctx->fd, &saved) == 0 &&
+        adapter_impersonate_remote(ctx->fd, NULL, NULL) == 0) {
+        impersonated = 1;
+    }
+    /*
+     * Also listen for console-initiated HID channels — depending on its
+     * state the console may open the control/interrupt channels to the
+     * remote itself instead of answering remote-initiated connects.
+     */
+    ctx->ctrl_listen = l2cap_listen(HID_CONTROL_PSM);
+    ctx->data_listen = l2cap_listen(HID_DATA_PSM);
+    if (ctx->ctrl_listen < 0 || ctx->data_listen < 0) {
+        fprintf(stderr, "codex_wii: hid channel listeners unavailable\n");
+    }
     run_hciconfig("putkey", ctx->wii_str); /* pre-load stored key */
     start_connect(ctx);
-    if (!ctx->connect_pending) return 1;
+    if (!ctx->connect_pending) {
+        if (impersonated) adapter_restore(ctx->fd, &saved);
+        return 1;
+    }
 
     while (!ctx->finished && !stop_requested && now_ms() < deadline) {
-        struct pollfd pfds[4];
+        struct pollfd pfds[8];
         int n = 0;
         int idx_ctrl = -1, idx_data = -1;
+        int idx_ctrl_l = -1, idx_data_l = -1;
         int rc;
 
         pfds[n].fd = ctx->fd;
         pfds[n].events = POLLIN;
         pfds[n++].revents = 0;
+        if (ctx->ctrl_listen >= 0) {
+            idx_ctrl_l = n;
+            pfds[n].fd = ctx->ctrl_listen;
+            pfds[n].events = POLLIN;
+            pfds[n++].revents = 0;
+        }
+        if (ctx->data_listen >= 0) {
+            idx_data_l = n;
+            pfds[n].fd = ctx->data_listen;
+            pfds[n].events = POLLIN;
+            pfds[n++].revents = 0;
+        }
         if (ctx->ctrl_sock >= 0) {
             idx_ctrl = n;
             pfds[n].fd = ctx->ctrl_sock;
@@ -1550,6 +1866,34 @@ static int run_connect_mode(struct wii_ctx *ctx) {
                 }
             }
         }
+        if (rc > 0 && idx_ctrl_l >= 0 &&
+            (pfds[idx_ctrl_l].revents & POLLIN)) {
+            int accepted = accept(ctx->ctrl_listen, NULL, NULL);
+            if (accepted >= 0) {
+                if (ctx->ctrl_sock >= 0) {
+                    close(accepted);
+                } else {
+                    ctx->ctrl_sock = accepted;
+                    ctx->activity_seen = 1;
+                    fprintf(stderr, "codex_wii: console opened hid "
+                        "control channel\n");
+                }
+            }
+        }
+        if (rc > 0 && idx_data_l >= 0 &&
+            (pfds[idx_data_l].revents & POLLIN)) {
+            int accepted = accept(ctx->data_listen, NULL, NULL);
+            if (accepted >= 0) {
+                if (ctx->data_sock >= 0) {
+                    close(accepted);
+                } else {
+                    ctx->data_sock = accepted;
+                    ctx->activity_seen = 1;
+                    fprintf(stderr, "codex_wii: console opened hid "
+                        "data channel\n");
+                }
+            }
+        }
         if (rc > 0 && idx_ctrl >= 0 && (pfds[idx_ctrl].revents & POLLIN)) {
             unsigned char pkt[64];
             if (read(ctx->ctrl_sock, pkt, sizeof(pkt)) <= 0) {
@@ -1570,7 +1914,8 @@ static int run_connect_mode(struct wii_ctx *ctx) {
             }
         }
 
-        if (ctx->mode == MODE_OFF && ctx->connected) {
+        if (ctx->connected && ctx->mode != MODE_DISCOVER &&
+            ctx->mode != MODE_PAIR) {
             /* Mirror the reference flow: open the HID control and data
                channels like a remote that just woke up, then let the
                console settle (sniff or grace timeout) before the
@@ -1583,7 +1928,11 @@ static int run_connect_mode(struct wii_ctx *ctx) {
                 l2cap_off_tried = 1;
                 fprintf(stderr, "codex_wii: hid control channel %s\n",
                     ctx->ctrl_sock >= 0 ? "open" : "failed");
+                if (ctx->ctrl_sock >= 0) ctx->activity_seen = 1;
             }
+        }
+        if ((ctx->mode == MODE_POWER || ctx->mode == MODE_OFF) &&
+            ctx->connected) {
             if (ctx->ctrl_sock >= 0 && ctx->data_sock < 0 &&
                 !ctx->off_data_req) {
                 ctx->data_sock = l2cap_connect_channel(ctx->wii,
@@ -1620,6 +1969,8 @@ static int run_connect_mode(struct wii_ctx *ctx) {
     if (ctx->connected) {
         send_disconnect(ctx, REASON_USER_ENDED);
     }
+    if (impersonated) adapter_restore(ctx->fd, &saved);
+    ctx->connected = 0;
     if (!ctx->finished) {
         snprintf(ctx->error, sizeof(ctx->error), "timeout");
         if (ctx->mode == MODE_STATE) {
@@ -1640,6 +1991,7 @@ int main(int argc, char **argv) {
     ctx.mode = MODE_DISCOVER;
     ctx.sdp_sock = ctx.ctrl_sock = ctx.data_sock = -1;
     ctx.sdp_listen = ctx.ctrl_listen = ctx.data_listen = -1;
+    ctx.sdpd_fd = -1;
 
     close_inherited_fds();
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1660,6 +2012,9 @@ int main(int argc, char **argv) {
             timeout_s = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--pin-zero") == 0) {
             ctx.pin_zero = 1;
+        } else if (strcmp(argv[i], "--trace") == 0) {
+            ctx.trace = 1;
+            ctx.trace_t0 = now_ms();
         }
     }
     if (timeout_s < 10) timeout_s = 10;
@@ -1675,7 +2030,9 @@ int main(int argc, char **argv) {
         ctx.mode = MODE_POWER;
     } else if (strcmp(verb, "off") == 0) {
         ctx.mode = MODE_OFF;
-    } else if (strcmp(verb, "on") == 0 || strcmp(verb, "unpair") == 0) {
+    } else if (strcmp(verb, "on") == 0) {
+        ctx.mode = MODE_ON;
+    } else if (strcmp(verb, "unpair") == 0) {
         /* handled below */
     } else {
         fprintf(stderr, "codex_wii: unknown command %s\n", verb);
@@ -1726,18 +2083,13 @@ int main(int argc, char **argv) {
 
     if (ctx.mode == MODE_DISCOVER || ctx.mode == MODE_PAIR) {
         rc = run_discover_or_pair(&ctx, timeout_s);
-    } else if (strcmp(verb, "on") == 0) {
+    } else if (ctx.mode == MODE_ON) {
         /* discrete on: probe first, wake only when the console is off */
         ctx.mode = MODE_STATE;
         rc = run_connect_mode(&ctx);
         if (rc == 0 && strcmp(ctx.state, "off") == 0) {
-            ctx.state[0] = 0;
-            ctx.error[0] = 0;
             ctx.mode = MODE_POWER;
-            ctx.finished = 0;
-            ctx.success = 0;
-            ctx.activity_seen = 0;
-            ctx.role_slave_seen = 0;
+            ctx_reset_link_state(&ctx);
             rc = run_connect_mode(&ctx);
         } else if (rc == 0 && strcmp(ctx.state, "on") == 0) {
             ctx.success = 1; /* already on */
@@ -1751,17 +2103,8 @@ int main(int argc, char **argv) {
         ctx.mode = MODE_STATE;
         rc = run_connect_mode(&ctx);
         if (rc == 0 && strcmp(ctx.state, "on") == 0) {
-            ctx.state[0] = 0;
-            ctx.error[0] = 0;
             ctx.mode = MODE_OFF;
-            ctx.finished = 0;
-            ctx.success = 0;
-            ctx.activity_seen = 0;
-            ctx.role_slave_seen = 0;
-            ctx.grace_deadline = 0;
-            ctx.off_ready = 0;
-            ctx.off_ctrl_req = 0;
-            ctx.off_data_req = 0;
+            ctx_reset_link_state(&ctx);
             rc = run_connect_mode(&ctx);
         } else if (rc == 0 && strcmp(ctx.state, "off") == 0) {
             ctx.success = 1; /* already off */

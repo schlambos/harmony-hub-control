@@ -9,12 +9,16 @@ and watches for that pattern.
 ## What it does (and does not do)
 
 - **Supported — Wii power on/off:** Sends the same HCI sequence a paired Wii
-  Remote sends — an ACL connection followed by `HCI_Disconnect` with reason
-  `0x15` ("remote device terminated connection due to power off"). Power off
-  additionally opens the HID control channel and waits for the console's
-  sniff-mode handshake, exactly like a real remote's power button.
-- **Supported — power state:** The **State** command reports `on`, `off`, or
-  `unreachable` using the same connect probe the power sequence uses.
+  Remote sends — connect impersonating `Nintendo RVL-CNT-01`, open the HID
+  control and interrupt channels like a waking remote (the console
+  authenticates the link against the stored pairing key), then once the
+  session is established send `HCI_Disconnect` with reason `0x15` ("remote
+  device terminated connection due to power off"). The same sequence wakes
+  a standby console — it refuses the HID channels but still watches the
+  link, so the disconnect alone is the wake trigger.
+- **Supported — power state:** The **State** command reports `on`, `off`,
+  or `unreachable`: it connects and tries to open the HID control channel —
+  a running console accepts it, a standby console refuses it.
 - **Not supported — Wii U:** the Wii U GamePad pairing and power protocol is
   different and untested.
 - **Not supported — remote/game control:** This feature is power-only. Point
@@ -36,10 +40,13 @@ and watches for that pattern.
 1. Open the **Web app** (`http://<hub-ip>:8080/`) or **Desktop app** and go to
    **Devices → + (Add a device)**.
 2. Choose **Nintendo Wii (Bluetooth power)**.
-3. Press the **red SYNC button on the Wii**, then tap **Discover** in the
-   sheet. While the Wii is in sync mode the hub listens for the console's
-   paging and reports its Bluetooth MAC (up to ~30 seconds). The discovered
-   **Wii Bluetooth MAC** is filled in for you.
+3. **Power the Wii on** — the SYNC button only works while the console is
+   running; in standby a SYNC press is ignored (the player LEDs should
+   flash when the console searches). Press the **red SYNC button on the
+   Wii**, then tap **Discover** in the sheet. While the Wii is in sync mode
+   the hub listens for the console's paging and reports its Bluetooth MAC
+   (up to ~30 seconds). The discovered **Wii Bluetooth MAC** is filled in
+   for you.
 4. Tap **Pair**. Keep the Wii in sync mode (press SYNC again if the pairing
    search ended); the hub advertises itself as `Nintendo RVL-CNT-01`, answers
    the console's SDP requests, exchanges the link key the console derives
@@ -65,25 +72,36 @@ reveal it. Enter it in normal order, e.g. `AA:BB:CC:11:22:33`.
 
 ## How it works
 
-- The hub does not run `bluetoothd`; `codex_wii` drives `hci0` directly over a
-  raw HCI socket for commands and events, and uses kernel L2CAP sockets for
-  the SDP and HID channels the console opens during pairing and power-off.
+- `codex_wii` drives `hci0` directly over a raw HCI socket for commands and
+  events, and uses kernel L2CAP sockets for the HID channels. On hubs where
+  `bluetoothd` already owns the SDP listener (PSM 1), the Wiimote service
+  record is registered in bluetoothd's database over its local
+  `/var/run/sdp` socket instead — non-persistent, so sdpd drops it
+  automatically when the pairing run ends. Where PSM 1 is free, the helper
+  serves the SDP record itself.
 - `on`, `off`, `power`, and `state` are serialized per console under
   `/var/run/codex_wii.lock`; the engine's presses from 127.0.0.1 need no Web
   UI credentials, like `/api/switch2/cmd`.
-- **Power on** is `connect` + `HCI_Disconnect(0x15)`. **Power off** is
-  `connect`, open the HID control channel (PSM `0x11`), wait for the console
-  to move the link into sniff mode (the same signal that completes pairing),
-  then `HCI_Disconnect(0x15)`. **PowerToggle** sends the toggle pattern.
+- Every connect-mode command first adopts the Wiimote identity
+  (`Nintendo RVL-CNT-01`, peripheral class) and pre-loads the stored link
+  key — the console only talks to what looks like its paired remote.
+- **PowerToggle / Power off on a running console:** `connect`, open the HID
+  control channel (PSM `0x11`) then the interrupt channel (PSM `0x13`), let
+  the console settle (it moves the link to sniff mode, like at the end of a
+  real pairing), then `HCI_Disconnect(0x15)`.
+- **Power on from standby:** the standby console accepts the ACL connect
+  but refuses the HID channels; after a short grace the same
+  `HCI_Disconnect(0x15)` is sent anyway — that is the wake trigger.
 - The hub's public Bluetooth MAC and existing pairings are untouched — the
-  helper impersonates `RVL-CNT-01` only while pairing/discovery runs, and
-  restores the adapter afterwards.
+  helper impersonates `RVL-CNT-01` only while a flow runs, and restores the
+  adapter's name, class and scan settings afterwards.
 
 ## Troubleshooting
 
 - **Discover finds nothing:** the Wii only pages for remotes while its sync
-  search runs. Press the console's SYNC button first, then Discover. Metal
-  racks or cabinets can attenuate Bluetooth — keep the hub near the Wii.
+  search runs — and only while the console is **on**. If pressing SYNC does
+  not make the blue player LEDs flash, power the Wii on first. Metal racks
+  or cabinets can attenuate Bluetooth — keep the hub near the Wii.
 - **Pair times out:** keep the console in sync mode for the whole attempt;
   press SYNC again partway if needed. Retry once — the Wii only accepts a few
   pairing candidates at a time.
