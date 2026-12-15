@@ -68,7 +68,7 @@ Then open `http://<hub-ip>:8080/` on your phone or computer.
 
 **Devices and activities**
 
-- Codes from the Logitech catalog (while Logitech's servers are up), IRDB, Flipper or Pronto, or learned from the original remote ([devices and codes guide](docs/DEVICES_AND_CODES_GUIDE.md)).
+- Codes from the Logitech catalog, IRDB, Flipper or Pronto, or learned from the original remote ([devices and codes guide](docs/DEVICES_AND_CODES_GUIDE.md)).
 - Activities that handle power order and inputs for you ([activities guide](docs/ACTIVITIES_GUIDE.md)).
 
 **Beyond infrared**
