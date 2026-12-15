@@ -152,6 +152,9 @@ local function newHarness()
   -- helper task stays parked until releaseEngine().
   local engineParked, parkedTasks, configNewArgs, saveCount = false, {}, {}, 0
   local saveToFs, registerUnload, sentMessages, savedNames, decodeCalls = false, false, {}, {}, 0
+  -- A hal whose answer to this worker's command was lost: the helper task
+  -- that sent it stays parked until releaseHal().
+  local halParked, parkedHal, halCommands = false, {}, {}
   local etags = {}
 
   local function recordLog(level, ...)
@@ -220,6 +223,7 @@ local function newHarness()
     "tasks.harmonywebservices.core.statedigest",
     "tasks.connectserver.core.utils",
     "tasks.automation.apihandler.automation",
+    "tasks.hal.core.hbus",
   }) do
     package.loaded[name] = nil
     package.preload[name] = nil
@@ -259,6 +263,11 @@ local function newHarness()
         if name == "codexactivity-reload" and engineParked then
           local task = { fn = fn, status = "running" }
           parkedTasks[#parkedTasks + 1] = task
+          return task
+        end
+        if name == "codexactivity-hal" and halParked then
+          local task = { fn = fn, status = "running" }
+          parkedHal[#parkedHal + 1] = task
           return task
         end
         -- Barrier / one-off helper tasks complete immediately in this unit harness.
@@ -349,7 +358,10 @@ local function newHarness()
     return {
       instance = function()
         return {
-          command = function() return { code = 200, data = { Devices = {} } } end,
+          command = function(_, name)
+            halCommands[#halCommands + 1] = { name = name, atMs = clockMs }
+            return { code = 200, data = { Devices = {} } }
+          end,
         }
       end,
     }
@@ -412,6 +424,17 @@ local function newHarness()
       end
       parkedTasks = {}
     end,
+    setHalParked = function(v) halParked = v end,
+    releaseHal = function()
+      halParked = false
+      for _, task in ipairs(parkedHal) do
+        task.fn()
+        task.status = "dead"
+      end
+      parkedHal = {}
+    end,
+    parkedHalCount = function() return #parkedHal end,
+    halCommands = halCommands,
     configNewArgs = configNewArgs,
     sentMessages = sentMessages,
     savedNames = savedNames,
@@ -736,6 +759,21 @@ check("an engine that never answers a reload does not park the worker",
 check("the wait for the engine ends by the clock, inside codex_webui's 120 s",
   stoppedOn == "slept" and waitedMs >= 60000 and waitedMs < webuiWriterBudgetMs + (webuiLockBudgetMs or 0) - 20000,
   tostring(waitedMs) .. " ms")
+do
+  -- codex_webui reads a heartbeat that has not moved for 150 s as a writer
+  -- that stopped. Waiting for a reload is not that: the report keeps moving.
+  local beats, last, worstGap = 0, beforeMs, 0
+  for _, write in ipairs(stuck.readyWrites) do
+    if write.atMs > beforeMs and write.atMs <= beforeMs + waitedMs then
+      beats = beats + 1
+      if write.atMs - last > worstGap then worstGap = write.atMs - last end
+      last = write.atMs
+    end
+  end
+  check("the heartbeat keeps moving through the wait for a reload",
+    beats >= 30 and worstGap <= 2500,
+    tostring(beats) .. " reports, longest gap " .. tostring(worstGap) .. " ms")
+end
 if stoppedOn == "slept" then
   local savesBefore = stuck.saveCount()
   stuck.fs[REQUEST_FILE] = '{"id":"read-while-reloading","op":"Status"}'
@@ -776,6 +814,139 @@ if stoppedOn == "slept" then
   ready = stuck.readyWrites[#stuck.readyWrites]
   check("and reports ready again", ready and ready.data and ready.data.ready == true,
     ready and encodeJson(ready.data) or "no report")
+end
+
+-- A hal that never answers this worker's own command (its answer went to
+-- another task's command: stock's hal task keeps one sender per turn) must
+-- not park the worker. Before, the worker never ran again and every save
+-- waited out codex_webui's two minutes.
+do
+  local lost = newHarness()
+  lost.step(1)
+  local sentBefore = #lost.halCommands
+  lost.setHalParked(true)
+  lost.fs[REQUEST_FILE] = '{"id":"repair-1","op":"RepairRemoteActivityMaps"}'
+  local t0 = lost.nowMs()
+  local why = lost.resume()
+  local waited = lost.nowMs() - t0
+  local reply = responseOf(lost)
+  check("a hal that never answers does not park the worker",
+    why == "slept" and reply ~= nil and reply.id == "repair-1",
+    "stopped on " .. tostring(why) .. ", reply " .. (reply and encodeJson(reply) or "none"))
+  check("the wait for hal ends by the clock (8 s), and the request says why",
+    waited >= 8000 and waited < 12000 and reply ~= nil and reply.ok == false and
+      tostring(reply.error):find("could not read paired remotes", 1, true) ~= nil,
+    tostring(waited) .. " ms, " .. (reply and encodeJson(reply) or "none"))
+  check("exactly one hal helper is left waiting", lost.parkedHalCount() == 1,
+    tostring(lost.parkedHalCount()))
+  do
+    -- The pass's own report is written at its start. One written 8 s in, in
+    -- the same pass, is the worker's keep-alive beating mid-pass.
+    local beatInPass = false
+    for _, write in ipairs(lost.readyWrites) do
+      if write.atMs >= t0 + 8000 and write.atMs <= lost.nowMs() then beatInPass = true end
+    end
+    check("the heartbeat moves inside a long pass (the worker's keep-alive carries it)", beatInPass)
+  end
+  local notices = 0
+  for _, entry in ipairs(lost.logEntries) do
+    if entry.text:find("hal has not answered", 1, true) then
+      notices = notices + 1
+      check("the give-up is logged as a notice, never a crash-level line", entry.level == "notice", entry.level)
+    end
+  end
+  check("and logged once", notices == 1, tostring(notices))
+
+  -- While that one is out, nothing more is sent to hal and nothing waits.
+  lost.fs[REQUEST_FILE] = '{"id":"repair-2","op":"RepairRemoteActivityMaps"}'
+  t0 = lost.nowMs()
+  lost.step(1)
+  reply = responseOf(lost)
+  check("while a hal command is unanswered the next one is refused at once",
+    reply ~= nil and reply.id == "repair-2" and reply.ok == false and lost.nowMs() - t0 <= 1000 and
+      lost.parkedHalCount() == 1,
+    tostring(lost.nowMs() - t0) .. " ms, " .. tostring(lost.parkedHalCount()) .. " waiting")
+  lost.fs[REQUEST_FILE] = '{"id":"status-1","op":"Status"}'
+  lost.step(1)
+  reply = responseOf(lost)
+  check("and the worker keeps answering", reply ~= nil and reply.id == "status-1" and reply.ok == true,
+    reply and encodeJson(reply) or "none")
+
+  -- hal answers after all: the helper ends and the worker asks again.
+  lost.releaseHal()
+  lost.fs[REQUEST_FILE] = '{"id":"repair-3","op":"RepairRemoteActivityMaps"}'
+  lost.step(1)
+  check("once hal has answered, the worker asks it again",
+    #lost.halCommands > sentBefore + 1 and lost.parkedHalCount() == 0,
+    tostring(#lost.halCommands - sentBefore) .. " commands")
+
+  -- Never beside our own reload: with a reload helper out, no hal command.
+  local beside = newHarness()
+  beside.step(1)
+  beside.setEngineParked(true)
+  beside.fs[RELOAD_FLAG] = "DeviceList\n"
+  check("parked engine setup for the hal guard", beside.resume() == "slept")
+  local halBefore = #beside.halCommands
+  beside.step(6)
+  check("while a reload helper is out, this worker sends hal nothing",
+    #beside.halCommands == halBefore, tostring(#beside.halCommands - halBefore) .. " commands")
+
+  -- A save that keeps the worker inside one pass for minutes (a large
+  -- config on a 32 MB hub) still beats: the worker's keep-alive calls carry
+  -- the heartbeat, at most every 2 s, and only the worker's.
+  local long = newHarness()
+  long.step(1)
+  local writesBefore = #long.readyWrites
+  local co = coroutine.create(function() return true end)
+  -- Not the worker: nothing is written however often keep-alive runs.
+  local src = io.open(repoRoot .. "/payload/activity/codexactivity.lua"):read("*a")
+  check("keep-alive beats only for the worker task",
+    src:find("configReady.workerTask ~= nil and coroutine.running() == configReady.workerTask", 1, true) ~= nil and
+      src:find("now - configReady.beatAt >= 2000", 1, true) ~= nil)
+  check("a worker that stops clears its claim on the heartbeat",
+    src:find("configReady.workerTask = nil\n  configReady.clear()", 1, true) ~= nil)
+  coroutine.resume(co)
+  check("no heartbeat is written outside a worker pass", #long.readyWrites == writesBefore,
+    tostring(#long.readyWrites - writesBefore))
+
+  -- Three minutes on, "try again in a minute" has stopped being true.
+  local stale = newHarness()
+  stale.step(1)
+  stale.setEngineParked(true)
+  stale.fs[RELOAD_FLAG] = "DeviceList\n"
+  check("parked engine setup for the stuck message", stale.resume() == "slept")
+  stale.step(370) -- 370 passes of 500 ms: past the 180 s
+  stale.fs[REQUEST_FILE] = '{"id":"write-much-later","op":"CommitDeviceSettings","deviceId":"1","settings":{}}'
+  stale.step(1)
+  local lateReply = responseOf(stale)
+  check("an engine that never came back says to restart the hub, not to wait",
+    lateReply ~= nil and lateReply.id == "write-much-later" and lateReply.ok == false and
+      lateReply.busy == nil and tostring(lateReply.error):find("Restart the hub", 1, true) ~= nil and
+      tostring(lateReply.error):find("Nothing was saved", 1, true) ~= nil,
+    lateReply and encodeJson(lateReply) or "no response")
+  check("with the key that tells the editors waiting cannot help",
+    lateReply ~= nil and lateReply.restartNeeded == true,
+    lateReply and encodeJson(lateReply) or "no response")
+  do
+    -- The readiness report tells the same story. While the worker waits for
+    -- the reload (before it gives up) the engine is inside it: "ready"
+    -- would let a restore start a second one. After the limit it says the
+    -- reload is stuck, which is not "try again".
+    local firstPending, readyWhileInside, last = nil, 0, nil
+    for i, write in ipairs(stale.readyWrites) do
+      if not firstPending and write.data and write.data.reason == "reload-pending" then firstPending = i end
+      if firstPending and i >= firstPending and write.data and write.data.ready == true then
+        readyWhileInside = readyWhileInside + 1
+      end
+      last = write.data
+    end
+    check("no report says ready from the moment the reload is asked for",
+      firstPending ~= nil and readyWhileInside == 0,
+      tostring(readyWhileInside) .. " reports ready; first pending at " .. tostring(firstPending))
+    check("and the last report says the reload is stuck, not pending",
+      last ~= nil and last.ready == false and last.reason == "reload-stuck",
+      last and encodeJson(last) or "no report")
+  end
 end
 
 -- Stage 1 low-memory staged commit & unload tests.

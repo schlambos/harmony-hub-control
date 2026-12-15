@@ -89,6 +89,12 @@ FUZZ_WEAK void activity_revision(const char *a, size_t al, const char *m, size_t
     if (out && outlen) snprintf(out, outlen, "0");
 }
 FUZZ_WEAK int offline_writer_lock(void) { return -1; }
+FUZZ_WEAK int offline_writer_unavailable(char *msg, size_t msglen, int *retry_after_s) {
+    if (msg && msglen) msg[0] = 0; if (retry_after_s) *retry_after_s = 0; return 0;
+}
+FUZZ_WEAK void send_writer_unavailable(int fd, int why, const char *msg, int retry_after_s) {
+    (void)fd; (void)why; (void)msg; (void)retry_after_s;
+}
 FUZZ_WEAK int offline_writer_request(const char *r, size_t rl, const char *id, char *rep, size_t replen, char *msg, size_t msglen) {
     (void)r; (void)rl; (void)id; if (rep && replen) rep[0] = 0; if (msg && msglen) msg[0] = 0; return -1;
 }
@@ -276,6 +282,7 @@ FUZZ_WEAK int sys_uname_text(char *out, size_t outlen) { if (out && outlen) out[
 FUZZ_WEAK int sys_meminfo_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
 FUZZ_WEAK int sys_mounts_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
 FUZZ_WEAK int sys_processes_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
+FUZZ_WEAK int sys_engine_running(void) { return -1; }
 FUZZ_WEAK int sys_ifconfig_text(const char *ifname, char *out, size_t outlen) {
     (void)ifname; if (out && outlen) out[0] = 0; return -1;
 }

@@ -198,12 +198,41 @@ local function localHetag()
   return tostring(math.floor(value))
 end
 
+-- The blank-hub check's state, the import-readiness report's, and the
+-- low-memory streaming save helpers share this one table: the chunk is near
+-- Lua's 200-local limit, so attaching helpers here avoids adding top-level locals.
+local configReady = {
+  file = "/var/volatile/codex-config-ready.json",
+  pollIntervalMs = 500,
+  refreshPasses = 4, -- rewritten about every 2 s at one pass per 500 ms
+  written = nil,
+  passes = 0,
+  blankHubChecked = false, -- the blank-hub check has started this boot
+  seedFailed = false, -- the blank-hub check ran and could not finish
+  -- What every writer answers while the hub is in cloud mode: what it means
+  -- and what to do, for the person who pressed Save.
+  blockerOff = "The cloud blocker is off, so nothing was changed. Melodious only changes a hub " ..
+    "that is cut off from Logitech's servers. Turn the cloud blocker on in Settings, System, " ..
+    "then try again.",
+}
+
 -- Keep /var/watchdog/luaworks fresh and give luaworks' cooperative scheduler
 -- a turn between heavy hash/JSON/disk phases so a large save cannot starve
 -- /usr/bin/watchdog (15 s reboot timeout) or stall port-8088 /api/state polls.
 local function keepAlive()
   if type(system.tiggleWatchDog) == "function" then
     pcall(system.tiggleWatchDog)
+  end
+  -- The worker's heartbeat, from the same calls that feed the watchdog: a
+  -- large save spends minutes between two passes on a 32 MB hub, and
+  -- codex_webui reads a heartbeat that has not moved for 150 s as a writer
+  -- that stopped. Only the worker task beats; at most once every 2 s.
+  if configReady.workerTask ~= nil and coroutine.running() == configReady.workerTask then
+    local now = nowMillis()
+    if now and (not configReady.beatAt or now - configReady.beatAt >= 2000 or now < configReady.beatAt) then
+      configReady.beatAt = now
+      pcall(configReady.publish, true)
+    end
   end
   if type(system.yield) == "function" and coroutine.running() ~= nil then
     system.yield()
@@ -243,19 +272,6 @@ local function sameValue(left, right, seen, budget)
   end
   return true
 end
-
--- The blank-hub check's state, the import-readiness report's, and the
--- low-memory streaming save helpers share this one table: the chunk is near
--- Lua's 200-local limit, so attaching helpers here avoids adding top-level locals.
-local configReady = {
-  file = "/var/volatile/codex-config-ready.json",
-  pollIntervalMs = 500,
-  refreshPasses = 4, -- rewritten about every 2 s at one pass per 500 ms
-  written = nil,
-  passes = 0,
-  blankHubChecked = false, -- the blank-hub check has started this boot
-  seedFailed = false, -- the blank-hub check ran and could not finish
-}
 
 local function resourceSnapshot(name)
   local status, etag, resource = resources.getResource(name)
@@ -339,34 +355,133 @@ local remoteImages = {}
 --   again", and keeps answering reads.
 --   A reload that was given up on, or refused, leaves the engine behind the
 --   files: when the helper comes back the worker asks for one full load.
+--   The busy state has a hard end. A reload the worker gave up on gets
+--   stuckMs more to come back. After that the engine is not coming back
+--   from it (measured in the 32 MB virtual hub, three times with the hub's
+--   log to show it: inside its reload
+--   the engine's main task waits for Logitech's hal task to answer a
+--   request of its own, rf.info; each time, another task's request reached
+--   that hal task within milliseconds of the engine's, and from then on the
+--   hal task logged "HAL connection retry" once a second and answered
+--   nobody. The engine process stays alive and idle and its main task stays
+--   parked until the hub restarts; nothing of ours released it). From then
+--   on every change gets one answer that says what happened and that the
+--   hub has to be restarted, and /api/config-ready says the same (reason
+--   "reload-stuck"): never "try again in a minute" again.
+--   Which requests those were differs: the stock Hue plugin's, asking for
+--   Wi-Fi status while its bridge is unreachable, every 30 s from several
+--   of its tasks; and others of Logitech's once the Hue gateway is gone.
+--   None of them can be kept away from inside this worker. So this worker's
+--   own hal requests are the ones it keeps clear of a reload: none is sent
+--   while one is being asked for or waited for, and a reload is not asked
+--   for while one of ours is still out (it gets a moment to finish first).
 local engineReload = {
   -- Longer than any reload measured on a hub, shorter than codex_webui's
   -- 120 s for the whole transaction with the save and the rollback around it.
   waitMs = 90000,
   waitSteps = 900,
+  -- After giving up: how long the engine gets to come back from the reload
+  -- before it is called stuck. The limit, from asking for the reload to the
+  -- final answer, is waitMs + stuckMs: four and a half minutes. A split
+  -- reload (several config_new messages) shares that one waitMs deadline
+  -- between all its parts; the clock starts with the first part and each
+  -- part gets only the time left.
+  stuckMs = 180000,
+  -- The helper inside a reload the worker gave up on and is still outstanding.
   helper = nil,
-  behind = false
+  -- The helper inside the reload the worker is waiting for now.
+  asked = nil,
+  -- True while a split multi-resource reload is sending its parts: the
+  -- engine is inside that reload between the parts too.
+  sending = false,
+  -- When the worker gave up on the helper above (ms).
+  gaveUpAt = nil,
+  behind = false,
+  -- Whether the stuck answer has been logged (once per stuck reload).
+  stuckLogged = false,
+  -- The two answers to a change while the engine is inside a reload the
+  -- worker gave up on. The first is also for the time a reload is merely
+  -- being waited for. codex_webui and the editors read the words of the
+  -- second; the key restartNeeded tells them apart without the words.
+  busyError = "The hub is still loading its last change. Nothing was saved: try again in a minute.",
+  restartError = "The hub has not finished loading its last change and is not going to. " ..
+    "Nothing was saved. Restart the hub (unplug it for ten seconds), wait two minutes and try again."
 }
 
+function engineReload.alive(task)
+  return task ~= nil and system.taskStatus(task) ~= "dead"
+end
+
+-- Whether the engine is inside a reload of ours: one being waited for, or
+-- one given up on that has not come back.
 function engineReload.busy()
-  if engineReload.helper and system.taskStatus(engineReload.helper) ~= "dead" then
+  if engineReload.sending then
     return true
   end
-  engineReload.helper = nil
+  if engineReload.alive(engineReload.asked) then
+    return true
+  end
+  engineReload.asked = nil
+  if engineReload.alive(engineReload.helper) then
+    return true
+  end
+  if engineReload.helper then
+    engineReload.helper = nil
+    engineReload.gaveUpAt = nil
+    engineReload.stuckLogged = false
+  end
   return false
+end
+
+-- The reload given up on has not come back within stuckMs: the engine is
+-- not going to finish it.
+function engineReload.stuck()
+  if not engineReload.helper or not engineReload.busy() or not engineReload.gaveUpAt then
+    return false
+  end
+  local now = nowMillis()
+  return now ~= nil and now - engineReload.gaveUpAt >= engineReload.stuckMs
+end
+
+-- "busy", engineReload.busyError while the engine may still come back;
+-- "restart", engineReload.restartError once it will not.
+function engineReload.refusal()
+  if not engineReload.stuck() then
+    return "busy", engineReload.busyError
+  end
+  if not engineReload.stuckLogged then
+    engineReload.stuckLogged = true
+    log.notice("codexactivity: the engine has not come back from its reload",
+      tostring(engineReload.stuckMs), "ms after the worker gave up on it; nothing more will be " ..
+      "loaded until the hub restarts")
+  end
+  return "restart", engineReload.restartError
 end
 
 -- In place of system.sendMessage("config_new", ...): the same answer, or
 -- false when the engine did not finish within waitMs or is still inside an
 -- earlier reload. Raises what sendMessage raised.
-function engineReload._sendOne(message, names)
+function engineReload._sendOne(message, names, budget, continuing)
   if type(system.addTask) ~= "function" or type(system.blockingSleep) ~= "function" or
       type(system.taskStatus) ~= "function" then
     return system.sendMessage(message, names)
   end
-  if engineReload.busy() then
+  if not continuing and engineReload.busy() then
     engineReload.behind = true
     return false
+  end
+  -- A hal request of ours still out would sit beside the engine's own
+  -- requests inside the reload (see the top of this table). Give it up to
+  -- halWaitMs to come back first, once per request: one that never does
+  -- must not delay every later reload, and the engine is asked then.
+  if type(system.blockingSleep) == "function" and engineReload.alive(engineReload.halHelper) and
+      engineReload.halWaitedFor ~= engineReload.halHelper then
+    engineReload.halWaitedFor = engineReload.halHelper
+    local steps = 0
+    while engineReload.alive(engineReload.halHelper) and steps < engineReload.halSteps do
+      steps = steps + 1
+      system.blockingSleep(20)
+    end
   end
   local state = {done = false}
   local helper = system.addTask("codexactivity-reload", function()
@@ -376,25 +491,46 @@ function engineReload._sendOne(message, names)
   if not helper then
     return system.sendMessage(message, names)
   end
-  local started = nowMillis()
-  local steps = 0
+  -- From here until the engine answers, the hub is inside this reload.
+  engineReload.asked = helper
+  -- A split reload passes one budget table so every part shares the single
+  -- waitMs/waitSteps deadline of the reload as a whole.
+  local started = budget and budget.started or nowMillis()
+  local steps = budget and budget.steps or 0
+  if budget and not budget.started then
+    budget.started = started
+  end
   while not state.done do
     local now = nowMillis()
     if steps >= engineReload.waitSteps or
         (started and now and now - started >= engineReload.waitMs) then
       engineReload.helper = helper
+      engineReload.asked = nil
       engineReload.behind = true
+      engineReload.gaveUpAt = now
+      engineReload.stuckLogged = false
+      if budget then
+        budget.steps = steps
+      end
       log.notice("codexactivity: the engine has not finished a reload after",
         tostring(started and now and (now - started) or "?"), "ms; not waiting for it")
       return false
     end
     steps = steps + 1
-    if steps % 20 == 0 and type(configReady) == "table" and
-        type(configReady.publish) == "function" then
+    if budget then
+      budget.steps = steps
+    end
+    -- Waiting is not being stuck: keep the heartbeat codex_webui reads moving
+    -- (about every 2 s), or a reload that takes its 90 s reads as a writer
+    -- that has stopped. The report says "reload-pending" meanwhile: the
+    -- engine is inside this reload, so nothing else may be loaded now.
+    if steps % 20 == 0 then
+      configReady.beatAt = nowMillis()
       pcall(configReady.publish, true)
     end
     system.blockingSleep(100)
   end
+  engineReload.asked = nil
   if not state.ok then
     error(state.result, 0)
   end
@@ -410,6 +546,9 @@ end
 --   * AutomationConfig last.
 -- FunctionList is a no-op in harmonyengine's loadResource; ProtocolList is
 -- skipped when DeviceList already reloads it.
+-- The split reload is still one reload for the busy state and its hard end:
+-- busy() is true from the first part until the last one answers, and every
+-- part draws from the same waitMs/waitSteps budget started by the first part.
 function engineReload.send(message, names)
   if message == "config_new" and type(names) == "table" and #names > 0 then
     local want = {}
@@ -440,12 +579,20 @@ function engineReload.send(message, names)
         sends[#sends + 1] = name
       end
     end
+    if engineReload.busy() then
+      engineReload.behind = true
+      return false
+    end
+    local budget = {}
+    engineReload.sending = true
     for _, item in ipairs(sends) do
-      local ok, result = pcall(engineReload._sendOne, message, item)
+      local ok, result = pcall(engineReload._sendOne, message, item, budget, true)
       if not ok then
+        engineReload.sending = false
         error(result, 0)
       end
       if result ~= true then
+        engineReload.sending = false
         return result
       end
       -- Each stock config_new handler can block this Lua task for tens of
@@ -456,9 +603,68 @@ function engineReload.send(message, names)
         pcall(configReady.publish, true)
       end
     end
+    engineReload.sending = false
     return true
   end
   return engineReload._sendOne(message, names)
+end
+
+-- This worker's own hal commands (rf.info, for which remotes are paired).
+-- Stock's hal task remembers one sender per turn. While hal is not answering
+-- (down or restarting; the hub VM has none) it takes commands inside its
+-- reconnect sleep, and a second command that arrives before the first was
+-- answered takes the first one's answer away for good: its sender is never
+-- run again. Measured in the VM: the engine's LED command inside a reload
+-- lost its answer to a client broadcast (the reload then never ends), and
+-- this worker's rf.info lost its to another task's command, after which the
+-- worker never ran again and every save waited out its two minutes.
+-- So a hal command of ours goes out from a helper task and is waited for by
+-- the clock, as a reload is. One may be outstanding. While one is, and while
+-- a reload helper is, none is sent: ours never sits beside our own reload.
+engineReload.halWaitMs = 8000
+engineReload.halSteps = 400
+
+function engineReload.hal(command)
+  if engineReload.busy() then
+    return nil, "the engine is still inside a reload"
+  end
+  if engineReload.halHelper and system.taskStatus(engineReload.halHelper) ~= "dead" then
+    return nil, "hal has not answered an earlier request"
+  end
+  engineReload.halHelper = nil
+  local okReq, hbusMod = pcall(require, "tasks.hal.core.hbus")
+  if not okReq or type(hbusMod) ~= "table" or type(hbusMod.instance) ~= "function" then
+    return nil, "HAL hbus module is unavailable"
+  end
+  local function call()
+    return hbusMod:instance():command(command)
+  end
+  local state = {done = false}
+  local helper = type(system.addTask) == "function" and type(system.blockingSleep) == "function" and
+    type(system.taskStatus) == "function" and
+    system.addTask("codexactivity-hal", function()
+      local ok, resp = pcall(call)
+      state.resp, state.done = ok and resp or nil, true
+    end)
+  if not helper then
+    local ok, resp = pcall(call)
+    return ok and resp or nil
+  end
+  local started = nowMillis()
+  local steps = 0
+  while not state.done do
+    local now = nowMillis()
+    if steps >= engineReload.halSteps or
+        (started and now and now - started >= engineReload.halWaitMs) then
+      engineReload.halHelper = helper
+      log.notice("codexactivity: hal has not answered", tostring(command), "after",
+        tostring(started and now and (now - started) or "?"), "ms; not waiting for it")
+      return nil, "hal did not answer"
+    end
+    steps = steps + 1
+    system.blockingSleep(20)
+  end
+  return state.resp
 end
 
 -- Once the engine is back from a reload the worker gave up on: true, once,
@@ -1386,7 +1592,7 @@ function configReady.commitStagedActivityResources(request)
     return {
       ok = false,
       localOnly = true,
-      error = "offline activity writer refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   if type(request.baseRevision) == "string" and request.baseRevision ~= "" then
@@ -1776,7 +1982,7 @@ local function commitActivityResources(request)
     return {
       ok = false,
       localOnly = true,
-      error = "offline activity writer refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   if type(request.baseRevision) == "string" and request.baseRevision ~= "" then
@@ -2403,7 +2609,7 @@ local function commitDeviceSettings(request)
     return {
       ok = false,
       localOnly = true,
-      error = "offline device writer refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   if resources.isAnySyncInProgress() then
@@ -3069,17 +3275,14 @@ local function pairedRfDevices()
   if not system.isMessageRegistered("hal_transaction") then
     return nil, "HAL transaction handler is unavailable"
   end
-  local okReq, hbusMod = pcall(require, "tasks.hal.core.hbus")
-  if not okReq or type(hbusMod) ~= "table" or type(hbusMod.instance) ~= "function" then
-    return nil, "HAL hbus module is unavailable"
-  end
   keepAlive()
-  local okCmd, resp = pcall(function()
-    return hbusMod:instance():command("rf.info")
-  end)
+  local resp, halError = engineReload.hal("rf.info")
   keepAlive()
-  if not okCmd or type(resp) ~= "table" or tonumber(resp.code) ~= 200 or
+  if type(resp) ~= "table" or tonumber(resp.code) ~= 200 or
       type(resp.data) ~= "table" or type(resp.data.Devices) ~= "table" then
+    if halError == "HAL hbus module is unavailable" then
+      return nil, halError
+    end
     return nil, "could not read paired remotes from HAL rf.info"
   end
   return resp.data.Devices
@@ -3272,7 +3475,7 @@ local function commitDeviceScreen(request)
     return {
       ok = false,
       localOnly = true,
-      error = "offline device writer refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   if resources.isAnySyncInProgress() then
@@ -3580,7 +3783,7 @@ local function commitRemoteBackground(request)
     return {
       ok = false,
       localOnly = true,
-      error = "offline background writer refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   if resources.isAnySyncInProgress() then
@@ -3961,7 +4164,7 @@ end
       return {
         ok = false,
         localOnly = true,
-        error = "offline image writer refused to run because the cloud blocker is not active"
+        error = configReady.blockerOff
       }
     end
     if resources.isAnySyncInProgress() then
@@ -6191,7 +6394,7 @@ local function commitHaDevices(request, family)
     return {
       ok = false,
       localOnly = true,
-      error = "offline device writer refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   local set, setError = haSetFrom(request.set, family)
@@ -7341,7 +7544,7 @@ function remoteMapRepair.run(request, options)
       ok = false,
       localOnly = true,
       deferred = true,
-      error = "remote map repair refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   if resources.isAnySyncInProgress() then
@@ -7873,8 +8076,16 @@ function configReady.state()
   if blockerActive() and not configReady.blankHubChecked then
     return false, "blank-hub-check"
   end
-  if needFullEngineLoad or engineReload.behind or engineReload.busy() or
-      readFile(RESOURCE_RELOAD_FLAG) then
+  if needFullEngineLoad or engineReload.behind or engineReload.busy() then
+    -- The engine is inside a reload: this one, or one it was given up on.
+    -- A reload given up on that has not come back within the limit is not
+    -- coming back: say so, not "try again".
+    if engineReload.stuck() then
+      return false, "reload-stuck"
+    end
+    return false, "reload-pending"
+  end
+  if readFile(RESOURCE_RELOAD_FLAG) then
     return false, "reload-pending"
   end
   return true, "ready"
@@ -7931,6 +8142,7 @@ function configReady.publish(force)
   f:close()
   if wrote and os.rename(temporary, configReady.file) then
     configReady.written = state
+    configReady.beatAt = nowMillis()
   else
     os.remove(temporary)
   end
@@ -7986,13 +8198,23 @@ function configReady.refusedWhileReloading(raw)
   if configReady.readOnlyOps[op] then
     return nil
   end
-  return {
+  -- Until the limit (waitMs + stuckMs from the start of the reload) "try
+  -- again in a minute" is true. After it the answer is the final one, and
+  -- it stays the final one: "try again" would be said for ever otherwise
+  -- (measured in the 32 MB virtual hub: still said after ten minutes).
+  local why, error = engineReload.refusal()
+  local response = {
     ok = false,
     localOnly = true,
-    busy = true,
     id = tostring(id or ""),
-    error = "The hub is still loading its last change. Nothing was saved: try again in a minute."
+    error = error
   }
+  if why == "restart" then
+    response.restartNeeded = true
+  else
+    response.busy = true
+  end
+  return response
 end
 
 local function workerLoop()
@@ -8001,6 +8223,7 @@ local function workerLoop()
   -- its whole two minutes for an answer that could never come (every boot,
   -- for whichever app asked first).
   os.remove(RESPONSE_FILE)
+  configReady.workerTask = coroutine.running()
   local loopErrors = {}
   local function reportLoopStep(key, label, ok, err)
     if not ok then
@@ -8087,6 +8310,7 @@ local function workerLoop()
   end
   -- A stopped worker answers no reloads: imports must not read it as ready.
   melodiousOff("end")
+  configReady.workerTask = nil
   configReady.clear()
   workerTask = nil
 end
@@ -8694,7 +8918,7 @@ end
 function remoteMapRepair.homeControlAutomation.run()
   if not blockerActive() then
     return {ok = false, localOnly = true, deferred = true,
-      error = "home-control AutomationConfig repair refused to run because the cloud blocker is not active"}
+      error = configReady.blockerOff}
   end
   if resources.isAnySyncInProgress() then
     return {ok = false, localOnly = true, deferred = true,
@@ -10136,7 +10360,7 @@ function remoteMapRepair.automationDevices.remove(request)
     return {
       ok = false,
       localOnly = true,
-      error = "home-control device removal refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   local id = type(request) == "table" and request.deviceId or nil
@@ -10331,7 +10555,7 @@ function remoteMapRepair.automationDevices.restore(request)
     return {
       ok = false,
       localOnly = true,
-      error = "home-control device restore refused to run because the cloud blocker is not active"
+      error = configReady.blockerOff
     }
   end
   local id = type(request) == "table" and request.deviceId or nil

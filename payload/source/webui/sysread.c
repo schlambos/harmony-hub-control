@@ -212,6 +212,45 @@ static void sr_proc_user(pid_t pid, char *out, size_t outlen) {
     else snprintf(out, outlen, "%ld", uid);
 }
 
+/* Whether a /proc/<pid>/cmdline is the hub's engine. cmdline is
+ * NUL-separated: "/usr/bin/lua\0main.lua\0--syslog\0...". */
+int sys_cmdline_is_engine(const char *line, size_t n) {
+    static const char engine[] = "/usr/bin/lua\0main.lua";
+    return n >= sizeof(engine) - 1 && memcmp(line, engine, sizeof(engine) - 1) == 0;
+}
+
+/* Whether the hub's engine (luaworks: /usr/bin/lua main.lua ...) is a running
+ * process: 1 or 0. -1 when it cannot be told: without /proc, or on a host
+ * that has no /usr/bin/lua (a test build), where no answer would be true. */
+int sys_engine_running(void) {
+    DIR *d;
+    struct dirent *de;
+    int running = 0;
+    if (access("/usr/bin/lua", X_OK) != 0) return -1;
+    d = opendir("/proc");
+    if (!d) return -1;
+    while ((de = readdir(d)) != NULL) {
+        char path[64], line[80];
+        char *end;
+        ssize_t n;
+        int fd;
+        long pid = strtol(de->d_name, &end, 10);
+        if (*end || pid <= 0) continue;
+        snprintf(path, sizeof(path), "/proc/%ld/cmdline", pid);
+        fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        n = read(fd, line, sizeof(line) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        if (sys_cmdline_is_engine(line, (size_t)n)) {
+            running = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return running;
+}
+
 int sys_processes_text(char *out, size_t outlen) {
     DIR *d;
     struct dirent *de;

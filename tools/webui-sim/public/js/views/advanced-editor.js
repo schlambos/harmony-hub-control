@@ -12,7 +12,7 @@ import { inputNames } from "./device-settings-model.js";
 import { confirmDialog, escapeHtml as esc, icon, imageTile, openMenu, openSheet, snackbar, spinner } from "../ui/shell.js";
 import { ACTION_FIELDS, activityName, composeFunctionMap, deviceLabel, isActivityMap, remotePrefix, text, typeOf } from "./advanced-editor-rules.js";
 import { PANES, createJsonState } from "./advanced-editor-json.js";
-import { KIND_GROUPS, NEW_ID, actionLabel, clearSurface, createModel, moveRole, pickerRows, samePick, setAction, surfaceName } from "./advanced-editor-model.js";
+import { KIND_GROUPS, NEW_ID, actionLabel, clearSurface, createModel, moveRole, pickerRows, samePick, setAction, surfaceName, waitMessage } from "./advanced-editor-model.js";
 import { favoritesRole, tuningDefaultNotice } from "./favorites-model.js";
 
 const TABS = [["setup", "Setup"], ["buttons", "Buttons"], ["groups", "Control groups"], ["json", "JSON (expert)"]];
@@ -434,7 +434,7 @@ export function createAdvancedEditorView(section) {
       busyTimer = setInterval(() => {
         left -= 1;
         if (status.kind !== "busy" || left <= 0) { clearInterval(busyTimer); if (status.kind === "busy") setStatus({ kind: "idle" }); return; }
-        status.message = `The hub is busy; try again in ${left} seconds. Nothing was saved; your changes are still here.`;
+        status.message = waitMessage(left, status.starting);
         renderStatus();
       }, 1000);
     }

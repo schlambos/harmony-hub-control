@@ -32,6 +32,9 @@
 #define PAIRING_MARKER_DIR TEST_DIR "/markers"
 #define REMOTES_CACHE_FILE TEST_DIR "/remotes-cache.txt"
 #define RF_PAIR_LOCK TEST_DIR "/rf-pair.lock"
+#define CONFIG_READY_FILE TEST_DIR "/config-ready.json"
+#define HUB_HBUS_PREFERENCES_FILE TEST_DIR "/preferences"
+#define CONFIG_READY_UPTIME_FILE TEST_DIR "/uptime"
 #define main codex_webui_main
 #include "../webui_test_unity.c"
 #undef main
@@ -557,6 +560,198 @@ static void test_hub_stability(void) {
     unlink(REMOTES_CACHE_FILE);
 }
 
+/* A save while the writer plugin is not up is answered at once, with when
+   to try again, instead of waiting out the two minutes for an answer that
+   cannot come (the web server is up about a minute before the plugin). */
+static void test_writer_starting(void) {
+    char msg[256], beat[128];
+    char *resp;
+    int retry = -1;
+    struct timespec t0, t1;
+    long ms;
+    const char *save_body =
+        "{\"baseRevision\":\"x\",\"activityList\":{\"Activities\":[]},"
+        "\"mapList\":{\"ButtonMaps\":[]},\"functionList\":{\"FunctionMaps\":[]}}";
+    char save[1024];
+
+    /* No boot clock (a host with no /proc): nothing to judge by, ask the writer. */
+    unlink(CONFIG_READY_UPTIME_FILE);
+    unlink(CONFIG_READY_FILE);
+    check("no boot clock: the writer is asked as before",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == 0, "");
+
+    /* 30 s after boot, no heartbeat yet. */
+    put(CONFIG_READY_UPTIME_FILE, "30.52 12.00\n");
+    check("no heartbeat 30 s after boot is a hub still starting",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == OFFLINE_WRITER_STARTING, msg);
+    check("it says when to try again", retry == 70 &&
+        strcmp(msg, "The hub is still starting. Try again in 70 seconds.") == 0, msg);
+    put(CONFIG_READY_UPTIME_FILE, "97.00 12.00\n");
+    offline_writer_unavailable(msg, sizeof(msg), &retry);
+    check("never less than the minimum wait", retry == OFFLINE_WRITER_MIN_RETRY_S &&
+        strstr(msg, "Try again in 10 seconds.") != NULL, msg);
+    put(CONFIG_READY_UPTIME_FILE, "250.00 12.00\n");
+    check("still starting inside the boot allowance",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == OFFLINE_WRITER_STARTING &&
+        retry == OFFLINE_WRITER_MIN_RETRY_S, msg);
+
+    /* After the allowance a missing writer is not starting any more. */
+    put(CONFIG_READY_UPTIME_FILE, "301.00 12.00\n");
+    check("no heartbeat after the allowance is a writer that never came up",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == OFFLINE_WRITER_STOPPED &&
+        strcmp(msg, OFFLINE_WRITER_STOPPED_MSG) == 0 && retry == OFFLINE_WRITER_STOPPED_RETRY_S, msg);
+    check("and it says what to do, in plain words",
+        strstr(msg, "nothing was saved") != NULL && strstr(msg, "Restart the hub") != NULL &&
+        strstr(msg, "plugin") == NULL && strstr(msg, "writer") == NULL, msg);
+
+    /* A heartbeat: fresh is up, whatever it reports about readiness. */
+    put(CONFIG_READY_UPTIME_FILE, "1000.00 12.00\n");
+    put(CONFIG_READY_FILE, "{\"ready\":false,\"reason\":\"reload-pending\",\"localMode\":true,\"uptime\":998}\n");
+    check("a fresh heartbeat is a writer that is up",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == 0 && retry == 0, "");
+    snprintf(beat, sizeof(beat), "{\"ready\":true,\"uptime\":%d}\n", 1000 - OFFLINE_WRITER_STALE_S);
+    put(CONFIG_READY_FILE, beat);
+    check("a heartbeat as old as one long save is still up",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == 0, "");
+    snprintf(beat, sizeof(beat), "{\"ready\":true,\"uptime\":%d}\n", 1000 - OFFLINE_WRITER_STALE_S - 1);
+    put(CONFIG_READY_FILE, beat);
+    check("a heartbeat that stopped is a writer that died later",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == OFFLINE_WRITER_STOPPED, msg);
+    put(CONFIG_READY_FILE, "{\"ready\":true,\"uptime\":2000}\n");
+    check("a stamp from the future is not trusted",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == OFFLINE_WRITER_STOPPED, msg);
+    put(CONFIG_READY_FILE, "{\"ready\":true}\n");
+    check("a heartbeat with no stamp is not trusted",
+        offline_writer_unavailable(msg, sizeof(msg), &retry) == OFFLINE_WRITER_STOPPED, msg);
+
+    /* Through the server: both save routes answer 503 at once, with the
+       Retry-After the sentence names, and stage nothing. */
+    unlink(CONFIG_READY_FILE);
+    put(CONFIG_READY_UPTIME_FILE, "41.00 12.00\n");
+    put(ACTIVITY_LIST, "{\"Activities\":[]}");
+    put(MAP_LIST, "{\"ButtonMaps\":[]}");
+    put(FUNCTION_LIST, "{\"FunctionMaps\":[]}");
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    resp = raw_request("POST /api/activity-sync HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Content-Type: application/json\r\nOrigin: http://hub.local:8080\r\n"
+        "Content-Length: 2\r\n\r\n{}");
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    check("a sync while the hub starts is a 503", resp && strstr(resp, " 503 ") != NULL,
+        resp ? resp : "no response");
+    check("with the Retry-After its sentence names",
+        resp && strstr(resp, "Retry-After: 60\r\n") != NULL &&
+        strstr(resp, "The hub is still starting. Try again in 60 seconds.") != NULL &&
+        strstr(resp, "\"starting\":true") != NULL && strstr(resp, "\"retryAfter\":60") != NULL,
+        resp ? resp : "no response");
+    check("answered within a second", ms < 1000, "");
+    free(resp);
+    snprintf(save, sizeof(save), "POST /api/activity-save HTTP/1.1\r\nHost: hub.local:8080\r\n"
+        "Content-Type: application/json\r\nOrigin: http://hub.local:8080\r\n"
+        "Content-Length: %lu\r\n\r\n%s", (unsigned long)strlen(save_body), save_body);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    resp = raw_request(save);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    check("a save while the hub starts is a 503 with Retry-After",
+        resp && strstr(resp, " 503 ") != NULL && strstr(resp, "Retry-After: 60\r\n") != NULL &&
+        strstr(resp, "The hub is still starting. Try again in 60 seconds.") != NULL &&
+        strstr(resp, "\"saved\":false") != NULL,
+        resp ? resp : "no response");
+    check("the save is answered within a second", ms < 1000, "");
+    free(resp);
+
+    /* /api/config-ready tells the truth about a reload the plugin gave up
+       on. "reload-pending" (the engine is inside a reload) asks to try again
+       in a minute; "reload-stuck" (it is not coming back: the plugin's limit
+       passed) says so and what to do, and never "try again". */
+    put(CONFIG_READY_UPTIME_FILE, "1000.00 12.00\n");
+    put(CONFIG_READY_FILE, "{\"ready\":false,\"reason\":\"reload-pending\",\"localMode\":true,\"uptime\":998}\n");
+    resp = raw_request("GET /api/config-ready HTTP/1.1\r\nHost: hub.local:8080\r\n\r\n");
+    check("config-ready: a reload in progress asks to try again in a minute",
+        resp && strstr(resp, " 200 ") != NULL && strstr(resp, "\"ready\":false") != NULL &&
+        strstr(resp, "\"reason\":\"reload-pending\"") != NULL &&
+        strstr(resp, "The hub is still loading its last change. Try again in a minute.") != NULL,
+        resp ? resp : "no response");
+    free(resp);
+    put(CONFIG_READY_FILE, "{\"ready\":false,\"reason\":\"reload-stuck\",\"localMode\":true,\"uptime\":998}\n");
+    resp = raw_request("GET /api/config-ready HTTP/1.1\r\nHost: hub.local:8080\r\n\r\n");
+    check("config-ready: a reload that is not coming back is said so",
+        resp && strstr(resp, " 200 ") != NULL && strstr(resp, "\"ready\":false") != NULL &&
+        strstr(resp, "\"reason\":\"reload-stuck\"") != NULL &&
+        strstr(resp, "has not finished loading its last change and is not going to.") != NULL &&
+        strstr(resp, "Nothing can be saved or restored until the hub is restarted.") != NULL &&
+        strstr(resp, "Restart the hub (unplug it for ten seconds), wait two minutes and try again.") != NULL &&
+        strstr(resp, "Try again") == NULL && strstr(resp, "may still be saving") == NULL,
+        resp ? resp : "no response");
+    free(resp);
+    {
+        /* cmdline is NUL-separated: the engine is "/usr/bin/lua\0main.lua", never a
+           command line with a space in it, and never a longer path that starts alike. */
+        const char engine[] = "/usr/bin/lua\0main.lua\0--syslog\0";
+        check("the engine's command line is known by its NUL-separated words",
+            sys_cmdline_is_engine(engine, sizeof(engine) - 1) == 1 &&
+            sys_cmdline_is_engine("/usr/bin/lua main.lua --syslog", 27) == 0 &&
+            sys_cmdline_is_engine("/usr/bin/lua5.1\0main.lua", 22) == 0 &&
+            sys_cmdline_is_engine("/bin/sh\0/usr/bin/lua\0main.lua", 30) == 0 &&
+            sys_cmdline_is_engine("/usr/bin/lua\0main", 18) == 0, "");
+        check("on a host without the hub's engine binary it cannot be told",
+            sys_engine_running() == access("/usr/bin/lua", X_OK) == 0 ? 0 : -1, "");
+    }
+
+    /* A report that cannot be trusted (stale) with the engine gone would
+       say "may still be saving". On a host without the hub's engine binary
+       that cannot be told, so the report's own reason stands. */
+    put(CONFIG_READY_FILE, "{\"ready\":false,\"reason\":\"reload-stuck\",\"localMode\":true,\"uptime\":100}\n");
+    resp = raw_request("GET /api/config-ready HTTP/1.1\r\nHost: hub.local:8080\r\n\r\n");
+    check("config-ready: a stale report is still not ready",
+        resp && strstr(resp, "\"ready\":false") != NULL &&
+        (strstr(resp, "\"reason\":\"engine-not-running\"") != NULL ||
+         strstr(resp, "\"reason\":\"plugin-not-responding\"") != NULL),
+        resp ? resp : "no response");
+    free(resp);
+    unlink(CONFIG_READY_FILE);
+
+    /* A writer that never came up: the same routes say what to do. */
+    put(CONFIG_READY_UPTIME_FILE, "900.00 12.00\n");
+    resp = raw_request(save);
+    check("a save with no writer after the allowance says to restart the hub",
+        resp && strstr(resp, " 503 ") != NULL && strstr(resp, "\"starting\":false") != NULL &&
+        strstr(resp, "Restart the hub") != NULL, resp ? resp : "no response");
+    free(resp);
+
+    /* Any other writer request gets the same sentence and Retry-After. */
+    put(CONFIG_READY_UPTIME_FILE, "41.00 12.00\n");
+    resp = raw_request("GET /api/device-state HTTP/1.1\r\nHost: hub.local:8080\r\n\r\n");
+    check("a writer read while the hub starts is a 503 that says so",
+        resp && strstr(resp, " 503 ") != NULL && strstr(resp, "Retry-After: 60\r\n") != NULL &&
+        strstr(resp, "The hub is still starting.") != NULL, resp ? resp : "no response");
+    free(resp);
+    unlink(CONFIG_READY_UPTIME_FILE);
+}
+
+/* The engine's :8088 server takes only connections that name its own
+   discovery server's host. A hub with a custom one refused ours, and the
+   writer plugin was never started at boot (Sprint 3: discovery_custom). */
+static void domain_case(const char *json, const char *want) {
+    char out[256];
+    if (json) put(HUB_HBUS_PREFERENCES_FILE, json); else unlink(HUB_HBUS_PREFERENCES_FILE);
+    hub_hbus_domain(out, sizeof(out));
+    check("the engine connection names the hub's own domain", strcmp(out, want) == 0, out);
+}
+
+static void test_hbus_domain(void) {
+    domain_case("{\"discoveryServerUri\":\"https://svcs.myharmony.com/Discovery/Discovery.svc\",\"mode\":3}", "svcs.myharmony.com");
+    domain_case("{\"mode\":3,\"discoveryServerUri\": \"http://192.0.2.10/Discovery/Discovery\"}", "192.0.2.10");
+    domain_case("{\"discoveryServerUri\":\"http://hub.example:8443/Discovery/x\"}", "hub.example:8443");
+    domain_case("{\"mode\":3}", "svcs.myharmony.com");
+    domain_case(NULL, "svcs.myharmony.com");
+    domain_case("{\"discoveryServerUri\":\"http://evil host\\r\\nX: y/Discovery\"}", "svcs.myharmony.com");
+    domain_case("{\"discoveryServerUri\":\"http://a&b=c/Discovery\"}", "svcs.myharmony.com");
+    domain_case("{\"discoveryServerUri\":\"\"}", "svcs.myharmony.com");
+    unlink(HUB_HBUS_PREFERENCES_FILE);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     mkdir(TEST_DIR, 0755);
@@ -576,6 +771,8 @@ int main(void) {
     test_b15();
     test_b14();
     test_hub_stability();
+    test_writer_starting();
+    test_hbus_domain();
 
     if (failures) {
         printf("FAIL webui-security (%d of %d)\n", failures, checks);

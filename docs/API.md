@@ -98,6 +98,24 @@ that fails validation, gives `400`; unreadable stored resources give `503`.
 If the plugin hasn't answered within 120 s, the reply is `504` with
 `"pending": true`: the save may still land, so nothing is rolled back.
 Reload `/api/activity-config` a minute later to see whether it did.
+
+The web server is up about 20 s into a boot and the plugin about a minute
+after it. Until the plugin is up, this route, `/api/activity-sync` and
+every other request that needs the plugin answer `503` within a second,
+before anything is staged:
+
+```json
+{"ok":false,"saved":false,"localOnly":true,"starting":true,"retryAfter":45,
+ "error":"The hub is still starting. Try again in 45 seconds."}
+```
+
+The `Retry-After` header carries the same number. The server reads the
+plugin's own heartbeat for this (`/var/volatile/codex-config-ready.json`,
+rewritten about every 2 s and stamped with the boot uptime; the file `GET
+/api/config-ready` reports from). No heartbeat in the first 300 s of a boot
+is `"starting": true`. No heartbeat after that, or one that has not moved
+for 150 s, is `"starting": false` with `"retryAfter": 60` and an `error`
+that says to restart the hub: the plugin never came up, or it stopped.
 Before writing, the Hub snapshots all resource files (see Backup retention).
 The endpoint compares parsed JSON rather than serialized bytes, so
 whitespace, object-key order, escaped characters and equivalent number
@@ -1510,6 +1528,23 @@ else written, and the restore can simply be repeated. Restoring lists one at a
 time onto a fresh hub in cloud mode has no such ordering: restore `cloud`
 first.
 
+A save that makes the engine reload has a limit on how long the hub may
+answer "busy". The plugin waits 90 s for the engine to finish the reload.
+If it has not, every change is refused with `500`, `rolledBack` and "The hub
+is still loading its last change. Nothing was saved: try again in a minute.",
+and the report says `reload-pending`. The engine then has 180 s more to come
+back. After that (4.5 minutes from the start of the reload) every change gets
+the same one answer for as long as the hub is up: `500`, `rolledBack`,
+`restartNeeded: true` and "The hub has not finished loading its last change
+and is not going to. Nothing was saved. Restart the hub (unplug it for ten
+seconds), wait two minutes and try again." The editors show that sentence
+next to Save and keep the edits; they do not count down to another try. The
+report says `reload-stuck` meanwhile. (Measured in the 32 MB virtual hub:
+inside a reload the engine waits for Logitech's hal task to answer a request
+of its own, and when another request reaches that task while it waits, the
+answer never comes. A restart is the only way out; nothing of ours can
+release it.)
+
 The plugin's worker writes `/var/volatile/codex-config-ready.json` (RAM)
 about every 2 s, replacing it with a rename: `ready` once the engine listens
 for `config_new`, no stock sync owns the resources, its blank-hub check has
@@ -1524,7 +1559,9 @@ blocker is on. `reason` is one of:
 | `resource-sync` | A stock resource sync is running. |
 | `blank-hub-check` | The plugin has not checked a possibly never-set-up hub yet. |
 | `store-setup-failed` | The blank-hub check could not create the empty resources; it runs again at the next boot. |
-| `reload-pending` | A reload codex_webui asked for has not run yet. |
+| `reload-pending` | The engine is inside a reload: one the plugin is waiting for, one it asked for that has not run yet, or one it gave up on that may still come back. Try again in a minute. |
+| `reload-stuck` | The plugin gave up on a reload and the engine did not come back within the limit (4.5 minutes from the start of the reload). The engine's main task stays parked until the hub restarts, so nothing can be saved or restored until then: restart the hub. This answer stays until the hub restarts; it never goes back to "try again". |
+| `engine-not-running` | The engine process (`/usr/bin/lua main.lua`) is not running. Nothing can be saved or loaded until the hub is restarted. |
 | `plugin-not-running` | No report 10 minutes after boot: the plugin is not running, so a restore would not be loaded. |
 | `plugin-not-responding` | The report is over 150 s old (a large save holds the worker; or it stopped). |
 

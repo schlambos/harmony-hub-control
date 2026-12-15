@@ -36,6 +36,10 @@ struct hub_hbus_conn {
 
 long long hub_hbus_now_ms(void);
 
+/* The domain the engine's local server accepts from this hub (its discovery
+   server's host, or svcs.myharmony.com). */
+void hub_hbus_domain(char *out, size_t out_len);
+
 /* codex-<sec>-<usec>-<pid>, the id every request carries. */
 void hub_hbus_make_request_id(char *out, size_t out_len);
 

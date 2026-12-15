@@ -28,6 +28,13 @@ One virtual hub at a time (owner rule, 2026-12-14). Two modes:
     # devices-only), reporting the worst watchdog-file age per reload
     python3 tools/hub-vm/test_boot_soak_32mb.py reloads --base-image flash.bin
 
+    # one large restore or one large save at 32-real, then what the hub answers
+    # until it finishes or gives its final answer (PR #590's reload limit):
+    # /api/config-ready every 5 s, a save every 30 s, and at the end what the
+    # engine is doing (its log, its threads, its memory)
+    python3 tools/hub-vm/test_boot_soak_32mb.py reload --base-image flash.bin --scenario restore
+    python3 tools/hub-vm/test_boot_soak_32mb.py reload --base-image flash.bin --scenario save
+
 Exits 0 with SKIP when QEMU, the 2.6.31 kernel or the SSH key is missing.
 """
 from __future__ import annotations
@@ -584,9 +591,219 @@ def run_wedge(args, key: str) -> int:
     return 0
 
 
+GUEST_ENGMON = r'''
+B=/data/codex/bin/busybox-extra
+L=/var/volatile/rw-engmon.log
+: > $L
+p=$(pidof lua)
+while [ -d /proc/$p ]; do
+  up=$(cut -d. -f1 /proc/uptime)
+    while read k v u; do
+      case "$k" in MemFree:) mf=$v ;; esac
+    done < /proc/meminfo
+    while read k v u; do
+      case "$k" in voluntary_ctxt_switches:) v1=$v ;; nonvoluntary_ctxt_switches:) v2=$v ;; esac
+    done < /proc/$p/status
+  ut=$(cut -d' ' -f14,15 /proc/$p/stat)
+  w=$($B stat -c %Y /var/volatile/watchdog/luaworks 2>/dev/null || echo 0)
+  echo "$up memfree=$mf rss=$(cut -d' ' -f24 /proc/$p/stat) ctxt=$((v1 + v2)) cpu=$ut wdage=$(( $(date +%s) - w ))" >> $L
+  sleep 2
+done
+'''
+
+# What a save's answer means for someone waiting for the hub.
+def engine_lines(vm) -> int:
+    return len([l for l in vm.ssh("logread", timeout=120).splitlines() if "he.main" in l])
+
+
+def probe_release(vm, web, save, ready, probe_save, t0) -> dict:
+    """VM-only diagnostic, never a fix: on a hub whose engine never came back
+    from its reload, what its hal daemon's connection looks like, and whether
+    the engine is released when that daemon goes away (it is started once at
+    boot, by rcS, and nothing starts it again)."""
+    B = "/data/codex/bin/busybox-extra"
+    out = {"t": round(time.time() - t0)}
+    out["tcp"] = vm.ssh("cat /proc/net/tcp", timeout=60).splitlines()[:1]
+    # 16716, the hal daemon's port, is 0x413C in /proc/net/tcp.
+    out["tcp"] += vm.ssh(f"{B} grep -i ':413C' /proc/net/tcp", timeout=60).splitlines()
+    hal_pid = vm.ssh("for d in /proc/[0-9]*; do if tr '\\000' ' ' < $d/cmdline 2>/dev/null | "
+                     f"{B} grep -q '^/usr/bin/hal '; then echo ${{d#/proc/}}; fi; done", timeout=60).split()
+    out["hal_pid"] = hal_pid
+    out["engine_lines_before"] = engine_lines(vm)
+    for pid in hal_pid:
+        vm.ssh(f"kill {pid} 2>/dev/null; true", timeout=60)
+    time.sleep(25)
+    out["engine_lines_after_hal_killed"] = engine_lines(vm)
+    out["ready_after_hal_killed"] = ready()
+    out["save_after_hal_killed"] = probe_save(90)
+    return out
+
+
+def classify_save(status: int, body: str) -> str:
+    try:
+        err = (json.loads(body) or {}).get("error", "") if body else ""
+    except ValueError:
+        err = body
+    if status == 200:
+        return "saved"
+    if "Restart the hub" in err or "not going to" in err:
+        return "final"
+    if "try again" in err or "still loading" in err:
+        return "busy"
+    return "other"
+
+
+def run_reload(args, key: str) -> int:
+    """One large restore, or one large save, on a 32-real hub; then what the
+    hub answers until it finishes or gives its final answer. `out["outcome"]`
+    is "finished" (ready again, and a save after it was saved), "final" (the
+    hub said the reload is not going to finish: nothing saved, restart) or
+    "limit" (still "try again" when the limit ran out)."""
+    spec = importlib.util.spec_from_file_location("test_save_32mb", os.path.join(HERE, "test_save_32mb.py"))
+    S = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(S)
+    vm = I.Vm(args.name, "32-real", args.ssh_port, args.web_port, key)
+    web = f"http://127.0.0.1:{args.web_port}"
+    out = {"scenario": args.scenario, "limit_s": args.limit_s, "steps": [], "ready": [], "saves": [], "errors": []}
+    t0 = time.time()
+
+    def step(name, st, text, extra=None):
+        rec = {"t": round(time.time() - t0), "step": name, "status": st, "text": text[:240]}
+        if extra:
+            rec.update(extra)
+        out["steps"].append(rec)
+        print("STEP", json.dumps(rec), flush=True)
+
+    def save(label, n):
+        t = time.time()
+        st, text = http("GET", web + "/api/activity-config", timeout=60)
+        if st != 200:
+            rec = {"t": round(t - t0), "kind": label, "status": st, "s": round(time.time() - t, 1), "answer": "other",
+                   "text": ("activity-config " + text)[:240]}
+        else:
+            cfg = json.loads(text)
+            a = cfg["activityList"]["Activities"][0]
+            a["Name"] = (a.get("Name") or "A").split(" r590-")[0] + f" r590-{n}"
+            body = json.dumps({"baseRevision": cfg["revision"], "activityList": cfg["activityList"],
+                               "mapList": cfg["mapList"], "functionList": cfg["functionList"]},
+                              separators=(",", ":")).encode()
+            st, text = http("POST", web + "/api/activity-save", body, timeout=240)
+            rec = {"t": round(t - t0), "kind": label, "status": st, "s": round(time.time() - t, 1),
+                   "answer": classify_save(st, text), "bytes": len(body), "text": text[:240]}
+        out["saves"].append(rec)
+        print("SAVE", json.dumps(rec), flush=True)
+        return rec
+
+    def ready():
+        st, text = http("GET", web + "/api/config-ready", timeout=20)
+        try:
+            d = json.loads(text)
+            return {"ready": d.get("ready"), "reason": d.get("reason"), "message": (d.get("message") or "")[:160]}
+        except ValueError:
+            return {"ready": None, "reason": text[:80], "message": ""}
+
+    try:
+        out["clock_rate"] = vm.boot(args.base_image)
+        vm.wait_ready(300)
+        out["build"] = vm.ssh("md5sum /data/codex/bin/codex_webui /data/codex/bin/codex_hbus "
+                              "/pkg/codexactivity/codexactivity.lua; cat /proc/cmdline", timeout=60)
+        vm.ssh(f"cat > /var/volatile/rw-engmon.sh <<'EOF'\n{GUEST_ENGMON}\nEOF\n"
+               "/data/codex/bin/busybox-extra setsid sh /var/volatile/rw-engmon.sh </dev/null >/dev/null 2>&1 &")
+        out["settle"] = {k: v for k, v in settle_sample(vm).items()
+                         if k in ("engine_pid", "oom_kills", "uptime_s", "usable_kb")}
+        st, text = http("GET", web + "/api/activity-config", timeout=60)
+        cfg = json.loads(text)
+        raw, n_acts, n_maps, n_fns = S.build_grown_payload(cfg, args.grow_bytes, S.MAX_REQUEST_BODY - 16384)
+        trigger = None
+        if args.scenario == "restore":
+            step("grow", *http("POST", web + "/api/activity-save", raw, timeout=240), {"bytes": len(raw)})
+            vm.wait_ready(300)
+            st, bundle = http("GET", web + "/export/bundle", timeout=120)
+            step("backup", st, f"{len(bundle)} bytes")
+            trigger = time.time()
+            step("restore", *http("POST", web + "/api/import?target=bundle", bundle.encode(), timeout=240))
+            if args.restore_devices:
+                step("restore-devices", *http("POST", web + "/api/import?target=bundle&only=devices",
+                                              bundle.encode(), timeout=240))
+        else:
+            trigger = time.time()
+            step("save-large", *http("POST", web + "/api/activity-save", raw, timeout=240), {"bytes": len(raw)})
+        out["trigger_t"] = round(trigger - t0)
+        last, n, final_at, finished_at, early_log = None, 0, None, None, None
+        next_save = time.time() + 5
+        while time.time() - t0 <= (max(final_at or 0, finished_at or 0) + args.after_s if (final_at or finished_at)
+                             else out["trigger_t"] + args.limit_s):
+            now = time.time() - t0
+            r = ready()
+            state = (r["ready"], r["reason"], r["message"])
+            if state != last:
+                out["ready"].append(dict(r, t=round(now)))
+                last = state
+            if time.time() >= next_save and not (final_at and now - final_at > 90):
+                rec = save("save", n)
+                n += 1
+                next_save = time.time() + args.save_every_s
+                if rec["answer"] == "saved" and not (final_at or finished_at):
+                    finished_at = now
+                elif rec["answer"] == "final" and not final_at:
+                    final_at = now
+                if (final_at or finished_at) and early_log is None:
+                    # The hub's log ring is small: take it before the wedged
+                    # hal task's line a second pushes the reload out of it.
+                    early_log = vm.ssh("logread", timeout=120)
+            time.sleep(5 if time.time() < next_save else 1)
+        out["outcome"] = "final" if final_at else "finished" if finished_at else "limit"
+        out["final_after_s"] = round(final_at - out["trigger_t"]) if final_at else None
+        out["finished_after_s"] = round(finished_at - out["trigger_t"]) if finished_at else None
+        if args.probe_release and out["outcome"] == "final":
+            out["probe"] = probe_release(vm, web, save, ready, lambda n: save("probe-save", n), t0)
+        out["ready_last"] = ready()
+        st, text = http("GET", web + "/api/activity-config", timeout=60)
+        out["config_read_after"] = {"status": st, "bytes": len(text)}
+        out["final"] = {k: v for k, v in settle_sample(vm).items()
+                        if k in ("engine_pid", "oom_kills", "uptime_s", "usable_kb")}
+        pid = out["final"].get("engine_pid")
+        if pid:
+            probe = ""
+            for i in (1, 2):
+                probe += vm.ssh(f"echo sample{i}; cat /proc/{pid}/status | /data/codex/bin/busybox-extra grep -E "
+                                f"'State|VmRSS|Threads|ctxt'; for t in /proc/{pid}/task/*; do echo "
+                                f"THREAD $t $(cut -d' ' -f3,14,15 $t/stat) wchan=$(cat $t/wchan) "
+                                f"kstack=$(cat $t/stack 2>/dev/null | tr '\\n' ';'); done; "
+                                f"cat /proc/meminfo | /data/codex/bin/busybox-extra grep -E "
+                                f"'MemFree|Inactive|SReclaimable|AnonPages|Slab'; true", timeout=60)
+                if i == 1:
+                    time.sleep(10)
+            out["engine_threads"] = probe
+        out["engmon"] = vm.ssh("cat /var/volatile/rw-engmon.log", timeout=60).splitlines()
+        logread = vm.ssh("logread", timeout=120)
+        if early_log is not None and len(early_log) > len(logread):
+            logread = early_log
+        if args.log:
+            with open(args.log, "w") as f:
+                f.write(logread)
+            out["log"] = args.log
+        keep = ("he.main", "hal.c.hbus", "codexactivity: the engine", "codexactivity: hal", "TASK", "ERROR",
+                "memory usage", "low water", "high water", "hal.main")
+        out["engine_log"] = [l[:260] for l in logread.splitlines() if any(k in l for k in keep)][-400:]
+    except Exception as e:
+        out["errors"].append(repr(e)[:400])
+        print("ERROR", repr(e)[:400], flush=True)
+    finally:
+        vm.ctl("--stop")
+        for p in subprocess.run(["pgrep", "-f", f"hub-vm/work/{args.name}"], capture_output=True, text=True).stdout.split():
+            subprocess.run(["kill", p])
+        if args.json:
+            with open(args.json, "w") as f:
+                json.dump(out, f, indent=1)
+    print("RESULT", json.dumps({k: out.get(k) for k in ("scenario", "outcome", "trigger_t", "final_after_s",
+                                                        "finished_after_s", "ready_last", "errors")}), flush=True)
+    return 0
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=("boots", "soak", "wedge", "reloads"))
+    ap.add_argument("mode", choices=("boots", "soak", "wedge", "reload", "reloads"))
     ap.add_argument("--base-image", required=True)
     ap.add_argument("--profile", default="32-real", choices=("32-real", "32-tight"))
     ap.add_argument("--count", type=int, default=10)
@@ -606,6 +823,19 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--wait-uptime", type=int, default=0,
                     help="reloads mode: after the six reloads, wait only until this guest "
                          "uptime (e.g. 990 for the stock crashlog cleanup pass) before capture")
+    ap.add_argument("--scenario", default="restore", choices=("restore", "save"), help="reload: what starts the reload")
+    ap.add_argument("--limit-s", type=int, default=330,
+                    help="reload: how long after the restore or save the hub has to finish or say its final answer")
+    ap.add_argument("--after-s", type=int, default=120,
+                    help="reload: how much longer to keep asking once the hub has finished or given its final answer")
+    ap.add_argument("--save-every-s", type=int, default=30, help="reload: one save attempt every this many seconds")
+    ap.add_argument("--grow-bytes", type=int, default=820000, help="reload: size of the config before the restore")
+    ap.add_argument("--restore-devices", action="store_true", default=True)
+    ap.add_argument("--no-restore-devices", dest="restore_devices", action="store_false")
+    ap.add_argument("--log", help="reload: write the hub's whole log here")
+    ap.add_argument("--probe-release", action="store_true",
+                    help="reload: on a hub that gave its final answer, stop its hal daemon to see whether that "
+                         "releases the engine (a diagnostic on the virtual hub; never a fix)")
     ap.add_argument("--json")
     args = ap.parse_args(argv)
     key = I.find_key()
@@ -619,6 +849,8 @@ def main(argv: list[str]) -> int:
         return run_wedge(args, key)
     if args.mode == "reloads":
         return run_reloads(args, key)
+    if args.mode == "reload":
+        return run_reload(args, key)
     return run_boots(args, key) if args.mode == "boots" else run_soak(args, key)
 
 

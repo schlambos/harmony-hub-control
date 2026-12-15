@@ -222,6 +222,25 @@ done
     return mem, uptime, pids
 
 
+def engine_reload_log(ssh_port, key_path, known_hosts, lines=60):
+    """The engine's own account of the reloads behind a save: when it took
+    each one, when it reached its hal commands, and what the writer said.
+    The hub's BusyBox has no tail, so the text is cut here."""
+    try:
+        raw = ssh_out(ssh_port, key_path, known_hosts, "logread 2>/dev/null", timeout=60)
+    except Exception as err:  # noqa: BLE001
+        return [f"logread failed: {type(err).__name__}"]
+    keep = ("he.main", "hal.c.hbus", "codexactivity: the engine", "codexactivity: hal", "activity engine barrier",
+            "Broadcasting event", "memory usage changed", "low water", "high water")
+    out = []
+    for line in raw.splitlines():
+        if not any(k in line for k in keep):
+            continue
+        parts = line.split(None, 5)
+        out.append((parts[2] + " " + parts[5] if len(parts) == 6 and ":" in parts[2] else line)[:200])
+    return out[-lines:]
+
+
 def build_grown_payload(cfg, target_bytes, max_bytes=None):
     acts = copy.deepcopy(cfg["activityList"]["Activities"])
     maps = copy.deepcopy(cfg["mapList"]["ButtonMaps"])
@@ -284,6 +303,10 @@ def build_grown_payload(cfg, target_bytes, max_bytes=None):
         nfn["ActivityId-"] = aid
         fns.append(nfn)
         idx += 1
+
+
+class StopAfterStep(Exception):
+    """--until: the named step has run; the rest is not wanted."""
 
 
 class TelemetryMonitor:
@@ -451,6 +474,7 @@ def main():
     parser.add_argument("--name", default="")
     parser.add_argument("--report-json", default="")
     parser.add_argument("--keep-running", action="store_true")
+    parser.add_argument("--until", default="", help="Stop after this step (for example map-save-806k)")
     args = parser.parse_args()
 
     flash_dir = find_flash_dir()
@@ -510,7 +534,9 @@ def main():
     try:
         if not wait_ssh(args.ssh_port, key_path, known_hosts, 90):
             raise RuntimeError("SSH did not come up")
-        ready = wait_config_ready(args.web_port, 120)
+        # 120 s is ample on an idle host; a host running other virtual hubs
+        # boots this one several times slower (HUBVM_READY_WAIT_S).
+        ready = wait_config_ready(args.web_port, int(os.environ.get("HUBVM_READY_WAIT_S", "120")))
         if not ready:
             raise RuntimeError("/api/config-ready never became ready")
         time.sleep(5)
@@ -598,6 +624,8 @@ def main():
                 step_errs.append(f"watchdog age {stats['max_wd_age_s']}s > {MAX_WATCHDOG_AGE_S}s")
 
             step_rec = {
+                "engine_log": engine_reload_log(args.ssh_port, key_path, known_hosts),
+                "error": (parsed or {}).get("error") if isinstance(parsed, dict) else None,
                 "name": step_name,
                 "bytes": len(payload_bytes),
                 "status": status,
@@ -622,6 +650,8 @@ def main():
                 for e in step_errs:
                     print(f"  ERROR: {e}")
                 failures.append(f"{step_name}: {'; '.join(step_errs)}")
+            if args.until and step_name == args.until:
+                raise StopAfterStep()
             return outcome, post_cfg
 
         strict_save = args.profile == "32-real"
@@ -703,6 +733,10 @@ def main():
             with open(args.report_json, "w") as rf:
                 json.dump(report, rf, indent=2)
 
+    except StopAfterStep:
+        if args.report_json:
+            with open(args.report_json, "w") as rf:
+                json.dump(report, rf, indent=2)
     finally:
         if mon:
             mon.stop()

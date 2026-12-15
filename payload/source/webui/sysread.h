@@ -15,6 +15,11 @@ int sys_uname_text(char *out, size_t outlen);
 int sys_meminfo_text(char *out, size_t outlen);
 int sys_mounts_text(char *out, size_t outlen);
 int sys_processes_text(char *out, size_t outlen);
+/* 1 when the hub's engine (/usr/bin/lua main.lua) is a running process, 0 when it
+ * is not, -1 when it cannot be told (no /proc, or a host without /usr/bin/lua). */
+int sys_engine_running(void);
+/* Whether a /proc/<pid>/cmdline of n bytes is the engine's (NUL-separated). */
+int sys_cmdline_is_engine(const char *line, size_t n);
 int sys_ifconfig_text(const char *ifname, char *out, size_t outlen);
 
 /* The System panel's one block: the same sections, in the same order and

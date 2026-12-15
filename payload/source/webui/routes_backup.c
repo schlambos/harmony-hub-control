@@ -12,6 +12,7 @@
 #include "routes_ir.h"
 #include "routes_tv_lan.h"
 #include "sysconfig.h"
+#include "sysread.h"
 
 /* Activity time restrictions in backups; defined with their API further down. */
 /* Room for the largest file the limits allow (64 activities x 8 times). */
@@ -845,6 +846,17 @@ static int hub_config_ready(char *reason, size_t reason_len, char *message, size
         }
         return 0;
     }
+    /* The engine is what loads a restored backup and runs what was saved.
+       Without the engine process no answer below is true ("still starting",
+       "may still be saving"): say that the engine is not running. Cannot be
+       told (a host test build): the plugin's report decides, as before. */
+    if (sys_engine_running() == 0) {
+        snprintf(reason, reason_len, "engine-not-running");
+        snprintf(message, message_len,
+            "The hub's engine is not running, so nothing can be saved or loaded. Restart the "
+            "hub (unplug it for ten seconds), wait two minutes and try again.");
+        return 0;
+    }
     if (report < 0) {
         snprintf(reason, reason_len, "plugin-not-responding");
         snprintf(message, message_len,
@@ -876,7 +888,17 @@ static int hub_config_ready(char *reason, size_t reason_len, char *message, size
             "wait two minutes and try again.");
     } else if (strcmp(code, "reload-pending") == 0) {
         snprintf(message, message_len,
-            "The hub is still loading its last change. Try again in a few seconds.");
+            "The hub is still loading its last change. Try again in a minute.");
+    } else if (strcmp(code, "reload-stuck") == 0) {
+        /* The plugin gave up on the reload and the engine did not come back
+           within its limit (4.5 minutes from the start of the reload). The
+           engine's main task stays parked until the hub restarts, so this
+           is not "try again": it is the one answer, for as long as the hub
+           is up. */
+        snprintf(message, message_len,
+            "The hub's engine has not finished loading its last change and is not going to. "
+            "Nothing can be saved or restored until the hub is restarted. Restart the hub "
+            "(unplug it for ten seconds), wait two minutes and try again.");
     } else {
         snprintf(message, message_len, CONFIG_READY_STARTING_MSG);
     }
