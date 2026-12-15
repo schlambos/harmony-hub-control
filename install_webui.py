@@ -608,6 +608,23 @@ HANDOFF_REQUIRED_PATHS = [
     "/pkg/codexactivity/manifest.json",
 ]
 
+# codex_webui supervision stand-aside (payload/scripts/recovery_ap.sh):
+# the recovery monitor restarts a dead web server, so an installer that
+# stops it on purpose must say so first. The hold is a RAM file holding an
+# expiry (uptime + 900 seconds): while it is there the monitor does
+# nothing and counts no restart, so the old copy can never come back
+# mid-update; the expiry means an installer that died mid-update does not
+# disable supervision for good. Written before the first file an update
+# can stop, again at the start of start_services (whose killall is the
+# other stop), and removed once start_services has the new copy running.
+# install_webui.ps1 and hub_update.sh write the same file the same way.
+WEBUI_HOLD_PATH = "/var/run/codex-webui-hold"
+WEBUI_HOLD_SET = (
+    "awk '{ print int($1) + 900 }' /proc/uptime > /var/run/codex-webui-hold 2>/dev/null || "
+    ": > /var/run/codex-webui-hold; "
+)
+WEBUI_HOLD_CLEAR = "rm -f /var/run/codex-webui-hold; "
+
 # Remote shell snippets for start_services (also in install_webui.ps1).
 # A guard from before the Wi-Fi watchdog traps TERM (to remove its pid file)
 # and keeps looping, so it gets KILL if TERM didn't end it.
@@ -4729,6 +4746,27 @@ class Installer:
             raise RuntimeError(f"--multi-remote off refused: {problem}")
         kv("multi_remote_off_check=ok")
 
+    def hold_webui_supervision(self) -> None:
+        """Tell the recovery monitor's webui supervision to stand aside.
+
+        Best effort: a hub without the hold (an older monitor) simply has
+        no supervision to fight, and the hold's expiry covers a run that
+        never reaches the clear in start_services.
+        """
+        try:
+            self.run_remote_rc(WEBUI_HOLD_SET.rstrip("; "), timeout=30)
+        except Exception:
+            pass
+
+    def clear_webui_supervision_hold(self) -> None:
+        """Let webui supervision resume (start_services already cleared it
+        when it restarted the server; this covers the paths that did not
+        get there, so a live web server is supervised again at once)."""
+        try:
+            self.run_remote_rc(WEBUI_HOLD_CLEAR.rstrip("; "), timeout=30)
+        except Exception:
+            pass
+
     def start_services(self) -> None:
         # Hoisted out of the f-strings below: Python before 3.12 forbids a
         # backslash (and the f-string's own quote) inside an f-string
@@ -4736,7 +4774,8 @@ class Installer:
         discover_activity = remote_quote('{"gatewayType":"codexactivity"}')
         discover_mqtt = remote_quote('{"gatewayType":"codexmqtt"}')
         start = (
-            "killall codex_webui 2>/dev/null || true; killall codex_bthid_keyboard 2>/dev/null || true; "
+            WEBUI_HOLD_SET
+            + "killall codex_webui 2>/dev/null || true; killall codex_bthid_keyboard 2>/dev/null || true; "
             # A running egress guard keeps its old code until the hub restarts:
             # stop it, and the line below (or init.sh's respawn loop) starts the
             # new one, which has the Wi-Fi watchdog USB Ethernet's Wi-Fi off needs.
@@ -4752,6 +4791,7 @@ class Installer:
             "mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null || "
             "rm -f /cache/bin/bthid_keyboard.codex-new-link; "
             "/data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 & "
+            + WEBUI_HOLD_CLEAR
             + BTHID_KEYBOARD_START
             # codex_androidtv: kill the running copy; its service loop starts the new one.
             # On a hub with no such TV the script exits at once (so does webos_service.sh).
@@ -5256,6 +5296,7 @@ class Installer:
 
         if not self.args.no_apply_cloud_restart:
             self.read_loaded_modules()
+        self.hold_webui_supervision()
         try:
             self.ensure_parent_dirs()
             for index, batch in enumerate(self.batches):
@@ -5268,6 +5309,7 @@ class Installer:
             self.verdict_reasons.append(str(exc))
             kv(f"verdict_reason={exc}")
             self.render_verdict()
+            self.clear_webui_supervision_hold()
             self.cleanup_stage()
             return 2
         except InstallFailure as exc:
@@ -5280,6 +5322,7 @@ class Installer:
             # when the rollback could not finish: a hub with its web UI
             # running can be repaired from the web UI.
             self.restart_after_rollback()
+            self.clear_webui_supervision_hold()
             if rb_failed:
                 fail(rb_failed)
             fail(f"install failed and was rolled back: {exc}")
@@ -5294,9 +5337,11 @@ class Installer:
                 except RuntimeError as rb_exc:
                     rb_failed = str(rb_exc)
                 self.restart_after_rollback()
+                self.clear_webui_supervision_hold()
                 if rb_failed:
                     fail(rb_failed)
                 fail(f"install failed and was rolled back: {exc}")
+            self.clear_webui_supervision_hold()
             self.cleanup_stage()
             raise
 
