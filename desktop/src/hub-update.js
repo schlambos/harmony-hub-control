@@ -636,6 +636,19 @@ async function updateHub({
       );
     }
     const anyReboot = changed.some((f) => f.reboot);
+    let preflightOk = false;
+    let preflightPruned = false;
+    if (batches.length > 1 && files.flashProbe && changed.length) {
+      const flashAll = changed.map((f) => `${estimates.get(f.dest)} ${f.body.length} ${f.dest}`).join("\n") + "\n";
+      await ssh(`cat > ${statusStage}/flash_all`, { input: Buffer.from(flashAll) });
+      const preOut = await ssh(`sh ${statusStage}/hub_update.sh preflight ${statusStage} || true`);
+      const preRes = parseResult(preOut);
+      if (!preRes || preRes.code !== "ok") {
+        throw new HubUpdateError(preRes?.text || "The hub doesn't have enough free flash for this update. Nothing changed.");
+      }
+      preflightOk = true;
+      preflightPruned = /\bpruned\b/.test(preRes.text);
+    }
 
     let rebooted = false;
     for (const [index, { files: batch, where: placement }] of batches.entries()) {
@@ -694,6 +707,9 @@ async function updateHub({
         await ssh(`cat > ${stage}/flash`, { input: Buffer.from(estimatesText) });
         await ssh(`cat > ${stage}/codex_flash_free && chmod 700 ${stage}/codex_flash_free`, { input: files.flashProbe });
       }
+      if (preflightOk) await ssh(`cat > ${stage}/preflight-ok`, { input: Buffer.alloc(0) });
+      if (preflightPruned) await ssh(`cat > ${stage}/pruned`, { input: Buffer.alloc(0) });
+      if (!last) await ssh(`cat > ${stage}/no-handoff`, { input: Buffer.alloc(0) });
 
       onStep("Installing on the hub…");
       // The launch may already have reached the hub even if SSH reports an error.

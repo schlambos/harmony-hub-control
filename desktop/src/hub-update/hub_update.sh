@@ -610,43 +610,47 @@ apply() {
   # that is short, prune backups to the newest generation and measure
   # again; if it is still short, refuse with the shortfall. Skipped when
   # the app sent no probe or no estimates.
+  # Optional whole-update flash preflight already passed before batch 1.
   pruned=0
-  # The app sent the probe and estimates, but the probe gives no answer: that
-  # is not a measurement. Refuse rather than guess (rc3 virtual test, finding
-  # 4); an app that sent no probe keeps the old write-and-see behaviour.
-  if [ -x "$S/codex_flash_free" ] && [ -f "$S/flash" ] && [ -s "$PLAN" ] && [ -z "$(flash_avail "$S")" ]; then
-    release_staging
-    result nothing-changed "The hub's free flash couldn't be measured, so the update can't tell whether it fits. Restart the hub and try again. Nothing changed."
-    return 1
-  fi
-  flash_short() {
-    fs_avail=$(flash_avail "$S")
-    [ -n "$fs_avail" ] || { echo 0; return; }
-    held_dests=$(held_targets)
-    while read md5 mode reboot name dest; do
-      est=$(flash_est "$S" "$name")
-      [ -n "$est" ] || continue
-      old=0
-      [ -f "$dest" ] && old=$(size_of "$dest")
-      held=0
-      echo "$held_dests" | awk -v p="$dest" '$0 == p { f = 1 } END { exit !f }' && held=1
-      rep=0; [ -f "$dest" ] && rep=1
-      stop=0; held_binary "$dest" && stop=1
-      echo "$est $(size_of "$S/files/$name") ${old:-0} $held $rep $stop"
-    done < "$PLAN" | flash_plan_short "$fs_avail"
-  }
-  short=$(flash_short)
-  if [ "${short:-0}" -gt 0 ]; then
-    say "STEP pruning backup generations to the newest one (not enough flash)"
-    prune_backups_to_one "$S"
-    pruned=1
-    flash_avail_settled "$S" 5242880 >/dev/null
+  [ -f "$S/pruned" ] && pruned=1
+  if [ ! -f "$S/preflight-ok" ]; then
+    # The app sent the probe and estimates, but the probe gives no answer: that
+    # is not a measurement. Refuse rather than guess (rc3 virtual test, finding
+    # 4); an app that sent no probe keeps the old write-and-see behaviour.
+    if [ -x "$S/codex_flash_free" ] && [ -f "$S/flash" ] && [ -s "$PLAN" ] && [ -z "$(flash_avail "$S")" ]; then
+      release_staging
+      result nothing-changed "The hub's free flash couldn't be measured, so the update can't tell whether it fits. Restart the hub and try again. Nothing changed."
+      return 1
+    fi
+    flash_short() {
+      fs_avail=$(flash_avail "$S")
+      [ -n "$fs_avail" ] || { echo 0; return; }
+      held_dests=$(held_targets)
+      while read md5 mode reboot name dest; do
+        est=$(flash_est "$S" "$name")
+        [ -n "$est" ] || continue
+        old=0
+        [ -f "$dest" ] && old=$(size_of "$dest")
+        held=0
+        echo "$held_dests" | awk -v p="$dest" '$0 == p { f = 1 } END { exit !f }' && held=1
+        rep=0; [ -f "$dest" ] && rep=1
+        stop=0; held_binary "$dest" && stop=1
+        echo "$est $(size_of "$S/files/$name") ${old:-0} $held $rep $stop"
+      done < "$PLAN" | flash_plan_short "$fs_avail"
+    }
     short=$(flash_short)
     if [ "${short:-0}" -gt 0 ]; then
-      free=$(flash_avail "$S")
-      release_staging
-      result nothing-changed "The hub doesn't have enough free flash for this update: it is about $(( (short + 1023) / 1024 )) KB short ($(( ${free:-0} / 1024 )) KB free), even with older backup generations removed. Free space on the hub (remove the Extender package if you no longer use one), then try the update again. Nothing changed."
-      return 1
+      say "STEP pruning backup generations to the newest one (not enough flash)"
+      prune_backups_to_one "$S"
+      pruned=1
+      flash_avail_settled "$S" 5242880 >/dev/null
+      short=$(flash_short)
+      if [ "${short:-0}" -gt 0 ]; then
+        free=$(flash_avail "$S")
+        release_staging
+        result nothing-changed "The hub doesn't have enough free flash for this update: it is about $(( (short + 1023) / 1024 )) KB short ($(( ${free:-0} / 1024 )) KB free), even with older backup generations removed. Free space on the hub (remove the Extender package if you no longer use one), then try the update again. Nothing changed."
+        return 1
+      fi
     fi
   fi
 
@@ -674,16 +678,20 @@ apply() {
 
   # Bounded handoff backup in RAM (#411: no flash while the install runs,
   # so a hub with little free flash is not charged for it; saved to flash
-  # after the install is in place, below). Same paths and budget as flash.
-  mkdir -p "$S/handoff"
-  tot=0
-  for p in $HANDOFF_PATHS; do
-    [ -f "$p" ] || continue
-    sz=$(size_of "$p")
-    if [ $((tot + sz)) -le "$HANDOFF_BUDGET" ]; then
-      cp -p "$p" "$S/handoff/$(echo "$p" | sed 's#/#_#g')" && tot=$((tot + sz))
-    fi
-  done
+  # after the install is in place, below). Intermediate batches of a batched
+  # update skip handoff so they neither consume flash nor rotate backups
+  # before the final batch runs.
+  if [ ! -f "$S/no-handoff" ]; then
+    mkdir -p "$S/handoff"
+    tot=0
+    for p in $HANDOFF_PATHS; do
+      [ -f "$p" ] || continue
+      sz=$(size_of "$p")
+      if [ $((tot + sz)) -le "$HANDOFF_BUDGET" ]; then
+        cp -p "$p" "$S/handoff/$(echo "$p" | sed 's#/#_#g')" && tot=$((tot + sz))
+      fi
+    done
+  fi
 
   # Replace files one at a time (#411): write and verify each
   # <dest>.codex-new, then rename it in, codex_webui last (plan order).
@@ -822,27 +830,29 @@ apply() {
   # the installer's format, pruned to the newest HANDOFF_KEEP generations
   # (1 when this install already pruned backups to free flash). Best
   # effort: if flash is full it stays discarded and the update stands.
-  hkeep=$HANDOFF_KEEP
-  [ "$pruned" = 1 ] && hkeep=1
-  stamp=$(date -u +%Y%m%d-%H%M%S)
-  inc=$HANDOFF_ROOT/.incomplete-webui-handoff-$stamp
-  saved=0
-  if mkdir -p "$HANDOFF_ROOT" && mkdir "$inc"; then
-    if cp "$S/handoff"/* "$inc"/ 2>/dev/null && mv "$inc" "$HANDOFF_ROOT/webui-handoff-$stamp"; then
-      saved=1
-      say "STEP handoff $HANDOFF_ROOT/webui-handoff-$stamp"
-      # The hub's ls doesn't sort and it has no sort: order the stamps in awk
-      # (oldest first) and list all but the newest $hkeep.
-      old=$(ls -d "$HANDOFF_ROOT"/webui-handoff-* 2>/dev/null | grep '/webui-handoff-[0-9]\{8\}-[0-9]\{6\}$' |
-        awk -v keep="$hkeep" '{ a[NR] = $0 } END {
-          for (i = 2; i <= NR; i++) { v = a[i]; j = i - 1; while (j > 0 && a[j] > v) { a[j + 1] = a[j]; j-- } a[j + 1] = v }
-          for (i = 1; i <= NR - keep; i++) print a[i] }')
-      for d in $old; do rm -rf "$d"; done
-    else
-      rm -rf "$inc"
+  if [ ! -f "$S/no-handoff" ]; then
+    hkeep=$HANDOFF_KEEP
+    [ "$pruned" = 1 ] && hkeep=1
+    stamp=$(date -u +%Y%m%d-%H%M%S)
+    inc=$HANDOFF_ROOT/.incomplete-webui-handoff-$stamp
+    saved=0
+    if mkdir -p "$HANDOFF_ROOT" && mkdir "$inc"; then
+      if cp "$S/handoff"/* "$inc"/ 2>/dev/null && mv "$inc" "$HANDOFF_ROOT/webui-handoff-$stamp"; then
+        saved=1
+        say "STEP handoff $HANDOFF_ROOT/webui-handoff-$stamp"
+        # The hub's ls doesn't sort and it has no sort: order the stamps in awk
+        # (oldest first) and list all but the newest $hkeep.
+        old=$(ls -d "$HANDOFF_ROOT"/webui-handoff-* 2>/dev/null | grep '/webui-handoff-[0-9]\{8\}-[0-9]\{6\}$' |
+          awk -v keep="$hkeep" '{ a[NR] = $0 } END {
+            for (i = 2; i <= NR; i++) { v = a[i]; j = i - 1; while (j > 0 && a[j] > v) { a[j + 1] = a[j]; j-- } a[j + 1] = v }
+            for (i = 1; i <= NR - keep; i++) print a[i] }')
+        for d in $old; do rm -rf "$d"; done
+      else
+        rm -rf "$inc"
+      fi
     fi
+    [ "$saved" = 0 ] && say "STEP handoff discarded (not enough flash to keep it on the hub)"
   fi
-  [ "$saved" = 0 ] && say "STEP handoff discarded (not enough flash to keep it on the hub)"
 
   # Finish the wiring from the reserved temp files (renames only, so a
   # full flash cannot destroy the working Dropbear links). One
@@ -889,10 +899,73 @@ apply() {
   return 1
 }
 
+preflight() {
+  S=$1
+  if ! valid_update_stage "$S"; then
+    echo "Invalid hub update staging folder: $S" >&2
+    return 2
+  fi
+  LOG=$S/log
+  say() { echo "$*" >> "$LOG"; }
+  if [ ! -f "$R/data/codex/hub_id" ]; then
+    echo "RESULT refused This hub has no Melodious setup yet (/data/codex/hub_id). Install it once with the installer."
+    return 1
+  fi
+  if [ -f "$R/etc/melodious-off" ] || [ -f "$R/data/codex/melodious-off" ]; then
+    echo "RESULT refused Melodious is turned off on this hub. Run with --turn-on to turn it back on first."
+    return 1
+  fi
+  cleanup_legacy "$S"
+  trim_breadcrumb_log >/dev/null
+  if [ ! -x "$S/codex_flash_free" ] || [ ! -s "$S/flash_all" ]; then
+    echo "RESULT ok preflight"
+    return 0
+  fi
+  if [ -z "$(flash_avail "$S")" ]; then
+    echo "RESULT nothing-changed The hub's free flash couldn't be measured, so the update can't tell whether it fits. Restart the hub and try again. Nothing changed."
+    return 1
+  fi
+  all_flash_short() {
+    fs_avail=$(flash_avail "$S")
+    [ -n "$fs_avail" ] || { echo 0; return; }
+    held_dests=$(held_targets)
+    while read est newsz dest; do
+      [ -n "$est" ] && [ -n "$dest" ] || continue
+      old=0
+      [ -f "$R$dest" ] && old=$(size_of "$R$dest")
+      held=0
+      echo "$held_dests" | awk -v p="$dest" '$0 == p { f = 1 } END { exit !f }' && held=1
+      rep=0; [ -f "$R$dest" ] && rep=1
+      stop=0; held_binary "$dest" && stop=1
+      echo "$est $newsz ${old:-0} $held $rep $stop"
+    done < "$S/flash_all" | flash_plan_short "$fs_avail"
+  }
+  pruned=0
+  short=$(all_flash_short)
+  if [ "${short:-0}" -gt 0 ]; then
+    prune_backups_to_one "$S"
+    pruned=1
+    flash_avail_settled "$S" 5242880 >/dev/null
+    short=$(all_flash_short)
+    if [ "${short:-0}" -gt 0 ]; then
+      free=$(flash_avail "$S")
+      echo "RESULT nothing-changed The hub doesn't have enough free flash for this update: it is about $(( (short + 1023) / 1024 )) KB short ($(( ${free:-0} / 1024 )) KB free), even with older backup generations removed. Free space on the hub (remove the Extender package if you no longer use one), then try the update again. Nothing changed."
+      return 1
+    fi
+  fi
+  if [ "$pruned" = 1 ]; then
+    echo "RESULT ok preflight pruned"
+  else
+    echo "RESULT ok preflight"
+  fi
+  return 0
+}
+
 case "${1:-}" in
   status) shift; status "$@" ;;
+  preflight) preflight "$2" ;;
   apply) apply "$2" ;;
   flashplan) flash_plan_short "$2" ;;
   cleanup) mkdir -p "$2"; [ -f "$2/log" ] || cp /dev/null "$2/log"; cleanup_legacy "$2"; wiring_cleanup_temps ;;
-  *) echo "usage: $0 status <dest>... | apply <stage> | cleanup <stage> | flashplan <free bytes>" >&2; exit 2 ;;
+  *) echo "usage: $0 status <dest>... | preflight <stage> | apply <stage> | cleanup <stage> | flashplan <free bytes>" >&2; exit 2 ;;
 esac

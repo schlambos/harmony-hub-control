@@ -3,7 +3,7 @@
 #
 #   sh tools/hub-vm/matrix.sh --state STATE[,STATE...] --via python|ps1|desktop
 #       [--mode update|install|reinstall] [--tree DIR] [--kernel 2631|618]
-#       [--name NAME] [--ssh-port N] [--web-port N]
+#       [--base-flash FILE] [--from LABEL] [--name NAME] [--ssh-port N] [--web-port N]
 #
 # Boots a fresh copy of Hub 1's flash (originals never written), puts the
 # virtual hub into the named resource states, runs one installer from --tree
@@ -22,7 +22,9 @@
 #   CELL state=<states> via=<via> mode=<mode> outcome=<OUTCOME> <detail>
 #
 # States (combine with commas):
-#   ram32        a 32 MB hub (--ram 32)
+#   ram32        a 32 MB hub (--ram 32, alias for ram32-tight, mem=23M)
+#   ram32-tight  a 32 MB hub (--ram 32-tight, mem=23M)
+#   ram32-real   a 32 MB hub (--ram 32-real, mem=33M)
 #   hog          long uptime (#114): RAM held in tmpfs until usable RAM is
 #                about 6 MB on a 64 MB hub, 2.5 MB on a 32 MB one
 #   data-roomy   /data with the old backup generations removed (about 2.5 MB free)
@@ -59,6 +61,8 @@ WEB_PORT="${HUBVM_WEB_PORT:-8080}"
 KEY="${HUBVM_KEY:-}"
 HUB_ID=15390924
 PWSH="${PWSH:-pwsh}"
+BASE_FLASH=""
+FROM_LABEL="2.5.0"
 while [ "$#" -gt 0 ]; do
     case $1 in
         --state) STATES=$2; shift 2 ;;
@@ -66,6 +70,8 @@ while [ "$#" -gt 0 ]; do
         --mode) MODE=$2; shift 2 ;;
         --tree) TREE=$(CDPATH= cd -- "$2" && pwd); shift 2 ;;
         --kernel) KERNEL_SEL=$2; shift 2 ;;
+        --base-flash) BASE_FLASH=$2; shift 2 ;;
+        --from) FROM_LABEL=$2; shift 2 ;;
         --name) NAME=$2; shift 2 ;;
         --ssh-port) SSH_PORT=$2; shift 2 ;;
         --web-port) WEB_PORT=$2; shift 2 ;;
@@ -88,6 +94,8 @@ fi
 has_state() { case ",$STATES," in *",$1,"*) return 0 ;; esac; return 1; }
 RAM=64
 has_state ram32 && RAM=32
+has_state ram32-tight && RAM=32-tight
+has_state ram32-real && RAM=32-real
 
 WORK="$HERE/work/$NAME"
 KH="$WORK/known_hosts"
@@ -150,7 +158,15 @@ fill_to() { # $1 mount, $2 target KB free, $3 file prefix
 
 # --- boot ------------------------------------------------------------------
 stop_vm
-if ! HUBVM_WEB_PORT="$WEB_PORT" HUBVM_SSH_PORT="$SSH_PORT" sh "$HERE/run.sh" --reset --kernel "$KERNEL_SEL" \
+RESET_FLAG="--reset"
+if [ -n "$BASE_FLASH" ]; then
+    if [ ! -f "$BASE_FLASH" ]; then
+        cell SETUP-FAILED "missing base flash $BASE_FLASH"; exit 2
+    fi
+    cp "$BASE_FLASH" "$WORK/flash.bin" || { cell SETUP-FAILED "could not copy $BASE_FLASH"; exit 2; }
+    RESET_FLAG=""
+fi
+if ! HUBVM_WEB_PORT="$WEB_PORT" HUBVM_SSH_PORT="$SSH_PORT" sh "$HERE/run.sh" $RESET_FLAG --kernel "$KERNEL_SEL" \
         --mode ide --ram "$RAM" --name "$NAME" >"$WORK/boot.log" 2>&1 \
     || ! wait_for 150 web_up || ! wait_for 120 ssh_up; then
     cell BOOT-FAILED "the virtual hub did not come up; see $WORK/serial.log"
@@ -163,7 +179,7 @@ sleep 90
 # --- states ------------------------------------------------------------------
 for s in $(echo "$STATES" | tr ',' ' '); do
     case $s in
-        base|ram32|data1300) ;;
+        base|ram32|ram32-tight|ram32-real|data1300) ;;
         data-roomy) ssh_run 'rm -rf /data/codex/resource-backups/* /data/codex-backups/webui-handoff-*' ;;
         data500) fill_to /data 500 /data/filler ;;
         data280) fill_to /data 280 /data/filler ;;
@@ -195,7 +211,7 @@ if [ "$MODE" = install ]; then
 fi
 if has_state hog; then
     target=6000
-    [ "$RAM" = 32 ] && target=2500
+    case "$RAM" in 32|32-tight|32-real) target=2500 ;; esac
     have=$(usable_kb)
     n=$((have - target))
     [ "$n" -gt 0 ] && ssh_run "$BB dd if=/dev/zero of=/var/volatile/codex-matrix-hog bs=1024 count=$n 2>/dev/null"
@@ -336,7 +352,7 @@ if [ "$OUTCOME" = INSTALLED ] || [ "$OUTCOME" = REFUSED ]; then
     fi
 fi
 DATA_AFTER=$(df_kb /data)
-cell "$OUTCOME" "rc=$RC ram=${MEM_BEFORE}kB data=${DATA_BEFORE}->${DATA_AFTER:-?}KB cache=${CACHE_BEFORE}KB ${WHY}"
+cell "$OUTCOME" "rc=$RC ram=${MEM_BEFORE}kB data=${DATA_BEFORE}->${DATA_AFTER:-?}KB cache=${CACHE_BEFORE}KB from=$FROM_LABEL ram_profile=$RAM ${WHY}"
 stop_vm
 case "$OUTCOME" in INSTALLED|REFUSED|N/A) exit 0 ;; esac
 exit 1

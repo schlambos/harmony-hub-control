@@ -29,6 +29,7 @@ import {
   authProbeFailureMessage,
   authDisabledMessage,
   formatBytes,
+  hubMemorySummary,
   hubVersionSummary,
   missingBinariesRemedy,
   browserTimeZone,
@@ -333,7 +334,7 @@ export function createSystemView(section) {
     if (!probe) return;
     els.firmwareDd.textContent = probe.firmware || "unknown";
     els.uptimeDd.textContent = probe.uptime || "—";
-    els.memoryDd.textContent = probe.memTotal || "—";
+    els.memoryDd.textContent = hubMemorySummary(probe.memTotal);
     els.authModeDd.textContent = probe.authMode || "—";
     els.sysPre.textContent = [
       "--- uname ---",
