@@ -676,9 +676,10 @@ do
     countOf(after.scenes2) == countOf(before.scenes2))
   check("Hub 1: the bridge stays while other devices are on it",
     after.gateways[HUB1_BRIDGE] ~= nil and res.gatewayRemoved == nil)
-  check("Hub 1: only AutomationConfig is saved, then both reload",
+  check("Hub 1: only AutomationConfig is saved, then each resource reloads",
     #state.saves == 1 and state.saves[1] == "AutomationConfig" and
-    #state.reloads == 1 and state.reloads[1] == "AutomationConfig,MapList",
+    #state.reloads == 2 and state.reloads[1] == "MapList" and
+    state.reloads[2] == "AutomationConfig",
     table.concat(state.saves, ",") .. " / " .. table.concat(state.reloads, ","))
   check("Hub 1: a new config revision is published",
     state.digest.configVersion == 2 and #state.broadcasts >= 1)
@@ -1561,8 +1562,11 @@ do
     ignoredOf(state.fs)["hue-lamp"].name == "Living Room Lamp")
   check("506 rollback: AutomationConfig is unchanged",
     state.fs["/data/resources/AutomationConfig.json"] == beforeConfig)
-  check("506 rollback: the rollback reload is the only one",
-    #state.reloads == beforeReloads + 1)
+  check("506 rollback: the rollback reloads each resource once",
+    #state.reloads == beforeReloads + 2 and
+    state.reloads[beforeReloads + 1] == "MapList" and
+    state.reloads[beforeReloads + 2] == "AutomationConfig",
+    table.concat(state.reloads, ","))
   check("506 rollback: the device is still listed as ignored",
     (function()
       for _, device in ipairs(harness.list().devices or {}) do

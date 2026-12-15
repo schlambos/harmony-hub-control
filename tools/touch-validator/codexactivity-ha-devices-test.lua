@@ -435,7 +435,8 @@ check("saves both lists with new etags",
   hub.files.DeviceList.etag ~= before.devices and hub.files.ProtocolList.etag ~= before.protocols)
 check("saves the protocol before the device",
   hub.saves[1] == "ProtocolList" and hub.saves[2] == "DeviceList", table.concat(hub.saves, ","))
-check("reloads DeviceList and ProtocolList", hub.messages[1] == "DeviceList,ProtocolList", hub.messages[1])
+check("reloads DeviceList (which reloads ProtocolList too)", hub.messages[1] == "DeviceList",
+  table.concat(hub.messages, " | "))
 check("publishes a new revision", hub.published == 1 and digest.configVersion == 8 and
   added.configVersion == 8, digest.configVersion)
 

@@ -359,7 +359,7 @@ end
 -- In place of system.sendMessage("config_new", ...): the same answer, or
 -- false when the engine did not finish within waitMs or is still inside an
 -- earlier reload. Raises what sendMessage raised.
-function engineReload.send(message, names)
+function engineReload._sendOne(message, names)
   if type(system.addTask) ~= "function" or type(system.blockingSleep) ~= "function" or
       type(system.taskStatus) ~= "function" then
     return system.sendMessage(message, names)
@@ -389,12 +389,69 @@ function engineReload.send(message, names)
       return false
     end
     steps = steps + 1
+    if steps % 20 == 0 and type(configReady) == "table" and
+        type(configReady.publish) == "function" then
+      pcall(configReady.publish)
+    end
     system.blockingSleep(100)
   end
   if not state.ok then
     error(state.result, 0)
   end
   return state.result
+end
+
+-- Stock harmonyengine loads every named resource in one task without
+-- yielding, so a multi-resource config_new (a restore's full reload) held
+-- the whole engine and its watchdog task for the sum of them (27 s on a
+-- 32 MB hub). Split a reload into small yielding config_new messages:
+--   * DeviceList first: its loadResource also reloads ProtocolList.
+--   * ActivityList, FunctionList and MapList together: one postLoad.
+--   * AutomationConfig last.
+-- FunctionList is a no-op in harmonyengine's loadResource; ProtocolList is
+-- skipped when DeviceList already reloads it.
+function engineReload.send(message, names)
+  if message == "config_new" and type(names) == "table" and #names > 0 then
+    local want = {}
+    for _, name in ipairs(names) do
+      want[name] = true
+    end
+    local sends = {}
+    if want.DeviceList then
+      sends[#sends + 1] = "DeviceList"
+    elseif want.ProtocolList then
+      sends[#sends + 1] = "ProtocolList"
+    end
+    local group = {}
+    if want.ActivityList then group[#group + 1] = "ActivityList" end
+    if want.FunctionList then group[#group + 1] = "FunctionList" end
+    if want.MapList then group[#group + 1] = "MapList" end
+    if #group == 1 then
+      sends[#sends + 1] = group[1]
+    elseif #group > 1 then
+      sends[#sends + 1] = group
+    end
+    if want.AutomationConfig then
+      sends[#sends + 1] = "AutomationConfig"
+    end
+    for _, name in ipairs(names) do
+      if name ~= "DeviceList" and name ~= "ProtocolList" and name ~= "ActivityList" and
+          name ~= "FunctionList" and name ~= "MapList" and name ~= "AutomationConfig" then
+        sends[#sends + 1] = name
+      end
+    end
+    for _, item in ipairs(sends) do
+      local ok, result = pcall(engineReload._sendOne, message, item)
+      if not ok then
+        error(result, 0)
+      end
+      if result ~= true then
+        return result
+      end
+    end
+    return true
+  end
+  return engineReload._sendOne(message, names)
 end
 
 -- Once the engine is back from a reload the worker gave up on: true, once,
@@ -7459,7 +7516,7 @@ function remoteMapRepair.checkAuto()
     remoteMapRepair.retryCount = remoteMapRepair.retryCount + 1
     remoteMapRepair.cooldownTicks = remoteMapRepair.RETRY_COOLDOWN_TICKS
     if remoteMapRepair.retryCount >= remoteMapRepair.MAX_BOOT_RETRIES then
-      log.warning(
+      log.notice(
         "codexactivity: deferred remote map repair exhausted retries:",
         tostring(res.error or "unknown")
       )
@@ -7643,7 +7700,15 @@ local function reloadRequestedResources()
     end
   end
   if reloadAll then
-    names = "all"
+    if needFullEngineLoad then
+      -- A blank hub has no harmonyengine account yet: only "all" runs
+      -- loadAll() and initializes it.
+      names = "all"
+    else
+      -- A restore asked for "all" on a hub the engine already loaded. Named
+      -- reloads bring every resource level without one long loadAll() block.
+      names = {"DeviceList", "FunctionList", "ProtocolList", "ActivityList", "MapList", "AutomationConfig"}
+    end
   elseif #names == 0 then
     names = {"DeviceList", "ProtocolList"}
   end

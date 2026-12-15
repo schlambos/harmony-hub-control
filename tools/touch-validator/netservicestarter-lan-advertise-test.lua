@@ -81,6 +81,7 @@ local netlink = {
   receive = function() return coroutine.yield("need-events") end,
   close = noop,
 }
+local loadedTasks = {}
 package.preload["system"] = function()
   local s = anything()
   rawset(s, "io", fakeIo)
@@ -91,6 +92,7 @@ package.preload["system"] = function()
   rawset(s, "taskStatus", function() return "running" end)
   rawset(s, "sleep", function() coroutine.yield("slept") end)
   rawset(s, "uniqueId", function() return "uuid" end)
+  rawset(s, "loadTask", function(path) loadedTasks[#loadedTasks + 1] = path return path end)
   return s
 end
 package.preload["json"] = function() return { encode = function() return "{}" end, decode = noop, null = {} } end
@@ -378,6 +380,41 @@ check("Melodious off: the hub's address is the last newaddr's, as stock", sessio
 offEvent("deladdr", "ath0", WIFI)
 check("Melodious off: a deladdr clears it, as stock", sessionIp == nil, sessionIp)
 check("Melodious off: no SSDP group joined", #joins == offJoins, #joins - offJoins)
+
+-- SSDP multicast responder: start it only on the LAN interface. On a
+-- non-LAN interface (the VM's eth0 with no ath0) Logitech's responder logs
+-- a CRASHLOG error every 10 s, filling /cache until the stock crashlog task
+-- deletes them in one 12 s non-yielding loop.
+do
+  melodiousOffFile = false
+  tasks = {}
+  loadedTasks = {}
+  lanDevFile = nil
+  routes = { "ath0" }
+  ifconfigAddr.ath0 = WIFI
+  sessionIp = nil
+  local ethMain = coroutine.create(assert(loadfile(repoRoot .. "/payload/scripts/netservicestarter.lua")))
+  local okE, whyE = coroutine.resume(ethMain)
+  assert(okE and whyE == "need-events", "the script didn't reach its netlink loop: " .. tostring(whyE))
+  local okN, whyN = coroutine.resume(ethMain,
+    { { family = "inet", msgtype = "newaddr", label = "eth0", address = "10.0.2.15" } })
+  assert(okN, whyN)
+  local startedOnEth0 = false
+  for _, path in ipairs(loadedTasks) do
+    if string.find(path, "ssdpdiscovery", 1, true) then startedOnEth0 = true end
+  end
+  check("SSDP responder is not started on a non-LAN interface", not startedOnEth0,
+    table.concat(loadedTasks, ","))
+  local okA, whyA = coroutine.resume(ethMain,
+    { { family = "inet", msgtype = "newaddr", label = "ath0", address = WIFI } })
+  assert(okA, whyA)
+  local startedOnLan = false
+  for _, path in ipairs(loadedTasks) do
+    if string.find(path, "ssdpdiscovery", 1, true) then startedOnLan = true end
+  end
+  check("SSDP responder is started on the LAN interface", startedOnLan,
+    table.concat(loadedTasks, ","))
+end
 
 print(string.format("%d/%d checks passed", count - failures, count))
 io.open = realOpen

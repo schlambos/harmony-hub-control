@@ -264,6 +264,30 @@ that is the installer's sequential/prune arithmetic agreeing with
 jffs2, not VM generosity.
 
 
+## Boots, soak and the reload wedge at 32 MB (`test_boot_soak_32mb.py`)
+
+`boots` boots a pre-installed image N times on one profile and records OOM
+kills, residents that did not come up, MemFree and installer-usable RAM at
+settle, the engine pid and the watchdog file age. `soak` runs 32-real for N
+minutes of mixed use (saves, Home Assistant state pushes, activity starts, a
+backup and restore, two screen-remote sync replays) with 30 s host samples
+and a guest 1 s loop that logs every second the engine's watchdog file is
+over 8 s old, together with how late the loop itself woke and any clock
+step, so an engine stall is told apart from the whole guest pausing.
+`wedge` grows the config past 806 kB, restores it and its devices, then
+tries a save every minute. `reloads` grows the config past 806 kB, backs it
+up, then performs six full reloads after restoring it (alternating the full
+bundle and devices-only restores) and reports the watchdog file's worst age
+over each reload window; it fails if any window goes over 10 s.
+
+The soak also writes the worst watchdog-file age it saw to
+`/var/volatile/s4-wdmon-max` and prints it as `WORST_WD`.
+
+The VM has no `/dev/watchdog`: the stock watchdog logs "can't open watchdog
+device" at boot and exits, so nothing here reboots a stalled engine, and
+nothing restarts a dead one either. Read file ages against the real hub's
+15 s limit.
+
 ## Cost per run
 
 Kernel build is a one-off (cached tarball + compiler image; an
