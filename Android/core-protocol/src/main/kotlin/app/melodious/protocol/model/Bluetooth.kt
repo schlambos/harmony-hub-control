@@ -18,7 +18,8 @@ object BluetoothSetup {
         Profile("btkeyboard-nexus", "Nexus Player keyboard"),
         Profile("fire", "Fire TV / media keys"),
         Profile("ps3", "PlayStation 3"),
-        Profile("wii", "Nintendo Wii"),
+        // Keyboard profile for typing on a Wii, not the Wii power device.
+        Profile("wii", "Nintendo Wii (text input)"),
     )
 
     fun labelFor(type: String): String =

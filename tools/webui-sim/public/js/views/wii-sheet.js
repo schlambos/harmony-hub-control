@@ -61,6 +61,7 @@ export function openWiiSheet({ device = null, onDone } = {}) {
             <p class="m-field-hint"><strong>Pair with Wii</strong> makes the hub answer that same search as a “Nintendo RVL-CNT-01” remote, so the console adds the hub to its paired-remote list. A Wii in standby only accepts a wake connection from a paired remote — pair once, then power works from standby.</p>
             <p class="m-field-hint">Both need the Wii's sync search running: open the little door on the front (next to the SD slot) or the battery cover of the console model, and press the red <strong>SYNC</strong> button while the sheet is waiting. If the console is off it must be in standby (red LED), not unplugged.</p>
             <p class="m-field-hint">Without pairing, power may still work while the Wii is already on, and Power Off can be used to verify the connection.</p>
+            <p class="m-field-hint">The “Nintendo Wii (text input)” profile on the Bluetooth keyboard page is a different feature — it types into the Wii's text fields and has nothing to do with power.</p>
           </details>
           <p class="form-msg" data-msg role="status" aria-live="polite"></p>
           <button type="submit" class="btn btn-filled btn-block">${editing ? "Save changes" : "Add Wii power device"}</button>

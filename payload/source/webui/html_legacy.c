@@ -1013,7 +1013,7 @@ static const char *bt_type_label(const char *type) {
     if (strcmp(type, "btkeyboard-nexus") == 0) return "Nexus Player keyboard";
     if (strcmp(type, "fire") == 0) return "Fire TV / media keys";
     if (strcmp(type, "ps3") == 0) return "PlayStation 3";
-    if (strcmp(type, "wii") == 0) return "Nintendo Wii";
+    if (strcmp(type, "wii") == 0) return "Nintendo Wii (text input)";
     return "Standard keyboard (Android TV / SHIELD)";
 }
 

@@ -20,7 +20,7 @@ class BluetoothSetupModelTest {
                 "btkeyboard-nexus" to "Nexus Player keyboard",
                 "fire" to "Fire TV / media keys",
                 "ps3" to "PlayStation 3",
-                "wii" to "Nintendo Wii",
+                "wii" to "Nintendo Wii (text input)",
             ),
             BluetoothSetup.profiles.map { it.type to it.label },
         )
