@@ -3922,6 +3922,7 @@ end
 -- stores images from that list only (downloaded from Logitech by the
 -- desktop app), and CommitActivityIcon stores a new icon under a fresh name for the
 -- editor to put in an activity's ImageKey.
+-- Roku favorites: pictures are the stick's own app icons (neededRemoteImages).
   local REMOTE_IMAGE_FILE = "^/var/volatile/codex%-remote%-image%-%d+%-%d+%.png$"
   local ACTIVITY_ICON_FILE = "^/var/volatile/codex%-activity%-icon%-%d+%.png$"
   local ACTIVITY_ICON_SMALL_FILE = "^/var/volatile/codex%-activity%-icon%-%d+%-small%.png$"
@@ -3978,6 +3979,49 @@ end
   -- Every image the hub's data asks for, in a stable order, without duplicates.
   local function neededRemoteImages()
     local images, seen = {}, {}
+    -- Roku pictures live on the stick (port 8060, /query/icon/<app id>).
+    local rokuAddr, rokuScheme = {}, {}
+    local function rokuAddress(contentKey)
+      if rokuAddr[contentKey] ~= nil then
+        return rokuAddr[contentKey] or nil, rokuScheme[contentKey]
+      end
+      rokuAddr[contentKey] = false
+      local devices = resourceSnapshot("DeviceList")
+      local list = devices and devices.resource.DevicesWithFeatures
+      if type(list) ~= "table" then
+        list = {}
+      end
+      local uid
+      for _, entry in ipairs(list) do
+        local device = type(entry) == "table" and entry.Device
+        local detected = type(device) == "table" and device.AutoDetectedDevice
+        if type(detected) == "table" and type(detected.Id) == "string" and detected.Id ~= "" and
+            (tostring(device.ContentProfileKey) == contentKey or
+              tostring(device["Id-"]) == contentKey) then
+          uid = detected.Id
+          break
+        end
+      end
+      if not uid then
+        return nil
+      end
+      local ok, ssdp = pcall(require, "tasks.connectserver.apihandler.ssdp")
+      local okScan, results
+      if ok and type(ssdp) == "table" then
+        okScan, results = pcall(ssdp.lastScanResults, ssdp)
+      end
+      local found = okScan and type(results) == "table" and results[uid] or nil
+      local scheme, address
+      if type(found) == "table" and type(found.ipAddress) == "string" then
+        scheme, address = string.match(found.ipAddress, "^(https?)://(%d+%.%d+%.%d+%.%d+)")
+      end
+      if address then
+        rokuAddr[contentKey] = address
+        rokuScheme[contentKey] = scheme
+        return address, scheme
+      end
+      return nil
+    end
     local function add(image)
       if not seen[image.name] then
         seen[image.name] = true
@@ -4020,11 +4064,29 @@ end
             for _, position in ipairs(positions) do
               local image = type(position) == "table" and position.image
               local uuid = type(image) == "string" and string.match(image, "^([%w%-]+)%.png$")
-              if uuid then
+              local contentKey = string.match(resourceName, "^CD_(%d+)$")
+              local appId = serviceId == "RokuApps" and remoteImages.rokuAppId(position) or nil
+              local address, scheme
+              if appId then
+                address, scheme = rokuAddress(contentKey)
+              end
+              if appId and (address or uuid) then
+                -- ci_<uuid> if recorded; ci_roku<app id> otherwise.
+                add({
+                  kind = "logo",
+                  name = uuid and ("ci_" .. uuid) or ("ci_roku" .. appId),
+                  deviceId = contentKey,
+                  channel = type(position.name) == "string" and position.name or nil,
+                  number = type(position.number) == "string" and position.number or nil,
+                  uri = address and (scheme .. "://" .. address .. ":8060/query/icon/" .. appId) or
+                    ("content-image://1.0/image/" .. uuid .. ".png"),
+                  rokuAddress = address
+                })
+              elseif uuid then
                 add({
                   kind = "logo",
                   name = "ci_" .. uuid,
-                  deviceId = string.match(resourceName, "^CD_(%d+)$"),
+                  deviceId = contentKey,
                   channel = type(position.name) == "string" and position.name or nil,
                   number = type(position.number) == "string" and position.number or nil,
                   uri = "content-image://1.0/image/" .. uuid .. ".png"
@@ -4203,7 +4265,14 @@ end
         else
           local ok, saveError = saveRemoteImage(name, data)
           if ok then
-            saved[#saved + 1] = name
+            -- A ci_roku<app id> picture is asked for only once recorded.
+            local recorded, recordProblem = remoteImages.recordRokuPicture(name)
+            if recorded then
+              saved[#saved + 1] = name
+            else
+              deleteRemoteImage(name .. ".png")
+              problem = recordProblem or "the hub could not record the picture"
+            end
           else
             problem = saveError
           end
@@ -4347,6 +4416,48 @@ end
       return nil, "local " .. name .. " verification failed"
     end
     return true
+  end
+
+  -- A RokuApps entry's app id: its station suffix, else its number.
+  remoteImages.rokuAppId = function(position)
+    if type(position) ~= "table" then return nil end
+    local station = position.station
+    local appId = type(station) == "string" and string.match(station, "^RokuApps-(%d+)$")
+    if not appId and type(position.number) == "string" then
+      appId = string.match(position.number, "^(%d+)$")
+    end
+    return appId
+  end
+
+  -- Name a stored ci_roku<app id> picture on its entry. True, or nil and why.
+  remoteImages.recordRokuPicture = function(name)
+    local appId = type(name) == "string" and string.match(name, "^ci_roku(%d+)$")
+    if not appId then return true end
+    for _, resourceName in ipairs(favoriteResourceNames()) do
+      local snapshot = resourceSnapshot(resourceName)
+      local services = snapshot and snapshot.resource.services
+      local service = type(services) == "table" and services.RokuApps
+      local positions = type(service) == "table" and service.dialPositions
+      if type(positions) == "table" then
+        local changed = false
+        for _, position in ipairs(positions) do
+          if type(position) == "table" and position.image == nil and
+              remoteImages.rokuAppId(position) == appId then
+            position.image = "roku" .. appId .. ".png"
+            changed = true
+          end
+        end
+        if changed then
+          local ok, problem = saveFavoritesResource(
+            resourceName, snapshot.resource, localEtag(), localHetag())
+          if not ok then
+            return nil, problem or "the hub could not record the picture"
+          end
+          return true
+        end
+      end
+    end
+    return nil, "that Roku favourite is not in the list"
   end
 
   local function freshUuid()
