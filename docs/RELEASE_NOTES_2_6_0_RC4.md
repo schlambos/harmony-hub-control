@@ -40,6 +40,10 @@ rc4 app, then install the hub zip.
   Windows. If it still fails, nothing is installed and the wizard says to
   connect the hub to Wi-Fi and use LAN Root in Troubleshooting (#583; #402
   reported by @mrklarth).
+- I made the desktop app check that the whole update fits on the hub before it
+  writes anything. Before, an update sent in parts to a hub with little free
+  flash could stop after the first part and leave a mix of old and new files
+  (#600).
 
 ### Setup and remotes
 
@@ -78,10 +82,28 @@ rc4 app, then install the hub zip.
   the 1 MB limit, no longer runs a 32 MB hub out of memory. When the hub is too
   short of free memory, the save is refused at once, nothing is changed, and
   the message says to try again in a moment and restart the hub if it keeps
-  happening. This is proven on the virtual hub only, at the real 32 MB size:
-  no save ran it out of memory, but one large save was sometimes turned down
-  by the engine and rolled back (#581; Discussion #569 started by
-  @tingtong5).
+  happening. @tingtong5 confirmed on a real 32 MB hub that saving works again
+  (#581; Discussion #569 started by @tingtong5).
+- I made the same memory check cover the other heavy changes, such as
+  favourites, pictures, Home Assistant devices, device settings and restores.
+  When the hub is short of memory the change is refused before anything is
+  written. Before, the hub could kill its own processes (#598).
+- I made the hub run the Android TV, LG webOS and Bluetooth keyboard services
+  only when the setup has such a device, which frees memory on 32 MB hubs. A
+  new device of that kind starts its service without a restart (#595).
+- I made the hub restart its web server within about 6 seconds if it stops.
+  Before, the web page and every app stayed down until the hub was restarted.
+  It stays out of the way during updates and when Melodious is turned off
+  (#602).
+- I made a save right after the hub starts say "The hub is still starting"
+  with how long to wait, at once, instead of hanging. The editors keep your
+  edits. If Logitech's engine never finishes loading a large change, the hub
+  stops answering "busy, try again" after 4.5 minutes and says once that
+  nothing was saved and the hub needs a restart (#590).
+- Apart from @tingtong5's save test, the 32 MB changes were tested on a
+  virtual hub with 32 MB of memory, not on a real one. The restarts reported
+  in #525 and Discussion #569 have not been reproduced on a real hub, so I am
+  not calling them fixed.
 
 ### Editing
 
@@ -174,12 +196,20 @@ rc4 app, then install the hub zip.
 - I fixed background pictures uploading from the desktop app again, which had
   been broken since 2.5.0 (#535).
 - I made the pairing pop-up close when you leave the Remotes page (#535).
+- I made the Android app show why a key press failed when the hub could not
+  send it, for example a Bluetooth device that is off or out of range. Before,
+  the app showed nothing (#597; #550 reported by @KlausFindus).
+- I made the System page show the hub's memory size, such as 32 MB or 64 MB
+  (#600).
 
 ### Smaller fixes
 
 - I routed the hub's DNS servers while the cloud blocker is on, so the hub
   clock can sync when the router hands out a public DNS server, and made a
   failed clock sync say what failed (#554; #551 reported by @nephster13).
+- I fixed saves getting no answer on a hub set to a custom discovery server, and
+  made every change refused because the cloud blocker is off say so in one
+  plain sentence with what to do (#590).
 - I showed a "Saving" state on the device screen and key sheets while a save
   runs, so a slow save no longer looks stuck (#556; #310 reported by
   @HGBaum).
@@ -193,19 +223,18 @@ rc4 app, then install the hub zip.
 
 ## Still to come before this release
 
-This work has not merged yet, so I have left a placeholder for each instead
-of release text. Nothing below is in this build.
+This work has not merged yet, so I have left a placeholder for it instead
+of release text. It is not in this build.
 
-- PENDING: PR #590 (saves right after boot)
-- PENDING: 32 MB program, stages 2 to 6
+- PENDING: #605, filled in at the cut
 
 ## Known to be untested on a real hub
 
 These have not run on a real hub yet:
 
+- HUB 1: to be filled in at the cut
 - the Bluetooth framing fix (#579)
 - the new advanced editor (#571)
-- the 32 MB save memory limit and refusal (#581), proven on the virtual hub only
 - USB rooting settle and retry (#583)
 - Bluetooth script order (#585)
 - the hub doctor's once an hour restart limit (#586)
@@ -213,6 +242,18 @@ These have not run on a real hub yet:
   emulator only
 - the settings a backup now carries (#593)
 - the Bluetooth key press change (#589)
+- the services that start only when the setup uses them (#595)
+- the memory check for heavy changes (#598), proven on the virtual hub only
+- the desktop whole-update check (#600), proven on the virtual hub only
+- the web server restart (#602), proven on the virtual hub only
+- the "still starting" answer and the 4.5 minute limit on saves (#590),
+  proven on the virtual hub only
+
+## Known limits
+
+- If Logitech's engine never finishes loading a very large change, the hub
+  has to be restarted. Melodious now says so after 4.5 minutes. I found this
+  on the virtual hub; no user has reported it.
 
 ## How to update
 
