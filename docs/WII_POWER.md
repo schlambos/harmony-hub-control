@@ -111,3 +111,24 @@ reveal it. Enter it in normal order, e.g. `AA:BB:CC:11:22:33`.
 - **Commands fail with an HCI error:** check `hciconfig hci0` on the hub is
   `UP RUNNING`. The helper restores the adapter's name, class and scan
   settings even when a flow fails.
+
+## References
+
+- **nickbits1024/esp32-wii-controller**
+  (github.com/nickbits1024/esp32-wii-controller) — ESP-IDF Wiimote
+  emulation; the SDP request/response byte sequences in `codex_wii.c`
+  (captured from a genuine RVL-CNT-01) are ported from it.
+- **rnconrad/WiimoteEmulator**
+  (github.com/rnconrad/WiimoteEmulator) — software Wiimote emulation;
+  the 463-byte HID service record registered during pairing comes from
+  its `sdp.c`.
+- **WiiBrew: Wiimote** (wiibrew.org/wiki/Wiimote) — documents the power
+  button mechanism: a paired remote disconnects with reason `0x15`
+  ("remote device terminated connection due to power off").
+- **WiiBrew: Talk:Wiimote** (wiibrew.org/wiki/Talk:Wiimote) — captured
+  HCI trace of a third-party (RDA5875) remote powering the console on:
+  connect, link-key exchange, `HCI_Disconnect(0x15)`.
+- **BlueZ** (github.com/bluez/bluez) — `lib/sdp.c` and
+  `src/sdpd-service.c` define the `/var/run/sdp` record-registration
+  protocol used when bluetoothd owns the SDP PSM, and the
+  non-persistent record semantics that make cleanup automatic.

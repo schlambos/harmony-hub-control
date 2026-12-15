@@ -31,6 +31,18 @@
  * built with the repository's small static cross-toolchain without
  * libbluetooth.  All protocol fields are serialised explicitly
  * little-endian — the hub's MIPS core is big-endian.
+ *
+ * References:
+ *   github.com/nickbits1024/esp32-wii-controller — Wiimote emulation;
+ *       the SDP request/response tables below are ported from it
+ *   github.com/rnconrad/WiimoteEmulator         — the Wiimote HID
+ *       service record (sdp.c) and the emulation flow
+ *   wiibrew.org/wiki/Wiimote                  — the 0x15 power-off
+ *       disconnect a paired remote sends
+ *   wiibrew.org/wiki/Talk:Wiimote             — captured HCI trace of a
+ *       real (RDA5875) remote waking the console
+ *   bluez lib/sdp.c, src/sdpd-service.c       — the /var/run/sdp record
+ *       registration protocol and its persistence semantics
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -361,8 +373,9 @@ typedef struct {
  * Replies a real Wii Remote sends on the SDP channel while the console
  * builds its HID record view.  Each entry matches a complete SDP request;
  * trailing entries with request_size == 0 are continuation fragments of
- * the previous response.  Ported from the esp32-wii-controller reference
- * (which in turn captured a genuine RVL-CNT-01).
+ * the previous response.  Ported from esp32-wii-controller
+ * (github.com/nickbits1024/esp32-wii-controller, which in turn captured
+ * a genuine RVL-CNT-01).
  */
 static const request_response sdp_requests[] = {
     { "\x02\x00\x00\x00\x08\x35\x03\x19\x11\x24\x00\x15\x00", 13, "\x03\x00\x00\x00\x09\x00\x01\x00\x01\x00\x01\x00\x00\x00", 14 },
@@ -979,7 +992,8 @@ static int l2cap_connect_channel(const unsigned char *wii_addr,
 #define SDP_RECORD_PERSIST 0x01
 #define SDP_DEVICE_RECORD 0x02
 
-/* A real Wiimote's HID service record, 463 bytes. */
+/* A real Wiimote's HID service record, 463 bytes — from
+ * rnconrad/WiimoteEmulator sdp.c (a capture of a genuine RVL-CNT-01). */
 static const unsigned char wii_sdp_record[463] = {
     0x36, 0x01, 0xCC, 0x09, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00, 0x00, 0x09,
     0x00, 0x01, 0x35, 0x03, 0x19, 0x11, 0x24, 0x09, 0x00, 0x04, 0x35, 0x0D,
