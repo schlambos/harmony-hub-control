@@ -70,6 +70,7 @@ int offline_writer_lock(void);
 int offline_writer_unavailable(char *msg, size_t msg_len, int *retry_after_s);
 /* The 503 for it: {"ok":false,"saved":false,"starting":..,"retryAfter":N,"error":..}. */
 void send_writer_unavailable(int fd, int why, const char *msg, int retry_after_s);
+int offline_writer_memory_ok(size_t request_len, char *msg, size_t msg_len);
 int offline_writer_request(
     const char *request,
     size_t request_len,

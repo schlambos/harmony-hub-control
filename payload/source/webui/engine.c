@@ -270,6 +270,43 @@ void send_writer_unavailable(int fd, int why, const char *msg, int retry_after_s
     fclose(f);
 }
 
+/* Admission for engine writer work (Stage 3, 32 MB heavy paths). A writer
+   request makes the Lua plugin snapshot and decode the hub's resource
+   files, on top of its ~8 MB resident set. On a 32 MB hub with only a few
+   MB usable, starting that work anyway does not fail the allocation: the
+   kernel OOM-killer takes dbus-daemon and then the engine's Lua instead
+   (VM-proven at mem=23M), and nothing restarts either. So writer work is
+   admitted only when the usable RAM covers the decode with room to
+   spare; otherwise it is refused before anything is written, with what
+   to do, like the activity-save refusal. The sizes come from the files
+   themselves, so a bigger setup needs proportionally more room. When
+   memory cannot be read at all, work proceeds (a host test, or a kernel
+   without /proc/meminfo, must not lose the writer). */
+int offline_writer_memory_ok(size_t request_len, char *msg, size_t msg_len) {
+    static const char *const files[] = {
+        DEVICE_LIST, FUNCTION_LIST, PROTOCOL_LIST,
+        ACTIVITY_LIST, MAP_LIST, AUTOMATION_CONFIG
+    };
+    long total_kb = 0, usable_kb = 0, need_kb;
+    size_t bytes = 0, i;
+    for (i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        struct stat st;
+        if (stat(files[i], &st) == 0 && st.st_size > 0) {
+            bytes += (size_t)st.st_size;
+        }
+    }
+    need_kb = 3072 + 2 * (long)(bytes / 1024) + (long)(request_len / 1024);
+    if (sys_memory_kb(&total_kb, &usable_kb) != 0) return 1;
+    if (usable_kb >= need_kb) return 1;
+    if (msg && msg_len) {
+        snprintf(msg, msg_len,
+            "not enough free memory on this hub right now to save safely; "
+            "nothing was changed; try again in a moment, and restart the "
+            "hub if it keeps happening");
+    }
+    return 0;
+}
+
 /* Hand one request to the codexactivity plugin through its request file and
    wait up to 120 s for the response that carries the same id. A save with a
    running activity has taken over 45 s on hardware. No answer in time
@@ -347,6 +384,7 @@ int offline_writer_request_timed(
         http_set_retry_after(retry_after);
         return -1;
     }
+    if (!offline_writer_memory_ok(request_len, msg, msg_len)) return -1;
     if (offline_writer_held_lock_fd < 0) {
         lock_fd = offline_writer_lock_timed(lock_wait_ms);
         if (lock_fd < 0) {
@@ -509,6 +547,15 @@ int offline_activity_stage_and_submit(
     int restore_from_backup = 0;
     if (request_id_out && request_id_len) request_id_out[0] = 0;
     if (msg && msg_len) msg[0] = 0;
+    /* A pure reload (engine reload / activity-sync: no staged files, no
+       backup to restore) makes the plugin decode the same resources, so
+       it takes the same admission as any other writer work. Saves and
+       rollbacks are not gated here: the save path has already done its
+       own, more precise memory check, and a rollback must always run. */
+    if (!backup_dir && !activity_changed && !map_changed && !function_changed &&
+            !offline_writer_memory_ok(0, msg, msg_len)) {
+        return -1;
+    }
     act_path[0] = 0;
     map_path[0] = 0;
     fn_path[0] = 0;

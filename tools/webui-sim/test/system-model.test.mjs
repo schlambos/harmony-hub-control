@@ -14,6 +14,7 @@ import {
   authProbeFailureMessage,
   authDisabledMessage,
   formatBytes,
+  hubMemorySummary,
   hubVersionSummary,
 } from "../public/js/views/system-model.js";
 
@@ -226,6 +227,24 @@ describe("hubVersionSummary", () => {
 
   it("is empty before anything loaded", () => {
     assert.equal(hubVersionSummary(null, null), "");
+  });
+});
+
+describe("hubMemorySummary", () => {
+  it("formats 32 MB and 64 MB Harmony Hub memory sizes in plain words", () => {
+    assert.equal(hubMemorySummary("30036 kB"), "32 MB (30036 kB)");
+    assert.equal(hubMemorySummary("29676 kB"), "32 MB (29676 kB)");
+    assert.equal(hubMemorySummary("62524 kB"), "64 MB (62524 kB)");
+    assert.equal(hubMemorySummary("61196 kB"), "64 MB (61196 kB)");
+  });
+
+  it("formats smaller, larger, missing, and unexpected values cleanly", () => {
+    assert.equal(hubMemorySummary(""), "—");
+    assert.equal(hubMemorySummary(null), "—");
+    assert.equal(hubMemorySummary("0 kB"), "—");
+    assert.equal(hubMemorySummary("19556 kB"), "19 MB (19556 kB)");
+    assert.equal(hubMemorySummary("16384000 kB"), "15.6 GB (16384000 kB)");
+    assert.equal(hubMemorySummary("unknown"), "unknown");
   });
 });
 import {
