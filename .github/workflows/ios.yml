@@ -29,6 +29,26 @@ env:
   XCODE_VERSION: "27.2"
 
 jobs:
+  # Temporary: find out which GitHub-hosted Mac runner labels this repository
+  # is given at all. The first run on xcode-27 was never picked up ("The job
+  # was not acquired by Runner of type hosted even after multiple attempts").
+  # Remove once the IPA job runs on a label that works.
+  probe:
+    name: Mac runner probe (${{ matrix.label }})
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [macos-26, macos-15]
+    steps:
+      - name: What this runner has
+        run: |
+          sw_vers
+          xcodebuild -version
+          ls /Applications | grep -i xcode || true
+          xcrun --sdk iphoneos --show-sdk-version || true
+
   ipa:
     name: Build the unsigned IPA
     runs-on: xcode-27
