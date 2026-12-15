@@ -158,8 +158,14 @@ export function classifyError(error) {
   // wording of the moment; the draft stays put either way.
   if (status === 507) return { kind: "error", message: LOW_MEMORY_MESSAGE };
   // 503 with "starting": false: the hub's save service is not running at
-  // all. Waiting won't help, so show what the hub says to do instead.
-  if (status === 503 && error?.data?.starting === false && message) return { kind: "error", message: message.replace(/\.$/, "") };
+  // all. 500 with restartNeeded: the hub's engine is not coming back from
+  // its last reload and the hub has to be restarted (the plugin's one answer
+  // once its limit has passed; until then it says "still loading", the busy
+  // case below). Waiting won't help with either, so what the hub says to do
+  // is shown as it is: no countdown to another try.
+  if (message && ((status === 503 && error?.data?.starting === false) || error?.data?.restartNeeded === true)) {
+    return { kind: "error", message: message.replace(/\.$/, "") };
+  }
   if (status === 503 || (status === 500 && /still loading its last change/i.test(message)) || error?.data?.busy) {
     const retry = Number(error?.retryAfter ?? error?.data?.retryAfter);
     const sorted = { kind: "busy", retryAfter: Number.isFinite(retry) && retry > 0 ? retry : status === 500 ? 60 : 20 };

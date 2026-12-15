@@ -760,6 +760,7 @@ void render_activity_save_json(int fd, struct request *req) {
     if (activity_changed || map_changed || function_changed) {
         backup_resources_to(backup_dir, sizeof(backup_dir));
     }
+    int restart_needed = 0;
     reply[0] = 0;
     msg[0] = 0;
     if (activity_changed || map_changed || function_changed || sync_remote) {
@@ -824,7 +825,13 @@ void render_activity_save_json(int fd, struct request *req) {
             }
             goto out;
         }
-        if (commit_rc != 0) goto rollback;
+        if (commit_rc != 0) {
+            /* The plugin's one answer once the engine is not coming back from
+               its reload: the editors show it as it is and stop counting
+               down to another try (advanced-editor-model.js classifyError). */
+            restart_needed = json_bool(reply, "restartNeeded", 0);
+            goto rollback;
+        }
     }
     if (resource_hash_file(ACTIVITY_LIST, MAX_RESOURCE_FILE, &saved_act_hash, &saved_activities_len) != 0 ||
         resource_hash_file(MAP_LIST, MAX_RESOURCE_FILE, &saved_map_hash, &saved_maps_len) != 0 ||
@@ -919,6 +926,7 @@ rollback:
             rollback_ok ? "true" : "false");
         json_write_string(f, msg[0] ? msg :
             "The offline activity transaction failed.");
+        if (restart_needed) fputs(",\"restartNeeded\":true", f);
         if (!rollback_ok) {
             fputs(",\"rollbackError\":", f);
             json_write_string(f, rollback_msg[0] ? rollback_msg :

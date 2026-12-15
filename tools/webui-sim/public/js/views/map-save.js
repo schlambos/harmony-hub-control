@@ -76,7 +76,8 @@ export async function saveMapList(mapList, { done, check, rebuild = null }) {
       return "kept";
     }
     if (result === "unchanged") {
-      snackbar(`Not saved — ${error.message || "hub error"}. Nothing changed on the hub; your changes are still here.`, { error: true });
+      // The hub's sentence without its full stop: this one adds its own.
+    snackbar(`Not saved — ${(error.message || "hub error").replace(/\.$/, "")}. Nothing changed on the hub; your changes are still here.`, { error: true });
       return "kept";
     }
     snackbar(`Couldn't save — ${error.message || "hub error"}. This shows what the hub has now.`, { error: true });

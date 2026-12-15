@@ -282,6 +282,7 @@ FUZZ_WEAK int sys_uname_text(char *out, size_t outlen) { if (out && outlen) out[
 FUZZ_WEAK int sys_meminfo_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
 FUZZ_WEAK int sys_mounts_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
 FUZZ_WEAK int sys_processes_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
+FUZZ_WEAK int sys_engine_running(void) { return -1; }
 FUZZ_WEAK int sys_ifconfig_text(const char *ifname, char *out, size_t outlen) {
     (void)ifname; if (out && outlen) out[0] = 0; return -1;
 }

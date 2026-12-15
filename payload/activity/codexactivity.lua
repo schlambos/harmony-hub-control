@@ -355,23 +355,95 @@ local remoteImages = {}
 --   again", and keeps answering reads.
 --   A reload that was given up on, or refused, leaves the engine behind the
 --   files: when the helper comes back the worker asks for one full load.
+--   The busy state has a hard end. A reload the worker gave up on gets
+--   stuckMs more to come back. After that the engine is not coming back
+--   from it (measured in the 32 MB virtual hub: inside its reload the engine
+--   waits for Logitech's hal task to answer a request of its own, and when
+--   another request reaches that task while it waits, the answer never
+--   comes; the engine's main task stays parked until the hub restarts, and
+--   no message of ours releases it). From then on every change gets one
+--   answer that says what happened and that the hub has to be restarted,
+--   and /api/config-ready says the same (reason "reload-stuck"): never
+--   "try again in a minute" again.
+--   What wedges the hal task is two requests in it at once. This worker's
+--   own hal requests never sit beside a reload: none is sent while one is
+--   being asked for or waited for, and a reload is not asked for while one
+--   of ours is still out (it gets a moment to finish first). Requests of
+--   Logitech's own tasks (the Hue plugin asking for Wi-Fi status while its
+--   bridge is unreachable, every 30 s) cannot be kept away, which is why
+--   the limit is needed.
 local engineReload = {
   -- Longer than any reload measured on a hub, shorter than codex_webui's
   -- 120 s for the whole transaction with the save and the rollback around it.
   waitMs = 90000,
   waitSteps = 900,
-  -- After giving up: how long "still loading, try again" stays true.
+  -- After giving up: how long the engine gets to come back from the reload
+  -- before it is called stuck. The limit, from asking for the reload to the
+  -- final answer, is waitMs + stuckMs: four and a half minutes.
   stuckMs = 180000,
+  -- The helper inside a reload the worker gave up on and is still outstanding.
   helper = nil,
-  behind = false
+  -- The helper inside the reload the worker is waiting for now.
+  asked = nil,
+  -- When the worker gave up on the helper above (ms).
+  gaveUpAt = nil,
+  behind = false,
+  -- Whether the stuck answer has been logged (once per stuck reload).
+  stuckLogged = false,
+  -- The two answers to a change while the engine is inside a reload the
+  -- worker gave up on. The first is also for the time a reload is merely
+  -- being waited for. codex_webui and the editors read the words of the
+  -- second; the key restartNeeded tells them apart without the words.
+  busyError = "The hub is still loading its last change. Nothing was saved: try again in a minute.",
+  restartError = "The hub has not finished loading its last change and is not going to. " ..
+    "Nothing was saved. Restart the hub (unplug it for ten seconds), wait two minutes and try again."
 }
 
+function engineReload.alive(task)
+  return task ~= nil and system.taskStatus(task) ~= "dead"
+end
+
+-- Whether the engine is inside a reload of ours: one being waited for, or
+-- one given up on that has not come back.
 function engineReload.busy()
-  if engineReload.helper and system.taskStatus(engineReload.helper) ~= "dead" then
+  if engineReload.alive(engineReload.asked) then
     return true
   end
-  engineReload.helper = nil
+  engineReload.asked = nil
+  if engineReload.alive(engineReload.helper) then
+    return true
+  end
+  if engineReload.helper then
+    engineReload.helper = nil
+    engineReload.gaveUpAt = nil
+    engineReload.stuckLogged = false
+  end
   return false
+end
+
+-- The reload given up on has not come back within stuckMs: the engine is
+-- not going to finish it.
+function engineReload.stuck()
+  if not engineReload.helper or not engineReload.busy() or not engineReload.gaveUpAt then
+    return false
+  end
+  local now = nowMillis()
+  return now ~= nil and now - engineReload.gaveUpAt >= engineReload.stuckMs
+end
+
+-- "busy", engineReload.busyError while the engine may still come back;
+-- "restart", engineReload.restartError once it will not.
+function engineReload.refusal()
+  if not engineReload.stuck() then
+    return "busy", engineReload.busyError
+  end
+  if not engineReload.stuckLogged then
+    engineReload.stuckLogged = true
+    log.notice("codexactivity: the engine has not come back from its reload",
+      tostring(engineReload.stuckMs), "ms after the worker gave up on it; nothing more will be " ..
+      "loaded until the hub restarts")
+  end
+  return "restart", engineReload.restartError
 end
 
 -- In place of system.sendMessage("config_new", ...): the same answer, or
@@ -386,6 +458,19 @@ function engineReload.send(message, names)
     engineReload.behind = true
     return false
   end
+  -- A hal request of ours still out would sit beside the engine's own
+  -- requests inside the reload (see the top of this table). Give it up to
+  -- halWaitMs to come back first, once per request: one that never does
+  -- must not delay every later reload, and the engine is asked then.
+  if type(system.blockingSleep) == "function" and engineReload.alive(engineReload.halHelper) and
+      engineReload.halWaitedFor ~= engineReload.halHelper then
+    engineReload.halWaitedFor = engineReload.halHelper
+    local steps = 0
+    while engineReload.alive(engineReload.halHelper) and steps < engineReload.halSteps do
+      steps = steps + 1
+      system.blockingSleep(20)
+    end
+  end
   local state = {done = false}
   local helper = system.addTask("codexactivity-reload", function()
     local ok, result = pcall(system.sendMessage, message, names)
@@ -394,6 +479,8 @@ function engineReload.send(message, names)
   if not helper then
     return system.sendMessage(message, names)
   end
+  -- From here until the engine answers, the hub is inside this reload.
+  engineReload.asked = helper
   local started = nowMillis()
   local steps = 0
   while not state.done do
@@ -401,8 +488,10 @@ function engineReload.send(message, names)
     if steps >= engineReload.waitSteps or
         (started and now and now - started >= engineReload.waitMs) then
       engineReload.helper = helper
+      engineReload.asked = nil
       engineReload.behind = true
       engineReload.gaveUpAt = now
+      engineReload.stuckLogged = false
       log.notice("codexactivity: the engine has not finished a reload after",
         tostring(started and now and (now - started) or "?"), "ms; not waiting for it")
       return false
@@ -410,13 +499,15 @@ function engineReload.send(message, names)
     steps = steps + 1
     -- Waiting is not being stuck: keep the heartbeat codex_webui reads moving
     -- (about every 2 s), or a reload that takes its 90 s reads as a writer
-    -- that has stopped.
+    -- that has stopped. The report says "reload-pending" meanwhile: the
+    -- engine is inside this reload, so nothing else may be loaded now.
     if steps % 20 == 0 then
       configReady.beatAt = nowMillis()
       pcall(configReady.publish, true)
     end
     system.blockingSleep(100)
   end
+  engineReload.asked = nil
   if not state.ok then
     error(state.result, 0)
   end
@@ -7875,8 +7966,16 @@ function configReady.state()
   if blockerActive() and not configReady.blankHubChecked then
     return false, "blank-hub-check"
   end
-  if needFullEngineLoad or engineReload.behind or engineReload.busy() or
-      readFile(RESOURCE_RELOAD_FLAG) then
+  if needFullEngineLoad or engineReload.behind or engineReload.busy() then
+    -- The engine is inside a reload: this one, or one it was given up on.
+    -- A reload given up on that has not come back within the limit is not
+    -- coming back: say so, not "try again".
+    if engineReload.stuck() then
+      return false, "reload-stuck"
+    end
+    return false, "reload-pending"
+  end
+  if readFile(RESOURCE_RELOAD_FLAG) then
     return false, "reload-pending"
   end
   return true, "ready"
@@ -7989,27 +8088,23 @@ function configReady.refusedWhileReloading(raw)
   if configReady.readOnlyOps[op] then
     return nil
   end
-  -- A reload that is still not back three minutes after the worker gave up
-  -- on it (itself 90 s in) is not slow: the engine is waiting on something
-  -- that will not come (measured in the hub VM: its own hal command, whose
-  -- answer was lost). "Try again in a minute" would be said for ever.
-  local now = nowMillis()
-  if engineReload.gaveUpAt and now and now - engineReload.gaveUpAt >= engineReload.stuckMs then
-    return {
-      ok = false,
-      localOnly = true,
-      id = tostring(id or ""),
-      error = "The hub has not finished loading its last change and is not going to. " ..
-        "Nothing was saved. Restart the hub (unplug it for ten seconds), wait two minutes and try again."
-    }
-  end
-  return {
+  -- Until the limit (waitMs + stuckMs from the start of the reload) "try
+  -- again in a minute" is true. After it the answer is the final one, and
+  -- it stays the final one: "try again" would be said for ever otherwise
+  -- (measured in the 32 MB virtual hub: still said after ten minutes).
+  local why, error = engineReload.refusal()
+  local response = {
     ok = false,
     localOnly = true,
-    busy = true,
     id = tostring(id or ""),
-    error = "The hub is still loading its last change. Nothing was saved: try again in a minute."
+    error = error
   }
+  if why == "restart" then
+    response.restartNeeded = true
+  else
+    response.busy = true
+  end
+  return response
 end
 
 local function workerLoop()

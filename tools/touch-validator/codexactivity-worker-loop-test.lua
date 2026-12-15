@@ -895,6 +895,29 @@ do
       lateReply.busy == nil and tostring(lateReply.error):find("Restart the hub", 1, true) ~= nil and
       tostring(lateReply.error):find("Nothing was saved", 1, true) ~= nil,
     lateReply and encodeJson(lateReply) or "no response")
+  check("with the key that tells the editors waiting cannot help",
+    lateReply ~= nil and lateReply.restartNeeded == true,
+    lateReply and encodeJson(lateReply) or "no response")
+  do
+    -- The readiness report tells the same story. While the worker waits for
+    -- the reload (before it gives up) the engine is inside it: "ready"
+    -- would let a restore start a second one. After the limit it says the
+    -- reload is stuck, which is not "try again".
+    local firstPending, readyWhileInside, last = nil, 0, nil
+    for i, write in ipairs(stale.readyWrites) do
+      if not firstPending and write.data and write.data.reason == "reload-pending" then firstPending = i end
+      if firstPending and i >= firstPending and write.data and write.data.ready == true then
+        readyWhileInside = readyWhileInside + 1
+      end
+      last = write.data
+    end
+    check("no report says ready from the moment the reload is asked for",
+      firstPending ~= nil and readyWhileInside == 0,
+      tostring(readyWhileInside) .. " reports ready; first pending at " .. tostring(firstPending))
+    check("and the last report says the reload is stuck, not pending",
+      last ~= nil and last.ready == false and last.reason == "reload-stuck",
+      last and encodeJson(last) or "no report")
+  end
 end
 
 -- Stage 1 low-memory staged commit & unload tests.

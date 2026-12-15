@@ -661,6 +661,43 @@ static void test_writer_starting(void) {
     check("the save is answered within a second", ms < 1000, "");
     free(resp);
 
+    /* /api/config-ready tells the truth about a reload the plugin gave up
+       on. "reload-pending" (the engine is inside a reload) asks to try again
+       in a minute; "reload-stuck" (it is not coming back: the plugin's limit
+       passed) says so and what to do, and never "try again". */
+    put(CONFIG_READY_UPTIME_FILE, "1000.00 12.00\n");
+    put(CONFIG_READY_FILE, "{\"ready\":false,\"reason\":\"reload-pending\",\"localMode\":true,\"uptime\":998}\n");
+    resp = raw_request("GET /api/config-ready HTTP/1.1\r\nHost: hub.local:8080\r\n\r\n");
+    check("config-ready: a reload in progress asks to try again in a minute",
+        resp && strstr(resp, " 200 ") != NULL && strstr(resp, "\"ready\":false") != NULL &&
+        strstr(resp, "\"reason\":\"reload-pending\"") != NULL &&
+        strstr(resp, "The hub is still loading its last change. Try again in a minute.") != NULL,
+        resp ? resp : "no response");
+    free(resp);
+    put(CONFIG_READY_FILE, "{\"ready\":false,\"reason\":\"reload-stuck\",\"localMode\":true,\"uptime\":998}\n");
+    resp = raw_request("GET /api/config-ready HTTP/1.1\r\nHost: hub.local:8080\r\n\r\n");
+    check("config-ready: a reload that is not coming back is said so",
+        resp && strstr(resp, " 200 ") != NULL && strstr(resp, "\"ready\":false") != NULL &&
+        strstr(resp, "\"reason\":\"reload-stuck\"") != NULL &&
+        strstr(resp, "has not finished loading its last change and is not going to.") != NULL &&
+        strstr(resp, "Nothing can be saved or restored until the hub is restarted.") != NULL &&
+        strstr(resp, "Restart the hub (unplug it for ten seconds), wait two minutes and try again.") != NULL &&
+        strstr(resp, "Try again") == NULL && strstr(resp, "may still be saving") == NULL,
+        resp ? resp : "no response");
+    free(resp);
+    /* A report that cannot be trusted (stale) with the engine gone would
+       say "may still be saving". On a host without the hub's engine binary
+       that cannot be told, so the report's own reason stands. */
+    put(CONFIG_READY_FILE, "{\"ready\":false,\"reason\":\"reload-stuck\",\"localMode\":true,\"uptime\":100}\n");
+    resp = raw_request("GET /api/config-ready HTTP/1.1\r\nHost: hub.local:8080\r\n\r\n");
+    check("config-ready: a stale report is still not ready",
+        resp && strstr(resp, "\"ready\":false") != NULL &&
+        (strstr(resp, "\"reason\":\"engine-not-running\"") != NULL ||
+         strstr(resp, "\"reason\":\"plugin-not-responding\"") != NULL),
+        resp ? resp : "no response");
+    free(resp);
+    unlink(CONFIG_READY_FILE);
+
     /* A writer that never came up: the same routes say what to do. */
     put(CONFIG_READY_UPTIME_FILE, "900.00 12.00\n");
     resp = raw_request(save);
