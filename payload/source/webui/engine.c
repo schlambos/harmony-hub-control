@@ -378,13 +378,15 @@ int offline_writer_request_timed(
 ) {
     int rc = -1, lock_fd = -1, retry_after = 0;
     if (reply && reply_len) reply[0] = 0;
+    /* Admission for lack of memory comes first (stage 3): it reads the
+       hub's files and /proc/meminfo and refuses before anything else. */
+    if (!offline_writer_memory_ok(request_len, msg, msg_len)) return -1;
     /* A caller that already holds the lock is inside a transaction whose
        first step asked. */
     if (offline_writer_held_lock_fd < 0 && offline_writer_unavailable(msg, msg_len, &retry_after)) {
         http_set_retry_after(retry_after);
         return -1;
     }
-    if (!offline_writer_memory_ok(request_len, msg, msg_len)) return -1;
     if (offline_writer_held_lock_fd < 0) {
         lock_fd = offline_writer_lock_timed(lock_wait_ms);
         if (lock_fd < 0) {
