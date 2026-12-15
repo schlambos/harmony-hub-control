@@ -7001,6 +7001,9 @@ local function workerLoop()
         response = {
           ok = false,
           localOnly = true,
+          -- codex_webui matches responses by id; without one an op that
+          -- throws would look like a hang until the writer times out.
+          id = type(raw) == "string" and string.match(raw, '^%s*{%s*"id"%s*:%s*"([^"]*)"') or "",
           error = "offline activity writer failed: " .. tostring(response)
         }
       end
