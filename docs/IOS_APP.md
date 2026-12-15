@@ -120,7 +120,7 @@ If you have a Mac with Xcode, you can build, sign with a free Apple ID, and inst
 
 ## 5. Building the unsigned IPA and running tests from source
 
-> **Note on CI:** the [`iOS (IPA)` workflow](../.github/workflows/ios.yml) builds the unsigned IPA and runs the unit tests on a GitHub-hosted Mac runner (`xcode-27`, Xcode 27.2). It runs on pull requests that touch `ios/` and when started by hand. The release IPA is that workflow's `melodious-ios` artifact on the release commit, next to its `SHA256SUMS-ios.txt` ([RELEASING.md](RELEASING.md)). You do not need a Mac to get the IPA, only to build it yourself.
+> **Note on CI:** the [`iOS (IPA)` workflow](../.github/workflows/ios.yml) builds the unsigned IPA and runs the unit tests on GitHub-hosted `macos-26` (arm64) runners with Xcode 26.6; the release IPA is built with Xcode 26.6. It runs on pull requests that touch `ios/` and when started by hand. If GitHub drops the queued IPA job before it gets a runner, the run starts another attempt for the same commit automatically (up to 8 retries, about two hours). The release IPA is that workflow's `melodious-ios-xcode26.6` artifact on the release commit, next to its `SHA256SUMS-ios.txt` ([RELEASING.md](RELEASING.md)). You do not need a Mac to get the IPA, only to build it yourself.
 
 ### Build the unsigned release IPA
 

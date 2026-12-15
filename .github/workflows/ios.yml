@@ -4,15 +4,16 @@
 # file beside it. Nothing is signed or published. No hub, no secrets, no
 # Apple account.
 #
-# Two toolchains, each on its own runner, neither waiting on the other:
-#   - Xcode 27.2 on `xcode-27`: what the 2.5.0 and 2.6.0-rc3 IPAs were built
-#     with (DTXcode 2720, iphoneos27.2). In the first runs this label was
-#     never given a runner; GitHub's notice on the jobs says macOS arm64
-#     runners are short of capacity.
-#   - Xcode 26.6 on `macos-26`: the newest Xcode on GitHub's standard Mac
-#     image (https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md),
-#     which was given a runner in the same runs.
-# docs/RELEASING.md says which artifact a release takes.
+# Toolchain: Xcode 26.6 on `macos-26` (GitHub's arm64 macOS 26 image, newest
+# Xcode 26.6, iOS 26.5 SDK). The `xcode-27` label was never given a runner for
+# this repository, while `macos-26` was. docs/RELEASING.md says which artifact
+# a release takes.
+#
+# GitHub cancels a job that waits 15 minutes without a runner. When the IPA
+# job is cancelled that way, the lightweight `retry` job on ubuntu-latest
+# restarts the whole run on the same branch as a workflow_dispatch, carrying
+# the original commit SHA and a retry counter, up to 8 retries (about two
+# hours). A real build failure is not retried.
 name: iOS (IPA)
 
 on:
@@ -21,32 +22,42 @@ on:
       - ios/**
       - .github/workflows/ios.yml
   workflow_dispatch:
+    inputs:
+      retry:
+        description: Internal retry counter; leave empty
+        required: false
+        default: "0"
+      expected_sha:
+        description: Internal commit SHA to require; leave empty
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: ios-${{ github.event.pull_request.number || github.ref }}
+  group: ios-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ipa:
-    name: Build the unsigned IPA (Xcode ${{ matrix.xcode }})
-    runs-on: ${{ matrix.runner }}
+    name: Build the unsigned IPA (Xcode 26.6)
+    runs-on: macos-26
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: xcode-27
-            xcode: "27.2"
-          - runner: macos-26
-            xcode: "26.6"
     env:
       # Pinned: the job fails if this Xcode is not on the runner image.
-      DEVELOPER_DIR: /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
-      XCODE_VERSION: ${{ matrix.xcode }}
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      XCODE_VERSION: "26.6"
     steps:
+      - name: Check the commit is the one requested
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          if [ -n "$EXPECTED_SHA" ] && [ "$GITHUB_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::This retry is for commit $GITHUB_SHA, but the original run asked for $EXPECTED_SHA"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Xcode and SDK in use
@@ -54,13 +65,17 @@ jobs:
           set -euo pipefail
           sw_vers
           ls /Applications | grep -i xcode || true
-          xcodebuild -version
+          xcode_info="$(xcodebuild -version)"
+          printf '%s\n' "$xcode_info"
+          case "$xcode_info" in
+            "Xcode ${XCODE_VERSION}"$'\n'*) ;;
+            *)
+              echo "::error::Expected Xcode ${XCODE_VERSION}, got: ${xcode_info}"
+              exit 1
+              ;;
+          esac
           xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphoneos --show-sdk-version
-          if ! xcodebuild -version | head -n1 | grep -qx "Xcode ${XCODE_VERSION}"; then
-            echo "::error::Expected Xcode ${XCODE_VERSION}, got: $(xcodebuild -version | head -n1)"
-            exit 1
-          fi
 
       - name: Build the IPA
         run: |
@@ -138,7 +153,7 @@ jobs:
       - name: Keep the IPA
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: melodious-ios-xcode${{ matrix.xcode }}
+          name: melodious-ios-xcode26.6
           retention-days: 14
           path: |
             ${{ runner.temp }}/ipa/melodious-ios-*.ipa
@@ -146,24 +161,23 @@ jobs:
           if-no-files-found: error
 
   tests:
-    name: Unit tests on an iPad simulator (Xcode ${{ matrix.xcode }})
-    runs-on: ${{ matrix.runner }}
+    name: Unit tests on an iPad simulator (Xcode 26.6)
+    runs-on: macos-26
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: xcode-27
-            xcode: "27.2"
-            simulator_os: "27.2"
-          - runner: macos-26
-            xcode: "26.6"
-            simulator_os: "26.5"
     env:
-      DEVELOPER_DIR: /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
-      XCODE_VERSION: ${{ matrix.xcode }}
-      SIMULATOR_OS: ${{ matrix.simulator_os }}
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      XCODE_VERSION: "26.6"
+      SIMULATOR_OS: "26.5"
     steps:
+      - name: Check the commit is the one requested
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          if [ -n "$EXPECTED_SHA" ] && [ "$GITHUB_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::This retry is for commit $GITHUB_SHA, but the original run asked for $EXPECTED_SHA"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Xcode and simulators in use
@@ -194,7 +208,7 @@ jobs:
           echo "Executed lines:"
           grep -E "Executed [0-9]+ tests?, with" "$log" || echo "  (none)"
           echo "Failed test cases:"
-          grep -E "Test Case .* failed|error: -\[" "$log" || echo "  (none)"
+          grep -E "Test case .* failed|error: -\[" "$log" || echo "  (none)"
           if [ -d "$RUNNER_TEMP/MelodiousTests.xcresult" ]; then
             xcrun xcresulttool get test-results summary \
               --path "$RUNNER_TEMP/MelodiousTests.xcresult" --compact || true
@@ -204,9 +218,53 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: melodious-ios-test-results-xcode${{ matrix.xcode }}
+          name: melodious-ios-test-results-xcode26.6
           retention-days: 14
           path: |
             ${{ runner.temp }}/xcodebuild-test.log
             ${{ runner.temp }}/MelodiousTests.xcresult
           if-no-files-found: ignore
+
+  retry:
+    name: Retry if the Mac runner was not given
+    needs: ipa
+    if: always() && !cancelled() && needs.ipa.result == 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Start the next attempt on the same commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RETRY_COUNT: ${{ inputs.retry || '0' }}
+          MAX_RETRIES: "8"
+          DISPATCH_REF: ${{ github.head_ref || github.ref_name }}
+          EXPECTED_SHA: ${{ inputs.expected_sha || github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$RETRY_COUNT" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid retry counter: $RETRY_COUNT"
+            exit 1
+          fi
+          if [ "$RETRY_COUNT" -ge "$MAX_RETRIES" ]; then
+            echo "::error::The IPA job was dropped for lack of a Mac runner $MAX_RETRIES times; giving up."
+            echo "::error::Start the run by hand again on ref $DISPATCH_REF (commit $EXPECTED_SHA)."
+            exit 1
+          fi
+          next=$((RETRY_COUNT + 1))
+          echo "The IPA job was cancelled before it got a runner; starting attempt ${next}/${MAX_RETRIES}."
+          payload="$(jq -n \
+            --arg ref "$DISPATCH_REF" \
+            --arg retry "$next" \
+            --arg sha "$EXPECTED_SHA" \
+            '{ref: $ref, inputs: {retry: $retry, expected_sha: $sha}}')"
+          curl --fail-with-body -sS -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${REPO}/actions/workflows/ios.yml/dispatches" \
+            -d "$payload"
+          echo "Started retry ${next}/${MAX_RETRIES} for ${DISPATCH_REF} at commit ${EXPECTED_SHA}."

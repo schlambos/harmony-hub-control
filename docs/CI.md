@@ -188,8 +188,10 @@ leaves them out on Linux and says so; on macOS it runs everything.
   BusyBox and macOS accept both. The rest (about 150 tests) run.
 
 Run the suites on a Mac before merging a change to the turn-off flow.
-(GitHub's macOS runners were tried first: the job waited 15 minutes for a
-runner and was dropped.)
+(GitHub's macOS runners are tried only for the iOS jobs: `macos-26` with
+Xcode 26.6 builds the release IPA as the `melodious-ios-xcode26.6` artifact
+in the `iOS (IPA)` workflow, retrying automatically if a queued job is
+dropped.)
 
 **Flaky.** `usb-eth-service`, `usb-eth-cable`, and `usb-eth-guard` (about 80
 Python tests across the three timing-sensitive USB Ethernet suites;
