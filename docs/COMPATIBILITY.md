@@ -75,8 +75,30 @@ A Harmony Hub with 32 MB of RAM runs Melodious, with little memory to spare whil
 starts only the services a setup uses: the network TV services and the Bluetooth keyboard helpers
 run only on a hub that has such a device, and start as soon as one is added. What runs, what each
 costs, and the measured idle memory before and after that change are in
-[ARCHITECTURE.md](ARCHITECTURE.md#what-runs-while-the-hub-is-idle). These numbers come from the
-hub VM (`tools/hub-vm`, Path A 2.6.31 kernel), not a real hub.
+[ARCHITECTURE.md](ARCHITECTURE.md#what-runs-while-the-hub-is-idle). The System page also displays
+the hub's total memory size in plain words (for example `32 MB (30036 kB)` or `64 MB (62524 kB)`).
+
+**How 32 MB hubs are tested (no real 32 MB hub was used):** all 2.6 verification at 32 MB comes
+from the Path A hub VM (`tools/hub-vm`, Linux 2.6.31 kernel on QEMU Malta with Hub 1's flash
+partition layout), **not** a real 32 MB Harmony Hub. Two VM memory profiles are exercised:
+
+- `32-real` (`mem=33M`, `MemTotal` ~29,676 kB, within 2% of real 32 MB hubs' 30,036 kB): runtime,
+  idle-memory, heavy-flow, and install/update verification.
+- `32-tight` (`mem=23M`, `MemTotal` ~19,556 kB, calibrated to #453's installer-measured usable RAM
+  floor): tight installer-capacity and memory-pressure (`hog`) verification.
+
+Installs and updates at 32 MB are verified across all three installers (`install_webui.py`,
+`install_webui.ps1` via `pwsh`, and the desktop updater `desktop/src/hub-update.js` +
+`hub_update.sh`) using `tools/hub-vm/matrix.sh`: at `32-real` (`mem=33M`) from both `2.5.0` and
+`2.6.0-rc3` across first install, update, reinstall, normal flash, and `106 KB` free, and at
+`32-tight` (`mem=23M`) from `2.5.0` across normal flash, `184 KB` free, `106 KB` free, and
+low-RAM pressure (`hog`) (`2.6.0-rc3` predates Stage 2's idle RAM reduction, so it OOM-kills at
+`mem=23M` during test setup before the updater runs). On every release build, CI's
+`payload-budget` check (`tools/ci/check_payload_budget.py`) verifies that upgrading from `2.5.0`
+still fits the tightest supported 32 MB hub (`5,384 kB` usable RAM, `4,336 KB` `/cache`, `656 KB`
+`/data` after automatic backup cleanup; current payload needs `641 KB` of `/data` with ~`48 KB` /
+`2.8%` flash headroom), and `InstallerParityContract` asserts all three installers agree on
+`tools/capacity_vectors.json`.
 
 Heavy work is admitted the same way: a save, picture, favourite, Home Assistant or
 remote-image change that would make the hub's engine decode its setup is refused
@@ -95,7 +117,7 @@ Verified on a live hub, across hub control (IR/Bluetooth/network) and the HA int
 
 | Hardware | How it's controlled |
 | --- | --- |
-| Harmony Hub, firmware 4.15.600 | The hub itself, in both its 62 MB and 32 MB RAM versions (firmware 4.11.6 also works, tested by @jupbek) |
+| Harmony Hub, firmware 4.15.600 | Live 64 MB hub (62 MB reported) verified on hardware (firmware 4.11.6 also works, tested by @jupbek); 2.6 32 MB verification ran on the Path A hub VM (`32-real` `mem=33M` and `32-tight` `mem=23M`), not on a real 32 MB hub |
 | Harmony Touch, Harmony Smart Control | Paired remotes (the Harmony Elite is community-tested too; see [Remotes](#remotes)) |
 | LG webOS OLED TV (`OLED65C4PUA`) | Via Home Assistant `webostv` with Wake-on-LAN: stable HDMI 1–4 port switching and live theater/ARC state; also by IR. Hub-native LAN control (`codex_webos`, `wss:3001`/`ws:3000` + WoL, no HA required) is **experimental**: it has known problems on this webOS 24 TV (app-list disconnects, standby detection) — see [WEBOS_TV.md](WEBOS_TV.md) |
 | Hisense Google TV (`75U8H`) | Natively over the network (`codex_androidtv`, TLS) with Wake-on-LAN — see [ANDROID_TV.md](ANDROID_TV.md) |
