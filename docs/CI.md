@@ -126,6 +126,13 @@ Three suites guard where Melodious logs and how `base64_decode_text` behaves:
   the #575 rules: a 12 MB log is cut to the cap by a trim whose memory is
   bounded by the cap, not the file, and when the size cannot be read
   nothing at all is appended (fail closed).
+- `webui-supervision` (`tools/ci/test_webui_supervision.py`): runs the real
+  `payload/scripts/recovery_ap.sh` one supervision pass at a time against a
+  scratch hub and checks that a dead `codex_webui` is restarted, that the
+  installers' `/var/run/codex-webui-hold` stands it aside mid-update (and
+  each installer writes and clears that hold), that a turned-off hub stays
+  off, and that a server dying at start backs off and stops after five
+  tries with one gave-up line.
 - `flash-writers` (`tools/ci/check_flash_writers.py`): every path Melodious
   writes to `/data` or `/cache` must have a declared cap and enforcer in the
   check's registry (the machine-checked copy of the table in

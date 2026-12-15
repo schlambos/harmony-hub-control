@@ -375,6 +375,12 @@ class FakeHub:
             freed_kb = (before - len(kept) + 1023) // 1024
             return 0, f"freed {freed_kb} KB from an oversized log ({INST.BREADCRUMB_LOG})\n", ""
 
+        # codex_webui supervision stand-aside hold (RAM): set/clear are
+        # not persistent mutations.
+        if c == INST.WEBUI_HOLD_SET.rstrip("; ") or c == INST.WEBUI_HOLD_CLEAR.rstrip("; "):
+            self.events.append(("webui_hold", "set" if "awk" in c else "clear"))
+            return 0, "", ""
+
         if c == INST.MELODIOUS_OFF_CHECK_CMD:
             is_off = INST.MELODIOUS_OFF_MARKER in self.fs or INST.LEGACY_MELODIOUS_OFF_MARKER in self.fs
             return 0, "off\n" if is_off else "", ""
@@ -739,8 +745,10 @@ class FakeHub:
             self.backup_listing.append(created)
             return 0, f"handoff={created}\n", ""
 
-        if c.startswith("killall codex_webui") and "killall codex_bthid_keyboard" in c:
+        if "killall codex_webui" in c and "killall codex_bthid_keyboard" in c:
             self.events.append(("service", "start"))
+            if INST.WEBUI_HOLD_SET in c and "/data/codex/bin/codex_webui 8080" in c:
+                self.events.append(("webui_hold", "start-services"))
             self.stop_holding()
             if self.fail_service_start_times > 0:
                 self.fail_service_start_times -= 1
