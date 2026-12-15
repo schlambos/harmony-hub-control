@@ -1,6 +1,6 @@
 #!/bin/sh
 [ -f /etc/melodious-off ] && exit 0
-PATH=/data/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH=/var/volatile/codex-bb:/data/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # RAM, capped, one rotation: on 6.18 every /cache write lands on mtd4, and an
 # uncapped log there eventually fills the partition the hub boots from. The
 # flash breadcrumb (codex_breadcrumb.sh) keeps what has to survive a reboot.

@@ -40,7 +40,7 @@
 # must not write flash either.
 [ -f /etc/melodious-off ] && exit 0
 
-PATH=${BREADCRUMB_PATH:-/data/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+PATH=${BREADCRUMB_PATH:-/var/volatile/codex-bb:/data/codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
 BREADCRUMB=${BREADCRUMB:-/data/codex/last-boot.log}
 MAX_BYTES=${BREADCRUMB_MAX_BYTES:-32768}
 # Beyond this the file is not a breadcrumb any more, it is junk a broken trim
