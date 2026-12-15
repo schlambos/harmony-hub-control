@@ -28,9 +28,9 @@ Use Melodious from the hub's web app, the desktop app, the Android app or the iO
 (experimental).
 
 <p align="center">
-  <img src="docs/screenshots/web/remote.png" alt="The web app's remote on a phone" height="480">
-  <img src="docs/screenshots/android/remote.png" alt="The Android app's remote" height="480">
-  <br><sub>The web app (left) and the Android app (right)</sub>
+  <img src="docs/screenshots/ios/ipad-remote.png" alt="The iPad app, showing activities, devices, the remote and the extra keys on one screen" height="420">
+  <img src="docs/screenshots/android/remote.png" alt="The Android app's remote on a phone" height="420">
+  <br><sub>The iPad app (left, experimental) and the Android app on a phone (right)</sub>
 </p>
 
 <a id="quick-start"></a>
