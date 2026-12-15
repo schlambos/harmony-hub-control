@@ -49,7 +49,7 @@ export function openWiiSheet({ device = null, onDone } = {}) {
             value: existing?.wiiMac || "",
             placeholder: "AA:BB:CC:11:22:33",
             maxlength: 24,
-            hint: "The console's own Bluetooth address. Easiest: press the Wii's red SYNC button (inside the battery cover door), then tap “Find console”.",
+            hint: "The console's own Bluetooth address. Easiest: power the Wii on, press its red SYNC button (inside the battery cover door), then tap “Find console”.",
           })}
           <div class="cmd-tools">
             <button type="button" class="btn btn-outlined" data-wii-find>Find console</button>
@@ -59,7 +59,7 @@ export function openWiiSheet({ device = null, onDone } = {}) {
             <summary>Finding the MAC and why pairing matters</summary>
             <p class="m-field-hint"><strong>Find console</strong> listens for the Wii's sync (red button) search and reads the console's Bluetooth address straight off the air — no typing.</p>
             <p class="m-field-hint"><strong>Pair with Wii</strong> makes the hub answer that same search as a “Nintendo RVL-CNT-01” remote, so the console adds the hub to its paired-remote list. A Wii in standby only accepts a wake connection from a paired remote — pair once, then power works from standby.</p>
-            <p class="m-field-hint">Both need the Wii's sync search running: open the little door on the front (next to the SD slot) or the battery cover of the console model, and press the red <strong>SYNC</strong> button while the sheet is waiting. If the console is off it must be in standby (red LED), not unplugged.</p>
+            <p class="m-field-hint">Both need the Wii powered on and in its sync search — SYNC does nothing while the console is in standby: turn the console on, open the little door on the front (next to the SD slot) or the battery cover of the console model, and press the red <strong>SYNC</strong> button while the sheet is waiting; the blue player LEDs flash while it searches. Standby (red LED) is enough for power control — only discover and pair need the console on.</p>
             <p class="m-field-hint">Without pairing, power may still work while the Wii is already on, and Power Off can be used to verify the connection.</p>
             <p class="m-field-hint">The “Nintendo Wii (text input)” profile on the Bluetooth keyboard page is a different feature — it types into the Wii's text fields and has nothing to do with power.</p>
           </details>
@@ -90,12 +90,12 @@ export function openWiiSheet({ device = null, onDone } = {}) {
 
       findBtn.addEventListener("click", async () => {
         if (busy) return;
-        setBusy(true, "Listening for the Wii's sync search — press the console's red SYNC button now…");
+        setBusy(true, "Listening for the Wii's sync search — power the console on and press its red SYNC button now…");
         try {
           const res = await wiiDiscover({ timeout: 60 });
           if (!res?.ok || !res.wiiMac) {
             setBusy(false);
-            setMessage(msg, res?.error || "No Wii answered — is the console's red SYNC button still in its search?", "error");
+            setMessage(msg, res?.error || "No Wii answered — is the console on and its red SYNC button still in its search?", "error");
             return;
           }
           setBusy(false);
@@ -109,7 +109,7 @@ export function openWiiSheet({ device = null, onDone } = {}) {
 
       pairBtn.addEventListener("click", async () => {
         if (busy) return;
-        setBusy(true, "Pairing — press the Wii's red SYNC button now so it searches for remotes…");
+        setBusy(true, "Pairing — power the console on and press the Wii's red SYNC button now so it searches for remotes…");
         try {
           const res = await wiiPair({ timeout: 90 });
           if (!res?.ok) {
