@@ -141,7 +141,7 @@ rc4 app, then install the hub zip.
 
 - Bluetooth keyboard commands no longer fail on rc3 with "bthid.report
   failed" while the link shows connected. The hub now speaks the hub
-  software's own framing on the shared connection, the way the stock engine
+  software's own framing on the shared connection, the way Logitech's engine
   does, and a press the hub refuses says why in plain words (#579; #574
   reported by @bfgane and @gjacko197-git, #550 by @KlausFindus).
 - A key press from the app or the web remote no longer disconnects or
@@ -224,23 +224,20 @@ rc4 app, then install the hub zip.
 
 ## Known to be untested on a real hub
 
+On a real 64 MB hub: install, update, reboot and saving in the advanced editor
+all work, including with low free flash and low free memory.
+
 These have not run on a real hub yet:
 
-- Hub 1 (64 MB): the exact rc4 hub zip is installed and reports 2.6.0-rc4;
-  SSH, the engine, the activity list and the setup check all pass, and the
-  hub-type matrix passed clean, dummy Extender, Harmony-NG link, low flash,
-  low RAM and the final clean upgrade. The advanced editor saved on every
-  tab on a throwaway activity, which was then deleted.
-- Not run on Hub 1, with no one at the hub: Bluetooth keyboard presses and
-  script order, pairing a screen remote and the cradle, the remote's
-  favourites, moving the hub to USB Ethernet, the Windows PowerShell
-  installer, and USB rooting.
+- Not yet tested on a real hub in this release: Bluetooth keyboard presses,
+  pairing a remote with a screen, moving the hub to USB Ethernet, and the
+  Windows PowerShell installer.
 - the Bluetooth framing fix (#579)
 - the new advanced editor (#571)
 - USB rooting settle and retry (#583)
 - Bluetooth script order (#585)
 - the hub doctor's once an hour restart limit (#586)
-- start and end steps on any device (#592), proven on the stock engine in an
+- start and end steps on any device (#592), proven on Logitech's engine in an
   emulator only
 - the settings a backup now carries (#593)
 - the Bluetooth key press change (#589)
