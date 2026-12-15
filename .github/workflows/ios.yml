@@ -228,17 +228,19 @@ jobs:
   retry:
     name: Retry if the Mac runner was not given
     needs: ipa
-    if: always() && !cancelled() && needs.ipa.result == 'cancelled'
+    if: ${{ always() && needs.ipa.result == 'cancelled' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: write
+      checks: read
       contents: read
     steps:
       - name: Start the next attempt on the same commit
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
           RETRY_COUNT: ${{ inputs.retry || '0' }}
           MAX_RETRIES: "8"
           DISPATCH_REF: ${{ github.head_ref || github.ref_name }}
@@ -249,6 +251,22 @@ jobs:
             echo "::error::Invalid retry counter: $RETRY_COUNT"
             exit 1
           fi
+
+          # Retry only when GitHub cancelled the IPA job for lack of a runner,
+          # not when someone cancelled the run by hand.
+          ipa_id="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?filter=latest" \
+            --jq '.jobs[] | select(.name == "Build the unsigned IPA (Xcode 26.6)") | .id')"
+          if [ -z "$ipa_id" ]; then
+            echo "::error::Could not find the IPA job in run ${RUN_ID}"
+            exit 1
+          fi
+          dropped="$(gh api "repos/${REPO}/check-runs/${ipa_id}/annotations" \
+            --jq '[.[].message] | join(" ")')"
+          if [[ "$dropped" != *"not acquired by Runner"* ]]; then
+            echo "IPA job was cancelled without the runner-capacity message; not retrying."
+            exit 0
+          fi
+
           if [ "$RETRY_COUNT" -ge "$MAX_RETRIES" ]; then
             echo "::error::The IPA job was dropped for lack of a Mac runner $MAX_RETRIES times; giving up."
             echo "::error::Start the run by hand again on ref $DISPATCH_REF (commit $EXPECTED_SHA)."
