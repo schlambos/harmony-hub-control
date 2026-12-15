@@ -281,7 +281,7 @@ Timing on this VM depends on host load. With other virtual hubs running
 (load average above the core count), reloads take two to three times
 longer and SSH probes time out; such a cell is not evidence either way.
 
-## Boots, soak and the reload limit at 32 MB (`test_boot_soak_32mb.py`)
+## Boots, soak, the reload wedge and the reload limit at 32 MB (`test_boot_soak_32mb.py`)
 
 **One virtual hub at a time.** Give the tool its own `--name`, `--ssh-port`
 and `--web-port` when another virtual hub may be running: it clears its
@@ -298,7 +298,17 @@ and a guest 1 s loop that logs every second the engine's watchdog file is
 over 8 s old, together with how late the loop itself woke and any clock
 step, so an engine stall is told apart from the whole guest pausing.
 `wedge` grows the config past 806 kB, restores it and its devices, then
-tries a save every minute.
+tries a save every minute. `reloads` grows the config past 806 kB, backs it
+up, then performs six full reloads after restoring it (alternating the full
+bundle and devices-only restores) and reports the watchdog file's worst age
+over each reload window; it fails if any window goes over 10 s. With
+`--wait-uptime N` it then holds the same boot only until guest uptime N
+seconds (for example 990 s, just past the stock crashlog cleanup pass at
+about 15 min after engine start) before capturing the guest logread and
+worst watchdog age, instead of running a long idle soak.
+
+The soak also writes the worst watchdog-file age it saw to
+`/var/volatile/s4-wdmon-max` and prints it as `WORST_WD`.
 
 `reload` is the proof for the reload limit (codexactivity.lua
 `engineReload`): one large restore (`--scenario restore`: grow, backup,

@@ -347,10 +347,11 @@ class FakeHub:
         self.events.append(("cmd", command))
         c = command.strip()
 
-        # The real hub's BusyBox has none of these applets.
-        for missing in ("mktemp", "stat ", "readlink", "df ", "statvfs"):
-            if missing in c:
-                raise AssertionError(f"fake hub has no {missing.strip()!r}: {c!r}")
+        # The real hub's BusyBox has none of these applets. Match whole words:
+        # a bare substring check also matched an MD5 digest ending in "df".
+        for missing in ("mktemp", "stat", "readlink", "df", "statvfs"):
+            if re.search(rf"(?<![\w-]){missing}(?![\w-])", c):
+                raise AssertionError(f"fake hub has no {missing!r}: {c!r}")
 
         if c == "id; uname -a":
             return 0, "uid=0(root) gid=0(root)\nLinux harmony-fake 3.10.14-codex #1 MIPS\n", ""

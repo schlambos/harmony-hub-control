@@ -382,12 +382,18 @@ local engineReload = {
   waitSteps = 900,
   -- After giving up: how long the engine gets to come back from the reload
   -- before it is called stuck. The limit, from asking for the reload to the
-  -- final answer, is waitMs + stuckMs: four and a half minutes.
+  -- final answer, is waitMs + stuckMs: four and a half minutes. A split
+  -- reload (several config_new messages) shares that one waitMs deadline
+  -- between all its parts; the clock starts with the first part and each
+  -- part gets only the time left.
   stuckMs = 180000,
   -- The helper inside a reload the worker gave up on and is still outstanding.
   helper = nil,
   -- The helper inside the reload the worker is waiting for now.
   asked = nil,
+  -- True while a split multi-resource reload is sending its parts: the
+  -- engine is inside that reload between the parts too.
+  sending = false,
   -- When the worker gave up on the helper above (ms).
   gaveUpAt = nil,
   behind = false,
@@ -409,6 +415,9 @@ end
 -- Whether the engine is inside a reload of ours: one being waited for, or
 -- one given up on that has not come back.
 function engineReload.busy()
+  if engineReload.sending then
+    return true
+  end
   if engineReload.alive(engineReload.asked) then
     return true
   end
@@ -452,12 +461,12 @@ end
 -- In place of system.sendMessage("config_new", ...): the same answer, or
 -- false when the engine did not finish within waitMs or is still inside an
 -- earlier reload. Raises what sendMessage raised.
-function engineReload.send(message, names)
+function engineReload._sendOne(message, names, budget, continuing)
   if type(system.addTask) ~= "function" or type(system.blockingSleep) ~= "function" or
       type(system.taskStatus) ~= "function" then
     return system.sendMessage(message, names)
   end
-  if engineReload.busy() then
+  if not continuing and engineReload.busy() then
     engineReload.behind = true
     return false
   end
@@ -484,8 +493,13 @@ function engineReload.send(message, names)
   end
   -- From here until the engine answers, the hub is inside this reload.
   engineReload.asked = helper
-  local started = nowMillis()
-  local steps = 0
+  -- A split reload passes one budget table so every part shares the single
+  -- waitMs/waitSteps deadline of the reload as a whole.
+  local started = budget and budget.started or nowMillis()
+  local steps = budget and budget.steps or 0
+  if budget and not budget.started then
+    budget.started = started
+  end
   while not state.done do
     local now = nowMillis()
     if steps >= engineReload.waitSteps or
@@ -495,11 +509,17 @@ function engineReload.send(message, names)
       engineReload.behind = true
       engineReload.gaveUpAt = now
       engineReload.stuckLogged = false
+      if budget then
+        budget.steps = steps
+      end
       log.notice("codexactivity: the engine has not finished a reload after",
         tostring(started and now and (now - started) or "?"), "ms; not waiting for it")
       return false
     end
     steps = steps + 1
+    if budget then
+      budget.steps = steps
+    end
     -- Waiting is not being stuck: keep the heartbeat codex_webui reads moving
     -- (about every 2 s), or a reload that takes its 90 s reads as a writer
     -- that has stopped. The report says "reload-pending" meanwhile: the
@@ -515,6 +535,78 @@ function engineReload.send(message, names)
     error(state.result, 0)
   end
   return state.result
+end
+
+-- Stock harmonyengine loads every named resource in one task without
+-- yielding, so a multi-resource config_new (a restore's full reload) held
+-- the whole engine and its watchdog task for the sum of them (27 s on a
+-- 32 MB hub). Split a reload into small yielding config_new messages:
+--   * DeviceList first: its loadResource also reloads ProtocolList.
+--   * ActivityList, FunctionList and MapList together: one postLoad.
+--   * AutomationConfig last.
+-- FunctionList is a no-op in harmonyengine's loadResource; ProtocolList is
+-- skipped when DeviceList already reloads it.
+-- The split reload is still one reload for the busy state and its hard end:
+-- busy() is true from the first part until the last one answers, and every
+-- part draws from the same waitMs/waitSteps budget started by the first part.
+function engineReload.send(message, names)
+  if message == "config_new" and type(names) == "table" and #names > 0 then
+    local want = {}
+    for _, name in ipairs(names) do
+      want[name] = true
+    end
+    local sends = {}
+    if want.DeviceList then
+      sends[#sends + 1] = "DeviceList"
+    elseif want.ProtocolList then
+      sends[#sends + 1] = "ProtocolList"
+    end
+    local group = {}
+    if want.ActivityList then group[#group + 1] = "ActivityList" end
+    if want.FunctionList then group[#group + 1] = "FunctionList" end
+    if want.MapList then group[#group + 1] = "MapList" end
+    if #group == 1 then
+      sends[#sends + 1] = group[1]
+    elseif #group > 1 then
+      sends[#sends + 1] = group
+    end
+    if want.AutomationConfig then
+      sends[#sends + 1] = "AutomationConfig"
+    end
+    for _, name in ipairs(names) do
+      if name ~= "DeviceList" and name ~= "ProtocolList" and name ~= "ActivityList" and
+          name ~= "FunctionList" and name ~= "MapList" and name ~= "AutomationConfig" then
+        sends[#sends + 1] = name
+      end
+    end
+    if engineReload.busy() then
+      engineReload.behind = true
+      return false
+    end
+    local budget = {}
+    engineReload.sending = true
+    for _, item in ipairs(sends) do
+      local ok, result = pcall(engineReload._sendOne, message, item, budget, true)
+      if not ok then
+        engineReload.sending = false
+        error(result, 0)
+      end
+      if result ~= true then
+        engineReload.sending = false
+        return result
+      end
+      -- Each stock config_new handler can block this Lua task for tens of
+      -- seconds; refresh the readiness file between messages even when its
+      -- state text has not changed, so back-to-back restores never look like
+      -- a stopped plugin to codex_webui.
+      if type(configReady) == "table" and type(configReady.publish) == "function" then
+        pcall(configReady.publish, true)
+      end
+    end
+    engineReload.sending = false
+    return true
+  end
+  return engineReload._sendOne(message, names)
 end
 
 -- This worker's own hal commands (rf.info, for which remotes are paired).
@@ -7634,7 +7726,7 @@ function remoteMapRepair.checkAuto()
     remoteMapRepair.retryCount = remoteMapRepair.retryCount + 1
     remoteMapRepair.cooldownTicks = remoteMapRepair.RETRY_COOLDOWN_TICKS
     if remoteMapRepair.retryCount >= remoteMapRepair.MAX_BOOT_RETRIES then
-      log.warning(
+      log.notice(
         "codexactivity: deferred remote map repair exhausted retries:",
         tostring(res.error or "unknown")
       )
@@ -7653,7 +7745,7 @@ function remoteMapRepair.checkAuto()
   remoteMapRepair.retryCount = 0
   remoteMapRepair.cooldownTicks = 0
   if not (res and res.ok) then
-    log.warning(
+    log.notice(
       "codexactivity: automatic remote map repair failed:",
       tostring(res and res.error or "unknown")
     )
@@ -7692,7 +7784,7 @@ function remoteMapRepair.checkDeviceMaps(refreshDevices)
       remoteMapRepair.deviceCheckCooldown = remoteMapRepair.RETRY_COOLDOWN_TICKS
       return false
     end
-    log.warning("codexactivity: device map repair failed:", tostring(res.error))
+    log.notice("codexactivity: device map repair failed:", tostring(res.error))
   end
   remoteMapRepair.deviceCheckPending = false
   remoteMapRepair.deviceRefreshPending = false
@@ -7818,7 +7910,15 @@ local function reloadRequestedResources()
     end
   end
   if reloadAll then
-    names = "all"
+    if needFullEngineLoad then
+      -- A blank hub has no harmonyengine account yet: only "all" runs
+      -- loadAll() and initializes it.
+      names = "all"
+    else
+      -- A restore asked for "all" on a hub the engine already loaded. Named
+      -- reloads bring every resource level without one long loadAll() block.
+      names = {"DeviceList", "FunctionList", "ProtocolList", "ActivityList", "MapList", "AutomationConfig"}
+    end
   elseif #names == 0 then
     names = {"DeviceList", "ProtocolList"}
   end
@@ -7850,11 +7950,18 @@ local function reloadRequestedResources()
     remoteMapRepair.reloadFailSuppressed = nil
   end
   remoteMapRepair.reloadPending = nil
-  if names == "all" then
+  local wasFullLoad = names == "all"
+  if wasFullLoad then
     needFullEngineLoad = false
+  end
+  if not wasFullLoad then
+    pcall(configReady.publish, true)
   end
   if not seen.DeviceList or not remoteMapRepair.checkDeviceMaps(true) then
     publishLocalRevision()
+  end
+  if not wasFullLoad then
+    pcall(configReady.publish, true)
   end
   log.notice("codexactivity: reloaded resources requested by codex_webui")
 end

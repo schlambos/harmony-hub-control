@@ -24,6 +24,10 @@ One virtual hub at a time (owner rule, 2026-12-14). Two modes:
     # still refuses at the end is wedged
     python3 tools/hub-vm/test_boot_soak_32mb.py wedge --base-image flash.bin
 
+    # six full reloads after a large restore (alternating full-bundle and
+    # devices-only), reporting the worst watchdog-file age per reload
+    python3 tools/hub-vm/test_boot_soak_32mb.py reloads --base-image flash.bin
+
     # one large restore or one large save at 32-real, then what the hub answers
     # until it finishes or gives its final answer (PR #590's reload limit):
     # /api/config-ready every 5 s, a save every 30 s, and at the end what the
@@ -63,7 +67,10 @@ MELODIOUS = ("codex_webui", "offline_egress_guard.sh monitor", "recovery_ap.sh m
 GUEST_WDMON = r'''
 B=/data/codex/bin/busybox-extra
 L=/var/volatile/s4-wdmon.log
+M=/var/volatile/s4-wdmon-max
 : > $L
+: > $M
+mx=0
 last=$(cut -d. -f1 /proc/uptime)
 off0=$(( $(date +%s) - last ))
 while true; do
@@ -72,6 +79,10 @@ while true; do
   n=$(date +%s)
   w=$($B stat -c %Y /var/watchdog/luaworks 2>/dev/null || echo 0)
   a=$((n - w)); late=$((up - last - 1)); last=$up
+  if [ "$a" -gt "$mx" ]; then
+    mx=$a
+    echo "$up $n $mx" > $M
+  fi
   step=$(( n - up - off0 ))
   if [ "$a" -gt 8 ] || [ "$late" -gt 3 ] || [ "$step" -gt 2 ] || [ "$step" -lt -2 ]; then
     echo "$up $n age=$a late=$late clockstep=$step" >> $L
@@ -339,9 +350,11 @@ def run_soak(args, key: str) -> int:
         result["events"] = wl.events
         try:
             result["wdmon"] = vm.ssh("cat /var/volatile/s4-wdmon.log", timeout=60).splitlines()
+            result["wd_max"] = vm.ssh("cat /var/volatile/s4-wdmon-max 2>/dev/null; true", timeout=60).strip()
             result["stalls"] = vm.ssh("cat /var/volatile/s4-stalls.log 2>/dev/null; true", timeout=60)
             result["logread"] = vm.ssh("logread", timeout=60)
             result["oom_final"] = I.parse(vm.ssh(I.SAMPLE))["oom_kills"]
+            print("WORST_WD", result["wd_max"], flush=True)
         except Exception as e:
             result["errors"].append(f"final: {e!r}"[:200])
     finally:
@@ -351,6 +364,171 @@ def run_soak(args, key: str) -> int:
                 json.dump(result, f, indent=1)
     return 0
 
+
+
+RELOAD_WDMON = r"""
+B=/data/codex/bin/busybox-extra
+L=/var/volatile/s4-wdmon-reloads.log
+: > $L
+while true; do
+  sleep 1
+  up=$(cut -d. -f1 /proc/uptime)
+  n=$(date +%s)
+  w=$($B stat -c %Y /var/watchdog/luaworks 2>/dev/null || echo 0)
+  echo "$up $n $((n - w))" >> $L
+done
+"""
+
+
+def run_reloads(args, key: str) -> int:
+    """Six full reloads after a large restore, at mem=33M: grow the config
+    past 806 kB, back it up, then restore the large bundle and wait for
+    codexactivity's reload to finish; alternate full bundle and devices-only
+    restores. Guest-side 1 s sampling records the watchdog file age over each
+    reload window."""
+    spec = importlib.util.spec_from_file_location("test_save_32mb", os.path.join(HERE, "test_save_32mb.py"))
+    S = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(S)
+    vm = I.Vm(args.name, "32-real", args.ssh_port, args.web_port, key)
+    web = f"http://127.0.0.1:{args.web_port}"
+    out = {"profile": "32-real", "reloads": [], "errors": []}
+    try:
+        print("HOST", time.strftime("%H:%M"), flush=True)
+        out["clock_rate"] = vm.boot(args.base_image)
+        if not vm.wait_ready(300):
+            raise RuntimeError("/api/config-ready not true in 300 s")
+        vm.ssh(f"cat > /var/volatile/s4-wdmon-reloads.sh <<'EOF'\n{RELOAD_WDMON}\nEOF\n"
+               "/data/codex/bin/busybox-extra setsid sh /var/volatile/s4-wdmon-reloads.sh </dev/null >/dev/null 2>&1 &")
+        time.sleep(20)
+        if not args.skip_grow:
+            st, text = http("GET", web + "/api/activity-config", timeout=60)
+            if st != 200:
+                raise RuntimeError(f"activity-config GET {st}: {text[:120]}")
+            raw, acts, maps, fns = S.build_grown_payload(json.loads(text), 820000, S.MAX_REQUEST_BODY - 16384)
+            t0 = time.time()
+            st, text = http("POST", web + "/api/activity-save", raw, timeout=240)
+            print("GROW", st, round(time.time() - t0, 1), len(raw), text[:120], flush=True)
+            if st != 200:
+                # codex_webui's 120 s writer budget can return 504 while the save
+                # is still applying; check whether it landed, otherwise retry.
+                time.sleep(45)
+                st2, text2 = http("GET", web + "/api/activity-config", timeout=60)
+                try:
+                    acts_now = len(json.loads(text2)["activityList"]["Activities"]) if st2 == 200 else 0
+                except Exception:
+                    acts_now = 0
+                if acts_now <= 10:
+                    st0, text0 = http("GET", web + "/api/activity-config", timeout=60)
+                    raw, acts, maps, fns = S.build_grown_payload(json.loads(text0), 820000, S.MAX_REQUEST_BODY - 16384)
+                    t0 = time.time()
+                    st, text = http("POST", web + "/api/activity-save", raw, timeout=240)
+                    print("GROW-RETRY", st, round(time.time() - t0, 1), len(raw), text[:120], flush=True)
+                    if st != 200:
+                        raise RuntimeError(f"grow save failed {st}: {text[:160]}")
+                else:
+                    print("GROW-PENDING-LANDED", acts_now, flush=True)
+            time.sleep(10)
+        else:
+            print("GROW skipped (--skip-grow)", flush=True)
+        st, bundle = http("GET", web + "/export/bundle", timeout=120)
+        if st != 200:
+            raise RuntimeError(f"backup failed {st}: {bundle[:120]}")
+        print("BACKUP", st, len(bundle), flush=True)
+        body = bundle.encode()
+        kinds = []
+        for i in range(6):
+            if args.restore_kind == "bundle":
+                kinds.append("bundle")
+            elif args.restore_kind == "devices":
+                kinds.append("devices")
+            else:
+                kinds.append("bundle" if i % 2 == 0 else "devices")
+        for i, kind in enumerate(kinds, 1):
+            q = "" if kind == "bundle" else "&only=devices"
+            before = vm.ssh("logread | grep -c 'reloaded resources requested by codex_webui' || true", timeout=30).strip()
+            try:
+                before_n = int(before.splitlines()[-1])
+            except Exception:
+                before_n = 0
+            start_up = vm.uptime()
+            t0 = time.time()
+            st, text = http("POST", web + "/api/import?target=bundle" + q, body, timeout=240)
+            http_s = round(time.time() - t0, 1)
+            print("RESTORE", i, kind, st, http_s, text[:110], flush=True)
+            ready_s = None
+            try:
+                end_txt = vm.ssh(
+                    "i=0; while [ $i -lt 180 ]; do "
+                    "c=$(logread | grep -c 'reloaded resources requested by codex_webui' || true); "
+                    f"[ \"${{c:-0}}\" -gt {before_n} ] && break; sleep 1; i=$((i+1)); done; "
+                    "cut -d. -f1 /proc/uptime", timeout=260)
+                end_up = float(end_txt.strip().splitlines()[-1])
+                ready_s = round(time.time() - t0, 1)
+            except Exception as e:
+                out["errors"].append(f"reload {i}: {e!r}"[:200])
+                end_up = vm.uptime()
+            time.sleep(3)
+            rec = {"i": i, "restore": kind, "status": st, "http_s": http_s,
+                   "reload_s": ready_s, "start_up": start_up, "end_up": end_up,
+                   "reload_line": text[:160]}
+            out["reloads"].append(rec)
+            print("RELOAD-DONE", json.dumps(rec, separators=(",", ":")), flush=True)
+        if getattr(args, "wait_uptime", 0):
+            # Hold the hub only until the named event: the stock crashlog
+            # task's cleanup pass runs about 15 min after engine start
+            # (baseline watchdog age peaked at uptime 933-938).
+            while True:
+                up = vm.uptime()
+                if up >= args.wait_uptime:
+                    break
+                time.sleep(min(30, max(1, args.wait_uptime - up)))
+            print("WAITED-TO-UPTIME", round(vm.uptime(), 1), flush=True)
+            out["wait_uptime"] = args.wait_uptime
+        try:
+            wd = vm.ssh("cat /var/volatile/s4-wdmon-reloads.log", timeout=60)
+            out["wdmon"] = wd.splitlines()
+            out["logread"] = vm.ssh("logread", timeout=60)
+            out["oom_final"] = I.parse(vm.ssh(I.SAMPLE))["oom_kills"]
+        except Exception as e:
+            out["errors"].append(f"final: {e!r}"[:200])
+        samples = []
+        for line in out.get("wdmon", []):
+            parts = line.split()
+            if len(parts) >= 3 and parts[0].isdigit():
+                samples.append((int(parts[0]), int(parts[2]), line))
+        violations = 0
+        for rec in out["reloads"]:
+            lo, hi = int(rec["start_up"]), int(rec["end_up"]) + 3
+            win = [s for s in samples if lo <= s[0] <= hi]
+            if win:
+                worst = max(win, key=lambda s: s[1])
+                rec["max_wd_age_s"] = worst[1]
+                rec["worst"] = worst[2]
+            else:
+                rec["max_wd_age_s"] = None
+            rec["samples"] = len(win)
+            print("RELOAD", rec["i"], rec["restore"], "status", rec["status"],
+                  "http_s", rec["http_s"], "reload_s", rec["reload_s"],
+                  "max_wd_age_s", rec["max_wd_age_s"], "samples", rec["samples"], flush=True)
+            if rec["max_wd_age_s"] is None or rec["max_wd_age_s"] > 10:
+                violations += 1
+        out["violations"] = violations
+        print("RESULT", json.dumps({"reloads": len(out["reloads"]),
+                                    "violations": violations,
+                                    "errors": out["errors"]}, separators=(",", ":")), flush=True)
+        if args.json:
+            with open(args.json, "w") as f:
+                json.dump(out, f, indent=1)
+        return 1 if violations else 0
+    except Exception as e:
+        out["errors"].append(repr(e)[:300])
+        print("FAIL", repr(e), flush=True)
+        return 1
+    finally:
+        vm.ctl("--stop")
+        if args.json:
+            with open(args.json, "w") as f:
+                json.dump(out, f, indent=1)
 
 def run_wedge(args, key: str) -> int:
     """The Stage 3 reload-pending wedge: grow the config past 806 kB (a full
@@ -625,7 +803,7 @@ def run_reload(args, key: str) -> int:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=("boots", "soak", "wedge", "reload"))
+    ap.add_argument("mode", choices=("boots", "soak", "wedge", "reload", "reloads"))
     ap.add_argument("--base-image", required=True)
     ap.add_argument("--profile", default="32-real", choices=("32-real", "32-tight"))
     ap.add_argument("--count", type=int, default=10)
@@ -639,6 +817,12 @@ def main(argv: list[str]) -> int:
                     help="half-minute slot of the soak at which a restore and a devices-only "
                          "restore run back to back (the Stage 3 reload-pending wedge); -1: none")
     ap.add_argument("--wedge-minutes", type=int, default=12)
+    ap.add_argument("--restore-kind", choices=("alternate", "bundle", "devices"), default="alternate")
+    ap.add_argument("--skip-grow", action="store_true",
+                    help="skip the 820 kB grow save (use the base image's existing backup)")
+    ap.add_argument("--wait-uptime", type=int, default=0,
+                    help="reloads mode: after the six reloads, wait only until this guest "
+                         "uptime (e.g. 990 for the stock crashlog cleanup pass) before capture")
     ap.add_argument("--scenario", default="restore", choices=("restore", "save"), help="reload: what starts the reload")
     ap.add_argument("--limit-s", type=int, default=330,
                     help="reload: how long after the restore or save the hub has to finish or say its final answer")
@@ -663,6 +847,8 @@ def main(argv: list[str]) -> int:
             return 0
     if args.mode == "wedge":
         return run_wedge(args, key)
+    if args.mode == "reloads":
+        return run_reloads(args, key)
     if args.mode == "reload":
         return run_reload(args, key)
     return run_boots(args, key) if args.mode == "boots" else run_soak(args, key)

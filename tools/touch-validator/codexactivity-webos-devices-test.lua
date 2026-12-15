@@ -150,7 +150,7 @@ package.preload["system"] = function()
     isMessageRegistered = function() return true end,
     sendMessage = function(name, args)
       if name == "config_new" then
-        hub.messages[#hub.messages + 1] = table.concat(args, ",")
+        hub.messages[#hub.messages + 1] = type(args) == "table" and table.concat(args, ",") or tostring(args)
         return hub.configNewResult
       end
       return true

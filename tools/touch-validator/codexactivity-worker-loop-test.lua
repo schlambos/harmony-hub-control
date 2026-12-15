@@ -626,6 +626,35 @@ check("A5 reloadRequestedResources recovery: logged notice with suppressed count
   reloadRecovered and h.countCrashLogs() == 0,
   table.concat(reloadLogs, " | "))
 
+-- A multi-resource reload (a restore writes the six names) must go out as
+-- one config_new per resource so the stock engine yields to the watchdog
+-- task between them; one table held the engine for the whole reload.
+do
+  local split = newHarness()
+  split.step(1)
+  local beforeSplit = #split.configNewArgs
+  split.fs[RELOAD_FLAG] = "DeviceList\nFunctionList\nProtocolList\nActivityList\nMapList\nAutomationConfig\n"
+  split.step(1)
+  local got = {}
+  for i = beforeSplit + 1, #split.configNewArgs do got[#got + 1] = split.configNewArgs[i] end
+  check("a restore's six-resource reload is split into small yielding config_new messages",
+    #got == 3 and
+    table.concat(got, ",") == "DeviceList,ActivityList,FunctionList,MapList,AutomationConfig",
+    tostring(#got) .. " messages: " .. table.concat(got, " | "))
+
+  local restoreAll = newHarness()
+  restoreAll.step(1)
+  local beforeAll = #restoreAll.configNewArgs
+  restoreAll.fs[RELOAD_FLAG] = "all\n"
+  restoreAll.step(1)
+  local gotAll = {}
+  for i = beforeAll + 1, #restoreAll.configNewArgs do gotAll[#gotAll + 1] = restoreAll.configNewArgs[i] end
+  check("a restore's all on an already loaded hub is sent as named reloads, not one loadAll",
+    #gotAll == 3 and
+    table.concat(gotAll, ",") == "DeviceList,ActivityList,FunctionList,MapList,AutomationConfig",
+    tostring(#gotAll) .. " messages: " .. table.concat(gotAll, " | "))
+end
+
 -- Retained native Hue devices must initialize after the stock listener is ready.
 local HUE_CONFIG = '{"gateways":{"bridge":{"type":"hue","status":"ok"}}}'
 local function hueHarness(config)

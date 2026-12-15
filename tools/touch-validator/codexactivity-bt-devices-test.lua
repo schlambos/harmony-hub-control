@@ -165,7 +165,7 @@ package.preload["system"] = function()
     isMessageRegistered = function() return true end,
     sendMessage = function(name, args)
       if name == "config_new" then
-        hub.messages[#hub.messages + 1] = table.concat(args, ",")
+        hub.messages[#hub.messages + 1] = type(args) == "table" and table.concat(args, ",") or tostring(args)
         return hub.configNewResult
       end
       return true
@@ -345,7 +345,8 @@ end
 -- Adding a Bluetooth device -------------------------------------------------
 local added = commitBt({ webhook = "http://evil.example/steal", devices = { box() } })
 check("adds the device", added.ok and added.changed and added.added[1] == "Homatics Box", encodeJson(added))
-check("reloads DeviceList and ProtocolList", hub.messages[1] == "DeviceList,ProtocolList", hub.messages[1])
+check("reloads DeviceList (which reloads ProtocolList too)", hub.messages[1] == "DeviceList",
+  table.concat(hub.messages, " | "))
 local entry = entryBy("Melodious Bluetooth")
 local device = entry and entry.Device or {}
 check("the device is IP-only", device.Transport == 64)

@@ -46,9 +46,9 @@ local dns = {
   ["ntp2.example.com"] = "192.168.1.6",
 }
 local answering = {}                      -- ip -> true when its NTP server answers
-local lookups, queries, executes = {}, {}, {}
+local lookups, dnsQueries, queries, executes = {}, {}, {}, {}
 local tasks = {}
-local resolvConf = nil                    -- contents of /etc/resolv.conf
+local resolvConf = "nameserver 192.168.1.1\n" -- contents of /etc/resolv.conf
 local dnsError = nil                      -- what the resolver says for a name it can't answer
 local logged = {}                         -- every log.notice line, its arguments joined by spaces
 
@@ -129,11 +129,45 @@ package.preload["socket"] = function()
     end,
   })
   rawset(s, "udp", function()
-    local u = { peer = nil }
-    function u:settimeout() end
-    function u:setpeername(ip) self.peer = ip return 1 end
-    function u:send() queries[#queries + 1] = self.peer return 48 end
+    local u = { peer = nil, port = nil }
+    function u:settimeout(t) self.timeout = t end
+    function u:setpeername(ip, port) self.peer = ip self.port = port or 0 return 1 end
+    function u:send(data)
+      if self.port == 53 then
+        local labels, pos = {}, 13
+        while pos <= #data do
+          local b = string.byte(data, pos)
+          if b == 0 then break end
+          labels[#labels + 1] = string.sub(data, pos + 1, pos + b)
+          pos = pos + b + 1
+        end
+        self.sent = data
+        self.qname = table.concat(labels, ".")
+        dnsQueries[#dnsQueries + 1] = { server = self.peer, name = self.qname, timeout = self.timeout }
+        return #data
+      end
+      queries[#queries + 1] = self.peer
+      return 48
+    end
     function u:receive()
+      if self.port == 53 then
+        local id = string.byte(self.sent, 1) * 256 + string.byte(self.sent, 2)
+        local question = string.sub(self.sent, 13)
+        local function packet(rcode, ip)
+          local hdr = string.char(math.floor(id / 256), id % 256, 0x81, 0x80 + rcode,
+            0, 1, 0, (ip and 1 or 0), 0, 0, 0, 0)
+          if not ip then return hdr .. question end
+          local a, b, c, d = string.match(ip, "^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+          local rdata = string.char(tonumber(a), tonumber(b), tonumber(c), tonumber(d))
+          return hdr .. question .. string.char(0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4) .. rdata
+        end
+        if dns[self.qname] then return packet(0, dns[self.qname]) end
+        local e = tostring(dnsError or "host not found")
+        if e == "timeout" then return nil, "timeout" end
+        if string.find(e, "refus", 1, true) then return packet(5, nil) end
+        if string.find(e, "host not found", 1, true) then return packet(3, nil) end
+        return packet(2, nil)
+      end
       if not answering[self.peer] then return nil, "timeout" end
       local t = SERVER_TIME + NTP_EPOCH_OFFSET
       local b = {}
@@ -184,7 +218,12 @@ local function check(name, cond, detail)
 end
 
 local function reset()
-  lookups, queries, executes, logged = {}, {}, {}, {}
+  lookups, dnsQueries, queries, executes, logged = {}, {}, {}, {}, {}
+end
+local function dnsNames()
+  local out = {}
+  for i, q in ipairs(dnsQueries) do out[i] = q.name end
+  return out
 end
 local function logLine(needle)
   for _, line in ipairs(logged) do
@@ -221,7 +260,11 @@ end
 
 local slept = step()
 check("no setting: the public servers are asked, in order",
-  table.concat(lookups, ",") == "pool.ntp.org,time.google.com,time.cloudflare.com", table.concat(lookups, ","))
+  table.concat(dnsNames(), ",") == "pool.ntp.org,time.google.com,time.cloudflare.com", table.concat(dnsNames(), ","))
+check("clock sync uses our short UDP DNS query, not shared socket.dns.toip",
+  #lookups == 0 and #dnsQueries == 3 and dnsQueries[1].timeout == 1,
+  string.format("lookups=%d dnsQueries=%d timeout=%s", #lookups, #dnsQueries,
+    tostring(dnsQueries[1] and dnsQueries[1].timeout)))
 check("no setting: each public server gets a temporary host route", routeAdds() == 3, routeAdds())
 check("no setting: no answer leaves the clock alone", not clockSet())
 check("a failed sync waits in 30 s steps", slept == 30000, slept)
@@ -231,8 +274,9 @@ reset()
 ntpConf = "ntp.example.com\n"
 answering["192.168.1.5"] = true
 step()
-check("a changed setting is picked up after one step", lookups[1] == "ntp.example.com", lookups[1])
-check("set: only the configured server is asked", #lookups == 1 and #queries == 1, #lookups .. "/" .. #queries)
+check("a changed setting is picked up after one step", dnsQueries[1] and dnsQueries[1].name == "ntp.example.com",
+  dnsQueries[1] and dnsQueries[1].name)
+check("set: only the configured server is asked", #dnsQueries == 1 and #queries == 1, #dnsQueries .. "/" .. #queries)
 check("set: a LAN server is asked directly, with no route add", routeAdds() == 0, routeAdds())
 check("set: its answer sets the clock", clockSet())
 
@@ -241,11 +285,12 @@ check("set: its answer sets the clock", clockSet())
 reset()
 local steps = 0
 for _ = 1, 5 do step() steps = steps + 1 end
-check("after a good sync no server is asked while waiting", #lookups == 0 and #queries == 0, #lookups)
+check("after a good sync no server is asked while waiting", #dnsQueries == 0 and #queries == 0, #dnsQueries)
 ntpConf = "clock.example\n"
 answering["203.0.113.7"] = true
 step()
-check("a change during the 6-hour wait is picked up within a step", lookups[1] == "clock.example", lookups[1])
+check("a change during the 6-hour wait is picked up within a step",
+  dnsQueries[1] and dnsQueries[1].name == "clock.example", dnsQueries[1] and dnsQueries[1].name)
 check("a server off the hub's routes gets a temporary host route", routeAdds() == 1, routeAdds())
 
 -- Comments, blank lines, bad entries and the cap of 3.
@@ -254,7 +299,7 @@ answering = {}
 ntpConf = "# local first\n\nntp.example.com, ntp2.example.com\nbad;host\n-bad\n192.168.1.9 clock.example extra.example\n"
 step()
 check("parsing: comments, blanks and bad entries are skipped; at most 3 servers",
-  table.concat(lookups, ",") == "ntp.example.com,ntp2.example.com", table.concat(lookups, ","))
+  table.concat(dnsNames(), ",") == "ntp.example.com,ntp2.example.com", table.concat(dnsNames(), ","))
 check("parsing: an IPv4 address is asked without a DNS lookup",
   table.concat(queries, ",") == "192.168.1.5,192.168.1.6,192.168.1.9", table.concat(queries, ","))
 check("set: the public servers are never asked when servers are set", #queries == 3, #queries)
@@ -264,7 +309,7 @@ reset()
 ntpConf = "# nothing here\nbad;host\n"
 step()
 check("a file with no valid server falls back to the public servers",
-  table.concat(lookups, ",") == "pool.ntp.org,time.google.com,time.cloudflare.com", table.concat(lookups, ","))
+  table.concat(dnsNames(), ",") == "pool.ntp.org,time.google.com,time.cloudflare.com", table.concat(dnsNames(), ","))
 
 -- #551: what a failed sync says. The hub on 192.168.1.65, no default route.
 -- A new sync runs when the setting changes, so each case asks a new name.
@@ -289,6 +334,17 @@ check("a public resolver with no route to it: says so, naming it",
 name, all = syncFails("nameserver 192.168.1.1\n", "timeout")   -- on the Wi-Fi subnet: routed
 check("a routed resolver that doesn't answer: says timeout",
   logLine("cannot resolve " .. name .. ": the DNS server 192.168.1.1 did not answer (timeout)"), all)
+check("a routed resolver that doesn't answer gets one short UDP query",
+  #lookups == 0 and #dnsQueries == 1 and dnsQueries[1].server == "192.168.1.1" and
+  dnsQueries[1].timeout == 1,
+  string.format("lookups=%d dnsQueries=%d timeout=%s", #lookups, #dnsQueries,
+    tostring(dnsQueries[1] and dnsQueries[1].timeout)))
+
+name, all = syncFails("nameserver 8.8.8.8\n", "timeout")   -- unrouted, no default route
+check("an unrouted resolver is never looked up at all",
+  #lookups == 0 and #dnsQueries == 0 and
+  logLine("cannot resolve " .. name .. ": no route to the DNS server 8.8.8.8"),
+  string.format("lookups=%d dnsQueries=%d logs=%s", #lookups, #dnsQueries, all))
 
 name, all = syncFails("nameserver 192.168.1.1\n", "connection refused")
 check("a routed resolver that refuses: says refused",
@@ -311,11 +367,72 @@ table.remove(routeLines)
 
 -- Once the name resolves, the NTP query's own failures read plainly too.
 reset()
+resolvConf, dnsError = "nameserver 192.168.1.1\n", nil
 ntpConf = "clock.example\n"
 answering = {}
 step()
 check("an NTP server that doesn't answer: says timeout, with the name and address",
-  logLine("NTP server clock.example (203.0.113.7): no answer within 3 s (timeout)"), table.concat(logged, " | "))
+  logLine("NTP server clock.example (203.0.113.7): no answer within 2 s (timeout)"), table.concat(logged, " | "))
+
+-- Logitech's stock crashlog task deletes every crash log over its own cap of
+-- 20 in one non-yielding loop at 15 minutes (13-17 s watchdog stall in the
+-- VM). Our startup trim keeps that cap, removing one old file per yield.
+do
+  local lfsFiles = {}
+  for i = 1, 25 do
+    lfsFiles[string.format("/cache/crashlog-%025d.json", i)] = 1000 + i
+  end
+  lfsFiles[string.format("/cache/crashlog-%025d.json", 26)] = 1005.5
+  lfsFiles["/cache/keep-me.log"] = 1
+  package.loaded["lfs"] = nil
+  package.preload["lfs"] = function()
+    return {
+      dir = function(path)
+        assert(path == "/cache")
+        local names = {}
+        for pathName in pairs(lfsFiles) do
+          names[#names + 1] = string.match(pathName, "^/cache/(.*)$")
+        end
+        local i = 0
+        return function() i = i + 1 return names[i] end
+      end,
+      attributes = function(path)
+        if lfsFiles[path] ~= nil then
+          return { mode = "file", modification = lfsFiles[path] }
+        end
+        return nil
+      end,
+    }
+  end
+  local trimTask = tasks["codex crashlog trim"]
+  check("clock sync starts a yielding crash-log trim task", type(trimTask) == "function")
+  if type(trimTask) == "function" then
+    local removed, removedPaths = 0, {}
+    local osModule = package.loaded["os"]
+    local savedRemove = osModule.remove
+    osModule.remove = function(path)
+      removed = removed + 1
+      removedPaths[#removedPaths + 1] = path
+      return true
+    end
+    local trimCo = coroutine.create(trimTask)
+    local yields = 0
+    while coroutine.status(trimCo) ~= "dead" do
+      local ok, why = coroutine.resume(trimCo)
+      assert(ok, why)
+      if coroutine.status(trimCo) ~= "dead" then yields = yields + 1 end
+    end
+    osModule.remove = savedRemove
+    local expected = {}
+    for _, n in ipairs({1, 2, 3, 4, 5, 26}) do
+      expected[#expected + 1] = string.format("/cache/crashlog-%025d.json", n)
+    end
+    check("crash-log trim removes only the 6 oldest crash logs",
+      removed == 6 and table.concat(removedPaths, "|") == table.concat(expected, "|"),
+      table.concat(removedPaths, "|"))
+    check("crash-log trim yields between deletions", yields == 6, tostring(yields))
+  end
+end
 
 print(string.format("%d/%d checks passed", count - failures, count))
 io.open = realOpen

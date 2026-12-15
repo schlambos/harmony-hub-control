@@ -82,6 +82,8 @@ local timeSync = {
   NTP_SERVERS_CONF = "/data/codex/ntp_servers.conf",
   NTP_SERVERS_MAX = 3,
   NTP_WAIT_STEP_SECONDS = 30,
+  DNS_TIMEOUT_SECONDS = 1,
+  NTP_TIMEOUT_SECONDS = 2,
   NTP_EPOCH_OFFSET = 2208988800, -- seconds from 1900 (NTP) to 1970 (Unix)
   NTP_MIN_VALID = 1767225600, -- 2026-01-01; anything older is a bad reply
   NTP_RESYNC_SECONDS = 6 * 60 * 60,
@@ -606,19 +608,25 @@ local function installNetworkAttributeOverride()
 end
 
 local function ifaceAddr(dev)
-  if addrByLabel[dev] then
-    return addrByLabel[dev]
+  local cached = addrByLabel[dev]
+  if cached ~= nil then
+    return cached or nil
   end
   -- An address no netlink event has reported since this script started.
   local p = io.popen("ifconfig " .. dev .. " 2>/dev/null")
   if not p then
+    addrByLabel[dev] = false
     return nil
   end
   local out = p:read("*a") or ""
   p:close()
   -- Kept until a netlink event for it says otherwise: no fork every pass.
-  addrByLabel[dev] = string.match(out, "inet addr:(%d+%.%d+%.%d+%.%d+)")
-  return addrByLabel[dev]
+  -- A failed lookup (for example ath0 absent on a hub with no Wi-Fi) is
+  -- cached too; otherwise the 5 s advertise task forks ifconfig forever and
+  -- each failed run writes a crash log to /cache.
+  local addr = string.match(out, "inet addr:(%d+%.%d+%.%d+%.%d+)")
+  addrByLabel[dev] = addr or false
+  return addr
 end
 
 local function ssdpJoin(ip)
@@ -822,7 +830,7 @@ function timeSync.ntpQuery(ip)
   if not udp then
     return nil, "no udp socket"
   end
-  udp:settimeout(3)
+  udp:settimeout(timeSync.NTP_TIMEOUT_SECONDS)
   local ok, err = udp:setpeername(ip, 123)
   if not ok then
     udp:close()
@@ -874,6 +882,164 @@ function timeSync.ntpQueryRouted(ip)
   local seconds, err = timeSync.ntpQuery(ip)
   os.execute("route del " .. route .. " >/dev/null 2>&1")
   return seconds, err
+end
+
+-- Resolve one IPv4 name with a short-timeout UDP query of our own.
+-- Stock works/socket.lua's socket.dns.toip starts a luaworksdns child with
+-- vfork and waits for its exec: under load that holds the whole Lua engine
+-- (and the watchdog task) for seconds per lookup, and our clock sync did it
+-- for three public names every retry. UDP through socket.udp yields to the
+-- scheduler like any other socket read, so the engine stays responsive and
+-- each resolver attempt is bounded to DNS_TIMEOUT_SECONDS.
+function timeSync.dnsBuildQuery(host, id)
+  local labels = {}
+  local start = 1
+  while true do
+    local dot = string.find(host, ".", start, true)
+    local label
+    if dot then
+      label = string.sub(host, start, dot - 1)
+      start = dot + 1
+    else
+      label = string.sub(host, start)
+    end
+    if label == "" or #label > 63 then
+      return nil
+    end
+    labels[#labels + 1] = string.char(#label) .. label
+    if not dot then
+      break
+    end
+  end
+  if #labels == 0 or #host > 253 then
+    return nil
+  end
+  return string.char(math.floor(id / 256), id % 256, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0) ..
+    table.concat(labels) .. string.char(0, 0, 1, 0, 1)
+end
+
+function timeSync.dnsSkipName(msg, pos)
+  local n = #msg
+  local steps = 0
+  while pos <= n do
+    local b = string.byte(msg, pos)
+    if b == 0 then
+      return pos + 1
+    end
+    if b >= 192 then
+      if pos + 1 > n then
+        return nil
+      end
+      return pos + 2
+    end
+    if b >= 64 then
+      return nil
+    end
+    pos = pos + b + 1
+    steps = steps + 1
+    if steps > 128 then
+      return nil
+    end
+  end
+  return nil
+end
+
+function timeSync.dnsQuery(server, host, id)
+  local packet = timeSync.dnsBuildQuery(host, id)
+  if not packet then
+    return nil, "invalid name"
+  end
+  local udp = socket.udp()
+  if not udp then
+    return nil, "no udp socket"
+  end
+  udp:settimeout(timeSync.DNS_TIMEOUT_SECONDS)
+  local ok, err = udp:setpeername(server, 53)
+  if not ok then
+    udp:close()
+    return nil, err
+  end
+  udp:send(packet)
+  local reply, replyErr = udp:receive()
+  udp:close()
+  if not reply then
+    return nil, replyErr or "no reply"
+  end
+  if #reply < 12 then
+    return nil, "short reply"
+  end
+  local rid = string.byte(reply, 1) * 256 + string.byte(reply, 2)
+  if rid ~= id then
+    return nil, "bad reply"
+  end
+  local rcode = string.byte(reply, 4) % 16
+  if rcode == 3 then
+    return nil, "host not found"
+  elseif rcode == 5 then
+    return nil, "connection refused"
+  elseif rcode == 2 then
+    return nil, "server failure"
+  elseif rcode ~= 0 then
+    return nil, "dns error " .. tostring(rcode)
+  end
+  local qd = string.byte(reply, 5) * 256 + string.byte(reply, 6)
+  local an = string.byte(reply, 7) * 256 + string.byte(reply, 8)
+  local pos = 13
+  for _ = 1, qd do
+    pos = timeSync.dnsSkipName(reply, pos)
+    if not pos then
+      return nil, "bad reply"
+    end
+    pos = pos + 4
+  end
+  for _ = 1, an do
+    pos = timeSync.dnsSkipName(reply, pos)
+    if not pos or pos + 9 > #reply then
+      return nil, "bad reply"
+    end
+    local rtype = string.byte(reply, pos) * 256 + string.byte(reply, pos + 1)
+    local rclass = string.byte(reply, pos + 2) * 256 + string.byte(reply, pos + 3)
+    local rdlen = string.byte(reply, pos + 8) * 256 + string.byte(reply, pos + 9)
+    pos = pos + 10
+    if pos + rdlen - 1 > #reply then
+      return nil, "bad reply"
+    end
+    if rtype == 1 and rclass == 1 and rdlen == 4 then
+      return string.format("%d.%d.%d.%d", string.byte(reply, pos),
+        string.byte(reply, pos + 1), string.byte(reply, pos + 2), string.byte(reply, pos + 3))
+    end
+    pos = pos + rdlen
+  end
+  return nil, "host not found"
+end
+
+function timeSync.resolveIpv4(host)
+  if timeSync.isIpv4(host) then
+    return host
+  end
+  local servers = timeSync.wording.resolvers()
+  if #servers == 0 then
+    return nil, "no dns server"
+  end
+  local haveDefault = timeSync.hasDefaultRoute()
+  local reachable = false
+  local lastErr
+  local id = math.random(0, 65535)
+  for _, server in ipairs(servers) do
+    if haveDefault or timeSync.hasRouteTo(server) then
+      reachable = true
+      id = (id % 65535) + 1
+      local ip, err = timeSync.dnsQuery(server, host, id)
+      if ip then
+        return ip
+      end
+      lastErr = err
+    end
+  end
+  if not reachable then
+    return nil, "no route"
+  end
+  return nil, lastErr or "timeout"
 end
 
 -- The nameservers in resolv.conf (the libc resolver reads the first three).
@@ -929,7 +1095,7 @@ end
 function timeSync.wording.ntp(err)
   local text = tostring(err)
   if text == "timeout" then
-    return "no answer within 3 s (timeout)"
+    return "no answer within " .. tostring(timeSync.NTP_TIMEOUT_SECONDS) .. " s (timeout)"
   end
   if text == "no saved gateway" then
     return "no route to it (" .. text .. ")"
@@ -946,7 +1112,7 @@ function timeSync.syncClockOnce()
     if timeSync.isIpv4(server) then
       ip = server
     else
-      ip, dnsErr = socket.dns.toip(server, 10000)
+      ip, dnsErr = timeSync.resolveIpv4(server)
     end
     if timeSync.isIpv4(ip) then
       local seconds, err = timeSync.ntpQueryRouted(ip)
@@ -1016,10 +1182,75 @@ function timeSync.startTimezoneWatch()
   end)
 end
 
+-- Stock tasks/crashlog/main.lua sleeps 15 minutes and then deletes every
+-- crash log above its own cap of 20 in one non-yielding loop: 139 files on a
+-- 32 MB hub held the watchdog task off for 12 s (ages 8..17). We do not
+-- patch that loop; keep /cache within the same 20-file cap ourselves, one
+-- delete per tick, so its pass has nothing to delete. Only the stock
+-- crashlog-*.json files are touched (oldest first); everything else in
+-- /cache is left alone.
+function timeSync.trimCrashlogs()
+  local okLfs, lfs = pcall(require, "lfs")
+  if not okLfs or type(lfs) ~= "table" or type(lfs.dir) ~= "function" then
+    return
+  end
+  local dir = "/cache"
+  local okDir, iter, state, first = pcall(lfs.dir, dir)
+  if not okDir or type(iter) ~= "function" then
+    return
+  end
+  local files = {}
+  for name in iter, state, first do
+    if type(name) == "string" and string.find(name, "crashlog%-") then
+      local okAttr, attr = pcall(lfs.attributes, dir .. "/" .. name)
+      if okAttr and type(attr) == "table" and attr.mode == "file" then
+        files[#files + 1] = {name = name, mod = tonumber(attr.modification) or 0}
+      end
+    end
+  end
+  if #files <= 20 then
+    return
+  end
+  table.sort(files, function(a, b)
+    if a.mod == b.mod then
+      return a.name < b.name
+    end
+    return a.mod < b.mod
+  end)
+  local removed = 0
+  for i = 1, #files - 20 do
+    if os.remove(dir .. "/" .. files[i].name) then
+      removed = removed + 1
+    end
+    if type(system.tiggleWatchDog) == "function" then
+      pcall(system.tiggleWatchDog)
+    end
+    if type(system.sleep) == "function" then
+      system.sleep(100)
+    end
+  end
+  if removed > 0 then
+    log.notice("codex trimmed", removed, "old crash logs")
+  end
+end
+
+function timeSync.startCrashlogTrim()
+  if timeSync.trimTask and system.taskStatus(timeSync.trimTask) ~= "dead" then
+    return
+  end
+  timeSync.trimTask = system.addTask("codex crashlog trim", function()
+    local ok, err = pcall(timeSync.trimCrashlogs)
+    if not ok then
+      log.notice("codex crashlog trim failed:", tostring(err))
+    end
+  end)
+end
+
 function timeSync.start()
   if timeSync.task and system.taskStatus(timeSync.task) ~= "dead" then
     return
   end
+  timeSync.startCrashlogTrim()
   -- Waits in steps, so servers saved in System are asked within a step
   -- instead of after the next 6-hour resync or 15-minute retry.
   local function waitOrConfChange(seconds, key)
@@ -3572,7 +3803,12 @@ local function handleEvent(event)
       log.notice("discovery: starting task")
       discovery = system.loadTask("tasks/connectserver/transport/discovery.lua")
     end
-    if not ssdpDiscovery and event.label ~= "lo" then
+    -- Stock ssdpdiscovery binds the multicast group on every non-lo
+    -- interface; on one that is not the LAN (in the VM, eth0 alongside no
+    -- ath0) it logs a CRASHLOG error every 10 s, filling /cache with crash
+    -- logs the stock crashlog task later deletes in one long non-yielding
+    -- loop (13 s watchdog stall at 15 min). Start it only on the LAN.
+    if not ssdpDiscovery and event.label ~= "lo" and event.label == lanDev() then
       log.notice("ssdpDiscovery: starting task")
       ssdpDiscovery = system.loadTask("tasks/connectserver/transport/ssdpdiscovery.lua")
     end
