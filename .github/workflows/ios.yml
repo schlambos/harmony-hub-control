@@ -228,7 +228,7 @@ jobs:
   retry:
     name: Retry if the Mac runner was not given
     needs: ipa
-    if: ${{ always() && needs.ipa.result == 'cancelled' }}
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -241,12 +241,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+          IPA_RESULT: ${{ needs.ipa.result }}
           RETRY_COUNT: ${{ inputs.retry || '0' }}
           MAX_RETRIES: "8"
           DISPATCH_REF: ${{ github.head_ref || github.ref_name }}
           EXPECTED_SHA: ${{ inputs.expected_sha || github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
+          echo "IPA job result: ${IPA_RESULT}"
+          if [ "$IPA_RESULT" != "cancelled" ]; then
+            echo "The IPA job did not end cancelled; nothing to retry."
+            exit 0
+          fi
           if ! [[ "$RETRY_COUNT" =~ ^[0-9]+$ ]]; then
             echo "::error::Invalid retry counter: $RETRY_COUNT"
             exit 1
