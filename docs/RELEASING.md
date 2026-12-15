@@ -85,8 +85,16 @@ APK's own versionCode, and the rc2 APK's file name.
      archive `Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip` (its origin and
      pinned SHA-256 are in `third_party/linux-2.6.31-harmony/README.md`), so
      the complete corresponding kernel source is attached beside the binary;
-   - `melodious-ios-<v>.ipa`, built on macOS with Xcode via
-     `./ios/build-ipa.sh` (unsigned sideload IPA; see [IOS_APP.md](IOS_APP.md));
+   - `melodious-ios-<v>.ipa` (unsigned sideload IPA; see
+     [IOS_APP.md](IOS_APP.md)), from the `melodious-ios` artifact of the
+     `iOS (IPA)` workflow run on the release commit. Start it by hand on the
+     merged release commit (`gh workflow run ios.yml --ref main`, then check
+     the run's head SHA is the release commit). It builds on a GitHub-hosted
+     Mac runner, so the owner's Mac needs no Xcode. Check the IPA against
+     the artifact's `SHA256SUMS-ios.txt` (`shasum -a 256 -c`), confirm the
+     run's log prints `Version inside the IPA` equal to `<v>`, then leave
+     that sums file out of the folder. The other way is a local Xcode build
+     on a Mac with `./ios/build-ipa.sh`;
    - `dropbearmulti`: copy `payload/bin/dropbearmulti` (the pinned build,
      `build/pins/dropbearmulti`) into the folder unchanged. Do not rebuild it
      for the release; `release.py` checks its SHA-256 and size against the pin.

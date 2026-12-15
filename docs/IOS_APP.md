@@ -120,11 +120,11 @@ If you have a Mac with Xcode, you can build, sign with a free Apple ID, and inst
 
 ## 5. Building the unsigned IPA and running tests from source
 
-> **Note on CI:** As documented in [CI.md](CI.md), GitHub's hosted macOS runners are not used in this repository because of queue times. There is no GitHub Actions CI job for iOS; `melodious-ios-2.5.0.ipa` is built locally on a Mac with Xcode.
+> **Note on CI:** the [`iOS (IPA)` workflow](../.github/workflows/ios.yml) builds the unsigned IPA and runs the unit tests on a GitHub-hosted Mac runner (`xcode-27`, Xcode 27.2). It runs on pull requests that touch `ios/` and when started by hand. The release IPA is that workflow's `melodious-ios` artifact on the release commit, next to its `SHA256SUMS-ios.txt` ([RELEASING.md](RELEASING.md)). You do not need a Mac to get the IPA, only to build it yourself.
 
 ### Build the unsigned release IPA
 
-Building the IPA requires a Mac with a full installation of Xcode (Command Line Tools alone do not include the iOS SDK and `./ios/build-ipa.sh` will refuse to build without Xcode):
+To build it yourself, you need a Mac with a full installation of Xcode (Command Line Tools alone do not include the iOS SDK and `./ios/build-ipa.sh` will refuse to build without Xcode):
 
 ```bash
 ./ios/build-ipa.sh
