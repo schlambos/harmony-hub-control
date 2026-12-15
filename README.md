@@ -52,45 +52,42 @@ Then open `http://<hub-ip>:8080/` on your phone or computer.
 
 ## What it does
 
-<table>
-<tr><th width="50%">Harmony</th><th width="50%">Home Assistant</th></tr>
-<tr><td valign="top">
+**Your hub, no Logitech needed**
 
-- **Set up a hub with no Logitech at all:** the Setup Wizard provisions a new or reset hub
-  locally, roots it and installs Melodious. No account, no app, no cloud
-  ([SETUP_GUIDE.md](docs/SETUP_GUIDE.md)).
-- **Two remotes with screens at once:** a Touch and a 950, or two Ultimates, on one hub and kept in
-  sync ([TWO_SCREEN_REMOTES.md](docs/TWO_SCREEN_REMOTES.md)).
-- **Runs offline:** Logitech's cloud is blocked and every paired remote syncs from the hub.
-- **Your remote, your way:** any command on any button or gesture, screen buttons and sequences,
-  Home Control buttons on the Companion, 950 and Elite, and your own backgrounds on screen
-  remotes ([HOME_CONTROL_BUTTONS.md](docs/HOME_CONTROL_BUTTONS.md),
-  [REMOTE_BACKGROUNDS.md](docs/REMOTE_BACKGROUNDS.md)).
-- **Devices and codes:** the Logitech catalog (it needs Logitech's servers to be up), IRDB,
-  Flipper and Pronto imports, or learn from the original remote, which needs nothing from
-  Logitech.
-- **Activities:** a setup wizard that handles power order and inputs for you.
-- **Network TVs and Bluetooth:** Android and Google TV over the network
-  ([ANDROID_TV.md](docs/ANDROID_TV.md)), LG webOS TVs (experimental,
-  [WEBOS_TV.md](docs/WEBOS_TV.md)), and the hub as a Bluetooth keyboard with saved scripts
-  ([BLUETOOTH_KEYBOARD.md](docs/BLUETOOTH_KEYBOARD.md)).
-- **Apps:** the hub's web app, Android, iPhone and iPad (experimental), and a desktop app for
-  macOS, Windows and Linux.
+- Set up a new or reset hub with no Logitech account ([setup guide](docs/SETUP_GUIDE.md)).
+- Runs fully offline, with Logitech's cloud blocked.
+- Backs up your setup before every save, and the Backup page downloads a full copy.
 
-</td><td valign="top">
+**Remotes**
 
-- **Control HA from Harmony:** whole HA devices or single entities become hub devices for
-  activities and buttons.
-- **Control Harmony from HA:** the hub is a `remote` entity, and every press can trigger an
-  automation.
-- **Mirror hub devices into HA:** IR, Bluetooth and network devices as switches, selectors and
-  buttons.
-- **Live state and smart startup:** power, input and volume shown in the apps, and no redundant
-  power or input commands.
-- Setup and details: **[HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md)**.
+- Any command on any button or gesture, plus screen buttons and sequences ([activities guide](docs/ACTIVITIES_GUIDE.md)).
+- Home Control buttons on the Companion, 950 and Elite ([Home Control buttons](docs/HOME_CONTROL_BUTTONS.md)).
+- Two remotes with screens on one hub ([two remotes with screens](docs/TWO_SCREEN_REMOTES.md)).
+- More than one remote of the same model, for remotes without screens (experimental, [multiple remotes](docs/MULTI_REMOTE.md)).
+- Your own backgrounds on remotes with screens ([remote backgrounds](docs/REMOTE_BACKGROUNDS.md)).
 
-</td></tr>
-</table>
+**Devices and activities**
+
+- Codes from the Logitech catalog (while Logitech's servers are up), IRDB, Flipper or Pronto, or learned from the original remote ([devices and codes guide](docs/DEVICES_AND_CODES_GUIDE.md)).
+- Activities that handle power order and inputs for you ([activities guide](docs/ACTIVITIES_GUIDE.md)).
+
+**Beyond infrared**
+
+- Android and Google TV over the network ([Android TV](docs/ANDROID_TV.md)).
+- LG webOS TVs over the network (experimental, [LG webOS](docs/WEBOS_TV.md)).
+- The hub as a Bluetooth keyboard, with saved scripts ([Bluetooth keyboard](docs/BLUETOOTH_KEYBOARD.md)).
+- Wake a Nintendo Switch 2 ([Switch 2 wake](docs/SWITCH2_WAKE.md)).
+- A wired network through a USB Ethernet adapter (experimental, [USB Ethernet](docs/USB_ETHERNET.md)).
+
+**Smart home**
+
+- Home Assistant both ways: control HA devices from Harmony, control the hub from HA, and see hub devices in HA ([Home Assistant](docs/HOME_ASSISTANT.md)).
+- Live power, input and volume state from HA, so activities skip commands that aren't needed ([smart startup](docs/HOME_ASSISTANT.md#redundant-commands-are-skipped-smart-startup)).
+- MQTT and a local HTTP API ([API](docs/API.md)).
+
+**Apps**
+
+- The hub's own web app, Android, iPhone and iPad (experimental), and a desktop app for macOS, Windows and Linux ([the apps](#the-apps)).
 
 How the pieces fit, and how presses and gestures are timed: [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
