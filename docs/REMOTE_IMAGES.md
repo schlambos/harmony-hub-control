@@ -95,6 +95,19 @@ The Android app has the same editor: **Activities → ⋮ → Favorite channels*
 - **Logos are only uploaded.** There are no built-in symbols for channels.
   Logos Logitech's app set up stay as they are until you replace them, and
   can be synced from Logitech (below).
+- **Roku pictures come from the Roku.** A Roku favorite's tile picture is
+  the app's own icon, which the stick itself serves; Logitech never held
+  these, so syncing them from Logitech could only fail. The hub lists each
+  Roku app's icon at the stick's own address (the address the hub already
+  knows for that Roku from its usual device scan), and the desktop app
+  fetches it from the stick and stores it on the hub under the name the
+  favorite asks for. A Roku favorite with no picture recorded yet is stored
+  as `ci_roku<app id>` and gets that name recorded on it, so the remote
+  asks for it from then on. If the hub has not seen the Roku since it
+  started (it was off), turn the Roku on once and let the hub find it,
+  then sync again. A Roku icon that isn't a PNG (sticks also serve JPEG
+  and WebP icons) is changed to a PNG by the desktop app; when it cannot,
+  the sync says so for that favorite instead of storing anything.
 - **How a Roku list is edited.** The stock remote edits which apps
   (or Sonos/HEOS favorites) are shown and their order, in
   `ContentUser.preferences[deviceId][service].stations`; it does not
@@ -165,10 +178,15 @@ syncs them for it:
   the activities or favorites changes.
 - **What isn't.** The app only downloads Logitech activity icons
   (`https://*.myharmony.com/Activity/<name>.png`) and channel logos (from
-  the logo address in the hub's discovery data).
+  the logo address in the hub's discovery data), plus Roku app icons from
+  the Roku itself (`http://<that Roku's address>:8060/query/icon/<app id>`,
+  only at the address the hub listed for that Roku).
 - **Images that are gone.** An image Logitech no longer has is reported
   and skipped; the rest are still synced. Give such an activity a new icon
-  in the editor.
+  in the editor. A Roku icon that can't be fetched (the stick is off, the
+  app was removed from the stick, or the stick refuses network control) is
+  reported with the favorite's name and the reason, and the rest are still
+  synced.
 - **Right after a hub restart** the row can stay on "Checking…" for up to
   two minutes, until the hub has finished starting. Normally it takes under
   a second.
@@ -219,11 +237,16 @@ step 2.
 - **Which images are needed.** The hub works the list out from its own
   data: every activity's `ImageKey` and every favorite in a `CD_*` resource.
   No remote has to sync first, and a remote added later gets the same
-  images.
+  images. A `RokuApps` favorite is listed with its stick's icon address
+  instead of a Logitech one (`rokuAddress` names the stick), because its
+  picture is the Roku app's own icon; the hub takes that address from the
+  same scan results the stock Roku handling uses.
 - **Storing images.** `codexactivity` stores them:
   - `CommitRemoteImages` takes images for names on that list only, as
     PNGs up to 512x512 and 512 KB, then publishes one revision so the remotes
-    sync again, and fetch the images.
+    sync again, and fetch the images. Storing a Roku picture recorded as
+    `ci_roku<app id>` also writes `roku<app id>.png` into that favorite, so
+    the remote asks for the stored picture.
   - `CommitActivityIcon` stores a new 70x70 icon and its 38x38 thumbnail
     under a fresh `<account id>_<uuid>` name. The activity editor puts
     `Activity/<name>.png` in the activity's `ImageKey` with its next save.
@@ -273,7 +296,10 @@ step 2.
     crash log on the hub.
 - **The hub never fetches an image from the internet.** Syncing images
   that only existed in Logitech's cloud is done by the desktop app, which
-  downloads them and sends them to the hub.
+  downloads them and sends them to the hub. Roku app icons are the same:
+  the desktop app fetches them from the stick on your network (changing a
+  JPEG or WebP icon to the PNG the hub stores, when it can) and sends
+  them to the hub.
 
 The API is in [API.md](API.md#remote-images-activity-icons-and-favorite-logos)
 and [API.md](API.md#favorite-channels).
