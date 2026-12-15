@@ -1,0 +1,180 @@
+# Melodious for iOS: build the unsigned sideload IPA on a GitHub-hosted Mac
+# runner and run the app's unit tests there, so a release doesn't need Xcode
+# on the owner's Mac. The IPA is kept as a workflow artifact with a SHA-256
+# file beside it. Nothing is signed or published. No hub, no secrets, no
+# Apple account.
+#
+# Runner: `xcode-27` is GitHub's Apple-silicon macOS image that ships Xcode 27
+# (https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md).
+# Xcode 27.2 is the toolchain docs/IOS_APP.md says the app was verified with.
+name: iOS (IPA)
+
+on:
+  pull_request:
+    paths:
+      - ios/**
+      - .github/workflows/ios.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Pinned: the job fails if this Xcode is not on the runner image.
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+  XCODE_VERSION: "27.2"
+
+jobs:
+  ipa:
+    name: Build the unsigned IPA
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Xcode and SDK in use
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! xcodebuild -version | head -n1 | grep -qx "Xcode ${XCODE_VERSION}"; then
+            echo "::error::Expected Xcode ${XCODE_VERSION}, got: $(xcodebuild -version | head -n1)"
+            exit 1
+          fi
+
+      - name: Build the IPA
+        run: |
+          set -euo pipefail
+          version="$(/usr/libexec/PlistBuddy -c 'Print :MelodiousReleaseVersion' ios/Melodious/Melodious/Info.plist)"
+          echo "MELODIOUS_VERSION=${version}" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ipa"
+          ./ios/build-ipa.sh --output "$RUNNER_TEMP/ipa/melodious-ios-${version}.ipa"
+
+      - name: Check what was built
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ipa"
+          ipa="melodious-ios-${MELODIOUS_VERSION}.ipa"
+          test -f "$ipa"
+
+          check="$(mktemp -d)"
+          unzip -q "$ipa" -d "$check"
+          app="$check/Payload/Melodious.app"
+          test -d "$app"
+          test -x "$app/Melodious"
+
+          # The version inside the app is the version in the file name.
+          inside="$(/usr/libexec/PlistBuddy -c 'Print :MelodiousReleaseVersion' "$app/Info.plist")"
+          echo "Version inside the IPA (MelodiousReleaseVersion): ${inside}"
+          echo "CFBundleShortVersionString: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")"
+          echo "CFBundleIdentifier:         $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")"
+          if [ "$inside" != "$MELODIOUS_VERSION" ]; then
+            echo "::error::The IPA says ${inside}; the file name says ${MELODIOUS_VERSION}"
+            exit 1
+          fi
+
+          # Unsigned: no identity signature, no provisioning profile. On
+          # arm64 the linker may stamp an ad-hoc "linker-signed" signature on
+          # the executable; that carries no identity and sideloaders re-sign
+          # the app anyway. A real signing identity (an Authority line) fails.
+          for leftover in _CodeSignature embedded.mobileprovision; do
+            if [ -e "$app/$leftover" ]; then
+              echo "::error::The IPA contains $leftover"
+              exit 1
+            fi
+          done
+          sig="$(codesign -dvv "$app/Melodious" 2>&1 || true)"
+          echo "codesign -dvv Payload/Melodious.app/Melodious:"
+          echo "$sig" | sed 's/^/  /'
+          if echo "$sig" | grep -q '^Authority='; then
+            echo "::error::The executable carries a signing identity"
+            exit 1
+          fi
+          lipo -info "$app/Melodious"
+
+          shasum -a 256 "$ipa" > SHA256SUMS-ios.txt
+          shasum -a 256 -c SHA256SUMS-ios.txt
+          size="$(stat -f %z "$ipa")"
+          sha="$(cut -d' ' -f1 SHA256SUMS-ios.txt)"
+          echo "File:    ${ipa}"
+          echo "Size:    ${size} bytes"
+          echo "SHA-256: ${sha}"
+          {
+            echo "### iOS IPA"
+            echo ""
+            echo "| | |"
+            echo "|-|-|"
+            echo "| File | \`${ipa}\` |"
+            echo "| Version inside | \`${inside}\` |"
+            echo "| Size | ${size} bytes |"
+            echo "| SHA-256 | \`${sha}\` |"
+            echo "| Xcode | $(xcodebuild -version | tr '\n' ' ') |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: melodious-ios
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/ipa/melodious-ios-*.ipa
+            ${{ runner.temp }}/ipa/SHA256SUMS-ios.txt
+          if-no-files-found: error
+
+  tests:
+    name: Unit tests on an iPad simulator
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Xcode and simulators in use
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun simctl list devices available | grep -i "ipad pro 11-inch (m5)" || true
+
+      - name: Run the XCTest suite
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project ios/Melodious/Melodious.xcodeproj \
+            -scheme Melodious \
+            -destination 'platform=iOS Simulator,name=iPad Pro 11-inch (M5),OS=27.2' \
+            -resultBundlePath "$RUNNER_TEMP/MelodiousTests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$RUNNER_TEMP/xcodebuild-test.log"
+
+      - name: Test counts
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/xcodebuild-test.log"
+          if [ ! -f "$log" ]; then
+            echo "No test log: the test step did not start."
+            exit 0
+          fi
+          echo "Executed lines:"
+          grep -E "Executed [0-9]+ tests?, with" "$log" || echo "  (none)"
+          echo "Failed test cases:"
+          grep -E "Test Case .* failed|error: -\[" "$log" || echo "  (none)"
+          if [ -d "$RUNNER_TEMP/MelodiousTests.xcresult" ]; then
+            xcrun xcresulttool get test-results summary \
+              --path "$RUNNER_TEMP/MelodiousTests.xcresult" --compact || true
+          fi
+
+      - name: Keep the test log and results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: melodious-ios-test-results
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/xcodebuild-test.log
+            ${{ runner.temp }}/MelodiousTests.xcresult
+          if-no-files-found: ignore
