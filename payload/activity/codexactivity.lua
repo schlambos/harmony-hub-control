@@ -357,21 +357,23 @@ local remoteImages = {}
 --   files: when the helper comes back the worker asks for one full load.
 --   The busy state has a hard end. A reload the worker gave up on gets
 --   stuckMs more to come back. After that the engine is not coming back
---   from it (measured in the 32 MB virtual hub: inside its reload the engine
---   waits for Logitech's hal task to answer a request of its own, and when
---   another request reaches that task while it waits, the answer never
---   comes; the engine's main task stays parked until the hub restarts, and
---   no message of ours releases it). From then on every change gets one
---   answer that says what happened and that the hub has to be restarted,
---   and /api/config-ready says the same (reason "reload-stuck"): never
---   "try again in a minute" again.
---   What wedges the hal task is two requests in it at once. This worker's
---   own hal requests never sit beside a reload: none is sent while one is
---   being asked for or waited for, and a reload is not asked for while one
---   of ours is still out (it gets a moment to finish first). Requests of
---   Logitech's own tasks (the Hue plugin asking for Wi-Fi status while its
---   bridge is unreachable, every 30 s) cannot be kept away, which is why
---   the limit is needed.
+--   from it (measured in the 32 MB virtual hub, six times: inside its reload
+--   the engine's main task waits for Logitech's hal task to answer a
+--   request of its own, rf.info; each time, another task's request reached
+--   that hal task within milliseconds of the engine's, and from then on the
+--   hal task logged "HAL connection retry" once a second and answered
+--   nobody. The engine process stays alive and idle and its main task stays
+--   parked until the hub restarts; nothing of ours released it). From then
+--   on every change gets one answer that says what happened and that the
+--   hub has to be restarted, and /api/config-ready says the same (reason
+--   "reload-stuck"): never "try again in a minute" again.
+--   Which requests those were differs: the stock Hue plugin's, asking for
+--   Wi-Fi status while its bridge is unreachable, every 30 s from several
+--   of its tasks; and others of Logitech's once the Hue gateway is gone.
+--   None of them can be kept away from inside this worker. So this worker's
+--   own hal requests are the ones it keeps clear of a reload: none is sent
+--   while one is being asked for or waited for, and a reload is not asked
+--   for while one of ours is still out (it gets a moment to finish first).
 local engineReload = {
   -- Longer than any reload measured on a hub, shorter than codex_webui's
   -- 120 s for the whole transaction with the save and the rollback around it.
