@@ -128,7 +128,7 @@ web app adds or pairs one, with no restart.
 | Program | When it runs | Idle RSS | What it is |
 | --- | --- | ---: | --- |
 | `offline_egress_guard.sh monitor` | Always | 852 kB | The cloud blocker's route guard, with `init.sh`'s respawn shell and its `sleep 2` |
-| `recovery_ap.sh monitor` | Always | 628 kB | Watches the reset button for Wi-Fi recovery, with its `sleep 1`. Every five minutes it also runs the flash breadcrumb's flush |
+| `recovery_ap.sh monitor` | Always | 628 kB | Watches the reset button for Wi-Fi recovery, with its `sleep 1`. Every five minutes it also runs the flash breadcrumb's flush, and every five seconds it checks that `codex_webui` is still running (see below) |
 | `codex_webui` | Always | 300 kB | The web UI and API, with its Touch sync probe child |
 | `dropbear` | Always | 208 kB | SSH: every install and update arrives over it |
 | `androidtv_service.sh` with `codex_androidtv` | Only with an Android or Google TV | About 580 to 650 kB | Network TV control. The setup has one when `/data/codex/androidtv/tvs.tsv` lists a paired TV or `DeviceList.json` has a `melodious-androidtv-*` device |
@@ -168,6 +168,19 @@ Logitech's and not Melodious's to gate.
 `codex_breadcrumb.sh flush` every 300 passes. The flush itself is unchanged, including the 32 KB
 cap and its fail-closed rule (#575); `init.sh` starts the breadcrumb's own loop only when the
 recovery monitor is not there. The cloud blocker's guard and its respawn shell are untouched.
+
+**If the web server dies, it comes back.** Nothing restarted `codex_webui` before: on a 32 MB hub
+the kernel can kill it when memory runs short, and the hub's whole interface then stayed down
+until a power cycle. The same recovery monitor now checks every five passes (about five seconds)
+that the server is still running and starts it again — no new resident process, so the idle
+budget above does not move. It stands aside while an installer holds it off: the three
+installers write `/var/run/codex-webui-hold` (an expiry, uptime + 900 seconds) before an update
+can stop the server and again in their restart step, and remove it once the new copy is running,
+so the old copy never comes back mid-update; a stale hold expires on its own. With Melodious
+turned off (`/etc/melodious-off`) the monitor loop has already exited and the check starts
+nothing. A server that dies straight after each restart is not chased forever: tries back off
+(10, 20, 40, 80 seconds), and after five in a row that never stayed up for a minute it stops
+with one line in `/var/volatile/codex-recovery.log`.
 
 **Measured** on the hub VM, Path A kernel 2.6.31, from Hub 1's flash copy with its Android TV,
 LG webOS TV and Bluetooth keyboard setup signals removed (a hub that uses none of the three):
