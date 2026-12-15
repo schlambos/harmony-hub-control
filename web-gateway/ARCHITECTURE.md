@@ -201,7 +201,8 @@ same bits, read the same way, and the decision is made per command:
 So a mixed 33 device keeps its IR commands and its Bluetooth ones are
 refused, not blindly sent; one Bluetooth failure can never block an IR
 command. (`codex_webui` pre-connects only for a device whose Transport is
-exactly 32; the gateway pre-connects for none.) A device is `supported`
+exactly 32 and whose address is the hub's Bluetooth keyboard pairing's saved
+target; the gateway pre-connects for none.) A device is `supported`
 when at least one of its commands is; `unsupportedReason` then is `null`,
 and otherwise the reason its commands share. `transport` stays one word for
 protocol 1 readers (Bluetooth if that bit is set, then IP, then IR,

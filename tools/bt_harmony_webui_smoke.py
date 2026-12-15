@@ -15,6 +15,7 @@ Usage: python3 tools/bt_harmony_webui_smoke.py [CC]
 """
 
 import fcntl
+import importlib.util
 import json
 import os
 import re
@@ -100,15 +101,20 @@ def write_exec(path, content):
 
 
 def wait_for_webhook_idle(lock_path, timeout=30.0):
-    """Wait until no bt-webhook worker holds the script flock.
+    """Wait until no bt-webhook worker holds the script flock and no
+    script is still queued.
 
-    Workers serialize on BT_WEBHOOK_LOCK_FILE for their whole run, so the
-    flock being free is the completion condition for every script a
-    webhook queued. Polling the event log against a fixed deadline (the
-    old 3s) raced the worker's own startup path (hcitool probes, the
-    in-process hal attempt and its fallback, the fake hal process) on a
-    loaded host: the events arrived, just after the deadline. The bound
-    here only fails a worker that never finishes at all."""
+    Workers serialize on BT_WEBHOOK_LOCK_FILE for their whole run and
+    queue first-come-first-served on tickets in <lock>.queue/, taken by
+    the webhook handler before the worker forks. Idle therefore means
+    both conditions: the flock is free AND the ticket queue is empty.
+    Checking the flock alone mistook the handoff gap between queued
+    workers (and the startup gap before a worker first runs) for idle
+    on a loaded host and read a half-written event log; polling the log
+    against a fixed deadline (the old 3s) raced the worker's own
+    startup path the same way. The bound here only fails a worker that
+    never finishes at all (or a ticket file its dead owner left behind,
+    which the next waiter would have pruned)."""
     def lock_free():
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
@@ -121,14 +127,22 @@ def wait_for_webhook_idle(lock_path, timeout=30.0):
         finally:
             os.close(fd)
 
+    def queue_empty():
+        try:
+            return not os.listdir(lock_path + ".queue")
+        except FileNotFoundError:
+            return True
+
+    def idle():
+        return queue_empty() and lock_free()
+
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        # Twice, so a handoff gap between two queued workers (the flock is
-        # free for a moment while the next worker wakes) is not mistaken
-        # for idle.
-        if lock_free():
+        # Twice, so a handoff gap between two queued workers is not
+        # mistaken for idle.
+        if idle():
             time.sleep(0.05)
-            if lock_free():
+            if idle():
                 return True
         time.sleep(0.02)
     return False
@@ -586,6 +600,55 @@ print('{"id":1,"code":200}')
                   any(name.startswith("settings_") for name in os.listdir(backup_dir)),
                   "device saves must back up into the harness's own RESOURCE_BACKUP_DIR: %r" %
                   (os.listdir(backup_dir) if os.path.isdir(backup_dir) else None))
+
+            # --- #574: the /api/bt-call report path over the in-process hal
+            # client. A faithful stub of stock hal's LTCP server (its parser
+            # only accepts unpadded request streams from the second request
+            # on a connection) listens on 127.0.0.1:16716, so the in-process
+            # client -- not the codex_hal_ltcp fallback -- carries the press.
+            hal_module = importlib.util.spec_from_file_location(
+                "test_hub_clients",
+                os.path.join(ROOT, "tools/hub-client-test/test_hub_clients.py"))
+            hal = importlib.util.module_from_spec(hal_module)
+            hal_module.loader.exec_module(hal)
+            report_body = ("action=report&type=btkeyboard&bdaddr=AA:BB:CC:DD:EE:FF"
+                            "&code=directionup&gapMs=15")
+            for connected in (True, False):
+                stub = hal.FaithfulHalServer(status_connected=connected)
+                stub.start()
+                stub.ready.wait(2)
+                try:
+                    res = subprocess.run([exe, "bt-report", report_body], capture_output=True,
+                                         text=True, check=True, env=env).stdout.splitlines()
+                finally:
+                    stub.stop()
+                status = next((l for l in res if l.startswith("bt-report-status ")), "")
+                body = " ".join(l for l in res if l.startswith("bt-report-body "))
+                if connected:
+                    check("HTTP/1.1 200 OK" in status and '"ok":true' in body and
+                          '"nativeCode":200' in body,
+                          "a report must go out when hal says the HID link is up: %r %r" % (status, body))
+                    check(stub.accepted == 1 and
+                          [cmd for cmd, _ in stub.cmd_bodies()] ==
+                          ["bthid.status", "bthid.report", "bthid.status", "bthid.report"],
+                          "one connection, byte-exact gate+press+gate+release: %r" % (stub.cmd_bodies(),))
+                    check([r.hex() for r in stub.reports] ==
+                          ["a1010000520000000000", "a1010000000000000000"],
+                          "hal must put the press and the release on the radio: %r" %
+                          ([r.hex() for r in stub.reports],))
+                    check(all(not events for _, events in stub.cmd_bodies()) and
+                          stub.deaths == [4],
+                          "hal's parser may not see frame padding or garbled requests: %r" %
+                          (stub.cmd_bodies(),))
+                else:
+                    check("HTTP/1.1 502 Bad Gateway" in status and '"connected":false' in body,
+                          "a refused report must answer 502 with connected:false: %r %r" % (status, body))
+                    check("native HID link" in body and "not connected" in body,
+                          "a refused report must say the real reason, not a generic failure: %r" % body)
+                    check(stub.reports == [] and
+                          [cmd for cmd, _ in stub.cmd_bodies()] == ["bthid.status"],
+                          "the gate must send no report when hal reports the link down: %r" %
+                          (stub.cmd_bodies(),))
         finally:
             fifo_stop.set()
             reader_thread.join(timeout=1.0)

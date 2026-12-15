@@ -7,7 +7,10 @@ const path = require("node:path");
 const { Readable } = require("node:stream");
 
 const CONNECT_TIMEOUT_MS = 10_000;
-const TOTAL_TIMEOUT_MS = 120_000;
+// Above the hub's own wait for an activity save: 20 s for the writer lock
+// plus 120 s for the engine's answer (payload/source/webui/engine.h), so the
+// app reports what the hub said rather than a timeout of its own.
+const TOTAL_TIMEOUT_MS = 150_000;
 const MAX_FORWARD_BODY_BYTES = 64 * 1024 * 1024;
 const SCHEME_PREFIX = "melodious://app";
 
@@ -152,20 +155,6 @@ function loadShellBundle(shellDir, connectDir = null) {
       "/assets/harmony-shell.css",
       {
         data: fs.readFileSync(path.join(shellDir, "harmony-shell.css")),
-        contentType: "text/css; charset=utf-8",
-      },
-    ],
-    [
-      "/assets/activity-ui.js",
-      {
-        data: fs.readFileSync(path.join(shellDir, "activity-ui.js")),
-        contentType: "application/javascript; charset=utf-8",
-      },
-    ],
-    [
-      "/assets/activity-ui.css",
-      {
-        data: fs.readFileSync(path.join(shellDir, "activity-ui.css")),
         contentType: "text/css; charset=utf-8",
       },
     ],

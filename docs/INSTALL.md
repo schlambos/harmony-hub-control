@@ -13,6 +13,7 @@ for the desktop Setup Wizard, see [SETUP_GUIDE.md](SETUP_GUIDE.md).
 | SSH key | The root tool's private key, `harmony_owner_*`, in `~/.ssh` (`%USERPROFILE%\.ssh` on Windows). A hub rooted with a different tool (the standalone harmony-hub-root, harmony-ng) holds that tool's key in its `authorized_keys` instead: pass it with `--key-path` (PowerShell: `-KeyPath`). If ssh answers `Permission denied (publickey)`, that mismatch is why. |
 | Hub ID | The numeric Hub ID the root tool prints. Don't guess it: Melodious sends it with every command to the hub's engine. |
 | Free flash | About 1.6 MB of the hub's 5 MB data flash for the first install, or about 1.2 MB when the root tool's Dropbear can be reused. Each later web app update needs about 0.65 MB free (the first one that adds BusyBox, about 0.25 MB more). The installer measures it and stops before writing anything if there isn't enough (see [If the hub's flash is full](#if-the-hubs-flash-is-full)). |
+| Power | The hub's own power adapter, or a phone charger. Not a monitor's or laptop's USB port: a hub on weak USB power can restart in the middle of a save or an install ([details](#power-the-hub-from-its-own-adapter)). |
 | Install computer | Windows with PowerShell, Linux or macOS with Python 3.10 or newer, or a Docker or Unraid host. The installer needs only `ssh`, not `scp` or `sftp`. |
 | Network | A trusted home network. The web app is plain HTTP. During rooting and the first install the computer needs internet once: Melodious downloads its Dropbear SSH server (about 0.5 MB) from the same GitHub release, checks it against a pinned SHA-256, and streams it straight to the hub. It is never saved on this computer ([ANTIVIRUS.md](ANTIVIRUS.md)). Offline, pass a local copy with `--dropbearmulti <file>` (`-DropbearMulti` in PowerShell). |
 
@@ -194,6 +195,71 @@ are pruned to the newest one of each kind first (the report and the
 if you need one). This is how a hub with about 500 KB free installs a
 release whose new files total far more than that.
 
+A program that is running (the web app, the TV services, the Bluetooth
+keyboard) keeps its old file's flash until it stops. In a low-flash
+install the installers stop such a program and free its old copy before
+writing the new one, rather than writing beside it; it starts again at the
+end of the install, as it would anyway. On Hub 1's flash filled to 106 KB
+free (the level of #452), an update from 2.5.0 fits this way.
+
+If the installer can't measure the free flash at all (its probe gives no
+answer), it stops with `BLOCKED_CAPACITY` and says so, instead of
+guessing. Restart the hub and run it again; `--skip-flash-check`
+(`-SkipFlashCheck`) installs anyway, and the install then goes back to the
+previous software if flash fills up.
+
+### If the hub reboots every few minutes: an oversized last-boot.log (#575)
+
+Hubs that ran the 2.6.0-rc1 software may hold a `/data/codex/last-boot.log`
+that grew without a cap until it filled the hub's flash. A hub in that
+state measures "almost no flash" for every update, and can reboot every
+few minutes: with the partition full, the engine's saves fail and the
+memory the old trim's awk loaded starves the hub, the engine stops
+touching the hub's watchdog file, and the hub's watchdog resets it.
+
+Every installer now trims this log as its first command on the hub (before
+measuring anything), and prints `freed N KB from an oversized log` when it
+recovered space — so on such a hub, simply running the installer (or the
+desktop app's **Update hub…**) repairs it. To do the same by hand, run
+this one command over SSH (it uses only the hub's own commands, keeps the
+newest 32 KB of the log, and also works when the partition is completely
+full — in that case the oversized original is dropped and only the kept
+tail is written back):
+
+```sh
+f=/data/codex/last-boot.log; [ -f "$f" ] || exit 0; n=$(ls -l "$f" 2>/dev/null | awk '{print $5}'); case "$n" in ''|*[!0-9]*) exit 0 ;; esac; [ "$n" -le 32768 ] && exit 0; t=/var/volatile/codex-breadcrumb.keep; awk -v max=32768 'FNR == NR { total += length($0) + 1; next } { bytes = length($0) + 1; cum += bytes; if (!started && cum - bytes >= total - max) started = 1; if (started) print }' "$f" "$f" > "$t" 2>/dev/null || exit 0; if ! cat "$t" > "$f" 2>/dev/null; then [ "$n" -gt 262144 ] || { echo "could not trim; the log stays"; exit 1; }; rm -f "$f" || exit 1; cat "$t" > "$f" 2>/dev/null || rm -f "$f"; fi; rm -f "$t"; echo "trimmed the oversized log"
+```
+
+After the hub runs 2.6.0-rc4 or newer, the same is available as
+`sh /data/codex/codex_breadcrumb.sh enforce` — and it runs by itself on
+every boot, before anything else writes to flash, so a hub that arrives
+in this state recovers on its first boot with the fixed software.
+
+### How the installers decide
+
+`install_webui.py`, `install_webui.ps1` and the desktop app's **Update hub…**
+use one capacity planner, written three times line for line:
+`capacity_placement` and `sequential_flash_plan` in `install_webui.py`,
+`Get-CapacityPlacement` and `Get-SequentialFlashPlan` in the PowerShell
+installer, and `capacityPlacement` in `desktop/src/hub-update.js` with
+`flash_plan_short` in `hub_update.sh`. A test runs the same hub states
+(`tools/capacity_vectors.json`) through all of them and requires the same
+answer. The numbers:
+
+| What | Value | Where it applies |
+| --- | --- | --- |
+| RAM kept free while staging in RAM | 4 MiB | on top of the staged files, rollback copies and handoff backup |
+| RAM kept free while staging on `/cache` | 1 MiB | the install's own shells and copies; below it, `/cache` isn't used either |
+| Handoff backup budget | 256 KiB | counted in RAM or on `/cache`, wherever the stage is |
+| `/cache` left for the hub's own logs and firmware updates | 1 MiB | |
+| Flash margin per file | 128 KiB + 10% | free flash the hub reports but can't write (#452) |
+
+Staging goes to RAM when it fits, else to `/cache`, else in batches that
+each fit one of those; a file that fits nowhere on its own is refused
+before anything is written. CI's `payload-budget` check keeps the payload
+small enough that a 32 MB hub with 106 KB of `/data` free can still update
+from 2.5.0, and prints how much it may still grow.
+
 - **Dead legacy data (removed automatically).** Before the capacity
   check, every install removes what Melodious or its rooting tools left
   behind and nothing reads any more: harmony-hub-root's staging folders
@@ -231,13 +297,13 @@ release whose new files total far more than that.
 
 Get the latest release or the latest copy of this repository, and run
 the installer again. Or let the desktop app do it: when a newer hub
-release is out, the Updates section of its Settings window (Settings… in
+release is out, the Updates section of its App Settings window (App Settings… in
 the Melodious menu on a Mac or the File menu on Windows and Linux)
 offers **Update hub…**. The Android
 app only tells you a hub update is out; it never holds the hub's SSH
 key.
 
-**Reinstall / Repair Hub Software…** (in that Settings window, and in
+**Reinstall / Repair Hub Software…** (in that App Settings window, and in
 the Melodious menu on a Mac or the File menu on Windows and Linux) puts hub
 software back on the hub whatever version it runs:
 
@@ -311,6 +377,32 @@ These two look like a dead hub and usually aren't.
   the blocker is on, by design. The hub's clock sync has the same
   shape: point it at a time server on your own network in
   **System → Custom NTP server** if the defaults can't be reached.
+
+## Power the hub from its own adapter
+
+The hub's micro-USB port is also its power input. A monitor's USB port, a
+laptop's USB port or an unpowered USB hub can't always give it enough power
+for what it does while Melodious saves or installs, because it writes to its
+flash then. What users have seen:
+
+- **The hub restarts about 20 seconds after Save, and the old setting is back
+  when it returns** (#450). The hub was plugged into a laptop. On its own
+  adapter the same save held.
+- **The hub doesn't show up over USB after an erase, or its light flashes
+  once every 20 to 30 seconds instead of blinking fast** (#444, a hub on a
+  monitor's USB hub). That pattern looks like a hub that starts, loses power
+  and starts again. The cause there is not confirmed.
+
+What to do:
+
+- Run the hub from **its own power adapter, or any 5 V phone charger**, in
+  everyday use and for every Wi-Fi install or update.
+- During the USB steps of the Setup Wizard the cable has to carry data, so the
+  hub is plugged into the computer. Use a data cable and plug it **straight
+  into a port on the computer**, not through a monitor, a dock or a USB hub.
+  When setup finishes, move the hub back to its adapter.
+- If the hub restarted during a save, plug it into its adapter and save
+  again. A save cut off by a restart leaves the previous setting in place.
 
 ## Turn Melodious off and on
 

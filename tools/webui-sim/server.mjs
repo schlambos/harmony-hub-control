@@ -59,12 +59,9 @@ const PORT = Number(process.env.PORT || 8787);
 const MAX_BODY = 64 * 1024 * 1024;
 const EVENT_LOG_LIMIT = 50;
 
-// The shell lazy-loads the vendor editor from the hub's absolute routes;
-// in the sim those map onto the vendored copies under public/vendor/.
-const ASSET_ALIASES = {
-  "/assets/activity-ui.js": "/vendor/activity-ui.js",
-  "/assets/activity-ui.css": "/vendor/activity-ui.css"
-};
+// The shell's own absolute asset routes have no sim alias: the sim serves
+// the ES modules. (/assets/activity-ui.* is the hub's legacy page's only.)
+const ASSET_ALIASES = {};
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -556,6 +553,46 @@ function handleActivityRun(res, params) {
     activityId,
     reply: JSON.stringify({ code: 200, msg: "OK", activityId })
   });
+}
+
+/* Sim only: the next activity saves fail the way the hub's can (POST
+   /api/sim/save-fault {"faults": [...]}), one per save, in order:
+   "busy" plain-text 503 with Retry-After (the child cap), "locked" JSON 503
+   (the writer lock), "reloading" 500 rolledBack (the engine is reloading),
+   "lost" 504 after the save was applied, "pending" 504 with nothing applied,
+   "other" another writer renames the last activity first (a 409 the editor
+   rebases past), "same" another writer renames the first one (a conflict). */
+let simSaveFaults = [];
+
+function simSaveFault(res, params) {
+  const fault = simSaveFaults.shift();
+  if (!fault) return false;
+  if (fault === "busy") {
+    res.writeHead(503, { "Content-Type": "text/plain; charset=utf-8", "Retry-After": "5", "Cache-Control": "no-store" });
+    res.end("hub busy, try again\n");
+  } else if (fault === "locked") {
+    sendJson(res, 503, { ok: false, error: "another change is still being saved on the hub; try again" });
+  } else if (fault === "reloading") {
+    sendJson(res, 500, { ok: false, saved: false, localOnly: true, rolledBack: true, error: "The hub is still loading its last change. Nothing was saved: try again in a minute." });
+  } else if (fault === "stuck") {
+    // The hub's one answer once its engine is not coming back from its last
+    // reload (codexactivity.lua engineReload.restartError, restartNeeded).
+    sendJson(res, 500, { ok: false, saved: false, localOnly: true, rolledBack: true, restartNeeded: true, error: "The hub has not finished loading its last change and is not going to. Nothing was saved. Restart the hub (unplug it for ten seconds), wait two minutes and try again." });
+  } else if (fault === "pending") {
+    sendJson(res, 504, { ok: false, saved: false, pending: true, localOnly: true, rolledBack: false, error: "the hub is still applying this save; reload in a minute to see whether it landed" });
+  } else if (fault === "lost") {
+    handleActivitySave({ writeHead() {}, end() {} }, params);
+    sendJson(res, 504, { ok: false, saved: false, pending: true, localOnly: true, rolledBack: false, error: "the hub is still applying this save; reload in a minute to see whether it landed" });
+  } else if (fault === "other" || fault === "same") {
+    const list = state.activityList.Activities ?? [];
+    const target = fault === "same" ? list[0] : list[list.length - 1];
+    if (target) target.Name = `${target.Name} (renamed elsewhere)`;
+    state.revision = newRevision();
+    return false;
+  } else {
+    return false;
+  }
+  return true;
 }
 
 function handleActivitySave(res, params) {
@@ -1652,13 +1689,34 @@ const SIM_DIAG_LINES = {
   fail: "Dec 11 09:15:03.420 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard could not serve local resource ContentUser",
   end: "Dec 11 09:15:05.001 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard acknowledged local-only sync setup.sync?end",
 };
+/* #278: mode 2 (Extender), like remote_diag.c's classifier and route. */
+const SIM_MODE2_BACKUP = "preferences.mode2.bak";
+const SIM_MODE2_FIRST = "The hub's setup mode is 2 (a hub set up as an Extender), and a remote needs the number 3.";
+const SIM_MODE2_OFFER = ` Repair hub setup saves a copy of the hub's setup file as ${SIM_MODE2_BACKUP}, changes the mode from 2 to 3 and restarts the hub once. Your account, remotes, devices and activities are not changed.`;
+const SIM_MODE2_BLOCKER_OFF = " Turn the cloud blocker on in Settings, System first: with it off, mode 3 would make the hub try Logitech's servers. Then run this check again to repair the hub's setup.";
+const SIM_MODE2_REPAIR = {
+  kind: "mode2",
+  available: true,
+  backup: SIM_MODE2_BACKUP,
+  steps: [
+    `Save a copy of the hub's setup file as ${SIM_MODE2_BACKUP}.`,
+    "Change the setup mode in that file from 2 to 3.",
+    "Restart the hub once. It is back in about two minutes.",
+  ],
+  keeps: "Your account, remotes, devices and activities are not changed.",
+};
 let simDiag;
 
 function resetSimDiag() {
   simDiag = {
     scenario: "completed",
     maxMs: Number(process.env.SIM_DIAG_MAX_MS) || 8000,
-    saved: { mode: "number3", accountId: "present", discoveryServer: "stock", isSetupComplete: "true", contextPresent: true, contextIndexed: true, setupSessionType0: "yes" },
+    saved: { mode: "number3", accountId: "present", discoveryServer: "stock", isSetupComplete: "true", contextPresent: true, contextIndexed: true, setupSessionType0: "yes", cloudBlocker: true },
+    /* After "Repair hub setup" the sim hub is "down" for this long, like the
+       hub while it restarts (POST /api/sim/diagnostics {"restartMs"}). */
+    restartMs: 0,
+    downUntil: 0,
+    repairs: 0,
     startedAt: 0,
     endedAt: 0,
     result: "idle",
@@ -1710,6 +1768,16 @@ function simDiagVerdict() {
   else if (events.has("unchanged")) code = running ? "waiting_for_sync" : "unchanged_no_sync";
   else code = running ? "waiting_for_sync" : "stopped_before_sync";
   const [title, detail] = SIM_DIAG_VERDICTS[code];
+  if (code === "hub_state_invalid" && s.mode === "number2") {
+    const extra = [
+      s.isSetupComplete === "false" ? " The hub says its setup is not complete, so a remote will not sync." : "",
+      !s.contextPresent ? " The hub's Context file is missing." : "",
+    ].join("");
+    const base = SIM_MODE2_FIRST + extra.replace(/^ /, " ");
+    return s.cloudBlocker
+      ? { code, title, detail: base + SIM_MODE2_OFFER, repair: SIM_MODE2_REPAIR }
+      : { code, title, detail: base + SIM_MODE2_BLOCKER_OFF, repair: { kind: "mode2", available: false, reason: "cloud_blocker_off" } };
+  }
   return { code, title, detail };
 }
 
@@ -1764,14 +1832,48 @@ function simDiagBody(withLines, extra = {}) {
 }
 
 function handleDiagGet(res, urlPath) {
-  sendJson(res, 200, simDiagBody(/[?&]lines=1(&|$)/.test(urlPath)));
+  if (Date.now() < simDiag.downUntil) {
+    res.socket?.destroy();
+    return;
+  }
+  const body = simDiagBody(/[?&]lines=1(&|$)/.test(urlPath));
+  /* A hub that restarted a moment ago, as the real one reports itself. */
+  if (simDiag.repairs > 0) body.hub = { ...body.hub, uptimeSeconds: 12, restartedRecently: true };
+  sendJson(res, 200, body);
+}
+
+/* POST {"action":"repair_hub_setup","confirm":true}: refuses like the hub and,
+   on success, holds mode 3 with the setup seeded, as the hub is after the restart. */
+function simDiagRepair(res, params) {
+  const s = simDiag.saved;
+  if (jsonTopToken(params.__raw, "confirm") !== "true") {
+    sendJson(res, 400, { ok: false, error: 'Repair hub setup changes the hub\'s setup file and restarts the hub, so it needs {"confirm":true}.' });
+    return;
+  }
+  if (s.mode !== "number2") {
+    sendJson(res, 409, { ok: false, error: "The hub's setup mode is not the number 2, so there is nothing to repair here and nothing was changed." });
+    return;
+  }
+  if (!s.cloudBlocker) {
+    sendJson(res, 409, { ok: false, error: "The cloud blocker is off. Turn it on in Settings, System first: with it off, mode 3 would make the hub try Logitech's servers. Nothing was changed." });
+    return;
+  }
+  Object.assign(s, { mode: "number3", isSetupComplete: "true", contextPresent: true, contextIndexed: true, setupSessionType0: "yes" });
+  simDiag.repairs += 1;
+  simDiag.downUntil = Date.now() + simDiag.restartMs;
+  sendJson(res, 200, {
+    ok: true, action: "repair_hub_setup", repaired: true, backup: SIM_MODE2_BACKUP, rebooting: true,
+    message: `The hub's setup mode is now 3 and a copy of the old file is kept as ${SIM_MODE2_BACKUP}. The hub is restarting and is back in about two minutes.`,
+  });
 }
 
 function handleDiagSet(res, params) {
   const action = jsonTopToken(params.__raw, "action");
   const restart = jsonTopToken(params.__raw, "restart") === "true";
   simDiagTick();
-  if (action === '"start"') {
+  if (action === '"repair_hub_setup"') {
+    simDiagRepair(res, params);
+  } else if (action === '"start"') {
     const running = simDiag.result === "running";
     if (!running || restart) {
       simDiag.result = "running";
@@ -1786,7 +1888,7 @@ function handleDiagSet(res, params) {
     }
     sendJson(res, 200, simDiagBody(false, { action: "stop" }));
   } else {
-    sendJson(res, 400, { ok: false, error: 'Send {"action":"start"} or {"action":"stop"} (and "restart": true to start over).' });
+    sendJson(res, 400, { ok: false, error: 'Send {"action":"start"} or {"action":"stop"} (and "restart": true to start over), or {"action":"repair_hub_setup","confirm":true}.' });
   }
 }
 
@@ -2929,7 +3031,7 @@ const simHomeControl = [
     manufacturer: "Philips",
     model: "LCA007",
     gatewayId: "2f402f80-da50-11e1-9b23-0017884d56a3",
-    gatewayName: "Philips hue (192.168.0.247:80)",
+    gatewayName: "Philips hue (192.0.2.47:80)",
     gatewayLastDevice: false,
     alsoClears: [
       "Ha2 on the Elite",
@@ -2944,7 +3046,7 @@ const simHomeControl = [
     manufacturer: "Philips",
     model: "hue",
     gatewayId: "2f402f80-da50-11e1-9b23-0017884d56a3",
-    gatewayName: "Philips hue (192.168.0.247:80)",
+    gatewayName: "Philips hue (192.0.2.47:80)",
     gatewayLastDevice: false,
     alsoClears: ["the SCENES group"],
   },
@@ -3904,6 +4006,12 @@ function handleExport(res, pathname) {
     return;
   }
   if (pathname === "/export/bundle") {
+    // The hub's v3 shape (codex_webui's send_bundle_download): every member
+    // a string under "files", so the web app's restore summary and the
+    // hub's own restore read the same members. The lists and the
+    // restrictions are what the single exports give; the settings the
+    // simulator keeps no state for are fixed stand-ins.
+    const text = (value) => JSON.stringify(value);
     sendJson(res, 200, {
       format: "harmony-owner-bundle-v3",
       formatVersion: 3,
@@ -3911,12 +4019,29 @@ function handleExport(res, pathname) {
       // The sim's sign-in is off, so like the hub it omits the account files.
       accountFiles: "omitted-signin-off",
       simulated: true,
-      "ActivityList.json": state.activityList,
-      "MapList.json": state.mapList,
-      "FunctionList.json": state.functionList,
-      "DeviceList.json": state.deviceList,
-      "AutomationConfig.json": {},
-      "activity-restrictions.json": { version: 1, activities: simRestrictions }
+      files: {
+        "DeviceList.json": text(state.deviceList),
+        "FunctionList.json": text(state.functionList),
+        "ProtocolList.json": text({ Protocols: CATALOG_PROTOCOLS }),
+        "ActivityList.json": text(state.activityList),
+        "MapList.json": text(state.mapList),
+        "AutomationConfig.json": "{}",
+        "mqtt-config.json": text({ enabled: false, broker: { host: "", password: "" }, baseTopic: "harmony/hub" }),
+        "wpa_supplicant.conf": 'network={\n  ssid="simulated"\n  psk="simulated"\n}\n',
+        "bt-devices.json": text({ version: 1, devices: [] }),
+        "activity-restrictions.json": text({ version: 1, activities: simRestrictions }),
+        "cloud-blocker.conf": "1\n",
+        "timezone.conf": "America/New_York\nEST5EDT,M3.2.0,M11.1.0\n",
+        "multi_remote.conf": simMultiEnabled ? "1\n" : "0\n",
+        // Same-hub-only settings, as on a hub: clearly fake stand-ins (the
+        // simulator keeps no such state, and no member is ever empty).
+        "bthid_target": "type=btkeyboard\nbdaddr=02:00:00:00:00:01\n",
+        "bthid_profile": "type=btkeyboard\n",
+        "usb_eth.conf": "ENABLED=0\nWIFI_OFF=0\nIP_MODE=dhcp\n",
+        "androidtv/tvs.tsv": "androidtv00000000\t192.0.2.10\t-\t-\tsimulated TV\n",
+        "androidtv/client.key.der": Buffer.from("simulated client key (not a real key)").toString("base64"),
+        "webos/tvs.tsv": "webos00000000\t192.0.2.11\t-\tsimulated\tsimulated TV\t-\n"
+      }
     }, { "Content-Disposition": 'attachment; filename="harmony-owner-bundle.json"' });
     return;
   }
@@ -4082,6 +4207,7 @@ async function handleApi(req, res, pathname, url) {
       handleActivityRun(res, params);
       return;
     case "POST /api/activity-save":
+      if (simSaveFault(res, params)) return;
       handleActivitySave(res, params);
       return;
     case "POST /api/activity-sync":
@@ -4125,6 +4251,7 @@ async function handleApi(req, res, pathname, url) {
         loadFixture(typeof params.fixture === "string" && params.fixture ? params.fixture : undefined);
         resetSimRemotes();
         resetSimBackground();
+        simSaveFaults = [];
         simImages.clear();
         simIconNext = 1;
         resetSimFavorites();
@@ -4340,6 +4467,7 @@ async function handleApi(req, res, pathname, url) {
       // Sim only: {"scenario", "maxMs", "saved": {...}} picks what the remote does and what the hub holds.
       if (typeof params.scenario === "string") simDiag.scenario = params.scenario;
       if (Number(params.maxMs) > 0) simDiag.maxMs = Number(params.maxMs);
+      if (Number(params.restartMs) >= 0 && params.restartMs !== undefined) simDiag.restartMs = Number(params.restartMs);
       if (params.saved && typeof params.saved === "object") Object.assign(simDiag.saved, params.saved);
       sendJson(res, 200, { ok: true, scenario: simDiag.scenario, maxMs: simDiag.maxMs, saved: simDiag.saved });
       return;
@@ -4400,7 +4528,7 @@ async function handleApi(req, res, pathname, url) {
     case "POST /api/sim/config-ready":
       // Sim only: {"ready": bool, "reason": code, "message": text} — what the
       // hub's readiness report says (reasons: engine-starting, resource-sync,
-      // blank-hub-check, reload-pending, starting, plugin-not-running, ...).
+      // blank-hub-check, reload-pending, reload-stuck, starting, plugin-not-running, ...).
       simConfigReady = {
         ready: Boolean(params.ready),
         reason: String(params.reason || (params.ready ? "ready" : "starting")),
@@ -4452,6 +4580,10 @@ async function handleApi(req, res, pathname, url) {
       sendJson(res, 200, { ok: true, cookies: [...simCookies], ...(added ? { deviceId: added } : {}) });
       return;
     }
+    case "POST /api/sim/save-fault":
+      simSaveFaults = Array.isArray(params.faults) ? params.faults.map(String) : [];
+      sendJson(res, 200, { ok: true, faults: simSaveFaults });
+      return;
     case "POST /api/sim/send-failure":
       // Sim only: {"deviceId"|"activityId", "engineCode", "msg", "btFailed",
       // "dataDeviceId"} makes that device's sends (or that activity's starts)

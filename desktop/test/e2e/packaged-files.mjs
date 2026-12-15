@@ -5,10 +5,10 @@
    `npm test`, so a new source file fails there instead of failing
    test:dist against a built app. */
 
-export const SHELL_FILES = ["index.html", "harmony-shell.js", "harmony-shell.css", "activity-ui.js", "activity-ui.css"];
+export const SHELL_FILES = ["index.html", "harmony-shell.js", "harmony-shell.css"];
 
 export const SRC_FILES = [
-  "src/main.js", "src/preload.js", "src/scheme.js", "src/security.js", "src/settings.js",
+  "src/main.js", "src/menu.js", "src/preload.js", "src/scheme.js", "src/security.js", "src/settings.js",
   "src/plain-errors.js",
   "src/discovery.js", "src/ipc.js", "src/updates.js", "src/self-update.js",
   "src/hub-update.js", "src/hub-update/hub_update.sh", "src/hub-reinstall.js", "src/hub-names.js",

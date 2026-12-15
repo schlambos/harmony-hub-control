@@ -45,14 +45,6 @@ function startProdPreviewServer(simPort) {
       path.join(shellDir, "harmony-shell.css"),
       "text/css; charset=utf-8",
     ],
-    "/assets/activity-ui.js": [
-      path.join(shellDir, "activity-ui.js"),
-      "application/javascript; charset=utf-8",
-    ],
-    "/assets/activity-ui.css": [
-      path.join(shellDir, "activity-ui.css"),
-      "text/css; charset=utf-8",
-    ],
   };
 
   const server = http.createServer((req, res) => {
@@ -388,14 +380,24 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
     assert.ok(bundleData, "the download is saved whole");
     assert.equal(bundleData.format, "harmony-owner-bundle-v3");
 
-    // 4. Open desktop Updates from the Software panel in the shell.
+    // 4. Open desktop App Settings (Updates) from the Software panel in the shell.
     await page.evaluate(() => { window.location.hash = "#system"; });
     await page.getByRole("button", { name: "Open desktop Updates" }).click();
     await page.waitForSelector("#connectRoot", { timeout: 10000 });
-    assert.equal(await page.title(), "Settings · Melodious");
+    assert.equal(await page.title(), "App Settings · Melodious");
+    assert.equal((await page.textContent("#connectAppbarTitle")).trim(), "App Settings");
     assert.equal(new URL(page.url()).hash, "#updates");
     assert.ok(await page.isVisible("#forgetHubBtn"));
     assert.ok(await page.isVisible("#clientIdInput"));
+    assert.ok(await page.isVisible("#openHubSettingsBtn"));
+
+    // Clicking "Open hub Settings" jumps straight into the hub shell's Settings tab.
+    await page.click("#openHubSettingsBtn");
+    await page.waitForSelector("#view-settings:not([hidden])", { timeout: 10000 });
+    assert.equal(await page.title(), "Settings · Melodious");
+    await page.evaluate(() => { window.location.hash = "#system"; });
+    await page.getByRole("button", { name: "Open desktop Updates" }).click();
+    await page.waitForSelector("#connectRoot", { timeout: 10000 });
 
     const releaseCandidates = page.getByRole("checkbox", { name: "Release candidates" });
     await page.waitForSelector("#updatesReleaseCandidates:not([disabled])");
@@ -676,7 +678,7 @@ test(
       await electronApp.evaluate(({ Menu }) => {
         const menu = Menu.getApplicationMenu();
         const sub = menu.items[0]?.submenu;
-        sub?.items.find((i) => i.label === "Settings…")?.click();
+        sub?.items.find((i) => i.label === "App Settings…")?.click();
       });
       await page.waitForSelector("#clientIdInput", { timeout: 10000 });
       assert.equal(await page.locator("#openWizardSettingsBtn").count(), 0);
@@ -923,7 +925,7 @@ test(
 
       await page.click("#settingsBackBtn");
       await page.waitForSelector("#openWizardSettingsBtn", { timeout: 10000 });
-      assert.equal(await page.title(), "Settings · Melodious");
+      assert.equal(await page.title(), "App Settings · Melodious");
 
       // 3b. hub.openWizard() IPC launches straight into the wizard; Back (no saved hub) returns to Connect
       const openWizardRes = await page.evaluate(async () => {
@@ -1357,5 +1359,203 @@ test("remote background upload works under the desktop CSP", { timeout: 240_000 
     if (!process.env.MELODIOUS_E2E_SCREENSHOT_DIR) {
       fs.rmSync(shotsDir, { recursive: true, force: true });
     }
+  }
+});
+
+// The advanced editor under the real melodious://app scheme and its CSP
+// (#560, docs/ADVANCED_EDITOR_REBUILD.md §9.3). The sim fixture's activities
+// name devices its truncated DeviceList omits, the real-world shape #565
+// fixed: Save is blocked with the reason next to the button, and "Fix and
+// save" lists each change before it removes them. Then: an edit on each tab,
+// a 409 the editor rebases past, a conflict, the hub's busy answers (plain
+// 503, writer-lock 503, reloading 500), a lost reply (504), Delete with its
+// shortcut cleanup, and leaving with unsaved edits, picker changes included.
+test("Advanced editor under the desktop CSP (#560)", { timeout: 240_000 }, async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "melodious-e2e-560-"));
+  const saveSimPort = SIM_PORT + 21;
+  const simProc = spawn(
+    process.execPath,
+    [path.join(REPO_ROOT, "tools/webui-sim/server.mjs")],
+    {
+      env: { ...process.env, PORT: String(saveSimPort) },
+      stdio: "ignore",
+    }
+  );
+  let electronApp = null;
+  const sim = `http://127.0.0.1:${saveSimPort}`;
+  const config = async () => (await fetch(`${sim}/api/activity-config`)).json();
+  const faults = (list) => fetch(`${sim}/api/sim/save-fault`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ faults: list }),
+  });
+  try {
+    await waitForHttp(`${sim}/api/system-status`);
+    const before = (await config()).revision;
+    electronApp = await electron.launch({
+      args: [DESKTOP_DIR],
+      env: {
+        ...process.env,
+        MELODIOUS_E2E: "1",
+        MELODIOUS_USER_DATA_DIR: userDataDir,
+        MELODIOUS_INITIAL_HOST: "127.0.0.1",
+        MELODIOUS_INITIAL_PORT: String(saveSimPort),
+      },
+    });
+    const page = await electronApp.firstWindow();
+    const consoleErrors = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    await page.waitForSelector("#view-remote:not([hidden])", { timeout: 15000 });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.evaluate(() => { window.location.hash = "#editor"; });
+    await page.waitForSelector("[data-ae-save]", { timeout: 15000 });
+
+    const status = () => page.textContent("[data-status]");
+    const settle = () => page.waitForFunction(
+      () => !document.querySelector("[data-status]")?.className.includes("is-saving"), null, { timeout: 30000 });
+    const save = async () => {
+      await page.click("[data-ae-save]");
+      await settle();
+      return status();
+    };
+    // The status sits beside the Save button, inside the window.
+    const statusBesideSave = () => page.evaluate(() => {
+      const s = document.querySelector("[data-status]").getBoundingClientRect();
+      const b = document.querySelector("[data-ae-save]").getBoundingClientRect();
+      return s.top >= 0 && s.bottom <= innerHeight && Math.abs(s.top - b.top) < 120;
+    });
+
+    // 0. #546: nothing overflows sideways at phone, tablet and desktop widths
+    // (scrollWidth <= clientWidth for the page and every element, on every tab).
+    for (const width of [320, 390, 768, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      for (const tab of ["setup", "buttons", "groups", "json"]) {
+        await page.click(`.ae-tabs [data-tab=${tab}]`);
+        const over = await page.evaluate(() => {
+          const out = [];
+          const doc = document.documentElement;
+          if (doc.scrollWidth > doc.clientWidth) out.push(`page ${doc.scrollWidth} > ${doc.clientWidth}`);
+          for (const el of document.querySelectorAll("#view-activities *")) {
+            if (!el.clientWidth || ["auto", "scroll"].includes(getComputedStyle(el).overflowX)) continue;
+            if (el.scrollWidth > el.clientWidth + 1) out.push(`${el.tagName.toLowerCase()}.${el.className} ${el.scrollWidth} > ${el.clientWidth}`);
+          }
+          return out;
+        });
+        assert.deepEqual(over, [], `${width} px, ${tab} tab`);
+      }
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.click(".ae-tabs [data-tab=setup]");
+
+    // 1. Blocked Save: the reason is next to the button, nothing reached the hub.
+    assert.match(await save(), /Can't save yet: .*a device the hub no longer has/);
+    assert.equal(await statusBesideSave(), true, "the reason is beside Save, in view");
+    assert.equal((await config()).revision, before, "a blocked Save changes nothing on the hub");
+
+    // 2. Fix and save lists what it changes, then saves.
+    await page.click("[data-act=fixsave]");
+    await page.waitForSelector("dialog .ae-changes li");
+    assert.match(await page.textContent("dialog"), /Remove what names missing devices/);
+    await page.click("dialog [data-answer=yes]");
+    await page.waitForFunction(() => /Saved at/.test(document.querySelector("[data-status]")?.textContent ?? ""), null, { timeout: 30000 });
+    const afterFix = await config();
+    assert.notEqual(afterFix.revision, before, "Fix and save advances the hub revision");
+
+    // 3. An edit on each tab, saved together.
+    await page.fill("[data-field=name]", "Shield Desktop");
+    await page.click("[data-role] [data-order=PowerOnOrder][data-dir='1']");
+    await page.click("[data-tab=buttons]");
+    await page.click('[data-button="0"] [data-press="ButtonLongPressAction"]');
+    await page.waitForSelector("dialog.pick-sheet .pick-row");
+    await page.locator("dialog.pick-sheet .pick-row:not(.is-current)").first().click();
+    await page.click('dialog.pick-sheet [data-pick="done"]');
+    await page.waitForFunction(() => !document.querySelector("dialog.pick-sheet"));
+    await page.click("[data-tab=groups]");
+    await page.click("[data-act=rebuildgroups]");
+    await page.click("[data-tab=json]");
+    const pane = page.locator('[data-json-text="activity"]');
+    const json = JSON.parse(await pane.inputValue());
+    json.DefaultChannel = "101";
+    await pane.fill(JSON.stringify(json, null, 2));
+    // Save straight after typing, without the pane losing focus (a keyboard
+    // user, or a click inside the debounce): Save flushes first (review B5).
+    await page.evaluate(() => document.querySelector("[data-ae-save]").click());
+    await settle();
+    assert.match(await status(), /Saved at/);
+    const edited = (await config()).activityList.Activities.find((a) => a.Name === "Shield Desktop");
+    assert.ok(edited, "the name was saved");
+    assert.equal(edited.DefaultChannel, "101", "JSON typed just before Save was saved");
+
+    // 4. Another client changed another activity: one rebase, saved, no conflict.
+    await page.fill('[data-json-text="activity"]', JSON.stringify({ ...JSON.parse(await pane.inputValue()), DefaultChannel: "102" }, null, 2));
+    await faults(["other"]);
+    assert.match(await save(), /Saved at/);
+    assert.ok((await config()).activityList.Activities.some((a) => /renamed elsewhere/.test(a.Name)), "their change survives");
+
+    // 5. Another client changed this activity: a conflict with Keep mine.
+    await page.fill('[data-json-text="activity"]', JSON.stringify({ ...JSON.parse(await pane.inputValue()), DefaultChannel: "103" }, null, 2));
+    await faults(["same", "same"]);
+    assert.match(await save(), /Another change to this activity reached the hub first/);
+    await page.click("[data-act=keepmine]");
+    await faults([]);
+    assert.match(await save(), /Saved at/);
+
+    // 6. The hub's busy answers keep the edits and say when to retry.
+    for (const fault of ["busy", "locked", "reloading"]) {
+      await page.click("[data-tab=setup]");
+      await page.fill("[data-field=name]", `Shield ${fault}`);
+      await faults([fault]);
+      assert.match(await save(), /The hub is busy; try again in \d+ seconds/, fault);
+      assert.equal(await page.inputValue("[data-field=name]"), `Shield ${fault}`, `${fault}: the edit stays`);
+      assert.equal(await page.getAttribute("#view-activities", "data-dirty"), "true");
+    }
+
+    // 7. A lost reply (504) after the hub applied it: saved, not sent again.
+    await faults(["lost"]);
+    assert.match(await save(), /Saved \(the hub was slow to answer\)/);
+    assert.ok((await config()).activityList.Activities.some((a) => a.Name === "Shield reloading"));
+
+    // 8. Leaving with a picker change asks first; Cancel keeps the draft.
+    await page.click("[data-tab=buttons]");
+    await page.click('[data-button="0"] [data-press="ButtonDoublePressAction"]');
+    await page.waitForSelector("dialog.pick-sheet .pick-row");
+    await page.locator("dialog.pick-sheet .pick-row:not(.is-current)").nth(1).click();
+    await page.click('dialog.pick-sheet [data-pick="done"]');
+    await page.waitForFunction(() => document.querySelector("#view-activities")?.dataset.dirty === "true");
+    await page.evaluate(() => { window.location.hash = "#remote"; });
+    await page.waitForSelector("dialog.m-dialog");
+    assert.match(await page.textContent("dialog.m-dialog"), /Discard your changes\?/);
+    await page.click("dialog.m-dialog [data-answer='']");
+    await page.waitForFunction(() => location.hash === "#editor");
+    assert.equal(await page.getAttribute("#view-activities", "data-dirty"), "true", "the picker change is still there");
+    await page.evaluate(() => { window.location.hash = "#remote"; });
+    await page.click("dialog.m-dialog [data-answer=yes]");
+    await page.waitForSelector("#view-remote:not([hidden])");
+
+    // 9. Delete clears the root map's shortcut to it (list and confirm).
+    await page.evaluate(() => { window.location.hash = "#editor"; });
+    await page.waitForSelector("[data-ae-save]");
+    const victim = (await config()).activityList.Activities.at(-1);
+    await page.click(`[data-select="${victim["Id-"]}"]`);
+    await page.click("[data-act=more]");
+    await page.click('[data-menu-item="del"]');
+    await page.waitForSelector("dialog.m-dialog");
+    await page.click("dialog.m-dialog [data-answer=yes]");
+    await page.waitForFunction((id) => !document.querySelector(`[data-select="${id}"]`), victim["Id-"], { timeout: 30000 });
+    const afterDelete = await config();
+    assert.equal(afterDelete.activityList.Activities.some((a) => a["Id-"] === victim["Id-"]), false);
+    assert.equal(JSON.stringify(afterDelete.mapList).includes(`"ActivityId-":${victim["Id-"]}`), false);
+
+    assert.deepEqual(
+      consoleErrors.filter((t) => /Content Security Policy/.test(t)),
+      [],
+      "no request was blocked by the desktop CSP"
+    );
+  } finally {
+    if (electronApp) {
+      await electronApp.close().catch(() => {});
+    }
+    simProc.kill();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
   }
 });

@@ -107,9 +107,30 @@
 #ifndef RESOURCE_BACKUP_DIR
 #define RESOURCE_BACKUP_DIR "/data/codex/resource-backups"
 #endif
+/* The writer plugin's heartbeat: its worker rewrites this RAM file about
+   every 2 s, stamped with the boot uptime it was written at
+   (payload/activity/codexactivity.lua, configReady.publish). */
+#ifndef CONFIG_READY_FILE
+#define CONFIG_READY_FILE "/var/volatile/codex-config-ready.json"
+#endif
+#ifndef CONFIG_READY_UPTIME_FILE
+#define CONFIG_READY_UPTIME_FILE "/proc/uptime"
+#endif
 #define ACTIVITY_REQUEST_FILE "/var/volatile/codex-activity-request.json"
 #define ACTIVITY_RESPONSE_FILE "/var/volatile/codex-activity-response.json"
 #define ACTIVITY_LOCK_FILE "/var/volatile/codex-activity.lock"
+#ifndef ACTIVITY_STAGE_ACTIVITIES
+#define ACTIVITY_STAGE_ACTIVITIES "/var/volatile/codex-activity-stage-ActivityList.json"
+#endif
+#ifndef ACTIVITY_STAGE_MAPS
+#define ACTIVITY_STAGE_MAPS "/var/volatile/codex-activity-stage-MapList.json"
+#endif
+#ifndef ACTIVITY_STAGE_FUNCTIONS
+#define ACTIVITY_STAGE_FUNCTIONS "/var/volatile/codex-activity-stage-FunctionList.json"
+#endif
+#ifndef PROC_MEMINFO_PATH
+#define PROC_MEMINFO_PATH "/proc/meminfo"
+#endif
 #ifndef HA_STATE_FILE
 #define HA_STATE_FILE "/var/volatile/codex-ha-state.json"
 #endif
@@ -216,6 +237,27 @@
 #ifndef BT_WEBHOOK_LOCK_FILE
 #define BT_WEBHOOK_LOCK_FILE "/var/run/codex-bt-webhook.lock"
 #endif
+/* The two network TV services run only on a hub that has such a TV
+   (docs/ARCHITECTURE.md, "What runs while the hub is idle"). The setup files
+   that say so, the same ones androidtv_service.sh and webos_service.sh read,
+   and the scripts codex_webui starts on demand. */
+#ifndef ANDROIDTV_SERVICE
+#define ANDROIDTV_SERVICE "/data/codex/androidtv_service.sh"
+#endif
+#ifndef ANDROIDTV_TVS_FILE
+#define ANDROIDTV_TVS_FILE "/data/codex/androidtv/tvs.tsv"
+#endif
+#define ANDROIDTV_DEVICE_TAG "melodious-androidtv-"
+#ifndef WEBOS_SERVICE
+#define WEBOS_SERVICE "/data/codex/webos_service.sh"
+#endif
+#ifndef WEBOS_TVS_FILE
+#define WEBOS_TVS_FILE "/data/codex/webos/tvs.tsv"
+#endif
+#define WEBOS_DEVICE_TAG "melodious-webos-"
+#ifndef BTHID_KEYBOARD_BIN
+#define BTHID_KEYBOARD_BIN "/data/codex/bin/codex_bthid_keyboard"
+#endif
 #define BT_PAIR_AGENT_PID "/var/run/codex-bt-pair-agent.pid"
 #define BT_HID_CONTROL_PID "/var/run/codex-bt-hid-control.pid"
 /* The agents log to RAM: a launch redirect into a full /cache (jffs2) fails
@@ -269,6 +311,24 @@
    staying well above what the web app, desktop, Android and Home
    Assistant open at once. Over the cap the server answers 503. */
 #define MAX_WEBUI_CHILDREN 8
+/* Of those children the last two are reserved for health and status reads
+   (the hub's own page, /api/version, /api/config-ready, /api/system-status,
+   /api/state): a non-health request that finds the general cap taken is
+   answered 503 at once, so one slow save or reload cannot take the server
+   that answers "is the hub alive" down with it. */
+#define WEBUI_GENERAL_CHILDREN 6
+/* A client that sends nothing, or stops reading, holds its child for at most
+   this long on the way in or out, and REQUEST_READ_DEADLINE_S for the whole
+   request (a client trickling a byte at a time included). handle_client
+   re-arms the deadline per route once the request is read. */
+#define CLIENT_RECV_TIMEOUT_S 15
+#define CLIENT_SEND_TIMEOUT_S 30
+#define REQUEST_READ_DEADLINE_S 20
+#define REQUEST_DEADLINE_S 240
+#define REQUEST_LONG_DEADLINE_S 900
+/* Every 503 carries this Retry-After, so a polling client backs off instead
+   of hammering a hub that has just said it is busy. */
+#define WEBUI_RETRY_AFTER_S "5"
 #define MAX_RESOURCE_FILE (2 * 1024 * 1024)
 #define MAX_DEVICE_SETTINGS 16384
 #define MAX_HA_DEVICE_SET (256 * 1024)
@@ -306,6 +366,7 @@ struct request {
     char host[256];
     int has_origin;
     int body_truncated;
+    int low_memory;
     /* POST /api/import: set when another restore holds the import lock, in
        which case the body was not read. import_lock_fd is the held lock. */
     int import_busy;

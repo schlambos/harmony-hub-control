@@ -1477,6 +1477,63 @@ FW_WEDGE_FAILED_MESSAGE = (
     "Nothing on the hub was changed. Please run setup again later."
 )
 
+# The USB HID link is not reliably writable in the seconds right after the
+# race reboot: the gadget re-enumerates and the first bulk (staging) write
+# can fail with Windows 1167/995 or the macOS/Linux equivalents before
+# anything is staged. The LAN path survives its first write after a settle
+# because each write is a fresh connection and its 203 settle-and-retry
+# re-opens it; the USB path keeps one session handle, so it gets the same
+# treatment explicitly here: a short settle, then bounded retries of the
+# staging writes, re-opening the HID device between tries. Staging writes
+# are idempotent (the same manifest/loader bytes rewritten), so retrying a
+# staging write cannot install anything twice; the installer is only
+# triggered after every staging write has landed.
+USB_STAGING_SETTLE_SECONDS = 2.0
+USB_STAGING_RETRY_ATTEMPTS = 3
+USB_STAGING_RETRY_DELAYS = (1.0, 2.0)
+
+USB_STAGING_FAILED_MESSAGE = (
+    "USB staging did not finish: the USB link did not settle after the hub restarted, "
+    "so the installer package could not be staged. Nothing was installed and the hub "
+    "was not changed; you can start setup again. To retry over Wi-Fi instead: connect "
+    "the hub to Wi-Fi (in Troubleshooting, use USB Wi-Fi Connect), then click LAN Root "
+    "in Troubleshooting to root over Wi-Fi."
+)
+
+
+def _is_usb_root_transport(xmpp: Any) -> bool:
+    """True for the USB root transport (JsonRootTransport over UsbHbusTransport)."""
+    inner = getattr(xmpp, "transport", None)
+    return inner is not None and callable(getattr(inner, "begin_session", None)) and callable(getattr(inner, "close_session", None))
+
+
+def _is_transient_usb_error(exc: BaseException) -> bool:
+    try:
+        import harmony_usb_bridge as usb
+
+        return usb.is_transient_usb_write_error(exc)
+    except Exception:  # noqa: BLE001 - text fallback when the bridge is stubbed in tests
+        low = str(exc).lower()
+        return any(
+            needle in low
+            for needle in ("1167", "995", "hid synchronous write failed", "hid write failed", "device not connected", "no such device")
+        )
+
+
+def _reopen_usb_transport(xmpp: Any) -> None:
+    """Drop the stale HID session and open a fresh one on the re-enumerated device."""
+    inner = getattr(xmpp, "transport", None)
+    reopen = getattr(inner, "reopen_session", None)
+    if callable(reopen):
+        reopen()
+        return
+    close = getattr(xmpp, "__exit__", None)
+    if callable(close):
+        close(None, None, None)
+    enter = getattr(xmpp, "__enter__", None)
+    if callable(enter):
+        enter()
+
 
 def _fw_status_value(raw: Any) -> int | None:
     if isinstance(raw, bool):
@@ -2409,6 +2466,11 @@ def recover_from_wedged_boot(
                 if wait_for_port(host, xmpp_port, 30):
                     transport.open()
             elif isinstance(transport, JsonRootTransport):
+                # The pre-reboot session handle is stale (the gadget
+                # re-enumerated); begin_session() alone would keep it, and
+                # its first write is the 1167/995 staging failure. Force a
+                # fresh handle on the re-enumerated device.
+                transport.__exit__(None, None, None)
                 transport.__enter__()
             return outcome
         print(f"Attempt {attempt}/{max_boots} missed the startup window before Logitech's servers hung.")
@@ -2679,23 +2741,68 @@ def upload_and_install(
             return
         json_put(xmpp, path, file_name, content, label)
 
+    # USB only: the link needs a short settle after the race reboot, and the
+    # first staging writes get the LAN path's settle-and-retry treatment —
+    # bounded retries on the transient post-reboot HID errors (1167/995 and
+    # equivalents), re-opening the HID device between tries. LAN (XMPP /
+    # WebSocket) writes are fresh connections and keep their existing 203
+    # settle-and-retry in raw_log_put above, unchanged.
+    is_usb_staging = _is_usb_root_transport(xmpp)
+
+    def staging_write(write: Any, label: str) -> None:
+        if not is_usb_staging:
+            write()
+            return
+        last_exc: BaseException | None = None
+        for attempt in range(1, USB_STAGING_RETRY_ATTEMPTS + 1):
+            try:
+                write()
+                return
+            except BaseException as exc:  # noqa: BLE001 - re-raised unless transient USB
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)) or not _is_transient_usb_error(exc):
+                    raise
+                last_exc = exc
+                if attempt >= USB_STAGING_RETRY_ATTEMPTS:
+                    break
+                delay = USB_STAGING_RETRY_DELAYS[min(attempt - 1, len(USB_STAGING_RETRY_DELAYS) - 1)]
+                print(
+                    f"{label}: USB link not settled yet ({exc}); waiting {delay:g}s, "
+                    f"re-opening the HID device and retrying "
+                    f"(attempt {attempt + 1}/{USB_STAGING_RETRY_ATTEMPTS})..."
+                )
+                time.sleep(delay)
+                try:
+                    _reopen_usb_transport(xmpp)
+                except Exception as reopen_exc:  # noqa: BLE001 - the retry below reports it
+                    print(f"{label}: re-opening the HID device did not complete: {reopen_exc}")
+        raise SystemExit(USB_STAGING_FAILED_MESSAGE) from last_exc
+
     step("Staging Installer Package")
     info(f"Temporary package: {package_name}")
     info(f"Temporary stage path: {stage_path}")
     info("Writing a tiny Lua loader plus split installer chunks so the hub's log writer does not create empty files.")
     print(f"Uploading Lua installer package {package_name}...")
-    structured_put(data_traversal_path(package_abs), "manifest.json", {"plugin": package_name}, "write package manifest")
-    structured_put(data_traversal_path(stage_chunks_abs), ".mkdir.json", {"ok": True}, "create stage chunks dir")
-    raw_log_put(cache_traversal_path(package_abs + "/" + package_name + ".lua"), build_loader_lua(stage_path), "write package loader lua")
+    if is_usb_staging:
+        info(
+            f"Letting the USB link settle for {USB_STAGING_SETTLE_SECONDS:g}s after the hub restart "
+            "before the first staging write..."
+        )
+        time.sleep(USB_STAGING_SETTLE_SECONDS)
+    staging_write(lambda: structured_put(data_traversal_path(package_abs), "manifest.json", {"plugin": package_name}, "write package manifest"), "write package manifest")
+    staging_write(lambda: structured_put(data_traversal_path(stage_chunks_abs), ".mkdir.json", {"ok": True}, "create stage chunks dir"), "create stage chunks dir")
+    staging_write(lambda: raw_log_put(cache_traversal_path(package_abs + "/" + package_name + ".lua"), build_loader_lua(stage_path), "write package loader lua"), "write package loader lua")
     stager_parts = split_text(build_stager_lua(stage_path), LUA_CHUNK_SIZE)
     info(f"Hub-side installer Lua split into {len(stager_parts)} parts of at most {LUA_CHUNK_SIZE} bytes.")
-    raw_log_put(cache_traversal_path(stage_path + "/loader.count"), str(len(stager_parts)) + "\n", "write loader count")
+    staging_write(lambda: raw_log_put(cache_traversal_path(stage_path + "/loader.count"), str(len(stager_parts)) + "\n", "write loader count"), "write loader count")
     for index, part in enumerate(stager_parts, 1):
-        raw_log_put(cache_traversal_path(stage_path + f"/loader.{index}"), part, f"loader part {index}/{len(stager_parts)}")
-    structured_put(
-        data_traversal_path(stage_path),
-        "manifest.json",
-        json.dumps(manifest, separators=(",", ":")) + "\n",
+        staging_write(lambda part=part, index=index: raw_log_put(cache_traversal_path(stage_path + f"/loader.{index}"), part, f"loader part {index}/{len(stager_parts)}"), f"loader part {index}/{len(stager_parts)}")
+    staging_write(
+        lambda: structured_put(
+            data_traversal_path(stage_path),
+            "manifest.json",
+            json.dumps(manifest, separators=(",", ":")) + "\n",
+            "write stage manifest",
+        ),
         "write stage manifest",
     )
 

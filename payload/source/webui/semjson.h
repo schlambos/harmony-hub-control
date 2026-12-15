@@ -32,6 +32,25 @@ struct semantic_json_doc {
     int node_capacity;
 };
 
+struct semantic_json_hash {
+    uint64_t h1;
+    uint64_t h2;
+};
+
+int semantic_json_hash_mem(
+    const char *text,
+    size_t len,
+    struct semantic_json_hash *out
+);
+int semantic_json_hash_file(
+    const char *path,
+    size_t maxlen,
+    struct semantic_json_hash *out
+);
+int semantic_json_hash_equal(
+    const struct semantic_json_hash *a,
+    const struct semantic_json_hash *b
+);
 int json_text_matches(
     const char *actual,
     size_t actual_len,

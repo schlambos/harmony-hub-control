@@ -195,7 +195,14 @@ data class ResolvedButtonAction(
     val hasHold: Boolean
         get() = (!holdCommand.isNullOrBlank() && !holdDeviceId.isNullOrBlank()) || holdSequenceId != null
     val summaryText: String
-        get() = if (pressSequenceId != null) "Runs “${pressSequenceName ?: "sequence"}”" else "$pressDeviceName · $pressCommand"
+        get() = when {
+            pressSequenceId != null -> "Runs “${pressSequenceName ?: "sequence"}”"
+            pressCommand.isNotBlank() -> "$pressDeviceName · $pressCommand"
+            // #542: a key that only does something when held.
+            holdSequenceId != null -> "No press · Hold: runs “${holdSequenceName ?: "a sequence"}”"
+            hasHold -> "No press · Hold: $holdDeviceName · $holdCommand"
+            else -> "No press"
+        }
 }
 
 /**

@@ -13,6 +13,7 @@ import { forgetTv, forgetWebOsTv, getAndroidTvStatus, getConfig, getDeviceState,
 import { onPairingProblems, pairingProblemsFor } from "../pairing-problems.js";
 import * as hub from "../state.js";
 import {
+  beginSave,
   confirmDialog,
   escapeHtml,
   icon,
@@ -24,6 +25,7 @@ import {
   sectionLabel,
   setAppBar,
   snackbar,
+  snackbarBusy,
   spinner,
 } from "../ui/shell.js";
 import { resolveSkinPowerAction } from "./control-power.js";
@@ -654,7 +656,7 @@ export function createDevicesView(section) {
   async function refreshWebOsDevice(d) {
     const id = webOsIdOf(d);
     if (!id) return;
-    snackbar(`Refreshing inputs and apps from ${d.name}…`);
+    const endBusy = snackbarBusy(`Refreshing inputs and apps from ${d.name}…`);
     try {
       const res = await refreshWebOsTv({ id });
       if (!res?.ok) throw new Error(res?.error || "Could not refresh from the TV.");
@@ -678,6 +680,8 @@ export function createDevicesView(section) {
       snackbar(`Updated ${d.name} (${inputs.length} HDMI input${inputs.length === 1 ? "" : "s"}, ${apps.length} app${apps.length === 1 ? "" : "s"})`);
     } catch (error) {
       snackbar(error.message || "Could not refresh inputs and apps.", { error: true });
+    } finally {
+      endBusy();
     }
   }
 
@@ -806,7 +810,7 @@ export function createDevicesView(section) {
       destructive: true,
     });
     if (!ok) return;
-    snackbar(`Deleting ${d.name}…`);
+    const endBusy = snackbarBusy(`Deleting ${d.name}…`);
     try {
       // The hub's own copy decides, not the one on screen.
       const config = await getConfig();
@@ -876,6 +880,8 @@ export function createDevicesView(section) {
       else if (!section.hidden && page === "list") showStrandedTvs();
     } catch (error) {
       snackbar(error.message || "Delete failed.", { error: true });
+    } finally {
+      endBusy();
     }
   }
 
@@ -913,7 +919,10 @@ export function createDevicesView(section) {
         destructive: true,
       })) return;
     }
-    snackbar(remove ? `Removing ${d.name}'s remote screen…` : `Building ${d.name}'s remote screen…`);
+    // The hub reloads its engine for this: busy until it answers (#310).
+    const endBusy = snackbarBusy(remove
+      ? `Removing ${d.name}'s remote screen… about 20 seconds`
+      : `Building ${d.name}'s remote screen… about 20 seconds`);
     try {
       const result = await saveDeviceScreen({ deviceId: d.id, remove });
       await hub.refreshConfig().catch(() => {});
@@ -928,10 +937,16 @@ export function createDevicesView(section) {
       }
     } catch (error) {
       snackbar(error.message || "The remote screen was not saved.", { error: true });
+    } finally {
+      endBusy();
     }
   }
 
-  async function saveTouchKeys(d, options, onError = (message) => snackbar(message, { error: true })) {
+  /* `busy: false` when a sheet shows the busy state itself (beginSave). */
+  async function saveTouchKeys(d, options, onError = (message) => snackbar(message, { error: true }), { busy = true } = {}) {
+    const endBusy = busy
+      ? snackbarBusy(options.reset ? `Resetting ${d.name}'s keys… about 20 seconds` : `Saving ${d.name}'s remote screen keys… about 20 seconds`)
+      : () => {};
     try {
       const result = await saveDeviceKeys({ deviceId: d.id, ...options });
       await hub.refreshConfig().catch(() => {});
@@ -942,6 +957,8 @@ export function createDevicesView(section) {
     } catch (error) {
       onError(error.message || "The remote screen keys were not saved.");
       return false;
+    } finally {
+      endBusy();
     }
   }
 
@@ -968,6 +985,7 @@ export function createDevicesView(section) {
             </div>
             <p class="pick-now">${screenSyncNote}</p>
             <p class="pick-now" role="alert" data-screen-key-error hidden></p>
+            <p class="pick-now" role="status" data-saving-note hidden></p>
           </div>
           <div class="m-list" data-screen-key-list></div>`;
         const list = content.querySelector("[data-screen-key-list]");
@@ -984,16 +1002,15 @@ export function createDevicesView(section) {
           const done = event.target.closest("[data-save-screen-keys]");
           if (done) {
             if (changes.size === 0) return close();
-            const buttons = content.querySelectorAll("button");
             const errorNote = content.querySelector("[data-screen-key-error]");
             errorNote.hidden = true;
-            buttons.forEach((button) => { button.disabled = true; });
+            const endBusy = beginSave(content, { button: done });
             if (await saveTouchKeys(d, { changes }, (message) => {
               errorNote.textContent = message;
               errorNote.hidden = false;
-            })) close();
+            }, { busy: false })) close();
             else {
-              buttons.forEach((button) => { button.disabled = false; });
+              endBusy();
               done.focus();
             }
             return;
@@ -1057,6 +1074,7 @@ export function createDevicesView(section) {
             </div>
             <p class="pick-now">${screenSyncNote}</p>
             <p class="pick-now" role="alert" data-screen-row-error hidden></p>
+            <p class="pick-now" role="status" data-saving-note hidden></p>
           </div>
           <div data-screen-row-body></div>`;
         const body = content.querySelector("[data-screen-row-body]");
@@ -1123,7 +1141,8 @@ export function createDevicesView(section) {
             if (problem) return showError(problem);
             saving = true;
             showError(null);
-            content.querySelectorAll("button").forEach((button) => { button.disabled = true; });
+            // Busy for the whole save: the hub reloads its engine, about 20 s (#310).
+            const endBusy = beginSave(content, { button: event.target.closest("[data-save-screen-rows]") });
             try {
               const result = await saveDeviceScreenRows({ deviceId: d.id, rows: deviceScreenRowEdits(rows) });
               await hub.refreshConfig().catch(() => {});
@@ -1133,7 +1152,7 @@ export function createDevicesView(section) {
               close();
             } catch (error) {
               saving = false;
-              content.querySelectorAll("button").forEach((button) => { button.disabled = false; });
+              endBusy();
               showError(error.message || "The remote screen rows were not saved.");
             }
             return;

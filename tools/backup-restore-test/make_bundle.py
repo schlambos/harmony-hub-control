@@ -51,6 +51,33 @@ def main():
                 with open(p, "rb") as f:
                     files["resources/" + name] = base64.b64encode(f.read()).decode()
         files["resources/index.json"] = "{}"
+        # Same-hub-only settings: masked like the rest (the webos client key
+        # is the last TSV field). The Android TV private key is masked by
+        # omission; its certificates are public and ride along as base64.
+        for name in ("bthid_target", "bthid_profile", "usb_eth.conf"):
+            v = read(os.path.join(root, "codex", name))
+            if v: files[name] = mask(v)
+        def mask_webos_tsv(text):
+            lines = []
+            for line in mask(text).splitlines():
+                fields = line.split("\t")
+                if len(fields) >= 6: fields[5] = "MASKED"
+                lines.append("\t".join(fields))
+            return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+        for folder in ("androidtv", "webos"):
+            folder_path = os.path.join(root, "codex", folder)
+            if not os.path.isdir(folder_path): continue
+            for name in sorted(os.listdir(folder_path)):
+                p = os.path.join(folder_path, name)
+                if os.path.islink(p) or not os.path.isfile(p): continue
+                if name == "client.key.der": continue
+                if os.path.getsize(p) == 0 or os.path.getsize(p) > 2 * 1024 * 1024: continue
+                if name.endswith(".der"):
+                    with open(p, "rb") as f:
+                        files[folder + "/" + name] = base64.b64encode(f.read()).decode()
+                elif name.endswith(".tsv"):
+                    text = read(p)
+                    files[folder + "/" + name] = mask_webos_tsv(text) if folder == "webos" else mask(text)
         files["account/Context.json"] = '{"AccountId-":0}'
         files["account/preferences"] = '{"mode":3,"remoteId":15390924,"authToken":"MASKED"}'
         files["account/statedigest"] = '{"activityId":"-1","activityStatus":0}'

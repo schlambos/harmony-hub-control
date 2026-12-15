@@ -5,6 +5,7 @@
 #include "io.h"
 #include "json.h"
 #include "routes_remotes.h"
+#include "sysconfig.h"
 #ifndef REMOTE_DIAG_NO_SYSLOG
 #include <syslog.h>
 #endif
@@ -16,6 +17,15 @@
  *                                 what the capture is doing and the verdict
  *                                 (?lines=1 adds the captured lines)
  * POST /api/remotes/diagnostics   {"action":"start"|"stop","restart":bool}
+ *                                 {"action":"repair_hub_setup","confirm":true}
+ *
+ * repair_hub_setup (#278): a hub that Logitech's cloud activated in mode 2
+ * (Extender) and was rooted later keeps mode 2 in provision/preferences, so
+ * its offline setup is never seeded and a remote pairs but never syncs. With
+ * the cloud blocker on and the number 2 in the file, it keeps a copy as
+ * preferences.mode2.bak (an older copy moves to .bak.1), changes that one
+ * token to 3 (every other byte stays), reads the file back, and restarts the
+ * hub. The boot-time repair in netservicestarter.lua does the same on its own.
  *
  * A capture is one process that streams `logread -f`, keeps only the lines
  * about a remote's setup and the radio, masks every private value on the hub
@@ -34,6 +44,22 @@
 #define DIAG_MARKER_WAIT_MS 10000
 /* Left in the file for the line that says it filled up. */
 #define DIAG_FULL_NOTE "-- capture full --\n"
+/* #278: the copy "Repair hub setup" keeps of provision/preferences. */
+#define DIAG_MODE2_BACKUP_NAME "preferences.mode2.bak"
+#define DIAG_MODE2_BACKUP_PATH ACCOUNT_PREFERENCES_FILE ".mode2.bak"
+#define DIAG_MODE2_BACKUP_OLD_PATH ACCOUNT_PREFERENCES_FILE ".mode2.bak.1"
+/* The hub doctor's log (netservicestarter.lua offlineSetup.DOCTOR_LOG). */
+#ifndef HUB_DOCTOR_LOG
+#define HUB_DOCTOR_LOG "/data/codex/hub-doctor.log"
+#endif
+/* The hub doctor's reboot record (offlineSetup.DOCTOR_REBOOT_FILE). */
+#ifndef HUB_DOCTOR_REBOOT_FILE
+#define HUB_DOCTOR_REBOOT_FILE "/data/codex/hub-doctor-reboot"
+#endif
+/* The restart after a repair: the answer is sent first. The tests replace it. */
+#ifndef REMOTE_DIAG_REBOOT_CMD
+#define REMOTE_DIAG_REBOOT_CMD "(sleep 3; /sbin/reboot) >/dev/null 2>&1 &"
+#endif
 
 static volatile sig_atomic_t diag_stop_flag = 0;
 
@@ -457,6 +483,28 @@ struct diag_state {
     char two_screen[16];
 };
 
+/* Reads the doctor's reboot record and returns 1 while its cap holds, with
+   the rule in `rule`. A record that exists but cannot be parsed fails closed,
+   as the doctor does: the cap holds. */
+static int diag_doctor_reboot_cap(char *rule, size_t rulelen) {
+    struct stat st;
+    char *text;
+    long last_epoch = 0, last_uptime = -1;
+    int skips = 0, capped;
+    if (rule && rulelen) rule[0] = 0;
+    if (stat(HUB_DOCTOR_REBOOT_FILE, &st) != 0) return 0;
+    text = diag_read_small(HUB_DOCTOR_REBOOT_FILE, 1024);
+    if (!text || !rdiag_doctor_reboot_parse(text, rule, rulelen, &last_epoch, &last_uptime, &skips)) {
+        free(text);
+        if (rule && rulelen) snprintf(rule, rulelen, "setup");
+        return 1;
+    }
+    free(text);
+    capped = rdiag_doctor_reboot_capped((long)time(NULL), last_epoch, last_uptime, skips);
+    if (!capped && rule && rulelen) rule[0] = 0;
+    return capped;
+}
+
 static void diag_two_screen(char *out, size_t outlen) {
     char text[32];
     int n = read_text(BACKUP_TWO_SCREEN_CONF, text, sizeof(text));
@@ -478,6 +526,7 @@ static void diag_read_state(struct diag_state *d, int read_radio) {
     text = diag_read_small(ACCOUNT_PREFERENCES_FILE, 65536);
     rdiag_prefs_parse(text, &d->s);
     free(text);
+    d->s.cloud_blocker = load_cloud_blocker() ? RDIAG_YES : RDIAG_NO;
     text = diag_read_small(ACCOUNT_STATEDIGEST_FILE, 65536);
     rdiag_digest_parse(text, &d->s);
     free(text);
@@ -500,6 +549,8 @@ static void diag_read_state(struct diag_state *d, int read_radio) {
     }
     remotes_multi_remote_state(&d->multi_enabled, &d->multi_active);
     diag_two_screen(d->two_screen, sizeof(d->two_screen));
+    d->s.doctor_reboot_capped = diag_doctor_reboot_cap(d->s.doctor_reboot_rule,
+        sizeof(d->s.doctor_reboot_rule));
 }
 
 /* ---------------------------------------------------------------------- */
@@ -509,6 +560,7 @@ static void diag_read_state(struct diag_state *d, int read_radio) {
 static const char *diag_mode_word(int mode) {
     switch (mode) {
     case RDIAG_MODE_NUMERIC_3: return "number3";
+    case RDIAG_MODE_NUMERIC_2: return "number2";
     case RDIAG_MODE_STRING_3: return "string3";
     case RDIAG_MODE_UNSET: return "missing";
     case RDIAG_MODE_OTHER: return "other";
@@ -657,7 +709,75 @@ static void diag_write_body(FILE *f, int with_lines, const char *extra) {
     json_write_string(f, verdict.title);
     fputs(",\"detail\":", f);
     json_write_string(f, verdict.detail);
+    if (verdict.repair == RDIAG_REPAIR_MODE2) {
+        /* What "Repair hub setup" will do, in the words the page shows before it asks. */
+        fputs(",\"repair\":{\"kind\":\"mode2\",\"available\":true,\"backup\":\"" DIAG_MODE2_BACKUP_NAME "\","
+            "\"steps\":[\"Save a copy of the hub's setup file as " DIAG_MODE2_BACKUP_NAME ".\","
+            "\"Change the setup mode in that file from 2 to 3.\","
+            "\"Restart the hub once. It is back in about two minutes.\"],"
+            "\"keeps\":\"Your account, remotes, devices and activities are not changed.\"}", f);
+    } else if (verdict.repair == RDIAG_REPAIR_MODE2_BLOCKER_OFF) {
+        fputs(",\"repair\":{\"kind\":\"mode2\",\"available\":false,\"reason\":\"cloud_blocker_off\"}", f);
+    } else if (verdict.repair == RDIAG_REPAIR_DOCTOR) {
+        int rules = rdiag_doctor_rules(&d.s), first = 1;
+        fputs(",\"repair\":{\"kind\":\"doctor\",\"available\":true,\"rules\":[", f);
+        if (rules & RDIAG_RULE_ACCOUNT) { fputs("\"account\"", f); first = 0; }
+        if (rules & RDIAG_RULE_MODE) { fputs(first ? "\"mode\"" : ",\"mode\"", f); first = 0; }
+        if (rules & RDIAG_RULE_SESSION) { fputs(first ? "\"session\"" : ",\"session\"", f); first = 0; }
+        if (rules & RDIAG_RULE_SEED) { fputs(first ? "\"seed\"" : ",\"seed\"", f); first = 0; }
+        fputs("],\"steps\":[", f);
+        first = 1;
+        if (rules & RDIAG_RULE_ACCOUNT) {
+            fputs("\"Give the hub its local account id. A copy of the setup file is kept as preferences.account.bak.\"", f);
+            first = 0;
+        }
+        if (rules & RDIAG_RULE_MODE) {
+            fputs(first ? "" : ",", f);
+            fputs("\"Set the setup mode to the number 3. A copy of the setup file is kept as preferences.mode<old mode>.bak.\"", f);
+            first = 0;
+        }
+        if (rules & RDIAG_RULE_SESSION) {
+            fputs(first ? "" : ",", f);
+            fputs("\"Close the setup session left open in Context. A copy is kept as Context.json.doctor.bak.\"", f);
+            first = 0;
+        }
+        if (rules & RDIAG_RULE_SEED) {
+            fputs(first ? "" : ",", f);
+            fputs("\"Add the setup records a remote needs, where they are missing.\"", f);
+        }
+        fputs(",\"Restart the hub once. It is back in about two minutes.\"],"
+            "\"keeps\":\"Your remotes, devices and activities are not changed.\"}", f);
+    } else if (verdict.repair == RDIAG_REPAIR_DOCTOR_BLOCKER_OFF) {
+        fputs(",\"repair\":{\"kind\":\"doctor\",\"available\":false,\"reason\":\"cloud_blocker_off\"}", f);
+    } else if (verdict.repair == RDIAG_REPAIR_DOCTOR_CAPPED) {
+        fputs(",\"repair\":{\"kind\":\"doctor\",\"available\":false,\"reason\":\"doctor_reboot_capped\"}", f);
+    }
     fputs("}", f);
+    /* What the hub doctor changed at boot, newest last (Sprint 3): the
+       rule, what it did and the copy it kept. No values from the files. */
+    {
+        char *doctor = diag_read_small(HUB_DOCTOR_LOG, 8192);
+        const char *p = doctor;
+        int first = 1;
+        fputs(",\"doctor\":[", f);
+        while (p && *p) {
+            const char *nl = strchr(p, '\n');
+            size_t n = nl ? (size_t)(nl - p) : strlen(p);
+            if (n && n < sizeof(line)) {
+                memcpy(line, p, n);
+                line[n] = 0;
+                if (rdiag_redact(line, red, sizeof(red) - 1)) {
+                    fputs(first ? "" : ",", f);
+                    json_write_string(f, red);
+                    first = 0;
+                }
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+        fputs("]", f);
+        free(doctor);
+    }
 
     if (with_lines) {
         const char *p = capture ? capture : "";
@@ -703,13 +823,142 @@ static void diag_send_error(int fd, const char *status, const char *message) {
     fclose(f);
 }
 
+/* The file's text again, to check what was written. 1 when it is the same. */
+static int diag_file_is(const char *path, const char *want, size_t want_len) {
+    size_t n = 0;
+    char *got = read_file_alloc(path, want_len + 4096, &n);
+    int same = got && n == want_len && memcmp(got, want, want_len) == 0;
+    free(got);
+    return same;
+}
+
+/* #278: mode 2 to 3. Every refusal says what is wrong and changes nothing. */
+static void diag_repair_hub_setup(int fd, const struct request *req) {
+    struct rdiag_static s;
+    struct stat st;
+    char *text = NULL, *out = NULL;
+    size_t n = 0;
+    int file_mode = 0600;
+    FILE *f;
+
+    if (json_top_bool(req->body, "confirm", 0) != 1) {
+        diag_send_error(fd, "400 Bad Request",
+            "Repair hub setup changes the hub's setup file and restarts the hub, so it needs {\"confirm\":true}.");
+        return;
+    }
+    {
+        char rule[16], msg[400];
+        if (diag_doctor_reboot_cap(rule, sizeof(rule))) {
+            snprintf(msg, sizeof(msg),
+                "The hub tried to repair its setup (%s) and the repair didn't stick, so it stopped restarting. Restart the hub once by hand; if this message comes back, post the remote setup check's report on GitHub. Nothing was changed.",
+                rule[0] ? rule : "setup");
+            diag_send_error(fd, "409 Conflict", msg);
+            return;
+        }
+    }
+    text = read_file_alloc(ACCOUNT_PREFERENCES_FILE, 65536, &n);
+    if (!text || n == 0) {
+        free(text);
+        diag_send_error(fd, "409 Conflict", "The hub's setup file could not be read, so nothing was changed.");
+        return;
+    }
+    rdiag_static_init(&s);
+    rdiag_prefs_parse(text, &s);
+    if (!s.prefs_read || s.mode != RDIAG_MODE_NUMERIC_2) {
+        /* Sprint 3: every other rule runs in the hub doctor at boot, so the
+           repair is one restart. The same rules decide whether it is offered. */
+        struct diag_state ds;
+        int rules;
+        free(text);
+        diag_read_state(&ds, 0);
+        rules = rdiag_doctor_rules(&ds.s);
+        if (!rules || (rules & RDIAG_RULE_UNFIXABLE)) {
+            diag_send_error(fd, "409 Conflict",
+                "The hub's setup has nothing the hub can repair by itself, so nothing was changed.");
+            return;
+        }
+        if (!load_cloud_blocker()) {
+            diag_send_error(fd, "409 Conflict",
+                "The cloud blocker is off. Turn it on in Settings, System first: with it off, mode 3 would make the hub try Logitech's servers. Nothing was changed.");
+            return;
+        }
+#ifndef REMOTE_DIAG_NO_SYSLOG
+        syslog(LOG_NOTICE, "codex hub doctor: repair requested from the web UI (rules %d), restarting", rules);
+#endif
+        f = send_json_start(fd, "200 OK");
+        if (!f) return;
+        fputs("{\"ok\":true,\"action\":\"repair_hub_setup\",\"repaired\":false,\"doctor\":true,\"rebooting\":true,"
+            "\"message\":\"The hub is restarting and repairs its setup as it starts. It is back in about two minutes; run this check again then.\"}\n", f);
+        fclose(f);
+        shutdown(fd, SHUT_WR);
+        if (system(REMOTE_DIAG_REBOOT_CMD) != 0) {}
+        return;
+    }
+    if (!load_cloud_blocker()) {
+        free(text);
+        diag_send_error(fd, "409 Conflict",
+            "The cloud blocker is off. Turn it on in Settings, System first: with it off, mode 3 would make the hub try Logitech's servers. Nothing was changed.");
+        return;
+    }
+    out = malloc(n + 1);
+    if (!out || rdiag_prefs_set_mode3(text, out, n + 1) != 0) {
+        free(text);
+        free(out);
+        diag_send_error(fd, "409 Conflict",
+            "The hub's setup file is not in a shape this repair can change safely, so nothing was changed.");
+        return;
+    }
+    if (stat(ACCOUNT_PREFERENCES_FILE, &st) == 0) file_mode = (int)(st.st_mode & 0777);
+
+    /* The copy first. An older copy moves aside rather than being overwritten. */
+    if (stat(DIAG_MODE2_BACKUP_PATH, &st) == 0) rename(DIAG_MODE2_BACKUP_PATH, DIAG_MODE2_BACKUP_OLD_PATH);
+    if (write_file_atomic_ex(DIAG_MODE2_BACKUP_PATH, text, n, 0, 0600) != 0 ||
+            !diag_file_is(DIAG_MODE2_BACKUP_PATH, text, n)) {
+        free(text);
+        free(out);
+        diag_send_error(fd, "500 Internal Server Error",
+            "The hub could not keep a copy of its setup file, so nothing was changed.");
+        return;
+    }
+    if (write_file_atomic_ex(ACCOUNT_PREFERENCES_FILE, out, n, 0, file_mode) != 0 ||
+            !diag_file_is(ACCOUNT_PREFERENCES_FILE, out, n)) {
+        /* Put the original back; the copy stays. */
+        write_file_atomic_ex(ACCOUNT_PREFERENCES_FILE, text, n, 0, file_mode);
+        free(text);
+        free(out);
+        diag_send_error(fd, "500 Internal Server Error",
+            "The hub could not save the change, so its setup file was put back as it was. Nothing was changed.");
+        return;
+    }
+#ifndef REMOTE_DIAG_NO_SYSLOG
+    syslog(LOG_NOTICE, "codex hub setup: mode 2 changed to 3 from the web UI; copy kept as %s, restarting", DIAG_MODE2_BACKUP_NAME);
+#endif
+    free(text);
+    free(out);
+
+    f = send_json_start(fd, "200 OK");
+    if (!f) return;
+    fputs("{\"ok\":true,\"action\":\"repair_hub_setup\",\"repaired\":true,\"backup\":\"" DIAG_MODE2_BACKUP_NAME "\","
+        "\"rebooting\":true,\"message\":\"The hub's setup mode is now 3 and a copy of the old file is kept as "
+        DIAG_MODE2_BACKUP_NAME ". The hub is restarting and is back in about two minutes.\"}\n", f);
+    fclose(f);
+    /* End the response now: the restart job inherits this socket and would
+       otherwise hold the close-delimited reply open until the hub goes down. */
+    shutdown(fd, SHUT_WR);
+    if (system(REMOTE_DIAG_REBOOT_CMD) != 0) {}
+}
+
 void render_remote_diag_set_json(int fd, const struct request *req) {
     int action = 0, restart = 0, rc;
     char extra[96];
     FILE *f;
     if (rdiag_parse_request(req->body, &action, &restart) != 0) {
         diag_send_error(fd, "400 Bad Request",
-            "Send {\"action\":\"start\"} or {\"action\":\"stop\"} (and \"restart\": true to start over).");
+            "Send {\"action\":\"start\"} or {\"action\":\"stop\"} (and \"restart\": true to start over), or {\"action\":\"repair_hub_setup\",\"confirm\":true}.");
+        return;
+    }
+    if (action == 3) {
+        diag_repair_hub_setup(fd, req);
         return;
     }
     if (action == 1) {

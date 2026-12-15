@@ -1,5 +1,13 @@
 import { serializeForm, extractMsgDiv } from "./setup-parsers.js";
 
+/* The hub's 507 refusal (32 MB stage 1: a save is refused before anything
+   is written when free memory can't cover it safely). Whatever wording a
+   hub build sends, a save path shows this: what happened, that nothing
+   changed, and what to do — try again in a moment, restart if it keeps
+   happening. */
+export const LOW_MEMORY_MESSAGE =
+  "Not enough free memory on this hub right now to save safely. Nothing was changed; try again in a moment, and restart the hub if it keeps happening.";
+
 export class ApiError extends Error {
   // data: the hub's JSON answer, when it sent one (e.g. { restricted: true }).
   constructor(message, status, data = null) {
@@ -35,18 +43,24 @@ async function request(path, { method = "GET", body, form, rawBody } = {}) {
   }
 
   const raw = await response.text();
+  // A busy hub says when to come back (503 with Retry-After, in seconds).
+  const fail = (message, data = null) => {
+    const error = new ApiError(message, response.status, data);
+    const after = Number(response.headers?.get?.("Retry-After"));
+    if (Number.isFinite(after) && after > 0) error.retryAfter = after;
+    return error;
+  };
   let json = null;
   if (raw) {
     try {
       json = JSON.parse(raw);
     } catch (_) {
-      throw new ApiError(raw.slice(0, 120) || `HTTP ${response.status}`, response.status);
+      throw fail(response.status === 507 ? LOW_MEMORY_MESSAGE : raw.trim().slice(0, 120) || `HTTP ${response.status}`);
     }
   }
 
   if (!response.ok || (json && json.ok === false)) {
-    const message = (json && (json.error || json.message)) || `HTTP ${response.status}`;
-    throw new ApiError(message, response.status, json);
+    throw fail(response.status === 507 ? LOW_MEMORY_MESSAGE : (json && (json.error || json.message)) || `HTTP ${response.status}`, json);
   }
   return json ?? { ok: true };
 }
@@ -86,6 +100,17 @@ export function saveActivity({ baseRevision, activityList, mapList, functionList
     method: "POST",
     body: { baseRevision, activityList, mapList, functionList, syncRemote },
   });
+}
+
+// Publish the saved setup to the paired remotes again, without a change.
+export function syncActivities() {
+  return request("/api/activity-sync", { method: "POST" });
+}
+
+// Store an activity icon (70x70 PNG and its 38x38 thumbnail, data: URLs);
+// answers its ImageKey, which the activity carries from its next save.
+export function saveActivityIcon({ image, thumbnail }) {
+  return request("/api/activity-icon", { method: "POST", body: { image, thumbnail } });
 }
 
 // Every activity's time restrictions: { activities: { "<id>": [{ days, start, end }] } }.
@@ -208,6 +233,17 @@ export function setRemoteDiagnostics(action, { restart = false } = {}) {
   return request("/api/remotes/diagnostics", {
     method: "POST",
     body: restart ? { action, restart: true } : { action },
+  });
+}
+
+// #278: "Repair hub setup". A hub that Logitech's cloud activated in mode 2
+// keeps that mode after it is rooted, so a screen remote pairs and never
+// syncs. The hub saves a copy of its setup file, changes the mode to 3 and
+// restarts. Only sent after the person has read what it will do.
+export function repairHubSetup() {
+  return request("/api/remotes/diagnostics", {
+    method: "POST",
+    body: { action: "repair_hub_setup", confirm: true },
   });
 }
 

@@ -37,6 +37,7 @@ import * as hub from "../state.js";
 import { confirmDialog, escapeHtml, iconTile, listRow, sectionLabel, snackbar, spinner } from "../ui/shell.js";
 import {
   ACTIVITY_BUTTONS,
+  CRADLE_SEQUENCE,
   DIAGNOSTICS_STEPS,
   PAIRING_STEPS,
   RF_SLOTS,
@@ -45,6 +46,7 @@ import {
   buildRemoteActivityMapsMapList,
   diagnosticsCaptureStatus,
   diagnosticsChecks,
+  diagnosticsDoctorLog,
   diagnosticsVerdict,
   firstSyncGuidance,
   keyComparison,
@@ -69,7 +71,7 @@ import {
   uploadRequest,
 } from "./remote-background-model.js";
 import { saveMapList } from "./map-save.js";
-import { createDiagnosticsController } from "./remote-diagnostics.js";
+import { createDiagnosticsController, REPAIR_POLL_MS } from "./remote-diagnostics.js";
 import { hasRemoteMaps } from "./touch-model.js";
 import { COMPANION_EQUAD, SCREEN_EQUAD, hasHomeButtons, homeRemote, screenVariantSkin } from "./home-buttons-model.js";
 
@@ -82,10 +84,20 @@ const PAIR_STEPS_SENTENCE = `On a Harmony Smart Control or a remote with a scree
 /* What a screen remote needs after pairing, numbered. Kept next to the
    pairing window because that is where people are when the remote stays on
    the myharmony.com screen (#278, #296, HA#33). */
+/* The cradle order, open (not behind a summary): users only learned it on
+   Reddit (#422, #402). Shown while the window is open and after a screen
+   remote pairs. */
+function cradleSequenceCard() {
+  return `<div class="remotes-provisioning" data-cradle-sequence>
+      <p class="remotes-diag-lead">A remote with a screen (Touch, Ultimate, Elite, 950): do this in order</p>
+      <ol class="m-list-note">${CRADLE_SEQUENCE.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ol>
+    </div>`;
+}
+
 function screenProvisioningCard() {
-  return `<details class="remotes-provisioning">
-      <summary>After a remote with a screen pairs</summary>
-      <ol class="m-list-note">${SCREEN_PROVISIONING_STEPS.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ol>
+  return `${cradleSequenceCard()}<details class="remotes-provisioning">
+      <summary>If it still doesn't sync</summary>
+      <ol class="m-list-note">${SCREEN_PROVISIONING_STEPS.slice(2).map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ol>
     </details>`;
 }
 
@@ -234,9 +246,10 @@ export function createRemotesView(section) {
       conflict: "notice-error",
       error: "notice-error",
     };
+    const sequence = guidance.kind === "cradle" || guidance.kind === "waiting" ? cradleSequenceCard() : "";
     return `<div class="notice ${classes[guidance.kind] || "notice-info"}" role="status" data-first-sync="${escapeHtml(guidance.kind)}">
         <strong>${escapeHtml(guidance.title)}.</strong> ${escapeHtml(guidance.text)}
-      </div>`;
+      </div>${sequence}`;
   }
 
   function pairCard() {
@@ -546,6 +559,37 @@ export function createRemotesView(section) {
   const TONE_CLASS = { ok: "notice-ok", info: "notice-info", pending: "notice-info", warn: "notice-warn", error: "notice-error" };
   const ROW_MARK = { ok: "OK", warn: "Check", error: "Problem", muted: "" };
 
+  /* #278: "Repair hub setup", for a hub left in mode 2. The steps are the
+     hub's own words, shown before anything is sent, and the button asks once
+     more. After it the hub restarts; the notice follows it until it is back. */
+  function repairCard(verdict, status, working) {
+    const done = diag.state.repaired;
+    if (done) {
+      const copy = done.backup || "preferences.mode2.bak";
+      const text = done.phase === "back"
+        ? done.doctor
+          ? "The hub is back and repaired its setup as it started. What it changed is listed under Repairs the hub made. Run the check again, then put the remote on its cradle."
+          : `The hub is back. Its setup mode is now 3 and the old file is kept as ${copy}. Run the check again, then put the remote on its cradle.`
+        : done.phase === "late"
+          ? "The hub did not answer within six minutes. Check that it has power, give it a few more minutes, then press Refresh."
+          : `${done.message || "The hub's setup was repaired and the hub is restarting."} This page asks the hub whether it is back every ${REPAIR_POLL_MS / 1000} seconds.`;
+      const tone = done.phase === "back" ? "notice-ok" : done.phase === "late" ? "notice-warn" : "notice-info";
+      return `<div class="notice ${tone}" role="status" data-diag-repair-status="${escapeHtml(done.phase)}">
+          ${done.phase === "restarting" ? `${spinner("Restarting")} ` : ""}${escapeHtml(text)}
+        </div>`;
+    }
+    const offer = verdict?.repair;
+    if (!offer?.available) return "";
+    const disabled = working || status.running ? " disabled" : "";
+    return `<div class="remotes-diag-repair" data-diag-repair>
+        <p class="remotes-diag-lead">Repair hub setup will</p>
+        <ol class="remotes-diag-steps">${offer.steps.map((step) => `<li>${escapeHtml(step)}</li>`).join("")}</ol>
+        ${offer.keeps ? `<p class="list-note">${escapeHtml(offer.keeps)}</p>` : ""}
+        ${status.running ? `<p class="list-note">Stop the check first: the restart would end it.</p>` : ""}
+        <div class="actions"><button type="button" class="btn btn-filled" data-diag="repair"${disabled}>${diag.state.busy === "repairing" ? "Repairing…" : "Repair hub setup"}</button></div>
+      </div>`;
+  }
+
   function diagnosticsBody() {
     const snap = diag.state.snapshot;
     if (snap === undefined) return `<div class="m-center remotes-loading">${spinner("Loading")}</div>`;
@@ -573,8 +617,15 @@ export function createRemotesView(section) {
       ? `<button type="button" class="btn btn-filled" data-diag="stop"${working ? " disabled" : ""}>${diag.state.busy === "stopping" ? "Stopping…" : "Stop"}</button>
          <button type="button" class="btn btn-text" data-diag="restart"${working ? " disabled" : ""}>Start over</button>`
       : `<button type="button" class="btn btn-filled" data-diag="start"${working ? " disabled" : ""}>${diag.state.busy === "starting" ? "Starting…" : "Start 5-minute check"}</button>`;
-    return `${verdictBox}
+    const doctorLog = diagnosticsDoctorLog(snap);
+    const doctorBox = doctorLog.length
+      ? `<p class="remotes-diag-lead">Repairs the hub made</p>
+        <ul class="remotes-diag-steps" data-diag-doctor>${doctorLog.map((l) => `<li>${escapeHtml(l)}</li>`).join("")}</ul>
+        <p class="list-note">Each repair kept a copy of the file it changed on the hub.</p>`
+      : "";
+    return `${verdictBox}${repairCard(verdict, status, working)}
       <ul class="remotes-diag-rows" aria-label="Hub checks">${rows}</ul>
+      ${doctorBox}
       <p class="remotes-diag-lead">To run the check</p>
       <ol class="remotes-diag-steps">${DIAGNOSTICS_STEPS.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ol>
       <p class="remotes-diag-status" role="status" aria-live="polite" data-diag-status="${escapeHtml(status.state)}">${escapeHtml(status.text)}</p>
@@ -652,9 +703,21 @@ export function createRemotesView(section) {
     snackbar(`Saved ${file.filename}. Attach it to the GitHub issue.`);
   }
 
+  async function repairHub() {
+    const offer = diagnosticsVerdict(diag.state.snapshot)?.repair;
+    if (!offer?.available || diag.running()) return;
+    const ok = await confirmDialog({
+      title: "Repair the hub's setup?",
+      text: `${offer.steps.join(" ")} ${offer.keeps}`.trim(),
+      confirmLabel: "Repair and restart",
+    });
+    if (ok) await diag.repair();
+  }
+
   diagHost.addEventListener("click", (event) => {
     const act = event.target.closest("[data-diag]")?.dataset.diag;
-    if (act === "start") diag.start();
+    if (act === "repair") repairHub();
+    else if (act === "start") diag.start();
     else if (act === "restart") diag.start({ restart: true });
     else if (act === "stop") diag.stop();
     else if (act === "refresh") diag.load();

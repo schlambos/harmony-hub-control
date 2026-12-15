@@ -2225,9 +2225,18 @@ def run_root_action(
         if isinstance(exc, KeyboardInterrupt):
             raise
         msg = mask_free_text(str(exc), mask)
-        wedge = is_usb_wedge_error(str(exc))
-        emit({"type": "progress", "step": action, "status": "failed", "error": msg, "usbWedge": wedge, "experimental": experimental})
-        return False, {"ok": False, "transport": transport_mode, "experimental": experimental, "error": msg, "usbWedge": wedge}
+        # Staging exhausted its post-reboot USB retries: this is not a wedge
+        # (the hub is fine and nothing was installed), so do not send the
+        # user down the unplug-and-wait wedge path. The message itself tells
+        # them how to retry over Wi-Fi (LAN Root in Troubleshooting).
+        staging_failed = "USB staging did not finish" in str(exc)
+        wedge = False if staging_failed else is_usb_wedge_error(str(exc))
+        result: dict[str, Any] = {"ok": False, "transport": transport_mode, "experimental": experimental, "error": msg, "usbWedge": wedge}
+        if staging_failed:
+            result["code"] = "usb_staging_failed"
+            result["retryOverWifi"] = True
+        emit({"type": "progress", "step": action, "status": "failed", "error": msg, "usbWedge": wedge, "experimental": experimental, **({"code": "usb_staging_failed", "retryOverWifi": True} if staging_failed else {})})
+        return False, result
     finally:
         lan.PROGRESS_HOOK = None
 

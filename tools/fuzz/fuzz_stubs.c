@@ -80,12 +80,21 @@ FUZZ_WEAK void prune_settings_backups(int keep) { (void)keep; }
 FUZZ_WEAK void request_resource_reload_names(const char *names) { (void)names; }
 FUZZ_WEAK void request_resource_reload(void) {}
 FUZZ_WEAK void backup_resources(void) {}
+FUZZ_WEAK void backup_resources_to(char *dir_out, size_t dir_out_len) {
+    if (dir_out && dir_out_len) dir_out[0] = 0;
+}
 FUZZ_WEAK void backup_settings(void) {}
 FUZZ_WEAK void activity_revision(const char *a, size_t al, const char *m, size_t ml, const char *f, size_t fl, char *out, size_t outlen) {
     (void)a; (void)al; (void)m; (void)ml; (void)f; (void)fl;
     if (out && outlen) snprintf(out, outlen, "0");
 }
 FUZZ_WEAK int offline_writer_lock(void) { return -1; }
+FUZZ_WEAK int offline_writer_unavailable(char *msg, size_t msglen, int *retry_after_s) {
+    if (msg && msglen) msg[0] = 0; if (retry_after_s) *retry_after_s = 0; return 0;
+}
+FUZZ_WEAK void send_writer_unavailable(int fd, int why, const char *msg, int retry_after_s) {
+    (void)fd; (void)why; (void)msg; (void)retry_after_s;
+}
 FUZZ_WEAK int offline_writer_request(const char *r, size_t rl, const char *id, char *rep, size_t replen, char *msg, size_t msglen) {
     (void)r; (void)rl; (void)id; if (rep && replen) rep[0] = 0; if (msg && msglen) msg[0] = 0; return -1;
 }
@@ -93,8 +102,21 @@ FUZZ_WEAK int offline_writer_request_sized(const char *r, size_t rl, const char 
     (void)r; (void)rl; (void)id; (void)max_response;
     if (rep && replen) rep[0] = 0; if (msg && msglen) msg[0] = 0; return -1;
 }
+FUZZ_WEAK int offline_writer_request_timed(const char *r, size_t rl, const char *id, char *rep, size_t replen, size_t max_response, char *msg, size_t msglen, int lock_wait_ms, int answer_wait_ms) {
+    (void)r; (void)rl; (void)id; (void)max_response; (void)lock_wait_ms; (void)answer_wait_ms;
+    if (rep && replen) rep[0] = 0; if (msg && msglen) msg[0] = 0; return -1;
+}
 FUZZ_WEAK int offline_writer_request_locked(const char *r, size_t rl, const char *id, char *rep, size_t replen, char *msg, size_t msglen) {
     (void)r; (void)rl; (void)id; if (rep && replen) rep[0] = 0; if (msg && msglen) msg[0] = 0; return -1;
+}
+FUZZ_WEAK int offline_writer_wait_locked(const char *id, char *rep, size_t replen, size_t max_response, char *msg, size_t msglen, int answer_wait_ms) {
+    (void)id; (void)max_response; (void)answer_wait_ms;
+    if (rep && replen) rep[0] = 0; if (msg && msglen) msg[0] = 0; return -1;
+}
+FUZZ_WEAK void offline_activity_stage_cleanup(void) {}
+FUZZ_WEAK int offline_activity_stage_and_submit(const char *a, size_t al, const char *m, size_t ml, const char *f, size_t fl, const char *br, const char *bd, int ac, int mc, int fc, char *rid, size_t ridl, char *msg, size_t msglen) {
+    (void)a; (void)al; (void)m; (void)ml; (void)f; (void)fl; (void)br; (void)bd; (void)ac; (void)mc; (void)fc;
+    if (rid && ridl) rid[0] = 0; if (msg && msglen) msg[0] = 0; return -1;
 }
 FUZZ_WEAK int offline_activity_commit_locked(const char *a, size_t al, const char *m, size_t ml, const char *f, size_t fl, const char *br, int ac, int mc, int fc, char *rep, size_t replen, char *msg, size_t msglen) {
     (void)a; (void)al; (void)m; (void)ml; (void)f; (void)fl; (void)br; (void)ac; (void)mc; (void)fc;
@@ -176,6 +198,9 @@ FUZZ_WEAK int bt_connection_active(const char *w, char *r, size_t rl) { (void)w;
 FUZZ_WEAK int bt_connection_authenticated(const char *w, char *r, size_t rl) { (void)w; if (r && rl) r[0] = 0; return 0; }
 FUZZ_WEAK int wait_for_bt_connection(const char *b, int t, char *r, size_t rl) { (void)b; (void)t; if (r && rl) r[0] = 0; return 0; }
 FUZZ_WEAK void ensure_bt_hid_control_runtime(void) {}
+FUZZ_WEAK int bt_keyboard_configured(void) { return 0; }
+FUZZ_WEAK void start_bthid_keyboard_runtime(void) {}
+FUZZ_WEAK void ensure_bt_keyboard_runtime(void) {}
 FUZZ_WEAK int load_bt_link_key(const char *b) { (void)b; return 0; }
 FUZZ_WEAK int bt_link_key_present(const char *a) { (void)a; return 0; }
 FUZZ_WEAK int repair_engine_bt_pairing_records(void) { return 0; }
@@ -241,6 +266,9 @@ FUZZ_WEAK int ensure_ir_bluetooth_connection(const char *id, char *d, size_t dl)
 }
 FUZZ_WEAK long long hold_now_ms(void) { return 0; }
 FUZZ_WEAK int hold_send_all(int fd, const unsigned char *d, size_t l) { (void)fd; (void)d; (void)l; return -1; }
+FUZZ_WEAK int tv_setup_present(const char *t, const char *d) { (void)t; (void)d; return 0; }
+FUZZ_WEAK void tv_service_start(const char *s) { (void)s; }
+FUZZ_WEAK void start_setup_tv_services(void) {}
 FUZZ_WEAK void read_ha_state_snapshot(long *v, int *s, char **st, size_t *stl) {
     if (v) *v = 0; if (s) *s = 0; if (st) *st = NULL; if (stl) *stl = 0;
 }
@@ -254,6 +282,7 @@ FUZZ_WEAK int sys_uname_text(char *out, size_t outlen) { if (out && outlen) out[
 FUZZ_WEAK int sys_meminfo_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
 FUZZ_WEAK int sys_mounts_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
 FUZZ_WEAK int sys_processes_text(char *out, size_t outlen) { if (out && outlen) out[0] = 0; return -1; }
+FUZZ_WEAK int sys_engine_running(void) { return -1; }
 FUZZ_WEAK int sys_ifconfig_text(const char *ifname, char *out, size_t outlen) {
     (void)ifname; if (out && outlen) out[0] = 0; return -1;
 }

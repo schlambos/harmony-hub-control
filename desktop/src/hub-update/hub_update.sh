@@ -155,7 +155,44 @@ prune_backups_to_one() {
 # so credit only free memory plus what the kernel can reclaim: inactive file
 # cache and reclaimable slab.
 usable_kb() { awk '/^MemFree:|^Inactive\(file\):|^SReclaimable:/ {s += $2} END {print s + 0}' "$R/proc/meminfo"; }
+# Paths a process has open right now: the program it runs (/proc/<pid>/exe)
+# and the script its shell is reading (/proc/<pid>/fd/*). Replacing such a
+# file does not give its old copy's flash back until that process stops.
+held_targets() {
+  for e in "$R"/proc/[0-9]*/exe "$R"/proc/[0-9]*/fd/*; do
+    t=$(ls -l "$e" 2>/dev/null | sed 's/.* -> //; s/ (deleted)$//')
+    case "$t" in /*) echo "$t" ;; esac
+  done
+}
 size_of() { ls -l "$1" 2>/dev/null | awk '{print $5}'; }
+# The flash forecast of the one-file-at-a-time install, line for line
+# install_webui.py sequential_flash_plan (tools/installer_contract_smoke.py
+# runs the same vectors through both). stdin: per file in plan order,
+# "<new flash> <new bytes> <old bytes> <held 0|1> <replace 0|1> <stoppable 0|1>";
+# $1 the free flash now. Prints how many bytes short the install is (0: fits).
+# Tier 1 needs the whole new copy plus margin; tier 2 (a replace, old copy
+# freed first) only the growth plus margin. A held-open file keeps its old
+# flash after a tier-1 rename; a held binary is freed first instead.
+flash_plan_short() {
+  awk -v avail="$1" -v mb="$FLASH_MARGIN_BYTES" -v mp="$FLASH_MARGIN_PERCENT" '
+    { est = $1; oldf = ($2 > 0) ? int(est * $3 / $2) : 0; held = $4 + 0; rep = $5 + 0; stop = $6 + 0
+      if (est == 0) { cur += oldf; net += oldf; next }
+      marg = mb + int(est * mp / 100)
+      need1 = est + marg
+      grow = est - oldf; if (grow < 0) grow = 0
+      need2 = rep ? grow + marg : need1
+      credit = oldf
+      if (held && stop && rep && cur >= need2) need = need2
+      else if (cur >= need1) { need = need1; if (held) credit = 0 }
+      else need = need2
+      if (need - net > req) req = need - net
+      net += credit - est; cur += credit - est }
+    BEGIN { cur = avail; net = 0; req = 0 }
+    END { short = req - avail; if (short < 0) short = 0; printf "%d\n", short }'
+}
+# A held-open file whose old copy may be freed first by stopping its program:
+# a binary in /data/codex/bin (install_webui.py held_binary).
+held_binary() { case "$1" in "$R/data/codex/bin/"*|/data/codex/bin/*) return 0 ;; esac; return 1; }
 link_target_of() { ls -l "$1" 2>/dev/null | sed 's/.* -> //'; }
 
 # Temp names of the post-install wiring (see reserve_wiring in apply).
@@ -165,6 +202,42 @@ link_target_of() { ls -l "$1" 2>/dev/null | sed 's/.* -> //'; }
 wiring_cleanup_temps() {
   rm -f "$R/data/codex/bin/dropbear.codex-new-link" "$R/data/codex/bin/dropbearkey.codex-new-link" \
         "$R/data/codex/repair_remote_maps.codex-new"
+}
+
+# #575: trim an oversized /data/codex/last-boot.log. rc1's breadcrumb never
+# trimmed, so hubs updating from it arrive with a multi-MB log that filled
+# /data; the hub measures "almost no flash" while most of it is this junk.
+# Runs as the first thing status does on the hub (the desktop update's first
+# hub command) and before apply's flash preflight. Memory is bounded by the
+# cap, never by the file (two counting passes, no arrays: the whole file is
+# never held in memory); a completely full /data still recovers: when the
+# rewrite is refused, the kept tail is already in RAM, the oversized original
+# is removed (freeing the flash jffs2 would not give the rewrite) and only
+# the tail is written back. Echoes "flash_log_freed_kb N" when it freed
+# something.
+# Same command as TRIM_BREADCRUMB_COMMAND in install_webui.py and
+# $TrimBreadcrumbCommand in install_webui.ps1.
+trim_breadcrumb_log() {
+  f=$R/data/codex/last-boot.log
+  [ -f "$f" ] || return 0
+  n=$(size_of "$f")
+  case "$n" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$n" -le 32768 ] && return 0
+  t=$R/var/volatile/codex-breadcrumb.keep
+  awk -v max=32768 'FNR == NR { total += length($0) + 1; next }
+    { bytes = length($0) + 1; cum += bytes
+      if (!started && cum - bytes >= total - max) started = 1
+      if (started) print }' "$f" "$f" > "$t" 2>/dev/null || return 0
+  if ! cat "$t" > "$f" 2>/dev/null; then
+    [ "$n" -gt 262144 ] || { rm -f "$t"; return 0; }
+    rm -f "$f" || { rm -f "$t"; return 0; }
+    cat "$t" > "$f" 2>/dev/null || rm -f "$f"
+  fi
+  rm -f "$t"
+  m=$(size_of "$f")
+  case "$m" in ''|*[!0-9]*) m=0 ;; esac
+  [ "$n" -gt "$m" ] && echo "flash_log_freed_kb $(( (n - m + 1023) / 1024 ))"
+  return 0
 }
 
 # Whether the post-install wiring is in place: both Dropbear links point
@@ -181,13 +254,24 @@ wiring_state() {
 }
 
 status() {
+  # #575 first: an oversized boot log is trimmed before anything is measured
+  # or swept, so a hub that rc1's log filled is repaired in the same command
+  # the app already runs first on every update.
+  trim_breadcrumb_log
   cleanup_stale_stages
+  held=$(held_targets)
   for d in "$@"; do
     if [ -f "$R$d" ]; then
       echo "file $(md5_of "$R$d") $d"
       # #453: the app needs the size of what it would roll back, to decide
       # before uploading whether RAM or /cache flash can hold this update.
       echo "file_size $(size_of "$R$d") $d"
+      # rc4 hub-VM gate: a file a running process has open keeps its old
+      # copy's flash after a tier-1 rename, so the planner must not count
+      # that flash as freed by replacing it.
+      # An exact line match: the stock BusyBox grep has no -x (grep -Fxq
+      # failed on every hub, so no file ever counted as held open).
+      echo "$held" | awk -v p="$d" '$0 == p { f = 1 } END { exit !f }' && echo "held_open $d"
     else
       echo "file absent $d"
     fi
@@ -234,6 +318,17 @@ cleanup_stale_stages() {
       rm -rf "$d"
     done
   done
+  # A /cache stage install_webui.py or .ps1 left when it crashed (#453): its
+  # own sweep runs only when it runs again, and on /cache it holds flash a
+  # stock firmware download needs. Only that exact name shape, as the
+  # installers' own sweep (sweep_cache_stages); a stage a process has a
+  # file open in is left alone.
+  for d in "$R/cache"/codex-install-*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    case "${d#"$R/cache/codex-install-"}" in ''|*[!a-z0-9]*) continue ;; esac
+    held_targets | awk -v p="$d/" 'index($0, p) == 1 { f = 1 } END { exit !f }' && continue
+    rm -rf "$d"
+  done
 }
 
 # A stage is one of the app's own codex-update-<stamp> folders, in RAM
@@ -277,6 +372,9 @@ apply() {
   result() {
     say "RESULT $*"
     _result_printed=1
+    # Supervision resumes with the result, except on the reboot path:
+    # the hub is about to restart anyway and RAM clears the hold.
+    if [ "${1:-}" != ok ] || [ "${2:-}" != reboot ]; then webui_hold_clear; fi
     if [ "${1:-}" = ok ] && [ "${2:-}" = reboot ]; then
       # Best effort: the app also verifies the files after the reboot, so a
       # full /data cannot turn an installed update into a false success.
@@ -297,14 +395,60 @@ apply() {
   release_staging() { rm -rf "$S/files" "$S/rb" "$S/handoff"; wiring_cleanup_temps; }
 
   rollback() {
-    local ok dest name
+    local ok dest name est old newsz oldf delta i ord restored attempt
     say "STEP rolling back"
     ok=1
-    # newest first
+    # Newest first, then the files whose restore gives back the most flash
+    # first (the new copy's flash minus the original's): the space a restore
+    # frees is there before a file whose original is bigger than its
+    # replacement needs it. The index keeps newest-first among equals.
+    ord=""
+    i=0
     for dest in $(sed -n '1!G;h;$p' "$S/done" 2>/dev/null); do
       name=$(grep " $dest\$" "$PLAN" | awk '{print $4}')
+      est=$(flash_est "$S" "$name")
+      old=0; [ -f "$dest" ] && old=$(size_of "$dest")
+      newsz=$(size_of "$S/files/$name"); [ -n "$newsz" ] || newsz=1
+      oldf=0; [ -n "$est" ] && oldf=$((est * ${old:-0} / newsz))
+      delta=0; [ -n "$est" ] && delta=$((est - oldf))
+      ord="$ord$delta $i $dest
+"
+      i=$((i + 1))
+    done
+    for dest in $(echo "$ord" | awk '{ a[NR] = $0; d[NR] = $1; ix[NR] = $2 }
+      END { for (i = 2; i <= NR; i++) { v = a[i]; dv = d[i]; iv = ix[i]; j = i - 1
+              while (j > 0 && (d[j] < dv || (d[j] == dv && ix[j] > iv))) { a[j + 1] = a[j]; d[j + 1] = d[j]; ix[j + 1] = ix[j]; j-- }
+              a[j + 1] = v; d[j + 1] = dv; ix[j + 1] = iv }
+            for (i = 1; i <= NR; i++) { split(a[i], p, " "); print p[3] } }'); do
+      name=$(grep " $dest\$" "$PLAN" | awk '{print $4}')
       if [ -f "$S/rb/$name" ]; then
-        cp -p "$S/rb/$name" "$dest.codex-rb" && mv -f "$dest.codex-rb" "$dest" || { rm -f "$dest.codex-rb"; ok=0; }
+        # A rollback runs when flash has just run out, so it must not need
+        # free flash: first the original beside the new copy and a rename
+        # (atomic); when that has no room, remove the new copy first — its
+        # flash pays for the original — but only once the rollback copy is
+        # checked against the original's MD5. The file is absent for a
+        # moment, never partial, and retried after a pause for the erase
+        # blocks to be reported again.
+        rm -f "$dest.codex-rb"
+        if cp -p "$S/rb/$name" "$dest.codex-rb" && mv -f "$dest.codex-rb" "$dest"; then
+          :
+        else
+          rm -f "$dest.codex-rb"
+          restored=0
+          attempt=0
+          while [ "$restored" = 0 ] && [ "$attempt" -lt 3 ]; do
+            if [ "$(md5_of "$S/rb/$name")" = "$(cat "$S/rb/$name.md5")" ] &&
+               rm -f "$dest.codex-rb" "$dest" &&
+               cp -p "$S/rb/$name" "$dest.codex-rb" && mv -f "$dest.codex-rb" "$dest"; then
+              restored=1
+            else
+              rm -f "$dest.codex-rb"
+              attempt=$((attempt + 1))
+              [ "$attempt" -lt 3 ] && sleep "${HUB_FLASH_SETTLE:-2}"
+            fi
+          done
+          [ "$restored" = 1 ] || ok=0
+        fi
         [ "$(md5_of "$dest")" = "$(cat "$S/rb/$name.md5")" ] || ok=0
       elif [ -f "$S/rb/$name.absent" ]; then
         rm -f "$dest" || ok=0
@@ -320,8 +464,25 @@ apply() {
     while read md5 mode reboot name dest; do rm -f "$dest.codex-new"; done < "$PLAN"
   }
 
+  # codex_webui supervision stand-aside (payload/scripts/recovery_ap.sh):
+  # the same RAM hold the other installers write. While it is there the
+  # recovery monitor does nothing and counts no restart, so the old copy
+  # can never come back mid-update; its expiry (uptime + 900 seconds)
+  # covers an update that stopped mid-way. Written before the replace
+  # loop and again here, removed once the new copy is running (and on
+  # every non-reboot result). On a test root ($R set) there is no monitor.
+  webui_hold_set() {
+    [ -n "$R" ] && return 0
+    awk '{ print int($1) + 900 }' /proc/uptime > /var/run/codex-webui-hold 2>/dev/null || : > /var/run/codex-webui-hold
+  }
+  webui_hold_clear() {
+    [ -n "$R" ] && return 0
+    rm -f /var/run/codex-webui-hold
+  }
+
   start_services() {
     HUB_ID=$(cat /data/codex/hub_id 2>/dev/null)
+    webui_hold_set
     killall codex_webui 2>/dev/null
     killall codex_bthid_keyboard 2>/dev/null
     if ! ps | grep '[o]ffline_egress_guard.sh monitor' >/dev/null 2>&1; then
@@ -336,8 +497,17 @@ apply() {
       mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null ||
       rm -f /cache/bin/bthid_keyboard.codex-new-link
     /data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 &
-    /data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 &
-    # codex_androidtv's service loop restarts it with the new binary.
+    webui_hold_clear
+    # What the setup doesn't use doesn't run (docs/ARCHITECTURE.md, "What runs
+    # while the hub is idle"): the Bluetooth text runtime is restarted only on
+    # a hub with a keyboard target, the same three files init.sh's
+    # bt_keyboard_configured reads.
+    if [ -s /data/codex/bthid_target ] || [ -s /data/codex/bthid_profile ] ||
+      tr ',' '\n' 2>/dev/null < /data/codex/bt-devices.json | grep bdaddr >/dev/null 2>&1; then
+      /data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 &
+    fi
+    # codex_androidtv's service loop restarts it with the new binary. On a hub
+    # with no such TV the script exits at once (so does webos_service.sh).
     killall codex_androidtv 2>/dev/null
     if [ -x /data/codex/androidtv_service.sh ]; then /data/codex/androidtv_service.sh >/dev/null 2>&1 & fi
     # codex_webos's service loop restarts it with the new binary.
@@ -425,14 +595,20 @@ apply() {
   done < "$PLAN"
 
   # Rollback copies live next to the staged files: in RAM for a /var/volatile
-  # stage, on flash for a /cache stage (#453), where they cost no memory. Keep
-  # 4 MiB of RAM spare either way, so the hub never stalls.
+  # stage, on flash for a /cache stage (#453), where they cost no memory.
+  # The spare-RAM margin protects the apply itself (this shell, SSH, the
+  # cp/mv/md5sum it forks, and the engine staying resident), not the staged
+  # bytes: with a flash stage those cost no memory, so 1 MiB is the floor
+  # that keeps them running; a RAM stage needs its rollback copies plus the
+  # full 4 MiB margin on top, as install_webui.py's RAM_MARGIN_BYTES does.
+  # (rc4 hub-VM gate: a fixed 4 MiB floor here refused every /cache update
+  # on a loaded 32 MB hub, after the files had already been sent.)
   need=0
   while read md5 mode reboot name dest; do
     [ -f "$dest" ] && need=$((need + $(size_of "$dest")))
   done < "$PLAN"
   free=$(usable_kb)
-  ram_need=4096
+  ram_need=1024
   stage_on_flash "$S" || ram_need=$((need / 1024 + 4096))
   if [ "$ram_need" -gt "$free" ]; then
     release_staging
@@ -442,43 +618,60 @@ apply() {
 
   cleanup_legacy "$S"
 
+  # #575: trim an oversized boot log before the flash preflight measures, so
+  # the update is judged on the hub's real flash and not on rc1's leftover
+  # junk (and a hub that has been rebooting every few minutes is repaired
+  # inside this one command).
+  _freed=$(trim_breadcrumb_log)
+  [ -n "$_freed" ] && say "STEP cleanup trimmed an oversized last-boot.log: ${_freed#flash_log_freed_kb } KB freed"
+
   # Flash preflight (#452), before anything is written: walk the plan one
   # file at a time with each old copy freed first (the least a step can
   # need: its growth plus the margin) from the flash measured now. If
   # that is short, prune backups to the newest generation and measure
   # again; if it is still short, refuse with the shortfall. Skipped when
   # the app sent no probe or no estimates.
+  # Optional whole-update flash preflight already passed before batch 1.
   pruned=0
-  flash_short() {
-    fs_avail=$(flash_avail "$S")
-    [ -n "$fs_avail" ] || { echo 0; return; }
-    while read md5 mode reboot name dest; do
-      est=$(flash_est "$S" "$name")
-      [ -n "$est" ] || continue
-      old=0
-      [ -f "$dest" ] && old=$(size_of "$dest")
-      echo "$est $(size_of "$S/files/$name") ${old:-0}"
-    done < "$PLAN" | awk -v avail="$fs_avail" -v mb="$FLASH_MARGIN_BYTES" -v mp="$FLASH_MARGIN_PERCENT" '
-      { est = $1; oldf = ($2 > 0) ? int(est * $3 / $2) : 0
-        grow = est - oldf; if (grow < 0) grow = 0
-        need = grow + mb + int(est * mp / 100)
-        if (need - cur > short) short = need - cur
-        cur += oldf - est }
-      BEGIN { cur = avail; short = 0 }
-      END { printf "%d\n", short }'
-  }
-  short=$(flash_short)
-  if [ "${short:-0}" -gt 0 ]; then
-    say "STEP pruning backup generations to the newest one (not enough flash)"
-    prune_backups_to_one "$S"
-    pruned=1
-    flash_avail_settled "$S" 5242880 >/dev/null
+  [ -f "$S/pruned" ] && pruned=1
+  if [ ! -f "$S/preflight-ok" ]; then
+    # The app sent the probe and estimates, but the probe gives no answer: that
+    # is not a measurement. Refuse rather than guess (rc3 virtual test, finding
+    # 4); an app that sent no probe keeps the old write-and-see behaviour.
+    if [ -x "$S/codex_flash_free" ] && [ -f "$S/flash" ] && [ -s "$PLAN" ] && [ -z "$(flash_avail "$S")" ]; then
+      release_staging
+      result nothing-changed "The hub's free flash couldn't be measured, so the update can't tell whether it fits. Restart the hub and try again. Nothing changed."
+      return 1
+    fi
+    flash_short() {
+      fs_avail=$(flash_avail "$S")
+      [ -n "$fs_avail" ] || { echo 0; return; }
+      held_dests=$(held_targets)
+      while read md5 mode reboot name dest; do
+        est=$(flash_est "$S" "$name")
+        [ -n "$est" ] || continue
+        old=0
+        [ -f "$dest" ] && old=$(size_of "$dest")
+        held=0
+        echo "$held_dests" | awk -v p="$dest" '$0 == p { f = 1 } END { exit !f }' && held=1
+        rep=0; [ -f "$dest" ] && rep=1
+        stop=0; held_binary "$dest" && stop=1
+        echo "$est $(size_of "$S/files/$name") ${old:-0} $held $rep $stop"
+      done < "$PLAN" | flash_plan_short "$fs_avail"
+    }
     short=$(flash_short)
     if [ "${short:-0}" -gt 0 ]; then
-      free=$(flash_avail "$S")
-      release_staging
-      result nothing-changed "The hub doesn't have enough free flash for this update: it is about $(( (short + 1023) / 1024 )) KB short ($(( ${free:-0} / 1024 )) KB free), even with older backup generations removed. Free space on the hub (remove the Extender package if you no longer use one), then try the update again. Nothing changed."
-      return 1
+      say "STEP pruning backup generations to the newest one (not enough flash)"
+      prune_backups_to_one "$S"
+      pruned=1
+      flash_avail_settled "$S" 5242880 >/dev/null
+      short=$(flash_short)
+      if [ "${short:-0}" -gt 0 ]; then
+        free=$(flash_avail "$S")
+        release_staging
+        result nothing-changed "The hub doesn't have enough free flash for this update: it is about $(( (short + 1023) / 1024 )) KB short ($(( ${free:-0} / 1024 )) KB free), even with older backup generations removed. Free space on the hub (remove the Extender package if you no longer use one), then try the update again. Nothing changed."
+        return 1
+      fi
     fi
   fi
 
@@ -506,16 +699,22 @@ apply() {
 
   # Bounded handoff backup in RAM (#411: no flash while the install runs,
   # so a hub with little free flash is not charged for it; saved to flash
-  # after the install is in place, below). Same paths and budget as flash.
-  mkdir -p "$S/handoff"
-  tot=0
-  for p in $HANDOFF_PATHS; do
-    [ -f "$p" ] || continue
-    sz=$(size_of "$p")
-    if [ $((tot + sz)) -le "$HANDOFF_BUDGET" ]; then
-      cp -p "$p" "$S/handoff/$(echo "$p" | sed 's#/#_#g')" && tot=$((tot + sz))
-    fi
-  done
+  # after the install is in place, below). Intermediate batches of a batched
+  # update skip handoff so they neither consume flash nor rotate backups
+  # before the final batch runs.
+  if [ ! -f "$S/no-handoff" ]; then
+    mkdir -p "$S/handoff"
+    tot=0
+    for p in $HANDOFF_PATHS; do
+      [ -f "$p" ] || continue
+      sz=$(size_of "$p")
+      if [ $((tot + sz)) -le "$HANDOFF_BUDGET" ]; then
+        cp -p "$p" "$S/handoff/$(echo "$p" | sed 's#/#_#g')" && tot=$((tot + sz))
+      fi
+    done
+  fi
+
+  webui_hold_set
 
   # Replace files one at a time (#411): write and verify each
   # <dest>.codex-new, then rename it in, codex_webui last (plan order).
@@ -595,6 +794,7 @@ apply() {
     say "STEP pruning backup generations to the newest one (not enough flash)"
     prune_backups_to_one "$S"
   }
+  held_now=$(held_targets)
   while read md5 mode reboot name dest; do
     mkdir -p "$(dirname "$dest")"
     tier2=0
@@ -608,6 +808,9 @@ apply() {
       now=$(flash_avail_settled "$S" "$need")
       if [ -n "$now" ]; then
         [ "$now" -lt "$need" ] && beside=0
+        # A running binary: its old copy's flash comes back only once it
+        # stops, so free it first (tier 2) as the preflight planned.
+        if held_binary "$dest" && echo "$held_now" | awk -v p="$dest" '$0 == p { f = 1 } END { exit !f }'; then beside=0; fi
         say "FLASH $dest free=$now need=$need tier=$((2 - beside))"
       fi
     fi
@@ -650,27 +853,29 @@ apply() {
   # the installer's format, pruned to the newest HANDOFF_KEEP generations
   # (1 when this install already pruned backups to free flash). Best
   # effort: if flash is full it stays discarded and the update stands.
-  hkeep=$HANDOFF_KEEP
-  [ "$pruned" = 1 ] && hkeep=1
-  stamp=$(date -u +%Y%m%d-%H%M%S)
-  inc=$HANDOFF_ROOT/.incomplete-webui-handoff-$stamp
-  saved=0
-  if mkdir -p "$HANDOFF_ROOT" && mkdir "$inc"; then
-    if cp "$S/handoff"/* "$inc"/ 2>/dev/null && mv "$inc" "$HANDOFF_ROOT/webui-handoff-$stamp"; then
-      saved=1
-      say "STEP handoff $HANDOFF_ROOT/webui-handoff-$stamp"
-      # The hub's ls doesn't sort and it has no sort: order the stamps in awk
-      # (oldest first) and list all but the newest $hkeep.
-      old=$(ls -d "$HANDOFF_ROOT"/webui-handoff-* 2>/dev/null | grep '/webui-handoff-[0-9]\{8\}-[0-9]\{6\}$' |
-        awk -v keep="$hkeep" '{ a[NR] = $0 } END {
-          for (i = 2; i <= NR; i++) { v = a[i]; j = i - 1; while (j > 0 && a[j] > v) { a[j + 1] = a[j]; j-- } a[j + 1] = v }
-          for (i = 1; i <= NR - keep; i++) print a[i] }')
-      for d in $old; do rm -rf "$d"; done
-    else
-      rm -rf "$inc"
+  if [ ! -f "$S/no-handoff" ]; then
+    hkeep=$HANDOFF_KEEP
+    [ "$pruned" = 1 ] && hkeep=1
+    stamp=$(date -u +%Y%m%d-%H%M%S)
+    inc=$HANDOFF_ROOT/.incomplete-webui-handoff-$stamp
+    saved=0
+    if mkdir -p "$HANDOFF_ROOT" && mkdir "$inc"; then
+      if cp "$S/handoff"/* "$inc"/ 2>/dev/null && mv "$inc" "$HANDOFF_ROOT/webui-handoff-$stamp"; then
+        saved=1
+        say "STEP handoff $HANDOFF_ROOT/webui-handoff-$stamp"
+        # The hub's ls doesn't sort and it has no sort: order the stamps in awk
+        # (oldest first) and list all but the newest $hkeep.
+        old=$(ls -d "$HANDOFF_ROOT"/webui-handoff-* 2>/dev/null | grep '/webui-handoff-[0-9]\{8\}-[0-9]\{6\}$' |
+          awk -v keep="$hkeep" '{ a[NR] = $0 } END {
+            for (i = 2; i <= NR; i++) { v = a[i]; j = i - 1; while (j > 0 && a[j] > v) { a[j + 1] = a[j]; j-- } a[j + 1] = v }
+            for (i = 1; i <= NR - keep; i++) print a[i] }')
+        for d in $old; do rm -rf "$d"; done
+      else
+        rm -rf "$inc"
+      fi
     fi
+    [ "$saved" = 0 ] && say "STEP handoff discarded (not enough flash to keep it on the hub)"
   fi
-  [ "$saved" = 0 ] && say "STEP handoff discarded (not enough flash to keep it on the hub)"
 
   # Finish the wiring from the reserved temp files (renames only, so a
   # full flash cannot destroy the working Dropbear links). One
@@ -691,6 +896,10 @@ apply() {
   fi
 
   if [ -n "$(awk '$3 == 1' "$PLAN")" ]; then
+    # The files are installed: drop the staged copies and rollback copies
+    # now, before the reboot. If the reboot silently fails, they would
+    # otherwise sit in RAM until the next update (#338 follow-up).
+    release_staging
     result ok reboot
     (sleep 3; /sbin/reboot || reboot) >/dev/null 2>&1 &
     return 0
@@ -713,9 +922,73 @@ apply() {
   return 1
 }
 
+preflight() {
+  S=$1
+  if ! valid_update_stage "$S"; then
+    echo "Invalid hub update staging folder: $S" >&2
+    return 2
+  fi
+  LOG=$S/log
+  say() { echo "$*" >> "$LOG"; }
+  if [ ! -f "$R/data/codex/hub_id" ]; then
+    echo "RESULT refused This hub has no Melodious setup yet (/data/codex/hub_id). Install it once with the installer."
+    return 1
+  fi
+  if [ -f "$R/etc/melodious-off" ] || [ -f "$R/data/codex/melodious-off" ]; then
+    echo "RESULT refused Melodious is turned off on this hub. Run with --turn-on to turn it back on first."
+    return 1
+  fi
+  cleanup_legacy "$S"
+  trim_breadcrumb_log >/dev/null
+  if [ ! -x "$S/codex_flash_free" ] || [ ! -s "$S/flash_all" ]; then
+    echo "RESULT ok preflight"
+    return 0
+  fi
+  if [ -z "$(flash_avail "$S")" ]; then
+    echo "RESULT nothing-changed The hub's free flash couldn't be measured, so the update can't tell whether it fits. Restart the hub and try again. Nothing changed."
+    return 1
+  fi
+  all_flash_short() {
+    fs_avail=$(flash_avail "$S")
+    [ -n "$fs_avail" ] || { echo 0; return; }
+    held_dests=$(held_targets)
+    while read est newsz dest; do
+      [ -n "$est" ] && [ -n "$dest" ] || continue
+      old=0
+      [ -f "$R$dest" ] && old=$(size_of "$R$dest")
+      held=0
+      echo "$held_dests" | awk -v p="$dest" '$0 == p { f = 1 } END { exit !f }' && held=1
+      rep=0; [ -f "$R$dest" ] && rep=1
+      stop=0; held_binary "$dest" && stop=1
+      echo "$est $newsz ${old:-0} $held $rep $stop"
+    done < "$S/flash_all" | flash_plan_short "$fs_avail"
+  }
+  pruned=0
+  short=$(all_flash_short)
+  if [ "${short:-0}" -gt 0 ]; then
+    prune_backups_to_one "$S"
+    pruned=1
+    flash_avail_settled "$S" 5242880 >/dev/null
+    short=$(all_flash_short)
+    if [ "${short:-0}" -gt 0 ]; then
+      free=$(flash_avail "$S")
+      echo "RESULT nothing-changed The hub doesn't have enough free flash for this update: it is about $(( (short + 1023) / 1024 )) KB short ($(( ${free:-0} / 1024 )) KB free), even with older backup generations removed. Free space on the hub (remove the Extender package if you no longer use one), then try the update again. Nothing changed."
+      return 1
+    fi
+  fi
+  if [ "$pruned" = 1 ]; then
+    echo "RESULT ok preflight pruned"
+  else
+    echo "RESULT ok preflight"
+  fi
+  return 0
+}
+
 case "${1:-}" in
   status) shift; status "$@" ;;
+  preflight) preflight "$2" ;;
   apply) apply "$2" ;;
+  flashplan) flash_plan_short "$2" ;;
   cleanup) mkdir -p "$2"; [ -f "$2/log" ] || cp /dev/null "$2/log"; cleanup_legacy "$2"; wiring_cleanup_temps ;;
-  *) echo "usage: $0 status <dest>... | apply <stage> | cleanup <stage>" >&2; exit 2 ;;
+  *) echo "usage: $0 status <dest>... | preflight <stage> | apply <stage> | cleanup <stage> | flashplan <free bytes>" >&2; exit 2 ;;
 esac

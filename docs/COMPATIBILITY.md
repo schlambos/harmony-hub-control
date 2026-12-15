@@ -32,14 +32,26 @@ and a user reports the Harmony Elite works.**
 | Other remotes that pair with the hub | Expected to work, but not yet tested. Features that need a screen apply only to remotes that have one. To see which model a paired remote is, look up its `EquadID` and `SkinId` in [API.md](API.md#rf-remotes). |
 | Phones, tablets and computers | The web, Android and desktop apps. |
 
+### A remote on old firmware
+
+Melodious can't update a remote's firmware, and it has no step that applies a firmware file to a
+remote. With the cloud blocker on, the hub answers a remote's own update check with "no update", so
+a remote never receives a new version from the hub. Old firmware on a remote with a screen can stop
+its first sync; the Remotes page and the Setup Wizard say so when pairing stalls ("Melodious does not
+update remote firmware. Old remote firmware can stop the first sync, and only Logitech software can
+update it"). If your remote stays on its setup screen after the
+[pairing steps](SETUP_GUIDE.md#pairing-a-remote-with-a-screen-in-this-order) and
+[Remote setup diagnostics](ACTIVITIES_GUIDE.md#if-the-remote-says-place-remote-on-cradle-or-account-conflict),
+old firmware is one possible cause, and Melodious can't fix it for you.
+
 ### Remote and hub firmware files
 
-Melodious doesn't update a remote's firmware. If you need Logitech's official firmware files, for a
-remote or a hub, they are indexed at
+If you need Logitech's official firmware files, for a remote or a hub, they are indexed at
 [github.com/Ripthulhu/harmony-hub-firmware](https://github.com/Ripthulhu/harmony-hub-firmware), with
 links to Logitech's own download servers. Every remote with a screen (Touch, Ultimate, Ultimate One,
 Ultimate Home, Elite, 950) uses the same 4.15.330 file, SHA-256
-`9bc098744943e86d8b6ddbbd75633ca2bc05970eaa42787b81fa8aa6ef1ed652`.
+`9bc098744943e86d8b6ddbbd75633ca2bc05970eaa42787b81fa8aa6ef1ed652`. Melodious doesn't download or
+apply them for you.
 
 Two or more remotes of the same model (e.g. two Smart Controls) can share a hub: turn on
 **Settings → Experimental → Multiple remotes of one model** (or install with `--multi-remote on`).
@@ -57,13 +69,55 @@ A lost or unused remote can be unpaired in **Settings → Remotes**: every radio
 No remote needs modified firmware; reports for other remotes welcome
 ([CONTRIBUTING.md](../CONTRIBUTING.md)).
 
+## 32 MB hubs
+
+A Harmony Hub with 32 MB of RAM runs Melodious, with little memory to spare while idle. Melodious
+starts only the services a setup uses: the network TV services and the Bluetooth keyboard helpers
+run only on a hub that has such a device, and start as soon as one is added. What runs, what each
+costs, and the measured idle memory before and after that change are in
+[ARCHITECTURE.md](ARCHITECTURE.md#what-runs-while-the-hub-is-idle). The System page also displays
+the hub's total memory size in plain words (for example `32 MB (30036 kB)` or `64 MB (62524 kB)`).
+
+**How 32 MB hubs are tested (no real 32 MB hub was used):** all 2.6 verification at 32 MB comes
+from the Path A hub VM (`tools/hub-vm`, Linux 2.6.31 kernel on QEMU Malta with Hub 1's flash
+partition layout), **not** a real 32 MB Harmony Hub. Two VM memory profiles are exercised:
+
+- `32-real` (`mem=33M`, `MemTotal` ~29,676 kB, within 2% of real 32 MB hubs' 30,036 kB): runtime,
+  idle-memory, heavy-flow, and install/update verification.
+- `32-tight` (`mem=23M`, `MemTotal` ~19,556 kB, calibrated to #453's installer-measured usable RAM
+  floor): tight installer-capacity and memory-pressure (`hog`) verification.
+
+Installs and updates at 32 MB are verified across all three installers (`install_webui.py`,
+`install_webui.ps1` via `pwsh`, and the desktop updater `desktop/src/hub-update.js` +
+`hub_update.sh`) using `tools/hub-vm/matrix.sh`: at `32-real` (`mem=33M`) from both `2.5.0` and
+`2.6.0-rc3` across first install, update, reinstall, normal flash, and `106 KB` free, and at
+`32-tight` (`mem=23M`) from `2.5.0` across normal flash, `184 KB` free, `106 KB` free, and
+low-RAM pressure (`hog`) (`2.6.0-rc3` predates Stage 2's idle RAM reduction, so it OOM-kills at
+`mem=23M` during test setup before the updater runs). On every release build, CI's
+`payload-budget` check (`tools/ci/check_payload_budget.py`) verifies that upgrading from `2.5.0`
+still fits the tightest supported 32 MB hub (`5,384 kB` usable RAM, `4,336 KB` `/cache`, `656 KB`
+`/data` after automatic backup cleanup; current payload needs `641 KB` of `/data` with ~`48 KB` /
+`2.8%` flash headroom), and `InstallerParityContract` asserts all three installers agree on
+`tools/capacity_vectors.json`.
+
+Heavy work is admitted the same way: a save, picture, favourite, Home Assistant or
+remote-image change that would make the hub's engine decode its setup is refused
+before anything is written when the hub does not have the free memory to do it
+safely, with a message saying nothing was changed and to try again in a moment.
+Without that check, a 32 MB hub under memory pressure does not fail the change:
+the kernel kills other hub processes instead. The heavy flows (every editor's
+save, picture uploads, backup download and restore, remote sync, Home Assistant
+pushes, IR learn, Bluetooth, catalog import, the Logs/System pages, an engine
+reload, and an activity start during a save) are exercised at 32 MB by
+`tools/hub-vm/test_heavy_32mb.py`.
+
 ## Hardware tested with Melodious
 
 Verified on a live hub, across hub control (IR/Bluetooth/network) and the HA integration:
 
 | Hardware | How it's controlled |
 | --- | --- |
-| Harmony Hub, firmware 4.15.600 | The hub itself, in both its 62 MB and 32 MB RAM versions (firmware 4.11.6 also works, tested by @jupbek) |
+| Harmony Hub, firmware 4.15.600 | Live 64 MB hub (62 MB reported) verified on hardware (firmware 4.11.6 also works, tested by @jupbek); 2.6 32 MB verification ran on the Path A hub VM (`32-real` `mem=33M` and `32-tight` `mem=23M`), not on a real 32 MB hub |
 | Harmony Touch, Harmony Smart Control | Paired remotes (the Harmony Elite is community-tested too; see [Remotes](#remotes)) |
 | LG webOS OLED TV (`OLED65C4PUA`) | Via Home Assistant `webostv` with Wake-on-LAN: stable HDMI 1–4 port switching and live theater/ARC state; also by IR. Hub-native LAN control (`codex_webos`, `wss:3001`/`ws:3000` + WoL, no HA required) is **experimental**: it has known problems on this webOS 24 TV (app-list disconnects, standby detection) — see [WEBOS_TV.md](WEBOS_TV.md) |
 | Hisense Google TV (`75U8H`) | Natively over the network (`codex_androidtv`, TLS) with Wake-on-LAN — see [ANDROID_TV.md](ANDROID_TV.md) |

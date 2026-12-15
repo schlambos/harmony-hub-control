@@ -10,7 +10,9 @@
 #include "routes_activities.h"
 #include "routes_bt.h"
 #include "routes_ir.h"
+#include "routes_tv_lan.h"
 #include "sysconfig.h"
+#include "sysread.h"
 
 /* Activity time restrictions in backups; defined with their API further down. */
 /* Room for the largest file the limits allow (64 activities x 8 times). */
@@ -30,6 +32,18 @@
  * account files ("account/...", which hold tokens). The patched hal_remotes
  * binary is the installer's, never the bundle's.
  *
+ * Four more settings ride along on a same-hub restore only (they belong to the
+ * hub they were taken on): the Bluetooth keyboard target and profile
+ * ("bthid_target", "bthid_profile"), the wired Ethernet settings
+ * ("usb_eth.conf") and the paired network TVs ("androidtv/...",
+ * "webos/...", whose .der members are base64, like the PNG backgrounds).
+ * Another hub's bundle lists each of them as skipped and writes none of them.
+ * The web sign-in file (webui_auth.conf) and the key-only SSH setting
+ * (ssh_key_only.conf) are never in a bundle. Extra files past the
+ * 128-extra-file cap (or too large, or symlinks) are named at the top level
+ * in "exportSkipped" so a restore can list them instead of losing them
+ * silently.
+ *
  * Members are read from the bundle's text in place and decoded one at a
  * time, so a restore never holds more than the body and one member.     */
 #define BUNDLE_FORMAT_VERSION 3
@@ -37,7 +51,18 @@
 
 #define BACKUP_RESOURCE_PREFIX "resources/"
 #define BACKUP_ACCOUNT_PREFIX "account/"
+#define BACKUP_ANDROIDTV_PREFIX "androidtv/"
+#define BACKUP_WEBOS_PREFIX "webos/"
 #define BACKUP_MAX_EXTRA_RESOURCES 128
+#ifndef BACKUP_USB_ETH_CONF
+#define BACKUP_USB_ETH_CONF "/data/codex/usb_eth.conf"
+#endif
+#ifndef BACKUP_ANDROIDTV_DIR
+#define BACKUP_ANDROIDTV_DIR "/data/codex/androidtv"
+#endif
+#ifndef BACKUP_WEBOS_DIR
+#define BACKUP_WEBOS_DIR "/data/codex/webos"
+#endif
 
 /* A string member of the bundle as it sits in the text: the bytes between
    the quotes, still escaped. */
@@ -298,6 +323,65 @@ static int backup_name_cmp(const void *a, const void *b) {
     return strcmp((const char *)a, (const char *)b);
 }
 
+/* A file inside a network-TV folder ("androidtv/...", "webos/..."): a flat
+   name of safe characters ending in .der (a certificate or key, carried as
+   base64 like a PNG) or .tsv (the TV list and input profiles, carried as
+   text). No slash can ever appear (the charset excludes it), so a member
+   name can never escape its folder. */
+static int backup_tv_name_ok(const char *name, int *is_der) {
+    size_t n = strlen(name), i;
+    if (is_der) *is_der = 0;
+    if (n == 0 || n > 120 || name[0] == '.' ||
+        strcmp(name, "..") == 0) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (!isalnum(c) && c != '.' && c != '_' && c != '-') return 0;
+    }
+    if (n > 4 && strcmp(name + n - 4, ".der") == 0) {
+        if (is_der) *is_der = 1;
+        return 1;
+    }
+    if (n > 4 && strcmp(name + n - 4, ".tsv") == 0) return 1;
+    return 0;
+}
+
+/* Extra files an export leaves out (past the shared 128 cap, over the 2 MiB
+   member cap, symlinks, unusable names): named in the bundle's top-level
+   "exportSkipped" list so the restore can list them as skipped. */
+struct bundle_skips {
+    char names[24][192];
+    int count;
+    int more;
+};
+
+static void bundle_skips_add(struct bundle_skips *s, const char *key) {
+    int cap = (int)(sizeof(s->names) / sizeof(s->names[0]));
+    /* TV-folder names go first: the restore's skipped list is short, and the
+       resource names past the cap must not crowd them out of it. */
+    if ((strncmp(key, BACKUP_ANDROIDTV_PREFIX, strlen(BACKUP_ANDROIDTV_PREFIX)) == 0 ||
+         strncmp(key, BACKUP_WEBOS_PREFIX, strlen(BACKUP_WEBOS_PREFIX)) == 0) && s->count > 0) {
+        /* TV names are kept at the front, in the order they were left out. */
+        int pos = 0;
+        while (pos < s->count &&
+               (strncmp(s->names[pos], BACKUP_ANDROIDTV_PREFIX, strlen(BACKUP_ANDROIDTV_PREFIX)) == 0 ||
+                strncmp(s->names[pos], BACKUP_WEBOS_PREFIX, strlen(BACKUP_WEBOS_PREFIX)) == 0)) pos++;
+        if (s->count < cap) {
+            memmove(&s->names[pos + 1], &s->names[pos],
+                    (size_t)(s->count - pos) * sizeof(s->names[0]));
+            snprintf(s->names[pos], sizeof(s->names[0]), "%s", key);
+            s->count++;
+        } else {
+            s->more++;
+        }
+        return;
+    }
+    if (s->count < cap) {
+        snprintf(s->names[s->count++], sizeof(s->names[0]), "%s", key);
+    } else {
+        s->more++;
+    }
+}
+
 /* The resource index without the Context entry (its etag spells out the
    account holder's details); the others are image and favourites entries a
    restore merges back in. A new buffer, or NULL. */
@@ -344,6 +428,7 @@ static void bundle_emit_file(struct bundle_out *o, const char *key, const char *
     size_t len = 0;
     char *data = read_file_alloc(path, MAX_RESOURCE_FILE, &len);
     if (!data && !always) return;
+    if (data && !always && len == 0) { free(data); return; }
     bundle_member_start(o, key);
     json_write_string_strict(o->f, data ? data : "", data ? len : 0);
     free(data);
@@ -389,6 +474,83 @@ static void bundle_emit_resource(struct bundle_out *o, const char *name, int is_
     free(data);
 }
 
+/* One network-TV folder's files as "<prefix><name>" members, sharing the
+   128-extra-file budget with the resource files. Only regular files with a
+   usable name and a non-empty body of at most MAX_RESOURCE_FILE are carried
+   (the flash-writer table's cap for these folders); symlinks are never
+   followed, and anything eligible that is left out is named in `skips`. */
+static void bundle_emit_tv_dir(struct bundle_out *o, const char *prefix, const char *dirpath,
+                               int *budget, struct bundle_skips *skips) {
+    char names[BACKUP_MAX_EXTRA_RESOURCES][128];
+    int name_count = 0, i;
+    DIR *dir = opendir(dirpath);
+    struct dirent *ent;
+    if (!dir) return;
+    while ((ent = readdir(dir)) != NULL) {
+        char path[320], key[192];
+        struct stat st;
+        int is_der = 0;
+        snprintf(path, sizeof(path), "%s/%s", dirpath, ent->d_name);
+        if (lstat(path, &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) {
+            snprintf(key, sizeof(key), "%s%s", prefix, ent->d_name);
+            bundle_skips_add(skips, key);
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) continue;
+        if (st.st_size == 0) continue; /* an empty file is omitted, never an empty member */
+        snprintf(key, sizeof(key), "%s%s", prefix, ent->d_name);
+        if (!backup_tv_name_ok(ent->d_name, &is_der) || st.st_size > MAX_RESOURCE_FILE) {
+            bundle_skips_add(skips, key);
+            continue;
+        }
+        if (name_count < BACKUP_MAX_EXTRA_RESOURCES && strlen(ent->d_name) < sizeof(names[0])) {
+            snprintf(names[name_count++], sizeof(names[0]), "%s", ent->d_name);
+        } else {
+            bundle_skips_add(skips, key);
+        }
+    }
+    closedir(dir);
+    qsort(names, (size_t)name_count, sizeof(names[0]), backup_name_cmp);
+    for (i = 0; i < name_count; i++) {
+        char path[320], key[192];
+        size_t len = 0;
+        char *data;
+        int is_der = 0;
+        snprintf(key, sizeof(key), "%s%s", prefix, names[i]);
+        if (*budget <= 0) {
+            bundle_skips_add(skips, key);
+            continue;
+        }
+        snprintf(path, sizeof(path), "%s/%s", dirpath, names[i]);
+        /* Re-checked at emit time: a file swapped for a symlink after the
+           scan is not followed either. */
+        {
+            struct stat st;
+            if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+                bundle_skips_add(skips, key);
+                continue;
+            }
+        }
+        data = read_file_alloc(path, MAX_RESOURCE_FILE, &len);
+        if (!data || len == 0) {
+            free(data);
+            continue;
+        }
+        backup_tv_name_ok(names[i], &is_der);
+        bundle_member_start(o, key);
+        if (is_der) {
+            fputc('"', o->f);
+            bundle_write_base64(o->f, (const unsigned char *)data, len);
+            fputc('"', o->f);
+        } else {
+            json_write_string_strict(o->f, data, len);
+        }
+        free(data);
+        (*budget)--;
+    }
+}
+
 void send_bundle_download(int fd) {
     const char *hdr =
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -396,11 +558,13 @@ void send_bundle_download(int fd) {
         "Content-Disposition: attachment; filename=\"harmony-owner-bundle.json\"\r\n"
         "Connection: close\r\n\r\n";
     struct bundle_out out;
+    struct bundle_skips skips;
     char hub_id[64];
     char names[BACKUP_MAX_EXTRA_RESOURCES][128];
-    int name_count = 0, i;
+    int name_count = 0, i, extra_budget;
     DIR *dir;
     struct dirent *ent;
+    memset(&skips, 0, sizeof(skips));
     send_all(fd, hdr, strlen(hdr));
     out.f = fdopen(dup(fd), "w");
     out.count = 0;
@@ -440,11 +604,24 @@ void send_bundle_download(int fd) {
     bundle_emit_file(&out, "ntp_servers.conf", NTP_SERVERS_CONFIG, 0);
     bundle_emit_file(&out, "two_screen.conf", BACKUP_TWO_SCREEN_CONF, 0);
     bundle_emit_file(&out, "multi_remote.conf", BACKUP_MULTI_REMOTE_CONF, 0);
+    /* Same-hub-only settings: the Bluetooth keyboard target and profile and
+       the wired Ethernet settings. A restore to another hub skips them (see
+       restore_same_hub_settings). The web sign-in and key-only SSH settings
+       are never emitted here. */
+    bundle_emit_file(&out, "bthid_target", BT_TARGET_FILE, 0);
+    bundle_emit_file(&out, "bthid_profile", BT_PROFILE_FILE, 0);
+    bundle_emit_file(&out, "usb_eth.conf", BACKUP_USB_ETH_CONF, 0);
     dir = opendir(RESOURCES_DIR);
     if (dir) {
-        while ((ent = readdir(dir)) != NULL && name_count < BACKUP_MAX_EXTRA_RESOURCES) {
+        while ((ent = readdir(dir)) != NULL) {
             if (backup_resource_name_ok(ent->d_name, NULL) && strlen(ent->d_name) < sizeof(names[0])) {
-                snprintf(names[name_count++], sizeof(names[0]), "%s", ent->d_name);
+                if (name_count < BACKUP_MAX_EXTRA_RESOURCES) {
+                    snprintf(names[name_count++], sizeof(names[0]), "%s", ent->d_name);
+                } else {
+                    char key[192];
+                    snprintf(key, sizeof(key), BACKUP_RESOURCE_PREFIX "%s", ent->d_name);
+                    bundle_skips_add(&skips, key);
+                }
             }
         }
         closedir(dir);
@@ -455,6 +632,11 @@ void send_bundle_download(int fd) {
         backup_resource_name_ok(names[i], &is_png);
         bundle_emit_resource(&out, names[i], is_png);
     }
+    /* The paired network TVs share the 128-extra-file budget with the
+       resource files above; anything past it is named in exportSkipped. */
+    extra_budget = BACKUP_MAX_EXTRA_RESOURCES - name_count;
+    bundle_emit_tv_dir(&out, BACKUP_ANDROIDTV_PREFIX, BACKUP_ANDROIDTV_DIR, &extra_budget, &skips);
+    bundle_emit_tv_dir(&out, BACKUP_WEBOS_PREFIX, BACKUP_WEBOS_DIR, &extra_budget, &skips);
     /* Logitech-era account files: they hold tokens, so a bundle is secret
        material (the Backup page says so); a restore writes them 0600. They
        are included only when web sign-in is on (see the accountFiles marker
@@ -467,7 +649,24 @@ void send_bundle_download(int fd) {
         bundle_emit_file(&out, BACKUP_ACCOUNT_PREFIX "statedigest", ACCOUNT_STATEDIGEST_FILE, 0);
         bundle_emit_file(&out, BACKUP_ACCOUNT_PREFIX "policymgr.json", ACCOUNT_POLICYMGR_FILE, 0);
     }
-    fputs("}}\n", out.f);
+    fputs("}", out.f); /* close "files" */
+    if (skips.count || skips.more) {
+        /* The extra files this export left out, by member name, so the
+           restore lists them as skipped rather than losing them silently. */
+        char more[48];
+        fputs(",\"exportSkipped\":[", out.f);
+        for (i = 0; i < skips.count; i++) {
+            if (i) fputc(',', out.f);
+            json_write_string_strict(out.f, skips.names[i], strlen(skips.names[i]));
+        }
+        if (skips.more) {
+            if (skips.count) fputc(',', out.f);
+            snprintf(more, sizeof(more), "and %d more", skips.more);
+            json_write_string_strict(out.f, more, strlen(more));
+        }
+        fputc(']', out.f);
+    }
+    fputs("}\n", out.f);
     fclose(out.f);
 }
 
@@ -647,6 +846,17 @@ static int hub_config_ready(char *reason, size_t reason_len, char *message, size
         }
         return 0;
     }
+    /* The engine is what loads a restored backup and runs what was saved.
+       Without the engine process no answer below is true ("still starting",
+       "may still be saving"): say that the engine is not running. Cannot be
+       told (a host test build): the plugin's report decides, as before. */
+    if (sys_engine_running() == 0) {
+        snprintf(reason, reason_len, "engine-not-running");
+        snprintf(message, message_len,
+            "The hub's engine is not running, so nothing can be saved or loaded. Restart the "
+            "hub (unplug it for ten seconds), wait two minutes and try again.");
+        return 0;
+    }
     if (report < 0) {
         snprintf(reason, reason_len, "plugin-not-responding");
         snprintf(message, message_len,
@@ -678,7 +888,17 @@ static int hub_config_ready(char *reason, size_t reason_len, char *message, size
             "wait two minutes and try again.");
     } else if (strcmp(code, "reload-pending") == 0) {
         snprintf(message, message_len,
-            "The hub is still loading its last change. Try again in a few seconds.");
+            "The hub is still loading its last change. Try again in a minute.");
+    } else if (strcmp(code, "reload-stuck") == 0) {
+        /* The plugin gave up on the reload and the engine did not come back
+           within its limit (4.5 minutes from the start of the reload). The
+           engine's main task stays parked until the hub restarts, so this
+           is not "try again": it is the one answer, for as long as the hub
+           is up. */
+        snprintf(message, message_len,
+            "The hub's engine has not finished loading its last change and is not going to. "
+            "Nothing can be saved or restored until the hub is restarted. Restart the hub "
+            "(unplug it for ten seconds), wait two minutes and try again.");
     } else {
         snprintf(message, message_len, CONFIG_READY_STARTING_MSG);
     }
@@ -930,6 +1150,17 @@ static int bundle_has_member(const char *root, const char *key) {
     return bundle_member(root, key, &s) && s.n > 0;
 }
 
+/* Whether any non-empty member sits under `prefix` (e.g. "androidtv/"). */
+static int bundle_has_prefix(const char *root, const char *prefix) {
+    const char *cur = root;
+    size_t plen = strlen(prefix);
+    struct bspan key, val;
+    while (bundle_next(&cur, &key, &val)) {
+        if (val.n && key.n > plen && strncmp(key.p, prefix, plen) == 0) return 1;
+    }
+    return 0;
+}
+
 static int config_flag_text_ok(const char *text) {
     size_t n = 0;
     if (!text[0]) return 0;
@@ -1156,6 +1387,254 @@ static void restore_extra_resources(const char *root, struct import_result *r) {
     }
     if (failed) import_list_add(r->skipped, sizeof(r->skipped),
         "Some remote settings or backgrounds could not be written");
+}
+
+/* ---- Same-hub-only settings ---------------------------------------------
+ *
+ * The Bluetooth keyboard target and profile, the wired Ethernet settings and
+ * the paired network TVs belong to the hub the backup was taken on: the
+ * target names that hub's keyboard, usb_eth.conf its wired network, and the
+ * TV folders hold its own client identity and pairings. A same-hub restore
+ * writes them back in place (0600, the sensitive-file mode; the TV folders
+ * 0700, as their daemons keep them). Another hub's bundle — and a bundle that
+ * does not say which hub it came from, when it carries these members at all —
+ * skips each setting and lists it. A member whose shape is not valid is
+ * refused for that member and named, without stopping the rest of the
+ * restore (the way restore_extra_resources treats a member it cannot
+ * write); the core members above still refuse the whole bundle. */
+
+static int member_text_ok(const char *text, size_t len) {
+    return text && len > 0 && len <= MAX_RESOURCE_FILE && memchr(text, '\0', len) == NULL;
+}
+
+/* One "key=value" line's value in a small conf text: 1 with the value in out. */
+static int conf_line_value(const char *text, const char *key, char *out, size_t outlen) {
+    size_t klen = strlen(key);
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        if (llen > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            size_t vlen = llen - klen - 1;
+            if (vlen >= outlen) return 0;
+            memcpy(out, p + klen + 1, vlen);
+            out[vlen] = 0;
+            chomp(out);
+            return 1;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 0;
+}
+
+static int bthid_profile_text_ok(const char *text, size_t len) {
+    char value[80];
+    const char *v = text;
+    (void)len;
+    if (strncmp(v, "type=", 5) == 0) v += 5;
+    snprintf(value, sizeof(value), "%s", v);
+    chomp(value);
+    return bt_type_allowed(value);
+}
+
+static int bthid_target_text_ok(const char *text) {
+    char type[80], addr[40];
+    if (!conf_line_value(text, "type", type, sizeof(type)) ||
+        !conf_line_value(text, "bdaddr", addr, sizeof(addr))) return 0;
+    return bt_type_allowed(type) && safe_bt_addr(addr) &&
+        strcmp(addr, "00:00:00:00:00:00") != 0;
+}
+
+/* usb_eth.conf is KEY=value lines (ENABLED, WIFI_OFF, IP_MODE, IP_ADDRESS,
+   ...): keys are upper-case words, values one short line each. */
+static int usb_eth_text_ok(const char *text) {
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t llen = nl ? (size_t)(nl - p) : strlen(p);
+        if (llen > 0) {
+            size_t i = 0;
+            if (llen > 512 || !isalpha((unsigned char)p[0])) return 0;
+            while (i < llen && (isupper((unsigned char)p[i]) || isdigit((unsigned char)p[i]) || p[i] == '_')) i++;
+            if (i == 0 || i >= llen || p[i] != '=') return 0;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 1;
+}
+
+static void same_hub_skip_reason(struct import_result *r, int relation, const char *label_other,
+                                 const char *label_unknown) {
+    import_list_add(r->skipped, sizeof(r->skipped),
+        relation == IMPORT_SOURCE_OTHER ? label_other : label_unknown);
+}
+
+static void same_hub_bad_member(struct import_result *r, const char *key) {
+    char item[224];
+    snprintf(item, sizeof(item), "%s (not restored: the backup's copy is not valid)", key);
+    import_list_add(r->skipped, sizeof(r->skipped), item);
+}
+
+/* The extra files the export left out, named at the top level: listed as
+   skipped so the drop is not silent on this side either. */
+static void restore_export_skipped(const char *bundle, struct import_result *r) {
+    const char *array = json_top_member(bundle, "exportSkipped");
+    const char *p;
+    int shown = 0;
+    if (!array || *array != '[') return;
+    for (p = array + 1; *p && *p != ']'; ) {
+        struct bspan s;
+        char *name, item[256];
+        size_t i;
+        p = bundle_skip_ws(p);
+        while (*p == ',') p = bundle_skip_ws(p + 1);
+        if (*p != '"') break;
+        p = bundle_string_end(p, &s);
+        if (!p) break;
+        if (!s.n || shown++ >= 16) continue;
+        name = bundle_decode(&s, NULL);
+        if (!name) continue;
+        for (i = 0; name[i]; i++) {
+            if (name[i] == '\n' || name[i] == '\r') name[i] = ' ';
+        }
+        snprintf(item, sizeof(item), "%s (left out of the backup when it was taken)", name);
+        import_list_add(r->skipped, sizeof(r->skipped), item);
+        free(name);
+    }
+}
+
+/* One network-TV folder ("androidtv/..." or "webos/...") on a same-hub
+   restore: each valid member written 0600 into the folder (kept 0700);
+   a member with a bad name or shape is refused and named. */
+static void restore_tv_dir(const char *root, const char *prefix, const char *dirpath,
+                           const char *label, struct import_result *r) {
+    const char *cur = root;
+    struct bspan key, val;
+    size_t plen = strlen(prefix);
+    int wrote = 0;
+    while (bundle_next(&cur, &key, &val)) {
+        char name[160], full[192], path[360];
+        int is_der = 0;
+        unsigned char *bin = NULL;
+        char *data = NULL;
+        size_t len = 0;
+        if (key.n <= plen || key.n >= sizeof(full) ||
+            strncmp(key.p, prefix, plen) != 0) continue;
+        memcpy(name, key.p + plen, key.n - plen);
+        name[key.n - plen] = 0;
+        snprintf(full, sizeof(full), "%s%s", prefix, name);
+        if (!val.n || !backup_tv_name_ok(name, &is_der)) {
+            same_hub_bad_member(r, full);
+            continue;
+        }
+        if (is_der) {
+            if (val.n > MAX_RESOURCE_FILE * 4 / 3 + 16) {
+                same_hub_bad_member(r, full);
+                continue;
+            }
+            bin = bundle_decode_base64(val.p, val.n, &len);
+            if (!bin || len == 0 || len > MAX_RESOURCE_FILE) {
+                free(bin);
+                same_hub_bad_member(r, full);
+                continue;
+            }
+            data = (char *)bin;
+        } else {
+            data = bundle_decode(&val, &len);
+            if (!member_text_ok(data, len)) {
+                free(data);
+                same_hub_bad_member(r, full);
+                continue;
+            }
+        }
+        snprintf(path, sizeof(path), "%s/%s", dirpath, name);
+        mkdir_parent(path);
+        chmod(dirpath, 0700);
+        if (write_file_atomic_ex(path, data, len, 0, 0600) == 0) wrote++;
+        else same_hub_bad_member(r, full);
+        free(data);
+    }
+    if (wrote) {
+        import_list_add(r->restored, sizeof(r->restored), label);
+        r->reboot = 1;
+    }
+}
+
+static void restore_same_hub_settings(const char *bundle, const char *root, int relation,
+                                        struct import_result *r) {
+    int same = relation == IMPORT_SOURCE_SAME;
+    struct bspan s;
+    /* The Bluetooth keyboard target and profile (one setting, two files). */
+    if (bundle_has_member(root, "bthid_target") || bundle_has_member(root, "bthid_profile")) {
+        if (!same) {
+            same_hub_skip_reason(r, relation,
+                "Bluetooth keyboard target belongs to the other hub",
+                "Bluetooth keyboard target (only restored on the hub it was taken from)");
+        } else {
+            static const struct { const char *key, *path; } FILES[] = {
+                {"bthid_target", BT_TARGET_FILE},
+                {"bthid_profile", BT_PROFILE_FILE},
+            };
+            size_t i;
+            int wrote = 0;
+            for (i = 0; i < sizeof(FILES) / sizeof(FILES[0]); i++) {
+                size_t len = 0;
+                char *text;
+                int ok;
+                if (!bundle_member(root, FILES[i].key, &s) || !s.n) continue;
+                text = bundle_decode(&s, &len);
+                ok = member_text_ok(text, len) &&
+                    (strcmp(FILES[i].key, "bthid_target") == 0 ? bthid_target_text_ok(text)
+                                                                : bthid_profile_text_ok(text, len));
+                if (ok && write_file_atomic_ex(FILES[i].path, text, len, 0, 0600) == 0) wrote++;
+                else same_hub_bad_member(r, FILES[i].key);
+                free(text);
+            }
+            if (wrote) import_list_add(r->restored, sizeof(r->restored), "Bluetooth keyboard target");
+        }
+    }
+    /* The wired Ethernet settings. */
+    if (bundle_has_member(root, "usb_eth.conf")) {
+        if (!same) {
+            same_hub_skip_reason(r, relation,
+                "Wired Ethernet settings belong to the other hub",
+                "Wired Ethernet settings (only restored on the hub it was taken from)");
+        } else {
+            size_t len = 0;
+            char *text = bundle_member_text(root, "usb_eth.conf", &len);
+            if (member_text_ok(text, len) && usb_eth_text_ok(text) &&
+                write_file_atomic_ex(BACKUP_USB_ETH_CONF, text, len, 0, 0600) == 0) {
+                import_list_add(r->restored, sizeof(r->restored), "Wired Ethernet settings");
+            } else {
+                same_hub_bad_member(r, "usb_eth.conf");
+            }
+            free(text);
+        }
+    }
+    /* The paired network TVs. */
+    if (bundle_has_prefix(root, BACKUP_ANDROIDTV_PREFIX)) {
+        if (!same) {
+            same_hub_skip_reason(r, relation,
+                "Android TV pairings belong to the other hub",
+                "Android TV pairings (only restored on the hub it was taken from)");
+        } else {
+            restore_tv_dir(root, BACKUP_ANDROIDTV_PREFIX, BACKUP_ANDROIDTV_DIR,
+                           "Android TV pairings", r);
+        }
+    }
+    if (bundle_has_prefix(root, BACKUP_WEBOS_PREFIX)) {
+        if (!same) {
+            same_hub_skip_reason(r, relation,
+                "webOS TV pairings belong to the other hub",
+                "webOS TV pairings (only restored on the hub it was taken from)");
+        } else {
+            restore_tv_dir(root, BACKUP_WEBOS_PREFIX, BACKUP_WEBOS_DIR,
+                           "webOS TV pairings", r);
+        }
+    }
+    restore_export_skipped(bundle, r);
 }
 
 /* "account/..." members: the Logitech-era account files. Written 0600 and
@@ -1476,6 +1955,7 @@ static void bundle_restore(const char *bundle, const struct import_opts *o, stru
         free(want);
     }
     restore_extra_resources(root, r);
+    restore_same_hub_settings(bundle, root, r->relation, r);
     if (bundle_accounts) {
         if (accounts_apply) {
             restore_account_files(root, r->relation, src_id, r);
@@ -1491,6 +1971,11 @@ static void bundle_restore(const char *bundle, const struct import_opts *o, stru
        record, so every remote with a screen refuses the device. Rebuild what
        is missing now rather than at the next restart. */
     repair_engine_bt_pairing_records();
+    /* A restored setup can bring a network TV or a Bluetooth keyboard target
+       the hub did not have at boot: their services start now, not at the
+       next restart (docs/ARCHITECTURE.md, "What runs while the hub is idle"). */
+    start_setup_tv_services();
+    if (bt_keyboard_configured()) ensure_bt_keyboard_runtime();
     snprintf(r->msg, sizeof(r->msg), "Backup bundle imported. Reboot when ready if Wi-Fi settings changed.%s",
         forced ? CONFIG_READY_FORCED_NOTE : "");
     return;
@@ -1624,7 +2109,7 @@ static void import_result_summary(struct import_result *r) {
     }
     if (r->reboot && used + 4 < sizeof(r->msg)) {
         snprintf(r->msg + used, sizeof(r->msg) - used,
-            " Reboot the hub to load the restored remote settings, account files and two-screen setting.");
+            " Reboot the hub to load the restored remote settings, account files, two-screen setting and network TV pairings.");
     }
 }
 

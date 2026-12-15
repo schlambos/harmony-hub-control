@@ -112,7 +112,10 @@ web/desktop app ──/api/webos/*──► codex_webui ──proxy──► cod
 ```
 
 - **`codex_webos`** (`payload/source/codex_webos.c`, BearSSL 0.6) listens on
-  `127.0.0.1:8096` only and is kept running by `/data/codex/webos_service.sh`.
+  `127.0.0.1:8096` only and is kept running by `/data/codex/webos_service.sh`. It
+  runs only on a hub that uses it: started at boot when the hub has a paired LG TV
+  or an LG webOS device, and by `codex_webui` the moment the web app adds or pairs
+  one ([ARCHITECTURE.md](ARCHITECTURE.md#what-runs-while-the-hub-is-idle)).
 - **Storage:** `/data/codex/webos/tvs.tsv` (mode `0600`, atomic write-and-rename)
   stores each TV's id, host, MAC, transport preference, name, and `client-key`.
 - **Devices:** `codexactivity`'s `CommitWebOsDevices` creates `Television`

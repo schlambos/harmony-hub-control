@@ -233,7 +233,7 @@ describe("the background picker under the desktop/gateway image policy", () => {
     // The one remaining createObjectURL in remotes.js downloads the
     // diagnostics text file through an <a>, never an <img>.
     assert.doesNotMatch(view, /createObjectURL\(file\)/);
-    for (const file of ["../public/js/views/favorites.js", "../public/vendor/activity-ui.js"]) {
+    for (const file of ["../public/js/views/favorites.js", "../public/js/views/advanced-editor.js"]) {
       const source = readFileSync(new URL(file, import.meta.url), "utf8");
       assert.match(source, /readAsDataURL\(file\)/, file);
       assert.doesNotMatch(source, /createObjectURL\(file\)/, file);

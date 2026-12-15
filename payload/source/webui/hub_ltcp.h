@@ -15,7 +15,9 @@
 
 #include <stddef.h>
 
+#ifndef HUB_LTCP_PORT
 #define HUB_LTCP_PORT 16716
+#endif
 #define HUB_LTCP_WAIT_SECONDS 8
 #define HUB_LTCP_FRAME_SIZE 64
 #define HUB_LTCP_MAX_JSON_SIZE 16383
@@ -39,8 +41,14 @@ struct hub_ltcp_conn {
     size_t last_raw_len; /* bytes read by the last call */
 };
 
-/* The bthid guard (flock + cool-down) every bthid.* call takes, unchanged. */
-int hub_ltcp_guard_begin(const char *cmd);
+/* The bthid guard (flock + cool-down) every bthid.* call takes. Waits for
+ * the lock only until deadline_ms (CLOCK_MONOTONIC ms; <= 0 means no wait
+ * limit) so a queue of presses cannot hold a request past its deadline
+ * (#550, the #288 unbounded-wait pattern). Returns the lock fd, -1 on a
+ * hard error (the caller proceeds unguarded, as before), or -2 when the
+ * deadline passed while waiting: nothing was sent, so the caller answers
+ * HUB_LTCP_TIMED_OUT. */
+int hub_ltcp_guard_begin(const char *cmd, long long deadline_ms);
 void hub_ltcp_guard_end(int guard_fd, const char *cmd);
 
 /* How long hal may take to answer this command. */

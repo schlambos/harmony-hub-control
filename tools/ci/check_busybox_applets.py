@@ -67,6 +67,11 @@ BUSYBOX_EXTRA_APPLETS = set(
     "wget".split()
 )
 
+# Options the stock BusyBox 1.13 grep rejects ("invalid option"), probed on
+# the 2.6.31 hub VM (stock rootfs): -E, -x, -w, -A, -B and -C. hub_update.sh
+# used `grep -Fxq` for the held-open check, which then failed on every hub.
+STOCK_GREP_MISSING = set("ExwABC")
+
 SHELL_KEYWORDS = {
     "if", "then", "else", "elif", "fi", "while", "until", "do", "done",
     "for", "case", "esac", "in", "{", "}", "!", "time", "function",
@@ -409,8 +414,13 @@ def check_shell_text(label: str, text: str, allowed: set[str], findings: list[st
             continue
         if word == "grep":
             for opt in rest:
-                if opt.startswith("-") and "E" in opt[1:] and "$" not in opt:
-                    findings.append(f"{label}:{lineno}: `grep {opt}`: the stock grep has no -E")
+                if not opt.startswith("-") or opt == "-" or "$" in opt:
+                    continue
+                if opt.startswith("--"):
+                    continue
+                bad = sorted(set(opt[1:]) & STOCK_GREP_MISSING)
+                if bad:
+                    findings.append(f"{label}:{lineno}: `grep {opt}`: the stock grep has no -{', -'.join(bad)}")
                     break
             continue
         if word not in allowed:

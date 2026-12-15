@@ -22,6 +22,10 @@ import {
   newFavorite,
   nextActionNumber,
   sharingActivities,
+  applyTuningDefault,
+  shouldAutoTuningDefault,
+  tuningDefaultNotice,
+  tuningDeviceConflicts,
 } from "../public/js/views/favorites-model.js";
 
 const tv = { "Id-": 1, Name: "TV", Roles: [
@@ -259,6 +263,31 @@ describe("which activity the remote shows favorites in (#518)", () => {
   it("when the hub doesn't say, it claims nothing about this activity", () => {
     assert.equal(hintFor(tv),
       "The remote shows favorites in an activity that is the default activity for its device.");
+  });
+
+  it("enabling default clears other activities on the same tuning device while keeping other devices' defaults", () => {
+    const before = { Activities: [pvrDefault, guestTv, rokuDefault, rokuSecond] };
+    assert.deepEqual(tuningDeviceConflicts(before.Activities, 3, "20").map((a) => a["Id-"]), [8]);
+    assert.match(
+      tuningDefaultNotice({ activities: before.Activities, activityId: 3, deviceId: "20", deviceName: "Cable box", enabled: true }),
+      /Saving turns this off on “Watch PVR”, so Cable box shows its favourites here instead\./,
+    );
+    assert.equal(
+      tuningDefaultNotice({ activities: before.Activities, activityId: 3, deviceId: "20", deviceName: "Cable box", enabled: false }),
+      "",
+    );
+    const updated = applyTuningDefault(before, 3, true, "/Date(123+0000)/");
+    assert.equal(updated.Activities.find((a) => a["Id-"] === 3).IsTuningDefault, true);
+    assert.equal(updated.Activities.find((a) => a["Id-"] === 8).IsTuningDefault, false);
+    assert.equal(updated.Activities.find((a) => a["Id-"] === 5).IsTuningDefault, true, "other tuning device keeps its default");
+    assert.equal(updated.Activities.find((a) => a["Id-"] === 7).IsTuningDefault, false);
+    assert.equal(updated.Activities.find((a) => a["Id-"] === 5).DateModified, undefined, "untouched device not re-stamped");
+    assert.equal(updated.Activities.find((a) => a["Id-"] === 3).DateModified, "/Date(123+0000)/");
+
+    assert.equal(shouldAutoTuningDefault([], rokuSecond), true);
+    assert.equal(shouldAutoTuningDefault([rokuDefault], rokuSecond), false);
+    assert.equal(shouldAutoTuningDefault([pvrDefault], rokuSecond), true);
+    assert.equal(shouldAutoTuningDefault([], film), false);
   });
 });
 

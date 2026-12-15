@@ -396,19 +396,39 @@ function applyCommandWithMode(row, deviceId, command, functionId) {
   }
 }
 
+/**
+ * What a key keeps of its hold when its press becomes `pick` (#548): a
+ * separate hold (a command, an activity or a sequence of its own) stays, so
+ * choosing another press never silently removes it; `kept` says so, for the
+ * editor to tell the owner. A hold that is the new press itself is one-shot.
+ * Any other key gets the command's recommended mode, as before.
+ */
+export function holdAfterPressChange({ pressMode, longPress }, pick) {
+  if (pressMode === "custom" && longPress) {
+    const press = { kind: "command", deviceId: String(pick.deviceId), command: String(pick.command), functionId: pick.functionId ?? 0 };
+    if (sameCommandValue(longPress, press)) return { pressMode: "oneShot", longPress: { ...press }, kept: false };
+    return { pressMode: "custom", longPress, kept: true };
+  }
+  if (isOneShotCommand(pick.command)) {
+    return {
+      pressMode: "oneShot",
+      longPress: { kind: "command", deviceId: String(pick.deviceId), command: String(pick.command), functionId: pick.functionId ?? 0 },
+      kept: false,
+    };
+  }
+  return { pressMode: "standard", longPress: null, kept: false };
+}
+
 export function setCommand(draft, key, { deviceId, command, functionId }) {
   const next = copy(draft);
   const row = editable(next, key);
   if (row.action.kind !== "command" && row.locked !== true) {
-    // Switching a sequence/activity button to a command resets press mode.
+    // Switching a sequence/activity button to a command resets press mode,
+    // except for a hold of its own, which stays (#548).
     row.action = { kind: "command", deviceId: String(deviceId), command: String(command), functionId: functionId ?? 0 };
-    if (isOneShotCommand(command)) {
-      row.pressMode = "oneShot";
-      row.longPress = { ...row.action };
-    } else {
-      row.pressMode = "standard";
-      row.longPress = null;
-    }
+    const held = holdAfterPressChange(row, row.action);
+    row.pressMode = held.pressMode;
+    row.longPress = held.longPress;
     return next;
   }
   applyCommandWithMode(row, deviceId, command, functionId);
@@ -694,23 +714,61 @@ export function readHardKeys(config, activityId, { remote = TOUCH_REMOTE } = {})
       } else {
         pressMode = undefined;
       }
-      let longPress = describeLongAction(button.ButtonLongPressAction, map);
+      const described = describeLongAction(button.ButtonLongPressAction, map);
+      let longPress = described;
       if (pressMode === "oneShot" && cmdAction) longPress = { ...cmdAction };
       if (pressMode === "standard") longPress = null;
+      const pressType = typeOf(button.ButtonAction);
       return {
         key: String(button.ButtonKey ?? ""),
         buttonId: button.ButtonId,
         buttonKey: String(button.ButtonKey ?? ""),
-        action: action ?? { kind: "touch", type: typeOf(button.ButtonAction) },
+        // A press the editor doesn't own still says what it is (an activity)
+        // or that there is none (type ""); the key stays as it is.
+        action: action ?? (pressType.includes("ButtonActivityAction")
+          ? describeAction(button.ButtonAction, map)
+          : { kind: "touch", type: pressType }),
         pressMode,
         longPress,
+        // A hold or double press the editor can't show as a command, an
+        // activity or a sequence: listed as set, never as nothing (#548).
+        holdOther: Boolean(button.ButtonLongPressAction) && !described,
         doublePress: button.ButtonDoublePressAction ?? null,
+        doubleDesc: describeLongAction(button.ButtonDoublePressAction, map),
         extra: cmdAction ? !roleIds.has(String(cmdAction.deviceId)) : false,
         locked: !action,
       };
     })
     .sort((a, b) => String(a.buttonKey).localeCompare(String(b.buttonKey)));
   return { activityId: id, exists: Boolean(map), rows, base: JSON.stringify(map) };
+}
+
+/**
+ * Everything a hard key does, one line each, for any list that shows keys
+ * (#548): the press, the hold (or one-shot) and the double press. A key with
+ * no press but a hold says "No press", so its hold is never hidden. `names`
+ * gives { device(id), activity(id) } their display names.
+ */
+export function keyAssignments(row, names) {
+  const press = row?.action;
+  const describe = (action) => {
+    if (action?.kind === "command") return String(action.command ?? "");
+    if (action?.kind === "activity") return `Starts ${names.activity(action.activityId)}`;
+    if (action?.kind === "sequence") return action.name ? `Runs “${action.name}”` : "Runs a sequence";
+    return "set another way";
+  };
+  const lines = [];
+  if (press?.kind === "command") lines.push(`${names.device(press.deviceId)} · ${press.command}`);
+  else if (press?.kind === "sequence") lines.push(press.name ? `Runs the sequence “${press.name}”` : "Runs a sequence");
+  else if (press?.kind === "activity") lines.push(`Starts ${names.activity(press.activityId)}`);
+  else if (press?.type) lines.push("Set another way");
+  else lines.push("No press");
+  if (row?.pressMode === "oneShot") lines.push("One-shot");
+  else if (row?.longPress) lines.push(`Hold: ${describe(row.longPress)}`);
+  else if (row?.holdOther) lines.push("Hold: set another way");
+  if (row?.doubleDesc) lines.push(`Double press: ${describe(row.doubleDesc)}`);
+  else if (row?.doublePress) lines.push("Double press: set another way");
+  return lines;
 }
 
 /** Sequences available in an activity, reading the target remote's map first

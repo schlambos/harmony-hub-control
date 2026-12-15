@@ -179,9 +179,8 @@ void render_ha_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitHaDevices", "Home Assistant");
 }
 
-void render_androidtv_devices_json(int fd, const struct request *req) {
-    render_device_set_json(fd, req, "CommitAndroidTvDevices", "network TV");
-}
+/* render_androidtv_devices_json and render_webos_devices_json are with the
+   on-demand TV services below: writing such a device starts its service. */
 
 void render_switch2_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitSwitch2Devices", "Nintendo Switch 2");
@@ -189,10 +188,6 @@ void render_switch2_devices_json(int fd, const struct request *req) {
 
 void render_wii_devices_json(int fd, const struct request *req) {
     render_device_set_json(fd, req, "CommitWiiDevices", "Nintendo Wii");
-}
-
-void render_webos_devices_json(int fd, const struct request *req) {
-    render_device_set_json(fd, req, "CommitWebOsDevices", "LG webOS TV");
 }
 
 /* Home-control devices added in the Logitech app (#352). They live in
@@ -272,10 +267,14 @@ void render_home_control_devices_json(int fd) {
     }
     reply[0] = 0;
     msg[0] = 0;
-    /* A read: no backup, and the writer takes the shared lock anyway. */
-    rc = offline_writer_request_sized(request, (size_t)written, request_id,
+    /* A read: no backup, and the writer takes the shared lock anyway. It
+       gets the short read budgets, so a device list being polled while a
+       save runs fails fast (a 503 the app retries) instead of holding a web
+       child behind the writer lock for two minutes. */
+    rc = offline_writer_request_timed(request, (size_t)written, request_id,
         reply, MAX_AUTOMATION_REPLY + 1, MAX_AUTOMATION_REPLY,
-        msg, sizeof(msg));
+        msg, sizeof(msg),
+        OFFLINE_WRITER_READ_LOCK_WAIT_MS, OFFLINE_WRITER_READ_ANSWER_WAIT_MS);
     if (rc == 0 && automation_reply_truncated(reply, MAX_AUTOMATION_REPLY)) {
         free(reply);
         send_automation_unavailable(fd,
@@ -759,10 +758,135 @@ void render_switch2_cmd_json(int fd, const struct request *req) {
     }
 }
 
+/* The two network TV daemons start on demand (docs/ARCHITECTURE.md, "What runs
+   while the hub is idle"). init.sh starts one at boot only on a hub that has
+   such a TV: a paired TV in its tvs.tsv, or a device in DeviceList.json with
+   its tag. On any other hub the first request that needs the daemon starts
+   its service here, so adding, pairing or looking for a TV works with no
+   restart. The one request that must not start it is the status poll: the
+   Devices page asks on every hub, and a hub with no TV answers it idle. */
+#define ANDROIDTV_DAEMON_PORT 8095
+#define WEBOS_DAEMON_PORT 8096
+
+int tv_setup_present(const char *tvs_file, const char *device_tag) {
+    struct stat st;
+    if (stat(tvs_file, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) return 1;
+    return file_has_text(DEVICE_LIST, device_tag);
+}
+
+static int tv_daemon_connect(int port) {
+    struct sockaddr_in addr;
+    struct timeval tv = {4, 0};
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return -1;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((unsigned short)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(sock);
+        return -1;
+    }
+    return sock;
+}
+
+/* Start a TV service script ("start": regardless of the setup) detached from
+   this request child. The script keeps one copy of itself, so asking twice
+   is harmless. */
+void tv_service_start(const char *script) {
+    pid_t pid;
+    if (access(script, X_OK) != 0) return;
+    pid = fork();
+    if (pid == 0) {
+        int nullfd, i;
+        setsid();
+        nullfd = open("/dev/null", O_RDWR);
+        if (nullfd >= 0) {
+            dup2(nullfd, 0);
+            dup2(nullfd, 1);
+            dup2(nullfd, 2);
+        }
+        /* Not the web app's connection or anything else this request child
+           has open: the service outlives the request by days. */
+        for (i = 3; i < 256; i++) close(i);
+        /* A second fork: the service is not this request child's to reap. */
+        if (fork() != 0) _exit(0);
+        execl("/bin/sh", "sh", script, "start", (char *)NULL);
+        _exit(127);
+    }
+    if (pid > 0) waitpid(pid, NULL, 0);
+}
+
+/* Start the service unless its daemon already answers: for the paths that
+   need it running but do not talk to it themselves. */
+static void tv_service_ensure(int port, const char *script) {
+    int sock = tv_daemon_connect(port);
+    if (sock >= 0) {
+        close(sock);
+        return;
+    }
+    tv_service_start(script);
+}
+
+/* A connection to the daemon, starting its service first when it is not
+   running. The daemon listens as soon as it starts; 5 s covers a busy hub. */
+static int tv_daemon_open(int port, const char *script) {
+    int sock = tv_daemon_connect(port), attempt;
+    if (sock >= 0) return sock;
+    tv_service_start(script);
+    for (attempt = 0; attempt < 50 && sock < 0; attempt++) {
+        usleep(100000);
+        sock = tv_daemon_connect(port);
+    }
+    return sock;
+}
+
+/* GET .../status on a hub with no such TV and no daemon: the daemon's own
+   empty answer, without starting it. 1 when answered. */
+static int tv_status_answered_idle(int fd, const char *method, const char *path, int port,
+        const char *tvs_file, const char *device_tag) {
+    int sock;
+    FILE *f;
+    if (strcmp(method, "GET") != 0 || strcmp(path, "/status") != 0) return 0;
+    sock = tv_daemon_connect(port);
+    if (sock >= 0) {
+        close(sock);
+        return 0;
+    }
+    if (tv_setup_present(tvs_file, device_tag)) return 0;
+    f = send_json_start(fd, "200 OK");
+    if (f) {
+        fputs("{\"ok\":true,\"service\":\"idle\",\"identity\":\"none\",\"tvs\":[]}\n", f);
+        fclose(f);
+    }
+    return 1;
+}
+
+/* The services this setup uses, started if they are not running: after a
+   backup is restored, which can bring a TV with it. Each script checks the
+   setup itself and exits at once when it has no such TV. */
+void start_setup_tv_services(void) {
+    if (tv_setup_present(ANDROIDTV_TVS_FILE, ANDROIDTV_DEVICE_TAG)) tv_service_ensure(ANDROIDTV_DAEMON_PORT, ANDROIDTV_SERVICE);
+    if (tv_setup_present(WEBOS_TVS_FILE, WEBOS_DEVICE_TAG)) tv_service_ensure(WEBOS_DAEMON_PORT, WEBOS_SERVICE);
+}
+
+/* Writing a network TV device: the engine sends its commands straight to the
+   daemon, so the service is started here if the hub had no such TV at boot. */
+void render_androidtv_devices_json(int fd, const struct request *req) {
+    tv_service_ensure(ANDROIDTV_DAEMON_PORT, ANDROIDTV_SERVICE);
+    render_device_set_json(fd, req, "CommitAndroidTvDevices", "network TV");
+}
+
+void render_webos_devices_json(int fd, const struct request *req) {
+    tv_service_ensure(WEBOS_DAEMON_PORT, WEBOS_SERVICE);
+    render_device_set_json(fd, req, "CommitWebOsDevices", "LG webOS TV");
+}
+
 /* codex_androidtv: the network TV daemon, on 127.0.0.1 only. The web app's
    /api/androidtv/... routes are relayed to it as they are; it answers JSON with
    HTTP 200, errors as {"ok":false,"error":...}. */
-#define ANDROIDTV_DAEMON_PORT 8095
 /* A TV's input profile comes back JSON-escaped: up to twice its 12 KB. */
 #define ANDROIDTV_REPLY_MAX 32768
 #define ANDROIDTV_PROFILE_MAX 12288
@@ -771,23 +895,16 @@ void render_switch2_cmd_json(int fd, const struct request *req) {
 
 /* Send method+path (and body) to codex_androidtv and relay its JSON answer. */
 static void androidtv_relay(int fd, const char *method, const char *path, const char *req_body, size_t body_len) {
-    struct sockaddr_in addr;
-    struct timeval tv = {4, 0};
     char head[384], *reply = NULL, *body;
     size_t got = 0;
     int sock = -1, n;
     FILE *f;
+    if (tv_status_answered_idle(fd, method, path, ANDROIDTV_DAEMON_PORT,
+            ANDROIDTV_TVS_FILE, ANDROIDTV_DEVICE_TAG)) return;
     reply = (char *)malloc(ANDROIDTV_REPLY_MAX + 1);
     if (!reply) goto unavailable;
-    sock = socket(AF_INET, SOCK_STREAM, 0);
+    sock = tv_daemon_open(ANDROIDTV_DAEMON_PORT, ANDROIDTV_SERVICE);
     if (sock < 0) goto unavailable;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(ANDROIDTV_DAEMON_PORT);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) goto unavailable;
     n = snprintf(head, sizeof(head),
         "%s %s HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
         "Content-Length: %u\r\n\r\n", method, path, (unsigned)body_len);
@@ -929,27 +1046,19 @@ void render_androidtv_presets(int fd) {
 
 /* codex_webos: native LG webOS TV daemon, on 127.0.0.1:8096 only. The web app's
    /api/webos/... routes are relayed to it; pairing client-keys never leave the daemon. */
-#define WEBOS_DAEMON_PORT 8096
 #define WEBOS_REPLY_MAX 32768
 
 static void webos_relay(int fd, const char *method, const char *path, const char *req_body, size_t body_len) {
-    struct sockaddr_in addr;
-    struct timeval tv = {4, 0};
     char head[384], *reply = NULL, *body;
     size_t got = 0;
     int sock = -1, n;
     FILE *f;
+    if (tv_status_answered_idle(fd, method, path, WEBOS_DAEMON_PORT,
+            WEBOS_TVS_FILE, WEBOS_DEVICE_TAG)) return;
     reply = (char *)malloc(WEBOS_REPLY_MAX + 1);
     if (!reply) goto unavailable;
-    sock = socket(AF_INET, SOCK_STREAM, 0);
+    sock = tv_daemon_open(WEBOS_DAEMON_PORT, WEBOS_SERVICE);
     if (sock < 0) goto unavailable;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(WEBOS_DAEMON_PORT);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) goto unavailable;
     n = snprintf(head, sizeof(head),
         "%s %s HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
         "Content-Length: %u\r\n\r\n", method, path, (unsigned)body_len);

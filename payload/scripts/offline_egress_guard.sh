@@ -24,6 +24,11 @@ LOG_MAX_BYTES=${GUARD_LOG_MAX_BYTES:-32768}
 # wifi_link_watchdog's state ("answered misses due", due in seconds of uptime).
 LINK_STATE=${GUARD_LINK_STATE:-/var/run/codex-wifi-link}
 UPTIME=${GUARD_UPTIME:-/proc/uptime}
+# The resolvers the hub asks, and the host routes kept for them (see
+# ensure_dns_routes). DNS_MAX is the libc resolver's MAXNS.
+RESOLV=${GUARD_RESOLV:-/etc/resolv.conf}
+DNS_STATE=${GUARD_DNS_STATE:-/var/run/codex-dns-routes}
+DNS_MAX=3
 
 # While the default route is removed, the private (RFC 1918) ranges stay
 # routed through the saved gateway, so hosts on other private subnets (for
@@ -189,6 +194,115 @@ clear_private_routes() {
   done
 }
 
+# The resolvers in resolv.conf (udhcpc writes them on every lease and renewal,
+# the USB Ethernet service when it has none), at most DNS_MAX like the libc
+# resolver (MAXNS), valid IPv4 addresses only.
+resolver_ips() {
+  awk -v max="$DNS_MAX" '
+    $1 == "nameserver" && n < max && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+      split($2, p, ".")
+      if (p[1] > 255 || p[2] > 255 || p[3] > 255 || p[4] > 255) next
+      if ($2 == "0.0.0.0" || $2 == "255.255.255.255") next
+      print $2
+      n++
+    }' "$RESOLV" 2>/dev/null
+}
+
+# Prints each address in $* that no route covers but the default route and
+# host routes (a host route is one of ours, or the clock sync's for one query):
+# on the LAN, in a private range the guard routes, loopback, on a connected
+# public-numbered subnet.
+unrouted_ips() {
+  route -n 2>/dev/null | awk -v list="$*" '
+    function ip(s,   p) { split(s, p, "."); return ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4] }
+    function masked(a, m,   r, bit) {  # a AND m, without bitwise operators
+      r = 0
+      for (bit = 2147483648; bit >= 1; bit /= 2) {
+        if (a >= bit && m >= bit) r += bit
+        if (a >= bit) a -= bit
+        if (m >= bit) m -= bit
+      }
+      return r
+    }
+    BEGIN { cnt = split(list, want, " ") }
+    $3 != "0.0.0.0" && $3 != "255.255.255.255" && $1 ~ /^[0-9.]+$/ && $3 ~ /^[0-9.]+$/ {
+      for (i = 1; i <= cnt; i++)
+        if (masked(ip(want[i]), ip($3)) == ip($1)) covered[i] = 1
+    }
+    END { for (i = 1; i <= cnt; i++) if (!covered[i]) print want[i] }'
+}
+
+# The host routes now in the table, as "address,gateway,interface" words.
+host_route_words() {
+  route -n 2>/dev/null | awk '$3 == "255.255.255.255" { printf "%s,%s,%s ", $1, $2, $8 }'
+}
+
+# With the default route gone, a resolver on a public address (an ISP's,
+# 8.8.8.8, a Pi-hole on a routed subnet) is unreachable, so no name resolves,
+# the NTP servers' included, and the clock never sets (#551). Each such
+# resolver gets a host route through the saved gateway on the LAN interface
+# ($1 = gateway), and nothing else is routed: the internet, Logitech's
+# addresses included, stays unreachable (the cloud DNS and HTTP guards in
+# netservicestarter.lua refuse the names too). DNS_STATE lists the routes
+# kept here ("address gateway interface"), so the clock sync's own temporary
+# host routes are never touched. Read every tick, this follows DHCP renewals
+# (udhcpc rewrites resolv.conf), a new gateway, the USB Ethernet cable, and a
+# route the kernel dropped with its interface.
+ensure_dns_routes() {
+  _all=$(resolver_ips)
+  # udhcpc truncates resolv.conf before it writes the lease's servers: keep
+  # the routes for that moment rather than drop and re-add every one.
+  [ -n "$_all" ] || return 0
+  _need=" $(echo $(unrouted_ips $_all)) "
+  _words=" $(host_route_words)"
+  # Routes from earlier passes that no longer apply: a resolver DHCP replaced,
+  # a new gateway, another LAN interface.
+  if [ -s "$DNS_STATE" ]; then
+    while read _ip _gw _dev; do
+      [ -n "$_ip" ] || continue
+      case "$_need" in *" $_ip "*) [ "$_gw $_dev" = "$1 $LAN" ] && continue ;; esac
+      route del -host "$_ip" gw "$_gw" dev "$_dev" >/dev/null 2>&1
+      rotate_log
+      echo "$(date) codex offline egress guard removed route to DNS server $_ip via $_gw on $_dev" >> "$LOG"
+    done < "$DNS_STATE"
+  fi
+  _new=""
+  for _ip in $_need; do
+    case "$_words" in
+      *" $_ip,$1,$LAN "*) ;;
+      *)
+        route add -host "$_ip" gw "$1" dev "$LAN" >/dev/null 2>&1 || continue
+        rotate_log
+        echo "$(date) codex offline egress guard routed DNS server $_ip via $1 on $LAN" >> "$LOG" ;;
+    esac
+    _new="${_new:+$_new
+}$_ip $1 $LAN"
+  done
+  save_dns_state "$_new"
+}
+
+# The blocker is off: the default route carries DNS again, so the host routes
+# made here go.
+clear_dns_routes() {
+  [ -s "$DNS_STATE" ] || return 0
+  while read _ip _gw _dev; do
+    [ -n "$_ip" ] || continue
+    route del -host "$_ip" gw "$_gw" dev "$_dev" >/dev/null 2>&1
+    rotate_log
+    echo "$(date) codex offline egress guard removed route to DNS server $_ip via $_gw on $_dev" >> "$LOG"
+  done < "$DNS_STATE"
+  rm -f "$DNS_STATE"
+}
+
+# The state file is in RAM, but this runs every 2 s: write it only on a change.
+save_dns_state() {
+  if [ -z "$1" ]; then
+    rm -f "$DNS_STATE"
+  elif [ "$1" != "$(cat "$DNS_STATE" 2>/dev/null)" ]; then
+    printf '%s\n' "$1" > "$DNS_STATE"
+  fi
+}
+
 # usb_eth_service.sh's worker moves local traffic to its cable (and can turn
 # Wi-Fi off) while the cable works, and hands everything back when it
 # stops. If the worker has gone (crashed, killed) while it had the LAN or
@@ -278,10 +392,12 @@ enforce_once() {
     fi
     if load_saved_gateway; then
       ensure_private_routes "$SAVED_GATEWAY"
+      ensure_dns_routes "$SAVED_GATEWAY"
     fi
     return
   fi
 
+  clear_dns_routes
   load_saved_gateway || return
   if [ -z "$CURRENT_GATEWAY" ]; then
     if route add default gw "$SAVED_GATEWAY" dev "$LAN" >/dev/null 2>&1; then
