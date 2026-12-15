@@ -3922,12 +3922,7 @@ end
 -- stores images from that list only (downloaded from Logitech by the
 -- desktop app), and CommitActivityIcon stores a new icon under a fresh name for the
 -- editor to put in an activity's ImageKey.
---
--- Roku favorites are the exception: a RokuApps entry's picture is the Roku
--- app's own icon, which the stick serves itself. Those entries are listed
--- with that Roku's icon address (and rokuAddress, for the desktop app to
--- check), and a Roku favorite with no picture recorded is stored as
--- ci_roku<app id> and has that name recorded on it when its picture lands.
+-- Roku favorites: pictures are the stick's own app icons (neededRemoteImages).
   local REMOTE_IMAGE_FILE = "^/var/volatile/codex%-remote%-image%-%d+%-%d+%.png$"
   local ACTIVITY_ICON_FILE = "^/var/volatile/codex%-activity%-icon%-%d+%.png$"
   local ACTIVITY_ICON_SMALL_FILE = "^/var/volatile/codex%-activity%-icon%-%d+%-small%.png$"
@@ -3984,46 +3979,26 @@ end
   -- Every image the hub's data asks for, in a stable order, without duplicates.
   local function neededRemoteImages()
     local images, seen = {}, {}
-    -- Roku favorites are the Roku's own apps (the stock plugin's RokuApps
-    -- service): their pictures live on the stick, at
-    -- http://<roku>:8060/query/icon/<app id>, not in Logitech's cloud. The
-    -- hub knows a Roku's address the way the Roku plugin does: the device's
-    -- AutoDetectedDevice.Id is its SSDP uid, and the scan results carry its
-    -- ipAddress. rokuAddress names that one address for that one device;
-    -- the desktop app checks it again before fetching anything.
-    local rokuAddresses = {}
-    local function rokuAppId(position)
-      if type(position) ~= "table" then
-        return nil
-      end
-      local station = position.station
-      local appId = type(station) == "string" and string.match(station, "^RokuApps-(%d+)$")
-      if not appId and type(position.number) == "string" then
-        appId = string.match(position.number, "^(%d+)$")
-      end
-      return appId
-    end
+    -- Roku pictures live on the stick (port 8060, /query/icon/<app id>).
+    local rokuAddr, rokuScheme = {}, {}
     local function rokuAddress(contentKey)
-      if rokuAddresses[contentKey] ~= nil then
-        return rokuAddresses[contentKey]
+      if rokuAddr[contentKey] ~= nil then
+        return rokuAddr[contentKey] or nil, rokuScheme[contentKey]
       end
-      rokuAddresses[contentKey] = false
+      rokuAddr[contentKey] = false
       local devices = resourceSnapshot("DeviceList")
-      local list = devices and type(devices.resource) == "table" and
-        devices.resource.DevicesWithFeatures
+      local list = devices and devices.resource.DevicesWithFeatures
       if type(list) ~= "table" then
-        return nil
+        list = {}
       end
       local uid
       for _, entry in ipairs(list) do
         local device = type(entry) == "table" and entry.Device
-        if type(device) == "table" and
+        local detected = type(device) == "table" and device.AutoDetectedDevice
+        if type(detected) == "table" and type(detected.Id) == "string" and detected.Id ~= "" and
             (tostring(device.ContentProfileKey) == contentKey or
               tostring(device["Id-"]) == contentKey) then
-          local detected = device.AutoDetectedDevice
-          if type(detected) == "table" and type(detected.Id) == "string" and detected.Id ~= "" then
-            uid = detected.Id
-          end
+          uid = detected.Id
           break
         end
       end
@@ -4031,20 +4006,19 @@ end
         return nil
       end
       local ok, ssdp = pcall(require, "tasks.connectserver.apihandler.ssdp")
-      if not ok or type(ssdp) ~= "table" or type(ssdp.lastScanResults) ~= "function" then
-        return nil
+      local okScan, results
+      if ok and type(ssdp) == "table" then
+        okScan, results = pcall(ssdp.lastScanResults, ssdp)
       end
-      local okScan, results = pcall(ssdp.lastScanResults, ssdp)
-      if not okScan or type(results) ~= "table" then
-        return nil
+      local found = okScan and type(results) == "table" and results[uid] or nil
+      local scheme, address
+      if type(found) == "table" and type(found.ipAddress) == "string" then
+        scheme, address = string.match(found.ipAddress, "^(https?)://(%d+%.%d+%.%d+%.%d+)")
       end
-      local found = results[uid]
-      local ipAddress = type(found) == "table" and type(found.ipAddress) == "string" and
-        found.ipAddress
-      local address = ipAddress and string.match(ipAddress, "^https?://(%d+%.%d+%.%d+%.%d+)")
       if address then
-        rokuAddresses[contentKey] = address
-        return address
+        rokuAddr[contentKey] = address
+        rokuScheme[contentKey] = scheme
+        return address, scheme
       end
       return nil
     end
@@ -4091,23 +4065,20 @@ end
               local image = type(position) == "table" and position.image
               local uuid = type(image) == "string" and string.match(image, "^([%w%-]+)%.png$")
               local contentKey = string.match(resourceName, "^CD_(%d+)$")
-              local appId = serviceId == "RokuApps" and rokuAppId(position) or nil
-              local address = appId and rokuAddress(contentKey) or nil
+              local appId = serviceId == "RokuApps" and remoteImages.rokuAppId(position) or nil
+              local address, scheme
+              if appId then
+                address, scheme = rokuAddress(contentKey)
+              end
               if appId and (address or uuid) then
-                -- A Roku app's picture comes from the Roku itself. Keep the
-                -- name a picture already recorded on the favorite asks for
-                -- (ci_<uuid>); a favorite with no picture recorded yet is
-                -- stored as ci_roku<app id>, and storing it records that
-                -- name on the favorite (recordRokuPicture, below), so the
-                -- remote asks the hub for it from then on. Without a known
-                -- Roku address a recorded picture keeps its Logitech address.
+                -- ci_<uuid> if recorded; ci_roku<app id> otherwise.
                 add({
                   kind = "logo",
                   name = uuid and ("ci_" .. uuid) or ("ci_roku" .. appId),
                   deviceId = contentKey,
                   channel = type(position.name) == "string" and position.name or nil,
                   number = type(position.number) == "string" and position.number or nil,
-                  uri = address and ("http://" .. address .. ":8060/query/icon/" .. appId) or
+                  uri = address and (scheme .. "://" .. address .. ":8060/query/icon/" .. appId) or
                     ("content-image://1.0/image/" .. uuid .. ".png"),
                   rokuAddress = address
                 })
@@ -4294,15 +4265,13 @@ end
         else
           local ok, saveError = saveRemoteImage(name, data)
           if ok then
-            -- A Roku picture stored under its ci_roku<app id> name is not
-            -- asked for by the remote until the favorite records it.
+            -- A ci_roku<app id> picture is asked for only once recorded.
             local recorded, recordProblem = remoteImages.recordRokuPicture(name)
             if recorded then
               saved[#saved + 1] = name
             else
               deleteRemoteImage(name .. ".png")
-              problem = recordProblem or
-                "the picture was fetched but the hub could not record it in its favourites list"
+              problem = recordProblem or "the hub could not record the picture"
             end
           else
             problem = saveError
@@ -4449,47 +4418,46 @@ end
     return true
   end
 
-  -- A Roku picture stored as ci_roku<app id> (a favorite that had no picture
-  -- recorded): write that name on the RokuApps entry it came from, so the
-  -- remote asks the hub for it (a favorite's picture request follows the
-  -- entry's image). Any other name already has its picture recorded, and
-  -- needs nothing. Returns true, or nil and why.
+  -- A RokuApps entry's app id: its station suffix, else its number.
+  remoteImages.rokuAppId = function(position)
+    if type(position) ~= "table" then return nil end
+    local station = position.station
+    local appId = type(station) == "string" and string.match(station, "^RokuApps-(%d+)$")
+    if not appId and type(position.number) == "string" then
+      appId = string.match(position.number, "^(%d+)$")
+    end
+    return appId
+  end
+
+  -- Name a stored ci_roku<app id> picture on its entry. True, or nil and why.
   remoteImages.recordRokuPicture = function(name)
     local appId = type(name) == "string" and string.match(name, "^ci_roku(%d+)$")
-    if not appId then
-      return true
-    end
+    if not appId then return true end
     for _, resourceName in ipairs(favoriteResourceNames()) do
       local snapshot = resourceSnapshot(resourceName)
-      local services = snapshot and type(snapshot.resource) == "table" and snapshot.resource.services
+      local services = snapshot and snapshot.resource.services
       local service = type(services) == "table" and services.RokuApps
       local positions = type(service) == "table" and service.dialPositions
       if type(positions) == "table" then
         local changed = false
         for _, position in ipairs(positions) do
-          if type(position) == "table" and position.image == nil then
-            local station = position.station
-            local id = type(station) == "string" and string.match(station, "^RokuApps-(%d+)$")
-            if not id and type(position.number) == "string" then
-              id = string.match(position.number, "^(%d+)$")
-            end
-            if id == appId then
-              position.image = "roku" .. appId .. ".png"
-              changed = true
-            end
+          if type(position) == "table" and position.image == nil and
+              remoteImages.rokuAppId(position) == appId then
+            position.image = "roku" .. appId .. ".png"
+            changed = true
           end
         end
         if changed then
           local ok, problem = saveFavoritesResource(
             resourceName, snapshot.resource, localEtag(), localHetag())
           if not ok then
-            return nil, problem or "the hub could not record the picture in its favourites list"
+            return nil, problem or "the hub could not record the picture"
           end
           return true
         end
       end
     end
-    return nil, "the hub could not find that Roku favourite in its list"
+    return nil, "that Roku favourite is not in the list"
   end
 
   local function freshUuid()
