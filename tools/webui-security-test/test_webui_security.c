@@ -685,6 +685,20 @@ static void test_writer_starting(void) {
         strstr(resp, "Try again") == NULL && strstr(resp, "may still be saving") == NULL,
         resp ? resp : "no response");
     free(resp);
+    {
+        /* cmdline is NUL-separated: the engine is "/usr/bin/lua\0main.lua", never a
+           command line with a space in it, and never a longer path that starts alike. */
+        const char engine[] = "/usr/bin/lua\0main.lua\0--syslog\0";
+        check("the engine's command line is known by its NUL-separated words",
+            sys_cmdline_is_engine(engine, sizeof(engine) - 1) == 1 &&
+            sys_cmdline_is_engine("/usr/bin/lua main.lua --syslog", 27) == 0 &&
+            sys_cmdline_is_engine("/usr/bin/lua5.1\0main.lua", 22) == 0 &&
+            sys_cmdline_is_engine("/bin/sh\0/usr/bin/lua\0main.lua", 30) == 0 &&
+            sys_cmdline_is_engine("/usr/bin/lua\0main", 18) == 0, "");
+        check("on a host without the hub's engine binary it cannot be told",
+            sys_engine_running() == access("/usr/bin/lua", X_OK) == 0 ? 0 : -1, "");
+    }
+
     /* A report that cannot be trusted (stale) with the engine gone would
        say "may still be saving". On a host without the hub's engine binary
        that cannot be told, so the report's own reason stands. */
