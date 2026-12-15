@@ -357,7 +357,8 @@ local remoteImages = {}
 --   files: when the helper comes back the worker asks for one full load.
 --   The busy state has a hard end. A reload the worker gave up on gets
 --   stuckMs more to come back. After that the engine is not coming back
---   from it (measured in the 32 MB virtual hub, six times: inside its reload
+--   from it (measured in the 32 MB virtual hub, three times with the hub's
+--   log to show it: inside its reload
 --   the engine's main task waits for Logitech's hal task to answer a
 --   request of its own, rf.info; each time, another task's request reached
 --   that hal task within milliseconds of the engine's, and from then on the
