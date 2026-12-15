@@ -12,7 +12,7 @@ import { inputNames } from "./device-settings-model.js";
 import { confirmDialog, escapeHtml as esc, icon, imageTile, openMenu, openSheet, snackbar, spinner } from "../ui/shell.js";
 import { ACTION_FIELDS, activityName, composeFunctionMap, deviceLabel, isActivityMap, remotePrefix, text, typeOf } from "./advanced-editor-rules.js";
 import { PANES, createJsonState } from "./advanced-editor-json.js";
-import { KIND_GROUPS, NEW_ID, actionLabel, clearSurface, createModel, moveRole, pickerRows, samePick, setAction, surfaceName, waitMessage } from "./advanced-editor-model.js";
+import { KIND_GROUPS, NEW_ID, actionLabel, clearSurface, createModel, moveRole, nextOrder, pickerRows, rolePositions, samePick, setAction, surfaceName, waitMessage } from "./advanced-editor-model.js";
 import { favoritesRole, tuningDefaultNotice } from "./favorites-model.js";
 
 const TABS = [["setup", "Setup"], ["buttons", "Buttons"], ["groups", "Control groups"], ["json", "JSON (expert)"]];
@@ -180,7 +180,7 @@ export function createAdvancedEditorView(section) {
     ${iconHtml()}
     <h3 class="m-section">Devices in this activity</h3>
     <p class="ae-hint">The hub turns devices on in the order shown, waiting after each, and off in their own order.</p>
-    <ul class="ae-roles">${(a.Roles ?? []).map(roleHtml).join("") || '<li class="list-note">No devices yet.</li>'}</ul>
+    <ul class="ae-roles">${roleList(a.Roles, (r, i, place) => roleHtml(r, i, place)) || '<li class="list-note">No devices yet.</li>'}</ul>
     <button type="button" class="btn btn-tonal" data-act="addrole">${icon("add", { size: 18 })}Add a device</button>
     <h3 class="m-section">When it starts</h3>${stepsHtml(a.EnterActions, "EnterActions")}
     <h3 class="m-section">When it ends</h3>${stepsHtml(a.LeaveActions, "LeaveActions")}`;
@@ -205,7 +205,15 @@ export function createAdvancedEditorView(section) {
       </div></div>`;
   }
 
-  function roleHtml(role, i) {
+  /** Each role's row with its place in the two orders (1 for the first):
+      what the row shows, whatever numbers the config holds (#560). */
+  function roleList(roles, row) {
+    const on = rolePositions(roles, "PowerOnOrder");
+    const off = rolePositions(roles, "PowerOffOrder");
+    return (roles ?? []).map((r, i) => row(r, i, { PowerOnOrder: on[i], PowerOffOrder: off[i] })).join("");
+  }
+
+  function roleHtml(role, i, place) {
     const dev = text(role["DeviceId-"]);
     const entry = hub.deviceById(dev)?.entry;
     const inputs = entry ? inputNames(entry) : [];
@@ -222,14 +230,12 @@ export function createAdvancedEditorView(section) {
         ${field("Wait after turning on (ms)", `<span class="ae-stepper"><button type="button" class="icon-btn" data-delay="-500" aria-label="Wait less">−</button><input data-role-field="delay" inputmode="numeric" value="${esc(delay)}" placeholder="Default"><button type="button" class="icon-btn" data-delay="500" aria-label="Wait more">+</button></span>`)}
       </div>
       <div class="ae-role-order">
-        <span>Turns on ${ordinal(role.PowerOnOrder)} <button type="button" class="icon-btn" data-order="PowerOnOrder" data-dir="-1" aria-label="Turn on earlier">${icon("keyboard_arrow_up")}</button><button type="button" class="icon-btn" data-order="PowerOnOrder" data-dir="1" aria-label="Turn on later">${icon("keyboard_arrow_down")}</button></span>
-        <span>Turns off ${ordinal(role.PowerOffOrder)} <button type="button" class="icon-btn" data-order="PowerOffOrder" data-dir="-1" aria-label="Turn off earlier">${icon("keyboard_arrow_up")}</button><button type="button" class="icon-btn" data-order="PowerOffOrder" data-dir="1" aria-label="Turn off later">${icon("keyboard_arrow_down")}</button></span>
+        <span>Turns on step ${place.PowerOnOrder} <button type="button" class="icon-btn" data-order="PowerOnOrder" data-dir="-1" aria-label="Turn on earlier">${icon("keyboard_arrow_up")}</button><button type="button" class="icon-btn" data-order="PowerOnOrder" data-dir="1" aria-label="Turn on later">${icon("keyboard_arrow_down")}</button></span>
+        <span>Turns off step ${place.PowerOffOrder} <button type="button" class="icon-btn" data-order="PowerOffOrder" data-dir="-1" aria-label="Turn off earlier">${icon("keyboard_arrow_up")}</button><button type="button" class="icon-btn" data-order="PowerOffOrder" data-dir="1" aria-label="Turn off later">${icon("keyboard_arrow_down")}</button></span>
         <button type="button" class="btn btn-text is-destructive btn-sm" data-act="removerole">Remove</button>
       </div>
     </li>`;
   }
-
-  const ordinal = (n) => `step ${Number(n ?? 0) + 1}`;
 
   function stepsHtml(actions, key) {
     const steps = parseActivityActions(actions);
@@ -634,7 +640,7 @@ export function createAdvancedEditorView(section) {
     if (!first) return snackbar("Add a device on the Devices tab first.", { error: true });
     edit((d, alloc) => {
       const roles = d.activity.Roles ?? (d.activity.Roles = []);
-      roles.push({ SelectedInput: null, __type: "PlayMediaActivityRole", PowerOnOrder: roles.length, "DeviceId-": Number(first.id), NextDevicePowerOnDelay: null, "Id-": alloc.id(), PowerOffOrder: roles.length });
+      roles.push({ SelectedInput: null, __type: "PlayMediaActivityRole", PowerOnOrder: nextOrder(roles, "PowerOnOrder"), "DeviceId-": Number(first.id), NextDevicePowerOnDelay: null, "Id-": alloc.id(), PowerOffOrder: nextOrder(roles, "PowerOffOrder") });
     }, { redraw: true });
   }
 

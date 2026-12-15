@@ -148,6 +148,12 @@ export function waitMessage(seconds, starting) {
   return `${starting ? "The hub is still starting. Try" : "The hub is busy; try"} again in ${seconds} seconds. Nothing was saved; your changes are still here.`;
 }
 
+/** `words` with one full stop at the end: a hub message may bring its own. */
+const withStop = (words) => {
+  const trimmed = words.trimEnd();
+  return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+};
+
 /** The hub's answer, sorted into what the editor can do about it (review M3). */
 export function classifyError(error) {
   const status = Number(error?.status ?? 0);
@@ -387,7 +393,7 @@ export function createModel({ hub, api }) {
         if (Number(error?.status) === 507) {
           return { kind: "error", message: `${LOW_MEMORY_MESSAGE} Your changes are still here.` };
         }
-        return { kind: "error", message: `Not saved: ${sorted.message}. Your changes are still here.` };
+        return { kind: "error", message: `Not saved: ${withStop(sorted.message)} Your changes are still here.` };
       }
     }
   };
@@ -595,15 +601,52 @@ export function clearSurface(draft, mapIndex) {
   for (const b of draft.maps[mapIndex]?.Buttons ?? []) for (const f of ACTION_FIELDS) if (b) b[f] = null;
 }
 
+/* -- Power order (#560) -------------------------------------------------------
+   Logitech's configs and the guided editor count PowerOnOrder and
+   PowerOffOrder from 1. This editor used to write them from 0, so an
+   activity can hold either. Both sort the same way: the editor shows each
+   role's place in the order, and writes numbers counting from where the
+   activity's own numbers start. */
+
+const orderNumber = (role, key) => Number(role?.[key] ?? 0) || 0;
+
+/** The roles in `key`'s order: by number, equal numbers in list order. */
+function rolesInOrder(roles, key) {
+  return (roles ?? []).map((r, i) => ({ r, i })).sort((a, b) => orderNumber(a.r, key) - orderNumber(b.r, key) || a.i - b.i);
+}
+
+/** What the activity's `key` order counts from: 1 while its lowest number is
+    1 or more (a stock activity, or one the guided editor made), 0 only when
+    a role already has 0. */
+export function orderBase(roles, key) {
+  const numbers = (roles ?? []).map((r) => orderNumber(r, key));
+  return !numbers.length || Math.min(...numbers) >= 1 ? 1 : 0;
+}
+
+/** Each role's place in `key`'s order, 1 for the first, by role index. */
+export function rolePositions(roles, key) {
+  const places = [];
+  rolesInOrder(roles, key).forEach((x, n) => { places[x.i] = n + 1; });
+  return places;
+}
+
+/** The number a role added at the end of `key`'s order takes. */
+export function nextOrder(roles, key) {
+  const numbers = (roles ?? []).map((r) => orderNumber(r, key));
+  return numbers.length ? Math.max(orderBase(roles, key), ...numbers) + 1 : orderBase(roles, key);
+}
+
 /** Move a role one place earlier (-1) or later (1) in PowerOnOrder or
-    PowerOffOrder; every role is renumbered 0..n-1 in its new order. */
+    PowerOffOrder; every role is renumbered in its new order, counting from
+    the base the activity already used (orderBase). */
 export function moveRole(roles, index, key, direction) {
-  const order = roles.map((r, i) => ({ r, i })).sort((a, b) => (Number(a.r[key]) || 0) - (Number(b.r[key]) || 0) || a.i - b.i);
+  const base = orderBase(roles, key);
+  const order = rolesInOrder(roles, key);
   const at = order.findIndex((x) => x.i === index);
   const to = at + direction;
   if (at < 0 || to < 0 || to >= order.length) return;
   [order[at], order[to]] = [order[to], order[at]];
-  order.forEach((x, n) => { x.r[key] = n; });
+  order.forEach((x, n) => { x.r[key] = base + n; });
 }
 
 /** What a key's picker offers for one chip: a device's commands, or
