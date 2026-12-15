@@ -4172,6 +4172,21 @@ function Invoke-PostWiring() {
     }
 }
 
+# codex_webui supervision stand-aside (payload/scripts/recovery_ap.sh):
+# the same RAM hold install_webui.py writes. While it is there the
+# recovery monitor does nothing and counts no restart, so the old copy
+# can never come back mid-update; its expiry (uptime + 900 seconds)
+# covers an installer that died mid-update. Written before the first
+# file an update can stop, again at the start of Start-Services, and
+# removed once Start-Services has the new copy running.
+$WebuiHoldSet = "awk '{ print int(`$1) + 900 }' /proc/uptime > /var/run/codex-webui-hold 2>/dev/null || : > /var/run/codex-webui-hold; "
+$WebuiHoldClear = "rm -f /var/run/codex-webui-hold; "
+function Set-WebuiSupervisionHold() {
+    try { Invoke-RemoteRc "awk '{ print int(`$1) + 900 }' /proc/uptime > /var/run/codex-webui-hold 2>/dev/null || : > /var/run/codex-webui-hold" $null 30000 | Out-Null } catch {}
+}
+function Clear-WebuiSupervisionHold() {
+    try { Invoke-RemoteRc "rm -f /var/run/codex-webui-hold" $null 30000 | Out-Null } catch {}
+}
 function Start-Services() {
     # A running egress guard keeps its old code until the hub restarts: stop it,
     # and the next line (or init.sh's respawn loop) starts the new one. USB
@@ -4181,7 +4196,7 @@ function Start-Services() {
     # while the hub is idle"): the Bluetooth text runtime is restarted only on a
     # hub with a keyboard target, and the two network TV service scripts exit at
     # once on a hub with no such TV.
-    $start = "killall codex_webui 2>/dev/null || true; killall codex_bthid_keyboard 2>/dev/null || true; " +
+    $start = $WebuiHoldSet + "killall codex_webui 2>/dev/null || true; killall codex_bthid_keyboard 2>/dev/null || true; " +
         "gpid=`$(cat /var/run/codex-offline-egress.pid 2>/dev/null); " +
         "case ""`$gpid"" in ''|*[!0-9]*) ;; *) kill ""`$gpid"" 2>/dev/null; sleep 1; " +
         "kill -0 ""`$gpid"" 2>/dev/null && kill -9 ""`$gpid"" 2>/dev/null; " +
@@ -4195,7 +4210,7 @@ function Start-Services() {
         "ln -s /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard.codex-new-link 2>/dev/null && " +
         "mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null || " +
         "rm -f /cache/bin/bthid_keyboard.codex-new-link; " +
-        "/data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 & " +
+        "/data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 & " + $WebuiHoldClear +
         "if [ -s /data/codex/bthid_target ] || [ -s /data/codex/bthid_profile ] || " +
         "tr ',' '\n' 2>/dev/null < /data/codex/bt-devices.json | grep bdaddr >/dev/null 2>&1; then " +
         "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & fi; " +
@@ -4796,6 +4811,7 @@ if ((Get-ActiveCandidates).Count -eq 0) {
 }
 
 if (-not $NoApplyCloudRestart) { Read-LoadedModules }
+Set-WebuiSupervisionHold
 try {
     Ensure-ParentDirs
     # #453: the candidates and the rollback copies go to the placement the
@@ -4841,6 +4857,7 @@ try {
     $VerdictReasons.Add($_.Exception.Message) | Out-Null
     KV "verdict_reason=$($_.Exception.Message)"
     Show-Verdict
+    Clear-WebuiSupervisionHold
     Remove-StagingTree
     exit 2
 } catch {
@@ -4856,9 +4873,11 @@ try {
             $rbErr = $_.Exception.Message
         }
         Restart-AfterRollback
+        Clear-WebuiSupervisionHold
         if ($rbErr) { throw $rbErr }
         throw "install failed and was rolled back: $err"
     }
+    Clear-WebuiSupervisionHold
     Remove-StagingTree
     throw
 }

@@ -372,6 +372,9 @@ apply() {
   result() {
     say "RESULT $*"
     _result_printed=1
+    # Supervision resumes with the result, except on the reboot path:
+    # the hub is about to restart anyway and RAM clears the hold.
+    if [ "${1:-}" != ok ] || [ "${2:-}" != reboot ]; then webui_hold_clear; fi
     if [ "${1:-}" = ok ] && [ "${2:-}" = reboot ]; then
       # Best effort: the app also verifies the files after the reboot, so a
       # full /data cannot turn an installed update into a false success.
@@ -461,8 +464,25 @@ apply() {
     while read md5 mode reboot name dest; do rm -f "$dest.codex-new"; done < "$PLAN"
   }
 
+  # codex_webui supervision stand-aside (payload/scripts/recovery_ap.sh):
+  # the same RAM hold the other installers write. While it is there the
+  # recovery monitor does nothing and counts no restart, so the old copy
+  # can never come back mid-update; its expiry (uptime + 900 seconds)
+  # covers an update that stopped mid-way. Written before the replace
+  # loop and again here, removed once the new copy is running (and on
+  # every non-reboot result). On a test root ($R set) there is no monitor.
+  webui_hold_set() {
+    [ -n "$R" ] && return 0
+    awk '{ print int($1) + 900 }' /proc/uptime > /var/run/codex-webui-hold 2>/dev/null || : > /var/run/codex-webui-hold
+  }
+  webui_hold_clear() {
+    [ -n "$R" ] && return 0
+    rm -f /var/run/codex-webui-hold
+  }
+
   start_services() {
     HUB_ID=$(cat /data/codex/hub_id 2>/dev/null)
+    webui_hold_set
     killall codex_webui 2>/dev/null
     killall codex_bthid_keyboard 2>/dev/null
     if ! ps | grep '[o]ffline_egress_guard.sh monitor' >/dev/null 2>&1; then
@@ -477,6 +497,7 @@ apply() {
       mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null ||
       rm -f /cache/bin/bthid_keyboard.codex-new-link
     /data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 &
+    webui_hold_clear
     # What the setup doesn't use doesn't run (docs/ARCHITECTURE.md, "What runs
     # while the hub is idle"): the Bluetooth text runtime is restarted only on
     # a hub with a keyboard target, the same three files init.sh's
@@ -692,6 +713,8 @@ apply() {
       fi
     done
   fi
+
+  webui_hold_set
 
   # Replace files one at a time (#411): write and verify each
   # <dest>.codex-new, then rename it in, codex_webui last (plan order).
