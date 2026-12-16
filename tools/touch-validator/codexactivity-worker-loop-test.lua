@@ -484,7 +484,7 @@ for t in actSrc:gmatch("RETRY_COOLDOWN_TICKS%s*=%s*(%d+)") do
 end
 
 check("read codex_webui.c offline_writer_request budget",
-  webuiWriterBudgetMs == 120000 and webuiLockBudgetMs ~= nil and webuiLockBudgetMs <= 30000 and configReadyStaleS == 150 and configReadyModeWaitS == 30 and barrierMs == 25000,
+  webuiWriterBudgetMs == 120000 and webuiLockBudgetMs ~= nil and webuiLockBudgetMs <= 30000 and configReadyStaleS == 150 and configReadyModeWaitS == 30 and barrierMs == 8000,
   string.format("writer=%s lock=%s stale=%s modeWait=%s barrier=%s",
     tostring(webuiWriterBudgetMs), tostring(webuiLockBudgetMs), tostring(configReadyStaleS),
     tostring(configReadyModeWaitS), tostring(barrierMs)))
