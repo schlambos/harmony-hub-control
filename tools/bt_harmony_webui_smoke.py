@@ -645,8 +645,22 @@ print('{"id":1,"code":200}')
                           "a refused report must answer 502 with connected:false: %r %r" % (status, body))
                     check("native HID link" in body and "not connected" in body,
                           "a refused report must say the real reason, not a generic failure: %r" % body)
+                    # The gate asks hal for the live link without naming a
+                    # type first (the engine's isConnected shape), and only
+                    # then runs today's typed check, which is what connects
+                    # a saved pairing.  No report may go out either way.
+                    status_reqs = []
+                    for r in stub.requests:
+                        head = hal.json_head_length(r["body"])
+                        try:
+                            status_reqs.append(json.loads(r["body"][:head]) if head else None)
+                        except ValueError:
+                            status_reqs.append(None)
                     check(stub.reports == [] and
-                          [cmd for cmd, _ in stub.cmd_bodies()] == ["bthid.status"],
+                          [r.get("cmd") if isinstance(r, dict) else None
+                           for r in status_reqs] == ["bthid.status", "bthid.status"] and
+                          "data" not in status_reqs[0] and
+                          status_reqs[1].get("data") == {"type": "btkeyboard"},
                           "the gate must send no report when hal reports the link down: %r" %
                           (stub.cmd_bodies(),))
         finally:

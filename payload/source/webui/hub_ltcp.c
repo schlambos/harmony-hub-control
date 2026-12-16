@@ -53,6 +53,15 @@ static unsigned char request_buf[HUB_LTCP_MAX_REQUEST_SIZE];
 static unsigned char read_buf[HUB_LTCP_MAX_RESPONSE_SIZE];
 static unsigned char payload_buf[HUB_LTCP_MAX_RESPONSE_SIZE + 1];
 
+/* The live HID link's own report data, as the gate below learned it from
+ * hal's status reply, with the address it was seen at.  Empty when nothing
+ * is staged. */
+static char bthid_live_data[96];
+static char bthid_live_addr[32];
+
+static int ltcp_json_reply_string(const char *json, const char *key,
+                              char *out, size_t outlen);
+
 long long hub_ltcp_now_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
@@ -513,8 +522,27 @@ static int ltcp_call_unguarded(struct hub_ltcp_conn *conn, const char *cmd, cons
     }
     if (response && response_len) response[0] = 0;
     conn->last_raw_len = 0;
-    json_len = (size_t)snprintf(json, sizeof(json),
-        "{\"id\":1,\"cmd\":\"%s\",\"data\":%s,\"timeout\":%d}", cmd, data, timeout);
+    /* bthid.report must speak the live link's own type: stock hal routes
+       the report through bt_connect(), which drops a live link of another
+       type.  The gate that ran before this call staged the live link's
+       data; use it while this report is for the same address. */
+    if (data && bthid_live_data[0] && strcmp(cmd, "bthid.report") == 0) {
+        char addr[32];
+        if (ltcp_json_reply_string(data, "bdaddr", addr, sizeof(addr)) &&
+            strcasecmp(addr, bthid_live_addr) == 0) {
+            data = bthid_live_data;
+        }
+    }
+    /* NULL data omits the member, the way the engine's client does: hal
+       reads "data":null as data present, and a bthid.status with data
+       connects that type instead of reporting the live link. */
+    if (data) {
+        json_len = (size_t)snprintf(json, sizeof(json),
+            "{\"id\":1,\"cmd\":\"%s\",\"data\":%s,\"timeout\":%d}", cmd, data, timeout);
+    } else {
+        json_len = (size_t)snprintf(json, sizeof(json),
+            "{\"id\":1,\"cmd\":\"%s\",\"timeout\":%d}", cmd, timeout);
+    }
     if (json_len == 0 || json_len >= sizeof(json)) {
         fprintf(stderr, "payload too large\n");
         return HUB_LTCP_TOO_LARGE;
@@ -695,23 +723,32 @@ static int ltcp_json_reply_string(const char *json, const char *key,
     return 1;
 }
 
+/* hal's status reply shows a live HID link at this address. */
+static int ltcp_status_target_up(const char *status, const char *expected_addr) {
+    char current_addr[32];
+    return ltcp_json_reply_true(status, "connected") &&
+        ltcp_json_reply_string(status, "bdaddr", current_addr,
+            sizeof(current_addr)) &&
+        strcasecmp(current_addr, expected_addr) == 0;
+}
+
 int hub_ltcp_ensure_bthid_report_ready(struct hub_ltcp_conn *conn, const char *data,
                                        int timeout, long long deadline_ms) {
     char status[HUB_LTCP_MAX_RESPONSE_SIZE], status_data[160];
-    char type[48], expected_addr[32], current_addr[32];
+    char type[48], live_type[48], expected_addr[32];
     struct hub_ltcp_conn own;
-    int rc, code;
+    int rc, code, ready = 0;
     int status_timeout = timeout;
     type[0] = 0;
+    live_type[0] = 0;
     expected_addr[0] = 0;
-    current_addr[0] = 0;
+    bthid_live_data[0] = 0;
     if (!ltcp_json_reply_string(data, "type", type, sizeof(type)) ||
         !ltcp_json_reply_string(data, "bdaddr", expected_addr,
             sizeof(expected_addr))) {
         fprintf(stderr, "refusing bthid.report with missing type or bdaddr\n");
         return HUB_LTCP_REFUSED;
     }
-    snprintf(status_data, sizeof(status_data), "{\"type\":\"%s\"}", type);
     if (status_timeout < 1 || status_timeout > 4) status_timeout = 4;
     /* conn == NULL: ask on a connection of its own, the way codex_hal_ltcp
        has always done it. */
@@ -726,17 +763,44 @@ int hub_ltcp_ensure_bthid_report_ready(struct hub_ltcp_conn *conn, const char *d
         }
         conn = &own;
     }
-    rc = hub_ltcp_call(conn, "bthid.status", status_data, status_timeout, NULL,
+    /* Ask without data, the way the engine's isConnected does: a typed
+       bthid.status makes stock hal bt_connect() the named type, which
+       drops a live link of another type, so a gate typed btkeyboard
+       killed the engine-owned (fire) link of a paired Fire TV before its
+       report was sent.  hal's answer names the live link's own type and
+       address. */
+    rc = hub_ltcp_call(conn, "bthid.status", NULL, status_timeout, NULL,
                        status, sizeof(status), 0, deadline_ms);
-    if (conn == &own) hub_ltcp_close(&own);
     code = rc == HUB_LTCP_OK ? ltcp_json_reply_code(status) : -1;
     if (rc == HUB_LTCP_OK && code == 200 &&
-        ltcp_json_reply_true(status, "connected") &&
-        ltcp_json_reply_string(status, "bdaddr", current_addr,
-            sizeof(current_addr)) &&
-        strcasecmp(current_addr, expected_addr) == 0) {
-        return HUB_LTCP_OK;
+        ltcp_status_target_up(status, expected_addr)) {
+        /* The live link is up at the target: the report that follows must
+           speak the link's own type, not the type the caller saved.  The
+           callers hold their own copy of the request data, so stage it
+           for the bthid.report call that follows. */
+        if (!ltcp_json_reply_string(status, "type", live_type,
+                sizeof(live_type))) {
+            snprintf(live_type, sizeof(live_type), "%s", type);
+        }
+        snprintf(bthid_live_data, sizeof(bthid_live_data),
+            "{\"type\":\"%s\",\"bdaddr\":\"%s\"}", live_type, expected_addr);
+        snprintf(bthid_live_addr, sizeof(bthid_live_addr), "%s", expected_addr);
+        ready = 1;
+    } else if (rc == HUB_LTCP_OK && code == 200) {
+        /* No live link at the target: today's typed check, which is what
+           connects a saved Melodious keyboard pairing with its saved
+           profile. */
+        snprintf(status_data, sizeof(status_data), "{\"type\":\"%s\"}", type);
+        rc = hub_ltcp_call(conn, "bthid.status", status_data, status_timeout,
+                           NULL, status, sizeof(status), 0, deadline_ms);
+        code = rc == HUB_LTCP_OK ? ltcp_json_reply_code(status) : -1;
+        if (rc == HUB_LTCP_OK && code == 200 &&
+            ltcp_status_target_up(status, expected_addr)) {
+            ready = 1;
+        }
     }
+    if (conn == &own) hub_ltcp_close(&own);
+    if (ready) return HUB_LTCP_OK;
     fprintf(
         stderr,
         "refusing bthid.report while native HID state is not connected "
