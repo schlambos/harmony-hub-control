@@ -32,6 +32,7 @@ import {
   keyOn,
   keyRowsChanged,
   otherRemotes,
+  holdAfterModeChange,
   holdAfterPressChange,
   isOneShotCommand,
   keyAssignments,
@@ -1479,10 +1480,7 @@ export function createTouchScreenView(section) {
         content.addEventListener("click", (ev) => {
           const mb = ev.target.closest("[data-h-modebtn]");
           if (mb) {
-            holdKept = false;
-            pressMode = mb.dataset.hModebtn;
-            if (pressMode === "oneShot" && pick) longPick = { ...pick };
-            if (pressMode === "standard") longPick = null;
+            ({ pressMode, longPress: longPick, kept: holdKept } = holdAfterModeChange({ pressMode, longPress: longPick }, mb.dataset.hModebtn, pick));
             if (pressMode === "custom" && !longPick) longChip = deviceId;
             draw();
             return;
