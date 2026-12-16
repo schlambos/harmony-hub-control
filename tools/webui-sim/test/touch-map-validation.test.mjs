@@ -83,7 +83,7 @@ describe("codexactivity.lua validateGraph (LuaJIT)", () => {
       cwd: new URL("../../../", import.meta.url).pathname,
       encoding: "utf8",
     });
-    assert.match(out, /5\/5 checks passed/);
+    assert.match(out, /7\/7 checks passed/);
   });
 
   it("builds, rebuilds and removes Touch device screens, and keeps Home Assistant devices' screens", (t) => {

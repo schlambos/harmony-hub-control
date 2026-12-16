@@ -29,12 +29,12 @@ local MELODIOUS_OFF_FILE = "/etc/melodious-off"
 -- harmonyengine broadcasts while handling config_new.
 local ACTIVITY_ENGINE_BARRIER_MESSAGE = "process_activity"
 -- A long activity start can hold the engine; bound the wait. codex_webui
--- gives the whole transaction 45 s (offline_writer_request) and rolls the
+-- gives the whole transaction 120 s (offline_writer_request) and rolls the
 -- save back when no answer comes, even though the reloaded engine already
 -- runs the new config. So the wait ends well inside that, by the clock;
 -- the step count only backs it up if the clock can't be read.
-local ACTIVITY_ENGINE_BARRIER_MS = 25000
-local ACTIVITY_ENGINE_BARRIER_STEPS = 250
+local ACTIVITY_ENGINE_BARRIER_MS = 8000
+local ACTIVITY_ENGINE_BARRIER_STEPS = 80
 -- codex_webui leaves this flag (resource names, one per line) after it edits
 -- IR devices or commands. codexmqtt used to be its only reader and never looks
 -- while its broker is unreachable, so the reload lives here, with the other
