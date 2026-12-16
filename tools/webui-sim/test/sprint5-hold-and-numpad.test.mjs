@@ -739,3 +739,34 @@ describe("Discussion #584: a start or end step can use a device outside the acti
     assert.deepEqual(issues, before.issues, "the step adds no warning and no error");
   });
 });
+
+/* Issue #621, kept in this file for its DOM harness: a start or end step's
+   delay is stored in seconds (the engine multiplies it by 1000), and the
+   advanced editor labelled it "ms". A command's hold is in ms and stays. */
+describe("Issue #621: the advanced editor shows a step's delay in seconds", () => {
+  let env;
+  beforeEach(() => { env = installDom(); });
+  afterEach(() => { env?.restore(); });
+
+  it("a 2-second and a 1.5-second delay read as the guided editor shows them", async () => {
+    const hub = await import("../public/js/state.js");
+    const { createAdvancedEditorView } = await import("../public/js/views/advanced-editor.js");
+    const config = makeConfig();
+    config.activityList.Activities[0].EnterActions = [
+      { __type: "DelayActivityAction", ActionOrder: 0, Duration: 2 },
+      { __type: "CommandActivityAction", ActionOrder: 1, "DeviceId-": 10, CommandName: "VolumeUp", Duration: 1500 },
+      { __type: "DelayActivityAction", ActionOrder: 2, Duration: 1.5 },
+    ];
+    wireHubFetch(config, hub);
+
+    const section = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(section);
+    await createAdvancedEditorView(section).onShow({ args: ["100"] });
+
+    const steps = section.querySelectorAll(".ae-steps")[0];
+    assert.deepEqual(
+      steps.querySelectorAll("li").map((li) => li.textContent),
+      ["Wait 2 s", "LG TV: VolumeUp (held 1500 ms)", "Wait 1.5 s"],
+    );
+  });
+});

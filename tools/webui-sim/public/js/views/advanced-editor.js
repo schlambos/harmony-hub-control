@@ -241,7 +241,7 @@ export function createAdvancedEditorView(section) {
     const steps = parseActivityActions(actions);
     const list = steps === null
       ? `<li>Custom steps kept as they are.</li>`
-      : steps.map((s) => `<li>${s.kind === "delay" ? `Wait ${esc(text(s.seconds))} ms` : `${esc(deviceLabel(config(), s.deviceId))}: ${esc(s.command)}${s.holdMs ? ` (held ${s.holdMs} ms)` : ""}`}</li>`).join("") || "<li>Nothing.</li>";
+      : steps.map((s) => `<li>${s.kind === "delay" ? `Wait ${esc(text(Number.isInteger(s.seconds) ? s.seconds : s.seconds.toFixed(1)))} s` : `${esc(deviceLabel(config(), s.deviceId))}: ${esc(s.command)}${s.holdMs ? ` (held ${s.holdMs} ms)` : ""}`}</li>`).join("") || "<li>Nothing.</li>";
     return `<ol class="ae-steps">${list}</ol><div class="ae-row-actions">${model.isNew ? "" : `<a class="btn btn-text btn-sm" href="#wizard/${encodeURIComponent(model.id)}">Edit in Activity setup</a>`}<button type="button" class="btn btn-text btn-sm" data-act="jsonof" data-key="${key}">Edit as JSON</button></div>`;
   }
 
