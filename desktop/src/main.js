@@ -1091,6 +1091,7 @@ app.whenReady().then(() => {
     getHub: () => settingsStore.getHub(),
     getSavedAuthHeader: (hub) => settingsStore.getHubAuthHeader(hub),
     getPageMode: () => pageMode,
+    isUpdatingHub: () => updatingHub,
     onHubAuthRequired: (info) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send("desktop:hub-auth-required", info);
@@ -1108,6 +1109,19 @@ app.whenReady().then(() => {
       }
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send("desktop:hub-unreachable", info);
+      }
+    },
+    onHubReachable: (info) => {
+      lastUnreachableError = null;
+      const activeId = settingsStore.getActiveHubId();
+      if (activeId) {
+        hubReachability = {
+          ...hubReachability,
+          [activeId]: { online: true, at: Date.now() },
+        };
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("desktop:hub-reachable", info);
       }
     },
   });

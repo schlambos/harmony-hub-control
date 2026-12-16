@@ -732,6 +732,15 @@ ipcRenderer.on("desktop:hub-unreachable", (_event, info) => {
   }
 });
 
+ipcRenderer.on("desktop:hub-reachable", () => {
+  const clearBar = () => document.getElementById("desktopUnreachableBar")?.remove();
+  if (document.readyState === "loading") {
+    window.addEventListener("DOMContentLoaded", clearBar, { once: true });
+  } else {
+    clearBar();
+  }
+});
+
 function injectUpdatesShortcut() {
   const systemView = document.getElementById("view-system");
   if (!systemView) return;

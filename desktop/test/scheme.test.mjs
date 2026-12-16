@@ -32,6 +32,42 @@ function makeTempShellDir() {
   return { dir, inline };
 }
 
+function makeFlakyHubServer() {
+  let mode = "ok";
+  const server = http.createServer((req, res) => {
+    if (mode === "reset") {
+      req.socket.destroy();
+      return;
+    }
+    res.writeHead(mode === "error500" ? 500 : 200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: mode === "ok" }));
+  });
+  return {
+    setMode(next) {
+      mode = next;
+    },
+    listen: () =>
+      new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port))),
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+function makeUnreachableTestHandler(dir, hub, extra = {}) {
+  const unreachable = [];
+  const reachable = [];
+  const handler = createSchemeHandler({
+    shellDir: dir,
+    getHub: () => hub,
+    getSavedAuthHeader: () => null,
+    connectTimeoutMs: 100,
+    totalTimeoutMs: 150,
+    onHubUnreachable: (info) => unreachable.push(info),
+    onHubReachable: (info) => reachable.push(info),
+    ...extra,
+  });
+  return { handler, unreachable, reachable };
+}
+
 test("computeInlineScriptSha256 and buildCsp hash the single inline script", () => {
   const { dir, inline } = makeTempShellDir();
   try {
@@ -443,19 +479,20 @@ test("scheme handler serves the 5 bundle files and forwards other paths with 401
     assert.equal(upstreamAborted, true);
     holdOpenMs = 0;
 
-    // 8. Total timeout returns 502 and triggers onHubUnreachable
+    // 8. Total timeout returns 502; one failed request alone does not
+    // report the hub unreachable.
     holdOpenMs = 300;
     const beforeUnreachable = unreachableAlerts.length;
     const timeoutRes = await handler.handle(new Request("melodious://app/api/inventory"));
     assert.equal(timeoutRes.status, 502);
-    assert.equal(unreachableAlerts.length, beforeUnreachable + 1);
+    assert.equal(unreachableAlerts.length, beforeUnreachable);
     holdOpenMs = 0;
 
-    // 9. Unreachable hub returns 502 and triggers onHubUnreachable
+    // 9. A second failed request in a row reports the hub unreachable.
     hubConfig = { host: "127.0.0.1", port: 1 };
     const unreachRes = await handler.handle(new Request("melodious://app/api/state"));
     assert.equal(unreachRes.status, 502);
-    assert.equal(unreachableAlerts.length, beforeUnreachable + 2);
+    assert.equal(unreachableAlerts.length, beforeUnreachable + 1);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(dir, { recursive: true, force: true });
@@ -471,4 +508,83 @@ test("the proxy waits longer than the hub's activity save can take", () => {
   const hubWait = ms("OFFLINE_WRITER_LOCK_WAIT_MS") + ms("OFFLINE_WRITER_ANSWER_WAIT_MS");
   assert.ok(hubWait >= 140_000, `hub waits ${hubWait} ms`);
   assert.ok(TOTAL_TIMEOUT_MS >= 150_000 && TOTAL_TIMEOUT_MS > hubWait, `proxy waits ${TOTAL_TIMEOUT_MS} ms`);
+});
+
+test("one failed request does not report the hub unreachable, the second in a row does, and a reply clears it", async () => {
+  const { dir } = makeTempShellDir();
+  const hubServer = makeFlakyHubServer();
+  try {
+    const port = await hubServer.listen();
+    const { handler, unreachable, reachable } = makeUnreachableTestHandler(dir, { host: "127.0.0.1", port });
+    const get = () => handler.handle(new Request("melodious://app/api/state"));
+
+    hubServer.setMode("reset");
+    assert.equal((await get()).status, 502);
+    assert.equal(unreachable.length, 0, "a single failed request must not raise the bar");
+    assert.equal((await get()).status, 502);
+    assert.equal(unreachable.length, 1, "the second failed request in a row reports unreachable");
+
+    hubServer.setMode("ok");
+    assert.equal((await get()).status, 200);
+    assert.equal(reachable.length, 1, "the next reply from the hub reports reachable");
+    assert.equal((await get()).status, 200);
+    assert.equal(reachable.length, 1, "reachable is reported once, not on every reply");
+
+    hubServer.setMode("reset");
+    assert.equal((await get()).status, 502);
+    assert.equal(unreachable.length, 1, "a reply reset the count: one new failure is not enough");
+  } finally {
+    await hubServer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("any HTTP status from the hub counts as reachable again", async () => {
+  const { dir } = makeTempShellDir();
+  const hubServer = makeFlakyHubServer();
+  try {
+    const port = await hubServer.listen();
+    const { handler, unreachable, reachable } = makeUnreachableTestHandler(dir, { host: "127.0.0.1", port });
+    const get = () => handler.handle(new Request("melodious://app/api/state"));
+
+    hubServer.setMode("reset");
+    await get();
+    await get();
+    assert.equal(unreachable.length, 1);
+    hubServer.setMode("error500");
+    assert.equal((await get()).status, 500);
+    assert.equal(reachable.length, 1, "a 500 answer still proves the hub replied");
+  } finally {
+    await hubServer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("failures while the hub itself is being updated are not reported unreachable", async () => {
+  const { dir } = makeTempShellDir();
+  const hubServer = makeFlakyHubServer();
+  let updating = true;
+  try {
+    const port = await hubServer.listen();
+    const { handler, unreachable } = makeUnreachableTestHandler(
+      dir,
+      { host: "127.0.0.1", port },
+      { isUpdatingHub: () => updating }
+    );
+    const get = () => handler.handle(new Request("melodious://app/api/state"));
+
+    hubServer.setMode("reset");
+    await get();
+    await get();
+    await get();
+    assert.equal(unreachable.length, 0, "the hub reboots by design during its own update");
+    updating = false;
+    await get();
+    assert.equal(unreachable.length, 0, "failures during the update did not count towards the next report");
+    await get();
+    assert.equal(unreachable.length, 1);
+  } finally {
+    await hubServer.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

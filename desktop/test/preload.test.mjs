@@ -123,3 +123,37 @@ test("the hub switcher asks about unsaved edits a view reports with data-dirty",
   await bridge.hub.confirmSwitch("hub");
   assert.equal(calls.at(-1)[1].dirty, false, "on #editor with a clean draft there is nothing to lose");
 });
+
+test("preload removes the unreachable bar when the hub is reachable again", () => {
+  const handlers = {};
+  let removed = false;
+  const bar = {
+    remove() {
+      removed = true;
+    },
+  };
+  const document = {
+    body: null,
+    readyState: "complete",
+    getElementById: (id) => (id === "desktopUnreachableBar" ? bar : null),
+    querySelector: () => null,
+  };
+  vm.runInNewContext(readFileSync(new URL("../src/preload.js", import.meta.url), "utf8"), {
+    document,
+    window: { location: { protocol: "melodious:", hash: "#remote" }, addEventListener() {} },
+    require: () => ({
+      ipcRenderer: {
+        on(channel, fn) {
+          handlers[channel] = fn;
+        },
+        async invoke() {
+          return {};
+        },
+      },
+      contextBridge: { exposeInMainWorld() {} },
+    }),
+  });
+  assert.equal(typeof handlers["desktop:hub-reachable"], "function", "a reachable event must clear the bar");
+  handlers["desktop:hub-reachable"](null, {});
+  assert.equal(removed, true);
+});
