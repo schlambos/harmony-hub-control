@@ -244,6 +244,7 @@ function forwardToHub({
   requestImpl = http.request,
   onHubAuthRequired,
   onHubUnreachable,
+  onHubReachable,
 }) {
   return (async () => {
     if (!hub || !hub.host || !hub.port) {
@@ -341,6 +342,8 @@ function forwardToHub({
               path: targetPath,
             });
           }
+          // Any HTTP status proves the hub answered.
+          onHubReachable?.({ host: hub.host, port: hub.port, path: targetPath });
 
           const outHeaders = filterForwardResponseHeaders(upRes.headers);
           settled = true;
@@ -428,8 +431,30 @@ function createSchemeHandler({
   requestImpl = http.request,
   onHubAuthRequired,
   onHubUnreachable,
+  onHubReachable,
+  isUpdatingHub,
 } = {}) {
   const bundle = loadShellBundle(shellDir, connectDir);
+
+  // One failed request (a reset while the hub is busy, say) must not raise
+  // the unreachable bar: only the second failure in a row reports it, and
+  // the next reply from the hub reports reachable again. While the app
+  // itself is updating the hub (it reboots by design) nothing is reported.
+  let consecutiveHubFailures = 0;
+  let hubUnreachableNotified = false;
+  const reportHubUnreachable = (info) => {
+    if (isUpdatingHub?.()) return;
+    consecutiveHubFailures += 1;
+    if (consecutiveHubFailures < 2) return;
+    hubUnreachableNotified = true;
+    onHubUnreachable?.(info);
+  };
+  const reportHubReachable = (info) => {
+    consecutiveHubFailures = 0;
+    if (!hubUnreachableNotified) return;
+    hubUnreachableNotified = false;
+    onHubReachable?.(info);
+  };
 
   async function handle(request) {
     const extracted = extractRawTargetFromUrl(request.url);
@@ -489,7 +514,8 @@ function createSchemeHandler({
       totalTimeoutMs,
       requestImpl,
       onHubAuthRequired,
-      onHubUnreachable,
+      onHubUnreachable: reportHubUnreachable,
+      onHubReachable: reportHubReachable,
     });
   }
 

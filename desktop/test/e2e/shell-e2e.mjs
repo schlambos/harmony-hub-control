@@ -601,7 +601,9 @@ test("Playwright _electron end-to-end shell suite against webui-sim", { timeout:
     // 7. Unreachable hub returns 502 and offers the connect screen
     authProxy.server.closeAllConnections?.();
     await new Promise((r) => authProxy.server.close(r));
+    // Two failed requests in a row: one alone does not raise the bar.
     const status502 = await page.evaluate(async () => {
+      await fetch("/api/system-status");
       const res = await fetch("/api/system-status");
       return res.status;
     });
