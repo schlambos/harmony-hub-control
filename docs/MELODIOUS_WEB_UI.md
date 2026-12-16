@@ -114,8 +114,7 @@ tiles `#23302A` on `#A8E6C8`, the hub tile `#1E3329`, the sheet key
 
 The old token names (`--surface-*`, `--accent-*`, `--status-*`, `--key-face`
 …) stay as aliases onto the new palette until every view is ported, then
-they're removed. This is the same trick `tokens.css` already uses for the
-vendored editor.
+they're removed.
 
 Type uses the system font stack: Roboto on Android (the app's own font), SF
 on Apple, Segoe on Windows. That costs 0 bytes. Sizes follow the app:
@@ -234,7 +233,7 @@ on Apple, Segoe on Windows. That costs 0 bytes. Sizes follow the app:
   Light 2, Plug 1, Plug 2 and + / −, globally and per activity.
 - **Activities:**
   - reorder (Move up and Move down in the ⋮ menu);
-  - the vendored advanced editor;
+  - the advanced editor (`js/views/advanced-editor*.js`);
   - pressing a non-running activity's keys. This stays as "Try the buttons"
     in the activity menu, which opens `#remote/<id>` without starting it.
 - **Remote:** the send log, the resolved command for every key, and "All
@@ -391,7 +390,7 @@ For the maintained Docker images, see [DonPablo1010/melodious-web-gateway](https
 
 <table>
 <tr><td align="center"><img src="screenshots/web/remotes-pairing.png" alt="Remotes page with paired Smart Control and Touch, showing the pairing UI" width="200"><br><sub>Remotes</sub></td><td align="center"><img src="screenshots/web/onscreen-buttons.png" alt="The on-screen buttons editor for Touch" width="200"><br><sub>On-screen buttons</sub></td><td align="center"><img src="screenshots/web/hold-command-picker.png" alt="The hold-command picker with device chips and command search" width="200"><br><sub>Hold command</sub></td><td align="center"><img src="screenshots/web/two-screen-remotes.png" alt="A Harmony Touch and a Harmony 950 paired at the same time" width="200"><br><sub>Two remotes with screens</sub></td></tr>
-<tr><td align="center"><img src="screenshots/web/home-control-buttons.png" alt="A Harmony Elite or 950's dot buttons and + / − rocker" width="200"><br><sub>Home control buttons</sub></td><td align="center"><img src="screenshots/web/remote-background.png" alt="A screen remote's Background card" width="200"><br><sub>Background</sub></td><td align="center"><img src="screenshots/web/remotes-add-keys.png" alt="A remote with no keys for some activities, with Add its keys" width="200"><br><sub>Add its keys</sub></td><td align="center"><img src="screenshots/web/system-ntp.png" alt="The time zone and custom NTP server on the System page" width="200"><br><sub>Time zone and NTP</sub></td></tr>
+<tr><td align="center"><img src="screenshots/web/home-control-buttons.png" alt="A Harmony 950's dot buttons and + / − rocker" width="200"><br><sub>Home control buttons</sub></td><td align="center"><img src="screenshots/web/remote-background.png" alt="A screen remote's Background card" width="200"><br><sub>Background</sub></td><td align="center"><img src="screenshots/web/remotes-add-keys.png" alt="A remote with no keys for some activities, with Add its keys" width="200"><br><sub>Add its keys</sub></td><td align="center"><img src="screenshots/web/system-ntp.png" alt="The time zone and custom NTP server on the System page" width="200"><br><sub>Time zone and NTP</sub></td></tr>
 </table>
 
 <details>

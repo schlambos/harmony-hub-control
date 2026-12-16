@@ -464,11 +464,9 @@ input.m-switch {
 .ds-pick-value {
   min-width: 0;
   max-width: 55%;
-  overflow: hidden;
   color: var(--on-surface-variant);
   font-size: var(--fs-label);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .ds-pick-value.is-empty {
@@ -566,9 +564,7 @@ input.m-switch {
 }
 
 .ds-input-cmd span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .ds-input-cmd:hover {

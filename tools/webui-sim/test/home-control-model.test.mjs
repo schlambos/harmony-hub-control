@@ -20,7 +20,7 @@ const LAMP = {
   manufacturer: "Philips",
   model: "LCA007",
   gatewayId: "2f402f80-da50-11e1-9b23-0017884d56a3",
-  gatewayName: "Philips hue (192.168.0.247:80)",
+  gatewayName: "Philips hue (192.0.2.47:80)",
   gatewayLastDevice: false,
   alsoClears: [
     "Ha2 on the Elite",
@@ -53,7 +53,7 @@ describe("home-control subtitle", () => {
   it("says what it is and which bridge it is on", () => {
     assert.equal(
       homeControlSubtitle(LAMP),
-      "Light · Philips LCA007 · on Philips hue (192.168.0.247:80)",
+      "Light · Philips LCA007 · on Philips hue (192.0.2.47:80)",
     );
   });
 

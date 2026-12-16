@@ -9,7 +9,7 @@
 # What it does, in order:
 #   1. bun build js/app.js  -> one minified IIFE  -> harmony-shell.js
 #   2. bun bundling of an @import entry over tokens/app/remote/wizard/
-#      devices/activity-overrides CSS -> one minified     -> harmony-shell.css
+#      devices/advanced-editor CSS -> one minified        -> harmony-shell.css
 #   3. awk transform of index.html -> production HTML:
 #        - Google Fonts preconnect/stylesheet stripped (hub is offline)
 #        - one stylesheet (/assets/harmony-shell.css) + one classic script
@@ -21,9 +21,10 @@
 #      codex_webui.c serves harmony_index as the whole page (the shell has
 #      no remote photo; only the legacy page still embeds one)
 #
-# Vendor dedup: payload/web/activity-ui.* arrays live in activity_ui_assets.h
-# (tools/embed_activity_ui.sh) and are NOT regenerated or copied here; the
-# shell lazy-loads /assets/activity-ui.js|css at editor open.
+# The advanced editor (js/views/advanced-editor*.js) is part of the bundle:
+# app.js imports it with import(), which bun inlines into the one IIFE.
+# payload/web/activity-ui.* (activity_ui_assets.h, tools/embed_activity_ui.sh)
+# are only the hub's legacy form-result page's.
 #
 # Determinism: no timestamps, stable inputs, bun --sourcemap=none.
 # Same bun version + same inputs => byte-identical outputs (asserted by
@@ -71,7 +72,7 @@ for css in \
   "$SIM_PUBLIC/css/remote.css" \
   "$SIM_PUBLIC/css/wizard.css" \
   "$SIM_PUBLIC/css/devices.css" \
-  "$SIM_PUBLIC/css/activity-overrides.css"
+  "$SIM_PUBLIC/css/advanced-editor.css"
 do
   printf '@import "%s";\n' "$css" >> "$TMP/shell-entry.css"
 done

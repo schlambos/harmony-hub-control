@@ -53,7 +53,7 @@ editor produces must pass the validation rules below before it is saved.
 - **Single save transaction:** Saves go through `POST /api/activity-save`,
   which writes `ActivityList`, `MapList`, and `FunctionList` with new etags,
   reloads the engine, and publishes a new configuration revision. The
-  advanced editor's "Refresh remote locally" republishes the stored setup
+  advanced editor's "Refresh remote" republishes the stored setup
   again without changing it. Device
   screen generation (`POST /api/device-screen`) and Home Assistant device
   updates (`POST /api/ha-devices`) use the same plugin save and publish
@@ -343,7 +343,7 @@ graph for every kind of edit.
 A save writes the resources, reloads the engine, then waits for the activity
 engine before it answers. An activity that is starting can hold the engine
 for a long time. `codex_webui` gives the whole save 120 s, while the plugin's
-engine-ready wait ends by the clock after 25 s, leaving room for the writes
+engine-ready wait ends by the clock after 8 s, leaving room for the writes
 and the reload, and then answers; a slow engine is reported rather than
 treated as a failure. With an activity running, saves have taken over 45 s
 on hardware. If the plugin still hasn't answered after 120 s, `codex_webui`

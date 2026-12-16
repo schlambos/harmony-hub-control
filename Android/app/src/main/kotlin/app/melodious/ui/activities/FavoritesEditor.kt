@@ -108,10 +108,13 @@ fun FavoritesEditor(state: MelodiousUiState, viewModel: MelodiousViewModel) {
         if (uri != null && done != null) scope.launch { done(viewModel.logoFromPicture(uri)) }
     }
 
+    val role = Favorites.favoritesRole(activity)
+    val ipFavorites = role != null && role.first != "ChannelChangingActivityRole"
     FavoritesContent(
         open = open,
         activityName = activity?.name.orEmpty(),
         deviceName = state.device(open.deviceId)?.name ?: "the channel device",
+        ipFavorites = ipFavorites,
         sharing = Favorites.sharingActivities(state.activities, open.deviceId, open.activityId),
         tuningDefault = Favorites.isTuningDefault(state.configSnapshot, open.activityId),
         devices = state.devices.filter { it.commands.isNotEmpty() },
@@ -140,6 +143,7 @@ fun FavoritesContent(
     open: FavoritesUiState,
     activityName: String,
     deviceName: String,
+    ipFavorites: Boolean = false,
     sharing: List<String>,
     tuningDefault: Boolean?,
     devices: List<HubDevice>,
@@ -187,13 +191,15 @@ fun FavoritesContent(
                     else -> " ${sharing.joinToString(", ") { "“$it”" }} change channels on the same device and show the same list."
                 }
                 Text(
-                    "The remote lists these channels in this activity. Choosing one sends its number to $deviceName.$shared",
+                    "Choosing one sends its number to $deviceName.$shared",
                     fontSize = 14.sp, lineHeight = 20.sp, color = muted, modifier = Modifier.padding(horizontal = 4.dp),
                 )
-                // @HGBaum's finding on an Elite (#310): one grid at a time, the tuning default's.
+                // One hint for every role, built from IsTuningDefault (Favorites.remoteHint):
+                // every tuning-default activity with a favorite role gets favorites, several
+                // can at once. @HGBaum's Elite (#310) had one flagged at a time; its hops skin
+                // shares the Touch/Ultimate favoritesmanager, so there is no Elite-only limit.
                 Text(
-                    "A remote shows favorites in one activity only: the one set as the hub's default for watching TV." +
-                        if (tuningDefault == false) " “$activityName” isn't that activity, so the remote won't list these in it." else "",
+                    Favorites.remoteHint(activityName, deviceName, ipFavorites, tuningDefault),
                     fontSize = 13.sp, lineHeight = 18.sp, color = muted, modifier = Modifier.padding(horizontal = 4.dp),
                 )
 

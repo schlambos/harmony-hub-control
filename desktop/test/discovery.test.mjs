@@ -15,6 +15,7 @@ const {
   fetchHubId,
   scanSsdp,
   discoverHubs,
+  findMovedHub,
 } = require("../src/discovery.js");
 
 test("SSDP M-SEARCH payload matches HubDiscovery.kt", () => {
@@ -247,4 +248,37 @@ test("fetchHubId reads the hub id from :8088 getProvisionInfo", async () => {
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+// #563: the hub moved from Wi-Fi to USB Ethernet (new address). It must be
+// recognised again by Hub ID — and a different hub must never be
+// substituted for one that is simply offline.
+test("findMovedHub matches a moved hub by Hub ID at its new address", async () => {
+  const remembered = { host: "192.168.2.132", port: 8080, hubId: "HUB-A" };
+  const found = [
+    { host: "192.168.2.140", webUiPort: 8080 },
+    { host: "192.168.2.150", webUiPort: 8080, hubId: "HUB-A" },
+  ];
+  const ids = { "192.168.2.140": "HUB-B", "192.168.2.150": "HUB-A" };
+  const moved = await findMovedHub(remembered, found, async ({ host }) => ids[host] || "");
+  assert.deepEqual(moved, { host: "192.168.2.150", port: 8080, hubId: "HUB-A" });
+});
+
+test("findMovedHub never substitutes another hub for an offline one", async () => {
+  const remembered = { host: "192.168.2.132", port: 8080, hubId: "HUB-A" };
+  const found = [{ host: "192.168.2.150", webUiPort: 8080, hubId: "HUB-B" }];
+  assert.equal(await findMovedHub(remembered, found, async () => "HUB-B"), null);
+  assert.equal(await findMovedHub(remembered, [], async () => "HUB-A"), null);
+});
+
+test("findMovedHub does not guess for a remembered hub with no Hub ID yet", async () => {
+  const remembered = { host: "192.168.2.132", port: 8080 };
+  const found = [{ host: "192.168.2.150", webUiPort: 8080, hubId: "HUB-A" }];
+  assert.equal(await findMovedHub(remembered, found, async () => "HUB-A"), null);
+});
+
+test("findMovedHub ignores the candidate at the saved address itself", async () => {
+  const remembered = { host: "192.168.2.132", port: 8080, hubId: "HUB-A" };
+  const found = [{ host: "192.168.2.132", webUiPort: 8080, hubId: "HUB-A" }];
+  assert.equal(await findMovedHub(remembered, found, async () => "HUB-A"), null);
 });

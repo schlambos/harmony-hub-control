@@ -1,0 +1,56 @@
+Melodious remote setup diagnostics
+Created: 2026-12-12T20:27:53.560Z
+Melodious on the hub: 2.6.0-rc3
+Hub firmware: 4.15.600
+
+Verdict: The remote and the hub disagree about the account (account_conflict)
+The hub sent the remote no account record. A remote with a screen refuses a hub that does not match what it was set up with, and shows "An account conflict between your Harmony Remote and hub has been detected." Factory reset the remote: hold Off and Menu together for about 20 seconds until the reset screen, restart it with the 15 second Off hold, pair it again, then set it on the charger.
+
+Hub checks
+  Paired remotes: Ultimate (slot 1), Smart Control (slot 2)
+  Multiple remotes of one model: Off
+  Two remotes with a screen: Off
+  Setup mode: 3
+  Account id: Present
+  Discovery server: Stock address
+  Setup complete flag: Set
+  Context file: Present and listed in the resource index
+  Setup session: Type 0
+
+Capture
+  Finished after 5:00, 29 lines kept
+  Remote asked for its setup: yes
+  Hub answered: yes
+  Sync started: no, ended: no
+  Failed requests: 0, radio link losses: 4
+
+Captured log lines (masked on the hub: email addresses, Wi-Fi names and passwords, MAC and IP addresses, account, remote and webhook ids, serial numbers)
+Jan  1 00:01:54.899 pimentoblue user.notice luaworks[331]: cs.netservicestarter [34]: codexactivity: statedigest ltcp mode=3 accountId=present discoveryServer=stock isSetupComplete=true replyCode=200
+Jan  1 00:02:18.917 pimentoblue user.debug hal[362]: libhal_hbus_command: > [cmd : setup.account?getProvisionInfo] [id : 6]
+Jan  1 00:02:18.922 pimentoblue user.notice luaworks[331]: cs.c.engine [34]: processMessage(req): [ transport: ltcp ] [ id: 6 ] [ cmd: setup.account?getProvisionInfo ]
+Jan  1 00:02:18.923 pimentoblue user.notice luaworks[331]: cs.c.engine [34]: startWorkflow: [ session: 9467 ] [ initiate: tasks.setup.apihandler.account.getProvisionInfo ]
+Jan  1 00:02:18.926 pimentoblue user.notice luaworks[331]: cs.c.engine [34]: processMessage(res): [ transport: ltcp ] [ id: 6 ] [ cmd: setup.account?getProvisionInfo ] [ errorCode: 200 ] [ errorString: OK ]
+Jan  1 00:02:18.927 pimentoblue user.notice luaworks[331]: cs.netservicestarter [34]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200
+Jan  1 00:02:18.937 pimentoblue user.debug hal[362]: libhal_hbus_command: < [cmd : setup.account?getProvisionInfo] [id : 6] [code : 200]
+Jan  1 00:02:19.227 pimentoblue user.debug hal[362]: libhal_hbus_command: > [cmd : proxy.resource?get] [id : 7]
+Jan  1 00:02:19.233 pimentoblue user.notice luaworks[331]: cs.c.engine [34]: processMessage(req): [ transport: ltcp ] [ id: 7 ] [ cmd: proxy.resource?get ]
+Jan  1 00:02:19.236 pimentoblue user.notice luaworks[331]: cs.netservicestarter [34]: codex offline guard answered remote firmware check: no update sus://product/100/unit/<serial>/image/latest/SysBuild=4.15.330
+Jan  1 00:02:19.238 pimentoblue user.notice luaworks[331]: cs.c.engine [34]: processMessage(res): [ transport: ltcp ] [ id: 7 ] [ cmd: proxy.resource?get ] [ errorCode: 200 ] [ errorString: ["OK"] ]
+Jan  1 00:02:19.246 pimentoblue user.debug hal[362]: libhal_hbus_command: < [cmd : proxy.resource?get] [id : 7] [code : 200]
+Jan  1 00:02:19.576 pimentoblue user.debug hal[362]: libhal_hbus_command: > [cmd : setup.firmware?check] [id : 8]
+Jan  1 00:02:19.581 pimentoblue user.notice luaworks[331]: cs.c.engine [34]: processMessage(req): [ transport: ltcp ] [ id: 8 ] [ cmd: setup.firmware?check ]
+Jan  1 00:02:19.584 pimentoblue user.notice luaworks[331]: cs.netservicestarter [34]: codex offline guard answered hub firmware check for Ultimate: no update setup.firmware?check
+Jan  1 00:02:19.585 pimentoblue user.notice luaworks[331]: cs.c.engine [34]: processMessage(res): [ transport: ltcp ] [ id: 8 ] [ cmd: setup.firmware?check ] [ errorCode: 200 ] [ errorString: ["OK"] ]
+Jan  1 00:02:19.594 pimentoblue user.debug hal[362]: libhal_hbus_command: < [cmd : setup.firmware?check] [id : 8] [code : 200]
+Jan  1 00:02:19.693 pimentoblue user.notice luaworks[331]: cs.netservicestarter [34]: codexactivity: statedigest ltcp digest=absent replyCode=304
+Jan  1 00:02:29.526 pimentoblue user.debug hal[360]: rf_link_loss_callback: Link Loss Notification Recvd
+Jan  1 00:02:29.527 pimentoblue user.debug hal[361]: hot_inc_stat: 	LINK LOSS         :        3 <=	TIMEOUT           :        0   
+Jan  1 00:04:16.202 pimentoblue user.notice luaworks[331]: cs.netservicestarter [34]: codexactivity: statedigest ltcp digest=absent replyCode=304
+Jan  1 00:04:35.557 pimentoblue user.debug hal[362]: libhal_hbus_command: > [cmd : setup.account?getProvisionInfo] [id : 9]
+Jan  1 00:04:35.562 pimentoblue user.notice luaworks[331]: cs.c.engine [34]: processMessage(req): [ transport: ltcp ] [ id: 9 ] [ cmd: setup.account?getProvisionInfo ]
+Jan  1 00:04:35.563 pimentoblue user.notice luaworks[331]: cs.c.engine [34]: startWorkflow: [ session: 75619 ] [ initiate: tasks.setup.apihandler.account.getProvisionInfo ]
+Jan  1 00:04:35.565 pimentoblue user.notice luaworks[331]: cs.c.engine [34]: processMessage(res): [ transport: ltcp ] [ id: 9 ] [ cmd: setup.account?getProvisionInfo ] [ errorCode: 200 ] [ errorString: OK ]
+Jan  1 00:04:35.565 pimentoblue user.notice luaworks[331]: cs.netservicestarter [34]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200
+Jan  1 00:04:35.574 pimentoblue user.debug hal[362]: libhal_hbus_command: < [cmd : setup.account?getProvisionInfo] [id : 9] [code : 200]
+Jan  1 00:04:43.454 pimentoblue user.debug hal[360]: rf_link_loss_callback: Link Loss Notification Recvd
+Jan  1 00:04:43.457 pimentoblue user.debug hal[361]: hot_inc_stat: 	LINK LOSS         :        4 <=	TIMEOUT           :        0   

@@ -29,6 +29,7 @@ TARBALL = b"fake busybox-1.37.0 source\n"
 TARBALL_NAME = "busybox-1.37.0.tar.bz2"
 README = ("| Upstream source | `https://busybox.net/downloads/busybox-1.37.0.tar.bz2`, SHA-256 `"
           + hashlib.sha256(TARBALL).hexdigest() + "` (matches busybox.net's `.sha256`) |\n")
+IPA_NAME = f"melodious-ios-{VERSION}.ipa"
 HARMONY_TARBALL = b"fake Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip\n"
 HARMONY_NAME = "Harmony.hub.4.3.48.mips-linux-2.6.31.tar.zip"
 HARMONY_README = ("| Kernel tree | `" + HARMONY_NAME + "`, linked from <https://opensource.logitech.com/wiki/harmony/> | `"
@@ -177,6 +178,8 @@ class ReleaseToolTest(unittest.TestCase):
             else:
                 (self.dir / name).write_bytes(f"asset {name}".encode())
         k6_arg = None if auto_kernel6 else (True if kernel6 else None)
+        (self.dir / release.DROPBEAR_ASSET).write_bytes(
+            (release.ROOT / "payload" / "bin" / "dropbearmulti").read_bytes())
         manifest = release.build_manifest(self.dir, series, version, "1.2.0",
                                           None if series == "hub" else COMMIT,
                                           apk_reader=lambda path: fake_apk(
@@ -210,6 +213,48 @@ class ReleaseToolTest(unittest.TestCase):
         self.assertEqual(tiers["payload/bin/codex_portal"], 3)
         self.assertWindows(manifest)
 
+    def test_every_release_carries_dropbear_separately(self):
+        for series in ("hub", "desktop"):
+            with self.subTest(series=series):
+                self.make_release(series=series)
+                sums = release.parse_sums((self.dir / release.SUMS_NAME).read_text())
+                self.assertIn(release.DROPBEAR_ASSET, sums)
+                release.verify_release(self.dir, apk_reader=fake_apk)
+            self.tearDown()
+            self.setUp()
+
+    def test_the_release_refuses_a_missing_or_tampered_dropbear(self):
+        self.make_release()
+        pin = self.dir / release.DROPBEAR_ASSET
+        saved = pin.read_bytes()
+        pin.unlink()
+        with self.assertRaisesRegex(release.ReleaseError, "missing asset dropbearmulti"):
+            release.build_manifest(self.dir, "hub", VERSION, "1.2.0", None, apk_reader=fake_apk)
+        pin.write_bytes(saved)
+        pin.write_bytes(b"not the pinned build")
+        with self.assertRaisesRegex(release.ReleaseError, "differs from the pin"):
+            release.build_manifest(self.dir, "hub", VERSION, "1.2.0", None, apk_reader=fake_apk)
+        with self.assertRaisesRegex(release.ReleaseError, "SHA-256 does not match"):
+            self.verify()
+
+    def test_a_desktop_zip_that_still_carries_dropbear_is_refused(self):
+        self.make_release(series="desktop")
+        name = release.ordered_assets("desktop", VERSION)[2]  # a macOS zip
+        with zipfile.ZipFile(self.dir / name, "w") as z:
+            z.writestr("Melodious.app/Contents/Resources/hub-root/dropbearmulti", b"stale")
+        with self.assertRaisesRegex(release.ReleaseError, "must be the release's separate asset"):
+            release.build_manifest(self.dir, "desktop", VERSION, None, COMMIT)
+
+    def test_a_hub_zip_that_still_carries_dropbear_is_refused(self):
+        with self.assertRaisesRegex(release.ReleaseError, "must be the release's separate asset"):
+            self.make_release(extra={"payload/bin/dropbearmulti": b"stale bundled dropbear"})
+
+    def test_the_pin_file_is_the_build_scripts_pin(self):
+        pin = (release.ROOT / "build" / "pins" / "dropbearmulti").read_text()
+        self.assertEqual(release.dropbear_pin(), (
+            "3403183654a48993dcf66d7180954c88664b7044747276b617640aebe7a43ff2", 535652))
+        self.assertIn("SHA256=", pin)
+
     def test_desktop_release_round_trip(self):
         manifest = self.make_release(series="desktop")
         self.verify()
@@ -230,7 +275,7 @@ class ReleaseToolTest(unittest.TestCase):
         # exactly as built, so the manifest must name its own version.
         version = "2.6.0-rc2.1"
         platforms = {"hub": version, "desktop": version, "android": "2.6.0-rc2", "ios": "2.6.0-rc2"}
-        manifest = self.make_release(version=version, platform_versions=platforms)
+        manifest = self.make_release(version=version, platform_versions=platforms, ios=True)
         self.assertEqual(manifest["tag"], "v2.6.0-rc2.1")
         self.assertEqual(manifest["version"], "2.6.0-rc2.1")
         self.assertEqual(manifest["versions"], platforms)
@@ -244,6 +289,8 @@ class ReleaseToolTest(unittest.TestCase):
         sums = release.parse_sums((self.dir / release.SUMS_NAME).read_text())
         self.assertIn("melodious-2.6.0-rc2.apk", sums)
         self.assertNotIn("melodious-2.6.0-rc2.1.apk", sums)
+        self.assertIn("melodious-ios-2.6.0-rc2.ipa", sums)
+        self.assertNotIn("melodious-ios-2.6.0-rc2.1.ipa", sums)
 
     def test_platform_versions_are_validated(self):
         with self.assertRaisesRegex(release.ReleaseError, "unknown platform version"):
@@ -409,6 +456,43 @@ class ReleaseToolTest(unittest.TestCase):
         self.make_release()
         release.write_sums(self.dir, release.ordered_assets("hub", VERSION) + [release.MANIFEST_NAME])
         self.assertRejected("not covered")
+
+    def test_hub_release_carries_the_ios_ipa_and_kernel_source(self):
+        self.make_release(ios=True)
+        sums = release.parse_sums((self.dir / release.SUMS_NAME).read_text())
+        self.assertIn(IPA_NAME, sums)
+        self.assertIn(HARMONY_NAME, sums)
+        self.assertEqual(sums[HARMONY_NAME], hashlib.sha256(HARMONY_TARBALL).hexdigest())
+        sources = release.source_assets(self.dir, "hub", VERSION)
+        self.assertEqual(sources[HARMONY_NAME], hashlib.sha256(HARMONY_TARBALL).hexdigest())
+        self.verify()
+
+    def test_ipa_left_out_of_sums_is_rejected(self):
+        # On 3.0 the IPA is optional (test_ios_ipa_is_optional_and_first_class),
+        # but one that is in the folder must be covered by the checksums.
+        self.make_release(ios=True)
+        names = [n for n in release.release_assets(self.dir, "hub", VERSION) if n != IPA_NAME]
+        release.write_sums(self.dir, names + [release.MANIFEST_NAME])
+        self.assertRejected(rf"{re.escape(IPA_NAME)}")
+
+    def test_missing_dropbearmulti_is_rejected_by_verify(self):
+        self.make_release()
+        (self.dir / release.DROPBEAR_ASSET).unlink()
+        self.assertRejected(rf"lists {release.DROPBEAR_ASSET}, which is not in")
+        self.make_release()
+        names = [n for n in release.release_assets(self.dir, "hub", VERSION)
+                 if n != release.DROPBEAR_ASSET]
+        release.write_sums(self.dir, names + [release.MANIFEST_NAME])
+        (self.dir / release.DROPBEAR_ASSET).unlink()
+        self.assertRejected(rf"missing {release.DROPBEAR_ASSET}")
+
+    def test_unknown_extra_listed_in_sums_is_rejected(self):
+        self.make_release()
+        (self.dir / "surprise.bin").write_bytes(b"x")
+        names = release.release_assets(self.dir, "hub", VERSION) + ["surprise.bin",
+                                                                    release.MANIFEST_NAME]
+        release.write_sums(self.dir, names)
+        self.assertRejected(r"unexpected surprise\.bin")
 
     def test_readme_must_pin_the_tarball(self):
         with self.assertRaisesRegex(release.ReleaseError, "doesn't name the upstream"):
@@ -737,6 +821,10 @@ class StageGplSourcesTest(unittest.TestCase):
         self.assertIn("third_party/linux-2.6.31-harmony", plain)
         self.assertIn("third_party/nimble-1.8.0", plain)
         self.assertNotIn("build/kernel6-sprint1", plain)
+        for p in (plain, release.hub_zip_archive_paths(kernel6=True)):
+            self.assertIn("payload/plugins", p)
+            self.assertIn("dropbear_source.py", p)
+            self.assertIn(":(exclude)payload/bin/dropbearmulti", p)
         k6 = release.hub_zip_archive_paths(kernel6=True)
         self.assertTrue(any(p.startswith("third_party/wolfssl-") for p in k6))
         self.assertIn("build/kernel6-sprint1", k6)

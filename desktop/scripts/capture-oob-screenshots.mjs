@@ -332,7 +332,7 @@ async function main() {
     // --- Settings entry (a hub is saved now) ---
     await app.evaluate(({ Menu }) => {
       const sub = Menu.getApplicationMenu()?.items[0]?.submenu;
-      sub?.items.find((i) => i.label === "Settings…")?.click();
+      sub?.items.find((i) => i.label === "App Settings…")?.click();
     });
     await page.waitForSelector("#openWizardSettingsBtn", { timeout: 10000 });
     await shot("03-settings-top-entry.png");

@@ -12,6 +12,11 @@ Android app, one to one:
 - **Settings:** a Logitech account row (signed in or not; Sign in, Sign
   out), and the OAuth client_id override.
 
+The catalog depends on Logitech's servers, which can fail: `lb-svcs.myharmony.com`
+is already gone (#470), and the app now asks `svcs.myharmony.com`. What to do
+when the catalog can't be reached is in
+[Adding devices, if Logitech's catalog is unavailable](DEVICES_AND_CODES_GUIDE.md#if-logitechs-catalog-is-unavailable).
+
 Limits:
 - The hub doesn't change: no new routes, no C, no web UI change, no
   `codex_webui` rebuild. The app uses `/export/protocols` and

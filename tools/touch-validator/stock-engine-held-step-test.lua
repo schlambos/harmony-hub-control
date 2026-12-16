@@ -13,6 +13,10 @@
 --    it: startIr + heartbeats + cancelIr after about 1500 ms for IR, a
 --    1500 ms blockingSleep between press and release reports for a
 --    Bluetooth keyboard (transport 32), and no hold for transport 64.
+-- 3. BOOT GAP: the tables parsed in (1), before install, lack Duration.
+--    The fix asks once per boot for an ActivityList+MapList reload when a
+--    held step is on disk (and never otherwise); re-parsing through the
+--    wrapped reader, as that reload does, makes them hold.
 --
 -- Run from repo root:
 --   luajit tools/touch-validator/stock-engine-held-step-test.lua
@@ -64,6 +68,12 @@ local NULL = setmetatable({}, { __tostring = function() return "null" end })
 local nowMs = 0
 local irCalls, hidReports, sleeps, ipCalls = {}, {}, {}, {}
 local noop = function() end
+-- The resources as on disk at boot (what the resource-manager stub serves
+-- codexactivity's boot-reload scan) and the reload flag file, faked in
+-- section 3. bootActs/bootMaps are section 1's pre-install parses.
+local diskActivities, diskMaps, bootActs, bootMaps, plugin
+local flagFiles = {}
+local RELOAD_FLAG = "/data/codex/reload_resources"
 
 local function makeJiffies(ms)
   return setmetatable({ ms = ms }, {
@@ -128,7 +138,11 @@ package.preload["tasks.harmonywebservices.core.session"] = function() return {} 
 package.preload["tasks.harmonywebservices.core.resourcemanager"] = function()
   return {
     isAnySyncInProgress = function() return false end,
-    getResource = function() return nil, "missing" end,
+    getResource = function(name)
+      if name == "ActivityList" and diskActivities then return "200", "etag-a", diskActivities end
+      if name == "MapList" and diskMaps then return "200", "etag-m", diskMaps end
+      return nil, "missing"
+    end,
     getHubEtag = function() return nil end,
     saveResource = function() return nil, "unused" end,
   }
@@ -250,7 +264,9 @@ end
 -- == 1. Stock alone: the hold is dropped ===================================
 
 do
-  local acts = reader.getActivitiesConfiguration(activityJson())
+  diskActivities = activityJson()
+  local acts = reader.getActivitiesConfiguration(diskActivities)
+  bootActs = acts
   local enter = acts["100"].enterActions
   check("stock parses the held step as SendCommand", enter[1].name == "SendCommand" and enter[1].parameters.Command == "1")
   check("stock DROPS Duration on a CommandActivityAction", enter[1].parameters.Duration == nil,
@@ -262,7 +278,9 @@ do
   newDevice():sendCommand(cmds[1], "fire")
   check("stock sends fireIr only (a tap, no hold)", irFnNames() == "fireIr", irFnNames())
 
-  local maps = reader.getButtonMaps(mapJson())
+  diskMaps = mapJson()
+  local maps = reader.getButtonMaps(diskMaps)
+  bootMaps = maps
   local seq = maps["16417Activity100"].sequences["501"]
   check("stock DROPS Duration on a sequence ButtonCommandAction",
     seq.actions[1].parameters.Duration == nil, tostring(seq.actions[1].parameters.Duration))
@@ -278,7 +296,7 @@ do
   }
   package.preload["tasks.harmonyengine.apihandler.activity"] = function() return handler end
   package.path = repoRoot .. "/payload/activity/?.lua;" .. package.path
-  local plugin = require("codexactivity")
+  plugin = require("codexactivity")
   plugin:pair("gateway", {})
   check("codexactivity installed the held-step hook on the stock reader", reader.codexHoldHook == true)
 end
@@ -354,6 +372,108 @@ do
   local seqHeld = false
   for _, c in ipairs(irCalls) do if c.fn == "startIr" then seqHeld = true end end
   check("sequence held step holds IR (startIr)", seqHeld and seqCmds[1].duration == 1500, irFnNames())
+end
+
+-- == 3. Boot gap: parsed before install, holds after the fix =============
+-- Section 1's tables are what the engine holds at boot: parsed before the
+-- wrappers existed, they carry no Duration. The fix asks the worker for
+-- one ActivityList+MapList reload when a held step is on disk; the reload
+-- re-parses through the wrapped reader, simulated below. The reload flag
+-- file is faked in memory; every other path keeps the real io/os.
+
+do
+  local function upvalue(fn, target)
+    local i = 1
+    while true do
+      local name, value = debug.getupvalue(fn, i)
+      if name == nil then return nil end
+      if name == target then return value end
+      i = i + 1
+    end
+  end
+  local startFn = upvalue(plugin.pair, "start")
+  local repair = startFn and upvalue(startFn, "remoteMapRepair")
+  local steps = repair and repair.activitySteps
+
+  local realOpen, realRename, realRemove = io.open, os.rename, os.remove
+  local function isFlagPath(path)
+    return type(path) == "string" and string.find(path, "reload_resources", 1, true) ~= nil
+  end
+  io.open = function(path, mode)
+    if not isFlagPath(path) then return realOpen(path, mode) end
+    local handle = { path = path, mode = mode or "r", chunks = {} }
+    function handle:write(...)
+      for _, part in ipairs({ ... }) do self.chunks[#self.chunks + 1] = part end
+      return self
+    end
+    function handle:read()
+      return flagFiles[self.path]
+    end
+    function handle:close()
+      if string.find(self.mode, "w", 1, true) then
+        flagFiles[self.path] = table.concat(self.chunks)
+      end
+      return true
+    end
+    return handle
+  end
+  os.rename = function(a, b)
+    if isFlagPath(a) or isFlagPath(b) then
+      flagFiles[b] = flagFiles[a]
+      flagFiles[a] = nil
+      return true
+    end
+    return realRename(a, b)
+  end
+  os.remove = function(path)
+    if isFlagPath(path) then
+      flagFiles[path] = nil
+      return true
+    end
+    return realRemove(path)
+  end
+
+  check("boot-loaded enter step has no Duration (the boot gap)",
+    bootActs["100"].enterActions[1].parameters.Duration == nil,
+    tostring(bootActs["100"].enterActions[1].parameters.Duration))
+  check("codexactivity has the boot reload step", steps ~= nil and steps.bootReload ~= nil)
+  if steps and steps.bootReload then
+    steps.bootReload()
+    local asked = flagFiles[RELOAD_FLAG] or ""
+    check("held step on disk asks for one ActivityList+MapList reload",
+      string.find(asked, "ActivityList", 1, true) ~= nil and
+      string.find(asked, "MapList", 1, true) ~= nil, asked)
+    steps.bootReload()
+    check("the boot reload is asked once only", flagFiles[RELOAD_FLAG] == asked)
+
+    -- The asked reload, through the wrapped reader, as the engine runs it.
+    local activity = reader.getActivitiesConfiguration(diskActivities)["100"]
+    check("boot-loaded enter step holds after the fix",
+      activity.enterActions[1].parameters.Duration == 1500,
+      tostring(activity.enterActions[1].parameters.Duration))
+    local cmds = commandsFor(activity.enterActions[1], commandSource(IR_COMMANDS))
+    resetCalls()
+    newDevice():sendCommand(cmds[1], "fire")
+    local heldIr = false
+    for _, c in ipairs(irCalls) do if c.fn == "startIr" then heldIr = true end end
+    check("boot-loaded enter step sends a held IR command",
+      heldIr and cmds[1].duration == 1500, irFnNames())
+    local seq = reader.getButtonMaps(diskMaps)["16417Activity100"].sequences["501"]
+    check("boot-loaded sequence step holds after the fix",
+      seq.actions[1].parameters.Duration == 1500, tostring(seq.actions[1].parameters.Duration))
+
+    -- No held step on disk: nothing is asked.
+    steps.bootChecked = false
+    flagFiles[RELOAD_FLAG] = nil
+    diskActivities = { Activities = { { ["Id-"] = 100, ActivityGroup = 1, Type = 1,
+      Name = "Watch TV", ActivityOrder = 0, Roles = {},
+      EnterActions = { { __type = "Harmony.Engine.Configuration.CommandActivityAction",
+        ActionOrder = 0, ["DeviceId-"] = 10, CommandName = "9", Duration = NULL } },
+      LeaveActions = {} } } }
+    diskMaps = { ButtonMaps = {} }
+    steps.bootReload()
+    check("no held step on disk asks for no reload", flagFiles[RELOAD_FLAG] == nil)
+  end
 end
 
 print(string.format("%d/%d stock-engine held-step proofs passed", count - failures, count))

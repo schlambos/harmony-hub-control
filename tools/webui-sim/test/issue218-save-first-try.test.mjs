@@ -362,8 +362,9 @@ describe("issue #218: first Save commits cleanly after unrelated hub revision dr
       const src = readPublic(file);
       assert.match(src, /ensureFreshConfig\(/, `${file} should call hub.ensureFreshConfig() on show`);
     }
-    const adv = readPublic("js/views/activities.js");
-    assert.match(adv, /refreshConfig\(/, "activities.js should refresh hub config when leaving the Advanced editor");
+    const adv = readPublic("js/views/advanced-editor.js");
+    assert.match(adv, /ensureFreshConfig\(/, "advanced-editor.js should call hub.ensureFreshConfig() on show");
+    assert.match(adv, /refreshConfig\(/, "advanced-editor.js should read the hub's config again before it saves");
   });
 
   it("saveMapList checks baseline BEFORE the first POST when a digest refresh brought a conflicting edit (another tab / Android)", async () => {

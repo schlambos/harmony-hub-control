@@ -311,13 +311,22 @@ describe("export surface mirrors the hub", () => {
         "MapList.json", "AutomationConfig.json", "mqtt-config.json", "wpa_supplicant.conf",
         "bt-devices.json", "activity-restrictions.json", "cloud-blocker.conf",
         "timezone.conf and ntp_servers.conf", "two_screen.conf and multi_remote.conf",
+        "bthid_target and bthid_profile (Bluetooth keyboard target, same-hub only)",
+        "usb_eth.conf (wired Ethernet settings, same-hub only)",
         "resources/ (remote settings, favourites, capabilities, backgrounds)",
+        "androidtv/ (paired Android/Google TVs, same-hub only)",
+        "webos/ (paired LG webOS TVs, same-hub only)",
         "account/ (Logitech-era account files)",
       ],
     );
     assert.deepEqual(BUNDLE_FILES.filter((f) => f.secret).map((f) => f.name), [
-      "mqtt-config.json", "wpa_supplicant.conf", "account/ (Logitech-era account files)",
+      "mqtt-config.json", "wpa_supplicant.conf",
+      "androidtv/ (paired Android/Google TVs, same-hub only)",
+      "webos/ (paired LG webOS TVs, same-hub only)",
+      "account/ (Logitech-era account files)",
     ]);
+    /* Web sign-in and key-only SSH settings are never in a bundle. */
+    assert.ok(BUNDLE_FILES.every((f) => !f.name.includes("webui_auth") && !f.name.includes("ssh_key_only")));
   });
 
   it("builds same-origin export hrefs", () => {
@@ -437,5 +446,48 @@ describe("raw restore (model)", () => {
   it("restores only the three lists for devices only", () => {
     const plan = describeRestore(v3("1"), "1", { devicesOnly: true });
     assert.deepEqual(plan.restore, ["Devices, functions and protocols"]);
+  });
+
+  const SAME_HUB_ONLY = {
+    "bthid_target": "type=btkeyboard\nbdaddr=AA:BB:CC:DD:EE:01\n",
+    "bthid_profile": "type=btkeyboard\n",
+    "usb_eth.conf": "ENABLED=1\nIP_MODE=dhcp\n",
+    "androidtv/tvs.tsv": "androidtv1a2b3c4d\t192.0.2.50\n",
+    "androidtv/client.key.der": "MIIBAAIBAPr7AP9GQUtFS0VZ",
+    "webos/tvs.tsv": "webos1a2b3c4d\t192.0.2.51\n",
+  };
+
+  it("brings the same-hub-only settings back on the same hub, and only there", () => {
+    const same = describeRestore(v3("1", SAME_HUB_ONLY), "1");
+    for (const label of ["Bluetooth keyboard target", "Wired Ethernet settings", "Android TV pairings", "webOS TV pairings"]) {
+      assert.ok(same.restore.includes(label), label);
+    }
+    assert.deepEqual(same.skip, []);
+
+    const other = describeRestore(v3("2", SAME_HUB_ONLY), "1");
+    for (const label of ["Bluetooth keyboard target", "Wired Ethernet settings", "Android TV pairings", "webOS TV pairings"]) {
+      assert.ok(other.skip.includes(`${label} belongs to the other hub`), label);
+      assert.ok(!other.restore.includes(label), label);
+    }
+
+    /* No source hub to compare: skipped too, when a bundle carries them. */
+    const unknown = describeRestore(
+      JSON.stringify({ format: "harmony-owner-bundle-v3", formatVersion: 3, files: { "DeviceList.json": "{}", ...SAME_HUB_ONLY } }),
+      "1",
+    );
+    assert.equal(unknown.relation, "unknown");
+    assert.ok(unknown.skip.includes("Android TV pairings (only restored on the hub it was taken from)"));
+    assert.ok(!unknown.restore.includes("Bluetooth keyboard target"));
+  });
+
+  it("names files the export left out (exportSkipped) as skipped", () => {
+    const bundle = JSON.stringify({
+      format: "harmony-owner-bundle-v3", formatVersion: 3, source: { hubId: "1" },
+      exportSkipped: ["androidtv/tvs.tsv", "resources/CD_1.json"],
+      files: { "DeviceList.json": "{}" },
+    });
+    const plan = describeRestore(bundle, "1");
+    assert.ok(plan.skip.includes("androidtv/tvs.tsv (left out of the backup when it was taken)"), plan.skip.join("; "));
+    assert.ok(plan.skip.includes("resources/CD_1.json (left out of the backup when it was taken)"));
   });
 });

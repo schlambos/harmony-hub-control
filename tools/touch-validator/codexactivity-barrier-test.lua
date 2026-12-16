@@ -21,6 +21,7 @@ local repoRoot = scriptDir .. "../.."
 -- that run when the test says the engine answers.
 local clock = 0
 local sleepCost = 100 -- ms of clock each blockingSleep(100) takes
+local clockBroken = false -- nil from nowMillis(), so only the step count bounds
 local answerAt = nil -- clock time the engine answers; nil = never
 local tasks = {}
 local function noop() return nil end
@@ -30,7 +31,10 @@ local system = {
   isMessageRegistered = function() return true end,
   sendMessage = function() return true end,
   jiffies = function()
-    return { tomillis = function() return clock end }
+    return { tomillis = function()
+      if clockBroken then error("no clock") end
+      return clock
+    end }
   end,
   addTask = function(_, fn)
     local task = { fn = fn, status = "running" }
@@ -98,6 +102,8 @@ if type(wait) ~= "function" then
   os.exit(2)
 end
 local limitMs = upvalue(wait, "ACTIVITY_ENGINE_BARRIER_MS")
+local stepsLimit = upvalue(wait, "ACTIVITY_ENGINE_BARRIER_STEPS")
+local EXPECTED_LIMIT_MS = 8000 -- measured healthy wait is well under 1 s on the VM
 
 local failures, count = 0, 0
 local function check(name, ok, detail)
@@ -114,14 +120,18 @@ end
 local function reset(opts)
   clock, tasks = 0, {}
   sleepCost = opts.sleepCost or 100
+  clockBroken = opts.clockBroken or false
   answerAt = opts.answerAt
   local _, index = upvalue(wait, "barrierTask")
   debug.setupvalue(wait, index, nil)
 end
 
-reset({ answerAt = 3000 })
+check("the wait limit is 8 s (a few times the healthy engine's answer)",
+  limitMs == EXPECTED_LIMIT_MS, "limit=" .. tostring(limitMs))
+
+reset({ answerAt = 4000 })
 local ok, err = wait()
-check("an engine that answers is waited for", ok == true and clock >= 3000 and clock < 3200,
+check("an engine that answers is waited for", ok == true and clock >= 4000 and clock < 4200,
   "ok=" .. tostring(ok) .. " err=" .. tostring(err) .. " clock=" .. clock)
 
 reset({})
@@ -143,15 +153,19 @@ check("an oversleeping blockingSleep still ends by the clock",
   ok == nil and limitMs ~= nil and clock >= limitMs and clock <= limitMs + 1000,
   "clock=" .. clock .. " limit=" .. tostring(limitMs))
 
+reset({ clockBroken = true })
+ok, err = wait()
+check("an unreadable clock still ends by the step-count backstop",
+  ok == nil and err == "activity engine did not finish rebuilding in time" and
+  stepsLimit ~= nil and clock >= stepsLimit * 100 and clock <= stepsLimit * 100 + 100,
+  "err=" .. tostring(err) .. " clock=" .. clock .. " steps=" .. tostring(stepsLimit))
+
 -- codex_webui's whole-transaction wait, read from its source, must leave room
 -- for the resource writes and the engine reload on top of this wait. The poll
--- loop that holds that budget lives in offline_writer_request_sized(); the
--- plain offline_writer_request() is the wrapper that passes it the usual cap.
-local source = assert(io.open(repoRoot .. "/payload/source/webui/engine.c", "rb")):read("*a")
-local body = source:match("int offline_writer_request_sized%((.-)\nout:")
-local attempts = body and tonumber(body:match("attempt < (%d+);"))
-local stepMs = body and tonumber(body:match("usleep%((%d+) %* 1000%)"))
-local webuiMs = attempts and stepMs and attempts * stepMs
+-- the answer budget lives in engine.h (OFFLINE_WRITER_ANSWER_WAIT_MS), which
+-- offline_writer_request_timed polls against in 100 ms steps.
+local source = assert(io.open(repoRoot .. "/payload/source/webui/engine.h", "rb")):read("*a")
+local webuiMs = tonumber(source:match("#define%s+OFFLINE_WRITER_ANSWER_WAIT_MS%s+(%d+)"))
 local REQUIRED_MARGIN_MS = 15000
 check("the wait leaves " .. REQUIRED_MARGIN_MS / 1000 .. " s inside codex_webui's limit",
   webuiMs and limitMs and limitMs + REQUIRED_MARGIN_MS <= webuiMs,

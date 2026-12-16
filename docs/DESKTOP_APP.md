@@ -14,8 +14,10 @@ Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
 - **Catalog lookup.** In a device's Import codes sheet, the Logitech catalog
   tab gets Sign in, a brand and model search, a results list and Download.
   The downloaded package goes through the existing preview and
-  `/api/catalog-import`. No Python helper, no terminal, no file to copy.
-- **User images.** **Settings → Logitech account → Sync user images from
+  `/api/catalog-import`. No Python helper, no terminal, no file to copy. It
+  depends on Logitech's servers, which can fail
+  ([what to do](DEVICES_AND_CODES_GUIDE.md#if-logitechs-catalog-is-unavailable)).
+- **User images.** **App Settings → Logitech account → Sync user images from
   Logitech** downloads the activity icons and favorite channel logos that
   Logitech kept and sends them to the hub, which stays offline, so screen
   remotes show them again ([REMOTE_IMAGES.md](REMOTE_IMAGES.md)). No
@@ -49,7 +51,7 @@ Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
 - **Setup Wizard later.** File → **Set Up a New Harmony Hub…** on
   Windows/Linux, or Melodious → **Set Up a New Harmony Hub…** on macOS; the
   **Set up or re-root a hub** card in the **Hub setup** section below
-  **Current hub** in Settings, or the
+  **Current hub** in App Settings, or the
   **Set up a new or unrooted Harmony Hub** card on the connect screen.
 - **Logitech catalog.** Open a device, then Import codes → Logitech
   catalog: (1) **Sign in** — Logitech's sign-in opens in its own
@@ -62,7 +64,7 @@ Setup Wizard is in the Windows and macOS releases from `v2.5.0`. The bundled
   same tab opens a package made with
   `tools/catalog/harmony_catalog.py` (see
   [its README](../tools/catalog/README.md)).
-- **Update hub…** (in the desktop app's Settings window) and
+- **Update hub…** (in the desktop app's App Settings window) and
   **Reinstall / Repair Hub Software…** (in that window and in the app's
   menu) over SSH are described in [INSTALL.md](INSTALL.md#updating).
 
@@ -83,8 +85,8 @@ Limits:
 ┌──────────────────────── Melodious desktop (Electron) ────────────────────┐
 │ main process (Node)                                                      │
 │  ├─ melodious://app scheme (protocol.handle)                             │
-│  │    /, /index.html, /assets/harmony-shell.{js,css},                    │
-│  │    /assets/activity-ui.{js,css}  → files inside the app               │
+│  │    /, /index.html,                                                    │
+│  │    /assets/harmony-shell.{js,css} → files inside the app              │
 │  │    every other path              → http://<hub>:8080<path>            │
 │  │                                    (+ saved Basic auth)               │
 │  ├─ settings  (hub host and port, client_id override)  settings.json    │
@@ -170,11 +172,11 @@ so it looks like the rest of the app.
   same way.
 - **Hub sign-in:** user name and password, only when the hub asks (401).
   Stored as a Basic header in `safeStorage`.
-- **Settings** (File → Settings… on Windows/Linux, Melodious → Settings…
+- **App Settings** (File → App Settings… on Windows/Linux, Melodious → App Settings…
   on macOS): the hub (change or
   forget), the hub sign-in, Logitech account (signed in or not; Sign out),
-  and an Advanced field for the OAuth client_id (empty means the built-in
-  public one). The shared Settings tab doesn't change.
+  user image sync, updates, an Advanced field for the OAuth client_id (empty means the built-in
+  public one), and an **Open hub Settings** shortcut to the hub's **Settings** tab. The shared Settings tab doesn't change.
 
 ### Catalog client (main process)
 
@@ -252,7 +254,7 @@ window.melodiousDesktop = {
 | Remote, Activities, Devices, Settings and every sub-page | The packaged web shell, unchanged (`docs/MELODIOUS_WEB_UI.md`) |
 | Connect: find hubs, enter address, hub sign-in | New desktop page, built from the shell's CSS components, after the Android `HubConnectScreen` |
 | Setup Wizard: Welcome, Wi-Fi, Install, Done | Same cross-platform page, in wizard mode (`desktop/src/wizard/flow.js`); every screen is in [SETUP_GUIDE.md](SETUP_GUIDE.md), captured by `desktop/scripts/capture-oob-screenshots.mjs` |
-| Desktop settings (File → Settings… or Melodious → Settings…) | Same page, in settings mode |
+| Desktop App Settings (File → App Settings… or Melodious → App Settings…) | Same page, in app-settings mode |
 | Logitech sign-in | Logitech's own page in a separate window; it closes itself on success |
 | Import codes → Logitech catalog | Shared tab: in the app it gains the account line, search, results and Download; on the hub it keeps "Open a catalog package…" |
 
@@ -282,7 +284,7 @@ The catalog tab in the app, top to bottom:
 | Reused | From |
 | --- | --- |
 | The whole UI | `tools/webui-sim/public/` through `tools/package_harmony_shell.sh` → `tools/webui-sim/build/{index.html,harmony-shell.js,harmony-shell.css}` |
-| The advanced editor | `tools/webui-sim/public/vendor/activity-ui.{js,css}` (byte-identical to `payload/web/`) |
+| The advanced editor | `tools/webui-sim/public/js/views/advanced-editor*.js`, inside `harmony-shell.js` |
 | Serving the bundle and forwarding everything else | the production-preview server used for the web UI's screenshots (the model; rewritten as a `protocol.handle` handler) |
 | Catalog preview and import | `js/logitech-catalog.js` (`catalogRows`, `hubProtocolNames`, `describeCatalogRows`), the catalog tab in `js/views/device-import.js`, `importCatalog` in `js/api.js`, the hub's `/api/catalog-import` |
 | Catalog client | `tools/catalog/harmony_catalog.py`, ported to Node, with the strict callback check |
@@ -325,8 +327,8 @@ bundle copy, catalog package or token is ever committed.
 - CSP, set by the scheme handler on `index.html`:
   `default-src 'none'; script-src 'self' 'sha256-<the page's one inline script>'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://cdn.jsdelivr.net https://data.jsdelivr.com; form-action 'self'; base-uri 'none'; frame-src 'none'; object-src 'none'`.
   - The hash is worked out from the bundled page at startup.
-  - `'unsafe-inline'` for styles is needed: the shell and the vendored
-    editor use `style=` attributes.
+  - `'unsafe-inline'` for styles is needed: the shell uses `style=`
+    attributes.
   - `connect-src` is the IRDB allowlist the smoke test already polices.
 - Navigation is locked to `melodious://app`. Any other top-level
   navigation is cancelled. `window.open` and `target=_blank` links open
@@ -395,14 +397,14 @@ bundle copy, catalog package or token is ever committed.
   `SHA256SUMS.txt` from that release (redirects only within GitHub).
   Windows opens the release page for a new installer; Linux source users
   update their checkout. Turn checks off in the desktop app's Settings
-  window (Settings… in the Melodious menu on macOS or the File menu on
+  window (App Settings… in the Melodious menu on macOS or the File menu on
   Windows/Linux), under Updates.
-- **Update hub…** (in that Settings window, when a newer hub release is out)
+- **Update hub…** (in that App Settings window, when a newer hub release is out)
   downloads `melodious-hub-<v>.zip` and `SHA256SUMS.txt` from that release.
   It then talks to your hub over SSH with `~/.ssh/harmony_owner_*`, the
   installer's key, using your `~/.ssh/known_hosts`. Nothing about the update
   goes anywhere but GitHub and your hub.
-- **Reinstall / Repair Hub Software…** (in that Settings window and in the
+- **Reinstall / Repair Hub Software…** (in that App Settings window and in the
   Melodious menu on macOS or the File menu on Windows/Linux, whatever
   version the hub runs) does the same from a source you pick: the
   latest GitHub release, downloaded and checked the same way, or a

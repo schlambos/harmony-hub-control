@@ -42,7 +42,11 @@ enum rdiag_mode {
     RDIAG_MODE_NUMERIC_3,
     RDIAG_MODE_STRING_3,
     RDIAG_MODE_UNSET,
-    RDIAG_MODE_OTHER
+    RDIAG_MODE_OTHER,
+    /* #278: the stock "Extender" mode of a hub that Logitech's cloud
+       activated for a remote. It has no resource or sync path, so a remote
+       pairs with it and never syncs. */
+    RDIAG_MODE_NUMERIC_2
 };
 
 enum rdiag_discovery {
@@ -56,6 +60,8 @@ enum rdiag_discovery {
 struct rdiag_static {
     int prefs_read;                /* provision/preferences was readable */
     int mode;                      /* enum rdiag_mode */
+    int mode_number;               /* the mode when it is a whole number 0-9, else -1 */
+    int remote_id;                 /* RDIAG_YES a positive whole number (or its text), RDIAG_NO not */
     int account_id;                /* RDIAG_YES present, RDIAG_NO missing */
     int discovery;                 /* enum rdiag_discovery */
     int digest_read;               /* statedigest was readable */
@@ -68,9 +74,21 @@ struct rdiag_static {
     int setup_session_type0;       /* Context SetupSession.Type == 0, tri-state */
     int remotes_read;              /* rf.info answered */
     int screen_remotes;            /* paired remotes with a screen (EquadID 16417) */
+    int cloud_blocker;             /* cloud blocker on: RDIAG_YES, off: RDIAG_NO, not read: unknown */
+    int doctor_reboot_capped;      /* the doctor's reboot cap holds: a recent restart did not stick */
+    char doctor_reboot_rule[16];   /* the rule named in the doctor's reboot record */
 };
 
 void rdiag_static_init(struct rdiag_static *s);
+
+/* Writes into out the provision/preferences text with its top-level "mode"
+   changed from the number 2 to the number 3, and nothing else changed: the
+   value is found by walking the JSON (strings and nesting), then that one
+   token is replaced, so every other byte is kept. 0 on success. -1, with out
+   empty, when the text is not a JSON object, its mode is not the number 2
+   (the text "2", 0, 1, 4 and a missing mode are all refused), or out is too
+   small (it needs strlen(text) + 1). #278 */
+int rdiag_prefs_set_mode3(const char *text, char *out, size_t outlen);
 void rdiag_prefs_parse(const char *text, struct rdiag_static *s);
 void rdiag_digest_parse(const char *text, struct rdiag_static *s);
 void rdiag_context_parse(const char *text, struct rdiag_static *s);
@@ -92,6 +110,10 @@ struct rdiag_events {
     int provision_mode;            /* enum rdiag_mode in the last answer */
     int digest_seen;               /* statedigest answers to the remote */
     int digest_absent;             /* the last one had no digest */
+    int digest_present;            /* a statedigest with a body was sent; the digest_* fields are its */
+    int digest_at;                 /* line number of the last statedigest answer */
+    int digest_unchanged;          /* the last statedigest answer was 304: nothing changed */
+    int digest_unchanged_at;       /* line number of the last 304 */
     int digest_mode;               /* enum rdiag_mode */
     int digest_account_id;         /* tri-state: present / missing */
     int digest_discovery;          /* enum rdiag_discovery */
@@ -122,10 +144,58 @@ enum rdiag_capture_state {
     RDIAG_CAP_DONE                 /* stopped, timed out, full or ended */
 };
 
+/* A repair the hub can do for the problem a verdict names (#278). */
+enum rdiag_repair {
+    RDIAG_REPAIR_NONE = 0,
+    /* Setup mode 2 with the cloud blocker on: "Repair hub setup" is offered. */
+    RDIAG_REPAIR_MODE2,
+    /* Setup mode 2 with the cloud blocker off: not offered, the cloud
+       blocker comes first. */
+    RDIAG_REPAIR_MODE2_BLOCKER_OFF,
+    /* Any other problem the hub doctor fixes at boot (netservicestarter.lua
+       offlineSetup): "Repair hub setup" restarts the hub so it runs. */
+    RDIAG_REPAIR_DOCTOR,
+    RDIAG_REPAIR_DOCTOR_BLOCKER_OFF,
+    /* The doctor's reboot cap holds (a recent repair did not stick):
+       "Repair hub setup" is hidden, and the check says to restart by hand. */
+    RDIAG_REPAIR_DOCTOR_CAPPED
+};
+
+/* The hub doctor's rules, as netservicestarter.lua applies them at boot
+   (offlineSetup.repairAccountId, repairMode2Preferences, repairSetupSession,
+   ensureMinimalOfflineSetup). A bit set: a hub can match several. The
+   diagnostic and the boot read the same rules so they can never disagree. */
+enum rdiag_rule {
+    RDIAG_RULE_ACCOUNT = 1,        /* no account id, remoteId a whole number: add hub-local-<remoteId> */
+    RDIAG_RULE_MODE = 2,           /* mode 0, 1, 2, 4, the text "3" or none, with an account: the number 3 */
+    RDIAG_RULE_SESSION = 4,        /* Context SetupSession.Type not 0: set it to 0 */
+    RDIAG_RULE_SEED = 8,           /* Context missing or the setup flag not true: seeded on mode 3 */
+    RDIAG_RULE_UNFIXABLE = 16      /* a problem none of the rules reaches */
+};
+
+/* The rules that match the saved state (enum rdiag_rule bits), 0 for none.
+   The cloud blocker is not part of it: every rule needs it on. */
+int rdiag_doctor_rules(const struct rdiag_static *s);
+
+/* The doctor's reboot record (/data/codex/hub-doctor-reboot), in the same
+   shape netservicestarter.lua writes: {"rule":"mode","time":...,"uptime":...,
+   "skips":...}. 1 when parsed, 0 when unreadable or malformed. */
+#define RDIAG_DOCTOR_REBOOT_CAP_SECONDS 3600L
+#define RDIAG_DOCTOR_REBOOT_VALID_EPOCH_MIN 1700000000L
+#define RDIAG_DOCTOR_REBOOT_UNSET_UPTIME_MAX 600L
+#define RDIAG_DOCTOR_REBOOT_MAX_UNSET_SKIPS 5
+int rdiag_doctor_reboot_parse(const char *text, char *rule, size_t rulelen,
+        long *last_epoch, long *last_uptime, int *skips);
+/* 1 while the doctor's restart cap holds for that record at now_epoch:
+   inside an hour, or written at boot uptime under ten minutes with an unset
+   clock until the skipped-boot count lets a retry through. */
+int rdiag_doctor_reboot_capped(long now_epoch, long last_epoch, long last_uptime, int skips);
+
 struct rdiag_verdict {
     const char *code;              /* stable: the web UI and the tests key on it */
     const char *title;
     char detail[640];              /* plain English: what it means and what to do */
+    int repair;                    /* enum rdiag_repair */
 };
 
 /* The verdict codes. */
@@ -138,9 +208,28 @@ struct rdiag_verdict {
 #define RDIAG_V_NEVER_ASKED "never_asked"
 #define RDIAG_V_STOPPED_BEFORE_SYNC "stopped_before_sync"
 #define RDIAG_V_ACCOUNT_CONFLICT "account_conflict"
+#define RDIAG_V_UNCHANGED_NO_SYNC "unchanged_no_sync"
 #define RDIAG_V_FETCH_FAILED "fetch_failed"
 #define RDIAG_V_SYNC_UNFINISHED "sync_unfinished"
 #define RDIAG_V_COMPLETED "completed"
+
+/* The hub itself, as numbers: how long it has been up and how much memory it
+   has (#525: a self-restart minutes before a report otherwise masquerades as
+   a remote that simply stopped). -1 where a value could not be read. */
+struct rdiag_hubinfo {
+    long uptime_seconds;           /* /proc/uptime */
+    long mem_total_kb;             /* /proc/meminfo MemTotal */
+    long mem_free_kb;              /* MemFree */
+    long mem_available_kb;         /* MemAvailable, -1 on kernels without it */
+};
+
+#define RDIAG_RESTART_RECENT_SECONDS 3600
+
+void rdiag_hubinfo_init(struct rdiag_hubinfo *h);
+void rdiag_uptime_parse(const char *text, struct rdiag_hubinfo *h);
+void rdiag_meminfo_parse(const char *text, struct rdiag_hubinfo *h);
+/* 1 when the hub has been up less than RDIAG_RESTART_RECENT_SECONDS. */
+int rdiag_hub_restarted_recently(const struct rdiag_hubinfo *h);
 
 void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
         int capture_state, struct rdiag_verdict *v);
@@ -149,8 +238,9 @@ void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
 void rdiag_diagnose_text(const char *capture, const struct rdiag_static *s,
         int capture_state, struct rdiag_events *e, struct rdiag_verdict *v);
 
-/* The one request this route takes: {"action":"start"|"stop","restart":bool}.
-   0 and *action set to 1 (start) or 2 (stop), else -1. */
+/* The requests this route takes: {"action":"start"|"stop","restart":bool} and
+   {"action":"repair_hub_setup","confirm":true}.
+   0 and *action set to 1 (start), 2 (stop) or 3 (repair_hub_setup), else -1. */
 int rdiag_parse_request(const char *body, int *action, int *restart);
 
 #endif /* WEBUI_REMOTE_DIAG_H */

@@ -1,0 +1,30 @@
+Melodious remote setup diagnostics
+Created: 2026-12-12T20:10:34.678Z
+Melodious on the hub: 2.6.0-rc3
+Hub firmware: 4.15.600
+
+Verdict: The remote never asked the hub for its setup (never_asked)
+During the check the hub saw no request from the remote. Make sure the cradle has power and the remote is close to the hub. Hold Off for about 15 seconds to restart the remote, then set it back on the cradle and run the check again. The radio logged 3 link losses, so the remote may be too far from the hub.
+
+Hub checks
+  Paired remotes: Ultimate (slot 1), Smart Control (slot 2)
+  Multiple remotes of one model: Off
+  Two remotes with a screen: Off
+  Setup mode: 3
+  Account id: Present
+  Discovery server: Stock address
+  Setup complete flag: Set
+  Context file: Present and listed in the resource index
+  Setup session: Type 0
+
+Capture
+  Finished after 5:00, 3 lines kept
+  Remote asked for its setup: no
+  Hub answered: no
+  Sync started: no, ended: no
+  Failed requests: 0, radio link losses: 3
+
+Captured log lines (masked on the hub: email addresses, Wi-Fi names and passwords, MAC and IP addresses, account, remote and webhook ids, serial numbers)
+Jan  1 00:15:13.451 pimentoblue user.debug hal[382]: hot_inc_stat: 	LINK LOSS         :        4   	TIMEOUT           :        0   
+Jan  1 00:15:46.981 pimentoblue user.debug hal[381]: rf_link_loss_callback: Link Loss Notification Recvd
+Jan  1 00:15:46.983 pimentoblue user.debug hal[382]: hot_inc_stat: 	LINK LOSS         :        5 <=	TIMEOUT           :        0   
