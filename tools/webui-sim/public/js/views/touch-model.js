@@ -419,6 +419,29 @@ export function holdAfterPressChange({ pressMode, longPress }, pick) {
   return { pressMode: "standard", longPress: null, kept: false };
 }
 
+/**
+ * What a key keeps of its hold when its press mode becomes `mode` (#629):
+ * choosing Standard or One-shot never silently removes a separate hold
+ * (a command, activity or sequence of its own), so the key stays custom
+ * and `kept` says so, as in holdAfterPressChange. A hold that is the press
+ * itself is one-shot, not a separate hold.
+ */
+export function holdAfterModeChange({ longPress }, mode, pick) {
+  if (mode !== "standard" && mode !== "oneShot" && mode !== "custom") throw new Error(`Unknown press mode ${mode}.`);
+  if (mode === "custom") return { pressMode: "custom", longPress: longPress ?? null, kept: false };
+  const selfLong = Boolean(longPress?.kind === "command" && pick?.kind === "command" && sameCommandValue(longPress, pick));
+  if (longPress && !selfLong) return { pressMode: "custom", longPress, kept: true };
+  if (mode === "oneShot") {
+    if (pick?.kind !== "command") return { pressMode: "standard", longPress: null, kept: false };
+    return {
+      pressMode: "oneShot",
+      longPress: { kind: "command", deviceId: String(pick.deviceId), command: String(pick.command), functionId: pick.functionId ?? 0 },
+      kept: false,
+    };
+  }
+  return { pressMode: "standard", longPress: null, kept: false };
+}
+
 export function setCommand(draft, key, { deviceId, command, functionId }) {
   const next = copy(draft);
   const row = editable(next, key);
