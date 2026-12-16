@@ -431,16 +431,10 @@ local function installCloudHttpGuard()
   log.notice("codex cloud HTTP guard installed")
 end
 
--- The HTTP guard only sees a URL. Stock code can also ask for a Logitech host
--- by name, without any URL: works/socket.lua's dns.toip/resolveip parks the
--- calling task on system.dnsQueue + system.yieldSocketRecv for up to
--- DNS_POLL_TIMEOUT (60 s) waiting for a resolver that may never answer.
--- socket.dns is the shared LuaSocket dns table works/socket.lua writes its own
--- toip/resolveip onto, so patching it here refuses any cloud-name lookup
--- before it is queued, with the same clean failure the HTTP guard returns.
--- common.isInternetAvailable() is handled separately by
--- installOfflineInternetCheck() so LAN callers (Hue, Roku, Hunter Douglas,
--- ipmanager) still see working Wi-Fi as available without any DNS dependency.
+-- The HTTP guard only sees URLs; a bare dns.toip/resolveip of a Logitech
+-- host parks the caller up to 60 s. Patching the shared socket.dns table
+-- refuses cloud-name lookups before they queue, with the HTTP guard's
+-- failure. isInternetAvailable() is handled by installOfflineInternetCheck().
 local function installCloudDnsGuard()
   local dns = socket.dns
   if type(dns) ~= "table" or dns.__codexCloudDnsGuard then
@@ -462,13 +456,9 @@ local function installCloudDnsGuard()
   log.notice("codex cloud DNS guard installed")
 end
 
--- works/http.lua's asyncRequest calls the raw socket.http request it captured
--- when it loaded, not the works.http.request the guard above wraps, so an
--- async request to a cloud host went straight to the network. Nothing on an
--- installed hub calls it with the blocker on (only pubnub does, and the
--- blocker stops pubnub from starting), but the hole is real: refuse it here
--- too, answering the way works/http.lua's own failure path does, from a task,
--- so an onFail callback still runs asynchronously.
+-- asyncRequest uses the raw socket.http it captured at load, bypassing the
+-- guard above. Refuse cloud hosts here too, failing from a task so onFail
+-- still runs asynchronously.
 local function installCloudAsyncHttpGuard()
   if type(http.asyncRequest) ~= "function" or http.__codexCloudAsyncGuard then
     return
@@ -492,16 +482,11 @@ local function installCloudAsyncHttpGuard()
   log.notice("codex cloud async HTTP guard installed")
 end
 
--- Stock tasks/connectserver/core/utils.lua:broadcastEvent uses
--- system.sendMessage("connectserver_broadcast_event", ...), which parks the
--- calling engine task in reply-wait until cs.main finishes writing to every
--- client. If a dying websocket client's fd closes after cs.main parks in
--- tcp_send/yieldSocketSend, cs.main waits the full 60 s CLIENT_TIMEOUT and
--- freezes the whole engine. Replace broadcastEvent on the shared connectUtils
--- module table with a fire-and-forget version using broadcastMessageNoWarning
--- (identical message name and payload, including targeted clientId from
--- directBroadcast/sendResponse; directResponse stays on sendMessage).
--- Firmware 4.11.6 lacks broadcastMessageNoWarning and keeps stock behaviour.
+-- Stock broadcastEvent waits for cs.main to write to every client, so a dying
+-- websocket client froze the engine for the 60 s CLIENT_TIMEOUT. Replace it
+-- with a fire-and-forget broadcastMessageNoWarning (same message and
+-- payload; directResponse stays on sendMessage). Firmware 4.11.6 lacks it
+-- and keeps stock behaviour.
 local function installBroadcastEventWrap()
   -- The engine's task sandbox (works/sandbox.lua) has no rawget or rawset:
   -- calling either kills this task before it starts the network services
@@ -1354,16 +1339,10 @@ local function emptyDeviceContent(cmd, uri, deviceId, encode)
   })
 end
 
--- A screen remote with favourites for a tuning device also asks for the
--- service record of that device's provider (content://1.0/service/<id>)
--- whenever the state digest's contentVersion rises. A 404 aborts the whole
--- sync (553), so the remote restarts it and loops 25% to 58% (#300), the
--- same way the missing ContentUser record stalled the Ultimate at 58%
--- (#180). Hubs that never had a cloud-backed service record have no
--- CS_<id> file, so answer with the record the stock content service keeps
--- for a provider with no channel lineup. The id and etag depend only on the
--- service, so repeated syncs see the same record; a stored CS_<id> file is
--- still served untouched above.
+-- A screen remote with favourites asks for content://1.0/service/<id>, and a
+-- 404 aborts its sync into a 25%-58% loop (#300). Without a CS_<id> file,
+-- answer with stock's record for a provider with no lineup; id and etag
+-- depend only on the service, so repeated syncs see the same record.
 local function emptyServiceContent(cmd, uri, serviceId, encode)
   local resource = {
     id = serviceId,
@@ -1422,17 +1401,12 @@ local function emptyUserContent(cmd, uri, encode)
   })
 end
 
--- A remote with a screen fetches its background, and the thumbnail its
--- settings page shows, from Logitech's image bucket:
--- https://<bucket host>/UserImages/<skin>/<name>.png and <name>_small.png.
--- The stock handler always fetches images from that bucket, so with the cloud
--- blocked a background could never reach the remote. Images saved on the hub
--- (codexactivity's CommitRemoteBackground) live in the resource store as
--- <name>.png; answer the way the stock image handler does: the body carries
--- code, etag, hetag and maxAge but no resource, and the raw PNG bytes go in
--- createResponse's sixth argument (the reply's binary payload). Without the
--- bytes there, the remote takes the answer and never fetches the picture.
--- An image the store doesn't hold stays blocked.
+-- A screen remote fetches its background and thumbnail from Logitech's
+-- image bucket (UserImages/<skin>/<name>.png and <name>_small.png). Serve
+-- the copy in the hub's resource store (<name>.png) like the stock image
+-- handler: no resource in the body, and the raw PNG bytes in
+-- createResponse's sixth argument, without which the remote never fetches
+-- the picture. An image the store doesn't hold stays blocked.
 --
 -- The same path serves two more image kinds a screen remote asks for:
 -- * activity icons: <BaseImageUri>Activity/<name>.png and <name>_small.png
@@ -1762,24 +1736,13 @@ local function keepActivityConfirmations(params)
   return etag, hetag
 end
 
--- The remote records its own choices (12/24-hour clock, brightness, screen
--- timeout and the like) by PUTting the whole Settings resource with one of
--- them changed. Keep those
--- entries locally, or every wake-and-sync re-serves the hub's old values
--- and the choices never stick: TwelveHourClock (3) since #446, and
--- ScreenBrightness (4), ScreenTimeout (5), ScreenLockFlag (11), EditLock
--- (12), KeyBrightness (13), AccelFlag (16) and TimeZoneFlag (17) since
--- #473. The rest of the put is still discarded, so a stale remote snapshot
--- cannot clobber hub-side writers (the web background commit):
--- UserImages (1) and BackgroundImage (2) are the hub's, and IsWiFiEnabled
--- (6) stays out too. Settings is the hub's one shared copy for every
--- screen remote, so the last put wins for all of them. Like
--- keepActivityConfirmations: no offline queue and no hub-sync-conflict
--- broadcast (stock's mode-3 put queues a backend PUT whose drain would
--- abort the next offline sync), and nothing is saved while a sync runs
--- (saveResource would land in the sync's tmp folder). The reply carries
--- the new etag and hetag, so the remote records the stored version and
--- the next sync serves it back without another put. Returns the new etag
+-- The remote PUTs the whole Settings resource to record its own choices
+-- (clock, brightness, timeouts; #446, #473). Keep those entries, or every
+-- sync re-serves the old values; discard the rest so a stale snapshot can't
+-- clobber hub-side writers (UserImages, BackgroundImage, IsWiFiEnabled).
+-- Settings is shared by every screen remote. No offline queue (its drain
+-- would abort the next offline sync), and no save while a sync runs
+-- (saveResource would land in the sync's tmp folder). Returns the new etag
 -- and hetag when a stored choice changed.
 local function keepRemoteOwnSettings(params)
   local ownSettings = {
@@ -1871,13 +1834,9 @@ local function keepRemoteOwnSettings(params)
   return etag, hetag
 end
 
--- A hub that never finished cloud provisioning can store remoteId as a JSON
--- string ("remoteId":"20264150" in /data/luaworks/provision/preferences).
--- Stock hbushttpserverconnector compares tonumber(hubId) ~= prefMgr.remoteId,
--- so a string id never equals the number and every WebSocket is rejected
--- with 401 "Wrong hubId" (#172). This runs before that task loads, so
--- rewriting the preference as a number fixes the compare in RAM and on disk.
--- An already-numeric or missing/non-numeric remoteId is left alone.
+-- A string remoteId in provision/preferences never equals stock's numeric
+-- compare, so every WebSocket got 401 "Wrong hubId" (#172). Rewrite it as a
+-- number before that task loads; anything else is left alone.
 -- Offline setup and mode-2 repair helpers live on one table to keep main-chunk
 -- locals well below Lua 5.1's 200-local limit.
 local offlineSetup = {
@@ -1917,17 +1876,11 @@ function offlineSetup.jsonEscape(s)
   end))
 end
 
--- Stock automation/main.lua waits forever for sync.getAutomationConfig()
--- when AutomationConfig is absent from /data/resources/, and codexactivity
--- is an automation plugin, so on a blank hub that never had a cloud config
--- the plugin (and its blank-hub seed) never starts (#172). Seed the minimal
--- record here, at connectserver boot before automation discover runs, and
--- let codexactivity's seedBlankHub() create the base resources. The record
--- is built as exact JSON text so the empty collections stay objects ({})
--- and are never serialized as arrays ([]) by json.encode. An existing
--- record -- in the resource index, on disk, or with a hub etag -- is never
--- touched. Local mode only (cloudBlockerEnabled, which also honors
--- /etc/melodious-off), and never during a stock sync.
+-- Stock automation/main.lua waits forever when AutomationConfig is absent, so
+-- on a blank hub codexactivity never starts (#172). Seed the minimal record
+-- here, before automation discover runs, as exact JSON text so empty
+-- collections stay {} (json.encode would write []). An existing record is
+-- never touched. Local mode only, and never during a stock sync.
 function offlineSetup.ensureMinimalAutomationConfig()
   if not cloudBlockerEnabled() then
     return
@@ -2025,23 +1978,12 @@ function offlineSetup.seedMinimalResource(name, jsonText)
   return false
 end
 
--- #278: a hub that Logitech's cloud activated in mode 2 (the stock "Extender"
--- mode: it has an account id but no resource or sync path, so processGetResource
--- answers 504 and syncAll answers InvalidMode) and was rooted afterwards keeps
--- mode 2 in provision/preferences. ensureMinimalOfflineSetup below only runs on
--- mode 3, so such a hub never got Context/Settings/CapabilityList, isSetupComplete
--- stayed false, and a screen remote paired (200) but never synced. Stock's own
--- autoProvisionFromHub answers 502 "not in hub mode" for any hub mode but 3.
---
--- With the cloud blocker on (Melodious is the hub's brain, Logitech is not
--- consulted), move the hub to mode 3: keep a copy of the file as
--- preferences.mode2.bak (an older copy moves to preferences.mode2.bak.1), save
--- mode 3 through stock's own load/merge/encode/save, read the file back, and put
--- the copy back if anything but mode changed. Only the number 2 is touched: the
--- text "2", mode 0/1/4, a missing mode or an unreadable file are left alone.
--- Other tasks read the mode once at start, so a hub that was changed restarts
--- once (the mode no longer matches, so it can't repeat). The seeding below then
--- runs on mode 3 exactly as on a blank hub.
+-- #278: a hub the cloud activated in mode 2 ("Extender") keeps mode 2 after
+-- rooting, so the offline seeding (mode 3 only) never ran and a screen remote
+-- paired but never synced. With the cloud blocker on, back the file up as
+-- preferences.mode2.bak, save mode 3 through stock's load/merge/save, and put
+-- the copy back if anything but mode changed. Other tasks read the mode once
+-- at start, so a changed hub restarts once.
 function offlineSetup.sameValue(a, b)
   if type(a) ~= "table" or type(b) ~= "table" then
     return a == b
@@ -2469,15 +2411,10 @@ function offlineSetup.repairSetupSession()
   return true
 end
 
--- A hub provisioned locally via FRESH_HUB_ACTIVATION (mode 3, no cloud sync)
--- lacks Context, Settings, and CapabilityList, and statedigest keeps
--- isSetupComplete=false. A never-activated screen remote (Harmony Ultimate,
--- #219) refuses to start setup.sync?begin while isSetupComplete is false, and
--- syncJuniperWithHub aborts the pull if Context, Settings, or CapabilityList
--- (read via hot.1.data.resource from /data/resources/CapabilityList.json) are
--- missing. Seed genuinely absent records (never touching existing ones),
--- verify every required indexed resource and disk copy, fail closed on unknown
--- sync state, and only then mark isSetupComplete=true in local mode on mode 3.
+-- A locally provisioned hub (mode 3) lacks Context, Settings and
+-- CapabilityList, so a new screen remote won't sync (#219). Seed absent
+-- records only, verify every indexed resource and disk copy, fail closed on
+-- unknown sync state, and only then mark isSetupComplete in local mode.
 function offlineSetup.ensureMinimalOfflineSetup()
   if not cloudBlockerEnabled() then
     return
@@ -2682,42 +2619,18 @@ local function logSetupSession()
   log.notice(line)
 end
 
--- #525: stock connect.statedigest?get answers 304 ("nothing changed") when
--- the version a screen remote presents equals the hub's stateVersion, and a
--- remote stores the hub's versions when it is handed a digest. A remote
--- whose fetch then fails (a 32 MB hub restarting mid-sync, a lost link)
--- therefore presents the hub's own version at every later check and is
--- told 304 forever: it never fetches the background it was offered.
---
--- Re-offer such a change at most once per real change. Remember the
--- stateVersion handed out in a genuine 200; re-offer only when a remote
--- presents that version again, and never let our own retry's 200 arm
--- another retry (the previous boolean flag did, looping forever, since
--- stock hops resync sends setup.sync?end only for a "setup" sync -- never
--- for manual/auto/wake syncs, which adopt the digest without ending).
--- Key offers by params.clientId, which stock's ltcp connector stamps on
--- every ltcp message; statedigest?get carries no durable remote id (only
--- current_version), and clientId is per-connection, so a reconnect gets a
--- fresh id. A global record of the last handed version, with its one
--- re-offer spent, covers reconnects and is still capped once per version.
--- A retry bumps contentVersion only when the handed change moved it
--- (compared with the last handout or sync end), so an activity-only
--- change does not force image downloads.
---
--- Success evidence for a manual/auto/wake sync is the pull itself: after
--- a 200 digest, stock syncConfig sends setup.sync?begin to the remote's
--- own luaworks (hops/resync.lua:634-658; juniper/resync.lua:641-665),
--- whose mode-4 syncJuniperWithHub fetches every config resource from the
--- hub with hot.1.proxy.resource?get (proxy/sync.lua:1436-1452, 1185-1204),
--- and content/image fetches ride the same command (apihandler/resource.lua
--- getResourceFromHub:222-242). So a proxy.resource?get after the handout
--- consumes the offer, exactly like setup.sync?end. All HOT traffic reaches
--- this luaworks over hal's single hlapi socket (hal.c hlapi_client_connect
--- reuses one fd), so fetches normally share the statedigest check's
--- clientId; a hal reconnect mints a new one, which the global record's
--- consumed version covers. A handout where neither config nor content
--- moved since the last one fetches nothing at all (hops syncConfig adopts
--- the stateVersion alone, :636-650), so it is consumed at handout.
+-- #525: a remote stores the hub's versions when handed a digest, so one whose
+-- fetch then fails presents the hub's own version and gets 304 forever.
+-- Re-offer at most once per real change: remember the stateVersion of a
+-- genuine 200, re-offer only when a remote presents it again, and never let
+-- our own retry's 200 arm another (stock sends setup.sync?end only for a
+-- "setup" sync). Offers are keyed by params.clientId (per connection); a
+-- global record of the last handed version covers reconnects. A retry bumps
+-- contentVersion only when the handed change moved it, so an activity-only
+-- change forces no image downloads. A proxy.resource?get after the handout
+-- consumes the offer like setup.sync?end (the remote's pull is the success
+-- evidence), and a handout where neither config nor content moved is
+-- consumed at once, since it fetches nothing.
 local statedigestOffers = {}
 local statedigestGlobalOfferVersion = nil
 local statedigestGlobalOfferContent = false
@@ -2736,16 +2649,10 @@ local function codexStatedigest()
   end
 end
 
--- #163/#306: the baselines live in RAM, so after a restart the first 200
--- found them empty, counted config and content as moved, armed a re-offer,
--- and the remote's next check bumped both versions: one full resync after
--- every hub restart with nothing changed (measured on the 2.6.31 hub VM).
--- Empty baselines are still right when the hub restarted while a remote owed
--- a fetch (#525: a 32 MB hub restarting mid-sync), so keep, on flash, the
--- config and content versions last handed out and whether that offer was
--- consumed. A consumed one seeds the baselines at the first check after a
--- restart; an outstanding one, or no record, leaves them empty as before.
--- Written only when the record changes, at most once per handout or sync.
+-- #163/#306: RAM-only baselines caused a full resync after every restart.
+-- Keep on flash the versions last handed out and whether the offer was
+-- consumed: a consumed one seeds the baselines after a restart; an
+-- outstanding one (#525) or none leaves them empty. Written only on change.
 local statedigestRecord = { FILE = "statedigest-offer", FOLDER = "codex" }
 
 function statedigestRecord.write(config, content, consumed)
@@ -3234,19 +3141,12 @@ local function consumeUltimateFwCheck(params)
   return true
 end
 
--- Stock tasks/harmonywebservices/core/common.lua's isInternetAvailable() checks
--- Wi-Fi status via hal and then resolves a Logitech hostname
--- (prefMgr.environment or "ping.myharmony.com") via socket.dns.toip(). With the
--- DNS guard refusing cloud names (or on a dead resolver), stock
--- isInternetAvailable() turns permanently false, which traps LAN plugins that
--- loop until it is true (hue.lua:826 eventListener, hue.lua:1411 getInfo —
--- undoing #415) and skips SSDP IP refresh in Hue, Roku and Hunter Douglas.
--- When the cloud blocker is on, answer mode-3/default (donotresolve == 1)
--- checks from Wi-Fi + gateway status alone, with no DNS lookup, so the answer
--- is identical whether DNS works or is dead and never parks for 60 s.
--- offline_egress_guard.sh removes the default route and records the gateway in
--- GATEWAY_STATE, so fall back to that saved gateway when hal reports 0.0.0.0
--- while Wi-Fi SSID and IP are up.
+-- Stock isInternetAvailable() resolves a Logitech hostname, so with the DNS
+-- guard on it is always false, which traps LAN plugins that loop until it is
+-- true (Hue, #415) and skips SSDP IP refresh. With the cloud blocker on,
+-- answer mode-3/default checks from Wi-Fi + gateway status alone, no DNS.
+-- offline_egress_guard.sh removes the default route and records the gateway
+-- in GATEWAY_STATE, so fall back to it when hal reports 0.0.0.0.
 local function installOfflineInternetCheck()
   local ok, hwsCommon = pcall(require, "tasks.harmonywebservices.core.common")
   if not ok or type(hwsCommon) ~= "table" or
@@ -3305,14 +3205,9 @@ local function installOfflineInternetCheck()
   log.notice("codex offline internet check installed")
 end
 
--- Stock discovery.populateServiceUrl() only ever fetches GetRunTimeConfig from
--- svcs.myharmony.com. With the blocker on and isInternetAvailable() answering
--- true for working Wi-Fi, callers passing retryCount=nil (crashlog, timemanager,
--- account) would otherwise sleep 1+4+6=11 s retrying "host not found" from the
--- HTTP guard and return 1001. Failing immediately with stock 506 avoids those
--- retry sleeps and preserves the 506 Touch/Elite/950 expect on
--- setup.firmware?check (#219). Cached lookups (useCacheOnly or unexpired
--- RuntimeConfig) do not go through populateServiceUrl().
+-- Stock populateServiceUrl() would retry svcs.myharmony.com for 11 s against
+-- the HTTP guard. Failing at once with stock 506 avoids that and keeps the
+-- 506 Touch/Elite/950 expect on setup.firmware?check (#219).
 local function installOfflineDiscoveryGuard()
   local ok, disc = pcall(require, "tasks.harmonywebservices.proxy.discovery")
   if not ok or type(disc) ~= "table" or
@@ -3336,14 +3231,9 @@ local function installOfflineDiscoveryGuard()
   log.notice("codex offline discovery guard installed")
 end
 
--- Stock softwareupdate.checkForPackage() only ever queries Logitech's SUS. Even
--- when an unexpired RuntimeConfig.json is cached on disk (so discovery returns
--- a cached URL without calling populateServiceUrl), checkForPackage would call
--- common.makeJsonRequest with retryCount=nil (4 tries, 11 s of sleeps per call;
--- 22 s across checkForFirmware + checkForAllPackageUpdates) against the HTTP
--- guard. Failing immediately with stock 506 keeps Touch/Elite/950
--- setup.firmware?check fast and consistent across cache states while Ultimate
--- still gets 200 status=0 from offlineFirmwareCheck (#219).
+-- Stock checkForPackage() retries Logitech's SUS for 22 s against the HTTP
+-- guard. Failing at once with stock 506 keeps setup.firmware?check fast on
+-- Touch/Elite/950; Ultimate still gets 200 from offlineFirmwareCheck (#219).
 local function installOfflineSoftwareUpdateGuard()
   local ok, swUpdate = pcall(require, "tasks.harmonywebservices.proxy.softwareupdate")
   if not ok or type(swUpdate) ~= "table" or

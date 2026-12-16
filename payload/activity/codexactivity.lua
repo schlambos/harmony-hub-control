@@ -106,16 +106,10 @@ local function writeFileAtomic(path, data)
   return true
 end
 
--- One read of each mode file per worker pass. A pass asks for both answers
--- several times (the loop condition, the readiness publish, each checkAuto
--- gate), and each ask used to reopen the files: 9 opens in an idle pass,
--- every 500 ms, on the engine task the hub's own requests share. Neither
--- file changes except by someone editing it, and the next pass sees the
--- edit. The cache is consulted only inside a worker pass: melodiousOff(true)
--- starts a pass, melodiousOff("end") ends it at the sleep, and every other
--- caller (discover/start/monitor entry points, and any call while no pass
--- is running) reads the files afresh, exactly as before this cache. One
--- local pair for both, in a closure: the chunk is at Lua's local limit.
+-- One read of each mode file per worker pass (an idle pass used to open them
+-- 9 times every 500 ms). melodiousOff(true) starts a pass and
+-- melodiousOff("end") ends it; any other caller reads the files afresh.
+-- One local pair for both, in a closure: the chunk is at Lua's local limit.
 local melodiousOff, blockerActive = (function()
   local pass, offPass, offValue, activePass, activeValue = 0, -1, false, -1, false
   local inPass = false
@@ -341,40 +335,20 @@ end
 -- Declared here so the activity save can drop icons no activity uses any more.
 local remoteImages = {}
 
--- system.sendMessage has no timeout, and harmonyengine answers config_new
--- only after its whole reload. That reload waits on hal with no timeout of
--- its own (hid.setdevice for a keyboard device, the LED): a hal that is slow
--- or gone (a dropped Bluetooth link, a restart) parked the engine's main task
--- and, behind it, this worker, for good. Every later writer request then
--- waited out codex_webui's two minutes and its request children filled up:
--- the hub answered "busy" until it was rebooted. So every reload goes out from
--- a helper task and is waited for by the clock.
---   One helper may be outstanding. While it is, a new reload is refused at
---   once (the caller rolls its files back, as for any rejected reload), the
---   worker skips its own repairs and refuses changes with a plain "try
---   again", and keeps answering reads.
---   A reload that was given up on, or refused, leaves the engine behind the
---   files: when the helper comes back the worker asks for one full load.
---   The busy state has a hard end. A reload the worker gave up on gets
---   stuckMs more to come back. After that the engine is not coming back
---   from it (measured in the 32 MB virtual hub, three times with the hub's
---   log to show it: inside its reload
---   the engine's main task waits for Logitech's hal task to answer a
---   request of its own, rf.info; each time, another task's request reached
---   that hal task within milliseconds of the engine's, and from then on the
---   hal task logged "HAL connection retry" once a second and answered
---   nobody. The engine process stays alive and idle and its main task stays
---   parked until the hub restarts; nothing of ours released it). From then
---   on every change gets one answer that says what happened and that the
---   hub has to be restarted, and /api/config-ready says the same (reason
---   "reload-stuck"): never "try again in a minute" again.
---   Which requests those were differs: the stock Hue plugin's, asking for
---   Wi-Fi status while its bridge is unreachable, every 30 s from several
---   of its tasks; and others of Logitech's once the Hue gateway is gone.
---   None of them can be kept away from inside this worker. So this worker's
---   own hal requests are the ones it keeps clear of a reload: none is sent
---   while one is being asked for or waited for, and a reload is not asked
---   for while one of ours is still out (it gets a moment to finish first).
+-- config_new has no timeout and the engine's reload can wait on hal forever
+-- (a slow or gone hal parks the engine and this worker), so every reload goes
+-- out from a helper task and is waited for by the clock.
+--   One helper may be outstanding; meanwhile a new reload is refused, the
+--   worker skips its repairs, refuses changes with "try again" and keeps
+--   answering reads. A reload given up on or refused leaves the engine
+--   behind the files, so the worker asks for one full load when it returns.
+--   A reload given up on gets stuckMs more; after that the engine never
+--   comes back (measured on the 32 MB hub VM: its hal task wedges on
+--   rf.info), so every change says the hub must be restarted and
+--   /api/config-ready reports "reload-stuck".
+--   Other tasks' hal requests can't be held off from here, so this worker
+--   sends none of its own during a reload and asks for no reload while one
+--   of ours is still out.
 local engineReload = {
   -- Longer than any reload measured on a hub, shorter than codex_webui's
   -- 120 s for the whole transaction with the save and the rollback around it.
@@ -609,18 +583,11 @@ function engineReload.send(message, names)
   return engineReload._sendOne(message, names)
 end
 
--- This worker's own hal commands (rf.info, for which remotes are paired).
--- Stock's hal task remembers one sender per turn. While hal is not answering
--- (down or restarting; the hub VM has none) it takes commands inside its
--- reconnect sleep, and a second command that arrives before the first was
--- answered takes the first one's answer away for good: its sender is never
--- run again. Measured in the VM: the engine's LED command inside a reload
--- lost its answer to a client broadcast (the reload then never ends), and
--- this worker's rf.info lost its to another task's command, after which the
--- worker never ran again and every save waited out its two minutes.
--- So a hal command of ours goes out from a helper task and is waited for by
--- the clock, as a reload is. One may be outstanding. While one is, and while
--- a reload helper is, none is sent: ours never sits beside our own reload.
+-- This worker's own hal commands (rf.info). Stock's hal task remembers one
+-- sender per turn, so while hal isn't answering a second command steals the
+-- first one's answer for good and its sender never runs again. So ours go
+-- out from a helper task, waited for by the clock; one at a time, and none
+-- beside our own reload.
 engineReload.halWaitMs = 8000
 engineReload.halSteps = 400
 
@@ -2929,21 +2896,14 @@ end
 -- one to a slot, so no two buttons share an IndexInMenu. Buttons that keep
 -- their key or command keep their ButtonId.
 --
--- A row someone edited keeps its look when the screen is rebuilt from the
--- device's commands (#310): its TextOnRemote, its FunctionId- when above 0
--- (on the long-press action too) and its place. New commands go at the end
--- with default rows, and rows whose command is gone are dropped. A row the
--- user hid stays off the screen, recorded on the map itself in
--- MelodiousDeviceHiddenRows so it survives a Home Assistant push. A screen
--- nobody edited is built exactly as before. The first row edit is the one
--- exception: commands that were never on the screen start hidden (below),
--- so editing a row doesn't suddenly fill the screen with the rest.
+-- An edited row keeps its text, FunctionId and place on rebuild (#310); new
+-- commands go at the end and rows whose command is gone are dropped. Hidden
+-- rows are kept in MelodiousDeviceHiddenRows on the map so they survive a
+-- Home Assistant push. On the first row edit, commands never on the screen
+-- start hidden, so one edit doesn't fill the screen.
 --
--- rowEdits, when given, is the editor's own list of changes, each
--- {commandName, text, functionId, hidden, index}: known fields only, text 1
--- to 64 printable characters, functionId an integer from 0 to 300, hidden a
--- boolean and index an integer from 0 to 255 that must be below the number of
--- rows on the screen. Every commandName must be a row on this screen.
+-- rowEdits: {commandName, text (1-64 printable), functionId (0-300), hidden,
+-- index (0-255, below the row count)}; every commandName must be a row here.
 local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChanges, resetKeys, rowEdits)
   local deviceId = normalizedId(entry.Device["Id-"])
   local commands, commandsByKey, commandsByName, seenNames = {}, {}, {}, {}
@@ -3639,22 +3599,11 @@ end
   deviceScreens.commit = commitDeviceScreen
 end
 
--- Remote backgrounds. The hub keeps the paired screen remote's own settings in
--- the Settings resource (Logitech's per-remote list: BackgroundImage,
--- UserImages, brightness and so on), and the remote fetches its pictures from
--- the image bucket named there (UserImageBucketUri). netservicestarter.lua
--- answers those fetches with images saved here, so no cloud is involved.
---
--- codex_webui checks an upload (a 240x320 PNG and the 60x80 thumbnail the
--- remote's own settings page shows) and stages both in RAM under its own
--- process id, so two uploads can't swap files; this saves them
--- through the stock resource manager as <name>.png and <name>_small.png, puts
--- the new picture first in UserImages (at most MaxCount, 5 on hubs seen so
--- far) and makes it the background. A picture that drops off the list loses
--- its files. "select" switches to a picture already in the list; "default"
--- goes back to Logitech's default background. Nothing reloads the engine:
--- publishing a revision with a new contentVersion is enough for the remote
--- to sync its settings and fetch the picture (#462).
+-- Remote backgrounds (docs/REMOTE_BACKGROUNDS.md). codex_webui stages a
+-- checked upload in RAM; this saves it as <name>.png and <name>_small.png,
+-- puts it first in UserImages (at most MaxCount) and makes it the
+-- background. A picture that drops off the list loses its files. No engine
+-- reload: a new contentVersion makes the remote sync and fetch it (#462).
 -- The section lives in remoteImages (declared near the top), which keeps it
 -- to a single main-chunk local (Lua allows 200).
 do
@@ -3910,18 +3859,11 @@ local function commitRemoteBackground(request)
   return result
 end
 
--- Remote images: activity icons and favorite channel logos. A screen remote
--- fetches an activity's icon from <BaseImageUri><ImageKey> (ImageKey
--- "Activity/<name>.png") plus <name>_small.png, and a favorite's logo from
--- content-image://1.0/image/<uuid>.png (the "image" of a dialPositions entry
--- in a CD_<deviceId> resource). netservicestarter answers both from the
--- resource store: <name> and <name>_small for icons, ci_<uuid> for logos.
---
--- RemoteImages lists every image the hub's own data asks for and whether
--- the store holds it; no remote has to sync first. CommitRemoteImages
--- stores images from that list only (downloaded from Logitech by the
--- desktop app), and CommitActivityIcon stores a new icon under a fresh name for the
--- editor to put in an activity's ImageKey.
+-- Remote images (docs/REMOTE_IMAGES.md): activity icons stored as <name>
+-- and <name>_small, favorite logos as ci_<uuid>. RemoteImages lists what
+-- the hub's data asks for and whether the store holds it;
+-- CommitRemoteImages stores only images from that list, and
+-- CommitActivityIcon stores a new icon under a fresh name.
 -- Roku favorites: pictures are the stick's own app icons (neededRemoteImages).
   local REMOTE_IMAGE_FILE = "^/var/volatile/codex%-remote%-image%-%d+%-%d+%.png$"
   local ACTIVITY_ICON_FILE = "^/var/volatile/codex%-activity%-icon%-%d+%.png$"
@@ -4323,21 +4265,13 @@ end
     return {ok = true, localOnly = true, name = name, imageKey = "Activity/" .. name .. ".png"}
   end
 
-  -- Favorite channels. A screen remote shows, for an activity with a channel
-  -- changing device, that device's favorites: the dialPositions of the first
-  -- service in its CD_<deviceId> resource, each {number, name, image, station,
-  -- added}. Pressing one sends its number as a channel change. The station
-  -- ids are repeated, in order, in ContentUser preferences.
-  -- Favorites {deviceId} lists them; CommitFavorites {deviceId, etag,
-  -- logoFiles = [path], positions = [{number, name, station?, image?, logo?,
-  -- action?}]} replaces the list. "station" and "image" keep what an entry
-  -- already had; "logo" counts from 0 into logoFiles, the PNGs codex_webui
-  -- staged, and is stored as a new logo under a fresh name, so a remote
-  -- fetches it again. "action" {deviceId, command} makes the favorite an
-  -- action tile (#310): choosing it runs that device command instead of
-  -- tuning (remoteImages.favoriteActions, below). It is stored in the
-  -- favorite itself, so it moves, is deleted, is rolled back and is backed up
-  -- with it. null removes it; left out, an entry keeps the one it had.
+  -- Favorite channels: the dialPositions of the first service in
+  -- CD_<deviceId>, with station ids repeated in order in ContentUser.
+  -- CommitFavorites {deviceId, etag, logoFiles, positions = [{number, name,
+  -- station?, image?, logo?, action?}]} replaces the list. "logo" indexes
+  -- logoFiles and is stored under a fresh name so remotes fetch it again.
+  -- "action" {deviceId, command} makes an action tile (#310), stored in the
+  -- favorite itself; null removes it, absent keeps it.
   local FAVORITE_LOGO_FILE = "^/var/volatile/codex%-favorite%-logo%-%d+%-%d+%.png$"
   local FAVORITES_MAX = 64
   local FAVORITE_NAME_BYTES = 64
@@ -5183,16 +5117,10 @@ local HA_MAX_COMMANDS = 128
 local HA_MIN_ID = 39000000
 local HA_REFERENCE_RESOURCES = {"ActivityList", "MapList", "FunctionList"}
 
--- Android and Google TVs on the network (codex_androidtv). They are written the same
--- way as Home Assistant devices: TransportType 64 commands rendered into an
--- HTTP POST, here to codex_androidtv on the hub itself, which turns each command
--- into an Android TV Remote key. {d} is the TV's id in codex_androidtv (androidtv<hex>),
--- {c} the command name codex_androidtv knows. The command set is fixed apart
--- from the inputs: a request names the TV, its name and model, and may list its
--- inputs (the device Settings page does). Each input is a slot command,
--- InputHdmi1-4 or Input5-Input32; codex_androidtv's input profile for the TV
--- says what the slot does. Without inputs a commit keeps the TV's current ones
--- (a new TV gets HDMI 1-4), and an Input<n> command exists while an input uses it.
+-- Android and Google TVs (codex_androidtv): TransportType 64 commands as an
+-- HTTP POST to codex_androidtv on the hub ({d} the TV's id, {c} the
+-- command). Inputs are slot commands InputHdmi1-4 or Input5-32; a commit
+-- without inputs keeps the TV's current ones (a new TV gets HDMI 1-4).
 local ANDROIDTV_INPUTS = {
   {name = "HDMI 1", command = "InputHdmi1"}, {name = "HDMI 2", command = "InputHdmi2"},
   {name = "HDMI 3", command = "InputHdmi3"}, {name = "HDMI 4", command = "InputHdmi4"}
@@ -5242,12 +5170,9 @@ function HA_FAMILY.oneAction.commandOf(spec, isV2)
 end
 -- Logging for calls the hub makes to Home Assistant, kept on the family
 -- table: the chunk is at Lua's 200-local limit, so this adds no local.
--- The engine answers an IP command 200 as soon as it is queued; the HTTP
--- POST to the webhook happens later in ipmanager, and a failure there was
--- visible nowhere on the hub (sendDeviceCommand only calls back and posts
--- a cloud usage event). These wraps put a failed or discarded Home
--- Assistant call in the hub log with the device, command, target and
--- reason, so a hub that never reaches Home Assistant says why.
+-- The engine answers 200 once an IP command is queued and a later webhook
+-- failure was logged nowhere, so these wraps log a failed or discarded Home
+-- Assistant call with device, command, target and reason.
 HA_FAMILY.callLog = {}
 function HA_FAMILY.callLog.isHaCall(params)
   return type(params) == "table" and type(params.protocol) == "table" and
@@ -5330,17 +5255,11 @@ function HA_FAMILY.callLog.install()
   return true
 end
 
--- Firmware 4.11.6 cannot send a command for a network device this file writes.
--- Its ipmanager only routes to SSDP plugins (Roku, Sonos, Hopper): a
--- TransportType 64 command is queued, answered 200, and then dropped with
--- "no matching plugin found", so nothing reaches the webhook. Its
--- userconfigreader also drops the device Tokens, the command Parameters and
--- the protocol ControlSection that 4.15.600's ipmanager renders into the HTTP
--- request (sendDeviceCommand and getRequest). This installs that path for the
--- devices this file owns when the engine has none, and nothing at all when it
--- has one. The raw resources are read here rather than the engine's device
--- objects, because 4.11.6 has already dropped those fields by the time this
--- plugin loads.
+-- Firmware 4.11.6's ipmanager drops TransportType 64 commands ("no matching
+-- plugin found") and its reader drops the Tokens, Parameters and
+-- ControlSection 4.15.600 renders. This installs that path for our devices
+-- only when the engine has none, reading the raw resources because 4.11.6
+-- has already dropped those fields by the time this plugin loads.
 HA_FAMILY.ipSend = (function()
   local cache
 
@@ -6993,15 +6912,10 @@ local function commitHaDevices(request, family)
   return result
 end
 
--- Automatic repair for missing paired-remote maps (activity issues #250, #86).
--- On 2.1.0 and older, creating an activity on a screen-remote-only hub (e.g.
--- Harmony Elite) wrote only 16414Activity<id> and omitted 16417Activity<id>.
--- Because harmonyengine silently drops button presses when <EquadID>Activity<id>
--- is missing (activity.lua), the remote's buttons did nothing in that activity.
--- This runs automatically once at boot and after every install/update (via
--- FLAG_FILE) using the same surface selection (#146) and hard-button mirroring
--- (#146 / #149) rules as the web/desktop editors. On a healthy hub it writes
--- nothing; boot/install/pairing never overwrite or edit existing maps.
+-- Automatic repair for missing paired-remote maps (#250, #86): 2.1.0 and
+-- older omitted 16417Activity<id>, and the engine drops presses without
+-- <EquadID>Activity<id>. Runs at boot and after every install (FLAG_FILE)
+-- with the editors' rules (#146, #149); never edits an existing map.
 local remoteMapRepair = {
   TOUCH_EQUAD = "16417",
   NO_SCREEN_REMOTES = {"16414", "16422", "16423"},
@@ -8162,18 +8076,12 @@ local function seedBlankHub()
   log.notice("codexactivity: blank hub; created empty", table.concat(names, ", "))
 end
 
--- Whether codex_webui may write resource files directly (its /import route).
--- A file it writes before this hub's blank-hub check has run has no index
--- entry, so the check takes the hub for one that was set up, never creates
--- the entries, and harmonyengine boots without an account: every command then
--- fails with "Account config data is not available". So imports wait until
--- the engine listens, no stock sync owns the resources, the blank-hub check
--- has run (in local mode, the only mode it runs in) and no reload is pending.
--- The answer goes to a RAM file with this boot's uptime as a heartbeat; a
--- missing or stale file reads as not ready, so a stopped worker blocks
--- imports instead of letting them land unloaded. localMode says whether the
--- check applies at all: a bundle that turns cloud blocking on waits for it
--- (codex_webui.c: handle_import_bundle).
+-- Whether codex_webui may write resource files directly (/import). A file
+-- written before the blank-hub check has no index entry, so the engine boots
+-- without an account. Imports wait for the engine, no stock sync, the
+-- blank-hub check (local mode only) and no pending reload. The answer goes
+-- to a RAM file with this boot's uptime as a heartbeat; missing or stale
+-- reads as not ready (codex_webui.c handle_import_bundle).
 function configReady.state()
   if not system.isMessageRegistered("config_new") then
     return false, "engine-starting"
@@ -8851,14 +8759,10 @@ local function installHomeControlHooks()
   end
 end
 
--- Leftover Logitech/Hue bindings (#301). The engine's AutomationConfig pass
--- rebuilds Ha1-Ha4 from AutomationConfig.json's "maps" section alone, so an
--- old Hue entry there silently overrides the assignment in MapList (the press
--- goes to the Hue gateway and never reaches Melodious). The hook above makes
--- the assignment win at runtime; this repair makes it durable by deleting the
--- conflicting AutomationConfig entries: backup first, only that button's
--- entries, then a targeted engine reload. A key with only an AutomationConfig
--- binding is never touched, so those keep working as they are.
+-- Leftover Logitech/Hue bindings (#301): an old AutomationConfig entry
+-- overrides the MapList assignment. This deletes the conflicting entries
+-- (backup first, that button only, then a targeted reload). A key with only
+-- an AutomationConfig binding is never touched.
 remoteMapRepair.homeControlAutomation = {
   RESOURCE_DIR = "/data/resources/",
   MAP_LIST_FILE = "MapList.json",
@@ -8926,23 +8830,12 @@ function remoteMapRepair.homeControlAutomation.nothingSequence(sequence)
     step.Duration == 0 and step.Order == 1
 end
 
--- The Ha keys with a Melodious assignment in any Companion map, in the web
--- editor's terms (tools/webui-sim home-buttons-model readEntry): the press
--- is a Melodious-owned action and the long press is absent or owned. A
--- ButtonHomeControlAction (legacy Logitech, "set up elsewhere") or any other
--- unowned action means no Melodious assignment, so nothing is repaired for
--- that key.
---
--- Every Companion map counts, not just 16422Root (#468): the editor saves
--- the global assignment in the root map and per-activity assignments in
--- <equad>Activity<id> maps, and the stock AutomationConfig pass rebuilds
--- the root of whichever Companion equad it pairs (16422 or 16423). An
--- assignment in any of those maps conflicts with the leftover
--- AutomationConfig binding for the same key, so saving or repairing must
--- clear it. A lone owned long press also counts: the engine's reader
--- promotes it to the press when the press is absent (getButtonMaps).
--- "Nothing" in one activity does not count: turning a button off there is
--- not an assignment.
+-- The Ha keys with a Melodious assignment in any Companion map (as the web
+-- editor's readEntry sees it): an owned press, with the long press absent or
+-- owned. Every Companion map counts, not just 16422Root (#468), since an
+-- assignment anywhere conflicts with the leftover AutomationConfig binding.
+-- A lone owned long press counts (the engine promotes it to the press);
+-- "Nothing" in one activity does not.
 function remoteMapRepair.homeControlAutomation.melodiousKeys(mapList)
   local assigned = {}
   if type(mapList) ~= "table" or type(mapList.ButtonMaps) ~= "table" then
@@ -9168,10 +9061,7 @@ function remoteMapRepair.homeControlAutomation.checkAuto()
   end
 end
 
--- Home-control devices added in the Logitech app (#352). They live in
--- AutomationConfig.json, which Melodious only ever edited for the #301
--- key-binding repair; nothing removed a device from it, so a Hue lamp or an
--- emulated one from Home Assistant could not be removed from Melodious at all.
+-- Removing home-control devices from AutomationConfig.json (#352).
 --
 -- Every place such a device can be referenced, from the stock reader
 -- (userconfigreader.lua getAutomationConfiguration), the automation task
@@ -9200,17 +9090,10 @@ end
 -- events[event].targetId where the target sits at events[event].press.targetId)
 -- and it clears aC[skinId] instead of aC.maps[skinId], so it removes nothing.
 --
--- A removal must also survive the bridge plugin's next start (#504): the
--- stock Hue plugin re-adds every lamp the bridge reports
--- (hue.lua getAllDevicesAndStates -> addToAutomationConfig ->
--- common.lua addDevice, which seats the lamp in LIGHTS), and
--- automation/main.lua upgradeAutomationConfig rebuilds LIGHTS from whatever
--- lamps are in the config, so a deleted entry simply came back at reboot.
--- remove() therefore also records the device on a persisted ignore list, a
--- worker pass after the plugin's re-discovery sweeps ignored devices back
--- out (checkIgnored below), and restore() clears the record and puts the
--- device back. Removing the last device on a bridge still removes the
--- bridge entry, exactly as before.
+-- The stock Hue plugin re-adds every lamp its bridge reports at start (#504),
+-- so remove() also records the device on a persisted ignore list that
+-- checkIgnored sweeps back out; restore() clears it. Removing the last
+-- device on a bridge removes the bridge entry.
 remoteMapRepair.automationDevices = {
   RESOURCE_DIR = "/data/resources/",
   AUTOMATION_FILE = "AutomationConfig.json",
@@ -10935,15 +10818,10 @@ function remoteMapRepair.automationDevices.restore(request)
   }
 end
 
--- Keep removed devices removed (#504): whenever an ignored device is back
--- in AutomationConfig -- the Hue plugin re-adds every lamp its bridge
--- reports at each start and seats it in LIGHTS -- clear it and every
--- reference again. Runs from the worker loop, so it also catches a plugin
--- refresh between boots; its own writes land first and the next pass finds
--- nothing to do. The bridge entry is left in place even when the swept
--- device was its last: hiding a light is not removing the bridge, and
--- remove() already handles that case when the user removes the last device
--- itself. Returns nil when there was nothing to sweep.
+-- Keep removed devices removed (#504): an ignored device back in
+-- AutomationConfig is cleared again from the worker loop. The bridge entry
+-- stays even when the swept device was its last. Returns nil when there was
+-- nothing to sweep.
 function remoteMapRepair.automationDevices.checkIgnored()
   local harness = remoteMapRepair.automationDevices
   if (harness.sweepCooldownTicks or 0) > 0 then
@@ -11101,33 +10979,21 @@ function remoteMapRepair.automationDevices.checkIgnored()
   }
 end
 
--- Activity start steps (#294): what the engine does with an activity's
--- EnterActions (and leave/power steps) and where a step can vanish silently.
--- Both patches below are installed once per engine run and are no-ops when
--- the engine modules are missing; a failure anywhere falls back to the stock
--- behaviour.
+-- Activity start steps (#294). The patches below install once per engine
+-- run, are no-ops without the engine modules, and fall back to stock on any
+-- failure.
 --
--- fireCommandsList: stock aborts the whole list when one step returns
--- 503/500/507, so every later step is dropped and no log names it. The wrap
--- runs the original once per remaining step, logs each step (started,
--- delayed, sent, failed), and returns the first 503/500/507 after all steps
--- ran, so callers see the same outcome but no step is skipped. The params
--- button-press path calls through untouched (stock fires one command).
+-- fireCommandsList: stock drops every later step when one returns
+-- 503/500/507. The wrap runs each remaining step, logs it, and returns the
+-- first such code after all ran. The button-press path calls through.
 --
--- getCommands: stock queues nothing when the step's device or command is
--- missing (log.notice only). The wrap logs the skip naming the step, and
--- notes when a configured activity delay is zeroed by the dummy-activity flag
--- (set on boot after a previous activity ended in error status, which fires
--- the next step before the device is ready). A state step (SetValue,
--- ForceValue, SetChannel) that queues nothing is normal, not a skip: on stop
--- the engine asks every device for Power=Off a second time after the leave
--- pass already turned it off (apihandler/activity.lua startActivity, the
--- activityId "-1" powerActions loop), so it is logged as "no change".
+-- getCommands: logs a step that queues nothing, and an activity delay zeroed
+-- by the dummy-activity flag. A state step (SetValue, ForceValue, SetChannel)
+-- that queues nothing is logged as "no change": on stop the engine asks for
+-- Power=Off a second time after the leave pass.
 --
--- startActivity: the engine's own outcome lines (he.* "Error in handling
--- callback", "Error in firing leave commands") never match the Logs panel's
--- codex/mqtt filter, so the wrap logs each error callback and the finished
--- result, for a stop as well as a start.
+-- startActivity: logs each error callback and the result, since the engine's
+-- own lines miss the Logs panel's filter.
 --
 -- Every line here is log.notice on purpose: on this engine log.warning and
 -- log.error also send SIGUSR2, which writes a crash log to flash and blocks
@@ -11135,23 +11001,18 @@ end
 -- sequence by about half a second per device (#294).
 remoteMapRepair.activitySteps = {}
 
--- The outcome of each activity start and stop, for MQTT (#291). The finished
--- hook below writes one record when a start or stop ends (never per step),
--- and a failed hub-to-Home-Assistant call adds one too. codexmqtt reads the
--- file and publishes each new record.
---
--- The file lives in RAM (/var/volatile) and holds the newest few records, so
--- it never touches flash and is gone after a reboot. It is valid JSON with
--- one record per line, which the reader relies on:
+-- The outcome of each activity start and stop, for MQTT (#291): one record
+-- per start or stop and per failed Home Assistant call, which codexmqtt
+-- publishes. The file is in RAM (never flash) with the newest few records,
+-- as valid JSON with one record per line, which the reader relies on:
 --   {"seq":8,"records":[
 --   {"seq":7,...},
 --   {"seq":8,...}
 --   ]}
--- Every record starts {"seq":N,"ts":T,"type":... and holds only what the hub
--- itself saw: a step the hub sent or queued reads as sent, because the hub
--- cannot know a device obeyed it. The text is built by hand because
--- json.encode writes keys in hash order and cannot tell an empty list from
--- an empty object.
+-- Every record starts {"seq":N,"ts":T,"type":... and a step reads as sent,
+-- since the hub cannot know a device obeyed. The text is built by hand
+-- because json.encode writes keys in hash order and cannot tell an empty
+-- list from an empty object.
 remoteMapRepair.activitySteps.outcome = {
   file = "/var/volatile/codex-activity-outcome.json",
   keep = 8,
@@ -11326,18 +11187,10 @@ function remoteMapRepair.activitySteps.isStateStep(name)
   return name == "SetValue" or name == "ForceValue" or name == "SetChannel"
 end
 
--- Held activity and sequence steps (#248): editors can put a hold time on a
--- device-command step as Duration in milliseconds (the field and unit the
--- stock reader already honours on a device's IRPressAction power/input
--- actions, loader/userconfigreader.lua getActionItems). The stock reader
--- never copies it for an activity's EnterActions/LeaveActions
--- (getActivityAction) or for sequence steps (getSequenceActions), so a held
--- step would fire as a plain tap. These wraps copy it onto the action;
--- model/action.lua then puts it on the command and model/device.lua holds
--- IR and Bluetooth sends for that long on "fire". A network (transport 64)
--- command ignores it there, so the editors do not offer it for those. The
--- engine is blocked for the whole hold, so it is capped at 5 seconds here
--- as well as in the editors. Notice-level logging only, as above.
+-- Held activity and sequence steps (#248): Duration in ms on a step. The
+-- stock reader honours it only on a device's IRPressAction, so these wraps
+-- copy it onto activity and sequence actions. The engine blocks for the
+-- whole hold, so it is capped at 5 s. Notice-level logging only, as above.
 remoteMapRepair.activitySteps.holdMaxMs = 5000
 
 function remoteMapRepair.activitySteps.holdDuration(value)
@@ -11424,16 +11277,10 @@ function remoteMapRepair.activitySteps.fireCommands(original)
     if type(original) ~= "function" or type(commandsList) ~= "table" then
       return original(commandsList, devices, params, protocols, args)
     end
-    -- #464: stock's leave pass (and its sequence pass) calls fireCommandsList
-    -- with no protocols, so a network device's sendIpCommand gets
-    -- protocol=nil and ipmanager drops the command ("no matching plugin
-    -- found") instead of rendering its ControlSection. IR and Bluetooth
-    -- never read the protocol, which is why only transport-64 devices
-    -- (Home Assistant, Android TV, webOS, ...) lost their end steps while IR
-    -- end steps and every start step worked. Dispatch a protocols-less call
-    -- exactly like a start: the engine account's protocols, captured at
-    -- config load, else the last table a caller handed us (a start always
-    -- precedes the leave pass that ends it).
+    -- #464: stock's leave and sequence passes call fireCommandsList with no
+    -- protocols, so ipmanager drops network-device commands (IR and
+    -- Bluetooth never read it). Use the account's protocols captured at
+    -- config load, else the last table a caller handed us.
     if protocols ~= nil then
       remoteMapRepair.activitySteps.lastProtocols = protocols
     elseif type(engineAccount) == "table" and type(engineAccount.protocols) == "table" then
@@ -11881,14 +11728,10 @@ end
   end
 end)(HA_FAMILY.oneAction)
 
--- #307: each device's Input, remembered across hub reboots. The stock engine
--- keeps what it believes a device is on in memory only (model/state.lua
--- currentRelativeState / currentDiscreteState), so a restart drops every device
--- back to the first input in its list and a TV that walks its inputs step by
--- step then sends the wrong number of steps. This writes that belief down when
--- it changes and puts it back before the engine asks a device for its state
--- commands, and answers a client that wants to correct it without sending
--- anything.
+-- #307: each device's Input, remembered across reboots. The engine keeps it
+-- in memory only, so after a restart a TV that steps through inputs sends
+-- the wrong number of steps. Written on change, restored before the engine
+-- asks for state commands, and correctable by a client without sending.
 --
 -- It all lives on remoteMapRepair.trackedState: the chunk is at Lua's 200-local
 -- limit, so this adds no local of its own.
