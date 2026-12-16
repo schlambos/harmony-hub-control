@@ -530,27 +530,19 @@ function engineReload.send(message, names)
       want[name] = true
     end
     local sends = {}
-    if want.DeviceList then
-      sends[#sends + 1] = "DeviceList"
-    elseif want.ProtocolList then
-      sends[#sends + 1] = "ProtocolList"
-    end
+    if want.DeviceList then sends[#sends + 1] = {"DeviceList"}
+    elseif want.ProtocolList then sends[#sends + 1] = {"ProtocolList"} end
     local group = {}
     if want.ActivityList then group[#group + 1] = "ActivityList" end
     if want.FunctionList then group[#group + 1] = "FunctionList" end
     if want.MapList then group[#group + 1] = "MapList" end
-    if #group == 1 then
-      sends[#sends + 1] = group[1]
-    elseif #group > 1 then
-      sends[#sends + 1] = group
-    end
-    if want.AutomationConfig then
-      sends[#sends + 1] = "AutomationConfig"
-    end
+    if #group == 1 then sends[#sends + 1] = {group[1]}
+    elseif #group > 1 then sends[#sends + 1] = group end
+    if want.AutomationConfig then sends[#sends + 1] = {"AutomationConfig"} end
     for _, name in ipairs(names) do
       if name ~= "DeviceList" and name ~= "ProtocolList" and name ~= "ActivityList" and
           name ~= "FunctionList" and name ~= "MapList" and name ~= "AutomationConfig" then
-        sends[#sends + 1] = name
+        sends[#sends + 1] = {name}
       end
     end
     if engineReload.busy() then

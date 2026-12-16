@@ -123,6 +123,13 @@ Every other key, map, sequence and field is carried through untouched.
   Activity maps keep their keys.
 - `processButtonCommand` hands every key with "Rocker" in its name to the home
   automation manager before it reads any button map.
+- A reload this plugin asks for goes out as a table of resources, never a
+  lone string: stock post-loads (and so re-runs the AutomationConfig pass
+  above, whose wrapper hands the account to the key hook) after a table,
+  but after a lone string only for ActivityList, DeviceList and
+  ProtocolList. A lone `MapList` string skipped that pass, the key hook
+  never got an account after the boot reload, and + and − stayed the
+  engine's rocker buttons, which do nothing for these assignments (#618).
 - A key without a long press is sent again on every `hold`, which flips a
   toggle several times.
 - Sequence steps are stored by their `Order`, which must start at 1.
