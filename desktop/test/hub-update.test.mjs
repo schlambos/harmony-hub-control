@@ -451,6 +451,7 @@ function writeWindowsFakeSsh(dir, { hubRoot, realStage, fakeStage, realCacheStag
     '  if (cmd === fake + "/codex_flash_free /cache") {',
     "    if (CACHE_AVAIL === null) process.exit(1);",
     '    out("flash type=0x72b6 total_bytes=5242880 free_bytes=" + CACHE_AVAIL + " avail_bytes=" + CACHE_AVAIL + " path=/cache\\n"); process.exit(0); }',
+    '  if (cmd === "mkdir " + fake + "/plugins") { fs.mkdirSync(path.join(real, "plugins"), { recursive: true }); process.exit(0); }',
     '  const catpre = "cat > " + fake + "/";',
     '  if (cmd.startsWith(catpre)) { const dest = path.join(real, ...cmd.slice(catpre.length).split(" ")[0].split("/")); fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.writeFileSync(dest, input); process.exit(0); }',
     '  if (cmd.includes("hub_update.sh apply " + fake)) { fs.mkdirSync(real, { recursive: true }); fs.writeFileSync(path.join(real, "log"), "RESULT ok restarted\\n"); process.exit(0); }',
