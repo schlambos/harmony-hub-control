@@ -9,11 +9,12 @@
 # this repository, while `macos-26` was. docs/RELEASING.md says which artifact
 # a release takes.
 #
-# GitHub cancels a job that waits 15 minutes without a runner. When the IPA
-# job is cancelled that way, the lightweight `retry` job on ubuntu-latest
-# restarts the whole run on the same branch as a workflow_dispatch, carrying
-# the original commit SHA and a retry counter, up to 8 retries (about two
-# hours). A real build failure is not retried.
+# GitHub drops a job that waits 15 minutes without a runner and reports it
+# as `abandoned`, not `cancelled`. When the IPA job is dropped that way, the
+# lightweight `retry` job on ubuntu-latest restarts the whole run on the same
+# branch as a workflow_dispatch, carrying the original commit SHA and a
+# retry counter, up to 8 retries (about two hours). A real build failure is
+# not retried.
 name: iOS (IPA)
 
 on:
@@ -249,8 +250,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "IPA job result: ${IPA_RESULT}"
-          if [ "$IPA_RESULT" != "cancelled" ]; then
-            echo "The IPA job did not end cancelled; nothing to retry."
+          if [ "$IPA_RESULT" != "cancelled" ] && [ "$IPA_RESULT" != "abandoned" ]; then
+            echo "The IPA job did not end cancelled or abandoned; nothing to retry."
             exit 0
           fi
           if ! [[ "$RETRY_COUNT" =~ ^[0-9]+$ ]]; then
@@ -279,7 +280,7 @@ jobs:
             exit 1
           fi
           next=$((RETRY_COUNT + 1))
-          echo "The IPA job was cancelled before it got a runner; starting attempt ${next}/${MAX_RETRIES}."
+          echo "The IPA job was dropped before it got a runner; starting attempt ${next}/${MAX_RETRIES}."
           payload="$(jq -n \
             --arg ref "$DISPATCH_REF" \
             --arg retry "$next" \
