@@ -75,9 +75,23 @@ These have not run on a real hub yet:
 
 - the Fire TV typing fix (#635)
 - the Roku pictures (#616)
-- held steps after the hub starts (#634)
+- held steps inside sequences after the hub starts (#634)
 
-HUB CHECK: to be filled in at the cut
+## What was checked on a real hub
+
+On a real 64 MB hub, the rc5 hub software installed over rc4 without downloading Dropbear, and the hub restarted cleanly.
+
+On a real 64 MB hub, the web app, the activity list and the engine came back after the restart, with no new errors in the hub log.
+
+On a real 64 MB hub, the installer gave the expected answer with flash nearly full, memory nearly full, a leftover Extender package and a leftover Harmony-NG link. Two clean updates, one from the installer script and one from the desktop app, both finished.
+
+On a real 64 MB hub, a held start step (Mute held for 1.5 seconds on an IR amplifier) held for 1.4 seconds right after a restart, with no save first. It sent 32 IR frames, where a tap sends one.
+
+On a real 64 MB hub, saving an activity with a change took 40 to 65 seconds on the Setup, Buttons and JSON tabs of the editor.
+
+On a real Harmony 950 and hub, starting and stopping an activity from the remote, long presses on an IR key and on a Bluetooth key, the + and - keys, and syncing the remote all worked. The Companion was not tested.
+
+Not run on a real hub. A held step inside a sequence after a restart.
 
 ## How to update
 
