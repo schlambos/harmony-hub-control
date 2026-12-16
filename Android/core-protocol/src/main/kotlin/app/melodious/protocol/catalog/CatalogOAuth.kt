@@ -206,7 +206,7 @@ internal fun rejectedMessage(what: String, status: Int, browserHint: Boolean = f
 // next (#607). Say it is on Logitech's side or the account's instead.
 internal fun refusedAfterBrowserMessage(status: Int): String =
     "Logitech refused the sign-in; this is on Logitech's side or your account. " +
-        "Check you can sign in at https://accounts.logi.com, then try again later (HTTP $status)"
+        "Check you can sign in at https://www.logitech.com/my-account, then try again later (HTTP $status)"
 
 suspend fun oauthExchange(
     http: CatalogHttp,

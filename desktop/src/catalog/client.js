@@ -308,7 +308,7 @@ function rejectedMessage(what, status) {
 function refusedAfterBrowserMessage(status) {
   return (
     "Logitech refused the sign-in; this is on Logitech's side or your account. " +
-    `Check you can sign in at https://accounts.logi.com, then try again later (HTTP ${status})`
+    `Check you can sign in at https://www.logitech.com/my-account, then try again later (HTTP ${status})`
   );
 }
 
