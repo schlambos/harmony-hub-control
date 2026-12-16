@@ -41,7 +41,7 @@ hub zip no longer contains Dropbear, so desktop apps older than rc4 refuse it.
 ### The hub staying up
 
 - A save waits at most 8 seconds for the activity engine before answering, down
-  from 25. Saves are faster, but still take 20 to 40 seconds on a busy hub
+  from 25. Saves are faster, but can still take about a minute
   (#625; #560 reported by @Gazoonky).
 
 ### Favourites
@@ -75,9 +75,23 @@ These have not run on a real hub yet:
 
 - the Fire TV typing fix (#635)
 - the Roku pictures (#616)
-- held steps after the hub starts (#634)
+- held steps inside sequences after the hub starts (#634)
 
-HUB CHECK: to be filled in at the cut
+## What was checked on a real hub
+
+Checked on a real 64 MB hub with a Harmony 950:
+
+- The update installed over rc4 without downloading Dropbear, and the hub came
+  back after the restart with no new errors.
+- The installer gave the right answer with flash nearly full, memory nearly
+  full and leftover files from other setups. Clean updates from the installer
+  script and from the desktop app both finished.
+- A held start step held for 1.4 seconds right after a restart, with no save
+  first.
+- Saving an activity took 40 to 65 seconds.
+- Starting and stopping an activity from the remote, long presses over IR and
+  Bluetooth, the + and - keys, and syncing the remote all worked.
+- Not tested: the Companion, and a held step inside a sequence after a restart.
 
 ## How to update
 
@@ -127,3 +141,4 @@ To go back to 2.5.0, use **Reinstall / Repair Hub Software...** with
 
 Thanks to everyone who reported issues and tested fixes: @andrewjb, @Gazoonky,
 @kikendo, @KlausFindus, @nephster13, @vtraveller.
+
