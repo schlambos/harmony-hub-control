@@ -8303,6 +8303,8 @@ local function workerLoop()
       engineReload.gc()
     end
     if not engineReload.busy() then
+      local heldOk, heldErr = pcall(remoteMapRepair.activitySteps.bootReload)
+      reportLoopStep("heldBootReload", "codexactivity held-step boot reload failed:", heldOk, heldErr)
       local reloaded, reloadError = pcall(reloadRequestedResources)
       reportLoopStep("resourceReload", "codexactivity resource reload failed:", reloaded, reloadError)
       local hueOk, hueError = pcall(configReady.initializeHue)
@@ -11245,6 +11247,75 @@ function remoteMapRepair.activitySteps.sequenceActions(original)
       end
     end
     return actions
+  end
+end
+
+-- Held steps the engine parsed at boot, before the wrappers above were
+-- installed, never got their Duration, and an ActivityList-only reload
+-- (an activity save) leaves held sequence steps tapping until a map save.
+-- Once per boot, when a held step is on disk, ask for one ActivityList and
+-- MapList reload so the wrapped reader re-parses them with the hold.
+-- Copying each Duration onto the already-loaded actions instead would
+-- need the engine's account, which this plugin only learns from a config
+-- load after it starts -- the very reload that avoids.
+function remoteMapRepair.activitySteps.bootReload()
+  local steps = remoteMapRepair.activitySteps
+  if steps.bootChecked then
+    return
+  end
+  local aStatus, _, activities = resources.getResource("ActivityList")
+  local mStatus, _, maps = resources.getResource("MapList")
+  if tostring(aStatus or "") ~= "200" or tostring(mStatus or "") ~= "200" then
+    return
+  end
+  steps.bootChecked = true
+  local function hasHold(actions, typeName)
+    if type(actions) ~= "table" then
+      return false
+    end
+    for _, jaction in ipairs(actions) do
+      if type(jaction) == "table" and
+          string.find(tostring(jaction.__type or ""), typeName, 1, true) and
+          steps.holdDuration(jaction.Duration) ~= nil then
+        return true
+      end
+    end
+    return false
+  end
+  local held = false
+  if type(activities) == "table" and type(activities.Activities) == "table" then
+    for _, activity in ipairs(activities.Activities) do
+      if type(activity) == "table" and
+          (hasHold(activity.EnterActions, "CommandActivityAction") or
+           hasHold(activity.LeaveActions, "CommandActivityAction")) then
+        held = true
+        break
+      end
+    end
+  end
+  if not held and type(maps) == "table" and type(maps.ButtonMaps) == "table" then
+    for _, map in ipairs(maps.ButtonMaps) do
+      if type(map) == "table" and type(map.Sequences) == "table" then
+        for _, sequence in ipairs(map.Sequences) do
+          if type(sequence) == "table" and hasHold(sequence.Actions, "ButtonCommandAction") then
+            held = true
+            break
+          end
+        end
+      end
+      if held then
+        break
+      end
+    end
+  end
+  if held then
+    local asked = requestResourceReload("ActivityList")
+    asked = requestResourceReload("MapList") and asked
+    if asked then
+      log.notice("codexactivity: reloading activities and maps once for held steps loaded before this plugin started")
+    else
+      steps.bootChecked = nil
+    end
   end
 end
 
