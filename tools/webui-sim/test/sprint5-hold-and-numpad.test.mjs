@@ -740,10 +740,10 @@ describe("Discussion #584: a start or end step can use a device outside the acti
   });
 });
 
-/* Issue #621, kept in this file for its DOM harness: a start or end step's
+/* Kept in this file for its DOM harness: a start or end step's
    delay is stored in seconds (the engine multiplies it by 1000), and the
    advanced editor labelled it "ms". A command's hold is in ms and stays. */
-describe("Issue #621: the advanced editor shows a step's delay in seconds", () => {
+describe("the advanced editor shows a step's delay in seconds", () => {
   let env;
   beforeEach(() => { env = installDom(); });
   afterEach(() => { env?.restore(); });
