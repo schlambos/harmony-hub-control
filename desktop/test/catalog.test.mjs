@@ -457,7 +457,7 @@ test("ensureSession follows saved -> one silent refresh -> interactive sign-in o
         assert.equal(
           err.message,
           "Logitech refused the sign-in; this is on Logitech's side or your account. " +
-            "Check you can sign in at https://accounts.logi.com, then try again later (HTTP 401)"
+            "Check you can sign in at https://www.logitech.com/my-account, then try again later (HTTP 401)"
         );
         assert.ok(!err.message.includes("will run next"));
         assert.ok(!err.message.includes("bootstrap"));
@@ -507,6 +507,26 @@ test("a refused saved sign-in keeps the browser-sign-in-next hint, and a refused
         err.message,
         "Logitech rejected the renewal: HTTP 403 -- the saved sign-in may have expired; sign in again"
       );
+      return true;
+    }
+  );
+});
+
+test("a refused sign-in after the browser step points at Logitech's live account page (#607)", async () => {
+  // https://accounts.logi.com answers 404 (checked 2026-12-16); the account
+  // page that opens is https://www.logitech.com/my-account.
+  await assert.rejects(
+    () =>
+      harmonySignin(
+        { async post() { return { status: 403, payload: {} }; } },
+        { access_token: "fresh-acc", id_token: "fresh-id" },
+        { afterBrowserSignIn: true }
+      ),
+    (err) => {
+      assert.ok(
+        err.message.includes("sign in at https://www.logitech.com/my-account, then try again later (HTTP 403)")
+      );
+      assert.ok(!err.message.includes("accounts.logi.com"));
       return true;
     }
   );

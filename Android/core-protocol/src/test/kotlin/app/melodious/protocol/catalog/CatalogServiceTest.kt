@@ -136,7 +136,7 @@ class CatalogServiceTest {
         // it will run next (#607); it points at Logitech/the account instead.
         assertEquals(
             "Logitech refused the sign-in; this is on Logitech's side or your account. " +
-                "Check you can sign in at https://accounts.logi.com, then try again later (HTTP 403)",
+                "Check you can sign in at https://www.logitech.com/my-account, then try again later (HTTP 403)",
             error.message,
         )
         assertFalse(error.message!!.contains("will run next"))
@@ -180,6 +180,27 @@ class CatalogServiceTest {
             "Logitech rejected the renewal: HTTP 403 -- the saved sign-in may have expired; sign in again",
             renewalError.message,
         )
+    }
+
+    @Test
+    fun `a refused sign-in after the browser step points at Logitech's live account page`(): Unit = runBlocking {
+        // https://accounts.logi.com answers 404 (checked 2026-12-16); the
+        // account page that opens is https://www.logitech.com/my-account.
+        val error = assertThrows(CatalogError::class.java) {
+            runBlocking {
+                harmonySignin(
+                    FakeHttp(accepted = emptySet(), signinStatus = 403),
+                    CatalogTokens("fresh-acc", "fresh-id"),
+                    afterBrowserSignIn = true,
+                )
+            }
+        }
+        assertTrue(
+            error.message!!.contains(
+                "sign in at https://www.logitech.com/my-account, then try again later (HTTP 403)"
+            )
+        )
+        assertFalse(error.message!!.contains("accounts.logi.com"))
     }
 
     @Test
