@@ -19,4 +19,4 @@ d93d6e0f9ed79ae84affddda489801f3  codex_hal_ltcp
 ae43e73bdd9ca1054bfd277d1627438a  codex_portal
 bd1ec83e8ea73befe10ba132025d1452  codex_usbeth
 3f80ec6e41cf2f391cbec0bb153cc463  codex_webos
-03e37fa18d25a86ca8f287918e0da7e4  codex_webui
+266d5b115b9b7edd739afad197dd91ba  codex_webui
