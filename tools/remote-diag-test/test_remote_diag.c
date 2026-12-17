@@ -824,6 +824,7 @@ static void test_digest_verdicts(void) {
         "codexactivity: statedigest ltcp digest=absent replyCode=304\n",
         &s, RDIAG_CAP_DONE, &e, &v);
     CHECK(strcmp(v.code, RDIAG_V_ACCOUNT_CONFLICT) == 0, "sent differing digest then 304: %s (%s)", v.code, v.detail);
+    CHECK(has(v.detail, "Send hub account to remote"), "account conflict offers the explicit send: %s", v.detail);
     CHECK(e.digest_present && e.digest_unchanged, "both the sent digest and the later 304 are tracked");
 
     /* No body and no code: still never a conflict. */
@@ -887,6 +888,8 @@ static void test_request_parser(void) {
     CHECK(rdiag_parse_request("{\"action\":\"stop\"}", &action, &restart) == 0 && action == 2, "stop");
     CHECK(rdiag_parse_request("{\"action\":\"repair_hub_setup\",\"confirm\":true}", &action, &restart) == 0 && action == 3 && restart == 0, "repair_hub_setup");
     CHECK(rdiag_parse_request("{\"action\":\"repair_hub_setup\"}", &action, &restart) == 0 && action == 3, "repair_hub_setup without confirm still parses; the route refuses it");
+    CHECK(rdiag_parse_request("{\"action\":\"send_hub_account\",\"slot\":2,\"confirm\":true}", &action, &restart) == 0 && action == 4 && restart == 0, "send_hub_account");
+    CHECK(rdiag_parse_request("{\"action\":\"send_hub_account\",\"slot\":2}", &action, &restart) == 0 && action == 4, "send_hub_account without confirm still parses; the route refuses it");
     CHECK(rdiag_parse_request("{\"action\":\"repair\"}", &action, &restart) == -1, "a shortened repair action");
     CHECK(rdiag_parse_request("{\"action\":\"restart\"}", &action, &restart) == -1, "an unknown action");
     CHECK(rdiag_parse_request("{\"action\":3}", &action, &restart) == -1, "a number action");

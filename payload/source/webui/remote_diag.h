@@ -238,9 +238,11 @@ void rdiag_classify(const struct rdiag_static *s, const struct rdiag_events *e,
 void rdiag_diagnose_text(const char *capture, const struct rdiag_static *s,
         int capture_state, struct rdiag_events *e, struct rdiag_verdict *v);
 
-/* The requests this route takes: {"action":"start"|"stop","restart":bool} and
-   {"action":"repair_hub_setup","confirm":true}.
-   0 and *action set to 1 (start), 2 (stop) or 3 (repair_hub_setup), else -1. */
+/* The requests this route takes: {"action":"start"|"stop","restart":bool},
+   {"action":"repair_hub_setup","confirm":true} and
+   {"action":"send_hub_account","slot":N,"confirm":true}.
+   0 and *action set to 1 (start), 2 (stop), 3 (repair_hub_setup) or
+   4 (send_hub_account), else -1. */
 int rdiag_parse_request(const char *body, int *action, int *restart);
 
 #endif /* WEBUI_REMOTE_DIAG_H */
