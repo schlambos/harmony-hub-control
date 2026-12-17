@@ -40,16 +40,6 @@ hub zip no longer contains Dropbear, so desktop apps older than rc4 refuse it.
    web UI tests, and a real 64 MB hub loaded diagnostics and refused an
    unconfirmed send, with a real screen remote still untested (#656).
 
-## Known to be untested on a real hub
-
-These have not run on a real hub yet:
-
-- the Setup Wizard on a hub that isn't rooted yet (#647)
-- the command-line LAN root on a real unrooted hub (#654)
-- the VPN client range with the cloud blocker on (#648)
-- provider-lineup PVR favourites on a real PVR (#655)
-- sending the hub account to a real screen remote (#656)
-
 ## How to update
 
 Your devices, activities, buttons and settings are kept. Back up your hub first.
@@ -78,5 +68,6 @@ instead. It needs internet once to fetch Dropbear, or you can give it a local
 
 To go back to 2.5.0, use **Reinstall / Repair Hub Software...** with
 `melodious-hub-2.5.0.zip`, then restore your backup.
+
 
 
