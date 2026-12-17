@@ -90,8 +90,7 @@ On a virtual hub:
   log to 32,601 bytes in 18 seconds with 368 KB peak memory while the engine
   stayed running, and the installer trimmed a refilled 7,192,576-byte log to
   32,655 bytes on its first command.
-- The full multi-state installer matrix and the full screen-remote setup
-  matrix were not run.
+- The longer installer and screen-remote test runs were not run.
 
 ## How to update
 
@@ -121,3 +120,4 @@ instead. It needs internet once to fetch Dropbear, or you can give it a local
 
 To go back to 2.5.0, use **Reinstall / Repair Hub Software...** with
 `melodious-hub-2.5.0.zip`, then restore your backup.
+
