@@ -42,11 +42,13 @@ import {
   PAIRING_STEPS,
   RF_SLOTS,
   SCREEN_PROVISIONING_STEPS,
+  SEND_HUB_ACCOUNT_CONFIRM,
   SMART_CONTROL_EQUAD,
   buildRemoteActivityMapsMapList,
   diagnosticsCaptureStatus,
   diagnosticsChecks,
   diagnosticsDoctorLog,
+  diagnosticsScreenRemotes,
   diagnosticsVerdict,
   firstSyncGuidance,
   keyComparison,
@@ -106,6 +108,31 @@ function screenProvisioningCard() {
 const WINDOWS = [30, 60];
 const DEFAULT_WINDOW = 60;
 
+export function sendHubAccountConfirmation(remote) {
+  const name = remote?.name || remote?.short || "Screen remote";
+  return `${name} (slot ${Number(remote?.slot)}). ${SEND_HUB_ACCOUNT_CONFIRM}`;
+}
+
+export function diagnosticsAccountCard(snapshot, state, selectedSlot, status) {
+  const remotes = diagnosticsScreenRemotes(snapshot);
+  if (!remotes.length) return "";
+  const selected = remotes.some((r) => r.slot === Number(selectedSlot)) ? Number(selectedSlot) : remotes[0].slot;
+  const working = Boolean(state?.busy) && state.busy !== "loading";
+  const disabled = working || status?.running ? " disabled" : "";
+  const result = state?.accountResult;
+  const chooser = remotes.length > 1
+    ? `<label class="remotes-window">Remote <select data-diag="account-slot" data-diag-account-slot${disabled}>${remotes.map((r) =>
+        `<option value="${r.slot}"${r.slot === selected ? " selected" : ""}>${escapeHtml(r.name)} (slot ${r.slot})</option>`).join("")}</select></label>`
+    : `<p class="list-note">${escapeHtml(remotes[0].name)} (slot ${remotes[0].slot})</p>`;
+  return `<div class="remotes-diag-account" data-diag-account>
+      <p class="list-note">Send the hub's live account to one paired screen remote. No cradle is needed.</p>
+      ${chooser}
+      <div class="actions"><button type="button" class="btn btn-filled" data-diag="send-account" data-slot="${selected}"${disabled}>${state?.busy === "sending-account" ? "Sending hub account…" : "Send hub account to remote"}</button></div>
+      ${status?.running ? `<p class="list-note">Stop the check before sending the hub account.</p>` : ""}
+      ${result ? `<div class="notice ${result.ok ? "notice-ok" : "notice-error"}" role="${result.ok ? "status" : "alert"}" data-diag-account-result="${result.ok ? "ok" : "error"}">${escapeHtml(result.message)}</div>` : ""}
+    </div>`;
+}
+
 export function createRemotesView(section) {
   let remotes = undefined; // parsed rf.info; null when it couldn't be read
   let remotesBusy = false; // the hub says a pairing window is open
@@ -125,6 +152,7 @@ export function createRemotesView(section) {
   // A picture being framed: { image, name, zoom, panX, panY } until uploaded or cancelled.
   let framing = null;
   let drag = null; // { x, y } while the preview is dragged
+  let accountSlot = 0;
 
   section.innerHTML = `<div class="page" id="remotesRoot"></div>`;
   const root = section.querySelector("#remotesRoot");
@@ -149,6 +177,7 @@ export function createRemotesView(section) {
     api,
     pausePolling: hub.pausePolling,
     resumePolling: hub.resumePolling,
+    confirmSendHubAccount: confirmHubAccount,
     onChange: () => {
       renderDiagnostics();
       /* While a first sync is being watched, the pairing card's guidance
@@ -603,6 +632,8 @@ export function createRemotesView(section) {
     const verdict = diagnosticsVerdict(snap);
     const status = diagnosticsCaptureStatus(snap);
     const working = Boolean(diag.state.busy) && diag.state.busy !== "loading";
+    const accountRemotes = diagnosticsScreenRemotes(snap);
+    if (!accountRemotes.some((r) => r.slot === accountSlot)) accountSlot = accountRemotes[0]?.slot || 0;
     const rows = diagnosticsChecks(snap).map((r) => `<li class="remotes-diag-row remotes-diag-${r.tone}">
         <span class="remotes-diag-label">${escapeHtml(r.label)}</span>
         <span class="remotes-diag-value">${ROW_MARK[r.tone] ? `<b>${ROW_MARK[r.tone]}</b> ` : ""}${escapeHtml(r.value)}</span>
@@ -623,7 +654,7 @@ export function createRemotesView(section) {
         <ul class="remotes-diag-steps" data-diag-doctor>${doctorLog.map((l) => `<li>${escapeHtml(l)}</li>`).join("")}</ul>
         <p class="list-note">Each repair kept a copy of the file it changed on the hub.</p>`
       : "";
-    return `${verdictBox}${repairCard(verdict, status, working)}
+    return `${verdictBox}${repairCard(verdict, status, working)}${diagnosticsAccountCard(snap, diag.state, accountSlot, status)}
       <ul class="remotes-diag-rows" aria-label="Hub checks">${rows}</ul>
       ${doctorBox}
       <p class="remotes-diag-lead">To run the check</p>
@@ -714,10 +745,28 @@ export function createRemotesView(section) {
     if (ok) await diag.repair();
   }
 
+  async function confirmHubAccount(slot) {
+    const remote = diagnosticsScreenRemotes(diag.state.snapshot).find((r) => r.slot === Number(slot));
+    if (!remote || diag.running()) return false;
+    return confirmDialog({
+      title: "Send hub account to remote?",
+      text: sendHubAccountConfirmation(remote),
+      confirmLabel: "Send hub account",
+      destructive: true,
+    });
+  }
+
+  diagHost.addEventListener("change", (event) => {
+    if (event.target.matches("select[data-diag-account-slot]")) accountSlot = Number(event.target.value) || accountSlot;
+  });
+
   diagHost.addEventListener("click", (event) => {
     const act = event.target.closest("[data-diag]")?.dataset.diag;
     if (act === "repair") repairHub();
-    else if (act === "start") diag.start();
+    else if (act === "send-account") {
+      const selected = diagBody.querySelector("select[data-diag-account-slot]")?.value;
+      diag.sendHubAccount(Number(selected || event.target.closest("[data-diag]")?.dataset.slot));
+    } else if (act === "start") diag.start();
     else if (act === "restart") diag.start({ restart: true });
     else if (act === "stop") diag.stop();
     else if (act === "refresh") diag.load();

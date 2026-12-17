@@ -1813,9 +1813,10 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/remotes/diagnostics" -Method Post `
   is open the slot table is not read (`pairingOpen`), and while a capture runs
   it is skipped too (`"skipped":true`), because every `rf.info` writes lines
   into the log being followed.
-- `POST` takes JSON only (`{"action":"start"}`, `{"action":"stop"}` or
-  `{"action":"repair_hub_setup","confirm":true}`) and the same Origin rule as the
-  other writes. `start` with a capture running answers
+- `POST` takes JSON only (`{"action":"start"}`, `{"action":"stop"}`,
+  `{"action":"repair_hub_setup","confirm":true}` or
+  `{"action":"send_hub_account","slot":N,"confirm":true}`) and the same Origin
+  rule as the other writes. `start` with a capture running answers
   `"alreadyRunning":true` and changes nothing; `"restart":true` stops the
   running capture cleanly and starts over, replacing the file.
 - `repair_hub_setup` (#278) is for a hub that Logitech's cloud activated in
@@ -1838,6 +1839,33 @@ Invoke-RestMethod "http://<hub-ip>:8080/api/remotes/diagnostics" -Method Post `
   start the setup is seeded, as on a blank hub. The hub also does this on its
   own at boot (`netservicestarter.lua`, `codex hub setup: mode 2 changed to 3`
   in the log) and restarts once; after it the mode is 3, so it can't repeat.
+- `send_hub_account` is the explicit, no-cradle path for Account Conflict.
+  `slot` must be a JSON integer from 1 to 6 naming a remote with a screen
+  (`EquadID` 16417) in the current `rf.info` table, and `confirm` must be the
+  JSON `true`. Missing confirmation, a bad or unpaired slot, a remote without a
+  screen, an unreadable table, a pairing window or a running capture refuses
+  the action without sending account data. The answer identifies the action
+  and has `"sent":false`.
+- The hub first asks its engine for `setup.account?getProvisionInfo` with `{}`.
+  It refuses an unsuccessful answer, a mode other than the number 3, or a
+  missing/ambiguous `accountId` or `activeRemoteId`. For an acceptable answer it
+  makes one direct in-process hal LTCP call to the selected slot only:
+  `hot.1N.setup.account?provision`, where `N` is the slot (slot 2 therefore uses
+  `hot.12.setup.account?provision`). Its data is
+  `{"provisionInfo":<the live data object>}`, with every live field preserved,
+  `mode` changed to the number 4 and `errorCode` omitted, matching the remote's
+  `autoProvisionFromHub`. Direct hal is used because the engine's stock
+  forwarding whitelist does not include this `setup.account` command; no
+  Logitech runtime file is patched.
+- A success requires both the transport reply code and the remote handler's
+  `data.errorCode` to be 200. A transport failure, timeout, refusal or malformed
+  reply answers `ok:false`, `sent:false` and a plain error; it never claims the
+  account was sent. Success answers `ok:true`, `sent:true`, the slot and a
+  message. The stock handler saves mode 4 and broadcasts its provision event;
+  if the conflict screen remains, the message tells the user to restart the
+  remote with a 15-second Off hold. The hub never reboots the remote
+  automatically. Account ids, email addresses, tokens, full provision data and
+  raw engine/remote replies are never logged or returned by this route.
 - The capture is one process that follows `logread -f` (it skips everything
   already in the log when it starts, found by a marker line it writes), keeps
   only lines about a remote's setup (`getProvisionInfo`, `statedigest`,

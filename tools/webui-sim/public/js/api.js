@@ -247,6 +247,15 @@ export function repairHubSetup() {
   });
 }
 
+// Send the hub's live account only after the diagnostics card's explicit
+// confirmation. The hub answers with a status message, never account data.
+export function sendHubAccount({ slot, confirm = false } = {}) {
+  return request("/api/remotes/diagnostics", {
+    method: "POST",
+    body: { action: "send_hub_account", slot: Number(slot), confirm: confirm === true },
+  });
+}
+
 // Open the hub's pairing window and wait for it to close (up to `seconds`
 // plus a little). Answers with the slot table from before and after.
 export function pairRemote({ seconds }) {

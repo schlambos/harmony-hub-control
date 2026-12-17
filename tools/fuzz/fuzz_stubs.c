@@ -7,6 +7,7 @@
 #include "engine.h"
 #include "html_legacy.h"
 #include "http.h"
+#include "hub_ltcp.h"
 #include "io.h"
 #include "json.h"
 #include "proc.h"
@@ -67,6 +68,12 @@ FUZZ_WEAK int run_hal_json(const char *cmd_name, const char *params_json, int ti
 FUZZ_WEAK int run_hal_json_binary_sequence(const char *cmd_name, const char *params_json, const char *sequence, int timeout, int gap_ms, char *out, size_t outlen) {
     (void)cmd_name; (void)params_json; (void)sequence; (void)timeout; (void)gap_ms;
     if (out && outlen) out[0] = 0; return -1;
+}
+FUZZ_WEAK int hub_ltcp_once(const char *cmd, const char *data, int timeout,
+        const char *payload_hex, char *response, size_t response_len, int bin_hex, long long deadline_ms) {
+    (void)cmd; (void)data; (void)timeout; (void)payload_hex; (void)bin_hex; (void)deadline_ms;
+    if (response && response_len) response[0] = 0;
+    return HUB_LTCP_CONNECT_FAILED;
 }
 FUZZ_WEAK int file_md5(const char *path, char *out, size_t outlen) {
     (void)path; if (out && outlen) out[0] = 0; return -1;
