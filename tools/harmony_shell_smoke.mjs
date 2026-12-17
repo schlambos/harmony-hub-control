@@ -21,13 +21,14 @@
  *   - no alternate automatic network primitives (sendBeacon/XHR/EventSource/
  *     WebSocket/external dynamic import) in production shell JS
  *   - no routable /sim/ URL in the production bundle (sim-only API)
- *   - vendor editor is NOT copied into the shell bundle or its header;
- *     it stays lazy-loaded from the existing /assets/activity-ui.* routes
+ *   - the advanced editor is bundled in; the old vendor editor is neither
+ *     bundled nor loaded (its /assets/activity-ui.* routes serve the legacy
+ *     form-result page only)
  *   - the shell carries no remote photo: no JPEG bytes, no base64 seam, no
  *     REMOTE_SKIN_SRC; codex_webui.c serves harmony_index whole and only the
  *     legacy page still embeds REMOTE_SKIN_JPG_B64
  *   - generated C arrays exist and are non-empty
- *   - tools/webui-sim/public/vendor/* stay byte-identical to payload/web/*
+ *   - payload/web/activity-ui.* stay for the legacy page; public/vendor/ is gone
  *   - packaging is deterministic (two runs produce identical bytes)
  *
  * Run:  node tools/harmony_shell_smoke.mjs
@@ -1296,18 +1297,17 @@ check("IR lab: lab danger guard remains in factory scope for route teardown",
   !labView.includes("const labGuard = dangerGuard(labClearBtn, {") &&
   /hide\(\)\s*\{[^}]*labGuard\?\.disarm\(\)/.test(labView));
 
-/* -- vendor editor dedup --------------------------------------------------- */
+/* -- advanced editor: in the bundle, no vendor editor --------------------- */
 
-check("shell.js: lazy-loads vendor editor from absolute /assets/activity-ui.js",
-  shellJs.includes("/assets/activity-ui.js"));
-check("shell.js: lazy-loads vendor stylesheet from absolute /assets/activity-ui.css",
-  shellJs.includes("/assets/activity-ui.css"));
-check("shell.js: vendor source NOT bundled in",
+check("shell.js: the advanced editor is bundled in (one IIFE, no second asset)",
+  shellJs.includes("Fix and save") && shellJs.includes("Fix the JSON on the Expert tab first"));
+check("shell.js: the old vendor editor is gone and nothing loads it",
+  !shellJs.includes("/assets/activity-ui.js") && !shellJs.includes("/assets/activity-ui.css") &&
   !shellJs.includes("__HARMONY_ACTIVITY_TEST__") && !shellJs.includes("pruneActionlessButtons"));
-check("harmony_shell_assets.h: no duplicate vendor arrays",
+check("harmony_shell_assets.h: no vendor arrays",
   !header.includes("activity_ui_js") && !header.includes("activity_ui_css"));
 const vendorRoutes = webuiC.match(/strcmp\(req\.path, "\/assets\/activity-ui\.(?:js|css)"\)/g) ?? [];
-check("codex_webui.c: exactly one route each for /assets/activity-ui.js and .css",
+check("codex_webui.c: /assets/activity-ui.js and .css stay, for the legacy form-result page only",
   vendorRoutes.length === 2, `found ${vendorRoutes.length}`);
 
 /* -- one whole page, no JPEG anywhere ------------------------------------- */
@@ -1405,16 +1405,18 @@ check("webui/main.c: routes /assets/harmony-shell.js",
 check("shell.css: design tokens present", shellCss.includes("--canvas") && shellCss.includes("--primary"));
 check("shell.css: no photo remote styles", !shellCss.includes(".ir-remote-skin") && !shellCss.includes(".remote-hotspot"));
 check("shell.css: wizard styles present", shellCss.includes(".wiz-progress"));
-check("shell.css: activity-overrides baked in", shellCss.includes("#view-activities .activity-hero"));
+check("shell.css: advanced-editor.css baked in", shellCss.includes(".ae-bar"));
+check("shell.css: no vendor-editor overrides left", !shellCss.includes(".activity-hero"));
 
-/* -- vendor sources untouched and still identical --------------------------- */
+/* -- the legacy page keeps its own copy of the old editor ------------------- */
 
-check("vendor activity-ui.js identical between webui-sim and payload/web",
-  sha256("./webui-sim/public/vendor/activity-ui.js") === sha256("../payload/web/activity-ui.js"));
-check("vendor activity-ui.css identical between webui-sim and payload/web",
-  sha256("./webui-sim/public/vendor/activity-ui.css") === sha256("../payload/web/activity-ui.css"));
-check("payload/source/activity_ui_assets.h still carries the vendor arrays",
+check("payload/web/activity-ui.* stay for the legacy form-result page (html_legacy.c)",
+  fs.existsSync(at("../payload/web/activity-ui.js")) && fs.existsSync(at("../payload/web/activity-ui.css")) &&
+  read("../payload/source/webui/html_legacy.c").includes("/assets/activity-ui.js"));
+check("payload/source/activity_ui_assets.h still carries the legacy page's arrays",
   read("../payload/source/activity_ui_assets.h").includes("activity_ui_js"));
+check("tools/webui-sim/public/vendor/ is gone: the shell has no vendor editor",
+  !fs.existsSync(at("./webui-sim/public/vendor/activity-ui.js")));
 
 /* --------------------------------------------------------------------------- */
 

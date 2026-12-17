@@ -76,6 +76,14 @@ STOCK_FIRMWARE = {
 # 1.13 list is on main; 3.0 needs none of it).
 DENYLIST = set("curl fgrep".split())
 
+# Options the stock BusyBox 1.13 grep rejects ("invalid option"), probed on
+# the 2.6.31 hub VM (stock rootfs): -E, -x, -w, -A, -B and -C. hub_update.sh
+# used `grep -Fxq` for the held-open check, which then failed on every hub.
+# On 3.0 only hub_update.sh still runs on the stock BusyBox, before the hub
+# has migrated, so only it is held to this list (STOCK_HUB_SCRIPTS).
+STOCK_GREP_MISSING = set("ExwABC")
+STOCK_HUB_SCRIPTS = {"hub_update.sh"}
+
 SHELL_KEYWORDS = {
     "if", "then", "else", "elif", "fi", "while", "until", "do", "done",
     "for", "case", "esac", "in", "{", "}", "!", "time", "function",
@@ -436,7 +444,8 @@ def command_tokens(words: list[str], table: dict[str, str]) -> tuple[int, list[s
     return None
 
 
-def check_shell_text(label: str, text: str, allowed: set[str], findings: list[str]) -> None:
+def check_shell_text(label: str, text: str, allowed: set[str], findings: list[str],
+                     stock_grep: bool = False) -> None:
     table = assignments(text)
     functions = defined_functions(text)
     for lineno, words in segments(text):
@@ -466,6 +475,16 @@ def check_shell_text(label: str, text: str, allowed: set[str], findings: list[st
             if base not in allowed and base not in BUSYBOX_APPLETS:
                 findings.append(f"{label}:{lineno}: `{word}` is not on a 3.0 hub")
             continue
+        if stock_grep and word == "grep":
+            for opt in rest:
+                if not opt.startswith("-") or opt == "-" or "$" in opt:
+                    continue
+                if opt.startswith("--"):
+                    continue
+                bad = sorted(set(opt[1:]) & STOCK_GREP_MISSING)
+                if bad:
+                    findings.append(f"{label}:{lineno}: `grep {opt}`: the stock grep has no -{', -'.join(bad)}")
+                    break
         if word not in allowed and word not in BUSYBOX_APPLETS:
             findings.append(
                 f"{label}:{lineno}: `{word}` is not a BusyBox 1.37 applet, ash builtin, payload or stock-firmware command")
@@ -539,7 +558,8 @@ def main(argv: list[str]) -> int:
     allowed = BUSYBOX_APPLETS | ASH_BUILTINS | payload_basenames() | STOCK_FIRMWARE
     for target in argv[1:] or SHELL_TARGETS:
         p = Path(target)
-        check_shell_text(str(p), p.read_text(encoding="utf-8", errors="replace"), allowed, findings)
+        check_shell_text(str(p), p.read_text(encoding="utf-8", errors="replace"), allowed, findings,
+                         stock_grep=p.name in STOCK_HUB_SCRIPTS)
     for path in INSTALLER_TARGETS:
         if not path.exists():
             continue

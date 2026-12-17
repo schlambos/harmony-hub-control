@@ -17,6 +17,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     (void)json_text_matches(text, mid, text + mid, size - mid);
     (void)json_semantically_matches(text, mid, text + mid, size - mid);
     (void)json_semantically_matches(text, size, text, size);
+    {
+        struct semantic_json_hash h1, h2;
+        (void)semantic_json_hash_mem(text, mid, &h1);
+        (void)semantic_json_hash_mem(text + mid, size - mid, &h2);
+    }
 
     err[0] = 0;
     (void)fuzz_parse_restrictions(text, size, 0, err, sizeof(err));

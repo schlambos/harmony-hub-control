@@ -695,7 +695,7 @@ do
   end })
   local map = deviceMap(refreshed)
   local sleep = buttonFor(map, "Sleep")
-  check(#refreshed.saves == 1 and refreshed.reloads[2] == "MapList" and
+  check(#refreshed.saves == 1 and refreshed.reloads[#refreshed.reloads] == "MapList" and
       encodeJson(buttonFor(map, "Menu")) == encodeJson(menu) and not buttonFor(map, "DVR") and
       sleep and sleep.MenuItem.IndexInMenu == 1 and sleep.ButtonAction["FunctionId-"] == 37,
     "C IR-save reload runs refresh repair and keeps both overrides while re-deriving soft buttons")

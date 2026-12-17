@@ -161,6 +161,9 @@ local function loadEnv(opts)
       save = noop,
     },
   }
+  if opts.contentVersion ~= nil then
+    env.digest.contentVersion = opts.contentVersion
+  end
   env.digest.saveStateDigest = function()
     env.digestSaves = env.digestSaves + 1
   end
@@ -210,6 +213,10 @@ local function loadEnv(opts)
     rawset(s, "uuid", function() return "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" end)
     rawset(s, "loadDataFile", function(name, folder) return env.files["/data/" .. folder .. "/" .. name] end)
     rawset(s, "fileExists", function(name, folder) return env.files["/data/" .. folder .. "/" .. name] ~= nil end)
+    rawset(s, "saveDataFile", function(name, data, folder)
+      env.files["/data/" .. folder .. "/" .. name] = data
+      env.dataSaves = (env.dataSaves or 0) + 1
+    end)
     return s
   end
   package.preload["json"] = function() return { encode = encode, decode = decodeJson, null = {} } end
@@ -724,6 +731,356 @@ end
 
 check("missing stock functions: no hook is installed",
   fresh.engine.processMessage == nil and fresh.resources.updateSetUpSession == nil)
+
+-- #525: a remote handed the current digest (200) that never ends a sync and
+-- then checks in presenting that same version would be told 304 forever.
+-- The hook advances the digest first, so stock answers 200 again; ending a
+-- sync, a non-ltcp check, or the blocker being off must not advance it.
+local retryHolder = {}
+local function stockDigestProcessMessage(message)
+  if message.cmd == "connect.statedigest?get" then
+    local current = message.params and tonumber(message.params.current_version)
+    if current ~= nil and current == tonumber(retryHolder.env.digest.stateVersion) then
+      return message.id, { data = { errorCode = "304" } }
+    end
+    return message.id, { data = { errorCode = "200", body = {
+      mode = 3, accountId = "1234567", isSetupComplete = true,
+      discoveryServer = "https://svcs.myharmony.com/Discovery/Discovery.svc",
+    } } }
+  end
+  return message.id, { data = { errorCode = "200", body = {} } }
+end
+
+local function digestRequest(current, transport, clientId)
+  local params = { current_version = current }
+  if clientId ~= nil then params.clientId = clientId end
+  return {
+    id = "retry-request", transport = transport or "ltcp",
+    cmd = "connect.statedigest?get", params = params,
+  }
+end
+
+local function syncEndRequest(clientId)
+  local params = {}
+  if clientId ~= nil then params.clientId = clientId end
+  return {
+    id = "retry-end", transport = "ltcp", cmd = "setup.sync?end", params = params,
+  }
+end
+
+-- Stock mode-4 sync pull (remote luaworks syncJuniperWithHub): one
+-- hot.1.proxy.resource?get per resource after the 200 digest; content
+-- images arrive the same way with a content-image:// uri.
+local function fetchRequest(uri, clientId)
+  local params = { uri = uri }
+  if clientId ~= nil then params.clientId = clientId end
+  return {
+    id = "retry-fetch", transport = "ltcp", cmd = "proxy.resource?get", params = params,
+  }
+end
+
+-- Mirror Melodious bumpRevision (codexactivity.lua): a real change bumps
+-- config+state always, content only for a content change, then saves.
+local function simulateRealChange(env, contentChanged)
+  env.digest.configVersion = (tonumber(env.digest.configVersion) or 0) + 1
+  if contentChanged then
+    env.digest.contentVersion = (tonumber(env.digest.contentVersion) or 0) + 1
+  end
+  env.digest.stateVersion = (tonumber(env.digest.stateVersion) or 0) + 1
+  env.digest:saveStateDigest()
+end
+
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local retry = retryHolder.env
+local _, reply = retry.engine.processMessage(digestRequest(54))
+check("#525: a stale version is handed the digest without advancing it",
+  reply.data.errorCode == "200" and retry.digest.stateVersion == 55 and retry.digestSaves == 0)
+
+retry.logs = {}
+local _, retryReply = retry.engine.processMessage(digestRequest(55))
+check("#525: checking in with the handed version and no ended sync advances the digest",
+  retryReply.data.errorCode == "200" and retry.digest.stateVersion == 56 and
+  retry.digest.configVersion == 56 and retry.digest.contentVersion == 1 and retry.digestSaves == 1,
+  "stateVersion=" .. tostring(retry.digest.stateVersion) .. " saves=" .. retry.digestSaves)
+check("#525: the advance is logged",
+  table.concat(retry.logs, "\n"):find("never ended its sync", 1, true) ~= nil,
+  table.concat(retry.logs, "\n"))
+
+retry.engine.processMessage({
+  id = "retry-end", transport = "ltcp", cmd = "setup.sync?end", params = {},
+})
+local _, afterEndReply = retry.engine.processMessage(digestRequest(56))
+check("#525: ending a sync clears the debt, so the current version answers 304",
+  afterEndReply.data.errorCode == "304" and retry.digest.stateVersion == 56 and retry.digestSaves == 1)
+local _, againReply = retry.engine.processMessage(digestRequest(56))
+check("#525: a 304 with nothing outstanding advances nothing",
+  againReply.data.errorCode == "304" and retry.digest.stateVersion == 56 and retry.digestSaves == 1)
+
+retry.engine.processMessage(digestRequest(999, "websocket"))
+local _, afterWsReply = retry.engine.processMessage(digestRequest(56))
+check("#525: a websocket digest answer does not leave a debt",
+  afterWsReply.data.errorCode == "304" and retry.digest.stateVersion == 56 and retry.digestSaves == 1)
+
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "0", isSetupComplete = true })
+local retryOff = retryHolder.env
+retryOff.engine.processMessage(digestRequest(54))
+local _, offReply = retryOff.engine.processMessage(digestRequest(55))
+check("#525: with the blocker off the digest is never advanced",
+  offReply.data.errorCode == "304" and retryOff.digest.stateVersion == 55 and retryOff.digestSaves == 0)
+
+-- #525 re-offer loop (rc4): stock Elite/950 (hops) resync sends
+-- setup.sync?end only for a "setup" sync, never for manual/auto/wake syncs,
+-- so a pending flag cleared only by setup.sync?end sticks in normal use.
+-- The re-offer must fire at most once per real change: the 200 caused by
+-- our own advance must not arm another re-offer.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local loopEnv = retryHolder.env
+loopEnv.engine.processMessage(digestRequest(54))
+local _, loopRetryReply = loopEnv.engine.processMessage(digestRequest(55))
+check("#525 loop: first check-in with the handed version re-offers once",
+  loopRetryReply.data.errorCode == "200" and loopEnv.digest.stateVersion == 56 and loopEnv.digestSaves == 1,
+  "stateVersion=" .. tostring(loopEnv.digest.stateVersion) .. " saves=" .. loopEnv.digestSaves)
+local _, loopNextReply = loopEnv.engine.processMessage(digestRequest(56))
+check("#525 loop: our own retry 200 does not arm another re-offer (next check is 304)",
+  loopNextReply.data.errorCode == "304" and loopEnv.digest.stateVersion == 56 and loopEnv.digestSaves == 1,
+  "code=" .. tostring(loopNextReply.data.errorCode) .. " stateVersion=" .. tostring(loopEnv.digest.stateVersion))
+local _, loopAgainReply = loopEnv.engine.processMessage(digestRequest(56))
+check("#525 loop: presenting the re-offered version again stays 304",
+  loopAgainReply.data.errorCode == "304" and loopEnv.digest.stateVersion == 56 and loopEnv.digestSaves == 1)
+
+-- A new real change after a re-offer allows one more re-offer; an
+-- activity-only change (bumpRevision without contentChanged) must not
+-- move contentVersion on the retry, so no image re-fetch is forced.
+simulateRealChange(loopEnv, false)
+local _, loopNewReply = loopEnv.engine.processMessage(digestRequest(56))
+check("#525 loop: a new real change is handed out at the new version",
+  loopNewReply.data.errorCode == "200" and loopEnv.digest.stateVersion == 57 and loopEnv.digestSaves == 2,
+  "stateVersion=" .. tostring(loopEnv.digest.stateVersion) .. " saves=" .. loopEnv.digestSaves)
+local _, loopNewRetryReply = loopEnv.engine.processMessage(digestRequest(57))
+check("#525 loop: activity-only re-offer leaves contentVersion alone",
+  loopNewRetryReply.data.errorCode == "200" and loopEnv.digest.stateVersion == 58 and
+  loopEnv.digest.contentVersion == 1 and loopEnv.digestSaves == 3,
+  "contentVersion=" .. tostring(loopEnv.digest.contentVersion) .. " saves=" .. loopEnv.digestSaves)
+local _, loopNewNextReply = loopEnv.engine.processMessage(digestRequest(58))
+check("#525 loop: the activity-only re-offer is also exactly once",
+  loopNewNextReply.data.errorCode == "304" and loopEnv.digest.stateVersion == 58 and loopEnv.digestSaves == 3)
+
+-- Setup path kept separate: a "setup" sync does send setup.sync?end
+-- (hops/resync.lua configSyncCallback), and that still consumes the offer.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local endedEnv = retryHolder.env
+endedEnv.engine.processMessage(digestRequest(54))
+endedEnv.engine.processMessage(syncEndRequest())
+local _, endedReply = endedEnv.engine.processMessage(digestRequest(55))
+check("#525 loop: a setup sync that ended is never re-offered",
+  endedReply.data.errorCode == "304" and endedEnv.digest.stateVersion == 55 and endedEnv.digestSaves == 0)
+local _, endedAgainReply = endedEnv.engine.processMessage(digestRequest(55))
+check("#525 loop: still 304 on the next check after a setup sync ended",
+  endedAgainReply.data.errorCode == "304" and endedEnv.digest.stateVersion == 55 and endedEnv.digestSaves == 0)
+
+-- A content change re-offer does bump contentVersion (images changed).
+retryHolder.env = loadEnv({
+  stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true, contentVersion = 10,
+})
+local contentEnv = retryHolder.env
+contentEnv.engine.processMessage(digestRequest(54))
+contentEnv.engine.processMessage(syncEndRequest())
+simulateRealChange(contentEnv, true)
+local _, contentHandReply = contentEnv.engine.processMessage(digestRequest(55))
+check("#525 loop: a content change is handed out at the new version",
+  contentHandReply.data.errorCode == "200" and contentEnv.digest.stateVersion == 56 and
+  contentEnv.digest.contentVersion == 11,
+  "contentVersion=" .. tostring(contentEnv.digest.contentVersion))
+local _, contentRetryReply = contentEnv.engine.processMessage(digestRequest(56))
+check("#525 loop: a content-change re-offer bumps contentVersion",
+  contentRetryReply.data.errorCode == "200" and contentEnv.digest.stateVersion == 57 and
+  contentEnv.digest.contentVersion == 12,
+  "contentVersion=" .. tostring(contentEnv.digest.contentVersion))
+local _, contentNextReply = contentEnv.engine.processMessage(digestRequest(57))
+check("#525 loop: the content re-offer is also exactly once",
+  contentNextReply.data.errorCode == "304" and contentEnv.digest.stateVersion == 57)
+
+-- Two remotes identified by the ltcp params.clientId the connector stamps
+-- on each connection: one stuck (never fetches), one healthy (pulls its
+-- resources after the 200, as a manual/auto sync does, with no
+-- setup.sync?end). The healthy remote's fetches must not clear the stuck
+-- remote's debt.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local twoEnv = retryHolder.env
+twoEnv.engine.processMessage(digestRequest(54, "ltcp", "aaaa"))
+twoEnv.engine.processMessage(digestRequest(54, "ltcp", "bbbb"))
+twoEnv.engine.processMessage(fetchRequest("harmony://Account/1234567/ActivityList", "bbbb"))
+twoEnv.engine.processMessage(fetchRequest("harmony://Account/1234567/MapList?excludeFunctionMaps=true", "bbbb"))
+local _, healthyReply = twoEnv.engine.processMessage(digestRequest(55, "ltcp", "bbbb"))
+check("#525 healthy: the healthy remote that fetched is not re-offered",
+  healthyReply.data.errorCode == "304" and twoEnv.digest.stateVersion == 55 and twoEnv.digestSaves == 0)
+local _, stuckReply = twoEnv.engine.processMessage(digestRequest(55, "ltcp", "aaaa"))
+check("#525 loop: the stuck remote still gets its one re-offer",
+  stuckReply.data.errorCode == "200" and twoEnv.digest.stateVersion == 56 and twoEnv.digestSaves == 1,
+  "code=" .. tostring(stuckReply.data.errorCode) .. " stateVersion=" .. tostring(twoEnv.digest.stateVersion))
+local _, stuckNextReply = twoEnv.engine.processMessage(digestRequest(56, "ltcp", "aaaa"))
+check("#525 loop: the stuck remote is re-offered exactly once",
+  stuckNextReply.data.errorCode == "304" and twoEnv.digest.stateVersion == 56 and twoEnv.digestSaves == 1)
+
+-- A reconnect gets a fresh clientId, so the once-per-change global record
+-- of the handed version still allows exactly one re-offer.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local reconnEnv = retryHolder.env
+reconnEnv.engine.processMessage(digestRequest(54, "ltcp", "aaaa"))
+local _, reconnReply = reconnEnv.engine.processMessage(digestRequest(55, "ltcp", "aa99"))
+check("#525 loop: a reconnected remote presenting the handed version is re-offered once",
+  reconnReply.data.errorCode == "200" and reconnEnv.digest.stateVersion == 56 and reconnEnv.digestSaves == 1)
+local _, reconnNextReply = reconnEnv.engine.processMessage(digestRequest(56, "ltcp", "aa99"))
+check("#525 loop: the reconnect re-offer does not loop either",
+  reconnNextReply.data.errorCode == "304" and reconnEnv.digest.stateVersion == 56 and reconnEnv.digestSaves == 1)
+
+-- Healthy manual/auto sync (realistic flow): 200 digest, then the remote
+-- pulls its config resources from the hub (proxy.resource?get) and never
+-- sends setup.sync?end. The later check with the same version must be 304,
+-- with no advance and no content bump.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local healthyEnv = retryHolder.env
+healthyEnv.engine.processMessage(digestRequest(54, "ltcp", "aaaa"))
+healthyEnv.engine.processMessage(fetchRequest("harmony://Account/1234567/ActivityList", "aaaa"))
+healthyEnv.engine.processMessage(fetchRequest("harmony://Account/1234567/DeviceList", "aaaa"))
+healthyEnv.engine.processMessage(fetchRequest("harmony://Remote/8972/Context", "aaaa"))
+local _, healthyNextReply = healthyEnv.engine.processMessage(digestRequest(55, "ltcp", "aaaa"))
+check("#525 healthy: a manual/auto sync that fetched is not re-offered (no setup.sync?end)",
+  healthyNextReply.data.errorCode == "304" and healthyEnv.digest.stateVersion == 55 and
+  healthyEnv.digest.configVersion == 55 and healthyEnv.digestSaves == 0,
+  "code=" .. tostring(healthyNextReply.data.errorCode) .. " saves=" .. tostring(healthyEnv.digestSaves))
+local _, healthyAgainReply = healthyEnv.engine.processMessage(digestRequest(55, "ltcp", "aaaa"))
+check("#525 healthy: the fetched sync stays 304 on the next check too",
+  healthyAgainReply.data.errorCode == "304" and healthyEnv.digest.stateVersion == 55 and healthyEnv.digestSaves == 0)
+
+-- Wake quick sync with a content change: resume runs resync("auto"); the
+-- contentVersion differed so syncConfig pulls, and the new content/images
+-- are fetched (content:// and content-image:// proxy gets). No re-offer.
+retryHolder.env = loadEnv({
+  stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true, contentVersion = 10,
+})
+local wakeEnv = retryHolder.env
+wakeEnv.engine.processMessage(digestRequest(54, "ltcp", "aaaa"))
+simulateRealChange(wakeEnv, true)
+local _, wakeHandReply = wakeEnv.engine.processMessage(digestRequest(55, "ltcp", "aaaa"))
+check("#525 healthy: a wake content change is handed out at the new version",
+  wakeHandReply.data.errorCode == "200" and wakeEnv.digest.stateVersion == 56 and
+  wakeEnv.digest.contentVersion == 11 and wakeEnv.digestSaves == 1)
+wakeEnv.engine.processMessage(fetchRequest("content://1.0/user;http://svcs.myharmony.com/household/3434-3213214/user/default", "aaaa"))
+wakeEnv.engine.processMessage(fetchRequest("content-image://1.0/image/12345678-1234-1234-1234-123456789abc.png", "aaaa"))
+local _, wakeNextReply = wakeEnv.engine.processMessage(digestRequest(56, "ltcp", "aaaa"))
+check("#525 healthy: wake sync that fetched its images is not re-offered",
+  wakeNextReply.data.errorCode == "304" and wakeEnv.digest.stateVersion == 56 and
+  wakeEnv.digest.contentVersion == 11 and wakeEnv.digestSaves == 1,
+  "code=" .. tostring(wakeNextReply.data.errorCode) .. " contentVersion=" .. tostring(wakeEnv.digest.contentVersion))
+
+-- State-only change: an auto sync whose local config/content already match
+-- the hub's adopts the new stateVersion alone (hops syncConfig early path)
+-- and fetches nothing. That handout is already a success: no re-offer.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local stateEnv = retryHolder.env
+stateEnv.engine.processMessage(digestRequest(54, "ltcp", "aaaa"))
+stateEnv.engine.processMessage(fetchRequest("harmony://Account/1234567/ActivityList", "aaaa"))
+stateEnv.digest.stateVersion = 56
+stateEnv.digest:saveStateDigest()
+local _, stateHandReply = stateEnv.engine.processMessage(digestRequest(55, "ltcp", "aaaa"))
+check("#525 healthy: a state-only change is handed out without advancing",
+  stateHandReply.data.errorCode == "200" and stateEnv.digest.stateVersion == 56 and
+  stateEnv.digest.configVersion == 55 and stateEnv.digestSaves == 1,
+  "saves=" .. tostring(stateEnv.digestSaves))
+local _, stateNextReply = stateEnv.engine.processMessage(digestRequest(56, "ltcp", "aaaa"))
+check("#525 healthy: the state-only adoption is not re-offered",
+  stateNextReply.data.errorCode == "304" and stateEnv.digest.stateVersion == 56 and stateEnv.digestSaves == 1)
+
+-- A fetch can land on a different ltcp connection than the statedigest
+-- check (the hal->luaworks socket reconnects with a fresh clientId). The
+-- global record then carries the consumption: no needless re-offer.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local reconnFetchEnv = retryHolder.env
+reconnFetchEnv.engine.processMessage(digestRequest(54, "ltcp", "aaaa"))
+reconnFetchEnv.engine.processMessage(fetchRequest("harmony://Account/1234567/ActivityList", "aa99"))
+local _, reconnFetchReply = reconnFetchEnv.engine.processMessage(digestRequest(55, "ltcp", "aa99"))
+check("#525 healthy: a fetch on a reconnected connection still consumes the offer",
+  reconnFetchReply.data.errorCode == "304" and reconnFetchEnv.digest.stateVersion == 55 and reconnFetchEnv.digestSaves == 0,
+  "code=" .. tostring(reconnFetchReply.data.errorCode) .. " saves=" .. tostring(reconnFetchEnv.digestSaves))
+
+-- #163/#306: a restart with nothing changed must not resync a remote that
+-- was current. Measured on the 2.6.31 hub VM: before this, the empty RAM
+-- baselines after a restart counted config and content as moved, armed a
+-- re-offer, and the next check bumped both versions (a full pull).
+local OFFER_FILE = "/data/codex/statedigest-offer"
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true,
+  contentVersion = 10 })
+local beforeRestart = retryHolder.env
+beforeRestart.engine.processMessage(digestRequest(54, "ltcp", "aaaa"))
+beforeRestart.engine.processMessage(fetchRequest("harmony://Account/1234567/ActivityList", "aaaa"))
+check("restart: a consumed offer is kept on flash",
+  (beforeRestart.files[OFFER_FILE] or ""):find('"consumed":true', 1, true) ~= nil,
+  tostring(beforeRestart.files[OFFER_FILE]))
+local savesBefore = beforeRestart.dataSaves or 0
+beforeRestart.engine.processMessage(digestRequest(55, "ltcp", "aaaa"))
+beforeRestart.engine.processMessage(digestRequest(55, "ltcp", "aaaa"))
+check("restart: the record is not rewritten on every check",
+  (beforeRestart.dataSaves or 0) == savesBefore, tostring(beforeRestart.dataSaves))
+
+-- The hub restarts: stock resetVersions picks a new random stateVersion,
+-- config and content versions survive on flash, RAM state is empty.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true,
+  contentVersion = 10, stateVersion = 77, files = { [OFFER_FILE] = beforeRestart.files[OFFER_FILE] } })
+local afterRestart = retryHolder.env
+local _, rHand = afterRestart.engine.processMessage(digestRequest(55, "ltcp", "bbbb"))
+check("restart: the remote is handed the new stateVersion",
+  rHand.data.errorCode == "200" and afterRestart.digest.stateVersion == 77)
+local _, rNext = afterRestart.engine.processMessage(digestRequest(77, "ltcp", "bbbb"))
+check("restart: nothing changed, so the next check is 304 with no advance (no resync)",
+  rNext.data.errorCode == "304" and afterRestart.digest.stateVersion == 77 and
+  afterRestart.digest.configVersion == 55 and afterRestart.digest.contentVersion == 10 and
+  afterRestart.digestSaves == 0,
+  "code=" .. tostring(rNext.data.errorCode) .. " config=" .. tostring(afterRestart.digest.configVersion))
+
+-- A restart while a remote still owed the fetch (#525's 32 MB hub
+-- restarting mid-sync) keeps the one re-offer.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local owed = retryHolder.env
+owed.engine.processMessage(digestRequest(54, "ltcp", "aaaa"))
+check("restart: an outstanding offer is kept as not consumed",
+  (owed.files[OFFER_FILE] or ""):find('"consumed":false', 1, true) ~= nil, tostring(owed.files[OFFER_FILE]))
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true,
+  stateVersion = 80, files = { [OFFER_FILE] = owed.files[OFFER_FILE] } })
+local owedAfter = retryHolder.env
+owedAfter.engine.processMessage(digestRequest(55, "ltcp", "bbbb"))
+local _, owedRetry = owedAfter.engine.processMessage(digestRequest(80, "ltcp", "bbbb"))
+check("restart mid-sync: the remote that never fetched still gets its one re-offer",
+  owedRetry.data.errorCode == "200" and owedAfter.digest.stateVersion == 81 and owedAfter.digestSaves == 1,
+  "code=" .. tostring(owedRetry.data.errorCode))
+
+-- #525 two remotes on hal's one socket (one clientId): remote A is handed
+-- the change and fetches it; remote B is handed the same version, already
+-- has that config (it adopts the version, fetches nothing). Re-handing the
+-- same version must not re-arm the spent offer, or B's next check is
+-- re-offered and both remotes resync for nothing.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local shared = retryHolder.env
+shared.engine.processMessage(digestRequest(54, "ltcp", "hal1"))
+shared.engine.processMessage(fetchRequest("harmony://Account/1234567/ActivityList", "hal1"))
+local _, bHand = shared.engine.processMessage(digestRequest(53, "ltcp", "hal1"))
+check("#525 shared clientId: the second remote is handed the same version",
+  bHand.data.errorCode == "200" and shared.digest.stateVersion == 55)
+local _, bNext = shared.engine.processMessage(digestRequest(55, "ltcp", "hal1"))
+check("#525 shared clientId: re-handing a spent version does not re-offer it (no resync)",
+  bNext.data.errorCode == "304" and shared.digest.stateVersion == 55 and shared.digest.configVersion == 55 and
+  shared.digestSaves == 0,
+  "code=" .. tostring(bNext.data.errorCode) .. " saves=" .. tostring(shared.digestSaves))
+
+-- A stuck remote on the shared socket still gets its one re-offer when the
+-- version was never consumed by anyone.
+retryHolder.env = loadEnv({ stockProcessMessage = stockDigestProcessMessage, blocker = "1", isSetupComplete = true })
+local sharedStuck = retryHolder.env
+sharedStuck.engine.processMessage(digestRequest(54, "ltcp", "hal1"))
+sharedStuck.engine.processMessage(digestRequest(53, "ltcp", "hal1"))
+local _, stuckRetry = sharedStuck.engine.processMessage(digestRequest(55, "ltcp", "hal1"))
+check("#525 shared clientId: an unconsumed change is still re-offered once",
+  stuckRetry.data.errorCode == "200" and sharedStuck.digest.stateVersion == 56 and sharedStuck.digestSaves == 1)
 
 print(string.format("%d/%d checks passed", count - failures, count))
 if failures > 0 then os.exit(1) end

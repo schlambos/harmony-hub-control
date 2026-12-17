@@ -55,7 +55,7 @@ class HomeControlReplyTests(unittest.TestCase):
         body = self.routes.split("void render_home_control_devices_json", 1)
         self.assertEqual(len(body), 2, "render_home_control_devices_json is gone")
         call = re.search(
-            r"offline_writer_request_sized\((.*?)\);",
+            r"offline_writer_request_(?:sized|timed)\((.*?)\);",
             body[1],
             re.S,
         )
@@ -78,8 +78,14 @@ class HomeControlReplyTests(unittest.TestCase):
         self.assertIn("offline_writer_request_sized", self.header)
 
     def test_every_other_route_still_reads_the_usual_size(self):
+        # The define lives in engine.h since the 32 MB stage-1 save work
+        # (routes_activities.c uses it too, so the header is its home);
+        # accept it in either file, but pin the value wherever it is.
+        cap = define(self.engine, "OFFLINE_WRITER_REPLY_MAX")
+        if cap < 0:
+            cap = define(self.header, "OFFLINE_WRITER_REPLY_MAX")
         self.assertEqual(
-            define(self.engine, "OFFLINE_WRITER_REPLY_MAX"),
+            cap,
             OTHER_ROUTES_CAP,
             "routes that never needed more must keep the 32 KB cap",
         )

@@ -77,7 +77,7 @@ export function isHaDevice(device) {
   // Network Android/Google TVs, native LG webOS TVs, and Switch 2 wake devices
   // are IP devices too, but not Home Assistant's.
   const autoId = String((device.entry ?? device)?.Device?.AutoDetectedDevice?.Id ?? "");
-  if (autoId.startsWith("melodious-androidtv-") || autoId.startsWith("melodious-switch2-") || autoId.startsWith("melodious-webos-")) return false;
+  if (autoId.startsWith("melodious-androidtv-") || autoId.startsWith("melodious-switch2-") || autoId.startsWith("melodious-webos-") || autoId.startsWith("melodious-roku-")) return false;
   // So are the hub's own Bluetooth keyboard targets.
   if (device.isMelodiousBt === true || autoId.startsWith("melodious-bt-")) return false;
   if (device.isHa === true) return true;
@@ -290,6 +290,7 @@ export function deviceDomainLabel(device) {
   const autoId = String(device?.entry?.Device?.AutoDetectedDevice?.Id ?? "");
   if (autoId.startsWith("melodious-androidtv-")) return "Network TV";
   if (autoId.startsWith("melodious-webos-")) return "LG webOS TV";
+  if (autoId.startsWith("melodious-roku-")) return "Roku";
   if (autoId.startsWith("melodious-switch2-")) return "Switch 2 Wake";
   if (has("brightnessup", "brightnessdown") || name.includes("light")) return "Light";
   if (has("play", "pause", "playpause") || has("volumeup")) {
@@ -492,6 +493,20 @@ function actionOf(raw) {
     command: String(raw.CommandName),
     functionId: raw["FunctionId-"] ?? null,
   };
+}
+
+/* What a key's press or hold does on the remote view: a command (actionOf) or
+   a sequence, named from the first of the activity's maps that holds it. The
+   remote runs a sequence's steps itself, so any map's copy will do. */
+function keyActionOf(raw, maps) {
+  const command = actionOf(raw);
+  if (command) return command;
+  if (!raw || !String(raw.__type ?? "").includes("ButtonSequenceAction") || raw.SequenceId == null) return null;
+  const id = String(raw.SequenceId);
+  const sequence = maps
+    .flatMap((m) => (Array.isArray(m?.Sequences) ? m.Sequences : []))
+    .find((s) => String(s?.SequenceId) === id);
+  return { kind: "sequence", sequenceId: id, name: String(sequence?.Name ?? "") };
 }
 
 const mapsOf = (config) => config?.mapList?.ButtonMaps ?? [];
@@ -725,13 +740,17 @@ export function softButtons(config, activityId) {
  */
 export function activityKeys(config, activityId) {
   const keys = new Map();
-  for (const map of activityButtonMaps(config, activityId)) {
+  const maps = activityButtonMaps(config, activityId);
+  for (const map of maps) {
     for (const button of map.Buttons ?? []) {
       const key = canonicalKey(button?.ButtonKey);
       if (!key || keys.has(key)) continue;
-      const press = actionOf(button.ButtonAction);
-      if (!press) continue;
-      keys.set(key, { key, label: KEY_LABELS[key], press, hold: actionOf(button.ButtonLongPressAction) });
+      // A key is assigned when its press or its hold does something: sends a
+      // command or runs a sequence (#542). A hold-only key has no press.
+      const press = keyActionOf(button.ButtonAction, maps);
+      const hold = keyActionOf(button.ButtonLongPressAction, maps);
+      if (!press && !hold) continue;
+      keys.set(key, { key, label: KEY_LABELS[key], press, hold });
     }
   }
   for (const button of touchButtons(config, activityId)) {

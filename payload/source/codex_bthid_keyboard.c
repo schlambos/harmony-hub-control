@@ -397,27 +397,75 @@ static int send_ltcp_command(int fd, const unsigned char *payload, size_t len) {
     return 0;
 }
 
-static int native_hid_ready(const char *type, const char *bdaddr) {
-    char json[256], response[512], current_addr[32];
+/* One bthid.status to hal.  data_json is the command's "data" member
+ * text, or NULL to ask the way the engine's isConnected does: with no
+ * data hal only reports the live link; with data it connects that type,
+ * which drops a live link of another type.  Returns hal's reply code, or
+ * -1 when hal could not be reached or answered nothing readable; the
+ * reply text is left in response. */
+static int ask_bthid_status(const char *data_json, char *response, size_t response_len) {
+    char json[256];
     int fd, rc, code, guard;
-    response[0] = 0;
-    current_addr[0] = 0;
-    snprintf(json, sizeof(json),
-        "{\"id\":1,\"cmd\":\"bthid.status\",\"data\":{\"type\":\"%s\"},\"timeout\":4}",
-        type);
+    if (response && response_len) response[0] = 0;
+    if (data_json) {
+        snprintf(json, sizeof(json),
+            "{\"id\":1,\"cmd\":\"bthid.status\",\"data\":%s,\"timeout\":4}",
+            data_json);
+    } else {
+        snprintf(json, sizeof(json),
+            "{\"id\":1,\"cmd\":\"bthid.status\",\"timeout\":4}");
+    }
     guard = bthid_guard_begin("bthid.status");
     fd = connect_hal();
     if (fd < 0) {
         bthid_guard_end(guard, "bthid.status");
-        last_native_code = -1;
-        return 0;
+        return -1;
     }
     rc = send_ltcp_command(fd, (const unsigned char *)json, strlen(json));
     code = rc == 0
-        ? read_native_response(fd, response, sizeof(response))
+        ? read_native_response(fd, response, response_len)
         : -1;
     close(fd);
     bthid_guard_end(guard, "bthid.status");
+    return code;
+}
+
+/*
+ * The gate before every press and release.  Ask hal for the live link
+ * without naming a type, the way the engine's isConnected does: a typed
+ * bthid.status makes stock hal bt_connect() the named type, which drops
+ * a live link of another type, so asking about btkeyboard killed the
+ * engine-owned (fire) link of a paired Fire TV on the first character.
+ * While hal answers with a live link at the target, the report that
+ * follows must speak the link's own type, which is left in live_type.
+ * With no live link at the target, today's typed check runs instead: it
+ * is what connects a saved Melodious keyboard pairing with its saved
+ * profile.
+ */
+static int native_hid_ready(const char *type, const char *bdaddr,
+                            char *live_type, size_t live_typelen) {
+    char response[512], current_addr[32], reply_type[40], typed[64];
+    int code;
+    response[0] = 0;
+    current_addr[0] = 0;
+    snprintf(live_type, live_typelen, "%s", type);
+    code = ask_bthid_status(NULL, response, sizeof(response));
+    last_native_code = code;
+    if (code == 200 &&
+        json_native_connected(response) &&
+        json_native_string(
+            response, "bdaddr", current_addr, sizeof(current_addr)
+        ) &&
+        strcasecmp(current_addr, bdaddr) == 0) {
+        if (json_native_string(
+                response, "type", reply_type, sizeof(reply_type))) {
+            snprintf(live_type, live_typelen, "%s", reply_type);
+        }
+        return 1;
+    }
+    if (code != 200) return 0;
+    snprintf(typed, sizeof(typed), "{\"type\":\"%s\"}", type);
+    code = ask_bthid_status(typed, response, sizeof(response));
     last_native_code = code;
     return code == 200 &&
         json_native_connected(response) &&
@@ -450,17 +498,17 @@ static int safe_bt_type(const char *s) {
 }
 
 static int send_report(const char *type, const char *bdaddr, const unsigned char *report, size_t report_len) {
-    char json[256];
+    char json[256], live_type[40];
     unsigned char request[512];
     int fd, rc, guard;
     size_t json_len;
-    snprintf(json, sizeof(json),
-        "{\"id\":1,\"cmd\":\"bthid.report\",\"data\":{\"type\":\"%s\",\"bdaddr\":\"%s\"},\"timeout\":8}",
-        type, bdaddr);
-    if (!native_hid_ready(type, bdaddr)) {
+    if (!native_hid_ready(type, bdaddr, live_type, sizeof(live_type))) {
         if (last_native_code == 200) last_native_code = 409;
         return -1;
     }
+    snprintf(json, sizeof(json),
+        "{\"id\":1,\"cmd\":\"bthid.report\",\"data\":{\"type\":\"%s\",\"bdaddr\":\"%s\"},\"timeout\":8}",
+        live_type, bdaddr);
     json_len = strlen(json);
     if (json_len + report_len > sizeof(request)) return -1;
     memcpy(request, json, json_len);

@@ -18,6 +18,7 @@
    reconcile/validate contract. */
 
 import * as api from "./api.js";
+import { shouldAutoTuningDefault } from "./views/favorites-model.js";
 import {
   BUTTON_KEY_BY_LABEL,
   REMOTE_BUTTONS,
@@ -385,7 +386,7 @@ export function createAllocator(config) {
   return { mapId: () => take(true), id: () => take(false) };
 }
 
-function harmonyDate() {
+export function harmonyDate() {
   return `/Date(${Date.now()}+0000)/`;
 }
 
@@ -1372,6 +1373,9 @@ export function buildActivityGraph({ config, draft, editId, remotes = [] }) {
   activity.DateModified = harmonyDate();
   const existingRoles = Array.isArray(activity.Roles) ? activity.Roles : [];
   activity.Roles = composeRoles(draft, alloc, existingRoles, !editId);
+  if (!editId && shouldAutoTuningDefault(activities, activity)) {
+    activity.IsTuningDefault = true;
+  }
   /* Start/end steps the wizard edited replace the hub's; a null list (steps
      the editor can't show) or no field at all leaves them untouched. */
   if (Array.isArray(draft.enterSteps)) activity.EnterActions = activityActionsJson(draft.enterSteps);

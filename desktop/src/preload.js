@@ -48,6 +48,10 @@ function markHubDirty(event) {
 function hasUnsavedHubEdits() {
   try {
     if (typeof document === "undefined" || isConnectPage()) return false;
+    // A view that tracks its own draft says so (the advanced editor): that
+    // also counts edits made in sheets and dialogs outside <main>.
+    const view = document.querySelector(".view.active[data-dirty]");
+    if (view) return view.dataset.dirty === "true";
     if (!hubDirty) return false;
     if (document.querySelector(HUB_SAVE_SELECTOR)) return true;
     const hash = String(window.location?.hash || "");
@@ -667,6 +671,55 @@ ipcRenderer.on("desktop:hub-auth-required", (_event, info) => {
   }
 });
 
+// #563: the Ethernet page learned the hub's Ethernet address from the
+// /api/usb-eth reply (before Wi-Fi drops). Switch the remembered hub to
+// it now, by record id, so the app never loses the thread; if the hub
+// does not answer there yet, Hub-ID rediscovery takes over on 502s.
+globalThis.addEventListener?.("melodious:hub-ethernet-address", async (event) => {
+  const host = String(event?.detail?.host || "").trim();
+  const port = Number(event?.detail?.port) || 8080;
+  if (!host) return;
+  try {
+    const state = await ipcRenderer.invoke("desktop:get-state");
+    const active = state?.activeHub || null;
+    const result = await ipcRenderer.invoke("desktop:connect-hub", {
+      host,
+      port,
+      id: active?.id || "",
+      hubId: active?.hubId || "",
+    });
+    if (result?.ok) window.location.reload();
+  } catch {
+    // Rediscovery by Hub ID covers a hub that is not answering yet.
+  }
+});
+
+ipcRenderer.on("desktop:hub-moved", (_event, info) => {
+  const show = () => {
+    document.getElementById("desktopUnreachableBar")?.remove();
+    if (!document.body || document.getElementById("desktopMovedBar")) return;
+    const bar = document.createElement("div");
+    bar.className = "banner";
+    bar.id = "desktopMovedBar";
+    bar.style.cssText =
+      "display:flex;align-items:center;gap:12px;padding:8px 16px;background:var(--power-container);color:var(--on-power-container);font-size:var(--fs-label)";
+    const host = info?.host ? `${info.host}:${info.port || 8080}` : "a new address";
+    bar.innerHTML = `<span>Hub moved to ${escapeHtml(host)} — reconnected.</span>`;
+    const mainEl = document.getElementById("main");
+    if (mainEl && mainEl.parentNode) {
+      mainEl.parentNode.insertBefore(bar, mainEl);
+    } else {
+      document.body.prepend(bar);
+    }
+    setTimeout(() => bar.remove(), 8000);
+  };
+  if (document.readyState === "loading") {
+    window.addEventListener("DOMContentLoaded", show, { once: true });
+  } else {
+    show();
+  }
+});
+
 ipcRenderer.on("desktop:hub-unreachable", (_event, info) => {
   if (document.readyState === "loading") {
     window.addEventListener(
@@ -676,6 +729,15 @@ ipcRenderer.on("desktop:hub-unreachable", (_event, info) => {
     );
   } else {
     offerConnectScreen(info);
+  }
+});
+
+ipcRenderer.on("desktop:hub-reachable", () => {
+  const clearBar = () => document.getElementById("desktopUnreachableBar")?.remove();
+  if (document.readyState === "loading") {
+    window.addEventListener("DOMContentLoaded", clearBar, { once: true });
+  } else {
+    clearBar();
   }
 });
 

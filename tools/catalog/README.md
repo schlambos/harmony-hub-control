@@ -3,6 +3,10 @@
 Downloads one device's command set from Logitech's own catalog, on your
 computer, for import into Melodious. Use it only for devices you own.
 
+It signs in to Logitech's servers, which can fail or go away. If they do, see
+[If Logitech's catalog is unavailable](../../docs/DEVICES_AND_CODES_GUIDE.md#if-logitechs-catalog-is-unavailable)
+for the sources that need nothing from Logitech.
+
 ```sh
 python3 tools/catalog/harmony_catalog.py Sony STR-DG720
 # writes harmony-catalog-sony-str-dg720.json

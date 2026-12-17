@@ -7,6 +7,7 @@
    caller keeps its draft) or "replaced" (the hub has something else now). */
 
 import * as api from "../api.js";
+import { LOW_MEMORY_MESSAGE } from "../api.js";
 import * as hub from "../state.js";
 import { snackbar } from "../ui/shell.js";
 
@@ -51,6 +52,21 @@ export async function saveMapList(mapList, { done, check, rebuild = null }) {
         result = hub.state.configError ? "unknown" : check(hub.state.config);
       }
     }
+    if (error.status === 507) {
+      // Refused before anything was written (32 MB stage 1), whatever the
+      // reload after it found: say what to do and keep the draft. Never
+      // "replaced" — the edits are the caller's and they stay here.
+      snackbar(`${LOW_MEMORY_MESSAGE} Your changes are still here.`, { error: true });
+      return "kept";
+    }
+    if (error.status === 503 && typeof error.data?.starting === "boolean") {
+      // The hub's save service is not up (it starts about a minute after the
+      // web page answers, or it stopped): refused before anything was
+      // staged. The hub's own sentence says when to try again or what to
+      // do; the draft stays put whatever the reload after it found.
+      snackbar(`${error.message} Your changes are still here.`, { error: true });
+      return "kept";
+    }
     if (result === "saved") {
       snackbar(`${done} The hub was slow to confirm.`);
       return "saved";
@@ -60,7 +76,8 @@ export async function saveMapList(mapList, { done, check, rebuild = null }) {
       return "kept";
     }
     if (result === "unchanged") {
-      snackbar(`Not saved — ${error.message || "hub error"}. Nothing changed on the hub; your changes are still here.`, { error: true });
+      // The hub's sentence without its full stop: this one adds its own.
+    snackbar(`Not saved — ${(error.message || "hub error").replace(/\.$/, "")}. Nothing changed on the hub; your changes are still here.`, { error: true });
       return "kept";
     }
     snackbar(`Couldn't save — ${error.message || "hub error"}. This shows what the hub has now.`, { error: true });

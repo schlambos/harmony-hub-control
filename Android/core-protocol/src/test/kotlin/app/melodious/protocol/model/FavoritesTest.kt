@@ -5,8 +5,10 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -137,7 +139,8 @@ class FavoritesTest {
                 """{"activityList":{"Activities":[
                   {"Id-":1,"Name":"TV","IsTuningDefault":true,"Roles":[{"Id-":1,"DeviceId-":10,"__type":"DisplayActivityRole"},{"Id-":2,"DeviceId-":20,"__type":"ChannelChangingActivityRole"}]},
                   {"Id-":2,"Name":"Film","Roles":[{"Id-":3,"DeviceId-":10,"__type":"DisplayActivityRole"}]},
-                  {"Id-":3,"Name":"Guest TV","IsTuningDefault":false,"Roles":[{"Id-":4,"DeviceId-":20,"__type":"ChannelChangingActivityRole"}]}
+                  {"Id-":3,"Name":"Guest TV","IsTuningDefault":false,"Roles":[{"Id-":4,"DeviceId-":20,"__type":"ChannelChangingActivityRole"}]},
+                  {"Id-":4,"Name":"Roku","IsTuningDefault":true,"Roles":[{"Id-":5,"DeviceId-":30,"__type":"ControlsRokuActivityRole"}]}
                 ]},"mapList":{"ButtonMaps":[]},"functionList":{"FunctionMaps":[]},"deviceList":{"DevicesWithFeatures":[]}}""",
             ).jsonObject,
         )
@@ -145,10 +148,43 @@ class FavoritesTest {
         assertEquals("20", Favorites.channelDeviceId(byId["1"]))
         assertEquals("", Favorites.channelDeviceId(byId["2"]))
         assertEquals("", Favorites.channelDeviceId(null))
+        assertEquals("30", Favorites.channelDeviceId(byId["4"]))
+        assertEquals("ControlsRokuActivityRole", Favorites.favoritesRole(byId["4"])?.first)
         assertEquals(listOf("Guest TV"), Favorites.sharingActivities(snapshot.activities, "20", "1"))
         assertEquals(true, Favorites.isTuningDefault(snapshot, "1"))
         assertEquals(false, Favorites.isTuningDefault(snapshot, "3"))
         assertNull("the hub doesn't say", Favorites.isTuningDefault(snapshot, "2"))
+    }
+
+    @Test
+    fun `the remote hint follows IsTuningDefault for every role, and there can be two defaults`() {
+        // Stock (appscommon/favoritesmanager.lua updateInfoFromActivity): every activity with
+        // IsTuningDefault and one of the four roles gets favorites, keyed by activity.
+        val rokuEditing = " Their order, names and which ones are shown are saved on the hub." +
+            " Apps and channels the device reports stay in its list, so a refresh brings back any you remove here."
+        assertEquals(
+            "The remote shows these favorites in this activity because it is the default activity for Roku." + rokuEditing,
+            Favorites.remoteHint("Watch using Roku", "Roku", ipFavorites = true, tuningDefault = true),
+        )
+        assertEquals(
+            "The remote won't show these favorites in \u201cRoku in the bedroom\u201d because it isn't the default activity for Roku." + rokuEditing,
+            Favorites.remoteHint("Roku in the bedroom", "Roku", ipFavorites = true, tuningDefault = false),
+        )
+        assertEquals(
+            "The remote won't show these favorites in \u201cGuest TV\u201d because it isn't the default activity for Cable box.",
+            Favorites.remoteHint("Guest TV", "Cable box", ipFavorites = false, tuningDefault = false),
+        )
+        // Two defaults at once (a PVR and a Roku): each is shown favorites, neither is "the one only".
+        val pvr = Favorites.remoteHint("Watch PVR", "Cable box", ipFavorites = false, tuningDefault = true)
+        val roku = Favorites.remoteHint("Watch using Roku", "Roku", ipFavorites = true, tuningDefault = true)
+        assertEquals("The remote shows these favorites in this activity because it is the default activity for Cable box.", pvr)
+        assertTrue(roku.startsWith("The remote shows these favorites in this activity"))
+        assertFalse(pvr.contains("one activity only"))
+        assertFalse(roku.contains("one activity only"))
+        assertEquals(
+            "The remote shows favorites in an activity that is the default activity for its device.",
+            Favorites.remoteHint("TV", "Cable box", ipFavorites = false, tuningDefault = null),
+        )
     }
 
     @Test
@@ -159,5 +195,49 @@ class FavoritesTest {
         assertEquals("Runs LG TV · Netflix", Favorites.tileSummary(FavoriteAction("7", "Netflix"), "LG TV"))
         assertEquals("Runs a device that's gone · Netflix", Favorites.tileSummary(FavoriteAction("7", "Netflix"), null))
         assertEquals("Action tile · nothing picked yet", Favorites.tileSummary(FavoriteAction("", ""), null))
+    }
+
+    @Test
+    fun `wizard auto-sets IsTuningDefault only when the new activity is its favourite device's only activity`() {
+        val base = ActivityGraphBuilder.parseConfigSnapshot(
+            Json.parseToJsonElement(
+                """{"activityList":{"Activities":[
+                  {"Id-":1,"Name":"Roku","ActivityOrder":0,"IsTuningDefault":true,"Roles":[{"Id-":1,"DeviceId-":30,"__type":"ControlsRokuActivityRole","PowerOnOrder":0,"PowerOffOrder":0}]}
+                ]},"mapList":{"ButtonMaps":[
+                  {"__type":"ActivityButtonMap","ButtonMapId-":5001,"ActivityId-":1,"ButtonMapIdentifier":"16414Activity1","RemoteId-":8001,"SurfaceId-":7001,"ButtonMapSurfaceId-":7001,"Sequences":[],"Buttons":[]}
+                ]},"functionList":{"FunctionMaps":[
+                  {"__type":"ActivityFunctionMap","ActivityId-":1,"UIModeName":"Functions.UserConfigurator.1","FunctionGroups":[]}
+                ]},"deviceList":{"DevicesWithFeatures":[
+                  {"Device":{"Id-":20,"Name":"Cable","Transport":1},"Commands":[]},
+                  {"Device":{"Id-":30,"Name":"Roku","Transport":4},"Commands":[]}
+                ]}}""",
+            ).jsonObject,
+        )
+        val first = ActivityGraphBuilder.buildActivityGraph(
+            snapshot = base,
+            draft = ActivityWizardDraft(
+                name = "Watch Cable",
+                type = 1,
+                roles = listOf(WizardRoleDraft(deviceId = "20", roleType = "ChannelChangingActivityRole")),
+                buttons = emptyMap(),
+            ),
+        )
+        val firstAct = (first.activityList["Activities"] as JsonArray).map { it.jsonObject }
+            .first { it["Id-"]?.jsonPrimitive?.content == first.activityId }
+        assertEquals(JsonPrimitive(true), firstAct["IsTuningDefault"])
+
+        val afterFirst = base.copy(activityList = first.activityList, mapList = first.mapList, functionList = first.functionList)
+        val second = ActivityGraphBuilder.buildActivityGraph(
+            snapshot = afterFirst,
+            draft = ActivityWizardDraft(
+                name = "Bedroom Cable",
+                type = 1,
+                roles = listOf(WizardRoleDraft(deviceId = "20", roleType = "ChannelChangingActivityRole")),
+                buttons = emptyMap(),
+            ),
+        )
+        val secondAct = (second.activityList["Activities"] as JsonArray).map { it.jsonObject }
+            .first { it["Id-"]?.jsonPrimitive?.content == second.activityId }
+        assertFalse(secondAct["IsTuningDefault"] == JsonPrimitive(true))
     }
 }

@@ -229,12 +229,17 @@ references and button overrides are untouched, so nobody re-pairs a TV.
 
 ### Bundled first-party plugins
 
-`com.melodious.webos`, `com.melodious.androidtv`, `com.melodious.firetv`
-and `com.melodious.enigma2`
-ship inside a release and
-replace a legacy daemon (Fire TV and Enigma2 never had one — they are new in
-3.0; see [ENIGMA2.md](ENIGMA2.md)). The installers and the app's hub update
-install them, with these rules.
+`com.melodious.webos`, `com.melodious.androidtv`, `com.melodious.firetv`,
+`com.melodious.enigma2`, `com.melodious.roku`, `com.melodious.samsung`,
+`com.melodious.denon` and `com.melodious.xbox` ship inside a release.
+Fire TV, Enigma2, Xbox and Denon never had a legacy daemon; Enigma2 is new in
+3.0 (see [ENIGMA2.md](ENIGMA2.md)), Xbox is wake and status only (see
+`docs/XBOX.md`), and `com.melodious.denon` covers Denon/Marantz receivers plus
+HEOS players (see `docs/DENON.md`). `com.melodious.samsung` (Samsung Tizen TVs,
+`docs/SAMSUNG_TV.md`) and `com.melodious.roku` also ship inside a release but
+replace nothing (the Roku plugin is how Melodious adds a new Roku, which the
+stock engine could only ever route to one already in a hub's setup). The
+installers and the app's hub update install them, with these rules.
 
 - **Delivery.** The package is never kept on flash. The installer or the update
   sends it to the hub's RAM staging folder and runs

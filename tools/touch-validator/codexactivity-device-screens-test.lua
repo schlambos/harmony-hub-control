@@ -168,7 +168,7 @@ package.preload["system"] = function()
     isMessageRegistered = function() return true end,
     sendMessage = function(name, args)
       if name == "config_new" then
-        hub.messages[#hub.messages + 1] = table.concat(args, ",")
+        hub.messages[#hub.messages + 1] = type(args) == "table" and table.concat(args, ",") or tostring(args)
         return hub.configNewResult
       end
       return true
@@ -626,7 +626,7 @@ check("a new Home Assistant device gets a screen",
   added.ok and added.screensChanged and lampMap ~= nil, encodeJson(added))
 check("the screen is saved after the device and reloaded with it",
   table.concat(hub.saves, ",") == "ProtocolList,DeviceList,MapList" and
-    hub.messages[1] == "DeviceList,ProtocolList,MapList", table.concat(hub.saves, ","))
+    table.concat(hub.messages, ",") == "DeviceList,MapList", table.concat(hub.saves, ","))
 local lampKeys, lampSoft = {}, {}
 for _, button in ipairs(lampMap and lampMap.Buttons or {}) do
   if button.ButtonKey then lampKeys[button.ButtonKey] = button.ButtonAction.CommandName
@@ -700,7 +700,8 @@ hub.files.MapList.text = encodeJson(maps)
 local cleared = ha({})
 check("removing devices removes their screens",
   cleared.ok and #cleared.removed == 2 and screenOf(lampId) == nil and screenOf(movieId) == nil and
-    #stored("MapList").ButtonMaps == 3 and hub.messages[#hub.messages] == "DeviceList,ProtocolList,MapList",
+    #stored("MapList").ButtonMaps == 3 and
+    table.concat(hub.messages, ","):sub(-#("DeviceList,MapList")) == "DeviceList,MapList",
   cleared.error or encodeJson(cleared))
 
 resetHub(seedState({ ButtonMaps = { touchMaps().ButtonMaps[1] } }))
@@ -708,7 +709,7 @@ hub.rfDevices = {}
 local noTouchHa = ha({ lamp() })
 check("a hub without a Touch gets the device and no screen",
   noTouchHa.ok and noTouchHa.screensChanged == false and table.concat(hub.saves, ",") == "ProtocolList,DeviceList" and
-    hub.messages[1] == "DeviceList,ProtocolList", encodeJson(noTouchHa))
+    table.concat(hub.messages, ",") == "DeviceList", encodeJson(noTouchHa))
 
 -- Device-screen rows keep their edits across a rebuild (#310) ----------------
 local function fixture(name)

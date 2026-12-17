@@ -116,6 +116,100 @@ test("a streamed body is read in chunks and cut off past 512 KB", async () => {
   assert.deepEqual(big.state(), { cancelled: true, read: 3 });
 });
 
+const ROKU = "http://192.168.1.50:8060/query/icon/12";
+const ROKU_ADDRESS = "192.168.1.50";
+
+test("a Roku icon address is fetched only for the hub's own Roku address", () => {
+  assert.equal(imageSourceUrl(ROKU, null, ROKU_ADDRESS), ROKU);
+  for (const [uri, address] of [
+    [ROKU, null],
+    [ROKU, undefined],
+    [ROKU, "192.168.1.51"],
+    [ROKU, "roku.example.com"],
+    [ROKU, "999.168.1.50"],
+    ["http://192.168.1.50:8061/query/icon/12", ROKU_ADDRESS],
+    ["https://192.168.1.50:8060/query/icon/12", ROKU_ADDRESS],
+    ["http://192.168.1.50:8060/query/apps", ROKU_ADDRESS],
+    ["http://192.168.1.50:8060/query/icon/", ROKU_ADDRESS],
+    ["http://192.168.1.50:8060/query/icon/12x", ROKU_ADDRESS],
+    ["http://192.168.1.50:8060/query/icon/12/../apps", ROKU_ADDRESS],
+    ["http://192.168.1.50:8060/query/icon/12?x=1", ROKU_ADDRESS],
+    ["http://192.168.1.50@evil.example:8060/query/icon/12", ROKU_ADDRESS],
+    ["http://evil.example:8060/query/icon/12", ROKU_ADDRESS],
+    ["http://192.168.1.50:8060/query/icon/tvinput.dtv", ROKU_ADDRESS],
+  ]) {
+    assert.equal(imageSourceUrl(uri, "https://logos.cloudfront.net", address), null, `${uri} for ${address}`);
+  }
+});
+
+// A fake Roku stick: its app list and icons over ECP, on the LAN address the
+// hub listed. `off` mimics a stick that can't be reached at all.
+function fakeRoku({ icon = png(144, 144), off = false, status = 200 } = {}) {
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    if (off) throw new Error("ECONNREFUSED");
+    const path = new URL(url).pathname;
+    if (path === "/query/apps") {
+      return {
+        status: 200,
+        headers: { get: () => null },
+        arrayBuffer: async () => Buffer.from('<apps><app id="12">Netflix</app><app id="13">Prime Video</app></apps>').buffer,
+      };
+    }
+    if (status !== 200) {
+      return { status, headers: { get: () => null }, arrayBuffer: async () => new ArrayBuffer(0) };
+    }
+    return {
+      status: 200,
+      headers: { get: () => null },
+      arrayBuffer: async () => icon.buffer.slice(icon.byteOffset, icon.byteOffset + icon.length),
+    };
+  };
+  return { fetchImpl, calls };
+}
+
+test("a Roku app icon comes back from the stick itself", async () => {
+  const { fetchImpl, calls } = fakeRoku();
+  const res = await createImageFetcher({ fetchImpl }).fetch({ uri: ROKU, rokuAddress: ROKU_ADDRESS });
+  assert.match(res.image, /^data:image\/png;base64,/);
+  assert.equal(calls[0].url, ROKU);
+  assert.equal(calls[0].options.redirect, "error");
+});
+
+test("a Roku icon that isn't a PNG is changed to one, or refused in plain words", async () => {
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), png(144, 144).subarray(8)]);
+  const converted = png(144, 144);
+  const withConverter = createImageFetcher({
+    fetchImpl: fakeRoku({ icon: jpeg }).fetchImpl,
+    toPng: async (bytes) => (bytes[0] === 0xff ? converted : null),
+  });
+  const res = await withConverter.fetch({ uri: ROKU, rokuAddress: ROKU_ADDRESS });
+  assert.deepEqual(Buffer.from(res.image.split(",")[1], "base64"), converted);
+
+  const withoutConverter = createImageFetcher({ fetchImpl: fakeRoku({ icon: jpeg }).fetchImpl, toPng: () => null });
+  await assert.rejects(withoutConverter.fetch({ uri: ROKU, rokuAddress: ROKU_ADDRESS }),
+    /Roku's icon is a JPEG picture, not a PNG, and this app can't change it/);
+});
+
+test("a Roku that is off, has no such app, or refuses gives plain reasons", async () => {
+  const args = { uri: ROKU, rokuAddress: ROKU_ADDRESS };
+  await assert.rejects(createImageFetcher({ fetchImpl: fakeRoku({ off: true }).fetchImpl }).fetch(args),
+    /Could not reach the Roku at 192\.168\.1\.50; check it is switched on/);
+  await assert.rejects(createImageFetcher({ fetchImpl: fakeRoku({ status: 404 }).fetchImpl }).fetch(args),
+    /Roku has no icon for this app/);
+  await assert.rejects(createImageFetcher({ fetchImpl: fakeRoku({ status: 403 }).fetchImpl }).fetch(args),
+    /Roku refused the request.*Control by mobile apps/);
+  await assert.rejects(createImageFetcher({ fetchImpl: fakeRoku({ status: 500 }).fetchImpl }).fetch(args),
+    /Roku answered 500/);
+  await assert.rejects(createImageFetcher({ fetchImpl: fakeRoku({ icon: png(600, 600) }).fetchImpl }).fetch(args),
+    /Roku's icon is 600x600 pixels; the hub takes at most 512x512/);
+  await assert.rejects(createImageFetcher({ fetchImpl: fakeRoku().fetchImpl })
+    .fetch({ uri: "http://192.168.1.51:8060/query/icon/12", rokuAddress: ROKU_ADDRESS }), /Invalid image address/);
+  await assert.rejects(createImageFetcher({ fetchImpl: fakeRoku().fetchImpl })
+    .fetch({ uri: ROKU }), /Invalid image address/);
+});
+
 test("catalog:remote-image keeps the sender check and passes plain errors", async () => {
   const mainWin = {
     isDestroyed: () => false,
@@ -137,4 +231,11 @@ test("catalog:remote-image keeps the sender check and passes plain errors", asyn
     imageFetcher: createImageFetcher({ fetchImpl: stubFetch({}).fetchImpl }),
   })[CATALOG_CHANNELS.remoteImage];
   assert.match((await ok(trusted, { uri: LOGO, contentImageHost: "https://logos.cloudfront.net" })).image, /^data:image\/png;base64,/);
+  const rokuHandler = createCatalogIpcHandlers({
+    getMainWindow: () => mainWin,
+    imageFetcher: createImageFetcher({ fetchImpl: fakeRoku().fetchImpl }),
+  })[CATALOG_CHANNELS.remoteImage];
+  assert.match((await rokuHandler(trusted, { uri: ROKU, rokuAddress: ROKU_ADDRESS })).image, /^data:image\/png;base64,/);
+  await assert.rejects(rokuHandler(trusted, { uri: ROKU, rokuAddress: "192.168.1.51" }), /^Error: Invalid image address$/);
+  await assert.rejects(rokuHandler({ sender: {}, senderFrame: {} }, { uri: ROKU, rokuAddress: ROKU_ADDRESS }), /Untrusted IPC sender/);
 });

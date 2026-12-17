@@ -1,0 +1,53 @@
+{
+  "id": "com.melodious.xbox",
+  "name": "Xbox",
+  "publisher": "Melodious",
+  "version": "1.0.0",
+  "target": "mips-linux-musleabi",
+  "protocol": {
+   "major": 1,
+   "minMinor": 1,
+   "maxMinor": 1
+  },
+  "capabilities": [
+   "lan",
+   "discovery",
+   "pairing",
+   "vault",
+   "state"
+  ],
+  "types": [
+   {
+    "id": "console",
+    "label": "Xbox",
+    "commands": [
+     { "id": "poweron", "label": "Power On", "mode": "once" },
+     { "id": "poweroff", "label": "Power Off - not on the network", "mode": "once" }
+    ],
+    "inputs": [],
+    "power": {
+     "mode": "wakeOnly",
+     "on": "poweron"
+    },
+    "state": [
+     { "id": "power", "label": "Power", "kind": "readOnly" },
+     { "id": "paired", "label": "Paired", "kind": "boolean" },
+     { "id": "connected", "label": "Connected", "kind": "boolean" },
+     { "id": "keys_sent", "label": "Wake-up packets sent", "kind": "number", "min": 0, "max": 999999 },
+     { "id": "host", "label": "Address", "kind": "readOnly" },
+     { "id": "name", "label": "Name", "kind": "readOnly" },
+     { "id": "error", "label": "Last error", "kind": "readOnly" }
+    ],
+    "settings": [
+     { "id": "host", "label": "Xbox IPv4 address", "kind": "ip", "required": true, "maxLength": 15 },
+     { "id": "name", "label": "Name", "kind": "text", "maxLength": 64 }
+    ],
+    "discovery": {
+     "mode": "lan"
+    },
+    "pairing": {
+     "mode": "prompt"
+    }
+   }
+  ]
+}

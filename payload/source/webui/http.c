@@ -112,11 +112,30 @@ int content_length(const char *headers) {
     return 0;
 }
 
+static int status_is_503(const char *status) {
+    return status != NULL && strncmp(status, "503", 3) == 0;
+}
+
+static int retry_after_seconds = 0;
+
+void http_set_retry_after(int seconds) {
+    retry_after_seconds = seconds > 0 ? seconds : 0;
+}
+
+/* The Retry-After line of a 503, or nothing for any other status. */
+static const char *retry_after_header(const char *status, char *out, size_t outlen) {
+    out[0] = 0;
+    if (!status_is_503(status)) return out;
+    if (retry_after_seconds > 0) snprintf(out, outlen, "Retry-After: %d\r\n", retry_after_seconds);
+    else snprintf(out, outlen, "Retry-After: " WEBUI_RETRY_AFTER_S "\r\n");
+    return out;
+}
+
 void send_text(int fd, const char *status, const char *body) {
-    char hdr[256];
+    char hdr[256], retry[40];
     snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        status);
+        "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n%s\r\n",
+        status, retry_after_header(status, retry, sizeof(retry)));
     send(fd, hdr, strlen(hdr), 0);
     send(fd, body, strlen(body), 0);
 }
@@ -240,11 +259,11 @@ void send_file_download(int fd, const char *path, const char *filename, const ch
 }
 
 FILE *send_json_start(int fd, const char *status) {
-    char hdr[256];
+    char hdr[256], retry[40];
     FILE *f;
     snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        status);
+        "HTTP/1.1 %s\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\n%s\r\n",
+        status, retry_after_header(status, retry, sizeof(retry)));
     send(fd, hdr, strlen(hdr), 0);
     f = fdopen(dup(fd), "w");
     return f;
@@ -470,6 +489,36 @@ int parse_http_request(
     return 0;
 }
 
+static void drain_request_body(int fd, size_t remaining) {
+    char sink[4096];
+    while (remaining > 0) {
+        size_t chunk = remaining > sizeof(sink) ? sizeof(sink) : remaining;
+        ssize_t r = recv(fd, sink, chunk, 0);
+        if (r <= 0) break;
+        remaining -= (size_t)r;
+    }
+}
+
+static void http_write_json_string(FILE *f, const char *s) {
+    fputc('"', f);
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') {
+            fputc('\\', f);
+            fputc(c, f);
+        } else if (c == '\n') {
+            fputs("\\n", f);
+        } else if (c == '\r') {
+            fputs("\\r", f);
+        } else if (c == '\t') {
+            fputs("\\t", f);
+        } else if (c >= 0x20) {
+            fputc(c, f);
+        }
+    }
+    fputc('"', f);
+}
+
 int read_request(int fd, struct request *req) {
     char *buf;
     int n = 0, orig_clen = 0, header_len = 0;
@@ -509,8 +558,26 @@ int read_request(int fd, struct request *req) {
                 }
                 req->import_locked = req->import_lock_fd >= 0;
             }
+            if (!request_is_import_route(req) && (size_t)orig_clen <= body_cap && want >= 131072) {
+                long total_kb = 0, usable_kb = 0;
+                if (sys_memory_kb(&total_kb, &usable_kb) == 0 &&
+                        usable_kb < (long)(want / 1024) + 3072) {
+                    size_t rem = (size_t)orig_clen > have ? (size_t)orig_clen - have : 0;
+                    drain_request_body(fd, rem);
+                    req->low_memory = 1;
+                    free(buf);
+                    return 0;
+                }
+            }
             req->body = (char *)malloc(want + 1);
             if (!req->body) {
+                if ((size_t)orig_clen <= body_cap) {
+                    size_t rem = (size_t)orig_clen > have ? (size_t)orig_clen - have : 0;
+                    drain_request_body(fd, rem);
+                    req->low_memory = 1;
+                    free(buf);
+                    return 0;
+                }
                 free(buf);
                 return -1;
             }
@@ -544,5 +611,40 @@ void send_payload_too_large(int fd, const struct request *req) {
         return;
     }
     send_text(fd, "413 Payload Too Large", "request body is too large for this hub\n");
+}
+
+void send_insufficient_memory(int fd, const struct request *req, const char *detail) {
+    /* Every 507 refusal says what to do next, including when a caller
+       passes its own detail (a staging failure's "not enough memory or
+       space to stage ..."): nothing was changed, try again in a moment,
+       and restart the hub if it keeps happening. */
+    char msg[512];
+    const char *what = (detail && detail[0]) ? detail : "Not enough free memory on this hub right now to save safely";
+    if (strstr(what, "try again") && strstr(what, "restart the hub")) {
+        snprintf(msg, sizeof(msg), "%s", what);
+    } else {
+        char head[256];
+        size_t head_len;
+        snprintf(head, sizeof(head), "%s", what);
+        head_len = strlen(head);
+        while (head_len && (head[head_len - 1] == '.' || head[head_len - 1] == ' ')) head[--head_len] = 0;
+        snprintf(msg, sizeof(msg),
+            "%s. Nothing was changed; try again in a moment, and restart the hub if it keeps happening.",
+            head);
+    }
+    if (req && strncmp(req->path, "/api/", 5) == 0) {
+        FILE *f = send_json_start(fd, "507 Insufficient Storage");
+        if (!f) return;
+        fputs("{\"ok\":false,\"saved\":false,\"localOnly\":true,\"error\":", f);
+        http_write_json_string(f, msg);
+        fputs("}\n", f);
+        fclose(f);
+        return;
+    }
+    {
+        char text[600];
+        snprintf(text, sizeof(text), "%s\n", msg);
+        send_text(fd, "507 Insufficient Storage", text);
+    }
 }
 

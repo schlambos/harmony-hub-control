@@ -144,12 +144,14 @@ end
 -- /data and /var/volatile live in memory; everything else is the real disk.
 local fs = {
   files = {},       -- path -> text
+  reads = {},       -- path -> number of read opens
   writes = 0,       -- every successful publish (the rename onto the file)
   failWrite = false, -- the next write fails part way: an interrupted write
 }
 
 local function fsReset()
   fs.files = {}
+  fs.reads = {}
   fs.writes = 0
   fs.failWrite = false
 end
@@ -170,6 +172,7 @@ io.open = function(path, mode)
   if not fake then return realOpen(path, mode) end
   mode = mode or "r"
   if mode:find("r", 1, true) then
+    fs.reads[fake] = (fs.reads[fake] or 0) + 1
     local text = fs.files[fake]
     if text == nil then return nil, "no such file" end
     return {
@@ -947,6 +950,23 @@ do
   device:getStateCommands("Input", "HDMI 3", list)
   check("boot order set: the next activity start walks from the corrected input",
     #list == 0 and device.states.Input.currentRelativeState == 4, tostring(#list))
+end
+
+-- == The device-state file is read once, not once per Status answer ========
+-- Status and TrackedState can be asked for on every poll; the file is read
+-- the first time and the cached copy answers after that (load() is guarded
+-- by ts.loaded, and writes update the cache in persist()).
+do
+  local h = openHarness({ stateFile = '{"111":{"Input":"HDMI 2"}}' })
+  local processRequest = findUpvalue(h.plugin.discover, "processRequest")
+  local first = processRequest(encodeJson({ id = "s1", op = "Status" }))
+  processRequest(encodeJson({ id = "s2", op = "TrackedState" }))
+  processRequest(encodeJson({ id = "s3", op = "Status" }))
+  check("read once: the first answer comes from the file",
+    type(first.trackedInputs) == "table" and first.trackedInputs["111"] == "HDMI 2",
+    encodeJson(first.trackedInputs))
+  check("read once: three answers read device-state.json once in all",
+    fs.reads[STATE_FILE] == 1, tostring(fs.reads[STATE_FILE]))
 end
 
 -- == The hooks install once =================================================

@@ -17,7 +17,7 @@ const path = require("node:path");
 const zlib = require("node:zlib");
 const { execFile, spawn } = require("node:child_process");
 const { downloadVerified } = require("./self-update");
-const { compareVersions, fetchHubVersion } = require("./updates");
+const { compareVersions, fetchHubVersion, isGitHubUrl } = require("./updates");
 
 const SCRIPT_PATH = path.join(__dirname, "hub-update", "hub_update.sh");
 const HUB_BREADCRUMB = "payload/scripts/codex_breadcrumb.sh";
@@ -39,7 +39,6 @@ const HUB_FILES = {
   "payload/mqtt/codexmqtt.lua": ["/pkg/codexmqtt/codexmqtt.lua", "644", 1],
   "payload/bin/codex_portal": ["/data/codex/bin/codex_portal", "755", 0],
   "payload/bin/codex_dhcpd": ["/data/codex/bin/codex_dhcpd", "755", 0],
-  "payload/bin/dropbearmulti": ["/data/codex/bin/dropbearmulti", "755", 0],
   "payload/scripts/dropbear": ["/usr/sbin/dropbear", "755", 0],
   "payload/scripts/dropbearkey": ["/usr/sbin/dropbearkey", "755", 0],
   "payload/scripts/init.sh": ["/data/codex/init.sh", "755", 1],
@@ -53,8 +52,12 @@ const HUB_FILES = {
   "payload/scripts/bundled_plugins.sh": ["/data/codex/bundled_plugins.sh", "755", 1],
   "payload/plugins/com.melodious.webos.stamp": ["/data/codex/plugins/bundled/com.melodious.webos.stamp", "644", 1],
   "payload/plugins/com.melodious.androidtv.stamp": ["/data/codex/plugins/bundled/com.melodious.androidtv.stamp", "644", 1],
+  "payload/plugins/com.melodious.roku.stamp": ["/data/codex/plugins/bundled/com.melodious.roku.stamp", "644", 1],
+  "payload/plugins/com.melodious.samsung.stamp": ["/data/codex/plugins/bundled/com.melodious.samsung.stamp", "644", 1],
   "payload/plugins/com.melodious.firetv.stamp": ["/data/codex/plugins/bundled/com.melodious.firetv.stamp", "644", 1],
   "payload/plugins/com.melodious.enigma2.stamp": ["/data/codex/plugins/bundled/com.melodious.enigma2.stamp", "644", 1],
+  "payload/plugins/com.melodious.denon.stamp": ["/data/codex/plugins/bundled/com.melodious.denon.stamp", "644", 1],
+  "payload/plugins/com.melodious.xbox.stamp": ["/data/codex/plugins/bundled/com.melodious.xbox.stamp", "644", 1],
   "payload/androidtv/input-presets.json": ["/data/codex/androidtv-input-presets.json", "644", 1],
   "payload/scripts/usb_eth_service.sh": ["/data/codex/usb_eth_service.sh", "755", 1],
   "payload/modules/usb-net/r8152.ko": ["/data/codex/modules/usb-net/r8152.ko", "644", 1],
@@ -78,8 +81,12 @@ const HUB_INSTALLER_HELPERS = new Set(["payload/helpers/codex_flash_free"]);
 // tools/releases/release.py.
 const HUB_PLUGIN_PACKAGES = new Set(["payload/plugins/com.melodious.webos.mpk",
   "payload/plugins/com.melodious.androidtv.mpk",
+  "payload/plugins/com.melodious.roku.mpk",
+  "payload/plugins/com.melodious.samsung.mpk",
   "payload/plugins/com.melodious.firetv.mpk",
-  "payload/plugins/com.melodious.enigma2.mpk"]);
+  "payload/plugins/com.melodious.enigma2.mpk",
+  "payload/plugins/com.melodious.denon.mpk",
+  "payload/plugins/com.melodious.xbox.mpk"]);
 const PLUGIN_STAMP_SUFFIX = ".stamp";
 // Build-time patch inputs that release.py ships inside the hub zip (used by
 // install_webui.py to patch hal; the desktop path installs the prebuilt hal
@@ -99,7 +106,23 @@ const DROPBEAR_BUILDS = new Map([
   ["ceabc15471be6f67f1e13fccd20a9508", "2025.89"],
 ]);
 
-const DROPBEAR_DEST = HUB_FILES["payload/bin/dropbearmulti"][0];
+// Dropbear is not in the hub zip (antivirus products quarantine it there). It
+// is fetched from the same release into memory, checked against the SHA-256
+// pinned here, and staged on the hub only when the hub does not already run
+// one of our builds. Same pin as dropbear_source.py and
+// build/pins/dropbearmulti; nothing is written to this computer's disk.
+const DROPBEAR_DEST = "/data/codex/bin/dropbearmulti";
+const DROPBEAR_ZIP_REL = "payload/bin/dropbearmulti";
+const DROPBEAR_ASSET = "dropbearmulti";
+const DROPBEAR_SHA256 = "3403183654a48993dcf66d7180954c88664b7044747276b617640aebe7a43ff2";
+const DROPBEAR_SIZE = 535652;
+const DROPBEAR_PIN_MD5 = "ceabc15471be6f67f1e13fccd20a9508";
+const DROPBEAR_DOWNLOAD_FAILED =
+  "Couldn't download the Dropbear SSH server from the Melodious release. Check this computer's internet connection, then try again. You can also choose a local dropbearmulti file.";
+const DROPBEAR_CHECKSUM_MISMATCH =
+  "The Dropbear SSH server that was downloaded is not the build Melodious ships (SHA-256 mismatch). Nothing was used. Download Melodious again, or choose a local dropbearmulti file.";
+const DROPBEAR_MISSING_ASSET =
+  "The Melodious release has no Dropbear SSH server to download. Download Melodious again, or choose a local dropbearmulti file.";
 
 /** The payload files whose copy on the hub (md5 by destination) differs. */
 function changedFiles(files, current) {
@@ -113,6 +136,32 @@ function changedFiles(files, current) {
 class HubUpdateError extends Error {}
 
 const md5 = (buf) => crypto.createHash("md5").update(buf).digest("hex");
+const sha256 = (buf) => crypto.createHash("sha256").update(buf).digest("hex");
+
+/** Verify the pinned Dropbear bytes; refuse anything else with a plain message. */
+function verifyDropbear(body) {
+  if (!Buffer.isBuffer(body) || body.length !== DROPBEAR_SIZE || sha256(body) !== DROPBEAR_SHA256) {
+    throw new HubUpdateError(DROPBEAR_CHECKSUM_MISMATCH);
+  }
+  return body;
+}
+
+/** Fetch the pinned Dropbear from the same release, in memory. */
+async function fetchDropbear({ release, fetchImpl = globalThis.fetch, allowUrl = isGitHubUrl, userAgent = "Melodious" }) {
+  const url = release?.assets?.[DROPBEAR_ASSET];
+  if (!url) throw new HubUpdateError(DROPBEAR_MISSING_ASSET);
+  if (!allowUrl(url)) throw new HubUpdateError(DROPBEAR_DOWNLOAD_FAILED);
+  let res;
+  try {
+    // GitHub's asset URL redirects to objects.githubusercontent.com; fetch
+    // follows it (the release URL itself was checked by allowUrl).
+    res = await fetchImpl(url, { headers: { "User-Agent": userAgent } });
+  } catch (err) {
+    throw new HubUpdateError(`${DROPBEAR_DOWNLOAD_FAILED} (${err?.message || err})`);
+  }
+  if (!res || !res.ok) throw new HubUpdateError(`${DROPBEAR_DOWNLOAD_FAILED} (HTTP ${res?.status ?? "?"})`);
+  return verifyDropbear(Buffer.from(await res.arrayBuffer()));
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** The key install_webui.py uses: the newest ~/.ssh/harmony_owner_* that isn't a .pub. */
@@ -198,6 +247,7 @@ async function unpackHubZip(zipPath, version) {
     const contents = {};
     for (const rel of files) contents[rel] = fs.readFileSync(path.join(top, rel));
     for (const rel of files) {
+      if (rel === DROPBEAR_ZIP_REL) continue; // an older zip; used only if the hub needs it
       if (!HUB_FILES[rel] && !HUB_INVENTORY_FILES.has(rel) && !HUB_INSTALLER_HELPERS.has(rel) && !HUB_PATCH_INPUTS.has(rel) &&
           !HUB_PLUGIN_PACKAGES.has(rel)) {
         throw new HubUpdateError(`The hub zip has ${rel}, which this app doesn't know how to install. Update this app first.`);
@@ -226,10 +276,14 @@ async function unpackHubZip(zipPath, version) {
     // The installer's free-flash probe (#452). Carried on the list itself so
     // every caller that passes the files on passes it too.
     Object.defineProperty(hubFiles, "flashProbe", { value: contents[FLASH_PROBE] ?? null, enumerable: false });
+    // Older hub zips (before 2.6.0-rc4) still carry Dropbear. Keep its bytes
+    // in memory as the offline source; it is not part of the file plan.
+    const zipDropbear = contents[DROPBEAR_ZIP_REL] ? verifyDropbear(contents[DROPBEAR_ZIP_REL]) : null;
     return {
       version,
       files: hubFiles,
       plugins: [...HUB_PLUGIN_PACKAGES].map((rel) => ({ rel, name: path.posix.basename(rel), body: contents[rel] })),
+      dropbear: zipDropbear,
     };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -239,6 +293,11 @@ async function unpackHubZip(zipPath, version) {
 /** Read every hub payload file from the release zip (unpacked with the system's unzip). */
 async function readHubPayload(zipPath, version) {
   return (await unpackHubZip(zipPath, version)).files;
+}
+
+/** The zip's Dropbear bytes (an older zip) or null, kept in memory only. */
+async function readZipDropbear(zipPath, version) {
+  return (await unpackHubZip(zipPath, version)).dropbear;
 }
 
 /** A hub zip the user chose: { version, files }, the version read from the zip's folder name. */
@@ -300,8 +359,13 @@ async function makeStage(ssh, root) {
 // #453: what a 32 MB hub must be able to hold. RAM keeps 4 MiB spare (as
 // install_webui.py's RAM_MARGIN_BYTES and hub_update.sh's check do) on top of
 // the staged files, the rollback copies and the handoff backup; /cache flash
-// keeps the jffs2 margin on top of what the files take there.
+// keeps the jffs2 margin on top of what the files take there. Staging on
+// /cache flash costs no RAM, so there the spare floor is lower (rc4 hub-VM
+// gate): 1 MiB for the apply shell, SSH and the cp/mv/md5sum it forks, and
+// the engine staying resident — the same floor hub_update.sh checks, so it
+// is checked here too, before anything is uploaded.
 const RAM_MARGIN_BYTES = 4 * 1024 * 1024;
+const FLASH_STAGE_RAM_MARGIN_BYTES = 1024 * 1024;
 const HANDOFF_BYTES = 256 * 1024;
 const FLASH_MARGIN_BYTES = 128 * 1024;
 const FLASH_MARGIN_PERCENT = 10;
@@ -317,10 +381,17 @@ const STAGE_GONE = "@@codex-update-stage-gone@@";
 // firmware download and writes /cache/tempOta, /cache/tempOta<version>.zip,
 // then /cache/ota-update.zip. An artifact there means /cache is not ours to
 // stage in, and stock's own crash logs and writes need room left afterwards.
+// /cache/factoryreset stays on the list: stock hal creates it on
+// sys.factoryreset "1"/"all", and the initramfs erases mtd:data and mtd:cache
+// at the next boot while it is there. The trailing `:` pins the exit to 0
+// when nothing is found (the loop's last test would otherwise exit 1 and read
+// as "didn't answer"); the leading test keeps a missing/unsearchable /cache
+// a genuine non-zero. Same probe string as install_webui.py.
 const CACHE_MIN_FREE_BYTES = 1024 * 1024;
 const CACHE_OTA_PROBE =
-  'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip /cache/ota-update-complete.zip /cache/factoryreset; do '
-  + '[ -e "$p" ] && echo "ota=$p"; done';
+  '[ -d /cache ] && [ -x /cache ] || exit 1; '
+  + 'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip /cache/ota-update-complete.zip /cache/factoryreset; do '
+  + '[ -e "$p" ] && echo "ota=$p"; done; :';
 
 const flashMargin = (estimate) => FLASH_MARGIN_BYTES + Math.floor((estimate * FLASH_MARGIN_PERCENT) / 100);
 
@@ -375,38 +446,52 @@ async function readHubStatus(ssh, script, files, stages = null) {
 }
 
 /**
- * Where a set of changed files can be staged, in preference order:
- * "ram" (as before), "cache" (/cache flash, which costs the hub no memory),
- * or null when it fits nowhere.
+ * The capacity planner, line for line install_webui.py capacity_placement
+ * (and install_webui.ps1 Get-CapacityPlacement); tools/installer_contract_smoke.py
+ * runs the same vectors through all three. costs: per changed file in install
+ * order, [staged bytes, rollback bytes, bytes on /cache flash]. Returns
+ * { batches: [{ idx: [..], where: "ram" | "cache" }], refused: index | null }.
  */
-function placementFor(files, { memfreeBytes, cacheAvail, estimates, sizes }) {
-  const staged = files.reduce((n, f) => n + f.body.length, 0);
-  const rollback = files.reduce((n, f) => n + (sizes.get(f.dest) || 0), 0);
-  if (memfreeBytes >= staged + rollback + HANDOFF_BYTES + RAM_MARGIN_BYTES) return "ram";
-  if (cacheAvail !== null) {
-    const onFlash = files.reduce((n, f) => n + estimates.get(f.dest), 0) +
-      files.reduce((n, f) => n + Math.floor((estimates.get(f.dest) * (sizes.get(f.dest) || 0)) / Math.max(f.body.length, 1)), 0) +
-      HANDOFF_BYTES;
-    // Leave stock room for its own crash logs and firmware writes: a full
-    // /cache breaks the hub's own software (#460).
-    if (cacheAvail >= onFlash + flashMargin(onFlash) + CACHE_MIN_FREE_BYTES) return "cache";
-  }
-  return null;
-}
-
-/** Split the changed files into batches that each fit RAM or /cache flash. */
-function planBatches(changed, ctx) {
+function capacityPlacement(costs, ramFree, cacheAvail) {
+  const fits = (idx) => {
+    let staged = 0;
+    let rollback = 0;
+    let onCache = HANDOFF_BYTES;
+    for (const i of idx) { staged += costs[i][0]; rollback += costs[i][1]; onCache += costs[i][2]; }
+    if (ramFree >= staged + rollback + HANDOFF_BYTES + RAM_MARGIN_BYTES) return "ram";
+    if (cacheAvail !== null && ramFree >= FLASH_STAGE_RAM_MARGIN_BYTES &&
+        cacheAvail >= onCache + flashMargin(onCache) + CACHE_MIN_FREE_BYTES) return "cache";
+    return "";
+  };
+  if (!costs.length) return { batches: [], refused: null };
   const batches = [];
   let batch = [];
-  for (const f of changed) {
-    const trial = [...batch, f];
-    if (placementFor(trial, ctx)) { batch = trial; continue; }
-    if (batch.length) batches.push(batch);
-    batch = [f];
-    if (!placementFor(batch, ctx)) return null; // this one file fits nowhere
+  let where = "";
+  for (let i = 0; i < costs.length; i++) {
+    const w = fits([...batch, i]);
+    if (w) { batch = [...batch, i]; where = w; continue; }
+    if (batch.length) batches.push({ idx: batch, where });
+    const alone = fits([i]);
+    if (!alone) return { batches: [], refused: i };
+    batch = [i];
+    where = alone;
   }
-  if (batch.length) batches.push(batch);
-  return batches;
+  batches.push({ idx: batch, where });
+  return { batches, refused: null };
+}
+
+/** [staged, rollback, bytes on /cache] for one changed file. */
+function fileCosts(f, { estimates, sizes }) {
+  const old = sizes.get(f.dest) || 0;
+  const est = estimates.get(f.dest);
+  return [f.body.length, old, est + Math.floor((est * old) / Math.max(f.body.length, 1))];
+}
+
+/** Split the changed files into batches that each fit RAM or /cache flash: [{ files, where }], or null. */
+function planBatches(changed, ctx) {
+  const plan = capacityPlacement(changed.map((f) => fileCosts(f, ctx)), ctx.memfreeBytes, ctx.cacheAvail);
+  if (plan.refused !== null) return null;
+  return plan.batches.map((b) => ({ files: b.idx.map((i) => changed[i]), where: b.where }));
 }
 
 /**
@@ -438,6 +523,7 @@ async function updateHub({
   fetchImpl,
   allowUrl,
   userAgent = "Melodious",
+  dropbearBody = null,
   onStep = () => {},
   pollMs = 2000,
   rebootWaitMs = 20000,
@@ -475,7 +561,14 @@ async function updateHub({
     }
     stages.push(statusStage);
     await ssh(`cat > ${statusStage}/hub_update.sh`, { input: script });
-    const status = await ssh(`sh ${statusStage}/hub_update.sh status ${files.map((f) => f.dest).join(" ")}`);
+    const statusDests = [...files.map((f) => f.dest), DROPBEAR_DEST];
+    const status = await ssh(`sh ${statusStage}/hub_update.sh status ${statusDests.join(" ")}`);
+    // #575: status trims an oversized last-boot.log as the update's first
+    // hub command; say what it recovered before anything is judged.
+    const freedLogKb = Number(/^flash_log_freed_kb (\d+)$/m.exec(status)?.[1] ?? 0);
+    if (freedLogKb > 0) {
+      onStep(`Freed ${freedLogKb} KB from an oversized last-boot.log on the hub…`);
+    }
     if (!/^hub_id yes$/m.test(status)) {
       throw new HubUpdateError("This hub has no Melodious setup yet. Install it once with the installer.");
     }
@@ -484,6 +577,27 @@ async function updateHub({
     }
     const current = new Map();
     for (const m of status.matchAll(/^file (\S+) (\S+)$/gm)) current.set(m[2], m[1]);
+    // Dropbear is fetched only when this hub does not already run one of our
+    // builds. An older hub zip's copy, or a chosen local file, is the offline
+    // fallback; both are checked against the pin before use.
+    // Even a forced reinstall leaves a hub that already runs one of our
+    // builds alone: "if the hub already has it, download nothing".
+    if (!DROPBEAR_BUILDS.has(current.get(DROPBEAR_DEST))) {
+      let body = dropbearBody || payload?.dropbear || null;
+      if (body) {
+        body = verifyDropbear(Buffer.from(body));
+        onStep("Using the local Dropbear copy…");
+      } else if (release) {
+        onStep("Downloading Dropbear from the release (checked against SHA-256)…");
+        body = await fetchDropbear({ release, fetchImpl, allowUrl, userAgent });
+      } else {
+        throw new HubUpdateError(
+          "This hub needs Melodious's Dropbear SSH server, and this update has no GitHub release to fetch it from. " +
+            "Choose a local dropbearmulti file, or update from the release on GitHub."
+        );
+      }
+      files.push({ rel: DROPBEAR_ZIP_REL, dest: DROPBEAR_DEST, mode: "755", reboot: 0, body, md5: md5(body), name: "payload_bin_dropbearmulti" });
+    }
     // #453: what a rollback copy of each destination would cost.
     const sizes = new Map();
     for (const m of status.matchAll(/^file_size (\d+) (\S+)$/gm)) sizes.set(m[2], Number(m[1]));
@@ -546,8 +660,17 @@ async function updateHub({
       }
     }
     const ctx = { memfreeBytes: memfreeKb * 1024, cacheAvail, estimates, sizes };
-    const batches = changed.length ? planBatches(changed, ctx) : [[]];
+    const batches = changed.length ? planBatches(changed, ctx) : [{ files: [], where: "ram" }];
     if (!batches) {
+      // Below the flash-stage floor the hub-side script would refuse after
+      // the upload (rc4 hub-VM gate): say so plainly, before sending.
+      if (memfreeKb < FLASH_STAGE_RAM_MARGIN_BYTES / 1024) {
+        throw new HubUpdateError(
+          `This hub can't hold this update: it doesn't have enough free memory for a safe update (${memfreeKb} kB free, ${FLASH_STAGE_RAM_MARGIN_BYTES / 1024} kB needed)` +
+          (cacheNote ? `, and its /cache flash can't be used (${cacheNote})` : "") +
+          ". Nothing was changed. Free memory on the hub (reboot it), then try again."
+        );
+      }
       const staged = changed.reduce((n, f) => n + f.body.length, 0);
       const rollback = changed.reduce((n, f) => n + (sizes.get(f.dest) || 0), 0);
       throw new HubUpdateError(
@@ -557,13 +680,25 @@ async function updateHub({
       );
     }
     const anyReboot = changed.some((f) => f.reboot);
+    let preflightOk = false;
+    let preflightPruned = false;
+    if (batches.length > 1 && files.flashProbe && changed.length) {
+      const flashAll = changed.map((f) => `${estimates.get(f.dest)} ${f.body.length} ${f.dest}`).join("\n") + "\n";
+      await ssh(`cat > ${statusStage}/flash_all`, { input: Buffer.from(flashAll) });
+      const preOut = await ssh(`sh ${statusStage}/hub_update.sh preflight ${statusStage} || true`);
+      const preRes = parseResult(preOut);
+      if (!preRes || preRes.code !== "ok") {
+        throw new HubUpdateError(preRes?.text || "The hub doesn't have enough free flash for this update. Nothing changed.");
+      }
+      preflightOk = true;
+      preflightPruned = /\bpruned\b/.test(preRes.text);
+    }
 
     let rebooted = false;
-    for (const [index, batch] of batches.entries()) {
+    for (const [index, { files: batch, where: placement }] of batches.entries()) {
       const last = index === batches.length - 1;
       // A fresh staging folder per batch: its log is what the app polls for
       // this batch's RESULT, and its rollback copies belong to this batch.
-      const placement = batch.length ? placementFor(batch, ctx) : "ram";
       const stage = await makeStage(ssh, placement === "cache" ? CACHE_ROOT : RAM_ROOT);
       stages.push(stage);
       await ssh(`cat > ${stage}/hub_update.sh`, { input: script });
@@ -622,6 +757,9 @@ async function updateHub({
         await ssh(`cat > ${stage}/flash`, { input: Buffer.from(estimatesText) });
         await ssh(`cat > ${stage}/codex_flash_free && chmod 700 ${stage}/codex_flash_free`, { input: files.flashProbe });
       }
+      if (preflightOk) await ssh(`cat > ${stage}/preflight-ok`, { input: Buffer.alloc(0) });
+      if (preflightPruned) await ssh(`cat > ${stage}/pruned`, { input: Buffer.alloc(0) });
+      if (!last) await ssh(`cat > ${stage}/no-handoff`, { input: Buffer.alloc(0) });
 
       onStep("Installing on the hub…");
       // The launch may already have reached the hub even if SSH reports an error.
@@ -630,6 +768,7 @@ async function updateHub({
       const stageToken = stage.slice(stage.lastIndexOf("/") + 1);
       let result = null;
       let lastStep = "";
+      let hubLog = "";
       const deadline = Date.now() + 6 * 60 * 1000;
       while (!result && Date.now() < deadline) {
         await sleep(pollMs);
@@ -647,6 +786,7 @@ async function updateHub({
           continue; // the hub keeps going on its own; try again
         }
         const probe = parseUpdateProbe(out, stageToken);
+        if (probe.log) hubLog = probe.log;
         const step = [...probe.log.matchAll(/^STEP (\S+)/gm)].pop()?.[1];
         if (step && step !== lastStep) {
           lastStep = step;
@@ -670,7 +810,9 @@ async function updateHub({
       canRemoveStages = (result.code === "ok" && result.text === "restarted") ||
         ["refused", "nothing-changed", "rolled-back"].includes(result.code);
       if (result.code !== "ok" && result.code !== "rebooted") {
-        throw new HubUpdateError(result.text || `The hub update ended with ${result.code}.`);
+        const err = new HubUpdateError(result.text || `The hub update ended with ${result.code}.`);
+        err.hubLog = hubLog; // what hub_update.sh did, for the log and Details
+        throw err;
       }
       if (result.text === "reboot") {
         rebooted = true;
@@ -761,4 +903,4 @@ async function updateHub({
   }
 }
 
-module.exports = { DROPBEAR_BUILDS, FLASH_PROBE, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HUB_PLUGIN_PACKAGES, HubUpdateError, changedFiles, defaultSshPath, findHubKey, flashEstimate, placementFor, planBatches, readHubPayload, readLocalHubZip, unzipCommand, updateHub };
+module.exports = { DROPBEAR_BUILDS, DROPBEAR_DEST, DROPBEAR_SHA256, DROPBEAR_SIZE, FLASH_PROBE, FLASH_STAGE_RAM_MARGIN_BYTES, HUB_FILES, HUB_INSTALLER_HELPERS, HUB_PATCH_INPUTS, HUB_PLUGIN_PACKAGES, HubUpdateError, changedFiles, defaultSshPath, fetchDropbear, flashEstimate, findHubKey, capacityPlacement, planBatches, readHubPayload, readLocalHubZip, readZipDropbear, unzipCommand, updateHub };

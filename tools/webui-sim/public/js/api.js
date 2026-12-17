@@ -1,5 +1,13 @@
 import { serializeForm, extractMsgDiv } from "./setup-parsers.js";
 
+/* The hub's 507 refusal (32 MB stage 1: a save is refused before anything
+   is written when free memory can't cover it safely). Whatever wording a
+   hub build sends, a save path shows this: what happened, that nothing
+   changed, and what to do — try again in a moment, restart if it keeps
+   happening. */
+export const LOW_MEMORY_MESSAGE =
+  "Not enough free memory on this hub right now to save safely. Nothing was changed; try again in a moment, and restart the hub if it keeps happening.";
+
 export class ApiError extends Error {
   // data: the hub's JSON answer, when it sent one (e.g. { restricted: true }).
   constructor(message, status, data = null) {
@@ -38,18 +46,24 @@ async function request(path, { method = "GET", body, form, rawBody, binaryBody }
   }
 
   const raw = await response.text();
+  // A busy hub says when to come back (503 with Retry-After, in seconds).
+  const fail = (message, data = null) => {
+    const error = new ApiError(message, response.status, data);
+    const after = Number(response.headers?.get?.("Retry-After"));
+    if (Number.isFinite(after) && after > 0) error.retryAfter = after;
+    return error;
+  };
   let json = null;
   if (raw) {
     try {
       json = JSON.parse(raw);
     } catch (_) {
-      throw new ApiError(raw.slice(0, 120) || `HTTP ${response.status}`, response.status);
+      throw fail(response.status === 507 ? LOW_MEMORY_MESSAGE : raw.trim().slice(0, 120) || `HTTP ${response.status}`);
     }
   }
 
   if (!response.ok || (json && json.ok === false)) {
-    const message = (json && (json.error || json.message)) || `HTTP ${response.status}`;
-    throw new ApiError(message, response.status, json);
+    throw fail(response.status === 507 ? LOW_MEMORY_MESSAGE : (json && (json.error || json.message)) || `HTTP ${response.status}`, json);
   }
   return json ?? { ok: true };
 }
@@ -89,6 +103,17 @@ export function saveActivity({ baseRevision, activityList, mapList, functionList
     method: "POST",
     body: { baseRevision, activityList, mapList, functionList, syncRemote },
   });
+}
+
+// Publish the saved setup to the paired remotes again, without a change.
+export function syncActivities() {
+  return request("/api/activity-sync", { method: "POST" });
+}
+
+// Store an activity icon (70x70 PNG and its 38x38 thumbnail, data: URLs);
+// answers its ImageKey, which the activity carries from its next save.
+export function saveActivityIcon({ image, thumbnail }) {
+  return request("/api/activity-icon", { method: "POST", body: { image, thumbnail } });
 }
 
 // Every activity's time restrictions: { activities: { "<id>": [{ days, start, end }] } }.
@@ -237,6 +262,17 @@ export function setRemoteDiagnostics(action, { restart = false } = {}) {
   return request("/api/remotes/diagnostics", {
     method: "POST",
     body: restart ? { action, restart: true } : { action },
+  });
+}
+
+// #278: "Repair hub setup". A hub that Logitech's cloud activated in mode 2
+// keeps that mode after it is rooted, so a screen remote pairs and never
+// syncs. The hub saves a copy of its setup file, changes the mode to 3 and
+// restarts. Only sent after the person has read what it will do.
+export function repairHubSetup() {
+  return request("/api/remotes/diagnostics", {
+    method: "POST",
+    body: { action: "repair_hub_setup", confirm: true },
   });
 }
 
@@ -564,6 +600,81 @@ export function saveEnigma2Devices({ devices, dryRun = false }) {
   return request("/api/enigma2/devices", { method: "POST", body: { devices, dryRun } });
 }
 
+/* -- Denon / Marantz receivers and HEOS players (com.melodious.denon) -- */
+
+export function getDenonStatus() {
+  return request("/api/denon/status");
+}
+
+export function discoverDenon() {
+  return request("/api/denon/discover");
+}
+
+export function discoverDenonStatus() {
+  return request("/api/denon/discover-status");
+}
+
+export function startDenonPairing({ typeId, host, name, pid }) {
+  return request("/api/denon/pair-start", { method: "POST", body: { typeId, host, name, pid } });
+}
+
+export function getDenonPairing() {
+  return request("/api/denon/pair-status");
+}
+
+export function cancelDenonPairing() {
+  return request("/api/denon/pair-cancel", { method: "POST", body: {} });
+}
+
+export function forgetDenon({ id }) {
+  return request("/api/denon/forget", { method: "POST", body: { id } });
+}
+
+export function refreshDenon({ id }) {
+  return request("/api/denon/refresh", { method: "POST", body: { id } });
+}
+
+/** The hub's whole set of Denon/Marantz receivers (CommitDenonDevices). */
+export function saveDenonDevices({ devices, dryRun = false }) {
+  return request("/api/denon/devices", { method: "POST", body: { devices, dryRun } });
+}
+
+/** The hub's whole set of HEOS players (CommitHeosDevices). */
+export function saveHeosDevices({ devices, dryRun = false }) {
+  return request("/api/denon/heos-devices", { method: "POST", body: { devices, dryRun } });
+}
+
+/* -- Xbox consoles (com.melodious.xbox plugin, proxied by codex_webui) ----- */
+
+export function getXboxStatus() {
+  return request("/api/xbox/status");
+}
+
+export function discoverXboxConsoles() {
+  return request("/api/xbox/discover");
+}
+
+export function startXboxPairing({ host, name }) {
+  return request("/api/xbox/pair-start", { method: "POST", body: { host, name } });
+}
+
+export function getXboxPairing() {
+  return request("/api/xbox/pair-status");
+}
+
+export function cancelXboxPairing() {
+  return request("/api/xbox/pair-cancel", { method: "POST", body: {} });
+}
+
+export function forgetXbox({ id }) {
+  return request("/api/xbox/forget", { method: "POST", body: { id } });
+}
+
+/** The hub's whole set of Xbox devices (codexactivity CommitXboxDevices). */
+export function saveXboxDevices({ devices, dryRun = false }) {
+  return request("/api/xbox/devices", { method: "POST", body: { devices, dryRun } });
+}
+
 /** The hub's whole set of Nintendo Switch 2 wake devices (codexactivity CommitSwitch2Devices). */
 export function saveSwitch2Devices({ devices, dryRun = false }) {
   return request("/api/switch2/devices", { method: "POST", body: { devices, dryRun } });
@@ -606,6 +717,79 @@ export function sendWebOsCommand({ device, command }) {
 /** The hub's whole set of native LG webOS TV devices (codexactivity CommitWebOsDevices). */
 export function saveWebOsDevices({ devices, dryRun = false }) {
   return request("/api/webos/devices", { method: "POST", body: { devices, dryRun } });
+}
+
+/* -- Rokus (com.melodious.roku plugin, proxied by codex_webui) ---------------- */
+
+export function getRokuStatus() {
+  return request("/api/roku/status");
+}
+
+export function discoverRokus() {
+  return request("/api/roku/discover");
+}
+
+export function startRokuPairing(body) {
+  return request("/api/roku/pair-start", { method: "POST", body });
+}
+
+export function getRokuPairStatus() {
+  return request("/api/roku/pair-status");
+}
+
+export function cancelRokuPairing() {
+  return request("/api/roku/pair-cancel", { method: "POST", body: {} });
+}
+
+export function refreshRokuApps({ id }) {
+  return request("/api/roku/refresh", { method: "POST", body: { id } });
+}
+
+export function forgetRoku({ id }) {
+  return request("/api/roku/forget", { method: "POST", body: { id } });
+}
+
+/** The hub's whole set of Roku devices (codexactivity CommitRokuDevices). */
+export function saveRokuDevices({ devices, dryRun = false }) {
+  return request("/api/roku/devices", { method: "POST", body: { devices, dryRun } });
+}
+
+/* -- Samsung Tizen TVs (com.melodious.samsung plugin, proxied by codex_webui) - */
+
+export function getSamsungStatus() {
+  return request("/api/samsung/status");
+}
+
+export function saveSamsungTv(body) {
+  return request("/api/samsung/save", { method: "POST", body });
+}
+
+export function startSamsungPairing(body) {
+  return request("/api/samsung/pair-start", { method: "POST", body });
+}
+
+export function getSamsungPairStatus() {
+  return request("/api/samsung/pair-status");
+}
+
+export function cancelSamsungPairing() {
+  return request("/api/samsung/pair-cancel", { method: "POST", body: {} });
+}
+
+export function submitSamsungPairing(body) {
+  return request("/api/samsung/pair-submit", { method: "POST", body });
+}
+
+export function refreshSamsungTv({ id }) {
+  return request("/api/samsung/refresh", { method: "POST", body: { id } });
+}
+
+export function forgetSamsungTv({ id }) {
+  return request("/api/samsung/forget", { method: "POST", body: { id } });
+}
+
+export function sendSamsungCommand({ device, command }) {
+  return request("/api/samsung/cmd", { method: "POST", body: { device, command } });
 }
 
 export function getSimEvents() {

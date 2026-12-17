@@ -549,5 +549,84 @@ check("icons: other fields and activities without icons are not a change",
 check("icons: odd input does not throw", changed(nil, "junk") == false and changed(nil, nil) == false and
   changed({ Activities = { "junk", a1 } }, list(a1)) == false)
 
+-- Roku favorites (#614): a RokuApps entry's picture is the stick's own app
+-- icon. The hub lists it with the Roku's icon address (from the device's
+-- SSDP uid, the way the stock Roku plugin finds it) and that address, keeps
+-- the ci_<uuid> name a recorded picture asks for, and records
+-- ci_roku<app id> on a favorite that had no picture when its icon lands.
+local fakeScanResults = {}
+package.preload["tasks.connectserver.apihandler.ssdp"] = function()
+  return { lastScanResults = function() return fakeScanResults end }
+end
+
+local function seedRoku()
+  resetHub({
+    ActivityList = { Activities = {} },
+    DeviceList = { DevicesWithFeatures = {
+      { Device = { ["Id-"] = 556, ContentProfileKey = 556,
+          AutoDetectedDevice = { Id = "roku-uid-1" } } },
+    } },
+    CD_556 = { id = "roku", services = { RokuApps = { dialPositions = {
+      { number = "12", name = "Netflix", station = "RokuApps-12", added = false },
+      { number = "13", name = "Prime Video", station = "RokuApps-13", added = false, image = "abcd-13.png" },
+      { number = "tvinput.dtv", name = "Live TV", station = "RokuApps-tvinput.dtv", added = false },
+    } } } },
+    Settings = { Settings = {} },
+  })
+end
+
+seedRoku()
+fakeScanResults = {}
+r = call("RemoteImages")
+list = byName(r.images)
+check("roku unseen from the start: only the recorded picture is listed, on its Logitech address",
+  #r.images == 1 and list["ci_abcd-13"] ~= nil and
+  list["ci_abcd-13"].uri == "content-image://1.0/image/abcd-13.png" and list["ci_roku12"] == nil,
+  encodeJson(r.images))
+
+seedRoku()
+fakeScanResults = { ["roku-uid-1"] = { ipAddress = "http://192.168.1.50/", plugin = "roku" } }
+r = call("RemoteImages")
+list = byName(r.images)
+check("roku list: the stick's icon address for its apps, the recorded name kept, tv inputs skipped",
+  #r.images == 2 and r.missing == 2 and
+  list["ci_roku12"] and list["ci_roku12"].uri == "http://192.168.1.50:8060/query/icon/12" and
+  list["ci_roku12"].rokuAddress == "192.168.1.50" and list["ci_roku12"].channel == "Netflix" and
+  list["ci_abcd-13"] and list["ci_abcd-13"].uri == "http://192.168.1.50:8060/query/icon/13" and
+  list["ci_abcd-13"].rokuAddress == "192.168.1.50",
+  encodeJson(r.images))
+
+hub.staged[imageFile(7)] = png(144, 144, "roku-icon")
+r = call("CommitRemoteImages", { images = { { name = "ci_roku12", file = imageFile(7) } } })
+check("roku sync: the icon is stored and recorded on the favorite",
+  r.ok == true and #r.saved == 1 and r.saved[1] == "ci_roku12" and
+  hub.files["ci_roku12"].bytes == png(144, 144, "roku-icon"), encodeJson(r))
+local rokuCd = decodeJson(hub.files["CD_556"].text)
+local netflix = rokuCd.services.RokuApps.dialPositions[1]
+check("roku sync: the favorite now records roku12.png, so the remote asks for the stored icon",
+  netflix.image == "roku12.png", encodeJson(rokuCd))
+r = call("RemoteImages")
+list = byName(r.images)
+check("roku list after sync: stored, and the tv input still has no entry",
+  list["ci_roku12"].name == "ci_roku12" and list["ci_roku12"].stored == true and
+  list["ci_roku12"].uri == "http://192.168.1.50:8060/query/icon/12" and r.missing == 1,
+  encodeJson(r.images))
+
+-- The hub has not seen the stick (no SSDP result): a recorded picture keeps
+-- its Logitech address, and a favorite with no picture is not listed until
+-- the hub knows the Roku's address.
+fakeScanResults = {}
+r = call("RemoteImages")
+list = byName(r.images)
+check("roku unseen: recorded pictures keep the content-image address",
+  list["ci_abcd-13"] and list["ci_abcd-13"].uri == "content-image://1.0/image/abcd-13.png" and
+  list["ci_abcd-13"].rokuAddress == nil and
+  list["ci_roku12"] and list["ci_roku12"].stored == true and
+  list["ci_roku12"].uri == "content-image://1.0/image/roku12.png" and r.missing == 1,
+  encodeJson(r.images))
+seedRoku()
+seed()
+fakeScanResults = {}
+
 print(string.format("%d/%d checks passed", count - failures, count))
 os.exit(failures == 0 and 0 or 1)

@@ -552,6 +552,417 @@ static int semantic_json_nodes_equal(
     }
 }
 
+#define SJ_STREAM_THRESHOLD 65536
+
+struct sj_reader {
+    FILE *fp;
+    const unsigned char *mem;
+    size_t mem_len;
+    size_t mem_pos;
+    unsigned char buf[4096];
+    size_t buf_pos;
+    size_t buf_len;
+    size_t total_read;
+    size_t max_len;
+    int io_err;
+};
+
+static uint64_t sj_mix64(uint64_t x) {
+    x += UINT64_C(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return x ^ (x >> 31);
+}
+
+static void sj_hash_step(struct semantic_json_hash *h, uint64_t v) {
+    h->h1 = sj_mix64(h->h1 ^ v);
+    h->h2 = sj_mix64(h->h2 + v + UINT64_C(0x517cc1b727220a95));
+}
+
+static int sj_fill(struct sj_reader *r, size_t need) {
+    if (!r->fp) return (r->mem_len - r->mem_pos) >= need;
+    if ((r->buf_len - r->buf_pos) >= need) return 1;
+    if (r->io_err) return 0;
+    if (r->buf_pos > 0) {
+        size_t rem = r->buf_len - r->buf_pos;
+        if (rem > 0) memmove(r->buf, r->buf + r->buf_pos, rem);
+        r->buf_len = rem;
+        r->buf_pos = 0;
+    }
+    while (r->buf_len < need) {
+        size_t room = sizeof(r->buf) - r->buf_len;
+        size_t got = fread(r->buf + r->buf_len, 1, room, r->fp);
+        if (ferror(r->fp)) {
+            r->io_err = 1;
+            return 0;
+        }
+        if (got == 0) break;
+        if (got > r->max_len - r->total_read) {
+            r->io_err = 1;
+            return 0;
+        }
+        r->total_read += got;
+        r->buf_len += got;
+    }
+    return (r->buf_len - r->buf_pos) >= need;
+}
+
+static int sj_peek(struct sj_reader *r, size_t off) {
+    if (!r->fp) {
+        if (off >= r->mem_len - r->mem_pos) return -1;
+        return (int)r->mem[r->mem_pos + off];
+    }
+    if (!sj_fill(r, off + 1)) return -1;
+    return (int)r->buf[r->buf_pos + off];
+}
+
+static void sj_consume(struct sj_reader *r, size_t count) {
+    if (!r->fp) {
+        r->mem_pos += count;
+    } else {
+        r->buf_pos += count;
+    }
+}
+
+static int sj_getc(struct sj_reader *r) {
+    int c = sj_peek(r, 0);
+    if (c >= 0) sj_consume(r, 1);
+    return c;
+}
+
+static void sj_skip_space(struct sj_reader *r) {
+    for (;;) {
+        int c = sj_peek(r, 0);
+        if (c < 0 || !isspace((unsigned char)c)) break;
+        sj_consume(r, 1);
+    }
+}
+
+static int sj_hex4(struct sj_reader *r, size_t off, unsigned long *out) {
+    unsigned long v = 0;
+    int i;
+    for (i = 0; i < 4; i++) {
+        int c = sj_peek(r, off + (size_t)i);
+        int d = c >= 0 ? semantic_json_hex((char)c) : -1;
+        if (d < 0) return -1;
+        v = (v << 4) | (unsigned long)d;
+    }
+    *out = v;
+    return 0;
+}
+
+static int sj_hash_string(struct sj_reader *r, struct semantic_json_hash *out) {
+    struct semantic_json_hash h;
+    uint64_t count = 0;
+    if (sj_getc(r) != '"') return -1;
+    h.h1 = UINT64_C(0x41a3c5d7e9f1b203);
+    h.h2 = UINT64_C(0x42b4d6e8fa02c314);
+    for (;;) {
+        int c = sj_getc(r);
+        unsigned long cp;
+        if (c < 0) return -1;
+        if (c == '"') {
+            sj_hash_step(&h, count);
+            *out = h;
+            return 0;
+        }
+        if ((unsigned char)c < 0x20) return -1;
+        if (c == '\\') {
+            int esc = sj_getc(r);
+            if (esc < 0) return -1;
+            switch (esc) {
+                case '"': cp = '"'; break;
+                case '\\': cp = '\\'; break;
+                case '/': cp = '/'; break;
+                case 'b': cp = '\b'; break;
+                case 'f': cp = '\f'; break;
+                case 'n': cp = '\n'; break;
+                case 'r': cp = '\r'; break;
+                case 't': cp = '\t'; break;
+                case 'u':
+                    if (sj_hex4(r, 0, &cp) != 0) return -1;
+                    sj_consume(r, 4);
+                    if (cp >= 0xd800 && cp <= 0xdbff &&
+                            sj_peek(r, 0) == '\\' && sj_peek(r, 1) == 'u') {
+                        unsigned long low = 0;
+                        if (sj_hex4(r, 2, &low) == 0 && low >= 0xdc00 && low <= 0xdfff) {
+                            sj_consume(r, 6);
+                            cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                        }
+                    }
+                    break;
+                default:
+                    return -1;
+            }
+        } else if (c < 0x80) {
+            cp = (unsigned long)c;
+        } else {
+            int digits;
+            if ((c & 0xe0) == 0xc0) {
+                digits = 1;
+                cp = (unsigned long)(c & 0x1f);
+            } else if ((c & 0xf0) == 0xe0) {
+                digits = 2;
+                cp = (unsigned long)(c & 0x0f);
+            } else if ((c & 0xf8) == 0xf0) {
+                digits = 3;
+                cp = (unsigned long)(c & 0x07);
+            } else {
+                return -1;
+            }
+            while (digits--) {
+                int cont = sj_getc(r);
+                if (cont < 0 || (cont & 0xc0) != 0x80) return -1;
+                cp = (cp << 6) | (unsigned long)(cont & 0x3f);
+            }
+        }
+        sj_hash_step(&h, (uint64_t)cp);
+        count++;
+    }
+}
+
+static int sj_hash_number(struct sj_reader *r, struct semantic_json_hash *out) {
+    char buf[128];
+    struct semantic_json_hash fallback;
+    size_t len = 0;
+    int overflow = 0, c;
+    fallback.h1 = UINT64_C(0x51789abcdef01234);
+    fallback.h2 = UINT64_C(0x5289abcdef012345);
+    c = sj_peek(r, 0);
+    if (c == '-') {
+        sj_consume(r, 1);
+        buf[len++] = '-';
+        sj_hash_step(&fallback, (uint64_t)'-');
+        c = sj_peek(r, 0);
+    }
+    if (c < 0) return -1;
+    if (c == '0') {
+        sj_consume(r, 1);
+        buf[len++] = '0';
+        sj_hash_step(&fallback, (uint64_t)'0');
+    } else {
+        if (c < '1' || c > '9') return -1;
+        while ((c = sj_peek(r, 0)) >= '0' && c <= '9') {
+            sj_consume(r, 1);
+            if (len + 1 < sizeof(buf)) buf[len++] = (char)c;
+            else overflow = 1;
+            sj_hash_step(&fallback, (uint64_t)c);
+        }
+    }
+    if (sj_peek(r, 0) == '.') {
+        sj_consume(r, 1);
+        if (len + 1 < sizeof(buf)) buf[len++] = '.';
+        else overflow = 1;
+        sj_hash_step(&fallback, (uint64_t)'.');
+        c = sj_peek(r, 0);
+        if (c < '0' || c > '9') return -1;
+        while ((c = sj_peek(r, 0)) >= '0' && c <= '9') {
+            sj_consume(r, 1);
+            if (len + 1 < sizeof(buf)) buf[len++] = (char)c;
+            else overflow = 1;
+            sj_hash_step(&fallback, (uint64_t)c);
+        }
+    }
+    c = sj_peek(r, 0);
+    if (c == 'e' || c == 'E') {
+        sj_consume(r, 1);
+        if (len + 1 < sizeof(buf)) buf[len++] = (char)c;
+        else overflow = 1;
+        sj_hash_step(&fallback, (uint64_t)c);
+        c = sj_peek(r, 0);
+        if (c == '+' || c == '-') {
+            sj_consume(r, 1);
+            if (len + 1 < sizeof(buf)) buf[len++] = (char)c;
+            else overflow = 1;
+            sj_hash_step(&fallback, (uint64_t)c);
+            c = sj_peek(r, 0);
+        }
+        if (c < '0' || c > '9') return -1;
+        while ((c = sj_peek(r, 0)) >= '0' && c <= '9') {
+            sj_consume(r, 1);
+            if (len + 1 < sizeof(buf)) buf[len++] = (char)c;
+            else overflow = 1;
+            sj_hash_step(&fallback, (uint64_t)c);
+        }
+    }
+    if (overflow) {
+        sj_hash_step(&fallback, UINT64_C(0xdeadbeef));
+        *out = fallback;
+        return 0;
+    }
+    buf[len] = 0;
+    {
+        char *end = NULL;
+        double val;
+        uint64_t bits = 0;
+        errno = 0;
+        val = strtod(buf, &end);
+        if (errno != 0 || end != buf + len) return -1;
+        if (val == 0.0) val = 0.0;
+        memcpy(&bits, &val, sizeof(bits));
+        out->h1 = sj_mix64(bits ^ UINT64_C(0x5a5a5a5a5a5a5a5a));
+        out->h2 = sj_mix64(bits + UINT64_C(0xa5a5a5a5a5a5a5a5));
+        return 0;
+    }
+}
+
+static int sj_hash_value(struct sj_reader *r, int depth, struct semantic_json_hash *out);
+
+static int sj_hash_array(struct sj_reader *r, int depth, struct semantic_json_hash *out) {
+    struct semantic_json_hash h;
+    uint64_t count = 0;
+    if (depth > SEMANTIC_JSON_MAX_DEPTH || sj_getc(r) != '[') return -1;
+    h.h1 = UINT64_C(0x61c8864680b583eb);
+    h.h2 = UINT64_C(0x62d9975791c694fc);
+    sj_skip_space(r);
+    if (sj_peek(r, 0) == ']') {
+        sj_consume(r, 1);
+        sj_hash_step(&h, 0);
+        *out = h;
+        return 0;
+    }
+    for (;;) {
+        struct semantic_json_hash elem;
+        int c;
+        if (sj_hash_value(r, depth + 1, &elem) != 0) return -1;
+        sj_hash_step(&h, elem.h1);
+        sj_hash_step(&h, elem.h2);
+        count++;
+        sj_skip_space(r);
+        c = sj_getc(r);
+        if (c == ']') {
+            sj_hash_step(&h, count);
+            *out = h;
+            return 0;
+        }
+        if (c != ',') return -1;
+        sj_skip_space(r);
+    }
+}
+
+static int sj_hash_object(struct sj_reader *r, int depth, struct semantic_json_hash *out) {
+    uint64_t sum1 = 0, xor1 = 0, sum2 = 0, xor2 = 0, count = 0;
+    if (depth > SEMANTIC_JSON_MAX_DEPTH || sj_getc(r) != '{') return -1;
+    sj_skip_space(r);
+    if (sj_peek(r, 0) == '}') {
+        sj_consume(r, 1);
+        out->h1 = sj_mix64(UINT64_C(0x7100000000000001));
+        out->h2 = sj_mix64(UINT64_C(0x7200000000000002));
+        return 0;
+    }
+    for (;;) {
+        struct semantic_json_hash kh, vh;
+        uint64_t p1, p2;
+        int c;
+        if (sj_hash_string(r, &kh) != 0) return -1;
+        sj_skip_space(r);
+        if (sj_getc(r) != ':') return -1;
+        sj_skip_space(r);
+        if (sj_hash_value(r, depth + 1, &vh) != 0) return -1;
+        p1 = sj_mix64(kh.h1 ^ sj_mix64(vh.h1 + UINT64_C(0x9e3779b97f4a7c15)));
+        p2 = sj_mix64(kh.h2 ^ sj_mix64(vh.h2 + UINT64_C(0xbf58476d1ce4e5b9)));
+        sum1 += p1;
+        xor1 ^= p1;
+        sum2 += p2;
+        xor2 ^= p2;
+        count++;
+        sj_skip_space(r);
+        c = sj_getc(r);
+        if (c == '}') {
+            out->h1 = sj_mix64(sum1 ^ xor1 ^ count ^ UINT64_C(0x7100000000000001));
+            out->h2 = sj_mix64(sum2 + xor2 + count + UINT64_C(0x7200000000000002));
+            return 0;
+        }
+        if (c != ',') return -1;
+        sj_skip_space(r);
+    }
+}
+
+static int sj_match_literal(struct sj_reader *r, const char *lit, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++) {
+        if (sj_peek(r, i) != (unsigned char)lit[i]) return -1;
+    }
+    sj_consume(r, n);
+    return 0;
+}
+
+static int sj_hash_value(struct sj_reader *r, int depth, struct semantic_json_hash *out) {
+    int c;
+    if (depth > SEMANTIC_JSON_MAX_DEPTH) return -1;
+    sj_skip_space(r);
+    c = sj_peek(r, 0);
+    if (c < 0) return -1;
+    if (c == '"') return sj_hash_string(r, out);
+    if (c == '[') return sj_hash_array(r, depth, out);
+    if (c == '{') return sj_hash_object(r, depth, out);
+    if (c == 'n') {
+        if (sj_match_literal(r, "null", 4) != 0) return -1;
+        out->h1 = sj_mix64(UINT64_C(0x1111111111111111));
+        out->h2 = sj_mix64(UINT64_C(0x1212121212121212));
+        return 0;
+    }
+    if (c == 'f') {
+        if (sj_match_literal(r, "false", 5) != 0) return -1;
+        out->h1 = sj_mix64(UINT64_C(0x2121212121212121));
+        out->h2 = sj_mix64(UINT64_C(0x2222222222222222));
+        return 0;
+    }
+    if (c == 't') {
+        if (sj_match_literal(r, "true", 4) != 0) return -1;
+        out->h1 = sj_mix64(UINT64_C(0x3131313131313131));
+        out->h2 = sj_mix64(UINT64_C(0x3232323232323232));
+        return 0;
+    }
+    return sj_hash_number(r, out);
+}
+
+static int sj_hash_reader(struct sj_reader *r, struct semantic_json_hash *out) {
+    if (sj_hash_value(r, 0, out) != 0) return -1;
+    sj_skip_space(r);
+    if (sj_peek(r, 0) >= 0 || r->io_err) return -1;
+    return 0;
+}
+
+int semantic_json_hash_mem(
+    const char *text,
+    size_t len,
+    struct semantic_json_hash *out
+) {
+    struct sj_reader r;
+    if (!text || !out) return -1;
+    memset(&r, 0, sizeof(r));
+    r.mem = (const unsigned char *)text;
+    r.mem_len = len;
+    return sj_hash_reader(&r, out);
+}
+
+int semantic_json_hash_file(
+    const char *path,
+    size_t maxlen,
+    struct semantic_json_hash *out
+) {
+    struct sj_reader r;
+    FILE *f;
+    int rc;
+    if (!path || !out) return -1;
+    f = fopen(path, "rb");
+    if (!f) return -1;
+    memset(&r, 0, sizeof(r));
+    r.fp = f;
+    r.max_len = maxlen;
+    rc = sj_hash_reader(&r, out);
+    fclose(f);
+    return rc;
+}
+
+int semantic_json_hash_equal(
+    const struct semantic_json_hash *a,
+    const struct semantic_json_hash *b
+) {
+    return a && b && a->h1 == b->h1 && a->h2 == b->h2;
+}
+
 int json_semantically_matches(
     const char *actual,
     size_t actual_len,
@@ -562,6 +973,12 @@ int json_semantically_matches(
     int actual_root, expected_root, matches = 0;
     if (json_text_matches(actual, actual_len, expected, expected_len)) {
         return 1;
+    }
+    if (actual_len > SJ_STREAM_THRESHOLD || expected_len > SJ_STREAM_THRESHOLD) {
+        struct semantic_json_hash ah, eh;
+        if (semantic_json_hash_mem(actual, actual_len, &ah) != 0) return 0;
+        if (semantic_json_hash_mem(expected, expected_len, &eh) != 0) return 0;
+        return semantic_json_hash_equal(&ah, &eh);
     }
     actual_root = semantic_json_parse(
         &actual_doc, actual, actual_len);
@@ -578,14 +995,26 @@ int json_semantically_matches(
 }
 
 int written_resource_matches(const char *path, const char *expected, size_t expected_len) {
-    char *actual;
-    size_t actual_len = 0;
-    int matches;
-    actual = read_file_alloc(path, MAX_RESOURCE_FILE, &actual_len);
-    if (!actual) return 0;
-    matches = json_semantically_matches(
-        actual, actual_len, expected, expected_len);
-    free(actual);
-    return matches;
+    struct stat st;
+    if (!path || !expected) return 0;
+    if (expected_len > SJ_STREAM_THRESHOLD ||
+            (stat(path, &st) == 0 && st.st_size >= 0 &&
+             (size_t)st.st_size > SJ_STREAM_THRESHOLD)) {
+        struct semantic_json_hash ah, eh;
+        if (semantic_json_hash_mem(expected, expected_len, &eh) != 0) return 0;
+        if (semantic_json_hash_file(path, MAX_RESOURCE_FILE, &ah) != 0) return 0;
+        return semantic_json_hash_equal(&ah, &eh);
+    }
+    {
+        char *actual;
+        size_t actual_len = 0;
+        int matches;
+        actual = read_file_alloc(path, MAX_RESOURCE_FILE, &actual_len);
+        if (!actual) return 0;
+        matches = json_semantically_matches(
+            actual, actual_len, expected, expected_len);
+        free(actual);
+        return matches;
+    }
 }
 
