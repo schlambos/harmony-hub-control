@@ -82,15 +82,17 @@ The Android app has the same editor: **Activities → ⋮ → Favorite channels*
   from `ContentUser.preferences[<ContentProfileKey>]` (the first one, not
   the first service in `CD_`) and then reads, in order:
   `ContentUser.preferences[key][service].stations` as the list
-  (`favoritesmanager.lua:355-389`) and
-  `CD_<key>.services[service].dialPositions` for each entry's number, name,
-  image and `added` flag (`favoritesmanager.lua:435-458`,
-  `appscommon/harmony.lua:1800-1835`). A dial position absent from
-  `stations` is not shown. `added` is not a display filter: it only says a
-  channel was added by hand (or, for Roku, came from the Roku rather than a
-  provider lineup), and affects where its name and image come from. Roku
-  favorites are the `RokuApps` service; its `dialPositions` are the apps
-  the hub's Roku plugin read from the player
+  (`favoritesmanager.lua:355-389`). For provider-lineup favourites,
+  `CS_<service>.channels` supplies chosen stations and their fallback numbers
+  and names; `CD_<key>.services[service].dialPositions` holds sparse overrides
+  for number, name, image, action and the `added` flag
+  (`favoritesmanager.lua:435-458`, `appscommon/harmony.lua:1800-1835`). An
+  override wins for the fields it contains; a missing number or name uses the
+  lineup value. A dial position absent from `stations` is not shown. `added` is
+  not a display filter: it only says a channel was added by hand (or, for Roku,
+  came from the Roku rather than a provider lineup), and affects where its
+  name and image come from. Roku favorites are the `RokuApps` service; its
+  `dialPositions` are the apps the hub's Roku plugin read from the player
   (`harmonyengine/plugins/roku.lua:380-410`).
 - **Logos are only uploaded.** There are no built-in symbols for channels.
   Logos Logitech's app set up stay as they are until you replace them, and
@@ -262,13 +264,17 @@ step 2.
   another activity still uses it.
 - **Favorites.** `Favorites` reads a device's list and `CommitFavorites`
   replaces it:
-  - The list is the `dialPositions` of the service named by
-    `ContentUser.preferences[<ContentProfileKey>]`, in the order of that
-    service's `stations`, in `CD_<ContentProfileKey>`: the stock remote's
-    resource and order. A kept entry is named by its `station` and keeps its
-    other fields; a new one gets a fresh `station`. Entries the user's
-    station list does not show are kept after the shown ones on save;
-    for Roku/Sonos/HEOS services the app records stay in place.
+  - The list follows the service named by
+    `ContentUser.preferences[<ContentProfileKey>]`, in its `stations` order.
+    Provider-lineup stations and fallback numbers and names come from
+    `CS_<service>.channels`, with
+    `CD_<ContentProfileKey>.services[service].dialPositions` as overrides. A
+    kept override is named by its `station` and keeps its other fields; a new
+    favorite gets a fresh `station`. Saving does not copy unmodified
+    lineup-only stations into `CD_`: changing a number or name, or giving an
+    image, logo or action, writes an override; removing a station writes none.
+    Entries the user's station list does not show are kept after the saved
+    overrides; for Roku/Sonos/HEOS services the app records stay in place.
   - An uploaded logo is stored as `ci_<fresh uuid>.png`, so a remote asks
     for it under a name it has never cached. Logos no favorite of any device
     uses any more are deleted.

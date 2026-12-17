@@ -270,3 +270,18 @@ describe("simulator favorites with Logitech-shaped data (#516)", () => {
     assert.deepEqual(saved.positions.map((p) => p.name), ["YouTube"]);
   });
 });
+
+describe("simulator favorites with a provider lineup", () => {
+  it("lists chosen CS lineup stations with CD overrides and normalized station ids", async () => {
+    await post("/api/sim/reset", { fixture: "provider-lineup-favorites" });
+    const r = await list("555");
+    assert.equal(r.ok, true);
+    assert.equal(r.count, 4);
+    assert.deepEqual(r.positions.map((p) => [p.number, p.name, p.station]), [
+      ["1", "Lineup One", "1001"],
+      ["202", "Override Two", "1002"],
+      ["3", "Lineup Three", "1003"],
+      ["4", "Override Four", "1004"],
+    ]);
+  });
+});
