@@ -602,3 +602,111 @@ class HbusTransportTests(unittest.TestCase):
         ):
             self.assertTrue(usb.is_transient_usb_write_error(exc), exc)
         self.assertFalse(usb.is_transient_usb_write_error(usb.UsbBridgeError("USB hbus timed out without matching response")))
+
+    def test_websocket_log_put_retries_timeout_on_a_fresh_connection(self):
+        events = []
+
+        class FakeWs:
+            def __init__(self, host, hub_id, port, domain):
+                events.append("open")
+
+            def call(self, cmd, params, timeout=20):
+                events.append("call")
+                if events.count("call") == 1:
+                    raise TimeoutError("timed out")
+                return {"code": "200", "data": {}}
+
+        with patch.object(lan, "WebSocketTransport", FakeWs), contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(lan.websocket_log_put("192.0.2.1", 8088, "domain", ["hub"], "../pkg/x", "data", "chunk"))
+        self.assertEqual(events, ["open", "call", "open", "call"])
+
+    def test_websocket_log_put_timeout_retries_are_bounded(self):
+        events = []
+
+        class FakeWs:
+            def __init__(self, host, hub_id, port, domain):
+                events.append("open")
+
+            def call(self, cmd, params, timeout=20):
+                events.append("call")
+                raise TimeoutError("timed out")
+
+        with patch.object(lan, "WebSocketTransport", FakeWs), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(lan.websocket_log_put("192.0.2.1", 8088, "domain", ["hub"], "../pkg/x", "data", "chunk"))
+        self.assertEqual(events.count("open"), 3)
+        self.assertEqual(events.count("call"), 3)
+
+    def test_lan_upload_survives_idle_xmpp_drop_and_websocket_timeout(self):
+        clock = [0.0]
+
+        class FakeXmpp:
+            def __init__(self):
+                self.connected = True
+                self.last_activity = 0.0
+                self.drops = 0
+
+            def open(self):
+                self.connected = True
+                self.last_activity = clock[0]
+
+            def close(self):
+                self.connected = False
+
+            def idle_check(self):
+                if self.connected and clock[0] - self.last_activity >= 60:
+                    self.connected = False
+                    self.drops += 1
+
+            def call(self, cmd, params, timeout=20):
+                self.idle_check()
+                if not self.connected:
+                    raise ConnectionError("idle XMPP dropped")
+                self.last_activity = clock[0]
+                payload = '{"ok":true}' if cmd == "connect.jsonfiletransfer?get" else "OK"
+                return lan.XmppResponse("", "200", "OK", payload)
+
+        xmpp = FakeXmpp()
+
+        class FakeWs:
+            timeouts = 0
+            chunk_calls = 0
+
+            def __init__(self, host, hub_id, port, domain):
+                pass
+
+            def call(self, cmd, params, timeout=20):
+                if cmd == "harmony.log?put":
+                    file_name = params["resource"][0]["fileName"]
+                    if "/chunks/" in file_name:
+                        FakeWs.chunk_calls += 1
+                        clock[0] += 1
+                        xmpp.idle_check()
+                        if FakeWs.chunk_calls == 61:
+                            FakeWs.timeouts += 1
+                            raise TimeoutError("timed out")
+                return {"code": "200", "data": {}}
+
+        chunks = {f"f1.{index}": "YWJj" for index in range(1, 71)}
+
+        def readback(*args):
+            return lan.XmppResponse("", "200", "OK", "testpkg /data/test_stage rootssh-lan-xmpp")
+
+        with (
+            patch.object(lan, "open_tde_gate"),
+            patch.object(lan, "collect_hub_ids", return_value=["hub"]),
+            patch.object(lan, "json_get", side_effect=readback),
+            patch.object(lan, "build_loader_lua", return_value="x"),
+            patch.object(lan, "build_stager_lua", return_value="x"),
+            patch.object(lan, "WebSocketTransport", FakeWs),
+            patch.object(lan, "wait_for_port", return_value=True),
+            patch.object(lan.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(lan.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            result = lan.upload_and_install(
+                xmpp, "unused", 5222, 8088, "domain", "testpkg", "/data/test_stage",
+                {"version": "rootssh-lan-xmpp"}, chunks, "",
+            )
+        self.assertEqual(result, ("hub", ["hub"]))
+        self.assertEqual(FakeWs.timeouts, 1)
+        self.assertEqual(xmpp.drops, 0)
