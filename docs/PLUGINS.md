@@ -57,9 +57,10 @@ fixed commands.
 
 ### Forms
 
-Fields have an `id`, `label`, `kind`, optional `required` and optional
-`visibleWhen` (`fieldId`, `equals`), which compares a sibling value. Use
-these field kinds:
+Fields have an `id`, `label`, `kind`, optional `required`, `default` and
+`visibleWhen` (`fieldId`, `equals`). `default` is a form's initial value; the
+hub does not inject it during normalization, so a worker also defaults an
+omitted value. `visibleWhen` compares a sibling value. Use these field kinds:
 
 | `kind` | Value or behavior |
 | --- | --- |
@@ -318,7 +319,9 @@ ships inside a release and replaces nothing.
 `com.melodious.roku` also ship inside a release but replace nothing (the Roku
 plugin is how Melodious adds a new Roku, which the stock engine could only
 ever route to one already in a hub's setup). The installers and the app's hub update
-install them, with these rules.
+install them, with these rules. `com.melodious.http` (generic private-LAN HTTP
+devices with discrete power and 30 row-backed custom commands, see
+`docs/HTTP_DEVICES.md`) also ships inside a release and replaces nothing.
 
 - **Delivery.** The package is never kept on flash. The installer or the update
   sends it to the hub's RAM staging folder and runs

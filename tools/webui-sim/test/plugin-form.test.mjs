@@ -12,6 +12,9 @@ class FakeElement {
     this.disabled = false;
     this.hidden = false;
   }
+  get valueAsNumber() {
+    return Number(this.value);
+  }
   append(...nodes) {
     for (const node of nodes) {
       node.parentNode = this;
@@ -78,6 +81,8 @@ const type = {
       { id: "slot", label: "Slot", kind: "enum", choices },
       { id: "value", label: "Value", kind: "text", maxLength: 2048 },
     ],
+  }, {
+    id: "port", label: "Port", kind: "number", default: 80, min: 1, max: 65535,
   }],
 };
 
@@ -94,6 +99,11 @@ describe("generic plugin rows form", () => {
   it("renders and saves 32 rows and 2048-byte values without a new screen", async () => {
     let saved;
     const form = pluginForm(type, device(), async (body) => { saved = body; }, () => {});
+    const details = descendants(form, (node) => node.tagName === "DETAILS");
+    assert.equal(details.length, 31);
+    assert.ok(details.every((node) => !node.open), "saved rows start collapsed");
+    const port = descendants(form, (node) => node.type === "number")[0];
+    assert.equal(String(port.value), "80", "a manifest default populates a new form");
     const buttons = descendants(form, (node) => node.tagName === "BUTTON");
     const add = buttons.find((node) => node.textContent === "Add row");
     assert.equal(add.disabled, false);
@@ -102,6 +112,8 @@ describe("generic plugin rows form", () => {
     await add.dispatch("click");
     assert.equal(add.disabled, true);
     assert.equal(descendants(form, (node) => node.textContent === "Remove row").length, 32);
+    assert.equal(descendants(form, (node) => node.tagName === "DETAILS")[31].open, true,
+      "a newly added row opens for editing");
     await add.dispatch("click");
     assert.equal(descendants(form, (node) => node.textContent === "Remove row").length, 32,
       "the 33rd row is not added");
@@ -115,6 +127,7 @@ describe("generic plugin rows form", () => {
     values[0].value = "x".repeat(2048);
     await form.dispatch("submit");
     assert.equal(saved.values.commands.length, 32);
+    assert.equal(saved.values.port, 80);
     assert.equal(saved.values.commands[0].value, "x".repeat(2048));
     assert.deepEqual(saved.values.commands.map((row) => row.slot),
       Array.from({ length: 32 }, (_, index) => `cmd${index + 1}`));
