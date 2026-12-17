@@ -48,6 +48,7 @@ PINNED_BINARIES = {
     "codex_usbeth": "payload/bin/codex_usbeth",
     "codex_webui": "payload/bin/codex_webui",
     "dropbearmulti": "payload/bin/dropbearmulti",
+    "melodious-usbd": "payload/bin/melodious-usbd",
     "plugin-service": "payload/bin/plugin-service",
     #: a first-party device plugin: an MPK1 package, not a payload/bin binary
     "webos-worker": "payload/plugins/com.melodious.webos.mpk",

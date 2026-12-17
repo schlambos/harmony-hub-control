@@ -13,6 +13,13 @@
 # the stock link locations. 3.0 has one BusyBox: PID 1, the stock rcS/inittab/
 # udhcpc scripts and every Melodious script use it.
 #
+# The stock usbhid is not in the slim root either: melodious-usbd (a 3.0 sidecar
+# on mtd4, /data/codex/bin) replaces it. The stock, unedited /etc/init.d/rcS
+# runs "[ -x /usr/bin/usbhid ] && /usr/bin/usbhid -s &", so /usr/bin/usbhid
+# becomes a symlink to the daemon: rcS starts it with no script in between, and
+# stock usbhid never runs. /opt/luaworks/works/usbmgr.lua is replaced by the
+# stub in slim-root-files/ (the stock one kills usbhid on first require).
+#
 # Finally it proves statically that every binary, script, firmware blob and
 # shared library needed by the 6.18 userland (hal, Lua engine, BlueZ,
 # wpa_supplicant bind, Melodious init.sh and services) remains present and
@@ -67,6 +74,17 @@ if [ -f "$ROOT/usr/sbin/wpa_supplicant" ]; then
     printf '%9u  %s\n' "$sz" "/usr/sbin/wpa_supplicant" >> "$REMOVED_LOG"
     rm -f "$ROOT/usr/sbin/wpa_supplicant"
 fi
+
+# 3. Stock usbhid (20,624 B): melodious-usbd replaces it. The symlink keeps the
+#    stock rcS line working and dangles harmlessly until the sidecar is installed.
+if [ -f "$ROOT/usr/bin/usbhid" ]; then
+    USBHID_BYTES=$(stat -c %s "$ROOT/usr/bin/usbhid")
+    rm -f "$ROOT/usr/bin/usbhid"
+    ln -s /data/codex/bin/melodious-usbd "$ROOT/usr/bin/usbhid"
+    echo "  [ok] stock usbhid ($USBHID_BYTES B) replaced by /usr/bin/usbhid -> /data/codex/bin/melodious-usbd"
+fi
+# 4. The usbmgr stub (same API; no shell command, no hostname check).
+install -m 0644 "$K6DIR/slim-root-files/opt/luaworks/works/usbmgr.lua" "$ROOT/opt/luaworks/works/usbmgr.lua"
 
 REMOVED_COUNT=$(wc -l < "$REMOVED_LOG" | tr -d ' ')
 REMOVED_BYTES=$(awk '{s+=$1} END{print s+0}' "$REMOVED_LOG")
@@ -151,6 +169,7 @@ required = [
     ('/usr/sbin/hciconfig', 'BlueZ HCI config tool'),
     ('/usr/sbin/wpa_cli', 'wpa_supplicant control CLI'),
     ('/usr/sbin', 'wpa_supplicant bind mount parent directory'),
+    ('/opt/luaworks/works/usbmgr.lua', 'usbmgr stub (no shell-outs)'),
 ]
 for rel, desc in required:
     must_exist(rel, desc)
@@ -199,6 +218,18 @@ for extra in ('/data/codex/bin/busybox-extra', '/bin/busybox-extra'):
     if os.path.lexists(os.path.join(root, extra.lstrip('/'))):
         sys.exit(f"FAIL: retired {extra} is still in the slim root")
 print("  [ok] busybox-extra is absent from the slim root")
+
+# melodious-usbd replaces usbhid: the stock binary is gone, the link is what rcS starts,
+# and the usbmgr in the image is the stub (it must run no command and kill nothing).
+usbhid = os.path.join(root, 'usr/bin/usbhid')
+if not os.path.islink(usbhid) or os.readlink(usbhid) != '/data/codex/bin/melodious-usbd':
+    sys.exit("FAIL: /usr/bin/usbhid is not the link to melodious-usbd (stock usbhid would run)")
+print("  [ok] /usr/bin/usbhid -> /data/codex/bin/melodious-usbd; the stock binary is not in the image")
+mgr = open(os.path.join(root, 'opt/luaworks/works/usbmgr.lua'), errors='replace').read()
+for bad in ('execute', 'os.execute', 'killall', 'getHostName', 'rmmod', 'insmod'):
+    if bad in mgr.replace('-- ', ''):
+        sys.exit(f"FAIL: usbmgr.lua still mentions {bad!r}: the stock module, not the stub")
+print("  [ok] usbmgr.lua is the stub")
 
 # Verify Lua engine (luaworks / opt/logitech) and CSR Bluetooth PSKEY firmware exist
 lua_hits = []

@@ -1467,7 +1467,7 @@ test_layout_r() {
                "$OUT_DIR/k6s2-core-pack-id" "$OUT_DIR/k6s2-dongle-pack-id" \
                "$OUT_DIR/rcS.local" "$OUT_DIR/init.sh" "$OUT_DIR/dropbearmulti" \
                "$OUT_DIR/busybox" "$OUT_DIR/codex_webui" "$OUT_DIR/plugin-service" \
-               "$OUT_DIR/codex_ble" "$OUT_DIR/usb_port_service.sh" "$OUT_DIR/recovery_ap.sh" \
+               "$OUT_DIR/codex_ble" "$OUT_DIR/melodious-usbd" "$OUT_DIR/usb_port_service.sh" "$OUT_DIR/recovery_ap.sh" \
                "$OUT_DIR/qemu-test-modules/sd_mod.ko"; do
         [ -s "$req" ] || { echo "layout-r: missing prerequisite $req" >&2; return 1; }
     done
@@ -1568,7 +1568,7 @@ PY
             tar -C "$dir/fixture/stage2" -xf "$stage2_tar"
             for f in rcS.local init.sh codex_breadcrumb.sh offline_egress_guard.sh hubd_service.sh \
                      usb_port_service.sh recovery_ap.sh dropbear dropbearkey dropbearmulti \
-                     codex_webui plugin-service codex_ble; do
+                     codex_webui plugin-service codex_ble melodious-usbd; do
                 cp "$OUT_DIR/$f" "$dir/fixture/payload/$f"
             done
         elif [ "$mode" = budget-hub1 ]; then
@@ -1584,7 +1584,7 @@ PY
             mkdir -p "$dir/fixture/payload-bin"
             for b in codex_ble codex_bt_pair_agent codex_bthid_keyboard codex_dhcpd \
                      codex_hal_ltcp codex_hbus codex_hubd codex_portal codex_usbeth \
-                     codex_webui dropbearmulti plugin-service; do
+                     codex_webui dropbearmulti plugin-service melodious-usbd; do
                 cp "$OUT_DIR/$b" "$dir/fixture/payload-bin/$b"
             done
             for s in init.sh ble_service.sh bundled_plugins.sh codex_breadcrumb.sh \
@@ -1621,11 +1621,15 @@ PY
     local p1_wait='for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do grep -q "codex init done" /var/volatile/codex-init.log 2>/dev/null && break; sleep 2; done'
     local p1_slim='test ! -d /lib/modules/2.6.31-g89d565c && test -x /usr/sbin/wpa_supplicant && grep -q " /usr/sbin/wpa_supplicant " /proc/mounts && test -f /ram/codex-wpa3-capable && test -x /usr/bin/hal && test -x /usr/sbin/bluetoothd && test -x /usr/sbin/bccmd && test -x /usr/sbin/hciattach && test -s /lib/firmware/csr8811-a08.psr && test -x /opt/luaworks/luaworks && test -f /opt/lib/luaworks.so && /bin/busybox 2>&1 | grep -q "BusyBox v1.37.0" && test ! -e /data/codex/bin/busybox-extra && echo RESULT lr_slim_userland=O""K'
     local p1_mel='grep -q "^overlay / overlay .*upperdir=/data/upper" /proc/mounts && grep -q "codex init done" /var/volatile/codex-init.log && pidof codex_webui >/dev/null && pidof plugin-service >/dev/null && pidof dropbear >/dev/null && wget -q -O - http://127.0.0.1:8080/ >/dev/null && echo RESULT lr_melodious_running=O""K'
+    # melodious-usbd replaces usbhid (Malta has no UDC: this proves boot, start-up and the absence of
+    # stock usbhid/usbmgr only). The daemon waits for a gadget role and UDC, so it is still running.
+    local p1_usb='test "$(readlink /usr/bin/usbhid)" = /data/codex/bin/melodious-usbd && test -x /data/codex/bin/melodious-usbd && pidof melodious-usbd >/dev/null && ! grep -q killall /opt/luaworks/works/usbmgr.lua && grep -q getUSBMode /opt/luaworks/works/usbmgr.lua && ! logread | grep -Ei "usb_hid|usbhid|usbmgr|can.t mount /dev/gadget|autoUSBSwap" && echo RESULT lr_usbd_no_stock_usbhid=O""K'
     python3 "$HERE/qemu_run.py" --log "$R/lr-proof1-normal.log" --seconds "$secs" \
         --expect "handing over to stock /sbin/init" --finish-on "RESULT lr_proof1_done=OK" \
         --send '+18:\r' \
         --send "+20:$p1_wait; $p1_slim\r" \
-        --send "+24:$p1_mel; echo RESULT lr_proof1_done=O\"\"K\r" \
+        --send "+24:$p1_mel\r" \
+        --send "+27:$p1_usb; echo RESULT lr_proof1_done=O\"\"K\r" \
         --pmemsave "$FLASH_ADDR:0x1000000:$lr_boot1" -- \
         "${LR_LOADER_QEMU[@]}" -nic none -serial null -serial stdio \
         -device loader,file="$lr_staged",addr=$FLASH_ADDR,force-raw=on -append "$KARGS_LR"
@@ -1634,6 +1638,7 @@ PY
     grep -aF "handing over to stock /sbin/init" "$R/lr-proof1-normal.log"
     guest_result lr_slim_userland "$R/lr-proof1-normal.log"
     guest_result lr_melodious_running "$R/lr-proof1-normal.log"
+    guest_result lr_usbd_no_stock_usbhid "$R/lr-proof1-normal.log"
     guest_result lr_proof1_done "$R/lr-proof1-normal.log"
     python3 - "$lr_staged" "$lr_boot1" <<'PY' | tee -a "$R/lr-proof1-normal.log"
 import sys
