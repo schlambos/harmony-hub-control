@@ -53,6 +53,7 @@ expect wrong_architecture --install /fixture/architecture-bad.mpk
 expect package_too_large --install /fixture/oversize.mpk
 test ! -e "$record"
 expect '"version":"1.0.0"' --inspect /fixture/valid.mpk
+expect '"ok":true' --inspect /fixture/row-commands.mpk
 expect '"ok":true' --install /fixture/valid.mpk
 expect '"version":"1.0.0"' --list
 first=$($bb cat "$record")
