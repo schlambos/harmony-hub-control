@@ -1154,8 +1154,11 @@ class CodexHubRestClient(
             val raw = response.body?.string().orEmpty()
             val parsed = runCatching { jsonParser.parseToJsonElement(raw).jsonObject }.getOrNull()
             if (!response.isSuccessful || parsed?.get("ok")?.jsonPrimitive?.booleanOrNull == false) {
-                val msg = (parsed?.get("error") ?: parsed?.get("message"))?.jsonPrimitive?.content
-                    ?: extractErrorMessage(raw, response.code)
+                val reason = parsed?.get("error")
+                val msg = when (reason) {
+                    is JsonObject -> (reason["message"] ?: reason["code"])?.jsonPrimitive?.content
+                    else -> (reason ?: parsed?.get("message"))?.jsonPrimitive?.content
+                } ?: extractErrorMessage(raw, response.code)
                 throw HubApiException(msg, response.code)
             }
             return parsed ?: JsonObject(mapOf("ok" to JsonPrimitive(true)))
@@ -1179,6 +1182,17 @@ class CodexHubRestClient(
     suspend fun savePluginDevice(endpoint: HubEndpoint, values: JsonObject): JsonObject =
         withContext(Dispatchers.IO) {
             postJson(endpoint, "/api/plugins/v1/devices", values, writerClient)
+        }
+
+    suspend fun pluginPair(endpoint: HubEndpoint, pluginId: String, action: String, params: JsonObject): JsonObject =
+        withContext(Dispatchers.IO) {
+            require(Regex("[a-z0-9][a-z0-9_.-]{1,47}").matches(pluginId))
+            require(action in setOf("start", "status", "submit", "cancel"))
+            postJson(endpoint, "/api/plugins/v1/pair", buildJsonObject {
+                put("id", pluginId)
+                put("action", action)
+                put("params", params)
+            }, writerClient)
         }
 
     suspend fun uploadPlugin(endpoint: HubEndpoint, bytes: ByteArray, inspect: Boolean): JsonObject =

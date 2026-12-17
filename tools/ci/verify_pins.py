@@ -57,6 +57,7 @@ PINNED_BINARIES = {
     "firetv-worker": "payload/plugins/com.melodious.firetv.mpk",
     "denon-worker": "payload/plugins/com.melodious.denon.mpk",
     "xbox-worker": "payload/plugins/com.melodious.xbox.mpk",
+    "wii-worker": "payload/plugins/com.melodious.wii.mpk",
 }
 
 #: payload/bin files that are lists, not binaries

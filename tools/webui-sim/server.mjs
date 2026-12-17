@@ -50,6 +50,7 @@ import {
   rokuIdOf,
   rokuNameProblem,
 } from "./public/js/views/roku-model.js";
+import { handlePluginApi, resetPluginSim } from "./plugin-sim.mjs";
 
 const SIM_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(SIM_DIR, "public");
@@ -153,7 +154,7 @@ function sendError(res, status, error, extra = {}) {
   sendJson(res, status, { ok: false, error, ...extra });
 }
 
-function readBody(req) {
+function readBodyBuffer(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -166,17 +167,26 @@ function readBody(req) {
       }
       chunks.push(chunk);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
+}
+
+async function readBody(req) {
+  return (await readBodyBuffer(req)).toString("utf8");
 }
 
 async function parseParams(req, url) {
   const params = {};
   for (const [key, value] of url.searchParams) params[key] = value;
   if (req.method === "POST" || req.method === "PUT" || req.method === "PATCH") {
-    const raw = await readBody(req);
+    const buffer = await readBodyBuffer(req);
     const type = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+    if (type === "application/octet-stream") {
+      Object.defineProperty(params, "__binary", { value: buffer, enumerable: false });
+      return params;
+    }
+    const raw = buffer.toString("utf8");
     if (raw) {
       if (type === "application/json") {
         try {
@@ -4540,6 +4550,9 @@ const SAME_ORIGIN_JSON_ROUTES = new Set([
   "POST /api/roku/refresh", "POST /api/roku/forget", "POST /api/roku/rename",
   // Home-control devices added in the Logitech app.
   "POST /api/home-control/remove", "POST /api/home-control/restore",
+  // Generic plugin device setup and pairing.
+  "POST /api/plugins/v1/devices", "POST /api/plugins/v1/pair",
+  "POST /api/plugins/v1/rollback", "POST /api/plugins/v1/remove",
 ]);
 const SAME_ORIGIN_JSON_ERROR =
   "This change takes a JSON request (Content-Type: application/json) from the hub's own web app.";
@@ -4657,6 +4670,7 @@ async function handleApi(req, res, pathname, url) {
     sendJson(res, 403, { ok: false, error: SAME_ORIGIN_JSON_ERROR });
     return;
   }
+  if (handlePluginApi(req, res, route, params)) return;
   switch (route) {
     case "POST /api/import":
       handleImportRaw(res, params);
@@ -4727,6 +4741,7 @@ async function handleApi(req, res, pathname, url) {
         simPairingMarkers.clear();
         simCookies.clear();
         simTrackedInputs.clear();
+        resetPluginSim();
         sendJson(res, 200, { ok: true, revision: state.revision, currentActivityId: state.currentActivityId });
       } catch (error) {
         sendError(res, 500, `fixture reload failed: ${error.message}`);
