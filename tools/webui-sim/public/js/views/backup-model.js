@@ -201,6 +201,16 @@ function bundleExtractString(bundle, key) {
   if (p < 0) return "";
   p += 1;
   while (p < bundle.length && /\s/.test(bundle[p])) p++;
+  if (bundle[p] === "{" || bundle[p] === "[") {
+    try {
+      const parsed = JSON.parse(bundle);
+      const files = parsed.files && typeof parsed.files === "object" ? parsed.files : parsed;
+      const value = files[key];
+      return value && typeof value === "object" ? JSON.stringify(value) : "";
+    } catch {
+      return "";
+    }
+  }
   if (bundle[p] !== '"') return "";
   p += 1;
   let out = "";
@@ -363,7 +373,10 @@ export function describeRestore(bundleText, hubId, { accounts = false, devicesOn
   }
   if (!parsed || typeof parsed !== "object") return null;
   const files = parsed.files && typeof parsed.files === "object" ? parsed.files : parsed;
-  const has = (key) => typeof files[key] === "string" && files[key].length > 0;
+  const has = (key) => {
+    const value = files[key];
+    return (typeof value === "string" && value.length > 0) || (value !== null && typeof value === "object");
+  };
   const sourceId = String(parsed.source?.hubId ?? "");
   const relation = sourceId && hubId ? (sourceId === String(hubId) ? "same-hub" : "other-hub") : "unknown";
   const hasAccountFiles = ["account/Context.json", "account/preferences", "account/statedigest", "account/policymgr.json"].some(has);

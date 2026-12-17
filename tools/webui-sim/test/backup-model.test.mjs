@@ -385,6 +385,15 @@ describe("validateImportPayload — time restrictions", () => {
     assert.equal(validateImportPayload("bundle", bundle(file({ 100: [{ days: ["sat"], start: "7:00", end: "09:00" }] }))).message,
       "Activity 100: Time 1 needs a start and an end, as HH:MM.");
   });
+
+  it("checks restrictions after a human editor expands the embedded JSON", () => {
+    const expanded = JSON.stringify({
+      format: "harmony-owner-bundle-v2",
+      files: { "DeviceList.json": {}, "activity-restrictions.json": { version: 1, activities: [] } },
+    }, null, 2);
+    assert.equal(validateImportPayload("bundle", expanded).message,
+      "Time restrictions import must contain an activities object.");
+  });
 });
 
 describe("raw restore (model)", () => {
@@ -414,6 +423,22 @@ describe("raw restore (model)", () => {
     assert.equal(describeRestore(JSON.stringify({ format: "harmony-owner-bundle-v2", files: { "DeviceList.json": "{}" } }), "1").relation, "unknown");
     assert.equal(describeRestore(v3("2"), "").relation, "unknown", "no hub id to compare");
     assert.equal(describeRestore("not json", "1"), null);
+  });
+
+  it("reads a pretty bundle whose embedded JSON is expanded into objects", () => {
+    const expanded = JSON.stringify({
+      format: "harmony-owner-bundle-v3", formatVersion: 3, source: { hubId: "1" },
+      files: {
+        "DeviceList.json": { DevicesWithFeatures: [] },
+        "bt-devices.json": { version: 1, devices: [] },
+        "account/preferences": { mode: 3 },
+      },
+    }, null, 2);
+    const plan = describeRestore(expanded, "1");
+    assert.equal(plan.relation, "same-hub");
+    assert.equal(plan.hasAccountFiles, true);
+    assert.ok(plan.restore.includes("Bluetooth devices"));
+    assert.ok(plan.restore.includes("Logitech account files"));
   });
 
   it("skips Bluetooth and Wi-Fi from another hub, and brings account files only when asked", () => {
