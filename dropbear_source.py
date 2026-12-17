@@ -42,7 +42,7 @@ REPOSITORY_NAMES = ("schlambos/harmony-hub-control", "schlambos/Melodious")
 RELEASES_URL = f"https://api.github.com/repositories/{REPOSITORY_ID}/releases"
 RELEASE_TAG_URL = f"https://api.github.com/repositories/{REPOSITORY_ID}/releases/tags/"
 ALLOWED_HOSTS = frozenset(
-    {"github.com", "api.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com"}
+    {"github.com", "api.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com", "release-assets.githubusercontent.com"}
 )
 MAX_BYTES = 2 * 1024 * 1024
 
