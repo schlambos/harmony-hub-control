@@ -33,7 +33,28 @@ These have not run on a real hub yet:
 - the Setup Wizard on a hub that isn't rooted yet (#647)
 - the VPN client range with the cloud blocker on (#648)
 
-HUB CHECK: to be filled in at the cut
+## What was checked on a real hub
+
+On a real 64 MB hub:
+
+- The update installed over rc5 without downloading Dropbear, and the hub
+  restarted with no new errors.
+- Clean updates from the installer script and from the desktop app both
+  finished.
+- Saving an activity took 42 to 67 seconds.
+- The Dropbear download returned the pinned build from the published rc5
+  release.
+- With the cloud blocker on, the hub had a route for `100.64.0.0/10` through
+  its gateway, before and after a restart.
+- No held step was saved on the hub, so the held-step reload check did not
+  apply.
+
+With a Harmony 950:
+
+- Starting and stopping an activity passed.
+- A long press on an IR key passed.
+- Not run: the Setup Wizard on a hub that isn't rooted yet, and a VPN client
+  on a `100.64.x` address.
 
 ## How to update
 
