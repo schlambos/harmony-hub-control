@@ -421,8 +421,9 @@ $BundledPluginStamps = @("/data/codex/plugins/bundled/com.melodious.webos.stamp"
                          "/data/codex/plugins/bundled/com.melodious.samsung.stamp",
                          "/data/codex/plugins/bundled/com.melodious.firetv.stamp",
                          "/data/codex/plugins/bundled/com.melodious.denon.stamp",
-                         "/data/codex/plugins/bundled/com.melodious.xbox.stamp")
-$BundledPluginPackages = @("plugins/com.melodious.webos.mpk", "plugins/com.melodious.androidtv.mpk", "plugins/com.melodious.roku.mpk", "plugins/com.melodious.samsung.mpk", "plugins/com.melodious.firetv.mpk", "plugins/com.melodious.denon.mpk", "plugins/com.melodious.xbox.mpk")
+                         "/data/codex/plugins/bundled/com.melodious.xbox.stamp",
+                         "/data/codex/plugins/bundled/com.melodious.http.stamp")
+$BundledPluginPackages = @("plugins/com.melodious.webos.mpk", "plugins/com.melodious.androidtv.mpk", "plugins/com.melodious.roku.mpk", "plugins/com.melodious.samsung.mpk", "plugins/com.melodious.firetv.mpk", "plugins/com.melodious.denon.mpk", "plugins/com.melodious.xbox.mpk", "plugins/com.melodious.http.mpk")
 $script:PluginsStaged = $false
 $script:PluginsInstalled = $false
 $BinDirScan = @'
@@ -2157,6 +2158,7 @@ function Build-Inventory() {
     Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.firetv.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.firetv.stamp"))
     Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.denon.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.denon.stamp"))
     Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.xbox.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.xbox.stamp"))
+    Add-Candidate (New-Candidate "/data/codex/plugins/bundled/com.melodious.http.stamp" "644" "runtime" -Local (Join-Path $Payload "plugins/com.melodious.http.stamp"))
     Add-Candidate (New-Candidate "/data/codex/ble_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/ble_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/hubd_service.sh" "755" "runtime" -Local (Join-Path $Payload "scripts/hubd_service.sh"))
     Add-Candidate (New-Candidate "/data/codex/androidtv-input-presets.json" "644" "runtime" -Local (Join-Path $Payload "androidtv/input-presets.json"))

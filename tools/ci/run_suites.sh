@@ -163,6 +163,7 @@ plugin-broker|cc -std=gnu99 -O1 -w -I payload/source -o $LOGS/plugin_broker_test
 plugin-test-switch|python3 tools/plugins/test_no_test_switch.py
 plugin-mpk-validate|sh tools/plugins/validate_mpks.sh
 plugin-row-commands|sh tools/plugins/test_row_commands.sh
+http-worker|sh tools/http-devices-test/projection_test.sh && python3 tools/http-devices-test/test_requests.py
 lua-ntp|luajit $LUA/netservicestarter-ntp-test.lua
 lua-settings-put|luajit $LUA/netservicestarter-settings-put-test.lua
 lua-mqtt|luajit $LUA/codexmqtt-test.lua

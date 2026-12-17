@@ -49,7 +49,7 @@ private fun visible(field: JsonObject, values: JsonObject): Boolean {
 private fun buildValues(schema: List<JsonObject>, values: JsonObject): JsonObject = buildJsonObject {
     schema.filter { visible(it, values) }.forEach { field ->
         val id = field.pluginText("id")
-        val current = values[id]
+        val current = values[id] ?: field["default"]
         val value = when (field.pluginText("kind")) {
             "boolean" -> JsonPrimitive((current as? JsonPrimitive)?.booleanOrNull == true)
             "number" -> (current as? JsonPrimitive)?.doubleOrNull?.takeIf { it.isFinite() }?.let(::JsonPrimitive)
@@ -113,7 +113,7 @@ private fun SettingsFields(
             val id = field.pluginText("id")
             val label = field.pluginText("label")
             val fieldKind = field.pluginText("kind")
-            val value = values[id]
+            val value = values[id] ?: field["default"]
             fun assign(next: JsonElement) = onChange(JsonObject(values + (id to next)))
             when (fieldKind) {
                 "boolean" -> Row(
