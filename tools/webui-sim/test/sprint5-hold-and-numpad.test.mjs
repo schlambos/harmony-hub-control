@@ -908,4 +908,47 @@ describe("advanced editor activity menu navigation", () => {
     await editor.onShow({ args: ["missing"] });
     assert.equal(editorSection.querySelector("[data-title]")?.textContent, "Dune HD");
   });
+
+  it("gives the running activity the same menu and opens that activity", async () => {
+    const hub = await import("../public/js/state.js");
+    const { createActivitiesHomeView } = await import("../public/js/views/activities-home.js");
+    const { createAdvancedEditorView } = await import("../public/js/views/advanced-editor.js");
+    const config = makeConfig();
+    const second = structuredClone(config.activityList.Activities[0]);
+    second["Id-"] = 200;
+    second.Name = second.ActivityDisplayName = "Dune HD";
+    second.ActivityOrder = 1;
+    second.IsTuningDefault = false;
+    config.activityList.Activities.push(second);
+    wireHubFetch(config, hub);
+    hub.state.currentId = "100";
+
+    const activitiesSection = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(activitiesSection);
+    createActivitiesHomeView(activitiesSection).onShow();
+    env.doc.documentElement.clientWidth = 800;
+    globalThis.window.innerHeight = 600;
+    const openActivityMenu = (id) => {
+      const button = activitiesSection.querySelector(`[data-menu-for="${id}"]`);
+      assert.ok(button, `activity ${id} has a menu button`);
+      button.getBoundingClientRect = () => ({ right: 100, bottom: 100, top: 80 });
+      button.click();
+      return env.doc.querySelector("dialog.m-menu");
+    };
+    const itemIds = (menu) => menu.querySelectorAll("[data-menu-item]").map((item) => item.dataset.menuItem);
+
+    const otherMenu = openActivityMenu("200");
+    const expected = itemIds(otherMenu);
+    otherMenu.close();
+
+    const runningMenu = openActivityMenu("100");
+    assert.deepEqual(itemIds(runningMenu), expected);
+    runningMenu.querySelector('[data-menu-item="editor"]').click();
+    assert.equal(location.hash, "#editor/100");
+
+    const editorSection = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(editorSection);
+    await createAdvancedEditorView(editorSection).onShow({ args: ["100"] });
+    assert.equal(editorSection.querySelector("[data-title]")?.textContent, "Watch TV");
+  });
 });

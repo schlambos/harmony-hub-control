@@ -86,6 +86,7 @@ export function createActivitiesHomeView(section) {
           <a class="icon-btn" href="#touch/${encodeURIComponent(id)}" aria-label="On-screen buttons for ${escapeHtml(name)}" title="On-screen buttons">${icon("tune_outlined")}</a>
           ${channelDeviceId(a) ? `<a class="icon-btn" href="#favorites/${encodeURIComponent(id)}" aria-label="Favorite channels for ${escapeHtml(name)}" title="Favorite channels">${icon("star_outlined")}</a>` : ""}
           <a class="icon-btn" href="#wizard/${encodeURIComponent(id)}" aria-label="Edit ${escapeHtml(name)}" title="Edit">${icon("edit_outlined")}</a>
+          <button type="button" class="icon-btn" data-menu-for="${escapeHtml(id)}" aria-haspopup="menu" aria-expanded="false" aria-label="More options for ${escapeHtml(name)}"${busy ? " disabled" : ""}>${icon("more_vert")}</button>
         </div>
         <div class="run-card-actions">
           <a class="btn btn-filled" href="#remote">${icon("settings_remote", { size: 20 })}Open remote</a>
