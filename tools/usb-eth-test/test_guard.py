@@ -667,6 +667,38 @@ class EgressGuardDnsRoutes(GuardHub):
         self.assertEqual(self.host_routes(), [])
 
 
+class EgressGuardVpnRange(GuardHub):
+    """The shared address range router VPNs and Tailscale hand out
+    (100.64.0.0/10) is routed through the saved gateway while the blocker is
+    on, so a VPN client on it gets the hub's replies; a public address still
+    gets no route."""
+
+    guard = EgressGuardLanDevice.guard
+
+    def vpn_routes(self):
+        return sorted((r["net"], r["mask"], r["gw"], r["dev"]) for r in self.routes() if r["net"] == "100.64.0.0")
+
+    def test_the_vpn_client_range_is_routed_through_the_saved_gateway(self):
+        self.guard()
+        self.assertEqual(self.vpn_routes(), [("100.64.0.0", "255.192.0.0", "192.168.1.1", "ath0")])
+
+    def test_the_vpn_client_range_route_goes_when_the_blocker_turns_off(self):
+        self.guard()
+        self.assertEqual(len(self.vpn_routes()), 1)
+        (self.tmp / "data/cloud_blocker.conf").write_text("0\n")
+        self.guard()
+        self.assertEqual(self.vpn_routes(), [])
+
+    def test_a_public_range_still_gets_no_route(self):
+        self.guard()
+        # Nothing but the LAN, multicast and the ranges the guard keeps is in
+        # the table, so a public address has no route, as before.
+        self.assertEqual(sorted((r["net"], r["mask"]) for r in self.routes()),
+                         [("10.0.0.0", "255.0.0.0"), ("100.64.0.0", "255.192.0.0"),
+                          ("172.16.0.0", "255.240.0.0"), ("192.168.0.0", "255.255.0.0"),
+                          ("192.168.1.0", "255.255.255.0"), ("224.0.0.0", "240.0.0.0")])
+
+
 # wpa_cli for WifiLinkWatchdog: "status" reports the wpa_state in FAKE_WPA_STATE.
 FAKE_WPA_STATUS = """#!/bin/sh
 echo "wpa_cli $*" >> "$FAKE_LOG"

@@ -33,8 +33,9 @@ DNS_MAX=3
 # While the default route is removed, the private (RFC 1918) ranges stay
 # routed through the saved gateway, so hosts on other private subnets (for
 # example another VLAN behind the same router) can still reach the hub and get
-# replies. The internet stays unreachable.
-PRIVATE_ROUTES="10.0.0.0/255.0.0.0 172.16.0.0/255.240.0.0 192.168.0.0/255.255.0.0"
+# replies. The shared address range VPNs hand out (100.64.0.0/10) is kept too,
+# so VPN clients get replies. The internet stays unreachable.
+PRIVATE_ROUTES="10.0.0.0/255.0.0.0 172.16.0.0/255.240.0.0 192.168.0.0/255.255.0.0 100.64.0.0/255.192.0.0"
 
 # Keep the log at 32 KB plus one rotation, before each of our own appends.
 rotate_log() {
