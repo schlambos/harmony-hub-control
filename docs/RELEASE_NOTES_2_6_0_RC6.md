@@ -25,36 +25,73 @@ hub zip no longer contains Dropbear, so desktop apps older than rc4 refuse it.
    addresses, the range many VPNs hand out. Clients on other addresses outside
    your home network still can't reach it while the blocker is on (#648; #645
    reported by @KlausFindus).
+3. The command-line LAN root keeps its connection alive and retries timed-out
+   writes so the Dropbear upload no longer times out. This passed on a 64 MB
+   virtual hub and in transport tests, not on a real unrooted hub yet (#654).
+4. Provider-lineup PVR favourites show every chosen station, and saving keeps
+   them. This was tested in hub Lua and web UI tests, not on a real PVR yet
+   (#655).
+5. The advanced editor opens the activity whose menu you used. This passed in
+   web UI tests and on a real 64 MB hub (#652).
+6. The hard-keys tab can remove a key's hold. This was tested in web UI tests
+   (#653).
+7. Remote setup diagnostics can send the hub account to a paired screen remote
+   with no cradle, after you confirm. The send logic passed in diagnostics and
+   web UI tests, and a real 64 MB hub loaded diagnostics and refused an
+   unconfirmed send, with a real screen remote still untested (#656).
 
 ## Known to be untested on a real hub
 
 These have not run on a real hub yet:
 
 - the Setup Wizard on a hub that isn't rooted yet (#647)
+- the command-line LAN root on a real unrooted hub (#654)
 - the VPN client range with the cloud blocker on (#648)
+- provider-lineup PVR favourites on a real PVR (#655)
+- sending the hub account to a real screen remote (#656)
 
 ## What was checked on a real hub
 
 On a real 64 MB hub:
 
-- The update installed over rc5 without downloading Dropbear, and the hub
-  restarted with no new errors.
-- Clean updates from the installer script and from the desktop app both
-  finished.
-- Saving an activity took 42 to 67 seconds.
-- The Dropbear download returned the pinned build from the published rc5
-  release.
-- With the cloud blocker on, the hub had a route for `100.64.0.0/10` through
-  its gateway, before and after a restart.
-- No held step was saved on the hub, so the held-step reload check did not
-  apply.
+- The installer script installed the release hub zip without downloading
+  Dropbear, and the hub came back ready with the existing setup intact, no
+  new errors in the system log and the boot log under its size limit.
+- The installer checks all passed for a clean baseline, a dummy extender
+  package, a leftover setup link, low free flash (253,952 bytes free) and low
+  free memory using cache staging. Clean updates from the installer script
+  and from the desktop app both finished.
+- Opening the advanced editor from a second activity's menu opened that
+  activity.
+- Saving a throwaway copy of an activity took 36 to 59 seconds across all four
+  editor tabs, and deleting the copy restored the original five activities.
+- Fetching Dropbear returned the pinned build from the published rc5 release.
+- With the cloud blocker on, the hub kept a route for `100.64.0.0/10` through
+  its gateway before and after the checks.
+- Remote setup diagnostics loaded as ready, and requesting a hub account send
+  without confirmation was refused with nothing sent.
 
 With a Harmony 950:
 
 - Starting and stopping an activity passed.
 - A long press on an IR key passed.
-- Not run: the Setup Wizard on a hub that isn't rooted yet, and a VPN client
-  on a `100.64.x` address.
+
+On a virtual hub:
+
+- The 64 MB boot, install, desktop update and reboot check passed.
+- The 32 MB boot, install, desktop update and reboot check needed a re-run. The
+  first run failed the reboot stage when a final process probe missed a line,
+  even though the web server, SSH, the hub engine and Dropbear were running and
+  no out-of-memory lines appeared in the serial log. The re-run passed every
+  stage and rebooted cleanly.
+- Both low-flash install checks passed and completed cleanly, at 184 KB free
+  and at 108 KB free (with the flash check skipped).
+- The oversized log recovery check passed. Flushing trimmed a 7,303,168-byte
+  log to 32,601 bytes in 18 seconds with 368 KB peak memory while the engine
+  stayed running, and the installer trimmed a refilled 7,192,576-byte log to
+  32,655 bytes on its first command.
+- The full multi-state installer matrix and the full screen-remote setup
+  matrix were not run.
 
 ## How to update
 
