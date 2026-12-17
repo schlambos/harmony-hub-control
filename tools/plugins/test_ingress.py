@@ -40,8 +40,12 @@ def worker_status(path):
     return {worker["id"]: worker for worker in decoded["workers"]}
 
 
-def engine_send(port, command="toggle", plugin="example.dimmer", origin=None):
-    body = json.dumps({"plugin": plugin, "device": "dev1", "command": command})
+def engine_send(port, command="toggle", plugin="example.dimmer", origin=None,
+                device="dev1", revision=None):
+    request = {"plugin": plugin, "device": device, "command": command}
+    if revision is not None:
+        request["revision"] = revision
+    body = json.dumps(request)
     headers = {"Content-Type": "application/json"}
     if origin:
         headers["Origin"] = origin
@@ -56,7 +60,8 @@ def engine_send(port, command="toggle", plugin="example.dimmer", origin=None):
     return (time.monotonic() - start) * 1000
 
 
-def engine_send_retry(port, command="toggle", plugin="example.dimmer", origin=None, seconds=30):
+def engine_send_retry(port, command="toggle", plugin="example.dimmer", origin=None, seconds=30,
+                      device="dev1", revision=None):
     """engine_send that survives a connection shed under load.
 
     The ingress closes a connection without a reply when its client slots
@@ -69,7 +74,7 @@ def engine_send_retry(port, command="toggle", plugin="example.dimmer", origin=No
     until = time.monotonic() + seconds
     while True:
         try:
-            return engine_send(port, command, plugin, origin)
+            return engine_send(port, command, plugin, origin, device, revision)
         except (OSError, http.client.HTTPException):
             if time.monotonic() >= until:
                 raise
@@ -192,9 +197,60 @@ def check(args, root, status_path, port, daemon):
     assert p95 <= 50 and max(timings) <= 500
 
 
+def check_row_commands(args, root, status_path, port):
+    if not args.row_worker:
+        return
+    plugin = "example.rowcommands"
+    register(root, args.row_worker, 2, plugin)
+
+    def status():
+        return worker_status(status_path)[plugin]
+
+    eventually(lambda: status()["health"] == "ready" and status(), seconds=90)
+    assert status()["minor"] == 2, status()
+    state = root / "state" / plugin / "dev1"
+    for directory in (root / "state", root / "state" / plugin, state):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory.chmod(0o700)
+
+    def settings(size):
+        value = {
+            "typeId": "rowfixture",
+            "values": {
+                "rows": [{"label": "One", "slot": "cmd1", "value": "x"}],
+                "rowMarker": "row-settings-ok",
+                "pad": "",
+            },
+        }
+        raw = json.dumps(value, separators=(",", ":"))
+        assert len(raw) <= size
+        value["values"]["pad"] = "x" * (size - len(raw))
+        encoded = json.dumps(value, separators=(",", ":"))
+        assert len(encoded) == size
+        return encoded
+
+    revision = "rowrev1"
+    (state / revision).write_text(settings(8192))
+    (state / revision).chmod(0o600)
+    engine_send_retry(port, "cmd1", plugin=plugin, revision=revision)
+    eventually(lambda: status()["sent"] == 1)
+    engine_send_retry(port, "cmd99", plugin=plugin, revision=revision)
+    eventually(lambda: status()["failed"] == 1)
+    assert status()["sent"] == 1, status()
+
+    over = "rowrev2"
+    (state / over).write_text(settings(8193))
+    (state / over).chmod(0o600)
+    engine_send_retry(port, "cmd1", plugin=plugin, revision=over)
+    eventually(lambda: status()["failed"] == 2)
+    assert status()["sent"] == 1 and status()["health"] == "ready", status()
+    print("row commands: slot ID, 8192-byte settings and 8193-byte refusal verified")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--row-worker", type=Path)
     parser.add_argument("--memory", action="store_true")
     parser.add_argument("--production-layout", action="store_true")
     parser.add_argument("service", nargs="+")
@@ -222,6 +278,7 @@ def main():
         daemon = subprocess.Popen(args.service)
         try:
             check(args, root, status_path, port, daemon)
+            check_row_commands(args, root, status_path, port)
         finally:
             daemon.terminate()
             try:

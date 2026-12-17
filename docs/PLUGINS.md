@@ -22,7 +22,7 @@ The manifest is a UTF-8 JSON object:
 | --- | --- |
 | `id`, `name`, `publisher`, `version` | Immutable namespaced ID, display name, self-reported publisher, release version. |
 | `target` | `mips-linux-musleabi` (ABI, not a requirement to use a specific C runtime). |
-| `protocol` | `{ "major": 1, "minMinor": 0, "maxMinor": 1 }` for this revision. Minor 1 is additive: brokered syscalls, `hello` entropy, lease-carrying sends and the extra capabilities below. A 1.0 worker and a 1.0 manifest are still accepted. |
+| `protocol` | `{ "major": 1, "minMinor": 0, "maxMinor": 2 }` for this revision. Minor 1 is additive: brokered syscalls, `hello` entropy, lease-carrying sends and the extra capabilities below. Minor 2 adds row-backed commands and the larger form/settings limits below; a manifest using them must declare `minMinor: 2`. A 1.0/1.1 worker and manifest are still accepted. An older hub refuses a 1.2-only manifest as `bad_manifest` rather than dropping its commands. |
 | `capabilities` | Array drawn from `lan`, `discovery`, `pairing`, `wol`, `mdns`, `vault`, `state`, `compat`. `lan` documents intent; stock Linux doesn't restrict connections to declared targets. `vault` and `wol` declare use of the hub's brokered credentials and Wake-on-LAN; `compat` marks a first-party plugin that keeps a legacy loopback port. |
 | `types` | Nonempty array of device type descriptors. |
 
@@ -45,13 +45,15 @@ or `toggle` (with `toggle`). Power and input mappings reference declared
 commands that support `fire`. Per-device capabilities can narrow the
 declared set or populate bounded choices.
 
-A type may also declare three optional members. `actions` is an array of
+A type may also declare four optional members. `actions` is an array of
 `{id,label,params?}` (at most 16) naming the `action` field IDs the type
 offers, such as `refresh_choices` or `try_input`; `params` uses the field
 schema below without secrets. `discovery` is `{"mode":"lan"|"mdns"|"ssdp"}`
 and tells the app which search to run. `pairing` is
 `{"mode":"none"|"prompt"|"pin"|"confirm","fields"?}` and tells the app which
-pairing steps to expect. Omit all three for a manually configured device.
+pairing steps to expect. `rowCommands` projects commands from a rows setting,
+as described below. Omit all four for a manually configured device with only
+fixed commands.
 
 ### Forms
 
@@ -61,17 +63,94 @@ these field kinds:
 
 | `kind` | Value or behavior |
 | --- | --- |
-| `text`, `ip`, `mac` | Bounded `maxLength`; `ip` is IPv4 and `mac` is six octets. |
+| `text`, `ip`, `mac` | Bounded `maxLength`; `text` and `secret` values are at most 2,048 bytes. `ip` is IPv4 and `mac` is six octets. |
 | `number` | Finite number within declared `min`/`max`, optional `step`. |
 | `boolean` | JSON Boolean. |
 | `enum` | Choice ID from `choices` (`id`, `label`), possibly furnished per device or session. |
 | `secret`, `code` | Write-only text; reads indicate `configured` for secrets. Omit an existing secret to retain it. A `code` is transient. |
-| `rows` | Bounded array of objects with `fields` and `maxRows`; no nested rows. |
+| `rows` | Bounded array of objects with `fields` and `maxRows` up to 32; no nested rows. |
 | `readOnly` | Display-only, never accepted on write. |
 | `action` | Declared action ID such as `refresh_choices` or `try_input`; returns typed data or a form step. |
 
 The hub validates fields again on write. Plugins supply no HTML, JavaScript,
 external assets, URLs for the app to open, or custom API routes.
+
+### Row-backed commands
+
+A type can project each used row of one top-level `rows` setting as a command.
+`rowCommands` names that setting and the row's label and stable slot fields:
+
+```json
+{
+  "settings": [{
+    "id": "commands", "label": "Custom commands", "kind": "rows", "maxRows": 32,
+    "fields": [
+      {"id": "label", "label": "Command label", "kind": "text", "maxLength": 48},
+      {"id": "slot", "label": "Command slot", "kind": "enum", "choices": [
+        {"id": "cmd1", "label": "Command 1"},
+        {"id": "cmd2", "label": "Command 2"},
+        {"id": "cmd3", "label": "Command 3"}
+      ]},
+      {"id": "value", "label": "Value", "kind": "text", "maxLength": 2048}
+    ]
+  }],
+  "rowCommands": {
+    "rowsField": "commands", "labelField": "label", "slotField": "slot", "mode": "once"
+  }
+}
+```
+
+This is the shape used by `tools/plugins/fixtures/row-commands.json` (with 32
+slot choices and fixed Power On/Power Off commands beside them). `mode` is
+optional and defaults to `once`; `repeatStep` and `phased` are also accepted,
+and a phased row command needs `fireFallback: true`. The slot field must be an
+enum and neither it nor the label field may be required, so an empty row can be
+omitted. Fixed commands plus all declared slot choices count toward the
+type's 64-command limit, and a slot cannot reuse a fixed command ID. The fixed
+`commands` array may be empty when `rowCommands` is present; a device still
+needs at least one projected command.
+
+A row with a missing or empty label is unused: it is omitted from normalized
+settings and no empty command reaches the engine. A used row needs a declared
+slot. Its label is 1–48 ASCII bytes, starts with a letter or digit, and then
+contains only letters, digits, space and `_ . + -`. Labels are unique
+case-insensitively across fixed and row-backed commands, and used slots are
+unique. Validation failures are returned as plain device-settings errors.
+
+The slot, not the row position, is the command identity and the `commandId` the
+worker receives. Reordering rows therefore changes neither the worker ID nor
+the engine command's numeric ID. Editing a label renames that command in place
+and updates its activity, button, sequence, function and device-screen
+references in the same transaction. Adding a row adds its slot; clearing its
+label or removing the row removes the slot. A command still referenced by an
+activity, button or sequence cannot be removed or have its reference redirected
+to another slot. Fixed `inputs` and `power` mappings retain their existing
+manifest validation. The web and Android generic forms render and save these
+rows directly; the remote's command list comes from the engine.
+
+### Settings and frame limits
+
+For a 1.2 manifest, normalized settings, including `typeId`, `values`, object
+keys and JSON escaping, are at most 8,192 bytes per device generation. The
+device-write body cap is `3 * 8,192 = 24,576` bytes. These are total per-device
+limits, not limits per row: 32 rows filled with maximum-size values do not fit,
+and neither do 30 rows with large independent values. For example, 30 rows
+containing a 1,024-byte value and a 2,048-byte value already require 92,160
+bytes before labels, slots, keys or escaping. Authors must budget the whole
+device; the hub rejects an 8,193-byte normalized generation. Pre-1.2 manifests
+keep their previous 512-byte text and 2,048-byte settings caps, and their
+existing larger `maxLength` declarations remain valid for compatibility. A
+manifest whose `maxMinor` includes 2 must also declare `minMinor: 2` to use the
+larger limits, so an older hub never accepts a range that would silently drop
+the new behavior. Runtime limits follow `minMinor`: a wider range that does not
+require 2 keeps the legacy behavior on both old and new hubs.
+
+The worker IPC frame remains 32,768 bytes. A normal `send` carries at most the
+8,192-byte settings generation plus its 512-byte envelope allowance and the
+small RPC header, so the larger settings fit without changing the wire limit.
+Each retained settings file on `/data` can now occupy 8,192 bytes; the current
+and previous generations, plus a new generation staged during an edit, must be
+included in the free-space budget.
 
 ## Worker IPC
 
@@ -83,8 +162,8 @@ outstanding work, reject duplicate keys, and page large catalogs. Use ASCII
 object keys without escapes and at most 16 levels of nesting.
 
 ```json
-{"id":1,"method":"hello","params":{"major":1,"minMinor":0,"maxMinor":1,"entropy":"<64 hex>"}}
-{"id":1,"result":{"major":1,"minor":1}}
+{"id":1,"method":"hello","params":{"major":1,"minMinor":0,"maxMinor":2,"entropy":"<64 hex>"}}
+{"id":1,"result":{"major":1,"minor":2}}
 {"id":2,"error":{"code":"unavailable"}}
 {"event":"state.changed","params":{"deviceId":"dev1","reachable":true,"level":50}}
 ```

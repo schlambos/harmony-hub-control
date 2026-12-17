@@ -57,7 +57,10 @@ jobs:
       - name: Plugin ingress stays available across worker failures
         run: |
           cc -static -Os -o /tmp/plugin-fixture tools/plugins/fixture_worker.c
-          python3 tools/plugins/test_ingress.py --worker /tmp/plugin-fixture --production-layout \
+          cc -static -Os -DFIXTURE_MINOR=2 -DFIXTURE_ROW_COMMANDS=1 \
+            -o /tmp/plugin-row-fixture tools/plugins/fixture_worker.c
+          python3 tools/plugins/test_ingress.py --worker /tmp/plugin-fixture \
+            --row-worker /tmp/plugin-row-fixture --production-layout \
             qemu-mips payload/bin/plugin-service
       - name: "Plugin v1.1 surfaces: compatibility ingress, control socket, vault and leases"
         run: |
@@ -75,7 +78,10 @@ jobs:
       - name: Install the pinned bun
         run: sh tools/ci/install_bun.sh /usr/local/bin
       - name: Every shipped binary is what its source builds
-        run: sh tools/ci/rebuild_check.sh
+        run: |
+          sh tools/ci/rebuild_check.sh
+          OFFICIAL_ZIG="$GITHUB_WORKSPACE/build/toolchains/zig-x86_64-linux-0.16.0/zig" \
+            sh tools/plugins/test_row_commands.sh
       - name: "LG webOS plugin worker: unit tests, then its behaviour suite against the fake TV"
         run: |
           sh tools/webos/wol_test.sh

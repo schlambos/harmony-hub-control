@@ -360,7 +360,8 @@ static int launch_worker(struct worker *w, unsigned index, const char *jail, uin
     char entropy[65], params[256];
     plugin_entropy_hex(entropy);
     snprintf(params, sizeof(params),
-             "{\"major\":1,\"minMinor\":0,\"maxMinor\":1,\"entropy\":\"%s\"}", entropy);
+             "{\"major\":1,\"minMinor\":0,\"maxMinor\":%u,\"entropy\":\"%s\"}",
+             PLUGIN_PROTOCOL_MAX_MINOR, entropy);
     return request(w, HELLO, "hello", params, now + HELLO_MS, -1, NULL, NULL);
 }
 
@@ -691,7 +692,8 @@ static int reply(struct worker *w, const char *root, struct ctl_client *ctls, in
     switch (slot->kind) {
     case HELLO: {
         unsigned minor = plugin_json_uint(&doc, plugin_field(&doc, result, "minor"), 99);
-        ok = error < 0 && plugin_json_uint(&doc, plugin_field(&doc, result, "major"), 0) == 1 && minor <= 1;
+        ok = error < 0 && plugin_json_uint(&doc, plugin_field(&doc, result, "major"), 0) == 1 &&
+            minor <= PLUGIN_PROTOCOL_MAX_MINOR;
         if (ok) {
             w->minor = minor;
             w->next_health = now;

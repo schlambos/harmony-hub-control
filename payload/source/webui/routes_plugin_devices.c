@@ -97,11 +97,35 @@ static int plugin_setting_matches(const struct semantic_json_doc *a, int one,
 
 static int plugin_values(FILE *out, const struct semantic_json_doc *schema, int fields,
                          const struct semantic_json_doc *given, int values,
-                         const struct semantic_json_doc *old, int prior);
+                         const struct semantic_json_doc *old, int prior, int type);
+
+static int plugin_legacy_limits(const struct semantic_json_doc *schema)
+{
+    int protocol = plugin_field(schema, 0, "protocol");
+    return plugin_json_uint(schema, plugin_field(schema, protocol, "minMinor"), 0) < 2;
+}
+
+static unsigned plugin_settings_cap(const struct semantic_json_doc *schema)
+{
+    return plugin_legacy_limits(schema) ? 2048 : PLUGIN_SETTINGS_MAX;
+}
+
+static int plugin_row_label_field(const struct semantic_json_doc *schema, int type, int field,
+                                  char *label, size_t cap)
+{
+    if (type < 0) return 0;
+    int row = plugin_field(schema, type, "rowCommands");
+    if (row < 0) return 0;
+    char rows[PLUGIN_ID_SIZE], current[PLUGIN_ID_SIZE];
+    if (!plugin_text_copy(schema, plugin_field(schema, row, "rowsField"), rows, sizeof(rows)) ||
+        !plugin_text_copy(schema, plugin_field(schema, field, "id"), current, sizeof(current))) return -1;
+    if (strcmp(rows, current)) return 0;
+    return plugin_text_copy(schema, plugin_field(schema, row, "labelField"), label, cap) ? 1 : -1;
+}
 
 static int plugin_setting_value(FILE *out, const struct semantic_json_doc *schema, int field,
                                 const char *kind, const struct semantic_json_doc *given, int node,
-                                const struct semantic_json_doc *old, int prior)
+                                const struct semantic_json_doc *old, int prior, int type)
 {
     if (!strcmp(kind, "boolean")) {
         if (!plugin_json_type(given, node, SEMANTIC_JSON_TRUE) &&
@@ -122,14 +146,24 @@ static int plugin_setting_value(FILE *out, const struct semantic_json_doc *schem
         if (!plugin_json_type(given, node, SEMANTIC_JSON_ARRAY)) return 0;
         int rows = plugin_field(schema, field, "fields");
         unsigned limit = plugin_json_uint(schema, plugin_field(schema, field, "maxRows"), 0);
-        unsigned count = 0;
+        char command_label[PLUGIN_ID_SIZE];
+        int command_rows = plugin_row_label_field(schema, type, field,
+                                                  command_label, sizeof(command_label));
+        if (command_rows < 0) return 0;
+        unsigned count = 0, seen = 0;
         int previous_row = old ? plugin_array_first(old, prior) : -1;
         fputc('[', out);
         for (int row = plugin_array_first(given, node); row >= 0; row = given->nodes[row].next_sibling) {
-            if (++count > limit) return 0;
-            if (count > 1) fputc(',', out);
-            if (!plugin_values(out, schema, rows, given, row, old, previous_row)) return 0;
+            if (++seen > limit) return 0;
+            int old_row = previous_row;
             if (previous_row >= 0) previous_row = old->nodes[previous_row].next_sibling;
+            if (command_rows && plugin_json_type(given, row, SEMANTIC_JSON_OBJECT)) {
+                int label = plugin_field(given, row, command_label);
+                if (label < 0 || (plugin_json_type(given, label, SEMANTIC_JSON_STRING) &&
+                    given->nodes[label].end == given->nodes[label].start)) continue;
+            }
+            if (count++) fputc(',', out);
+            if (!plugin_values(out, schema, rows, given, row, old, old_row, -1)) return 0;
         }
         fputc(']', out);
         return 1;
@@ -151,7 +185,7 @@ static int plugin_setting_value(FILE *out, const struct semantic_json_doc *schem
         if (!plugin_json_type(given, node, SEMANTIC_JSON_STRING)) return 0;
         size_t len = given->nodes[node].end - given->nodes[node].start;
         unsigned limit = plugin_json_uint(schema, plugin_field(schema, field, "maxLength"), 256);
-        if (len > limit || len > 512 ||
+        if (len > limit || len > (plugin_legacy_limits(schema) ? 512 : 2048) ||
             (!len && plugin_json_type(schema, plugin_field(schema, field, "required"), SEMANTIC_JSON_TRUE)))
             return 0;
     } else {
@@ -163,7 +197,7 @@ static int plugin_setting_value(FILE *out, const struct semantic_json_doc *schem
 
 static int plugin_values(FILE *out, const struct semantic_json_doc *schema, int fields,
                          const struct semantic_json_doc *given, int values,
-                         const struct semantic_json_doc *old, int prior)
+                         const struct semantic_json_doc *old, int prior, int type)
 {
     if (!plugin_json_type(given, values, SEMANTIC_JSON_OBJECT)) return 0;
     const char *comma = "";
@@ -194,7 +228,7 @@ static int plugin_values(FILE *out, const struct semantic_json_doc *schema, int 
             plugin_write_literal(out, old, before);
         } else {
             if (secret) fputs("{\"secret\":", out);
-            if (!plugin_setting_value(out, schema, field, kind, given, node, old, before)) return 0;
+            if (!plugin_setting_value(out, schema, field, kind, given, node, old, before, type)) return 0;
             if (secret) fputc('}', out);
         }
         comma = ",";
@@ -246,12 +280,40 @@ static int plugin_command_label(const struct semantic_json_doc *manifest, int co
     return plugin_field(manifest, plugin_find_id(manifest, commands, text), "label");
 }
 
-static void plugin_projection(FILE *out, const struct semantic_json_doc *manifest, int type)
+static int plugin_label_valid(const struct semantic_json_doc *doc, int node)
+{
+    if (!plugin_json_type(doc, node, SEMANTIC_JSON_STRING)) return 0;
+    size_t len = doc->nodes[node].end - doc->nodes[node].start;
+    const char *text = doc->text + doc->nodes[node].start;
+    if (!len || len > 48 || memchr(text, '\\', len)) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)text[i];
+        int alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9');
+        if (!alnum && (i == 0 || !strchr(" _.+-", c))) return 0;
+    }
+    return 1;
+}
+
+static int plugin_same_label(const struct semantic_json_doc *a, int one,
+                             const struct semantic_json_doc *b, int two)
+{
+    if (!plugin_json_type(a, one, SEMANTIC_JSON_STRING) ||
+        !plugin_json_type(b, two, SEMANTIC_JSON_STRING)) return 0;
+    size_t len = a->nodes[one].end - a->nodes[one].start;
+    return len == b->nodes[two].end - b->nodes[two].start &&
+        !strncasecmp(a->text + a->nodes[one].start, b->text + b->nodes[two].start, len);
+}
+
+static const char *plugin_projection(FILE *out, const struct semantic_json_doc *manifest, int type,
+                                     const struct semantic_json_doc *settings, int values)
 {
     int commands = plugin_field(manifest, type, "commands");
     const char *comma = "";
+    unsigned count = 0;
     fputs(",\"commands\":[", out);
     for (int c = plugin_array_first(manifest, commands); c >= 0; c = manifest->nodes[c].next_sibling) {
+        count++;
         int mode = plugin_field(manifest, c, "mode");
         if (plugin_json_eq(manifest, mode, SEMANTIC_JSON_STRING, "phased") &&
             !plugin_json_type(manifest, plugin_field(manifest, c, "fireFallback"), SEMANTIC_JSON_TRUE)) continue;
@@ -263,6 +325,55 @@ static void plugin_projection(FILE *out, const struct semantic_json_doc *manifes
         plugin_write_literal(out, manifest, mode);
         fputs(",\"fireFallback\":true}", out);
         comma = ",";
+    }
+    int row_commands = plugin_field(manifest, type, "rowCommands");
+    if (row_commands >= 0) {
+        char rows_id[PLUGIN_ID_SIZE], label_id[PLUGIN_ID_SIZE], slot_id[PLUGIN_ID_SIZE];
+        if (!plugin_text_copy(manifest, plugin_field(manifest, row_commands, "rowsField"),
+                              rows_id, sizeof(rows_id)) ||
+            !plugin_text_copy(manifest, plugin_field(manifest, row_commands, "labelField"),
+                              label_id, sizeof(label_id)) ||
+            !plugin_text_copy(manifest, plugin_field(manifest, row_commands, "slotField"),
+                              slot_id, sizeof(slot_id))) return "invalid_row_commands";
+        int rows_field = plugin_find_id(manifest, plugin_field(manifest, type, "settings"), rows_id);
+        int row_fields = plugin_field(manifest, rows_field, "fields");
+        int slot_field = plugin_find_id(manifest, row_fields, slot_id);
+        int choices = plugin_field(manifest, slot_field, "choices");
+        int rows = plugin_field(settings, values, rows_id);
+        int mode = plugin_field(manifest, row_commands, "mode");
+        for (int row = plugin_array_first(settings, rows); row >= 0; row = settings->nodes[row].next_sibling) {
+            int label = plugin_field(settings, row, label_id);
+            if (label < 0 || (plugin_json_type(settings, label, SEMANTIC_JSON_STRING) &&
+                settings->nodes[label].end == settings->nodes[label].start)) continue;
+            if (!plugin_label_valid(settings, label)) return "invalid_command_label";
+            char slot[PLUGIN_ID_SIZE], previous_slot[PLUGIN_ID_SIZE];
+            if (!plugin_json_id(settings, plugin_field(settings, row, slot_id), slot, 0) ||
+                plugin_find_id(manifest, choices, slot) < 0) return "invalid_command_slot";
+            for (int c = plugin_array_first(manifest, commands); c >= 0; c = manifest->nodes[c].next_sibling) {
+                if (plugin_json_eq(manifest, plugin_field(manifest, c, "id"), SEMANTIC_JSON_STRING, slot))
+                    return "duplicate_command_slot";
+                if (plugin_same_label(manifest, plugin_field(manifest, c, "label"), settings, label))
+                    return "duplicate_command_label";
+            }
+            for (int previous = plugin_array_first(settings, rows); previous != row;
+                 previous = settings->nodes[previous].next_sibling) {
+                if (plugin_same_label(settings, plugin_field(settings, previous, label_id), settings, label))
+                    return "duplicate_command_label";
+                if (plugin_json_id(settings, plugin_field(settings, previous, slot_id),
+                                   previous_slot, 0) && !strcmp(previous_slot, slot))
+                    return "duplicate_command_slot";
+            }
+            if (++count > 64) return "too_many_commands";
+            fprintf(out, "%s{\"name\":", comma);
+            plugin_write_literal(out, settings, label);
+            fputs(",\"value\":", out);
+            plugin_write_literal(out, settings, plugin_field(settings, row, slot_id));
+            fputs(",\"mode\":", out);
+            if (mode >= 0) plugin_write_literal(out, manifest, mode);
+            else fputs("\"once\"", out);
+            fputs(",\"fireFallback\":true,\"rowCommand\":true}", out);
+            comma = ",";
+        }
     }
     fputs("],\"inputs\":[", out);
     comma = "";
@@ -287,6 +398,7 @@ static void plugin_projection(FILE *out, const struct semantic_json_doc *manifes
         plugin_write_literal(out, manifest, label);
     }
     fputc('}', out);
+    return NULL;
 }
 
 static void plugin_device_failure(int fd, const char *status, const char *error)
@@ -374,13 +486,13 @@ static int plugin_revision(char *revision)
 static void save_plugin_device(int fd, const struct semantic_json_doc *body, const char *id)
 {
     struct plugin_document manifest = {0};
-    struct semantic_json_doc old = {0};
+    struct semantic_json_doc old = {0}, current = {0};
     int flash_lock = -1, writer_lock = -1;
     char *state = NULL, *request = NULL;
     size_t state_len = 0, request_len = 0;
     const char *status = "422 Unprocessable Entity", *error = "invalid_device_settings";
     char device[PLUGIN_ID_SIZE], type[PLUGIN_ID_SIZE], revision[PLUGIN_ID_SIZE], expected[PLUGIN_ID_SIZE] = "";
-    char name[65], old_values[PLUGIN_SETTINGS_MAX + 1], reply[4096] = "", message[512] = "";
+    char name[65], old_values[PLUGIN_SETTINGS_MAX + 1], message[512] = "";
     int expected_node = plugin_field(body, 0, "revision");
     if (!plugin_json_id(body, plugin_field(body, 0, "deviceId"), device, 0) ||
         !plugin_json_id(body, plugin_field(body, 0, "typeId"), type, 0) ||
@@ -412,9 +524,11 @@ static void save_plugin_device(int fd, const struct semantic_json_doc *body, con
     fprintf(tmp, "{\"typeId\":\"%s\",\"values\":", type);
     int ok = plugin_values(tmp, schema, plugin_field(schema, type_node, "settings"),
                            body, plugin_field(body, 0, "values"),
-                           old.nodes ? &old : NULL, old.nodes ? plugin_field(&old, 0, "values") : -1);
+                           old.nodes ? &old : NULL, old.nodes ? plugin_field(&old, 0, "values") : -1,
+                           type_node);
     fputc('}', tmp);
-    if (fclose(tmp) != 0 || !ok || state_len > PLUGIN_SETTINGS_MAX) goto done;
+    if (fclose(tmp) != 0 || !ok || state_len > plugin_settings_cap(schema) ||
+        !plugin_json(&current, state, state_len)) goto done;
     tmp = open_memstream(&request, &request_len);
     if (!tmp) goto done;
     fprintf(tmp, "{\"id\":\"%s\",\"op\":\"CommitPluginDevices\",\"set\":{\"pluginId\":\"%s\","
@@ -422,16 +536,20 @@ static void save_plugin_device(int fd, const struct semantic_json_doc *body, con
             revision, id, device, type, revision);
     json_write_string(tmp, name);
     if (*expected) fprintf(tmp, ",\"expectedRevision\":\"%s\"", expected);
-    plugin_projection(tmp, schema, type_node);
+    const char *projection_error = plugin_projection(tmp, schema, type_node, &current,
+                                                      plugin_field(&current, 0, "values"));
     fputs("}]}}", tmp);
-    if (fclose(tmp) != 0) goto done;
+    if (fclose(tmp) != 0 || projection_error) {
+        if (projection_error) error = projection_error;
+        goto done;
+    }
     if (!plugin_stage_settings(PLUGIN_ROOT, id, device, revision, state, state_len)) {
         error = "unable_to_stage_settings";
         goto done;
     }
     /* The engine command includes the selected revision. A killed HTTP child
        cannot leave a new device pointing to the old settings or vice versa. */
-    int rc = offline_writer_request_locked(request, request_len, revision, reply, sizeof(reply),
+    int rc = offline_writer_request_locked(request, request_len, revision, NULL, 0,
                                            message, sizeof(message));
     if (rc == 0) {
         plugin_clean_settings(PLUGIN_ROOT, id, device, revision, expected);
@@ -452,6 +570,7 @@ done:
     if (flash_lock >= 0) close(flash_lock);
     if (writer_lock >= 0) close(writer_lock);
     free(old.nodes);
+    free(current.nodes);
     free(state);
     free(request);
     plugin_document_done(&manifest);

@@ -82,7 +82,14 @@ static int list_ids(const struct semantic_json_doc *doc, int array, unsigned max
     return 1;
 }
 
-static int field_schema(const struct semantic_json_doc *doc, int list, int nested)
+enum manifest_feature {
+    FEATURE_ROW_COMMANDS = 1,
+    FEATURE_LARGER_ROWS = 2,
+    FEATURE_LARGER_TEXT = 4
+};
+
+static int field_schema(const struct semantic_json_doc *doc, int list, int nested,
+                        unsigned max_minor, unsigned *features)
 {
     if (!list_ids(doc, list, nested ? 12 : 32)) return 0;
     for (int f = doc->nodes[list].first_child; f >= 0; f = doc->nodes[f].next_sibling) {
@@ -101,8 +108,16 @@ static int field_schema(const struct semantic_json_doc *doc, int list, int neste
         if (nested && string_field(doc, f, "kind", "secret")) return 0;
         if (string_field(doc, f, "kind", "rows")) {
             unsigned max = plugin_json_uint(doc, plugin_field(doc, f, "maxRows"), 0);
-            if (nested || !max || max > 16 || !field_schema(doc, plugin_field(doc, f, "fields"), 1))
+            if (max > 16) *features |= FEATURE_LARGER_ROWS;
+            if (nested || !max || max > 32 ||
+                !field_schema(doc, plugin_field(doc, f, "fields"), 1, max_minor, features))
                 return 0;
+        }
+        if (string_field(doc, f, "kind", "text") || string_field(doc, f, "kind", "secret")) {
+            unsigned max = plugin_json_uint(doc, plugin_field(doc, f, "maxLength"), 0);
+            if (max_minor >= 2 && max > 2048) return 0;
+            /* A range that includes 1.2 must require it; maxMinor <= 1 is legacy. */
+            if (max_minor >= 2 && max > 512) *features |= FEATURE_LARGER_TEXT;
         }
         if (string_field(doc, f, "kind", "enum")) {
             int choices = plugin_field(doc, f, "choices");
@@ -128,7 +143,8 @@ static int has_fire(const struct semantic_json_doc *doc, int commands, int targe
     return 0;
 }
 
-static int optional_meta_valid(const struct semantic_json_doc *doc, int type)
+static int optional_meta_valid(const struct semantic_json_doc *doc, int type,
+                               unsigned max_minor, unsigned *features)
 {
     int actions = plugin_field(doc, type, "actions");
     if (actions >= 0) {
@@ -136,7 +152,7 @@ static int optional_meta_valid(const struct semantic_json_doc *doc, int type)
         for (int a = doc->nodes[actions].first_child; a >= 0; a = doc->nodes[a].next_sibling) {
             int params = plugin_field(doc, a, "params");
             if (!plain_string(doc, plugin_field(doc, a, "label"), 64)) return 0;
-            if (params >= 0 && !field_schema(doc, params, 1)) return 0;
+            if (params >= 0 && !field_schema(doc, params, 1, max_minor, features)) return 0;
         }
     }
     int disc = plugin_field(doc, type, "discovery");
@@ -156,20 +172,74 @@ static int optional_meta_valid(const struct semantic_json_doc *doc, int type)
             !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "prompt") &&
             !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "pin") &&
             !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "confirm")) return 0;
-        if (fields >= 0 && !field_schema(doc, fields, 1)) return 0;
+        if (fields >= 0 && !field_schema(doc, fields, 1, max_minor, features)) return 0;
     }
     return 1;
 }
 
-static int type_valid(const struct semantic_json_doc *doc, int type)
+static int named_field(const struct semantic_json_doc *doc, int list, const char *id)
+{
+    if (!plugin_json_type(doc, list, SEMANTIC_JSON_ARRAY)) return -1;
+    for (int field = doc->nodes[list].first_child; field >= 0; field = doc->nodes[field].next_sibling) {
+        if (string_field(doc, field, "id", id)) return field;
+    }
+    return -1;
+}
+
+static int row_commands_valid(const struct semantic_json_doc *doc, int type,
+                              int commands, unsigned *features)
+{
+    int row = plugin_field(doc, type, "rowCommands");
+    if (row < 0) return 1;
+    *features |= FEATURE_ROW_COMMANDS;
+    char rows_id[PLUGIN_ID_SIZE], label_id[PLUGIN_ID_SIZE], slot_id[PLUGIN_ID_SIZE];
+    if (!plugin_json_type(doc, row, SEMANTIC_JSON_OBJECT) ||
+        !plugin_json_id(doc, plugin_field(doc, row, "rowsField"), rows_id, 0) ||
+        !plugin_json_id(doc, plugin_field(doc, row, "labelField"), label_id, 0) ||
+        !plugin_json_id(doc, plugin_field(doc, row, "slotField"), slot_id, 0)) return 0;
+    int rows = named_field(doc, plugin_field(doc, type, "settings"), rows_id);
+    if (rows < 0 || !string_field(doc, rows, "kind", "rows")) return 0;
+    int fields = plugin_field(doc, rows, "fields");
+    int label = named_field(doc, fields, label_id), slot = named_field(doc, fields, slot_id);
+    if (label < 0 || slot < 0 || !string_field(doc, label, "kind", "text") ||
+        !string_field(doc, slot, "kind", "enum") ||
+        plugin_json_type(doc, plugin_field(doc, label, "required"), SEMANTIC_JSON_TRUE) ||
+        plugin_json_type(doc, plugin_field(doc, slot, "required"), SEMANTIC_JSON_TRUE)) return 0;
+    int choices = plugin_field(doc, slot, "choices");
+    if (!list_ids(doc, choices, 32) || doc->nodes[choices].first_child < 0) return 0;
+    int mode = plugin_field(doc, row, "mode");
+    if (mode >= 0 && !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "once") &&
+        !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "repeatStep") &&
+        !plugin_json_eq(doc, mode, SEMANTIC_JSON_STRING, "phased")) return 0;
+    if (string_field(doc, row, "mode", "phased") &&
+        !plugin_json_type(doc, plugin_field(doc, row, "fireFallback"), SEMANTIC_JSON_TRUE)) return 0;
+    unsigned count = 0;
+    for (int c = doc->nodes[commands].first_child; c >= 0; c = doc->nodes[c].next_sibling) count++;
+    for (int choice = doc->nodes[choices].first_child; choice >= 0;
+         choice = doc->nodes[choice].next_sibling) {
+        char id[PLUGIN_ID_SIZE];
+        if (!plugin_json_id(doc, plugin_field(doc, choice, "id"), id, 0)) return 0;
+        count++;
+        for (int c = doc->nodes[commands].first_child; c >= 0; c = doc->nodes[c].next_sibling) {
+            if (string_field(doc, c, "id", id)) return 0;
+        }
+    }
+    return count <= 64;
+}
+
+static int type_valid(const struct semantic_json_doc *doc, int type,
+                      unsigned max_minor, unsigned *features)
 {
     int commands = plugin_field(doc, type, "commands");
     int inputs = plugin_field(doc, type, "inputs");
     if (!plain_string(doc, plugin_field(doc, type, "label"), 64) ||
-        !list_ids(doc, commands, 64) || doc->nodes[commands].first_child < 0 ||
-        !list_ids(doc, inputs, 32) || !field_schema(doc, plugin_field(doc, type, "state"), 0) ||
-        !field_schema(doc, plugin_field(doc, type, "settings"), 0) ||
-        !optional_meta_valid(doc, type)) return 0;
+        !list_ids(doc, commands, 64) ||
+        (doc->nodes[commands].first_child < 0 && plugin_field(doc, type, "rowCommands") < 0) ||
+        !list_ids(doc, inputs, 32) ||
+        !field_schema(doc, plugin_field(doc, type, "state"), 0, max_minor, features) ||
+        !field_schema(doc, plugin_field(doc, type, "settings"), 0, max_minor, features) ||
+        !optional_meta_valid(doc, type, max_minor, features) ||
+        !row_commands_valid(doc, type, commands, features)) return 0;
     for (int c = doc->nodes[commands].first_child; c >= 0; c = doc->nodes[c].next_sibling) {
         int label = plugin_field(doc, c, "label");
         if (!plain_string(doc, label, 48) ||
@@ -214,13 +284,14 @@ static int manifest_valid(struct package *p)
     int types = plugin_field(&doc, 0, "types");
     unsigned min_minor = plugin_json_uint(&doc, plugin_field(&doc, protocol, "minMinor"), 256);
     unsigned max_minor = plugin_json_uint(&doc, plugin_field(&doc, protocol, "maxMinor"), 256);
+    unsigned features = 0;
     int ok = plugin_json_id(&doc, plugin_field(&doc, 0, "id"), p->id, 1) &&
         plain_string(&doc, plugin_field(&doc, 0, "name"), 64) &&
         plain_string(&doc, plugin_field(&doc, 0, "publisher"), 64) &&
         plain_string(&doc, plugin_field(&doc, 0, "version"), 32) &&
         string_field(&doc, 0, "target", "mips-linux-musleabi") &&
         plugin_json_uint(&doc, plugin_field(&doc, protocol, "major"), 0) == 1 &&
-        min_minor <= 1 && max_minor >= min_minor && max_minor <= 255 &&
+        min_minor <= PLUGIN_PROTOCOL_MAX_MINOR && max_minor >= min_minor && max_minor <= 255 &&
         plugin_json_type(&doc, caps, SEMANTIC_JSON_ARRAY) &&
         list_ids(&doc, types, 4) && doc.nodes[types].first_child >= 0;
     unsigned cap_count = 0;
@@ -235,7 +306,8 @@ static int manifest_valid(struct package *p)
              plugin_json_eq(&doc, c, SEMANTIC_JSON_STRING, "compat"));
     }
     for (int t = first(&doc, types, SEMANTIC_JSON_ARRAY); ok && t >= 0; t = doc.nodes[t].next_sibling)
-        ok = type_valid(&doc, t);
+        ok = type_valid(&doc, t, max_minor, &features);
+    if (features && min_minor < 2) ok = 0;
     free(doc.nodes);
     return ok;
 }
