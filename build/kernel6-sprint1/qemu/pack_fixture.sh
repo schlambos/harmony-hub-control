@@ -54,7 +54,9 @@ case "$mode" in
         mount -t jffs2 /dev/mtdblock5 /mnt/cache
         pack=/mnt/cache/kernel6/packs/$packid/core.sqfs
         size=$(wc -c < "$pack")
-        printf '\377' | dd of="$pack" bs=1 seek=$((size / 2)) conv=notrunc 2>/dev/null
+        # No conv=notrunc: the slim BusyBox dd has FEATURE_DD_IBS_OBS off and rejects conv=.
+        # Plain seek truncates and writes at offset size/2, which corrupts core.sqfs.
+        printf '\377' | dd of="$pack" bs=1 seek=$((size / 2)) 2>/dev/null
         sync
         umount /mnt/cache
         ;;
