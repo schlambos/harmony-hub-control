@@ -335,31 +335,21 @@ end
 -- Declared here so the activity save can drop icons no activity uses any more.
 local remoteImages = {}
 
--- config_new has no timeout and the engine's reload can wait on hal forever
--- (a slow or gone hal parks the engine and this worker), so every reload goes
--- out from a helper task and is waited for by the clock.
---   One helper may be outstanding; meanwhile a new reload is refused, the
---   worker skips its repairs, refuses changes with "try again" and keeps
---   answering reads. A reload given up on or refused leaves the engine
---   behind the files, so the worker asks for one full load when it returns.
---   A reload given up on gets stuckMs more; after that the engine never
---   comes back (measured on the 32 MB hub VM: its hal task wedges on
---   rf.info), so every change says the hub must be restarted and
---   /api/config-ready reports "reload-stuck".
---   Other tasks' hal requests can't be held off from here, so this worker
---   sends none of its own during a reload and asks for no reload while one
---   of ours is still out.
+-- config_new has no timeout and a reload can wait on hal forever, so every
+-- reload uses a helper task and a clock. One helper may be outstanding; other
+-- reloads are refused, and a refused/given-up reload leaves the engine behind
+-- the files until one full load succeeds. After stuckMs, changes say restart
+-- and /api/config-ready reports "reload-stuck".
+-- Other tasks' hal requests cannot be held off, so ours never sit beside a
+-- reload: none is sent during one, and no reload starts while ours is out.
 local engineReload = {
   -- Longer than any reload measured on a hub, shorter than codex_webui's
   -- 120 s for the whole transaction with the save and the rollback around it.
   waitMs = 90000,
   waitSteps = 900,
-  -- After giving up: how long the engine gets to come back from the reload
-  -- before it is called stuck. The limit, from asking for the reload to the
-  -- final answer, is waitMs + stuckMs: four and a half minutes. A split
-  -- reload (several config_new messages) shares that one waitMs deadline
-  -- between all its parts; the clock starts with the first part and each
-  -- part gets only the time left.
+  -- stuckMs is the extra time after waitMs before a reload is called stuck
+  -- (four and a half minutes total). Split reload parts share the first part's
+  -- waitMs deadline and get only the time left.
   stuckMs = 180000,
   -- The helper inside a reload the worker gave up on and is still outstanding.
   helper = nil,
@@ -511,18 +501,11 @@ function engineReload._sendOne(message, names, budget, continuing)
   return state.result
 end
 
--- Stock harmonyengine loads every named resource in one task without
--- yielding, so a multi-resource config_new (a restore's full reload) held
--- the whole engine and its watchdog task for the sum of them (27 s on a
--- 32 MB hub). Split a reload into small yielding config_new messages:
---   * DeviceList first: its loadResource also reloads ProtocolList.
---   * ActivityList, FunctionList and MapList together: one postLoad.
---   * AutomationConfig last.
--- FunctionList is a no-op in harmonyengine's loadResource; ProtocolList is
--- skipped when DeviceList already reloads it.
--- The split reload is still one reload for the busy state and its hard end:
--- busy() is true from the first part until the last one answers, and every
--- part draws from the same waitMs/waitSteps budget started by the first part.
+-- Stock loads every named resource in one non-yielding task; a full reload
+-- held the engine and watchdog for 27 s on a 32 MB hub. Split config_new into
+-- yielding groups: DeviceList first (it also loads ProtocolList), then
+-- ActivityList/FunctionList/MapList, and AutomationConfig last. FunctionList
+-- is a no-op. All parts share one busy state and the first part's wait budget.
 function engineReload.send(message, names)
   if message == "config_new" and type(names) == "table" and #names > 0 then
     local want = {}
@@ -963,15 +946,10 @@ function configReady.validateButtonMap(buttonMap, activityIds, deviceIds, baseli
         return nil, "MapList map " .. mapLabel ..
           " soft button has an invalid MenuItem.IndexInMenu"
       end
-      -- The stock reader keys on-screen buttons by IndexInMenu alone, so
-      -- two buttons in one activity map that share a slot shadow each
-      -- other. Device maps keep their existing slots until the device
-      -- screen editor sets their rule, so only activity maps are
-      -- rejected here. The number pad is keyed separately and has its
-      -- own slot space. Pre-existing Logitech exports occasionally carry
-      -- a duplicate slot (e.g. NumberPlus tagged FunctionGroupType 0 on
-      -- slot 9), so allow up to the count already stored in oldMapList
-      -- while still rejecting any newly introduced duplicate.
+      -- Stock keys on-screen buttons only by IndexInMenu, so duplicates shadow.
+      -- Reject new duplicates in activity maps; device maps keep their slots
+      -- until the editor sets their rule. The number pad has a separate space.
+      -- Allow Logitech's pre-existing duplicates up to oldMapList's count.
       if isActivityMap and not skipDuplicateSlotCheck then
         local slotKey = (button.FunctionGroupType == 2 and "pad:" or "soft:") ..
           tostring(index)
@@ -2883,19 +2861,13 @@ local function touchScreenTemplate(buttonMaps)
   return found
 end
 
--- Build a device's screen from its commands: the hard keys the wizard's
--- aliases find, and every other command on screen in the device's order,
--- one to a slot, so no two buttons share an IndexInMenu. Buttons that keep
--- their key or command keep their ButtonId.
---
--- An edited row keeps its text, FunctionId and place on rebuild (#310); new
--- commands go at the end and rows whose command is gone are dropped. Hidden
--- rows are kept in MelodiousDeviceHiddenRows on the map so they survive a
--- Home Assistant push. On the first row edit, commands never on the screen
--- start hidden, so one edit doesn't fill the screen.
---
--- rowEdits: {commandName, text (1-64 printable), functionId (0-300), hidden,
--- index (0-255, below the row count)}; every commandName must be a row here.
+-- Build a device screen in command order with unique IndexInMenu slots;
+-- buttons keeping their key or command keep their ButtonId. Edited rows keep
+-- their text, FunctionId and place (#310); new commands go last and deleted
+-- commands drop. MelodiousDeviceHiddenRows preserves hidden rows across pushes.
+-- On the first edit, previously unseen commands start hidden so the screen
+-- does not fill at once. rowEdits validates commandName, text (1-64 printable),
+-- functionId (0-300), hidden and index (0-255, below the row count).
 local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChanges, resetKeys, rowEdits)
   local deviceId = normalizedId(entry.Device["Id-"])
   local commands, commandsByKey, commandsByName, seenNames = {}, {}, {}, {}
@@ -3113,12 +3085,9 @@ local function touchScreenMap(entry, old, template, alloc, ensureSoft, keyChange
         if edit.functionId ~= nil then look.functionId = edit.functionId end
         if edit.index ~= nil then look.index = edit.index end
       end
-      -- The first row edit keeps the screen's rows as they are (#310
-      -- finding 3): a command that was never on this screen (not a row
-      -- now, not already hidden) starts hidden instead of being appended
-      -- on screen by the rebuild, unless this edit says to show it. A
-      -- plain rebuild (no rowEdits) still adds new commands on screen,
-      -- and a command forced on screen as the only soft row is exempt.
+      -- The first row edit starts previously unseen commands hidden unless the
+      -- edit shows them, so rebuild doesn't fill the screen (#310). Plain rebuild
+      -- still appends; a command forced on as the only soft row is exempt.
       if rowEdits ~= nil and not onKey[command] and not oldLooks["soft:" .. lower] and
           not hiddenFlags[lower] and not (edit and edit.hidden == false) then
         hiddenFlags[lower] = true
@@ -3496,12 +3465,9 @@ local function commitDeviceScreen(request)
         return {ok = false, localOnly = true, error = "this device's remote screen is managed by its integration"}
       end
     end
-    -- With no screen to copy the surface from (a hub set up offline, where
-    -- no cloud sync ever wrote a Logitech 16417 map, #297), a paired screen
-    -- remote still gets one built from nothing: its surface IDs stay null,
-    -- as on the activity maps the wizard makes for it (#219/#226) and the
-    -- device maps the boot repair makes. The remote and the engine look the
-    -- map up by name.
+    -- Offline hubs have no Logitech 16417 map to copy (#297), so build a paired
+    -- screen remote's map from nothing with null surface IDs, matching wizard
+    -- and boot-repair maps; the remote and engine look it up by name.
     local template = old or touchScreenTemplate(oldMaps.resource.ButtonMaps)
     if not template then
       local paired, pairedError = pairedRfDevices()
@@ -3591,13 +3557,10 @@ end
   deviceScreens.commit = commitDeviceScreen
 end
 
--- Remote backgrounds (docs/REMOTE_BACKGROUNDS.md). codex_webui stages a
--- checked upload in RAM; this saves it as <name>.png and <name>_small.png,
--- puts it first in UserImages (at most MaxCount) and makes it the
--- background. A picture that drops off the list loses its files. No engine
--- reload: a new contentVersion makes the remote sync and fetch it (#462).
--- The section lives in remoteImages (declared near the top), which keeps it
--- to a single main-chunk local (Lua allows 200).
+-- Remote backgrounds (docs/REMOTE_BACKGROUNDS.md): save the checked upload and
+-- thumbnail, make it the background and publish contentVersion; no engine reload.
+-- A picture dropping from UserImages loses its files. Keep this section in
+-- remoteImages to avoid another main-chunk local.
 do
 local REMOTE_BACKGROUND_FILE = "^/var/volatile/codex%-remote%-background%-%d+%.png$"
 local REMOTE_BACKGROUND_SMALL_FILE = "^/var/volatile/codex%-remote%-background%-%d+%-small%.png$"
@@ -3851,12 +3814,9 @@ local function commitRemoteBackground(request)
   return result
 end
 
--- Remote images (docs/REMOTE_IMAGES.md): activity icons stored as <name>
--- and <name>_small, favorite logos as ci_<uuid>. RemoteImages lists what
--- the hub's data asks for and whether the store holds it;
--- CommitRemoteImages stores only images from that list, and
--- CommitActivityIcon stores a new icon under a fresh name.
--- Roku favorites: pictures are the stick's own app icons (neededRemoteImages).
+-- Remote images (docs/REMOTE_IMAGES.md): icons use <name> and <name>_small,
+-- logos ci_<uuid>. List and store only requested images; new icons get fresh names.
+-- Roku favorite pictures come from the stick itself (neededRemoteImages).
   local REMOTE_IMAGE_FILE = "^/var/volatile/codex%-remote%-image%-%d+%-%d+%.png$"
   local ACTIVITY_ICON_FILE = "^/var/volatile/codex%-activity%-icon%-%d+%.png$"
   local ACTIVITY_ICON_SMALL_FILE = "^/var/volatile/codex%-activity%-icon%-%d+%-small%.png$"
@@ -4257,13 +4217,9 @@ end
     return {ok = true, localOnly = true, name = name, imageKey = "Activity/" .. name .. ".png"}
   end
 
-  -- Favorite channels: the dialPositions of the first service in
-  -- CD_<deviceId>, with station ids repeated in order in ContentUser.
-  -- CommitFavorites {deviceId, etag, logoFiles, positions = [{number, name,
-  -- station?, image?, logo?, action?}]} replaces the list. "logo" indexes
-  -- logoFiles and is stored under a fresh name so remotes fetch it again.
-  -- "action" {deviceId, command} makes an action tile (#310), stored in the
-  -- favorite itself; null removes it, absent keeps it.
+  -- Favorite channels (docs/REMOTE_IMAGES.md): CommitFavorites replaces the list.
+  -- logo indexes logoFiles and gets a fresh stored name; action {deviceId,command}
+  -- is stored in the favorite (#310), with null removing it and absent keeping it.
   local FAVORITE_LOGO_FILE = "^/var/volatile/codex%-favorite%-logo%-%d+%-%d+%.png$"
   local FAVORITES_MAX = 64
   local FAVORITE_NAME_BYTES = 64
@@ -5111,12 +5067,8 @@ end
   remoteImages.commitIcon = commitActivityIcon
 end
 
--- Home Assistant devices. Each entity the HA integration exposes becomes an
--- ordinary device whose commands are TransportType 64. The engine renders
--- their protocol's ControlSection into an HTTP POST to the integration's
--- webhook (harmonyengine core/ipmanager.lua getRequest), filling {d} from
--- the device's Tokens and {c} from the command's Parameters with
--- string.gsub.
+-- HA entities are TransportType 64 devices; the engine renders ControlSection
+-- into the integration webhook POST, filling {d} from Tokens and {c} from Parameters.
 local HA_PROTOCOL_NAME = "Melodious Home Assistant"
 local HA_DEVICE_TAG = "melodious-ha-"
 local HA_MANUFACTURER = "Home Assistant"
@@ -5497,13 +5449,10 @@ local SWITCH2_FAMILY = {
   power = {on = "Wake", off = nil}
 }
 
--- Native LG webOS TVs on the LAN (codex_webos). Mirrors the Android TV
--- TransportType 64 local-HTTP pattern: the engine posts {"device":"{d}","command":"{c}"}
--- to codex_webos on 127.0.0.1:8096. Pairing client-keys live ONLY in codex_webos's
--- private 0600 storage and are NEVER stored in DeviceList.json (only a boolean
--- paired/keySlot status is recorded). Power honesty: when a WoL MAC is configured,
--- PowerOn (WoL) + PowerOff (turnOff) wire discrete PowerFeature; without a MAC,
--- no fake PowerOn is emitted and PowerFeature uses PowerToggle.
+-- LG webOS TVs use codex_webos local HTTP like Android TV's TransportType 64.
+-- Pairing client-keys stay only in codex_webos's private 0600 storage, never
+-- DeviceList.json. With a WoL MAC, PowerOn/Off wire discrete PowerFeature;
+-- without one, emit no fake PowerOn and use PowerToggle.
 local WEBOS_INPUTS = {
   {name = "HDMI 1", command = "Input HDMI 1"},
   {name = "HDMI 2", command = "Input HDMI 2"},
@@ -5602,12 +5551,10 @@ local function switch2PidFrom(value)
   return string.upper(lo .. hi)
 end
 
--- Saved Bluetooth keyboard targets (codex_webui's bt-devices.json) as Harmony
--- devices. Each press posts to codex_webui on the hub itself, which sends the
--- key to the target over Bluetooth HID. {d} is the saved device's id, {c} a
--- key name codex_webui understands (tvhome, select, volumeup, ...). Unlike
--- the network TVs, codex_webui sends the command list, so a key's name and
--- the key it sends can differ (Home -> tvhome).
+-- Saved Bluetooth keyboards from codex_webui's bt-devices.json. Presses post
+-- to the hub's codex_webui, which sends the HID key; {d} is the saved id and
+-- {c} its key name. Unlike network TVs, webui sends the command list, so names
+-- can differ (Home -> tvhome).
 local BT_FAMILY = {
   label = "Bluetooth keyboard", tag = "melodious-bt-", protocolName = "Melodious Bluetooth keyboard",
   manufacturer = "Melodious Bluetooth", defaultModel = "Bluetooth keyboard target",
@@ -8086,12 +8033,10 @@ local function seedBlankHub()
   log.notice("codexactivity: blank hub; created empty", table.concat(names, ", "))
 end
 
--- Whether codex_webui may write resource files directly (/import). A file
--- written before the blank-hub check has no index entry, so the engine boots
--- without an account. Imports wait for the engine, no stock sync, the
--- blank-hub check (local mode only) and no pending reload. The answer goes
--- to a RAM file with this boot's uptime as a heartbeat; missing or stale
--- reads as not ready (codex_webui.c handle_import_bundle).
+-- /import may write only with the engine, stock sync, blank-hub check and
+-- reload clear; earlier files lack index entries and the engine boots without
+-- an account. The RAM answer carries this boot's uptime heartbeat; missing or
+-- stale means not ready, so a stopped worker blocks imports (handle_import_bundle).
 function configReady.state()
   if not system.isMessageRegistered("config_new") then
     return false, "engine-starting"
@@ -8277,13 +8222,10 @@ local function workerLoop()
     end
     local published, publishError = pcall(configReady.publish)
     reportLoopStep("configReady", "codexactivity readiness report failed:", published, publishError)
-    -- Assigning or clearing a home-control button rewrites MapList. The next
-    -- pass cleans the leftover AutomationConfig binding for that button
-    -- (checkAuto keys off the new config revision), so the save's new
-    -- assignment wins and a clear cannot resurrect an old binding.
-    -- While the engine is still inside a reload (engineReload), every repair
-    -- below would save, be refused its reload and roll back, on every pass.
-    -- They wait; requests are still answered.
+    -- MapList's new revision lets the next pass remove the old AutomationConfig
+    -- binding, so the assignment wins and a clear cannot resurrect it. During an
+    -- engine reload, repairs would save, be refused reload and roll back each pass;
+    -- wait, but keep answering requests.
     local engineBusy = engineReload.busy()
     if engineReload.caughtUp() then
       needFullEngineLoad = true
@@ -8346,11 +8288,7 @@ local function workerLoop()
   workerTask = nil
 end
 
--- Home-control keys (docs/HOME_CONTROL_BUTTONS.md), first the Companion's.
--- Light 1, Light 2, Plug 1 and Plug 2 are Ha1-Ha4; + and - are RockerUp and
--- RockerDown. Their actions live in the Companion's 16422 button maps like
--- every other key's: 16422Root for all the time, 16422Activity<id> to
--- override them while that activity runs.
+-- Home-control keys and root/activity maps: docs/HOME_CONTROL_BUTTONS.md.
 local HOME_EQUAD = "16422"
 local HOME_ROOT_MAP = HOME_EQUAD .. "Root"
 local MAP_LIST_FILE = "/data/resources/MapList.json"
@@ -8358,16 +8296,9 @@ local HOME_KEYS = {"Ha1", "Ha2", "Ha3", "Ha4"}
 -- + and - adjust the last pressed home key when it has <key>Up/<key>Down,
 -- else they send HcUp/HcDown.
 local FIXED_ROCKER_PREFIX = "Hc"
--- The remotes with home-control keys, by EquadID: their four keys and what
--- their + and - are called. A Harmony Elite or 950 (16417, like every remote
--- with a screen) has the same six keys under other names; a Touch has none
--- and never sends them. Their actions live in the 16417 maps the same way.
---   swallowNothing: a key that does nothing is answered here. A remote with
---     a screen waits for the engine to finish a key it knows as a sequence,
---     so there the engine runs it.
---   ownRocker: + and - are sent only while the root map has them, so a
---     rocker with no action of its own is in the map doing nothing; it is
---     answered here.
+-- Home-control remotes by EquadID; screens use 16417 names, Touch has none.
+-- swallowNothing answers unused keys here because screens wait for sequences;
+-- ownRocker answers an actionless rocker that remains in the root map.
 local HOME_REMOTES = {
   ["16422"] = {
     keys = {Ha1 = true, Ha2 = true, Ha3 = true, Ha4 = true},
@@ -8420,15 +8351,10 @@ local function isAutomationBinding(button)
     first.parameters.haDeviceId ~= nil
 end
 
--- After every MapList load the engine's reader removes Ha1-Ha4 from the
--- Companion's root map (whichever equad, 16422 or 16423, its RF info lists
--- first) and rebuilds them from AutomationConfig only. Put back the
--- MapList's own keys it removed, on either root. When a key has a Melodious
--- assignment in MapList, that wins over an AutomationConfig rebuild for the
--- same key (leftover Logitech/Hue bindings, #301, #468): the press must do
--- what the user set. A key with no MapList assignment keeps its
--- AutomationConfig binding, which keeps working. The account it gets is
--- remembered for the key hook below.
+-- The AutomationConfig pass removes Ha1-Ha4 from either Companion root and
+-- rebuilds them from AutomationConfig. Restore MapList's keys so a Melodious
+-- assignment wins (#301/#468); unassigned keys keep their stock binding.
+-- Remember the account for the key hook below.
 local function keepRootHomeKeys(original)
   return function(jsonData, account)
     if type(account) == "table" then
@@ -8455,12 +8381,8 @@ local function keepRootHomeKeys(original)
       if after and keptHere then
         local restored = {}
         for _, key in ipairs(HOME_KEYS) do
-          -- `before` was captured pre-wipe, so `keptHere[key]` is the MapList
-          -- button (nil unless MapList has that key, because on a first load
-          -- the map came from MapList and on later loads from the previous
-          -- pass, which only holds restored or automation buttons). When the
-          -- pass rebuilt the key from AutomationConfig, replace that binding
-          -- with the user's assignment.
+          -- before was captured pre-wipe, so keptHere holds the MapList assignment
+          -- (or nil). Replace any AutomationConfig rebuild with that user assignment.
           if keptHere[key] and after[key] ~= keptHere[key] then
             after[key] = keptHere[key]
             restored[#restored + 1] = key
@@ -8648,14 +8570,10 @@ local function hasRootHomeKeys()
   return hasRoot and text:find('"ButtonKey"%s*:%s*"Ha[1-4]"') ~= nil
 end
 
--- Action tiles (#310, the hook is @HGBaum's design). A favorite on a screen
--- remote sends harmony.engine?changeChannel with its channel number. When
--- that favorite carries an action, run its device command, as one press and
--- release, and leave the tuner alone. Every other number is tuned as before.
+-- Action tiles (#310, @HGBaum's hook; docs/REMOTE_IMAGES.md): run the favorite's
+-- device command as one press/release and leave the tuner alone; other numbers tune normally.
 
--- The device whose favorites the remote is showing: the one the request
--- names, else the running activity's channel changing device, as the engine
--- itself picks it. nil when the account isn't known yet.
+-- Use the requested device, else the activity's channel-changing device; nil until the account is known.
 function remoteImages.favoriteActions.tuner(params)
   if params.deviceId ~= nil then
     return tostring(params.deviceId)
@@ -8842,12 +8760,8 @@ function remoteMapRepair.homeControlAutomation.nothingSequence(sequence)
     step.Duration == 0 and step.Order == 1
 end
 
--- The Ha keys with a Melodious assignment in any Companion map (as the web
--- editor's readEntry sees it): an owned press, with the long press absent or
--- owned. Every Companion map counts, not just 16422Root (#468), since an
--- assignment anywhere conflicts with the leftover AutomationConfig binding.
--- A lone owned long press counts (the engine promotes it to the press);
--- "Nothing" in one activity does not.
+-- An owned press (long press absent/owned) in any Companion map conflicts with
+-- AutomationConfig (#468). A lone owned long press counts; "Nothing" does not.
 function remoteMapRepair.homeControlAutomation.melodiousKeys(mapList)
   local assigned = {}
   if type(mapList) ~= "table" or type(mapList.ButtonMaps) ~= "table" then
@@ -8906,11 +8820,8 @@ function remoteMapRepair.homeControlAutomation.melodiousKeys(mapList)
   return assigned
 end
 
--- The conflicting AutomationConfig "maps" entries: for each home-control key
--- Melodious assigns, every gateway entry binding that same key, as a list of
--- {gatewayId, bmapKey, key}. AutomationConfig maps are shaped like the stock
--- reader reads them (userconfigreader.lua getAutomationConfiguration):
--- maps = { [gatewayId] = { buttons = { [HOME_CONTROL_n] = { press = {...} } } } }.
+-- Conflicts are {gatewayId, bmapKey, key} for every gateway binding an assigned
+-- key. Shape mirrors stock: maps[gatewayId].buttons[HOME_CONTROL_n].press.
 function remoteMapRepair.homeControlAutomation.conflicts(automationConfig, assigned)
   local conflicts = {}
   if type(automationConfig) ~= "table" or type(automationConfig.maps) ~= "table" then
@@ -9073,39 +8984,13 @@ function remoteMapRepair.homeControlAutomation.checkAuto()
   end
 end
 
--- Removing home-control devices from AutomationConfig.json (#352).
---
--- Every place such a device can be referenced, from the stock reader
--- (userconfigreader.lua getAutomationConfiguration), the automation task
--- (tasks/automation/core/common.lua removeDevice, hamanager.lua) and the
--- activity engine (activitymanager.lua sendHCStates, set-state.lua):
---   AutomationConfig.devices[id]          the entry itself
---   AutomationConfig.gateways[gatewayId]  the bridge or account it sits on
---   AutomationConfig.maps[skin].buttons[HOME_CONTROL_n].<event>
---                                         the Ha1-Ha4 bindings (targetId)
---   AutomationConfig.groups[gid].deviceIds / sceneIds
---   AutomationConfig.programs[id]         an extScene's own program
---   AutomationConfig.scenes2[id]          an extScene's own scene
---   AutomationConfig.programs[*]["start-end-1"].start[id] / .end[id]
---                                         an activity start/end step
---   AutomationConfig.programs[*]["start-end-1"].{start,end,}triggers[]
---                                         a trigger watching the device
---   AutomationConfig.programs[*].devices  a program's device list
---   MapList ButtonHomeControlAction / ButtonProgramAction DeviceId, GroupId,
---   ProgramId, SubDeviceId and Targets[].DeviceId / GroupId / Id
--- ActivityList and DeviceList hold no home-control reference (an activity's
--- lights live in AutomationConfig.programs, and DeviceList has no "hc" type),
--- and the state digest keeps no per-device home-control entry.
---
--- The stock removeDevice() helper is not used: its map cleanup looks one level
--- too shallow for the shape the stock reader actually reads (it tests
--- events[event].targetId where the target sits at events[event].press.targetId)
--- and it clears aC[skinId] instead of aC.maps[skinId], so it removes nothing.
---
--- The stock Hue plugin re-adds every lamp its bridge reports at start (#504),
--- so remove() also records the device on a persisted ignore list that
--- checkIgnored sweeps back out; restore() clears it. Removing the last
--- device on a bridge removes the bridge entry.
+-- Removing home-control devices from AutomationConfig.json (#352); docs/API.md
+-- lists the references cleared. Stock removeDevice() is not used: its map
+-- cleanup looks one level too shallow (events[event].press.targetId) and
+-- clears aC[skinId] instead of aC.maps[skinId], so it removes nothing.
+-- The Hue plugin re-adds lamps at start (#504), so remove() persists an ignore
+-- list that checkIgnored sweeps; restore() clears it. Removing the last device
+-- on a bridge removes the bridge entry.
 remoteMapRepair.automationDevices = {
   RESOURCE_DIR = "/data/resources/",
   AUTOMATION_FILE = "AutomationConfig.json",
@@ -9538,13 +9423,9 @@ function remoteMapRepair.automationDevices.plan(config, mapList, activityList, i
   return plan
 end
 
--- The plans for every device at once, for list(): one scan of each
--- structure instead of one plan() per device. plan() over the whole
--- MapList for each of 59 devices took over two minutes on Hub 1 (the
--- writer lock was held the whole time, #352); the references found here
--- are the same pairs plan() returns, sorted the same way. remove()
--- still plans its single device, so the confirm text and the removal
--- itself always agree.
+-- Scan all devices together for list(); one plan() per device held the writer
+-- lock for over two minutes on Hub 1 (#352). Return the same sorted reference
+-- pairs as plan(), so confirmation and single-device removal agree.
 function remoteMapRepair.automationDevices.plans(config, mapList, activityList)
   local harness = remoteMapRepair.automationDevices
   local plans = {}
@@ -10547,13 +10428,10 @@ function remoteMapRepair.automationDevices.remove(request)
   }
 end
 
--- Add a removed device back (#504): clear its ignore record and, when the
--- snapshot taken at removal time is still there, put the device straight
--- back into AutomationConfig with its bridge and group seats, so it returns
--- without waiting for the bridge plugin's next discovery. A device the
--- plugin has already re-added simply keeps its place once the record is
--- cleared. References a removal cleared (buttons, activity steps) are not
--- recreated: those were the user's own assignments, not the device's.
+-- Restore a removed device (#504): clear its ignore record and restore the
+-- removal snapshot with bridge/group seats, without waiting for rediscovery.
+-- An already-readded device keeps its place. Do not recreate cleared button
+-- or activity references; those were the user's assignments, not the device's.
 function remoteMapRepair.automationDevices.restore(request)
   local harness = remoteMapRepair.automationDevices
   local clone = remoteMapRepair.homeControlAutomation.cloneJson
@@ -10991,40 +10869,18 @@ function remoteMapRepair.automationDevices.checkIgnored()
   }
 end
 
--- Activity start steps (#294). The patches below install once per engine
--- run, are no-ops without the engine modules, and fall back to stock on any
--- failure.
---
--- fireCommandsList: stock drops every later step when one returns
--- 503/500/507. The wrap runs each remaining step, logs it, and returns the
--- first such code after all ran. The button-press path calls through.
---
--- getCommands: logs a step that queues nothing, and an activity delay zeroed
--- by the dummy-activity flag. A state step (SetValue, ForceValue, SetChannel)
--- that queues nothing is logged as "no change": on stop the engine asks for
--- Power=Off a second time after the leave pass.
---
--- startActivity: logs each error callback and the result, since the engine's
--- own lines miss the Logs panel's filter.
---
--- Every line here is log.notice on purpose: on this engine log.warning and
--- log.error also send SIGUSR2, which writes a crash log to flash and blocks
--- the engine (works/log.lua dolog), so a warning per step stalled the stop
--- sequence by about half a second per device (#294).
+-- Activity start steps (#294): run remaining steps after 503/500/507 and log
+-- errors and steps that queue nothing. Install once per engine run, no-op
+-- without the stock modules, and fall back to stock on failure.
+-- Every line is log.notice on purpose: warning/error also send SIGUSR2, which
+-- writes a crash log to flash and blocks the engine (works/log.lua dolog); a
+-- warning per step stalled stops by about half a second per device.
 remoteMapRepair.activitySteps = {}
 
--- The outcome of each activity start and stop, for MQTT (#291): one record
--- per start or stop and per failed Home Assistant call, which codexmqtt
--- publishes. The file is in RAM (never flash) with the newest few records,
--- as valid JSON with one record per line, which the reader relies on:
---   {"seq":8,"records":[
---   {"seq":7,...},
---   {"seq":8,...}
---   ]}
--- Every record starts {"seq":N,"ts":T,"type":... and a step reads as sent,
--- since the hub cannot know a device obeyed. The text is built by hand
--- because json.encode writes keys in hash order and cannot tell an empty
--- list from an empty object.
+-- Activity start/stop outcomes for MQTT (#291): the newest records in RAM as
+-- JSON (one record per line) for codexmqtt. "Sent" means handed to the engine,
+-- not that a device obeyed. Hand-build JSON because json.encode uses hash-order
+-- keys and cannot distinguish an empty list from an empty object.
 remoteMapRepair.activitySteps.outcome = {
   file = "/var/volatile/codex-activity-outcome.json",
   keep = 8,
@@ -11268,14 +11124,10 @@ function remoteMapRepair.activitySteps.sequenceActions(original)
   end
 end
 
--- Held steps the engine parsed at boot, before the wrappers above were
--- installed, never got their Duration, and an ActivityList-only reload
--- (an activity save) leaves held sequence steps tapping until a map save.
--- Once per boot, when a held step is on disk, ask for one ActivityList and
--- MapList reload so the wrapped reader re-parses them with the hold.
--- Copying each Duration onto the already-loaded actions instead would
--- need the engine's account, which this plugin only learns from a config
--- load after it starts -- the very reload that avoids.
+-- Held steps parsed before these wrappers were installed lack Duration, and
+-- an ActivityList-only reload leaves them tapping. Once per boot, reload
+-- ActivityList and MapList so the wrapped reader reparses them; copying
+-- Duration instead needs the account learned from that very reload.
 function remoteMapRepair.activitySteps.bootReload()
   local steps = remoteMapRepair.activitySteps
   if steps.bootChecked then
@@ -11608,13 +11460,9 @@ function remoteMapRepair.activitySteps.startActivity(original)
   end
 end
 
--- During a stop the engine sends each power-off from its own loop in
--- startActivity (not fireCommandsList) and returns at the first 503/500
--- ("Error in handling callback 1"), so the later devices stay on and the
--- hub keeps the old activity in error status. Like the start fix, a failed
--- power-off is logged and the stop carries on; every stop send is named.
--- Only the startActivity send loop passes args with a deviceId and modifier
--- "fire" with no key latency; button presses and fireCommandsList do not.
+-- Stop power-offs use startActivity's own loop, which returns on the first
+-- 503/500 and leaves later devices on. Log and continue; every stop send is
+-- named. Only this loop passes args.deviceId, modifier "fire" and no key latency.
 function remoteMapRepair.activitySteps.sendCommand(original)
   return function(self, command, modifier, keyLatency, ipProtocol, args)
     local stop = remoteMapRepair.activitySteps.stopping
@@ -11809,13 +11657,10 @@ end
   end
 end)(HA_FAMILY.oneAction)
 
--- #307: each device's Input, remembered across reboots. The engine keeps it
--- in memory only, so after a restart a TV that steps through inputs sends
--- the wrong number of steps. Written on change, restored before the engine
--- asks for state commands, and correctable by a client without sending.
---
--- It all lives on remoteMapRepair.trackedState: the chunk is at Lua's 200-local
--- limit, so this adds no local of its own.
+-- #307: persist each device's Input across reboots; engine memory alone makes
+-- a stepping TV send the wrong number of steps after restart. Restore before
+-- state commands; clients can correct it without sending. Keeping everything
+-- on remoteMapRepair.trackedState adds no main-chunk local.
 remoteMapRepair.trackedState = {
   file = "/data/codex/device-state.json",
   maxBytes = 65536, -- a bigger file is not ours; it is ignored
@@ -12140,12 +11985,8 @@ function remoteMapRepair.trackedState.set(request)
   end
   local devices = ts.liveDevices()
   if not devices or next(devices) == nil then
-    -- No device table has been handed over yet (the usual boot order, see
-    -- status()): there is no live object to validate or set, so the
-    -- correction is recorded in the file only. It is put on the device
-    -- before its first state command, and dropped there if the device
-    -- turns out to have no such input. Deliberately not marked restored:
-    -- the live object still holds its old belief until that restore.
+    -- No live device yet: save the correction only, restore it before the first
+    -- state command and drop an invalid input; leave restored false until then.
     ts.load()
     ts.tracked[id] = {[ts.stateId] = value}
     ts.persist()
