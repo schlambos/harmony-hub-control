@@ -1,0 +1,132 @@
+{
+ "id": "com.melodious.appletv",
+ "name": "Apple TV",
+ "publisher": "Melodious",
+ "version": "1.0.0",
+ "target": "mips-linux-musleabi",
+ "protocol": {
+  "major": 1,
+  "minMinor": 1,
+  "maxMinor": 1
+ },
+ "capabilities": [
+  "lan",
+  "discovery",
+  "pairing",
+  "mdns",
+  "vault",
+  "state"
+ ],
+ "types": [
+  {
+   "id": "tv",
+   "label": "Apple TV",
+   "commands": [
+    {
+     "id": "poweron",
+     "label": "Power On",
+     "mode": "once"
+    },
+    {
+     "id": "poweroff",
+     "label": "Power Off",
+     "mode": "once"
+    },
+    {
+     "id": "select",
+     "label": "Select",
+     "mode": "phased",
+     "fireFallback": true
+    }
+   ],
+   "inputs": [],
+   "power": {
+    "mode": "discrete",
+    "on": "poweron",
+    "off": "poweroff"
+   },
+   "state": [
+    {
+     "id": "power",
+     "label": "Power",
+     "kind": "readOnly"
+    },
+    {
+     "id": "paired",
+     "label": "Paired",
+     "kind": "boolean"
+    },
+    {
+     "id": "connected",
+     "label": "Connected",
+     "kind": "boolean"
+    },
+    {
+     "id": "app",
+     "label": "Active app",
+     "kind": "readOnly"
+    },
+    {
+     "id": "name",
+     "label": "Name",
+     "kind": "readOnly"
+    },
+    {
+     "id": "host",
+     "label": "Address",
+     "kind": "readOnly"
+    },
+    {
+     "id": "vendor",
+     "label": "Manufacturer",
+     "kind": "readOnly"
+    },
+    {
+     "id": "model",
+     "label": "Model",
+     "kind": "readOnly"
+    },
+    {
+     "id": "keys_sent",
+     "label": "Keys sent",
+     "kind": "number",
+     "min": 0,
+     "max": 999999
+    },
+    {
+     "id": "connects",
+     "label": "Connections",
+     "kind": "number",
+     "min": 0,
+     "max": 999999
+    },
+    {
+     "id": "error",
+     "label": "Last error",
+     "kind": "readOnly"
+    }
+   ],
+   "settings": [
+    {
+     "id": "host",
+     "label": "Apple TV IPv4 address",
+     "kind": "ip",
+     "required": true,
+     "maxLength": 15
+    },
+    {
+     "id": "name",
+     "label": "Name",
+     "kind": "text",
+     "maxLength": 64
+    }
+   ],
+   "discovery": {
+    "mode": "mdns"
+   },
+   "pairing": {
+    "mode": "pin"
+   }
+  }
+ ]
+}
