@@ -623,6 +623,95 @@ describe("Item 1: Hold on first command (Separate Hold & Standard) across editor
   });
 });
 
+describe("hard-key hold removal", () => {
+  let env;
+  beforeEach(() => { env = installDom(); });
+  afterEach(() => { env?.restore(); });
+
+  const separateHold = {
+    __type: "ButtonCommandAction", "DeviceId-": 10, CommandName: "Home", "FunctionId-": 0,
+    Order: 0, EventType: 2, Id: 0,
+  };
+
+  function configWithHardKey(hold = null) {
+    const config = makeConfig();
+    const map = config.mapList.ButtonMaps.find((m) => m.ButtonMapIdentifier === "16417Activity100");
+    map.Buttons.push({
+      __type: "HardRemoteButton", ButtonId: 2013, ButtonKey: "VolumeUp", ButtonState: 1, FunctionGroupType: 0,
+      ButtonAction: {
+        __type: "ButtonCommandAction", "DeviceId-": 10, CommandName: "VolumeUp", "FunctionId-": 0,
+        Order: 0, EventType: 1, Id: 0,
+      },
+      ButtonLongPressAction: hold,
+      ButtonDoublePressAction: null,
+    });
+    return config;
+  }
+
+  async function openHardKey(config) {
+    const hub = await import("../public/js/state.js");
+    const { createTouchScreenView } = await import("../public/js/views/touch-screen.js");
+    const { getServer } = wireHubFetch(config, hub);
+    const section = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(section);
+    await createTouchScreenView(section).onShow({ args: ["100"] });
+    section.querySelector('[data-tab="hard"]').click();
+    section.querySelector('[data-hedit="VolumeUp"]').click();
+    const sheet = env.doc.querySelector("dialog.pick-sheet .sheet-content");
+    return { section, sheet, getServer };
+  }
+
+  async function save(section) {
+    section.querySelector('[data-act="save"]').click();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  function savedHardKey(getServer) {
+    return getServer().mapList.ButtonMaps
+      .find((m) => m.ButtonMapIdentifier === "16417Activity100")
+      .Buttons.find((b) => b.__type === "HardRemoteButton" && b.ButtonKey === "VolumeUp");
+  }
+
+  it("removes a separate hold, saves Standard, and hides the control when no hold remains", async () => {
+    const { section, sheet, getServer } = await openHardKey(configWithHardKey(separateHold));
+    sheet.querySelector('[data-h-modebtn="standard"]').click();
+    assert.equal(sheet.querySelector('[data-h-modebtn="custom"]').getAttribute("aria-pressed"), "true");
+    const remove = sheet.querySelector("[data-h-clear-hold]");
+    assert.ok(remove, "Remove hold is available for a separate hold");
+    assert.notEqual(remove.style.display, "none");
+    remove.click();
+    assert.equal(sheet.querySelector('[data-h-modebtn="standard"]').getAttribute("aria-pressed"), "true");
+    sheet.querySelector('[data-h="done"]').click();
+    await save(section);
+    assert.equal(savedHardKey(getServer).ButtonLongPressAction, null);
+
+    section.querySelector('[data-hedit="VolumeUp"]').click();
+    const reopened = env.doc.querySelector("dialog.pick-sheet .sheet-content");
+    reopened.querySelector('[data-h-modebtn="custom"]').click();
+    const absent = reopened.querySelector("[data-h-clear-hold]");
+    assert.ok(!absent || absent.style.display === "none");
+    reopened.querySelector('[data-h-modebtn="oneShot"]').click();
+    reopened.querySelector('[data-h-modebtn="custom"]').click();
+    const selfLong = reopened.querySelector("[data-h-clear-hold]");
+    assert.ok(!selfLong || selfLong.style.display === "none");
+  });
+
+  it("allows One-shot after removing a separate hold", async () => {
+    const { section, sheet, getServer } = await openHardKey(configWithHardKey(separateHold));
+    const remove = sheet.querySelector("[data-h-clear-hold]");
+    assert.ok(remove, "Remove hold is available for a separate hold");
+    remove.click();
+    sheet.querySelector('[data-h-modebtn="oneShot"]').click();
+    assert.equal(sheet.querySelector('[data-h-modebtn="oneShot"]').getAttribute("aria-pressed"), "true");
+    sheet.querySelector('[data-h="done"]').click();
+    await save(section);
+    const saved = savedHardKey(getServer);
+    assert.equal(saved.ButtonAction.CommandName, "VolumeUp");
+    assert.equal(saved.ButtonLongPressAction.CommandName, "VolumeUp");
+    assert.equal(saved.ButtonLongPressAction.EventType, 2);
+  });
+});
+
 /* Discussion #584, kept in this file for its DOM harness: a start or end step
    can use any device on the hub, not only the activity's own. The stock engine
    looks a step's device up in the hub's whole device list and never powers it

@@ -1409,11 +1409,13 @@ export function createTouchScreenView(section) {
           longBox.style.display = "";
           if (!longBox.querySelector("[data-h-long-devices]")) {
             longBox.innerHTML = `<p class="wiz-hint">Hold action (fires when held ≥600ms):</p>
+              <button type="button" class="btn btn-text btn-sm" data-h-clear-hold>Remove hold</button>
               ${chipRowMarkup({ attr: "data-h-long-devices", label: "Hold device" })}
               <label class="search-field">${icon("search", { size: 22 })}<input type="search" data-h-long-search placeholder="Search hold commands" aria-label="Search hold commands" autocomplete="off" value="${escapeHtml(longQuery)}"></label>
               <div data-h-long-list></div>`;
             followChipRow(longBox, scroller);
           }
+          $("[data-h-clear-hold]").style.display = holdAfterModeChange({ longPress: longPick }, "standard", pick ?? seqPick).kept ? "" : "none";
           $("[data-h-long-devices]").innerHTML = [
             ...devices.map((d) => {
               const member = ids.includes(String(d.id));
@@ -1478,6 +1480,13 @@ export function createTouchScreenView(section) {
           return `<div class="m-chips" role="group" aria-label="Which remotes">${scope}</div>${lines}`;
         }
         content.addEventListener("click", (ev) => {
+          if (ev.target.closest("[data-h-clear-hold]")) {
+            pressMode = "standard";
+            longPick = null;
+            holdKept = false;
+            draw();
+            return;
+          }
           const mb = ev.target.closest("[data-h-modebtn]");
           if (mb) {
             ({ pressMode, longPress: longPick, kept: holdKept } = holdAfterModeChange({ pressMode, longPress: longPick }, mb.dataset.hModebtn, pick));
