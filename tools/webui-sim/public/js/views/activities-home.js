@@ -291,7 +291,7 @@ export function createActivitiesHomeView(section) {
         else if (choice === "favorites") location.hash = `#favorites/${path}`;
         else if (choice === "try") location.hash = `#remote/${path}`;
         else if (choice === "restrictions") editRestrictions(id, name);
-        else if (choice === "editor") location.hash = "#editor";
+        else if (choice === "editor") location.hash = `#editor/${path}`;
         else if (choice === "up") move(id, -1);
         else if (choice === "down") move(id, 1);
         else if (choice === "delete") remove(id);

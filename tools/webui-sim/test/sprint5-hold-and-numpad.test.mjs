@@ -770,3 +770,53 @@ describe("the advanced editor shows a step's delay in seconds", () => {
     );
   });
 });
+
+describe("advanced editor activity menu navigation", () => {
+  let env;
+  beforeEach(() => { env = installDom(); });
+  afterEach(() => { env?.restore(); });
+
+  it("opens the clicked activity and preserves bare-route fallback behavior", async () => {
+    const hub = await import("../public/js/state.js");
+    const { createActivitiesHomeView } = await import("../public/js/views/activities-home.js");
+    const { createAdvancedEditorView } = await import("../public/js/views/advanced-editor.js");
+    const config = makeConfig();
+    const second = structuredClone(config.activityList.Activities[0]);
+    second["Id-"] = 200;
+    second.Name = second.ActivityDisplayName = "Dune HD";
+    second.ActivityOrder = 1;
+    second.IsTuningDefault = false;
+    config.activityList.Activities.push(second);
+    wireHubFetch(config, hub);
+    hub.state.currentId = "-1";
+
+    const editorSection = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(editorSection);
+    const editor = createAdvancedEditorView(editorSection);
+    location.hash = "#editor";
+    await editor.onShow();
+    assert.equal(editorSection.querySelector("[data-title]")?.textContent, "Watch TV");
+
+    const activitiesSection = env.doc.createElement("section");
+    env.doc.body.querySelector("#main").appendChild(activitiesSection);
+    createActivitiesHomeView(activitiesSection).onShow();
+    const menuButton = activitiesSection.querySelector('[data-menu-for="200"]');
+    menuButton.getBoundingClientRect = () => ({ right: 100, bottom: 100, top: 80 });
+    env.doc.documentElement.clientWidth = 800;
+    globalThis.window.innerHeight = 600;
+    menuButton.click();
+    env.doc.querySelector('[data-menu-item="editor"]').click();
+
+    const args = location.hash.replace(/^#/, "").split("/").slice(1).filter(Boolean);
+    await editor.onShow({ args });
+    assert.deepEqual(
+      { hash: location.hash, activity: editorSection.querySelector("[data-title]")?.textContent },
+      { hash: "#editor/200", activity: "Dune HD" },
+    );
+
+    await editor.onShow();
+    assert.equal(editorSection.querySelector("[data-title]")?.textContent, "Dune HD");
+    await editor.onShow({ args: ["missing"] });
+    assert.equal(editorSection.querySelector("[data-title]")?.textContent, "Dune HD");
+  });
+});

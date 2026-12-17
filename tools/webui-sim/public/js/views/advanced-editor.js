@@ -796,7 +796,9 @@ export function createAdvancedEditorView(section) {
   }
 
   return {
-    async onShow() {
+    async onShow({ args = [] } = {}) {
+      let activityId = "";
+      try { activityId = decodeURIComponent(args[0] ?? ""); } catch (_) {}
       ensureStylesheet();
       unsubscribe ??= hub.subscribe(onHub);
       if (!model.draft) work.innerHTML = `<div class="m-center">${spinner("Loading")}</div>`;
@@ -808,7 +810,8 @@ export function createAdvancedEditorView(section) {
       }
       renderNow();
       if (model.draft && !model.isNew && !hub.activityById(model.id)) model.close();
-      if (!model.draft) openFirst();
+      if (activityId && hub.activityById(activityId)) await select(activityId);
+      else if (!model.draft) openFirst();
       renderRoster();
       renderWork();
     },
