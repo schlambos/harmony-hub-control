@@ -27,9 +27,39 @@ Names reported include `ELF:Specter-C [Bot]` (Avast, AVG),
 | `melodious-hub-2.5.0.zip`, as reported in #299 and listed in the release's `SHA256SUMS.txt` | `fbfdec63bf359a8e40393ebe952333ffac1dc2bee707b70764a5851b4888ab20` |
 | Harmony-NG's Dropbear, as reported in #299 (a different build, not ours) | `65c53c9534be562c0335138489ddd5712782898f1c93e85608f393dc4f54604f` |
 
-The same `dropbearmulti` is in every route that installs Melodious: the
-Windows installer and zip, the macOS app, and the hub release zip. The hub
-needs it for SSH.
+## Where the file is now
+
+**Releases before 2.6.0-rc4 still contain it.** That is 2.5.0 and the 2.6.0
+release candidates up to rc3. In those releases the Windows installer and zip,
+the macOS app and the hub zip all carry `dropbearmulti`, and Defender and other
+scanners have flagged the Windows installer and zip. Besides
+[#299](https://github.com/schlambos/harmony-hub-control/issues/299), the same
+detections were reported in
+[#327](https://github.com/schlambos/harmony-hub-control/issues/327),
+[#389](https://github.com/schlambos/harmony-hub-control/issues/389)
+(`FileRepMalware`, a reputation-based detection) and
+[#543](https://github.com/schlambos/harmony-hub-control/issues/543).
+
+From 2.6.0-rc4 onward, Melodious does not put `dropbearmulti` inside any
+download. The Windows
+installer and zip, the macOS app and the hub zip do not contain it. It is
+attached to each GitHub release as its own asset, and Melodious fetches it
+only when a hub actually needs it: while rooting, or when the hub does not
+already run one of our builds. A hub that already has it downloads nothing.
+
+The file runs on the hub, not on the PC. That is why the computer never
+stores it: the bytes are held in memory, checked against the SHA-256 pinned
+in Melodious, and streamed to the hub over the same SSH, USB or XMPP
+connection the install already uses. The computer never writes
+`dropbearmulti` to its disk as a standalone file, so there is nothing for a
+scanner to quarantine. This is the fix for the false positives below.
+
+If the computer is offline, choose a local `dropbearmulti` file instead:
+`--dropbearmulti <file>` on the root tool and `install_webui.py`,
+`-DropbearMulti <file>` on `install_webui.ps1`. Melodious checks that file
+against the same pinned SHA-256 and refuses a different build with a plain
+message. The release's own copy comes from a repository that the shipped
+code allows by id (`1313194597`), and only those download links are used.
 
 ## Questions from #299
 
@@ -68,23 +98,25 @@ submitted to Microsoft or the other vendors.
 - Each release's `SHA256SUMS.txt` proves a download is intact, but not who
   published it.
 
-**How do I install if my antivirus blocks the Windows installer?** These
-routes don't use the Windows installer. All of them still contain the same
-`dropbearmulti`, so an antivirus that quarantines that file can act on them
-too.
+**How do I install if my antivirus blocks the Windows installer?** Use
+2.6.0-rc4 or later. Its downloads no longer contain `dropbearmulti`, so there
+is nothing in them for a scanner to quarantine.
 
-1. **The Windows zip,** `Melodious-<version>-win-x64.zip`: the same app
-   without an installer. Extract it and open `Melodious.exe`
+If you are on an earlier release (2.5.0 or a release candidate up to rc3),
+every download of it carries the file, including the zip and the hub zip, so
+a scanner can flag any of them. Your options there:
+
+1. **Allow the file** after checking its SHA-256 against the values above.
+   Whether to allow it is your call.
+2. **Run the installer from macOS or Linux.** The root tool and
+   `install_webui.py` run there too, and these Windows detections don't apply
+   ([INSTALL.md](INSTALL.md); the root tool is in the repository, in
+   `tools/hub-root/`, see [FRESH_HUB_ACTIVATION.md](FRESH_HUB_ACTIVATION.md)).
+3. **Wait for rc4** and use its Windows installer or zip,
+   `Melodious-<version>-win-x64-setup.exe` or `Melodious-<version>-win-x64.zip`
    ([SETUP_GUIDE.md](SETUP_GUIDE.md)).
-2. **The hub release zip and the command-line installer,** on Windows,
-   macOS or Linux, for a hub that is already rooted. Download
-   `melodious-hub-<version>.zip` and run `Install_Harmony_Control.cmd`,
-   `install_webui.ps1` or `python3 install_webui.py`
-   ([INSTALL.md](INSTALL.md)). The root tool is in the repository, in
-   `tools/hub-root/` ([FRESH_HUB_ACTIVATION.md](FRESH_HUB_ACTIVATION.md)).
-3. **Another computer.** The installers and the root tool also run on macOS
-   and Linux, where these Windows detections don't apply.
 
 Before you allow a flagged file, compare its SHA-256 with the values above
 (`Get-FileHash <file>` in PowerShell, `shasum -a 256 <file>` on macOS and
-Linux). Whether to allow it is your call.
+Linux). Whether to allow it is your call. A `dropbearmulti` from any other
+source is refused unless it matches the pinned SHA-256.

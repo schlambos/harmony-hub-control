@@ -71,13 +71,15 @@ _POWER = {"poweron", "poweroff", "powertoggle", "power", "on", "off"}
 #
 # What the gateway can send, per command: commands over IR or IP go through
 # the engine's holdaction like codex_webui's /api/ir-send. A Bluetooth
-# command needs the hub to bring the HID link up first, which only
-# codex_webui does (ensure_ir_bluetooth_connection, and only for a device
-# whose Transport is exactly 32), so every command whose transport has the
-# Bluetooth bit is refused here, on mixed devices too. A command without a
-# readable TransportType takes its device's transport when that is a single
-# known one; on a device with Bluetooth or unknown bits it is refused, since
-# it can't be told apart from a Bluetooth one.
+# command needs the HID link up first. The engine brings it up for a stock
+# device when an activity starts; codex_webui connects only one of the hub's
+# own Bluetooth keyboard pairings before a press (bt_press_preconnect, and
+# only for a device whose Transport is exactly 32). The gateway does neither,
+# so every command whose transport has the Bluetooth bit is refused here, on
+# mixed devices too. A command without a readable TransportType takes its
+# device's transport when that is a single known one; on a device with
+# Bluetooth or unknown bits it is refused, since it can't be told apart from
+# a Bluetooth one.
 TRANSPORT_IR = 1
 TRANSPORT_BLUETOOTH = 32
 TRANSPORT_IP = 64

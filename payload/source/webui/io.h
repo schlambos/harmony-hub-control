@@ -11,6 +11,7 @@ struct sbuf {
 
 void chomp(char *s);
 int read_text(const char *path, char *out, size_t outlen);
+int file_has_text(const char *path, const char *needle);
 char *read_file_alloc(const char *path, size_t maxlen, size_t *outlen);
 int write_file_atomic_ex(const char *path, const char *data, size_t len,
                                 int append_newline, int file_mode);
@@ -24,6 +25,9 @@ int safe_label(const char *s);
 int safe_run_id(const char *s);
 int sbuf_append(struct sbuf *sb, const char *s, size_t n);
 unsigned int resource_hash(const char *data, size_t len);
+int resource_hash_file(const char *path, size_t maxlen, unsigned int *hash_out, size_t *len_out);
+int sys_memory_kb_from(const char *path, long *total_kb, long *usable_kb);
+int sys_memory_kb(long *total_kb, long *usable_kb);
 int safe_device_id(const char *value);
 int safe_activity_id(const char *value);
 long long now_unix_ms(void);

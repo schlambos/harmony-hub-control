@@ -575,7 +575,7 @@ private fun ButtonsStep(state: MelodiousUiState, viewModel: MelodiousViewModel) 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CommandPickerSheet(
+internal fun CommandPickerSheet(
     title: String,
     devices: List<HubDevice>,
     current: WizardButtonMapping?,
@@ -614,7 +614,10 @@ private fun CommandPickerSheet(
         Column(Modifier.fillMaxHeight(0.9f)) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("“$title” button", fontSize = 20.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                if (current != null) TextButton(onClick = onClear) { Text("Clear", color = MaterialTheme.colorScheme.error) }
+                if (current != null) {
+                    TextButton(onClick = onClear) { Text("Clear", color = MaterialTheme.colorScheme.error) }
+                    TextButton(onClick = onDismiss) { Text("Done") }
+                }
             }
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -816,7 +819,8 @@ private fun StartEndStep(state: MelodiousUiState, viewModel: MelodiousViewModel)
     val sameOff = draft.powerOffOrder.isEmpty() || draft.powerOffOrder.filter { it in onOrder } == onOrder
     val offOrder = if (sameOff) onOrder else app.melodious.protocol.graph.ActivityGraphBuilder.devicePowerOrders(draft.roles, draft.powerOffOrder)
         .entries.sortedBy { it.value }.map { it.key }
-    val activityDevices = onOrder.mapNotNull { byId[it] }
+    // A step can use any device on the hub, the activity's own first (#584).
+    val stepDevices = stepPickerDevices(state.devices, onOrder)
     var pickingFor by remember { mutableStateOf<String?>(null) } // "enter" or "leave"
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -886,17 +890,23 @@ private fun StartEndStep(state: MelodiousUiState, viewModel: MelodiousViewModel)
                 title = "When this activity starts",
                 hint = "Sent after everything is on and on the right input.",
                 steps = draft.enterSteps,
-                devices = activityDevices,
+                devices = stepDevices,
                 onChange = { viewModel.updateWizardSteps(it, draft.leaveSteps) },
                 onAddCommand = { pickingFor = "enter" },
             )
             StepsSection(
                 title = "When this activity ends",
-                hint = "Sent before devices turn off.",
+                hint = "Sent before devices turn off, and also when you switch to another activity.",
                 steps = draft.leaveSteps,
-                devices = activityDevices,
+                devices = stepDevices,
                 onChange = { viewModel.updateWizardSteps(draft.enterSteps, it) },
                 onAddCommand = { pickingFor = "leave" },
+            )
+            Text(
+                "A step can use any device on the hub. A device used only in a step isn't turned on or off by this activity.",
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp),
             )
         }
         Spacer(Modifier.height(24.dp))
@@ -911,7 +921,7 @@ private fun StartEndStep(state: MelodiousUiState, viewModel: MelodiousViewModel)
             Column(Modifier.fillMaxHeight(0.9f).padding(horizontal = 16.dp)) {
                 Text("Add a command", fontSize = 20.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 4.dp))
                 Text("Power and input commands aren't listed: the hub already sends those.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 8.dp))
-                CommandPicker(activityDevices, selected = null, modifier = Modifier.weight(1f), exclude = ::isPowerOrInput) { picked ->
+                CommandPicker(stepDevices, selected = null, modifier = Modifier.weight(1f), exclude = ::isPowerOrInput, othersFrom = onOrder.count { it in byId }) { picked ->
                     if (target == "enter") viewModel.updateWizardSteps(draft.enterSteps.orEmpty() + picked, draft.leaveSteps)
                     else viewModel.updateWizardSteps(draft.enterSteps, draft.leaveSteps.orEmpty() + picked)
                     pickingFor = null

@@ -121,8 +121,23 @@ Three suites guard where Melodious logs and how `base64_decode_text` behaves:
   `payload/scripts/codex_breadcrumb.sh` against a scratch root and checks the
   first-boot migration (old flash logs folded in and deleted, a second boot
   does nothing), that an idle hub writes the file once per boot and never
-  again, that a simulated hour of IR sends and state polls adds no write, and
-  that the file never exceeds 32 KiB with the newest lines kept.
+  again, that a simulated hour of IR sends and state polls adds no write,
+  and that the file never exceeds 32 KiB with the newest lines kept — plus
+  the #575 rules: a 12 MB log is cut to the cap by a trim whose memory is
+  bounded by the cap, not the file, and when the size cannot be read
+  nothing at all is appended (fail closed).
+- `webui-supervision` (`tools/ci/test_webui_supervision.py`): runs the real
+  `payload/scripts/recovery_ap.sh` one supervision pass at a time against a
+  scratch hub and checks that a dead `codex_webui` is restarted, that the
+  installers' `/var/run/codex-webui-hold` stands it aside mid-update (and
+  each installer writes and clears that hold), that a turned-off hub stays
+  off, and that a server dying at start backs off and stops after five
+  tries with one gave-up line.
+- `flash-writers` (`tools/ci/check_flash_writers.py`): every path Melodious
+  writes to `/data` or `/cache` must have a declared cap and enforcer in the
+  check's registry (the machine-checked copy of the table in
+  docs/ARCHITECTURE.md, "Files Melodious writes to hub flash"); a new flash
+  writer without an entry fails (#575).
 - `base64-ubsan` (`tools/webui-security-test/test_base64.c`): the decoder is
   built with ASan and UBSan fully on and `-fno-sanitize-recover=all`, so the
   signed left-shift this suite exists to catch fails the run.
@@ -135,6 +150,35 @@ The list also holds `python-floor`, which compiles the user-run Python
 with whatever interpreter runs the suites; that keeps its file list
 honest, and the CI job above runs the same script under Python 3.10
 itself, which is the compile that counts.
+
+`payload-budget` (`tools/ci/check_payload_budget.py`) runs the installers'
+own capacity planner on this payload, upgrading 2.5.0 on the tightest hub
+Melodious supports: 32 MB of RAM and Hub 1's flash filled to 106 KB free.
+It fails a change that makes that update impossible, naming the files that
+grew most, and otherwise prints how much the payload may still grow.
+
+On the 3.0 tree (`next`, where Layout R's device tree is present) this check
+**skips with its reason printed** and exits 0; it does not pass. It models 2.5.0
+updating onto stock `/data`, and 3.0 needs Linux 6.18 and Layout R: `mtd4` is
+5,696 KiB with a 1,536 KiB floor and there is no `busybox-extra`. The Layout R
+budget is measured by the QEMU `layout-r` and `budget` gates, which need Hub 1's
+flash backup, and `build/kernel6-sprint1/README.md` records that Hub 1 sits 216
+KiB under that floor today (an owner decision, not something to tune this check
+past). `--stock-2x` runs the 2.x model anyway and fails on this tree.
+
+`idle-budget` (`tools/ci/check_idle_budget.py`) reads every place that starts
+a Melodious program on the hub: `init.sh`, the restart step of the three
+installers, and `codex_webui`'s start-up. It fails when one of them starts a
+program the check does not declare, when a program that only some setups use
+is started without its setup gate, or when the always-on programs' measured
+RSS passes the stated budget. The 3.0 programs (`plugin-service`,
+`hubd_service.sh`, `ble_service.sh`) are declared `k6-only`: each leaves at
+once below its RAM floor or off Linux 6.18, the check fails if the line that
+makes it leave goes missing, and their RSS is not in the budget because the
+hub VM boots the 2.6.31 kernel and has never measured them. The table it guards is in
+[ARCHITECTURE.md](ARCHITECTURE.md#what-runs-while-the-hub-is-idle).
+`idle-budget-test` makes each of those changes in memory and expects the
+check to name it.
 
 `sh tools/ci/run_suites.sh gateway-assets` checks that the gateway's
 `ui/assets.json` matches the served module graph and that overlays export

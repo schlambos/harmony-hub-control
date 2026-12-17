@@ -31,6 +31,19 @@ echo "$(date) codex init start" >> "$LOG"
 # BusyBox that PATH or an old script could pick up.
 rm -f /data/codex/bin/busybox-extra /data/codex/bin/k6-insmod /data/codex/bin/k6-loop
 
+# #575: the flash breadcrumb's cap is enforced before anything else Melodious
+# writes to flash — a /data that rc1's untrimmed log filled cannot even take
+# the Dropbear wrapper rewrite below. The trim's memory is bounded by the cap,
+# not by the file, so an rc1-grown multi-MB log costs the same as an empty
+# one; a trim that still fails is logged, and the breadcrumb then refuses
+# every append itself (fail closed), so this boot is what repairs a hub that
+# had been rebooting in a loop.
+if [ -x /data/codex/codex_breadcrumb.sh ]; then
+  if ! /data/codex/codex_breadcrumb.sh enforce >> "$LOG" 2>&1; then
+    rotate_log
+    echo "$(date) codex breadcrumb: could not enforce the last-boot.log cap; no breadcrumb lines are added until it succeeds" >> "$LOG"
+  fi
+fi
 # Command ingress is independent of the network and the Harmony engine.
 # Bind failure is also the singleton guard if init is called again.
 if [ -x /data/codex/bin/plugin-service ]; then
@@ -99,7 +112,24 @@ if [ -x /data/codex/bin/dropbear ]; then
   fi
 fi
 
-if [ -x /data/codex/bin/codex_bt_pair_agent ]; then
+# What the setup doesn't use doesn't run (docs/ARCHITECTURE.md, "What runs
+# while the hub is idle"): the Bluetooth keyboard helpers are only any use to a
+# hub that has such a device, and start the moment the web app pairs or adds
+# one (codex_webui), with no restart. The network TV workers are plugin
+# workers, started and kept by plugin-service.
+#
+# A Bluetooth target of the hub's keyboard: saved in the web app
+# (bt-devices.json), or the last one paired or picked (bthid_target,
+# bthid_profile). bt-devices.json is one long line: tr splits it so grep never
+# holds the whole file.
+bt_keyboard_configured() {
+  [ -s /data/codex/bthid_target ] && return 0
+  [ -s /data/codex/bthid_profile ] && return 0
+  [ -f /data/codex/bt-devices.json ] || return 1
+  tr ',' '\n' < /data/codex/bt-devices.json | grep bdaddr >/dev/null 2>&1
+}
+
+if [ -x /data/codex/bin/codex_bt_pair_agent ] && bt_keyboard_configured; then
   bt_hid_running() {
     BT_HID_PID=$(cat /var/run/codex-bt-hid-control.pid 2>/dev/null)
     [ -n "$BT_HID_PID" ] && kill -0 "$BT_HID_PID" 2>/dev/null &&
@@ -162,10 +192,12 @@ if [ -x /data/codex/bin/codex_bthid_keyboard ]; then
   ln -s /data/codex/bin/codex_bthid_keyboard /cache/bin/bthid_keyboard.codex-new-link 2>/dev/null &&
     mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null ||
     rm -f /cache/bin/bthid_keyboard.codex-new-link
-  BTHID_PID=$(cat /var/run/codex-bthid-keyboard.pid 2>/dev/null)
-  if [ -z "$BTHID_PID" ] || ! kill -0 "$BTHID_PID" 2>/dev/null; then
-    rm -f /var/run/codex-bthid-keyboard.pid
-    /data/codex/bin/codex_bthid_keyboard >> "$LOG" 2>&1 &
+  if bt_keyboard_configured; then
+    BTHID_PID=$(cat /var/run/codex-bthid-keyboard.pid 2>/dev/null)
+    if [ -z "$BTHID_PID" ] || ! kill -0 "$BTHID_PID" 2>/dev/null; then
+      rm -f /var/run/codex-bthid-keyboard.pid
+      /data/codex/bin/codex_bthid_keyboard >> "$LOG" 2>&1 &
+    fi
   fi
 fi
 
@@ -194,9 +226,21 @@ fi
 # codex_webui publishes into RAM), the one-off fold of the old flash logs on
 # the first boot after an update, and then a batched error flush every five
 # minutes. Nothing here runs on an IR send or a state poll.
+#
+# The five-minute flush rides on recovery_ap.sh's monitor loop, which is
+# awake every second anyway: one resident shell and one sleep instead of two
+# of each (about 680 kB of RAM). Each flush is the same codex_breadcrumb.sh
+# flush, cap and fail-closed rule included (#575). A hub whose recovery
+# monitor isn't running, or is an older one without the flush, keeps the
+# breadcrumb's own loop.
 if [ -x /data/codex/codex_breadcrumb.sh ]; then
   /data/codex/codex_breadcrumb.sh boot >/dev/null 2>&1 &
-  /data/codex/codex_breadcrumb.sh loop >/dev/null 2>&1 &
+  if [ -f /var/run/codex-recovery-monitor.pid ] &&
+    grep 'codex_breadcrumb.sh flush' /data/codex/recovery_ap.sh >/dev/null 2>&1; then
+    :
+  else
+    /data/codex/codex_breadcrumb.sh loop >/dev/null 2>&1 &
+  fi
 fi
 
 echo "$(date) codex init done" >> "$LOG"

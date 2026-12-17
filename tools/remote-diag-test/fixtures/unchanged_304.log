@@ -1,0 +1,7 @@
+Dec 11 09:15:02.105 hubhost user.debug hal[342]: libhal_hbus_command: > [cmd : setup.account?getProvisionInfo] [id : 3]
+Dec 11 09:15:02.109 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: getProvisionInfo ltcp mode=3 isSetupComplete=true replyCode=200
+Dec 11 09:15:02.403 hubhost user.debug hal[342]: libhal_hbus_command: > [cmd : proxy.resource?get] [id : 7]
+Dec 11 09:15:02.409 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard answered remote firmware check: no update sus://product/100/unit/<serial>/image/latest/SysBuild=4.15.330
+Dec 11 09:15:02.410 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codex offline guard answered hub firmware check for Ultimate: no update setup.firmware?check
+Dec 11 09:15:02.700 hubhost user.notice luaworks[326]: cs.netservicestarter [33]: codexactivity: statedigest ltcp digest=absent replyCode=304
+Dec 11 09:15:12.800 hubhost user.debug hal[342]: libhal_rf_host: Link Loss

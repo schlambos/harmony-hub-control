@@ -35,13 +35,30 @@ public final class SavedHubStore: @unchecked Sendable {
         return hubs.first
     }
 
+    /// The candidate that is the hub identified by `hubId`, at a new
+    /// address (#563). No Hub ID, no match: a hub that is simply offline
+    /// must never be replaced by another hub.
+    public static func movedCandidate(hubId: String, saved: HubEndpoint, candidates: [HubEndpoint]) -> HubEndpoint? {
+        guard !hubId.isEmpty else { return nil }
+        return candidates.first {
+            $0.hubId == hubId && ($0.host != saved.host || $0.webUiPort != saved.webUiPort)
+        }
+    }
+
     /// Saves or updates a hub in the saved list and optionally marks it as the active auto-reconnect hub.
+    /// A hub is matched by Hub ID first (#563): when its address changes
+    /// (Wi-Fi → USB Ethernet, a new DHCP lease) the same entry is updated
+    /// in place instead of the moved hub appearing as a second hub. The
+    /// address-derived id changes with it, so the active pointer follows.
     @discardableResult
     public func saveHub(_ endpoint: HubEndpoint, setActive: Bool = true) -> [HubEndpoint] {
         lock.lock()
         defer { lock.unlock() }
         var hubs = loadHubsUnlocked()
-        if let existingIndex = hubs.firstIndex(where: { $0.id == endpoint.id }) {
+        let byHubId = endpoint.hubId.isEmpty
+            ? nil
+            : hubs.firstIndex(where: { !$0.hubId.isEmpty && $0.hubId == endpoint.hubId })
+        if let existingIndex = byHubId ?? hubs.firstIndex(where: { $0.id == endpoint.id }) {
             hubs[existingIndex] = endpoint
         } else {
             hubs.insert(endpoint, at: 0)

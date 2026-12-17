@@ -91,6 +91,12 @@ import time
 import zlib
 from pathlib import Path
 
+try:
+    import dropbear_source
+except ImportError:  # a source checkout: the module is at the repository root
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import dropbear_source
+
 
 ROOT = Path(__file__).resolve().parent
 PAYLOAD = ROOT / "payload"
@@ -112,10 +118,18 @@ CACHE_STAGE_PREFIX = "/cache/codex-install-"
 # artifact already there means /cache is not ours to use. Stock clears /cache
 # before it downloads, so the free space to leave is not a firmware image;
 # keep CACHE_MIN_FREE_BYTES spare for its crash logs and normal writes.
+# /cache/factoryreset stays on the list: stock hal creates it (empty) on
+# sys.factoryreset "1"/"all", and the initramfs at the next boot erases
+# mtd:data and mtd:cache while it is there (unless an ota-update.zip boot
+# intervenes) -- staging in /cache would be erased under the install.
+# The trailing `:` pins the exit to 0 when nothing is found (the loop's last
+# test would otherwise exit 1 and read as "didn't answer"); the leading test
+# keeps a missing/unsearchable /cache a genuine non-zero.
 CACHE_OTA_PROBE = (
+    '[ -d /cache ] && [ -x /cache ] || exit 1; '
     'for p in /cache/tempOta /cache/tempOta*.zip /cache/ota-update.zip '
     '/cache/ota-update-complete.zip /cache/factoryreset; do '
-    '[ -e "$p" ] && echo "ota=$p"; done'
+    '[ -e "$p" ] && echo "ota=$p"; done; :'
 )
 # Linux 6.18 / Layout R (mtd5 named "store", no "cache" MTD) has no dedicated
 # /cache flash partition: 6.18 mounts /cache on tmpfs (RAM) or /data.
@@ -124,6 +138,11 @@ CACHE_MTD_PROBE = (
     '! grep -q \'"cache"\' /proc/mtd 2>/dev/null; then echo layout_r; fi'
 )
 CACHE_MIN_FREE_BYTES = 1024 * 1024
+# A /cache stage costs no RAM, but the install still runs shells, cp, mv and
+# md5sum on the hub while the engine stays resident: this much usable RAM
+# must be left, or /cache is not an option either (rc4 hub-VM gate). Same
+# floor as desktop/src/hub-update.js and hub_update.sh.
+CACHE_STAGE_RAM_FLOOR_BYTES = 1024 * 1024
 HANDOFF_ROOT = "/data/codex-backups"
 HANDOFF_BUDGET_BYTES = 256 * 1024
 HANDOFF_KEEP = 3
@@ -161,6 +180,18 @@ FLASH_MARGIN_PERCENT = 10
 FLASH_SETTLE_READS = 3
 FLASH_SETTLE_SECONDS = 2.0
 NO_SPACE_TEXT = "No space left on device"
+# A rollback restore that runs out of flash removes the new copy first and
+# tries again this many times (a pause for the erase blocks in between).
+RESTORE_ATTEMPTS = 3
+
+
+def restore_order(done_items: list[dict[str, object]]) -> list[dict[str, object]]:
+    """The order a rollback restores files in: reverse install order, then the
+    files whose restore gives back the most flash first (flash_delta: the new
+    copy's flash minus the original's; a stable sort keeps reverse install
+    order among equals). The space a restore frees is there before a file
+    whose original is bigger than its replacement needs it."""
+    return sorted(reversed(done_items), key=lambda item: -int(item.get("flash_delta", 0)))
 
 # USB Ethernet driver modules (usb_eth_service.sh loads them from here).
 USB_NET_MODULES_DIR = "/data/codex/modules/usb-net/"
@@ -169,6 +200,9 @@ USB_NET_MODULES_DIR = "/data/codex/modules/usb-net/"
 # (DROPBEAR_BUILDS), and its staging folders hold about 0.5 MB of base64
 # chunks each.
 DROPBEAR_DEST = "/data/codex/bin/dropbearmulti"
+# The pinned build's MD5 (the SHA-256 and size are in dropbear_source.py):
+# enough to plan the install and compare with the hub without downloading it.
+DROPBEAR_PIN_MD5 = "ceabc15471be6f67f1e13fccd20a9508"
 ROOT_TOOL_DROPBEAR = "/data/rootssh/bin/dropbearmulti"
 ROOT_TOOL_FILES = ["/data/rootssh/bin/dropbearmulti", "/data/rootssh/bin/dropbear", "/data/rootssh/bin/dropbearkey"]
 ROOT_TOOL_STAGE_RE = re.compile(r"^/data/codexssh_[A-Za-z0-9_]+_stage$")
@@ -184,14 +218,30 @@ DROPBEAR_BUILDS = {
     "3733327fd04bca282dbf06f33da0bf6c": "2025.89",  # plain strip (older), 577296 bytes
     "ceabc15471be6f67f1e13fccd20a9508": "2025.89",  # .pdr stripped (current), 535652 bytes
 }
+# Files a process has open right now: the program a process runs
+# (/proc/<pid>/exe) and the script a shell is reading (/proc/<pid>/fd). Replacing
+# such a file does not give its old copy's flash back until that process stops:
+# jffs2 keeps the nodes of an open file after the rename, so the old and the new
+# copy share the flash until the services restart (rc4 hub-VM gate: three
+# replaced programs held 324 KB the preflight had counted as freed, and the
+# install ran out of flash at its last file). Read-only; the trailing `:` pins
+# the exit to 0. A target that is not a path (socket:[n], pipe:[n]) is ignored
+# by the reader.
+HELD_OPEN_SCAN = (
+    'for e in /proc/[0-9]*/exe /proc/[0-9]*/fd/*; do ls -l "$e" 2>/dev/null; done | '
+    "awk '{ n = index($0, \" -> \"); if (n) print \"held_open path=\" substr($0, n + 4) }'; :"
+)
+HELD_OPEN_LINE_RE = re.compile(r"^held_open path=(/\S*)$")
 # The hub's ls has no -R; a root-tool stage holds files and a chunks/ folder.
+# Read-only; its VALUE is the parsed stdout, so the trailing `:` pins the exit
+# to 0 (as BIN_DIR_SCAN) instead of resting on loop-exit semantics.
 ROOT_TOOL_SCAN = (
     'for d in /data/codexssh_*_stage; do [ -d "$d" ] || continue; '
     "set -- $(ls -l \"$d\" \"$d/chunks\" 2>/dev/null | awk '/^-/ {s += $5; n++} END {print s + 0, n + 0}'); "
     'echo "root_tool_stage bytes=$1 files=$2 path=$d"; done; '
     "for f in /data/rootssh/bin/dropbearmulti /data/codex/bin/dropbearmulti; do "
     '[ -f "$f" ] && [ ! -L "$f" ] || continue; set -- $(ls -il "$f"); '
-    'echo "dropbear_copy inode=$1 links=$3 path=$f"; done'
+    'echo "dropbear_copy inode=$1 links=$3 path=$f"; done; :'
 )
 # Logitech's runtime for the Harmony Hub Extender (Zigbee/Z-Wave), installed
 # once an Extender has been connected: about 5 MB. Only measured and reported:
@@ -289,7 +339,7 @@ BACKUP_ROOTS = [RESOURCE_BACKUP_ROOT, HANDOFF_ROOT, "/data/codex/update-backups"
 # only an explicit setting installs, and the manifest itself. Anything else
 # there is stale only when the hub's own MANIFEST.txt (left by an earlier
 # Melodious install) records it with the MD5 the file still has.
-MANAGED_BIN_FILES = {"dropbear", "dropbearkey", "hal_multiremote", "hal_remotes", "MANIFEST.txt",
+MANAGED_BIN_FILES = {"dropbear", "dropbearkey", "dropbearmulti", "hal_multiremote", "hal_remotes", "MANIFEST.txt",
                      # No longer shipped (the first-party plugins replaced them) but never swept as
                      # dead data: bundled_plugins.sh removes each once its plugin has taken over, and
                      # not before, so a plugin that does not install leaves the TV controlled as it was.
@@ -325,7 +375,8 @@ BIN_DIR_SCAN = (
 )
 # Every regular file under the backup roots, one line each; the installer
 # aggregates them into generations and prunes past BACKUP_KEEP. The walk
-# never follows a symlink (same shape as EXTENDER_SCAN).
+# never follows a symlink (same shape as EXTENDER_SCAN). Trailing `:` pins
+# the exit to 0 as BIN_DIR_SCAN: the value is stdout, not the exit code.
 BACKUP_SCAN = (
     "for r in /data/codex/resource-backups /data/codex-backups /data/codex/update-backups; do "
     '[ -d "$r" ] && [ ! -L "$r" ] || continue; set -- "$r"; '
@@ -333,7 +384,7 @@ BACKUP_SCAN = (
     'for e in "$d"/* "$d"/.[!.]*; do '
     'if [ -d "$e" ] && [ ! -L "$e" ]; then set -- "$@" "$e"; '
     'elif [ -f "$e" ]; then sz=$(ls -l "$e" | awk \'{print $5}\'); '
-    'echo "backup_file bytes=$sz path=$e"; fi; done; done; done'
+    'echo "backup_file bytes=$sz path=$e"; fi; done; done; done; :'
 )
 HANDOFF_DIR_RE = re.compile(rf"^{re.escape(HANDOFF_ROOT)}/webui-handoff-\d{{8}}-\d{{6}}$")
 INCOMPLETE_HANDOFF_RE = re.compile(rf"^{re.escape(HANDOFF_ROOT)}/\.incomplete-webui-handoff-\d{{8}}-\d{{6}}$")
@@ -583,6 +634,23 @@ HANDOFF_REQUIRED_PATHS = [
     "/pkg/codexactivity/manifest.json",
 ]
 
+# codex_webui supervision stand-aside (payload/scripts/recovery_ap.sh):
+# the recovery monitor restarts a dead web server, so an installer that
+# stops it on purpose must say so first. The hold is a RAM file holding an
+# expiry (uptime + 900 seconds): while it is there the monitor does
+# nothing and counts no restart, so the old copy can never come back
+# mid-update; the expiry means an installer that died mid-update does not
+# disable supervision for good. Written before the first file an update
+# can stop, again at the start of start_services (whose killall is the
+# other stop), and removed once start_services has the new copy running.
+# install_webui.ps1 and hub_update.sh write the same file the same way.
+WEBUI_HOLD_PATH = "/var/run/codex-webui-hold"
+WEBUI_HOLD_SET = (
+    "awk '{ print int($1) + 900 }' /proc/uptime > /var/run/codex-webui-hold 2>/dev/null || "
+    ": > /var/run/codex-webui-hold; "
+)
+WEBUI_HOLD_CLEAR = "rm -f /var/run/codex-webui-hold; "
+
 # Remote shell snippets for start_services (also in install_webui.ps1).
 # A guard from before the Wi-Fi watchdog traps TERM (to remove its pid file)
 # and keeps looping, so it gets KILL if TERM didn't end it.
@@ -597,6 +665,15 @@ GUARD_REPLACE = (
 USB_ETH_RESTART = (
     "if [ -x /data/codex/usb_eth_service.sh ] && grep '^ENABLED=1$' /data/codex/usb_eth.conf >/dev/null 2>&1; then "
     "/data/codex/usb_eth_service.sh restart >/dev/null 2>&1 & fi; "
+)
+# What the setup doesn't use doesn't run (docs/ARCHITECTURE.md, "What runs while
+# the hub is idle"): the Bluetooth text runtime is restarted only on a hub with
+# a keyboard target, the same three files init.sh's bt_keyboard_configured
+# reads. The network TV workers are plugin workers that plugin-service keeps.
+BTHID_KEYBOARD_START = (
+    "if [ -s /data/codex/bthid_target ] || [ -s /data/codex/bthid_profile ] || "
+    "tr ',' '\\n' 2>/dev/null < /data/codex/bt-devices.json | grep bdaddr >/dev/null 2>&1; then "
+    "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & fi; "
 )
 
 # Artifacts an upgrade must never replace unless explicitly supplied.
@@ -750,6 +827,18 @@ PLAIN_ERRORS = [
         r"Invalid Hub ID|Hub ID is required|Hub ID[^\n]*(missing|not found|required)|no Hub ID|hub_id[^\n]*(missing|required|not found)",
         "The hub has no valid Hub ID, so Melodious cannot address it.",
         "Run the root tool again so it writes the Hub ID, or pass the numeric Hub ID that the root tool printed. Do not guess the Hub ID.",
+    ),
+    (
+        "dropbear_download",
+        r"Couldn't download the Dropbear|no Dropbear SSH server to download",
+        "Melodious could not download the small SSH server the hub needs.",
+        "Check this computer's internet connection, then try again. If it stays offline, choose a local dropbearmulti file instead.",
+    ),
+    (
+        "dropbear_checksum",
+        r"Dropbear SSH server[^\n]*SHA-256 mismatch|not the build Melodious ships",
+        "The SSH server file Melodious received is not the build it expects, so it was not used.",
+        "Download Melodious again from GitHub, or choose a local dropbearmulti file instead.",
     ),
     (
         "timeout",
@@ -1756,6 +1845,18 @@ def flash_estimate(data: bytes, name: str) -> int:
     return total
 
 
+def flash_estimate_size(size: int, name: str) -> int:
+    """A safe upper bound for a file of `size` bytes: every page stored raw.
+
+    Used for the pinned Dropbear before its bytes are fetched; jffs2 never
+    takes more than this, so capacity planning stays conservative."""
+    total = (JFFS2_DIRENT_HEADER + len(name.encode("utf-8")) + 3) & ~3
+    for _start in range(0, size, JFFS2_PAGE):
+        page = min(JFFS2_PAGE, size - _start)
+        total += (JFFS2_NODE_HEADER + page + 3) & ~3
+    return total
+
+
 def free_old_copy_command(dest: str) -> str:
     """Hub shell for tier 2: stop what runs `dest`, then empty it (see
     Installer.free_old_copy). Prints "emptied" once the file is empty."""
@@ -1768,8 +1869,159 @@ def free_old_copy_command(dest: str) -> str:
     )
 
 
+# #575: the flash breadcrumb the trim below recovers, and its cap
+# (BREADCRUMB_LOG_MAX_BYTES in payload/source/webui/config_paths.h).
+BREADCRUMB_LOG = "/data/codex/last-boot.log"
+
+# #575: trim an oversized /data/codex/last-boot.log as the installer's first
+# hub command, before flash is measured. rc1's breadcrumb never trimmed, so
+# hubs updating from it arrive with a multi-MB log that filled /data; the
+# hub measures "almost no flash" while most of it is this junk. Self-contained
+# (an rc1 hub's own script still has the wc bug), stock applets only, memory
+# bounded by the cap (two counting passes, no arrays: the whole file is never
+# held in memory), and it works on a completely full /data: when the rewrite
+# is refused, the kept tail is already in RAM, the oversized original is
+# removed and only the tail is written back. install_webui.ps1 and
+# hub_update.sh carry the same command.
+TRIM_BREADCRUMB_COMMAND = """f=/data/codex/last-boot.log
+[ -f "$f" ] || exit 0
+n=$(ls -l "$f" 2>/dev/null | awk '{print $5}')
+case "$n" in ''|*[!0-9]*) exit 0 ;; esac
+[ "$n" -le 32768 ] && exit 0
+t=/var/volatile/codex-breadcrumb.keep
+awk -v max=32768 'FNR == NR { total += length($0) + 1; next }
+  { bytes = length($0) + 1; cum += bytes
+    if (!started && cum - bytes >= total - max) started = 1
+    if (started) print }' "$f" "$f" > "$t" 2>/dev/null || exit 0
+if ! cat "$t" > "$f" 2>/dev/null; then
+  [ "$n" -gt 262144 ] || exit 0
+  rm -f "$f" || exit 0
+  cat "$t" > "$f" 2>/dev/null || rm -f "$f"
+fi
+rm -f "$t"
+m=$(ls -l "$f" 2>/dev/null | awk '{print $5}')
+case "$m" in ''|*[!0-9]*) m=0 ;; esac
+[ "$n" -gt "$m" ] && echo "freed $(( (n - m + 1023) / 1024 )) KB from an oversized log ($f)"
+exit 0"""
+
+
 def flash_margin(estimate: int) -> int:
     return FLASH_MARGIN_BYTES + estimate * FLASH_MARGIN_PERCENT // 100
+
+
+def held_binary(dest: str) -> bool:
+    """A held-open file whose old copy may be freed first (tier 2) by
+    stopping its program: a binary in /data/codex/bin. Scripts are never
+    emptied under a running shell, which reads them as it goes."""
+    return dest.startswith(BIN_DIR + "/")
+
+
+def sequential_flash_plan(steps: list[tuple[int, int, bool, bool, bool]], avail: int) -> tuple[bool, list[int], int]:
+    """The one-file-at-a-time flash forecast all three installers make
+    (install_webui.ps1 Get-SequentialFlashPlan and hub_update.sh's flash_short
+    awk are copies; tools/installer_contract_smoke.py runs the same vectors
+    through all three).
+
+    steps: per changed file in install order, (new-copy flash, old-copy
+    flash, held open, is a replace, may stop to free first). Tier 1 writes
+    the new copy beside the live file: free flash must cover the whole new
+    copy plus margin. Tier 2 (replaces only) frees the old copy first: only
+    the growth plus margin. A replaced file a running process holds open
+    keeps its old flash after a tier-1 rename, so that step gets no credit;
+    tier 2 stops the process and does. So a held file that may be stopped
+    (held_binary) takes tier 2 whenever tier 2 fits: its program is
+    restarted at the end of the install anyway, and the flash comes back
+    now instead of after the install (rc4 hub-VM gate: crediting nothing
+    there needed 908 KB free on Hub 1's flash where 578 KB is enough).
+    Returns (fits, tier-2 step indexes, start flash required).
+    """
+    cursor = avail
+    net_before = 0
+    required = 0
+    fits = True
+    tier2: list[int] = []
+    for i, (new_cost, old_flash, held, replace, stoppable) in enumerate(steps):
+        if new_cost == 0:
+            cursor += old_flash
+            net_before += old_flash
+            continue
+        need1 = new_cost + flash_margin(new_cost)
+        need2 = max(0, new_cost - old_flash) + flash_margin(new_cost) if replace else need1
+        credit = old_flash
+        if held and stoppable and replace and cursor >= need2:
+            tier2.append(i)
+            need = need2
+        elif cursor >= need1:
+            need = need1
+            if held:
+                credit = 0
+        elif replace and cursor >= need2:
+            tier2.append(i)
+            need = need2
+        else:
+            fits = False
+            need = need2
+            if replace:
+                tier2.append(i)
+        required = max(required, need - net_before)
+        net_before += credit - new_cost
+        cursor += credit - new_cost
+    return fits, tier2, required
+
+
+def capacity_placement(
+    costs: list[tuple[int, int, int]], ram_free: int, cache_avail: int | None
+) -> tuple[list[tuple[list[int], str]], int | None]:
+    """Where an update's files are staged: the capacity planner all three
+    installers follow (install_webui.ps1 Get-CapacityPlacement and
+    desktop/src/hub-update.js capacityPlacement are line-for-line copies;
+    tools/installer_contract_smoke.py runs tools/capacity/capacity.json's
+    vectors through all three and requires the same answers).
+
+    costs: per changed file in install order, (staged bytes, rollback bytes,
+    bytes on /cache flash: the new copy plus its rollback copy). Returns
+    (batches, refused): each batch is (file indexes, "ram" | "cache");
+    refused is the index of a file that fits nowhere even alone (batches is
+    then empty), else None.
+
+    Preference order: everything in RAM (staged + rollback + the handoff
+    budget + the RAM margin); else everything on /cache (its flash plus the
+    handoff budget and the jffs2 margin, leaving stock its reserve, and only
+    while CACHE_STAGE_RAM_FLOOR_BYTES of RAM stays for the install itself);
+    else batches that each fit one of those, greedily in install order.
+    """
+    def fits(idx: list[int]) -> str:
+        staged = sum(costs[i][0] for i in idx)
+        rollback = sum(costs[i][1] for i in idx)
+        on_cache = sum(costs[i][2] for i in idx) + HANDOFF_BUDGET_BYTES
+        if ram_free >= staged + rollback + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES:
+            return "ram"
+        if (
+            cache_avail is not None
+            and ram_free >= CACHE_STAGE_RAM_FLOOR_BYTES
+            and cache_avail >= on_cache + flash_margin(on_cache) + CACHE_MIN_FREE_BYTES
+        ):
+            return "cache"
+        return ""
+
+    if not costs:
+        return [], None
+    batches: list[tuple[list[int], str]] = []
+    batch: list[int] = []
+    placement = ""
+    for i in range(len(costs)):
+        where = fits(batch + [i])
+        if where:
+            batch, placement = batch + [i], where
+            continue
+        if batch:
+            batches.append((batch, placement))
+        where = fits([i])
+        if not where:
+            return [], i
+        batch, placement = [i], where
+    batches.append((batch, placement))
+    return batches, None
 
 
 def kib(value: int) -> str:
@@ -1812,6 +2064,10 @@ class Candidate:
         sensitive: bool = False,
         condition: str = "always",
         blob: bytes | None = None,
+        loader=None,
+        expected_md5: str = "",
+        expected_size: int = 0,
+        expected_flash: int = 0,
     ) -> None:
         self.dest = dest
         self.mode = mode
@@ -1819,6 +2075,10 @@ class Candidate:
         self.local = local
         self.text = text
         self.blob = blob  # bytes built at install time (the multi-remote hal)
+        self.loader = loader  # fetched at upload time, in memory (Dropbear)
+        self.expected_md5 = expected_md5  # known without downloading (Dropbear)
+        self.expected_size = expected_size
+        self.expected_flash = expected_flash
         self.sensitive = sensitive
         self.condition = condition  # always | if-missing
         self.bytes = 0
@@ -1832,15 +2092,29 @@ class Candidate:
         self.link_md5 = ""
         self.link_bytes = 0
         self.linked = False  # phase 1 linked it rather than copying the payload
+        self.staged = False  # its bytes are in the staging tree
 
     def data(self) -> bytes:
         if self.blob is not None:
             return self.blob
         if self.local is not None:
             return self.local.read_bytes()
+        if self.loader is not None:
+            return self.loader()
         return (self.text or "").encode("utf-8")
 
     def prepare(self) -> None:
+        if self.expected_md5 and self.expected_size:
+            # The pinned Dropbear: plan from its known size, MD5 and flash
+            # cost, and fetch only if it has to be uploaded (then the pin is
+            # verified). An upper-bound estimate would overstate a binary
+            # this compressible and could block a hub that has room.
+            self.bytes = self.expected_size
+            self.md5 = self.expected_md5
+            self.flash_bytes = self.expected_flash or flash_estimate_size(
+                self.expected_size, self.dest.rsplit("/", 1)[-1] + NEW_SUFFIX
+            )
+            return
         data = self.data()
         self.bytes = len(data)
         self.md5 = hashlib.md5(data).hexdigest()
@@ -1983,6 +2257,12 @@ class Installer:
         self.flash_required = 0
         self.flash_released = 0
         self.flash_note = ""
+        # Files a running process has open (HELD_OPEN_SCAN): replacing one of
+        # these keeps its old copy's flash until that process stops.
+        self.held_open_paths: set[str] = set()
+        # The handoff backup this run wrote to flash, if any: the one thing a
+        # rollback that cannot find room may give back (see restore_item).
+        self.run_handoff_dir = ""
         # Capacity plan chosen by build_plans (see plan_install): the normal
         # two-phase commit, or the sequential low-flash install. Defaults
         # keep the historical two-phase behaviour until planning runs.
@@ -2008,6 +2288,8 @@ class Installer:
         # Size of /pkg/moosehead, or None when the hub has no Extender package.
         self.moosehead_bytes: int | None = None
         self.moosehead_files = 0
+        # The fetched Dropbear bytes, kept in memory for this run only.
+        self._dropbear_bytes: bytes | None = None
         # Inode of each Dropbear copy, by path.
         self.dropbear_copies: dict[str, str] = {}
         # Hard-link count of each, by path.
@@ -2154,7 +2436,7 @@ class Installer:
             '[ -d "$d" ] || continue; '
             'case "$d" in /cache/codex-install-*) ;; *) continue ;; esac; '
             'case "${d#/cache/codex-install-}" in ""|*[!a-z0-9]*) continue ;; esac; '
-            'rm -rf "$d" && echo "swept=$d"; done',
+            'rm -rf "$d" && echo "swept=$d"; done; :',
             timeout=60,
         )
         if code != 0:
@@ -2166,6 +2448,11 @@ class Installer:
     def upload_candidates(self, cands: list[Candidate] | None = None) -> None:
         step("Uploading candidates to staging")
         for index, cand in enumerate(cands if cands is not None else self.active_candidates()):
+            if cand.link_source and not cand.staged:
+                # The root tool's copy is hard-linked instead; its bytes are
+                # never fetched (Dropbear) or uploaded.
+                info(f"not uploading {cand.dest}: reusing {cand.link_source}")
+                continue
             name = f"{index:02d}-{cand.dest.rsplit('/', 1)[-1]}"
             cand.staged_name = name
             remote = f"{self.work_root}/{name}"
@@ -2204,6 +2491,7 @@ class Installer:
                         time.sleep(2)
                     continue
                 last_error = None
+                cand.staged = True
                 kv(f"staged index={index} dest={cand.dest} bytes={cand.bytes} md5={shown} secs={time.monotonic() - started:.2f}")
                 break
             if last_error is not None:
@@ -2369,7 +2657,7 @@ class Installer:
     def check_cache_space(self) -> None:
         """Leave stock room to work: its crash logs and firmware writes need
         /cache too, and a full /cache makes the hub's own software fail.
-        Placement also keeps CACHE_MIN_FREE_BYTES free (see fits_cache)."""
+        Placement also keeps CACHE_MIN_FREE_BYTES free (see capacity_placement)."""
         self.cache_space_note = ""
         if self.cache_avail is None:
             return
@@ -2385,25 +2673,26 @@ class Installer:
         entries = [
             (c.staged_name, c.md5, c.dest)
             for c in (cands if cands is not None else self.active_candidates())
-            if not c.sensitive
+            if not c.sensitive and (c.staged or not c.link_source)
         ]
-        paths = " ".join(remote_quote(f"{self.work_root}/{name}") for name, _, _ in entries)
-        out = self.run_remote(f"md5sum {paths}", timeout=120)
-        expected = {f"{self.work_root}/{name}": md5 for name, md5, _ in entries}
-        seen: set[str] = set()
-        for line in out.splitlines():
-            match = MD5_LINE_RE.match(line.strip())
-            if not match:
-                raise RuntimeError(f"unexpected md5sum output line: {line!r}")
-            digest, path = match.group(1), match.group(2)
-            if path not in expected:
-                raise RuntimeError(f"md5sum reported unexpected path: {path!r}")
-            if digest != expected[path]:
-                raise RuntimeError(f"staged md5 mismatch for {path}: expected {expected[path]} got {digest}")
-            seen.add(path)
-        missing = set(expected) - seen
-        if missing:
-            raise RuntimeError(f"md5sum output missing entries: {sorted(missing)}")
+        if entries:
+            paths = " ".join(remote_quote(f"{self.work_root}/{name}") for name, _, _ in entries)
+            out = self.run_remote(f"md5sum {paths}", timeout=120)
+            expected = {f"{self.work_root}/{name}": md5 for name, md5, _ in entries}
+            seen: set[str] = set()
+            for line in out.splitlines():
+                match = MD5_LINE_RE.match(line.strip())
+                if not match:
+                    raise RuntimeError(f"unexpected md5sum output line: {line!r}")
+                digest, path = match.group(1), match.group(2)
+                if path not in expected:
+                    raise RuntimeError(f"md5sum reported unexpected path: {path!r}")
+                if digest != expected[path]:
+                    raise RuntimeError(f"staged md5 mismatch for {path}: expected {expected[path]} got {digest}")
+                seen.add(path)
+            missing = set(expected) - seen
+            if missing:
+                raise RuntimeError(f"md5sum output missing entries: {sorted(missing)}")
         sensitive_paths = [
             f"{self.work_root}/{c.staged_name}"
             for c in (cands if cands is not None else self.active_candidates())
@@ -2468,6 +2757,21 @@ class Installer:
         )
         candidates.append(
             Candidate("/usr/sbin/dropbearkey", "755", "binary", local=PAYLOAD / "scripts" / "dropbearkey")
+        )
+        # Dropbear is no longer inside the hub zip (antivirus products
+        # quarantine it there). It is fetched from this release in memory only
+        # when the hub does not already run one of our builds, or when the
+        # root tool's copy can't be linked.
+        candidates.append(
+            Candidate(
+                DROPBEAR_DEST,
+                "755",
+                "binary",
+                loader=self.dropbear_bytes,
+                expected_md5=DROPBEAR_PIN_MD5,
+                expected_size=dropbear_source.DROPBEAR_SIZE,
+                expected_flash=dropbear_source.DROPBEAR_FLASH_BYTES,
+            )
         )
 
         candidates.extend(
@@ -2670,6 +2974,21 @@ class Installer:
         for cand in candidates:
             cand.prepare()
         self.candidates = candidates
+
+    def dropbear_bytes(self) -> bytes:
+        """The pinned Dropbear, fetched once, in memory, and never written here."""
+        if getattr(self, "_dropbear_bytes", None) is None:
+            tag = self.args.dropbear_release or dropbear_source.tag_for_version(
+                dropbear_source.version_from_installer(__file__)
+            )
+            try:
+                self._dropbear_bytes, source = dropbear_source.load(
+                    local_path=self.args.dropbearmulti or None, tag=tag
+                )
+            except dropbear_source.DropbearSourceError as exc:
+                raise RuntimeError(str(exc)) from exc
+            info(f"Dropbear: {source} (SHA-256 verified)")
+        return self._dropbear_bytes
 
     # ------------------------------------------------------------ discovery
 
@@ -2909,6 +3228,25 @@ class Installer:
             if found and found.group(3) == EXTENDER_PACKAGE:
                 self.moosehead_bytes = int(found.group(1))
                 self.moosehead_files = int(found.group(2))
+
+    def scan_held_open(self) -> None:
+        """Which destinations a running process has open (HELD_OPEN_SCAN).
+
+        Read-only. A scan that cannot answer leaves the set empty, which is
+        the old behaviour; the install still measures free flash before every
+        file and its rollback no longer depends on it (see restore_item).
+        """
+        self.held_open_paths = set()
+        code, out, _err = self.run_remote_rc(HELD_OPEN_SCAN, timeout=60)
+        if code != 0:
+            return
+        dests = {c.dest for c in self.candidates}
+        for line in out.splitlines():
+            found = HELD_OPEN_LINE_RE.match(line.strip())
+            if found and found.group(1) in dests:
+                self.held_open_paths.add(found.group(1))
+        for dest in sorted(self.held_open_paths):
+            kv(f"held_open dest={dest}")
 
     def scan_legacy_cleanup(self) -> None:
         """Positively identify every dead-data class. Read-only.
@@ -3163,88 +3501,40 @@ class Installer:
                 cache += cand.flash_bytes
         return staged, rollback, cache
 
-    def fits_ram(self, staged: int, rollback: int) -> bool:
-        """Whether RAM holds this much staging plus the margin that keeps the
-        hub from stalling (the handoff backup, when it is kept in RAM, is
-        inside that margin's budget: it is at most HANDOFF_BUDGET_BYTES)."""
-        return self.ram_free_bytes >= staged + rollback + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES
-
-    def fits_cache(self, cache_bytes: int) -> bool:
-        # Keep stock's reserve free: a full /cache breaks its crash logs and
-        # firmware download, so staging may never fill the partition.
-        return (
-            self.cache_avail is not None
-            and self.cache_avail >= cache_bytes + flash_margin(cache_bytes) + CACHE_MIN_FREE_BYTES
-        )
-
     def plan_placement(self) -> None:
-        """Where the candidates and the rollback copies are staged (#453).
-
-        Preference order: RAM (as before); then /cache flash, which costs the
-        hub no RAM at all; then batches small enough to fit one of those two,
-        each installed and verified on its own. A file that fits nowhere is
-        refused here, before anything is written.
-        """
+        """Where the candidates and the rollback copies are staged (#453):
+        capacity_placement() decides, the same planner as the other two
+        installers. A file that fits nowhere is refused here, before
+        anything is written."""
         active = self.active_candidates()
         self.batches = []
-        self.batch_placements: list[str] = []
+        self.batch_placements = []
         self.placement_shortfall = 0
         self.placement_reason = ""
+        self.stage_placement = "ram"
         if not active:
-            self.stage_placement = "ram"
             return
-        staged, rollback, cache = self.batch_costs(active)
-        if self.fits_ram(staged, rollback):
-            self.stage_placement = "ram"
-            self.batches = [active]
-            self.batch_placements = ["ram"]
-            return
-        if self.fits_cache(cache + HANDOFF_BUDGET_BYTES):
-            self.stage_placement = "cache"
-            self.batches = [active]
-            self.batch_placements = ["cache"]
-            return
-        batch: list[Candidate] = []
-        placement = ""
-        for cand in active:
-            trial = batch + [cand]
-            t_staged, t_rollback, t_cache = self.batch_costs(trial)
-            if self.fits_ram(t_staged, t_rollback):
-                batch, placement = trial, "ram"
-                continue
-            if self.fits_cache(t_cache + HANDOFF_BUDGET_BYTES):
-                batch, placement = trial, "cache"
-                continue
-            # It does not fit beside what is already in the batch: close the
-            # batch and try this file on its own.
-            if batch:
-                self.batches.append(batch)
-                self.batch_placements.append(placement)
-                batch, placement = [], ""
-                s1, r1, c1 = self.batch_costs([cand])
-                if self.fits_ram(s1, r1):
-                    batch, placement = [cand], "ram"
-                    continue
-                if self.fits_cache(c1 + HANDOFF_BUDGET_BYTES):
-                    batch, placement = [cand], "cache"
-                    continue
-            # Alone, and it fits nowhere: refuse before anything is written.
-            s1, r1, c1 = self.batch_costs([cand])
+        costs = [self.batch_costs([cand]) for cand in active]
+        batches, refused = capacity_placement(costs, self.ram_free_bytes, self.cache_avail)
+        if refused is not None:
+            cand = active[refused]
+            s1, r1, c1 = costs[refused]
             ram_need = s1 + r1 + HANDOFF_BUDGET_BYTES + RAM_MARGIN_BYTES
             cache_need = c1 + HANDOFF_BUDGET_BYTES + flash_margin(c1 + HANDOFF_BUDGET_BYTES)
             self.placement_shortfall = max(1, ram_need - self.ram_free_bytes)
+            cache_free = self.cache_avail if self.cache_avail is not None else "unknown"
+            floor = ""
+            if self.cache_avail is not None and self.ram_free_bytes < CACHE_STAGE_RAM_FLOOR_BYTES:
+                floor = f"; even a /cache stage needs {CACHE_STAGE_RAM_FLOOR_BYTES} bytes of RAM left for the install"
             self.placement_reason = (
                 f"{cand.dest} alone needs {ram_need} bytes of RAM ({s1} staged + {r1} rollback + "
                 f"{HANDOFF_BUDGET_BYTES} handoff + {RAM_MARGIN_BYTES} margin; {self.ram_free_bytes} usable) "
-                f"or {cache_need} bytes of /cache flash ({self.cache_avail if self.cache_avail is not None else 'unknown'} free)"
+                f"or {cache_need} bytes of /cache flash ({cache_free} free){floor}"
             )
-            self.batches = []
-            self.batch_placements = []
             return
-        if batch:
-            self.batches.append(batch)
-            self.batch_placements.append(placement)
-        self.stage_placement = self.batch_placements[0] if self.batch_placements else "ram"
+        self.batches = [[active[i] for i in idx] for idx, _where in batches]
+        self.batch_placements = [where for _idx, where in batches]
+        self.stage_placement = self.batch_placements[0]
 
     def build_plans(self) -> None:
         step("Planning changed destinations")
@@ -3282,19 +3572,23 @@ class Installer:
         self.flash_required = self.flash_written + (flash_margin(copies) if copies else 0)
         self.plan_install(copies, handoff)
 
-    def _sequential_steps(self) -> list[tuple[Candidate, int, int]]:
-        """(candidate, new-copy flash, old-copy flash) per changed file, in
-        install order (codex_webui last). A hard-linked copy costs no flash;
-        the replaced original's flash is the same scaled estimate
-        build_plans uses for flash_released."""
-        steps: list[tuple[Candidate, int, int]] = []
+    def _sequential_steps(self) -> list[tuple[Candidate, int, int, bool]]:
+        """(candidate, new-copy flash, old-copy flash, held open) per changed
+        file, in install order (codex_webui last). A hard-linked copy costs
+        no flash; the replaced original's flash is the same scaled estimate
+        build_plans uses for flash_released. `held open` is a replaced file
+        a running process has open: its old copy keeps that flash after the
+        rename, until the process stops (tier 2 stops it and empties the
+        file, which is why tier 2 still gets the credit)."""
+        steps: list[tuple[Candidate, int, int, bool]] = []
         for cand in self.active_candidates():
             new_cost = 0 if cand.link_source else cand.flash_bytes
             old_flash = 0
             if cand.action == "replace":
                 old = int(self.probe.get(cand.dest, {}).get("size", "0"))
                 old_flash = cand.flash_bytes * old // max(cand.bytes, 1)
-            steps.append((cand, new_cost, old_flash))
+            held = cand.action == "replace" and cand.dest in self.held_open_paths
+            steps.append((cand, new_cost, old_flash, held))
         return steps
 
     def _plan_sequential(self, avail_at_start: int) -> tuple[bool, list[str], int]:
@@ -3314,37 +3608,22 @@ class Installer:
 
         This is the forecast the preflight verdict is made from. The
         install itself measures free flash again before every file
-        (install_files_sequentially) and picks the tier from that, because
-        the running figure here drifts: a replaced file that a running
-        process still has open keeps its flash until that process exits.
+        (install_files_sequentially) and picks the tier from that. A
+        replaced file a running process has open (held open) keeps its old
+        copy's flash after a tier-1 rename, until that process stops: the
+        forecast gives that step no credit, as the measured figure will
+        not. Tier 2 stops the process and empties the file, so it does get
+        the credit. (rc4 hub-VM gate: crediting those files at tier 1 made
+        a 737 KB hub look as if the install ended with room to spare, and
+        the last file ran out of flash 17 steps later.)
         """
-        cursor = avail_at_start
-        net_before = 0
-        required = 0
-        fits = True
-        tier2: list[str] = []
-        for cand, new_cost, old_flash in self._sequential_steps():
-            if new_cost == 0:
-                cursor += old_flash
-                net_before += old_flash
-                continue
-            need1 = new_cost + flash_margin(new_cost)
-            tier2_ok = cand.action == "replace"
-            need2 = max(0, new_cost - old_flash) + flash_margin(new_cost) if tier2_ok else need1
-            if cursor >= need1:
-                need = need1
-            elif tier2_ok and cursor >= need2:
-                tier2.append(cand.dest)
-                need = need2
-            else:
-                fits = False
-                need = need2
-                if tier2_ok:
-                    tier2.append(cand.dest)
-            required = max(required, need - net_before)
-            net_before += old_flash - new_cost
-            cursor += old_flash - new_cost
-        return fits, tier2, required
+        steps = self._sequential_steps()
+        fits, idx, required = sequential_flash_plan(
+            [(new_cost, old_flash, held, cand.action == "replace", held_binary(cand.dest))
+             for cand, new_cost, old_flash, held in steps],
+            avail_at_start,
+        )
+        return fits, [steps[i][0].dest for i in idx], required
 
     def plan_install(self, copies: int, handoff_flash: int) -> None:
         """Choose the install execution for the measured free flash.
@@ -3424,9 +3703,11 @@ class Installer:
         return max(0, webui.flash_bytes - old_flash) + flash_margin(webui.flash_bytes)
 
     def count_backup_generations(self) -> None:
+        # Trailing `:` pins the exit to 0: with the last root present but
+        # empty the loop otherwise exits 1 and run_remote() fails the install.
         cmd = (
             "for d in /data/codex-backups /data/codex/resource-backups /data/codex/update-backups; do "
-            '[ -d "$d" ] || continue; for n in "$d"/*; do [ -e "$n" ] && echo "$n"; done; done'
+            '[ -d "$d" ] || continue; for n in "$d"/*; do [ -e "$n" ] && echo "$n"; done; done; :'
         )
         out = self.run_remote(cmd, timeout=30, quiet=True)
         stamp_re = re.compile(r"^\d{8}-\d{6}$")
@@ -3463,6 +3744,14 @@ class Installer:
                     or f"free RAM {self.ram_free_bytes} < rollback copies + margin {self.ram_required_bytes}"
                 )
                 return
+        if self.flash_avail is None and self.active_candidates() and not self.args.skip_flash_check:
+            # rc3 virtual test, finding 4: a probe that can't answer is not a
+            # measurement. Guessing "allowed" is how a full hub ran out of
+            # flash mid-install, so refuse instead, and say why.
+            self.verdict = VERDICT_CAPACITY
+            self.capacity_stage = "unmeasured"
+            self.verdict_reasons.append(f"free flash on {FLASH_PATH} could not be measured ({self.flash_note or 'no answer'})")
+            return
         if self.flash_shortfall(credit) and not self.args.skip_flash_check:
             self.verdict = VERDICT_CAPACITY
             self.capacity_stage = "preflight"
@@ -3732,6 +4021,16 @@ class Installer:
                         "Persistent install may proceed after this report "
                         f"({NEW_SUFFIX} copies, then same-directory renames)."
                     )
+        elif self.verdict == VERDICT_CAPACITY and self.capacity_stage == "unmeasured":
+            info(
+                f"BLOCKED_CAPACITY — the installer couldn't measure the hub's free flash ({self.flash_note or 'no answer'}), "
+                "so it can't tell whether the update fits. Nothing was installed."
+            )
+            info(
+                "Restart the hub and run the installer again. If it still can't measure, pass "
+                "--skip-flash-check to install anyway: the install then stops and goes back to the "
+                "previous software if flash fills up."
+            )
         elif self.verdict == VERDICT_CAPACITY and self.capacity_stage == "preflight":
             info(
                 f"BLOCKED_CAPACITY — not enough free flash: about {kib(self.flash_required)} needed, "
@@ -3826,6 +4125,7 @@ class Installer:
                 match = MD5_LINE_RE.match(out.strip().splitlines()[-1])
                 if not match or match.group(1) != state.get("md5"):
                     raise RuntimeError(f"rollback copy verification failed for {cand.dest}")
+                old_flash = cand.flash_bytes * int(state.get("size", "0")) // max(cand.bytes, 1)
                 self.changed.append(
                     {
                         "dest": cand.dest,
@@ -3834,6 +4134,10 @@ class Installer:
                         "rb": rb,
                         "was_absent": False,
                         "done": False,
+                        # Flash a rollback of this file gives back (new copy
+                        # removed) minus what it needs (original written):
+                        # restores run biggest gain first (restore_order).
+                        "flash_delta": (0 if cand.link_source else cand.flash_bytes) - old_flash,
                     }
                 )
                 shown = "<hidden>" if cand.sensitive else state.get("md5")
@@ -3847,6 +4151,7 @@ class Installer:
                         "rb": "",
                         "was_absent": True,
                         "done": False,
+                        "flash_delta": 0 if cand.link_source else cand.flash_bytes,
                     }
                 )
 
@@ -3913,6 +4218,7 @@ class Installer:
             raise RuntimeError("handoff directory rename did not complete")
         if root == HANDOFF_ROOT:
             self.handoff_dirs.append(created[-1])
+            self.run_handoff_dir = created[-1]
         return created[-1]
 
     def create_handoff_ram(self) -> None:
@@ -4012,6 +4318,13 @@ class Installer:
             return True
         self.run_remote_rc(f"rm -f {remote_quote(new)}", timeout=30)
         info(f"could not link {cand.link_source} ({err.strip() or 'verification failed'}); copying instead")
+        # The bytes were not staged (the link was expected), so fetch them now
+        # and stage this one file before the copy below runs.
+        cand.link_source = ""
+        cand.link_md5 = ""
+        cand.link_bytes = 0
+        self.upload_candidates([cand])
+        self.verify_stage_md5([cand])
         return False
 
     def write_new_copies(self) -> None:
@@ -4161,10 +4474,14 @@ class Installer:
             new_cost = 0 if cand.link_source else cand.flash_bytes
             need1 = new_cost + flash_margin(new_cost) if new_cost else 0
             avail = self.measure_step_flash(need1)
+            # A running binary the plan frees first (held_binary) goes tier 2
+            # whatever the measurement says, as forecast: its old copy's
+            # flash comes back only once its program stops.
+            planned_stop = replace and cand.dest in self.tier2_dests and cand.dest in self.held_open_paths and held_binary(cand.dest)
             if avail is None:
                 tier2 = cand.dest in self.tier2_dests
             else:
-                tier2 = replace and avail < need1
+                tier2 = replace and (avail < need1 or planned_stop)
                 kv(f"step_flash dest={cand.dest} free={avail} need={need1} tier={2 if tier2 else 1}")
             reason = ""
             if not tier2:
@@ -4306,6 +4623,46 @@ class Installer:
                 )
         info("installed candidates verified")
 
+    def restore_item(self, item: dict[str, object]) -> str:
+        """Put one file back from its verified rollback copy; "" or the reason.
+
+        A rollback runs when flash has just run out, so it must not need
+        free flash. First try the safe way, the original beside the new copy
+        and a rename (atomic). When that has no room, remove the new copy
+        first: that gives back about what the original takes, so the write
+        needs no free space of its own. Only done once the rollback copy is
+        checked against the original's MD5, so the only copy is never
+        removed unchecked. The file is absent for a moment, never partial;
+        the verified copy stays in RAM until the restore has succeeded.
+        Reads of free flash lag a few seconds behind erases, so a refusal
+        is tried again after a pause.
+        """
+        dest, rb, mode, md5 = (str(item[key]) for key in ("dest", "rb", "mode", "md5"))
+        tmp = dest + RESTORE_SUFFIX
+        q = remote_quote
+        write = f"cp {q(rb)} {q(tmp)} && chmod {q(mode)} {q(tmp)} && mv -f {q(tmp)} {q(dest)}"
+        code, out, err = self.run_remote_rc(f"rm -f {q(tmp)}; {write}", timeout=180)
+        if code == 0:
+            return ""
+        reason = (err or out).strip() or "restore failed"
+        self.run_remote_rc(f"rm -f {q(tmp)}", timeout=30)
+        if NO_SPACE_TEXT not in reason:
+            return reason
+        info(f"{dest}: no room to write the original beside the new copy; removing the new copy first")
+        free_first = (
+            f"set -- $(md5sum {q(rb)}); [ \"$1\" = {q(md5)} ] && rm -f {q(tmp)} {q(dest)} && {write}"
+        )
+        for attempt in range(RESTORE_ATTEMPTS):
+            code, out, err = self.run_remote_rc(free_first, timeout=180)
+            if code == 0:
+                return ""
+            reason = (err or out).strip() or "the rollback copy did not match its recorded MD5"
+            self.run_remote_rc(f"rm -f {q(tmp)}", timeout=30)
+            if NO_SPACE_TEXT not in reason or attempt == RESTORE_ATTEMPTS - 1:
+                break
+            time.sleep(FLASH_SETTLE_SECONDS)
+        return reason
+
     def rollback_changes(self, trigger: str) -> None:
         step("Rolling back changed paths")
         info(f"trigger: {trigger}")
@@ -4319,7 +4676,7 @@ class Installer:
             incomplete = True
             info(f"ROLLBACK FAILED could not remove leftover {path}")
         done_items = [item for item in self.changed if item["done"]]
-        for item in reversed(done_items):
+        for item in restore_order(done_items):
             dest = str(item["dest"])
             if item["was_absent"]:
                 code, out, _err = self.run_remote_rc(f"rm -f {remote_quote(dest)}", timeout=30)
@@ -4329,17 +4686,10 @@ class Installer:
                     continue
                 info(f"removed new path {dest} (original absence recorded)")
                 continue
-            tmp = dest + RESTORE_SUFFIX
-            code, out, err = self.run_remote_rc(
-                f"cp {remote_quote(str(item['rb']))} {remote_quote(tmp)} && "
-                f"chmod {remote_quote(str(item['mode']))} {remote_quote(tmp)} && "
-                f"mv -f {remote_quote(tmp)} {remote_quote(dest)}",
-                timeout=180,
-            )
-            if code != 0:
+            reason = self.restore_item(item)
+            if reason:
                 incomplete = True
-                self.run_remote_rc(f"rm -f {remote_quote(tmp)}", timeout=30)
-                info(f"ROLLBACK FAILED restore {dest}: {(err or out).strip()}")
+                info(f"ROLLBACK FAILED restore {dest}: {reason}")
                 continue
             info(f"restored {dest} mode={item['mode']}")
         # verify rollback
@@ -4541,6 +4891,27 @@ class Installer:
             raise RuntimeError(f"--multi-remote off refused: {problem}")
         kv("multi_remote_off_check=ok")
 
+    def hold_webui_supervision(self) -> None:
+        """Tell the recovery monitor's webui supervision to stand aside.
+
+        Best effort: a hub without the hold (an older monitor) simply has
+        no supervision to fight, and the hold's expiry covers a run that
+        never reaches the clear in start_services.
+        """
+        try:
+            self.run_remote_rc(WEBUI_HOLD_SET.rstrip("; "), timeout=30)
+        except Exception:
+            pass
+
+    def clear_webui_supervision_hold(self) -> None:
+        """Let webui supervision resume (start_services already cleared it
+        when it restarted the server; this covers the paths that did not
+        get there, so a live web server is supervised again at once)."""
+        try:
+            self.run_remote_rc(WEBUI_HOLD_CLEAR.rstrip("; "), timeout=30)
+        except Exception:
+            pass
+
     def start_services(self) -> None:
         # Hoisted out of the f-strings below: Python before 3.12 forbids a
         # backslash (and the f-string's own quote) inside an f-string
@@ -4548,7 +4919,8 @@ class Installer:
         discover_activity = remote_quote('{"gatewayType":"codexactivity"}')
         discover_mqtt = remote_quote('{"gatewayType":"codexmqtt"}')
         start = (
-            "killall codex_webui 2>/dev/null || true; killall codex_bthid_keyboard 2>/dev/null || true; "
+            WEBUI_HOLD_SET
+            + "killall codex_webui 2>/dev/null || true; killall codex_bthid_keyboard 2>/dev/null || true; "
             # A running egress guard keeps its old code until the hub restarts:
             # stop it, and the line below (or init.sh's respawn loop) starts the
             # new one, which has the Wi-Fi watchdog USB Ethernet's Wi-Fi off needs.
@@ -4564,9 +4936,10 @@ class Installer:
             "mv -f /cache/bin/bthid_keyboard.codex-new-link /cache/bin/bthid_keyboard 2>/dev/null || "
             "rm -f /cache/bin/bthid_keyboard.codex-new-link; "
             "/data/codex/bin/codex_webui 8080 >> /var/volatile/codex-init.log 2>&1 & "
-            "/data/codex/bin/codex_bthid_keyboard >> /var/volatile/codex-init.log 2>&1 & "
+            + WEBUI_HOLD_CLEAR
+            + BTHID_KEYBOARD_START
             # codex_hubd: kill the running copy; its service loop starts the new one.
-            "killall codex_hubd 2>/dev/null || true; "
+            + "killall codex_hubd 2>/dev/null || true; "
             "if [ -x /data/codex/hubd_service.sh ]; then /data/codex/hubd_service.sh >/dev/null 2>&1 & fi; "
             "sleep 1; "
             f"/data/codex/bin/codex_hbus {remote_quote(self.hub_id)} harmony.automation?discover "
@@ -4955,7 +5328,30 @@ class Installer:
         info(f"Web UI: http://{self.args.hub_host}:8080/")
         return 0
 
+    def trim_breadcrumb_log(self) -> str:
+        """#575: run TRIM_BREADCRUMB_COMMAND as this installer's first hub
+        command and say what it freed. Never fatal: a hub whose trim fails
+        is measured as it is, and the installed breadcrumb itself then
+        refuses every append until its cap holds (fail closed)."""
+        try:
+            code, out, _ = self.run_remote_rc(TRIM_BREADCRUMB_COMMAND, timeout=240)
+        except subprocess.TimeoutExpired:
+            info("could not trim an oversized last-boot.log (timed out); continuing")
+            return ""
+        if code != 0:
+            info(f"could not trim an oversized last-boot.log (exit {code}); continuing")
+            return ""
+        freed = out.strip()
+        if freed:
+            info(freed)
+        return freed
+
     def run(self) -> int:
+        # #575: the very first hub command trims an oversized last-boot.log
+        # (an rc1 hub's untrimmed breadcrumb), before flash is measured and
+        # before anything is staged: a hub that has been rebooting every few
+        # minutes is repaired inside the one uptime window this run has.
+        freed = self.trim_breadcrumb_log()
         step("Checking SSH")
         identity = self.run_remote("id; uname -a", timeout=30)
         print(identity.strip())
@@ -4994,6 +5390,7 @@ class Installer:
         self.measure_cache()
         self.scan_root_tool_leftovers()
         self.scan_extender_package()
+        self.scan_held_open()
 
         self.count_backup_generations()
         self.compute_handoff_estimate()
@@ -5049,6 +5446,7 @@ class Installer:
 
         if not self.args.no_apply_cloud_restart:
             self.read_loaded_modules()
+        self.hold_webui_supervision()
         try:
             self.ensure_parent_dirs()
             for index, batch in enumerate(self.batches):
@@ -5061,26 +5459,39 @@ class Installer:
             self.verdict_reasons.append(str(exc))
             kv(f"verdict_reason={exc}")
             self.render_verdict()
+            self.clear_webui_supervision_hold()
             self.cleanup_stage()
             return 2
         except InstallFailure as exc:
+            rb_failed = ""
             try:
                 self.rollback_changes(str(exc))
             except RuntimeError as rb_exc:
-                fail(str(rb_exc))
+                rb_failed = str(rb_exc)
+            # Services a tier-2 step stopped (codex_webui) start again even
+            # when the rollback could not finish: a hub with its web UI
+            # running can be repaired from the web UI.
             self.restart_after_rollback()
+            self.clear_webui_supervision_hold()
+            if rb_failed:
+                fail(rb_failed)
             fail(f"install failed and was rolled back: {exc}")
         except Exception as exc:
             # Transport-level failures (subprocess.TimeoutExpired, OSError,
             # anything else mid-install) must reach the same rollback
             # decision, never escape past it into blanket staging cleanup.
             if self.new_copies or any(item["done"] for item in self.changed):
+                rb_failed = ""
                 try:
                     self.rollback_changes(str(exc))
                 except RuntimeError as rb_exc:
-                    fail(str(rb_exc))
+                    rb_failed = str(rb_exc)
                 self.restart_after_rollback()
+                self.clear_webui_supervision_hold()
+                if rb_failed:
+                    fail(rb_failed)
                 fail(f"install failed and was rolled back: {exc}")
+            self.clear_webui_supervision_hold()
             self.cleanup_stage()
             raise
 
@@ -5202,6 +5613,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=22, help="SSH port")
     parser.add_argument("--ssh-user", default="root", help="SSH username")
     parser.add_argument("--hub-id", default="", help="Hub ID from the root tool output")
+    parser.add_argument("--dropbearmulti", default="", help="Local dropbearmulti file (the offline fallback); default: fetch the pinned build from this release")
+    parser.add_argument("--dropbear-release", default="", help="Release tag to fetch Dropbear from, e.g. v2.6.0; default: this hub zip's version")
     parser.add_argument("--mqtt-broker", default=None, help="MQTT broker host/IP; leave blank to disable MQTT")
     parser.add_argument("--mqtt-port", type=int, default=None, help="MQTT broker port")
     parser.add_argument("--mqtt-user", default=None, help="MQTT username")

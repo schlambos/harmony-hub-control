@@ -1,0 +1,469 @@
+/* The advanced editor (js/views/advanced-editor.js), in tokens.css terms.
+   Long values wrap; nothing is cut off or only readable by scrolling (#546). */
+
+.ae {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.ae-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.ae-lead,
+.ae-hint {
+  color: var(--on-surface-variant);
+  font-size: var(--fs-body-sm);
+  line-height: 19px;
+  overflow-wrap: anywhere;
+}
+
+.ae-now {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--fs-body-sm);
+}
+
+.ae-layout {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+@media (min-width: 840px) {
+  .ae-layout {
+    grid-template-columns: minmax(200px, 260px) minmax(0, 1fr);
+    align-items: start;
+  }
+}
+
+.ae-roster,
+.ae-work,
+.ae-panel {
+  min-width: 0;
+}
+
+.ae-roster {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--shape-lg);
+  background: var(--card);
+}
+
+.ae-roster-title {
+  color: var(--on-surface-variant);
+  font-size: var(--fs-caption);
+  font-weight: 500;
+}
+
+.ae-roster-list {
+  display: grid;
+  gap: 2px;
+}
+
+.ae-roster-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--shape-sm);
+}
+
+.ae-roster-row.is-selected {
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+}
+
+.ae-roster-name {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  padding: var(--space-2);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.ae-live {
+  color: var(--live);
+  font-size: var(--fs-caption);
+}
+
+.ae-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.ae-title h2 {
+  font-size: var(--fs-title);
+  overflow-wrap: anywhere;
+}
+
+.ae-meta {
+  color: var(--on-surface-variant);
+  font-size: var(--fs-body-sm);
+}
+
+.ae-tabs {
+  flex-wrap: wrap;
+  border-radius: var(--shape-md);
+}
+
+.ae-tabs .seg-tab {
+  flex: 1 1 auto;
+  white-space: normal;
+}
+
+.ae-issues {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
+}
+
+.ae-issue {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--shape-sm);
+  background: var(--warning-container);
+  color: var(--warning);
+  font-size: var(--fs-body-sm);
+  overflow-wrap: anywhere;
+}
+
+.ae-issue > span {
+  flex: 1 1 12em;
+  min-width: 0;
+}
+
+.ae-issue.is-error {
+  background: var(--error-container);
+  color: var(--on-error-container);
+}
+
+.ae-grid {
+  display: grid;
+  gap: 0 var(--space-4);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+}
+
+.ae-field {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.ae-label {
+  color: var(--on-surface-variant);
+  font-size: var(--fs-caption);
+  font-weight: 500;
+}
+
+.ae-echo {
+  font-size: var(--fs-body-sm);
+  overflow-wrap: anywhere;
+}
+
+.ae-field input,
+.ae-field select {
+  min-width: 0;
+}
+
+.ae-roles,
+.ae-keys,
+.ae-groups {
+  display: grid;
+  gap: var(--space-3);
+  margin: var(--space-3) 0;
+}
+
+.ae-role-order,
+.ae-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  margin-top: var(--space-2);
+}
+
+.ae-role-order > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ae-stepper {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.ae-stepper input {
+  flex: 1;
+  text-align: center;
+}
+
+.ae-steps {
+  padding-left: var(--space-6);
+  list-style: decimal;
+  font-size: var(--fs-body-sm);
+  overflow-wrap: anywhere;
+}
+
+.ae-icon-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+}
+
+.ae-icon-preview {
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  border-radius: var(--shape-md);
+  background: var(--key);
+  color: var(--on-surface-variant);
+  font-size: var(--fs-caption);
+  text-align: center;
+}
+
+.ae-icon-tools {
+  flex: 1 1 14em;
+  min-width: 0;
+}
+
+.ae-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-bottom: var(--space-2);
+}
+
+.ae-swatches [aria-pressed="true"] {
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+}
+
+.ae-swatch {
+  width: 32px;
+  height: 32px;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  background: var(--swatch);
+}
+
+.ae-swatches .ae-swatch[aria-pressed="true"] {
+  border-color: var(--on-surface);
+  background: var(--swatch);
+}
+
+.ae-upload {
+  cursor: pointer;
+}
+
+.ae-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
+}
+
+.ae-chips .chip {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 0;
+  padding: var(--space-1) var(--space-3);
+}
+
+.ae-chips small {
+  color: var(--on-surface-variant);
+  font-size: var(--fs-overline);
+}
+
+.ae-key {
+  display: grid;
+  gap: var(--space-2);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  padding: var(--space-3);
+  border-radius: var(--shape-md);
+  background: var(--card);
+}
+
+.ae-key-name {
+  align-self: center;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.ae-press {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  min-height: 48px;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--shape-sm);
+  text-align: left;
+}
+
+.ae-press:hover {
+  background: var(--state-hover);
+}
+
+.ae-press-value {
+  font-size: var(--fs-body-sm);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ae-json {
+  margin: var(--space-3) 0;
+}
+
+.ae-json-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.ae-json-head .ae-row-actions {
+  margin: 0;
+}
+
+.ae-json textarea {
+  width: 100%;
+  min-width: 0;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.ae-error {
+  min-height: 1em;
+  color: var(--error);
+  font-size: var(--fs-body-sm);
+  overflow-wrap: anywhere;
+}
+
+.ae-changes {
+  display: grid;
+  gap: var(--space-1);
+  padding-left: var(--space-5);
+  list-style: disc;
+  font-size: var(--fs-body-sm);
+  overflow-wrap: anywhere;
+}
+
+.ae-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin-top: var(--space-4);
+  padding: var(--space-3) 0 calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--divider);
+  background: var(--canvas);
+}
+
+.ae-status {
+  display: flex;
+  flex: 1 1 14em;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  font-size: var(--fs-body-sm);
+  overflow-wrap: anywhere;
+}
+
+.ae-status.is-dirty,
+.ae-status.is-busy,
+.ae-status.is-unknown {
+  color: var(--warning);
+}
+
+.ae-status.is-blocked,
+.ae-status.is-error,
+.ae-status.is-conflict {
+  color: var(--error);
+}
+
+.ae-status.is-saved {
+  color: var(--live);
+}
+
+.ae-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+.ae-bar-actions .btn {
+  white-space: normal;
+}
+
+.ae-bar-extra {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  width: 100%;
+}
+
+.ae-bar-extra:empty {
+  display: none;
+}
+
+.ae-empty {
+  color: var(--on-surface-variant);
+}
+
+/* Phones: the activity list is one swipeable line, the save bar one row. */
+@media (max-width: 839px) {
+  .ae-roster-list {
+    display: flex;
+    gap: var(--space-2);
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+
+  .ae-roster-row {
+    flex: none;
+    max-width: 75vw;
+  }
+
+  .ae-roster-row .icon-btn {
+    display: none;
+  }
+
+  .ae-roster-row.is-selected .icon-btn {
+    display: inline-grid;
+  }
+
+  .ae-bar-actions {
+    flex: 1 1 100%;
+    justify-content: flex-end;
+  }
+
+  .ae-bar-actions [data-act="savesync"] {
+    flex: 1 1 auto;
+  }
+}

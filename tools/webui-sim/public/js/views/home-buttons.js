@@ -8,6 +8,7 @@
    saveMapList (home-buttons-model). */
 
 import * as hub from "../state.js";
+import { getRemotes } from "../api.js";
 import {
   COMPANION_EQUAD,
   ROCKER_KEYS,
@@ -22,12 +23,15 @@ import {
   readHomeButtons,
   revertKeys,
   saveOutcome,
+  screenVariantSkin,
   setAction,
   setNothing,
 } from "./home-buttons-model.js";
+import { parseRfInfo } from "./remotes-model.js";
 import {
   confirmDialog,
   escapeHtml,
+  icon,
   iconTile,
   openSheet,
   sectionLabel,
@@ -201,7 +205,10 @@ export function createHomeButtonsView(section) {
     const unset = assignment.source === "unset" && !dims.length;
     const source = activityId && badgeSource(button);
     const badge = source ? `<span class="badge">${BADGES[source]}</span>` : "";
-    const inner = `<span class="wiz-key-name">${escapeHtml(button.label)}</span>
+    /* A button with an icon (the Elite's light and plug buttons) shows it
+       beside its text label; the icon is decorative, the label is read. */
+    const glyph = button.icon ? `<span class="wiz-key-icon">${icon(button.icon, { size: 20 })}</span>` : "";
+    const inner = `<span class="wiz-key-name">${glyph}${escapeHtml(button.label)}</span>
         <span class="wiz-key-value${unset ? " is-unset" : ""}">${pressMarkup(assignment, dims.length > 0)}${extrasLine(assignment, dims)}</span>
         ${badge}`;
     return `<button type="button" class="m-row wiz-key" data-key="${escapeHtml(button.key)}" aria-haspopup="dialog">${inner}</button>`;
@@ -442,14 +449,14 @@ export function createHomeButtonsView(section) {
     saving = false;
     if (result !== "kept") {
       dirty = false;
-      draft = readHomeButtons(currentConfig(), activityId, remote.equad);
+      draft = readHomeButtons(currentConfig(), activityId, remote.equad, remote.skinId);
     }
     if (!section.hidden) render();
   }
 
 
   function undo() {
-    draft = readHomeButtons(currentConfig(), activityId, remote.equad);
+    draft = readHomeButtons(currentConfig(), activityId, remote.equad, remote.skinId);
     dirty = false;
     render();
   }
@@ -505,8 +512,6 @@ export function createHomeButtonsView(section) {
       blocked = "";
       shownArgs = args;
       const screen = args[0] === SCREEN_ARG;
-      remote = homeRemote(screen ? SCREEN_EQUAD : COMPANION_EQUAD);
-      buttons = buttonsOf(remote);
       try {
         activityId = decodeURIComponent(args[screen ? 1 : 0] ?? "");
       } catch (_) {
@@ -515,6 +520,19 @@ export function createHomeButtonsView(section) {
       root.innerHTML = `<div class="m-center">${spinner("Loading")}</div>`;
       updateBar();
       await hub.ensureFreshConfig();
+      /* The Elite's and the 950's labels differ, so the screen page reads
+         the paired skins first (best effort: unreadable keeps the dots). */
+      let skinId = "";
+      if (screen && token === showToken && !section.hidden) {
+        try {
+          const parsed = parseRfInfo((await getRemotes()).reply);
+          skinId = screenVariantSkin((parsed?.remotes ?? []).filter((r) => r.equadId === SCREEN_EQUAD).map((r) => r.skinId));
+        } catch (_) {
+          skinId = "";
+        }
+      }
+      remote = homeRemote(screen ? SCREEN_EQUAD : COMPANION_EQUAD, skinId);
+      buttons = buttonsOf(remote);
       automationConfig = await loadAutomationConfig();
       if (token !== showToken || section.hidden) return;
       if (hub.state.configError) {
@@ -525,7 +543,7 @@ export function createHomeButtonsView(section) {
         renderBlocked("missing");
         return;
       }
-      draft = readHomeButtons(currentConfig(), activityId, remote.equad);
+      draft = readHomeButtons(currentConfig(), activityId, remote.equad, remote.skinId);
       render();
       root.querySelector(".wiz-intro h2")?.focus({ preventScroll: true });
     },
