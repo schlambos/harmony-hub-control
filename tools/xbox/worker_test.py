@@ -22,8 +22,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(1, os.path.dirname(os.path.dirname(HERE)))
 from fake_xbox import LIVEID, FakeXbox, poweron_liveid  # noqa: E402
-from worker_hub import HubError, WorkerHub  # noqa: E402
+from tools.plugins.testkit.worker_hub import HubError, WorkerHub  # noqa: E402
 
 FAILED: list[str] = []
 PASSED = 0
@@ -71,7 +72,7 @@ def main() -> int:
     fake = FakeXbox(port)
     fake.start()
     hub = WorkerHub(worker, os.path.join(tmp, "vault"), log_path=os.path.join(tmp, "worker.log"),
-                    udp_port=port)
+                    udp_port=port, vault_key="consoles.tsv")
     console_id = None
     try:
         # A corrupt vault record must not stop the worker.
