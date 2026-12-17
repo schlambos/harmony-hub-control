@@ -10,6 +10,7 @@
 #include "routes_activities.h"
 #include "routes_bt.h"
 #include "routes_ir.h"
+#include "semjson.h"
 #include "routes_tv_lan.h"
 #include "sysconfig.h"
 #include "sysread.h"
@@ -64,11 +65,12 @@
 #define BACKUP_WEBOS_DIR "/data/codex/webos"
 #endif
 
-/* A string member of the bundle as it sits in the text: the bytes between
-   the quotes, still escaped. */
+/* A member value as it sits in the text: string bytes still escaped, or an
+   expanded JSON object/array in its original form. */
 struct bspan {
     const char *p;
     size_t n;
+    int is_string;
 };
 
 static const char *bundle_skip_ws(const char *p) {
@@ -87,6 +89,7 @@ static const char *bundle_string_end(const char *p, struct bspan *inner) {
     if (inner) {
         inner->p = start;
         inner->n = (size_t)(p - start);
+        inner->is_string = 1;
     }
     return p + 1;
 }
@@ -115,8 +118,8 @@ static const char *bundle_skip_value(const char *p) {
 }
 
 /* Iterates the members of the object that starts at *cursor's '{' (call
-   first with the '{'): the next member whose value is a string, as its key
-   and value spans. 0 at the end of the object or on malformed text. */
+   first with the '{'): the next string or expanded JSON object/array value,
+   as its key and value spans. 0 at the end or on malformed text. */
 static int bundle_next(const char **cursor, struct bspan *key, struct bspan *val) {
     const char *p = *cursor;
     p = bundle_skip_ws(p);
@@ -133,6 +136,16 @@ static int bundle_next(const char **cursor, struct bspan *key, struct bspan *val
         if (*p == '"') {
             p = bundle_string_end(p, val);
             if (!p) return 0;
+            *cursor = p;
+            return 1;
+        }
+        if (*p == '{' || *p == '[') {
+            const char *start = p;
+            p = bundle_skip_value(p);
+            if (!p) return 0;
+            val->p = start;
+            val->n = (size_t)(p - start);
+            val->is_string = 0;
             *cursor = p;
             return 1;
         }
@@ -175,6 +188,12 @@ static char *bundle_decode(const struct bspan *s, size_t *outlen) {
     char *out = (char *)malloc(s->n + 1);
     size_t w = 0, i = 0;
     if (!out) return NULL;
+    if (!s->is_string) {
+        memcpy(out, s->p, s->n);
+        out[s->n] = 0;
+        if (outlen) *outlen = s->n;
+        return out;
+    }
     while (i < s->n) {
         unsigned char c = (unsigned char)s->p[i++];
         if (c != '\\' || i >= s->n) {
@@ -239,6 +258,45 @@ static char *bundle_decode(const struct bspan *s, size_t *outlen) {
     out[w] = 0;
     if (outlen) *outlen = w;
     return out;
+}
+
+/* Compact valid JSON in place and write `/` without an escape. Keep the
+   presence of a trailing newline: it is file content, not JSON formatting. */
+static size_t bundle_normalize_json(char *text, size_t len) {
+    size_t start = 0, end = len, r, w = 0;
+    int in_string = 0, newline;
+    struct semantic_json_hash hash;
+    while (start < end && isspace((unsigned char)text[start])) start++;
+    while (end > start && isspace((unsigned char)text[end - 1])) end--;
+    if (end - start < 2 || (text[start] != '{' && text[start] != '[') ||
+        (text[start] == '{' && text[end - 1] != '}') ||
+        (text[start] == '[' && text[end - 1] != ']') ||
+        semantic_json_hash_mem(text + start, end - start, &hash) != 0) return len;
+    newline = end < len && memchr(text + end, '\n', len - end) != NULL;
+    for (r = start; r < end; r++) {
+        char c = text[r];
+        if (!in_string) {
+            if (isspace((unsigned char)c)) continue;
+            text[w++] = c;
+            if (c == '"') in_string = 1;
+        } else if (c == '"') {
+            text[w++] = c;
+            in_string = 0;
+        } else if (c == '\\' && r + 1 < end) {
+            if (text[r + 1] == '/') {
+                text[w++] = '/';
+            } else {
+                text[w++] = c;
+                text[w++] = text[r + 1];
+            }
+            r++;
+        } else {
+            text[w++] = c;
+        }
+    }
+    if (newline) text[w++] = '\n';
+    text[w] = 0;
+    return w;
 }
 
 static const char BASE64_DIGITS[] =
@@ -392,6 +450,7 @@ static char *backup_index_for_export(const char *text) {
     int first = 1;
     if (sbuf_append(&out, "{", 1) != 0) return NULL;
     while (bundle_next(&cur, &key, &val)) {
+        if (!val.is_string) continue;
         if (bundle_key_is(&key, "Context")) continue;
         if ((!first && sbuf_append(&out, ",", 1) != 0) ||
             sbuf_append(&out, "\"", 1) != 0 || sbuf_append(&out, key.p, key.n) != 0 ||
@@ -429,6 +488,7 @@ static void bundle_emit_file(struct bundle_out *o, const char *key, const char *
     char *data = read_file_alloc(path, MAX_RESOURCE_FILE, &len);
     if (!data && !always) return;
     if (data && !always && len == 0) { free(data); return; }
+    if (data) len = bundle_normalize_json(data, len);
     bundle_member_start(o, key);
     json_write_string_strict(o->f, data ? data : "", data ? len : 0);
     free(data);
@@ -443,6 +503,7 @@ static void bundle_emit_secret_file(struct bundle_out *o, const char *key, const
         data = redacted; /* NULL: omit the secret rather than bundle it raw (B3) */
         len = data ? strlen(data) : 0;
     }
+    if (data) len = bundle_normalize_json(data, len);
     bundle_member_start(o, key);
     json_write_string_strict(o->f, data ? data : "", data ? len : 0);
     free(data);
@@ -469,6 +530,7 @@ static void bundle_emit_resource(struct bundle_out *o, const char *name, int is_
         bundle_write_base64(o->f, (const unsigned char *)data, len);
         fputc('"', o->f);
     } else {
+        len = bundle_normalize_json(data, len);
         json_write_string_strict(o->f, data, len);
     }
     free(data);
@@ -544,6 +606,7 @@ static void bundle_emit_tv_dir(struct bundle_out *o, const char *prefix, const c
             bundle_write_base64(o->f, (const unsigned char *)data, len);
             fputc('"', o->f);
         } else {
+            len = bundle_normalize_json(data, len);
             json_write_string_strict(o->f, data, len);
         }
         free(data);
@@ -591,8 +654,10 @@ void send_bundle_download(int fd) {
     {
         char *text = restrictions_backup_text();
         const char *body = text ? text : "{\"version\":1,\"activities\":{}}";
+        size_t len = strlen(body);
+        if (text) len = bundle_normalize_json(text, len);
         bundle_member_start(&out, "activity-restrictions.json");
-        json_write_string_strict(out.f, body, strlen(body));
+        json_write_string_strict(out.f, body, len);
         free(text);
     }
     {
@@ -1216,7 +1281,7 @@ static int bundle_check_extras(const char *root, int accounts_apply, char *msg, 
         name[key.n] = 0;
         if (strcmp(name, "timezone.conf") == 0 || strcmp(name, "ntp_servers.conf") == 0 ||
             strcmp(name, "two_screen.conf") == 0 || strcmp(name, "multi_remote.conf") == 0) {
-            if (!val.n) continue;
+            if (!val.is_string || !val.n) continue;
             text = bundle_decode(&val, NULL);
             if (!text) { snprintf(msg, msglen, "Not enough memory to import bundle."); return -1; }
             if (strcmp(name, "timezone.conf") == 0 && !timezone_text_ok(text)) {
@@ -1252,7 +1317,9 @@ static int bundle_check_extras(const char *root, int accounts_apply, char *msg, 
             }
             if (is_png) {
                 size_t blen = 0;
-                unsigned char *bin = bundle_decode_base64(val.p, val.n, &blen);
+                unsigned char *bin;
+                if (!val.is_string) continue;
+                bin = bundle_decode_base64(val.p, val.n, &blen);
                 int ok = bin && blen > 8 && memcmp(bin, "\x89PNG", 4) == 0;
                 free(bin);
                 if (!ok) {
@@ -1321,6 +1388,7 @@ static int merge_resource_index(const struct bspan *backup_index) {
     while (bundle_next(&cur, &key, &val)) {
         char name[160];
         struct bspan other;
+        if (!val.is_string) continue;
         if (key.n >= sizeof(name)) continue;
         memcpy(name, key.p, key.n);
         name[key.n] = 0;
@@ -1334,6 +1402,7 @@ static int merge_resource_index(const struct bspan *backup_index) {
     cur = bundle_skip_ws(src);
     while (bundle_next(&cur, &key, &val)) {
         char name[160];
+        if (!val.is_string) continue;
         if (key.n >= sizeof(name)) continue;
         memcpy(name, key.p, key.n);
         name[key.n] = 0;
@@ -1372,6 +1441,7 @@ static void restore_extra_resources(const char *root, struct import_result *r) {
             index_span = val;
             continue;
         }
+        if (is_png && !val.is_string) continue;
         data = is_png ? (char *)bundle_decode_base64(val.p, val.n, &len) : bundle_decode(&val, &len);
         if (!data) { failed++; continue; }
         snprintf(path, sizeof(path), "%s/%s", RESOURCES_DIR, name);
@@ -1522,6 +1592,7 @@ static void restore_tv_dir(const char *root, const char *prefix, const char *dir
         size_t len = 0;
         if (key.n <= plen || key.n >= sizeof(full) ||
             strncmp(key.p, prefix, plen) != 0) continue;
+        if (!val.is_string) continue;
         memcpy(name, key.p + plen, key.n - plen);
         name[key.n - plen] = 0;
         snprintf(full, sizeof(full), "%s%s", prefix, name);
@@ -1746,6 +1817,7 @@ static void bundle_restore(const char *bundle, const struct import_opts *o, stru
             const char *cur = source;
             struct bspan k, v;
             while (bundle_next(&cur, &k, &v)) {
+                if (!v.is_string) continue;
                 if (bundle_key_is(&k, "hubId") && v.n && v.n < sizeof(src_id)) {
                     memcpy(src_id, v.p, v.n);
                     src_id[v.n] = 0;

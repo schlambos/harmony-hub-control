@@ -1174,11 +1174,39 @@ static void test_raw_route_guards(void) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     char cmd[512];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s' && mkdir -p '%s'", TEST_DIR, TEST_DIR);
     system(cmd);
     signal(SIGPIPE, SIG_IGN);
+    if (argc == 2 && strcmp(argv[1], "export-json-round-trip") == 0) {
+        char *bundle;
+        make_source_hub("15390924");
+        put(DEVICE_LIST, "{\n  \"DevicesWithFeatures\": [],\n"
+            "  \"SourceUrl\": \"https:\\/\\/example.invalid\\/devices\"\n}\n");
+        put(FUNCTION_LIST, "{ \"FunctionMaps\": [ { \"Id-\": 1, \"Path\": \"functions\\/list\" } ] }\n");
+        put(PROTOCOL_LIST, "{\n  \"Protocols\": [ { \"Id-\": 2, \"Name\": \"Toshiba 32 Bit\" } ]\n}");
+        put(ACTIVITY_RESTRICTIONS,
+            "{\"version\":1,\"activities\":{\"5\":[{\"days\":[\"sat\",\"sun\"],\"start\":\"06:00\",\"end\":\"09:00\"}]}}");
+        bundle = export_bundle();
+        if (!bundle) return 1;
+        put(TEST_DIR "/round-trip-export.json", bundle);
+        free(bundle);
+        return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "restore-json-round-trip") == 0) {
+        char *bundle, *resp;
+        int status;
+        make_target_hub("15390924");
+        set_uptime_ready();
+        bundle = slurp(argv[2]);
+        if (!bundle) return 2;
+        status = post_raw("?target=bundle", bundle, &resp);
+        if (status != 200) fprintf(stderr, "restore returned %d: %s\n", status, body_of(resp));
+        free(resp);
+        free(bundle);
+        return status == 200 ? 0 : 1;
+    }
     test_raw_route_guards();
     test_raw_path_and_size();
     test_memory();
